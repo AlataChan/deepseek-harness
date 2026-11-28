@@ -1,0 +1,49 @@
+# Bilingual-pair consistency record for README.md (docs/i18n/README.md): per heading
+# section, a hash of its English and Chinese blocks outside code blocks and generated regions.
+# After editing either side, bring the other along and re-record with:
+#   pnpm run verify-translation-pairing --write packages/experimental/browser-operation/README.md
+/:
+  en: b4cf95e144dc1bc4
+  zh: 824e50ff353d6bd3
+/deepseek-ai-dsh-experimental-browser-operation:
+  en: 23bfce51528dfd6b
+  zh: 5fe716cda2a35f16
+/deepseek-ai-dsh-experimental-browser-operation/summary:
+  en: 0fcfb0f051f145f2
+  zh: 7697043b55f94f18
+/deepseek-ai-dsh-experimental-browser-operation/table-of-contents:
+  en: f2ff4a9f7e40f49b
+  zh: ca62448873d45428
+/deepseek-ai-dsh-experimental-browser-operation/use-this-package:
+  en: 8128893c42d18551
+  zh: 3d358e3633450c23
+/deepseek-ai-dsh-experimental-browser-operation/use-this-package/operator-preparation-and-checksum-verification:
+  en: f84445b23413c67a
+  zh: 42f9e785d0c62c91
+/deepseek-ai-dsh-experimental-browser-operation/configuration:
+  en: 40d90e0a20a47ca1
+  zh: 18413c10bdfa7861
+/deepseek-ai-dsh-experimental-browser-operation/runtime-ownership:
+  en: 9b17236feac32e47
+  zh: 5acaa15cdb87e60f
+/deepseek-ai-dsh-experimental-browser-operation/model-experience:
+  en: 215e7ba838619b7b
+  zh: a311da3843709f90
+/deepseek-ai-dsh-experimental-browser-operation/model-experience/constrained-read-only-browser-tools:
+  en: 901fef0612fda806
+  zh: 71b320f52df965c3
+/deepseek-ai-dsh-experimental-browser-operation/model-experience/constrained-read-only-browser-tools/what-the-model-sees:
+  en: bf5c8527640ed571
+  zh: f176bcbd1aee7ad9
+/deepseek-ai-dsh-experimental-browser-operation/model-experience/constrained-read-only-browser-tools/token-effect:
+  en: 8e19a766db18c395
+  zh: b0544af441632ab5
+/deepseek-ai-dsh-experimental-browser-operation/model-experience/constrained-read-only-browser-tools/kv-cache-effect:
+  en: 9179698f37b89798
+  zh: 4663b7cc9b998c26
+/deepseek-ai-dsh-experimental-browser-operation/known-limitations-and-deferred-work:
+  en: 30ef503c97deb63a
+  zh: bf18ac6a35ad03f2
+/deepseek-ai-dsh-experimental-browser-operation/known-limitations-and-deferred-work/dev-note:
+  en: e79e6957fbdadd50
+  zh: 48bd967b94abae1e

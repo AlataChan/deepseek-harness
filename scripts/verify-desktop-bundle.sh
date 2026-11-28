@@ -640,6 +640,52 @@ else
   bad "desktop-operation is missing the flock addon copied by stage-agent-desktop-assets"
 fi
 
+# desktop-browser carries the dual-face browser-operation UI + platform-gated
+# Host Remote without bundling native agent-browser binaries or Chromium archives.
+DESKTOP_BROWSER="$RES/profile-plugins/@deepseek-ai/dsh-experimental-desktop-browser"
+DESKTOP_BROWSER_HOST="$DESKTOP_BROWSER/lib/index.js"
+DESKTOP_BROWSER_CLIENT="$DESKTOP_BROWSER/lib/client.js"
+if [[ -d "$DESKTOP_BROWSER" && -f "$DESKTOP_BROWSER_HOST" && -f "$DESKTOP_BROWSER_CLIENT" \
+  && -f "$DESKTOP_BROWSER/lib/typert.host.js" && -f "$DESKTOP_BROWSER/lib/typert.remote-client.js" ]]; then
+  ok "profile-plugins includes desktop-browser host, client, and typert remote contracts"
+else
+  bad "profile-plugins desktop-browser is missing built host, client, or typert remote artifacts"
+fi
+if [[ -f "$DESKTOP_BROWSER_CLIENT" ]] \
+  && grep -q '网页操作' "$DESKTOP_BROWSER_CLIENT" \
+  && grep -q '公开信息收集' "$DESKTOP_BROWSER_CLIENT" \
+  && grep -q '准备申报草稿' "$DESKTOP_BROWSER_CLIENT" \
+  && ! grep -q 'dsw-alias-bg-primary' "$DESKTOP_BROWSER_CLIENT" \
+  && ! grep -q 'require("module")' "$DESKTOP_BROWSER_CLIENT"; then
+  ok "bundled desktop-browser Client ships localized 网页操作 templates with valid theme tokens"
+else
+  bad "bundled desktop-browser Client missing 网页操作 templates or leaked Node/missing tokens"
+fi
+if [[ "$("$RES/node" -p process.arch)" == arm64 ]]; then
+  BROWSER_ARCHIVE="$DESKTOP_BROWSER/native/agent-browser.gz"
+  BROWSER_SMOKE_HOME="$(mktemp -d "${TMPDIR:-/tmp}/dsh-browser-bundle.XXXXXX")"
+  BROWSER_RUNTIME="$HARNESS/node_modules/@deepseek-ai/dsh-experimental-browser-operation/lib/index.js"
+  if [[ -s "$DESKTOP_BROWSER/native/LICENSE" ]] &&
+    "$RES/node" --input-type=module - "$BROWSER_RUNTIME" "$BROWSER_ARCHIVE" "$BROWSER_SMOKE_HOME" <<'JS'
+import { pathToFileURL } from 'node:url'
+const [runtime, archive, runtimeRoot] = process.argv.slice(2)
+const { installPinnedRuntime, resolveAndVerifyPinnedBinary, resolveConfig } = await import(pathToFileURL(runtime).href)
+globalThis.fetch = () => { throw new Error('Packaged browser setup must not download a binary') }
+const config = resolveConfig({ runtimeRoot, bundledArtifactPath: archive })
+const record = await installPinnedRuntime(config)
+const verified = await resolveAndVerifyPinnedBinary(config)
+if (!verified.ok || verified.binaryPath !== record.binaryPath) {
+  throw new Error('Packaged browser setup did not install the verified CLI')
+}
+JS
+  then
+    ok "Bundled agent-browser installs and verifies with downloads blocked"
+  else
+    bad "Bundled agent-browser failed clean offline setup or license is missing"
+  fi
+  rm -rf "$BROWSER_SMOKE_HOME"
+fi
+
 # Host beginIngest reads ACCEPTED_INGEST_EXTENSIONS from the profile plugin
 # bundle. tsdown Host face is compiled from lib/types; a client-only rebuild
 # leaves .pdf rejected with "extension .pdf is not accepted".

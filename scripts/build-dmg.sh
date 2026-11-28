@@ -209,6 +209,23 @@ node --import tsx/esm "$REPO_ROOT/scripts/verify-agent-desktop-digest.ts" \
   || fail "Unsigned agent-desktop digest check failed"
 ok "Pinned agent-desktop assets staged and verified unsigned"
 
+if [[ "$ARCH" == arm64 ]]; then
+  info "Staging pinned agent-browser for first use without a network download..."
+  BROWSER_LOCK="$REPO_ROOT/packages/experimental/browser-operation/dependency-lock.json"
+  BROWSER_URL="$(node -p 'require(process.argv[1]).platforms["darwin-arm64"].url' "$BROWSER_LOCK")"
+  BROWSER_SHA="$(node -p 'require(process.argv[1]).platforms["darwin-arm64"].sha256' "$BROWSER_LOCK")"
+  BROWSER_VERSION="$(node -p 'require(process.argv[1]).version' "$BROWSER_LOCK")"
+  BROWSER_NATIVE="$PLUGIN_RESOURCES/@deepseek-ai/dsh-experimental-desktop-browser/native"
+  mkdir -p "$BROWSER_NATIVE"
+  curl --fail --silent --show-error --location --retry 2 --max-time 120 "$BROWSER_URL" \
+    | gzip -n > "$BROWSER_NATIVE/agent-browser.gz"
+  BROWSER_ACTUAL_SHA="$(gzip -dc "$BROWSER_NATIVE/agent-browser.gz" | shasum -a 256 | cut -d ' ' -f 1)"
+  [[ "$BROWSER_ACTUAL_SHA" == "$BROWSER_SHA" ]] || fail "Bundled agent-browser SHA-256 mismatch"
+  curl --fail --silent --show-error --location --retry 2 --max-time 30 \
+    "https://raw.githubusercontent.com/vercel-labs/agent-browser/v$BROWSER_VERSION/LICENSE" -o "$BROWSER_NATIVE/LICENSE"
+  ok "Pinned agent-browser archive and license staged"
+fi
+
 info "Preparing bundled skills..."
 SKILL_RESOURCES="$RESOURCES/bundled-skills"
 rm -rf "$SKILL_RESOURCES"

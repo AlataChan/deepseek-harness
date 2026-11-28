@@ -1,0 +1,44 @@
+{
+  "initialStage": "not_ready",
+  "preparedStage": "ready",
+  "toolNames": [
+    "browser_navigate",
+    "browser_snapshot",
+    "browser_read",
+    "browser_close"
+  ],
+  "toolResults": [
+    {
+      "isError": false,
+      "meta": {
+        "kind": "navigate",
+        "ok": true,
+        "url": "http://127.0.0.1/notice",
+        "title": "Loopback Fixture Page"
+      }
+    },
+    {
+      "isError": false,
+      "meta": {
+        "kind": "snapshot",
+        "ok": true,
+        "truncated": false
+      }
+    },
+    {
+      "isError": false,
+      "meta": {
+        "kind": "read",
+        "ok": true,
+        "truncated": false
+      }
+    },
+    {
+      "isError": false,
+      "meta": {
+        "kind": "close",
+        "ok": true
+      }
+    }
+  ]
+}

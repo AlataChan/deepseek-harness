@@ -1,0 +1,46 @@
+# Bilingual-pair consistency record for README.md (docs/i18n/README.md): per heading
+# section, a hash of its English and Chinese blocks outside code blocks and generated regions.
+# After editing either side, bring the other along and re-record with:
+#   pnpm run verify-translation-pairing --write packages/experimental/desktop-browser/README.md
+/:
+  en: 5859dab44ab82472
+  zh: 706df5210740e49f
+/deepseek-ai-dsh-experimental-desktop-browser:
+  en: d39170e5ffca027c
+  zh: c2f04e78589f7b11
+/deepseek-ai-dsh-experimental-desktop-browser/summary:
+  en: f96ea68109c8fe39
+  zh: b12b22491ad461ef
+/deepseek-ai-dsh-experimental-desktop-browser/table-of-contents:
+  en: 69b81e6aec023479
+  zh: ae05db75a3836a44
+/deepseek-ai-dsh-experimental-desktop-browser/architecture-and-platform-gating:
+  en: 10007a57e5995f4d
+  zh: 30eef1ac1d22140f
+/deepseek-ai-dsh-experimental-desktop-browser/client-entry-points-and-templates:
+  en: 4057fd100120743e
+  zh: a52006bd3684c896
+/deepseek-ai-dsh-experimental-desktop-browser/config:
+  en: b68b4a04ac6d81ea
+  zh: 637f6b89fcc46078
+/deepseek-ai-dsh-experimental-desktop-browser/model-experience:
+  en: 215e7ba838619b7b
+  zh: a311da3843709f90
+/deepseek-ai-dsh-experimental-desktop-browser/model-experience/template-requests-and-browser-tools:
+  en: 4ecef2fda32c4a92
+  zh: 900a4cea0bec29f4
+/deepseek-ai-dsh-experimental-desktop-browser/model-experience/template-requests-and-browser-tools/what-the-model-sees:
+  en: daa0f7f17321d493
+  zh: db872bc91f002303
+/deepseek-ai-dsh-experimental-desktop-browser/model-experience/template-requests-and-browser-tools/token-effect:
+  en: a1ddf62e76ac9597
+  zh: 3ebdb777c4330435
+/deepseek-ai-dsh-experimental-desktop-browser/model-experience/template-requests-and-browser-tools/kv-cache-effect:
+  en: bda571db11d82bf6
+  zh: 6bd612c9b2d1a7c1
+/deepseek-ai-dsh-experimental-desktop-browser/known-limitations-and-deferred-work:
+  en: 3037004cba66526d
+  zh: d21dc146aaa6b878
+/deepseek-ai-dsh-experimental-desktop-browser/known-limitations-and-deferred-work/dev-note:
+  en: 6941e9e546a385b2
+  zh: 61607aedd947a067
