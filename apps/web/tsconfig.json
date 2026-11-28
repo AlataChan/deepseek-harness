@@ -209,7 +209,10 @@
     "tests/pwsh-terminal.e2e.ts",
     "tests/workflow-run.e2e.ts",
     "tests/ask-knowledge-picker.e2e.ts",
-    "tests/commerce-export-card.e2e.ts"
+    "tests/commerce-export-card.e2e.ts",
+    "tests/browser-operation.fixture.ts",
+    "tests/browser-operation.snapshot.ts",
+    "tests/browser-operation.e2e.ts"
   ],
   "references": [
     { "path": "../../packages/experimental/auto-review" },

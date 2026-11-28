@@ -1,0 +1,49 @@
+{
+  "schemaVersion": 1,
+  "package": "agent-browser",
+  "version": "0.43.0",
+  "license": "Apache-2.0",
+  "upstreamReleaseUrl": "https://github.com/vercel-labs/agent-browser/releases/tag/v0.43.0",
+  "platforms": {
+    "darwin-arm64": {
+      "qualified": true,
+      "package": "@agent-browser/cli-darwin-arm64@0.43.0",
+      "url": "https://github.com/vercel-labs/agent-browser/releases/download/v0.43.0/agent-browser-darwin-arm64",
+      "filename": "agent-browser-darwin-arm64",
+      "bytes": 17755040,
+      "sha256": "05338a8eeddf0b3f9ebf0c87a6c21aedc10685608c68618e1a8483c43eae9c3f"
+    },
+    "darwin-x64": {
+      "qualified": false,
+      "package": "@agent-browser/cli-darwin-x64@0.43.0",
+      "url": "https://github.com/vercel-labs/agent-browser/releases/download/v0.43.0/agent-browser-darwin-x64",
+      "filename": "agent-browser-darwin-x64",
+      "bytes": 0,
+      "sha256": ""
+    },
+    "win32-x64": {
+      "qualified": false,
+      "package": "@agent-browser/cli-win32-x64-msvc@0.43.0",
+      "url": "https://github.com/vercel-labs/agent-browser/releases/download/v0.43.0/agent-browser-win32-x64.exe",
+      "filename": "agent-browser-win32-x64.exe",
+      "bytes": 0,
+      "sha256": ""
+    },
+    "linux-x64": {
+      "qualified": false,
+      "package": "@agent-browser/cli-linux-x64-gnu@0.43.0",
+      "url": "https://github.com/vercel-labs/agent-browser/releases/download/v0.43.0/agent-browser-linux-x64",
+      "filename": "agent-browser-linux-x64",
+      "bytes": 0,
+      "sha256": ""
+    },
+    "linux-arm64": {
+      "qualified": false,
+      "package": "@agent-browser/cli-linux-arm64-gnu@0.43.0",
+      "url": "https://github.com/vercel-labs/agent-browser/releases/download/v0.43.0/agent-browser-linux-arm64",
+      "filename": "agent-browser-linux-arm64",
+      "bytes": 0,
+      "sha256": ""
+    }
+  }
+}

@@ -1,0 +1,12 @@
+version: 1
+scenario: browser-operation
+profile: headless
+composition: browser-operation
+recording: authored
+header:
+  class: browser-operation
+  pin: true
+replay:
+  override: true
+input:
+  task: Inspect the page with browser tools, capture a screenshot, close the browser, then reply with exactly DONE.

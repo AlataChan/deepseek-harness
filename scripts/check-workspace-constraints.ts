@@ -67,7 +67,10 @@ const FORK_BUNDLED_EXPERIMENTAL = new Set([
   '@deepseek-ai/dsh-experimental-agent-team',
   '@deepseek-ai/dsh-experimental-tool-agent-team',
   '@deepseek-ai/dsh-experimental-assistant-registry',
+  '@deepseek-ai/dsh-experimental-browser-operation',
+  '@deepseek-ai/dsh-experimental-browser-use-runtime',
   '@deepseek-ai/dsh-experimental-client-ui-forge',
+  '@deepseek-ai/dsh-experimental-desktop-browser',
   '@deepseek-ai/dsh-experimental-desktop-operation',
   '@deepseek-ai/dsh-experimental-session-decisions',
   '@deepseek-ai/dsh-experimental-tool-worktree',
@@ -191,6 +194,7 @@ export function readWorkspaceManifests(repositoryRoot: string): WorkspaceManifes
 
 const packageFileExtras: Readonly<Record<string, readonly string[]>> = {
   '@deepseek-ai/dsh-experimental-agent-reach': ['runtime-contract.json','dependency-lock.json'],
+  '@deepseek-ai/dsh-experimental-browser-operation': ['lib/tools.js', 'lib/server.js', 'lib/shared-*.js', 'dependency-lock.json'],
   '@deepseek-ai/dsh-tools': ['lib/pipeline.js', 'lib/shared-*.js'],
   '@deepseek-ai/dsh-experimental-desktop-operation': [
     'lib/supervisor.js', 'preset/**', 'native/LICENSE', 'native/PIN.json',
@@ -298,6 +302,7 @@ const emittedTreeFiles: Readonly<Record<string, readonly string[]>> = {
     'lib/types/types.js',
   ],
   '@deepseek-ai/dsh-experimental-desktop-ask-knowledge': ['lib/types/types.js'],
+  '@deepseek-ai/dsh-experimental-desktop-browser': ['lib/types/types.js'],
   '@deepseek-ai/dsh-experimental-desktop-im': ['lib/types/types.js'],
 }
 

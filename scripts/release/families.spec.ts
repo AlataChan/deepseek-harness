@@ -48,11 +48,13 @@ describe('release families', () => {
     expect(members
       .filter(member => member.directory.startsWith('packages/experimental/'))
       .map(member => member.name)).toEqual([
+      '@deepseek-ai/dsh-experimental-agent-reach',
       '@deepseek-ai/dsh-experimental-agent-team-profile',
       '@deepseek-ai/dsh-experimental-agent-team',
       '@deepseek-ai/dsh-experimental-api-speech-to-text',
       '@deepseek-ai/dsh-experimental-assistant-registry',
       '@deepseek-ai/dsh-experimental-auto-review',
+      '@deepseek-ai/dsh-experimental-browser-operation',
       '@deepseek-ai/dsh-experimental-browser-use-chrome-devtools-mcp',
       '@deepseek-ai/dsh-experimental-browser-use-playwright-mcp',
       '@deepseek-ai/dsh-experimental-browser-use-runtime',
@@ -68,6 +70,7 @@ describe('release families', () => {
       '@deepseek-ai/dsh-experimental-computer-use-cua-driver-native',
       '@deepseek-ai/dsh-experimental-desktop-ask-data',
       '@deepseek-ai/dsh-experimental-desktop-ask-knowledge',
+      '@deepseek-ai/dsh-experimental-desktop-browser',
       '@deepseek-ai/dsh-experimental-desktop-files',
       '@deepseek-ai/dsh-experimental-desktop-hero-atmosphere',
       '@deepseek-ai/dsh-experimental-desktop-im',

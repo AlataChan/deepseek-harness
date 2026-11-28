@@ -1744,6 +1744,82 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
     ],
   },
   {
+    key: 'browserOperation',
+    summary: 'Host service contract exposed on `ctx.browserOperation`.',
+    description: 'Host service contract exposed on `ctx.browserOperation`.',
+    methods: [
+      {
+        signature: 'readonly available: boolean',
+        description: 'Whether this adapter owns the `browserUse` slot without conflict.',
+        parameters: [],
+      },
+      {
+        signature: 'readonly conflictReason?: string | undefined',
+        description: 'Human-readable provider conflict message when another `browserUse` provider holds the slot.',
+        parameters: [],
+      },
+      {
+        signature: 'readonly providerRegistered: boolean',
+        description: 'Whether this plugin registered on `ctx.browserUse`.',
+        parameters: [],
+      },
+      {
+        signature: 'status(): Promise<BrowserOperationStatus>',
+        description: 'Inspect readiness without launching or downloading.',
+        parameters: [],
+        returns: 'Current provider, binary, and system browser readiness.',
+      },
+      {
+        signature: 'install(signal?: AbortSignal, onProgress?: InstallProgressCallback): Promise<InstallationRecord>',
+        description: 'Prepare the pinned CLI with checksum verification and atomic staging.',
+        parameters: [{ name: 'signal', description: 'Optional cancellation signal.' }, { name: 'onProgress', description: 'Optional byte progress callback.' }],
+        returns: 'The promoted installation record.',
+      },
+      {
+        signature: 'navigate(agent: Agent, signal: AbortSignal, args: { url: string; newTab?: boolean | undefined }): Promise<BrowserToolResult>',
+        description: 'Open a public HTTP or HTTPS URL in the Agent\'s isolated browser.',
+        parameters: [{ name: 'agent', description: 'Owning Agent.' }, { name: 'signal', description: 'Action cancellation signal.' }, { name: 'args', description: 'URL and optional new-tab preference.' }],
+        returns: 'Navigation result.',
+      },
+      {
+        signature: 'snapshot( agent: Agent, signal: AbortSignal, args: { interactiveOnly?: boolean | undefined; maxDepth?: number | undefined; selector?: string | undefined }, ): Promise<BrowserToolResult>',
+        description: 'Capture an accessibility snapshot with element references.',
+        parameters: [{ name: 'agent', description: 'Owning Agent.' }, { name: 'signal', description: 'Action cancellation signal.' }, { name: 'args', description: 'Optional depth, selector, and interaction filter.' }],
+        returns: 'The accessibility snapshot or action error.',
+      },
+      {
+        signature: 'linkUrl(agent: Agent, signal: AbortSignal, args: { ref: string }): Promise<BrowserToolResult>',
+        description: 'Read an HTTP or HTTPS link from a snapshot reference without clicking.',
+        parameters: [{ name: 'agent', description: 'Owning Agent.' }, { name: 'signal', description: 'Action cancellation signal.' }, { name: 'args', description: 'Snapshot element reference.' }],
+        returns: 'The validated link or action error.',
+      },
+      {
+        signature: 'tabs(agent: Agent, signal: AbortSignal, args: { action: \'list\' | \'select\'; tabId?: string | undefined }): Promise<BrowserToolResult>',
+        description: 'List open tabs or select a tab.',
+        parameters: [{ name: 'agent', description: 'Owning Agent.' }, { name: 'signal', description: 'Action cancellation signal.' }, { name: 'args', description: 'List or select action and optional tab identifier.' }],
+        returns: 'Tab state or action error.',
+      },
+      {
+        signature: 'read( agent: Agent, signal: AbortSignal, args: { mode?: \'text\' | \'screenshot\' | undefined; selector?: string | undefined; fullPage?: boolean | undefined }, ): Promise<BrowserToolResult>',
+        description: 'Read visible text or capture a PNG screenshot.',
+        parameters: [{ name: 'agent', description: 'Owning Agent.' }, { name: 'signal', description: 'Action cancellation signal.' }, { name: 'args', description: 'Read mode, selector, and page coverage.' }],
+        returns: 'Bounded text, a screenshot attachment, or an action error.',
+      },
+      {
+        signature: 'close(agent: Agent, signal: AbortSignal): Promise<BrowserToolResult>',
+        description: 'Close the Agent\'s isolated browser and verify process disappearance.',
+        parameters: [{ name: 'agent', description: 'Owning Agent.' }, { name: 'signal', description: 'Action cancellation signal.' }],
+        returns: 'The shutdown result.',
+      },
+      {
+        signature: 'inspectOwnedProcesses(agent: Agent): OwnedProcessInspection | undefined',
+        description: 'Inspect the runtime’s owned processes.',
+        parameters: [{ name: 'agent', description: 'Owning Agent.' }],
+        returns: 'Verified process identities and cleanup state, if the Agent owns a runtime.',
+      },
+    ],
+  },
+  {
     key: 'browserUse',
     summary: 'Owns one optional provider registration in the shared browser-use service.',
     description: 'Owns one optional provider registration in the shared browser-use service.',
@@ -2261,6 +2337,31 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
         description: 'Prepare every currently registered field from one immutable base request. Preparation failures reject before HTTP dispatch. Field values are cloned and frozen; providers retain no mutable alias to the outgoing request.',
         parameters: [{ name: 'request', description: 'exact serialized request facts before extension fields.' }],
         returns: 'detached fields and their idempotent joint acceptance transaction.',
+      },
+    ],
+  },
+  {
+    key: 'desktopBrowser',
+    summary: 'Host Cordis service and Typert Remote namespace (`desktopBrowser`) orchestrating platform-gated preset registration and lazy first-use dependency preparation.',
+    description: 'Host Cordis service and Typert Remote namespace (`desktopBrowser`) orchestrating platform-gated preset registration and lazy first-use dependency preparation.',
+    methods: [
+      {
+        signature: '@Remote async getStatus(): Promise<DesktopBrowserStatus>',
+        description: 'Read current platform, preset, and dependency readiness without downloading or spawning.',
+        parameters: [],
+        returns: 'Current {@link DesktopBrowserStatus}.',
+      },
+      {
+        signature: '@Remote async prepare(): Promise<DesktopBrowserActionResult>',
+        description: 'Trigger explicit first-use or retry preparation of pinned `agent-browser 0.43.0`. Coalesces concurrent calls and never auto-runs outside explicit user action.',
+        parameters: [],
+        returns: 'Action outcome with updated {@link DesktopBrowserStatus}.',
+      },
+      {
+        signature: '@Remote async cancelPrepare(): Promise<DesktopBrowserActionResult>',
+        description: 'Cancel an active dependency preparation run cleanly and preserve prior state.',
+        parameters: [],
+        returns: 'Outcome containing the honest `canceled` or idle status.',
       },
     ],
   },
@@ -6998,6 +7099,22 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export type BrandedNumber<B extends string> = number & {\n    readonly [BRAND]: B;\n};',
   },
   {
+    name: 'BrowserOperationStatus',
+    declaration: 'export interface BrowserOperationStatus {\n    readonly available: boolean;\n    readonly dependencyReady: boolean;\n    readonly browserReady: boolean;\n    readonly code?: \'NEED_SETUP\' | \'CHECKSUM_MISMATCH\' | \'PROVIDER_CONFLICT\' | \'UNSUPPORTED_PLATFORM\' | undefined;\n    readonly message: string;\n    readonly activeSessions: number;\n    readonly conflictReason?: string | undefined;\n}',
+  },
+  {
+    name: 'BrowserPrepStage',
+    declaration: 'export type BrowserPrepStage = \'unsupported\' | \'conflict\' | \'not_ready\' | \'checking\' | \'preparing\' | \'ready\' | \'failed\' | \'canceled\';',
+  },
+  {
+    name: 'BrowserScreenshotRef',
+    declaration: 'export interface BrowserScreenshotRef {\n    readonly attachmentId: string;\n    readonly mediaType: \'image/png\' | \'image/jpeg\' | \'image/webp\' | \'image/gif\';\n    readonly bytes: number;\n    readonly width: number;\n    readonly height: number;\n}',
+  },
+  {
+    name: 'BrowserToolResult',
+    declaration: 'export interface BrowserToolResult {\n    readonly ok: boolean;\n    readonly code?: string;\n    readonly message?: string;\n    readonly url?: string;\n    readonly title?: string;\n    readonly content?: string;\n    readonly truncated?: boolean;\n    readonly tabs?: string;\n    readonly hint?: string;\n    readonly image?: BrowserScreenshotRef;\n}',
+  },
+  {
     name: 'BrowserUseProviderName',
     declaration: 'export type BrowserUseProviderName = Branded<\'BrowserUseProviderName\'>;',
   },
@@ -7552,6 +7669,14 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   {
     name: 'DeliveryRetentionBounds',
     declaration: 'export interface DeliveryRetentionBounds {\n    readonly days: number;\n    readonly records: number;\n}',
+  },
+  {
+    name: 'DesktopBrowserActionResult',
+    declaration: 'export interface DesktopBrowserActionResult {\n    readonly ok: boolean;\n    readonly status: DesktopBrowserStatus;\n    readonly error?: string | undefined;\n}',
+  },
+  {
+    name: 'DesktopBrowserStatus',
+    declaration: 'export interface DesktopBrowserStatus {\n    readonly supportedPlatform: boolean;\n    readonly platform: string;\n    readonly arch: string;\n    readonly presetAvailable: boolean;\n    readonly presetId: string;\n    readonly stage: BrowserPrepStage;\n    readonly dependencyReady: boolean;\n    readonly browserReady: boolean;\n    readonly providerConflict: boolean;\n    readonly activeSessions: number;\n    readonly downloadedBytes: number;\n    readonly totalBytes?: number | undefined;\n    readonly message: string;\n    readonly code?: \'NEED_SETUP\' | \'CHECKSUM_MISMATCH\' | \'PROVIDER_CONFLICT\' | \'UNSUPPORTED_PLATFORM\' | undefined;\n    readonly conflictReason?: string | undefined;\n}',
   },
   {
     name: 'DesktopMediaConfig',
@@ -8164,6 +8289,10 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   {
     name: 'InstallBundleOptions',
     declaration: 'export interface InstallBundleOptions {\n    saveExact?: boolean;\n    enabled?: boolean;\n    requestId?: PluginInstallRequestId;\n    approvedBuilds?: string[];\n    registry?: Registry;\n}',
+  },
+  {
+    name: 'InstallProgressCallback',
+    declaration: 'export type InstallProgressCallback = (downloadedBytes: number, totalBytes?: number) => void;',
   },
   {
     name: 'InstallSpecKind',
@@ -8788,6 +8917,14 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   {
     name: 'OTelEventScalar',
     declaration: 'export type OTelEventScalar = string | number | boolean;',
+  },
+  {
+    name: 'OwnedProcessIdentity',
+    declaration: 'export interface OwnedProcessIdentity {\n    readonly pid: number;\n    readonly ppid: number;\n    readonly pgid: number;\n    readonly lstart: string;\n    readonly birthEpochMs: number;\n    readonly role: \'daemon\' | \'browser\';\n    readonly command: string;\n}',
+  },
+  {
+    name: 'OwnedProcessInspection',
+    declaration: 'export interface OwnedProcessInspection {\n    readonly sessionKey: string;\n    readonly daemonIdentity?: OwnedProcessIdentity | undefined;\n    readonly ownedIdentities: readonly OwnedProcessIdentity[];\n    readonly socketDir: string;\n    readonly profileDir: string;\n    readonly cleanupRetained: boolean;\n    readonly lastOwnershipError?: string | undefined;\n}',
   },
   {
     name: 'PackageResult',

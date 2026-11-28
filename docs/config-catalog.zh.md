@@ -994,6 +994,49 @@ export interface Config {
 ```
 <!-- END GENERATED config-catalog:@deepseek-ai/dsh-experimental-assistant-registry -->
 
+<!-- BEGIN GENERATED config-catalog:@deepseek-ai/dsh-experimental-browser-operation -->
+<a id="deepseek-aidsh-experimental-browser-operation"></a>
+
+## `@deepseek-ai/dsh-experimental-browser-operation`
+
+- `inject`: `browserUse` · `agents`
+- `source`: [`packages/experimental/browser-operation/src/config.ts:12`](../packages/experimental/browser-operation/src/config.ts)
+
+```ts config-catalog
+/** Deployment configuration accepted by the browser-operation Host plugin. */
+export interface BrowserOperationConfig {
+  /** Enable or disable provider registration and tool admission without unloading. */
+  enabled?: boolean
+  /** Absolute runtime root for staged binaries, installation records, and isolated session dirs. */
+  runtimeRoot?: string
+  /** Absolute administrator-qualified `agent-browser` binary path; must match expectedBinarySha256. */
+  binaryPath?: string
+  /** Expected SHA-256 hex digest of the pinned `agent-browser` 0.43.0 binary. */
+  expectedBinarySha256?: string
+  /** Optional HTTPS (or loopback HTTP for tests) download URL override for the pinned binary. */
+  downloadUrl?: string
+  /** Absolute path to a packaged gzip copy of the pinned binary. */
+  bundledArtifactPath?: string
+  /** Optional absolute path to a qualified system Chromium/Chrome/Edge executable. */
+  executablePath?: string
+  /** Run Chromium in headless mode (default `true`). */
+  headless?: boolean
+  /** Per-action CLI timeout in milliseconds (default `25000`). */
+  actionTimeoutMs?: number
+  /** Grace period before `SIGKILL` during verified process cleanup in milliseconds (default `2500`). */
+  shutdownGraceMs?: number
+  /** Maximum UTF-8 characters retained in text tool outputs (default `24000`). */
+  maxOutputChars?: number
+  /** Maximum concurrent browser sessions admitted on this Host instance (default `4`). */
+  maxConcurrentSessions?: number
+  /** Install best-effort active-write network route aborts on open (default `true`). */
+  blockActiveWrites?: boolean
+  /** Installation download timeout in milliseconds (default `120000`). */
+  installTimeoutMs?: number
+}
+```
+<!-- END GENERATED config-catalog:@deepseek-ai/dsh-experimental-browser-operation -->
+
 <!-- BEGIN GENERATED config-catalog:@deepseek-ai/dsh-experimental-browser-use-chrome-devtools-mcp -->
 <a id="deepseek-aidsh-experimental-browser-use-chrome-devtools-mcp"></a>
 
@@ -5096,6 +5139,7 @@ export interface Config {
 | `@deepseek-ai/dsh-deque` | — | [`packages/util/deque/src/index.ts`](../packages/util/deque/src/index.ts) |
 | `@deepseek-ai/dsh-experimental-agent-team-profile` | — | [`packages/experimental/agent-team-profile/src/index.ts`](../packages/experimental/agent-team-profile/src/index.ts) |
 | `@deepseek-ai/dsh-experimental-browser-use-runtime` | — | [`packages/experimental/browser-use-runtime/src/index.ts`](../packages/experimental/browser-use-runtime/src/index.ts) |
+| `@deepseek-ai/dsh-experimental-desktop-browser` | — | [`packages/experimental/desktop-browser/src/index.ts`](../packages/experimental/desktop-browser/src/index.ts) |
 | `@deepseek-ai/dsh-experimental-im-dingtalk` | — | [`packages/experimental/im-dingtalk/src/index.ts`](../packages/experimental/im-dingtalk/src/index.ts) |
 | `@deepseek-ai/dsh-experimental-im-feishu` | — | [`packages/experimental/im-feishu/src/index.ts`](../packages/experimental/im-feishu/src/index.ts) |
 | `@deepseek-ai/dsh-experimental-im-service-bundle` | — | [`packages/experimental/im-service-bundle/src/index.ts`](../packages/experimental/im-service-bundle/src/index.ts) |

@@ -1,0 +1,6 @@
+# Overlay row for the browser-operation Host service and browserUse provider.
+# The typed tool consumer stays scoped inside preset-browser-operation in preset.cordis.yml.
+
+- insert:
+    - id: browser-operation
+      name: '@deepseek-ai/dsh-experimental-browser-operation'

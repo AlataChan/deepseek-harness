@@ -46,6 +46,92 @@ MCP 提供方为其加载后创建的每个活动 Agent 初始化一个客户端
 
 Generated from source by `scripts/gen-cordis-catalog.ts` (verified fresh by `pnpm run verify-cordis-catalog` in doc-sync; regenerate with `pnpm run gen-cordis-catalog`) — the language sides differ only in locale-specific paired document paths. Signature blocks use a `ts cordis-catalog` fence and keep the original source JSDoc; dispatch modes are defined in the [primer](../cordis-primer.zh.md#dispatch-modes), and the framework-inherited `ctx` API lives in [cordis-api/inherited.md](../cordis-api/inherited.md).
 
+<a id="ctxbrowseroperation--browseroperationservice"></a>
+
+### `ctx.browserOperation` — `BrowserOperationService`
+
+Host service contract exposed on `ctx.browserOperation`.
+
+```ts cordis-catalog
+/**
+ * Inspect readiness without launching or downloading.
+ * @returns Current provider, binary, and system browser readiness.
+ */
+status(): Promise<BrowserOperationStatus>
+
+/**
+ * Prepare the pinned CLI with checksum verification and atomic staging.
+ * @param signal - Optional cancellation signal.
+ * @param onProgress - Optional byte progress callback.
+ * @returns The promoted installation record.
+ */
+install(signal?: AbortSignal, onProgress?: InstallProgressCallback): Promise<InstallationRecord>
+
+/**
+ * Open a public HTTP or HTTPS URL in the Agent's isolated browser.
+ * @param agent - Owning Agent.
+ * @param signal - Action cancellation signal.
+ * @param args - URL and optional new-tab preference.
+ * @returns Navigation result.
+ */
+navigate(agent: Agent, signal: AbortSignal, args: { url: string; newTab?: boolean | undefined }): Promise<BrowserToolResult>
+
+/**
+ * Capture an accessibility snapshot with element references.
+ * @param agent - Owning Agent.
+ * @param signal - Action cancellation signal.
+ * @param args - Optional depth, selector, and interaction filter.
+ * @returns The accessibility snapshot or action error.
+ */
+snapshot( agent: Agent, signal: AbortSignal, args: { interactiveOnly?: boolean | undefined; maxDepth?: number | undefined; selector?: string | undefined }, ): Promise<BrowserToolResult>
+
+/**
+ * Read an HTTP or HTTPS link from a snapshot reference without clicking.
+ * @param agent - Owning Agent.
+ * @param signal - Action cancellation signal.
+ * @param args - Snapshot element reference.
+ * @returns The validated link or action error.
+ */
+linkUrl(agent: Agent, signal: AbortSignal, args: { ref: string }): Promise<BrowserToolResult>
+
+/**
+ * List open tabs or select a tab.
+ * @param agent - Owning Agent.
+ * @param signal - Action cancellation signal.
+ * @param args - List or select action and optional tab identifier.
+ * @returns Tab state or action error.
+ */
+tabs(agent: Agent, signal: AbortSignal, args: { action: 'list' | 'select'; tabId?: string | undefined }): Promise<BrowserToolResult>
+
+/**
+ * Read visible text or capture a PNG screenshot.
+ * @param agent - Owning Agent.
+ * @param signal - Action cancellation signal.
+ * @param args - Read mode, selector, and page coverage.
+ * @returns Bounded text, a screenshot attachment, or an action error.
+ */
+read( agent: Agent, signal: AbortSignal, args: { mode?: 'text' | 'screenshot' | undefined; selector?: string | undefined; fullPage?: boolean | undefined }, ): Promise<BrowserToolResult>
+
+/**
+ * Close the Agent's isolated browser and verify process disappearance.
+ * @param agent - Owning Agent.
+ * @param signal - Action cancellation signal.
+ * @returns The shutdown result.
+ */
+close(agent: Agent, signal: AbortSignal): Promise<BrowserToolResult>
+
+/**
+ * Inspect the runtime’s owned processes.
+ * @param agent - Owning Agent.
+ * @returns Verified process identities and cleanup state, if the Agent owns a runtime.
+ */
+inspectOwnedProcesses(agent: Agent): OwnedProcessInspection | undefined
+```
+
+Types: [Agent](core.zh.md)
+
+Source: [`packages/experimental/browser-operation/src/runner.ts`](../../packages/experimental/browser-operation/src/runner.ts)
+
 <a id="ctxbrowseruse--browseruseregistry"></a>
 
 ### `ctx.browserUse` — `BrowserUseRegistry`
@@ -64,4 +150,33 @@ register(name: BrowserUseProviderName): () => Promise<void>
 ```
 
 Source: [`packages/browser-use/browser-use/src/index.ts`](../../packages/browser-use/browser-use/src/index.ts)
+
+<a id="ctxdesktopbrowser--desktopbrowserservice"></a>
+
+### `ctx.desktopBrowser` — `DesktopBrowserService`
+
+Host Cordis service and Typert Remote namespace (`desktopBrowser`) orchestrating platform-gated preset registration and lazy first-use dependency preparation.
+
+```ts cordis-catalog
+/**
+ * Read current platform, preset, and dependency readiness without downloading or spawning.
+ * @returns Current {@link DesktopBrowserStatus}.
+ */
+@Remote async getStatus(): Promise<DesktopBrowserStatus>
+
+/**
+ * Trigger explicit first-use or retry preparation of pinned `agent-browser 0.43.0`.
+ * Coalesces concurrent calls and never auto-runs outside explicit user action.
+ * @returns Action outcome with updated {@link DesktopBrowserStatus}.
+ */
+@Remote async prepare(): Promise<DesktopBrowserActionResult>
+
+/**
+ * Cancel an active dependency preparation run cleanly and preserve prior state.
+ * @returns Outcome containing the honest `canceled` or idle status.
+ */
+@Remote async cancelPrepare(): Promise<DesktopBrowserActionResult>
+```
+
+Source: [`packages/experimental/desktop-browser/src/service.ts`](../../packages/experimental/desktop-browser/src/service.ts)
 <!-- END GENERATED cordis-surface -->
