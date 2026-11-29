@@ -99,6 +99,8 @@ export const runtimePluginConfigSchema = z.object({
   resident: z.boolean().default(false),
   /** Adopt the single systemd `Accept=no` listening descriptor instead of binding `socketPath`. */
   systemdListenFd: z.boolean().default(false),
+  /** Opt-in M1 single-daemon mode: serve co-located `im-gateway` in-process without binding an IPC socket. */
+  inProcess: z.boolean().default(false),
   modelSelection: z.object({ provider: z.string().min(1), model: z.string().min(1) }).strict().optional(),
   interactions: runtimeInteractionConfigSchema.optional(),
   assistant: z.object({
@@ -147,9 +149,13 @@ export const runtimePluginConfigSchema = z.object({
     'File audience source requires audiencePath')
   .refine(config => !config.team || config.team.provisionWaitMs === undefined || config.team.provisionWaitMs < config.requestTimeoutMs,
     'Team provisionWaitMs must be less than requestTimeoutMs')
-  .refine(config => Number(config.useSystemdStdio) + Number(Boolean(config.socketPath)) + Number(config.systemdListenFd) === 1,
-    'Runtime requires exactly one transport: useSystemdStdio, socketPath, or systemdListenFd')
-  .refine(config => !config.resident || !config.useSystemdStdio, 'Resident runtime cannot use connection-scoped stdio')
+  .refine(
+    config => Number(config.useSystemdStdio) + Number(Boolean(config.socketPath))
+      + Number(config.systemdListenFd) + Number(config.inProcess) === 1,
+    'Runtime requires exactly one transport: useSystemdStdio, socketPath, systemdListenFd, or inProcess',
+  )
+  .refine(config => !(config.resident && config.useSystemdStdio), 'Resident runtime cannot use connection-scoped stdio')
+  .refine(config => !(config.resident && config.inProcess), 'Resident runtime cannot use in-process transport')
   .refine(config => !config.systemdListenFd || config.resident, 'systemd listening socket requires a resident runtime')
   .refine(config => (config.assistant === undefined) === (config.project === undefined),
     'Private assistant route and project share are configured together')

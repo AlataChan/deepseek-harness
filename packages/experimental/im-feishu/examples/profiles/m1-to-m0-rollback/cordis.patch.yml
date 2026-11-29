@@ -1,0 +1,13 @@
+# One-shot clean-destination M1-to-M0 drained-cutover rollback profile
+- insert:
+    - id: im-cutover-rollback
+      name: '@deepseek-ai/dsh-experimental-im-feishu/rollback'
+      config:
+        sourceIngressDir: /var/lib/dsh-im-single/ingress
+        sourceTenantStateDir: /var/lib/dsh-im-single/state
+        targetIngressDir: /var/lib/dsh-im/ingress
+        systemdUnits:
+          - dsh-im-a-single-daemon.service
+          - dsh-im-ingress.service
+          - dsh-im-a-stage1.service
+          - dsh-im-a-stage1.socket

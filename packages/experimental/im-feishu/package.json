@@ -25,6 +25,14 @@
       "types": "./lib/types/ingress-plugin.d.ts",
       "default": "./lib/ingress-plugin.js"
     },
+    "./gateway": {
+      "types": "./lib/types/gateway-plugin.d.ts",
+      "default": "./lib/gateway-plugin.js"
+    },
+    "./rollback": {
+      "types": "./lib/types/rollback-plugin.d.ts",
+      "default": "./lib/rollback-plugin.js"
+    },
     "./desktop": {
       "types": "./lib/types/desktop.d.ts",
       "default": "./lib/desktop.js"
@@ -38,6 +46,8 @@
     "lib/index.js",
     "lib/runtime-plugin.js",
     "lib/ingress-plugin.js",
+    "lib/gateway-plugin.js",
+    "lib/rollback-plugin.js",
     "lib/desktop.js",
     "lib/card-channel.js",
     "lib/types/**/*.d.ts"

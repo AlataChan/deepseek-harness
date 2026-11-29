@@ -52,6 +52,30 @@ export interface AppReady {
   onReady(listener: () => void): () => void
 }
 
+/** Scoped graceful-shutdown budget registered by long-lived supervised plugins. */
+export interface AppShutdownGraceOptions {
+  /** Minimum milliseconds the launcher waits for graceful disposal before forcing exit. */
+  readonly timeoutMs: number
+  /** When true, timeout expiry or disposal rejection forces a non-zero exit code instead of 0. */
+  readonly failOnIncomplete?: boolean | undefined
+}
+
+/** Launcher shutdown-budget hook for long-lived daemon plugins whose drain exceeds the 5 s CLI default. */
+export interface AppShutdown {
+  /**
+   * Register a graceful-disposal grace window and failure-exit policy until the returned disposer runs.
+   * @param options - Requested grace duration and incomplete-drain failure behavior.
+   * @returns A disposer releasing this plugin's registration.
+   */
+  registerGrace(options: AppShutdownGraceOptions): () => void
+  /**
+   * Record that an owned plugin failed to drain cleanly during disposal so the launcher exits non-zero
+   * even when the plugin tree swallows effect disposer rejections.
+   * @param reason - Optional failure cause for diagnostics.
+   */
+  reportFailure(reason?: unknown): void
+}
+
 declare module '@deepseek-ai/cordis' {
   interface Context {
     /** The invocation's inner arguments; provided by a launcher before the tree mounts. */
@@ -60,6 +84,8 @@ declare module '@deepseek-ai/cordis' {
     appExit?: AppExit
     /** Successful startup signal; provided by a launcher before the tree mounts. */
     appReady?: AppReady
+    /** Scoped graceful-shutdown grace registration; provided by a launcher before the tree mounts. */
+    appShutdown?: AppShutdown
   }
 }
 
@@ -71,6 +97,8 @@ export interface CmdlineHost {
   exit: AppExit
   /** Successful startup signal for lifecycle work that must not mask boot failure. */
   ready?: AppReady
+  /** Optional graceful-shutdown grace registration for supervised daemons. */
+  shutdown?: AppShutdown
 }
 
 /**
@@ -86,6 +114,7 @@ export function provideCmdline(ctx: Context, host: CmdlineHost): void {
   ctx.provide('cmdlineArgs', { get: () => snapshot })
   ctx.provide('appExit', host.exit)
   if (host.ready !== undefined) ctx.provide('appReady', host.ready)
+  if (host.shutdown !== undefined) ctx.provide('appShutdown', host.shutdown)
 }
 
 /** Process stdin operations used to bind a stdio application's lifetime. */

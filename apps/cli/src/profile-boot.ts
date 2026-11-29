@@ -383,6 +383,10 @@ export async function runProfile(options: RunProfileOptions): Promise<{ ctx: Con
         args: options.args,
         exit: code => void shutdown.shutdown(code),
         ready: appReady.service,
+        shutdown: {
+          registerGrace: grace => shutdown.registerGrace(grace),
+          reportFailure: (reason) => { shutdown.reportFailure(reason) },
+        },
       })
     })
     app.current = ctx

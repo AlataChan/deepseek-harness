@@ -1,0 +1,51 @@
+# Opt-in M1 single-daemon IM server overlay.
+# Layers over dsh-base + im-service-bundle to co-locate im-runtime (inProcess: true)
+# and im-gateway inside one supervised dsh --profile process.
+# Security note: platform and model credentials share this single OS process.
+# Retain the two-process M0 profile when separate OS credential isolation is required.
+
+- id: im-runtime
+  config:
+    tenantId: !!js "process.env.DSH_IM_TENANT_ID ?? 'tenant-a'"
+    operatorIds: !!js "process.env.DSH_IM_OPERATOR_IDS ? process.env.DSH_IM_OPERATOR_IDS.split(',') : ['operator-feishu-a']"
+    stateDirectory: !!js "process.env.DSH_IM_STATE_DIR ?? '/var/lib/dsh-im-single/state'"
+    cwd: !!js "process.env.DSH_IM_CWD ?? '/var/lib/dsh-im-single/workspace'"
+    useSystemdStdio: false
+    resident: false
+    systemdListenFd: false
+    inProcess: true
+    shutdownTimeoutMs: !!js "Number(process.env.DSH_IM_SHUTDOWN_TIMEOUT_MS ?? 8000)"
+    maxActiveDeliveries: !!js "Number(process.env.DSH_IM_MAX_ACTIVE_DELIVERIES ?? 1)"
+
+- insert:
+    - id: im-gateway
+      name: '@deepseek-ai/dsh-experimental-im-feishu/gateway'
+      inject: [storage, imRuntime]
+      config:
+        gatewayId: im-gateway-single-daemon
+        ingressStateDirectory: !!js "process.env.DSH_IM_INGRESS_STATE_DIR ?? '/var/lib/dsh-im-single/ingress'"
+        targetTenantId: !!js "process.env.DSH_IM_TENANT_ID ?? 'tenant-a'"
+        operatorBindingsJson: !!js "process.env.DSH_IM_OPERATOR_BINDINGS ?? ''"
+        shutdownTimeoutMs: !!js "Number(process.env.DSH_IM_GATEWAY_SHUTDOWN_TIMEOUT_MS ?? 10000)"
+        channel:
+          kind: feishu
+          appId: !!js "process.env.FEISHU_APP_ID ?? ''"
+          appSecret: !!js "process.env.FEISHU_APP_SECRET ?? ''"
+          pingTimeoutSeconds: 15
+        operatorSocket:
+          socketPath: !!js "process.env.DSH_IM_OPERATOR_SOCKET ?? '/run/dsh-im-single/operator.sock'"
+          socketMode: 432
+          maxOutboxEntries: 50
+          requestTimeoutMs: 5000
+        systemd:
+          enabled: true
+          notifyBinaryPath: /usr/bin/systemd-notify
+          notifyTimeoutMs: 2000
+          minWatchdogIntervalMs: 1000
+        lifecycle:
+          ledgerFileName: lifecycle-ledger.json
+          heartbeatIntervalMs: 15000
+          maxBootHistory: 20
+          memoryPressureRatio: 0.85
+          diskPressureMinFreeBytes: 104857600
+          diskPressureMaxUsedRatio: 0.9

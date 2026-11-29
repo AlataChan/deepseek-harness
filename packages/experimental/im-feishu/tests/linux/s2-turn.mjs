@@ -44,7 +44,12 @@ export async function apply(ctx, config) {
         writeFileSync(holdingFile, '')
         const deadline = Date.now() + 90_000
         while (!existsSync(releaseFile)) {
-          if (options.signal?.aborted) throw new Error('aborted')
+          if (options.signal?.aborted) {
+            if (typeof config.abortDelayMs === 'number' && config.abortDelayMs > 0) {
+              await delay(config.abortDelayMs)
+            }
+            throw new Error('aborted')
+          }
           if (Date.now() > deadline) throw new Error('S2 fixture was not released')
           await delay(50)
         }

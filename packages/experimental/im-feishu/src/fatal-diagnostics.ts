@@ -56,7 +56,7 @@ export function formatRedactedDiagnosticError(error: unknown): string {
  * @param write - Optional sink override for unit testing; defaults to `process.stderr.write`.
  */
 export function emitFatalDiagnostic(
-  component: 'im-ingress' | 'im-runtime',
+  component: 'im-ingress' | 'im-runtime' | 'im-gateway',
   message: string,
   error: unknown,
   write: (line: string) => void = (line) => { process.stderr.write(line) },

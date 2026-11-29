@@ -1,0 +1,37 @@
+[Unit]
+Description=DeepSeek Harness IM single-daemon stage 1 gateway (opt-in M1 candidate)
+Requires=systemd-tmpfiles-setup.service
+After=systemd-tmpfiles-setup.service network-online.target
+
+[Service]
+# Opt-in M1 candidate: co-locates Feishu ingress and tenant runtime in one OS process.
+# FEISHU_APP_ID, FEISHU_APP_SECRET, DSH_IM_OPERATOR_BINDINGS, and DEEPSEEK_API_KEY
+# share this process UID and address space; retain M0 two-process units for OS-level credential isolation.
+Type=notify
+NotifyAccess=all
+User=dsh-im-single
+Group=dsh-im-single
+SupplementaryGroups=dsh-im-operator
+WorkingDirectory=/var/lib/dsh-im-single/workspace
+Environment=DSH_HOME=/var/lib/dsh-im-single/home HOME=/var/lib/dsh-im-single/home TMPDIR=/var/lib/dsh-im-single/tmp DSH_TELEMETRY_DISABLED=1 PATH=/usr/local/bin:/usr/bin:/bin
+EnvironmentFile=/etc/dsh-im/single-daemon.env
+ExecStart=/usr/local/bin/dsh --profile tenant-a-stage1-single-daemon
+WatchdogSec=30s
+Restart=on-failure
+RestartSec=2s
+RestartPreventExitStatus=78
+KillMode=mixed
+TimeoutStopSec=25s
+MemoryMax=768M
+TasksMax=96
+CPUQuota=200%
+CPUQuotaPeriodSec=100ms
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/dsh-im-single /run/dsh-im-single
+ReadOnlyPaths=/var/lib/dsh-im-single/source
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

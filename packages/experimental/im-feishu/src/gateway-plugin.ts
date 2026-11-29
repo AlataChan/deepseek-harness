@@ -1,0 +1,648 @@
+/**
+ * Opt-in M1 single-daemon IM gateway plugin: co-locates Feishu/DingTalk ingress
+ * and in-process tenant dispatch behind one `dsh --profile` process with systemd
+ * readiness/watchdog, EX_CONFIG (78) permanent-config exit, boot/heartbeat
+ * lifecycle sentinel, and a permissioned read-only Unix operator socket.
+ *
+ * Security note: co-locating ingress and runtime inside one OS process merges
+ * platform (`FEISHU_APP_SECRET`) and model (`DEEPSEEK_API_KEY`) credentials into
+ * one UID/address space. Keep the two-process M0 profile when OS-level credential
+ * separation is required.
+ *
+ * @module @deepseek-ai/dsh-experimental-im-feishu/gateway
+ */
+
+import { randomUUID } from 'node:crypto'
+import { join } from 'node:path'
+import { setTimeout as delay } from 'node:timers/promises'
+import { z } from 'zod'
+import type { Context } from '@deepseek-ai/cordis'
+import type {} from '@deepseek-ai/dsh-cmdline'
+import { DomainFacility } from '@deepseek-ai/dsh-storage-domain'
+import { SqliteStorageBackend } from '@deepseek-ai/dsh-storage-sqlite'
+import { DingTalkTransport, type DingTalkTransportDependencies } from '@deepseek-ai/dsh-experimental-im-dingtalk'
+import { IngressStorage, ingressDomainSpec, operatorBindingSchema, type OperatorBindingRecord } from './storage.ts'
+import {
+  IngressService,
+  type GroupAudienceLookup,
+  type ImReplySender,
+  type TenantDeliveryClient,
+  type TenantIpcClientProvider,
+} from './ingress.ts'
+import {
+  imChannelConfigSchema,
+  runIngressDispatchPass,
+} from './ingress-plugin.ts'
+import { emitFatalDiagnostic, formatRedactedDiagnosticError } from './fatal-diagnostics.ts'
+import { isRecoverableWriterBusy } from './ipc.ts'
+import { releaseAfterQuiescence } from './shutdown-barrier.ts'
+import { ImWriterLease } from './writer-lease.ts'
+import { FeishuTransport, type FeishuTransportDependencies } from './feishu-transport.ts'
+import { FeishuReplySender, DingTalkReplySender } from './reply-senders.ts'
+import type { IngressDurableAcceptor, TargetTenantId } from './types.ts'
+import type { TenantRuntimeService } from './runtime-service.ts'
+import { SessionFlushClosedError, SessionFlushDetachedError } from './session-provider.ts'
+import { EX_CONFIG, SystemdNotifier, systemdNotifyConfigSchema, type SystemdNotifyEnvironment, type SystemdNotifyTransport } from './systemd-notify.ts'
+import { LifecycleLedger, lifecycleLedgerConfigSchema, type LifecycleLedgerProbes } from './lifecycle-ledger.ts'
+import {
+  OperatorSocketServer,
+  formatRedactedOutbox,
+  operatorSocketConfigSchema,
+  type RedactedHealthSnapshot,
+} from './operator-socket.ts'
+
+function isBenignSessionFlush(error: unknown): boolean {
+  if (error instanceof SessionFlushDetachedError || error instanceof SessionFlushClosedError) return true
+  // runtime-plugin and gateway-plugin are bundled separately; match by closed class name across bundle boundaries.
+  return error instanceof Error
+    && (error.name === 'SessionFlushDetachedError' || error.name === 'SessionFlushClosedError')
+}
+
+function isOnlyBenignSessionFlush(error: unknown): boolean {
+  if (isBenignSessionFlush(error)) return true
+  return error instanceof AggregateError && error.errors.length > 0 && error.errors.every(isOnlyBenignSessionFlush)
+}
+
+/** Permanent configuration error that maps to BSD `EX_CONFIG` (exit code 78). */
+export class GatewayConfigError extends Error {
+  /** Exit status passed to systemd (`RestartPreventExitStatus=78`). */
+  readonly exitCode = EX_CONFIG
+
+  /**
+   * @param message - Redacted configuration error summary.
+   * @param options - Optional underlying cause.
+   */
+  constructor(message: string, options?: ErrorOptions) {
+    super(message, options)
+    this.name = 'GatewayConfigError'
+  }
+}
+
+/** Handle provided on `ctx.imGateway` for read-only inspection and tests. */
+export interface ImGatewayHandle {
+  readonly ingress: IngressService
+  readonly ledger: LifecycleLedger
+  readonly notifier: SystemdNotifier
+  readonly operatorSocket: OperatorSocketServer | undefined
+  readonly getHealth: () => RedactedHealthSnapshot
+}
+
+/**
+ * Optional Cordis seam providing external platform I/O fixtures for keyless qualification
+ * while keeping the shipped `im-gateway` package entry, channel schema, and `FeishuTransport` intact.
+ */
+export interface ImGatewayExternalFixture {
+  readonly feishu?: FeishuTransportDependencies | undefined
+  readonly dingtalk?: DingTalkTransportDependencies | undefined
+  readonly onIngressReady?: ((handle: ImGatewayHandle) => void) | undefined
+}
+
+declare module '@deepseek-ai/cordis' {
+  interface Context {
+    imGateway: ImGatewayHandle
+    imGatewayExternalFixture?: ImGatewayExternalFixture
+  }
+}
+
+export const name = 'im-gateway'
+export const inject = ['storage', 'imRuntime']
+
+/** Validated single-daemon gateway configuration. */
+export const gatewayPluginConfigSchema = z.object({
+  gatewayId: z.string().min(1).default('im-gateway-single-daemon'),
+  ingressStateDirectory: z.string().min(1),
+  targetTenantId: z.string().min(1),
+  operatorBindings: z.array(operatorBindingSchema).optional(),
+  /** Raw JSON string (e.g. from `DSH_IM_OPERATOR_BINDINGS`) parsed inside `apply()` so malformed JSON exits `78`. */
+  operatorBindingsJson: z.string().optional(),
+  channel: imChannelConfigSchema.optional(),
+  operatorSocket: operatorSocketConfigSchema.optional(),
+  systemd: systemdNotifyConfigSchema.optional(),
+  lifecycle: lifecycleLedgerConfigSchema.optional(),
+  maxStoredDeliveries: z.number().int().positive().default(10000),
+  maxPendingAdmissions: z.number().int().positive().default(128),
+  maxPromptBytes: z.number().int().positive().default(65536),
+  maxReplyBytes: z.number().int().positive().default(65536),
+  maxEventAgeMs: z.number().int().positive().default(300000),
+  maxFutureSkewMs: z.number().int().nonnegative().default(60000),
+  maxOutboxAttempts: z.number().int().positive().default(5),
+  dispatchIntervalMs: z.number().int().nonnegative().default(1000),
+  audienceRefreshIntervalMs: z.number().int().positive().default(15000),
+  shutdownTimeoutMs: z.number().int().positive().max(2147483647).default(10000),
+}).strict()
+
+/** Raw single-daemon configuration before default resolution. */
+export type GatewayPluginRawConfig = z.input<typeof gatewayPluginConfigSchema>
+/** Resolved single-daemon configuration. */
+export type GatewayPluginConfig = z.output<typeof gatewayPluginConfigSchema>
+
+/** Explicit dependencies injected by unit tests or keyless Linux qualifiers. */
+export interface GatewayPluginDependencies {
+  readonly replySender?: ImReplySender | undefined
+  readonly feishu?: FeishuTransportDependencies | undefined
+  readonly dingtalk?: DingTalkTransportDependencies | undefined
+  readonly systemdEnv?: SystemdNotifyEnvironment | undefined
+  readonly systemdTransport?: SystemdNotifyTransport | undefined
+  readonly lifecycleProbes?: LifecycleLedgerProbes | undefined
+  readonly onIngressReady?: ((handle: ImGatewayHandle) => void) | undefined
+}
+
+/**
+ * Create a direct in-process `TenantDeliveryClient` delegating to the co-located `TenantRuntimeService`.
+ *
+ * @param runtime - Co-located tenant runtime service from `ctx.imRuntime`.
+ * @returns Strongly typed delivery client matching `TenantIpcClient`'s surface.
+ */
+export function createInProcessTenantClient(runtime: TenantRuntimeService): TenantDeliveryClient {
+  return {
+    submitDelivery(params) {
+      return runtime.handleSubmitDelivery({
+        id: randomUUID(),
+        type: 'submit_delivery',
+        deliveryKey: params.deliveryKey,
+        requestId: params.requestId,
+        operatorId: params.operatorId,
+        prompt: params.prompt,
+        sessionId: params.sessionId,
+        clientTimeZone: params.clientTimeZone,
+        ...(params.quotedMessageId !== undefined ? { quotedMessageId: params.quotedMessageId } : {}),
+        ...(params.quotedDeliveryKey !== undefined ? { quotedDeliveryKey: params.quotedDeliveryKey } : {}),
+        ...(params.groupAudience !== undefined ? { groupAudience: params.groupAudience } : {}),
+      })
+    },
+    getDelivery(deliveryKey, sessionId) {
+      return runtime.handleGetDelivery({
+        id: randomUUID(),
+        type: 'get_delivery',
+        deliveryKey,
+        sessionId,
+      })
+    },
+    cancelDelivery(deliveryKey) {
+      return runtime.handleCancelDelivery({
+        id: randomUUID(),
+        type: 'cancel_delivery',
+        deliveryKey,
+      })
+    },
+    routeCommand(params) {
+      return runtime.handleRouteCommand({
+        id: randomUUID(),
+        type: 'route_command',
+        ...params,
+      })
+    },
+    authorizeResult(params) {
+      return runtime.handleAuthorizeResult({
+        id: randomUUID(),
+        type: 'authorize_result',
+        deliveryKey: params.deliveryKey,
+        sessionId: params.sessionId,
+        ...(params.purpose !== undefined ? { purpose: params.purpose } : {}),
+        ...(params.groupAudience !== undefined ? { groupAudience: params.groupAudience } : {}),
+      })
+    },
+    syncGroupAudience(params) {
+      return runtime.handleSyncGroupAudience({
+        id: randomUUID(),
+        type: 'sync_group_audience',
+        chatId: params.chatId,
+        observation: params.observation,
+      })
+    },
+    settleResult(params) {
+      return runtime.handleSettleResult({
+        id: randomUUID(),
+        type: 'settle_result',
+        ...params,
+      })
+    },
+    async publicationAction(action) {
+      const ack = await runtime.handlePublicationAction({
+        id: randomUUID(),
+        type: 'publication_action',
+        action,
+      })
+      return ack.result
+    },
+  }
+}
+
+function parseConfiguredBindings(
+  direct: readonly OperatorBindingRecord[] | undefined,
+  rawJson: string | undefined,
+  targetTenantId: string,
+): readonly OperatorBindingRecord[] {
+  if (direct !== undefined && rawJson !== undefined) {
+    throw new GatewayConfigError('Specify either operatorBindings or operatorBindingsJson, not both')
+  }
+  let bindings: readonly OperatorBindingRecord[]
+  if (direct !== undefined) {
+    bindings = direct
+  } else if (rawJson !== undefined) {
+    const trimmed = rawJson.trim()
+    if (trimmed.length === 0) {
+      throw new GatewayConfigError('DSH_IM_OPERATOR_BINDINGS is empty or missing')
+    }
+    let decoded: unknown
+    try {
+      decoded = JSON.parse(trimmed)
+    } catch (error) {
+      throw new GatewayConfigError('DSH_IM_OPERATOR_BINDINGS is not valid JSON', { cause: error })
+    }
+    const parsed = z.array(operatorBindingSchema).safeParse(decoded)
+    if (!parsed.success) {
+      throw new GatewayConfigError('DSH_IM_OPERATOR_BINDINGS failed schema validation', { cause: parsed.error })
+    }
+    bindings = parsed.data
+  } else {
+    throw new GatewayConfigError('Single-daemon gateway requires configured operatorBindings or operatorBindingsJson')
+  }
+  for (const binding of bindings) {
+    if (binding.targetTenantId !== targetTenantId) {
+      throw new GatewayConfigError(`Operator binding targets unconfigured tenant ${binding.targetTenantId}`)
+    }
+  }
+  return bindings
+}
+
+function resolveValidatedConfig(
+  rawConfig: GatewayPluginRawConfig,
+  runtimeTenantId: string,
+  deps: GatewayPluginDependencies,
+): { readonly config: GatewayPluginConfig; readonly bindings: readonly OperatorBindingRecord[] } {
+  const parsed = gatewayPluginConfigSchema.safeParse(rawConfig)
+  if (!parsed.success) {
+    throw new GatewayConfigError(`Invalid single-daemon gateway configuration: ${parsed.error.issues[0]?.message ?? 'schema mismatch'}`, { cause: parsed.error })
+  }
+  const config = parsed.data
+  if (config.targetTenantId !== runtimeTenantId) {
+    throw new GatewayConfigError(`Gateway targetTenantId (${config.targetTenantId}) does not match imRuntime tenantId (${runtimeTenantId})`)
+  }
+  if (!config.channel && !deps.replySender) {
+    throw new GatewayConfigError('Single-daemon gateway requires an explicit channel or test reply sender')
+  }
+  if (config.channel && config.dispatchIntervalMs === 0) {
+    throw new GatewayConfigError('Production single-daemon channel requires a positive dispatch interval')
+  }
+  const bindings = parseConfiguredBindings(config.operatorBindings, config.operatorBindingsJson, config.targetTenantId)
+  return { config, bindings }
+}
+
+/**
+ * Mount the opt-in M1 single-daemon gateway over the co-located `imRuntime` service.
+ * Permanent configuration errors exit with `EX_CONFIG` (`78`) when launched via `dsh --profile`.
+ *
+ * @param ctx - Cordis context providing `storage`, `imRuntime`, and launcher `appExit`/`appReady`.
+ * @param rawConfig - Raw single-daemon configuration resolved once at boot.
+ * @param deps - Explicit unit-test or keyless qualification dependencies.
+ */
+export async function apply(
+  ctx: Context,
+  rawConfig: GatewayPluginRawConfig,
+  deps: GatewayPluginDependencies = {},
+): Promise<void> {
+  const appExit = ctx.get('appExit')
+  const appReady = ctx.get('appReady')
+  const appShutdown = ctx.get('appShutdown')
+  const externalFixture = ctx.get('imGatewayExternalFixture')
+  const runtime = ctx.get('imRuntime')
+  if (!runtime) throw new GatewayConfigError('Single-daemon gateway requires co-located imRuntime service')
+
+  const rawSystemd = rawConfig.systemd
+  const notifier = new SystemdNotifier(
+    systemdNotifyConfigSchema.safeParse(rawSystemd ?? {}).success ? rawSystemd : {},
+    deps.systemdEnv,
+    process.pid,
+    deps.systemdTransport,
+  )
+
+  let config: GatewayPluginConfig
+  let bindings: readonly OperatorBindingRecord[]
+  try {
+    ({ config, bindings } = resolveValidatedConfig(rawConfig, runtime.config.tenantId, deps))
+  } catch (error) {
+    const configError = error instanceof GatewayConfigError
+      ? error
+      : new GatewayConfigError('Single-daemon gateway configuration failed', { cause: error })
+    emitFatalDiagnostic('im-gateway', `IM single-daemon configuration error (EX_CONFIG=${EX_CONFIG})`, configError)
+    await notifier.notifyStatus(`Configuration error (EX_CONFIG=${EX_CONFIG})`).catch(() => undefined)
+    await notifier.close()
+    if (appExit && appReady) {
+      const cancelConfigExit = appReady.onReady(() => { appExit(EX_CONFIG) })
+      ctx.effect(() => () => { cancelConfigExit() }, 'IM single-daemon EX_CONFIG exit')
+      return
+    }
+    throw configError
+  }
+
+  if ((config.channel || config.dispatchIntervalMs > 0) && (!appExit || !appReady)) {
+    await notifier.close()
+    throw new Error('IM single-daemon gateway requires launcher appExit and appReady services')
+  }
+
+  if (appShutdown) {
+    const cliGraceMs = Math.max(config.shutdownTimeoutMs, runtime.config.shutdownTimeoutMs) + 6_000
+    const releaseGrace = appShutdown.registerGrace({ timeoutMs: cliGraceMs, failOnIncomplete: true })
+    ctx.effect(() => releaseGrace, 'IM single-daemon aligned CLI shutdown grace')
+  }
+
+  const lease = await ImWriterLease.acquire(config.ingressStateDirectory)
+  const ledger = new LifecycleLedger(config.ingressStateDirectory, config.lifecycle, deps.lifecycleProbes)
+  const startedMs = Date.now()
+  let transport: FeishuTransport | DingTalkTransport | undefined
+  let feishuChannel: FeishuTransport | undefined
+  let ingress: IngressService | undefined
+  let storage: IngressStorage | undefined
+  let operatorSocket: OperatorSocketServer | undefined
+  let sqlite: SqliteStorageBackend | undefined
+  let unregisterBackend: (() => void) | undefined
+  let ledgerOpened = false
+  let ingressConnected = false
+  let ready = false
+  let pump: Promise<void> | undefined
+  let cancelReady: (() => void) | undefined
+  let closing: Promise<void> | undefined
+  let closed = false
+  let exitCode = 0
+  const abort = new AbortController()
+  const isShuttingDown = (): boolean => closed || abort.signal.aborted
+
+  const getHealth = (): RedactedHealthSnapshot => {
+    const current = ledger.snapshot()
+    const activeBindings = storage
+      ? storage.listBindings().filter(binding => binding.revokedAt === null).length
+      : 0
+    return {
+      status: closed ? 'stopping' : (ready ? 'ready' : 'starting'),
+      ready: ready && !closed,
+      pid: current.currentBoot.pid,
+      bootId: current.currentBoot.bootId,
+      startedAt: current.currentBoot.startedAt,
+      uptimeMs: Math.max(0, Date.now() - startedMs),
+      deploymentMode: 'single-daemon',
+      credentialBoundary: 'co-located-process',
+      watchdogEnabled: notifier.watchdogIntervalMs !== null,
+      watchdogIntervalMs: notifier.watchdogIntervalMs,
+      uncleanExitDetected: current.uncleanExitDetected,
+      uncleanExitCount: current.uncleanExitCount,
+      ingressConnected,
+      runtimeReady: !closed,
+      activeBindings,
+      resources: current.currentBoot.resources,
+    }
+  }
+
+  const cleanup = (): Promise<void> => {
+    if (closing) return closing
+    closed = true
+    ready = false
+    abort.abort()
+    closing = releaseAfterQuiescence(async () => {
+      const registrationErrors: unknown[] = []
+      try { cancelReady?.() } catch (error) { registrationErrors.push(error) }
+      await notifier.notifyStopping('Draining single-daemon gateway').catch(() => undefined)
+      if (ledgerOpened) {
+        try { await ledger.markStopping() } catch (error) { registrationErrors.push(error) }
+      }
+      const work: Promise<unknown>[] = []
+      if (transport) work.push(transport.close().finally(() => { ingressConnected = false }))
+      if (ingress) work.push(ingress.close())
+      if (pump) work.push(pump)
+      // Coordinate active tenant turn drain before persisting cleanShutdown=true in the ledger.
+      let runtimeDrainError: unknown
+      const runtimeDrain = runtime.handleClientDisconnected().catch((error: unknown) => {
+        runtimeDrainError = error
+      })
+      work.push(runtimeDrain)
+      if (operatorSocket) work.push(operatorSocket.close())
+      work.push(notifier.close())
+      const settled = await Promise.allSettled(work)
+      const errors: unknown[] = [...registrationErrors]
+      for (const result of settled) if (result.status === 'rejected') errors.push(result.reason)
+      if (runtimeDrainError !== undefined) {
+        if (errors.length === 0 && isOnlyBenignSessionFlush(runtimeDrainError)) {
+          try { await runtime.settleProvenClosedReceipts() } catch (settleError) { errors.push(settleError) }
+        }
+        const benign = errors.length === 0 && isOnlyBenignSessionFlush(runtimeDrainError) && !runtime.hasOpenReceipt()
+        if (benign) ctx.logger.warn('IM single-daemon shutdown settled after a detached session flush', runtimeDrainError)
+        else errors.push(runtimeDrainError)
+      }
+      if (errors.length === 1) {
+        const primary = errors[0]
+        appShutdown?.reportFailure(primary)
+        emitFatalDiagnostic('im-gateway', 'IM single-daemon work did not drain', primary)
+        throw primary instanceof Error ? primary : new Error('IM single-daemon work did not drain', { cause: primary })
+      }
+      if (errors.length > 1) {
+        const aggregate = new AggregateError(errors, 'IM single-daemon work did not drain')
+        appShutdown?.reportFailure(aggregate)
+        emitFatalDiagnostic('im-gateway', 'IM single-daemon work did not drain', aggregate)
+        throw aggregate
+      }
+    }, async () => {
+      const errors: unknown[] = []
+      if (sqlite) {
+        try { await sqlite.close() } catch (error) { errors.push(error) }
+      }
+      if (errors.length === 0 && unregisterBackend) {
+        try { unregisterBackend() } catch (error) { errors.push(error) }
+      }
+      if (ledgerOpened) {
+        try { await ledger.markStopped(exitCode) } catch (error) { errors.push(error) }
+      }
+      try { await ledger.close() } catch (error) { errors.push(error) }
+      if (errors.length === 0) {
+        try { await lease.release() } catch (error) { errors.push(error) }
+      }
+      if (errors.length === 1) {
+        const primary = errors[0]
+        appShutdown?.reportFailure(primary)
+        throw primary instanceof Error ? primary : new Error('IM single-daemon storage cleanup failed', { cause: primary })
+      }
+      if (errors.length > 1) {
+        const aggregate = new AggregateError(errors, 'IM single-daemon storage cleanup failed')
+        appShutdown?.reportFailure(aggregate)
+        throw aggregate
+      }
+    }, config.shutdownTimeoutMs, 'IM single-daemon shutdown deadline exceeded', (error) => {
+      appShutdown?.reportFailure(error)
+      ctx.logger.error('IM single-daemon shutdown continued after the deadline', error)
+      emitFatalDiagnostic('im-gateway', 'IM single-daemon shutdown continued after the deadline', error)
+    })
+    return closing
+  }
+  ctx.effect(() => cleanup, 'IM single-daemon ownership')
+
+  try {
+    await ledger.open()
+    ledgerOpened = true
+    sqlite = new SqliteStorageBackend({ path: join(config.ingressStateDirectory, 'ingress.sqlite'), journalMode: 'wal' })
+    const backendKey = `sqlite:im-gateway:${config.gatewayId}`
+    unregisterBackend = ctx.storage.backend.register(backendKey, sqlite)
+    const facility = new DomainFacility(ctx, { backend: backendKey, routes: {} })
+    storage = new IngressStorage(await facility.open(ingressDomainSpec))
+    await storage.reconcileConfiguredBindings(bindings)
+
+    const inProcessClient = createInProcessTenantClient(runtime)
+    const provider: TenantIpcClientProvider = {
+      getClient(targetTenantId: TargetTenantId): Promise<TenantDeliveryClient> {
+        if (closed) return Promise.reject(new Error('IM single-daemon gateway is closed'))
+        if (targetTenantId !== config.targetTenantId) {
+          return Promise.reject(new Error(`Unconfigured tenant ${targetTenantId}`))
+        }
+        return Promise.resolve(inProcessClient)
+      },
+    }
+
+    const acceptor: IngressDurableAcceptor = {
+      handleIncomingMessage(message) {
+        if (!ingress || closed) return Promise.reject(new Error('IM single-daemon gateway is not accepting messages'))
+        return ingress.handleIncomingMessage(message)
+      },
+    }
+
+    const feishuDeps = deps.feishu ?? externalFixture?.feishu
+    const dingtalkDeps = deps.dingtalk ?? externalFixture?.dingtalk
+    const onIngressReady = deps.onIngressReady ?? externalFixture?.onIngressReady
+
+    let sender = deps.replySender
+    if (config.channel?.kind === 'feishu') {
+      const { kind: _kind, ...settings } = config.channel
+      const channel = new FeishuTransport(settings, acceptor, undefined, feishuDeps)
+      feishuChannel = channel
+      transport = channel
+      sender ??= new FeishuReplySender(channel)
+    } else if (config.channel?.kind === 'dingtalk') {
+      const { kind: _kind, ...settings } = config.channel
+      const channel = new DingTalkTransport(settings, acceptor, dingtalkDeps)
+      transport = channel
+      sender ??= new DingTalkReplySender(channel)
+    }
+    if (!sender) throw new GatewayConfigError('No configured platform reply sender')
+
+    const projectGroup = config.channel?.kind === 'feishu' ? config.channel.projectGroup : undefined
+    const boundFeishu = feishuChannel
+    const audienceLookup: GroupAudienceLookup | undefined = projectGroup && boundFeishu ? {
+      fetchGroupMembers: route => boundFeishu.listChatMembers({
+        chatId: route.chatId,
+        memberIdType: route.memberIdType ?? 'open_id',
+        tenantId: route.tenantId,
+        requireSoleAppBot: false,
+      }),
+    } : undefined
+
+    ingress = new IngressService({
+      maxStoredDeliveries: config.maxStoredDeliveries,
+      maxPendingAdmissions: config.maxPendingAdmissions,
+      maxPromptBytes: config.maxPromptBytes,
+      maxReplyBytes: config.maxReplyBytes,
+      maxEventAgeMs: config.maxEventAgeMs,
+      maxFutureSkewMs: config.maxFutureSkewMs,
+      maxOutboxAttempts: config.maxOutboxAttempts,
+    }, storage, provider, sender, projectGroup, audienceLookup)
+
+    if (config.operatorSocket) {
+      const boundStorage = storage
+      operatorSocket = new OperatorSocketServer(config.operatorSocket, {
+        getHealth,
+        getLedger: () => ledger.snapshot(),
+        getOutbox: maxEntries => formatRedactedOutbox(boundStorage.listDeliveries(), maxEntries),
+      })
+      await operatorSocket.listen()
+    }
+
+    const handle: ImGatewayHandle = {
+      ingress,
+      ledger,
+      notifier,
+      operatorSocket,
+      getHealth,
+    }
+    ctx.provide('imIngress', ingress)
+    ctx.provide('imGateway', handle)
+
+    if (transport) {
+      await transport.start()
+      ingressConnected = true
+    } else {
+      ingressConnected = true
+    }
+
+    const service = ingress
+    const activateReady = (): void => {
+      if (closed) return
+      ready = true
+      void ledger.markReady().catch((error: unknown) => {
+        if (!isShuttingDown()) ctx.logger.warn('IM single-daemon ready ledger update failed', error)
+      })
+      ledger.startHeartbeat((error) => {
+        if (!isShuttingDown()) ctx.logger.warn('IM single-daemon heartbeat write failed', error)
+      })
+      void notifier.notifyReady(`single-daemon ready (tenant=${config.targetTenantId})`).catch((error: unknown) => {
+        if (!isShuttingDown()) ctx.logger.warn('IM single-daemon sd_notify READY=1 failed', error)
+      })
+      notifier.startWatchdog((error) => {
+        if (!isShuttingDown()) ctx.logger.warn('IM single-daemon sd_notify WATCHDOG=1 failed', error)
+      })
+      onIngressReady?.(handle)
+    }
+
+    if (config.dispatchIntervalMs > 0 && appReady && appExit) {
+      const hasProjectGroup = projectGroup !== undefined
+      let lastAudienceSync = 0
+      cancelReady = appReady.onReady(() => {
+        if (closed || pump) return
+        activateReady()
+        pump = (async () => {
+          while (!abort.signal.aborted) {
+            let deferralReason: string | undefined
+            const deferred = await runIngressDispatchPass(
+              () => service.dispatchPending(),
+              undefined,
+              (error) => { deferralReason ??= formatRedactedDiagnosticError(error) },
+            )
+            if (deferred) ctx.logger.warn(`IM single-daemon deferred dispatch: ${deferralReason ?? 'tenant busy'}`)
+            if (hasProjectGroup && !isShuttingDown() && Date.now() - lastAudienceSync >= config.audienceRefreshIntervalMs) {
+              lastAudienceSync = Date.now()
+              try {
+                await service.syncGroupAudience()
+              } catch (error) {
+                if (!isShuttingDown() && !isRecoverableWriterBusy(error)) {
+                  ctx.logger.warn('IM single-daemon group audience refresh failed', error)
+                }
+              }
+            }
+            try { await delay(config.dispatchIntervalMs, undefined, { signal: abort.signal }) }
+            catch (error) { if (!(error instanceof Error && error.name === 'AbortError')) throw error }
+          }
+        })()
+        void pump.catch((error: unknown) => {
+          if (closed) return
+          exitCode = 1
+          ctx.logger.error('IM single-daemon dispatch failed', error)
+          emitFatalDiagnostic('im-gateway', 'IM single-daemon dispatch failed', error)
+          appExit(1)
+        })
+      })
+    } else {
+      activateReady()
+    }
+  } catch (error) {
+    exitCode = error instanceof GatewayConfigError ? EX_CONFIG : 1
+    emitFatalDiagnostic('im-gateway', 'IM single-daemon startup failed', error)
+    try { await cleanup() } catch (cleanupError) {
+      if (appExit && appReady) {
+        const cancelFailExit = appReady.onReady(() => { appExit(exitCode) })
+        ctx.effect(() => () => { cancelFailExit() }, 'IM single-daemon startup failure exit')
+      }
+      throw new AggregateError([error, cleanupError], 'IM single-daemon startup failed')
+    }
+    if (appExit && appReady) {
+      const cancelFailExit = appReady.onReady(() => { appExit(exitCode) })
+      ctx.effect(() => () => { cancelFailExit() }, 'IM single-daemon startup failure exit')
+      return
+    }
+    throw error
+  }
+}

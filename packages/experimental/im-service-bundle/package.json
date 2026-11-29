@@ -19,12 +19,14 @@
       "default": "./lib/index.js"
     },
     "./cordis.patch.yml": "./cordis.patch.yml",
+    "./single-daemon.patch.yml": "./single-daemon.patch.yml",
     "./src/*": "./src/*",
     "./package.json": "./package.json"
   },
   "files": [
     "lib/index.js",
     "cordis.patch.yml",
+    "single-daemon.patch.yml",
     "lib/types/**/*.d.ts"
   ],
   "license": "MIT",

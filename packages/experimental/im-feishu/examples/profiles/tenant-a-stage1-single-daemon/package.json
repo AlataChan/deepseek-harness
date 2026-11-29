@@ -1,0 +1,19 @@
+{
+  "name": "dsh-profile-tenant-a-stage1-single-daemon",
+  "private": true,
+  "dependencies": {
+    "@deepseek-ai/dsh-base": "0.2.1-alpha.1",
+    "@deepseek-ai/dsh-experimental-im-service-bundle": "0.2.1-alpha.1",
+    "@deepseek-ai/dsh-experimental-im-feishu": "0.2.1-alpha.1",
+    "@deepseek-ai/dsh-experimental-assistant-registry": "0.2.1-alpha.1",
+    "@deepseek-ai/dsh-tool-ask-user": "0.2.1-alpha.1"
+  },
+  "dsh": {
+    "profile": {
+      "bundles": [
+        "@deepseek-ai/dsh-base",
+        "@deepseek-ai/dsh-experimental-im-service-bundle"
+      ]
+    }
+  }
+}

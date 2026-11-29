@@ -1,0 +1,91 @@
+# Opt-in M1 single-daemon Stage 1 profile for tenant A.
+# Co-locates im-runtime (inProcess: true) and im-gateway behind one dsh --profile process.
+# Security note: platform and model credentials share this OS process; retain the two-process M0
+# profile (im-ingress + tenant-a-stage1) when OS-level credential separation is required.
+- id: im-runtime
+  config:
+    tenantId: tenant-a
+    workspaceId: workspace-a
+    operatorIds: [operator-feishu-a]
+    stateDirectory: /var/lib/dsh-im-single/state
+    cwd: /var/lib/dsh-im-single/workspace
+    useSystemdStdio: false
+    resident: false
+    systemdListenFd: false
+    inProcess: true
+    shutdownTimeoutMs: 8000
+    maxActiveDeliveries: 1
+    intakeAcknowledgements: true
+    modelSelection:
+      provider: deepseek-official
+      model: deepseek-flash
+    assistant:
+      assistantId: assistant-a
+      chatId: synthetic-chat
+      projectCode: project-a
+      person:
+        provider: feishu
+        appId: synthetic-app
+        tenantId: synthetic-org
+        family: open_id
+        value: synthetic-user
+    project:
+      projectCode: project-a
+      sourcePath: /var/lib/dsh-im-single/source
+      publishRoot: /var/lib/dsh-im-single/publish
+      guidelinesFile: guidelines.md
+      owners:
+        - provider: feishu
+          appId: synthetic-app
+          tenantId: synthetic-org
+          family: open_id
+          value: synthetic-user
+      readers: []
+
+- insert:
+    - id: assistant-registry
+      name: '@deepseek-ai/dsh-experimental-assistant-registry'
+      config:
+        lockPath: /var/lib/dsh-im-single/home/storages/assistants.lock
+        autoOpen: true
+        enableMemoryInjection: false
+        deploymentAllowedTools: [ask_user_question, read, write, edit]
+        deploymentAllowTerminal: false
+        deploymentAllowSubagents: false
+    - id: tool-ask-user
+      name: '@deepseek-ai/dsh-tool-ask-user'
+      config:
+        mode: timed
+        timeout: 30
+        useConfiguredTimeout: true
+    - id: im-gateway
+      name: '@deepseek-ai/dsh-experimental-im-feishu/gateway'
+      inject: [storage, imRuntime]
+      config:
+        gatewayId: im-gateway-single-daemon
+        ingressStateDirectory: /var/lib/dsh-im-single/ingress
+        targetTenantId: tenant-a
+        operatorBindingsJson: !!js "process.env.DSH_IM_OPERATOR_BINDINGS ?? ''"
+        shutdownTimeoutMs: 10000
+        channel:
+          kind: feishu
+          appId: !!js "process.env.FEISHU_APP_ID ?? ''"
+          appSecret: !!js "process.env.FEISHU_APP_SECRET ?? ''"
+          pingTimeoutSeconds: 15
+        operatorSocket:
+          socketPath: /run/dsh-im-single/operator.sock
+          socketMode: 432
+          maxOutboxEntries: 50
+          requestTimeoutMs: 5000
+        systemd:
+          enabled: true
+          notifyBinaryPath: /usr/bin/systemd-notify
+          notifyTimeoutMs: 2000
+          minWatchdogIntervalMs: 1000
+        lifecycle:
+          ledgerFileName: lifecycle-ledger.json
+          heartbeatIntervalMs: 15000
+          maxBootHistory: 20
+          memoryPressureRatio: 0.85
+          diskPressureMinFreeBytes: 104857600
+          diskPressureMaxUsedRatio: 0.9

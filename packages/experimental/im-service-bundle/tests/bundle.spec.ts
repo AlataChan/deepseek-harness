@@ -55,3 +55,26 @@ it('selects a resident runtime only from explicit deployment settings', () => {
   expect(profile).toContain('systemdListenFd: true')
   expect(profile).not.toContain('socketPath')
 })
+
+it('ships an opt-in single-daemon overlay and Stage 1 single-daemon profile without changing the M0 bundle', () => {
+  const overlay = patchSchema.parse(load(readFileSync(new URL('single-daemon.patch.yml', root), 'utf8'), { schema: entryListSchema }))
+  const runtimePatch = overlay.find(entry => entry.id === 'im-runtime')
+  expect(runtimePatch).toBeDefined()
+  const inserted = overlay.flatMap(entry => entry.insert ?? [])
+  expect(inserted.map(entry => entry.id)).toEqual(['im-gateway'])
+  expect(inserted[0]?.name).toBe('@deepseek-ai/dsh-experimental-im-feishu/gateway')
+  expect(inserted[0]?.inject).toEqual(['storage', 'imRuntime'])
+
+  const profileRoot = new URL('../../im-feishu/examples/profiles/tenant-a-stage1-single-daemon/', import.meta.url)
+  const profile = z.object({ private: z.literal(true), dependencies: z.record(z.string(), z.string()),
+    dsh: z.object({ profile: z.object({ bundles: z.array(z.string()) }) }) })
+    .parse(JSON.parse(readFileSync(new URL('package.json', profileRoot), 'utf8')))
+  expect(profile.dsh.profile.bundles).toEqual(['@deepseek-ai/dsh-base', manifest.name])
+  for (const version of Object.values(profile.dependencies)) expect(version).toBe(manifest.version)
+
+  const patchText = readFileSync(new URL('cordis.patch.yml', profileRoot), 'utf8')
+  expect(patchText).toContain('inProcess: true')
+  expect(patchText).toContain('@deepseek-ai/dsh-experimental-im-feishu/gateway')
+  expect(patchText).toContain('/run/dsh-im-single/operator.sock')
+  expect(patchText).toContain('enableMemoryInjection: false')
+})

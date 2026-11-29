@@ -407,3 +407,69 @@ export {
   type PublicationIngressBridgeDeps,
   type PublicationTenantClient,
 } from './publication-ingress.ts'
+
+export {
+  EX_CONFIG,
+  systemdNotifyConfigSchema,
+  resolveWatchdogIntervalMs,
+  SystemdNotifier,
+  type SystemdNotifyRawConfig,
+  type SystemdNotifyConfig,
+  type SystemdNotifyTransport,
+  type SystemdNotifyEnvironment,
+} from './systemd-notify.ts'
+
+export {
+  lifecycleLedgerConfigSchema,
+  readCgroupMemory,
+  readDiskSpace,
+  LifecycleLedger,
+  type LifecycleLedgerRawConfig,
+  type LifecycleLedgerConfig,
+  type ResourceSnapshot,
+  type LifecycleBootRecord,
+  type UncleanExitRecord,
+  type LifecycleLedgerSnapshot,
+  type CgroupMemoryReading,
+  type DiskSpaceReading,
+  type LifecycleLedgerProbes,
+} from './lifecycle-ledger.ts'
+
+export {
+  operatorSocketConfigSchema,
+  classifyOutboxError,
+  formatRedactedOutbox,
+  OperatorSocketServer,
+  type OperatorSocketRawConfig,
+  type OperatorSocketConfig,
+  type RedactedHealthSnapshot,
+  type RedactedOutboxErrorCode,
+  type RedactedOutboxEntry,
+  type RedactedOutboxSnapshot,
+  type OperatorSocketSnapshotProvider,
+} from './operator-socket.ts'
+
+export {
+  GatewayConfigError,
+  gatewayPluginConfigSchema,
+  createInProcessTenantClient,
+  type ImGatewayHandle,
+  type ImGatewayExternalFixture,
+  type GatewayPluginRawConfig,
+  type GatewayPluginConfig,
+  type GatewayPluginDependencies,
+} from './gateway-plugin.ts'
+
+export {
+  DEFAULT_M1_TO_M0_ROLLBACK_UNITS,
+  CutoverRefusalError,
+  cleanDestinationRollbackOptionsSchema,
+  preflightCleanDestinationRollback,
+  executeCleanDestinationRollback,
+  type CutoverRefusalCode,
+  type CleanDestinationRollbackRawOptions,
+  type CleanDestinationRollbackOptions,
+  type CutoverSystemdInspector,
+  type CleanDestinationPreflightSummary,
+  type CleanDestinationRollbackResult,
+} from './cutover-rollback.ts'
