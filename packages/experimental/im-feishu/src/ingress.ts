@@ -579,6 +579,22 @@ export class IngressService implements IngressDurableAcceptor {
   }
 
   /**
+   * Serialize a durable binding-key authority check against concurrent revocations.
+   * @param bindingKey - Durable operator binding key.
+   * @param operation - Bounded work authorized only while the durable binding remains active.
+   * @returns Operation result; throws {@link OperatorBindingUnavailableError} when absent or revoked.
+   */
+  withAuthorizedBindingKey<T>(bindingKey: string, operation: (binding: OperatorBindingRecord) => Promise<T>): Promise<T> {
+    return this.bindingOperation(async () => {
+      const binding = this.ingressStorage.getBinding(bindingKey)
+      if (!binding || binding.revokedAt !== null) {
+        throw new OperatorBindingUnavailableError('Operator binding is unavailable')
+      }
+      return operation(binding)
+    })
+  }
+
+  /**
    * Revoke through this method, rather than directly editing the live backing domain.
    * @param bindingKey - Administrator-selected binding key.
    * @returns Durable revocation; active-delivery cancellation failures propagate without undoing revocation.

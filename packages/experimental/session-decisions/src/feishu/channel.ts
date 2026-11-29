@@ -5,9 +5,13 @@ import type { Context } from '@deepseek-ai/cordis'
 import { brandString } from '@deepseek-ai/dsh-brand'
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import { TenantReceiptStorage, tenantReceiptDomainSpec, reconcileDelivery } from '@deepseek-ai/dsh-experimental-im-feishu'
-import { CardPublishRefusal } from '@deepseek-ai/dsh-experimental-im-feishu/desktop'
-import type { CardChannel, CardChannelBinding, CardConsumer, CardCallbackResult } from '@deepseek-ai/dsh-experimental-im-feishu/desktop'
-import type { NormalizedFeishuCardAction } from '@deepseek-ai/dsh-experimental-im-feishu/desktop'
+import { CardPublishRefusal } from '@deepseek-ai/dsh-experimental-im-feishu/card-channel'
+import type {
+  CardChannelBinding,
+  CardChannelService,
+  CardCallbackResult,
+  NormalizedFeishuCardAction,
+} from '@deepseek-ai/dsh-experimental-im-feishu/card-channel'
 import type SessionDecisionsService from '../service.ts'
 import type { DecisionId } from '../types.ts'
 import { questionCard } from './cards.ts'
@@ -27,11 +31,8 @@ const clickSchema = z.object({ kind: z.literal('session-question'), publicationI
 function sameBinding(a: z.infer<typeof bindingSchema>, b: z.infer<typeof bindingSchema>): boolean {
   return (['appId', 'tenantId', 'chatId', 'operatorId', 'workspace', 'generation'] as const).every(key => a[key] === b[key])
 }
-/** Generic desktop capabilities consumed by this feature only. */
-export interface QuestionCardOwner {
-  cardChannel(): CardChannel | undefined
-  registerCardConsumer(kind: string, consumer: CardConsumer): () => void
-}
+/** Shared interactive-card transport consumed by this feature across Desktop and headless Feishu. */
+export type QuestionCardOwner = CardChannelService
 /** Feishu adapter shares the B1 admission owner and never owns asking-Agent handles. */
 export class FeishuQuestions {
   private closed = false

@@ -35,7 +35,7 @@ const questionSchema = z.object({
   /** Clean question shown to the person. Independent of model prose. */
   questionText: z.string().min(1).nullable().default(null),
   expiresAt: z.string().min(1),
-  state: z.enum(['pending', 'accepted']),
+  state: z.enum(['pending', 'accepted', 'cancelled']),
   answerDeliveryKey: z.string().nullable(),
   answerText: z.string().nullable(),
   selectedTaskId: z.string().nullable(),
@@ -249,6 +249,7 @@ export class ClarificationStore {
     }
     await this.questions.update(input.questionId, (record) => {
       if (record.state === 'accepted') throw new TaskAdmissionError('duplicate', 'This question already has an answer')
+      if (record.state === 'cancelled') throw new TaskAdmissionError('stale', 'This question was cancelled')
       if (Date.parse(record.expiresAt) <= Date.parse(input.now)) throw new TaskAdmissionError('stale', 'This question has expired')
       if (record.personKey !== input.personKey) {
         throw new TaskAdmissionError('wrong-person', 'Answer is from a different person')
@@ -345,10 +346,31 @@ export class ClarificationStore {
   }
 
   /**
+   * Cancel open conversational questions (task pickers) for this person in this private chat
+   * without touching pending missing-fact questions owned by active detached tasks.
+   * @param personKey - Verified person key.
+   * @param chatId - Private chat.
+   * @param now - ISO time used for expiry filtering.
+   * @returns Number of open conversational questions cancelled.
+   */
+  async cancelConversationalPending(personKey: string, chatId: string, now: string): Promise<number> {
+    const instant = Date.parse(now)
+    let cancelled = 0
+    for (const [id, record] of this.questions.entries()) {
+      if (record.state !== 'pending' || record.purpose !== 'select-task') continue
+      if (record.personKey !== personKey || record.chatId !== chatId) continue
+      if (Date.parse(record.expiresAt) <= instant) continue
+      await this.questions.update(id, current => (current.state === 'pending' ? { ...current, state: 'cancelled' } : current))
+      cancelled += 1
+    }
+    return cancelled
+  }
+
+  /**
    * Classify a quote of a question, including one that is no longer pending.
    * A quote of an ordinary result does not match a question row.
    * @param input - Person, chat, and the quoted message or delivery.
-   * @returns Pending, accepted, or expired, or undefined when the quote is not a question.
+   * @returns Pending, accepted, cancelled, or expired, or undefined when the quote is not a question.
    */
   quotedQuestion(input: {
     readonly personKey: string
@@ -356,7 +378,7 @@ export class ClarificationStore {
     readonly messageId?: string
     readonly deliveryKey?: string
     readonly now: string
-  }): { readonly state: 'pending' | 'accepted' | 'expired' } | undefined {
+  }): { readonly state: 'pending' | 'accepted' | 'cancelled' | 'expired' } | undefined {
     if (input.messageId === undefined && input.deliveryKey === undefined) return undefined
     for (const [, record] of this.questions.entries()) {
       if (record.personKey !== input.personKey || record.chatId !== input.chatId) continue
@@ -364,6 +386,7 @@ export class ClarificationStore {
         || (input.deliveryKey !== undefined && record.questionDeliveryKey === input.deliveryKey)
       if (!matches) continue
       if (record.state === 'accepted') return { state: 'accepted' }
+      if (record.state === 'cancelled') return { state: 'cancelled' }
       if (Date.parse(record.expiresAt) <= Date.parse(input.now)) return { state: 'expired' }
       return { state: 'pending' }
     }
@@ -399,18 +422,19 @@ export class ClarificationStore {
   }
 
   /**
-   * Session used for this person's private conversation with one assistant.
+   * Latest session used for this person's private conversation with one assistant.
    * @param personKey - Verified person.
    * @param chatId - Private chat.
    * @param assistantId - Bound assistant.
-   * @returns The conversation session, if one was stored.
+   * @returns The most recently stored conversation session, if one was stored.
    */
   conversationSession(personKey: string, chatId: string, assistantId: string): string | undefined {
+    let latest: string | undefined
     for (const [, record] of this.exchanges.entries()) {
       if (record.personKey === personKey && record.chatId === chatId && record.assistantId === assistantId) {
-        return record.sessionId
+        latest = record.sessionId
       }
     }
-    return undefined
+    return latest
   }
 }

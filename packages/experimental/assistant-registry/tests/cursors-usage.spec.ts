@@ -210,6 +210,75 @@ describe('S23: Read cursors, scoped search, and usage aggregation', () => {
       }
     })
 
+    it('never widens allowedSessionIds across people sharing the exact same profileId', async () => {
+      const harness = await setupAssistantHarness([], {}, { withCatalog: true })
+      try {
+        const { assistants, ctx } = harness
+        await assistants.initCatalog()
+
+        const sharedProfile = await assistants.createProfile({
+          name: 'Shared Project Assistant',
+          responsibility: 'Resident multi-person checklist assistant',
+        })
+        const personASession = SessionId('ses-person-a')
+        const personBSession = SessionId('ses-person-b')
+        await assistants.createConversation(sharedProfile.id, {
+          rootSessionId: personASession,
+          title: 'Person A private checklist',
+        })
+        await assistants.createConversation(sharedProfile.id, {
+          rootSessionId: personBSession,
+          title: 'Person B private checklist',
+        })
+
+        const persistence = ctx.get('sessionPersistence')
+        expect(persistence).toBeDefined()
+        for (const [sid, msgId, text] of [
+          [personASession, MessageId('u-pa'), 'Shared deadline secret ALPHA-APRIL-30'],
+          [personBSession, MessageId('u-pb'), 'Shared deadline secret BETA-MAY-15'],
+        ] as const) {
+          const live = ctx.sessions.create(sid)
+          const handle = await persistence!.create(live.header)
+          try {
+            await handle.append([{
+              type: 'user/message',
+              seq: 0 as never,
+              time: 1000,
+              surfaceOp: 'append',
+              data: { id: msgId, role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text }] },
+            }])
+          } finally {
+            await handle.close()
+          }
+        }
+
+        // Person A passes the shared profileId + their own allowedSessionIds ceiling -> MUST see ONLY Person A!
+        const authPersonA = { profileId: sharedProfile.id, allowedSessionIds: [personASession] }
+        const permittedA = await assistants.scopedQuery.resolvePermittedSessions(authPersonA)
+        expect([...permittedA]).toEqual([personASession])
+        const hitsA = await assistants.searchEventsScoped({ query: 'Shared deadline' }, authPersonA)
+        expect(hitsA).toHaveLength(1)
+        expect(hitsA[0]?.sessionId).toBe(personASession)
+        await expect(assistants.observeSessionScoped(personBSession, authPersonA)).rejects.toThrow(ScopeAccessError)
+
+        // Person B with the exact same profileId sees ONLY Person B!
+        const authPersonB = { profileId: sharedProfile.id, allowedSessionIds: [personBSession] }
+        const hitsB = await assistants.searchEventsScoped({ query: 'Shared deadline' }, authPersonB)
+        expect(hitsB).toHaveLength(1)
+        expect(hitsB[0]?.sessionId).toBe(personBSession)
+        await expect(assistants.observeSessionScoped(personASession, authPersonB)).rejects.toThrow(ScopeAccessError)
+
+        // Empty allowedSessionIds ceiling must stay empty even when profileId has active conversations.
+        const emptyPermitted = await assistants.scopedQuery.resolvePermittedSessions({
+          profileId: sharedProfile.id,
+          allowedSessionIds: [],
+        })
+        expect(emptyPermitted.size).toBe(0)
+      } finally {
+        await harness.dispose()
+      }
+    })
+
     it('attaches stable team seat attribution for team discussion searches', async () => {
       const harness = await setupAssistantHarness([], {}, { withCatalog: true })
       try {

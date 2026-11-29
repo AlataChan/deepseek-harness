@@ -2,8 +2,7 @@
 import type {} from '@deepseek-ai/dsh-working-directory-testkit'
 import { randomUUID } from 'node:crypto'
 import { describe, expect, it, vi } from 'vitest'
-import { CardConsumers, OwnedCardChannel, parseCardGeneration } from '@deepseek-ai/dsh-experimental-im-feishu/card-channel'
-import type { CardChannelBinding, NormalizedFeishuCardAction } from '@deepseek-ai/dsh-experimental-im-feishu/desktop'
+import { CardConsumers, OwnedCardChannel, parseCardGeneration, type CardChannelBinding, type NormalizedFeishuCardAction } from '@deepseek-ai/dsh-experimental-im-feishu/card-channel'
 import { admissionHarness, ReplyAdapter, SESSION } from './admission-world.ts'
 import { publicationSchema } from '../src/feishu/index.ts'
 
@@ -18,7 +17,7 @@ describe('Feishu original-directory identity', () => {
     const owned = new OwnedCardChannel(binding, consumers, send, 100_000)
     const h = await admissionHarness({ feishuEnabled: true }, { persistent: true, model: new ReplyAdapter(), beforeService(ctx, agent) {
       agent.session.append('working-directory/change', { cwd: '/worktree' })
-      ctx.provide('desktopIm', { cardChannel: () => owned, registerCardConsumer: consumers.register.bind(consumers) } as never)
+      ctx.provide('cardChannel', { cardChannel: () => owned, registerCardConsumer: consumers.register.bind(consumers) })
     } })
     const q = await h.service.create({ sessionId: SESSION, question: 'Choose a source', choices: ['SQLite', 'Postgres'] })
     await h.service.notifyQuestion(q.decisionId)

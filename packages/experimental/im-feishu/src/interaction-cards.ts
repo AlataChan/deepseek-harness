@@ -1,35 +1,198 @@
 /** Feishu Card 2.0 presentation; callback data contains opaque action IDs only. */
 import type { AskUserQuestionAnswer } from '@deepseek-ai/dsh-user-questions'
+import type { JsonValue } from '@deepseek-ai/dsh-util-values'
 import { z } from 'zod'
 import type { PendingApprovalCard } from './approval-broker.ts'
 import type { PendingQuestionCard } from './question-broker.ts'
 
 const copy = {
-  en: { approval: 'Permission request', allow: 'Allow once', reject: 'Reject', unavailable: 'Arguments unavailable; approval disabled',
-    questions: 'Your answer is needed', choose: 'Choose an option', other: 'Other answer', submit: 'Submit answer' },
-  zh: { approval: '操作审批', allow: '仅批准本次', reject: '拒绝', unavailable: '参数不可用，无法批准',
-    questions: '需要您的回答', choose: '请选择', other: '其他回答', submit: '提交回答' },
+  en: {
+    approval: 'Tool approval required',
+    toolLabel: 'Tool: ',
+    summaryLabel: 'Summary: ',
+    singleUseNote: 'Single-use for this exact pending tool call only. Pre-restart taps never auto-execute.',
+    allow: 'Allow once',
+    reject: 'Reject',
+    unavailable: 'Arguments unavailable; approval disabled',
+    settledAllowed: 'Approved once for this tool call.',
+    settledRejected: 'Rejected. The tool call was not allowed.',
+    settledReissued: 'Service restarted; this old card is expired and a fresh card was issued for the current pending call.',
+    settledExpired: 'This approval card has expired or is no longer pending; no action was executed.',
+    questions: 'Your answer is needed',
+    choose: 'Choose an option',
+    other: 'Other answer',
+    submit: 'Submit answer',
+  },
+  zh: {
+    approval: '工具操作审批',
+    toolLabel: '操作工具：',
+    summaryLabel: '操作摘要：',
+    singleUseNote: '说明：仅批准当前这一次待执行调用；若服务重启，旧审批卡自动失效且不会直接触发执行。',
+    allow: '仅批准本次',
+    reject: '拒绝',
+    unavailable: '参数不可用，无法批准',
+    settledAllowed: '状态：已批准本次操作（单次生效）。',
+    settledRejected: '状态：已拒绝本次操作。',
+    settledReissued: '状态：服务已重启，旧审批卡已失效，已为当前待审批调用重新发送新审批卡。',
+    settledExpired: '状态：该审批卡已失效或已结束，未执行任何操作。',
+    questions: '需要您的回答',
+    choose: '请选择',
+    other: '其他回答',
+    submit: '提交回答',
+  },
 } as const
 /** Locale belongs to the explicitly configured IM surface. */
 export type ImCardLocale = keyof typeof copy
+/** Terminal visual outcome rendered on an inert replacement approval card. */
+export type SettledApprovalOutcome = 'allowed' | 'rejected' | 'reissued' | 'expired'
 const plain = (content: string) => ({ tag: 'plain_text', content })
 const text = (content: string) => ({ tag: 'div', text: plain(content) })
 
+function normalizePosix(value: string): string {
+  return value.replaceAll('\\', '/').replace(/\/+$/u, '')
+}
+
+function stripKnownRoots(pathText: string, roots: readonly string[]): string | undefined {
+  const normalized = normalizePosix(pathText)
+  for (const rawRoot of roots) {
+    const root = normalizePosix(rawRoot)
+    if (root.length === 0) continue
+    if (normalized === root) return '[redacted-path]'
+    if (normalized.startsWith(`${root}/`)) {
+      const relative = normalized.slice(root.length + 1)
+      if (relative.length > 0 && !relative.split('/').includes('..')) {
+        return relative
+      }
+    }
+  }
+  return undefined
+}
+
+function summarizeFilesystemPath(rawPath: string, roots: readonly string[]): string {
+  const withoutScheme = rawPath.replace(/^file:\/\//iu, '')
+  const relative = stripKnownRoots(withoutScheme, roots)
+  if (relative !== undefined) return relative
+
+  const normalized = normalizePosix(withoutScheme)
+  // Preserve task-relative or snapshot-relative target for persisted paths even without live cwd.
+  const draftMatch = /(?:^|\/)(?:publish\/)?drafts\/[^/]+\/(.+)$/u.exec(normalized)
+  if (draftMatch?.[1] && !draftMatch[1].split('/').includes('..')) {
+    return draftMatch[1]
+  }
+  const snapshotMatch = /(?:^|\/)(?:publish\/)?snapshots\/[^/]+\/[^/]+\/(.+)$/u.exec(normalized)
+  if (snapshotMatch?.[1] && !snapshotMatch[1].split('/').includes('..')) {
+    return snapshotMatch[1]
+  }
+
+  if (withoutScheme.endsWith('/') || withoutScheme.endsWith('\\')) return '[redacted-path]'
+  const segments = normalized.split('/').filter(Boolean)
+  const leaf = segments[segments.length - 1] ?? ''
+  if (leaf.length > 0 && !leaf.startsWith('.') && leaf.includes('.') && !leaf.toLowerCase().endsWith('.env')) {
+    return leaf
+  }
+  return '[redacted-path]'
+}
+
+function replacePathToken(
+  prefix: string,
+  token: string,
+  roots: readonly string[],
+): string {
+  const trailMatch = /([,;。，]+)$/u.exec(token)
+  const trail = trailMatch?.[1] ?? ''
+  const clean = trail.length > 0 ? token.slice(0, -trail.length) : token
+  return `${prefix}${summarizeFilesystemPath(clean, roots)}${trail}`
+}
+
 /**
- * Build a redacted approval card with single-use callback actions.
+ * Redact secrets, terminal escapes, and host filesystem paths from an approval card summary
+ * while preserving the useful filename or task-relative target.
+ * @param summary - Tool-owned presentation title or persisted approval summary.
+ * @param roots - Optional trusted task/workspace roots stripped to produce task-relative targets.
+ * @returns Redacted summary safe for Feishu Card 2.0 display.
+ */
+export function redactApprovalSummary(summary: string, roots: readonly string[] = []): string {
+  const clean = summary
+    .replace(/((?:password|secret|token|api[_-]?key)\s*[:=]\s*)(?:"[^"]*"|'[^']*'|\S+)/gi, '$1[REDACTED]')
+    .replace(/\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07]*(?:\x07|$))/g, '')
+  return clean
+    .replace(/(^|[\s"'(=:[{])(file:\/\/\/[^\s"'<>|)\]}]+)/giu, (_m, p: string, pathToken: string) =>
+      replacePathToken(p, pathToken, roots))
+    .replace(/(^|[\s"'(=:[{])((?:[A-Za-z]:\\|\\\\[^\\\s"'<>|]+\\[^\\\s"'<>|]+\\)[^\s"'<>|)\]}]*)/gu, (_m, p: string, pathToken: string) =>
+      replacePathToken(p, pathToken, roots))
+    .replace(/(^|[\s"'(=[{]|:(?!\/\/))(\/[^\s"'<>|)\]}]+)/gu, (_m, p: string, pathToken: string) =>
+      replacePathToken(p, pathToken, roots))
+    .replace(/(^|[\s"'(=:[{])((?:\.\.[\\/])+[^\s"'<>|)\]}]*)/gu, (_m, p: string, pathToken: string) =>
+      replacePathToken(p, pathToken, roots))
+}
+
+/**
+ * Build a readable redacted approval card with single-use callback actions.
  * @param card - Current tenant-produced redacted approval card.
  * @param locale - Explicit surface locale.
  * @returns Card 2.0 JSON, with no raw arguments or external routing identity in button values.
  */
-export function approvalCard(card: PendingApprovalCard, locale: ImCardLocale): Record<string, unknown> {
+export function approvalCard(card: PendingApprovalCard, locale: ImCardLocale): Record<string, JsonValue> {
   const labels = copy[locale]
-  const button = (decision: 'allow' | 'reject', label: string) => ({ tag: 'button', text: plain(label),
-    type: decision === 'allow' ? 'primary' : 'danger', disabled: decision === 'allow' && !card.canAllow,
+  const displaySummary = card.summary === null ? labels.unavailable : redactApprovalSummary(card.summary)
+  const button = (decision: 'allow' | 'reject', label: string) => ({
+    tag: 'button',
+    text: plain(label),
+    type: decision === 'allow' ? 'primary' : 'danger',
+    disabled: decision === 'allow' && !card.canAllow,
     behaviors: [{ type: 'callback', value: { actionId: card.actionId, kind: 'approval', decision } }],
   })
-  return { schema: '2.0', config: { enable_forward: false }, header: { title: plain(labels.approval) },
-    body: { elements: [text(card.toolName), text(card.summary ?? labels.unavailable),
-      button('allow', labels.allow), button('reject', labels.reject)] } }
+  return {
+    schema: '2.0',
+    config: { enable_forward: false },
+    header: { title: plain(labels.approval), template: card.canAllow ? 'orange' : 'red' },
+    body: {
+      elements: [
+        text(`${labels.toolLabel}${card.toolName}`),
+        text(`${labels.summaryLabel}${displaySummary}`),
+        text(labels.singleUseNote),
+        button('allow', labels.allow),
+        button('reject', labels.reject),
+      ],
+    },
+  }
+}
+
+/**
+ * Build an inert replacement approval card (zero clickable buttons) once a card is consumed,
+ * rejected, expired, or superseded after restart.
+ * @param card - Original published approval card metadata.
+ * @param locale - Explicit surface locale.
+ * @param outcome - Terminal outcome to display to the operator.
+ * @returns Card 2.0 JSON with buttons removed.
+ */
+export function settledApprovalCard(
+  card: Pick<PendingApprovalCard, 'toolName' | 'summary'>,
+  locale: ImCardLocale,
+  outcome: SettledApprovalOutcome,
+): Record<string, JsonValue> {
+  const labels = copy[locale]
+  const displaySummary = card.summary === null ? labels.unavailable : redactApprovalSummary(card.summary)
+  const statusText = outcome === 'allowed'
+    ? labels.settledAllowed
+    : outcome === 'rejected'
+      ? labels.settledRejected
+      : outcome === 'reissued'
+        ? labels.settledReissued
+        : labels.settledExpired
+  const template = outcome === 'allowed' ? 'green' : outcome === 'reissued' ? 'blue' : 'grey'
+  return {
+    schema: '2.0',
+    config: { enable_forward: false },
+    header: { title: plain(labels.approval), template },
+    body: {
+      elements: [
+        text(`${labels.toolLabel}${card.toolName}`),
+        text(`${labels.summaryLabel}${displaySummary}`),
+        text(statusText),
+      ],
+    },
+  }
 }
 
 /**

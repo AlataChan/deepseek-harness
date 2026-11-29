@@ -1,8 +1,11 @@
-/** Generic interactive-card ports shared by desktop consumers; no question-feature dependency. */
+/** Generic interactive-card ports shared by headless IM and desktop consumers; no question-feature dependency. */
 import { z } from 'zod'
+import type {} from '@deepseek-ai/cordis'
 import { brandString, type Branded } from '@deepseek-ai/dsh-brand'
 import type { JsonValue } from '@deepseek-ai/dsh-util-values'
 import type { NormalizedFeishuCardAction } from './feishu-normalizer.ts'
+
+export type { NormalizedFeishuCardAction } from './feishu-normalizer.ts'
 
 /** Persisted authorization generation; retained only while channel configuration is unchanged. */
 export type CardGeneration = Branded<'im-card-generation'>
@@ -40,8 +43,42 @@ export interface CardChannel {
    */
   publish(card: Readonly<Record<string, JsonValue>>): Promise<{ messageId: string }>
 }
+
+/** Shared Cordis service exposing the active interactive-card transport to Desktop and headless consumers. */
+export interface CardChannelService {
+  /**
+   * Read the currently online card channel owned by the active transport, or undefined when offline/closing.
+   * @returns Live bounded card channel when connected, otherwise undefined.
+   */
+  cardChannel(): CardChannel | undefined
+  /**
+   * Register one explicit callback kind on the shared consumer registry.
+   * @param kind - Consumer-owned action kind (for example `session-question` or `approval`).
+   * @param consumer - Callback receiving normalized SDK identity and the server-owned binding.
+   * @returns Registration disposer.
+   */
+  registerCardConsumer(kind: string, consumer: CardConsumer): () => void
+}
+
+declare module '@deepseek-ai/cordis' {
+  interface Context {
+    /** Shared interactive-card transport provided by Desktop IM or headless Feishu ingress/gateway. */
+    cardChannel?: CardChannelService
+  }
+}
 /** Publication refused locally before any outbound request was dispatched. */
-export class CardPublishRefusal extends Error {}
+export class CardPublishRefusal extends Error {
+  override readonly name = 'CardPublishRefusal'
+
+  /**
+   * Match local refusal errors across separately bundled package entrypoints.
+   * @param value - Candidate thrown value.
+   * @returns True when `value` is a `CardPublishRefusal` Error instance.
+   */
+  static override [Symbol.hasInstance](value: unknown): boolean {
+    return value instanceof Error && value.name === 'CardPublishRefusal'
+  }
+}
 /** Consumer registry survives connection replacement, without retaining live approval handles. */
 export class CardConsumers {
   private readonly handlers = new Map<string, CardConsumer>()

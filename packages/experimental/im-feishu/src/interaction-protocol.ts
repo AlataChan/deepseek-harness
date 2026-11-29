@@ -18,6 +18,9 @@ export const listInteractionsResponseSchema = z.object({
   approvals: z.array(z.object({
     actionId: z.uuid().transform(value => brandString<ApprovalActionId>(value)), deliveryKey: z.string(), toolName: z.string(),
     summary: z.string().nullable(), expiresAt: z.number(), canAllow: z.boolean(),
+    callId: z.string().min(1).nullable().optional(),
+    sessionId: z.string().min(1).optional(),
+    receiptRequestId: z.string().min(1).optional(),
   }).strict()),
   questions: z.array(z.object({ actionId: questionActionIdSchema, questions: z.array(questionSchema), expiresAt: z.number() }).strict()),
 }).strict()

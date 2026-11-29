@@ -124,8 +124,7 @@
     "@deepseek-ai/dsh-workflow-ptc": "workspace:*",
     "@deepseek-ai/schemastery": "workspace:~",
     "zod": "^4.4.3",
-    "@deepseek-ai/dsh-experimental-im-feishu": "workspace:*",
-    "@deepseek-ai/dsh-experimental-desktop-im": "workspace:*"
+    "@deepseek-ai/dsh-experimental-im-feishu": "workspace:*"
   },
   "peerDependencies": {
     "@deepseek-ai/cordis": "workspace:~",

@@ -13,7 +13,7 @@
  * @module @deepseek-ai/dsh-experimental-session-decisions
  */
 
-import type {} from '@deepseek-ai/dsh-experimental-desktop-im'
+import type {} from '@deepseek-ai/dsh-experimental-im-feishu/card-channel'
 import { TenantReceiptStorage } from '@deepseek-ai/dsh-experimental-im-feishu'
 import { FeishuQuestions, decisionReceiptDomain, publicationSchema } from './feishu/index.ts'
 import type { Domain } from '@deepseek-ai/dsh-storage-domain'
@@ -167,7 +167,7 @@ export default class SessionDecisionsService extends TypertRemoteService {
     // availability barrier and resources created after it would not track
     // dependency loss. A disabled service never demands the session stack.
     const required = ['sessionController', 'sessions', 'agents', 'sessionProjections',
-      ...this.config.feishuEnabled ? ['desktopIm', 'sessionPersistence'] as const : []] as const
+      ...this.config.feishuEnabled ? ['cardChannel', 'sessionPersistence'] as const : []] as const
     if (required.every(name => this.ctx.get(name) !== undefined)) {
       // Fast path: the stack is already present, so activation completes
       // within init and plugin load still implies readiness.
@@ -264,9 +264,13 @@ export default class SessionDecisionsService extends TypertRemoteService {
       await this.reconcileDurableEvidence()
       if (this.config.feishuEnabled) {
         // The domain effect owns callback drainage and both stores; separate effects unload concurrently.
+        const cardChannel = depsCtx.get('cardChannel')
+        if (cardChannel === undefined) {
+          throw new Error('session-decisions: feishuEnabled requires the shared cardChannel service')
+        }
         receiptDomain = await this.ctx.storageDomain.open(decisionReceiptDomain)
         this.feishu = new FeishuQuestions(
-          depsCtx, this, depsCtx.desktopIm, new TenantReceiptStorage(receiptDomain), this.config.reconcileMaxEvents,
+          depsCtx, this, cardChannel, new TenantReceiptStorage(receiptDomain), this.config.reconcileMaxEvents,
         )
       }
     } catch (error) {

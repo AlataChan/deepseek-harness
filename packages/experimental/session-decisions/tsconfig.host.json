@@ -67,9 +67,6 @@
     },
     {
       "path": "../im-feishu"
-    },
-    {
-      "path": "../desktop-im/tsconfig.host.json"
     }
   ]
 }

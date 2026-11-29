@@ -1,7 +1,7 @@
 /** Single-user desktop composition of the durable IM delivery services. */
 import { OwnedCardChannel, type CardChannel, type CardGeneration, type CardConsumers } from './card-channel.ts'
 export { CardConsumers, CardPublishRefusal, parseCardGeneration } from './card-channel.ts'
-export type { CardChannel, CardChannelBinding, CardConsumer, CardCallbackResult, CardGeneration } from './card-channel.ts'
+export type { CardChannel, CardChannelBinding, CardChannelService, CardConsumer, CardCallbackResult, CardGeneration } from './card-channel.ts'
 import { randomUUID } from 'node:crypto'
 import { mkdir } from 'node:fs/promises'
 import { join } from 'node:path'

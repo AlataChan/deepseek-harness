@@ -9,7 +9,7 @@ import { credentialRef } from '@deepseek-ai/dsh-credentials'
 import { dshHomePath } from '@deepseek-ai/dsh-home-paths'
 import type {} from '@deepseek-ai/dsh-llm'
 import type {} from '@deepseek-ai/dsh-session-persistence'
-import { createDesktopImRuntime, createDesktopImProbe, DesktopImLease, CardConsumers, type CardChannel, type CardConsumer } from '@deepseek-ai/dsh-experimental-im-feishu/desktop'
+import { createDesktopImRuntime, createDesktopImProbe, DesktopImLease, CardConsumers, type CardChannel, type CardChannelService, type CardConsumer } from '@deepseek-ai/dsh-experimental-im-feishu/desktop'
 import { isParticipantRoomPort } from './participant-room-port.ts'
 import {
   ParticipantRoomStore,
@@ -113,6 +113,11 @@ export default class DesktopIm extends TypertRemoteService {
   /** @param ctx - Desktop Host services; no platform calls before an explicit saved enable. */
   constructor(ctx: Context, deployment: Config) {
     super(ctx, 'desktopIm')
+    const sharedCardChannel: CardChannelService = {
+      cardChannel: () => this.cardChannel(),
+      registerCardConsumer: (kind, consumer) => this.registerCardConsumer(kind, consumer),
+    }
+    ctx.provide('cardChannel', sharedCardChannel)
     const directory = deployment.settingsDirectory || dshHomePath('profiles', 'desktop', 'im')
     if (!isAbsolute(directory)) throw new Error('Desktop IM settings directory must be absolute')
     const roomStore = new ParticipantRoomStore(directory, deployment.participantRoom, {

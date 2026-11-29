@@ -49,6 +49,16 @@ export interface AgentSessionProvider {
     modelOverride?: { readonly provider: string; readonly model: string },
   ): Promise<Agent>
   /**
+   * Rotate one conversational DM mapping to a fresh SessionId without disturbing detached task runs.
+   * @param conversationKey - Conversational DM key (`dm:<assistantId>:<personKey>`).
+   * @param operatorId - Authorized operator identifier owning this conversation.
+   * @returns Previous and new session identifiers.
+   */
+  rotateConversation?(
+    conversationKey: string,
+    operatorId: OperatorId,
+  ): Promise<{ readonly previousSessionId: string | null; readonly nextSessionId: SessionId }>
+  /**
    * Confirm the configured assistant profile before a bound session is created.
    * @returns Resolution when the profile is registered. Rejects before any session when it is not.
    */
@@ -414,11 +424,49 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
         text: `route:withhold\n${decision.notice}\n${request.prompt}`,
       }
     }
+    if (decision.kind === 'reset_conversation') {
+      return this.resetDmConversation(request)
+    }
     const body = await this.conversationBody(request, decision)
     return {
       kind: 'talk', route: decision.route, text: body.logged,
       ...(body.publicText !== undefined ? { publicText: body.publicText } : {}),
     }
+  }
+
+  private async resetDmConversation(request: SubmitDeliveryRequest): Promise<PreparedAdmission> {
+    if (!this.tasks) throw new Error('Private route is not configured')
+    const verified = this.requirePrivateIdentity(request.deliveryKey)
+    const pKey = personKey(verified.person)
+    const now = new Date().toISOString()
+    const cancelledQuestions = await this.routes?.clarifications.cancelConversationalPending(pKey, verified.identity.chatId, now) ?? 0
+    const dmKey = `dm:${this.tasks.route.assistantId}:${pKey}`
+    const rotated = await this.agentProvider.rotateConversation?.(dmKey, parseOperatorId(request.operatorId))
+    const activeStates = new Set(['reserved', 'provisioned', 'running', 'waiting', 'interrupted'])
+    const activeRunIds = [
+      ...this.tasks.listForRoute(verified.person)
+        .filter(task => activeStates.has(task.state))
+        .map(task => task.taskId),
+      ...(this.teams?.visible(verified.person, 'private', verified.identity.chatId) ?? [])
+        .filter(task => activeStates.has(task.state))
+        .map(task => task.taskId),
+    ]
+    const parts = ['已开启新的私聊对话。']
+    if (cancelledQuestions > 0) parts.push('已取消之前的会话选择提问。')
+    if (activeRunIds.length > 0) {
+      parts.push(`当前仍在运行的独立任务：${activeRunIds.join('、')}（未受影响）。`)
+    } else {
+      parts.push('当前没有进行中的独立任务。')
+    }
+    const publicText = parts.join('')
+    const lines = [
+      'route:reset',
+      `assistant:${this.tasks.route.assistantId}`,
+      `dm-rotated:${rotated?.nextSessionId ?? 'pending'}`,
+      ...activeRunIds.map(id => `active-run:${id}`),
+      request.prompt,
+    ]
+    return { kind: 'talk', route: 'conversation', publicText, text: lines.join('\n') }
   }
 
   private teamTask(decision: Extract<RouteDecision, { kind: 'task' }>): boolean {
@@ -545,6 +593,7 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
       }
     }
     if (decision.kind === 'refresh') throw new TaskAdmissionError('insufficient-identity', 'Refresh does not open a session')
+    if (decision.kind === 'reset_conversation') throw new TaskAdmissionError('grant-mismatch', '/new is only supported in private DM conversations')
     const access = await this.teams.assessGroup(request.groupAudience)
     if (!access.ok) throw new TaskAdmissionError('audience-unresolved', access.reason)
     return this.groupTalk(request, person, identity, decision)

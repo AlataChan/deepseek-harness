@@ -34,7 +34,10 @@ import {
   runIngressDispatchPass,
 } from './ingress-plugin.ts'
 import { emitFatalDiagnostic, formatRedactedDiagnosticError } from './fatal-diagnostics.ts'
-import { isRecoverableWriterBusy } from './ipc.ts'
+import { isRecoverableWriterBusy, type TenantIpcClient, type TenantRuntimeIpcHandler } from './ipc.ts'
+import { InteractionIngress, interactionIngressConfigSchema, publishedInteractionDomain } from './interaction-ingress.ts'
+import { CardConsumers, type CardChannelService, type NormalizedFeishuCardAction } from './card-channel.ts'
+import { DurableHeadlessCardChannel } from './headless-card-channel.ts'
 import { releaseAfterQuiescence } from './shutdown-barrier.ts'
 import { ImWriterLease } from './writer-lease.ts'
 import { FeishuTransport, type FeishuTransportDependencies } from './feishu-transport.ts'
@@ -116,6 +119,11 @@ export const gatewayPluginConfigSchema = z.object({
   /** Raw JSON string (e.g. from `DSH_IM_OPERATOR_BINDINGS`) parsed inside `apply()` so malformed JSON exits `78`. */
   operatorBindingsJson: z.string().optional(),
   channel: imChannelConfigSchema.optional(),
+  interactions: interactionIngressConfigSchema.optional(),
+  /** Canonical workspace path advertised on the shared `cardChannel` service when Feishu is enabled. */
+  cardChannelWorkspace: z.string().min(1).optional(),
+  /** Optional explicit durable binding key scoping the shared headless `cardChannel` recipient. */
+  cardChannelBindingKey: z.string().min(1).optional(),
   operatorSocket: operatorSocketConfigSchema.optional(),
   systemd: systemdNotifyConfigSchema.optional(),
   lifecycle: lifecycleLedgerConfigSchema.optional(),
@@ -147,13 +155,22 @@ export interface GatewayPluginDependencies {
   readonly onIngressReady?: ((handle: ImGatewayHandle) => void) | undefined
 }
 
+/** Combined in-process delivery and interaction client for co-located single-daemon execution. */
+export type InProcessTenantClient = TenantDeliveryClient
+  & Pick<TenantIpcClient, 'listInteractions' | 'answerInteraction'>
+
 /**
- * Create a direct in-process `TenantDeliveryClient` delegating to the co-located `TenantRuntimeService`.
+ * Create a direct in-process tenant client delegating to the co-located `TenantRuntimeService`
+ * and optional `TenantRuntimeIpcHandler` (for live tool approvals and structured questions).
  *
  * @param runtime - Co-located tenant runtime service from `ctx.imRuntime`.
- * @returns Strongly typed delivery client matching `TenantIpcClient`'s surface.
+ * @param handler - Optional interaction-capable IPC handler from `ctx.imRuntimeHandler`.
+ * @returns Strongly typed delivery and interaction client matching `TenantIpcClient`'s surface.
  */
-export function createInProcessTenantClient(runtime: TenantRuntimeService): TenantDeliveryClient {
+export function createInProcessTenantClient(
+  runtime: TenantRuntimeService,
+  handler: Pick<TenantRuntimeIpcHandler, 'handleListInteractions' | 'handleAnswerInteraction'> = {},
+): InProcessTenantClient {
   return {
     submitDelivery(params) {
       return runtime.handleSubmitDelivery({
@@ -224,6 +241,37 @@ export function createInProcessTenantClient(runtime: TenantRuntimeService): Tena
         action,
       })
       return ack.result
+    },
+    listInteractions(deliveryKey, operatorId) {
+      if (!handler.handleListInteractions) {
+        return Promise.resolve({
+          id: randomUUID(),
+          type: 'list_interactions_ack',
+          deliveryKey,
+          approvals: [],
+          questions: [],
+        })
+      }
+      return handler.handleListInteractions({
+        id: randomUUID(),
+        type: 'list_interactions',
+        deliveryKey,
+        operatorId,
+      })
+    },
+    answerInteraction(params) {
+      if (!handler.handleAnswerInteraction) {
+        return Promise.resolve({
+          id: randomUUID(),
+          type: 'answer_interaction_ack',
+          accepted: false,
+        })
+      }
+      return handler.handleAnswerInteraction({
+        id: randomUUID(),
+        type: 'answer_interaction',
+        ...params,
+      })
     },
   }
 }
@@ -353,6 +401,9 @@ export async function apply(
   let transport: FeishuTransport | DingTalkTransport | undefined
   let feishuChannel: FeishuTransport | undefined
   let ingress: IngressService | undefined
+  let interactions: InteractionIngress | undefined
+  let headlessCardChannel: DurableHeadlessCardChannel | undefined
+  const cardConsumers = new CardConsumers()
   let storage: IngressStorage | undefined
   let operatorSocket: OperatorSocketServer | undefined
   let sqlite: SqliteStorageBackend | undefined
@@ -407,6 +458,8 @@ export async function apply(
       }
       const work: Promise<unknown>[] = []
       if (transport) work.push(transport.close().finally(() => { ingressConnected = false }))
+      if (headlessCardChannel) work.push(headlessCardChannel.close())
+      if (interactions) work.push(interactions.close())
       if (ingress) work.push(ingress.close())
       if (pump) work.push(pump)
       // Coordinate active tenant turn drain before persisting cleanShutdown=true in the ledger.
@@ -484,7 +537,33 @@ export async function apply(
     storage = new IngressStorage(await facility.open(ingressDomainSpec))
     await storage.reconcileConfiguredBindings(bindings)
 
-    const inProcessClient = createInProcessTenantClient(runtime)
+    const runtimeHandler: Pick<TenantRuntimeIpcHandler, 'handleListInteractions' | 'handleAnswerInteraction'> = {
+      handleListInteractions: (req) => {
+        const active = ctx.get('imRuntimeHandler')
+        if (!active?.handleListInteractions) {
+          return Promise.resolve({
+            id: randomUUID(),
+            type: 'list_interactions_ack',
+            deliveryKey: req.deliveryKey,
+            approvals: [],
+            questions: [],
+          })
+        }
+        return active.handleListInteractions(req)
+      },
+      handleAnswerInteraction: (req) => {
+        const active = ctx.get('imRuntimeHandler')
+        if (!active?.handleAnswerInteraction) {
+          return Promise.resolve({
+            id: randomUUID(),
+            type: 'answer_interaction_ack',
+            accepted: false,
+          })
+        }
+        return active.handleAnswerInteraction(req)
+      },
+    }
+    const inProcessClient = createInProcessTenantClient(runtime, runtimeHandler)
     const provider: TenantIpcClientProvider = {
       getClient(targetTenantId: TargetTenantId): Promise<TenantDeliveryClient> {
         if (closed) return Promise.reject(new Error('IM single-daemon gateway is closed'))
@@ -509,7 +588,22 @@ export async function apply(
     let sender = deps.replySender
     if (config.channel?.kind === 'feishu') {
       const { kind: _kind, ...settings } = config.channel
-      const channel = new FeishuTransport(settings, acceptor, undefined, feishuDeps)
+      const cardAcceptor = {
+        handleCardAction: (action: NormalizedFeishuCardAction) => {
+          if (closed) return Promise.reject(new Error('IM single-daemon gateway is not accepting card callbacks'))
+          const kind = action.actionValue.kind
+          const isInteractionAction = kind === 'approval' || action.actionName?.startsWith('question_') === true
+          if (isInteractionAction) {
+            if (!interactions) {
+              return Promise.resolve({ success: false, toast: 'Tool approvals are disabled in this deployment.' })
+            }
+            return interactions.handleCardAction(action)
+          }
+          if (headlessCardChannel) return headlessCardChannel.handleCardAction(action)
+          return Promise.resolve({ success: false, toast: '此卡片操作不可用。' })
+        },
+      }
+      const channel = new FeishuTransport(settings, acceptor, cardAcceptor, feishuDeps)
       feishuChannel = channel
       transport = channel
       sender ??= new FeishuReplySender(channel)
@@ -541,6 +635,44 @@ export async function apply(
       maxFutureSkewMs: config.maxFutureSkewMs,
       maxOutboxAttempts: config.maxOutboxAttempts,
     }, storage, provider, sender, projectGroup, audienceLookup)
+
+    if (config.interactions) {
+      if (!feishuChannel) throw new GatewayConfigError('Interactive card publisher requires Feishu channel')
+      const publisher = feishuChannel
+      interactions = new InteractionIngress(
+        await facility.open(publishedInteractionDomain),
+        config.interactions,
+        storage,
+        ingress,
+        (targetTenantId) => {
+          if (closed) return Promise.reject(new Error('IM single-daemon gateway is closed'))
+          if (targetTenantId !== config.targetTenantId) return Promise.reject(new Error(`Unconfigured tenant ${targetTenantId}`))
+          return Promise.resolve(inProcessClient)
+        },
+        (chatId, card) => publisher.sendInteractiveCard(chatId, card),
+      )
+    }
+
+    if (feishuChannel && config.channel?.kind === 'feishu') {
+      const publisher = feishuChannel
+      headlessCardChannel = new DurableHeadlessCardChannel({
+        appId: config.channel.appId,
+        allowedTargetTenantIds: new Set([config.targetTenantId]),
+        workspace: config.cardChannelWorkspace ?? config.ingressStateDirectory,
+        maxCardBytes: config.interactions?.maxCardBytes ?? 32768,
+        explicitBindingKey: config.cardChannelBindingKey,
+        storage,
+        ingress,
+        consumers: cardConsumers,
+        sendCard: (chatId, card) => publisher.sendInteractiveCard(chatId, card),
+      })
+    }
+
+    const sharedCardChannel: CardChannelService = {
+      cardChannel: () => (closed ? undefined : headlessCardChannel?.cardChannel()),
+      registerCardConsumer: (kind, consumer) => cardConsumers.register(kind, consumer),
+    }
+    ctx.provide('cardChannel', sharedCardChannel)
 
     if (config.operatorSocket) {
       const boundStorage = storage
@@ -597,9 +729,11 @@ export async function apply(
         pump = (async () => {
           while (!abort.signal.aborted) {
             let deferralReason: string | undefined
+            const activeInteractions = interactions
+            const pollInteractions = activeInteractions ? () => activeInteractions.pollPending() : undefined
             const deferred = await runIngressDispatchPass(
               () => service.dispatchPending(),
-              undefined,
+              pollInteractions,
               (error) => { deferralReason ??= formatRedactedDiagnosticError(error) },
             )
             if (deferred) ctx.logger.warn(`IM single-daemon deferred dispatch: ${deferralReason ?? 'tenant busy'}`)

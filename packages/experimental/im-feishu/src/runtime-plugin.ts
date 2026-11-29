@@ -46,7 +46,8 @@ function messageText(message: { readonly content: readonly { readonly type: stri
 /** Status, task choice, and recall are host text. A checklist or greeting still reaches the model. */
 function hostRendered(text: string): boolean {
   return text.startsWith('route:status\n') || text.startsWith('route:recall\n') || text.startsWith('route:clarify\n')
-    || text.startsWith('route:withhold\n') || text.startsWith('route:conversation\n已绑定这个桌面。')
+    || text.startsWith('route:withhold\n') || text.startsWith('route:reset\n')
+    || text.startsWith('route:conversation\n已绑定这个桌面。')
 }
 
 function isBenignSessionFlush(error: unknown): boolean {
@@ -60,11 +61,14 @@ function isOnlyBenignSessionFlush(error: unknown): boolean {
 }
 
 declare module '@deepseek-ai/cordis' {
-  interface Context { imRuntime: TenantRuntimeService }
+  interface Context {
+    imRuntime: TenantRuntimeService
+    imRuntimeHandler?: TenantRuntimeIpcHandler
+  }
 }
 
 export const name = 'im-runtime'
-export const inject = ['agents', 'sessions', 'sessionPersistence', 'storage']
+export const inject = ['agents', 'sessions', 'sessionPersistence', 'storage', 'tools']
 
 /** Optional human interactions; absence leaves the Phase 2 runtime without an IM approval answerer. */
 export const runtimeInteractionConfigSchema = z.object({
@@ -538,6 +542,8 @@ export async function apply(ctx: Context, rawConfig: RuntimePluginRawConfig): Pr
         ...(config.resident ? { releaseOnDisconnect: true } : {}) }, undefined, handler)
       await server.listen()
     }
+    // Provide imRuntimeHandler before imRuntime so plugins injecting imRuntime observe the interaction handler on activation.
+    ctx.provide('imRuntimeHandler', handler)
     ctx.provide('imRuntime', service)
   } catch (error) {
     emitFatalDiagnostic('im-runtime', 'IM runtime startup failed', error)

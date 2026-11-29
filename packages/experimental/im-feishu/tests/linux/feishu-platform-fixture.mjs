@@ -43,21 +43,30 @@ export async function apply(ctx, config) {
     assert.equal(url.searchParams.get('receive_id_type'), 'chat_id')
     const payload = JSON.parse(init.body)
     assert.equal(payload.receive_id, 'synthetic-chat')
-    assert.equal(payload.msg_type, 'text')
-    const text = JSON.parse(payload.content).text
-    assert.equal(typeof text, 'string')
+    assert.ok(payload.msg_type === 'text' || payload.msg_type === 'interactive', `Unexpected msg_type: ${payload.msg_type}`)
+    const isCard = payload.msg_type === 'interactive'
+    const text = isCard ? '' : JSON.parse(payload.content).text
+    if (!isCard) assert.equal(typeof text, 'string')
+    const card = isCard ? JSON.parse(payload.content) : null
 
     attempt += 1
     const dropped = typeof config.dropSendPath === 'string' && existsSync(config.dropSendPath)
     if (typeof config.sendAttemptsPath === 'string') {
-      appendFileSync(config.sendAttemptsPath, `${JSON.stringify({ pid: process.pid, attempt, dropped, textLength: text.length })}\n`)
+      appendFileSync(config.sendAttemptsPath, `${JSON.stringify({ pid: process.pid, attempt, dropped, isCard, textLength: text.length })}\n`)
     }
     if (dropped) {
       throw new Error('Synthetic Feishu platform closed before acknowledging send')
     }
     sent += 1
-    emit({ type: 'sent', count: sent, text })
-    return Response.json({ code: 0, msg: 'ok', data: { message_id: `synthetic-m1-reply-${sent}` } })
+    const messageId = isCard ? `synthetic-m2-card-${sent}` : `synthetic-m1-reply-${sent}`
+    if (isCard) {
+      emit({ type: 'card_sent', count: sent, messageId, card })
+    } else if (config.includeMessageId === true) {
+      emit({ type: 'sent', count: sent, messageId, text })
+    } else {
+      emit({ type: 'sent', count: sent, text })
+    }
+    return Response.json({ code: 0, msg: 'ok', data: { message_id: messageId } })
   }
 
   const clientFactory = {
@@ -106,11 +115,38 @@ export async function apply(ctx, config) {
         if (closed || raw.trim() === '') return
         tail = tail.then(async () => {
           const command = JSON.parse(raw)
+          const appId = typeof config.expectedAppId === 'string' ? config.expectedAppId : 'synthetic-app'
+          if (command.type === 'card_action') {
+            const response = await dispatcher.invoke({
+              schema: '2.0',
+              header: {
+                event_id: typeof command.eventId === 'string' ? command.eventId : `card-evt-${Date.now()}`,
+                event_type: 'card.action.trigger',
+                create_time: String(Date.now()),
+                app_id: appId,
+                tenant_key: 'synthetic-org',
+              },
+              event: {
+                operator: { open_id: typeof command.operatorId === 'string' ? command.operatorId : 'synthetic-user' },
+                token: typeof command.token === 'string' ? command.token : 'synthetic-card-token',
+                action: {
+                  tag: 'button',
+                  value: command.actionValue ?? {},
+                  ...(typeof command.actionName === 'string' ? { name: command.actionName } : {}),
+                },
+                context: {
+                  open_message_id: String(command.openMessageId ?? ''),
+                  open_chat_id: 'synthetic-chat',
+                },
+              },
+            })
+            emit({ type: 'card_ack', id: command.id, response })
+            return
+          }
           if (command.type !== 'deliver') return
           const eventId = typeof command.eventId === 'string' && command.eventId.length > 0 ? command.eventId : 'synthetic-event'
           const messageId = typeof command.messageId === 'string' && command.messageId.length > 0 ? command.messageId : 'synthetic-message'
           const inbound = typeof command.text === 'string' ? command.text : 'hello'
-          const appId = typeof config.expectedAppId === 'string' ? config.expectedAppId : 'synthetic-app'
           const result = await dispatcher.invoke({
             schema: '2.0',
             header: {
@@ -130,6 +166,7 @@ export async function apply(ctx, config) {
                 chat_id: 'synthetic-chat',
                 chat_type: 'p2p',
                 message_type: 'text',
+                ...(typeof command.parentId === 'string' ? { parent_id: command.parentId } : {}),
                 content: JSON.stringify({ text: inbound }),
               },
             },

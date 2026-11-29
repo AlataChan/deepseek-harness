@@ -9,7 +9,15 @@ import { isRecoverableWriterBusy } from './ipc.ts'
 import { IngressStorage } from './storage.ts'
 import { listInteractionsResponseSchema } from './interaction-protocol.ts'
 import { parseIngressDeliveryKey } from './delivery-identity.ts'
-import { approvalCard, questionCard, parseQuestionForm } from './interaction-cards.ts'
+import {
+  approvalCard,
+  questionCard,
+  parseQuestionForm,
+  redactApprovalSummary,
+  settledApprovalCard,
+  type ImCardLocale,
+} from './interaction-cards.ts'
+import type { CardCallbackResult } from './card-channel.ts'
 
 const cardSchema = z.discriminatedUnion('kind', [
   listInteractionsResponseSchema.shape.approvals.element.extend({ kind: z.literal('approval') }),
@@ -53,12 +61,44 @@ export interface VerifiedInteractionCallback {
 
 class InteractionUnavailableError extends Error {}
 
+const callbackCopy: Record<ImCardLocale, {
+  readonly unavailable: string
+  readonly unauthorized: string
+  readonly expired: string
+  readonly uncertain: string
+  readonly allowed: string
+  readonly rejected: string
+  readonly reissued: string
+  readonly answered: string
+}> = {
+  en: {
+    unavailable: 'This card action is unavailable.',
+    unauthorized: 'This action is unauthorized for the current binding.',
+    expired: 'This approval card has expired or is no longer pending; no action was executed.',
+    uncertain: 'Approval acknowledgement was lost; status is uncertain and will not auto-retry.',
+    allowed: 'Approved once for this tool call.',
+    rejected: 'Rejected. The tool call was not allowed.',
+    reissued: 'Service restarted; this old card is expired and a fresh approval card was issued.',
+    answered: 'Your answer was accepted.',
+  },
+  zh: {
+    unavailable: '此卡片操作当前不可用。',
+    unauthorized: '当前绑定无权执行此审批操作。',
+    expired: '该审批卡已失效或已结束，未执行任何操作。',
+    uncertain: '审批确认已丢失，状态不确定，不会自动重试。',
+    allowed: '已批准本次操作（单次生效）。',
+    rejected: '已拒绝本次操作。',
+    reissued: '服务已重启，旧审批卡已失效，已为当前待审批调用重新发送新审批卡。',
+    answered: '回答已受理。',
+  },
+}
+
 /** Ingress owns publication; tenant runtime owns the live request and the eventual grant. */
 export class InteractionIngress {
   private readonly cards: KvTable<string, PublishedInteraction>
   private readonly config: InteractionIngressConfig
   private pumping: Promise<void> | undefined
-  private readonly callbacks = new Set<Promise<{ success: boolean }>>()
+  private readonly callbacks = new Set<Promise<CardCallbackResult>>()
   private closed = false
 
   /**
@@ -116,94 +156,210 @@ export class InteractionIngress {
         ...pending.questions.map(card => ({ ...card, kind: 'question' as const }))]
       for (const card of cards) {
         if (this.closed || card.expiresAt <= Date.now()) continue
-        let record = this.cards.get(card.actionId)
-        if (!record) {
-          if (Array.from(this.cards.entries()).length >= this.config.maxRecords) throw new Error('Interaction journal retention exhausted')
-          record = { actionId: card.actionId, deliveryKey: delivery.deliveryKey, operatorId: binding.operatorId,
-            targetTenantId: binding.targetTenantId, card, expiresAt: card.expiresAt,
-            publication: 'pending', messageId: null, decision: 'pending' }
-          await this.cards.put(card.actionId, record)
-        }
-        if (record.deliveryKey !== delivery.deliveryKey || record.operatorId !== binding.operatorId
-          || JSON.stringify(record.card) !== JSON.stringify(card)) throw new Error('Conflicting interaction identity')
-        if (record.publication === 'in_flight') {
-          await this.cards.update(record.actionId, current => ({ ...current, publication: 'unknown' }))
-          continue
-        }
-        if (record.publication !== 'pending') continue
-        const payload = card.kind === 'approval' ? approvalCard(card, this.config.locale) : questionCard(card, this.config.locale)
-        if (Buffer.byteLength(JSON.stringify(payload), 'utf8') > this.config.maxCardBytes) throw new Error('Interaction card exceeds byte limit')
-        await this.cards.update(record.actionId, current => ({ ...current, publication: 'in_flight' }))
-        try {
-          this.assertOpen()
-          const sent = await this.publish(chatId, payload)
-          await this.cards.update(record.actionId, current => ({ ...current, publication: 'sent', messageId: sent.messageId }))
-        } catch (error) {
-          const failed = z.object({ status: z.literal('failed') }).safeParse(error).success
-          await this.cards.update(record.actionId, current => ({ ...current, publication: failed ? 'failed' : 'unknown' }))
-        }
+        await this.publishCardRecord(chatId, delivery.deliveryKey, binding.operatorId, binding.targetTenantId, card)
       }
     })
   }
 
+  private async publishCardRecord(
+    chatId: string,
+    deliveryKey: string,
+    operatorId: string,
+    targetTenantId: string,
+    card: PublishedInteraction['card'],
+  ): Promise<void> {
+    let record = this.cards.get(card.actionId)
+    if (!record) {
+      if (Array.from(this.cards.entries()).length >= this.config.maxRecords) throw new Error('Interaction journal retention exhausted')
+      record = {
+        actionId: card.actionId,
+        deliveryKey,
+        operatorId,
+        targetTenantId,
+        card,
+        expiresAt: card.expiresAt,
+        publication: 'pending',
+        messageId: null,
+        decision: 'pending',
+      }
+      await this.cards.put(card.actionId, record)
+    }
+    if (record.deliveryKey !== deliveryKey || record.operatorId !== operatorId
+      || JSON.stringify(record.card) !== JSON.stringify(card)) throw new Error('Conflicting interaction identity')
+    if (record.publication === 'in_flight') {
+      await this.cards.update(record.actionId, current => ({ ...current, publication: 'unknown' }))
+      return
+    }
+    if (record.publication !== 'pending') return
+    const payload = card.kind === 'approval' ? approvalCard(card, this.config.locale) : questionCard(card, this.config.locale)
+    if (Buffer.byteLength(JSON.stringify(payload), 'utf8') > this.config.maxCardBytes) throw new Error('Interaction card exceeds byte limit')
+    await this.cards.update(record.actionId, current => ({ ...current, publication: 'in_flight' }))
+    try {
+      this.assertOpen()
+      const sent = await this.publish(chatId, payload)
+      await this.cards.update(record.actionId, current => ({ ...current, publication: 'sent', messageId: sent.messageId }))
+    } catch (error) {
+      const failed = z.object({ status: z.literal('failed') }).safeParse(error).success
+      await this.cards.update(record.actionId, current => ({ ...current, publication: failed ? 'failed' : 'unknown' }))
+    }
+  }
+
   /**
    * Route an authenticated callback through the current operator binding.
+   * For stale/post-restart approval taps, never auto-grants; reconciles against the
+   * exact current live pending call under the original authority and reissues a fresh
+   * approval card only when an exact live call is currently pending.
    * @param action - SDK-authenticated event identity and explicit button/form values.
-   * @returns Whether the tenant consumed one exact live request; does not claim execution.
+   * @returns Whether the tenant consumed one exact live request, plus localized toast and replacement card.
    */
-  handleCardAction(action: VerifiedInteractionCallback): Promise<{ success: boolean }> {
-    if (this.closed || this.callbacks.size >= this.config.maxPendingCallbacks) return Promise.resolve({ success: false })
+  handleCardAction(action: VerifiedInteractionCallback): Promise<CardCallbackResult> {
+    if (this.closed || this.callbacks.size >= this.config.maxPendingCallbacks) {
+      return Promise.resolve({ success: false, toast: callbackCopy[this.config.locale].unavailable })
+    }
     const operation = this.answer(action)
     this.callbacks.add(operation)
     void operation.then(() => this.callbacks.delete(operation), () => this.callbacks.delete(operation))
     return operation
   }
 
-  private async answer(action: VerifiedInteractionCallback): Promise<{ success: boolean }> {
-    if (action.actionTag !== 'button') return { success: false }
+  private async answer(action: VerifiedInteractionCallback): Promise<CardCallbackResult> {
+    const labels = callbackCopy[this.config.locale]
+    if (action.actionTag !== 'button') return { success: false, toast: labels.unavailable }
     const approval = z.object({ actionId: z.uuid(), kind: z.literal('approval'), decision: z.enum(['allow', 'reject']) }).strict()
       .safeParse(action.actionValue)
     const questionId = action.actionName?.startsWith('question_') ? action.actionName.slice('question_'.length) : undefined
     const id = approval.success ? approval.data.actionId : questionId
-    if (!id || !z.uuid().safeParse(id).success) return { success: false }
+    if (!id || !z.uuid().safeParse(id).success) return { success: false, toast: labels.unavailable }
     const record = this.cards.get(id)
-    if (!record || record.publication !== 'sent' || record.messageId !== action.openMessageId
-      || record.decision !== 'pending' || record.expiresAt <= Date.now()) return { success: false }
+    if (!record || record.publication !== 'sent' || record.messageId !== action.openMessageId) {
+      return { success: false, toast: labels.unavailable }
+    }
+    if (record.decision !== 'pending' || record.expiresAt <= Date.now()) {
+      return {
+        success: false,
+        toast: labels.expired,
+        ...(record.card.kind === 'approval' ? { card: settledApprovalCard(record.card, this.config.locale, 'expired') } : {}),
+      }
+    }
     try {
       return await this.ingress.withAuthorizedBinding(record.deliveryKey, async (binding) => {
-        if (this.closed) return { success: false }
+        if (this.closed) return { success: false, toast: labels.unavailable }
         const presented = { senderId: action.operatorId, ...(action.operatorIds ? { senderIds: action.operatorIds } : {}) }
         if (binding.provider !== action.provider || binding.appId !== action.appId || binding.tenantId !== action.tenantKey
           || binding.chatId !== action.chatId || !IngressStorage.senderMatches(binding, presented)
-          || binding.operatorId !== record.operatorId || binding.targetTenantId !== record.targetTenantId) return { success: false }
+          || binding.operatorId !== record.operatorId || binding.targetTenantId !== record.targetTenantId) {
+          return { success: false, toast: labels.unauthorized }
+        }
         const response = record.card.kind === 'approval' && approval.success
           ? { kind: 'approval' as const, decision: approval.data.decision }
           : record.card.kind === 'question' && questionId === id
             ? this.questionResponse(record.card, action.formValue) : null
-        if (!response) return { success: false }
+        if (!response) return { success: false, toast: labels.unavailable }
         await this.cards.update(id, (current) => {
           if (current.decision !== 'pending' || Date.now() >= current.expiresAt) throw new InteractionUnavailableError('Interaction was consumed or expired')
           return { ...current, decision: 'in_flight' }
         })
+        let runtime: Pick<TenantIpcClient, 'listInteractions' | 'answerInteraction'>
+        let result: { readonly accepted: boolean }
         try {
-          const runtime = await this.client(parseTargetTenantId(binding.targetTenantId))
+          runtime = await this.client(parseTargetTenantId(binding.targetTenantId))
           this.assertOpen()
           // Family authorization already selected the binding. The runtime actor is the sender stored on the delivery.
           const deliverySender = parseIngressDeliveryKey(record.deliveryKey).senderId
-          const result = await runtime.answerInteraction({ deliveryKey: record.deliveryKey, operatorId: binding.operatorId,
-            actionId: id, actor: { provider: action.provider, appId: action.appId, tenantId: action.tenantKey,
-              chatId: action.chatId, senderId: deliverySender }, response })
+          result = await runtime.answerInteraction({
+            deliveryKey: record.deliveryKey,
+            operatorId: binding.operatorId,
+            actionId: id,
+            actor: {
+              provider: action.provider,
+              appId: action.appId,
+              tenantId: action.tenantKey,
+              chatId: action.chatId,
+              senderId: deliverySender,
+            },
+            response,
+          })
           await this.cards.update(id, current => ({ ...current, decision: result.accepted ? 'accepted' : 'rejected' }))
-          return { success: result.accepted }
         } catch (_error) {
           // The remote decision may have committed; never retry it after uncertain acknowledgement.
           await this.cards.update(id, current => ({ ...current, decision: 'unknown' }))
-          return { success: false }
+          return { success: false, toast: labels.uncertain }
         }
+
+        if (result.accepted) {
+          if (record.card.kind === 'approval' && response.kind === 'approval') {
+            const outcome = response.decision === 'allow' ? 'allowed' : 'rejected'
+            return {
+              success: true,
+              toast: response.decision === 'allow' ? labels.allowed : labels.rejected,
+              card: settledApprovalCard(record.card, this.config.locale, outcome),
+            }
+          }
+          return { success: true, toast: labels.answered }
+        }
+
+        // Rejected by runtime (e.g., daemon restarted or call superseded). Never auto-grant.
+        // Reconcile against the exact current live pending call under original authority and reissue if present.
+        if (record.card.kind === 'approval') {
+          const reissued = await this.reconcileAndReissueApproval(
+            runtime, action.chatId, record, binding.operatorId, binding.targetTenantId,
+          )
+          return {
+            success: false,
+            toast: reissued ? labels.reissued : labels.expired,
+            card: settledApprovalCard(record.card, this.config.locale, reissued ? 'reissued' : 'expired'),
+          }
+        }
+        return { success: false, toast: labels.expired }
       })
     } catch (error) {
-      if (error instanceof OperatorBindingUnavailableError || error instanceof InteractionUnavailableError) return { success: false }
+      if (error instanceof OperatorBindingUnavailableError || error instanceof InteractionUnavailableError) {
+        return { success: false, toast: labels.expired }
+      }
       throw error
+    }
+  }
+
+  private async reconcileAndReissueApproval(
+    runtime: Pick<TenantIpcClient, 'listInteractions' | 'answerInteraction'>,
+    chatId: string,
+    stale: PublishedInteraction,
+    operatorId: string,
+    targetTenantId: string,
+  ): Promise<boolean> {
+    const staleCard = stale.card
+    if (staleCard.kind !== 'approval') return false
+    // Exact reissue requires durable call, session, and receipt request identity.
+    // Already-published cards lacking these fields fail closed as expired without speculative reissue.
+    if (typeof staleCard.callId !== 'string' || staleCard.callId.length === 0
+      || typeof staleCard.sessionId !== 'string' || staleCard.sessionId.length === 0
+      || typeof staleCard.receiptRequestId !== 'string' || staleCard.receiptRequestId.length === 0) {
+      return false
+    }
+    try {
+      const live = await runtime.listInteractions(stale.deliveryKey, operatorId)
+      const now = Date.now()
+      const staleSummary = staleCard.summary === null ? null : redactApprovalSummary(staleCard.summary)
+      const exactMatches = live.approvals.filter(candidate => candidate.actionId !== stale.actionId
+        && candidate.callId === staleCard.callId
+        && candidate.sessionId === staleCard.sessionId
+        && candidate.receiptRequestId === staleCard.receiptRequestId
+        && candidate.toolName === staleCard.toolName
+        && (candidate.summary === null ? null : redactApprovalSummary(candidate.summary)) === staleSummary
+        && candidate.canAllow === staleCard.canAllow
+        && candidate.canAllow
+        && candidate.expiresAt > now)
+      if (exactMatches.length !== 1) return false
+      const [exactMatch] = exactMatches
+      if (!exactMatch) return false
+      await this.publishCardRecord(chatId, stale.deliveryKey, operatorId, targetTenantId, {
+        ...exactMatch,
+        kind: 'approval',
+      })
+      return true
+    } catch (_error) {
+      // Best-effort reconciliation must never mask rejection of the stale pre-restart card.
+      return false
     }
   }
 

@@ -31,8 +31,8 @@ export interface RouteFacts {
   readonly quotedDeliveryKey?: string
   /** Task that produced the quoted result, already checked against the current grant. */
   readonly quotedTaskId?: string
-  /** Question this quote addresses, including one that was already accepted or has expired. */
-  readonly quotedQuestion?: { readonly state: 'pending' | 'accepted' | 'expired' }
+  /** Question this quote addresses, including one that was already accepted, cancelled, or expired. */
+  readonly quotedQuestion?: { readonly state: 'pending' | 'accepted' | 'cancelled' | 'expired' }
   readonly grant: 'owner' | 'reader' | 'absent'
   /** Absent means the private assistant route. Group facts must already omit private titles. */
   readonly channel?: 'private' | 'group'
@@ -61,9 +61,10 @@ export type RouteDecision =
   }
   | { readonly kind: 'clarify'; readonly choices: readonly VisibleTaskChoice[] }
   | { readonly kind: 'answer'; readonly questionId: string; readonly taskId: string; readonly prompt: string }
+  | { readonly kind: 'reset_conversation'; readonly prompt: string }
 
 interface Proposal {
-  readonly action: 'new' | 'continue' | 'status' | 'conversation' | 'recall' | 'answer' | 'refresh' | 'invalid'
+  readonly action: 'new' | 'continue' | 'status' | 'conversation' | 'recall' | 'answer' | 'refresh' | 'reset_conversation' | 'invalid'
   readonly prompt: string
   readonly taskId?: string
   readonly greeting: boolean
@@ -108,6 +109,11 @@ export function decideRoute(facts: RouteFacts): RouteDecision {
   if (proposal.action === 'invalid') return { kind: 'reject', reason: proposal.reason ?? 'Intent was not accepted' }
   if (facts.grant === 'absent') return { kind: 'reject', reason: 'Project grant is not current' }
   if (proposal.action === 'refresh') return { kind: 'refresh' }
+  if (proposal.action === 'reset_conversation') return { kind: 'reset_conversation', prompt: proposal.prompt }
+  // Quoted replies to consumed, cancelled, or expired questions always fail closed without reopening settled tasks.
+  if (facts.quotedQuestion !== undefined && facts.quotedQuestion.state !== 'pending') {
+    return { kind: 'reject', reason: 'Quoted question was already answered, cancelled, or expired' }
+  }
   if (proposal.action === 'answer') return answerCommand(proposal, facts)
   // A second checklist is independent of a fact that is already waiting.
   if (proposal.action === 'new' && facts.pending.some(question => question.purpose === 'missing-fact')) return newTask(proposal, facts)
@@ -130,6 +136,10 @@ function decideGroup(facts: RouteFacts): RouteDecision {
   if (proposal.action === 'invalid') return { kind: 'reject', reason: proposal.reason ?? 'Intent was not accepted' }
   if (facts.grant === 'absent') return { kind: 'reject', reason: 'Project grant is not current' }
   if (proposal.action === 'refresh') return { kind: 'reject', reason: 'Refresh is not a group request' }
+  if (proposal.action === 'reset_conversation') return { kind: 'reject', reason: '/new is only supported in private DM conversations' }
+  if (facts.quotedQuestion !== undefined && facts.quotedQuestion.state !== 'pending') {
+    return { kind: 'reject', reason: 'Quoted question was already answered, cancelled, or expired' }
+  }
   if (proposal.greeting) return { kind: 'conversation', route: 'conversation', prompt: proposal.prompt }
   if (proposal.action === 'answer') return answerCommand(proposal, facts)
   if (proposal.action === 'status') return { kind: 'conversation', route: 'status', prompt: proposal.prompt }
@@ -160,6 +170,9 @@ function classifyUtterance(text: string): Proposal {
     const json = newline < 0 ? body : body.slice(0, newline)
     const rest = newline < 0 ? trimmed : body.slice(newline + 1)
     return proposalFromModel(json, rest === '' ? trimmed : rest)
+  }
+  if (trimmed === '/new') {
+    return { action: 'reset_conversation', prompt: trimmed, greeting: false, explicit: true }
   }
   if (trimmed === 'im-op:refresh' || trimmed.startsWith('im-op:refresh\n')) {
     return { action: 'refresh', prompt: trimmed, greeting: false, explicit: true }
@@ -256,7 +269,7 @@ function ordinaryReply(proposal: Proposal, facts: RouteFacts): RouteDecision {
   const quotesSomething = facts.quotedMessageId !== undefined || facts.quotedDeliveryKey !== undefined
   if (quotesSomething && questions.length === 0) {
     if (facts.quotedQuestion !== undefined && facts.quotedQuestion.state !== 'pending') {
-      return { kind: 'reject', reason: 'Quoted question was already answered or expired' }
+      return { kind: 'reject', reason: 'Quoted question was already answered, cancelled, or expired' }
     }
     if (facts.pending.length > 0) return { kind: 'reject', reason: 'Reply does not select one pending question' }
     return quotedContinuation(proposal, facts)

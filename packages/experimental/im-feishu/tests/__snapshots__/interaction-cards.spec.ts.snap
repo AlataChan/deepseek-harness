@@ -7,14 +7,21 @@ exports[`IM card presentation > renders localized approval and question cards in
       {
         "tag": "div",
         "text": {
-          "content": "fixture",
+          "content": "Tool: fixture",
           "tag": "plain_text",
         },
       },
       {
         "tag": "div",
         "text": {
-          "content": "Change fixture",
+          "content": "Summary: Change fixture",
+          "tag": "plain_text",
+        },
+      },
+      {
+        "tag": "div",
+        "text": {
+          "content": "Single-use for this exact pending tool call only. Pre-restart taps never auto-execute.",
           "tag": "plain_text",
         },
       },
@@ -62,8 +69,9 @@ exports[`IM card presentation > renders localized approval and question cards in
     "enable_forward": false,
   },
   "header": {
+    "template": "orange",
     "title": {
-      "content": "Permission request",
+      "content": "Tool approval required",
       "tag": "plain_text",
     },
   },
@@ -154,14 +162,21 @@ exports[`IM card presentation > renders localized approval and question cards in
       {
         "tag": "div",
         "text": {
-          "content": "fixture",
+          "content": "操作工具：fixture",
           "tag": "plain_text",
         },
       },
       {
         "tag": "div",
         "text": {
-          "content": "Change fixture",
+          "content": "操作摘要：Change fixture",
+          "tag": "plain_text",
+        },
+      },
+      {
+        "tag": "div",
+        "text": {
+          "content": "说明：仅批准当前这一次待执行调用；若服务重启，旧审批卡自动失效且不会直接触发执行。",
           "tag": "plain_text",
         },
       },
@@ -209,8 +224,9 @@ exports[`IM card presentation > renders localized approval and question cards in
     "enable_forward": false,
   },
   "header": {
+    "template": "orange",
     "title": {
-      "content": "操作审批",
+      "content": "工具操作审批",
       "tag": "plain_text",
     },
   },

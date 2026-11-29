@@ -38,7 +38,7 @@ dsh plugin --profile <name> remove @deepseek-ai/dsh-experimental-session-decisio
 | 字段 | 默认值 | 含义 |
 |---|---|---|
 | `enabled` | `true` | 功能开关；禁用的服务不打开存储域也不受理任何答案 |
-| `feishuEnabled` | `false` | 通过桌面现有 IM 连接发送选择题通知；需要 `desktopIm` 和会话持久化服务 |
+| `feishuEnabled` | `false` | 通过共享 `cardChannel` 服务（由桌面 IM 或无头飞书提供）发送选择题通知；需要 `cardChannel` 和会话持久化服务 |
 | `defaultTtlMs` | `86400000` | 问题默认有效期（24 小时） |
 | `closedRetentionMs` | `2592000000` | 已关闭记录保留期（30 天） |
 | `maxRecords` | `1000` | 保留记录上限（含未决与已关闭） |

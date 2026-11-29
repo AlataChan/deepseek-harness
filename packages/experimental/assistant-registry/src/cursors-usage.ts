@@ -167,29 +167,38 @@ export class ScopedSessionQueryAdapter {
 
   /**
    * Resolve all permitted session IDs under the specified scope.
+   * When `allowedSessionIds` is provided, it acts as a hard person/caller ceiling:
+   * `profileId`, `conversationId`, and `teamId` constrain within that ceiling and never widen it.
    * @param auth - scope authorization parameters.
    * @returns set of permitted session identifiers.
    */
   async resolvePermittedSessions(auth: ScopedQueryAuthorization): Promise<Set<SessionId>> {
-    const permitted = new Set<SessionId>()
+    const explicitCeiling = auth.allowedSessionIds !== undefined
+      ? new Set<SessionId>(auth.allowedSessionIds)
+      : undefined
+    const hasCatalogScope = auth.conversationId !== undefined
+      || auth.profileId !== undefined
+      || auth.teamId !== undefined
 
-    if (auth.allowedSessionIds) {
-      for (const id of auth.allowedSessionIds) permitted.add(id)
+    if (!hasCatalogScope) {
+      return explicitCeiling ?? new Set<SessionId>()
     }
 
     const catalog = await this.catalogResolver()
-    if (!catalog) return permitted
+    if (!catalog) return new Set<SessionId>()
+
+    const catalogPermitted = new Set<SessionId>()
 
     if (auth.conversationId) {
       const conv = catalog.getConversation(auth.conversationId)
-      if (conv) permitted.add(conv.rootSessionId)
+      if (conv) catalogPermitted.add(conv.rootSessionId)
     }
 
     if (auth.profileId) {
       const allConvs = catalog.listConversations()
       for (const conv of allConvs) {
         if (conv.profileId === auth.profileId && conv.archivedAt === undefined) {
-          permitted.add(conv.rootSessionId)
+          catalogPermitted.add(conv.rootSessionId)
         }
       }
     }
@@ -197,20 +206,26 @@ export class ScopedSessionQueryAdapter {
     if (auth.teamId) {
       const team = catalog.getTeam(auth.teamId)
       if (team && team.leadSessionId) {
-        permitted.add(team.leadSessionId)
+        catalogPermitted.add(team.leadSessionId)
       }
       const seats = catalog.listSeats(auth.teamId)
       for (const seat of seats) {
         if (seat.retiredAt === undefined) {
-          if (seat.activeInstanceId) permitted.add(seat.activeInstanceId)
+          if (seat.activeInstanceId) catalogPermitted.add(seat.activeInstanceId)
           for (const instId of seat.runtimeInstances) {
-            permitted.add(instId)
+            catalogPermitted.add(instId)
           }
         }
       }
     }
 
-    return permitted
+    if (explicitCeiling === undefined) return catalogPermitted
+
+    const intersected = new Set<SessionId>()
+    for (const id of catalogPermitted) {
+      if (explicitCeiling.has(id)) intersected.add(id)
+    }
+    return intersected
   }
 
   /**

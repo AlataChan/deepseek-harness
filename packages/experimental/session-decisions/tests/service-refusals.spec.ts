@@ -135,8 +135,8 @@ it('stops timers and observers when optional channel activation fails after the 
         agent.session.append('model/selection', { provider: 'unit', model: 'unit' })
         await ctx.sessions.flush(agent.session)
       } finally { await domain.close() }
-      ctx.provide('desktopIm', { cardChannel: () => undefined,
-        registerCardConsumer() { throw new Error('card consumer already registered') } } as never)
+      ctx.provide('cardChannel', { cardChannel: () => undefined,
+        registerCardConsumer() { throw new Error('card consumer already registered') } })
       baselineTimers = vi.getTimerCount()
     } })
     expect(await h.service.status()).toMatchObject({ available: false })

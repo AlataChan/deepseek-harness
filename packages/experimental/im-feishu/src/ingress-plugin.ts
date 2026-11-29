@@ -19,6 +19,8 @@ import { FeishuTransport, feishuTransportConfigSchema, type FeishuTransportDepen
 import { FeishuReplySender, DingTalkReplySender } from './reply-senders.ts'
 import type { IngressDurableAcceptor, TargetTenantId } from './types.ts'
 import { InteractionIngress, interactionIngressConfigSchema, publishedInteractionDomain } from './interaction-ingress.ts'
+import { CardConsumers, type CardChannelService, type NormalizedFeishuCardAction } from './card-channel.ts'
+import { DurableHeadlessCardChannel } from './headless-card-channel.ts'
 import { isPublicationApprovalCardAction } from './publication-card.ts'
 import { PublicationIngressBridge, ingressPublicationConfigSchema } from './publication-ingress.ts'
 import {
@@ -112,6 +114,10 @@ export const ingressPluginConfigSchema = z.object({
   tenants: z.record(z.string().min(1), tenantConnectionConfigSchema), channel: imChannelConfigSchema.optional(),
   operatorBindings: z.array(operatorBindingSchema).optional(),
   interactions: interactionIngressConfigSchema.optional(),
+  /** Canonical workspace path advertised on the shared `cardChannel` service when Feishu is enabled. */
+  cardChannelWorkspace: z.string().min(1).optional(),
+  /** Optional explicit durable binding key scoping the shared headless `cardChannel` recipient. */
+  cardChannelBindingKey: z.string().min(1).optional(),
   /** Opt-in Stage 3 widened text publication bridge; independent of optional tool approvals. */
   publication: ingressPublicationConfigSchema.optional(),
   ownerNotices: ownerNoticePluginConfigSchema.optional(),
@@ -194,6 +200,8 @@ export async function apply(ctx: Context, rawConfig: IngressPluginRawConfig,
   let transport: FeishuTransport | DingTalkTransport | undefined
   let ingress: IngressService | undefined
   let interactions: InteractionIngress | undefined
+  let headlessCardChannel: DurableHeadlessCardChannel | undefined
+  const cardConsumers = new CardConsumers()
   let publicationBridge: PublicationIngressBridge | undefined
   let feishuChannel: FeishuTransport | undefined
   let sqlite: SqliteStorageBackend | undefined
@@ -222,6 +230,7 @@ export async function apply(ctx: Context, rawConfig: IngressPluginRawConfig,
       try { cancelReady?.() } catch (error) { registrationErrors.push(error) }
       const work: Promise<unknown>[] = [...connecting.values()]
       if (transport) work.push(transport.close())
+      if (headlessCardChannel) work.push(headlessCardChannel.close())
       if (interactions) work.push(interactions.close())
       if (publicationBridge) work.push(publicationBridge.close())
       if (ingress) work.push(ingress.close())
@@ -314,8 +323,8 @@ export async function apply(ctx: Context, rawConfig: IngressPluginRawConfig,
     let sender = deps.replySender
     if (config.channel?.kind === 'feishu') {
       const { kind: _kind, ...settings } = config.channel
-      const cardAcceptor = config.interactions || config.publication ? {
-        handleCardAction: (action: Parameters<InteractionIngress['handleCardAction']>[0], rawEvent?: unknown) => {
+      const cardAcceptor = {
+        handleCardAction: (action: NormalizedFeishuCardAction, rawEvent?: unknown) => {
           if (closed) return Promise.reject(new Error('IM interactions are not accepting callbacks'))
           if (isPublicationApprovalCardAction(action.actionValue)) {
             if (!publicationBridge) {
@@ -323,12 +332,18 @@ export async function apply(ctx: Context, rawConfig: IngressPluginRawConfig,
             }
             return publicationBridge.handleRawCardAction(rawEvent)
           }
-          if (!interactions) {
-            return Promise.resolve({ success: false, toast: 'Tool approvals are disabled in this deployment.' })
+          const kind = action.actionValue.kind
+          const isInteractionAction = kind === 'approval' || action.actionName?.startsWith('question_') === true
+          if (isInteractionAction) {
+            if (!interactions) {
+              return Promise.resolve({ success: false, toast: 'Tool approvals are disabled in this deployment.' })
+            }
+            return interactions.handleCardAction(action)
           }
-          return interactions.handleCardAction(action)
+          if (headlessCardChannel) return headlessCardChannel.handleCardAction(action)
+          return Promise.resolve({ success: false, toast: '此卡片操作不可用。' })
         },
-      } : undefined
+      }
       const channel = new FeishuTransport(settings, acceptor, cardAcceptor, deps.feishu)
       feishuChannel = channel
       transport = channel
@@ -368,6 +383,25 @@ export async function apply(ctx: Context, rawConfig: IngressPluginRawConfig,
       maxEventAgeMs: config.maxEventAgeMs, maxFutureSkewMs: config.maxFutureSkewMs,
       maxOutboxAttempts: config.maxOutboxAttempts,
     }, storage, provider, sender, projectGroup, audienceLookup, publicationBridge)
+    if (feishuChannel && config.channel?.kind === 'feishu') {
+      const publisher = feishuChannel
+      headlessCardChannel = new DurableHeadlessCardChannel({
+        appId: config.channel.appId,
+        allowedTargetTenantIds: new Set(Object.keys(config.tenants)),
+        workspace: config.cardChannelWorkspace ?? config.stateDirectory,
+        maxCardBytes: config.interactions?.maxCardBytes ?? 32768,
+        explicitBindingKey: config.cardChannelBindingKey,
+        storage,
+        ingress,
+        consumers: cardConsumers,
+        sendCard: (chatId, card) => publisher.sendInteractiveCard(chatId, card),
+      })
+    }
+    const sharedCardChannel: CardChannelService = {
+      cardChannel: () => (closed ? undefined : headlessCardChannel?.cardChannel()),
+      registerCardConsumer: (kind, consumer) => cardConsumers.register(kind, consumer),
+    }
+    ctx.provide('cardChannel', sharedCardChannel)
     if (config.interactions) {
       if (!feishuChannel) throw new Error('Interactive card publisher is unavailable')
       const publisher = feishuChannel

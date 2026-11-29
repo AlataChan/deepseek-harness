@@ -1,6 +1,5 @@
 /** Feishu publication and authentication over real question storage and Session admission. */
-import { CardConsumers,CardPublishRefusal,OwnedCardChannel,parseCardGeneration } from '@deepseek-ai/dsh-experimental-im-feishu/card-channel'
-import type { CardChannel,CardChannelBinding,NormalizedFeishuCardAction } from '@deepseek-ai/dsh-experimental-im-feishu/desktop'
+import { CardConsumers, CardPublishRefusal, OwnedCardChannel, parseCardGeneration, type CardChannel, type CardChannelBinding, type NormalizedFeishuCardAction } from '@deepseek-ai/dsh-experimental-im-feishu/card-channel'
 import { TenantReceiptStorage } from '@deepseek-ai/dsh-experimental-im-feishu'
 import { randomUUID } from 'node:crypto'
 import { describe,expect,it,vi } from 'vitest'
@@ -16,7 +15,7 @@ async function world(config: { closedRetentionMs?: number } = {}) {
   let live: CardChannel | undefined = owned
   const model = new ReplyAdapter()
   const h = await admissionHarness({ feishuEnabled: true, ...config }, { persistent: true, model, beforeService(ctx) {
-    ctx.provide('desktopIm', { cardChannel: () => live, registerCardConsumer: consumers.register.bind(consumers) } as never)
+    ctx.provide('cardChannel', { cardChannel: () => live, registerCardConsumer: consumers.register.bind(consumers) })
   } })
   async function question(sessionId = SESSION) {
     return h.service.create({ sessionId, question: 'Select database', choices: ['SQLite', 'Postgres'] })
@@ -107,6 +106,31 @@ describe('Feishu question publication and admission', () => {
     expect(result.success).toBe(false)
     if (state !== 'revoked') expect(JSON.stringify(result.card)).not.toContain('"tag":"button"')
     expect(h.followup).not.toHaveBeenCalled()
+  })
+
+  it('keeps durable single-use clarification answers separate from tool approvals on the same shared CardChannel', async () => {
+    const h = await world()
+    const approvalCalls = vi.fn(async () => ({ success: true, toast: 'approval-handled' }))
+    const unregisterApproval = h.consumers.register('approval', approvalCalls)
+    try {
+      const { action, q } = await h.published()
+      const approvalTap: NormalizedFeishuCardAction = {
+        ...action,
+        actionValue: { kind: 'approval', actionId: randomUUID(), decision: 'allow' },
+      }
+      const approvalResult = await h.owned.handleCardAction(approvalTap)
+      expect(approvalResult).toEqual({ success: true, toast: 'approval-handled' })
+      expect(approvalCalls).toHaveBeenCalledTimes(1)
+      expect(h.followup).not.toHaveBeenCalled()
+      expect(await h.service.get(q.decisionId)).toMatchObject({ lifecycle: 'open', answerIndex: 'none' })
+
+      const questionResult = await h.owned.handleCardAction(action)
+      expect(questionResult.success).toBe(true)
+      expect(approvalCalls).toHaveBeenCalledTimes(1)
+      expect(h.followup).toHaveBeenCalledTimes(1)
+    } finally {
+      unregisterApproval()
+    }
   })
 })
 

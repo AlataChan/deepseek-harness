@@ -38,7 +38,7 @@ The package's `dsh.bundle.patch` applies two layers at reconcile: the Host patch
 | Field | Default | Meaning |
 |---|---|---|
 | `enabled` | `true` | Feature switch; a disabled service opens no domain and admits nothing |
-| `feishuEnabled` | `false` | Opt in to finite-choice notifications through the configured desktop IM connection; requires `desktopIm` and Session persistence |
+| `feishuEnabled` | `false` | Opt in to finite-choice notifications through the shared `cardChannel` service (provided by Desktop IM or headless Feishu); requires `cardChannel` and Session persistence |
 | `defaultTtlMs` | `86400000` | Default question lifetime (24 h) |
 | `closedRetentionMs` | `2592000000` | Closed-record retention (30 d) |
 | `maxRecords` | `1000` | Maximum retained records (open and closed) |

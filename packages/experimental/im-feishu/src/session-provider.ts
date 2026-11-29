@@ -313,6 +313,51 @@ export class TenantAgentSessionProvider implements AgentSessionProvider {
   }
 
   /**
+   * Rotate one conversational DM mapping to a fresh SessionId without disturbing
+   * any detached task sessions or active task handles.
+   *
+   * @param conversationKey - Conversational DM key (`dm:<assistantId>:<personKey>`).
+   * @param operatorId - Authorized operator identifier owning this conversation.
+   * @returns Previous session identifier (if any) and the newly persisted session identifier.
+   */
+  async rotateConversation(
+    conversationKey: string,
+    operatorId: OperatorId,
+  ): Promise<{ readonly previousSessionId: string | null; readonly nextSessionId: SessionId }> {
+    const existing = this.conversationsTable.get(conversationKey)
+    if (existing && existing.operatorId !== operatorId) {
+      throw new Error(
+        `Conversation operator mismatch: mapped to '${existing.operatorId}', requested by '${operatorId}'`,
+      )
+    }
+    const previousSessionId = existing?.sessionId ?? null
+    if (previousSessionId !== null) {
+      this.ownedSessions.add(previousSessionId)
+    }
+    const active = this.handles.get(conversationKey)
+    if (active) {
+      try {
+        await this.flushSession(active.agent.session.id)
+      } catch (error) {
+        if (!(error instanceof SessionFlushDetachedError || error instanceof SessionFlushClosedError)) throw error
+      }
+      this.handles.delete(conversationKey)
+      await active.dispose()
+    }
+    const nextSessionId = SessionId(randomUUID())
+    const now = new Date().toISOString()
+    await this.conversationsTable.put(conversationKey, {
+      conversationKey,
+      sessionId: nextSessionId,
+      operatorId,
+      createdAt: now,
+      updatedAt: now,
+    })
+    this.ownedSessions.add(nextSessionId)
+    return { previousSessionId, nextSessionId }
+  }
+
+  /**
    * Asynchronously read the durable session log snapshot for receipt reconciliation.
    * Requires strict ownership against durable mappings, checks persistence stat,
    * reads up to maxReconciliationEvents + 1, and always closes the handle in finally.
