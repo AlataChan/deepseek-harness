@@ -1,0 +1,56 @@
+# One private Feishu assistant for tenant A. Secrets stay in the ingress environment.
+- id: im-runtime
+  config:
+    tenantId: tenant-a
+    workspaceId: workspace-a
+    operatorIds: [operator-feishu-a]
+    stateDirectory: /var/lib/dsh-im/a/state
+    cwd: /var/lib/dsh-im/a/workspace
+    useSystemdStdio: false
+    resident: true
+    systemdListenFd: true
+    shutdownTimeoutMs: 10000
+    maxActiveDeliveries: 1
+    intakeAcknowledgements: true
+    modelSelection:
+      provider: deepseek-official
+      model: deepseek-flash
+    assistant:
+      assistantId: assistant-a
+      chatId: synthetic-chat
+      projectCode: project-a
+      person:
+        provider: feishu
+        appId: synthetic-app
+        tenantId: synthetic-org
+        family: open_id
+        value: synthetic-user
+    project:
+      projectCode: project-a
+      sourcePath: /var/lib/dsh-im/a/source
+      publishRoot: /var/lib/dsh-im/a/publish
+      guidelinesFile: guidelines.md
+      owners:
+        - provider: feishu
+          appId: synthetic-app
+          tenantId: synthetic-org
+          family: open_id
+          value: synthetic-user
+      readers: []
+
+- insert:
+    - id: assistant-registry
+      name: '@deepseek-ai/dsh-experimental-assistant-registry'
+      config:
+        lockPath: /var/lib/dsh-im/a/home/storages/assistants.lock
+        autoOpen: true
+        enableMemoryInjection: false
+        deploymentAllowedTools: [ask_user_question, read, write, edit]
+        deploymentAllowTerminal: false
+        deploymentAllowSubagents: false
+    - id: tool-ask-user
+      name: '@deepseek-ai/dsh-tool-ask-user'
+      config:
+        mode: timed
+        timeout: 30
+        useConfiguredTimeout: true

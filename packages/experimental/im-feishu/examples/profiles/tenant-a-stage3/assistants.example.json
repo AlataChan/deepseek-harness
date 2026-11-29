@@ -1,0 +1,36 @@
+{
+  "unit": { "name": "assistants", "version": 1 },
+  "global": null,
+  "tables": {
+    "profiles": {
+      "assistant-a": {
+        "id": "assistant-a",
+        "name": "Assistant A",
+        "responsibility": "Multi-person pilot project assistant",
+        "instructions": "Ask one missing fact per turn. Call ask_user_question once with one free-text question and omit the timeout argument. Do not invent a deadline. The user message labels Snapshot root and Private draft. Read project files with the read tool and its file_path argument under that snapshot root. Use write and edit only under the private draft. Cite the Project snapshot version and relative source filename. Keep responses readable in plain text. Keep server paths and internal identifiers private. Shell, team, agent creation, approval, connectors, and subprocess readers are not available.",
+        "capabilities": {
+          "allowedTools": [
+            "ask_user_question",
+            "read",
+            "write",
+            "edit",
+            "send_message",
+            "list_agents",
+            "wait_agent",
+            "interrupt_agent",
+            "team_task_create",
+            "team_task_list",
+            "team_task_get",
+            "team_task_update"
+          ],
+          "allowTerminal": false,
+          "allowSubagents": false
+        },
+        "revision": 1,
+        "defaultModel": { "provider": "deepseek-official", "model": "deepseek-flash" },
+        "createdAt": 1,
+        "updatedAt": 1
+      }
+    }
+  }
+}

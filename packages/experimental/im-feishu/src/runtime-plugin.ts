@@ -1,23 +1,63 @@
 /** Tenant process lifetime: durable sessions, receipt reconciliation and one explicit IPC transport. */
+import { mkdir } from 'node:fs/promises'
 import { join } from 'node:path'
+import { setTimeout as delay } from 'node:timers/promises'
 import { z } from 'zod'
 import type { Context } from '@deepseek-ai/cordis'
-import { DomainFacility } from '@deepseek-ai/dsh-storage-domain'
+import { DomainFacility, type Domain } from '@deepseek-ai/dsh-storage-domain'
 import { SqliteStorageBackend } from '@deepseek-ai/dsh-storage-sqlite'
 import type {} from '@deepseek-ai/dsh-cmdline'
 import type {} from '@deepseek-ai/dsh-session-persistence'
+import type {} from '@deepseek-ai/dsh-tools'
+import type {} from '@deepseek-ai/dsh-llm'
+import { SessionId } from '@deepseek-ai/dsh-session'
+import { identifierFamilies, personKey, TaskAdmissionError } from './person-identity.ts'
+import { ClarificationStore, clarificationDomainSpec } from './clarification-store.ts'
+import { linesFromEvents, recallExcerpt } from './private-recall.ts'
+import { decideTaskTool, PRIVATE_PILOT_TOOLS, TEAM_LEAD_PILOT_TOOLS, TEAM_SEAT_PILOT_TOOLS } from './task-tool-gate.ts'
+import { bindFactQuestions } from './fact-question.ts'
+import { TaskAuthority, taskDomainSpec } from './task-authority.ts'
+import { readAudienceFile } from './group-audience.ts'
+import { ProviderRequestGate } from './provider-request-gate.ts'
+import { TeamExecution, teamDomainSpec, type TeamRoomProjection, type TeamRosterConfig } from './team-execution.ts'
+import { openParticipantRoom } from './participant-room-gateway.ts'
+import { ParticipantRoomTlsServer, participantRoomTlsConfigSchema } from './participant-room-tls.ts'
 import { TenantReceiptStorage, tenantReceiptDomainSpec } from './storage.ts'
-import { TenantRuntimeService } from './runtime-service.ts'
-import { TenantIpcSession, TenantIpcServer, type TenantRuntimeIpcHandler,
+import { TenantRuntimeService, type PrivateRouteServices, type TeamSessionHooks } from './runtime-service.ts'
+import { emitFatalDiagnostic } from './fatal-diagnostics.ts'
+import { IpcNotAdmittedError, TenantIpcSession, TenantIpcServer, readSystemdListeningFd, type TenantRuntimeIpcHandler,
   DEFAULT_HANDSHAKE_TIMEOUT_MS, DEFAULT_REQUEST_TIMEOUT_MS, MAX_FRAME_BYTES,
   DEFAULT_MAX_ACTIVE_OPERATIONS, DEFAULT_MAX_BUFFERED_BYTES } from './ipc.ts'
 import { ImWriterLease } from './writer-lease.ts'
 import { parseOperatorId, parseTargetTenantId } from './types.ts'
-import { createTenantAgentSessionProvider, type TenantAgentSessionProvider } from './session-provider.ts'
+import { createTenantAgentSessionProvider, SessionFlushClosedError, SessionFlushDetachedError, type TenantAgentSessionProvider } from './session-provider.ts'
 import { ApprovalActionStore, approvalActionDomain, approvalActionConfigSchema } from './approval-actions.ts'
 import { TenantApprovalBroker } from './approval-broker.ts'
 import { TenantQuestionBroker, questionActionDomain, questionBrokerConfigSchema } from './question-broker.ts'
 import { TenantInteractionHandler } from './interaction-handler.ts'
+import { RuntimePublicationService, runtimePublicationConfigSchema } from './publication-runtime.ts'
+import { textPublicationDomainSpec } from './publication-storage.ts'
+import { releaseAfterQuiescence } from './shutdown-barrier.ts'
+
+function messageText(message: { readonly content: readonly { readonly type: string; readonly text?: string }[] }): string {
+  return message.content.flatMap(block => block.type === 'text' && block.text !== undefined ? [block.text] : []).join('\n')
+}
+
+/** Status, task choice, and recall are host text. A checklist or greeting still reaches the model. */
+function hostRendered(text: string): boolean {
+  return text.startsWith('route:status\n') || text.startsWith('route:recall\n') || text.startsWith('route:clarify\n')
+    || text.startsWith('route:withhold\n') || text.startsWith('route:conversation\n已绑定这个桌面。')
+}
+
+function isBenignSessionFlush(error: unknown): boolean {
+  return error instanceof SessionFlushDetachedError || error instanceof SessionFlushClosedError
+}
+
+function isOnlyBenignSessionFlush(error: unknown): boolean {
+  if (isBenignSessionFlush(error)) return true
+  // A generic Error is not opened. Only a nonempty aggregate of benign leaves, including nested aggregates, qualifies.
+  return error instanceof AggregateError && error.errors.length > 0 && error.errors.every(isOnlyBenignSessionFlush)
+}
 
 declare module '@deepseek-ai/cordis' {
   interface Context { imRuntime: TenantRuntimeService }
@@ -31,6 +71,14 @@ export const runtimeInteractionConfigSchema = z.object({
   approvals: approvalActionConfigSchema, questions: questionBrokerConfigSchema,
   maxTrackedCalls: z.number().int().positive(),
 }).strict()
+const verifiedPersonConfigSchema = z.object({
+  provider: z.literal('feishu'),
+  appId: z.string().min(1),
+  tenantId: z.string().min(1),
+  family: z.enum(identifierFamilies),
+  value: z.string().min(1),
+}).strict()
+
 /** Explicit runtime identity, private directories, transport and bounded-work settings. */
 export const runtimePluginConfigSchema = z.object({
   tenantId: z.string().min(1), operatorIds: z.array(z.string().min(1)).min(1),
@@ -43,12 +91,71 @@ export const runtimePluginConfigSchema = z.object({
   maxActiveOperations: z.number().int().positive().default(DEFAULT_MAX_ACTIVE_OPERATIONS),
   maxBufferedBytes: z.number().int().positive().default(DEFAULT_MAX_BUFFERED_BYTES),
   maxActiveDeliveries: z.number().int().positive().default(1),
+  intakeAcknowledgements: z.boolean().default(false),
+  clarificationTtlMs: z.number().int().positive().max(2_147_483_647).default(86_400_000),
   maxReconciliationEvents: z.number().int().positive().default(1000),
   socketPath: z.string().min(1).optional(), useSystemdStdio: z.boolean().default(false),
+  /** Keep admitted work when the ingress connection closes. Requires a process-owned socket. */
+  resident: z.boolean().default(false),
+  /** Adopt the single systemd `Accept=no` listening descriptor instead of binding `socketPath`. */
+  systemdListenFd: z.boolean().default(false),
   modelSelection: z.object({ provider: z.string().min(1), model: z.string().min(1) }).strict().optional(),
   interactions: runtimeInteractionConfigSchema.optional(),
-}).strict().refine(config => Number(config.useSystemdStdio) + Number(Boolean(config.socketPath)) === 1,
-  'Runtime requires exactly one transport: useSystemdStdio or socketPath')
+  assistant: z.object({
+    assistantId: z.string().min(1),
+    chatId: z.string().min(1),
+    projectCode: z.string().min(1),
+    person: verifiedPersonConfigSchema,
+  }).strict().optional(),
+  project: z.object({
+    projectCode: z.string().min(1),
+    sourcePath: z.string().min(1),
+    publishRoot: z.string().min(1),
+    owners: z.array(verifiedPersonConfigSchema).min(1),
+    readers: z.array(verifiedPersonConfigSchema).default([]),
+    guidelinesFile: z.string().min(1).default('guidelines.md'),
+    groupReadable: z.boolean().optional(),
+    groupReadableFiles: z.array(z.string().min(1)).optional(),
+  }).strict().optional(),
+  team: z.object({
+    workspaceId: z.string().min(1),
+    groupChatId: z.string().min(1),
+    audienceSource: z.enum(['ingress', 'file']).optional(),
+    audiencePath: z.string().min(1).optional(),
+    audienceMaxAgeMs: z.number().int().positive().max(2_147_483_647).default(60_000),
+    provisionWaitMs: z.number().int().positive().max(2_147_483_647).optional(),
+    providerRequestLimit: z.number().int().positive().default(1),
+    maxRateLimitRetries: z.number().int().nonnegative().default(2),
+    rateLimitRetryDelayMs: z.number().int().nonnegative().default(100),
+    leadRoute: z.object({ provider: z.string().min(1), model: z.string().min(1) }).strict(),
+    seatRoutes: z.object({
+      archivist: z.object({ provider: z.string().min(1), model: z.string().min(1) }).strict(),
+      drafter: z.object({ provider: z.string().min(1), model: z.string().min(1) }).strict(),
+      'metric-checker': z.object({ provider: z.string().min(1), model: z.string().min(1) }).strict(),
+      reviewer: z.object({ provider: z.string().min(1), model: z.string().min(1) }).strict(),
+    }).strict(),
+    participantChats: z.array(z.object({ personKey: z.string().min(1), chatId: z.string().min(1) }).strict()).default([]),
+    participantRoomTls: participantRoomTlsConfigSchema.optional(),
+  }).strict().optional(),
+  /** Opt-in Stage 3 widened text publication policy; omitted keeps Stage 1/2 defaults unchanged. */
+  publication: runtimePublicationConfigSchema.optional(),
+}).strict().refine(config => !config.team || (config.assistant !== undefined && config.project !== undefined),
+  'Team roster requires an assistant and a project')
+  .refine(config => !config.publication || (config.assistant !== undefined && config.project !== undefined && config.team !== undefined),
+    'Stage 3 publication requires assistant, project, and team configuration')
+  .refine(config => !config.team || config.team.audienceSource !== 'file' || config.team.audiencePath !== undefined,
+    'File audience source requires audiencePath')
+  .refine(config => !config.team || config.team.provisionWaitMs === undefined || config.team.provisionWaitMs < config.requestTimeoutMs,
+    'Team provisionWaitMs must be less than requestTimeoutMs')
+  .refine(config => Number(config.useSystemdStdio) + Number(Boolean(config.socketPath)) + Number(config.systemdListenFd) === 1,
+    'Runtime requires exactly one transport: useSystemdStdio, socketPath, or systemdListenFd')
+  .refine(config => !config.resident || !config.useSystemdStdio, 'Resident runtime cannot use connection-scoped stdio')
+  .refine(config => !config.systemdListenFd || config.resident, 'systemd listening socket requires a resident runtime')
+  .refine(config => (config.assistant === undefined) === (config.project === undefined),
+    'Private assistant route and project share are configured together')
+  .refine(config => config.assistant === undefined || config.project === undefined
+    || config.assistant.projectCode === config.project.projectCode,
+  'Private assistant project must match the project share')
   .transform(config => ({ ...config, workspaceId: config.workspaceId ?? config.cwd }))
 /** Runtime settings before validated default resolution. */
 export type RuntimePluginRawConfig = z.input<typeof runtimePluginConfigSchema>
@@ -74,6 +181,7 @@ export async function apply(ctx: Context, rawConfig: RuntimePluginRawConfig): Pr
   const lease = await ImWriterLease.acquire(config.stateDirectory)
   let session: TenantIpcSession | undefined
   let server: TenantIpcServer | undefined
+  let roomTlsServer: ParticipantRoomTlsServer | undefined
   let runtime: TenantRuntimeService | undefined
   let provider: TenantAgentSessionProvider | undefined
   let approvals: TenantApprovalBroker | undefined
@@ -83,31 +191,68 @@ export async function apply(ctx: Context, rawConfig: RuntimePluginRawConfig): Pr
   let closing: Promise<void> | undefined
   const cleanup = (): Promise<void> => {
     if (closing) return closing
-    closing = Promise.resolve().then(async () => {
-      const quiesce = async () => {
-        const work: Promise<unknown>[] = []
-        if (approvals) work.push(approvals.close())
-        if (questions) work.push(questions.close())
-        if (session) work.push(session.close())
-        if (server) work.push(server.close())
-        if (runtime) work.push(runtime.handleClientDisconnected())
-        const results = await Promise.allSettled(work)
-        const errors: unknown[] = []
-        for (const result of results) if (result.status === 'rejected') errors.push(result.reason)
-        if (provider) {
-          try { await provider.dispose() } catch (error) { errors.push(error) }
-        }
-        if (errors.length) throw new AggregateError(errors, 'IM tenant did not become quiescent')
+    closing = releaseAfterQuiescence(async () => {
+      const drains: Promise<unknown>[] = []
+      if (approvals) drains.push(approvals.close())
+      if (questions) drains.push(questions.close())
+      if (roomTlsServer) drains.push(roomTlsServer.close())
+      if (session) drains.push(session.close())
+      if (server) drains.push(server.close())
+      let disconnectError: unknown
+      const [drainResults] = await Promise.all([
+        Promise.allSettled(drains),
+        runtime === undefined ? Promise.resolve() : runtime.handleClientDisconnected().catch((error: unknown) => {
+          disconnectError = error
+        }),
+      ])
+      const drainRejections: unknown[] = []
+      for (const result of drainResults) if (result.status === 'rejected') drainRejections.push(result.reason)
+      let disposeError: unknown
+      if (provider) {
+        try { await provider.dispose() } catch (error) { disposeError = error }
       }
-      let timer: ReturnType<typeof setTimeout> | undefined
-      try {
-        await Promise.race([quiesce(), new Promise<never>((_, reject) => {
-          timer = setTimeout(() => { reject(new Error('IM runtime shutdown deadline exceeded')) }, config.shutdownTimeoutMs)
-        })])
-      } finally { clearTimeout(timer) }
-      await sqlite?.close()
-      unregisterBackend?.()
-      await lease.release()
+      const flushFailed = disconnectError !== undefined && !isOnlyBenignSessionFlush(disconnectError)
+      // A resident server close awaits this same settlement. That rejection is not a separate transport failure.
+      const errors = drainRejections.filter(reason => reason !== disconnectError)
+      let settleError: unknown
+      // A rejected dispose or a failed flush leaves the readable log unproven.
+      if (runtime && disposeError === undefined && !flushFailed && errors.length === 0) {
+        try { await runtime.settleProvenClosedReceipts() } catch (error) { settleError = error }
+      }
+      if (disposeError !== undefined) errors.push(disposeError)
+      if (settleError !== undefined) errors.push(settleError)
+      if (disconnectError !== undefined) {
+        const recovered = disposeError === undefined && settleError === undefined && errors.length === 0
+          && isOnlyBenignSessionFlush(disconnectError) && runtime !== undefined && !runtime.hasOpenReceipt()
+        if (recovered) ctx.logger.error('IM runtime shutdown settled after a detached session flush', disconnectError)
+        else errors.push(disconnectError)
+      }
+      if (errors.length === 0) return
+      // Checkpoint the receipt write. The writer lease stays held while cleanup failed.
+      try { await sqlite?.close() } catch (error) { errors.push(error) }
+      sqlite = undefined
+      if (errors.length === 1) {
+        const primary = errors[0]
+        throw primary instanceof Error ? primary : new Error('IM tenant did not become quiescent', { cause: primary })
+      }
+      throw new AggregateError(errors, 'IM tenant did not become quiescent')
+    }, async () => {
+      const errors: unknown[] = []
+      try { await sqlite?.close() } catch (error) { errors.push(error) }
+      if (errors.length === 0) {
+        try { unregisterBackend?.() } catch (error) { errors.push(error) }
+      }
+      if (errors.length === 0) {
+        try { await lease.release() } catch (error) { errors.push(error) }
+      }
+      if (errors.length === 1) {
+        const primary = errors[0]
+        throw primary instanceof Error ? primary : new Error('IM runtime storage cleanup failed', { cause: primary })
+      }
+      if (errors.length > 1) throw new AggregateError(errors, 'IM runtime storage cleanup failed')
+    }, config.shutdownTimeoutMs, 'IM runtime shutdown deadline exceeded', (error) => {
+      ctx.logger.error('IM runtime shutdown continued after the deadline', error)
+      emitFatalDiagnostic('im-runtime', 'IM runtime shutdown continued after the deadline', error)
     })
     return closing
   }
@@ -122,11 +267,236 @@ export async function apply(ctx: Context, rawConfig: RuntimePluginRawConfig): Pr
     provider = await createTenantAgentSessionProvider(ctx, facility, { cwd: config.cwd,
       maxReconciliationEvents: config.maxReconciliationEvents,
       ...(config.modelSelection ? { modelSelection: config.modelSelection } : {}),
+      ...(config.assistant ? {
+        ensureAssistant: async () => {
+          const catalog = assistantCatalog(ctx)
+          const profile = catalog ? await catalog.getProfile(config.assistant?.assistantId ?? '') : undefined
+          if (!catalog || !profile || profile.deletedAt !== undefined || profile.archivedAt !== undefined) {
+            throw new TaskAdmissionError('insufficient-identity', 'Assistant profile is not registered')
+          }
+        },
+        bindAssistant: async (sessionId, cwd) => {
+          const catalog = assistantCatalog(ctx)
+          const profileId = config.assistant?.assistantId
+          if (!catalog || !profileId) throw new TaskAdmissionError('insufficient-identity', 'Assistant profile is not registered')
+          const existing = await catalog.getConversationBySession(sessionId)
+          if (existing) return
+          await catalog.createConversation(profileId, sessionId, { cwd })
+        },
+        limitAssistantTools: (agent) => {
+          const allowed = assistantCatalog(ctx)?.getEffectiveCapabilities?.(agent.session.id)?.allowedTools
+          const tools = agent.ctx.get('tools')
+          if (tools === undefined) {
+            if (allowed !== undefined) throw new TaskAdmissionError('insufficient-identity', 'Tool registry is not available')
+            return
+          }
+          const teamRole = teamExecution?.resolveSessionRole(agent.session.id, agent.session.header.parentSession)?.role
+          const globalCeiling: readonly string[] = teamRole === 'team-seat'
+            ? ['read', 'write', 'edit']
+            : PRIVATE_PILOT_TOOLS
+          if (allowed === undefined) {
+            if (teamRole !== undefined) tools.restrict({ allow: [...globalCeiling] })
+            return
+          }
+          const intersected = [...allowed].filter(name => globalCeiling.includes(name))
+          // Global tools are restricted via tools.restrict(); scoped Team tools are gated by tools.guard() and tools/pre-execute.
+          tools.restrict({ allow: intersected })
+        },
+      } : {}),
     })
-    const service = new TenantRuntimeService({ tenantId: parseTargetTenantId(config.tenantId),
-      operatorIds: config.operatorIds.map(parseOperatorId), shutdownTimeoutMs: config.shutdownTimeoutMs,
-      maxActiveDeliveries: config.maxActiveDeliveries }, receipts, provider)
+    const tasks = config.assistant && config.project
+      ? await TaskAuthority.open(
+        await facility.open(taskDomainSpec),
+        config.assistant,
+        config.project,
+        config.publication ? (config.team?.participantChats ?? []) : [],
+        { reconcileConfiguredGrants: Boolean(config.publication) },
+      )
+      : undefined
+    const audienceMode: 'ingress' | 'file' = config.team?.audienceSource ?? (config.team?.audiencePath !== undefined ? 'file' : 'ingress')
+    const teamExecution = tasks && config.team && config.assistant && config.project
+      ? new TeamExecution(await facility.open(teamDomainSpec), {
+        projectCode: config.project.projectCode, sourcePath: config.project.sourcePath,
+        publishRoot: config.project.publishRoot, owners: config.project.owners, readers: config.project.readers,
+        guidelinesFile: config.project.guidelinesFile,
+        ...(config.project.groupReadable !== undefined
+          ? { groupReadable: config.project.groupReadable }
+          : audienceMode === 'ingress' ? { groupReadable: false } : {}),
+        ...(config.project.groupReadableFiles !== undefined ? { groupReadableFiles: config.project.groupReadableFiles } : {}),
+      }, teamRoster(config.team, personKey(config.assistant.person), config.assistant.chatId, audienceMode),
+      () => audienceMode === 'file' && config.team?.audiencePath !== undefined
+        ? readAudienceFile(config.team.audiencePath)
+        : Promise.resolve(undefined),
+      () => tasks.grantKeys(), () => tasks.currentSnapshot(),
+      config.team.audienceMaxAgeMs, Date.now,
+      leadSessionId => readLiveTeamRoom(ctx, leadSessionId))
+      : undefined
+    if (config.team && !teamExecution) throw new Error('Team roster requires an assistant and a project')
+    if (teamExecution) {
+      const boundTeams = teamExecution
+      reservedProvisioner(ctx)
+      ctx.provide('imParticipantRoom', openParticipantRoom(boundTeams))
+      ctx.effect(() => ctx.on('agent/created', ({ agent }) => {
+        const resolved = boundTeams.resolveSessionRole(agent.session.id, agent.session.header.parentSession)
+        if (!resolved) return
+        const tools = agent.ctx.get('tools')
+        if (!tools) return
+        const globalAllowed: readonly string[] = resolved.role === 'team-seat'
+          ? ['read', 'write', 'edit']
+          : PRIVATE_PILOT_TOOLS
+        const roleAllowed = new Set<string>(resolved.role === 'team-seat' ? TEAM_SEAT_PILOT_TOOLS : TEAM_LEAD_PILOT_TOOLS)
+        tools.restrict({ allow: [...globalAllowed] })
+        tools.guard(call => (roleAllowed.has(call.name) ? undefined : `Tool ${call.name} is outside the Stage 2 team ceiling`))
+      }), 'IM team seat tool ceiling')
+      if (config.team?.participantRoomTls) {
+        roomTlsServer = new ParticipantRoomTlsServer(config.team.participantRoomTls, boundTeams)
+        await roomTlsServer.listen()
+      }
+    }
+    if (tasks) {
+      const authority = tasks
+      const boundTeams = teamExecution
+      ctx.effect(() => ctx.on('tools/pre-execute', async (exec, next) => {
+        const sessionId = exec.agent?.session.id
+        const parentId = exec.agent?.session.header.parentSession
+        const task = sessionId === undefined ? undefined : authority.taskForSession(sessionId)
+        const team = sessionId === undefined ? undefined : boundTeams?.resolveSessionRole(sessionId, parentId)
+        if (team && boundTeams) {
+          const access = await boundTeams.recheck(team.task)
+          if (!access.ok) return { kind: 'deny', reason: access.reason }
+          const decision = await decideTaskTool({
+            snapshotPath: team.task.snapshotPath, draftPath: team.task.draftPath, cwd: team.task.draftPath,
+            ...(team.task.audience === 'group' && team.task.readableSnapshotFiles !== undefined
+              ? { readableSnapshotFiles: team.task.readableSnapshotFiles }
+              : {}),
+          }, exec.name, exec.arguments, team.role)
+          if (decision.kind === 'deny') return { kind: 'deny', reason: decision.reason }
+          return next()
+        }
+        if (!task) {
+          if (exec.agent) return { kind: 'deny', reason: 'Task authority is not available for this execution' }
+          return next()
+        }
+        if (!authority.accessAllowed(task)) return { kind: 'deny', reason: 'Task grant is not available' }
+        const decision = await decideTaskTool(
+          { snapshotPath: task.snapshotPath, draftPath: task.draftPath, cwd: task.draftPath }, exec.name, exec.arguments, 'private',
+        )
+        if (decision.kind === 'deny') return { kind: 'deny', reason: decision.reason }
+        return next()
+      }), 'IM task path gate')
+    }
+    if (teamExecution && config.team) {
+      const gate = new ProviderRequestGate(
+        config.team.providerRequestLimit,
+        config.team.maxRateLimitRetries,
+        config.team.rateLimitRetryDelayMs,
+      )
+      const bound = teamExecution
+      const bypassingGate = new Set<object>()
+      ctx.effect(() => ctx.on('llm/stream', (options, next) => {
+        if (bypassingGate.has(options)) return next()
+        if (options.sessionId === undefined) return next()
+        const parentId = ctx.agents.get(options.sessionId)?.session.header.parentSession
+        if (bound.resolveSessionRole(options.sessionId, parentId) === undefined) return next()
+        let usedNext = false
+        return gate.run(() => {
+          if (!usedNext) {
+            usedNext = true
+            return next()
+          }
+          // Cordis waterfall next() is single-use; bounded pre-output 429 retries re-enter llm.stream directly.
+          // Hold the bypass mark across the async iterator lifetime because upstream listeners
+          // (such as session-checkpoint-policy) invoke next() after awaiting inside their generator.
+          const llm = ctx.get('llm')
+          if (!llm) throw new Error('LLM service is unavailable for team rate-limit retry')
+          return (async function* () {
+            bypassingGate.add(options)
+            try {
+              yield* llm.stream(options)
+            } finally {
+              bypassingGate.delete(options)
+            }
+          })()
+        }, options.provider, options.signal)
+      }), 'IM team provider bound')
+    }
+    const clarification = tasks && config.project ? await facility.open(clarificationDomainSpec) : undefined
+    const routes = tasks && config.project && clarification
+      ? await privateRoutes(ctx, provider, clarification, config.project.publishRoot, config.clarificationTtlMs)
+      : undefined
+    const spawnStartedAt = new Map<string, number>()
+    const configuredProvisionWaitMs = config.team?.provisionWaitMs ?? Math.min(
+      config.shutdownTimeoutMs,
+      config.requestTimeoutMs > 2000 ? config.requestTimeoutMs - 2000 : Math.max(1, Math.floor(config.requestTimeoutMs / 2)),
+    )
+    const teamHooks: TeamSessionHooks | undefined = teamExecution ? {
+      spawnSeats: async (leadSessionId, seats, onSeatSpawned) => {
+        const lead = ctx.agents.get(SessionId(leadSessionId))
+        if (!lead) throw new TaskAdmissionError('grant-mismatch', 'Reserved Lead is not running')
+        spawnStartedAt.set(leadSessionId, Date.now())
+        return reservedProvisioner(ctx).provisionReservedRoster(lead, {
+          squadId: 'document', seats,
+          ...(onSeatSpawned !== undefined ? { onSeatSpawned } : {}),
+        })
+      },
+      waitForRosterReady: async (leadSessionId, signal) => {
+        const started = spawnStartedAt.get(leadSessionId)
+        spawnStartedAt.delete(leadSessionId)
+        const elapsed = started === undefined ? 0 : Math.max(0, Date.now() - started)
+        const headroom = config.requestTimeoutMs > 1000
+          ? Math.max(50, config.requestTimeoutMs - 1000 - elapsed)
+          : Math.max(1, Math.floor(config.requestTimeoutMs / 2))
+        const waitMs = Math.min(configuredProvisionWaitMs, headroom)
+        const task = teamExecution.bySession(leadSessionId)
+        const recordedSeats = Object.values(task?.seatSessions ?? {}).filter((id): id is string => id !== undefined)
+        const settled = await waitForTeamSeatsSettled(ctx, leadSessionId, recordedSeats, waitMs, signal)
+        if (!settled) throw new IpcNotAdmittedError('Team roster is still initializing')
+      },
+      waitForSeatsSettled: async (leadSessionId) => {
+        const task = teamExecution.bySession(leadSessionId)
+        const recordedSeats = Object.values(task?.seatSessions ?? {}).filter((id): id is string => id !== undefined)
+        const settled = await waitForTeamSeatsSettled(ctx, leadSessionId, recordedSeats, config.shutdownTimeoutMs)
+        if (!settled) throw new Error('Team seats did not settle before completion deadline')
+        for (const seatId of seatSessionIdsFor(ctx, leadSessionId, recordedSeats)) {
+          const seatAgent = ctx.agents.get(SessionId(seatId))
+          if (seatAgent !== undefined && ctx.sessions.get(seatAgent.session.id) !== undefined) {
+            await ctx.sessions.flush(seatAgent.session)
+          }
+        }
+      },
+    } : undefined
+    const publicationService = config.publication && tasks && teamExecution
+      ? new RuntimePublicationService({
+        tenantId: parseTargetTenantId(config.tenantId),
+        domain: await facility.open(textPublicationDomainSpec),
+        config: config.publication,
+        tasks,
+        teams: teamExecution,
+      })
+      : undefined
+    if (publicationService) {
+      await publicationService.reconcileStartup()
+    }
+    const service = new TenantRuntimeService({
+      tenantId: parseTargetTenantId(config.tenantId),
+      operatorIds: config.operatorIds.map(parseOperatorId),
+      shutdownTimeoutMs: config.shutdownTimeoutMs,
+      maxActiveDeliveries: config.maxActiveDeliveries,
+      intakeAcknowledgements: config.intakeAcknowledgements,
+    }, receipts, provider, tasks, routes, teamExecution, teamHooks, publicationService)
+    if (routes && tasks) {
+      bindFactQuestions(ctx, tasks, routes.clarifications, config.clarificationTtlMs, agent => service.ownerOf(agent), teamExecution)
+      ctx.on('agent/pre-step', (payload, next) => {
+        if (!payload.messages.some(message => hostRendered(messageText(message)))) return next()
+        for (const message of payload.messages) {
+          payload.agent.session.append('user/message', message, { surfaceOp: 'append' })
+        }
+        return Promise.resolve({ kind: 'enter' as const, messages: [] })
+      })
+    }
     runtime = service
+    // A stopped process can leave an admitted receipt after the session log already records the abort.
+    await service.settleDurableReceipts()
     let handler: TenantRuntimeIpcHandler = service
     if (config.interactions) {
       approvals = new TenantApprovalBroker(ctx, { ...service.config, maxTrackedCalls: config.interactions.maxTrackedCalls },
@@ -150,15 +520,188 @@ export async function apply(ctx: Context, rawConfig: RuntimePluginRawConfig): Pr
         if (exitActive) cancelReady = appReady.onReady(() => { appExit(0) })
       }, (error: unknown) => {
         ctx.logger.error('IM runtime transport shutdown failed', error)
+        emitFatalDiagnostic('im-runtime', 'IM runtime transport shutdown failed', error)
         if (exitActive) cancelReady = appReady.onReady(() => { appExit(1) })
       })
+    } else if (config.systemdListenFd) {
+      // The descriptor is already the protected listening socket; this process must not rebind it.
+      server = new TenantIpcServer({ ...ipcConfig, listeningFd: readSystemdListeningFd(), releaseOnDisconnect: true }, undefined, handler)
+      await server.listen()
     } else if (config.socketPath) {
-      server = new TenantIpcServer({ ...ipcConfig, socketPath: config.socketPath }, undefined, handler)
+      server = new TenantIpcServer({ ...ipcConfig, socketPath: config.socketPath,
+        ...(config.resident ? { releaseOnDisconnect: true } : {}) }, undefined, handler)
       await server.listen()
     }
     ctx.provide('imRuntime', service)
   } catch (error) {
+    emitFatalDiagnostic('im-runtime', 'IM runtime startup failed', error)
     try { await cleanup() } catch (cleanupError) { throw new AggregateError([error, cleanupError], 'IM runtime startup failed') }
     throw error
   }
+}
+
+function teamRoster(
+  team: {
+    readonly workspaceId: string
+    readonly groupChatId: string
+    readonly leadRoute: TeamRosterConfig['leadRoute']
+    readonly seatRoutes: TeamRosterConfig['seatRoutes']
+    readonly participantChats: TeamRosterConfig['participantChats']
+  },
+  boundPerson: string, chatId: string, audienceMode: 'ingress' | 'file',
+): TeamRosterConfig {
+  return {
+    workspaceId: team.workspaceId, groupChatId: team.groupChatId, leadRoute: team.leadRoute,
+    seatRoutes: team.seatRoutes, boundDm: { personKey: boundPerson, chatId },
+    participantChats: team.participantChats, audienceMode,
+  }
+}
+
+interface ReservedProvisioner {
+  provisionReservedRoster(
+    caller: NonNullable<ReturnType<Context['agents']['get']>>,
+    request: {
+      readonly squadId: 'document'
+      readonly seats: readonly { readonly name: string; readonly provider: string; readonly model: string }[]
+      readonly onSeatSpawned?: (seat: { readonly name: string; readonly sessionId: string }) => Promise<void>
+    },
+  ): Promise<readonly { readonly name: string; readonly sessionId: string }[]>
+  readPersistedTeamView?(leadSessionId: ReturnType<typeof SessionId>): Promise<TeamRoomProjection | undefined>
+  listMembers?(caller: NonNullable<ReturnType<Context['agents']['get']>>): readonly {
+    readonly id: string
+    readonly role: 'lead' | 'teammate'
+    readonly status: 'running' | 'inactive' | 'provisioning' | 'failed'
+  }[]
+}
+
+async function readLiveTeamRoom(ctx: Context, leadSessionId: string): Promise<TeamRoomProjection | undefined> {
+  const value: unknown = ctx.get('agentTeams')
+  if (!isReservedProvisioner(value) || typeof value.readPersistedTeamView !== 'function') return undefined
+  return value.readPersistedTeamView(SessionId(leadSessionId))
+}
+
+function reservedProvisioner(ctx: Context): ReservedProvisioner {
+  const value: unknown = ctx.get('agentTeams')
+  if (!isReservedProvisioner(value)) throw new Error('Standing team provisioner is not available')
+  return value
+}
+
+function seatSessionIdsFor(ctx: Context, leadSessionId: string, recordedSeatIds: readonly string[]): string[] {
+  const ids = new Set<string>(recordedSeatIds)
+  for (const agent of ctx.agents.list()) {
+    if (agent.session.header.parentSession === leadSessionId) ids.add(agent.session.id)
+  }
+  return [...ids]
+}
+
+async function waitForTeamSeatsSettled(
+  ctx: Context,
+  leadSessionId: string,
+  recordedSeatIds: readonly string[],
+  timeoutMs: number,
+  signal?: AbortSignal,
+): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs
+  let stableChecks = 0
+  while (true) {
+    signal?.throwIfAborted()
+    const seatIds = seatSessionIdsFor(ctx, leadSessionId, recordedSeatIds)
+    const agentsIdle = seatIds.every((id) => {
+      const agent = ctx.agents.get(SessionId(id))
+      return agent === undefined || agent.status === 'idle'
+    })
+    const lead = ctx.agents.get(SessionId(leadSessionId))
+    const teamService: unknown = ctx.get('agentTeams')
+    const members = lead !== undefined && isReservedProvisioner(teamService) && typeof teamService.listMembers === 'function'
+      ? teamService.listMembers(lead)
+      : []
+    const membersSettled = !members.some(member => member.role === 'teammate'
+      && (member.status === 'running' || member.status === 'provisioning'))
+    const leadIdle = lead === undefined || lead.status === 'idle'
+    if (agentsIdle && membersSettled && leadIdle) {
+      stableChecks += 1
+      if (stableChecks >= 2) return true
+    } else {
+      stableChecks = 0
+    }
+    const remaining = deadline - Date.now()
+    if (remaining <= 0) return false
+    await delay(Math.min(25, remaining), undefined, signal ? { signal } : undefined)
+  }
+}
+
+function isReservedProvisioner(value: unknown): value is ReservedProvisioner {
+  return typeof value === 'object' && value !== null && 'provisionReservedRoster' in value
+    && typeof value.provisionReservedRoster === 'function'
+}
+
+async function privateRoutes(
+  ctx: Context, provider: TenantAgentSessionProvider, domain: Domain<typeof clarificationDomainSpec>,
+  publishRoot: string, clarificationTtlMs: number,
+): Promise<PrivateRouteServices> {
+  const conversationDirectory = join(publishRoot, 'conversations')
+  await mkdir(conversationDirectory, { recursive: true, mode: 0o700 })
+  const clarifications = new ClarificationStore(domain)
+  return {
+    clarifications, conversationDirectory, clarificationTtlMs,
+    recall: (sessionIds, query) => recallExcerpt(sessionIds, query, async (sessionId) => {
+      const log = await provider.readSessionLog(SessionId(sessionId))
+      return log ? linesFromEvents(log.events) : []
+    }, sessionEventSearch(ctx)),
+  }
+}
+
+interface EventSearch {
+  searchEvents(request: {
+    sessionId: ReturnType<typeof SessionId>
+    query: string
+    limit: number
+  }): Promise<unknown>
+}
+
+function sessionEventSearch(ctx: Context): ((sessionId: string, query: string) => Promise<string | undefined>) | undefined {
+  const value: unknown = ctx.get('sessionQuery')
+  if (!isEventSearch(value)) return undefined
+  return async (sessionId, query) => snippetOf(await value.searchEvents({
+    sessionId: SessionId(sessionId), query, limit: 1,
+  }))
+}
+
+function isEventSearch(value: unknown): value is EventSearch {
+  return typeof value === 'object' && value !== null && 'searchEvents' in value && typeof value.searchEvents === 'function'
+}
+
+function snippetOf(page: unknown): string | undefined {
+  if (typeof page !== 'object' || page === null || !('items' in page) || !Array.isArray(page.items)) return undefined
+  const first: unknown = page.items[0]
+  if (typeof first !== 'object' || first === null || !('snippet' in first) || typeof first.snippet !== 'string') return undefined
+  return first.snippet.slice(0, 180)
+}
+
+/** Profile lookup used to select the configured assistant. The registry plugin supplies the service. */
+interface AssistantCatalog {
+  /** Loads the catalog before returning. A sync lookup can miss a profile that is already on disk. */
+  getProfile(id: string): Promise<{ readonly deletedAt?: number; readonly archivedAt?: number } | undefined>
+  getConversationBySession(sessionId: string): Promise<{ readonly profileId: string } | undefined>
+  createConversation(profileId: string, rootSessionId: string, options?: { readonly cwd?: string }): Promise<unknown>
+  /** Effective tool allow-list for one bound session. Absent when this catalog does not publish one. */
+  getEffectiveCapabilities?(sessionId: string): { readonly allowedTools?: ReadonlySet<string> | undefined }
+}
+
+declare module '@deepseek-ai/cordis' {
+  interface Context {
+    /** Present when the assistant registry plugin is loaded. */
+    assistants?: AssistantCatalog
+  }
+}
+
+function assistantCatalog(ctx: Context): AssistantCatalog | undefined {
+  // The registry is optional. Injecting it would stop a profile that does not load the plugin.
+  const value: unknown = ctx.get('assistants')
+  return isAssistantCatalog(value) ? value : undefined
+}
+
+function isAssistantCatalog(value: unknown): value is AssistantCatalog {
+  return typeof value === 'object' && value !== null
+    && 'getProfile' in value && 'getConversationBySession' in value && 'createConversation' in value
 }

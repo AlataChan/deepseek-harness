@@ -159,5 +159,16 @@ declare module '@deepseek-ai/cordis' {
       request: AskUserQuestionRequestEvent,
       next: () => Promise<AskUserQuestionAnswer>,
     ): Promise<AskUserQuestionAnswer>
+    /**
+     * Decide whether a timed question that is still unanswered ends the model turn.
+     * Return `concludeTurn: true` to stop before another step, or call `next()` to keep the default, which continues.
+     * @param pending - Live agent and the tool call that is waiting.
+     * @mode waterfall
+     */
+    'user-questions/timed-pending'(
+      this: Scoped<Agent>,
+      pending: { agent: Agent; callId: ToolCallId },
+      next: () => Promise<{ concludeTurn: boolean }>,
+    ): Promise<{ concludeTurn: boolean }>
   }
 }

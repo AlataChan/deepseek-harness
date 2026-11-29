@@ -4,10 +4,21 @@ import { once } from 'node:events'
 import { describe, expect, it } from 'vitest'
 import { FeishuOutboundClient } from '../src/feishu-outbound.ts'
 
-async function withPlatformResponse(status: number, body: string, check: (client: FeishuOutboundClient) => Promise<void>): Promise<void> {
+async function withPlatformResponse(
+  status: number,
+  body: string | null,
+  check: (client: FeishuOutboundClient) => Promise<void>,
+): Promise<void> {
+  let sendAttempts = 0
   const server = createServer((request, response) => {
     if (request.url?.includes('/auth/')) {
       response.end(JSON.stringify({ code: 0, msg: 'ok', tenant_access_token: 'test-token', expire: 7200 }))
+      return
+    }
+    sendAttempts++
+    if (body === null) {
+      request.once('end', () => { response.destroy() })
+      request.resume()
       return
     }
     response.writeHead(status, { 'Content-Type': 'application/json' })
@@ -19,7 +30,10 @@ async function withPlatformResponse(status: number, body: string, check: (client
   if (!address || typeof address === 'string') throw new Error('Missing test listener')
   const client = new FeishuOutboundClient({ appId: 'fixture', appSecret: 'fixture', timeoutMs: 1000,
     fetchFn: (url, init) => fetch(`http://127.0.0.1:${address.port}${new URL(url).pathname}`, init) })
-  try { await check(client) } finally {
+  try {
+    await check(client)
+    expect(sendAttempts).toBe(1)
+  } finally {
     server.closeAllConnections()
     await new Promise<void>((resolve, reject) => { server.close((error) => { if (error) reject(error); else resolve() }) })
   }
@@ -34,6 +48,12 @@ describe('Feishu uncertain send acceptance', () => {
     [408, 'timed out'],
   ])('keeps HTTP %s response %s unknown without retrying', async (status, body) => {
     await withPlatformResponse(status, body, async (client) => {
+      await expect(client.sendTextMessage({ chatId: 'chat', text: 'public reply' })).rejects.toMatchObject({ status: 'unknown' })
+    })
+  })
+
+  it('records an unknown outcome when the platform receives the send and closes before acknowledging', async () => {
+    await withPlatformResponse(200, null, async (client) => {
       await expect(client.sendTextMessage({ chatId: 'chat', text: 'public reply' })).rejects.toMatchObject({ status: 'unknown' })
     })
   })

@@ -1,0 +1,8 @@
+version: 1
+scenario: private-clarification
+profile: headless
+composition: im-runtime
+recording: authored
+header:
+  class: im-private-clarification
+  pin: true

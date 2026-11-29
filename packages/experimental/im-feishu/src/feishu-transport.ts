@@ -13,6 +13,9 @@ import {
   type IngressAcceptResult,
   type IngressDurableAcceptor,
 } from './types.ts'
+import { groupIntakeDecision, stripBoundBotMention, type RegisteredGroupRoute } from './group-mention.ts'
+import { identifierFamilies } from './person-identity.ts'
+import type { GroupMembershipObservation } from './group-audience.ts'
 import {
   normalizeFeishuMessage,
   normalizeFeishuCardAction,
@@ -22,6 +25,7 @@ import {
 } from './feishu-normalizer.ts'
 import {
   FeishuOutboundClient,
+  type FeishuListChatMembersRequest,
   type FeishuOutboundConfig,
   type FeishuSendTextRequest,
   type FeishuSendTextResult,
@@ -68,7 +72,18 @@ export const feishuTransportConfigSchema = z.object({
   shutdownTimeoutMs: z.number().int().positive().default(5_000),
   maxInboundConcurrency: z.number().int().positive().default(100),
   autoReconnect: z.boolean().default(true),
+  pingTimeoutSeconds: z.number().int().positive().optional(),
   connectionStatusPollIntervalMs: z.number().int().min(1).max(5_000).default(10),
+  /** Absent keeps every group ignored. Present admits only that chat's bound-bot mention. */
+  projectGroup: z.object({
+    appId: z.string().min(1),
+    tenantId: z.string().min(1),
+    chatId: z.string().min(1),
+    botOpenId: z.string().min(1),
+    operatorId: z.string().min(1),
+    targetTenantId: z.string().min(1),
+    memberIdType: z.enum(identifierFamilies).optional(),
+  }).strict().optional(),
 })
 
 /** Input configuration options for FeishuTransport (with optional defaults). */
@@ -82,7 +97,7 @@ export type FeishuTransportConfig = z.output<typeof feishuTransportConfigSchema>
  * Handed off directly to runtime authorization; never accepts natural-language approvals.
  */
 export interface CardActionDurableAcceptor {
-  handleCardAction(action: NormalizedFeishuCardAction): Promise<{
+  handleCardAction(action: NormalizedFeishuCardAction, rawEvent?: unknown): Promise<{
     readonly success: boolean
     readonly toast?: string
     readonly customData?: unknown
@@ -140,7 +155,8 @@ export interface FeishuTransportDependencies {
  *    live connected verification, bounded graceful close draining all in-flight operations).
  * 2. Normalizes inbound message frames (handling both flattened SDK dispatch and nested wire formats).
  * 3. Enforces security and boundary validation invariants:
- *    - Rejects bots, group chats, foreign apps/tenants, future clock skew, expired and oversized messages.
+   *    - Rejects bots, foreign apps/tenants, future clock skew, expired and oversized messages.
+   *    - Ignores a group unless it is the configured project group and mentions the bound bot.
  * 4. Awaits durable inbox persistence before ACK; write failure propagates an error
  *    to trigger SDK 500 response (ensuring Feishu retries without message loss).
  * 5. Dispatches outbound messages with sanitization and ambiguous-timeout protection.
@@ -183,6 +199,9 @@ export class FeishuTransport {
     deps: FeishuTransportDependencies = {},
   ) {
     this.config = feishuTransportConfigSchema.parse(config)
+    if (this.config.projectGroup && (this.config.projectGroup.appId !== this.config.appId)) {
+      throw new Error('Project group app id must match the Feishu app')
+    }
     this.inboundAcceptor = inboundAcceptor
     this.cardAcceptor = cardAcceptor
     this.clientFactory = deps.clientFactory
@@ -338,6 +357,10 @@ export class FeishuTransport {
         appSecret: this.config.appSecret,
         domain: this.config.domain,
         autoReconnect: this.config.autoReconnect,
+        ...(this.config.pingTimeoutSeconds === undefined ? {} : {
+          wsConfig: { pingTimeout: this.config.pingTimeoutSeconds },
+          handshakeTimeoutMs: this.config.startupTimeoutMs,
+        }),
       })
     }
 
@@ -475,7 +498,16 @@ export class FeishuTransport {
       throw err
     }
 
-    const result: IngressAcceptResult = await this.inboundAcceptor.handleIncomingMessage(normalized)
+    const groupRoute: RegisteredGroupRoute | undefined = this.config.projectGroup
+    const intake = groupIntakeDecision(normalized, groupRoute)
+    if (intake === 'ignore') {
+      return { code: 0, msg: `Ignored: group message in '${normalized.chatId}'` }
+    }
+    const admitted: IncomingImMessage = intake === 'admit' && groupRoute
+      ? { ...normalized, text: stripBoundBotMention(normalized.text, normalized.mentions, groupRoute.botOpenId) }
+      : normalized
+
+    const result: IngressAcceptResult = await this.inboundAcceptor.handleIncomingMessage(admitted)
     return {
       code: 0,
       msg: result.duplicate ? 'duplicate_admitted' : 'admitted',
@@ -527,7 +559,7 @@ export class FeishuTransport {
       throw new Error('No CardActionDurableAcceptor configured')
     }
     const cardAcceptor = this.cardAcceptor
-    const result = await cardAcceptor.handleCardAction(action)
+    const result = await cardAcceptor.handleCardAction(action, raw)
     const cardUpdate = result.card === undefined ? {} : { card: { type: 'raw', data: result.card } }
     if (!result.success) {
       return {
@@ -573,21 +605,46 @@ export class FeishuTransport {
    *
    * @param chatId - Target Feishu chat ID.
    * @param card - Interactive card structure.
+   * @param options - Optional Feishu `uuid` idempotency key (up to 50 chars).
    * @returns Delivery result with real platform messageId.
    */
   async sendInteractiveCard(
     chatId: string,
     card: Readonly<Record<string, unknown>>,
+    options?: { readonly uuid?: string | undefined },
   ): Promise<FeishuSendTextResult> {
     if (this.isClosed) {
       throw new Error('FeishuTransport is closed: outbound sends refused')
     }
-    const sendPromise = this.outboundClient.sendInteractiveCard(chatId, card)
+    const sendPromise = this.outboundClient.sendInteractiveCard(chatId, card, options)
     this.inFlightOperations.add(sendPromise)
     try {
       return await sendPromise
     } finally {
       this.inFlightOperations.delete(sendPromise)
+    }
+  }
+
+  /**
+   * Fetch current authoritative group membership through Feishu OpenAPI.
+   * Refuses after close; API or pagination failures return `complete: false`.
+   * @param request - Target chat, identifier family, and expected tenant.
+   * @returns Timestamped group membership observation.
+   */
+  async listChatMembers(request: FeishuListChatMembersRequest): Promise<GroupMembershipObservation> {
+    if (this.isClosed) {
+      throw new Error('FeishuTransport is closed: group membership lookups refused')
+    }
+    const referenceTimeMs = this.referenceTimeMs
+    const lookupPromise = this.outboundClient.listChatMembers({
+      ...request,
+      ...(request.now === undefined && referenceTimeMs !== undefined ? { now: () => referenceTimeMs } : {}),
+    })
+    this.inFlightOperations.add(lookupPromise)
+    try {
+      return await lookupPromise
+    } finally {
+      this.inFlightOperations.delete(lookupPromise)
     }
   }
 

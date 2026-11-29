@@ -1,0 +1,120 @@
+# Stage 2 standing roster for tenant A. Secrets stay in the ingress environment.
+# Adds the document roster (文书组) to the Stage 1 private assistant. Synthetic ids only.
+- id: tool-subagent-control
+  disabled: true
+
+- id: tool-subagent-list-agents
+  disabled: true
+
+- id: tool-subagent
+  disabled: true
+
+- id: tool-subagent-fork
+  disabled: true
+
+- id: im-runtime
+  inject: [agents, sessions, sessionPersistence, storage, agentTeams, llm]
+  config:
+    tenantId: tenant-a
+    workspaceId: workspace-a
+    operatorIds: [operator-feishu-a]
+    stateDirectory: /var/lib/dsh-im/a/state
+    cwd: /var/lib/dsh-im/a/workspace
+    useSystemdStdio: false
+    resident: true
+    systemdListenFd: true
+    shutdownTimeoutMs: 10000
+    maxActiveDeliveries: 1
+    modelSelection:
+      provider: deepseek-official
+      model: deepseek-flash
+    assistant:
+      assistantId: assistant-a
+      chatId: synthetic-chat
+      projectCode: project-a
+      person:
+        provider: feishu
+        appId: synthetic-app
+        tenantId: synthetic-org
+        family: open_id
+        value: synthetic-user
+    project:
+      projectCode: project-a
+      sourcePath: /var/lib/dsh-im/a/source
+      publishRoot: /var/lib/dsh-im/a/publish
+      guidelinesFile: guidelines.md
+      groupReadable: true
+      owners:
+        - provider: feishu
+          appId: synthetic-app
+          tenantId: synthetic-org
+          family: open_id
+          value: synthetic-user
+      readers: []
+    team:
+      workspaceId: workspace-a
+      groupChatId: synthetic-group
+      audienceSource: ingress
+      audienceMaxAgeMs: 60000
+      providerRequestLimit: 1
+      maxRateLimitRetries: 2
+      rateLimitRetryDelayMs: 500
+      leadRoute:
+        provider: deepseek-official
+        model: deepseek-flash
+      seatRoutes:
+        archivist:
+          provider: deepseek-official
+          model: deepseek-flash
+        drafter:
+          provider: deepseek-official
+          model: deepseek-flash
+        metric-checker:
+          provider: deepseek-official
+          model: deepseek-flash
+        reviewer:
+          provider: deepseek-official
+          model: deepseek-flash
+      participantChats: []
+
+- insert:
+    - id: agent-team
+      name: '@deepseek-ai/dsh-experimental-agent-team'
+      config:
+        maxMembers: 8
+        maxTasks: 256
+        maxPendingMessagesPerMember: 64
+        maxMessageBytes: 65536
+        disposalTimeoutMs: 5000
+    - id: tool-agent-team
+      name: '@deepseek-ai/dsh-experimental-tool-agent-team'
+      config:
+        freshProvider: spawn
+        forkProvider: fork
+    - id: assistant-registry
+      name: '@deepseek-ai/dsh-experimental-assistant-registry'
+      config:
+        lockPath: /var/lib/dsh-im/a/home/storages/assistants.lock
+        autoOpen: true
+        enableMemoryInjection: false
+        deploymentAllowedTools:
+          - ask_user_question
+          - read
+          - write
+          - edit
+          - send_message
+          - list_agents
+          - wait_agent
+          - interrupt_agent
+          - team_task_create
+          - team_task_list
+          - team_task_get
+          - team_task_update
+        deploymentAllowTerminal: false
+        deploymentAllowSubagents: false
+    - id: tool-ask-user
+      name: '@deepseek-ai/dsh-tool-ask-user'
+      config:
+        mode: timed
+        timeout: 30
+        useConfiguredTimeout: true

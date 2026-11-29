@@ -187,6 +187,8 @@ describe('FeishuNormalizer', () => {
       tenantId: 'tenant_test_xyz',
       chatId: 'oc_private_chat_001',
       senderId: 'ou_human_operator_1',
+      senderFamily: 'open_id',
+      senderIds: { open_id: 'ou_human_operator_1', user_id: 'usr_human_1' },
       eventId: 'evt_123456789',
       messageId: 'om_message_001',
       createTime: 1_700_000_000_000,
@@ -208,6 +210,8 @@ describe('FeishuNormalizer', () => {
       tenantId: 'tenant_test_xyz',
       chatId: 'oc_private_chat_001',
       senderId: 'ou_human_operator_1',
+      senderFamily: 'open_id',
+      senderIds: { open_id: 'ou_human_operator_1', user_id: 'usr_human_1' },
       eventId: 'evt_123456789',
       messageId: 'om_message_001',
       createTime: 1_700_000_000_000,
@@ -227,7 +231,18 @@ describe('FeishuNormalizer', () => {
     expect(() => normalizeFeishuMessage(raw)).toThrow(/BOT_MESSAGE/)
   })
 
-  it('rejects group chats with NON_P2P_CHAT code', () => {
+  it('keeps open_id, user_id and union_id from one authenticated payload', () => {
+    const raw = makeValidRawFeishuEvent({ sender: { sender_id: {
+      open_id: 'ou_human_operator_1', user_id: 'usr_human_1', union_id: 'on_human_1',
+    } } })
+    expect(normalizeFeishuMessage(raw, { expectedAppId: 'cli_test_app_12345', referenceTimeMs: 1_700_000_000_000 }))
+      .toMatchObject({
+        senderId: 'ou_human_operator_1', senderFamily: 'open_id',
+        senderIds: { open_id: 'ou_human_operator_1', user_id: 'usr_human_1', union_id: 'on_human_1' },
+      })
+  })
+
+  it('preserves a group chat type and the open_id family', () => {
     const raw = makeRealSdkFlattenedEvent({
       message: {
         message_id: 'om_1',
@@ -237,7 +252,26 @@ describe('FeishuNormalizer', () => {
         content: JSON.stringify({ text: 'hi' }),
       },
     })
-    expect(() => normalizeFeishuMessage(raw)).toThrow(/NON_P2P_CHAT/)
+    expect(normalizeFeishuMessage(raw, { referenceTimeMs: 1_700_000_000_000 })).toMatchObject({
+      chatType: 'group', senderId: 'ou_human_operator_1', senderFamily: 'open_id',
+    })
+  })
+
+  it('records mention metadata and drops an empty open id', () => {
+    const raw = makeRealSdkFlattenedEvent({
+      message: {
+        message_id: 'om_1', chat_id: 'oc_group', chat_type: 'group', message_type: 'text',
+        content: JSON.stringify({ text: '@bot 帮我看看' }),
+        mentions: [
+          { key: '@_user_1', name: '文书', id: { open_id: 'ou_bot' } },
+          { key: '@_all', name: '所有人', id: { open_id: '  ' } },
+        ],
+      },
+    })
+    expect(normalizeFeishuMessage(raw, { referenceTimeMs: 1_700_000_000_000 }).mentions).toEqual([
+      { key: '@_user_1', name: '文书', openId: 'ou_bot' },
+      { key: '@_all', name: '所有人' },
+    ])
   })
 
   it('rejects foreign application events with APP_ID_MISMATCH', () => {
@@ -374,6 +408,7 @@ And API key: sk-abcdef12345678901234567890.
       tenantKey: 'tenant_test_xyz',
       chatId: 'oc_card_chat_v2',
       operatorId: 'ou_approver_v2',
+      operatorIds: { open_id: 'ou_approver_v2', user_id: 'usr_approver_v2' },
       openId: 'ou_approver_v2',
       openMessageId: 'om_card_msg_v2',
       actionTag: 'button',
@@ -1661,13 +1696,13 @@ describe('Real @larksuiteoapi/node-sdk EventDispatcher Integration', () => {
 
 describe('nullable unavailable Feishu sender identities', () => {
   it.each([
-    { sender_id: { open_id: 'ou_human_operator_1', user_id: null, union_id: null }, expected: 'ou_human_operator_1' },
-    { sender_id: { open_id: null, user_id: 'usr_human_1', union_id: null }, expected: 'usr_human_1' },
-    { sender_id: { open_id: null, user_id: null, union_id: 'on_human_1' }, expected: 'on_human_1' },
-  ])('uses the available authenticated identity: $expected', ({ sender_id, expected }) => {
+    { sender_id: { open_id: 'ou_human_operator_1', user_id: null, union_id: null }, expected: 'ou_human_operator_1', family: 'open_id' },
+    { sender_id: { open_id: null, user_id: 'usr_human_1', union_id: null }, expected: 'usr_human_1', family: 'user_id' },
+    { sender_id: { open_id: null, user_id: null, union_id: 'on_human_1' }, expected: 'on_human_1', family: 'union_id' },
+  ])('uses the available authenticated identity: $expected', ({ sender_id, expected, family }) => {
     const raw = makeValidRawFeishuEvent({ sender: { sender_id } })
     expect(normalizeFeishuMessage(raw, { expectedAppId: baseConfig.appId, referenceTimeMs: 1_700_000_000_000 }))
-      .toMatchObject({ senderId: expected })
+      .toMatchObject({ senderId: expected, senderFamily: family })
   })
 
   it('accepts unavailable secondary IDs through the real SDK dispatcher', async () => {
@@ -1742,5 +1777,46 @@ describe('message and callback rejection diagnostics', () => {
   it('retains an explicit form and action value in the flat representation', () => {
     expect(normalizeFeishuCardAction({ ...callback, action_value: { option: 1 }, form_value: { selected: 'a' } }))
       .toMatchObject({ actionValue: { option: 1 }, formValue: { selected: 'a' } })
+  })
+
+  it('strips verified bound-bot mention placeholder before handing an admitted group message to ingress', async () => {
+    const received: IncomingImMessage[] = []
+    const transport = new FeishuTransport(
+      {
+        ...baseConfig,
+        projectGroup: {
+          appId: baseConfig.appId,
+          tenantId: 'tenant_test_xyz',
+          chatId: 'oc_group_1',
+          botOpenId: 'ou_bot',
+          operatorId: 'op_1',
+          targetTenantId: 'tenant_a',
+        },
+      },
+      {
+        handleIncomingMessage: (msg) => {
+          received.push(msg)
+          return Promise.resolve({ deliveryKey: 'dk', requestId: 'req-1', duplicate: false })
+        },
+      },
+      undefined,
+      { referenceTimeMs: 1_700_000_000_000 },
+    )
+    const raw = makeRealSdkFlattenedEvent({
+      message: {
+        message_id: 'om_group_cmd',
+        chat_id: 'oc_group_1',
+        chat_type: 'group',
+        message_type: 'text',
+        content: JSON.stringify({ text: '@_user_1，状态' }),
+        mentions: [{ key: '@_user_1', name: '文书组', id: { open_id: 'ou_bot' } }],
+      },
+    })
+    const ack = await transport.onIncomingMessageEvent(raw)
+    expect(ack).toEqual({ code: 0, msg: 'admitted' })
+    expect(received).toHaveLength(1)
+    expect(received[0]?.text).toBe('状态')
+    expect(received[0]?.mentions).toEqual([{ key: '@_user_1', name: '文书组', openId: 'ou_bot' }])
+    await transport.close()
   })
 })

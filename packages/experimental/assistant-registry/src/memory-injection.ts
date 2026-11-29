@@ -98,20 +98,37 @@ export function formatAssistantMemoryText(memories: readonly MemoryEntry[], opti
   return lines.join('\n')
 }
 
+/** Options controlling automatic persistent memory prompt section registration. */
+export interface MemoryInjectionOptions {
+  /** Whether dynamic profile and team memory sections are installed for bound agents (defaults to true). */
+  readonly enabled?: boolean | undefined
+}
+
 /**
  * Installs dynamic memory injection for all assistant-bound and seat-bound agents.
+ * When `options.enabled` is `false`, registers no listeners or system-prompt sections
+ * so person-scoped IM profiles do not leak ambient profile or team memory into prompts.
  *
  * @param ctx - Cordis context.
  * @param assistants - Assistant service owning catalog and memory state.
+ * @param options - Optional enablement toggle (defaults to enabled).
  * @returns Disposer function and maybeInstall hook.
  */
 export function installMemoryInjection(
   ctx: Context,
   assistants: AssistantService,
+  options?: MemoryInjectionOptions,
 ): {
   dispose: () => void
   maybeInstall: (agent: Agent) => void
 } {
+  if (options?.enabled === false) {
+    return {
+      dispose: () => {},
+      maybeInstall: () => {},
+    }
+  }
+
   const installed = new Map<Agent['id'], () => void>()
 
   const maybeInstall = (agent: Agent): void => {

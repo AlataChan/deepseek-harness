@@ -33,7 +33,7 @@ kind: "package-bundle"
 <a id="understand-the-implementation"></a>
 ## 了解实现
 
-[bundle 补丁](cordis.patch.yml)关闭开发期 HMR 并挂载租户运行时。必需环境设置为 `DSH_IM_TENANT_ID`、逗号分隔的 `DSH_IM_OPERATOR_IDS` 和 `DSH_IM_STATE_DIR`；profile 补丁也可显式提供这些设置。`DSH_IM_CWD` 选择工作区。未设置 `DSH_IM_SOCKET_PATH` 时，运行时使用继承的 systemd 标准输入输出。运行时设置无效或缺失时启动失败。
+[bundle 补丁](cordis.patch.yml)关闭开发期 HMR 并挂载租户运行时。必需环境设置为 `DSH_IM_TENANT_ID`、逗号分隔的 `DSH_IM_OPERATOR_IDS` 和 `DSH_IM_STATE_DIR`；profile 补丁也可以用这些字面量替换整份运行时配置。`DSH_IM_CWD` 选择工作区。`DSH_IM_SOCKET_PATH` 绑定一个租户套接字。`DSH_IM_RESIDENT=1` 与 `DSH_IM_SYSTEMD_LISTEN=1` 同时设置时，运行时接管 systemd `Accept=no` 监听描述符，对端关闭后仍保留已受理的工作。两者都未设置时，运行时使用继承的 systemd 标准输入输出。运行时设置无效或缺失时启动失败。
 
 [部署示例](../im-feishu/examples/README.zh.md)定义各租户的 socket/service 配对、私有状态和可执行临时目录、资源限额及独立 UID，需由管理员预配置并完成目标环境验收。
 
@@ -66,7 +66,7 @@ bundle 不添加模型指令文本。提示词、交互通知和常规预设上�
 
 - **验收范围**——本地源码和可丢弃 Linux 安装产物检查已通过独立评审；真实平台投递、生产部署、物理两主机 SSH 和 CI 执行仍为单独未运行门禁。见[扩展验收记录](../../../.plans/feature-expansion-2026-10-24/expansion-completion.md)。
 
-此包处于实验阶段，需显式安装 profile。真实平台账户和物理远程主机需单独验收。systemd 使用 `Accept=yes` 时，入口连接断开会取消租户当前任务，并在退出前写入终态；入口重启因此需要持久化对账。敏感操作缺少已配置的审批回答器时失败关闭。
+此包处于实验阶段，需显式安装 profile。真实平台账户和物理远程主机需单独验收。systemd 使用 `Accept=yes` 时，入口连接断开会取消租户当前任务，并在退出前写入终态；入口重启因此需要持久化对账。常驻的 `Accept=no` 运行时在入口连接关闭后保留已受理轮次，并在服务进程退出前把该轮次的取消写入存储。敏感操作缺少已配置的审批回答器时失败关闭。
 
 <a id="dev-note"></a>
 ### 开发备注

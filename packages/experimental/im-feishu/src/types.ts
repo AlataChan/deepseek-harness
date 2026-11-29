@@ -5,6 +5,7 @@
  */
 
 import { brandString } from '@deepseek-ai/dsh-brand'
+import type { MentionRef } from './group-mention.ts'
 import type { Branded } from '@deepseek-ai/dsh-brand'
 import type { ToolCallId } from '@deepseek-ai/dsh-llm'
 import type { JsonValue } from '@deepseek-ai/dsh-util-values'
@@ -133,7 +134,22 @@ export interface IncomingImMessage {
   }
   readonly createTime: number
   readonly chatType: 'p2p' | 'group'
+  /**
+   * Identifier family that supplied `senderId`.
+   * Absent on legacy events and on platforms that do not name a Feishu family.
+   */
+  readonly senderFamily?: 'open_id' | 'user_id' | 'union_id'
+  /** Every non-empty Feishu identifier on the event. The configured route selects one field. */
+  readonly senderIds?: {
+    readonly open_id?: string
+    readonly user_id?: string
+    readonly union_id?: string
+  }
   readonly text: string
+  /** Platform message id this event quotes. Absent when the event is not a reply. */
+  readonly replyToMessageId?: string
+  /** Feishu mention metadata. Absent when the event names nobody. */
+  readonly mentions?: readonly MentionRef[]
 }
 
 /**

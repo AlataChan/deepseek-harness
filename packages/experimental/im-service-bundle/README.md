@@ -33,7 +33,7 @@ The [ingress example](../im-feishu/examples/profiles/ingress/package.json) lists
 <a id="understand-the-implementation"></a>
 ## Understand the implementation
 
-The [bundle patch](cordis.patch.yml) disables development HMR and mounts the tenant runtime. Required environment settings are `DSH_IM_TENANT_ID`, comma-separated `DSH_IM_OPERATOR_IDS`, and `DSH_IM_STATE_DIR`; a profile patch may provide these settings explicitly. `DSH_IM_CWD` selects the workspace. Without `DSH_IM_SOCKET_PATH`, the runtime uses inherited systemd stdio. Invalid or missing runtime settings fail at startup.
+The [bundle patch](cordis.patch.yml) disables development HMR and mounts the tenant runtime. Required environment settings are `DSH_IM_TENANT_ID`, comma-separated `DSH_IM_OPERATOR_IDS`, and `DSH_IM_STATE_DIR`; a profile patch may replace the whole runtime config with those literals. `DSH_IM_CWD` selects the workspace. `DSH_IM_SOCKET_PATH` binds one tenant socket. `DSH_IM_RESIDENT=1` together with `DSH_IM_SYSTEMD_LISTEN=1` adopts the systemd `Accept=no` listening descriptor and keeps admitted work when the peer closes. With neither socket setting, the runtime uses inherited systemd stdio. Invalid or missing runtime settings fail at startup.
 
 The [deployment examples](../im-feishu/examples/README.md) define per-tenant socket/service pairs, private state and executable temporary directories, resource limits and separate UIDs. They require administrator provisioning and target qualification.
 
@@ -66,7 +66,7 @@ Turns append to the selected Session. Cache behavior follows the configured pres
 
 - **Qualification scope** — local source and installed disposable Linux checks passed independent review. Live platform delivery, production deployment, physical two-host SSH and CI execution remain separate unrun gates; see the [expansion acceptance](../../../.plans/feature-expansion-2026-10-24/expansion-completion.md).
 
-This package is experimental and requires explicit profile installation. Live platform accounts and physical remote hosts need separate qualification. With systemd `Accept=yes`, losing the ingress connection cancels active tenant work and flushes terminal state before exit; an ingress restart therefore requires durable reconciliation. Sensitive operations without a configured approval answerer fail closed.
+This package is experimental and requires explicit profile installation. Live platform accounts and physical remote hosts need separate qualification. With systemd `Accept=yes`, losing the ingress connection cancels active tenant work and flushes terminal state before exit; an ingress restart therefore requires durable reconciliation. A resident `Accept=no` runtime keeps the admitted turn when the ingress connection closes, and cancelling that turn is stored before the service process exits. Sensitive operations without a configured approval answerer fail closed.
 
 <a id="dev-note"></a>
 ### Dev Note

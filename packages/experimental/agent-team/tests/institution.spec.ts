@@ -10,7 +10,7 @@ import JsonlSessionPersistence from '@deepseek-ai/dsh-session-persistence-jsonl'
 import SubagentService from '@deepseek-ai/dsh-subagent'
 import * as SubagentFork from '@deepseek-ai/dsh-subagent-fork-in-process'
 import * as SubagentSpawn from '@deepseek-ai/dsh-subagent-spawn-in-process'
-import { MockAdapter } from '../../../core/agent-loop/tests/mock-adapter.ts'
+import { MockAdapter, textResponse } from '../../../core/agent-loop/tests/mock-adapter.ts'
 import TeamService, { TeamError } from '../src/index.ts'
 import { INSTITUTION_SQUADS } from '../src/institution.ts'
 import { TestSessionQuery } from './test-session-query.ts'
@@ -184,6 +184,86 @@ describe('institution squads', () => {
     expect(result.members.filter(member => member.role === 'teammate')).toHaveLength(
       INSTITUTION_SQUADS[0]!.seats.length,
     )
+  })
+
+  it('provisions reserved seats without binding the catalog lead', async () => {
+    const catalogPath = join(mkdtempSync(join(tmpdir(), 'dsh-inst-cat-')), 'institution-squads.json')
+    roots.push(dirnameOf(catalogPath))
+    const { ctx, lead } = await setup(catalogPath, ['hang'])
+    const spawned = await ctx.agentTeams.provisionReservedRoster(lead, {
+      squadId: 'document',
+      seats: [{ name: 'archivist', provider: 'mock', model: 'seat-model' }],
+    })
+    expect(spawned.map(seat => seat.name)).toEqual(['archivist'])
+    expect(spawned[0]?.sessionId).not.toBe(lead.id)
+    const file = await ctx.agentTeams.readInstitutionCatalog()
+    expect(file.leads.document).toBeUndefined()
+    const listed = await ctx.agentTeams.listInstitutionSquads()
+    expect(listed.find(row => row.id === 'document')).toMatchObject({ established: false })
+  })
+
+  it('rejects a failed existing seat instead of adopting it during reserved roster provisioning', async () => {
+    const catalogPath = join(mkdtempSync(join(tmpdir(), 'dsh-inst-cat-')), 'institution-squads.json')
+    roots.push(dirnameOf(catalogPath))
+    const { ctx, lead } = await setup(catalogPath, ['hang'])
+    const spy = vi.spyOn(ctx.subagents, 'startContinuable').mockRejectedValueOnce(new Error('simulated spawn crash'))
+    await expect(ctx.agentTeams.provisionReservedRoster(lead, {
+      squadId: 'document',
+      seats: [{ name: 'archivist', provider: 'mock', model: 'seat-model' }],
+    })).rejects.toThrow(/simulated spawn crash/)
+    spy.mockRestore()
+    expect(ctx.agentTeams.listMembers(lead).find(m => m.name === 'archivist')?.status).toBe('failed')
+    await expect(ctx.agentTeams.provisionReservedRoster(lead, {
+      squadId: 'document',
+      seats: [{ name: 'archivist', provider: 'mock', model: 'seat-model' }],
+    })).rejects.toSatisfy(
+      (error: unknown) => error instanceof TeamError && error.code === 'TEAM_PROVISIONING_CONFLICT',
+    )
+  })
+
+  it('suppresses initial standby seat notices on provisionReservedRoster while preserving post-admission seat settlement notices', async () => {
+    const catalogPath = join(mkdtempSync(join(tmpdir(), 'dsh-inst-cat-')), 'institution-squads.json')
+    roots.push(dirnameOf(catalogPath))
+    const { ctx, lead } = await setup(catalogPath, [
+      textResponse('seat-1'),
+      textResponse('seat-2'),
+      textResponse('seat-3'),
+      textResponse('seat-4'),
+      textResponse('post-work'),
+      textResponse('lead-after-work'),
+    ])
+    const spawned = await ctx.agentTeams.provisionReservedRoster(lead, {
+      squadId: 'document',
+      seats: [
+        { name: 'archivist', provider: 'mock', model: 'seat-model' },
+        { name: 'drafter', provider: 'mock', model: 'seat-model' },
+        { name: 'metric-checker', provider: 'mock', model: 'seat-model' },
+        { name: 'reviewer', provider: 'mock', model: 'seat-model' },
+      ],
+    })
+    expect(spawned).toHaveLength(4)
+
+    // Wait for all four initial standby seat activations to settle silently.
+    await vi.waitFor(() => {
+      for (const seat of spawned) {
+        expect(ctx.agents.get(SessionId(seat.sessionId))).toBeUndefined()
+      }
+    })
+    await lead.whenIdle()
+    expect(lead.session.snapshotEvents().filter(event => event.type === 'user/message')).toHaveLength(0)
+
+    // Normal post-admission team message wakes archivist and notifies Lead when archivist settles.
+    await ctx.agentTeams.sendMessage(lead, {
+      target: 'archivist',
+      content: [{ type: 'text', text: '索引公开材料' }],
+      signal: AbortSignal.timeout(5000),
+    })
+    await vi.waitFor(() => {
+      const leadMessages = lead.session.snapshotEvents().filter(event => event.type === 'user/message')
+      expect(leadMessages.length).toBeGreaterThanOrEqual(1)
+      expect(JSON.stringify(leadMessages[0])).toContain('Background subagent')
+    })
+    await lead.whenIdle()
   })
 
   it('rejects an unknown squad slug', async () => {

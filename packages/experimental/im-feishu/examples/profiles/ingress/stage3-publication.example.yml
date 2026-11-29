@@ -1,0 +1,10 @@
+# Optional Stage 3 ingress publication bridge. Omit publication to keep Stage 1/2 defaults unchanged.
+# Tool approvals (interactions) remain omitted and fail closed by default.
+publication:
+  targetTenantId: tenant-a
+  expectedAppId: synthetic-app
+  expectedTenantId: synthetic-org
+  memberIdType: open_id
+  locale: zh
+  maxPendingCallbacks: 32
+  maxPromptsPerPoll: 8

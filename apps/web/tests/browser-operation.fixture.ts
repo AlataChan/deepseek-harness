@@ -21,7 +21,7 @@ import { launchWebScaffold, type WebScaffold } from './scaffold.ts'
 
 export const DESKTOP_BROWSER_PKG = fileURLToPath(new URL('../../../packages/experimental/desktop-browser', import.meta.url))
 export const DESKTOP_ASK_DATA_PKG = fileURLToPath(new URL('../../../packages/experimental/desktop-ask-data', import.meta.url))
-export const SNAPSHOT_DIR = fileURLToPath(new URL('../../../snapshots/web/browser-operation', import.meta.url))
+export const SNAPSHOT_DIR = fileURLToPath(new URL('./expected/browser-operation', import.meta.url))
 
 export const SCRIPT_PROVIDER = 'desktop-browser-script'
 export const SCRIPT_MODEL = 'browser-script-model'

@@ -1,6 +1,7 @@
 /** Replay an authenticated human delivery through the real dsh CLI and tenant stdio protocol. */
 import { randomUUID } from 'node:crypto'
 import { spawn } from 'node:child_process'
+import { existsSync } from 'node:fs'
 import { mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -9,11 +10,13 @@ import { fileURLToPath } from 'node:url'
 import { expect, it } from 'vitest'
 import { parseSessionLog, prepareSessionSnapshotFixtureForComparison } from '@deepseek-ai/dsh-llm-replay'
 import { fixtureContext, normalizeSessionSnapshots, normalizedSystemPrompts, normalizedToolSchemas,
+  type NormalizeContext,
   formatSystemPromptSnapshot, formatToolSchemasSnapshot, parseSnapshotManifest, sessionFixtureNames,
   sessionFixtureName, sessionHeaderVersion, tokenizeSessionFixtureCwd, scrubSessionSnapshot,
   redactSessionSnapshotIds, stabilizeFixtureMessageIds, stabilizeRefreshLog, refreshFixtureReplacements,
 } from '@deepseek-ai/dsh-session-snapshot'
 import { ipcServerMessageSchema, type IpcClientMessage, type IpcServerMessage } from '@deepseek-ai/dsh-experimental-im-feishu'
+import { replayPrivateClarification } from './private-clarification-replay.ts'
 
 type WithoutId<T> = T extends { id: string } ? Omit<T, 'id'> : never
 
@@ -216,3 +219,98 @@ it.skipIf(process.env.DSH_SNAPSHOT === 'record')('desktop IM adapter replays the
     await rm(root, { recursive: true, force: true })
   }
 }, 45000)
+
+const clarificationScenario = fileURLToPath(new URL('./private-clarification/', import.meta.url))
+const clarificationTitle = '帮我看看青禾申报还缺什么'
+
+/** The pinned snapshot path is a fresh directory on every run. The draft path is the session cwd. */
+function stabilizeSnapshotRoot(log: string): string {
+  return log.replace(/Snapshot root: (?!\{\{)[^\\"]+/g, 'Snapshot root: {{snapshot-root}}')
+}
+
+/** Tokenize every session cwd in one scenario. Child drafts do not share the parent's directory. */
+function clarificationContext(logs: readonly string[]): NormalizeContext {
+  const base = fixtureContext(logs[0] ?? '')
+  const aliases = logs.slice(1).flatMap(log => {
+    const cwd = fixtureContext(log).cwd
+    return cwd === base.cwd || cwd === '\0no-cwd\0' ? [] : [cwd]
+  })
+  return aliases.length === 0 ? base : { ...base, cwdAliases: aliases }
+}
+
+it.skipIf(process.env.DSH_SNAPSHOT === 'record')('IM private clarification records the question, free-text answer, and cited recall', async () => {
+  if (process.env.DSH_SNAPSHOT && !['replay', 'refresh'].includes(process.env.DSH_SNAPSHOT)) {
+    throw new Error('Unknown IM snapshot mode')
+  }
+  const manifest = parseSnapshotManifest(await readFile(join(clarificationScenario, 'snapshot.yml'), 'utf8'))
+  expect(manifest.profile).toBe('headless')
+  expect(manifest.header?.class).toBe('im-private-clarification')
+  expect(manifest.header?.pin).toBe(true)
+  const pinned = parseSnapshotManifest(await readFile(join(scenario, 'snapshot.yml'), 'utf8'))
+  expect(pinned.header?.class).toBe('im-runtime')
+  expect(pinned.header?.pin).toBe(true)
+  expect(existsSync(join(scenario, 'system-prompt.expected.md'))).toBe(true)
+  expect(existsSync(join(scenario, 'tool-schemas.expected.json'))).toBe(true)
+  const replay = await replayPrivateClarification({
+    repo, fixtureFile: join(clarificationScenario, 'session.v4.jsonl'),
+    childFile: join(clarificationScenario, 'session.1.v4.jsonl'),
+    overrideFile: join(clarificationScenario, 'replay.override.json'),
+  })
+  expect(replay.refreshText).toBe('v1')
+  expect(replay.refreshFailureText).toContain('项目资料导入失败')
+  expect(replay.intakeText.replace(/任务编号 [0-9a-f-]{36}/, '任务编号 <id>')).toBe(
+    '已接单\n任务编号 <id>\n处理目标 assistant-a\n项目 project-a\n资料版本 v1',
+  )
+  expect(replay.normalizedParentId).toBe(replay.questionMessageId)
+  expect(replay.storedReplyToMessageId).toBe(replay.questionMessageId)
+  expect(replay.questionMessageId.startsWith('om_replay_')).toBe(true)
+  expect(replay.staleStatus).toBe('failed')
+  expect(replay.staleSent).toBe(false)
+  expect(replay.duplicate).toBe(true)
+  expect(replay.waitingStates).toEqual(['waiting'])
+  expect(replay.assistantMessages).toBe(1)
+  expect(replay.answerMessages).toBe(1)
+  expect(replay.taskUnchanged).toBe(true)
+  expect(replay.missingReplies).toEqual([
+    '我没有在可读取的记录里找到答案，请直接告诉我。',
+    '我没有在可读取的记录里找到答案，请直接告诉我。',
+  ])
+  expect(replay.recallText).toContain('4月30日')
+  expect(replay.recallText).toContain(`来源是「${clarificationTitle}」`)
+  expect(replay.recallText).not.toContain(replay.taskSessionId)
+  expect(replay.recallText).not.toContain('route:')
+  expect(replay.recallText).not.toContain('recall-source:')
+  expect(replay.recallText).not.toContain('clarify-id:')
+  expect(replay.taskLog).toContain('截止日期是4月30日')
+  expect(replay.taskLog).toContain('request/header')
+  expect(replay.talkLog).toContain(replay.taskSessionId)
+  expect(replay.talkLog).not.toContain('request/header')
+  const ordered = [replay.taskLog, replay.talkLog].map(stabilizeSnapshotRoot)
+  const context = clarificationContext(ordered)
+  const prompts = normalizedSystemPrompts(replay.taskLog, context)
+  const schemas = normalizedToolSchemas(replay.taskLog, context)
+  expect(prompts.length).toBeGreaterThan(0)
+  expect(schemas.length).toBeGreaterThan(0)
+  const promptSnapshot = formatSystemPromptSnapshot(prompts[0]!, prompts.slice(1))
+  const schemaSnapshot = formatToolSchemasSnapshot(schemas[0]!, schemas.slice(1))
+  if (process.env.DSH_SNAPSHOT === 'refresh') {
+    const prepared = ordered.map(actual => scrubSessionSnapshot(
+      prepareSessionSnapshotFixtureForComparison(tokenizeSessionFixtureCwd(actual)),
+    ))
+    const fresh = redactSessionSnapshotIds(prepared)
+    for (const [index, text] of fresh.entries()) {
+      const source = ordered[index]
+      if (text === '' || source === undefined) throw new Error('clarification fixture was not stabilized')
+      await writeFile(join(clarificationScenario, sessionFixtureName(index, sessionHeaderVersion(source, 'IM writer'))), text)
+    }
+    await writeFile(join(clarificationScenario, 'system-prompt.expected.md'), promptSnapshot)
+    await writeFile(join(clarificationScenario, 'tool-schemas.expected.json'), schemaSnapshot)
+  }
+  expect(promptSnapshot).toBe(await readFile(join(clarificationScenario, 'system-prompt.expected.md'), 'utf8'))
+  expect(schemaSnapshot).toBe(await readFile(join(clarificationScenario, 'tool-schemas.expected.json'), 'utf8'))
+  const fixtures = await Promise.all(ordered.map(async (_actual, index) => readFile(
+    join(clarificationScenario, sessionFixtureName(index, 4)), 'utf8',
+  )))
+  expect(normalizeSessionSnapshots(ordered, context, { nativeWriterOutput: true }))
+    .toEqual(normalizeSessionSnapshots(fixtures, clarificationContext(fixtures), { nativeWriterOutput: true }))
+}, 120000)

@@ -102,7 +102,7 @@ it('publishes one card and admits its verified answer to the real asking Session
     golden.add('current question', await remoteGet(f.scaffold, f.view.decisionId))
     // Publication UUID is transport correlation, not a model input; map its known identity explicitly.
     const textGolden = golden.render().split(f.publication.publicationId).join('{{publicationId}}')
-    await compareOrRefreshGolden(join(import.meta.dirname, '../../../snapshots/web/persistent-questions-feishu/card-answer.expected.md'), textGolden, f.scaffold.mode)
+    await compareOrRefreshGolden(join(import.meta.dirname, './expected/persistent-questions-feishu/card-answer.expected.md'), textGolden, f.scaffold.mode)
   } finally { await f.close() }
 })
 
@@ -232,7 +232,7 @@ it('answers a cold asking Session after restart through the real Host controller
         golden.add('entered human texts', enteredUserTexts(events))
         golden.add('current question', await remoteGet(scaffold, f.view.decisionId))
         await compareOrRefreshGolden(join(import.meta.dirname,
-          '../../../snapshots/web/persistent-questions-feishu/cold-answer.expected.md'),
+          './expected/persistent-questions-feishu/cold-answer.expected.md'),
         golden.render().split(f.publication.publicationId).join('{{publicationId}}'), scaffold.mode)
       } finally { await feature.close(); await channel.close(); await domain.close() }
     } finally { await scaffold.close() }
@@ -304,7 +304,7 @@ it('logs nullable-identity ordinary IM text in its own real Host Session without
     golden.add('one outgoing IM reply', sent.length)
     golden.add('scripted model calls', adapter.calls.length)
     await compareOrRefreshGolden(join(import.meta.dirname,
-      '../../../snapshots/web/persistent-questions-feishu/nullable-identity-im.expected.md'), golden.render(), scaffold.mode)
+      './expected/persistent-questions-feishu/nullable-identity-im.expected.md'), golden.render(), scaffold.mode)
   } finally {
     await runtime?.close()
     await scaffold.close()

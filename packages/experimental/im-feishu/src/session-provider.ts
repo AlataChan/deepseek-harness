@@ -17,7 +17,7 @@ import { lstatSync, realpathSync } from 'node:fs'
 import { isAbsolute, resolve } from 'node:path'
 import { z } from 'zod'
 import type { Context } from '@deepseek-ai/cordis'
-import type {} from '@deepseek-ai/dsh-session-persistence'
+import { SessionHandleClosedError } from '@deepseek-ai/dsh-session-persistence'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import type { Agent, AgentHandle } from '@deepseek-ai/dsh-agent'
 import { defineDomain, domainTable } from '@deepseek-ai/dsh-storage-domain'
@@ -67,6 +67,12 @@ export interface TenantAgentSessionProviderConfig {
   } | undefined
   /** Maximum allowed reconciliation event rows read from storage. */
   readonly maxReconciliationEvents: number
+  /** Confirm the named assistant exists before a bound session is created. */
+  readonly ensureAssistant?: (() => Promise<void>) | undefined
+  /** Bind a created or resumed execution session to the configured assistant profile. */
+  readonly bindAssistant?: ((sessionId: SessionId, cwd: string) => Promise<void>) | undefined
+  /** Limit one bound agent to its profile tool selection. Absent when this runtime has no assistant. */
+  readonly limitAssistantTools?: ((agent: Agent) => void) | undefined
 }
 
 /**
@@ -108,6 +114,46 @@ function validateCwd(cwd: string): string {
     )
   }
   return canonical
+}
+
+/**
+ * Session flush did not write because the session was already detached.
+ * A failed write is a different error.
+ */
+export class SessionFlushDetachedError extends Error {
+  /** Session that was not live when flush ran. */
+  readonly sessionId: string
+
+  /**
+   * @param sessionId - Session that was not live when flush ran.
+   */
+  constructor(sessionId: string) {
+    super(`Session flush found session "${sessionId}" detached`)
+    this.name = 'SessionFlushDetachedError'
+    this.sessionId = sessionId
+  }
+}
+
+/**
+ * Session flush found the write handle already closing.
+ * Durability still depends on that close resolving.
+ */
+export class SessionFlushClosedError extends Error {
+  /** Session whose write handle had already started close. */
+  readonly sessionId: string
+
+  /**
+   * @param sessionId - Session whose write handle had already started close.
+   */
+  constructor(sessionId: string) {
+    super(`Session flush found session "${sessionId}" already closed`)
+    this.name = 'SessionFlushClosedError'
+    this.sessionId = sessionId
+  }
+}
+
+function isStoreDetach(error: unknown, sessionId: string): boolean {
+  return error instanceof Error && error.message === `session "${sessionId}" is not live in this store`
 }
 
 /**
@@ -155,12 +201,25 @@ export class TenantAgentSessionProvider implements AgentSessionProvider {
    * @param conversationKey - Canonical conversation identity tuple.
    * @param operatorId - Authorized operator identifier.
    * @param signal - Lifetime signal; aborts before publication if triggered.
+   * @param reservedSessionId - Execution session reserved before this call.
+   * A new mapping stores it. An existing mapping must already use it.
    * @returns Owned Agent instance.
    */
+  /**
+   * Confirm the configured assistant before a bound session is reserved.
+   * @returns Resolution when the profile is registered.
+   */
+  ensureAssistant(): Promise<void> {
+    return this.config.ensureAssistant?.() ?? Promise.resolve()
+  }
+
   async getOrCreateAgent(
     conversationKey: string,
     operatorId: OperatorId,
     signal: AbortSignal,
+    reservedSessionId?: SessionId,
+    executionCwd?: string,
+    modelOverride?: { readonly provider: string; readonly model: string },
   ): Promise<Agent> {
     signal.throwIfAborted()
 
@@ -180,6 +239,9 @@ export class TenantAgentSessionProvider implements AgentSessionProvider {
           `Conversation operator mismatch: mapped to '${activeRecord.operatorId}', requested by '${operatorId}'`,
         )
       }
+      if (reservedSessionId !== undefined && active.agent.session.id !== reservedSessionId) {
+        throw new Error(`Conversation '${conversationKey}' session does not match the reserved execution session`)
+      }
       return active.agent
     }
 
@@ -193,9 +255,12 @@ export class TenantAgentSessionProvider implements AgentSessionProvider {
     let sessionId: SessionId
     if (record) {
       sessionId = SessionId(record.sessionId)
+      if (reservedSessionId !== undefined && sessionId !== reservedSessionId) {
+        throw new Error(`Conversation '${conversationKey}' session does not match the reserved execution session`)
+      }
     } else {
-      // Fresh conversation: mint SessionId and write to durable storage BEFORE publishing Agent
-      sessionId = SessionId(randomUUID())
+      // Fresh conversation: persist the reserved or minted SessionId BEFORE publishing the Agent.
+      sessionId = reservedSessionId ?? SessionId(randomUUID())
       const now = new Date().toISOString()
       const newRecord: ConversationRecord = {
         conversationKey,
@@ -208,14 +273,19 @@ export class TenantAgentSessionProvider implements AgentSessionProvider {
     }
 
     signal.throwIfAborted()
+    // agents.create notifies listeners immediately. Bind the reserved session before that, and before resume.
+    await this.ensureAssistant()
+    if (executionCwd !== undefined) await this.config.bindAssistant?.(sessionId, executionCwd)
+    signal.throwIfAborted()
 
     // Mark as owned by this runtime
     this.ownedSessions.add(sessionId)
 
-    const agentOptions = this.config.modelSelection
+    const effectiveModel = modelOverride ?? this.config.modelSelection
+    const agentOptions = effectiveModel
       ? {
-        provider: this.config.modelSelection.provider,
-        model: this.config.modelSelection.model,
+        provider: effectiveModel.provider,
+        model: effectiveModel.model,
       }
       : undefined
 
@@ -231,12 +301,13 @@ export class TenantAgentSessionProvider implements AgentSessionProvider {
     } else {
       handle = await this.agents.create({
         sessionId,
-        meta: { cwd: this.cwd },
+        meta: { cwd: executionCwd ?? this.cwd },
         ...(agentOptions ? { agentOptions } : {}),
         signal,
       })
     }
 
+    this.config.limitAssistantTools?.(handle.agent)
     this.handles.set(conversationKey, handle)
     return handle.agent
   }
@@ -290,37 +361,69 @@ export class TenantAgentSessionProvider implements AgentSessionProvider {
   }
 
   /**
-   * Flush all active sessions to persistent storage.
-   * Confirms durability by checking sessions.flush return value.
+   * Flush every owned session. An earlier rejection does not skip later sessions.
+   * One error is rethrown unchanged. Several failures are aggregated.
+   * @returns Completion after every owned flush has been attempted.
    */
   async flushSessions(): Promise<void> {
+    const failures: unknown[] = []
     for (const handle of this.handles.values()) {
-      const flushed = await this.sessions.flush(handle.agent.session)
-      if (!flushed) {
-        throw new Error(`Failed to flush session '${handle.agent.session.id}' to persistent storage`)
+      try {
+        await this.flushSession(handle.agent.session.id)
+      } catch (error) {
+        failures.push(error)
       }
+    }
+    if (failures.length === 1) {
+      const [primary] = failures
+      if (primary instanceof Error) throw primary
+      throw new Error('Session flushes failed', { cause: primary })
+    }
+    if (failures.length > 1) throw new AggregateError(failures, 'Session flushes failed')
+  }
+
+  /**
+   * Flush one owned live session.
+   * A missing handle or a detached session rejects. Neither result is treated as a durable close.
+   * @param sessionId - Session still present in this provider's owned set.
+   * @returns Completion after the durability listeners settle.
+   */
+  async flushSession(sessionId: SessionId): Promise<void> {
+    const handle = [...this.handles.values()].find(item => item.agent.session.id === sessionId)
+    if (!handle) throw new Error(`Failed to flush session '${sessionId}': session is not owned`)
+    if (this.sessions.get(sessionId) === undefined) throw new SessionFlushDetachedError(sessionId)
+    try {
+      const flushed = await this.sessions.flush(handle.agent.session)
+      if (!flushed) throw new Error(`Failed to flush session '${sessionId}' to persistent storage`)
+    } catch (error) {
+      // Only the store's own detach text, and only after the session is gone, is a benign flush.
+      if (this.sessions.get(sessionId) === undefined && isStoreDetach(error, sessionId)) {
+        throw new SessionFlushDetachedError(sessionId)
+      }
+      if (error instanceof SessionHandleClosedError && error.sessionId === sessionId) {
+        throw new SessionFlushClosedError(sessionId)
+      }
+      throw error
     }
   }
 
   /**
    * Cancel and dispose all active agent handles.
-   * Cancels all handles first before awaiting all owned disposals to prevent early false quiescence.
+   * Handles stay owned until every disposal settles, so a failed close cannot look flushed.
    */
   async dispose(): Promise<void> {
-    for (const handle of this.handles.values()) {
-      handle.agent.cancel({ kind: 'user' })
-    }
     const handles = Array.from(this.handles.values())
-    this.handles.clear()
+    for (const handle of handles) handle.agent.cancel({ kind: 'user' })
     const settled = await Promise.allSettled(handles.map(h => h.dispose()))
     const failures: unknown[] = []
     for (const result of settled) if (result.status === 'rejected') failures.push(result.reason)
+    if (failures.length === 0) this.handles.clear()
+    const primary = failures[0]
     if (failures.length === 1) {
-      throw failures[0]
+      if (primary instanceof Error) throw primary
+      throw new Error('Agent handle disposals failed', { cause: primary })
     }
-    if (failures.length > 1) {
-      throw new AggregateError(failures, 'Agent handle disposals failed')
-    }
+    if (failures.length > 1) throw new AggregateError(failures, 'Agent handle disposals failed')
   }
 }
 

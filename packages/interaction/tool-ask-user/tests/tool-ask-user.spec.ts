@@ -8,6 +8,7 @@ import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import ToolRuntime from '@deepseek-ai/dsh-tools'
 import UserQuestionService, {
   isTimedAskUserQuestionSchema,
+  UserQuestionError,
   type AskUserQuestionAnswer,
   type AskUserQuestionRequest,
 } from '@deepseek-ai/dsh-user-questions'
@@ -450,6 +451,30 @@ describe('ask_user_question tool', () => {
       questions: [{ id: 'continue', header: 'Confirm', question: 'Continue?' }],
       agent: { id: agent.id },
     })
+  })
+
+  it('uses a configured finite timeout for a model request to wait indefinitely', async () => {
+    const ctx = await setup({ mode: 'timed', timeout: 30, useConfiguredTimeout: true })
+    const answerer = vi.fn(async (request: AskUserQuestionRequest) => {
+      if (request.wait?.timed !== true) {
+        throw new UserQuestionError('No indefinite question provider', 'NO_PROVIDER')
+      }
+      throw new UserQuestionError('Stored for a later answer', 'ASK_TIMED_OUT')
+    })
+    registerQuestionAnswerer(ctx, { ask: answerer })
+    const agent = stubAgent('fixed-timeout-root')
+    ctx.agents.enter(agent, undefined)
+    const result = await ctx.tools.execute({
+      signal: testToolSignal,
+      callId: ToolCallId('ask-fixed-timeout'),
+      name: 'ask_user_question',
+      arguments: { questions: [{ id: 'deadline', question: 'When is the deadline?' }], timeout: -1 },
+      agent,
+    })
+
+    expect(answerer).toHaveBeenCalledTimes(1)
+    expect(answerer.mock.calls[0]?.[0].wait).toEqual({ callId: 'ask-fixed-timeout', timed: true })
+    expect(result).toMatchObject({ isError: false, value: { pending: true, callId: 'ask-fixed-timeout' } })
   })
 
   it('reports a pending question when the Client settles the configured deadline', async () => {

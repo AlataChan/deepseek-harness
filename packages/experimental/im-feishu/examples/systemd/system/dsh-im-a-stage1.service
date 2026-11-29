@@ -1,0 +1,26 @@
+[Unit]
+Description=DeepSeek Harness IM stage 1 tenant A runtime
+Requires=dsh-im-a-stage1.socket
+After=dsh-im-a-stage1.socket
+
+[Service]
+User=dsh-im-a
+Group=dsh-im-a
+WorkingDirectory=/var/lib/dsh-im/a/workspace
+Environment=DSH_HOME=/var/lib/dsh-im/a/home HOME=/var/lib/dsh-im/a/home TMPDIR=/var/lib/dsh-im/a/tmp DSH_TELEMETRY_DISABLED=1 PATH=/usr/local/bin:/usr/bin:/bin
+EnvironmentFile=/etc/dsh-im/tenant-a-model.env
+ExecStart=/usr/local/bin/dsh --profile tenant-a-stage1
+Restart=no
+KillMode=control-group
+TimeoutStopSec=10s
+MemoryMax=768M
+TasksMax=96
+CPUQuota=200%
+CPUQuotaPeriodSec=100ms
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/dsh-im/a
+
+[Install]
+WantedBy=multi-user.target

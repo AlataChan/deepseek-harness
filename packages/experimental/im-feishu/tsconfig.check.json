@@ -62,6 +62,9 @@
       "path": "../../test-support/agent-loop-testkit"
     },
     {
+      "path": "../../test-support/working-directory-testkit"
+    },
+    {
       "path": "../../storage/storage"
     },
     {

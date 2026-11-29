@@ -47,6 +47,13 @@ export interface ContinuableStartSpec {
   readonly request: Omit<SubagentStartRequest, 'label' | 'signal' | 'outputSchema'>
   /** Caller cancellation, owning the operation only until inbox acceptance. */
   readonly signal: AbortSignal
+  /**
+   * Suppress the parent `subagent-settled` notice if this initial activation
+   * settles without receiving a follow-up delivery. Any later `sendMessage`,
+   * `queuePrompt`, or `steerPrompt` clears the suppression, and cold resumes
+   * always notify normally.
+   */
+  readonly suppressInitialSettlementNotice?: boolean
 }
 
 /** Identities returned once a continuable child accepted its initial prompt. */

@@ -109,7 +109,7 @@ The [roadmap](2026-11-03-octopus-implementation-roadmap.md) fixes two planning c
 
 ## Task B1.5: Host-backed snapshots and recovery
 
-**Create:** `apps/web/tests/persistent-questions.snapshot.ts`, `snapshots/web/persistent-questions/`, and `snapshots/web/persistent-questions-busy-team/`. Extend only the scaffold/runner owners identified in B0.3 when needed. Register them in the relevant compiler/test programs.
+**Create:** `apps/web/tests/persistent-questions.expected.e2e.ts`, `apps/web/tests/expected/persistent-questions/`, and `apps/web/tests/expected/persistent-questions-busy-team/`. Extend only the scaffold/runner owners identified in B0.3 when needed. Register them in the relevant compiler/test programs.
 
 1. Launch through the shipped Web profile and explicit feature patch, with real Host controller, real Session persistence, recorded/mock model boundary, and isolated storage.
 2. Record question creation, desktop answer, negative choice, expiry, Goal phase/activation copy, and busy-Team fallback. Pin actual tool text and expected UI/output; child Session roles follow `snapshots/AGENTS.md`.
@@ -117,7 +117,7 @@ The [roadmap](2026-11-03-octopus-implementation-roadmap.md) fixes two planning c
 4. Inject interruption around normal prompt admission/flush and index update. Assert actual Session request identity, not only aggregate state. No-evidence/ambiguous receipt remains unresolved; ordinary shutdown is not user cancellation.
 5. Cover answer/cancel, answer/expiry, new input/answer, queue versus steering, and repeated submissions using deterministic barriers. Use a crash-style stop, bypassing graceful Agent disposal, for restored-pending answer probes. Repeat the same request ID for restored pending and already-entered answers; assert no duplicate admission. The in-process crash simulation checkpoints flushed persistence/storage roots under deterministic barriers, then reboots over their copies while retaining the caller-owned workspaceCwd; never kill the scaffold process or fabricate Session folds. Orderly close clears pending inboxes and must instead preserve unresolved answer evidence without treating shutdown as user cancellation. If context changes after acceptance, retain that answer in the transcript as ordinary human input. Test actual next-step tool availability after producing-step settlement; hold the record write chain across promotion/claim/entry, and cover both Agent-first and decision-service-first teardown.
 
-**Run after building the needed assets:** `pnpm exec vitest run --config vitest.web.config.ts apps/web/tests/persistent-questions.snapshot.ts`. **Expected:** Host-backed replays and restart probes pass without paid inference or Feishu. Stage A headless results do not substitute for this evidence.
+**Run after building the needed assets:** `pnpm exec vitest run --config vitest.web.config.ts apps/web/tests/persistent-questions.expected.e2e.ts`. **Expected:** Host-backed replays and restart probes pass without paid inference or Feishu. Stage A headless results do not substitute for this evidence.
 
 ## Task B1.6: Documentation, overlay pinning and installed acceptance
 

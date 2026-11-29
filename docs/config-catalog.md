@@ -949,7 +949,7 @@ export interface Config {
 
 - `inject`: `storageDomain` · `storage`
 - `refs`: `Volatile` (`@deepseek-ai/cordis`)
-- `source`: [`packages/experimental/assistant-registry/src/index.ts:287`](../packages/experimental/assistant-registry/src/index.ts)
+- `source`: [`packages/experimental/assistant-registry/src/index.ts:289`](../packages/experimental/assistant-registry/src/index.ts)
 
 ```ts config-catalog
 /** Deployment configuration for assistant registry. */
@@ -970,6 +970,8 @@ export interface Config {
   readonly deploymentAllowTerminal?: boolean
   /** Whether subagent tools stay available to assistant-bound agents (defaults to true). */
   readonly deploymentAllowSubagents?: boolean
+  /** Whether automatic profile and team memory prompt sections are injected into bound agents (defaults to true). */
+  readonly enableMemoryInjection?: boolean
   /** Whether bounded memory review is enabled (defaults to false). */
   readonly enableMemoryReview?: boolean
   /** Whether composer follow-up predictions are enabled (defaults to false). */
@@ -1299,7 +1301,7 @@ export interface Config {
 ## `@deepseek-ai/dsh-experimental-desktop-im`
 
 - `inject`: `credentials` · `agents` · `sessions` · `sessionPersistence` · `storage` · `llm`
-- `source`: [`packages/experimental/desktop-im/src/index.ts:29`](../packages/experimental/desktop-im/src/index.ts)
+- `source`: [`packages/experimental/desktop-im/src/index.ts:51`](../packages/experimental/desktop-im/src/index.ts)
 
 ```ts config-catalog
 /** Deployment limits for the desktop-owned message queues and connection teardown. */
@@ -1329,6 +1331,24 @@ export interface Config {
     /** Maximum confirmed-safe reply attempts. */
     maxOutboxAttempts: number
   }
+  /** Optional authenticated TLS 1.3 endpoint for the read-only participant room on a Linux runtime. */
+  participantRoom: ParticipantRoomDeploymentConfig
+}
+
+/** Deployment-level TLS room settings from `DesktopIm.Config`. */
+export interface ParticipantRoomDeploymentConfig {
+  /** Clean `https://` endpoint URL of the Linux runtime participant room server; empty disables static remote config. */
+  readonly endpointUrl: string
+  /** Absolute filesystem path to the PEM CA or self-signed server certificate trusted for the room endpoint. */
+  readonly caCertPath: string
+  /** Optional 64-character lowercase SHA-256 hex fingerprint pinned against the room server leaf certificate. */
+  readonly serverCertSha256: string
+  /** Optional absolute filesystem path to the mTLS client certificate PEM presented to the room server. */
+  readonly clientCertPath: string
+  /** Optional absolute filesystem path to the mTLS client private key PEM paired with `clientCertPath`. */
+  readonly clientKeyPath: string
+  /** Request timeout in milliseconds for TLS participant room reads and pairing requests. */
+  readonly timeoutMs: number
 }
 ```
 <!-- END GENERATED config-catalog:@deepseek-ai/dsh-experimental-desktop-im -->
@@ -4008,6 +4028,8 @@ export interface Config {
   mode?: 'legacy' | 'timed'
   /** Foreground wait before automatic continuation. Defaults to 120 seconds. */
   timeout?: number
+  /** Use the configured finite wait for every timed call. */
+  useConfiguredTimeout?: boolean
 }
 ```
 <!-- END GENERATED config-catalog:@deepseek-ai/dsh-tool-ask-user -->

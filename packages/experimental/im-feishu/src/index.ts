@@ -37,6 +37,13 @@ export {
 } from './source.ts'
 
 export {
+  encodeIngressDeliveryKey,
+  parseIngressDeliveryKey,
+  type FeishuSenderIds,
+  type IngressDeliveryIdentity,
+} from './delivery-identity.ts'
+
+export {
   resolveApprovalContext,
   type ApprovalTargetQuery,
 } from './approval-context.ts'
@@ -70,6 +77,12 @@ export {
   TenantIpcSession,
   TenantIpcServer,
   TenantIpcClient,
+  IpcNotAdmittedError,
+  isNotAdmitted,
+  isRecoverableWriterBusy,
+  isRecoverableDispatchBusy,
+  IpcAdmissionRejectedError,
+  isAdmissionRejected,
   type IpcFrame,
   type InitRequest,
   type InitResponse,
@@ -104,6 +117,8 @@ export {
 } from './ingress.ts'
 
 export { ImWriterLease } from './writer-lease.ts'
+
+export { normalizeFeishuMessage, type FeishuNormalizerOptions } from './feishu-normalizer.ts'
 
 export {
   FeishuOutboundClient,
@@ -150,3 +165,245 @@ export {
   type OwnerNoticeHandoffServiceOptions,
   type OwnerNoticePollSummary,
 } from './owner-notice.ts'
+
+export {
+  identifierFamilies,
+  personKey,
+  parseVerifiedPerson,
+  authorizePrivateTask,
+  TaskAdmissionError,
+  type IdentifierFamily,
+  type VerifiedPerson,
+  type BoundAssistantRoute,
+} from './person-identity.ts'
+
+export {
+  ProjectPublisher,
+  ProjectPublishError,
+  confineTaskPath,
+  canonicalDraft,
+  readSnapshotManifest,
+  type ProjectShare,
+  type PublishedVersion,
+  type SnapshotManifest,
+  type PinnedTaskPaths,
+} from './project-publication.ts'
+
+export {
+  taskStates,
+  sendStates,
+  taskDomainSpec,
+  TaskAuthority,
+  type TaskAuthorityOpenOptions,
+  type TaskRecord,
+  type ProjectGrantRecord,
+  type TaskCommand,
+  type TaskCommandResult,
+} from './task-authority.ts'
+
+export {
+  decideTaskTool,
+  PRIVATE_PILOT_TOOLS,
+  TEAM_LEAD_PILOT_TOOLS,
+  TEAM_SEAT_PILOT_TOOLS,
+  type TaskToolDecision,
+  type TaskToolRole,
+} from './task-tool-gate.ts'
+
+export { tenantConversationDomainSpec, type ConversationRecord } from './session-provider.ts'
+
+export {
+  selectRecallSessions,
+  recallExcerpt,
+  recallQuery,
+  linesFromEvents,
+  type RecallCandidate,
+  type RecallHit,
+} from './private-recall.ts'
+
+export {
+  teamDomainSpec,
+  TeamExecution,
+  type TeamTaskRecord,
+  type TeamRosterConfig,
+  type ParticipantRoomView,
+  type TeamRoomProjection,
+} from './team-execution.ts'
+
+export {
+  assessGroupAudience,
+  composeGroupAudience,
+  readAudienceFile,
+  groupMembershipObservationSchema,
+  type GroupAudienceSnapshot,
+  type GroupMembershipObservation,
+} from './group-audience.ts'
+
+export {
+  ParticipantRoomTlsServer,
+  participantRoomTlsConfigSchema,
+  type ParticipantRoomTlsRawConfig,
+  type ParticipantRoomTlsConfig,
+} from './participant-room-tls.ts'
+
+export {
+  RemoteParticipantRoomClient,
+  participantRoomEndpointUrlSchema,
+  participantRoomRemoteConfigSchema,
+  sha256FingerprintSchema,
+  type ParticipantRoomRemoteRawConfig,
+  type ParticipantRoomRemoteConfig,
+} from './participant-room-client.ts'
+
+export {
+  approvalPromptStateSchema,
+  approvalChannelBindingSchema,
+  consumedCallbackRecordSchema,
+  publicationDenialCodeSchema,
+  publicationStateSchema,
+  textPublicationConfigSchema,
+  textPublicationRecordSchema,
+  createVerifiedPerson,
+  deriveApprovalPromptIdempotencyKey,
+  derivePublicationBindingDigest,
+  derivePublicationIdempotencyKey,
+  encodePublicationPersonKey,
+  encodePublicationScopeKey,
+  hashSummaryText,
+  parseProjectCode,
+  parsePublicationApprovalId,
+  parsePublicationId,
+  parsePublicationIdempotencyKey,
+  parsePublicationPersonId,
+  parsePublicationPromptIdempotencyKey,
+  parsePublicationTaskId,
+  parseResultVersion,
+  parseSnapshotVersion,
+  type ApprovalPromptState,
+  type ConsumedCallbackRecord,
+  type DestinationAudienceSnapshot,
+  type DestinationMember,
+  type LiveTaskPublicationSnapshot,
+  type ManagerApprovalCallback,
+  type ProjectCode,
+  type PublicationApprovalId,
+  type PublicationAudienceResolver,
+  type PublicationChatKind,
+  type PublicationContentRequest,
+  type PublicationDenialCode,
+  type PublicationDestination,
+  type PublicationGrantDirectory,
+  type PublicationId,
+  type PublicationIdempotencyKey,
+  type PublicationPersonId,
+  type PublicationPromptIdempotencyKey,
+  type PublicationSendSerializer,
+  type PublicationSettlement,
+  type PublicationSourceReadabilityChecker,
+  type PublicationState,
+  type PublicationTaskId,
+  type PublicationTaskReader,
+  type PublicationTextSender,
+  type ResultVersion,
+  type SnapshotVersion,
+  type TextPublicationConfig,
+  type TextPublicationRecord,
+  type TextPublicationSendOutcome,
+  type TextPublicationSendRequest,
+  type VerifiedPerson as PublicationVerifiedPerson,
+} from './publication-types.ts'
+
+export {
+  evaluateLivePublicationAuthorization,
+  validatePublicationContent,
+  verifyApprovalChannelAuthorization,
+  verifyManagerApprovalCallback,
+  type ApprovalChannelAuthorizationResult,
+  type CallbackVerificationResult,
+  type ContentValidationResult,
+  type LivePublicationAuthorizationInput,
+  type LivePublicationAuthorizationResult,
+} from './publication-policy.ts'
+
+export {
+  PUBLICATION_SCHEMA_VERSION,
+  PUBLICATION_DOMAIN_NAME,
+  PublicationStorageError,
+  TextPublicationStorage,
+  textPublicationDomainSpec,
+} from './publication-storage.ts'
+
+export {
+  ManagerTextPublicationWorkflow,
+  type DispatchPublicationResult,
+  type ManagerDecisionResult,
+  type ManagerTextPublicationWorkflowDeps,
+  type ReconcileUncertainApprovalPromptInput,
+  type ReconcileUncertainApprovalPromptResult,
+  type RequestPublicationResult,
+  type RequestTextPublicationInput,
+  type SettleUncertainDeliveryInput,
+  type SettleUncertainDeliveryResult,
+} from './publication-workflow.ts'
+
+export {
+  FEISHU_CARD_ELEMENT_TEXT_CEILING,
+  FEISHU_CARD_MAX_BYTES_CEILING,
+  PUBLICATION_APPROVAL_CARD_KIND,
+  buildPublicationApprovalCard,
+  isPublicationApprovalCardAction,
+  publicationCardActionValueSchema,
+  type PublicationCardLimits,
+  type BuildPublicationCardResult,
+  type PublicationCardActionValue,
+} from './publication-card.ts'
+
+export {
+  FeishuPublicationCardAdapter,
+  parseAuthenticatedPublicationCardEvent,
+  publicationCardAdapterConfigSchema,
+  type AuthenticatedPublicationCardEvent,
+  type FeishuPublicationCardAdapterDeps,
+  type HandlePublicationCardActionResult,
+  type ParseAuthenticatedCallbackResult,
+  type PublicationCanonicalPersonResolver,
+  type PublicationCardAdapterConfig,
+  type PublicationCardParseErrorCode,
+  type PublicationCardPublisher,
+  type PublicationCardSendOptions,
+  type PublishApprovalPromptErrorCode,
+  type PublishApprovalPromptResult,
+  type ResolvedAuthenticatedCallbackActor,
+} from './publication-card-adapter.ts'
+
+export {
+  activeDmBindingSchema,
+  parseStage3Command,
+  publicationActionRequestSchema,
+  publicationActionResponseSchema,
+  publicationActionResultSchema,
+  publicationActionSchema,
+  type ActiveDmBinding,
+  type PublicationAction,
+  type PublicationActionRequest,
+  type PublicationActionResponse,
+  type PublicationActionResult,
+  type Stage3Command,
+} from './publication-protocol.ts'
+
+export {
+  RuntimePublicationService,
+  runtimePublicationConfigSchema,
+  type RuntimePublicationConfig,
+  type RuntimePublicationRawConfig,
+  type RuntimePublicationServiceDeps,
+} from './publication-runtime.ts'
+
+export {
+  PublicationIngressBridge,
+  ingressPublicationConfigSchema,
+  type IngressPublicationConfig,
+  type IngressPublicationRawConfig,
+  type PublicationIngressBridgeDeps,
+  type PublicationTenantClient,
+} from './publication-ingress.ts'

@@ -10,8 +10,23 @@ import { dshHomePath } from '@deepseek-ai/dsh-home-paths'
 import type {} from '@deepseek-ai/dsh-llm'
 import type {} from '@deepseek-ai/dsh-session-persistence'
 import { createDesktopImRuntime, createDesktopImProbe, DesktopImLease, CardConsumers, type CardChannel, type CardConsumer } from '@deepseek-ai/dsh-experimental-im-feishu/desktop'
+import { isParticipantRoomPort } from './participant-room-port.ts'
+import {
+  ParticipantRoomStore,
+  type DesktopParticipantRoomRead,
+  type ParticipantRoomDeploymentConfig,
+  type ParticipantRoomEndpointInput,
+  type ParticipantRoomStatus,
+} from './participant-room-store.ts'
 import { ImConnectionController } from './controller.ts'
 import { channelSchema, type ImChannel, type ConnectionConfig, type ImSnapshot } from './schema.ts'
+
+export type {
+  DesktopParticipantRoomRead,
+  ParticipantRoomDeploymentConfig,
+  ParticipantRoomEndpointInput,
+  ParticipantRoomStatus,
+} from './participant-room-store.ts'
 
 /** Resolve the dedicated IM credential reference.
  * @param channel - Platform whose app secret is stored.
@@ -19,6 +34,13 @@ import { channelSchema, type ImChannel, type ConnectionConfig, type ImSnapshot }
  */
 export function imSecretRef(channel: ImChannel): ReturnType<typeof credentialRef> {
   return credentialRef(`OCTOPUS_IM_${channel.toUpperCase()}_APP_SECRET`)
+}
+
+/** Resolve the dedicated credential reference for the desktop participant-room bearer secret.
+ * @returns Credential reference independent of IM app secrets and model-provider keys.
+ */
+export function participantRoomTokenRef(): ReturnType<typeof credentialRef> {
+  return credentialRef('OCTOPUS_IM_PARTICIPANT_ROOM_TOKEN')
 }
 
 declare module '@deepseek-ai/cordis' {
@@ -52,6 +74,8 @@ export interface Config {
     /** Maximum confirmed-safe reply attempts. */
     maxOutboxAttempts: number
   }
+  /** Optional authenticated TLS 1.3 endpoint for the read-only participant room on a Linux runtime. */
+  participantRoom: ParticipantRoomDeploymentConfig
 }
 
 /** Remote service with two independently owned channel controllers. */
@@ -71,9 +95,18 @@ export default class DesktopIm extends TypertRemoteService {
       maxFutureSkewMs: Schema.natural().default(30000),
       maxOutboxAttempts: Schema.natural().min(1).default(3),
     }),
+    participantRoom: Schema.object({
+      endpointUrl: Schema.string().default(''),
+      caCertPath: Schema.string().default(''),
+      serverCertSha256: Schema.string().default(''),
+      clientCertPath: Schema.string().default(''),
+      clientKeyPath: Schema.string().default(''),
+      timeoutMs: Schema.natural().min(1).max(60000).default(10000),
+    }),
   })
   private readonly cardConsumers = new CardConsumers()
   private readonly controllers = new Map<ImChannel, ImConnectionController>()
+  private readonly roomStore: ParticipantRoomStore
   private readonly ready: Promise<void>
   private closed = false
 
@@ -82,6 +115,15 @@ export default class DesktopIm extends TypertRemoteService {
     super(ctx, 'desktopIm')
     const directory = deployment.settingsDirectory || dshHomePath('profiles', 'desktop', 'im')
     if (!isAbsolute(directory)) throw new Error('Desktop IM settings directory must be absolute')
+    const roomStore = new ParticipantRoomStore(directory, deployment.participantRoom, {
+      getToken: async () => (await ctx.credentials.resolve(participantRoomTokenRef()))?.value,
+      setToken: async (token) => { await ctx.credentials.set(participantRoomTokenRef(), token) },
+      inProcessPort: () => {
+        const port = this.ctx.get('imParticipantRoom')
+        return isParticipantRoomPort(port) ? port : undefined
+      },
+    })
+    this.roomStore = roomStore
     for (const channel of channelSchema.options) {
       const controller = new ImConnectionController(channel, directory, {
         hasSecret: async selected => (await ctx.credentials.describe(imSecretRef(selected))).configured,
@@ -116,7 +158,10 @@ export default class DesktopIm extends TypertRemoteService {
     let lease: DesktopImLease | undefined
     ctx.effect(() => async () => {
       this.closed = true
-      const results = await Promise.allSettled([...this.controllers.values()].map(controller => controller.close()))
+      const results = await Promise.allSettled([
+        roomStore.close(),
+        ...[...this.controllers.values()].map(controller => controller.close()),
+      ])
       await this.ready.catch(() => undefined)
       const failed = results.find(result => result.status === 'rejected')
       if (failed?.status === 'rejected') throw failed.reason
@@ -126,11 +171,13 @@ export default class DesktopIm extends TypertRemoteService {
       await mkdir(directory, { recursive: true, mode: 0o700 })
       lease = DesktopImLease.acquire(directory)
       if (this.closed) return
+      await roomStore.load()
+      if (this.closed) return
       await Promise.all([...this.controllers.values()].map(controller => controller.load().catch(() => {
         ctx.logger.error('Desktop IM channel settings could not be loaded')
       })))
     })()
-    void this.ready.catch(() =>{  ctx.logger.error('Desktop IM settings ownership could not be acquired') })
+    void this.ready.catch(() => { ctx.logger.error('Desktop IM settings ownership could not be acquired') })
   }
 
   /** Read both channel configurations and live status.
@@ -175,6 +222,49 @@ export default class DesktopIm extends TypertRemoteService {
   async test(channel: ImChannel): Promise<ImSnapshot> {
     await this.ready
     return this.controller(channel).test()
+  }
+
+  /**
+   * Configure the authenticated TLS 1.3 Linux runtime endpoint for the participant room.
+   * @param input - HTTPS endpoint URL and optional CA PEM or leaf SHA-256 certificate pin.
+   * @returns Updated non-secret room configuration status.
+   */
+  @Remote
+  async configureParticipantRoom(input: ParticipantRoomEndpointInput): Promise<ParticipantRoomStatus> {
+    await this.ready
+    return this.roomStore.configure(input)
+  }
+
+  /**
+   * Read non-secret status of the desktop participant-room endpoint and pairing.
+   * @returns Configured endpoint and persisted non-secret identifiers.
+   */
+  @Remote
+  async getParticipantRoomStatus(): Promise<ParticipantRoomStatus> {
+    await this.ready
+    return this.roomStore.status()
+  }
+
+  /**
+   * Mint a desktop room connection. The operator cookie is not a participant identity.
+   * @returns The connection id and the private-chat confirmation code.
+   */
+  @Remote
+  async beginParticipantRoom(): Promise<{ readonly connectionId: string; readonly code: string; readonly expiresAt: string }> {
+    await this.ready
+    return this.roomStore.begin()
+  }
+
+  /**
+   * Read the room for the persisted or host-minted connection. A person id is not accepted.
+   * @param connectionId - Optional explicit connection id returned by `beginParticipantRoom`.
+   * @param taskId - Optional task on that connection.
+   * @returns The room read, active pairing challenge, unconfigured notice, or denial with no task body.
+   */
+  @Remote
+  async readParticipantRoom(connectionId?: string, taskId?: string): Promise<DesktopParticipantRoomRead> {
+    await this.ready
+    return this.roomStore.read(connectionId, taskId)
   }
 
   /** Register a generic card kind on the existing Feishu connection.

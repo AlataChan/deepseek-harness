@@ -26,6 +26,7 @@ import {
   InstitutionSquads, type InstitutionRemoteResult, type InstitutionSquadsInjected,
 } from './InstitutionSquads.tsx'
 import { en, NS, zh, type TeamKey } from './locales.ts'
+import { createParticipantRoomLoader } from './participant-room-loader.ts'
 
 type AgentTeamClientContext = Omit<ClientContext, 'sessions'> & { readonly sessions: ISessions }
 
@@ -75,6 +76,7 @@ function registerUi(ctx: ClientContext): void {
     async openWorkspacePath(path) {
       return await ctx.remote.session.openWorkspacePath({ path })
     },
+    participantRoom: createParticipantRoomLoader(ctx),
   }
 
   ctx.slots.inject(

@@ -23,7 +23,7 @@ it('mounts only the explicit tenant runtime over the base bundle', () => {
   expect(manifest.dependencies['@deepseek-ai/dsh-experimental-im-feishu']).toBe('workspace:*')
 })
 
-it.each(['tenant-a', 'tenant-b', 'ingress'])('declares installed dependencies for the %s example profile', (name) => {
+it.each(['tenant-a', 'tenant-b', 'tenant-a-resident', 'ingress'])('declares installed dependencies for the %s example profile', (name) => {
   const profileRoot = new URL(`../../im-feishu/examples/profiles/${name}/`, import.meta.url)
   const profile = z.object({ private: z.literal(true), dependencies: z.record(z.string(), z.string()),
     dsh: z.object({ profile: z.object({ bundles: z.array(z.string()) }) }) })
@@ -42,4 +42,16 @@ it.each(['tenant-a', 'tenant-b', 'ingress'])('declares installed dependencies fo
     expect(profile.dsh.profile.bundles).toEqual(['@deepseek-ai/dsh-base', manifest.name])
     for (const bundle of profile.dsh.profile.bundles) expect(profile.dependencies[bundle]).toBe(manifest.version)
   }
+})
+
+it('selects a resident runtime only from explicit deployment settings', () => {
+  const bundle = readFileSync(new URL('cordis.patch.yml', root), 'utf8')
+  expect(bundle).toContain("process.env.DSH_IM_RESIDENT === '1'")
+  expect(bundle).toContain("process.env.DSH_IM_SYSTEMD_LISTEN === '1'")
+  expect(bundle).toContain("process.env.DSH_IM_SYSTEMD_LISTEN !== '1' && !process.env.DSH_IM_SOCKET_PATH")
+  const profile = readFileSync(new URL('../../im-feishu/examples/profiles/tenant-a-resident/cordis.patch.yml', import.meta.url), 'utf8')
+  expect(profile).toContain('useSystemdStdio: false')
+  expect(profile).toContain('resident: true')
+  expect(profile).toContain('systemdListenFd: true')
+  expect(profile).not.toContain('socketPath')
 })

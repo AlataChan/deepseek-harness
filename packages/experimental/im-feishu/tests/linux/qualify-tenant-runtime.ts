@@ -156,7 +156,7 @@ try {
   const script = deriveReplayScript(parseSessionLog(fixture))
   requireCondition(script.length === 1, 'Expected one authored response for controlled repeated turns')
   await writeFile(join(temporary, 'session.v4.jsonl'), fixture)
-  await writeFile(join(temporary, 'replay.json'), JSON.stringify([...script, ...script, { kind: 'hang' }]))
+  await writeFile(join(temporary, 'replay.json'), JSON.stringify([...script, ...script, { kind: 'hang', readyFile: '/srv/a/state/replay-waiting' }]))
   await writeFile(join(temporary, 'bridge.mjs'), `import {createConnection} from 'node:net';
 const socket=createConnection(process.argv[2]);
 socket.on('error',error=>{process.stderr.write(error.code+'\\n');process.exitCode=1;socket.destroy();process.stdin.destroy()});
@@ -275,14 +275,38 @@ process.stdin.pipe(socket);socket.pipe(process.stdout);socket.on('close',()=>{pr
   requireCondition(ping.type === 'pong', 'Second-writer control disrupted the original connection')
   checks.push('MaxConnections refuses a second real runtime while the original remains responsive')
   await submit(a, 'a', 'cancel', sessionA)
-  await delay(250)
+  await waitFor(async () => (await inside('bash', '-c', 'test -f /srv/a/state/replay-waiting && printf ready || true')) === 'ready')
   await a.close()
   await waitFor(async () => !(await inside('systemctl', 'list-units', '--type=service', '--state=running', '--plain', '--no-legend', 'dsh-im-a@*.service')).trim())
   const resumed = await connect('a')
   const cancelled = await resumed.request({ type: 'get_delivery', deliveryKey: key('a', 'cancel') })
   requireCondition(cancelled.type === 'get_delivery_ack' && cancelled.reconciliation.state === 'cancelled', `EOF did not cancel and persist the active turn: ${JSON.stringify(cancelled)}`)
   checks.push('EOF drains real Agent cancellation, releases the runtime and cold reconnect reads durable cancellation')
+  await inside('unlink', '/srv/a/state/replay-waiting')
+  for (const event of ['pre-crash-one', 'pre-crash-two']) {
+    await submit(resumed, 'a', event, sessionA)
+    await completed(resumed, key('a', event))
+  }
+  const crashKey = key('a', 'crash')
+  const crashRequest = await submit(resumed, 'a', 'crash', sessionA)
+  await waitFor(async () => (await inside('bash', '-c', 'test -f /srv/a/state/replay-waiting && printf ready || true')) === 'ready')
+  const running = await inside('systemctl', 'list-units', '--type=service', '--state=running', '--plain', '--no-legend', 'dsh-im-a@*.service')
+  const crashedUnit = z.string().regex(/^dsh-im-a@[^ ]+\.service$/).parse(running.split(/\s+/)[0])
+  await inside('systemctl', 'kill', '--kill-whom=main', '--signal=SIGKILL', crashedUnit)
+  await waitFor(async () => (
+    await inside('systemctl', 'show', '--property=Result', '--value', crashedUnit)
+  ) === 'signal')
   await resumed.close()
+  const afterCrash = await connect('a')
+  const interrupted = await afterCrash.request({ type: 'get_delivery', deliveryKey: crashKey })
+  requireCondition(interrupted.type === 'get_delivery_ack' && interrupted.reconciliation.state === 'admitted'
+    && interrupted.reconciliation.requestId === crashRequest && interrupted.reconciliation.sessionId === sessionA,
+  'Cold runtime did not return the interrupted request and Session identity')
+  const retry = await afterCrash.request({ type: 'submit_delivery', deliveryKey: crashKey, requestId: crashRequest,
+    operatorId: 'operator-a', prompt: 'must not execute after SIGKILL', sessionId: sessionA })
+  requireCondition(retry.type === 'submit_delivery_ack' && retry.status === 'admitted', 'Unsettled request was re-executed')
+  await afterCrash.close()
+  checks.push('SIGKILL while the model is active preserves the interrupted request and Session IDs without replay')
   await b.close()
   await waitFor(async () => !(await inside('systemctl', 'list-units', '--type=service', '--state=running', '--plain', '--no-legend', 'dsh-im-a@*.service')).trim())
   const wrongWorkspace = new TenantProbe('a')

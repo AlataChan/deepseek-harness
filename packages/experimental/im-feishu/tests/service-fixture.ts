@@ -9,13 +9,16 @@ import { DomainFacility } from '@deepseek-ai/dsh-storage-domain'
 import { SqliteStorageBackend } from '@deepseek-ai/dsh-storage-sqlite'
 import { LlmAdapter, type GenerateOptions, type StreamChunk } from '@deepseek-ai/dsh-llm'
 import { mountAgentLoopTestDependencies } from '@deepseek-ai/dsh-agent-loop-testkit'
+import { mountDirectoryFixture } from '@deepseek-ai/dsh-working-directory-testkit'
 import AgentLoop from '@deepseek-ai/dsh-agent-loop'
 import JsonlSessionPersistence from '@deepseek-ai/dsh-session-persistence-jsonl'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import type { AgentHandle } from '@deepseek-ai/dsh-agent'
 import { IngressStorage, TenantReceiptStorage, ingressDomainSpec, tenantReceiptDomainSpec } from '../src/storage.ts'
 import { parseOperatorId, parseTargetTenantId } from '../src/types.ts'
-import { TenantRuntimeService, type AgentSessionProvider } from '../src/runtime-service.ts'
+import { TenantRuntimeService, type AgentSessionProvider, type PrivateRouteServices, type TeamSessionHooks } from '../src/runtime-service.ts'
+import type { TaskAuthority } from '../src/task-authority.ts'
+import type { TeamExecution } from '../src/team-execution.ts'
 
 /** Adapter whose optional blocking mode waits for real Agent cancellation. */
 class FixtureAdapter extends LlmAdapter {
@@ -34,12 +37,25 @@ class FixtureAdapter extends LlmAdapter {
   }
 }
 
+/** Optional private-route and standing-team services. Both team fields are set together. */
+export interface ServiceFixtureExtras {
+  readonly tasks?: TaskAuthority
+  readonly routes?: PrivateRouteServices
+  readonly teams?: TeamExecution
+  readonly teamHooks?: TeamSessionHooks
+}
+
 /**
  * @param block - Whether the model waits for cancellation.
  * @param toolsMode - Tool presentation mode for native and nested dispatch controls.
+ * @param attach - Adds the private route or standing team after storage is open.
  * @returns Owned fixture with real persistence and idempotent teardown.
  */
-export async function createServiceFixture(block = false, toolsMode: 'native' | 'ptc' = 'native') {
+export async function createServiceFixture(
+  block = false,
+  toolsMode: 'native' | 'ptc' = 'native',
+  attach?: (parts: { facility: DomainFacility; directory: string }) => Promise<ServiceFixtureExtras>,
+) {
   const directory = await mkdtemp(join(tmpdir(), 'dsh-im-service-'))
   const ctx = new Context()
   let sqlite: SqliteStorageBackend | undefined
@@ -56,6 +72,7 @@ export async function createServiceFixture(block = false, toolsMode: 'native' | 
   }
   try {
     await mountAgentLoopTestDependencies(ctx, { tools: { mode: toolsMode } })
+    if (toolsMode === 'ptc') await mountDirectoryFixture(ctx, directory)
     await ctx.plugin(JsonlSessionPersistence, { root: join(directory, 'sessions'), compression: 'none' })
     await ctx.plugin(AgentLoop, { agents: [] })
     await ctx.plugin(Storage)
@@ -68,13 +85,17 @@ export async function createServiceFixture(block = false, toolsMode: 'native' | 
     ctx.llm.registerAdapter(['fixture'], adapter)
     const operatorId = parseOperatorId('operator-a')
     const provider: AgentSessionProvider = {
-      async getOrCreateAgent(conversationKey, _operator, signal) {
+      async getOrCreateAgent(conversationKey, _operator, signal, reservedSessionId, executionCwd) {
         signal.throwIfAborted()
         let handle = handles.get(conversationKey)
         if (!handle) {
-          handle = await ctx.agents.create({ sessionId: SessionId(randomUUID()), meta: { cwd: directory },
-            agentOptions: { provider: 'fixture', model: 'fixture' }, signal })
+          handle = await ctx.agents.create({
+            sessionId: reservedSessionId ?? SessionId(randomUUID()), meta: { cwd: executionCwd ?? directory },
+            agentOptions: { provider: 'fixture', model: 'fixture' }, signal,
+          })
           handles.set(conversationKey, handle)
+        } else if (reservedSessionId !== undefined && handle.agent.session.id !== reservedSessionId) {
+          throw new Error('reserved session mismatch')
         }
         return handle.agent
       },
@@ -84,9 +105,19 @@ export async function createServiceFixture(block = false, toolsMode: 'native' | 
         const stored = await ctx.sessionPersistence.open(id, 'read')
         try { return { id, events: (await stored.read(0, 5000)).events } } finally { await stored.close() }
       },
-      async flushSessions() { for (const handle of handles.values()) await ctx.sessions.flush(handle.agent.session) },
+      async flushSessions() {
+        for (const handle of handles.values()) await this.flushSession(handle.agent.session.id)
+      },
+      async flushSession(sessionId) {
+        const handle = [...handles.values()].find(item => item.agent.session.id === sessionId)
+        if (!handle) throw new Error(`Failed to flush session '${sessionId}': session is not owned`)
+        const flushed = await ctx.sessions.flush(handle.agent.session)
+        if (!flushed) throw new Error(`Failed to flush session '${sessionId}' to persistent storage`)
+      },
     }
-    const runtime = new TenantRuntimeService({ tenantId: parseTargetTenantId('runtime-a'), operatorIds: [operatorId], shutdownTimeoutMs: 1000, maxActiveDeliveries: 1 }, receipts, provider)
+    const extras = attach ? await attach({ facility, directory }) : {}
+    const runtime = new TenantRuntimeService({ tenantId: parseTargetTenantId('runtime-a'), operatorIds: [operatorId], shutdownTimeoutMs: 1000, maxActiveDeliveries: 1 }, receipts, provider,
+      extras.tasks, extras.routes, extras.teams, extras.teamHooks)
     return { ctx, directory, adapter, ingress, receipts, runtime, provider, handles, operatorId, facility, close }
   } catch (error) {
     await close()

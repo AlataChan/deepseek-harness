@@ -99,9 +99,13 @@ function answerResult(result: AskUserQuestionAnswer): ToolAnswerResult {
  * Register the opt-in timed tool definition.
  * @param ctx - Agent-scoped context receiving the tool.
  * @param timeout - Default foreground wait in seconds.
+ * @param useConfiguredTimeout - Use the configured finite wait even when the model supplies a timeout.
  */
-export function registerTimedAskUser(ctx: Context, timeout = 120): void {
+export function registerTimedAskUser(ctx: Context, timeout = 120, useConfiguredTimeout = false): void {
   const defaultTimeout = validateTimeout(timeout)
+  if (useConfiguredTimeout && defaultTimeout === -1) {
+    throw new Error('useConfiguredTimeout requires a positive timeout')
+  }
   /* jscpd:ignore-start -- The timed schema intentionally shares question fields with the legacy tool. */
   ctx.tools.register(defineTool({
     name: 'ask_user_question',
@@ -144,7 +148,9 @@ export function registerTimedAskUser(ctx: Context, timeout = 120): void {
       // the logged request header to tell a timed call from a legacy one.
       [TIMED_WAIT_PARAMETER]: {
         type: 'integer',
-        description: `Wait seconds for the entire batch (default ${defaultTimeout}); omit unless the user specifies a duration. Use -1 only when an answer is required before proceeding.`,
+        description: useConfiguredTimeout
+          ? `This profile sets a ${defaultTimeout}s foreground wait. Omit this parameter.`
+          : `Wait seconds for the entire batch (default ${defaultTimeout}); omit unless the user specifies a duration. Use -1 only when an answer is required before proceeding.`,
       },
     },
     output: {
@@ -189,13 +195,21 @@ export function registerTimedAskUser(ctx: Context, timeout = 120): void {
       render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }],
     },
     async execute(args, exec) {
-      const timeout = validateTimeout(args.timeout ?? defaultTimeout)
+      const timeout = useConfiguredTimeout ? defaultTimeout : validateTimeout(args.timeout ?? defaultTimeout)
       validateQuestionIds(args.questions)
       const request = questionRequest(args.questions, exec)
       if (timeout !== -1) {
         if (exec.agent === undefined) throw new Error('timed questions require a live agent')
         const result = await ctx.userQuestions.askTimed({ ...request, agent: exec.agent }, exec.callId, timeout * 1000)
-        return 'pending' in result ? { ...result, message: pendingNotice } : answerResult(result)
+        if (!('pending' in result)) return answerResult(result)
+        // A listener may stop this turn. The default keeps the pending notice and lets the model continue.
+        const decision = await ctx.waterfall(
+          'user-questions/timed-pending',
+          { agent: exec.agent, callId: exec.callId },
+          () => Promise.resolve({ concludeTurn: false }),
+        )
+        if (decision.concludeTurn) exec.concludeTurn()
+        return { ...result, message: pendingNotice }
       }
       // `wait` without `timed`: this tool's indefinite form still keys the
       // Client card by call id, so the UI can reopen a closed panel from the

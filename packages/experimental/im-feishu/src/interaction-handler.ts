@@ -4,8 +4,12 @@ import type { ApprovalActionId } from './approval-actions.ts'
 import type { TenantApprovalBroker } from './approval-broker.ts'
 import type { QuestionActionId, TenantQuestionBroker } from './question-broker.ts'
 import type { TenantRuntimeService } from './runtime-service.ts'
-import type { TenantRuntimeIpcHandler, SubmitDeliveryRequest, GetDeliveryRequest, CancelDeliveryRequest, GetApprovalContextRequest } from './ipc.ts'
+import type { TenantRuntimeIpcHandler, SubmitDeliveryRequest, GetDeliveryRequest, CancelDeliveryRequest, GetApprovalContextRequest,
+  RouteCommandRequest, RouteCommandResponse, AuthorizeResultRequest, AuthorizeResultResponse,
+  SyncGroupAudienceRequest, SyncGroupAudienceResponse,
+  SettleResultRequest, SettleResultResponse } from './ipc.ts'
 import type { ListInteractionsRequest, ListInteractionsResponse, AnswerInteractionRequest, AnswerInteractionResponse } from './interaction-protocol.ts'
+import type { PublicationActionRequest, PublicationActionResponse } from './publication-protocol.ts'
 
 /** Optional Phase 3 handler; Phase 2 profiles compose the runtime directly. */
 export class TenantInteractionHandler implements TenantRuntimeIpcHandler {
@@ -18,9 +22,27 @@ export class TenantInteractionHandler implements TenantRuntimeIpcHandler {
     private readonly questions: TenantQuestionBroker) {}
 
   handleSubmitDelivery(request: SubmitDeliveryRequest) { return this.runtime.handleSubmitDelivery(request) }
+  handleRouteCommand(request: RouteCommandRequest): Promise<RouteCommandResponse> {
+    return this.runtime.handleRouteCommand(request)
+  }
+
+  handleAuthorizeResult(request: AuthorizeResultRequest): Promise<AuthorizeResultResponse> {
+    return this.runtime.handleAuthorizeResult(request)
+  }
+
+  handleSyncGroupAudience(request: SyncGroupAudienceRequest): Promise<SyncGroupAudienceResponse> {
+    return this.runtime.handleSyncGroupAudience(request)
+  }
+
+  handleSettleResult(request: SettleResultRequest): Promise<SettleResultResponse> {
+    return this.runtime.handleSettleResult(request)
+  }
   handleGetDelivery(request: GetDeliveryRequest) { return this.runtime.handleGetDelivery(request) }
   handleCancelDelivery(request: CancelDeliveryRequest) { return this.runtime.handleCancelDelivery(request) }
   handleGetApprovalContext(request: GetApprovalContextRequest) { return this.runtime.handleGetApprovalContext(request) }
+  handlePublicationAction(request: PublicationActionRequest): Promise<PublicationActionResponse> {
+    return this.runtime.handlePublicationAction(request)
+  }
   handleClientDisconnected() { return this.runtime.handleClientDisconnected() }
 
   handleListInteractions(request: ListInteractionsRequest): Promise<ListInteractionsResponse> {

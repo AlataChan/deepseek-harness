@@ -1,0 +1,12 @@
+# Optional Stage 2 channel fields. Omit projectGroup to keep every group ignored.
+# Synthetic ids only. The Stage 1 ingress profile does not include this block.
+channel:
+  kind: feishu
+  projectGroup:
+    appId: synthetic-app
+    tenantId: synthetic-org
+    chatId: synthetic-group
+    botOpenId: synthetic-bot
+    operatorId: operator-feishu-a
+    targetTenantId: tenant-a
+    memberIdType: open_id

@@ -290,6 +290,7 @@ export class TeamRoster {
           parent: root,
           ...request.agentOptions !== undefined ? { agentOptions: request.agentOptions } : {},
         },
+        ...(request.suppressInitialSettlementNotice === true ? { suppressInitialSettlementNotice: true } : {}),
         signal,
       })
       await this.checkpointInitialPrompt(childId, started.messageId, signal)

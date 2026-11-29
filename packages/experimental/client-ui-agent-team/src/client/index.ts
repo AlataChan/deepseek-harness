@@ -5,9 +5,20 @@ import type { Context as ClientContext } from '@deepseek-ai/cordis'
 import { mountAgentTeamUi } from './mount.ts'
 
 export { inject } from './mount.ts'
+export { TeamAction } from './TeamAction.tsx'
+export { ParticipantRoom } from './ParticipantRoom.tsx'
+export { createParticipantRoomLoader } from './participant-room-loader.ts'
 export { TeamTopology, teamRoomCopy } from './TeamTopology.tsx'
 export type { TeamTopologyCopy, TeamTopologyProps, TeamRoomView, TeamRoomMember } from './TeamTopology.tsx'
 export type { TeamActionInjected, TeamActionProps, TeamActionResult } from './TeamAction.tsx'
+export type {
+  ParticipantBoardTaskView,
+  ParticipantInteractionView,
+  ParticipantRoomLoader,
+  ParticipantRoomSnapshot,
+  ParticipantSeatView,
+  ParticipantTaskChoice,
+} from './ParticipantRoom.tsx'
 export type { InstitutionSquadsInjected, InstitutionSquadsProps } from './InstitutionSquads.tsx'
 export type { TeamKey } from './locales.ts'
 

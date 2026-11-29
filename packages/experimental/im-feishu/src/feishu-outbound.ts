@@ -7,6 +7,8 @@
 
 import { z } from 'zod'
 import { sanitizeOutboundText } from './feishu-normalizer.ts'
+import { personKey, type IdentifierFamily } from './person-identity.ts'
+import type { GroupMembershipObservation } from './group-audience.ts'
 
 /** Error thrown when an outbound send attempt encounters an ambiguous timeout or network failure. */
 export class FeishuAmbiguousTimeoutError extends Error {
@@ -50,12 +52,26 @@ export interface FeishuSendTextRequest {
   readonly chatId: string
   readonly text: string
   readonly replyMessageId?: string
+  /** Optional Feishu `uuid` idempotency key (up to 50 ASCII chars). Omitted when not supplied. */
+  readonly uuid?: string | undefined
 }
 
 /** Response outcome from a successful outbound message send. */
 export interface FeishuSendTextResult {
   readonly messageId: string
   readonly status: 'sent'
+}
+
+/** Request parameters for authoritative Feishu group member listing. */
+export interface FeishuListChatMembersRequest {
+  /** Stage 3 requires an internal group where this authenticated app is the sole bot. */
+  readonly requireSoleAppBot?: boolean | undefined
+  readonly chatId: string
+  readonly memberIdType: IdentifierFamily
+  readonly tenantId: string
+  readonly maxPages?: number | undefined
+  readonly pageSize?: number | undefined
+  readonly now?: (() => number) | undefined
 }
 
 const tokenResponseSchema = z.object({
@@ -74,6 +90,31 @@ const sendMessageResponseSchema = z.object({
     })
     .optional(),
 })
+
+const chatMemberItemSchema = z.object({
+  member_id_type: z.string().min(1).optional(),
+  member_id: z.string().min(1),
+  tenant_key: z.string().min(1).optional(),
+})
+
+const listChatMembersResponseSchema = z.object({
+  code: z.number(),
+  msg: z.string(),
+  data: z
+    .object({
+      items: z.array(chatMemberItemSchema).optional(),
+      has_more: z.boolean().optional(),
+      page_token: z.string().optional(),
+      member_total: z.number().int().nonnegative().optional(),
+    })
+    .optional(),
+})
+
+const internalSingleBotChatSchema = z.object({
+  code: z.literal(0),
+  data: z.object({ bot_count: z.literal('1'), external: z.literal(false), tenant_key: z.string().min(1) }),
+})
+const appChatMembershipSchema = z.object({ code: z.literal(0), data: z.object({ is_in_chat: z.literal(true) }) })
 
 /**
  * Outbound client for safely sending messages to Feishu IM.
@@ -173,25 +214,124 @@ export class FeishuOutboundClient {
       throw new FeishuOutboundError('Cannot send empty text message')
     }
 
-    return this.sendMessagePayload(request.chatId, JSON.stringify({ text: sanitizedText }), 'text', request.replyMessageId)
+    return this.sendMessagePayload(
+      request.chatId,
+      JSON.stringify({ text: sanitizedText }),
+      'text',
+      request.replyMessageId,
+      request.uuid,
+    )
   }
 
   /**
    * Send one interactive card to the bound private chat.
    * @param chatId - Administrator-bound private chat.
    * @param card - Bounded card produced by the owned interaction presenter.
+   * @param options - Optional Feishu `uuid` idempotency key (up to 50 chars).
    * @returns Actual accepted message ID; uncertain sends are never automatically replayed.
    */
-  sendInteractiveCard(chatId: string, card: Readonly<Record<string, unknown>>): Promise<FeishuSendTextResult> {
-    return this.sendMessagePayload(chatId, JSON.stringify(card), 'interactive')
+  sendInteractiveCard(
+    chatId: string,
+    card: Readonly<Record<string, unknown>>,
+    options?: { readonly uuid?: string | undefined },
+  ): Promise<FeishuSendTextResult> {
+    return this.sendMessagePayload(chatId, JSON.stringify(card), 'interactive', undefined, options?.uuid)
   }
 
-  private async sendMessagePayload(chatId: string, content: string, type: 'text' | 'interactive', replyMessageId?: string): Promise<FeishuSendTextResult> {
+  /**
+   * Fetch the complete current human member list of one Feishu group chat across all pages.
+   * Any HTTP, network, schema, pagination, or identity-family failure returns `complete: false`.
+   * @param request - Target chat, exact identifier family, expected tenant, and pagination ceiling.
+   * @returns Authoritative membership observation timestamped by `request.now`.
+   */
+  async listChatMembers(request: FeishuListChatMembersRequest): Promise<GroupMembershipObservation> {
+    const observedAt = new Date((request.now ?? Date.now)()).toISOString()
+    const unresolved = (): GroupMembershipObservation => ({ complete: false, members: [], observedAt })
+    if (request.chatId.trim() === '' || request.tenantId.trim() === '') return unresolved()
+    const maxPages = request.maxPages ?? 50
+    const pageSize = request.pageSize ?? 100
+    if (!Number.isInteger(maxPages) || maxPages < 1 || !Number.isInteger(pageSize) || pageSize < 1 || pageSize > 100) {
+      return unresolved()
+    }
+    try {
+      const token = await this.getTenantAccessToken()
+      const chatUrl = `${this.domain}/open-apis/im/v1/chats/${encodeURIComponent(request.chatId)}`
+      const options = { method: 'GET', headers: { Authorization: `Bearer ${token}` } }
+      const members = new Set<string>()
+      const seenTokens = new Set<string>()
+      let pageToken: string | undefined
+      let expectedTotal: number | undefined
+      for (let page = 0; page < maxPages; page += 1) {
+        const query = new URLSearchParams({
+          member_id_type: request.memberIdType,
+          page_size: String(pageSize),
+        })
+        if (pageToken !== undefined) query.set('page_token', pageToken)
+        const { status, rawJson } = await this.executeFullRoundTrip(`${chatUrl}/members?${query.toString()}`, options)
+        if (status < 200 || status >= 300) return unresolved()
+        const parsed = listChatMembersResponseSchema.safeParse(rawJson)
+        if (!parsed.success || parsed.data.code !== 0 || parsed.data.data === undefined) return unresolved()
+        const data = parsed.data.data
+        if (typeof data.has_more !== 'boolean' || data.items === undefined) return unresolved()
+        if (data.member_total !== undefined) expectedTotal = data.member_total
+        for (const item of data.items) {
+          if (item.member_id_type !== undefined && item.member_id_type !== request.memberIdType) return unresolved()
+          members.add(personKey({
+            provider: 'feishu',
+            appId: this.appId,
+            tenantId: item.tenant_key ?? request.tenantId,
+            family: request.memberIdType,
+            value: item.member_id,
+          }))
+        }
+        if (!data.has_more) {
+          if (expectedTotal !== undefined && members.size < expectedTotal) return unresolved()
+          if (request.requireSoleAppBot) {
+            const [chat, membership] = await Promise.all([
+              this.executeFullRoundTrip(chatUrl, options),
+              this.executeFullRoundTrip(`${chatUrl}/members/is_in_chat`, options),
+            ])
+            const info = internalSingleBotChatSchema.safeParse(chat.rawJson)
+            if (chat.status !== 200 || membership.status !== 200 || !info.success
+              || info.data.data.tenant_key !== request.tenantId || !appChatMembershipSchema.safeParse(membership.rawJson).success) {
+              return unresolved()
+            }
+          }
+          return { complete: true, members: [...members], observedAt }
+        }
+        const nextToken = data.page_token?.trim()
+        if (nextToken === undefined || nextToken === '' || seenTokens.has(nextToken)) return unresolved()
+        seenTokens.add(nextToken)
+        pageToken = nextToken
+      }
+      return unresolved()
+    } catch (error) {
+      if (!(error instanceof Error)) throw error
+      return unresolved()
+    }
+  }
+
+  private async sendMessagePayload(
+    chatId: string,
+    content: string,
+    type: 'text' | 'interactive',
+    replyMessageId?: string,
+    uuid?: string,
+  ): Promise<FeishuSendTextResult> {
+    const cleanUuid = uuid === undefined ? undefined : uuid.trim()
+    if (cleanUuid !== undefined && (cleanUuid === '' || cleanUuid.length > 50)) {
+      throw new FeishuOutboundError('Feishu message uuid must be 1 to 50 non-whitespace characters')
+    }
     const token = await this.getTenantAccessToken()
     const url = replyMessageId
       ? `${this.domain}/open-apis/im/v1/messages/${encodeURIComponent(replyMessageId)}/reply`
       : `${this.domain}/open-apis/im/v1/messages?receive_id_type=chat_id`
-    const bodyPayload = { msg_type: type, content, ...(replyMessageId ? {} : { receive_id: chatId }) }
+    const bodyPayload = {
+      msg_type: type,
+      content,
+      ...(replyMessageId ? {} : { receive_id: chatId }),
+      ...(cleanUuid !== undefined ? { uuid: cleanUuid } : {}),
+    }
 
     const { status, statusText, rawJson } = await this.executeFullRoundTrip(url, {
       method: 'POST',

@@ -63,6 +63,11 @@ jobs:
           pnpm tsx --tsconfig tsconfig.base.json
           packages/experimental/im-feishu/tests/linux/qualify-tenant-runtime.ts
           default dsh-im-linux-qualification "$RUNNER_TEMP/dsh-im-installed"
+      - name: Verify resident runtime survives an ingress restart
+        run: >-
+          pnpm tsx --tsconfig tsconfig.base.json
+          packages/experimental/im-feishu/tests/linux/qualify-resident-runtime.ts
+          default dsh-im-linux-qualification "$RUNNER_TEMP/dsh-im-installed"
       - name: Verify installed DingTalk ingress and tenant flow
         run: >-
           pnpm tsx --tsconfig tsconfig.base.json

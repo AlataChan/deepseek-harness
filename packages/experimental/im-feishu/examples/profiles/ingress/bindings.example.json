@@ -1,0 +1,28 @@
+[
+  {
+    "provider": "feishu",
+    "appId": "synthetic-app",
+    "tenantId": "synthetic-org",
+    "chatId": "synthetic-chat",
+    "senderId": "synthetic-user",
+    "senderFamily": "open_id",
+    "bindingKey": "[\"feishu\",\"synthetic-app\",\"synthetic-org\",\"synthetic-chat\",\"synthetic-user\"]",
+    "operatorId": "operator-feishu-a",
+    "targetTenantId": "tenant-a",
+    "authorizedAt": "2026-11-28T00:00:00.000Z",
+    "revokedAt": null
+  },
+  {
+    "provider": "feishu",
+    "appId": "synthetic-app",
+    "tenantId": "synthetic-org",
+    "chatId": "chat_example",
+    "senderId": "user_example",
+    "senderFamily": "user_id",
+    "bindingKey": "[\"feishu\",\"synthetic-app\",\"synthetic-org\",\"chat_example\",\"user_example\"]",
+    "operatorId": "operator-example",
+    "targetTenantId": "tenant-a",
+    "authorizedAt": "2026-11-28T00:00:00.000Z",
+    "revokedAt": null
+  }
+]

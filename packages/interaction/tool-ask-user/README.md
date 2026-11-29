@@ -39,6 +39,8 @@ Shipped presets use blocking mode. To enable timed mode, set `mode: timed` on th
 
 This is a plugin row, not a top-level `--patch` entry. In the Web profile, change the `preset-standard` plugin list or use the Agent Preset editor. `mode: legacy` or omitted config keeps the blocking schema. The row's `timeout` applies to each timed call by default; `-1` waits indefinitely unless the model supplies a positive timeout. A model-supplied `-1` applies only to that call, including all its questions.
 
+Set `useConfiguredTimeout: true` with a positive `timeout` when a profile requires a finite foreground wait for every question. The tool uses that duration for the whole call even if the model includes a different `timeout` argument.
+
 ### When to call the tool
 
 Send one or more questions with ids unique within the call; the answer echoes those ids. Put a recommended option first and append `(Recommended)` to its label. The optional per-call `timeout` is in seconds; use `-1` when work cannot safely continue without an answer. A timeout is never approval. In the Web card, editing or choosing Take time also holds that Client's wait until submission or cancellation.

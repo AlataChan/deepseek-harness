@@ -19,6 +19,7 @@ import type { PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots
 import type {} from '@deepseek-ai/dsh-client-ui-conversation/client'
 import { NS, STARTER_TEMPLATES, type StarterTemplateId, type TeamKey } from './locales.ts'
 import { TeamTopology, teamRoomCopy } from './TeamTopology.tsx'
+import { ParticipantRoom, type ParticipantRoomLoader } from './ParticipantRoom.tsx'
 import { TeamAvatar } from './TeamAvatar.tsx'
 import { ArchifySummary } from './ArchifySummary.tsx'
 import { discoverArchifyPathFromViews } from './discoverArchifyPath.ts'
@@ -52,6 +53,8 @@ export interface TeamActionInjected {
   openTeammate: (sessionId: SessionId, member: TeamRosterMember) => Promise<void>
   readHtmlPreview: (sessionId: SessionId, path: string) => Promise<TeamActionResult<ReadHtmlPreviewResult>>
   openWorkspacePath: (path: string) => Promise<TeamActionResult<{ opened: true }>>
+  /** Present when this desktop confirmed a person-bound room. Standing teams omit it. */
+  participantRoom?: ParticipantRoomLoader
 }
 
 /** Full props of the Team conversation-header action. */
@@ -215,7 +218,7 @@ function templateBodyKey(id: StarterTemplateId): TeamKey {
 
 /** Render the live Team roster and compare-and-set task board. */
 export function TeamAction({
-  sessionId, load, createTask, updateTask, openTeammate, readHtmlPreview, openWorkspacePath, t, inputActions,
+  sessionId, load, createTask, updateTask, openTeammate, readHtmlPreview, openWorkspacePath, participantRoom, t, inputActions,
   useConversation, useInput,
 }: TeamActionProps) {
   const [open, setOpen] = useState(false)
@@ -587,6 +590,11 @@ export function TeamAction({
           </div>
           {error !== null && <div className={css.error} role="alert">{error}</div>}
           {loading && view === null && <div className={css.notice}>{t('loading')}</div>}
+          {view === null && !loading && participantRoom !== undefined && (
+            <div className={css.dockBody}>
+              <ParticipantRoom loader={participantRoom} t={t} />
+            </div>
+          )}
           {view !== null && (
             <div className={css.dockBody}>
               <div className={css.dockTabs} role="tablist" aria-label={t('trigger')}>
@@ -634,6 +642,7 @@ export function TeamAction({
                 />
               ) : (
                 <>
+                  {participantRoom ? <ParticipantRoom loader={participantRoom} t={t} /> : null}
                   <p className={css.hint}>{t('howToUse')}</p>
                   <div className={css.dockMain} ref={topologyAnchorRef}>
                     <TeamTopology

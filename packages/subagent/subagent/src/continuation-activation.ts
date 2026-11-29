@@ -101,6 +101,11 @@ export interface Activation {
    * not exist, so its teardown owes the parent no settlement account.
    */
   announced: boolean
+  /**
+   * Suppress parent `subagent-settled` delivery for this initial epoch until
+   * a follow-up delivery clears it. Never persisted; cold resumes always notify.
+   */
+  suppressSettlementNotice: boolean
   /** Renewed whenever a settlement watcher must re-check residency state. */
   poke: PromiseWithResolvers<void>
 }
@@ -128,6 +133,8 @@ export interface MaterializeInputs {
   agentOptions: AgentOptions
   composition: { persona?: string | undefined; toolFilter?: ToolRestriction | undefined }
   signal: AbortSignal
+  /** Suppress the initial epoch's parent settlement wake until a follow-up delivery arrives. */
+  suppressSettlementNotice?: boolean
 }
 
 /**
@@ -661,6 +668,7 @@ export class ContinuableActivationRegistry {
       ownedChildren: new Set(),
       observer,
       announced: false,
+      suppressSettlementNotice: inputs.suppressSettlementNotice === true,
       poke: Promise.withResolvers<void>(),
     }
     this.resident.set(childId, activation)
@@ -869,7 +877,7 @@ export class ContinuableActivationRegistry {
 
   /** Tell the durable direct parent how this Activation ended. */
   private notifySettlement(activation: Activation, terminal: ActivationTerminal): void {
-    if (!activation.announced) return
+    if (!activation.announced || activation.suppressSettlementNotice) return
     try {
       const parent = this.ctx.agents.get(activation.parentSession)
       if (parent === undefined) return

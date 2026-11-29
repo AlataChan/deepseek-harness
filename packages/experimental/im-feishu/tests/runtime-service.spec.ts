@@ -92,6 +92,10 @@ describe('Tenant runtime real Agent integration', () => {
       await f.runtime.handleClientDisconnected()
       const log = await f.provider.readSessionLog(SessionId(admitted.sessionId))
       expect(log?.events.filter(event => event.type === 'turn/end').at(-1)?.data.reason).toEqual({ kind: 'aborted', reason: { kind: 'user' } })
+      const receipt = f.receipts.getReceipt(input.deliveryKey)
+      expect(receipt?.status).toBe('cancelled')
+      expect(receipt?.requestId).toBe(admitted.requestId)
+      expect(receipt?.sessionId).toBe(admitted.sessionId)
     } finally { await f.close() }
   })
 
@@ -131,6 +135,68 @@ it.skipIf(process.platform === 'win32')('preserves capacity rejection before adm
     expect(f.handles.size).toBe(2)
   } finally {
     await client.close()
+    await server.close()
+    await f.close()
+  }
+})
+
+it.skipIf(process.platform === 'win32')('keeps one admitted turn across ingress detach and does not replay it', async () => {
+  const f = await createServiceFixture(true)
+  const path = join(f.directory, 'resident.sock')
+  const server = new TenantIpcServer({
+    socketPath: path, expectedTenantId: f.runtime.config.tenantId, expectedWorkspaceId: 'workspace-a',
+    releaseOnDisconnect: true,
+  }, undefined, f.runtime)
+  const endpoint = { socketPath: path, targetTenantId: f.runtime.config.tenantId, workspaceId: 'workspace-a' }
+  const client = new TenantIpcClient({ ...endpoint, ingressId: 'ingress' })
+  const next = new TenantIpcClient({ ...endpoint, ingressId: 'ingress-2' })
+  const wrong = new TenantIpcClient({ ...endpoint, ingressId: 'wrong', workspaceId: 'workspace-b' })
+  await server.listen()
+  try {
+    await client.connect()
+    const input = request()
+    const admitted = await client.submitDelivery({
+      deliveryKey: input.deliveryKey, requestId: input.requestId, operatorId: input.operatorId,
+      prompt: input.prompt, sessionId: null,
+    })
+    expect(admitted).toMatchObject({ status: 'admitted', requestId: input.requestId })
+    await vi.waitFor(() => { expect(f.adapter.calls).toBe(1) })
+    await client.close()
+    await vi.waitFor(() => next.connect())
+    expect(await next.getDelivery(input.deliveryKey)).toMatchObject({
+      reconciliation: { state: 'admitted', requestId: input.requestId, sessionId: admitted.sessionId },
+    })
+    expect(await next.submitDelivery({
+      deliveryKey: input.deliveryKey, requestId: input.requestId, operatorId: input.operatorId,
+      prompt: 'must not execute again', sessionId: admitted.sessionId,
+    })).toMatchObject({ status: 'admitted', requestId: input.requestId, sessionId: admitted.sessionId })
+    expect(f.adapter.calls).toBe(1)
+    await next.close()
+    await vi.waitFor(async () => {
+      await expect(wrong.connect()).rejects.toThrow(/ERR_WORKSPACE_MISMATCH/)
+    })
+    await wrong.close()
+    const resumed = new TenantIpcClient({ ...endpoint, ingressId: 'ingress-3' })
+    try {
+      await vi.waitFor(() => resumed.connect())
+      await expect(resumed.submitDelivery({
+        deliveryKey: input.deliveryKey, requestId: randomUUID(), operatorId: 'other-tenant', prompt: 'no', sessionId: null,
+      })).rejects.toThrow(/Unauthorized/)
+      expect(f.adapter.calls).toBe(1)
+      await vi.waitFor(async () => {
+        expect((await resumed.cancelDelivery(input.deliveryKey)).status).toBe('cancelled')
+      })
+      expect(f.adapter.calls).toBe(1)
+      await resumed.close()
+    } finally { await resumed.close() }
+    await server.close()
+    await expect(f.runtime.handleSubmitDelivery(request({
+      deliveryKey: JSON.stringify(['feishu', 'app', 'organization', 'other-chat', 'sender', 'after-shutdown']),
+    }))).rejects.toThrow(/disconnected/)
+  } finally {
+    await client.close()
+    await next.close()
+    await wrong.close()
     await server.close()
     await f.close()
   }

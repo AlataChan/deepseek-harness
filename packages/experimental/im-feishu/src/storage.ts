@@ -9,6 +9,8 @@ import { z } from 'zod'
 import { defineDomain, domainTable } from '@deepseek-ai/dsh-storage-domain'
 import type { Domain, KvTable } from '@deepseek-ai/dsh-storage-domain'
 import type { SessionEvent } from '@deepseek-ai/dsh-session'
+import type { FeishuSenderIds } from './delivery-identity.ts'
+import { identifierFamilies } from './person-identity.ts'
 import { mintImSessionRequestId } from './source.ts'
 
 /** Format schema version for Feishu IM ingress and tenant receipt storage domains. */
@@ -33,6 +35,8 @@ export const operatorBindingSchema = z.object({
   tenantId: z.string().min(1),
   chatId: z.string().min(1),
   senderId: z.string().min(1),
+  /** Absent on a legacy binding, which matches only `senderId`. A family matches that field even when another id is equal. */
+  senderFamily: z.enum(identifierFamilies).optional(),
   authorizedAt: z.string().min(1),
   revokedAt: z.string().nullable(),
 }).refine(binding => binding.bindingKey === JSON.stringify([
@@ -63,6 +67,8 @@ export const ingressDeliverySchema = z.object({
   requestId: z.string().regex(UUID_REGEX, 'Must be valid UUID'),
   prompt: z.string(),
   replyRoute: imReplyRouteSchema.nullable().default(null),
+  /** Platform message this delivery quotes. Omitted on rows written before quote replies were stored. */
+  replyToMessageId: z.string().min(1).optional(),
   status: z.enum(['received', 'in_flight', 'completed', 'failed', 'unknown']),
   receivedAt: z.string().min(1),
   updatedAt: z.string().min(1),
@@ -75,6 +81,17 @@ export const ingressDeliverySchema = z.object({
   outboxLastAttemptAt: z.string().nullable(),
   outboxMessageId: z.string().nullable(),
   outboxError: z.string().nullable(),
+  /** The intake notice has its own durable attempt and never consumes the result outbox. */
+  intakeAck: z.object({
+    text: z.string().min(1),
+    state: z.enum(['pending', 'in_flight', 'sent', 'failed', 'unknown']),
+    messageId: z.string().min(1).nullable(),
+  }).strict().optional(),
+  /** True when this reply's platform message id must be copied onto a durable question or result. */
+  correlate: z.boolean().default(false),
+  /** Local copy of the platform message id. Pending retries do not send again. */
+  correlationStatus: z.enum(['none', 'pending', 'confirmed']).default('none'),
+  correlationAttempts: z.number().int().nonnegative().default(0),
 })
 
 /** One delivery record tracking ingress inbox, session assignment, and outbox reply. */
@@ -193,6 +210,27 @@ export class IngressStorage {
   }
 
   /**
+   * Apply administrator bindings on process start.
+   * A missing key is inserted as configured, including one that is already revoked.
+   * An active stored row is revoked when its configured key sets `revokedAt`; identity and target stay as stored.
+   * A stored revocation is not cleared, and a key omitted from `configured` is left unchanged.
+   * @param configured - Bindings from this process configuration.
+   * @returns Resolution after each selected write.
+   */
+  async reconcileConfiguredBindings(configured: readonly OperatorBindingRecord[]): Promise<void> {
+    for (const binding of configured) {
+      const existing = this.getBinding(binding.bindingKey)
+      if (!existing) {
+        await this.putBinding(binding)
+        continue
+      }
+      // Config cannot retarget or re-grant. Revocation is the only write applied to a stored row.
+      if (existing.revokedAt !== null || binding.revokedAt === null) continue
+      await this.revokeBinding(binding.bindingKey)
+    }
+  }
+
+  /**
    * Find an active (non-revoked) operator binding.
    *
    * @param provider - Messaging provider.
@@ -213,6 +251,22 @@ export class IngressStorage {
     const record = this.operatorsTable.get(key)
     if (!record || record.revokedAt !== null) return undefined
     return record
+  }
+
+  /**
+   * Whether the presented sender is this binding's authorized identifier.
+   * A binding without a family matches only its sender id. A family binding matches that field.
+   * @param binding - Operator binding, including a revoked row still used to cancel its deliveries.
+   * @param presented - Canonical sender and any Feishu ids carried on the event.
+   * @returns True when this binding authorizes the presented sender.
+   */
+  static senderMatches(
+    binding: Pick<OperatorBindingRecord, 'senderId' | 'senderFamily'>,
+    presented: { readonly senderId: string; readonly senderIds?: FeishuSenderIds },
+  ): boolean {
+    if (binding.senderFamily === undefined) return presented.senderId === binding.senderId
+    const value = presented.senderIds?.[binding.senderFamily]
+    return value !== undefined && value !== '' && value === binding.senderId
   }
 
   /**
@@ -249,6 +303,7 @@ export class IngressStorage {
     readonly targetTenantId: string
     readonly prompt: string
     readonly replyRoute?: z.infer<typeof imReplyRouteSchema>
+    readonly replyToMessageId?: string
   }): Promise<IngressDeliveryRecord> {
     const inFlight = this.inFlightDeliveries.get(params.deliveryKey)
     if (inFlight) {
@@ -269,6 +324,7 @@ export class IngressStorage {
     readonly targetTenantId: string
     readonly prompt: string
     readonly replyRoute?: z.infer<typeof imReplyRouteSchema>
+    readonly replyToMessageId?: string
   }): Promise<IngressDeliveryRecord> {
     const existing = this.deliveriesTable.get(params.deliveryKey)
     const now = new Date().toISOString()
@@ -295,6 +351,7 @@ export class IngressStorage {
       requestId: newRequestId,
       prompt: params.prompt,
       replyRoute: params.replyRoute ?? null,
+      ...(params.replyToMessageId !== undefined ? { replyToMessageId: params.replyToMessageId } : {}),
       status: 'received',
       receivedAt: now,
       updatedAt: now,
@@ -307,6 +364,9 @@ export class IngressStorage {
       outboxLastAttemptAt: null,
       outboxMessageId: null,
       outboxError: null,
+      correlate: false,
+      correlationStatus: 'none',
+      correlationAttempts: 0,
     }
     await this.deliveriesTable.put(params.deliveryKey, newRecord)
     return newRecord
@@ -335,19 +395,116 @@ export class IngressStorage {
   }
 
   /**
+   * Store a route-command result. The delivery has no execution session.
+   * @param deliveryKey - Owner command delivery.
+   * @param replyText - Version or revocation text that may be sent.
+   * @returns The updated record.
+   */
+  async completeRouteReply(deliveryKey: string, replyText: string): Promise<IngressDeliveryRecord> {
+    return this.deliveriesTable.update(deliveryKey, current => ({
+      ...current,
+      status: 'completed',
+      sessionId: null,
+      outboxReplyText: current.outboxReplyText ?? replyText,
+      updatedAt: new Date().toISOString(),
+    }))
+  }
+
+  /**
+   * Store a single intake notice for the first admission of a private task.
+   * @param deliveryKey - Original inbound delivery.
+   * @param text - Host-generated task, assistant, project, and snapshot description.
+   * @returns The durable delivery, preserving any earlier notice or attempt.
+   */
+  async prepareIntakeAck(deliveryKey: string, text: string): Promise<IngressDeliveryRecord> {
+    return this.deliveriesTable.update(deliveryKey, current => current.intakeAck === undefined
+      ? { ...current, intakeAck: { text, state: 'pending', messageId: null } }
+      : current)
+  }
+
+  /**
+   * Change the notice only if the expected durable state still holds.
+   * @param deliveryKey - Original inbound delivery.
+   * @param from - Expected pending or started state.
+   * @param state - New attempt or terminal outcome.
+   * @param messageId - Confirmed platform message ID, when available.
+   * @returns Whether this call changed the notice.
+   */
+  async transitionIntakeAck(
+    deliveryKey: string, from: 'pending' | 'in_flight',
+    state: 'in_flight' | 'sent' | 'failed' | 'unknown', messageId: string | null = null,
+  ): Promise<boolean> {
+    let changed = false
+    await this.deliveriesTable.update(deliveryKey, (current) => {
+      if (current.intakeAck?.state !== from) return current
+      changed = true
+      return { ...current, intakeAck: { ...current.intakeAck, state, messageId } }
+    })
+    return changed
+  }
+
+  /**
+   * Close a pending outbox without a platform send.
+   * Sent and unknown rows stay as they are. An uncertain close is not retried.
+   * @param deliveryKey - Delivery whose result must not be sent.
+   * @param reason - Why the send was refused or is uncertain.
+   * @param uncertain - True records `unknown`. False records `failed`.
+   * @returns The updated record.
+   */
+  async closeOutbox(deliveryKey: string, reason: string, uncertain: boolean): Promise<IngressDeliveryRecord> {
+    const now = new Date().toISOString()
+    return this.deliveriesTable.update(deliveryKey, (current) => {
+      if (current.outboxStatus === 'sent' || current.outboxStatus === 'unknown' || current.outboxStatus === 'in_flight') return current
+      return { ...current, outboxStatus: uncertain ? 'unknown' : 'failed', outboxError: reason, updatedAt: now }
+    })
+  }
+
+  /**
    * Persist execution completion and its final reply in one domain write.
    * @param deliveryKey - Receipt-correlated delivery.
    * @param sessionId - Tenant-reported owned session.
    * @param replyText - Public final assistant text, or null when absent.
+   * @param correlate - True when the confirmed platform message id must be stored on the question.
    * @returns Updated inbox/outbox record without resetting any prior send attempt.
    */
-  async completeWithReply(deliveryKey: string, sessionId: string, replyText: string | null): Promise<IngressDeliveryRecord> {
+  async completeWithReply(
+    deliveryKey: string, sessionId: string, replyText: string | null, correlate = false,
+  ): Promise<IngressDeliveryRecord> {
     return this.deliveriesTable.update(deliveryKey, current => ({
       ...current,
       sessionId,
       status: 'completed',
       outboxReplyText: current.outboxReplyText ?? replyText,
       outboxStatus: replyText === null && current.outboxReplyText === null ? 'not_applicable' : current.outboxStatus,
+      correlate: current.correlate || correlate,
+      updatedAt: new Date().toISOString(),
+    }))
+  }
+
+  /**
+   * Find the delivery whose confirmed send used this platform message id.
+   * @param messageId - Platform message id from the outbox row.
+   * @returns The delivery, or undefined when no confirmed send has that id.
+   */
+  deliveryForOutboxMessage(messageId: string): IngressDeliveryRecord | undefined {
+    for (const [, record] of this.deliveriesTable.entries()) {
+      if (record.outboxStatus === 'sent' && record.outboxMessageId === messageId) return record
+    }
+    return undefined
+  }
+
+  /**
+   * Record one local attempt to copy a confirmed platform message id.
+   * A pending result leaves the outbox sent.
+   * @param deliveryKey - Delivery whose send is already confirmed.
+   * @param status - Confirmed after the copy, or pending when the copy failed.
+   * @returns The updated record.
+   */
+  async noteCorrelation(deliveryKey: string, status: 'pending' | 'confirmed'): Promise<IngressDeliveryRecord> {
+    return this.deliveriesTable.update(deliveryKey, current => ({
+      ...current,
+      correlationStatus: status,
+      correlationAttempts: status === 'pending' ? current.correlationAttempts + 1 : current.correlationAttempts,
       updatedAt: new Date().toISOString(),
     }))
   }
@@ -557,6 +714,14 @@ export class TenantReceiptStorage {
   }
 
   /**
+   * Read every stored receipt. Startup uses this to persist a terminal session outcome the previous process did not finish writing.
+   * @returns Current receipt rows.
+   */
+  listReceipts(): readonly TenantReceiptRecord[] {
+    return [...this.receiptsTable.entries()].map(([, record]) => record)
+  }
+
+  /**
    * Record pre-admission receipt in status 'admitting' before submitting to Agent.
    * Serializes execution per deliveryKey to prevent duplicate creation races.
    * If a receipt already exists, asserts matching sessionId, requestId, and operatorId,
@@ -629,11 +794,11 @@ export class TenantReceiptStorage {
    */
   async markAdmitted(deliveryKey: string): Promise<TenantReceiptRecord> {
     const now = new Date().toISOString()
-    return this.receiptsTable.update(deliveryKey, current => ({
-      ...current,
-      status: 'admitted',
-      updatedAt: now,
-    }))
+    return this.receiptsTable.update(deliveryKey, (current) => {
+      // Settlement can store a terminal outcome while admission is still writing.
+      if (current.status === 'completed' || current.status === 'failed' || current.status === 'cancelled') return current
+      return { ...current, status: 'admitted', updatedAt: now }
+    })
   }
 
   /**
@@ -721,6 +886,7 @@ export type DeliveryReconciliationResult =
     readonly requestId: string
     readonly sessionId: string
     readonly resultText: string | null
+    readonly correlate?: boolean
   }
   | {
     readonly state: 'failed'

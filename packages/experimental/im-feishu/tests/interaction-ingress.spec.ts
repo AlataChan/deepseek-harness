@@ -1,16 +1,17 @@
 /** Real tenant RPC, durable publication journal, current binding and tool side effects. */
 import { join } from 'node:path'
 import { expect, it, vi } from 'vitest'
+import { brandString } from '@deepseek-ai/dsh-brand'
 import UserQuestions from '@deepseek-ai/dsh-user-questions'
 import ApprovalService from '@deepseek-ai/dsh-user-approval'
 import { ToolCallId, createAssistantMessage } from '@deepseek-ai/dsh-llm'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import { TenantApprovalBroker } from '../src/approval-broker.ts'
-import { ApprovalActionStore, approvalActionDomain } from '../src/approval-actions.ts'
+import { ApprovalActionStore, approvalActionDomain, type ApprovalActionId } from '../src/approval-actions.ts'
 import { TenantQuestionBroker, questionActionDomain } from '../src/question-broker.ts'
 import { TenantInteractionHandler } from '../src/interaction-handler.ts'
 import { InteractionIngress, publishedInteractionDomain, type VerifiedInteractionCallback } from '../src/interaction-ingress.ts'
-import { TenantIpcServer, TenantIpcClient } from '../src/ipc.ts'
+import { IpcSecondWriterRefusedError, TenantIpcServer, TenantIpcClient, isRecoverableWriterBusy } from '../src/ipc.ts'
 import { IngressService } from '../src/ingress.ts'
 import { encodeOperatorBindingKey } from '../src/storage.ts'
 import { createServiceFixture } from './service-fixture.ts'
@@ -124,3 +125,99 @@ it.skipIf(process.platform === 'win32').each(cases)(
       await f.close()
     }
   })
+
+it('polls another tenant when one established interaction writer is busy', async () => {
+  const f = await createServiceFixture()
+  let interactions: InteractionIngress | undefined
+  let ingress: IngressService | undefined
+  try {
+    ingress = new IngressService({ maxStoredDeliveries: 10, maxPendingAdmissions: 8, maxPromptBytes: 1024,
+      maxReplyBytes: 1024, maxEventAgeMs: 1000, maxFutureSkewMs: 100, maxOutboxAttempts: 1 }, f.ingress,
+    { getClient: () => Promise.reject(new Error('unused')) }, { sendReply: () => Promise.reject(new Error('unused')) })
+    const seen: string[] = []
+    const bind = async (chatId: string, tenant: string, event: string) => {
+      const deliveryKey = JSON.stringify(['feishu', 'app', 'org', chatId, 'sender', event])
+      await f.ingress.putBinding({ bindingKey: encodeOperatorBindingKey('feishu', 'app', 'org', chatId, 'sender'),
+        operatorId: f.operatorId, targetTenantId: tenant, provider: 'feishu', appId: 'app', tenantId: 'org',
+        chatId, senderId: 'sender', authorizedAt: new Date().toISOString(), revokedAt: null })
+      await f.ingress.recordDeliveryReceived({ deliveryKey, operatorId: f.operatorId, targetTenantId: tenant, prompt: event })
+      await f.ingress.updateDeliveryStatus(deliveryKey, 'in_flight', `session-${chatId}`)
+    }
+    await bind('chat-a', 'tenant-a', 'event-a')
+    await bind('chat-b', 'tenant-b', 'event-b')
+    interactions = new InteractionIngress(await f.facility.open(publishedInteractionDomain), {
+      maxRecords: 4, maxPendingCallbacks: 2, maxCardBytes: 1000, locale: 'en',
+    }, f.ingress, ingress, (tenant) => {
+      seen.push(String(tenant))
+      if (tenant === 'tenant-a') return Promise.reject(new IpcSecondWriterRefusedError('tenant writer is still draining'))
+      return Promise.resolve({
+        listInteractions: (deliveryKey: string) => Promise.resolve({
+          id: 'list', type: 'list_interactions_ack' as const, deliveryKey, approvals: [], questions: [],
+        }),
+        answerInteraction: () => Promise.resolve({ id: 'answer', type: 'answer_interaction_ack' as const, accepted: false }),
+      })
+    }, () => Promise.resolve({ messageId: 'card' }))
+    await expect(interactions.pollPending()).rejects.toSatisfy(isRecoverableWriterBusy)
+    expect(seen.sort()).toEqual(['tenant-a', 'tenant-b'])
+  } finally {
+    await interactions?.close()
+    await ingress?.close()
+    await f.close()
+  }
+})
+
+it('authorizes a card callback by the binding family when open_id is also present', async () => {
+  const f = await createServiceFixture()
+  let interactions: InteractionIngress | undefined
+  let ingress: IngressService | undefined
+  const calls: string[] = []
+  try {
+    const key = JSON.stringify(['feishu', 'app', 'organization', 'chat', 'ou_owner', 'event-card', 'p2p', 'ou_owner', 'usr_owner', 'on_owner'])
+    const bindingKey = encodeOperatorBindingKey('feishu', 'app', 'organization', 'chat', 'usr_owner')
+    await f.ingress.putBinding({
+      bindingKey, operatorId: f.operatorId, targetTenantId: 'runtime-a', provider: 'feishu',
+      appId: 'app', tenantId: 'organization', chatId: 'chat', senderId: 'usr_owner', senderFamily: 'user_id',
+      authorizedAt: new Date().toISOString(), revokedAt: null,
+    })
+    await f.ingress.recordDeliveryReceived({ deliveryKey: key, operatorId: f.operatorId, targetTenantId: 'runtime-a', prompt: 'card' })
+    await f.ingress.updateDeliveryStatus(key, 'in_flight')
+    const actionId = brandString<ApprovalActionId>('00000000-0000-4000-8000-000000000001')
+    const domain = await f.facility.open(publishedInteractionDomain)
+    const expiresAt = Date.now() + 60_000
+    await domain.table('cards').put(actionId, {
+      actionId, deliveryKey: key, operatorId: f.operatorId, targetTenantId: 'runtime-a',
+      card: { kind: 'approval', actionId, deliveryKey: key, toolName: 'mutate', summary: 'Change fixture', expiresAt, canAllow: true },
+      expiresAt, publication: 'sent', messageId: 'card-message', decision: 'pending',
+    })
+    ingress = new IngressService({ maxStoredDeliveries: 10, maxPendingAdmissions: 8, maxPromptBytes: 1024,
+      maxReplyBytes: 1024, maxEventAgeMs: 60_000, maxFutureSkewMs: 1000, maxOutboxAttempts: 1 }, f.ingress,
+    { getClient: () => Promise.reject(new Error('unused')) }, { sendReply: () => Promise.reject(new Error('unused')) })
+    interactions = new InteractionIngress(domain, {
+      maxRecords: 4, maxPendingCallbacks: 4, maxCardBytes: 4000, locale: 'en',
+    }, f.ingress, ingress, () => Promise.resolve({
+      listInteractions: () => Promise.reject(new Error('unused')),
+      answerInteraction: (params) => {
+        calls.push(params.actor.senderId)
+        return Promise.resolve({ id: 'answer', type: 'answer_interaction_ack' as const, accepted: true })
+      },
+    }), () => Promise.resolve({ messageId: 'card' }))
+    const mismatch: VerifiedInteractionCallback = {
+      provider: 'feishu', appId: 'app', tenantKey: 'organization', chatId: 'chat', operatorId: 'usr_owner',
+      operatorIds: { open_id: 'usr_owner', user_id: 'usr_other', union_id: 'on_owner' },
+      openMessageId: 'card-message', actionTag: 'button',
+      actionValue: { actionId, kind: 'approval', decision: 'allow' },
+    }
+    expect((await interactions.handleCardAction(mismatch)).success).toBe(false)
+    expect(calls).toEqual([])
+    const matched: VerifiedInteractionCallback = {
+      ...mismatch, operatorId: 'ou_owner',
+      operatorIds: { open_id: 'ou_owner', user_id: 'usr_owner', union_id: 'on_owner' },
+    }
+    expect((await interactions.handleCardAction(matched)).success).toBe(true)
+    expect(calls).toEqual(['ou_owner'])
+  } finally {
+    await interactions?.close()
+    await ingress?.close()
+    await f.close()
+  }
+})

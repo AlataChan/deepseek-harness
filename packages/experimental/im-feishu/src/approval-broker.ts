@@ -6,8 +6,8 @@ import type { SessionId, SessionEvent } from '@deepseek-ai/dsh-session'
 import type { ToolCallId } from '@deepseek-ai/dsh-llm'
 import type {} from '@deepseek-ai/dsh-tools'
 import type { ApprovalRequest, ApprovalOutcome } from '@deepseek-ai/dsh-user-approval'
-import { z } from 'zod'
 import { parseOperatorId } from './types.ts'
+import { parseIngressDeliveryKey } from './delivery-identity.ts'
 import { resolveApprovalContext } from './approval-context.ts'
 import { sanitizeOutboundText } from './feishu-normalizer.ts'
 import { ApprovalActionUnavailableError, ApprovalActionStore, type ApprovalActionRecord, type ApprovalActionActor, type ApprovalActionId } from './approval-actions.ts'
@@ -102,9 +102,7 @@ export class TenantApprovalBroker {
 
   private async request(request: ApprovalRequest, receipt: TenantReceiptRecord): Promise<ApprovalOutcome> {
     if (this.closed || request.signal?.aborted) return 'cancelled'
-    const [provider, appId, tenantId, chatId, senderId] = z.tuple([
-      z.enum(['feishu', 'dingtalk']), z.string().min(1), z.string().min(1), z.string().min(1), z.string().min(1), z.string().min(1),
-    ]).parse(JSON.parse(receipt.deliveryKey))
+    const { provider, appId, tenantId, chatId, senderId } = parseIngressDeliveryKey(receipt.deliveryKey)
     const record = await this.actions.create({ operatorId: parseOperatorId(receipt.operatorId),
       targetTenantId: this.config.tenantId, sessionId: request.agent.session.id, requestId: randomUUID(),
       callId: request.callId ?? null, toolName: request.toolName,

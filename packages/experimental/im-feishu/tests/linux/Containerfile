@@ -1,5 +1,5 @@
 # Test-only Linux environment. The caller supplies a resolved immutable base digest.
-ARG BASE_IMAGE=node:22-bookworm-slim@sha256:de170b39439eb0e5a3444ad7d60b015614a381e10fecae2e30ec9e735122f38d
+ARG BASE_IMAGE=node:24.14.0-bookworm-slim@sha256:d8e448a56fc63242f70026718378bd4b00f8c82e78d20eefb199224a4d8e33d8
 FROM ${BASE_IMAGE}
 ENV container=docker
 RUN apt-get update && apt-get install -y --no-install-recommends \

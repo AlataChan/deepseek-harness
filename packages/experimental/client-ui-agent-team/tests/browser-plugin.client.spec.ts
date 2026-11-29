@@ -26,6 +26,7 @@ async function bench(options: {
   registrationFailure?: boolean
   remoteFailure?: 'view' | 'update'
   refreshGate?: Promise<void>
+  room?: boolean
 } = {}) {
   const ctx = new Context()
   const calls: { method: string; args: unknown[] }[] = []
@@ -94,6 +95,35 @@ async function bench(options: {
       sessionId: SESSION, squadId: 'document', members: [],
     }),
   })
+  if (options.room === true) {
+    const connectionId = '6f1c3c2e-0c1a-4b2e-9d4a-6b7c8d9e0f1a'
+    ctx.provide('remote.imParticipantRoom', {
+      begin: () => {
+        calls.push({ method: 'imParticipantRoom/begin', args: [] })
+        return Promise.resolve({
+          ok: true as const,
+          value: { connectionId, code: 'pair-code', expiresAt: '2026-11-28T00:10:00.000Z' },
+        })
+      },
+      read: (id: string, taskId?: string) => {
+        calls.push({ method: 'imParticipantRoom/read', args: taskId === undefined ? [id] : [id, taskId] })
+        return Promise.resolve(taskId === undefined
+          ? { ok: true as const, value: { kind: 'unpaired' as const } }
+          : {
+            ok: true as const,
+            value: {
+              kind: 'ready' as const,
+              tasks: [{ taskId, title: '材料甲', projectCode: 'project-a' }],
+              view: {
+                taskId, title: '材料甲', state: 'completed', resultText: '甲完成',
+                lead: { model: 'lead-model', sessionId: 'lead-session' },
+                seats: [{ name: 'archivist', model: 'seat-model', sessionId: null }],
+              },
+            },
+          })
+      },
+    })
+  }
   ctx.provide('remote.session', {
     openWorkspacePath: answer('session/openWorkspacePath', { opened: true as const }),
     rename: answer('session/rename', { title: '文书组' }),
@@ -174,6 +204,33 @@ async function bench(options: {
 }
 
 describe('ui-team browser plugin', () => {
+  it('reads the participant room from the header entry by connection id only', async () => {
+    const b = await bench({ room: true })
+    const actions = (b.entry()!.inject as unknown as () => TeamActionInjected)()
+    expect(actions.participantRoom).toBeDefined()
+    const unpaired = await actions.participantRoom!.read()
+    expect(unpaired).toMatchObject({ kind: 'pairing', code: 'pair-code' })
+    const taskId = '6f1c3c2e-0c1a-4b2e-9d4a-6b7c8d9e0f1b'
+    const ready = await actions.participantRoom!.read(taskId)
+    expect(ready).toMatchObject({ kind: 'ready', selectedId: taskId, resultText: '甲完成' })
+    expect(b.calls.map(call => call.method)).toEqual([
+      'imParticipantRoom/begin', 'imParticipantRoom/read', 'imParticipantRoom/read',
+    ])
+    expect(b.calls[0]?.args).toEqual([])
+    expect(b.calls[1]?.args).toEqual(['6f1c3c2e-0c1a-4b2e-9d4a-6b7c8d9e0f1a'])
+    expect(b.calls[2]?.args).toEqual(['6f1c3c2e-0c1a-4b2e-9d4a-6b7c8d9e0f1a', taskId])
+    expect(JSON.stringify(b.calls)).not.toMatch(/person|operator|cookie|sessionId/)
+    const closed = await bench()
+    const missing = closed.entry()!.inject!({} as never)
+    const missingRoom = missing.participantRoom
+    expect(typeof missingRoom === 'object' && missingRoom !== null && 'read' in missingRoom && typeof missingRoom.read === 'function').toBe(true)
+    if (typeof missingRoom === 'object' && missingRoom !== null && 'read' in missingRoom && typeof missingRoom.read === 'function') {
+      expect(await missingRoom.read()).toEqual({ kind: 'denied' })
+    }
+    await b.fiber.dispose()
+    await closed.fiber.dispose()
+  })
+
   it('registers one disposable header action with RPC-backed task operations', async () => {
     const b = await bench()
     expect(inject).toEqual(['sessions', 'remote', 'remote.session', 'slots', 'locale', 'uiWorkspace'])
@@ -337,9 +394,11 @@ describe('ui-team browser plugin', () => {
     await actions.renameSession(created, '文书组')
     await actions.ensure(created, { squadId: 'document' })
     actions.openSession(created)
-    const header = (b.entry()!.inject as unknown as () => TeamActionInjected)()
-    await header.readHtmlPreview(SESSION, 'notes/out.html')
-    await header.openWorkspacePath('/proj/out.html')
+    const header = b.entry()!.inject!({} as never)
+    expect(typeof header.readHtmlPreview).toBe('function')
+    expect(typeof header.openWorkspacePath).toBe('function')
+    if (typeof header.readHtmlPreview === 'function') await header.readHtmlPreview(SESSION, 'notes/out.html')
+    if (typeof header.openWorkspacePath === 'function') await header.openWorkspacePath('/proj/out.html')
     expect(b.calls.map(call => call.method)).toEqual(expect.arrayContaining([
       'agentTeams/listInstitutionSquads',
       'agentTeams/updateInstitutionSeat',

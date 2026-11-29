@@ -171,6 +171,7 @@ export class SubagentContinuationManager {
           },
           agentOptions,
           composition: { persona: request.persona, toolFilter: request.toolFilter },
+          ...(spec.suppressInitialSettlementNotice === true ? { suppressSettlementNotice: true } : {}),
           signal: spec.signal,
         })
         const childHeader = activation.handle.agent.session.header
@@ -313,6 +314,7 @@ export class SubagentContinuationManager {
           }
         }
         const messageId = this.submitAdmitted(activation, content, options, parent)
+        activation.suppressSettlementNotice = false
         activation.announced = true
         return messageId
       })

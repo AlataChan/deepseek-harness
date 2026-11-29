@@ -1,0 +1,26 @@
+[Unit]
+Description=DeepSeek Harness IM ingress
+
+[Service]
+User=dsh-im-ingress
+Group=dsh-im-ingress
+WorkingDirectory=/var/lib/dsh-im/ingress
+Environment=DSH_HOME=/var/lib/dsh-im/ingress/home HOME=/var/lib/dsh-im/ingress/home TMPDIR=/var/lib/dsh-im/ingress/tmp DSH_TELEMETRY_DISABLED=1 PATH=/usr/local/bin:/usr/bin:/bin
+EnvironmentFile=/etc/dsh-im/ingress.env
+ExecStart=/usr/local/bin/dsh --profile im-ingress
+Restart=on-failure
+RestartSec=2s
+KillMode=control-group
+TimeoutStopSec=15s
+MemoryMax=768M
+TasksMax=96
+CPUQuota=200%
+CPUQuotaPeriodSec=100ms
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/dsh-im/ingress
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

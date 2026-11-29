@@ -1035,6 +1035,9 @@ describe('WeChat Feishu owner notice production integration', () => {
 
     const submittedDeliveries = new Map<string, { requestId: string; sessionId: string }>()
     const ipcHandler: TenantRuntimeIpcHandler = {
+      handleRouteCommand: async request => ({ id: request.id, type: 'route_command_ack', deliveryKey: request.deliveryKey, status: 'rejected', detail: null }),
+      handleAuthorizeResult: async request => ({ id: request.id, type: 'authorize_result_ack', deliveryKey: request.deliveryKey, decision: 'allow', reason: null }),
+      handleSettleResult: async request => ({ id: request.id, type: 'settle_result_ack', deliveryKey: request.deliveryKey, status: 'none' }),
       handleSubmitDelivery: async (req) => {
         const sessionId = req.sessionId ?? 'session-human-1'
         submittedDeliveries.set(req.deliveryKey, { requestId: req.requestId, sessionId })

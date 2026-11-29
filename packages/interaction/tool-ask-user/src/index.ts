@@ -18,11 +18,14 @@ export interface Config {
   mode?: 'legacy' | 'timed'
   /** Foreground wait before automatic continuation. Defaults to 120 seconds. */
   timeout?: number
+  /** Use the configured finite wait for every timed call. */
+  useConfiguredTimeout?: boolean
 }
 
 export const Config: z<Config> = z.object({
   mode: z.union(['legacy', 'timed']).default('legacy'),
   timeout: z.union([-1, z.number().step(1).min(1).max(2_147_483)]).default(120),
+  useConfiguredTimeout: z.boolean().default(false),
 })
 
 export const name = 'tool-ask-user'
@@ -32,7 +35,7 @@ const description = 'Ask the user a concise question when you need confirmation,
 
 export function apply(ctx: Context, config: Config = {}): void {
   if (config.mode === 'timed') {
-    registerTimedAskUser(ctx, config.timeout)
+    registerTimedAskUser(ctx, config.timeout, config.useConfiguredTimeout)
     return
   }
   ctx.tools.register(defineTool({

@@ -85,6 +85,7 @@ import {
   installMemoryInjection,
   formatAssistantMemoryText,
   parseAssistantMemorySnapshot,
+  type MemoryInjectionOptions,
   type ReconstructedMemorySnapshotEntry,
   ASSISTANT_MEMORY_SECTION_ORDER,
 } from './memory-injection.ts'
@@ -184,6 +185,7 @@ export {
   installMemoryInjection,
   formatAssistantMemoryText,
   parseAssistantMemorySnapshot,
+  type MemoryInjectionOptions,
   type ReconstructedMemorySnapshotEntry,
   ASSISTANT_MEMORY_SECTION_ORDER,
 }
@@ -301,6 +303,8 @@ export interface Config {
   readonly deploymentAllowTerminal?: boolean
   /** Whether subagent tools stay available to assistant-bound agents (defaults to true). */
   readonly deploymentAllowSubagents?: boolean
+  /** Whether automatic profile and team memory prompt sections are injected into bound agents (defaults to true). */
+  readonly enableMemoryInjection?: boolean
   /** Whether bounded memory review is enabled (defaults to false). */
   readonly enableMemoryReview?: boolean
   /** Whether composer follow-up predictions are enabled (defaults to false). */
@@ -337,6 +341,7 @@ export class AssistantService extends TypertRemoteService {
     deploymentAllowedPaths: z.array(z.string()).required(false),
     deploymentAllowTerminal: z.boolean().required(false),
     deploymentAllowSubagents: z.boolean().required(false),
+    enableMemoryInjection: z.boolean().default(true),
     enableMemoryReview: z.boolean().default(false),
     enableComposerPredictions: z.boolean().default(false).volatile(),
     maxReviewTokens: z.natural().default(500),
@@ -506,7 +511,9 @@ export class AssistantService extends TypertRemoteService {
     )
     installRouteOverride(ctx, this)
     this.roleInstaller = installRoleInjection(ctx, this)
-    this.memoryInstaller = installMemoryInjection(ctx, this)
+    this.memoryInstaller = installMemoryInjection(ctx, this, {
+      enabled: config.enableMemoryInjection,
+    })
     this.creationToolsDisposer = installCreationTools(ctx, this)
 
     ctx.inject(['settings'], (child) => {

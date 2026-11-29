@@ -10,13 +10,17 @@ import { SqliteStorageBackend } from '@deepseek-ai/dsh-storage-sqlite'
 import { DingTalkTransport, dingTalkTransportConfigSchema,
   type DingTalkTransportDependencies } from '@deepseek-ai/dsh-experimental-im-dingtalk'
 import { IngressStorage, ingressDomainSpec, operatorBindingSchema } from './storage.ts'
-import { IngressService, type TenantIpcClientProvider, type ImReplySender } from './ingress.ts'
-import { TenantIpcClient } from './ipc.ts'
+import { IngressService, type GroupAudienceLookup, type TenantIpcClientProvider, type ImReplySender } from './ingress.ts'
+import { emitFatalDiagnostic, formatRedactedDiagnosticError } from './fatal-diagnostics.ts'
+import { isRecoverableDispatchBusy, isRecoverableWriterBusy, TenantIpcClient } from './ipc.ts'
+import { releaseAfterQuiescence } from './shutdown-barrier.ts'
 import { ImWriterLease } from './writer-lease.ts'
 import { FeishuTransport, feishuTransportConfigSchema, type FeishuTransportDependencies } from './feishu-transport.ts'
 import { FeishuReplySender, DingTalkReplySender } from './reply-senders.ts'
 import type { IngressDurableAcceptor, TargetTenantId } from './types.ts'
 import { InteractionIngress, interactionIngressConfigSchema, publishedInteractionDomain } from './interaction-ingress.ts'
+import { isPublicationApprovalCardAction } from './publication-card.ts'
+import { PublicationIngressBridge, ingressPublicationConfigSchema } from './publication-ingress.ts'
 import {
   OWNER_NOTICE_CAPABILITY_VERSION,
   OwnerNoticeDispatcher,
@@ -31,6 +35,47 @@ import {
 } from './owner-notice.ts'
 
 export { OWNER_NOTICE_CAPABILITY_VERSION, ownerNoticesCapability }
+
+/**
+ * Run one dispatch interval pass.
+ * Writer contention, typed admission deferrals and transient socket disconnects leave ingress running.
+ * @param dispatch - Pending delivery dispatch for every configured tenant.
+ * @param poll - Established interaction publication and recovery, when interactions are configured.
+ * @param onDefer - Optional observer invoked with each recoverable deferral error.
+ * @returns True when a recoverable condition deferred part of the pass. The caller keeps the same interval.
+ */
+export async function runIngressDispatchPass(
+  dispatch: () => Promise<void>,
+  poll: (() => Promise<void>) | undefined,
+  onDefer?: (error: unknown) => void,
+): Promise<boolean> {
+  let deferred = false
+  try {
+    await dispatch()
+  } catch (error) {
+    if (!deferTenantPass(error, isRecoverableDispatchBusy)) throw error
+    onDefer?.(error)
+    deferred = true
+  }
+  try {
+    await poll?.()
+  } catch (error) {
+    if (!deferTenantPass(error, isRecoverableWriterBusy)) throw error
+    onDefer?.(error)
+    deferred = true
+  }
+  return deferred
+}
+
+function deferTenantPass(error: unknown, isBusy: (error: unknown) => boolean): boolean {
+  if (error instanceof AggregateError) {
+    return error.errors.length > 0 && error.errors.every(failure => deferTenantPass(failure, isBusy))
+  }
+  if (isBusy(error)) return true
+  if (!(error instanceof Error)) return false
+  if ('code' in error && (error.code === 'ECONNRESET' || error.code === 'ECONNREFUSED' || error.code === 'EPIPE')) return true
+  return error.message === 'IPC socket connection closed' || error.message === 'TenantIpcClient is not connected'
+}
 
 declare module '@deepseek-ai/cordis' {
   interface Context { imIngress: IngressService }
@@ -67,6 +112,8 @@ export const ingressPluginConfigSchema = z.object({
   tenants: z.record(z.string().min(1), tenantConnectionConfigSchema), channel: imChannelConfigSchema.optional(),
   operatorBindings: z.array(operatorBindingSchema).optional(),
   interactions: interactionIngressConfigSchema.optional(),
+  /** Opt-in Stage 3 widened text publication bridge; independent of optional tool approvals. */
+  publication: ingressPublicationConfigSchema.optional(),
   ownerNotices: ownerNoticePluginConfigSchema.optional(),
   maxStoredDeliveries: z.number().int().positive().default(10000),
   maxPendingAdmissions: z.number().int().positive().default(128),
@@ -74,6 +121,7 @@ export const ingressPluginConfigSchema = z.object({
   maxEventAgeMs: z.number().int().positive().default(300000), maxFutureSkewMs: z.number().int().nonnegative().default(60000),
   maxOutboxAttempts: z.number().int().positive().default(5),
   dispatchIntervalMs: z.number().int().nonnegative().default(1000),
+  audienceRefreshIntervalMs: z.number().int().positive().default(15000),
   shutdownTimeoutMs: z.number().int().positive().max(2147483647).default(15000),
 }).strict()
 /** Raw plugin settings before explicit default resolution. */
@@ -108,6 +156,12 @@ export async function apply(ctx: Context, rawConfig: IngressPluginRawConfig,
   const deps: IngressPluginDependencies = depsOrSender && 'sendReply' in depsOrSender
     ? { replySender: depsOrSender } : (depsOrSender ?? {})
   if (config.interactions && config.channel?.kind !== 'feishu') throw new Error('Interactive cards require the Feishu channel')
+  if (config.publication && config.channel?.kind !== 'feishu') {
+    throw new Error('Stage 3 widened text publication requires the Feishu channel')
+  }
+  if (config.publication && !config.tenants[config.publication.targetTenantId]) {
+    throw new Error('Stage 3 publication references an unconfigured tenant')
+  }
   if (config.ownerNotices?.enabled && config.channel?.kind !== 'feishu' && !deps.ownerNoticeSender) {
     throw new Error('Owner notifications require an active Feishu channel')
   }
@@ -131,11 +185,16 @@ export async function apply(ctx: Context, rawConfig: IngressPluginRawConfig,
   for (const binding of config.operatorBindings ?? []) {
     if (!config.tenants[binding.targetTenantId]) throw new Error('Operator binding references an unconfigured tenant')
   }
+  if (config.channel?.kind === 'feishu' && config.channel.projectGroup !== undefined
+    && !config.tenants[config.channel.projectGroup.targetTenantId]) {
+    throw new Error('Project group references an unconfigured tenant')
+  }
 
   const lease = await ImWriterLease.acquire(config.stateDirectory)
   let transport: FeishuTransport | DingTalkTransport | undefined
   let ingress: IngressService | undefined
   let interactions: InteractionIngress | undefined
+  let publicationBridge: PublicationIngressBridge | undefined
   let feishuChannel: FeishuTransport | undefined
   let sqlite: SqliteStorageBackend | undefined
   let unregisterBackend: (() => void) | undefined
@@ -158,33 +217,45 @@ export async function apply(ctx: Context, rawConfig: IngressPluginRawConfig,
     if (closing) return closing
     closed = true
     abort.abort()
-    closing = Promise.resolve().then(async () => {
+    closing = releaseAfterQuiescence(async () => {
       const registrationErrors: unknown[] = []
       try { cancelReady?.() } catch (error) { registrationErrors.push(error) }
-      const drain = async () => {
-        const work: Promise<unknown>[] = [...connecting.values()]
-        if (transport) work.push(transport.close())
-        if (interactions) work.push(interactions.close())
-        if (ingress) work.push(ingress.close())
-        if (pump) work.push(pump)
-        if (noticePump) work.push(noticePump)
-        const results = await Promise.allSettled(work)
-        const clientResults = await Promise.allSettled(Array.from(clients, client => client.close()))
-        const errors: unknown[] = [...registrationErrors]
-        for (const result of [...results, ...clientResults]) if (result.status === 'rejected') errors.push(result.reason)
-        if (errors.length) throw new AggregateError(errors, 'IM ingress work did not drain')
+      const work: Promise<unknown>[] = [...connecting.values()]
+      if (transport) work.push(transport.close())
+      if (interactions) work.push(interactions.close())
+      if (publicationBridge) work.push(publicationBridge.close())
+      if (ingress) work.push(ingress.close())
+      if (pump) work.push(pump)
+      if (noticePump) work.push(noticePump)
+      const results = await Promise.allSettled(work)
+      const clientResults = await Promise.allSettled(Array.from(clients, client => client.close()))
+      const errors: unknown[] = [...registrationErrors]
+      for (const result of [...results, ...clientResults]) if (result.status === 'rejected') errors.push(result.reason)
+      if (errors.length === 1) {
+        const primary = errors[0]
+        throw primary instanceof Error ? primary : new Error('IM ingress work did not drain', { cause: primary })
       }
-      let timer: ReturnType<typeof setTimeout> | undefined
-      try {
-        await Promise.race([drain(), new Promise<never>((_, reject) => {
-          timer = setTimeout(() => { reject(new Error('IM ingress shutdown deadline exceeded')) }, config.shutdownTimeoutMs)
-        })])
-      } finally { clearTimeout(timer) }
-      await sqlite?.close()
-      unregisterBackend?.()
-      await noticeSqlite?.close()
-      unregisterNoticeBackend?.()
-      await lease.release()
+      if (errors.length > 1) throw new AggregateError(errors, 'IM ingress work did not drain')
+    }, async () => {
+      const errors: unknown[] = []
+      const closeBackend = async (database: SqliteStorageBackend | undefined, unregister: (() => void) | undefined) => {
+        if (errors.length > 0) return
+        try { await database?.close() } catch (error) { errors.push(error); return }
+        try { unregister?.() } catch (error) { errors.push(error) }
+      }
+      await closeBackend(sqlite, unregisterBackend)
+      await closeBackend(noticeSqlite, unregisterNoticeBackend)
+      if (errors.length === 0) {
+        try { await lease.release() } catch (error) { errors.push(error) }
+      }
+      if (errors.length === 1) {
+        const primary = errors[0]
+        throw primary instanceof Error ? primary : new Error('IM ingress storage cleanup failed', { cause: primary })
+      }
+      if (errors.length > 1) throw new AggregateError(errors, 'IM ingress storage cleanup failed')
+    }, config.shutdownTimeoutMs, 'IM ingress shutdown deadline exceeded', (error) => {
+      ctx.logger.error('IM ingress shutdown continued after the deadline', error)
+      emitFatalDiagnostic('im-ingress', 'IM ingress shutdown continued after the deadline', error)
     })
     return closing
   }
@@ -196,9 +267,7 @@ export async function apply(ctx: Context, rawConfig: IngressPluginRawConfig,
     unregisterBackend = ctx.storage.backend.register(backendKey, sqlite)
     const facility = new DomainFacility(ctx, { backend: backendKey, routes: {} })
     const storage = new IngressStorage(await facility.open(ingressDomainSpec))
-    for (const binding of config.operatorBindings ?? []) {
-      if (!storage.getBinding(binding.bindingKey)) await storage.putBinding(binding)
-    }
+    await storage.reconcileConfiguredBindings(config.operatorBindings ?? [])
 
     const provider = {
       getClient(targetTenantId: TargetTenantId): Promise<TenantIpcClient> {
@@ -245,9 +314,18 @@ export async function apply(ctx: Context, rawConfig: IngressPluginRawConfig,
     let sender = deps.replySender
     if (config.channel?.kind === 'feishu') {
       const { kind: _kind, ...settings } = config.channel
-      const cardAcceptor = config.interactions ? {
-        handleCardAction: (action: Parameters<InteractionIngress['handleCardAction']>[0]) => {
-          if (!interactions || closed) return Promise.reject(new Error('IM interactions are not accepting callbacks'))
+      const cardAcceptor = config.interactions || config.publication ? {
+        handleCardAction: (action: Parameters<InteractionIngress['handleCardAction']>[0], rawEvent?: unknown) => {
+          if (closed) return Promise.reject(new Error('IM interactions are not accepting callbacks'))
+          if (isPublicationApprovalCardAction(action.actionValue)) {
+            if (!publicationBridge) {
+              return Promise.resolve({ success: false, toast: 'Publication approval is disabled.' })
+            }
+            return publicationBridge.handleRawCardAction(rawEvent)
+          }
+          if (!interactions) {
+            return Promise.resolve({ success: false, toast: 'Tool approvals are disabled in this deployment.' })
+          }
           return interactions.handleCardAction(action)
         },
       } : undefined
@@ -262,12 +340,34 @@ export async function apply(ctx: Context, rawConfig: IngressPluginRawConfig,
       sender ??= new DingTalkReplySender(channel)
     }
     if (!sender) throw new Error('No configured platform reply sender')
+    const projectGroup = config.channel?.kind === 'feishu' ? config.channel.projectGroup : undefined
+    const boundFeishu = feishuChannel
+    const audienceLookup: GroupAudienceLookup | undefined = projectGroup && boundFeishu ? {
+      fetchGroupMembers: route => boundFeishu.listChatMembers({
+        chatId: route.chatId,
+        memberIdType: route.memberIdType ?? 'open_id',
+        tenantId: route.tenantId,
+        requireSoleAppBot: config.publication !== undefined,
+      }),
+    } : undefined
+    if (config.publication) {
+      if (!feishuChannel) throw new Error('Stage 3 publication requires the Feishu channel')
+      const channel = feishuChannel
+      publicationBridge = new PublicationIngressBridge({
+        config: config.publication,
+        storage,
+        getClient: tenant => provider.getClient(tenant),
+        listChatMembers: request => channel.listChatMembers({ ...request, requireSoleAppBot: true }),
+        sendInteractiveCard: (chatId, card, options) => channel.sendInteractiveCard(chatId, card, options),
+        sendTextMessage: request => channel.sendTextMessage(request),
+      })
+    }
     ingress = new IngressService({
       maxStoredDeliveries: config.maxStoredDeliveries, maxPendingAdmissions: config.maxPendingAdmissions,
       maxPromptBytes: config.maxPromptBytes, maxReplyBytes: config.maxReplyBytes,
       maxEventAgeMs: config.maxEventAgeMs, maxFutureSkewMs: config.maxFutureSkewMs,
       maxOutboxAttempts: config.maxOutboxAttempts,
-    }, storage, provider, sender)
+    }, storage, provider, sender, projectGroup, audienceLookup, publicationBridge)
     if (config.interactions) {
       if (!feishuChannel) throw new Error('Interactive card publisher is unavailable')
       const publisher = feishuChannel
@@ -325,12 +425,38 @@ export async function apply(ctx: Context, rawConfig: IngressPluginRawConfig,
     if (config.dispatchIntervalMs > 0 && appReady && appExit) {
       const noticePoller = ownerNoticesService
       const noticeIntervalMs = config.ownerNotices?.pollIntervalMs ?? 5000
+      const hasProjectGroup = projectGroup !== undefined
+      let lastAudienceSync = 0
       cancelReady = appReady.onReady(() => {
         if (closed || pump) return
         pump = (async () => {
           while (!abort.signal.aborted) {
-            await service.dispatchPending()
-            await interactions?.pollPending()
+            // The dispatch interval is the retry bound. Recoverable busy deferrals still poll other tenants.
+            const interactionPoll = interactions
+            const pubPoll = publicationBridge
+            const combinedPoll = interactionPoll === undefined && pubPoll === undefined
+              ? undefined
+              : async () => {
+                await interactionPoll?.pollPending()
+                await pubPoll?.pollPending()
+              }
+            let deferralReason: string | undefined
+            const deferred = await runIngressDispatchPass(
+              () => service.dispatchPending(),
+              combinedPoll,
+              (error) => { deferralReason ??= formatRedactedDiagnosticError(error) },
+            )
+            if (deferred) ctx.logger.warn(`IM ingress deferred dispatch: ${deferralReason ?? 'tenant busy'}`)
+            if (hasProjectGroup && !isShuttingDown() && Date.now() - lastAudienceSync >= config.audienceRefreshIntervalMs) {
+              lastAudienceSync = Date.now()
+              try {
+                await service.syncGroupAudience()
+              } catch (error) {
+                if (!isShuttingDown() && !isRecoverableWriterBusy(error)) {
+                  ctx.logger.warn('IM group audience refresh failed', error)
+                }
+              }
+            }
             try { await delay(config.dispatchIntervalMs, undefined, { signal: abort.signal }) }
             catch (error) { if (!(error instanceof Error && error.name === 'AbortError')) throw error }
           }
@@ -338,6 +464,7 @@ export async function apply(ctx: Context, rawConfig: IngressPluginRawConfig,
         void pump.catch((error: unknown) => {
           if (closed) return
           ctx.logger.error('IM ingress dispatch failed', error)
+          emitFatalDiagnostic('im-ingress', 'IM ingress dispatch failed', error)
           appExit(1)
         })
         if (noticePoller && !noticePump) {
@@ -357,6 +484,7 @@ export async function apply(ctx: Context, rawConfig: IngressPluginRawConfig,
       })
     }
   } catch (error) {
+    emitFatalDiagnostic('im-ingress', 'IM ingress startup failed', error)
     try { await cleanup() } catch (cleanupError) { throw new AggregateError([error, cleanupError], 'IM ingress startup failed') }
     throw error
   }

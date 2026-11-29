@@ -6,12 +6,43 @@
 import { z } from 'zod'
 import { parseTargetTenantId, type IncomingImMessage, type IngressAcceptResult, type IngressDurableAcceptor } from './types.ts'
 import type { TargetTenantId } from './types.ts'
-import { IngressStorage, type IngressDeliveryRecord, type OperatorBindingRecord } from './storage.ts'
-import { IpcNotAdmittedError } from './ipc.ts'
+import { encodeOperatorBindingKey, IngressStorage, type IngressDeliveryRecord, type OperatorBindingRecord } from './storage.ts'
+import { isAdmissionRejected, isNotAdmitted, isSecondWriterRefused } from './ipc.ts'
 import type { TenantIpcClient } from './ipc.ts'
+import { encodeIngressDeliveryKey, parseIngressDeliveryKey } from './delivery-identity.ts'
+import { groupIntakeDecision, stripBoundBotMention, type RegisteredGroupRoute } from './group-mention.ts'
+import type { GroupMembershipObservation } from './group-audience.ts'
+import { parseStage3Command } from './publication-protocol.ts'
+import type { PublicationIngressBridge } from './publication-ingress.ts'
 
 /** Expected denial when a callback no longer has an active authorization binding. */
 export class OperatorBindingUnavailableError extends Error {}
+
+/** Local copies of a confirmed platform message id. Further failures leave the send confirmed. */
+const MAX_CORRELATION_ATTEMPTS = 8
+
+/** IPC methods the ingress uses. Route and send checks are present on the production client. */
+export interface TenantDeliveryClient {
+  submitDelivery: TenantIpcClient['submitDelivery']
+  getDelivery: TenantIpcClient['getDelivery']
+  cancelDelivery: TenantIpcClient['cancelDelivery']
+  routeCommand?: TenantIpcClient['routeCommand']
+  authorizeResult?: TenantIpcClient['authorizeResult']
+  syncGroupAudience?: TenantIpcClient['syncGroupAudience']
+  settleResult?: TenantIpcClient['settleResult']
+  publicationAction?: TenantIpcClient['publicationAction']
+}
+
+/** Platform lookup supplying authoritative group membership for one registered project group. */
+export interface GroupAudienceLookup {
+  /**
+   * Fetch current complete membership for the configured project group.
+   * Must return `complete: false` on any API, pagination, or transport failure.
+   * @param route - Registered project group route.
+   * @returns Timestamped membership observation.
+   */
+  fetchGroupMembers(route: RegisteredGroupRoute): Promise<GroupMembershipObservation>
+}
 
 /** Tenant client lookup must validate deployed socket ownership before connecting. */
 export interface TenantIpcClientProvider {
@@ -19,7 +50,7 @@ export interface TenantIpcClientProvider {
    * @param targetTenantId - Administrator-bound tenant; never chosen by a message body.
    * @returns Handshaken client for exactly this tenant.
    */
-  getClient(targetTenantId: TargetTenantId): Promise<Pick<TenantIpcClient, 'submitDelivery' | 'getDelivery' | 'cancelDelivery'>>
+  getClient(targetTenantId: TargetTenantId): Promise<TenantDeliveryClient>
 }
 
 /** Configured admission ceilings. Retention exhaustion fails closed until administrator pruning. */
@@ -62,7 +93,10 @@ export class IngressService implements IngressDurableAcceptor {
    * @param replySender - Selected platform adapter for final reply sends.
    */
   constructor(config: IngressConfig, private readonly ingressStorage: IngressStorage,
-    private readonly clientProvider: TenantIpcClientProvider, private readonly replySender: ImReplySender) {
+    private readonly clientProvider: TenantIpcClientProvider, private readonly replySender: ImReplySender,
+    private readonly projectGroup?: RegisteredGroupRoute,
+    private readonly groupAudienceLookup?: GroupAudienceLookup,
+    private readonly publication?: PublicationIngressBridge) {
     this.config = ingressConfigSchema.parse(config)
   }
 
@@ -83,12 +117,19 @@ export class IngressService implements IngressDurableAcceptor {
 
   private accept(event: IncomingImMessage): Promise<IngressAcceptResult> {
     if (this.closed) return Promise.reject(new Error('Ingress admission is closed'))
-    const key = JSON.stringify([event.provider, event.appId, event.tenantId, event.chatId, event.senderId, event.eventId])
+    const key = encodeIngressDeliveryKey({
+      provider: event.provider, appId: event.appId, tenantId: event.tenantId,
+      chatId: event.chatId, senderId: event.senderId, eventId: event.eventId,
+      // Prefer the full id set. Passing the binding family as well would collapse the key to one id.
+      ...(event.senderIds !== undefined
+        ? { senderIds: event.senderIds, chatType: event.chatType }
+        : event.senderFamily === undefined ? {} : { senderFamily: event.senderFamily, chatType: event.chatType }),
+    })
     const pending = this.admissions.get(key)
     if (pending) return pending.then(() => this.accept(event))
     const operation = this.admissionTail.then(async () => {
       if (this.closed) throw new Error('Ingress admission is closed')
-      if (event.chatType !== 'p2p' || Buffer.byteLength(event.text, 'utf8') > this.config.maxPromptBytes) throw new Error('Unsupported or oversized message')
+      if (Buffer.byteLength(event.text, 'utf8') > this.config.maxPromptBytes) throw new Error('Unsupported or oversized message')
       const age = Date.now() - event.createTime
       if (!Number.isFinite(age) || age > this.config.maxEventAgeMs || age < -this.config.maxFutureSkewMs) throw new Error('Message outside admission time window')
       if (event.provider === 'dingtalk' && (!event.replyRoute || event.replyRoute.expiresAt <= Date.now())) {
@@ -98,10 +139,19 @@ export class IngressService implements IngressDurableAcceptor {
       if (!binding) throw new Error('No active operator binding for this message')
       const existing = this.ingressStorage.getDelivery(key)
       if (!existing && this.ingressStorage.listDeliveries().length >= this.config.maxStoredDeliveries) throw new Error('Ingress retained delivery limit reached')
+      const groupDecision = event.chatType === 'p2p' ? 'private' : groupIntakeDecision(event, this.projectGroup)
+      const prompt = groupDecision === 'admit' && this.projectGroup
+        ? stripBoundBotMention(event.text, event.mentions, this.projectGroup.botOpenId)
+        : event.text
       const record = await this.ingressStorage.recordDeliveryReceived({
-        deliveryKey: key, operatorId: binding.operatorId, targetTenantId: binding.targetTenantId, prompt: event.text,
+        deliveryKey: key, operatorId: binding.operatorId, targetTenantId: binding.targetTenantId, prompt,
         ...(event.replyRoute ? { replyRoute: event.replyRoute } : {}),
+        ...(event.replyToMessageId !== undefined ? { replyToMessageId: event.replyToMessageId } : {}),
       })
+      if (event.chatType !== 'p2p' && groupDecision !== 'admit') {
+        await this.ingressStorage.updateDeliveryStatus(key, 'failed')
+        return { deliveryKey: key, requestId: record.requestId, duplicate: existing !== undefined }
+      }
       return { deliveryKey: key, requestId: record.requestId, duplicate: existing !== undefined }
     })
     this.admissions.set(key, operation)
@@ -127,11 +177,13 @@ export class IngressService implements IngressDurableAcceptor {
     const blocked = new Set<string>()
     const occupiedTenants = new Set<string>()
     const failures: unknown[] = []
+    const deferredBusy: Error[] = []
     const records = [...this.ingressStorage.listDeliveries()].sort((a, b) => Number(a.status === 'received') - Number(b.status === 'received'))
     for (const record of records) {
       if (this.closed) break
       const conversation = JSON.stringify(this.identity(record.deliveryKey).slice(0, 5))
-      if (blocked.has(conversation) || (record.status === 'received' && occupiedTenants.has(record.targetTenantId))) continue
+      const parsedIdentity = parseIngressDeliveryKey(record.deliveryKey)
+      const isGroupDelivery = parsedIdentity.chatType === 'group' && this.groupBinding(parsedIdentity) !== undefined
 
       try {
         const binding = this.bindingFor(record.deliveryKey)
@@ -141,38 +193,101 @@ export class IngressService implements IngressDurableAcceptor {
             const client = await this.clientProvider.getClient(parseTargetTenantId(record.targetTenantId))
             await client.cancelDelivery(record.deliveryKey)
             await this.ingressStorage.updateDeliveryStatus(record.deliveryKey, 'unknown')
+          } else if (record.status === 'completed' && record.outboxStatus === 'pending') {
+            await this.ingressStorage.closeOutbox(record.deliveryKey, 'Operator binding revoked', false)
           }
           blocked.add(conversation)
           continue
         }
+        // Refresh and Stage 3 host publication commands run without blocking on an active model turn.
+        const ownerCommand = record.status === 'received' && routeCommandOf(record.prompt) !== undefined
+        const stage3Command = record.status === 'received' && this.publication !== undefined
+          && parseStage3Command(record.prompt) !== undefined
+        const tenantBusy = record.status === 'received' && occupiedTenants.has(record.targetTenantId)
+        if (!ownerCommand && !stage3Command && !(isGroupDelivery && record.status === 'received')
+          && (blocked.has(conversation) || tenantBusy)) continue
         if (record.status === 'received' || record.status === 'in_flight' || record.status === 'unknown') {
           const client = await this.clientProvider.getClient(parseTargetTenantId(record.targetTenantId))
           try {
             if (record.status === 'received') {
               await this.ingressStorage.updateDeliveryStatus(record.deliveryKey, 'in_flight')
-              const accepted = await client.submitDelivery({
-                deliveryKey: record.deliveryKey, requestId: record.requestId, operatorId: record.operatorId,
-                prompt: record.prompt, sessionId: record.sessionId,
-              })
-              await this.ingressStorage.updateDeliveryStatus(record.deliveryKey, 'in_flight', accepted.sessionId)
+              const command = routeCommandOf(record.prompt)
+              if (command) await this.issueOwnerCommand(record, client, command)
+              else if (this.publication && parseStage3Command(record.prompt) !== undefined) {
+                await this.issueStage3Command(record, client)
+              } else {
+                const groupAudience = isGroupDelivery ? await this.fetchGroupAudience() : undefined
+                const accepted = await client.submitDelivery({
+                  deliveryKey: record.deliveryKey, requestId: record.requestId, operatorId: record.operatorId,
+                  prompt: record.prompt, sessionId: record.sessionId,
+                  ...this.quoteFields(record),
+                  ...(groupAudience !== undefined ? { groupAudience } : {}),
+                })
+                await this.ingressStorage.updateDeliveryStatus(record.deliveryKey, 'in_flight', accepted.sessionId)
+              }
             }
-            const result = await client.getDelivery(record.deliveryKey)
-            const outcome = result.reconciliation
-            if (outcome.state === 'completed') {
-              if (outcome.resultText !== null && Buffer.byteLength(outcome.resultText, 'utf8') > this.config.maxReplyBytes) throw new Error('Reply exceeds configured byte limit')
-              await this.ingressStorage.completeWithReply(record.deliveryKey, outcome.sessionId, outcome.resultText)
-            } else if (outcome.state === 'failed' || outcome.state === 'cancelled') {
-              await this.ingressStorage.updateDeliveryStatus(record.deliveryKey, 'failed', outcome.sessionId)
-            } else if (outcome.state !== 'admitted') {
-              await this.ingressStorage.updateDeliveryStatus(record.deliveryKey, 'unknown')
+            const currentRecord = this.ingressStorage.getDelivery(record.deliveryKey)
+            if (currentRecord && currentRecord.status !== 'completed' && currentRecord.status !== 'failed') {
+              let delivery = await client.getDelivery(record.deliveryKey)
+              let outcome = delivery.reconciliation
+              const command = routeCommandOf(currentRecord.prompt)
+              // A non-queued reservation without a receipt is the one case the same delivery is submitted again.
+              if (outcome.state === 'reserved' && outcome.queued !== true && command === undefined) {
+                const groupAudience = isGroupDelivery ? await this.fetchGroupAudience() : undefined
+                const accepted = await client.submitDelivery({
+                  deliveryKey: record.deliveryKey, requestId: record.requestId, operatorId: record.operatorId,
+                  prompt: record.prompt, sessionId: record.sessionId,
+                  ...this.quoteFields(record),
+                  ...(groupAudience !== undefined ? { groupAudience } : {}),
+                })
+                await this.ingressStorage.updateDeliveryStatus(record.deliveryKey, 'in_flight', accepted.sessionId)
+                delivery = await client.getDelivery(record.deliveryKey)
+                outcome = delivery.reconciliation
+              }
+              if (delivery.intakeAck && parsedIdentity.provider === 'feishu' && parsedIdentity.chatType === 'p2p') {
+                const { taskId, assistantId, projectCode, snapshotVersion } = delivery.intakeAck
+                const text = `已接单\n任务编号 ${taskId}\n处理目标 ${assistantId}\n项目 ${projectCode}\n资料版本 ${snapshotVersion}`
+                if (Buffer.byteLength(text, 'utf8') > this.config.maxReplyBytes) throw new Error('Intake acknowledgement exceeds configured byte limit')
+                await this.ingressStorage.prepareIntakeAck(record.deliveryKey, text)
+              }
+              if (command && outcome.state === 'published') {
+                await this.ingressStorage.completeRouteReply(record.deliveryKey, outcome.version)
+              } else if (command && (outcome.state === 'refresh_pending' || outcome.state === 'not_found')) {
+                await this.issueOwnerCommand(record, client, command)
+              } else if (outcome.state === 'completed') {
+                if (outcome.resultText !== null && Buffer.byteLength(outcome.resultText, 'utf8') > this.config.maxReplyBytes) throw new Error('Reply exceeds configured byte limit')
+                await this.ingressStorage.completeWithReply(
+                  record.deliveryKey, outcome.sessionId, outcome.resultText, outcome.correlate === true,
+                )
+              } else if (outcome.state === 'failed' || outcome.state === 'cancelled') {
+                await this.ingressStorage.updateDeliveryStatus(record.deliveryKey, 'failed', outcome.sessionId)
+              } else if (outcome.state !== 'admitted' && outcome.state !== 'reserved' && outcome.state !== 'published') {
+                await this.ingressStorage.updateDeliveryStatus(record.deliveryKey, 'unknown')
+              }
             }
           } catch (error) {
-            await this.ingressStorage.updateDeliveryStatus(record.deliveryKey, error instanceof IpcNotAdmittedError ? 'received' : 'unknown')
+            // A route rejection is a stored result. It does not open a session or fail the dispatch pass.
+            if (isAdmissionRejected(error)) {
+              await this.ingressStorage.updateDeliveryStatus(record.deliveryKey, 'failed')
+              continue
+            }
+            // A typed pre-receipt not-admitted error defers without mutating an already in-flight/unknown reservation.
+            if (isNotAdmitted(error)) {
+              if (record.status === 'received') {
+                await this.ingressStorage.updateDeliveryStatus(record.deliveryKey, 'received')
+              }
+              throw error
+            }
+            // A pre-handshake refusal has not submitted this record. Leave its identity unchanged for the next poll.
+            if (!isSecondWriterRefused(error)) {
+              await this.ingressStorage.updateDeliveryStatus(record.deliveryKey, 'unknown')
+            }
             throw error
           }
         }
         const current = this.ingressStorage.getDelivery(record.deliveryKey)
         if (!current) throw new Error('Delivery disappeared under ingress writer')
+        await this.sendIntakeAck(current)
         if (current.status === 'in_flight' || current.status === 'unknown') {
           blocked.add(conversation)
           occupiedTenants.add(current.targetTenantId)
@@ -180,41 +295,273 @@ export class IngressService implements IngressDurableAcceptor {
         if (current.outboxStatus === 'in_flight') {
           await this.ingressStorage.recordOutboxFailure(current.deliveryKey, current.outboxVersion, current.outboxAttempts, 'Previous send attempt has no durable confirmation', true)
         }
-        if (current.status === 'completed' && current.outboxStatus === 'pending' && current.outboxReplyText !== null) await this.sendReply(current)
+        const latest = this.ingressStorage.getDelivery(record.deliveryKey) ?? current
+        if (latest.outboxStatus === 'sent' && latest.correlate && latest.correlationStatus !== 'confirmed'
+          && latest.correlationAttempts < MAX_CORRELATION_ATTEMPTS && latest.outboxMessageId !== null) {
+          await this.finishCorrelation(latest, latest.outboxMessageId)
+        }
+        const ready = this.ingressStorage.getDelivery(record.deliveryKey) ?? latest
+        if (ready.status === 'completed' && ready.outboxReplyText !== null && ready.outboxStatus === 'pending') {
+          await this.sendReply(ready)
+        }
       } catch (error) {
         blocked.add(conversation)
+        if (isSecondWriterRefused(error) || isNotAdmitted(error)) {
+          if (isNotAdmitted(error)) occupiedTenants.add(record.targetTenantId)
+          deferredBusy.push(error)
+          continue
+        }
         if (this.ingressStorage.getDelivery(record.deliveryKey)?.status !== 'received') occupiedTenants.add(record.targetTenantId)
         failures.push(error)
       }
     }
     if (failures.length) throw new AggregateError(failures, 'One or more tenant deliveries could not be dispatched')
+    const deferred = deferredBusy[0]
+    if (deferredBusy.length === 1) {
+      if (deferred === undefined) throw new Error('Tenant busy deferral was not retained')
+      throw deferred
+    }
+    if (deferredBusy.length > 1) throw new AggregateError(deferredBusy, 'Tenant dispatch is deferred while busy')
+  }
+
+  private async sendIntakeAck(record: IngressDeliveryRecord): Promise<void> {
+    const notice = record.intakeAck
+    if (this.closed || !notice) return
+    if (notice.state === 'in_flight') {
+      await this.ingressStorage.transitionIntakeAck(record.deliveryKey, 'in_flight', 'unknown')
+      return
+    }
+    if (notice.state !== 'pending') return
+    const client = await this.clientProvider.getClient(parseTargetTenantId(record.targetTenantId))
+    const decision = await client.authorizeResult?.({ deliveryKey: record.deliveryKey, sessionId: record.sessionId, purpose: 'intake' })
+    if (decision?.decision !== 'allow') {
+      await this.ingressStorage.transitionIntakeAck(record.deliveryKey, 'pending', 'failed')
+      return
+    }
+    const claimed = await this.bindingOperation(async () => {
+      const binding = this.bindingFor(record.deliveryKey)
+      if (!binding || binding.operatorId !== record.operatorId || binding.targetTenantId !== record.targetTenantId) {
+        await this.ingressStorage.transitionIntakeAck(record.deliveryKey, 'pending', 'failed')
+        return false
+      }
+      return this.ingressStorage.transitionIntakeAck(record.deliveryKey, 'pending', 'in_flight')
+    })
+    if (!claimed) return
+    let sent: { readonly messageId: string | null }
+    try {
+      sent = await this.replySender.sendReply({ ...record, outboxReplyText: notice.text })
+    } catch (error) {
+      const definiteFailure = z.object({ status: z.literal('failed') }).safeParse(error).success
+      await this.ingressStorage.transitionIntakeAck(record.deliveryKey, 'in_flight', definiteFailure ? 'failed' : 'unknown')
+      return
+    }
+    await this.ingressStorage.transitionIntakeAck(record.deliveryKey, 'in_flight', 'sent', sent.messageId)
   }
 
   private async sendReply(record: IngressDeliveryRecord): Promise<void> {
-    if (this.closed || !this.bindingFor(record.deliveryKey)) return
+    if (this.closed) return
+    // The outbox row is the send record. A terminal row is not settled again.
+    if (record.outboxStatus === 'sent' || record.outboxStatus === 'unknown' || record.outboxStatus === 'failed') return
+    const binding = this.bindingFor(record.deliveryKey)
+    if (!binding || binding.operatorId !== record.operatorId || binding.targetTenantId !== record.targetTenantId) {
+      await this.ingressStorage.closeOutbox(record.deliveryKey, 'Operator binding revoked', false)
+      return
+    }
+    const client = await this.clientProvider.getClient(parseTargetTenantId(binding.targetTenantId))
     if (record.outboxAttempts >= this.config.maxOutboxAttempts) throw new Error('Outbox retry budget exhausted')
-    const attempt = await this.ingressStorage.recordOutboxAttempt(record.deliveryKey, record.outboxVersion)
+    const parsedIdentity = parseIngressDeliveryKey(record.deliveryKey)
+    const isGroupDelivery = parsedIdentity.chatType === 'group' && this.groupBinding(parsedIdentity) !== undefined
+    const groupAudience = isGroupDelivery ? await this.fetchGroupAudience() : undefined
+    const decision = client.authorizeResult
+      ? await client.authorizeResult({
+        deliveryKey: record.deliveryKey, sessionId: record.sessionId,
+        ...(groupAudience !== undefined ? { groupAudience } : {}),
+      })
+      : { decision: 'allow' as const, reason: null }
+    if (decision.decision === 'deny') {
+      await this.ingressStorage.closeOutbox(record.deliveryKey, decision.reason ?? 'delivery denied', false)
+      return
+    }
+    if (decision.decision === 'uncertain') {
+      await this.ingressStorage.closeOutbox(record.deliveryKey, decision.reason ?? 'send confirmation lost', true)
+      return
+    }
+    let attempt: IngressDeliveryRecord | undefined
+    try {
+      attempt = await this.bindingOperation(async () => {
+        const current = this.ingressStorage.getDelivery(record.deliveryKey)
+        if (!current || current.outboxStatus !== 'pending') return undefined
+        const active = this.bindingFor(record.deliveryKey)
+        if (!active || active.operatorId !== current.operatorId || active.targetTenantId !== current.targetTenantId) {
+          await this.ingressStorage.closeOutbox(record.deliveryKey, 'Operator binding revoked', false)
+          return undefined
+        }
+        return this.ingressStorage.recordOutboxAttempt(current.deliveryKey, current.outboxVersion)
+      })
+    } catch (error) {
+      if (this.closed) return
+      throw error
+    }
+    if (!attempt) return
+    let sent: { messageId: string | null }
     try {
       if (attempt.replyRoute && attempt.replyRoute.expiresAt <= Date.now()) {
         await this.ingressStorage.recordOutboxFailure(record.deliveryKey, attempt.outboxVersion, attempt.outboxAttempts, 'Reply capability expired before dispatch', false)
         return
       }
-      const sent = await this.replySender.sendReply(attempt)
-      await this.ingressStorage.recordOutboxSuccess(record.deliveryKey, attempt.outboxVersion, attempt.outboxAttempts, sent.messageId)
+      sent = await this.replySender.sendReply(attempt)
     } catch (error) {
       const status = z.object({ status: z.literal('failed') }).safeParse(error)
+      const unknown = !status.success
       await this.ingressStorage.recordOutboxFailure(record.deliveryKey, attempt.outboxVersion, attempt.outboxAttempts,
-        'External reply was not confirmed', !status.success)
+        'External reply was not confirmed', unknown)
+      if (unknown && attempt.sessionId !== null && client.settleResult) {
+        await client.settleResult({ deliveryKey: record.deliveryKey, outcome: 'lost', messageId: null }).catch(() => undefined)
+      }
+      return
+    }
+    await this.ingressStorage.recordOutboxSuccess(record.deliveryKey, attempt.outboxVersion, attempt.outboxAttempts, sent.messageId)
+    if (attempt.correlate) await this.finishCorrelation(attempt, sent.messageId)
+    else if (attempt.sessionId !== null && client.settleResult) {
+      await client.settleResult({ deliveryKey: record.deliveryKey, outcome: 'confirmed', messageId: sent.messageId }).catch(() => undefined)
     }
   }
 
+  /**
+   * Fetch authoritative group membership and push it to the registered tenant runtime.
+   * When no project group is configured, this is a no-op.
+   * @returns Resolution after the runtime records the observation.
+   */
+  async syncGroupAudience(): Promise<void> {
+    if (this.closed || !this.projectGroup) return
+    const observation = await this.fetchGroupAudience()
+    if (observation === undefined) return
+    const client = await this.clientProvider.getClient(parseTargetTenantId(this.projectGroup.targetTenantId))
+    if (!client.syncGroupAudience) return
+    await client.syncGroupAudience({ chatId: this.projectGroup.chatId, observation })
+  }
+
+  private async fetchGroupAudience(): Promise<GroupMembershipObservation | undefined> {
+    if (!this.projectGroup || !this.groupAudienceLookup) return undefined
+    try {
+      return await this.groupAudienceLookup.fetchGroupMembers(this.projectGroup)
+    } catch (error) {
+      if (!(error instanceof Error)) throw error
+      return { complete: false, members: [], observedAt: new Date().toISOString() }
+    }
+  }
+
+  /**
+   * Copy a confirmed platform message id onto the runtime question.
+   * A failure leaves the outbox sent and is retried without another platform send.
+   * @param record - Delivery whose send is already confirmed.
+   * @param messageId - Platform message id from that confirmation, or null when the protocol omitted one.
+   * @returns Resolution after the local copy or its pending retry mark.
+   */
+  private async finishCorrelation(record: IngressDeliveryRecord, messageId: string | null): Promise<void> {
+    const current = this.ingressStorage.getDelivery(record.deliveryKey) ?? record
+    if (!current.correlate || current.correlationStatus === 'confirmed') return
+    if (current.correlationAttempts >= MAX_CORRELATION_ATTEMPTS) return
+    if (messageId === null) {
+      await this.ingressStorage.noteCorrelation(current.deliveryKey, 'confirmed')
+      return
+    }
+    const binding = this.bindingFor(current.deliveryKey)
+    if (!binding) return
+    try {
+      const client = await this.clientProvider.getClient(parseTargetTenantId(binding.targetTenantId))
+      if (!client.settleResult) return
+      await client.settleResult({ deliveryKey: current.deliveryKey, outcome: 'confirmed', messageId })
+      await this.ingressStorage.noteCorrelation(current.deliveryKey, 'confirmed')
+    } catch (error) {
+      // The platform already accepted this send. A lost connection or a failed copy is retried locally.
+      if (!(error instanceof Error)) throw error
+      await this.ingressStorage.noteCorrelation(current.deliveryKey, 'pending')
+    }
+  }
+
+  private quoteFields(record: IngressDeliveryRecord): { quotedMessageId?: string; quotedDeliveryKey?: string } {
+    const quotedMessageId = record.replyToMessageId
+    if (quotedMessageId === undefined) return {}
+    const quoted = this.ingressStorage.deliveryForOutboxMessage(quotedMessageId)
+    if (!quoted) return { quotedMessageId }
+    const incoming = parseIngressDeliveryKey(record.deliveryKey)
+    const prior = parseIngressDeliveryKey(quoted.deliveryKey)
+    const sameChannel = incoming.provider === prior.provider && incoming.appId === prior.appId
+      && incoming.tenantId === prior.tenantId && incoming.chatId === prior.chatId && incoming.chatType === prior.chatType
+    const sameConversation = sameChannel && (incoming.chatType === 'group' || incoming.senderId === prior.senderId)
+    return sameConversation ? { quotedMessageId, quotedDeliveryKey: quoted.deliveryKey } : { quotedMessageId }
+  }
+
+  private async issueOwnerCommand(
+    record: IngressDeliveryRecord, client: TenantDeliveryClient, command: 'refresh',
+  ): Promise<void> {
+    if (!client.routeCommand) throw new Error('Tenant route command is unavailable')
+    const routed = await client.routeCommand({
+      deliveryKey: record.deliveryKey, requestId: record.requestId, operatorId: record.operatorId, command,
+    })
+    if (routed.status !== 'completed') await this.ingressStorage.updateDeliveryStatus(record.deliveryKey, 'failed')
+    else await this.ingressStorage.completeRouteReply(record.deliveryKey, routed.detail ?? '')
+  }
+
+  private async issueStage3Command(
+    record: IngressDeliveryRecord, client: TenantDeliveryClient,
+  ): Promise<void> {
+    const publicationAction = client.publicationAction
+    if (!this.publication || !publicationAction) {
+      throw new Error('Stage 3 publication command channel is unavailable')
+    }
+    const handled = await this.publication.handleCommand(record, {
+      publicationAction: action => publicationAction.call(client, action),
+    })
+    if (handled.status !== 'completed') {
+      await this.ingressStorage.updateDeliveryStatus(record.deliveryKey, 'failed')
+      return
+    }
+    await this.ingressStorage.completeRouteReply(record.deliveryKey, handled.replyText)
+  }
+
   private identity(key: string): ['feishu' | 'dingtalk', string, string, string, string, string] {
-    return z.tuple([z.enum(['feishu', 'dingtalk']), z.string().min(1), z.string().min(1), z.string().min(1), z.string().min(1), z.string().min(1)]).parse(JSON.parse(key))
+    const parsed = parseIngressDeliveryKey(key)
+    return [parsed.provider, parsed.appId, parsed.tenantId, parsed.chatId, parsed.senderId, parsed.eventId]
   }
 
   private bindingFor(key: string): OperatorBindingRecord | undefined {
-    const [provider, app, tenant, chat, sender] = this.identity(key)
-    return this.ingressStorage.findActiveBinding(provider, app, tenant, chat, sender)
+    const identity = parseIngressDeliveryKey(key)
+    const group = this.groupBinding(identity)
+    if (group) return group
+    const lookup = (senderId: string) => this.ingressStorage.findActiveBinding(
+      identity.provider, identity.appId, identity.tenantId, identity.chatId, senderId,
+    )
+    if (identity.senderIds === undefined) {
+      const binding = lookup(identity.senderId)
+      return binding && IngressStorage.senderMatches(binding, identity) ? binding : undefined
+    }
+    for (const family of ['open_id', 'user_id', 'union_id'] as const) {
+      const value = identity.senderIds[family]
+      if (value === undefined || value === '') continue
+      const binding = lookup(value)
+      if (!binding) continue
+      if (binding.senderFamily === undefined) {
+        if (value === identity.senderId) return binding
+        continue
+      }
+      if (binding.senderFamily === family) return binding
+    }
+    return undefined
+  }
+
+  private groupBinding(identity: ReturnType<typeof parseIngressDeliveryKey>): OperatorBindingRecord | undefined {
+    const route = this.projectGroup
+    if (!route || identity.provider !== 'feishu' || identity.chatType !== 'group') return undefined
+    if (identity.appId !== route.appId || identity.tenantId !== route.tenantId || identity.chatId !== route.chatId) return undefined
+    return {
+      bindingKey: encodeOperatorBindingKey('feishu', route.appId, route.tenantId, route.chatId, identity.senderId),
+      operatorId: route.operatorId, targetTenantId: route.targetTenantId, provider: 'feishu',
+      appId: route.appId, tenantId: route.tenantId, chatId: route.chatId, senderId: identity.senderId,
+      ...(identity.senderFamily !== undefined ? { senderFamily: identity.senderFamily } : {}),
+      authorizedAt: '1970-01-01T00:00:00.000Z', revokedAt: null,
+    }
   }
 
   /**
@@ -241,9 +588,20 @@ export class IngressService implements IngressDurableAcceptor {
       const binding = this.ingressStorage.getBinding(bindingKey)
       if (!binding) throw new Error('Unknown binding')
       await this.ingressStorage.revokeBinding(bindingKey)
-      for (const delivery of this.ingressStorage.listDeliveries()) {
-        const identity = this.identity(delivery.deliveryKey)
-        if (JSON.stringify(identity.slice(0, 5)) !== bindingKey) continue
+      const matching = this.ingressStorage.listDeliveries().filter((delivery) => {
+        const identity = parseIngressDeliveryKey(delivery.deliveryKey)
+        return identity.provider === binding.provider && identity.appId === binding.appId
+          && identity.tenantId === binding.tenantId && identity.chatId === binding.chatId
+          && IngressStorage.senderMatches(binding, identity)
+      })
+      // Suppress every pending outbox before any tenant IPC cancellation that might fail if the tenant is offline.
+      for (const delivery of matching) {
+        if (delivery.status === 'completed' && delivery.outboxStatus === 'pending') {
+          await this.ingressStorage.closeOutbox(delivery.deliveryKey, 'Operator binding revoked', false)
+        }
+      }
+      await this.publication?.notifyBindingRevoked(binding)
+      for (const delivery of matching) {
         if (delivery.status === 'in_flight' || delivery.status === 'unknown') {
           const client = await this.clientProvider.getClient(parseTargetTenantId(binding.targetTenantId))
           await client.cancelDelivery(delivery.deliveryKey)
@@ -276,4 +634,9 @@ export class IngressService implements IngressDurableAcceptor {
     await this.bindingTail
     await this.pumping
   }
+}
+
+function routeCommandOf(prompt: string): 'refresh' | undefined {
+  if (prompt === 'im-op:refresh' || prompt.startsWith('im-op:refresh\n')) return 'refresh'
+  return undefined
 }

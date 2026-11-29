@@ -276,6 +276,11 @@ export interface SpawnTeammateRequest {
    * the subagent descriptor owns the durable route for cold resume.
    */
   readonly agentOptions?: AgentOptions
+  /**
+   * Suppress the parent `subagent-settled` wake if the initial standby
+   * activation settles without receiving a follow-up message.
+   */
+  readonly suppressInitialSettlementNotice?: boolean
   readonly signal: AbortSignal
 }
 

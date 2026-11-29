@@ -12,6 +12,7 @@ import type { Server, Socket } from 'node:net'
 import { randomUUID } from 'node:crypto'
 import { StringDecoder } from 'node:string_decoder'
 import type { Readable, Writable } from 'node:stream'
+import { fstatSync } from 'node:fs'
 import { promises as fs } from 'node:fs'
 import { verifySystemdTenantSocket } from './socket-authentication.ts'
 import { z } from 'zod'
@@ -22,6 +23,11 @@ import {
   answerInteractionRequestSchema, answerInteractionResponseSchema,
   type ListInteractionsRequest, type ListInteractionsResponse, type AnswerInteractionRequest, type AnswerInteractionResponse,
 } from './interaction-protocol.ts'
+import {
+  publicationActionRequestSchema, publicationActionResponseSchema,
+  type PublicationAction, type PublicationActionRequest, type PublicationActionResponse, type PublicationActionResult,
+} from './publication-protocol.ts'
+import { groupMembershipObservationSchema, type GroupMembershipObservation } from './group-audience.ts'
 
 
 /** Format protocol version for Unix domain socket IPC framing. */
@@ -151,6 +157,12 @@ export const submitDeliveryRequestSchema = z.object({
   prompt: z.string(),
   sessionId: z.string().min(1).nullable(),
   clientTimeZone: z.string().optional(),
+  /** Platform id of the message this delivery quotes. Absent when the user did not reply to one. */
+  quotedMessageId: z.string().min(1).optional(),
+  /** Delivery whose confirmed outbox message id matches the quote. Absent when the quote is unknown. */
+  quotedDeliveryKey: z.string().min(1).optional(),
+  /** Authoritative platform membership captured by ingress for a group delivery. */
+  groupAudience: groupMembershipObservationSchema.optional(),
 }).strict()
 /** Validated durable delivery admission request. */
 export type SubmitDeliveryRequest = z.infer<typeof submitDeliveryRequestSchema>
@@ -201,6 +213,60 @@ export const pingRequestSchema = z.object({
 export type PingRequest = z.infer<typeof pingRequestSchema>
 
 /**
+ * Owner refresh or revocation. These commands do not open an execution session.
+ */
+export const routeCommandRequestSchema = z.object({
+  id: z.string().min(1),
+  type: z.literal('route_command'),
+  deliveryKey: z.string().min(1),
+  requestId: z.string().min(1),
+  operatorId: z.string().min(1),
+  command: z.enum(['refresh', 'revoke']),
+}).strict()
+/** Explicit owner route command. */
+export type RouteCommandRequest = z.infer<typeof routeCommandRequestSchema>
+
+/**
+ * Send-time grant check. It does not mark a result sent.
+ */
+export const authorizeResultRequestSchema = z.object({
+  id: z.string().min(1),
+  type: z.literal('authorize_result'),
+  deliveryKey: z.string().min(1),
+  sessionId: z.string().min(1).nullable(),
+  purpose: z.literal('intake').optional(),
+  /** Fresh authoritative platform membership fetched by ingress immediately before delivery. */
+  groupAudience: groupMembershipObservationSchema.optional(),
+}).strict()
+/** Request to revalidate the audience and grant before a result leaves the runtime. */
+export type AuthorizeResultRequest = z.infer<typeof authorizeResultRequestSchema>
+
+/**
+ * Push a freshly fetched authoritative group membership snapshot from ingress to runtime.
+ */
+export const syncGroupAudienceRequestSchema = z.object({
+  id: z.string().min(1),
+  type: z.literal('sync_group_audience'),
+  chatId: z.string().min(1),
+  observation: groupMembershipObservationSchema,
+}).strict()
+/** Authoritative group membership update from ingress. */
+export type SyncGroupAudienceRequest = z.infer<typeof syncGroupAudienceRequestSchema>
+
+/**
+ * Record the platform outcome of a result that was already authorized.
+ */
+export const settleResultRequestSchema = z.object({
+  id: z.string().min(1),
+  type: z.literal('settle_result'),
+  deliveryKey: z.string().min(1),
+  outcome: z.enum(['confirmed', 'lost']),
+  messageId: z.string().min(1).nullable(),
+}).strict()
+/** Confirmed or lost platform send. */
+export type SettleResultRequest = z.infer<typeof settleResultRequestSchema>
+
+/**
  * Discriminated union schema validating any incoming client request message.
  */
 export const ipcClientMessageSchema = z.discriminatedUnion('type', [
@@ -210,8 +276,13 @@ export const ipcClientMessageSchema = z.discriminatedUnion('type', [
   cancelDeliveryRequestSchema,
   getApprovalContextRequestSchema,
   pingRequestSchema,
+  routeCommandRequestSchema,
+  authorizeResultRequestSchema,
+  syncGroupAudienceRequestSchema,
+  settleResultRequestSchema,
   listInteractionsRequestSchema,
   answerInteractionRequestSchema,
+  publicationActionRequestSchema,
 ])
 /** Accepted client protocol messages. */
 export type IpcClientMessage = z.infer<typeof ipcClientMessageSchema>
@@ -255,10 +326,26 @@ export type SubmitDeliveryResponse = z.infer<typeof submitDeliveryResponseSchema
 
 /**
  * Strict schema validating delivery reconciliation result.
+ * `published` is a durable refresh with no session. `refresh_pending` has no version name.
  */
 export const deliveryReconciliationResultSchema = z.discriminatedUnion('state', [
   z.object({
     state: z.literal('not_found'),
+  }).strict(),
+  z.object({
+    state: z.literal('published'),
+    requestId: z.string().min(1),
+    version: z.string().min(1),
+  }).strict(),
+  z.object({
+    state: z.literal('refresh_pending'),
+  }).strict(),
+  z.object({
+    state: z.literal('reserved'),
+    requestId: z.string().min(1),
+    sessionId: z.string().min(1),
+    /** True while this reservation waits in the team execution queue behind a running task. */
+    queued: z.boolean().optional(),
   }).strict(),
   z.object({
     state: z.literal('session_mismatch'),
@@ -275,6 +362,8 @@ export const deliveryReconciliationResultSchema = z.discriminatedUnion('state', 
     requestId: z.string().min(1),
     sessionId: z.string().min(1),
     resultText: z.string().nullable(),
+    /** True when the confirmed platform message id must be copied onto durable question metadata. */
+    correlate: z.boolean().optional(),
   }).strict(),
   z.object({
     state: z.literal('failed'),
@@ -303,6 +392,12 @@ export const getDeliveryResponseSchema = z.object({
   type: z.literal('get_delivery_ack'),
   deliveryKey: z.string().min(1),
   reconciliation: deliveryReconciliationResultSchema,
+  intakeAck: z.object({
+    taskId: z.string().min(1),
+    assistantId: z.string().min(1),
+    projectCode: z.string().min(1),
+    snapshotVersion: z.string().min(1),
+  }).strict().optional(),
 }).strict()
 /** Recorded delivery state and optional final reply. */
 export type GetDeliveryResponse = z.infer<typeof getDeliveryResponseSchema>
@@ -331,9 +426,49 @@ export const getApprovalContextResponseSchema = z.object({
 /** Phase 2 response with no exposed approval context. */
 export type GetApprovalContextResponse = z.infer<typeof getApprovalContextResponseSchema>
 
-/**
- * Strict schema validating keepalive pong reply.
- */
+/** Owner command result. The following schemas are route and send decisions. */
+export const routeCommandResponseSchema = z.object({
+  id: z.string().min(1),
+  type: z.literal('route_command_ack'),
+  deliveryKey: z.string().min(1),
+  status: z.enum(['completed', 'rejected']),
+  detail: z.string().nullable(),
+}).strict()
+/** Owner command result. `detail` is a version or a rejection reason, never a filesystem path. */
+export type RouteCommandResponse = z.infer<typeof routeCommandResponseSchema>
+
+/** Whether this delivery's result may be sent. Uncertain means the send was not confirmed. */
+export const authorizeResultResponseSchema = z.object({
+  id: z.string().min(1),
+  type: z.literal('authorize_result_ack'),
+  deliveryKey: z.string().min(1),
+  decision: z.enum(['allow', 'deny', 'uncertain']),
+  reason: z.string().nullable(),
+}).strict()
+/** Whether a completed result may be sent. */
+export type AuthorizeResultResponse = z.infer<typeof authorizeResultResponseSchema>
+
+/** Confirmation that the runtime recorded the latest authoritative group audience observation. */
+export const syncGroupAudienceResponseSchema = z.object({
+  id: z.string().min(1),
+  type: z.literal('sync_group_audience_ack'),
+  chatId: z.string().min(1),
+  accepted: z.boolean(),
+}).strict()
+/** Acknowledgement of an authoritative group audience update. */
+export type SyncGroupAudienceResponse = z.infer<typeof syncGroupAudienceResponseSchema>
+
+/** Stored send state for one delivery after a platform outcome. */
+export const settleResultResponseSchema = z.object({
+  id: z.string().min(1),
+  type: z.literal('settle_result_ack'),
+  deliveryKey: z.string().min(1),
+  status: z.enum(['sent', 'unknown', 'suppressed', 'pending', 'none']),
+}).strict()
+/** Durable send state after a platform outcome. */
+export type SettleResultResponse = z.infer<typeof settleResultResponseSchema>
+
+/** Strict schema validating keepalive pong reply. */
 export const pongResponseSchema = z.object({
   id: z.string().min(1),
   type: z.literal('pong'),
@@ -362,10 +497,15 @@ export const ipcServerMessageSchema = z.discriminatedUnion('type', [
   getDeliveryResponseSchema,
   cancelDeliveryResponseSchema,
   getApprovalContextResponseSchema,
+  routeCommandResponseSchema,
+  authorizeResultResponseSchema,
+  syncGroupAudienceResponseSchema,
+  settleResultResponseSchema,
   pongResponseSchema,
   errorResponseSchema,
   listInteractionsResponseSchema,
   answerInteractionResponseSchema,
+  publicationActionResponseSchema,
 ])
 /** Accepted server protocol messages. */
 export type IpcServerMessage = z.infer<typeof ipcServerMessageSchema>
@@ -514,10 +654,47 @@ export interface TenantIpcSessionConfig {
 
 /**
  * Validated configuration options for TenantIpcServer.
+ * A bound socket and an adopted systemd descriptor are mutually exclusive.
  */
 export interface TenantIpcServerConfig extends TenantIpcSessionConfig {
-  /** Filesystem path for the AF_UNIX listening socket. */
-  readonly socketPath: string
+  /** Filesystem path for the AF_UNIX listening socket. Omit when adopting `listeningFd`. */
+  readonly socketPath?: string | undefined
+  /**
+   * Listening descriptor already bound by systemd (`Accept=no`).
+   * Requires `releaseOnDisconnect` so the process, not one connection, owns the socket.
+   */
+  readonly listeningFd?: number | undefined
+  /**
+   * When true, peer close releases this connection and keeps owned Agent work.
+   * Server shutdown still settles that work. The default preserves cancellation on close.
+   */
+  readonly releaseOnDisconnect?: boolean | undefined
+}
+
+/**
+ * Read the one listening descriptor systemd passed to this process.
+ * The pid and count must name this process; the descriptor must already be a socket.
+ * Listen variables are removed after a successful read so child processes do not adopt the descriptor.
+ * @returns The listening file descriptor.
+ */
+export function readSystemdListeningFd(): number {
+  const pid = process.env['LISTEN_PID']
+  const count = process.env['LISTEN_FDS']
+  if (pid !== String(process.pid) || count !== '1') {
+    throw new Error('Resident runtime requires exactly one systemd listening socket for this process')
+  }
+  const fd = 3
+  let stat: ReturnType<typeof fstatSync>
+  try {
+    stat = fstatSync(fd)
+  } catch (error) {
+    throw new Error('Systemd listening descriptor is not open', { cause: error })
+  }
+  if (!stat.isSocket()) throw new Error('Systemd listening descriptor is not a socket')
+  delete process.env['LISTEN_PID']
+  delete process.env['LISTEN_FDS']
+  delete process.env['LISTEN_FDNAMES']
+  return fd
 }
 
 /**
@@ -556,8 +733,111 @@ function validatePositiveInt(val: number | undefined, name: string): void {
   }
 }
 
-/** Rejection issued only before a submission reserves any durable or Agent work. */
-export class IpcNotAdmittedError extends Error {}
+/** Rejection issued before a receipt is created, when capacity or roster initialization is busy. */
+export class IpcNotAdmittedError extends Error {
+  /**
+   * @param message - Safe retryable reason; the code prefix stays in the text so bundled entries classify it reliably.
+   */
+  constructor(message: string) {
+    super(message.startsWith('ERR_NOT_ADMITTED:') ? message : `ERR_NOT_ADMITTED: ${message}`)
+    this.name = 'IpcNotAdmittedError'
+  }
+}
+
+/**
+ * Whether a submission error is a retryable pre-receipt not-admitted rejection.
+ * Process entries bundle the class separately, so the name and code prefix are the classification.
+ * @param error - A client or pump failure.
+ * @returns Whether ingress should defer and retry without changing durable delivery identity.
+ */
+export function isNotAdmitted(error: unknown): error is Error {
+  if (error instanceof IpcNotAdmittedError) return true
+  return error instanceof Error
+    && error.name === 'IpcNotAdmittedError'
+    && error.message.startsWith('ERR_NOT_ADMITTED:')
+}
+
+/**
+ * The private route rejected the operation before opening a session.
+ * Ingress records the delivery as failed and continues the dispatch pass.
+ */
+export class IpcAdmissionRejectedError extends Error {
+  /**
+   * @param message - Safe rejection reason. The code prefix stays in the text.
+   */
+  constructor(message: string) {
+    super(message.startsWith('ERR_ADMISSION_REJECTED:') ? message : `ERR_ADMISSION_REJECTED: ${message}`)
+    this.name = 'IpcAdmissionRejectedError'
+  }
+}
+
+/**
+ * Whether a dispatch failure is a private-route rejection rather than a transport crash.
+ * Bundled copies are classified by name and prefix.
+ * @param error - A client or pump failure.
+ * @returns Whether ingress should store a failed delivery and keep serving other work.
+ */
+export function isAdmissionRejected(error: unknown): boolean {
+  if (error instanceof IpcAdmissionRejectedError) return true
+  return error instanceof Error
+    && error.name === 'IpcAdmissionRejectedError'
+    && error.message.startsWith('ERR_ADMISSION_REJECTED:')
+}
+
+/**
+ * Trusted socket refused the init handshake because its single writer is still active or draining.
+ * A later request with this code is not this error: that path stays fail-closed.
+ */
+export class IpcSecondWriterRefusedError extends Error {
+  /**
+   * @param message - Server explanation; the code stays in the text so logs remain classifiable.
+   */
+  constructor(message = 'A client is already connected or draining on this tenant runtime socket') {
+    super(`ERR_SECOND_WRITER_REFUSED: ${message}`)
+    this.name = 'IpcSecondWriterRefusedError'
+  }
+}
+
+/**
+ * Whether this failure is the pre-handshake single-writer refusal.
+ * Process entries bundle the class separately, so the name and code prefix are the classification.
+ * @param error - A client or pump failure.
+ * @returns Whether the caller may retry the init handshake.
+ */
+export function isSecondWriterRefused(error: unknown): error is Error {
+  if (error instanceof IpcSecondWriterRefusedError) return true
+  return error instanceof Error
+    && error.name === 'IpcSecondWriterRefusedError'
+    && error.message.startsWith('ERR_SECOND_WRITER_REFUSED:')
+}
+
+/**
+ * A dispatch pass may retry when every failure is a pre-handshake writer refusal.
+ * @param error - One failure or an aggregate from one ingress pass.
+ * @returns Whether the existing dispatch interval can retry without changing durable identity.
+ */
+export function isRecoverableWriterBusy(error: unknown): boolean {
+  if (isSecondWriterRefused(error)) return true
+  return error instanceof AggregateError && error.errors.length > 0 && error.errors.every(item => isRecoverableWriterBusy(item))
+}
+
+/**
+ * A delivery dispatch pass may defer without exiting when every failure is a
+ * pre-handshake writer refusal or a typed pre-receipt not-admitted rejection.
+ * @param error - One failure or an aggregate from one ingress pass.
+ * @returns Whether the existing dispatch interval can defer and retry safely.
+ */
+export function isRecoverableDispatchBusy(error: unknown): boolean {
+  if (isSecondWriterRefused(error) || isNotAdmitted(error)) return true
+  return error instanceof AggregateError && error.errors.length > 0 && error.errors.every(item => isRecoverableDispatchBusy(item))
+}
+
+function ipcRequestError(code: string, message: string, requestType: string | undefined): Error {
+  if (code === 'ERR_NOT_ADMITTED' && requestType === 'submit_delivery') return new IpcNotAdmittedError(message)
+  if (code === 'ERR_ADMISSION_REJECTED') return new IpcAdmissionRejectedError(message)
+  if (code === 'ERR_SECOND_WRITER_REFUSED' && requestType === 'init') return new IpcSecondWriterRefusedError(message)
+  return new Error(`[${code}] ${message}`)
+}
 
 // --- Tenant Runtime Handler Contract ---
 
@@ -567,6 +847,14 @@ export class IpcNotAdmittedError extends Error {}
 export interface TenantRuntimeIpcHandler {
   /** Handle an incoming prompt delivery. */
   handleSubmitDelivery(request: SubmitDeliveryRequest): Promise<SubmitDeliveryResponse>
+  /** Run an owner refresh or revocation without opening a session. */
+  handleRouteCommand(request: RouteCommandRequest): Promise<RouteCommandResponse>
+  /** Revalidate the grant and audience before a result is sent. */
+  handleAuthorizeResult(request: AuthorizeResultRequest): Promise<AuthorizeResultResponse>
+  /** Record a fresh authoritative group membership observation from ingress. */
+  handleSyncGroupAudience?(request: SyncGroupAudienceRequest): Promise<SyncGroupAudienceResponse>
+  /** Record a confirmed or lost platform send. */
+  handleSettleResult(request: SettleResultRequest): Promise<SettleResultResponse>
   /** Reconcile delivery status. */
   handleGetDelivery(request: GetDeliveryRequest): Promise<GetDeliveryResponse>
   /** Cancel an in-flight delivery. */
@@ -579,6 +867,8 @@ export interface TenantRuntimeIpcHandler {
   handleListInteractions?(request: ListInteractionsRequest): Promise<ListInteractionsResponse>
   /** Consume an explicit verified callback for one still-live request. */
   handleAnswerInteraction?(request: AnswerInteractionRequest): Promise<AnswerInteractionResponse>
+  /** Handle a Stage 3 widened text publication operation when explicitly configured. */
+  handlePublicationAction?(request: PublicationActionRequest): Promise<PublicationActionResponse>
 
 }
 
@@ -916,6 +1206,22 @@ export class TenantIpcSession {
           case 'submit_delivery':
             reply = await withTimeout(this.handler.handleSubmitDelivery(msg), this.operationTimeoutMs, timeoutErr)
             break
+          case 'route_command':
+            reply = await withTimeout(this.handler.handleRouteCommand(msg), this.operationTimeoutMs, timeoutErr)
+            break
+          case 'authorize_result':
+            reply = await withTimeout(this.handler.handleAuthorizeResult(msg), this.operationTimeoutMs, timeoutErr)
+            break
+          case 'sync_group_audience':
+            if (!this.handler.handleSyncGroupAudience) {
+              reply = { id: msg.id, type: 'sync_group_audience_ack', chatId: msg.chatId, accepted: false }
+              break
+            }
+            reply = await withTimeout(this.handler.handleSyncGroupAudience(msg), this.operationTimeoutMs, timeoutErr)
+            break
+          case 'settle_result':
+            reply = await withTimeout(this.handler.handleSettleResult(msg), this.operationTimeoutMs, timeoutErr)
+            break
           case 'get_delivery':
             reply = await withTimeout(this.handler.handleGetDelivery(msg), this.operationTimeoutMs, timeoutErr)
             break
@@ -929,6 +1235,10 @@ export class TenantIpcSession {
           case 'answer_interaction':
             if (!this.handler.handleAnswerInteraction) throw new Error('Human interactions are not configured')
             reply = await withTimeout(this.handler.handleAnswerInteraction(msg), this.operationTimeoutMs, timeoutErr)
+            break
+          case 'publication_action':
+            if (!this.handler.handlePublicationAction) throw new Error('Stage 3 widened text publication is not configured')
+            reply = await withTimeout(this.handler.handlePublicationAction(msg), this.operationTimeoutMs, timeoutErr)
             break
           case 'get_approval_context': {
             const rawReply = await withTimeout(this.handler.handleGetApprovalContext(msg), this.operationTimeoutMs, timeoutErr)
@@ -945,7 +1255,10 @@ export class TenantIpcSession {
         const errFrame: ErrorResponse = {
           id: msg.id,
           type: 'error',
-          code: err instanceof IpcNotAdmittedError ? 'ERR_NOT_ADMITTED' : 'ERR_OPERATION_FAILED',
+          code: isNotAdmitted(err) ? 'ERR_NOT_ADMITTED'
+            : isAdmissionRejected(err) || (err instanceof Error && err.name === 'TaskAdmissionError')
+              ? 'ERR_ADMISSION_REJECTED'
+              : 'ERR_OPERATION_FAILED',
           message: sanitizedMsg,
         }
         await this.writeFrame(errFrame)
@@ -1002,8 +1315,9 @@ export class TenantIpcSession {
 // --- Tenant IPC Server (Local/Test Adapter) ---
 
 /**
- * Unix socket IPC server for local socket listeners or test execution.
- * Retains writer ownership until drainage completes to avoid race conditions.
+ * Unix socket IPC server for a bound path or an adopted systemd listening descriptor.
+ * The default close path settles runtime work. `releaseOnDisconnect` releases only the
+ * current writer so a later ingress can attach to the same process.
  */
 export class TenantIpcServer {
   private server: Server | null = null
@@ -1012,9 +1326,12 @@ export class TenantIpcServer {
   private isDraining = false
   private isClosing = false
   private sessionFailure: Error | null = null
+  private disconnectSettled: Promise<void> | undefined
   private readonly sockets = new Set<Socket>()
 
-  private readonly socketPath: string
+  private readonly socketPath: string | undefined
+  private readonly listeningFd: number | undefined
+  private readonly releaseOnDisconnect: boolean
   private readonly config: TenantIpcServerConfig
   private readonly handler: TenantRuntimeIpcHandler
 
@@ -1036,14 +1353,24 @@ export class TenantIpcServer {
         throw new TypeError('handler must be provided')
       }
       this.socketPath = socketPathOrConfig
+      this.listeningFd = undefined
+      this.releaseOnDisconnect = false
       this.config = {
         socketPath: socketPathOrConfig,
         expectedTenantId,
       }
       this.handler = handler
     } else {
-      if (!socketPathOrConfig.socketPath || socketPathOrConfig.socketPath.trim() === '') {
-        throw new TypeError('socketPath must be a non-empty string')
+      const path = socketPathOrConfig.socketPath
+      const hasPath = typeof path === 'string' && path.trim() !== ''
+      const fd = socketPathOrConfig.listeningFd
+      const hasFd = fd !== undefined
+      if (hasPath === hasFd) throw new TypeError('Tenant IPC server requires exactly one of socketPath or listeningFd')
+      if (fd !== undefined && (!Number.isInteger(fd) || fd < 3)) {
+        throw new TypeError('listeningFd must be an integer file descriptor >= 3')
+      }
+      if (hasFd && socketPathOrConfig.releaseOnDisconnect !== true) {
+        throw new TypeError('A systemd listening socket requires releaseOnDisconnect')
       }
       if (!socketPathOrConfig.expectedTenantId || socketPathOrConfig.expectedTenantId.trim() === '') {
         throw new TypeError('expectedTenantId must be a non-empty string')
@@ -1051,7 +1378,9 @@ export class TenantIpcServer {
       if (!handler) {
         throw new TypeError('handler must be provided')
       }
-      this.socketPath = socketPathOrConfig.socketPath
+      this.socketPath = hasPath ? path : undefined
+      this.listeningFd = hasFd ? fd : undefined
+      this.releaseOnDisconnect = socketPathOrConfig.releaseOnDisconnect === true
       this.config = socketPathOrConfig
       this.handler = handler
     }
@@ -1089,9 +1418,10 @@ export class TenantIpcServer {
 
         this.activeSocket = socket
 
+        // Resident close releases the writer only. Shutdown sets isClosing first and settles work once.
         const onSessionClose = async () => {
           this.isDraining = true
-          await this.handler.handleClientDisconnected?.()
+          if (!this.releaseOnDisconnect || this.isClosing) await this.settleOwnedWork()
         }
 
         const session = new TenantIpcSession(
@@ -1111,22 +1441,59 @@ export class TenantIpcServer {
         })
       })
 
-      server.once('error', reject)
-      server.listen(this.socketPath, () => {
-        this.server = server
+      let settled = false
+      const fail = (error: Error) => {
+        if (settled) return
+        settled = true
+        reject(error)
+      }
+      const succeed = () => {
+        if (settled) return
+        settled = true
         resolve()
-      })
+      }
+      server.once('error', fail)
+      const onListening = (): void => {
+        this.server = server
+        if (!this.releaseOnDisconnect || this.socketPath === undefined) {
+          succeed()
+          return
+        }
+        const socketPath = this.socketPath
+        void fs.chmod(socketPath, 0o660).then(async () => {
+          const stat = await fs.stat(socketPath)
+          if ((stat.mode & 0o777) !== 0o660) throw new Error('Resident socket mode is not 0660')
+          succeed()
+        }).catch((error: unknown) => {
+          server.close()
+          fail(error instanceof Error ? error : new Error('Resident socket protection failed'))
+        })
+      }
+      if (this.listeningFd !== undefined) server.listen({ fd: this.listeningFd }, onListening)
+      else if (this.socketPath !== undefined) server.listen(this.socketPath, onListening)
+      else fail(new TypeError('Tenant IPC server has no listening endpoint'))
     })
   }
 
   /**
-   * Stop the IPC server, notify disconnect handler, and close any connected client socket.
-   * Awaits in-flight drainage and socket exit.
+   * Settle owned runtime work once. A resident peer close does not call this.
+   * @returns The shared shutdown; a second caller observes the same completion.
+   */
+  private settleOwnedWork(): Promise<void> {
+    this.disconnectSettled ??= this.handler.handleClientDisconnected?.() ?? Promise.resolve()
+    return this.disconnectSettled
+  }
+
+  /**
+   * Stop the IPC server and close any connected client socket.
+   * Resident mode still settles owned work; a peer close does not.
+   * @returns Completion after drainage and socket exit.
    */
   async close(): Promise<void> {
     this.isClosing = true
+    const settle = this.releaseOnDisconnect ? this.settleOwnedWork() : Promise.resolve()
     try {
-      await this.activeSession?.close()
+      await Promise.all([this.activeSession?.close() ?? Promise.resolve(), settle])
       if (this.sessionFailure) throw this.sessionFailure
     } finally {
       for (const socket of this.sockets) socket.destroy()
@@ -1307,6 +1674,16 @@ export class TenantIpcClient {
     return new Promise<InitResponse>((resolve, reject) => {
       let connectTimer: NodeJS.Timeout | null = null
       let handshakeTimer: NodeJS.Timeout | null = null
+      let handshakeSettled = false
+      let earlyRefusal: IpcSecondWriterRefusedError | undefined
+
+      const failHandshake = (error: Error) => {
+        if (handshakeSettled) return
+        handshakeSettled = true
+        if (connectTimer) clearTimeout(connectTimer)
+        if (handshakeTimer) clearTimeout(handshakeTimer)
+        reject(error)
+      }
 
       const socket = createConnection(this.socketPath)
 
@@ -1378,8 +1755,9 @@ export class TenantIpcClient {
                 clearTimeout(pending.timer)
 
                 if (msg.type === 'error') {
-                  pending.reject(msg.code === 'ERR_NOT_ADMITTED' && pending.requestType === 'submit_delivery'
-                    ? new IpcNotAdmittedError(msg.message) : new Error(`[${msg.code}] ${msg.message}`))
+                  const classified = ipcRequestError(msg.code, msg.message, pending.requestType)
+                  if (classified instanceof IpcSecondWriterRefusedError) earlyRefusal = classified
+                  pending.reject(classified)
                 } else if (msg.type !== pending.expectedType) {
                   pending.reject(
                     new Error(
@@ -1390,12 +1768,20 @@ export class TenantIpcClient {
                   pending.resolve(msg)
                 }
               } else if (msg.type === 'error') {
-                // Uncorrelated error: reject all pending requests
-                for (const p of this.pendingRequests.values()) {
-                  clearTimeout(p.timer)
-                  p.reject(new Error(`[${msg.code}] ${msg.message}`))
+                const entries = [...this.pendingRequests.values()]
+                const beforeHandshake = entries.every(entry => entry.requestType === 'init')
+                if (msg.code === 'ERR_SECOND_WRITER_REFUSED' && beforeHandshake) {
+                  earlyRefusal = new IpcSecondWriterRefusedError(msg.message)
+                }
+                const error = msg.code === 'ERR_SECOND_WRITER_REFUSED' && beforeHandshake && earlyRefusal
+                  ? earlyRefusal
+                  : new Error(`[${msg.code}] ${msg.message}`)
+                for (const entry of entries) {
+                  clearTimeout(entry.timer)
+                  entry.reject(error)
                 }
                 this.pendingRequests.clear()
+                if (entries.length === 0 && earlyRefusal) failHandshake(earlyRefusal)
               }
             }
           } catch (err: unknown) {
@@ -1406,11 +1792,13 @@ export class TenantIpcClient {
         socket.on('close', () => {
           if (this.connectionEpoch !== epoch) return
           this.socket = null
-          for (const pending of this.pendingRequests.values()) {
-            clearTimeout(pending.timer)
-            pending.reject(new Error('IPC socket connection closed'))
-          }
+          const pending = [...this.pendingRequests.values()]
           this.pendingRequests.clear()
+          for (const entry of pending) {
+            clearTimeout(entry.timer)
+            entry.reject(entry.requestType === 'init' && earlyRefusal ? earlyRefusal : new Error('IPC socket connection closed'))
+          }
+          if (pending.length === 0 && earlyRefusal) failHandshake(earlyRefusal)
         })
 
         // Execute init handshake
@@ -1424,9 +1812,8 @@ export class TenantIpcClient {
         }
 
         handshakeTimer = setTimeout(() => {
-          cleanupTimers()
           void this.close()
-          reject(new Error(`Handshake with tenant timed out after ${this.handshakeTimeoutMs}ms`))
+          failHandshake(earlyRefusal ?? new Error(`Handshake with tenant timed out after ${this.handshakeTimeoutMs}ms`))
         }, this.handshakeTimeoutMs)
 
         this.sendRequest<InitResponse>(initReq, 'init_ack', this.handshakeTimeoutMs)
@@ -1435,13 +1822,15 @@ export class TenantIpcClient {
               || (this.config.workspaceId !== undefined && ack.workspaceId !== this.config.workspaceId)) {
               throw new Error('Tenant handshake identity mismatch: protocol, tenant or workspace differs')
             }
+            if (handshakeSettled) return
+            handshakeSettled = true
             cleanupTimers()
             resolve(ack)
           })
           .catch((err: unknown) => {
-            cleanupTimers()
             void this.close()
-            reject(err instanceof Error ? err : new Error(String(err)))
+            const error = earlyRefusal ?? (err instanceof Error ? err : new Error(String(err)))
+            failHandshake(error)
           })
       })
     })
@@ -1508,6 +1897,9 @@ export class TenantIpcClient {
       readonly prompt: string
       readonly sessionId: string | null
       readonly clientTimeZone?: string | undefined
+      readonly quotedMessageId?: string | undefined
+      readonly quotedDeliveryKey?: string | undefined
+      readonly groupAudience?: GroupMembershipObservation | undefined
     },
     timeoutMs?: number,
   ): Promise<SubmitDeliveryResponse> {
@@ -1520,8 +1912,73 @@ export class TenantIpcClient {
       prompt: params.prompt,
       sessionId: params.sessionId,
       clientTimeZone: params.clientTimeZone,
+      ...(params.quotedMessageId !== undefined ? { quotedMessageId: params.quotedMessageId } : {}),
+      ...(params.quotedDeliveryKey !== undefined ? { quotedDeliveryKey: params.quotedDeliveryKey } : {}),
+      ...(params.groupAudience !== undefined ? { groupAudience: params.groupAudience } : {}),
     }
     return this.sendRequest<SubmitDeliveryResponse>(req, 'submit_delivery_ack', timeoutMs)
+  }
+
+  /**
+   * Ask the runtime to refresh or revoke without opening a session.
+   * @param params - Delivery identity and the explicit command.
+   * @returns The version or rejection. A rejection is also an admission error.
+   */
+  routeCommand(params: {
+    readonly deliveryKey: string
+    readonly requestId: string
+    readonly operatorId: string
+    readonly command: 'refresh' | 'revoke'
+  }): Promise<RouteCommandResponse> {
+    const req: RouteCommandRequest = { id: randomUUID(), type: 'route_command', ...params }
+    return this.sendRequest<RouteCommandResponse>(req, 'route_command_ack')
+  }
+
+  /**
+   * Revalidate the grant and audience before a result is sent.
+   * @param params - Delivery whose result is ready. A null session is a route-command result.
+   * @returns Allow, deny, or uncertain. Deny and uncertain must not be sent.
+   */
+  authorizeResult(params: {
+    readonly deliveryKey: string
+    readonly sessionId: string | null
+    readonly purpose?: 'intake' | undefined
+    readonly groupAudience?: GroupMembershipObservation | undefined
+  }): Promise<AuthorizeResultResponse> {
+    const req: AuthorizeResultRequest = {
+      id: randomUUID(), type: 'authorize_result',
+      deliveryKey: params.deliveryKey, sessionId: params.sessionId,
+      ...(params.purpose !== undefined ? { purpose: params.purpose } : {}),
+      ...(params.groupAudience !== undefined ? { groupAudience: params.groupAudience } : {}),
+    }
+    return this.sendRequest<AuthorizeResultResponse>(req, 'authorize_result_ack')
+  }
+
+  /**
+   * Push a fresh authoritative group membership observation to the tenant runtime.
+   * @param params - Registered group chat and fresh platform membership observation.
+   * @returns Acknowledgement whether the runtime accepted the observation.
+   */
+  syncGroupAudience(params: {
+    readonly chatId: string
+    readonly observation: GroupMembershipObservation
+  }): Promise<SyncGroupAudienceResponse> {
+    const req: SyncGroupAudienceRequest = { id: randomUUID(), type: 'sync_group_audience', ...params }
+    return this.sendRequest<SyncGroupAudienceResponse>(req, 'sync_group_audience_ack')
+  }
+
+  /**
+   * Record a confirmed platform message id or a lost acknowledgement.
+   * @param params - Delivery and the platform outcome.
+   * @returns The durable send state.
+   */
+  settleResult(params: {
+    readonly deliveryKey: string
+    readonly outcome: 'confirmed' | 'lost'
+    readonly messageId: string | null
+  }): Promise<SettleResultResponse> {
+    const req: SettleResultRequest = { id: randomUUID(), type: 'settle_result', ...params }
+    return this.sendRequest<SettleResultResponse>(req, 'settle_result_ack')
   }
 
   /**
@@ -1590,6 +2047,20 @@ export class TenantIpcClient {
    */
   answerInteraction(params: Omit<AnswerInteractionRequest, 'id' | 'type'>): Promise<AnswerInteractionResponse> {
     return this.sendRequest({ ...params, id: randomUUID(), type: 'answer_interaction' }, 'answer_interaction_ack')
+  }
+
+  /**
+   * Execute one Stage 3 widened text publication action against the tenant runtime.
+   *
+   * @param action - Validated Stage 3 publication action payload.
+   * @returns Discriminated publication action result.
+   */
+  async publicationAction(action: PublicationAction): Promise<PublicationActionResult> {
+    const ack = await this.sendRequest<PublicationActionResponse>(
+      { id: randomUUID(), type: 'publication_action', action },
+      'publication_action_ack',
+    )
+    return ack.result
   }
 
   /**

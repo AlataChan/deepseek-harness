@@ -8,6 +8,7 @@ import { UserQuestionError } from '@deepseek-ai/dsh-user-questions'
 import { defineDomain, domainTable, type Domain, type KvTable } from '@deepseek-ai/dsh-storage-domain'
 import { z } from 'zod'
 import type { TenantReceiptRecord } from './storage.ts'
+import { parseIngressDeliveryKey } from './delivery-identity.ts'
 import type { ApprovalActionActor } from './approval-actions.ts'
 
 /** Bounded content validation is completed against deployment limits by the tenant broker. */
@@ -110,9 +111,7 @@ export class TenantQuestionBroker {
     if (this.closed || request.signal?.aborted) throw new UserQuestionError('Question cancelled', 'ASK_ABORTED')
     if (Array.from(this.table.entries()).length + this.creating >= this.config.maxRecords
       || this.pending.size + this.creating >= this.config.maxPending) throw new UserQuestionError('Question capacity reached', 'CAPACITY')
-    const [provider, appId, tenantId, chatId, senderId] = z.tuple([
-      z.enum(['feishu', 'dingtalk']), z.string(), z.string(), z.string(), z.string(), z.string(),
-    ]).parse(JSON.parse(owner.deliveryKey))
+    const { provider, appId, tenantId, chatId, senderId } = parseIngressDeliveryKey(owner.deliveryKey)
     const record: QuestionRecord = { id: brandString<QuestionActionId>(randomUUID()), epoch: this.epoch, deliveryKey: owner.deliveryKey,
       operatorId: owner.operatorId, sessionId: owner.sessionId, requestId: owner.requestId,
       actor: { provider, appId, tenantId, chatId, senderId }, questions,

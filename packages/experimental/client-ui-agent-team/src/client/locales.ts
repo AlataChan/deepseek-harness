@@ -147,6 +147,18 @@ export const zh = {
   'status.pending': '待处理',
   'status.in_progress': '进行中',
   'status.completed': '已完成',
+  'participant.title': '我的小组任务',
+  'participant.readonly': '只读视图',
+  'participant.empty': '当前没有你可以查看的小组任务。',
+  'participant.revoked': '查看权限已收回。',
+  'participant.denied': '这个任务不在你当前可以查看的范围里。',
+  'participant.result': '已交付结果：',
+  'participant.refresh': '刷新',
+  'participant.pairing': '在已绑定的私聊里发送这句，才能查看小组任务。',
+  'participant.snapshot': '资料版本',
+  'participant.queue.queued': '排队中',
+  'participant.queue.running': '执行中',
+  'participant.queue.done': '已结束',
 } satisfies Record<string, string>
 
 /** Agent Teams locale key union. */
@@ -296,6 +308,18 @@ export const en = {
   'status.pending': 'Pending',
   'status.in_progress': 'In progress',
   'status.completed': 'Completed',
+  'participant.title': 'My team tasks',
+  'participant.readonly': 'Read-only view',
+  'participant.empty': 'No team task is visible to you.',
+  'participant.revoked': 'This view was revoked.',
+  'participant.denied': 'That task is outside your current access.',
+  'participant.result': 'Delivered result: ',
+  'participant.refresh': 'Refresh',
+  'participant.pairing': 'Send this from your bound private chat to view team tasks.',
+  'participant.snapshot': 'Source snapshot',
+  'participant.queue.queued': 'Queued',
+  'participant.queue.running': 'Running',
+  'participant.queue.done': 'Finished',
 } satisfies Record<TeamKey, string>
 
 /** Starter prompt templates offered from the Team panel (fill composer only). */

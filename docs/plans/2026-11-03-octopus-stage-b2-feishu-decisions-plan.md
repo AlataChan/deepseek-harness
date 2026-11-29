@@ -31,11 +31,11 @@ This plan completes the IM channel in the [roadmap](2026-11-03-octopus-implement
 
 ## Implementation file mapping
 
-The feature adapter keeps target validation, receipt creation, submission, and reconciliation together in `packages/experimental/session-decisions/src/feishu/channel.ts`; it adds no alternate Session provider or delivery runtime. Card rendering lives beside it in `cards.ts`. Host-backed callback and delivery tests live in `apps/web/tests/persistent-questions-feishu.snapshot.ts`; generic connection tests live in `packages/experimental/im-feishu/tests/card-channel.spec.ts` and `desktop.spec.ts`. The implementation uses these owners instead of the draft's proposed per-function adapter and test files. The acceptance requirements below remain applicable.
+The feature adapter keeps target validation, receipt creation, submission, and reconciliation together in `packages/experimental/session-decisions/src/feishu/channel.ts`; it adds no alternate Session provider or delivery runtime. Card rendering lives beside it in `cards.ts`. Host-backed callback and delivery tests live in `apps/web/tests/persistent-questions-feishu.expected.e2e.ts`; generic connection tests live in `packages/experimental/im-feishu/tests/card-channel.spec.ts` and `desktop.spec.ts`. The implementation uses these owners instead of the draft's proposed per-function adapter and test files. The acceptance requirements below remain applicable.
 
 ## Task B2.2: Add durable-question card publication to the existing connection
 
-**Create:** `packages/experimental/session-decisions/src/feishu/index.ts`, `cards.ts`, `channel.ts`, with Host-backed card and channel tests in `apps/web/tests/persistent-questions-feishu.snapshot.ts`. Add generic `packages/experimental/im-feishu/src/card-channel.ts` and `tests/card-channel.spec.ts`, with no decision-feature imports.
+**Create:** `packages/experimental/session-decisions/src/feishu/index.ts`, `cards.ts`, `channel.ts`, with Host-backed card and channel tests in `apps/web/tests/persistent-questions-feishu.expected.e2e.ts`. Add generic `packages/experimental/im-feishu/src/card-channel.ts` and `tests/card-channel.spec.ts`, with no decision-feature imports.
 
 **Modify:** `packages/experimental/im-feishu/src/desktop.ts`, its package exports, and `packages/experimental/desktop-im/src/index.ts` only to expose/register generic card capabilities over the existing owner. Extend session-decisions package exports with `./feishu` and its feature-owned publication methods. Dependencies point from the feature to generic IM capabilities, never in reverse; no core package depends on this feature.
 
@@ -46,13 +46,13 @@ The feature adapter keeps target validation, receipt creation, submission, and r
 5. Preserve existing approval/live-question card routes. Route a callback only by an explicit kind and validated binding; do not send a persistent-question answer into the old live broker.
 6. Test reconfiguration, wrong chat/operator, replaced credentials, revoked binding, oversized card, duplicate publication pass, and lost acknowledgment. No callback secret is retained in visible card data or test artifacts.
 
-**Run:** `pnpm exec vitest run packages/experimental/im-feishu/tests/card-channel.spec.ts packages/experimental/im-feishu/tests/desktop.spec.ts packages/experimental/im-feishu/tests/interaction-cards.spec.ts`; then `pnpm exec vitest run --config vitest.web.config.ts apps/web/tests/persistent-questions-feishu.snapshot.ts`.
+**Run:** `pnpm exec vitest run packages/experimental/im-feishu/tests/card-channel.spec.ts packages/experimental/im-feishu/tests/desktop.spec.ts packages/experimental/im-feishu/tests/interaction-cards.spec.ts`; then `pnpm exec vitest run --config vitest.web.config.ts apps/web/tests/persistent-questions-feishu.expected.e2e.ts`.
 
 **Expected:** Single connection ownership, typed cards, preserved ordinary routes, and explicit publication uncertainty. Fake SDK tests do not establish real platform delivery.
 
 ## Task B2.3: Reuse receipts with an explicit asking-session provider
 
-**Extend:** `packages/experimental/session-decisions/src/feishu/channel.ts` and `apps/web/tests/persistent-questions-feishu.snapshot.ts`. Use generic IM provider/runtime interfaces through their public exports; retain the existing Session controller as the execution owner.
+**Extend:** `packages/experimental/session-decisions/src/feishu/channel.ts` and `apps/web/tests/persistent-questions-feishu.expected.e2e.ts`. Use generic IM provider/runtime interfaces through their public exports; retain the existing Session controller as the execution owner.
 
 **Modify narrowly:** `packages/experimental/im-feishu/src/{desktop,runtime-service,storage,card-channel}.ts` and exported types only for generic capability gaps established by B2.1. No desktop question type enters those owners. Prefer reuse through current interfaces; do not copy receipt storage, create a second pump/reconciler, or weaken ordinary chat's session match.
 
@@ -65,7 +65,7 @@ The feature adapter keeps target validation, receipt creation, submission, and r
 7. Preserve message-source authority from the source matrix. Background publication/reconciliation cannot mint a fresh human answer. Duplicate transport events return the same recorded result; conflicting answer content rejects.
 8. Test a cold asking session, wrong workspace, archived session, receipt/session conflict, active target, changing operator binding, read ceiling exhaustion, and uncertain prompt admission. Keep current fail-closed behavior when the reader cannot establish evidence.
 
-**Run:** `pnpm exec vitest run packages/experimental/im-feishu/tests/runtime-service.spec.ts packages/experimental/im-feishu/tests/session-provider.spec.ts`; then `pnpm exec vitest run --config vitest.web.config.ts apps/web/tests/persistent-questions-feishu.snapshot.ts`.
+**Run:** `pnpm exec vitest run packages/experimental/im-feishu/tests/runtime-service.spec.ts packages/experimental/im-feishu/tests/session-provider.spec.ts`; then `pnpm exec vitest run --config vitest.web.config.ts apps/web/tests/persistent-questions-feishu.expected.e2e.ts`.
 
 **Expected:** Receipt semantics are reused; only verified bound cards can reach their asking session. Ordinary IM routing and receipt conflict checks remain unchanged.
 
@@ -73,7 +73,7 @@ The feature adapter keeps target validation, receipt creation, submission, and r
 
 **Modify:** generic `packages/experimental/im-feishu/src/{desktop,feishu-transport,card-channel}.ts`, `packages/experimental/desktop-im/src/{index,types}.ts`, and feature-owned `packages/experimental/session-decisions/src/feishu/channel.ts`. Update client locales only where copy changes.
 
-**Create or extend tests:** `apps/web/tests/persistent-questions-feishu.snapshot.ts`, existing `desktop.spec.ts`, and `packages/experimental/desktop-im/tests/{controller,loader-composition}.spec.ts`.
+**Create or extend tests:** `apps/web/tests/persistent-questions-feishu.expected.e2e.ts`, existing `desktop.spec.ts`, and `packages/experimental/desktop-im/tests/{controller,loader-composition}.spec.ts`.
 
 1. Install a card acceptor on the already owned transport and route authenticated SDK identity into the decision adapter. Validate app, tenant, chat, operator, original publication, decision revision, expiry and current configuration generation before accepting.
 2. Keep free-text handling on the existing ingress path. Keep the configured workspace check: a question in workspace A cannot publish or accept a card through a connection authorized for workspace B. Ordinary IM text remains in its existing configured conversation; the desktop can still answer A. Within one authorized workspace, a verified button targets only its stored asking Session, never the separate free-text IM Session.
@@ -82,11 +82,11 @@ The feature adapter keeps target validation, receipt creation, submission, and r
 5. Validate revision/expiry/context before admission and submit as a queued next-turn human answer. The service never resumes Goal; the model retains current full-human Goal authority in the new turn. Preserve core's distinction between paused and active-but-disarmed Goals. If context changes after acceptance, supersede the question but always deliver the human input as ordinary text; do not retract it through pre-step filtering. An already stale card is rejected before admission.
 6. Disable or close connection intake before shutdown; await callbacks and receipt-backed work through existing teardown. Retain pending question records for desktop recovery. Never drop uncertainty merely because shutdown was orderly.
 
-**Run:** `pnpm exec vitest run packages/experimental/im-feishu/tests/desktop.spec.ts packages/experimental/desktop-im/tests/controller.spec.ts packages/experimental/desktop-im/tests/loader-composition.spec.ts`; then `pnpm exec vitest run --config vitest.web.config.ts apps/web/tests/persistent-questions-feishu.snapshot.ts`.
+**Run:** `pnpm exec vitest run packages/experimental/im-feishu/tests/desktop.spec.ts packages/experimental/desktop-im/tests/controller.spec.ts packages/experimental/desktop-im/tests/loader-composition.spec.ts`; then `pnpm exec vitest run --config vitest.web.config.ts apps/web/tests/persistent-questions-feishu.expected.e2e.ts`.
 
 ## Task B2.5: Host-backed replay and failure qualification
 
-**Create:** `apps/web/tests/persistent-questions-feishu.snapshot.ts`, `snapshots/web/persistent-questions-feishu/`, and feature-local failure fixtures. Extend B1's actual Host-backed runner rather than replacing Session controller with a hand-mounted fake.
+**Create:** `apps/web/tests/persistent-questions-feishu.expected.e2e.ts`, `apps/web/tests/expected/persistent-questions-feishu/`, and feature-local failure fixtures. Extend B1's actual Host-backed runner rather than replacing Session controller with a hand-mounted fake.
 
 1. Drive the SDK boundary synthetically while preserving real Host sessions, persistence, decision records, and receipt reconciliation. Record question-to-card-to-human-answer behavior and separate IM free-text routing.
 2. Cover duplicate click, stale card, desktop-versus-card answer, cancellation/expiry, restart after callback admission, lost publication response, lost delivery acknowledgment, wrong actor, reconfiguration, and target-session mismatch.
@@ -94,7 +94,7 @@ The feature adapter keeps target validation, receipt creation, submission, and r
 4. Assert the decision service does not call Goal resume; test that the answer-turn model may resume an active-but-disarmed Goal while truly paused Goal resume still rejects. Assert the existing tool permission path remains enforced, queued answers start after the requesting turn, and late supersession never removes accepted human input. Include a busy-Team request refusal without publishing a persistent card.
 5. Inspect artifact output independently of assistant prose. Platform calls are fake in this lane; mark it synthetic in `.plans/octopus-implementation/stage-b2/synthetic-results.md`.
 
-**Run after needed build:** `pnpm exec vitest run --config vitest.web.config.ts apps/web/tests/persistent-questions-feishu.snapshot.ts`, plus only affected package specs. **Expected:** Deterministic Host/receipt behavior; no real platform readiness claim.
+**Run after needed build:** `pnpm exec vitest run --config vitest.web.config.ts apps/web/tests/persistent-questions-feishu.expected.e2e.ts`, plus only affected package specs. **Expected:** Deterministic Host/receipt behavior; no real platform readiness claim.
 
 ## Task B2.6: Qualify the authorized Feishu app
 

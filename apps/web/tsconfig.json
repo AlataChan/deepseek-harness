@@ -43,8 +43,8 @@
     "tests/code-card-layout.e2e.ts",
     "tests/code-language.snapshot.ts",
     "tests/scaffold.ts",
-    "tests/persistent-questions.snapshot.ts",
-    "tests/persistent-questions-feishu.snapshot.ts",
+    "tests/persistent-questions.expected.e2e.ts",
+    "tests/persistent-questions-feishu.expected.e2e.ts",
     "tests/persistent-questions.fixture.ts",
     "tests/persistent-questions-inline.e2e.ts",
     "tests/scaffold-durable-roots.e2e.ts",
@@ -211,7 +211,7 @@
     "tests/ask-knowledge-picker.e2e.ts",
     "tests/commerce-export-card.e2e.ts",
     "tests/browser-operation.fixture.ts",
-    "tests/browser-operation.snapshot.ts",
+    "tests/browser-operation.expected.e2e.ts",
     "tests/browser-operation.e2e.ts"
   ],
   "references": [

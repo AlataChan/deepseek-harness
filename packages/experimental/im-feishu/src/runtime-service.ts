@@ -8,21 +8,28 @@ import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { brandString } from '@deepseek-ai/dsh-brand'
 import type { SessionRequestId } from '@deepseek-ai/dsh-api-session-controller/types'
-import { z } from 'zod'
 import { parseOperatorId, type OperatorId, type TargetTenantId } from './types.ts'
 import { createImPromptSource } from './source.ts'
-import { reconcileDelivery, type TenantReceiptRecord, type TenantReceiptStorage, type SessionLogSnapshot } from './storage.ts'
-import { IpcNotAdmittedError } from './ipc.ts'
+import { encodeIngressDeliveryKey, parseIngressDeliveryKey, type IngressDeliveryIdentity } from './delivery-identity.ts'
+import { reconcileDelivery, type DeliveryReconciliationResult, type TenantReceiptRecord, type TenantReceiptStorage, type SessionLogSnapshot } from './storage.ts'
+import { IpcAdmissionRejectedError, IpcNotAdmittedError } from './ipc.ts'
+import { personKey, TaskAdmissionError, type VerifiedPerson } from './person-identity.ts'
+import { ProjectPublishError } from './project-publication.ts'
+import type { TaskAuthority, TaskCommand, TaskRecord } from './task-authority.ts'
+import type { TeamExecution, TeamTaskRecord } from './team-execution.ts'
+import type { ClarificationStore } from './clarification-store.ts'
+import { decideRoute, taskTitle, type RouteDecision } from './conversation-route.ts'
+import { recallAcceptedFact, recallQuery, selectRecallSessions, type RecallHit } from './private-recall.ts'
 import type {
   TenantRuntimeIpcHandler, SubmitDeliveryRequest, SubmitDeliveryResponse,
   GetDeliveryRequest, GetDeliveryResponse, CancelDeliveryRequest,
   CancelDeliveryResponse, GetApprovalContextRequest, GetApprovalContextResponse,
+  RouteCommandRequest, RouteCommandResponse, AuthorizeResultRequest, AuthorizeResultResponse,
+  SyncGroupAudienceRequest, SyncGroupAudienceResponse,
+  SettleResultRequest, SettleResultResponse,
 } from './ipc.ts'
-
-const identitySchema = z.tuple([
-  z.enum(['feishu', 'dingtalk']), z.string().min(1), z.string().min(1),
-  z.string().min(1), z.string().min(1), z.string().min(1),
-])
+import type { PublicationActionRequest, PublicationActionResponse } from './publication-protocol.ts'
+import type { RuntimePublicationService } from './publication-runtime.ts'
 
 /** Tenant-owned session mapping; incoming Session IDs never select an arbitrary session. */
 export interface AgentSessionProvider {
@@ -31,9 +38,21 @@ export interface AgentSessionProvider {
    * @param conversationKey - Canonical provider/application/organization/chat/sender tuple.
    * @param operatorId - Operator authorized by this runtime's deployment configuration.
    * @param signal - Admission lifetime; stop before publishing when aborted.
+   * @param reservedSessionId - Execution session reserved before this call. An existing mapping must already use it.
+   * @param executionCwd - Private draft used as this session's cwd. Omit it for an ordinary route.
+   * @param modelOverride - Optional provider/model route overriding the default assistant selection.
    * @returns Owned Agent for this conversation only.
    */
-  getOrCreateAgent(conversationKey: string, operatorId: OperatorId, signal: AbortSignal): Promise<Agent>
+  getOrCreateAgent(
+    conversationKey: string, operatorId: OperatorId, signal: AbortSignal,
+    reservedSessionId?: SessionId, executionCwd?: string,
+    modelOverride?: { readonly provider: string; readonly model: string },
+  ): Promise<Agent>
+  /**
+   * Confirm the configured assistant profile before a bound session is created.
+   * @returns Resolution when the profile is registered. Rejects before any session when it is not.
+   */
+  ensureAssistant?(): Promise<void>
   /**
    * Resolve only sessions owned by this runtime.
    * @param sessionId - Receipt-bound session identity.
@@ -42,6 +61,13 @@ export interface AgentSessionProvider {
   readSessionLog(sessionId: SessionId): Promise<SessionLogSnapshot | undefined>
   /** @returns Completion after flushing all owned sessions; errors propagate. */
   flushSessions(): Promise<void>
+  /**
+   * Flush one owned live session.
+   * A missing or detached session rejects; that rejection is not a durable close.
+   * @param sessionId - Session still owned by this provider.
+   * @returns Completion after the durability listeners settle.
+   */
+  flushSession(sessionId: SessionId): Promise<void>
 }
 
 /** Deployment-resolved runtime limits and operator authorization. */
@@ -50,6 +76,58 @@ export interface TenantRuntimeConfig {
   readonly operatorIds: readonly OperatorId[]
   readonly shutdownTimeoutMs: number
   readonly maxActiveDeliveries: number
+  readonly intakeAcknowledgements?: boolean | undefined
+}
+
+/** Private routing collaborators. Absent on a legacy runtime that has no assistant route. */
+export interface PrivateRouteServices {
+  readonly clarifications: ClarificationStore
+  readonly conversationDirectory: string
+  readonly clarificationTtlMs: number
+  readonly recall: (sessionIds: readonly string[], query: string) => Promise<RecallHit | undefined>
+}
+
+type PreparedAdmission =
+  | { readonly kind: 'task'; readonly command: TaskCommand; readonly route: 'new' | 'continue'; readonly nextRequestId?: string }
+  | {
+    readonly kind: 'talk'
+    readonly route: 'conversation' | 'status' | 'recall' | 'clarify'
+    readonly text: string
+    readonly publicText?: string
+    readonly audience?: 'group' | 'participant-dm'
+  }
+  | { readonly kind: 'queued'; readonly sessionId: string; readonly requestId: string }
+  | { readonly kind: 'team'; readonly task: TeamTaskRecord; readonly prompt: string; readonly continued: boolean }
+
+/** Seat creation for a reserved Lead. The standing-team service owns the child sessions. */
+export interface TeamSessionHooks {
+  /**
+   * Spawn the seats that this task has not recorded yet.
+   * @param leadSessionId - Lead session reserved before this call.
+   * @param seats - Missing seat routes.
+   * @param onSeatSpawned - Optional per-seat callback persisting progress immediately after each seat spawns.
+   * @returns The seat name and the session id the harness assigned.
+   */
+  spawnSeats(
+    leadSessionId: string,
+    seats: readonly { name: string; provider: string; model: string }[],
+    onSeatSpawned?: (seat: { readonly name: string; readonly sessionId: string }) => Promise<void>,
+  ): Promise<readonly { name: string; sessionId: string }[]>
+  /**
+   * Wait for all spawned seat sessions of this Lead to become idle and flushed before committing completion.
+   * Rejects if any seat fails to settle before the configured shutdown deadline.
+   * @param leadSessionId - Lead session that finished its turn.
+   * @returns Resolution once every owned seat is idle and flushed.
+   */
+  waitForSeatsSettled?(leadSessionId: string): Promise<void>
+  /**
+   * Wait within the bounded pre-admission budget for the reserved Lead and its seats to become idle.
+   * Throws {@link IpcNotAdmittedError} when any seat or the Lead is still initializing past the budget.
+   * @param leadSessionId - Reserved Lead session being admitted.
+   * @param signal - Runtime lifetime abort signal.
+   * @returns Resolution once the Lead and its seats are idle and ready for prompt admission.
+   */
+  waitForRosterReady?(leadSessionId: string, signal?: AbortSignal): Promise<void>
 }
 
 /** Race-safe tenant admission using public Agent and Session methods. */
@@ -66,32 +144,59 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
    * @param config - Validated deployment identity, operator allowlist and shutdown deadline.
    * @param receiptStorage - Exclusively owned durable receipt domain.
    * @param agentProvider - Tenant-owned persisted conversation mapping and Agent lifecycle.
+   * @param tasks - Opt-in private route. When absent, configured legacy routes keep the conversation admission path.
+   * @param routes - Clarification and recall helpers for the private route.
+   * @param teams - Opt-in standing roster. Absent keeps Stage 1 private admission.
+   * @param teamHooks - Seat provisioner. Required when `teams` is set.
    */
   constructor(
     readonly config: TenantRuntimeConfig,
     private readonly receiptStorage: TenantReceiptStorage,
     private readonly agentProvider: AgentSessionProvider,
+    private readonly tasks?: TaskAuthority,
+    private readonly routes?: PrivateRouteServices,
+    private readonly teams?: TeamExecution,
+    private readonly teamHooks?: TeamSessionHooks,
+    private readonly publication?: RuntimePublicationService,
   ) {
     if (config.operatorIds.length === 0) throw new Error('Runtime requires an operator allowlist')
     if (!Number.isInteger(config.maxActiveDeliveries) || config.maxActiveDeliveries <= 0) throw new Error('Invalid active delivery limit')
     if (!Number.isInteger(config.shutdownTimeoutMs) || config.shutdownTimeoutMs <= 0 || config.shutdownTimeoutMs > 2_147_483_647) {
       throw new Error('Invalid runtime shutdown timeout')
     }
+    if ((this.teams === undefined) !== (this.teamHooks === undefined)) throw new Error('Team roster requires a seat provisioner')
   }
 
   /**
-   * Admit a fresh delivery once. Existing uncertain receipts return unknown without replay.
+   * Admit a fresh delivery once. An existing receipt is never followed up again.
    * @param request - Validated IPC submission.
    * @returns Admission status correlated with the caller's frame ID.
    */
   async handleSubmitDelivery(request: SubmitDeliveryRequest): Promise<SubmitDeliveryResponse> {
+    try {
+      return await this.submitDelivery(request)
+    } catch (error) {
+      if (error instanceof TaskAdmissionError) {
+        const reservedTeam = this.teams?.byDelivery(request.deliveryKey)
+        if (reservedTeam && this.teams && !this.receiptStorage.getReceipt(request.deliveryKey)
+          && this.teams.requestIdFor(reservedTeam, request.deliveryKey) === request.requestId
+          && (reservedTeam.queue === 'running' || reservedTeam.queue === 'queued')) {
+          await this.teams.settle(reservedTeam.leadSessionId, error.code === 'revoked' ? 'cancelled' : 'failed')
+        }
+        throw new IpcAdmissionRejectedError(error.message)
+      }
+      throw error
+    }
+  }
+
+  private async submitDelivery(request: SubmitDeliveryRequest): Promise<SubmitDeliveryResponse> {
     this.lifetime.signal.throwIfAborted()
     if (this.backgroundFailure) throw new Error('Runtime settlement failed', { cause: this.backgroundFailure })
     const operatorId = parseOperatorId(request.operatorId)
     if (!this.config.operatorIds.includes(operatorId)) throw new Error('Unauthorized runtime operator')
-    const identity = identitySchema.parse(JSON.parse(request.deliveryKey))
-    if (JSON.stringify(identity) !== request.deliveryKey) throw new Error('Noncanonical delivery key')
-    const conversationKey = JSON.stringify(identity.slice(0, 5))
+    const identity = parseIngressDeliveryKey(request.deliveryKey)
+    if (encodeIngressDeliveryKey(identity) !== request.deliveryKey) throw new Error('Noncanonical delivery key')
+    const conversationKey = JSON.stringify([identity.provider, identity.appId, identity.tenantId, identity.chatId, identity.senderId])
     const previous = this.admissions.get(conversationKey)
     if (previous) await previous.catch(() => undefined)
     this.lifetime.signal.throwIfAborted()
@@ -115,15 +220,34 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
       }
       return this.acknowledge(request.id, existing)
     }
+    const prepared = this.tasks || this.teams ? await this.prepareAdmission(request) : undefined
+    // A queued team row is not a model turn. Record it while the one running turn still holds the slot.
+    if (prepared?.kind === 'queued') {
+      return {
+        id: request.id, type: 'submit_delivery_ack', deliveryKey: request.deliveryKey,
+        sessionId: prepared.sessionId, requestId: prepared.requestId, status: 'admitted',
+      }
+    }
     if (this.activeAgents.size + this.reservedDeliveries.size >= this.config.maxActiveDeliveries) {
       throw new IpcNotAdmittedError('Runtime active delivery limit reached')
     }
     this.reservedDeliveries.add(request.deliveryKey)
     try {
-      const agent = await this.agentProvider.getOrCreateAgent(conversationKey, operatorId, this.lifetime.signal)
+      const agent = prepared?.kind === 'team'
+        ? await this.admitTeam(operatorId, prepared)
+        : prepared?.kind === 'task'
+          ? await this.admitBound(operatorId, prepared.command)
+          : prepared?.kind === 'talk'
+            ? await this.openConversation(operatorId, request, prepared.route, prepared.publicText, prepared.audience)
+            : await this.agentProvider.getOrCreateAgent(conversationKey, operatorId, this.lifetime.signal)
       this.lifetime.signal.throwIfAborted()
       if (request.sessionId !== null && request.sessionId !== agent.session.id) throw new Error('Session is not bound to this conversation')
-      if (agent.status !== 'idle' || Array.from(this.activeAgents.values()).includes(agent)) throw new Error('Conversation has an unfinished delivery')
+      if (Array.from(this.activeAgents.values()).includes(agent)) throw new Error('Conversation has an unfinished delivery')
+      if (agent.status !== 'idle') throw new IpcNotAdmittedError('Conversation agent is not yet idle')
+      const logged = await this.agentProvider.readSessionLog(agent.session.id)
+      const already = promptIsLogged(logged, request.requestId)
+      const task = this.tasks?.taskForSession(agent.session.id)
+      const text = already ? request.prompt : await this.loggedPrompt(request, prepared, task)
       const receipt = await this.receiptStorage.recordAdmitting({
         deliveryKey: request.deliveryKey, sessionId: agent.session.id,
         requestId: request.requestId, operatorId,
@@ -132,10 +256,12 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
       // The receipt is durable before the public inbox call; a failure after this point is uncertain.
       this.activeAgents.set(request.deliveryKey, agent)
       try {
-        agent.followup(createUserMessage({
-          content: [{ type: 'text', text: request.prompt }],
-          source: createImPromptSource(brandString<SessionRequestId>(receipt.requestId), request.clientTimeZone),
-        }))
+        if (!already) {
+          agent.followup(createUserMessage({
+            content: [{ type: 'text', text }],
+            source: createImPromptSource(brandString<SessionRequestId>(receipt.requestId), request.clientTimeZone),
+          }))
+        }
       } catch (error) {
         this.activeAgents.delete(request.deliveryKey)
         throw error
@@ -157,18 +283,597 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
     }
   }
 
+  /**
+   * Reserve the task before creating its execution session, then resume that same session.
+   * @param operatorId - Authorized operator.
+   * @param command - Explicit new or continue operation.
+   * @returns The agent bound to the reserved execution session.
+   */
+  private async admitBound(operatorId: OperatorId, command: TaskCommand): Promise<Agent> {
+    if (!this.tasks) throw new Error('Private route is not configured')
+    await this.agentProvider.ensureAssistant?.()
+    const tasks = this.tasks
+    let agent: Agent | undefined
+    const task = await tasks.provision(command, async (reserved) => {
+      agent = await this.openBoundAgent(operatorId, reserved)
+    })
+    return agent ?? await this.openBoundAgent(operatorId, task)
+  }
+
+  private openBoundAgent(operatorId: OperatorId, task: TaskRecord): Promise<Agent> {
+    return this.agentProvider.getOrCreateAgent(
+      `task:${task.taskId}`, operatorId, this.lifetime.signal, SessionId(task.sessionId), task.draftPath,
+    )
+  }
+
+  /**
+   * Provision a reserved Lead and its missing seats, then resume that Lead.
+   * A queued reservation does not reach this method.
+   * @param operatorId - Authorized operator.
+   * @param prepared - Running team reservation.
+   * @returns The Lead agent for this task.
+   */
+  private async admitTeam(operatorId: OperatorId, prepared: Extract<PreparedAdmission, { kind: 'team' }>): Promise<Agent> {
+    if (!this.teams || !this.teamHooks) throw new Error('Team route is not configured')
+    await this.agentProvider.ensureAssistant?.()
+    const hooks = this.teamHooks
+    const task = await this.teams.provision(prepared.task.deliveryKey, {
+      createLead: async (sessionId, cwd) => {
+        await this.agentProvider.getOrCreateAgent(
+          `team:${prepared.task.taskId}:lead`, operatorId, this.lifetime.signal, SessionId(sessionId), cwd, prepared.task.leadRoute,
+        )
+      },
+      spawnSeats: (leadSessionId, seats, onSeatSpawned) => hooks.spawnSeats(leadSessionId, seats, onSeatSpawned),
+    })
+    const lead = await this.agentProvider.getOrCreateAgent(
+      `team:${task.taskId}:lead`, operatorId, this.lifetime.signal, SessionId(task.leadSessionId), task.draftPath, task.leadRoute,
+    )
+    await hooks.waitForRosterReady?.(task.leadSessionId, this.lifetime.signal)
+    const access = await this.teams.recheck(task)
+    if (!access.ok) throw new TaskAdmissionError('revoked', access.reason)
+    return lead
+  }
+
+  /**
+   * Classify a private message and, for an answer, persist that answer before the caller opens a session.
+   * @param request - Delivery on the bound private route.
+   * @returns A task command or the host text for a conversation that must not reserve a checklist.
+   */
+  private async prepareAdmission(request: SubmitDeliveryRequest): Promise<PreparedAdmission> {
+    const prior = this.routes?.clarifications.acceptedByDelivery(request.deliveryKey)
+    if (prior && this.routes) {
+      if (this.tasks?.findTask(prior.taskId)) {
+        await this.linkAcceptedAnswer(request, prior.taskId, request.prompt)
+        return {
+          kind: 'task', route: 'continue', nextRequestId: prior.nextRequestId,
+          command: this.commandFrom(request, 'continue', request.prompt, prior.taskId),
+        }
+      }
+      const priorTeam = this.teams?.task(prior.taskId)
+      if (priorTeam) {
+        const identity = parseIngressDeliveryKey(request.deliveryKey)
+        const person = this.personFrom(identity)
+        await this.teams?.resumeWaiting(priorTeam.taskId)
+        return this.reserveTeam(request, person, identity.chatId, priorTeam.audience, {
+          kind: 'task', operation: 'continue', prompt: request.prompt, route: 'continue',
+          taskId: priorTeam.taskId, execution: 'team',
+        })
+      }
+    }
+    if (this.teams && this.tasks) {
+      const room = /^im-op:room\s+(\S+)$/.exec(request.prompt.trim())
+      const identity = parseIngressDeliveryKey(request.deliveryKey)
+      if (room?.[1]) return this.confirmRoom(request, identity, room[1])
+      if (identity.chatType === 'group') return this.prepareGroup(request, identity)
+    }
+    if (!this.tasks) throw new Error('Private route is not configured')
+    const decision = this.plan(request)
+    if (decision.kind === 'task' && this.teamTask(decision)) {
+      const verified = this.requirePrivateIdentity(request.deliveryKey)
+      return this.reserveTeam(request, verified.person, verified.identity.chatId, 'private', decision)
+    }
+    if (decision.kind === 'reject') throw new TaskAdmissionError('grant-mismatch', decision.reason)
+    if (decision.kind === 'refresh') throw new TaskAdmissionError('insufficient-identity', 'Refresh does not open a session')
+    if (decision.kind === 'answer') {
+      const teams = this.teams
+      const targetTeam = teams?.task(decision.taskId)
+      if (teams && targetTeam && this.routes) {
+        const verified = this.requirePrivateIdentity(request.deliveryKey)
+        const access = await teams.recheck(targetTeam)
+        if (!access.ok) throw new TaskAdmissionError('revoked', access.reason)
+        const accepted = await this.routes.clarifications.accept({
+          questionId: decision.questionId, deliveryKey: request.deliveryKey, personKey: personKey(verified.person),
+          chatId: verified.identity.chatId, senderId: verified.identity.senderId, taskId: decision.taskId,
+          answerText: request.prompt, nextRequestId: request.requestId, now: new Date().toISOString(),
+        })
+        await teams.resumeWaiting(accepted.taskId)
+        return this.reserveTeam(request, verified.person, verified.identity.chatId, 'private', {
+          kind: 'task', operation: 'continue', prompt: decision.prompt, route: 'continue',
+          taskId: accepted.taskId, execution: 'team',
+        })
+      }
+      const committed = await this.commitAcceptedAnswer(request, decision)
+      return {
+        kind: 'task', route: 'continue', nextRequestId: committed.nextRequestId,
+        command: this.commandFrom(request, 'continue', decision.prompt, committed.taskId),
+      }
+    }
+    if (decision.kind === 'task') {
+      return {
+        kind: 'task', route: decision.route,
+        command: this.commandFrom(request, decision.operation, decision.prompt, decision.taskId),
+      }
+    }
+    if (decision.kind === 'clarify') {
+      const asked = await this.ask(request, decision)
+      return { kind: 'talk', route: 'clarify', text: asked.logged, publicText: asked.publicText }
+    }
+    if (decision.kind === 'withhold') {
+      return {
+        kind: 'talk', route: 'conversation', publicText: decision.notice,
+        text: `route:withhold\n${decision.notice}\n${request.prompt}`,
+      }
+    }
+    const body = await this.conversationBody(request, decision)
+    return {
+      kind: 'talk', route: decision.route, text: body.logged,
+      ...(body.publicText !== undefined ? { publicText: body.publicText } : {}),
+    }
+  }
+
+  private teamTask(decision: Extract<RouteDecision, { kind: 'task' }>): boolean {
+    if (!this.teams) return false
+    if (decision.execution === 'team') return true
+    return decision.taskId !== undefined && this.teams.task(decision.taskId) !== undefined
+  }
+
+  private async reserveTeam(
+    request: SubmitDeliveryRequest, person: VerifiedPerson, chatId: string,
+    audience: 'group' | 'private', decision: Extract<RouteDecision, { kind: 'task' }>,
+  ): Promise<PreparedAdmission> {
+    if (!this.teams) throw new Error('Team route is not configured')
+    const reserved = await this.teams.reserve({
+      deliveryKey: request.deliveryKey, requestId: request.requestId, prompt: decision.prompt, person,
+      audience, audienceChatId: chatId,
+      ...(decision.taskId !== undefined ? { taskId: decision.taskId } : {}),
+      ...(request.groupAudience !== undefined ? { groupAudience: request.groupAudience } : {}),
+    })
+    const task = reserved.task
+    const leadBusy = [...this.activeAgents.values()].some(agent => agent.session.id === task.leadSessionId)
+    if (leadBusy) throw new IpcNotAdmittedError('Team task has an active turn')
+    if (task.queue !== 'running' || (task.deliveryKey !== request.deliveryKey && task.provisionStep === 'reserved')) {
+      return { kind: 'queued', sessionId: task.leadSessionId, requestId: request.requestId }
+    }
+    return { kind: 'team', task, prompt: decision.prompt, continued: decision.route === 'continue' }
+  }
+
+  private async confirmRoom(request: SubmitDeliveryRequest, identity: IngressDeliveryIdentity, code: string): Promise<PreparedAdmission> {
+    if (!this.teams) throw new Error('Team route is not configured')
+    if (identity.chatType !== 'p2p') throw new TaskAdmissionError('insufficient-identity', 'Pairing is a private message')
+    await this.teams.confirmPairing(this.personFrom(identity), identity.chatId, code)
+    return {
+      kind: 'talk', route: 'conversation', audience: 'participant-dm', publicText: '已绑定这个桌面。',
+      text: `route:conversation\n已绑定这个桌面。\n${request.prompt}`,
+    }
+  }
+
+  private async prepareGroup(request: SubmitDeliveryRequest, identity: IngressDeliveryIdentity): Promise<PreparedAdmission> {
+    if (!this.teams || !this.tasks || !this.routes) throw new TaskAdmissionError('insufficient-identity', 'Team route is not configured')
+    if (!this.teams.isGroupChat(identity.chatId)) throw new TaskAdmissionError('grant-mismatch', 'Group is not the registered project')
+    const person = this.personFrom(identity)
+    const existingTeam = this.teams.byDelivery(request.deliveryKey)
+    if (existingTeam && existingTeam.audience === 'group' && existingTeam.audienceChatId === identity.chatId
+      && existingTeam.personKey === personKey(person)
+      && (existingTeam.queue === 'running' || existingTeam.queue === 'queued')) {
+      const isPrimary = existingTeam.deliveryKey === request.deliveryKey
+      return this.reserveTeam(request, person, identity.chatId, 'group', {
+        kind: 'task',
+        operation: isPrimary ? 'new' : 'continue',
+        prompt: isPrimary ? existingTeam.prompt : request.prompt,
+        route: isPrimary ? 'new' : 'continue',
+        ...(isPrimary ? {} : { taskId: existingTeam.taskId }),
+        execution: 'team',
+      })
+    }
+    const grant = this.tasks.roleInProject(person)
+    const visible = this.teams.visible(person, 'group', identity.chatId)
+    const pending = this.routes.clarifications.pending(personKey(person), identity.chatId, new Date().toISOString())
+    const quotedTask = request.quotedDeliveryKey ? this.teams.byDelivery(request.quotedDeliveryKey) : undefined
+    const quotedTaskId = quotedTask && quotedTask.audience === 'group' && quotedTask.audienceChatId === identity.chatId
+      && quotedTask.personKey === personKey(person)
+      ? quotedTask.taskId
+      : undefined
+    const quotedQuestion = this.routes.clarifications.quotedQuestion({
+      personKey: personKey(person), chatId: identity.chatId, now: new Date().toISOString(),
+      ...(request.quotedMessageId !== undefined ? { messageId: request.quotedMessageId } : {}),
+      ...(request.quotedDeliveryKey !== undefined ? { deliveryKey: request.quotedDeliveryKey } : {}),
+    })
+    const decision = decideRoute({
+      text: request.prompt, visible, grant, channel: 'group',
+      ...(request.quotedMessageId !== undefined ? { quotedMessageId: request.quotedMessageId } : {}),
+      ...(request.quotedDeliveryKey !== undefined ? { quotedDeliveryKey: request.quotedDeliveryKey } : {}),
+      ...(quotedTaskId !== undefined ? { quotedTaskId } : {}),
+      ...(quotedQuestion !== undefined ? { quotedQuestion } : {}),
+      pending: pending.map(question => ({
+        id: question.id, questionMessageId: question.questionMessageId, questionDeliveryKey: question.questionDeliveryKey,
+        choices: question.choices, purpose: question.purpose, taskId: question.taskId,
+      })),
+    })
+    if (decision.kind === 'reject') throw new TaskAdmissionError(grant === 'absent' ? 'revoked' : 'grant-mismatch', decision.reason)
+    if (decision.kind === 'withhold') {
+      const access = await this.teams.assessGroup(request.groupAudience)
+      if (!access.ok) throw new TaskAdmissionError('audience-unresolved', access.reason)
+      const notice = this.teams.hasDmBinding(person)
+        ? decision.notice
+        : '群里不能处理私人或敏感信息，且当前没有可用的已绑定私聊。请直接提供可以放进群里的共享材料，或先由管理员绑定私聊。'
+      return {
+        kind: 'talk', route: 'conversation', audience: 'group', publicText: notice,
+        text: `route:withhold\n${notice}\n${request.prompt}`,
+      }
+    }
+    if (decision.kind === 'task') return this.reserveTeam(request, person, identity.chatId, 'group', decision)
+    if (decision.kind === 'answer') {
+      const target = this.teams.task(decision.taskId)
+      if (!target || target.personKey !== personKey(person) || target.audience !== 'group' || target.audienceChatId !== identity.chatId) {
+        throw new TaskAdmissionError('grant-mismatch', 'Only the requester can answer this question')
+      }
+      const access = await this.teams.recheck(target, request.groupAudience)
+      if (!access.ok) throw new TaskAdmissionError('audience-unresolved', access.reason)
+      const accepted = await this.routes.clarifications.accept({
+        questionId: decision.questionId, deliveryKey: request.deliveryKey, personKey: personKey(person),
+        chatId: identity.chatId, senderId: identity.senderId, taskId: decision.taskId,
+        answerText: request.prompt, nextRequestId: request.requestId, now: new Date().toISOString(),
+      })
+      await this.teams.resumeWaiting(accepted.taskId)
+      return this.reserveTeam(request, person, identity.chatId, 'group', {
+        kind: 'task', operation: 'continue', prompt: decision.prompt, route: 'continue', taskId: accepted.taskId, execution: 'team',
+      })
+    }
+    if (decision.kind === 'clarify') {
+      const access = await this.teams.assessGroup(request.groupAudience)
+      if (!access.ok) throw new TaskAdmissionError('audience-unresolved', access.reason)
+      const record = await this.routes.clarifications.ask({
+        questionDeliveryKey: request.deliveryKey, personKey: personKey(person), chatId: identity.chatId,
+        senderId: identity.senderId, provider: identity.provider, appId: identity.appId, tenantId: identity.tenantId,
+        choices: decision.choices.map(choice => ({ ...choice })),
+        expiresAt: new Date(Date.now() + this.routes.clarificationTtlMs).toISOString(),
+      })
+      const publicText = record.questionText ?? record.choices.map(choice => choice.title).join('\n')
+      return {
+        kind: 'talk', route: 'clarify', audience: 'group', publicText,
+        text: `route:clarify\nassistant:${this.tasks.route.assistantId}\n${publicText}\n${request.prompt}`,
+      }
+    }
+    if (decision.kind === 'refresh') throw new TaskAdmissionError('insufficient-identity', 'Refresh does not open a session')
+    const access = await this.teams.assessGroup(request.groupAudience)
+    if (!access.ok) throw new TaskAdmissionError('audience-unresolved', access.reason)
+    return this.groupTalk(request, person, identity, decision)
+  }
+
+  private groupTalk(
+    request: SubmitDeliveryRequest, person: VerifiedPerson, identity: IngressDeliveryIdentity,
+    decision: Extract<RouteDecision, { kind: 'conversation' }>,
+  ): PreparedAdmission {
+    if (!this.tasks) throw new Error('Private route is not configured')
+    if (decision.route === 'recall') {
+      const notice = this.teams?.hasDmBinding(person) === false
+        ? '群里不能处理私人或敏感信息，且当前没有可用的已绑定私聊。请直接提供可以放进群里的共享材料，或先由管理员绑定私聊。'
+        : '群里不能引用私人对话。请在已绑定的私聊里继续，或提供一份可以放进群里的材料。'
+      return {
+        kind: 'talk', route: 'conversation', audience: 'group', publicText: notice,
+        text: `route:withhold\n${notice}\n${request.prompt}`,
+      }
+    }
+    const lines = [`route:${decision.route}`, `assistant:${this.tasks.route.assistantId}`]
+    if (decision.notice !== undefined) lines.push(decision.notice)
+    let publicText: string | undefined
+    if (decision.route === 'status') {
+      const visible = this.teams?.visible(person, 'group', identity.chatId) ?? []
+      publicText = visible.length === 0 ? '没有进行中的任务。' : visible.map(task => `${task.title}（${publicTaskState(task.state)}）`).join('\n')
+      if (visible.length === 0) lines.push('status:none')
+      for (const task of visible) lines.push(`status:task-${task.taskId} ${task.state} ${task.title}`)
+    }
+    lines.push(request.prompt)
+    return {
+      kind: 'talk', route: decision.route, audience: 'group', text: lines.join('\n'),
+      ...(publicText !== undefined ? { publicText } : {}),
+    }
+  }
+
+  /**
+   * Persist an accepted answer and link its task before the execution session is opened.
+   * A retry of the same delivery reuses the stored request id.
+   * @param request - Answer delivery.
+   * @param decision - Question and task the host already validated.
+   * @returns The stable resume request id and task.
+   */
+  async commitAcceptedAnswer(request: SubmitDeliveryRequest, decision: Extract<RouteDecision, { kind: 'answer' }>): Promise<{
+    readonly nextRequestId: string
+    readonly taskId: string
+  }> {
+    const accepted = await this.acceptDurableAnswer(request, decision)
+    await this.linkAcceptedAnswer(request, accepted.taskId, decision.prompt)
+    return { nextRequestId: accepted.nextRequestId, taskId: accepted.taskId }
+  }
+
+  /**
+   * Store the accepted answer and the request id that a retry must reuse.
+   * The task is not linked here. A crash after this write is recovered from the stored row.
+   * @param request - Answer delivery.
+   * @param decision - Question and task the host already validated.
+   * @returns The stable resume request id and task.
+   */
+  async acceptDurableAnswer(request: SubmitDeliveryRequest, decision: Extract<RouteDecision, { kind: 'answer' }>): Promise<{
+    readonly nextRequestId: string
+    readonly taskId: string
+  }> {
+    if (!this.tasks || !this.routes) throw new TaskAdmissionError('insufficient-identity', 'Clarification storage is not configured')
+    const verified = this.requirePrivateIdentity(request.deliveryKey)
+    const task = this.tasks.listForRoute(verified.person).find(item => item.taskId === decision.taskId)
+    if (!task || !this.tasks.accessAllowed(task) || this.tasks.grantRole(verified.person) === 'absent') {
+      throw new TaskAdmissionError('revoked', 'Project grant is not current')
+    }
+    const accepted = await this.routes.clarifications.accept({
+      questionId: decision.questionId, deliveryKey: request.deliveryKey, personKey: personKey(verified.person),
+      chatId: verified.identity.chatId, senderId: verified.identity.senderId, taskId: decision.taskId,
+      answerText: request.prompt, nextRequestId: request.requestId, now: new Date().toISOString(),
+    })
+    return { nextRequestId: accepted.nextRequestId, taskId: accepted.taskId }
+  }
+
+  /**
+   * Link the answer delivery to its checklist after the answer row is durable.
+   * A second call for the same delivery does not create another task.
+   * @param request - Answer delivery.
+   * @param taskId - Checklist the answer resumes.
+   * @param prompt - Answer text.
+   * @returns Resolution after the link is durable.
+   */
+  async linkAcceptedAnswer(request: SubmitDeliveryRequest, taskId: string, prompt: string): Promise<void> {
+    if (!this.tasks) throw new TaskAdmissionError('insufficient-identity', 'Clarification storage is not configured')
+    await this.tasks.execute(this.commandFrom(request, 'continue', prompt, taskId))
+    await this.tasks.resumeWaiting(taskId)
+  }
+
+  private plan(request: SubmitDeliveryRequest): RouteDecision {
+    if (!this.tasks) throw new Error('Private route is not configured')
+    const verified = this.requirePrivateIdentity(request.deliveryKey)
+    const visible = [
+      ...this.tasks.listForRoute(verified.person).map(task => ({
+        taskId: task.taskId, title: taskTitle(task.prompt), state: task.state,
+      })),
+      ...(this.teams?.visible(verified.person, 'private', verified.identity.chatId) ?? []),
+    ]
+    const pending = this.routes?.clarifications.pending(
+      personKey(verified.person), verified.identity.chatId, new Date().toISOString(),
+    ) ?? []
+    const quotedTaskId = this.quotedTaskId(request, verified.person)
+    const quotedQuestion = this.routes?.clarifications.quotedQuestion({
+      personKey: personKey(verified.person), chatId: verified.identity.chatId, now: new Date().toISOString(),
+      ...(request.quotedMessageId !== undefined ? { messageId: request.quotedMessageId } : {}),
+      ...(request.quotedDeliveryKey !== undefined ? { deliveryKey: request.quotedDeliveryKey } : {}),
+    })
+    return decideRoute({
+      text: request.prompt, visible, grant: this.tasks.grantRole(verified.person),
+      ...(request.quotedMessageId !== undefined ? { quotedMessageId: request.quotedMessageId } : {}),
+      ...(request.quotedDeliveryKey !== undefined ? { quotedDeliveryKey: request.quotedDeliveryKey } : {}),
+      ...(quotedTaskId !== undefined ? { quotedTaskId } : {}),
+      ...(quotedQuestion !== undefined ? { quotedQuestion } : {}),
+      pending: pending.map(question => ({
+        id: question.id,
+        questionMessageId: question.questionMessageId,
+        questionDeliveryKey: question.questionDeliveryKey,
+        choices: question.choices,
+        purpose: question.purpose,
+        taskId: question.taskId,
+      })),
+    })
+  }
+
+  private quotedTaskId(request: SubmitDeliveryRequest, person: VerifiedPerson): string | undefined {
+    const key = request.quotedDeliveryKey
+    if (!key || !this.tasks) return undefined
+    const task = this.tasks.get(key)
+    const matchedRoute = this.tasks.routeFor(person)
+    if (!task || !matchedRoute || !this.tasks.accessAllowed(task)) return undefined
+    if (task.personKey !== personKey(person) || task.audienceChatId !== matchedRoute.chatId) return undefined
+    return task.taskId
+  }
+
+  private commandFrom(request: SubmitDeliveryRequest, operation: 'new' | 'continue', prompt: string, taskId?: string): TaskCommand {
+    if (!this.tasks) throw new Error('Private route is not configured')
+    const verified = this.requirePrivateIdentity(request.deliveryKey)
+    return {
+      operation, deliveryKey: request.deliveryKey, requestId: request.requestId, prompt, person: verified.person,
+      assistantId: this.tasks.route.assistantId, projectCode: this.tasks.route.projectCode,
+      audienceChatId: verified.identity.chatId, ...(taskId !== undefined ? { taskId } : {}),
+    }
+  }
+
+  private async ask(request: SubmitDeliveryRequest, decision: Extract<RouteDecision, { kind: 'clarify' }>): Promise<{
+    readonly logged: string
+    readonly publicText: string
+  }> {
+    if (!this.tasks || !this.routes) throw new TaskAdmissionError('insufficient-identity', 'Clarification storage is not configured')
+    const verified = this.requirePrivateIdentity(request.deliveryKey)
+    const expiresAt = new Date(Date.now() + this.routes.clarificationTtlMs).toISOString()
+    const record = await this.routes.clarifications.ask({
+      questionDeliveryKey: request.deliveryKey, personKey: personKey(verified.person), chatId: verified.identity.chatId,
+      senderId: verified.identity.senderId, provider: verified.identity.provider, appId: verified.identity.appId,
+      tenantId: verified.identity.tenantId, choices: decision.choices.map(choice => ({ ...choice })), expiresAt,
+    })
+    const publicText = record.questionText ?? record.choices.map(choice => choice.title).join('\n')
+    const logged = `route:clarify\nassistant:${this.tasks.route.assistantId}\n${publicText}\n${request.prompt}`
+    return { logged, publicText }
+  }
+
+  private async conversationBody(
+    request: SubmitDeliveryRequest, decision: Extract<RouteDecision, { kind: 'conversation' }>,
+  ): Promise<{ readonly logged: string; readonly publicText?: string }> {
+    if (!this.tasks) throw new Error('Private route is not configured')
+    const verified = this.requirePrivateIdentity(request.deliveryKey)
+    const lines = [`route:${decision.route}`, `assistant:${this.tasks.route.assistantId}`]
+    if (decision.notice !== undefined) lines.push(decision.notice)
+    let publicText: string | undefined
+    if (decision.route === 'status') {
+      const visible = [
+        ...this.tasks.listForRoute(verified.person).map(task => ({
+          taskId: task.taskId, state: task.state, title: taskTitle(task.prompt),
+        })),
+        ...(this.teams?.visible(verified.person, 'private', verified.identity.chatId) ?? []),
+      ]
+      publicText = visible.length === 0
+        ? '没有进行中的任务。'
+        : visible.map(task => `${task.title}（${publicTaskState(task.state)}）`).join('\n')
+      if (visible.length === 0) lines.push('status:none')
+      for (const task of visible) lines.push(`status:task-${task.taskId} ${task.state} ${task.title}`)
+    }
+    if (decision.route === 'recall') {
+      const found = await this.recall(verified, decision.prompt)
+      const hit = found.hit
+      for (const sessionId of found.audience) lines.push(`recall-audience:${sessionId}`)
+      const source = hit === undefined ? undefined : this.tasks.taskForSession(hit.sessionId)
+      const citation = source !== undefined && source.personKey === personKey(verified.person)
+        ? taskTitle(source.prompt)
+        : '这次对话'
+      const shown = hit === undefined ? undefined : publicExcerpt(hit.excerpt)
+      publicText = shown !== undefined && shown !== ''
+        ? `上次的记录里写着：${shown}。来源是「${citation}」。`
+        : '我没有在可读取的记录里找到答案，请直接告诉我。'
+      if (hit) {
+        lines.push(`recall-source:${hit.sessionId}`)
+        lines.push(`excerpt:${hit.excerpt}`)
+      } else lines.push(`ask:${publicText}`)
+    }
+    lines.push(request.prompt)
+    return { logged: lines.join('\n'), ...(publicText !== undefined ? { publicText } : {}) }
+  }
+
+  private async recall(
+    verified: { identity: IngressDeliveryIdentity; person: VerifiedPerson }, prompt: string,
+  ): Promise<{ readonly hit: RecallHit | undefined; readonly audience: readonly string[] }> {
+    if (!this.tasks || !this.routes) return { hit: undefined, audience: [] }
+    const current = {
+      personKey: personKey(verified.person), assistantId: this.tasks.route.assistantId, audienceChatId: verified.identity.chatId,
+    }
+    const candidates = this.tasks.listForRoute(verified.person).map(task => ({
+      sessionId: task.sessionId, personKey: task.personKey, assistantId: task.assistantId,
+      audienceChatId: task.audienceChatId,
+      revoked: !this.tasks?.accessAllowed(task) || task.recallAccess === 'revoked',
+      group: task.audienceChatId !== verified.identity.chatId,
+    }))
+    for (const sessionId of this.teams?.privateSessions(verified.person) ?? []) {
+      candidates.push({
+        sessionId, personKey: current.personKey, assistantId: current.assistantId,
+        audienceChatId: current.audienceChatId, revoked: this.tasks.grantRole(verified.person) === 'absent', group: false,
+      })
+    }
+    const conversation = this.routes.clarifications.conversationSession(current.personKey, current.audienceChatId, current.assistantId)
+    if (conversation !== undefined) {
+      candidates.push({
+        sessionId: conversation, personKey: current.personKey, assistantId: current.assistantId,
+        audienceChatId: current.audienceChatId, revoked: this.tasks.grantRole(verified.person) === 'absent', group: false,
+      })
+    }
+    const audience = selectRecallSessions(candidates, current)
+    const query = recallQuery(prompt)
+    const facts = this.routes.clarifications.acceptedFacts({
+      personKey: current.personKey, chatId: current.audienceChatId, sessionIds: audience,
+    })
+    return { hit: recallAcceptedFact(facts, query) ?? await this.routes.recall(audience, query), audience }
+  }
+
+  private async openConversation(
+    operatorId: OperatorId, request: SubmitDeliveryRequest, route: 'conversation' | 'status' | 'recall' | 'clarify',
+    publicText?: string, audience?: 'group' | 'participant-dm',
+  ): Promise<Agent> {
+    if (!this.tasks) throw new Error('Private route is not configured')
+    const verified = audience === 'group' || audience === 'participant-dm'
+      ? { identity: parseIngressDeliveryKey(request.deliveryKey), person: this.personFrom(parseIngressDeliveryKey(request.deliveryKey)) }
+      : this.requirePrivateIdentity(request.deliveryKey)
+    if (audience === 'participant-dm' && (!this.teams || !this.teams.isParticipantDm(verified.person, verified.identity.chatId))) {
+      throw new TaskAdmissionError('grant-mismatch', 'Private chat is not bound to this person')
+    }
+    await this.agentProvider.ensureAssistant?.()
+    const key = audience === 'group'
+      ? `group:${verified.identity.chatId}`
+      : `dm:${this.tasks.route.assistantId}:${personKey(verified.person)}`
+    const agent = await this.agentProvider.getOrCreateAgent(
+      key, operatorId, this.lifetime.signal, undefined, this.routes?.conversationDirectory,
+    )
+    await this.routes?.clarifications.noteExchange({
+      deliveryKey: request.deliveryKey, sessionId: agent.session.id, personKey: personKey(verified.person),
+      chatId: verified.identity.chatId, assistantId: this.tasks.route.assistantId, kind: route,
+      ...(publicText !== undefined ? { publicText } : {}),
+    })
+    return agent
+  }
+
+  private async loggedPrompt(
+    request: SubmitDeliveryRequest, prepared: PreparedAdmission | undefined, task: TaskRecord | undefined,
+  ): Promise<string> {
+    if (prepared?.kind === 'talk') return prepared.text
+    if (prepared?.kind === 'team' && this.teams) {
+      const body = await this.teams.modelInput(prepared.task, prepared.prompt)
+      return `route:${prepared.continued ? 'continue' : 'new'}\n${body}`
+    }
+    if (prepared?.kind === 'task' && task && this.tasks) {
+      const body = await this.tasks.modelInput(task, prepared.command.prompt)
+      const lines = [`route:${prepared.route}`, `assistant:${this.tasks.route.assistantId}`]
+      if (prepared.nextRequestId !== undefined) lines.push(`next-request:${prepared.nextRequestId}`)
+      return `${lines.join('\n')}\n${body}`
+    }
+    return request.prompt
+  }
+
+  private personFrom(identity: IngressDeliveryIdentity): VerifiedPerson {
+    const route = this.tasks?.route
+    if (!route) throw new Error('Private route is not configured')
+    const value = identity.senderIds?.[route.person.family]
+    if (value === undefined) throw new TaskAdmissionError('insufficient-identity', 'Identifier family required')
+    if (identity.provider !== 'feishu' || identity.appId !== route.person.appId || identity.tenantId !== route.person.tenantId) {
+      throw new TaskAdmissionError('grant-mismatch', 'Identifier does not match the bound private route')
+    }
+    return { provider: 'feishu', appId: identity.appId, tenantId: identity.tenantId, family: route.person.family, value }
+  }
+
+  private requirePrivateIdentity(deliveryKey: string): { identity: IngressDeliveryIdentity; person: VerifiedPerson } {
+    const identity = parseIngressDeliveryKey(deliveryKey)
+    if (identity.chatType !== 'p2p') throw new TaskAdmissionError('insufficient-identity', 'Private conversation required')
+    const route = this.tasks?.route
+    if (!route || !this.tasks) throw new Error('Private route is not configured')
+    const value = identity.senderIds?.[route.person.family]
+    if (value === undefined) throw new TaskAdmissionError('insufficient-identity', 'Identifier family required')
+    if (identity.provider !== 'feishu' || identity.appId !== route.person.appId
+      || identity.tenantId !== route.person.tenantId) {
+      throw new TaskAdmissionError('grant-mismatch', 'Identifier does not match the bound private route')
+    }
+    const candidate: VerifiedPerson = {
+      provider: 'feishu', appId: identity.appId, tenantId: identity.tenantId, family: route.person.family, value,
+    }
+    const matched = this.tasks.routeFor(candidate)
+    if (!matched || identity.chatId !== matched.chatId) {
+      throw new TaskAdmissionError('grant-mismatch', 'Identifier does not match the bound private route')
+    }
+    return { identity, person: candidate }
+  }
+
   private async finishDelivery(deliveryKey: string, agent: Agent, admitted: Promise<TenantReceiptRecord>): Promise<void> {
     try {
       await admitted
       await agent.whenIdle()
-      await this.agentProvider.flushSessions()
-      const receipt = this.receiptStorage.getReceipt(deliveryKey)
-      const log = await this.agentProvider.readSessionLog(agent.session.id)
-      if (!log) throw new Error('Owned Session log is unavailable after durability barrier')
-      const result = reconcileDelivery(receipt, log)
-      if (result.state === 'completed') await this.receiptStorage.markCompleted(deliveryKey, result.resultText ?? undefined)
-      else if (result.state === 'failed') await this.receiptStorage.markFailed(deliveryKey, result.error ?? 'Agent failed')
-      else if (result.state === 'cancelled') await this.receiptStorage.markCancelled(deliveryKey)
+      const team = this.teams?.bySession(agent.session.id)
+      if (team && team.leadSessionId === agent.session.id && this.teamHooks?.waitForSeatsSettled) {
+        // Wait for child seats to settle and flush; re-await Lead if a settling seat posted a wakeup onto it.
+        const maxCycles = 8
+        for (let cycle = 0; cycle < maxCycles; cycle += 1) {
+          await this.teamHooks.waitForSeatsSettled(team.leadSessionId)
+          if (agent.status === 'idle') break
+          await agent.whenIdle()
+        }
+        if (agent.status !== 'idle') throw new Error('Team Lead did not settle after child seats completed')
+      }
+      await this.persistSettlement(deliveryKey, agent)
     } catch (error) {
       agent.cancel({ kind: 'user' })
       await this.bounded(agent.whenIdle())
@@ -176,6 +881,27 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
     } finally {
       if (agent.status === 'idle') this.activeAgents.delete(deliveryKey)
     }
+  }
+
+  private async persistSettlement(deliveryKey: string, agent: Agent): Promise<void> {
+    const current = this.receiptStorage.getReceipt(deliveryKey)
+    if (!current) throw new Error(`Delivery '${deliveryKey}' has no receipt`)
+    if (this.receiptIsTerminal(current.status)) return
+    await this.agentProvider.flushSession(agent.session.id)
+    const receipt = this.receiptStorage.getReceipt(deliveryKey)
+    if (!receipt || this.receiptIsTerminal(receipt.status)) return
+    const log = await this.agentProvider.readSessionLog(agent.session.id)
+    if (!log) throw new Error('Owned Session log is unavailable after durability barrier')
+    const result = reconcileDelivery(receipt, log)
+    if (result.state === 'completed' || result.state === 'failed' || result.state === 'cancelled') {
+      await this.storeTerminal(deliveryKey, receipt, result)
+      return
+    }
+    throw new Error(`Delivery '${deliveryKey}' has no durable terminal outcome`)
+  }
+
+  private receiptIsTerminal(status: TenantReceiptRecord['status']): boolean {
+    return status === 'completed' || status === 'failed' || status === 'cancelled'
   }
 
   private async acknowledge(id: string, receipt: TenantReceiptRecord): Promise<SubmitDeliveryResponse> {
@@ -209,8 +935,58 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
    */
   async handleGetDelivery(request: GetDeliveryRequest): Promise<GetDeliveryResponse> {
     const receipt = this.receiptStorage.getReceipt(request.deliveryKey)
-    if (!receipt) return { id: request.id, type: 'get_delivery_ack', deliveryKey: request.deliveryKey, reconciliation: { state: 'not_found' } }
+    if (!receipt) {
+      const reserved = this.tasks?.get(request.deliveryKey)
+      // No receipt means the prompt was not admitted. The reservation is the recoverable evidence.
+      if (reserved) {
+        return { id: request.id, type: 'get_delivery_ack', deliveryKey: request.deliveryKey, reconciliation: {
+          state: 'reserved', requestId: reserved.requestId, sessionId: reserved.sessionId,
+        } }
+      }
+      const accepted = this.routes?.clarifications.acceptedByDelivery(request.deliveryKey)
+      const acceptedTask = accepted && this.tasks ? this.tasks.findTask(accepted.taskId) : undefined
+      // The answer is durable and the task link is not. Ingress submits this delivery once.
+      if (accepted && acceptedTask && this.tasks?.accessAllowed(acceptedTask)) {
+        return { id: request.id, type: 'get_delivery_ack', deliveryKey: request.deliveryKey, reconciliation: {
+          state: 'reserved', requestId: accepted.nextRequestId, sessionId: acceptedTask.sessionId,
+        } }
+      }
+      const publication = this.tasks ? await this.tasks.readPublication(request.deliveryKey) : { state: 'absent' as const }
+      if (publication.state === 'published') {
+        return { id: request.id, type: 'get_delivery_ack', deliveryKey: request.deliveryKey, reconciliation: {
+          state: 'published', requestId: publication.requestId, version: publication.version,
+        } }
+      }
+      if (publication.state === 'incomplete' || publication.state === 'failed') {
+        return { id: request.id, type: 'get_delivery_ack', deliveryKey: request.deliveryKey, reconciliation: { state: 'refresh_pending' } }
+      }
+      const team = this.teams?.byDelivery(request.deliveryKey)
+      if (team && this.teams) {
+        if (team.state === 'cancelled') {
+          return { id: request.id, type: 'get_delivery_ack', deliveryKey: request.deliveryKey, reconciliation: {
+            state: 'cancelled', requestId: this.teams.requestIdFor(team, request.deliveryKey), sessionId: team.leadSessionId,
+          } }
+        }
+        if (team.state === 'failed') {
+          return { id: request.id, type: 'get_delivery_ack', deliveryKey: request.deliveryKey, reconciliation: {
+            state: 'failed', requestId: this.teams.requestIdFor(team, request.deliveryKey), sessionId: team.leadSessionId,
+            error: 'Team task failed before admission',
+          } }
+        }
+        return { id: request.id, type: 'get_delivery_ack', deliveryKey: request.deliveryKey, reconciliation: {
+          state: 'reserved', requestId: this.teams.requestIdFor(team, request.deliveryKey), sessionId: team.leadSessionId,
+          ...(team.queue === 'queued' ? { queued: true } : {}),
+        } }
+      }
+      return { id: request.id, type: 'get_delivery_ack', deliveryKey: request.deliveryKey, reconciliation: { state: 'not_found' } }
+    }
     if (request.sessionId !== undefined && request.sessionId !== receipt.sessionId) throw new Error('Session does not match receipt')
+    const task = this.config.intakeAcknowledgements && this.tasks?.get(request.deliveryKey)
+    const intakeAck = task && task.deliveryKey === request.deliveryKey && task.sessionId === receipt.sessionId
+      && (receipt.status === 'admitted' || receipt.status === 'completed')
+      ? { taskId: task.taskId, assistantId: task.assistantId, projectCode: task.projectCode, snapshotVersion: task.snapshotVersion }
+      : undefined
+    const notice = intakeAck ? { intakeAck } : {}
     await this.agentProvider.flushSessions()
     const session = await this.agentProvider.readSessionLog(SessionId(receipt.sessionId))
     const reconciliation = session ? reconcileDelivery(receipt, session) : {
@@ -218,9 +994,92 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
     }
     if (this.activeAgents.has(request.deliveryKey)) {
       return { id: request.id, type: 'get_delivery_ack', deliveryKey: request.deliveryKey,
-        reconciliation: { state: 'admitted', requestId: receipt.requestId, sessionId: receipt.sessionId } }
+        reconciliation: { state: 'admitted', requestId: receipt.requestId, sessionId: receipt.sessionId }, ...notice }
     }
-    return { id: request.id, type: 'get_delivery_ack', deliveryKey: request.deliveryKey, reconciliation }
+    const presented = this.presentReply(request.deliveryKey, reconciliation)
+    await this.persistObservedSettlement(request.deliveryKey, receipt, presented)
+    return { id: request.id, type: 'get_delivery_ack', deliveryKey: request.deliveryKey, reconciliation: presented, ...notice }
+  }
+
+  private presentReply(deliveryKey: string, reconciliation: DeliveryReconciliationResult): DeliveryReconciliationResult {
+    if (reconciliation.state !== 'completed') return reconciliation
+    const question = this.routes?.clarifications.questionForDelivery(deliveryKey)
+    if (question?.questionText) return { ...reconciliation, resultText: question.questionText, correlate: true }
+    const exchange = this.routes?.clarifications.exchangeFor(deliveryKey)
+    if (exchange?.publicText) return { ...reconciliation, resultText: exchange.publicText }
+    return reconciliation
+  }
+
+  /**
+   * Store terminal session outcomes that survived a restart while the receipt was still non-terminal.
+   * Live agents are left untouched; their own completion writes the receipt.
+   * @returns Resolution after every idle receipt with a durable terminal turn has been stored.
+   */
+  async settleDurableReceipts(): Promise<void> {
+    for (const receipt of this.receiptStorage.listReceipts()) {
+      if (receipt.status !== 'admitted' && receipt.status !== 'admitting') continue
+      if (this.activeAgents.has(receipt.deliveryKey)) continue
+      await this.handleGetDelivery({ id: 'settle', type: 'get_delivery', deliveryKey: receipt.deliveryKey })
+    }
+  }
+
+  /**
+   * Whether any stored receipt is still `admitting` or `admitted`.
+   * @returns True when shutdown has not stored a terminal outcome for every receipt.
+   */
+  hasOpenReceipt(): boolean {
+    return this.receiptStorage.listReceipts().some(receipt => !this.receiptIsTerminal(receipt.status))
+  }
+
+  /**
+   * Store a terminal turn that a resolved agent disposal has already drained.
+   * A rejected close is not a reason to call this. A log without a terminal turn is left unchanged.
+   * @returns Resolution after every proven terminal receipt is stored.
+   */
+  async settleProvenClosedReceipts(): Promise<void> {
+    const failures: unknown[] = []
+    for (const receipt of this.receiptStorage.listReceipts()) {
+      if (this.receiptIsTerminal(receipt.status)) continue
+      try {
+        const log = await this.agentProvider.readSessionLog(SessionId(receipt.sessionId))
+        if (!log) throw new Error('Owned Session log is unavailable after durability barrier')
+        const result = reconcileDelivery(receipt, log)
+        if (result.state === 'completed' || result.state === 'failed' || result.state === 'cancelled') {
+          await this.persistObservedSettlement(receipt.deliveryKey, receipt, result)
+          continue
+        }
+        throw new Error(`Delivery '${receipt.deliveryKey}' has no durable terminal outcome`)
+      } catch (error) {
+        failures.push(error)
+      }
+    }
+    if (failures.length === 1) {
+      const primary = failures[0]
+      if (primary instanceof Error) throw primary
+      throw new Error('Closed delivery has no durable terminal outcome', { cause: primary })
+    }
+    if (failures.length > 1) throw new AggregateError(failures, 'Closed deliveries have no durable terminal outcome')
+  }
+
+  private async persistObservedSettlement(
+    deliveryKey: string, receipt: TenantReceiptRecord, result: DeliveryReconciliationResult,
+  ): Promise<void> {
+    if (result.state === 'completed' || result.state === 'failed' || result.state === 'cancelled') {
+      await this.storeTerminal(deliveryKey, receipt, result)
+    }
+  }
+
+  private async storeTerminal(
+    deliveryKey: string, receipt: TenantReceiptRecord,
+    result: Extract<DeliveryReconciliationResult, { state: 'completed' | 'failed' | 'cancelled' }>,
+  ): Promise<void> {
+    if (receipt.status !== result.state) {
+      if (result.state === 'completed') await this.receiptStorage.markCompleted(deliveryKey, result.resultText ?? undefined)
+      else if (result.state === 'failed') await this.receiptStorage.markFailed(deliveryKey, result.error ?? 'Agent failed')
+      else await this.receiptStorage.markCancelled(deliveryKey)
+    }
+    await this.tasks?.mirrorReceiptOutcome(receipt.sessionId, result.state)
+    await this.teams?.settle(receipt.sessionId, result.state, result.state === 'completed' ? result.resultText ?? undefined : undefined, deliveryKey)
   }
 
   /**
@@ -233,6 +1092,12 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
     if (agent) {
       agent.cancel({ kind: 'user' })
       await this.bounded(this.completions.get(request.deliveryKey) ?? agent.whenIdle())
+    } else {
+      const reservedTeam = this.teams?.byDelivery(request.deliveryKey)
+      if (reservedTeam && !this.receiptStorage.getReceipt(request.deliveryKey)
+        && (reservedTeam.queue === 'running' || reservedTeam.queue === 'queued')) {
+        await this.teams?.settle(reservedTeam.leadSessionId, 'cancelled')
+      }
     }
     const result = await this.handleGetDelivery({ id: request.id, type: 'get_delivery', deliveryKey: request.deliveryKey })
     const state = result.reconciliation.state
@@ -241,16 +1106,284 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
   }
 
   /**
-   * Phase 2 has no trusted interactive responder; raw tool arguments never cross IPC.
-   * @param request - Context request.
-   * @returns Explicitly unavailable context.
+   * Execute a private route command for the verified project owner.
+   * @param request - Delivery-bound owner command.
+   * @returns The published version, a safe import failure notice, or a rejected command.
    */
+  async handleRouteCommand(request: RouteCommandRequest): Promise<RouteCommandResponse> {
+    try {
+      if (!this.tasks) throw new IpcAdmissionRejectedError('Private route is not configured')
+      const verified = this.requirePrivateIdentity(request.deliveryKey)
+      if (request.command === 'revoke') {
+        await this.tasks.revoke(verified.person)
+        return { id: request.id, type: 'route_command_ack', deliveryKey: request.deliveryKey, status: 'completed', detail: 'revoked' }
+      }
+      const result = await this.tasks.execute({
+        operation: 'refresh', deliveryKey: request.deliveryKey, requestId: request.requestId,
+        prompt: 'im-op:refresh', person: verified.person, assistantId: this.tasks.route.assistantId,
+        projectCode: this.tasks.route.projectCode, audienceChatId: verified.identity.chatId,
+      })
+      if (result.kind === 'refresh_failed') {
+        return { id: request.id, type: 'route_command_ack', deliveryKey: request.deliveryKey, status: 'completed',
+          detail: '项目资料导入失败。现有版本未更改，请检查共享文件夹和指南文件后重新发送 im-op:refresh。' }
+      }
+      if (result.kind !== 'refresh') throw new IpcAdmissionRejectedError('Refresh did not publish')
+      return { id: request.id, type: 'route_command_ack', deliveryKey: request.deliveryKey, status: 'completed', detail: result.version.version }
+    } catch (error) {
+      if (error instanceof TaskAdmissionError || error instanceof ProjectPublishError) {
+        return { id: request.id, type: 'route_command_ack', deliveryKey: request.deliveryKey, status: 'rejected', detail: error.message }
+      }
+      throw error
+    }
+  }
+
+  async handleAuthorizeResult(request: AuthorizeResultRequest): Promise<AuthorizeResultResponse> {
+    if (request.purpose === 'intake') {
+      let allowed = false
+      try {
+        const verified = this.requirePrivateIdentity(request.deliveryKey)
+        const task = this.tasks?.get(request.deliveryKey)
+        const receipt = this.receiptStorage.getReceipt(request.deliveryKey)
+        allowed = this.config.intakeAcknowledgements === true && task?.deliveryKey === request.deliveryKey
+          && verified.identity.provider === 'feishu' && task.audienceChatId === verified.identity.chatId
+          && task.personKey === personKey(verified.person) && task.sessionId === request.sessionId
+          && receipt?.sessionId === request.sessionId && this.tasks?.accessAllowed(task) === true
+      } catch (error) {
+        if (!(error instanceof TaskAdmissionError)) throw error
+      }
+      return { id: request.id, type: 'authorize_result_ack', deliveryKey: request.deliveryKey,
+        decision: allowed ? 'allow' : 'deny', reason: allowed ? null : 'No current private task grant for the intake acknowledgement' }
+    }
+    if (this.teams?.byDelivery(request.deliveryKey)) return this.authorizeTeam(request)
+    if (this.publication && request.sessionId === null) {
+      const pubDecision = await this.publication.authorizeCommandReply(request.deliveryKey, request.groupAudience)
+      if (pubDecision) {
+        return {
+          id: request.id,
+          type: 'authorize_result_ack',
+          deliveryKey: request.deliveryKey,
+          decision: pubDecision.decision,
+          reason: pubDecision.reason,
+        }
+      }
+    }
+    if (!this.tasks) return { id: request.id, type: 'authorize_result_ack', deliveryKey: request.deliveryKey, decision: 'allow', reason: null }
+    const publication = await this.tasks.readPublication(request.deliveryKey)
+    if (publication.state === 'incomplete') {
+      return { id: request.id, type: 'authorize_result_ack', deliveryKey: request.deliveryKey, decision: 'deny', reason: 'Refresh snapshot is not committed' }
+    }
+    if (publication.state === 'published' || publication.state === 'failed') {
+      if (request.sessionId !== null) {
+        return { id: request.id, type: 'authorize_result_ack', deliveryKey: request.deliveryKey, decision: 'deny', reason: 'Refresh replies have no session' }
+      }
+      try {
+        const verified = this.requirePrivateIdentity(request.deliveryKey)
+        if (!this.tasks.ownerMayReceive(verified.person)) {
+          return { id: request.id, type: 'authorize_result_ack', deliveryKey: request.deliveryKey, decision: 'deny', reason: 'Only a current project owner can receive a refresh' }
+        }
+        return { id: request.id, type: 'authorize_result_ack', deliveryKey: request.deliveryKey, decision: 'allow', reason: null }
+      } catch (error) {
+        if (error instanceof TaskAdmissionError) {
+          return { id: request.id, type: 'authorize_result_ack', deliveryKey: request.deliveryKey, decision: 'deny', reason: error.message }
+        }
+        throw error
+      }
+    }
+    const task = this.tasks.get(request.deliveryKey)
+    if (!task) return this.authorizeConversation(request)
+    try {
+      const verified = this.requirePrivateIdentity(request.deliveryKey)
+      if (verified.identity.chatId !== task.audienceChatId) {
+        return { id: request.id, type: 'authorize_result_ack', deliveryKey: request.deliveryKey, decision: 'deny', reason: 'Audience does not match the reserved task' }
+      }
+      const result = await this.tasks.execute({
+        operation: 'send', deliveryKey: request.deliveryKey, requestId: request.deliveryKey, prompt: task.prompt,
+        person: verified.person,
+        assistantId: task.assistantId, projectCode: task.projectCode, audienceChatId: verified.identity.chatId,
+        taskId: task.taskId, confirmation: 'pending',
+      })
+      if (result.kind !== 'send') {
+        return { id: request.id, type: 'authorize_result_ack', deliveryKey: request.deliveryKey, decision: 'deny', reason: 'Result was not authorized' }
+      }
+      if (result.status === 'unknown') {
+        return { id: request.id, type: 'authorize_result_ack', deliveryKey: request.deliveryKey, decision: 'uncertain', reason: result.reason }
+      }
+      if (result.status === 'suppressed') {
+        return { id: request.id, type: 'authorize_result_ack', deliveryKey: request.deliveryKey, decision: 'deny', reason: result.reason }
+      }
+      return { id: request.id, type: 'authorize_result_ack', deliveryKey: request.deliveryKey, decision: 'allow', reason: null }
+    } catch (error) {
+      if (error instanceof TaskAdmissionError) {
+        return { id: request.id, type: 'authorize_result_ack', deliveryKey: request.deliveryKey, decision: 'deny', reason: error.message }
+      }
+      throw error
+    }
+  }
+
+  async handleSettleResult(request: SettleResultRequest): Promise<SettleResultResponse> {
+    if (request.messageId !== null) await this.routes?.clarifications.noteReply(request.deliveryKey, request.messageId)
+    if (this.teams?.byDelivery(request.deliveryKey)) return this.settleTeam(request)
+    if (!this.tasks) return { id: request.id, type: 'settle_result_ack', deliveryKey: request.deliveryKey, status: 'none' }
+    const task = this.tasks.get(request.deliveryKey)
+    if (!task) return { id: request.id, type: 'settle_result_ack', deliveryKey: request.deliveryKey, status: 'none' }
+    const verified = this.requirePrivateIdentity(request.deliveryKey)
+    const result = await this.tasks.execute({
+      operation: 'send', deliveryKey: request.deliveryKey, requestId: request.deliveryKey, prompt: task.prompt,
+      person: verified.person,
+      assistantId: task.assistantId, projectCode: task.projectCode, audienceChatId: verified.identity.chatId,
+      taskId: task.taskId, confirmation: request.outcome === 'lost' ? 'lost' : 'confirmed',
+    })
+    const status = result.kind === 'send' && result.status !== 'pending' ? result.status : 'none'
+    return { id: request.id, type: 'settle_result_ack', deliveryKey: request.deliveryKey, status }
+  }
+
+  handleSyncGroupAudience(request: SyncGroupAudienceRequest): Promise<SyncGroupAudienceResponse> {
+    const accepted = this.teams?.recordIngressAudience(request.chatId, request.observation) ?? false
+    return Promise.resolve({
+      id: request.id, type: 'sync_group_audience_ack', chatId: request.chatId, accepted,
+    })
+  }
+
+  private async authorizeTeam(request: AuthorizeResultRequest): Promise<AuthorizeResultResponse> {
+    if (!this.teams) {
+      return { id: request.id, type: 'authorize_result_ack', deliveryKey: request.deliveryKey, decision: 'deny', reason: 'Team route is not configured' }
+    }
+    try {
+      const identity = parseIngressDeliveryKey(request.deliveryKey)
+      const decision = await this.teams.authorizeSend(request.deliveryKey, identity.chatId, 'pending', request.groupAudience)
+      if (decision.status === 'pending') {
+        return { id: request.id, type: 'authorize_result_ack', deliveryKey: request.deliveryKey, decision: 'allow', reason: null }
+      }
+      if (decision.status === 'unknown') {
+        return { id: request.id, type: 'authorize_result_ack', deliveryKey: request.deliveryKey, decision: 'uncertain', reason: decision.reason }
+      }
+      return { id: request.id, type: 'authorize_result_ack', deliveryKey: request.deliveryKey, decision: 'deny', reason: decision.reason }
+    } catch (error) {
+      if (error instanceof TaskAdmissionError) {
+        return { id: request.id, type: 'authorize_result_ack', deliveryKey: request.deliveryKey, decision: 'deny', reason: error.message }
+      }
+      throw error
+    }
+  }
+
+  private async settleTeam(request: SettleResultRequest): Promise<SettleResultResponse> {
+    if (!this.teams) return { id: request.id, type: 'settle_result_ack', deliveryKey: request.deliveryKey, status: 'none' }
+    const identity = parseIngressDeliveryKey(request.deliveryKey)
+    const result = await this.teams.authorizeSend(
+      request.deliveryKey, identity.chatId, request.outcome === 'lost' ? 'lost' : 'confirmed', undefined, request.messageId,
+    )
+    const status = result.status === 'pending' ? 'none' : result.status
+    return { id: request.id, type: 'settle_result_ack', deliveryKey: request.deliveryKey, status }
+  }
+
+  private async authorizeConversation(request: AuthorizeResultRequest): Promise<AuthorizeResultResponse> {
+    if (request.sessionId === null) {
+      return {
+        id: request.id, type: 'authorize_result_ack', deliveryKey: request.deliveryKey, decision: 'deny',
+        reason: 'Result has no authorized conversation',
+      }
+    }
+    const exchange = this.routes?.clarifications.exchangeFor(request.deliveryKey)
+    if (!this.tasks || !exchange || exchange.sessionId !== request.sessionId) {
+      return {
+        id: request.id, type: 'authorize_result_ack', deliveryKey: request.deliveryKey, decision: 'deny',
+        reason: 'Task authority is not available for this execution',
+      }
+    }
+    try {
+      const identity = parseIngressDeliveryKey(request.deliveryKey)
+      if (identity.chatType === 'group') {
+        if (!this.teams || !this.teams.isGroupChat(identity.chatId)) {
+          return {
+            id: request.id, type: 'authorize_result_ack', deliveryKey: request.deliveryKey, decision: 'deny',
+            reason: 'Group is not the registered project',
+          }
+        }
+        const person = this.personFrom(identity)
+        if (personKey(person) !== exchange.personKey || identity.chatId !== exchange.chatId) {
+          return {
+            id: request.id, type: 'authorize_result_ack', deliveryKey: request.deliveryKey, decision: 'deny',
+            reason: 'Conversation does not match the sender',
+          }
+        }
+        if (this.tasks.roleInProject(person) === 'absent') {
+          return {
+            id: request.id, type: 'authorize_result_ack', deliveryKey: request.deliveryKey, decision: 'deny',
+            reason: 'Project grant is not current',
+          }
+        }
+        const access = await this.teams.assessGroup(request.groupAudience)
+        if (!access.ok) {
+          return {
+            id: request.id, type: 'authorize_result_ack', deliveryKey: request.deliveryKey, decision: 'deny',
+            reason: access.reason,
+          }
+        }
+        return { id: request.id, type: 'authorize_result_ack', deliveryKey: request.deliveryKey, decision: 'allow', reason: null }
+      }
+      const person = this.personFrom(identity)
+      if (this.teams?.isParticipantDm(person, identity.chatId) && personKey(person) !== personKey(this.tasks.route.person)) {
+        if (personKey(person) !== exchange.personKey || identity.chatId !== exchange.chatId) {
+          return {
+            id: request.id, type: 'authorize_result_ack', deliveryKey: request.deliveryKey, decision: 'deny',
+            reason: 'Conversation does not match the sender',
+          }
+        }
+        if (this.tasks.roleInProject(person) === 'absent') {
+          return {
+            id: request.id, type: 'authorize_result_ack', deliveryKey: request.deliveryKey, decision: 'deny',
+            reason: 'Project grant is not current',
+          }
+        }
+        return { id: request.id, type: 'authorize_result_ack', deliveryKey: request.deliveryKey, decision: 'allow', reason: null }
+      }
+      const verified = this.requirePrivateIdentity(request.deliveryKey)
+      if (personKey(verified.person) !== exchange.personKey || verified.identity.chatId !== exchange.chatId) {
+        return {
+          id: request.id, type: 'authorize_result_ack', deliveryKey: request.deliveryKey, decision: 'deny',
+          reason: 'Conversation does not match the sender',
+        }
+      }
+      if (this.tasks.grantRole(verified.person) === 'absent') {
+        return {
+          id: request.id, type: 'authorize_result_ack', deliveryKey: request.deliveryKey, decision: 'deny',
+          reason: 'Project grant is not current',
+        }
+      }
+      return { id: request.id, type: 'authorize_result_ack', deliveryKey: request.deliveryKey, decision: 'allow', reason: null }
+    } catch (error) {
+      if (error instanceof TaskAdmissionError) {
+        return { id: request.id, type: 'authorize_result_ack', deliveryKey: request.deliveryKey, decision: 'deny', reason: error.message }
+      }
+      throw error
+    }
+  }
+
   handleGetApprovalContext(request: GetApprovalContextRequest): Promise<GetApprovalContextResponse> {
     return Promise.resolve({ id: request.id, type: 'get_approval_context_ack', sessionId: request.sessionId, context: null })
   }
 
   /**
-   * Close admission and cancel owned Agents when the ingress connection ends.
+   * Handle one Stage 3 widened text publication IPC action when opted in by deployment config.
+   *
+   * @param request - Validated Stage 3 publication action request.
+   * @returns Correlated publication action acknowledgement.
+   */
+  async handlePublicationAction(request: PublicationActionRequest): Promise<PublicationActionResponse> {
+    if (!this.publication) {
+      throw new Error('Stage 3 widened text publication is not configured')
+    }
+    const result = await this.publication.handleAction(request.action)
+    return {
+      id: request.id,
+      type: 'publication_action_ack',
+      result,
+    }
+  }
+
+  /**
+   * Close admission and cancel owned Agents.
+   * Connection-scoped transports call this on peer close. A resident runtime calls it for process shutdown.
    * @returns Bounded quiescence and persistence of the owned runtime work.
    */
   handleClientDisconnected(): Promise<void> {
@@ -261,10 +1394,21 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
       const admissions = await Promise.allSettled(this.admissions.values())
       for (const agent of this.activeAgents.values()) agent.cancel({ kind: 'user' })
       const completions = await Promise.allSettled(this.completions.values())
-      await this.agentProvider.flushSessions()
-      if (this.backgroundFailure !== undefined) throw this.backgroundFailure
-      const failure = [...admissions, ...completions].find(result => result.status === 'rejected')
-      if (failure?.status === 'rejected') throw new Error('Runtime work failed during shutdown', { cause: failure.reason })
+      const failures: unknown[] = []
+      for (const result of [...admissions, ...completions]) if (result.status === 'rejected') failures.push(result.reason)
+      try {
+        await this.agentProvider.flushSessions()
+      } catch (error) {
+        failures.push(error)
+      }
+      if (this.backgroundFailure !== undefined) failures.push(this.backgroundFailure)
+      // Keep a lone Error, including a typed session flush, recognizable by the shutdown owner.
+      if (failures.length === 1) {
+        const [primary] = failures
+        if (primary instanceof Error) throw primary
+        throw new Error('Runtime work failed during shutdown', { cause: primary })
+      }
+      if (failures.length > 1) throw new AggregateError(failures, 'Runtime work failed during shutdown')
     })())
     return this.closing
   }
@@ -279,4 +1423,28 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
       clearTimeout(timer)
     }
   }
+}
+
+const publicTaskStates: Readonly<Record<string, string>> = {
+  waiting: '等待答复', running: '进行中', reserved: '排队', provisioned: '准备',
+  completed: '已完成', failed: '失败', cancelled: '已取消', interrupted: '已中断', uncertain: '不确定',
+}
+
+function publicTaskState(state: string): string {
+  return publicTaskStates[state] ?? state
+}
+
+/** Drop internal ids from the sentence a person reads. The logged excerpt keeps the source seam. */
+function publicExcerpt(excerpt: string): string {
+  const withoutIds = excerpt.replace(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi, '')
+  return withoutIds.replace(/\s+/g, ' ').trim()
+}
+
+function promptIsLogged(log: SessionLogSnapshot | undefined, requestId: string): boolean {
+  if (!log) return false
+  return log.events.some((event) => {
+    if (event.type !== 'user/message') return false
+    const source = event.data.source
+    return source.kind === 'user' && 'rpcId' in source && source.rpcId === requestId
+  })
 }

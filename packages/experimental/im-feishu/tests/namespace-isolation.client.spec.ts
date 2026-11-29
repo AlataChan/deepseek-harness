@@ -56,6 +56,10 @@ describe('Client Face: IM SessionRequestId Settlement Isolation Tests', () => {
       attachments: [],
       onRetire: retirement => retirements.push(retirement),
     })
+    expect(await session.prompt(
+      [{ type: 'text', text: 'Browser pending text input' }], 'queue', undefined, browserSubmission.requestId,
+    )).toMatchObject({ ok: true, value: { accepted: true } })
+    flushFrames()
 
     // The browser client has 1 pending submission
     expect(session.getSnapshot().pendingSubmissions).toHaveLength(1)

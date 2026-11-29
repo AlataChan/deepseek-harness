@@ -16,10 +16,12 @@ import { errorMessage, TeamError } from './error.ts'
 import { TeamJournal } from './journal.ts'
 import { TeamRuntimeLifecycle } from './lifecycle.ts'
 import { TeamMailbox } from './mailbox.ts'
+import { readPersistedSession } from './persisted.ts'
 import { teamProjectionDefinition, type TeamProjectionState } from './projection.ts'
 import { TeamRoster } from './roster.ts'
 import type { TeamMembership } from './roster.ts'
 import { TeamTaskBoard } from './task-board.ts'
+import { projectTaskView } from './task-view.ts'
 import { teamInteractions } from './interactions.ts'
 import { TeamId, TeamTaskId } from './types.ts'
 import type {
@@ -574,6 +576,97 @@ export class TeamService extends TypertRemoteService {
       sessionId: caller.session.id,
       squadId: squad.id,
       members: this.listMembers(caller),
+    }
+  }
+
+  /**
+   * Spawn missing seats on a Lead that was reserved for one task.
+   * This does not write the institution catalog Lead, so the next task can use a fresh Lead.
+   * @param caller - exact live Lead Agent for this task.
+   * @param request - squad, reserved seat routes, and optional per-seat progress callback.
+   * @returns Seat names and the session ids the harness assigned.
+   */
+  async provisionReservedRoster(
+    caller: Agent,
+    request: {
+      readonly squadId: InstitutionSquadId
+      readonly seats: readonly { readonly name: string; readonly provider: string; readonly model: string }[]
+      readonly onSeatSpawned?: (seat: { readonly name: string; readonly sessionId: string }) => Promise<void> | void
+    },
+  ): Promise<readonly { readonly name: string; readonly sessionId: string }[]> {
+    const squad = requireInstitutionSquad(request.squadId)
+    const membership = this.membership(caller)
+    if (membership.role !== 'lead') {
+      throw new TeamError('only the Team Lead can provision institution seats', 'TEAM_LEAD_REQUIRED')
+    }
+    const spawned: { name: string; sessionId: string }[] = []
+    for (const seat of request.seats) {
+      const definition = requireInstitutionSeat(squad, seat.name)
+      const current = this.listMembers(caller).find(member => member.role === 'teammate' && member.name === seat.name)
+      if (current) {
+        if (current.status === 'failed') {
+          throw new TeamError(`seat "${seat.name}" failed during prior provisioning`, 'TEAM_PROVISIONING_CONFLICT')
+        }
+        const entry = { name: seat.name, sessionId: current.id }
+        await request.onSeatSpawned?.(entry)
+        spawned.push(entry)
+        continue
+      }
+      const result = await this.spawnTeammate(caller, {
+        name: seat.name,
+        description: `${definition.title}：${definition.duty}`,
+        prompt: [{ type: 'text', text: standingSeatPrompt(squad, definition) }],
+        context: 'fresh',
+        provider: this.institutionFreshProvider,
+        agentOptions: { provider: seat.provider, model: seat.model },
+        suppressInitialSettlementNotice: true,
+        signal: this.lifecycle.signal,
+      })
+      const entry = { name: seat.name, sessionId: result.member.id }
+      await request.onSeatSpawned?.(entry)
+      spawned.push(entry)
+    }
+    return spawned
+  }
+
+  /**
+   * Project one task's Team room without loading, resuming, or mutating an unloaded Lead session.
+   * Uses the live view when the Lead is active and folds the persisted log in read-only mode otherwise.
+   * @param leadSessionId - Reserved Lead session id for one team task.
+   * @returns Projected roster, task board, and thin interaction edges, or undefined when the Lead log is absent.
+   */
+  async readPersistedTeamView(leadSessionId: SessionId): Promise<TeamView | undefined> {
+    const live = this.ctx.agents.get(leadSessionId)
+    if (live !== undefined) return this.remoteView(live)
+    const stat = await this.ctx.sessionPersistence.stat(leadSessionId)
+    if (stat === undefined) return undefined
+    const persisted = await readPersistedSession(this.ctx.sessionPersistence, leadSessionId, this.lifecycle.signal)
+    let state = teamProjectionDefinition.init(persisted.header)
+    for (const event of persisted.events) {
+      state = teamProjectionDefinition.apply(state, event)
+    }
+    if (state.failure !== undefined) return undefined
+    const members: TeamMemberView[] = [
+      { id: leadSessionId, name: 'lead', role: 'lead', status: 'inactive', diagnostics: [] },
+      ...state.members.map((member): TeamMemberView => ({
+        id: member.id,
+        name: member.name,
+        role: 'teammate',
+        status: member.phase === 'failed' ? 'failed' : member.phase === 'provisioning' ? 'provisioning' : 'inactive',
+        description: member.description,
+        provider: member.provider,
+        context: member.context,
+        ...(member.model === undefined ? {} : { model: member.model }),
+        diagnostics: member.error === undefined ? [] : [member.error],
+      })),
+    ]
+    const tasks = state.tasks
+      .filter(task => task.status !== 'deleted')
+      .map(task => projectTaskView(state, task))
+    return {
+      members,
+      tasks,
+      interactions: teamInteractions(state, members, tasks),
     }
   }
 

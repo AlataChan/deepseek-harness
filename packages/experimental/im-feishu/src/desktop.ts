@@ -16,6 +16,22 @@ import { TenantRuntimeService } from './runtime-service.ts'
 import { createTenantAgentSessionProvider } from './session-provider.ts'
 import { DesktopImLease } from './desktop-lease.ts'
 export { DesktopImLease } from './desktop-lease.ts'
+export {
+  RemoteParticipantRoomClient,
+  participantRoomEndpointUrlSchema,
+  participantRoomRemoteConfigSchema,
+  sha256FingerprintSchema,
+  type ParticipantRoomRemoteRawConfig,
+  type ParticipantRoomRemoteConfig,
+} from './participant-room-client.ts'
+export {
+  participantRoomChallengeSchema,
+  participantRoomReadSchema,
+  isParticipantRoomPort,
+  type ParticipantRoomChallenge,
+  type ParticipantRoomRead,
+  type ParticipantRoomPort,
+} from './participant-room-port.ts'
 export type { NormalizedFeishuCardAction } from './feishu-normalizer.ts'
 export type { FeishuEventDispatcherLike } from './feishu-transport.ts'
 import { FeishuTransport, type FeishuTransportDependencies } from './feishu-transport.ts'

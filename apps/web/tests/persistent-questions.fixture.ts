@@ -45,8 +45,8 @@ if (webSnapshotMode() === 'record') {
   throw new Error('persistent-questions scenarios are synthetic (scripted adapter); use DSH_SNAPSHOT=refresh, not record')
 }
 
-export const SCENARIO_DIR = fileURLToPath(new URL('../../../snapshots/web/persistent-questions', import.meta.url))
-export const BUSY_TEAM_DIR = fileURLToPath(new URL('../../../snapshots/web/persistent-questions-busy-team', import.meta.url))
+export const SCENARIO_DIR = fileURLToPath(new URL('./expected/persistent-questions', import.meta.url))
+export const BUSY_TEAM_DIR = fileURLToPath(new URL('./expected/persistent-questions-busy-team', import.meta.url))
 export const FEATURE_PKG = fileURLToPath(new URL('../../../packages/experimental/session-decisions', import.meta.url))
 export const AGENT_TEAM_PKG = fileURLToPath(new URL('../../../packages/experimental/agent-team-profile', import.meta.url))
 

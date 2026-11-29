@@ -1,0 +1,21 @@
+{"type":"session","version":4,"id":"{{session:2}}","createdAt":1795952941491,"cwd":"{{cwd}}","isSeeded":false,"delegationDepth":0}
+{"type":"permission/preset","data":{"preset":"workspace-write"}}
+{"type":"sandbox/mode","data":{"mode":"workspace-write"}}
+{"type":"approval/policy","data":{"policy":"ask"}}
+{"type":"model/selection","data":{"provider":"deepseek-official","model":"deepseek-v4-flash","origin":"inherited"}}
+{"type":"agent/inbox/spliced","data":{"target":"next-turn","start":0,"inserted":[{"content":[{"type":"text","text":"route:recall\nassistant:assistant-a\nask:我没有在可读取的记录里找到答案，请直接告诉我。\n上次的截止日期是哪天"}],"source":{"kind":"user","rpcId":"{{rpc:3}}"},"role":"user","id":"{{message:8}}"}]}}
+{"type":"turn/start","data":{"turn":1}}
+{"type":"agent/inbox/spliced","data":{"target":"next-turn","start":0,"removedCount":1,"inserted":[]}}
+{"type":"user/message","data":{"content":[{"type":"text","text":"route:recall\nassistant:assistant-a\nask:我没有在可读取的记录里找到答案，请直接告诉我。\n上次的截止日期是哪天"}],"source":{"kind":"user","rpcId":"{{rpc:3}}"},"role":"user","id":"{{message:8}}"},"surfaceOp":"append"}
+{"type":"session/title","data":{"title":"route:recall assistant:assistant-a ask:","messageSeqs":[7],"source":{"kind":"fallback"}}}
+{"type":"turn/end","data":{"turn":1,"reason":{"kind":"completed"}}}
+{"type":"agent/inbox/spliced","data":{"target":"next-turn","start":0,"inserted":[{"content":[{"type":"text","text":"route:recall\nassistant:assistant-a\nrecall-audience:{{session:2}}\nask:我没有在可读取的记录里找到答案，请直接告诉我。\n上次的截止日期是哪天"}],"source":{"kind":"user","rpcId":"{{rpc:4}}"},"role":"user","id":"{{message:9}}"}]}}
+{"type":"turn/start","data":{"turn":2}}
+{"type":"agent/inbox/spliced","data":{"target":"next-turn","start":0,"removedCount":1,"inserted":[]}}
+{"type":"user/message","data":{"content":[{"type":"text","text":"route:recall\nassistant:assistant-a\nrecall-audience:{{session:2}}\nask:我没有在可读取的记录里找到答案，请直接告诉我。\n上次的截止日期是哪天"}],"source":{"kind":"user","rpcId":"{{rpc:4}}"},"role":"user","id":"{{message:9}}"},"surfaceOp":"append"}
+{"type":"turn/end","data":{"turn":2,"reason":{"kind":"completed"}}}
+{"type":"agent/inbox/spliced","data":{"target":"next-turn","start":0,"inserted":[{"content":[{"type":"text","text":"route:recall\nassistant:assistant-a\nrecall-audience:{{session:1}}\nrecall-audience:{{session:2}}\nrecall-source:{{session:1}}\nexcerpt:截止日期是4月30日\n上次的截止日期是哪天"}],"source":{"kind":"user","rpcId":"{{rpc:5}}"},"role":"user","id":"{{message:10}}"}]}}
+{"type":"turn/start","data":{"turn":3}}
+{"type":"agent/inbox/spliced","data":{"target":"next-turn","start":0,"removedCount":1,"inserted":[]}}
+{"type":"user/message","data":{"content":[{"type":"text","text":"route:recall\nassistant:assistant-a\nrecall-audience:{{session:1}}\nrecall-audience:{{session:2}}\nrecall-source:{{session:1}}\nexcerpt:截止日期是4月30日\n上次的截止日期是哪天"}],"source":{"kind":"user","rpcId":"{{rpc:5}}"},"role":"user","id":"{{message:10}}"},"surfaceOp":"append"}
+{"type":"turn/end","data":{"turn":3,"reason":{"kind":"completed"}}}

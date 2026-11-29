@@ -1,8 +1,8 @@
 /**
- * Keyless Web snapshot verification for `@deepseek-ai/dsh-experimental-desktop-browser`:
+ * Keyless Web verification for `@deepseek-ai/dsh-experimental-desktop-browser`:
  * verifies platform gating, Gateway Typert Remotes (`getStatus`, `prepare`, `cancelPrepare`),
  * preset isolation (`browser-operation` vs `standard`/`minimal`), real AgentLoop execution,
- * and golden session/tool output in `snapshots/web/browser-operation`.
+ * and golden session/tool output in `apps/web/tests/expected/browser-operation`.
  */
 import { rm } from 'node:fs/promises'
 import { join } from 'node:path'

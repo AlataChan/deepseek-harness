@@ -76,6 +76,12 @@ const rawFeishuMessageSchema = z.object({
   message_type: z.string(),
   content: z.string(),
   create_time: z.union([z.string(), z.number()]).optional(),
+  parent_id: z.string().nullish(),
+  mentions: z.array(z.object({
+    key: z.string(),
+    name: z.string().optional(),
+    id: rawFeishuSenderIdSchema.optional(),
+  }).passthrough()).optional(),
 })
 
 const rawFeishuHeaderSchema = z.object({
@@ -117,7 +123,7 @@ const flattenedFeishuEventSchema = z.object({
  *
  * Invariants enforced:
  * 1. Only human senders (sender_type === 'user'); rejects bot messages.
- * 2. Only private direct chat (chat_type === 'p2p'); rejects group chats.
+ * 2. Records p2p and group chat types, including mention metadata. The transport admits one registered group.
  * 3. Bounded length (character count and UTF-8 byte limits).
  * 4. Freshness window and clock skew protection.
  * 5. App and tenant ID match when configured.
@@ -194,23 +200,19 @@ export function normalizeFeishuMessage(
     )
   }
 
-  // Extract sender open_id or user_id
-  const senderId =
-    sender.sender_id.open_id ??
-    sender.sender_id.user_id ??
-    sender.sender_id.union_id
-
-  if (!senderId || senderId.trim() === '') {
+  // Keep every supplied identifier. The binding sender stays the first non-empty field.
+  const authenticated = authenticatedSender(sender.sender_id)
+  if (!authenticated) {
     throw new FeishuNormalizerError('MALFORMED_PAYLOAD', 'Sender missing open_id/user_id')
   }
 
-  // 4. Private chat check (p2p only)
-  if (message.chat_type !== 'p2p') {
+  if (message.chat_type !== 'p2p' && message.chat_type !== 'group') {
     throw new FeishuNormalizerError(
-      'NON_P2P_CHAT',
-      `Rejected non-private chat type '${message.chat_type}'`,
+      'UNSUPPORTED_FORMAT',
+      `Unsupported chat type '${message.chat_type}'`,
     )
   }
+  const chatType: 'p2p' | 'group' = message.chat_type === 'group' ? 'group' : 'p2p'
 
   // 5. Message type check (text only)
   if (message.message_type !== 'text') {
@@ -276,13 +278,51 @@ export function normalizeFeishuMessage(
     appId: parseFeishuAppId(header.app_id),
     tenantId: parseFeishuTenantId(header.tenant_key),
     chatId: parseFeishuChatId(message.chat_id),
-    senderId: parseFeishuSenderId(senderId),
+    senderId: parseFeishuSenderId(authenticated.value),
+    senderFamily: authenticated.family,
+    senderIds: authenticated.senderIds,
     eventId: parseFeishuEventId(header.event_id),
     messageId: message.message_id,
     createTime: createTimeMs,
-    chatType: 'p2p',
+    chatType,
     text,
+    ...(typeof message.parent_id === 'string' && message.parent_id !== '' ? { replyToMessageId: message.parent_id } : {}),
+    ...(message.mentions !== undefined && message.mentions.length > 0 ? { mentions: message.mentions.flatMap((mention) => {
+      const openId = mention.id?.open_id?.trim()
+      return [{
+        key: mention.key,
+        ...(mention.name !== undefined && mention.name !== '' ? { name: mention.name } : {}),
+        ...(openId !== undefined && openId !== '' ? { openId } : {}),
+      }]
+    }) } : {}),
   }
+}
+
+/**
+ * Retain every non-empty Feishu identifier. The first one remains the binding sender.
+ * A later field is not substituted for that binding value.
+ * @param id - Sender id object from the event.
+ * @returns The binding family, its value, and every present id, or undefined when none is present.
+ */
+function authenticatedSender(id: z.infer<typeof rawFeishuSenderIdSchema>): {
+  readonly family: 'open_id' | 'user_id' | 'union_id'
+  readonly value: string
+  readonly senderIds: { readonly open_id?: string; readonly user_id?: string; readonly union_id?: string }
+} | undefined {
+  const senderIds: { open_id?: string; user_id?: string; union_id?: string } = {}
+  const candidates = [
+    ['open_id', id.open_id],
+    ['user_id', id.user_id],
+    ['union_id', id.union_id],
+  ] as const
+  for (const [family, value] of candidates) {
+    if (typeof value === 'string' && value.trim() !== '') senderIds[family] = value.trim()
+  }
+  const family = candidates.find(([name]) => senderIds[name] !== undefined)?.[0]
+  if (family === undefined) return undefined
+  const value = senderIds[family]
+  if (value === undefined) return undefined
+  return { family, value, senderIds }
 }
 
 const THINK_TAG_REGEX = /<think>[\s\S]*?<\/think>/gi
@@ -320,6 +360,11 @@ export interface NormalizedFeishuCardAction {
   readonly tenantKey: string
   readonly chatId: string
   readonly operatorId: string
+  readonly operatorIds?: {
+    readonly open_id?: string
+    readonly user_id?: string
+    readonly union_id?: string
+  }
   readonly openId: string
   readonly openMessageId: string
   readonly actionTag: string
@@ -399,6 +444,29 @@ const rawCardActionLooseSchema = z.object({
   form_value: z.record(z.string(), z.unknown()).optional(),
 })
 
+function nonemptyId(value: string | undefined): string | undefined {
+  if (value === undefined) return undefined
+  const trimmed = value.trim()
+  return trimmed === '' ? undefined : trimmed
+}
+
+function cardOperatorIds(operator: z.infer<typeof rawCardOperatorSchema>): {
+  open_id?: string
+  user_id?: string
+  union_id?: string
+} | undefined {
+  const nested = operator?.operator_id
+  const open_id = nonemptyId(operator?.open_id) ?? nonemptyId(nested?.open_id)
+  const user_id = nonemptyId(operator?.user_id) ?? nonemptyId(nested?.user_id)
+  const union_id = nonemptyId(operator?.union_id) ?? nonemptyId(nested?.union_id)
+  if (open_id === undefined && user_id === undefined && union_id === undefined) return undefined
+  return {
+    ...(open_id !== undefined ? { open_id } : {}),
+    ...(user_id !== undefined ? { user_id } : {}),
+    ...(union_id !== undefined ? { union_id } : {}),
+  }
+}
+
 /**
  * Normalize and validate an interactive card action callback.
  *
@@ -445,6 +513,7 @@ export function normalizeFeishuCardAction(
     data.tenant_key ??
     ''
 
+  const operatorIds = cardOperatorIds(operatorObj)
   const operatorId =
     operatorObj?.open_id ??
     operatorObj?.operator_id?.open_id ??
@@ -505,6 +574,7 @@ export function normalizeFeishuCardAction(
     tenantKey,
     chatId,
     operatorId,
+    ...(operatorIds !== undefined ? { operatorIds } : {}),
     openId: operatorId,
     openMessageId,
     actionTag,

@@ -3,6 +3,7 @@ import { Context } from '@deepseek-ai/cordis'
 import { SessionId, SessionSeq, type SessionEvent } from '@deepseek-ai/dsh-session'
 import { createToolResultMessage, ToolCallId } from '@deepseek-ai/dsh-llm'
 import type {} from '@deepseek-ai/dsh-tools/types'
+import { mountDirectoryFixture } from '@deepseek-ai/dsh-working-directory-testkit'
 import { PtcRuntime, type PtcRunRequest, type PtcRunResult, type PtcRunSpec } from '@deepseek-ai/dsh-ptc-runtime'
 import { defineTool, RUN_CODE_NAME } from '@deepseek-ai/dsh-tools'
 import ApprovalService, { type ApprovalOutcome } from '@deepseek-ai/dsh-user-approval'
@@ -284,6 +285,7 @@ describe('Private Approval-Context Resolver', () => {
       await ctx.fiber.dispose()
     })
     await mountAgentLoopTestDependencies(ctx, { tools: { mode: 'ptc' } })
+    await mountDirectoryFixture(ctx, process.cwd())
     await ctx.plugin(ScriptableFakeRuntime)
     await ctx.plugin(ApprovalService)
     const harness = await mountAgentLoopTestHarness(ctx)

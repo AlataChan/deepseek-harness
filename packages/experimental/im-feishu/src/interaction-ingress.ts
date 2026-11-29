@@ -5,8 +5,10 @@ import type { TargetTenantId } from './types.ts'
 import { parseTargetTenantId } from './types.ts'
 import type { TenantIpcClient } from './ipc.ts'
 import { OperatorBindingUnavailableError, type IngressService } from './ingress.ts'
-import type { IngressStorage } from './storage.ts'
+import { isRecoverableWriterBusy } from './ipc.ts'
+import { IngressStorage } from './storage.ts'
 import { listInteractionsResponseSchema } from './interaction-protocol.ts'
+import { parseIngressDeliveryKey } from './delivery-identity.ts'
 import { approvalCard, questionCard, parseQuestionForm } from './interaction-cards.ts'
 
 const cardSchema = z.discriminatedUnion('kind', [
@@ -37,6 +39,11 @@ export interface VerifiedInteractionCallback {
   readonly tenantKey: string
   readonly chatId: string
   readonly operatorId: string
+  readonly operatorIds?: {
+    readonly open_id?: string
+    readonly user_id?: string
+    readonly union_id?: string
+  }
   readonly openMessageId: string
   readonly actionTag: string
   readonly actionValue: Record<string, unknown>
@@ -78,48 +85,65 @@ export class InteractionIngress {
   }
 
   private async poll(): Promise<void> {
+    const deferred: unknown[] = []
     for (const delivery of this.storage.listDeliveries()) {
       if (this.closed) return
-      const identity = z.tuple([z.enum(['feishu', 'dingtalk']), z.string(), z.string(), z.string(), z.string(), z.string()])
-        .parse(JSON.parse(delivery.deliveryKey))
-      if (identity[0] !== 'feishu' || !['in_flight', 'unknown'].includes(delivery.status)) continue
-      await this.ingress.withAuthorizedBinding(delivery.deliveryKey, async (binding) => {
-        if (binding.operatorId !== delivery.operatorId || binding.targetTenantId !== delivery.targetTenantId) throw new Error('Interaction binding changed')
-        const runtime = await this.client(parseTargetTenantId(binding.targetTenantId))
-        const pending = await runtime.listInteractions(delivery.deliveryKey, binding.operatorId)
-        const cards = [...pending.approvals.map(card => ({ ...card, kind: 'approval' as const })),
-          ...pending.questions.map(card => ({ ...card, kind: 'question' as const }))]
-        for (const card of cards) {
-          if (this.closed || card.expiresAt <= Date.now()) continue
-          let record = this.cards.get(card.actionId)
-          if (!record) {
-            if (Array.from(this.cards.entries()).length >= this.config.maxRecords) throw new Error('Interaction journal retention exhausted')
-            record = { actionId: card.actionId, deliveryKey: delivery.deliveryKey, operatorId: binding.operatorId,
-              targetTenantId: binding.targetTenantId, card, expiresAt: card.expiresAt,
-              publication: 'pending', messageId: null, decision: 'pending' }
-            await this.cards.put(card.actionId, record)
-          }
-          if (record.deliveryKey !== delivery.deliveryKey || record.operatorId !== binding.operatorId
-            || JSON.stringify(record.card) !== JSON.stringify(card)) throw new Error('Conflicting interaction identity')
-          if (record.publication === 'in_flight') {
-            await this.cards.update(record.actionId, current => ({ ...current, publication: 'unknown' }))
-            continue
-          }
-          if (record.publication !== 'pending') continue
-          const payload = card.kind === 'approval' ? approvalCard(card, this.config.locale) : questionCard(card, this.config.locale)
-          if (Buffer.byteLength(JSON.stringify(payload), 'utf8') > this.config.maxCardBytes) throw new Error('Interaction card exceeds byte limit')
-          await this.cards.update(record.actionId, current => ({ ...current, publication: 'in_flight' }))
-          try {
-            this.assertOpen()
-            const sent = await this.publish(identity[3], payload)
-            await this.cards.update(record.actionId, current => ({ ...current, publication: 'sent', messageId: sent.messageId }))
-          } catch (error) {
-            const failed = z.object({ status: z.literal('failed') }).safeParse(error).success
-            await this.cards.update(record.actionId, current => ({ ...current, publication: failed ? 'failed' : 'unknown' }))
-          }
-        }
-      })
+      const identity = parseIngressDeliveryKey(delivery.deliveryKey)
+      if (identity.provider !== 'feishu' || !['in_flight', 'unknown'].includes(delivery.status)) continue
+      try {
+        await this.pollDelivery(delivery.deliveryKey, identity.chatId)
+      } catch (error) {
+        if (!isRecoverableWriterBusy(error)) throw error
+        deferred.push(error)
+      }
     }
+    if (deferred.length === 1) {
+      const busy = deferred[0]
+      if (busy instanceof Error) throw busy
+      throw new Error('Tenant writer is still draining')
+    }
+    if (deferred.length > 1) throw new AggregateError(deferred, 'Tenant writer is still draining')
+  }
+
+  private pollDelivery(deliveryKey: string, chatId: string): Promise<void> {
+    return this.ingress.withAuthorizedBinding(deliveryKey, async (binding) => {
+      const delivery = this.storage.listDeliveries().find(item => item.deliveryKey === deliveryKey)
+      if (!delivery) return
+      if (binding.operatorId !== delivery.operatorId || binding.targetTenantId !== delivery.targetTenantId) throw new Error('Interaction binding changed')
+      const runtime = await this.client(parseTargetTenantId(binding.targetTenantId))
+      const pending = await runtime.listInteractions(delivery.deliveryKey, binding.operatorId)
+      const cards = [...pending.approvals.map(card => ({ ...card, kind: 'approval' as const })),
+        ...pending.questions.map(card => ({ ...card, kind: 'question' as const }))]
+      for (const card of cards) {
+        if (this.closed || card.expiresAt <= Date.now()) continue
+        let record = this.cards.get(card.actionId)
+        if (!record) {
+          if (Array.from(this.cards.entries()).length >= this.config.maxRecords) throw new Error('Interaction journal retention exhausted')
+          record = { actionId: card.actionId, deliveryKey: delivery.deliveryKey, operatorId: binding.operatorId,
+            targetTenantId: binding.targetTenantId, card, expiresAt: card.expiresAt,
+            publication: 'pending', messageId: null, decision: 'pending' }
+          await this.cards.put(card.actionId, record)
+        }
+        if (record.deliveryKey !== delivery.deliveryKey || record.operatorId !== binding.operatorId
+          || JSON.stringify(record.card) !== JSON.stringify(card)) throw new Error('Conflicting interaction identity')
+        if (record.publication === 'in_flight') {
+          await this.cards.update(record.actionId, current => ({ ...current, publication: 'unknown' }))
+          continue
+        }
+        if (record.publication !== 'pending') continue
+        const payload = card.kind === 'approval' ? approvalCard(card, this.config.locale) : questionCard(card, this.config.locale)
+        if (Buffer.byteLength(JSON.stringify(payload), 'utf8') > this.config.maxCardBytes) throw new Error('Interaction card exceeds byte limit')
+        await this.cards.update(record.actionId, current => ({ ...current, publication: 'in_flight' }))
+        try {
+          this.assertOpen()
+          const sent = await this.publish(chatId, payload)
+          await this.cards.update(record.actionId, current => ({ ...current, publication: 'sent', messageId: sent.messageId }))
+        } catch (error) {
+          const failed = z.object({ status: z.literal('failed') }).safeParse(error).success
+          await this.cards.update(record.actionId, current => ({ ...current, publication: failed ? 'failed' : 'unknown' }))
+        }
+      }
+    })
   }
 
   /**
@@ -148,8 +172,9 @@ export class InteractionIngress {
     try {
       return await this.ingress.withAuthorizedBinding(record.deliveryKey, async (binding) => {
         if (this.closed) return { success: false }
+        const presented = { senderId: action.operatorId, ...(action.operatorIds ? { senderIds: action.operatorIds } : {}) }
         if (binding.provider !== action.provider || binding.appId !== action.appId || binding.tenantId !== action.tenantKey
-          || binding.chatId !== action.chatId || binding.senderId !== action.operatorId
+          || binding.chatId !== action.chatId || !IngressStorage.senderMatches(binding, presented)
           || binding.operatorId !== record.operatorId || binding.targetTenantId !== record.targetTenantId) return { success: false }
         const response = record.card.kind === 'approval' && approval.success
           ? { kind: 'approval' as const, decision: approval.data.decision }
@@ -163,9 +188,11 @@ export class InteractionIngress {
         try {
           const runtime = await this.client(parseTargetTenantId(binding.targetTenantId))
           this.assertOpen()
+          // Family authorization already selected the binding. The runtime actor is the sender stored on the delivery.
+          const deliverySender = parseIngressDeliveryKey(record.deliveryKey).senderId
           const result = await runtime.answerInteraction({ deliveryKey: record.deliveryKey, operatorId: binding.operatorId,
             actionId: id, actor: { provider: action.provider, appId: action.appId, tenantId: action.tenantKey,
-              chatId: action.chatId, senderId: action.operatorId }, response })
+              chatId: action.chatId, senderId: deliverySender }, response })
           await this.cards.update(id, current => ({ ...current, decision: result.accepted ? 'accepted' : 'rejected' }))
           return { success: result.accepted }
         } catch (_error) {

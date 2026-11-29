@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
-import { mkdtemp, rm, symlink, writeFile } from 'node:fs/promises'
+import { fstatSync } from 'node:fs'
+import { mkdtemp, rm, stat, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createConnection, createServer } from 'node:net'
@@ -14,6 +15,13 @@ import {
   TenantIpcSession,
   TenantIpcServer,
   TenantIpcClient,
+  IpcNotAdmittedError,
+  IpcSecondWriterRefusedError,
+  isNotAdmitted,
+  isRecoverableDispatchBusy,
+  isRecoverableWriterBusy,
+  isSecondWriterRefused,
+  readSystemdListeningFd,
   ipcClientMessageSchema,
   type SubmitDeliveryRequest, type GetDeliveryRequest, type CancelDeliveryRequest, type GetApprovalContextRequest,
   type TenantRuntimeIpcHandler,
@@ -24,17 +32,49 @@ import {
 } from '../src/ipc.ts'
 import { mintImSessionRequestId } from '../src/source.ts'
 
+function unusedRouteHandlers(): Pick<TenantRuntimeIpcHandler, 'handleRouteCommand' | 'handleAuthorizeResult' | 'handleSettleResult'> {
+  const unused = (): Promise<never> => Promise.reject(new Error('Unused route operation'))
+  return { handleRouteCommand: unused, handleAuthorizeResult: unused, handleSettleResult: unused }
+}
+
 function parseWire(value: unknown): Record<string, unknown> {
   const text = Buffer.isBuffer(value) ? value.toString('utf8') : z.string().parse(value)
   return z.record(z.string(), z.unknown()).parse(JSON.parse(text.trim()))
 }
 
 describe.skipIf(process.platform === 'win32')('POSIX Unix Domain Socket IPC & Systemd Stream Session', () => {
+  it('recognizes a pre-handshake refusal from a separately bundled client and rejects other failures', () => {
+    const copy = new Error('ERR_SECOND_WRITER_REFUSED: draining')
+    copy.name = 'IpcSecondWriterRefusedError'
+    expect(isSecondWriterRefused(new IpcSecondWriterRefusedError('draining'))).toBe(true)
+    expect(isSecondWriterRefused(copy)).toBe(true)
+    expect(isRecoverableWriterBusy(new AggregateError([copy]))).toBe(true)
+    const later = new Error('[ERR_SECOND_WRITER_REFUSED] already connected')
+    const mismatch = new Error('[ERR_TENANT_MISMATCH] tenant mismatch')
+    expect(isSecondWriterRefused(later)).toBe(false)
+    expect(isSecondWriterRefused(mismatch)).toBe(false)
+    expect(isRecoverableWriterBusy(new AggregateError([copy, mismatch]))).toBe(false)
+
+    const notAdmitted = new IpcNotAdmittedError('Team roster is still initializing')
+    const bundledNotAdmitted = new Error('ERR_NOT_ADMITTED: Team roster is still initializing')
+    bundledNotAdmitted.name = 'IpcNotAdmittedError'
+    const rawNotAdmitted = new Error('[ERR_NOT_ADMITTED] Team roster is still initializing')
+    expect(isNotAdmitted(notAdmitted)).toBe(true)
+    expect(isNotAdmitted(bundledNotAdmitted)).toBe(true)
+    expect(isNotAdmitted(rawNotAdmitted)).toBe(false)
+    expect(isRecoverableWriterBusy(notAdmitted)).toBe(false)
+    expect(isRecoverableDispatchBusy(notAdmitted)).toBe(true)
+    expect(isRecoverableDispatchBusy(bundledNotAdmitted)).toBe(true)
+    expect(isRecoverableDispatchBusy(new AggregateError([copy, bundledNotAdmitted]))).toBe(true)
+    expect(isRecoverableDispatchBusy(new AggregateError([bundledNotAdmitted, mismatch]))).toBe(false)
+  })
+
   it('completes identity handshake and executes prompt delivery, status, and cancel operations', async () => {
     const tempDir = await mkdtemp(join(tmpdir(), 'dsh-ipc-test-'))
     const socketPath = join(tempDir, 'tenant.sock')
 
     const mockHandler: TenantRuntimeIpcHandler = {
+      ...unusedRouteHandlers(),
       handleSubmitDelivery: vi.fn().mockImplementation(async (req: SubmitDeliveryRequest) => {
         const res: SubmitDeliveryResponse = {
           id: req.id,
@@ -139,6 +179,7 @@ describe.skipIf(process.platform === 'win32')('POSIX Unix Domain Socket IPC & Sy
 
     let callCount = 0
     const mockHandler: TenantRuntimeIpcHandler = {
+      ...unusedRouteHandlers(),
       handleSubmitDelivery: vi.fn().mockImplementation(async (req: SubmitDeliveryRequest) => {
         callCount++
         if (callCount === 1) {
@@ -207,6 +248,7 @@ describe.skipIf(process.platform === 'win32')('POSIX Unix Domain Socket IPC & Sy
     const socketPath = join(tempDir, 'tenant.sock')
 
     const mockHandler: TenantRuntimeIpcHandler = {
+      ...unusedRouteHandlers(),
       handleSubmitDelivery: vi.fn(),
       handleGetDelivery: vi.fn(),
       handleCancelDelivery: vi.fn(),
@@ -253,6 +295,7 @@ describe.skipIf(process.platform === 'win32')('POSIX Unix Domain Socket IPC & Sy
     const socketPath = join(tempDir, 'tenant.sock')
 
     const mockHandler: TenantRuntimeIpcHandler = {
+      ...unusedRouteHandlers(),
       handleSubmitDelivery: vi.fn(),
       handleGetDelivery: vi.fn(),
       handleCancelDelivery: vi.fn(),
@@ -279,6 +322,7 @@ describe.skipIf(process.platform === 'win32')('POSIX Unix Domain Socket IPC & Sy
     const socketPath = join(tempDir, 'tenant.sock')
 
     const mockHandler: TenantRuntimeIpcHandler = {
+      ...unusedRouteHandlers(),
       handleSubmitDelivery: vi.fn(),
       handleGetDelivery: vi.fn(),
       handleCancelDelivery: vi.fn(),
@@ -318,6 +362,7 @@ describe.skipIf(process.platform === 'win32')('POSIX Unix Domain Socket IPC & Sy
     const socketPath = join(tempDir, 'tenant.sock')
 
     const mockHandler: TenantRuntimeIpcHandler = {
+      ...unusedRouteHandlers(),
       handleSubmitDelivery: vi.fn(),
       handleGetDelivery: vi.fn(),
       handleCancelDelivery: vi.fn(),
@@ -336,7 +381,7 @@ describe.skipIf(process.platform === 'win32')('POSIX Unix Domain Socket IPC & Sy
       expect(pong1.type).toBe('pong')
 
       // Client 2 connects concurrently to same tenant socket -> rejected with ERR_SECOND_WRITER_REFUSED
-      await expect(client2.connect()).rejects.toThrow(/ERR_SECOND_WRITER_REFUSED/)
+      await expect(client2.connect()).rejects.toBeInstanceOf(IpcSecondWriterRefusedError)
 
       // Client 1 remains connected and healthy
       const pong2 = await client1.ping()
@@ -363,6 +408,7 @@ describe.skipIf(process.platform === 'win32')('POSIX Unix Domain Socket IPC & Sy
     })
 
     const mockHandler: TenantRuntimeIpcHandler = {
+      ...unusedRouteHandlers(),
       handleSubmitDelivery: vi.fn(),
       handleGetDelivery: vi.fn(),
       handleCancelDelivery: vi.fn(),
@@ -415,6 +461,7 @@ describe.skipIf(process.platform === 'win32')('POSIX Unix Domain Socket IPC & Sy
 
     let disconnectedCalled = false
     const mockHandler: TenantRuntimeIpcHandler = {
+      ...unusedRouteHandlers(),
       handleSubmitDelivery: vi.fn(),
       handleGetDelivery: vi.fn(),
       handleCancelDelivery: vi.fn(),
@@ -484,6 +531,7 @@ describe.skipIf(process.platform === 'win32')('POSIX Unix Domain Socket IPC & Sy
 
     let closedCount = 0
     const mockHandler: TenantRuntimeIpcHandler = {
+      ...unusedRouteHandlers(),
       handleSubmitDelivery: vi.fn(),
       handleGetDelivery: vi.fn(),
       handleCancelDelivery: vi.fn(),
@@ -527,6 +575,7 @@ describe.skipIf(process.platform === 'win32')('POSIX Unix Domain Socket IPC & Sy
 
     const handlerCalls: unknown[] = []
     const mockHandler: TenantRuntimeIpcHandler = {
+      ...unusedRouteHandlers(),
       handleSubmitDelivery: vi.fn().mockImplementation(async (r: SubmitDeliveryRequest) => {
         handlerCalls.push(r)
         return {
@@ -671,6 +720,7 @@ describe.skipIf(process.platform === 'win32')('POSIX Unix Domain Socket IPC & Sy
 
     // Handler that hangs to simulate backlog
     const mockHandler: TenantRuntimeIpcHandler = {
+      ...unusedRouteHandlers(),
       handleSubmitDelivery: vi.fn().mockImplementation(() => new Promise(() => {})),
       handleGetDelivery: vi.fn(),
       handleCancelDelivery: vi.fn(),
@@ -742,6 +792,7 @@ describe.skipIf(process.platform === 'win32')('POSIX Unix Domain Socket IPC & Sy
     const socketPath = join(tempDir, 'tenant.sock')
 
     const mockHandler: TenantRuntimeIpcHandler = {
+      ...unusedRouteHandlers(),
       handleSubmitDelivery: vi.fn().mockImplementation(async (r: SubmitDeliveryRequest) => {
         await new Promise(resolve => setTimeout(resolve, 100))
         return {
@@ -812,6 +863,7 @@ describe.skipIf(process.platform === 'win32')('POSIX Unix Domain Socket IPC & Sy
 
     const release = Promise.withResolvers<undefined>()
     const mockHandler: TenantRuntimeIpcHandler = {
+      ...unusedRouteHandlers(),
       handleSubmitDelivery: vi.fn().mockImplementation(async () => {
         await release.promise
         throw new Error('Request cancelled during cleanup')
@@ -866,6 +918,7 @@ describe.skipIf(process.platform === 'win32')('POSIX Unix Domain Socket IPC & Sy
     const symlinkPath = join(tempDir, 'symlink.sock')
 
     const mockHandler: TenantRuntimeIpcHandler = {
+      ...unusedRouteHandlers(),
       handleSubmitDelivery: vi.fn(),
       handleGetDelivery: vi.fn(),
       handleCancelDelivery: vi.fn(),
@@ -904,6 +957,7 @@ describe.skipIf(process.platform === 'win32')('POSIX Unix Domain Socket IPC & Sy
     const socketPath = join(tempDir, 'tenant.sock')
 
     const mockHandler: TenantRuntimeIpcHandler = {
+      ...unusedRouteHandlers(),
       handleSubmitDelivery: vi.fn(),
       handleGetDelivery: vi.fn(),
       handleCancelDelivery: vi.fn(),
@@ -934,6 +988,7 @@ describe.skipIf(process.platform === 'win32')('POSIX Unix Domain Socket IPC & Sy
     const sessionToClient = new PassThrough()
 
     const mockHandler: TenantRuntimeIpcHandler = {
+      ...unusedRouteHandlers(),
       handleSubmitDelivery: vi.fn().mockImplementation(async (r: SubmitDeliveryRequest) => ({
         id: r.id,
         type: 'submit_delivery_ack',
@@ -1005,6 +1060,7 @@ describe.skipIf(process.platform === 'win32')('POSIX Unix Domain Socket IPC & Sy
 
     let handlerFinished = false
     const mockHandler: TenantRuntimeIpcHandler = {
+      ...unusedRouteHandlers(),
       handleSubmitDelivery: vi.fn().mockImplementation(async (r: SubmitDeliveryRequest) => {
         await new Promise(resolve => setTimeout(resolve, 80))
         handlerFinished = true
@@ -1064,6 +1120,7 @@ describe('Tenant IPC shutdown failures', () => {
     const started = Promise.withResolvers<undefined>()
     const release = Promise.withResolvers<undefined>()
     const handler: TenantRuntimeIpcHandler = {
+      ...unusedRouteHandlers(),
       handleSubmitDelivery: vi.fn(), handleCancelDelivery: vi.fn(), handleGetApprovalContext: vi.fn(),
       handleGetDelivery: async (request) => {
         started.resolve(undefined)
@@ -1092,6 +1149,7 @@ describe('Tenant IPC shutdown failures', () => {
     const output = new PassThrough()
     const release = Promise.withResolvers<undefined>()
     const handler: TenantRuntimeIpcHandler = {
+      ...unusedRouteHandlers(),
       handleSubmitDelivery: vi.fn(), handleGetDelivery: vi.fn(), handleCancelDelivery: vi.fn(), handleGetApprovalContext: vi.fn(),
     }
     const session = new TenantIpcSession(input, output, { expectedTenantId: 'tenant', shutdownTimeoutMs: 20 }, handler,
@@ -1104,6 +1162,78 @@ describe('Tenant IPC shutdown failures', () => {
       output.destroy()
     }
   })
+
+  it('releases a resident connection without settling work, then accepts one reattached writer', async () => {
+    const tempDir = await mkdtemp(join(tmpdir(), 'dsh-ipc-resident-'))
+    const socketPath = join(tempDir, 'tenant.sock')
+    let releaseSubmit: () => void = () => {}
+    const submitGate = new Promise<void>((resolve) => { releaseSubmit = resolve })
+    const disconnected = vi.fn(async () => {})
+    const submitDelivery = vi.fn(async (req: SubmitDeliveryRequest) => {
+      await submitGate
+      const res: SubmitDeliveryResponse = {
+        id: req.id, type: 'submit_delivery_ack', deliveryKey: req.deliveryKey,
+        sessionId: 'session-1', requestId: req.requestId, status: 'admitted',
+      }
+      return res
+    })
+    const handler: TenantRuntimeIpcHandler = {
+      ...unusedRouteHandlers(),
+      handleSubmitDelivery: submitDelivery,
+      handleGetDelivery: vi.fn(async (req: GetDeliveryRequest) => {
+        const res: GetDeliveryResponse = {
+          id: req.id, type: 'get_delivery_ack', deliveryKey: req.deliveryKey,
+          reconciliation: { state: 'admitted', requestId: 'req-1', sessionId: 'session-1' },
+        }
+        return res
+      }),
+      handleCancelDelivery: vi.fn(),
+      handleGetApprovalContext: vi.fn(),
+      handleClientDisconnected: disconnected,
+    }
+    const server = new TenantIpcServer({
+      socketPath, expectedTenantId: 'tenant_gamma', expectedWorkspaceId: 'workspace-a', releaseOnDisconnect: true,
+    }, undefined, handler)
+    const endpoint = { socketPath, targetTenantId: 'tenant_gamma', workspaceId: 'workspace-a' }
+    const first = new TenantIpcClient({ ...endpoint, ingressId: 'ingress-1' })
+    const intruder = new TenantIpcClient({ ...endpoint, ingressId: 'ingress-2' })
+    const duringDrain = new TenantIpcClient({ ...endpoint, ingressId: 'ingress-3' })
+    const wrongWorkspace = new TenantIpcClient({ ...endpoint, ingressId: 'ingress-4', workspaceId: 'workspace-b' })
+    await server.listen()
+    try {
+      expect((await stat(socketPath)).mode & 0o777).toBe(0o660)
+      await first.connect()
+      const pending = first.submitDelivery({
+        deliveryKey: 'delivery-1', requestId: 'req-1', operatorId: 'operator-a', prompt: 'hold', sessionId: null,
+      })
+      await vi.waitFor(() => { expect(submitDelivery).toHaveBeenCalledOnce() })
+      await expect(intruder.connect()).rejects.toThrow(/ERR_SECOND_WRITER_REFUSED/)
+      const closed = first.close()
+      await expect(pending).rejects.toThrow(/closed/)
+      await expect(duringDrain.connect()).rejects.toThrow(/already connected or draining/)
+      expect(disconnected).not.toHaveBeenCalled()
+      releaseSubmit()
+      await closed
+      const reattached = new TenantIpcClient({ ...endpoint, ingressId: 'ingress-5' })
+      await vi.waitFor(async () => { expect((await reattached.connect()).workspaceId).toBe('workspace-a') })
+      await expect(reattached.getDelivery('delivery-1')).resolves.toMatchObject({
+        reconciliation: { state: 'admitted', requestId: 'req-1', sessionId: 'session-1' },
+      })
+      await reattached.close()
+      await expect(wrongWorkspace.connect()).rejects.toThrow(/ERR_WORKSPACE_MISMATCH/)
+      expect(disconnected).not.toHaveBeenCalled()
+      await server.close()
+      expect(disconnected).toHaveBeenCalledOnce()
+    } finally {
+      releaseSubmit()
+      await first.close()
+      await intruder.close()
+      await duringDrain.close()
+      await wrongWorkspace.close()
+      await server.close()
+      await rm(tempDir, { recursive: true, force: true })
+    }
+  })
 })
 
 
@@ -1112,6 +1242,7 @@ describe('Tenant IPC output pressure', () => {
     const input = new PassThrough()
     const output = new Writable({ highWaterMark: 1, write(_chunk, _encoding, _callback) { /* Deliberately blocked peer. */ } })
     const handler: TenantRuntimeIpcHandler = {
+      ...unusedRouteHandlers(),
       handleSubmitDelivery: vi.fn(), handleGetDelivery: vi.fn(), handleCancelDelivery: vi.fn(), handleGetApprovalContext: vi.fn(),
     }
     const session = new TenantIpcSession(input, output, { expectedTenantId: 'tenant',
@@ -1123,6 +1254,63 @@ describe('Tenant IPC output pressure', () => {
       expect(output.listenerCount('drain')).toBe(0)
       await session.close()
     } finally { input.destroy(); output.destroy() }
+  })
+})
+
+describe('systemd listening descriptor', () => {
+  function restore(saved: { LISTEN_PID: string | undefined; LISTEN_FDS: string | undefined; LISTEN_FDNAMES: string | undefined }): void {
+    if (saved.LISTEN_PID === undefined) delete process.env.LISTEN_PID
+    else process.env.LISTEN_PID = saved.LISTEN_PID
+    if (saved.LISTEN_FDS === undefined) delete process.env.LISTEN_FDS
+    else process.env.LISTEN_FDS = saved.LISTEN_FDS
+    if (saved.LISTEN_FDNAMES === undefined) delete process.env.LISTEN_FDNAMES
+    else process.env.LISTEN_FDNAMES = saved.LISTEN_FDNAMES
+  }
+
+  it('rejects a descriptor that is not the one systemd socket for this process', () => {
+    const saved = {
+      LISTEN_PID: process.env.LISTEN_PID,
+      LISTEN_FDS: process.env.LISTEN_FDS,
+      LISTEN_FDNAMES: process.env.LISTEN_FDNAMES,
+    }
+    try {
+      delete process.env.LISTEN_PID
+      delete process.env.LISTEN_FDS
+      delete process.env.LISTEN_FDNAMES
+      expect(() => readSystemdListeningFd()).toThrow(/exactly one systemd listening socket/)
+      process.env['LISTEN_PID'] = String(process.pid)
+      process.env['LISTEN_FDS'] = '2'
+      expect(() => readSystemdListeningFd()).toThrow(/exactly one systemd listening socket/)
+      process.env['LISTEN_PID'] = '1'
+      process.env['LISTEN_FDS'] = '1'
+      expect(() => readSystemdListeningFd()).toThrow(/exactly one systemd listening socket/)
+      let openSocket = false
+      try { openSocket = fstatSync(3).isSocket() } catch (error) {
+        if (!(error instanceof Error)) throw error
+        openSocket = false
+      }
+      if (!openSocket) {
+        process.env['LISTEN_PID'] = String(process.pid)
+        process.env['LISTEN_FDS'] = '1'
+        expect(() => readSystemdListeningFd()).toThrow(/not open|not a socket/)
+      }
+    } finally { restore(saved) }
+  })
+
+  it('rejects an ambiguous or unprotected listening endpoint', () => {
+    const handler: TenantRuntimeIpcHandler = {
+      ...unusedRouteHandlers(),
+      handleSubmitDelivery: vi.fn(), handleGetDelivery: vi.fn(), handleCancelDelivery: vi.fn(), handleGetApprovalContext: vi.fn(),
+    }
+    expect(() => new TenantIpcServer({
+      expectedTenantId: 'tenant', socketPath: '/tmp/tenant.sock', listeningFd: 3, releaseOnDisconnect: true,
+    }, undefined, handler)).toThrow(/exactly one of socketPath or listeningFd/)
+    expect(() => new TenantIpcServer({
+      expectedTenantId: 'tenant', listeningFd: 3,
+    }, undefined, handler)).toThrow(/requires releaseOnDisconnect/)
+    expect(() => new TenantIpcServer({
+      expectedTenantId: 'tenant', listeningFd: 1, releaseOnDisconnect: true,
+    }, undefined, handler)).toThrow(/>= 3/)
   })
 })
 
@@ -1138,6 +1326,7 @@ it('drains an IPC input that ended before the runtime finished mounting', async 
   const session = new TenantIpcSession(input, output, { expectedTenantId: 'tenant', shutdownTimeoutMs: 100 }, {
     handleSubmitDelivery: unused, handleGetDelivery: unused,
     handleCancelDelivery: unused, handleGetApprovalContext: unused,
+    ...unusedRouteHandlers(),
   }, disconnected)
   try {
     await vi.waitFor(() => { expect(disconnected).toHaveBeenCalledOnce() }, { timeout: 200 })
