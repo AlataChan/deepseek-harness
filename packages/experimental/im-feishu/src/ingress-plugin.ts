@@ -412,6 +412,7 @@ export async function apply(ctx: Context, rawConfig: IngressPluginRawConfig,
         shouldStop: isShuttingDown,
         expectedBinding,
         storage: noticeStorage,
+        // proxy-exempt: the owner notice queue delegates HTTP delivery to the configured Feishu sender.
         dispatcher: noticeDispatcher,
         resolveBinding: key => storage.getBinding(key),
         onWarning: (message, error) => {

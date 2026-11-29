@@ -304,4 +304,24 @@ Ask composed answerers for structured user input. Return an answer to claim the 
 Types: [Agent](core.md) · [Scoped](scope.md)
 
 Source: [`packages/interaction/user-questions/src/types.ts`](../../packages/interaction/user-questions/src/types.ts)
+
+<a id="user-questionstimed-pending--waterfall"></a>
+
+#### `user-questions/timed-pending` — waterfall
+
+Decide whether a timed question that is still unanswered ends the model turn. Return `concludeTurn: true` to stop before another step, or call `next()` to keep the default, which continues.
+
+```ts cordis-catalog
+/**
+ * Decide whether a timed question that is still unanswered ends the model turn.
+ * Return `concludeTurn: true` to stop before another step, or call `next()` to keep the default, which continues.
+ * @param pending - Live agent and the tool call that is waiting.
+ * @mode waterfall
+ */
+'user-questions/timed-pending'( this: Scoped<Agent>, pending: { agent: Agent; callId: ToolCallId }, next: () => Promise<{ concludeTurn: boolean }>, ): Promise<{ concludeTurn: boolean }>
+```
+
+Types: [Agent](core.md) · [Scoped](scope.md) · [ToolCallId](core.md)
+
+Source: [`packages/interaction/user-questions/src/types.ts`](../../packages/interaction/user-questions/src/types.ts)
 <!-- END GENERATED cordis-surface -->

@@ -509,6 +509,18 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
         parameters: [{ name: 'caller', description: 'exact live Lead Agent.' }, { name: 'request', description: 'squad slug and optional seat-route overrides.' }],
         returns: 'the bound Session and roster.',
       },
+      {
+        signature: 'async provisionReservedRoster( caller: Agent, request: { readonly squadId: InstitutionSquadId readonly seats: readonly { readonly name: string; readonly provider: string; readonly model: string }[] readonly onSeatSpawned?: (seat: { readonly name: string; readonly sessionId: string }) => Promise<void> | void }, ): Promise<readonly { readonly name: string; readonly sessionId: string }[]>',
+        description: 'Spawn missing seats on a Lead that was reserved for one task. This does not write the institution catalog Lead, so the next task can use a fresh Lead.',
+        parameters: [{ name: 'caller', description: 'exact live Lead Agent for this task.' }, { name: 'request', description: 'squad, reserved seat routes, and optional per-seat progress callback.' }],
+        returns: 'Seat names and the session ids the harness assigned.',
+      },
+      {
+        signature: 'async readPersistedTeamView(leadSessionId: SessionId): Promise<TeamView | undefined>',
+        description: 'Project one task\'s Team room without loading, resuming, or mutating an unloaded Lead session. Uses the live view when the Lead is active and folds the persisted log in read-only mode otherwise.',
+        parameters: [{ name: 'leadSessionId', description: 'Reserved Lead session id for one team task.' }],
+        returns: 'Projected roster, task board, and thin interaction edges, or undefined when the Lead log is absent.',
+      },
     ],
   },
   {
@@ -2395,6 +2407,30 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
         returns: 'Probe completion; no message admission or model invocation.',
       },
       {
+        signature: '@Remote async configureParticipantRoom(input: ParticipantRoomEndpointInput): Promise<ParticipantRoomStatus>',
+        description: 'Configure the authenticated TLS 1.3 Linux runtime endpoint for the participant room.',
+        parameters: [{ name: 'input', description: 'HTTPS endpoint URL and optional CA PEM or leaf SHA-256 certificate pin.' }],
+        returns: 'Updated non-secret room configuration status.',
+      },
+      {
+        signature: '@Remote async getParticipantRoomStatus(): Promise<ParticipantRoomStatus>',
+        description: 'Read non-secret status of the desktop participant-room endpoint and pairing.',
+        parameters: [],
+        returns: 'Configured endpoint and persisted non-secret identifiers.',
+      },
+      {
+        signature: '@Remote async beginParticipantRoom(): Promise<{ readonly connectionId: string; readonly code: string; readonly expiresAt: string }>',
+        description: 'Mint a desktop room connection. The operator cookie is not a participant identity.',
+        parameters: [],
+        returns: 'The connection id and the private-chat confirmation code.',
+      },
+      {
+        signature: '@Remote async readParticipantRoom(connectionId?: string, taskId?: string): Promise<DesktopParticipantRoomRead>',
+        description: 'Read the room for the persisted or host-minted connection. A person id is not accepted.',
+        parameters: [{ name: 'connectionId', description: 'Optional explicit connection id returned by `beginParticipantRoom`.' }, { name: 'taskId', description: 'Optional task on that connection.' }],
+        returns: 'The room read, active pairing challenge, unconfigured notice, or denial with no task body.',
+      },
+      {
         signature: 'registerCardConsumer(kind: string, consumer: CardConsumer): () => void',
         description: 'Register a generic card kind on the existing Feishu connection.',
         parameters: [{ name: 'kind', description: 'Explicit card action kind.' }, { name: 'consumer', description: 'Callback receiving normalized SDK identity and the configured binding.' }],
@@ -2902,6 +2938,12 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
         returns: 'Completion of the shared pass; concurrent calls never start duplicate dispatchers.',
       },
       {
+        signature: 'async syncGroupAudience(): Promise<void>',
+        description: 'Fetch authoritative group membership and push it to the registered tenant runtime. When no project group is configured, this is a no-op.',
+        parameters: [],
+        returns: 'Resolution after the runtime records the observation.',
+      },
+      {
         signature: 'withAuthorizedBinding<T>(deliveryKey: string, operation: (binding: OperatorBindingRecord) => Promise<T>): Promise<T>',
         description: 'Serialize live binding administration and card decisions at one ingress authority.',
         parameters: [{ name: 'deliveryKey', description: 'Canonical identity selected from a stored delivery.' }, { name: 'operation', description: 'Bounded work authorized for the current binding.' }],
@@ -2928,9 +2970,27 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
     methods: [
       {
         signature: 'async handleSubmitDelivery(request: SubmitDeliveryRequest): Promise<SubmitDeliveryResponse>',
-        description: 'Admit a fresh delivery once. Existing uncertain receipts return unknown without replay.',
+        description: 'Admit a fresh delivery once. An existing receipt is never followed up again.',
         parameters: [{ name: 'request', description: 'Validated IPC submission.' }],
         returns: 'Admission status correlated with the caller\'s frame ID.',
+      },
+      {
+        signature: 'async commitAcceptedAnswer(request: SubmitDeliveryRequest, decision: Extract<RouteDecision, { kind: \'answer\' }>): Promise<{ readonly nextRequestId: string readonly taskId: string }>',
+        description: 'Persist an accepted answer and link its task before the execution session is opened. A retry of the same delivery reuses the stored request id.',
+        parameters: [{ name: 'request', description: 'Answer delivery.' }, { name: 'decision', description: 'Question and task the host already validated.' }],
+        returns: 'The stable resume request id and task.',
+      },
+      {
+        signature: 'async acceptDurableAnswer(request: SubmitDeliveryRequest, decision: Extract<RouteDecision, { kind: \'answer\' }>): Promise<{ readonly nextRequestId: string readonly taskId: string }>',
+        description: 'Store the accepted answer and the request id that a retry must reuse. The task is not linked here. A crash after this write is recovered from the stored row.',
+        parameters: [{ name: 'request', description: 'Answer delivery.' }, { name: 'decision', description: 'Question and task the host already validated.' }],
+        returns: 'The stable resume request id and task.',
+      },
+      {
+        signature: 'async linkAcceptedAnswer(request: SubmitDeliveryRequest, taskId: string, prompt: string): Promise<void>',
+        description: 'Link the answer delivery to its checklist after the answer row is durable. A second call for the same delivery does not create another task.',
+        parameters: [{ name: 'request', description: 'Answer delivery.' }, { name: 'taskId', description: 'Checklist the answer resumes.' }, { name: 'prompt', description: 'Answer text.' }],
+        returns: 'Resolution after the link is durable.',
       },
       {
         signature: 'ownerOf(agent: Agent): TenantReceiptRecord | undefined',
@@ -2945,20 +3005,68 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
         returns: 'Reconciled durable result or explicit uncertainty.',
       },
       {
+        signature: 'async settleDurableReceipts(): Promise<void>',
+        description: 'Store terminal session outcomes that survived a restart while the receipt was still non-terminal. Live agents are left untouched; their own completion writes the receipt.',
+        parameters: [],
+        returns: 'Resolution after every idle receipt with a durable terminal turn has been stored.',
+      },
+      {
+        signature: 'hasOpenReceipt(): boolean',
+        description: 'Whether any stored receipt is still `admitting` or `admitted`.',
+        parameters: [],
+        returns: 'True when shutdown has not stored a terminal outcome for every receipt.',
+      },
+      {
+        signature: 'async settleProvenClosedReceipts(): Promise<void>',
+        description: 'Store a terminal turn that a resolved agent disposal has already drained. A rejected close is not a reason to call this. A log without a terminal turn is left unchanged.',
+        parameters: [],
+        returns: 'Resolution after every proven terminal receipt is stored.',
+      },
+      {
         signature: 'async handleCancelDelivery(request: CancelDeliveryRequest): Promise<CancelDeliveryResponse>',
         description: 'Cancel only the Agent owned by this delivery and await its settlement.',
         parameters: [{ name: 'request', description: 'Receipt-scoped cancellation.' }],
         returns: 'Actual settlement; absent and uncertain work is never reported cancelled.',
       },
       {
+        signature: 'async handleRouteCommand(request: RouteCommandRequest): Promise<RouteCommandResponse>',
+        description: 'Execute a private route command for the verified project owner.',
+        parameters: [{ name: 'request', description: 'Delivery-bound owner command.' }],
+        returns: 'The published version, a safe import failure notice, or a rejected command.',
+      },
+      {
+        signature: 'async handleAuthorizeResult(request: AuthorizeResultRequest): Promise<AuthorizeResultResponse>',
+        description: 'Recheck the bound audience and current grants before ingress sends a result or intake notice.',
+        parameters: [{ name: 'request', description: 'Delivery, Session, and audience supplied by verified ingress.' }],
+        returns: 'The correlated send decision and any denial reason.',
+      },
+      {
+        signature: 'async handleSettleResult(request: SettleResultRequest): Promise<SettleResultResponse>',
+        description: 'Record the platform outcome and preserve any confirmed clarification reply ID.',
+        parameters: [{ name: 'request', description: 'Delivery outcome and optional platform message ID.' }],
+        returns: 'The correlated task delivery status, or none for a delivery outside task routing.',
+      },
+      {
+        signature: 'handleSyncGroupAudience(request: SyncGroupAudienceRequest): Promise<SyncGroupAudienceResponse>',
+        description: 'Refresh the verified group membership used by the standing-team runtime.',
+        parameters: [{ name: 'request', description: 'Group ID and current membership observation from ingress.' }],
+        returns: 'Whether the team runtime accepted the observation.',
+      },
+      {
         signature: 'handleGetApprovalContext(request: GetApprovalContextRequest): Promise<GetApprovalContextResponse>',
-        description: 'Phase 2 has no trusted interactive responder; raw tool arguments never cross IPC.',
-        parameters: [{ name: 'request', description: 'Context request.' }],
-        returns: 'Explicitly unavailable context.',
+        description: 'Answer approval context lookup for the resident tenant runtime.',
+        parameters: [{ name: 'request', description: 'Ingress lookup for a Session\'s current approval context.' }],
+        returns: 'The correlated response with no desktop approval context.',
+      },
+      {
+        signature: 'async handlePublicationAction(request: PublicationActionRequest): Promise<PublicationActionResponse>',
+        description: 'Handle one Stage 3 widened text publication IPC action when opted in by deployment config.',
+        parameters: [{ name: 'request', description: 'Validated Stage 3 publication action request.' }],
+        returns: 'Correlated publication action acknowledgement.',
       },
       {
         signature: 'handleClientDisconnected(): Promise<void>',
-        description: 'Close admission and cancel owned Agents when the ingress connection ends.',
+        description: 'Close admission and cancel owned Agents. Connection-scoped transports call this on peer close. A resident runtime calls it for process shutdown.',
         parameters: [],
         returns: 'Bounded quiescence and persistence of the owned runtime work.',
       },
@@ -6543,6 +6651,14 @@ export const EVENT_API: readonly EventApiEntry[] = [
     parameters: [{ name: 'request', description: 'pending user-question request.' }],
   },
   {
+    name: 'user-questions/timed-pending',
+    mode: 'waterfall',
+    signature: '\'user-questions/timed-pending\'( this: Scoped<Agent>, pending: { agent: Agent; callId: ToolCallId }, next: () => Promise<{ concludeTurn: boolean }>, ): Promise<{ concludeTurn: boolean }>',
+    summary: 'Decide whether a timed question that is still unanswered ends the model turn.',
+    description: 'Decide whether a timed question that is still unanswered ends the model turn. Return `concludeTurn: true` to stop before another step, or call `next()` to keep the default, which continues.',
+    parameters: [{ name: 'pending', description: 'Live agent and the tool call that is waiting.' }],
+  },
+  {
     name: 'webserver/index-inject',
     mode: 'emit',
     signature: '\'webserver/index-inject\'(table: IndexInjection[]): void',
@@ -7059,6 +7175,14 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export type AuthorizationStatus = \'authorized\' | \'cancelled\';',
   },
   {
+    name: 'AuthorizeResultRequest',
+    declaration: 'export type AuthorizeResultRequest = z.infer<typeof authorizeResultRequestSchema>;',
+  },
+  {
+    name: 'AuthorizeResultResponse',
+    declaration: 'export type AuthorizeResultResponse = z.infer<typeof authorizeResultResponseSchema>;',
+  },
+  {
     name: 'AuxiliaryUsageRecord',
     declaration: 'export interface AuxiliaryUsageRecord {\n    readonly id: string;\n    readonly sessionId: SessionId;\n    readonly seq: number;\n    readonly provider: string;\n    readonly model: string;\n    readonly usage: TokenUsageMetrics;\n    readonly purpose: \'title\' | \'memory_review\' | \'prediction\' | \'summary\' | \'auxiliary\';\n    readonly timestamp: number;\n}',
   },
@@ -7452,7 +7576,7 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   },
   {
     name: 'ContinuableStartSpec',
-    declaration: 'export interface ContinuableStartSpec {\n    readonly provider: string;\n    readonly label: string;\n    readonly childId?: SessionId;\n    readonly request: Omit<SubagentStartRequest, \'label\' | \'signal\' | \'outputSchema\'>;\n    readonly signal: AbortSignal;\n}',
+    declaration: 'export interface ContinuableStartSpec {\n    readonly provider: string;\n    readonly label: string;\n    readonly childId?: SessionId;\n    readonly request: Omit<SubagentStartRequest, \'label\' | \'signal\' | \'outputSchema\'>;\n    readonly signal: AbortSignal;\n    readonly suppressInitialSettlementNotice?: boolean;\n}',
   },
   {
     name: 'ContinuableSubagentDescriptorData',
@@ -7681,6 +7805,10 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   {
     name: 'DesktopMediaConfig',
     declaration: 'export interface DesktopMediaConfig extends MediaRuntimeHomeConfig, MediaBudgetConfig, ImportLimits {\n    readonly pollIntervalMs: number;\n    readonly pollTimeoutMs: number;\n    readonly videoModel: \'MiniMax-H3\' | \'MiniMax-H3-Max\';\n    readonly ttsModel: string;\n    readonly defaultDurationSeconds: number;\n    readonly defaultResolution: \'480P\' | \'768P\' | \'2K\';\n    readonly defaultRatio: \'21:9\' | \'16:9\' | \'4:3\' | \'1:1\' | \'3:4\' | \'9:16\';\n    readonly maxClipCount: number;\n}',
+  },
+  {
+    name: 'DesktopParticipantRoomRead',
+    declaration: 'export type DesktopParticipantRoomRead = ParticipantRoomRead | {\n    readonly kind: \'pairing\';\n    readonly connectionId: string;\n    readonly code: string;\n    readonly expiresAt: string;\n};',
   },
   {
     name: 'DeveloperMessage',
@@ -8860,7 +8988,7 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   },
   {
     name: 'NormalizedFeishuCardAction',
-    declaration: 'export interface NormalizedFeishuCardAction {\n    readonly provider: \'feishu\';\n    readonly appId: string;\n    readonly tenantKey: string;\n    readonly chatId: string;\n    readonly operatorId: string;\n    readonly openId: string;\n    readonly openMessageId: string;\n    readonly actionTag: string;\n    readonly actionName?: string | undefined;\n    readonly actionValue: Record<string, unknown>;\n    readonly formValue?: Record<string, unknown> | undefined;\n    readonly token: string;\n}',
+    declaration: 'export interface NormalizedFeishuCardAction {\n    readonly provider: \'feishu\';\n    readonly appId: string;\n    readonly tenantKey: string;\n    readonly chatId: string;\n    readonly operatorId: string;\n    readonly operatorIds?: {\n        readonly open_id?: string;\n        readonly user_id?: string;\n        readonly union_id?: string;\n    };\n    readonly openId: string;\n    readonly openMessageId: string;\n    readonly actionTag: string;\n    readonly actionName?: string | undefined;\n    readonly actionValue: Record<string, unknown>;\n    readonly formValue?: Record<string, unknown> | undefined;\n    readonly token: string;\n}',
   },
   {
     name: 'ObjectJsonSchema',
@@ -8941,6 +9069,18 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   {
     name: 'ParamDefinition',
     declaration: 'export interface ParamDefinition {\n    readonly name: string;\n    readonly type: \'string\' | \'number\' | \'boolean\';\n    readonly required: boolean;\n    readonly default?: string | number | boolean | undefined;\n    readonly help: string;\n}',
+  },
+  {
+    name: 'ParticipantRoomEndpointInput',
+    declaration: 'export type ParticipantRoomEndpointInput = z.input<typeof participantRoomEndpointInputSchema>;',
+  },
+  {
+    name: 'ParticipantRoomRead',
+    declaration: 'export type ParticipantRoomRead = z.infer<typeof participantRoomReadSchema>;',
+  },
+  {
+    name: 'ParticipantRoomStatus',
+    declaration: 'export interface ParticipantRoomStatus {\n    readonly configured: boolean;\n    readonly endpointUrl: string | null;\n    readonly pairedConnectionId: string | null;\n    readonly selectedTaskId: string | null;\n}',
   },
   {
     name: 'PeerAdmission',
@@ -9263,6 +9403,14 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export interface PtcRunSpec extends PtcRunRequest {\n    cwd: string;\n    timeoutMs: number | null;\n}',
   },
   {
+    name: 'PublicationActionRequest',
+    declaration: 'export type PublicationActionRequest = z.infer<typeof publicationActionRequestSchema>;',
+  },
+  {
+    name: 'PublicationActionResponse',
+    declaration: 'export type PublicationActionResponse = z.infer<typeof publicationActionResponseSchema>;',
+  },
+  {
     name: 'QueryPublicTranscriptOptions',
     declaration: 'export interface QueryPublicTranscriptOptions {\n    readonly discussionId: GroupDiscussionId;\n    readonly callerSeatId?: TeamSeatId | undefined;\n    readonly teamId?: TeamDefinitionId | undefined;\n    readonly limit?: number | undefined;\n    readonly cursor?: string | undefined;\n}',
   },
@@ -9473,6 +9621,18 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   {
     name: 'RoundSlotJournalEntry',
     declaration: 'export interface RoundSlotJournalEntry {\n    readonly slotId: RoundSlotId;\n    readonly roundId: GroupRoundId;\n    readonly slotIndex: number;\n    readonly seatId: TeamSeatId;\n    readonly seatName: string;\n    readonly seatRole: TeamSeatRole;\n    readonly sessionId: SessionId;\n    readonly attemptId: string;\n    readonly status: \'pending\' | \'active\' | SlotTerminalState;\n    readonly committedCursor: number;\n    readonly startedAt?: number | undefined;\n    readonly completedAt?: number | undefined;\n    readonly tokensUsed: number;\n    readonly committedReply?: {\n        readonly text: string;\n        readonly sourceSessionId: SessionId;\n        readonly sourceEventSeq: number;\n    } | undefined;\n    readonly resultMessageId?: GroupMessageId | undefined;\n    readonly error?: string | undefined;\n    readonly executionUncertain?: boolean | undefined;\n    readonly uncertainExplanation?: string | undefined;\n}',
+  },
+  {
+    name: 'RouteCommandRequest',
+    declaration: 'export type RouteCommandRequest = z.infer<typeof routeCommandRequestSchema>;',
+  },
+  {
+    name: 'RouteCommandResponse',
+    declaration: 'export type RouteCommandResponse = z.infer<typeof routeCommandResponseSchema>;',
+  },
+  {
+    name: 'RouteDecision',
+    declaration: 'export type RouteDecision = {\n    readonly kind: \'refresh\';\n} | {\n    readonly kind: \'reject\';\n    readonly reason: string;\n} | {\n    readonly kind: \'task\';\n    readonly operation: \'new\' | \'continue\';\n    readonly prompt: string;\n    readonly route: \'new\' | \'continue\';\n    readonly taskId?: string;\n    readonly nextRequestId?: string;\n    readonly execution?: \'team\';\n} | {\n    readonly kind: \'withhold\';\n    readonly prompt: string;\n    readonly notice: string;\n} | {\n    readonly kind: \'conversation\';\n    readonly route: \'conversation\' | \'status\' | \'recall\';\n    readonly prompt: string;\n    readonly notice?: string;\n} | {\n    readonly kind: \'clarify\';\n    readonly choices: readonly VisibleTaskChoice[];\n} | {\n    readonly kind: \'answer\';\n    readonly questionId: string;\n    readonly taskId: string;\n    readonly prompt: string;\n};',
   },
   {
     name: 'RoutePrecedenceSource',
@@ -10503,6 +10663,14 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export interface SettingsSecretView {\n    path: string[];\n    set: boolean;\n}',
   },
   {
+    name: 'SettleResultRequest',
+    declaration: 'export type SettleResultRequest = z.infer<typeof settleResultRequestSchema>;',
+  },
+  {
+    name: 'SettleResultResponse',
+    declaration: 'export type SettleResultResponse = z.infer<typeof settleResultResponseSchema>;',
+  },
+  {
     name: 'ShellExecRequest',
     declaration: 'export interface ShellExecRequest {\n    command: string;\n    workdir?: string | undefined;\n    timeoutMs?: number | undefined;\n    onExpiry?: ShellExpiryPolicy | undefined;\n    stdoutMaxBytes?: number | undefined;\n    signal?: AbortSignal | undefined;\n    stdin?: string | undefined;\n    env?: Record<string, string> | undefined;\n    dshEnv?: DshEnvironment | undefined;\n    sandboxPolicy?: SandboxExecutionPolicy | undefined;\n}',
   },
@@ -10636,7 +10804,7 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   },
   {
     name: 'SpawnTeammateRequest',
-    declaration: 'export interface SpawnTeammateRequest {\n    readonly name: string;\n    readonly description: string;\n    readonly prompt: ContentBlock[];\n    readonly context: \'fresh\' | \'fork\';\n    readonly provider: string;\n    readonly agentOptions?: AgentOptions;\n    readonly signal: AbortSignal;\n}',
+    declaration: 'export interface SpawnTeammateRequest {\n    readonly name: string;\n    readonly description: string;\n    readonly prompt: ContentBlock[];\n    readonly context: \'fresh\' | \'fork\';\n    readonly provider: string;\n    readonly agentOptions?: AgentOptions;\n    readonly suppressInitialSettlementNotice?: boolean;\n    readonly signal: AbortSignal;\n}',
   },
   {
     name: 'SpawnTeammateResult',
@@ -10929,6 +11097,14 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   {
     name: 'SurfaceSnapshot',
     declaration: 'export interface SurfaceSnapshot {\n    readonly generation: number;\n    readonly tree: readonly SerializedNode[] | null;\n}',
+  },
+  {
+    name: 'SyncGroupAudienceRequest',
+    declaration: 'export type SyncGroupAudienceRequest = z.infer<typeof syncGroupAudienceRequestSchema>;',
+  },
+  {
+    name: 'SyncGroupAudienceResponse',
+    declaration: 'export type SyncGroupAudienceResponse = z.infer<typeof syncGroupAudienceResponseSchema>;',
   },
   {
     name: 'SystemMessage',
@@ -11557,6 +11733,10 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   {
     name: 'VerifiedWebhookDelivery',
     declaration: 'export interface VerifiedWebhookDelivery<K extends string = string> {\n    readonly kind: K;\n    readonly source: WebhookSourceId;\n    readonly deliveryId: WebhookDeliveryId;\n    readonly event: WebhookEventOf<K>;\n    readonly receivedAt: number;\n}',
+  },
+  {
+    name: 'VisibleTaskChoice',
+    declaration: 'export interface VisibleTaskChoice {\n    readonly taskId: string;\n    readonly title: string;\n    readonly state: string;\n}',
   },
   {
     name: 'WebFetchBody',

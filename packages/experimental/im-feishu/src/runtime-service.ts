@@ -1137,6 +1137,11 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
     }
   }
 
+  /**
+   * Recheck the bound audience and current grants before ingress sends a result or intake notice.
+   * @param request - Delivery, Session, and audience supplied by verified ingress.
+   * @returns The correlated send decision and any denial reason.
+   */
   async handleAuthorizeResult(request: AuthorizeResultRequest): Promise<AuthorizeResultResponse> {
     if (request.purpose === 'intake') {
       let allowed = false
@@ -1220,6 +1225,11 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
     }
   }
 
+  /**
+   * Record the platform outcome and preserve any confirmed clarification reply ID.
+   * @param request - Delivery outcome and optional platform message ID.
+   * @returns The correlated task delivery status, or none for a delivery outside task routing.
+   */
   async handleSettleResult(request: SettleResultRequest): Promise<SettleResultResponse> {
     if (request.messageId !== null) await this.routes?.clarifications.noteReply(request.deliveryKey, request.messageId)
     if (this.teams?.byDelivery(request.deliveryKey)) return this.settleTeam(request)
@@ -1237,6 +1247,11 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
     return { id: request.id, type: 'settle_result_ack', deliveryKey: request.deliveryKey, status }
   }
 
+  /**
+   * Refresh the verified group membership used by the standing-team runtime.
+   * @param request - Group ID and current membership observation from ingress.
+   * @returns Whether the team runtime accepted the observation.
+   */
   handleSyncGroupAudience(request: SyncGroupAudienceRequest): Promise<SyncGroupAudienceResponse> {
     const accepted = this.teams?.recordIngressAudience(request.chatId, request.observation) ?? false
     return Promise.resolve({
@@ -1359,6 +1374,11 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
     }
   }
 
+  /**
+   * Answer approval context lookup for the resident tenant runtime.
+   * @param request - Ingress lookup for a Session's current approval context.
+   * @returns The correlated response with no desktop approval context.
+   */
   handleGetApprovalContext(request: GetApprovalContextRequest): Promise<GetApprovalContextResponse> {
     return Promise.resolve({ id: request.id, type: 'get_approval_context_ack', sessionId: request.sessionId, context: null })
   }

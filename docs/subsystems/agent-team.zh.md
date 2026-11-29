@@ -302,9 +302,26 @@ async readInstitutionCatalog(): Promise<InstitutionCatalogFile>
  * @returns the bound Session and roster.
  */
 async ensureInstitutionSquad(caller: Agent, request: EnsureInstitutionSquadRequest): Promise<EnsureInstitutionSquadResult>
+
+/**
+ * Spawn missing seats on a Lead that was reserved for one task.
+ * This does not write the institution catalog Lead, so the next task can use a fresh Lead.
+ * @param caller - exact live Lead Agent for this task.
+ * @param request - squad, reserved seat routes, and optional per-seat progress callback.
+ * @returns Seat names and the session ids the harness assigned.
+ */
+async provisionReservedRoster( caller: Agent, request: { readonly squadId: InstitutionSquadId readonly seats: readonly { readonly name: string; readonly provider: string; readonly model: string }[] readonly onSeatSpawned?: (seat: { readonly name: string; readonly sessionId: string }) => Promise<void> | void }, ): Promise<readonly { readonly name: string; readonly sessionId: string }[]>
+
+/**
+ * Project one task's Team room without loading, resuming, or mutating an unloaded Lead session.
+ * Uses the live view when the Lead is active and folds the persisted log in read-only mode otherwise.
+ * @param leadSessionId - Reserved Lead session id for one team task.
+ * @returns Projected roster, task board, and thin interaction edges, or undefined when the Lead log is absent.
+ */
+async readPersistedTeamView(leadSessionId: SessionId): Promise<TeamView | undefined>
 ```
 
-Types: [Agent](core.zh.md)
+Types: [Agent](core.zh.md) · [SessionId](core.zh.md)
 
 Source: [`packages/experimental/agent-team/src/index.ts`](../../packages/experimental/agent-team/src/index.ts)
 

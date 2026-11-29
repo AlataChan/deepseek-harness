@@ -55,6 +55,33 @@ Remote service with two independently owned channel controllers.
  */
 @Remote async test(channel: ImChannel): Promise<ImSnapshot>
 
+/**
+ * Configure the authenticated TLS 1.3 Linux runtime endpoint for the participant room.
+ * @param input - HTTPS endpoint URL and optional CA PEM or leaf SHA-256 certificate pin.
+ * @returns Updated non-secret room configuration status.
+ */
+@Remote async configureParticipantRoom(input: ParticipantRoomEndpointInput): Promise<ParticipantRoomStatus>
+
+/**
+ * Read non-secret status of the desktop participant-room endpoint and pairing.
+ * @returns Configured endpoint and persisted non-secret identifiers.
+ */
+@Remote async getParticipantRoomStatus(): Promise<ParticipantRoomStatus>
+
+/**
+ * Mint a desktop room connection. The operator cookie is not a participant identity.
+ * @returns The connection id and the private-chat confirmation code.
+ */
+@Remote async beginParticipantRoom(): Promise<{ readonly connectionId: string; readonly code: string; readonly expiresAt: string }>
+
+/**
+ * Read the room for the persisted or host-minted connection. A person id is not accepted.
+ * @param connectionId - Optional explicit connection id returned by `beginParticipantRoom`.
+ * @param taskId - Optional task on that connection.
+ * @returns The room read, active pairing challenge, unconfigured notice, or denial with no task body.
+ */
+@Remote async readParticipantRoom(connectionId?: string, taskId?: string): Promise<DesktopParticipantRoomRead>
+
 /** Register a generic card kind on the existing Feishu connection.
  * @param kind - Explicit card action kind.
  * @param consumer - Callback receiving normalized SDK identity and the configured binding.
@@ -91,6 +118,13 @@ handleIncomingMessage(event: IncomingImMessage): Promise<IngressAcceptResult>
 dispatchPending(): Promise<void>
 
 /**
+ * Fetch authoritative group membership and push it to the registered tenant runtime.
+ * When no project group is configured, this is a no-op.
+ * @returns Resolution after the runtime records the observation.
+ */
+async syncGroupAudience(): Promise<void>
+
+/**
  * Serialize live binding administration and card decisions at one ingress authority.
  * @param deliveryKey - Canonical identity selected from a stored delivery.
  * @param operation - Bounded work authorized for the current binding.
@@ -122,11 +156,39 @@ Race-safe tenant admission using public Agent and Session methods.
 
 ```ts cordis-catalog
 /**
- * Admit a fresh delivery once. Existing uncertain receipts return unknown without replay.
+ * Admit a fresh delivery once. An existing receipt is never followed up again.
  * @param request - Validated IPC submission.
  * @returns Admission status correlated with the caller's frame ID.
  */
 async handleSubmitDelivery(request: SubmitDeliveryRequest): Promise<SubmitDeliveryResponse>
+
+/**
+ * Persist an accepted answer and link its task before the execution session is opened.
+ * A retry of the same delivery reuses the stored request id.
+ * @param request - Answer delivery.
+ * @param decision - Question and task the host already validated.
+ * @returns The stable resume request id and task.
+ */
+async commitAcceptedAnswer(request: SubmitDeliveryRequest, decision: Extract<RouteDecision, { kind: 'answer' }>): Promise<{ readonly nextRequestId: string readonly taskId: string }>
+
+/**
+ * Store the accepted answer and the request id that a retry must reuse.
+ * The task is not linked here. A crash after this write is recovered from the stored row.
+ * @param request - Answer delivery.
+ * @param decision - Question and task the host already validated.
+ * @returns The stable resume request id and task.
+ */
+async acceptDurableAnswer(request: SubmitDeliveryRequest, decision: Extract<RouteDecision, { kind: 'answer' }>): Promise<{ readonly nextRequestId: string readonly taskId: string }>
+
+/**
+ * Link the answer delivery to its checklist after the answer row is durable.
+ * A second call for the same delivery does not create another task.
+ * @param request - Answer delivery.
+ * @param taskId - Checklist the answer resumes.
+ * @param prompt - Answer text.
+ * @returns Resolution after the link is durable.
+ */
+async linkAcceptedAnswer(request: SubmitDeliveryRequest, taskId: string, prompt: string): Promise<void>
 
 /**
  * Resolve the current owned delivery for an exact live Agent instance.
@@ -143,6 +205,26 @@ ownerOf(agent: Agent): TenantReceiptRecord | undefined
 async handleGetDelivery(request: GetDeliveryRequest): Promise<GetDeliveryResponse>
 
 /**
+ * Store terminal session outcomes that survived a restart while the receipt was still non-terminal.
+ * Live agents are left untouched; their own completion writes the receipt.
+ * @returns Resolution after every idle receipt with a durable terminal turn has been stored.
+ */
+async settleDurableReceipts(): Promise<void>
+
+/**
+ * Whether any stored receipt is still `admitting` or `admitted`.
+ * @returns True when shutdown has not stored a terminal outcome for every receipt.
+ */
+hasOpenReceipt(): boolean
+
+/**
+ * Store a terminal turn that a resolved agent disposal has already drained.
+ * A rejected close is not a reason to call this. A log without a terminal turn is left unchanged.
+ * @returns Resolution after every proven terminal receipt is stored.
+ */
+async settleProvenClosedReceipts(): Promise<void>
+
+/**
  * Cancel only the Agent owned by this delivery and await its settlement.
  * @param request - Receipt-scoped cancellation.
  * @returns Actual settlement; absent and uncertain work is never reported cancelled.
@@ -150,14 +232,51 @@ async handleGetDelivery(request: GetDeliveryRequest): Promise<GetDeliveryRespons
 async handleCancelDelivery(request: CancelDeliveryRequest): Promise<CancelDeliveryResponse>
 
 /**
- * Phase 2 has no trusted interactive responder; raw tool arguments never cross IPC.
- * @param request - Context request.
- * @returns Explicitly unavailable context.
+ * Execute a private route command for the verified project owner.
+ * @param request - Delivery-bound owner command.
+ * @returns The published version, a safe import failure notice, or a rejected command.
+ */
+async handleRouteCommand(request: RouteCommandRequest): Promise<RouteCommandResponse>
+
+/**
+ * Recheck the bound audience and current grants before ingress sends a result or intake notice.
+ * @param request - Delivery, Session, and audience supplied by verified ingress.
+ * @returns The correlated send decision and any denial reason.
+ */
+async handleAuthorizeResult(request: AuthorizeResultRequest): Promise<AuthorizeResultResponse>
+
+/**
+ * Record the platform outcome and preserve any confirmed clarification reply ID.
+ * @param request - Delivery outcome and optional platform message ID.
+ * @returns The correlated task delivery status, or none for a delivery outside task routing.
+ */
+async handleSettleResult(request: SettleResultRequest): Promise<SettleResultResponse>
+
+/**
+ * Refresh the verified group membership used by the standing-team runtime.
+ * @param request - Group ID and current membership observation from ingress.
+ * @returns Whether the team runtime accepted the observation.
+ */
+handleSyncGroupAudience(request: SyncGroupAudienceRequest): Promise<SyncGroupAudienceResponse>
+
+/**
+ * Answer approval context lookup for the resident tenant runtime.
+ * @param request - Ingress lookup for a Session's current approval context.
+ * @returns The correlated response with no desktop approval context.
  */
 handleGetApprovalContext(request: GetApprovalContextRequest): Promise<GetApprovalContextResponse>
 
 /**
- * Close admission and cancel owned Agents when the ingress connection ends.
+ * Handle one Stage 3 widened text publication IPC action when opted in by deployment config.
+ *
+ * @param request - Validated Stage 3 publication action request.
+ * @returns Correlated publication action acknowledgement.
+ */
+async handlePublicationAction(request: PublicationActionRequest): Promise<PublicationActionResponse>
+
+/**
+ * Close admission and cancel owned Agents.
+ * Connection-scoped transports call this on peer close. A resident runtime calls it for process shutdown.
  * @returns Bounded quiescence and persistence of the owned runtime work.
  */
 handleClientDisconnected(): Promise<void>

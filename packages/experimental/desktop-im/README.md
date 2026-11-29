@@ -37,11 +37,16 @@ Configuration files live under `$DSH_HOME/profiles/desktop/im/`. One desktop Hos
 
 ### Remote data
 
+The Participant Room Host uses the optional `ctx.imParticipantRoom` port when the team runtime shares its process. For a separate runtime, it uses the configured TLS endpoint and verifies participant pairing before reading task results.
+
 | Type | Meaning |
 |---|---|
 | `ImChannel` | Feishu or DingTalk channel selector |
 | `ConnectionConfig` | Non-secret app, operator, workspace and model settings |
 | `ImSnapshot` | Saved configuration, enabled choice, secret presence, socket phase and sanitized error category |
+| `ParticipantRoomEndpointInput` | TLS endpoint and optional certificate, fingerprint and timeout |
+| `ParticipantRoomStatus` | Endpoint configuration, paired connection and selected task |
+| `DesktopParticipantRoomRead` | Authorized task view, pairing prompt or access status |
 
 <a id="model-experience"></a>
 ## Model Experience

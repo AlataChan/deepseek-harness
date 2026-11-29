@@ -37,11 +37,16 @@ kind: "package-bundle"
 
 ### 远程数据
 
+团队运行时与 Host 同进程时，参与者房间使用可选的 `ctx.imParticipantRoom` 接口。运行时单独部署时，Host 使用配置的 TLS 端点，并在读取任务结果前验证参与者配对。
+
 | 类型 | 含义 |
 |---|---|
 | `ImChannel` | 飞书或钉钉渠道选择 |
 | `ConnectionConfig` | 不含密钥的应用、操作者、工作目录和模型配置 |
 | `ImSnapshot` | 已保存配置、启用状态、密钥是否存在、连接阶段及脱敏错误类别 |
+| `ParticipantRoomEndpointInput` | TLS 端点，以及可选的证书、指纹和超时 |
+| `ParticipantRoomStatus` | 端点配置、已绑定连接和所选任务 |
+| `DesktopParticipantRoomRead` | 已授权的任务视图、绑定提示或访问状态 |
 
 <a id="model-experience"></a>
 ## 模型体验

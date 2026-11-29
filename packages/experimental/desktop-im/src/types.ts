@@ -1,5 +1,11 @@
 /** Browser-safe desktop IM settings and status types. */
 
+export type {
+  DesktopParticipantRoomRead,
+  ParticipantRoomEndpointInput,
+  ParticipantRoomStatus,
+} from './participant-room-store.ts'
+
 /** Platform selected by the local operator. */
 export type ImChannel = 'feishu' | 'dingtalk'
 
