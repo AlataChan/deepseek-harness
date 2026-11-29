@@ -351,6 +351,8 @@
       "@deepseek-ai/dsh-sdk-jsonrpc-server": ["./packages/sdk/server/src"],
       "@deepseek-ai/dsh-experimental-agent-team": ["./packages/experimental/agent-team/src"],
       "@deepseek-ai/dsh-experimental-auto-review": ["./packages/experimental/auto-review/src"],
+      "@deepseek-ai/dsh-experimental-agent-flow": ["./packages/experimental/agent-flow/src"],
+      "@deepseek-ai/dsh-experimental-agent-flow/plugin": ["./packages/experimental/agent-flow/src/plugin.ts"],
       "@deepseek-ai/dsh-experimental-im-feishu": ["./packages/experimental/im-feishu/src"],
       "@deepseek-ai/dsh-experimental-im-feishu/card-channel": ["./packages/experimental/im-feishu/src/card-channel.ts"],
       "@deepseek-ai/dsh-experimental-im-feishu/desktop": ["./packages/experimental/im-feishu/src/desktop.ts"],

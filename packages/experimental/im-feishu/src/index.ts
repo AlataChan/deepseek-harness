@@ -106,6 +106,7 @@ export {
   TenantRuntimeService,
   type AgentSessionProvider,
   type TenantRuntimeConfig,
+  type ChecklistFlowRuntimeHooks,
 } from './runtime-service.ts'
 
 export {

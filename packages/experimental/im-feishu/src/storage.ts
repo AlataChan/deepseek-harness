@@ -103,6 +103,8 @@ export const tenantReceiptSchema = z.object({
   sessionId: z.string().min(1),
   requestId: z.string().regex(UUID_REGEX, 'Must be valid UUID'),
   operatorId: z.string().min(1),
+  /** Optional durable execution mode written atomically on initial admission; absent means legacy plain-agent delivery. */
+  executionMode: z.enum(['agent', 'checklist_flow']).optional(),
   status: z.enum(['admitting', 'admitted', 'completed', 'failed', 'cancelled']),
   createdAt: z.string().min(1),
   updatedAt: z.string().min(1),
@@ -736,6 +738,7 @@ export class TenantReceiptStorage {
     readonly sessionId: string
     readonly requestId: string
     readonly operatorId: string
+    readonly executionMode?: 'agent' | 'checklist_flow' | undefined
   }): Promise<TenantReceiptRecord> {
     const inFlight = this.inFlightReceipts.get(params.deliveryKey)
     if (inFlight) {
@@ -755,16 +758,18 @@ export class TenantReceiptStorage {
     readonly sessionId: string
     readonly requestId: string
     readonly operatorId: string
+    readonly executionMode?: 'agent' | 'checklist_flow' | undefined
   }): Promise<TenantReceiptRecord> {
     const existing = this.receiptsTable.get(params.deliveryKey)
     if (existing) {
       if (
         existing.sessionId !== params.sessionId ||
         existing.requestId !== params.requestId ||
-        existing.operatorId !== params.operatorId
+        existing.operatorId !== params.operatorId ||
+        (existing.executionMode ?? 'agent') !== (params.executionMode ?? 'agent')
       ) {
         throw new Error(
-          `Conflicting receipt identity for key ${params.deliveryKey}: existing session=${existing.sessionId}, request=${existing.requestId}, operator=${existing.operatorId}; incoming session=${params.sessionId}, request=${params.requestId}, operator=${params.operatorId}`,
+          `Conflicting receipt identity for key ${params.deliveryKey}: existing session=${existing.sessionId}, request=${existing.requestId}, operator=${existing.operatorId}, mode=${existing.executionMode ?? 'agent'}; incoming session=${params.sessionId}, request=${params.requestId}, operator=${params.operatorId}, mode=${params.executionMode ?? 'agent'}`,
         )
       }
       return existing
@@ -776,6 +781,7 @@ export class TenantReceiptStorage {
       sessionId: params.sessionId,
       requestId: params.requestId,
       operatorId: params.operatorId,
+      ...(params.executionMode !== undefined ? { executionMode: params.executionMode } : {}),
       status: 'admitting',
       createdAt: now,
       updatedAt: now,

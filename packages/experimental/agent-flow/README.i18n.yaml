@@ -1,0 +1,52 @@
+# Bilingual-pair consistency record for README.md (docs/i18n/README.md): per heading
+# section, a hash of its English and Chinese blocks outside code blocks and generated regions.
+# After editing either side, bring the other along and re-record with:
+#   pnpm run verify-translation-pairing --write packages/experimental/agent-flow/README.md
+/:
+  en: 8e982dd114f47fb0
+  zh: 4bf71ef74f220dde
+/deepseek-ai-dsh-experimental-agent-flow:
+  en: 304b987d2b0f7459
+  zh: eaef747c6309e7fa
+/deepseek-ai-dsh-experimental-agent-flow/summary:
+  en: a1c2de9214ff53b0
+  zh: dc3a3b9bc217e227
+/deepseek-ai-dsh-experimental-agent-flow/table-of-contents:
+  en: d6ab052bc0f9e37a
+  zh: d2081ed5179e9e8b
+/deepseek-ai-dsh-experimental-agent-flow/use-this-package:
+  en: bbff250eba0f1b89
+  zh: 0a618f05cc88ee2b
+/deepseek-ai-dsh-experimental-agent-flow/use-this-package/when-to-use-it:
+  en: f4b6afcf32e6ae11
+  zh: ce062ea66815d3d7
+/deepseek-ai-dsh-experimental-agent-flow/use-this-package/entry-point:
+  en: d6d30d3aea5b90ba
+  zh: 50464b846826188a
+/deepseek-ai-dsh-experimental-agent-flow/understand-the-implementation:
+  en: f9ff8fbbc4a83d26
+  zh: 0eb69383ab7039c1
+/deepseek-ai-dsh-experimental-agent-flow/sqlite-persistence-review:
+  en: af33cb389e6051ac
+  zh: 62f960649eb5a32c
+/deepseek-ai-dsh-experimental-agent-flow/model-experience:
+  en: 215e7ba838619b7b
+  zh: a311da3843709f90
+/deepseek-ai-dsh-experimental-agent-flow/model-experience/pinned-checklist-analysis-prompt:
+  en: 0a01245dbe6c16fe
+  zh: fff238ad638f0ed1
+/deepseek-ai-dsh-experimental-agent-flow/model-experience/pinned-checklist-analysis-prompt/what-the-model-sees:
+  en: dd4c205745a31664
+  zh: ec4d58f23bb623ad
+/deepseek-ai-dsh-experimental-agent-flow/model-experience/pinned-checklist-analysis-prompt/token-effect:
+  en: 429c87392c28c9b2
+  zh: 0056f6b598154f80
+/deepseek-ai-dsh-experimental-agent-flow/model-experience/pinned-checklist-analysis-prompt/kv-cache-effect:
+  en: 40381b240a16567a
+  zh: f5ce2b88f0b845ac
+/deepseek-ai-dsh-experimental-agent-flow/known-limitations-and-deferred-work:
+  en: 5e107e5a0dbb74f0
+  zh: 557378a201be12d1
+/deepseek-ai-dsh-experimental-agent-flow/known-limitations-and-deferred-work/dev-note:
+  en: e67f633dc6fe7773
+  zh: 83780964e5de2f54

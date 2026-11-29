@@ -54,6 +54,9 @@
       "path": "../../boot/cmdline"
     },
     {
+      "path": "../agent-flow"
+    },
+    {
       "path": "../im-dingtalk"
     },
     {

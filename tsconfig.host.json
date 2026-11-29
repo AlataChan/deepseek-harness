@@ -388,6 +388,7 @@
     { "path": "./packages/interaction/user-approval" },
     { "path": "./packages/interaction/permission-presets" },
     { "path": "./packages/experimental/auto-review" },
+    { "path": "./packages/experimental/agent-flow" },
     { "path": "./packages/experimental/im-feishu" },
     { "path": "./packages/experimental/im-dingtalk" },
     { "path": "./packages/experimental/im-service-bundle" },

@@ -10,6 +10,16 @@ import type {} from '@deepseek-ai/dsh-cmdline'
 import type {} from '@deepseek-ai/dsh-session-persistence'
 import type {} from '@deepseek-ai/dsh-tools'
 import type {} from '@deepseek-ai/dsh-llm'
+import type {} from '@deepseek-ai/dsh-experimental-agent-flow/plugin'
+import {
+  agentFlowDomainSpec,
+  AgentFlowStore,
+  checklistFlowConfigSchema,
+  confineFlowPath,
+  FlowPathDeniedError,
+  QingheChecklistFlowRunner,
+  type FlowAuthorityHooks,
+} from '@deepseek-ai/dsh-experimental-agent-flow'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { identifierFamilies, personKey, TaskAdmissionError } from './person-identity.ts'
 import { ClarificationStore, clarificationDomainSpec } from './clarification-store.ts'
@@ -23,7 +33,7 @@ import { TeamExecution, teamDomainSpec, type TeamRoomProjection, type TeamRoster
 import { openParticipantRoom } from './participant-room-gateway.ts'
 import { ParticipantRoomTlsServer, participantRoomTlsConfigSchema } from './participant-room-tls.ts'
 import { TenantReceiptStorage, tenantReceiptDomainSpec } from './storage.ts'
-import { TenantRuntimeService, type PrivateRouteServices, type TeamSessionHooks } from './runtime-service.ts'
+import { TenantRuntimeService, type ChecklistFlowRuntimeHooks, type PrivateRouteServices, type TeamSessionHooks } from './runtime-service.ts'
 import { emitFatalDiagnostic } from './fatal-diagnostics.ts'
 import { IpcNotAdmittedError, TenantIpcSession, TenantIpcServer, readSystemdListeningFd, type TenantRuntimeIpcHandler,
   DEFAULT_HANDSHAKE_TIMEOUT_MS, DEFAULT_REQUEST_TIMEOUT_MS, MAX_FRAME_BYTES,
@@ -145,8 +155,12 @@ export const runtimePluginConfigSchema = z.object({
   }).strict().optional(),
   /** Opt-in Stage 3 widened text publication policy; omitted keeps Stage 1/2 defaults unchanged. */
   publication: runtimePublicationConfigSchema.optional(),
+  /** Opt-in M3 versioned linear Qinghe checklist Flow; omitted keeps plain private task execution. */
+  checklistFlow: checklistFlowConfigSchema.optional(),
 }).strict().refine(config => !config.team || (config.assistant !== undefined && config.project !== undefined),
   'Team roster requires an assistant and a project')
+  .refine(config => !config.checklistFlow?.enabled || (config.assistant !== undefined && config.project !== undefined),
+    'Checklist flow requires assistant and project configuration')
   .refine(config => !config.publication || (config.assistant !== undefined && config.project !== undefined && config.team !== undefined),
     'Stage 3 publication requires assistant, project, and team configuration')
   .refine(config => !config.team || config.team.audienceSource !== 'file' || config.team.audiencePath !== undefined,
@@ -187,6 +201,9 @@ export async function apply(ctx: Context, rawConfig: RuntimePluginRawConfig): Pr
   }
   if (config.interactions && (!ctx.get('approval') || !ctx.get('userQuestions') || !ctx.get('tools'))) {
     throw new Error('IM interactions require approval, userQuestions and tools services')
+  }
+  if (config.checklistFlow?.enabled && config.checklistFlow.executor === 'workflow-engine' && !ctx.get('workflowEngine')) {
+    throw new Error("IM runtime checklistFlow executor 'workflow-engine' requires WorkflowEngine, but ctx.workflowEngine is unavailable")
   }
   const lease = await ImWriterLease.acquire(config.stateDirectory)
   let session: TenantIpcSession | undefined
@@ -363,13 +380,17 @@ export async function apply(ctx: Context, rawConfig: RuntimePluginRawConfig): Pr
         await roomTlsServer.listen()
       }
     }
+    let flowStore: AgentFlowStore | undefined
     if (tasks) {
       const authority = tasks
       const boundTeams = teamExecution
       ctx.effect(() => ctx.on('tools/pre-execute', async (exec, next) => {
         const sessionId = exec.agent?.session.id
         const parentId = exec.agent?.session.header.parentSession
-        const task = sessionId === undefined ? undefined : authority.taskForSession(sessionId)
+        const task = sessionId === undefined
+          ? undefined
+          : (authority.taskForSession(sessionId)
+            ?? (config.checklistFlow?.enabled && parentId !== undefined ? authority.taskForSession(parentId) : undefined))
         const team = sessionId === undefined ? undefined : boundTeams?.resolveSessionRole(sessionId, parentId)
         if (team && boundTeams) {
           const access = await boundTeams.recheck(team.task)
@@ -388,6 +409,48 @@ export async function apply(ctx: Context, rawConfig: RuntimePluginRawConfig): Pr
           return next()
         }
         if (!authority.accessAllowed(task)) return { kind: 'deny', reason: 'Task grant is not available' }
+        const activeFlow = sessionId === undefined
+          ? undefined
+          : (flowStore?.findBySessionId(sessionId)
+            ?? (parentId === undefined ? undefined : flowStore?.findBySessionId(parentId)))
+        if (activeFlow && exec.agent) {
+          const effectiveCwd = ctx.get('workingDirectory')?.get(exec.agent.session) ?? exec.agent.session.header.cwd
+          if (!effectiveCwd) return { kind: 'deny', reason: 'Effective tool working directory is unavailable for Flow session' }
+          if (exec.name !== 'read' && exec.name !== 'write' && exec.name !== 'edit') {
+            return { kind: 'deny', reason: `Flow run '${activeFlow.runId}' denies tool '${exec.name}'` }
+          }
+          const rawArgs = typeof exec.arguments === 'object' && exec.arguments !== null
+            ? exec.arguments as Record<string, unknown>
+            : {}
+          const requested: string[] = []
+          for (const key of ['file_path', 'path', 'target_file'] as const) {
+            if (typeof rawArgs[key] === 'string') requested.push(rawArgs[key])
+          }
+          for (const key of ['paths', 'files'] as const) {
+            const list = rawArgs[key]
+            if (Array.isArray(list)) for (const item of list) if (typeof item === 'string') requested.push(item)
+          }
+          if (requested.length === 0) return { kind: 'deny', reason: 'Flow file tool requires an explicit path' }
+          const mode = exec.name === 'read' ? 'read' : 'write'
+          try {
+            for (const target of requested) {
+              await confineFlowPath(
+                {
+                  snapshotPath: activeFlow.snapshotPath,
+                  runOutDir: activeFlow.runOutDir,
+                  cwd: effectiveCwd,
+                  protectReservedArtifacts: true,
+                },
+                target,
+                mode,
+              )
+            }
+          } catch (error) {
+            if (error instanceof FlowPathDeniedError) return { kind: 'deny', reason: error.message }
+            throw error
+          }
+          return next()
+        }
         const decision = await decideTaskTool(
           { snapshotPath: task.snapshotPath, draftPath: task.draftPath, cwd: task.draftPath }, exec.name, exec.arguments, 'private',
         )
@@ -487,13 +550,57 @@ export async function apply(ctx: Context, rawConfig: RuntimePluginRawConfig): Pr
     if (publicationService) {
       await publicationService.reconcileStartup()
     }
+    let checklistFlowHooks: ChecklistFlowRuntimeHooks | undefined
+    if (config.checklistFlow?.enabled && tasks && config.project) {
+      const crashObserver = ctx.get('agentFlowCrashObserver')
+      flowStore = new AgentFlowStore(await facility.open(agentFlowDomainSpec), undefined, crashObserver)
+      const boundFlowStore = flowStore
+      const flowConfig = {
+        executor: config.checklistFlow.executor,
+        maxSnapshotFiles: config.checklistFlow.maxSnapshotFiles,
+        maxSnapshotFileBytes: config.checklistFlow.maxSnapshotFileBytes,
+        maxExcerptChars: config.checklistFlow.maxExcerptChars,
+      }
+      const boundTasks = tasks
+      const flowAuthority: FlowAuthorityHooks = {
+        checkGrant: (run) => {
+          const task = boundTasks.findTask(run.taskId)
+          if (!task) return { allowed: false, reason: `Pinned task '${run.taskId}' is no longer present` }
+          if (!boundTasks.accessAllowed(task)) return { allowed: false, reason: 'Project grant was revoked for this checklist run' }
+          if (task.projectCode !== run.projectCode || task.snapshotVersion !== run.snapshotVersion) {
+            return { allowed: false, reason: 'Task project or snapshot version no longer matches pinned Flow run' }
+          }
+          return { allowed: true }
+        },
+      }
+      const flowRunner = new QingheChecklistFlowRunner(
+        ctx,
+        boundFlowStore,
+        flowAuthority,
+        flowConfig,
+        crashObserver,
+      )
+      ctx.provide('agentFlow', {
+        store: boundFlowStore,
+        config: flowConfig,
+        createRunner: (authority, observer) => new QingheChecklistFlowRunner(
+          ctx, boundFlowStore, authority, flowConfig, observer ?? ctx.get('agentFlowCrashObserver'),
+        ),
+      })
+      checklistFlowHooks = {
+        store: boundFlowStore,
+        runner: flowRunner,
+        guidelinesFile: config.project.guidelinesFile,
+        ...(crashObserver !== undefined ? { crashObserver } : {}),
+      }
+    }
     const service = new TenantRuntimeService({
       tenantId: parseTargetTenantId(config.tenantId),
       operatorIds: config.operatorIds.map(parseOperatorId),
       shutdownTimeoutMs: config.shutdownTimeoutMs,
       maxActiveDeliveries: config.maxActiveDeliveries,
       intakeAcknowledgements: config.intakeAcknowledgements,
-    }, receipts, provider, tasks, routes, teamExecution, teamHooks, publicationService)
+    }, receipts, provider, tasks, routes, teamExecution, teamHooks, publicationService, checklistFlowHooks)
     if (routes && tasks) {
       bindFactQuestions(ctx, tasks, routes.clarifications, config.clarificationTtlMs, agent => service.ownerOf(agent), teamExecution)
       ctx.on('agent/pre-step', (payload, next) => {
@@ -505,6 +612,8 @@ export async function apply(ctx: Context, rawConfig: RuntimePluginRawConfig): Pr
       })
     }
     runtime = service
+    // Resume interrupted checklist Flow runs before receipt settlement so open Flow receipts continue from durable artifacts.
+    await service.resumePendingFlows()
     // A stopped process can leave an admitted receipt after the session log already records the abort.
     await service.settleDurableReceipts()
     let handler: TenantRuntimeIpcHandler = service

@@ -73,6 +73,7 @@
     "@deepseek-ai/dsh-user-questions": "workspace:*",
     "@deepseek-ai/dsh-cmdline": "workspace:*",
     "@deepseek-ai/dsh-storage-sqlite": "workspace:*",
+    "@deepseek-ai/dsh-experimental-agent-flow": "workspace:*",
     "@deepseek-ai/dsh-experimental-im-dingtalk": "workspace:*",
     "@deepseek-ai/dsh-session-persistence": "workspace:*"
   },

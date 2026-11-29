@@ -3,10 +3,18 @@
  * cause prompt replay, including the receipt-before-log crash window.
  * @module @deepseek-ai/dsh-experimental-im-feishu/runtime-service
  */
+import { join } from 'node:path'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { brandString } from '@deepseek-ai/dsh-brand'
+import {
+  AgentFlowStore,
+  parseFlowRunId,
+  type FlowCrashObserver,
+  type FlowRunRecord,
+  type QingheChecklistFlowRunner,
+} from '@deepseek-ai/dsh-experimental-agent-flow'
 import type { SessionRequestId } from '@deepseek-ai/dsh-api-session-controller/types'
 import { parseOperatorId, type OperatorId, type TargetTenantId } from './types.ts'
 import { createImPromptSource } from './source.ts'
@@ -140,11 +148,21 @@ export interface TeamSessionHooks {
   waitForRosterReady?(leadSessionId: string, signal?: AbortSignal): Promise<void>
 }
 
+/** Optional linear Qinghe checklist Flow runtime hooks. Omitted keeps plain private task execution. */
+export interface ChecklistFlowRuntimeHooks {
+  readonly store: AgentFlowStore
+  readonly runner: QingheChecklistFlowRunner
+  readonly guidelinesFile: string
+  readonly crashObserver?: FlowCrashObserver | undefined
+}
+
 /** Race-safe tenant admission using public Agent and Session methods. */
 export class TenantRuntimeService implements TenantRuntimeIpcHandler {
   private readonly lifetime = new AbortController()
   private readonly admissions = new Map<string, Promise<SubmitDeliveryResponse>>()
   private readonly activeAgents = new Map<string, Agent>()
+  private readonly activeFlows = new Map<string, Promise<void>>()
+  private readonly completedFlowReplies = new Map<string, string>()
   private readonly reservedDeliveries = new Set<string>()
   private readonly completions = new Map<string, Promise<void>>()
   private closing?: Promise<void>
@@ -158,6 +176,8 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
    * @param routes - Clarification and recall helpers for the private route.
    * @param teams - Opt-in standing roster. Absent keeps Stage 1 private admission.
    * @param teamHooks - Seat provisioner. Required when `teams` is set.
+   * @param publication - Opt-in Stage 3 widened text publication service.
+   * @param checklistFlow - Opt-in M3 versioned linear Qinghe checklist Flow runtime hooks.
    */
   constructor(
     readonly config: TenantRuntimeConfig,
@@ -168,6 +188,7 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
     private readonly teams?: TeamExecution,
     private readonly teamHooks?: TeamSessionHooks,
     private readonly publication?: RuntimePublicationService,
+    private readonly checklistFlow?: ChecklistFlowRuntimeHooks,
   ) {
     if (config.operatorIds.length === 0) throw new Error('Runtime requires an operator allowlist')
     if (!Number.isInteger(config.maxActiveDeliveries) || config.maxActiveDeliveries <= 0) throw new Error('Invalid active delivery limit')
@@ -257,14 +278,33 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
       const logged = await this.agentProvider.readSessionLog(agent.session.id)
       const already = promptIsLogged(logged, request.requestId)
       const task = this.tasks?.taskForSession(agent.session.id)
-      const text = already ? request.prompt : await this.loggedPrompt(request, prepared, task)
+      const useChecklistFlow = prepared?.kind === 'task' && prepared.route === 'new' && task !== undefined && this.checklistFlow !== undefined
+      const text = already || useChecklistFlow ? request.prompt : await this.loggedPrompt(request, prepared, task)
       const receipt = await this.receiptStorage.recordAdmitting({
         deliveryKey: request.deliveryKey, sessionId: agent.session.id,
         requestId: request.requestId, operatorId,
+        ...(useChecklistFlow ? { executionMode: 'checklist_flow' as const } : {}),
       })
       this.lifetime.signal.throwIfAborted()
       // The receipt is durable before the public inbox call; a failure after this point is uncertain.
       this.activeAgents.set(request.deliveryKey, agent)
+      if (prepared?.kind === 'task' && prepared.route === 'new' && task !== undefined && this.checklistFlow !== undefined) {
+        const admitted = this.receiptStorage.markAdmitted(request.deliveryKey)
+        const flowRun = this.runChecklistFlow(
+          request.deliveryKey, agent, task, prepared.command.prompt, request.clientTimeZone, receipt, admitted,
+        )
+        this.activeFlows.set(request.deliveryKey, flowRun)
+        this.completions.set(request.deliveryKey, flowRun)
+        void flowRun.finally(() => {
+          if (this.activeFlows.get(request.deliveryKey) === flowRun) this.activeFlows.delete(request.deliveryKey)
+          if (this.completions.get(request.deliveryKey) === flowRun) this.completions.delete(request.deliveryKey)
+        }).catch((error: unknown) => {
+          this.backgroundFailure ??= error instanceof Error ? error : new Error('Checklist flow settlement failed', { cause: error })
+        })
+        await admitted
+        return { id: request.id, type: 'submit_delivery_ack', deliveryKey: request.deliveryKey,
+          sessionId: agent.session.id, requestId: receipt.requestId, status: 'admitted' }
+      }
       try {
         if (!already) {
           agent.followup(createUserMessage({
@@ -907,6 +947,234 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
     return { identity, person: candidate }
   }
 
+  private async runChecklistFlow(
+    deliveryKey: string,
+    agent: Agent,
+    task: TaskRecord,
+    prompt: string,
+    clientTimeZone: string | undefined,
+    receipt: TenantReceiptRecord,
+    admitted: Promise<TenantReceiptRecord>,
+  ): Promise<void> {
+    try {
+      await admitted
+      if (!this.checklistFlow) throw new Error('Checklist flow hooks are not configured')
+      await this.checklistFlow.crashObserver?.onAfterReceiptAdmittedBeforeRunPin?.({
+        deliveryKey,
+        taskId: task.taskId,
+        sessionId: agent.session.id,
+      })
+      const runId = parseFlowRunId(`flow-${task.taskId}`)
+      const runOutDir = join(task.draftPath, 'flow-runs', runId)
+      const outcome = await this.checklistFlow.runner.start({
+        runId,
+        deliveryKey,
+        taskId: task.taskId,
+        projectCode: task.projectCode,
+        snapshotVersion: task.snapshotVersion,
+        snapshotPath: task.snapshotPath,
+        guidelinesFile: this.checklistFlow.guidelinesFile,
+        runOutDir,
+        personKey: task.personKey,
+        prompt,
+        agent,
+        promptSource: createImPromptSource(brandString<SessionRequestId>(receipt.requestId), clientTimeZone),
+        signal: this.lifetime.signal,
+      })
+      await this.settleFlowOutcome(deliveryKey, receipt, outcome)
+    } catch (error) {
+      agent.cancel({ kind: 'user' })
+      await this.bounded(agent.whenIdle())
+      throw error
+    } finally {
+      if (agent.status === 'idle') this.activeAgents.delete(deliveryKey)
+    }
+  }
+
+  /**
+   * Resume all non-terminal `running` Qinghe checklist Flow runs persisted before a crash or restart,
+   * and recover any open M3 task receipts that crashed between receipt admission and Flow run pinning.
+   * Must be invoked before `settleDurableReceipts()` so open Flow receipts never settle as plain agent work.
+   * @returns Resolution after all resumable runs have been attached to live execution.
+   */
+  async resumePendingFlows(): Promise<void> {
+    if (!this.checklistFlow || !this.tasks) return
+    const resumable = await this.checklistFlow.store.reconcileAll()
+    const resumedDeliveries = new Set<string>()
+    for (const flowRun of resumable) {
+      const receipt = this.receiptStorage.getReceipt(flowRun.deliveryKey)
+      if (!receipt || this.receiptIsTerminal(receipt.status)) continue
+      const task = this.tasks.findTask(flowRun.taskId)
+      if (!task) {
+        const stopped = await this.checklistFlow.store.markRunStopped(
+          AgentFlowStore.brandedId(flowRun), 'failed', `Pinned task '${flowRun.taskId}' is no longer present`,
+        )
+        await this.storeTerminal(flowRun.deliveryKey, receipt, {
+          state: 'failed', requestId: receipt.requestId, sessionId: receipt.sessionId,
+          error: stopped.run.failureReason ?? 'Pinned task is missing',
+        })
+        continue
+      }
+      const agent = await this.agentProvider.getOrCreateAgent(
+        `task:${task.taskId}`,
+        parseOperatorId(receipt.operatorId),
+        this.lifetime.signal,
+        SessionId(flowRun.sessionId),
+        task.draftPath,
+      )
+      resumedDeliveries.add(flowRun.deliveryKey)
+      this.activeAgents.set(flowRun.deliveryKey, agent)
+      const resumed = this.resumeOneFlow(flowRun, agent, receipt)
+      this.activeFlows.set(flowRun.deliveryKey, resumed)
+      this.completions.set(flowRun.deliveryKey, resumed)
+      void resumed.finally(() => {
+        if (this.activeFlows.get(flowRun.deliveryKey) === resumed) this.activeFlows.delete(flowRun.deliveryKey)
+        if (this.completions.get(flowRun.deliveryKey) === resumed) this.completions.delete(flowRun.deliveryKey)
+      }).catch((error: unknown) => {
+        this.backgroundFailure ??= error instanceof Error ? error : new Error('Resumed checklist flow failed', { cause: error })
+      })
+    }
+
+    // Recover ONLY receipts positively marked `executionMode === 'checklist_flow'` on initial admission
+    // that crashed before Flow run pinning. Legacy M2 plain-agent receipts (missing/'agent' executionMode)
+    // stay untouched here and fall through to original M2 reconciliation with zero Flow/model replay.
+    for (const receipt of this.receiptStorage.listReceipts()) {
+      if (this.receiptIsTerminal(receipt.status)) continue
+      if (receipt.executionMode !== 'checklist_flow') continue
+      if (resumedDeliveries.has(receipt.deliveryKey)) continue
+      if (this.checklistFlow.store.findByDeliveryKey(receipt.deliveryKey) !== undefined) continue
+      const task = this.tasks.get(receipt.deliveryKey)
+      if (!task || task.deliveryKey !== receipt.deliveryKey || task.sessionId !== receipt.sessionId) continue
+      const agent = await this.agentProvider.getOrCreateAgent(
+        `task:${task.taskId}`,
+        parseOperatorId(receipt.operatorId),
+        this.lifetime.signal,
+        SessionId(task.sessionId),
+        task.draftPath,
+      )
+      this.activeAgents.set(receipt.deliveryKey, agent)
+      const admitted = Promise.resolve(receipt)
+      const flowRun = this.runChecklistFlow(
+        receipt.deliveryKey, agent, task, task.prompt, undefined, receipt, admitted,
+      )
+      this.activeFlows.set(receipt.deliveryKey, flowRun)
+      this.completions.set(receipt.deliveryKey, flowRun)
+      void flowRun.finally(() => {
+        if (this.activeFlows.get(receipt.deliveryKey) === flowRun) this.activeFlows.delete(receipt.deliveryKey)
+        if (this.completions.get(receipt.deliveryKey) === flowRun) this.completions.delete(receipt.deliveryKey)
+      }).catch((error: unknown) => {
+        this.backgroundFailure ??= error instanceof Error ? error : new Error('Recovered unpinned checklist flow failed', { cause: error })
+      })
+    }
+  }
+
+  private async resumeOneFlow(flowRun: FlowRunRecord, agent: Agent, receipt: TenantReceiptRecord): Promise<void> {
+    try {
+      if (!this.checklistFlow) throw new Error('Checklist flow hooks are not configured')
+      const outcome = await this.checklistFlow.runner.resume({
+        runId: AgentFlowStore.brandedId(flowRun),
+        agent,
+        promptSource: createImPromptSource(brandString<SessionRequestId>(receipt.requestId)),
+        signal: this.lifetime.signal,
+      })
+      await this.settleFlowOutcome(flowRun.deliveryKey, receipt, outcome)
+    } catch (error) {
+      agent.cancel({ kind: 'user' })
+      await this.bounded(agent.whenIdle())
+      throw error
+    } finally {
+      if (agent.status === 'idle') this.activeAgents.delete(flowRun.deliveryKey)
+    }
+  }
+
+  private async settleFlowOutcome(
+    deliveryKey: string,
+    receipt: TenantReceiptRecord,
+    outcome: Awaited<ReturnType<QingheChecklistFlowRunner['start']>>,
+  ): Promise<void> {
+    const current = this.receiptStorage.getReceipt(deliveryKey) ?? receipt
+    if (this.receiptIsTerminal(current.status)) return
+    if (outcome.status === 'completed') {
+      this.completedFlowReplies.set(deliveryKey, outcome.finalMarkdown)
+      await this.storeTerminal(deliveryKey, current, {
+        state: 'completed',
+        requestId: current.requestId,
+        sessionId: current.sessionId,
+        resultText: outcome.finalMarkdown,
+      })
+      return
+    }
+    if (outcome.status === 'revoked') {
+      await this.storeTerminal(deliveryKey, current, {
+        state: 'cancelled',
+        requestId: current.requestId,
+        sessionId: current.sessionId,
+      })
+      return
+    }
+    if (outcome.status === 'failed') {
+      await this.storeTerminal(deliveryKey, current, {
+        state: 'failed',
+        requestId: current.requestId,
+        sessionId: current.sessionId,
+        error: outcome.reason,
+      })
+    }
+  }
+
+  private async reconcileFlowDelivery(
+    deliveryKey: string,
+    receipt: TenantReceiptRecord,
+  ): Promise<DeliveryReconciliationResult | undefined> {
+    if (!this.checklistFlow) return undefined
+    const flowRun = this.checklistFlow.store.findByDeliveryKey(deliveryKey)
+    if (!flowRun) {
+      if (this.activeFlows.has(deliveryKey)) {
+        return { state: 'admitted', requestId: receipt.requestId, sessionId: receipt.sessionId }
+      }
+      if (!this.receiptIsTerminal(receipt.status) && receipt.executionMode === 'checklist_flow') {
+        return { state: 'admitted', requestId: receipt.requestId, sessionId: receipt.sessionId }
+      }
+      return undefined
+    }
+    if (this.activeFlows.has(deliveryKey) || flowRun.state === 'running') {
+      return { state: 'admitted', requestId: receipt.requestId, sessionId: receipt.sessionId }
+    }
+    if (flowRun.state === 'completed') {
+      let markdown = this.completedFlowReplies.get(deliveryKey) ?? receipt.resultText ?? undefined
+      if (markdown === undefined) {
+        const loaded = await this.checklistFlow.runner.loadCompletedOutcome(flowRun)
+        if (loaded.status === 'completed') {
+          markdown = loaded.finalMarkdown
+          this.completedFlowReplies.set(deliveryKey, markdown)
+        }
+      }
+      return {
+        state: 'completed',
+        requestId: receipt.requestId,
+        sessionId: receipt.sessionId,
+        resultText: markdown ?? '',
+      }
+    }
+    if (flowRun.state === 'revoked') {
+      return { state: 'cancelled', requestId: receipt.requestId, sessionId: receipt.sessionId }
+    }
+    if (flowRun.state === 'uncertain') {
+      return {
+        state: 'unknown',
+        requestId: receipt.requestId,
+        sessionId: receipt.sessionId,
+        reason: flowRun.failureReason ?? 'Flow step stopped in uncertain state without replay',
+      }
+    }
+    return {
+      state: 'failed',
+      requestId: receipt.requestId,
+      sessionId: receipt.sessionId,
+      error: flowRun.failureReason ?? 'Flow execution failed',
+    }
+  }
+
   private async finishDelivery(deliveryKey: string, agent: Agent, admitted: Promise<TenantReceiptRecord>): Promise<void> {
     try {
       await admitted
@@ -1036,6 +1304,11 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
       ? { taskId: task.taskId, assistantId: task.assistantId, projectCode: task.projectCode, snapshotVersion: task.snapshotVersion }
       : undefined
     const notice = intakeAck ? { intakeAck } : {}
+    const flowReconciliation = await this.reconcileFlowDelivery(request.deliveryKey, receipt)
+    if (flowReconciliation) {
+      await this.persistObservedSettlement(request.deliveryKey, receipt, flowReconciliation)
+      return { id: request.id, type: 'get_delivery_ack', deliveryKey: request.deliveryKey, reconciliation: flowReconciliation, ...notice }
+    }
     await this.agentProvider.flushSessions()
     const session = await this.agentProvider.readSessionLog(SessionId(receipt.sessionId))
     const reconciliation = session ? reconcileDelivery(receipt, session) : {
@@ -1067,7 +1340,7 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
   async settleDurableReceipts(): Promise<void> {
     for (const receipt of this.receiptStorage.listReceipts()) {
       if (receipt.status !== 'admitted' && receipt.status !== 'admitting') continue
-      if (this.activeAgents.has(receipt.deliveryKey)) continue
+      if (this.activeAgents.has(receipt.deliveryKey) || this.activeFlows.has(receipt.deliveryKey)) continue
       await this.handleGetDelivery({ id: 'settle', type: 'get_delivery', deliveryKey: receipt.deliveryKey })
     }
   }
@@ -1090,6 +1363,11 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
     for (const receipt of this.receiptStorage.listReceipts()) {
       if (this.receiptIsTerminal(receipt.status)) continue
       try {
+        const flowResult = await this.reconcileFlowDelivery(receipt.deliveryKey, receipt)
+        if (flowResult && (flowResult.state === 'completed' || flowResult.state === 'failed' || flowResult.state === 'cancelled')) {
+          await this.persistObservedSettlement(receipt.deliveryKey, receipt, flowResult)
+          continue
+        }
         const log = await this.agentProvider.readSessionLog(SessionId(receipt.sessionId))
         if (!log) throw new Error('Owned Session log is unavailable after durability barrier')
         const result = reconcileDelivery(receipt, log)
