@@ -24,6 +24,9 @@
     "./types": {
       "types": "./lib/types/types.d.ts",
       "default": "./lib/types/types.js"
+    },
+    "./participant-room-types": {
+      "types": "./lib/types/participant-room-store.d.ts"
     }
   },
   "files": [
