@@ -31,7 +31,6 @@ import { z } from 'zod'
 import { scrubbedParentEnv } from '@deepseek-ai/dsh-subprocess'
 import {
   loadQualificationGuidelinesFixture,
-  qualificationFixtureIdentity,
   stageSingleDaemonQualificationFiles,
 } from './qualification-fixture.ts'
 
@@ -330,7 +329,7 @@ function buildPatchJson(projectCode = 'project-a'): string {
 const botMention = [{ key: '@_user_1', id: { open_id: BOT_OPEN_ID }, name: '小绿鲸' }]
 
 try {
-  await stageSingleDaemonQualificationFiles({
+  const stagedFixture = await stageSingleDaemonQualificationFiles({
     repoRoot: repo,
     linuxTestDir: here,
     temporaryDir: temporary,
@@ -908,7 +907,7 @@ systemctl daemon-reload
   console.log(JSON.stringify({
     ok: true,
     passed: checks.length,
-    fixture: qualificationFixtureIdentity(guidelinesFixture),
+    fixture: stagedFixture,
     checks,
     llmCallsTotal: (await readJsonl(llmLog)).length,
     sendsTotal: (await readJsonl(sendLog)).length,

@@ -32,9 +32,20 @@ export interface QualificationFixtureIdentity {
 export interface LoadedQualificationFixture extends QualificationFixtureIdentity {
   readonly resolvedPath: string
   readonly content: string
+  readonly rawBytes: Buffer
 }
 
-const utf8FatalDecoder = new TextDecoder('utf-8', { fatal: true })
+/** Recorded source and staged guidelines identities for one qualification run. */
+export interface StagedQualificationFixtureIdentity {
+  readonly sourceFixture: QualificationFixtureIdentity
+  readonly stagedGuidelines: {
+    readonly sha256: string
+    readonly bytes: number
+    readonly modifiedFromSource: boolean
+  }
+}
+
+const utf8FatalDecoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true })
 
 function formatRepoRelative(absPath: string): string {
   return relative(REPO_ROOT, absPath).split(sep).join('/')
@@ -96,11 +107,12 @@ export async function loadQualificationGuidelinesFixture(
     throw new Error(`${label} is not valid UTF-8 text`, { cause: error })
   }
 
-  const meaningfulLines = content
+  const contentWithoutLeadingBom = content.startsWith('\uFEFF') ? content.slice(1) : content
+  const meaningfulLines = contentWithoutLeadingBom
     .split('\n')
     .map(line => line.trim())
     .filter(line => line.length > 0 && !line.startsWith('#'))
-  if (content.trim().length === 0 || meaningfulLines.length === 0) {
+  if (contentWithoutLeadingBom.trim().length === 0 || meaningfulLines.length === 0) {
     throw new Error(`${label} must contain at least one non-heading guidelines line`)
   }
 
@@ -117,6 +129,7 @@ export async function loadQualificationGuidelinesFixture(
     sha256,
     bytes: rawBytes.byteLength,
     content,
+    rawBytes,
   }
 }
 
@@ -138,8 +151,10 @@ export function qualificationFixtureIdentity(
 
 /**
  * Stage the shipped single-daemon profile files, suite fixture modules, guidelines, and proposal
- * into a fresh qualification temporary directory.
+ * into a fresh qualification temporary directory. Preserves exact source bytes unless
+ * `guidelinesSuffix` is provided, and records both source and staged guidelines digests.
  * @param options - Staging inputs for one Linux qualification suite.
+ * @returns Recorded source fixture identity and staged `guidelines.md` digest/byte size.
  */
 export async function stageSingleDaemonQualificationFiles(options: {
   readonly repoRoot: string
@@ -149,7 +164,7 @@ export async function stageSingleDaemonQualificationFiles(options: {
   readonly guidelines: LoadedQualificationFixture
   readonly guidelinesSuffix?: string | undefined
   readonly proposalContent: string
-}): Promise<void> {
+}): Promise<StagedQualificationFixtureIdentity> {
   const examples = join(options.repoRoot, 'packages/experimental/im-feishu/examples')
   await copyFile(
     join(examples, 'systemd/system/dsh-im-a-single-daemon.service'),
@@ -174,9 +189,18 @@ export async function stageSingleDaemonQualificationFiles(options: {
   for (const fixtureFile of options.suiteFixtures) {
     await copyFile(join(options.linuxTestDir, fixtureFile), join(options.temporaryDir, fixtureFile))
   }
-  const fullGuidelines = options.guidelinesSuffix !== undefined
-    ? `${options.guidelines.content}${options.guidelinesSuffix}`
-    : options.guidelines.content
-  await writeFile(join(options.temporaryDir, 'guidelines.md'), fullGuidelines, 'utf8')
+  const stagedBytes = options.guidelinesSuffix !== undefined
+    ? Buffer.concat([options.guidelines.rawBytes, Buffer.from(options.guidelinesSuffix, 'utf8')])
+    : options.guidelines.rawBytes
+  await writeFile(join(options.temporaryDir, 'guidelines.md'), stagedBytes)
   await writeFile(join(options.temporaryDir, 'proposal.md'), options.proposalContent, 'utf8')
+  const stagedSha256 = createHash('sha256').update(stagedBytes).digest('hex')
+  return {
+    sourceFixture: qualificationFixtureIdentity(options.guidelines),
+    stagedGuidelines: {
+      sha256: stagedSha256,
+      bytes: stagedBytes.byteLength,
+      modifiedFromSource: stagedSha256 !== options.guidelines.sha256 || stagedBytes.byteLength !== options.guidelines.bytes,
+    },
+  }
 }

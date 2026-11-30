@@ -27,7 +27,6 @@ import { z } from 'zod'
 import { scrubbedParentEnv } from '@deepseek-ai/dsh-subprocess'
 import {
   loadQualificationGuidelinesFixture,
-  qualificationFixtureIdentity,
   stageSingleDaemonQualificationFiles,
 } from './qualification-fixture.ts'
 
@@ -370,7 +369,7 @@ function buildPatchJson(target: Record<string, unknown>): string {
 const botMention = [{ key: '@_user_1', id: { open_id: BOT_OPEN_ID }, name: '小绿鲸' }]
 
 try {
-  await stageSingleDaemonQualificationFiles({
+  const stagedFixture = await stageSingleDaemonQualificationFiles({
     repoRoot: repo,
     linuxTestDir: here,
     temporaryDir: temporary,
@@ -751,7 +750,7 @@ systemctl daemon-reload
   checks.push(`check6: DispatchTarget=agent (pid=${pid3}) bypassed Flow, sent private result ONLY to Alice DM + bounded group notice`)
 
   await probe.close()
-  console.log(JSON.stringify({ ok: true, fixture: qualificationFixtureIdentity(guidelinesFixture), checks }, null, 2))
+  console.log(JSON.stringify({ ok: true, fixture: stagedFixture, checks }, null, 2))
 } catch (error) {
   failure = error
   if (container) {

@@ -26,7 +26,6 @@ import { z } from 'zod'
 import { scrubbedParentEnv } from '@deepseek-ai/dsh-subprocess'
 import {
   loadQualificationGuidelinesFixture,
-  qualificationFixtureIdentity,
   stageSingleDaemonQualificationFiles,
 } from './qualification-fixture.ts'
 
@@ -335,7 +334,7 @@ let probe: SchedProbe | undefined
 
 try {
   await readFile(join(artifact, 'node_modules/@deepseek-ai/dsh/package.json'))
-  await stageSingleDaemonQualificationFiles({
+  const stagedFixture = await stageSingleDaemonQualificationFiles({
     repoRoot: repo,
     linuxTestDir: here,
     temporaryDir: temporary,
@@ -641,7 +640,7 @@ systemctl daemon-reload
     container: name,
     image,
     artifact,
-    fixture: qualificationFixtureIdentity(guidelinesFixture),
+    fixture: stagedFixture,
     checks,
   }, null, 2))
 } catch (error) {

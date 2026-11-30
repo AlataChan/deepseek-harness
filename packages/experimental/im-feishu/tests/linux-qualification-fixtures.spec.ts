@@ -10,6 +10,7 @@ import {
   REPO_SYNTHETIC_GUIDELINES_PATH,
   loadQualificationGuidelinesFixture,
   qualificationFixtureIdentity,
+  stageSingleDaemonQualificationFiles,
 } from './linux/qualification-fixture.ts'
 
 const execFileAsync = promisify(execFile)
@@ -125,6 +126,69 @@ describe('Linux qualification fixture loading and startup negative controls', ()
     const nulPath = join(dir, 'nul.md')
     await writeFile(nulPath, Buffer.from('# Title\nline\0bad\n'))
     await expect(loadQualificationGuidelinesFixture(nulPath)).rejects.toThrow(/NUL bytes/i)
+
+    const bomHeadingOnlyPath = join(dir, 'bom-heading-only.md')
+    await writeFile(bomHeadingOnlyPath, Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from('# Heading Only\n', 'utf8')]))
+    await expect(loadQualificationGuidelinesFixture(bomHeadingOnlyPath)).rejects.toThrow(/non-heading/i)
+  })
+
+  it('preserves exact source bytes (including UTF-8 BOM) when staging and records staged digest separately when suffixed', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'dsh-qual-stage-'))
+    tempDirs.push(dir)
+
+    const bomBody = Buffer.from('# BOM Guidelines\n1. Submit audited report.\n', 'utf8')
+    const bomBytes = Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), bomBody])
+    const bomPath = join(dir, 'bom-guidelines.md')
+    await writeFile(bomPath, bomBytes)
+
+    const loaded = await loadQualificationGuidelinesFixture(bomPath)
+    expect(loaded.bytes).toBe(bomBytes.byteLength)
+    expect(loaded.rawBytes.equals(bomBytes)).toBe(true)
+
+    // Stage without suffix: staged guidelines.md MUST preserve exact bytes including UTF-8 BOM
+    const stagePlainDir = join(dir, 'stage-plain')
+    await mkdir(stagePlainDir, { recursive: true, mode: 0o700 })
+    const plainIdentity = await stageSingleDaemonQualificationFiles({
+      repoRoot: REPO_ROOT,
+      linuxTestDir: LINUX_DIR,
+      temporaryDir: stagePlainDir,
+      suiteFixtures: ['feishu-platform-fixture.mjs'],
+      guidelines: loaded,
+      proposalContent: '# Proposal\n- Detail\n',
+    })
+    const plainDiskBytes = await readFile(join(stagePlainDir, 'guidelines.md'))
+    expect(plainDiskBytes.equals(bomBytes)).toBe(true)
+    expect(plainIdentity.sourceFixture.bytes).toBe(bomBytes.byteLength)
+    expect(plainIdentity.stagedGuidelines).toEqual({
+      sha256: plainIdentity.sourceFixture.sha256,
+      bytes: bomBytes.byteLength,
+      modifiedFromSource: false,
+    })
+
+    // Stage with canary suffix: sourceFixture stays original; stagedGuidelines records exact disk digest
+    const stageSuffixedDir = join(dir, 'stage-suffixed')
+    await mkdir(stageSuffixedDir, { recursive: true, mode: 0o700 })
+    const suffix = '\n内部机密标记：CANARY-UNIT-TEST-001\n'
+    const suffixedIdentity = await stageSingleDaemonQualificationFiles({
+      repoRoot: REPO_ROOT,
+      linuxTestDir: LINUX_DIR,
+      temporaryDir: stageSuffixedDir,
+      suiteFixtures: ['m4-first-dm-pairing-fixture.mjs'],
+      guidelines: loaded,
+      guidelinesSuffix: suffix,
+      proposalContent: '# Proposal\n- Detail\n',
+    })
+    const suffixedDiskBytes = await readFile(join(stageSuffixedDir, 'guidelines.md'))
+    const expectedSuffixedBytes = Buffer.concat([bomBytes, Buffer.from(suffix, 'utf8')])
+    expect(suffixedDiskBytes.equals(expectedSuffixedBytes)).toBe(true)
+    expect(suffixedIdentity.sourceFixture.sha256).toBe(createHash('sha256').update(bomBytes).digest('hex'))
+    expect(suffixedIdentity.sourceFixture.bytes).toBe(bomBytes.byteLength)
+    expect(suffixedIdentity.stagedGuidelines).toEqual({
+      sha256: createHash('sha256').update(suffixedDiskBytes).digest('hex'),
+      bytes: suffixedDiskBytes.byteLength,
+      modifiedFromSource: true,
+    })
+    expect(suffixedIdentity.stagedGuidelines.sha256).not.toBe(suffixedIdentity.sourceFixture.sha256)
   })
 
   it('contains zero /Users/apple host paths across all four Linux qualification scripts', async () => {

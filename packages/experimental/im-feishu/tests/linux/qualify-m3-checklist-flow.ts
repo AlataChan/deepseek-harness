@@ -34,7 +34,6 @@ import { z } from 'zod'
 import { scrubbedParentEnv } from '@deepseek-ai/dsh-subprocess'
 import {
   loadQualificationGuidelinesFixture,
-  qualificationFixtureIdentity,
   stageSingleDaemonQualificationFiles,
 } from './qualification-fixture.ts'
 
@@ -186,7 +185,7 @@ async function armCrash(
 }
 
 try {
-  await stageSingleDaemonQualificationFiles({
+  const stagedFixture = await stageSingleDaemonQualificationFiles({
     repoRoot: repo,
     linuxTestDir: here,
     temporaryDir: temporary,
@@ -739,7 +738,7 @@ systemctl daemon-reload
     ok: true,
     container: name,
     executor: 'workflow-engine',
-    fixture: qualificationFixtureIdentity(guidelinesFixture),
+    fixture: stagedFixture,
     checks,
     crashEvents: await readJsonlInContainer(crashLog),
     llmCalls: await readJsonlInContainer(llmLog),
