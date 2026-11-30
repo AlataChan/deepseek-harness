@@ -13,27 +13,21 @@
  */
 
 import { randomUUID } from 'node:crypto'
-import { join } from 'node:path'
-import { setTimeout as delay } from 'node:timers/promises'
 import { z } from 'zod'
 import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-cmdline'
-import { DomainFacility } from '@deepseek-ai/dsh-storage-domain'
-import { SqliteStorageBackend } from '@deepseek-ai/dsh-storage-sqlite'
-import { DingTalkTransport, type DingTalkTransportDependencies } from '@deepseek-ai/dsh-experimental-im-dingtalk'
+import type { SqliteStorageBackend } from '@deepseek-ai/dsh-storage-sqlite'
+import type { DingTalkTransport, DingTalkTransportDependencies } from '@deepseek-ai/dsh-experimental-im-dingtalk'
 import {
   encodeOperatorBindingKey,
-  IngressStorage,
-  ingressDomainSpec,
   operatorBindingSchema,
+  type IngressStorage,
   type OperatorBindingRecord,
 } from './storage.ts'
 import {
   IngressService,
   type FirstDmPairingIntake,
-  type GroupAudienceLookup,
   type ImReplySender,
-  type PrivateDmVerifier,
   type TenantDeliveryClient,
   type TenantIpcClientProvider,
 } from './ingress.ts'
@@ -42,15 +36,21 @@ import {
   imChannelConfigSchema,
   runIngressDispatchPass,
 } from './ingress-plugin.ts'
-import { emitFatalDiagnostic, formatRedactedDiagnosticError } from './fatal-diagnostics.ts'
-import { isRecoverableWriterBusy, type TenantIpcClient, type TenantRuntimeIpcHandler } from './ipc.ts'
+import {
+  buildPlatformTransport,
+  openIngressStorage,
+  registerSharedCardChannel,
+  routeSharedFeishuCardAction,
+  runIngressDispatchLoop,
+} from './ingress-bootstrap.ts'
+import { emitFatalDiagnostic } from './fatal-diagnostics.ts'
+import type { TenantIpcClient, TenantRuntimeIpcHandler } from './ipc.ts'
 import { InteractionIngress, interactionIngressConfigSchema, publishedInteractionDomain } from './interaction-ingress.ts'
-import { CardConsumers, type CardCallbackResult, type CardChannelService, type NormalizedFeishuCardAction } from './card-channel.ts'
-import { DurableHeadlessCardChannel } from './headless-card-channel.ts'
+import { CardConsumers, type CardCallbackResult, type NormalizedFeishuCardAction } from './card-channel.ts'
+import type { DurableHeadlessCardChannel } from './headless-card-channel.ts'
 import { releaseAfterQuiescence } from './shutdown-barrier.ts'
 import { ImWriterLease } from './writer-lease.ts'
-import { FeishuTransport, type FeishuTransportDependencies } from './feishu-transport.ts'
-import { FeishuReplySender, DingTalkReplySender } from './reply-senders.ts'
+import type { FeishuTransport, FeishuTransportDependencies } from './feishu-transport.ts'
 import type { IngressDurableAcceptor, TargetTenantId } from './types.ts'
 import type { TenantRuntimeService } from './runtime-service.ts'
 import { SessionFlushClosedError, SessionFlushDetachedError } from './session-provider.ts'
@@ -547,12 +547,16 @@ export async function apply(
   try {
     await ledger.open()
     ledgerOpened = true
-    sqlite = new SqliteStorageBackend({ path: join(config.ingressStateDirectory, 'ingress.sqlite'), journalMode: 'wal' })
-    const backendKey = `sqlite:im-gateway:${config.gatewayId}`
-    unregisterBackend = ctx.storage.backend.register(backendKey, sqlite)
-    const facility = new DomainFacility(ctx, { backend: backendKey, routes: {} })
-    storage = new IngressStorage(await facility.open(ingressDomainSpec))
-    await storage.reconcileConfiguredBindings(bindings)
+    const openedStorage = await openIngressStorage(
+      ctx,
+      config.ingressStateDirectory,
+      `sqlite:im-gateway:${config.gatewayId}`,
+      bindings,
+    )
+    sqlite = openedStorage.sqlite
+    unregisterBackend = openedStorage.unregisterBackend
+    const facility = openedStorage.facility
+    storage = openedStorage.storage
 
     const runtimeHandler: Pick<TenantRuntimeIpcHandler, 'handleListInteractions' | 'handleAnswerInteraction'> = {
       handleListInteractions: (req) => {
@@ -603,56 +607,30 @@ export async function apply(
     const onIngressReady = deps.onIngressReady ?? externalFixture?.onIngressReady
 
     let firstDmPairingCardHandler: ((action: NormalizedFeishuCardAction) => Promise<CardCallbackResult>) | undefined
-    let sender = deps.replySender
-    if (config.channel?.kind === 'feishu') {
-      const { kind: _kind, ...settings } = config.channel
-      const cardAcceptor = {
-        handleCardAction: (action: NormalizedFeishuCardAction) => {
-          if (closed) return Promise.reject(new Error('IM single-daemon gateway is not accepting card callbacks'))
-          const kind = action.actionValue.kind
-          if (kind === 'access_request') {
-            if (!firstDmPairingCardHandler) {
-              return Promise.resolve({ success: false, toast: '当前部署未启用私聊访问审批。' })
-            }
-            return firstDmPairingCardHandler(action)
+    const builtTransport = buildPlatformTransport({
+      channel: config.channel,
+      acceptor,
+      replySender: deps.replySender,
+      feishuDeps,
+      dingtalkDeps,
+      requireSoleAppBot: false,
+      handleFeishuCardAction: (action) => {
+        if (closed) return Promise.reject(new Error('IM single-daemon gateway is not accepting card callbacks'))
+        if (action.actionValue.kind === 'access_request') {
+          if (!firstDmPairingCardHandler) {
+            return Promise.resolve({ success: false, toast: '当前部署未启用私聊访问审批。' })
           }
-          const isInteractionAction = kind === 'approval' || action.actionName?.startsWith('question_') === true
-          if (isInteractionAction) {
-            if (!interactions) {
-              return Promise.resolve({ success: false, toast: 'Tool approvals are disabled in this deployment.' })
-            }
-            return interactions.handleCardAction(action)
-          }
-          if (headlessCardChannel) return headlessCardChannel.handleCardAction(action)
-          return Promise.resolve({ success: false, toast: '此卡片操作不可用。' })
-        },
-      }
-      const channel = new FeishuTransport(settings, acceptor, cardAcceptor, feishuDeps)
-      feishuChannel = channel
-      transport = channel
-      sender ??= new FeishuReplySender(channel)
-    } else if (config.channel?.kind === 'dingtalk') {
-      const { kind: _kind, ...settings } = config.channel
-      const channel = new DingTalkTransport(settings, acceptor, dingtalkDeps)
-      transport = channel
-      sender ??= new DingTalkReplySender(channel)
-    }
+          return firstDmPairingCardHandler(action)
+        }
+        return routeSharedFeishuCardAction(action, { interactions, headlessCardChannel })
+      },
+    })
+    transport = builtTransport.transport
+    feishuChannel = builtTransport.feishuChannel
+    const sender = builtTransport.sender
     if (!sender) throw new GatewayConfigError('No configured platform reply sender')
-
-    const projectGroup = config.channel?.kind === 'feishu' ? config.channel.projectGroup : undefined
+    const { projectGroup, audienceLookup, privateDmVerifier } = builtTransport
     const boundFeishu = feishuChannel
-    const audienceLookup: GroupAudienceLookup | undefined = projectGroup && boundFeishu ? {
-      fetchGroupMembers: route => boundFeishu.listChatMembers({
-        chatId: route.chatId,
-        memberIdType: route.memberIdType ?? 'open_id',
-        tenantId: route.tenantId,
-        requireSoleAppBot: false,
-      }),
-    } : undefined
-
-    const privateDmVerifier: PrivateDmVerifier | undefined = boundFeishu ? {
-      verifyPrivateDmChat: params => boundFeishu.verifyPrivateDmChat(params),
-    } : undefined
 
     const pairingService = runtime.getSelfServicePairing()
     const onPairingApprovalStep = deps.onPairingApprovalStep ?? externalFixture?.onPairingApprovalStep
@@ -773,26 +751,19 @@ export async function apply(
       )
     }
 
-    if (feishuChannel && config.channel?.kind === 'feishu') {
-      const publisher = feishuChannel
-      headlessCardChannel = new DurableHeadlessCardChannel({
-        appId: config.channel.appId,
-        allowedTargetTenantIds: new Set([config.targetTenantId]),
-        workspace: config.cardChannelWorkspace ?? config.ingressStateDirectory,
-        maxCardBytes: config.interactions?.maxCardBytes ?? 32768,
-        explicitBindingKey: config.cardChannelBindingKey,
-        storage,
-        ingress,
-        consumers: cardConsumers,
-        sendCard: (chatId, card) => publisher.sendInteractiveCard(chatId, card),
-      })
-    }
-
-    const sharedCardChannel: CardChannelService = {
-      cardChannel: () => (closed ? undefined : headlessCardChannel?.cardChannel()),
-      registerCardConsumer: (kind, consumer) => cardConsumers.register(kind, consumer),
-    }
-    ctx.provide('cardChannel', sharedCardChannel)
+    headlessCardChannel = registerSharedCardChannel({
+      ctx,
+      channel: config.channel,
+      feishuChannel,
+      allowedTargetTenantIds: new Set([config.targetTenantId]),
+      workspace: config.cardChannelWorkspace ?? config.ingressStateDirectory,
+      maxCardBytes: config.interactions?.maxCardBytes ?? 32768,
+      explicitBindingKey: config.cardChannelBindingKey,
+      storage,
+      ingress,
+      cardConsumers,
+      isClosed: () => closed,
+    })
 
     if (config.operatorSocket) {
       const boundStorage = storage
@@ -867,35 +838,28 @@ export async function apply(
 
     if (config.dispatchIntervalMs > 0 && appReady && appExit) {
       const hasProjectGroup = projectGroup !== undefined
-      let lastAudienceSync = 0
       cancelReady = appReady.onReady(() => {
         if (closed || pump) return
         activateReady()
-        pump = (async () => {
-          while (!abort.signal.aborted) {
-            let deferralReason: string | undefined
+        pump = runIngressDispatchLoop({
+          signal: abort.signal,
+          isShuttingDown,
+          dispatchIntervalMs: config.dispatchIntervalMs,
+          audienceRefreshIntervalMs: config.audienceRefreshIntervalMs,
+          hasProjectGroup,
+          runPass: runIngressDispatchPass,
+          dispatchPending: () => service.dispatchPending(),
+          pollPending: () => {
             const activeInteractions = interactions
-            const pollInteractions = activeInteractions ? () => activeInteractions.pollPending() : undefined
-            const deferred = await runIngressDispatchPass(
-              () => service.dispatchPending(),
-              pollInteractions,
-              (error) => { deferralReason ??= formatRedactedDiagnosticError(error) },
-            )
-            if (deferred) ctx.logger.warn(`IM single-daemon deferred dispatch: ${deferralReason ?? 'tenant busy'}`)
-            if (hasProjectGroup && !isShuttingDown() && Date.now() - lastAudienceSync >= config.audienceRefreshIntervalMs) {
-              lastAudienceSync = Date.now()
-              try {
-                await service.syncGroupAudience()
-              } catch (error) {
-                if (!isShuttingDown() && !isRecoverableWriterBusy(error)) {
-                  ctx.logger.warn('IM single-daemon group audience refresh failed', error)
-                }
-              }
-            }
-            try { await delay(config.dispatchIntervalMs, undefined, { signal: abort.signal }) }
-            catch (error) { if (!(error instanceof Error && error.name === 'AbortError')) throw error }
-          }
-        })()
+            return activeInteractions ? () => activeInteractions.pollPending() : undefined
+          },
+          syncGroupAudience: () => service.syncGroupAudience(),
+          logLabel: 'IM single-daemon',
+          warn: (message, error) => {
+            if (error !== undefined) ctx.logger.warn(message, error)
+            else ctx.logger.warn(message)
+          },
+        })
         void pump.catch((error: unknown) => {
           if (closed) return
           exitCode = 1

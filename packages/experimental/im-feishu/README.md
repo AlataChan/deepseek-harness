@@ -68,7 +68,9 @@ The supplied Feishu ingress profile sets `pingTimeoutSeconds` to 15. When config
 | [`src/feishu-normalizer.ts`](src/feishu-normalizer.ts) | Bidirectional frame normalization, Bearer token redaction, and Card 2.0 parsing |
 | [`src/feishu-outbound.ts`](src/feishu-outbound.ts) | Origin checks, timeouts, sanitization, returned message IDs and uncertain-send classification |
 | [`src/runtime-service.ts`](src/runtime-service.ts) | Tenant-owned session mapping, duplicate suppression and bounded cancellation |
-| [`src/dispatch-target.ts`](src/dispatch-target.ts) | Typed `DispatchTarget` union (`agent`, `standing_team`, `flow`) and opt-in `groupToDm` config schema |
+| [`src/dispatch-target.ts`](src/dispatch-target.ts) | Typed `DispatchTarget` union (`agent`, `standing_team`, `flow`), standing-team roster catalog, and opt-in `groupToDm` config schema |
+| [`src/dm-binding-authority.ts`](src/dm-binding-authority.ts) | Single authoritative private DM binding owner with legacy migration, monotonic revisions, and fail-closed conflict detection |
+| [`src/ingress-bootstrap.ts`](src/ingress-bootstrap.ts) | Shared WAL storage, platform transport, headless card channel, and dispatch-loop bootstrap for ingress and single-daemon gateway |
 | [`src/scheduled-dispatch.ts`](src/scheduled-dispatch.ts) | Opt-in recurring `@deepseek-ai/dsh-schedule` to typed `DispatchTarget` controller with verified 1:1 DM delivery |
 | [`src/group-dm-routing.ts`](src/group-dm-routing.ts) | Durable `im_group_dm_routing` bindings, pre-send re-verification, bounded group notices and uncertain holds |
 | [`src/first-dm-pairing.ts`](src/first-dm-pairing.ts) | Authenticated first-DM pair-only self-service pairing and durable owner-approved access requests |

@@ -7,26 +7,30 @@ import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-cmdline'
 import { DomainFacility } from '@deepseek-ai/dsh-storage-domain'
 import { SqliteStorageBackend } from '@deepseek-ai/dsh-storage-sqlite'
-import { DingTalkTransport, dingTalkTransportConfigSchema,
-  type DingTalkTransportDependencies } from '@deepseek-ai/dsh-experimental-im-dingtalk'
-import { IngressStorage, ingressDomainSpec, operatorBindingSchema } from './storage.ts'
+import { dingTalkTransportConfigSchema,
+  type DingTalkTransport, type DingTalkTransportDependencies } from '@deepseek-ai/dsh-experimental-im-dingtalk'
+import { operatorBindingSchema } from './storage.ts'
 import {
   IngressService,
-  type GroupAudienceLookup,
-  type PrivateDmVerifier,
   type TenantIpcClientProvider,
   type ImReplySender,
 } from './ingress.ts'
-import { emitFatalDiagnostic, formatRedactedDiagnosticError } from './fatal-diagnostics.ts'
+import {
+  buildPlatformTransport,
+  openIngressStorage,
+  registerSharedCardChannel,
+  routeSharedFeishuCardAction,
+  runIngressDispatchLoop,
+} from './ingress-bootstrap.ts'
+import { emitFatalDiagnostic } from './fatal-diagnostics.ts'
 import { isRecoverableDispatchBusy, isRecoverableWriterBusy, TenantIpcClient } from './ipc.ts'
 import { releaseAfterQuiescence } from './shutdown-barrier.ts'
 import { ImWriterLease } from './writer-lease.ts'
-import { FeishuTransport, feishuTransportConfigSchema, type FeishuTransportDependencies } from './feishu-transport.ts'
-import { FeishuReplySender, DingTalkReplySender } from './reply-senders.ts'
+import { feishuTransportConfigSchema, type FeishuTransport, type FeishuTransportDependencies } from './feishu-transport.ts'
 import type { IngressDurableAcceptor, TargetTenantId } from './types.ts'
 import { InteractionIngress, interactionIngressConfigSchema, publishedInteractionDomain } from './interaction-ingress.ts'
-import { CardConsumers, type CardChannelService, type NormalizedFeishuCardAction } from './card-channel.ts'
-import { DurableHeadlessCardChannel } from './headless-card-channel.ts'
+import { CardConsumers } from './card-channel.ts'
+import type { DurableHeadlessCardChannel } from './headless-card-channel.ts'
 import { isPublicationApprovalCardAction } from './publication-card.ts'
 import { PublicationIngressBridge, ingressPublicationConfigSchema } from './publication-ingress.ts'
 import {
@@ -277,12 +281,16 @@ export async function apply(ctx: Context, rawConfig: IngressPluginRawConfig,
   ctx.effect(() => cleanup, 'IM ingress ownership')
 
   try {
-    sqlite = new SqliteStorageBackend({ path: join(config.stateDirectory, 'ingress.sqlite'), journalMode: 'wal' })
-    const backendKey = `sqlite:im-ingress:${config.ingressId}`
-    unregisterBackend = ctx.storage.backend.register(backendKey, sqlite)
-    const facility = new DomainFacility(ctx, { backend: backendKey, routes: {} })
-    const storage = new IngressStorage(await facility.open(ingressDomainSpec))
-    await storage.reconcileConfiguredBindings(config.operatorBindings ?? [])
+    const openedStorage = await openIngressStorage(
+      ctx,
+      config.stateDirectory,
+      `sqlite:im-ingress:${config.ingressId}`,
+      config.operatorBindings ?? [],
+    )
+    sqlite = openedStorage.sqlite
+    unregisterBackend = openedStorage.unregisterBackend
+    const facility = openedStorage.facility
+    const storage = openedStorage.storage
 
     const provider = {
       getClient(targetTenantId: TargetTenantId): Promise<TenantIpcClient> {
@@ -326,51 +334,29 @@ export async function apply(ctx: Context, rawConfig: IngressPluginRawConfig,
         return ingress.handleIncomingMessage(message)
       },
     }
-    let sender = deps.replySender
-    if (config.channel?.kind === 'feishu') {
-      const { kind: _kind, ...settings } = config.channel
-      const cardAcceptor = {
-        handleCardAction: (action: NormalizedFeishuCardAction, rawEvent?: unknown) => {
-          if (closed) return Promise.reject(new Error('IM interactions are not accepting callbacks'))
-          if (isPublicationApprovalCardAction(action.actionValue)) {
-            if (!publicationBridge) {
-              return Promise.resolve({ success: false, toast: 'Publication approval is disabled.' })
-            }
-            return publicationBridge.handleRawCardAction(rawEvent)
+    const builtTransport = buildPlatformTransport({
+      channel: config.channel,
+      acceptor,
+      replySender: deps.replySender,
+      feishuDeps: deps.feishu,
+      dingtalkDeps: deps.dingtalk,
+      requireSoleAppBot: config.publication !== undefined,
+      handleFeishuCardAction: (action, rawEvent) => {
+        if (closed) return Promise.reject(new Error('IM interactions are not accepting callbacks'))
+        if (isPublicationApprovalCardAction(action.actionValue)) {
+          if (!publicationBridge) {
+            return Promise.resolve({ success: false, toast: 'Publication approval is disabled.' })
           }
-          const kind = action.actionValue.kind
-          const isInteractionAction = kind === 'approval' || action.actionName?.startsWith('question_') === true
-          if (isInteractionAction) {
-            if (!interactions) {
-              return Promise.resolve({ success: false, toast: 'Tool approvals are disabled in this deployment.' })
-            }
-            return interactions.handleCardAction(action)
-          }
-          if (headlessCardChannel) return headlessCardChannel.handleCardAction(action)
-          return Promise.resolve({ success: false, toast: '此卡片操作不可用。' })
-        },
-      }
-      const channel = new FeishuTransport(settings, acceptor, cardAcceptor, deps.feishu)
-      feishuChannel = channel
-      transport = channel
-      sender ??= new FeishuReplySender(channel)
-    } else if (config.channel?.kind === 'dingtalk') {
-      const { kind: _kind, ...settings } = config.channel
-      const channel = new DingTalkTransport(settings, acceptor, deps.dingtalk)
-      transport = channel
-      sender ??= new DingTalkReplySender(channel)
-    }
+          return publicationBridge.handleRawCardAction(rawEvent)
+        }
+        return routeSharedFeishuCardAction(action, { interactions, headlessCardChannel })
+      },
+    })
+    transport = builtTransport.transport
+    feishuChannel = builtTransport.feishuChannel
+    const sender = builtTransport.sender
     if (!sender) throw new Error('No configured platform reply sender')
-    const projectGroup = config.channel?.kind === 'feishu' ? config.channel.projectGroup : undefined
-    const boundFeishu = feishuChannel
-    const audienceLookup: GroupAudienceLookup | undefined = projectGroup && boundFeishu ? {
-      fetchGroupMembers: route => boundFeishu.listChatMembers({
-        chatId: route.chatId,
-        memberIdType: route.memberIdType ?? 'open_id',
-        tenantId: route.tenantId,
-        requireSoleAppBot: config.publication !== undefined,
-      }),
-    } : undefined
+    const { projectGroup, audienceLookup, privateDmVerifier } = builtTransport
     if (config.publication) {
       if (!feishuChannel) throw new Error('Stage 3 publication requires the Feishu channel')
       const channel = feishuChannel
@@ -383,34 +369,25 @@ export async function apply(ctx: Context, rawConfig: IngressPluginRawConfig,
         sendTextMessage: request => channel.sendTextMessage(request),
       })
     }
-    const privateDmVerifier: PrivateDmVerifier | undefined = boundFeishu ? {
-      verifyPrivateDmChat: params => boundFeishu.verifyPrivateDmChat(params),
-    } : undefined
     ingress = new IngressService({
       maxStoredDeliveries: config.maxStoredDeliveries, maxPendingAdmissions: config.maxPendingAdmissions,
       maxPromptBytes: config.maxPromptBytes, maxReplyBytes: config.maxReplyBytes,
       maxEventAgeMs: config.maxEventAgeMs, maxFutureSkewMs: config.maxFutureSkewMs,
       maxOutboxAttempts: config.maxOutboxAttempts,
     }, storage, provider, sender, projectGroup, audienceLookup, publicationBridge, privateDmVerifier)
-    if (feishuChannel && config.channel?.kind === 'feishu') {
-      const publisher = feishuChannel
-      headlessCardChannel = new DurableHeadlessCardChannel({
-        appId: config.channel.appId,
-        allowedTargetTenantIds: new Set(Object.keys(config.tenants)),
-        workspace: config.cardChannelWorkspace ?? config.stateDirectory,
-        maxCardBytes: config.interactions?.maxCardBytes ?? 32768,
-        explicitBindingKey: config.cardChannelBindingKey,
-        storage,
-        ingress,
-        consumers: cardConsumers,
-        sendCard: (chatId, card) => publisher.sendInteractiveCard(chatId, card),
-      })
-    }
-    const sharedCardChannel: CardChannelService = {
-      cardChannel: () => (closed ? undefined : headlessCardChannel?.cardChannel()),
-      registerCardConsumer: (kind, consumer) => cardConsumers.register(kind, consumer),
-    }
-    ctx.provide('cardChannel', sharedCardChannel)
+    headlessCardChannel = registerSharedCardChannel({
+      ctx,
+      channel: config.channel,
+      feishuChannel,
+      allowedTargetTenantIds: new Set(Object.keys(config.tenants)),
+      workspace: config.cardChannelWorkspace ?? config.stateDirectory,
+      maxCardBytes: config.interactions?.maxCardBytes ?? 32768,
+      explicitBindingKey: config.cardChannelBindingKey,
+      storage,
+      ingress,
+      cardConsumers,
+      isClosed: () => closed,
+    })
     if (config.interactions) {
       if (!feishuChannel) throw new Error('Interactive card publisher is unavailable')
       const publisher = feishuChannel
@@ -470,41 +447,33 @@ export async function apply(ctx: Context, rawConfig: IngressPluginRawConfig,
       const noticePoller = ownerNoticesService
       const noticeIntervalMs = config.ownerNotices?.pollIntervalMs ?? 5000
       const hasProjectGroup = projectGroup !== undefined
-      let lastAudienceSync = 0
       cancelReady = appReady.onReady(() => {
         if (closed || pump) return
-        pump = (async () => {
-          while (!abort.signal.aborted) {
-            // The dispatch interval is the retry bound. Recoverable busy deferrals still poll other tenants.
+        pump = runIngressDispatchLoop({
+          signal: abort.signal,
+          isShuttingDown,
+          dispatchIntervalMs: config.dispatchIntervalMs,
+          audienceRefreshIntervalMs: config.audienceRefreshIntervalMs,
+          hasProjectGroup,
+          runPass: runIngressDispatchPass,
+          dispatchPending: () => service.dispatchPending(),
+          pollPending: () => {
             const interactionPoll = interactions
             const pubPoll = publicationBridge
-            const combinedPoll = interactionPoll === undefined && pubPoll === undefined
+            return interactionPoll === undefined && pubPoll === undefined
               ? undefined
               : async () => {
                 await interactionPoll?.pollPending()
                 await pubPoll?.pollPending()
               }
-            let deferralReason: string | undefined
-            const deferred = await runIngressDispatchPass(
-              () => service.dispatchPending(),
-              combinedPoll,
-              (error) => { deferralReason ??= formatRedactedDiagnosticError(error) },
-            )
-            if (deferred) ctx.logger.warn(`IM ingress deferred dispatch: ${deferralReason ?? 'tenant busy'}`)
-            if (hasProjectGroup && !isShuttingDown() && Date.now() - lastAudienceSync >= config.audienceRefreshIntervalMs) {
-              lastAudienceSync = Date.now()
-              try {
-                await service.syncGroupAudience()
-              } catch (error) {
-                if (!isShuttingDown() && !isRecoverableWriterBusy(error)) {
-                  ctx.logger.warn('IM group audience refresh failed', error)
-                }
-              }
-            }
-            try { await delay(config.dispatchIntervalMs, undefined, { signal: abort.signal }) }
-            catch (error) { if (!(error instanceof Error && error.name === 'AbortError')) throw error }
-          }
-        })()
+          },
+          syncGroupAudience: () => service.syncGroupAudience(),
+          logLabel: 'IM ingress',
+          warn: (message, error) => {
+            if (error !== undefined) ctx.logger.warn(message, error)
+            else ctx.logger.warn(message)
+          },
+        })
         void pump.catch((error: unknown) => {
           if (closed) return
           ctx.logger.error('IM ingress dispatch failed', error)

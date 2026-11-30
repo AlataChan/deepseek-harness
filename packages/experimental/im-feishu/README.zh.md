@@ -68,7 +68,9 @@ import * as runtimePlugin from '@deepseek-ai/dsh-experimental-im-feishu/runtime'
 | [`src/feishu-normalizer.ts`](src/feishu-normalizer.ts) | 双向帧规范化、Bearer 令牌脱敏与卡片 2.0 解析 |
 | [`src/feishu-outbound.ts`](src/feishu-outbound.ts) | 出站来源校验、超时、脱敏、返回消息 ID 与发送结果不确定分类 |
 | [`src/runtime-service.ts`](src/runtime-service.ts) | 租户持有的会话映射、重复抑制与有界取消 |
-| [`src/dispatch-target.ts`](src/dispatch-target.ts) | 类型化 `DispatchTarget` 联合类型（`agent`、`standing_team`、`flow`）与可选 `groupToDm` 配置模式 |
+| [`src/dispatch-target.ts`](src/dispatch-target.ts) | 类型化 `DispatchTarget` 联合类型（`agent`、`standing_team`、`flow`）、常设团队名册目录与可选 `groupToDm` 配置模式 |
+| [`src/dm-binding-authority.ts`](src/dm-binding-authority.ts) | 唯一权威的私聊绑定持有者，负责旧表迁移、单调修订与冲突安全失败 |
+| [`src/ingress-bootstrap.ts`](src/ingress-bootstrap.ts) | 独立 ingress 与单进程 gateway 共用的 WAL 存储、平台传输、无头卡片通道与分发循环启动器 |
 | [`src/scheduled-dispatch.ts`](src/scheduled-dispatch.ts) | 可选周期 `@deepseek-ai/dsh-schedule` 到类型化 `DispatchTarget` 控制器及已验证 1:1 私聊投递 |
 | [`src/group-dm-routing.ts`](src/group-dm-routing.ts) | 持久化 `im_group_dm_routing` 绑定、发送前重验、有界群状态通知与不确定暂停 |
 | [`src/first-dm-pairing.ts`](src/first-dm-pairing.ts) | 经认证的首条私聊仅配对自助绑定与持久化项目管理员访问审批 |
