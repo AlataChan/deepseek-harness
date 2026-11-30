@@ -4,9 +4,14 @@ import { Context } from '@deepseek-ai/cordis'
 import { describe, expect, it, vi } from 'vitest'
 import { SlotRegistry } from '@deepseek-ai/dsh-client-ui-renderer/client'
 import { LocaleRuntime } from '@deepseek-ai/dsh-client-locale/client'
-import { resolveSlotLabel } from '@deepseek-ai/dsh-client-ui-slots'
+import { resolveSlotLabel, type PropsRenderSlots } from '@deepseek-ai/dsh-client-ui-slots'
 import { CommerceChangeRow } from '../../src/client/CommerceChangeRow.tsx'
-import { SpecialistCapabilityItem, type SpecialistCapabilityInjected } from '../../src/client/CommerceChip.tsx'
+import {
+  SpecialistCapabilityItem,
+  SpecialistFallbackMenu,
+  type SpecialistCapabilityInjected,
+  type SpecialistFallbackInjected,
+} from '../../src/client/CommerceChip.tsx'
 import { CommercePage, type CommercePageProps } from '../../src/client/CommercePage.tsx'
 import { apply, inject } from '../../src/client/index.ts'
 import { en, zh } from '../../src/client/locales.ts'
@@ -20,16 +25,24 @@ interface ListedSession {
 
 type GateInjected = Omit<CommercePageProps, 't'>
 
-async function bench(initial?: { current?: string; byId?: Record<string, ListedSession> }) {
+async function bench(initial?: {
+  current?: string
+  byId?: Record<string, ListedSession>
+  declareCapabilitiesSlot?: boolean
+}) {
   const ctx = new Context()
   const slots = new SlotRegistry(ctx)
+  const children: Record<string, { kind: string; scope: string }> = {
+    'tool.call.toolview': { kind: 'keyed', scope: 'session' },
+    'conversation.hero.belowComposer': { kind: 'single', scope: 'session-maybe' },
+    'conversation.commerce.gate': { kind: 'single', scope: 'root' },
+  }
+  if (initial?.declareCapabilitiesSlot !== false) {
+    children['conversation.hero.capabilities.item'] = { kind: 'list', scope: 'session-maybe' }
+  }
   slots.register({
     name: 'root',
-    children: {
-      'tool.call.toolview': { kind: 'keyed', scope: 'session' },
-      'conversation.hero.capabilities.item': { kind: 'list', scope: 'session-maybe' },
-      'conversation.commerce.gate': { kind: 'single', scope: 'root' },
-    },
+    children,
   } as never, () => null)
   const locale = new LocaleRuntime(ctx)
   const registrations: { namespace: string; dictionaries: unknown }[] = []
@@ -185,11 +198,64 @@ describe('commerce-mode client apply', () => {
     expect(gate(b.slots).currentBlankSessionId).toBeUndefined()
   })
 
+  it('activates the belowComposer specialist fallback independently without Ask Data, and yields to a higher-precedence strip', async () => {
+    const b = await bench({
+      declareCapabilitiesSlot: false,
+      current: 's-1',
+      byId: { 's-1': { id: 's-1', blank: true, projectionValues: { agentPreset: 'standard' } } },
+    })
+    b.emit()
+
+    // Independent mode: conversation.hero.capabilities.item is undeclared; fallback wins belowComposer.
+    expect(b.slots.entries('conversation.hero.capabilities.item')).toHaveLength(0)
+    const winnersBefore = b.slots.entriesOfSlot('conversation.hero.belowComposer')
+    expect(winnersBefore).toHaveLength(1)
+    expect(winnersBefore[0]?.component).toBe(SpecialistFallbackMenu)
+    expect(winnersBefore[0]?.options.priority).toBe(100)
+
+    const rawInjected = winnersBefore[0]?.inject?.(undefined as never)
+    const openCommerce = rawInjected?.['openCommerce']
+    const openNgo = rawInjected?.['openNgo']
+    if (typeof openCommerce !== 'function' || typeof openNgo !== 'function') {
+      throw new Error('missing specialist fallback openers')
+    }
+    const injected: SpecialistFallbackInjected = {
+      openCommerce: openCommerce as () => void,
+      openNgo: openNgo as () => void,
+    }
+    injected.openCommerce()
+    expect(b.seat.stage).toHaveBeenCalledWith('commerce', { hold: true })
+    expect(b.slots.entries('conversation.commerce.gate')).toHaveLength(1)
+    await gate(b.slots).cancel()
+    expect(b.seat.select).toHaveBeenCalledWith('standard')
+    expect(b.slots.entries('conversation.commerce.gate')).toHaveLength(0)
+
+    injected.openNgo()
+    expect(b.seat.select).toHaveBeenCalledWith('env-ngo-project-assistant')
+
+    // Live enable of Ask Data's priority-0 strip shadows the fallback and mounts child items.
+    const MockStrip = (_props: PropsRenderSlots<'conversation.hero.capabilities.item'>) => null
+    const unmountStrip = b.slots.register({
+      name: 'conversation.hero.belowComposer',
+      children: { 'conversation.hero.capabilities.item': { kind: 'list', scope: 'session-maybe' } },
+    }, MockStrip)
+    expect(b.slots.entriesOfSlot('conversation.hero.belowComposer').map(entry => entry.component)).toEqual([MockStrip])
+    expect(b.slots.entries('conversation.hero.capabilities.item').map(entry => entry.options.id))
+      .toEqual(['commerce-mode.ngo', 'commerce-mode.commerce'])
+
+    // Live disable of Ask Data restores SpecialistFallbackMenu immediately.
+    unmountStrip()
+    expect(b.slots.entriesOfSlot('conversation.hero.belowComposer').map(entry => entry.component))
+      .toEqual([SpecialistFallbackMenu])
+    expect(b.slots.entries('conversation.hero.capabilities.item')).toHaveLength(0)
+  })
+
   it('removes every registration when the plugin is disposed', async () => {
     const b = await bench()
     capabilityInjected(b.slots, 'commerce-mode.commerce').open()
     await b.fiber.dispose()
     expect(b.slots.entries('tool.call.toolview')).toHaveLength(0)
+    expect(b.slots.entries('conversation.hero.belowComposer')).toHaveLength(0)
     expect(b.slots.entries('conversation.hero.capabilities.item')).toHaveLength(0)
     expect(b.slots.entries('conversation.commerce.gate')).toHaveLength(0)
     expect(b.locale.disposed).toBe(1)

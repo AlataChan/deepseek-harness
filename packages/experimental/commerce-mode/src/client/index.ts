@@ -24,9 +24,12 @@ import type {} from '@deepseek-ai/dsh-experimental-desktop-ask-data/client'
 import { CommerceChangeRow } from './CommerceChangeRow.tsx'
 import {
   SpecialistCapabilityItem,
+  SpecialistFallbackMenu,
   type SpecialistCapabilityAction,
   type SpecialistCapabilityInjected,
   type SpecialistCapabilityItemProps,
+  type SpecialistFallbackInjected,
+  type SpecialistFallbackMenuProps,
 } from './CommerceChip.tsx'
 import { CommercePage, type CommercePageProps, type CommercePageRemotes } from './CommercePage.tsx'
 import { en, NS, zh, type CommerceKey } from './locales.ts'
@@ -37,9 +40,13 @@ export type {
   CommerceListedPreview, CommerceListedSource, CommercePageProps, CommercePageRemotes, CommerceTableKind,
 } from './CommercePage.tsx'
 export type {
-  SpecialistCapabilityAction, SpecialistCapabilityInjected, SpecialistCapabilityItemProps,
+  SpecialistCapabilityAction,
+  SpecialistCapabilityInjected,
+  SpecialistCapabilityItemProps,
+  SpecialistFallbackInjected,
+  SpecialistFallbackMenuProps,
 }
-export { SpecialistCapabilityItem } from './CommerceChip.tsx'
+export { SpecialistCapabilityItem, SpecialistFallbackMenu } from './CommerceChip.tsx'
 export { CommercePage } from './CommercePage.tsx'
 
 declare module '@deepseek-ai/dsh-client-ui-slots' {
@@ -194,6 +201,15 @@ export function apply(ctx: ClientContext): void {
     })
 
     const t = scope.locale.bind(NS)
+    // Lower-precedence contender on the shared belowComposer single slot: Ask Data's
+    // CapabilityStrip (default priority 0) shadows it when enabled; when Ask Data is
+    // disabled, SlotCore activates this fallback so Commerce and NGO stay reachable.
+    const fallback = scope.slots.inject('conversation.hero.belowComposer', () => scope.slots.register({
+      name: 'conversation.hero.belowComposer',
+      priority: 100,
+      locale: NS,
+      inject: (): SpecialistFallbackInjected => ({ openCommerce: openFromChip, openNgo }),
+    }, SpecialistFallbackMenu))
     const capabilities = scope.slots.inject('conversation.hero.capabilities.item', function* () {
       yield scope.slots.register({
         name: 'conversation.hero.capabilities.item',
@@ -216,6 +232,7 @@ export function apply(ctx: ClientContext): void {
     return () => {
       stopList()
       closeGate()
+      fallback()
       capabilities()
     }
   })

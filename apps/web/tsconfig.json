@@ -210,6 +210,7 @@
     "tests/workflow-run.e2e.ts",
     "tests/ask-knowledge-picker.e2e.ts",
     "tests/commerce-export-card.e2e.ts",
+    "tests/commerce-independent.e2e.ts",
     "tests/browser-operation.fixture.ts",
     "tests/browser-operation.expected.e2e.ts",
     "tests/browser-operation.e2e.ts"
