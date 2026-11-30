@@ -119,6 +119,12 @@
       "path": "packages/experimental/session-inspector"
     },
     {
+      "name": "@deepseek-ai/dsh-experimental-desktop-product-library",
+      "version": "0.2.1-alpha.1",
+      "source": "workspace",
+      "path": "packages/experimental/desktop-product-library"
+    },
+    {
       "name": "dsh-open-artifact",
       "version": "0.17.0",
       "defaultEnabled": false

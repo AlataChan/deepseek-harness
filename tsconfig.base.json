@@ -376,6 +376,8 @@
       "@deepseek-ai/dsh-experimental-desktop-hero-atmosphere/*": ["./packages/experimental/desktop-hero-atmosphere/src/*"],
       "@deepseek-ai/dsh-experimental-desktop-hero-atmosphere/client": ["./packages/experimental/desktop-hero-atmosphere/src/client"],
       "@deepseek-ai/dsh-experimental-desktop-files": ["./packages/experimental/desktop-files/src"],
+      "@deepseek-ai/dsh-experimental-desktop-product-library": ["./packages/experimental/desktop-product-library/src/index.ts"],
+      "@deepseek-ai/dsh-experimental-desktop-product-library/types": ["./packages/experimental/desktop-product-library/src/types.ts"],
       "@deepseek-ai/dsh-experimental-desktop-files/*": ["./packages/experimental/desktop-files/src/*"],
       "@deepseek-ai/dsh-experimental-desktop-files/client": ["./packages/experimental/desktop-files/src/client"],
       "@deepseek-ai/dsh-experimental-desktop-files/invariant": ["./packages/experimental/desktop-files/src/invariant.ts"],

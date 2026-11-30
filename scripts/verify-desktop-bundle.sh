@@ -282,6 +282,11 @@ if [[ -f "$BUNDLED_PLUGINS_JSON" ]]; then
   else
     bad "packaged profile-plugins/plugins.json missing dsh-open-artifact@0.17.0 with defaultEnabled: false"
   fi
+  if grep -A 3 '"@deepseek-ai/dsh-experimental-desktop-product-library"' "$BUNDLED_PLUGINS_JSON" | grep -q '"defaultEnabled": true'; then
+    ok "packaged profile-plugins/plugins.json pins desktop-product-library Host bridge with defaultEnabled: true"
+  else
+    bad "packaged profile-plugins/plugins.json missing desktop-product-library Host bridge"
+  fi
 else
   bad "packaged profile-plugins/plugins.json is missing"
 fi
@@ -383,6 +388,15 @@ while IFS= read -r dest; do
     else
       bad "$dest failed seed validation"
     fi
+    if [[ "$dest" == "@deepseek-ai/dsh-experimental-desktop-product-library" ]]; then
+      if [[ -f "$plugin_dir/lib/index.js" && -f "$plugin_dir/lib/typert.host.js" && -f "$plugin_dir/cordis.patch.yml" ]] \
+        && grep -q 'productLibrary' "$plugin_dir/lib/index.js" \
+        && grep -q 'desktopStartup' "$plugin_dir/lib/index.js"; then
+        ok "$dest ships built Host productLibrary Remote gated by desktopStartup"
+      else
+        bad "$dest missing built Host productLibrary Remote or desktopStartup gate — run pnpm run build before packaging"
+      fi
+    fi
     if [[ "$dest" == "dsh-open-artifact" ]]; then
       if [[ -s "$plugin_dir/vendor/artifact-types/motion/artifact-type.json" \
         && -s "$plugin_dir/vendor/type-server/editors/motion/index.html" ]]; then
@@ -391,9 +405,9 @@ while IFS= read -r dest; do
         bad "$dest is missing its packaged Motion runtime"
       fi
       if "$RES/node" "$REPO_ROOT/scripts/desktop-plugin-adapters/open-artifact.mjs" verify "$plugin_dir" >/dev/null; then
-        ok "$dest carries the verified 产品库 zh localization and native-carrier EventSource guard (en and PANEL_ID preserved)"
+        ok "$dest carries the verified 产品库 zh localization, native-carrier EventSource guard, and productLibrary transport/viewer adapter (en and PANEL_ID preserved)"
       else
-        bad "$dest lib/client.js missing verified 产品库 localization or native-carrier EventSource guard"
+        bad "$dest lib/client.js missing verified 产品库 localization, native-carrier EventSource guard, or productLibrary transport/viewer adapter"
       fi
       # WKWebView throws on a CSP-blocked EventSource; an enabled bundle must still activate at cold boot.
       if "$RES/node" "$REPO_ROOT/scripts/desktop-plugin-adapters/qualify-open-artifact.mjs" native-apply "$plugin_dir/lib/client.js"; then

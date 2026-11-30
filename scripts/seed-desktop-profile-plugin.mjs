@@ -64,6 +64,14 @@ export const RETIRED_DESKTOP_BUNDLES = Object.freeze({
 export const STRIP_DESKTOP_BUNDLES = Object.freeze([])
 
 /**
+ * Desktop pins that are Host-only bundles (no dsh.client). The Product Library bridge
+ * answers the pinned Open Artifact Client over the desktop transport and has no UI.
+ */
+export const HOST_ONLY_DESKTOP_PLUGINS = Object.freeze(new Set([
+  '@deepseek-ai/dsh-experimental-desktop-product-library',
+]))
+
+/**
  * Returns true if the dependency specification for dsh-context is a legacy or unverified version
  * (<0.74.0, 0.36.0, ranges, or unresolvable specs) that must be purged to prevent boot crashes.
  * Verified modern 0.74.0 returns false.
@@ -118,6 +126,7 @@ function npmExecutable() {
 
 /**
  * Fail loud when a directory is not a loadable dsh.bundle + dsh.client package.
+ * Packages in {@link HOST_ONLY_DESKTOP_PLUGINS} are Host-only bundles and must not declare dsh.client.
  * @param {string} dir
  * @param {PluginPin} [expected]
  */
@@ -143,13 +152,19 @@ export function validatePluginDir(dir, expected) {
       throw new Error(`seed: ${manifest.name} dsh.bundle.patch ${patch} is missing`)
     }
   }
-  if (manifest.dsh?.client?.platform !== 'web') {
-    throw new Error(`seed: ${manifest.name} is not a web dsh.client package`)
-  }
-  const clientExport = manifest.exports?.['./client']
-  const clientPath = typeof clientExport === 'string' ? clientExport : clientExport?.default
-  if (typeof clientPath !== 'string' || !existsSync(join(dir, clientPath))) {
-    throw new Error(`seed: ${manifest.name} ./client export is missing on disk`)
+  if (HOST_ONLY_DESKTOP_PLUGINS.has(manifest.name)) {
+    if (manifest.dsh?.client !== undefined) {
+      throw new Error(`seed: ${manifest.name} is registered Host-only but declares dsh.client`)
+    }
+  } else {
+    if (manifest.dsh?.client?.platform !== 'web') {
+      throw new Error(`seed: ${manifest.name} is not a web dsh.client package`)
+    }
+    const clientExport = manifest.exports?.['./client']
+    const clientPath = typeof clientExport === 'string' ? clientExport : clientExport?.default
+    if (typeof clientPath !== 'string' || !existsSync(join(dir, clientPath))) {
+      throw new Error(`seed: ${manifest.name} ./client export is missing on disk`)
+    }
   }
   const main = typeof manifest.main === 'string' ? manifest.main : 'lib/index.js'
   if (!existsSync(join(dir, main))) {

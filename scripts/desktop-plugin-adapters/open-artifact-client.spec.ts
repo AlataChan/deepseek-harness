@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { runInNewContext } from 'node:vm'
 import { afterEach, describe, expect, it } from 'vitest'
 import { removeFixtureSafely } from '../test-fixture-cleanup.ts'
 import {
@@ -75,9 +76,57 @@ const SYNTHETIC_CLIENT = [
   '\t\t  search: "Search artifacts",',
   '\t\t};',
   '\t\tvar PANEL_ID = "open-artifact";',
-  '\t\tvar PATHS = { events: "/api/events", hostOpens: "/api/host-opens" };',
+  '\t\tvar import_react6 = require("react");',
+  '\t\tvar PATHS = { list: "/api/open-artifact.artifacts", open: "/api/open-artifact.artifacts.open", preview: "/api/open-artifact.artifacts.preview", update: "/api/open-artifact.artifacts.update", changelog: "/api/open-artifact.artifacts.changelog", shellCommand: "/api/open-artifact.artifacts.shell-command", hostOpened: "/api/open-artifact.artifacts.host-opened", updates: "/api/open-artifact.artifacts.updates", thumbnail: "/api/open-artifact.artifacts.thumbnail", events: "/api/open-artifact.artifacts.events", hostOpens: "/api/open-artifact.artifacts.host-opens" };',
   '\t\tvar routeUrl = (path, params) => `${path.slice(1)}${params ? `?${new URLSearchParams(params)}` : ""}`;',
-  '\t\tfunction apiFetch(url) { return fetch(routeUrl(url)); }',
+  '\t\tasync function call(path, params, init = { method: "POST" }) { const response = await fetch(routeUrl(path, params), init); return { status: response.status, body: await response.json() }; }',
+  '\t\tasync function list() { const response = await fetch(routeUrl(PATHS.list), { cache: "no-store" }); return response.json(); }',
+  '\t\tfunction changelog() { return fetch(routeUrl(PATHS.changelog, { upcoming: "1" })); }',
+  '\t\tfunction shellCommand(view) { return fetch(routeUrl(PATHS.shellCommand, { view }), { method: "POST" }); }',
+  '\t\tfunction hostOpened(id) { return fetch(routeUrl(PATHS.hostOpened, { id, opened: "1" }), { method: "POST" }); }',
+  '\t\tfunction updates() { return fetch(routeUrl(PATHS.updates), { cache: "no-store" }); }',
+  '\t\tvar api = { open: (id) => call(PATHS.open, { id }), preview: (id) => call(PATHS.preview, { id }), thumbnailUrl: (id, version) => routeUrl(PATHS.thumbnail, { id, v: version }) };',
+  '\t\tvar reloads = 0;',
+  '\t\tvar set3 = () => {};',
+  '\t\tvar get = () => ({ reload: () => { reloads += 1; } });',
+  '\t\tasync function storeOpen(artifact, panel) {',
+  '\t\t        try {',
+  '\t\t          const opened = await api.open(artifact.id);',
+  '\t\t          return { opened, panel };',
+  '\t\t        } catch (error) {',
+  '\t\t          throw error;',
+  '\t\t        }',
+  '\t\t}',
+  '\t\tfunction onAnotherDevice() { return false; }',
+  '\t\tfunction pendingWindow() { return { go: () => {}, close: () => {} }; }',
+  '\t\tvar httpApi = api;',
+  '\t\tfunction threadUrl(url, threadId) { return threadId ? `${url}?comment=${threadId}` : url; }',
+  '\t\tfunction sidebarBrowser() { return void 0; }',
+  '\t\tasync function openRemote(artifactId, threadId) {',
+  '\t\t  const pending = pendingWindow();',
+  '\t\t  if (!pending) return;',
+  '\t\t  try {',
+  '\t\t    const { url } = await httpApi.open(artifactId);',
+  '\t\t    pending.go(threadUrl(url, threadId));',
+  '\t\t  } catch {',
+  '\t\t    pending.close();',
+  '\t\t  }',
+  '\t\t}',
+  '\t\tfunction makeCardOpener(ctx, sessionId) {',
+  '\t\t        return {',
+  '\t\t          openThread: (data, threadId) => {',
+  '\t\t            if (data.artifactId && (onAnotherDevice() || !data.viewUrl)) return void openRemote(data.artifactId, threadId);',
+  '\t\t            const target = threadUrl(data.viewUrl, threadId);',
+  '\t\t            const sidebar = sidebarBrowser(ctx);',
+  '\t\t            if (sidebar) sidebar.openTabIn(sessionId, "browser", { params: { url: target } });',
+  '\t\t            else window.open(target, "_blank", "noopener,noreferrer");',
+  '\t\t          }',
+  '\t\t        };',
+  '\t\t}',
+  '\t\tfunction thumbnailSource(artifact) {',
+  '\t\t  const url = artifact.thumbnail === null ? null : api.thumbnailUrl(artifact.id, artifact.thumbnail);',
+  '\t\t  return url;',
+  '\t\t}',
   '\t\tfunction events() {',
   '\t\t    if (typeof EventSource === "undefined") return null;',
   '\t\t    const source = new EventSource(routeUrl(PATHS.events));',
@@ -93,7 +142,7 @@ const SYNTHETIC_CLIENT = [
   '\t\t  ctx.slots.register({ name: "sidebar.panellist", id: PANEL_ID, label: () => zh.panel });',
   '\t\t  ctx.effect(() => followHostOpens(ctx), "host.open");',
   '\t\t}',
-  '\t\treturn { PANEL_ID, apply, events };',
+  '\t\treturn { PANEL_ID, apply, events, call, list, changelog, shellCommand, hostOpened, updates, thumbnailSource, storeOpen, openRemote, makeCardOpener, getReloads: () => reloads };',
   '}});',
   '',
 ].join('\n')
@@ -108,13 +157,99 @@ describe('open-artifact scoped desktop adapter (source-plane deterministic)', ()
     expect(patched).toContain('\t\tvar PANEL_ID = "open-artifact";')
     expect(patched).toContain('search: "搜索作品",')
     expect(patched).toContain('"update.one": "把 Open Artifact 更新到 {version}",')
-    expect(patched).toContain('fetch(routeUrl(url))')
+    expect(patched).not.toContain('fetch(routeUrl(')
+    expect(patched.match(/openArtifactFetch\(routeUrl\(/g)).toHaveLength(6)
+    expect(patched).toContain('useOpenArtifactThumbnail(artifact.thumbnail === null ? null : api.thumbnailUrl(artifact.id, artifact.thumbnail))')
+    expect(patched).toContain('await openArtifactOpenViewer(artifact.id, panel);')
+    expect(patched).toContain('method: "productLibrary/request"')
     expect(patched).toContain('function openArtifactEventSourceUnavailable() {')
     expect(patched).toContain('if (openArtifactEventSourceUnavailable()) return null;')
     expect(patched).toContain('if (openArtifactEventSourceUnavailable()) return () => {')
     expect(patched.match(/new EventSource\(/g)).toHaveLength(2)
     expect(patched).not.toContain('artifactDesktopTransport')
+    expect(patched).not.toContain('openArtifactInSystemBrowser')
     expect(patched).not.toContain('desktop/openArtifactRoute')
+  })
+
+  it('sends library routes and viewer opens as named productLibrary operations in the native carrier and rejects wrong domains/routes', async () => {
+    const patched = patchOpenArtifactClientSource(SYNTHETIC_CLIENT, { expectedSha256: sha256(SYNTHETIC_CLIENT) })
+    const load = (globals: Record<string, unknown>) => {
+      let exported: Record<string, (...args: unknown[]) => unknown> | undefined
+      const sandbox: Record<string, unknown> = {
+        __ModuleLoader__: {
+          load: (entry: { factory: (require: (id: string) => unknown) => typeof exported }) => {
+            exported = entry.factory(() => ({}))
+          },
+        },
+        URL, URLSearchParams, Response, Headers, Uint8Array, ArrayBuffer, Blob, JSON, crypto, atob, btoa, String, console,
+        ...globals,
+      }
+      sandbox['window'] = sandbox
+      sandbox['globalThis'] = sandbox
+      runInNewContext(patched, sandbox)
+      return exported!
+    }
+    type Envelope = { method: string; payload: { args: { request: Record<string, unknown> } } }
+    const envelopes: Envelope[] = []
+    const native = load({
+      __TAURI_INTERNALS__: {},
+      fetch: () => { throw new Error('same-origin fetch must not run in the native carrier') },
+      __DSH_TRANSPORT__: {
+        fetch: async (path: string, init: { body: string }) => {
+          expect(path).toBe('/api')
+          const envelope = JSON.parse(init.body) as Envelope
+          envelopes.push(envelope)
+          return new Response(JSON.stringify({ result: { ok: true, value: { status: 200, contentType: 'application/json', encoding: 'utf8', body: '{"artifacts":[{"id":"art_1"}],"types":[],"opened":true}' } } }))
+        },
+      },
+    })
+    expect(await native['list']!()).toEqual({ artifacts: [{ id: 'art_1' }], types: [], opened: true })
+    await native['call']!('/api/open-artifact.artifacts.open', { id: 'art_1' })
+    await native['call']!('/api/open-artifact.artifacts.preview', { id: 'art_1' })
+    await native['call']!('/api/open-artifact.artifacts.update', { id: 'art_1' }, { method: 'POST', body: JSON.stringify({ pinned: true, ignored: 1 }) })
+    await native['changelog']!()
+    await native['updates']!()
+    await native['storeOpen']!({ id: 'art_1' }, 'share')
+    expect(native['getReloads']!()).toBe(1)
+    const cardOpener = native['makeCardOpener']!({}, 's1') as { openThread: (data: Record<string, unknown>, thread?: string) => void }
+    cardOpener.openThread({ artifactId: 'art_1', viewUrl: 'http://127.0.0.1:43210/a/art_1' }, 'thr_1')
+    await new Promise(resolve => setTimeout(resolve, 10))
+    expect(envelopes.map(envelope => envelope.method)).toEqual(Array(8).fill('productLibrary/request'))
+    expect(envelopes.map(envelope => envelope.payload.args.request)).toEqual([
+      { operation: 'list' },
+      { operation: 'open', id: 'art_1' },
+      { operation: 'preview', id: 'art_1' },
+      { operation: 'update', id: 'art_1', pinned: true },
+      { operation: 'changelog', upcoming: true },
+      { operation: 'updates' },
+      { operation: 'open', id: 'art_1', viewer: 'browser', panel: 'share' },
+      { operation: 'open', id: 'art_1', viewer: 'browser', thread: 'thr_1' },
+    ])
+
+    // Foreign domains and routes without a named operation are refused in the native carrier, not forwarded.
+    await expect(native['call']!('/https://evil.example/api/open-artifact.artifacts'))
+      .rejects.toThrow(/must target a local library route/)
+    await expect(native['call']!('/http://127.0.0.1:9999/api/open-artifact.artifacts'))
+      .rejects.toThrow(/must target a local library route/)
+    await expect(native['shellCommand']!('view-1')).rejects.toThrow(/not available in the desktop app/)
+    await expect(native['hostOpened']!('req-1')).rejects.toThrow(/not available in the desktop app/)
+    expect(envelopes).toHaveLength(8)
+
+    const aborted = new AbortController()
+    aborted.abort(new Error('client-cancelled'))
+    await expect(native['call']!('/api/open-artifact.artifacts', void 0, { method: 'GET', signal: aborted.signal }))
+      .rejects.toThrow('client-cancelled')
+
+    const remoteFailure = load({
+      __TAURI_INTERNALS__: {},
+      __DSH_TRANSPORT__: { fetch: async () => new Response(JSON.stringify({ result: { ok: false, error: { code: 'productLibrary/unavailable', message: 'Open Artifact is not enabled' } } })) },
+    })
+    await expect(remoteFailure['list']!()).rejects.toThrow('Open Artifact is not enabled')
+
+    const sameOrigin: string[] = []
+    const web = load({ fetch: async (url: string) => { sameOrigin.push(url); return new Response('{"artifacts":[],"types":[]}') } })
+    expect(await web['list']!()).toEqual({ artifacts: [], types: [] })
+    expect(sameOrigin).toEqual(['api/open-artifact.artifacts'])
   })
 
   it('keeps the native desktop carrier boot alive where WebKit throws on CSP-blocked EventSource', () => {
@@ -130,7 +265,7 @@ describe('open-artifact scoped desktop adapter (source-plane deterministic)', ()
     expect(adapted).toEqual({ eventSourceConstructions: 0, panelRegistered: true })
   })
 
-  it('rejects a client whose EventSource subscription sites moved', () => {
+  it('rejects a client whose EventSource, fetch, thumbnail, or viewer-open sites moved', () => {
     const missingHostOpens = SYNTHETIC_CLIENT.replace('function followHostOpens(ctx) {', 'function followOpens(ctx) {')
     expect(() => patchOpenArtifactClientSource(missingHostOpens, {
       expectedSha256: sha256(missingHostOpens),
@@ -143,6 +278,26 @@ describe('open-artifact scoped desktop adapter (source-plane deterministic)', ()
     expect(() => patchOpenArtifactClientSource(extraConstruction, {
       expectedSha256: sha256(extraConstruction),
     })).toThrow(/3 EventSource constructions/)
+    const extraFetch = `${SYNTHETIC_CLIENT}fetch(routeUrl(PATHS.list));\n`
+    expect(() => patchOpenArtifactClientSource(extraFetch, {
+      expectedSha256: sha256(extraFetch),
+    })).toThrow(/found 7 route fetch sites/)
+    const missingThumbnail = SYNTHETIC_CLIENT.replace('const url = artifact.thumbnail === null', 'const src = artifact.thumbnail === null')
+    expect(() => patchOpenArtifactClientSource(missingThumbnail, {
+      expectedSha256: sha256(missingThumbnail),
+    })).toThrow(/could not find thumbnail image site/)
+    const missingStoreOpen = SYNTHETIC_CLIENT.replace('const opened = await api.open(artifact.id);', 'const opened = await api.open(artifact);')
+    expect(() => patchOpenArtifactClientSource(missingStoreOpen, {
+      expectedSha256: sha256(missingStoreOpen),
+    })).toThrow(/could not find store\.open site/)
+    const missingOpenRemote = SYNTHETIC_CLIENT.replace('async function openRemote(artifactId, threadId) {', 'async function openRemoteMoved(artifactId, threadId) {')
+    expect(() => patchOpenArtifactClientSource(missingOpenRemote, {
+      expectedSha256: sha256(missingOpenRemote),
+    })).toThrow(/could not find openRemote site/)
+    const missingOpenThread = SYNTHETIC_CLIENT.replace('if (data.artifactId && (onAnotherDevice() || !data.viewUrl)) return void openRemote(data.artifactId, threadId);', 'if (false) return;')
+    expect(() => patchOpenArtifactClientSource(missingOpenThread, {
+      expectedSha256: sha256(missingOpenThread),
+    })).toThrow(/could not find openThread site/)
   })
 
   it('rejects tampered bytes, double-patching, and missing or ambiguous replacement targets', () => {
@@ -182,7 +337,7 @@ describe('open-artifact scoped desktop adapter (source-plane deterministic)', ()
     expect(() => verifyAdaptedOpenArtifact(root)).toThrow(/adapted client digest mismatch/)
   })
 
-  it('pins dsh-open-artifact@0.17.0 with defaultEnabled: false in desktop-profile-plugins.json', () => {
+  it('pins dsh-open-artifact@0.17.0 with defaultEnabled: false and desktop-product-library Host bridge in desktop-profile-plugins.json', () => {
     const pinFile = readPinFile()
     const pin = pinFile.plugins.find(entry => entry.name === 'dsh-open-artifact')
     expect(pin).toEqual({
@@ -190,12 +345,22 @@ describe('open-artifact scoped desktop adapter (source-plane deterministic)', ()
       version: '0.17.0',
       defaultEnabled: false,
     })
+    const bridgePin = pinFile.plugins.find(entry => entry.name === '@deepseek-ai/dsh-experimental-desktop-product-library')
+    expect(bridgePin).toMatchObject({
+      name: '@deepseek-ai/dsh-experimental-desktop-product-library',
+      source: 'workspace',
+      path: 'packages/experimental/desktop-product-library',
+    })
+    expect(bridgePin?.defaultEnabled).not.toBe(false)
     const out = mkdtempSync(join(tmpdir(), 'dsh-oa-manifest-'))
     fixtures.push(out)
     const manifest = exportPluginsManifest(pinFile, out)
     expect(manifest.plugins['dsh-open-artifact']).toEqual({
       version: '0.17.0',
       defaultEnabled: false,
+    })
+    expect(manifest.plugins['@deepseek-ai/dsh-experimental-desktop-product-library']).toMatchObject({
+      defaultEnabled: true,
     })
   })
 

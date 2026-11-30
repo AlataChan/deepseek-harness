@@ -18,6 +18,9 @@ export const RETIRED_DESKTOP_BUNDLES: Readonly<Record<string, string>>
 
 export const STRIP_DESKTOP_BUNDLES: readonly string[]
 
+/** Desktop pins that are Host-only bundles (no dsh.client). */
+export const HOST_ONLY_DESKTOP_PLUGINS: ReadonlySet<string>
+
 export function isLegacyDshContextSpec(spec: string | undefined | null): boolean
 
 export function readInstalledPackageVersion(profileDir?: string, packageName?: string): string | null

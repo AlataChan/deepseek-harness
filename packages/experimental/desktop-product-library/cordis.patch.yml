@@ -1,0 +1,8 @@
+# Overlay row for the octopus_DSH desktop Product Library bridge. Host-only: the
+# pinned dsh-open-artifact Client reaches it over the desktop transport, so no
+# dsh.client entry is declared. desktopStartup confines activation to the desktop
+# companion composition.
+
+- insert:
+    - id: desktop-product-library
+      name: '@deepseek-ai/dsh-experimental-desktop-product-library'
