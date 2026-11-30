@@ -2,7 +2,7 @@
 
 import { readFile } from 'node:fs/promises'
 import { extname, isAbsolute, relative, resolve as resolvePath } from 'node:path'
-import { Context } from '@deepseek-ai/cordis'
+import { Context, Service } from '@deepseek-ai/cordis'
 import z from '@deepseek-ai/schemastery'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { ReasoningEffortId } from '@deepseek-ai/dsh-llm'
@@ -159,6 +159,7 @@ export class TeamService extends TypertRemoteService {
   private readonly tasks: TeamTaskBoard
   private teamProjection: ProjectionHandle<TeamProjectionState> | undefined
   private memberExecutionProjection: ProjectionHandle<MemberExecutionState> | undefined
+  private readonly runtimeLifecycleEffect: PromiseLike<unknown>
   private governanceProvider: InstitutionGovernanceProvider | undefined
 
   constructor(ctx: Context, config: Config = {}) {
@@ -226,20 +227,45 @@ export class TeamService extends TypertRemoteService {
       const membership = this.roster.tryMembership(agent)
       if (membership !== undefined) this.activity.notify(membership.id)
     })
-    ctx.effect(async () => {
+    this.runtimeLifecycleEffect = ctx.effect(async () => {
       const handle = await ctx.root.sessionProjections.register(teamProjectionDefinition)
-      const memberExecutionHandle = await ctx.root.sessionProjections.register(memberExecutionProjectionDefinition)
+      let memberExecutionHandle: ProjectionHandle<MemberExecutionState>
+      try {
+        memberExecutionHandle = await ctx.root.sessionProjections.register(memberExecutionProjectionDefinition)
+      } catch (registerError: unknown) {
+        try {
+          await handle.dispose()
+        } catch (disposeError: unknown) {
+          throw new AggregateError(
+            [registerError, disposeError],
+            'Failed to release team projection after member-execution registration failure',
+          )
+        }
+        throw registerError
+      }
       this.teamProjection = handle
       this.memberExecutionProjection = memberExecutionHandle
       return async () => {
+        const errors: unknown[] = []
         try {
           await this.disposeRuntime()
-        } finally {
-          this.memberExecutionProjection = undefined
-          this.teamProjection = undefined
-          await memberExecutionHandle.dispose()
-          await handle.dispose()
+        } catch (error: unknown) {
+          errors.push(error)
         }
+        this.memberExecutionProjection = undefined
+        this.teamProjection = undefined
+        try {
+          await memberExecutionHandle.dispose()
+        } catch (error: unknown) {
+          errors.push(error)
+        }
+        try {
+          await handle.dispose()
+        } catch (error: unknown) {
+          errors.push(error)
+        }
+        if (errors.length === 1) throw errors[0]
+        if (errors.length > 1) throw new AggregateError(errors, 'Failed to dispose Agent Teams runtime lifecycle')
       }
     }, 'agentTeams.runtimeLifecycle()')
     for (const agent of ctx.agents.list()) this.scheduleRecovery(agent)
@@ -251,6 +277,11 @@ export class TeamService extends TypertRemoteService {
         // Absent or invalid catalog: listInstitutionSquads is the loud path.
       },
     )
+  }
+
+  /** Await dual root projection registration so partial-acquisition faults surface to Cordis. */
+  protected async [Service.init](): Promise<void> {
+    await this.runtimeLifecycleEffect
   }
 
   /**

@@ -91,11 +91,9 @@ describe('recorded Team Room', () => {
     await squads.getByRole('button', { name: 'Document squad', exact: true }).waitFor()
     await expect.poll(async () => (await scaffold.ctx.agentTeams.listInstitutionSquads()).find(row => row.id === 'document')?.leadSessionId).toBe(SESSION)
     await squads.getByRole('button', { name: 'Document squad', exact: true }).click()
-    await expect.poll(async () => {
-      const catalogFile = await scaffold.ctx.agentTeams.readInstitutionCatalog()
-      return Object.entries(catalogFile.taskSquads ?? {})
-    }).toEqual([[expect.stringMatching(/^session-/u), 'document']])
+    await squads.waitFor({ state: 'hidden' })
     const catalog = await scaffold.ctx.agentTeams.readInstitutionCatalog()
+    expect(Object.entries(catalog.taskSquads ?? {})).toEqual([[expect.stringMatching(/^session-/u), 'document']])
     const newLead = Object.keys(catalog.taskSquads ?? {})[0]
     if (newLead === undefined) throw new Error('Homepage did not create a task session')
     expect(newLead).not.toBe(SESSION)
@@ -103,11 +101,7 @@ describe('recorded Team Room', () => {
     const root = scaffold.ctx.agents.get(SessionId(newLead))
     if (root === undefined) throw new Error('Homepage task session is unavailable')
     expect(root.session.header.cwd).toContain('octopus-institution-task-')
-    await expect.poll(
-      () => scaffold.ctx.agentTeams.listMembers(root).filter(member => member.role === 'teammate').length,
-      { timeout: 15_000 },
-    ).toBe(4)
-    await squads.waitFor({ state: 'hidden' })
+    await expect.poll(() => scaffold.ctx.agentTeams.listMembers(root).filter(member => member.role === 'teammate').length).toBe(4)
     expect(await scaffold.ctx.assistants.listTeams()).toHaveLength(0)
   })
 

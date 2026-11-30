@@ -13,7 +13,7 @@ import { mkdirSync, mkdtempSync, readdirSync, rmSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { TeamId } from '@deepseek-ai/dsh-experimental-agent-team/types'
+import { TeamId } from '@deepseek-ai/dsh-experimental-agent-team'
 import {
   LlmError,
   type GenerateOptions,

@@ -206,7 +206,20 @@ export function checkWorkspaceFreshness(options = {}) {
     }
 
     for (const outRel of hostOutputs) {
-      verifyOutput(outRel, 'Host', [{ label: 'source', latest: newestHostInput }])
+      if (outRel.startsWith('lib/types/')) {
+        // Incremental `tsc -b` skips rewriting unchanged `lib/types/<rel>.js` modules
+        // when sibling files change; compare each 1-to-1 type emit against its own source.
+        const stem = outRel.slice('lib/types/'.length, -'.js'.length)
+        const matchingSource = [
+          join(srcDir, `${stem}.ts`),
+          join(srcDir, `${stem}.tsx`),
+          join(srcDir, `${stem}.mts`),
+        ].filter(file => existsSync(file))
+        const typeInputs = matchingSource.length > 0 ? matchingSource : hostInputs
+        verifyOutput(outRel, 'Host type emit', [{ label: 'source', latest: newestInput(typeInputs) }])
+      } else {
+        verifyOutput(outRel, 'Host', [{ label: 'source', latest: newestHostInput }])
+      }
     }
     for (const outRel of clientOutputs) {
       verifyOutput(outRel, 'Client', [
