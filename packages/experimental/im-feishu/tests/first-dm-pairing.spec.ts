@@ -335,7 +335,7 @@ async function bootSingleDaemon(
   await ctx.plugin(Storage)
   ctx.llm.registerAdapter(['fixture'], llmAdapter)
   const assistantConversations = new Map<string, string>()
-  ctx.provide('assistants' as keyof Context, {
+  ctx.provide('assistants' as string, {
     getProfile: async (id: string) => (id === ASSISTANT_ID ? { id, name: 'Qinghe' } : undefined),
     getConversationBySession: async (sessionId: string) => (
       assistantConversations.get(sessionId) !== undefined ? { sessionId } : undefined
@@ -505,6 +505,7 @@ function makeDmEvent(params: {
     senderFamily: 'open_id',
     senderIds: { open_id: params.senderId },
     eventId: params.eventId ?? `evt_dm_${randomUUID()}`,
+    messageId: `om_in_dm_${randomUUID()}`,
     text: params.text,
     createTime: params.createTime ?? Date.now(),
   }
@@ -525,6 +526,7 @@ function makeGroupMentionEvent(params: {
     senderFamily: 'open_id',
     senderIds: { open_id: params.senderId },
     eventId: params.eventId ?? `evt_grp_${randomUUID()}`,
+    messageId: `om_in_grp_${randomUUID()}`,
     text: `@_user_1 ${params.text}`,
     mentions: [{ key: '@_user_1', openId: BOT_OPEN_ID, name: '小绿鲸' }],
     createTime: Date.now(),

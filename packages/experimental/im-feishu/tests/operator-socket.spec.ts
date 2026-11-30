@@ -91,6 +91,7 @@ describe('operator-socket', () => {
       correlate: false,
       correlationStatus: 'none',
       correlationAttempts: 0,
+      dmSettleStatus: 'none',
     }
     const summary = formatRedactedOutbox([record], 50)
     const serialized = JSON.stringify(summary)

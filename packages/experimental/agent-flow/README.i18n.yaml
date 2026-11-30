@@ -3,14 +3,14 @@
 # After editing either side, bring the other along and re-record with:
 #   pnpm run verify-translation-pairing --write packages/experimental/agent-flow/README.md
 /:
-  en: 8e982dd114f47fb0
-  zh: 4bf71ef74f220dde
+  en: f03396c8ea53fdee
+  zh: ba5ec330c04ddcc5
 /deepseek-ai-dsh-experimental-agent-flow:
   en: 304b987d2b0f7459
   zh: eaef747c6309e7fa
 /deepseek-ai-dsh-experimental-agent-flow/summary:
   en: a1c2de9214ff53b0
-  zh: dc3a3b9bc217e227
+  zh: b376aa1eaef696a2
 /deepseek-ai-dsh-experimental-agent-flow/table-of-contents:
   en: d6ab052bc0f9e37a
   zh: d2081ed5179e9e8b

@@ -1,6 +1,6 @@
 ---
 description: "Versioned, resumable linear Qinghe checklist Flow with monotonic SQLite state and deterministic citation checks."
-kind: "package-library"
+kind: "package-reference"
 ---
 
 # @deepseek-ai/dsh-experimental-agent-flow

@@ -44,8 +44,10 @@ const FORK_BUNDLED_EXPERIMENTAL = new Set([
   '@deepseek-ai/dsh-experimental-worktree',
   '@deepseek-ai/dsh-experimental-worktree-review',
   '@deepseek-ai/dsh-experimental-im-feishu',
+  '@deepseek-ai/dsh-experimental-agent-flow',
   '@deepseek-ai/dsh-experimental-desktop-im',
   '@deepseek-ai/dsh-experimental-im-dingtalk',
+  '@deepseek-ai/dsh-experimental-session-inspector',
 ])
 const PROFILE_SOURCE = 'packages/boot/app-boot/src/profile.ts'
 const PRESET_PATTERN = 'packages/bundle/web-app/presets/*.patch.yml'

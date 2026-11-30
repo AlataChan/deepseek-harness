@@ -1,13 +1,13 @@
 ---
 description: "版本化、可恢复的清禾申报清单线性 Flow，具备单调 SQLite 状态与确定性引用校验。"
-kind: "package-library"
+kind: "package-reference"
 ---
 
 # @deepseek-ai/dsh-experimental-agent-flow
 
 [English](README.md) | 中文
 
-## 摘要
+## 概述
 
 在现有 `WorkflowEngine` 与 `Agent` 接缝之上运行单个版本化的线性三步清禾申报材料核对 Flow（`snapshot_inventory`、`requirement_analysis`、`citation_check`），不修改 `agent-loop`，也不引入通用分支/循环 DSL。执行前固定工作流版本与快照版本，每一步执行与恢复前重新校验当前授权与规范 `realpath` 隔离边界，并在提交 SQLite 检查点之前原子落盘步骤结果。
 

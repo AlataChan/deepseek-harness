@@ -1,6 +1,6 @@
 ---
 description: "Virtualized raw Session log and Chat group/node tables with streamed delta rows, pagination, and update highlighting."
-kind: "package-reference"
+kind: "package-bundle"
 ---
 
 # @deepseek-ai/dsh-experimental-session-inspector

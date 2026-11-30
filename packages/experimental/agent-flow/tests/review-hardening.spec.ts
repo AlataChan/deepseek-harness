@@ -455,8 +455,9 @@ describe('S5/M3 independent review hardening', () => {
           turn += 1
           const encoded = JSON.stringify({ file_path: nextCall.file_path, content: nextCall.content })
           yield { type: 'block-start', index: 0, blockType: 'tool-call' }
-          yield { type: 'tool-call-delta', index: 0, id: nextCall.id, name: 'write', argumentsDelta: encoded }
-          yield { type: 'block-end', index: 0, block: { type: 'tool-call', id: nextCall.id, name: 'write', arguments: encoded } }
+          const toolCallId = nextCall.id as never
+          yield { type: 'tool-call-delta', index: 0, id: toolCallId, name: 'write', argumentsDelta: encoded }
+          yield { type: 'block-end', index: 0, block: { type: 'tool-call', id: toolCallId, name: 'write', arguments: encoded } }
           yield { type: 'finish', reason: { kind: 'tool-calls' } }
           return
         }
@@ -693,13 +694,13 @@ describe('S5/M3 independent review hardening', () => {
       adapter,
     })
     try {
-      const noMatchEngine: WorkflowEngine = {
+      const noMatchEngine: Pick<WorkflowEngine, 'start'> = {
         start(startOptions): WorkflowRun {
           const ownId = 'wf-own-missing-child' as WorkflowRun['id']
           // Emit ONLY a foreign run ID so a non-run-bound listener would erroneously capture it!
           host.ctx.emit(
             'workflow/agent-start',
-            { id: 'wf-other-run' as WorkflowRun['id'], meta: startOptions.meta, parentId: startOptions.parent.session.id },
+            { id: 'wf-other-run' as WorkflowRun['id'], meta: startOptions.meta },
             { seq: 1, label: 'foreign', childId: SessionId('wrong-child-id'), phase: 'requirement_analysis' },
           )
           return {
@@ -714,10 +715,8 @@ describe('S5/M3 independent review hardening', () => {
             async dispose() {},
           }
         },
-        list: () => [],
-        get: () => undefined,
       }
-      host.ctx.provide('workflowEngine', noMatchEngine)
+      host.ctx.provide('workflowEngine', noMatchEngine as never)
       const parent = await host.createAgent(ws.draftPath)
       const runner = new QingheChecklistFlowRunner(host.ctx, host.store, ALLOW_ALL, {
         ...AGENT_CFG,

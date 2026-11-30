@@ -77,8 +77,10 @@ const FORK_BUNDLED_EXPERIMENTAL = new Set([
   '@deepseek-ai/dsh-experimental-worktree',
   '@deepseek-ai/dsh-experimental-worktree-review',
   '@deepseek-ai/dsh-experimental-im-feishu',
+  '@deepseek-ai/dsh-experimental-agent-flow',
   '@deepseek-ai/dsh-experimental-desktop-im',
   '@deepseek-ai/dsh-experimental-im-dingtalk',
+  '@deepseek-ai/dsh-experimental-session-inspector',
 ])
 /** Ordinary directories whose packages this repository publishes: one release member each. */
 const standardReleaseMemberDirectory = /^(?:packages\/(?!experimental\/)[^/]+\/[^/]+|apps\/(?!desktop(?:-host)?$)[^/]+|vendor\/[^/]+)$/
@@ -199,10 +201,17 @@ const packageFileExtras: Readonly<Record<string, readonly string[]>> = {
   '@deepseek-ai/dsh-experimental-desktop-operation': [
     'lib/supervisor.js', 'preset/**', 'native/LICENSE', 'native/PIN.json',
   ],
+  // Versioned linear Flow ships its Cordis plugin entry beside the library entry.
+  '@deepseek-ai/dsh-experimental-agent-flow': ['lib/plugin.js'],
   // Document conversion runs in an independently launched worker bundle.
   '@deepseek-ai/dsh-experimental-desktop-ask-knowledge': ['lib/converter-worker.js'],
-  // Isolated process roles and the desktop adapter have explicit inert entry modules.
-  '@deepseek-ai/dsh-experimental-im-feishu': ['lib/runtime-plugin.js', 'lib/ingress-plugin.js', 'lib/desktop.js', 'lib/card-channel.js'],
+  // Isolated process roles, single-daemon gateway/rollback, and desktop adapter have explicit inert entry modules.
+  '@deepseek-ai/dsh-experimental-im-feishu': [
+    'lib/runtime-plugin.js', 'lib/ingress-plugin.js', 'lib/gateway-plugin.js', 'lib/rollback-plugin.js',
+    'lib/desktop.js', 'lib/card-channel.js',
+  ],
+  // Opt-in single-daemon patch ships beside the default multi-tenant bundle patch.
+  '@deepseek-ai/dsh-experimental-im-service-bundle': ['single-daemon.patch.yml'],
   // Owned Worker bundles import this public bootstrap before their business entry.
   '@deepseek-ai/dsh-app-boot': ['lib/worker/profile-resolution-bootstrap.js'],
   // Statically linked client libraries keep their stylesheets next to the emitted

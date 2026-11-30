@@ -130,6 +130,7 @@ function makeGroupMessage(params: {
     senderFamily: 'open_id',
     senderIds: { open_id: params.senderId },
     eventId: params.eventId ?? `evt-${randomUUID()}`,
+    messageId: `om_in_gdm_${randomUUID()}`,
     text: params.text,
     createTime: Date.now(),
     mentions: params.mentions ?? [{ key: '@_user_1', openId: BOT_OPEN_ID, name: '小绿鲸' }],
@@ -187,7 +188,7 @@ async function createWorkspace() {
 
 function registerAssistantCatalog(ctx: Context): void {
   const conversations = new Map<string, string>()
-  ctx.provide('assistants' as keyof Context, {
+  ctx.provide('assistants' as string, {
     getProfile: async (id: string) => id === ASSISTANT_ID ? { id, name: 'Qinghe' } : undefined,
     getConversationBySession: async (sessionId: string) => conversations.get(sessionId) ? { sessionId } : undefined,
     createConversation: async (profileId: string, sessionId: string) => {
@@ -197,7 +198,7 @@ function registerAssistantCatalog(ctx: Context): void {
 }
 
 function registerFakeTeamProvisioner(ctx: Context): void {
-  ctx.provide('agentTeams' as keyof Context, {
+  ctx.provide('agentTeams' as string, {
     provisionReservedRoster: async (_lead: unknown, opts: {
       readonly seats: readonly { readonly name: string }[]
       readonly onSeatSpawned?: (seat: { readonly name: string; readonly sessionId: string }) => Promise<void>
@@ -352,11 +353,14 @@ async function mountHarness(options: HarnessOptions) {
   let seq = 0
   const replySender: ImReplySender = new FeishuReplySender({
     sendTextMessage: async ({ chatId, text }) => {
-      if (options.sendInterceptor) return options.sendInterceptor({ chatId, text })
+      if (options.sendInterceptor) {
+        const res = await options.sendInterceptor({ chatId, text })
+        return { status: 'sent' as const, messageId: res.messageId }
+      }
       seq += 1
       const messageId = `om_sent_${seq}`
       sentMessages.push({ chatId, text, messageId })
-      return { messageId }
+      return { status: 'sent' as const, messageId }
     },
   })
 
@@ -638,7 +642,7 @@ describe('M4 Slice 1: opt-in group-to-requester private DM delivery with typed D
           name: toolName,
           description: `Stub ${toolName}`,
           parameters: { type: 'object', properties: {} },
-          output: { schema: { type: 'object', properties: {} }, render: () => 'ok' },
+          output: { schema: { type: 'object', properties: {} }, render: () => [{ type: 'text', text: 'ok' }] },
           execute: async () => ({}),
         })
       }
@@ -716,7 +720,7 @@ describe('M4 Slice 1: opt-in group-to-requester private DM delivery with typed D
           sendTextMessage: async ({ chatId, text }) => {
             msgSeq += 1
             sentMessages.push({ chatId, text })
-            return { messageId: `om_team_${msgSeq}` }
+            return { status: 'sent' as const, messageId: `om_team_${msgSeq}` }
           },
         }),
         {
@@ -1034,6 +1038,8 @@ describe('M4 Slice 1: opt-in group-to-requester private DM delivery with typed D
           ],
           unpairedPolicy: 'refuse',
           groupStatusNotice: true,
+          selfServicePairing: true,
+          accessRequestTtlMs: 86_400_000,
         },
         { provider: 'feishu', appId: APP_ID, tenantId: TENANT_ID },
       )

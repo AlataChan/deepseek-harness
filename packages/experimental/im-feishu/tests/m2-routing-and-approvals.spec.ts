@@ -236,11 +236,11 @@ describe('M2: Unknown DM and group sends held without auto-replay', () => {
         { getClient: async () => stubClient as never },
         { sendReply },
         chatType === 'group' ? {
-          provider: 'feishu', appId: 'app-1', tenantId: 'org-1', chatId, targetTenantId: f.runtime.config.tenantId,
+          appId: 'app-1', tenantId: 'org-1', chatId, botOpenId: 'ou_bot_m2', targetTenantId: f.runtime.config.tenantId,
           operatorId: f.operatorId,
         } : undefined,
         chatType === 'group' ? {
-          fetchGroupMembers: async () => ({ complete: true, members: [{ openId: 'ou_sender' }], observedAt: new Date().toISOString() }),
+          fetchGroupMembers: async () => ({ complete: true, members: ['ou_sender'], observedAt: new Date().toISOString() }),
         } : undefined,
       )
       try {
@@ -311,7 +311,7 @@ describe('M2: Live readable Feishu approval cards, active-turn fallback, post-re
 
     // Active card and every settled outcome must omit absolute host paths and volatile canaries
     const active = approvalCard({
-      actionId: brandString(randomUUID()),
+      actionId: brandString(randomUUID()) as never,
       deliveryKey: 'dk',
       toolName: 'write',
       summary: `Write ${volatilePath}`,
@@ -577,7 +577,7 @@ describe('M2: Live readable Feishu approval cards, active-turn fallback, post-re
         targetTenantId: f.runtime.config.tenantId,
         card: {
           kind: 'approval',
-          actionId: brandString(legacyActionId),
+          actionId: brandString(legacyActionId) as never,
           deliveryKey: key,
           toolName: 'write_draft',
           summary: `Write ${legacyHostPath} token=[REDACTED]`,
@@ -819,7 +819,11 @@ describe('M2: Live readable Feishu approval cards, active-turn fallback, post-re
             createEventDispatcher: () => {
               const handlers: Record<string, (data: unknown) => Promise<unknown>> = {}
               return {
-                register(map) { Object.assign(handlers, map); cardHandler = handlers['card.action.trigger']; return this },
+                register(map: Record<string, (data: unknown) => Promise<unknown>>) {
+                  Object.assign(handlers, map)
+                  cardHandler = handlers['card.action.trigger']
+                  return this
+                },
                 invoke: async (data: unknown) => handlers['card.action.trigger']?.(data),
               }
             },
@@ -874,7 +878,7 @@ describe('M2: Live readable Feishu approval cards, active-turn fallback, post-re
       await f.ctx.imGateway.ingress.handleIncomingMessage({
         provider: 'feishu', appId: 'app-c', tenantId: 'org-c', chatId: 'chat-c', senderId: 'ou_c',
         senderFamily: 'open_id', eventId: 'evt-cordis-1', messageId: 'om_in_c1',
-        chatType: 'p2p', senderOpenId: 'ou_c', text: 'write cordis draft', createTime: Date.now(),
+        chatType: 'p2p', text: 'write cordis draft', createTime: Date.now(),
       })
       await f.ctx.imGateway.ingress.dispatchPending()
       const dk = encodeIngressDeliveryKey({

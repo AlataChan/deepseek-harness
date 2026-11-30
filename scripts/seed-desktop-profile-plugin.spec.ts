@@ -415,7 +415,7 @@ it('pins session-inspector as a loadable workspace desktop profile plugin', () =
   expect(pin).toMatchObject({ source: 'workspace', path: 'packages/experimental/session-inspector' })
   expect(pin.defaultEnabled).not.toBe(false)
   const dir = new URL('../packages/experimental/session-inspector', import.meta.url).pathname
-  const manifest = validatePluginDir(dir, pin)
-  expect(manifest.dsh.bundle.patch).toBe('./cordis.patch.yml')
+  const manifest = validatePluginDir(dir, pin) as { dsh?: { bundle?: { patch?: string } }; files?: string[] }
+  expect(manifest.dsh?.bundle?.patch).toBe('./cordis.patch.yml')
   expect(manifest.files).toContain('cordis.patch.yml')
 })

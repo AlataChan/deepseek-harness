@@ -443,7 +443,7 @@ describe('ScheduledDispatchController end-to-end with real ScheduleService', () 
             throw new Error('socket hang up after request write')
           }
           if (sendBehavior === 'non_retryable') {
-            throw new FeishuOutboundError('invalid chat_id', 'failed', 400)
+            throw new FeishuOutboundError('invalid chat_id', 400)
           }
           return { messageId: `om_ok_${sends}` }
         },

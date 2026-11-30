@@ -436,6 +436,8 @@ type ScheduleCatalogEntry = ScheduleRecord & {
   readonly deliveryFloorEndsAt?: string
   /** Most recent durably acknowledged inbox delivery, when available. */
   readonly lastDelivery?: ScheduleDeliveryReceipt
+  /** Most recent external dispatcher settlement, preserving suppressed, uncertain, and failed outcomes honestly. */
+  readonly lastDispatchAttempt?: ScheduleDispatchAttemptRecord
 }
 ```
 

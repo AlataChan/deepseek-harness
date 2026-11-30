@@ -62,7 +62,7 @@ const PERSON = {
 
 function registerAssistantCatalog(ctx: Context): void {
   const conversations = new Map<string, string>()
-  ctx.provide('assistants' as keyof Context, {
+  ctx.provide('assistants' as string, {
     getProfile: async (id: string) => id === 'assistant-qinghe' ? { id, name: 'Qinghe' } : undefined,
     getConversationBySession: async (sessionId: string) => conversations.get(sessionId) ? { sessionId } : undefined,
     createConversation: async (profileId: string, sessionId: string) => {

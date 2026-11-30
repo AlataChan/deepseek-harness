@@ -358,6 +358,8 @@
       "@deepseek-ai/dsh-experimental-im-feishu/desktop": ["./packages/experimental/im-feishu/src/desktop.ts"],
       "@deepseek-ai/dsh-experimental-im-feishu/runtime": ["./packages/experimental/im-feishu/src/runtime-plugin.ts"],
       "@deepseek-ai/dsh-experimental-im-feishu/ingress": ["./packages/experimental/im-feishu/src/ingress-plugin.ts"],
+      "@deepseek-ai/dsh-experimental-im-feishu/gateway": ["./packages/experimental/im-feishu/src/gateway-plugin.ts"],
+      "@deepseek-ai/dsh-experimental-im-feishu/rollback": ["./packages/experimental/im-feishu/src/rollback-plugin.ts"],
       "@deepseek-ai/dsh-experimental-im-dingtalk": ["./packages/experimental/im-dingtalk/src"],
       "@deepseek-ai/dsh-experimental-im-service-bundle": ["./packages/experimental/im-service-bundle/src"],
       "@deepseek-ai/dsh-experimental-claude-code-mods": ["./packages/experimental/claude-code-mods/src"],

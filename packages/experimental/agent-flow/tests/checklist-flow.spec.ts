@@ -190,7 +190,7 @@ async function mountRuntime(options: {
   const store = new AgentFlowStore(await facility.open(agentFlowDomainSpec))
 
   if (options.registerWorkflowEngine) {
-    const engine: WorkflowEngine = {
+    const engine: Pick<WorkflowEngine, 'start'> = {
       start(startOptions: Parameters<WorkflowEngine['start']>[0]): WorkflowRun {
         const runInfo = {
           id: 'wf-test-1' as WorkflowRun['id'],
@@ -201,7 +201,9 @@ async function mountRuntime(options: {
           const childHandle = await ctx.agents.create({
             sessionId: SessionId(`child-${randomUUID()}`),
             meta: {
-              cwd: startOptions.parent.session.header.cwd,
+              ...(startOptions.parent.session.header.cwd !== undefined
+                ? { cwd: startOptions.parent.session.header.cwd }
+                : {}),
               parentSession: startOptions.parent.session.id,
             },
             agentOptions: { provider: 'mock-flow', model: 'mock-model' },
@@ -243,10 +245,8 @@ async function mountRuntime(options: {
           async dispose() {},
         }
       },
-      list: () => [],
-      get: () => undefined,
     }
-    ctx.provide('workflowEngine', engine)
+    ctx.provide('workflowEngine', engine as never)
   }
 
   const handles: Array<{ dispose(): Promise<void> }> = []
