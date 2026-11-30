@@ -125,10 +125,11 @@ export async function apply(ctx, config) {
     }
   }
 
-  function maybeConsumeSendFault(chatId) {
+  function maybeConsumeSendFault(chatId, expectedKind) {
     if (!existsSync(sendFaultPath)) return null
     try {
       const fault = JSON.parse(readFileSync(sendFaultPath, 'utf8'))
+      if (expectedKind !== undefined && fault.kind !== expectedKind) return null
       if (fault.chatId !== undefined && fault.chatId !== chatId) return null
       unlinkSync(sendFaultPath)
       return fault
@@ -150,7 +151,13 @@ export async function apply(ctx, config) {
       const chatId = decodeURIComponent(membersMatch[1])
       const modes = readDmModes()
       const override = modes[chatId]
-      const memberId = override?.memberId ?? (chatId === 'oc_dm_alice_sched' ? 'ou_alice_sched' : 'ou_bob_sched')
+      const memberId = override?.memberId ?? (
+        chatId === 'oc_dm_alice_sched'
+          ? 'ou_alice_sched'
+          : chatId === 'oc_dm_charlie_sched'
+            ? 'ou_charlie_sched'
+            : 'ou_bob_sched'
+      )
       return new Response(JSON.stringify({
         code: 0,
         msg: 'ok',
@@ -164,6 +171,12 @@ export async function apply(ctx, config) {
     const chatInfoMatch = /\/im\/v1\/chats\/([^/?]+)(?:\?|$)/u.exec(url)
     if (chatInfoMatch) {
       const chatId = decodeURIComponent(chatInfoMatch[1])
+      const verifyFault = maybeConsumeSendFault(chatId, 'sigkill_before_send')
+      if (verifyFault?.kind === 'sigkill_before_send') {
+        emit({ type: 'verify_fault_sigkill', pid: process.pid, chatId })
+        process.kill(process.pid, 'SIGKILL')
+        return new Promise(() => {})
+      }
       const modes = readDmModes()
       const chatMode = modes[chatId]?.chatMode ?? 'p2p'
       return new Response(JSON.stringify({
@@ -177,7 +190,7 @@ export async function apply(ctx, config) {
       const chatId = parsed.receive_id
       const content = JSON.parse(parsed.content ?? '{}')
       const text = String(content.text ?? '')
-      const fault = maybeConsumeSendFault(chatId)
+      const fault = maybeConsumeSendFault(chatId, 'sigkill_mid_send')
       if (fault?.kind === 'sigkill_mid_send') {
         appendFileSync(sendLog, `${JSON.stringify({
           pid: process.pid,

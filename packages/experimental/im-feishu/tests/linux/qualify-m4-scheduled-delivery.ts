@@ -48,6 +48,8 @@ const ALICE_ID = 'ou_alice_sched'
 const ALICE_DM = 'oc_dm_alice_sched'
 const BOB_ID = 'ou_bob_sched'
 const BOB_DM = 'oc_dm_bob_sched'
+const CHARLIE_ID = 'ou_charlie_sched'
+const CHARLIE_DM = 'oc_dm_charlie_sched'
 
 let container: string | undefined
 let failure: unknown
@@ -232,6 +234,12 @@ function buildScheduledPatchJson(): string {
             tenantId: TENANT_ID,
             family: 'open_id',
             value: BOB_ID,
+          }, {
+            provider: 'feishu',
+            appId: APP_ID,
+            tenantId: TENANT_ID,
+            family: 'open_id',
+            value: CHARLIE_ID,
           }],
         },
         checklistFlow: {
@@ -249,6 +257,10 @@ function buildScheduledPatchJson(): string {
             {
               person: { provider: 'feishu', appId: APP_ID, tenantId: TENANT_ID, family: 'open_id', value: BOB_ID },
               dmChatId: BOB_DM,
+            },
+            {
+              person: { provider: 'feishu', appId: APP_ID, tenantId: TENANT_ID, family: 'open_id', value: CHARLIE_ID },
+              dmChatId: CHARLIE_DM,
             },
           ],
           rules: [
@@ -546,6 +558,85 @@ systemctl daemon-reload
   assertOk(String(groupModeFire.occurrence?.reason ?? '').includes('group'), `Expected group reason, got ${String(groupModeFire.occurrence?.reason)}`)
   assertOk((await readJsonl(sendLog)).length === sendsBeforeGroupMode, 'Expected 0 sends when destination chat_mode is group')
   checks.push('authority-p2p-check: group-shaped destination rejected by verifyPrivateDmChat before send (0 sends)')
+
+  // 8. Cross-recipient restart regression + real ScheduleService.history() check:
+  // Restore p2p mode, execute occurrence for Alice, SIGKILL right before send (status='executed', revision=1),
+  // replace rule recipient in-place with valid Charlie (same revision=1), restart systemd ->
+  // old Alice occurrence MUST suppress with 0 old-text sends to Charlie, while Charlie's future occurrence delivers legitimately!
+  await inside('rm', '-f', dmModeOverridePath)
+  await writeFile(join(temporary, 'fault-before-send.json'), JSON.stringify({ kind: 'sigkill_before_send', chatId: ALICE_DM }) + '\n')
+  await docker(['cp', join(temporary, 'fault-before-send.json'), `${id}:${sendFaultPath}`])
+  await inside('chown', 'dsh-im-single:dsh-im-single', sendFaultPath)
+
+  const crossOccAt = '2026-11-30T10:05:00.000Z'
+  const sendsBeforeCross = (await readJsonl(sendLog)).length
+  probe.sendRaw({ type: 'fire_occurrence', dispatchId: 'qinghe-scheduled-flow', occurrenceAt: crossOccAt, id: 'cross-kill' })
+  await waitFor(async () => {
+    const pid = Number(await inside('systemctl', 'show', '-p', 'MainPID', '--value', singleUnit))
+    return pid > 0 && pid !== pid3 && probe!.rows.some(row => row.type === 'ready' && row.pid === pid)
+  }, 45000, 'systemd restart after pre-send SIGKILL')
+  const pid4 = Number(await inside('systemctl', 'show', '-p', 'MainPID', '--value', singleUnit))
+
+  // Verify the occurrence persisted as `executed` for Alice (revision=1) before replacing rule recipient with Charlie.
+  const preSwapInspect = await probe.command({ type: 'inspect' }, 'inspect_result')
+  const preSwapOcc = preSwapInspect.occurrences?.find(o => o.occurrenceKey === `scheduled:qinghe-scheduled-flow:${crossOccAt}`)
+  assertOk(preSwapOcc?.status === 'executed', `Expected pre-swap status=executed, got ${JSON.stringify(preSwapOcc)}`)
+  assertOk(preSwapOcc?.pinnedBindingRevision === 1, `Expected pinnedBindingRevision=1, got ${JSON.stringify(preSwapOcc)}`)
+
+  // Replace rule recipient in-place from Alice -> valid Charlie (also binding revision=1!) and restart systemd.
+  const swappedPatch = await readFile(join(temporary, 'm4-sched.patch.yml'), 'utf8')
+  const swappedParsed = JSON.parse(swappedPatch) as Array<Record<string, unknown>>
+  const rtEntry = swappedParsed.find(entry => entry.id === 'im-runtime') as {
+    config: { scheduledDispatches: { rules: Array<Record<string, unknown>> } }
+  }
+  const flowRule = rtEntry.config.scheduledDispatches.rules.find(r => r.dispatchId === 'qinghe-scheduled-flow')!
+  flowRule.recipient = { provider: 'feishu', appId: APP_ID, tenantId: TENANT_ID, family: 'open_id', value: CHARLIE_ID }
+  flowRule.dmChatId = CHARLIE_DM
+  await writeFile(join(temporary, 'm4-sched-swapped.patch.yml'), JSON.stringify(swappedParsed, null, 2), 'utf8')
+  await docker(['cp', join(temporary, 'm4-sched-swapped.patch.yml'), `${id}:/etc/dsh-im/m4-sched.patch.yml`])
+  await inside('systemctl', 'restart', singleUnit)
+  await waitFor(async () => {
+    const pid = Number(await inside('systemctl', 'show', '-p', 'MainPID', '--value', singleUnit))
+    return pid > 0 && pid !== pid4 && probe!.rows.some(row => row.type === 'ready' && row.pid === pid)
+  }, 45000, 'systemd restart after cross-recipient rule swap')
+
+  // Resuming Alice's interrupted executed occurrence against Charlie's rule MUST suppress with 0 sends!
+  const crossResume = await probe.command({
+    type: 'fire_occurrence',
+    dispatchId: 'qinghe-scheduled-flow',
+    occurrenceAt: crossOccAt,
+  }, 'fire_result')
+  assertOk(crossResume.occurrence?.status === 'suppressed', `Expected cross-recipient resume suppressed, got ${JSON.stringify(crossResume.occurrence)}`)
+  assertOk((await readJsonl(sendLog)).length === sendsBeforeCross, 'Expected 0 old-text sends after cross-recipient rule swap')
+
+  // Future occurrence for Charlie executes and delivers legitimately ONLY to CHARLIE_DM!
+  const charlieFutureOccAt = '2026-11-30T10:06:00.000Z'
+  const charlieFutureFire = await probe.command({
+    type: 'fire_occurrence',
+    dispatchId: 'qinghe-scheduled-flow',
+    occurrenceAt: charlieFutureOccAt,
+  }, 'fire_result', 60000)
+  assertOk(charlieFutureFire.occurrence?.status === 'sent', `Expected Charlie future occurrence sent, got ${JSON.stringify(charlieFutureFire.occurrence)}`)
+  const allSendsAfterCross = await readJsonl(sendLog)
+  assertOk(
+    allSendsAfterCross.filter(s => s.chatId === CHARLIE_DM).length === 1,
+    'Expected exactly 1 legitimate send to Charlie DM for future occurrence',
+  )
+
+  // Verify real ScheduleService.history() contains ZERO suppressed/uncertain phantom entries (only genuine confirmed runs)!
+  const finalInspect = await probe.command({ type: 'inspect' }, 'inspect_result')
+  const flowScheduleId = finalInspect.bindings?.find(b => b.dispatchId === 'qinghe-scheduled-flow')?.scheduleId as string
+  const finalFlowHistory = (finalInspect.histories?.[flowScheduleId] ?? []) as Array<{ targetSessionId?: string }>
+  assertOk(
+    finalFlowHistory.every(h => !(h.targetSessionId ?? '').startsWith('scheduled-suppressed:')
+      && !(h.targetSessionId ?? '').startsWith('scheduled-pending:')),
+    `Found phantom sessionId in ScheduleService history: ${JSON.stringify(finalFlowHistory)}`,
+  )
+  checks.push(
+    'cross-recipient-fence-and-honest-history: interrupted Alice occurrence suppressed after swap to valid Charlie '
+    + '(same revision=1, 0 old-text sends), future Charlie occurrence delivered legitimately, '
+    + 'and ScheduleService.history() has 0 phantom records',
+  )
 
   console.log(JSON.stringify({
     result: 'passed',

@@ -48,6 +48,13 @@ const targetSchema = z.discriminatedUnion('kind', [
 ])
 
 const dispatcherIdSchema = z.string().min(1).refine(value => value.trim() === value)
+const dispatchAttemptSchema = z.object({
+  scheduledAt: instantSchema,
+  settledAt: instantSchema,
+  outcome: z.enum(['delivered', 'suppressed', 'uncertain', 'failed']),
+  reason: z.string().min(1).optional(),
+  targetSessionId: sessionIdSchema.optional(),
+}).strict()
 
 /** Current task rows also decode the released v1 binding without writing during open. */
 export const scheduleTaskSchema = z.object({
@@ -62,6 +69,7 @@ export const scheduleTaskSchema = z.object({
   pendingDelivery: z.object({ targetSessionId: sessionIdSchema }).strict().optional(),
   lastDelivery: deliveryReceiptSchema.optional(),
   deliveryHistory: deliveryHistorySchema.optional(),
+  lastDispatchAttempt: dispatchAttemptSchema.optional(),
 }).strict().transform(({ sessionId, target: savedTarget, lastDelivery, deliveryHistory, ...task }, context) => {
   const target = savedTarget ?? (sessionId === undefined ? undefined : { kind: 'session' as const, sessionId })
   if (target === undefined) {

@@ -45,6 +45,7 @@ describe('ScheduleService external occurrence dispatcher seam', () => {
       const dispose = env.service.registerOccurrenceDispatcher('im-feishu-scheduled', async (context) => {
         calls.push(context)
         return {
+          outcome: 'delivered',
           messageId: MessageId(`msg-${calls.length}`),
           targetSessionId: SessionId(`session-dispatched-${calls.length}`),
         }
@@ -98,15 +99,18 @@ describe('ScheduleService external occurrence dispatcher seam', () => {
       })).rejects.toThrow(ScheduleInputError)
 
       expect(() => env.service.registerOccurrenceDispatcher('', async () => ({
+        outcome: 'delivered',
         messageId: MessageId('msg-0'),
         targetSessionId: SessionId('session-0'),
       }))).toThrow(ScheduleInputError)
 
       const unregister = env.service.registerOccurrenceDispatcher('one-shot-dispatcher', async () => ({
+        outcome: 'delivered',
         messageId: MessageId('msg-once'),
         targetSessionId: SessionId('session-once'),
       }))
       expect(() => env.service.registerOccurrenceDispatcher('one-shot-dispatcher', async () => ({
+        outcome: 'delivered',
         messageId: MessageId('msg-dup'),
         targetSessionId: SessionId('session-dup'),
       }))).toThrow(/already registered/)
@@ -155,6 +159,7 @@ describe('ScheduleService external occurrence dispatcher seam', () => {
       // Recurring task whose next occurrence is out of range transitions to ended.
       vi.setSystemTime(new Date('9999-12-31T23:58:00.000Z'))
       const disposeFinal = env.service.registerOccurrenceDispatcher('final-dispatcher', async () => ({
+        outcome: 'delivered',
         messageId: MessageId('msg-final'),
         targetSessionId: SessionId('session-final'),
       }))
@@ -200,7 +205,7 @@ describe('ScheduleService external occurrence dispatcher seam', () => {
       const received: string[] = []
       const dispose = ctx.schedule.registerOccurrenceDispatcher('headless-im', async (context) => {
         received.push(context.occurrenceAt)
-        return { messageId: MessageId('msg-headless'), targetSessionId: SessionId('session-headless') }
+        return { outcome: 'delivered', messageId: MessageId('msg-headless'), targetSessionId: SessionId('session-headless') }
       })
       const extTask = await ctx.schedule.create({
         title: 'Headless recurring',
@@ -223,6 +228,100 @@ describe('ScheduleService external occurrence dispatcher seam', () => {
       dispose()
     } finally {
       await ctx.fiber.dispose()
+    }
+  })
+
+  it('preserves suppressed, uncertain, and failed outcomes honestly without writing false delivery history', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date('2026-11-30T00:00:00.000Z'))
+    const env = await harness()
+    try {
+      let tick = 0
+      const dispose = env.service.registerOccurrenceDispatcher('honest-im', async () => {
+        tick += 1
+        if (tick === 1) return { outcome: 'suppressed', reason: 'grant revoked' }
+        if (tick === 2) {
+          return {
+            outcome: 'uncertain',
+            reason: 'send_in_flight',
+            targetSessionId: SessionId('session-uncertain-2'),
+          }
+        }
+        if (tick === 3) {
+          return {
+            outcome: 'delivered',
+            messageId: MessageId('om_real_3'),
+            targetSessionId: SessionId('session-real-3'),
+          }
+        }
+        return {
+          outcome: 'failed',
+          reason: 'platform rejected',
+          targetSessionId: SessionId('session-failed-4'),
+        }
+      })
+
+      const task = await env.service.create({
+        title: 'Honest settlement schedule',
+        prompt: 'Digest',
+        timing: { kind: 'every', every_seconds: 60 },
+        target: { kind: 'new' },
+        dispatcherId: 'honest-im',
+      })
+
+      // 1. Suppressed tick advances recurrence cleanly without creating lastDelivery or history entries.
+      await flushTimers(60_000)
+      const afterSuppressed = await env.service.view({ id: task.id })
+      expect('scheduledAt' in afterSuppressed && afterSuppressed.scheduledAt).toBe('2026-11-30T00:02:00.000Z')
+      expect('lastDelivery' in afterSuppressed).toBe(false)
+      expect('lastDispatchAttempt' in afterSuppressed && afterSuppressed.lastDispatchAttempt).toMatchObject({
+        outcome: 'suppressed',
+        reason: 'grant revoked',
+      })
+      const hist1 = await env.service.history({ id: task.id, limit: 10 })
+      expect('records' in hist1 && hist1.records).toEqual([])
+
+      // 2. Uncertain tick preserves targetSessionId on lastDispatchAttempt, still zero deliveryHistory entries.
+      await flushTimers(60_000)
+      const afterUncertain = await env.service.view({ id: task.id })
+      expect('scheduledAt' in afterUncertain && afterUncertain.scheduledAt).toBe('2026-11-30T00:03:00.000Z')
+      expect('lastDelivery' in afterUncertain).toBe(false)
+      expect('lastDispatchAttempt' in afterUncertain && afterUncertain.lastDispatchAttempt).toMatchObject({
+        outcome: 'uncertain',
+        reason: 'send_in_flight',
+        targetSessionId: 'session-uncertain-2',
+      })
+      const hist2 = await env.service.history({ id: task.id, limit: 10 })
+      expect('records' in hist2 && hist2.records).toEqual([])
+
+      // 3. Confirmed delivery records real messageId + targetSessionId in lastDelivery and deliveryHistory.
+      await flushTimers(60_000)
+      const afterDelivered = await env.service.view({ id: task.id })
+      expect('lastDelivery' in afterDelivered && afterDelivered.lastDelivery).toMatchObject({
+        messageId: 'om_real_3',
+        targetSessionId: 'session-real-3',
+      })
+      expect('lastDispatchAttempt' in afterDelivered && afterDelivered.lastDispatchAttempt).toMatchObject({
+        outcome: 'delivered',
+        targetSessionId: 'session-real-3',
+      })
+      const hist3 = await env.service.history({ id: task.id, limit: 10 })
+      expect('records' in hist3 && hist3.records).toHaveLength(1)
+      expect('records' in hist3 && hist3.records[0]?.messageId).toBe('om_real_3')
+
+      // 4. Manual run returning failed preserves previous confirmed lastDelivery & history without phantom entries.
+      const manualFailed = await env.service.run({ id: task.id })
+      expect('lastDelivery' in manualFailed && manualFailed.lastDelivery?.messageId).toBe('om_real_3')
+      expect('lastDispatchAttempt' in manualFailed && manualFailed.lastDispatchAttempt).toMatchObject({
+        outcome: 'failed',
+        reason: 'platform rejected',
+        targetSessionId: 'session-failed-4',
+      })
+      const hist4 = await env.service.history({ id: task.id, limit: 10 })
+      expect('records' in hist4 && hist4.records).toHaveLength(1)
+      dispose()
+    } finally {
+      await env.ctx.fiber.dispose()
     }
   })
 })

@@ -346,9 +346,17 @@ describe('ScheduledDispatchController end-to-end with real ScheduleService', () 
         occurrenceAt: '2026-11-30T08:01:00.000Z',
         manual: false,
       })
-      expect(dupReceipt.messageId).toBe(stored?.messageId)
+      expect(dupReceipt.outcome).toBe('delivered')
+      expect(dupReceipt.outcome === 'delivered' ? dupReceipt.messageId : undefined).toBe(stored?.messageId)
       expect(executedCalls).toHaveLength(2)
       expect(sentRequests).toHaveLength(2)
+
+      // Real ScheduleService read/history APIs confirm genuine delivery receipt.
+      const flowHistory = await env1.schedule.history({ id: ScheduleId(firstFlowScheduleId!), limit: 10 })
+      expect('records' in flowHistory && flowHistory.records).toHaveLength(1)
+      expect('records' in flowHistory && flowHistory.records[0]?.messageId).toBe(stored?.sentMessageId)
+      const flowView = await env1.schedule.view({ id: ScheduleId(firstFlowScheduleId!) })
+      expect('lastDispatchAttempt' in flowView && flowView.lastDispatchAttempt?.outcome).toBe('delivered')
 
       detach()
       await env1.dispose()
@@ -517,6 +525,231 @@ describe('ScheduledDispatchController end-to-end with real ScheduleService', () 
       expect(occ5?.reason).toMatch(/revoked/)
       expect(sends).toBe(2)
 
+      // Real ScheduleService read & history APIs must show ZERO false delivery entries across suppressed/uncertain/failed!
+      const historyAfterNonDeliveries = await env.schedule.history({ id: scheduleId, limit: 20 })
+      expect('records' in historyAfterNonDeliveries && historyAfterNonDeliveries.records).toEqual([])
+      const viewAfterNonDeliveries = await env.schedule.view({ id: scheduleId })
+      expect('lastDelivery' in viewAfterNonDeliveries).toBe(false)
+      expect('lastDispatchAttempt' in viewAfterNonDeliveries && viewAfterNonDeliveries.lastDispatchAttempt?.outcome).toBe('suppressed')
+
+      detach()
+    } finally {
+      await env.dispose()
+    }
+  })
+
+  it('fences resumed executed occurrences against cross-recipient rule replacement with identical binding revision, while allowing future occurrences for the new recipient', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date('2026-11-30T10:00:00.000Z'))
+    const pool = new MemoryMediaPool()
+    const sentRequests: ScheduledOutboundRequest[] = []
+    let executions = 0
+
+    const executor: ScheduledTargetExecutor = {
+      checkPersonGrant: () => true,
+      currentSnapshotVersion: () => 'v20261130-cross',
+      isObservedGroupChat: () => false,
+      executeTarget: async (input) => {
+        executions += 1
+        return {
+          taskId: `task-cross-${executions}`,
+          sessionId: `session-cross-${executions}`,
+          replyText: input.person.value === ALICE.value
+            ? 'ALICE_CONFIDENTIAL_RESULT_NEVER_FOR_BOB'
+            : 'BOB_LEGITIMATE_FUTURE_RESULT',
+          snapshotVersion: input.snapshotVersion,
+        }
+      },
+    }
+
+    const aliceConfig = scheduledDispatchesConfigSchema.parse({
+      enabled: true,
+      privateBindings: [
+        { person: ALICE, dmChatId: 'oc_dm_alice' },
+        { person: BOB, dmChatId: 'oc_dm_bob' },
+      ],
+      rules: [{
+        dispatchId: 'shared-digest',
+        title: 'Shared Digest',
+        prompt: 'Summarize Alice report',
+        timing: { kind: 'every', every_seconds: 60 },
+        target: { kind: 'agent', assistantId: 'qinghe-assistant' },
+        recipient: ALICE,
+        dmChatId: 'oc_dm_alice',
+      }],
+    })
+
+    const bobConfig = scheduledDispatchesConfigSchema.parse({
+      enabled: true,
+      privateBindings: [
+        { person: ALICE, dmChatId: 'oc_dm_alice' },
+        { person: BOB, dmChatId: 'oc_dm_bob' },
+      ],
+      rules: [{
+        dispatchId: 'shared-digest',
+        title: 'Shared Digest',
+        prompt: 'Summarize Bob report',
+        timing: { kind: 'every', every_seconds: 60 },
+        target: { kind: 'agent', assistantId: 'qinghe-assistant' },
+        recipient: BOB,
+        dmChatId: 'oc_dm_bob',
+      }],
+    })
+
+    // Boot 1: Alice executes occurrence 10:01:00.000Z, then crashes before outbound send (leaving status='executed').
+    const env1 = await createScheduleEnv(pool)
+    let scheduleId: ReturnType<typeof ScheduleId>
+    try {
+      const domain1 = await env1.facility.open(scheduledDispatchDomainSpec)
+      const controller1 = await ScheduledDispatchController.open({
+        domain: domain1,
+        config: aliceConfig,
+        scheduleService: env1.schedule,
+        executor,
+        defaultOperatorId: 'op-1',
+      })
+      scheduleId = ScheduleId(controller1.getBinding('shared-digest')!.scheduleId)
+      const occ1Key = encodeScheduledOccurrenceKey('shared-digest', '2026-11-30T10:01:00.000Z', false)
+      // Trigger handleOccurrence with no sink attached -> executes and persists status='executed', then throws before send.
+      await expect(controller1.handleOccurrence({
+        scheduleId,
+        dispatcherId: controller1.dispatcherId,
+        record: {
+          id: scheduleId,
+          kind: 'every',
+          title: 'Shared Digest',
+          prompt: 'Summarize Alice report',
+          everySeconds: 60,
+          scheduledAt: '2026-11-30T10:01:00.000Z',
+        },
+        occurrenceAt: '2026-11-30T10:01:00.000Z',
+        manual: false,
+      })).rejects.toThrow(/outbound sink is not attached/)
+      const persistedExecuted = controller1.getOccurrence(occ1Key)
+      expect(persistedExecuted?.status).toBe('executed')
+      expect(persistedExecuted?.pinnedBindingRevision).toBe(1)
+      expect(persistedExecuted?.resultText).toBe('ALICE_CONFIDENTIAL_RESULT_NEVER_FOR_BOB')
+      expect(executions).toBe(1)
+    } finally {
+      await env1.dispose()
+    }
+
+    // Boot 2: Restart onto SAME pool with rule replaced in-place to valid recipient Bob (also revision=1!).
+    const env2 = await createScheduleEnv(pool)
+    try {
+      const domain2 = await env2.facility.open(scheduledDispatchDomainSpec)
+      const controller2 = await ScheduledDispatchController.open({
+        domain: domain2,
+        config: bobConfig,
+        scheduleService: env2.schedule,
+        executor,
+        defaultOperatorId: 'op-1',
+      })
+      const sink: ScheduledOutboundSink = {
+        verifyPrivateDmChat: async () => ({ verified: true, reason: 'verified p2p' }),
+        sendPrivateDm: async (req) => {
+          sentRequests.push(req)
+          return { messageId: `om_cross_${sentRequests.length}` }
+        },
+      }
+      const detach = controller2.attachOutboundSink(sink)
+
+      // Advance past 10:01:00.000Z so ScheduleService drives the interrupted occurrence against replaced rule B:
+      // MUST suppress the incompatible resumed Alice occurrence with ZERO sends of Alice's resultText!
+      await vi.advanceTimersByTimeAsync(61_000)
+      const occ1Key = encodeScheduledOccurrenceKey('shared-digest', '2026-11-30T10:01:00.000Z', false)
+      expect(controller2.getOccurrence(occ1Key)?.status).toBe('suppressed')
+      expect(sentRequests).toHaveLength(0)
+      expect(executions).toBe(1)
+      const histAfterSuppressed = await env2.schedule.history({ id: scheduleId, limit: 10 })
+      expect('records' in histAfterSuppressed && histAfterSuppressed.records).toEqual([])
+      const viewAfterSuppressed = await env2.schedule.view({ id: scheduleId })
+      expect('lastDispatchAttempt' in viewAfterSuppressed && viewAfterSuppressed.lastDispatchAttempt?.outcome).toBe('suppressed')
+
+      // Next future occurrence (10:02:00.000Z) legitimately admits, executes, and delivers ONLY to Bob!
+      await vi.advanceTimersByTimeAsync(60_000)
+      expect(executions).toBe(2)
+      expect(sentRequests).toHaveLength(1)
+      expect(sentRequests[0]?.chatId).toBe('oc_dm_bob')
+      expect(sentRequests[0]?.text).toContain('BOB_LEGITIMATE_FUTURE_RESULT')
+      expect(sentRequests[0]?.text).not.toContain('ALICE_CONFIDENTIAL_RESULT_NEVER_FOR_BOB')
+
+      const histAfterBob = await env2.schedule.history({ id: scheduleId, limit: 10 })
+      expect('records' in histAfterBob && histAfterBob.records).toHaveLength(1)
+      expect('records' in histAfterBob && histAfterBob.records[0]?.messageId).toBe('om_cross_1')
+      detach()
+    } finally {
+      await env2.dispose()
+    }
+  })
+
+  it('rechecks live grant and binding immediately after async Feishu verification before claiming send', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date('2026-11-30T11:00:00.000Z'))
+    const env = await createScheduleEnv()
+    try {
+      let grantAllowed = true
+      let sends = 0
+
+      const config = scheduledDispatchesConfigSchema.parse({
+        enabled: true,
+        privateBindings: [{ person: ALICE, dmChatId: 'oc_dm_alice' }],
+        rules: [{
+          dispatchId: 'post-verify-race',
+          title: 'Post-Verify Race',
+          prompt: 'Check Qinghe',
+          timing: { kind: 'every', every_seconds: 60 },
+          target: { kind: 'agent', assistantId: 'qinghe-assistant' },
+          recipient: ALICE,
+          dmChatId: 'oc_dm_alice',
+        }],
+      })
+
+      const executor: ScheduledTargetExecutor = {
+        checkPersonGrant: () => grantAllowed,
+        currentSnapshotVersion: () => 'v20261130-race',
+        isObservedGroupChat: () => false,
+        executeTarget: async () => ({
+          taskId: 'task-race-1',
+          sessionId: 'session-race-1',
+          replyText: 'PRIVATE_RACE_RESULT',
+          snapshotVersion: 'v20261130-race',
+        }),
+      }
+
+      const sink: ScheduledOutboundSink = {
+        verifyPrivateDmChat: async () => {
+          // Revoke Alice's project grant WHILE the async Feishu verification HTTP call is in flight!
+          grantAllowed = false
+          return { verified: true, reason: 'verified p2p' }
+        },
+        sendPrivateDm: async () => {
+          sends += 1
+          return { messageId: 'om_should_never_send' }
+        },
+      }
+
+      const domain = await env.facility.open(scheduledDispatchDomainSpec)
+      const controller = await ScheduledDispatchController.open({
+        domain,
+        config,
+        scheduleService: env.schedule,
+        executor,
+        defaultOperatorId: 'op-1',
+      })
+      const detach = controller.attachOutboundSink(sink)
+      const scheduleId = ScheduleId(controller.getBinding('post-verify-race')!.scheduleId)
+
+      await vi.advanceTimersByTimeAsync(60_000)
+      const occKey = encodeScheduledOccurrenceKey('post-verify-race', '2026-11-30T11:01:00.000Z', false)
+      expect(controller.getOccurrence(occKey)?.status).toBe('suppressed')
+      expect(sends).toBe(0)
+
+      const history = await env.schedule.history({ id: scheduleId, limit: 10 })
+      expect('records' in history && history.records).toEqual([])
+      const view = await env.schedule.view({ id: scheduleId })
+      expect('lastDelivery' in view).toBe(false)
+      expect('lastDispatchAttempt' in view && view.lastDispatchAttempt?.outcome).toBe('suppressed')
       detach()
     } finally {
       await env.dispose()

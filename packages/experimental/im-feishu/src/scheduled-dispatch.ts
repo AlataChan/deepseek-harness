@@ -18,7 +18,7 @@ import { SessionId } from '@deepseek-ai/dsh-session'
 import {
   ScheduleId,
   type ScheduleOccurrenceDispatchContext,
-  type ScheduleOccurrenceDispatchReceipt,
+  type ScheduleOccurrenceDispatchResult,
   type ScheduleService,
   type ScheduleTiming,
 } from '@deepseek-ai/dsh-schedule'
@@ -161,8 +161,13 @@ export const scheduledOccurrenceRecordSchema = z.object({
   pinnedBindingRevision: z.number().int().positive().nullable(),
   snapshotVersion: z.string().min(1).nullable(),
   taskId: z.string().min(1).nullable(),
-  sessionId: z.string().min(1),
-  messageId: z.string().min(1),
+  sessionId: z.string().min(1).nullable(),
+  messageId: z.string().min(1).nullable(),
+  title: z.string().min(1).optional(),
+  prompt: z.string().min(1).optional(),
+  operatorId: z.string().min(1).optional(),
+  clientTimeZone: z.string().min(1).optional(),
+  ruleFingerprint: z.string().min(1).optional(),
   status: scheduledOccurrenceStatusSchema,
   resultText: z.string().nullable(),
   sentMessageId: z.string().min(1).nullable(),
@@ -288,7 +293,7 @@ export class ScheduledDispatchController {
   private readonly occurrences: KvTable<string, ScheduledOccurrenceRecord>
   private readonly rulesByDispatchId = new Map<string, ScheduledDispatchRule>()
   private readonly dispatchIdByScheduleId = new Map<string, string>()
-  private readonly inFlight = new Map<string, Promise<ScheduleOccurrenceDispatchReceipt>>()
+  private readonly inFlight = new Map<string, Promise<ScheduleOccurrenceDispatchResult>>()
   private sink: ScheduledOutboundSink | undefined
   private unregisterDispatcher: (() => void) | undefined
 
@@ -472,16 +477,18 @@ export class ScheduledDispatchController {
 
   /**
    * Handle one scheduled occurrence fired by `ScheduleService`.
-   * Guaranteed idempotent per canonical `occurrenceKey` across retries and restarts.
+   * Guaranteed idempotent per canonical `occurrenceKey` across retries and restarts,
+   * and returns an honest settlement outcome so suppressed, failed, and uncertain runs
+   * are never written into `ScheduleService` confirmed delivery history.
    *
    * @param context - Occurrence metadata supplied by `ScheduleService`.
    * @param signal - Optional cancellation signal before admission.
-   * @returns Receipt recorded into `ScheduleService` delivery history.
+   * @returns Typed delivery or non-delivery settlement for `ScheduleService`.
    */
   async handleOccurrence(
     context: ScheduleOccurrenceDispatchContext,
     signal?: AbortSignal,
-  ): Promise<ScheduleOccurrenceDispatchReceipt> {
+  ): Promise<ScheduleOccurrenceDispatchResult> {
     signal?.throwIfAborted()
     const dispatchId = this.dispatchIdByScheduleId.get(context.scheduleId)
     if (dispatchId === undefined) {
@@ -491,10 +498,7 @@ export class ScheduledDispatchController {
     if (rule === undefined || !rule.enabled) {
       const occurrenceKey = encodeScheduledOccurrenceKey(dispatchId, context.occurrenceAt, context.manual)
       const suppressed = await this.persistTerminalWithoutRule(occurrenceKey, dispatchId, context)
-      return {
-        messageId: MessageId(suppressed.messageId),
-        targetSessionId: SessionId(suppressed.sessionId),
-      }
+      return toDispatchResult(suppressed)
     }
     const occurrenceKey = encodeScheduledOccurrenceKey(rule.dispatchId, context.occurrenceAt, context.manual)
     const existingInFlight = this.inFlight.get(occurrenceKey)
@@ -512,17 +516,17 @@ export class ScheduledDispatchController {
     rule: ScheduledDispatchRule,
     context: ScheduleOccurrenceDispatchContext,
     occurrenceKey: string,
-  ): Promise<ScheduleOccurrenceDispatchReceipt> {
+  ): Promise<ScheduleOccurrenceDispatchResult> {
     let record = this.occurrences.get(occurrenceKey)
     if (record !== undefined && (record.status === 'sent' || record.status === 'suppressed'
       || record.status === 'uncertain' || record.status === 'failed')) {
-      return {
-        messageId: MessageId(record.messageId),
-        targetSessionId: SessionId(record.sessionId),
-      }
+      return toDispatchResult(record)
     }
 
     const targetKey = dispatchTargetKey(rule.target)
+    const currentRecipientKey = personKey(rule.recipient)
+    const currentOperatorId = rule.operatorId ?? this.defaultOperatorId
+    const currentFingerprint = fingerprintRule(rule)
     const deliveryKey = encodeIngressDeliveryKey({
       provider: 'feishu',
       appId: rule.recipient.appId,
@@ -534,10 +538,33 @@ export class ScheduledDispatchController {
       senderIds: { [rule.recipient.family]: rule.recipient.value },
     })
 
+    if (record !== undefined) {
+      const incompatibleReason = checkResumedOccurrenceCompatibility(record, {
+        recipientPersonKey: currentRecipientKey,
+        dmChatId: rule.dmChatId,
+        targetKey,
+        deliveryKey,
+        title: rule.title,
+        prompt: rule.prompt,
+        operatorId: currentOperatorId,
+        clientTimeZone: rule.clientTimeZone,
+        ruleFingerprint: currentFingerprint,
+      })
+      if (incompatibleReason !== undefined) {
+        record = {
+          ...record,
+          status: 'suppressed',
+          reason: incompatibleReason,
+          updatedAt: this.now(),
+        }
+        await this.occurrences.put(occurrenceKey, record)
+        return toDispatchResult(record)
+      }
+    }
+
     if (record === undefined) {
       const admission = this.checkAuthority(rule, targetKey)
       const timestamp = this.now()
-      const messageId = `sched-msg:${createHash('sha256').update(occurrenceKey).digest('hex').slice(0, 24)}`
       if (!admission.ok) {
         const suppressed: ScheduledOccurrenceRecord = {
           occurrenceKey,
@@ -547,13 +574,18 @@ export class ScheduledDispatchController {
           deliveryKey,
           target: rule.target,
           targetKey,
-          recipientPersonKey: personKey(rule.recipient),
+          recipientPersonKey: currentRecipientKey,
           dmChatId: rule.dmChatId,
           pinnedBindingRevision: null,
           snapshotVersion: null,
           taskId: null,
-          sessionId: `scheduled-suppressed:${rule.dispatchId}`,
-          messageId,
+          sessionId: null,
+          messageId: null,
+          title: rule.title,
+          prompt: rule.prompt,
+          operatorId: currentOperatorId,
+          clientTimeZone: rule.clientTimeZone,
+          ruleFingerprint: currentFingerprint,
           status: 'suppressed',
           resultText: null,
           sentMessageId: null,
@@ -562,7 +594,7 @@ export class ScheduledDispatchController {
           updatedAt: timestamp,
         }
         await this.occurrences.put(occurrenceKey, suppressed)
-        return { messageId: MessageId(suppressed.messageId), targetSessionId: SessionId(suppressed.sessionId) }
+        return toDispatchResult(suppressed)
       }
       const snapshotVersion = await this.executor.currentSnapshotVersion()
       record = {
@@ -573,13 +605,18 @@ export class ScheduledDispatchController {
         deliveryKey,
         target: rule.target,
         targetKey,
-        recipientPersonKey: personKey(rule.recipient),
+        recipientPersonKey: currentRecipientKey,
         dmChatId: rule.dmChatId,
         pinnedBindingRevision: admission.bindingRevision,
         snapshotVersion,
         taskId: null,
-        sessionId: `scheduled-pending:${rule.dispatchId}`,
-        messageId,
+        sessionId: null,
+        messageId: null,
+        title: rule.title,
+        prompt: rule.prompt,
+        operatorId: currentOperatorId,
+        clientTimeZone: rule.clientTimeZone,
+        ruleFingerprint: currentFingerprint,
         status: 'admitted',
         resultText: null,
         sentMessageId: null,
@@ -595,13 +632,13 @@ export class ScheduledDispatchController {
         occurrenceKey,
         deliveryKey: record.deliveryKey,
         requestId: deterministicOccurrenceUuid(occurrenceKey),
-        operatorId: rule.operatorId ?? this.defaultOperatorId,
+        operatorId: record.operatorId ?? currentOperatorId,
         person: rule.recipient,
-        dmChatId: rule.dmChatId,
-        target: rule.target,
-        prompt: rule.prompt,
+        dmChatId: record.dmChatId,
+        target: record.target,
+        prompt: record.prompt ?? rule.prompt,
         snapshotVersion: record.snapshotVersion ?? await this.executor.currentSnapshotVersion(),
-        clientTimeZone: rule.clientTimeZone,
+        clientTimeZone: record.clientTimeZone ?? rule.clientTimeZone,
       })
       record = {
         ...record,
@@ -620,7 +657,7 @@ export class ScheduledDispatchController {
       if (!sink) {
         throw new Error('Scheduled outbound sink is not attached')
       }
-      const preSend = this.checkAuthority(rule, targetKey, record.pinnedBindingRevision)
+      const preSend = this.checkAuthority(rule, record.targetKey, record.pinnedBindingRevision)
       if (!preSend.ok) {
         record = {
           ...record,
@@ -629,10 +666,10 @@ export class ScheduledDispatchController {
           updatedAt: this.now(),
         }
         await this.occurrences.put(occurrenceKey, record)
-        return { messageId: MessageId(record.messageId), targetSessionId: SessionId(record.sessionId) }
+        return toDispatchResult(record)
       }
       const liveDm = await sink.verifyPrivateDmChat({
-        chatId: rule.dmChatId,
+        chatId: record.dmChatId,
         expectedMemberId: rule.recipient.value,
         memberIdType: rule.recipient.family,
         tenantId: rule.recipient.tenantId,
@@ -641,11 +678,66 @@ export class ScheduledDispatchController {
         record = {
           ...record,
           status: 'suppressed',
-          reason: `Verified 1:1 private DM check rejected "${rule.dmChatId}": ${liveDm.reason ?? 'not a verified 1:1 p2p chat'}`,
+          reason: `Verified 1:1 private DM check rejected "${record.dmChatId}": ${liveDm.reason ?? 'not a verified 1:1 p2p chat'}`,
           updatedAt: this.now(),
         }
         await this.occurrences.put(occurrenceKey, record)
-        return { messageId: MessageId(record.messageId), targetSessionId: SessionId(record.sessionId) }
+        return toDispatchResult(record)
+      }
+
+      // Immediately recheck live grant, binding revision, and rule pin after the async Feishu
+      // verification call before claiming the send as `uncertain` or transmitting any result text.
+      const liveRule = this.rulesByDispatchId.get(rule.dispatchId)
+      if (liveRule === undefined || !liveRule.enabled) {
+        record = {
+          ...record,
+          status: 'suppressed',
+          reason: 'Scheduled dispatch rule was disabled or removed during pre-send verification',
+          updatedAt: this.now(),
+        }
+        await this.occurrences.put(occurrenceKey, record)
+        return toDispatchResult(record)
+      }
+      const postVerifyDrift = checkResumedOccurrenceCompatibility(record, {
+        recipientPersonKey: personKey(liveRule.recipient),
+        dmChatId: liveRule.dmChatId,
+        targetKey: dispatchTargetKey(liveRule.target),
+        deliveryKey: encodeIngressDeliveryKey({
+          provider: 'feishu',
+          appId: liveRule.recipient.appId,
+          tenantId: liveRule.recipient.tenantId,
+          chatType: 'p2p',
+          chatId: liveRule.dmChatId,
+          senderId: liveRule.recipient.value,
+          eventId: occurrenceKey,
+          senderIds: { [liveRule.recipient.family]: liveRule.recipient.value },
+        }),
+        title: liveRule.title,
+        prompt: liveRule.prompt,
+        operatorId: liveRule.operatorId ?? this.defaultOperatorId,
+        clientTimeZone: liveRule.clientTimeZone,
+        ruleFingerprint: fingerprintRule(liveRule),
+      })
+      if (postVerifyDrift !== undefined) {
+        record = {
+          ...record,
+          status: 'suppressed',
+          reason: postVerifyDrift,
+          updatedAt: this.now(),
+        }
+        await this.occurrences.put(occurrenceKey, record)
+        return toDispatchResult(record)
+      }
+      const postVerify = this.checkAuthority(liveRule, record.targetKey, record.pinnedBindingRevision)
+      if (!postVerify.ok) {
+        record = {
+          ...record,
+          status: 'suppressed',
+          reason: postVerify.reason,
+          updatedAt: this.now(),
+        }
+        await this.occurrences.put(occurrenceKey, record)
+        return toDispatchResult(record)
       }
 
       // Commit `uncertain` durably BEFORE calling the platform outbound transport so any mid-send crash holds with zero auto-replay.
@@ -658,8 +750,8 @@ export class ScheduledDispatchController {
       await this.occurrences.put(occurrenceKey, record)
 
       const formatted = formatScheduledDmMessage({
-        title: rule.title,
-        target: rule.target,
+        title: record.title ?? rule.title,
+        target: record.target,
         snapshotVersion: record.snapshotVersion,
         occurrenceAt: record.occurrenceAt,
         replyText: record.resultText ?? '',
@@ -669,16 +761,20 @@ export class ScheduledDispatchController {
           occurrenceKey,
           deliveryKey: record.deliveryKey,
           dispatchId: rule.dispatchId,
-          chatId: rule.dmChatId,
+          chatId: record.dmChatId,
           recipientPersonKey: record.recipientPersonKey,
           recipientIdType: rule.recipient.family,
           recipientId: rule.recipient.value,
           text: formatted,
         })
+        const confirmedMessageId = sent.messageId.length > 0
+          ? sent.messageId
+          : `sched-msg:${createHash('sha256').update(occurrenceKey).digest('hex').slice(0, 24)}`
         record = {
           ...record,
           status: 'sent',
           sentMessageId: sent.messageId,
+          messageId: confirmedMessageId,
           reason: null,
           updatedAt: this.now(),
         }
@@ -697,10 +793,7 @@ export class ScheduledDispatchController {
       }
     }
 
-    return {
-      messageId: MessageId(record.messageId),
-      targetSessionId: SessionId(record.sessionId),
-    }
+    return toDispatchResult(record)
   }
 
   private checkAuthority(
@@ -743,7 +836,19 @@ export class ScheduledDispatchController {
     context: ScheduleOccurrenceDispatchContext,
   ): Promise<ScheduledOccurrenceRecord> {
     const existing = this.occurrences.get(occurrenceKey)
-    if (existing) return existing
+    if (existing) {
+      if (existing.status === 'admitted' || existing.status === 'executed') {
+        const suppressedExisting: ScheduledOccurrenceRecord = {
+          ...existing,
+          status: 'suppressed',
+          reason: 'Scheduled dispatch rule is disabled or removed',
+          updatedAt: this.now(),
+        }
+        await this.occurrences.put(occurrenceKey, suppressedExisting)
+        return suppressedExisting
+      }
+      return existing
+    }
     const timestamp = this.now()
     const suppressed: ScheduledOccurrenceRecord = {
       occurrenceKey,
@@ -758,8 +863,8 @@ export class ScheduledDispatchController {
       pinnedBindingRevision: null,
       snapshotVersion: null,
       taskId: null,
-      sessionId: `scheduled-suppressed:${dispatchId}`,
-      messageId: `sched-msg:${createHash('sha256').update(occurrenceKey).digest('hex').slice(0, 24)}`,
+      sessionId: null,
+      messageId: null,
       status: 'suppressed',
       resultText: null,
       sentMessageId: null,
@@ -885,5 +990,99 @@ export class ScheduledDispatchController {
         await this.bindings.put(dispatchId, { ...binding, enabled: false, updatedAt: now })
       }
     }
+  }
+}
+
+function assertNever(value: never): never {
+  throw new Error(`Unexpected scheduled occurrence status: ${JSON.stringify(value)}`)
+}
+
+function checkResumedOccurrenceCompatibility(
+  record: ScheduledOccurrenceRecord,
+  current: {
+    readonly recipientPersonKey: string
+    readonly dmChatId: string
+    readonly targetKey: string
+    readonly deliveryKey: string
+    readonly title: string
+    readonly prompt: string
+    readonly operatorId: string
+    readonly clientTimeZone: string
+    readonly ruleFingerprint: string
+  },
+): string | undefined {
+  if (
+    record.recipientPersonKey !== current.recipientPersonKey
+    || record.dmChatId !== current.dmChatId
+    || record.targetKey !== current.targetKey
+    || record.deliveryKey !== current.deliveryKey
+  ) {
+    return 'Scheduled rule recipient, DM chat, or target changed after occurrence admission'
+  }
+  if (
+    (record.ruleFingerprint !== undefined && record.ruleFingerprint !== current.ruleFingerprint)
+    || (record.title !== undefined && record.title !== current.title)
+    || (record.prompt !== undefined && record.prompt !== current.prompt)
+    || (record.operatorId !== undefined && record.operatorId !== current.operatorId)
+    || (record.clientTimeZone !== undefined && record.clientTimeZone !== current.clientTimeZone)
+  ) {
+    return 'Scheduled rule inputs changed after occurrence admission'
+  }
+  return undefined
+}
+
+function realSessionIdOf(sessionId: string | null): SessionId | undefined {
+  if (sessionId === null || sessionId.length === 0) return undefined
+  if (sessionId.startsWith('scheduled-suppressed:') || sessionId.startsWith('scheduled-pending:')) {
+    return undefined
+  }
+  return SessionId(sessionId)
+}
+
+function toDispatchResult(record: ScheduledOccurrenceRecord): ScheduleOccurrenceDispatchResult {
+  const realSessionId = realSessionIdOf(record.sessionId)
+  switch (record.status) {
+    case 'sent': {
+      const confirmedMessageId = record.sentMessageId ?? record.messageId
+      if (confirmedMessageId === null || confirmedMessageId.length === 0 || realSessionId === undefined) {
+        return {
+          outcome: 'uncertain',
+          reason: 'Confirmed scheduled occurrence is missing persisted message or session identity',
+          ...(realSessionId !== undefined ? { targetSessionId: realSessionId } : {}),
+        }
+      }
+      return {
+        outcome: 'delivered',
+        messageId: MessageId(confirmedMessageId),
+        targetSessionId: realSessionId,
+      }
+    }
+    case 'suppressed':
+      return {
+        outcome: 'suppressed',
+        reason: record.reason ?? 'Scheduled occurrence suppressed',
+        ...(realSessionId !== undefined ? { targetSessionId: realSessionId } : {}),
+      }
+    case 'uncertain':
+      return {
+        outcome: 'uncertain',
+        reason: record.reason ?? 'Scheduled send confirmation uncertain',
+        ...(realSessionId !== undefined ? { targetSessionId: realSessionId } : {}),
+      }
+    case 'failed':
+      return {
+        outcome: 'failed',
+        reason: record.reason ?? 'Scheduled send failed',
+        ...(realSessionId !== undefined ? { targetSessionId: realSessionId } : {}),
+      }
+    case 'admitted':
+    case 'executed':
+      return {
+        outcome: 'uncertain',
+        reason: `Scheduled occurrence settled in non-terminal state "${record.status}"`,
+        ...(realSessionId !== undefined ? { targetSessionId: realSessionId } : {}),
+      }
+    default:
+      return assertNever(record.status)
   }
 }

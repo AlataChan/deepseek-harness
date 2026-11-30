@@ -441,6 +441,7 @@ export class ScheduleService extends TypertRemoteService {
       ...(task.createdAt === undefined ? {} : { createdAt: task.createdAt }),
       ...(task.updatedAt === undefined ? {} : { updatedAt: task.updatedAt }),
       ...(task.lastDelivery === undefined ? {} : { lastDelivery: task.lastDelivery }),
+      ...(task.lastDispatchAttempt === undefined ? {} : { lastDispatchAttempt: task.lastDispatchAttempt }),
       ...(this.runtime.isExecutionActive(task) ? { executionActive: true } : {}),
     }
   }

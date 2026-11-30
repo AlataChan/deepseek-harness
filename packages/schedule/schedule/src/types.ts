@@ -465,19 +465,50 @@ export interface ScheduleOccurrenceDispatchContext {
   readonly manual: boolean
 }
 
-/** Durable delivery acknowledgment returned by an external occurrence dispatcher. */
+/** Settlement status recorded for one external occurrence dispatcher attempt. */
+export type ScheduleDispatchAttemptOutcome = 'delivered' | 'suppressed' | 'uncertain' | 'failed'
+
+/** Observable outcome of the most recent external occurrence dispatcher attempt. */
+export interface ScheduleDispatchAttemptRecord {
+  /** Canonical scheduled occurrence instant that triggered the attempt. */
+  readonly scheduledAt: string
+  /** Canonical UTC instant when the external dispatcher settled this attempt. */
+  readonly settledAt: string
+  /** Honest settlement status; only `delivered` also appends `lastDelivery` and `deliveryHistory`. */
+  readonly outcome: ScheduleDispatchAttemptOutcome
+  /** Optional redacted diagnostic reason when suppressed, uncertain, or failed. */
+  readonly reason?: string | undefined
+  /** Optional real execution Session identity when work executed before settlement. */
+  readonly targetSessionId?: SessionId | undefined
+}
+
+/** Durable delivery acknowledgment returned by an external occurrence dispatcher when confirmed. */
 export interface ScheduleOccurrenceDispatchReceipt {
+  /** Confirmed external delivery discriminator. */
+  readonly outcome: 'delivered'
   /** Unique message identity recorded in the task's delivery history. */
   readonly messageId: MessageId
   /** Target Session identity recorded in the delivery receipt. */
   readonly targetSessionId: SessionId
 }
 
+/** Observable settlement returned by an external occurrence dispatcher without false delivery history. */
+export type ScheduleOccurrenceDispatchResult =
+  | ScheduleOccurrenceDispatchReceipt
+  | {
+    /** Non-delivered settlement status; advances recurrence safely without falsifying delivery history. */
+    readonly outcome: 'suppressed' | 'uncertain' | 'failed'
+    /** Redacted diagnostic reason for non-delivery. */
+    readonly reason: string
+    /** Optional real execution Session identity when work executed prior to non-delivery. */
+    readonly targetSessionId?: SessionId | undefined
+  }
+
 /** Consumer callback delivering due occurrences for tasks bound to a named external dispatcher. */
 export type ScheduleOccurrenceDispatcher = (
   context: ScheduleOccurrenceDispatchContext,
   signal?: AbortSignal,
-) => Promise<ScheduleOccurrenceDispatchReceipt>
+) => Promise<ScheduleOccurrenceDispatchResult>
 
 /** Browser-safe Host task state. */
 export type ScheduleCatalogEntry = ScheduleRecord & {
@@ -502,6 +533,8 @@ export type ScheduleCatalogEntry = ScheduleRecord & {
   readonly deliveryFloorEndsAt?: string
   /** Most recent durably acknowledged inbox delivery, when available. */
   readonly lastDelivery?: ScheduleDeliveryReceipt
+  /** Most recent external dispatcher settlement, preserving suppressed, uncertain, and failed outcomes honestly. */
+  readonly lastDispatchAttempt?: ScheduleDispatchAttemptRecord
 }
 
 /** Host task creation request. */

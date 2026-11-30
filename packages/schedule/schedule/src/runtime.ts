@@ -14,12 +14,60 @@ import { isRecurringScheduleRecord, renderReminderFraming, renderRecurringRemind
 import type {
   DeliveryRetentionBounds,
   RecurringScheduleRecord,
+  ScheduleDispatchAttemptRecord,
   ScheduleExecutionPendingResult,
   ScheduleId,
   ScheduleOccurrenceDispatcher,
+  ScheduleOccurrenceDispatchResult,
 } from './types.ts'
 import type { ScheduleTask } from './storage.ts'
 import { appendDelivery } from './delivery-history.ts'
+
+function assertNever(value: never): never {
+  throw new Error(`Unexpected schedule dispatch outcome: ${JSON.stringify(value)}`)
+}
+
+function applyExternalDispatchResult(
+  task: ScheduleTask,
+  scheduledAt: string,
+  settledAt: string,
+  dispatchResult: ScheduleOccurrenceDispatchResult,
+  retention: DeliveryRetentionBounds,
+): Pick<ScheduleTask, 'lastDispatchAttempt'> & Partial<Pick<ScheduleTask, 'lastDelivery' | 'deliveryHistory'>> {
+  switch (dispatchResult.outcome) {
+    case 'delivered': {
+      const attempt: ScheduleDispatchAttemptRecord = {
+        scheduledAt,
+        settledAt,
+        outcome: 'delivered',
+        targetSessionId: dispatchResult.targetSessionId,
+      }
+      return {
+        ...appendDelivery(task, {
+          scheduledAt,
+          deliveredAt: settledAt,
+          messageId: dispatchResult.messageId,
+          targetSessionId: dispatchResult.targetSessionId,
+        }, retention),
+        lastDispatchAttempt: attempt,
+      }
+    }
+    case 'suppressed':
+    case 'uncertain':
+    case 'failed': {
+      const attempt: ScheduleDispatchAttemptRecord = {
+        scheduledAt,
+        settledAt,
+        outcome: dispatchResult.outcome,
+        ...(dispatchResult.reason.length > 0 ? { reason: dispatchResult.reason } : {}),
+        ...(dispatchResult.targetSessionId !== undefined ? { targetSessionId: dispatchResult.targetSessionId } : {}),
+      }
+      return { lastDispatchAttempt: attempt }
+    }
+    default:
+      return assertNever(dispatchResult)
+  }
+}
 
 /** Largest delay Node timers represent without clamping. */
 export const MAX_TIMER_DELAY_MS = 2_147_483_647
@@ -116,23 +164,18 @@ export class ScheduleRuntime {
           throw new Error(`Schedule dispatcher "${task.dispatcherId}" is not registered`)
         }
         const occurrenceAt = new Date(Date.now()).toISOString()
-        const receipt = await dispatcher({
+        const dispatchResult = await dispatcher({
           scheduleId: task.record.id,
           dispatcherId: task.dispatcherId,
           record: task.record,
           occurrenceAt,
           manual: true,
         }, signal)
-        const deliveredAt = new Date(Date.now()).toISOString()
+        const settledAt = new Date(Date.now()).toISOString()
         const result: ScheduleTask = {
           ...task,
           updatedAt: this.revision(task),
-          ...appendDelivery(task, {
-            scheduledAt: task.record.scheduledAt,
-            deliveredAt,
-            messageId: receipt.messageId,
-            targetSessionId: receipt.targetSessionId,
-          }, this.retention),
+          ...applyExternalDispatchResult(task, task.record.scheduledAt, settledAt, dispatchResult, this.retention),
         }
         await this.commit(result)
         this.requestDrive()
@@ -232,25 +275,21 @@ export class ScheduleRuntime {
             ? resolveRecurringOccurrence(task.record, now)
             : undefined
           const occurrenceAt = occurrence?.occurrenceAt ?? task.record.scheduledAt
-          const receipt = await dispatcher({
+          const dispatchResult = await dispatcher({
             scheduleId: task.record.id,
             dispatcherId: task.dispatcherId,
             record: task.record,
             occurrenceAt,
             manual: false,
           })
-          const deliveredAt = new Date(Date.now()).toISOString()
+          const settledAt = new Date(Date.now()).toISOString()
+          const settlement = applyExternalDispatchResult(task, occurrenceAt, settledAt, dispatchResult, this.retention)
           if (occurrence === undefined) {
             await this.commit({
               ...task,
               status: 'ended',
               updatedAt: this.revision(task),
-              ...appendDelivery(task, {
-                scheduledAt: occurrenceAt,
-                deliveredAt,
-                messageId: receipt.messageId,
-                targetSessionId: receipt.targetSessionId,
-              }, this.retention),
+              ...settlement,
             })
           } else {
             await this.commit({
@@ -258,12 +297,7 @@ export class ScheduleRuntime {
               updatedAt: this.revision(task),
               record: { ...task.record, scheduledAt: occurrence.nextScheduledAt ?? occurrence.occurrenceAt },
               status: occurrence.nextScheduledAt === undefined ? 'ended' : 'active',
-              ...appendDelivery(task, {
-                scheduledAt: occurrence.occurrenceAt,
-                deliveredAt,
-                messageId: receipt.messageId,
-                targetSessionId: receipt.targetSessionId,
-              }, this.retention),
+              ...settlement,
             })
           }
         } catch (error: unknown) {
