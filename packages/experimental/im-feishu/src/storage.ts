@@ -211,6 +211,19 @@ export class IngressStorage {
   }
 
   /**
+   * Delete an active (never revoked) operator binding key, used solely to roll back an unconfirmed
+   * self-service pairing before any downstream binding or grant is committed.
+   *
+   * @param bindingKey - Encoded operator binding key.
+   * @returns Resolution after deletion when the row exists and is not revoked.
+   */
+  async deleteActiveBinding(bindingKey: string): Promise<void> {
+    const existing = this.operatorsTable.get(bindingKey)
+    if (!existing || existing.revokedAt !== null) return
+    await this.operatorsTable.delete(bindingKey)
+  }
+
+  /**
    * Revoke an existing operator binding.
    *
    * @param bindingKey - Encoded operator binding key.

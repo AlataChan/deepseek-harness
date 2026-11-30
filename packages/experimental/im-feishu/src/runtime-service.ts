@@ -302,7 +302,9 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
    */
   createScheduledTargetExecutor(configuredGroupChatIds: readonly string[] = []): ScheduledTargetExecutor {
     return {
-      checkPersonGrant: person => this.tasks !== undefined && this.tasks.roleInProject(person) !== 'absent',
+      checkPersonGrant: person => this.tasks !== undefined
+        && this.tasks.roleInProject(person) !== 'absent'
+        && this.selfServicePairingService?.hasIncompleteEnrollment([person]) !== true,
       currentSnapshotVersion: async () => {
         if (!this.tasks) throw new Error('Private route is not configured for scheduled dispatches')
         const snapshot = await this.tasks.currentSnapshot()
@@ -934,6 +936,9 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
   ): Promise<PreparedAdmission> {
     if (!this.groupDm || !this.tasks) throw new TaskAdmissionError('insufficient-identity', 'Group-to-DM route is not configured')
     const person = this.personFrom(identity)
+    if (this.selfServicePairingService?.hasIncompleteEnrollment([person])) {
+      throw new TaskAdmissionError('revoked', 'Private DM enrollment is incomplete; awaiting approval reconciliation')
+    }
     const hasProjectGrant = this.tasks.roleInProject(person) !== 'absent'
     const admission = await this.groupDm.evaluateAdmission({
       deliveryKey: request.deliveryKey,
@@ -1407,6 +1412,9 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
     }
     const candidate: VerifiedPerson = {
       provider: 'feishu', appId: identity.appId, tenantId: identity.tenantId, family: route.person.family, value,
+    }
+    if (this.selfServicePairingService?.hasIncompleteEnrollment([candidate])) {
+      throw new TaskAdmissionError('revoked', 'Private DM enrollment is incomplete; awaiting approval reconciliation')
     }
     const matched = this.tasks.routeFor(candidate)
     if (!matched || identity.chatId !== matched.chatId) {

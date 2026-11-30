@@ -44,6 +44,8 @@ const singleStdin = '/run/dsh-m4-pair.in'
 const singleStdout = '/run/dsh-m4-pair.out'
 const llmLog = '/var/lib/dsh-im-single/m4-pair-llm-calls.jsonl'
 const sendLog = '/var/lib/dsh-im-single/m4-pair-sends.jsonl'
+const crashArmFile = '/var/lib/dsh-im-single/state/m4-crash-arm.json'
+const crashEvidenceFile = '/var/lib/dsh-im-single/state/m4-crash-evidence.json'
 
 const APP_ID = 'synthetic-m4-pair-app'
 const TENANT_ID = 'synthetic-m4-pair-org'
@@ -58,6 +60,10 @@ const CHARLIE_ID = 'ou_charlie_m4'
 const CHARLIE_DM = 'oc_dm_charlie_m4'
 const DAVE_ID = 'ou_dave_m4'
 const DAVE_DM = 'oc_dm_dave_m4'
+const EVE_ID = 'ou_eve_m4'
+const EVE_DM = 'oc_dm_eve_m4'
+const FRANK_ID = 'ou_frank_m4'
+const FRANK_DM = 'oc_dm_frank_m4'
 const PROJECT_SECRET_CANARY = 'CANARY_LINUX_PROJECT_SECRET_77412'
 
 let container: string | undefined
@@ -189,7 +195,7 @@ const staticBindings = [
   },
 ]
 
-function buildPatchJson(): string {
+function buildPatchJson(projectCode = 'project-a'): string {
   return JSON.stringify([
     { id: 'llm-deepseek', disabled: true },
     { id: 'llm-deepseek-account', disabled: true },
@@ -215,9 +221,9 @@ function buildPatchJson(): string {
         maxActiveDeliveries: 2,
         intakeAcknowledgements: false,
         modelSelection: { provider: 'deepseek-official', model: 'deepseek-flash' },
-        assistant: { assistantId: 'assistant-a', chatId: ALICE_DM, projectCode: 'project-a', person: alicePerson },
+        assistant: { assistantId: 'assistant-a', chatId: ALICE_DM, projectCode, person: alicePerson },
         project: {
-          projectCode: 'project-a',
+          projectCode,
           sourcePath: '/var/lib/dsh-im-single/source',
           publishRoot: '/var/lib/dsh-im-single/publish',
           guidelinesFile: 'guidelines.md',
@@ -306,6 +312,8 @@ function buildPatchJson(): string {
           provider: 'deepseek-official',
           llmLog,
           sendLog,
+          crashArmFile,
+          crashEvidenceFile,
         },
       },
     ] },
@@ -342,7 +350,8 @@ try {
     join(temporary, 'single-daemon.env'),
     `DEEPSEEK_API_KEY=m4-deepseek\nFEISHU_APP_ID=${APP_ID}\nFEISHU_APP_SECRET=m4-pair-secret-do-not-leak\nDSH_IM_OPERATOR_BINDINGS=${bindingsEnv}\n`,
   )
-  await writeFile(join(temporary, 'm4-pair.patch.yml'), buildPatchJson(), 'utf8')
+  await writeFile(join(temporary, 'm4-pair.patch.yml'), buildPatchJson('project-a'), 'utf8')
+  await writeFile(join(temporary, 'm4-pair-project-b.patch.yml'), buildPatchJson('project-b'), 'utf8')
 
   await writeFile(join(temporary, 'setup.sh'), `#!/usr/bin/env bash
 set -euo pipefail
@@ -419,6 +428,17 @@ systemctl daemon-reload
   const ready1 = await probe.waitRow(row => row.type === 'ready', 45000, 'initial daemon ready')
   const pid1 = Number(ready1.pid)
   assertOk(pid1 > 0, 'Missing initial daemon pid')
+  const seenPids = new Set<number>([pid1])
+  const waitNextReadyPid = async (label: string): Promise<number> => {
+    const row = await probe.waitRow(
+      item => item.type === 'ready' && Number(item.pid) > 0 && !seenPids.has(Number(item.pid)),
+      45000,
+      label,
+    )
+    const nextPid = Number(row.pid)
+    seenPids.add(nextPid)
+    return nextPid
+  }
 
   // Refresh initial project snapshot as owner Alice.
   await probe.deliver({
@@ -477,8 +497,7 @@ systemctl daemon-reload
 
   // Check 3: Restart real systemd unit -> Bob's pairing survives and routes group @mention ONLY to Bob's DM!
   await inside('systemctl', 'restart', singleUnit)
-  const ready2 = await probe.waitRow(row => row.type === 'ready' && Number(row.pid) !== pid1, 45000, 'restart 1 daemon ready')
-  const pid2 = Number(ready2.pid)
+  const pid2 = await waitNextReadyPid('restart 1 daemon ready')
   assertOk(pid2 > 0 && pid2 !== pid1, 'Daemon PID must change across systemctl restart')
 
   const aliceSendsBeforeBob = probe.rows.filter(r => r.type === 'sent' && r.chatId === ALICE_DM).length
@@ -527,12 +546,11 @@ systemctl daemon-reload
   const stateBeforeRestart = await probe.admin('admin_inspect')
   const charlieReq = stateBeforeRestart.requests?.find(r => r.requesterSenderId === CHARLIE_ID && r.status === 'pending')
   assertOk(charlieReq !== undefined && typeof charlieReq.requestId === 'string', 'Pending Charlie access request missing')
-  const charlieRequestId = String(charlieReq.requestId)
+  const charlieRequestId = charlieReq.requestId
 
   // Restart daemon while Charlie's access request is pending -> must survive!
   await inside('systemctl', 'restart', singleUnit)
-  const ready3 = await probe.waitRow(row => row.type === 'ready' && Number(row.pid) !== pid2, 45000, 'restart 2 daemon ready')
-  const pid3 = Number(ready3.pid)
+  const pid3 = await waitNextReadyPid('restart 2 daemon ready')
   const stateAfterRestart = await probe.admin('admin_inspect')
   assertOk(
     stateAfterRestart.requests?.some(r => r.requestId === charlieRequestId && r.status === 'pending') === true,
@@ -572,7 +590,7 @@ systemctl daemon-reload
     openId: ALICE_ID, chatId: ALICE_DM, requestId: charlieRequestId, decision: 'approve',
   })
   assertOk(
-    String((repeatApprove.result as { toast?: { content?: string } } | undefined)?.toast?.content ?? '').includes('无需重复处理'),
+    ((repeatApprove.result as { toast?: { content?: string } } | undefined)?.toast?.content ?? '').includes('无需重复处理'),
     'Repeat card approval must be idempotent no-op',
   )
   assertOk(
@@ -605,7 +623,7 @@ systemctl daemon-reload
   const stateWithDave = await probe.admin('admin_inspect')
   const daveReq = stateWithDave.requests?.find(r => r.requesterSenderId === DAVE_ID && r.status === 'pending')
   assertOk(daveReq !== undefined && typeof daveReq.requestId === 'string', 'Pending Dave access request missing')
-  const daveRequestId = String(daveReq.requestId)
+  const daveRequestId = daveReq.requestId
   await probe.deliver({
     chatType: 'p2p', chatId: ALICE_DM, senderOpenId: ALICE_ID,
     text: `审批拒绝 ${daveRequestId}`, eventId: 'evt-pair-alice-deny-dave',
@@ -634,8 +652,8 @@ systemctl daemon-reload
     text: '你好，请帮我完成私聊配对', eventId: bobFirstEventId,
   })
   await inside('systemctl', 'restart', singleUnit)
-  const ready4 = await probe.waitRow(row => row.type === 'ready' && Number(row.pid) !== pid3, 45000, 'restart 3 daemon ready')
-  assertOk(Number(ready4.pid) !== pid3, 'Daemon PID must change on third restart')
+  const pid4 = await waitNextReadyPid('restart 3 daemon ready')
+  assertOk(pid4 !== pid3, 'Daemon PID must change on third restart')
   await probe.deliver({
     chatType: 'p2p', chatId: BOB_DM, senderOpenId: BOB_ID,
     text: '重启后再次尝试配对', eventId: 'evt-pair-bob-after-revoke-restart',
@@ -661,6 +679,135 @@ systemctl daemon-reload
   assertOk(!finalState.bindings?.some(b => b.dmChatId === DAVE_DM || b.dmChatId === 'oc_forged_group_as_dm'), 'Expired or forged DM must never create a binding')
   assertOk((await readJsonl(llmLog)).length === llmAfterCharlieGroup, 'Expired and forged DMs must trigger 0 model calls')
   checks.push('7. Expired and forged group-shaped DMs failed closed (0 bindings, 0 LLM calls)')
+
+  // Check 8: Genuine SIGKILL mid-approval after partial durable write (`approving` + `ingressBindingApplied: true`)
+  // -> systemd auto-restarts -> startup forward reconciliation completes idempotently to `approved` ->
+  // contradictory deny refused -> Eve group @mention delivers ONLY to Eve's DM!
+  const pidBeforeCrash = pid4
+  await probe.deliver({
+    chatType: 'p2p', chatId: EVE_DM, senderOpenId: EVE_ID,
+    text: '申请访问', eventId: 'evt-pair-eve-request',
+  })
+  await probe.waitRow(
+    row => row.type === 'sent' && row.chatId === EVE_DM && row.text?.includes('已提交访问申请') === true,
+    20000, 'Eve request confirmation',
+  )
+  const stateWithEve = await probe.admin('admin_inspect')
+  const eveReq = stateWithEve.requests?.find(r => r.requesterSenderId === EVE_ID && r.status === 'pending')
+  assertOk(eveReq !== undefined && typeof eveReq.requestId === 'string', 'Pending Eve access request missing')
+  const eveRequestId = eveReq.requestId
+  assertOk(eveReq.projectCode === 'project-a' && eveReq.groupChatId === GROUP_CHAT, 'Access request must persist exact scope fields')
+
+  // Arm genuine SIGKILL right after durable checkpoint `ingress_binding_applied` (before group binding & grant!).
+  await inside(
+    'bash',
+    '-c',
+    `printf '%s' '${JSON.stringify({ step: 'ingress_binding_applied', requestId: eveRequestId })}' > ${crashArmFile}`
+      + ` && chown dsh-im-single:dsh-im-single ${crashArmFile} && chmod 0600 ${crashArmFile}`,
+  )
+  // Trigger Alice card approval (the process will SIGKILL mid-approval so no card_ack returns from the dead PID).
+  probe.sendRaw({
+    type: 'card_action',
+    id: 'card-eve-crash',
+    openId: ALICE_ID,
+    chatId: ALICE_DM,
+    requestId: eveRequestId,
+    decision: 'approve',
+  })
+
+  // Systemd must automatically restart the daemon with a brand-new PID!
+  const pidAfterCrash = await waitNextReadyPid('systemd auto-restart after SIGKILL partial-write crash')
+  assertOk(pidAfterCrash > 0 && pidAfterCrash !== pidBeforeCrash, 'PID must change after SIGKILL crash restart')
+
+  // Verify crash evidence proves SIGKILL fired right after `approving` + `ingressBindingApplied=true`, BEFORE group/grant!
+  const crashEvidenceRaw = await inside('cat', crashEvidenceFile)
+  const crashEvidence = JSON.parse(crashEvidenceRaw) as {
+    pid: number
+    step: string
+    record: {
+      status: string
+      ingressBindingApplied: boolean
+      groupBindingApplied: boolean
+      grantApplied: boolean
+    }
+  }
+  assertOk(crashEvidence.pid === pidBeforeCrash, `Expected crash PID ${pidBeforeCrash}, got ${crashEvidence.pid}`)
+  assertOk(crashEvidence.step === 'ingress_binding_applied', `Expected crash at ingress_binding_applied, got ${crashEvidence.step}`)
+  assertOk(crashEvidence.record.status === 'approving', 'Crash record must be durably committed as approving')
+  assertOk(crashEvidence.record.ingressBindingApplied, 'Crash record must show ingressBindingApplied=true')
+  assertOk(!crashEvidence.record.groupBindingApplied, 'Crash record must show groupBindingApplied=false before crash')
+  assertOk(!crashEvidence.record.grantApplied, 'Crash record must show grantApplied=false before crash')
+
+  // Verify startup reconciliation settled Eve forward idempotently BEFORE any user retry!
+  const postCrashState = await probe.admin('admin_inspect')
+  const eveSettled = postCrashState.requests?.find(r => r.requestId === eveRequestId)
+  assertOk(eveSettled?.status === 'approved', `Expected Eve request approved after reconciliation, got ${JSON.stringify(eveSettled)}`)
+  assertOk(eveSettled?.decisionNote === 'owner_approved_reconciled', `Expected owner_approved_reconciled, got ${String(eveSettled?.decisionNote)}`)
+  assertOk(eveSettled?.ingressBindingApplied === true && eveSettled?.groupBindingApplied === true && eveSettled?.grantApplied === true, 'All three reconciliation flags must be true')
+  assertOk(postCrashState.bindings?.some(b => b.dmChatId === EVE_DM && b.status === 'active') === true, 'Eve group-to-DM binding must be active after reconciliation')
+
+  // Contradictory deny on the reconciled request cannot overturn it.
+  const denyAfterReconcile = await probe.cardAction({
+    openId: ALICE_ID, chatId: ALICE_DM, requestId: eveRequestId, decision: 'deny',
+  })
+  assertOk(
+    ((denyAfterReconcile.result as { toast?: { content?: string } } | undefined)?.toast?.content ?? '').includes('此前已通过'),
+    `Contradictory deny after crash reconciliation must be rejected: ${JSON.stringify(denyAfterReconcile.result)}`,
+  )
+
+  // Eve now executes group @mention -> Flow delivers ONLY to Eve's 1:1 DM!
+  await probe.deliver({
+    chatType: 'group', chatId: GROUP_CHAT, senderOpenId: EVE_ID,
+    text: '@_user_1 请核对清禾生态申报材料', mentions: botMention, eventId: 'evt-pair-eve-grp-after-crash',
+  })
+  await probe.waitRow(
+    row => row.type === 'sent' && row.chatId === EVE_DM && row.text?.includes('PRIVATE_FIRST_DM_FLOW_SUMMARY') === true,
+    45000, 'Eve post-crash-reconciliation group-to-DM Flow result',
+  )
+  const llmAfterEveGroup = (await readJsonl(llmLog)).length
+  assertOk(llmAfterEveGroup > llmAfterCharlieGroup, 'Eve reconciled group Flow should execute model')
+  checks.push(`8. Genuine SIGKILL after approving+ingressBindingApplied (pid ${pidBeforeCrash} -> ${pidAfterCrash}) reconciled forward on systemd restart, rejected contradictory deny, and delivered Eve group @mention ONLY to Eve DM`)
+
+  // Check 9: Pending access request across reconfiguration (`projectCode` changed `project-a` -> `project-b`, same Feishu app/tenant)
+  // -> MUST fail closed (0 grants, 0 bindings, neither record nor card marked `approved`)!
+  await probe.deliver({
+    chatType: 'p2p', chatId: FRANK_DM, senderOpenId: FRANK_ID,
+    text: '申请访问', eventId: 'evt-pair-frank-request',
+  })
+  await probe.waitRow(
+    row => row.type === 'sent' && row.chatId === FRANK_DM && row.text?.includes('已提交访问申请') === true,
+    20000, 'Frank request confirmation',
+  )
+  const stateWithFrank = await probe.admin('admin_inspect')
+  const frankReq = stateWithFrank.requests?.find(r => r.requesterSenderId === FRANK_ID && r.status === 'pending')
+  assertOk(frankReq !== undefined && typeof frankReq.requestId === 'string', 'Pending Frank access request missing')
+  const frankRequestId = frankReq.requestId
+
+  // Reconfigure active patch to project-b (same Feishu appId/tenantId) and restart systemd unit.
+  await inside('install', '-m', '0644', '/opt/qualification/m4-pair-project-b.patch.yml', '/etc/dsh-im/m4-active.patch.yml')
+  await inside('systemctl', 'restart', singleUnit)
+  const pidProjectB = await waitNextReadyPid('project-b reconfigured daemon ready')
+  assertOk(pidProjectB !== pidAfterCrash, 'PID must change after reconfiguration restart')
+
+  const frankApproveAttempt = await probe.cardAction({
+    openId: ALICE_ID, chatId: ALICE_DM, requestId: frankRequestId, decision: 'approve',
+  })
+  const frankCardResult = frankApproveAttempt.result as {
+    toast?: { type?: string; content?: string }
+    card?: { data?: { header?: { title?: { content?: string }; template?: string } } }
+  } | undefined
+  assertOk(frankCardResult?.toast?.type === 'warning', `Scope-mismatched approval must return warning toast: ${JSON.stringify(frankCardResult)}`)
+  assertOk(
+    frankCardResult?.card?.data?.header?.title?.content?.includes('已通过') !== true,
+    `Scope-mismatched card must NEVER be marked approved: ${JSON.stringify(frankCardResult)}`,
+  )
+  const postReconfigState = await probe.admin('admin_inspect')
+  const frankRecord = postReconfigState.requests?.find(r => r.requestId === frankRequestId)
+  assertOk(frankRecord?.status === 'expired', `Scope-mismatched record must be expired, got ${JSON.stringify(frankRecord)}`)
+  assertOk(frankRecord?.decisionNote === 'scope_mismatch', `Expected decisionNote=scope_mismatch, got ${String(frankRecord?.decisionNote)}`)
+  assertOk(!postReconfigState.bindings?.some(b => b.dmChatId === FRANK_DM), 'Scope-mismatched approval must never create a group DM binding')
+  assertOk((await readJsonl(llmLog)).length === llmAfterEveGroup, 'Scope-mismatched approval must execute 0 model calls')
+  checks.push('9. Pending access request rejected after projectCode reconfiguration (project-a -> project-b, same Feishu namespace): 0 grants, 0 bindings, neither record nor card marked approved')
 
   await probe.detach()
   console.log(JSON.stringify({

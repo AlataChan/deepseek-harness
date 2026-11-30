@@ -35,7 +35,7 @@ export const FIRST_DM_PAIRING_DOMAIN_NAME = 'im_first_dm_pairing'
 export const FIRST_DM_PAIRING_SCHEMA_VERSION = 1
 
 /** Lifecycle states for a bounded ungranted access request. */
-export const accessRequestStatusSchema = z.enum(['pending', 'approved', 'denied', 'expired'])
+export const accessRequestStatusSchema = z.enum(['pending', 'approving', 'approved', 'denied', 'expired'])
 
 /** One lifecycle state of an access request. */
 export type AccessRequestStatus = z.infer<typeof accessRequestStatusSchema>
@@ -46,6 +46,8 @@ export const accessRequestRecordSchema = z.object({
   provider: z.literal('feishu'),
   appId: z.string().min(1),
   tenantId: z.string().min(1),
+  projectCode: z.string().min(1).optional(),
+  groupChatId: z.string().min(1).optional(),
   requesterPersonKey: z.string().min(1),
   requesterFamily: z.enum(identifierFamilies),
   requesterSenderId: z.string().min(1),
@@ -56,8 +58,13 @@ export const accessRequestRecordSchema = z.object({
   expiresAt: z.string().min(1),
   decidedAt: z.string().min(1).nullable(),
   decidedByPersonKey: z.string().min(1).nullable(),
+  approvedActorFamily: z.enum(identifierFamilies).nullable().default(null),
+  approvedActorSenderId: z.string().min(1).nullable().default(null),
   decisionChannel: z.enum(['card', 'dm_command']).nullable(),
   decisionNote: z.string().nullable(),
+  ingressBindingApplied: z.boolean().default(false),
+  groupBindingApplied: z.boolean().default(false),
+  grantApplied: z.boolean().default(false),
   notifiedOwnerChats: z.array(z.string().min(1)).default([]),
 }).strict()
 
@@ -75,6 +82,8 @@ export const processedPairingOutcomeSchema = z.enum([
   'rejected_conflict',
   'rejected_unverified',
   'rejected_unauthorized',
+  'rejected_scope_mismatch',
+  'rejected_incomplete',
 ])
 
 /** One recorded pairing event outcome. */
@@ -118,6 +127,25 @@ const cardAccessActionSchema = z.object({
   decision: z.enum(['approve', 'deny']),
 })
 
+/** Atomic outcome returned by the ingress operator binding authority when activating a paired DM. */
+export type PairedBindingActivationOutcome = 'activated' | 'revoked' | 'conflict'
+
+/** Durable checkpoint step reached during two-phase owner approval commitment. */
+export type ApprovalCommitStep =
+  | 'approving'
+  | 'ingress_binding_applied'
+  | 'group_binding_applied'
+  | 'grant_applied'
+  | 'approved'
+
+/** Summary of startup reconciliation across persisted `pending` and `approving` access requests. */
+export interface ApprovalReconciliationSummary {
+  readonly reconciledApproved: readonly string[]
+  readonly failedClosed: readonly string[]
+  readonly deferred: readonly string[]
+  readonly expiredScopeMismatch: readonly string[]
+}
+
 /** Operator binding payload persisted to ingress storage once a private DM pairing is verified. */
 export interface PersistPairedOperatorBindingInput {
   readonly provider: 'feishu'
@@ -142,12 +170,22 @@ export interface FirstDmPairingGatewayDeps {
    * (either on `chatId` or previously revoked for this sender) is durably revoked.
    */
   readonly hasRevokedOperatorBinding: (candidates: readonly VerifiedPerson[], chatId: string) => boolean
-  /** Persists a newly verified active operator binding into ingress storage (never clears a revoked row). */
-  readonly persistOperatorBinding: (binding: PersistPairedOperatorBindingInput) => Promise<void>
+  /**
+   * Atomically persists a newly verified active operator binding into ingress storage.
+   * Refuses both reactivation of any revoked row and overwriting an active private binding on another chat.
+   */
+  readonly persistOperatorBinding: (binding: PersistPairedOperatorBindingInput) => Promise<PairedBindingActivationOutcome>
+  /**
+   * Optional rollback deleting an unconfirmed active operator binding when a downstream pairing step
+   * fails or detects a concurrent revocation/rotation. Never deletes a revoked row.
+   */
+  readonly rollbackOperatorBinding?: ((binding: PersistPairedOperatorBindingInput) => Promise<void>) | undefined
   /** Sends a bounded text reply to one verified private DM chat. */
   readonly sendDirectText: (chatId: string, text: string) => Promise<{ readonly messageId: string | null }>
   /** Sends a bounded Feishu interactive approval card to one verified owner private DM chat. */
   readonly sendDirectCard?: (chatId: string, card: Readonly<Record<string, JsonValue>>) => Promise<{ readonly messageId: string | null }>
+  /** Optional observer invoked immediately after each durable two-phase approval checkpoint write. */
+  readonly onApprovalStepPersisted?: ((step: ApprovalCommitStep, record: AccessRequestRecord) => Promise<void> | void) | undefined
 }
 
 /** Result of handling an unbound authenticated Feishu `p2p` DM. */
@@ -177,6 +215,8 @@ export interface AccessRequestDecisionResult {
     | 'approved'
     | 'denied'
     | 'already_decided'
+    | 'approval_in_progress'
+    | 'scope_mismatch'
     | 'expired'
     | 'not_found'
     | 'unauthorized'
@@ -337,8 +377,16 @@ export function buildAccessRequestSettledCard(
       ? '已拒绝'
       : request.status === 'expired'
         ? '已过期'
-        : '待审批'
-  const template = request.status === 'approved' ? 'green' : request.status === 'denied' ? 'red' : 'grey'
+        : request.status === 'approving'
+          ? '审批提交中'
+          : '待审批'
+  const template = request.status === 'approved'
+    ? 'green'
+    : request.status === 'denied'
+      ? 'red'
+      : request.status === 'approving'
+        ? 'blue'
+        : 'grey'
   return {
     config: { wide_screen_mode: true },
     header: {
@@ -495,6 +543,132 @@ export class SelfServicePairingService {
   }
 
   /**
+   * Whether any access request for one of `candidates` is currently in the durable two-phase
+   * `'approving'` state (incomplete enrollment). Callers MUST suppress model execution and
+   * normal DM/group dispatch until forward reconciliation finishes transitioning to `'approved'`.
+   *
+   * @param candidates - Verified person identity candidates for the sender.
+   * @returns True when an incomplete `'approving'` enrollment exists for any candidate.
+   */
+  hasIncompleteEnrollment(candidates: readonly VerifiedPerson[]): boolean {
+    if (candidates.length === 0) return false
+    const keys = new Set(candidates.map(personKey))
+    for (const [, record] of this.requests.entries()) {
+      if (record.status === 'approving' && keys.has(record.requesterPersonKey)) {
+        return true
+      }
+    }
+    return false
+  }
+
+  /**
+   * Reconcile persisted access requests on startup before accepting inbound platform events.
+   * Expires stale or scope-mismatched `pending` requests and drives any `'approving'` records
+   * forward idempotently after re-checking current scope, live owner authority, non-revocation,
+   * non-conflict, and live 1:1 DM verification.
+   *
+   * @param deps - Gateway verification, binding persistence, and outbound reply collaborators.
+   * @returns Summary of reconciled, failed-closed, deferred, and expired records.
+   */
+  reconcileApprovingRequests(deps: FirstDmPairingGatewayDeps): Promise<ApprovalReconciliationSummary> {
+    return this.enqueue(async () => {
+      const reconciledApproved: string[] = []
+      const failedClosed: string[] = []
+      const deferred: string[] = []
+      const expiredScopeMismatch: string[] = []
+      const now = this.now()
+      const nowMs = now.getTime()
+
+      for (const [, record] of this.requests.entries()) {
+        if (record.status === 'pending') {
+          if (!this.matchesCurrentScope(record)) {
+            const note = record.projectCode === undefined || record.groupChatId === undefined
+              ? 'legacy_unscoped_rejected'
+              : 'scope_mismatch'
+            await this.requests.put(record.requestId, {
+              ...record,
+              status: 'expired',
+              decidedAt: now.toISOString(),
+              decisionNote: note,
+            })
+            expiredScopeMismatch.push(record.requestId)
+          } else if (Date.parse(record.expiresAt) <= nowMs) {
+            await this.requests.put(record.requestId, {
+              ...record,
+              status: 'expired',
+              decidedAt: now.toISOString(),
+              decisionNote: 'expired',
+            })
+          }
+          continue
+        }
+
+        if (record.status !== 'approving') continue
+
+        if (!this.matchesCurrentScope(record)) {
+          const note = record.projectCode === undefined || record.groupChatId === undefined
+            ? 'reconcile_legacy_unscoped_rejected'
+            : 'reconcile_scope_mismatch'
+          if (record.ingressBindingApplied && !record.groupBindingApplied && !record.grantApplied) {
+            await this.rollbackRequestIngressBinding(record, deps)
+          }
+          await this.requests.put(record.requestId, {
+            ...record,
+            status: 'expired',
+            decidedAt: now.toISOString(),
+            decisionNote: note,
+            ingressBindingApplied: record.groupBindingApplied || record.grantApplied
+              ? record.ingressBindingApplied
+              : false,
+          })
+          failedClosed.push(record.requestId)
+          continue
+        }
+
+        const actor = this.resolveApprovingActor(record)
+        if (!actor || this.tasks.roleInProject(actor) !== 'owner') {
+          if (record.ingressBindingApplied && !record.groupBindingApplied && !record.grantApplied) {
+            await this.rollbackRequestIngressBinding(record, deps)
+          }
+          await this.requests.put(record.requestId, {
+            ...record,
+            status: 'expired',
+            decidedAt: now.toISOString(),
+            decisionNote: 'reconcile_owner_revoked',
+            ingressBindingApplied: record.groupBindingApplied || record.grantApplied
+              ? record.ingressBindingApplied
+              : false,
+          })
+          failedClosed.push(record.requestId)
+          continue
+        }
+
+        try {
+          const result = await this.completeApprovingRequestUnlocked(
+            record,
+            actor,
+            deps,
+            'owner_approved_reconciled',
+            false,
+          )
+          if (result.status === 'approved') {
+            reconciledApproved.push(record.requestId)
+          } else if (result.status === 'verification_failed') {
+            deferred.push(record.requestId)
+          } else {
+            failedClosed.push(record.requestId)
+          }
+        } catch (error) {
+          void error
+          deferred.push(record.requestId)
+        }
+      }
+
+      return { reconciledApproved, failedClosed, deferred, expiredScopeMismatch }
+    })
+  }
+
+  /**
    * Process an authenticated Feishu `p2p` DM that has no active ingress operator binding.
    * Runs strictly before the legacy unbound-operator rejection and never executes the model.
    *
@@ -531,6 +705,11 @@ export class SelfServicePairingService {
         return { handled: false }
       }
 
+      if (this.hasIncompleteEnrollment(candidates)) {
+        await this.recordProcessedEvent(eventKey, event, 'rejected_incomplete', null)
+        return { handled: true, outcome: 'rejected_incomplete', requestId: `pair:${event.eventId}`, duplicate: false }
+      }
+
       // 1. Identity and 1:1 DM channel verification (strictly separate from project access).
       if (
         event.chatId === this.groupDm.config.groupChatId
@@ -551,6 +730,21 @@ export class SelfServicePairingService {
       if (!verification.verified) {
         await this.recordProcessedEvent(eventKey, event, 'rejected_unverified', null)
         return { handled: true, outcome: 'rejected_unverified', requestId: `pair:${event.eventId}`, duplicate: false }
+      }
+
+      // Re-check all mutable authority and binding state immediately after external verification.
+      if (
+        event.chatId === this.groupDm.config.groupChatId
+        || this.groupDm.isObservedGroupChat(event.chatId)
+        || deps.hasObservedGroupChat(event.chatId)
+      ) {
+        await this.recordProcessedEvent(eventKey, event, 'rejected_unverified', null)
+        return { handled: true, outcome: 'rejected_unverified', requestId: `pair:${event.eventId}`, duplicate: false }
+      }
+
+      if (this.hasIncompleteEnrollment(candidates)) {
+        await this.recordProcessedEvent(eventKey, event, 'rejected_incomplete', null)
+        return { handled: true, outcome: 'rejected_incomplete', requestId: `pair:${event.eventId}`, duplicate: false }
       }
 
       // 2. Explicit revocation guard: never silently reactivate on new DM, replay, or restart.
@@ -583,14 +777,7 @@ export class SelfServicePairingService {
       const role = this.tasks.roleInProject(primaryPerson)
       if (role === 'owner' || role === 'reader') {
         const targetKey = dispatchTargetKey(this.groupDm.config.target)
-        const existingTargets = activeExisting?.allowedTargets ?? []
-        const allowedTargets = [...new Set([...existingTargets, targetKey])]
-        await this.groupDm.upsertBinding({
-          person: primaryPerson,
-          dmChatId: event.chatId,
-          allowedTargets,
-        })
-        await deps.persistOperatorBinding({
+        const operatorBindingInput: PersistPairedOperatorBindingInput = {
           provider: 'feishu',
           appId: primaryPerson.appId,
           tenantId: primaryPerson.tenantId,
@@ -600,7 +787,59 @@ export class SelfServicePairingService {
           operatorId: this.defaultOperatorId,
           targetTenantId: this.targetTenantId,
           verifiedChatType: 'p2p',
-        })
+        }
+        const ingressOutcome = await deps.persistOperatorBinding(operatorBindingInput)
+        if (ingressOutcome === 'revoked') {
+          await this.recordProcessedEvent(eventKey, event, 'rejected_revoked', null)
+          await this.sendBestEffort(
+            deps,
+            event.chatId,
+            '当前账号的一对一私聊配对已被管理员撤销，不会自动重新启用。如需恢复，请联系项目管理员处理。',
+          )
+          return { handled: true, outcome: 'rejected_revoked', requestId: `pair:${event.eventId}`, duplicate: false }
+        }
+        if (ingressOutcome === 'conflict') {
+          await this.recordProcessedEvent(eventKey, event, 'rejected_conflict', null)
+          await this.sendBestEffort(
+            deps,
+            event.chatId,
+            '当前账号已绑定其他一对一私聊会话，普通消息不会覆盖已有配对。如需更换绑定，请联系项目管理员。',
+          )
+          return { handled: true, outcome: 'rejected_conflict', requestId: `pair:${event.eventId}`, duplicate: false }
+        }
+
+        let groupOutcome: Awaited<ReturnType<GroupDmRouter['activateSelfServiceBinding']>>
+        try {
+          groupOutcome = await this.groupDm.activateSelfServiceBinding({
+            person: primaryPerson,
+            dmChatId: event.chatId,
+            allowedTargets: [targetKey],
+          })
+        } catch (error) {
+          await deps.rollbackOperatorBinding?.(operatorBindingInput)
+          throw error
+        }
+        if (groupOutcome.outcome === 'revoked') {
+          await deps.rollbackOperatorBinding?.(operatorBindingInput)
+          await this.recordProcessedEvent(eventKey, event, 'rejected_revoked', null)
+          await this.sendBestEffort(
+            deps,
+            event.chatId,
+            '当前账号的一对一私聊配对已被管理员撤销，不会自动重新启用。如需恢复，请联系项目管理员处理。',
+          )
+          return { handled: true, outcome: 'rejected_revoked', requestId: `pair:${event.eventId}`, duplicate: false }
+        }
+        if (groupOutcome.outcome === 'conflict') {
+          await deps.rollbackOperatorBinding?.(operatorBindingInput)
+          await this.recordProcessedEvent(eventKey, event, 'rejected_conflict', null)
+          await this.sendBestEffort(
+            deps,
+            event.chatId,
+            '当前账号已绑定其他一对一私聊会话，普通消息不会覆盖已有配对。如需更换绑定，请联系项目管理员。',
+          )
+          return { handled: true, outcome: 'rejected_conflict', requestId: `pair:${event.eventId}`, duplicate: false }
+        }
+
         const pairingId = `pair:${event.eventId}`
         await this.recordProcessedEvent(eventKey, event, 'paired', pairingId)
         await this.sendBestEffort(
@@ -669,6 +908,12 @@ export class SelfServicePairingService {
           rejectedReason: 'Private DM pairing has been revoked for this participant',
         }
       }
+      if (this.hasIncompleteEnrollment(candidates)) {
+        return {
+          handled: false,
+          rejectedReason: 'Private DM enrollment is incomplete; awaiting approval reconciliation',
+        }
+      }
       // Deduplicate webhook retries of any event already settled by first-DM pairing or approval intake
       // so a retry of the initial pairing DM never triggers a model turn once the binding is active.
       const eventKey = encodeProcessedEventKey(event.appId, event.tenantId, event.eventId)
@@ -723,7 +968,11 @@ export class SelfServicePairingService {
               ? 'rejected_revoked'
               : decision.status === 'conflict'
                 ? 'rejected_conflict'
-                : 'rejected_unverified'
+                : decision.status === 'scope_mismatch'
+                  ? 'rejected_scope_mismatch'
+                  : decision.status === 'approval_in_progress'
+                    ? 'rejected_incomplete'
+                    : 'rejected_unverified'
       await this.recordProcessedEvent(eventKey, event, outcome, command.requestId)
       await this.sendBestEffort(deps, event.chatId, decision.message)
       return {
@@ -786,9 +1035,13 @@ export class SelfServicePairingService {
         channel: 'card',
         deps,
       })
-      const updatedCard = result.record !== undefined
-        && (result.status === 'approved' || result.status === 'denied'
-          || result.status === 'already_decided' || result.status === 'expired')
+      const updatedCard = result.record !== undefined && (
+        result.status === 'approved'
+        || result.status === 'denied'
+        || result.status === 'already_decided'
+        || result.status === 'expired'
+        || (result.status === 'scope_mismatch' && result.record.status === 'expired')
+      )
         ? buildAccessRequestSettledCard(result.record, this.groupDm.config.target)
         : undefined
       const success = result.status === 'approved'
@@ -826,10 +1079,10 @@ export class SelfServicePairingService {
     readonly channel: 'card' | 'dm_command'
     readonly deps: FirstDmPairingGatewayDeps
   }): Promise<AccessRequestDecisionResult> {
-    const expected = this.tasks.boundRoute().person
+    const scope = this.currentScope()
     if (
-      params.actor.appId !== expected.appId
-      || params.actor.tenantId !== expected.tenantId
+      params.actor.appId !== scope.appId
+      || params.actor.tenantId !== scope.tenantId
       || this.tasks.roleInProject(params.actor) !== 'owner'
     ) {
       return { status: 'unauthorized', message: '只有当前项目管理员可以审批访问申请。' }
@@ -839,8 +1092,44 @@ export class SelfServicePairingService {
     if (!request) {
       return { status: 'not_found', message: `未找到访问申请（编号：${params.requestId}）。` }
     }
-    if (request.appId !== expected.appId || request.tenantId !== expected.tenantId) {
+    if (request.appId !== scope.appId || request.tenantId !== scope.tenantId) {
       return { status: 'not_found', message: `未找到访问申请（编号：${params.requestId}）。` }
+    }
+
+    const now = this.now()
+    if (!this.matchesCurrentScope(request)) {
+      const note = request.projectCode === undefined || request.groupChatId === undefined
+        ? 'legacy_unscoped_rejected'
+        : 'scope_mismatch'
+      let rejectedRecord = request
+      if (request.status === 'pending') {
+        rejectedRecord = {
+          ...request,
+          status: 'expired',
+          decidedAt: now.toISOString(),
+          decisionNote: note,
+        }
+        await this.requests.put(rejectedRecord.requestId, rejectedRecord)
+      } else if (request.status === 'approving') {
+        if (request.ingressBindingApplied && !request.groupBindingApplied && !request.grantApplied) {
+          await this.rollbackRequestIngressBinding(request, params.deps)
+        }
+        rejectedRecord = {
+          ...request,
+          status: 'expired',
+          decidedAt: now.toISOString(),
+          decisionNote: `reconcile_${note}`,
+          ingressBindingApplied: request.groupBindingApplied || request.grantApplied
+            ? request.ingressBindingApplied
+            : false,
+        }
+        await this.requests.put(rejectedRecord.requestId, rejectedRecord)
+      }
+      return {
+        status: 'scope_mismatch',
+        record: rejectedRecord,
+        message: `该访问申请（编号：${request.requestId}）所属项目、群聊或目标配置已变更，无法继续审批，请申请人重新发起。`,
+      }
     }
 
     if (request.status === 'approved' || request.status === 'denied') {
@@ -852,7 +1141,17 @@ export class SelfServicePairingService {
       }
     }
 
-    const now = this.now()
+    if (request.status === 'approving') {
+      if (params.decision === 'deny') {
+        return {
+          status: 'approval_in_progress',
+          record: request,
+          message: `该访问申请（编号：${request.requestId}）已进入通过提交阶段，不能再拒绝。`,
+        }
+      }
+      return this.completeApprovingRequestUnlocked(request, params.actor, params.deps, 'owner_approved', false)
+    }
+
     if (request.status === 'expired' || Date.parse(request.expiresAt) <= now.getTime()) {
       const expiredRecord: AccessRequestRecord = request.status === 'expired'
         ? request
@@ -881,6 +1180,8 @@ export class SelfServicePairingService {
         status: 'denied',
         decidedAt,
         decidedByPersonKey: actorKey,
+        approvedActorFamily: null,
+        approvedActorSenderId: null,
         decisionChannel: params.channel,
         decisionNote: 'owner_denied',
       }
@@ -935,36 +1236,301 @@ export class SelfServicePairingService {
       return { status: 'verification_failed', record: request, message: '申请人一对一私聊校验未通过，未能授予访问权限。' }
     }
 
-    await this.tasks.enrollReader(params.actor, requester)
-    const allowedTargets = [...new Set([...(existingBinding?.allowedTargets ?? []), request.targetKey])]
-    await this.groupDm.upsertBinding({
-      person: requester,
-      dmChatId: request.dmChatId,
-      allowedTargets,
-    })
-    await params.deps.persistOperatorBinding({
+    // Post-verification immediate recheck: catch any owner demotion, expiry, scope change,
+    // revocation, or binding rotation that happened while verifyPrivateDmChat was pending.
+    if (this.tasks.roleInProject(params.actor) !== 'owner') {
+      return { status: 'unauthorized', message: '只有当前项目管理员可以审批访问申请。' }
+    }
+    const latest = this.requests.get(params.requestId)
+    if (!latest || latest.appId !== scope.appId || latest.tenantId !== scope.tenantId) {
+      return { status: 'not_found', message: `未找到访问申请（编号：${params.requestId}）。` }
+    }
+    if (!this.matchesCurrentScope(latest)) {
+      const expiredMismatch: AccessRequestRecord = {
+        ...latest,
+        status: 'expired',
+        decidedAt: this.now().toISOString(),
+        decisionNote: 'scope_mismatch',
+      }
+      await this.requests.put(expiredMismatch.requestId, expiredMismatch)
+      return {
+        status: 'scope_mismatch',
+        record: expiredMismatch,
+        message: `该访问申请（编号：${latest.requestId}）所属项目、群聊或目标配置已变更，无法继续审批，请申请人重新发起。`,
+      }
+    }
+    if (latest.status === 'approved' || latest.status === 'denied') {
+      const label = latest.status === 'approved' ? '已通过' : '已拒绝'
+      return {
+        status: 'already_decided',
+        record: latest,
+        message: `该访问申请（编号：${latest.requestId}）此前${label}，无需重复处理。`,
+      }
+    }
+    if (latest.status === 'approving') {
+      return this.completeApprovingRequestUnlocked(latest, params.actor, params.deps, 'owner_approved', true)
+    }
+    const postVerifyNow = this.now()
+    if (latest.status === 'expired' || Date.parse(latest.expiresAt) <= postVerifyNow.getTime()) {
+      const expiredRecord: AccessRequestRecord = latest.status === 'expired'
+        ? latest
+        : {
+          ...latest,
+          status: 'expired',
+          decidedAt: postVerifyNow.toISOString(),
+          decisionNote: 'expired',
+        }
+      if (latest.status !== 'expired') {
+        await this.requests.put(expiredRecord.requestId, expiredRecord)
+      }
+      return {
+        status: 'expired',
+        record: expiredRecord,
+        message: `该访问申请（编号：${latest.requestId}）已过期，请申请人重新发起。`,
+      }
+    }
+    if (
+      latest.dmChatId === this.groupDm.config.groupChatId
+      || this.groupDm.isObservedGroupChat(latest.dmChatId)
+      || params.deps.hasObservedGroupChat(latest.dmChatId)
+    ) {
+      return { status: 'verification_failed', record: latest, message: '申请人目标会话不是合法的一对一私聊，审批已拒绝。' }
+    }
+    const postVerifyBinding = this.groupDm.getBinding(requester)
+    if (postVerifyBinding?.status === 'revoked' || params.deps.hasRevokedOperatorBinding([requester], latest.dmChatId)) {
+      return { status: 'revoked', record: latest, message: '该账号的私聊配对已被撤销，无法通过普通申请重新启用。' }
+    }
+    if (postVerifyBinding?.status === 'active' && postVerifyBinding.dmChatId !== latest.dmChatId) {
+      return { status: 'conflict', record: latest, message: '该账号已绑定其他一对一私聊会话，无法覆盖已有配对。' }
+    }
+
+    // Phase 1 durable decision commit before any side effect so crashes can reconcile forward
+    // and contradictory denials are rejected once approval is durably committed.
+    const approving: AccessRequestRecord = {
+      ...latest,
+      status: 'approving',
+      decidedAt: postVerifyNow.toISOString(),
+      decidedByPersonKey: actorKey,
+      approvedActorFamily: params.actor.family,
+      approvedActorSenderId: params.actor.value,
+      decisionChannel: params.channel,
+      decisionNote: 'owner_approving',
+      ingressBindingApplied: false,
+      groupBindingApplied: false,
+      grantApplied: false,
+    }
+    await this.requests.put(approving.requestId, approving)
+    await params.deps.onApprovalStepPersisted?.('approving', approving)
+
+    return this.completeApprovingRequestUnlocked(approving, params.actor, params.deps, 'owner_approved', true)
+  }
+
+  private async completeApprovingRequestUnlocked(
+    record: AccessRequestRecord,
+    actor: VerifiedPerson,
+    deps: FirstDmPairingGatewayDeps,
+    approvedNote: 'owner_approved' | 'owner_approved_reconciled',
+    alreadyVerified: boolean,
+  ): Promise<AccessRequestDecisionResult> {
+    let current = record
+    const requester: VerifiedPerson = {
+      provider: 'feishu',
+      appId: current.appId,
+      tenantId: current.tenantId,
+      family: current.requesterFamily,
+      value: current.requesterSenderId,
+    }
+    const failClosed = async (
+      status: 'revoked' | 'conflict' | 'scope_mismatch' | 'unauthorized',
+      note: string,
+      message: string,
+    ): Promise<AccessRequestDecisionResult> => {
+      if (current.ingressBindingApplied && !current.groupBindingApplied && !current.grantApplied) {
+        await this.rollbackRequestIngressBinding(current, deps)
+      }
+      const failedRecord: AccessRequestRecord = {
+        ...current,
+        status: 'expired',
+        decidedAt: this.now().toISOString(),
+        decisionNote: note,
+        ingressBindingApplied: current.groupBindingApplied || current.grantApplied
+          ? current.ingressBindingApplied
+          : false,
+      }
+      await this.requests.put(failedRecord.requestId, failedRecord)
+      return { status, record: failedRecord, message }
+    }
+
+    if (!alreadyVerified) {
+      if (!this.matchesCurrentScope(current)) {
+        return failClosed(
+          'scope_mismatch',
+          'reconcile_scope_mismatch',
+          `该访问申请（编号：${current.requestId}）所属项目、群聊或目标配置已变更，无法继续审批，请申请人重新发起。`,
+        )
+      }
+      if (this.tasks.roleInProject(actor) !== 'owner') {
+        return failClosed(
+          'unauthorized',
+          'reconcile_owner_revoked',
+          '只有当前项目管理员可以审批访问申请。',
+        )
+      }
+      if (
+        current.dmChatId === this.groupDm.config.groupChatId
+        || this.groupDm.isObservedGroupChat(current.dmChatId)
+        || deps.hasObservedGroupChat(current.dmChatId)
+      ) {
+        return { status: 'verification_failed', record: current, message: '申请人目标会话不是合法的一对一私聊，审批已拒绝。' }
+      }
+      const existing = this.groupDm.getBinding(requester)
+      if (existing?.status === 'revoked' || deps.hasRevokedOperatorBinding([requester], current.dmChatId)) {
+        return failClosed(
+          'revoked',
+          'reconcile_revoked',
+          '该账号的私聊配对已被撤销，无法通过普通申请重新启用。',
+        )
+      }
+      if (existing?.status === 'active' && existing.dmChatId !== current.dmChatId) {
+        return failClosed(
+          'conflict',
+          'reconcile_conflict',
+          '该账号已绑定其他一对一私聊会话，无法覆盖已有配对。',
+        )
+      }
+      const verified = await deps.verifyPrivateDmChat({
+        chatId: current.dmChatId,
+        tenantId: current.tenantId,
+        memberIdType: requester.family,
+        expectedMemberId: requester.value,
+      })
+      if (!verified.verified) {
+        return { status: 'verification_failed', record: current, message: '申请人一对一私聊校验未通过，未能授予访问权限。' }
+      }
+      if (!this.matchesCurrentScope(current)) {
+        return failClosed(
+          'scope_mismatch',
+          'reconcile_scope_mismatch',
+          `该访问申请（编号：${current.requestId}）所属项目、群聊或目标配置已变更，无法继续审批，请申请人重新发起。`,
+        )
+      }
+      if (this.tasks.roleInProject(actor) !== 'owner') {
+        return failClosed(
+          'unauthorized',
+          'reconcile_owner_revoked',
+          '只有当前项目管理员可以审批访问申请。',
+        )
+      }
+      const afterVerifyBinding = this.groupDm.getBinding(requester)
+      if (afterVerifyBinding?.status === 'revoked' || deps.hasRevokedOperatorBinding([requester], current.dmChatId)) {
+        return failClosed(
+          'revoked',
+          'reconcile_revoked',
+          '该账号的私聊配对已被撤销，无法通过普通申请重新启用。',
+        )
+      }
+      if (afterVerifyBinding?.status === 'active' && afterVerifyBinding.dmChatId !== current.dmChatId) {
+        return failClosed(
+          'conflict',
+          'reconcile_conflict',
+          '该账号已绑定其他一对一私聊会话，无法覆盖已有配对。',
+        )
+      }
+    }
+
+    // Phase 2 ordered idempotent apply:
+    // Step 2a: ingress binding (atomic no-reactivation / no-overwrite)
+    const ingressOutcome = await deps.persistOperatorBinding({
       provider: 'feishu',
       appId: requester.appId,
       tenantId: requester.tenantId,
-      chatId: request.dmChatId,
+      chatId: current.dmChatId,
       senderId: requester.value,
       senderFamily: requester.family,
       operatorId: this.defaultOperatorId,
       targetTenantId: this.targetTenantId,
       verifiedChatType: 'p2p',
     })
+    if (ingressOutcome === 'revoked') {
+      return failClosed(
+        'revoked',
+        'rejected_revoked',
+        '该账号的私聊配对已被撤销，无法通过普通申请重新启用。',
+      )
+    }
+    if (ingressOutcome === 'conflict') {
+      return failClosed(
+        'conflict',
+        'rejected_conflict',
+        '该账号已绑定其他一对一私聊会话，无法覆盖已有配对。',
+      )
+    }
+    if (!current.ingressBindingApplied) {
+      current = { ...current, ingressBindingApplied: true }
+      await this.requests.put(current.requestId, current)
+      await deps.onApprovalStepPersisted?.('ingress_binding_applied', current)
+    }
 
+    // Step 2b: group-to-DM binding (atomic no-reactivation / no-overwrite)
+    if (!current.groupBindingApplied) {
+      const groupOutcome = await this.groupDm.activateSelfServiceBinding({
+        person: requester,
+        dmChatId: current.dmChatId,
+        allowedTargets: [current.targetKey],
+      })
+      if (groupOutcome.outcome === 'revoked') {
+        return failClosed(
+          'revoked',
+          'rejected_revoked',
+          '该账号的私聊配对已被撤销，无法通过普通申请重新启用。',
+        )
+      }
+      if (groupOutcome.outcome === 'conflict') {
+        return failClosed(
+          'conflict',
+          'rejected_conflict',
+          '该账号已绑定其他一对一私聊会话，无法覆盖已有配对。',
+        )
+      }
+      current = { ...current, groupBindingApplied: true }
+      await this.requests.put(current.requestId, current)
+      await deps.onApprovalStepPersisted?.('group_binding_applied', current)
+    }
+
+    // Step 2c: project reader grant (applied last so no grant leaks if binding authority rejected)
+    if (!current.grantApplied) {
+      if (this.tasks.roleInProject(actor) !== 'owner') {
+        return failClosed(
+          'unauthorized',
+          'reconcile_owner_revoked',
+          '只有当前项目管理员可以审批访问申请。',
+        )
+      }
+      const preGrantBinding = this.groupDm.getBinding(requester)
+      if (preGrantBinding?.status === 'revoked' || deps.hasRevokedOperatorBinding([requester], current.dmChatId)) {
+        return failClosed(
+          'revoked',
+          'rejected_revoked',
+          '该账号的私聊配对已被撤销，无法通过普通申请重新启用。',
+        )
+      }
+      await this.tasks.enrollReader(actor, requester)
+      current = { ...current, grantApplied: true }
+      await this.requests.put(current.requestId, current)
+      await deps.onApprovalStepPersisted?.('grant_applied', current)
+    }
+
+    // Step 2d: final durable approval state (lifts incomplete-enrollment suppression)
     const approved: AccessRequestRecord = {
-      ...request,
+      ...current,
       status: 'approved',
-      decidedAt,
-      decidedByPersonKey: actorKey,
-      decisionChannel: params.channel,
-      decisionNote: 'owner_approved',
+      decisionNote: approvedNote,
     }
     await this.requests.put(approved.requestId, approved)
+    await deps.onApprovalStepPersisted?.('approved', approved)
+
     await this.sendBestEffort(
-      params.deps,
+      deps,
       approved.dmChatId,
       `您的访问申请（编号：${approved.requestId}）已获项目管理员通过，一对一私聊配对已生效。现在可以在项目群里 @机器人 发起任务，详细结果将发送至此私聊。`,
     )
@@ -983,7 +1549,7 @@ export class SelfServicePairingService {
     const now = this.now()
     const nowMs = now.getTime()
     const requesterKey = personKey(requester)
-    const targetKey = dispatchTargetKey(this.groupDm.config.target)
+    const scope = this.currentScope()
 
     let existingPending: AccessRequestRecord | undefined
     for (const [, entry] of this.requests.entries()) {
@@ -997,12 +1563,22 @@ export class SelfServicePairingService {
         })
         continue
       }
+      if (entry.appId === scope.appId && entry.tenantId === scope.tenantId && !this.matchesCurrentScope(entry)) {
+        const note = entry.projectCode === undefined || entry.groupChatId === undefined
+          ? 'legacy_unscoped_rejected'
+          : 'scope_mismatch'
+        await this.requests.put(entry.requestId, {
+          ...entry,
+          status: 'expired',
+          decidedAt: now.toISOString(),
+          decisionNote: note,
+        })
+        continue
+      }
       if (
-        entry.appId === requester.appId
-        && entry.tenantId === requester.tenantId
+        this.matchesCurrentScope(entry)
         && entry.requesterPersonKey === requesterKey
         && entry.dmChatId === dmChatId
-        && entry.targetKey === targetKey
       ) {
         existingPending = entry
       }
@@ -1019,18 +1595,25 @@ export class SelfServicePairingService {
       provider: 'feishu',
       appId: requester.appId,
       tenantId: requester.tenantId,
+      projectCode: scope.projectCode,
+      groupChatId: scope.groupChatId,
       requesterPersonKey: requesterKey,
       requesterFamily: requester.family,
       requesterSenderId: requester.value,
       dmChatId,
-      targetKey,
+      targetKey: scope.targetKey,
       status: 'pending',
       requestedAt,
       expiresAt,
       decidedAt: null,
       decidedByPersonKey: null,
+      approvedActorFamily: null,
+      approvedActorSenderId: null,
       decisionChannel: null,
       decisionNote: null,
+      ingressBindingApplied: false,
+      groupBindingApplied: false,
+      grantApplied: false,
       notifiedOwnerChats: [],
     }
     await this.requests.put(draft.requestId, draft)
@@ -1042,6 +1625,71 @@ export class SelfServicePairingService {
       return { record: updated, reused: false }
     }
     return { record: draft, reused: false }
+  }
+
+  private currentScope(): {
+    readonly appId: string
+    readonly tenantId: string
+    readonly projectCode: string
+    readonly groupChatId: string
+    readonly targetKey: string
+  } {
+    const route = this.tasks.boundRoute()
+    return {
+      appId: route.person.appId,
+      tenantId: route.person.tenantId,
+      projectCode: route.projectCode,
+      groupChatId: this.groupDm.config.groupChatId,
+      targetKey: dispatchTargetKey(this.groupDm.config.target),
+    }
+  }
+
+  private matchesCurrentScope(request: AccessRequestRecord): boolean {
+    const scope = this.currentScope()
+    return request.appId === scope.appId
+      && request.tenantId === scope.tenantId
+      && request.projectCode !== undefined
+      && request.groupChatId !== undefined
+      && request.projectCode === scope.projectCode
+      && request.groupChatId === scope.groupChatId
+      && request.targetKey === scope.targetKey
+  }
+
+  private resolveApprovingActor(record: AccessRequestRecord): VerifiedPerson | undefined {
+    if (record.approvedActorFamily !== null && record.approvedActorSenderId !== null) {
+      return {
+        provider: 'feishu',
+        appId: record.appId,
+        tenantId: record.tenantId,
+        family: record.approvedActorFamily,
+        value: record.approvedActorSenderId,
+      }
+    }
+    return record.decidedByPersonKey !== null
+      ? parseOwnerPersonKey(record.decidedByPersonKey)
+      : undefined
+  }
+
+  private async rollbackRequestIngressBinding(
+    record: AccessRequestRecord,
+    deps: FirstDmPairingGatewayDeps,
+  ): Promise<void> {
+    if (!deps.rollbackOperatorBinding) return
+    try {
+      await deps.rollbackOperatorBinding({
+        provider: 'feishu',
+        appId: record.appId,
+        tenantId: record.tenantId,
+        chatId: record.dmChatId,
+        senderId: record.requesterSenderId,
+        senderFamily: record.requesterFamily,
+        operatorId: this.defaultOperatorId,
+        targetTenantId: this.targetTenantId,
+        verifiedChatType: 'p2p',
+      })
+    } catch (error) {
+      void error
+    }
   }
 
   private async notifyAuthorizedOwners(

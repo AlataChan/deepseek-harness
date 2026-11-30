@@ -180,6 +180,12 @@ function sameStringSet(left: readonly string[], right: readonly string[]): boole
   return left.every(item => rightSet.has(item))
 }
 
+/** Result of an atomic self-service private DM binding activation attempt. */
+export type SelfServiceBindingActivationResult =
+  | { readonly outcome: 'activated'; readonly binding: PrivateDmBindingRecord }
+  | { readonly outcome: 'revoked'; readonly binding: PrivateDmBindingRecord }
+  | { readonly outcome: 'conflict'; readonly binding: PrivateDmBindingRecord }
+
 /**
  * Owns verified private DM bindings, admission pinning, pre-send re-verification,
  * and durable send/uncertain settlement for opt-in group-to-DM delivery.
@@ -382,6 +388,62 @@ export class GroupDmRouter {
       }
       await this.bindings.put(key, record)
       return record
+    })
+  }
+
+  /**
+   * Atomically activate or extend a verified private DM binding for self-service pairing or
+   * owner-approved access. Runs inside the serialized router queue, never reactivates a
+   * durably `revoked` row, and never overwrites an `active` row bound to a different DM chat.
+   *
+   * @param params - Verified person, DM chat ID, and optional target allowlist to add.
+   * @returns Atomic outcome (`activated`, `revoked`, or `conflict`) with the authoritative row.
+   */
+  activateSelfServiceBinding(params: {
+    readonly person: VerifiedPerson
+    readonly dmChatId: string
+    readonly allowedTargets?: readonly string[] | undefined
+  }): Promise<SelfServiceBindingActivationResult> {
+    return this.enqueue(async () => {
+      if (
+        params.person.appId !== this.expectedNamespace.appId
+        || params.person.tenantId !== this.expectedNamespace.tenantId
+      ) {
+        throw new Error('Private DM binding namespace does not match configured tenant/app')
+      }
+      if (this.isObservedGroupChat(params.dmChatId)) {
+        throw new Error(`Private DM binding dmChatId '${params.dmChatId}' refers to a group chat`)
+      }
+      const key = encodePrivateDmBindingKey(params.person)
+      const existing = this.bindings.get(key)
+      if (existing?.status === 'revoked') {
+        return { outcome: 'revoked', binding: existing }
+      }
+      if (existing?.status === 'active' && existing.dmChatId !== params.dmChatId) {
+        return { outcome: 'conflict', binding: existing }
+      }
+      const requestedTargets = params.allowedTargets ?? [this.defaultTargetKey]
+      const targets = [...new Set([...(existing?.allowedTargets ?? []), ...requestedTargets])]
+      if (targets.length === 0) throw new Error('Private DM binding requires at least one allowed target')
+      if (existing?.status === 'active' && existing.dmChatId === params.dmChatId
+        && sameStringSet(existing.allowedTargets, targets)) {
+        return { outcome: 'activated', binding: existing }
+      }
+      const stamp = this.now().toISOString()
+      const record: PrivateDmBindingRecord = {
+        bindingKey: key,
+        provider: 'feishu',
+        appId: params.person.appId,
+        tenantId: params.person.tenantId,
+        personKey: personKey(params.person),
+        dmChatId: params.dmChatId,
+        allowedTargets: targets,
+        revision: existing ? existing.revision + 1 : 1,
+        status: 'active',
+        updatedAt: stamp,
+      }
+      await this.bindings.put(key, record)
+      return { outcome: 'activated', binding: record }
     })
   }
 

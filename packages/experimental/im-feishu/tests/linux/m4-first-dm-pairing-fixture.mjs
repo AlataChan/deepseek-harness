@@ -4,7 +4,7 @@
  * `dsh --profile tenant-a-stage1-single-daemon` systemd daemon (`--network none`).
  */
 import assert from 'node:assert/strict'
-import { appendFileSync } from 'node:fs'
+import { appendFileSync, existsSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { createInterface } from 'node:readline'
 import { pathToFileURL } from 'node:url'
@@ -38,6 +38,8 @@ const VERIFIED_P2P_CHATS = new Map([
   ['oc_dm_bob_alt', 'ou_bob_m4'],
   ['oc_dm_charlie_m4', 'ou_charlie_m4'],
   ['oc_dm_dave_m4', 'ou_dave_m4'],
+  ['oc_dm_eve_m4', 'ou_eve_m4'],
+  ['oc_dm_frank_m4', 'ou_frank_m4'],
 ])
 
 export async function apply(ctx, config) {
@@ -52,6 +54,10 @@ export async function apply(ctx, config) {
   const provider = typeof config.provider === 'string' ? config.provider : 'deepseek-official'
   const llmLog = typeof config.llmLog === 'string' ? config.llmLog : '/var/lib/dsh-im-single/m4-pair-llm-calls.jsonl'
   const sendLog = typeof config.sendLog === 'string' ? config.sendLog : '/var/lib/dsh-im-single/m4-pair-sends.jsonl'
+  const crashArmFile = typeof config.crashArmFile === 'string' ? config.crashArmFile : '/var/lib/dsh-im-single/m4-crash-arm.json'
+  const crashEvidenceFile = typeof config.crashEvidenceFile === 'string'
+    ? config.crashEvidenceFile
+    : '/var/lib/dsh-im-single/m4-crash-evidence.json'
 
   const log = (...values) => { process.stderr.write(`${values.map(String).join(' ')}\n`) }
   const dispatcher = new EventDispatcher({
@@ -144,6 +150,8 @@ export async function apply(ctx, config) {
           { member_id_type: 'open_id', member_id: 'ou_bob_m4', tenant_key: tenantId },
           { member_id_type: 'open_id', member_id: 'ou_charlie_m4', tenant_key: tenantId },
           { member_id_type: 'open_id', member_id: 'ou_dave_m4', tenant_key: tenantId },
+          { member_id_type: 'open_id', member_id: 'ou_eve_m4', tenant_key: tenantId },
+          { member_id_type: 'open_id', member_id: 'ou_frank_m4', tenant_key: tenantId },
         ]
       return Response.json({
         code: 0,
@@ -200,6 +208,26 @@ export async function apply(ctx, config) {
 
   ctx.provide('imGatewayExternalFixture', {
     feishu: { fetchFn, clientFactory },
+    onPairingApprovalStep(step, record) {
+      if (!existsSync(crashArmFile)) return
+      let armed
+      try {
+        armed = JSON.parse(readFileSync(crashArmFile, 'utf8'))
+      } catch {
+        return
+      }
+      if (armed?.step !== step) return
+      if (typeof armed?.requestId === 'string' && armed.requestId !== record.requestId) return
+      // Consume arm file BEFORE SIGKILL so the systemd-restarted daemon reconciles cleanly.
+      try { unlinkSync(crashArmFile) } catch { /* ignore */ }
+      writeFileSync(crashEvidenceFile, JSON.stringify({
+        pid: process.pid,
+        step,
+        record,
+        killedAt: new Date().toISOString(),
+      }, null, 2), 'utf8')
+      process.kill(process.pid, 'SIGKILL')
+    },
     onIngressReady(handle) {
       gatewayHandle = handle
       if (closed) return

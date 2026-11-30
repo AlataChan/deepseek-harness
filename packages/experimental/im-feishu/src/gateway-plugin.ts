@@ -107,6 +107,7 @@ export interface ImGatewayExternalFixture {
   readonly feishu?: FeishuTransportDependencies | undefined
   readonly dingtalk?: DingTalkTransportDependencies | undefined
   readonly onIngressReady?: ((handle: ImGatewayHandle) => void) | undefined
+  readonly onPairingApprovalStep?: FirstDmPairingGatewayDeps['onApprovalStepPersisted'] | undefined
 }
 
 declare module '@deepseek-ai/cordis' {
@@ -162,6 +163,7 @@ export interface GatewayPluginDependencies {
   readonly systemdTransport?: SystemdNotifyTransport | undefined
   readonly lifecycleProbes?: LifecycleLedgerProbes | undefined
   readonly onIngressReady?: ((handle: ImGatewayHandle) => void) | undefined
+  readonly onPairingApprovalStep?: FirstDmPairingGatewayDeps['onApprovalStepPersisted'] | undefined
 }
 
 /** Combined in-process delivery and interaction client for co-located single-daemon execution. */
@@ -653,11 +655,13 @@ export async function apply(
     } : undefined
 
     const pairingService = runtime.getSelfServicePairing()
+    const onPairingApprovalStep = deps.onPairingApprovalStep ?? externalFixture?.onPairingApprovalStep
+    let pairingDeps: FirstDmPairingGatewayDeps | undefined
     let firstDmPairingIntake: FirstDmPairingIntake | undefined
     if (pairingService && boundFeishu && config.channel?.kind === 'feishu') {
       const boundStorage = storage
       const namespace = pairingService.expectedNamespace()
-      const pairingDeps: FirstDmPairingGatewayDeps = {
+      const boundPairingDeps: FirstDmPairingGatewayDeps = {
         verifyPrivateDmChat: params => boundFeishu.verifyPrivateDmChat(params),
         hasObservedGroupChat: chatId => boundStorage.hasObservedGroupChat(
           namespace.provider, namespace.appId, namespace.tenantId, chatId,
@@ -678,7 +682,7 @@ export async function apply(
           const bindingKey = encodeOperatorBindingKey(
             binding.provider, binding.appId, binding.tenantId, binding.chatId, binding.senderId,
           )
-          await ingress.activatePairedBinding({
+          return ingress.activatePairedBinding({
             bindingKey,
             operatorId: binding.operatorId,
             targetTenantId: binding.targetTenantId,
@@ -693,6 +697,13 @@ export async function apply(
             revokedAt: null,
           })
         },
+        rollbackOperatorBinding: async (binding) => {
+          if (!ingress) return
+          const bindingKey = encodeOperatorBindingKey(
+            binding.provider, binding.appId, binding.tenantId, binding.chatId, binding.senderId,
+          )
+          await ingress.rollbackPairedBinding(bindingKey)
+        },
         sendDirectText: async (chatId, text) => {
           const sent = await boundFeishu.sendTextMessage({ chatId, text })
           return { messageId: sent.messageId }
@@ -701,11 +712,13 @@ export async function apply(
           const sent = await boundFeishu.sendInteractiveCard(chatId, card)
           return { messageId: sent.messageId }
         },
+        ...(onPairingApprovalStep !== undefined ? { onApprovalStepPersisted: onPairingApprovalStep } : {}),
       }
-      firstDmPairingCardHandler = action => pairingService.handleCardAction(action, pairingDeps)
+      pairingDeps = boundPairingDeps
+      firstDmPairingCardHandler = action => pairingService.handleCardAction(action, boundPairingDeps)
       firstDmPairingIntake = {
-        handleUnboundPrivateDm: event => pairingService.handleUnboundPrivateDm(event, pairingDeps),
-        handleBoundPrivateDm: event => pairingService.handleBoundPrivateDm(event, pairingDeps),
+        handleUnboundPrivateDm: event => pairingService.handleUnboundPrivateDm(event, boundPairingDeps),
+        handleBoundPrivateDm: event => pairingService.handleBoundPrivateDm(event, boundPairingDeps),
         onOperatorBindingRevoked: async (binding) => {
           const groupDm = runtime.getGroupDmRouter()
           if (!groupDm || binding.provider !== 'feishu') return
@@ -787,6 +800,22 @@ export async function apply(
     }
     ctx.provide('imIngress', ingress)
     ctx.provide('imGateway', handle)
+
+    if (pairingService && pairingDeps) {
+      const reconciled = await pairingService.reconcileApprovingRequests(pairingDeps)
+      if (
+        reconciled.reconciledApproved.length > 0
+        || reconciled.failedClosed.length > 0
+        || reconciled.deferred.length > 0
+        || reconciled.expiredScopeMismatch.length > 0
+      ) {
+        ctx.logger.info(
+          `IM self-service pairing startup reconciliation: approved=${reconciled.reconciledApproved.length}, `
+          + `failedClosed=${reconciled.failedClosed.length}, deferred=${reconciled.deferred.length}, `
+          + `expiredScopeMismatch=${reconciled.expiredScopeMismatch.length}`,
+        )
+      }
+    }
 
     if (transport) {
       await transport.start()

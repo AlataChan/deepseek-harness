@@ -953,18 +953,71 @@ export class IngressService implements IngressDurableAcceptor {
 
   /**
    * Persist a newly verified active private-DM operator binding through the serialized binding
-   * queue. Refuses to overwrite or reactivate any previously revoked binding row.
+   * queue. Atomically checks every stored row for this sender in `(provider, appId, tenantId)`,
+   * refusing both reactivation of any revoked row and overwriting an active private-DM binding
+   * on a different chat.
    *
    * @param binding - Verified active operator binding to store.
-   * @returns Resolution after durable persistence.
+   * @returns `'activated'`, `'revoked'`, or `'conflict'`.
    */
-  activatePairedBinding(binding: OperatorBindingRecord): Promise<void> {
+  activatePairedBinding(binding: OperatorBindingRecord): Promise<'activated' | 'revoked' | 'conflict'> {
     return this.bindingOperation(async () => {
+      const allBindings = this.ingressStorage.listBindings()
+      const isSameSender = (row: OperatorBindingRecord): boolean => (
+        row.provider === binding.provider
+        && row.appId === binding.appId
+        && row.tenantId === binding.tenantId
+        && row.senderId === binding.senderId
+        && (row.senderFamily === undefined || binding.senderFamily === undefined || row.senderFamily === binding.senderFamily)
+      )
+      const isPrivateBindingRow = (row: OperatorBindingRecord): boolean => {
+        if (row.verifiedChatType === 'group') return false
+        if (this.projectGroup !== undefined && row.chatId === this.projectGroup.chatId) return false
+        if (this.ingressStorage.hasObservedGroupChat(row.provider, row.appId, row.tenantId, row.chatId)) return false
+        return true
+      }
+
       const existing = this.ingressStorage.getBinding(binding.bindingKey)
-      if (existing && existing.revokedAt !== null) {
-        throw new Error('Cannot reactivate a revoked operator binding')
+      if (existing !== undefined && existing.revokedAt !== null) {
+        return 'revoked'
+      }
+      if (allBindings.some(row => isSameSender(row) && row.revokedAt !== null)) {
+        return 'revoked'
+      }
+      if (allBindings.some(row => (
+        isSameSender(row)
+        && row.revokedAt === null
+        && isPrivateBindingRow(row)
+        && row.chatId !== binding.chatId
+      ))) {
+        return 'conflict'
+      }
+      if (
+        existing !== undefined
+        && existing.revokedAt === null
+        && existing.chatId === binding.chatId
+        && existing.operatorId === binding.operatorId
+        && existing.targetTenantId === binding.targetTenantId
+        && existing.verifiedChatType === 'p2p'
+      ) {
+        return 'activated'
       }
       await this.ingressStorage.putBinding(binding)
+      return 'activated'
+    })
+  }
+
+  /**
+   * Roll back an unconfirmed active self-service operator binding inside the serialized binding
+   * queue if a downstream pairing step fails or observes a concurrent revocation/rotation.
+   * Never deletes a durably revoked binding row.
+   *
+   * @param bindingKey - Encoded operator binding key.
+   * @returns Resolution after rollback.
+   */
+  rollbackPairedBinding(bindingKey: string): Promise<void> {
+    return this.bindingOperation(async () => {
+      await this.ingressStorage.deleteActiveBinding(bindingKey)
     })
   }
 

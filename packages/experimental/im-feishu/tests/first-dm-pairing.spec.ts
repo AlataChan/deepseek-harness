@@ -7,6 +7,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { chmod, mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import { afterEach, describe, expect, it } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import AgentLoop from '@deepseek-ai/dsh-agent-loop'
@@ -28,8 +29,10 @@ import type { IncomingImMessage } from '../src/types.ts'
 import {
   parseAccessRequestCommand,
   parseOwnerAccessDecisionCommand,
+  type FirstDmPairingGatewayDeps,
   type SelfServicePairingService,
 } from '../src/first-dm-pairing.ts'
+import type { DispatchTarget } from '../src/dispatch-target.ts'
 import { personKey } from '../src/person-identity.ts'
 
 const tempDirs: string[] = []
@@ -205,6 +208,11 @@ async function bootSingleDaemon(
     readonly selfServicePairing?: boolean
     readonly verifiedP2pChats?: Map<string, string>
     readonly publishInitialSnapshot?: boolean
+    readonly projectCode?: string
+    readonly groupChatId?: string
+    readonly target?: DispatchTarget
+    readonly beforeVerifyPrivateDm?: (chatId: string) => Promise<void>
+    readonly onPairingApprovalStep?: FirstDmPairingGatewayDeps['onApprovalStepPersisted']
   } = {},
 ): Promise<PairingHarness> {
   const ctx = new Context()
@@ -287,6 +295,9 @@ async function bootSingleDaemon(
       if (url.includes('/im/v1/chats/')) {
         const chatMatch = /\/im\/v1\/chats\/([^/?]+)/.exec(url)
         const chatId = chatMatch?.[1] ? decodeURIComponent(chatMatch[1]) : ''
+        if (options.beforeVerifyPrivateDm !== undefined) {
+          await options.beforeVerifyPrivateDm(chatId)
+        }
         if (verifiedP2pChats.has(chatId)) {
           return new Response(JSON.stringify({
             code: 0,
@@ -348,6 +359,14 @@ async function bootSingleDaemon(
   const operatorIds = options.operatorIds ?? [OPERATOR_ID]
   const primaryOperator = operatorIds[0] ?? OPERATOR_ID
 
+  const projectCode = options.projectCode ?? 'qinghe'
+  const groupChatId = options.groupChatId ?? GROUP_CHAT_ID
+  const target: DispatchTarget = options.target ?? {
+    kind: 'flow',
+    workflowId: QINGHE_CHECKLIST_WORKFLOW_ID,
+    workflowVersion: QINGHE_CHECKLIST_WORKFLOW_VERSION,
+  }
+
   await ctx.plugin(runtimePlugin, {
     tenantId: TARGET_TENANT_ID,
     operatorIds: [...operatorIds],
@@ -359,11 +378,11 @@ async function bootSingleDaemon(
     assistant: {
       assistantId: ASSISTANT_ID,
       chatId: ALICE_DM_CHAT_ID,
-      projectCode: 'qinghe',
+      projectCode,
       person: ALICE,
     },
     project: {
-      projectCode: 'qinghe',
+      projectCode,
       sourcePath: dirs.sourceDir,
       publishRoot: dirs.publishDir,
       owners: [ALICE],
@@ -376,12 +395,8 @@ async function bootSingleDaemon(
     },
     groupToDm: {
       enabled: true,
-      groupChatId: GROUP_CHAT_ID,
-      target: {
-        kind: 'flow',
-        workflowId: QINGHE_CHECKLIST_WORKFLOW_ID,
-        workflowVersion: QINGHE_CHECKLIST_WORKFLOW_VERSION,
-      },
+      groupChatId,
+      target,
       privateBindings: [
         {
           person: ALICE,
@@ -419,7 +434,10 @@ async function bootSingleDaemon(
 
   ctx.provide('appExit', () => undefined)
   ctx.provide('appReady', { onReady: () => () => undefined })
-  ctx.provide('imGatewayExternalFixture', { feishu: feishuDeps })
+  ctx.provide('imGatewayExternalFixture', {
+    feishu: feishuDeps,
+    ...(options.onPairingApprovalStep !== undefined ? { onPairingApprovalStep: options.onPairingApprovalStep } : {}),
+  })
 
   await ctx.plugin(gatewayPlugin, {
     gatewayId: 'gw-pair-test',
@@ -450,7 +468,7 @@ async function bootSingleDaemon(
       projectGroup: {
         appId: APP_ID,
         tenantId: TENANT_ID,
-        chatId: GROUP_CHAT_ID,
+        chatId: groupChatId,
         botOpenId: BOT_OPEN_ID,
         operatorId: primaryOperator,
         targetTenantId: TARGET_TENANT_ID,
@@ -572,6 +590,26 @@ async function pumpUntilIdle(harness: PairingHarness, maxRounds = 12): Promise<v
   for (let i = 0; i < maxRounds; i += 1) {
     await harness.ctx.imIngress.dispatchPending()
     await new Promise(resolve => setTimeout(resolve, 25))
+  }
+}
+
+function readIngressBindings(ingressDir: string): Array<{
+  readonly bindingKey: string
+  readonly senderId: string
+  readonly chatId: string
+  readonly revokedAt: string | null
+}> {
+  const db = new DatabaseSync(join(ingressDir, 'ingress.sqlite'), { readOnly: true })
+  try {
+    const rows = db.prepare('SELECT value FROM "u_im_ingress_operators"').all() as Array<{ value: string }>
+    return rows.map(row => JSON.parse(row.value) as {
+      readonly bindingKey: string
+      readonly senderId: string
+      readonly chatId: string
+      readonly revokedAt: string | null
+    })
+  } finally {
+    db.close()
   }
 }
 
@@ -1010,6 +1048,420 @@ describe('first-DM self-service pairing and owner access approval', () => {
       expect(h.llmCalls).toHaveLength(0)
     } finally {
       await h.dispose()
+    }
+  })
+
+  it('prevents revocation and rotation races while verifyPrivateDmChat is pending during both first-DM pairing and owner approval', async () => {
+    const dirs = await prepareFixtureWorkspace()
+    let gateChatId: string | undefined
+    let enteredVerify!: () => void
+    let releaseVerify!: () => void
+    let enteredPromise = Promise.resolve()
+    let verifyGate = Promise.resolve()
+
+    const armVerifyGate = (chatId: string): void => {
+      gateChatId = chatId
+      enteredPromise = new Promise<void>((resolve) => { enteredVerify = resolve })
+      verifyGate = new Promise<void>((resolve) => { releaseVerify = resolve })
+    }
+
+    const h = await bootSingleDaemon(dirs, {
+      beforeVerifyPrivateDm: async (chatId) => {
+        if (chatId === gateChatId) {
+          gateChatId = undefined
+          enteredVerify()
+          await verifyGate
+        }
+      },
+    })
+    try {
+      // Case A: First-DM granted pairing races with concurrent revocation while verifyPrivateDmChat is pending.
+      // Pre-seed Bob with an active group binding on BOB_DM_CHAT_ID, pause verify on BOB_DM_CHAT_ID, revoke during pause.
+      const router = h.ctx.imRuntime.getGroupDmRouter()
+      if (!router) throw new Error('Expected GroupDmRouter')
+      await router.upsertBinding({ person: BOB, dmChatId: BOB_DM_CHAT_ID })
+
+      armVerifyGate(BOB_DM_CHAT_ID)
+      const bobPairPromise = h.ctx.imIngress.handleIncomingMessage(makeDmEvent({
+        senderId: BOB.value,
+        chatId: BOB_DM_CHAT_ID,
+        text: '竞态撤销测试',
+      }))
+      await enteredPromise
+      // Revoke Bob's binding while verifyPrivateDmChat is paused!
+      await router.revokeBinding(BOB)
+      releaseVerify()
+      await bobPairPromise
+
+      expect(router.getBinding(BOB)?.status).toBe('revoked')
+      // Ingress operator binding must NOT have been created for Bob.
+      expect(readIngressBindings(dirs.ingressDir).some(row => row.senderId === BOB.value && row.revokedAt === null)).toBe(false)
+      expect(h.llmCalls).toHaveLength(0)
+
+      // Case B: Owner approval of Charlie races with concurrent revocation during verifyPrivateDmChat.
+      const charlieReq = await h.ctx.imIngress.handleIncomingMessage(makeDmEvent({
+        senderId: CHARLIE.value,
+        chatId: CHARLIE_DM_CHAT_ID,
+        text: '申请访问',
+      }))
+      // Pause verifyPrivateDmChat on CHARLIE_DM_CHAT_ID when Alice approves.
+      armVerifyGate(CHARLIE_DM_CHAT_ID)
+      const approveRevokeRace = h.injectCardAction(makeCardCallbackRaw({
+        openId: ALICE.value,
+        chatId: ALICE_DM_CHAT_ID,
+        requestId: charlieReq.requestId,
+        decision: 'approve',
+      })) as Promise<{ toast?: { type?: string; content?: string }; card?: unknown }>
+      await enteredPromise
+      // Administratively bind then revoke Charlie while approval verification is paused!
+      await router.upsertBinding({ person: CHARLIE, dmChatId: CHARLIE_DM_CHAT_ID })
+      await router.revokeBinding(CHARLIE)
+      releaseVerify()
+      const approveRevokeRes = await approveRevokeRace
+
+      expect(approveRevokeRes.toast?.type).toBe('warning')
+      expect(approveRevokeRes.card).toBeUndefined()
+      expect(router.getBinding(CHARLIE)?.status).toBe('revoked')
+      expect(h.ctx.imRuntime.createScheduledTargetExecutor([GROUP_CHAT_ID]).checkPersonGrant(CHARLIE)).toBe(false)
+      expect(readIngressBindings(dirs.ingressDir).some(row => row.senderId === CHARLIE.value && row.revokedAt === null)).toBe(false)
+      expect(h.pairingService().getRequest(charlieReq.requestId)?.status).not.toBe('approved')
+      expect(h.llmCalls).toHaveLength(0)
+
+      // Case C: Owner approval of Dave races with concurrent binding rotation to another DM chat during verifyPrivateDmChat.
+      const daveReq = await h.ctx.imIngress.handleIncomingMessage(makeDmEvent({
+        senderId: DAVE.value,
+        chatId: DAVE_DM_CHAT_ID,
+        text: '申请访问',
+      }))
+      armVerifyGate(DAVE_DM_CHAT_ID)
+      const approveRotateRace = h.injectCardAction(makeCardCallbackRaw({
+        openId: ALICE.value,
+        chatId: ALICE_DM_CHAT_ID,
+        requestId: daveReq.requestId,
+        decision: 'approve',
+      })) as Promise<{ toast?: { type?: string; content?: string }; card?: unknown }>
+      await enteredPromise
+      // Rotate Dave to an active binding on a different DM chat while verification is paused!
+      await router.upsertBinding({ person: DAVE, dmChatId: 'oc_dm_dave_rotated' })
+      releaseVerify()
+      const approveRotateRes = await approveRotateRace
+
+      expect(approveRotateRes.toast?.type).toBe('warning')
+      expect(approveRotateRes.card).toBeUndefined()
+      expect(router.getBinding(DAVE)?.dmChatId).toBe('oc_dm_dave_rotated')
+      expect(h.ctx.imRuntime.createScheduledTargetExecutor([GROUP_CHAT_ID]).checkPersonGrant(DAVE)).toBe(false)
+      expect(readIngressBindings(dirs.ingressDir).some(row => row.senderId === DAVE.value && row.chatId === DAVE_DM_CHAT_ID)).toBe(false)
+      expect(h.pairingService().getRequest(daveReq.requestId)?.status).not.toBe('approved')
+      expect(h.llmCalls).toHaveLength(0)
+
+      // Direct atomic checks on GroupDmRouter.activateSelfServiceBinding and IngressService.activatePairedBinding:
+      expect((await router.activateSelfServiceBinding({ person: CHARLIE, dmChatId: CHARLIE_DM_CHAT_ID })).outcome).toBe('revoked')
+      expect((await router.activateSelfServiceBinding({ person: DAVE, dmChatId: DAVE_DM_CHAT_ID })).outcome).toBe('conflict')
+      expect(await h.ctx.imGateway.ingress.activatePairedBinding({
+        bindingKey: encodeOperatorBindingKey('feishu', APP_ID, TENANT_ID, 'oc_dm_alice_other', ALICE.value),
+        operatorId: OPERATOR_ID,
+        targetTenantId: TARGET_TENANT_ID,
+        provider: 'feishu',
+        appId: APP_ID,
+        tenantId: TENANT_ID,
+        chatId: 'oc_dm_alice_other',
+        senderId: ALICE.value,
+        senderFamily: 'open_id',
+        verifiedChatType: 'p2p',
+        authorizedAt: '2026-11-29T00:00:00.000Z',
+        revokedAt: null,
+      })).toBe('conflict')
+    } finally {
+      await h.dispose()
+    }
+  })
+
+  it('binds approval requests to exact (projectCode, groupChatId, targetKey) scope and fails closed on reconfiguration or legacy unscoped rows', async () => {
+    const dirs = await prepareFixtureWorkspace()
+    let pendingProjectReqId = ''
+    let pendingTargetReqId = ''
+    const legacyReqId = 'ar_legacy_unscoped_001'
+
+    // 1. Create two pending requests in Project A (`qinghe`) + target `flow:qinghe_checklist_v1@1`.
+    const h1 = await bootSingleDaemon(dirs, { projectCode: 'qinghe' })
+    try {
+      const r1 = await h1.ctx.imIngress.handleIncomingMessage(makeDmEvent({
+        senderId: CHARLIE.value,
+        chatId: CHARLIE_DM_CHAT_ID,
+        text: '申请访问',
+      }))
+      pendingProjectReqId = r1.requestId
+      const r2 = await h1.ctx.imIngress.handleIncomingMessage(makeDmEvent({
+        senderId: DAVE.value,
+        chatId: DAVE_DM_CHAT_ID,
+        text: '申请访问',
+      }))
+      pendingTargetReqId = r2.requestId
+
+      const stored = h1.pairingService().getRequest(pendingProjectReqId)
+      expect(stored?.projectCode).toBe('qinghe')
+      expect(stored?.groupChatId).toBe(GROUP_CHAT_ID)
+    } finally {
+      await h1.dispose()
+    }
+
+    // Seed a legacy unscoped row (missing projectCode and groupChatId) directly in tenant-runtime.sqlite.
+    const db = new DatabaseSync(join(dirs.runtimeDir, 'tenant-runtime.sqlite'))
+    try {
+      const legacyRecord = {
+        requestId: legacyReqId,
+        provider: 'feishu',
+        appId: APP_ID,
+        tenantId: TENANT_ID,
+        requesterPersonKey: personKey(EVE),
+        requesterFamily: 'open_id',
+        requesterSenderId: EVE.value,
+        dmChatId: EVE_DM_CHAT_ID,
+        targetKey: `flow:${QINGHE_CHECKLIST_WORKFLOW_ID}@${QINGHE_CHECKLIST_WORKFLOW_VERSION}`,
+        status: 'pending',
+        requestedAt: new Date().toISOString(),
+        expiresAt: new Date(Date.now() + 86_400_000).toISOString(),
+        decidedAt: null,
+        decidedByPersonKey: null,
+        decisionChannel: null,
+        decisionNote: null,
+        notifiedOwnerChats: [ALICE_DM_CHAT_ID],
+      }
+      db.prepare('INSERT INTO "u_im_first_dm_pairing_access_requests" (key, value) VALUES (?, ?)')
+        .run(legacyReqId, JSON.stringify(legacyRecord))
+    } finally {
+      db.close()
+    }
+
+    // 2. Restart in the SAME scope -> legacy unscoped row MUST fail closed (never approved/granted/paired!).
+    type CardActionResponse = {
+      toast?: { type?: string }
+      card?: { type?: string; data?: { header?: { title?: { content?: string }; template?: string } } }
+    }
+    const hLegacy = await bootSingleDaemon(dirs, { projectCode: 'qinghe' })
+    try {
+      const legacyRes = await hLegacy.injectCardAction(makeCardCallbackRaw({
+        openId: ALICE.value,
+        chatId: ALICE_DM_CHAT_ID,
+        requestId: legacyReqId,
+        decision: 'approve',
+      })) as CardActionResponse
+      expect(legacyRes.toast?.type).toBe('warning')
+      expect(legacyRes.card?.data?.header?.title?.content).toContain('已过期')
+      expect(legacyRes.card?.data?.header?.title?.content).not.toContain('已通过')
+      expect(legacyRes.card?.data?.header?.template).toBe('grey')
+      expect(hLegacy.pairingService().getRequest(legacyReqId)?.status).toBe('expired')
+      expect(hLegacy.pairingService().getRequest(legacyReqId)?.decisionNote).toBe('legacy_unscoped_rejected')
+      expect(hLegacy.ctx.imRuntime.createScheduledTargetExecutor([GROUP_CHAT_ID]).checkPersonGrant(EVE)).toBe(false)
+      expect(hLegacy.ctx.imRuntime.getGroupDmRouter()?.getBinding(EVE)).toBeUndefined()
+      expect(hLegacy.llmCalls).toHaveLength(0)
+    } finally {
+      await hLegacy.dispose()
+    }
+
+    // 3. Restart with changed `projectCode` (same Feishu appId/tenantId) -> pending request from `qinghe` MUST fail closed!
+    const hProjectChanged = await bootSingleDaemon(dirs, { projectCode: 'qinghe-v2', publishInitialSnapshot: false })
+    try {
+      const cardRes = await hProjectChanged.injectCardAction(makeCardCallbackRaw({
+        openId: ALICE.value,
+        chatId: ALICE_DM_CHAT_ID,
+        requestId: pendingProjectReqId,
+        decision: 'approve',
+      })) as CardActionResponse
+      expect(cardRes.toast?.type).toBe('warning')
+      expect(cardRes.card?.data?.header?.title?.content).toContain('已过期')
+      expect(cardRes.card?.data?.header?.title?.content).not.toContain('已通过')
+      expect(cardRes.card?.data?.header?.template).toBe('grey')
+      expect(hProjectChanged.pairingService().getRequest(pendingProjectReqId)?.status).toBe('expired')
+      expect(hProjectChanged.pairingService().getRequest(pendingProjectReqId)?.decisionNote).toBe('scope_mismatch')
+      expect(hProjectChanged.ctx.imRuntime.createScheduledTargetExecutor([GROUP_CHAT_ID]).checkPersonGrant(CHARLIE)).toBe(false)
+      expect(hProjectChanged.ctx.imRuntime.getGroupDmRouter()?.getBinding(CHARLIE)).toBeUndefined()
+      expect(readIngressBindings(dirs.ingressDir).some(row => row.senderId === CHARLIE.value)).toBe(false)
+      expect(hProjectChanged.llmCalls).toHaveLength(0)
+    } finally {
+      await hProjectChanged.dispose()
+    }
+
+    // 4. Restart with original `projectCode` (`qinghe`) but changed `target` (`agent` instead of `flow`) -> MUST fail closed!
+    const hTargetChanged = await bootSingleDaemon(dirs, {
+      projectCode: 'qinghe',
+      target: { kind: 'agent', assistantId: ASSISTANT_ID },
+    })
+    try {
+      const cardRes = await hTargetChanged.injectCardAction(makeCardCallbackRaw({
+        openId: ALICE.value,
+        chatId: ALICE_DM_CHAT_ID,
+        requestId: pendingTargetReqId,
+        decision: 'approve',
+      })) as CardActionResponse
+      expect(cardRes.toast?.type).toBe('warning')
+      expect(cardRes.card?.data?.header?.title?.content).toContain('已过期')
+      expect(cardRes.card?.data?.header?.title?.content).not.toContain('已通过')
+      expect(cardRes.card?.data?.header?.template).toBe('grey')
+      expect(hTargetChanged.pairingService().getRequest(pendingTargetReqId)?.status).toBe('expired')
+      expect(hTargetChanged.pairingService().getRequest(pendingTargetReqId)?.decisionNote).toBe('scope_mismatch')
+      expect(hTargetChanged.ctx.imRuntime.createScheduledTargetExecutor([GROUP_CHAT_ID]).checkPersonGrant(DAVE)).toBe(false)
+      expect(hTargetChanged.ctx.imRuntime.getGroupDmRouter()?.getBinding(DAVE)).toBeUndefined()
+      expect(readIngressBindings(dirs.ingressDir).some(row => row.senderId === DAVE.value)).toBe(false)
+      expect(hTargetChanged.llmCalls).toHaveLength(0)
+    } finally {
+      await hTargetChanged.dispose()
+    }
+  })
+
+  it('commits durable approving phase before side effects, blocks contradictory deny and incomplete execution, and reconciles forward idempotently on restart', async () => {
+    const dirs = await prepareFixtureWorkspace()
+    let requestId = ''
+
+    // 1. Crash simulation right after `ingress_binding_applied` (before group binding, reader grant, and final `approved`).
+    const hCrash = await bootSingleDaemon(dirs, {
+      onPairingApprovalStep: (step) => {
+        if (step === 'ingress_binding_applied') {
+          throw new Error('SIMULATED_PARTIAL_WRITE_CRASH_AFTER_INGRESS_BINDING')
+        }
+      },
+    })
+    try {
+      const req = await hCrash.ctx.imIngress.handleIncomingMessage(makeDmEvent({
+        senderId: CHARLIE.value,
+        chatId: CHARLIE_DM_CHAT_ID,
+        text: '申请访问',
+      }))
+      requestId = req.requestId
+
+      // Trigger owner card approval; crashes immediately after persisting `approving` + `ingressBindingApplied: true`.
+      await expect(hCrash.injectCardAction(makeCardCallbackRaw({
+        openId: ALICE.value,
+        chatId: ALICE_DM_CHAT_ID,
+        requestId,
+        decision: 'approve',
+      }))).rejects.toThrow('SIMULATED_PARTIAL_WRITE_CRASH_AFTER_INGRESS_BINDING')
+
+      // Durable state reflects partial two-phase commit: `approving`, ingress applied, group & grant NOT applied!
+      const partial = hCrash.pairingService().getRequest(requestId)
+      expect(partial?.status).toBe('approving')
+      expect(partial?.decidedByPersonKey).toBe(personKey(ALICE))
+      expect(partial?.ingressBindingApplied).toBe(true)
+      expect(partial?.groupBindingApplied).toBe(false)
+      expect(partial?.grantApplied).toBe(false)
+      expect(hCrash.pairingService().hasIncompleteEnrollment([CHARLIE])).toBe(true)
+
+      // Incomplete enrollment MUST suppress execution (both DM and group @mention) with 0 LLM calls!
+      await expect(hCrash.ctx.imIngress.handleIncomingMessage(makeDmEvent({
+        senderId: CHARLIE.value,
+        chatId: CHARLIE_DM_CHAT_ID,
+        text: '趁未完成偷偷提问',
+      }))).rejects.toThrow('incomplete')
+      await hCrash.ctx.imIngress.handleIncomingMessage(makeGroupMentionEvent({
+        senderId: CHARLIE.value,
+        text: '趁未完成在群里触发',
+      }))
+      await pumpUntilIdle(hCrash)
+      expect(hCrash.llmCalls).toHaveLength(0)
+
+      // Contradictory `deny` MUST be refused once `approving` is durably committed!
+      const denyCardRes = await hCrash.injectCardAction(makeCardCallbackRaw({
+        openId: ALICE.value,
+        chatId: ALICE_DM_CHAT_ID,
+        requestId,
+        decision: 'deny',
+      })) as { toast?: { type?: string; content?: string }; card?: unknown }
+      expect(denyCardRes.toast?.type).toBe('warning')
+      expect(denyCardRes.toast?.content).toContain('不能再拒绝')
+      expect(denyCardRes.card).toBeUndefined()
+      expect(hCrash.pairingService().getRequest(requestId)?.status).toBe('approving')
+    } finally {
+      await hCrash.dispose()
+    }
+
+    // 2. Restart daemon cleanly: startup reconciliation runs BEFORE transport accepts events
+    // and idempotently completes `approving` -> `approved` (group binding + reader grant + notice).
+    const hRecovered = await bootSingleDaemon(dirs)
+    try {
+      const settled = hRecovered.pairingService().getRequest(requestId)
+      expect(settled?.status).toBe('approved')
+      expect(settled?.decisionNote).toBe('owner_approved_reconciled')
+      expect(settled?.decidedByPersonKey).toBe(personKey(ALICE))
+      expect(settled?.ingressBindingApplied).toBe(true)
+      expect(settled?.groupBindingApplied).toBe(true)
+      expect(settled?.grantApplied).toBe(true)
+      expect(hRecovered.pairingService().hasIncompleteEnrollment([CHARLIE])).toBe(false)
+      expect(hRecovered.ctx.imRuntime.getGroupDmRouter()?.getBinding(CHARLIE)?.dmChatId).toBe(CHARLIE_DM_CHAT_ID)
+      expect(hRecovered.ctx.imRuntime.createScheduledTargetExecutor([GROUP_CHAT_ID]).checkPersonGrant(CHARLIE)).toBe(true)
+      expect(hRecovered.sentTexts.some(m => m.chatId === CHARLIE_DM_CHAT_ID && m.text.includes('已获项目管理员通过'))).toBe(true)
+
+      // Post-reconciliation Charlie group @mention executes cleanly and delivers ONLY to Charlie's DM!
+      await hRecovered.ctx.imIngress.handleIncomingMessage(makeGroupMentionEvent({
+        senderId: CHARLIE.value,
+        text: '恢复后请核对清河项目材料',
+      }))
+      await pumpUntilIdle(hRecovered)
+      expect(hRecovered.llmCalls.length).toBeGreaterThan(0)
+      expect(hRecovered.sentTexts.some(m => m.chatId === CHARLIE_DM_CHAT_ID && m.text.includes('申报材料核对完成'))).toBe(true)
+      expect(hRecovered.sentTexts.filter(m => m.chatId === ALICE_DM_CHAT_ID)).toHaveLength(0)
+    } finally {
+      await hRecovered.dispose()
+    }
+  })
+
+  it('suppresses execution even when crash occurs after grant_applied before final approved commit, then reconciles on restart', async () => {
+    const dirs = await prepareFixtureWorkspace()
+    let requestId = ''
+
+    const hCrash = await bootSingleDaemon(dirs, {
+      onPairingApprovalStep: (step) => {
+        if (step === 'grant_applied') {
+          throw new Error('SIMULATED_CRASH_AFTER_GRANT_BEFORE_FINAL_APPROVED')
+        }
+      },
+    })
+    try {
+      const req = await hCrash.ctx.imIngress.handleIncomingMessage(makeDmEvent({
+        senderId: DAVE.value,
+        chatId: DAVE_DM_CHAT_ID,
+        text: '申请访问',
+      }))
+      requestId = req.requestId
+
+      await expect(hCrash.injectCardAction(makeCardCallbackRaw({
+        openId: ALICE.value,
+        chatId: ALICE_DM_CHAT_ID,
+        requestId,
+        decision: 'approve',
+      }))).rejects.toThrow('SIMULATED_CRASH_AFTER_GRANT_BEFORE_FINAL_APPROVED')
+
+      const partial = hCrash.pairingService().getRequest(requestId)
+      expect(partial?.status).toBe('approving')
+      expect(partial?.ingressBindingApplied).toBe(true)
+      expect(partial?.groupBindingApplied).toBe(true)
+      expect(partial?.grantApplied).toBe(true)
+      expect(hCrash.pairingService().hasIncompleteEnrollment([DAVE])).toBe(true)
+
+      // Even though grantApplied=true, execution MUST stay suppressed while status === 'approving'!
+      await expect(hCrash.ctx.imIngress.handleIncomingMessage(makeDmEvent({
+        senderId: DAVE.value,
+        chatId: DAVE_DM_CHAT_ID,
+        text: '未提交前尝试执行',
+      }))).rejects.toThrow('incomplete')
+      await hCrash.ctx.imIngress.handleIncomingMessage(makeGroupMentionEvent({
+        senderId: DAVE.value,
+        text: '未提交前尝试群触发',
+      }))
+      await pumpUntilIdle(hCrash)
+      expect(hCrash.llmCalls).toHaveLength(0)
+    } finally {
+      await hCrash.dispose()
+    }
+
+    const hRecovered = await bootSingleDaemon(dirs)
+    try {
+      const settled = hRecovered.pairingService().getRequest(requestId)
+      expect(settled?.status).toBe('approved')
+      expect(settled?.decisionNote).toBe('owner_approved_reconciled')
+      expect(hRecovered.pairingService().hasIncompleteEnrollment([DAVE])).toBe(false)
+      expect(hRecovered.ctx.imRuntime.createScheduledTargetExecutor([GROUP_CHAT_ID]).checkPersonGrant(DAVE)).toBe(true)
+    } finally {
+      await hRecovered.dispose()
     }
   })
 })

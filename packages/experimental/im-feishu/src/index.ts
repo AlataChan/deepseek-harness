@@ -508,6 +508,7 @@ export {
   type ObservedGroupChatRecord,
   type GroupDmAdmissionDecision,
   type GroupDmSendAuthorization,
+  type SelfServiceBindingActivationResult,
 } from './group-dm-routing.ts'
 
 export {
@@ -551,6 +552,9 @@ export {
   type AccessRequestRecord,
   type ProcessedPairingOutcome,
   type ProcessedPairingEventRecord,
+  type PairedBindingActivationOutcome,
+  type ApprovalCommitStep,
+  type ApprovalReconciliationSummary,
   type PersistPairedOperatorBindingInput,
   type FirstDmPairingGatewayDeps,
   type UnboundDmPairingResult,
