@@ -873,22 +873,25 @@ else
 fi
 
 if [[ -f "$ASSISTANT_CLIENT" ]] \
-  && grep -q 'sea-whale' "$ASSISTANT_CLIENT" \
-  && grep -q 'sea-seal-apricot' "$ASSISTANT_CLIENT" \
-  && grep -q 'bot-sprout' "$ASSISTANT_CLIENT" \
-  && grep -q 'bot-coral' "$ASSISTANT_CLIENT" \
-  && grep -q 'avatarSeaside' "$ASSISTANT_CLIENT" \
-  && grep -q 'avatarRobots' "$ASSISTANT_CLIENT" \
+  && grep -q 'avatarPeople' "$ASSISTANT_CLIENT" \
+  && grep -q 'roomCharacterPortrait' "$ASSISTANT_CLIENT" \
+  && grep -q 'data-team-badge' "$ASSISTANT_CLIENT" \
   && grep -q 'data-character' "$ASSISTANT_CLIENT"; then
-  ok "bundled assistants avatars include default Seaside Friends and optional Soft Robots"
+  ok "bundled assistants Client uses shared Team Room portraits and team portrait badges"
 else
-  bad "bundled assistants Client missing character avatar series — rebuild Client bundles"
+  bad "bundled assistants Client missing shared Team Room portrait controls — rebuild Client bundles"
 fi
 
 if "$RES/node" "$REPO_ROOT/scripts/verify-assistant-brand-assets.mjs" "$APP"; then
-  ok "approved whale brand and five generated portraits match the packaged Client plugins"
+  ok "approved whale brand and six shared Team Room portraits match the packaged Client plugins"
 else
   bad "packaged brand or generated portraits are stale or missing"
+fi
+
+if "$RES/node" "$REPO_ROOT/scripts/verify-desktop-team-v2.mjs" "$APP"; then
+  ok "bundled Team v2 Client (31+ WebP sprites, character/participant markers) and harness Host markers verified"
+else
+  bad "bundled Team v2 Client or harness Host markers are stale or missing — run pnpm run build before packaging"
 fi
 
 if [[ -f "$ASSISTANT_CLIENT" ]] \

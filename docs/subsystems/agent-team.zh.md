@@ -39,6 +39,18 @@ interface InstitutionSquadView {
   readonly leadSessionId?: SessionId
   /** True when {@link leadSessionId} is set and the Session is still persisted. */
   readonly established: boolean
+  /** Managed team definition identifier when adopted. */
+  readonly adoptedTeamId?: string
+  /** Adoption status when an adoption record exists. */
+  readonly adoptionStatus?: 'active' | 'repair_needed' | 'superseded'
+  /** Canonical workspace directory owning the bound Lead session, if known. */
+  readonly boundWorkspacePath?: string
+  /** Display title of the owning workspace, if known in workspaceRegistry. */
+  readonly boundWorkspaceTitle?: string
+  /** Whether the requested workspace is authorized to open/dispatch this squad. */
+  readonly workspaceAllowed?: boolean
+  /** Repair reasons when adoption or binding requires repair. */
+  readonly repairReasons?: readonly string[]
   readonly seats: readonly InstitutionSeatView[]
 }
 ```
@@ -258,9 +270,15 @@ tryMembership(agent: Agent): TeamMembership | undefined
 @Remote('updateInstitutionSeat') async remoteUpdateInstitutionSeat(request: UpdateInstitutionSeatRequest): Promise<InstitutionSquadView[]>
 
 /**
- * Bind the caller's Lead Session as the squad Lead and spawn any missing seats.
- * A new topic is a later human prompt on this same Session, not another spawn.
- * @param agent - exact live Lead Agent whose Session becomes the standing Lead.
+ * Create a task with a new Lead and roster in the selected workspace or a private temporary directory.
+ * @param request - squad and optional registered workspace.
+ * @returns the new team session and provisioned roster.
+ */
+@Remote('startInstitutionTask') async startInstitutionTask(request: StartInstitutionTaskRequest): Promise<EnsureInstitutionSquadResult>
+
+/**
+ * Bind or continue the historical Lead and spawn any missing seats.
+ * @param agent - exact live Lead Agent for the historical binding.
  * @param request - squad slug and optional seat-route overrides applied before spawn.
  * @returns the bound Session and the current roster.
  */

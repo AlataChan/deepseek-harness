@@ -34,8 +34,8 @@ it('selects an icon and automatic initials without submitting', () => {
       <AvatarPicker name="Example" value="" onChange={change} t={makeTranslate(zh)} />
     </form>,
   )
-  fireEvent.click(screen.getByRole('radio', { name: zh.avatarSeal }))
-  expect(change).toHaveBeenCalledWith('character:sea-seal')
+  fireEvent.click(screen.getByRole('radio', { name: zh.avatarPortraitBob }))
+  expect(change).toHaveBeenCalledWith('character:bob')
   expect(submit).not.toHaveBeenCalled()
 })
 
@@ -89,21 +89,21 @@ it('saves a new assistant avatar and renders the saved selection after refresh',
   )
   fireEvent.click(screen.getByText(zh.newAssistant))
   fireEvent.change(screen.getByLabelText(zh.name), { target: { value: profile.name } })
-  fireEvent.click(screen.getByRole('radio', { name: zh.avatarSeal }))
+  fireEvent.click(screen.getByRole('radio', { name: zh.avatarPortraitBob }))
   fireEvent.click(screen.getByText(zh.save))
-  await waitFor(() => expect(create).toHaveBeenCalledWith({ name: profile.name, avatar: 'character:sea-seal' }))
+  await waitFor(() => expect(create).toHaveBeenCalledWith({ name: profile.name, avatar: 'character:bob' }))
   await screen.findByText(profile.name)
-  expect(document.querySelector('[data-avatar="character:sea-seal"]')).not.toBeNull()
+  expect(document.querySelector('[data-avatar="character:bob"]')).not.toBeNull()
 })
 it('passes a selected avatar through team creation', async () => {
   const create = vi.fn()
   render(<TeamCreationModal isOpen profiles={[profile]} onCreateTeam={create} onClose={vi.fn()} t={t} />)
   fireEvent.change(screen.getByTestId('team-name-input'), { target: { value: 'Saved team' } })
-  fireEvent.click(screen.getByRole('radio', { name: zh.avatarBotCoral }))
+  fireEvent.click(screen.getByRole('radio', { name: zh.avatarInitials }))
   fireEvent.click(screen.getByTestId('create-team-submit'))
-  await waitFor(() => expect(create).toHaveBeenCalledWith(expect.objectContaining({ avatar: 'character:bot-coral' })))
+  await waitFor(() => expect(create).toHaveBeenCalledWith(expect.objectContaining({ avatar: '' })))
 })
-it('uses the seaside default for new assistants and persists explicitly chosen initials', async () => {
+it('uses an automatic human portrait for new assistants and persists explicitly chosen initials', async () => {
   const create = vi.fn(async () => {})
   render(
     <AssistantDirectory
@@ -120,7 +120,7 @@ it('uses the seaside default for new assistants and persists explicitly chosen i
     />,
   )
   fireEvent.click(screen.getByText(zh.newAssistant))
-  expect((screen.getByRole('radio', { name: zh.avatarWhale }) as HTMLInputElement).checked).toBe(true)
+  expect((screen.getByRole('radio', { name: zh.avatarAutomatic }) as HTMLInputElement).checked).toBe(true)
   fireEvent.change(screen.getByLabelText(zh.name), { target: { value: 'Default assistant' } })
   fireEvent.click(screen.getByText(zh.save))
   await waitFor(() => expect(create).toHaveBeenCalledWith({ name: 'Default assistant' }))
@@ -149,8 +149,8 @@ it('reports failed avatar persistence and keeps the saved selection', async () =
       t={t}
     />,
   )
-  fireEvent.click(screen.getByRole('radio', { name: zh.avatarSeal }))
+  fireEvent.click(screen.getByRole('radio', { name: zh.avatarPortraitBob }))
   await screen.findByRole('alert')
   expect((screen.getByRole('radio', { name: zh.avatarSavedIcon }) as HTMLInputElement).checked).toBe(true)
-  expect((screen.getByRole('radio', { name: zh.avatarSeal }) as HTMLInputElement).checked).toBe(false)
+  expect((screen.getByRole('radio', { name: zh.avatarPortraitBob }) as HTMLInputElement).checked).toBe(false)
 })

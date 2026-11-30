@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import type {} from '@deepseek-ai/dsh-client-ui-trajectory/client'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import type {
@@ -186,12 +186,12 @@ describe('TeamAction', () => {
 
     rendered.rerender(<TeamAction {...props(injected, nextSession)} />)
     fireEvent.click(screen.getByRole('button', { name: new RegExp(zh.trigger) }))
-    expect(await screen.findByText('Next session task')).toBeTruthy()
+    expect(await within(await screen.findByRole('region', { name: zh.tasks })).findByText('Next session task')).toBeTruthy()
     firstLoad.resolve({ ok: true, value: view })
     await Promise.resolve()
 
     await waitFor(() => {
-      expect(screen.getByText('Next session task')).toBeTruthy()
+      expect(within(screen.getByRole('region', { name: zh.tasks })).getByText('Next session task')).toBeTruthy()
       expect(screen.queryByText('Implement runtime')).toBeNull()
     })
   })
@@ -200,7 +200,7 @@ describe('TeamAction', () => {
     const openTeammate = vi.fn(() => Promise.resolve())
     render(<TeamAction {...props(actions({ openTeammate }))} />)
     fireEvent.click(screen.getByRole('button', { name: new RegExp(zh.trigger) }))
-    const worker = await screen.findByRole('button', { name: /worker/u })
+    const worker = await within(await screen.findByRole('region', { name: zh.roster })).findByRole('button', { name: /worker/u })
     expect(screen.getByText(zh['role.lead'])).toBeTruthy()
     expect(screen.getByText(zh['role.teammate'])).toBeTruthy()
     expect(screen.getByText(zh.howToUse)).toBeTruthy()
@@ -561,11 +561,11 @@ describe('TeamAction', () => {
     fireEvent.change(screen.getByPlaceholderText('任务标题'), { target: { value: 'New task' } })
     fireEvent.change(screen.getByPlaceholderText('任务描述'), { target: { value: 'Details' } })
     fireEvent.click(screen.getByRole('button', { name: '保存' }))
-    expect(await screen.findByText('New task')).toBeTruthy()
+    expect(await within(screen.getByRole('region', { name: zh.tasks })).findByText('New task')).toBeTruthy()
 
     stale.resolve({ ok: true, value: view })
     await Promise.resolve()
-    expect(screen.getByText('New task')).toBeTruthy()
+    expect(within(screen.getByRole('region', { name: zh.tasks })).getByText('New task')).toBeTruthy()
   })
 
   it('keeps task and create failures newer than an in-flight refresh', async () => {
@@ -745,9 +745,9 @@ describe('TeamAction', () => {
     fireEvent.click(screen.getByRole('button', { name: new RegExp(zh.trigger) }))
     await screen.findAllByText('Implement runtime')
 
-    fireEvent.change(screen.getByRole('combobox'), { target: { value: 'worker' } })
+    fireEvent.change(screen.getByRole('combobox', { name: zh.owner }), { target: { value: 'worker' } })
     await waitFor(() => {
-      expect(screen.getByRole<HTMLSelectElement>('combobox').value).toBe('worker')
+      expect(screen.getByRole<HTMLSelectElement>('combobox', { name: zh.owner }).value).toBe('worker')
       expect(current).toMatchObject({ revision: 2, ownerName: 'worker' })
     })
 
@@ -870,10 +870,10 @@ describe('TeamAction', () => {
     expect(await screen.findByText('provider failed')).toBeTruthy()
     expect(screen.getByText(zh.ready)).toBeTruthy()
     expect(screen.getByText(zh.blocked)).toBeTruthy()
-    expect(screen.getByRole<HTMLButtonElement>('button', { name: /failed-worker/u }).disabled).toBe(true)
-    expect(screen.getByRole<HTMLButtonElement>('button', { name: /provisioning-worker/u }).disabled).toBe(true)
+    expect(within(screen.getByRole('region', { name: zh.roster })).getByRole<HTMLButtonElement>('button', { name: /failed-worker/u }).disabled).toBe(true)
+    expect(within(screen.getByRole('region', { name: zh.roster })).getByRole<HTMLButtonElement>('button', { name: /provisioning-worker/u }).disabled).toBe(true)
 
-    fireEvent.click(screen.getAllByRole('button', { name: /^worker\b/u })[0]!)
+    fireEvent.click(within(screen.getByRole('region', { name: zh.roster })).getByRole('button', { name: /^worker\b/u }))
     expect(await screen.findByText('Error: navigation failed')).toBeTruthy()
     fireEvent.click(screen.getByRole('button', { name: zh.refresh }))
     await waitFor(() => { expect(load).toHaveBeenCalledTimes(3) })
@@ -1017,7 +1017,7 @@ describe('TeamAction', () => {
     })
 
     fireEvent.click(screen.getByRole('button', { name: '取消' }))
-    fireEvent.change(screen.getByRole('combobox'), { target: { value: '' } })
+    fireEvent.change(screen.getByRole('combobox', { name: zh.owner }), { target: { value: '' } })
     await waitFor(() => {
       expect(updateTask).toHaveBeenLastCalledWith(SESSION, expect.objectContaining({
         action: 'reassign',
@@ -1123,5 +1123,43 @@ describe('TeamAction', () => {
     dependency.resolve(taskSuccess({ ...task, revision: 3, subject: 'Late dependency' }))
     await Promise.resolve()
     expect(screen.queryByText('Late dependency')).toBeNull()
+  })
+
+  it('shows separate nextRoute and lastActualRoute with turn-scoped 429 failure in TeamAction ops roster', async () => {
+    const failedView: TeamView = {
+      ...view,
+      members: [
+        view.members[0]!,
+        {
+          id: 'worker-id' as SessionId,
+          name: 'worker',
+          role: 'teammate',
+          status: 'inactive',
+          nextRoute: { provider: 'newprov', model: 'healthy', source: 'seat' },
+          lastActualRoute: { provider: 'oldprov', model: 'throttled', source: 'request-header' },
+          execution: {
+            phase: 'failed',
+            turn: 2,
+            error: { code: 'RATE_LIMIT', status: 429, message: 'Too many requests' },
+          },
+          result: {
+            outcome: 'failed',
+            code: 'RATE_LIMIT',
+            status: 429,
+            summary: '429 RATE_LIMIT: Too many requests',
+          },
+          diagnostics: ['429 RATE_LIMIT: Too many requests'],
+        },
+      ],
+    }
+    render(<TeamAction {...props(actions({ load: () => Promise.resolve({ ok: true, value: failedView }) }))} />)
+    fireEvent.click(screen.getByRole('button', { name: new RegExp(zh.trigger) }))
+    await waitFor(() => { expect(screen.getAllByText('worker').length).toBeGreaterThan(0) })
+    const toggle = screen.queryByRole('button', { name: zh.opsExpand })
+    if (toggle) fireEvent.click(toggle)
+    expect(screen.getByText(/本轮失败/)).toBeTruthy()
+    expect(screen.getByText(/下轮路线: newprov\/healthy/)).toBeTruthy()
+    expect(screen.getByText(/上次实发: oldprov\/throttled/)).toBeTruthy()
+    expect(screen.getAllByText(/429 RATE_LIMIT: Too many requests/).length).toBeGreaterThan(0)
   })
 })

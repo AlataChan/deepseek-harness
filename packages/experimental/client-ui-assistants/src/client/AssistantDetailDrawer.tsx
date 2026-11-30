@@ -181,10 +181,11 @@ function AssistantDetailDrawerContent({
         </header>
 
         <div className={css.content}>
-          <EntityAvatar name={profile.name} avatar={profile.avatar} />
+          <EntityAvatar name={profile.name} identity={profile.id} avatar={profile.avatar} />
           {onUpdateProfile && (
             <AvatarPicker
               name={profile.name}
+              identity={profile.id}
               value={profile.avatar ?? DEFAULT_AVATAR}
               disabled={avatarSaving}
               onChange={(value) => {

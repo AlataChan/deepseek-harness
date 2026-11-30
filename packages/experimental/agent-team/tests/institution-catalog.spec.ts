@@ -28,7 +28,7 @@ describe('institution catalog file', () => {
     await expect(catalog.read()).resolves.toEqual({ version: 1, leads: {}, seats: {} })
   })
 
-  it('round-trips a seat update and projects live model over the catalog route', async () => {
+  it('round-trips a seat update and separates catalog route from next/actual routes without mixing them', async () => {
     const path = join(mkdtempSync(join(tmpdir(), 'dsh-inst-file-')), 'institution-squads.json')
     roots.push(path.slice(0, path.lastIndexOf('/')))
     const catalog = new InstitutionCatalog(path)
@@ -39,10 +39,17 @@ describe('institution catalog file', () => {
       model: 'catalog-model',
     }))
     const file = await catalog.read()
-    const projected = projectInstitutionSquad(INSTITUTION_SQUADS[2]!, file, { copywriter: 'live-model' })
+    const projected = projectInstitutionSquad(INSTITUTION_SQUADS[2]!, file, {
+      nextRoutes: { copywriter: { provider: 'openrouter', model: 'live-model', source: 'subagent-descriptor' } },
+      actualRoutes: { copywriter: { provider: 'openrouter', model: 'actual-model', source: 'request-header' } },
+    })
     expect(projected.seats.find(seat => seat.name === 'copywriter')).toMatchObject({
+      mode: 'fixed',
       provider: 'deepseek',
-      model: 'live-model',
+      model: 'catalog-model',
+      catalogRoute: { provider: 'deepseek', model: 'catalog-model', source: 'catalog' },
+      nextRoute: { provider: 'openrouter', model: 'live-model', source: 'subagent-descriptor' },
+      lastActualRoute: { provider: 'openrouter', model: 'actual-model', source: 'request-header' },
     })
   })
 
@@ -66,14 +73,26 @@ describe('institution catalog file', () => {
     expect(leadPrompt).toContain('不要向用户追问每个工种的文件路径')
   })
 
-  it('clears a seat route and rejects a wrong catalog version', async () => {
-    const filled = applySeatUpdate({ version: 1, leads: {}, seats: {} }, {
+  it('clears a seat route, rejects incomplete overrides, and rejects a wrong catalog version', async () => {
+    expect(() => applySeatUpdate({ version: 1, leads: {}, seats: {} }, {
       squadId: 'comms',
       name: 'copywriter',
       model: 'x',
+    })).toThrowError(TeamError)
+    const filled = applySeatUpdate({ version: 1, leads: {}, seats: {} }, {
+      squadId: 'comms',
+      name: 'copywriter',
+      provider: 'p',
+      model: 'x',
     })
-    expect(filled.seats.comms?.copywriter).toEqual({ model: 'x' })
+    expect(filled.seats.comms?.copywriter).toEqual({ mode: 'fixed', provider: 'p', model: 'x' })
     expect(applySeatUpdate(filled, { squadId: 'comms', name: 'copywriter' }).seats.comms?.copywriter).toBeUndefined()
+    const following = applySeatUpdate(filled, {
+      squadId: 'comms',
+      name: 'copywriter',
+      mode: 'follow_coordinator',
+    })
+    expect(following.seats.comms?.copywriter).toEqual({ mode: 'follow_coordinator' })
     const path = join(mkdtempSync(join(tmpdir(), 'dsh-inst-file-')), 'institution-squads.json')
     roots.push(path.slice(0, path.lastIndexOf('/')))
     writeFileSync(path, '{"version":2}\n')
@@ -103,8 +122,13 @@ describe('institution catalog file', () => {
       squadId: 'document',
       name: 'reviewer',
       provider: 'only-provider',
+      model: 'only-model',
     }))
-    expect((await catalog.read()).seats.document?.reviewer).toEqual({ provider: 'only-provider' })
+    expect((await catalog.read()).seats.document?.reviewer).toEqual({
+      mode: 'fixed',
+      provider: 'only-provider',
+      model: 'only-model',
+    })
   })
 
   it('names a non-Error JSON parse failure', async () => {

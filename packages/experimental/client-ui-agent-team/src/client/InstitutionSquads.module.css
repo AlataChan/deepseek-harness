@@ -21,7 +21,6 @@
 }
 
 .hint,
-.needWorkspace,
 .error {
   margin: 0;
   color: var(--dsw-alias-label-secondary);
@@ -120,13 +119,6 @@
   gap: 6px;
   color: var(--dsw-alias-label-secondary);
   font: var(--dsw-font-xxxs-11);
-}
-
-.badge {
-  padding: 0 6px;
-  border-radius: 999px;
-  corner-shape: round;
-  background: var(--dsw-alias-bg-layer-2);
 }
 
 .toggle,

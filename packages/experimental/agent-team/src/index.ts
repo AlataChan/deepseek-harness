@@ -5,6 +5,7 @@ import { extname, isAbsolute, relative, resolve as resolvePath } from 'node:path
 import { Context } from '@deepseek-ai/cordis'
 import z from '@deepseek-ai/schemastery'
 import type { Agent } from '@deepseek-ai/dsh-agent'
+import { ReasoningEffortId } from '@deepseek-ai/dsh-llm'
 import type {} from '@deepseek-ai/dsh-fs'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import type { ProjectionHandle } from '@deepseek-ai/dsh-session-projection'
@@ -16,6 +17,12 @@ import { errorMessage, TeamError } from './error.ts'
 import { TeamJournal } from './journal.ts'
 import { TeamRuntimeLifecycle } from './lifecycle.ts'
 import { TeamMailbox } from './mailbox.ts'
+import {
+  formatProviderFailureSummary,
+  memberExecutionProjectionDefinition,
+  sanitizeProviderFailure,
+  type MemberExecutionState,
+} from './member-execution.ts'
 import { readPersistedSession } from './persisted.ts'
 import { teamProjectionDefinition, type TeamProjectionState } from './projection.ts'
 import { TeamRoster } from './roster.ts'
@@ -31,13 +38,18 @@ import type {
   EnsureInstitutionSquadResult,
   InstitutionSquadId,
   InstitutionSquadView,
+  OpenInstitutionSquadRequest,
+  OpenInstitutionSquadResult,
   ReadHtmlPreviewRequest,
   ReadHtmlPreviewResult,
   SendTeamMessageRequest,
   SendTeamMessageResult,
   SpawnTeammateRequest,
   SpawnTeammateResult,
+  StartInstitutionTaskRequest,
   TeamMemberView,
+  TeamProfileAppearance,
+  TeamRouteInfo,
   TeamTaskMutationResult,
   TeamTaskView,
   TeamView,
@@ -47,6 +59,7 @@ import type {
 } from './types.ts'
 import {
   applySeatUpdate,
+  canonicalWorkspacePath,
   InstitutionCatalog,
   INSTITUTION_SQUADS,
   projectInstitutionSquad,
@@ -54,15 +67,20 @@ import {
   requireInstitutionSquad,
   resolveInstitutionCatalogPath,
   standingSeatPrompt,
+  type InstitutionGovernanceProvider,
   type InstitutionSquadDefinition,
   type InstitutionCatalogFile,
+  type ProjectInstitutionSquadContext,
 } from './institution.ts'
 
 export type * from './types.ts'
 export type { TeamMembership } from './roster.ts'
 export { TeamId, TeamMessageId, TeamTaskId } from './types.ts'
 export { TeamError } from './error.ts'
+export { memberExecutionProjectionDefinition, type MemberExecutionState } from './member-execution.ts'
+export { teamProjectionDefinition, type TeamProjectionState } from './projection.ts'
 export {
+  canonicalWorkspacePath,
   INSTITUTION_SQUAD_IDS,
   INSTITUTION_SQUADS,
   resolveInstitutionCatalogPath,
@@ -71,12 +89,27 @@ export {
   requireInstitutionSquad,
   requireInstitutionSeat,
 } from './institution.ts'
-export type { InstitutionCatalogFile } from './institution.ts'
+export type {
+  InstitutionCatalogFile,
+  InstitutionGovernanceProvider,
+  InstitutionSquadDefinition,
+  ProjectInstitutionSquadContext,
+} from './institution.ts'
+export { formatProviderFailureSummary, sanitizeProviderFailure }
 export { readPersistedSession } from './persisted.ts'
 
 declare module '@deepseek-ai/cordis' {
   interface Context {
     agentTeams: TeamService
+  }
+
+  interface Events {
+    /**
+     * Resolve the optional profile appearance for a Team member shown in the client.
+     * @mode bail
+     * @param id - member Session identity.
+     */
+    'agent-teams/profile-appearance'(id: SessionId): TeamProfileAppearance | undefined
   }
 }
 
@@ -115,6 +148,7 @@ export class TeamService extends TypertRemoteService {
   private readonly institutionCatalog: InstitutionCatalog
   private readonly institutionFreshProvider: string
   private standingLeadBySession = new Map<string, InstitutionSquadId>()
+  private readonly taskSquadBySession = new Map<string, InstitutionSquadId>()
 
   private readonly activity: TeamActivity
   private readonly lifecycle: TeamRuntimeLifecycle
@@ -124,6 +158,8 @@ export class TeamService extends TypertRemoteService {
   private readonly mailbox: TeamMailbox
   private readonly tasks: TeamTaskBoard
   private teamProjection: ProjectionHandle<TeamProjectionState> | undefined
+  private memberExecutionProjection: ProjectionHandle<MemberExecutionState> | undefined
+  private governanceProvider: InstitutionGovernanceProvider | undefined
 
   constructor(ctx: Context, config: Config = {}) {
     super(ctx, 'agentTeams')
@@ -147,7 +183,11 @@ export class TeamService extends TypertRemoteService {
     this.journal = new TeamJournal(ctx, (root) => {
       this.activity.notify(TeamId(root.id))
     }, root => this.teamProjection?.stateOf(root.session))
-    this.roster = new TeamRoster(ctx, this.journal, this.lifecycle, this.config.maxMembers)
+    this.roster = new TeamRoster(ctx, this.journal, this.lifecycle, this.config.maxMembers, {
+      readExecution: session => this.memberExecutionProjection?.stateOf(session),
+      onColdWarmed: (teamId) => { this.activity.notify(teamId) },
+      resolveMember: (sessionId, role, root) => this.governanceProvider?.resolveMemberRoute?.(sessionId, role, root),
+    })
     this.attribution = new TeamAttribution(this.roster)
     this.mailbox = new TeamMailbox(
       ctx,
@@ -161,6 +201,16 @@ export class TeamService extends TypertRemoteService {
 
     ctx.on('session/event', (session, event) => {
       this.mailbox.observeSessionEvent(session, event)
+      if (event.type === 'team/message/delivered') {
+        this.roster.invalidateCold(event.data.targetId)
+      } else if (
+        event.type === 'turn/start'
+        || event.type === 'turn/end'
+        || event.type === 'user/message'
+        || event.type === 'request/header'
+      ) {
+        this.roster.invalidateCold(session.id)
+      }
     })
     ctx.on('fs/observed', (target, observation, actor, operation) => {
       this.attribution.observe(target, observation, actor, operation)
@@ -178,11 +228,16 @@ export class TeamService extends TypertRemoteService {
     })
     ctx.effect(async () => {
       const handle = await ctx.root.sessionProjections.register(teamProjectionDefinition)
+      const memberExecutionHandle = await ctx.root.sessionProjections.register(memberExecutionProjectionDefinition)
       this.teamProjection = handle
+      this.memberExecutionProjection = memberExecutionHandle
       return async () => {
         try {
           await this.disposeRuntime()
         } finally {
+          this.memberExecutionProjection = undefined
+          this.teamProjection = undefined
+          await memberExecutionHandle.dispose()
           await handle.dispose()
         }
       }
@@ -199,21 +254,46 @@ export class TeamService extends TypertRemoteService {
   }
 
   /**
-   * Return the baked-in squad when this Agent is that squad's standing Lead.
+   * Return the baked-in squad for a task or historical Lead Agent.
    * @param agent - exact live Agent.
-   * @returns the squad, or `undefined` when this Session is not a standing Lead.
+   * @returns the squad, or `undefined` for an ordinary Agent.
    */
   standingSquadFor(agent: Agent): InstitutionSquadDefinition | undefined {
-    const id = this.standingLeadBySession.get(agent.session.id)
+    const id = this.taskSquadBySession.get(agent.session.id) ?? this.standingLeadBySession.get(agent.session.id)
     return id === undefined ? undefined : requireInstitutionSquad(id)
   }
 
   private rememberStandingLeads(file: Awaited<ReturnType<InstitutionCatalog['read']>>): void {
+    for (const [sessionId, squadId] of Object.entries(file.taskSquads ?? {})) {
+      this.taskSquadBySession.set(sessionId, squadId)
+    }
     this.standingLeadBySession.clear()
     for (const squad of INSTITUTION_SQUADS) {
       const lead = file.leads[squad.id]
       if (lead !== undefined) this.standingLeadBySession.set(lead, squad.id)
     }
+  }
+
+  /**
+   * Register the host governance provider used to project adopted teams and authorize workspace-scoped operations.
+   * @param provider - governance provider implemented by assistant-registry.
+   * @returns disposer unregistering the provider when it is still active.
+   */
+  registerInstitutionGovernance(provider: InstitutionGovernanceProvider): () => void {
+    this.governanceProvider = provider
+    return () => {
+      if (this.governanceProvider === provider) {
+        this.governanceProvider = undefined
+      }
+    }
+  }
+
+  /**
+   * Warm execution and descriptor projections once for unloaded teammates of this caller's Team.
+   * @param agent - exact live Team member.
+   */
+  async warmColdProjections(agent: Agent): Promise<void> {
+    await this.roster.warmColdProjections(this.roster.membership(agent).root)
   }
 
   /**
@@ -343,9 +423,20 @@ export class TeamService extends TypertRemoteService {
    */
   @Remote('view')
   remoteView(agent: Agent): TeamView {
-    const members = this.listMembers(agent)
-    const tasks = this.listTasks(agent)
     const root = this.roster.membership(agent).root
+    const squad = this.standingSquadFor(root)
+    const members = this.listMembers(agent).map((member) => {
+      const appearance = this.ctx.bail('agent-teams/profile-appearance', member.id)
+      const seat = squad === undefined
+        ? undefined
+        : member.role === 'lead' ? 'lead' : squad.seats.find(candidate => candidate.name === member.name)?.name
+      return {
+        ...member,
+        ...(appearance === undefined ? {} : { appearance }),
+        ...(seat === undefined ? {} : { institutionSeat: seat }),
+      }
+    })
+    const tasks = this.listTasks(agent)
     const state = this.journal.state(root)
     return {
       members,
@@ -387,22 +478,48 @@ export class TeamService extends TypertRemoteService {
   }
 
   /**
-   * Persist one seat's provider/model in the institution catalog.
-   * Already-spawned teammates keep the route recorded on their member snapshot.
-   * @param request - squad, seat name, and optional route.
+   * List institution squads annotated with workspace authorization for the active project.
+   * @param request - optional active workspace identity.
+   * @returns detached squad rows with workspace/adoption governance fields.
+   */
+  @Remote('listInstitutionSquadsForWorkspace')
+  async remoteListInstitutionSquadsForWorkspace(
+    request: { readonly workspaceId?: string },
+  ): Promise<InstitutionSquadView[]> {
+    return await this.listInstitutionSquads(request.workspaceId)
+  }
+
+  /**
+   * Authorize and resolve the Lead Session for opening or dispatching a bound institution squad.
+   * Rejects cross-workspace, unverified-workspace, and repair-needed squads.
+   * @param request - target squad slug and optional caller workspace identity.
+   * @returns authorized Lead Session identity and canonical workspace path.
+   */
+  @Remote('openInstitutionSquad')
+  async remoteOpenInstitutionSquad(request: OpenInstitutionSquadRequest): Promise<OpenInstitutionSquadResult> {
+    return await this.openInstitutionSquad(request)
+  }
+
+  /**
+   * Persist one seat's complete route or `follow_coordinator` mode in the institution catalog
+   * and propagate to any active adopted team.
+   * @param request - squad, seat name, mode/route, and optional caller workspace identity.
    * @returns the refreshed squad list.
    */
   @Remote('updateInstitutionSeat')
   async remoteUpdateInstitutionSeat(request: UpdateInstitutionSeatRequest): Promise<InstitutionSquadView[]> {
     requireInstitutionSeat(requireInstitutionSquad(request.squadId), request.name)
+    applySeatUpdate(await this.institutionCatalog.read(), request)
+    if (this.governanceProvider?.authorizeSeatUpdate !== undefined) {
+      await this.governanceProvider.authorizeSeatUpdate(request)
+    }
     await this.institutionCatalog.update(file => applySeatUpdate(file, request))
-    return await this.listInstitutionSquads()
+    return await this.listInstitutionSquads(request.workspaceId)
   }
 
   /**
-   * Bind the caller's Lead Session as the squad Lead and spawn any missing seats.
-   * A new topic is a later human prompt on this same Session, not another spawn.
-   * @param agent - exact live Lead Agent whose Session becomes the standing Lead.
+   * Bind or continue the historical Lead and spawn any missing seats.
+   * @param agent - exact live Lead Agent for the historical binding.
    * @param request - squad slug and optional seat-route overrides applied before spawn.
    * @returns the bound Session and the current roster.
    */
@@ -474,22 +591,107 @@ export class TeamService extends TypertRemoteService {
 
   /**
    * List institution squads after dropping Lead bindings whose Sessions are gone.
+   * Reads persisted/cold projections without mutating sessions or calling models.
+   * @param workspaceId - optional active workspace identifier for host authorization flags.
    * @returns detached squad rows in product order.
    */
-  async listInstitutionSquads(): Promise<InstitutionSquadView[]> {
+  async listInstitutionSquads(workspaceId?: string): Promise<InstitutionSquadView[]> {
     const file = await this.dropMissingLeads()
     this.rememberStandingLeads(file)
-    return INSTITUTION_SQUADS.map((squad) => {
+    return await Promise.all(INSTITUTION_SQUADS.map(async (squad) => {
       const leadId = file.leads[squad.id]
-      const live = leadId === undefined ? undefined : this.ctx.agents.get(SessionId(leadId))
-      const liveModels: Record<string, string | undefined> = {}
-      if (live !== undefined) {
-        for (const member of this.listMembers(live)) {
-          if (member.role === 'teammate') liveModels[member.name] = member.model
+      const nextRoutes: Record<string, TeamRouteInfo | undefined> = {}
+      const actualRoutes: Record<string, TeamRouteInfo | undefined> = {}
+      let boundWorkspacePath: string | undefined
+      if (leadId !== undefined) {
+        const live = this.ctx.agents.get(SessionId(leadId))
+        if (live !== undefined) {
+          await this.roster.warmColdProjections(live)
+          boundWorkspacePath = live.session.header.cwd
+          for (const member of this.listMembers(live)) {
+            if (member.role !== 'teammate') continue
+            if (member.nextRoute !== undefined) nextRoutes[member.name] = member.nextRoute
+            if (member.lastActualRoute !== undefined) actualRoutes[member.name] = member.lastActualRoute
+          }
+        } else {
+          const persistedLead = await this.ctx.sessionPersistence.stat(SessionId(leadId)) !== undefined
+            ? await readPersistedSession(this.ctx.sessionPersistence, SessionId(leadId), this.lifecycle.signal)
+            : undefined
+          if (persistedLead !== undefined) {
+            boundWorkspacePath = persistedLead.header.cwd
+            let teamState = teamProjectionDefinition.init(persistedLead.header)
+            for (const event of persistedLead.events) {
+              teamState = teamProjectionDefinition.apply(teamState, event)
+            }
+            for (const member of teamState.members) {
+              const coldRoutes = await this.roster.readColdRouteSnapshot(member.id)
+              if (coldRoutes.nextRoute !== undefined) nextRoutes[member.name] = coldRoutes.nextRoute
+              if (coldRoutes.lastActualRoute !== undefined) actualRoutes[member.name] = coldRoutes.lastActualRoute
+            }
+          }
         }
       }
-      return projectInstitutionSquad(squad, file, liveModels)
-    })
+      const gov = await this.governanceProvider?.projectSquad?.(squad.id, workspaceId)
+      const mergedContext: ProjectInstitutionSquadContext = {
+        nextRoutes: { ...nextRoutes, ...gov?.nextRoutes },
+        actualRoutes: { ...actualRoutes, ...gov?.actualRoutes },
+        ...(gov?.catalogRoutes === undefined ? {} : { catalogRoutes: gov.catalogRoutes }),
+        ...(gov?.seatModes === undefined ? {} : { seatModes: gov.seatModes }),
+        ...(gov?.adoptedTeamId === undefined ? {} : { adoptedTeamId: gov.adoptedTeamId }),
+        ...(gov?.adoptionStatus === undefined ? {} : { adoptionStatus: gov.adoptionStatus }),
+        ...(gov?.boundWorkspacePath !== undefined
+          ? { boundWorkspacePath: gov.boundWorkspacePath }
+          : boundWorkspacePath !== undefined
+            ? { boundWorkspacePath }
+            : {}),
+        ...(gov?.boundWorkspaceTitle === undefined ? {} : { boundWorkspaceTitle: gov.boundWorkspaceTitle }),
+        ...(gov?.workspaceAllowed === undefined ? {} : { workspaceAllowed: gov.workspaceAllowed }),
+        ...(gov?.repairReasons === undefined ? {} : { repairReasons: gov.repairReasons }),
+      }
+      return projectInstitutionSquad(squad, file, mergedContext)
+    }))
+  }
+
+  /**
+   * Authorize and return the bound Lead Session for opening or dispatching an institution squad.
+   * @param request - target squad slug and optional caller workspace identifier.
+   * @returns authorized Lead Session identity and workspace path.
+   */
+  async openInstitutionSquad(request: OpenInstitutionSquadRequest): Promise<OpenInstitutionSquadResult> {
+    const squad = requireInstitutionSquad(request.squadId)
+    await this.dropMissingLeads()
+    if (request.workspaceId === undefined || request.workspaceId.trim() === '') {
+      throw new TeamError('workspaceId is required to open an institution squad', 'TEAM_WORKSPACE_UNVERIFIED')
+    }
+    if (this.governanceProvider?.authorizeOpen !== undefined) {
+      return await this.governanceProvider.authorizeOpen(squad.id, request.workspaceId)
+    }
+    throw new TeamError('workspace ownership cannot be verified without governance service', 'TEAM_WORKSPACE_UNVERIFIED')
+  }
+
+  /**
+   * Create a task with a new Lead and roster in the selected workspace or a private temporary directory.
+   * @param request - squad and optional registered workspace.
+   * @returns the new team session and provisioned roster.
+   */
+  @Remote('startInstitutionTask')
+  async startInstitutionTask(request: StartInstitutionTaskRequest): Promise<EnsureInstitutionSquadResult> {
+    const squad = requireInstitutionSquad(request.squadId)
+    const governance = this.governanceProvider
+    if (governance?.createTaskSession === undefined) {
+      throw new TeamError('institution task session creation is unavailable', 'TEAM_WORKSPACE_UNVERIFIED')
+    }
+    const current = await this.institutionCatalog.read()
+    const savedSeats = await governance.taskSeatBindings?.(squad.id)
+    const bindings = { ...current.seats[squad.id], ...savedSeats }
+    const lead = await governance.createTaskSession(request.workspaceId)
+    await this.institutionCatalog.update(file => ({
+      ...file,
+      taskSquads: { ...file.taskSquads, [lead.session.id]: squad.id },
+    }))
+    this.taskSquadBySession.set(lead.session.id, squad.id)
+    await this.provisionInstitutionSeats(lead, squad, bindings)
+    return { sessionId: lead.session.id, squadId: squad.id, members: this.listMembers(lead) }
   }
 
   /**
@@ -515,8 +717,10 @@ export class TeamService extends TypertRemoteService {
 
   /**
    * Bind the caller as the standing Lead and spawn seats that are not yet on the roster.
+   * Refuses rebinding when another live/persisted Lead already owns the squad or the caller owns a different squad,
+   * and enforces workspace consistency.
    * @param caller - exact live Lead Agent.
-   * @param request - squad slug and optional seat-route overrides.
+   * @param request - squad slug and optional workspace/seat-route constraints.
    * @returns the bound Session and roster.
    */
   async ensureInstitutionSquad(caller: Agent, request: EnsureInstitutionSquadRequest): Promise<EnsureInstitutionSquadResult> {
@@ -525,27 +729,77 @@ export class TeamService extends TypertRemoteService {
     if (membership.role !== 'lead') {
       throw new TeamError('only the Team Lead can provision institution seats', 'TEAM_LEAD_REQUIRED')
     }
-    if (request.seats !== undefined) {
-      for (const seat of request.seats) {
-        requireInstitutionSeat(squad, seat.name)
-        await this.institutionCatalog.update(file =>
-          applySeatUpdate(file, {
-            squadId: squad.id,
-            name: seat.name,
-            ...(seat.provider === undefined ? {} : { provider: seat.provider }),
-            ...(seat.model === undefined ? {} : { model: seat.model }),
-          }),
+    if (request.workspacePath !== undefined) {
+      const callerCwd = caller.session.header.cwd
+      if (callerCwd === undefined) {
+        throw new TeamError('standing Lead session has no workspace directory to verify', 'TEAM_WORKSPACE_MISMATCH')
+      }
+      const [expectedPath, actualPath] = await Promise.all([
+        canonicalWorkspacePath(request.workspacePath),
+        canonicalWorkspacePath(callerCwd),
+      ])
+      if (expectedPath !== actualPath) {
+        throw new TeamError(
+          `squad "${squad.id}" belongs to workspace "${actualPath}" and cannot be ensured from "${expectedPath}"`,
+          'TEAM_WORKSPACE_MISMATCH',
         )
       }
     }
-    await this.institutionCatalog.update(file => ({
-      version: 1,
-      leads: { ...file.leads, [squad.id]: caller.session.id },
-      seats: { ...file.seats },
-    }))
-    const catalog = await this.institutionCatalog.read()
+    if (this.governanceProvider?.authorizeEnsure !== undefined) {
+      await this.governanceProvider.authorizeEnsure(caller, squad.id, request.workspaceId, request.workspacePath)
+    }
+    const catalog = await this.institutionCatalog.transact(async (current) => {
+      if (current.taskSquads?.[caller.session.id] !== undefined) {
+        throw new TeamError('a task session cannot replace the historical Lead', 'TEAM_INSTITUTION_REBIND_FORBIDDEN')
+      }
+      const existingLead = current.leads[squad.id]
+      if (existingLead !== undefined && existingLead !== caller.session.id) {
+        const snapshot = await this.ctx.sessionPersistence.stat(SessionId(existingLead))
+        if (snapshot !== undefined) {
+          throw new TeamError(
+            `institution squad "${squad.id}" is already bound to session "${existingLead}" and cannot be rebound to "${caller.session.id}"`,
+            'TEAM_INSTITUTION_REBIND_FORBIDDEN',
+          )
+        }
+      }
+      for (const other of INSTITUTION_SQUADS) {
+        if (other.id === squad.id) continue
+        if (current.leads[other.id] === caller.session.id) {
+          throw new TeamError(
+            `session "${caller.session.id}" is already bound as Lead for institution squad "${other.id}"`,
+            'TEAM_INSTITUTION_REBIND_FORBIDDEN',
+          )
+        }
+      }
+      let updated = current
+      if (request.seats !== undefined) {
+        for (const seat of request.seats) {
+          requireInstitutionSeat(squad, seat.name)
+          updated = applySeatUpdate(updated, {
+            squadId: squad.id,
+            name: seat.name,
+            ...(seat.mode === undefined ? {} : { mode: seat.mode }),
+            ...(seat.provider === undefined ? {} : { provider: seat.provider }),
+            ...(seat.model === undefined ? {} : { model: seat.model }),
+          })
+        }
+      }
+      const next: InstitutionCatalogFile = {
+        ...updated,
+        leads: { ...updated.leads, [squad.id]: caller.session.id },
+      }
+      return { next, result: next }
+    })
     this.rememberStandingLeads(catalog)
-    const bindings = catalog.seats[squad.id] ?? {}
+    await this.provisionInstitutionSeats(caller, squad, catalog.seats[squad.id] ?? {})
+    return { sessionId: caller.session.id, squadId: squad.id, members: this.listMembers(caller) }
+  }
+
+  private async provisionInstitutionSeats(
+    caller: Agent,
+    squad: InstitutionSquadDefinition,
+    bindings: NonNullable<InstitutionCatalogFile['seats'][InstitutionSquadId]>,
+  ): Promise<void> {
     const existing = new Set(
       this.listMembers(caller)
         .filter(member => member.role === 'teammate')
@@ -557,25 +811,28 @@ export class TeamService extends TypertRemoteService {
       const agentOptions =
         binding === undefined
           ? undefined
-          : {
-            ...(binding.provider === undefined ? {} : { provider: binding.provider }),
-            ...(binding.model === undefined ? {} : { model: binding.model }),
-          }
-      const hasOptions = agentOptions !== undefined && (agentOptions.provider !== undefined || agentOptions.model !== undefined)
+          : binding.mode === 'follow_coordinator'
+            ? caller.options.provider !== undefined && caller.options.model !== undefined
+              ? { provider: caller.options.provider, model: caller.options.model }
+              : undefined
+            : binding.provider !== undefined && binding.model !== undefined
+              ? {
+                provider: binding.provider,
+                model: binding.model,
+                ...(binding.reasoningEffort === undefined
+                  ? {}
+                  : { reasoningEffort: ReasoningEffortId(binding.reasoningEffort) }),
+              }
+              : undefined
       await this.spawnTeammate(caller, {
         name: seat.name,
         description: `${seat.title}：${seat.duty}`,
         prompt: [{ type: 'text', text: standingSeatPrompt(squad, seat) }],
         context: 'fresh',
         provider: this.institutionFreshProvider,
-        ...(hasOptions ? { agentOptions } : {}),
+        ...(agentOptions === undefined ? {} : { agentOptions }),
         signal: this.lifecycle.signal,
       })
-    }
-    return {
-      sessionId: caller.session.id,
-      squadId: squad.id,
-      members: this.listMembers(caller),
     }
   }
 
@@ -686,9 +943,8 @@ export class TeamService extends TypertRemoteService {
     }
     if (!changed) return file
     return await this.institutionCatalog.update(current => ({
-      version: 1,
+      ...current,
       leads: nextLeads,
-      seats: { ...current.seats },
     }))
   }
 
@@ -706,6 +962,9 @@ export class TeamService extends TypertRemoteService {
   /** Reconcile roster provisioning before retrying that member's pending mailbox. */
   private async recoverFor(agent: Agent): Promise<void> {
     await this.roster.recoverFor(agent, this.lifecycle.signal)
+    if (this.roster.tryMembership(agent)?.role === 'lead') {
+      await this.roster.warmColdProjections(agent)
+    }
     await this.mailbox.recoverFor(agent, this.lifecycle.signal)
   }
 

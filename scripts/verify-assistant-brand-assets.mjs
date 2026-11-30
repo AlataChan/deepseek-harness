@@ -36,33 +36,42 @@ try {
 }
 
 const resources = windows ? path.join(app, 'resources') : path.join(app, 'Contents/Resources/resources')
-const source = [
-  ['client-ui-assistants', 'character-images.ts', 5],
-  ['desktop-ask-data', 'brand-marks.ts', 3],
-]
-for (const [name, file, count] of source) {
-  const text = readFileSync(path.join(root, 'packages/experimental', name, 'src/client', file), 'utf8')
-  const images = text.match(/data:image\/webp;base64,[A-Za-z0-9+/=]+/g) ?? []
-  if (new Set(images).size !== count) throw new Error(`Expected ${count} unique approved images in ${file}`)
+const clientBundle = (name) => {
   const packageName = `@deepseek-ai/dsh-experimental-${name}`
   const directories = [path.join(resources, 'profile-plugins', packageName)]
   const runtimeCopy = path.join(resources, 'harness/node_modules', packageName)
-  // Client plugins ship in the seed; also inspect a runtime copy when a Host dependency includes one.
   if (existsSync(runtimeCopy)) directories.push(runtimeCopy)
-  for (const dir of directories) {
-    const client = readFileSync(path.join(dir, 'lib/client.js'), 'utf8')
-    const markers = name === 'desktop-ask-data'
-      ? ['desktop-brand-mark', 'desktop-brand-notice', 'brandMark', 'settings.general.item']
-      : ['assistants.selector', 'selector-current-name', 'selector-avatar-shelf', 'assistants.workspace-choice',
-        'Assistant binding does not match the selected Session']
+  return directories.map(dir => readFileSync(path.join(dir, 'lib/client.js'), 'utf8'))
+}
+const markerSets = {
+  'desktop-ask-data': ['desktop-brand-mark', 'desktop-brand-notice', 'brandMark', 'settings.general.item'],
+  'client-ui-assistants': ['assistants.selector', 'selector-current-name', 'selector-avatar-shelf', 'assistants.workspace-choice',
+    'Assistant binding does not match the selected Session', 'avatarPeople', 'roomCharacterPortrait', 'data-team-badge'],
+  'client-ui-agent-team': ['data-room-character', 'data-room-activity', 'roomCharacterPortrait'],
+}
+for (const [name, markers] of Object.entries(markerSets)) {
+  for (const client of clientBundle(name)) {
     for (const marker of markers) {
-      if (!client.includes(marker)) throw new Error(`Missing mounted brand or assistant control: ${marker}`)
-    }
-    for (const image of images) {
-      const bytes = Buffer.from(image.split(',')[1], 'base64')
-      if (bytes.toString('ascii', 0, 4) !== 'RIFF' || bytes.toString('ascii', 8, 12) !== 'WEBP') throw new Error(`Invalid WebP in ${file}`)
-      if (!client.includes(image)) throw new Error(`Missing approved image in ${dir}/lib/client.js; rebuild and reseed the Client bundle`)
+      if (!client.includes(marker)) throw new Error(`Missing packaged ${name} control: ${marker}`)
     }
   }
 }
-console.log('Approved application icon and all eight embedded images match the packaged Client plugins')
+
+const packageDir = name => path.join(root, 'packages/experimental', name, 'src/client')
+const portraits = ['curl', 'bob', 'suit', 'glasses', 'hat', 'host'].map(id => {
+  const file = path.join(packageDir('client-ui-agent-team'), 'assets', `team-room-portrait-${id}.webp`)
+  return `data:image/webp;base64,${readFileSync(file).toString('base64')}`
+})
+const brand = readFileSync(path.join(packageDir('desktop-ask-data'), 'brand-marks.ts'), 'utf8')
+  .match(/data:image\/webp;base64,[A-Za-z0-9+/=]+/g) ?? []
+for (const [name, images, count] of [['client-ui-agent-team', portraits, 6], ['desktop-ask-data', brand, 3]]) {
+  if (new Set(images).size !== count) throw new Error(`Expected ${count} unique images in ${name}`)
+  for (const image of images) {
+    const bytes = Buffer.from(image.split(',')[1], 'base64')
+    if (bytes.toString('ascii', 0, 4) !== 'RIFF' || bytes.toString('ascii', 8, 12) !== 'WEBP') throw new Error(`Invalid WebP in ${name}`)
+    for (const client of clientBundle(name)) {
+      if (!client.includes(image)) throw new Error(`Missing approved image in ${name}; rebuild and reseed the Client bundle`)
+    }
+  }
+}
+console.log('Approved application icon and all nine embedded images match the packaged Client plugins')

@@ -2,7 +2,9 @@
 import { useEffect, useState, type ReactNode } from 'react'
 import { Modal } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
-import type { TeamActionInjected, TeamRoomView, TeamRoomMember } from '@deepseek-ai/dsh-experimental-client-ui-agent-team/client'
+import {
+  TeamAvatar, useTeamRoomSeats, type TeamActionInjected, type TeamRoomView, type TeamRoomMember,
+} from '@deepseek-ai/dsh-experimental-client-ui-agent-team/client'
 import type { AssistantProfile, AssistantProfileId, TeamDefinition, TeamDefinitionId, TeamSeat, TeamSeatId } from '@deepseek-ai/dsh-experimental-assistant-registry/types'
 import type { AssistantLocaleKey } from './locales.ts'
 import { EntityAvatar } from './EntityAvatar.tsx'
@@ -22,8 +24,8 @@ export interface StandingTeamDockProps {
   readonly team: TeamDefinition
   readonly seats: readonly TeamSeat[]
   readonly profiles: readonly AssistantProfile[]
-  /** Shared room renderer supplied by the collaboration plugin; receives only observed live state. */
-  readonly renderRoom?: ((view: StandingTeamRoomView) => ReactNode) | undefined
+  /** Shared room renderer supplied by the collaboration plugin; receives the projected roster and its shared seat order. */
+  readonly renderRoom?: ((view: StandingTeamRoomView, seatIds: readonly string[]) => ReactNode) | undefined
   readonly onClose: () => void
   readonly onViewActivityLog?: ((seat: TeamSeat) => void) | undefined
   readonly loadLiveView?: ((sessionId: SessionId) => Promise<StandingTeamLiveView | undefined>) | undefined
@@ -86,9 +88,17 @@ export function StandingTeamDock({
   const { view, failed, loading } = useStandingActivity(open, team, loadLiveView)
 
   const members = seats.filter(seat => seat.retiredAt === undefined)
+  const coordinatorSeat = members.find(seat => seat.role === 'coordinator')
   const coordinatorProfile = profiles.find(profile => profile.id === team.coordinatorProfileId)
-  const showCoordinatorProfile = !members.some(seat => seat.role === 'coordinator') && coordinatorProfile !== undefined
+  const showCoordinatorProfile = coordinatorSeat === undefined && coordinatorProfile !== undefined
   const membersBySession = new Map(view?.members.map(member => [member.id, member]))
+  const room = open && renderRoom !== undefined ? standingRoom(team, seats, profiles, view) : null
+  const seatIds = useTeamRoomSeats(room)
+  const avatar = (id: RoomIdentity, name: string, profileAvatar?: string): ReactNode => {
+    const member = room?.members.find(member => member.id === id)
+    return member === undefined ? <EntityAvatar name={name} identity={id} avatar={profileAvatar} small />
+      : <TeamAvatar member={member} slot={seatIds.indexOf(member.id)} className={css.roomAvatar ?? ''} />
+  }
 
   return (
     <Modal
@@ -101,21 +111,24 @@ export function StandingTeamDock({
       contentClassName={css.content ?? ''}
     >
       <section className={css.body} data-testid="standing-team-dock">
-        <p className={css.hint}>{t('dockReadOnlyHint')}</p>
+        <div className={css.teamIdentity}>
+          <EntityAvatar name={team.name} identity={team.id} avatar={team.avatar} team small />
+          <p className={css.hint}>{t('dockReadOnlyHint')}</p>
+        </div>
         {failed && (
           <p role="alert" className={css.hint}>
             {t('dockLoadFailed')}
           </p>
         )}
         {members.length === 0 && !showCoordinatorProfile && <p className={css.hint}>{t('dockNoMembers')}</p>}
-        {renderRoom && renderRoom(standingRoom(team, seats, profiles, view))}
+        {room !== null && renderRoom?.(room, seatIds)}
         <details open={!renderRoom}>
           <summary>{t('seats')}</summary>
           <ul className={css.roster}>
-            {showCoordinatorProfile && coordinatorProfile && (
+            {showCoordinatorProfile && (
               <li className={css.member} data-testid="standing-coordinator-profile">
                 <div className={css.memberHeading}>
-                  <EntityAvatar name={coordinatorProfile.name} avatar={coordinatorProfile.avatar} small />
+                  {avatar(coordinatorProfile.id, coordinatorProfile.name, coordinatorProfile.avatar)}
                   <strong>{coordinatorProfile.name}</strong>
                   <span className={css.badge}>{t('coordinator')}</span>
                 </div>
@@ -134,19 +147,48 @@ export function StandingTeamDock({
               const profile = profiles.find(candidate => candidate.id === seat.profileId)
               const sessionId = seat.activeInstanceId ?? (seat.role === 'coordinator' ? team.leadSessionId : undefined)
               const live = sessionId ? membersBySession.get(sessionId) : undefined
-              const route = seat.modelOverride ?? profile?.defaultModel
+              const coordRoute = coordinatorSeat?.modelOverride ?? coordinatorProfile?.defaultModel
+              const route = seat.routeMode === 'follow_coordinator'
+                ? coordRoute
+                : (seat.modelOverride ?? profile?.defaultModel)
+              const nextText = live?.nextRoute
+                ? `${live.nextRoute.provider} / ${live.nextRoute.model}`
+                : seat.routeMode === 'follow_coordinator'
+                  ? (route ? `${route.provider} / ${route.model} (${t('followCoordinatorModel')})` : t('followCoordinatorModel'))
+                  : route
+                    ? `${route.provider} / ${route.model}`
+                    : t('inheritProfileModel')
+              const actualText = live?.lastActualRoute
+                ? `${live.lastActualRoute.provider} / ${live.lastActualRoute.model}`
+                : t('routeUnknown')
               return (
                 <li key={seat.id} className={css.member} data-testid={`standing-member-${seat.id}`}>
                   <div className={css.memberHeading}>
-                    <EntityAvatar name={profile?.name ?? seat.title ?? seat.name} avatar={profile?.avatar} small />
+                    {avatar(seat.role === 'coordinator' ? coordinatorProfile?.id ?? seat.id : seat.id,
+                      profile?.name ?? seat.title ?? seat.name, profile?.avatar)}
                     <strong>{profile?.name ?? seat.title ?? seat.name}</strong>
                     <span className={css.badge}>{seat.role === 'coordinator' ? t('coordinator') : seat.name}</span>
                   </div>
                   <p className={css.duty}>{seat.duty}</p>
                   <div className={css.memberMeta}>
-                    <span>{live?.status === 'running' ? t('statusActive') : sessionId ? t('dockReady') : t('dockUnprovisioned')}</span>
-                    <span>{route ? `${route.provider} / ${route.model}` : t('inheritProfileModel')}</span>
+                    <span>
+                      {live?.execution?.phase === 'failed'
+                        ? t('executionFailed')
+                        : live?.status === 'running'
+                          ? t('statusActive')
+                          : sessionId
+                            ? t('dockReady')
+                            : t('dockUnprovisioned')}
+                    </span>
+                    <span>{t('nextRouteLabel')}: {nextText} · {t('actualRouteLabel')}: {actualText}</span>
                   </div>
+                  {live?.execution?.error !== undefined && (
+                    <p role="alert" className={css.duty}>
+                      {live.execution.error.status !== undefined ? `${live.execution.error.status} ` : ''}
+                      {live.execution.error.code ? `${live.execution.error.code}: ` : ''}
+                      {live.execution.error.message}
+                    </p>
+                  )}
                   {seat.activeInstanceId && onViewActivityLog && (
                     <button
                       type="button"
@@ -211,28 +253,31 @@ function standingRoom(
   const active = seats.filter(seat => seat.retiredAt === undefined)
   const coordinatorSeat = active.find(seat => seat.role === 'coordinator')
   const add = (id: RoomIdentity, name: string, role: 'lead' | 'teammate', description: string,
-    sessionId: SessionId | undefined, model: string | undefined): void => {
+    sessionId: SessionId | undefined, model: string | undefined, profile?: AssistantProfile): void => {
     const runtime = sessionId === undefined ? undefined : observed.get(sessionId)
     if (sessionId !== undefined) consumed.add(sessionId)
     const route = runtime?.model ?? model
+    const appearance = profile === undefined ? runtime?.appearance
+      : { id: profile.id, ...(profile.avatar === undefined ? {} : { avatar: profile.avatar }) }
     members.push({
       id, name: runtime?.name ?? name, role,
       description: runtime?.description ?? description,
       status: runtime?.status ?? (sessionId === undefined ? 'unprovisioned' : 'unobserved'),
       ...(route === undefined ? {} : { model: route }),
+      ...(appearance === undefined ? {} : { appearance }),
     })
   }
   if (coordinator !== undefined) {
     const route = coordinatorSeat?.modelOverride ?? coordinator.defaultModel
-    add(coordinator.id, coordinator.name, 'lead', coordinatorSeat?.duty ?? coordinator.responsibility ?? '',
-      team.leadSessionId, route === undefined ? undefined : `${route.provider} / ${route.model}`)
+    add(coordinator.id, coordinator.name, 'lead', coordinatorSeat?.duty ?? coordinator.responsibility,
+      team.leadSessionId, route === undefined ? undefined : `${route.provider} / ${route.model}`, coordinator)
   }
   for (const seat of active) {
     if (seat.role === 'coordinator') continue
     const profile = profiles.find(candidate => candidate.id === seat.profileId)
     const route = seat.modelOverride ?? profile?.defaultModel
     add(seat.id, seat.name, 'teammate', seat.duty, seat.activeInstanceId,
-      route === undefined ? undefined : `${route.provider} / ${route.model}`)
+      route === undefined ? undefined : `${route.provider} / ${route.model}`, profile)
   }
   const historical = new Set(seats.flatMap(seat => seat.runtimeInstances))
   for (const member of live?.members ?? []) {
@@ -253,10 +298,25 @@ export function StandingTeamActivity({
   t,
 }: Pick<StandingTeamDockProps, 'team' | 'loadLiveView' | 't'> & { readonly kind: 'tasks' | 'deliverables' }) {
   const { view, failed, loading } = useStandingActivity(true, team, loadLiveView)
-  const outputs = view?.members.filter(member => member.result?.outcome === 'completed' && member.result.summary) ?? []
+  const outputs = view?.members.filter(member => member.execution?.phase !== 'failed' && member.result?.outcome === 'completed' && member.result.summary) ?? []
+  const failures = view?.members.filter(member => member.execution?.phase === 'failed' || member.result?.outcome === 'failed') ?? []
   return (
     <section className={css.body} aria-busy={loading}>
       {failed && <p role="alert">{t('dockLoadFailed')}</p>}
+      {failures.length > 0 && (
+        <ul className={css.roster}>
+          {failures.map(member => (
+            <li key={`err-${member.id}`} className={css.member} role="alert">
+              <strong>{member.name}</strong>
+              <p className={css.duty}>
+                {member.execution?.error
+                  ? `${member.execution.error.status !== undefined ? `${member.execution.error.status} ` : ''}${member.execution.error.code ? `${member.execution.error.code}: ` : ''}${member.execution.error.message}`
+                  : (member.result?.summary ?? t('executionFailed'))}
+              </p>
+            </li>
+          ))}
+        </ul>
+      )}
       {!team.leadSessionId ? (
         <p className={css.hint}>{t('dockUnprovisioned')}</p>
       ) : !loadLiveView || !view ? (

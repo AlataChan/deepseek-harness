@@ -17,10 +17,11 @@ import {
 } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
 import type {} from '@deepseek-ai/dsh-client-ui-conversation/client'
-import { NS, STARTER_TEMPLATES, type StarterTemplateId, type TeamKey } from './locales.ts'
+import { NS, STARTER_TEMPLATES, teamMemberLabel, type StarterTemplateId, type TeamKey } from './locales.ts'
 import { TeamTopology, teamRoomCopy } from './TeamTopology.tsx'
 import { ParticipantRoom, type ParticipantRoomLoader } from './ParticipantRoom.tsx'
 import { TeamAvatar } from './TeamAvatar.tsx'
+import { useTeamRoomSeats } from './team-room-seats.ts'
 import { ArchifySummary } from './ArchifySummary.tsx'
 import { discoverArchifyPathFromViews } from './discoverArchifyPath.ts'
 import css from './TeamAction.module.css'
@@ -230,6 +231,7 @@ export function TeamAction({
   }))
   const [loading, setLoading] = useState(false)
   const [view, setView] = useState<TeamView | null>(null)
+  const seatIds = useTeamRoomSeats(open && dockTab === 'live' ? view : null)
   const [error, setError] = useState<string | null>(null)
   const [creating, setCreating] = useState(false)
   const [createDraft, setCreateDraft] = useState<Draft>(EMPTY_DRAFT)
@@ -427,6 +429,7 @@ export function TeamAction({
   const teammates = view?.members.filter(member => member.role === 'teammate') ?? []
   const runningCount = teammates.filter(member => member.status === 'running').length
   const assignable = view?.members.filter(member => member.status !== 'failed' && member.status !== 'provisioning') ?? []
+  const memberLabels = new Map(view?.members.map(member => [member.name, teamMemberLabel(member, t)]))
 
   const fillStarter = (id: StarterTemplateId): void => {
     if (inputActions === undefined) return
@@ -648,6 +651,7 @@ export function TeamAction({
                     <TeamTopology
                       view={view}
                       revealKey={topologyReveal}
+                      seatIds={seatIds}
                       copy={teamRoomCopy(t)}
                     />
                   </div>
@@ -658,7 +662,7 @@ export function TeamAction({
                         {opsOpen ? t('opsCollapse') : t('opsExpand')}
                       </button>
                     </div>
-                    <section>
+                    <section aria-label={t('roster')}>
                       <h3>{t('roster')}</h3>
                       {teammates.length === 0 && <p className={css.hint}>{t('rosterHint')}</p>}
                       <div className={css.roster}>
@@ -673,13 +677,22 @@ export function TeamAction({
                               void openTeammate(sessionId, member).catch((reason: unknown) => { setError(String(reason)) })
                             }}
                           >
-                            <TeamAvatar member={member} />
+                            <TeamAvatar member={member} slot={seatIds.indexOf(member.id)} />
                             <span className={css.memberText}>
                               <span>
-                                {member.name}
+                                {memberLabels.get(member.name) ?? member.name}
                                 <span className={css.roleBadge}>{t(roleKey(member.role))}</span>
                               </span>
-                              <small><StateDot state={member.status === 'running' ? 'ongoing' : member.status === 'failed' ? 'error' : member.status === 'provisioning' ? 'warning' : 'idle'} /> {t(memberStatusKey(member.status))}{member.model === undefined ? '' : ` · ${t('model')}: ${member.model}`}</small>
+                              <small>
+                                <StateDot state={member.execution?.phase === 'failed' || member.status === 'failed' ? 'error' : member.status === 'running' ? 'ongoing' : member.status === 'provisioning' ? 'warning' : 'idle'} />{' '}
+                                {member.execution !== undefined ? t(`exec.${member.execution.phase}`) : t(memberStatusKey(member.status))}
+                                {member.nextRoute !== undefined
+                                  ? ` · ${t('squadNextRoute')}: ${member.nextRoute.provider}/${member.nextRoute.model}`
+                                  : member.model === undefined ? '' : ` · ${t('model')}: ${member.model}`}
+                                {member.lastActualRoute !== undefined && (
+                                  ` · ${t('squadActualRoute')}: ${member.lastActualRoute.provider}/${member.lastActualRoute.model}`
+                                )}
+                              </small>
                               {member.result !== undefined && (
                                 <small className={css.result}>
                                   <span className={css.resultBadge}>{t(resultOutcomeKey(member.result.outcome))}</span>
@@ -696,7 +709,7 @@ export function TeamAction({
                         ))}
                       </div>
                     </section>
-                    <section>
+                    <section aria-label={t('tasks')}>
                       <div className={css.sectionTitle}>
                         <h3>{t('tasks')}</h3>
                         <button type="button" className={css.smallButton} onClick={() => { setCreating(true) }}>
@@ -738,7 +751,7 @@ export function TeamAction({
                               </div>
                               <p>{task.description}</p>
                               <div className={css.meta}>
-                                <span>{t('owner')}: {task.ownerName ?? t('unowned')}</span>
+                                <span>{t('owner')}: {task.ownerName === undefined ? t('unowned') : memberLabels.get(task.ownerName) ?? task.ownerName}</span>
                                 {task.blockedBy.length > 0 && <span>{t('blockedBy')}: {task.blockedBy.join(', ')}</span>}
                                 {task.writeScopes.length > 0 && <span>{t('writeScopes')}: {task.writeScopes.join(', ')}</span>}
                                 {task.writeScopeWarnings.map(warning => <span key={warning} className={css.warning}>{warning}</span>)}
@@ -760,7 +773,11 @@ export function TeamAction({
                                     }}
                                   >
                                     <option value="">{t('unowned')}</option>
-                                    {assignable.map(member => <option key={member.id} value={member.name}>{member.name}</option>)}
+                                    {assignable.map(member => (
+                                      <option key={member.id} value={member.name}>
+                                        {memberLabels.get(member.name) ?? member.name}
+                                      </option>
+                                    ))}
                                   </select>
                                 </label>
                                 {(task.status === 'pending' || task.status === 'in_progress') && (

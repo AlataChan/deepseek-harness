@@ -1,48 +1,51 @@
 - region "Standing squads":
   - heading "Standing squads" [level=2]
-  - paragraph: The roster exists before chat. Opening a squad assigns work to that living team — it does not spawn a new one.
-  - paragraph: Choose a workspace first, then dispatch a standing squad.
+  - paragraph: Choose a squad to start a new task. Without a workspace, the task uses a temporary folder.
   - article:
-    - button "Document squad" [disabled]: Document squad Ready to dispatch 4 seats
+    - button "Document squad": Document squad 4 seats
     - button "Roster seats" [expanded]
     - list:
       - listitem:
         - code: archivist
         - text: Archivist Model
         - combobox "Model":
-          - option "Follow coordinator" [selected]
+          - option "Unset (current default)" [selected]
+          - option "Follow coordinator"
           - option "DeepSeek / DeepSeek-V4-Flash"
           - option "DeepSeek / DeepSeek-V4-Flash-Vision-Exp"
       - listitem:
         - code: drafter
         - text: Drafter Model
         - combobox "Model":
-          - option "Follow coordinator" [selected]
+          - option "Unset (current default)" [selected]
+          - option "Follow coordinator"
           - option "DeepSeek / DeepSeek-V4-Flash"
           - option "DeepSeek / DeepSeek-V4-Flash-Vision-Exp"
       - listitem:
         - code: metric-checker
         - text: Metric checker Model
         - combobox "Model":
-          - option "Follow coordinator" [selected]
+          - option "Unset (current default)" [selected]
+          - option "Follow coordinator"
           - option "DeepSeek / DeepSeek-V4-Flash"
           - option "DeepSeek / DeepSeek-V4-Flash-Vision-Exp"
       - listitem:
         - code: reviewer
         - text: Reviewer Model
         - combobox "Model":
-          - option "Follow coordinator" [selected]
+          - option "Unset (current default)" [selected]
+          - option "Follow coordinator"
           - option "DeepSeek / DeepSeek-V4-Flash"
           - option "DeepSeek / DeepSeek-V4-Flash-Vision-Exp"
-    - button "Assign work to this squad" [disabled]
+    - button "Assign work to this squad"
   - article:
-    - button "Case squad" [disabled]: Case squad Ready to dispatch 4 seats
+    - button "Case squad": Case squad 4 seats
     - button "Roster seats"
-    - button "Assign work to this squad" [disabled]
+    - button "Assign work to this squad"
   - article:
-    - button "Comms squad" [disabled]: Comms squad Ready to dispatch 4 seats
+    - button "Comms squad": Comms squad 4 seats
     - button "Roster seats"
-    - button "Assign work to this squad" [disabled]
+    - button "Assign work to this squad"
   - region "Conversation identity":
     - button "Show avatars"
     - group "Conversation identity":

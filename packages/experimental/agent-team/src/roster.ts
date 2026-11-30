@@ -4,13 +4,21 @@ import { randomUUID } from 'node:crypto'
 import type { Context } from '@deepseek-ai/cordis'
 import { brandString } from '@deepseek-ai/dsh-brand'
 import type { Agent } from '@deepseek-ai/dsh-agent'
-import type { ContentBlock, MessageId } from '@deepseek-ai/dsh-llm'
+import type { MessageId } from '@deepseek-ai/dsh-llm'
 import type { Session, SessionId } from '@deepseek-ai/dsh-session'
 import { foldSubagentDescriptor } from '@deepseek-ai/dsh-subagent'
 import type { ContinuableStart } from '@deepseek-ai/dsh-subagent'
 import { errorMessage, TeamError } from './error.ts'
 import type { TeamJournal } from './journal.ts'
 import type { TeamRuntimeLifecycle } from './lifecycle.ts'
+import {
+  formatProviderFailureSummary,
+  memberExecutionProjectionDefinition,
+  sanitizeProviderFailure,
+  type MemberExecutionState,
+  type ProjectedFailure,
+  type ProjectedRoute,
+} from './member-execution.ts'
 import { readPersistedSession } from './persisted.ts'
 import type { TeamState } from './projection.ts'
 import { messageAccepted } from './session-message.ts'
@@ -18,13 +26,46 @@ import { TeamId } from './types.ts'
 import type {
   SpawnTeammateRequest,
   SpawnTeammateResult,
+  TeamMemberExecutionView,
   TeamMemberResult,
   TeamMemberSnapshot,
   TeamMemberView,
+  TeamProfileAppearance,
+  TeamRouteInfo,
 } from './types.ts'
 import { requiredText } from './validation.ts'
 
 const MEMBER_NAME = /^[a-z0-9]+(?:-[a-z0-9]+)*$/u
+
+/** Optional runtime hooks wired by TeamService to read projections and route resolvers. */
+export interface TeamRosterHooks {
+  readonly readExecution?: (session: Session) => MemberExecutionState | undefined
+  readonly onColdWarmed?: (teamId: TeamId) => void
+  readonly resolveMember?: (sessionId: SessionId, role: 'lead' | 'teammate', root: Agent) => {
+    readonly nextRoute?: TeamRouteInfo
+    readonly appearance?: TeamProfileAppearance
+  } | undefined
+}
+
+interface ColdMemberCacheEntry {
+  readonly exec: MemberExecutionState
+  readonly headerRoute?: TeamRouteInfo
+  readonly descriptorRoute?: TeamRouteInfo
+}
+
+function toRouteInfo(route: ProjectedRoute | undefined | null, source: string): TeamRouteInfo | undefined {
+  if (route === undefined || route === null) return undefined
+  return {
+    provider: route.provider,
+    model: route.model,
+    ...(route.reasoningEffort === undefined ? {} : { reasoningEffort: route.reasoningEffort }),
+    source,
+  }
+}
+
+function formatFailureSummary(failure: ProjectedFailure): string {
+  return formatProviderFailureSummary(failure)
+}
 
 /** Caller identity inside one implicit Team. */
 export interface TeamMembership {
@@ -58,18 +99,24 @@ export function resolveActiveMember(
 /** Owns Team identities and the lifecycle of rostered continuable children. */
 export class TeamRoster {
   private readonly inFlightCreations = new Set<Promise<unknown>>()
+  private readonly coldCache = new Map<SessionId, ColdMemberCacheEntry>()
+  private readonly coldInFlight = new Map<SessionId, Promise<void>>()
+  private readonly coldGeneration = new Map<SessionId, number>()
+  private readonly liveExecFallbackCache = new WeakMap<Session, { readonly seq: number; readonly state: MemberExecutionState }>()
 
   /**
    * @param ctx - Team service context with Agent, Session, persistence, and subagent services.
    * @param journal - authoritative Lead-log transaction owner.
    * @param lifecycle - shared Team runtime admission cutoff.
    * @param maxMembers - maximum immutable roster entries per Team.
+   * @param hooks - optional projection reader and host route resolver hooks.
    */
   constructor(
     private readonly ctx: Context,
     private readonly journal: TeamJournal,
     private readonly lifecycle: TeamRuntimeLifecycle,
     private readonly maxMembers: number,
+    private readonly hooks: TeamRosterHooks = {},
   ) {}
 
   /**
@@ -130,35 +177,98 @@ export class TeamRoster {
   list(membership: TeamMembership): TeamMemberView[] {
     const { root } = membership
     const state = this.journal.state(root)
+    const leadExec = this.readExecution(root.session)
+    const leadGov = this.hooks.resolveMember?.(root.id, 'lead', root)
+    const leadNextRoute = leadGov?.nextRoute ?? this.routeFromAgent(root, 'agent-options')
+    const leadLastActual = toRouteInfo(leadExec.lastActualRoute, 'request-header') ?? this.sessionHeaderRoute(root.session)
+    const leadExecution = this.deriveLeadExecution(root, leadExec)
     const result: TeamMemberView[] = [{
       id: root.id,
       name: 'lead',
       role: 'lead',
       status: availability(root),
-      ...root.options.model === undefined ? {} : { model: root.options.model },
-      diagnostics: [],
+      ...(leadGov?.appearance === undefined ? {} : { appearance: leadGov.appearance }),
+      ...(leadNextRoute?.provider === undefined
+        ? (root.options.provider === undefined ? {} : { provider: root.options.provider })
+        : { provider: leadNextRoute.provider }),
+      ...(leadNextRoute?.model === undefined
+        ? (root.options.model === undefined ? {} : { model: root.options.model })
+        : { model: leadNextRoute.model }),
+      ...(leadNextRoute === undefined ? {} : { nextRoute: leadNextRoute }),
+      ...(leadLastActual === undefined ? {} : { lastActualRoute: leadLastActual }),
+      execution: leadExecution,
+      diagnostics: leadExecution.error === undefined ? [] : [formatFailureSummary(leadExecution.error)],
     }]
     for (const member of state.members) {
-      const live = this.ctx.agents.get(member.id)
-      const model = this.memberModel(member, live, root)
-      result.push({
-        id: member.id,
-        name: member.name,
-        role: 'teammate',
-        status: member.phase === 'failed'
-          ? 'failed'
-          : member.phase === 'provisioning'
-            ? 'provisioning'
-            : availability(live),
-        description: member.description,
-        provider: member.provider,
-        context: member.context,
-        ...model === undefined ? {} : { model },
-        diagnostics: member.error === undefined ? [] : [member.error],
-        ...this.deriveResult(member, live),
-      })
+      result.push(this.buildTeammateView(member, state, root))
     }
     return result
+  }
+
+  /**
+   * Drop any cached cold execution state for one Session so the next read re-folds
+   * from durable persistence (safe against in-flight warm races).
+   * @param sessionId - Session whose persisted state changed.
+   */
+  invalidateCold(sessionId: SessionId): void {
+    this.coldGeneration.set(sessionId, (this.coldGeneration.get(sessionId) ?? 0) + 1)
+    this.coldCache.delete(sessionId)
+  }
+
+  /**
+   * Warm execution and descriptor projections once for unloaded teammates of one Lead.
+   * Read-only: never opens writable sessions or calls any model.
+   * @param root - exact live Team Lead.
+   */
+  async warmColdProjections(root: Agent): Promise<void> {
+    const state = this.journal.state(root)
+    const tasks: Promise<void>[] = []
+    for (const member of state.members) {
+      if (member.phase !== 'active') continue
+      const session = this.ctx.agents.get(member.id)?.session ?? this.ctx.sessions.get(member.id)
+      if (session !== undefined) {
+        this.coldCache.delete(member.id)
+        continue
+      }
+      if (!this.coldCache.has(member.id)) {
+        tasks.push(this.warmMemberColdState(member.id, TeamId(root.id)))
+      }
+    }
+    await Promise.all(tasks)
+  }
+
+  /**
+   * Read member route metadata from a cold-persisted session without mutating state.
+   * @param sessionId - persisted member session identifier.
+   * @returns resolved next and last-actual route metadata, when known.
+   */
+  async readColdRouteSnapshot(sessionId: SessionId): Promise<{
+    readonly nextRoute?: TeamRouteInfo
+    readonly lastActualRoute?: TeamRouteInfo
+  }> {
+    const live = this.ctx.agents.get(sessionId)
+    const session = live?.session ?? this.ctx.sessions.get(sessionId)
+    if (session !== undefined) {
+      const exec = this.readExecution(session)
+      const lastActualRoute = toRouteInfo(exec.lastActualRoute, 'request-header') ?? this.sessionHeaderRoute(session)
+      const nextRoute = live !== undefined
+        ? this.routeFromAgent(live, 'agent-options')
+        : this.routeFromSessionContextOrDescriptor(session)
+      return {
+        ...(nextRoute === undefined ? {} : { nextRoute }),
+        ...(lastActualRoute === undefined ? {} : { lastActualRoute }),
+      }
+    }
+    if (!this.coldCache.has(sessionId)) {
+      await this.warmMemberColdState(sessionId)
+    }
+    const cached = this.coldCache.get(sessionId)
+    if (cached === undefined) return {}
+    const lastActualRoute = toRouteInfo(cached.exec.lastActualRoute, 'request-header') ?? cached.headerRoute
+    return {
+      ...(cached.descriptorRoute === undefined ? {} : { nextRoute: cached.descriptorRoute }),
+      ...(lastActualRoute === undefined ? {} : { lastActualRoute }),
+    }
   }
 
   /**
@@ -444,19 +554,54 @@ export class TeamRoster {
     member: TeamMemberSnapshot & { readonly phase: 'active' },
     root: Agent,
   ): TeamMemberView {
+    return this.buildTeammateView(member, this.journal.state(root), root)
+  }
+
+  private buildTeammateView(
+    member: TeamMemberSnapshot,
+    state: TeamState,
+    root: Agent,
+  ): TeamMemberView {
     const live = this.ctx.agents.get(member.id)
-    const model = this.memberModel(member, live, root)
+    const session = live?.session ?? this.ctx.sessions.get(member.id)
+    if (session !== undefined) this.coldCache.delete(member.id)
+    const cold = session === undefined ? this.getOrWarmCold(member, TeamId(root.id)) : undefined
+    const execState = session !== undefined ? this.readExecution(session) : cold?.exec
+    const memberGov = this.hooks.resolveMember?.(member.id, 'teammate', root)
+    const nextRoute = memberGov?.nextRoute ?? this.memberNextRoute(member, live, session, cold, root)
+    const lastActualRoute = toRouteInfo(execState?.lastActualRoute, 'request-header')
+      ?? (session !== undefined ? this.sessionHeaderRoute(session) : cold?.headerRoute)
+    const model = nextRoute?.model ?? this.memberModel(member, live, root)
+    const { execution, result: derivedResult, errorDiagnostic } = this.deriveExecutionAndResult(
+      member,
+      state,
+      live,
+      execState,
+    )
+    const diagnostics: string[] = []
+    if (member.error !== undefined) diagnostics.push(member.error)
+    if (errorDiagnostic !== undefined && !diagnostics.includes(errorDiagnostic)) {
+      diagnostics.push(errorDiagnostic)
+    }
     return {
       id: member.id,
       name: member.name,
       role: 'teammate',
-      status: availability(live),
+      status: member.phase === 'failed'
+        ? 'failed'
+        : member.phase === 'provisioning'
+          ? 'provisioning'
+          : availability(live),
+      ...(memberGov?.appearance === undefined ? {} : { appearance: memberGov.appearance }),
       description: member.description,
       provider: member.provider,
       context: member.context,
       ...model === undefined ? {} : { model },
-      diagnostics: [],
-      ...this.deriveResult(member, live),
+      ...(nextRoute === undefined ? {} : { nextRoute }),
+      ...(lastActualRoute === undefined ? {} : { lastActualRoute }),
+      execution,
+      diagnostics,
+      ...(derivedResult === undefined ? {} : { result: derivedResult }),
     }
   }
 
@@ -488,38 +633,308 @@ export class TeamRoster {
     return undefined
   }
 
-  /** Derive a finished result from the durable member edge and live child state. */
-  private deriveResult(
-    member: TeamMemberSnapshot,
-    live: Agent | undefined,
-  ): { result?: TeamMemberResult } {
-    if (member.phase === 'failed') {
-      return { result: { outcome: 'failed', ...member.error === undefined ? {} : { summary: member.error } } }
+  private routeFromAgent(agent: Agent, source: string): TeamRouteInfo | undefined {
+    if (agent.options.provider === undefined || agent.options.model === undefined) return undefined
+    return {
+      provider: agent.options.provider,
+      model: agent.options.model,
+      ...(agent.options.reasoningEffort === undefined ? {} : { reasoningEffort: String(agent.options.reasoningEffort) }),
+      source,
     }
-    if (member.phase === 'provisioning') return {}
-    if (live?.status === 'running') return {}
-    const session = live?.session ?? this.ctx.sessions.get(member.id)
-    if (session === undefined) return {}
-    const summary = this.lastAssistantSummary(session)
-    return { result: { outcome: 'completed', ...summary === undefined ? {} : { summary } } }
   }
 
-  /** Return the last non-empty assistant text, bounded for roster display. */
-  private lastAssistantSummary(session: Session): string | undefined {
-    // oxlint-disable-next-line typescript/no-deprecated -- Roster summary reads committed assistant text; migration deferred.
-    const events = session.snapshotEvents()
-    for (let i = events.length - 1; i >= 0; i--) {
-      const event = events[i]
-      if (event?.type !== 'assistant/message') continue
-      const text = this.extractTextFromContent(event.data.message.content)
-      if (text.length === 0) continue
-      return text.length > 500 ? `${text.slice(0, 497)}...` : text
+  private sessionHeaderRoute(session: Session): TeamRouteInfo | undefined {
+    const cfg = session.requestHeader()?.config
+    if (cfg === undefined) return undefined
+    return {
+      provider: cfg.provider,
+      model: cfg.model,
+      ...(cfg.reasoningEffort === undefined ? {} : { reasoningEffort: String(cfg.reasoningEffort) }),
+      source: 'request-header',
+    }
+  }
+
+  private routeFromSessionContextOrDescriptor(session: Session): TeamRouteInfo | undefined {
+    // oxlint-disable-next-line typescript/no-deprecated -- Cold/inactive descriptor inspection folds suffix events.
+    const descriptor = foldSubagentDescriptor(session.snapshotEvents(session.inheritedEventCount))
+    if (descriptor?.mode === 'continuable' && descriptor.agentProvider !== undefined && descriptor.agentModel !== undefined) {
+      return {
+        provider: descriptor.agentProvider,
+        model: descriptor.agentModel,
+        ...(descriptor.agentReasoningEffort === undefined ? {} : { reasoningEffort: String(descriptor.agentReasoningEffort) }),
+        source: 'subagent-descriptor',
+      }
+    }
+    const ctxRoute = session.requestContext()
+    if (ctxRoute !== undefined) {
+      return {
+        provider: ctxRoute.provider,
+        model: ctxRoute.model,
+        source: 'request-context',
+      }
     }
     return undefined
   }
 
-  private extractTextFromContent(content: readonly ContentBlock[]): string {
-    return content.flatMap(block => block.type === 'text' ? [block.text.trim()] : []).filter(Boolean).join('\n')
+  private memberNextRoute(
+    member: TeamMemberSnapshot,
+    live: Agent | undefined,
+    session: Session | undefined,
+    cold: ColdMemberCacheEntry | undefined,
+    root: Agent,
+  ): TeamRouteInfo | undefined {
+    if (live !== undefined) {
+      const fromLive = this.routeFromAgent(live, 'agent-options')
+      if (fromLive !== undefined) return fromLive
+    }
+    if (session !== undefined) {
+      const fromSession = this.routeFromSessionContextOrDescriptor(session)
+      if (fromSession !== undefined) return fromSession
+    }
+    if (cold?.descriptorRoute !== undefined) return cold.descriptorRoute
+    if (member.context === 'fork') {
+      return this.routeFromAgent(root, 'fork-lead')
+    }
+    return undefined
+  }
+
+  private readExecution(session: Session): MemberExecutionState {
+    const projected = this.hooks.readExecution?.(session)
+    if (projected !== undefined) return projected
+    const cached = this.liveExecFallbackCache.get(session)
+    if (cached !== undefined && cached.seq === session.seq) return cached.state
+    let state = memberExecutionProjectionDefinition.init(session.header, session.inheritedEventCount)
+    // oxlint-disable-next-line typescript/no-deprecated -- Fallback fold when projection handle is not yet attached.
+    for (const event of session.snapshotEvents()) {
+      state = memberExecutionProjectionDefinition.apply(state, event)
+    }
+    this.liveExecFallbackCache.set(session, { seq: session.seq, state })
+    return state
+  }
+
+  private getOrWarmCold(member: TeamMemberSnapshot, teamId: TeamId): ColdMemberCacheEntry | undefined {
+    const cached = this.coldCache.get(member.id)
+    if (cached !== undefined) return cached
+    if (member.phase === 'active') {
+      void this.warmMemberColdState(member.id, teamId)
+    }
+    return undefined
+  }
+
+  private async warmMemberColdState(sessionId: SessionId, teamId?: TeamId): Promise<void> {
+    const existing = this.coldInFlight.get(sessionId)
+    if (existing !== undefined) {
+      await existing
+      return
+    }
+    const gen = this.coldGeneration.get(sessionId) ?? 0
+    const load = (async () => {
+      try {
+        const persisted = await readPersistedSession(this.ctx.sessionPersistence, sessionId, this.lifecycle.signal)
+        if ((this.coldGeneration.get(sessionId) ?? 0) !== gen) return
+        let exec = memberExecutionProjectionDefinition.init(persisted.header, persisted.inheritedEventCount)
+        for (const event of persisted.events) {
+          exec = memberExecutionProjectionDefinition.apply(exec, event)
+        }
+        const headerRoute = toRouteInfo(exec.lastActualRoute, 'request-header')
+        const descriptor = foldSubagentDescriptor(persisted.events.slice(persisted.inheritedEventCount))
+        const descriptorRoute: TeamRouteInfo | undefined =
+          descriptor?.mode === 'continuable' && descriptor.agentProvider !== undefined && descriptor.agentModel !== undefined
+            ? {
+              provider: descriptor.agentProvider,
+              model: descriptor.agentModel,
+              ...(descriptor.agentReasoningEffort === undefined ? {} : { reasoningEffort: String(descriptor.agentReasoningEffort) }),
+              source: 'subagent-descriptor',
+            }
+            : undefined
+        if ((this.coldGeneration.get(sessionId) ?? 0) !== gen) return
+        this.coldCache.set(sessionId, {
+          exec,
+          ...(headerRoute === undefined ? {} : { headerRoute }),
+          ...(descriptorRoute === undefined ? {} : { descriptorRoute }),
+        })
+        if (teamId !== undefined) this.hooks.onColdWarmed?.(teamId)
+      } catch {
+        // Malformed cold log is surfaced by session/open or explicit Stage 0 inspection; keep sync listing non-fatal.
+      }
+    })()
+    this.coldInFlight.set(sessionId, load)
+    try {
+      await load
+    } finally {
+      this.coldInFlight.delete(sessionId)
+    }
+  }
+
+  private deriveLeadExecution(root: Agent, exec: MemberExecutionState): TeamMemberExecutionView {
+    if (root.status === 'running') {
+      return {
+        phase: 'running',
+        ...(exec.activeTurn !== null ? { turn: exec.activeTurn } : {}),
+      }
+    }
+    if (exec.settledOutcome === 'failed') {
+      return {
+        phase: 'failed',
+        ...(exec.settledTurn !== null ? { turn: exec.settledTurn } : {}),
+        ...(exec.settledError !== null ? { error: sanitizeProviderFailure(exec.settledError) } : {}),
+      }
+    }
+    if (exec.settledOutcome === 'completed' || exec.legacyAssistantText !== null) {
+      return {
+        phase: 'completed',
+        ...(exec.settledTurn !== null ? { turn: exec.settledTurn } : {}),
+      }
+    }
+    return { phase: 'idle' }
+  }
+
+  /** Derive turn-scoped delivery/execution state and settlement result without stale-summary false positives. */
+  private deriveExecutionAndResult(
+    member: TeamMemberSnapshot,
+    state: TeamState,
+    live: Agent | undefined,
+    execState: MemberExecutionState | undefined,
+  ): {
+    readonly execution: TeamMemberExecutionView
+    readonly result?: TeamMemberResult
+    readonly errorDiagnostic?: string
+  } {
+    if (member.phase === 'provisioning') {
+      return { execution: { phase: 'provisioning' } }
+    }
+    if (member.phase === 'failed') {
+      const msg = member.error ?? 'Teammate provisioning failed'
+      return {
+        execution: {
+          phase: 'failed',
+          error: { code: 'PROVISIONING_FAILED', message: msg },
+        },
+        result: {
+          outcome: 'failed',
+          code: 'PROVISIONING_FAILED',
+          ...(member.error === undefined ? {} : { summary: member.error }),
+        },
+      }
+    }
+    if (live?.status === 'running') {
+      return {
+        execution: {
+          phase: 'running',
+          ...(execState?.activeTurn != null ? { turn: execState.activeTurn } : {}),
+          ...(execState?.lastReceiptMessageId != null ? { messageId: execState.lastReceiptMessageId } : {}),
+        },
+      }
+    }
+    const pending = state.messages.find(message =>
+      message.targetId === member.id && !state.delivered.includes(message.id))
+    if (pending !== undefined) {
+      return {
+        execution: {
+          phase: 'queued',
+          messageId: String(pending.id),
+        },
+      }
+    }
+    if (execState === undefined) {
+      return { execution: { phase: 'idle' } }
+    }
+    if (execState.activeTurn !== null) {
+      if (execState.currentTurnFailure !== null) {
+        const err = sanitizeProviderFailure(execState.currentTurnFailure)
+        const summary = formatFailureSummary(err)
+        return {
+          execution: {
+            phase: 'failed',
+            turn: execState.activeTurn,
+            ...(execState.lastReceiptMessageId !== null ? { messageId: execState.lastReceiptMessageId } : {}),
+            error: err,
+          },
+          result: {
+            outcome: 'failed',
+            summary,
+            ...(err.code === undefined ? {} : { code: err.code }),
+            ...(err.status === undefined ? {} : { status: err.status }),
+          },
+          errorDiagnostic: summary,
+        }
+      }
+      if (execState.currentTurnAssistantText !== null) {
+        const err = sanitizeProviderFailure({ code: 'INTERRUPTED' })
+        const summary = formatFailureSummary(err)
+        return {
+          execution: {
+            phase: 'failed',
+            turn: execState.activeTurn,
+            ...(execState.lastReceiptMessageId !== null ? { messageId: execState.lastReceiptMessageId } : {}),
+            error: err,
+          },
+          result: {
+            outcome: 'failed',
+            summary,
+            code: 'INTERRUPTED',
+          },
+          errorDiagnostic: summary,
+        }
+      }
+      return {
+        execution: {
+          phase: 'idle',
+          turn: execState.activeTurn,
+        },
+      }
+    }
+    if (
+      execState.lastReceiptSeq !== null
+      && execState.lastReceiptKind === 'team-message'
+      && (execState.settledEndSeq === null || execState.lastReceiptSeq > execState.settledEndSeq)
+    ) {
+      return {
+        execution: {
+          phase: 'received',
+          ...(execState.lastReceiptMessageId !== null ? { messageId: execState.lastReceiptMessageId } : {}),
+        },
+      }
+    }
+    if (execState.settledOutcome === 'failed') {
+      const err = sanitizeProviderFailure(execState.settledError ?? { code: 'PROVIDER_ERROR' })
+      const summary = formatFailureSummary(err)
+      return {
+        execution: {
+          phase: 'failed',
+          ...(execState.settledTurn !== null ? { turn: execState.settledTurn } : {}),
+          ...(execState.lastReceiptMessageId !== null ? { messageId: execState.lastReceiptMessageId } : {}),
+          error: err,
+        },
+        result: {
+          outcome: 'failed',
+          summary,
+          ...(err.code === undefined ? {} : { code: err.code }),
+          ...(err.status === undefined ? {} : { status: err.status }),
+        },
+        errorDiagnostic: summary,
+      }
+    }
+    if (execState.settledOutcome === 'completed') {
+      return {
+        execution: {
+          phase: 'completed',
+          ...(execState.settledTurn !== null ? { turn: execState.settledTurn } : {}),
+          ...(execState.lastReceiptMessageId !== null ? { messageId: execState.lastReceiptMessageId } : {}),
+        },
+        result: {
+          outcome: 'completed',
+          ...(execState.settledSummary === null ? {} : { summary: execState.settledSummary }),
+        },
+      }
+    }
+    if (execState.legacyAssistantText !== null) {
+      return {
+        execution: { phase: 'completed' },
+        result: { outcome: 'completed', summary: execState.legacyAssistantText },
+      }
+    }
+    return { execution: { phase: 'idle' } }
   }
 
   /** Validate a never-reused model-facing teammate name. */

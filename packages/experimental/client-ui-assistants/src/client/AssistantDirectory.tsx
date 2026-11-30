@@ -4,6 +4,7 @@ import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from '
 import type {
   AssistantProfile,
   AssistantProfileId,
+  InstitutionSquadInspection,
   ListMemoryOptions,
   MemoryEntry,
   MemoryEntryId,
@@ -35,6 +36,9 @@ export interface AssistantDirectoryInjected {
   loadTeams: () => Promise<readonly TeamDefinition[]>
   loadSeats: (teamId: TeamDefinitionId) => Promise<readonly TeamSeat[]>
   loadModels: () => Promise<readonly AssistantModelOption[]>
+  loadInstitutionInspections?: (() => Promise<readonly InstitutionSquadInspection[]>) | undefined
+  onAdoptSquad?: ((squadId: 'document' | 'case' | 'comms') => Promise<void>) | undefined
+  onRepairSquad?: ((squadId: 'document' | 'case' | 'comms') => Promise<void>) | undefined
   onCreateProfile: (data: { name: string; responsibility?: string; instructions?: string; avatar?: string }) => Promise<void>
   onStartChat: (profileId: AssistantProfileId) => Promise<void>
   onDeleteProfile?: ((id: AssistantProfileId, revision: number) => Promise<void>) | undefined
@@ -81,6 +85,9 @@ export function AssistantDirectory({
   loadTeams,
   loadSeats,
   loadModels,
+  loadInstitutionInspections,
+  onAdoptSquad,
+  onRepairSquad,
   onCreateProfile,
   onStartChat,
   onArchiveProfile,
@@ -119,6 +126,7 @@ export function AssistantDirectory({
   const [profiles, setProfiles] = useState<readonly AssistantProfile[]>([])
   const [teams, setTeams] = useState<readonly TeamDefinition[]>([])
   const [seatsByTeam, setSeatsByTeam] = useState<ReadonlyMap<TeamDefinitionId, readonly TeamSeat[]>>(new Map())
+  const [inspections, setInspections] = useState<readonly InstitutionSquadInspection[]>([])
   const [models, setModels] = useState<readonly AssistantModelOption[]>([])
   const [showCreateForm, setShowCreateForm] = useState(false)
   const [showTeamModal, setShowTeamModal] = useState(false)
@@ -152,10 +160,14 @@ export function AssistantDirectory({
     setTeamsError('')
     const readTeams = async () => {
       try {
-        const nextTeams = await loadTeams()
+        const [nextTeams, nextInspections] = await Promise.all([
+          loadTeams(),
+          loadInstitutionInspections ? loadInstitutionInspections().catch(() => []) : Promise.resolve([]),
+        ])
         const seatLists = await Promise.allSettled(nextTeams.map(team => loadSeats(team.id)))
         if (generation !== refreshGeneration.current) return
         setTeams(nextTeams)
+        setInspections(nextInspections)
         setSeatsByTeam(new Map(nextTeams.map((team, index) => { const result = seatLists[index]; return [team.id, result?.status === 'fulfilled' ? result.value : []] })))
         if (seatLists.some(result => result.status === 'rejected')) setTeamsError('seats')
       } catch (error) {
@@ -172,7 +184,7 @@ export function AssistantDirectory({
       if (generation === refreshGeneration.current) setProfilesLoading(false)
       await teamsRequest
     }
-  }, [loadProfiles, loadSeats, loadTeams])
+  }, [loadInstitutionInspections, loadProfiles, loadSeats, loadTeams])
 
   useEffect(() => {
     void refresh()
@@ -368,7 +380,7 @@ export function AssistantDirectory({
           {activeProfiles.map(profile => (
             <article key={profile.id} className={css.card}>
               <div className={css.cardHeader}>
-                <EntityAvatar name={profile.name} avatar={profile.avatar} />
+                <EntityAvatar name={profile.name} identity={profile.id} avatar={profile.avatar} />
                 <div className={css.cardMeta}>
                   <span className={css.cardName}>{profile.name}</span>
                   {profile.archivedAt !== undefined && <span className={css.cardBadge}>{t('archivedEntity')}</span>}
@@ -460,31 +472,147 @@ export function AssistantDirectory({
         <div style={{ marginTop: '24px' }}>
           <h2 style={{ fontSize: '16px', fontWeight: 500, marginBottom: '12px' }}>{t('teamTemplates')}</h2>
           <div className={css.grid}>
-            {teams.filter(team => team.deletedAt === undefined && (showArchived || !team.archivedAt)).map(team => (
-              <article key={team.id} className={css.card}>
-                <div className={css.cardHeader}>
-                  <EntityAvatar name={team.name} avatar={team.avatar} />
-                  <div className={css.cardMeta}>
-                    <span className={css.cardName}>{team.name}</span>
-                    {team.archivedAt !== undefined && <span className={css.cardBadge}>{t('archivedEntity')}</span>}
-                    {team.description && <span className={css.cardBadge}>{team.description}</span>}
+            {teams.filter(team => team.deletedAt === undefined && (showArchived || !team.archivedAt)).map((team) => {
+              const inspection = inspections.find(i => i.adoptedTeamId === team.id)
+              const owner = inspection?.leadWorkspaceTitle ?? inspection?.leadWorkspacePath
+              const needsRepair = inspection?.classification === 'repair_needed' || inspection?.classification === 'partial_adoption'
+              return (
+                <article key={team.id} className={css.card}>
+                  <div className={css.cardHeader}>
+                    <EntityAvatar name={team.name} identity={team.id} avatar={team.avatar} team />
+                    <div className={css.cardMeta}>
+                      <span className={css.cardName}>{team.name}</span>
+                      {team.archivedAt !== undefined && <span className={css.cardBadge}>{t('archivedEntity')}</span>}
+                      {inspection?.classification === 'adopted' && (
+                        <span className={css.cardBadge}>{t('adoptedBadge')}</span>
+                      )}
+                      {needsRepair && <span className={css.cardBadge}>{t('repairNeededBadge')}</span>}
+                      {owner !== undefined && (
+                        <span className={css.cardBadge}>{t('workspaceOwnerLabel')}: {owner}</span>
+                      )}
+                      {team.description && <span className={css.cardBadge}>{team.description}</span>}
+                    </div>
                   </div>
-                </div>
-                <footer className={css.cardActions}>
-                  <button
-                    type="button"
-                    className={css.primaryButton}
-                    onClick={() => { setSelectedTeamId(team.id) }}
-                  >
-                    {t('details')}
-                  </button>
-                  {onArchiveTeam && !team.archivedAt && <button type="button" className={css.secondaryButton}
-                    onClick={() => { void runAction(`archive-team:${team.id}`, async () => { await onArchiveTeam(team.id); await refresh() }) }}>{t('archiveTeam')}</button>}
-                  {onDeleteTeam && <button type="button" className={css.secondaryButton} data-testid={`delete-team-${team.id}`}
-                    onClick={() => { requestDelete({ kind: 'team', value: team }) }}>{t('deletePermanently')}</button>}
-                </footer>
-              </article>
-            ))}
+                  <footer className={css.cardActions}>
+                    {!needsRepair && (
+                      <button
+                        type="button"
+                        className={css.primaryButton}
+                        onClick={() => { setSelectedTeamId(team.id) }}
+                      >
+                        {t('details')}
+                      </button>
+                    )}
+                    {needsRepair && onRepairSquad && (
+                      <button
+                        type="button"
+                        className={css.primaryButton}
+                        data-testid={`repair-squad-${inspection.squadId}`}
+                        onClick={() => { void runAction(`repair:${inspection.squadId}`, async () => { await onRepairSquad(inspection.squadId); await refresh() }) }}
+                      >
+                        {t('repairAdoption')}
+                      </button>
+                    )}
+                    {onArchiveTeam && !team.archivedAt && <button type="button" className={css.secondaryButton}
+                      onClick={() => { void runAction(`archive-team:${team.id}`, async () => { await onArchiveTeam(team.id); await refresh() }) }}>{t('archiveTeam')}</button>}
+                    {onDeleteTeam && <button type="button" className={css.secondaryButton} data-testid={`delete-team-${team.id}`}
+                      onClick={() => { requestDelete({ kind: 'team', value: team }) }}>{t('deletePermanently')}</button>}
+                  </footer>
+                </article>
+              )
+            })}
+          </div>
+        </div>
+      )}
+
+      {!selectedTeamId && inspections.some((insp) => {
+        const renderedInTeams = insp.adoptedTeamId !== undefined
+          && teams.some(team => team.deletedAt === undefined && team.id === insp.adoptedTeamId)
+        return !renderedInTeams
+      }) && (
+        <div style={{ marginTop: '24px' }}>
+          <h2 style={{ fontSize: '16px', fontWeight: 500, marginBottom: '12px' }}>{t('standingSquadsTitle')}</h2>
+          <div className={css.grid}>
+            {inspections.filter((insp) => {
+              const renderedInTeams = insp.adoptedTeamId !== undefined
+                && teams.some(team => team.deletedAt === undefined && team.id === insp.adoptedTeamId)
+              return !renderedInTeams
+            }).map((insp) => {
+              const owner = insp.leadWorkspaceTitle ?? insp.leadWorkspacePath
+              return (
+                <article key={`squad-${insp.squadId}`} className={css.card} data-testid={`institution-squad-${insp.squadId}`}>
+                  <div className={css.cardHeader}>
+                    <EntityAvatar name={insp.displayName} identity={insp.squadId} team />
+                    <div className={css.cardMeta}>
+                      <span className={css.cardName}>{insp.displayName}</span>
+                      <span className={css.cardBadge}>
+                        {insp.classification === 'repair_needed' || insp.classification === 'partial_adoption'
+                          ? t('repairNeededBadge')
+                          : insp.classification === 'adoptable'
+                            ? t('adoptableBadge')
+                            : t('unprovisionedBadge')}
+                      </span>
+                      {owner !== undefined && (
+                        <span className={css.cardBadge}>{t('workspaceOwnerLabel')}: {owner}</span>
+                      )}
+                    </div>
+                  </div>
+                  {insp.seats.length > 0 && insp.classification !== 'unprovisioned' && (
+                    <ul style={{ fontSize: '12px', margin: '6px 0', paddingLeft: '16px' }}>
+                      {insp.seats.map((s) => {
+                        const resolvedNext = s.effectiveRoute ?? s.descriptorRoute
+                        const nextText = resolvedNext
+                          ? `${resolvedNext.provider}/${resolvedNext.model}`
+                          : t('routeUnknown')
+                        const actualText = s.lastActualRoute
+                          ? `${s.lastActualRoute.provider}/${s.lastActualRoute.model}`
+                          : t('routeUnknown')
+                        return (
+                          <li key={s.name}>
+                            {s.title} ({s.name}) · {t('nextRouteLabel')}: {nextText} · {t('actualRouteLabel')}: {actualText}
+                            {s.pendingCatalogDiffers && s.catalogRoute !== undefined
+                              ? ` · ${t('legacyCatalogRouteLabel')}: ${s.catalogRoute.provider}/${s.catalogRoute.model}`
+                              : ''}
+                          </li>
+                        )
+                      })}
+                    </ul>
+                  )}
+                  <footer className={css.cardActions}>
+                    {(insp.classification === 'adoptable') && onAdoptSquad && (
+                      <button
+                        type="button"
+                        className={css.primaryButton}
+                        data-testid={`adopt-squad-${insp.squadId}`}
+                        onClick={() => { void runAction(`adopt:${insp.squadId}`, async () => { await onAdoptSquad(insp.squadId); await refresh() }) }}
+                      >
+                        {t('adoptSquad')}
+                      </button>
+                    )}
+                    {(insp.classification === 'repair_needed' || insp.classification === 'partial_adoption') && onRepairSquad && (
+                      <button
+                        type="button"
+                        className={css.primaryButton}
+                        data-testid={`repair-squad-${insp.squadId}`}
+                        onClick={() => { void runAction(`repair:${insp.squadId}`, async () => { await onRepairSquad(insp.squadId); await refresh() }) }}
+                      >
+                        {t('repairAdoption')}
+                      </button>
+                    )}
+                    {insp.classification === 'unprovisioned' && onCreateTeam && (
+                      <button
+                        type="button"
+                        className={css.secondaryButton}
+                        data-testid={`create-template-${insp.squadId}`}
+                        onClick={() => { setShowTeamModal(true) }}
+                      >
+                        {t('createFromTemplate')}
+                      </button>
+                    )}
+                  </footer>
+                </article>
+              )
+            })}
           </div>
         </div>
       )}

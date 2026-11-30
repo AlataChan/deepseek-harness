@@ -115,7 +115,7 @@ export function TeamView({
       {/* Header */}
       <div className={css.header}>
         <div className={css.headerLeft}>
-          <EntityAvatar name={team.name} avatar={team.avatar} small />
+          <EntityAvatar name={team.name} identity={team.id} avatar={team.avatar} team small />
           <h2 className={css.teamName} data-testid="team-name">{team.name}</h2>
           <span
             className={css.coordinatorBadge}
@@ -253,6 +253,16 @@ export function TeamView({
               const isSelected = selectedSeatId === seat.id
               const isRetired = seat.retiredAt !== undefined
               const boundProfile = profiles.find(p => p.id === seat.profileId)
+              const coordRoute = coordinator?.defaultModel
+              const effectiveRouteLabel = seat.routeMode === 'follow_coordinator'
+                ? (coordRoute
+                  ? `${coordRoute.provider} / ${coordRoute.model} (${t('followCoordinatorModel')})`
+                  : t('followCoordinatorModel'))
+                : seat.modelOverride
+                  ? `${seat.modelOverride.provider} / ${seat.modelOverride.model}`
+                  : boundProfile?.defaultModel?.model
+                    ? `${boundProfile.defaultModel.model} (${t('inheritProfileModel')})`
+                    : t('inheritProfileModel')
 
               return (
                 <div
@@ -262,7 +272,12 @@ export function TeamView({
                   onClick={() =>{  setSelectedSeatId(isSelected ? null : seat.id) }}
                 >
                   <div className={css.seatHeader}>
-                    <EntityAvatar name={boundProfile?.name ?? seat.title ?? seat.name} avatar={boundProfile?.avatar} small />
+                    <EntityAvatar
+                      name={boundProfile?.name ?? seat.title ?? seat.name}
+                      identity={boundProfile?.id ?? seat.id}
+                      avatar={boundProfile?.avatar}
+                      small
+                    />
                     <span className={css.seatTitle}>{seat.title ?? seat.name}</span>
                     <span className={css.seatName}>{seat.name}</span>
                   </div>
@@ -270,7 +285,7 @@ export function TeamView({
                   <div className={css.seatDuty}>{seat.duty}</div>
 
                   <div className={css.seatFooter}>
-                    <span>{seat.modelOverride?.model ?? (boundProfile?.defaultModel?.model ? `${boundProfile.defaultModel.model} (${t('inheritProfileModel')})` : t('inheritProfileModel'))}</span>
+                    <span>{t('nextRouteLabel')}: {effectiveRouteLabel}</span>
                     <span className={isRetired ? css.statusRetired : css.statusActive}>
                       {isRetired ? t('statusRetired') : seat.activeInstanceId ? t('dockReady') : t('dockUnprovisioned')}
                     </span>

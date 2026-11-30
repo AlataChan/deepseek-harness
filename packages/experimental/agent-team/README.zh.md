@@ -60,7 +60,7 @@ kind: "package-reference"
 
 ### Teammate
 
-三个机构小队（文书组 / 案例组 / 传播部）记在 `$DSH_HOME/institution-squads.json`（或 `institutionCatalogPath`）。`listInstitutionSquads` 返回这些行。`ensureInstitutionSquad` 把调用方 Lead Session 绑成该队常驻 Lead，并把编制里还没有的座位 spawn 一次；之后的话题是同一 Session 上的 prompt。`provisionReservedRoster` 为已经预留自己 Lead 的任务补齐指定座位，不会改写名册上的常驻 Lead。新座位的第一条提示是 `standingSeatPrompt`；`standingSquadFor` 与 `standingLeadPrompt` 给已绑定的主控一份中文编制说明。`updateInstitutionSeat` 把座位的 provider/model 写入名册，不会把已有 teammate 再 spawn 一次。`institutionFreshProvider`（默认 `spawn`）是这些座位用的 continuable provider。
+三个机构小队（文书组 / 案例组 / 传播部）记在 `$DSH_HOME/institution-squads.json`（或 `institutionCatalogPath`）。`listInstitutionSquads`（及工作区作用域版本 `remoteListInstitutionSquadsForWorkspace`）在不触碰会话或模型的情况下读取持久化投影；注册治理提供方后，会同时标出名册路线、`follow_coordinator` 模式、归属工作区信息（`boundWorkspacePath`、`boundWorkspaceTitle`、`workspaceAllowed`）与修复状态。`startInstitutionTask` 在新的协调员会话中按已保存的名册编制席位。名册分别记录任务的会话 ID 和小队，以及历史协调员绑定。`openInstitutionSquad` 仅在绑定工作区内打开已建立的 Lead 并禁止跨工作区或跨 Lead 换绑；`ensureInstitutionSquad` 对未绑定的 Lead 一次性建立绑定，校验完整的 `(provider, model)` 或 `follow_coordinator` 路线，并用 `standingSeatPrompt` 创建缺失座位，`standingSquadFor` 与 `standingLeadPrompt` 为主控提供编制说明。`updateInstitutionSeat` 将完整路线或 `follow_coordinator` 模式持久化到名册而不重建已有 teammate。`warmColdProjections` 会预热 `memberExecutionProjectionDefinition`，确保 `nextRoute`、`lastActualRoute` 与按轮次隔离的 `execution` 状态（`queued`、`received`、`running`、`completed`、`failed`）不会把 `429` 或中断失败误报为上一轮旧摘要。`institutionFreshProvider`（默认 `spawn`）是这些座位用的 continuable provider。`provisionReservedRoster` 为已经预留自己 Lead 的任务补齐指定座位，不会改写名册上的常驻 Lead。
 
 请 Lead 创建 teammate：给它一个唯一的小写名字（例如 `reviewer`）并描述其职责。teammate 可以 fresh 启动（不携带 Lead 对话的任何记忆），也可以作为 fork 启动（继承 Lead 已完成的轮次）；创建请求决定用哪种。teammate 名字是永久的——即使创建失败的 teammate 也保留其名字，任何名字都不会被复用。
 
@@ -180,7 +180,7 @@ dispose 会关闭准入、中止并等待已获准的创建与 mailbox dispatch 
 
 `agentTeam` Session 投影发布 Lead Session 的持久成员身份与阶段、成员错误、未删除任务视图，以及最后有效状态旁的 `failure`。其 `apply` 只替换被触及的集合；仅邮箱的变化保留客户端视图引用，不产生 frame。[子系统参考](../../../docs/subsystems/agent-team.zh.md#ctxagentteams--teamservice) 定义传输类型。
 
-[Web UI](../client-ui-agent-team/README.zh.md) 读取共享 Session 投影，并从 Session 状态叠加活动信息。任务创建与更新由 Team agent 通过服务和模型工具完成。`./client` 导出可供浏览器使用的 roster、任务与投影类型。
+[Web UI](../client-ui-agent-team/README.zh.md) 读取共享 Session 投影，并从 Session 状态叠加活动信息。任务创建与更新由 Team agent 通过服务和模型工具完成。`./client` 导出可供浏览器使用的成员、任务与投影类型。`agentTeams/view` 在识别到内置机构角色时返回 `institutionSeat`，供客户端本地化显示。
 
 ## 模型体验
 

@@ -855,7 +855,7 @@ export const CLIENT_SLOT_API: readonly ClientSlotEntry[] = [
     ],
     replaceRisk: 'none',
     example: 'return {\n  inject: [\'slots\'],\n  apply(ctx) {\n    ctx.slots.inject(\'conversation.hero.agentTeam.card\', () => ctx.slots.register(\n      { name: \'conversation.hero.agentTeam.card\', id: \'my-entry\', order: 100, label: \'My entry\' },\n      () => React.createElement(\'div\', null, \'hello\'),\n    ))\n  },\n}',
-    source: 'packages/experimental/client-ui-agent-team/src/client/InstitutionSquads.tsx:42',
+    source: 'packages/experimental/client-ui-agent-team/src/client/InstitutionSquads.tsx:39',
   },
   {
     key: 'conversation.hero.askData',

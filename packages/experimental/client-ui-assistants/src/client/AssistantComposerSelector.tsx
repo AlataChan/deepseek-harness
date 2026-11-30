@@ -110,7 +110,7 @@ export function AssistantComposerSelector({ sessionId, sessionState, changes, pr
           {(category === 'assistant' ? profiles : teams).map(item => <button type="button" key={item.id}
             className={css.avatarChoice} aria-label={item.name} aria-pressed={kind === category && entity?.id === item.id} disabled={locked}
             onClick={() => { choose(category, item.id) }}>
-            <EntityAvatar name={item.name} avatar={item.avatar} /><span>{item.name}</span>
+            <EntityAvatar name={item.name} identity={item.id} avatar={item.avatar} team={category === 'team'} /><span>{item.name}</span>
           </button>)}
           {!loaded[category] && <span role="status" aria-label={t('selectorLoading')}><IconLoadingOutlineRegular className={css.loading} /></span>}
           {loaded[category] && !readFailed && (category === 'assistant' ? profiles : teams).length === 0 && <span className={css.secondary}>
@@ -128,7 +128,7 @@ export function AssistantComposerSelector({ sessionId, sessionState, changes, pr
           autoFocus dense selectedId={kind === category ? entity?.id : undefined}
           onClose={() => { setMenu(undefined) }} onSelect={(id) => { choose(category, id) }}
           items={(category === 'assistant' ? profiles : teams).map(item => ({ id: item.id, label: item.name,
-            disabled: locked, icon: <EntityAvatar name={item.name} avatar={item.avatar} small /> }))}
+            disabled: locked, icon: <EntityAvatar name={item.name} identity={item.id} avatar={item.avatar} team={category === 'team'} small /> }))}
           footer={[{ id: 'manage', label: t('selectorManage') }]}
           anchor={<button type="button" className={css.mode} aria-pressed={kind === category} disabled={locked}
             aria-haspopup="menu" aria-expanded={menu === category}
@@ -137,7 +137,7 @@ export function AssistantComposerSelector({ sessionId, sessionState, changes, pr
           </button>} />)}
       </div>
       <div className={css.identity}>
-        {entity && <EntityAvatar name={entity.name} avatar={entity.avatar} />}
+        {entity && <EntityAvatar name={entity.name} identity={entity.id} avatar={entity.avatar} team={kind === 'team'} />}
         <span className={css.identityText}><span className={css.name} data-testid="selector-current-name">
           {entity?.name ?? t(identityReady ? 'selectorOrdinary' : 'selectorCheckingIdentity')}
         </span><span className={css.secondary}>

@@ -1,15 +1,23 @@
 - region "Team room":
-  - strong: This round is complete
-  - text: Members are idle and ready for the next task. 2 / 2
   - heading "Team room" [level=3]
   - button "Reduce motion"
   - button "Hide map"
   - paragraph: Follow the lead, teammates, message handoffs, and shared task progress.
-  - strong: lead
-  - text: Lead Idle deepseek-v4-flash
-  - strong: notes-writer
-  - text: Teammate 写入 notes.md：恰好三行快照测试要点 Idle deepseek-v4-flash
-  - strong: summary-writer
-  - text: Teammate 读 notes.md 后写 summary.md（≤60 字中文总结） Idle deepseek-v4-flash 2/2 tasks completed
+  - text: Scene
+  - combobox "Scene":
+    - option "Coastal" [selected]
+    - option "Daylight"
+    - option "Night"
+  - button "Lead · Idle" [pressed]: Lead
+  - button "notes-writer · Idle": notes-writer
+  - button "summary-writer · Idle": summary-writer
+  - complementary "Member details":
+    - strong: Lead
+    - text: "Idle Next: deepseek-official/deepseek-v4-flash Last actual: deepseek-official/deepseek-v4-flash"
+    - strong: Current tasks
+    - text: No open tasks
+  - text: 2/2 tasks completed
   - progressbar "2/2 tasks completed"
-  - text: Handoffs notes-writer lead message summary-writer lead message notes-writer summary-writer task dep
+  - text: Handoffs notes-writer Lead message summary-writer Lead message notes-writer summary-writer task dep
+  - strong: This round is complete
+  - text: Members are idle and ready for the next task. 2 / 2

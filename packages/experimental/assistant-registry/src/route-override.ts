@@ -121,6 +121,7 @@ export function installRouteOverride(ctx: Context, assistants: AssistantService)
 
       assistants.assertSessionUsable(agent.id)
       const sessionId = agent.id
+      await assistants.verifyStepRoute(sessionId, step, modelSelection, signal)
       assistants.recordStepMessages(sessionId, messages)
 
       const decision = await next()
@@ -155,6 +156,7 @@ export function installRouteOverride(ctx: Context, assistants: AssistantService)
       assistants.assertSessionUsable(agent.id)
       const sessionId = agent.id
       const resolved = await next()
+      assistants.verifyRequestRoute(sessionId, resolved)
       if (assistants.requestCarriesImages(sessionId, agent.session)) {
         const modelInfo = await ctx.llm.resolveModelInfo(resolved.provider, resolved.model, signal)
         if (modelInfo.inputModalities?.includes('image') !== true) {

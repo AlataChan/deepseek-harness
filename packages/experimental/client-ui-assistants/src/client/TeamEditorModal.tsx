@@ -1,4 +1,4 @@
-import { AvatarPicker, DEFAULT_AVATAR } from './EntityAvatar.tsx'
+import { AvatarPicker, DEFAULT_TEAM_AVATAR } from './EntityAvatar.tsx'
 import { useEffect, useRef, useState } from 'react'
 import type {
   AssistantModelSelection,
@@ -7,17 +7,19 @@ import type {
   TeamDefinition,
   TeamSeat,
   TeamSeatId,
+  TeamSeatRouteMode,
 } from '@deepseek-ai/dsh-experimental-assistant-registry'
 import type { PropsLocale } from '@deepseek-ai/dsh-client-ui-slots'
 import type { AssistantModelOption } from './models.ts'
-import { modelRouteValue, parseModelRoute } from './models.ts'
+import { FOLLOW_COORDINATOR_VALUE, parseModelRoute, seatRouteValue } from './models.ts'
 import { ModelSelect } from './ModelSelect.tsx'
 import { NS } from './locales.ts'
 import css from './TeamView.module.css'
 
-/** One changed-seat patch; `modelOverride: null` clears the override so the seat inherits. */
+/** One changed-seat patch; `modelOverride: null` clears the override so the seat inherits or follows coordinator. */
 export interface TeamSeatUpdatePatch {
   readonly duty?: string | undefined
+  readonly routeMode?: TeamSeatRouteMode | null | undefined
   readonly modelOverride?: AssistantModelSelection | null | undefined
 }
 
@@ -63,7 +65,7 @@ function TeamEditorModalContent({
   onUpdateSeat,
 }: TeamEditorModalProps) {
   const [name, setName] = useState(team.name)
-  const [avatar, setAvatar] = useState(team.avatar ?? DEFAULT_AVATAR)
+  const [avatar, setAvatar] = useState(team.avatar ?? DEFAULT_TEAM_AVATAR)
   const [description, setDescription] = useState(team.description ?? '')
   const [coordinatorId, setCoordinatorId] = useState<AssistantProfileId>(
     team.coordinatorProfileId,
@@ -96,29 +98,51 @@ function TeamEditorModalContent({
       for (const seat of seats) {
         const duty = seatDuties[seat.id]
         const dutyChanged = duty !== undefined && duty !== seat.duty
-        const modelKey = seatModels[seat.id] ?? modelRouteValue(seat.modelOverride)
-        const modelChanged = modelKey !== modelRouteValue(seat.modelOverride)
+        const prevValue = seatRouteValue(seat)
+        const modelKey = seatModels[seat.id] ?? prevValue
+        const modelChanged = modelKey !== prevValue
         if (!dutyChanged && !modelChanged) continue
-        if (!onUpdateSeat || (modelChanged && modelKey !== ''
+        const isFollow = modelKey === FOLLOW_COORDINATOR_VALUE
+        if (!onUpdateSeat || (modelChanged && modelKey !== '' && !isFollow
           && (!parseModelRoute(modelKey) || !models.some(model => `${model.provider}:${model.id}` === modelKey)))) {
           throw new Error('Invalid seat update')
+        }
+        let nextRouteMode: TeamSeatRouteMode | undefined
+        let nextModelOverride: AssistantModelSelection | null | undefined
+        if (modelChanged) {
+          if (isFollow) {
+            nextRouteMode = 'follow_coordinator'
+            nextModelOverride = null
+          } else if (modelKey === '') {
+            if (seat.routeMode === 'follow_coordinator') {
+              nextRouteMode = 'profile'
+            }
+            nextModelOverride = null
+          } else {
+            if (seat.routeMode === 'follow_coordinator') {
+              nextRouteMode = 'fixed'
+            }
+            nextModelOverride = parseModelRoute(modelKey)
+          }
         }
         seatUpdates.push({
           seatId: seat.id,
           ...dutyChanged ? { duty } : {},
-          ...modelChanged ? { modelOverride: modelKey === '' ? null : parseModelRoute(modelKey) } : {},
+          ...nextRouteMode === undefined ? {} : { routeMode: nextRouteMode },
+          ...nextModelOverride === undefined ? {} : { modelOverride: nextModelOverride },
         })
       }
       for (const seatUpdate of seatUpdates) {
         await onUpdateSeat?.(seatUpdate.seatId, {
           ...seatUpdate.duty === undefined ? {} : { duty: seatUpdate.duty },
+          ...seatUpdate.routeMode === undefined ? {} : { routeMode: seatUpdate.routeMode },
           ...seatUpdate.modelOverride === undefined ? {} : { modelOverride: seatUpdate.modelOverride },
         })
       }
 
       await onSave({
         name: name.trim() !== team.name ? name.trim() : undefined,
-        ...avatar !== (team.avatar ?? DEFAULT_AVATAR) ? { avatar } : {},
+        ...avatar !== (team.avatar ?? DEFAULT_TEAM_AVATAR) ? { avatar } : {},
         description: description.trim() !== (team.description ?? '') ? description.trim() : undefined,
         coordinatorProfileId: coordinatorId !== team.coordinatorProfileId ? coordinatorId : undefined,
         sharedWorkspaceId: workspace.trim() !== (team.sharedWorkspaceId ?? '') ? workspace.trim() : undefined,
@@ -150,7 +174,7 @@ function TeamEditorModalContent({
               />
             </div>
 
-            <AvatarPicker name={name} value={avatar} onChange={setAvatar} t={t} />
+            <AvatarPicker name={name} team identity={team.id} value={avatar} onChange={setAvatar} t={t} />
             <div className={css.formField}>
               <label className={css.fieldLabel}>{t('coordinator')}</label>
               <select
@@ -225,10 +249,11 @@ function TeamEditorModalContent({
                       className={css.input}
                       testId={`seat-model-select-${s.name}`}
                       options={models}
-                      value={seatModels[s.id] ?? modelRouteValue(s.modelOverride)}
+                      value={seatModels[s.id] ?? seatRouteValue(s)}
                       onChange={(value) => { setSeatModels({ ...seatModels, [s.id]: value }) }}
                       t={t}
                       unsetLabel={t('inheritProfileModel')}
+                      followCoordinatorLabel={s.role === 'coordinator' ? undefined : t('followCoordinatorModel')}
                       keepUnset
                     />
                   </div>

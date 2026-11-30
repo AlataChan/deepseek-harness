@@ -15,19 +15,24 @@ import type {
   CreateAssistantConversationOptions,
   CreateAssistantProfileOptions,
   CreateTeamDefinitionOptions,
+  InstitutionAdoptionRecord,
+  InstitutionSquadInspection,
   ListMemoryOptions,
   MemoryEntry,
   MemoryEntryId,
   MemoryScope,
+  RepairInstitutionAdoptionOptions,
   SaveMemoryOptions,
   TeamDefinition,
   TeamDefinitionId,
   TeamSeat,
   TeamSeatId,
+  TeamSeatRouteMode,
   TeamTemplateOrigin,
   UpdateAssistantProfileOptions,
   UpdateTeamDefinitionOptions,
   UpdateTeamSeatOptions,
+  AdoptInstitutionSquadOptions,
   ComposerPredictionRequest,
   ComposerPredictionContext,
   ComposerPredictionResult,
@@ -87,8 +92,9 @@ export interface TeamFromTemplateResult {
   readonly seats: readonly TeamSeat[]
 }
 
-/** Seat patch carried over JSON, where null explicitly clears an override. */
-export type AssistantSeatWirePatch = Omit<UpdateTeamSeatOptions, 'modelOverride'> & {
+/** Seat patch carried over JSON, where null explicitly clears an override or route mode. */
+export type AssistantSeatWirePatch = Omit<UpdateTeamSeatOptions, 'modelOverride' | 'routeMode'> & {
+  readonly routeMode?: TeamSeatRouteMode | null | undefined
   readonly modelOverride?: AssistantModelSelection | null | undefined
 }
 
@@ -130,6 +136,11 @@ export interface AssistantClientOps extends OptionalDiscussionOps {
   getTeamActivity?: ((teamId: TeamDefinitionId) => Promise<StandingTeamLiveView | undefined>) | undefined
   listSeats?: ((teamId: TeamDefinitionId) => Promise<readonly TeamSeat[]>) | undefined
   updateSeat?: ((seatId: TeamSeatId, options: AssistantSeatWirePatch) => Promise<TeamSeat>) | undefined
+  inspectInstitutionSquads?: (() => Promise<readonly InstitutionSquadInspection[]>) | undefined
+  adoptInstitutionSquad?: (
+    (options: AdoptInstitutionSquadOptions) => Promise<{ adoption: InstitutionAdoptionRecord; team: TeamDefinition }>
+  ) | undefined
+  repairInstitutionAdoption?: ((options: RepairInstitutionAdoptionOptions) => Promise<InstitutionAdoptionRecord>) | undefined
   listMemory?: ((scope: MemoryScope, options?: ListMemoryOptions) => Promise<readonly MemoryEntry[]>) | undefined
   saveMemory?: ((scope: MemoryScope, text: string, options?: SaveMemoryOptions) => Promise<MemoryEntry>) | undefined
   updateMemory?: ((id: MemoryEntryId, expectedRevision: number, text: string) => Promise<MemoryEntry>) | undefined
@@ -197,6 +208,11 @@ interface AssistantRemoteMethods extends DiscussionRemoteMethods {
   getTeamActivity: (teamId: TeamDefinitionId) => Promise<RemoteResult<StandingTeamLiveView | undefined>>
   listSeats: (teamId: TeamDefinitionId) => Promise<RemoteResult<readonly TeamSeat[]>>
   updateSeat: (seatId: TeamSeatId, options: AssistantSeatWirePatch) => Promise<RemoteResult<TeamSeat>>
+  institution_squads_inspect?: () => Promise<RemoteResult<readonly InstitutionSquadInspection[]>>
+  institution_adoption_adopt?: (
+    options: AdoptInstitutionSquadOptions,
+  ) => Promise<RemoteResult<{ adoption: InstitutionAdoptionRecord; team: TeamDefinition }>>
+  institution_adoption_repair?: (options: RepairInstitutionAdoptionOptions) => Promise<RemoteResult<InstitutionAdoptionRecord>>
   listMemory: (scope: MemoryScope, options?: ListMemoryOptions) => Promise<RemoteResult<readonly MemoryEntry[]>>
   saveMemory: (scope: MemoryScope, text: string, options?: SaveMemoryOptions) => Promise<RemoteResult<MemoryEntry>>
   updateMemory: (id: MemoryEntryId, expectedRevision: number, text: string) => Promise<RemoteResult<MemoryEntry>>
@@ -252,6 +268,9 @@ export function registerUi(ctx: ClientContext, ops?: AssistantClientOps): void {
   // `assistants.updateSeat` is the Host seat-update Remote; it is declared on
   // the client side until the generated namespace carries it.
   const updateSeatRemote = remote?.updateSeat
+  const inspectRemote = remote?.institution_squads_inspect
+  const adoptRemote = remote?.institution_adoption_adopt
+  const repairRemote = remote?.institution_adoption_repair
   const activeOps: AssistantClientOps = {
     listDiscussions:
       ops?.listDiscussions ??
@@ -376,6 +395,15 @@ export function registerUi(ctx: ClientContext, ops?: AssistantClientOps): void {
       (updateSeatRemote
         ? async (seatId: TeamSeatId, opt: AssistantSeatWirePatch) => unwrapRemote(await updateSeatRemote(seatId, opt))
         : undefined),
+    inspectInstitutionSquads:
+      ops?.inspectInstitutionSquads ??
+      (inspectRemote ? async () => unwrapRemote(await inspectRemote()) : undefined),
+    adoptInstitutionSquad:
+      ops?.adoptInstitutionSquad ??
+      (adoptRemote ? async (options: AdoptInstitutionSquadOptions) => unwrapRemote(await adoptRemote(options)) : undefined),
+    repairInstitutionAdoption:
+      ops?.repairInstitutionAdoption ??
+      (repairRemote ? async (options: RepairInstitutionAdoptionOptions) => unwrapRemote(await repairRemote(options)) : undefined),
     listMemory: ops?.listMemory ?? (remote ? async (scope, opt) => unwrapRemote(await remote.listMemory(scope, opt)) : undefined),
     saveMemory:
       ops?.saveMemory ?? (remote ? async (scope, text, opt) => unwrapRemote(await remote.saveMemory(scope, text, opt)) : undefined),
@@ -458,12 +486,14 @@ export function registerUi(ctx: ClientContext, ops?: AssistantClientOps): void {
       // JSON preserves null; undefined would drop the clear instruction on the wire.
       await activeOps.updateSeat(seatId, {
         ...(patch.duty === undefined ? {} : { duty: patch.duty }),
+        ...(patch.routeMode === undefined ? {} : { routeMode: patch.routeMode }),
         modelOverride: null,
       })
       return
     }
     await activeOps.updateSeat(seatId, {
       ...(patch.duty === undefined ? {} : { duty: patch.duty }),
+      ...(patch.routeMode === undefined ? {} : { routeMode: patch.routeMode }),
       ...(patch.modelOverride === undefined ? {} : { modelOverride: patch.modelOverride }),
     })
   }
@@ -622,6 +652,14 @@ export function registerUi(ctx: ClientContext, ops?: AssistantClientOps): void {
   )
 
   // 2. Main panel: Assistant Directory
+  const resolveActiveWorkspaceId = (): string | undefined => {
+    const list = clientSessions.list.getSnapshot()
+    const activeSessionId = list.ids.find(id => (list.byId[id]?.retainedBy.mainView ?? 0) > 0)
+    return activeSessionId !== undefined
+      ? ctx.workspaces.list.getSnapshot().items.find(item => item.sessionIds.includes(activeSessionId))?.workspaceId
+      : undefined
+  }
+
   ctx.slots.inject('main', () =>
     ctx.slots.register(
       {
@@ -631,11 +669,40 @@ export function registerUi(ctx: ClientContext, ops?: AssistantClientOps): void {
         inject: (): AssistantDirectoryInjected => ({
           loadProfiles,
           loadTeams,
+          ...(activeOps.inspectInstitutionSquads ? { loadInstitutionInspections: activeOps.inspectInstitutionSquads } : {}),
+          ...(activeOps.adoptInstitutionSquad ? (() => {
+            const adopt = activeOps.adoptInstitutionSquad
+            return {
+              onAdoptSquad: async (squadId: 'document' | 'case' | 'comms') => {
+                const expectedWorkspaceId = resolveActiveWorkspaceId()
+                await adopt({
+                  squadId,
+                  ...(expectedWorkspaceId !== undefined ? { expectedWorkspaceId } : {}),
+                })
+                invalidateCatalog()
+              },
+            }
+          })() : {}),
+          ...(activeOps.repairInstitutionAdoption ? (() => {
+            const repair = activeOps.repairInstitutionAdoption
+            return {
+              onRepairSquad: async (squadId: 'document' | 'case' | 'comms') => {
+                const expectedWorkspaceId = resolveActiveWorkspaceId()
+                await repair({
+                  squadId,
+                  ...(expectedWorkspaceId !== undefined ? { expectedWorkspaceId } : {}),
+                })
+                invalidateCatalog()
+              },
+            }
+          })() : {}),
           teamRequest: { ...teamRequest, clear: () => { teamRequest.set(undefined) } },
           loadSeats,
           loadModels,
           loadLiveView: activeOps.getTeamActivity,
-          renderRoom: view => createElement(TeamTopology, { view, copy: teamRoomCopy(ctx.locale.bind('agent-team')) }),
+          renderRoom: (view, seatIds) => createElement(TeamTopology, {
+            view, seatIds, copy: teamRoomCopy(ctx.locale.bind('agent-team')),
+          }),
           discussionOps,
           onCreateProfile: async (data) => {
             if (!activeOps.createProfile) throw new Error(t('operationFailed'))

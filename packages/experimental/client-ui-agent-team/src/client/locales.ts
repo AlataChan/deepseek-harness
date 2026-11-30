@@ -1,5 +1,7 @@
 /** Agent Teams Web dictionaries. */
 
+import type { PropsLocale } from '@deepseek-ai/dsh-client-ui-slots'
+
 /** Locale namespace owned by the Agent Teams Web UI. */
 export const NS = 'agent-team'
 
@@ -19,21 +21,24 @@ export const zh = {
   empty: '还没有共享任务',
   roster: '成员',
   rosterHint:
-    '机构常驻小队从首页进入：编制先于对话，点小队是把活派给还在的队。下面名单是这支队的常驻队友。现组仍可在对话里临时组建；一次性子代理做完即结束，不会出现在这里。',
+    '从首页选择机构常驻小队可开始新任务。也可在当前会话内临时组建团队。',
   howToUse:
     '查看成员与交接，在下方管理共享任务',
   squadsTitle: '机构常驻',
-  squadsHint: '编制先于对话。点小队是把活派给这支还在的队，不会再组一次。',
-  squadsNeedWorkspace: '先选工作区，再派活给常驻小队。',
+  squadsHint: '选一支小队开始新任务。未选工作区时使用临时目录。',
   'squad.document': '文书组',
   'squad.case': '案例组',
   'squad.comms': '传播部',
-  squadEstablished: '已在编',
-  squadReady: '待派活',
   squadDispatch: '派活给这支队',
-  squadDispatching: '正在打开小队…',
+  squadDispatching: '正在创建任务…',
   squadSeats: '编制座位',
   squadFollowLead: '跟随协调员',
+  squadRouteUnset: '未指定（按现行默认）',
+  squadUnavailableRoute: '当前不可用',
+  squadNextRoute: '下轮路线',
+  squadActualRoute: '上次实发',
+  squadCatalogRoute: '待比对旧名册',
+  squadRouteUnknown: '未知',
   squadSeatCount: '{count} 个座位',
   'seat.archivist': '资料员',
   'seat.drafter': '文书员',
@@ -78,6 +83,13 @@ export const zh = {
   topology: '协作现场',
   topologyLead: '主控',
   topologyWorker: '队友',
+  roomTheme: '场景',
+  roomCoastal: '海岸',
+  roomDaylight: '日光',
+  roomNight: '夜航',
+  roomMemberDetails: '成员详情',
+  roomMemberTasks: '当前任务',
+  roomMemberNoTasks: '暂无进行中或待处理的任务',
   topologyActivity: '协作记录',
   topologyProgress: '已完成 {done}/{total} 项任务',
   topologyHint: '查看主控与队友的真实状态、消息交接和任务进度',
@@ -136,6 +148,8 @@ export const zh = {
   conflict: '任务状态已变化，已重新加载；请检查后重试。',
   'role.lead': '协调员会话',
   'role.teammate': '常驻队友',
+  roomWorkInProgress: '正在处理',
+  roomTaskCompleted: '任务已完成',
   'memberStatus.running': '运行中',
   'memberStatus.inactive': '空闲',
   'memberStatus.provisioning': '准备中',
@@ -144,6 +158,14 @@ export const zh = {
   'memberStatus.unobserved': '暂无实时状态',
   'result.completed': '已完成',
   'result.failed': '失败',
+  'exec.queued': '已入队等待投递',
+  'exec.received': '已签收待启动',
+  'exec.running': '执行中',
+  'exec.completed': '本轮已完成',
+  'exec.failed': '本轮失败',
+  'exec.idle': '空闲',
+  'exec.provisioning': '准备中',
+  'exec.unprovisioned': '未配置',
   'status.pending': '待处理',
   'status.in_progress': '进行中',
   'status.completed': '已完成',
@@ -164,6 +186,22 @@ export const zh = {
 /** Agent Teams locale key union. */
 export type TeamKey = keyof typeof zh
 
+/**
+ * Resolve a built-in member label using the workbench locale.
+ * @param member - roster identity and optional built-in seat key.
+ * @param t - active Agent Team locale.
+ * @returns the localized role or the member's saved name.
+ */
+export function teamMemberLabel(
+  member: { name: string; role: 'lead' | 'teammate'; institutionSeat?: string },
+  t: PropsLocale<typeof NS>['t'],
+): string {
+  if (member.institutionSeat === undefined) return member.name
+  if (member.role === 'lead') return t('topologyLead')
+  const key = `seat.${member.institutionSeat}`
+  return Object.hasOwn(zh, key) ? t(key as TeamKey) : member.name
+}
+
 /** English dictionary checked against the Chinese key set. */
 export const en = {
   trigger: 'Team',
@@ -180,21 +218,24 @@ export const en = {
   empty: 'No shared tasks yet',
   roster: 'Members',
   rosterHint:
-    'Standing institution squads start on the home page: the roster exists before chat, and opening a squad assigns work to that living team. This list is those standing teammates. Ad-hoc teams can still be formed in chat; one-shot subagents finish and never appear here.',
+    'Choose a standing institution squad on Home to start a new task. You can also form an ad-hoc team in the current conversation.',
   howToUse:
     'Follow members and handoffs; manage shared tasks below.',
   squadsTitle: 'Standing squads',
-  squadsHint: 'The roster exists before chat. Opening a squad assigns work to that living team — it does not spawn a new one.',
-  squadsNeedWorkspace: 'Choose a workspace first, then dispatch a standing squad.',
+  squadsHint: 'Choose a squad to start a new task. Without a workspace, the task uses a temporary folder.',
   'squad.document': 'Document squad',
   'squad.case': 'Case squad',
   'squad.comms': 'Comms squad',
-  squadEstablished: 'Standing',
-  squadReady: 'Ready to dispatch',
   squadDispatch: 'Assign work to this squad',
-  squadDispatching: 'Opening squad…',
+  squadDispatching: 'Creating task…',
   squadSeats: 'Roster seats',
   squadFollowLead: 'Follow coordinator',
+  squadRouteUnset: 'Unset (current default)',
+  squadUnavailableRoute: 'Unavailable',
+  squadNextRoute: 'Next',
+  squadActualRoute: 'Last actual',
+  squadCatalogRoute: 'Pending catalog',
+  squadRouteUnknown: 'Unknown',
   squadSeatCount: '{count} seats',
   'seat.archivist': 'Archivist',
   'seat.drafter': 'Drafter',
@@ -239,6 +280,13 @@ export const en = {
   topology: 'Team room',
   topologyLead: 'Lead',
   topologyWorker: 'Teammate',
+  roomTheme: 'Scene',
+  roomCoastal: 'Coastal',
+  roomDaylight: 'Daylight',
+  roomNight: 'Night',
+  roomMemberDetails: 'Member details',
+  roomMemberTasks: 'Current tasks',
+  roomMemberNoTasks: 'No open tasks',
   topologyActivity: 'Handoffs',
   topologyProgress: '{done}/{total} tasks completed',
   topologyHint: 'Follow the lead, teammates, message handoffs, and shared task progress.',
@@ -297,6 +345,8 @@ export const en = {
   conflict: 'Task state changed and was reloaded. Review it before retrying.',
   'role.lead': 'Coordinator Session',
   'role.teammate': 'Teammate',
+  roomWorkInProgress: 'Working',
+  roomTaskCompleted: 'Task completed',
   'memberStatus.running': 'Running',
   'memberStatus.inactive': 'Idle',
   'memberStatus.provisioning': 'Provisioning',
@@ -305,6 +355,14 @@ export const en = {
   'memberStatus.unobserved': 'Live status unavailable',
   'result.completed': 'Completed',
   'result.failed': 'Failed',
+  'exec.queued': 'Queued for delivery',
+  'exec.received': 'Received by worker',
+  'exec.running': 'Running',
+  'exec.completed': 'Completed',
+  'exec.failed': 'Failed',
+  'exec.idle': 'Idle',
+  'exec.provisioning': 'Provisioning',
+  'exec.unprovisioned': 'Unprovisioned',
   'status.pending': 'Pending',
   'status.in_progress': 'In progress',
   'status.completed': 'Completed',

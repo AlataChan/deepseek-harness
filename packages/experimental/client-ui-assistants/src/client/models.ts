@@ -13,6 +13,9 @@ export interface ModelRoute {
   readonly model: string
 }
 
+/** Sentinel `<select>` option value indicating a teammate follows the coordinator's current route. */
+export const FOLLOW_COORDINATOR_VALUE = '__follow_coordinator__'
+
 /**
  * Encode one model route as a `<select>` value.
  * @param selection - route stored on a profile, conversation, or seat.
@@ -21,6 +24,19 @@ export interface ModelRoute {
 export function modelRouteValue(selection: ModelRoute | undefined): string {
   if (selection === undefined) return ''
   return `${selection.provider}:${selection.model}`
+}
+
+/**
+ * Encode a team seat's route mode and override into a `<select>` value.
+ * @param seat - seat record containing optional routeMode and modelOverride.
+ * @returns `__follow_coordinator__`, `provider:model`, or `''`.
+ */
+export function seatRouteValue(seat: {
+  readonly routeMode?: 'fixed' | 'follow_coordinator' | 'profile' | undefined
+  readonly modelOverride?: ModelRoute | undefined
+}): string {
+  if (seat.routeMode === 'follow_coordinator') return FOLLOW_COORDINATOR_VALUE
+  return modelRouteValue(seat.modelOverride)
 }
 
 /**

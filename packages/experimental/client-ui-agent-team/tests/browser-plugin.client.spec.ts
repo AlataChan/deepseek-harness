@@ -91,7 +91,7 @@ async function bench(options: {
     }),
     listInstitutionSquads: answer('agentTeams/listInstitutionSquads', []),
     updateInstitutionSeat: answer('agentTeams/updateInstitutionSeat', []),
-    ensureInstitutionSquad: answer('agentTeams/ensureInstitutionSquad', {
+    startInstitutionTask: answer('agentTeams/startInstitutionTask', {
       sessionId: SESSION, squadId: 'document', members: [],
     }),
   })
@@ -390,10 +390,9 @@ describe('ui-team browser plugin', () => {
     expect((await actions.list()).ok).toBe(true)
     expect((await actions.updateSeat({ squadId: 'document', name: 'archivist', model: 'fast' })).ok).toBe(true)
     expect((await actions.models()).ok).toBe(true)
-    const created = await actions.createSession('ws' as never)
-    await actions.renameSession(created, '文书组')
-    await actions.ensure(created, { squadId: 'document' })
-    actions.openSession(created)
+    const created = await actions.startTask({ squadId: 'document', workspaceId: 'ws' })
+    if (!created.ok) throw created.error
+    actions.openSession(created.value.sessionId)
     const header = b.entry()!.inject!({} as never)
     expect(typeof header.readHtmlPreview).toBe('function')
     expect(typeof header.openWorkspacePath).toBe('function')
@@ -403,8 +402,7 @@ describe('ui-team browser plugin', () => {
       'agentTeams/listInstitutionSquads',
       'agentTeams/updateInstitutionSeat',
       'session/modelCatalog',
-      'session/rename',
-      'agentTeams/ensureInstitutionSquad',
+      'agentTeams/startInstitutionTask',
       'agentTeams/readHtmlPreview',
       'session/openWorkspacePath',
     ]))

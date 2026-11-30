@@ -197,7 +197,7 @@ export interface CreateAssistantConversationOptions {
 
 
 /** Source tier of a resolved model route according to precedence. */
-export type RoutePrecedenceSource = 'conversation' | 'seat' | 'profile' | 'default'
+export type RoutePrecedenceSource = 'conversation' | 'seat' | 'follow_coordinator' | 'profile' | 'default'
 
 /** Captured immutable route snapshot with source revisions for a single request. */
 export interface CapturedRoute {
@@ -252,6 +252,9 @@ export interface ProvisioningResult<R extends Record<string, string> = Record<st
 /** Role of a seat within a saved team. */
 export type TeamSeatRole = 'coordinator' | 'teammate'
 
+/** Model routing mode configured on a team seat. */
+export type TeamSeatRouteMode = 'fixed' | 'follow_coordinator' | 'profile'
+
 /** One assistant profile's participation in a saved team. */
 export interface TeamSeat {
   readonly id: TeamSeatId
@@ -261,6 +264,7 @@ export interface TeamSeat {
   readonly name: string
   readonly duty: string
   readonly title?: string | undefined
+  readonly routeMode?: TeamSeatRouteMode | undefined
   readonly modelOverride?: AssistantModelSelection | undefined
   readonly capabilities?: CapabilityPolicy | undefined
   readonly runtimeInstances: readonly SessionId[]
@@ -281,6 +285,7 @@ export interface CreateTeamSeatOptions {
   readonly name: string
   readonly duty: string
   readonly title?: string | undefined
+  readonly routeMode?: TeamSeatRouteMode | undefined
   readonly modelOverride?: AssistantModelSelection | undefined
   readonly capabilities?: CapabilityPolicy | undefined
 }
@@ -290,6 +295,7 @@ export interface UpdateTeamSeatOptions {
   readonly name?: string | undefined
   readonly duty?: string | undefined
   readonly title?: string | undefined
+  readonly routeMode?: TeamSeatRouteMode | undefined
   readonly modelOverride?: AssistantModelSelection | undefined
   readonly capabilities?: CapabilityPolicy | undefined
   readonly activeInstanceId?: SessionId | undefined
@@ -398,6 +404,8 @@ export interface InstitutionAdoptionRecord {
   readonly revision: number
   readonly adoptedAt: number
   readonly updatedAt: number
+  readonly operationId?: ProvisioningOperationId | undefined
+  readonly sharedWorkspaceId?: string | undefined
   readonly error?: string | undefined
 }
 
@@ -406,6 +414,15 @@ export interface AdoptInstitutionSquadOptions {
   readonly squadId: 'document' | 'case' | 'comms'
   readonly teamName?: string | undefined
   readonly coordinatorProfileId?: AssistantProfileId | undefined
+  readonly operationId?: ProvisioningOperationId | string | undefined
+  readonly expectedLeadSessionId?: SessionId | undefined
+  readonly expectedWorkspaceId?: string | undefined
+  readonly expectedWorkspacePath?: string | undefined
+}
+
+/** In-process adoption options with checkpoint fault injection for tests. */
+export interface InternalAdoptInstitutionSquadOptions extends AdoptInstitutionSquadOptions {
+  readonly crashHook?: ((stage: string) => Promise<void> | void) | undefined
 }
 
 /** Options for repairing an adopted institution squad whose binding or child changed. */
@@ -413,6 +430,58 @@ export interface RepairInstitutionAdoptionOptions {
   readonly squadId: 'document' | 'case' | 'comms'
   readonly force?: boolean | undefined
   readonly newLeadSessionId?: SessionId | undefined
+  readonly expectedWorkspaceId?: string | undefined
+}
+
+/** Read-only Stage 0 route summary for inspection diagnostics. */
+export interface InstitutionInspectionRoute {
+  readonly provider: string
+  readonly model: string
+  readonly reasoningEffort?: string | undefined
+}
+
+/** Read-only Stage 0 classification of one institution squad. */
+export type InstitutionSquadInspectionClassification =
+  | 'unprovisioned'
+  | 'adoptable'
+  | 'adopted'
+  | 'partial_adoption'
+  | 'repair_needed'
+  | 'invalid'
+
+/** Read-only Stage 0 per-seat inspection evidence. */
+export interface InstitutionSquadInspectionSeat {
+  readonly name: string
+  readonly title: string
+  readonly memberId?: SessionId | undefined
+  readonly phase?: string | undefined
+  readonly parentSessionId?: SessionId | undefined
+  readonly formatVersion?: number | undefined
+  readonly continuable?: boolean | undefined
+  readonly effectiveRoute?: InstitutionInspectionRoute | undefined
+  readonly descriptorRoute?: InstitutionInspectionRoute | undefined
+  readonly lastActualRoute?: InstitutionInspectionRoute | undefined
+  readonly catalogRoute?: InstitutionInspectionRoute | undefined
+  readonly pendingCatalogDiffers?: boolean | undefined
+  readonly lastTurnOutcome?: 'completed' | 'failed' | 'unsettled' | undefined
+  readonly lastTurnFailure?: string | undefined
+}
+
+/** Read-only Stage 0 per-squad inspection result. */
+export interface InstitutionSquadInspection {
+  readonly squadId: 'document' | 'case' | 'comms'
+  readonly displayName: string
+  readonly classification: InstitutionSquadInspectionClassification
+  readonly reasons: readonly string[]
+  readonly leadSessionId?: SessionId | undefined
+  readonly leadFormatVersion?: number | undefined
+  readonly leadWorkspacePath?: string | undefined
+  readonly leadWorkspaceTitle?: string | undefined
+  readonly leadActualRoute?: InstitutionInspectionRoute | undefined
+  readonly adoptedTeamId?: TeamDefinitionId | undefined
+  readonly adoptionStatus?: InstitutionAdoptionStatus | undefined
+  readonly duplicateTeamIds?: readonly TeamDefinitionId[] | undefined
+  readonly seats: readonly InstitutionSquadInspectionSeat[]
 }
 
 /** Maximum allowed length for memory entry text. */
