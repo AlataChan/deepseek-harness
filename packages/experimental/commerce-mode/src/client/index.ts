@@ -19,8 +19,15 @@ import type {} from '@deepseek-ai/dsh-client-ui-tool/client'
 import type {} from '@deepseek-ai/dsh-api-session-controller/client'
 // Type-only: the uiWorkspace service merge (ctx.uiWorkspace).
 import type {} from '@deepseek-ai/dsh-client-ui-workspace/client'
+// Type-only: the fork-owned capabilities strip item slot declaration.
+import type {} from '@deepseek-ai/dsh-experimental-desktop-ask-data/client'
 import { CommerceChangeRow } from './CommerceChangeRow.tsx'
-import { CommerceChip, type CommerceChipInjected } from './CommerceChip.tsx'
+import {
+  SpecialistCapabilityItem,
+  type SpecialistCapabilityAction,
+  type SpecialistCapabilityInjected,
+  type SpecialistCapabilityItemProps,
+} from './CommerceChip.tsx'
 import { CommercePage, type CommercePageProps, type CommercePageRemotes } from './CommercePage.tsx'
 import { en, NS, zh, type CommerceKey } from './locales.ts'
 import { COMMERCE_CARD_TOOL_NAMES } from './models.ts'
@@ -29,7 +36,10 @@ export type { CommerceKey } from './locales.ts'
 export type {
   CommerceListedPreview, CommerceListedSource, CommercePageProps, CommercePageRemotes, CommerceTableKind,
 } from './CommercePage.tsx'
-export { CommerceChip } from './CommerceChip.tsx'
+export type {
+  SpecialistCapabilityAction, SpecialistCapabilityInjected, SpecialistCapabilityItemProps,
+}
+export { SpecialistCapabilityItem } from './CommerceChip.tsx'
 export { CommercePage } from './CommercePage.tsx'
 
 declare module '@deepseek-ai/dsh-client-ui-slots' {
@@ -183,16 +193,30 @@ export function apply(ctx: ClientContext): void {
       }
     })
 
-    const chip = scope.slots.register({
-      name: 'conversation.hero.commerce',
-      locale: NS,
-      inject: (): CommerceChipInjected => ({ openGate: openFromChip, openNgo }),
-    }, CommerceChip)
+    const t = scope.locale.bind(NS)
+    const capabilities = scope.slots.inject('conversation.hero.capabilities.item', function* () {
+      yield scope.slots.register({
+        name: 'conversation.hero.capabilities.item',
+        id: 'commerce-mode.ngo',
+        order: 50,
+        label: () => t('chip.ngo'),
+        locale: NS,
+        inject: (): SpecialistCapabilityInjected => ({ action: 'ngo', open: openNgo }),
+      }, SpecialistCapabilityItem)
+      yield scope.slots.register({
+        name: 'conversation.hero.capabilities.item',
+        id: 'commerce-mode.commerce',
+        order: 55,
+        label: () => t('chip'),
+        locale: NS,
+        inject: (): SpecialistCapabilityInjected => ({ action: 'commerce', open: openFromChip }),
+      }, SpecialistCapabilityItem)
+    })
 
     return () => {
       stopList()
       closeGate()
-      chip()
+      capabilities()
     }
   })
 }

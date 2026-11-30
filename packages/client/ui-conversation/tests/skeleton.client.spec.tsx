@@ -399,11 +399,22 @@ describe('Hero chrome', () => {
     expect(renderSlot).toHaveBeenCalledTimes(1)
     expect(renderSlot.mock.calls[0]?.[0]).toBe('conversation.hero.headline')
     const headlineOwner = renderSlot.mock.calls[0]?.[1]
-    if (headlineOwner === undefined || !('className' in headlineOwner)) {
-      throw new Error('hero headline owner must provide className')
+    if (headlineOwner === undefined || !('className' in headlineOwner) || !('workspaceBound' in headlineOwner)) {
+      throw new Error('hero headline owner must provide className and workspaceBound')
     }
     expect(headlineOwner.className).toBeTypeOf('string')
+    expect(headlineOwner.workspaceBound).toBe(false)
     expect(renderSlot.mock.calls[0]?.[2]?.fallback).toBeTruthy()
+  })
+
+  it('forwards workspaceBound=true to the hero headline slot when a workspace is bound', () => {
+    const renderSlot = vi.fn<HeroShellProps['renderSlot']>((_key, _owner, opts) => opts?.fallback ?? null)
+    render(<HeroShell t={makeTranslate(en, commonEn)} renderSlot={renderSlot} workspaceBound />)
+    const headlineOwner = renderSlot.mock.calls[0]?.[1]
+    if (headlineOwner === undefined || !('workspaceBound' in headlineOwner)) {
+      throw new Error('hero headline owner must provide workspaceBound')
+    }
+    expect(headlineOwner.workspaceBound).toBe(true)
   })
 })
 
@@ -693,10 +704,18 @@ describe('ConversationRoot resident composer', () => {
     // The agent-preset chip sits in the same row, for the same reason: both
     // choices are only open before the first message.
     expect(b.slotCalls).toContain('conversation.hero.agentPreset')
-    expect(b.slotCalls).toContain('conversation.hero.askData')
     expect(b.slotCalls).toContain('conversation.hero.askKnowledge')
+    expect(b.slotCalls).toContain('conversation.hero.belowComposer')
     expect(b.slotCalls).toContain('conversation.hero.agentTeam')
     expect(b.slotCalls).toContain('conversation.atmosphere')
+    expect(b.slotCalls).not.toContain('conversation.hero.askData')
+    expect(b.slotCalls).not.toContain('conversation.hero.commerce')
+    // Below-composer strip and standing squads render after the composer bar.
+    const composerIdx = b.slotCalls.indexOf('conversation.composer.bar')
+    const belowIdx = b.slotCalls.indexOf('conversation.hero.belowComposer')
+    const teamIdx = b.slotCalls.indexOf('conversation.hero.agentTeam')
+    expect(belowIdx).toBeGreaterThan(composerIdx)
+    expect(teamIdx).toBeGreaterThan(belowIdx)
     expect(b.view.queryByText('问数')).toBeNull()
     expect(b.view.queryByText('知识库')).toBeNull()
   })
@@ -707,10 +726,12 @@ describe('ConversationRoot resident composer', () => {
     expect(b.view.queryByRole('textbox')).not.toBeNull()
   })
 
-  it('hides the sendable composer while the ask-data gate is occupied', () => {
+  it('hides the sendable composer, belowComposer strip, and squads while the ask-data gate is occupied', () => {
     const b = mount(sessionSnapshotOf({ blank: true }), undefined, undefined, { askDataGate: true })
     expect(b.view.queryByRole('textbox')).toBeNull()
     expect(b.view.getByTestId('view-conversation.askData.gate')).toBeTruthy()
+    expect(b.slotCalls).not.toContain('conversation.hero.belowComposer')
+    expect(b.view.queryByTestId('view-conversation.hero.agentTeam')).toBeNull()
     expect(b.view.queryByText('问数')).toBeNull()
   })
 

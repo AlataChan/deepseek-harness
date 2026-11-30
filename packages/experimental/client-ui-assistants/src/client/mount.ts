@@ -43,8 +43,7 @@ import { AssistantWorkspaceDialog } from './AssistantWorkspaceDialog.tsx'
 import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
 import { AssistantActionToast, type AssistantActionNotice } from './AssistantActionToast.tsx'
 import { AssistantDirectory, type AssistantDirectoryInjected } from './AssistantDirectory.tsx'
-import { AssistantComposerSelector, AssistantHeroSelector, type AssistantComposerSelectorInjected } from './AssistantComposerSelector.tsx'
-import { createSelectorPreference, SELECTOR_PREFERENCE_KEY } from './selector-preference.ts'
+import { AssistantComposerSelector, type AssistantComposerSelectorInjected } from './AssistantComposerSelector.tsx'
 import { AssistantConversationHeader, type AssistantConversationHeaderInjected } from './AssistantConversationHeader.tsx'
 import { AssistantExampleChips, type AssistantExampleChipsInjected } from './AssistantExampleChips.tsx'
 import { AssistantPredictionDock, type AssistantPredictionDockInjected } from './ComposerPrediction.tsx'
@@ -537,17 +536,8 @@ export function registerUi(ctx: ClientContext, ops?: AssistantClientOps): void {
   }
   const teamRequest = createSnapshotStore<{ teamId: TeamDefinitionId; seq: number } | undefined>(undefined)
   let teamRequestSeq = 0
-  let storage: Storage | undefined
-  try { storage = window.localStorage }
-  catch (error) { void error /* Optional preference storage can be denied by browser settings. */ }
-  const preference = createSelectorPreference(storage)
-  ctx.effect(() => {
-    const sync = (event: StorageEvent) => { if (event.key === SELECTOR_PREFERENCE_KEY || event.key === null) preference.refresh() }
-    window.addEventListener('storage', sync)
-    return () => { window.removeEventListener('storage', sync) }
-  }, 'assistants: composer display preference')
   const selectorProps = (sessionId?: SessionId): AssistantComposerSelectorInjected => ({
-    sessionId, preference, changes: bindingChanges, loadProfiles, loadTeams,
+    sessionId, changes: bindingChanges, loadProfiles, loadTeams,
     sessionState: {
       subscribe: listener => clientSessions.list.subscribe(listener),
       getSnapshot: () => sessionId ? clientSessions.list.getSnapshot().byId[sessionId] : undefined,
@@ -750,19 +740,7 @@ export function registerUi(ctx: ClientContext, ops?: AssistantClientOps): void {
     ),
   )
 
-  // Keep built-in standing squads visible alongside the saved assistant and team selector.
-  ctx.slots.inject('conversation.hero.agentTeam.card', () => ctx.slots.register({
-    name: 'conversation.hero.agentTeam.card', id: 'assistants.selector', locale: NS,
-    inject: () => ({ ...selectorProps(), activeSession: {
-      subscribe: (listener: () => void) => clientSessions.list.subscribe(listener),
-      getSnapshot: () => {
-        const list = clientSessions.list.getSnapshot()
-        return list.ids.find(id => (list.byId[id]?.retainedBy.mainView ?? 0) > 0)
-      },
-    } }),
-  }, AssistantHeroSelector))
-
-  // 4. Conversation header actions: AssistantConversationHeader
+  // 3. Conversation header actions: AssistantConversationHeader
   ctx.slots.inject('conversation.session.header.actions', () =>
     ctx.slots.register(
       {

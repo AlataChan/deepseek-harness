@@ -3,6 +3,8 @@
  */
 
 import type { Context as ClientContext } from '@deepseek-ai/cordis'
+import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
+import { resolveSlotLabel } from '@deepseek-ai/dsh-client-ui-slots'
 import { SessionId } from '@deepseek-ai/dsh-session/types'
 import type {} from '@deepseek-ai/dsh-host-ask-data/client'
 import type {} from '@deepseek-ai/dsh-api-remotes/client'
@@ -15,7 +17,14 @@ import type {} from '@deepseek-ai/dsh-client-ui-agent-preset/client'
 import type {} from '@deepseek-ai/dsh-client-ui-sidebar/client'
 import type {} from '@deepseek-ai/dsh-client-ui-settings/client'
 import type {} from '@deepseek-ai/dsh-client-ui-workspace/client'
-import { CapabilitiesMenu, type CapabilitiesMenuInjected } from './CapabilitiesMenu.tsx'
+import {
+  AskDataCapabilityItem,
+  CAPABILITIES_ITEM_SLOT,
+  CapabilityStrip,
+  type AskDataCapabilityItemInjected,
+  type CapabilityEntryMeta,
+  type CapabilityStripInjected,
+} from './CapabilitiesMenu.tsx'
 import { DataSourcePage } from './DataSourcePage.tsx'
 import { OctopusBrandName } from './OctopusBrandName.tsx'
 import { OctopusHeroHeadline } from './OctopusHeroHeadline.tsx'
@@ -29,8 +38,26 @@ import './chrome.css'
 import { en, zh, type AskDataKey } from './locales.ts'
 
 export type { AskDataChipInjected, AskDataChipProps } from './AskDataChip.tsx'
-export type { CapabilitiesItemOwnerProps, CapabilitiesMenuInjected, CapabilitiesMenuProps } from './CapabilitiesMenu.tsx'
-export { CAPABILITIES_ITEM_SLOT } from './CapabilitiesMenu.tsx'
+export type {
+  AskDataCapabilityItemInjected,
+  AskDataCapabilityItemProps,
+  CapabilitiesItemOwnerProps,
+  CapabilityEntryMeta,
+  CapabilityPinStorage,
+  CapabilityStripInjected,
+  CapabilityStripProps,
+} from './CapabilitiesMenu.tsx'
+export {
+  AskDataCapabilityItem,
+  CAPABILITIES_ITEM_SLOT,
+  CAPABILITY_PINS_KEY,
+  CapabilityStrip,
+  DEFAULT_CAPABILITY_PINS,
+  MAX_PINNED_CAPABILITIES,
+  readCapabilityPins,
+  resolvePinnedCapabilities,
+  writeCapabilityPins,
+} from './CapabilitiesMenu.tsx'
 export type { DataSourcePageProps, ListedPreview, ListedSource } from './DataSourcePage.tsx'
 export type { OctopusMarkProps } from './OctopusMark.tsx'
 export { OctopusMark } from './OctopusMark.tsx'
@@ -261,17 +288,56 @@ export function apply(ctx: ClientContext): void {
       }
     })
 
-    const chip = scope.slots.register({
-      name: 'conversation.hero.askData',
+    const t = scope.locale.bind(NS)
+    const readEntries = (): readonly CapabilityEntryMeta[] => {
+      const items: CapabilityEntryMeta[] = []
+      for (const entry of scope.slots.entriesOfSlot(CAPABILITIES_ITEM_SLOT)) {
+        const id = entry.options.id
+        if (id === undefined) continue
+        items.push({
+          id,
+          label: resolveSlotLabel(entry.options.label) ?? id,
+        })
+      }
+      return items
+    }
+    const capabilityEntries = createSnapshotStore<readonly CapabilityEntryMeta[]>([])
+    const refreshEntries = (): void => {
+      const next = readEntries()
+      const current = capabilityEntries.getSnapshot()
+      const unchanged = current.length === next.length
+        && current.every((item, index) => {
+          const candidate = next.at(index)
+          return candidate !== undefined && item.id === candidate.id && item.label === candidate.label
+        })
+      if (!unchanged) capabilityEntries.set(next)
+    }
+
+    const strip = scope.slots.register({
+      name: 'conversation.hero.belowComposer',
       locale: NS,
       children: { 'conversation.hero.capabilities.item': { kind: 'list', scope: 'session-maybe' } },
-      inject: (): CapabilitiesMenuInjected => ({ openData: toggleFromChip }),
-    }, CapabilitiesMenu)
+      inject: (): CapabilityStripInjected => ({ entries: capabilityEntries }),
+    }, CapabilityStrip)
+    const stopCapabilitySlot = scope.slots.subscribe(CAPABILITIES_ITEM_SLOT, refreshEntries)
+    const stopCapabilityLocale = scope.locale.subscribe(refreshEntries)
+    const dataItem = scope.slots.register({
+      name: 'conversation.hero.capabilities.item',
+      id: 'desktop-ask-data.data',
+      order: 10,
+      label: () => t('chip'),
+      locale: NS,
+      inject: (): AskDataCapabilityItemInjected => ({ openData: toggleFromChip }),
+    }, AskDataCapabilityItem)
+    refreshEntries()
 
     return () => {
       stopList()
+      stopCapabilityLocale()
+      stopCapabilitySlot()
+      dataItem()
       closeGate()
-      chip()
+      strip()
     }
   })
 }

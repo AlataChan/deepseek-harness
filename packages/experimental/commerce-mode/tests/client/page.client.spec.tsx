@@ -4,7 +4,7 @@
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { RemoteError } from '@deepseek-ai/dsh-typert-protocol'
-import { CommerceChip } from '../../src/client/CommerceChip.tsx'
+import { SpecialistCapabilityItem, type SpecialistCapabilityItemProps } from '../../src/client/CommerceChip.tsx'
 import { CommercePage, type CommercePageProps } from '../../src/client/CommercePage.tsx'
 import { zh } from '../../src/client/locales.ts'
 
@@ -109,13 +109,45 @@ describe('CommercePage', () => {
   })
 })
 
-describe('CommerceChip', () => {
-  it('opens the gate from the hero row', () => {
+describe('SpecialistCapabilityItem', () => {
+  it('opens the commerce gate from a menu row and selects NGO from a pinned card', () => {
     const openGate = vi.fn()
     const openNgo = vi.fn()
-    render(<CommerceChip openGate={openGate} openNgo={openNgo} t={key => zh[key]} />)
-    fireEvent.click(screen.getByRole('button', { name: '专项助手' }))
+    const close = vi.fn()
+    const requestWorkspace = vi.fn()
+    const rowView = render(
+      <SpecialistCapabilityItem
+        {...({
+          action: 'commerce',
+          open: openGate,
+          close,
+          presentation: 'row',
+          inert: false,
+          onRequestWorkspace: requestWorkspace,
+          t: (key: keyof typeof zh) => zh[key],
+        } as SpecialistCapabilityItemProps)}
+      />,
+    )
     fireEvent.click(screen.getByRole('menuitem', { name: '电商助手' }))
+    expect(close).toHaveBeenCalledOnce()
     expect(openGate).toHaveBeenCalledOnce()
+    rowView.unmount()
+
+    render(
+      <SpecialistCapabilityItem
+        {...({
+          action: 'ngo',
+          open: openNgo,
+          close,
+          presentation: 'card',
+          inert: true,
+          onRequestWorkspace: requestWorkspace,
+          t: (key: keyof typeof zh) => zh[key],
+        } as SpecialistCapabilityItemProps)}
+      />,
+    )
+    fireEvent.click(screen.getByRole('button', { name: /公益项目助手/ }))
+    expect(openNgo).toHaveBeenCalledOnce()
+    expect(requestWorkspace).toHaveBeenCalledOnce()
   })
 })

@@ -915,7 +915,7 @@ if [[ -f "$ASSISTANT_CLIENT" ]] \
   && grep -q 'assistants.workspace-choice' "$ASSISTANT_CLIENT" \
   && grep -q 'assistants.selector' "$ASSISTANT_CLIENT" \
   && grep -q 'selector-current-name' "$ASSISTANT_CLIENT" \
-  && grep -q 'selector-avatar-shelf' "$ASSISTANT_CLIENT" \
+  && grep -q 'data-assistant-selector' "$ASSISTANT_CLIENT" \
   && grep -q 'Assistant binding does not match the selected Session' "$ASSISTANT_CLIENT"; then
   ok "bundled assistants bind workspace sessions before navigation and display confirmed identity"
 else

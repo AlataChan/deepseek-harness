@@ -160,10 +160,12 @@ export function apply(ctx: ClientContext): void {
         hooks: { askKnowledgeSelection: selection },
       }),
     }, AskKnowledgeDock)
+    const t = scope.locale.bind(NS)
     const capabilitiesRow = scope.slots.inject('conversation.hero.capabilities.item', () => scope.slots.register({
       name: 'conversation.hero.capabilities.item',
       id: 'desktop-ask-knowledge',
       order: 20,
+      label: () => t('chip.unbound'),
       locale: NS,
       inject: (): KnowledgeCapabilitiesRowInjected => ({ openPicker }),
     }, KnowledgeCapabilitiesRow))

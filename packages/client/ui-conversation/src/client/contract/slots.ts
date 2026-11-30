@@ -243,12 +243,10 @@ declare module '@deepseek-ai/dsh-client-ui-slots' {
     'conversation.hero.headline': { kind: 'single'; scope: 'root'; owner: HeroHeadlineOwnerProps }
     /** Agent-preset control staged for a New Session. */
     'conversation.hero.agentPreset': { kind: 'single'; scope: 'session-maybe'; owner: HeroAgentPresetOwnerProps }
-    /** Ask-data chip staged for a New Session. */
-    'conversation.hero.askData': { kind: 'single'; scope: 'root'; owner: HeroAskDataOwnerProps }
     /** Ask-knowledge chip staged for a New Session. */
     'conversation.hero.askKnowledge': { kind: 'single'; scope: 'root'; owner: HeroAskKnowledgeOwnerProps }
-    /** Commerce chip staged for a New Session. */
-    'conversation.hero.commerce': { kind: 'single'; scope: 'root'; owner: HeroCommerceOwnerProps }
+    /** Capability strip staged below the Hero composer card. */
+    'conversation.hero.belowComposer': { kind: 'single'; scope: 'root'; owner: HeroBelowComposerOwnerProps }
     /** Institution-standing squad cards staged for a New Session. */
     'conversation.hero.agentTeam': { kind: 'single'; scope: 'root'; owner: HeroAgentTeamOwnerProps }
     /** Optional conversation-column atmosphere plate behind Hero chrome. */
@@ -317,9 +315,8 @@ declare module '@deepseek-ai/dsh-client-ui-slots' {
         'conversation.hero.headline': { kind: 'single'; scope: 'root' }
         'conversation.hero.workspace': { kind: 'single'; scope: 'root' }
         'conversation.hero.agentPreset': { kind: 'single'; scope: 'session-maybe' }
-        'conversation.hero.askData': { kind: 'single'; scope: 'root' }
         'conversation.hero.askKnowledge': { kind: 'single'; scope: 'root' }
-        'conversation.hero.commerce': { kind: 'single'; scope: 'root' }
+        'conversation.hero.belowComposer': { kind: 'single'; scope: 'root' }
         'conversation.hero.agentTeam': { kind: 'single'; scope: 'root' }
         'conversation.askData.gate': { kind: 'single'; scope: 'root' }
         'conversation.commerce.gate': { kind: 'single'; scope: 'root' }
@@ -364,21 +361,17 @@ export interface HeroAgentPresetOwnerProps {
   children?: never
 }
 
-/** Owner share of the Hero ask-data chip. */
-export interface HeroAskDataOwnerProps {
-  /** Marker field: the occupant owns its opener. */
-  children?: never
+/** Owner share of the Hero strip below the composer card. */
+export interface HeroBelowComposerOwnerProps {
+  /** True while the Hero composer cannot send yet (cold start or missing Workspace). */
+  readonly inert: boolean
+  /** Open the shared Workspace picker when an entry requires a bound Workspace. */
+  readonly onRequestWorkspace: () => void
 }
 
 /** Owner share of the ask-data data-source gate. */
 export interface AskDataGateOwnerProps {
   /** Marker field: the occupant owns remotes and cancel. */
-  children?: never
-}
-
-/** Owner share of the Hero commerce chip. */
-export interface HeroCommerceOwnerProps {
-  /** Marker field: the occupant owns its opener. */
   children?: never
 }
 
@@ -597,6 +590,8 @@ export interface HeroBrandMarkOwnerProps {
 export interface HeroHeadlineOwnerProps {
   /** Host class preserving the official headline typography. */
   className?: string | undefined
+  /** True when a Workspace is bound to the Hero composer. */
+  workspaceBound?: boolean | undefined
 }
 
 /** Presentation props supplied to the conversation-column atmosphere plate. */

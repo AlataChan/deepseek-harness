@@ -77,6 +77,8 @@ function props(overrides: Partial<InstitutionSquadsInjected> & {
       squadId: 'document' as const,
       members: [],
     })),
+    ...(overrides.openSquad === undefined ? {} : { openSquad: overrides.openSquad }),
+    ...(overrides.storage === undefined ? {} : { storage: overrides.storage }),
     openSession: overrides.openSession ?? vi.fn(),
   }
   return {
@@ -212,7 +214,7 @@ describe('InstitutionSquads', () => {
     const openSession = vi.fn()
     render(<InstitutionSquads {...props({ startTask, openSession })} />)
     await waitFor(() => { expect(screen.getByLabelText('文书组')).toBeTruthy() })
-    const dispatchButton = screen.getAllByRole('button', { name: '派活给这支队' })[0]!
+    const dispatchButton = screen.getAllByRole('button', { name: '派新任务 →' })[0]!
     fireEvent.click(dispatchButton)
     await waitFor(() => { expect(screen.getByText('正在创建任务…')).toBeTruthy() })
     fireEvent.click(dispatchButton)
@@ -272,6 +274,7 @@ describe('InstitutionSquads', () => {
     ]
     render(<InstitutionSquads {...props({ rows, startTask, openSession })} />)
     await waitFor(() => { expect(screen.getByText('文书组')).toBeTruthy() })
+    expect(screen.getByText('常设小队（2 支在编）')).toBeTruthy()
     expect(screen.queryByText(/该小队绑定于其他工作区/)).toBeNull()
 
     fireEvent.click(screen.getAllByText('编制座位')[0]!)
@@ -281,8 +284,65 @@ describe('InstitutionSquads', () => {
     expect(screen.getByText(/未知/)).toBeTruthy()
     expect(screen.getByText(/freellmapi \/ auto/)).toBeTruthy()
 
-    fireEvent.click(screen.getAllByRole('button', { name: '派活给这支队' })[1]!)
+    fireEvent.click(screen.getAllByRole('button', { name: '派新任务 →' })[1]!)
     await waitFor(() => { expect(startTask).toHaveBeenCalledWith({ squadId: 'case', workspaceId: WORKSPACE }) })
     expect(openSession).toHaveBeenCalledWith(LEAD)
+  })
+
+  it('persists fold state, renders seat-ordered portraits, and routes 进入现场 through Host openSquad', async () => {
+    const store = new Map<string, string>()
+    const storage = {
+      getItem: (key: string) => store.get(key) ?? null,
+      setItem: (key: string, value: string) => { store.set(key, value) },
+    }
+    const openSquad = vi.fn()
+      .mockResolvedValueOnce({ ok: false as const, error: new RemoteError('gateway/internal', 'TEAM_WORKSPACE_UNVERIFIED: wrong workspace', {}) })
+      .mockResolvedValueOnce({ ok: true as const, value: { sessionId: LEAD, squadId: 'document' as const } })
+    const openSession = vi.fn()
+    const rows: InstitutionSquadView[] = [{
+      id: 'document',
+      displayName: '文书组',
+      displayNameEn: 'Document squad',
+      established: true,
+      leadSessionId: LEAD,
+      seats: [
+        { name: 'archivist', title: '资料员', titleEn: 'Archivist', duty: 'duty' },
+        { name: 'drafter', title: '文书员', titleEn: 'Drafter', duty: 'duty' },
+        { name: 'metric-checker', title: '指标核对员', titleEn: 'Metric checker', duty: 'duty' },
+        { name: 'reviewer', title: '审核员', titleEn: 'Reviewer', duty: 'duty' },
+      ],
+    }]
+
+    const view = render(<InstitutionSquads {...props({ rows, openSquad, openSession, storage })} />)
+    await waitFor(() => { expect(screen.getByText('常设小队（1 支在编）')).toBeTruthy() })
+
+    // Seat-ordered TeamAvatar portraits match room slot characters 1..4: curl, bob, suit, glasses.
+    const portraits = Array.from(view.container.querySelectorAll('[data-squad-roster="document"] img[data-room-character]'))
+      .map(img => img.getAttribute('data-room-character'))
+    expect(portraits).toEqual(['curl', 'bob', 'suit', 'glasses'])
+
+    // 进入现场 defers workspace authority to Host openSquad: rejects cleanly on error, opens on ok.
+    fireEvent.click(screen.getByRole('button', { name: '进入现场' }))
+    await waitFor(() => { expect(screen.getByRole('alert').textContent).toContain('TEAM_WORKSPACE_UNVERIFIED') })
+    expect(openSession).not.toHaveBeenCalled()
+
+    fireEvent.click(screen.getByRole('button', { name: '进入现场' }))
+    await waitFor(() => { expect(openSession).toHaveBeenCalledWith(LEAD) })
+
+    // Fold toggle persists dsh.agent-team.squads-folded.v1 and survives remount.
+    const foldButton = screen.getByRole('button', { name: '收起小队' })
+    expect(foldButton.getAttribute('aria-expanded')).toBe('true')
+    fireEvent.click(foldButton)
+    expect(store.get('dsh.agent-team.squads-folded.v1')).toBe('1')
+    expect(screen.queryByText('文书组')).toBeNull()
+    expect(screen.getByRole('button', { name: '展开小队' }).getAttribute('aria-expanded')).toBe('false')
+
+    view.unmount()
+    render(<InstitutionSquads {...props({ rows, openSquad, openSession, storage })} />)
+    await waitFor(() => { expect(screen.getByText('常设小队（1 支在编）')).toBeTruthy() })
+    expect(screen.queryByText('文书组')).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: '展开小队' }))
+    expect(store.get('dsh.agent-team.squads-folded.v1')).toBe('0')
+    expect(screen.getByText('文书组')).toBeTruthy()
   })
 })

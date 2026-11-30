@@ -6,8 +6,12 @@ const preset = clientBundle('@deepseek-ai/dsh-experimental-client-ui-agent-team'
 
 export default (inlineConfig: { env?: Record<string, string> }) => preset(inlineConfig).map(config => {
   if (config.name !== '@deepseek-ai/dsh-experimental-client-ui-agent-team/client') return config
+  const entryFile = inlineConfig.env?.DSH_BUILD_FACE === undefined
+    ? 'src/client/entry.ts'
+    : 'lib/types/client/entry.js'
   return {
     ...config,
+    entry: { client: entryFile },
     plugins: [{
       name: 'inline-team-room-art',
       load(this: { addWatchFile(file: string): void }, id: string) {

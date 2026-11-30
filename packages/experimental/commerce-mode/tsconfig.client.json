@@ -21,6 +21,7 @@
     { "path": "../../client/ui-slots" },
     { "path": "../../client/ui-workspace" },
     { "path": "../../client/ui-tool" },
+    { "path": "../desktop-ask-data/tsconfig.client.json" },
     { "path": "../../core/session" },
     { "path": "../../host/commerce" },
     { "path": "../../session/session-projection" },

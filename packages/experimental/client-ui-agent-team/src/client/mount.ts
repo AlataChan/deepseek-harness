@@ -2,6 +2,8 @@
 
 import type {
   EnsureInstitutionSquadResult,
+  OpenInstitutionSquadRequest,
+  OpenInstitutionSquadResult,
   StartInstitutionTaskRequest,
   InstitutionSquadView,
   TeamMemberView as TeamRosterMember,
@@ -95,6 +97,9 @@ function registerUi(ctx: ClientContext): void {
     listInstitutionSquadsForWorkspace?: (
       request?: { readonly workspaceId?: string },
     ) => Promise<InstitutionRemoteResult<InstitutionSquadView[]>>
+    openInstitutionSquad?: (
+      request: OpenInstitutionSquadRequest,
+    ) => Promise<InstitutionRemoteResult<OpenInstitutionSquadResult>>
     updateInstitutionSeat: (
       request: UpdateInstitutionSeatRequest,
     ) => Promise<InstitutionRemoteResult<InstitutionSquadView[]>>
@@ -105,12 +110,16 @@ function registerUi(ctx: ClientContext): void {
   }
   const teams = ctx.remote.agentTeams as InstitutionTeamsRemote
   const sessionRemote = ctx.remote.session as SessionCatalogRemote
+  const openInstitutionSquad = teams.openInstitutionSquad
   const squads: InstitutionSquadsInjected = {
     list: workspaceId =>
       workspaceId !== undefined && teams.listInstitutionSquadsForWorkspace
         ? teams.listInstitutionSquadsForWorkspace({ workspaceId })
         : teams.listInstitutionSquads(),
     startTask: request => teams.startInstitutionTask(request),
+    ...(openInstitutionSquad === undefined
+      ? {}
+      : { openSquad: request => openInstitutionSquad(request) }),
     updateSeat: request => teams.updateInstitutionSeat(request),
     models: () => sessionRemote.modelCatalog(),
     openSession: (sessionId) => { ctx.uiWorkspace.openSession(sessionId) },

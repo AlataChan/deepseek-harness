@@ -340,7 +340,7 @@ export function TeamTopology<Id extends string>({ view, copy, revealKey = 0, sea
                       >
                         <img className={css.roomBackground} data-room-table={table}
                           src={index === 0 ? roomThemes[theme] : ROOM_BACKGROUND_URL} alt="" />
-                        {index === 0 && theme === 'coastal' && <img src={ROOM_WHALE_URL} className={css.roomMascot} alt="" />}
+                        {index === 0 && <img src={ROOM_WHALE_URL} className={css.roomMascot} data-room-mascot="" alt="" />}
                         {index > 0 && <img className={css.roomTable} src={ROOM_TABLE_URL} alt="" />}
                       </div>
                     </div>

@@ -6,6 +6,7 @@
 /** Overlay dictionary keys. */
 export type AskKnowledgeKey =
   | 'chip.unbound'
+  | 'capabilities.hint'
   | 'picker.title'
   | 'picker.summary'
   | 'picker.rulesToggle'
@@ -99,6 +100,7 @@ export type AskKnowledgeKey =
 /** Chinese copy for the ask-knowledge chip, picker, settings, and ingest. */
 const zh = {
   'chip.unbound': '问知识',
+  'capabilities.hint': '挂上知识库再提问',
   'picker.title': '选一个知识库',
   'picker.summary': '挂上一个可复用的文档库；表格请走问数据。',
   'picker.rulesToggle': '规则',
@@ -193,6 +195,7 @@ const zh = {
 /** English copy for the ask-knowledge chip, picker, settings, and ingest. */
 const en = {
   'chip.unbound': 'Ask knowledge',
+  'capabilities.hint': 'Attach a library and ask',
   'picker.title': 'Choose a knowledge library',
   'picker.summary': 'Hang a reusable document library. Spreadsheets belong in ask-data.',
   'picker.rulesToggle': 'Rules',

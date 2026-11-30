@@ -132,15 +132,10 @@ export function ConversationContent(props: ConversationContentProps) {
         onClose: () => { setPickerOpen(false) },
       })}
       {renderSlot('conversation.hero.agentPreset', {})}
-      {renderSlot('conversation.hero.askData', {})}
       {renderSlot('conversation.hero.askKnowledge', {})}
-      {renderSlot('conversation.hero.commerce', {})}
     </div>
   )
   const squadWorkspaceId = pendingWorkspaceId ?? sessionWorkspace?.workspaceId
-  const heroSquadRow = renderSlot('conversation.hero.agentTeam', {
-    ...squadWorkspaceId === undefined ? {} : { workspaceId: squadWorkspaceId },
-  })
 
   // The placeholder chip ("Choose workspace") and the Workspace-trigger input travel
   // together: no workspace picked yet (cold start, no session at all), or a
@@ -152,6 +147,7 @@ export function ConversationContent(props: ConversationContentProps) {
   // one disabled textarea, never a second tree. The no-workspace state wins
   // when both hold — picking a workspace is the earlier prerequisite.
   const blocked = !inert && composerBlock !== undefined
+  const openWorkspacePicker = (): void => { setPickerOpen(true) }
   const inputBar = renderSlot('conversation.composer.bar', {
     variant: hero ? 'hero' : 'composer',
     ...(inert
@@ -159,7 +155,7 @@ export function ConversationContent(props: ConversationContentProps) {
         disabled: true,
         placeholder: t('placeholder.workspace'),
         workspacePickerOpen: pickerOpen,
-        onRequestWorkspace: () => { setPickerOpen(true) },
+        onRequestWorkspace: openWorkspacePicker,
       }
       : blocked
         // `blocked`, not `disabled`: the bar refuses input either way, but a
@@ -169,11 +165,23 @@ export function ConversationContent(props: ConversationContentProps) {
         : hero ? { placeholder: t('placeholder.hero') } : {}),
   })
 
+  const gateActive = askDataGateOccupied || commerceGateOccupied
+  const heroBelowComposer = hero && !gateActive
+    ? renderSlot('conversation.hero.belowComposer', {
+      inert,
+      onRequestWorkspace: openWorkspacePicker,
+    })
+    : null
+  const heroSquadRow = hero && !gateActive
+    ? renderSlot('conversation.hero.agentTeam', {
+      ...squadWorkspaceId === undefined ? {} : { workspaceId: squadWorkspaceId },
+    })
+    : null
+
   const composerBar = (
     <div className={clsx(css.composerStack, hero && css.composerHero)}>
-      {hero && <HeroShell t={t} renderSlot={renderSlot} />}
+      {hero && <HeroShell t={t} renderSlot={renderSlot} workspaceBound={!inert} />}
       {hero && heroWorkspaceRow}
-      {hero && heroSquadRow}
       {renderSlot('conversation.askKnowledge.picker', {})}
       {askDataGateOccupied
         ? renderSlot('conversation.askData.gate', {})
@@ -185,6 +193,8 @@ export function ConversationContent(props: ConversationContentProps) {
               {inputBar}
             </>
           )}
+      {heroBelowComposer}
+      {heroSquadRow}
     </div>
   )
 

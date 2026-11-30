@@ -433,7 +433,7 @@ describe('AssistantsPanelIcon', () => {
 })
 
 describe('mount and slot registrations', () => {
-  it('registers all 5 persistent assistant slots into Context', async () => {
+  it('registers the persistent assistant slots into Context without hero card duplication', async () => {
     const ctx = new Context()
 
     const registeredSlots: string[] = []
@@ -459,7 +459,7 @@ describe('mount and slot registrations', () => {
     const cleanupFn = await mountAssistantsUi(ctx)
     expect(registeredSlots).toContain('sidebar.panellist')
     expect(registeredSlots).toContain('main')
-    expect(registeredSlots).toContain('conversation.hero.agentTeam.card')
+    expect(registeredSlots).not.toContain('conversation.hero.agentTeam.card')
     expect(registeredSlots).toContain('conversation.session.header.actions')
     expect(registeredSlots).toContain('conversation.input.dock')
 

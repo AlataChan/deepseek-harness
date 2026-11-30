@@ -45,7 +45,7 @@ const clientBundle = (name) => {
 }
 const markerSets = {
   'desktop-ask-data': ['desktop-brand-mark', 'desktop-brand-notice', 'brandMark', 'settings.general.item'],
-  'client-ui-assistants': ['assistants.selector', 'selector-current-name', 'selector-avatar-shelf', 'assistants.workspace-choice',
+  'client-ui-assistants': ['assistants.selector', 'selector-current-name', 'data-assistant-selector', 'assistants.workspace-choice',
     'Assistant binding does not match the selected Session', 'avatarPeople', 'roomCharacterPortrait', 'data-team-badge'],
   'client-ui-agent-team': ['data-room-character', 'data-room-activity', 'roomCharacterPortrait'],
 }

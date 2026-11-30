@@ -1,11 +1,18 @@
 /**
- * 专业能力 menu rows: Make Video, Make Voiceover, and the clone-sample file
- * control. The clone dialog clips as a body portal sheet.
+ * Hero capability entries for media creation: Make Video (`desktop-media.video`),
+ * Make Voiceover (`desktop-media.speech`), and Clone Voice (`desktop-media.clone`).
+ * Each entry renders as either a pinned Hero card or an overflow menu row; the
+ * clone dialog clips as a body portal sheet.
  */
 
 import { useRef, useState, type ChangeEvent } from 'react'
 import { createPortal } from 'react-dom'
-import { MenuItemButton } from '@deepseek-ai/dsh-client-ui-primitives'
+import {
+  IconMicrophoneOutlineRegular,
+  IconPlayOutlineRegular,
+  IconSparkleRegular,
+  MenuItemButton,
+} from '@deepseek-ai/dsh-client-ui-primitives'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import type { InjectFace, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
 import type { MediaKey } from './locales.ts'
@@ -16,15 +23,20 @@ import {
 } from './VoicePicker.tsx'
 import css from './CreationShortcuts.module.css'
 
-/** Actions the rows need from their registrant. */
+/** Single creation action hosted by one `conversation.hero.capabilities.item` entry. */
+export type MediaCreationAction = 'video' | 'speech' | 'clone'
+
+/** Actions the creation entries need from their registrant. */
 export interface CreationShortcutsInjected {
   remotes?: MediaSessionRemotes | undefined
   credentials?: MediaCredentialsRemotes | undefined
   sessionId?: SessionId | undefined
   workspaceId?: string | undefined
+  /** Narrow this entry to one action; omitted renders all three menu rows together. */
+  action?: MediaCreationAction | undefined
 }
 
-/** Full props of the 专业能力 creation rows. */
+/** Full props of the Hero media creation entries. */
 export type CreationShortcutsProps =
   PropsRuntime<'conversation.hero.capabilities.item'>
   & InjectFace<CreationShortcutsInjected>
@@ -39,13 +51,32 @@ export function fileFromPicker(event: ChangeEvent<HTMLInputElement>): File | und
   return event.target.files?.[0]
 }
 
+const ACTION_COPY: Record<MediaCreationAction, {
+  readonly id: string
+  readonly labelKey: MediaKey
+  readonly hintKey: MediaKey
+}> = {
+  video: { id: 'desktop-media.video', labelKey: 'shortcut.video', hintKey: 'shortcut.videoHint' },
+  speech: { id: 'desktop-media.speech', labelKey: 'shortcut.speech', hintKey: 'shortcut.speechHint' },
+  clone: { id: 'desktop-media.clone', labelKey: 'shortcut.clone', hintKey: 'shortcut.cloneHint' },
+}
+
+function actionIcon(action: MediaCreationAction, size: number) {
+  switch (action) {
+    case 'video': return <IconPlayOutlineRegular size={size} />
+    case 'speech': return <IconMicrophoneOutlineRegular size={size} />
+    case 'clone': return <IconSparkleRegular size={size} />
+  }
+}
+
 /**
- * Render Make Video, Make Voiceover, and the clone-sample row.
- * @param props - session input actions, remotes, the menu close seat, and locale.
- * @returns the menu rows and the clone sheet.
+ * Render one creation action (or all three legacy rows when `action` is omitted).
+ * @param props - session input actions, remotes, presentation mode, menu close seat, and locale.
+ * @returns the card/row entry and, for clone, its hidden picker and consent dialog.
  */
 export function CreationShortcuts({
-  inputActions, sessionId, remotes, credentials, workspaceId, close: closeMenu, t,
+  inputActions, sessionId, remotes, credentials, workspaceId, action,
+  close: closeMenu, presentation = 'row', inert = false, onRequestWorkspace, t,
 }: CreationShortcutsProps) {
   const [file, setFile] = useState<File | undefined>()
   const [authorized, setAuthorized] = useState(false)
@@ -67,6 +98,11 @@ export function CreationShortcuts({
     return undefined
   }
   const send = (key: MediaKey): void => {
+    if (inert) {
+      closeMenu()
+      onRequestWorkspace?.()
+      return
+    }
     if (inputActions === undefined) {
       setNotice(t('preflight.noSession'))
       return
@@ -82,6 +118,14 @@ export function CreationShortcuts({
       actions.submit()
       closeMenu()
     })
+  }
+  const triggerClone = (): void => {
+    if (inert) {
+      closeMenu()
+      onRequestWorkspace?.()
+      return
+    }
+    fileInputRef.current?.click()
   }
   const choose = (event: ChangeEvent<HTMLInputElement>): void => {
     const next = fileFromPicker(event)
@@ -149,27 +193,62 @@ export function CreationShortcuts({
     actions.submit()
     dismiss()
   }
+
+  const runAction = (kind: MediaCreationAction): void => {
+    if (kind === 'video') send('prompt.video')
+    else if (kind === 'speech') send('prompt.speech')
+    else triggerClone()
+  }
+
+  const renderEntry = (kind: MediaCreationAction) => {
+    const meta = ACTION_COPY[kind]
+    if (presentation === 'card') {
+      return (
+        <button
+          key={kind}
+          type="button"
+          data-capability-card-button=""
+          data-capability-id={meta.id}
+          onClick={() => { runAction(kind) }}
+        >
+          <span data-capability-card-head="">
+            {actionIcon(kind, 15)}
+            <span data-capability-card-title="">{t(meta.labelKey)}</span>
+          </span>
+          <span data-capability-card-hint="">{t(meta.hintKey)}</span>
+        </button>
+      )
+    }
+    return (
+      <MenuItemButton
+        key={kind}
+        icon={actionIcon(kind, 14)}
+        onSelect={() => { runAction(kind) }}
+      >
+        {t(meta.labelKey)}
+      </MenuItemButton>
+    )
+  }
+
+  const actionsToRender: readonly MediaCreationAction[] =
+    action === undefined ? ['video', 'speech', 'clone'] : [action]
+  const includesClone = actionsToRender.includes('clone')
+
   return (
     <>
+      {actionsToRender.map(renderEntry)}
       {notice === undefined ? null : <p className={css.notice} role="alert">{notice}</p>}
-      <MenuItemButton onSelect={() => { send('prompt.video') }}>
-        {t('shortcut.video')}
-      </MenuItemButton>
-      <MenuItemButton onSelect={() => { send('prompt.speech') }}>
-        {t('shortcut.speech')}
-      </MenuItemButton>
-      <MenuItemButton onSelect={() => { fileInputRef.current?.click() }}>
-        {t('shortcut.clone')}
-      </MenuItemButton>
-      <input
-        ref={fileInputRef}
-        type="file"
-        hidden
-        aria-label={t('shortcut.clone')}
-        onChange={choose}
-        onInput={choose}
-      />
-      {file !== undefined && typeof document !== 'undefined'
+      {includesClone && (
+        <input
+          ref={fileInputRef}
+          type="file"
+          hidden
+          aria-label={t('shortcut.clone')}
+          onChange={choose}
+          onInput={choose}
+        />
+      )}
+      {includesClone && file !== undefined && typeof document !== 'undefined'
         ? createPortal(
           <div className={css.sheetOverlay} role="presentation">
             <section className={css.sheet} role="dialog" aria-label={t('shortcut.clone')}>

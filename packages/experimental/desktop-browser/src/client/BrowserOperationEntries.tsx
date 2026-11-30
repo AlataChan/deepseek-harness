@@ -38,20 +38,40 @@ export type BrowserComposerButtonProps =
  * @returns MenuItemButton triggering the Web Operation modal.
  */
 export function BrowserCapabilitiesRow({
-  close, source, inputActions, bindInputActions, t,
+  close, presentation = 'row', source, inputActions, bindInputActions, t,
 }: BrowserCapabilitiesRowProps) {
   useEffect(() => {
     bindInputActions(inputActions)
     return () => { bindInputActions(undefined) }
   }, [bindInputActions, inputActions])
 
+  const act = (): void => {
+    close()
+    source.openModal()
+  }
+
+  if (presentation === 'card') {
+    return (
+      <button
+        type="button"
+        data-desktop-browser-hero-item=""
+        data-capability-card-button=""
+        data-capability-id="desktop-browser-entry"
+        onClick={act}
+      >
+        <span data-capability-card-head="">
+          <IconGlobeOutlineRegular size={15} />
+          <span data-capability-card-title="">{t('entry.label')}</span>
+        </span>
+        <span data-capability-card-hint="">{t('entry.hint')}</span>
+      </button>
+    )
+  }
+
   return (
     <MenuItemButton
       data-desktop-browser-hero-item=""
-      onSelect={() => {
-        close()
-        source.openModal()
-      }}
+      onSelect={act}
     >
       <span className={css.menuRow}>
         <IconGlobeOutlineRegular size={14} />

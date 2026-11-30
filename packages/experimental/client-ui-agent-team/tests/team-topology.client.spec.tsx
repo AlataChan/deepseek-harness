@@ -221,3 +221,15 @@ it('keeps the selected real member and seat while changing room scenes, includin
   unmount()
   expect(render(<TeamTopology view={view} copy={copy} />).container.querySelector('[data-room-theme="night"]')).not.toBeNull()
 })
+
+it('keeps the main-table whale mascot visible across all three room scenes (coastal, daylight, night)', () => {
+  const { container, getByRole } = render(<TeamTopology view={view} copy={copy} />)
+  const select = getByRole('combobox', { name: zh.roomTheme })
+  for (const scene of ['coastal', 'daylight', 'night'] as const) {
+    fireEvent.change(select, { target: { value: scene } })
+    expect(container.querySelector('[data-room-theme]')?.getAttribute('data-room-theme')).toBe(scene)
+    const mascots = container.querySelectorAll('[data-room-mascot]')
+    expect(mascots).toHaveLength(1)
+    expect(mascots[0]?.getAttribute('src')).toBeTruthy()
+  }
+})

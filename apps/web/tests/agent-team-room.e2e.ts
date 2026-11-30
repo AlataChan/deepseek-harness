@@ -2,7 +2,7 @@
 import type {} from '@deepseek-ai/dsh-api-session-controller'
 import type {} from '@deepseek-ai/dsh-experimental-assistant-registry'
 import { SessionId } from '@deepseek-ai/dsh-session'
-import { mkdtemp, readFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { fileURLToPath } from 'node:url'
@@ -13,7 +13,7 @@ import {
   launchWebScaffold, realizeSeedFixture, seedSession, selectedSessionFixture, watchConsole,
   type WebScaffold,
 } from './scaffold.ts'
-import { newEnglishPage } from './support.ts'
+import { connectFreshWorkspaceZh, newEnglishPage } from './support.ts'
 
 const RECORDING = fileURLToPath(new URL('../../../snapshots/session/team-orchestration', import.meta.url))
 const EXPECTED = fileURLToPath(new URL('../../../snapshots/web/team-room', import.meta.url))
@@ -54,13 +54,18 @@ describe('recorded Team Room', () => {
     if (screenshotDir) console.log(`Team Room screenshots: ${screenshotDir}`)
   })
 
-  it('keeps all three built-in squads visible with the saved selector in the composed homepage', async () => {
+  it('keeps all three built-in squads visible with seat portraits, fold state, and Enter room in the composed homepage', async () => {
     const squads = page.getByRole('region', { name: 'Standing squads', exact: true })
     await squads.waitFor({ timeout: 15_000 })
     for (const name of ['Document squad', 'Case squad', 'Comms squad']) {
       expect(await squads.getByRole('button', { name, exact: true }).count()).toBe(1)
     }
-    expect(await squads.locator('[data-assistant-selector]').count()).toBe(1)
+    // Cold-state AssistantHeroSelector on conversation.hero.agentTeam.card is retired in Variant B.
+    expect(await squads.locator('[data-assistant-selector]').count()).toBe(0)
+    // Seat-ordered TeamAvatar portraits match room slot characters 1..4.
+    const docCharacters = await squads.locator('[data-squad-roster="document"] img[data-room-character]')
+      .evaluateAll(nodes => nodes.map(node => node.getAttribute('data-room-character')))
+    expect(docCharacters).toEqual(['curl', 'bob', 'suit', 'glasses'])
     await squads.getByRole('button', { name: 'Roster seats', exact: true }).first().click()
     expect(await squads.innerText()).toContain('archivist')
     expect(await squads.innerText()).toContain('metric-checker')
@@ -74,8 +79,18 @@ describe('recorded Team Room', () => {
     await page.screenshot({ path: join(screenshotDir, 'home-narrow.png') })
     await expect.poll(() => squads.evaluate(node => node.scrollWidth <= node.clientWidth + 1)).toBe(true)
     await page.setViewportSize({ width: 1440, height: 1024 })
+    // Fold state persists across reload via dsh.agent-team.squads-folded.v1.
+    await squads.getByRole('button', { name: 'Collapse squads', exact: true }).click()
+    expect(await squads.getAttribute('data-squads-folded')).toBe('true')
+    expect(await squads.getByRole('button', { name: 'Document squad', exact: true }).count()).toBe(0)
+    await page.reload({ waitUntil: 'load' })
+    await squads.waitFor({ timeout: 15_000 })
+    expect(await squads.getAttribute('data-squads-folded')).toBe('true')
+    await squads.getByRole('button', { name: 'Expand squads', exact: true }).click()
+    expect(await squads.getAttribute('data-squads-folded')).toBe('false')
     expect((await scaffold.ctx.agentTeams.listInstitutionSquads()).every(row => row.leadSessionId === undefined)).toBe(true)
     expect(await scaffold.ctx.assistants.listTeams()).toHaveLength(0)
+    await squads.getByRole('button', { name: 'Roster seats', exact: true }).first().click()
     const archivistModel = squads.getByRole('combobox', { name: 'Model', exact: true }).first()
     const selectedRoute = await archivistModel.selectOption({ label: 'DeepSeek / DeepSeek-V4-Flash' })
     const [provider, model] = selectedRoute[0]!.split(':')
@@ -90,6 +105,12 @@ describe('recorded Team Room', () => {
     await page.reload({ waitUntil: 'load' })
     await squads.getByRole('button', { name: 'Document squad', exact: true }).waitFor()
     await expect.poll(async () => (await scaffold.ctx.agentTeams.listInstitutionSquads()).find(row => row.id === 'document')?.leadSessionId).toBe(SESSION)
+    // Enter room calls Host openInstitutionSquad and enforces workspace authority.
+    const enterRoomButton = squads.locator('[data-squad-enter="document"]')
+    await enterRoomButton.waitFor()
+    await enterRoomButton.click()
+    await squads.getByRole('alert').waitFor()
+    expect(await squads.getByRole('alert').innerText()).toContain('workspaceId is required')
     await squads.getByRole('button', { name: 'Document squad', exact: true }).click()
     await squads.waitFor({ state: 'hidden' })
     const catalog = await scaffold.ctx.agentTeams.readInstitutionCatalog()
@@ -283,6 +304,7 @@ describe('recorded Team Room', () => {
       await scene.selectOption(theme)
       expect(await inward.evaluateAll(readCharacters)).toEqual(['curl', 'bob', 'suit', 'glasses'])
       expect(await stage.and(panel.locator('[data-room-pose="coordinator"]')).count()).toBe(1)
+      expect(await mainTable.locator('[data-room-mascot]').count()).toBe(1)
       await expect.poll(() => stage.or(mainTable.locator('img')).evaluateAll((nodes: HTMLImageElement[]) =>
         nodes.every(node => node.complete && node.naturalWidth > 0))).toBe(true)
       await mainTable.screenshot({ path: join(screenshotDir, `main-table-${theme}.png`) })
@@ -339,4 +361,159 @@ describe('recorded Team Room', () => {
     await page.screenshot({ path: join(screenshotDir, 'coastal-handoff.png') })
     expect(tripwire.pageErrors).toEqual([])
   })
+})
+
+describe('Variant B Home: capability strip, mode pills, gates, and viewport scrolling', () => {
+  let screenshotDir: string
+  let overlayDir: string
+  let scaffold: WebScaffold
+  let browser: Browser
+  let page: Page
+  let tripwire: ReturnType<typeof watchConsole>
+
+  const pkg = (rel: string): string => fileURLToPath(new URL(`../../../${rel}/package.json`, import.meta.url))
+
+  beforeAll(async () => {
+    const customDir = process.env['DSH_S2_EVIDENCE_DIR']
+    screenshotDir = customDir
+      ? (await mkdir(customDir, { recursive: true }), customDir)
+      : await mkdtemp(join(tmpdir(), 'dsh-variant-b-home-'))
+    overlayDir = await mkdtemp(join(tmpdir(), 'dsh-variant-b-overlay-'))
+    const baseOverlay = await readFile(OVERLAY, 'utf8')
+    const commercePatch = await readFile(
+      fileURLToPath(new URL('../../../packages/experimental/commerce-mode/cordis.patch.yml', import.meta.url)),
+      'utf8',
+    )
+    const composedOverlay = [
+      baseOverlay,
+      '- insert:',
+      '    - id: desktop-ask-data',
+      '      name: \'@deepseek-ai/dsh-experimental-desktop-ask-data\'',
+      '    - id: desktop-ask-knowledge',
+      '      name: \'@deepseek-ai/dsh-experimental-desktop-ask-knowledge\'',
+      '    - id: desktop-media',
+      '      name: \'@deepseek-ai/dsh-experimental-desktop-media\'',
+      '    - id: desktop-speech-transcribe',
+      '      name: \'@deepseek-ai/dsh-experimental-desktop-speech-transcribe\'',
+      '    - id: desktop-browser',
+      '      name: \'@deepseek-ai/dsh-experimental-desktop-browser\'',
+      '    - id: desktop-hero-atmosphere',
+      '      name: \'@deepseek-ai/dsh-experimental-desktop-hero-atmosphere\'',
+      commercePatch,
+    ].join('\n')
+    const overlayPath = join(overlayDir, 'variant-b-home.overlay.yml')
+    await writeFile(overlayPath, composedOverlay, 'utf8')
+    scaffold = await launchWebScaffold({
+      extraOverlayPath: overlayPath,
+      extraInstallAnchors: [
+        ANCHOR,
+        pkg('packages/experimental/client-ui-assistants'),
+        pkg('packages/experimental/desktop-ask-data'),
+        pkg('packages/experimental/desktop-ask-knowledge'),
+        pkg('packages/experimental/desktop-media'),
+        pkg('packages/experimental/desktop-speech-transcribe'),
+        pkg('packages/experimental/desktop-browser'),
+        pkg('packages/experimental/commerce-mode'),
+        pkg('packages/experimental/desktop-hero-atmosphere'),
+      ],
+    })
+    browser = await chromium.launch()
+    const context = await browser.newContext({ locale: 'zh-CN' })
+    await context.addInitScript(() => {
+      try { window.localStorage.setItem('dsh:locale', 'zh') } catch {}
+    })
+    page = await context.newPage()
+    await page.setViewportSize({ width: 1440, height: 1024 })
+    tripwire = watchConsole(page)
+    await page.goto(scaffold.authenticatedUrl, { waitUntil: 'load' })
+  }, 180_000)
+
+  afterAll(async () => {
+    try { await browser?.close() } finally { await scaffold?.close() }
+    if (screenshotDir) console.log(`Variant B Home screenshots: ${screenshotDir}`)
+  })
+
+  it('renders belowComposer strip, pins across reload, mode pills, gate suppression, and short/narrow scroll', async () => {
+    const strip = page.locator('[data-capability-strip]')
+    await strip.waitFor({ timeout: 20_000 })
+    const squads = page.getByRole('region', { name: '常设小队', exact: true })
+    await squads.waitFor({ timeout: 20_000 })
+
+    // 1. Unbound Hero: headline shows folder guidance, no duplicate header chips, 4 seeded pinned cards.
+    expect(await page.getByText('先选工作文件夹，再提问', { exact: true }).isVisible()).toBe(true)
+    expect(await page.getByRole('button', { name: '专项助手' }).count()).toBe(0)
+    expect(await strip.locator('[data-capability-card]').evaluateAll(nodes =>
+      nodes.map(node => node.getAttribute('data-capability-card')))).toEqual([
+      'desktop-ask-data.data',
+      'desktop-ask-knowledge',
+      'desktop-media.video',
+      'commerce-mode.ngo',
+    ])
+
+    // 2. Floating <Menu portal align="end"> opens without shifting 常设小队 layout Y.
+    const squadsYBefore = (await squads.boundingBox())?.y
+    if (squadsYBefore === undefined) throw new Error('Standing squads not laid out')
+    await strip.locator('[data-capability-more]').click()
+    await page.locator('[data-capability-menu-row="desktop-browser-entry"]').waitFor()
+    const squadsYDuring = (await squads.boundingBox())?.y
+    expect(squadsYDuring).toBe(squadsYBefore)
+
+    // 3. 4-card cap + unpin/pin + reload persistence via dsh.hero.capability-pins.v1.
+    const browserPin = page.locator('[data-capability-pin="desktop-browser-entry"]')
+    expect(await browserPin.isDisabled()).toBe(true)
+    await page.locator('[data-capability-pin="desktop-media.video"]').click()
+    await expect.poll(() => browserPin.isDisabled()).toBe(false)
+    await browserPin.click()
+    await page.keyboard.press('Escape')
+
+    await page.reload({ waitUntil: 'load' })
+    await strip.waitFor({ timeout: 20_000 })
+    expect(await strip.locator('[data-capability-card]').evaluateAll(nodes =>
+      nodes.map(node => node.getAttribute('data-capability-card')))).toEqual([
+      'desktop-ask-data.data',
+      'desktop-ask-knowledge',
+      'commerce-mode.ngo',
+      'desktop-browser-entry',
+    ])
+
+    // 4. Bind a workspace: headline switches to bound prompt, dock shows 普通对话 | AI员工 | 常设团队 with no duplicate ordinary summary.
+    await connectFreshWorkspaceZh(page, scaffold.workspaceCwd, 'variant-b-home')
+    await page.getByText('今天想推进哪项工作？', { exact: true }).waitFor({ timeout: 15_000 })
+    const selector = page.locator('[data-assistant-selector]')
+    await selector.waitFor({ timeout: 15_000 })
+    expect(await selector.getByRole('button', { name: '普通对话', exact: true }).getAttribute('aria-pressed')).toBe('true')
+    expect(await selector.getByRole('button', { name: 'AI员工', exact: true }).count()).toBe(1)
+    expect(await selector.getByRole('button', { name: '常设团队', exact: true }).count()).toBe(1)
+    expect(await selector.getByTestId('selector-current-name').count()).toBe(0)
+
+    await page.screenshot({ path: join(screenshotDir, 'variant-b-home-light.png') })
+    await page.evaluate(() => { document.body.setAttribute('data-ds-dark-theme', '') })
+    await page.screenshot({ path: join(screenshotDir, 'variant-b-home-dark.png') })
+    await page.evaluate(() => { document.body.removeAttribute('data-ds-dark-theme') })
+
+    // 5. Full-area ask-data gate suppresses both belowComposer strip and 常设小队; cancel restores both.
+    await strip.locator('[data-capability-id="desktop-ask-data.data"]').click()
+    await page.getByText('选一份要问的数据', { exact: true }).waitFor({ timeout: 15_000 })
+    expect(await strip.count()).toBe(0)
+    expect(await squads.count()).toBe(0)
+    await page.getByRole('button', { name: '取消', exact: true }).click()
+    await strip.waitFor({ timeout: 15_000 })
+    await squads.waitFor({ timeout: 15_000 })
+
+    // 6. Narrow and short viewport: 4-to-2 grid, zero horizontal overflow, headline reachable at scrollTop 0.
+    await page.setViewportSize({ width: 620, height: 540 })
+    await page.screenshot({ path: join(screenshotDir, 'variant-b-home-narrow.png') })
+    await expect.poll(() => strip.evaluate(node => node.scrollWidth <= node.clientWidth + 1)).toBe(true)
+    const scrollInfo = await page.evaluate(() => {
+      const scroller = document.querySelector('[data-conversation-scroll]')
+      const headline = Array.from(document.querySelectorAll('span')).find(el => el.textContent === '今天想推进哪项工作？')
+      if (!scroller || !headline) return null
+      scroller.scrollTop = 0
+      const sRect = scroller.getBoundingClientRect()
+      const hRect = headline.getBoundingClientRect()
+      return { topVisible: hRect.top >= sRect.top - 2, scrollable: scroller.scrollHeight >= scroller.clientHeight }
+    })
+    expect(scrollInfo).toEqual({ topVisible: true, scrollable: true })
+    expect(tripwire.pageErrors).toEqual([])
+  }, 180_000)
 })

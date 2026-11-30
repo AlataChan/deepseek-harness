@@ -1058,8 +1058,6 @@
     "19d18d4d9c6133c5b2120bc44b9e98623fc469c80f1dd4c0422a970befe723b1": 1
   },
   "packages/experimental/commerce-mode/tests/client/apply.client.spec.ts": {
-    "10cb20bf7cb319751e7f46e9150d9cd9d58f8189d405dff9a0856f8e4e436d09": 1,
-    "6c1498f6e74be54876696743475859f2f60de908c8459cf656fddb66c69f3d94": 2,
     "9bbb2ba244c83b70859bc57dfdec3414666cf049aa57a2b2b4bfb7bb9c37675d": 1
   },
   "packages/experimental/commerce-mode/tests/client/change-row.client.spec.tsx": {
@@ -1087,8 +1085,7 @@
     "19d18d4d9c6133c5b2120bc44b9e98623fc469c80f1dd4c0422a970befe723b1": 1
   },
   "packages/experimental/desktop-ask-data/tests/apply.client.spec.ts": {
-    "4603b5922691b3d1ad924581604ae196437e50c3c478c066d63de632a5c6dfa4": 1,
-    "c6618e5d49c0d2b35c6ffdb3e89437816bb8e664b63bb190541f712a1f5d1418": 13
+    "4603b5922691b3d1ad924581604ae196437e50c3c478c066d63de632a5c6dfa4": 1
   },
   "packages/experimental/desktop-ask-data/tests/first-ask.host.spec.ts": {
     "0a83ecbbd83aff377381cd617da9cfa8d675e628b29381476b93949cfbbf9974": 1,

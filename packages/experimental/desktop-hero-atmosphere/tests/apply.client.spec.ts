@@ -1,4 +1,6 @@
 // @vitest-environment jsdom
+import { readFileSync } from 'node:fs'
+import { resolve } from 'node:path'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import { SlotRegistry } from '@deepseek-ai/dsh-client-ui-renderer/client'
@@ -46,5 +48,18 @@ describe('desktop-hero-atmosphere client apply', () => {
     expect(injected.driftUrl.endsWith('/media/k1.jpg')).toBe(true)
     expect(injected.videoUrl.endsWith('/media/hero.mp4')).toBe(true)
     expect(injected.hooks.reducedMotion.getSnapshot()).toBe(false)
+  })
+
+  it('defines Light and Dark sea-emerald CTA token overrides in surfaces.css', () => {
+    const css = readFileSync(
+      resolve(process.cwd(), 'packages/experimental/desktop-hero-atmosphere/src/client/surfaces.css'),
+      'utf8',
+    )
+    expect(css).toContain('body:not([data-ds-dark-theme])')
+    expect(css).toContain('body[data-ds-dark-theme]')
+    expect(css).toContain('--dsw-alias-button-info-fill:')
+    expect(css).toContain('--dsw-alias-button-info-hover:')
+    expect(css).toContain('--dsw-alias-state-business-primary:')
+    expect(css).toContain('--dsw-alias-state-business-tertiary:')
   })
 })

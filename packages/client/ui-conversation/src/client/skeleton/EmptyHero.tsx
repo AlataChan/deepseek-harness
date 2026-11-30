@@ -66,6 +66,8 @@ export interface HeroShellProps {
   t: HeroTranslate
   /** Authorized renderer for the hero headline slot. */
   renderSlot: ConversationContentProps['renderSlot']
+  /** True when a Workspace is bound to the Hero composer. */
+  workspaceBound?: boolean | undefined
   /** Overlay content after the stack (modals). */
   children?: ReactNode
 }
@@ -75,13 +77,13 @@ export interface HeroShellProps {
  * @param props - see {@link HeroShellProps}.
  * @returns the centered hero element tree.
  */
-export function HeroShell({ t, renderSlot, children }: HeroShellProps) {
+export function HeroShell({ t, renderSlot, workspaceBound = false, children }: HeroShellProps) {
   return (
     <div className={css.root}>
       <div className={css.stack}>
         <div className={css.headline}>
           <span className={css.titleGroup}>
-            {renderSlot('conversation.hero.headline', { className: css.headlineText }, {
+            {renderSlot('conversation.hero.headline', { className: css.headlineText, workspaceBound }, {
               fallback: <span className={css.headlineText}>{t('hero.headline')}</span>,
             })}
             <span className={css.previewBadge}>{t('hero.preview')}</span>

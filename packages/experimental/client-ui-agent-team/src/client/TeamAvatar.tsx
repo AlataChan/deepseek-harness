@@ -60,7 +60,7 @@ export function TeamAvatar({ member, slot, seated = false, towardTable = false, 
   slot: number
   seated?: boolean
   towardTable?: boolean
-  className?: string
+  className?: string | undefined
 }) {
   const index = (Math.max(0, slot) + roomCharacterIds.length - 1) % roomCharacterIds.length
   const character = member.appearance

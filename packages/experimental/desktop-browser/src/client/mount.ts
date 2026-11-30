@@ -65,11 +65,13 @@ export function registerUi(ctx: ClientContext, remote?: DesktopBrowserRemote): (
   }
 
   try {
+    const t = ctx.locale.bind(NS)
     allocated.push(ctx.slots.inject('conversation.hero.capabilities.item', () =>
       ctx.slots.register({
         name: 'conversation.hero.capabilities.item',
         id: 'desktop-browser-entry',
-        order: 35,
+        order: 40,
+        label: () => t('entry.label'),
         locale: NS,
         inject: () => ({
           source,

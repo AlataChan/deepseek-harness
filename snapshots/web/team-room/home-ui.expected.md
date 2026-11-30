@@ -1,5 +1,6 @@
 - region "Standing squads":
-  - heading "Standing squads" [level=2]
+  - heading "Standing squads (3 active)" [level=2]
+  - button "Collapse squads" [expanded]
   - paragraph: Choose a squad to start a new task. Without a workspace, the task uses a temporary folder.
   - article:
     - button "Document squad": Document squad 4 seats
@@ -37,19 +38,12 @@
           - option "Follow coordinator"
           - option "DeepSeek / DeepSeek-V4-Flash"
           - option "DeepSeek / DeepSeek-V4-Flash-Vision-Exp"
-    - button "Assign work to this squad"
+    - button "New task →"
   - article:
     - button "Case squad": Case squad 4 seats
     - button "Roster seats"
-    - button "Assign work to this squad"
+    - button "New task →"
   - article:
     - button "Comms squad": Comms squad 4 seats
     - button "Roster seats"
-    - button "Assign work to this squad"
-  - region "Conversation identity":
-    - button "Show avatars"
-    - group "Conversation identity":
-      - button "Ordinary chat" [pressed]
-      - button "Assistants"
-      - button "Teams"
-    - text: Ordinary chat Choose an assistant or open team collaboration
+    - button "New task →"

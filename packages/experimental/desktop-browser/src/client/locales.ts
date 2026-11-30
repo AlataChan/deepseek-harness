@@ -19,6 +19,7 @@ declare module '@deepseek-ai/dsh-client-ui-slots' {
 /** All translation keys owned by `desktop-browser`. */
 export type DesktopBrowserKey =
   | 'entry.label'
+  | 'entry.hint'
   | 'entry.tooltip'
   | 'entry.activeBadge'
   | 'modal.title'
@@ -106,6 +107,7 @@ export type DesktopBrowserKey =
 /** Simplified Chinese dictionary (default Octopus_DSH desktop copy). */
 export const zh: Record<DesktopBrowserKey, string> = {
   'entry.label': '网页操作',
+  'entry.hint': '公开资料收集与填报辅助',
   'entry.tooltip': '打开只读网页操作面板（信息收集 / 本地申报草稿）',
   'entry.activeBadge': '只读浏览器已启用',
   'modal.title': '网页操作（只读模式）',
@@ -194,6 +196,7 @@ export const zh: Record<DesktopBrowserKey, string> = {
 /** English dictionary (`verify-client-ui-i18n` full key parity with `zh`). */
 export const en: Record<DesktopBrowserKey, string> = {
   'entry.label': 'Web Operation',
+  'entry.hint': 'Web collection & local drafts',
   'entry.tooltip': 'Open read-only Web Operation panel (public info collection / local draft)',
   'entry.activeBadge': 'Read-only browser active',
   'modal.title': 'Web Operation (Read-Only)',

@@ -105,7 +105,7 @@ function stageSourceFixtureApp(): string {
     join(assistantClientDir, 'client.js'),
     [
       'export const markers = [',
-      '  "assistants.selector", "selector-current-name", "selector-avatar-shelf",',
+      '  "assistants.selector", "selector-current-name", "data-assistant-selector",',
       '  "assistants.workspace-choice", "Assistant binding does not match the selected Session",',
       '  "avatarPeople", "roomCharacterPortrait", "data-team-badge",',
       '];',
