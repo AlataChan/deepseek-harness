@@ -120,7 +120,8 @@
     },
     {
       "name": "dsh-open-artifact",
-      "version": "0.17.0"
+      "version": "0.17.0",
+      "defaultEnabled": false
     }
   ]
 }

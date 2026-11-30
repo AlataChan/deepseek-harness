@@ -62,4 +62,28 @@ describe('desktop-hero-atmosphere client apply', () => {
     expect(css).toContain('--dsw-alias-state-business-primary:')
     expect(css).toContain('--dsw-alias-state-business-tertiary:')
   })
+
+  it('ships compact JPEG poster/k1 and H.264 MP4 loop with a scoped Light/Dark Hero veil', () => {
+    const pkgDir = resolve(process.cwd(), 'packages/experimental/desktop-hero-atmosphere')
+    const poster = readFileSync(resolve(pkgDir, 'media/poster.jpg'))
+    const k1 = readFileSync(resolve(pkgDir, 'media/k1.jpg'))
+    const video = readFileSync(resolve(pkgDir, 'media/hero.mp4'))
+
+    // JPEG SOI markers (FF D8 FF) and compact size budgets.
+    expect([poster[0], poster[1], poster[2]]).toEqual([0xff, 0xd8, 0xff])
+    expect([k1[0], k1[1], k1[2]]).toEqual([0xff, 0xd8, 0xff])
+    expect(poster.byteLength).toBeGreaterThan(10_000)
+    expect(poster.byteLength).toBeLessThan(120_000)
+    expect(k1.byteLength).toBeGreaterThan(10_000)
+    expect(k1.byteLength).toBeLessThan(120_000)
+    expect(video.subarray(4, 8).toString('ascii')).toBe('ftyp')
+    expect(video.byteLength).toBeGreaterThan(50_000)
+    expect(video.byteLength).toBeLessThan(400_000)
+
+    const veilCss = readFileSync(resolve(pkgDir, 'src/client/HeroAtmosphere.module.css'), 'utf8')
+    expect(veilCss).toContain('.veil {')
+    expect(veilCss).toContain('linear-gradient(')
+    expect(veilCss).toContain(':global(body[data-ds-dark-theme]) .veil')
+    expect(veilCss).toContain('--dsw-alias-bg-base')
+  })
 })

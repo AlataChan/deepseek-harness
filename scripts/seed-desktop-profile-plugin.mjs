@@ -32,6 +32,7 @@ import {
 import { tmpdir } from 'node:os'
 import { basename, dirname, join, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { adaptOpenArtifact } from './desktop-plugin-adapters/open-artifact.mjs'
 
 const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url))
 const PIN_PATH = join(SCRIPT_DIR, 'desktop-profile-plugins.json')
@@ -297,6 +298,21 @@ export function installPluginIntoProfile(src, profileDir, shippedBundles, option
 }
 
 /**
+ * Apply any registered build-time desktop plugin adapter once to a freshly
+ * unpacked npm pin directory before copying into profile resources.
+ * @param {PluginPin} plugin
+ * @param {string} dir
+ * @returns {boolean} true when an adapter ran on `dir`.
+ */
+export function applyDesktopPluginAdapter(plugin, dir) {
+  if (plugin.name === 'dsh-open-artifact') {
+    adaptOpenArtifact(dir)
+    return true
+  }
+  return false
+}
+
+/**
  * Download one pinned plugin from npm into `outDir/<name>`.
  * @param {PluginPin} plugin
  * @param {string} outDir
@@ -330,6 +346,7 @@ export function fetchPlugin(plugin, outDir, options = {}) {
     }
     rmSync(dest, { recursive: true, force: true })
     copyPackageTree(unpacked, dest, { preserveNestedRuntime: true })
+    applyDesktopPluginAdapter(plugin, dest)
     installProductionDependencies(dest)
     pruneSeedModuleBins(dest)
     validatePluginDir(dest, plugin)

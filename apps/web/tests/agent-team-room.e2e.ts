@@ -490,10 +490,27 @@ describe('Variant B Home: capability strip, mode pills, gates, and viewport scro
     expect(await selector.getByRole('button', { name: '常设团队', exact: true }).count()).toBe(1)
     expect(await selector.getByTestId('selector-current-name').count()).toBe(0)
 
+    // Verify production HeroAtmosphere is active with embedded 1280x720 JPEG poster and honors reduced-motion.
+    const atmosphere = page.locator('[data-hero-atmosphere]')
+    await atmosphere.waitFor({ timeout: 15_000 })
+    expect(await atmosphere.getAttribute('data-visible')).toBe('true')
+    const posterInfo = await atmosphere.locator('img').first().evaluate((img: HTMLImageElement) => ({
+      isJpegDataUrl: img.src.startsWith('data:image/jpeg;base64,'),
+      loaded: img.complete && img.naturalWidth === 1280 && img.naturalHeight === 720,
+    }))
+    expect(posterInfo).toEqual({ isJpegDataUrl: true, loaded: true })
+
     await page.screenshot({ path: join(screenshotDir, 'variant-b-home-light.png') })
     await page.evaluate(() => { document.body.setAttribute('data-ds-dark-theme', '') })
     await page.screenshot({ path: join(screenshotDir, 'variant-b-home-dark.png') })
     await page.evaluate(() => { document.body.removeAttribute('data-ds-dark-theme') })
+
+    await page.emulateMedia({ reducedMotion: 'reduce' })
+    await expect.poll(() => atmosphere.getAttribute('data-reduced')).toBe('true')
+    expect(await atmosphere.locator('video').count()).toBe(0)
+    expect(await atmosphere.locator('img').count()).toBe(1)
+    await page.emulateMedia({ reducedMotion: 'no-preference' })
+    await expect.poll(() => atmosphere.getAttribute('data-reduced')).toBe('false')
 
     // 5. Full-area ask-data gate suppresses both belowComposer strip and 常设小队; cancel restores both.
     await strip.locator('[data-capability-id="desktop-ask-data.data"]').click()
@@ -624,8 +641,9 @@ describe('Variant B Home: capability strip, mode pills, gates, and viewport scro
       .evaluateAll(nodes => nodes.map(node => node.getAttribute('data-room-character'))))
       .toEqual(['curl', 'bob', 'suit', 'glasses'])
 
-    // Click 进入现场 -> opens authorized Lead session -> open Team Room -> portraits match Home 1-to-1.
+    // Click 进入现场 -> opens authorized Lead session -> Hero atmosphere fades out, Team Room matches Home 1-to-1.
     await docCard.locator('[data-squad-enter="document"]').click()
+    await expect.poll(() => page.locator('[data-hero-atmosphere]').getAttribute('data-visible')).toBe('false')
     await page.locator('[data-team-action]').getByRole('button', { name: /团队协作/ }).click()
     const room = page.locator('[data-team-dock] [data-team-room]')
     await room.waitFor({ timeout: 15_000 })

@@ -61,6 +61,8 @@ export function installPluginIntoProfile(
   options?: { defaultEnabled?: boolean },
 ): { name: string; version: string; firstInstall: boolean; dest: string }
 
+export function applyDesktopPluginAdapter(plugin: PluginPin, dir: string): boolean
+
 export function fetchPlugin(
   plugin: PluginPin,
   outDir: string,
