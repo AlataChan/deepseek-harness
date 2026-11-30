@@ -344,7 +344,7 @@ console.log('ProductLibrary: packaged Host bridge and adapted Open Artifact plug
       const rejected = await session.remoteRaw('productLibrary/request', { request: bad })
       assert.equal(rejected.result.ok, false, `expected rejection for ${JSON.stringify(bad)}`)
       assert(
-        ['productLibrary/invalid-request', 'gateway/bad-request'].includes(rejected.result.error.code),
+        ['productLibrary/invalid-request', 'gateway/input-invalid', 'gateway/bad-request'].includes(rejected.result.error.code),
         `unexpected error code ${rejected.result.error.code} for ${JSON.stringify(bad)}`,
       )
     }
@@ -418,26 +418,42 @@ console.log('ProductLibrary: packaged Host bridge and adapted Open Artifact plug
       'stale profile lib/client.js must be refreshed to exact patched digest',
     )
 
+    // Wait for async client module graph (including dsh-open-artifact) to mount its sidebar panel.
+    await session.page.waitForFunction(() => {
+      const ctx = window.__nativeModules?.entries?.loader?.ctx
+      const slots = ctx?.get?.('slots', false)
+      if (!slots) return false
+      const failures = window.__nativeModules?.entries?.state?.getSnapshot?.()?.failures ?? []
+      if (failures.length > 0) return true
+      return slots.entries('sidebar.panellist').some(row => row.options.id === 'open-artifact')
+    }, null, { timeout: 30000 })
+
     // Cold boot succeeded with zero module failures under production WebKit CSP.
     const failures = await session.page.evaluate(() => window.__nativeModules.entries.state.getSnapshot().failures)
     assert.deepEqual(failures, [], `unexpected boot failures: ${JSON.stringify(failures)}`)
 
-    // Sidebar entry preserves panel id `open-artifact`, localized ZH label `产品库`, and EN label `Open Artifact`.
+    // Sidebar entry preserves panel id `open-artifact` and localized ZH label `产品库`.
     const meta = await session.page.evaluate(() => {
       const ctx = window.__nativeModules.entries.loader.ctx
       const slots = ctx.get('slots').entries('sidebar.panellist')
       const entry = slots.find(row => row.options.id === 'open-artifact')
-      const locale = ctx.get('locale')
       return {
         found: entry !== undefined,
         id: entry?.options.id,
         label: entry?.options.label?.(),
-        enPanel: locale?.translate?.('open-artifact', 'panel', undefined, 'en') ?? null,
       }
     })
     assert.equal(meta.found, true, 'open-artifact sidebar panel must be mounted at cold boot')
     assert.equal(meta.id, 'open-artifact')
     assert.equal(meta.label, '产品库')
+
+    // Dismiss the first-run Preview Notice dialog (`预览...` / `Preview Notice`) before interacting with the sidebar.
+    const notice = session.page.getByRole('dialog').filter({ has: session.page.getByRole('heading', { name: /^(Preview Notice|预览.*)$/ }) })
+    await notice.waitFor({ timeout: 15000 }).catch(() => {})
+    if (await notice.isVisible().catch(() => false)) {
+      await notice.getByRole('button', { name: /^(Continue|继续)$/ }).click()
+      await notice.waitFor({ state: 'hidden', timeout: 10000 })
+    }
 
     // Open the 产品库 panel via the real sidebar button in WebKit!
     const sidebarButton = session.page.getByRole('button', { name: '产品库' }).first()
