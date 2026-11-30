@@ -527,7 +527,7 @@ console.log('ProductLibrary: packaged Host bridge and adapted Open Artifact plug
 // ── Scenario C: Pinned dsh-open-artifact + Connection/Typert production-path deadline, cancel, stalled body & thumbnail gate ──
 {
   const gateScript = join(root, 'scripts', 'verify-product-library-deadline-gate.mjs')
-  execFileSync(target.node, [gateScript, target.app], {
+  execFileSync(target.node, [gateScript, target.resources], {
     cwd: root,
     stdio: 'inherit',
     timeout: 30000,
