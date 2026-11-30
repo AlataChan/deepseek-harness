@@ -523,3 +523,14 @@ console.log('ProductLibrary: packaged Host bridge and adapted Open Artifact plug
     await session.stop()
   }
 }
+
+// ── Scenario C: Pinned dsh-open-artifact + Connection/Typert production-path deadline, cancel, stalled body & thumbnail gate ──
+{
+  const gateScript = join(root, 'scripts', 'verify-product-library-deadline-gate.mjs')
+  execFileSync(target.node, [gateScript, target.app], {
+    cwd: root,
+    stdio: 'inherit',
+    timeout: 30000,
+  })
+  console.log('ProductLibrary: Scenario C passed (pinned dsh-open-artifact + Connection/Typert deadline, manual cancel, stalled body, late-viewer suppression and decoded thumbnail limit)')
+}

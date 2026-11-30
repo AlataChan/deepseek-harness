@@ -58,6 +58,10 @@ describe('resolveProductLibraryRoute', () => {
       .toMatchObject({ method: 'GET', binary: true, query: { id: 'a', v: '2026-11-30T14:06:32.485Z' } })
     const update = resolveProductLibraryRoute({ operation: 'update', id: 'a', title: '产品库 brief', pinned: true }, 1024)
     expect(new TextDecoder().decode(update.body?.bytes)).toBe('{"title":"产品库 brief","pinned":true}')
+    const exactLimit = Buffer.alloc(1024, 0x11)
+    exactLimit.set([0xff, 0xd8, 0xff])
+    const exactSave = resolveProductLibraryRoute({ operation: 'saveThumbnail', id: 'a', version: 'v1', jpegBase64: exactLimit.toString('base64') }, 1024)
+    expect(exactSave.body?.bytes.byteLength).toBe(1024)
     const save = resolveProductLibraryRoute({ operation: 'saveThumbnail', id: 'a', version: 'v1', jpegBase64: JPEG }, 1024)
     expect(save.body?.contentType).toBe('image/jpeg')
   })
@@ -66,6 +70,10 @@ describe('resolveProductLibraryRoute', () => {
     const reject = (request: unknown, pattern: RegExp): void => {
       expect(() => resolveProductLibraryRoute(request, 1024)).toThrow(pattern)
     }
+    const overByOne = Buffer.alloc(1025, 0x11)
+    overByOne.set([0xff, 0xd8, 0xff])
+    const overByTwo = Buffer.alloc(1026, 0x11)
+    overByTwo.set([0xff, 0xd8, 0xff])
     reject(null, /must be an object/)
     reject({ operation: 'shellCommand' }, /unknown operation/)
     reject({ operation: 'fetch', url: 'http://example.com' }, /unknown operation/)
@@ -86,6 +94,8 @@ describe('resolveProductLibraryRoute', () => {
     reject({ operation: 'saveThumbnail', id: 'a', version: 'v', jpegBase64: '' }, /jpegBase64 is required/)
     reject({ operation: 'saveThumbnail', id: 'a', version: 'v', jpegBase64: Buffer.from('GIF89a').toString('base64') }, /not a JPEG/)
     reject({ operation: 'saveThumbnail', id: 'a', version: 'v', jpegBase64: `${JPEG}\n` }, /canonical base64/)
+    reject({ operation: 'saveThumbnail', id: 'a', version: 'v', jpegBase64: overByOne.toString('base64') }, /byte limit/)
+    reject({ operation: 'saveThumbnail', id: 'a', version: 'v', jpegBase64: overByTwo.toString('base64') }, /byte limit/)
     reject({ operation: 'saveThumbnail', id: 'a', version: 'v', jpegBase64: Buffer.alloc(4096, 0xff).toString('base64') }, /byte limit/)
   })
 
@@ -225,9 +235,20 @@ describe('DesktopProductLibrary.request', () => {
     expect(await api.request({ operation: 'thumbnail', id: 'art_2', version: 'v1' }, signal())).toMatchObject({ status: 404, encoding: 'utf8' })
   })
 
-  it('reports an unconfigured Open Artifact plugin as productLibrary/unavailable', async () => {
+  it('reports an unconfigured Open Artifact plugin as productLibrary/unavailable (with or without a 404 body)', async () => {
     const { api } = fixture({})
     await expect(api.request({ operation: 'list' }, signal())).rejects.toMatchObject({ code: 'productLibrary/unavailable', details: { operation: 'list' } })
+    const { api: empty404 } = fixture({
+      [`GET ${OPEN_ARTIFACT_ROUTE_BASE}`]: async () => new Response(null, { status: 404 }),
+    })
+    await expect(empty404.request({ operation: 'list' }, signal())).rejects.toMatchObject({ code: 'productLibrary/unavailable', details: { operation: 'list' } })
+  })
+
+  it('preserves non-timeout route failures before the deadline', async () => {
+    const { api } = fixture({
+      [`GET ${OPEN_ARTIFACT_ROUTE_BASE}`]: async () => { throw new Error('daemon-down') },
+    })
+    await expect(api.request({ operation: 'list' }, signal())).rejects.toThrow('daemon-down')
   })
 
   it('enforces the answer bound and honors cancellation before and during dispatch', async () => {
@@ -248,15 +269,173 @@ describe('DesktopProductLibrary.request', () => {
     await expect(pending).rejects.toThrow()
   })
 
-  it('times out a route that never answers', async () => {
+  it('times out a non-cooperative route independently of Request.signal, discards late responses and skips late viewers', async () => {
+    const lateReply = Promise.withResolvers<Response>()
+    const lateReject = Promise.withResolvers<Response>()
+    const openedUrls: string[] = []
+    let forwardedSignal: AbortSignal | undefined
+    let lateBodyCancelled = false
     const { api } = fixture({
-      [`GET ${OPEN_ARTIFACT_ROUTE_BASE}.updates`]: async request => new Promise<Response>((_, reject) => {
-        request.signal.addEventListener('abort', () => {
-          reject(request.signal.reason instanceof Error ? request.signal.reason : new Error('aborted'))
+      [`POST ${OPEN_ARTIFACT_ROUTE_BASE}.open`]: (request) => {
+        forwardedSignal = request.signal
+        return lateReply.promise
+      },
+      [`GET ${OPEN_ARTIFACT_ROUTE_BASE}.updates`]: () => lateReject.promise,
+    }, { maxResponseBytes: 4096, maxThumbnailBytes: 1024, timeoutMs: 1000 }, async (url) => {
+      openedUrls.push(url.href)
+    })
+
+    const unhandled: unknown[] = []
+    const onUnhandled = (reason: unknown): void => { unhandled.push(reason) }
+    process.on('unhandledRejection', onUnhandled)
+    try {
+      const start = performance.now()
+      await expect(api.request({ operation: 'open', id: 'art_1', viewer: 'browser' }, signal()))
+        .rejects.toMatchObject({ code: 'productLibrary/timeout', details: { operation: 'open', timeoutMs: 1000 } })
+      expect(performance.now() - start).toBeLessThan(1500)
+      expect(forwardedSignal?.aborted).toBe(true)
+
+      lateReply.resolve(new Response(new ReadableStream<Uint8Array>({
+        start(controller) { controller.enqueue(new TextEncoder().encode(JSON.stringify({ url: 'http://127.0.0.1:43210/a/art_1' }))) },
+        cancel() { lateBodyCancelled = true },
+      }), { headers: { 'content-type': 'application/json' } }))
+      await new Promise(resolve => setTimeout(resolve, 25))
+      expect(lateBodyCancelled).toBe(true)
+      expect(openedUrls).toHaveLength(0)
+
+      await expect(api.request({ operation: 'updates' }, signal()))
+        .rejects.toMatchObject({ code: 'productLibrary/timeout', details: { operation: 'updates', timeoutMs: 1000 } })
+      lateReject.reject(new Error('late-daemon-reset'))
+      await new Promise(resolve => setTimeout(resolve, 25))
+      expect(unhandled).toHaveLength(0)
+    } finally {
+      process.off('unhandledRejection', onUnhandled)
+    }
+  }, 5000)
+
+  it('cancels a non-cooperative route, stalled body read, stalled disposal and stalled viewer on caller abort', async () => {
+    let headerCancelled = false
+    let bodyCancelled = false
+    const openedUrls: string[] = []
+    const lateHeaders = Promise.withResolvers<Response>()
+    const lateViewer = Promise.withResolvers<undefined>()
+    let viewerSignal: AbortSignal | undefined
+
+    const { api } = fixture({
+      [`POST ${OPEN_ARTIFACT_ROUTE_BASE}.open`]: (request) => {
+        if (new URL(request.url).searchParams.get('id') === 'art_stuck_headers') return lateHeaders.promise
+        return Promise.resolve(Response.json({ url: 'http://127.0.0.1:43210/a/art_viewer' }))
+      },
+      [`GET ${OPEN_ARTIFACT_ROUTE_BASE}`]: async () => new Response(new ReadableStream<Uint8Array>({
+        pull() { return new Promise(() => {}) },
+        cancel() { bodyCancelled = true },
+      }), { headers: { 'content-type': 'application/json' } }),
+      [`GET ${OPEN_ARTIFACT_ROUTE_BASE}.updates`]: async () => new Response(new ReadableStream<Uint8Array>({
+        start(controller) { controller.enqueue(new Uint8Array(5000)) },
+        cancel() { return new Promise(() => {}) },
+      }), { headers: { 'content-type': 'application/json' } }),
+      [`GET ${OPEN_ARTIFACT_ROUTE_BASE}.changelog`]: async () => new Response(new ReadableStream<Uint8Array>({
+        start(controller) { controller.enqueue(new TextEncoder().encode('not found')) },
+        cancel() { return new Promise(() => {}) },
+      }), { status: 404 }),
+    }, { maxResponseBytes: 4096, maxThumbnailBytes: 1024, timeoutMs: 1000 }, (url, openSignal) => {
+      viewerSignal = openSignal
+      openedUrls.push(url.href)
+      return lateViewer.promise
+    })
+
+    // 1. Caller cancels while route ignores Request.signal and never sends headers.
+    const abortHeaders = new AbortController()
+    const pendingHeaders = api.request({ operation: 'open', id: 'art_stuck_headers', viewer: 'browser' }, abortHeaders.signal)
+    setTimeout(() => { abortHeaders.abort(new Error('cancel-headers')) }, 20)
+    await expect(pendingHeaders).rejects.toThrow('cancel-headers')
+    lateHeaders.resolve(new Response(new ReadableStream<Uint8Array>({
+      cancel() { headerCancelled = true },
+    }), { headers: { 'content-type': 'application/json' } }))
+    await new Promise(resolve => setTimeout(resolve, 20))
+    expect(headerCancelled).toBe(true)
+    expect(openedUrls).toHaveLength(0)
+
+    // 2. Caller cancels while headers succeeded but response body stream stalls.
+    const abortBody = new AbortController()
+    const pendingBody = api.request({ operation: 'list' }, abortBody.signal)
+    setTimeout(() => { abortBody.abort(new Error('cancel-body')) }, 20)
+    await expect(pendingBody).rejects.toThrow('cancel-body')
+    await new Promise(resolve => setTimeout(resolve, 20))
+    expect(bodyCancelled).toBe(true)
+
+    // 3. Stalled reader.cancel() after productLibrary/too-large stops waiting on caller abort and preserves too-large.
+    const abortTooLarge = new AbortController()
+    const pendingTooLarge = api.request({ operation: 'updates' }, abortTooLarge.signal)
+    setTimeout(() => { abortTooLarge.abort(new Error('cancel-dispose')) }, 20)
+    await expect(pendingTooLarge).rejects.toMatchObject({ code: 'productLibrary/too-large' })
+
+    // 4. Stalled 404 body cancel stops waiting on caller abort instead of hanging.
+    const abort404 = new AbortController()
+    const pending404 = api.request({ operation: 'changelog' }, abort404.signal)
+    setTimeout(() => { abort404.abort(new Error('cancel-404')) }, 20)
+    await expect(pending404).rejects.toThrow('cancel-404')
+
+    // 5. Stalled local viewer handoff rejects promptly on caller abort and forwards the signal.
+    const abortViewer = new AbortController()
+    const pendingViewer = api.request({ operation: 'open', id: 'art_viewer', viewer: 'browser' }, abortViewer.signal)
+    setTimeout(() => { abortViewer.abort('cancel-viewer') }, 20)
+    await expect(pendingViewer).rejects.toThrow('cancel-viewer')
+    expect(viewerSignal?.aborted).toBe(true)
+    lateViewer.resolve(undefined)
+  }, 5000)
+
+  it('rejects with productLibrary/timeout when a local viewer handoff or body stream exceeds timeoutMs and guards mid-stream aborts', async () => {
+    // 1. Viewer handoff hangs past timeoutMs -> productLibrary/timeout (not viewer-failed).
+    const { api: slowViewer } = fixture({
+      [`POST ${OPEN_ARTIFACT_ROUTE_BASE}.open`]: async () => Response.json({ url: 'http://127.0.0.1:43210/a/art_1' }),
+    }, { maxResponseBytes: 4096, maxThumbnailBytes: 1024, timeoutMs: 1000 }, () => new Promise(() => {}))
+    await expect(slowViewer.request({ operation: 'open', id: 'art_1', viewer: 'browser' }, signal()))
+      .rejects.toMatchObject({ code: 'productLibrary/timeout', details: { operation: 'open', timeoutMs: 1000 } })
+
+    // 2. Abort firing synchronously as chunks are read never delivers a success response.
+    const midReadAbort = new AbortController()
+    const { api: midRead } = fixture({
+      [`GET ${OPEN_ARTIFACT_ROUTE_BASE}`]: async () => new Response(new ReadableStream<Uint8Array>({
+        pull(controller) {
+          controller.enqueue(new TextEncoder().encode('{"ok":'))
+          midReadAbort.abort(new Error('mid-chunk-abort'))
+        },
+      }), { headers: { 'content-type': 'application/json' } }),
+    })
+    await expect(midRead.request({ operation: 'list' }, midReadAbort.signal)).rejects.toThrow('mid-chunk-abort')
+
+    // 3. Abort firing right as the body read finishes still rejects and never delivers success.
+    const endAbortStream = new AbortController()
+    const { api: endAbortApi } = fixture({
+      [`GET ${OPEN_ARTIFACT_ROUTE_BASE}`]: async () => {
+        const res = new Response(null, { status: 204 })
+        Object.defineProperty(res, 'body', {
+          get() {
+            endAbortStream.abort(new Error('end-stream-abort'))
+            return null
+          },
         })
-      }),
-    }, { maxResponseBytes: 4096, maxThumbnailBytes: 1024, timeoutMs: 1000 })
-    await expect(api.request({ operation: 'updates' }, signal())).rejects.toThrow(/timed out|abort/i)
+        return res
+      },
+    })
+    await expect(endAbortApi.request({ operation: 'list' }, endAbortStream.signal))
+      .rejects.toThrow('end-stream-abort')
+
+    // 4. Synchronous abort during fetch dispatch still rejects and disposes the resolved response body.
+    const syncAbort = new AbortController()
+    let syncBodyCancelled = false
+    const { api: syncAbortApi } = fixture({
+      [`GET ${OPEN_ARTIFACT_ROUTE_BASE}`]: () => {
+        syncAbort.abort(new Error('sync-dispatch-abort'))
+        return Promise.resolve(new Response(new ReadableStream<Uint8Array>({
+          cancel() { syncBodyCancelled = true },
+        }), { headers: { 'content-type': 'application/json' } }))
+      },
+    })
+    await expect(syncAbortApi.request({ operation: 'list' }, syncAbort.signal)).rejects.toThrow('sync-dispatch-abort')
+    await new Promise(resolve => setTimeout(resolve, 20))
+    expect(syncBodyCancelled).toBe(true)
   }, 5000)
 
   it('never dispatches a rejected request and disposes cleanly with its Cordis fiber', async () => {

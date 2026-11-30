@@ -3,14 +3,14 @@
 # After editing either side, bring the other along and re-record with:
 #   pnpm run verify-translation-pairing --write packages/experimental/desktop-product-library/README.md
 /:
-  en: 2d8e93effb1ad485
-  zh: a06ba9a3622ef365
+  en: 4c84fcd782cf18ad
+  zh: f0b5df09a4205199
 /deepseek-ai-dsh-experimental-desktop-product-library:
   en: d0b61f158e8c8537
   zh: fd4dacc78987fe06
 /deepseek-ai-dsh-experimental-desktop-product-library/summary:
   en: ad378ba13aed2ce7
-  zh: a755cf6e3f39ab90
+  zh: 1647a331fa002c76
 /deepseek-ai-dsh-experimental-desktop-product-library/table-of-contents:
   en: d152484eb41ac6b4
   zh: 01e3cf191d4bd47d
@@ -18,8 +18,8 @@
   en: a371ec58e46c8f01
   zh: 01b76779005de051
 /deepseek-ai-dsh-experimental-desktop-product-library/understand-the-implementation:
-  en: b716e9c6d3e0ced3
-  zh: 18a5443786817684
+  en: 39a242b4c86220dc
+  zh: df043275eaeabaf4
 /deepseek-ai-dsh-experimental-desktop-product-library/further-exploration:
   en: b405460ee134f05a
   zh: cf41dbdd9bb88345

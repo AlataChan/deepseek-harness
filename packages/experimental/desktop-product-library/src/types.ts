@@ -13,6 +13,11 @@ declare module '@deepseek-ai/dsh-typert-protocol' {
     'productLibrary/invalid-viewer-url': { readonly reason: string }
     /** Launching the system browser for a validated local viewer URL failed. */
     'productLibrary/viewer-failed': { readonly reason: string }
+    /**
+     * The call reached its configured Host deadline before headers, body disposal, or local viewer handoff settled.
+     * Mutating operations are never auto-retried and may already have been accepted by the daemon before cutoff.
+     */
+    'productLibrary/timeout': { readonly operation: ProductLibraryOperation; readonly timeoutMs: number }
   }
 }
 

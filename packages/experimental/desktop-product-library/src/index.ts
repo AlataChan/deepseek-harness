@@ -8,6 +8,7 @@
 import { Context } from '@deepseek-ai/cordis'
 import z from '@deepseek-ai/schemastery'
 import type {} from '@deepseek-ai/dsh-client-connection'
+import { MAX_TIMER_DELAY_MS, deadline, timeoutOf } from '@deepseek-ai/dsh-timeout'
 import { Remote, RemoteError, TypertRemoteService } from '@deepseek-ai/dsh-typert-protocol'
 import {
   openLocalViewerUrl,
@@ -16,11 +17,13 @@ import {
   validateLocalViewerUrl,
   type LocalViewerOpener,
 } from './operations.ts'
-import type { ProductLibraryRequest, ProductLibraryResponse } from './types.ts'
+import type { ProductLibraryOperation, ProductLibraryRequest, ProductLibraryResponse } from './types.ts'
 
 export type * from './types.ts'
 export type { LocalViewerOpener, ProductLibraryRoute, ViewerCommandRunner } from './operations.ts'
 export { openLocalViewerUrl, resolveProductLibraryRoute, toInProcessRequest, validateLocalViewerUrl } from './operations.ts'
+
+const PRODUCT_LIBRARY_TIMEOUT_CODE = 'PRODUCT_LIBRARY_TIMEOUT'
 
 declare module '@deepseek-ai/cordis' {
   interface Context {
@@ -35,34 +38,130 @@ export interface Config {
   maxResponseBytes: number
   /** Largest thumbnail upload accepted from the WebView, in decoded bytes. */
   maxThumbnailBytes: number
-  /** Deadline for one Open Artifact route answer, in milliseconds. */
+  /** Deadline for one Open Artifact call (headers, body read/disposal and viewer handoff), in milliseconds. */
   timeoutMs: number
 }
 
+function asError(reason: unknown): Error {
+  return reason instanceof Error ? reason : new Error(String(reason))
+}
+
+function isAborted(signal: AbortSignal): boolean {
+  return signal.aborted
+}
+
+function abortFailure(
+  caller: AbortSignal,
+  bounded: AbortSignal,
+  operation: ProductLibraryOperation,
+  timeoutMs: number,
+): Error {
+  if (timeoutOf(bounded, PRODUCT_LIBRARY_TIMEOUT_CODE) !== undefined) {
+    return new RemoteError(
+      'productLibrary/timeout',
+      `Product Library operation "${operation}" timed out after ${String(timeoutMs)}ms`,
+      { operation, timeoutMs },
+    )
+  }
+  return asError(caller.reason)
+}
+
 /**
- * Read a response body without exceeding a byte bound.
+ * Wait for an async step until it settles or `signal` aborts, even when the callee ignores `signal`.
+ * Releases the abort listener on settlement, disposes any late resolution, and absorbs late rejections.
+ */
+function raceSignal<T>(
+  pending: Promise<T>,
+  signal: AbortSignal,
+  toAbortError: () => Error,
+  onLateResolve?: (value: T) => void,
+): Promise<T> {
+  if (signal.aborted) {
+    void pending.then(
+      (value) => { onLateResolve?.(value) },
+      /* v8 ignore next -- late rejection after an already-aborted call is absorbed. */
+      () => {},
+    )
+    return Promise.reject(toAbortError())
+  }
+  return new Promise<T>((resolve, reject) => {
+    let settled = false
+    const onAbort = (): void => {
+      settled = true
+      reject(toAbortError())
+    }
+    signal.addEventListener('abort', onAbort, { once: true })
+    pending.then(
+      (value) => {
+        signal.removeEventListener('abort', onAbort)
+        if (settled) {
+          onLateResolve?.(value)
+          return
+        }
+        settled = true
+        resolve(value)
+      },
+      (error: unknown) => {
+        signal.removeEventListener('abort', onAbort)
+        if (settled) return
+        settled = true
+        reject(asError(error))
+      },
+    )
+  })
+}
+
+function discardResponse(response: Response): void {
+  /* v8 ignore next -- late response body disposal failure cannot alter an already-settled call. */
+  void response.body?.cancel().catch(() => {})
+}
+
+async function disposeBounded(
+  cancel: () => Promise<unknown>,
+  signal: AbortSignal,
+  toAbortError: () => Error,
+): Promise<void> {
+  /* v8 ignore next -- body disposal failure never overrides the primary outcome. */
+  const pending = cancel().catch(() => {})
+  if (signal.aborted) return
+  await raceSignal(pending, signal, toAbortError).catch(() => {
+    // Stop waiting for stalled body disposal once the deadline or caller cancellation fires.
+  })
+}
+
+/**
+ * Read a response body without exceeding a byte bound or stalling past `signal`.
  * @param response - Open Artifact route answer.
  * @param limit - largest accepted body size.
- * @param signal - cancellation that stops the read.
+ * @param signal - fused caller cancellation and deadline signal.
+ * @param toAbortError - maps an aborted signal to the terminal rejection reason.
  * @returns the complete body bytes.
  */
-async function readBounded(response: Response, limit: number, signal: AbortSignal): Promise<Uint8Array> {
+async function readBounded(
+  response: Response,
+  limit: number,
+  signal: AbortSignal,
+  toAbortError: () => Error,
+): Promise<Uint8Array> {
   if (response.body === null) return new Uint8Array()
   const reader = response.body.getReader()
   const chunks: Uint8Array[] = []
   let size = 0
+  let finished = false
   try {
     for (;;) {
-      signal.throwIfAborted()
-      const { done, value } = await reader.read()
-      if (done) break
+      const { done, value } = await raceSignal(reader.read(), signal, toAbortError)
+      if (done) {
+        finished = true
+        break
+      }
       size += value.byteLength
       if (size > limit) throw new RemoteError('productLibrary/too-large', 'Product Library answer exceeds the configured byte limit', { limitBytes: limit })
       chunks.push(value)
     }
   } finally {
-    /* v8 ignore next -- reader.cancel failure after a settled read does not override the read outcome. */
-    await reader.cancel().catch(() => {})
+    if (finished) reader.releaseLock()
+    else await disposeBounded(() => reader.cancel(), signal, toAbortError)
   }
   const out = new Uint8Array(size)
   let offset = 0
@@ -76,7 +175,7 @@ export default class DesktopProductLibrary extends TypertRemoteService {
   static Config: z<Config> = z.object({
     maxResponseBytes: z.natural().min(1024).default(8 * 1024 * 1024),
     maxThumbnailBytes: z.natural().min(1024).default(2 * 1024 * 1024),
-    timeoutMs: z.natural().min(1000).default(30_000),
+    timeoutMs: z.natural().min(1000).max(MAX_TIMER_DELAY_MS).default(30_000),
   })
 
   private readonly openViewer: LocalViewerOpener
@@ -93,6 +192,11 @@ export default class DesktopProductLibrary extends TypertRemoteService {
 
   /**
    * Run one named Product Library operation against the pinned Open Artifact Host route.
+   * Enforces `timeoutMs` and caller cancellation across waiting for headers, reading/disposing
+   * the body, and local viewer handoff even when the route ignores `Request.signal`. Late route
+   * answers are discarded without delivering success or opening a viewer. Mutating operations
+   * are never auto-retried, and a timeout or cancellation does not imply the daemon rolled back
+   * a write it already accepted before cutoff.
    * @param request - operation and its operation-specific fields.
    * @param signal - Client cancellation or Remote contribution disposal.
    * @returns the route status, content type and bounded body.
@@ -101,17 +205,23 @@ export default class DesktopProductLibrary extends TypertRemoteService {
   async request(request: ProductLibraryRequest, signal: AbortSignal): Promise<ProductLibraryResponse> {
     signal.throwIfAborted()
     const route = resolveProductLibraryRoute(request, this.config.maxThumbnailBytes)
-    const bounded = AbortSignal.any([signal, AbortSignal.timeout(this.config.timeoutMs)])
+    using budget = deadline(signal, this.config.timeoutMs, PRODUCT_LIBRARY_TIMEOUT_CODE)
+    const failAborted = (): Error => abortFailure(signal, budget.signal, route.operation, this.config.timeoutMs)
     const handler = this.ctx.connection.createSharedFetchHandler('/api')
-    const response = await handler.fetch(toInProcessRequest(route, bounded))
+    const response = await raceSignal(
+      handler.fetch(toInProcessRequest(route, budget.signal)),
+      budget.signal,
+      failAborted,
+      discardResponse,
+    )
     const contentType = response.headers.get('content-type') ?? ''
     if (response.status === 404 && !contentType.startsWith('application/json')) {
-      /* v8 ignore next -- unavailable 404 response body is discarded unread. */
-      await response.body?.cancel().catch(() => {})
+      await disposeBounded(() => response.body?.cancel() ?? Promise.resolve(), budget.signal, failAborted)
+      if (isAborted(budget.signal)) throw failAborted()
       throw new RemoteError('productLibrary/unavailable', 'Open Artifact is not enabled or has not registered its routes', { operation: route.operation })
     }
-    const bytes = await readBounded(response, this.config.maxResponseBytes, bounded)
-    signal.throwIfAborted()
+    const bytes = await readBounded(response, this.config.maxResponseBytes, budget.signal, failAborted)
+    if (isAborted(budget.signal)) throw failAborted()
     if (route.binary && response.ok) {
       return { status: response.status, contentType, encoding: 'base64', body: Buffer.from(bytes).toString('base64') }
     }
@@ -128,10 +238,10 @@ export default class DesktopProductLibrary extends TypertRemoteService {
       }
       const target = validateLocalViewerUrl((parsed as { url?: unknown }).url, route.panel, route.thread)
       try {
-        await this.openViewer(target, bounded)
+        await raceSignal(this.openViewer(target, budget.signal), budget.signal, failAborted)
       } catch (error) {
-        signal.throwIfAborted()
-        const reason = error instanceof Error ? error.message : String(error)
+        if (isAborted(budget.signal)) throw failAborted()
+        const reason = asError(error).message
         throw new RemoteError('productLibrary/viewer-failed', 'The local artifact viewer could not be opened', { reason })
       }
       return {

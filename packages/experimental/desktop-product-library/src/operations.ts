@@ -88,15 +88,20 @@ function jpeg(encoded: unknown, maxBytes: number): Uint8Array<ArrayBuffer> {
   }
   const bytes = Buffer.from(encoded, 'base64')
   if (bytes.toString('base64') !== encoded) throw invalid('jpegBase64 must be canonical base64')
+  if (bytes.byteLength > maxBytes) {
+    throw new RemoteError('productLibrary/too-large', 'Thumbnail exceeds the configured byte limit', { limitBytes: maxBytes })
+  }
   if (bytes.length < 3 || bytes[0] !== 0xff || bytes[1] !== 0xd8 || bytes[2] !== 0xff) throw invalid('jpegBase64 is not a JPEG image')
   return Uint8Array.from(bytes)
 }
 
 /**
- * Validate one wire request and resolve it to its fixed Open Artifact Host route.
- * Unknown operations, unexpected fields and malformed values are rejected before dispatch.
+ * Validate one request and resolve it to its fixed Open Artifact Host route.
+ * Direct calls reject unknown operations, unknown fields, cross-operation fields and malformed values.
+ * Over the Typert wire codec, generated `z.object` decoding strips unrecognized object keys before this check runs;
+ * unknown operations, cross-operation fields and malformed values are rejected before dispatch.
  * @param raw - decoded wire request.
- * @param maxThumbnailBytes - largest accepted thumbnail upload.
+ * @param maxThumbnailBytes - largest accepted thumbnail upload, in decoded bytes.
  * @returns the route to dispatch in-process.
  */
 export function resolveProductLibraryRoute(raw: unknown, maxThumbnailBytes: number): ProductLibraryRoute {
