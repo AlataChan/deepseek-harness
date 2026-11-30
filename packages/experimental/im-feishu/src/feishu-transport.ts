@@ -29,6 +29,8 @@ import {
   type FeishuOutboundConfig,
   type FeishuSendTextRequest,
   type FeishuSendTextResult,
+  type FeishuVerifyPrivateDmRequest,
+  type FeishuVerifyPrivateDmResult,
   type HttpFetchFn,
 } from './feishu-outbound.ts'
 
@@ -640,6 +642,25 @@ export class FeishuTransport {
       ...request,
       ...(request.now === undefined && referenceTimeMs !== undefined ? { now: () => referenceTimeMs } : {}),
     })
+    this.inFlightOperations.add(lookupPromise)
+    try {
+      return await lookupPromise
+    } finally {
+      this.inFlightOperations.delete(lookupPromise)
+    }
+  }
+
+  /**
+   * Verify with Feishu OpenAPI that `request.chatId` is an actual 1:1 (`p2p`) chat containing
+   * only `request.expectedMemberId` in the expected tenant. Fails closed on close or API failure.
+   * @param request - Target chat ID, expected tenant, identifier family, and initiating member ID.
+   * @returns Verification outcome.
+   */
+  async verifyPrivateDmChat(request: FeishuVerifyPrivateDmRequest): Promise<FeishuVerifyPrivateDmResult> {
+    if (this.isClosed) {
+      return { verified: false, reason: 'FeishuTransport is closed: private DM verification refused' }
+    }
+    const lookupPromise = this.outboundClient.verifyPrivateDmChat(request)
     this.inFlightOperations.add(lookupPromise)
     try {
       return await lookupPromise

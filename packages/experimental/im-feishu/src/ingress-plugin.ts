@@ -10,7 +10,13 @@ import { SqliteStorageBackend } from '@deepseek-ai/dsh-storage-sqlite'
 import { DingTalkTransport, dingTalkTransportConfigSchema,
   type DingTalkTransportDependencies } from '@deepseek-ai/dsh-experimental-im-dingtalk'
 import { IngressStorage, ingressDomainSpec, operatorBindingSchema } from './storage.ts'
-import { IngressService, type GroupAudienceLookup, type TenantIpcClientProvider, type ImReplySender } from './ingress.ts'
+import {
+  IngressService,
+  type GroupAudienceLookup,
+  type PrivateDmVerifier,
+  type TenantIpcClientProvider,
+  type ImReplySender,
+} from './ingress.ts'
 import { emitFatalDiagnostic, formatRedactedDiagnosticError } from './fatal-diagnostics.ts'
 import { isRecoverableDispatchBusy, isRecoverableWriterBusy, TenantIpcClient } from './ipc.ts'
 import { releaseAfterQuiescence } from './shutdown-barrier.ts'
@@ -377,12 +383,15 @@ export async function apply(ctx: Context, rawConfig: IngressPluginRawConfig,
         sendTextMessage: request => channel.sendTextMessage(request),
       })
     }
+    const privateDmVerifier: PrivateDmVerifier | undefined = boundFeishu ? {
+      verifyPrivateDmChat: params => boundFeishu.verifyPrivateDmChat(params),
+    } : undefined
     ingress = new IngressService({
       maxStoredDeliveries: config.maxStoredDeliveries, maxPendingAdmissions: config.maxPendingAdmissions,
       maxPromptBytes: config.maxPromptBytes, maxReplyBytes: config.maxReplyBytes,
       maxEventAgeMs: config.maxEventAgeMs, maxFutureSkewMs: config.maxFutureSkewMs,
       maxOutboxAttempts: config.maxOutboxAttempts,
-    }, storage, provider, sender, projectGroup, audienceLookup, publicationBridge)
+    }, storage, provider, sender, projectGroup, audienceLookup, publicationBridge, privateDmVerifier)
     if (feishuChannel && config.channel?.kind === 'feishu') {
       const publisher = feishuChannel
       headlessCardChannel = new DurableHeadlessCardChannel({

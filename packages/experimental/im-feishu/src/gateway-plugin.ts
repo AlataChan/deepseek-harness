@@ -26,6 +26,7 @@ import {
   IngressService,
   type GroupAudienceLookup,
   type ImReplySender,
+  type PrivateDmVerifier,
   type TenantDeliveryClient,
   type TenantIpcClientProvider,
 } from './ingress.ts'
@@ -231,7 +232,10 @@ export function createInProcessTenantClient(
       return runtime.handleSettleResult({
         id: randomUUID(),
         type: 'settle_result',
-        ...params,
+        deliveryKey: params.deliveryKey,
+        outcome: params.outcome,
+        messageId: params.messageId,
+        ...(params.purpose !== undefined ? { purpose: params.purpose } : {}),
       })
     },
     async publicationAction(action) {
@@ -626,6 +630,10 @@ export async function apply(
       }),
     } : undefined
 
+    const privateDmVerifier: PrivateDmVerifier | undefined = boundFeishu ? {
+      verifyPrivateDmChat: params => boundFeishu.verifyPrivateDmChat(params),
+    } : undefined
+
     ingress = new IngressService({
       maxStoredDeliveries: config.maxStoredDeliveries,
       maxPendingAdmissions: config.maxPendingAdmissions,
@@ -634,7 +642,7 @@ export async function apply(
       maxEventAgeMs: config.maxEventAgeMs,
       maxFutureSkewMs: config.maxFutureSkewMs,
       maxOutboxAttempts: config.maxOutboxAttempts,
-    }, storage, provider, sender, projectGroup, audienceLookup)
+    }, storage, provider, sender, projectGroup, audienceLookup, undefined, privateDmVerifier)
 
     if (config.interactions) {
       if (!feishuChannel) throw new GatewayConfigError('Interactive card publisher requires Feishu channel')

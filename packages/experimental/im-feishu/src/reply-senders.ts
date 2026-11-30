@@ -17,7 +17,9 @@ export class FeishuReplySender implements ImReplySender {
   async sendReply(record: IngressDeliveryRecord): Promise<{ messageId: string }> {
     const identity = parseIngressDeliveryKey(record.deliveryKey)
     if (identity.provider !== 'feishu' || record.outboxReplyText === null) throw new InvalidReplyDestination('Invalid Feishu reply destination')
-    const sent = await this.client.sendTextMessage({ chatId: identity.chatId, text: record.outboxReplyText })
+    const chatId = record.outboxDestinationChatId ?? identity.chatId
+    if (!chatId) throw new InvalidReplyDestination('Invalid Feishu reply destination')
+    const sent = await this.client.sendTextMessage({ chatId, text: record.outboxReplyText })
     return { messageId: sent.messageId }
   }
 }

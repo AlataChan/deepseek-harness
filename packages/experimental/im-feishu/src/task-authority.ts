@@ -67,6 +67,11 @@ export interface TaskAuthorityOpenOptions {
    * Never drops the sole remaining owner and never silently re-enrolls an owner-revoked reader.
    */
   readonly reconcileConfiguredGrants?: boolean | undefined
+  /**
+   * Optional dynamic verified private DM lookup (used by opt-in group-to-DM routing so newly paired
+   * participants resolve their active DM chat ID without mutating static config).
+   */
+  readonly resolveDynamicDmChat?: ((person: VerifiedPerson) => string | undefined) | undefined
 }
 
 const publicationSchema = z.object({
@@ -126,12 +131,14 @@ export class TaskAuthority {
   /** The one bound private assistant route. */
   readonly route: BoundAssistantRoute
   private readonly participantChats: ReadonlyMap<string, string>
+  private readonly resolveDynamicDmChat: ((person: VerifiedPerson) => string | undefined) | undefined
 
   constructor(
     domain: Domain<typeof taskDomainSpec>,
     route: BoundAssistantRoute,
     private readonly share: ProjectShare,
     participantChats: readonly { readonly personKey: string; readonly chatId: string }[] = [],
+    resolveDynamicDmChat?: (person: VerifiedPerson) => string | undefined,
   ) {
     this.route = route
     this.tasks = domain.table('tasks')
@@ -139,6 +146,7 @@ export class TaskAuthority {
     this.publications = domain.table('publications')
     this.publisher = new ProjectPublisher(share)
     this.participantChats = new Map(participantChats.map(entry => [entry.personKey, entry.chatId]))
+    this.resolveDynamicDmChat = resolveDynamicDmChat
   }
 
   /**
@@ -160,7 +168,7 @@ export class TaskAuthority {
     participantChats: readonly { readonly personKey: string; readonly chatId: string }[] = [],
     options: TaskAuthorityOpenOptions = {},
   ): Promise<TaskAuthority> {
-    const authority = new TaskAuthority(domain, route, share, participantChats)
+    const authority = new TaskAuthority(domain, route, share, participantChats, options.resolveDynamicDmChat)
     // A killed refresh leaves the lock. This process holds the writer lease, so that holder is gone.
     await rm(join(share.publishRoot, '.refresh.lock'), { force: true })
     const configuredOwners = [...new Set(share.owners.map(personKey))]
@@ -316,7 +324,7 @@ export class TaskAuthority {
     ) {
       return undefined
     }
-    const chatId = this.participantChats.get(key)
+    const chatId = this.resolveDynamicDmChat?.(person) ?? this.participantChats.get(key)
     if (chatId === undefined) return undefined
     return {
       assistantId: this.route.assistantId,

@@ -17,6 +17,8 @@ import {
   checklistFlowConfigSchema,
   confineFlowPath,
   FlowPathDeniedError,
+  QINGHE_CHECKLIST_WORKFLOW_ID,
+  QINGHE_CHECKLIST_WORKFLOW_VERSION,
   QingheChecklistFlowRunner,
   type FlowAuthorityHooks,
 } from '@deepseek-ai/dsh-experimental-agent-flow'
@@ -47,6 +49,13 @@ import { TenantQuestionBroker, questionActionDomain, questionBrokerConfigSchema 
 import { TenantInteractionHandler } from './interaction-handler.ts'
 import { RuntimePublicationService, runtimePublicationConfigSchema } from './publication-runtime.ts'
 import { textPublicationDomainSpec } from './publication-storage.ts'
+import {
+  groupToDmConfigSchema,
+  isSupportedStandingTeamId,
+  SUPPORTED_STANDING_TEAM_IDS,
+  type SupportedStandingTeamId,
+} from './dispatch-target.ts'
+import { groupDmDomainSpec, GroupDmRouter } from './group-dm-routing.ts'
 import { releaseAfterQuiescence } from './shutdown-barrier.ts'
 
 function messageText(message: { readonly content: readonly { readonly type: string; readonly text?: string }[] }): string {
@@ -157,10 +166,28 @@ export const runtimePluginConfigSchema = z.object({
   publication: runtimePublicationConfigSchema.optional(),
   /** Opt-in M3 versioned linear Qinghe checklist Flow; omitted keeps plain private task execution. */
   checklistFlow: checklistFlowConfigSchema.optional(),
+  /** Opt-in M4 group-to-requester private DM routing with typed DispatchTarget; omitted keeps existing group defaults. */
+  groupToDm: groupToDmConfigSchema.optional(),
 }).strict().refine(config => !config.team || (config.assistant !== undefined && config.project !== undefined),
   'Team roster requires an assistant and a project')
   .refine(config => !config.checklistFlow?.enabled || (config.assistant !== undefined && config.project !== undefined),
     'Checklist flow requires assistant and project configuration')
+  .refine(config => !config.groupToDm?.enabled || (config.assistant !== undefined && config.project !== undefined),
+    'Group-to-DM routing requires assistant and project configuration')
+  .refine(config => !config.groupToDm?.enabled || config.groupToDm.target.kind !== 'agent'
+    || config.assistant?.assistantId === config.groupToDm.target.assistantId,
+  'Group-to-DM agent target assistantId must match configured assistant')
+  .refine(config => !config.groupToDm?.enabled || config.groupToDm.target.kind !== 'standing_team'
+    || (config.team !== undefined
+      && isSupportedStandingTeamId(config.groupToDm.target.teamId)
+      && config.team.workspaceId === config.groupToDm.target.workspaceId
+      && config.team.groupChatId === config.groupToDm.groupChatId),
+  `Group-to-DM standing_team target requires a supported teamId (${SUPPORTED_STANDING_TEAM_IDS.join(', ')}) and matching team workspaceId and groupChatId`)
+  .refine(config => !config.groupToDm?.enabled || config.groupToDm.target.kind !== 'flow'
+    || (config.checklistFlow?.enabled === true
+      && config.groupToDm.target.workflowId === QINGHE_CHECKLIST_WORKFLOW_ID
+      && config.groupToDm.target.workflowVersion === QINGHE_CHECKLIST_WORKFLOW_VERSION),
+  'Group-to-DM flow target requires enabled checklistFlow with matching workflowId and workflowVersion')
   .refine(config => !config.publication || (config.assistant !== undefined && config.project !== undefined && config.team !== undefined),
     'Stage 3 publication requires assistant, project, and team configuration')
   .refine(config => !config.team || config.team.audienceSource !== 'file' || config.team.audiencePath !== undefined,
@@ -331,13 +358,29 @@ export async function apply(ctx: Context, rawConfig: RuntimePluginRawConfig): Pr
         },
       } : {}),
     })
+    const groupDmRouter = config.groupToDm?.enabled && config.assistant && config.project
+      ? await GroupDmRouter.open(
+        await facility.open(groupDmDomainSpec),
+        config.groupToDm,
+        {
+          provider: 'feishu',
+          appId: config.assistant.person.appId,
+          tenantId: config.assistant.person.tenantId,
+        },
+      )
+      : undefined
     const tasks = config.assistant && config.project
       ? await TaskAuthority.open(
         await facility.open(taskDomainSpec),
         config.assistant,
         config.project,
         config.publication ? (config.team?.participantChats ?? []) : [],
-        { reconcileConfiguredGrants: Boolean(config.publication) },
+        {
+          reconcileConfiguredGrants: Boolean(config.publication),
+          ...(groupDmRouter !== undefined
+            ? { resolveDynamicDmChat: person => groupDmRouter.activeDmChatFor(person) }
+            : {}),
+        },
       )
       : undefined
     const audienceMode: 'ingress' | 'file' = config.team?.audienceSource ?? (config.team?.audiencePath !== undefined ? 'file' : 'ingress')
@@ -502,13 +545,18 @@ export async function apply(ctx: Context, rawConfig: RuntimePluginRawConfig): Pr
       config.shutdownTimeoutMs,
       config.requestTimeoutMs > 2000 ? config.requestTimeoutMs - 2000 : Math.max(1, Math.floor(config.requestTimeoutMs / 2)),
     )
+    const standingTeamSquadId: SupportedStandingTeamId = config.groupToDm?.enabled
+      && config.groupToDm.target.kind === 'standing_team'
+      && isSupportedStandingTeamId(config.groupToDm.target.teamId)
+      ? config.groupToDm.target.teamId
+      : 'document'
     const teamHooks: TeamSessionHooks | undefined = teamExecution ? {
       spawnSeats: async (leadSessionId, seats, onSeatSpawned) => {
         const lead = ctx.agents.get(SessionId(leadSessionId))
         if (!lead) throw new TaskAdmissionError('grant-mismatch', 'Reserved Lead is not running')
         spawnStartedAt.set(leadSessionId, Date.now())
         return reservedProvisioner(ctx).provisionReservedRoster(lead, {
-          squadId: 'document', seats,
+          squadId: standingTeamSquadId, seats,
           ...(onSeatSpawned !== undefined ? { onSeatSpawned } : {}),
         })
       },
@@ -600,7 +648,7 @@ export async function apply(ctx: Context, rawConfig: RuntimePluginRawConfig): Pr
       shutdownTimeoutMs: config.shutdownTimeoutMs,
       maxActiveDeliveries: config.maxActiveDeliveries,
       intakeAcknowledgements: config.intakeAcknowledgements,
-    }, receipts, provider, tasks, routes, teamExecution, teamHooks, publicationService, checklistFlowHooks)
+    }, receipts, provider, tasks, routes, teamExecution, teamHooks, publicationService, checklistFlowHooks, groupDmRouter)
     if (routes && tasks) {
       bindFactQuestions(ctx, tasks, routes.clarifications, config.clarificationTtlMs, agent => service.ownerOf(agent), teamExecution)
       ctx.on('agent/pre-step', (payload, next) => {

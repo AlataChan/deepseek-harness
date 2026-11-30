@@ -10,6 +10,7 @@ import { defineDomain, domainTable } from '@deepseek-ai/dsh-storage-domain'
 import type { Domain, KvTable } from '@deepseek-ai/dsh-storage-domain'
 import type { SessionEvent } from '@deepseek-ai/dsh-session'
 import type { FeishuSenderIds } from './delivery-identity.ts'
+import { parseIngressDeliveryKey } from './delivery-identity.ts'
 import { identifierFamilies } from './person-identity.ts'
 import { mintImSessionRequestId } from './source.ts'
 
@@ -37,6 +38,8 @@ export const operatorBindingSchema = z.object({
   senderId: z.string().min(1),
   /** Absent on a legacy binding, which matches only `senderId`. A family matches that field even when another id is equal. */
   senderFamily: z.enum(identifierFamilies).optional(),
+  /** Authoritative chat type observed from a platform-authenticated inbound event on this binding; absent on unverified config rows. */
+  verifiedChatType: z.enum(['p2p', 'group']).optional(),
   authorizedAt: z.string().min(1),
   revokedAt: z.string().nullable(),
 }).refine(binding => binding.bindingKey === JSON.stringify([
@@ -87,6 +90,17 @@ export const ingressDeliverySchema = z.object({
     state: z.enum(['pending', 'in_flight', 'sent', 'failed', 'unknown']),
     messageId: z.string().min(1).nullable(),
   }).strict().optional(),
+  /** Optional runtime-authorized destination chat ID when a group delivery routes its detailed result to the requester's DM. */
+  outboxDestinationChatId: z.string().min(1).nullable().optional(),
+  /** Independent durable tracking for a bounded group-safe status notice after private DM delivery confirms. */
+  groupNotice: z.object({
+    chatId: z.string().min(1),
+    text: z.string().min(1),
+    state: z.enum(['pending', 'in_flight', 'sent', 'failed', 'unknown']),
+    messageId: z.string().min(1).nullable(),
+  }).strict().optional(),
+  /** Tracks idempotent runtime confirmation of a sent DM outbox before bounded group notice dispatch. */
+  dmSettleStatus: z.enum(['none', 'pending', 'confirmed']).default('none'),
   /** True when this reply's platform message id must be copied onto a durable question or result. */
   correlate: z.boolean().default(false),
   /** Local copy of the platform message id. Pending retries do not send again. */
@@ -209,6 +223,84 @@ export class IngressStorage {
       ...current,
       revokedAt: new Date().toISOString(),
     }))
+  }
+
+  /**
+   * Durably record the platform-authenticated chat type observed on an inbound event for this binding.
+   * Once a binding is marked `'group'`, it is never downgraded back to `'p2p'`.
+   *
+   * @param bindingKey - Encoded operator binding key.
+   * @param chatType - Platform-authenticated inbound chat type (`'p2p'` or `'group'`).
+   * @returns Resolution after durability.
+   */
+  async recordVerifiedChatType(bindingKey: string, chatType: 'p2p' | 'group'): Promise<void> {
+    const existing = this.operatorsTable.get(bindingKey)
+    if (!existing) return
+    if (existing.verifiedChatType === 'group') return
+    if (existing.verifiedChatType === chatType) return
+    await this.operatorsTable.update(bindingKey, current => ({
+      ...current,
+      verifiedChatType: current.verifiedChatType === 'group' ? 'group' : chatType,
+    }))
+  }
+
+  /**
+   * Whether `chatId` has ever been observed as a group chat in any stored binding or delivery record.
+   *
+   * @param provider - Messaging provider.
+   * @param appId - External application ID.
+   * @param tenantId - External tenant ID.
+   * @param chatId - Candidate destination chat ID.
+   * @returns True when `chatId` is known to be a group chat.
+   */
+  hasObservedGroupChat(
+    provider: 'feishu' | 'dingtalk',
+    appId: string,
+    tenantId: string,
+    chatId: string,
+  ): boolean {
+    for (const [, binding] of this.operatorsTable.entries()) {
+      if (binding.provider === provider && binding.appId === appId && binding.tenantId === tenantId
+        && binding.chatId === chatId && binding.verifiedChatType === 'group') {
+        return true
+      }
+    }
+    for (const [, delivery] of this.deliveriesTable.entries()) {
+      const identity = parseIngressDeliveryKey(delivery.deliveryKey)
+      if (identity.provider === provider && identity.appId === appId && identity.tenantId === tenantId
+        && identity.chatId === chatId && identity.chatType === 'group') {
+        return true
+      }
+    }
+    return false
+  }
+
+  /**
+   * Whether an active, non-revoked operator binding for `(provider, appId, tenantId, dmChatId, sender)`
+   * has a durable platform-authenticated `p2p` observation (either recorded on the binding row or on a
+   * persisted `p2p` delivery for the exact same person and chat) and has never been observed as a group.
+   *
+   * @param binding - Active non-revoked operator binding candidate for `dmChatId`.
+   * @returns True when durable `p2p` evidence exists for this exact binding and chat.
+   */
+  hasVerifiedP2pObservation(binding: OperatorBindingRecord): boolean {
+    if (binding.revokedAt !== null || binding.verifiedChatType === 'group') return false
+    if (this.hasObservedGroupChat(binding.provider, binding.appId, binding.tenantId, binding.chatId)) return false
+    if (binding.verifiedChatType === 'p2p') return true
+    for (const [, delivery] of this.deliveriesTable.entries()) {
+      const identity = parseIngressDeliveryKey(delivery.deliveryKey)
+      if (
+        identity.provider === binding.provider
+        && identity.appId === binding.appId
+        && identity.tenantId === binding.tenantId
+        && identity.chatId === binding.chatId
+        && identity.chatType === 'p2p'
+        && IngressStorage.senderMatches(binding, identity)
+      ) {
+        return true
+      }
+    }
+    return false
   }
 
   /**
@@ -369,6 +461,7 @@ export class IngressStorage {
       correlate: false,
       correlationStatus: 'none',
       correlationAttempts: 0,
+      dmSettleStatus: 'none',
     }
     await this.deliveriesTable.put(params.deliveryKey, newRecord)
     return newRecord
@@ -441,6 +534,45 @@ export class IngressStorage {
       if (current.intakeAck?.state !== from) return current
       changed = true
       return { ...current, intakeAck: { ...current.intakeAck, state, messageId } }
+    })
+    return changed
+  }
+
+  /**
+   * Store a pending bounded group-safe status notice once after a private DM result confirms.
+   * Existing group notice state is preserved untouched on retries.
+   * @param deliveryKey - Delivery whose private DM result confirmed.
+   * @param chatId - Allowlisted group chat ID receiving the bounded status notice.
+   * @param text - Bounded group-safe notice text containing zero private result body.
+   * @returns Updated delivery record.
+   */
+  async prepareGroupNotice(deliveryKey: string, chatId: string, text: string): Promise<IngressDeliveryRecord> {
+    const now = new Date().toISOString()
+    return this.deliveriesTable.update(deliveryKey, current => (current.groupNotice
+      ? current
+      : { ...current, groupNotice: { chatId, text, state: 'pending', messageId: null }, updatedAt: now }))
+  }
+
+  /**
+   * Advance the bounded group status notice through its independent send states without touching the DM outbox.
+   * @param deliveryKey - Delivery carrying the group notice.
+   * @param from - Required current notice state.
+   * @param state - Next notice state.
+   * @param messageId - Platform message ID when confirmed, otherwise null.
+   * @returns True when the state changed.
+   */
+  async transitionGroupNotice(
+    deliveryKey: string,
+    from: 'pending' | 'in_flight',
+    state: 'in_flight' | 'sent' | 'failed' | 'unknown',
+    messageId: string | null = null,
+  ): Promise<boolean> {
+    let changed = false
+    const now = new Date().toISOString()
+    await this.deliveriesTable.update(deliveryKey, (current) => {
+      if (current.groupNotice?.state !== from) return current
+      changed = true
+      return { ...current, groupNotice: { ...current.groupNotice, state, messageId }, updatedAt: now }
     })
     return changed
   }
@@ -562,12 +694,14 @@ export class IngressStorage {
    *
    * @param deliveryKey - Canonical delivery key.
    * @param expectedVersion - Expected outbox version.
+   * @param destinationChatId - Optional explicit runtime-authorized destination chat ID for group-to-DM replies.
    * @returns The updated delivery record with outboxStatus 'in_flight'.
    * @throws Error if version mismatches or if outboxStatus is in_flight, sent, or unknown.
    */
   async recordOutboxAttempt(
     deliveryKey: string,
     expectedVersion: number,
+    destinationChatId?: string | null,
   ): Promise<IngressDeliveryRecord> {
     const now = new Date().toISOString()
     return this.deliveriesTable.update(deliveryKey, (current) => {
@@ -596,6 +730,7 @@ export class IngressStorage {
         outboxStatus: 'in_flight',
         outboxAttempts: current.outboxAttempts + 1,
         outboxLastAttemptAt: now,
+        ...(destinationChatId !== undefined ? { outboxDestinationChatId: destinationChatId } : {}),
         updatedAt: now,
       }
     })
@@ -604,12 +739,14 @@ export class IngressStorage {
   /**
    * Record successful outbound reply transmission.
    * Guarded by expected outbox version and attempt counter to reject stale ACKs.
-   * Only valid from 'in_flight' status.
+   * Only valid from 'in_flight' status. Optionally persists pending runtime settlement and
+   * bounded group-safe status notice intent in the same atomic write.
    *
    * @param deliveryKey - Canonical delivery key.
    * @param expectedVersion - Expected outbox version.
    * @param expectedAttempt - Expected outbox attempt counter.
    * @param messageId - Actual platform message ID, or null when its protocol confirms acceptance without an ID.
+   * @param options - Optional atomic post-send reconciliation and bounded group notice intent.
    * @returns The updated delivery record.
    * @throws Error if outbox is not in_flight or if expectedVersion or expectedAttempt mismatch.
    */
@@ -618,6 +755,10 @@ export class IngressStorage {
     expectedVersion: number,
     expectedAttempt: number,
     messageId: string | null,
+    options?: {
+      readonly runtimeSettlePending?: boolean | undefined
+      readonly pendingGroupNotice?: { readonly chatId: string; readonly text: string } | undefined
+    },
   ): Promise<IngressDeliveryRecord> {
     const now = new Date().toISOString()
     return this.deliveriesTable.update(deliveryKey, (current) => {
@@ -631,14 +772,37 @@ export class IngressStorage {
           `Outbox ACK transition rejected for key ${deliveryKey}: expected version ${expectedVersion} attempt ${expectedAttempt}, found version ${current.outboxVersion} attempt ${current.outboxAttempts}`,
         )
       }
+      const nextGroupNotice = options?.pendingGroupNotice && !current.groupNotice
+        ? {
+          chatId: options.pendingGroupNotice.chatId,
+          text: options.pendingGroupNotice.text,
+          state: 'pending' as const,
+          messageId: null,
+        }
+        : current.groupNotice
       return {
         ...current,
         outboxStatus: 'sent',
         outboxMessageId: messageId,
         outboxError: null,
+        ...(options?.runtimeSettlePending === true ? { dmSettleStatus: 'pending' as const } : {}),
+        ...(nextGroupNotice !== undefined ? { groupNotice: nextGroupNotice } : {}),
         updatedAt: now,
       }
     })
+  }
+
+  /**
+   * Mark a sent DM outbox's idempotent runtime confirmation as completed without modifying outbox or notice state.
+   *
+   * @param deliveryKey - Canonical delivery key.
+   * @returns Updated delivery record.
+   */
+  async markDmSettleConfirmed(deliveryKey: string): Promise<IngressDeliveryRecord> {
+    const now = new Date().toISOString()
+    return this.deliveriesTable.update(deliveryKey, current => (current.dmSettleStatus === 'pending'
+      ? { ...current, dmSettleStatus: 'confirmed', updatedAt: now }
+      : current))
   }
 
   /**

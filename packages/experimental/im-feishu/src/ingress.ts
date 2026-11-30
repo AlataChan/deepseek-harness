@@ -12,6 +12,7 @@ import type { TenantIpcClient } from './ipc.ts'
 import { encodeIngressDeliveryKey, parseIngressDeliveryKey } from './delivery-identity.ts'
 import { groupIntakeDecision, stripBoundBotMention, type RegisteredGroupRoute } from './group-mention.ts'
 import type { GroupMembershipObservation } from './group-audience.ts'
+import type { IdentifierFamily } from './person-identity.ts'
 import { parseStage3Command } from './publication-protocol.ts'
 import type { PublicationIngressBridge } from './publication-ingress.ts'
 
@@ -42,6 +43,22 @@ export interface GroupAudienceLookup {
    * @returns Timestamped membership observation.
    */
   fetchGroupMembers(route: RegisteredGroupRoute): Promise<GroupMembershipObservation>
+}
+
+/** Provider-backed verifier confirming that a destination chat is an actual 1:1 (`p2p`) DM for the requester. */
+export interface PrivateDmVerifier {
+  /**
+   * Verify with the messaging platform that `params.chatId` is a 1:1 `p2p` chat containing only `params.expectedMemberId`.
+   * Must fail closed (`verified: false`) on any group/topic chat, extra member, or API error.
+   * @param params - Destination chat, tenant, identifier family, and expected requester member ID.
+   * @returns Verification outcome.
+   */
+  verifyPrivateDmChat(params: {
+    readonly chatId: string
+    readonly tenantId: string
+    readonly memberIdType: IdentifierFamily
+    readonly expectedMemberId: string
+  }): Promise<{ readonly verified: boolean; readonly reason?: string | undefined }>
 }
 
 /** Tenant client lookup must validate deployed socket ownership before connecting. */
@@ -91,12 +108,17 @@ export class IngressService implements IngressDurableAcceptor {
    * @param ingressStorage - Single-writer ingress database.
    * @param clientProvider - Tenant-specific authenticated IPC lookup.
    * @param replySender - Selected platform adapter for final reply sends.
+   * @param projectGroup - Optional allowlisted Feishu project group route.
+   * @param groupAudienceLookup - Optional authoritative group membership lookup.
+   * @param publication - Optional Stage 3 publication bridge.
+   * @param privateDmVerifier - Optional provider-backed 1:1 `p2p` destination verifier.
    */
   constructor(config: IngressConfig, private readonly ingressStorage: IngressStorage,
     private readonly clientProvider: TenantIpcClientProvider, private readonly replySender: ImReplySender,
     private readonly projectGroup?: RegisteredGroupRoute,
     private readonly groupAudienceLookup?: GroupAudienceLookup,
-    private readonly publication?: PublicationIngressBridge) {
+    private readonly publication?: PublicationIngressBridge,
+    private readonly privateDmVerifier?: PrivateDmVerifier) {
     this.config = ingressConfigSchema.parse(config)
   }
 
@@ -135,8 +157,19 @@ export class IngressService implements IngressDurableAcceptor {
       if (event.provider === 'dingtalk' && (!event.replyRoute || event.replyRoute.expiresAt <= Date.now())) {
         throw new Error('DingTalk requires an unexpired durable reply route')
       }
+      if (event.chatType === 'group') {
+        for (const stored of this.ingressStorage.listBindings()) {
+          if (stored.provider === event.provider && stored.appId === event.appId
+            && stored.tenantId === event.tenantId && stored.chatId === event.chatId) {
+            await this.ingressStorage.recordVerifiedChatType(stored.bindingKey, 'group')
+          }
+        }
+      }
       const binding = this.bindingFor(key)
       if (!binding) throw new Error('No active operator binding for this message')
+      if (event.chatType === 'p2p') {
+        await this.ingressStorage.recordVerifiedChatType(binding.bindingKey, 'p2p')
+      }
       const existing = this.ingressStorage.getDelivery(key)
       if (!existing && this.ingressStorage.listDeliveries().length >= this.config.maxStoredDeliveries) throw new Error('Ingress retained delivery limit reached')
       const groupDecision = event.chatType === 'p2p' ? 'private' : groupIntakeDecision(event, this.projectGroup)
@@ -294,13 +327,23 @@ export class IngressService implements IngressDurableAcceptor {
         }
         if (current.outboxStatus === 'in_flight') {
           await this.ingressStorage.recordOutboxFailure(current.deliveryKey, current.outboxVersion, current.outboxAttempts, 'Previous send attempt has no durable confirmation', true)
+          if (current.sessionId !== null || current.outboxDestinationChatId !== undefined) {
+            const settleClient = await this.clientProvider.getClient(parseTargetTenantId(current.targetTenantId)).catch(() => undefined)
+            await settleClient?.settleResult?.({ deliveryKey: current.deliveryKey, outcome: 'lost', messageId: null }).catch(() => undefined)
+          }
         }
         const latest = this.ingressStorage.getDelivery(record.deliveryKey) ?? current
         if (latest.outboxStatus === 'sent' && latest.correlate && latest.correlationStatus !== 'confirmed'
           && latest.correlationAttempts < MAX_CORRELATION_ATTEMPTS && latest.outboxMessageId !== null) {
           await this.finishCorrelation(latest, latest.outboxMessageId)
         }
-        const ready = this.ingressStorage.getDelivery(record.deliveryKey) ?? latest
+        const afterCorrelation = this.ingressStorage.getDelivery(record.deliveryKey) ?? latest
+        if (afterCorrelation.outboxStatus === 'sent' && afterCorrelation.dmSettleStatus === 'pending') {
+          await this.reconcileConfirmedDmSettle(afterCorrelation)
+        }
+        const afterSettle = this.ingressStorage.getDelivery(record.deliveryKey) ?? afterCorrelation
+        await this.sendGroupNotice(afterSettle)
+        const ready = this.ingressStorage.getDelivery(record.deliveryKey) ?? afterSettle
         if (ready.status === 'completed' && ready.outboxReplyText !== null && ready.outboxStatus === 'pending') {
           await this.sendReply(ready)
         }
@@ -358,6 +401,102 @@ export class IngressService implements IngressDurableAcceptor {
     await this.ingressStorage.transitionIntakeAck(record.deliveryKey, 'in_flight', 'sent', sent.messageId)
   }
 
+  private async reconcileConfirmedDmSettle(
+    record: IngressDeliveryRecord,
+    providedClient?: TenantDeliveryClient,
+  ): Promise<boolean> {
+    if (this.closed || record.outboxStatus !== 'sent' || record.dmSettleStatus !== 'pending') return true
+    try {
+      const client = providedClient ?? await this.clientProvider.getClient(parseTargetTenantId(record.targetTenantId))
+      if (client.settleResult) {
+        await client.settleResult({
+          deliveryKey: record.deliveryKey,
+          outcome: 'confirmed',
+          messageId: record.outboxMessageId,
+        })
+      }
+      await this.ingressStorage.markDmSettleConfirmed(record.deliveryKey)
+      return true
+    } catch (_error) {
+      // The DM send is already confirmed locally. Keep dmSettleStatus='pending' and retry on the next pass.
+      return false
+    }
+  }
+
+  private async sendGroupNotice(record: IngressDeliveryRecord): Promise<void> {
+    const notice = record.groupNotice
+    if (this.closed || !notice) return
+    const client = await this.clientProvider.getClient(parseTargetTenantId(record.targetTenantId))
+    if (notice.state === 'in_flight') {
+      await this.ingressStorage.transitionGroupNotice(record.deliveryKey, 'in_flight', 'unknown')
+      await client.settleResult?.({
+        deliveryKey: record.deliveryKey,
+        outcome: 'lost',
+        messageId: null,
+        purpose: 'group_notice',
+      }).catch(() => undefined)
+      return
+    }
+    if (notice.state !== 'pending') return
+    if (record.outboxStatus !== 'sent' || record.dmSettleStatus === 'pending') return
+    const parsedIdentity = parseIngressDeliveryKey(record.deliveryKey)
+    if (parsedIdentity.provider !== 'feishu' || parsedIdentity.chatType !== 'group' || notice.chatId !== parsedIdentity.chatId) {
+      await this.ingressStorage.transitionGroupNotice(record.deliveryKey, 'pending', 'failed')
+      return
+    }
+    const groupAudience = this.groupBinding(parsedIdentity) !== undefined ? await this.fetchGroupAudience() : undefined
+    const decision = await client.authorizeResult?.({
+      deliveryKey: record.deliveryKey,
+      sessionId: record.sessionId,
+      purpose: 'group_notice',
+      ...(groupAudience !== undefined ? { groupAudience } : {}),
+    })
+    if (decision?.decision === 'uncertain') {
+      await this.ingressStorage.transitionGroupNotice(record.deliveryKey, 'pending', 'unknown')
+      return
+    }
+    if (decision?.decision !== 'allow' || decision.destinationChatId !== notice.chatId) {
+      await this.ingressStorage.transitionGroupNotice(record.deliveryKey, 'pending', 'failed')
+      return
+    }
+    const claimed = await this.bindingOperation(async () => {
+      const binding = this.bindingFor(record.deliveryKey)
+      if (!binding || binding.operatorId !== record.operatorId || binding.targetTenantId !== record.targetTenantId) {
+        await this.ingressStorage.transitionGroupNotice(record.deliveryKey, 'pending', 'failed')
+        return false
+      }
+      return this.ingressStorage.transitionGroupNotice(record.deliveryKey, 'pending', 'in_flight')
+    })
+    if (!claimed) return
+    let sent: { readonly messageId: string | null }
+    try {
+      sent = await this.replySender.sendReply({
+        ...record,
+        outboxDestinationChatId: notice.chatId,
+        outboxReplyText: notice.text,
+      })
+    } catch (error) {
+      const definiteFailure = z.object({ status: z.literal('failed') }).safeParse(error).success
+      await this.ingressStorage.transitionGroupNotice(record.deliveryKey, 'in_flight', definiteFailure ? 'failed' : 'unknown')
+      if (!definiteFailure) {
+        await client.settleResult?.({
+          deliveryKey: record.deliveryKey,
+          outcome: 'lost',
+          messageId: null,
+          purpose: 'group_notice',
+        }).catch(() => undefined)
+      }
+      return
+    }
+    await this.ingressStorage.transitionGroupNotice(record.deliveryKey, 'in_flight', 'sent', sent.messageId)
+    await client.settleResult?.({
+      deliveryKey: record.deliveryKey,
+      outcome: 'confirmed',
+      messageId: sent.messageId,
+      purpose: 'group_notice',
+    }).catch(() => undefined)
+  }
+
   private async sendReply(record: IngressDeliveryRecord): Promise<void> {
     if (this.closed) return
     // The outbox row is the send record. A terminal row is not settled again.
@@ -386,6 +525,65 @@ export class IngressService implements IngressDurableAcceptor {
       await this.ingressStorage.closeOutbox(record.deliveryKey, decision.reason ?? 'send confirmation lost', true)
       return
     }
+    const destinationKind = 'destinationKind' in decision ? decision.destinationKind : undefined
+    const decisionDestinationChatId = 'destinationChatId' in decision ? decision.destinationChatId : undefined
+    const groupNoticeText = 'groupNoticeText' in decision ? (decision.groupNoticeText ?? null) : null
+    let resolvedDestinationChatId: string | undefined
+    if (destinationKind === 'requester_dm') {
+      if (parsedIdentity.provider !== 'feishu' || parsedIdentity.chatType !== 'group' || !decisionDestinationChatId) {
+        await this.ingressStorage.closeOutbox(record.deliveryKey, 'Invalid requester DM destination', false)
+        return
+      }
+      if (
+        decisionDestinationChatId === parsedIdentity.chatId
+        || decisionDestinationChatId === this.projectGroup?.chatId
+        || this.ingressStorage.hasObservedGroupChat(
+          parsedIdentity.provider, parsedIdentity.appId, parsedIdentity.tenantId, decisionDestinationChatId,
+        )
+      ) {
+        await this.ingressStorage.closeOutbox(record.deliveryKey, 'Refused private DM delivery to a group chat destination', false)
+        return
+      }
+      const precheckDmBinding = this.dmBindingFor(parsedIdentity, decisionDestinationChatId, record.targetTenantId)
+      if (!precheckDmBinding || precheckDmBinding.verifiedChatType === 'group') {
+        await this.ingressStorage.closeOutbox(record.deliveryKey, 'Requester private DM operator binding is absent, revoked, or marked as group', false)
+        return
+      }
+      if (this.privateDmVerifier) {
+        const memberIdType: IdentifierFamily = precheckDmBinding.senderFamily ?? parsedIdentity.senderFamily ?? 'open_id'
+        const verified = await this.privateDmVerifier.verifyPrivateDmChat({
+          chatId: decisionDestinationChatId,
+          tenantId: parsedIdentity.tenantId,
+          memberIdType,
+          expectedMemberId: precheckDmBinding.senderId,
+        })
+        if (!verified.verified) {
+          await this.ingressStorage.closeOutbox(
+            record.deliveryKey,
+            verified.reason ?? 'Destination chat is not a verified 1:1 private DM for requester',
+            false,
+          )
+          return
+        }
+      } else if (!this.ingressStorage.hasVerifiedP2pObservation(precheckDmBinding)) {
+        await this.ingressStorage.closeOutbox(
+          record.deliveryKey,
+          'Destination chat lacks a verified 1:1 p2p observation for requester',
+          false,
+        )
+        return
+      }
+      if (groupNoticeText !== null && Buffer.byteLength(groupNoticeText, 'utf8') > this.config.maxReplyBytes) {
+        throw new Error('Group status notice exceeds configured byte limit')
+      }
+      resolvedDestinationChatId = decisionDestinationChatId
+    } else if (destinationKind === 'group_notice') {
+      if (parsedIdentity.provider !== 'feishu' || parsedIdentity.chatType !== 'group' || decisionDestinationChatId !== parsedIdentity.chatId) {
+        await this.ingressStorage.closeOutbox(record.deliveryKey, 'Invalid group notice destination', false)
+        return
+      }
+      resolvedDestinationChatId = parsedIdentity.chatId
+    }
     let attempt: IngressDeliveryRecord | undefined
     try {
       attempt = await this.bindingOperation(async () => {
@@ -396,7 +594,22 @@ export class IngressService implements IngressDurableAcceptor {
           await this.ingressStorage.closeOutbox(record.deliveryKey, 'Operator binding revoked', false)
           return undefined
         }
-        return this.ingressStorage.recordOutboxAttempt(current.deliveryKey, current.outboxVersion)
+        if (destinationKind === 'requester_dm') {
+          const dmBinding = resolvedDestinationChatId !== undefined
+            ? this.dmBindingFor(parsedIdentity, resolvedDestinationChatId, current.targetTenantId)
+            : undefined
+          if (
+            !dmBinding
+            || dmBinding.verifiedChatType === 'group'
+            || this.ingressStorage.hasObservedGroupChat(
+              parsedIdentity.provider, parsedIdentity.appId, parsedIdentity.tenantId, dmBinding.chatId,
+            )
+          ) {
+            await this.ingressStorage.closeOutbox(record.deliveryKey, 'Requester private DM operator binding is absent or revoked', false)
+            return undefined
+          }
+        }
+        return this.ingressStorage.recordOutboxAttempt(current.deliveryKey, current.outboxVersion, resolvedDestinationChatId)
       })
     } catch (error) {
       if (this.closed) return
@@ -415,15 +628,35 @@ export class IngressService implements IngressDurableAcceptor {
       const unknown = !status.success
       await this.ingressStorage.recordOutboxFailure(record.deliveryKey, attempt.outboxVersion, attempt.outboxAttempts,
         'External reply was not confirmed', unknown)
-      if (unknown && attempt.sessionId !== null && client.settleResult) {
+      if (unknown && (attempt.sessionId !== null || destinationKind !== undefined) && client.settleResult) {
         await client.settleResult({ deliveryKey: record.deliveryKey, outcome: 'lost', messageId: null }).catch(() => undefined)
       }
       return
     }
-    await this.ingressStorage.recordOutboxSuccess(record.deliveryKey, attempt.outboxVersion, attempt.outboxAttempts, sent.messageId)
-    if (attempt.correlate) await this.finishCorrelation(attempt, sent.messageId)
-    else if (attempt.sessionId !== null && client.settleResult) {
-      await client.settleResult({ deliveryKey: record.deliveryKey, outcome: 'confirmed', messageId: sent.messageId }).catch(() => undefined)
+    const needsRuntimeSettle = !attempt.correlate
+      && (attempt.sessionId !== null || destinationKind !== undefined)
+      && client.settleResult !== undefined
+    const pendingGroupNotice = destinationKind === 'requester_dm' && groupNoticeText !== null
+      ? { chatId: parsedIdentity.chatId, text: groupNoticeText }
+      : undefined
+    const committed = await this.ingressStorage.recordOutboxSuccess(
+      record.deliveryKey,
+      attempt.outboxVersion,
+      attempt.outboxAttempts,
+      sent.messageId,
+      {
+        runtimeSettlePending: needsRuntimeSettle,
+        ...(pendingGroupNotice !== undefined ? { pendingGroupNotice } : {}),
+      },
+    )
+    if (attempt.correlate) {
+      await this.finishCorrelation(attempt, sent.messageId)
+      return
+    }
+    const settled = needsRuntimeSettle ? await this.reconcileConfirmedDmSettle(committed, client) : true
+    if (settled && pendingGroupNotice !== undefined) {
+      const latest = this.ingressStorage.getDelivery(record.deliveryKey) ?? committed
+      await this.sendGroupNotice(latest)
     }
   }
 
@@ -533,6 +766,35 @@ export class IngressService implements IngressDurableAcceptor {
     const lookup = (senderId: string) => this.ingressStorage.findActiveBinding(
       identity.provider, identity.appId, identity.tenantId, identity.chatId, senderId,
     )
+    if (identity.senderIds === undefined) {
+      const binding = lookup(identity.senderId)
+      return binding && IngressStorage.senderMatches(binding, identity) ? binding : undefined
+    }
+    for (const family of ['open_id', 'user_id', 'union_id'] as const) {
+      const value = identity.senderIds[family]
+      if (value === undefined || value === '') continue
+      const binding = lookup(value)
+      if (!binding) continue
+      if (binding.senderFamily === undefined) {
+        if (value === identity.senderId) return binding
+        continue
+      }
+      if (binding.senderFamily === family) return binding
+    }
+    return undefined
+  }
+
+  private dmBindingFor(
+    identity: ReturnType<typeof parseIngressDeliveryKey>,
+    dmChatId: string,
+    targetTenantId: string,
+  ): OperatorBindingRecord | undefined {
+    const lookup = (senderId: string) => {
+      const binding = this.ingressStorage.findActiveBinding(
+        identity.provider, identity.appId, identity.tenantId, dmChatId, senderId,
+      )
+      return binding && binding.targetTenantId === targetTenantId ? binding : undefined
+    }
     if (identity.senderIds === undefined) {
       const binding = lookup(identity.senderId)
       return binding && IngressStorage.senderMatches(binding, identity) ? binding : undefined

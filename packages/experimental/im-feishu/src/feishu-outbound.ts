@@ -74,6 +74,20 @@ export interface FeishuListChatMembersRequest {
   readonly now?: (() => number) | undefined
 }
 
+/** Request parameters for authoritative Feishu 1:1 private DM chat verification. */
+export interface FeishuVerifyPrivateDmRequest {
+  readonly chatId: string
+  readonly tenantId: string
+  readonly memberIdType: IdentifierFamily
+  readonly expectedMemberId: string
+}
+
+/** Result of authoritative Feishu 1:1 private DM chat verification. */
+export interface FeishuVerifyPrivateDmResult {
+  readonly verified: boolean
+  readonly reason?: string | undefined
+}
+
 const tokenResponseSchema = z.object({
   code: z.number(),
   msg: z.string(),
@@ -113,6 +127,13 @@ const listChatMembersResponseSchema = z.object({
 const internalSingleBotChatSchema = z.object({
   code: z.literal(0),
   data: z.object({ bot_count: z.literal('1'), external: z.literal(false), tenant_key: z.string().min(1) }),
+})
+const p2pChatInfoSchema = z.object({
+  code: z.literal(0),
+  data: z.object({
+    chat_mode: z.string().min(1),
+    tenant_key: z.string().min(1).optional(),
+  }),
 })
 const appChatMembershipSchema = z.object({ code: z.literal(0), data: z.object({ is_in_chat: z.literal(true) }) })
 
@@ -308,6 +329,71 @@ export class FeishuOutboundClient {
     } catch (error) {
       if (!(error instanceof Error)) throw error
       return unresolved()
+    }
+  }
+
+  /**
+   * Verify with Feishu OpenAPI that `chatId` is an actual 1:1 (`chat_mode === 'p2p'`) private chat
+   * containing only `expectedMemberId` as its human member in the expected tenant.
+   * Fails closed on any group/topic chat, extra member, mismatched member/tenant, or transport error.
+   *
+   * @param request - Target chat ID, expected tenant, identifier family, and initiating member ID.
+   * @returns Verification outcome; `verified: true` only when both chat mode and sole membership match.
+   */
+  async verifyPrivateDmChat(request: FeishuVerifyPrivateDmRequest): Promise<FeishuVerifyPrivateDmResult> {
+    if (request.chatId.trim() === '' || request.tenantId.trim() === '' || request.expectedMemberId.trim() === '') {
+      return { verified: false, reason: 'Private DM verification requires non-empty chatId, tenantId, and memberId' }
+    }
+    try {
+      const token = await this.getTenantAccessToken()
+      const chatUrl = `${this.domain}/open-apis/im/v1/chats/${encodeURIComponent(request.chatId)}`
+      const options = { method: 'GET', headers: { Authorization: `Bearer ${token}` } }
+      const query = new URLSearchParams({
+        member_id_type: request.memberIdType,
+        page_size: '20',
+      })
+      const [chatResp, membersResp] = await Promise.all([
+        this.executeFullRoundTrip(chatUrl, options),
+        this.executeFullRoundTrip(`${chatUrl}/members?${query.toString()}`, options),
+      ])
+      if (chatResp.status < 200 || chatResp.status >= 300) {
+        return { verified: false, reason: `Feishu chat info lookup failed with HTTP ${chatResp.status}` }
+      }
+      const chatInfo = p2pChatInfoSchema.safeParse(chatResp.rawJson)
+      if (!chatInfo.success) {
+        return { verified: false, reason: 'Feishu chat info payload did not confirm chat_mode' }
+      }
+      if (chatInfo.data.data.chat_mode !== 'p2p') {
+        return { verified: false, reason: `Destination chat is '${chatInfo.data.data.chat_mode}', not a 1:1 p2p DM` }
+      }
+      if (chatInfo.data.data.tenant_key !== undefined && chatInfo.data.data.tenant_key !== request.tenantId) {
+        return { verified: false, reason: 'Destination DM chat belongs to a different tenant' }
+      }
+      if (membersResp.status < 200 || membersResp.status >= 300) {
+        return { verified: false, reason: `Feishu chat members lookup failed with HTTP ${membersResp.status}` }
+      }
+      const members = listChatMembersResponseSchema.safeParse(membersResp.rawJson)
+      if (!members.success || members.data.code !== 0 || members.data.data === undefined) {
+        return { verified: false, reason: 'Feishu chat members payload was invalid' }
+      }
+      const data = members.data.data
+      if (data.has_more !== false || !Array.isArray(data.items) || data.items.length !== 1) {
+        return { verified: false, reason: 'Destination chat does not have exactly one human member' }
+      }
+      const sole = data.items[0]
+      if (!sole || (sole.member_id_type !== undefined && sole.member_id_type !== request.memberIdType)) {
+        return { verified: false, reason: 'Destination DM member identifier family mismatch' }
+      }
+      if (sole.tenant_key !== undefined && sole.tenant_key !== request.tenantId) {
+        return { verified: false, reason: 'Destination DM member tenant mismatch' }
+      }
+      if (sole.member_id !== request.expectedMemberId) {
+        return { verified: false, reason: 'Destination DM sole human member does not match initiating requester' }
+      }
+      return { verified: true }
+    } catch (error) {
+      if (!(error instanceof Error)) throw error
+      return { verified: false, reason: `Feishu private DM verification failed: ${error.message}` }
     }
   }
 

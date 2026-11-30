@@ -28,6 +28,7 @@ import {
   type PublicationAction, type PublicationActionRequest, type PublicationActionResponse, type PublicationActionResult,
 } from './publication-protocol.ts'
 import { groupMembershipObservationSchema, type GroupMembershipObservation } from './group-audience.ts'
+import { dispatchTargetSchema } from './dispatch-target.ts'
 
 
 /** Format protocol version for Unix domain socket IPC framing. */
@@ -234,7 +235,7 @@ export const authorizeResultRequestSchema = z.object({
   type: z.literal('authorize_result'),
   deliveryKey: z.string().min(1),
   sessionId: z.string().min(1).nullable(),
-  purpose: z.literal('intake').optional(),
+  purpose: z.enum(['intake', 'group_notice']).optional(),
   /** Fresh authoritative platform membership fetched by ingress immediately before delivery. */
   groupAudience: groupMembershipObservationSchema.optional(),
 }).strict()
@@ -262,6 +263,7 @@ export const settleResultRequestSchema = z.object({
   deliveryKey: z.string().min(1),
   outcome: z.enum(['confirmed', 'lost']),
   messageId: z.string().min(1).nullable(),
+  purpose: z.enum(['result', 'group_notice']).optional(),
 }).strict()
 /** Confirmed or lost platform send. */
 export type SettleResultRequest = z.infer<typeof settleResultRequestSchema>
@@ -444,6 +446,14 @@ export const authorizeResultResponseSchema = z.object({
   deliveryKey: z.string().min(1),
   decision: z.enum(['allow', 'deny', 'uncertain']),
   reason: z.string().nullable(),
+  /** Optional runtime-authorized destination chat ID when group-to-DM routing redirects a result. */
+  destinationChatId: z.string().min(1).optional(),
+  /** Optional destination classification for opt-in group-to-DM result or bounded group notice delivery. */
+  destinationKind: z.enum(['origin', 'requester_dm', 'group_notice']).optional(),
+  /** Optional typed dispatch target pinned for this delivery. */
+  dispatchTarget: dispatchTargetSchema.optional(),
+  /** Optional bounded group-safe status notice text to send only after requester DM delivery confirms. */
+  groupNoticeText: z.string().min(1).nullable().optional(),
 }).strict()
 /** Whether a completed result may be sent. */
 export type AuthorizeResultResponse = z.infer<typeof authorizeResultResponseSchema>
@@ -1942,7 +1952,7 @@ export class TenantIpcClient {
   authorizeResult(params: {
     readonly deliveryKey: string
     readonly sessionId: string | null
-    readonly purpose?: 'intake' | undefined
+    readonly purpose?: 'intake' | 'group_notice' | undefined
     readonly groupAudience?: GroupMembershipObservation | undefined
   }): Promise<AuthorizeResultResponse> {
     const req: AuthorizeResultRequest = {
@@ -1976,8 +1986,16 @@ export class TenantIpcClient {
     readonly deliveryKey: string
     readonly outcome: 'confirmed' | 'lost'
     readonly messageId: string | null
+    readonly purpose?: 'result' | 'group_notice' | undefined
   }): Promise<SettleResultResponse> {
-    const req: SettleResultRequest = { id: randomUUID(), type: 'settle_result', ...params }
+    const req: SettleResultRequest = {
+      id: randomUUID(),
+      type: 'settle_result',
+      deliveryKey: params.deliveryKey,
+      outcome: params.outcome,
+      messageId: params.messageId,
+      ...(params.purpose !== undefined ? { purpose: params.purpose } : {}),
+    }
     return this.sendRequest<SettleResultResponse>(req, 'settle_result_ack')
   }
 

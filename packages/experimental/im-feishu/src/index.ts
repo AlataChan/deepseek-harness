@@ -114,6 +114,7 @@ export {
   type TenantIpcClientProvider,
   type IngressConfig,
   type ImReplySender,
+  type PrivateDmVerifier,
   ingressConfigSchema,
 } from './ingress.ts'
 
@@ -474,3 +475,36 @@ export {
   type CleanDestinationPreflightSummary,
   type CleanDestinationRollbackResult,
 } from './cutover-rollback.ts'
+
+export {
+  SUPPORTED_STANDING_TEAM_IDS,
+  isSupportedStandingTeamId,
+  dispatchTargetSchema,
+  groupToDmBindingEntrySchema,
+  groupToDmConfigSchema,
+  dispatchTargetKey,
+  formatDispatchTargetLabel,
+  type SupportedStandingTeamId,
+  type DispatchTarget,
+  type GroupToDmBindingEntry,
+  type GroupToDmRawConfig,
+  type GroupToDmConfig,
+} from './dispatch-target.ts'
+
+export {
+  GROUP_DM_DOMAIN_NAME,
+  GROUP_DM_SCHEMA_VERSION,
+  privateDmBindingRecordSchema,
+  groupDmDispatchRecordSchema,
+  observedGroupChatRecordSchema,
+  groupDmDomainSpec,
+  encodePrivateDmBindingKey,
+  formatUnpairedPairingGuidance,
+  formatBoundedGroupStatus,
+  GroupDmRouter,
+  type PrivateDmBindingRecord,
+  type GroupDmDispatchRecord,
+  type ObservedGroupChatRecord,
+  type GroupDmAdmissionDecision,
+  type GroupDmSendAuthorization,
+} from './group-dm-routing.ts'

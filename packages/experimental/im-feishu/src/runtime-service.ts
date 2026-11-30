@@ -38,6 +38,8 @@ import type {
 } from './ipc.ts'
 import type { PublicationActionRequest, PublicationActionResponse } from './publication-protocol.ts'
 import type { RuntimePublicationService } from './publication-runtime.ts'
+import { isSupportedStandingTeamId, SUPPORTED_STANDING_TEAM_IDS } from './dispatch-target.ts'
+import type { GroupDmRouter } from './group-dm-routing.ts'
 
 /** Tenant-owned session mapping; incoming Session IDs never select an arbitrary session. */
 export interface AgentSessionProvider {
@@ -106,7 +108,13 @@ export interface PrivateRouteServices {
 }
 
 type PreparedAdmission =
-  | { readonly kind: 'task'; readonly command: TaskCommand; readonly route: 'new' | 'continue'; readonly nextRequestId?: string }
+  | {
+    readonly kind: 'task'
+    readonly command: TaskCommand
+    readonly route: 'new' | 'continue'
+    readonly nextRequestId?: string
+    readonly disableChecklistFlow?: boolean | undefined
+  }
   | {
     readonly kind: 'talk'
     readonly route: 'conversation' | 'status' | 'recall' | 'clarify'
@@ -116,6 +124,7 @@ type PreparedAdmission =
   }
   | { readonly kind: 'queued'; readonly sessionId: string; readonly requestId: string }
   | { readonly kind: 'team'; readonly task: TeamTaskRecord; readonly prompt: string; readonly continued: boolean }
+  | { readonly kind: 'group_notice'; readonly noticeText: string }
 
 /** Seat creation for a reserved Lead. The standing-team service owns the child sessions. */
 export interface TeamSessionHooks {
@@ -178,6 +187,7 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
    * @param teamHooks - Seat provisioner. Required when `teams` is set.
    * @param publication - Opt-in Stage 3 widened text publication service.
    * @param checklistFlow - Opt-in M3 versioned linear Qinghe checklist Flow runtime hooks.
+   * @param groupDm - Opt-in M4 group-to-requester private DM router.
    */
   constructor(
     readonly config: TenantRuntimeConfig,
@@ -189,6 +199,7 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
     private readonly teamHooks?: TeamSessionHooks,
     private readonly publication?: RuntimePublicationService,
     private readonly checklistFlow?: ChecklistFlowRuntimeHooks,
+    private readonly groupDm?: GroupDmRouter,
   ) {
     if (config.operatorIds.length === 0) throw new Error('Runtime requires an operator allowlist')
     if (!Number.isInteger(config.maxActiveDeliveries) || config.maxActiveDeliveries <= 0) throw new Error('Invalid active delivery limit')
@@ -196,6 +207,11 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
       throw new Error('Invalid runtime shutdown timeout')
     }
     if ((this.teams === undefined) !== (this.teamHooks === undefined)) throw new Error('Team roster requires a seat provisioner')
+  }
+
+  /** Optional opt-in M4 group-to-DM router exposed for local administration and testing. */
+  get groupDmRouter(): GroupDmRouter | undefined {
+    return this.groupDm
   }
 
   /**
@@ -252,6 +268,26 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
       return this.acknowledge(request.id, existing)
     }
     const prepared = this.tasks || this.teams ? await this.prepareAdmission(request) : undefined
+    // Deterministic unpaired group-to-DM pairing guidance never opens an Agent/Session or invokes the LLM.
+    if (prepared?.kind === 'group_notice') {
+      const noticeSessionId = `group-dm-notice:${request.requestId}`
+      const receipt = await this.receiptStorage.recordAdmitting({
+        deliveryKey: request.deliveryKey,
+        sessionId: noticeSessionId,
+        requestId: request.requestId,
+        operatorId,
+      })
+      await this.receiptStorage.markAdmitted(request.deliveryKey)
+      await this.receiptStorage.markCompleted(request.deliveryKey, prepared.noticeText)
+      return {
+        id: request.id,
+        type: 'submit_delivery_ack',
+        deliveryKey: request.deliveryKey,
+        sessionId: noticeSessionId,
+        requestId: receipt.requestId,
+        status: 'completed',
+      }
+    }
     // A queued team row is not a model turn. Record it while the one running turn still holds the slot.
     if (prepared?.kind === 'queued') {
       return {
@@ -278,7 +314,26 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
       const logged = await this.agentProvider.readSessionLog(agent.session.id)
       const already = promptIsLogged(logged, request.requestId)
       const task = this.tasks?.taskForSession(agent.session.id)
-      const useChecklistFlow = prepared?.kind === 'task' && prepared.route === 'new' && task !== undefined && this.checklistFlow !== undefined
+      if (this.groupDm?.getDispatch(request.deliveryKey)) {
+        if (prepared?.kind === 'team') {
+          await this.groupDm.attachExecution(request.deliveryKey, {
+            taskId: prepared.task.taskId,
+            sessionId: prepared.task.leadSessionId,
+            snapshotVersion: prepared.task.snapshotVersion,
+          })
+        } else if (task) {
+          await this.groupDm.attachExecution(request.deliveryKey, {
+            taskId: task.taskId,
+            sessionId: task.sessionId,
+            snapshotVersion: task.snapshotVersion,
+          })
+        }
+      }
+      const useChecklistFlow = prepared?.kind === 'task'
+        && prepared.route === 'new'
+        && task !== undefined
+        && this.checklistFlow !== undefined
+        && prepared.disableChecklistFlow !== true
       const text = already || useChecklistFlow ? request.prompt : await this.loggedPrompt(request, prepared, task)
       const receipt = await this.receiptStorage.recordAdmitting({
         deliveryKey: request.deliveryKey, sessionId: agent.session.id,
@@ -288,7 +343,7 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
       this.lifetime.signal.throwIfAborted()
       // The receipt is durable before the public inbox call; a failure after this point is uncertain.
       this.activeAgents.set(request.deliveryKey, agent)
-      if (prepared?.kind === 'task' && prepared.route === 'new' && task !== undefined && this.checklistFlow !== undefined) {
+      if (useChecklistFlow) {
         const admitted = this.receiptStorage.markAdmitted(request.deliveryKey)
         const flowRun = this.runChecklistFlow(
           request.deliveryKey, agent, task, prepared.command.prompt, request.clientTimeZone, receipt, admitted,
@@ -410,9 +465,15 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
         })
       }
     }
+    const identity = parseIngressDeliveryKey(request.deliveryKey)
+    if (this.groupDm && identity.chatType === 'group') {
+      await this.groupDm.recordObservedGroupChat(identity.chatId)
+    }
+    if (this.groupDm && this.tasks && identity.chatType === 'group' && this.groupDm.isManagedGroup(identity.chatId)) {
+      return this.prepareGroupToDm(request, identity)
+    }
     if (this.teams && this.tasks) {
       const room = /^im-op:room\s+(\S+)$/.exec(request.prompt.trim())
-      const identity = parseIngressDeliveryKey(request.deliveryKey)
       if (room?.[1]) return this.confirmRoom(request, identity, room[1])
       if (identity.chatType === 'group') return this.prepareGroup(request, identity)
     }
@@ -542,6 +603,91 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
     return {
       kind: 'talk', route: 'conversation', audience: 'participant-dm', publicText: '已绑定这个桌面。',
       text: `route:conversation\n已绑定这个桌面。\n${request.prompt}`,
+    }
+  }
+
+  private async prepareGroupToDm(
+    request: SubmitDeliveryRequest,
+    identity: IngressDeliveryIdentity,
+  ): Promise<PreparedAdmission> {
+    if (!this.groupDm || !this.tasks) throw new TaskAdmissionError('insufficient-identity', 'Group-to-DM route is not configured')
+    const person = this.personFrom(identity)
+    const hasProjectGrant = this.tasks.roleInProject(person) !== 'absent'
+    const admission = await this.groupDm.evaluateAdmission({
+      deliveryKey: request.deliveryKey,
+      identity,
+      person,
+      hasProjectGrant,
+    })
+    if (admission.kind === 'refuse') {
+      throw new TaskAdmissionError(admission.code, admission.reason)
+    }
+    if (admission.kind === 'pairing_guidance') {
+      return { kind: 'group_notice', noticeText: admission.noticeText }
+    }
+    const target = admission.target
+    switch (target.kind) {
+      case 'agent': {
+        if (target.assistantId !== this.tasks.route.assistantId) {
+          throw new TaskAdmissionError('grant-mismatch', 'Configured group-to-DM agent does not match bound assistant')
+        }
+        return {
+          kind: 'task',
+          route: 'new',
+          disableChecklistFlow: true,
+          command: {
+            operation: 'new',
+            deliveryKey: request.deliveryKey,
+            requestId: request.requestId,
+            prompt: request.prompt,
+            person,
+            assistantId: this.tasks.route.assistantId,
+            projectCode: this.tasks.route.projectCode,
+            audienceChatId: admission.dmChatId,
+          },
+        }
+      }
+      case 'flow': {
+        if (!this.checklistFlow) {
+          throw new TaskAdmissionError('insufficient-identity', 'Group-to-DM flow target requires enabled checklistFlow runtime')
+        }
+        return {
+          kind: 'task',
+          route: 'new',
+          command: {
+            operation: 'new',
+            deliveryKey: request.deliveryKey,
+            requestId: request.requestId,
+            prompt: request.prompt,
+            person,
+            assistantId: this.tasks.route.assistantId,
+            projectCode: this.tasks.route.projectCode,
+            audienceChatId: admission.dmChatId,
+          },
+        }
+      }
+      case 'standing_team': {
+        if (!isSupportedStandingTeamId(target.teamId)) {
+          throw new TaskAdmissionError(
+            'grant-mismatch',
+            `Unsupported group-to-DM standing_team target '${target.teamId}'; supported: ${SUPPORTED_STANDING_TEAM_IDS.join(', ')}`,
+          )
+        }
+        if (!this.teams) {
+          throw new TaskAdmissionError('insufficient-identity', 'Group-to-DM standing team target requires configured team roster')
+        }
+        return this.reserveTeam(request, person, admission.dmChatId, 'private', {
+          kind: 'task',
+          operation: 'new',
+          prompt: request.prompt,
+          route: 'new',
+          execution: 'team',
+        })
+      }
+      default: {
+        const impossible: never = target
+        throw new Error(`Unsupported group-to-DM dispatch target: ${JSON.stringify(impossible)}`)
+      }
     }
   }
 
@@ -1222,6 +1368,12 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
   }
 
   private async acknowledge(id: string, receipt: TenantReceiptRecord): Promise<SubmitDeliveryResponse> {
+    if (this.groupDm?.getDispatch(receipt.deliveryKey)?.mode === 'group_notice_only') {
+      return {
+        id, type: 'submit_delivery_ack', deliveryKey: receipt.deliveryKey,
+        sessionId: receipt.sessionId, requestId: receipt.requestId, status: 'completed',
+      }
+    }
     await this.agentProvider.flushSessions()
     const session = await this.agentProvider.readSessionLog(SessionId(receipt.sessionId))
     const result = session ? reconcileDelivery(receipt, session) : undefined
@@ -1298,6 +1450,20 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
       return { id: request.id, type: 'get_delivery_ack', deliveryKey: request.deliveryKey, reconciliation: { state: 'not_found' } }
     }
     if (request.sessionId !== undefined && request.sessionId !== receipt.sessionId) throw new Error('Session does not match receipt')
+    const groupNoticeDispatch = this.groupDm?.getDispatch(request.deliveryKey)
+    if (groupNoticeDispatch?.mode === 'group_notice_only') {
+      return {
+        id: request.id,
+        type: 'get_delivery_ack',
+        deliveryKey: request.deliveryKey,
+        reconciliation: {
+          state: 'completed',
+          requestId: receipt.requestId,
+          sessionId: receipt.sessionId,
+          resultText: receipt.resultText ?? groupNoticeDispatch.noticeText ?? '',
+        },
+      }
+    }
     const task = this.config.intakeAcknowledgements && this.tasks?.get(request.deliveryKey)
     const intakeAck = task && task.deliveryKey === request.deliveryKey && task.sessionId === receipt.sessionId
       && (receipt.status === 'admitted' || receipt.status === 'completed')
@@ -1486,6 +1652,7 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
       return { id: request.id, type: 'authorize_result_ack', deliveryKey: request.deliveryKey,
         decision: allowed ? 'allow' : 'deny', reason: allowed ? null : 'No current private task grant for the intake acknowledgement' }
     }
+    if (this.groupDm?.getDispatch(request.deliveryKey)) return this.authorizeGroupDm(request)
     if (this.teams?.byDelivery(request.deliveryKey)) return this.authorizeTeam(request)
     if (this.publication && request.sessionId === null) {
       const pubDecision = await this.publication.authorizeCommandReply(request.deliveryKey, request.groupAudience)
@@ -1559,6 +1726,7 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
    */
   async handleSettleResult(request: SettleResultRequest): Promise<SettleResultResponse> {
     if (request.messageId !== null) await this.routes?.clarifications.noteReply(request.deliveryKey, request.messageId)
+    if (this.groupDm?.getDispatch(request.deliveryKey)) return this.settleGroupDm(request)
     if (this.teams?.byDelivery(request.deliveryKey)) return this.settleTeam(request)
     if (!this.tasks) return { id: request.id, type: 'settle_result_ack', deliveryKey: request.deliveryKey, status: 'none' }
     const task = this.tasks.get(request.deliveryKey)
@@ -1584,6 +1752,152 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
     return Promise.resolve({
       id: request.id, type: 'sync_group_audience_ack', chatId: request.chatId, accepted,
     })
+  }
+
+  private async authorizeGroupDm(request: AuthorizeResultRequest): Promise<AuthorizeResultResponse> {
+    if (!this.groupDm || !this.tasks) {
+      return {
+        id: request.id, type: 'authorize_result_ack', deliveryKey: request.deliveryKey,
+        decision: 'deny', reason: 'Group-to-DM route is not configured',
+      }
+    }
+    try {
+      const identity = parseIngressDeliveryKey(request.deliveryKey)
+      const person = this.personFrom(identity)
+      const hasProjectGrant = this.tasks.roleInProject(person) !== 'absent'
+      const purpose = request.purpose === 'group_notice' ? 'group_notice' : 'dm_result'
+      const decision = await this.groupDm.authorizeSend({
+        deliveryKey: request.deliveryKey,
+        identity,
+        person,
+        hasProjectGrant,
+        purpose,
+      })
+      if (decision.decision !== 'allow') {
+        return {
+          id: request.id, type: 'authorize_result_ack', deliveryKey: request.deliveryKey,
+          decision: decision.decision, reason: decision.reason,
+        }
+      }
+      if (decision.destinationKind === 'requester_dm') {
+        if (decision.dispatchTarget.kind === 'standing_team') {
+          if (!this.teams) {
+            return {
+              id: request.id, type: 'authorize_result_ack', deliveryKey: request.deliveryKey,
+              decision: 'deny', reason: 'Team route is not configured',
+            }
+          }
+          const teamDecision = await this.teams.authorizeSend(request.deliveryKey, decision.destinationChatId, 'pending')
+          if (teamDecision.status === 'unknown') {
+            return {
+              id: request.id, type: 'authorize_result_ack', deliveryKey: request.deliveryKey,
+              decision: 'uncertain', reason: teamDecision.reason,
+            }
+          }
+          if (teamDecision.status !== 'pending') {
+            return {
+              id: request.id, type: 'authorize_result_ack', deliveryKey: request.deliveryKey,
+              decision: 'deny', reason: teamDecision.reason,
+            }
+          }
+        } else {
+          const task = this.tasks.get(request.deliveryKey)
+          if (!task || task.audienceChatId !== decision.destinationChatId) {
+            return {
+              id: request.id, type: 'authorize_result_ack', deliveryKey: request.deliveryKey,
+              decision: 'deny', reason: 'Reserved task does not match pinned private DM destination',
+            }
+          }
+          const taskDecision = await this.tasks.execute({
+            operation: 'send',
+            deliveryKey: request.deliveryKey,
+            requestId: request.deliveryKey,
+            prompt: task.prompt,
+            person,
+            assistantId: task.assistantId,
+            projectCode: task.projectCode,
+            audienceChatId: decision.destinationChatId,
+            taskId: task.taskId,
+            confirmation: 'pending',
+          })
+          if (taskDecision.kind !== 'send') {
+            return {
+              id: request.id, type: 'authorize_result_ack', deliveryKey: request.deliveryKey,
+              decision: 'deny', reason: 'Private DM result was not authorized',
+            }
+          }
+          if (taskDecision.status === 'unknown') {
+            return {
+              id: request.id, type: 'authorize_result_ack', deliveryKey: request.deliveryKey,
+              decision: 'uncertain', reason: taskDecision.reason,
+            }
+          }
+          if (taskDecision.status === 'suppressed') {
+            return {
+              id: request.id, type: 'authorize_result_ack', deliveryKey: request.deliveryKey,
+              decision: 'deny', reason: taskDecision.reason,
+            }
+          }
+        }
+      }
+      return {
+        id: request.id,
+        type: 'authorize_result_ack',
+        deliveryKey: request.deliveryKey,
+        decision: 'allow',
+        reason: null,
+        destinationChatId: decision.destinationChatId,
+        destinationKind: decision.destinationKind,
+        dispatchTarget: decision.dispatchTarget,
+        ...(decision.groupNoticeText !== null ? { groupNoticeText: decision.groupNoticeText } : {}),
+      }
+    } catch (error) {
+      if (error instanceof TaskAdmissionError) {
+        return {
+          id: request.id, type: 'authorize_result_ack', deliveryKey: request.deliveryKey,
+          decision: 'deny', reason: error.message,
+        }
+      }
+      throw error
+    }
+  }
+
+  private async settleGroupDm(request: SettleResultRequest): Promise<SettleResultResponse> {
+    if (!this.groupDm) return { id: request.id, type: 'settle_result_ack', deliveryKey: request.deliveryKey, status: 'none' }
+    const dispatch = this.groupDm.getDispatch(request.deliveryKey)
+    const purpose = request.purpose === 'group_notice' ? 'group_notice' : 'dm_result'
+    const status = await this.groupDm.settleSend(request.deliveryKey, {
+      purpose,
+      outcome: request.outcome,
+      messageId: request.messageId,
+    })
+    if (purpose === 'dm_result' && dispatch?.mode === 'dm_result' && dispatch.pinnedDmChatId !== null) {
+      const confirmation = request.outcome === 'lost' ? 'lost' : 'confirmed'
+      if (dispatch.target.kind === 'standing_team' && this.teams?.byDelivery(request.deliveryKey)) {
+        await this.teams.authorizeSend(
+          request.deliveryKey, dispatch.pinnedDmChatId, confirmation, undefined, request.messageId,
+        ).catch(() => undefined)
+      } else if (this.tasks) {
+        const task = this.tasks.get(request.deliveryKey)
+        if (task) {
+          const identity = parseIngressDeliveryKey(request.deliveryKey)
+          const person = this.personFrom(identity)
+          await this.tasks.execute({
+            operation: 'send',
+            deliveryKey: request.deliveryKey,
+            requestId: request.deliveryKey,
+            prompt: task.prompt,
+            person,
+            assistantId: task.assistantId,
+            projectCode: task.projectCode,
+            audienceChatId: dispatch.pinnedDmChatId,
+            taskId: task.taskId,
+            confirmation,
+          }).catch(() => undefined)
+        }
+      }
+    }
+    return { id: request.id, type: 'settle_result_ack', deliveryKey: request.deliveryKey, status }
   }
 
   private async authorizeTeam(request: AuthorizeResultRequest): Promise<AuthorizeResultResponse> {
