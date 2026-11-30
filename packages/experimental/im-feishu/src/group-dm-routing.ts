@@ -448,6 +448,35 @@ export class GroupDmRouter {
   }
 
   /**
+   * Compensate an unconfirmed active private-DM binding created by an interrupted two-phase
+   * approval that failed closed before reaching `approved`. Runs inside the serialized queue,
+   * never deletes a `revoked` binding, and never deletes a binding bound to a different DM chat.
+   *
+   * @param params - Verified person and exact DM chat ID owned by the interrupted enrollment.
+   * @returns True when the matching active binding was deleted; false when absent, revoked, or rotated.
+   */
+  rollbackSelfServiceBinding(params: {
+    readonly person: VerifiedPerson
+    readonly dmChatId: string
+  }): Promise<boolean> {
+    return this.enqueue(async () => {
+      if (
+        params.person.appId !== this.expectedNamespace.appId
+        || params.person.tenantId !== this.expectedNamespace.tenantId
+      ) {
+        return false
+      }
+      const key = encodePrivateDmBindingKey(params.person)
+      const existing = this.bindings.get(key)
+      if (!existing || existing.status === 'revoked' || existing.dmChatId !== params.dmChatId) {
+        return false
+      }
+      await this.bindings.delete(key)
+      return true
+    })
+  }
+
+  /**
    * Durably revoke a verified person's private DM binding and bump its revision.
    *
    * @param person - Verified Feishu person whose DM binding is revoked.

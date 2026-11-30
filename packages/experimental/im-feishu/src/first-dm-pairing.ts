@@ -65,6 +65,11 @@ export const accessRequestRecordSchema = z.object({
   ingressBindingApplied: z.boolean().default(false),
   groupBindingApplied: z.boolean().default(false),
   grantApplied: z.boolean().default(false),
+  ownedIngressBinding: z.boolean().optional(),
+  ownedGroupBinding: z.boolean().optional(),
+  ownedProjectGrant: z.boolean().optional(),
+  hadPriorRevokedGrant: z.boolean().default(false),
+  uncompensatedEffects: z.boolean().default(false),
   notifiedOwnerChats: z.array(z.string().min(1)).default([]),
 }).strict()
 
@@ -135,6 +140,7 @@ export type ApprovalCommitStep =
   | 'approving'
   | 'ingress_binding_applied'
   | 'group_binding_applied'
+  | 'grant_written_unrecorded'
   | 'grant_applied'
   | 'approved'
 
@@ -170,6 +176,11 @@ export interface FirstDmPairingGatewayDeps {
    * (either on `chatId` or previously revoked for this sender) is durably revoked.
    */
   readonly hasRevokedOperatorBinding: (candidates: readonly VerifiedPerson[], chatId: string) => boolean
+  /**
+   * Optional check returning true when an active operator binding already exists for one of
+   * `candidates` on `chatId`. Used to snapshot ownership before Phase 1 approval side effects.
+   */
+  readonly hasActiveOperatorBinding?: ((candidates: readonly VerifiedPerson[], chatId: string) => boolean) | undefined
   /**
    * Atomically persists a newly verified active operator binding into ingress storage.
    * Refuses both reactivation of any revoked row and overwriting an active private binding on another chat.
@@ -544,17 +555,17 @@ export class SelfServicePairingService {
 
   /**
    * Whether any access request for one of `candidates` is currently in the durable two-phase
-   * `'approving'` state (incomplete enrollment). Callers MUST suppress model execution and
-   * normal DM/group dispatch until forward reconciliation finishes transitioning to `'approved'`.
+   * `'approving'` state or retains uncompensated effects from a failed approval. Callers MUST
+   * suppress model execution and DM/group/scheduled dispatch while this returns true.
    *
    * @param candidates - Verified person identity candidates for the sender.
-   * @returns True when an incomplete `'approving'` enrollment exists for any candidate.
+   * @returns True when an incomplete or uncompensated enrollment exists for any candidate.
    */
   hasIncompleteEnrollment(candidates: readonly VerifiedPerson[]): boolean {
     if (candidates.length === 0) return false
     const keys = new Set(candidates.map(personKey))
     for (const [, record] of this.requests.entries()) {
-      if (record.status === 'approving' && keys.has(record.requesterPersonKey)) {
+      if ((record.status === 'approving' || record.uncompensatedEffects) && keys.has(record.requesterPersonKey)) {
         return true
       }
     }
@@ -563,9 +574,9 @@ export class SelfServicePairingService {
 
   /**
    * Reconcile persisted access requests on startup before accepting inbound platform events.
-   * Expires stale or scope-mismatched `pending` requests and drives any `'approving'` records
-   * forward idempotently after re-checking current scope, live owner authority, non-revocation,
-   * non-conflict, and live 1:1 DM verification.
+   * Expires stale or scope-mismatched `pending` requests, retries compensation for any failed
+   * records with `uncompensatedEffects`, and drives `'approving'` records forward idempotently
+   * (or compensates owned effects fail-closed when scope/owner/revocation no longer permits approval).
    *
    * @param deps - Gateway verification, binding persistence, and outbound reply collaborators.
    * @returns Summary of reconciled, failed-closed, deferred, and expired records.
@@ -603,42 +614,31 @@ export class SelfServicePairingService {
           continue
         }
 
+        if (record.status !== 'approving' && record.uncompensatedEffects) {
+          const baseNote = (record.decisionNote ?? 'reconcile_compensated').replace(/_fenced$/u, '')
+          const retried = await this.compensateAndFailClosed(record, deps, baseNote)
+          if (retried.uncompensatedEffects) {
+            deferred.push(record.requestId)
+          } else {
+            failedClosed.push(record.requestId)
+          }
+          continue
+        }
+
         if (record.status !== 'approving') continue
 
         if (!this.matchesCurrentScope(record)) {
           const note = record.projectCode === undefined || record.groupChatId === undefined
             ? 'reconcile_legacy_unscoped_rejected'
             : 'reconcile_scope_mismatch'
-          if (record.ingressBindingApplied && !record.groupBindingApplied && !record.grantApplied) {
-            await this.rollbackRequestIngressBinding(record, deps)
-          }
-          await this.requests.put(record.requestId, {
-            ...record,
-            status: 'expired',
-            decidedAt: now.toISOString(),
-            decisionNote: note,
-            ingressBindingApplied: record.groupBindingApplied || record.grantApplied
-              ? record.ingressBindingApplied
-              : false,
-          })
+          await this.compensateAndFailClosed(record, deps, note)
           failedClosed.push(record.requestId)
           continue
         }
 
         const actor = this.resolveApprovingActor(record)
         if (!actor || this.tasks.roleInProject(actor) !== 'owner') {
-          if (record.ingressBindingApplied && !record.groupBindingApplied && !record.grantApplied) {
-            await this.rollbackRequestIngressBinding(record, deps)
-          }
-          await this.requests.put(record.requestId, {
-            ...record,
-            status: 'expired',
-            decidedAt: now.toISOString(),
-            decisionNote: 'reconcile_owner_revoked',
-            ingressBindingApplied: record.groupBindingApplied || record.grantApplied
-              ? record.ingressBindingApplied
-              : false,
-          })
+          await this.compensateAndFailClosed(record, deps, 'reconcile_owner_revoked')
           failedClosed.push(record.requestId)
           continue
         }
@@ -1111,19 +1111,7 @@ export class SelfServicePairingService {
         }
         await this.requests.put(rejectedRecord.requestId, rejectedRecord)
       } else if (request.status === 'approving') {
-        if (request.ingressBindingApplied && !request.groupBindingApplied && !request.grantApplied) {
-          await this.rollbackRequestIngressBinding(request, params.deps)
-        }
-        rejectedRecord = {
-          ...request,
-          status: 'expired',
-          decidedAt: now.toISOString(),
-          decisionNote: `reconcile_${note}`,
-          ingressBindingApplied: request.groupBindingApplied || request.grantApplied
-            ? request.ingressBindingApplied
-            : false,
-        }
-        await this.requests.put(rejectedRecord.requestId, rejectedRecord)
+        rejectedRecord = await this.compensateAndFailClosed(request, params.deps, `reconcile_${note}`)
       }
       return {
         status: 'scope_mismatch',
@@ -1304,8 +1292,14 @@ export class SelfServicePairingService {
       return { status: 'conflict', record: latest, message: '该账号已绑定其他一对一私聊会话，无法覆盖已有配对。' }
     }
 
-    // Phase 1 durable decision commit before any side effect so crashes can reconcile forward
-    // and contradictory denials are rejected once approval is durably committed.
+    // Phase 1 durable decision commit before any side effect so crashes can reconcile forward,
+    // contradictory denials are rejected once approval is durably committed, and exact ownership
+    // of every effect created by this enrollment is recorded for safe fail-closed compensation.
+    const ownedIngressBinding = !(params.deps.hasActiveOperatorBinding?.([requester], latest.dmChatId) ?? false)
+    const ownedGroupBinding = postVerifyBinding === undefined
+    const ownedProjectGrant = this.tasks.roleInProject(requester) === 'absent'
+    const hadPriorRevokedGrant = latest.projectCode !== undefined
+      && this.tasks.hasRevokedReader(latest.projectCode, requester)
     const approving: AccessRequestRecord = {
       ...latest,
       status: 'approving',
@@ -1318,6 +1312,11 @@ export class SelfServicePairingService {
       ingressBindingApplied: false,
       groupBindingApplied: false,
       grantApplied: false,
+      ownedIngressBinding,
+      ownedGroupBinding,
+      ownedProjectGrant,
+      hadPriorRevokedGrant,
+      uncompensatedEffects: false,
     }
     await this.requests.put(approving.requestId, approving)
     await params.deps.onApprovalStepPersisted?.('approving', approving)
@@ -1345,19 +1344,7 @@ export class SelfServicePairingService {
       note: string,
       message: string,
     ): Promise<AccessRequestDecisionResult> => {
-      if (current.ingressBindingApplied && !current.groupBindingApplied && !current.grantApplied) {
-        await this.rollbackRequestIngressBinding(current, deps)
-      }
-      const failedRecord: AccessRequestRecord = {
-        ...current,
-        status: 'expired',
-        decidedAt: this.now().toISOString(),
-        decisionNote: note,
-        ingressBindingApplied: current.groupBindingApplied || current.grantApplied
-          ? current.ingressBindingApplied
-          : false,
-      }
-      await this.requests.put(failedRecord.requestId, failedRecord)
+      const failedRecord = await this.compensateAndFailClosed(current, deps, note)
       return { status, record: failedRecord, message }
     }
 
@@ -1515,6 +1502,7 @@ export class SelfServicePairingService {
         )
       }
       await this.tasks.enrollReader(actor, requester)
+      await deps.onApprovalStepPersisted?.('grant_written_unrecorded', current)
       current = { ...current, grantApplied: true }
       await this.requests.put(current.requestId, current)
       await deps.onApprovalStepPersisted?.('grant_applied', current)
@@ -1525,6 +1513,7 @@ export class SelfServicePairingService {
       ...current,
       status: 'approved',
       decisionNote: approvedNote,
+      uncompensatedEffects: false,
     }
     await this.requests.put(approved.requestId, approved)
     await deps.onApprovalStepPersisted?.('approved', approved)
@@ -1614,6 +1603,8 @@ export class SelfServicePairingService {
       ingressBindingApplied: false,
       groupBindingApplied: false,
       grantApplied: false,
+      hadPriorRevokedGrant: false,
+      uncompensatedEffects: false,
       notifiedOwnerChats: [],
     }
     await this.requests.put(draft.requestId, draft)
@@ -1670,26 +1661,104 @@ export class SelfServicePairingService {
       : undefined
   }
 
-  private async rollbackRequestIngressBinding(
+  private async compensateAndFailClosed(
     record: AccessRequestRecord,
     deps: FirstDmPairingGatewayDeps,
-  ): Promise<void> {
-    if (!deps.rollbackOperatorBinding) return
-    try {
-      await deps.rollbackOperatorBinding({
-        provider: 'feishu',
-        appId: record.appId,
-        tenantId: record.tenantId,
-        chatId: record.dmChatId,
-        senderId: record.requesterSenderId,
-        senderFamily: record.requesterFamily,
-        operatorId: this.defaultOperatorId,
-        targetTenantId: this.targetTenantId,
-        verifiedChatType: 'p2p',
-      })
-    } catch (error) {
-      void error
+    note: string,
+  ): Promise<AccessRequestRecord> {
+    const requester: VerifiedPerson = {
+      provider: 'feishu',
+      appId: record.appId,
+      tenantId: record.tenantId,
+      family: record.requesterFamily,
+      value: record.requesterSenderId,
     }
+
+    // Ownership flags are snapshotted in Phase 1 before any side effect runs.
+    // For legacy `approving` rows lacking ownership snapshots, conservatively assume
+    // any effect may have been applied so failure never exposes an unconfirmed grant.
+    const ownsGrant = record.ownedProjectGrant ?? true
+    const ownsGroupBinding = record.ownedGroupBinding ?? true
+    const ownsIngressBinding = record.ownedIngressBinding ?? true
+
+    let grantCompensated = !ownsGrant
+    let groupCompensated = !ownsGroupBinding
+    let ingressCompensated = !ownsIngressBinding
+
+    // 1. Compensate any project reader grant owned by this enrollment (including when a crash
+    //    occurred after enrollReader wrote to SQLite and before grantApplied=true was persisted).
+    if (ownsGrant) {
+      if (record.projectCode !== undefined) {
+        try {
+          await this.tasks.rollbackEnrolledReader(record.projectCode, requester, {
+            restoreRevokedTombstone: record.hadPriorRevokedGrant,
+          })
+          grantCompensated = true
+        } catch (error) {
+          void error
+          grantCompensated = false
+        }
+      } else {
+        grantCompensated = false
+      }
+    }
+
+    // 2. Compensate any active group-to-DM binding owned by this enrollment (never deletes
+    //    revoked rows or bindings rotated to a different DM chat).
+    if (ownsGroupBinding) {
+      try {
+        await this.groupDm.rollbackSelfServiceBinding({
+          person: requester,
+          dmChatId: record.dmChatId,
+        })
+        groupCompensated = true
+      } catch (error) {
+        void error
+        groupCompensated = false
+      }
+    }
+
+    // 3. Compensate any active ingress operator binding owned by this enrollment (never deletes
+    //    revoked rows). If rollback is unavailable or throws while active, remain fenced!
+    if (ownsIngressBinding) {
+      if (deps.rollbackOperatorBinding !== undefined) {
+        try {
+          await deps.rollbackOperatorBinding({
+            provider: 'feishu',
+            appId: record.appId,
+            tenantId: record.tenantId,
+            chatId: record.dmChatId,
+            senderId: record.requesterSenderId,
+            senderFamily: record.requesterFamily,
+            operatorId: this.defaultOperatorId,
+            targetTenantId: this.targetTenantId,
+            verifiedChatType: 'p2p',
+          })
+          ingressCompensated = true
+        } catch (error) {
+          void error
+          ingressCompensated = false
+        }
+      } else {
+        const ingressStillActive = deps.hasActiveOperatorBinding?.([requester], record.dmChatId)
+          ?? record.ingressBindingApplied
+        ingressCompensated = !ingressStillActive
+      }
+    }
+
+    const allCompensated = grantCompensated && groupCompensated && ingressCompensated
+    const failedRecord: AccessRequestRecord = {
+      ...record,
+      status: 'expired',
+      decidedAt: this.now().toISOString(),
+      decisionNote: allCompensated ? note : `${note}_fenced`,
+      grantApplied: grantCompensated ? false : record.grantApplied,
+      groupBindingApplied: groupCompensated ? false : record.groupBindingApplied,
+      ingressBindingApplied: ingressCompensated ? false : record.ingressBindingApplied,
+      uncompensatedEffects: !allCompensated,
+    }
+    await this.requests.put(failedRecord.requestId, failedRecord)
+    return failedRecord
   }
 
   private async notifyAuthorizedOwners(

@@ -64,6 +64,8 @@ const EVE_ID = 'ou_eve_m4'
 const EVE_DM = 'oc_dm_eve_m4'
 const FRANK_ID = 'ou_frank_m4'
 const FRANK_DM = 'oc_dm_frank_m4'
+const GRACE_ID = 'ou_grace_m4'
+const GRACE_DM = 'oc_dm_grace_m4'
 const PROJECT_SECRET_CANARY = 'CANARY_LINUX_PROJECT_SECRET_77412'
 
 let container: string | undefined
@@ -768,8 +770,13 @@ systemctl daemon-reload
   assertOk(llmAfterEveGroup > llmAfterCharlieGroup, 'Eve reconciled group Flow should execute model')
   checks.push(`8. Genuine SIGKILL after approving+ingressBindingApplied (pid ${pidBeforeCrash} -> ${pidAfterCrash}) reconciled forward on systemd restart, rejected contradictory deny, and delivered Eve group @mention ONLY to Eve DM`)
 
-  // Check 9: Pending access request across reconfiguration (`projectCode` changed `project-a` -> `project-b`, same Feishu app/tenant)
-  // -> MUST fail closed (0 grants, 0 bindings, neither record nor card marked `approved`)!
+  // Check 9 & 10:
+  // - Frank has a pending request under `project-a`.
+  // - Grace triggers a genuine SIGKILL at `grant_written_unrecorded` (AFTER enrollReader wrote Grace's
+  //   reader grant to SQLite and BEFORE grantApplied=true was persisted), while `/etc/dsh-im/m4-active.patch.yml`
+  //   is staged to `project-b` so systemd restarts directly into the reconfigured scope!
+  // Both MUST fail closed: Frank rejected with scope_mismatch, AND Grace's unrecorded grant + stranded
+  // active bindings compensated cleanly with 0 LLM calls on actual DM and group @mention admission!
   await probe.deliver({
     chatType: 'p2p', chatId: FRANK_DM, senderOpenId: FRANK_ID,
     text: '申请访问', eventId: 'evt-pair-frank-request',
@@ -778,16 +785,59 @@ systemctl daemon-reload
     row => row.type === 'sent' && row.chatId === FRANK_DM && row.text?.includes('已提交访问申请') === true,
     20000, 'Frank request confirmation',
   )
-  const stateWithFrank = await probe.admin('admin_inspect')
-  const frankReq = stateWithFrank.requests?.find(r => r.requesterSenderId === FRANK_ID && r.status === 'pending')
+  await probe.deliver({
+    chatType: 'p2p', chatId: GRACE_DM, senderOpenId: GRACE_ID,
+    text: '申请访问', eventId: 'evt-pair-grace-request',
+  })
+  await probe.waitRow(
+    row => row.type === 'sent' && row.chatId === GRACE_DM && row.text?.includes('已提交访问申请') === true,
+    20000, 'Grace request confirmation',
+  )
+  const stateBeforeScopeCrash = await probe.admin('admin_inspect')
+  const frankReq = stateBeforeScopeCrash.requests?.find(r => r.requesterSenderId === FRANK_ID && r.status === 'pending')
+  const graceReq = stateBeforeScopeCrash.requests?.find(r => r.requesterSenderId === GRACE_ID && r.status === 'pending')
   assertOk(frankReq !== undefined && typeof frankReq.requestId === 'string', 'Pending Frank access request missing')
+  assertOk(graceReq !== undefined && typeof graceReq.requestId === 'string', 'Pending Grace access request missing')
   const frankRequestId = frankReq.requestId
+  const graceRequestId = graceReq.requestId
 
-  // Reconfigure active patch to project-b (same Feishu appId/tenantId) and restart systemd unit.
+  // Stage project-b config on disk BEFORE SIGKILL so systemd's automatic restart boots directly into project-b.
   await inside('install', '-m', '0644', '/opt/qualification/m4-pair-project-b.patch.yml', '/etc/dsh-im/m4-active.patch.yml')
-  await inside('systemctl', 'restart', singleUnit)
-  const pidProjectB = await waitNextReadyPid('project-b reconfigured daemon ready')
-  assertOk(pidProjectB !== pidAfterCrash, 'PID must change after reconfiguration restart')
+  await inside(
+    'bash',
+    '-c',
+    `rm -f ${crashEvidenceFile} && printf '%s' '${JSON.stringify({ step: 'grant_written_unrecorded', requestId: graceRequestId })}' > ${crashArmFile}`
+      + ` && chown dsh-im-single:dsh-im-single ${crashArmFile} && chmod 0600 ${crashArmFile}`,
+  )
+  probe.sendRaw({
+    type: 'card_action',
+    id: 'card-grace-crash-unrecorded-grant',
+    openId: ALICE_ID,
+    chatId: ALICE_DM,
+    requestId: graceRequestId,
+    decision: 'approve',
+  })
+
+  const pidProjectB = await waitNextReadyPid('project-b auto-restart after SIGKILL at grant_written_unrecorded')
+  assertOk(pidProjectB !== pidAfterCrash, 'PID must change after SIGKILL + scope reconfiguration restart')
+
+  const graceCrashEvidenceRaw = await inside('cat', crashEvidenceFile)
+  const graceCrashEvidence = JSON.parse(graceCrashEvidenceRaw) as {
+    pid: number
+    step: string
+    record: {
+      status: string
+      ingressBindingApplied: boolean
+      groupBindingApplied: boolean
+      grantApplied: boolean
+    }
+  }
+  assertOk(graceCrashEvidence.pid === pidAfterCrash, `Expected Grace crash PID ${pidAfterCrash}, got ${graceCrashEvidence.pid}`)
+  assertOk(graceCrashEvidence.step === 'grant_written_unrecorded', `Expected grant_written_unrecorded, got ${graceCrashEvidence.step}`)
+  assertOk(graceCrashEvidence.record.status === 'approving', 'Grace crash record must be approving')
+  assertOk(graceCrashEvidence.record.ingressBindingApplied, 'Grace crash record must show ingressBindingApplied=true')
+  assertOk(graceCrashEvidence.record.groupBindingApplied, 'Grace crash record must show groupBindingApplied=true')
+  assertOk(!graceCrashEvidence.record.grantApplied, 'Grace crash record must show grantApplied=false at unrecorded grant boundary')
 
   const frankApproveAttempt = await probe.cardAction({
     openId: ALICE_ID, chatId: ALICE_DM, requestId: frankRequestId, decision: 'approve',
@@ -803,11 +853,58 @@ systemctl daemon-reload
   )
   const postReconfigState = await probe.admin('admin_inspect')
   const frankRecord = postReconfigState.requests?.find(r => r.requestId === frankRequestId)
+  const graceRecord = postReconfigState.requests?.find(r => r.requestId === graceRequestId)
   assertOk(frankRecord?.status === 'expired', `Scope-mismatched record must be expired, got ${JSON.stringify(frankRecord)}`)
   assertOk(frankRecord?.decisionNote === 'scope_mismatch', `Expected decisionNote=scope_mismatch, got ${String(frankRecord?.decisionNote)}`)
-  assertOk(!postReconfigState.bindings?.some(b => b.dmChatId === FRANK_DM), 'Scope-mismatched approval must never create a group DM binding')
-  assertOk((await readJsonl(llmLog)).length === llmAfterEveGroup, 'Scope-mismatched approval must execute 0 model calls')
+  assertOk(graceRecord?.status === 'expired', `Compensated Grace record must be expired, got ${JSON.stringify(graceRecord)}`)
+  assertOk(graceRecord?.decisionNote === 'reconcile_scope_mismatch', `Expected reconcile_scope_mismatch, got ${String(graceRecord?.decisionNote)}`)
+  assertOk(graceRecord?.uncompensatedEffects === false, `Grace must have uncompensatedEffects=false, got ${JSON.stringify(graceRecord)}`)
+  assertOk(!postReconfigState.bindings?.some(b => b.dmChatId === FRANK_DM), 'Scope-mismatched approval must never create a group DM binding for Frank')
+  assertOk(!postReconfigState.bindings?.some(b => b.dmChatId === GRACE_DM), 'Compensated Grace approval must leave ZERO stranded group DM binding')
+
+  // Verify Grace's actual reader grant in `project-a` AND `project-b` AND ingress operator binding were compensated!
+  const graceDbAudit = await inside(
+    'node',
+    '-e',
+    `const { DatabaseSync } = require('node:sqlite');
+     const rdb = new DatabaseSync('/var/lib/dsh-im-single/state/tenant-runtime.sqlite', { readOnly: true });
+     const grants = rdb.prepare('SELECT key, value FROM "u_im_tenant_task_grants"').all().map(r => JSON.parse(r.value));
+     rdb.close();
+     const idb = new DatabaseSync('/var/lib/dsh-im-single/ingress/ingress.sqlite', { readOnly: true });
+     const ops = idb.prepare('SELECT value FROM "u_im_ingress_operators"').all().map(r => JSON.parse(r.value));
+     idb.close();
+     console.log(JSON.stringify({ grants, ops }));`,
+  )
+  const auditParsed = JSON.parse(graceDbAudit) as {
+    grants: Array<{ projectCode: string; readers: string[] }>
+    ops: Array<{ senderId: string; revokedAt: string | null }>
+  }
+  assertOk(
+    auditParsed.grants.every(g => !g.readers.some(key => key.includes(GRACE_ID))),
+    `Grace unrecorded grant leaked in SQLite: ${graceDbAudit}`,
+  )
+  assertOk(
+    !auditParsed.ops.some(op => op.senderId === GRACE_ID && op.revokedAt === null),
+    `Grace active ingress binding leaked in SQLite: ${graceDbAudit}`,
+  )
+
+  // Verify ACTUAL DM & group @mention admission for Grace fails closed (guidance only, 0 LLM calls)!
+  await probe.deliver({
+    chatType: 'p2p', chatId: GRACE_DM, senderOpenId: GRACE_ID,
+    text: '崩溃补偿后尝试私聊执行', eventId: 'evt-pair-grace-dm-after-comp',
+  })
+  await probe.waitRow(
+    row => row.type === 'sent' && row.chatId === GRACE_DM && row.text?.includes('申请访问') === true,
+    20000, 'Grace ungranted guidance after compensation',
+  )
+  await probe.deliver({
+    chatType: 'group', chatId: GROUP_CHAT, senderOpenId: GRACE_ID,
+    text: '@_user_1 崩溃补偿后尝试群聊执行', mentions: botMention, eventId: 'evt-pair-grace-grp-after-comp',
+  })
+  await delay(600)
+  assertOk((await readJsonl(llmLog)).length === llmAfterEveGroup, 'Scope-mismatched Frank and compensated Grace must execute 0 model calls')
   checks.push('9. Pending access request rejected after projectCode reconfiguration (project-a -> project-b, same Feishu namespace): 0 grants, 0 bindings, neither record nor card marked approved')
+  checks.push(`10. Genuine SIGKILL after enrollReader before grantApplied recorded (pid ${pidAfterCrash} -> ${pidProjectB}) with scope change compensated unrecorded grant + stranded group/ingress bindings and failed closed on actual DM & group admission (0 LLM calls)`)
 
   await probe.detach()
   console.log(JSON.stringify({

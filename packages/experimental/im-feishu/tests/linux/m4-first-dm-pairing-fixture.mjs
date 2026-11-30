@@ -40,6 +40,7 @@ const VERIFIED_P2P_CHATS = new Map([
   ['oc_dm_dave_m4', 'ou_dave_m4'],
   ['oc_dm_eve_m4', 'ou_eve_m4'],
   ['oc_dm_frank_m4', 'ou_frank_m4'],
+  ['oc_dm_grace_m4', 'ou_grace_m4'],
 ])
 
 export async function apply(ctx, config) {
@@ -152,6 +153,7 @@ export async function apply(ctx, config) {
           { member_id_type: 'open_id', member_id: 'ou_dave_m4', tenant_key: tenantId },
           { member_id_type: 'open_id', member_id: 'ou_eve_m4', tenant_key: tenantId },
           { member_id_type: 'open_id', member_id: 'ou_frank_m4', tenant_key: tenantId },
+          { member_id_type: 'open_id', member_id: 'ou_grace_m4', tenant_key: tenantId },
         ]
       return Response.json({
         code: 0,

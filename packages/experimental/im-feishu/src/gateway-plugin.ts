@@ -677,6 +677,18 @@ export async function apply(
             && (row.senderFamily === undefined || row.senderFamily === candidate.family)
           )))
         },
+        hasActiveOperatorBinding: (candidates, chatId) => {
+          const allBindings = boundStorage.listBindings()
+          return candidates.some(candidate => allBindings.some(row => (
+            row.revokedAt === null
+            && row.provider === candidate.provider
+            && row.appId === candidate.appId
+            && row.tenantId === candidate.tenantId
+            && row.chatId === chatId
+            && row.senderId === candidate.value
+            && (row.senderFamily === undefined || row.senderFamily === candidate.family)
+          )))
+        },
         persistOperatorBinding: async (binding) => {
           if (!ingress) throw new Error('Ingress service is not initialized')
           const bindingKey = encodeOperatorBindingKey(

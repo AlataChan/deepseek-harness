@@ -586,10 +586,105 @@ function makeCardCallbackRaw(params: {
   }
 }
 
-async function pumpUntilIdle(harness: PairingHarness, maxRounds = 12): Promise<void> {
-  for (let i = 0; i < maxRounds; i += 1) {
+function listNonTerminalDeliveries(ingressDir: string): Array<{
+  readonly deliveryKey: string
+  readonly status: string
+  readonly outboxStatus: string
+}> {
+  const db = new DatabaseSync(join(ingressDir, 'ingress.sqlite'), { readOnly: true })
+  try {
+    const rows = db.prepare('SELECT value FROM "u_im_ingress_deliveries"').all() as Array<{ value: string }>
+    return rows
+      .map(row => JSON.parse(row.value) as {
+        readonly deliveryKey: string
+        readonly status: string
+        readonly outboxStatus: string
+      })
+      .filter(record => (
+        record.status === 'received'
+        || record.status === 'in_flight'
+        || record.status === 'unknown'
+        || (record.status === 'completed' && (record.outboxStatus === 'pending' || record.outboxStatus === 'in_flight'))
+      ))
+  } finally {
+    db.close()
+  }
+}
+
+async function pumpUntilIdle(
+  harness: PairingHarness,
+  options: {
+    readonly until?: (() => boolean) | undefined
+    readonly label?: string | undefined
+    readonly timeoutMs?: number | undefined
+  } = {},
+): Promise<void> {
+  const deadline = Date.now() + (options.timeoutMs ?? 15_000)
+  for (;;) {
     await harness.ctx.imIngress.dispatchPending()
-    await new Promise(resolve => setTimeout(resolve, 25))
+    const active = listNonTerminalDeliveries(harness.ingressDir)
+    const predicateSatisfied = options.until === undefined || options.until()
+    if (active.length === 0 && predicateSatisfied) {
+      return
+    }
+    if (Date.now() >= deadline) {
+      throw new Error(
+        `Timed out waiting for ${options.label ?? 'ingress deliveries to settle'} `
+        + `(active=${JSON.stringify(active)}, predicateSatisfied=${String(predicateSatisfied)})`,
+      )
+    }
+    await new Promise(resolve => setTimeout(resolve, 20))
+  }
+}
+
+function readProjectGrantRow(runtimeDir: string, projectCode: string): {
+  readonly projectCode: string
+  readonly owners: readonly string[]
+  readonly readers: readonly string[]
+  readonly revokedReaders: readonly string[]
+} | undefined {
+  const db = new DatabaseSync(join(runtimeDir, 'tenant-runtime.sqlite'), { readOnly: true })
+  try {
+    const row = db.prepare('SELECT value FROM "u_im_tenant_task_grants" WHERE key = ?').get(projectCode) as
+      | { value: string }
+      | undefined
+    return row === undefined ? undefined : JSON.parse(row.value) as {
+      readonly projectCode: string
+      readonly owners: readonly string[]
+      readonly readers: readonly string[]
+      readonly revokedReaders: readonly string[]
+    }
+  } finally {
+    db.close()
+  }
+}
+
+function updateProjectGrantRow(
+  runtimeDir: string,
+  projectCode: string,
+  mutate: (current: {
+    projectCode: string
+    owners: string[]
+    readers: string[]
+    revokedReaders: string[]
+  }) => void,
+): void {
+  const db = new DatabaseSync(join(runtimeDir, 'tenant-runtime.sqlite'))
+  try {
+    const row = db.prepare('SELECT value FROM "u_im_tenant_task_grants" WHERE key = ?').get(projectCode) as
+      | { value: string }
+      | undefined
+    if (!row) throw new Error(`Missing grant row for ${projectCode}`)
+    const parsed = JSON.parse(row.value) as {
+      projectCode: string
+      owners: string[]
+      readers: string[]
+      revokedReaders: string[]
+    }
+    mutate(parsed)
+    db.prepare('UPDATE "u_im_tenant_task_grants" SET value = ? WHERE key = ?').run(JSON.stringify(parsed), projectCode)
+  } finally {
+    db.close()
   }
 }
 
@@ -1460,6 +1555,377 @@ describe('first-DM self-service pairing and owner access approval', () => {
       expect(settled?.decisionNote).toBe('owner_approved_reconciled')
       expect(hRecovered.pairingService().hasIncompleteEnrollment([DAVE])).toBe(false)
       expect(hRecovered.ctx.imRuntime.createScheduledTargetExecutor([GROUP_CHAT_ID]).checkPersonGrant(DAVE)).toBe(true)
+    } finally {
+      await hRecovered.dispose()
+    }
+  })
+
+  it('compensates owned grant and bindings on owner loss after crash BOTH before and after grantApplied is recorded, blocking DM/group/schedule admission while preserving independent grants and revocations', async () => {
+    const dirs = await prepareFixtureWorkspace()
+    let preRecordReqId = ''
+    let postRecordReqId = ''
+
+    // Seed Eve with an independent prior revocation tombstone in `revokedReaders` so we verify
+    // compensation restores prior revocations instead of erasing them, while Bob stays an independent reader.
+    const hSetup = await bootSingleDaemon(dirs)
+    await hSetup.dispose()
+    updateProjectGrantRow(dirs.runtimeDir, 'qinghe', (row) => {
+      row.revokedReaders.push(personKey(EVE))
+    })
+
+    // In one daemon session before restart:
+    // - Bob pairs independently as static reader.
+    // - Charlie crashes AFTER enrollReader wrote to SQLite and BEFORE grantApplied=true was persisted.
+    // - Eve crashes AFTER grantApplied=true WAS persisted and BEFORE status='approved'.
+    const hCrash = await bootSingleDaemon(dirs, {
+      publishInitialSnapshot: false,
+      onPairingApprovalStep: (step, record) => {
+        if (step === 'grant_written_unrecorded' && record.requesterSenderId === CHARLIE.value) {
+          throw new Error('SIMULATED_CRASH_BEFORE_GRANT_APPLIED_RECORDED')
+        }
+        if (step === 'grant_applied' && record.requesterSenderId === EVE.value) {
+          throw new Error('SIMULATED_CRASH_AFTER_GRANT_APPLIED_RECORDED')
+        }
+      },
+    })
+    try {
+      await hCrash.ctx.imIngress.handleIncomingMessage(makeDmEvent({
+        senderId: BOB.value,
+        chatId: BOB_DM_CHAT_ID,
+        text: '独立配对',
+      }))
+
+      const r1 = await hCrash.ctx.imIngress.handleIncomingMessage(makeDmEvent({
+        senderId: CHARLIE.value,
+        chatId: CHARLIE_DM_CHAT_ID,
+        text: '申请访问',
+      }))
+      preRecordReqId = r1.requestId
+      await expect(hCrash.injectCardAction(makeCardCallbackRaw({
+        openId: ALICE.value,
+        chatId: ALICE_DM_CHAT_ID,
+        requestId: preRecordReqId,
+        decision: 'approve',
+      }))).rejects.toThrow('SIMULATED_CRASH_BEFORE_GRANT_APPLIED_RECORDED')
+
+      const r2 = await hCrash.ctx.imIngress.handleIncomingMessage(makeDmEvent({
+        senderId: EVE.value,
+        chatId: EVE_DM_CHAT_ID,
+        text: '申请访问',
+      }))
+      postRecordReqId = r2.requestId
+      await expect(hCrash.injectCardAction(makeCardCallbackRaw({
+        openId: ALICE.value,
+        chatId: ALICE_DM_CHAT_ID,
+        requestId: postRecordReqId,
+        decision: 'approve',
+      }))).rejects.toThrow('SIMULATED_CRASH_AFTER_GRANT_APPLIED_RECORDED')
+
+      // Confirm BOTH Charlie (grantApplied=false!) and Eve (grantApplied=true!) actually have reader grants
+      // and active bindings in SQLite at the crash boundary!
+      expect(hCrash.pairingService().getRequest(preRecordReqId)?.status).toBe('approving')
+      expect(hCrash.pairingService().getRequest(preRecordReqId)?.grantApplied).toBe(false)
+      expect(hCrash.pairingService().getRequest(postRecordReqId)?.status).toBe('approving')
+      expect(hCrash.pairingService().getRequest(postRecordReqId)?.grantApplied).toBe(true)
+      const grantBeforeRestart = readProjectGrantRow(dirs.runtimeDir, 'qinghe')
+      expect(grantBeforeRestart?.readers).toContain(personKey(CHARLIE))
+      expect(grantBeforeRestart?.readers).toContain(personKey(EVE))
+      expect(grantBeforeRestart?.revokedReaders).not.toContain(personKey(EVE))
+    } finally {
+      await hCrash.dispose()
+    }
+
+    // Before restart, Alice loses ownership (replaced by an independent owner)!
+    updateProjectGrantRow(dirs.runtimeDir, 'qinghe', (row) => {
+      row.owners = [personKey({
+        provider: 'feishu', appId: APP_ID, tenantId: TENANT_ID, family: 'open_id', value: 'ou_new_owner_replacement',
+      })]
+    })
+
+    // Restart daemon: startup reconciliation MUST compensate BOTH Charlie's unrecorded grant and Eve's recorded grant,
+    // delete both unconfirmed bindings, preserve Bob's independent grant/binding, and restore Eve's revokedReaders tombstone!
+    const hAfterOwnerLoss = await bootSingleDaemon(dirs, { publishInitialSnapshot: false })
+    try {
+      const charlieRec = hAfterOwnerLoss.pairingService().getRequest(preRecordReqId)
+      const eveRec = hAfterOwnerLoss.pairingService().getRequest(postRecordReqId)
+      expect(charlieRec?.status).toBe('expired')
+      expect(charlieRec?.decisionNote).toBe('reconcile_owner_revoked')
+      expect(charlieRec?.uncompensatedEffects).toBe(false)
+      expect(eveRec?.status).toBe('expired')
+      expect(eveRec?.decisionNote).toBe('reconcile_owner_revoked')
+      expect(eveRec?.uncompensatedEffects).toBe(false)
+
+      // Durable grants: Charlie & Eve removed from readers, Eve restored to revokedReaders, Bob preserved!
+      const grantAfter = readProjectGrantRow(dirs.runtimeDir, 'qinghe')
+      expect(grantAfter?.readers).not.toContain(personKey(CHARLIE))
+      expect(grantAfter?.readers).not.toContain(personKey(EVE))
+      expect(grantAfter?.readers).toContain(personKey(BOB))
+      expect(grantAfter?.revokedReaders).toContain(personKey(EVE))
+
+      // Durable bindings: Charlie & Eve deleted from both GroupDmRouter and ingress; Bob preserved!
+      const router = hAfterOwnerLoss.ctx.imRuntime.getGroupDmRouter()
+      expect(router?.getBinding(CHARLIE)).toBeUndefined()
+      expect(router?.getBinding(EVE)).toBeUndefined()
+      expect(router?.getBinding(BOB)?.status).toBe('active')
+      const ingressRows = readIngressBindings(dirs.ingressDir)
+      expect(ingressRows.some(row => row.senderId === CHARLIE.value && row.revokedAt === null)).toBe(false)
+      expect(ingressRows.some(row => row.senderId === EVE.value && row.revokedAt === null)).toBe(false)
+      expect(ingressRows.some(row => row.senderId === BOB.value && row.revokedAt === null)).toBe(true)
+
+      // Actual schedule admission MUST fail closed for BOTH Charlie and Eve, while Bob still passes!
+      const schedExec = hAfterOwnerLoss.ctx.imRuntime.createScheduledTargetExecutor([GROUP_CHAT_ID])
+      expect(schedExec.checkPersonGrant(CHARLIE)).toBe(false)
+      expect(schedExec.checkPersonGrant(EVE)).toBe(false)
+      expect(schedExec.checkPersonGrant(BOB)).toBe(true)
+
+      // Actual DM admission MUST fail closed (guidance only, 0 LLM calls) for BOTH Charlie and Eve!
+      await hAfterOwnerLoss.ctx.imIngress.handleIncomingMessage(makeDmEvent({
+        senderId: CHARLIE.value,
+        chatId: CHARLIE_DM_CHAT_ID,
+        text: '测试绕过私聊执行',
+      }))
+      await hAfterOwnerLoss.ctx.imIngress.handleIncomingMessage(makeDmEvent({
+        senderId: EVE.value,
+        chatId: EVE_DM_CHAT_ID,
+        text: '测试绕过私聊执行',
+      }))
+      await pumpUntilIdle(hAfterOwnerLoss)
+      expect(hAfterOwnerLoss.sentTexts.some(m => m.chatId === CHARLIE_DM_CHAT_ID && m.text.includes('申请访问'))).toBe(true)
+      expect(hAfterOwnerLoss.sentTexts.some(m => m.chatId === EVE_DM_CHAT_ID && m.text.includes('申请访问'))).toBe(true)
+
+      // Actual Group @mention admission MUST fail closed (0 LLM calls) for BOTH Charlie and Eve!
+      await hAfterOwnerLoss.ctx.imIngress.handleIncomingMessage(makeGroupMentionEvent({
+        senderId: CHARLIE.value,
+        text: '测试绕过群聊执行',
+      }))
+      await hAfterOwnerLoss.ctx.imIngress.handleIncomingMessage(makeGroupMentionEvent({
+        senderId: EVE.value,
+        text: '测试绕过群聊执行',
+      }))
+      await pumpUntilIdle(hAfterOwnerLoss)
+      expect(hAfterOwnerLoss.llmCalls).toHaveLength(0)
+
+      // Independent reader Bob STILL works cleanly on group @mention!
+      await hAfterOwnerLoss.ctx.imIngress.handleIncomingMessage(makeGroupMentionEvent({
+        senderId: BOB.value,
+        text: '独立读者正常工作',
+      }))
+      await pumpUntilIdle(hAfterOwnerLoss)
+      expect(hAfterOwnerLoss.llmCalls.length).toBeGreaterThan(0)
+      expect(hAfterOwnerLoss.sentTexts.some(m => m.chatId === BOB_DM_CHAT_ID)).toBe(true)
+      expect(hAfterOwnerLoss.sentTexts.some(m => m.chatId === CHARLIE_DM_CHAT_ID && m.text.includes('申报材料核对完成'))).toBe(false)
+      expect(hAfterOwnerLoss.sentTexts.some(m => m.chatId === EVE_DM_CHAT_ID && m.text.includes('申报材料核对完成'))).toBe(false)
+    } finally {
+      await hAfterOwnerLoss.dispose()
+    }
+  })
+
+  it('compensates stranded bindings and grants when scope changes after groupBindingApplied or grant write, and fences uncompensated legacy failures across DM/group/schedule admission', async () => {
+    const dirs = await prepareFixtureWorkspace()
+    let groupStepReqId = ''
+    let grantStepReqId = ''
+
+    const hCrash = await bootSingleDaemon(dirs, {
+      projectCode: 'qinghe',
+      onPairingApprovalStep: (step, record) => {
+        if (step === 'group_binding_applied' && record.requesterSenderId === CHARLIE.value) {
+          throw new Error('SIMULATED_CRASH_AFTER_GROUP_BINDING_APPLIED')
+        }
+        if (step === 'grant_written_unrecorded' && record.requesterSenderId === DAVE.value) {
+          throw new Error('SIMULATED_CRASH_AFTER_GRANT_BEFORE_RECORD')
+        }
+      },
+    })
+    try {
+      const r1 = await hCrash.ctx.imIngress.handleIncomingMessage(makeDmEvent({
+        senderId: CHARLIE.value,
+        chatId: CHARLIE_DM_CHAT_ID,
+        text: '申请访问',
+      }))
+      groupStepReqId = r1.requestId
+      await expect(hCrash.injectCardAction(makeCardCallbackRaw({
+        openId: ALICE.value,
+        chatId: ALICE_DM_CHAT_ID,
+        requestId: groupStepReqId,
+        decision: 'approve',
+      }))).rejects.toThrow('SIMULATED_CRASH_AFTER_GROUP_BINDING_APPLIED')
+
+      const r2 = await hCrash.ctx.imIngress.handleIncomingMessage(makeDmEvent({
+        senderId: DAVE.value,
+        chatId: DAVE_DM_CHAT_ID,
+        text: '申请访问',
+      }))
+      grantStepReqId = r2.requestId
+      await expect(hCrash.injectCardAction(makeCardCallbackRaw({
+        openId: ALICE.value,
+        chatId: ALICE_DM_CHAT_ID,
+        requestId: grantStepReqId,
+        decision: 'approve',
+      }))).rejects.toThrow('SIMULATED_CRASH_AFTER_GRANT_BEFORE_RECORD')
+
+      expect(hCrash.ctx.imRuntime.getGroupDmRouter()?.getBinding(CHARLIE)?.status).toBe('active')
+      expect(hCrash.ctx.imRuntime.getGroupDmRouter()?.getBinding(DAVE)?.status).toBe('active')
+      expect(readProjectGrantRow(dirs.runtimeDir, 'qinghe')?.readers).toContain(personKey(DAVE))
+    } finally {
+      await hCrash.dispose()
+    }
+
+    // Also seed a legacy unscoped `approving` row for Eve (no projectCode, grantApplied=true) PLUS a grant row
+    // so we prove uncompensated failure keeps `uncompensatedEffects=true` and fences ALL admission!
+    const legacyUncompReqId = 'ar_legacy_uncomp_approving'
+    updateProjectGrantRow(dirs.runtimeDir, 'qinghe', (row) => {
+      row.readers.push(personKey(EVE))
+    })
+    const db = new DatabaseSync(join(dirs.runtimeDir, 'tenant-runtime.sqlite'))
+    try {
+      db.prepare('INSERT INTO "u_im_first_dm_pairing_access_requests" (key, value) VALUES (?, ?)')
+        .run(legacyUncompReqId, JSON.stringify({
+          requestId: legacyUncompReqId,
+          provider: 'feishu',
+          appId: APP_ID,
+          tenantId: TENANT_ID,
+          requesterPersonKey: personKey(EVE),
+          requesterFamily: 'open_id',
+          requesterSenderId: EVE.value,
+          dmChatId: EVE_DM_CHAT_ID,
+          targetKey: `flow:${QINGHE_CHECKLIST_WORKFLOW_ID}@${QINGHE_CHECKLIST_WORKFLOW_VERSION}`,
+          status: 'approving',
+          requestedAt: new Date().toISOString(),
+          expiresAt: new Date(Date.now() + 86_400_000).toISOString(),
+          decidedAt: new Date().toISOString(),
+          decidedByPersonKey: personKey(ALICE),
+          decisionChannel: 'card',
+          decisionNote: 'owner_approving',
+          ingressBindingApplied: true,
+          groupBindingApplied: true,
+          grantApplied: true,
+          notifiedOwnerChats: [ALICE_DM_CHAT_ID],
+        }))
+    } finally {
+      db.close()
+    }
+
+    // Restart with changed projectCode (`qinghe-v2`): startup reconciliation compensates Charlie & Dave,
+    // and keeps legacy unscoped Eve fenced (`uncompensatedEffects=true`)!
+    const hReconfig = await bootSingleDaemon(dirs, { projectCode: 'qinghe-v2', publishInitialSnapshot: false })
+    try {
+      expect(hReconfig.pairingService().getRequest(groupStepReqId)?.status).toBe('expired')
+      expect(hReconfig.pairingService().getRequest(groupStepReqId)?.decisionNote).toBe('reconcile_scope_mismatch')
+      expect(hReconfig.pairingService().getRequest(grantStepReqId)?.status).toBe('expired')
+      expect(hReconfig.pairingService().getRequest(grantStepReqId)?.decisionNote).toBe('reconcile_scope_mismatch')
+
+      const legacyEveRec = hReconfig.pairingService().getRequest(legacyUncompReqId)
+      expect(legacyEveRec?.status).toBe('expired')
+      expect(legacyEveRec?.uncompensatedEffects).toBe(true)
+      expect(hReconfig.pairingService().hasIncompleteEnrollment([EVE])).toBe(true)
+
+      // Zero stranded active group/ingress bindings for Charlie or Dave!
+      const router = hReconfig.ctx.imRuntime.getGroupDmRouter()
+      expect(router?.getBinding(CHARLIE)).toBeUndefined()
+      expect(router?.getBinding(DAVE)).toBeUndefined()
+      const ingressRows = readIngressBindings(dirs.ingressDir)
+      expect(ingressRows.some(row => row.senderId === CHARLIE.value && row.revokedAt === null)).toBe(false)
+      expect(ingressRows.some(row => row.senderId === DAVE.value && row.revokedAt === null)).toBe(false)
+
+      // Dave's unrecorded grant in original `qinghe` was ALSO rolled back cleanly!
+      expect(readProjectGrantRow(dirs.runtimeDir, 'qinghe')?.readers).not.toContain(personKey(DAVE))
+      expect(readProjectGrantRow(dirs.runtimeDir, 'qinghe-v2')?.readers).not.toContain(personKey(DAVE))
+
+      // Actual DM, group @mention, and schedule admission fail closed for Charlie, Dave, AND fenced legacy Eve!
+      const schedExec = hReconfig.ctx.imRuntime.createScheduledTargetExecutor([GROUP_CHAT_ID])
+      expect(schedExec.checkPersonGrant(CHARLIE)).toBe(false)
+      expect(schedExec.checkPersonGrant(DAVE)).toBe(false)
+      expect(schedExec.checkPersonGrant(EVE)).toBe(false)
+
+      for (const [person, dmChatId] of [
+        [CHARLIE, CHARLIE_DM_CHAT_ID],
+        [DAVE, DAVE_DM_CHAT_ID],
+        [EVE, EVE_DM_CHAT_ID],
+      ] as const) {
+        await hReconfig.ctx.imIngress.handleIncomingMessage(makeDmEvent({
+          senderId: person.value,
+          chatId: dmChatId,
+          text: '变更作用域后尝试私聊执行',
+        }))
+        await hReconfig.ctx.imIngress.handleIncomingMessage(makeGroupMentionEvent({
+          senderId: person.value,
+          text: '变更作用域后尝试群聊执行',
+        }))
+      }
+      await pumpUntilIdle(hReconfig)
+      expect(hReconfig.llmCalls).toHaveLength(0)
+    } finally {
+      await hReconfig.dispose()
+    }
+
+    // Even if switched BACK to original `qinghe`, Dave has NO stranded grant and fenced Eve is STILL blocked across DM/group/schedule!
+    const hBack = await bootSingleDaemon(dirs, { projectCode: 'qinghe', publishInitialSnapshot: false })
+    try {
+      const schedExec = hBack.ctx.imRuntime.createScheduledTargetExecutor([GROUP_CHAT_ID])
+      expect(schedExec.checkPersonGrant(CHARLIE)).toBe(false)
+      expect(schedExec.checkPersonGrant(DAVE)).toBe(false)
+      expect(schedExec.checkPersonGrant(EVE)).toBe(false)
+      await hBack.ctx.imIngress.handleIncomingMessage(makeGroupMentionEvent({
+        senderId: EVE.value,
+        text: '切回原项目尝试绕过围栏',
+      }))
+      await pumpUntilIdle(hBack)
+      expect(hBack.llmCalls).toHaveLength(0)
+    } finally {
+      await hBack.dispose()
+    }
+  })
+
+  it('still completes safe forward recovery idempotently when crash occurs after enrollReader before grantApplied is recorded and approving owner remains current', async () => {
+    const dirs = await prepareFixtureWorkspace()
+    let requestId = ''
+
+    const hCrash = await bootSingleDaemon(dirs, {
+      onPairingApprovalStep: (step) => {
+        if (step === 'grant_written_unrecorded') {
+          throw new Error('SIMULATED_CRASH_AFTER_ENROLL_WITH_CURRENT_OWNER')
+        }
+      },
+    })
+    try {
+      const req = await hCrash.ctx.imIngress.handleIncomingMessage(makeDmEvent({
+        senderId: CHARLIE.value,
+        chatId: CHARLIE_DM_CHAT_ID,
+        text: '申请访问',
+      }))
+      requestId = req.requestId
+      await expect(hCrash.injectCardAction(makeCardCallbackRaw({
+        openId: ALICE.value,
+        chatId: ALICE_DM_CHAT_ID,
+        requestId,
+        decision: 'approve',
+      }))).rejects.toThrow('SIMULATED_CRASH_AFTER_ENROLL_WITH_CURRENT_OWNER')
+
+      expect(hCrash.pairingService().getRequest(requestId)?.status).toBe('approving')
+      expect(hCrash.pairingService().getRequest(requestId)?.grantApplied).toBe(false)
+      expect(readProjectGrantRow(dirs.runtimeDir, 'qinghe')?.readers).toContain(personKey(CHARLIE))
+    } finally {
+      await hCrash.dispose()
+    }
+
+    // Restart with Alice STILL current owner and unchanged scope -> forward recovery succeeds!
+    const hRecovered = await bootSingleDaemon(dirs, { publishInitialSnapshot: false })
+    try {
+      const settled = hRecovered.pairingService().getRequest(requestId)
+      expect(settled?.status).toBe('approved')
+      expect(settled?.decisionNote).toBe('owner_approved_reconciled')
+      expect(settled?.grantApplied).toBe(true)
+      expect(settled?.uncompensatedEffects).toBe(false)
+      expect(hRecovered.pairingService().hasIncompleteEnrollment([CHARLIE])).toBe(false)
+      expect(hRecovered.ctx.imRuntime.createScheduledTargetExecutor([GROUP_CHAT_ID]).checkPersonGrant(CHARLIE)).toBe(true)
+
+      await hRecovered.ctx.imIngress.handleIncomingMessage(makeGroupMentionEvent({
+        senderId: CHARLIE.value,
+        text: '当前管理员安全前向恢复后执行',
+      }))
+      await pumpUntilIdle(hRecovered)
+      expect(hRecovered.llmCalls.length).toBeGreaterThan(0)
+      expect(hRecovered.sentTexts.some(m => m.chatId === CHARLIE_DM_CHAT_ID && m.text.includes('申报材料核对完成'))).toBe(true)
     } finally {
       await hRecovered.dispose()
     }

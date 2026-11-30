@@ -425,6 +425,73 @@ export class TaskAuthority {
   }
 
   /**
+   * Whether `target` currently has an owner-revoked reader tombstone in `projectCode`.
+   * Used by two-phase approval snapshot/compensation so rolling back an interrupted enrollment
+   * restores any pre-existing revocation tombstone instead of erasing it.
+   *
+   * @param projectCode - Project code whose durable grant row is inspected.
+   * @param target - Verified person identity.
+   * @returns True when `target` is listed in `revokedReaders` for `projectCode`.
+   */
+  hasRevokedReader(projectCode: string, target: VerifiedPerson): boolean {
+    let parsed: VerifiedPerson
+    try {
+      parsed = parseVerifiedPerson(target)
+    } catch (error) {
+      if (error instanceof TaskAdmissionError) return false
+      throw error
+    }
+    if (parsed.appId !== this.route.person.appId || parsed.tenantId !== this.route.person.tenantId) {
+      return false
+    }
+    const existing = this.grants.get(projectCode)
+    return existing !== undefined && existing.revokedReaders.includes(personKey(parsed))
+  }
+
+  /**
+   * Compensate an unconfirmed reader enrollment owned by an interrupted two-phase access approval
+   * that failed closed before reaching `approved`. Operates strictly on `projectCode`, never
+   * removes an owner, never strips an independent statically configured reader (unless restoring
+   * a prior revocation tombstone cleared by this enrollment), and preserves independent revocations.
+   *
+   * @param projectCode - Exact project code captured on the access request when approval started.
+   * @param target - Verified requester identity whose unconfirmed grant should be rolled back.
+   * @param options - Optional flag to restore a pre-existing `revokedReaders` tombstone.
+   * @returns True when the grant row was modified; false when already compensated or protected.
+   */
+  rollbackEnrolledReader(
+    projectCode: string,
+    target: VerifiedPerson,
+    options?: { readonly restoreRevokedTombstone?: boolean | undefined },
+  ): Promise<boolean> {
+    return this.enqueue(async () => {
+      const parsed = parseVerifiedPerson(target)
+      if (parsed.appId !== this.route.person.appId || parsed.tenantId !== this.route.person.tenantId) {
+        return false
+      }
+      const existing = this.grants.get(projectCode)
+      if (!existing) return false
+      const key = personKey(parsed)
+      if (existing.owners.includes(key)) return false
+      const restoreTombstone = options?.restoreRevokedTombstone === true
+      const isStaticConfiguredReader = projectCode === this.share.projectCode
+        && this.share.readers.some(reader => personKey(reader) === key)
+      if (isStaticConfiguredReader && !restoreTombstone) return false
+      const inReaders = existing.readers.includes(key)
+      const needsTombstone = restoreTombstone && !existing.revokedReaders.includes(key)
+      if (!inReaders && !needsTombstone) return false
+      await this.grants.update(projectCode, current => ({
+        ...current,
+        readers: current.readers.filter(item => item !== key),
+        revokedReaders: restoreTombstone && !current.revokedReaders.includes(key)
+          ? [...current.revokedReaders, key]
+          : current.revokedReaders,
+      }))
+      return true
+    })
+  }
+
+  /**
    * Read the immutable bound assistant route owned by this authority.
    * @returns Configured private assistant route.
    */

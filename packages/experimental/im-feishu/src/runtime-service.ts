@@ -1022,6 +1022,9 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
     if (!this.teams || !this.tasks || !this.routes) throw new TaskAdmissionError('insufficient-identity', 'Team route is not configured')
     if (!this.teams.isGroupChat(identity.chatId)) throw new TaskAdmissionError('grant-mismatch', 'Group is not the registered project')
     const person = this.personFrom(identity)
+    if (this.selfServicePairingService?.hasIncompleteEnrollment([person])) {
+      throw new TaskAdmissionError('revoked', 'Private DM enrollment is incomplete; awaiting approval reconciliation')
+    }
     const existingTeam = this.teams.byDelivery(request.deliveryKey)
     if (existingTeam && existingTeam.audience === 'group' && existingTeam.audienceChatId === identity.chatId
       && existingTeam.personKey === personKey(person)
