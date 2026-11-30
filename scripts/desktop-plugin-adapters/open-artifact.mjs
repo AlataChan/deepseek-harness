@@ -6,7 +6,8 @@
  */
 import { createHash } from 'node:crypto'
 import { readFileSync, writeFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
 
 /** Exact SHA-256 of the unmodified `dsh-open-artifact@0.17.0` `lib/client.js`. */
 export const OPEN_ARTIFACT_CLIENT_SHA256 =
@@ -38,6 +39,12 @@ const EN_HEADER_EXPECTED = [
 ].join('\n')
 
 const PANEL_ID_EXPECTED = '\t\tvar PANEL_ID = "open-artifact";'
+
+const FORBIDDEN_ARCHIVED_MARKERS = [
+  'artifactDesktopTransport',
+  'openArtifactInSystemBrowser',
+  'desktop/openArtifactRoute',
+]
 
 /**
  * Count exact non-overlapping occurrences of `needle` in `haystack`.
@@ -118,4 +125,43 @@ export function adaptOpenArtifact(directory) {
     sourceSha256: OPEN_ARTIFACT_CLIENT_SHA256,
     patchedSha256,
   }
+}
+
+/**
+ * Verify an adapted `dsh-open-artifact@0.17.0` package directory carries the exact
+ * patched `lib/client.js` digest, scoped `产品库` Chinese header, preserved English
+ * and panel identity markers, and no archived transport/carrier markers.
+ * @param {string} directory - staged or packaged Open Artifact package directory.
+ * @returns {{ clientPath: string, patchedSha256: string }}
+ */
+export function verifyAdaptedOpenArtifact(directory) {
+  const clientPath = join(directory, 'lib', 'client.js')
+  const source = readFileSync(clientPath, 'utf8')
+  const actualSha256 = createHash('sha256').update(source).digest('hex')
+  if (actualSha256 !== OPEN_ARTIFACT_PATCHED_CLIENT_SHA256) {
+    throw new Error(
+      `Open Artifact adapted client digest mismatch (expected ${OPEN_ARTIFACT_PATCHED_CLIENT_SHA256}, got ${actualSha256})`,
+    )
+  }
+  assertSingleOccurrence(source, ZH_HEADER_REPLACEMENT, 'patched zh panel/title target')
+  assertSingleOccurrence(source, EN_HEADER_EXPECTED, 'preserved en panel/title block')
+  assertSingleOccurrence(source, PANEL_ID_EXPECTED, 'preserved PANEL_ID declaration')
+  for (const marker of FORBIDDEN_ARCHIVED_MARKERS) {
+    if (source.includes(marker)) {
+      throw new Error(`Open Artifact adapted client contains forbidden marker ${marker}`)
+    }
+  }
+  return {
+    clientPath,
+    patchedSha256: actualSha256,
+  }
+}
+
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  const [command, directory] = process.argv.slice(2)
+  if (command !== 'verify' || !directory) {
+    console.error('usage: open-artifact.mjs verify <plugin-dir>')
+    process.exit(1)
+  }
+  console.log(JSON.stringify(verifyAdaptedOpenArtifact(directory)))
 }

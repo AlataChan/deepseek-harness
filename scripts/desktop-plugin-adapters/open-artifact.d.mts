@@ -14,3 +14,8 @@ export function adaptOpenArtifact(directory: string): {
   sourceSha256: string
   patchedSha256: string
 }
+
+export function verifyAdaptedOpenArtifact(directory: string): {
+  clientPath: string
+  patchedSha256: string
+}

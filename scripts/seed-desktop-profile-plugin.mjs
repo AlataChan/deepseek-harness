@@ -339,16 +339,20 @@ export function fetchPlugin(plugin, outDir, options = {}) {
     execFileSync('tar', ['-xzf', tarball, '-C', extract], { stdio: 'pipe' })
     const unpacked = join(extract, 'package')
     validatePluginDir(unpacked, plugin)
+    const staged = join(extract, 'staged')
+    copyPackageTree(unpacked, staged, { preserveNestedRuntime: true })
+    applyDesktopPluginAdapter(plugin, staged)
+    installProductionDependencies(staged)
+    pruneSeedModuleBins(staged)
+    validatePluginDir(staged, plugin)
+
     const dest = join(outDir, ...plugin.name.split('/'))
-    mkdirSync(outDir, { recursive: true })
+    mkdirSync(dirname(dest), { recursive: true })
     if (existsSync(dest) && lstatSync(dest).isSymbolicLink()) {
       throw new Error(`seed: dest ${dest} is a symlink`)
     }
     rmSync(dest, { recursive: true, force: true })
-    copyPackageTree(unpacked, dest, { preserveNestedRuntime: true })
-    applyDesktopPluginAdapter(plugin, dest)
-    installProductionDependencies(dest)
-    pruneSeedModuleBins(dest)
+    cpSync(staged, dest, { recursive: true })
     validatePluginDir(dest, plugin)
     return dest
   } finally {

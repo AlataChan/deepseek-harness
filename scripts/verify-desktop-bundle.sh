@@ -390,21 +390,7 @@ while IFS= read -r dest; do
       else
         bad "$dest is missing its packaged Motion runtime"
       fi
-      if "$RES/node" -e '
-        const { createHash } = require("node:crypto");
-        const { readFileSync } = require("node:fs");
-        const src = readFileSync(process.argv[1], "utf8");
-        const sha = createHash("sha256").update(src).digest("hex");
-        const expected = "d2549305692817014d5965d78775e5e86151563e9cc30f8aeeb94e6af6454f2c";
-        if (sha !== expected) {
-          console.error(`unexpected open-artifact client sha256: ${sha}`);
-          process.exit(1);
-        }
-        if (!src.includes("panel: \"产品库\"") || !src.includes("title: \"产品库\"") || !src.includes("var PANEL_ID = \"open-artifact\";")) {
-          console.error("open-artifact client missing expected localized markers");
-          process.exit(1);
-        }
-      ' "$plugin_dir/lib/client.js"; then
+      if "$RES/node" "$REPO_ROOT/scripts/desktop-plugin-adapters/open-artifact.mjs" verify "$plugin_dir" >/dev/null; then
         ok "$dest carries the verified 产品库 zh localization (en and PANEL_ID preserved)"
       else
         bad "$dest lib/client.js missing verified 产品库 localization patch"

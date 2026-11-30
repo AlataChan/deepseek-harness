@@ -1,9 +1,8 @@
 import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { runInNewContext } from 'node:vm'
 import { afterEach, describe, expect, it } from 'vitest'
 import { removeFixtureSafely } from '../test-fixture-cleanup.ts'
 import {
@@ -15,9 +14,13 @@ import {
 import {
   OPEN_ARTIFACT_CLIENT_SHA256,
   OPEN_ARTIFACT_PATCHED_CLIENT_SHA256,
-  adaptOpenArtifact,
   patchOpenArtifactClientSource,
+  verifyAdaptedOpenArtifact,
 } from './open-artifact.mjs'
+import {
+  qualifyOpenArtifactTarball,
+  resolveExplicitTarballPath,
+} from './qualify-open-artifact.mjs'
 
 const fixtures: string[] = []
 
@@ -35,13 +38,23 @@ function sha256(text: string): string {
   return createHash('sha256').update(text).digest('hex')
 }
 
-function resolveRealOpenArtifactTarball(): string | undefined {
-  const candidates = [
-    process.env['DSH_OPEN_ARTIFACT_TARBALL'],
-    join(process.cwd(), 'dist', '.cache', 'profile-plugins', 'dsh-open-artifact-0.17.0.tgz'),
-    '/Users/apple/.local/share/dsh-worktree-archives/2026-11-30T081818Z/detached-artifact-release/artifacts/dist/.cache/profile-plugins/dsh-open-artifact-0.17.0.tgz',
-  ].filter((candidate): candidate is string => typeof candidate === 'string' && candidate.length > 0)
-  return candidates.find(candidate => existsSync(candidate))
+function makeSyntheticOpenArtifactTree(dir: string, clientSource: string): void {
+  mkdirSync(join(dir, 'lib'), { recursive: true })
+  writeFileSync(join(dir, 'package.json'), `${JSON.stringify({
+    name: 'dsh-open-artifact',
+    version: '0.17.0',
+    exports: {
+      '.': './lib/index.js',
+      './client': './lib/client.js',
+    },
+    dsh: {
+      bundle: { patch: './cordis.patch.yml' },
+      client: { platform: 'web', entry: './lib/client.js' },
+    },
+  }, undefined, 2)}\n`)
+  writeFileSync(join(dir, 'cordis.patch.yml'), '[]\n')
+  writeFileSync(join(dir, 'lib', 'index.js'), 'export function apply() {}\n')
+  writeFileSync(join(dir, 'lib', 'client.js'), clientSource)
 }
 
 const SYNTHETIC_CLIENT = [
@@ -65,7 +78,7 @@ const SYNTHETIC_CLIENT = [
   '',
 ].join('\n')
 
-describe('open-artifact scoped desktop adapter', () => {
+describe('open-artifact scoped desktop adapter (source-plane deterministic)', () => {
   it('patches only zh.panel and zh.title to 产品库 while preserving en, PANEL_ID, transport, and other strings', () => {
     const patched = patchOpenArtifactClientSource(SYNTHETIC_CLIENT, {
       expectedSha256: sha256(SYNTHETIC_CLIENT),
@@ -82,6 +95,7 @@ describe('open-artifact scoped desktop adapter', () => {
   })
 
   it('rejects tampered bytes, double-patching, and missing or ambiguous replacement targets', () => {
+    expect(OPEN_ARTIFACT_CLIENT_SHA256).not.toBe(OPEN_ARTIFACT_PATCHED_CLIENT_SHA256)
     expect(() => patchOpenArtifactClientSource(SYNTHETIC_CLIENT)).toThrow(/unmodified 0\.17\.0 client/)
 
     const missingZh = SYNTHETIC_CLIENT.replace('panel: "Open Artifact",', 'panel: "Other",')
@@ -110,6 +124,13 @@ describe('open-artifact scoped desktop adapter', () => {
     })).toThrow(/could not find PANEL_ID declaration/)
   })
 
+  it('rejects unpatched or tampered staged directories via verifyAdaptedOpenArtifact', () => {
+    const root = mkdtempSync(join(tmpdir(), 'dsh-oa-verify-'))
+    fixtures.push(root)
+    makeSyntheticOpenArtifactTree(root, SYNTHETIC_CLIENT)
+    expect(() => verifyAdaptedOpenArtifact(root)).toThrow(/adapted client digest mismatch/)
+  })
+
   it('pins dsh-open-artifact@0.17.0 with defaultEnabled: false in desktop-profile-plugins.json', () => {
     const pinFile = readPinFile()
     const pin = pinFile.plugins.find(entry => entry.name === 'dsh-open-artifact')
@@ -127,190 +148,79 @@ describe('open-artifact scoped desktop adapter', () => {
     })
   })
 
-  const realTarball = resolveRealOpenArtifactTarball()
-  it.runIf(realTarball !== undefined)(
-    'patches unmodified 0.17.0 bytes once through fetchPlugin, verifies runtime zh/en dicts, and honors opt-in and refresh seeding',
-    () => {
-      const root = mkdtempSync(join(tmpdir(), 'dsh-oa-real-'))
-      fixtures.push(root)
-      const cacheDir = join(root, 'cache')
-      const stageOut = join(root, 'staged')
-      mkdirSync(cacheDir, { recursive: true })
-      copyFileSync(realTarball!, join(cacheDir, 'dsh-open-artifact-0.17.0.tgz'))
+  it('honors opt-in on fresh profiles and refreshes bytes on already-enabled profiles', () => {
+    const root = mkdtempSync(join(tmpdir(), 'dsh-oa-profile-'))
+    fixtures.push(root)
+    const stagedDir = join(root, 'staged', 'dsh-open-artifact')
+    const patchedSynthetic = patchOpenArtifactClientSource(SYNTHETIC_CLIENT, {
+      expectedSha256: sha256(SYNTHETIC_CLIENT),
+    })
+    makeSyntheticOpenArtifactTree(stagedDir, patchedSynthetic)
 
-      const pinFile = readPinFile()
-      const pin = pinFile.plugins.find(entry => entry.name === 'dsh-open-artifact')!
+    const freshProfile = join(root, 'fresh-profile')
+    installPluginIntoProfile(stagedDir, freshProfile, SHIPPED, { defaultEnabled: false })
+    const freshManifest = JSON.parse(readFileSync(join(freshProfile, 'package.json'), 'utf8')) as {
+      dependencies: Record<string, string>
+      dsh: { profile: { bundles: string[] } }
+    }
+    expect(freshManifest.dependencies['dsh-open-artifact']).toBe('0.17.0')
+    expect(freshManifest.dsh.profile.bundles).toEqual(SHIPPED)
+    expect(readFileSync(join(freshProfile, 'node_modules', 'dsh-open-artifact', 'lib', 'client.js'), 'utf8'))
+      .toBe(patchedSynthetic)
 
-      // 1. Real seeder fetch invokes the adapter exactly once on pristine 0.17.0 bytes.
-      const stagedDir = fetchPlugin(pin, stageOut, { cacheDir })
-      const patchedClientPath = join(stagedDir, 'lib', 'client.js')
-      const patchedSource = readFileSync(patchedClientPath, 'utf8')
-      expect(sha256(patchedSource)).toBe(OPEN_ARTIFACT_PATCHED_CLIENT_SHA256)
-      expect(sha256(patchedSource)).not.toBe(OPEN_ARTIFACT_CLIENT_SHA256)
-      // Running adaptOpenArtifact a second time fails loud on already-patched bytes.
-      expect(() => adaptOpenArtifact(stagedDir)).toThrow(/unmodified 0\.17\.0 client/)
-      // Zero archived transport/carrier rewrites were introduced.
-      expect(patchedSource).not.toContain('artifactDesktopTransport')
-      expect(patchedSource).not.toContain('openArtifactInSystemBrowser')
-      expect(patchedSource).not.toContain('desktop/openArtifactRoute')
-      // Packaged Motion runtime stays intact.
-      expect(existsSync(join(stagedDir, 'vendor', 'artifact-types', 'motion', 'artifact-type.json'))).toBe(true)
+    const enabledProfile = join(root, 'enabled-profile')
+    mkdirSync(join(enabledProfile, 'node_modules', 'dsh-open-artifact', 'lib'), { recursive: true })
+    writeFileSync(join(enabledProfile, 'package.json'), `${JSON.stringify({
+      name: 'dsh-profile-desktop',
+      private: true,
+      dependencies: { 'dsh-open-artifact': '0.17.0' },
+      dsh: { profile: { bundles: [...SHIPPED, 'dsh-open-artifact'] } },
+    }, undefined, 2)}\n`)
+    writeFileSync(join(enabledProfile, 'node_modules', 'dsh-open-artifact', 'package.json'), '{"name":"dsh-open-artifact","version":"0.17.0"}\n')
+    writeFileSync(join(enabledProfile, 'node_modules', 'dsh-open-artifact', 'lib', 'client.js'), '// older unpatched copy\n')
 
-      // 2. Load the actual patched 0.17.0 DSH client bundle and verify live zh/en dictionaries and PANEL_ID.
-      const registeredLocales = new Map<string, { zh: Record<string, string>; en: Record<string, string> }>()
-      const registeredSlots: Array<{ name: string; id?: string; key?: string; label?: () => string }> = []
-      let loadedModule: { PANEL_ID: string; apply: (ctx: unknown) => void } | undefined
-      const fakeRequire = (id: string) => {
-        if (id === 'react') {
-          return {
-            createContext: () => ({ Provider: () => null }),
-            useContext: () => ({}),
-            useEffect: () => {},
-            useMemo: (fn: () => unknown) => fn(),
-            useRef: (value: unknown) => ({ current: value }),
-            useState: (value: unknown) => [value, () => {}],
-            useCallback: (fn: unknown) => fn,
-            useSyncExternalStore: () => ({}),
-          }
-        }
-        if (id === 'react/jsx-runtime') {
-          return { jsx: () => null, jsxs: () => null, Fragment: Symbol('Fragment') }
-        }
-        return {}
-      }
-      const sandbox: Record<string, unknown> = {
-        __ModuleLoader__: {
-          load: (entry: { id: string; factory: (req: typeof fakeRequire) => { PANEL_ID: string; apply: (ctx: unknown) => void } }) => {
-            expect(entry.id).toBe('dsh-open-artifact')
-            loadedModule = entry.factory(fakeRequire)
-          },
-        },
-        console,
-        URL,
-        URLSearchParams,
-        TextEncoder,
-        TextDecoder,
-        AbortController,
-        AbortSignal,
-        Blob,
-        Uint8Array,
-        Headers,
-        Response,
-        fetch: () => Promise.resolve(new Response('{}')),
-        setTimeout,
-        clearTimeout,
-        setInterval,
-        clearInterval,
-        location: new URL('http://localhost:3000/'),
-        navigator: { userAgent: 'vitest' },
-        document: {
-          head: { appendChild: () => {} },
-          getElementById: () => null,
-          querySelector: () => null,
-          createElement: () => ({ id: '', dataset: {}, textContent: '', setAttribute: () => {}, remove: () => {} }),
-        },
-        addEventListener: () => {},
-        removeEventListener: () => {},
-      }
-      sandbox['window'] = sandbox
-      sandbox['globalThis'] = sandbox
-      runInNewContext(patchedSource, sandbox)
-      expect(loadedModule).toBeDefined()
-      const exported = loadedModule!
-      expect(exported.PANEL_ID).toBe('open-artifact')
+    const refreshed = installPluginIntoProfile(stagedDir, enabledProfile, SHIPPED, { defaultEnabled: false })
+    expect(refreshed.firstInstall).toBe(false)
+    const enabledManifest = JSON.parse(readFileSync(join(enabledProfile, 'package.json'), 'utf8')) as {
+      dsh: { profile: { bundles: string[] } }
+    }
+    expect(enabledManifest.dsh.profile.bundles).toEqual([...SHIPPED, 'dsh-open-artifact'])
+    expect(readFileSync(join(enabledProfile, 'node_modules', 'dsh-open-artifact', 'lib', 'client.js'), 'utf8'))
+      .toBe(patchedSynthetic)
+  })
 
-      let activeLocale: 'zh' | 'en' = 'zh'
-      const cleanups: Array<() => void> = []
-      const fakeCtx = {
-        effect: (fn: () => unknown) => {
-          const dispose = fn()
-          if (typeof dispose === 'function') cleanups.push(dispose as () => void)
-        },
-        inject: () => {},
-        get: () => undefined,
-        uiConversation: {
-          events: { register: () => () => {} },
-        },
-        locale: {
-          register: (ns: string, dicts: { zh: Record<string, string>; en: Record<string, string> }) => {
-            registeredLocales.set(ns, dicts)
-            return () => {}
-          },
-          bind: (ns: string) => (key: string) => registeredLocales.get(ns)?.[activeLocale]?.[key] ?? key,
-        },
-        slots: {
-          inject: (_slot: string, factory: () => unknown) => { factory() },
-          register: (meta: { name: string; id?: string; key?: string; label?: () => string }) => {
-            registeredSlots.push(meta)
-            return () => {}
-          },
-        },
-      }
-      exported.apply(fakeCtx)
+  it('keeps fetchPlugin transactional: rejected adapter digest preserves existing dest and leaves no tampered dest', () => {
+    const root = mkdtempSync(join(tmpdir(), 'dsh-oa-tx-'))
+    fixtures.push(root)
+    const pin = readPinFile().plugins.find(entry => entry.name === 'dsh-open-artifact')!
 
-      const mainDict = registeredLocales.get('open-artifact')
-      expect(mainDict).toBeDefined()
-      expect(mainDict!.zh['panel']).toBe('产品库')
-      expect(mainDict!.zh['title']).toBe('产品库')
-      expect(mainDict!.zh['search']).toBe('搜索作品')
-      expect(mainDict!.en['panel']).toBe('Open Artifact')
-      expect(mainDict!.en['title']).toBe('Open Artifact')
-      expect(mainDict!.en['search']).toBe('Search artifacts')
+    // Pack a synthetic tampered tarball whose lib/client.js fails the hard SHA-256 adapter check.
+    const packSrc = join(root, 'pack-src')
+    makeSyntheticOpenArtifactTree(join(packSrc, 'package'), '// tampered open-artifact client\n')
+    const cacheDir = join(root, 'cache')
+    mkdirSync(cacheDir, { recursive: true })
+    execFileSync('tar', ['-czf', join(cacheDir, 'dsh-open-artifact-0.17.0.tgz'), '-C', packSrc, 'package'])
 
-      const sidebarEntry = registeredSlots.find(slot => slot.name === 'sidebar.panellist')
-      expect(sidebarEntry?.id).toBe('open-artifact')
-      activeLocale = 'zh'
-      expect(sidebarEntry?.label?.()).toBe('产品库')
-      activeLocale = 'en'
-      expect(sidebarEntry?.label?.()).toBe('Open Artifact')
-      for (const cleanup of cleanups) cleanup()
+    // Case A: fresh outDir must not leave tampered bytes behind when adaptation fails.
+    const freshOut = join(root, 'fresh-out')
+    expect(() => fetchPlugin(pin, freshOut, { cacheDir })).toThrow(/unmodified 0\.17\.0 client/)
+    expect(existsSync(join(freshOut, 'dsh-open-artifact'))).toBe(false)
 
-      // 3. Brand-new profile: opt-in (installed in node_modules with patched bytes, omitted from bundles).
-      const freshProfile = join(root, 'fresh-profile')
-      const defaultEnabled = pin.defaultEnabled ?? true
-      expect(defaultEnabled).toBe(false)
-      installPluginIntoProfile(stagedDir, freshProfile, SHIPPED, { defaultEnabled })
-      const freshManifest = JSON.parse(readFileSync(join(freshProfile, 'package.json'), 'utf8')) as {
-        dependencies: Record<string, string>
-        dsh: { profile: { bundles: string[] } }
-      }
-      expect(freshManifest.dependencies['dsh-open-artifact']).toBe('0.17.0')
-      expect(freshManifest.dsh.profile.bundles).toEqual(SHIPPED)
-      expect(sha256(readFileSync(join(freshProfile, 'node_modules', 'dsh-open-artifact', 'lib', 'client.js'), 'utf8')))
-        .toBe(OPEN_ARTIFACT_PATCHED_CLIENT_SHA256)
+    // Case B: pre-existing valid staged dest must remain intact when a later fetch fails adaptation.
+    const existingOut = join(root, 'existing-out')
+    const existingDest = join(existingOut, 'dsh-open-artifact')
+    const sentinel = '// previous verified staged client\n'
+    makeSyntheticOpenArtifactTree(existingDest, sentinel)
 
-      // 4. Existing profile with dsh-open-artifact already enabled: stays enabled and receives patched bytes on refresh.
-      const enabledProfile = join(root, 'enabled-profile')
-      mkdirSync(join(enabledProfile, 'node_modules', 'dsh-open-artifact', 'lib'), { recursive: true })
-      writeFileSync(join(enabledProfile, 'package.json'), `${JSON.stringify({
-        name: 'dsh-profile-desktop',
-        private: true,
-        dependencies: { 'dsh-open-artifact': '0.17.0' },
-        dsh: { profile: { bundles: [...SHIPPED, 'dsh-open-artifact'] } },
-      }, undefined, 2)}\n`)
-      writeFileSync(join(enabledProfile, 'node_modules', 'dsh-open-artifact', 'package.json'), '{"name":"dsh-open-artifact","version":"0.17.0"}\n')
-      writeFileSync(join(enabledProfile, 'node_modules', 'dsh-open-artifact', 'lib', 'client.js'), '// unpatched older copy\n')
+    expect(() => fetchPlugin(pin, existingOut, { cacheDir })).toThrow(/unmodified 0\.17\.0 client/)
+    expect(readFileSync(join(existingDest, 'lib', 'client.js'), 'utf8')).toBe(sentinel)
+  })
 
-      const refreshed = installPluginIntoProfile(stagedDir, enabledProfile, SHIPPED, { defaultEnabled })
-      expect(refreshed.firstInstall).toBe(false)
-      const enabledManifest = JSON.parse(readFileSync(join(enabledProfile, 'package.json'), 'utf8')) as {
-        dsh: { profile: { bundles: string[] } }
-      }
-      expect(enabledManifest.dsh.profile.bundles).toEqual([...SHIPPED, 'dsh-open-artifact'])
-      expect(sha256(readFileSync(join(enabledProfile, 'node_modules', 'dsh-open-artifact', 'lib', 'client.js'), 'utf8')))
-        .toBe(OPEN_ARTIFACT_PATCHED_CLIENT_SHA256)
-
-      // 5. Tampered tarball is rejected loud by fetchPlugin's hard SHA-256 verification.
-      const tamperedExtract = join(root, 'tampered-extract')
-      mkdirSync(tamperedExtract, { recursive: true })
-      execFileSync('tar', ['-xzf', realTarball!, '-C', tamperedExtract])
-      const tamperedClient = join(tamperedExtract, 'package', 'lib', 'client.js')
-      writeFileSync(tamperedClient, `${readFileSync(tamperedClient, 'utf8')}\n// tampered\n`)
-      const tamperedCache = join(root, 'tampered-cache')
-      mkdirSync(tamperedCache, { recursive: true })
-      execFileSync('tar', ['-czf', join(tamperedCache, 'dsh-open-artifact-0.17.0.tgz'), '-C', tamperedExtract, 'package'])
-      expect(() => fetchPlugin(pin, join(root, 'tampered-out'), { cacheDir: tamperedCache }))
-        .toThrow(/unmodified 0\.17\.0 client/)
-    },
-  )
+  it('fails loud in the real-byte qualifier when no tarball is provided or the tarball is missing', () => {
+    expect(() => resolveExplicitTarballPath([], {})).toThrow(/requires --tarball <path> or DSH_OPEN_ARTIFACT_TARBALL/)
+    expect(() => resolveExplicitTarballPath(['--tarball', '/nonexistent/dsh-open-artifact-0.17.0.tgz'], {}))
+      .toThrow(/tarball not found/)
+    expect(() => qualifyOpenArtifactTarball('/nonexistent/dsh-open-artifact-0.17.0.tgz'))
+      .toThrow(/tarball not found/)
+  })
 })
