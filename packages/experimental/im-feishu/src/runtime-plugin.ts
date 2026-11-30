@@ -475,7 +475,8 @@ export async function apply(ctx: Context, rawConfig: RuntimePluginRawConfig): Pr
               const groupEntry = activeGroupBindings.find(entry => encodePrivateDmBindingKey(entry.person)
                 === encodePrivateDmBindingKey(scheduledFallbackBinding.person))
               return groupEntry === undefined
-                || (groupEntry.revokedAt === undefined && groupEntry.dmChatId === scheduledFallbackBinding.dmChatId)
+                || ((groupEntry.revokedAt === undefined || groupEntry.revokedAt === null)
+                  && groupEntry.dmChatId === scheduledFallbackBinding.dmChatId)
             })()
             ? [scheduledFallbackBinding]
             : []),

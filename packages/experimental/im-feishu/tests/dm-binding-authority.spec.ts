@@ -1075,4 +1075,130 @@ describe('Single authoritative DM binding owner across group-to-DM and scheduled
       await b3.ctx.fiber.dispose()
     }
   })
+
+  it('treats omitted revokedAt and explicit revokedAt: null identically for implicit scheduled fallback DM bindings', async () => {
+    const expectedMergedTargets = [dispatchTargetKey(AGENT_TARGET), dispatchTargetKey(FLOW_TARGET)].sort()
+
+    const bootWithGroupBinding = async (
+      groupBinding: { readonly person: VerifiedPerson; readonly dmChatId: string; readonly revokedAt?: string | null },
+    ) => {
+      const root = await realpath(await mkdtemp(join(tmpdir(), 'dsh-dm-auth-null-revoked-')))
+      tempDirs.push(root)
+      const stateDir = join(root, 'state')
+      const workspaceDir = join(root, 'workspace')
+      const sessionsDir = join(root, 'sessions')
+      const sourceDir = join(root, 'source')
+      const publishDir = join(root, 'publish')
+      await Promise.all([
+        mkdir(stateDir, { recursive: true, mode: 0o700 }),
+        mkdir(workspaceDir, { recursive: true, mode: 0o700 }),
+        mkdir(sessionsDir, { recursive: true, mode: 0o700 }),
+        mkdir(sourceDir, { recursive: true, mode: 0o700 }),
+        mkdir(publishDir, { recursive: true, mode: 0o700 }),
+      ])
+      await chmod(stateDir, 0o700)
+      await chmod(workspaceDir, 0o700)
+      await writeFile(join(sourceDir, 'guidelines.md'), '# Guidelines\n- Keep private outputs in 1:1 DM.\n', 'utf8')
+
+      const ctx = new Context()
+      try {
+        await mountAgentLoopTestDependencies(ctx)
+        await ctx.plugin(JsonlSessionPersistence, { root: sessionsDir, compression: 'none' })
+        await ctx.plugin(AgentLoop, { agents: [] })
+        await ctx.plugin(Storage)
+        const scheduleSqlite = new SqliteStorageBackend({ path: join(stateDir, 'schedule.sqlite'), journalMode: 'wal' })
+        ctx.effect(() => ctx.storage.backend.register('sqlite:schedule-null-revoked', scheduleSqlite))
+        ctx.effect(() => async () => { await scheduleSqlite.close() })
+        const scheduleFacility = new DomainFacility(ctx, { backend: 'sqlite:schedule-null-revoked', routes: {} })
+        ctx.effect(() => {
+          const unmount = ctx.storage.mount('domain', scheduleFacility)
+          ctx.provide('storageDomain', scheduleFacility)
+          return async () => {
+            await scheduleFacility.closeAll()
+            unmount()
+          }
+        })
+        ctx.provide('sessionController', {
+          resolveAgent: vi.fn(async () => { throw new Error('unexpected session resolution') }),
+          create: vi.fn(async () => { throw new Error('unexpected session creation') }),
+        } as never)
+        await ctx.plugin(SchedulePlugin, {})
+        await ctx.plugin(runtimePlugin, {
+          tenantId: 'tenant_null_revoked',
+          operatorIds: ['op-1'],
+          stateDirectory: stateDir,
+          cwd: workspaceDir,
+          inProcess: true,
+          shutdownTimeoutMs: 5000,
+          assistant: {
+            assistantId: AGENT_TARGET.assistantId,
+            chatId: ALICE_DM,
+            projectCode: 'proj-null-revoked',
+            person: ALICE,
+          },
+          project: {
+            projectCode: 'proj-null-revoked',
+            sourcePath: sourceDir,
+            publishRoot: publishDir,
+            owners: [ALICE],
+            readers: [],
+            guidelinesFile: 'guidelines.md',
+          },
+          checklistFlow: {
+            enabled: true,
+            executor: 'agent',
+          },
+          groupToDm: {
+            enabled: true,
+            groupChatId: GROUP_CHAT,
+            target: FLOW_TARGET,
+            privateBindings: [groupBinding],
+          },
+          scheduledDispatches: {
+            enabled: true,
+            // Omit privateBindings so Alice relies on the implicit bound assistant DM fallback.
+            rules: [{
+              dispatchId: 'daily-alice-agent',
+              title: 'Daily Alice Agent',
+              target: AGENT_TARGET,
+              recipient: ALICE,
+              dmChatId: ALICE_DM,
+              prompt: 'Check Alice',
+              timing: { kind: 'every', every_seconds: 3600 },
+            }],
+          },
+        })
+        return ctx.imRuntime.scheduledDispatches!.bindingAuthority.getBinding(ALICE)
+      } finally {
+        await ctx.fiber.dispose()
+      }
+    }
+
+    const withOmitted = await bootWithGroupBinding({ person: ALICE, dmChatId: ALICE_DM })
+    const withExplicitNull = await bootWithGroupBinding({ person: ALICE, dmChatId: ALICE_DM, revokedAt: null })
+    const withRevokedTimestamp = await bootWithGroupBinding({
+      person: ALICE,
+      dmChatId: ALICE_DM,
+      revokedAt: '2026-11-29T00:00:00.000Z',
+    })
+
+    expect(withOmitted).toMatchObject({
+      dmChatId: ALICE_DM,
+      status: 'active',
+      revision: 1,
+      allowedTargets: expectedMergedTargets,
+    })
+    expect(withExplicitNull).toMatchObject({
+      dmChatId: ALICE_DM,
+      status: 'active',
+      revision: 1,
+      allowedTargets: expectedMergedTargets,
+    })
+    expect(withRevokedTimestamp).toMatchObject({
+      dmChatId: ALICE_DM,
+      status: 'revoked',
+      revision: 1,
+      allowedTargets: [dispatchTargetKey(FLOW_TARGET)],
+    })
+  })
 })
