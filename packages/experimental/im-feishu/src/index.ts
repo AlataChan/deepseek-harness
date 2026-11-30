@@ -508,3 +508,27 @@ export {
   type GroupDmAdmissionDecision,
   type GroupDmSendAuthorization,
 } from './group-dm-routing.ts'
+
+export {
+  SCHEDULED_DISPATCH_DOMAIN_NAME,
+  SCHEDULED_DISPATCH_SCHEMA_VERSION,
+  DEFAULT_SCHEDULED_DISPATCHER_ID,
+  scheduledTimingSchema,
+  scheduledDispatchRuleSchema,
+  scheduledDispatchesConfigSchema,
+  scheduledBindingRecordSchema,
+  scheduledOccurrenceStatusSchema,
+  scheduledOccurrenceRecordSchema,
+  scheduledDispatchDomainSpec,
+  encodeScheduledOccurrenceKey,
+  ScheduledDispatchController,
+  type ScheduledDispatchRule,
+  type ScheduledDispatchesRawConfig,
+  type ScheduledDispatchesConfig,
+  type ScheduledBindingRecord,
+  type ScheduledOccurrenceStatus,
+  type ScheduledOccurrenceRecord,
+  type ScheduledOutboundRequest,
+  type ScheduledOutboundSink,
+  type ScheduledTargetExecutor,
+} from './scheduled-dispatch.ts'

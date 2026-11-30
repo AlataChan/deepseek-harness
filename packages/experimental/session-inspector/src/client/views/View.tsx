@@ -3,17 +3,20 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { InjectFace, PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
 import type {} from '@deepseek-ai/dsh-client-ui-sidebar-right/client'
+import type { ObservableSnapshot } from '@deepseek-ai/dsh-client-store'
 import type { InspectorInjected } from './InspectorTable.tsx'
 import { InspectorTable } from './InspectorTable.tsx'
+import { HarnessLayersView } from './harness-layers/HarnessLayersView.tsx'
+import type { HarnessLayersSummary } from './harness-layers/model.ts'
 import type { InspectorObjects, InspectorChatTarget } from './objects.ts'
 import type { InspectorPickTarget } from './chat-node/pick-match.ts'
 import { InspectorChatRevealer } from './chat-node/reveal.ts'
 import css from './inspector.module.css'
 
 /** Local Inspector presentations; these are not separate Conversation View registrations. */
-export type InspectorPresentation = 'chat-node' | 'session-log'
+export type InspectorPresentation = 'chat-node' | 'session-log' | 'harness-layers'
 
-/** Both sources remain lazy: only the selected table subscribes. */
+/** Both sources remain lazy: only the selected table or summary subscribes. */
 export interface SessionInspectorInjected {
   /** @returns This Session's displayed main Chat column, or undefined without one. */
   readonly chatRoot: () => HTMLElement | undefined
@@ -27,7 +30,11 @@ export interface SessionInspectorInjected {
     cancelled: () => void) => (() => void) | undefined
   /** @param target - Log or object coordinates. @returns Exact and nearby loaded Chat identities. */
   readonly resolveChatTargets: (target: InspectorChatTarget) => readonly InspectorChatTarget[]
-  readonly hooks: { readonly chatRows: InspectorInjected['hooks']['rows']; readonly logRows: InspectorInjected['hooks']['rows'] }
+  readonly hooks: {
+    readonly chatRows: InspectorInjected['hooks']['rows']
+    readonly logRows: InspectorInjected['hooks']['rows']
+    readonly layersSummary: ObservableSnapshot<HarnessLayersSummary>
+  }
   readonly keyedHooks: { readonly chatRecord: InspectorInjected['keyedHooks']['record']; readonly logRecord: InspectorInjected['keyedHooks']['record'] }
   readonly loadOlder: InspectorInjected['loadOlder']
   readonly objects: InspectorObjects
@@ -77,17 +84,27 @@ export function SessionInspectorView(props: SessionInspectorProps) {
   const selector = <span className={css.modeControls}><select className={css.modeSelector} aria-label={props.t('view.presentation')} value={mode}
     onChange={(event) => {
       setPicking(false); setPickFailed(false); setPickedRow(undefined)
-      setMode(event.currentTarget.value === 'chat-node' ? 'chat-node' : 'session-log')
+      const next = event.currentTarget.value
+      setMode(next === 'chat-node' || next === 'harness-layers' ? next : 'session-log')
     }}>
     <option value="session-log">{props.t('view.sessionLog')}</option>
     <option value="chat-node">{props.t('view.chatNode')}</option>
-  </select><button ref={pickButton} type="button" className={css.pickButton}
+    <option value="harness-layers">{props.t('view.harnessLayers')}</option>
+  </select>{mode !== 'harness-layers' && <button ref={pickButton} type="button" className={css.pickButton}
     aria-pressed={picking} aria-label={props.t('picker.pick')} title={props.t(picking ? 'picker.cancel' : 'picker.pick')}
     onClick={() => { setPickFailed(false); setPicking(value => !value) }}>
     <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.3" aria-hidden="true">
       <circle cx="8" cy="8" r="4.5" /><path d="M8 0v5M8 11v5M0 8h5M11 8h5" />
     </svg>
-  </button></span>
+  </button>}</span>
+  if (mode === 'harness-layers') {
+    return <HarnessLayersView
+      modeSelector={selector}
+      useLayersSummary={props.useLayersSummary}
+      loadOlder={props.loadOlder}
+      t={props.t}
+    />
+  }
   return <InspectorTable key={mode} title={props.t(chat ? 'view.chatNode' : 'view.sessionLog')}
     modeSelector={selector} pickedRow={pickedRow}
     notice={picking ? props.t(pickFailed ? 'picker.noMatch' : 'picker.instructions') : pickFailed ? props.t('picker.noChat') : undefined}

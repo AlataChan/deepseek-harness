@@ -47,10 +47,13 @@ const targetSchema = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('new'), create: createSpecSchema }).strict(),
 ])
 
+const dispatcherIdSchema = z.string().min(1).refine(value => value.trim() === value)
+
 /** Current task rows also decode the released v1 binding without writing during open. */
 export const scheduleTaskSchema = z.object({
   sessionId: sessionIdSchema.optional(),
   target: targetSchema.optional(),
+  dispatcherId: dispatcherIdSchema.optional(),
   involvedSessionIds: z.array(sessionIdSchema).optional(),
   record: recordSchema,
   status: z.enum(['active', 'paused', 'ended', 'inactive']).default('active'),

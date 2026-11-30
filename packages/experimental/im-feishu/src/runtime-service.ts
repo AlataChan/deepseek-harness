@@ -38,8 +38,13 @@ import type {
 } from './ipc.ts'
 import type { PublicationActionRequest, PublicationActionResponse } from './publication-protocol.ts'
 import type { RuntimePublicationService } from './publication-runtime.ts'
-import { isSupportedStandingTeamId, SUPPORTED_STANDING_TEAM_IDS } from './dispatch-target.ts'
+import { isSupportedStandingTeamId, SUPPORTED_STANDING_TEAM_IDS, type DispatchTarget } from './dispatch-target.ts'
 import type { GroupDmRouter } from './group-dm-routing.ts'
+import type {
+  ScheduledDispatchController,
+  ScheduledOutboundSink,
+  ScheduledTargetExecutor,
+} from './scheduled-dispatch.ts'
 
 /** Tenant-owned session mapping; incoming Session IDs never select an arbitrary session. */
 export interface AgentSessionProvider {
@@ -174,6 +179,9 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
   private readonly completedFlowReplies = new Map<string, string>()
   private readonly reservedDeliveries = new Set<string>()
   private readonly completions = new Map<string, Promise<void>>()
+  private scheduledController: ScheduledDispatchController | undefined
+  private pendingScheduledSink: ScheduledOutboundSink | undefined
+  private detachScheduledSinkFn: (() => void) | undefined
   private closing?: Promise<void>
   private backgroundFailure: Error | undefined
 
@@ -212,6 +220,291 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
   /** Optional opt-in M4 group-to-DM router exposed for local administration and testing. */
   get groupDmRouter(): GroupDmRouter | undefined {
     return this.groupDm
+  }
+
+  /** Optional opt-in M4 scheduled dispatch controller exposed for local administration and testing. */
+  get scheduledDispatches(): ScheduledDispatchController | undefined {
+    return this.scheduledController
+  }
+
+  /**
+   * Attach the durable scheduled dispatch controller owned by this runtime.
+   * If an outbound sink was already attached, it is bound immediately.
+   *
+   * @param controller - Reconciled scheduled dispatch controller.
+   */
+  attachScheduledDispatchController(controller: ScheduledDispatchController): void {
+    this.detachScheduledSinkFn?.()
+    this.detachScheduledSinkFn = undefined
+    this.scheduledController = controller
+    if (this.pendingScheduledSink !== undefined) {
+      this.detachScheduledSinkFn = controller.attachOutboundSink(this.pendingScheduledSink)
+    }
+  }
+
+  /**
+   * Attach the platform outbound sink used by opt-in scheduled private DM deliveries.
+   *
+   * @param sink - Live Feishu private-DM verifier and sender.
+   * @returns Disposer detaching this sink and unregistering the ScheduleService dispatcher.
+   */
+  attachScheduledOutboundSink(sink: ScheduledOutboundSink): () => void {
+    this.detachScheduledSinkFn?.()
+    this.detachScheduledSinkFn = undefined
+    this.pendingScheduledSink = sink
+    if (this.scheduledController !== undefined) {
+      this.detachScheduledSinkFn = this.scheduledController.attachOutboundSink(sink)
+    }
+    return () => {
+      if (this.pendingScheduledSink === sink) {
+        this.pendingScheduledSink = undefined
+        this.detachScheduledSinkFn?.()
+        this.detachScheduledSinkFn = undefined
+      }
+    }
+  }
+
+  /**
+   * Create the target executor seam connecting `ScheduledDispatchController` to real
+   * `Agent | StandingTeam | Flow` execution through this runtime's durable session and grant pipeline.
+   *
+   * @param configuredGroupChatIds - Group chat IDs that must never be accepted as private DM targets.
+   * @returns Target executor bound to this runtime instance.
+   */
+  createScheduledTargetExecutor(configuredGroupChatIds: readonly string[] = []): ScheduledTargetExecutor {
+    return {
+      checkPersonGrant: person => this.tasks !== undefined && this.tasks.roleInProject(person) !== 'absent',
+      currentSnapshotVersion: async () => {
+        if (!this.tasks) throw new Error('Private route is not configured for scheduled dispatches')
+        const snapshot = await this.tasks.currentSnapshot()
+        if (!snapshot) throw new Error('No published project snapshot is available for scheduled dispatches')
+        return snapshot.version
+      },
+      isObservedGroupChat: chatId => configuredGroupChatIds.includes(chatId)
+        || this.groupDm?.isObservedGroupChat(chatId) === true
+        || this.teams?.isGroupChat(chatId) === true,
+      executeTarget: input => this.executeScheduledTarget(input),
+    }
+  }
+
+  private async executeScheduledTarget(input: {
+    readonly occurrenceKey: string
+    readonly deliveryKey: string
+    readonly requestId: string
+    readonly operatorId: string
+    readonly person: VerifiedPerson
+    readonly dmChatId: string
+    readonly target: DispatchTarget
+    readonly prompt: string
+    readonly snapshotVersion: string
+    readonly clientTimeZone: string
+  }): Promise<{
+    readonly taskId: string | null
+    readonly sessionId: string
+    readonly replyText: string
+    readonly snapshotVersion: string
+  }> {
+    this.lifetime.signal.throwIfAborted()
+    if (!this.tasks) throw new Error('Private route is not configured for scheduled dispatches')
+    const operatorId = parseOperatorId(input.operatorId)
+    if (!this.config.operatorIds.includes(operatorId)) throw new Error('Unauthorized runtime operator for scheduled dispatch')
+    const existingReceipt = this.receiptStorage.getReceipt(input.deliveryKey)
+    if (existingReceipt) {
+      const existingCompletion = this.completions.get(input.deliveryKey)
+      if (existingCompletion) await existingCompletion
+      const delivery = await this.handleGetDelivery({
+        id: `sched-get:${input.occurrenceKey}`,
+        type: 'get_delivery',
+        deliveryKey: input.deliveryKey,
+        sessionId: existingReceipt.sessionId,
+      })
+      if (delivery.reconciliation.state !== 'completed' || delivery.reconciliation.resultText === null) {
+        throw new Error(`Scheduled execution did not complete (state=${delivery.reconciliation.state})`)
+      }
+      const existingTask = this.tasks.taskForSession(existingReceipt.sessionId)
+      const existingTeam = this.teams?.byDelivery(input.deliveryKey)
+      return {
+        taskId: existingTeam?.taskId ?? existingTask?.taskId ?? null,
+        sessionId: existingReceipt.sessionId,
+        replyText: delivery.reconciliation.resultText,
+        snapshotVersion: existingTeam?.snapshotVersion ?? existingTask?.snapshotVersion ?? input.snapshotVersion,
+      }
+    }
+
+    let prepared: Extract<PreparedAdmission, { readonly kind: 'task' | 'team' }>
+    switch (input.target.kind) {
+      case 'agent': {
+        if (input.target.assistantId !== this.tasks.route.assistantId) {
+          throw new TaskAdmissionError('grant-mismatch', 'Scheduled agent target does not match bound assistant')
+        }
+        prepared = {
+          kind: 'task',
+          route: 'new',
+          disableChecklistFlow: true,
+          command: {
+            operation: 'new',
+            deliveryKey: input.deliveryKey,
+            requestId: input.requestId,
+            prompt: input.prompt,
+            person: input.person,
+            assistantId: this.tasks.route.assistantId,
+            projectCode: this.tasks.route.projectCode,
+            audienceChatId: input.dmChatId,
+          },
+        }
+        break
+      }
+      case 'flow': {
+        if (!this.checklistFlow) {
+          throw new TaskAdmissionError('insufficient-identity', 'Scheduled flow target requires enabled checklistFlow runtime')
+        }
+        prepared = {
+          kind: 'task',
+          route: 'new',
+          command: {
+            operation: 'new',
+            deliveryKey: input.deliveryKey,
+            requestId: input.requestId,
+            prompt: input.prompt,
+            person: input.person,
+            assistantId: this.tasks.route.assistantId,
+            projectCode: this.tasks.route.projectCode,
+            audienceChatId: input.dmChatId,
+          },
+        }
+        break
+      }
+      case 'standing_team': {
+        if (!isSupportedStandingTeamId(input.target.teamId)) {
+          throw new TaskAdmissionError(
+            'grant-mismatch',
+            `Unsupported scheduled standing_team target '${input.target.teamId}'; supported: ${SUPPORTED_STANDING_TEAM_IDS.join(', ')}`,
+          )
+        }
+        if (!this.teams) {
+          throw new TaskAdmissionError('insufficient-identity', 'Scheduled standing team target requires configured team roster')
+        }
+        const reserved = await this.reserveTeam({
+          id: `sched-sub:${input.occurrenceKey}`,
+          type: 'submit_delivery',
+          deliveryKey: input.deliveryKey,
+          requestId: input.requestId,
+          operatorId,
+          prompt: input.prompt,
+          sessionId: null,
+          clientTimeZone: input.clientTimeZone,
+        }, input.person, input.dmChatId, 'private', {
+          kind: 'task',
+          operation: 'new',
+          prompt: input.prompt,
+          route: 'new',
+          execution: 'team',
+        })
+        if (reserved.kind !== 'team') {
+          throw new IpcNotAdmittedError('Scheduled standing team roster is busy with another task')
+        }
+        prepared = reserved
+        break
+      }
+      default: {
+        const impossible: never = input.target
+        throw new Error(`Unsupported scheduled dispatch target: ${JSON.stringify(impossible)}`)
+      }
+    }
+
+    this.reservedDeliveries.add(input.deliveryKey)
+    let sessionId: string
+    let taskId: string | null = null
+    let snapshotVersion = input.snapshotVersion
+    let completion: Promise<void>
+    try {
+      const agent = prepared.kind === 'team'
+        ? await this.admitTeam(operatorId, prepared)
+        : await this.admitBound(operatorId, prepared.command)
+      this.lifetime.signal.throwIfAborted()
+      sessionId = agent.session.id
+      const task = this.tasks.taskForSession(agent.session.id)
+      if (prepared.kind === 'team') {
+        taskId = prepared.task.taskId
+        snapshotVersion = prepared.task.snapshotVersion
+      } else if (task) {
+        taskId = task.taskId
+        snapshotVersion = task.snapshotVersion
+      }
+      const useChecklistFlow = prepared.kind === 'task'
+        && task !== undefined
+        && this.checklistFlow !== undefined
+        && prepared.disableChecklistFlow !== true
+      const syntheticRequest: SubmitDeliveryRequest = {
+        id: `sched-sub:${input.occurrenceKey}`,
+        type: 'submit_delivery',
+        deliveryKey: input.deliveryKey,
+        requestId: input.requestId,
+        operatorId,
+        prompt: input.prompt,
+        sessionId: null,
+        clientTimeZone: input.clientTimeZone,
+      }
+      const text = useChecklistFlow ? input.prompt : await this.loggedPrompt(syntheticRequest, prepared, task)
+      const receipt = await this.receiptStorage.recordAdmitting({
+        deliveryKey: input.deliveryKey,
+        sessionId: agent.session.id,
+        requestId: input.requestId,
+        operatorId,
+        ...(useChecklistFlow ? { executionMode: 'checklist_flow' as const } : {}),
+      })
+      this.lifetime.signal.throwIfAborted()
+      this.activeAgents.set(input.deliveryKey, agent)
+      if (useChecklistFlow) {
+        const admitted = this.receiptStorage.markAdmitted(input.deliveryKey)
+        completion = this.runChecklistFlow(
+          input.deliveryKey, agent, task, input.prompt, input.clientTimeZone, receipt, admitted,
+        )
+        this.activeFlows.set(input.deliveryKey, completion)
+        this.completions.set(input.deliveryKey, completion)
+        void completion.finally(() => {
+          if (this.activeFlows.get(input.deliveryKey) === completion) this.activeFlows.delete(input.deliveryKey)
+          if (this.completions.get(input.deliveryKey) === completion) this.completions.delete(input.deliveryKey)
+        }).catch(() => undefined)
+        await admitted
+      } else {
+        try {
+          agent.followup(createUserMessage({
+            content: [{ type: 'text', text }],
+            source: createImPromptSource(brandString<SessionRequestId>(receipt.requestId), input.clientTimeZone),
+          }))
+        } catch (error) {
+          this.activeAgents.delete(input.deliveryKey)
+          throw error
+        }
+        const admitted = this.receiptStorage.markAdmitted(input.deliveryKey)
+        completion = this.finishDelivery(input.deliveryKey, agent, admitted)
+        this.completions.set(input.deliveryKey, completion)
+        void completion.finally(() => {
+          if (this.completions.get(input.deliveryKey) === completion) this.completions.delete(input.deliveryKey)
+        }).catch(() => undefined)
+        await admitted
+      }
+    } finally {
+      this.reservedDeliveries.delete(input.deliveryKey)
+    }
+
+    await completion
+    const delivery = await this.handleGetDelivery({
+      id: `sched-get:${input.occurrenceKey}`,
+      type: 'get_delivery',
+      deliveryKey: input.deliveryKey,
+      sessionId,
+    })
+    if (delivery.reconciliation.state !== 'completed' || delivery.reconciliation.resultText === null) {
+      throw new Error(`Scheduled target execution did not complete (state=${delivery.reconciliation.state})`)
+    }
+    return {
+      taskId,
+      sessionId,
+      replyText: delivery.reconciliation.resultText,
+      snapshotVersion,
+    }
   }
 
   /**
@@ -2049,6 +2342,9 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
    */
   handleClientDisconnected(): Promise<void> {
     if (this.closing) return this.closing
+    this.detachScheduledSinkFn?.()
+    this.detachScheduledSinkFn = undefined
+    this.scheduledController?.detachOutboundSink()
     this.lifetime.abort(new Error('Ingress disconnected'))
     for (const agent of this.activeAgents.values()) agent.cancel({ kind: 'user' })
     this.closing = this.bounded((async () => {

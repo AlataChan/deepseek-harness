@@ -451,10 +451,40 @@ export interface ScheduleDeliveryHistoryMiss {
 /** One saved-delivery page, or a non-mutating lookup miss. */
 export type ScheduleDeliveryHistoryResult = ScheduleDeliveryHistoryPage | ScheduleDeliveryHistoryMiss
 
+/** Occurrence context delivered to a registered external occurrence dispatcher. */
+export interface ScheduleOccurrenceDispatchContext {
+  /** Durable schedule identity. */
+  readonly scheduleId: ScheduleId
+  /** Registered external dispatcher namespace owning this task. */
+  readonly dispatcherId: string
+  /** Current durable schedule rule record. */
+  readonly record: ScheduleRecord
+  /** Canonical UTC occurrence instant being dispatched. */
+  readonly occurrenceAt: string
+  /** True when triggered explicitly via manual run, false for timer-driven occurrences. */
+  readonly manual: boolean
+}
+
+/** Durable delivery acknowledgment returned by an external occurrence dispatcher. */
+export interface ScheduleOccurrenceDispatchReceipt {
+  /** Unique message identity recorded in the task's delivery history. */
+  readonly messageId: MessageId
+  /** Target Session identity recorded in the delivery receipt. */
+  readonly targetSessionId: SessionId
+}
+
+/** Consumer callback delivering due occurrences for tasks bound to a named external dispatcher. */
+export type ScheduleOccurrenceDispatcher = (
+  context: ScheduleOccurrenceDispatchContext,
+  signal?: AbortSignal,
+) => Promise<ScheduleOccurrenceDispatchReceipt>
+
 /** Browser-safe Host task state. */
 export type ScheduleCatalogEntry = ScheduleRecord & {
   /** Destination of the next delivery. */
   readonly target: ScheduleTarget
+  /** Optional external occurrence dispatcher namespace owning delivery for this task. */
+  readonly dispatcherId?: string
   /** Creating/editing Agent Sessions and existing or reserved destinations; fresh `new` destinations are excluded. */
   readonly involvedSessionIds: SessionId[]
   /** Only `active` tasks have a timer obligation; `paused` and `ended` tasks stay visible. */
@@ -484,6 +514,8 @@ export interface ScheduleCreateRequest {
   readonly timing: ScheduleTiming
   /** Delivery destination; omission creates one Session at first delivery and reuses it. */
   readonly target?: ScheduleTargetRequest
+  /** Optional registered external occurrence dispatcher namespace owning delivery instead of Session followup. */
+  readonly dispatcherId?: string
 }
 
 /** Host-wide task list request. */

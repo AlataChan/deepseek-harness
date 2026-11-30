@@ -66,6 +66,9 @@
       "path": "../../storage/storage-sqlite"
     },
     {
+      "path": "../../schedule/schedule"
+    },
+    {
       "path": "../../session/session-persistence"
     }
   ]

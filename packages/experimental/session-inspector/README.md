@@ -9,7 +9,7 @@ English | [中文](README.zh.md)
 
 ## Summary
 
-Inspect raw Session logs and Chat structures through the optional [Developer Tools bundle](../inspector-profile/README.md). Open **Session Log** from the Sidebar's new-tab menu or guide, then choose **Raw Log** or **Chat Group** from its upper-left selector. Follow object references between Nodes, Turns, and Steps, or locate a selected Node in Chat. Stream chunks appear as child rows, and Chat updates briefly highlight their rows. Both presentations support older history and resizable details without a composer.
+Inspect raw Session logs, Chat structures, and a localized five-layer (`Prompt`, `Context`, `Harness`, `Loop`, `Graph`) plus outer `Execution Host` diagnostic summary through the optional [Developer Tools bundle](../inspector-profile/README.md) or the octopus_DSH desktop profile pin ([scripts/desktop-profile-plugins.json](../../../scripts/desktop-profile-plugins.json)). Open **Session Log** from the Sidebar's new-tab menu or guide, then choose **Raw Log**, **Chat Group**, or **Harness Layers** from its upper-left selector. Follow object references between Nodes, Turns, and Steps, or locate a selected Node in Chat. Stream chunks appear as child rows, and Chat updates briefly highlight their rows. All presentations support older history without a composer, and the five-layer summary redacts sensitive tokens.
 
 ## Table of Contents
 

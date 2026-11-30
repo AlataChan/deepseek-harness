@@ -408,3 +408,14 @@ it('ships Agent-Reach enabled with no installer lifecycle scripts or runtime bin
   expect(manifest.files).toContain('dependency-lock.json')
   expect(manifest.files.some((file:string) => /\.(whl|exe|dmg|py|so|dll)$/.test(file))).toBe(false)
 })
+
+it('pins session-inspector as a loadable workspace desktop profile plugin', () => {
+  const pins = JSON.parse(readFileSync(new URL('./desktop-profile-plugins.json', import.meta.url), 'utf8'))
+  const pin = pins.plugins.find((entry: { name: string }) => entry.name === '@deepseek-ai/dsh-experimental-session-inspector')
+  expect(pin).toMatchObject({ source: 'workspace', path: 'packages/experimental/session-inspector' })
+  expect(pin.defaultEnabled).not.toBe(false)
+  const dir = new URL('../packages/experimental/session-inspector', import.meta.url).pathname
+  const manifest = validatePluginDir(dir, pin)
+  expect(manifest.dsh.bundle.patch).toBe('./cordis.patch.yml')
+  expect(manifest.files).toContain('cordis.patch.yml')
+})

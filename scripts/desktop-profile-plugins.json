@@ -113,6 +113,12 @@
       "path": "packages/experimental/agent-reach"
     },
     {
+      "name": "@deepseek-ai/dsh-experimental-session-inspector",
+      "version": "0.2.1-alpha.1",
+      "source": "workspace",
+      "path": "packages/experimental/session-inspector"
+    },
+    {
       "name": "dsh-open-artifact",
       "version": "0.17.0"
     }

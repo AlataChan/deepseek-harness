@@ -56,6 +56,12 @@ import {
   type SupportedStandingTeamId,
 } from './dispatch-target.ts'
 import { groupDmDomainSpec, GroupDmRouter } from './group-dm-routing.ts'
+import {
+  ScheduledDispatchController,
+  scheduledDispatchDomainSpec,
+  scheduledDispatchesConfigSchema,
+} from './scheduled-dispatch.ts'
+import type {} from '@deepseek-ai/dsh-schedule'
 import { releaseAfterQuiescence } from './shutdown-barrier.ts'
 
 function messageText(message: { readonly content: readonly { readonly type: string; readonly text?: string }[] }): string {
@@ -168,6 +174,8 @@ export const runtimePluginConfigSchema = z.object({
   checklistFlow: checklistFlowConfigSchema.optional(),
   /** Opt-in M4 group-to-requester private DM routing with typed DispatchTarget; omitted keeps existing group defaults. */
   groupToDm: groupToDmConfigSchema.optional(),
+  /** Opt-in M4 recurring schedule dispatches bound to typed DispatchTarget; omitted keeps existing schedule defaults. */
+  scheduledDispatches: scheduledDispatchesConfigSchema.optional(),
 }).strict().refine(config => !config.team || (config.assistant !== undefined && config.project !== undefined),
   'Team roster requires an assistant and a project')
   .refine(config => !config.checklistFlow?.enabled || (config.assistant !== undefined && config.project !== undefined),
@@ -188,6 +196,25 @@ export const runtimePluginConfigSchema = z.object({
       && config.groupToDm.target.workflowId === QINGHE_CHECKLIST_WORKFLOW_ID
       && config.groupToDm.target.workflowVersion === QINGHE_CHECKLIST_WORKFLOW_VERSION),
   'Group-to-DM flow target requires enabled checklistFlow with matching workflowId and workflowVersion')
+  .refine(config => !config.scheduledDispatches?.enabled || (config.assistant !== undefined && config.project !== undefined),
+    'Scheduled dispatches require assistant and project configuration')
+  .refine(config => !config.scheduledDispatches?.enabled || config.scheduledDispatches.rules.every((rule) => {
+    if (rule.target.kind === 'agent') return config.assistant?.assistantId === rule.target.assistantId
+    if (rule.target.kind === 'standing_team') {
+      return config.team !== undefined
+        && isSupportedStandingTeamId(rule.target.teamId)
+        && config.team.workspaceId === rule.target.workspaceId
+    }
+    return config.checklistFlow?.enabled === true
+      && rule.target.workflowId === QINGHE_CHECKLIST_WORKFLOW_ID
+      && rule.target.workflowVersion === QINGHE_CHECKLIST_WORKFLOW_VERSION
+  }), `Scheduled dispatch targets must match configured assistant, enabled checklistFlow, or supported teamId (${SUPPORTED_STANDING_TEAM_IDS.join(', ')})`)
+  .refine(config => !config.scheduledDispatches?.enabled || config.scheduledDispatches.rules.every(rule => (
+    rule.dmChatId !== config.team?.groupChatId && rule.dmChatId !== config.groupToDm?.groupChatId
+  )), 'Scheduled dispatch dmChatId must not equal a configured group chat ID')
+  .refine(config => !config.scheduledDispatches?.enabled || config.scheduledDispatches.rules.every(rule => (
+    rule.operatorId === undefined || config.operatorIds.includes(rule.operatorId)
+  )), 'Scheduled dispatch operatorId must appear in runtime operatorIds')
   .refine(config => !config.publication || (config.assistant !== undefined && config.project !== undefined && config.team !== undefined),
     'Stage 3 publication requires assistant, project, and team configuration')
   .refine(config => !config.team || config.team.audienceSource !== 'file' || config.team.audiencePath !== undefined,
@@ -232,11 +259,18 @@ export async function apply(ctx: Context, rawConfig: RuntimePluginRawConfig): Pr
   if (config.checklistFlow?.enabled && config.checklistFlow.executor === 'workflow-engine' && !ctx.get('workflowEngine')) {
     throw new Error("IM runtime checklistFlow executor 'workflow-engine' requires WorkflowEngine, but ctx.workflowEngine is unavailable")
   }
+  const scheduleService = config.scheduledDispatches?.enabled
+    ? ctx.get('schedule')
+    : undefined
+  if (config.scheduledDispatches?.enabled && !scheduleService) {
+    throw new Error('IM runtime scheduledDispatches requires @deepseek-ai/dsh-schedule, but ctx.schedule is unavailable')
+  }
   const lease = await ImWriterLease.acquire(config.stateDirectory)
   let session: TenantIpcSession | undefined
   let server: TenantIpcServer | undefined
   let roomTlsServer: ParticipantRoomTlsServer | undefined
   let runtime: TenantRuntimeService | undefined
+  let scheduledController: ScheduledDispatchController | undefined
   let provider: TenantAgentSessionProvider | undefined
   let approvals: TenantApprovalBroker | undefined
   let questions: TenantQuestionBroker | undefined
@@ -247,6 +281,7 @@ export async function apply(ctx: Context, rawConfig: RuntimePluginRawConfig): Pr
     if (closing) return closing
     closing = releaseAfterQuiescence(async () => {
       const drains: Promise<unknown>[] = []
+      scheduledController?.detachOutboundSink()
       if (approvals) drains.push(approvals.close())
       if (questions) drains.push(questions.close())
       if (roomTlsServer) drains.push(roomTlsServer.close())
@@ -377,8 +412,11 @@ export async function apply(ctx: Context, rawConfig: RuntimePluginRawConfig): Pr
         config.publication ? (config.team?.participantChats ?? []) : [],
         {
           reconcileConfiguredGrants: Boolean(config.publication),
-          ...(groupDmRouter !== undefined
-            ? { resolveDynamicDmChat: person => groupDmRouter.activeDmChatFor(person) }
+          ...(groupDmRouter !== undefined || config.scheduledDispatches?.enabled
+            ? {
+              resolveDynamicDmChat: person => groupDmRouter?.activeDmChatFor(person)
+                ?? scheduledController?.activeDmChatFor(person),
+            }
             : {}),
         },
       )
@@ -664,6 +702,27 @@ export async function apply(ctx: Context, rawConfig: RuntimePluginRawConfig): Pr
     await service.resumePendingFlows()
     // A stopped process can leave an admitted receipt after the session log already records the abort.
     await service.settleDurableReceipts()
+    if (config.scheduledDispatches?.enabled && scheduleService && config.assistant && config.project) {
+      const configuredGroupChats = [
+        ...(config.team?.groupChatId ? [config.team.groupChatId] : []),
+        ...(config.groupToDm?.groupChatId ? [config.groupToDm.groupChatId] : []),
+      ]
+      const primaryOperatorId = config.operatorIds[0]
+      if (primaryOperatorId === undefined) throw new Error('Scheduled dispatches require at least one configured operatorId')
+      scheduledController = await ScheduledDispatchController.open({
+        domain: await facility.open(scheduledDispatchDomainSpec),
+        config: config.scheduledDispatches,
+        scheduleService,
+        executor: service.createScheduledTargetExecutor(configuredGroupChats),
+        defaultOperatorId: primaryOperatorId,
+        groupDm: groupDmRouter,
+        fallbackPrivateBinding: {
+          person: config.assistant.person,
+          dmChatId: config.assistant.chatId,
+        },
+      })
+      service.attachScheduledDispatchController(scheduledController)
+    }
     let handler: TenantRuntimeIpcHandler = service
     if (config.interactions) {
       approvals = new TenantApprovalBroker(ctx, { ...service.config, maxTrackedCalls: config.interactions.maxTrackedCalls },

@@ -19,7 +19,7 @@ import type {
   DeliveryRetentionBounds, ScheduleCatalogEntry, ScheduleCreateRequest, ScheduleDeliveryHistoryRequest,
   ScheduleDeliveryHistoryResult, ScheduleListRequest, ScheduleListResult, ScheduleTargetRequest, ScheduleTarget,
   ScheduleViewRequest, ScheduleViewResult, ScheduleEditRequest, ScheduleEditResult, ScheduleRunRequest,
-  ScheduleRunResult, ScheduleDeleteInactiveResult,
+  ScheduleRunResult, ScheduleDeleteInactiveResult, ScheduleOccurrenceDispatcher,
 } from './types.ts'
 
 
@@ -104,7 +104,7 @@ const DEFAULT_DELIVERY_HISTORY_RECORDS = 200
  * service is the plugin that registers that listener.
  */
 export class ScheduleService extends TypertRemoteService {
-  static inject = ['agents', 'sessions', 'storageDomain', 'sessionController', 'sessionPersistence']
+  static inject = ['agents', 'sessions', 'storageDomain', 'sessionPersistence']
 
   static Config: z<Config> = z.object({
     deliveryHistoryDays: z.number().step(1).min(1).max(3650).default(DEFAULT_DELIVERY_HISTORY_DAYS),
@@ -115,6 +115,7 @@ export class ScheduleService extends TypertRemoteService {
   private readonly retention: DeliveryRetentionBounds
   private readonly ready: Promise<Domain<typeof scheduleDomain>>
   private readonly initialized: PromiseLike<unknown>
+  private readonly dispatchers = new Map<string, ScheduleOccurrenceDispatcher>()
   private chain: Promise<unknown> = Promise.resolve()
   private runtime!: ScheduleRuntime
   private stopping = false
@@ -167,7 +168,7 @@ export class ScheduleService extends TypertRemoteService {
           await tasks.put(task.record.id, task)
           this.emitChanged()
         },
-        this.retention, () => { this.emitChanged() })
+        this.retention, () => { this.emitChanged() }, this.dispatchers)
       this.runtime = runtime
       runtime.requestDrive()
       return cleanup
@@ -219,6 +220,31 @@ export class ScheduleService extends TypertRemoteService {
     await this.initialized
   }
 
+  /**
+   * Register an external occurrence dispatcher for tasks tagged with `dispatcherId`.
+   * Recomputes timers immediately so overdue tasks bound to this dispatcher wake up.
+   * @param dispatcherId - Trimmed non-empty dispatcher namespace.
+   * @param dispatcher - Callback delivering each due occurrence and returning its receipt.
+   * @returns Disposer unregistering this dispatcher.
+   */
+  registerOccurrenceDispatcher(dispatcherId: string, dispatcher: ScheduleOccurrenceDispatcher): () => void {
+    if (typeof dispatcherId !== 'string' || dispatcherId.length === 0 || dispatcherId.trim() !== dispatcherId) {
+      throw new ScheduleInputError('invalid_rule', 'dispatcherId must be a trimmed non-empty string.')
+    }
+    if (this.dispatchers.has(dispatcherId)) {
+      throw new Error(`Schedule dispatcher "${dispatcherId}" is already registered`)
+    }
+    this.dispatchers.set(dispatcherId, dispatcher)
+    // registerOccurrenceDispatcher may be invoked once runtime is live; wake timers immediately.
+    // oxlint-disable-next-line typescript/no-unnecessary-condition -- runtime is assigned asynchronously during Service.init.
+    this.runtime?.requestDrive()
+    return () => {
+      if (this.dispatchers.get(dispatcherId) === dispatcher) {
+        this.dispatchers.delete(dispatcherId)
+      }
+    }
+  }
+
   /** Create a task for a human caller without manufacturing an acting Session.
    * @param request - Content, timing, and optional destination.
    * @param signal - Cancellation before persistence.
@@ -238,8 +264,12 @@ export class ScheduleService extends TypertRemoteService {
    */
   async create(request: ScheduleCreateRequest, actor?: Session, signal?: AbortSignal): Promise<ScheduleCatalogEntry> {
     this.validateActor(actor)
-    if (Object.keys(request).some(key => !['title', 'prompt', 'timing', 'target'].includes(key))) {
+    if (Object.keys(request).some(key => !['title', 'prompt', 'timing', 'target', 'dispatcherId'].includes(key))) {
       throw new ScheduleInputError('invalid_selector', 'Exactly one typed timing is required; create accepts title, prompt, timing and target only.')
+    }
+    if (request.dispatcherId !== undefined
+      && (typeof request.dispatcherId !== 'string' || request.dispatcherId.length === 0 || request.dispatcherId.trim() !== request.dispatcherId)) {
+      throw new ScheduleInputError('invalid_rule', 'dispatcherId must be a trimmed non-empty string.')
     }
     signal?.throwIfAborted()
     const now = Date.now()
@@ -253,6 +283,7 @@ export class ScheduleService extends TypertRemoteService {
       signal?.throwIfAborted()
       const createdAt = new Date(now).toISOString()
       const task = scheduleTaskSchema.parse({ record, target, status: 'active', createdAt, updatedAt: createdAt,
+        ...(request.dispatcherId === undefined ? {} : { dispatcherId: request.dispatcherId }),
         involvedSessionIds: this.involved(actor, target),
         deliveryHistory: { records: [], earlierRecordsUnavailable: false },
       })
@@ -406,6 +437,7 @@ export class ScheduleService extends TypertRemoteService {
 
   private entry(task: ScheduleTask): ScheduleCatalogEntry {
     return { ...task.record, target: task.target, status: task.status, involvedSessionIds: [...task.involvedSessionIds],
+      ...(task.dispatcherId === undefined ? {} : { dispatcherId: task.dispatcherId }),
       ...(task.createdAt === undefined ? {} : { createdAt: task.createdAt }),
       ...(task.updatedAt === undefined ? {} : { updatedAt: task.updatedAt }),
       ...(task.lastDelivery === undefined ? {} : { lastDelivery: task.lastDelivery }),

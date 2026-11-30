@@ -7,6 +7,7 @@ import type {} from '@deepseek-ai/dsh-client-ui-session/client'
 import type { SessionBinding } from '@deepseek-ai/dsh-api-session-controller/client'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import { ChatNodeModel } from './chat-node/model.ts'
+import { HarnessLayersModel } from './harness-layers/model.ts'
 import { SessionLogModel } from './session-log/model.ts'
 import { sessionLogChatTarget } from './session-log/chat-target.ts'
 import { SessionInspectorView, type SessionInspectorInjected } from './View.tsx'
@@ -40,8 +41,11 @@ export function registerInspectorTab(ctx: Context): void {
         const conversation = ctx.uiConversation.binding(binding)
         const chat = new ChatNodeModel(conversation)
         const log = new SessionLogModel(binding.eventSource)
+        const layers = new HarnessLayersModel(binding.eventSource)
         const chatRoot = () => ctx.uiSession.adapter.current.getSnapshot().key === sessionId ? mainChatRoot() : undefined
-        sources = { hooks: { chatRows: chat, logRows: log }, keyedHooks: { chatRecord: chat.row, logRecord: log.row },
+        sources = {
+          hooks: { chatRows: chat, logRows: log, layersSummary: layers },
+          keyedHooks: { chatRecord: chat.row, logRecord: log.row },
           chatRoot, pickChat: (owner, picked, cancelled) => {
             if (disposed) return undefined
             activePicker?.cancel()

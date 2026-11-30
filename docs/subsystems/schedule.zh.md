@@ -417,6 +417,8 @@ type ScheduleDeliveryHistoryResult = ScheduleDeliveryHistoryPage | ScheduleDeliv
 type ScheduleCatalogEntry = ScheduleRecord & {
   /** Destination of the next delivery. */
   readonly target: ScheduleTarget
+  /** Optional external occurrence dispatcher namespace owning delivery for this task. */
+  readonly dispatcherId?: string
   /** Creating/editing Agent Sessions and existing or reserved destinations; fresh `new` destinations are excluded. */
   readonly involvedSessionIds: SessionId[]
   /** Only `active` tasks have a timer obligation; `paused` and `ended` tasks stay visible. */
@@ -448,6 +450,8 @@ interface ScheduleCreateRequest {
   readonly timing: ScheduleTiming
   /** Delivery destination; omission creates one Session at first delivery and reuses it. */
   readonly target?: ScheduleTargetRequest
+  /** Optional registered external occurrence dispatcher namespace owning delivery instead of Session followup. */
+  readonly dispatcherId?: string
 }
 ```
 

@@ -9901,6 +9901,9 @@ importers:
       '@deepseek-ai/dsh-experimental-im-dingtalk':
         specifier: workspace:*
         version: link:../im-dingtalk
+      '@deepseek-ai/dsh-schedule':
+        specifier: workspace:*
+        version: link:../../schedule/schedule
       '@deepseek-ai/dsh-session-persistence':
         specifier: workspace:*
         version: link:../../session/session-persistence

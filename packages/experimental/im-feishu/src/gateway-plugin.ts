@@ -404,6 +404,7 @@ export async function apply(
   const startedMs = Date.now()
   let transport: FeishuTransport | DingTalkTransport | undefined
   let feishuChannel: FeishuTransport | undefined
+  let detachScheduledSink: (() => void) | undefined
   let ingress: IngressService | undefined
   let interactions: InteractionIngress | undefined
   let headlessCardChannel: DurableHeadlessCardChannel | undefined
@@ -461,6 +462,8 @@ export async function apply(
         try { await ledger.markStopping() } catch (error) { registrationErrors.push(error) }
       }
       const work: Promise<unknown>[] = []
+      detachScheduledSink?.()
+      detachScheduledSink = undefined
       if (transport) work.push(transport.close().finally(() => { ingressConnected = false }))
       if (headlessCardChannel) work.push(headlessCardChannel.close())
       if (interactions) work.push(interactions.close())
@@ -707,6 +710,15 @@ export async function apply(
       ingressConnected = true
     } else {
       ingressConnected = true
+    }
+    if (boundFeishu) {
+      detachScheduledSink = runtime.attachScheduledOutboundSink({
+        verifyPrivateDmChat: params => boundFeishu.verifyPrivateDmChat(params),
+        sendPrivateDm: async (request) => {
+          const sent = await boundFeishu.sendTextMessage({ chatId: request.chatId, text: request.text })
+          return { messageId: sent.messageId }
+        },
+      })
     }
 
     const service = ingress

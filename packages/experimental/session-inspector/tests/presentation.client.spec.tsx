@@ -7,6 +7,7 @@ import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
 import { bindSnapshotSelector, makeTranslate, sessionSnapshot } from '@deepseek-ai/dsh-client-test-runtime'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import { SessionInspectorView, type SessionInspectorProps } from '../src/client/views/View.tsx'
+import { summarizeHarnessLayers } from '../src/client/views/harness-layers/model.ts'
 import type { InspectorChatTarget, InspectorObjectReference } from '../src/client/views/objects.ts'
 import type { InspectorRecord, InspectorRow } from '../src/client/views/table-model.ts'
 import { en } from '../src/client/locales.ts'
@@ -39,8 +40,10 @@ it('switches presentation in one table and follows a linked node through its col
     ['target', { type: 'target-type', identity: 'target', location: '', value: target }],
   ])
   const log = createSnapshotStore<readonly InspectorRow[]>([{ key: 'event', depth: 0 }])
+  const layers = createSnapshotStore(summarizeHarnessLayers({ entries: [], hasMore: false, revision: 0, change: { kind: 'replace', entries: [] } }))
   const props: SessionInspectorProps = {
     useChatRows: bindSnapshotSelector(rows), useLogRows: bindSnapshotSelector(log),
+    useLayersSummary: bindSnapshotSelector(layers),
     useChatRecord: ((key: string) => records.get(key)),
     useLogRecord: (() => ({ type: 'session/event', identity: '1', location: '', value: { text: 'log data' } })),
     useSession: bindSnapshotSelector(createSnapshotStore(sessionSnapshot('presentation-session' as SessionId))),

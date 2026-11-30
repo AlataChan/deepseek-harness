@@ -11,7 +11,13 @@ declare module '@deepseek-ai/dsh-llm' {
 import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-api-session-controller'
 import { isRecurringScheduleRecord, renderReminderFraming, renderRecurringReminderBatchFraming, resolveRecurringOccurrence } from './domain.ts'
-import type { DeliveryRetentionBounds, RecurringScheduleRecord, ScheduleId, ScheduleExecutionPendingResult } from './types.ts'
+import type {
+  DeliveryRetentionBounds,
+  RecurringScheduleRecord,
+  ScheduleExecutionPendingResult,
+  ScheduleId,
+  ScheduleOccurrenceDispatcher,
+} from './types.ts'
 import type { ScheduleTask } from './storage.ts'
 import { appendDelivery } from './delivery-history.ts'
 
@@ -31,6 +37,9 @@ export class ScheduleRuntime {
    * @param tasks - Current durable tasks.
    * @param transact - Serialize delivery against management writes.
    * @param commit - Persist task status, target, receipt, and history together after durable inbox delivery.
+   * @param retention - Delivery history retention bounds.
+   * @param changed - Optional catalog change notifier.
+   * @param dispatchers - Optional named external occurrence dispatchers shared with ScheduleService.
    */
   constructor(
     private readonly ctx: Context,
@@ -39,6 +48,7 @@ export class ScheduleRuntime {
     private readonly commit: (task: ScheduleTask) => Promise<void>,
     private readonly retention: DeliveryRetentionBounds,
     private readonly changed?: () => void,
+    private readonly dispatchers: ReadonlyMap<string, ScheduleOccurrenceDispatcher> = new Map(),
   ) {}
 
   /**
@@ -100,6 +110,34 @@ export class ScheduleRuntime {
       const task = this.tasks().find(value => value.record.id === id)
       if (task === undefined) return undefined
       if (this.executing.has(id)) return { id, code: 'schedule_execution_pending' }
+      if (task.dispatcherId !== undefined) {
+        const dispatcher = this.dispatchers.get(task.dispatcherId)
+        if (dispatcher === undefined) {
+          throw new Error(`Schedule dispatcher "${task.dispatcherId}" is not registered`)
+        }
+        const occurrenceAt = new Date(Date.now()).toISOString()
+        const receipt = await dispatcher({
+          scheduleId: task.record.id,
+          dispatcherId: task.dispatcherId,
+          record: task.record,
+          occurrenceAt,
+          manual: true,
+        }, signal)
+        const deliveredAt = new Date(Date.now()).toISOString()
+        const result: ScheduleTask = {
+          ...task,
+          updatedAt: this.revision(task),
+          ...appendDelivery(task, {
+            scheduledAt: task.record.scheduledAt,
+            deliveredAt,
+            messageId: receipt.messageId,
+            targetSessionId: receipt.targetSessionId,
+          }, this.retention),
+        }
+        await this.commit(result)
+        this.requestDrive()
+        return result
+      }
       const { task: prepared, agent } = await this.resolveTarget(task, signal)
       signal?.throwIfAborted()
       const message = createUserMessage({ content: [{ type: 'text', text: isRecurringScheduleRecord(task.record)
@@ -142,6 +180,10 @@ export class ScheduleRuntime {
   }
 
   private async resolveTarget(task: ScheduleTask, signal?: AbortSignal) {
+    const sessionController = this.ctx.get('sessionController')
+    if (sessionController === undefined) {
+      throw new Error('Schedule Session delivery requires sessionController')
+    }
     let prepared = task
     let sessionId: SessionId
     if (task.target.kind === 'session') sessionId = task.target.sessionId
@@ -154,11 +196,11 @@ export class ScheduleRuntime {
         await this.commit(prepared)
       }
       // create adopts the reserved identity idempotently after a create-before-prompt crash.
-      await this.ctx.sessionController.create({ sessionId, ...task.target.create })
+      await sessionController.create({ sessionId, ...task.target.create })
     }
     signal?.throwIfAborted()
     if (this.ctx.get('workspaceRegistry')?.archivedSessionIds.includes(sessionId)) throw new Error('The target Session is archived')
-    const resolved = await this.ctx.sessionController.resolveAgent(sessionId)
+    const resolved = await sessionController.resolveAgent(sessionId)
     if ('error' in resolved) throw resolved.error
     return { task: prepared, agent: resolved.agent }
   }
@@ -177,8 +219,62 @@ export class ScheduleRuntime {
     for (const task of due) {
       if (this.stopping) return
       if (handled.has(task.record.id)) continue
+      if (task.dispatcherId !== undefined) {
+        handled.add(task.record.id)
+        const dispatcher = this.dispatchers.get(task.dispatcherId)
+        if (dispatcher === undefined) {
+          failed.add(task.record.id)
+          continue
+        }
+        try {
+          const now = Date.now()
+          const occurrence = isRecurringScheduleRecord(task.record)
+            ? resolveRecurringOccurrence(task.record, now)
+            : undefined
+          const occurrenceAt = occurrence?.occurrenceAt ?? task.record.scheduledAt
+          const receipt = await dispatcher({
+            scheduleId: task.record.id,
+            dispatcherId: task.dispatcherId,
+            record: task.record,
+            occurrenceAt,
+            manual: false,
+          })
+          const deliveredAt = new Date(Date.now()).toISOString()
+          if (occurrence === undefined) {
+            await this.commit({
+              ...task,
+              status: 'ended',
+              updatedAt: this.revision(task),
+              ...appendDelivery(task, {
+                scheduledAt: occurrenceAt,
+                deliveredAt,
+                messageId: receipt.messageId,
+                targetSessionId: receipt.targetSessionId,
+              }, this.retention),
+            })
+          } else {
+            await this.commit({
+              ...task,
+              updatedAt: this.revision(task),
+              record: { ...task.record, scheduledAt: occurrence.nextScheduledAt ?? occurrence.occurrenceAt },
+              status: occurrence.nextScheduledAt === undefined ? 'ended' : 'active',
+              ...appendDelivery(task, {
+                scheduledAt: occurrence.occurrenceAt,
+                deliveredAt,
+                messageId: receipt.messageId,
+                targetSessionId: receipt.targetSessionId,
+              }, this.retention),
+            })
+          }
+        } catch (error: unknown) {
+          if (Date.parse(task.record.scheduledAt) <= Date.now()) failed.add(task.record.id)
+          this.ctx.logger.warn(`schedule: reminders ${JSON.stringify([task.record.id])} were not acknowledged: ${String(error)}`)
+        }
+        continue
+      }
       const group = isRecurringScheduleRecord(task.record) && task.target.kind === 'session'
-        ? due.filter(candidate => candidate.target.kind === 'session' && task.target.kind === 'session'
+        ? due.filter(candidate => candidate.dispatcherId === undefined && candidate.target.kind === 'session'
+          && task.target.kind === 'session'
           && candidate.target.sessionId === task.target.sessionId && isRecurringScheduleRecord(candidate.record))
         : [task]
       for (const member of group) handled.add(member.record.id)
