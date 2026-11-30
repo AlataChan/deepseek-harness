@@ -1444,6 +1444,56 @@ describe('Octopus Institution Standing Team Routing (Stage 0 & Stage 1)', { time
 
       const unboundDoc = (await h.ctx.agentTeams.listInstitutionSquads()).find(row => row.id === 'document')!
       expect(unboundDoc.activeRoster).toBeUndefined()
+
+      // 4. Non-retired adopted seat with no active runtime session must NOT appear or count as active.
+      const observerProfile = await h.assistants.createProfile({
+        name: '未启动观察员',
+        responsibility: '仅在启动后加入',
+        avatar: 'character:glasses',
+      })
+      await h.assistants.createSeat({
+        teamId: adopted.team.id,
+        profileId: observerProfile.id,
+        name: 'observer',
+        role: 'teammate',
+        duty: '仅在启动后加入',
+      })
+      const withUnprovisioned = (await h.ctx.agentTeams.listInstitutionSquads('ws-owner')).find(row => row.id === 'document')!
+      const withUnprovisionedTeammates = (withUnprovisioned.activeRoster ?? []).filter(member => member.role === 'teammate')
+      expect(withUnprovisionedTeammates.map(member => member.name)).toEqual(['reviewer', 'drafter', 'archivist'])
+      expect(withUnprovisionedTeammates.some(member => member.name === 'observer')).toBe(false)
+
+      // 5. Replacing a seat's runtime instance must switch to the new real SessionId and never reintroduce the old ID.
+      const drafterSeat = adoptedSeats.find(seat => seat.name === 'drafter')!
+      const replacementDrafter = await h.ctx.agentLoop.create(
+        SessionId('roster-drafter-replacement'),
+        { provider: 'mock', model: 'mock' },
+        { cwd: wsOwner },
+      )
+      await h.ctx.sessions.flush(replacementDrafter.session)
+      await h.assistants.bindSeatSession(drafterSeat.id, replacementDrafter.id)
+
+      const afterReplace = (await h.ctx.agentTeams.listInstitutionSquads('ws-owner')).find(row => row.id === 'document')!
+      const afterReplaceTeammates = (afterReplace.activeRoster ?? []).filter(member => member.role === 'teammate')
+      expect(afterReplaceTeammates.map(member => member.id)).toContain(replacementDrafter.id)
+      expect(afterReplaceTeammates.map(member => member.id)).not.toContain(seededIds['drafter'])
+      expect(afterReplaceTeammates).toHaveLength(3)
+
+      // 6. Retiring every remaining active teammate preserves a defined, empty authoritative activeRoster
+      //    so Home distinguishes an established zero-active squad from an unstarted configured preview.
+      for (const seat of await h.assistants.listSeats(adopted.team.id)) {
+        if (seat.role === 'teammate' && seat.retiredAt === undefined) {
+          await h.assistants.retireSeat(seat.id)
+        }
+      }
+      const allRetiredOwner = (await h.ctx.agentTeams.listInstitutionSquads('ws-owner')).find(row => row.id === 'document')!
+      expect(allRetiredOwner.established).toBe(true)
+      expect(allRetiredOwner.activeRoster).toBeDefined()
+      expect(allRetiredOwner.activeRoster?.filter(member => member.role === 'teammate')).toEqual([])
+
+      // Workspace isolation still holds when all seats are retired.
+      const allRetiredOther = (await h.ctx.agentTeams.listInstitutionSquads('ws-other')).find(row => row.id === 'document')!
+      expect(allRetiredOther.activeRoster).toBeUndefined()
     } finally {
       await h.dispose()
     }

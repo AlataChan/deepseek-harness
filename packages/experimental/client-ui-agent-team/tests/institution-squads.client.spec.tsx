@@ -432,4 +432,52 @@ describe('InstitutionSquads', () => {
     expect(caseCharacters).toEqual(['curl', 'bob'])
     sessionStorage.clear()
   })
+
+  it('shows zero active seats and no preview portraits for an established authorized squad with an empty activeRoster', async () => {
+    const leadId = 'session-all-retired-lead' as SessionId
+    const rows: InstitutionSquadView[] = [
+      {
+        id: 'document',
+        displayName: '文书组',
+        displayNameEn: 'Document squad',
+        established: true,
+        leadSessionId: leadId,
+        workspaceAllowed: true,
+        activeRoster: [
+          { id: leadId, name: 'lead', role: 'lead', institutionSeat: 'lead' },
+        ],
+        seats: [
+          { name: 'archivist', title: '资料员', titleEn: 'Archivist', duty: 'duty' },
+          { name: 'drafter', title: '文书员', titleEn: 'Drafter', duty: 'duty' },
+          { name: 'metric-checker', title: '指标核对员', titleEn: 'Metric checker', duty: 'duty' },
+          { name: 'reviewer', title: '审核员', titleEn: 'Reviewer', duty: 'duty' },
+        ],
+      },
+      {
+        id: 'case',
+        displayName: '案例组',
+        displayNameEn: 'Case squad',
+        established: false,
+        seats: [
+          { name: 'notetaker', title: '记录整理员', titleEn: 'Notetaker', duty: 'duty' },
+          { name: 'redactor', title: '脱敏员', titleEn: 'Redactor', duty: 'duty' },
+        ],
+      },
+    ]
+
+    const view = render(<InstitutionSquads {...props({ rows })} />)
+    await waitFor(() => { expect(screen.getByText('文书组')).toBeTruthy() })
+
+    // Established all-retired squad does NOT revert to the 4-seat configured preview.
+    const docCard = view.container.querySelector('[data-squad-card="document"]')!
+    expect(docCard.textContent).toContain('0 个座位')
+    expect(docCard.querySelector('[data-squad-roster="document"]')).toBeNull()
+    expect(docCard.querySelectorAll('img[data-room-character]')).toHaveLength(0)
+
+    // Genuinely unstarted squad still shows its configured preview.
+    const caseCard = view.container.querySelector('[data-squad-card="case"]')!
+    expect(caseCard.textContent).toContain('2 个座位')
+    expect(Array.from(caseCard.querySelectorAll('img[data-room-character]'))
+      .map(img => img.getAttribute('data-room-character'))).toEqual(['curl', 'bob'])
+  })
 })

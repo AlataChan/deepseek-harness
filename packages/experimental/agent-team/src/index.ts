@@ -635,6 +635,7 @@ export class TeamService extends TypertRemoteService {
       const nextRoutes: Record<string, TeamRouteInfo | undefined> = {}
       const actualRoutes: Record<string, TeamRouteInfo | undefined> = {}
       const runtimeRoster: InstitutionSquadRosterMember[] = []
+      const nonActiveRuntimeIds = new Set<string>()
       let boundWorkspacePath: string | undefined
       if (leadId !== undefined) {
         const live = this.ctx.agents.get(SessionId(leadId))
@@ -654,7 +655,10 @@ export class TeamService extends TypertRemoteService {
             }
             if (member.nextRoute !== undefined) nextRoutes[member.name] = member.nextRoute
             if (member.lastActualRoute !== undefined) actualRoutes[member.name] = member.lastActualRoute
-            if (member.status === 'failed' || member.status === 'provisioning') continue
+            if (member.status === 'failed' || member.status === 'provisioning') {
+              nonActiveRuntimeIds.add(member.id)
+              continue
+            }
             const seat = squad.seats.find(candidate => candidate.name === member.name)?.name
             runtimeRoster.push({
               id: member.id,
@@ -684,7 +688,10 @@ export class TeamService extends TypertRemoteService {
               const coldRoutes = await this.roster.readColdRouteSnapshot(member.id)
               if (coldRoutes.nextRoute !== undefined) nextRoutes[member.name] = coldRoutes.nextRoute
               if (coldRoutes.lastActualRoute !== undefined) actualRoutes[member.name] = coldRoutes.lastActualRoute
-              if (member.phase !== 'active') continue
+              if (member.phase !== 'active') {
+                nonActiveRuntimeIds.add(member.id)
+                continue
+              }
               const seat = squad.seats.find(candidate => candidate.name === member.name)?.name
               runtimeRoster.push({
                 id: member.id,
@@ -698,13 +705,20 @@ export class TeamService extends TypertRemoteService {
       }
       const gov = await this.governanceProvider?.projectSquad?.(squad.id, workspaceId)
       let activeRoster: InstitutionSquadRosterMember[] | undefined
-      if (workspaceId !== undefined && gov?.workspaceAllowed === true) {
+      if (leadId !== undefined && workspaceId !== undefined && gov?.workspaceAllowed === true) {
         const inactive = new Set(gov.inactiveMemberIds ?? [])
+        const retiredNames = new Set(gov.retiredSeatNames ?? [])
+        const activeByName = gov.activeInstanceBySeatName
         const resolved: InstitutionSquadRosterMember[] = []
         const seenIds = new Set<string>()
         const seenNames = new Set<string>()
         for (const member of runtimeRoster) {
-          if (member.role === 'teammate' && inactive.has(member.id)) continue
+          if (member.role === 'teammate') {
+            if (inactive.has(member.id) || retiredNames.has(member.name)) continue
+            if (activeByName !== undefined && Object.hasOwn(activeByName, member.name)) {
+              if (activeByName[member.name] !== member.id) continue
+            }
+          }
           const appearance = this.ctx.bail('agent-teams/profile-appearance', SessionId(member.id))
             ?? member.appearance
             ?? (member.role === 'lead' ? gov.leadAppearance : gov.seatAppearances?.[member.name])
@@ -722,14 +736,20 @@ export class TeamService extends TypertRemoteService {
             seenIds.add(adopted.id)
             continue
           }
-          if (inactive.has(adopted.id) || seenIds.has(adopted.id) || seenNames.has(adopted.name)) continue
+          if (
+            inactive.has(adopted.id)
+            || nonActiveRuntimeIds.has(adopted.id)
+            || seenIds.has(adopted.id)
+            || seenNames.has(adopted.name)
+          ) continue
           seenIds.add(adopted.id)
           seenNames.add(adopted.name)
           resolved.push(adopted)
         }
-        if (resolved.some(member => member.role === 'teammate')) {
-          activeRoster = resolved
-        }
+        // Always emit the authoritative workspace-scoped roster for an established,
+        // authorized squad (even when zero active teammates remain) so Home distinguishes
+        // an empty active roster from an unstarted configured preview.
+        activeRoster = resolved
       }
       const mergedContext: ProjectInstitutionSquadContext = {
         nextRoutes: { ...nextRoutes, ...gov?.nextRoutes },

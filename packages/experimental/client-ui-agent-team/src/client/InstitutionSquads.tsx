@@ -181,8 +181,9 @@ function resolveSquadPortraits(
   t: InstitutionSquadsProps['t'],
 ): readonly SquadPortraitEntry[] {
   const active = row.activeRoster
-  const activeTeammates = active?.filter(member => member.role === 'teammate') ?? []
-  if (active !== undefined && activeTeammates.length > 0) {
+  if (active !== undefined) {
+    const activeTeammates = active.filter(member => member.role === 'teammate')
+    if (activeTeammates.length === 0) return []
     const hasLead = active.some(member => member.role === 'lead')
     const roomMembers: readonly { readonly id: string; readonly role: 'lead' | 'teammate' }[] = hasLead
       ? active

@@ -4588,12 +4588,22 @@ export class AssistantService extends TypertRemoteService {
     let leadAppearance: TeamProfileAppearance | undefined
     const seatAppearances: Record<string, TeamProfileAppearance | undefined> = {}
     const inactiveMemberIds = new Set<string>()
+    const activeInstanceBySeatName: Record<string, string | undefined> = {}
+    const retiredSeatNames = new Set<string>()
     const activeRoster: InstitutionSquadRosterMember[] = []
     if (workspaceAllowed === true && team !== undefined) {
       const toAppearance = (profile: AssistantProfile | undefined): TeamProfileAppearance | undefined =>
         profile === undefined
           ? undefined
           : { id: profile.id, ...(profile.avatar === undefined ? {} : { avatar: profile.avatar }) }
+
+      const hasLiveOrPersistedSession = async (sessionId: SessionId): Promise<boolean> => {
+        if (this.sessions?.get(sessionId) !== undefined || this.agents?.get(sessionId) !== undefined) {
+          return true
+        }
+        if (this.sessionPersistence === undefined) return false
+        return await this.sessionPersistence.stat(sessionId) !== undefined
+      }
 
       const coordinator = this.getProfileSync(team.coordinatorProfileId)
       leadAppearance = toAppearance(coordinator)
@@ -4607,10 +4617,16 @@ export class AssistantService extends TypertRemoteService {
         })
       }
 
-      for (const seat of this.listSeatsSync(team.id)) {
+      const allSeats = this.listSeatsSync(team.id)
+      const activeSeatNames = new Set(
+        allSeats.filter(seat => seat.role === 'teammate' && seat.retiredAt === undefined).map(seat => seat.name),
+      )
+
+      for (const seat of allSeats) {
         if (seat.retiredAt !== undefined) {
           if (seat.activeInstanceId !== undefined) inactiveMemberIds.add(String(seat.activeInstanceId))
           for (const instanceId of seat.runtimeInstances) inactiveMemberIds.add(String(instanceId))
+          if (seat.role === 'teammate' && !activeSeatNames.has(seat.name)) retiredSeatNames.add(seat.name)
           continue
         }
         for (const instanceId of seat.runtimeInstances) {
@@ -4621,9 +4637,14 @@ export class AssistantService extends TypertRemoteService {
           ?? (seat.activeInstanceId !== undefined ? this.getBoundProfileSync(seat.activeInstanceId) : undefined)
         const appearance = toAppearance(profile)
         if (appearance !== undefined) seatAppearances[seat.name] = appearance
+        if (seat.activeInstanceId === undefined || !(await hasLiveOrPersistedSession(seat.activeInstanceId))) {
+          activeInstanceBySeatName[seat.name] = undefined
+          continue
+        }
+        activeInstanceBySeatName[seat.name] = String(seat.activeInstanceId)
         const institutionSeat = squadDef.seats.find(candidate => candidate.name === seat.name)?.name
         activeRoster.push({
-          id: String(seat.activeInstanceId ?? seat.id),
+          id: String(seat.activeInstanceId),
           name: seat.name,
           role: 'teammate',
           ...(institutionSeat === undefined ? {} : { institutionSeat }),
@@ -4644,7 +4665,9 @@ export class AssistantService extends TypertRemoteService {
       ...(leadAppearance !== undefined ? { leadAppearance } : {}),
       ...(Object.keys(seatAppearances).length > 0 ? { seatAppearances } : {}),
       ...(inactiveMemberIds.size > 0 ? { inactiveMemberIds: [...inactiveMemberIds] } : {}),
-      ...(activeRoster.some(member => member.role === 'teammate') ? { activeRoster } : {}),
+      ...(Object.keys(activeInstanceBySeatName).length > 0 ? { activeInstanceBySeatName } : {}),
+      ...(retiredSeatNames.size > 0 ? { retiredSeatNames: [...retiredSeatNames] } : {}),
+      ...(workspaceAllowed === true && team !== undefined ? { activeRoster } : {}),
     }
   }
 

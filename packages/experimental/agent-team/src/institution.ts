@@ -279,6 +279,10 @@ export interface ProjectInstitutionSquadContext {
   readonly activeRoster?: readonly InstitutionSquadRosterMember[]
   /** Retired or historical session IDs excluded from active roster derivation. */
   readonly inactiveMemberIds?: readonly string[]
+  /** Authoritative active runtime instance per non-retired adopted teammate seat (`undefined` when unprovisioned). */
+  readonly activeInstanceBySeatName?: Readonly<Record<string, string | undefined>>
+  /** Seat names whose adopted seat is retired (no active seat shares that name). */
+  readonly retiredSeatNames?: readonly string[]
   /** Coordinator profile appearance resolved by governance when authorized. */
   readonly leadAppearance?: TeamProfileAppearance
   /** Active seat profile appearances by seat name resolved by governance when authorized. */
