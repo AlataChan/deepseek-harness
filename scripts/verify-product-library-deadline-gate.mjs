@@ -89,14 +89,15 @@ try {
 
   let mode = 'fast'
   const routesSeen = []
-  const thumbnailByteLengths = []
+  const thumbnailWrites = []
+  const storedThumbnails = new Map()
 
   server = createServer(async (req, res) => {
     routesSeen.push(req.url ?? '')
     const url = new URL(req.url ?? '/', 'http://127.0.0.1')
-    const respondJson = (body) => {
+    const respondJson = (body, status = 200) => {
       if (res.writableEnded || res.destroyed) return
-      res.writeHead(200, { 'content-type': 'application/json', connection: 'close' })
+      res.writeHead(status, { 'content-type': 'application/json', connection: 'close' })
       res.end(JSON.stringify(body))
     }
 
@@ -116,33 +117,66 @@ try {
 
     if (mode === 'slow-headers') {
       await delay(1500)
-      respondJson(url.pathname === '/api/open-artifact.types' ? { types: [] } : { artifacts: [] })
+      if (url.pathname === '/api/open-artifact.types') {
+        respondJson({ types: [] })
+      } else if (url.pathname === '/api/open-artifact.artifacts') {
+        respondJson({ artifacts: [] })
+      } else {
+        respondJson({ code: 'not_found', message: `unexpected slow-headers route ${url.pathname}` }, 404)
+      }
       return
     }
 
     if (mode === 'slow-open') {
       await delay(1500)
-      if (url.pathname === '/api/open-artifact.open') {
+      if (url.pathname === '/api/open-artifact.artifacts.open') {
         respondJson({ page_url: 'http://127.0.0.1:43210/a/art_late', url: 'http://127.0.0.1:43210/a/art_late' })
-      } else {
+      } else if (url.pathname === '/api/open-artifact.artifact') {
         respondJson({ id: 'art_late', title: 'Late Artifact', type: 'docs' })
+      } else {
+        respondJson({ code: 'not_found', message: `unexpected slow-open route ${url.pathname}` }, 404)
       }
       return
     }
 
-    if (url.pathname === '/api/open-artifact.thumbnail' && req.method === 'POST') {
+    if (url.pathname === '/api/open-artifact.artifacts.thumbnail' && req.method === 'POST') {
       const chunks = []
       for await (const chunk of req) chunks.push(chunk)
-      thumbnailByteLengths.push(Buffer.concat(chunks).byteLength)
-      respondJson({ thumbnail: 'v1' })
+      const bytes = Buffer.concat(chunks)
+      const id = url.searchParams.get('id') ?? ''
+      const version = url.searchParams.get('v') ?? ''
+      thumbnailWrites.push({
+        id,
+        version,
+        contentType: req.headers['content-type'] ?? '',
+        bytes: bytes.byteLength,
+      })
+      storedThumbnails.set(`${id}:${version}`, bytes)
+      respondJson({ thumbnail: `${version}-saved` })
       return
     }
 
-    if (url.pathname === '/api/open-artifact.types') {
+    if (url.pathname === '/api/open-artifact.artifacts.thumbnail' && req.method === 'GET') {
+      const key = `${url.searchParams.get('id') ?? ''}:${url.searchParams.get('v') ?? ''}`
+      const saved = storedThumbnails.get(key)
+      if (!saved) {
+        respondJson({ code: 'not_found', message: 'missing thumbnail' }, 404)
+        return
+      }
+      res.writeHead(200, { 'content-type': 'image/jpeg', connection: 'close' })
+      res.end(saved)
+      return
+    }
+
+    if (url.pathname === '/api/open-artifact.types' && req.method === 'GET') {
       respondJson({ types: [] })
       return
     }
-    respondJson({ artifacts: [{ id: 'art_fast_1', title: 'Fast Fixture', type: 'docs' }] })
+    if (url.pathname === '/api/open-artifact.artifacts' && req.method === 'GET') {
+      respondJson({ artifacts: [{ id: 'art_fast_1', title: 'Fast Fixture', type: 'docs' }] })
+      return
+    }
+    respondJson({ code: 'not_found', message: `unexpected fixture route ${req.method} ${url.pathname}` }, 404)
   })
   server.listen(0, '127.0.0.1')
   await once(server, 'listening')
@@ -261,7 +295,7 @@ try {
   await delay(50)
   assert.equal(stalledStreamCancelled, true, 'stalled response body stream must be cancelled on timeout')
 
-  // 7. Decoded thumbnail byte bound enforced over the real Typert wire codec (1024 accepted, 1025 rejected).
+  // 7. Decoded thumbnail byte bound enforced over the real Typert wire codec (1024 accepted and stored, 1025 rejected before dispatch).
   mode = 'fast'
   const exactJpeg = Buffer.alloc(config.maxThumbnailBytes, 0x22)
   exactJpeg.set([0xff, 0xd8, 0xff])
@@ -272,20 +306,38 @@ try {
     jpegBase64: exactJpeg.toString('base64'),
   })
   assert.equal(exactRes.result?.ok, true, `expected 1024-byte thumbnail to succeed: ${JSON.stringify(exactRes)}`)
-  assert.deepEqual(thumbnailByteLengths, [1024])
+  assert.equal(exactRes.result.value.status, 200)
+  assert.equal(JSON.parse(exactRes.result.value.body).thumbnail, 'v1-saved')
+  assert.deepEqual(thumbnailWrites, [{
+    id: 'art_thumb_1',
+    version: 'v1',
+    contentType: 'image/jpeg',
+    bytes: 1024,
+  }])
+  assert.deepEqual(storedThumbnails.get('art_thumb_1:v1'), exactJpeg)
+  const readBack = await invokeViaGateway({
+    operation: 'thumbnail',
+    id: 'art_thumb_1',
+    version: 'v1',
+  })
+  assert.equal(readBack.result?.ok, true, `expected stored thumbnail read-back to succeed: ${JSON.stringify(readBack)}`)
+  assert.equal(readBack.result.value.status, 200)
+  assert.equal(readBack.result.value.encoding, 'base64')
+  assert.equal(readBack.result.value.body, exactJpeg.toString('base64'))
 
   const overByOneJpeg = Buffer.alloc(config.maxThumbnailBytes + 1, 0x22)
   overByOneJpeg.set([0xff, 0xd8, 0xff])
   const overRes = await invokeViaGateway({
     operation: 'saveThumbnail',
     id: 'art_thumb_1',
-    version: 'v1',
+    version: 'v2',
     jpegBase64: overByOneJpeg.toString('base64'),
   })
   assert.equal(overRes.result?.ok, false)
   assert.equal(overRes.result.error.code, 'productLibrary/too-large')
   assert.equal(overRes.result.error.details.limitBytes, config.maxThumbnailBytes)
-  assert.deepEqual(thumbnailByteLengths, [1024], 'oversize thumbnail must never be dispatched to daemon')
+  assert.equal(thumbnailWrites.length, 1, 'oversize thumbnail must never be dispatched to daemon')
+  assert.equal(storedThumbnails.has('art_thumb_1:v2'), false, 'oversize thumbnail must never be stored')
 
   assert.deepEqual(unhandled, [], `unexpected unhandled rejections: ${String(unhandled)}`)
   console.log(JSON.stringify({
