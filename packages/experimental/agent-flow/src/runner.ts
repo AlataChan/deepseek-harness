@@ -123,12 +123,13 @@ export interface ChecklistFlowRunnerConfig extends SnapshotInventoryLimits {
   readonly executor: FlowExecutorMode
 }
 
-/** Input to start a new Qinghe checklist Flow run. */
+/** Input to start a new checklist Flow run. */
 export interface StartChecklistFlowInput {
   readonly runId?: FlowRunId | undefined
   readonly deliveryKey: string
   readonly taskId: string
   readonly projectCode: string
+  readonly projectTitle?: string | undefined
   readonly snapshotVersion: string
   readonly snapshotPath: string
   readonly guidelinesFile: string
@@ -197,7 +198,8 @@ export function buildRequirementAnalysisPrompt(
     '',
     'Produce ONLY a JSON object matching this exact schema (no extra prose):',
     '{"summary":"string","items":[{"id":"string","requirement":"string","status":"present|missing|needs_clarification","notes":"string","citations":[{"path":"relative/file.md","quote":"exact verbatim excerpt from snapshot file"}]}],"missingMaterials":["string"]}',
-    'Every citation path MUST be a relativePath from the pinned snapshot inventory above, and every quote MUST appear verbatim in that file.',
+    'Every checklist item MUST include at least one citation whose path is a relativePath from the pinned snapshot inventory above and whose quote appears verbatim in that file.',
+    'Every missingMaterials entry MUST appear verbatim inside a cited excerpt of a missing or needs_clarification item (otherwise leave missingMaterials empty).',
   ].join('\n')
 }
 
@@ -279,6 +281,7 @@ export class QingheChecklistFlowRunner {
     const runId = input.runId ?? parseFlowRunId(`flow-${randomUUID()}`)
     const pinned: PinnedFlowPaths = {
       projectCode: input.projectCode,
+      ...(input.projectTitle !== undefined ? { projectTitle: input.projectTitle } : {}),
       snapshotVersion: input.snapshotVersion,
       snapshotPath: input.snapshotPath,
       guidelinesFile: input.guidelinesFile,
@@ -301,7 +304,7 @@ export class QingheChecklistFlowRunner {
       prompt: input.prompt,
       stepSideEffectClasses: sideEffectClasses,
     })
-    return this.executeFromCurrentStep(run, input.agent, input.promptSource, input.signal)
+    return this.executeFromCurrentStep(run, input.agent, input.promptSource, input.signal, verifiedPaths.projectTitle)
   }
 
   /**
@@ -408,6 +411,7 @@ export class QingheChecklistFlowRunner {
     agent: Agent,
     promptSource: UserMessage['source'] | undefined,
     signal: AbortSignal | undefined,
+    projectTitle?: string | undefined,
   ): Promise<ChecklistFlowOutcome> {
     const runId = AgentFlowStore.brandedId(initialRun)
     let run = await this.store.reconcileRun(runId)
@@ -430,6 +434,7 @@ export class QingheChecklistFlowRunner {
 
         const pinned: PinnedFlowPaths = {
           projectCode: run.projectCode,
+          ...(projectTitle !== undefined ? { projectTitle } : {}),
           snapshotVersion: run.snapshotVersion,
           snapshotPath: run.snapshotPath,
           guidelinesFile: run.guidelinesFile,
@@ -652,7 +657,7 @@ export class QingheChecklistFlowRunner {
       script: REQUIREMENT_ANALYSIS_WORKFLOW_SCRIPT,
       meta: {
         name: `${QINGHE_CHECKLIST_WORKFLOW_ID}@${QINGHE_CHECKLIST_WORKFLOW_VERSION}`,
-        description: `Qinghe checklist requirement analysis for run ${run.runId}`,
+        description: `Checklist requirement analysis for project ${run.projectCode} run ${run.runId}`,
         phases: [{ title: 'requirement_analysis' }],
       },
       args: { prompt: promptText },

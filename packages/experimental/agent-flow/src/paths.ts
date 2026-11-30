@@ -53,6 +53,7 @@ export async function isReservedFlowArtifactPath(runOutDir: string, canonicalTar
 /** Canonical directories pinned for one Flow run. */
 export interface PinnedFlowPaths {
   readonly projectCode: string
+  readonly projectTitle?: string | undefined
   readonly snapshotVersion: string
   readonly snapshotPath: string
   readonly guidelinesFile: string
@@ -68,6 +69,7 @@ export interface SnapshotInventoryLimits {
 
 const manifestSchema = z.object({
   projectCode: z.string().min(1),
+  projectTitle: z.string().min(1).optional(),
   version: z.string().min(1),
   guidelines: z.string().min(1).optional(),
   guidelinesFile: z.string().min(1).optional(),
@@ -155,6 +157,7 @@ export async function verifyPinnedSnapshot(paths: PinnedFlowPaths): Promise<{
   readonly snapshotPath: string
   readonly guidelinesPath: string
   readonly runOutDir: string
+  readonly projectTitle?: string | undefined
 }> {
   let canonicalSnapshot: string
   try {
@@ -215,10 +218,28 @@ export async function verifyPinnedSnapshot(paths: PinnedFlowPaths): Promise<{
     throw new FlowPathDeniedError('Private run output directory must not overlap the pinned snapshot')
   }
 
+  const manifestProjectTitle = parsed.data.projectTitle?.trim()
+  const requestedProjectTitle = paths.projectTitle?.trim()
+  if (
+    manifestProjectTitle !== undefined
+    && manifestProjectTitle.length > 0
+    && requestedProjectTitle !== undefined
+    && requestedProjectTitle.length > 0
+    && manifestProjectTitle !== requestedProjectTitle
+  ) {
+    throw new FlowVersionMismatchError(
+      `Snapshot projectTitle mismatch: expected '${requestedProjectTitle}', found '${manifestProjectTitle}'`,
+    )
+  }
+  const projectTitle = (manifestProjectTitle && manifestProjectTitle.length > 0)
+    ? manifestProjectTitle
+    : (requestedProjectTitle && requestedProjectTitle.length > 0 ? requestedProjectTitle : undefined)
+
   return {
     snapshotPath: canonicalSnapshot,
     guidelinesPath: guidelinesReal,
     runOutDir: canonicalRunOut,
+    ...(projectTitle !== undefined ? { projectTitle } : {}),
   }
 }
 
@@ -331,6 +352,7 @@ export async function buildSnapshotInventory(
 
   return {
     projectCode: paths.projectCode,
+    ...(verified.projectTitle !== undefined ? { projectTitle: verified.projectTitle } : {}),
     snapshotVersion: paths.snapshotVersion,
     guidelinesFile: guidelinesRel,
     guidelinesSha256,

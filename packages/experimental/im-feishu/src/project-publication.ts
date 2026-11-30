@@ -13,6 +13,8 @@ import { personKey, TaskAdmissionError } from './person-identity.ts'
 /** Administrator mapping for one hosted project folder. */
 export interface ProjectShare {
   readonly projectCode: string
+  /** Optional human-readable project title written to published snapshot manifests and checklist reports. */
+  readonly projectTitle?: string | undefined
   readonly sourcePath: string
   readonly publishRoot: string
   readonly owners: readonly VerifiedPerson[]
@@ -28,6 +30,7 @@ export interface ProjectShare {
 export interface SnapshotManifest {
   readonly version: string
   readonly projectCode: string
+  readonly projectTitle?: string | undefined
   readonly guidelines: string
   readonly groupReadable: boolean
   readonly groupReadableFiles?: readonly string[] | undefined
@@ -36,6 +39,7 @@ export interface SnapshotManifest {
 const snapshotManifestSchema = z.object({
   version: z.string().min(1),
   projectCode: z.string().min(1),
+  projectTitle: z.string().min(1).optional(),
   guidelines: z.string().min(1),
   groupReadable: z.boolean().default(false),
   groupReadableFiles: z.array(z.string().min(1)).optional(),
@@ -182,7 +186,9 @@ export class ProjectPublisher {
         groupReadableFiles = normalized
       }
       const manifest: SnapshotManifest = {
-        version, projectCode: this.share.projectCode, guidelines: this.share.guidelinesFile,
+        version, projectCode: this.share.projectCode,
+        ...(this.share.projectTitle !== undefined ? { projectTitle: this.share.projectTitle } : {}),
+        guidelines: this.share.guidelinesFile,
         groupReadable: this.share.groupReadable === true,
         ...(groupReadableFiles !== undefined ? { groupReadableFiles } : {}),
       }

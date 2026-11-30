@@ -141,6 +141,7 @@ export const runtimePluginConfigSchema = z.object({
   }).strict().optional(),
   project: z.object({
     projectCode: z.string().min(1),
+    projectTitle: z.string().min(1).optional(),
     sourcePath: z.string().min(1),
     publishRoot: z.string().min(1),
     owners: z.array(verifiedPersonConfigSchema).min(1),
@@ -425,7 +426,9 @@ export async function apply(ctx: Context, rawConfig: RuntimePluginRawConfig): Pr
     const audienceMode: 'ingress' | 'file' = config.team?.audienceSource ?? (config.team?.audiencePath !== undefined ? 'file' : 'ingress')
     const teamExecution = tasks && config.team && config.assistant && config.project
       ? new TeamExecution(await facility.open(teamDomainSpec), {
-        projectCode: config.project.projectCode, sourcePath: config.project.sourcePath,
+        projectCode: config.project.projectCode,
+        ...(config.project.projectTitle !== undefined ? { projectTitle: config.project.projectTitle } : {}),
+        sourcePath: config.project.sourcePath,
         publishRoot: config.project.publishRoot, owners: config.project.owners, readers: config.project.readers,
         guidelinesFile: config.project.guidelinesFile,
         ...(config.project.groupReadable !== undefined

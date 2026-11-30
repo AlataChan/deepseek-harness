@@ -3,14 +3,14 @@
 # After editing either side, bring the other along and re-record with:
 #   pnpm run verify-translation-pairing --write packages/experimental/agent-flow/README.md
 /:
-  en: f03396c8ea53fdee
-  zh: ba5ec330c04ddcc5
+  en: 385467c3fc833da7
+  zh: 67507f12c7e604dd
 /deepseek-ai-dsh-experimental-agent-flow:
   en: 304b987d2b0f7459
   zh: eaef747c6309e7fa
 /deepseek-ai-dsh-experimental-agent-flow/summary:
-  en: a1c2de9214ff53b0
-  zh: b376aa1eaef696a2
+  en: b87c0d39f38a8d6c
+  zh: 15222cafdd5ea509
 /deepseek-ai-dsh-experimental-agent-flow/table-of-contents:
   en: d6ab052bc0f9e37a
   zh: d2081ed5179e9e8b
@@ -18,8 +18,8 @@
   en: bbff250eba0f1b89
   zh: 0a618f05cc88ee2b
 /deepseek-ai-dsh-experimental-agent-flow/use-this-package/when-to-use-it:
-  en: f4b6afcf32e6ae11
-  zh: ce062ea66815d3d7
+  en: 24b03f68fdedb252
+  zh: 14fc9f8442fa4f18
 /deepseek-ai-dsh-experimental-agent-flow/use-this-package/entry-point:
   en: d6d30d3aea5b90ba
   zh: 50464b846826188a
@@ -45,8 +45,8 @@
   en: 40381b240a16567a
   zh: f5ce2b88f0b845ac
 /deepseek-ai-dsh-experimental-agent-flow/known-limitations-and-deferred-work:
-  en: 5e107e5a0dbb74f0
-  zh: 557378a201be12d1
+  en: 875c547059df47af
+  zh: e35a2d1ad1cedf3b
 /deepseek-ai-dsh-experimental-agent-flow/known-limitations-and-deferred-work/dev-note:
   en: e67f633dc6fe7773
   zh: 83780964e5de2f54

@@ -9,6 +9,8 @@ export {
   FLOW_DOMAIN_NAME,
   QINGHE_CHECKLIST_WORKFLOW_ID,
   QINGHE_CHECKLIST_WORKFLOW_VERSION,
+  CITATION_VERIFICATION_SCOPE,
+  ITEM_GROUNDING_STATUSES,
   FLOW_STEP_IDS,
   FLOW_RUN_STATES,
   FLOW_STEP_STATES,
@@ -23,6 +25,8 @@ export {
   requirementAnalysisResultSchema,
   verifiedCitationSchema,
   rejectedCitationSchema,
+  itemGroundingSchema,
+  unsupportedMissingMaterialSchema,
   citationCheckResultSchema,
   flowRunRecordSchema,
   flowStepRecordSchema,
@@ -46,6 +50,9 @@ export {
   type RequirementAnalysisResult,
   type VerifiedCitation,
   type RejectedCitation,
+  type ItemGroundingStatus,
+  type ItemGrounding,
+  type UnsupportedMissingMaterial,
   type CitationCheckResult,
   type FlowRunRecord,
   type FlowStepRecord,
@@ -77,7 +84,7 @@ export {
   type FlowStoreFailpoints,
 } from './store.ts'
 
-export { verifyCitations } from './citations.ts'
+export { verifyCitations, type VerifyCitationsOptions } from './citations.ts'
 
 export {
   buildRequirementAnalysisPrompt,

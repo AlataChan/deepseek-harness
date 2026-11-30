@@ -1,9 +1,14 @@
 /**
  * Deterministic Step 2 (`citation_check`) verification and checklist rendering.
  *
- * Every citation claimed in Step 1 (`requirement_analysis`) is resolved via canonical `realpath`
- * inside the pinned read-only snapshot, verified against Step 0's SHA-256 inventory and live file
- * bytes, and matched verbatim (modulo whitespace normalization) against the file contents.
+ * Every checklist item and every citation claimed in Step 1 (`requirement_analysis`) is verified
+ * individually against canonical `realpath` paths inside the pinned read-only snapshot, Step 0's
+ * SHA-256 inventory, live file bytes, and verbatim excerpt presence (modulo whitespace normalization).
+ * Missing-material claims must be grounded verbatim in verified excerpts of excerpt-grounded
+ * `missing` or `needs_clarification` items.
+ *
+ * Verification establishes verbatim excerpt existence and SHA-256 pin integrity only; it does not
+ * assert factual entailment of model-authored conclusions or item statuses.
  *
  * @module @deepseek-ai/dsh-experimental-agent-flow/citations
  */
@@ -16,32 +21,48 @@ import {
   type PinnedFlowPaths,
 } from './paths.ts'
 import {
+  CITATION_VERIFICATION_SCOPE,
   QINGHE_CHECKLIST_WORKFLOW_ID,
   QINGHE_CHECKLIST_WORKFLOW_VERSION,
   FlowPathDeniedError,
   type CitationCheckResult,
+  type ItemGrounding,
   type RejectedCitation,
   type RequirementAnalysisResult,
   type SnapshotInventoryResult,
+  type UnsupportedMissingMaterial,
   type VerifiedCitation,
 } from './types.ts'
+
+/** Optional runtime-owned presentation metadata for checklist rendering. */
+export interface VerifyCitationsOptions {
+  /** Human-readable project display title overriding or supplementing manifest metadata. */
+  readonly projectTitle?: string | undefined
+}
 
 function normalizeWhitespace(text: string): string {
   return text.replace(/\s+/gu, ' ').trim()
 }
 
+function normalizeForMatch(text: string): string {
+  return normalizeWhitespace(text).toLowerCase()
+}
+
 /**
- * Deterministically verify every citation in `analysis` against the canonical read-only pinned snapshot
- * and render the final checklist Markdown with explicit verification status.
+ * Deterministically verify every item, citation, and missing-material claim in `analysis` against
+ * the canonical read-only pinned snapshot and render the final checklist Markdown with explicit
+ * per-item grounding and excerpt-existence scope.
  * @param paths - Pinned snapshot and private output directory paths.
  * @param inventory - Verified Step 0 (`snapshot_inventory`) output.
  * @param analysis - Structured Step 1 (`requirement_analysis`) output.
- * @returns Deterministic `CitationCheckResult` with verified/rejected citations and rendered Markdown.
+ * @param options - Optional runtime-owned project display metadata.
+ * @returns Deterministic `CitationCheckResult` with per-item grounding, verified/rejected citations, and rendered Markdown.
  */
 export async function verifyCitations(
   paths: PinnedFlowPaths,
   inventory: SnapshotInventoryResult,
   analysis: RequirementAnalysisResult,
+  options?: VerifyCitationsOptions,
 ): Promise<CitationCheckResult> {
   const verifiedRoots = await verifyPinnedSnapshot(paths)
   const inventoryByPath = new Map(inventory.files.map(entry => [entry.relativePath, entry]))
@@ -49,11 +70,29 @@ export async function verifyCitations(
 
   const verifiedCitations: VerifiedCitation[] = []
   const rejectedCitations: RejectedCitation[] = []
+  const itemGroundings: ItemGrounding[] = []
+  const groundedGapQuotes: string[] = []
 
   for (const item of analysis.items) {
+    if (item.citations.length === 0) {
+      itemGroundings.push({
+        itemId: item.id,
+        status: 'ungrounded',
+        verifiedCitationCount: 0,
+        rejectedCitationCount: 0,
+        reason: 'Item has no citations grounding it in the pinned snapshot',
+      })
+      continue
+    }
+
+    const itemVerifiedQuotes: string[] = []
+    let itemVerifiedCount = 0
+    let itemRejectedCount = 0
+
     for (const citation of item.citations) {
       const rawPath = citation.path.trim()
       if (rawPath === '' || isAbsolute(rawPath)) {
+        itemRejectedCount += 1
         rejectedCitations.push({
           itemId: item.id,
           path: citation.path,
@@ -70,6 +109,7 @@ export async function verifyCitations(
           'read',
         )
       } catch (error) {
+        itemRejectedCount += 1
         rejectedCitations.push({
           itemId: item.id,
           path: citation.path,
@@ -83,6 +123,7 @@ export async function verifyCitations(
 
       const relPath = relative(verifiedRoots.snapshotPath, canonicalTarget).split(sep).join('/')
       if (relPath.startsWith('..') || isAbsolute(relPath)) {
+        itemRejectedCount += 1
         rejectedCitations.push({
           itemId: item.id,
           path: citation.path,
@@ -94,6 +135,7 @@ export async function verifyCitations(
 
       const inventoryEntry = inventoryByPath.get(relPath)
       if (!inventoryEntry) {
+        itemRejectedCount += 1
         rejectedCitations.push({
           itemId: item.id,
           path: citation.path,
@@ -112,6 +154,7 @@ export async function verifyCitations(
       }
 
       if (cached.sha256 !== inventoryEntry.sha256) {
+        itemRejectedCount += 1
         rejectedCitations.push({
           itemId: item.id,
           path: citation.path,
@@ -122,6 +165,7 @@ export async function verifyCitations(
       }
 
       if (citation.sha256 !== undefined && citation.sha256 !== cached.sha256) {
+        itemRejectedCount += 1
         rejectedCitations.push({
           itemId: item.id,
           path: citation.path,
@@ -133,6 +177,7 @@ export async function verifyCitations(
 
       const normalizedQuote = normalizeWhitespace(citation.quote)
       if (normalizedQuote.length === 0 || (!cached.raw.includes(citation.quote) && !cached.normalized.includes(normalizedQuote))) {
+        itemRejectedCount += 1
         rejectedCitations.push({
           itemId: item.id,
           path: citation.path,
@@ -142,6 +187,8 @@ export async function verifyCitations(
         continue
       }
 
+      itemVerifiedCount += 1
+      itemVerifiedQuotes.push(normalizeForMatch(citation.quote))
       verifiedCitations.push({
         itemId: item.id,
         relativePath: relPath,
@@ -149,34 +196,135 @@ export async function verifyCitations(
         sha256: cached.sha256,
       })
     }
+
+    if (itemRejectedCount > 0) {
+      itemGroundings.push({
+        itemId: item.id,
+        status: 'citation_rejected',
+        verifiedCitationCount: itemVerifiedCount,
+        rejectedCitationCount: itemRejectedCount,
+        reason: `${itemRejectedCount} citation(s) failed deterministic excerpt or digest verification`,
+      })
+    } else if (itemVerifiedCount > 0) {
+      itemGroundings.push({
+        itemId: item.id,
+        status: 'excerpt_verified',
+        verifiedCitationCount: itemVerifiedCount,
+        rejectedCitationCount: 0,
+      })
+      if (item.status === 'missing' || item.status === 'needs_clarification') {
+        groundedGapQuotes.push(...itemVerifiedQuotes)
+      }
+    } else {
+      itemGroundings.push({
+        itemId: item.id,
+        status: 'ungrounded',
+        verifiedCitationCount: 0,
+        rejectedCitationCount: 0,
+        reason: 'Item produced no verified citations',
+      })
+    }
+  }
+
+  const unsupportedMissingMaterials: UnsupportedMissingMaterial[] = []
+  for (const material of analysis.missingMaterials) {
+    const normalizedMaterial = normalizeForMatch(material)
+    if (normalizedMaterial.length === 0) {
+      unsupportedMissingMaterials.push({
+        material,
+        reason: 'Missing-material claim is blank',
+      })
+      continue
+    }
+    if (groundedGapQuotes.length === 0) {
+      unsupportedMissingMaterials.push({
+        material,
+        reason: 'Missing-material claim has no excerpt-grounded missing or needs_clarification checklist item',
+      })
+      continue
+    }
+    if (!groundedGapQuotes.some(quote => quote.includes(normalizedMaterial))) {
+      unsupportedMissingMaterials.push({
+        material,
+        reason: 'Missing-material claim is not grounded verbatim in any verified excerpt of a missing or needs_clarification item',
+      })
+    }
   }
 
   const totalCitations = verifiedCitations.length + rejectedCitations.length
-  const verified = rejectedCitations.length === 0 && verifiedCitations.length > 0
-  const renderedMarkdown = renderChecklistMarkdown(inventory, analysis, verifiedCitations, rejectedCitations, verified)
+  const allItemsGrounded = itemGroundings.length > 0
+    && itemGroundings.every(grounding => grounding.status === 'excerpt_verified')
+  const verified = allItemsGrounded
+    && rejectedCitations.length === 0
+    && verifiedCitations.length > 0
+    && unsupportedMissingMaterials.length === 0
+
+  const projectTitle = options?.projectTitle?.trim()
+    || inventory.projectTitle?.trim()
+    || verifiedRoots.projectTitle?.trim()
+    || undefined
+
+  const renderedMarkdown = renderChecklistMarkdown({
+    inventory,
+    analysis,
+    verifiedCitations,
+    rejectedCitations,
+    itemGroundings,
+    unsupportedMissingMaterials,
+    verified,
+    projectTitle,
+  })
 
   return {
     verified,
+    verificationScope: CITATION_VERIFICATION_SCOPE,
     totalCitations,
     verifiedCitations,
     rejectedCitations,
+    itemGroundings,
+    unsupportedMissingMaterials,
     renderedMarkdown,
   }
 }
 
-function renderChecklistMarkdown(
-  inventory: SnapshotInventoryResult,
-  analysis: RequirementAnalysisResult,
-  verifiedCitations: readonly VerifiedCitation[],
-  rejectedCitations: readonly RejectedCitation[],
-  verified: boolean,
-): string {
+function renderChecklistMarkdown(input: {
+  readonly inventory: SnapshotInventoryResult
+  readonly analysis: RequirementAnalysisResult
+  readonly verifiedCitations: readonly VerifiedCitation[]
+  readonly rejectedCitations: readonly RejectedCitation[]
+  readonly itemGroundings: readonly ItemGrounding[]
+  readonly unsupportedMissingMaterials: readonly UnsupportedMissingMaterial[]
+  readonly verified: boolean
+  readonly projectTitle?: string | undefined
+}): string {
+  const {
+    inventory,
+    analysis,
+    verifiedCitations,
+    rejectedCitations,
+    itemGroundings,
+    unsupportedMissingMaterials,
+    verified,
+    projectTitle,
+  } = input
+  const heading = projectTitle !== undefined && projectTitle.length > 0 && projectTitle !== inventory.projectCode
+    ? `# ${projectTitle} 申报材料核对清单 (${inventory.projectCode})`
+    : `# 申报材料核对清单 (${inventory.projectCode})`
+
+  const groundedCount = itemGroundings.filter(g => g.status === 'excerpt_verified').length
+  const ungroundedCount = itemGroundings.filter(g => g.status === 'ungrounded').length
+  const rejectedItemCount = itemGroundings.filter(g => g.status === 'citation_rejected').length
+  const groundingByItem = new Map(itemGroundings.map(g => [g.itemId, g]))
+  const unsupportedByMaterial = new Map(unsupportedMissingMaterials.map(u => [u.material, u]))
+
   const lines: string[] = [
-    `# 清禾申报材料核对清单 (${inventory.projectCode})`,
+    heading,
     '',
     `- Flow: \`${QINGHE_CHECKLIST_WORKFLOW_ID}@${QINGHE_CHECKLIST_WORKFLOW_VERSION}\``,
     `- Pinned Snapshot: \`${inventory.snapshotVersion}\` (${inventory.fileCount} files, guidelines: \`${inventory.guidelinesFile}\`)`,
     `- Citation Verification: ${verified ? 'VERIFIED' : 'FAILED'} (${verifiedCitations.length} verified, ${rejectedCitations.length} rejected)`,
+    `- Item Grounding: ${groundedCount}/${itemGroundings.length} excerpt-grounded, ${ungroundedCount} ungrounded, ${rejectedItemCount} citation-rejected`,
+    `- Verification Scope: \`${CITATION_VERIFICATION_SCOPE}\` (checks file membership, SHA-256 integrity, and verbatim excerpt existence only; does NOT verify factual entailment of item statuses or conclusions)`,
     '',
     '## 摘要',
     analysis.summary,
@@ -185,22 +333,39 @@ function renderChecklistMarkdown(
   ]
 
   for (const item of analysis.items) {
-    lines.push(`- [${item.status}] **${item.id}** ${item.requirement}`)
+    const grounding = groundingByItem.get(item.id)
+    const groundingLabel = grounding ? grounding.status : 'ungrounded'
+    lines.push(`- [${item.status} | grounding: ${groundingLabel}] **${item.id}** ${item.requirement}`)
     if (item.notes.trim() !== '') lines.push(`  - 说明: ${item.notes}`)
     const itemVerified = verifiedCitations.filter(c => c.itemId === item.id)
     for (const c of itemVerified) {
-      lines.push(`  - 引用已校验: \`${c.relativePath}\` (sha256:${c.sha256.slice(0, 12)}) — "${c.quote}"`)
+      lines.push(`  - 摘录存在已核验: \`${c.relativePath}\` (sha256:${c.sha256.slice(0, 12)}) — "${c.quote}"`)
+    }
+    if (grounding?.status === 'ungrounded' && grounding.reason) {
+      lines.push(`  - 未提供引用: ${grounding.reason}`)
     }
     const itemRejected = rejectedCitations.filter(c => c.itemId === item.id)
     for (const c of itemRejected) {
-      lines.push(`  - 引用未通过: \`${c.path}\` — ${c.reason}`)
+      lines.push(`  - 摘录核验未通过: \`${c.path}\` — ${c.reason}`)
     }
   }
 
   if (analysis.missingMaterials.length > 0) {
     lines.push('', '## 待补充材料')
     for (const missing of analysis.missingMaterials) {
-      lines.push(`- ${missing}`)
+      const unsupported = unsupportedByMaterial.get(missing)
+      if (unsupported) {
+        lines.push(`- [UNSUPPORTED] ${missing} — ${unsupported.reason}`)
+      } else {
+        lines.push(`- ${missing}`)
+      }
+    }
+  }
+
+  if (unsupportedMissingMaterials.length > 0) {
+    lines.push('', '## 未获引用支持的待补充材料声明')
+    for (const unsupported of unsupportedMissingMaterials) {
+      lines.push(`- \`${unsupported.material}\`: ${unsupported.reason}`)
     }
   }
 

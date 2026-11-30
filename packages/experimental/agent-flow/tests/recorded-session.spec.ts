@@ -87,7 +87,7 @@ describe('Qinghe checklist Flow keyless recorded-session evidence', () => {
           ],
         },
       ],
-      missingMaterials: ['盖章版申报表扫描件'],
+      missingMaterials: ['盖章扫描件'],
     })
 
     const runId = parseFlowRunId('flow-recorded-001')
@@ -211,6 +211,6 @@ describe('Qinghe checklist Flow keyless recorded-session evidence', () => {
     const assistantMessages = allEvents
       .filter(e => e.type === 'assistant/message')
       .map(e => JSON.stringify(e.data))
-    expect(assistantMessages.some(raw => raw.includes('QH-1') && raw.includes('盖章版申报表扫描件'))).toBe(true)
+    expect(assistantMessages.some(raw => raw.includes('QH-1') && raw.includes('盖章扫描件'))).toBe(true)
   })
 })

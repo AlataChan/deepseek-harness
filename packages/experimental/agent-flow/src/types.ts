@@ -1,5 +1,8 @@
 /**
- * Versioned linear Qinghe checklist Flow identifiers, schemas, and typed errors.
+ * Versioned linear checklist Flow identifiers, schemas, and typed errors.
+ *
+ * The persisted workflow identifier (`qinghe-application-checklist@1.0.0`) is kept stable for
+ * backwards compatibility with existing SQLite run records and step artifact envelopes.
  *
  * @module @deepseek-ai/dsh-experimental-agent-flow/types
  */
@@ -111,6 +114,7 @@ export type SnapshotFileEntry = z.infer<typeof snapshotFileEntrySchema>
 /** Durable output of Step 0 (`snapshot_inventory`). */
 export const snapshotInventoryResultSchema = z.object({
   projectCode: z.string().min(1),
+  projectTitle: z.string().min(1).optional(),
   snapshotVersion: z.string().min(1),
   guidelinesFile: z.string().min(1),
   guidelinesSha256: z.string().regex(/^[0-9a-f]{64}$/),
@@ -175,12 +179,49 @@ export const rejectedCitationSchema = z.object({
 /** One deterministically rejected citation with exact failure reason. */
 export type RejectedCitation = z.infer<typeof rejectedCitationSchema>
 
+/** Scope marker clarifying that Step 2 verifies verbatim excerpt existence and digests, not factual entailment. */
+export const CITATION_VERIFICATION_SCOPE = 'excerpt_existence_only' as const
+
+/** Per-item deterministic grounding outcome values. */
+export const ITEM_GROUNDING_STATUSES = [
+  'excerpt_verified',
+  'ungrounded',
+  'citation_rejected',
+] as const
+
+/** Per-item deterministic grounding status union. */
+export type ItemGroundingStatus = (typeof ITEM_GROUNDING_STATUSES)[number]
+
+/** Per-item grounding record produced by Step 2 (`citation_check`). */
+export const itemGroundingSchema = z.object({
+  itemId: z.string().min(1),
+  status: z.enum(ITEM_GROUNDING_STATUSES),
+  verifiedCitationCount: z.number().int().nonnegative(),
+  rejectedCitationCount: z.number().int().nonnegative(),
+  reason: z.string().min(1).optional(),
+}).strict()
+
+/** Per-item deterministic grounding summary. */
+export type ItemGrounding = z.infer<typeof itemGroundingSchema>
+
+/** One `missingMaterials` claim not grounded in any verified excerpt of a missing/clarification item. */
+export const unsupportedMissingMaterialSchema = z.object({
+  material: z.string().min(1),
+  reason: z.string().min(1),
+}).strict()
+
+/** Unsupported missing-material claim record. */
+export type UnsupportedMissingMaterial = z.infer<typeof unsupportedMissingMaterialSchema>
+
 /** Durable output of Step 2 (`citation_check`). */
 export const citationCheckResultSchema = z.object({
   verified: z.boolean(),
+  verificationScope: z.literal(CITATION_VERIFICATION_SCOPE).optional(),
   totalCitations: z.number().int().nonnegative(),
   verifiedCitations: z.array(verifiedCitationSchema),
   rejectedCitations: z.array(rejectedCitationSchema),
+  itemGroundings: z.array(itemGroundingSchema).optional(),
+  unsupportedMissingMaterials: z.array(unsupportedMissingMaterialSchema).optional(),
   renderedMarkdown: z.string().min(1),
 }).strict()
 

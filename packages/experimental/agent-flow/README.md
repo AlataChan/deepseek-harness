@@ -1,5 +1,5 @@
 ---
-description: "Versioned, resumable linear Qinghe checklist Flow with monotonic SQLite state and deterministic citation checks."
+description: "Versioned, resumable linear checklist Flow with monotonic SQLite state and deterministic per-item excerpt verification."
 kind: "package-reference"
 ---
 
@@ -9,7 +9,7 @@ English | [中文](README.zh.md)
 
 ## Summary
 
-Run one versioned, linear three-step Qinghe application checklist Flow (`snapshot_inventory`, `requirement_analysis`, `citation_check`) on top of existing `WorkflowEngine` and `Agent` seams without modifying `agent-loop` or introducing a branching DSL. Workflow and snapshot versions are pinned before execution, grants and canonical `realpath` fences are re-checked before every step, and durable step artifacts commit atomically before SQLite checkpoints.
+Run one versioned, linear three-step application checklist Flow (`snapshot_inventory`, `requirement_analysis`, `citation_check`) on top of existing `WorkflowEngine` and `Agent` seams without modifying `agent-loop` or introducing a branching DSL. Workflow and snapshot versions are pinned before execution, grants and canonical `realpath` fences are re-checked before every step, report titles come from pinned project/manifest metadata, and Step 2 grounds each item and missing-material claim for verbatim excerpt existence (distinct from factual entailment) before committing durable artifacts and SQLite checkpoints.
 
 ## Table of Contents
 
@@ -24,7 +24,7 @@ Run one versioned, linear three-step Qinghe application checklist Flow (`snapsho
 
 ### When to use it
 
-Enable the checklist Flow when an IM tenant runtime handles Qinghe application checklist tasks and requires deterministic restart recovery, read-only snapshot confinement, and deterministic citation checks. Keep `checklistFlow.enabled` set to `false` by default for profiles that use plain single-turn private tasks.
+Enable the checklist Flow when an IM tenant runtime handles application checklist tasks and requires deterministic restart recovery, read-only snapshot confinement, and deterministic per-item excerpt verification. Keep `checklistFlow.enabled` set to `false` by default for profiles that use plain single-turn private tasks.
 
 ### Entry point
 
@@ -70,7 +70,8 @@ The Flow does not alter the system prompt prefix or `agent-loop`. Step 1 appends
 
 <a id="known-limitations-and-deferred-work"></a>
 
-- Implements only the fixed three-step linear `qinghe-application-checklist@1.0.0` Flow; general branching, loops, and multi-workflow authoring DSLs are out of scope.
+- Implements only the fixed three-step linear `qinghe-application-checklist@1.0.0` Flow (persisted workflow ID retained for durable record compatibility); general branching, loops, and multi-workflow authoring DSLs are out of scope.
+- Step 2 (`citation_check`) verifies file membership, SHA-256 integrity, per-item grounding, and verbatim excerpt existence (`excerpt_existence_only`); it does not verify factual entailment of model conclusions.
 - External side effects observed `in_flight` on recovery stop in `uncertain` for manual operator inspection rather than automatic replay.
 - Requires an already-pinned project snapshot containing `manifest.json` and the configured `guidelinesFile`.
 

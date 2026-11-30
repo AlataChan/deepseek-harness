@@ -15,18 +15,23 @@ import { SqliteStorageBackend } from '@deepseek-ai/dsh-storage-sqlite'
 import type { WorkflowEngine, WorkflowRun } from '@deepseek-ai/dsh-workflow'
 import {
   AgentFlowStore,
+  CITATION_VERIFICATION_SCOPE,
   FLOW_SCHEMA_VERSION,
   FlowPathDeniedError,
   FlowStateTransitionError,
+  FlowVersionMismatchError,
   QINGHE_CHECKLIST_WORKFLOW_ID,
   QINGHE_CHECKLIST_WORKFLOW_VERSION,
   QingheChecklistFlowRunner,
   agentFlowDomainSpec,
   buildSnapshotInventory,
+  canonicalJson,
   confineFlowPath,
   parseFlowRunId,
+  sha256Hex,
   stepArtifactFileName,
   verifyCitations,
+  writeDurableStepArtifact,
   type FlowAuthorityHooks,
   type FlowCrashObserver,
   type RequirementAnalysisResult,
@@ -782,6 +787,377 @@ describe('QingheChecklistFlowRunner & AgentFlowStore', () => {
       // Terminal state cannot reopen
       await runtime.store.markRunStopped(runId, 'revoked', 'revoked')
       await expect(runtime.store.markStepRunning(runId, 0, 'a'.repeat(64))).rejects.toThrow(FlowStateTransitionError)
+    } finally {
+      await runtime.cleanup()
+    }
+  })
+
+  it('derives report title from pinned project/manifest metadata for non-Qinghe projects and custom source filenames', async () => {
+    const rawRoot = await mkdtemp(join(tmpdir(), 'dsh-agent-flow-alt-'))
+    const root = await realpath(rawRoot)
+    tempDirs.push(root)
+    const snapshotPath = join(root, 'snapshot-v2')
+    const runOutDir = join(root, 'run-out')
+    await mkdir(snapshotPath, { recursive: true, mode: 0o700 })
+    await mkdir(runOutDir, { recursive: true, mode: 0o700 })
+
+    const rules = [
+      '# 绿川流域公益计划申报规范',
+      '1. 申请包须包含项目实施方案与年度预算明细。',
+      '2. 须补充第三方财务审计确认函。',
+    ].join('\n')
+    const dossier = [
+      '# 绿川湿地保护实施方案',
+      '方案覆盖 8 公里河岸带修复，并附完整年度预算明细。',
+    ].join('\n')
+    await writeFile(join(snapshotPath, 'submission-rules.md'), rules, 'utf8')
+    await writeFile(join(snapshotPath, 'grant-dossier.md'), dossier, 'utf8')
+    await writeFile(join(snapshotPath, 'manifest.json'), JSON.stringify({
+      projectCode: 'green-river-2027',
+      projectTitle: '绿川流域公益计划',
+      version: 'v2',
+      guidelinesFile: 'submission-rules.md',
+    }, null, 2), 'utf8')
+
+    const pinned = {
+      projectCode: 'green-river-2027',
+      snapshotVersion: 'v2',
+      snapshotPath,
+      guidelinesFile: 'submission-rules.md',
+      runOutDir,
+    }
+    const inventory = await buildSnapshotInventory(pinned, DEFAULT_CONFIG)
+    expect(inventory.projectTitle).toBe('绿川流域公益计划')
+    expect(inventory.guidelinesFile).toBe('submission-rules.md')
+
+    const checked = await verifyCitations(pinned, inventory, {
+      summary: '已核对绿川流域公益计划实施方案与申报规范，待补第三方财务审计确认函。',
+      items: [
+        {
+          id: 'GR-01',
+          requirement: '提供项目实施方案与年度预算明细',
+          status: 'present',
+          notes: '实施方案中已包含河岸带修复范围与年度预算明细。',
+          citations: [
+            { path: 'submission-rules.md', quote: '申请包须包含项目实施方案与年度预算明细。' },
+            { path: 'grant-dossier.md', quote: '方案覆盖 8 公里河岸带修复，并附完整年度预算明细。' },
+          ],
+        },
+        {
+          id: 'GR-02',
+          requirement: '补充第三方财务审计确认函',
+          status: 'missing',
+          notes: '快照中尚未提供第三方财务审计确认函。',
+          citations: [
+            { path: 'submission-rules.md', quote: '须补充第三方财务审计确认函。' },
+          ],
+        },
+      ],
+      missingMaterials: ['第三方财务审计确认函'],
+    })
+
+    expect(checked.verified).toBe(true)
+    expect(checked.verificationScope).toBe(CITATION_VERIFICATION_SCOPE)
+    expect(checked.itemGroundings).toEqual([
+      { itemId: 'GR-01', status: 'excerpt_verified', verifiedCitationCount: 2, rejectedCitationCount: 0 },
+      { itemId: 'GR-02', status: 'excerpt_verified', verifiedCitationCount: 1, rejectedCitationCount: 0 },
+    ])
+    expect(checked.unsupportedMissingMaterials).toEqual([])
+    expect(checked.renderedMarkdown).toContain('# 绿川流域公益计划 申报材料核对清单 (green-river-2027)')
+    expect(checked.renderedMarkdown).not.toContain('清禾')
+    expect(checked.renderedMarkdown).toContain('guidelines: `submission-rules.md`')
+    expect(checked.renderedMarkdown).toContain('`grant-dossier.md`')
+    expect(checked.renderedMarkdown).toContain('does NOT verify factual entailment')
+    expect(checked.renderedMarkdown).toContain('摘录存在已核验')
+
+    // Reject conflicting runtime projectTitle against manifest projectTitle
+    await expect(verifyCitations(
+      { ...pinned, projectTitle: '不匹配的项目名称' },
+      inventory,
+      {
+        summary: 'mismatch check',
+        items: [{
+          id: 'GR-01',
+          requirement: 'x',
+          status: 'present',
+          notes: '',
+          citations: [{ path: 'submission-rules.md', quote: '申请包须包含项目实施方案与年度预算明细。' }],
+        }],
+        missingMaterials: [],
+      },
+    )).rejects.toThrow(FlowVersionMismatchError)
+
+    // Without projectTitle in manifest, fallback heading uses projectCode only (never Qinghe)
+    await writeFile(join(snapshotPath, 'manifest.json'), JSON.stringify({
+      projectCode: 'green-river-2027',
+      version: 'v2',
+      guidelinesFile: 'submission-rules.md',
+    }, null, 2), 'utf8')
+    const untitledInventory = await buildSnapshotInventory(pinned, DEFAULT_CONFIG)
+    expect(untitledInventory.projectTitle).toBeUndefined()
+    const untitledChecked = await verifyCitations(pinned, untitledInventory, {
+      summary: '无标题元数据时使用项目代码渲染。',
+      items: [{
+        id: 'GR-01',
+        requirement: '实施方案',
+        status: 'present',
+        notes: '',
+        citations: [{ path: 'grant-dossier.md', quote: '方案覆盖 8 公里河岸带修复，并附完整年度预算明细。' }],
+      }],
+      missingMaterials: [],
+    })
+    expect(untitledChecked.verified).toBe(true)
+    expect(untitledChecked.renderedMarkdown).toContain('# 申报材料核对清单 (green-river-2027)')
+    expect(untitledChecked.renderedMarkdown).not.toContain('清禾')
+  })
+
+  it('grounds status per item and rejects reports with an uncited item or unsupported missing-material claim', async () => {
+    const fixture = await createQingheFixture()
+    const pinned = {
+      projectCode: 'qinghe-2026',
+      snapshotVersion: 'v1',
+      snapshotPath: fixture.snapshotPath,
+      guidelinesFile: 'guidelines.md',
+      runOutDir: fixture.runOutDir,
+    }
+    const inventory = await buildSnapshotInventory(pinned, DEFAULT_CONFIG)
+
+    // One cited item + one uncited item (empty citations array) MUST fail verification
+    const mixedGrounding = await verifyCitations(pinned, inventory, {
+      summary: '一条有引用，一条缺少引用。',
+      items: [
+        {
+          id: 'ITEM-CITED',
+          requirement: '项目申报书须包含项目目标与受益人群',
+          status: 'present',
+          notes: '已核对摘录。',
+          citations: [
+            { path: 'proposal.md', quote: '项目目标：完成清禾河流域 12 公里湿地植被恢复。' },
+          ],
+        },
+        {
+          id: 'ITEM-UNCITED',
+          requirement: '未经引用支撑的宣称条目',
+          status: 'present',
+          notes: '没有提供任何快照引用。',
+          citations: [],
+        },
+      ],
+      missingMaterials: [],
+    })
+    expect(mixedGrounding.verified).toBe(false)
+    expect(mixedGrounding.verifiedCitations).toHaveLength(1)
+    expect(mixedGrounding.rejectedCitations).toHaveLength(0)
+    expect(mixedGrounding.itemGroundings).toEqual([
+      { itemId: 'ITEM-CITED', status: 'excerpt_verified', verifiedCitationCount: 1, rejectedCitationCount: 0 },
+      {
+        itemId: 'ITEM-UNCITED',
+        status: 'ungrounded',
+        verifiedCitationCount: 0,
+        rejectedCitationCount: 0,
+        reason: 'Item has no citations grounding it in the pinned snapshot',
+      },
+    ])
+    expect(mixedGrounding.renderedMarkdown).toContain('Citation Verification: FAILED')
+    expect(mixedGrounding.renderedMarkdown).toContain('1/2 excerpt-grounded, 1 ungrounded, 0 citation-rejected')
+    expect(mixedGrounding.renderedMarkdown).toContain('[present | grounding: excerpt_verified] **ITEM-CITED**')
+    expect(mixedGrounding.renderedMarkdown).toContain('[present | grounding: ungrounded] **ITEM-UNCITED**')
+
+    // Missing-material claim with no grounded missing/needs_clarification item MUST fail
+    const orphanMissing = await verifyCitations(pinned, inventory, {
+      summary: '所有条目均标记 present，却在 missingMaterials 中夹带未支撑的缺件声明。',
+      items: [
+        {
+          id: 'ITEM-ONLY-PRESENT',
+          requirement: '项目申报书须包含项目目标',
+          status: 'present',
+          notes: '已提供。',
+          citations: [
+            { path: 'proposal.md', quote: '项目目标：完成清禾河流域 12 公里湿地植被恢复。' },
+          ],
+        },
+      ],
+      missingMaterials: ['虚构的保密审查表'],
+    })
+    expect(orphanMissing.verified).toBe(false)
+    expect(orphanMissing.unsupportedMissingMaterials).toHaveLength(1)
+    expect(orphanMissing.unsupportedMissingMaterials?.[0]?.material).toBe('虚构的保密审查表')
+    expect(orphanMissing.renderedMarkdown).toContain('Citation Verification: FAILED')
+    expect(orphanMissing.renderedMarkdown).toContain('[UNSUPPORTED] 虚构的保密审查表')
+
+    // Missing-material list containing one grounded entry plus one ungrounded entry MUST fail
+    const partialMissing = await verifyCitations(pinned, inventory, {
+      summary: '部分缺件有引用，部分缺件无依据。',
+      items: [
+        {
+          id: 'REQ-MISSING',
+          requirement: '须附机构登记证书复印件及上年度财务审计报告',
+          status: 'missing',
+          notes: '缺登记证书与审计报告。',
+          citations: [
+            { path: 'guidelines.md', quote: '须附机构登记证书复印件及上年度财务审计报告。' },
+          ],
+        },
+      ],
+      missingMaterials: ['上年度财务审计报告', '未在指南出现的特种资质'],
+    })
+    expect(partialMissing.verified).toBe(false)
+    expect(partialMissing.unsupportedMissingMaterials?.map(u => u.material)).toEqual(['未在指南出现的特种资质'])
+  })
+
+  it('reopens legacy persisted workflow records and envelopes compatibly without re-running the LLM', async () => {
+    const fixture = await createQingheFixture()
+    const runId = parseFlowRunId('flow-legacy-reopen-001')
+    const authority: FlowAuthorityHooks = { checkGrant: async () => ({ allowed: true }) }
+    const runtime = await mountRuntime({
+      dbPath: fixture.dbPath,
+      sessionRoot: fixture.sessionRoot,
+      llmReply: () => { throw new Error('Reopening a completed legacy run must never call the LLM') },
+    })
+    try {
+      const agent = await runtime.createAgent(fixture.runOutDir)
+      await runtime.store.createRun({
+        runId,
+        deliveryKey: 'del-legacy-reopen',
+        taskId: 'task-legacy-reopen',
+        sessionId: agent.session.id,
+        projectCode: 'qinghe-2026',
+        snapshotVersion: 'v1',
+        snapshotPath: fixture.snapshotPath,
+        guidelinesFile: 'guidelines.md',
+        runOutDir: fixture.runOutDir,
+        personKey: 'feishu:user-a',
+        prompt: 'reopen legacy completed flow',
+      })
+      const run = runtime.store.getRun(runId)!
+      const fp0 = sha256Hex(canonicalJson({
+        workflowId: run.workflowId,
+        workflowVersion: run.workflowVersion,
+        projectCode: run.projectCode,
+        snapshotVersion: run.snapshotVersion,
+        guidelinesFile: run.guidelinesFile,
+        limits: {
+          maxSnapshotFiles: DEFAULT_CONFIG.maxSnapshotFiles,
+          maxSnapshotFileBytes: DEFAULT_CONFIG.maxSnapshotFileBytes,
+          maxExcerptChars: DEFAULT_CONFIG.maxExcerptChars,
+        },
+      }))
+      // Legacy Step 0 payload without optional projectTitle
+      const legacyInventory = {
+        projectCode: 'qinghe-2026',
+        snapshotVersion: 'v1',
+        guidelinesFile: 'guidelines.md',
+        guidelinesSha256: fixture.guidelinesSha,
+        fileCount: 2,
+        files: [
+          { relativePath: 'guidelines.md', bytes: 10, sha256: fixture.guidelinesSha, excerpt: 'g', truncated: false },
+          { relativePath: 'proposal.md', bytes: 10, sha256: fixture.proposalSha, excerpt: 'p', truncated: false },
+        ],
+      }
+      const w0 = await writeDurableStepArtifact({
+        runOutDir: fixture.runOutDir,
+        runId,
+        snapshotVersion: 'v1',
+        stepIndex: 0,
+        stepId: 'snapshot_inventory',
+        inputFingerprint: fp0,
+        executorSessionId: null,
+        payload: legacyInventory,
+        writtenAt: '2026-09-01T00:00:00.000Z',
+      })
+      await runtime.store.markStepRunning(runId, 0, fp0)
+      await runtime.store.commitStepCompleted({
+        runId,
+        stepIndex: 0,
+        inputFingerprint: fp0,
+        outputArtifactPath: w0.artifactPath,
+        outputSha256: w0.payloadSha256,
+        reusedDurableResult: false,
+        executorSessionId: null,
+      })
+
+      const fp1 = sha256Hex(canonicalJson({
+        workflowId: run.workflowId,
+        workflowVersion: run.workflowVersion,
+        snapshotVersion: run.snapshotVersion,
+        prompt: run.prompt,
+        inventorySha256: w0.payloadSha256,
+      }))
+      const legacyAnalysis = validAnalysisPayload(fixture.guidelinesSha, fixture.proposalSha)
+      const w1 = await writeDurableStepArtifact({
+        runOutDir: fixture.runOutDir,
+        runId,
+        snapshotVersion: 'v1',
+        stepIndex: 1,
+        stepId: 'requirement_analysis',
+        inputFingerprint: fp1,
+        executorSessionId: agent.session.id,
+        payload: legacyAnalysis,
+        writtenAt: '2026-09-01T00:00:01.000Z',
+      })
+      await runtime.store.markStepRunning(runId, 1, fp1)
+      await runtime.store.commitStepCompleted({
+        runId,
+        stepIndex: 1,
+        inputFingerprint: fp1,
+        outputArtifactPath: w1.artifactPath,
+        outputSha256: w1.payloadSha256,
+        reusedDurableResult: false,
+        executorSessionId: agent.session.id,
+      })
+
+      const fp2 = sha256Hex(canonicalJson({
+        workflowId: run.workflowId,
+        workflowVersion: run.workflowVersion,
+        snapshotVersion: run.snapshotVersion,
+        inventorySha256: w0.payloadSha256,
+        analysisSha256: w1.payloadSha256,
+      }))
+      // Legacy Step 2 payload without new optional fields (verificationScope/itemGroundings/unsupportedMissingMaterials)
+      const legacyCitationCheck = {
+        verified: true,
+        totalCitations: 1,
+        verifiedCitations: [{
+          itemId: 'REQ-01',
+          relativePath: 'guidelines.md',
+          quote: '项目申报书须包含项目目标、受益人群及年度执行计划。',
+          sha256: fixture.guidelinesSha,
+        }],
+        rejectedCitations: [],
+        renderedMarkdown: '# Legacy Checklist (qinghe-2026)\n',
+      }
+      const w2 = await writeDurableStepArtifact({
+        runOutDir: fixture.runOutDir,
+        runId,
+        snapshotVersion: 'v1',
+        stepIndex: 2,
+        stepId: 'citation_check',
+        inputFingerprint: fp2,
+        executorSessionId: null,
+        payload: legacyCitationCheck,
+        writtenAt: '2026-09-01T00:00:02.000Z',
+      })
+      await runtime.store.markStepRunning(runId, 2, fp2)
+      await runtime.store.commitStepCompleted({
+        runId,
+        stepIndex: 2,
+        inputFingerprint: fp2,
+        outputArtifactPath: w2.artifactPath,
+        outputSha256: w2.payloadSha256,
+        reusedDurableResult: false,
+        executorSessionId: null,
+      })
+      await runtime.store.markRunCompleted(runId, join(fixture.runOutDir, 'checklist-verified.md'))
+
+      const runner = new QingheChecklistFlowRunner(runtime.ctx, runtime.store, authority, DEFAULT_CONFIG)
+      const reopened = await runner.resume({ runId, agent })
+      expect(reopened.status).toBe('completed')
+      if (reopened.status !== 'completed') return
+      expect(reopened.run.workflowId).toBe(QINGHE_CHECKLIST_WORKFLOW_ID)
+      expect(reopened.run.workflowVersion).toBe(QINGHE_CHECKLIST_WORKFLOW_VERSION)
+      expect(reopened.citationCheck.verified).toBe(true)
+      expect(reopened.finalMarkdown).toBe('# Legacy Checklist (qinghe-2026)\n')
+      expect(runtime.llmCalls.count).toBe(0)
     } finally {
       await runtime.cleanup()
     }

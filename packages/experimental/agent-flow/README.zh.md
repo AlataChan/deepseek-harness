@@ -1,5 +1,5 @@
 ---
-description: "版本化、可恢复的清禾申报清单线性 Flow，具备单调 SQLite 状态与确定性引用校验。"
+description: "版本化、可恢复的申报清单线性 Flow，具备单调 SQLite 状态与逐项确定性摘录核验。"
 kind: "package-reference"
 ---
 
@@ -9,7 +9,7 @@ kind: "package-reference"
 
 ## 概述
 
-在现有 `WorkflowEngine` 与 `Agent` 接缝之上运行单个版本化的线性三步清禾申报材料核对 Flow（`snapshot_inventory`、`requirement_analysis`、`citation_check`），不修改 `agent-loop`，也不引入通用分支/循环 DSL。执行前固定工作流版本与快照版本，每一步执行与恢复前重新校验当前授权与规范 `realpath` 隔离边界，并在提交 SQLite 检查点之前原子落盘步骤结果。
+在现有 `WorkflowEngine` 与 `Agent` 接缝之上运行单个版本化的线性三步申报材料核对 Flow（`snapshot_inventory`、`requirement_analysis`、`citation_check`），不修改 `agent-loop`，也不引入通用分支/循环 DSL。执行前固定工作流版本与快照版本，每一步执行与恢复前重新校验当前授权与规范 `realpath` 隔离边界，报告标题由固定的项目/清单元数据派生，步骤 2 逐项核验条目及待补充材料声明的原文摘录存在性（区别于事实蕴涵校验），并在提交 SQLite 检查点之前原子落盘步骤结果。
 
 ## 目录
 
@@ -24,7 +24,7 @@ kind: "package-reference"
 
 ### 适用场景
 
-当 IM 租户运行时处理清禾申报材料清单任务，并需要确定的重启恢复、只读快照隔离与确定性引用校验时，按配置显式启用 `checklistFlow.enabled`。未启用时保持原有单轮私有任务行为不变。
+当 IM 租户运行时处理申报材料清单任务，并需要确定的重启恢复、只读快照隔离与逐项确定性摘录核验时，按配置显式启用 `checklistFlow.enabled`。未启用时保持原有单轮私有任务行为不变。
 
 ### 入口
 
@@ -70,7 +70,8 @@ kind: "package-reference"
 
 <a id="known-limitations-and-deferred-work"></a>
 
-- 仅实现固定三步线性 `qinghe-application-checklist@1.0.0` Flow；通用分支、循环与多工作流编排 DSL 不在范围内。
+- 仅实现固定三步线性 `qinghe-application-checklist@1.0.0` Flow（保留持久化工作流 ID 以兼容既有记录）；通用分支、循环与多工作流编排 DSL 不在范围内。
+- 步骤 2（`citation_check`）仅核验文件归属、SHA-256 完整性、逐项引用落地与原文摘录存在性（`excerpt_existence_only`），不校验模型结论的事实蕴涵关系。
 - 恢复时遇到 `in_flight` 外部副作用将停留在 `uncertain` 等待人工检查，不会自动重放。
 - 要求已固定的项目快照包含 `manifest.json` 及配置的 `guidelinesFile`。
 
