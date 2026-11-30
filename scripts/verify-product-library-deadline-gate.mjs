@@ -65,12 +65,51 @@ function stageInstalledResolutionRoot() {
   return temp
 }
 
+const PROMPT_VIEWER_URL = 'http://127.0.0.1:43210/a/art_fast_1'
+const LATE_VIEWER_URL = 'http://127.0.0.1:43210/a/art_late'
+
+function createDeferred() {
+  let resolve
+  let reject
+  const promise = new Promise((res, rej) => {
+    resolve = res
+    reject = rej
+  })
+  return { promise, resolve, reject }
+}
+
+async function withTimeout(promise, ms, message) {
+  let timer
+  try {
+    return await Promise.race([
+      promise,
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error(message)), ms)
+      }),
+    ])
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+async function readJsonBody(req) {
+  const chunks = []
+  for await (const chunk of req) chunks.push(chunk)
+  return JSON.parse(Buffer.concat(chunks).toString('utf8'))
+}
+
+async function flushEventLoop() {
+  await new Promise((resolve) => setImmediate(resolve))
+  await new Promise((resolve) => setImmediate(resolve))
+}
+
 const unhandled = []
 const onUnhandled = (reason) => { unhandled.push(reason) }
 process.on('unhandledRejection', onUnhandled)
 
 const temp = stageInstalledResolutionRoot()
 const heldResponses = new Set()
+let delayedOpen = null
 let server
 let root
 
@@ -88,6 +127,7 @@ try {
   const { registerRoutes, libraryApi } = await import(`data:text/javascript;base64,${routeModule}`)
 
   let mode = 'fast'
+  let fastOpenRequestBody = null
   const routesSeen = []
   const thumbnailWrites = []
   const storedThumbnails = new Map()
@@ -95,10 +135,10 @@ try {
   server = createServer(async (req, res) => {
     routesSeen.push(req.url ?? '')
     const url = new URL(req.url ?? '/', 'http://127.0.0.1')
-    const respondJson = (body, status = 200) => {
+    const respondJson = (body, status = 200, onSent) => {
       if (res.writableEnded || res.destroyed) return
       res.writeHead(status, { 'content-type': 'application/json', connection: 'close' })
-      res.end(JSON.stringify(body))
+      res.end(JSON.stringify(body), () => { onSent?.() })
     }
 
     if (mode === 'stuck') {
@@ -127,15 +167,39 @@ try {
       return
     }
 
-    if (mode === 'slow-open') {
-      await delay(1500)
-      if (url.pathname === '/api/open-artifact.artifacts.open') {
-        respondJson({ page_url: 'http://127.0.0.1:43210/a/art_late', url: 'http://127.0.0.1:43210/a/art_late' })
-      } else if (url.pathname === '/api/open-artifact.artifact') {
-        respondJson({ id: 'art_late', title: 'Late Artifact', type: 'docs' })
-      } else {
-        respondJson({ code: 'not_found', message: `unexpected slow-open route ${url.pathname}` }, 404)
+    if (mode === 'delayed-open') {
+      const state = delayedOpen
+      if (url.pathname === '/api/open-artifact.artifacts.open' && req.method === 'POST') {
+        state.requestBody = await readJsonBody(req)
+        heldResponses.add(res)
+        res.on('close', () => { heldResponses.delete(res) })
+        state.arrived.resolve()
+        await state.release.promise
+        heldResponses.delete(res)
+        respondJson({ view_url: LATE_VIEWER_URL }, 200, () => state.openReplySent.resolve())
+        return
       }
+      if (url.pathname === '/api/open-artifact.artifact' && req.method === 'GET') {
+        respondJson(
+          { id: url.searchParams.get('id') ?? '', title: 'Late Artifact', type: 'docs' },
+          200,
+          () => state.artifactReplySent.resolve(),
+        )
+        return
+      }
+      respondJson({ code: 'not_found', message: `unexpected delayed-open route ${req.method} ${url.pathname}` }, 404)
+      return
+    }
+
+    if (url.pathname === '/api/open-artifact.artifacts.open' && req.method === 'POST') {
+      fastOpenRequestBody = await readJsonBody(req)
+      respondJson({ view_url: PROMPT_VIEWER_URL })
+      return
+    }
+
+    if (url.pathname === '/api/open-artifact.artifact' && req.method === 'GET') {
+      const id = url.searchParams.get('id') ?? ''
+      respondJson({ id, title: 'Fast Fixture', type: 'docs' })
       return
     }
 
@@ -200,7 +264,38 @@ try {
     openedViewerUrls.push(url.href)
   })
 
-  registerRoutes(connection.fetch, {
+  const openRouteDrains = []
+  const openRouteDrainWaiters = []
+  const recordOpenRouteDrain = (entry) => {
+    const waiter = openRouteDrainWaiters.shift()
+    if (waiter) waiter.resolve(entry)
+    else openRouteDrains.push(entry)
+  }
+  const waitForNextOpenRouteDrain = () => {
+    if (openRouteDrains.length > 0) return Promise.resolve(openRouteDrains.shift())
+    const waiter = createDeferred()
+    openRouteDrainWaiters.push(waiter)
+    return waiter.promise
+  }
+
+  registerRoutes({
+    register(route) {
+      if (route.path !== '/api/open-artifact.artifacts.open') {
+        return connection.fetch.register(route)
+      }
+      return connection.fetch.register({
+        ...route,
+        fetch: async (request) => {
+          const response = await route.fetch(request)
+          const copy = response.clone()
+          void copy.json().catch(() => null).then((body) => {
+            recordOpenRouteDrain({ status: response.status, body })
+          })
+          return response
+        },
+      })
+    },
+  }, {
     library: libraryApi({
       daemon: async () => ({ url: fixtureUrl, token: 'isolated-deadline-gate' }),
     }),
@@ -240,7 +335,25 @@ try {
   assert.equal(ok.result.value.status, 200)
   assert.equal(JSON.parse(ok.result.value.body).artifacts[0]?.id, 'art_fast_1')
 
-  // 2. Non-cooperative slow daemon headers (1500ms vs 1000ms deadline) must settle at ~1000ms, not ~1528ms.
+  // 2. Positive control: prompt open(viewer="browser") with pinned-daemon `view_url` invokes the recorder once.
+  routesSeen.length = 0
+  mode = 'fast'
+  const promptDrainPromise = waitForNextOpenRouteDrain()
+  const promptOpen = await invokeViaGateway({ operation: 'open', id: 'art_fast_1', viewer: 'browser' })
+  assert.equal(promptOpen.result?.ok, true, `expected prompt browser open to succeed: ${JSON.stringify(promptOpen)}`)
+  assert.equal(promptOpen.result.value.status, 200)
+  const promptOpenBody = JSON.parse(promptOpen.result.value.body)
+  assert.equal(promptOpenBody.url, PROMPT_VIEWER_URL)
+  assert.equal(promptOpenBody.opened, true)
+  assert.equal(promptOpenBody.title, 'Fast Fixture')
+  assert.deepEqual(fastOpenRequestBody, { id: 'art_fast_1', host: false })
+  assert.deepEqual(routesSeen, ['/api/open-artifact.artifacts.open', '/api/open-artifact.artifact?id=art_fast_1'])
+  const promptDrain = await withTimeout(promptDrainPromise, 2000, 'prompt open route did not drain')
+  assert.equal(promptDrain.status, 200)
+  assert.equal(promptDrain.body?.url, PROMPT_VIEWER_URL)
+  assert.deepEqual(openedViewerUrls, [PROMPT_VIEWER_URL], 'prompt browser open must invoke viewer opener exactly once')
+
+  // 3. Non-cooperative slow daemon headers (1500ms vs 1000ms deadline) must settle at ~1000ms, not ~1528ms.
   routesSeen.length = 0
   mode = 'slow-headers'
   const tSlow = performance.now()
@@ -254,18 +367,40 @@ try {
   await delay(650)
   assert.deepEqual([...routesSeen].sort(), ['/api/open-artifact.artifacts', '/api/open-artifact.types'])
 
-  // 3. Non-cooperative slow open(viewer="browser") must time out and NEVER open a late viewer.
-  mode = 'slow-open'
+  // 4. Delayed open(viewer="browser"): hold a viable `view_url` daemon reply past the 1s budget,
+  // confirm timeout, release the late reply, wait for daemon + installed route drain, and assert no late viewer opens.
+  routesSeen.length = 0
+  delayedOpen = {
+    arrived: createDeferred(),
+    release: createDeferred(),
+    openReplySent: createDeferred(),
+    artifactReplySent: createDeferred(),
+    requestBody: null,
+  }
+  mode = 'delayed-open'
+  const lateDrainPromise = waitForNextOpenRouteDrain()
   const tOpen = performance.now()
   const timedOutOpen = await invokeViaGateway({ operation: 'open', id: 'art_late', viewer: 'browser' })
   const openElapsedMs = Math.round(performance.now() - tOpen)
   assert.equal(timedOutOpen.result?.ok, false)
-  assert.equal(timedOutOpen.result.error.code, 'productLibrary/timeout')
+  assert.equal(timedOutOpen.result.error.code, 'productLibrary/timeout', `unexpected open error: ${JSON.stringify(timedOutOpen)}`)
+  assert.equal(timedOutOpen.result.error.details.operation, 'open')
+  assert.equal(timedOutOpen.result.error.details.timeoutMs, config.timeoutMs)
   assert(openElapsedMs < 1350, `open deadline leaked (${openElapsedMs}ms)`)
-  await delay(650)
-  assert.deepEqual(openedViewerUrls, [], 'late viewer must never be opened after timeout')
+  await withTimeout(delayedOpen.arrived.promise, 1000, 'delayed open request never reached fixture daemon')
+  assert.deepEqual(delayedOpen.requestBody, { id: 'art_late', host: false })
+  delayedOpen.release.resolve()
+  await withTimeout(delayedOpen.openReplySent.promise, 2000, 'delayed open daemon reply was not attempted')
+  await withTimeout(delayedOpen.artifactReplySent.promise, 2000, 'delayed artifact lookup reply did not complete')
+  const lateDrain = await withTimeout(lateDrainPromise, 2000, 'installed open route did not drain after late reply')
+  assert.equal(lateDrain.status, 200)
+  assert.equal(lateDrain.body?.url, LATE_VIEWER_URL)
+  const lateOpenRoutesSeen = [...routesSeen]
+  assert.deepEqual(lateOpenRoutesSeen, ['/api/open-artifact.artifacts.open', '/api/open-artifact.artifact?id=art_late'])
+  await flushEventLoop()
+  assert.deepEqual(openedViewerUrls, [PROMPT_VIEWER_URL], 'late viewer must never be opened after timeout')
 
-  // 4. Manual caller cancellation against a stuck daemon settles promptly without waiting for deadline.
+  // 5. Manual caller cancellation against a stuck daemon settles promptly without waiting for deadline.
   mode = 'stuck'
   const cancelController = new AbortController()
   const tCancel = performance.now()
@@ -276,7 +411,7 @@ try {
   assert.equal(cancelled.result.error.code, 'gateway/cancelled', `unexpected cancel response: ${JSON.stringify(cancelled)}`)
   assert(cancelElapsedMs < 600, `manual cancellation waited too long (${cancelElapsedMs}ms)`)
 
-  // 5. Pending/stalled daemon response body behind pinned dsh-open-artifact settles at deadline.
+  // 6. Pending/stalled daemon response body behind pinned dsh-open-artifact settles at deadline.
   mode = 'stalled-body'
   const tStalledDaemon = performance.now()
   const stalledDaemon = await invokeViaGateway({ operation: 'list' })
@@ -285,7 +420,7 @@ try {
   assert.equal(stalledDaemon.result.error.code, 'productLibrary/timeout')
   assert(stalledDaemonMs < 1350, `stalled daemon body leaked (${stalledDaemonMs}ms)`)
 
-  // 6. Direct stalled ReadableStream response body settles at deadline and cancels the stream.
+  // 7. Direct stalled ReadableStream response body settles at deadline and cancels the stream.
   const tStalledStream = performance.now()
   const stalledStream = await invokeViaGateway({ operation: 'updates' })
   const stalledStreamMs = Math.round(performance.now() - tStalledStream)
@@ -295,7 +430,7 @@ try {
   await delay(50)
   assert.equal(stalledStreamCancelled, true, 'stalled response body stream must be cancelled on timeout')
 
-  // 7. Decoded thumbnail byte bound enforced over the real Typert wire codec (1024 accepted and stored, 1025 rejected before dispatch).
+  // 8. Decoded thumbnail byte bound enforced over the real Typert wire codec (1024 accepted and stored, 1025 rejected before dispatch).
   mode = 'fast'
   const exactJpeg = Buffer.alloc(config.maxThumbnailBytes, 0x22)
   exactJpeg.set([0xff, 0xd8, 0xff])
@@ -343,8 +478,12 @@ try {
   console.log(JSON.stringify({
     gate: 'product-library-deadline-and-bounds',
     deadlineMs: config.timeoutMs,
+    promptOpenViewerUrl: promptOpenBody.url,
     slowHeadersElapsedMs: slowElapsedMs,
     slowOpenElapsedMs: openElapsedMs,
+    lateOpenDrainedStatus: lateDrain.status,
+    lateOpenDrainedUrl: lateDrain.body?.url ?? null,
+    lateOpenRoutesSeen,
     manualCancelElapsedMs: cancelElapsedMs,
     stalledDaemonBodyElapsedMs: stalledDaemonMs,
     stalledStreamElapsedMs: stalledStreamMs,
@@ -356,6 +495,7 @@ try {
   }))
 } finally {
   process.off('unhandledRejection', onUnhandled)
+  delayedOpen?.release.resolve()
   for (const res of heldResponses) res.destroy()
   heldResponses.clear()
   if (root) await root.fiber.dispose()
