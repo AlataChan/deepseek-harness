@@ -1002,7 +1002,16 @@ export class IngressService implements IngressDurableAcceptor {
       ) {
         return 'activated'
       }
-      await this.ingressStorage.putBinding(binding)
+      // Preserve an existing active row's ownership (never stamp a pairing claim onto an independent binding).
+      const nextBinding: OperatorBindingRecord = existing !== undefined && existing.revokedAt === null
+        ? (() => {
+          const { enrollmentClaimId: _drop, ...base } = binding
+          return existing.enrollmentClaimId !== undefined
+            ? { ...base, enrollmentClaimId: existing.enrollmentClaimId }
+            : base
+        })()
+        : binding
+      await this.ingressStorage.putBinding(nextBinding)
       return 'activated'
     })
   }
@@ -1010,14 +1019,16 @@ export class IngressService implements IngressDurableAcceptor {
   /**
    * Roll back an unconfirmed active self-service operator binding inside the serialized binding
    * queue if a downstream pairing step fails or observes a concurrent revocation/rotation.
-   * Never deletes a durably revoked binding row.
+   * Never deletes a durably revoked binding row, and when `expectedClaimId` is provided never
+   * deletes a row whose `enrollmentClaimId` does not match.
    *
    * @param bindingKey - Encoded operator binding key.
+   * @param expectedClaimId - Optional durable enrollment claim ID required before deleting.
    * @returns Resolution after rollback.
    */
-  rollbackPairedBinding(bindingKey: string): Promise<void> {
+  rollbackPairedBinding(bindingKey: string, expectedClaimId?: string): Promise<void> {
     return this.bindingOperation(async () => {
-      await this.ingressStorage.deleteActiveBinding(bindingKey)
+      await this.ingressStorage.deleteActiveBinding(bindingKey, expectedClaimId)
     })
   }
 

@@ -37,6 +37,8 @@ export const privateDmBindingRecordSchema = z.object({
   allowedTargets: z.array(z.string().min(1)).min(1),
   revision: z.number().int().positive(),
   status: z.enum(['active', 'revoked']),
+  /** Durable two-phase approval claim ID when created by owner-approved pairing; absent on independent/config bindings. */
+  enrollmentClaimId: z.string().min(1).optional(),
   updatedAt: z.string().min(1),
 }).strict()
 
@@ -334,14 +336,21 @@ export class GroupDmRouter {
           }))
           continue
         }
-        if (existing.dmChatId !== entry.dmChatId || !sameStringSet(existing.allowedTargets, targets)) {
-          await this.bindings.update(key, current => ({
-            ...current,
-            dmChatId: entry.dmChatId,
-            allowedTargets: targets,
-            revision: current.revision + 1,
-            updatedAt: stamp,
-          }))
+        if (
+          existing.dmChatId !== entry.dmChatId
+          || !sameStringSet(existing.allowedTargets, targets)
+          || existing.enrollmentClaimId !== undefined
+        ) {
+          await this.bindings.update(key, (current) => {
+            const { enrollmentClaimId: _cleared, ...base } = current
+            return {
+              ...base,
+              dmChatId: entry.dmChatId,
+              allowedTargets: targets,
+              revision: current.revision + 1,
+              updatedAt: stamp,
+            }
+          })
         }
       }
     })
@@ -403,6 +412,7 @@ export class GroupDmRouter {
     readonly person: VerifiedPerson
     readonly dmChatId: string
     readonly allowedTargets?: readonly string[] | undefined
+    readonly claimId?: string | undefined
   }): Promise<SelfServiceBindingActivationResult> {
     return this.enqueue(async () => {
       if (
@@ -430,6 +440,7 @@ export class GroupDmRouter {
         return { outcome: 'activated', binding: existing }
       }
       const stamp = this.now().toISOString()
+      const preservedClaim = existing !== undefined ? existing.enrollmentClaimId : params.claimId
       const record: PrivateDmBindingRecord = {
         bindingKey: key,
         provider: 'feishu',
@@ -440,6 +451,7 @@ export class GroupDmRouter {
         allowedTargets: targets,
         revision: existing ? existing.revision + 1 : 1,
         status: 'active',
+        ...(preservedClaim !== undefined ? { enrollmentClaimId: preservedClaim } : {}),
         updatedAt: stamp,
       }
       await this.bindings.put(key, record)
@@ -449,15 +461,17 @@ export class GroupDmRouter {
 
   /**
    * Compensate an unconfirmed active private-DM binding created by an interrupted two-phase
-   * approval that failed closed before reaching `approved`. Runs inside the serialized queue,
-   * never deletes a `revoked` binding, and never deletes a binding bound to a different DM chat.
+   * approval that failed closed before reaching `approved`. Runs inside the serialized queue
+   * and deletes the row ONLY when `status === 'active'`, `dmChatId` matches, AND
+   * `enrollmentClaimId === params.claimId`, preserving any independently created or replaced binding.
    *
-   * @param params - Verified person and exact DM chat ID owned by the interrupted enrollment.
-   * @returns True when the matching active binding was deleted; false when absent, revoked, or rotated.
+   * @param params - Verified person, DM chat ID, and durable enrollment claim ID.
+   * @returns True when the matching claimed active binding was deleted; false otherwise.
    */
   rollbackSelfServiceBinding(params: {
     readonly person: VerifiedPerson
     readonly dmChatId: string
+    readonly claimId: string
   }): Promise<boolean> {
     return this.enqueue(async () => {
       if (
@@ -468,7 +482,12 @@ export class GroupDmRouter {
       }
       const key = encodePrivateDmBindingKey(params.person)
       const existing = this.bindings.get(key)
-      if (!existing || existing.status === 'revoked' || existing.dmChatId !== params.dmChatId) {
+      if (
+        !existing
+        || existing.status === 'revoked'
+        || existing.dmChatId !== params.dmChatId
+        || existing.enrollmentClaimId !== params.claimId
+      ) {
         return false
       }
       await this.bindings.delete(key)

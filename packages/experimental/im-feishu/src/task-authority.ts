@@ -55,6 +55,12 @@ const grantSchema = z.object({
   readers: z.array(z.string().min(1)),
   /** Readers explicitly revoked by an owner; boot reconciliation preserves these until restored or removed from config. */
   revokedReaders: z.array(z.string().min(1)).default([]),
+  /**
+   * Maps dynamically enrolled reader personKey -> durable two-phase approval claim ID (requestId).
+   * Atomically written with `readers` during two-phase pairing and cleared by any independent enrollment
+   * or revocation so compensation only ever rolls back grants actually created by that claim.
+   */
+  readerEnrollmentClaims: z.record(z.string().min(1), z.string().min(1)).optional(),
 }).strict()
 
 /** Current owners and readers for one project. */
@@ -372,25 +378,41 @@ export class TaskAuthority {
     const wasOwner = existing.owners.includes(targetPersonKey)
     const wasReader = existing.readers.includes(targetPersonKey)
     if (!wasOwner && !wasReader) return false
-    await this.grants.update(this.share.projectCode, current => ({
-      ...current,
-      owners: current.owners.filter(item => item !== targetPersonKey),
-      readers: current.readers.filter(item => item !== targetPersonKey),
-      revokedReaders: wasReader && !current.revokedReaders.includes(targetPersonKey)
-        ? [...current.revokedReaders, targetPersonKey]
-        : current.revokedReaders,
-    }))
+    await this.grants.update(this.share.projectCode, (current) => {
+      const { readerEnrollmentClaims: existingClaims, ...base } = current
+      const nextClaims = existingClaims === undefined
+        ? undefined
+        : Object.fromEntries(Object.entries(existingClaims).filter(([k]) => k !== targetPersonKey))
+      return {
+        ...base,
+        owners: current.owners.filter(item => item !== targetPersonKey),
+        readers: current.readers.filter(item => item !== targetPersonKey),
+        revokedReaders: wasReader && !current.revokedReaders.includes(targetPersonKey)
+          ? [...current.revokedReaders, targetPersonKey]
+          : current.revokedReaders,
+        ...(nextClaims !== undefined && Object.keys(nextClaims).length > 0 ? { readerEnrollmentClaims: nextClaims } : {}),
+      }
+    })
     return true
   }
 
   /**
    * Enroll a new reader or restore a previously revoked reader on behalf of a verified current owner.
    * Preserves all retained tasks and sessions; read-time grant checks observe the restoration immediately.
+   * When `options.claimId` is supplied (two-phase pairing), atomically stamps that claim on newly
+   * granted/restored readers; when omitted (independent owner enrollment), clears any prior claim
+   * so an unrelated failed pairing can never roll back the independent grant.
+   *
    * @param actor - Verified current project owner executing the enrollment or restoration.
    * @param target - Verified person belonging to this deployment's provider, app, and tenant.
+   * @param options - Optional durable enrollment claim ID for two-phase pairing compensation.
    * @returns Whether the grant changed, whether a prior revocation tombstone was cleared, and canonical personKey.
    */
-  async enrollReader(actor: VerifiedPerson, target: VerifiedPerson): Promise<{
+  async enrollReader(
+    actor: VerifiedPerson,
+    target: VerifiedPerson,
+    options?: { readonly claimId?: string | undefined },
+  ): Promise<{
     readonly changed: boolean
     readonly restored: boolean
     readonly personKey: string
@@ -413,14 +435,35 @@ export class TaskAuthority {
     }
     const restored = existing.revokedReaders.includes(key)
     const alreadyReader = existing.readers.includes(key)
+    const claimId = options?.claimId
     if (alreadyReader && !restored) {
+      // Independent owner enrollment (no claimId) affirms ownership and clears any pending pairing claim.
+      if (claimId === undefined && existing.readerEnrollmentClaims?.[key] !== undefined) {
+        await this.grants.update(this.share.projectCode, (current) => {
+          const remaining = Object.fromEntries(
+            Object.entries(current.readerEnrollmentClaims ?? {}).filter(([k]) => k !== key),
+          )
+          const { readerEnrollmentClaims: _drop, ...base } = current
+          return Object.keys(remaining).length > 0 ? { ...base, readerEnrollmentClaims: remaining } : base
+        })
+      }
       return { changed: false, restored: false, personKey: key }
     }
-    await this.grants.update(this.share.projectCode, current => ({
-      ...current,
-      readers: current.readers.includes(key) ? current.readers : [...current.readers, key],
-      revokedReaders: current.revokedReaders.filter(item => item !== key),
-    }))
+    await this.grants.update(this.share.projectCode, (current) => {
+      const { readerEnrollmentClaims: existingClaims, ...base } = current
+      const filteredClaims = Object.fromEntries(
+        Object.entries(existingClaims ?? {}).filter(([k]) => k !== key),
+      )
+      const nextClaims: Record<string, string> = claimId !== undefined
+        ? { ...filteredClaims, [key]: claimId }
+        : filteredClaims
+      return {
+        ...base,
+        readers: current.readers.includes(key) ? current.readers : [...current.readers, key],
+        revokedReaders: current.revokedReaders.filter(item => item !== key),
+        ...(Object.keys(nextClaims).length > 0 ? { readerEnrollmentClaims: nextClaims } : {}),
+      }
+    })
     return { changed: true, restored, personKey: key }
   }
 
@@ -450,19 +493,19 @@ export class TaskAuthority {
 
   /**
    * Compensate an unconfirmed reader enrollment owned by an interrupted two-phase access approval
-   * that failed closed before reaching `approved`. Operates strictly on `projectCode`, never
-   * removes an owner, never strips an independent statically configured reader (unless restoring
-   * a prior revocation tombstone cleared by this enrollment), and preserves independent revocations.
+   * that failed closed before reaching `approved`. Operates strictly on `projectCode` AND strictly
+   * when `readerEnrollmentClaims[personKey] === options.claimId`, guaranteeing that independent
+   * dynamic or configured enrollments for the same person are never removed.
    *
    * @param projectCode - Exact project code captured on the access request when approval started.
    * @param target - Verified requester identity whose unconfirmed grant should be rolled back.
-   * @param options - Optional flag to restore a pre-existing `revokedReaders` tombstone.
-   * @returns True when the grant row was modified; false when already compensated or protected.
+   * @param options - Required durable claim ID matching the atomic grant write, plus optional tombstone flag.
+   * @returns True when the matching claimed grant was rolled back; false when absent or independently owned.
    */
   rollbackEnrolledReader(
     projectCode: string,
     target: VerifiedPerson,
-    options?: { readonly restoreRevokedTombstone?: boolean | undefined },
+    options: { readonly claimId: string; readonly restoreRevokedTombstone?: boolean | undefined },
   ): Promise<boolean> {
     return this.enqueue(async () => {
       const parsed = parseVerifiedPerson(target)
@@ -473,20 +516,28 @@ export class TaskAuthority {
       if (!existing) return false
       const key = personKey(parsed)
       if (existing.owners.includes(key)) return false
-      const restoreTombstone = options?.restoreRevokedTombstone === true
+      if (existing.readerEnrollmentClaims?.[key] !== options.claimId) {
+        return false
+      }
+      const restoreTombstone = options.restoreRevokedTombstone === true
       const isStaticConfiguredReader = projectCode === this.share.projectCode
         && this.share.readers.some(reader => personKey(reader) === key)
       if (isStaticConfiguredReader && !restoreTombstone) return false
-      const inReaders = existing.readers.includes(key)
-      const needsTombstone = restoreTombstone && !existing.revokedReaders.includes(key)
-      if (!inReaders && !needsTombstone) return false
-      await this.grants.update(projectCode, current => ({
-        ...current,
-        readers: current.readers.filter(item => item !== key),
-        revokedReaders: restoreTombstone && !current.revokedReaders.includes(key)
-          ? [...current.revokedReaders, key]
-          : current.revokedReaders,
-      }))
+      await this.grants.update(projectCode, (current) => {
+        if (current.readerEnrollmentClaims?.[key] !== options.claimId) return current
+        const { readerEnrollmentClaims: existingClaims, ...base } = current
+        const nextClaims = Object.fromEntries(
+          Object.entries(existingClaims ?? {}).filter(([k]) => k !== key),
+        )
+        return {
+          ...base,
+          readers: current.readers.filter(item => item !== key),
+          revokedReaders: restoreTombstone && !current.revokedReaders.includes(key)
+            ? [...current.revokedReaders, key]
+            : current.revokedReaders,
+          ...(Object.keys(nextClaims).length > 0 ? { readerEnrollmentClaims: nextClaims } : {}),
+        }
+      })
       return true
     })
   }

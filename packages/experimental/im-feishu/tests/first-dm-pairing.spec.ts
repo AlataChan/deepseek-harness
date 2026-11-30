@@ -211,6 +211,8 @@ async function bootSingleDaemon(
     readonly projectCode?: string
     readonly groupChatId?: string
     readonly target?: DispatchTarget
+    readonly owners?: readonly (typeof ALICE)[]
+    readonly extraOperatorBindings?: readonly Record<string, unknown>[]
     readonly beforeVerifyPrivateDm?: (chatId: string) => Promise<void>
     readonly onPairingApprovalStep?: FirstDmPairingGatewayDeps['onApprovalStepPersisted']
   } = {},
@@ -385,7 +387,7 @@ async function bootSingleDaemon(
       projectCode,
       sourcePath: dirs.sourceDir,
       publishRoot: dirs.publishDir,
-      owners: [ALICE],
+      owners: [...(options.owners ?? [ALICE])],
       readers: [BOB],
       guidelinesFile: 'guidelines.md',
     },
@@ -460,6 +462,7 @@ async function bootSingleDaemon(
         authorizedAt: '2026-11-29T00:00:00.000Z',
         revokedAt: null,
       },
+      ...(options.extraOperatorBindings ?? []),
     ]),
     channel: {
       kind: 'feishu',
@@ -1922,6 +1925,185 @@ describe('first-DM self-service pairing and owner access approval', () => {
       await hRecovered.ctx.imIngress.handleIncomingMessage(makeGroupMentionEvent({
         senderId: CHARLIE.value,
         text: '当前管理员安全前向恢复后执行',
+      }))
+      await pumpUntilIdle(hRecovered)
+      expect(hRecovered.llmCalls.length).toBeGreaterThan(0)
+      expect(hRecovered.sentTexts.some(m => m.chatId === CHARLIE_DM_CHAT_ID && m.text.includes('申报材料核对完成'))).toBe(true)
+    } finally {
+      await hRecovered.dispose()
+    }
+  })
+
+  it('preserves interleaved independent dynamic enrollment and same-chat binding replacement for the SAME requester while compensating truly claimed effects', async () => {
+    const dirs = await prepareFixtureWorkspace()
+    const OWNER2 = {
+      provider: 'feishu' as const,
+      appId: APP_ID,
+      tenantId: TENANT_ID,
+      family: 'open_id' as const,
+      value: 'ou_owner2_independent',
+    }
+    let charlieReqId = ''
+    let daveReqId = ''
+    let eveReqId = ''
+
+    const hCrash = await bootSingleDaemon(dirs, {
+      owners: [ALICE, OWNER2],
+      onPairingApprovalStep: (step, record) => {
+        if (step === 'group_binding_applied' && record.requesterSenderId === CHARLIE.value) {
+          throw new Error('SIMULATED_CRASH_CHARLIE_GROUP_APPLIED')
+        }
+        if (step === 'grant_written_unrecorded' && record.requesterSenderId === DAVE.value) {
+          throw new Error('SIMULATED_CRASH_DAVE_GRANT_UNRECORDED')
+        }
+        if (step === 'grant_written_unrecorded' && record.requesterSenderId === EVE.value) {
+          throw new Error('SIMULATED_CRASH_EVE_GRANT_UNRECORDED')
+        }
+      },
+    })
+    try {
+      // 1. Charlie crashes at group_binding_applied (before ar_charlie calls enrollReader).
+      const rCharlie = await hCrash.ctx.imIngress.handleIncomingMessage(makeDmEvent({
+        senderId: CHARLIE.value, chatId: CHARLIE_DM_CHAT_ID, text: '申请访问',
+      }))
+      charlieReqId = rCharlie.requestId
+      await expect(hCrash.injectCardAction(makeCardCallbackRaw({
+        openId: ALICE.value, chatId: ALICE_DM_CHAT_ID, requestId: charlieReqId, decision: 'approve',
+      }))).rejects.toThrow('SIMULATED_CRASH_CHARLIE_GROUP_APPLIED')
+
+      // 2. Dave crashes at grant_written_unrecorded (ar_dave wrote grant with claimId=daveReqId).
+      const rDave = await hCrash.ctx.imIngress.handleIncomingMessage(makeDmEvent({
+        senderId: DAVE.value, chatId: DAVE_DM_CHAT_ID, text: '申请访问',
+      }))
+      daveReqId = rDave.requestId
+      await expect(hCrash.injectCardAction(makeCardCallbackRaw({
+        openId: ALICE.value, chatId: ALICE_DM_CHAT_ID, requestId: daveReqId, decision: 'approve',
+      }))).rejects.toThrow('SIMULATED_CRASH_DAVE_GRANT_UNRECORDED')
+
+      // 3. Eve crashes at grant_written_unrecorded with NO independent override (truly owned by eveReqId).
+      const rEve = await hCrash.ctx.imIngress.handleIncomingMessage(makeDmEvent({
+        senderId: EVE.value, chatId: EVE_DM_CHAT_ID, text: '申请访问',
+      }))
+      eveReqId = rEve.requestId
+      await expect(hCrash.injectCardAction(makeCardCallbackRaw({
+        openId: ALICE.value, chatId: ALICE_DM_CHAT_ID, requestId: eveReqId, decision: 'approve',
+      }))).rejects.toThrow('SIMULATED_CRASH_EVE_GRANT_UNRECORDED')
+
+      // Interleave independent exposed-authority mutations for the SAME people while requests are still `approving`:
+      // (a) Independent same-chat group binding replacement for Charlie via GroupDmRouter.upsertBinding!
+      const router = hCrash.ctx.imRuntime.getGroupDmRouter()
+      if (!router) throw new Error('Expected GroupDmRouter')
+      const replacedGroupBinding = await router.upsertBinding({
+        person: CHARLIE,
+        dmChatId: CHARLIE_DM_CHAT_ID,
+      })
+      expect(replacedGroupBinding.enrollmentClaimId).toBeUndefined()
+    } finally {
+      await hCrash.dispose()
+    }
+
+    // (b) Interleave independent dynamic enrollment for SAME requester Charlie (after snapshot!)
+    //     and independent dynamic re-affirmation for SAME requester Dave (after ar_dave's enrollReader!),
+    //     matching `publication-runtime.ts:959` calling `TaskAuthority.enrollReader(owner, target)` without a claimId,
+    //     by using real TaskAuthority on the persisted SQLite domain before Alice loses ownership!
+    const { DomainFacility } = await import('@deepseek-ai/dsh-storage-domain')
+    const { SqliteStorageBackend } = await import('@deepseek-ai/dsh-storage-sqlite')
+    const { TaskAuthority, taskDomainSpec } = await import('../src/task-authority.ts')
+    const interleaveCtx = new Context()
+    await interleaveCtx.plugin(Storage)
+    const interleaveSqlite = new SqliteStorageBackend({ path: join(dirs.runtimeDir, 'tenant-runtime.sqlite'), journalMode: 'wal' })
+    const unregister = interleaveCtx.storage.backend.register('sqlite:interleave-test', interleaveSqlite)
+    try {
+      const facility = new DomainFacility(interleaveCtx, { backend: 'sqlite:interleave-test', routes: {} })
+      const authority = await TaskAuthority.open(
+        await facility.open(taskDomainSpec),
+        { assistantId: ASSISTANT_ID, chatId: ALICE_DM_CHAT_ID, projectCode: 'qinghe', person: ALICE },
+        {
+          projectCode: 'qinghe',
+          sourcePath: dirs.sourceDir,
+          publishRoot: dirs.publishDir,
+          owners: [ALICE, OWNER2],
+          readers: [BOB],
+          guidelinesFile: 'guidelines.md',
+        },
+      )
+      // Independent owner OWNER2 enrolls Charlie (never enrolled by ar_charlie) AND independently affirms Dave!
+      await authority.enrollReader(OWNER2, CHARLIE)
+      await authority.enrollReader(OWNER2, DAVE)
+      // OWNER2 revokes ALICE's ownership so all three approving requests (charlieReqId, daveReqId, eveReqId) MUST fail closed on restart!
+      await authority.revokeMemberKey(OWNER2, personKey(ALICE))
+    } finally {
+      await interleaveSqlite.close()
+      unregister()
+      await interleaveCtx.fiber.dispose()
+    }
+
+    // Restart with Charlie also independently bound in static operatorBindings (same chat, same key):
+    const hRecovered = await bootSingleDaemon(dirs, {
+      owners: [OWNER2],
+      publishInitialSnapshot: false,
+      extraOperatorBindings: [
+        {
+          bindingKey: encodeOperatorBindingKey('feishu', APP_ID, TENANT_ID, CHARLIE_DM_CHAT_ID, CHARLIE.value),
+          operatorId: OPERATOR_ID,
+          targetTenantId: TARGET_TENANT_ID,
+          provider: 'feishu',
+          appId: APP_ID,
+          tenantId: TENANT_ID,
+          chatId: CHARLIE_DM_CHAT_ID,
+          senderId: CHARLIE.value,
+          senderFamily: 'open_id',
+          verifiedChatType: 'p2p',
+          authorizedAt: '2026-11-29T01:00:00.000Z',
+          revokedAt: null,
+        },
+      ],
+    })
+    try {
+      // All three interrupted requests failed closed (`expired`, `reconcile_owner_revoked`).
+      expect(hRecovered.pairingService().getRequest(charlieReqId)?.status).toBe('expired')
+      expect(hRecovered.pairingService().getRequest(daveReqId)?.status).toBe('expired')
+      expect(hRecovered.pairingService().getRequest(eveReqId)?.status).toBe('expired')
+
+      const grantAfter = readProjectGrantRow(dirs.runtimeDir, 'qinghe')
+      // Charlie's independent dynamic grant SURVIVED!
+      expect(grantAfter?.readers).toContain(personKey(CHARLIE))
+      // Dave's independently affirmed dynamic grant SURVIVED!
+      expect(grantAfter?.readers).toContain(personKey(DAVE))
+      // Eve's truly claimed unconfirmed grant WAS COMPENSATED!
+      expect(grantAfter?.readers).not.toContain(personKey(EVE))
+
+      // Charlie's independently replaced same-chat group & ingress bindings SURVIVED!
+      const router = hRecovered.ctx.imRuntime.getGroupDmRouter()
+      expect(router?.getBinding(CHARLIE)?.status).toBe('active')
+      expect(router?.getBinding(CHARLIE)?.dmChatId).toBe(CHARLIE_DM_CHAT_ID)
+      expect(readIngressBindings(dirs.ingressDir).some(r => r.senderId === CHARLIE.value && r.revokedAt === null)).toBe(true)
+
+      // Dave's and Eve's unreplaced pairing-claimed bindings WERE COMPENSATED!
+      expect(router?.getBinding(DAVE)).toBeUndefined()
+      expect(router?.getBinding(EVE)).toBeUndefined()
+      expect(readIngressBindings(dirs.ingressDir).some(r => r.senderId === DAVE.value && r.revokedAt === null)).toBe(false)
+      expect(readIngressBindings(dirs.ingressDir).some(r => r.senderId === EVE.value && r.revokedAt === null)).toBe(false)
+
+      // Schedule admission: Charlie & Dave (independently authorized!) PASS; Eve (compensated) FAILS CLOSED!
+      const schedExec = hRecovered.ctx.imRuntime.createScheduledTargetExecutor([GROUP_CHAT_ID])
+      expect(schedExec.checkPersonGrant(CHARLIE)).toBe(true)
+      expect(schedExec.checkPersonGrant(DAVE)).toBe(true)
+      expect(schedExec.checkPersonGrant(EVE)).toBe(false)
+
+      // Actual Eve DM & group @mention admission FAIL CLOSED (0 LLM calls)!
+      await hRecovered.ctx.imIngress.handleIncomingMessage(makeDmEvent({
+        senderId: EVE.value, chatId: EVE_DM_CHAT_ID, text: '补偿后尝试私聊',
+      }))
+      await hRecovered.ctx.imIngress.handleIncomingMessage(makeGroupMentionEvent({
+        senderId: EVE.value, text: '补偿后尝试群聊',
+      }))
+      await pumpUntilIdle(hRecovered)
+      expect(hRecovered.llmCalls).toHaveLength(0)
+
+      // Actual Charlie group @mention admission SUCCEEDS and delivers ONLY to Charlie's surviving DM binding!
+      await hRecovered.ctx.imIngress.handleIncomingMessage(makeGroupMentionEvent({
+        senderId: CHARLIE.value, text: '独立授权后正常群聊任务',
       }))
       await pumpUntilIdle(hRecovered)
       expect(hRecovered.llmCalls.length).toBeGreaterThan(0)

@@ -705,6 +705,7 @@ export async function apply(
             senderId: binding.senderId,
             senderFamily: binding.senderFamily,
             verifiedChatType: binding.verifiedChatType,
+            ...(binding.claimId !== undefined ? { enrollmentClaimId: binding.claimId } : {}),
             authorizedAt: new Date().toISOString(),
             revokedAt: null,
           })
@@ -714,7 +715,7 @@ export async function apply(
           const bindingKey = encodeOperatorBindingKey(
             binding.provider, binding.appId, binding.tenantId, binding.chatId, binding.senderId,
           )
-          await ingress.rollbackPairedBinding(bindingKey)
+          await ingress.rollbackPairedBinding(bindingKey, binding.claimId)
         },
         sendDirectText: async (chatId, text) => {
           const sent = await boundFeishu.sendTextMessage({ chatId, text })

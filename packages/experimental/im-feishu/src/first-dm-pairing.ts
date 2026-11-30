@@ -163,6 +163,8 @@ export interface PersistPairedOperatorBindingInput {
   readonly operatorId: string
   readonly targetTenantId: string
   readonly verifiedChatType: 'p2p'
+  /** Optional durable enrollment claim ID stamped on newly created bindings so rollback only deletes rows owned by this claim. */
+  readonly claimId?: string | undefined
 }
 
 /** Platform collaborators supplied by the gateway to verify chats, persist bindings, and deliver notices. */
@@ -777,6 +779,7 @@ export class SelfServicePairingService {
       const role = this.tasks.roleInProject(primaryPerson)
       if (role === 'owner' || role === 'reader') {
         const targetKey = dispatchTargetKey(this.groupDm.config.target)
+        const pairingClaimId = `pair:${event.eventId}`
         const operatorBindingInput: PersistPairedOperatorBindingInput = {
           provider: 'feishu',
           appId: primaryPerson.appId,
@@ -787,6 +790,7 @@ export class SelfServicePairingService {
           operatorId: this.defaultOperatorId,
           targetTenantId: this.targetTenantId,
           verifiedChatType: 'p2p',
+          claimId: pairingClaimId,
         }
         const ingressOutcome = await deps.persistOperatorBinding(operatorBindingInput)
         if (ingressOutcome === 'revoked') {
@@ -1426,7 +1430,7 @@ export class SelfServicePairingService {
     }
 
     // Phase 2 ordered idempotent apply:
-    // Step 2a: ingress binding (atomic no-reactivation / no-overwrite)
+    // Step 2a: ingress binding (atomic no-reactivation / no-overwrite, stamped with claimId)
     const ingressOutcome = await deps.persistOperatorBinding({
       provider: 'feishu',
       appId: requester.appId,
@@ -1437,6 +1441,7 @@ export class SelfServicePairingService {
       operatorId: this.defaultOperatorId,
       targetTenantId: this.targetTenantId,
       verifiedChatType: 'p2p',
+      claimId: current.requestId,
     })
     if (ingressOutcome === 'revoked') {
       return failClosed(
@@ -1458,12 +1463,13 @@ export class SelfServicePairingService {
       await deps.onApprovalStepPersisted?.('ingress_binding_applied', current)
     }
 
-    // Step 2b: group-to-DM binding (atomic no-reactivation / no-overwrite)
+    // Step 2b: group-to-DM binding (atomic no-reactivation / no-overwrite, stamped with claimId)
     if (!current.groupBindingApplied) {
       const groupOutcome = await this.groupDm.activateSelfServiceBinding({
         person: requester,
         dmChatId: current.dmChatId,
         allowedTargets: [current.targetKey],
+        claimId: current.requestId,
       })
       if (groupOutcome.outcome === 'revoked') {
         return failClosed(
@@ -1484,7 +1490,7 @@ export class SelfServicePairingService {
       await deps.onApprovalStepPersisted?.('group_binding_applied', current)
     }
 
-    // Step 2c: project reader grant (applied last so no grant leaks if binding authority rejected)
+    // Step 2c: project reader grant (applied last with atomic claimId so only this claim can compensate it)
     if (!current.grantApplied) {
       if (this.tasks.roleInProject(actor) !== 'owner') {
         return failClosed(
@@ -1501,7 +1507,7 @@ export class SelfServicePairingService {
           '该账号的私聊配对已被撤销，无法通过普通申请重新启用。',
         )
       }
-      await this.tasks.enrollReader(actor, requester)
+      await this.tasks.enrollReader(actor, requester, { claimId: current.requestId })
       await deps.onApprovalStepPersisted?.('grant_written_unrecorded', current)
       current = { ...current, grantApplied: true }
       await this.requests.put(current.requestId, current)
@@ -1674,23 +1680,40 @@ export class SelfServicePairingService {
       value: record.requesterSenderId,
     }
 
-    // Ownership flags are snapshotted in Phase 1 before any side effect runs.
-    // For legacy `approving` rows lacking ownership snapshots, conservatively assume
-    // any effect may have been applied so failure never exposes an unconfirmed grant.
-    const ownsGrant = record.ownedProjectGrant ?? true
-    const ownsGroupBinding = record.ownedGroupBinding ?? true
-    const ownsIngressBinding = record.ownedIngressBinding ?? true
+    // Ownership snapshots are recorded in Phase 1 and atomic `claimId` tags are written with
+    // each mutation. For legacy `approving` rows that lack ownership snapshots or projectCode,
+    // ownership is ambiguous: never blindly delete rows; retain the `uncompensatedEffects` fence.
+    const hasUnambiguousOwnership = record.ownedProjectGrant !== undefined
+      && record.ownedGroupBinding !== undefined
+      && record.ownedIngressBinding !== undefined
+    if (!hasUnambiguousOwnership) {
+      const fencedRecord: AccessRequestRecord = {
+        ...record,
+        status: 'expired',
+        decidedAt: this.now().toISOString(),
+        decisionNote: `${note}_fenced`,
+        uncompensatedEffects: true,
+      }
+      await this.requests.put(fencedRecord.requestId, fencedRecord)
+      return fencedRecord
+    }
+
+    const ownsGrant = record.ownedProjectGrant
+    const ownsGroupBinding = record.ownedGroupBinding
+    const ownsIngressBinding = record.ownedIngressBinding
 
     let grantCompensated = !ownsGrant
     let groupCompensated = !ownsGroupBinding
     let ingressCompensated = !ownsIngressBinding
 
-    // 1. Compensate any project reader grant owned by this enrollment (including when a crash
-    //    occurred after enrollReader wrote to SQLite and before grantApplied=true was persisted).
+    // 1. Compensate any project reader grant atomically claimed by `record.requestId`
+    //    (including when crash occurred after enrollReader persisted and before grantApplied=true).
+    //    Independent enrollments for the same person carry no matching claimId and survive intact.
     if (ownsGrant) {
       if (record.projectCode !== undefined) {
         try {
           await this.tasks.rollbackEnrolledReader(record.projectCode, requester, {
+            claimId: record.requestId,
             restoreRevokedTombstone: record.hadPriorRevokedGrant,
           })
           grantCompensated = true
@@ -1703,13 +1726,14 @@ export class SelfServicePairingService {
       }
     }
 
-    // 2. Compensate any active group-to-DM binding owned by this enrollment (never deletes
-    //    revoked rows or bindings rotated to a different DM chat).
+    // 2. Compensate any active group-to-DM binding atomically claimed by `record.requestId`
+    //    (never deletes revoked rows, rotated rows, or independent same-chat replacements).
     if (ownsGroupBinding) {
       try {
         await this.groupDm.rollbackSelfServiceBinding({
           person: requester,
           dmChatId: record.dmChatId,
+          claimId: record.requestId,
         })
         groupCompensated = true
       } catch (error) {
@@ -1718,8 +1742,8 @@ export class SelfServicePairingService {
       }
     }
 
-    // 3. Compensate any active ingress operator binding owned by this enrollment (never deletes
-    //    revoked rows). If rollback is unavailable or throws while active, remain fenced!
+    // 3. Compensate any active ingress operator binding atomically claimed by `record.requestId`
+    //    (never deletes revoked rows or independent same-chat replacements).
     if (ownsIngressBinding) {
       if (deps.rollbackOperatorBinding !== undefined) {
         try {
@@ -1733,6 +1757,7 @@ export class SelfServicePairingService {
             operatorId: this.defaultOperatorId,
             targetTenantId: this.targetTenantId,
             verifiedChatType: 'p2p',
+            claimId: record.requestId,
           })
           ingressCompensated = true
         } catch (error) {

@@ -40,6 +40,8 @@ export const operatorBindingSchema = z.object({
   senderFamily: z.enum(identifierFamilies).optional(),
   /** Authoritative chat type observed from a platform-authenticated inbound event on this binding; absent on unverified config rows. */
   verifiedChatType: z.enum(['p2p', 'group']).optional(),
+  /** Durable two-phase approval claim ID when created by owner-approved pairing; absent on independent/config bindings. */
+  enrollmentClaimId: z.string().min(1).optional(),
   authorizedAt: z.string().min(1),
   revokedAt: z.string().nullable(),
 }).refine(binding => binding.bindingKey === JSON.stringify([
@@ -212,14 +214,18 @@ export class IngressStorage {
 
   /**
    * Delete an active (never revoked) operator binding key, used solely to roll back an unconfirmed
-   * self-service pairing before any downstream binding or grant is committed.
+   * self-service pairing before any downstream binding or grant is committed. When `expectedClaimId`
+   * is supplied, deletes ONLY if `existing.enrollmentClaimId === expectedClaimId`, preserving any
+   * independently created or replaced same-chat binding.
    *
    * @param bindingKey - Encoded operator binding key.
-   * @returns Resolution after deletion when the row exists and is not revoked.
+   * @param expectedClaimId - Optional durable enrollment claim ID required to match before deleting.
+   * @returns Resolution after deletion when the row exists, is not revoked, and matches `expectedClaimId`.
    */
-  async deleteActiveBinding(bindingKey: string): Promise<void> {
+  async deleteActiveBinding(bindingKey: string, expectedClaimId?: string): Promise<void> {
     const existing = this.operatorsTable.get(bindingKey)
     if (!existing || existing.revokedAt !== null) return
+    if (expectedClaimId !== undefined && existing.enrollmentClaimId !== expectedClaimId) return
     await this.operatorsTable.delete(bindingKey)
   }
 
@@ -332,7 +338,15 @@ export class IngressStorage {
         continue
       }
       // Config cannot retarget or re-grant. Revocation is the only write applied to a stored row.
-      if (existing.revokedAt !== null || binding.revokedAt === null) continue
+      if (existing.revokedAt !== null) continue
+      if (binding.revokedAt === null) {
+        // An operator adding a binding to static config takes independent ownership and clears any pairing claim.
+        if (existing.enrollmentClaimId !== undefined) {
+          const { enrollmentClaimId: _cleared, ...rest } = existing
+          await this.operatorsTable.put(binding.bindingKey, rest)
+        }
+        continue
+      }
       await this.revokeBinding(binding.bindingKey)
     }
   }
