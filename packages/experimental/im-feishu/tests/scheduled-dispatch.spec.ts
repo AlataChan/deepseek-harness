@@ -160,7 +160,7 @@ describe('scheduledDispatches config validation and opt-in defaults', () => {
           dmChatId: 'oc_dm_alice',
         }],
       },
-    })).toThrow(/supported teamId \(document\)/)
+    })).toThrow(/configured standing team \(document, case, comms\)/)
 
     expect(() => runtimePluginConfigSchema.parse({
       ...baseRuntime,

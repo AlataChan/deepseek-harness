@@ -53,6 +53,7 @@ import {
   groupToDmConfigSchema,
   isSupportedStandingTeamId,
   SUPPORTED_STANDING_TEAM_IDS,
+  validateSeatRoutesForTeam,
   type SupportedStandingTeamId,
 } from './dispatch-target.ts'
 import { groupDmDomainSpec, GroupDmRouter } from './group-dm-routing.ts'
@@ -151,6 +152,9 @@ export const runtimePluginConfigSchema = z.object({
     groupReadableFiles: z.array(z.string().min(1)).optional(),
   }).strict().optional(),
   team: z.object({
+    teamId: z.enum(SUPPORTED_STANDING_TEAM_IDS).default('document'),
+    displayName: z.string().min(1).optional(),
+    aliases: z.array(z.string().min(1)).optional(),
     workspaceId: z.string().min(1),
     groupChatId: z.string().min(1),
     audienceSource: z.enum(['ingress', 'file']).optional(),
@@ -161,15 +165,15 @@ export const runtimePluginConfigSchema = z.object({
     maxRateLimitRetries: z.number().int().nonnegative().default(2),
     rateLimitRetryDelayMs: z.number().int().nonnegative().default(100),
     leadRoute: z.object({ provider: z.string().min(1), model: z.string().min(1) }).strict(),
-    seatRoutes: z.object({
-      archivist: z.object({ provider: z.string().min(1), model: z.string().min(1) }).strict(),
-      drafter: z.object({ provider: z.string().min(1), model: z.string().min(1) }).strict(),
-      'metric-checker': z.object({ provider: z.string().min(1), model: z.string().min(1) }).strict(),
-      reviewer: z.object({ provider: z.string().min(1), model: z.string().min(1) }).strict(),
-    }).strict(),
+    seatRoutes: z.record(z.string().min(1), z.object({ provider: z.string().min(1), model: z.string().min(1) }).strict()),
     participantChats: z.array(z.object({ personKey: z.string().min(1), chatId: z.string().min(1) }).strict()).default([]),
     participantRoomTls: participantRoomTlsConfigSchema.optional(),
-  }).strict().optional(),
+  }).strict().superRefine((team, ctx) => {
+    const check = validateSeatRoutesForTeam(team.teamId, team.seatRoutes)
+    if (!check.ok) {
+      ctx.addIssue({ code: 'custom', path: ['seatRoutes'], message: check.reason })
+    }
+  }).optional(),
   /** Opt-in Stage 3 widened text publication policy; omitted keeps Stage 1/2 defaults unchanged. */
   publication: runtimePublicationConfigSchema.optional(),
   /** Opt-in M3 versioned linear Qinghe checklist Flow; omitted keeps plain private task execution. */
@@ -190,9 +194,10 @@ export const runtimePluginConfigSchema = z.object({
   .refine(config => !config.groupToDm?.enabled || config.groupToDm.target.kind !== 'standing_team'
     || (config.team !== undefined
       && isSupportedStandingTeamId(config.groupToDm.target.teamId)
+      && config.team.teamId === config.groupToDm.target.teamId
       && config.team.workspaceId === config.groupToDm.target.workspaceId
       && config.team.groupChatId === config.groupToDm.groupChatId),
-  `Group-to-DM standing_team target requires a supported teamId (${SUPPORTED_STANDING_TEAM_IDS.join(', ')}) and matching team workspaceId and groupChatId`)
+  `Group-to-DM standing_team target requires a supported teamId (${SUPPORTED_STANDING_TEAM_IDS.join(', ')}) matching configured team.teamId, workspaceId, and groupChatId`)
   .refine(config => !config.groupToDm?.enabled || config.groupToDm.target.kind !== 'flow'
     || (config.checklistFlow?.enabled === true
       && config.groupToDm.target.workflowId === QINGHE_CHECKLIST_WORKFLOW_ID
@@ -205,12 +210,13 @@ export const runtimePluginConfigSchema = z.object({
     if (rule.target.kind === 'standing_team') {
       return config.team !== undefined
         && isSupportedStandingTeamId(rule.target.teamId)
+        && config.team.teamId === rule.target.teamId
         && config.team.workspaceId === rule.target.workspaceId
     }
     return config.checklistFlow?.enabled === true
       && rule.target.workflowId === QINGHE_CHECKLIST_WORKFLOW_ID
       && rule.target.workflowVersion === QINGHE_CHECKLIST_WORKFLOW_VERSION
-  }), `Scheduled dispatch targets must match configured assistant, enabled checklistFlow, or supported teamId (${SUPPORTED_STANDING_TEAM_IDS.join(', ')})`)
+  }), `Scheduled dispatch targets must match configured assistant, enabled checklistFlow, or configured standing team (${SUPPORTED_STANDING_TEAM_IDS.join(', ')})`)
   .refine(config => !config.scheduledDispatches?.enabled || config.scheduledDispatches.rules.every(rule => (
     rule.dmChatId !== config.team?.groupChatId && rule.dmChatId !== config.groupToDm?.groupChatId
   )), 'Scheduled dispatch dmChatId must not equal a configured group chat ID')
@@ -587,18 +593,15 @@ export async function apply(ctx: Context, rawConfig: RuntimePluginRawConfig): Pr
       config.shutdownTimeoutMs,
       config.requestTimeoutMs > 2000 ? config.requestTimeoutMs - 2000 : Math.max(1, Math.floor(config.requestTimeoutMs / 2)),
     )
-    const standingTeamSquadId: SupportedStandingTeamId = config.groupToDm?.enabled
-      && config.groupToDm.target.kind === 'standing_team'
-      && isSupportedStandingTeamId(config.groupToDm.target.teamId)
-      ? config.groupToDm.target.teamId
-      : 'document'
     const teamHooks: TeamSessionHooks | undefined = teamExecution ? {
       spawnSeats: async (leadSessionId, seats, onSeatSpawned) => {
         const lead = ctx.agents.get(SessionId(leadSessionId))
         if (!lead) throw new TaskAdmissionError('grant-mismatch', 'Reserved Lead is not running')
         spawnStartedAt.set(leadSessionId, Date.now())
+        const task = teamExecution.bySession(leadSessionId)
+        const squadId: SupportedStandingTeamId = task?.teamId ?? teamExecution.teamId
         return reservedProvisioner(ctx).provisionReservedRoster(lead, {
-          squadId: standingTeamSquadId, seats,
+          squadId, seats,
           ...(onSeatSpawned !== undefined ? { onSeatSpawned } : {}),
         })
       },
@@ -787,6 +790,9 @@ export async function apply(ctx: Context, rawConfig: RuntimePluginRawConfig): Pr
 
 function teamRoster(
   team: {
+    readonly teamId: SupportedStandingTeamId
+    readonly displayName?: string | undefined
+    readonly aliases?: readonly string[] | undefined
     readonly workspaceId: string
     readonly groupChatId: string
     readonly leadRoute: TeamRosterConfig['leadRoute']
@@ -796,6 +802,9 @@ function teamRoster(
   boundPerson: string, chatId: string, audienceMode: 'ingress' | 'file',
 ): TeamRosterConfig {
   return {
+    teamId: team.teamId,
+    ...(team.displayName !== undefined ? { displayName: team.displayName } : {}),
+    ...(team.aliases !== undefined ? { aliases: team.aliases } : {}),
     workspaceId: team.workspaceId, groupChatId: team.groupChatId, leadRoute: team.leadRoute,
     seatRoutes: team.seatRoutes, boundDm: { personKey: boundPerson, chatId },
     participantChats: team.participantChats, audienceMode,
@@ -806,7 +815,7 @@ interface ReservedProvisioner {
   provisionReservedRoster(
     caller: NonNullable<ReturnType<Context['agents']['get']>>,
     request: {
-      readonly squadId: 'document'
+      readonly squadId: SupportedStandingTeamId
       readonly seats: readonly { readonly name: string; readonly provider: string; readonly model: string }[]
       readonly onSeatSpawned?: (seat: { readonly name: string; readonly sessionId: string }) => Promise<void>
     },

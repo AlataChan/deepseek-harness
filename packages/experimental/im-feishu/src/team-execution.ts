@@ -22,30 +22,29 @@ import {
   readSnapshotManifest,
   type ProjectShare,
 } from './project-publication.ts'
-import { taskTitle } from './conversation-route.ts'
+import { taskTitle, type RouteRosterDescriptor } from './conversation-route.ts'
+import {
+  SUPPORTED_STANDING_TEAM_IDS,
+  defaultStandingTeamNames,
+  standingTeamSeats,
+  validateSeatRoutesForTeam,
+  type SupportedStandingTeamId,
+} from './dispatch-target.ts'
 
-/** Seat names of the allowlisted 文书组 roster. */
+/** Seat names of the legacy `document` (文书组) roster. */
 export const DOCUMENT_SEATS = ['archivist', 'drafter', 'metric-checker', 'reviewer'] as const
-/** One 文书组 seat name. */
+/** One `document` roster seat name. */
 export type DocumentSeat = typeof DOCUMENT_SEATS[number]
+/** One seat name on any supported standing-team roster. */
+export type StandingTeamSeat = string
 
 const PAIRING_TTL_MS = 600_000
 const MAX_PENDING_PAIRINGS = 64
 
 const seatRouteSchema = z.object({ provider: z.string().min(1), model: z.string().min(1) }).strict()
-const seatRoutesSchema = z.object({
-  archivist: seatRouteSchema,
-  drafter: seatRouteSchema,
-  'metric-checker': seatRouteSchema,
-  reviewer: seatRouteSchema,
-}).strict()
+const seatRoutesSchema = z.record(z.string().min(1), seatRouteSchema)
 const seatSessionId = z.string().min(1)
-const seatSessionsSchema = z.object({
-  archivist: seatSessionId.optional(),
-  drafter: seatSessionId.optional(),
-  'metric-checker': seatSessionId.optional(),
-  reviewer: seatSessionId.optional(),
-}).strict()
+const seatSessionsSchema = z.record(z.string().min(1), seatSessionId.optional())
 const sendStatusSchema = z.enum(['none', 'pending', 'sent', 'unknown', 'suppressed'])
 const deliverySendSchema = z.object({
   status: sendStatusSchema,
@@ -59,6 +58,8 @@ const teamTaskSchema = z.object({
   requestId: z.string().min(1),
   personKey: z.string().min(1),
   projectCode: z.string().min(1),
+  /** Standing-team roster ID; omitted on legacy persisted records (treated as `'document'`). */
+  teamId: z.enum(SUPPORTED_STANDING_TEAM_IDS).optional(),
   audience: z.enum(['group', 'private']),
   audienceChatId: z.string().min(1),
   workspaceId: z.string().min(1),
@@ -83,7 +84,23 @@ const teamTaskSchema = z.object({
   readableSnapshotFiles: z.array(z.string().min(1)).optional(),
   createdAt: z.string().min(1),
   updatedAt: z.string().min(1),
-}).strict()
+}).strict().superRefine((task, ctx) => {
+  const effectiveTeamId: SupportedStandingTeamId = task.teamId ?? 'document'
+  const routeCheck = validateSeatRoutesForTeam(effectiveTeamId, task.seatRoutes)
+  if (!routeCheck.ok) {
+    ctx.addIssue({ code: 'custom', path: ['seatRoutes'], message: routeCheck.reason })
+  }
+  const allowedSeats = new Set(standingTeamSeats(effectiveTeamId))
+  for (const seatName of Object.keys(task.seatSessions)) {
+    if (!allowedSeats.has(seatName)) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['seatSessions', seatName],
+        message: `Seat session '${seatName}' is not a valid seat for standing team '${effectiveTeamId}'`,
+      })
+    }
+  }
+})
 
 /** One reserved team task. Seat session ids stay absent until that seat exists. */
 export type TeamTaskRecord = z.infer<typeof teamTaskSchema>
@@ -107,8 +124,14 @@ export const teamDomainSpec = defineDomain({
   },
 })
 
-/** Canonical seat routes and the one workspace this pilot may provision. */
+/** Canonical seat routes and the one workspace this standing roster may provision. */
 export interface TeamRosterConfig {
+  /** Standing-team roster ID; defaults to `'document'` for legacy configurations. */
+  readonly teamId?: SupportedStandingTeamId | undefined
+  /** Optional custom display name authorized for routing. */
+  readonly displayName?: string | undefined
+  /** Optional extra routing aliases authorized for this roster. */
+  readonly aliases?: readonly string[] | undefined
   readonly workspaceId: string
   readonly groupChatId: string
   readonly leadRoute: { readonly provider: string; readonly model: string }
@@ -173,7 +196,7 @@ export interface ParticipantRoomView {
     readonly status: 'running' | 'inactive' | 'provisioning' | 'failed'
   }
   readonly seats: readonly {
-    readonly name: DocumentSeat
+    readonly name: StandingTeamSeat
     readonly provider: string
     readonly model: string
     readonly sessionId: string | null
@@ -200,7 +223,7 @@ interface ProvisionHooks {
   readonly createLead: (sessionId: string, cwd: string) => Promise<void>
   readonly spawnSeats: (
     leadSessionId: string,
-    seats: readonly { name: DocumentSeat; provider: string; model: string }[],
+    seats: readonly { name: StandingTeamSeat; provider: string; model: string }[],
     onSeatSpawned?: (seat: { readonly name: string; readonly sessionId: string }) => Promise<void>,
   ) => Promise<readonly { name: string; sessionId: string }[]>
 }
@@ -213,6 +236,9 @@ export class TeamExecution {
   private readonly tasks: KvTable<string, TeamTaskRecord>
   private readonly pairings: KvTable<string, z.infer<typeof pairingSchema>>
   private latestIngressAudience: GroupMembershipObservation | undefined
+  /** Canonical standing-team roster ID owned by this runtime instance. */
+  readonly teamId: SupportedStandingTeamId
+  private readonly routingNames: readonly string[]
 
   /**
    * @param domain - Open team domain.
@@ -237,8 +263,25 @@ export class TeamExecution {
     private readonly readLiveRoom?: (leadSessionId: string) => Promise<TeamRoomProjection | undefined>,
   ) {
     if (!Number.isInteger(maxAudienceAgeMs) || maxAudienceAgeMs < 1) throw new Error('Audience maximum age must be a positive integer')
+    this.teamId = roster.teamId ?? 'document'
+    const seatCheck = validateSeatRoutesForTeam(this.teamId, roster.seatRoutes)
+    if (!seatCheck.ok) throw new Error(seatCheck.reason)
+    const names = new Set<string>(defaultStandingTeamNames(this.teamId))
+    if (roster.displayName?.trim()) names.add(roster.displayName.trim())
+    for (const alias of roster.aliases ?? []) {
+      if (alias.trim().length > 0) names.add(alias.trim())
+    }
+    this.routingNames = [...names]
     this.tasks = domain.table('tasks')
     this.pairings = domain.table('pairings')
+  }
+
+  /**
+   * Return the authorized roster descriptor exposed to conversation routing.
+   * @returns Standing-team ID and authorized routing names/aliases.
+   */
+  routeDescriptor(): RouteRosterDescriptor {
+    return { teamId: this.teamId, names: this.routingNames }
   }
 
   /**
@@ -283,11 +326,15 @@ export class TeamExecution {
     }
     const lead = this.require(deliveryKey)
     if (lead.provisionStep === 'ready') return lead
-    const missing = DOCUMENT_SEATS.filter(name => lead.seatSessions[name] === undefined).map(name => ({
-      name, provider: lead.seatRoutes[name].provider, model: lead.seatRoutes[name].model,
-    }))
+    const taskTeamId: SupportedStandingTeamId = lead.teamId ?? 'document'
+    const requiredSeats = standingTeamSeats(taskTeamId)
+    const missing = requiredSeats.filter(name => lead.seatSessions[name] === undefined).map((name) => {
+      const route = lead.seatRoutes[name]
+      if (!route) throw new TaskAdmissionError('grant-mismatch', `Seat route missing for '${name}' on standing team '${taskTeamId}'`)
+      return { name, provider: route.provider, model: route.model }
+    })
     const recordSeat = async (seat: { readonly name: string; readonly sessionId: string }): Promise<void> => {
-      if (!isDocumentSeat(seat.name) || !seatSessionId.safeParse(seat.sessionId).success) {
+      if (!requiredSeats.includes(seat.name) || !seatSessionId.safeParse(seat.sessionId).success) {
         throw new TaskAdmissionError('grant-mismatch', 'Seat provisioning returned an unknown seat')
       }
       const seatName = seat.name
@@ -295,7 +342,7 @@ export class TeamExecution {
         const task = this.require(deliveryKey)
         if (task.seatSessions[seatName] === seat.sessionId) return
         const seatSessions = { ...task.seatSessions, [seatName]: seat.sessionId }
-        const ready = DOCUMENT_SEATS.every(name => seatSessions[name] !== undefined)
+        const ready = requiredSeats.every(name => seatSessions[name] !== undefined)
         await this.update(task.deliveryKey, () => ({
           ...task, seatSessions, provisionStep: ready ? 'ready' : 'lead', updatedAt: this.stamp(),
         }))
@@ -305,7 +352,7 @@ export class TeamExecution {
     for (const seat of spawned) await recordSeat(seat)
     return this.enqueue(async () => {
       const task = this.require(deliveryKey)
-      const ready = DOCUMENT_SEATS.every(name => task.seatSessions[name] !== undefined)
+      const ready = requiredSeats.every(name => task.seatSessions[name] !== undefined)
       if (!ready || task.provisionStep === 'ready') return task
       return this.update(task.deliveryKey, () => ({
         ...task, provisionStep: 'ready', updatedAt: this.stamp(),
@@ -362,7 +409,7 @@ export class TeamExecution {
   bySession(sessionId: string): TeamTaskRecord | undefined {
     for (const [, task] of this.tasks.entries()) {
       if (task.leadSessionId === sessionId) return task
-      if (DOCUMENT_SEATS.some(name => task.seatSessions[name] === sessionId)) return task
+      if (standingTeamSeats(task.teamId ?? 'document').some(name => task.seatSessions[name] === sessionId)) return task
     }
     return undefined
   }
@@ -376,7 +423,7 @@ export class TeamExecution {
   resolveSessionRole(sessionId: string, parentSessionId?: string): { readonly task: TeamTaskRecord; readonly role: 'team-lead' | 'team-seat' } | undefined {
     for (const [, task] of this.tasks.entries()) {
       if (task.leadSessionId === sessionId) return { task, role: 'team-lead' }
-      if (DOCUMENT_SEATS.some(name => task.seatSessions[name] === sessionId)) return { task, role: 'team-seat' }
+      if (standingTeamSeats(task.teamId ?? 'document').some(name => task.seatSessions[name] === sessionId)) return { task, role: 'team-seat' }
       if (parentSessionId !== undefined && task.leadSessionId === parentSessionId) return { task, role: 'team-seat' }
     }
     return undefined
@@ -507,7 +554,12 @@ export class TeamExecution {
    * @returns The logged user message body.
    */
   modelText(task: TeamTaskRecord, prompt: string, guidelines: string): string {
-    const seats = DOCUMENT_SEATS.map(name => `${name} ${task.seatRoutes[name].provider}/${task.seatRoutes[name].model}`).join('\n')
+    const taskTeamId: SupportedStandingTeamId = task.teamId ?? 'document'
+    const seats = standingTeamSeats(taskTeamId).map((name) => {
+      const route = task.seatRoutes[name]
+      if (!route) throw new TaskAdmissionError('grant-mismatch', `Seat route missing for '${name}' on standing team '${taskTeamId}'`)
+      return `${name} ${route.provider}/${route.model}`
+    }).join('\n')
     const approvedFiles = task.audience === 'group' && task.readableSnapshotFiles !== undefined
       ? [
         `Group-approved snapshot files: ${JSON.stringify(task.readableSnapshotFiles.map(file => join(task.snapshotPath, file)))}`,
@@ -515,7 +567,7 @@ export class TeamExecution {
       ]
       : []
     return [
-      'roster:document', `task-${task.taskId}`, `audience:${task.audience}`,
+      `roster:${taskTeamId}`, `task-${task.taskId}`, `audience:${task.audience}`,
       `Project snapshot ${task.snapshotVersion}`, `Snapshot root: ${task.snapshotPath}`,
       ...approvedFiles, `Draft: ${task.draftPath}`, seats, guidelines, prompt,
     ].join('\n')
@@ -793,13 +845,15 @@ export class TeamExecution {
         model: leadMember?.model ?? task.leadRoute.model,
         status: leadMember?.status ?? (task.state === 'running' ? 'running' : 'inactive'),
       },
-      seats: DOCUMENT_SEATS.map((name) => {
+      seats: standingTeamSeats(task.teamId ?? 'document').map((name) => {
         const seatSession = task.seatSessions[name] ?? null
         const member = live?.members.find(item => item.role === 'teammate' && item.name === name)
+        const route = task.seatRoutes[name]
+        if (!route) throw new TaskAdmissionError('grant-mismatch', `Seat route missing for '${name}'`)
         return {
           name,
-          provider: task.seatRoutes[name].provider,
-          model: member?.model ?? task.seatRoutes[name].model,
+          provider: route.provider,
+          model: member?.model ?? route.model,
           sessionId: seatSession ?? member?.id ?? null,
           status: member?.status ?? (seatSession === null ? 'unprovisioned' : 'inactive'),
           ...(member?.description !== undefined ? { description: member.description } : {}),
@@ -866,7 +920,7 @@ export class TeamExecution {
     const now = this.stamp()
     const record: TeamTaskRecord = {
       taskId, deliveryKey: input.deliveryKey, requestId: input.requestId, personKey: personKey(input.person),
-      projectCode: this.share.projectCode, audience: input.audience, audienceChatId: input.audienceChatId,
+      projectCode: this.share.projectCode, teamId: this.teamId, audience: input.audience, audienceChatId: input.audienceChatId,
       workspaceId: this.roster.workspaceId, snapshotVersion: pinned.version, snapshotPath: pinned.path, draftPath,
       prompt: input.prompt, leadSessionId: randomUUID(), leadRoute: this.roster.leadRoute,
       seatRoutes: this.roster.seatRoutes, seatSessions: {},
@@ -982,9 +1036,7 @@ export class TeamExecution {
   }
 }
 
-function isDocumentSeat(name: string): name is DocumentSeat {
-  return (DOCUMENT_SEATS as readonly string[]).includes(name)
-}
+
 
 function hashCode(code: string): string {
   return createHash('sha256').update(code).digest('hex')

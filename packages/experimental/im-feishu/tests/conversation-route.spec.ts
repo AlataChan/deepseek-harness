@@ -157,3 +157,105 @@ describe('group conversation routing', () => {
     })
   })
 })
+
+describe('bilingual entry points, alternate standing rosters, deadline vs recall, and unknown rosters', () => {
+  const caseRoster = [{ teamId: 'case', names: ['案例组', 'Case squad', '案例研究组'] }]
+
+  it('supports documented bilingual entry points in private and group channels', () => {
+    expect(decideRoute(facts('status'))).toMatchObject({ kind: 'conversation', route: 'status' })
+    expect(decideRoute(facts("What's the status?"))).toMatchObject({ kind: 'conversation', route: 'status' })
+    expect(decideRoute(facts('hello!'))).toMatchObject({ kind: 'conversation', route: 'conversation' })
+    expect(decideRoute(facts('new Review grant submission materials'))).toMatchObject({
+      kind: 'task', operation: 'new', prompt: 'Review grant submission materials',
+    })
+    expect(decideRoute(facts('continue task-1'))).toMatchObject({
+      kind: 'task', operation: 'continue', taskId: 'task-1',
+    })
+    expect(decideRoute(facts('continue', { visible: [first, second] }))).toMatchObject({ kind: 'clarify' })
+    expect(decideRoute(facts('continue last task'))).toMatchObject({
+      kind: 'task', operation: 'continue', taskId: 'task-1',
+    })
+    const pending: PendingRouteQuestion[] = [{
+      id: 'q-en-1', questionMessageId: 'om_q_en', questionDeliveryKey: 'del_q_en',
+      choices: [first, second], purpose: 'select-task', taskId: null,
+    }]
+    expect(decideRoute(facts('answer task-2', { visible: [first, second], pending }))).toMatchObject({
+      kind: 'answer', questionId: 'q-en-1', taskId: 'task-2',
+    })
+    expect(decideRoute(facts('Check what materials are missing for our proposal'))).toMatchObject({
+      kind: 'task', operation: 'new',
+    })
+  })
+
+  it('routes a project configured with an alternate standing-team roster without hardcoding document', () => {
+    expect(decideRoute(facts('案例组 帮我看看还缺什么', { eligibleTeams: caseRoster }))).toMatchObject({
+      kind: 'task', operation: 'new', execution: 'team', teamId: 'case',
+    })
+    expect(decideRoute(facts('Case squad check what materials are missing', { eligibleTeams: caseRoster }))).toMatchObject({
+      kind: 'task', operation: 'new', execution: 'team', teamId: 'case',
+    })
+    expect(decideRoute(facts('案例研究组 新建 访谈整理', { eligibleTeams: caseRoster }))).toMatchObject({
+      kind: 'task', operation: 'new', execution: 'team', teamId: 'case',
+    })
+    expect(decideRoute(facts('new roster:case prepare interview notes', { eligibleTeams: caseRoster }))).toMatchObject({
+      kind: 'task', operation: 'new', execution: 'team', teamId: 'case',
+    })
+    expect(decideRoute(facts('Check what materials are missing', { channel: 'group', eligibleTeams: caseRoster }))).toMatchObject({
+      kind: 'task', operation: 'new', execution: 'team', teamId: 'case',
+    })
+    // Unconfigured legacy name does NOT fabricate a document team on a case-only project
+    const unconfiguredMention = decideRoute(facts('文书组 帮我看看还缺什么', { eligibleTeams: caseRoster }))
+    expect(unconfiguredMention).toMatchObject({ kind: 'task', operation: 'new' })
+    expect(unconfiguredMention.kind === 'task' ? unconfiguredMention.execution : undefined).toBeUndefined()
+  })
+
+  it('distinguishes a deadline in a new checklist request from explicit recall in both languages and channels', () => {
+    // New checklist requests that mention a deadline MUST route to new task (never recall or withhold)
+    expect(decideRoute(facts('请核对申报材料，截止日期是周五'))).toMatchObject({ kind: 'task', operation: 'new' })
+    expect(decideRoute(facts('请核对申报材料，截止日期是周五', { channel: 'group', eligibleTeams: caseRoster }))).toMatchObject({
+      kind: 'task', operation: 'new', execution: 'team', teamId: 'case',
+    })
+    expect(decideRoute(facts('Create a checklist for our grant proposal, deadline is May 1'))).toMatchObject({
+      kind: 'task', operation: 'new',
+    })
+    expect(decideRoute(facts('Check what materials are missing before the deadline'))).toMatchObject({
+      kind: 'task', operation: 'new',
+    })
+    expect(decideRoute(facts('Check what materials are missing before the deadline', { channel: 'group' }))).toMatchObject({
+      kind: 'task', operation: 'new', execution: 'team',
+    })
+
+    // Explicit recall routes to recall in private and withhold in group
+    expect(decideRoute(facts('上次说的截止日期是什么时候？'))).toMatchObject({ kind: 'conversation', route: 'recall' })
+    expect(decideRoute(facts('上次说的截止日期是什么时候？', { channel: 'group' }))).toMatchObject({ kind: 'withhold' })
+    expect(decideRoute(facts('What was the deadline we discussed last time?'))).toMatchObject({
+      kind: 'conversation', route: 'recall',
+    })
+    expect(decideRoute(facts('What was the deadline we discussed last time?', { channel: 'group' }))).toMatchObject({
+      kind: 'withhold',
+    })
+    expect(decideRoute(facts('What is the deadline?'))).toMatchObject({ kind: 'conversation', route: 'recall' })
+    expect(decideRoute(facts('What is the deadline?', { channel: 'group' }))).toMatchObject({ kind: 'withhold' })
+  })
+
+  it('rejects unknown or unauthorized explicit roster directives consistently across private, group, and model proposals', () => {
+    expect(decideRoute(facts('roster:unknown 帮我看看还缺什么', { eligibleTeams: caseRoster }))).toMatchObject({
+      kind: 'reject',
+    })
+    expect(decideRoute(facts('roster:document 帮我看看还缺什么', { eligibleTeams: caseRoster }))).toMatchObject({
+      kind: 'reject',
+    })
+    expect(decideRoute(facts('roster:unknown Check what materials are missing', {
+      channel: 'group', eligibleTeams: caseRoster,
+    }))).toMatchObject({ kind: 'reject' })
+    expect(decideRoute(facts('roster:document 帮我看看还缺什么', { eligibleTeams: [] }))).toMatchObject({
+      kind: 'reject',
+    })
+    expect(decideRoute(facts('intent:{"action":"new"}\nroster:unknown check materials', {
+      eligibleTeams: caseRoster,
+    }))).toMatchObject({ kind: 'reject' })
+    expect(decideRoute(facts('roster:unknown hello', { eligibleTeams: caseRoster }))).toMatchObject({
+      kind: 'reject',
+    })
+  })
+})

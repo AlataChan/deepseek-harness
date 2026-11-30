@@ -16,11 +16,41 @@ const verifiedFeishuPersonSchema = z.object({
   value: z.string().min(1),
 }).strict()
 
-/** Standing-team roster IDs currently supported by the Feishu IM runtime provisioner. */
-export const SUPPORTED_STANDING_TEAM_IDS = ['document'] as const
+/** Standing-team roster IDs supported by the Feishu IM runtime provisioner (matching `@deepseek-ai/dsh-experimental-agent-team`). */
+export const SUPPORTED_STANDING_TEAM_IDS = ['document', 'case', 'comms'] as const
 
 /** One supported standing-team roster ID. */
 export type SupportedStandingTeamId = typeof SUPPORTED_STANDING_TEAM_IDS[number]
+
+/** Static metadata for one standing-team roster supported by the provisioner. */
+export interface StandingTeamDefinition {
+  readonly id: SupportedStandingTeamId
+  readonly displayName: string
+  readonly displayNameEn: string
+  readonly seats: readonly string[]
+}
+
+/** Authoritative standing-team roster definitions mirrored from the institution-squad provisioner. */
+export const STANDING_TEAM_DEFINITIONS: Readonly<Record<SupportedStandingTeamId, StandingTeamDefinition>> = {
+  document: {
+    id: 'document',
+    displayName: '文书组',
+    displayNameEn: 'Document squad',
+    seats: ['archivist', 'drafter', 'metric-checker', 'reviewer'],
+  },
+  case: {
+    id: 'case',
+    displayName: '案例组',
+    displayNameEn: 'Case squad',
+    seats: ['notetaker', 'redactor', 'case-writer', 'librarian'],
+  },
+  comms: {
+    id: 'comms',
+    displayName: '传播部',
+    displayNameEn: 'Comms squad',
+    seats: ['sourcer', 'outliner', 'copywriter', 'compliance-reviewer'],
+  },
+}
 
 /**
  * Type guard verifying whether a standing-team roster ID is supported by the runtime provisioner.
@@ -30,6 +60,66 @@ export type SupportedStandingTeamId = typeof SUPPORTED_STANDING_TEAM_IDS[number]
  */
 export function isSupportedStandingTeamId(teamId: string): teamId is SupportedStandingTeamId {
   return (SUPPORTED_STANDING_TEAM_IDS as readonly string[]).includes(teamId)
+}
+
+/**
+ * Return the standing-team definition for a supported roster ID.
+ *
+ * @param teamId - Supported standing-team roster ID.
+ * @returns Roster metadata including default bilingual display names and required seat names.
+ */
+export function standingTeamDefinition(teamId: SupportedStandingTeamId): StandingTeamDefinition {
+  return STANDING_TEAM_DEFINITIONS[teamId]
+}
+
+/**
+ * Return the exact ordered list of seat names required for a standing-team roster.
+ *
+ * @param teamId - Supported standing-team roster ID.
+ * @returns Required seat names for `teamId`.
+ */
+export function standingTeamSeats(teamId: SupportedStandingTeamId): readonly string[] {
+  return STANDING_TEAM_DEFINITIONS[teamId].seats
+}
+
+/**
+ * Return the default bilingual display names authorized to route to a standing-team roster.
+ *
+ * @param teamId - Supported standing-team roster ID.
+ * @returns Bilingual display names for `teamId`.
+ */
+export function defaultStandingTeamNames(teamId: SupportedStandingTeamId): readonly string[] {
+  const def = STANDING_TEAM_DEFINITIONS[teamId]
+  return [def.displayName, def.displayNameEn]
+}
+
+/**
+ * Validate that configured `seatRoutes` explicitly provide every required seat for `teamId`
+ * and contain no unexpected or mismatched seats (never fabricating seat config).
+ *
+ * @param teamId - Supported standing-team roster ID.
+ * @param seatRoutes - Configured seat-route map.
+ * @returns `{ ok: true }` or `{ ok: false, reason }` explaining missing/unexpected seats.
+ */
+export function validateSeatRoutesForTeam(
+  teamId: SupportedStandingTeamId,
+  seatRoutes: Readonly<Record<string, unknown>>,
+): { readonly ok: true } | { readonly ok: false; readonly reason: string } {
+  const required = standingTeamSeats(teamId)
+  const requiredSet = new Set(required)
+  const provided = Object.keys(seatRoutes)
+  const missing = required.filter(seat => !Object.prototype.hasOwnProperty.call(seatRoutes, seat))
+  const extra = provided.filter(seat => !requiredSet.has(seat))
+  if (missing.length > 0 || extra.length > 0) {
+    const parts: string[] = []
+    if (missing.length > 0) parts.push(`missing required seats: ${missing.join(', ')}`)
+    if (extra.length > 0) parts.push(`unexpected seats: ${extra.join(', ')}`)
+    return {
+      ok: false,
+      reason: `Standing team '${teamId}' seatRoutes mismatch (${parts.join('; ')})`,
+    }
+  }
+  return { ok: true }
 }
 
 /** Closed discriminated union identifying what executes an admitted IM request. */

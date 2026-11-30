@@ -415,6 +415,12 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
         if (!this.teams) {
           throw new TaskAdmissionError('insufficient-identity', 'Scheduled standing team target requires configured team roster')
         }
+        if (this.teams.teamId !== input.target.teamId) {
+          throw new TaskAdmissionError(
+            'grant-mismatch',
+            `Scheduled standing_team target '${input.target.teamId}' does not match authorized roster '${this.teams.teamId}'`,
+          )
+        }
         const reserved = await this.reserveTeam({
           id: `sched-sub:${input.occurrenceKey}`,
           type: 'submit_delivery',
@@ -905,6 +911,12 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
     audience: 'group' | 'private', decision: Extract<RouteDecision, { kind: 'task' }>,
   ): Promise<PreparedAdmission> {
     if (!this.teams) throw new Error('Team route is not configured')
+    if (decision.teamId !== undefined && decision.teamId !== this.teams.teamId) {
+      throw new TaskAdmissionError(
+        'grant-mismatch',
+        `Standing team '${decision.teamId}' does not match authorized roster '${this.teams.teamId}'`,
+      )
+    }
     const reserved = await this.teams.reserve({
       deliveryKey: request.deliveryKey, requestId: request.requestId, prompt: decision.prompt, person,
       audience, audienceChatId: chatId,
@@ -1003,12 +1015,19 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
         if (!this.teams) {
           throw new TaskAdmissionError('insufficient-identity', 'Group-to-DM standing team target requires configured team roster')
         }
+        if (this.teams.teamId !== target.teamId) {
+          throw new TaskAdmissionError(
+            'grant-mismatch',
+            `Group-to-DM standing_team target '${target.teamId}' does not match authorized roster '${this.teams.teamId}'`,
+          )
+        }
         return this.reserveTeam(request, person, admission.dmChatId, 'private', {
           kind: 'task',
           operation: 'new',
           prompt: request.prompt,
           route: 'new',
           execution: 'team',
+          teamId: target.teamId,
         })
       }
       default: {
@@ -1054,6 +1073,7 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
     })
     const decision = decideRoute({
       text: request.prompt, visible, grant, channel: 'group',
+      eligibleTeams: [this.teams.routeDescriptor()],
       ...(request.quotedMessageId !== undefined ? { quotedMessageId: request.quotedMessageId } : {}),
       ...(request.quotedDeliveryKey !== undefined ? { quotedDeliveryKey: request.quotedDeliveryKey } : {}),
       ...(quotedTaskId !== undefined ? { quotedTaskId } : {}),
@@ -1220,6 +1240,7 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
     })
     return decideRoute({
       text: request.prompt, visible, grant: this.tasks.grantRole(verified.person),
+      eligibleTeams: this.teams ? [this.teams.routeDescriptor()] : [],
       ...(request.quotedMessageId !== undefined ? { quotedMessageId: request.quotedMessageId } : {}),
       ...(request.quotedDeliveryKey !== undefined ? { quotedDeliveryKey: request.quotedDeliveryKey } : {}),
       ...(quotedTaskId !== undefined ? { quotedTaskId } : {}),
