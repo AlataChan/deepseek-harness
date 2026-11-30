@@ -38,6 +38,10 @@ import {
   type GroupDmRouter,
   type PrivateDmBindingRecord,
 } from './group-dm-routing.ts'
+import {
+  PrivateDmBindingAuthority,
+  type PrivateDmBindingNamespace,
+} from './dm-binding-authority.ts'
 import type { PrivateDmVerifier } from './ingress.ts'
 import { identifierFamilies, personKey, type VerifiedPerson } from './person-identity.ts'
 
@@ -278,18 +282,18 @@ function formatScheduledDmMessage(input: {
   return `${header}\n\n${input.replyText}`
 }
 
-function normalizeBindingTargets(entry: GroupToDmBindingEntry, fallbackTargets: readonly string[]): string[] {
-  return [...new Set(entry.allowedTargets ?? fallbackTargets)]
-}
-
 /**
  * Reconciles configured recurring schedules with `@deepseek-ai/dsh-schedule`, executes typed
  * `DispatchTarget` work once per canonical occurrence, re-checks recipient/grant/1:1-`p2p`
- * authority before sending, and holds ambiguous send losses in `uncertain` without auto-replay.
+ * authority before sending via the single authoritative `PrivateDmBindingAuthority`,
+ * and holds ambiguous send losses in `uncertain` without auto-replay.
  */
 export class ScheduledDispatchController {
   private readonly bindings: KvTable<string, ScheduledBindingRecord>
-  private readonly dmBindings: KvTable<string, PrivateDmBindingRecord>
+  /** Single authoritative private DM binding owner (shared with `GroupDmRouter` when both routes are enabled). */
+  readonly bindingAuthority: PrivateDmBindingAuthority
+  private readonly legacyDmBindings: KvTable<string, PrivateDmBindingRecord>
+  private readonly ownsBindingAuthority: boolean
   private readonly occurrences: KvTable<string, ScheduledOccurrenceRecord>
   private readonly rulesByDispatchId = new Map<string, ScheduledDispatchRule>()
   private readonly dispatchIdByScheduleId = new Map<string, string>()
@@ -303,20 +307,29 @@ export class ScheduledDispatchController {
     private readonly scheduleService: ScheduleService,
     private readonly executor: ScheduledTargetExecutor,
     private readonly defaultOperatorId: string,
-    private readonly groupDm?: GroupDmRouter,
+    bindingAuthority?: PrivateDmBindingAuthority,
+    expectedNamespace?: PrivateDmBindingNamespace,
     private readonly now: () => string = () => new Date().toISOString(),
   ) {
     this.bindings = domain.table('bindings')
-    this.dmBindings = domain.table('dm_bindings')
+    this.legacyDmBindings = domain.table('dm_bindings')
     this.occurrences = domain.table('occurrences')
+    this.ownsBindingAuthority = bindingAuthority === undefined
+    this.bindingAuthority = bindingAuthority ?? new PrivateDmBindingAuthority(
+      this.legacyDmBindings,
+      expectedNamespace,
+      chatId => this.executor.isObservedGroupChat(chatId),
+      this.now,
+    )
     for (const rule of config.rules) {
       this.rulesByDispatchId.set(rule.dispatchId, rule)
     }
   }
 
   /**
-   * Open the controller, reconcile configured private DM bindings, and reconcile recurring
-   * tasks with `ScheduleService` without duplicating existing task identities across restarts.
+   * Open the controller, reconcile configured private DM bindings through the authoritative owner
+   * (migrating any preexisting legacy `dm_bindings` rows fail-closed when sharing a `GroupDmRouter`
+   * authority), and reconcile recurring tasks with `ScheduleService` without duplicating identities.
    *
    * @param options - Storage domain, validated configuration, owned schedule service, and runtime hooks.
    * @returns Ready controller awaiting outbound sink attachment to begin firing due occurrences.
@@ -328,29 +341,48 @@ export class ScheduledDispatchController {
     readonly executor: ScheduledTargetExecutor
     readonly defaultOperatorId: string
     readonly groupDm?: GroupDmRouter | undefined
+    readonly bindingAuthority?: PrivateDmBindingAuthority | undefined
+    readonly expectedNamespace?: PrivateDmBindingNamespace | undefined
+    readonly skipBindingReconciliation?: boolean | undefined
     readonly fallbackPrivateBinding?: GroupToDmBindingEntry | undefined
     readonly now?: (() => string) | undefined
   }): Promise<ScheduledDispatchController> {
+    const sharedAuthority = options.bindingAuthority ?? options.groupDm?.bindingAuthority
     const controller = new ScheduledDispatchController(
       options.domain,
       options.config,
       options.scheduleService,
       options.executor,
       options.defaultOperatorId,
-      options.groupDm,
+      sharedAuthority,
+      options.expectedNamespace,
       options.now,
     )
-    const fallbackTargets = [...new Set(options.config.rules.map(rule => dispatchTargetKey(rule.target)))]
-    const fallbackBinding = options.fallbackPrivateBinding
-    const configuredBindings: GroupToDmBindingEntry[] = [
-      ...options.config.privateBindings,
-      ...(fallbackBinding !== undefined
-        && !options.config.privateBindings.some(entry => encodePrivateDmBindingKey(entry.person)
-          === encodePrivateDmBindingKey(fallbackBinding.person))
-        ? [fallbackBinding]
-        : []),
-    ]
-    await controller.reconcilePrivateBindings(configuredBindings, fallbackTargets)
+    if (!controller.ownsBindingAuthority) {
+      await controller.bindingAuthority.importLegacyBindings(controller.legacyDmBindings)
+    }
+    if (!options.skipBindingReconciliation) {
+      const fallbackTargets = [...new Set(options.config.rules.map(rule => dispatchTargetKey(rule.target)))]
+      const fallbackBinding = options.fallbackPrivateBinding
+      const configuredBindings: GroupToDmBindingEntry[] = [
+        ...options.config.privateBindings,
+        ...(fallbackBinding !== undefined
+          && !options.config.privateBindings.some(entry => encodePrivateDmBindingKey(entry.person)
+            === encodePrivateDmBindingKey(fallbackBinding.person))
+          ? [fallbackBinding]
+          : []),
+      ]
+      const source = {
+        sourceLabel: 'Scheduled dispatches',
+        entries: configuredBindings,
+        defaultTargets: fallbackTargets,
+      }
+      if (controller.ownsBindingAuthority) {
+        await controller.bindingAuthority.reconcileBindingSources([source])
+      } else {
+        await controller.bindingAuthority.reconcileAdditionalSource(source)
+      }
+    }
     await controller.reconcileSchedules()
     return controller
   }
@@ -426,37 +458,23 @@ export class ScheduledDispatchController {
   }
 
   /**
-   * Look up the active verified 1:1 private DM chat ID for a person when present.
+   * Look up the active verified 1:1 private DM chat ID for a person from the authoritative binding owner.
    *
    * @param person - Verified Feishu person identity.
    * @returns Active private DM chat ID, or undefined when absent or revoked.
    */
   activeDmChatFor(person: VerifiedPerson): string | undefined {
-    const binding = this.resolveBinding(person)
-    return binding?.status === 'active' ? binding.dmChatId : undefined
+    return this.bindingAuthority.activeDmChatFor(person)
   }
 
   /**
-   * Explicitly revoke a person's local scheduled private DM binding (preserving explicit revocation).
+   * Explicitly revoke a person's private DM binding through the authoritative binding owner.
    *
    * @param person - Verified Feishu person identity whose binding is revoked.
-   * @returns Updated revoked binding record, or undefined if none was stored locally.
+   * @returns Updated revoked binding record, or undefined if absent or already revoked.
    */
-  async revokePrivateBinding(person: VerifiedPerson): Promise<PrivateDmBindingRecord | undefined> {
-    if (this.groupDm) {
-      await this.groupDm.revokeBinding(person)
-    }
-    const key = encodePrivateDmBindingKey(person)
-    const existing = this.dmBindings.get(key)
-    if (!existing) return undefined
-    const revoked: PrivateDmBindingRecord = {
-      ...existing,
-      status: 'revoked',
-      revision: existing.revision + 1,
-      updatedAt: this.now(),
-    }
-    await this.dmBindings.put(key, revoked)
-    return revoked
+  revokePrivateBinding(person: VerifiedPerson): Promise<PrivateDmBindingRecord | undefined> {
+    return this.bindingAuthority.revokeBinding(person)
   }
 
   /**
@@ -824,10 +842,7 @@ export class ScheduledDispatchController {
   }
 
   private resolveBinding(person: VerifiedPerson): PrivateDmBindingRecord | undefined {
-    const key = encodePrivateDmBindingKey(person)
-    const fromGroupDm = this.groupDm?.getBinding(person)
-    if (fromGroupDm) return fromGroupDm
-    return this.dmBindings.get(key)
+    return this.bindingAuthority.getBinding(person)
   }
 
   private async persistTerminalWithoutRule(
@@ -874,49 +889,6 @@ export class ScheduledDispatchController {
     }
     await this.occurrences.put(occurrenceKey, suppressed)
     return suppressed
-  }
-
-  private async reconcilePrivateBindings(
-    entries: readonly GroupToDmBindingEntry[],
-    fallbackTargets: readonly string[],
-  ): Promise<void> {
-    if (fallbackTargets.length === 0) return
-    const now = this.now()
-    for (const entry of entries) {
-      const key = encodePrivateDmBindingKey(entry.person)
-      const existing = this.dmBindings.get(key)
-      const desiredStatus: 'active' | 'revoked' = entry.revokedAt ? 'revoked' : 'active'
-      const allowedTargets = normalizeBindingTargets(entry, fallbackTargets)
-      if (!existing) {
-        await this.dmBindings.put(key, {
-          bindingKey: key,
-          provider: 'feishu',
-          appId: entry.person.appId,
-          tenantId: entry.person.tenantId,
-          personKey: personKey(entry.person),
-          dmChatId: entry.dmChatId,
-          allowedTargets,
-          revision: 1,
-          status: desiredStatus,
-          updatedAt: now,
-        })
-        continue
-      }
-      const changed = existing.dmChatId !== entry.dmChatId
-        || existing.status !== desiredStatus
-        || existing.allowedTargets.length !== allowedTargets.length
-        || existing.allowedTargets.some((target, index) => target !== allowedTargets[index])
-      if (changed) {
-        await this.dmBindings.put(key, {
-          ...existing,
-          dmChatId: entry.dmChatId,
-          allowedTargets,
-          status: desiredStatus,
-          revision: existing.revision + 1,
-          updatedAt: now,
-        })
-      }
-    }
   }
 
   private async reconcileSchedules(): Promise<void> {

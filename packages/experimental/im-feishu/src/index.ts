@@ -499,6 +499,13 @@ export {
 } from './dispatch-target.ts'
 
 export {
+  PrivateDmBindingAuthority,
+  PrivateDmBindingConflictError,
+  type PrivateDmBindingSource,
+  type PrivateDmBindingNamespace,
+} from './dm-binding-authority.ts'
+
+export {
   GROUP_DM_DOMAIN_NAME,
   GROUP_DM_SCHEMA_VERSION,
   privateDmBindingRecordSchema,

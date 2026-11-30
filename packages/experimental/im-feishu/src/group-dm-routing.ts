@@ -17,6 +17,20 @@ import {
   type GroupToDmBindingEntry,
   type GroupToDmConfig,
 } from './dispatch-target.ts'
+import {
+  PrivateDmBindingAuthority,
+  encodePrivateDmBindingKey,
+  privateDmBindingRecordSchema,
+  type PrivateDmBindingRecord,
+  type SelfServiceBindingActivationResult,
+} from './dm-binding-authority.ts'
+
+export {
+  encodePrivateDmBindingKey,
+  privateDmBindingRecordSchema,
+  type PrivateDmBindingRecord,
+  type SelfServiceBindingActivationResult,
+}
 
 /** Storage domain name for opt-in group-to-requester private DM routing state. */
 export const GROUP_DM_DOMAIN_NAME = 'im_group_dm_routing'
@@ -25,25 +39,6 @@ export const GROUP_DM_DOMAIN_NAME = 'im_group_dm_routing'
 export const GROUP_DM_SCHEMA_VERSION = 1
 
 const groupDmSendStateSchema = z.enum(['none', 'pending', 'sent', 'unknown', 'suppressed'])
-
-/** Durable verified private DM binding scoped to exact provider/app/tenant/person and allowed targets. */
-export const privateDmBindingRecordSchema = z.object({
-  bindingKey: z.string().min(1),
-  provider: z.literal('feishu'),
-  appId: z.string().min(1),
-  tenantId: z.string().min(1),
-  personKey: z.string().min(1),
-  dmChatId: z.string().min(1),
-  allowedTargets: z.array(z.string().min(1)).min(1),
-  revision: z.number().int().positive(),
-  status: z.enum(['active', 'revoked']),
-  /** Durable two-phase approval claim ID when created by owner-approved pairing; absent on independent/config bindings. */
-  enrollmentClaimId: z.string().min(1).optional(),
-  updatedAt: z.string().min(1),
-}).strict()
-
-/** One durable private DM binding record. */
-export type PrivateDmBindingRecord = z.infer<typeof privateDmBindingRecordSchema>
 
 /** Durable group-to-DM dispatch record pinned at admission and re-checked before every send. */
 export const groupDmDispatchRecordSchema = z.object({
@@ -94,16 +89,6 @@ export const groupDmDomainSpec = defineDomain({
     observed_groups: domainTable<string, ObservedGroupChatRecord>(observedGroupChatRecordSchema),
   },
 })
-
-/**
- * Compute the canonical lookup key for a verified person's private DM binding.
- *
- * @param person - Verified Feishu person identity.
- * @returns Deterministic JSON composite key scoped to provider, app, tenant, and person.
- */
-export function encodePrivateDmBindingKey(person: VerifiedPerson): string {
-  return JSON.stringify([person.provider, person.appId, person.tenantId, personKey(person)])
-}
 
 /** Result of evaluating admission for an allowlisted group `@mention` under `groupToDm`. */
 export type GroupDmAdmissionDecision =
@@ -176,25 +161,15 @@ export function formatBoundedGroupStatus(dispatch: GroupDmDispatchRecord): strin
   return parts.join('\n')
 }
 
-function sameStringSet(left: readonly string[], right: readonly string[]): boolean {
-  if (left.length !== right.length) return false
-  const rightSet = new Set(right)
-  return left.every(item => rightSet.has(item))
-}
-
-/** Result of an atomic self-service private DM binding activation attempt. */
-export type SelfServiceBindingActivationResult =
-  | { readonly outcome: 'activated'; readonly binding: PrivateDmBindingRecord }
-  | { readonly outcome: 'revoked'; readonly binding: PrivateDmBindingRecord }
-  | { readonly outcome: 'conflict'; readonly binding: PrivateDmBindingRecord }
-
 /**
- * Owns verified private DM bindings, admission pinning, pre-send re-verification,
- * and durable send/uncertain settlement for opt-in group-to-DM delivery.
+ * Owns group-to-DM dispatch state, admission pinning, pre-send re-verification,
+ * and durable send/uncertain settlement, delegating private DM binding state to one
+ * authoritative `PrivateDmBindingAuthority`.
  */
 export class GroupDmRouter {
   private chain: Promise<unknown> = Promise.resolve()
-  private readonly bindings: KvTable<string, PrivateDmBindingRecord>
+  /** Single authoritative owner for private DM binding lookup, reconciliation, and revocation. */
+  readonly bindingAuthority: PrivateDmBindingAuthority
   private readonly dispatches: KvTable<string, GroupDmDispatchRecord>
   private readonly observedGroups: KvTable<string, ObservedGroupChatRecord>
   private readonly defaultTargetKey: string
@@ -204,6 +179,7 @@ export class GroupDmRouter {
    * @param config - Validated opt-in group-to-DM policy configuration.
    * @param expectedNamespace - Expected provider/app/tenant namespace for fail-closed binding checks.
    * @param now - Clock function for deterministic timestamps.
+   * @param bindingAuthority - Optional shared authoritative DM binding owner.
    */
   constructor(
     domain: Domain<typeof groupDmDomainSpec>,
@@ -214,11 +190,17 @@ export class GroupDmRouter {
       readonly tenantId: string
     },
     private readonly now: () => Date = () => new Date(),
+    bindingAuthority?: PrivateDmBindingAuthority,
   ) {
-    this.bindings = domain.table('bindings')
     this.dispatches = domain.table('dispatches')
     this.observedGroups = domain.table('observed_groups')
     this.defaultTargetKey = dispatchTargetKey(config.target)
+    this.bindingAuthority = bindingAuthority ?? new PrivateDmBindingAuthority(
+      domain.table('bindings'),
+      expectedNamespace,
+      chatId => this.isObservedGroupChat(chatId),
+      () => this.now().toISOString(),
+    )
   }
 
   /**
@@ -239,9 +221,16 @@ export class GroupDmRouter {
       readonly tenantId: string
     },
     now: () => Date = () => new Date(),
+    options?: {
+      readonly bindingAuthority?: PrivateDmBindingAuthority | undefined
+      readonly skipBindingReconciliation?: boolean | undefined
+    },
   ): Promise<GroupDmRouter> {
-    const router = new GroupDmRouter(domain, config, expectedNamespace, now)
-    await router.reconcileConfiguredBindings(config.privateBindings)
+    const router = new GroupDmRouter(domain, config, expectedNamespace, now, options?.bindingAuthority)
+    await router.recordObservedGroupChat(config.groupChatId)
+    if (!options?.skipBindingReconciliation) {
+      await router.reconcileConfiguredBindings(config.privateBindings)
+    }
     return router
   }
 
@@ -291,69 +280,12 @@ export class GroupDmRouter {
    * @returns Resolution once reconciliation is durable.
    */
   async reconcileConfiguredBindings(entries: readonly GroupToDmBindingEntry[]): Promise<void> {
-    await this.enqueue(async () => {
-      const stamp = this.now().toISOString()
-      if (!this.observedGroups.get(this.config.groupChatId)) {
-        await this.observedGroups.put(this.config.groupChatId, { chatId: this.config.groupChatId, observedAt: stamp })
-      }
-      for (const entry of entries) {
-        if (
-          entry.person.appId !== this.expectedNamespace.appId
-          || entry.person.tenantId !== this.expectedNamespace.tenantId
-        ) {
-          throw new Error('Group-to-DM private binding namespace does not match configured assistant tenant/app')
-        }
-        if (this.isObservedGroupChat(entry.dmChatId)) {
-          throw new Error(`Group-to-DM private binding dmChatId '${entry.dmChatId}' refers to a group chat`)
-        }
-        const key = encodePrivateDmBindingKey(entry.person)
-        const targets = [...new Set(entry.allowedTargets ?? [this.defaultTargetKey])]
-        const existing = this.bindings.get(key)
-        const wantsRevoked = entry.revokedAt !== undefined && entry.revokedAt !== null
-        if (!existing) {
-          await this.bindings.put(key, {
-            bindingKey: key,
-            provider: 'feishu',
-            appId: entry.person.appId,
-            tenantId: entry.person.tenantId,
-            personKey: personKey(entry.person),
-            dmChatId: entry.dmChatId,
-            allowedTargets: targets,
-            revision: 1,
-            status: wantsRevoked ? 'revoked' : 'active',
-            updatedAt: stamp,
-          })
-          continue
-        }
-        // Never silently re-activate a durably revoked binding on boot.
-        if (existing.status === 'revoked') continue
-        if (wantsRevoked) {
-          await this.bindings.update(key, current => ({
-            ...current,
-            status: 'revoked',
-            revision: current.revision + 1,
-            updatedAt: stamp,
-          }))
-          continue
-        }
-        if (
-          existing.dmChatId !== entry.dmChatId
-          || !sameStringSet(existing.allowedTargets, targets)
-          || existing.enrollmentClaimId !== undefined
-        ) {
-          await this.bindings.update(key, (current) => {
-            const { enrollmentClaimId: _cleared, ...base } = current
-            return {
-              ...base,
-              dmChatId: entry.dmChatId,
-              allowedTargets: targets,
-              revision: current.revision + 1,
-              updatedAt: stamp,
-            }
-          })
-        }
-      }
-    })
+    await this.recordObservedGroupChat(this.config.groupChatId)
+    await this.bindingAuthority.reconcileBindingSources([{
+      sourceLabel: 'Group-to-DM',
+      entries,
+      defaultTargets: [this.defaultTargetKey],
+    }])
   }
 
   /**
@@ -368,41 +300,16 @@ export class GroupDmRouter {
     readonly dmChatId: string
     readonly allowedTargets?: readonly string[] | undefined
   }): Promise<PrivateDmBindingRecord> {
-    return this.enqueue(async () => {
-      if (
-        params.person.appId !== this.expectedNamespace.appId
-        || params.person.tenantId !== this.expectedNamespace.tenantId
-      ) {
-        throw new Error('Private DM binding namespace does not match configured tenant/app')
-      }
-      if (this.isObservedGroupChat(params.dmChatId)) {
-        throw new Error(`Private DM binding dmChatId '${params.dmChatId}' refers to a group chat`)
-      }
-      const key = encodePrivateDmBindingKey(params.person)
-      const targets = [...new Set(params.allowedTargets ?? [this.defaultTargetKey])]
-      if (targets.length === 0) throw new Error('Private DM binding requires at least one allowed target')
-      const stamp = this.now().toISOString()
-      const existing = this.bindings.get(key)
-      const record: PrivateDmBindingRecord = {
-        bindingKey: key,
-        provider: 'feishu',
-        appId: params.person.appId,
-        tenantId: params.person.tenantId,
-        personKey: personKey(params.person),
-        dmChatId: params.dmChatId,
-        allowedTargets: targets,
-        revision: existing ? existing.revision + 1 : 1,
-        status: 'active',
-        updatedAt: stamp,
-      }
-      await this.bindings.put(key, record)
-      return record
+    return this.bindingAuthority.administrativeUpsertBinding({
+      person: params.person,
+      dmChatId: params.dmChatId,
+      allowedTargets: params.allowedTargets ?? [this.defaultTargetKey],
     })
   }
 
   /**
    * Atomically activate or extend a verified private DM binding for self-service pairing or
-   * owner-approved access. Runs inside the serialized router queue, never reactivates a
+   * owner-approved access. Runs inside the serialized binding authority queue, never reactivates a
    * durably `revoked` row, and never overwrites an `active` row bound to a different DM chat.
    *
    * @param params - Verified person, DM chat ID, and optional target allowlist to add.
@@ -414,56 +321,17 @@ export class GroupDmRouter {
     readonly allowedTargets?: readonly string[] | undefined
     readonly claimId?: string | undefined
   }): Promise<SelfServiceBindingActivationResult> {
-    return this.enqueue(async () => {
-      if (
-        params.person.appId !== this.expectedNamespace.appId
-        || params.person.tenantId !== this.expectedNamespace.tenantId
-      ) {
-        throw new Error('Private DM binding namespace does not match configured tenant/app')
-      }
-      if (this.isObservedGroupChat(params.dmChatId)) {
-        throw new Error(`Private DM binding dmChatId '${params.dmChatId}' refers to a group chat`)
-      }
-      const key = encodePrivateDmBindingKey(params.person)
-      const existing = this.bindings.get(key)
-      if (existing?.status === 'revoked') {
-        return { outcome: 'revoked', binding: existing }
-      }
-      if (existing?.status === 'active' && existing.dmChatId !== params.dmChatId) {
-        return { outcome: 'conflict', binding: existing }
-      }
-      const requestedTargets = params.allowedTargets ?? [this.defaultTargetKey]
-      const targets = [...new Set([...(existing?.allowedTargets ?? []), ...requestedTargets])]
-      if (targets.length === 0) throw new Error('Private DM binding requires at least one allowed target')
-      if (existing?.status === 'active' && existing.dmChatId === params.dmChatId
-        && sameStringSet(existing.allowedTargets, targets)) {
-        return { outcome: 'activated', binding: existing }
-      }
-      const stamp = this.now().toISOString()
-      const preservedClaim = existing !== undefined ? existing.enrollmentClaimId : params.claimId
-      const record: PrivateDmBindingRecord = {
-        bindingKey: key,
-        provider: 'feishu',
-        appId: params.person.appId,
-        tenantId: params.person.tenantId,
-        personKey: personKey(params.person),
-        dmChatId: params.dmChatId,
-        allowedTargets: targets,
-        revision: existing ? existing.revision + 1 : 1,
-        status: 'active',
-        ...(preservedClaim !== undefined ? { enrollmentClaimId: preservedClaim } : {}),
-        updatedAt: stamp,
-      }
-      await this.bindings.put(key, record)
-      return { outcome: 'activated', binding: record }
+    return this.bindingAuthority.activateSelfServiceBinding({
+      person: params.person,
+      dmChatId: params.dmChatId,
+      allowedTargets: params.allowedTargets ?? [this.defaultTargetKey],
+      ...(params.claimId !== undefined ? { claimId: params.claimId } : {}),
     })
   }
 
   /**
    * Compensate an unconfirmed active private-DM binding created by an interrupted two-phase
-   * approval that failed closed before reaching `approved`. Runs inside the serialized queue
-   * and deletes the row ONLY when `status === 'active'`, `dmChatId` matches, AND
-   * `enrollmentClaimId === params.claimId`, preserving any independently created or replaced binding.
+   * approval that failed closed before reaching `approved`.
    *
    * @param params - Verified person, DM chat ID, and durable enrollment claim ID.
    * @returns True when the matching claimed active binding was deleted; false otherwise.
@@ -473,25 +341,10 @@ export class GroupDmRouter {
     readonly dmChatId: string
     readonly claimId: string
   }): Promise<boolean> {
-    return this.enqueue(async () => {
-      if (
-        params.person.appId !== this.expectedNamespace.appId
-        || params.person.tenantId !== this.expectedNamespace.tenantId
-      ) {
-        return false
-      }
-      const key = encodePrivateDmBindingKey(params.person)
-      const existing = this.bindings.get(key)
-      if (
-        !existing
-        || existing.status === 'revoked'
-        || existing.dmChatId !== params.dmChatId
-        || existing.enrollmentClaimId !== params.claimId
-      ) {
-        return false
-      }
-      await this.bindings.delete(key)
-      return true
+    return this.bindingAuthority.deleteClaimedBinding({
+      person: params.person,
+      dmChatId: params.dmChatId,
+      enrollmentClaimId: params.claimId,
     })
   }
 
@@ -501,19 +354,8 @@ export class GroupDmRouter {
    * @param person - Verified Feishu person whose DM binding is revoked.
    * @returns True if an existing active binding was revoked; false otherwise.
    */
-  revokeBinding(person: VerifiedPerson): Promise<boolean> {
-    return this.enqueue(async () => {
-      const key = encodePrivateDmBindingKey(person)
-      const existing = this.bindings.get(key)
-      if (!existing || existing.status === 'revoked') return false
-      await this.bindings.update(key, current => ({
-        ...current,
-        status: 'revoked',
-        revision: current.revision + 1,
-        updatedAt: this.now().toISOString(),
-      }))
-      return true
-    })
+  async revokeBinding(person: VerifiedPerson): Promise<boolean> {
+    return (await this.bindingAuthority.revokeBinding(person)) !== undefined
   }
 
   /**
@@ -523,7 +365,7 @@ export class GroupDmRouter {
    * @returns Binding record (active or revoked), or undefined if unpaired.
    */
   getBinding(person: VerifiedPerson): PrivateDmBindingRecord | undefined {
-    return this.bindings.get(encodePrivateDmBindingKey(person))
+    return this.bindingAuthority.getBinding(person)
   }
 
   /**
@@ -533,13 +375,7 @@ export class GroupDmRouter {
    * @returns Binding record (active or revoked), or undefined if unpaired.
    */
   getBindingByPersonKey(canonicalPersonKey: string): PrivateDmBindingRecord | undefined {
-    const key = JSON.stringify([
-      this.expectedNamespace.provider,
-      this.expectedNamespace.appId,
-      this.expectedNamespace.tenantId,
-      canonicalPersonKey,
-    ])
-    return this.bindings.get(key)
+    return this.bindingAuthority.getBindingByPersonKey(canonicalPersonKey)
   }
 
   /**
@@ -549,15 +385,7 @@ export class GroupDmRouter {
    * @returns Active DM chat ID, or undefined when unpaired, revoked, or mismatched namespace.
    */
   activeDmChatFor(person: VerifiedPerson): string | undefined {
-    if (
-      person.appId !== this.expectedNamespace.appId
-      || person.tenantId !== this.expectedNamespace.tenantId
-    ) {
-      return undefined
-    }
-    const record = this.bindings.get(encodePrivateDmBindingKey(person))
-    if (!record || record.status !== 'active') return undefined
-    return record.dmChatId
+    return this.bindingAuthority.activeDmChatFor(person)
   }
 
   /**
@@ -566,7 +394,7 @@ export class GroupDmRouter {
    * @returns Stored binding records.
    */
   listBindings(): readonly PrivateDmBindingRecord[] {
-    return Array.from(this.bindings.entries(), ([, record]) => record)
+    return this.bindingAuthority.listBindings()
   }
 
   /**
@@ -653,7 +481,7 @@ export class GroupDmRouter {
         }
       }
 
-      const binding = this.bindings.get(encodePrivateDmBindingKey(params.person))
+      const binding = this.bindingAuthority.getBinding(params.person)
       const bindingValid = binding !== undefined
         && binding.status === 'active'
         && binding.appId === params.identity.appId
@@ -864,7 +692,7 @@ export class GroupDmRouter {
         return { decision: 'deny', reason: 'Project grant revoked before private DM delivery' }
       }
 
-      const binding = this.bindings.get(encodePrivateDmBindingKey(params.person))
+      const binding = this.bindingAuthority.getBinding(params.person)
       if (!binding) {
         await this.suppressDmSend(params.deliveryKey, 'Verified private DM binding is no longer present')
         return { decision: 'deny', reason: 'Verified private DM binding is no longer present' }

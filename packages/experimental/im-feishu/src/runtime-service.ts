@@ -10,6 +10,8 @@ import { SessionId } from '@deepseek-ai/dsh-session'
 import { brandString } from '@deepseek-ai/dsh-brand'
 import {
   AgentFlowStore,
+  QINGHE_CHECKLIST_WORKFLOW_ID,
+  QINGHE_CHECKLIST_WORKFLOW_VERSION,
   parseFlowRunId,
   type FlowCrashObserver,
   type FlowRunRecord,
@@ -362,92 +364,30 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
       }
     }
 
-    let prepared: Extract<PreparedAdmission, { readonly kind: 'task' | 'team' }>
-    switch (input.target.kind) {
-      case 'agent': {
-        if (input.target.assistantId !== this.tasks.route.assistantId) {
-          throw new TaskAdmissionError('grant-mismatch', 'Scheduled agent target does not match bound assistant')
-        }
-        prepared = {
-          kind: 'task',
-          route: 'new',
-          disableChecklistFlow: true,
-          command: {
-            operation: 'new',
-            deliveryKey: input.deliveryKey,
-            requestId: input.requestId,
-            prompt: input.prompt,
-            person: input.person,
-            assistantId: this.tasks.route.assistantId,
-            projectCode: this.tasks.route.projectCode,
-            audienceChatId: input.dmChatId,
-          },
-        }
-        break
-      }
-      case 'flow': {
-        if (!this.checklistFlow) {
-          throw new TaskAdmissionError('insufficient-identity', 'Scheduled flow target requires enabled checklistFlow runtime')
-        }
-        prepared = {
-          kind: 'task',
-          route: 'new',
-          command: {
-            operation: 'new',
-            deliveryKey: input.deliveryKey,
-            requestId: input.requestId,
-            prompt: input.prompt,
-            person: input.person,
-            assistantId: this.tasks.route.assistantId,
-            projectCode: this.tasks.route.projectCode,
-            audienceChatId: input.dmChatId,
-          },
-        }
-        break
-      }
-      case 'standing_team': {
-        if (!isSupportedStandingTeamId(input.target.teamId)) {
-          throw new TaskAdmissionError(
-            'grant-mismatch',
-            `Unsupported scheduled standing_team target '${input.target.teamId}'; supported: ${SUPPORTED_STANDING_TEAM_IDS.join(', ')}`,
-          )
-        }
-        if (!this.teams) {
-          throw new TaskAdmissionError('insufficient-identity', 'Scheduled standing team target requires configured team roster')
-        }
-        if (this.teams.teamId !== input.target.teamId) {
-          throw new TaskAdmissionError(
-            'grant-mismatch',
-            `Scheduled standing_team target '${input.target.teamId}' does not match authorized roster '${this.teams.teamId}'`,
-          )
-        }
-        const reserved = await this.reserveTeam({
-          id: `sched-sub:${input.occurrenceKey}`,
-          type: 'submit_delivery',
-          deliveryKey: input.deliveryKey,
-          requestId: input.requestId,
-          operatorId,
-          prompt: input.prompt,
-          sessionId: null,
-          clientTimeZone: input.clientTimeZone,
-        }, input.person, input.dmChatId, 'private', {
-          kind: 'task',
-          operation: 'new',
-          prompt: input.prompt,
-          route: 'new',
-          execution: 'team',
-        })
-        if (reserved.kind !== 'team') {
-          throw new IpcNotAdmittedError('Scheduled standing team roster is busy with another task')
-        }
-        prepared = reserved
-        break
-      }
-      default: {
-        const impossible: never = input.target
-        throw new Error(`Unsupported scheduled dispatch target: ${JSON.stringify(impossible)}`)
-      }
+    const rawPrepared = await this.prepareDispatchedTarget({
+      channel: 'scheduled',
+      target: input.target,
+      deliveryKey: input.deliveryKey,
+      requestId: input.requestId,
+      prompt: input.prompt,
+      person: input.person,
+      audienceChatId: input.dmChatId,
+      audience: 'private',
+      teamRequest: {
+        id: `sched-sub:${input.occurrenceKey}`,
+        type: 'submit_delivery',
+        deliveryKey: input.deliveryKey,
+        requestId: input.requestId,
+        operatorId,
+        prompt: input.prompt,
+        sessionId: null,
+        clientTimeZone: input.clientTimeZone,
+      },
+    })
+    if (rawPrepared.kind !== 'task' && rawPrepared.kind !== 'team') {
+      throw new IpcNotAdmittedError('Scheduled standing team roster is busy with another task')
     }
+    const prepared = rawPrepared
 
     this.reservedDeliveries.add(input.deliveryKey)
     let sessionId: string
@@ -964,11 +904,45 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
     if (admission.kind === 'pairing_guidance') {
       return { kind: 'group_notice', noticeText: admission.noticeText }
     }
-    const target = admission.target
+    return this.prepareDispatchedTarget({
+      channel: 'group_to_dm',
+      target: admission.target,
+      deliveryKey: request.deliveryKey,
+      requestId: request.requestId,
+      prompt: request.prompt,
+      person,
+      audienceChatId: admission.dmChatId,
+      audience: 'private',
+      teamRequest: request,
+    })
+  }
+
+  /**
+   * Shared typed target resolution and preparation path for private-DM dispatched targets
+   * (`scheduled` and `group_to_dm`). Callers own channel-specific admission, pairing, and
+   * recipient authority checks before invoking this method.
+   */
+  private async prepareDispatchedTarget(input: {
+    readonly channel: 'scheduled' | 'group_to_dm'
+    readonly target: DispatchTarget
+    readonly deliveryKey: string
+    readonly requestId: string
+    readonly prompt: string
+    readonly person: VerifiedPerson
+    readonly audienceChatId: string
+    readonly audience: 'private'
+    readonly teamRequest: SubmitDeliveryRequest
+  }): Promise<PreparedAdmission> {
+    if (!this.tasks) {
+      throw new TaskAdmissionError('insufficient-identity', `${input.channel} dispatch requires configured assistant and project`)
+    }
+    const label = input.channel === 'scheduled' ? 'Scheduled' : 'Group-to-DM'
+    const lowerLabel = input.channel === 'scheduled' ? 'scheduled' : 'group-to-DM'
+    const target = input.target
     switch (target.kind) {
       case 'agent': {
         if (target.assistantId !== this.tasks.route.assistantId) {
-          throw new TaskAdmissionError('grant-mismatch', 'Configured group-to-DM agent does not match bound assistant')
+          throw new TaskAdmissionError('grant-mismatch', `${label} agent target does not match bound assistant`)
         }
         return {
           kind: 'task',
@@ -976,32 +950,41 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
           disableChecklistFlow: true,
           command: {
             operation: 'new',
-            deliveryKey: request.deliveryKey,
-            requestId: request.requestId,
-            prompt: request.prompt,
-            person,
+            deliveryKey: input.deliveryKey,
+            requestId: input.requestId,
+            prompt: input.prompt,
+            person: input.person,
             assistantId: this.tasks.route.assistantId,
             projectCode: this.tasks.route.projectCode,
-            audienceChatId: admission.dmChatId,
+            audienceChatId: input.audienceChatId,
           },
         }
       }
       case 'flow': {
         if (!this.checklistFlow) {
-          throw new TaskAdmissionError('insufficient-identity', 'Group-to-DM flow target requires enabled checklistFlow runtime')
+          throw new TaskAdmissionError('insufficient-identity', `${label} flow target requires enabled checklistFlow runtime`)
+        }
+        if (
+          target.workflowId !== QINGHE_CHECKLIST_WORKFLOW_ID
+          || target.workflowVersion !== QINGHE_CHECKLIST_WORKFLOW_VERSION
+        ) {
+          throw new TaskAdmissionError(
+            'grant-mismatch',
+            `${label} flow target '${target.workflowId}@${target.workflowVersion}' does not match pinned runtime workflow`,
+          )
         }
         return {
           kind: 'task',
           route: 'new',
           command: {
             operation: 'new',
-            deliveryKey: request.deliveryKey,
-            requestId: request.requestId,
-            prompt: request.prompt,
-            person,
+            deliveryKey: input.deliveryKey,
+            requestId: input.requestId,
+            prompt: input.prompt,
+            person: input.person,
             assistantId: this.tasks.route.assistantId,
             projectCode: this.tasks.route.projectCode,
-            audienceChatId: admission.dmChatId,
+            audienceChatId: input.audienceChatId,
           },
         }
       }
@@ -1009,22 +992,28 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
         if (!isSupportedStandingTeamId(target.teamId)) {
           throw new TaskAdmissionError(
             'grant-mismatch',
-            `Unsupported group-to-DM standing_team target '${target.teamId}'; supported: ${SUPPORTED_STANDING_TEAM_IDS.join(', ')}`,
+            `Unsupported ${lowerLabel} standing_team target '${target.teamId}'; supported: ${SUPPORTED_STANDING_TEAM_IDS.join(', ')}`,
           )
         }
         if (!this.teams) {
-          throw new TaskAdmissionError('insufficient-identity', 'Group-to-DM standing team target requires configured team roster')
+          throw new TaskAdmissionError('insufficient-identity', `${label} standing team target requires configured team roster`)
         }
         if (this.teams.teamId !== target.teamId) {
           throw new TaskAdmissionError(
             'grant-mismatch',
-            `Group-to-DM standing_team target '${target.teamId}' does not match authorized roster '${this.teams.teamId}'`,
+            `${label} standing_team target '${target.teamId}' does not match authorized roster '${this.teams.teamId}'`,
           )
         }
-        return this.reserveTeam(request, person, admission.dmChatId, 'private', {
+        if (this.teams.workspaceId !== target.workspaceId) {
+          throw new TaskAdmissionError(
+            'grant-mismatch',
+            `${label} standing_team workspaceId '${target.workspaceId}' does not match authorized workspace '${this.teams.workspaceId}'`,
+          )
+        }
+        return this.reserveTeam(input.teamRequest, input.person, input.audienceChatId, input.audience, {
           kind: 'task',
           operation: 'new',
-          prompt: request.prompt,
+          prompt: input.prompt,
           route: 'new',
           execution: 'team',
           teamId: target.teamId,
@@ -1032,7 +1021,7 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
       }
       default: {
         const impossible: never = target
-        throw new Error(`Unsupported group-to-DM dispatch target: ${JSON.stringify(impossible)}`)
+        throw new Error(`Unsupported ${lowerLabel} dispatch target: ${JSON.stringify(impossible)}`)
       }
     }
   }

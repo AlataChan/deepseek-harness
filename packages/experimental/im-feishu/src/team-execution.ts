@@ -238,6 +238,8 @@ export class TeamExecution {
   private latestIngressAudience: GroupMembershipObservation | undefined
   /** Canonical standing-team roster ID owned by this runtime instance. */
   readonly teamId: SupportedStandingTeamId
+  /** Configured workspace ID authorized for this standing-team roster. */
+  readonly workspaceId: string
   private readonly routingNames: readonly string[]
 
   /**
@@ -264,6 +266,7 @@ export class TeamExecution {
   ) {
     if (!Number.isInteger(maxAudienceAgeMs) || maxAudienceAgeMs < 1) throw new Error('Audience maximum age must be a positive integer')
     this.teamId = roster.teamId ?? 'document'
+    this.workspaceId = roster.workspaceId
     const seatCheck = validateSeatRoutesForTeam(this.teamId, roster.seatRoutes)
     if (!seatCheck.ok) throw new Error(seatCheck.reason)
     const names = new Set<string>(defaultStandingTeamNames(this.teamId))

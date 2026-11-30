@@ -50,13 +50,20 @@ import { TenantInteractionHandler } from './interaction-handler.ts'
 import { RuntimePublicationService, runtimePublicationConfigSchema } from './publication-runtime.ts'
 import { textPublicationDomainSpec } from './publication-storage.ts'
 import {
+  dispatchTargetKey,
   groupToDmConfigSchema,
   isSupportedStandingTeamId,
   SUPPORTED_STANDING_TEAM_IDS,
   validateSeatRoutesForTeam,
+  type GroupToDmBindingEntry,
   type SupportedStandingTeamId,
 } from './dispatch-target.ts'
-import { groupDmDomainSpec, GroupDmRouter } from './group-dm-routing.ts'
+import type { PrivateDmBindingAuthority } from './dm-binding-authority.ts'
+import {
+  encodePrivateDmBindingKey,
+  groupDmDomainSpec,
+  GroupDmRouter,
+} from './group-dm-routing.ts'
 import { firstDmPairingDomainSpec, SelfServicePairingService } from './first-dm-pairing.ts'
 import {
   ScheduledDispatchController,
@@ -401,17 +408,65 @@ export async function apply(ctx: Context, rawConfig: RuntimePluginRawConfig): Pr
         },
       } : {}),
     })
-    const groupDmRouter = config.groupToDm?.enabled && config.assistant && config.project
+    const expectedDmNamespace = config.assistant
+      ? {
+        provider: 'feishu' as const,
+        appId: config.assistant.person.appId,
+        tenantId: config.assistant.person.tenantId,
+      }
+      : undefined
+    const scheduledDomain = config.scheduledDispatches?.enabled && config.assistant && config.project
+      ? await facility.open(scheduledDispatchDomainSpec)
+      : undefined
+    const scheduledFallbackBinding: GroupToDmBindingEntry | undefined = config.assistant
+      ? { person: config.assistant.person, dmChatId: config.assistant.chatId }
+      : undefined
+    let dmBindingAuthority: PrivateDmBindingAuthority | undefined
+    const bothRoutesEnabled = Boolean(
+      config.groupToDm?.enabled && config.scheduledDispatches?.enabled && config.assistant && config.project,
+    )
+    const groupDmRouter = config.groupToDm?.enabled && config.assistant && config.project && expectedDmNamespace
       ? await GroupDmRouter.open(
         await facility.open(groupDmDomainSpec),
         config.groupToDm,
-        {
-          provider: 'feishu',
-          appId: config.assistant.person.appId,
-          tenantId: config.assistant.person.tenantId,
-        },
+        expectedDmNamespace,
+        undefined,
+        { skipBindingReconciliation: bothRoutesEnabled },
       )
       : undefined
+    if (groupDmRouter) {
+      dmBindingAuthority = groupDmRouter.bindingAuthority
+      if (bothRoutesEnabled && scheduledDomain && config.scheduledDispatches && config.groupToDm) {
+        await dmBindingAuthority.importLegacyBindings(scheduledDomain.table('dm_bindings'))
+        const scheduledTargets = [...new Set(config.scheduledDispatches.rules.map(rule => dispatchTargetKey(rule.target)))]
+        const scheduledEntries: GroupToDmBindingEntry[] = [
+          ...config.scheduledDispatches.privateBindings,
+          ...(scheduledFallbackBinding !== undefined
+            && !config.scheduledDispatches.privateBindings.some(entry => encodePrivateDmBindingKey(entry.person)
+              === encodePrivateDmBindingKey(scheduledFallbackBinding.person))
+            && (() => {
+              const groupEntry = config.groupToDm.privateBindings.find(entry => encodePrivateDmBindingKey(entry.person)
+                === encodePrivateDmBindingKey(scheduledFallbackBinding.person))
+              return groupEntry === undefined
+                || (groupEntry.revokedAt === undefined && groupEntry.dmChatId === scheduledFallbackBinding.dmChatId)
+            })()
+            ? [scheduledFallbackBinding]
+            : []),
+        ]
+        await dmBindingAuthority.reconcileBindingSources([
+          {
+            sourceLabel: 'Group-to-DM',
+            entries: config.groupToDm.privateBindings,
+            defaultTargets: [dispatchTargetKey(config.groupToDm.target)],
+          },
+          {
+            sourceLabel: 'Scheduled dispatches',
+            entries: scheduledEntries,
+            defaultTargets: scheduledTargets,
+          },
+        ])
+      }
+    }
     const tasks = config.assistant && config.project
       ? await TaskAuthority.open(
         await facility.open(taskDomainSpec),
@@ -422,8 +477,7 @@ export async function apply(ctx: Context, rawConfig: RuntimePluginRawConfig): Pr
           reconcileConfiguredGrants: Boolean(config.publication),
           ...(groupDmRouter !== undefined || config.scheduledDispatches?.enabled
             ? {
-              resolveDynamicDmChat: person => groupDmRouter?.activeDmChatFor(person)
-                ?? scheduledController?.activeDmChatFor(person),
+              resolveDynamicDmChat: person => dmBindingAuthority?.activeDmChatFor(person),
             }
             : {}),
         },
@@ -722,7 +776,7 @@ export async function apply(ctx: Context, rawConfig: RuntimePluginRawConfig): Pr
       })
       service.attachSelfServicePairing(pairingService)
     }
-    if (config.scheduledDispatches?.enabled && scheduleService && config.assistant && config.project) {
+    if (config.scheduledDispatches?.enabled && scheduleService && scheduledDomain && config.assistant && config.project) {
       const configuredGroupChats = [
         ...(config.team?.groupChatId ? [config.team.groupChatId] : []),
         ...(config.groupToDm?.groupChatId ? [config.groupToDm.groupChatId] : []),
@@ -730,17 +784,17 @@ export async function apply(ctx: Context, rawConfig: RuntimePluginRawConfig): Pr
       const primaryOperatorId = config.operatorIds[0]
       if (primaryOperatorId === undefined) throw new Error('Scheduled dispatches require at least one configured operatorId')
       scheduledController = await ScheduledDispatchController.open({
-        domain: await facility.open(scheduledDispatchDomainSpec),
+        domain: scheduledDomain,
         config: config.scheduledDispatches,
         scheduleService,
         executor: service.createScheduledTargetExecutor(configuredGroupChats),
         defaultOperatorId: primaryOperatorId,
-        groupDm: groupDmRouter,
-        fallbackPrivateBinding: {
-          person: config.assistant.person,
-          dmChatId: config.assistant.chatId,
-        },
+        ...(dmBindingAuthority !== undefined
+          ? { bindingAuthority: dmBindingAuthority, skipBindingReconciliation: bothRoutesEnabled }
+          : { expectedNamespace: expectedDmNamespace }),
+        fallbackPrivateBinding: scheduledFallbackBinding,
       })
+      dmBindingAuthority ??= scheduledController.bindingAuthority
       service.attachScheduledDispatchController(scheduledController)
     }
     let handler: TenantRuntimeIpcHandler = service
