@@ -210,6 +210,7 @@ export class GroupDmRouter {
    * @param config - Validated opt-in group-to-DM policy configuration.
    * @param expectedNamespace - Expected provider/app/tenant namespace.
    * @param now - Optional clock function for deterministic tests.
+   * @param options - Optional shared binding authority and deferred-reconciliation flag.
    * @returns Reconciled router instance.
    */
   static async open(

@@ -4,7 +4,11 @@ import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import AgentRegistry from '@deepseek-ai/dsh-agent'
-import SchedulePlugin, { type ScheduleService } from '@deepseek-ai/dsh-schedule'
+import SchedulePlugin, {
+  ScheduleId,
+  type ScheduleOccurrenceDispatchContext,
+  type ScheduleService,
+} from '@deepseek-ai/dsh-schedule'
 import SessionStore from '@deepseek-ai/dsh-session'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import Storage from '@deepseek-ai/dsh-storage'
@@ -137,6 +141,28 @@ function makeSink(options: {
   return { sink, sends }
 }
 
+function makeOccurrenceContext(
+  controller: ScheduledDispatchController,
+  scheduleId: string,
+  occurrenceAt: string,
+): ScheduleOccurrenceDispatchContext {
+  const id = ScheduleId(scheduleId)
+  return {
+    scheduleId: id,
+    dispatcherId: controller.dispatcherId,
+    record: {
+      id,
+      kind: 'every',
+      title: 'Daily Alice',
+      prompt: 'Check',
+      everySeconds: 3600,
+      scheduledAt: occurrenceAt,
+    },
+    occurrenceAt,
+    manual: false,
+  }
+}
+
 describe('Single authoritative DM binding owner across group-to-DM and scheduled dispatches', () => {
   it('supports schedule-only standalone deployments, preserves durable revocations across restart, one-send, and uncertain hold', async () => {
     const root = await realpath(await mkdtemp(join(tmpdir(), 'dsh-dm-auth-sched-only-')))
@@ -174,21 +200,17 @@ describe('Single authoritative DM binding owner across group-to-DM and scheduled
       controller.attachOutboundSink(sink)
       scheduleId = controller.getBinding('daily-alice')!.scheduleId
 
-      const first = await controller.handleOccurrence({
-        scheduleId: scheduleId as never,
-        occurrenceAt: '2026-11-30T01:00:00.000Z',
-        manual: false,
-      })
+      const first = await controller.handleOccurrence(
+        makeOccurrenceContext(controller, scheduleId, '2026-11-30T01:00:00.000Z'),
+      )
       expect(first).toMatchObject({ outcome: 'delivered' })
       expect(execCount).toBe(1)
       expect(sends).toHaveLength(1)
 
       // Replay of same occurrence is strictly one-send (0 extra execs, 0 extra sends)
-      const replay = await controller.handleOccurrence({
-        scheduleId: scheduleId as never,
-        occurrenceAt: '2026-11-30T01:00:00.000Z',
-        manual: false,
-      })
+      const replay = await controller.handleOccurrence(
+        makeOccurrenceContext(controller, scheduleId, '2026-11-30T01:00:00.000Z'),
+      )
       expect(replay).toMatchObject({ outcome: 'delivered' })
       expect(execCount).toBe(1)
       expect(sends).toHaveLength(1)
@@ -198,11 +220,9 @@ describe('Single authoritative DM binding owner across group-to-DM and scheduled
         onSend: async () => { throw new Error('ECONNRESET ambiguous send') },
       })
       controller.attachOutboundSink(uncertainSink.sink)
-      const held = await controller.handleOccurrence({
-        scheduleId: scheduleId as never,
-        occurrenceAt: '2026-11-30T02:00:00.000Z',
-        manual: false,
-      })
+      const held = await controller.handleOccurrence(
+        makeOccurrenceContext(controller, scheduleId, '2026-11-30T02:00:00.000Z'),
+      )
       expect(held).toMatchObject({ outcome: 'uncertain' })
       expect(execCount).toBe(2)
 
@@ -231,22 +251,18 @@ describe('Single authoritative DM binding owner across group-to-DM and scheduled
       controller.attachOutboundSink(sink)
 
       // Uncertain occurrence still held across restart (0 auto-replay)
-      const stillHeld = await controller.handleOccurrence({
-        scheduleId: scheduleId as never,
-        occurrenceAt: '2026-11-30T02:00:00.000Z',
-        manual: false,
-      })
+      const stillHeld = await controller.handleOccurrence(
+        makeOccurrenceContext(controller, scheduleId, '2026-11-30T02:00:00.000Z'),
+      )
       expect(stillHeld).toMatchObject({ outcome: 'uncertain' })
       expect(execCount).toBe(2)
       expect(sends).toHaveLength(0)
 
       // Durably revoked binding was NOT silently reactivated on boot -> new occurrence suppressed with 0 execs
       expect(controller.activeDmChatFor(ALICE)).toBeUndefined()
-      const suppressed = await controller.handleOccurrence({
-        scheduleId: scheduleId as never,
-        occurrenceAt: '2026-11-30T03:00:00.000Z',
-        manual: false,
-      })
+      const suppressed = await controller.handleOccurrence(
+        makeOccurrenceContext(controller, scheduleId, '2026-11-30T03:00:00.000Z'),
+      )
       expect(suppressed).toMatchObject({ outcome: 'suppressed' })
       expect(execCount).toBe(2)
       expect(sends).toHaveLength(0)
@@ -565,11 +581,9 @@ describe('Single authoritative DM binding owner across group-to-DM and scheduled
       })
       const { sink, sends } = makeSink()
       controller.attachOutboundSink(sink)
-      const result = await controller.handleOccurrence({
-        scheduleId: scheduleId as never,
-        occurrenceAt,
-        manual: false,
-      })
+      const result = await controller.handleOccurrence(
+        makeOccurrenceContext(controller, scheduleId, occurrenceAt),
+      )
       expect(result).toMatchObject({ outcome: 'suppressed' })
       expect(result.outcome === 'suppressed' ? result.reason : '').toMatch(/revision changed/i)
       expect(sends).toHaveLength(0)
@@ -629,11 +643,9 @@ describe('Single authoritative DM binding owner across group-to-DM and scheduled
       })
       const { sink, sends } = makeSink()
       controller.attachOutboundSink(sink)
-      const swapped = await controller.handleOccurrence({
-        scheduleId: scheduleId as never,
-        occurrenceAt: '2026-11-30T06:00:00.000Z',
-        manual: false,
-      })
+      const swapped = await controller.handleOccurrence(
+        makeOccurrenceContext(controller, scheduleId, '2026-11-30T06:00:00.000Z'),
+      )
       expect(swapped).toMatchObject({ outcome: 'suppressed' })
       expect(sends).toHaveLength(0)
     } finally {
