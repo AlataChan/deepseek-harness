@@ -6,7 +6,7 @@
  * via `renderSlot(..., { only: id })`.
  */
 
-import { useEffect, useState, useSyncExternalStore } from 'react'
+import { useEffect, useRef, useState, useSyncExternalStore } from 'react'
 import {
   IconChevronDownOutlineRegular,
   IconDeliverDocRegular,
@@ -112,14 +112,7 @@ export function readCapabilityPins(storage?: CapabilityPinStorage): readonly str
   return valid
 }
 
-/**
- * Persist validated capability pin IDs to browser storage.
- * @param ids - ordered pin IDs to normalize and save.
- * @param storage - optional `Storage` handle.
- */
-export function writeCapabilityPins(ids: readonly string[], storage?: CapabilityPinStorage): void {
-  const target = storage ?? defaultStorage()
-  if (target === undefined) return
+function normalizeCapabilityPins(ids: readonly string[]): readonly string[] {
   const seen = new Set<string>()
   const normalized: string[] = []
   for (const id of ids) {
@@ -129,6 +122,18 @@ export function writeCapabilityPins(ids: readonly string[], storage?: Capability
     normalized.push(trimmed)
     if (normalized.length >= MAX_PINNED_CAPABILITIES) break
   }
+  return normalized
+}
+
+/**
+ * Persist validated capability pin IDs to browser storage.
+ * @param ids - ordered pin IDs to normalize and save.
+ * @param storage - optional `Storage` handle.
+ */
+export function writeCapabilityPins(ids: readonly string[], storage?: CapabilityPinStorage): void {
+  const target = storage ?? defaultStorage()
+  if (target === undefined) return
+  const normalized = normalizeCapabilityPins(ids)
   try {
     target.setItem(CAPABILITY_PINS_KEY, JSON.stringify(normalized))
   } catch (error: unknown) {
@@ -158,6 +163,44 @@ export function resolvePinnedCapabilities(
     if (out.length >= MAX_PINNED_CAPABILITIES) break
   }
   return out
+}
+
+/**
+ * Compute the next stored capability pin list after toggling one live entry.
+ * Unpinning removes only `id`, keeping temporarily absent or unknown IDs intact.
+ * Pinning appends `id` when fewer than {@link MAX_PINNED_CAPABILITIES} IDs are stored;
+ * if all four stored positions are already claimed while a visible slot is free, it
+ * explicitly evicts the oldest unavailable ID so disabled or unknown entries never
+ * deadlock pinning live capabilities.
+ * @param current - stored user pin IDs in priority order.
+ * @param id - live capability entry ID being toggled.
+ * @param entries - currently registered capability items.
+ * @returns deduplicated stored pin IDs capped at {@link MAX_PINNED_CAPABILITIES}.
+ */
+export function toggleCapabilityPin(
+  current: readonly string[],
+  id: string,
+  entries: readonly CapabilityEntryMeta[],
+): readonly string[] {
+  const known = new Set(entries.map(entry => entry.id))
+  const normalized = normalizeCapabilityPins(current)
+  if (normalized.includes(id)) {
+    return normalized.filter(item => item !== id)
+  }
+  if (!known.has(id)) return normalized
+  if (resolvePinnedCapabilities(normalized, entries).length >= MAX_PINNED_CAPABILITIES) {
+    return normalized
+  }
+  if (normalized.length < MAX_PINNED_CAPABILITIES) {
+    return [...normalized, id]
+  }
+  const dropIndex = normalized.findIndex(item => !known.has(item))
+  if (dropIndex < 0) return normalized
+  return [
+    ...normalized.slice(0, dropIndex),
+    ...normalized.slice(dropIndex + 1),
+    id,
+  ]
 }
 
 function defaultStorage(): CapabilityPinStorage | undefined {
@@ -200,16 +243,22 @@ export function CapabilityStrip({
   const entries = useSyncExternalStore(entriesSource.subscribe, entriesSource.getSnapshot)
   const [moreOpen, setMoreOpen] = useState(false)
   const [pinnedIds, setPinnedIds] = useState<readonly string[]>(() => readCapabilityPins(storage))
+  const pinnedRef = useRef<readonly string[]>(pinnedIds)
+  pinnedRef.current = pinnedIds
 
   useEffect(() => {
-    setPinnedIds(readCapabilityPins(storage))
+    const loaded = readCapabilityPins(storage)
+    pinnedRef.current = loaded
+    setPinnedIds(loaded)
   }, [storage])
 
   useEffect(() => {
     if (typeof window === 'undefined') return
     const sync = (event: StorageEvent): void => {
       if (event.key === CAPABILITY_PINS_KEY || event.key === null) {
-        setPinnedIds(readCapabilityPins(storage))
+        const loaded = readCapabilityPins(storage)
+        pinnedRef.current = loaded
+        setPinnedIds(loaded)
       }
     }
     window.addEventListener('storage', sync)
@@ -224,19 +273,14 @@ export function CapabilityStrip({
   const closeMore = (): void => { setMoreOpen(false) }
 
   const togglePin = (id: string): void => {
-    setPinnedIds((current) => {
-      const liveCurrent = resolvePinnedCapabilities(current, entries)
-      const isPinned = liveCurrent.includes(id)
-      if (isPinned) {
-        const next = liveCurrent.filter(item => item !== id)
-        writeCapabilityPins(next, storage)
-        return next
-      }
-      if (liveCurrent.length >= MAX_PINNED_CAPABILITIES) return liveCurrent
-      const next = [...liveCurrent, id]
-      writeCapabilityPins(next, storage)
-      return next
-    })
+    const current = pinnedRef.current
+    const next = toggleCapabilityPin(current, id, entries)
+    if (next.length === current.length && next.every((item, index) => item === current[index])) {
+      return
+    }
+    pinnedRef.current = next
+    setPinnedIds(next)
+    writeCapabilityPins(next, storage)
   }
 
   return (

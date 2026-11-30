@@ -286,6 +286,20 @@ export interface InstitutionSeatView {
   readonly catalogRoute?: TeamRouteInfo
 }
 
+/** One authoritative workspace-scoped member shown on an established standing squad card. */
+export interface InstitutionSquadRosterMember {
+  /** Stable room seat identity (runtime SessionId when provisioned, or active seat identity). */
+  readonly id: string
+  /** Durable teammate name or `'lead'` for the squad coordinator. */
+  readonly name: string
+  /** Role matching Team Room seat assignment (`lead` occupies slot 0). */
+  readonly role: 'lead' | 'teammate'
+  /** Built-in institution seat key for localized display when applicable. */
+  readonly institutionSeat?: string
+  /** Profile appearance resolved by governance/registry so Home matches Team Room. */
+  readonly appearance?: TeamProfileAppearance
+}
+
 /** One institution squad on the Host catalog. */
 export interface InstitutionSquadView {
   readonly id: InstitutionSquadId
@@ -309,6 +323,8 @@ export interface InstitutionSquadView {
   readonly workspaceAllowed?: boolean
   /** Repair reasons when adoption or binding requires repair. */
   readonly repairReasons?: readonly string[]
+  /** Authoritative workspace-scoped active roster in live/adopted order when established and authorized. */
+  readonly activeRoster?: readonly InstitutionSquadRosterMember[]
   readonly seats: readonly InstitutionSeatView[]
 }
 

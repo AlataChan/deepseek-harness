@@ -56,6 +56,7 @@ export {
   MAX_PINNED_CAPABILITIES,
   readCapabilityPins,
   resolvePinnedCapabilities,
+  toggleCapabilityPin,
   writeCapabilityPins,
 } from './CapabilitiesMenu.tsx'
 export type { DataSourcePageProps, ListedPreview, ListedSource } from './DataSourcePage.tsx'

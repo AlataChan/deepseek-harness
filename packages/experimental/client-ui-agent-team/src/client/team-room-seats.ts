@@ -39,6 +39,17 @@ function assignSeats(members: RoomRoster['members'], previous: readonly string[]
   return ids
 }
 
+/**
+ * Compute stable Team Room seat IDs from the current roster and any previously
+ * persisted browser-session seat assignment without mutating storage.
+ * @param roster - team identity and active roster.
+ * @returns member IDs by seat index, with empty strings for vacancies.
+ */
+export function resolveTeamRoomSeats(roster: RoomRoster): readonly string[] {
+  const teamKey = roster.key ?? roster.members.find(member => member.role === 'lead')?.id ?? roster.members[0]?.id ?? ''
+  return assignSeats(roster.members, teamKey === '' ? [] : readSeatIds(teamKey))
+}
+
 /** Keep surviving members at their existing seats and reuse vacancies for new members.
  * @param roster - team identity and roster, or null while the room is closed.
  * @returns member IDs by seat index, with empty strings for vacancies.

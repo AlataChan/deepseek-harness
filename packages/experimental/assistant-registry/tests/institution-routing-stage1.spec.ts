@@ -1367,4 +1367,85 @@ describe('Octopus Institution Standing Team Routing (Stage 0 & Stage 1)', { time
       await h2.dispose()
     }
   })
+
+  it('scopes institution squad activeRoster to the authorized workspace, preserves live order and custom appearance, and excludes retired seats', async () => {
+    const storageRoot = mkdtempSync(join(tmpdir(), 'dsh-squad-roster-'))
+    const wsOwner = mkdtempSync(join(tmpdir(), 'dsh-ws-owner-'))
+    const wsOther = mkdtempSync(join(tmpdir(), 'dsh-ws-other-'))
+    dirs.push(storageRoot, wsOwner, wsOther)
+
+    const h = await setupAssistantHarness([], {}, { storageRoot, withCatalog: true, withAgentTeams: true, leadSessionId: SessionId('roster-scratch') })
+    try {
+      const registry = h.ctx.get('workspaceRegistry')
+      if (registry === undefined) throw new Error('Missing workspace registry fixture')
+      const workspaces = [
+        { id: 'ws-owner', path: wsOwner, title: 'Owner WS' },
+        { id: 'ws-other', path: wsOther, title: 'Other WS' },
+      ]
+      Object.assign(registry, {
+        list: () => workspaces,
+        get: (id: string) => workspaces.find(ws => ws.id === id),
+      })
+
+      // Seed live teammates in non-catalog order: reviewer -> drafter -> archivist -> metric-checker.
+      const lead = await h.ctx.agentLoop.create(SessionId('roster-doc-lead'), { provider: 'mock', model: 'mock' }, { cwd: wsOwner })
+      const seededIds: Record<string, SessionId> = {}
+      for (const name of ['reviewer', 'drafter', 'archivist', 'metric-checker'] as const) {
+        seededIds[name] = await seedLegacySeat(h, lead, {
+          seatName: name,
+          cwd: wsOwner,
+          phase: 'active',
+          agentRoute: { provider: 'mock', model: 'mock' },
+        })
+      }
+      await h.ctx.agentTeams.transactInstitutionCatalog(file => ({
+        next: { ...file, leads: { ...file.leads, document: lead.id } },
+        result: true,
+      }))
+      await h.ctx.sessions.flush(lead.session)
+
+      // Adopt the squad, customize reviewer's avatar to a non-default character, and retire metric-checker.
+      const adopted = await h.assistants.remoteAdoptInstitutionSquad({
+        squadId: 'document',
+        expectedWorkspaceId: 'ws-owner',
+      })
+      const adoptedSeats = await h.assistants.listSeats(adopted.team.id)
+      const reviewerSeat = adoptedSeats.find(seat => seat.name === 'reviewer')!
+      const reviewerProfile = await h.assistants.getProfile(reviewerSeat.profileId)
+      expect(reviewerProfile).toBeDefined()
+      await h.assistants.updateProfile(reviewerProfile!.id, { avatar: 'character:hat' }, reviewerProfile!.revision)
+
+      const metricSeat = adoptedSeats.find(seat => seat.name === 'metric-checker')!
+      await h.assistants.retireSeat(metricSeat.id)
+
+      // 1. Authorized workspace receives live order, real SessionIds, customized appearance, and excludes retired metric-checker.
+      const ownerRows = await h.ctx.agentTeams.listInstitutionSquads('ws-owner')
+      const ownerDoc = ownerRows.find(row => row.id === 'document')!
+      expect(ownerDoc.workspaceAllowed).toBe(true)
+      const activeTeammates = (ownerDoc.activeRoster ?? []).filter(member => member.role === 'teammate')
+      expect(activeTeammates.map(member => ({
+        id: member.id,
+        name: member.name,
+        avatar: member.appearance?.avatar,
+      }))).toEqual([
+        { id: seededIds['reviewer'], name: 'reviewer', avatar: 'character:hat' },
+        { id: seededIds['drafter'], name: 'drafter', avatar: undefined },
+        { id: seededIds['archivist'], name: 'archivist', avatar: undefined },
+      ])
+      expect(activeTeammates.some(member => member.name === 'metric-checker')).toBe(false)
+
+      // 2. Unstarted squads omit activeRoster so Home keeps configured previews.
+      expect(ownerRows.find(row => row.id === 'case')?.activeRoster).toBeUndefined()
+
+      // 3. Unauthorized workspace and unbound calls must NOT leak activeRoster.
+      const otherDoc = (await h.ctx.agentTeams.listInstitutionSquads('ws-other')).find(row => row.id === 'document')!
+      expect(otherDoc.workspaceAllowed).toBe(false)
+      expect(otherDoc.activeRoster).toBeUndefined()
+
+      const unboundDoc = (await h.ctx.agentTeams.listInstitutionSquads()).find(row => row.id === 'document')!
+      expect(unboundDoc.activeRoster).toBeUndefined()
+    } finally {
+      await h.dispose()
+    }
+  })
 })

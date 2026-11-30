@@ -345,4 +345,91 @@ describe('InstitutionSquads', () => {
     expect(store.get('dsh.agent-team.squads-folded.v1')).toBe('0')
     expect(screen.getByText('文书组')).toBeTruthy()
   })
+
+  it('uses authoritative activeRoster order, appearance, and Team Room seats while keeping configured previews for unstarted squads', async () => {
+    const revId = 'session-rev' as SessionId
+    const draftId = 'session-draft' as SessionId
+    const archId = 'session-arch' as SessionId
+    const leadId = 'session-doc-lead' as SessionId
+    sessionStorage.setItem(
+      `dsh.client.agent-team.seats:${leadId}`,
+      JSON.stringify([leadId, revId, draftId, archId]),
+    )
+    const rows: InstitutionSquadView[] = [
+      {
+        id: 'document',
+        displayName: '文书组',
+        displayNameEn: 'Document squad',
+        established: true,
+        leadSessionId: leadId,
+        workspaceAllowed: true,
+        // Live order differs from static catalog order (reviewer -> drafter -> archivist),
+        // reviewer/archivist carry non-default customized avatars, and only 3 seats are active.
+        activeRoster: [
+          { id: leadId, name: 'lead', role: 'lead', institutionSeat: 'lead' },
+          {
+            id: revId,
+            name: 'reviewer',
+            role: 'teammate',
+            institutionSeat: 'reviewer',
+            appearance: { id: 'profile-rev' as never, avatar: 'character:hat' },
+          },
+          {
+            id: draftId,
+            name: 'drafter',
+            role: 'teammate',
+            institutionSeat: 'drafter',
+          },
+          {
+            id: archId,
+            name: 'archivist',
+            role: 'teammate',
+            institutionSeat: 'archivist',
+            appearance: { id: 'profile-arch' as never, avatar: 'character:host' },
+          },
+        ],
+        seats: [
+          { name: 'archivist', title: '资料员', titleEn: 'Archivist', duty: 'duty' },
+          { name: 'drafter', title: '文书员', titleEn: 'Drafter', duty: 'duty' },
+          { name: 'metric-checker', title: '指标核对员', titleEn: 'Metric checker', duty: 'duty' },
+          { name: 'reviewer', title: '审核员', titleEn: 'Reviewer', duty: 'duty' },
+        ],
+      },
+      {
+        id: 'case',
+        displayName: '案例组',
+        displayNameEn: 'Case squad',
+        established: false,
+        seats: [
+          { name: 'notetaker', title: '记录整理员', titleEn: 'Notetaker', duty: 'duty' },
+          { name: 'redactor', title: '脱敏员', titleEn: 'Redactor', duty: 'duty' },
+        ],
+      },
+    ]
+
+    const view = render(<InstitutionSquads {...props({ rows })} />)
+    await waitFor(() => { expect(screen.getByText('文书组')).toBeTruthy() })
+
+    // Established squad derives active count (3, not 4) and renders live order, real IDs, and custom avatars.
+    const docCard = view.container.querySelector('[data-squad-card="document"]')!
+    expect(docCard.textContent).toContain('3 个座位')
+    const docSeats = Array.from(docCard.querySelectorAll('[data-squad-seat]')).map(node => ({
+      seat: node.getAttribute('data-squad-seat'),
+      memberId: node.querySelector('img')?.getAttribute('data-portrait-member-id'),
+      character: node.querySelector('img')?.getAttribute('data-room-character'),
+    }))
+    expect(docSeats).toEqual([
+      { seat: 'reviewer', memberId: revId, character: 'hat' },
+      { seat: 'drafter', memberId: draftId, character: 'bob' },
+      { seat: 'archivist', memberId: archId, character: 'host' },
+    ])
+
+    // Unstarted squad without activeRoster keeps configured preview.
+    const caseCard = view.container.querySelector('[data-squad-card="case"]')!
+    expect(caseCard.textContent).toContain('2 个座位')
+    const caseCharacters = Array.from(caseCard.querySelectorAll('img[data-room-character]'))
+      .map(img => img.getAttribute('data-room-character'))
+    expect(caseCharacters).toEqual(['curl', 'bob'])
+    sessionStorage.clear()
+  })
 })

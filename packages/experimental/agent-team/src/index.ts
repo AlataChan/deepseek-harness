@@ -37,6 +37,7 @@ import type {
   EnsureInstitutionSquadRequest,
   EnsureInstitutionSquadResult,
   InstitutionSquadId,
+  InstitutionSquadRosterMember,
   InstitutionSquadView,
   OpenInstitutionSquadRequest,
   OpenInstitutionSquadResult,
@@ -633,6 +634,7 @@ export class TeamService extends TypertRemoteService {
       const leadId = file.leads[squad.id]
       const nextRoutes: Record<string, TeamRouteInfo | undefined> = {}
       const actualRoutes: Record<string, TeamRouteInfo | undefined> = {}
+      const runtimeRoster: InstitutionSquadRosterMember[] = []
       let boundWorkspacePath: string | undefined
       if (leadId !== undefined) {
         const live = this.ctx.agents.get(SessionId(leadId))
@@ -640,9 +642,27 @@ export class TeamService extends TypertRemoteService {
           await this.roster.warmColdProjections(live)
           boundWorkspacePath = live.session.header.cwd
           for (const member of this.listMembers(live)) {
-            if (member.role !== 'teammate') continue
+            if (member.role === 'lead') {
+              runtimeRoster.push({
+                id: member.id,
+                name: member.name,
+                role: 'lead',
+                institutionSeat: 'lead',
+                ...(member.appearance === undefined ? {} : { appearance: member.appearance }),
+              })
+              continue
+            }
             if (member.nextRoute !== undefined) nextRoutes[member.name] = member.nextRoute
             if (member.lastActualRoute !== undefined) actualRoutes[member.name] = member.lastActualRoute
+            if (member.status === 'failed' || member.status === 'provisioning') continue
+            const seat = squad.seats.find(candidate => candidate.name === member.name)?.name
+            runtimeRoster.push({
+              id: member.id,
+              name: member.name,
+              role: 'teammate',
+              ...(seat === undefined ? {} : { institutionSeat: seat }),
+              ...(member.appearance === undefined ? {} : { appearance: member.appearance }),
+            })
           }
         } else {
           const persistedLead = await this.ctx.sessionPersistence.stat(SessionId(leadId)) !== undefined
@@ -650,6 +670,12 @@ export class TeamService extends TypertRemoteService {
             : undefined
           if (persistedLead !== undefined) {
             boundWorkspacePath = persistedLead.header.cwd
+            runtimeRoster.push({
+              id: leadId,
+              name: 'lead',
+              role: 'lead',
+              institutionSeat: 'lead',
+            })
             let teamState = teamProjectionDefinition.init(persistedLead.header)
             for (const event of persistedLead.events) {
               teamState = teamProjectionDefinition.apply(teamState, event)
@@ -658,11 +684,53 @@ export class TeamService extends TypertRemoteService {
               const coldRoutes = await this.roster.readColdRouteSnapshot(member.id)
               if (coldRoutes.nextRoute !== undefined) nextRoutes[member.name] = coldRoutes.nextRoute
               if (coldRoutes.lastActualRoute !== undefined) actualRoutes[member.name] = coldRoutes.lastActualRoute
+              if (member.phase !== 'active') continue
+              const seat = squad.seats.find(candidate => candidate.name === member.name)?.name
+              runtimeRoster.push({
+                id: member.id,
+                name: member.name,
+                role: 'teammate',
+                ...(seat === undefined ? {} : { institutionSeat: seat }),
+              })
             }
           }
         }
       }
       const gov = await this.governanceProvider?.projectSquad?.(squad.id, workspaceId)
+      let activeRoster: InstitutionSquadRosterMember[] | undefined
+      if (workspaceId !== undefined && gov?.workspaceAllowed === true) {
+        const inactive = new Set(gov.inactiveMemberIds ?? [])
+        const resolved: InstitutionSquadRosterMember[] = []
+        const seenIds = new Set<string>()
+        const seenNames = new Set<string>()
+        for (const member of runtimeRoster) {
+          if (member.role === 'teammate' && inactive.has(member.id)) continue
+          const appearance = this.ctx.bail('agent-teams/profile-appearance', SessionId(member.id))
+            ?? member.appearance
+            ?? (member.role === 'lead' ? gov.leadAppearance : gov.seatAppearances?.[member.name])
+          seenIds.add(member.id)
+          if (member.role === 'teammate') seenNames.add(member.name)
+          resolved.push({
+            ...member,
+            ...(appearance === undefined ? {} : { appearance }),
+          })
+        }
+        for (const adopted of gov.activeRoster ?? []) {
+          if (adopted.role === 'lead') {
+            if (resolved.some(member => member.role === 'lead')) continue
+            resolved.unshift(adopted)
+            seenIds.add(adopted.id)
+            continue
+          }
+          if (inactive.has(adopted.id) || seenIds.has(adopted.id) || seenNames.has(adopted.name)) continue
+          seenIds.add(adopted.id)
+          seenNames.add(adopted.name)
+          resolved.push(adopted)
+        }
+        if (resolved.some(member => member.role === 'teammate')) {
+          activeRoster = resolved
+        }
+      }
       const mergedContext: ProjectInstitutionSquadContext = {
         nextRoutes: { ...nextRoutes, ...gov?.nextRoutes },
         actualRoutes: { ...actualRoutes, ...gov?.actualRoutes },
@@ -678,6 +746,7 @@ export class TeamService extends TypertRemoteService {
         ...(gov?.boundWorkspaceTitle === undefined ? {} : { boundWorkspaceTitle: gov.boundWorkspaceTitle }),
         ...(gov?.workspaceAllowed === undefined ? {} : { workspaceAllowed: gov.workspaceAllowed }),
         ...(gov?.repairReasons === undefined ? {} : { repairReasons: gov.repairReasons }),
+        ...(activeRoster === undefined ? {} : { activeRoster }),
       }
       return projectInstitutionSquad(squad, file, mergedContext)
     }))

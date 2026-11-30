@@ -51,6 +51,8 @@ interface InstitutionSquadView {
   readonly workspaceAllowed?: boolean
   /** Repair reasons when adoption or binding requires repair. */
   readonly repairReasons?: readonly string[]
+  /** Authoritative workspace-scoped active roster in live/adopted order when established and authorized. */
+  readonly activeRoster?: readonly InstitutionSquadRosterMember[]
   readonly seats: readonly InstitutionSeatView[]
 }
 ```

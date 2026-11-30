@@ -9,6 +9,7 @@ import type {
   EnsureInstitutionSquadResult,
   InstitutionSeatView,
   InstitutionSquadId,
+  InstitutionSquadRosterMember,
   InstitutionSquadView,
   OpenInstitutionSquadRequest,
   OpenInstitutionSquadResult,
@@ -21,7 +22,8 @@ import type { RemoteResult } from '@deepseek-ai/dsh-api-remotes/client'
 import type { PropsLocale, PropsRenderSlots, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
 import type {} from '@deepseek-ai/dsh-client-ui-conversation/client'
 import { TeamAvatar } from './TeamAvatar.tsx'
-import { NS, type TeamKey } from './locales.ts'
+import { resolveTeamRoomSeats } from './team-room-seats.ts'
+import { NS, teamMemberLabel, type TeamKey } from './locales.ts'
 import css from './InstitutionSquads.module.css'
 
 /** Versioned `localStorage` key storing whether the standing-squads row is collapsed. */
@@ -166,6 +168,49 @@ function failureText(error: { readonly message: string; readonly code: string })
   return `${error.message} (${error.code})`
 }
 
+interface SquadPortraitEntry {
+  readonly key: string
+  readonly seatName: string
+  readonly title: string
+  readonly slot: number
+  readonly member: Pick<InstitutionSquadRosterMember, 'id' | 'role' | 'appearance'>
+}
+
+function resolveSquadPortraits(
+  row: InstitutionSquadView,
+  t: InstitutionSquadsProps['t'],
+): readonly SquadPortraitEntry[] {
+  const active = row.activeRoster
+  const activeTeammates = active?.filter(member => member.role === 'teammate') ?? []
+  if (active !== undefined && activeTeammates.length > 0) {
+    const hasLead = active.some(member => member.role === 'lead')
+    const roomMembers: readonly { readonly id: string; readonly role: 'lead' | 'teammate' }[] = hasLead
+      ? active
+      : [{ id: row.leadSessionId ?? `${row.id}:lead`, role: 'lead' }, ...active]
+    const teamKey = row.leadSessionId ?? row.adoptedTeamId ?? row.id
+    const seatIds = resolveTeamRoomSeats({ key: teamKey, members: roomMembers })
+    const byId = new Map(activeTeammates.map(member => [member.id, member]))
+    return seatIds.flatMap((id, slot) => {
+      const member = byId.get(id)
+      if (member === undefined) return []
+      return [{
+        key: member.id,
+        seatName: member.name,
+        title: teamMemberLabel(member, t),
+        slot,
+        member,
+      }]
+    })
+  }
+  return row.seats.map((seat, seatIndex) => ({
+    key: seat.name,
+    seatName: seat.name,
+    title: t(seatTitleKey(seat.name)),
+    slot: seatIndex + 1,
+    member: { id: `${row.id}:${seat.name}`, role: 'teammate' as const },
+  }))
+}
+
 /**
  * Render the institution standing squads below the Hero capability strip with
  * persisted fold state, seat-ordered character portraits, and live room entry.
@@ -182,17 +227,23 @@ export function InstitutionSquads({
   const [busy, setBusy] = useState<{ squadId: InstitutionSquadId; action: 'dispatch' | 'enter' } | null>(null)
   const [openSeats, setOpenSeats] = useState<InstitutionSquadId | null>(null)
   const [folded, setFolded] = useState<boolean>(() => readSquadsFolded(storage))
+  const foldedRef = useRef<boolean>(folded)
+  foldedRef.current = folded
   const busyRef = useRef(false)
 
   useEffect(() => {
-    setFolded(readSquadsFolded(storage))
+    const next = readSquadsFolded(storage)
+    foldedRef.current = next
+    setFolded(next)
   }, [storage])
 
   useEffect(() => {
     if (typeof window === 'undefined') return
     const sync = (event: StorageEvent): void => {
       if (event.key === SQUADS_FOLDED_KEY || event.key === null) {
-        setFolded(readSquadsFolded(storage))
+        const next = readSquadsFolded(storage)
+        foldedRef.current = next
+        setFolded(next)
       }
     }
     window.addEventListener('storage', sync)
@@ -215,11 +266,10 @@ export function InstitutionSquads({
   }, [reload])
 
   const toggleFolded = (): void => {
-    setFolded((current) => {
-      const next = !current
-      writeSquadsFolded(next, storage)
-      return next
-    })
+    const next = !foldedRef.current
+    foldedRef.current = next
+    setFolded(next)
+    writeSquadsFolded(next, storage)
   }
 
   const dispatch = async (row: InstitutionSquadView): Promise<void> => {
@@ -328,6 +378,7 @@ export function InstitutionSquads({
             const catalogOptionKeys = new Set(
               (catalog?.groups ?? []).flatMap(group => group.models.map(model => `${group.id}:${model.id}`)),
             )
+            const portraits = resolveSquadPortraits(row, t)
             return (
               <article key={row.id} className={css.card} data-squad-card={row.id}>
                 <button
@@ -340,22 +391,22 @@ export function InstitutionSquads({
                   <span className={css.identityText}>
                     <span className={css.name}>{title}</span>
                     <span className={css.meta}>
-                      <span>{t('squadSeatCount').replace('{count}', String(row.seats.length))}</span>
+                      <span>{t('squadSeatCount').replace('{count}', String(portraits.length))}</span>
                     </span>
                   </span>
                 </button>
-                {row.seats.length > 0 && (
+                {portraits.length > 0 && (
                   <div className={css.seatAvatars} data-squad-roster={row.id}>
-                    {row.seats.map((seat, seatIndex) => (
+                    {portraits.map(entry => (
                       <span
-                        key={seat.name}
+                        key={entry.key}
                         className={css.seatAvatarWrap}
-                        title={t(seatTitleKey(seat.name))}
-                        data-squad-seat={seat.name}
+                        title={entry.title}
+                        data-squad-seat={entry.seatName}
                       >
                         <TeamAvatar
-                          member={{ id: `${row.id}:${seat.name}`, role: 'teammate' }}
-                          slot={seatIndex + 1}
+                          member={entry.member}
+                          slot={entry.slot}
                           className={css.seatAvatar}
                         />
                       </span>

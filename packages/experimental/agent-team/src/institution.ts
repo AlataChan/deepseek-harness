@@ -13,6 +13,7 @@ import type {
   InstitutionSeatRouteMode,
   InstitutionSeatView,
   InstitutionSquadId,
+  InstitutionSquadRosterMember,
   InstitutionSquadView,
   OpenInstitutionSquadResult,
   TeamProfileAppearance,
@@ -274,6 +275,14 @@ export interface ProjectInstitutionSquadContext {
   readonly boundWorkspaceTitle?: string
   readonly workspaceAllowed?: boolean
   readonly repairReasons?: readonly string[]
+  /** Authoritative workspace-scoped active roster in live/adopted order. */
+  readonly activeRoster?: readonly InstitutionSquadRosterMember[]
+  /** Retired or historical session IDs excluded from active roster derivation. */
+  readonly inactiveMemberIds?: readonly string[]
+  /** Coordinator profile appearance resolved by governance when authorized. */
+  readonly leadAppearance?: TeamProfileAppearance
+  /** Active seat profile appearances by seat name resolved by governance when authorized. */
+  readonly seatAppearances?: Readonly<Record<string, TeamProfileAppearance | undefined>>
 }
 
 /** Governance delegate registered by assistant-registry when mounted alongside agent-team. */
@@ -373,6 +382,7 @@ export function projectInstitutionSquad(
     ...(context.boundWorkspaceTitle === undefined ? {} : { boundWorkspaceTitle: context.boundWorkspaceTitle }),
     ...(context.workspaceAllowed === undefined ? {} : { workspaceAllowed: context.workspaceAllowed }),
     ...(context.repairReasons === undefined ? {} : { repairReasons: context.repairReasons }),
+    ...(context.activeRoster === undefined ? {} : { activeRoster: context.activeRoster }),
     seats,
   }
 }

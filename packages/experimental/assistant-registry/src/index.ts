@@ -20,7 +20,15 @@ import type { SessionPersistence } from '@deepseek-ai/dsh-session-persistence'
 import type { AgentRegistry } from '@deepseek-ai/dsh-agent'
 import type { LlmRuntime } from '@deepseek-ai/dsh-llm'
 import type { SessionController } from '@deepseek-ai/dsh-api-session-controller'
-import type { TeamService, TeamView as AgentTeamView, TeamRouteInfo, InstitutionSeatRouteMode, ProjectInstitutionSquadContext } from '@deepseek-ai/dsh-experimental-agent-team'
+import type {
+  TeamService,
+  TeamView as AgentTeamView,
+  TeamProfileAppearance,
+  TeamRouteInfo,
+  InstitutionSeatRouteMode,
+  InstitutionSquadRosterMember,
+  ProjectInstitutionSquadContext,
+} from '@deepseek-ai/dsh-experimental-agent-team'
 import {
   canonicalWorkspacePath,
   memberExecutionProjectionDefinition,
@@ -4577,6 +4585,53 @@ export class AssistantService extends TypertRemoteService {
       ? 'repair_needed'
       : adoption?.status
 
+    let leadAppearance: TeamProfileAppearance | undefined
+    const seatAppearances: Record<string, TeamProfileAppearance | undefined> = {}
+    const inactiveMemberIds = new Set<string>()
+    const activeRoster: InstitutionSquadRosterMember[] = []
+    if (workspaceAllowed === true && team !== undefined) {
+      const toAppearance = (profile: AssistantProfile | undefined): TeamProfileAppearance | undefined =>
+        profile === undefined
+          ? undefined
+          : { id: profile.id, ...(profile.avatar === undefined ? {} : { avatar: profile.avatar }) }
+
+      const coordinator = this.getProfileSync(team.coordinatorProfileId)
+      leadAppearance = toAppearance(coordinator)
+      if (leadId !== undefined) {
+        activeRoster.push({
+          id: String(leadId),
+          name: 'lead',
+          role: 'lead',
+          institutionSeat: 'lead',
+          ...(leadAppearance === undefined ? {} : { appearance: leadAppearance }),
+        })
+      }
+
+      for (const seat of this.listSeatsSync(team.id)) {
+        if (seat.retiredAt !== undefined) {
+          if (seat.activeInstanceId !== undefined) inactiveMemberIds.add(String(seat.activeInstanceId))
+          for (const instanceId of seat.runtimeInstances) inactiveMemberIds.add(String(instanceId))
+          continue
+        }
+        for (const instanceId of seat.runtimeInstances) {
+          if (instanceId !== seat.activeInstanceId) inactiveMemberIds.add(String(instanceId))
+        }
+        if (seat.role !== 'teammate') continue
+        const profile = this.getProfileSync(seat.profileId)
+          ?? (seat.activeInstanceId !== undefined ? this.getBoundProfileSync(seat.activeInstanceId) : undefined)
+        const appearance = toAppearance(profile)
+        if (appearance !== undefined) seatAppearances[seat.name] = appearance
+        const institutionSeat = squadDef.seats.find(candidate => candidate.name === seat.name)?.name
+        activeRoster.push({
+          id: String(seat.activeInstanceId ?? seat.id),
+          name: seat.name,
+          role: 'teammate',
+          ...(institutionSeat === undefined ? {} : { institutionSeat }),
+          ...(appearance === undefined ? {} : { appearance }),
+        })
+      }
+    }
+
     return {
       ...(team !== undefined ? { adoptedTeamId: String(team.id) } : {}),
       ...(effectiveStatus !== undefined ? { adoptionStatus: effectiveStatus } : {}),
@@ -4586,6 +4641,10 @@ export class AssistantService extends TypertRemoteService {
       ...(boundWorkspaceTitle !== undefined ? { boundWorkspaceTitle } : {}),
       ...(workspaceAllowed !== undefined ? { workspaceAllowed } : {}),
       ...(repairReasons.length > 0 ? { repairReasons } : {}),
+      ...(leadAppearance !== undefined ? { leadAppearance } : {}),
+      ...(Object.keys(seatAppearances).length > 0 ? { seatAppearances } : {}),
+      ...(inactiveMemberIds.size > 0 ? { inactiveMemberIds: [...inactiveMemberIds] } : {}),
+      ...(activeRoster.some(member => member.role === 'teammate') ? { activeRoster } : {}),
     }
   }
 

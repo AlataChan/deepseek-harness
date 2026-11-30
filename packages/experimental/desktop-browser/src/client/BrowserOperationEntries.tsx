@@ -16,7 +16,12 @@ import css from './BrowserOperationEntries.module.css'
 /** Injected controller shared by both entry buttons. */
 export interface BrowserEntryInjected {
   readonly source: BrowserSource
-  readonly bindInputActions: (actions: InputActions | undefined) => void
+  /**
+   * Register one mounted entry's composer `InputActions` handle and return a
+   * release disposer so unmounting a temporary entry (such as the overflow menu
+   * row) never clears another still-mounted owner.
+   */
+  readonly bindInputActions: (actions: InputActions | undefined) => (() => void) | void
   readonly isActiveBrowserPreset: () => boolean
 }
 
@@ -41,8 +46,8 @@ export function BrowserCapabilitiesRow({
   close, presentation = 'row', source, inputActions, bindInputActions, t,
 }: BrowserCapabilitiesRowProps) {
   useEffect(() => {
-    bindInputActions(inputActions)
-    return () => { bindInputActions(undefined) }
+    const release = bindInputActions(inputActions)
+    return () => { release?.() }
   }, [bindInputActions, inputActions])
 
   const act = (): void => {
@@ -93,8 +98,8 @@ export function BrowserComposerButton({
   const status = useBrowserSource(source, snap => snap.status)
 
   useEffect(() => {
-    bindInputActions(inputActions)
-    return () => { bindInputActions(undefined) }
+    const release = bindInputActions(inputActions)
+    return () => { release?.() }
   }, [bindInputActions, inputActions])
 
   const active = isActiveBrowserPreset()

@@ -6,8 +6,9 @@
  * `inert` / `onRequestWorkspace` forwarding.
  */
 
+import { StrictMode } from 'react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { cleanup, fireEvent, render, screen } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
 import { makeTranslate } from '@deepseek-ai/dsh-client-test-runtime'
 import { MenuItemButton } from '@deepseek-ai/dsh-client-ui-primitives'
@@ -20,6 +21,7 @@ import {
   OctopusHeroHeadline,
   readCapabilityPins,
   resolvePinnedCapabilities,
+  toggleCapabilityPin,
   writeCapabilityPins,
   type AskDataCapabilityItemProps,
   type CapabilitiesItemOwnerProps,
@@ -58,6 +60,7 @@ function mountStrip(options: {
   entries?: readonly CapabilityEntryMeta[]
   storage?: ReturnType<typeof makeStorage>
   inert?: boolean
+  strictMode?: boolean
   onRequestWorkspace?: () => void
   onSelectEntry?: (id: string, owner: CapabilitiesItemOwnerProps) => void
 } = {}) {
@@ -66,7 +69,6 @@ function mountStrip(options: {
   const storage = options.storage ?? makeStorage()
   const onRequestWorkspace = options.onRequestWorkspace ?? vi.fn()
   const onSelectEntry = options.onSelectEntry ?? vi.fn()
-  const byId = new Map(entries.map(item => [item.id, item]))
   const renderSlot = ((
     _slot: string,
     owner: CapabilitiesItemOwnerProps,
@@ -74,7 +76,7 @@ function mountStrip(options: {
   ) => {
     const id = opts?.only
     if (id === undefined) return null
-    const meta = byId.get(id)
+    const meta = entriesStore.getSnapshot().find(item => item.id === id)
     if (meta === undefined) return null
     if (owner.presentation === 'card') {
       return (
@@ -104,7 +106,7 @@ function mountStrip(options: {
     )
   }) as CapabilityStripProps['renderSlot']
 
-  const view = render(
+  const element = (
     <CapabilityStrip
       {...({
         inert: options.inert ?? false,
@@ -114,8 +116,9 @@ function mountStrip(options: {
         renderSlot,
         t: makeTranslate(zh),
       } as CapabilityStripProps)}
-    />,
+    />
   )
+  const view = render(options.strictMode ? <StrictMode>{element}</StrictMode> : element)
   return { view, storage, entriesStore, onRequestWorkspace, onSelectEntry }
 }
 
@@ -212,6 +215,108 @@ describe('CapabilityStrip', () => {
     const reloadedCards = Array.from(second.view.container.querySelectorAll('[data-capability-card]'))
       .map(node => node.getAttribute('data-capability-card'))
     expect(reloadedCards).toEqual([
+      'desktop-ask-data.data',
+      'desktop-ask-knowledge',
+      'commerce-mode.ngo',
+      'desktop-browser-entry',
+    ])
+  })
+
+  it('preserves a temporarily absent overlay pin across unpin, toggle with room, reload, and re-registration', () => {
+    const storage = makeStorage()
+    const withoutNgo = ALL_ENTRIES.filter(entry => entry.id !== 'commerce-mode.ngo')
+    const first = mountStrip({ entries: withoutNgo, storage })
+
+    const readCards = (container: HTMLElement): (string | null)[] =>
+      Array.from(container.querySelectorAll('[data-capability-card]'))
+        .map(node => node.getAttribute('data-capability-card'))
+
+    // While commerce-mode.ngo is temporarily disabled, 3 live cards show.
+    expect(readCards(first.view.container)).toEqual([
+      'desktop-ask-data.data',
+      'desktop-ask-knowledge',
+      'desktop-media.video',
+    ])
+
+    // Unpin 做视频: stored list keeps commerce-mode.ngo intact (3 stored pins, room for 1 more).
+    fireEvent.click(screen.getByRole('button', { name: '更多能力' }))
+    fireEvent.click(screen.getByRole('button', { name: '取消置顶 做视频' }))
+    expect(JSON.parse(storage.map.get(CAPABILITY_PINS_KEY) ?? '[]')).toEqual([
+      'desktop-ask-data.data',
+      'desktop-ask-knowledge',
+      'commerce-mode.ngo',
+    ])
+
+    // Pin 网页操作 while storage has room (3 -> 4): commerce-mode.ngo is still preserved!
+    fireEvent.click(screen.getByRole('button', { name: '置顶 网页操作' }))
+    expect(JSON.parse(storage.map.get(CAPABILITY_PINS_KEY) ?? '[]')).toEqual([
+      'desktop-ask-data.data',
+      'desktop-ask-knowledge',
+      'commerce-mode.ngo',
+      'desktop-browser-entry',
+    ])
+
+    // Reload while overlay is still absent, then re-register commerce-mode.ngo live.
+    first.view.unmount()
+    const second = mountStrip({ entries: withoutNgo, storage })
+    expect(readCards(second.view.container)).toEqual([
+      'desktop-ask-data.data',
+      'desktop-ask-knowledge',
+      'desktop-browser-entry',
+    ])
+
+    act(() => { second.entriesStore.set(ALL_ENTRIES) })
+    expect(readCards(second.view.container)).toEqual([
+      'desktop-ask-data.data',
+      'desktop-ask-knowledge',
+      'commerce-mode.ngo',
+      'desktop-browser-entry',
+    ])
+  })
+
+  it('explicitly evicts only the oldest unavailable ID when all four stored slots are claimed and writes storage once under StrictMode', () => {
+    const map = new Map<string, string>([
+      [CAPABILITY_PINS_KEY, JSON.stringify([
+        'desktop-ask-data.data',
+        'unknown.stale-overlay',
+        'desktop-ask-knowledge',
+        'commerce-mode.ngo',
+      ])],
+    ])
+    const setItem = vi.fn((key: string, value: string) => { map.set(key, value) })
+    const storage = {
+      map,
+      getItem: (key: string) => map.get(key) ?? null,
+      setItem,
+    }
+    const withoutNgo = ALL_ENTRIES.filter(entry => entry.id !== 'commerce-mode.ngo')
+    // 2 live pins + 2 absent pins (all 4 stored positions claimed).
+    expect(toggleCapabilityPin(
+      ['desktop-ask-data.data', 'unknown.stale-overlay', 'desktop-ask-knowledge', 'commerce-mode.ngo'],
+      'desktop-browser-entry',
+      withoutNgo,
+    )).toEqual([
+      'desktop-ask-data.data',
+      'desktop-ask-knowledge',
+      'commerce-mode.ngo',
+      'desktop-browser-entry',
+    ])
+
+    const mounted = mountStrip({ entries: withoutNgo, storage, strictMode: true })
+    fireEvent.click(screen.getByRole('button', { name: '更多能力' }))
+    fireEvent.click(screen.getByRole('button', { name: '置顶 网页操作' }))
+
+    // StrictMode must not double-write localStorage; oldest unavailable ID is evicted while second absent ID stays.
+    expect(setItem).toHaveBeenCalledTimes(1)
+    expect(JSON.parse(map.get(CAPABILITY_PINS_KEY) ?? '[]')).toEqual([
+      'desktop-ask-data.data',
+      'desktop-ask-knowledge',
+      'commerce-mode.ngo',
+      'desktop-browser-entry',
+    ])
+    act(() => { mounted.entriesStore.set(ALL_ENTRIES) })
+    expect(Array.from(mounted.view.container.querySelectorAll('[data-capability-card]'))
+      .map(node => node.getAttribute('data-capability-card'))).toEqual([
       'desktop-ask-data.data',
       'desktop-ask-knowledge',
       'commerce-mode.ngo',

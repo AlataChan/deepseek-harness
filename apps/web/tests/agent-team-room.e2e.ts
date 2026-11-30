@@ -1,6 +1,8 @@
 /** Render the canonical recorded Team session through the real Web Host and Client bundle. */
 import type {} from '@deepseek-ai/dsh-api-session-controller'
 import type {} from '@deepseek-ai/dsh-experimental-assistant-registry'
+import { TeamId } from '@deepseek-ai/dsh-experimental-agent-team'
+import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { mkdir, mkdtemp, readFile, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
@@ -439,8 +441,9 @@ describe('Variant B Home: capability strip, mode pills, gates, and viewport scro
     const squads = page.getByRole('region', { name: '常设小队', exact: true })
     await squads.waitFor({ timeout: 20_000 })
 
-    // 1. Unbound Hero: headline shows folder guidance, no duplicate header chips, 4 seeded pinned cards.
+    // 1. Unbound Hero: headline shows folder guidance, no duplicate cold-state selector or header chips, 4 seeded pinned cards.
     expect(await page.getByText('先选工作文件夹，再提问', { exact: true }).isVisible()).toBe(true)
+    expect(await page.locator('[data-assistant-selector]').count()).toBe(0)
     expect(await page.getByRole('button', { name: '专项助手' }).count()).toBe(0)
     expect(await strip.locator('[data-capability-card]').evaluateAll(nodes =>
       nodes.map(node => node.getAttribute('data-capability-card')))).toEqual([
@@ -476,11 +479,12 @@ describe('Variant B Home: capability strip, mode pills, gates, and viewport scro
       'desktop-browser-entry',
     ])
 
-    // 4. Bind a workspace: headline switches to bound prompt, dock shows 普通对话 | AI员工 | 常设团队 with no duplicate ordinary summary.
+    // 4. Bind a workspace: bound headline + single dock selector (普通对话 | AI员工 | 常设团队) without duplicate summary.
     await connectFreshWorkspaceZh(page, scaffold.workspaceCwd, 'variant-b-home')
     await page.getByText('今天想推进哪项工作？', { exact: true }).waitFor({ timeout: 15_000 })
     const selector = page.locator('[data-assistant-selector]')
     await selector.waitFor({ timeout: 15_000 })
+    expect(await selector.count()).toBe(1)
     expect(await selector.getByRole('button', { name: '普通对话', exact: true }).getAttribute('aria-pressed')).toBe('true')
     expect(await selector.getByRole('button', { name: 'AI员工', exact: true }).count()).toBe(1)
     expect(await selector.getByRole('button', { name: '常设团队', exact: true }).count()).toBe(1)
@@ -514,6 +518,123 @@ describe('Variant B Home: capability strip, mode pills, gates, and viewport scro
       return { topVisible: hRect.top >= sRect.top - 2, scrollable: scroller.scrollHeight >= scroller.clientHeight }
     })
     expect(scrollInfo).toEqual({ topVisible: true, scrollable: true })
+    expect(tripwire.pageErrors).toEqual([])
+  }, 180_000)
+
+  it('matches Home squad portraits and active seat count to Team Room for an established customized squad with non-default live order', async () => {
+    await page.setViewportSize({ width: 1440, height: 1024 })
+    const workspaces = scaffold.ctx.workspaceRegistry.list()
+    const targetPath = join(scaffold.workspaceCwd, 'variant-b-home')
+    const boundWs = workspaces.find(ws => ws.path === targetPath) ?? workspaces.at(-1)
+    if (boundWs === undefined) throw new Error('Expected a connected workspace from Variant B setup')
+
+    // Create a real established document squad Lead in the bound workspace with 3 active teammates
+    // in non-catalog order (metric-checker -> reviewer -> archivist) plus a customized avatar on reviewer.
+    const { sessionId: docLeadId } = await scaffold.ctx.sessionController.create({ workspaceId: boundWs.id })
+    const leadAgent = scaffold.ctx.agents.get(docLeadId)
+    if (leadAgent === undefined) throw new Error('Created document squad Lead is unavailable')
+
+    const childMetric = SessionId(`${docLeadId}-metric`)
+    const childRev = SessionId(`${docLeadId}-rev`)
+    const childArch = SessionId(`${docLeadId}-arch`)
+    const liveSeed = [
+      { id: childMetric, name: 'metric-checker', description: '指标核对员' },
+      { id: childRev, name: 'reviewer', description: '审核员' },
+      { id: childArch, name: 'archivist', description: '资料员' },
+    ] as const
+    leadAgent.session.append('user/message', createUserMessage({
+      content: [{ type: 'text', text: '准备项目结项材料' }],
+      source: { kind: 'user' },
+    }), { surfaceOp: 'append' })
+    for (const member of liveSeed) {
+      for (const phase of ['provisioning', 'active'] as const) {
+        leadAgent.session.append('team/member', {
+          version: 2,
+          teamId: TeamId(docLeadId),
+          member: {
+            id: member.id,
+            name: member.name,
+            description: member.description,
+            provider: 'mock',
+            context: 'fresh',
+            phase,
+          },
+        })
+      }
+    }
+    await scaffold.ctx.sessions.flush(leadAgent.session)
+    await scaffold.ctx.agentTeams.transactInstitutionCatalog(async file => ({
+      next: { ...file, leads: { ...file.leads, document: docLeadId } },
+      result: true,
+    }))
+
+    // Bind a non-default customized avatar (character:hat) to reviewer via assistant-registry.
+    const coordProfile = await scaffold.ctx.assistants.createProfile({
+      name: '文书组主控', responsibility: '协调文书组', avatar: 'character:host',
+    })
+    const revProfile = await scaffold.ctx.assistants.createProfile({
+      name: '自定义审核员', responsibility: '审校对外承诺', avatar: 'character:hat',
+    })
+    const savedTeam = await scaffold.ctx.assistants.createTeam({
+      name: '文书组现场', coordinatorProfileId: coordProfile.id,
+    })
+    const revSeat = await scaffold.ctx.assistants.createSeat({
+      teamId: savedTeam.id, profileId: revProfile.id, name: 'reviewer', role: 'teammate', duty: '审校对外承诺',
+    })
+    await scaffold.ctx.assistants.bindSeatSession(revSeat.id, childRev)
+
+    // Verify Host workspace-scoped projection directly before asserting the rendered Home UI.
+    const hostDoc = (await scaffold.ctx.agentTeams.listInstitutionSquads(boundWs.id)).find(row => row.id === 'document')
+    expect(hostDoc?.workspaceAllowed).toBe(true)
+    expect(hostDoc?.activeRoster?.filter(member => member.role === 'teammate').map(member => [
+      member.id,
+      member.appearance?.avatar,
+    ])).toEqual([
+      [childMetric, undefined],
+      [childRev, 'character:hat'],
+      [childArch, undefined],
+    ])
+    // Unbound Host query must not leak workspace-scoped activeRoster.
+    const unboundHostDoc = (await scaffold.ctx.agentTeams.listInstitutionSquads()).find(row => row.id === 'document')
+    expect(unboundHostDoc?.activeRoster).toBeUndefined()
+
+    // Reload bound Home and verify Home card portraits + active count match live order and custom appearance.
+    await page.reload({ waitUntil: 'load' })
+    const squads = page.getByRole('region', { name: '常设小队', exact: true })
+    await squads.waitFor({ timeout: 20_000 })
+    const docCard = squads.locator('[data-squad-card="document"]')
+    await docCard.waitFor({ timeout: 20_000 })
+    await expect.poll(() => docCard.innerText()).toContain('3 个座位')
+
+    const homePortraits = await docCard.locator('[data-squad-roster="document"] img[data-room-character]')
+      .evaluateAll(nodes => nodes.map(node => [
+        node.getAttribute('data-portrait-member-id'),
+        node.getAttribute('data-room-character'),
+      ]))
+    // Live order + custom avatar: metric-checker (slot 1 -> curl), reviewer (custom -> hat), archivist (slot 3 -> suit).
+    expect(homePortraits).toEqual([
+      [childMetric, 'curl'],
+      [childRev, 'hat'],
+      [childArch, 'suit'],
+    ])
+    // Unstarted squad (case) retains configured preview (4 seats, curl/bob/suit/glasses).
+    const caseCard = squads.locator('[data-squad-card="case"]')
+    expect(await caseCard.innerText()).toContain('4 个座位')
+    expect(await caseCard.locator('[data-squad-roster="case"] img[data-room-character]')
+      .evaluateAll(nodes => nodes.map(node => node.getAttribute('data-room-character'))))
+      .toEqual(['curl', 'bob', 'suit', 'glasses'])
+
+    // Click 进入现场 -> opens authorized Lead session -> open Team Room -> portraits match Home 1-to-1.
+    await docCard.locator('[data-squad-enter="document"]').click()
+    await page.locator('[data-team-action]').getByRole('button', { name: /团队协作/ }).click()
+    const room = page.locator('[data-team-dock] [data-team-room]')
+    await room.waitFor({ timeout: 15_000 })
+    const roomTeammates = await room.locator('[data-room-seat][data-role="teammate"] img[data-room-character]')
+      .evaluateAll(nodes => nodes.map(node => [
+        node.getAttribute('data-portrait-member-id'),
+        node.getAttribute('data-room-character'),
+      ]))
+    expect(roomTeammates).toEqual(homePortraits)
     expect(tripwire.pageErrors).toEqual([])
   }, 180_000)
 })
