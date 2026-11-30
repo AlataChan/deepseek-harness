@@ -160,6 +160,7 @@ export type RequirementAnalysisResult = z.infer<typeof requirementAnalysisResult
 /** One deterministically verified citation produced by Step 2 (`citation_check`). */
 export const verifiedCitationSchema = z.object({
   itemId: z.string().min(1),
+  itemIndex: z.number().int().nonnegative().optional(),
   relativePath: z.string().min(1),
   quote: z.string().min(1),
   sha256: z.string().regex(/^[0-9a-f]{64}$/),
@@ -171,6 +172,7 @@ export type VerifiedCitation = z.infer<typeof verifiedCitationSchema>
 /** One deterministically rejected citation produced by Step 2 (`citation_check`). */
 export const rejectedCitationSchema = z.object({
   itemId: z.string().min(1),
+  itemIndex: z.number().int().nonnegative().optional(),
   path: z.string().min(1),
   quote: z.string().min(1),
   reason: z.string().min(1),
@@ -187,6 +189,7 @@ export const ITEM_GROUNDING_STATUSES = [
   'excerpt_verified',
   'ungrounded',
   'citation_rejected',
+  'duplicate_id',
 ] as const
 
 /** Per-item deterministic grounding status union. */
@@ -195,6 +198,7 @@ export type ItemGroundingStatus = (typeof ITEM_GROUNDING_STATUSES)[number]
 /** Per-item grounding record produced by Step 2 (`citation_check`). */
 export const itemGroundingSchema = z.object({
   itemId: z.string().min(1),
+  itemIndex: z.number().int().nonnegative().optional(),
   status: z.enum(ITEM_GROUNDING_STATUSES),
   verifiedCitationCount: z.number().int().nonnegative(),
   rejectedCitationCount: z.number().int().nonnegative(),

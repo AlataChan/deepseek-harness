@@ -28,6 +28,7 @@ import {
   canonicalJson,
   confineFlowPath,
   parseFlowRunId,
+  parseRequirementAnalysisOutput,
   sha256Hex,
   stepArtifactFileName,
   verifyCitations,
@@ -859,8 +860,8 @@ describe('QingheChecklistFlowRunner & AgentFlowStore', () => {
     expect(checked.verified).toBe(true)
     expect(checked.verificationScope).toBe(CITATION_VERIFICATION_SCOPE)
     expect(checked.itemGroundings).toEqual([
-      { itemId: 'GR-01', status: 'excerpt_verified', verifiedCitationCount: 2, rejectedCitationCount: 0 },
-      { itemId: 'GR-02', status: 'excerpt_verified', verifiedCitationCount: 1, rejectedCitationCount: 0 },
+      { itemId: 'GR-01', itemIndex: 0, status: 'excerpt_verified', verifiedCitationCount: 2, rejectedCitationCount: 0 },
+      { itemId: 'GR-02', itemIndex: 1, status: 'excerpt_verified', verifiedCitationCount: 1, rejectedCitationCount: 0 },
     ])
     expect(checked.unsupportedMissingMaterials).toEqual([])
     expect(checked.renderedMarkdown).toContain('# 绿川流域公益计划 申报材料核对清单 (green-river-2027)')
@@ -949,9 +950,10 @@ describe('QingheChecklistFlowRunner & AgentFlowStore', () => {
     expect(mixedGrounding.verifiedCitations).toHaveLength(1)
     expect(mixedGrounding.rejectedCitations).toHaveLength(0)
     expect(mixedGrounding.itemGroundings).toEqual([
-      { itemId: 'ITEM-CITED', status: 'excerpt_verified', verifiedCitationCount: 1, rejectedCitationCount: 0 },
+      { itemId: 'ITEM-CITED', itemIndex: 0, status: 'excerpt_verified', verifiedCitationCount: 1, rejectedCitationCount: 0 },
       {
         itemId: 'ITEM-UNCITED',
+        itemIndex: 1,
         status: 'ungrounded',
         verifiedCitationCount: 0,
         rejectedCitationCount: 0,
@@ -1003,6 +1005,110 @@ describe('QingheChecklistFlowRunner & AgentFlowStore', () => {
     })
     expect(partialMissing.verified).toBe(false)
     expect(partialMissing.unsupportedMissingMaterials?.map(u => u.material)).toEqual(['未在指南出现的特种资质'])
+  })
+
+  it('rejects duplicate checklist item IDs at parse time and isolates positional grounding in verifyCitations', async () => {
+    const fixture = await createQingheFixture()
+    const pinned = {
+      projectCode: 'qinghe-2026',
+      snapshotVersion: 'v1',
+      snapshotPath: fixture.snapshotPath,
+      guidelinesFile: 'guidelines.md',
+      runOutDir: fixture.runOutDir,
+    }
+    const inventory = await buildSnapshotInventory(pinned, DEFAULT_CONFIG)
+
+    const duplicateAnalysis: RequirementAnalysisResult = {
+      summary: '包含重复条目编号的分析输出。',
+      items: [
+        {
+          id: 'REQ-DUP',
+          requirement: '环境许可证明',
+          status: 'missing',
+          notes: '未提供引用。',
+          citations: [],
+        },
+        {
+          id: 'REQ-DUP',
+          requirement: '年度预算与管理费说明',
+          status: 'present',
+          notes: '申报书包含预算说明。',
+          citations: [
+            { path: 'proposal.md', quote: '年度预算总额 48 万元，其中管理费占比 8%。' },
+          ],
+        },
+      ],
+      missingMaterials: ['年度预算总额 48 万元'],
+    }
+
+    // Step 1 parser rejects duplicate item IDs immediately
+    expect(() => parseRequirementAnalysisOutput(JSON.stringify(duplicateAnalysis))).toThrow(/duplicate checklist item id 'REQ-DUP'/i)
+
+    // Direct verifyCitations fails closed and isolates citations & grounding strictly by positional index
+    const dupMixed = await verifyCitations(pinned, inventory, duplicateAnalysis)
+    expect(dupMixed.verified).toBe(false)
+    expect(dupMixed.itemGroundings).toEqual([
+      {
+        itemId: 'REQ-DUP',
+        itemIndex: 0,
+        status: 'ungrounded',
+        verifiedCitationCount: 0,
+        rejectedCitationCount: 0,
+        reason: "Item has no citations grounding it in the pinned snapshot; duplicate item id 'REQ-DUP' is ambiguous",
+      },
+      {
+        itemId: 'REQ-DUP',
+        itemIndex: 1,
+        status: 'duplicate_id',
+        verifiedCitationCount: 1,
+        rejectedCitationCount: 0,
+        reason: "Duplicate checklist item id 'REQ-DUP' is ambiguous; each checklist item must have a unique id",
+      },
+    ])
+    expect(dupMixed.verifiedCitations).toHaveLength(1)
+    expect(dupMixed.verifiedCitations[0]?.itemIndex).toBe(1)
+    expect(dupMixed.unsupportedMissingMaterials?.map(u => u.material)).toEqual(['年度预算总额 48 万元'])
+    expect(dupMixed.renderedMarkdown).toContain('Citation Verification: FAILED')
+    expect(dupMixed.renderedMarkdown).toContain('1 duplicate-id')
+    expect(dupMixed.renderedMarkdown).not.toContain('grounding: excerpt_verified')
+    expect(dupMixed.renderedMarkdown).toContain('[missing | grounding: ungrounded] **REQ-DUP** 环境许可证明')
+    expect(dupMixed.renderedMarkdown).toContain('[present | grounding: duplicate_id] **REQ-DUP** 年度预算与管理费说明')
+    // Ensure item 0's rendered block has zero quotes bled from item 1
+    const firstItemSection = dupMixed.renderedMarkdown.slice(
+      dupMixed.renderedMarkdown.indexOf('[missing | grounding: ungrounded] **REQ-DUP** 环境许可证明'),
+      dupMixed.renderedMarkdown.indexOf('[present | grounding: duplicate_id] **REQ-DUP** 年度预算与管理费说明'),
+    )
+    expect(firstItemSection).not.toContain('摘录存在已核验')
+    expect(firstItemSection).not.toContain('年度预算总额')
+
+    // Two cited items sharing the same ID both fail closed as duplicate_id without cross-bleeding quotes
+    const dupBothCited = await verifyCitations(pinned, inventory, {
+      summary: '两条均带引用的重复编号条目。',
+      items: [
+        {
+          id: 'REQ-SAME',
+          requirement: '目标摘录',
+          status: 'present',
+          notes: '',
+          citations: [{ path: 'proposal.md', quote: '项目目标：完成清禾河流域 12 公里湿地植被恢复。' }],
+        },
+        {
+          id: 'REQ-SAME',
+          requirement: '缺件依据',
+          status: 'missing',
+          notes: '',
+          citations: [{ path: 'guidelines.md', quote: '须附机构登记证书复印件及上年度财务审计报告。' }],
+        },
+      ],
+      missingMaterials: ['机构登记证书复印件'],
+    })
+    expect(dupBothCited.verified).toBe(false)
+    expect(dupBothCited.itemGroundings?.map(g => [g.itemIndex, g.status])).toEqual([
+      [0, 'duplicate_id'],
+      [1, 'duplicate_id'],
+    ])
+    // Duplicate-ID missing item cannot ground missingMaterials
+    expect(dupBothCited.unsupportedMissingMaterials?.map(u => u.material)).toEqual(['机构登记证书复印件'])
   })
 
   it('reopens legacy persisted workflow records and envelopes compatibly without re-running the LLM', async () => {

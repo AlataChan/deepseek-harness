@@ -223,7 +223,15 @@ export function parseRequirementAnalysisOutput(rawText: string): RequirementAnal
       `Step requirement_analysis did not return valid JSON: ${error instanceof Error ? error.message : String(error)}`,
     )
   }
-  return requirementAnalysisResultSchema.parse(parsed)
+  const result = requirementAnalysisResultSchema.parse(parsed)
+  const seenIds = new Set<string>()
+  for (const item of result.items) {
+    if (seenIds.has(item.id)) {
+      throw new Error(`Step requirement_analysis returned duplicate checklist item id '${item.id}'`)
+    }
+    seenIds.add(item.id)
+  }
+  return result
 }
 
 function extractAssistantText(message: AssistantMessage): string {
