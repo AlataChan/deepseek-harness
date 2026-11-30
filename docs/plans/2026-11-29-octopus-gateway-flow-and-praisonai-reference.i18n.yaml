@@ -1,0 +1,19 @@
+# Bilingual-pair consistency record for 2026-11-29-octopus-gateway-flow-and-praisonai-reference.md (docs/i18n/README.md): per heading
+# section, a hash of its English and Chinese blocks outside code blocks and generated regions.
+# After editing either side, bring the other along and re-record with:
+#   pnpm run verify-translation-pairing --write docs/plans/2026-11-29-octopus-gateway-flow-and-praisonai-reference.md
+/incremental-gateway-durable-checklist-flow-and-praisonai-implementation-plan-for-octopus-dsh:
+  en: 30e7be55c4814008
+  zh: dfd7cf53be306b7b
+/incremental-gateway-durable-checklist-flow-and-praisonai-implementation-plan-for-octopus-dsh/baseline-on-current-master-and-praisonai-v4-8-3-reference:
+  en: 4cf2cf1a86270143
+  zh: 022ab6c7cad1e5b4
+/incremental-gateway-durable-checklist-flow-and-praisonai-implementation-plan-for-octopus-dsh/three-pre-implementation-decisions:
+  en: 423fd6509eb676a3
+  zh: 0f5e97ceba9f017d
+/incremental-gateway-durable-checklist-flow-and-praisonai-implementation-plan-for-octopus-dsh/implementation-milestones-m0-m4:
+  en: 330cff118c794968
+  zh: bf77a07cfd2b6fe9
+/incremental-gateway-durable-checklist-flow-and-praisonai-implementation-plan-for-octopus-dsh/off-release-path-3-way-qinghe-benchmark:
+  en: f6a2045ca32d123f
+  zh: fccf389487173801

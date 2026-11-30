@@ -1,0 +1,19 @@
+# Bilingual-pair consistency record for 2026-11-25-octopus-standing-team-new-work-design.md (docs/i18n/README.md): per heading
+# section, a hash of its English and Chinese blocks outside code blocks and generated regions.
+# After editing either side, bring the other along and re-record with:
+#   pnpm run verify-translation-pairing --write docs/plans/2026-11-25-octopus-standing-team-new-work-design.md
+/new-work-and-historical-continuation-for-octopus-dsh-standing-teams:
+  en: da860c294806f198
+  zh: 52c9841d43356dc4
+/new-work-and-historical-continuation-for-octopus-dsh-standing-teams/current-constraints:
+  en: 3281e7f4f44be6aa
+  zh: a721b6cbab22888a
+/new-work-and-historical-continuation-for-octopus-dsh-standing-teams/selected-execution-model-and-entry-points:
+  en: c4a6d1a84f284717
+  zh: 437911fb8bcf71b8
+/new-work-and-historical-continuation-for-octopus-dsh-standing-teams/stage-2-desktop-team-room:
+  en: 381453af24539970
+  zh: 78de0247a89972a9
+/new-work-and-historical-continuation-for-octopus-dsh-standing-teams/follow-on-desktop-design:
+  en: 9a9c310a2bd3d7d2
+  zh: da042c5b33b93cbd

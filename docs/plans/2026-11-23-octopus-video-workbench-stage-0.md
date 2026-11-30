@@ -1,0 +1,24 @@
+# Video workbench phase 0 verification record
+
+English | [中文](2026-11-23-octopus-video-workbench-stage-0.zh.md)
+
+**Status**　Partial. The internal desktop installer passed clean macOS installation, export, restart, and upgrade checks. Live Seedance 2.0 generation and institutional release qualification remain pending. [Integration plan](2026-11-22-octopus-video-workbench.md)
+
+## Observed results
+
+| Check | Result | Remaining work |
+| --- | --- | --- |
+| Local basic export | macOS 26.5 arm64 and Homebrew FFmpeg 8.1.2. The 1280×720 and 720×1280 outputs both run about 32 seconds and fully decode as H.264 VideoToolbox and AAC outputs. Chinese paths, separate SRT, fixed-gain mixing, ducking, and loudness filters passed. | Separate SRT passed with the standard FFmpeg. A local FFmpeg build with libass also produced readable burned-in Chinese captions. Listening quality in the target environment remains pending. |
+| Desktop installer | The updated Apple Silicon internal DMG passed checksum and app signature verification and 125 readiness checks. The app resources contained no FFmpeg, ffprobe, or Chromium executables. The app copied from the DMG passed Works guidance, import, and native-open request checks in an isolated profile. The app recognized the installed user FFmpeg after running `设置视频工具.command` from the image. | Independent macOS 15.7.7 arm64 confirmed the missing-Homebrew guidance, first launch, on-demand runtime setup, offline export, and upgrade. Public signing and Gatekeeper after internet download remain pending. |
+| Domestic MiniMax | One pay-as-you-go key on `api.minimax.cn` generated a 1280×720 Image-01 image, a `speech-2.8-hd` Chinese narration, and a 5-second 768P MiniMax-H3-Max video. All three outputs passed stream inspection and received SHA-256 records. | Verify the account bill, target network, and behavior after link expiry. |
+| Seedance 2.0 | The Beijing Ark route returned HTTP 404 `ModelNotOpen` for `doubao-seedance-2-0-260128`. The refusal was explicit and no task ID was returned. | Retest in an Ark project with 2.0 enabled or with a verified 2.0 inference endpoint. Downloads, billing, cancellation, restart, and mainland China network access remain pending. |
+| Advanced rendering and license | The local Shotcraft template rendered a still with Remotion 4.0.484. Changing the theme parameter changed the frame. A direct full render with audio stalled. Rendering the picture in Remotion and mixing 32 timed cues in FFmpeg produced a fully decodable 36.17-second 960×540 H.264/AAC export. The pinned license lists eligible nonprofit organizations under the Free License and requires a Company License for entities outside the free eligibility criteria. | Obtain a written determination for on-demand desktop installation, product invocation, and license ownership. The internal installer passed authenticated preview, cross-workspace refusal, and a clean macOS Shotcraft render. |
+
+The four live requests had a ¥10 test ceiling and ¥8.10 in conservative reservations. At public list prices the three successful MiniMax calls are estimated at ¥2.532. The actual bill remains authoritative. Replaying the same evidence directory refused all four reserved submissions. [MiniMax list prices](https://platform.minimax.cn/docs/pricing/overview) · [Ark list prices](https://docs.volcengine.com/docs/ark/model-pricing?lang=zh) · [Remotion 4.0.484 license](https://raw.githubusercontent.com/remotion-dev/remotion/v4.0.484/LICENSE.md)
+
+## Reproduction entry points
+
+- Run the local verification script (`scripts/verify-video-workbench-local.sh`) with Bash and absolute paths to FFmpeg and ffprobe. It uses synthetic inputs and keeps media, captions, and hashes in a private temporary directory. When subtitle filters are available it also keeps comparison frames for manual review of Chinese glyphs.
+- The provider verification script (`scripts/verify-video-workbench-providers.mjs`) accepts `--check-seedance <env-file>` for a read-only Ark task list. The Beijing request returned HTTP 200 with an empty list. This confirms authentication and leaves model activation unverified. [Ark task list API](https://docs.volcengine.com/docs/ark/list-video-generation-tasks-api?lang=zh)
+- Once the 2.0 model or endpoint and test budget are approved, use the same script with `--approve-seedance-5-yuan <env-file> <private-evidence-dir> <absolute-ffprobe>`. It reserves ¥5 for one five-second 480p request and runs only Seedance. Use `ARK_ENDPOINT_ID` or `ARK_MODEL_ID` to select the target and `ARK_BASE_URL` for the official regional Ark address. Keep the evidence directory to prevent repeat submissions. The full test batch uses separate approval through `--approve-10-yuan`.
+- The media regression tests cover confirmed holds against the shared session budget and release of cancelled holds before HTTP dispatch.

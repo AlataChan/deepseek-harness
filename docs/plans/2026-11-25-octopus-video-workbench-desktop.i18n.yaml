@@ -1,0 +1,25 @@
+# Bilingual-pair consistency record for 2026-11-25-octopus-video-workbench-desktop.md (docs/i18n/README.md): per heading
+# section, a hash of its English and Chinese blocks outside code blocks and generated regions.
+# After editing either side, bring the other along and re-record with:
+#   pnpm run verify-translation-pairing --write docs/plans/2026-11-25-octopus-video-workbench-desktop.md
+/octopus-dsh-desktop-video-workbench-experience-plan:
+  en: 0cf58ef61e6e0c8e
+  zh: 054a7b0f1e3e16a9
+/octopus-dsh-desktop-video-workbench-experience-plan/interface-and-entry-points:
+  en: 583e9d521038df66
+  zh: 13bd7a9cc596d2c7
+/octopus-dsh-desktop-video-workbench-experience-plan/project-sessions-and-job-ownership:
+  en: 2532616b930d1a03
+  zh: 9306aa02f3a6afb6
+/octopus-dsh-desktop-video-workbench-experience-plan/creation-and-editing:
+  en: 681c667acf2c59e5
+  zh: f7726f137bd4962a
+/octopus-dsh-desktop-video-workbench-experience-plan/preview-and-base-runtime:
+  en: 4b6c80a661bdf9fd
+  zh: d0282476ab579d86
+/octopus-dsh-desktop-video-workbench-experience-plan/implementation-order:
+  en: 3755d25ab13ac9f0
+  zh: 3942bb2c095ef1d1
+/octopus-dsh-desktop-video-workbench-experience-plan/first-release-acceptance-scenario:
+  en: 675188c7486e1264
+  zh: e57696ac0ffc8391

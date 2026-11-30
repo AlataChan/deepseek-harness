@@ -1,0 +1,76 @@
+# Bilingual-pair consistency record for 2026-11-15-browser-operation-and-selected-upstream-plan.md (docs/i18n/README.md): per heading
+# section, a hash of its English and Chinese blocks outside code blocks and generated regions.
+# After editing either side, bring the other along and re-record with:
+#   pnpm run verify-translation-pairing --write docs/plans/2026-11-15-browser-operation-and-selected-upstream-plan.md
+/browser-operation-and-selected-upstream-intake-implementation-plan:
+  en: ddfc78c583da57fb
+  zh: 0d6b0867b1c8b02f
+/browser-operation-and-selected-upstream-intake-implementation-plan/summary:
+  en: 5a3616abf8ba0280
+  zh: bf38556fc15c744d
+/browser-operation-and-selected-upstream-intake-implementation-plan/contents:
+  en: afdc4dbb5bf9f849
+  zh: 75f286cc7c683c71
+/browser-operation-and-selected-upstream-intake-implementation-plan/reviewed-scope-and-implementation-decisions:
+  en: 10f1434344500e93
+  zh: 1a545eba7e1f8635
+/browser-operation-and-selected-upstream-intake-implementation-plan/reviewed-scope-and-implementation-decisions/fixed-tools-and-package-ownership:
+  en: c90b84cf59bf8876
+  zh: a7f985f28d4373b7
+/browser-operation-and-selected-upstream-intake-implementation-plan/reviewed-scope-and-implementation-decisions/linux-process-and-tenant-ownership:
+  en: cc086bbe1aada320
+  zh: 863b1b1d581988b8
+/browser-operation-and-selected-upstream-intake-implementation-plan/reviewed-scope-and-implementation-decisions/linux-login-environment-and-im-experience:
+  en: 40fb06d0d45fde69
+  zh: 6dae4b211329f71d
+/browser-operation-and-selected-upstream-intake-implementation-plan/reviewed-scope-and-implementation-decisions/draft-action-and-request-policy:
+  en: 85866c450cf1f964
+  zh: c43a5c40ec7e7006
+/browser-operation-and-selected-upstream-intake-implementation-plan/user-journey:
+  en: 2ffb63f6c1f52423
+  zh: 8c8786df7ccd3c4a
+/browser-operation-and-selected-upstream-intake-implementation-plan/user-journey/entry-and-task-adaptation:
+  en: f0ce970fd7b6ffd6
+  zh: 41b48395ec0a2a72
+/browser-operation-and-selected-upstream-intake-implementation-plan/upstream-decisions:
+  en: 226f3c866e33d0ae
+  zh: 4f13e28197d69c9d
+/browser-operation-and-selected-upstream-intake-implementation-plan/upstream-decisions/inspected-versions:
+  en: de7039b347e822c9
+  zh: 69e913a2790a7cef
+/browser-operation-and-selected-upstream-intake-implementation-plan/upstream-decisions/selected-intake:
+  en: 54df4d1b2fd1f6a5
+  zh: 10b23b3e67203250
+/browser-operation-and-selected-upstream-intake-implementation-plan/implementation-tasks:
+  en: f151445849afe6d1
+  zh: 45881f3f67b5e55a
+/browser-operation-and-selected-upstream-intake-implementation-plan/implementation-tasks/p0-preserve-the-baseline-and-freeze-inputs:
+  en: 3ea1bb860cd0cd6c
+  zh: 9586fc2d9d7e3240
+/browser-operation-and-selected-upstream-intake-implementation-plan/implementation-tasks/u-accept-bounded-upstream-fixes:
+  en: b13a1d75698fcd6e
+  zh: b8fe48efbb528aca
+/browser-operation-and-selected-upstream-intake-implementation-plan/implementation-tasks/b0-qualify-composition-permissions-and-process-ownership:
+  en: 0d5661493198a770
+  zh: dd320ba89c2bcaf1
+/browser-operation-and-selected-upstream-intake-implementation-plan/implementation-tasks/b1-implement-the-lightweight-browser-bundle-and-lazy-setup:
+  en: 5ba86aa34fc052db
+  zh: 40b3ebfd0bf2bede
+/browser-operation-and-selected-upstream-intake-implementation-plan/implementation-tasks/b2-implement-the-entry-task-templates-and-readable-feedback:
+  en: 71d175c2c046960e
+  zh: 8bd396b6c3c3001c
+/browser-operation-and-selected-upstream-intake-implementation-plan/acceptance-and-delivery:
+  en: 59b5c3e16871fd9f
+  zh: b02256cba07eaafb
+/browser-operation-and-selected-upstream-intake-implementation-plan/acceptance-and-delivery/required-evidence:
+  en: 5192b14496e28f84
+  zh: 27212ffc83fd8693
+/browser-operation-and-selected-upstream-intake-implementation-plan/acceptance-and-delivery/release-sequence-and-limits:
+  en: d5fd696d3590603d
+  zh: d9f71f1ff56e9c4d
+/browser-operation-and-selected-upstream-intake-implementation-plan/acceptance-and-delivery/decisions-that-remain-evidence-dependent:
+  en: 4539072ba3497098
+  zh: 58f8404b8f61a979
+/browser-operation-and-selected-upstream-intake-implementation-plan/dev-note:
+  en: 7e90ad64b89baee8
+  zh: e6662c48fb1c1681

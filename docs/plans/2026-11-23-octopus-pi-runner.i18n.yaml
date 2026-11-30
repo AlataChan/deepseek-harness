@@ -1,0 +1,31 @@
+# Bilingual-pair consistency record for 2026-11-23-octopus-pi-runner.md (docs/i18n/README.md): per heading
+# section, a hash of its English and Chinese blocks outside code blocks and generated regions.
+# After editing either side, bring the other along and re-record with:
+#   pnpm run verify-translation-pairing --write docs/plans/2026-11-23-octopus-pi-runner.md
+/on-demand-pi-coding-agent-integration-for-octopus-dsh:
+  en: 1b419aa05690ce56
+  zh: ae81bdd190a6510f
+/on-demand-pi-coding-agent-integration-for-octopus-dsh/scope-and-user-flow:
+  en: 72d1c6eeeba5a2e0
+  zh: c27c1f37cc69f847
+/on-demand-pi-coding-agent-integration-for-octopus-dsh/engine-roles-and-handoff:
+  en: 203e28d8d9c5008b
+  zh: 9f4c72d7d2a73692
+/on-demand-pi-coding-agent-integration-for-octopus-dsh/first-release-pi-entry-point:
+  en: 37870c33aea48cb5
+  zh: 51f09ebf9b170445
+/on-demand-pi-coding-agent-integration-for-octopus-dsh/integration-and-distribution:
+  en: 4d7970bebf927047
+  zh: 06058041becb6be5
+/on-demand-pi-coding-agent-integration-for-octopus-dsh/stages-and-acceptance:
+  en: a280ba9322a5481f
+  zh: 6b63d56e6445a9cb
+/on-demand-pi-coding-agent-integration-for-octopus-dsh/stage-0-thresholds:
+  en: 373d4bdf37386e45
+  zh: 56bbf1f2a42787fc
+/on-demand-pi-coding-agent-integration-for-octopus-dsh/candidates-for-later-evaluation:
+  en: b07673670ae6149d
+  zh: d8c32b5dc8d8f1e0
+/on-demand-pi-coding-agent-integration-for-octopus-dsh/first-release-review-decisions:
+  en: 99c2d3deb1e25954
+  zh: 06680bf6a47b3f3e

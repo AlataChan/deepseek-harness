@@ -48,6 +48,9 @@ pre-commit:
     - name: vendor manifest guard
       run: scripts/check-vendor-manifest.sh
 
+    - name: plans tracked guard
+      run: node_modules/.bin/tsx scripts/verify-plans-tracked.ts
+
 pre-merge-commit:
   jobs:
     - name: translation pairing (staged records)
@@ -60,7 +63,13 @@ pre-merge-commit:
       glob: '.agents/notes/archived/**'
       run: node_modules/.bin/tsx scripts/verify-archived-agent-notes.ts
 
+    - name: plans tracked guard
+      run: node_modules/.bin/tsx scripts/verify-plans-tracked.ts
+
 pre-push:
   jobs:
+    - name: plans tracked guard
+      run: node_modules/.bin/tsx scripts/verify-plans-tracked.ts
+
     - name: typecheck
       run: pnpm run typecheck

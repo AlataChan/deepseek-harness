@@ -168,6 +168,7 @@
     "gen-session-format-catalog": "tsx scripts/gen-session-format-catalog.ts",
     "verify-v3-event-vocabulary": "tsx scripts/verify-v3-event-vocabulary.ts",
     "verify-session-format-catalog": "tsx scripts/gen-session-format-catalog.ts --check",
+    "verify-plans-tracked": "tsx scripts/verify-plans-tracked.ts",
     "gen-third-party-notices": "tsx scripts/gen-third-party-notices.ts",
     "verify-third-party-notices": "tsx scripts/gen-third-party-notices.ts --check",
     "gen-module-graph": "tsx scripts/gen-module-graph.ts",

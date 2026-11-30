@@ -1,0 +1,46 @@
+# Bilingual-pair consistency record for 2026-11-21-feishu-dsh-wechat-two-way-plan.md (docs/i18n/README.md): per heading
+# section, a hash of its English and Chinese blocks outside code blocks and generated regions.
+# After editing either side, bring the other along and re-record with:
+#   pnpm run verify-translation-pairing --write docs/plans/2026-11-21-feishu-dsh-wechat-two-way-plan.md
+/two-way-wechat-operations-from-feishu-via-dsh:
+  en: 0d9c361d9f70ed1b
+  zh: bdc816d4e5a8f064
+/two-way-wechat-operations-from-feishu-via-dsh/1-user-workflows:
+  en: 6eb544ef26ba21cf
+  zh: 87277f8e32f64909
+/two-way-wechat-operations-from-feishu-via-dsh/2-current-baseline-and-approach-selection:
+  en: 9d51a4dc310e2dd0
+  zh: c12f70be33f93b8d
+/two-way-wechat-operations-from-feishu-via-dsh/3-two-way-pipeline:
+  en: c33206447ead7f98
+  zh: 012ec25c23dcb2ee
+/two-way-wechat-operations-from-feishu-via-dsh/3-two-way-pipeline/3-1-outbound-operations:
+  en: 89e3b699bc4eb58d
+  zh: 2c91a7a5697ef7bd
+/two-way-wechat-operations-from-feishu-via-dsh/3-two-way-pipeline/3-2-on-demand-moment-length-and-verification:
+  en: dc71e4b1ff5b90e6
+  zh: edd66a74cf4c291a
+/two-way-wechat-operations-from-feishu-via-dsh/3-two-way-pipeline/3-3-inbound-collection-and-feishu-alerts:
+  en: b28dd372a0b5451b
+  zh: 3929152306df24ca
+/two-way-wechat-operations-from-feishu-via-dsh/3-two-way-pipeline/3-4-unattended-auto-replies-and-comment-replies:
+  en: 438c9778d5e86a55
+  zh: 93997f5b533bf4ce
+/two-way-wechat-operations-from-feishu-via-dsh/4-delivery-tasks-and-code-ownership:
+  en: 16e5e1f28f4f2e4e
+  zh: 5d99b298f79b479a
+/two-way-wechat-operations-from-feishu-via-dsh/5-acceptance-and-rollout:
+  en: 53da9974ffc2e543
+  zh: e9b47f7eddf140ca
+/two-way-wechat-operations-from-feishu-via-dsh/6-proposed-defaults-pending-review-confirmation:
+  en: 7ac90c1f278123cc
+  zh: 661456318154769f
+/two-way-wechat-operations-from-feishu-via-dsh/6-proposed-defaults-pending-review-confirmation/6-1-group-triggers-and-cooldown:
+  en: ca500f77b6f9dc13
+  zh: 54d19872e8b5cc70
+/two-way-wechat-operations-from-feishu-via-dsh/6-proposed-defaults-pending-review-confirmation/6-2-reply-policy-and-human-escalation:
+  en: d38fb4e9da633518
+  zh: fe46609df5a7be28
+/two-way-wechat-operations-from-feishu-via-dsh/6-proposed-defaults-pending-review-confirmation/6-3-alert-aggregation-and-receipts:
+  en: 20d02b89c715f28f
+  zh: 030c380fac0667e0

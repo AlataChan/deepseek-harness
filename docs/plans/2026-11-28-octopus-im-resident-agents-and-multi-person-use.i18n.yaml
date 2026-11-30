@@ -1,0 +1,49 @@
+# Bilingual-pair consistency record for 2026-11-28-octopus-im-resident-agents-and-multi-person-use.md (docs/i18n/README.md): per heading
+# section, a hash of its English and Chinese blocks outside code blocks and generated regions.
+# After editing either side, bring the other along and re-record with:
+#   pnpm run verify-translation-pairing --write docs/plans/2026-11-28-octopus-im-resident-agents-and-multi-person-use.md
+/octopus-dsh-upgrade-im-reachable-resident-agents-and-multi-person-use:
+  en: 781288543f1e3bca
+  zh: c73ee6e87dddc56d
+/octopus-dsh-upgrade-im-reachable-resident-agents-and-multi-person-use/summary:
+  en: 5d0b1fe712bcf66f
+  zh: 6d755fbf5fd419ab
+/octopus-dsh-upgrade-im-reachable-resident-agents-and-multi-person-use/product-design:
+  en: 24c0363bdaba2f91
+  zh: 05d2373eee5ce589
+/octopus-dsh-upgrade-im-reachable-resident-agents-and-multi-person-use/existing-behavior-and-dependencies-on-current-master:
+  en: ce43a450845d4239
+  zh: 3131d0eaf749ba73
+/octopus-dsh-upgrade-im-reachable-resident-agents-and-multi-person-use/execution-and-authorization:
+  en: 642e2f159dc410ff
+  zh: 43e24f30e7d16266
+/octopus-dsh-upgrade-im-reachable-resident-agents-and-multi-person-use/execution-and-authorization/conversation-vs-run-identity-and-outbound-delivery:
+  en: a79cd4dcf0e4f039
+  zh: a7257bf261392c17
+/octopus-dsh-upgrade-im-reachable-resident-agents-and-multi-person-use/execution-and-authorization/identity-data-and-publication:
+  en: b0193d7f64ecee87
+  zh: e3e28be67523dc28
+/octopus-dsh-upgrade-im-reachable-resident-agents-and-multi-person-use/execution-and-authorization/clarification-and-approval:
+  en: ca524b157a61d0c9
+  zh: 5a14f8373297422e
+/octopus-dsh-upgrade-im-reachable-resident-agents-and-multi-person-use/release-stages-and-milestone-mapping:
+  en: 36ecbd1672ea08f4
+  zh: 921160d3994939a6
+/octopus-dsh-upgrade-im-reachable-resident-agents-and-multi-person-use/release-stages-and-milestone-mapping/stage-0-m0-docker-linux-release-qualification-of-the-merged-pilot:
+  en: 2cf07159535c6aa6
+  zh: a84459ae23e317a3
+/octopus-dsh-upgrade-im-reachable-resident-agents-and-multi-person-use/release-stages-and-milestone-mapping/stage-1-m1-m3-opt-in-gateway-shared-interactions-and-linear-step-recovery:
+  en: 33e5e8b62a12a3f1
+  zh: c4ad3c3599e871b9
+/octopus-dsh-upgrade-im-reachable-resident-agents-and-multi-person-use/release-stages-and-milestone-mapping/stage-2-3-m4-group-to-dm-option-multi-person-linux-pilot-schedules-and-inspector:
+  en: a9ab923db5f6e4ba
+  zh: 470eb0aacec767a0
+/octopus-dsh-upgrade-im-reachable-resident-agents-and-multi-person-use/deferred-decisions:
+  en: 007f52b93cf6a6a1
+  zh: d7a02e501fa15aac
+/octopus-dsh-upgrade-im-reachable-resident-agents-and-multi-person-use/repository-and-verification-requirements:
+  en: 6edb8fe36a2b27b2
+  zh: b55fdd2fbcb748f9
+/octopus-dsh-upgrade-im-reachable-resident-agents-and-multi-person-use/market-reference:
+  en: 66771210ca4d74ea
+  zh: 35c1eb1ad6e9e999

@@ -1,0 +1,13 @@
+# Bilingual-pair consistency record for 2026-11-23-octopus-video-workbench-stage-0.md (docs/i18n/README.md): per heading
+# section, a hash of its English and Chinese blocks outside code blocks and generated regions.
+# After editing either side, bring the other along and re-record with:
+#   pnpm run verify-translation-pairing --write docs/plans/2026-11-23-octopus-video-workbench-stage-0.md
+/video-workbench-phase-0-verification-record:
+  en: 410edff1ace167f4
+  zh: 0d9507dde5cfc0fb
+/video-workbench-phase-0-verification-record/observed-results:
+  en: c6845e240e6b2e63
+  zh: a968be8d4f0bfe8a
+/video-workbench-phase-0-verification-record/reproduction-entry-points:
+  en: 7a376e0c8089a325
+  zh: 84561009ad41e719
