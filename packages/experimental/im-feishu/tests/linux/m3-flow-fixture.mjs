@@ -174,12 +174,17 @@ export async function apply(ctx, config) {
           missingMaterials: [],
         }
       } else {
-        const gLine = guidelinesFile?.excerpt?.split('\n').find(line => line.trim().length > 6 && !line.startsWith('#'))?.trim()
-          ?? 'Target submission deadline'
+        const gLines = (guidelinesFile?.excerpt ?? '')
+          .split('\n')
+          .map(line => line.trim())
+          .filter(line => line.length > 6 && !line.startsWith('#'))
+        const gLine = gLines[0] ?? 'Target submission deadline'
+        const auditLine = gLines.find(line => line.includes('审计报告')) ?? gLines[gLines.length - 1] ?? gLine
+        const missingMaterial = auditLine.includes('财务审计报告') ? '财务审计报告' : auditLine
         const pLine = proposalFile?.excerpt?.split('\n').find(line => line.trim().length > 6 && !line.startsWith('#'))?.trim()
-          ?? '清禾湿地生态修复项目'
+          ?? '项目目标'
         payload = {
-          summary: '已完成清禾项目申报材料线性三步核对，所有引用均来自固定版本只读快照。',
+          summary: `已完成 ${inventory?.projectCode ?? 'project'} 申报材料线性三步核对，所有引用均来自固定版本只读快照。`,
           items: [
             {
               id: 'QH-01',
@@ -193,15 +198,15 @@ export async function apply(ctx, config) {
             },
             {
               id: 'QH-02',
-              requirement: '补充财务审计报告扫描件',
+              requirement: `补充缺失附件：${missingMaterial}`,
               status: 'missing',
-              notes: '当前快照目录暂缺审计报告附件。',
+              notes: '当前快照目录暂缺该项附件。',
               citations: [
-                { path: 'guidelines.md', quote: gLine },
+                { path: 'guidelines.md', quote: auditLine, ...(guidelinesFile?.sha256 ? { sha256: guidelinesFile.sha256 } : {}) },
               ],
             },
           ],
-          missingMaterials: ['上年度财务审计报告扫描件'],
+          missingMaterials: [missingMaterial],
         }
       }
 

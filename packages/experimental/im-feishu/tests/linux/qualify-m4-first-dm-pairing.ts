@@ -21,7 +21,7 @@
 import { execFile, spawn, type ChildProcess } from 'node:child_process'
 import { promisify } from 'node:util'
 import { randomUUID } from 'node:crypto'
-import { copyFile, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createInterface } from 'node:readline'
@@ -29,12 +29,17 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
 import { z } from 'zod'
 import { scrubbedParentEnv } from '@deepseek-ai/dsh-subprocess'
+import {
+  loadQualificationGuidelinesFixture,
+  qualificationFixtureIdentity,
+  stageSingleDaemonQualificationFiles,
+} from './qualification-fixture.ts'
 
 const execute = promisify(execFile)
 const context = z.string().min(1).parse(process.argv[2])
 const image = z.string().min(1).parse(process.argv[3])
 const artifact = z.string().min(1).parse(process.argv[4])
-const stagedGuidelines = process.argv[5] ?? '/Users/apple/.local/share/dsh-m2-s4/live-staging/source/guidelines.md'
+const guidelinesFixture = await loadQualificationGuidelinesFixture(process.argv[5])
 const here = fileURLToPath(new URL('./', import.meta.url))
 const repo = fileURLToPath(new URL('../../../../../', import.meta.url))
 const name = `dsh-m4-pair-qual-${randomUUID().slice(0, 8)}`
@@ -325,27 +330,20 @@ function buildPatchJson(projectCode = 'project-a'): string {
 const botMention = [{ key: '@_user_1', id: { open_id: BOT_OPEN_ID }, name: '小绿鲸' }]
 
 try {
-  const examples = join(repo, 'packages/experimental/im-feishu/examples')
-  await copyFile(join(examples, 'systemd/system/dsh-im-a-single-daemon.service'), join(temporary, 'dsh-im-a-single-daemon.service'))
-  await copyFile(join(examples, 'tmpfiles.d/dsh-im-single-daemon.conf'), join(temporary, 'dsh-im-single-daemon.conf'))
-  await copyFile(join(examples, 'profiles/tenant-a-stage1-single-daemon/package.json'), join(temporary, 'single-pkg.json'))
-  await copyFile(join(examples, 'profiles/tenant-a-stage1-single-daemon/cordis.patch.yml'), join(temporary, 'single-patch.yml'))
-  await copyFile(join(examples, 'profiles/tenant-a-stage1-single-daemon/assistants.example.json'), join(temporary, 'assistants.json'))
-  await copyFile(join(here, 'm4-first-dm-pairing-fixture.mjs'), join(temporary, 'm4-first-dm-pairing-fixture.mjs'))
-
-  let guidelines: string
-  try {
-    guidelines = await readFile(stagedGuidelines, 'utf8')
-  } catch {
-    guidelines = '# 清禾合成申报材料指南\n- 须提供项目申报书、预算表及财务审计报告。\n'
-  }
-  await writeFile(join(temporary, 'guidelines.md'), `${guidelines}\n内部机密标记：${PROJECT_SECRET_CANARY}\n`, 'utf8')
-  await writeFile(join(temporary, 'proposal.md'), [
-    '# 清禾生态基金 2026 项目申报书（测试样本）',
-    `- 内部标记：${PROJECT_SECRET_CANARY}`,
-    '- 预算说明：已完成年度预算与财务合规核验。',
-    '',
-  ].join('\n'), 'utf8')
+  await stageSingleDaemonQualificationFiles({
+    repoRoot: repo,
+    linuxTestDir: here,
+    temporaryDir: temporary,
+    suiteFixtures: ['m4-first-dm-pairing-fixture.mjs'],
+    guidelines: guidelinesFixture,
+    guidelinesSuffix: `\n内部机密标记：${PROJECT_SECRET_CANARY}\n`,
+    proposalContent: [
+      '# 公益基金 2026 项目申报书（测试样本）',
+      `- 内部标记：${PROJECT_SECRET_CANARY}`,
+      '- 预算说明：已完成年度预算与财务合规核验。',
+      '',
+    ].join('\n'),
+  })
 
   const bindingsEnv = JSON.stringify(staticBindings).replaceAll('\\', '\\\\')
   await writeFile(
@@ -910,6 +908,7 @@ systemctl daemon-reload
   console.log(JSON.stringify({
     ok: true,
     passed: checks.length,
+    fixture: qualificationFixtureIdentity(guidelinesFixture),
     checks,
     llmCallsTotal: (await readJsonl(llmLog)).length,
     sendsTotal: (await readJsonl(sendLog)).length,

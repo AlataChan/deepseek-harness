@@ -24,7 +24,7 @@
 import { execFile, spawn, type ChildProcess } from 'node:child_process'
 import { promisify } from 'node:util'
 import { randomUUID } from 'node:crypto'
-import { copyFile, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createInterface } from 'node:readline'
@@ -32,12 +32,17 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
 import { z } from 'zod'
 import { scrubbedParentEnv } from '@deepseek-ai/dsh-subprocess'
+import {
+  loadQualificationGuidelinesFixture,
+  qualificationFixtureIdentity,
+  stageSingleDaemonQualificationFiles,
+} from './qualification-fixture.ts'
 
 const execute = promisify(execFile)
 const context = z.string().min(1).parse(process.argv[2])
 const image = z.string().min(1).parse(process.argv[3])
 const artifact = z.string().min(1).parse(process.argv[4])
-const stagedGuidelines = process.argv[5] ?? '/Users/apple/.local/share/dsh-m2-s4/live-staging/source/guidelines.md'
+const guidelinesFixture = await loadQualificationGuidelinesFixture(process.argv[5])
 const here = fileURLToPath(new URL('./', import.meta.url))
 const repo = fileURLToPath(new URL('../../../../../', import.meta.url))
 const name = `dsh-m3-qual-${randomUUID().slice(0, 8)}`
@@ -181,28 +186,19 @@ async function armCrash(
 }
 
 try {
-  const examples = join(repo, 'packages/experimental/im-feishu/examples')
-  await copyFile(join(examples, 'systemd/system/dsh-im-a-single-daemon.service'), join(temporary, 'dsh-im-a-single-daemon.service'))
-  await copyFile(join(examples, 'tmpfiles.d/dsh-im-single-daemon.conf'), join(temporary, 'dsh-im-single-daemon.conf'))
-  await copyFile(join(examples, 'profiles/tenant-a-stage1-single-daemon/package.json'), join(temporary, 'single-pkg.json'))
-  await copyFile(join(examples, 'profiles/tenant-a-stage1-single-daemon/cordis.patch.yml'), join(temporary, 'single-patch.yml'))
-  await copyFile(join(examples, 'profiles/tenant-a-stage1-single-daemon/assistants.example.json'), join(temporary, 'assistants.json'))
-  await copyFile(join(here, 'feishu-platform-fixture.mjs'), join(temporary, 'feishu-platform-fixture.mjs'))
-  await copyFile(join(here, 'm3-flow-fixture.mjs'), join(temporary, 'm3-flow-fixture.mjs'))
-
-  let guidelinesContent: string
-  try {
-    guidelinesContent = await readFile(stagedGuidelines, 'utf8')
-  } catch {
-    guidelinesContent = '# 清禾合成申报材料指南\n- 须提供项目申报书、预算表及财务审计报告。\n'
-  }
-  await writeFile(join(temporary, 'guidelines.md'), guidelinesContent, 'utf8')
-  await writeFile(join(temporary, 'proposal.md'), [
-    '# 清禾生态保护项目申报书 (Synthetic M3)',
-    '项目目标：开展清禾河湿地巡护与生态科普教育活动。',
-    '受益人群：周边社区 2400 名居民与 3 所中小学。',
-    '截止日期：2026年5月1日。',
-  ].join('\n') + '\n', 'utf8')
+  await stageSingleDaemonQualificationFiles({
+    repoRoot: repo,
+    linuxTestDir: here,
+    temporaryDir: temporary,
+    suiteFixtures: ['feishu-platform-fixture.mjs', 'm3-flow-fixture.mjs'],
+    guidelines: guidelinesFixture,
+    proposalContent: [
+      '# 公益项目申报书 (Synthetic M3)',
+      '项目目标：开展流域湿地巡护与生态科普教育活动。',
+      '受益人群：周边社区 2400 名居民与 3 所中小学。',
+      '截止日期：2026年5月1日。',
+    ].join('\n') + '\n',
+  })
 
   const binding = {
     provider: 'feishu', appId: 'synthetic-app', tenantId: 'synthetic-org', chatId: 'synthetic-chat',
@@ -743,6 +739,7 @@ systemctl daemon-reload
     ok: true,
     container: name,
     executor: 'workflow-engine',
+    fixture: qualificationFixtureIdentity(guidelinesFixture),
     checks,
     crashEvents: await readJsonlInContainer(crashLog),
     llmCalls: await readJsonlInContainer(llmLog),
