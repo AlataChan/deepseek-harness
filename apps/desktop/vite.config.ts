@@ -19,7 +19,7 @@ function literalLoaderConfig(): Plugin {
     enforce: 'pre',
     transform(code, id) {
       const normalizedId = id.split('?', 1)[0]?.replaceAll('\\', '/')
-      if (!normalizedId?.endsWith('/vendor/loader/lib/index.js')) return
+      if (!normalizedId || !/\/vendor\/loader\/lib\/(?:index|browser)\.js$/.test(normalizedId)) return
       const first = code.indexOf(evaluator)
       if (first < 0 || code.indexOf(evaluator, first + evaluator.length) >= 0) {
         throw new Error('desktop WebView expected exactly one vendored Loader config evaluator')

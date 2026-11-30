@@ -13,4 +13,5 @@ const shared = {
 
 export default defineConfig([
   { ...shared, entry: ['lib/types/index.js'] },
+  { ...shared, platform: 'browser', entry: ['lib/types/browser.js'] },
 ])
