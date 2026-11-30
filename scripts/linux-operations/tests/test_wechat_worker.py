@@ -175,7 +175,7 @@ class WorkerTests(unittest.TestCase):
         receipt_path = self.root / 'adhoc' / 'receipts' / path.name
         receipt = worker.document(receipt_path)
         self.assertEqual(receipt['state'], 'prepared')
-        self.assertIn(receipt['draft_provenance']['token'], surface['draft'])
+        self.assertIn(receipt[worker.CHAT_DRAFT_OWNERSHIP_FIELD]['token'], surface['draft'])
         def expired():
             return (job['expires_at'] + 1) / 1000
 

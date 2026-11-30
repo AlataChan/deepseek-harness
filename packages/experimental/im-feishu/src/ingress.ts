@@ -299,7 +299,8 @@ export class IngressService implements IngressDurableAcceptor {
         const stage3Command = record.status === 'received' && this.publication !== undefined
           && parseStage3Command(record.prompt) !== undefined
         const tenantBusy = record.status === 'received' && occupiedTenants.has(record.targetTenantId)
-        if (!ownerCommand && !stage3Command && !(isGroupDelivery && record.status === 'received')
+        // An older unknown group request must not block settlement of another admitted group task.
+        if (!ownerCommand && !stage3Command && !isGroupDelivery
           && (blocked.has(conversation) || tenantBusy)) continue
         if (record.status === 'received' || record.status === 'in_flight' || record.status === 'unknown') {
           const client = await this.clientProvider.getClient(parseTargetTenantId(record.targetTenantId))
@@ -327,7 +328,8 @@ export class IngressService implements IngressDurableAcceptor {
               let outcome = delivery.reconciliation
               const command = routeCommandOf(currentRecord.prompt)
               // A non-queued reservation without a receipt is the one case the same delivery is submitted again.
-              if (outcome.state === 'reserved' && outcome.queued !== true && command === undefined) {
+              if (outcome.state === 'reserved' && outcome.queued !== true && command === undefined
+                && !blocked.has(conversation)) {
                 const groupAudience = isGroupDelivery ? await this.fetchGroupAudience() : undefined
                 const accepted = await client.submitDelivery({
                   deliveryKey: record.deliveryKey, requestId: record.requestId, operatorId: record.operatorId,

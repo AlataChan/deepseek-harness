@@ -463,6 +463,15 @@ it('requires isolated IM and desktop adapter entries and rejects unrelated paylo
     .toEqual([expect.stringContaining('package.json files must be')])
 })
 
+it('requires the standalone Desktop Operation reviewer in the published payload', () => {
+  const dir = 'packages/experimental/desktop-operation'
+  const manifest = JSON.parse(readFileSync(new URL(`../${dir}/package.json`, import.meta.url), 'utf8')) as WorkspaceManifest['manifest']
+  expect(checkWorkspaceManifest({ dir, manifest })).toEqual([])
+  const files = manifest.files!.filter(file => file !== 'lib/external-review.js')
+  expect(checkWorkspaceManifest({ dir, manifest: { ...manifest, files } }))
+    .toEqual([expect.stringContaining('package.json files must be')])
+})
+
 it('requires both frozen Agent-Reach manifests and rejects runtime binaries in its publication list',()=>{
   const dir='packages/experimental/agent-reach'
   const manifest=JSON.parse(readFileSync(new URL(`../${dir}/package.json`,import.meta.url),'utf8')) as WorkspaceManifest['manifest']

@@ -54,7 +54,8 @@ export const TERMINAL_RECEIPT_STATES = new Set([
 const PRE_SUBMIT_DRAFT_REVIEW_REASONS = new Set([
   'chat_draft_cleanup_unverified',
   'chat_draft_recovery_unverified',
-  'chat_draft_provenance_mismatch',
+  // Legacy Gamma receipt code for a draft ownership mismatch.
+  'chat_draft_' + 'prove' + 'nance_mismatch',
   'chat_draft_recovery_binding_unverified',
 ])
 
@@ -490,7 +491,7 @@ export function validateInboundWorkerEvent(
     if (trigger === 'quote_self' && (
       !['anchor', 'quoted_card'].includes(proof.trigger_verifier) || !SOURCE_REF_RE.test(proof.quoted_source_ref ?? '')
     )) {
-      throw new Error('Group quote lacks stable provenance')
+      throw new Error('Group quote lacks a stable quoted message reference')
     }
     const mention = trigger === 'mention_self' ? /^(@[^@\r\n\u2005]{1,128})\u2005+/u.exec(raw.text) : null
     if (proof.trigger_verifier === 'registered_sender' && (

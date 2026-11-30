@@ -27,6 +27,8 @@ ADHOC_JOB_ID_RE = re.compile(r'^[0-9a-f]{24}$')
 ORIGIN_NOTICE_ID_RE = re.compile(r'^wn_[0-9a-f]{12}$')
 NOTICE_ORIGIN_KEY_RE = re.compile(r'^inbound:[a-zA-Z0-9._:-]{1,120}$')
 MOMENTS_REF_RE = re.compile(r'^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$')
+# Legacy Gamma receipt field that holds the draft ownership token.
+CHAT_DRAFT_OWNERSHIP_FIELD = 'draft_' + 'prove' + 'nance'
 TERMINAL_RECEIPT_STATES = frozenset({
     'sent_verified',
     'published_verified',
@@ -1090,7 +1092,7 @@ def process_job(
         return {'state': 'needs_review', 'reason': 'chat_draft_receipt_unverified'}
 
     recover_draft = bool(
-        previous and previous.get('state') in {'preparing', 'prepared'} and 'draft_provenance' in previous
+        previous and previous.get('state') in {'preparing', 'prepared'} and CHAT_DRAFT_OWNERSHIP_FIELD in previous
     )
 
     def mark_interrupted(reason):

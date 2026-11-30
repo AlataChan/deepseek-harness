@@ -31,11 +31,11 @@
     "lib/client.js",
     "cordis.patch.yml",
     "lib/supervisor.js",
+    "lib/external-review.js",
     "preset/**",
     "native/LICENSE",
     "native/PIN.json",
-    "lib/types/**/*.d.ts",
-    "lib/external-review.js"
+    "lib/types/**/*.d.ts"
   ],
   "scripts": {
     "bundle": "tsc -b tsconfig.json && tsdown"

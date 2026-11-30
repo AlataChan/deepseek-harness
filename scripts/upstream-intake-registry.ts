@@ -413,6 +413,8 @@ export const PATCHES: readonly PatchEntry[] = [
   { path: 'docs/plans/2026-09-14-commerce-merchant-mode.md', klass: 'A', reason: 'Replaces obsolete proposed API examples with a bilingual navigation entry to the preserved historical design.' },
   { path: 'docs/plans/2026-09-14-commerce-merchant-mode.zh.md', klass: 'A', reason: 'Replaces obsolete proposed API examples with a bilingual navigation entry to the preserved historical design.' },
   { path: 'docs/plans/2026-09-14-commerce-merchant-mode.i18n.yaml', klass: 'A', reason: 'Replaces obsolete proposed API examples with a bilingual navigation entry to the preserved historical design.' },
+  { path: 'apps/cli/src/process-shutdown.ts', klass: 'A', reason: 'Opt-in IM daemon profiles register a bounded shutdown grace period and a failure exit code for incomplete drain.' },
+  { path: 'packages/boot/cmdline/src/index.ts', klass: 'A', reason: 'Expose scoped shutdown grace and drain failure reporting to supervised profile plugins.' },
   { path: 'apps/cli/src/profile-boot.ts', klass: 'A', reason: 'Synchronous terminal restoration on fatal error and dynamic SIGHUP listener switching for DSH_DETACHED terminal ownership.' },
   { path: 'packages/boot/app-boot/src/index.ts', klass: 'A', reason: 'Exports terminal restore controller and synchronous preReport hook in installFailLoud for terminal surfaces.' },
   { path: 'packages/test-support/session-snapshot/src/manifest.ts', klass: 'A', reason: 'Registers the shipped tui profile in SnapshotProfile for recorded session snapshot verification.' },

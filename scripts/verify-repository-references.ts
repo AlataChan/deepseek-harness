@@ -1,9 +1,8 @@
 /**
  * Reject maintained references to repository commits and the disallowed organization URL.
- * The runtime-consumer audit pins one immutable commit in an exported string literal.
- * That literal is the only maintained exception: other identifiers in the same file,
- * abbreviated or wrapped forms of the pin, and raw commits in intake `sourceChanges`
- * stay rejected. Absent objects in a shallow clone still cannot match.
+ * The runtime-consumer audit's qualified baseline and the installer publisher's
+ * generated commit fields carry machine-readable release state. Only those literal
+ * values are exempt. Absent objects in a shallow clone cannot match.
  */
 
 import { execFileSync } from 'node:child_process'
@@ -63,6 +62,33 @@ function baselinePinSpans(file: string, source: string): Array<{ start: number; 
   return spans
 }
 
+/** Source spans of the publisher's macOS and Windows revision fields. */
+function installerCommitSpans(file: string, source: string): Array<{ start: number; end: number }> {
+  if (file !== 'octopus-homepage/site/downloads.js') return []
+  const parsed = ts.createSourceFile(file, source, ts.ScriptTarget.Latest, true, ts.ScriptKind.JS)
+  const spans: Array<{ start: number; end: number }> = []
+  for (const statement of parsed.statements) {
+    if (!ts.isVariableStatement(statement) || (statement.declarationList.flags & ts.NodeFlags.Const) === 0) continue
+    for (const declaration of statement.declarationList.declarations) {
+      if (!ts.isIdentifier(declaration.name) || declaration.name.text !== 'installers') continue
+      const installers = declaration.initializer
+      if (installers === undefined || !ts.isObjectLiteralExpression(installers)) continue
+      for (const platform of installers.properties) {
+        if (!ts.isPropertyAssignment(platform) || !ts.isStringLiteral(platform.name)) continue
+        if (platform.name.text !== 'macos' && platform.name.text !== 'windows') continue
+        if (!ts.isObjectLiteralExpression(platform.initializer)) continue
+        for (const field of platform.initializer.properties) {
+          if (!ts.isPropertyAssignment(field) || !ts.isStringLiteral(field.name) || field.name.text !== 'commit') continue
+          const value = field.initializer
+          if (!ts.isStringLiteral(value) || !/^[\da-f]{10}$/.test(value.text)) continue
+          spans.push({ start: value.getStart(parsed), end: value.end })
+        }
+      }
+    }
+  }
+  return spans
+}
+
 /** One prohibited reference in a maintained source file. */
 export interface RepositoryReference {
   /** Repository-relative path, with forward slashes. */
@@ -82,7 +108,7 @@ function isMaintained(file: string): boolean {
  * @param file - Repository-relative path used in diagnostics and exclusions.
  * @param source - File text or a symlink's stored target.
  * @param commits - Lowercase, unambiguous full or abbreviated commit identifiers.
- * @returns One finding per line and reference kind; digests, other Git object types, and the audit pin literal are accepted.
+ * @returns One finding per line and reference kind. The audit baseline and generated installer revisions are accepted.
  */
 export function findRepositoryReferences(
   file: string,
@@ -90,7 +116,7 @@ export function findRepositoryReferences(
   commits: ReadonlySet<string>,
 ): RepositoryReference[] {
   if (!isMaintained(file)) return []
-  const pins = baselinePinSpans(file, source)
+  const pins = [...baselinePinSpans(file, source), ...installerCommitSpans(file, source)]
   const references: RepositoryReference[] = []
   let offset = 0
   for (const [index, line] of source.split('\n').entries()) {

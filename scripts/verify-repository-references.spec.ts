@@ -228,6 +228,38 @@ describe('maintained repository reference policy', () => {
     expect([...found].sort((a, b) => site(a).localeCompare(site(b)))).toEqual(expected)
   })
 
+  it('accepts only generated macOS and Windows installer revision literals', () => {
+    const file = 'octopus-homepage/site/downloads.js'
+    const commit = 'abcdef1234'
+    const full = commit + '0'.repeat(30)
+    const source = [
+      'const installers = {',
+      `  "macos": { "commit": "${commit}" },`,
+      `  "windows": { "commit": "${commit}" },`,
+      `  "linux": { "commit": "${commit}" },`,
+      '}',
+      `// ${commit}`,
+      `const other = { "macos": { "commit": "${commit}" } }`,
+      `const installers = { "macos": { "label": "${commit}" } }`,
+      `const installers = { "macos": { "commit": "${full}" } }`,
+      `const installers = { "macos": { "commit": "${commit}" + "" } }`,
+      `const installers = { "macos": { commit: "${commit}" } }`,
+      `const installers = { macos: { "commit": "${commit}" } }`,
+      `let installers = { "macos": { "commit": "${commit}" } }`,
+      `const installers = { "macos": [{ "commit": "${commit}" }] }`,
+      `const installers = { "macos": { "nested": { "commit": "${commit}" } } }`,
+    ].join('\n')
+    const commits = new Set([commit, full])
+    const lines = [4, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+    expect(findRepositoryReferences(file, source, commits)).toEqual(
+      lines.map(line => ({ file, line, kind: 'commit-hash' })),
+    )
+    const otherFile = 'octopus-homepage/site/site.js'
+    expect(findRepositoryReferences(otherFile, source, commits)).toEqual(
+      [2, 3, ...lines].map(line => ({ file: otherFile, line, kind: 'commit-hash' })),
+    )
+  })
+
   it('accepts distinct organization names and excludes the frozen and vendored paths', () => {
     expect(findRepositoryReferences('source.md', `${organizationUrl}-tools/project`, new Set())).toEqual([])
     expect(findRepositoryReferences('vendor/project/source.md', organizationUrl, new Set())).toEqual([])

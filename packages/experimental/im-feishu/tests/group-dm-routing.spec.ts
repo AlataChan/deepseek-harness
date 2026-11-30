@@ -9,7 +9,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { chmod, mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import AgentLoop from '@deepseek-ai/dsh-agent-loop'
 import { mountAgentLoopTestDependencies } from '@deepseek-ai/dsh-agent-loop-testkit'
@@ -227,6 +227,8 @@ function createMockAdapter(replyText: string, onCall: () => void): LlmAdapter {
   return new MockM4Adapter()
 }
 
+type SubmitResult = ReturnType<ReturnType<typeof createInProcessTenantClient>['submitDelivery']>
+
 interface HarnessOptions {
   readonly target: DispatchTarget
   readonly replyText?: string | undefined
@@ -236,6 +238,7 @@ interface HarnessOptions {
   readonly privateBindings?: GroupToDmRawConfig['privateBindings'] | undefined
   readonly includeTeam?: boolean | undefined
   readonly privateDmVerifier?: PrivateDmVerifier | undefined
+  readonly submitInterceptor?: (next: () => SubmitResult) => SubmitResult
   readonly settleResultInterceptor?: (
     params: Parameters<NonNullable<ReturnType<typeof createInProcessTenantClient>['settleResult']>>[0],
     next: () => ReturnType<NonNullable<ReturnType<typeof createInProcessTenantClient>['settleResult']>>,
@@ -383,7 +386,12 @@ async function mountHarness(options: HarnessOptions) {
       maxOutboxAttempts: 5,
     },
     ingressStorage,
-    { getClient: async () => inProcessClient },
+    { getClient: async () => ({
+      ...inProcessClient,
+      submitDelivery: params => options.submitInterceptor
+        ? options.submitInterceptor(() => inProcessClient.submitDelivery(params))
+        : inProcessClient.submitDelivery(params),
+    }) },
     replySender,
     {
       appId: APP_ID,
@@ -444,6 +452,56 @@ describe('M4 Slice 1: opt-in group-to-requester private DM delivery with typed D
     expect(formatDispatchTargetLabel(agent)).toContain('assistant-qinghe')
     expect(formatDispatchTargetLabel(team)).toContain('document')
     expect(formatDispatchTargetLabel(flow)).toContain(QINGHE_CHECKLIST_WORKFLOW_ID)
+  })
+
+  it('delivers a completed group task behind an older unknown request from the same sender', async () => {
+    let submissions = 0
+    const h = await mountHarness({
+      target: {
+        kind: 'flow',
+        workflowId: QINGHE_CHECKLIST_WORKFLOW_ID,
+        workflowVersion: QINGHE_CHECKLIST_WORKFLOW_VERSION,
+      },
+      async submitInterceptor(next) {
+        submissions += 1
+        if (submissions === 1) throw new Error('Tenant connection lost before receipt')
+        return next()
+      },
+    })
+    try {
+      const stale = await h.ingress.handleIncomingMessage(makeGroupMessage({
+        senderId: ALICE.value,
+        text: '@_user_1 请帮我核对申报清单',
+        eventId: 'evt-group-unknown-before-receipt',
+      }))
+      await expect(h.ingress.dispatchPending()).rejects.toThrow('One or more tenant deliveries')
+      expect(h.ingressStorage.getDelivery(stale.deliveryKey)?.status).toBe('unknown')
+
+      const fresh = await h.ingress.handleIncomingMessage(makeGroupMessage({
+        senderId: ALICE.value,
+        text: '@_user_1 请重新核对申报清单',
+        eventId: 'evt-group-after-unknown',
+      }))
+      await vi.waitFor(async () => {
+        await h.ingress.dispatchPending()
+        expect(h.ingressStorage.getDelivery(fresh.deliveryKey)).toMatchObject({
+          status: 'completed',
+          outboxStatus: 'sent',
+          outboxDestinationChatId: ALICE_DM_CHAT_ID,
+          groupNotice: { state: 'sent', chatId: GROUP_CHAT_ID },
+        })
+      })
+
+      expect(submissions).toBe(2)
+      expect(h.getLlmCalls()).toBe(1)
+      expect(h.ingressStorage.getDelivery(stale.deliveryKey)).toMatchObject({
+        status: 'unknown', outboxAttempts: 0,
+      })
+      expect(h.sentMessages.filter(message => message.chatId === ALICE_DM_CHAT_ID)).toHaveLength(1)
+      expect(h.sentMessages.filter(message => message.chatId === GROUP_CHAT_ID)).toHaveLength(1)
+    } finally {
+      await h.dispose()
+    }
   })
 
   it('routes paired group @mention through DispatchTarget=flow to requester DM only, posts bounded group notice, and deduplicates duplicates', async () => {
