@@ -61,6 +61,49 @@ export interface PrivateDmVerifier {
   }): Promise<{ readonly verified: boolean; readonly reason?: string | undefined }>
 }
 
+/** Optional opt-in first-DM self-service pairing and owner access-decision intake hook. */
+export interface FirstDmPairingIntake {
+  /**
+   * Inspect an authenticated Feishu `p2p` message that has no active operator binding before the
+   * default unbound rejection runs. Returning `handled: true` settles the event without queueing
+   * a model delivery.
+   * @param event - Normalized inbound Feishu `p2p` message already checked for size and time window.
+   * @param deliveryKey - Canonical ingress delivery key.
+   * @returns Whether intake handled the event, along with its request identifier and dedupe flag.
+   */
+  handleUnboundPrivateDm(
+    event: IncomingImMessage,
+    deliveryKey: string,
+  ): Promise<
+    | { readonly handled: false }
+    | { readonly handled: true; readonly requestId: string; readonly duplicate: boolean }
+  >
+  /**
+   * Inspect an already-bound Feishu `p2p` message for revoked pairing guards or owner access
+   * approval/denial text commands before queueing a model delivery.
+   * @param event - Normalized inbound Feishu `p2p` message matching an active operator binding.
+   * @param deliveryKey - Canonical ingress delivery key.
+   * @param binding - Matched active operator binding.
+   * @returns Handled command result, fail-closed rejection reason, or pass-through.
+   */
+  handleBoundPrivateDm(
+    event: IncomingImMessage,
+    deliveryKey: string,
+    binding: OperatorBindingRecord,
+  ): Promise<
+    | { readonly handled: false; readonly rejectedReason?: undefined }
+    | { readonly handled: false; readonly rejectedReason: string }
+    | { readonly handled: true; readonly requestId: string; readonly duplicate: boolean }
+  >
+  /**
+   * Optional synchronization hook invoked when an administrator revokes an operator binding
+   * through `IngressService.revokeBinding`.
+   * @param binding - Revoked operator binding record.
+   * @returns Completion after synchronizing durable private DM revocation state.
+   */
+  onOperatorBindingRevoked?(binding: OperatorBindingRecord): Promise<void>
+}
+
 /** Tenant client lookup must validate deployed socket ownership before connecting. */
 export interface TenantIpcClientProvider {
   /**
@@ -112,13 +155,15 @@ export class IngressService implements IngressDurableAcceptor {
    * @param groupAudienceLookup - Optional authoritative group membership lookup.
    * @param publication - Optional Stage 3 publication bridge.
    * @param privateDmVerifier - Optional provider-backed 1:1 `p2p` destination verifier.
+   * @param firstDmPairingIntake - Optional opt-in first-DM self-service pairing and approval hook.
    */
   constructor(config: IngressConfig, private readonly ingressStorage: IngressStorage,
     private readonly clientProvider: TenantIpcClientProvider, private readonly replySender: ImReplySender,
     private readonly projectGroup?: RegisteredGroupRoute,
     private readonly groupAudienceLookup?: GroupAudienceLookup,
     private readonly publication?: PublicationIngressBridge,
-    private readonly privateDmVerifier?: PrivateDmVerifier) {
+    private readonly privateDmVerifier?: PrivateDmVerifier,
+    private readonly firstDmPairingIntake?: FirstDmPairingIntake) {
     this.config = ingressConfigSchema.parse(config)
   }
 
@@ -166,8 +211,25 @@ export class IngressService implements IngressDurableAcceptor {
         }
       }
       const binding = this.bindingFor(key)
-      if (!binding) throw new Error('No active operator binding for this message')
+      if (!binding) {
+        if (event.provider === 'feishu' && event.chatType === 'p2p' && this.firstDmPairingIntake) {
+          const paired = await this.firstDmPairingIntake.handleUnboundPrivateDm(event, key)
+          if (paired.handled) {
+            return { deliveryKey: key, requestId: paired.requestId, duplicate: paired.duplicate }
+          }
+        }
+        throw new Error('No active operator binding for this message')
+      }
       if (event.chatType === 'p2p') {
+        if (event.provider === 'feishu' && this.firstDmPairingIntake) {
+          const inspected = await this.firstDmPairingIntake.handleBoundPrivateDm(event, key, binding)
+          if (inspected.handled) {
+            return { deliveryKey: key, requestId: inspected.requestId, duplicate: inspected.duplicate }
+          }
+          if (inspected.rejectedReason !== undefined) {
+            throw new Error(inspected.rejectedReason)
+          }
+        }
         await this.ingressStorage.recordVerifiedChatType(binding.bindingKey, 'p2p')
       }
       const existing = this.ingressStorage.getDelivery(key)
@@ -879,12 +941,30 @@ export class IngressService implements IngressDurableAcceptor {
         }
       }
       await this.publication?.notifyBindingRevoked(binding)
+      await this.firstDmPairingIntake?.onOperatorBindingRevoked?.(binding)
       for (const delivery of matching) {
         if (delivery.status === 'in_flight' || delivery.status === 'unknown') {
           const client = await this.clientProvider.getClient(parseTargetTenantId(binding.targetTenantId))
           await client.cancelDelivery(delivery.deliveryKey)
         }
       }
+    })
+  }
+
+  /**
+   * Persist a newly verified active private-DM operator binding through the serialized binding
+   * queue. Refuses to overwrite or reactivate any previously revoked binding row.
+   *
+   * @param binding - Verified active operator binding to store.
+   * @returns Resolution after durable persistence.
+   */
+  activatePairedBinding(binding: OperatorBindingRecord): Promise<void> {
+    return this.bindingOperation(async () => {
+      const existing = this.ingressStorage.getBinding(binding.bindingKey)
+      if (existing && existing.revokedAt !== null) {
+        throw new Error('Cannot reactivate a revoked operator binding')
+      }
+      await this.ingressStorage.putBinding(binding)
     })
   }
 

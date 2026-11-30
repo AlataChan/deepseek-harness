@@ -425,6 +425,23 @@ export class TaskAuthority {
   }
 
   /**
+   * Read the immutable bound assistant route owned by this authority.
+   * @returns Configured private assistant route.
+   */
+  boundRoute(): BoundAssistantRoute {
+    return this.route
+  }
+
+  /**
+   * List canonical `personKey` values for all currently authorized project owners.
+   * @returns Copy of the current durable owner keys.
+   */
+  ownerPersonKeys(): readonly string[] {
+    const existing = this.grants.get(this.share.projectCode)
+    return existing ? [...existing.owners] : []
+  }
+
+  /**
    * Inspect current durable owners, active readers, and owner-revoked readers for a verified owner.
    * @param actor - Verified current project owner.
    * @returns Copy of the current durable grant sets.

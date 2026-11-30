@@ -56,6 +56,7 @@ import {
   type SupportedStandingTeamId,
 } from './dispatch-target.ts'
 import { groupDmDomainSpec, GroupDmRouter } from './group-dm-routing.ts'
+import { firstDmPairingDomainSpec, SelfServicePairingService } from './first-dm-pairing.ts'
 import {
   ScheduledDispatchController,
   scheduledDispatchDomainSpec,
@@ -702,6 +703,19 @@ export async function apply(ctx: Context, rawConfig: RuntimePluginRawConfig): Pr
     await service.resumePendingFlows()
     // A stopped process can leave an admitted receipt after the session log already records the abort.
     await service.settleDurableReceipts()
+    if (config.groupToDm?.enabled && config.groupToDm.selfServicePairing && tasks && groupDmRouter) {
+      const primaryOperatorId = config.operatorIds[0]
+      if (primaryOperatorId === undefined) throw new Error('Self-service pairing requires at least one configured operatorId')
+      const pairingService = new SelfServicePairingService({
+        domain: await facility.open(firstDmPairingDomainSpec),
+        tasks,
+        groupDm: groupDmRouter,
+        defaultOperatorId: primaryOperatorId,
+        targetTenantId: config.tenantId,
+        accessRequestTtlMs: config.groupToDm.accessRequestTtlMs,
+      })
+      service.attachSelfServicePairing(pairingService)
+    }
     if (config.scheduledDispatches?.enabled && scheduleService && config.assistant && config.project) {
       const configuredGroupChats = [
         ...(config.team?.groupChatId ? [config.team.groupChatId] : []),

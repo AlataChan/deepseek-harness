@@ -115,6 +115,7 @@ export {
   type IngressConfig,
   type ImReplySender,
   type PrivateDmVerifier,
+  type FirstDmPairingIntake,
   ingressConfigSchema,
 } from './ingress.ts'
 
@@ -532,3 +533,28 @@ export {
   type ScheduledOutboundSink,
   type ScheduledTargetExecutor,
 } from './scheduled-dispatch.ts'
+
+export {
+  FIRST_DM_PAIRING_DOMAIN_NAME,
+  FIRST_DM_PAIRING_SCHEMA_VERSION,
+  accessRequestStatusSchema,
+  accessRequestRecordSchema,
+  processedPairingOutcomeSchema,
+  processedPairingEventSchema,
+  firstDmPairingDomainSpec,
+  parseAccessRequestCommand,
+  parseOwnerAccessDecisionCommand,
+  buildAccessRequestApprovalCard,
+  buildAccessRequestSettledCard,
+  SelfServicePairingService,
+  type AccessRequestStatus,
+  type AccessRequestRecord,
+  type ProcessedPairingOutcome,
+  type ProcessedPairingEventRecord,
+  type PersistPairedOperatorBindingInput,
+  type FirstDmPairingGatewayDeps,
+  type UnboundDmPairingResult,
+  type BoundDmPairingResult,
+  type AccessRequestDecisionResult,
+  type SelfServicePairingServiceOptions,
+} from './first-dm-pairing.ts'

@@ -21,15 +21,23 @@ import type {} from '@deepseek-ai/dsh-cmdline'
 import { DomainFacility } from '@deepseek-ai/dsh-storage-domain'
 import { SqliteStorageBackend } from '@deepseek-ai/dsh-storage-sqlite'
 import { DingTalkTransport, type DingTalkTransportDependencies } from '@deepseek-ai/dsh-experimental-im-dingtalk'
-import { IngressStorage, ingressDomainSpec, operatorBindingSchema, type OperatorBindingRecord } from './storage.ts'
+import {
+  encodeOperatorBindingKey,
+  IngressStorage,
+  ingressDomainSpec,
+  operatorBindingSchema,
+  type OperatorBindingRecord,
+} from './storage.ts'
 import {
   IngressService,
+  type FirstDmPairingIntake,
   type GroupAudienceLookup,
   type ImReplySender,
   type PrivateDmVerifier,
   type TenantDeliveryClient,
   type TenantIpcClientProvider,
 } from './ingress.ts'
+import type { FirstDmPairingGatewayDeps } from './first-dm-pairing.ts'
 import {
   imChannelConfigSchema,
   runIngressDispatchPass,
@@ -37,7 +45,7 @@ import {
 import { emitFatalDiagnostic, formatRedactedDiagnosticError } from './fatal-diagnostics.ts'
 import { isRecoverableWriterBusy, type TenantIpcClient, type TenantRuntimeIpcHandler } from './ipc.ts'
 import { InteractionIngress, interactionIngressConfigSchema, publishedInteractionDomain } from './interaction-ingress.ts'
-import { CardConsumers, type CardChannelService, type NormalizedFeishuCardAction } from './card-channel.ts'
+import { CardConsumers, type CardCallbackResult, type CardChannelService, type NormalizedFeishuCardAction } from './card-channel.ts'
 import { DurableHeadlessCardChannel } from './headless-card-channel.ts'
 import { releaseAfterQuiescence } from './shutdown-barrier.ts'
 import { ImWriterLease } from './writer-lease.ts'
@@ -592,6 +600,7 @@ export async function apply(
     const dingtalkDeps = deps.dingtalk ?? externalFixture?.dingtalk
     const onIngressReady = deps.onIngressReady ?? externalFixture?.onIngressReady
 
+    let firstDmPairingCardHandler: ((action: NormalizedFeishuCardAction) => Promise<CardCallbackResult>) | undefined
     let sender = deps.replySender
     if (config.channel?.kind === 'feishu') {
       const { kind: _kind, ...settings } = config.channel
@@ -599,6 +608,12 @@ export async function apply(
         handleCardAction: (action: NormalizedFeishuCardAction) => {
           if (closed) return Promise.reject(new Error('IM single-daemon gateway is not accepting card callbacks'))
           const kind = action.actionValue.kind
+          if (kind === 'access_request') {
+            if (!firstDmPairingCardHandler) {
+              return Promise.resolve({ success: false, toast: '当前部署未启用私聊访问审批。' })
+            }
+            return firstDmPairingCardHandler(action)
+          }
           const isInteractionAction = kind === 'approval' || action.actionName?.startsWith('question_') === true
           if (isInteractionAction) {
             if (!interactions) {
@@ -637,6 +652,74 @@ export async function apply(
       verifyPrivateDmChat: params => boundFeishu.verifyPrivateDmChat(params),
     } : undefined
 
+    const pairingService = runtime.getSelfServicePairing()
+    let firstDmPairingIntake: FirstDmPairingIntake | undefined
+    if (pairingService && boundFeishu && config.channel?.kind === 'feishu') {
+      const boundStorage = storage
+      const namespace = pairingService.expectedNamespace()
+      const pairingDeps: FirstDmPairingGatewayDeps = {
+        verifyPrivateDmChat: params => boundFeishu.verifyPrivateDmChat(params),
+        hasObservedGroupChat: chatId => boundStorage.hasObservedGroupChat(
+          namespace.provider, namespace.appId, namespace.tenantId, chatId,
+        ),
+        hasRevokedOperatorBinding: (candidates) => {
+          const allBindings = boundStorage.listBindings()
+          return candidates.some(candidate => allBindings.some(row => (
+            row.revokedAt !== null
+            && row.provider === candidate.provider
+            && row.appId === candidate.appId
+            && row.tenantId === candidate.tenantId
+            && row.senderId === candidate.value
+            && (row.senderFamily === undefined || row.senderFamily === candidate.family)
+          )))
+        },
+        persistOperatorBinding: async (binding) => {
+          if (!ingress) throw new Error('Ingress service is not initialized')
+          const bindingKey = encodeOperatorBindingKey(
+            binding.provider, binding.appId, binding.tenantId, binding.chatId, binding.senderId,
+          )
+          await ingress.activatePairedBinding({
+            bindingKey,
+            operatorId: binding.operatorId,
+            targetTenantId: binding.targetTenantId,
+            provider: binding.provider,
+            appId: binding.appId,
+            tenantId: binding.tenantId,
+            chatId: binding.chatId,
+            senderId: binding.senderId,
+            senderFamily: binding.senderFamily,
+            verifiedChatType: binding.verifiedChatType,
+            authorizedAt: new Date().toISOString(),
+            revokedAt: null,
+          })
+        },
+        sendDirectText: async (chatId, text) => {
+          const sent = await boundFeishu.sendTextMessage({ chatId, text })
+          return { messageId: sent.messageId }
+        },
+        sendDirectCard: async (chatId, card) => {
+          const sent = await boundFeishu.sendInteractiveCard(chatId, card)
+          return { messageId: sent.messageId }
+        },
+      }
+      firstDmPairingCardHandler = action => pairingService.handleCardAction(action, pairingDeps)
+      firstDmPairingIntake = {
+        handleUnboundPrivateDm: event => pairingService.handleUnboundPrivateDm(event, pairingDeps),
+        handleBoundPrivateDm: event => pairingService.handleBoundPrivateDm(event, pairingDeps),
+        onOperatorBindingRevoked: async (binding) => {
+          const groupDm = runtime.getGroupDmRouter()
+          if (!groupDm || binding.provider !== 'feishu') return
+          await groupDm.revokeBinding({
+            provider: 'feishu',
+            appId: binding.appId,
+            tenantId: binding.tenantId,
+            family: binding.senderFamily ?? 'open_id',
+            value: binding.senderId,
+          })
+        },
+      }
+    }
+
     ingress = new IngressService({
       maxStoredDeliveries: config.maxStoredDeliveries,
       maxPendingAdmissions: config.maxPendingAdmissions,
@@ -645,7 +728,7 @@ export async function apply(
       maxEventAgeMs: config.maxEventAgeMs,
       maxFutureSkewMs: config.maxFutureSkewMs,
       maxOutboxAttempts: config.maxOutboxAttempts,
-    }, storage, provider, sender, projectGroup, audienceLookup, undefined, privateDmVerifier)
+    }, storage, provider, sender, projectGroup, audienceLookup, undefined, privateDmVerifier, firstDmPairingIntake)
 
     if (config.interactions) {
       if (!feishuChannel) throw new GatewayConfigError('Interactive card publisher requires Feishu channel')

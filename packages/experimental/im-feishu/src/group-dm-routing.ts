@@ -143,13 +143,17 @@ export type GroupDmSendAuthorization =
  * member has no active verified private DM binding for the requested target.
  *
  * @param target - Configured dispatch target.
+ * @param selfServicePairing - When true, guides the member to pair on first DM or request access.
  * @returns Bounded Chinese pairing instruction containing zero private content.
  */
-export function formatUnpairedPairingGuidance(target: DispatchTarget): string {
+export function formatUnpairedPairingGuidance(target: DispatchTarget, selfServicePairing = false): string {
+  const instruction = selfServicePairing
+    ? '请先与机器人建立一对一私聊并发送任意消息完成自动配对（未获授权成员可在私聊中回复「申请访问」等待项目管理员审批），完成后再在群里重新 @机器人 发起任务。'
+    : '请先与机器人建立一对一私聊并完成管理员绑定后，再在群里重新 @机器人 发起任务。'
   return [
     '当前群任务需要通过发起人已验证的一对一私聊发送详细结果，群内不会输出私密正文。',
     `处理目标：${formatDispatchTargetLabel(target)}`,
-    '请先与机器人建立一对一私聊并完成管理员绑定后，再在群里重新 @机器人 发起任务。',
+    instruction,
   ].join('\n')
 }
 
@@ -413,6 +417,22 @@ export class GroupDmRouter {
   }
 
   /**
+   * Look up the current private DM binding record by canonical `personKey` within this router's namespace.
+   *
+   * @param canonicalPersonKey - Canonical person key from `personKey(...)`.
+   * @returns Binding record (active or revoked), or undefined if unpaired.
+   */
+  getBindingByPersonKey(canonicalPersonKey: string): PrivateDmBindingRecord | undefined {
+    const key = JSON.stringify([
+      this.expectedNamespace.provider,
+      this.expectedNamespace.appId,
+      this.expectedNamespace.tenantId,
+      canonicalPersonKey,
+    ])
+    return this.bindings.get(key)
+  }
+
+  /**
    * Look up the currently active verified private DM chat ID for a person in this namespace.
    *
    * @param person - Verified person identity.
@@ -507,7 +527,7 @@ export class GroupDmRouter {
         if (existing.mode === 'group_notice_only') {
           return {
             kind: 'pairing_guidance',
-            noticeText: existing.noticeText ?? formatUnpairedPairingGuidance(existing.target),
+            noticeText: existing.noticeText ?? formatUnpairedPairingGuidance(existing.target, this.config.selfServicePairing),
             dispatch: existing,
           }
         }
@@ -542,7 +562,7 @@ export class GroupDmRouter {
           return { kind: 'refuse', code: 'insufficient-identity', reason: denyReason }
         }
         const stamp = this.now().toISOString()
-        const noticeText = formatUnpairedPairingGuidance(target)
+        const noticeText = formatUnpairedPairingGuidance(target, this.config.selfServicePairing)
         const dispatch: GroupDmDispatchRecord = {
           deliveryKey: params.deliveryKey,
           groupChatId: params.identity.chatId,

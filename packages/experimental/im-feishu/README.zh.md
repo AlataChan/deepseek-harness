@@ -71,6 +71,7 @@ import * as runtimePlugin from '@deepseek-ai/dsh-experimental-im-feishu/runtime'
 | [`src/dispatch-target.ts`](src/dispatch-target.ts) | 类型化 `DispatchTarget` 联合类型（`agent`、`standing_team`、`flow`）与可选 `groupToDm` 配置模式 |
 | [`src/scheduled-dispatch.ts`](src/scheduled-dispatch.ts) | 可选周期 `@deepseek-ai/dsh-schedule` 到类型化 `DispatchTarget` 控制器及已验证 1:1 私聊投递 |
 | [`src/group-dm-routing.ts`](src/group-dm-routing.ts) | 持久化 `im_group_dm_routing` 绑定、发送前重验、有界群状态通知与不确定暂停 |
+| [`src/first-dm-pairing.ts`](src/first-dm-pairing.ts) | 经认证的首条私聊仅配对自助绑定与持久化项目管理员访问审批 |
 | [`src/approval-context.ts`](src/approval-context.ts) | 轮次作用域的原生与 PTC 工具审批上下文解析，遇畸变或已结算调用时安全失败 |
 
 runtime 持有正在执行的 delivery 时，即使提示词尚未能从持久日志读到，状态也保持 admitted。执行结束后，由 receipt 和关联的 Session 日志确定状态；恢复出的 receipt 若没有匹配提示词则保持 unknown，不自动重放。
@@ -137,6 +138,7 @@ runtime 持有正在执行的 delivery 时，即使提示词尚未能从持久�
 - **群聊快照读取** — 项目快照声明群内可读文件时，写入日志的任务提示会向 Lead 列出获准访问的路径。文件工具继续使用同一份允许列表。群聊中的显式 `新建` 会开启独立任务，已有的事实补问继续等待答复。
 - **可选群聊转私聊投递** — 启用 `groupToDm.enabled` 后，白名单群聊中的 `@机器人` 任务按类型化 `DispatchTarget`（`agent`、受支持的 `document` `standing_team` 或 `flow`）执行，详细结果仅发送至精确匹配发起人、租户/应用、目标及固定绑定版本的已验证 1:1（`p2p`）私聊。任何群聊 ID（源群或其他群）及未经平台 `p2p` 成员校验或持久入站 `p2p` 观测证实的裸配置行均会在发送前被拒绝。未绑定发起人会收到确定性拒绝或有界私聊配对指引，不调用模型。发送前若绑定过期、变更或撤销则安全失败；私聊发送确认时原子持久化运行时确认与有界群状态通知意图，重启可幂等补发且不重放私聊，而未确认的私聊或群通知发送保持 `unknown` 且不自动重放。未配置 `groupToDm` 时默认群聊路径保持不变。
 - **可选周期定时投递** — 启用 `scheduledDispatches.enabled` 后，`im-runtime` 通过 `registerOccurrenceDispatcher` 将配置的周期规则对账到 `@deepseek-ai/dsh-schedule`，触发时固定已提交项目快照版本，按规范触发键在重启间幂等执行一次类型化 `DispatchTarget`（`agent`、受支持的 `document` `standing_team` 或 `flow`），发送前重新校验项目授权、未撤销的私聊绑定版本与平台实时 1:1 `p2p` 成员身份，并在发送结果不明时将记录保持在 `uncertain` 而不自动重放。未配置 `scheduledDispatches` 时既有定时任务与 IM 路由保持不变。
+- **首条私聊自助配对与管理员访问审批** — 当 `groupToDm.enabled` 与 `groupToDm.selfServicePairing`（默认 `true`）均启用时，已持有活跃项目授权（`owner` 或 `reader`）的成员发来经认证的首条飞书 `p2p` 私聊仅完成配对且不触发模型执行，实时校验 1:1 `p2p` 成员后同时持久化 `GroupDmRouter` 与 `IngressStorage` 绑定以供后续私聊与白名单群任务跨重启复用，且普通消息绝不覆盖既有活跃配对会话。尚未获得项目授权的成员不会触发模型或看到任何项目内容，仅收到有界脱敏指引，并可回复 `申请访问`（`申请权限` / `/request-access`）创建受 `groupToDm.accessRequestTtlMs` 限制且可跨重启恢复的 `AccessRequestRecord`；仅当前在任项目管理员（`owner`）可通过飞书交互卡片（`kind: 'access_request'`）或管理员私聊指令（`审批通过 <requestId>` / `审批拒绝 <requestId>`）完成审批，复用 `TaskAuthority.enrollReader`。被显式撤销的配对绝不会在新私聊、重放、重启加载或操作员变更时静默重新激活。
 - **限额与轮询来自部署配置** — 就绪轮询间隔（`connectionStatusPollIntervalMs`）、启动、发送与关闭超时均为经验证的配置字段。入口限制保留记录数、提示词和回复字节数、消息时效及发送次数。
 - **Phase 2 默认安全失败与 SDK 终态失败** — 未配置的卡片接收器、过期操作或畸变载荷安全失败并提示警告。SDK 连接耗尽或永久失败使传输通道进入终态，需要重新创建实例。
 - **审批权限显式配置** — 默认运行时不通过 IPC 暴露审批参数。可选交互回答器要求精确的实时请求身份、当前已认证绑定和单次持久决定；带时限的结构化问题交由其他回答器处理或失败关闭。

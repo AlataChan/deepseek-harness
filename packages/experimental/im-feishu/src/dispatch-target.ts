@@ -82,6 +82,13 @@ export const groupToDmConfigSchema = z.object({
   unpairedPolicy: z.enum(['pairing_guidance', 'refuse']).default('pairing_guidance'),
   /** When true, posts a bounded group-safe status notice after private DM delivery confirms. */
   groupStatusNotice: z.boolean().default(true),
+  /**
+   * When true, authenticated first-DM `p2p` intake pairs granted participants without executing
+   * the model and offers a bounded owner-approved access-request path for ungranted participants.
+   */
+  selfServicePairing: z.boolean().default(true),
+  /** Expiration window in milliseconds for pending ungranted access requests. */
+  accessRequestTtlMs: z.number().int().positive().max(2_147_483_647).default(86_400_000),
 }).strict().refine(
   config => config.privateBindings.every(entry => entry.dmChatId !== config.groupChatId),
   'Group-to-DM private binding dmChatId must not equal the source groupChatId',

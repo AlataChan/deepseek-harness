@@ -40,6 +40,7 @@ import type { PublicationActionRequest, PublicationActionResponse } from './publ
 import type { RuntimePublicationService } from './publication-runtime.ts'
 import { isSupportedStandingTeamId, SUPPORTED_STANDING_TEAM_IDS, type DispatchTarget } from './dispatch-target.ts'
 import type { GroupDmRouter } from './group-dm-routing.ts'
+import type { SelfServicePairingService } from './first-dm-pairing.ts'
 import type {
   ScheduledDispatchController,
   ScheduledOutboundSink,
@@ -182,6 +183,7 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
   private scheduledController: ScheduledDispatchController | undefined
   private pendingScheduledSink: ScheduledOutboundSink | undefined
   private detachScheduledSinkFn: (() => void) | undefined
+  private selfServicePairingService: SelfServicePairingService | undefined
   private closing?: Promise<void>
   private backgroundFailure: Error | undefined
 
@@ -225,6 +227,33 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
   /** Optional opt-in M4 scheduled dispatch controller exposed for local administration and testing. */
   get scheduledDispatches(): ScheduledDispatchController | undefined {
     return this.scheduledController
+  }
+
+  /**
+   * Attach the durable first-DM self-service pairing and owner approval service owned by this runtime.
+   *
+   * @param service - Reconciled self-service pairing service.
+   */
+  attachSelfServicePairing(service: SelfServicePairingService): void {
+    this.selfServicePairingService = service
+  }
+
+  /**
+   * Read the opt-in first-DM self-service pairing service when configured on this runtime.
+   *
+   * @returns Active self-service pairing service, or undefined when disabled.
+   */
+  getSelfServicePairing(): SelfServicePairingService | undefined {
+    return this.selfServicePairingService
+  }
+
+  /**
+   * Read the opt-in group-to-requester private DM router when configured on this runtime.
+   *
+   * @returns Active group-to-DM router, or undefined when disabled.
+   */
+  getGroupDmRouter(): GroupDmRouter | undefined {
+    return this.groupDm
   }
 
   /**
