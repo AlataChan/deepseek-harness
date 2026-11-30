@@ -1,15 +1,19 @@
-import { mkdtemp, realpath, rm } from 'node:fs/promises'
+import { chmod, mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import AgentRegistry from '@deepseek-ai/dsh-agent'
+import AgentLoop from '@deepseek-ai/dsh-agent-loop'
+import { mountAgentLoopTestDependencies } from '@deepseek-ai/dsh-agent-loop-testkit'
+import { LlmAdapter, type GenerateOptions, type StreamChunk } from '@deepseek-ai/dsh-llm'
 import SchedulePlugin, {
   ScheduleId,
   type ScheduleOccurrenceDispatchContext,
   type ScheduleService,
 } from '@deepseek-ai/dsh-schedule'
 import SessionStore from '@deepseek-ai/dsh-session'
+import JsonlSessionPersistence from '@deepseek-ai/dsh-session-persistence-jsonl'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import Storage from '@deepseek-ai/dsh-storage'
 import { DomainFacility } from '@deepseek-ai/dsh-storage-domain'
@@ -21,10 +25,12 @@ import {
   PrivateDmBindingAuthority,
   PrivateDmBindingConflictError,
   encodePrivateDmBindingKey,
+  privateDmBindingDomainSpec,
 } from '../src/dm-binding-authority.ts'
 import { dispatchTargetKey, groupToDmConfigSchema } from '../src/dispatch-target.ts'
 import { GroupDmRouter, groupDmDomainSpec } from '../src/group-dm-routing.ts'
 import { personKey, type VerifiedPerson } from '../src/person-identity.ts'
+import * as runtimePlugin from '../src/runtime-plugin.ts'
 import {
   ScheduledDispatchController,
   encodeScheduledOccurrenceKey,
@@ -677,6 +683,396 @@ describe('Single authoritative DM binding owner across group-to-DM and scheduled
       expect(router.getBinding(ALICE)).toMatchObject({ status: 'revoked', revision: 2 })
     } finally {
       await h.cleanup()
+    }
+  })
+
+  it('preflights all legacy tables for conflicts before moving or deleting any rows', async () => {
+    const root = await realpath(await mkdtemp(join(tmpdir(), 'dsh-dm-auth-preflight-')))
+    tempDirs.push(root)
+    const dbPath = join(root, 'state.sqlite')
+    const carol: VerifiedPerson = { ...NAMESPACE, family: 'open_id', value: 'ou_carol_auth' }
+    const carolDm = 'oc_dm_carol_auth'
+    const h = await openHarness(dbPath)
+    try {
+      const dmDomain = await h.facility.open(privateDmBindingDomainSpec)
+      const groupDomain = await h.facility.open(groupDmDomainSpec)
+      const schedDomain = await h.facility.open(scheduledDispatchDomainSpec)
+      const authority = new PrivateDmBindingAuthority(
+        dmDomain.table('bindings'),
+        NAMESPACE,
+        chatId => chatId === GROUP_CHAT,
+      )
+
+      const aliceKey = encodePrivateDmBindingKey(ALICE)
+      const bobKey = encodePrivateDmBindingKey(BOB)
+      const carolKey = encodePrivateDmBindingKey(carol)
+
+      // Seed valid rows for Bob & Carol BEFORE a conflicting Alice row across legacy tables.
+      await groupDomain.table('bindings').put(carolKey, {
+        bindingKey: carolKey,
+        provider: 'feishu',
+        appId: carol.appId,
+        tenantId: carol.tenantId,
+        personKey: personKey(carol),
+        dmChatId: carolDm,
+        allowedTargets: [dispatchTargetKey(FLOW_TARGET)],
+        revision: 4,
+        status: 'active',
+        updatedAt: '2026-11-29T00:00:00.000Z',
+      })
+      await groupDomain.table('bindings').put(aliceKey, {
+        bindingKey: aliceKey,
+        provider: 'feishu',
+        appId: ALICE.appId,
+        tenantId: ALICE.tenantId,
+        personKey: personKey(ALICE),
+        dmChatId: ALICE_DM,
+        allowedTargets: [dispatchTargetKey(FLOW_TARGET)],
+        revision: 2,
+        status: 'active',
+        updatedAt: '2026-11-29T00:00:00.000Z',
+      })
+      await schedDomain.table('dm_bindings').put(bobKey, {
+        bindingKey: bobKey,
+        provider: 'feishu',
+        appId: BOB.appId,
+        tenantId: BOB.tenantId,
+        personKey: personKey(BOB),
+        dmChatId: BOB_DM,
+        allowedTargets: [dispatchTargetKey(AGENT_TARGET)],
+        revision: 3,
+        status: 'active',
+        updatedAt: '2026-11-29T00:00:00.000Z',
+      })
+      await schedDomain.table('dm_bindings').put(aliceKey, {
+        bindingKey: aliceKey,
+        provider: 'feishu',
+        appId: ALICE.appId,
+        tenantId: ALICE.tenantId,
+        personKey: personKey(ALICE),
+        dmChatId: ALICE_DM,
+        allowedTargets: [dispatchTargetKey(AGENT_TARGET)],
+        revision: 3,
+        status: 'revoked',
+        updatedAt: '2026-11-29T01:00:00.000Z',
+      })
+
+      // Conflict on Alice must reject BEFORE moving or deleting Carol or Bob.
+      await expect(authority.importLegacyBindings([
+        groupDomain.table('bindings'),
+        schedDomain.table('dm_bindings'),
+      ])).rejects.toThrow(PrivateDmBindingConflictError)
+      expect([...dmDomain.table('bindings').entries()]).toHaveLength(0)
+      expect(groupDomain.table('bindings').get(carolKey)?.revision).toBe(4)
+      expect(groupDomain.table('bindings').get(aliceKey)?.status).toBe('active')
+      expect(schedDomain.table('dm_bindings').get(bobKey)?.revision).toBe(3)
+      expect(schedDomain.table('dm_bindings').get(aliceKey)?.status).toBe('revoked')
+
+      // Observed group chat in a later row must also leave earlier valid rows untouched.
+      await schedDomain.table('dm_bindings').put(aliceKey, {
+        bindingKey: aliceKey,
+        provider: 'feishu',
+        appId: ALICE.appId,
+        tenantId: ALICE.tenantId,
+        personKey: personKey(ALICE),
+        dmChatId: GROUP_CHAT,
+        allowedTargets: [dispatchTargetKey(AGENT_TARGET)],
+        revision: 3,
+        status: 'active',
+        updatedAt: '2026-11-29T01:00:00.000Z',
+      })
+      await expect(authority.importLegacyBindings([
+        groupDomain.table('bindings'),
+        schedDomain.table('dm_bindings'),
+      ])).rejects.toThrow(PrivateDmBindingConflictError)
+      expect([...dmDomain.table('bindings').entries()]).toHaveLength(0)
+      expect(groupDomain.table('bindings').get(carolKey)?.revision).toBe(4)
+      expect(schedDomain.table('dm_bindings').get(bobKey)?.revision).toBe(3)
+
+      // Once Alice's legacy rows agree, all rows migrate cleanly and legacy tables are retired.
+      await schedDomain.table('dm_bindings').put(aliceKey, {
+        bindingKey: aliceKey,
+        provider: 'feishu',
+        appId: ALICE.appId,
+        tenantId: ALICE.tenantId,
+        personKey: personKey(ALICE),
+        dmChatId: ALICE_DM,
+        allowedTargets: [dispatchTargetKey(AGENT_TARGET)],
+        revision: 2,
+        status: 'active',
+        updatedAt: '2026-11-29T01:00:00.000Z',
+      })
+      const migrated = await authority.importLegacyBindings([
+        groupDomain.table('bindings'),
+        schedDomain.table('dm_bindings'),
+      ])
+      expect(migrated).toBe(4)
+      expect([...groupDomain.table('bindings').entries()]).toHaveLength(0)
+      expect([...schedDomain.table('dm_bindings').entries()]).toHaveLength(0)
+      expect(authority.getBinding(carol)).toMatchObject({ dmChatId: carolDm, revision: 4, status: 'active' })
+      expect(authority.getBinding(BOB)).toMatchObject({ dmChatId: BOB_DM, revision: 3, status: 'active' })
+      expect(authority.getBinding(ALICE)).toMatchObject({
+        dmChatId: ALICE_DM,
+        revision: 3,
+        status: 'active',
+        allowedTargets: [dispatchTargetKey(AGENT_TARGET), dispatchTargetKey(FLOW_TARGET)].sort(),
+      })
+    } finally {
+      await h.cleanup()
+    }
+  })
+
+  it('preserves revocations, active bindings, and legacy rows across real runtime schedule-only -> both -> schedule-only restarts', async () => {
+    const root = await realpath(await mkdtemp(join(tmpdir(), 'dsh-dm-auth-rt-toggle-')))
+    tempDirs.push(root)
+    const stateDir = join(root, 'state')
+    const workspaceDir = join(root, 'workspace')
+    const sessionsDir = join(root, 'sessions')
+    const sourceDir = join(root, 'source')
+    const publishDir = join(root, 'publish')
+    await Promise.all([
+      mkdir(stateDir, { recursive: true, mode: 0o700 }),
+      mkdir(workspaceDir, { recursive: true, mode: 0o700 }),
+      mkdir(sessionsDir, { recursive: true, mode: 0o700 }),
+      mkdir(sourceDir, { recursive: true, mode: 0o700 }),
+      mkdir(publishDir, { recursive: true, mode: 0o700 }),
+    ])
+    await chmod(stateDir, 0o700)
+    await chmod(workspaceDir, 0o700)
+    await writeFile(join(sourceDir, 'guidelines.md'), '# Guidelines\n- Keep private outputs in 1:1 DM.\n', 'utf8')
+
+    const carol: VerifiedPerson = { ...NAMESPACE, family: 'open_id', value: 'ou_carol_toggle' }
+    const carolDm = 'oc_dm_carol_toggle'
+
+    // Pre-seed legacy rows in BOTH legacy tables before the first runtime boot.
+    const seed = await openHarness(join(stateDir, 'tenant-runtime.sqlite'))
+    try {
+      const schedDomain = await seed.facility.open(scheduledDispatchDomainSpec)
+      const groupDomain = await seed.facility.open(groupDmDomainSpec)
+      const aliceKey = encodePrivateDmBindingKey(ALICE)
+      const carolKey = encodePrivateDmBindingKey(carol)
+      await schedDomain.table('dm_bindings').put(aliceKey, {
+        bindingKey: aliceKey,
+        provider: 'feishu',
+        appId: ALICE.appId,
+        tenantId: ALICE.tenantId,
+        personKey: personKey(ALICE),
+        dmChatId: ALICE_DM,
+        allowedTargets: [dispatchTargetKey(AGENT_TARGET)],
+        revision: 1,
+        status: 'active',
+        updatedAt: '2026-11-29T00:00:00.000Z',
+      })
+      await groupDomain.table('bindings').put(carolKey, {
+        bindingKey: carolKey,
+        provider: 'feishu',
+        appId: carol.appId,
+        tenantId: carol.tenantId,
+        personKey: personKey(carol),
+        dmChatId: carolDm,
+        allowedTargets: [dispatchTargetKey(AGENT_TARGET)],
+        revision: 4,
+        status: 'active',
+        updatedAt: '2026-11-29T00:00:00.000Z',
+      })
+    } finally {
+      await seed.cleanup()
+    }
+
+    class CountingLlmAdapter extends LlmAdapter {
+      calls = 0
+      async * stream(_options: GenerateOptions): AsyncIterable<StreamChunk> {
+        this.calls += 1
+        yield { type: 'block-start', index: 0, blockType: 'text' }
+        yield { type: 'text-delta', index: 0, text: 'SCHEDULED_TOGGLE_OK' }
+        yield { type: 'block-end', index: 0, block: { type: 'text', text: 'SCHEDULED_TOGGLE_OK' } }
+        yield { type: 'finish', reason: { kind: 'stop' } }
+      }
+    }
+
+    const baseScheduledDispatches = {
+      enabled: true,
+      rules: [
+        {
+          dispatchId: 'daily-alice',
+          title: 'Daily Alice',
+          target: AGENT_TARGET,
+          recipient: ALICE,
+          dmChatId: ALICE_DM,
+          prompt: 'Check Alice',
+          timing: { kind: 'every' as const, every_seconds: 3600 },
+        },
+        {
+          dispatchId: 'daily-bob',
+          title: 'Daily Bob',
+          target: AGENT_TARGET,
+          recipient: BOB,
+          dmChatId: BOB_DM,
+          prompt: 'Check Bob',
+          timing: { kind: 'every' as const, every_seconds: 3600 },
+        },
+      ],
+      privateBindings: [
+        { person: ALICE, dmChatId: ALICE_DM },
+        { person: BOB, dmChatId: BOB_DM },
+      ],
+    }
+
+    const bootRuntime = async (enableGroupToDm: boolean) => {
+      const ctx = new Context()
+      await mountAgentLoopTestDependencies(ctx)
+      await ctx.plugin(JsonlSessionPersistence, { root: sessionsDir, compression: 'none' })
+      await ctx.plugin(AgentLoop, { agents: [] })
+      await ctx.plugin(Storage)
+      const scheduleSqlite = new SqliteStorageBackend({ path: join(stateDir, 'schedule.sqlite'), journalMode: 'wal' })
+      ctx.effect(() => ctx.storage.backend.register('sqlite:schedule-toggle', scheduleSqlite))
+      ctx.effect(() => async () => { await scheduleSqlite.close() })
+      const scheduleFacility = new DomainFacility(ctx, { backend: 'sqlite:schedule-toggle', routes: {} })
+      ctx.effect(() => {
+        const unmount = ctx.storage.mount('domain', scheduleFacility)
+        ctx.provide('storageDomain', scheduleFacility)
+        return async () => {
+          await scheduleFacility.closeAll()
+          unmount()
+        }
+      })
+      ctx.provide('sessionController', {
+        resolveAgent: vi.fn(async () => { throw new Error('unexpected session resolution') }),
+        create: vi.fn(async () => { throw new Error('unexpected session creation') }),
+      } as never)
+      const conversations = new Map<string, { readonly profileId: string }>()
+      ctx.provide('assistants', {
+        getProfile: async (id: string) => id === AGENT_TARGET.assistantId ? {} : undefined,
+        getConversationBySession: async (sessionId: string) => conversations.get(sessionId),
+        createConversation: async (profileId: string, rootSessionId: string) => {
+          conversations.set(rootSessionId, { profileId })
+        },
+      })
+      const adapter = new CountingLlmAdapter()
+      ctx.llm.registerAdapter(['fixture'], adapter)
+      await ctx.plugin(SchedulePlugin, {})
+      await ctx.plugin(runtimePlugin, {
+        tenantId: 'tenant_toggle',
+        operatorIds: ['op-1'],
+        stateDirectory: stateDir,
+        cwd: workspaceDir,
+        inProcess: true,
+        shutdownTimeoutMs: 5000,
+        modelSelection: { provider: 'fixture', model: 'fixture' },
+        assistant: {
+          assistantId: AGENT_TARGET.assistantId,
+          chatId: ALICE_DM,
+          projectCode: 'proj-toggle',
+          person: ALICE,
+        },
+        project: {
+          projectCode: 'proj-toggle',
+          sourcePath: sourceDir,
+          publishRoot: publishDir,
+          owners: [ALICE],
+          readers: [BOB, carol],
+          guidelinesFile: 'guidelines.md',
+        },
+        ...(enableGroupToDm ? {
+          groupToDm: {
+            enabled: true,
+            groupChatId: GROUP_CHAT,
+            target: AGENT_TARGET,
+            privateBindings: [
+              { person: ALICE, dmChatId: ALICE_DM },
+              { person: BOB, dmChatId: BOB_DM },
+            ],
+          },
+        } : {}),
+        scheduledDispatches: baseScheduledDispatches,
+      })
+      return { ctx, runtime: ctx.imRuntime, adapter }
+    }
+
+    // Boot 1: schedule-only imports legacy rows, publishes snapshot, and revokes Alice (rev 1 -> rev 2).
+    let aliceScheduleId = ''
+    let bobScheduleId = ''
+    const b1 = await bootRuntime(false)
+    try {
+      const controller = b1.runtime.scheduledDispatches!
+      expect(b1.runtime.groupDmRouter).toBeUndefined()
+      expect(controller.bindingAuthority.getBinding(ALICE)).toMatchObject({ status: 'active', revision: 1, dmChatId: ALICE_DM })
+      expect(controller.bindingAuthority.getBinding(BOB)).toMatchObject({ status: 'active', revision: 1, dmChatId: BOB_DM })
+      expect(controller.bindingAuthority.getBinding(carol)).toMatchObject({ status: 'active', revision: 4, dmChatId: carolDm })
+      aliceScheduleId = controller.getBinding('daily-alice')!.scheduleId
+      bobScheduleId = controller.getBinding('daily-bob')!.scheduleId
+
+      await b1.runtime.handleRouteCommand({
+        id: 'pub-1',
+        type: 'route_command',
+        deliveryKey: encodeIngressDeliveryKey({
+          provider: 'feishu',
+          appId: ALICE.appId,
+          tenantId: ALICE.tenantId,
+          chatType: 'p2p',
+          chatId: ALICE_DM,
+          senderId: ALICE.value,
+          eventId: 'evt-pub-1',
+          senderIds: { open_id: ALICE.value },
+        }),
+        requestId: 'req-pub-1',
+        operatorId: 'op-1',
+        command: 'refresh',
+      })
+
+      const revoked = await controller.revokePrivateBinding(ALICE)
+      expect(revoked).toMatchObject({ status: 'revoked', revision: 2 })
+      expect(controller.activeDmChatFor(ALICE)).toBeUndefined()
+    } finally {
+      await b1.ctx.fiber.dispose()
+    }
+
+    // Boot 2: enable BOTH groupToDm + scheduledDispatches -> shared authority keeps Alice revoked rev 2 and Bob/Carol active.
+    const b2 = await bootRuntime(true)
+    try {
+      const groupRouter = b2.runtime.groupDmRouter!
+      const controller = b2.runtime.scheduledDispatches!
+      expect(groupRouter.bindingAuthority).toBe(controller.bindingAuthority)
+      expect(controller.bindingAuthority.getBinding(ALICE)).toMatchObject({ status: 'revoked', revision: 2 })
+      expect(controller.activeDmChatFor(ALICE)).toBeUndefined()
+      expect(groupRouter.activeDmChatFor(ALICE)).toBeUndefined()
+      expect(controller.bindingAuthority.getBinding(BOB)).toMatchObject({ status: 'active', revision: 1, dmChatId: BOB_DM })
+      expect(controller.bindingAuthority.getBinding(carol)).toMatchObject({ status: 'active', revision: 4, dmChatId: carolDm })
+    } finally {
+      await b2.ctx.fiber.dispose()
+    }
+
+    // Boot 3: disable groupToDm back to schedule-only with identical schedule config ->
+    // Alice MUST stay revoked rev 2 (0 model calls, 0 sends), while active Bob delivers cleanly.
+    const b3 = await bootRuntime(false)
+    try {
+      const controller = b3.runtime.scheduledDispatches!
+      expect(b3.runtime.groupDmRouter).toBeUndefined()
+      expect(controller.bindingAuthority.getBinding(ALICE)).toMatchObject({ status: 'revoked', revision: 2 })
+      expect(controller.activeDmChatFor(ALICE)).toBeUndefined()
+      expect(controller.bindingAuthority.getBinding(BOB)).toMatchObject({ status: 'active', revision: 1, dmChatId: BOB_DM })
+      expect(controller.bindingAuthority.getBinding(carol)).toMatchObject({ status: 'active', revision: 4, dmChatId: carolDm })
+
+      const { sink, sends } = makeSink()
+      controller.attachOutboundSink(sink)
+
+      const revokedResult = await controller.handleOccurrence(
+        makeOccurrenceContext(controller, aliceScheduleId, '2026-11-30T11:00:00.000Z'),
+      )
+      expect(revokedResult).toMatchObject({ outcome: 'suppressed' })
+      expect(b3.adapter.calls).toBe(0)
+      expect(sends).toHaveLength(0)
+
+      const activeResult = await controller.handleOccurrence(
+        makeOccurrenceContext(controller, bobScheduleId, '2026-11-30T11:05:00.000Z'),
+      )
+      expect(activeResult).toMatchObject({ outcome: 'delivered' })
+      expect(b3.adapter.calls).toBeGreaterThanOrEqual(1)
+      expect(sends).toHaveLength(1)
+      expect(sends[0]?.chatId).toBe(BOB_DM)
+      expect(sends[0]?.text).toContain('SCHEDULED_TOGGLE_OK')
+    } finally {
+      await b3.ctx.fiber.dispose()
     }
   })
 })

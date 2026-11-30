@@ -499,6 +499,9 @@ export {
 } from './dispatch-target.ts'
 
 export {
+  PRIVATE_DM_BINDING_DOMAIN_NAME,
+  PRIVATE_DM_BINDING_SCHEMA_VERSION,
+  privateDmBindingDomainSpec,
   PrivateDmBindingAuthority,
   PrivateDmBindingConflictError,
   type PrivateDmBindingSource,

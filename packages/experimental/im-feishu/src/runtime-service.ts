@@ -300,9 +300,13 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
    * `Agent | StandingTeam | Flow` execution through this runtime's durable session and grant pipeline.
    *
    * @param configuredGroupChatIds - Group chat IDs that must never be accepted as private DM targets.
+   * @param extraIsObservedGroupChat - Optional predicate checking durably observed group chats even when group-to-DM routing is disabled.
    * @returns Target executor bound to this runtime instance.
    */
-  createScheduledTargetExecutor(configuredGroupChatIds: readonly string[] = []): ScheduledTargetExecutor {
+  createScheduledTargetExecutor(
+    configuredGroupChatIds: readonly string[] = [],
+    extraIsObservedGroupChat?: (chatId: string) => boolean,
+  ): ScheduledTargetExecutor {
     return {
       checkPersonGrant: person => this.tasks !== undefined
         && this.tasks.roleInProject(person) !== 'absent'
@@ -314,6 +318,7 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
         return snapshot.version
       },
       isObservedGroupChat: chatId => configuredGroupChatIds.includes(chatId)
+        || extraIsObservedGroupChat?.(chatId) === true
         || this.groupDm?.isObservedGroupChat(chatId) === true
         || this.teams?.isGroupChat(chatId) === true,
       executeTarget: input => this.executeScheduledTarget(input),

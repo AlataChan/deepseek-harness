@@ -271,6 +271,10 @@ export async function apply(ctx, config) {
               catalog,
               histories,
               bindings: controller ? controller.listBindings() : [],
+              dmBindings: controller ? controller.bindingAuthority.listBindings() : [],
+              sharedAuthority: Boolean(
+                runtime?.groupDmRouter && controller && runtime.groupDmRouter.bindingAuthority === controller.bindingAuthority,
+              ),
               occurrences: controller ? controller.listOccurrences() : [],
             })
             return

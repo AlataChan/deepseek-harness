@@ -94,6 +94,8 @@ interface ProbeRow {
   readonly catalog?: readonly Record<string, unknown>[]
   readonly histories?: Record<string, readonly Record<string, unknown>[]>
   readonly bindings?: readonly Record<string, unknown>[]
+  readonly dmBindings?: readonly Record<string, unknown>[]
+  readonly sharedAuthority?: boolean
   readonly occurrences?: readonly Record<string, unknown>[]
   readonly occurrence?: Record<string, unknown>
 }
@@ -632,6 +634,101 @@ systemctl daemon-reload
     'cross-recipient-fence-and-honest-history: interrupted Alice occurrence suppressed after swap to valid Charlie '
     + '(same revision=1, 0 old-text sends), future Charlie occurrence delivered legitimately, '
     + 'and ScheduleService.history() has 0 phantom records',
+  )
+
+  // 9. Route toggle continuity across real systemd restarts: schedule-only -> both (groupToDm + scheduledDispatches) -> schedule-only.
+  // Bob was durably revoked (revision 2) in Check 6; Charlie is active (revision 1) from Check 8.
+  const pid5 = Number(await inside('systemctl', 'show', '-p', 'MainPID', '--value', singleUnit))
+  const bothRoutesParsed = JSON.parse(await readFile(join(temporary, 'm4-sched-swapped.patch.yml'), 'utf8')) as Array<Record<string, unknown>>
+  const bothRtEntry = bothRoutesParsed.find(entry => entry.id === 'im-runtime') as {
+    config: Record<string, unknown>
+  }
+  bothRtEntry.config.groupToDm = {
+    enabled: true,
+    groupChatId: 'oc_group_sched_toggle',
+    target: { kind: 'flow', workflowId: 'qinghe-application-checklist', workflowVersion: '1.0.0' },
+    privateBindings: [
+      { person: { provider: 'feishu', appId: APP_ID, tenantId: TENANT_ID, family: 'open_id', value: ALICE_ID }, dmChatId: ALICE_DM },
+      { person: { provider: 'feishu', appId: APP_ID, tenantId: TENANT_ID, family: 'open_id', value: BOB_ID }, dmChatId: BOB_DM },
+      { person: { provider: 'feishu', appId: APP_ID, tenantId: TENANT_ID, family: 'open_id', value: CHARLIE_ID }, dmChatId: CHARLIE_DM },
+    ],
+  }
+  await writeFile(join(temporary, 'm4-sched-both.patch.yml'), JSON.stringify(bothRoutesParsed, null, 2), 'utf8')
+  await docker(['cp', join(temporary, 'm4-sched-both.patch.yml'), `${id}:/etc/dsh-im/m4-sched.patch.yml`])
+  await inside('systemctl', 'restart', singleUnit)
+  await waitFor(async () => {
+    const pid = Number(await inside('systemctl', 'show', '-p', 'MainPID', '--value', singleUnit))
+    return pid > 0 && pid !== pid5 && probe!.rows.some(row => row.type === 'ready' && row.pid === pid)
+  }, 45000, 'systemd restart with both routes enabled')
+  const pid6 = Number(await inside('systemctl', 'show', '-p', 'MainPID', '--value', singleUnit))
+
+  const bothInspect = await probe.command({ type: 'inspect' }, 'inspect_result')
+  assertOk(bothInspect.sharedAuthority === true, 'Expected GroupDmRouter and ScheduledDispatchController to share one authority')
+  const bobBothBinding = bothInspect.dmBindings?.find(b => b.dmChatId === BOB_DM)
+  const charlieBothBinding = bothInspect.dmBindings?.find(b => b.dmChatId === CHARLIE_DM)
+  assertOk(
+    bobBothBinding?.status === 'revoked' && bobBothBinding?.revision === 2,
+    `Expected Bob revoked at revision 2 under both routes, got ${JSON.stringify(bobBothBinding)}`,
+  )
+  assertOk(
+    charlieBothBinding?.status === 'active' && charlieBothBinding?.revision === 1,
+    `Expected Charlie active at revision 1 under both routes, got ${JSON.stringify(charlieBothBinding)}`,
+  )
+
+  // Toggle back to schedule-only (exact same config as pre-toggle) and restart systemd.
+  await docker(['cp', join(temporary, 'm4-sched-swapped.patch.yml'), `${id}:/etc/dsh-im/m4-sched.patch.yml`])
+  await inside('systemctl', 'restart', singleUnit)
+  await waitFor(async () => {
+    const pid = Number(await inside('systemctl', 'show', '-p', 'MainPID', '--value', singleUnit))
+    return pid > 0 && pid !== pid6 && probe!.rows.some(row => row.type === 'ready' && row.pid === pid)
+  }, 45000, 'systemd restart back to schedule-only')
+  const pid7 = Number(await inside('systemctl', 'show', '-p', 'MainPID', '--value', singleUnit))
+
+  const backInspect = await probe.command({ type: 'inspect' }, 'inspect_result')
+  const bobBackBinding = backInspect.dmBindings?.find(b => b.dmChatId === BOB_DM)
+  const charlieBackBinding = backInspect.dmBindings?.find(b => b.dmChatId === CHARLIE_DM)
+  assertOk(
+    bobBackBinding?.status === 'revoked' && bobBackBinding?.revision === 2,
+    `Expected Bob revoked at revision 2 after returning to schedule-only, got ${JSON.stringify(bobBackBinding)}`,
+  )
+  assertOk(
+    charlieBackBinding?.status === 'active' && charlieBackBinding?.revision === 1,
+    `Expected Charlie active at revision 1 after returning to schedule-only, got ${JSON.stringify(charlieBackBinding)}`,
+  )
+
+  // Already-revoked Bob MUST suppress with 0 LLM calls and 0 sends after toggling back to schedule-only.
+  const llmBeforeToggleBob = (await readJsonl(llmLog)).length
+  const sendsBeforeToggleBob = (await readJsonl(sendLog)).length
+  const bobAfterToggle = await probe.command({
+    type: 'fire_occurrence',
+    dispatchId: 'qinghe-scheduled-agent',
+    occurrenceAt: '2026-11-30T10:07:00.000Z',
+  }, 'fire_result')
+  assertOk(
+    bobAfterToggle.occurrence?.status === 'suppressed',
+    `Expected revoked Bob suppressed after route toggle, got ${JSON.stringify(bobAfterToggle.occurrence)}`,
+  )
+  assertOk((await readJsonl(llmLog)).length === llmBeforeToggleBob, 'Expected 0 LLM calls for revoked Bob after route toggle')
+  assertOk((await readJsonl(sendLog)).length === sendsBeforeToggleBob, 'Expected 0 sends for revoked Bob after route toggle')
+
+  // Active Charlie retains positive binding continuity and delivers cleanly after toggling back to schedule-only.
+  const charlieAfterToggle = await probe.command({
+    type: 'fire_occurrence',
+    dispatchId: 'qinghe-scheduled-flow',
+    occurrenceAt: '2026-11-30T10:08:00.000Z',
+  }, 'fire_result', 60000)
+  assertOk(
+    charlieAfterToggle.occurrence?.status === 'sent',
+    `Expected active Charlie sent after route toggle, got ${JSON.stringify(charlieAfterToggle.occurrence)}`,
+  )
+  const charlieSendsAfterToggle = (await readJsonl(sendLog)).filter(s => s.chatId === CHARLIE_DM)
+  assertOk(
+    charlieSendsAfterToggle.length === 2,
+    `Expected 2 total legitimate sends to Charlie DM after route toggle, got ${charlieSendsAfterToggle.length}`,
+  )
+  checks.push(
+    `route-toggle-authority-continuity: schedule-only -> both -> schedule-only (pid ${pid5}->${pid6}->${pid7}) `
+    + 'preserved Bob revoked rev 2 (0 LLM, 0 sends) and Charlie active rev 1 delivery continuity',
   )
 
   console.log(JSON.stringify({

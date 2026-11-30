@@ -10,9 +10,15 @@
  */
 
 import { z } from 'zod'
-import type { KvTable } from '@deepseek-ai/dsh-storage-domain'
+import { defineDomain, domainTable, type KvTable } from '@deepseek-ai/dsh-storage-domain'
 import type { GroupToDmBindingEntry } from './dispatch-target.ts'
 import { personKey, type VerifiedPerson } from './person-identity.ts'
+
+/** Dedicated route-independent storage domain name for authoritative verified private DM bindings. */
+export const PRIVATE_DM_BINDING_DOMAIN_NAME = 'im_private_dm_bindings'
+
+/** Monotonic storage schema version for `im_private_dm_bindings`. */
+export const PRIVATE_DM_BINDING_SCHEMA_VERSION = 1
 
 /** Durable verified private DM binding scoped to exact provider/app/tenant/person and allowed targets. */
 export const privateDmBindingRecordSchema = z.object({
@@ -32,6 +38,15 @@ export const privateDmBindingRecordSchema = z.object({
 
 /** One durable private DM binding record. */
 export type PrivateDmBindingRecord = z.infer<typeof privateDmBindingRecordSchema>
+
+/** Durable storage domain specification for route-independent authoritative private DM bindings. */
+export const privateDmBindingDomainSpec = defineDomain({
+  name: PRIVATE_DM_BINDING_DOMAIN_NAME,
+  version: PRIVATE_DM_BINDING_SCHEMA_VERSION,
+  tables: {
+    bindings: domainTable<string, PrivateDmBindingRecord>(privateDmBindingRecordSchema),
+  },
+})
 
 /** Result of an atomic self-service private DM binding activation attempt. */
 export type SelfServiceBindingActivationResult =
@@ -73,6 +88,12 @@ export interface PrivateDmBindingNamespace {
   readonly provider: 'feishu'
   readonly appId: string
   readonly tenantId: string
+}
+
+function isLegacyTableList(
+  value: KvTable<string, PrivateDmBindingRecord> | readonly KvTable<string, PrivateDmBindingRecord>[],
+): value is readonly KvTable<string, PrivateDmBindingRecord>[] {
+  return Array.isArray(value)
 }
 
 function sameStringSet(a: readonly string[], b: readonly string[]): boolean {
@@ -133,60 +154,104 @@ export class PrivateDmBindingAuthority {
   }
 
   /**
-   * Migrate preexisting durable rows from a legacy secondary `dm_bindings` table into this
-   * authoritative table before route reconciliation. Fails closed with `PrivateDmBindingConflictError`
-   * if a person has conflicting `dmChatId` or conflicting `status` (`active` vs `revoked`) across tables.
+   * Migrate preexisting durable rows from one or more legacy route binding tables into this
+   * authoritative table before route reconciliation. Preflights every row across all legacy
+   * tables before writing or deleting any row, failing closed with `PrivateDmBindingConflictError`
+   * if any row targets an observed group chat or conflicts on identity, `dmChatId`, or `status`.
    *
-   * @param legacyTable - Legacy `im_scheduled_dispatch.dm_bindings` table to import and retire.
+   * @param legacyTables - One or more legacy route binding tables to import and retire.
    * @returns Number of legacy rows imported or merged into the authoritative table.
    */
-  importLegacyBindings(legacyTable: KvTable<string, PrivateDmBindingRecord>): Promise<number> {
+  importLegacyBindings(
+    legacyTables: KvTable<string, PrivateDmBindingRecord> | readonly KvTable<string, PrivateDmBindingRecord>[],
+  ): Promise<number> {
+    const tables: readonly KvTable<string, PrivateDmBindingRecord>[] = isLegacyTableList(legacyTables)
+      ? legacyTables
+      : [legacyTables]
     return this.enqueue(async () => {
-      const legacyEntries = [...legacyTable.entries()]
-      let migrated = 0
       const stamp = this.now()
-      for (const [key, legacy] of legacyEntries) {
-        if (this.isObservedGroupChat(legacy.dmChatId)) {
-          throw new PrivateDmBindingConflictError(
-            `Legacy durable DM binding '${key}' targets observed group chat '${legacy.dmChatId}'`,
-          )
+      const planned = new Map<string, { record: PrivateDmBindingRecord; needsWrite: boolean }>()
+      const deletions: Array<{
+        readonly table: KvTable<string, PrivateDmBindingRecord>
+        readonly key: string
+      }> = []
+
+      // Phase 1: preflight every legacy row across all tables before mutating or deleting any row.
+      for (const table of tables) {
+        if (table === this.bindings) continue
+        for (const [key, legacy] of table.entries()) {
+          if (this.isObservedGroupChat(legacy.dmChatId)) {
+            throw new PrivateDmBindingConflictError(
+              `Legacy durable DM binding '${key}' targets observed group chat '${legacy.dmChatId}'`,
+            )
+          }
+          const plannedEntry = planned.get(key)
+          const base = plannedEntry?.record ?? this.bindings.get(key)
+          if (!base) {
+            planned.set(key, {
+              record: {
+                ...legacy,
+                allowedTargets: [...new Set(legacy.allowedTargets)].sort(),
+              },
+              needsWrite: true,
+            })
+            deletions.push({ table, key })
+            continue
+          }
+          if (
+            base.appId !== legacy.appId
+            || base.tenantId !== legacy.tenantId
+            || base.personKey !== legacy.personKey
+          ) {
+            throw new PrivateDmBindingConflictError(
+              `Conflicting durable private DM binding identity for '${key}'`,
+            )
+          }
+          if (base.dmChatId !== legacy.dmChatId) {
+            throw new PrivateDmBindingConflictError(
+              `Conflicting durable private DM bindings for '${key}': authoritative dmChatId='${base.dmChatId}' `
+              + `conflicts with legacy dmChatId='${legacy.dmChatId}'`,
+            )
+          }
+          if (base.status !== legacy.status) {
+            throw new PrivateDmBindingConflictError(
+              `Conflicting durable private DM binding status for '${key}': authoritative status='${base.status}' `
+              + `conflicts with legacy status='${legacy.status}'`,
+            )
+          }
+          const mergedTargets = [...new Set([...base.allowedTargets, ...legacy.allowedTargets])].sort()
+          const maxRevision = Math.max(base.revision, legacy.revision)
+          const targetsExpanded = !sameStringSet(base.allowedTargets, mergedTargets)
+          const clearClaim = base.enrollmentClaimId !== undefined && legacy.enrollmentClaimId === undefined
+          if (targetsExpanded || maxRevision > base.revision || clearClaim) {
+            const { enrollmentClaimId: _cleared, ...baseWithoutClaim } = base
+            const mergedBase = clearClaim ? baseWithoutClaim : base
+            planned.set(key, {
+              record: {
+                ...mergedBase,
+                allowedTargets: mergedTargets,
+                revision: targetsExpanded ? maxRevision + 1 : maxRevision,
+                updatedAt: stamp,
+              },
+              needsWrite: true,
+            })
+          } else if (plannedEntry === undefined) {
+            planned.set(key, { record: base, needsWrite: false })
+          }
+          deletions.push({ table, key })
         }
-        const existing = this.bindings.get(key)
-        if (!existing) {
-          await this.bindings.put(key, {
-            ...legacy,
-            allowedTargets: [...new Set(legacy.allowedTargets)].sort(),
-          })
-          await legacyTable.delete(key)
-          migrated += 1
-          continue
-        }
-        if (existing.dmChatId !== legacy.dmChatId) {
-          throw new PrivateDmBindingConflictError(
-            `Conflicting durable private DM bindings for '${key}': authoritative dmChatId='${existing.dmChatId}' `
-            + `conflicts with legacy scheduled dmChatId='${legacy.dmChatId}'`,
-          )
-        }
-        if (existing.status !== legacy.status) {
-          throw new PrivateDmBindingConflictError(
-            `Conflicting durable private DM binding status for '${key}': authoritative status='${existing.status}' `
-            + `conflicts with legacy scheduled status='${legacy.status}'`,
-          )
-        }
-        const mergedTargets = [...new Set([...existing.allowedTargets, ...legacy.allowedTargets])].sort()
-        const maxRevision = Math.max(existing.revision, legacy.revision)
-        if (!sameStringSet(existing.allowedTargets, mergedTargets) || maxRevision > existing.revision) {
-          await this.bindings.put(key, {
-            ...existing,
-            allowedTargets: mergedTargets,
-            revision: !sameStringSet(existing.allowedTargets, mergedTargets) ? maxRevision + 1 : maxRevision,
-            updatedAt: stamp,
-          })
-        }
-        await legacyTable.delete(key)
-        migrated += 1
       }
-      return migrated
+
+      // Phase 2: commit authoritative rows first, then retire legacy rows.
+      for (const [key, entry] of planned.entries()) {
+        if (entry.needsWrite) {
+          await this.bindings.put(key, entry.record)
+        }
+      }
+      for (const { table, key } of deletions) {
+        await table.delete(key)
+      }
+      return deletions.length
     })
   }
 
