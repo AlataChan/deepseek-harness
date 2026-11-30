@@ -1,8 +1,15 @@
 /**
  * Scoped build-time adapter for the pinned `dsh-open-artifact@0.17.0` browser bundle.
- * Localizes only the Chinese library `panel` and `title` keys to `产品库` while
- * preserving the upstream SHA-256 verification, English dictionary (`Open Artifact`),
- * panel identity (`open-artifact`), transport code, and all other strings.
+ * Localizes only the Chinese library `panel` and `title` keys to `产品库` and makes the
+ * two `EventSource` subscriptions take upstream's existing "EventSource unavailable"
+ * branch inside the native desktop carrier, while preserving the upstream SHA-256
+ * verification, English dictionary (`Open Artifact`), panel identity (`open-artifact`),
+ * fetch transport, and all other strings.
+ *
+ * The desktop WebView CSP limits `connect-src` to the IPC origin. WebKit throws a
+ * synchronous `SecurityError` from `new EventSource(url)` for a CSP-blocked URL, so the
+ * unpatched `followHostOpens` effect fails `apply` and the whole desktop boot reports
+ * `dsh-open-artifact: failed` when the bundle is enabled before launch.
  */
 import { createHash } from 'node:crypto'
 import { readFileSync, writeFileSync } from 'node:fs'
@@ -13,9 +20,9 @@ import { fileURLToPath } from 'node:url'
 export const OPEN_ARTIFACT_CLIENT_SHA256 =
   '3fe8962f5e761116e2741c3def020e0597a7d119eaa5c626030ec8c94530ea42'
 
-/** Exact SHA-256 of `dsh-open-artifact@0.17.0` `lib/client.js` after the scoped `产品库` patch. */
+/** Exact SHA-256 of `dsh-open-artifact@0.17.0` `lib/client.js` after the scoped `产品库` and native-carrier `EventSource` patch. */
 export const OPEN_ARTIFACT_PATCHED_CLIENT_SHA256 =
-  'd2549305692817014d5965d78775e5e86151563e9cc30f8aeeb94e6af6454f2c'
+  '07729c5855d22a57215172dc1f04b2fbd8d31bc455b22112e91bf31370aa5ff8'
 
 const ZH_HEADER_TARGET = [
   '\t\tvar zh = {',
@@ -39,6 +46,22 @@ const EN_HEADER_EXPECTED = [
 ].join('\n')
 
 const PANEL_ID_EXPECTED = '\t\tvar PANEL_ID = "open-artifact";'
+
+const ROUTE_URL_ANCHOR = '\t\tvar routeUrl = (path, params) =>'
+
+const EVENT_SOURCE_GUARD_NAME = 'openArtifactEventSourceUnavailable'
+
+const EVENT_SOURCE_GUARD = [
+  `\t\tfunction ${EVENT_SOURCE_GUARD_NAME}() {`,
+  '\t\t  return typeof EventSource === "undefined" || globalThis.__TAURI_INTERNALS__ !== undefined;',
+  '\t\t}',
+].join('\n')
+
+const EVENTS_SITE_TARGET = '\t\t    if (typeof EventSource === "undefined") return null;\n\t\t    const source = new EventSource(routeUrl(PATHS.events));'
+const EVENTS_SITE_REPLACEMENT = `\t\t    if (${EVENT_SOURCE_GUARD_NAME}()) return null;\n\t\t    const source = new EventSource(routeUrl(PATHS.events));`
+
+const HOST_OPENS_SITE_TARGET = '\t\tfunction followHostOpens(ctx) {\n\t\t  if (typeof EventSource === "undefined") return () => {'
+const HOST_OPENS_SITE_REPLACEMENT = `\t\tfunction followHostOpens(ctx) {\n\t\t  if (${EVENT_SOURCE_GUARD_NAME}()) return () => {`
 
 const FORBIDDEN_ARCHIVED_MARKERS = [
   'artifactDesktopTransport',
@@ -80,7 +103,27 @@ function assertSingleOccurrence(source, needle, label) {
 }
 
 /**
- * Verify source digest and apply the scoped `zh.panel` / `zh.title` → `产品库` patch.
+ * Assert the native-carrier `EventSource` guard is present exactly once, used at both
+ * subscription sites, and that no unguarded `EventSource` availability check remains.
+ * @param {string} source - patched client source.
+ */
+function assertEventSourceGuard(source) {
+  assertSingleOccurrence(source, EVENT_SOURCE_GUARD, 'native-carrier EventSource guard')
+  assertSingleOccurrence(source, EVENTS_SITE_REPLACEMENT, 'guarded events subscription')
+  assertSingleOccurrence(source, HOST_OPENS_SITE_REPLACEMENT, 'guarded host.open subscription')
+  const checks = countOccurrences(source, 'typeof EventSource === "undefined"')
+  if (checks !== 1) {
+    throw new Error(`Open Artifact desktop adapter left ${checks} EventSource availability checks (expected only the guard)`)
+  }
+  const constructions = countOccurrences(source, 'new EventSource(')
+  if (constructions !== 2) {
+    throw new Error(`Open Artifact desktop adapter found ${constructions} EventSource constructions (expected 2 guarded sites)`)
+  }
+}
+
+/**
+ * Verify source digest and apply the scoped `zh.panel` / `zh.title` → `产品库` patch plus
+ * the native-carrier `EventSource` guard at both subscription sites.
  * @param {string} source - unmodified `dsh-open-artifact@0.17.0` `lib/client.js` contents.
  * @param {{ expectedSha256?: string }} [options]
  * @returns {string} patched client source.
@@ -96,11 +139,22 @@ export function patchOpenArtifactClientSource(source, options = {}) {
   assertSingleOccurrence(source, ZH_HEADER_TARGET, 'zh panel/title target')
   assertSingleOccurrence(source, EN_HEADER_EXPECTED, 'en panel/title block')
   assertSingleOccurrence(source, PANEL_ID_EXPECTED, 'PANEL_ID declaration')
+  assertSingleOccurrence(source, ROUTE_URL_ANCHOR, 'routeUrl declaration')
+  assertSingleOccurrence(source, EVENTS_SITE_TARGET, 'events EventSource site')
+  assertSingleOccurrence(source, HOST_OPENS_SITE_TARGET, 'host.open EventSource site')
+  if (source.includes(EVENT_SOURCE_GUARD_NAME)) {
+    throw new Error('Open Artifact desktop adapter found an existing EventSource guard in lib/client.js')
+  }
 
-  const patched = source.replace(ZH_HEADER_TARGET, ZH_HEADER_REPLACEMENT)
+  const patched = source
+    .replace(ZH_HEADER_TARGET, ZH_HEADER_REPLACEMENT)
+    .replace(ROUTE_URL_ANCHOR, `${EVENT_SOURCE_GUARD}\n${ROUTE_URL_ANCHOR}`)
+    .replace(EVENTS_SITE_TARGET, EVENTS_SITE_REPLACEMENT)
+    .replace(HOST_OPENS_SITE_TARGET, HOST_OPENS_SITE_REPLACEMENT)
   assertSingleOccurrence(patched, ZH_HEADER_REPLACEMENT, 'patched zh panel/title target')
   assertSingleOccurrence(patched, EN_HEADER_EXPECTED, 'preserved en panel/title block')
   assertSingleOccurrence(patched, PANEL_ID_EXPECTED, 'preserved PANEL_ID declaration')
+  assertEventSourceGuard(patched)
   return patched
 }
 
@@ -130,7 +184,8 @@ export function adaptOpenArtifact(directory) {
 /**
  * Verify an adapted `dsh-open-artifact@0.17.0` package directory carries the exact
  * patched `lib/client.js` digest, scoped `产品库` Chinese header, preserved English
- * and panel identity markers, and no archived transport/carrier markers.
+ * and panel identity markers, the native-carrier `EventSource` guard at both
+ * subscription sites, and no archived transport/carrier markers.
  * @param {string} directory - staged or packaged Open Artifact package directory.
  * @returns {{ clientPath: string, patchedSha256: string }}
  */
@@ -146,6 +201,7 @@ export function verifyAdaptedOpenArtifact(directory) {
   assertSingleOccurrence(source, ZH_HEADER_REPLACEMENT, 'patched zh panel/title target')
   assertSingleOccurrence(source, EN_HEADER_EXPECTED, 'preserved en panel/title block')
   assertSingleOccurrence(source, PANEL_ID_EXPECTED, 'preserved PANEL_ID declaration')
+  assertEventSourceGuard(source)
   for (const marker of FORBIDDEN_ARCHIVED_MARKERS) {
     if (source.includes(marker)) {
       throw new Error(`Open Artifact adapted client contains forbidden marker ${marker}`)

@@ -88,6 +88,78 @@ export function resolveExplicitTarballPath(argv, env = process.env) {
 }
 
 /**
+ * Load an Open Artifact client bundle and run its `apply` with native desktop carrier
+ * semantics: `__TAURI_INTERNALS__` is defined and `new EventSource(url)` throws a
+ * synchronous `SecurityError`, as WebKit does for a URL outside the desktop CSP `connect-src`.
+ * @param {string} source - `lib/client.js` contents.
+ * @returns {{ error?: string, eventSourceConstructions: number, panelRegistered: boolean }}
+ */
+export function applyClientUnderNativeCarrier(source) {
+  let eventSourceConstructions = 0
+  let loadedModule
+  let panelRegistered = false
+  class CspBlockedEventSource {
+    constructor() {
+      eventSourceConstructions += 1
+      const error = new Error('The operation is insecure.')
+      error.name = 'SecurityError'
+      throw error
+    }
+  }
+  const fakeRequire = (id) => {
+    if (id === 'react') {
+      return {
+        createContext: () => ({ Provider: () => null }), useContext: () => ({}), useEffect: () => {},
+        useMemo: (fn) => fn(), useRef: (value) => ({ current: value }), useState: (value) => [value, () => {}],
+        useCallback: (fn) => fn, useSyncExternalStore: () => ({}),
+      }
+    }
+    if (id === 'react/jsx-runtime') return { jsx: () => null, jsxs: () => null, Fragment: Symbol('Fragment') }
+    return {}
+  }
+  const sandbox = {
+    __ModuleLoader__: { load: (entry) => { loadedModule = entry.factory(fakeRequire) } },
+    __TAURI_INTERNALS__: {},
+    EventSource: CspBlockedEventSource,
+    console: { ...console, warn: () => {}, error: () => {} },
+    URL, URLSearchParams, TextEncoder, TextDecoder, AbortController, AbortSignal, Blob, Uint8Array, Headers, Response,
+    fetch: () => Promise.reject(new TypeError('Refused to connect: CSP connect-src')),
+    setTimeout: () => 0, clearTimeout: () => {}, setInterval: () => 0, clearInterval: () => {},
+    location: new URL('tauri://localhost/'),
+    navigator: { userAgent: 'dsh-native-carrier-qualifier' },
+    document: {
+      head: { appendChild: () => {} }, getElementById: () => null, querySelector: () => null,
+      createElement: () => ({ id: '', dataset: {}, textContent: '', setAttribute: () => {}, remove: () => {} }),
+    },
+    addEventListener: () => {}, removeEventListener: () => {},
+  }
+  sandbox.window = sandbox
+  sandbox.globalThis = sandbox
+  try {
+    runInNewContext(source, sandbox)
+    assert(loadedModule !== undefined, 'lib/client.js did not register via __ModuleLoader__.load')
+    const ctx = {
+      effect: (fn) => { fn() },
+      inject: () => {},
+      get: () => undefined,
+      uiConversation: { events: { register: () => () => {} } },
+      locale: { register: () => () => {}, bind: () => (key) => key },
+      slots: {
+        inject: (_slot, factory) => { factory() },
+        register: (meta) => {
+          if (meta.name === 'sidebar.panellist' && meta.id === 'open-artifact') panelRegistered = true
+          return () => {}
+        },
+      },
+    }
+    loadedModule.apply(ctx)
+    return { eventSourceConstructions, panelRegistered }
+  } catch (error) {
+    return { error: `${error?.name ?? 'Error'}: ${error?.message ?? String(error)}`, eventSourceConstructions, panelRegistered }
+  }
+}
+
+/**
  * Run end-to-end real-byte qualification against a pinned `dsh-open-artifact@0.17.0` tarball:
  * single-run seeder adaptation, exact patched digest, live client bundle execution,
  * fresh opt-in vs existing enabled refresh seeding, and transactional tamper rejection.
@@ -101,6 +173,8 @@ export function resolveExplicitTarballPath(argv, env = process.env) {
  *   enPanel: string,
  *   enTitle: string,
  *   transactionalPreserved: boolean,
+ *   nativeCarrierPristineRejected: boolean,
+ *   nativeCarrierAdaptedActive: boolean,
  * }}
  */
 export function qualifyOpenArtifactTarball(tarballPath) {
@@ -260,6 +334,24 @@ export function qualifyOpenArtifactTarball(tarballPath) {
     assert(sidebarEntry?.label?.() === 'Open Artifact', `expected en sidebar label Open Artifact, got ${sidebarEntry?.label?.()}`)
     for (const cleanup of cleanups) cleanup()
 
+    // 2b. Native desktop carrier (WebKit) semantics: CSP-blocked `new EventSource(url)` throws
+    // synchronously. The pristine 0.17.0 bytes must fail `apply` (negative control) and the
+    // adapted bytes must activate without constructing an EventSource.
+    const pristineDir = join(root, 'pristine')
+    mkdirSync(pristineDir, { recursive: true })
+    execFileSync('tar', ['-xzf', tarballPath, '-C', pristineDir])
+    const pristineSource = readFileSync(join(pristineDir, 'package', 'lib', 'client.js'), 'utf8')
+    assert(sha256(pristineSource) === OPEN_ARTIFACT_CLIENT_SHA256, 'pristine tarball client digest mismatch')
+    const pristineNative = applyClientUnderNativeCarrier(pristineSource)
+    assert(
+      pristineNative.error !== undefined && /SecurityError/.test(pristineNative.error),
+      `pristine 0.17.0 client must fail apply under the native carrier CSP, got ${JSON.stringify(pristineNative)}`,
+    )
+    const adaptedNative = applyClientUnderNativeCarrier(patchedSource)
+    assert(adaptedNative.error === undefined, `adapted client failed apply under the native carrier: ${adaptedNative.error}`)
+    assert(adaptedNative.eventSourceConstructions === 0, 'adapted client constructed an EventSource under the native carrier')
+    assert(adaptedNative.panelRegistered, 'adapted client did not register the open-artifact sidebar panel under the native carrier')
+
     // 3. Brand-new profile: opt-in (installed with patched bytes, omitted from bundles).
     const freshProfile = join(root, 'fresh-profile')
     installPluginIntoProfile(stagedDir, freshProfile, SHIPPED, { defaultEnabled: false })
@@ -328,6 +420,8 @@ export function qualifyOpenArtifactTarball(tarballPath) {
       enPanel: mainDict.en.panel,
       enTitle: mainDict.en.title,
       transactionalPreserved: true,
+      nativeCarrierPristineRejected: true,
+      nativeCarrierAdaptedActive: true,
     }
   } finally {
     rmSync(root, { recursive: true, force: true })
@@ -336,9 +430,17 @@ export function qualifyOpenArtifactTarball(tarballPath) {
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   try {
-    const tarballPath = resolveExplicitTarballPath(process.argv.slice(2))
-    const result = qualifyOpenArtifactTarball(tarballPath)
-    console.log(JSON.stringify(result, undefined, 2))
+    const args = process.argv.slice(2)
+    if (args[0] === 'native-apply') {
+      if (!args[1]) throw new Error('usage: qualify-open-artifact.mjs native-apply <client.js>')
+      const result = applyClientUnderNativeCarrier(readFileSync(args[1], 'utf8'))
+      console.log(JSON.stringify(result))
+      if (result.error !== undefined || result.eventSourceConstructions !== 0 || !result.panelRegistered) process.exit(1)
+    } else {
+      const tarballPath = resolveExplicitTarballPath(args)
+      const result = qualifyOpenArtifactTarball(tarballPath)
+      console.log(JSON.stringify(result, undefined, 2))
+    }
   } catch (error) {
     console.error(error instanceof Error ? error.message : String(error))
     process.exit(1)

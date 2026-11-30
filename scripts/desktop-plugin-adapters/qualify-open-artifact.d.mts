@@ -14,4 +14,12 @@ export function qualifyOpenArtifactTarball(tarballPath: string): {
   enPanel: string
   enTitle: string
   transactionalPreserved: boolean
+  nativeCarrierPristineRejected: boolean
+  nativeCarrierAdaptedActive: boolean
+}
+
+export function applyClientUnderNativeCarrier(source: string): {
+  error?: string
+  eventSourceConstructions: number
+  panelRegistered: boolean
 }

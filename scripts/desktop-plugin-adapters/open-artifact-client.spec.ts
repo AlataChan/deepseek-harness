@@ -18,6 +18,7 @@ import {
   verifyAdaptedOpenArtifact,
 } from './open-artifact.mjs'
 import {
+  applyClientUnderNativeCarrier,
   qualifyOpenArtifactTarball,
   resolveExplicitTarballPath,
 } from './qualify-open-artifact.mjs'
@@ -59,6 +60,7 @@ function makeSyntheticOpenArtifactTree(dir: string, clientSource: string): void 
 
 const SYNTHETIC_CLIENT = [
   '// open-artifact 0.17.0 fixture',
+  'window.__ModuleLoader__.load({ id: "dsh-open-artifact", factory: (require) => {',
   '\t\tvar zh = {',
   '\t\t  panel: "Open Artifact",',
   '\t\t  title: "Open Artifact",',
@@ -73,8 +75,26 @@ const SYNTHETIC_CLIENT = [
   '\t\t  search: "Search artifacts",',
   '\t\t};',
   '\t\tvar PANEL_ID = "open-artifact";',
+  '\t\tvar PATHS = { events: "/api/events", hostOpens: "/api/host-opens" };',
+  '\t\tvar routeUrl = (path, params) => `${path.slice(1)}${params ? `?${new URLSearchParams(params)}` : ""}`;',
   '\t\tfunction apiFetch(url) { return fetch(routeUrl(url)); }',
-  '\t\tfunction apiEvents(url) { return new EventSource(routeUrl(url)); }',
+  '\t\tfunction events() {',
+  '\t\t    if (typeof EventSource === "undefined") return null;',
+  '\t\t    const source = new EventSource(routeUrl(PATHS.events));',
+  '\t\t    return () => source.close();',
+  '\t\t}',
+  '\t\tfunction followHostOpens(ctx) {',
+  '\t\t  if (typeof EventSource === "undefined") return () => {',
+  '\t\t  };',
+  '\t\t  const source = new EventSource(routeUrl(PATHS.hostOpens));',
+  '\t\t  return () => source.close();',
+  '\t\t}',
+  '\t\tfunction apply(ctx) {',
+  '\t\t  ctx.slots.register({ name: "sidebar.panellist", id: PANEL_ID, label: () => zh.panel });',
+  '\t\t  ctx.effect(() => followHostOpens(ctx), "host.open");',
+  '\t\t}',
+  '\t\treturn { PANEL_ID, apply, events };',
+  '}});',
   '',
 ].join('\n')
 
@@ -89,9 +109,40 @@ describe('open-artifact scoped desktop adapter (source-plane deterministic)', ()
     expect(patched).toContain('search: "搜索作品",')
     expect(patched).toContain('"update.one": "把 Open Artifact 更新到 {version}",')
     expect(patched).toContain('fetch(routeUrl(url))')
-    expect(patched).toContain('new EventSource(routeUrl(url))')
+    expect(patched).toContain('function openArtifactEventSourceUnavailable() {')
+    expect(patched).toContain('if (openArtifactEventSourceUnavailable()) return null;')
+    expect(patched).toContain('if (openArtifactEventSourceUnavailable()) return () => {')
+    expect(patched.match(/new EventSource\(/g)).toHaveLength(2)
     expect(patched).not.toContain('artifactDesktopTransport')
     expect(patched).not.toContain('desktop/openArtifactRoute')
+  })
+
+  it('keeps the native desktop carrier boot alive where WebKit throws on CSP-blocked EventSource', () => {
+    // Negative control: the unpatched bundle fails apply exactly like the native WKWebView boot.
+    const pristine = applyClientUnderNativeCarrier(SYNTHETIC_CLIENT)
+    expect(pristine.error).toMatch(/^SecurityError: /)
+    expect(pristine.eventSourceConstructions).toBe(1)
+
+    const patched = patchOpenArtifactClientSource(SYNTHETIC_CLIENT, {
+      expectedSha256: sha256(SYNTHETIC_CLIENT),
+    })
+    const adapted = applyClientUnderNativeCarrier(patched)
+    expect(adapted).toEqual({ eventSourceConstructions: 0, panelRegistered: true })
+  })
+
+  it('rejects a client whose EventSource subscription sites moved', () => {
+    const missingHostOpens = SYNTHETIC_CLIENT.replace('function followHostOpens(ctx) {', 'function followOpens(ctx) {')
+    expect(() => patchOpenArtifactClientSource(missingHostOpens, {
+      expectedSha256: sha256(missingHostOpens),
+    })).toThrow(/could not find host\.open EventSource site/)
+    const missingEvents = SYNTHETIC_CLIENT.replace('if (typeof EventSource === "undefined") return null;', 'if (!globalThis.EventSource) return null;')
+    expect(() => patchOpenArtifactClientSource(missingEvents, {
+      expectedSha256: sha256(missingEvents),
+    })).toThrow(/could not find events EventSource site/)
+    const extraConstruction = `${SYNTHETIC_CLIENT}new EventSource("x");\n`
+    expect(() => patchOpenArtifactClientSource(extraConstruction, {
+      expectedSha256: sha256(extraConstruction),
+    })).toThrow(/3 EventSource constructions/)
   })
 
   it('rejects tampered bytes, double-patching, and missing or ambiguous replacement targets', () => {

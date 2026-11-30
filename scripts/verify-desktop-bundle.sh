@@ -391,9 +391,15 @@ while IFS= read -r dest; do
         bad "$dest is missing its packaged Motion runtime"
       fi
       if "$RES/node" "$REPO_ROOT/scripts/desktop-plugin-adapters/open-artifact.mjs" verify "$plugin_dir" >/dev/null; then
-        ok "$dest carries the verified 产品库 zh localization (en and PANEL_ID preserved)"
+        ok "$dest carries the verified 产品库 zh localization and native-carrier EventSource guard (en and PANEL_ID preserved)"
       else
-        bad "$dest lib/client.js missing verified 产品库 localization patch"
+        bad "$dest lib/client.js missing verified 产品库 localization or native-carrier EventSource guard"
+      fi
+      # WKWebView throws on a CSP-blocked EventSource; an enabled bundle must still activate at cold boot.
+      if "$RES/node" "$REPO_ROOT/scripts/desktop-plugin-adapters/qualify-open-artifact.mjs" native-apply "$plugin_dir/lib/client.js"; then
+        ok "$dest activates under native carrier CSP semantics without constructing an EventSource"
+      else
+        bad "$dest fails apply under native carrier CSP semantics (desktop cold boot would report dsh-open-artifact: failed)"
       fi
     fi
     if [[ "$dest" == "@deepseek-ai/dsh-experimental-desktop-ask-data" ]]; then
