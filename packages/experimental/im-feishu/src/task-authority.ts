@@ -366,49 +366,64 @@ export class TaskAuthority {
    * @param targetPersonKey - Canonical personKey of the member to revoke.
    * @returns True when the member held a grant and was removed; false when already absent.
    */
-  async revokeMemberKey(actor: VerifiedPerson, targetPersonKey: string): Promise<boolean> {
-    if (this.roleInProject(actor) !== 'owner') {
-      throw new TaskAdmissionError('revoked', 'Only a current project owner can revoke')
-    }
-    const existing = this.grants.get(this.share.projectCode)
-    if (!existing) return false
-    if (existing.owners.includes(targetPersonKey) && existing.owners.length <= 1) {
-      throw new TaskAdmissionError('sole-owner', 'Cannot revoke the sole project owner')
-    }
-    const wasOwner = existing.owners.includes(targetPersonKey)
-    const wasReader = existing.readers.includes(targetPersonKey)
-    if (!wasOwner && !wasReader) return false
-    await this.grants.update(this.share.projectCode, (current) => {
-      const { readerEnrollmentClaims: existingClaims, ...base } = current
-      const nextClaims = existingClaims === undefined
-        ? undefined
-        : Object.fromEntries(Object.entries(existingClaims).filter(([k]) => k !== targetPersonKey))
-      return {
-        ...base,
-        owners: current.owners.filter(item => item !== targetPersonKey),
-        readers: current.readers.filter(item => item !== targetPersonKey),
-        revokedReaders: wasReader && !current.revokedReaders.includes(targetPersonKey)
-          ? [...current.revokedReaders, targetPersonKey]
-          : current.revokedReaders,
-        ...(nextClaims !== undefined && Object.keys(nextClaims).length > 0 ? { readerEnrollmentClaims: nextClaims } : {}),
+  revokeMemberKey(actor: VerifiedPerson, targetPersonKey: string): Promise<boolean> {
+    return this.enqueue(async () => {
+      const parsedActor = parseVerifiedPerson(actor)
+      if (parsedActor.appId !== this.route.person.appId || parsedActor.tenantId !== this.route.person.tenantId) {
+        throw new TaskAdmissionError('revoked', 'Only a current project owner can revoke')
       }
+      const actorKey = personKey(parsedActor)
+      const existing = this.grants.get(this.share.projectCode)
+      if (!existing || !existing.owners.includes(actorKey)) {
+        throw new TaskAdmissionError('revoked', 'Only a current project owner can revoke')
+      }
+      let removed = false
+      await this.grants.update(this.share.projectCode, (current) => {
+        if (!current.owners.includes(actorKey)) {
+          throw new TaskAdmissionError('revoked', 'Only a current project owner can revoke')
+        }
+        if (current.owners.includes(targetPersonKey) && current.owners.length <= 1) {
+          throw new TaskAdmissionError('sole-owner', 'Cannot revoke the sole project owner')
+        }
+        const wasOwner = current.owners.includes(targetPersonKey)
+        const wasReader = current.readers.includes(targetPersonKey)
+        if (!wasOwner && !wasReader) {
+          removed = false
+          return current
+        }
+        removed = true
+        const { readerEnrollmentClaims: existingClaims, ...base } = current
+        const nextClaims = existingClaims === undefined
+          ? undefined
+          : Object.fromEntries(Object.entries(existingClaims).filter(([k]) => k !== targetPersonKey))
+        return {
+          ...base,
+          owners: current.owners.filter(item => item !== targetPersonKey),
+          readers: current.readers.filter(item => item !== targetPersonKey),
+          revokedReaders: wasReader && !current.revokedReaders.includes(targetPersonKey)
+            ? [...current.revokedReaders, targetPersonKey]
+            : current.revokedReaders,
+          ...(nextClaims !== undefined && Object.keys(nextClaims).length > 0 ? { readerEnrollmentClaims: nextClaims } : {}),
+        }
+      })
+      return removed
     })
-    return true
   }
 
   /**
    * Enroll a new reader or restore a previously revoked reader on behalf of a verified current owner.
-   * Preserves all retained tasks and sessions; read-time grant checks observe the restoration immediately.
-   * When `options.claimId` is supplied (two-phase pairing), atomically stamps that claim on newly
-   * granted/restored readers; when omitted (independent owner enrollment), clears any prior claim
-   * so an unrelated failed pairing can never roll back the independent grant.
+   * Serialized on the authority queue and re-validates live owner authority and reader state inside
+   * the `grants.update` mutator so a concurrently committed independent grant can never be stolen by
+   * a queued pairing claim. When `options.claimId` is supplied (two-phase pairing), atomically stamps
+   * that claim ONLY when newly adding/restoring the reader; when omitted (independent owner enrollment),
+   * clears any prior claim even if the person is already a reader.
    *
    * @param actor - Verified current project owner executing the enrollment or restoration.
    * @param target - Verified person belonging to this deployment's provider, app, and tenant.
    * @param options - Optional durable enrollment claim ID for two-phase pairing compensation.
    * @returns Whether the grant changed, whether a prior revocation tombstone was cleared, and canonical personKey.
    */
-  async enrollReader(
+  enrollReader(
     actor: VerifiedPerson,
     target: VerifiedPerson,
     options?: { readonly claimId?: string | undefined },
@@ -417,54 +432,69 @@ export class TaskAuthority {
     readonly restored: boolean
     readonly personKey: string
   }> {
-    if (this.roleInProject(actor) !== 'owner') {
-      throw new TaskAdmissionError('revoked', 'Only a current project owner can enroll participants')
-    }
-    const parsed = parseVerifiedPerson(target)
-    if (parsed.provider !== this.route.person.provider || parsed.appId !== this.route.person.appId
-      || parsed.tenantId !== this.route.person.tenantId) {
-      throw new TaskAdmissionError('grant-mismatch', 'Participant identity does not match deployment app and tenant')
-    }
-    const existing = this.grants.get(this.share.projectCode)
-    if (!existing) {
-      throw new TaskAdmissionError('revoked', 'Project grant record is absent')
-    }
-    const key = personKey(parsed)
-    if (existing.owners.includes(key)) {
-      return { changed: false, restored: false, personKey: key }
-    }
-    const restored = existing.revokedReaders.includes(key)
-    const alreadyReader = existing.readers.includes(key)
-    const claimId = options?.claimId
-    if (alreadyReader && !restored) {
-      // Independent owner enrollment (no claimId) affirms ownership and clears any pending pairing claim.
-      if (claimId === undefined && existing.readerEnrollmentClaims?.[key] !== undefined) {
-        await this.grants.update(this.share.projectCode, (current) => {
-          const remaining = Object.fromEntries(
-            Object.entries(current.readerEnrollmentClaims ?? {}).filter(([k]) => k !== key),
-          )
-          const { readerEnrollmentClaims: _drop, ...base } = current
-          return Object.keys(remaining).length > 0 ? { ...base, readerEnrollmentClaims: remaining } : base
-        })
+    return this.enqueue(async () => {
+      const parsedActor = parseVerifiedPerson(actor)
+      const parsed = parseVerifiedPerson(target)
+      if (parsed.appId !== this.route.person.appId || parsed.tenantId !== this.route.person.tenantId) {
+        throw new TaskAdmissionError('grant-mismatch', 'Participant identity does not match deployment app and tenant')
       }
-      return { changed: false, restored: false, personKey: key }
-    }
-    await this.grants.update(this.share.projectCode, (current) => {
-      const { readerEnrollmentClaims: existingClaims, ...base } = current
-      const filteredClaims = Object.fromEntries(
-        Object.entries(existingClaims ?? {}).filter(([k]) => k !== key),
-      )
-      const nextClaims: Record<string, string> = claimId !== undefined
-        ? { ...filteredClaims, [key]: claimId }
-        : filteredClaims
-      return {
-        ...base,
-        readers: current.readers.includes(key) ? current.readers : [...current.readers, key],
-        revokedReaders: current.revokedReaders.filter(item => item !== key),
-        ...(Object.keys(nextClaims).length > 0 ? { readerEnrollmentClaims: nextClaims } : {}),
+      if (parsedActor.appId !== this.route.person.appId || parsedActor.tenantId !== this.route.person.tenantId) {
+        throw new TaskAdmissionError('revoked', 'Only a current project owner can enroll participants')
       }
+      const actorKey = personKey(parsedActor)
+      const existing = this.grants.get(this.share.projectCode)
+      if (!existing) {
+        throw new TaskAdmissionError('revoked', 'Project grant record is absent')
+      }
+      if (!existing.owners.includes(actorKey)) {
+        throw new TaskAdmissionError('revoked', 'Only a current project owner can enroll participants')
+      }
+      const key = personKey(parsed)
+      const claimId = options?.claimId
+      let result: { readonly changed: boolean; readonly restored: boolean; readonly personKey: string } = {
+        changed: false,
+        restored: false,
+        personKey: key,
+      }
+      await this.grants.update(this.share.projectCode, (current) => {
+        if (!current.owners.includes(actorKey)) {
+          throw new TaskAdmissionError('revoked', 'Only a current project owner can enroll participants')
+        }
+        if (current.owners.includes(key)) {
+          result = { changed: false, restored: false, personKey: key }
+          return current
+        }
+        const restored = current.revokedReaders.includes(key)
+        const alreadyReader = current.readers.includes(key)
+        const { readerEnrollmentClaims: existingClaims, ...base } = current
+        if (alreadyReader && !restored) {
+          result = { changed: false, restored: false, personKey: key }
+          // Independent owner enrollment (no claimId) affirms ownership and clears any pending pairing claim.
+          // A pairing claim (claimId !== undefined) MUST NEVER steal ownership of an already-active reader!
+          if (claimId === undefined && existingClaims?.[key] !== undefined) {
+            const remaining = Object.fromEntries(
+              Object.entries(existingClaims).filter(([k]) => k !== key),
+            )
+            return Object.keys(remaining).length > 0 ? { ...base, readerEnrollmentClaims: remaining } : base
+          }
+          return current
+        }
+        const filteredClaims = Object.fromEntries(
+          Object.entries(existingClaims ?? {}).filter(([k]) => k !== key),
+        )
+        const nextClaims: Record<string, string> = claimId !== undefined
+          ? { ...filteredClaims, [key]: claimId }
+          : filteredClaims
+        result = { changed: true, restored, personKey: key }
+        return {
+          ...base,
+          readers: current.readers.includes(key) ? current.readers : [...current.readers, key],
+          revokedReaders: current.revokedReaders.filter(item => item !== key),
+          ...(Object.keys(nextClaims).length > 0 ? { readerEnrollmentClaims: nextClaims } : {}),
+        }
+      })
+      return result
     })
-    return { changed: true, restored, personKey: key }
   }
 
   /**

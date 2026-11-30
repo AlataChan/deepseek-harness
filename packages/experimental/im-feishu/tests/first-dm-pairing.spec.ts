@@ -2112,4 +2112,96 @@ describe('first-DM self-service pairing and owner access approval', () => {
       await hRecovered.dispose()
     }
   })
+
+  it('prevents a concurrently queued pairing claim from stealing an independent grant and enforces owner checks inside serialized grant mutations', async () => {
+    const dirs = await prepareFixtureWorkspace()
+    const OWNER2 = {
+      provider: 'feishu' as const,
+      appId: APP_ID,
+      tenantId: TENANT_ID,
+      family: 'open_id' as const,
+      value: 'ou_owner2_concurrent',
+    }
+    const { DomainFacility } = await import('@deepseek-ai/dsh-storage-domain')
+    const { SqliteStorageBackend } = await import('@deepseek-ai/dsh-storage-sqlite')
+    const { TaskAuthority, taskDomainSpec } = await import('../src/task-authority.ts')
+
+    const ctx = new Context()
+    await ctx.plugin(Storage)
+    const sqlite = new SqliteStorageBackend({ path: join(dirs.runtimeDir, 'tenant-runtime.sqlite'), journalMode: 'wal' })
+    const unregister = ctx.storage.backend.register('sqlite:concurrent-grant-race', sqlite)
+    try {
+      const facility = new DomainFacility(ctx, { backend: 'sqlite:concurrent-grant-race', routes: {} })
+      const domain = await facility.open(taskDomainSpec)
+      const grantsTable = domain.table('grants')
+      const authority = await TaskAuthority.open(
+        domain,
+        { assistantId: ASSISTANT_ID, chatId: ALICE_DM_CHAT_ID, projectCode: 'qinghe', person: ALICE },
+        {
+          projectCode: 'qinghe',
+          sourcePath: dirs.sourceDir,
+          publishRoot: dirs.publishDir,
+          owners: [ALICE, OWNER2],
+          readers: [BOB],
+          guidelinesFile: 'guidelines.md',
+        },
+      )
+
+      // 1. Reverse-order concurrent race on TaskAuthority queue:
+      //    independent enrollReader(OWNER2, CHARLIE) queues FIRST, pairing enrollReader(ALICE, CHARLIE, claimId)
+      //    queues SECOND in the exact same tick before the first write commits!
+      const [independentRes, pairingRes] = await Promise.all([
+        authority.enrollReader(OWNER2, CHARLIE),
+        authority.enrollReader(ALICE, CHARLIE, { claimId: 'ar_reverse_race_charlie' }),
+      ])
+      expect(independentRes.changed).toBe(true)
+      expect(pairingRes.changed).toBe(false)
+      expect(grantsTable.get('qinghe')?.readers).toContain(personKey(CHARLIE))
+      expect(grantsTable.get('qinghe')?.readerEnrollmentClaims?.[personKey(CHARLIE)]).toBeUndefined()
+      // Compensation with ar_reverse_race_charlie MUST NOT delete the independent grant!
+      expect(await authority.rollbackEnrolledReader('qinghe', CHARLIE, { claimId: 'ar_reverse_race_charlie' })).toBe(false)
+      expect(grantsTable.get('qinghe')?.readers).toContain(personKey(CHARLIE))
+
+      // 2. Direct KvTable queued-mutator race (pairing reads old row BEFORE an independent KvTable.update commits!):
+      const kvFirst = grantsTable.update('qinghe', current => ({
+        ...current,
+        readers: current.readers.includes(personKey(DAVE)) ? current.readers : [...current.readers, personKey(DAVE)],
+      }))
+      const kvSecond = authority.enrollReader(ALICE, DAVE, { claimId: 'ar_kv_race_dave' })
+      const [, kvPairingRes] = await Promise.all([kvFirst, kvSecond])
+      expect(kvPairingRes.changed).toBe(false)
+      expect(grantsTable.get('qinghe')?.readers).toContain(personKey(DAVE))
+      expect(grantsTable.get('qinghe')?.readerEnrollmentClaims?.[personKey(DAVE)]).toBeUndefined()
+      expect(await authority.rollbackEnrolledReader('qinghe', DAVE, { claimId: 'ar_kv_race_dave' })).toBe(false)
+      expect(grantsTable.get('qinghe')?.readers).toContain(personKey(DAVE))
+
+      // 3. Concurrent owner revocation ahead of BOTH a new-reader enrollReader AND an already-reader claim-clear enrollReader:
+      //    First create a genuinely claimed reader (FRANK) owned by ar_claimed_frank.
+      const FRANK = {
+        provider: 'feishu' as const, appId: APP_ID, tenantId: TENANT_ID, family: 'open_id' as const, value: 'ou_frank_claimed',
+      }
+      await authority.enrollReader(ALICE, FRANK, { claimId: 'ar_claimed_frank' })
+      expect(grantsTable.get('qinghe')?.readerEnrollmentClaims?.[personKey(FRANK)]).toBe('ar_claimed_frank')
+
+      // Queue OWNER2 revoking ALICE FIRST, then in the same tick ALICE tries to enroll EVE and clear FRANK's claim!
+      const pRevokeAlice = authority.revokeMemberKey(OWNER2, personKey(ALICE))
+      const pRevokedNewEnroll = authority.enrollReader(ALICE, EVE)
+      const pRevokedClaimClear = authority.enrollReader(ALICE, FRANK)
+      await expect(pRevokeAlice).resolves.toBe(true)
+      await expect(pRevokedNewEnroll).rejects.toThrow('Only a current project owner can enroll participants')
+      await expect(pRevokedClaimClear).rejects.toThrow('Only a current project owner can enroll participants')
+
+      // EVE was NOT enrolled, and FRANK's claim was NOT cleared by the revoked owner!
+      expect(grantsTable.get('qinghe')?.readers).not.toContain(personKey(EVE))
+      expect(grantsTable.get('qinghe')?.readerEnrollmentClaims?.[personKey(FRANK)]).toBe('ar_claimed_frank')
+
+      // Truly owned ar_claimed_frank still compensates cleanly!
+      expect(await authority.rollbackEnrolledReader('qinghe', FRANK, { claimId: 'ar_claimed_frank' })).toBe(true)
+      expect(grantsTable.get('qinghe')?.readers).not.toContain(personKey(FRANK))
+    } finally {
+      await sqlite.close()
+      unregister()
+      await ctx.fiber.dispose()
+    }
+  })
 })
