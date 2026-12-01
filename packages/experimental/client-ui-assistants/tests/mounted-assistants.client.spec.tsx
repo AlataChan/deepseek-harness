@@ -6,7 +6,7 @@
  * operations, and the served model catalog.
  */
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react'
 import { Context } from '@deepseek-ai/cordis'
 import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
 import type { SessionBinding, SessionReference } from '@deepseek-ai/dsh-api-session-controller/client'
@@ -376,6 +376,9 @@ describe('mounted assistants operations', () => {
     // The profile card renders first; the team card owns the second details action.
     fireEvent.click(screen.getAllByText(zh.details)[1]!)
     fireEvent.click(screen.getByTestId('edit-team-button'))
+    await vi.waitFor(() => {
+      expect(screen.getByTestId<HTMLSelectElement>('seat-model-select-drafter').disabled).toBe(false)
+    })
     fireEvent.change(screen.getByTestId('edit-team-name-input'), { target: { value: '改名团队' } })
     fireEvent.change(screen.getByTestId('seat-duty-input-drafter'), { target: { value: '起草与润色' } })
     fireEvent.change(screen.getByTestId('seat-model-select-drafter'), { target: { value: 'deepseek:deepseek-reasoner' } })
@@ -1174,5 +1177,410 @@ describe('Mounted management deletion', () => {
     expect(screen.queryByText(zh.empty)).toBeNull()
     expect(screen.queryByRole('alert')).toBeNull()
     visit5.unmount()
+  })
+
+  it('guards TeamEditorModal submit for a previously drafted seat route across pending, failed, and ready retry without partial mutations', async () => {
+    const initialCatalog: ModelCatalog = {
+      default: { provider: 'deepseek', model: 'deepseek-chat' },
+      routableProviders: ['deepseek'],
+      groups: [{
+        id: 'deepseek',
+        name: 'DeepSeek',
+        models: [
+          { id: 'deepseek-chat', name: 'DeepSeek Chat' },
+          { id: 'drafted-flash', name: 'Drafted Flash' },
+        ],
+      }],
+      failures: [],
+    }
+    const failureOnlyCatalog: ModelCatalog = {
+      default: { provider: 'deepseek', model: 'deepseek-chat' },
+      routableProviders: [],
+      groups: [],
+      failures: [{ id: 'deepseek', name: 'DeepSeek', message: 'INTERNAL_SECRET_401_BACKEND_ERR' }],
+    }
+    const catalogWithoutDrafted: ModelCatalog = {
+      default: { provider: 'deepseek', model: 'deepseek-chat' },
+      routableProviders: ['deepseek'],
+      groups: [{
+        id: 'deepseek',
+        name: 'DeepSeek',
+        models: [{ id: 'deepseek-chat', name: 'DeepSeek Chat' }],
+      }],
+      failures: [],
+    }
+
+    const pendingRefresh = deferred<{ ok: true; value: ModelCatalog }>()
+    const retryRemoved = deferred<{ ok: true; value: ModelCatalog }>()
+    const reopenReady = deferred<{ ok: true; value: ModelCatalog }>()
+    const reopenPending = deferred<{ ok: true; value: ModelCatalog }>()
+    const reopenRetryValid = deferred<{ ok: true; value: ModelCatalog }>()
+    const queued: (() => Promise<{ ok: true; value: ModelCatalog }>)[] = []
+    const modelCatalog = vi.fn(() => queued.shift()?.() ?? Promise.resolve({ ok: true as const, value: initialCatalog }))
+
+    const updateSeat = vi.fn(async (seatId: TeamSeatId, _patch: unknown) => testSeats.find(seat => seat.id === seatId)!)
+    const updateTeam = vi.fn(async () => ({ ...testTeam, revision: testTeam.revision + 1 }))
+
+    const { view } = await mountBench(
+      {
+        listProfiles: async () => [testProfile],
+        listTeams: async () => [testTeam],
+        listSeats: async () => testSeats,
+        getConversationBySession: async () => undefined,
+        updateSeat,
+        updateTeam,
+      },
+      { session: { modelCatalog } },
+    )
+
+    expect(await screen.findByText(testProfile.name)).toBeTruthy()
+    fireEvent.click(screen.getAllByText(zh.details)[1]!)
+    expect(await screen.findByTestId('edit-team-button')).toBeTruthy()
+
+    // Open editor and wait for initial catalog with drafted-flash to settle ready.
+    fireEvent.click(screen.getByTestId('edit-team-button'))
+    await vi.waitFor(() => {
+      const reviewerSelect = screen.getByTestId<HTMLSelectElement>('seat-model-select-reviewer')
+      expect(reviewerSelect.disabled).toBe(false)
+      expect(reviewerSelect.textContent).toContain('Drafted Flash')
+    })
+
+    // User creates a mixed draft: team name + drafter duty + reviewer concrete modelOverride.
+    fireEvent.change(screen.getByTestId('edit-team-name-input'), { target: { value: '混合草稿团队' } })
+    fireEvent.change(screen.getByTestId('seat-duty-input-drafter'), { target: { value: '更新后的起草职责' } })
+    fireEvent.change(screen.getByTestId('seat-model-select-reviewer'), { target: { value: 'deepseek:drafted-flash' } })
+    expect(screen.getByTestId<HTMLButtonElement>('edit-team-save').disabled).toBe(false)
+
+    // Start a new pending catalog refresh while modal stays open with stale options still in state.
+    queued.push(() => pendingRefresh.promise, () => retryRemoved.promise)
+    fireEvent.click(screen.getByTestId('edit-team-button'))
+    const reviewerDuringPending = screen.getByTestId<HTMLSelectElement>('seat-model-select-reviewer')
+    expect(reviewerDuringPending.disabled).toBe(true)
+    expect(reviewerDuringPending.getAttribute('aria-busy')).toBe('true')
+    expect(reviewerDuringPending.value).toBe('deepseek:drafted-flash')
+    expect(screen.getByTestId<HTMLButtonElement>('edit-team-save').disabled).toBe(true)
+
+    // Direct form submission during pending refresh must be blocked before any partial seat/team mutation.
+    const form = screen.getByTestId('edit-team-name-input').closest('form')!
+    fireEvent.submit(form)
+    await act(async () => {})
+    expect(updateSeat).not.toHaveBeenCalled()
+    expect(updateTeam).not.toHaveBeenCalled()
+    expect(screen.getByTestId<HTMLInputElement>('edit-team-name-input').value).toBe('混合草稿团队')
+    expect(screen.getByTestId<HTMLInputElement>('seat-duty-input-drafter').value).toBe('更新后的起草职责')
+    expect(screen.getByTestId<HTMLSelectElement>('seat-model-select-reviewer').value).toBe('deepseek:drafted-flash')
+
+    // Pending refresh settles with a Host failure-only success envelope -> treated as load error without leaking backend details.
+    await act(async () => { pendingRefresh.resolve({ ok: true, value: failureOnlyCatalog }) })
+    expect(await screen.findByTestId('retry-models-button')).toBeTruthy()
+    expect(document.body.textContent).not.toContain('INTERNAL_SECRET_401_BACKEND_ERR')
+    expect(screen.getByTestId<HTMLSelectElement>('seat-model-select-reviewer').disabled).toBe(true)
+    expect(screen.getByTestId<HTMLButtonElement>('edit-team-save').disabled).toBe(true)
+
+    fireEvent.submit(form)
+    await act(async () => {})
+    expect(updateSeat).not.toHaveBeenCalled()
+    expect(updateTeam).not.toHaveBeenCalled()
+    expect(screen.getByTestId<HTMLInputElement>('edit-team-name-input').value).toBe('混合草稿团队')
+    expect(screen.getByTestId<HTMLInputElement>('seat-duty-input-drafter').value).toBe('更新后的起草职责')
+    expect(screen.getByTestId<HTMLSelectElement>('seat-model-select-reviewer').value).toBe('deepseek:drafted-flash')
+
+    // Click Retry -> pending again, draft still preserved and submit still blocked.
+    fireEvent.click(screen.getByTestId('retry-models-button'))
+    expect(screen.getByTestId<HTMLSelectElement>('seat-model-select-reviewer').disabled).toBe(true)
+    fireEvent.submit(form)
+    await act(async () => {})
+    expect(updateSeat).not.toHaveBeenCalled()
+    expect(updateTeam).not.toHaveBeenCalled()
+
+    // Retry resolves ready WITHOUT drafted-flash -> rejected ready route stays blocked until user changes/reverts it.
+    await act(async () => { retryRemoved.resolve({ ok: true, value: catalogWithoutDrafted }) })
+    await vi.waitFor(() => {
+      const reviewerAfterRetry = screen.getByTestId<HTMLSelectElement>('seat-model-select-reviewer')
+      expect(reviewerAfterRetry.disabled).toBe(false)
+      expect(reviewerAfterRetry.textContent).toContain('deepseek / drafted-flash')
+      expect(reviewerAfterRetry.textContent).toContain(zh.modelUnavailable)
+    })
+    const dialog = screen.getByRole('dialog')
+    expect(screen.getByTestId<HTMLButtonElement>('edit-team-save').disabled).toBe(true)
+    expect(within(dialog).getByRole('alert').textContent).toContain(zh.invalidModelSelection)
+
+    fireEvent.submit(form)
+    await act(async () => {})
+    expect(updateSeat).not.toHaveBeenCalled()
+    expect(updateTeam).not.toHaveBeenCalled()
+    expect(screen.getByTestId<HTMLInputElement>('edit-team-name-input').value).toBe('混合草稿团队')
+    expect(screen.getByTestId<HTMLInputElement>('seat-duty-input-drafter').value).toBe('更新后的起草职责')
+
+    // Reverting the model draft to inherit unblocks saving the preserved non-model edits.
+    fireEvent.change(screen.getByTestId('seat-model-select-reviewer'), { target: { value: '' } })
+    expect(screen.getByTestId<HTMLButtonElement>('edit-team-save').disabled).toBe(false)
+    expect(within(dialog).queryByRole('alert')).toBeNull()
+    fireEvent.click(screen.getByTestId('edit-team-save'))
+    await vi.waitFor(() => {
+      expect(updateTeam).toHaveBeenCalledTimes(1)
+    })
+    expect(updateSeat).toHaveBeenCalledTimes(1)
+    expect(updateSeat).toHaveBeenCalledWith(TeamSeatId('seat-drafter'), { duty: '更新后的起草职责' })
+    expect(updateTeam).toHaveBeenCalledWith(
+      testTeam.id,
+      testTeam.revision,
+      expect.objectContaining({ name: '混合草稿团队' }),
+    )
+
+    // Second pass: retry revalidates the previously drafted route, so saving commits both non-model and model updates.
+    updateSeat.mockClear()
+    updateTeam.mockClear()
+    queued.push(() => reopenReady.promise, () => reopenPending.promise, () => reopenRetryValid.promise)
+    fireEvent.click(screen.getByTestId('edit-team-button'))
+    await act(async () => { reopenReady.resolve({ ok: true, value: initialCatalog }) })
+    await vi.waitFor(() => {
+      expect(screen.getByTestId<HTMLSelectElement>('seat-model-select-reviewer').disabled).toBe(false)
+    })
+
+    fireEvent.change(screen.getByTestId('edit-team-name-input'), { target: { value: '二次验证团队' } })
+    fireEvent.change(screen.getByTestId('seat-duty-input-drafter'), { target: { value: '二次验证职责' } })
+    fireEvent.change(screen.getByTestId('seat-model-select-reviewer'), { target: { value: 'deepseek:drafted-flash' } })
+
+    fireEvent.click(screen.getByTestId('edit-team-button'))
+    expect(screen.getByTestId<HTMLButtonElement>('edit-team-save').disabled).toBe(true)
+    await act(async () => { reopenPending.resolve({ ok: true, value: failureOnlyCatalog }) })
+    expect(await screen.findByTestId('retry-models-button')).toBeTruthy()
+    expect(screen.getByTestId<HTMLButtonElement>('edit-team-save').disabled).toBe(true)
+
+    fireEvent.click(screen.getByTestId('retry-models-button'))
+    await act(async () => { reopenRetryValid.resolve({ ok: true, value: initialCatalog }) })
+    await vi.waitFor(() => {
+      expect(screen.getByTestId<HTMLSelectElement>('seat-model-select-reviewer').disabled).toBe(false)
+      expect(screen.getByTestId<HTMLButtonElement>('edit-team-save').disabled).toBe(false)
+    })
+    fireEvent.click(screen.getByTestId('edit-team-save'))
+    await vi.waitFor(() => {
+      expect(updateTeam).toHaveBeenCalledTimes(1)
+    })
+    expect(updateSeat).toHaveBeenCalledTimes(2)
+    expect(updateSeat).toHaveBeenNthCalledWith(1, TeamSeatId('seat-drafter'), { duty: '二次验证职责' })
+    expect(updateSeat).toHaveBeenNthCalledWith(2, TeamSeatId('seat-reviewer'), {
+      modelOverride: { provider: 'deepseek', model: 'drafted-flash' },
+    })
+    expect(updateTeam).toHaveBeenCalledWith(
+      testTeam.id,
+      testTeam.revision,
+      expect.objectContaining({ name: '二次验证团队' }),
+    )
+    view.unmount()
+  })
+
+  it('keeps non-model-only TeamEditorModal edits saveable during pending catalog loading and failure-only catalog errors', async () => {
+    const failureOnlyCatalog: ModelCatalog = {
+      default: { provider: 'deepseek', model: 'deepseek-chat' },
+      routableProviders: [],
+      groups: [],
+      failures: [{ id: 'deepseek', name: 'DeepSeek', message: 'BACKEND_OUTAGE_503' }],
+    }
+    const seatsWithPersistedOverride: readonly TeamSeat[] = [
+      { ...testSeats[0]!, modelOverride: { provider: 'deepseek', model: 'legacy-persisted' } },
+      testSeats[1]!,
+    ]
+    const pendingEditorLoad = deferred<{ ok: true; value: ModelCatalog }>()
+    const pendingEditorFail = deferred<{ ok: true; value: ModelCatalog }>()
+    const queued: (() => Promise<{ ok: true; value: ModelCatalog }>)[] = []
+    const modelCatalog = vi.fn(() => queued.shift()?.() ?? Promise.resolve({
+      ok: true as const,
+      value: { default: { provider: 'deepseek', model: 'deepseek-chat' }, routableProviders: [], groups: [], failures: [] },
+    }))
+    const updateSeat = vi.fn(async (seatId: TeamSeatId) => seatsWithPersistedOverride.find(seat => seat.id === seatId)!)
+    const updateTeam = vi.fn(async () => ({ ...testTeam, revision: testTeam.revision + 1 }))
+
+    const { view } = await mountBench(
+      {
+        listProfiles: async () => [testProfile],
+        listTeams: async () => [testTeam],
+        listSeats: async () => seatsWithPersistedOverride,
+        getConversationBySession: async () => undefined,
+        updateSeat,
+        updateTeam,
+      },
+      { session: { modelCatalog } },
+    )
+
+    expect(await screen.findByText(testProfile.name)).toBeTruthy()
+    fireEvent.click(screen.getAllByText(zh.details)[1]!)
+    expect(await screen.findByTestId('edit-team-button')).toBeTruthy()
+
+    // Open editor with catalog still pending -> non-model edits save cleanly even though model pickers are disabled.
+    queued.push(() => pendingEditorLoad.promise)
+    fireEvent.click(screen.getByTestId('edit-team-button'))
+    expect(screen.getByTestId<HTMLSelectElement>('seat-model-select-drafter').disabled).toBe(true)
+    expect(screen.getByTestId<HTMLButtonElement>('edit-team-save').disabled).toBe(false)
+
+    fireEvent.change(screen.getByTestId('edit-team-name-input'), { target: { value: '加载中重命名' } })
+    fireEvent.change(screen.getByTestId('seat-duty-input-drafter'), { target: { value: '加载中更新职责' } })
+    fireEvent.click(screen.getByTestId('edit-team-save'))
+    await vi.waitFor(() => {
+      expect(updateTeam).toHaveBeenCalledTimes(1)
+    })
+    expect(updateSeat).toHaveBeenCalledTimes(1)
+    expect(updateSeat).toHaveBeenCalledWith(TeamSeatId('seat-drafter'), { duty: '加载中更新职责' })
+    expect(updateTeam).toHaveBeenCalledWith(
+      testTeam.id,
+      testTeam.revision,
+      expect.objectContaining({ name: '加载中重命名' }),
+    )
+    expect(screen.queryByTestId('edit-team-save')).toBeNull()
+
+    // Reopen editor and settle with a Host failure-only catalog -> non-model edits still save cleanly.
+    updateSeat.mockClear()
+    updateTeam.mockClear()
+    queued.push(() => pendingEditorFail.promise)
+    fireEvent.click(screen.getByTestId('edit-team-button'))
+    await act(async () => { pendingEditorFail.resolve({ ok: true, value: failureOnlyCatalog }) })
+    expect(await screen.findByTestId('retry-models-button')).toBeTruthy()
+    expect(document.body.textContent).not.toContain('BACKEND_OUTAGE_503')
+    expect(screen.getByTestId<HTMLSelectElement>('seat-model-select-drafter').disabled).toBe(true)
+    expect(screen.getByTestId<HTMLButtonElement>('edit-team-save').disabled).toBe(false)
+
+    fireEvent.change(screen.getByTestId('edit-desc-input'), { target: { value: '失败时更新描述' } })
+    fireEvent.change(screen.getByTestId('seat-duty-input-reviewer'), { target: { value: '失败时更新审核职责' } })
+    fireEvent.click(screen.getByTestId('edit-team-save'))
+    await vi.waitFor(() => {
+      expect(updateTeam).toHaveBeenCalledTimes(1)
+    })
+    expect(updateSeat).toHaveBeenCalledTimes(1)
+    expect(updateSeat).toHaveBeenCalledWith(TeamSeatId('seat-reviewer'), { duty: '失败时更新审核职责' })
+    expect(updateTeam).toHaveBeenCalledWith(
+      testTeam.id,
+      testTeam.revision,
+      expect.objectContaining({ description: '失败时更新描述' }),
+    )
+    expect(screen.queryByTestId('edit-team-save')).toBeNull()
+    view.unmount()
+  })
+
+  it('classifies Host ModelCatalog success envelopes across failure-only, partial healthy, and legitimate empty catalogs without exposing backend errors', async () => {
+    const failureOnlyCatalog: ModelCatalog = {
+      default: { provider: 'deepseek', model: 'deepseek-chat' },
+      routableProviders: [],
+      groups: [],
+      failures: [{ id: 'deepseek', name: 'DeepSeek', message: 'SECRET_TOKEN_401_FAILURE' }],
+    }
+    const emptyGroupWithFailureCatalog: ModelCatalog = {
+      default: { provider: 'deepseek', model: 'deepseek-chat' },
+      routableProviders: [],
+      groups: [{ id: 'empty-provider', name: 'Empty Provider', models: [] }],
+      failures: [{ id: 'broken', name: 'Broken', message: 'SECRET_EMPTY_GROUP_ERR' }],
+    }
+    const partialHealthyCatalog: ModelCatalog = {
+      default: { provider: 'deepseek', model: 'deepseek-chat' },
+      routableProviders: ['deepseek'],
+      groups: [{
+        id: 'deepseek',
+        name: 'DeepSeek',
+        models: [{ id: 'deepseek-chat', name: 'DeepSeek Chat' }],
+      }],
+      failures: [{ id: 'openai', name: 'OpenAI', message: 'SECRET_OPENAI_429_DETAIL' }],
+    }
+    const legitimateEmptyCatalog: ModelCatalog = {
+      default: { provider: 'deepseek', model: 'deepseek-chat' },
+      routableProviders: [],
+      groups: [],
+      failures: [],
+    }
+
+    let currentCatalog: ModelCatalog = failureOnlyCatalog
+    const modelCatalog = vi.fn(async () => ({
+      ok: true as const,
+      value: currentCatalog,
+    }))
+
+    const { view } = await mountBench(
+      {
+        listProfiles: async () => [testProfile],
+        listTeams: async () => [],
+        listSeats: async () => [],
+        getConversationBySession: async () => testConversation,
+        getProfile: async () => testProfile,
+        updateProfile: async () => testProfile,
+        setConversationModelOverride: async () => testConversation,
+        clearConversationModelOverride: async () => testConversation,
+      },
+      { session: { modelCatalog } },
+    )
+
+    const directory = screen.getByTestId('directory')
+    const header = document.querySelector('[data-slot="conversation.session.header.actions"]') as HTMLElement
+
+    // Failure-only success envelope maps to localized load failure without exposing backend provider error details.
+    expect(await within(directory).findByText(testProfile.name)).toBeTruthy()
+    await vi.waitFor(() => {
+      const alerts = within(directory).getAllByRole('alert')
+      expect(alerts.some(el => el.textContent === zh.modelsLoadFailed)).toBe(true)
+    })
+    expect(document.body.textContent).not.toContain('SECRET_TOKEN_401_FAILURE')
+
+    // Opening Profile Details shows localized load failure + Retry, disables picker, and avoids false unavailable label.
+    fireEvent.click(within(directory).getByText(zh.details))
+    expect(await within(directory).findByTestId('retry-models-button')).toBeTruthy()
+    const failedSelect = within(directory).getByTestId('profile-model-select') as HTMLSelectElement
+    expect(failedSelect.disabled).toBe(true)
+    expect(failedSelect.textContent).not.toContain(zh.modelUnavailable)
+    expect(document.body.textContent).not.toContain('SECRET_TOKEN_401_FAILURE')
+
+    // Empty provider group combined with provider failures is also treated as failure-only, never verified empty.
+    currentCatalog = emptyGroupWithFailureCatalog
+    const callsBeforeEmptyGroup = modelCatalog.mock.calls.length
+    fireEvent.click(within(directory).getByTestId('retry-models-button'))
+    await vi.waitFor(() => {
+      expect(modelCatalog.mock.calls.length).toBeGreaterThan(callsBeforeEmptyGroup)
+      expect(within(directory).getByTestId('retry-models-button')).toBeTruthy()
+      expect(within(directory).getByTestId<HTMLSelectElement>('profile-model-select').disabled).toBe(true)
+    })
+    expect(within(directory).getByTestId<HTMLSelectElement>('profile-model-select').textContent).not.toContain(zh.modelUnavailable)
+    expect(document.body.textContent).not.toContain('SECRET_EMPTY_GROUP_ERR')
+
+    // Partial healthy catalog (some providers failed, some returned selectable models) stays selectable without leaking failure text.
+    currentCatalog = partialHealthyCatalog
+    fireEvent.click(within(directory).getByTestId('retry-models-button'))
+    await vi.waitFor(() => {
+      const select = within(directory).getByTestId<HTMLSelectElement>('profile-model-select')
+      expect(select.disabled).toBe(false)
+      expect(select.textContent).toContain('DeepSeek Chat')
+      expect(within(directory).queryByTestId('retry-models-button')).toBeNull()
+      expect(within(directory).queryByRole('alert')).toBeNull()
+    })
+    expect(document.body.textContent).not.toContain('SECRET_OPENAI_429_DETAIL')
+
+    // Legitimate empty catalog (groups: [], failures: []) succeeds as ready, enables picker, and marks persisted route unavailable.
+    currentCatalog = legitimateEmptyCatalog
+    fireEvent.click(within(directory).getByLabelText(zh.cancel))
+    fireEvent.click(within(directory).getByText(zh.details))
+    await vi.waitFor(() => {
+      const select = within(directory).getByTestId<HTMLSelectElement>('profile-model-select')
+      expect(select.disabled).toBe(false)
+      expect(select.textContent).toContain('deepseek / deepseek-chat')
+      expect(select.textContent).toContain(zh.modelUnavailable)
+      expect(within(directory).queryByTestId('retry-models-button')).toBeNull()
+      expect(within(directory).queryByRole('alert')).toBeNull()
+    })
+    fireEvent.click(within(directory).getByLabelText(zh.cancel))
+
+    // Bound-session header drawer maps failure-only envelopes to localized Retry and recovers on partial healthy result.
+    currentCatalog = failureOnlyCatalog
+    fireEvent.click(within(header).getByText(zh.details))
+    expect(await within(header).findByTestId('retry-models-button')).toBeTruthy()
+    expect(within(header).getByTestId<HTMLSelectElement>('profile-model-select').disabled).toBe(true)
+    expect(document.body.textContent).not.toContain('SECRET_TOKEN_401_FAILURE')
+
+    currentCatalog = partialHealthyCatalog
+    fireEvent.click(within(header).getByTestId('retry-models-button'))
+    await vi.waitFor(() => {
+      const select = within(header).getByTestId<HTMLSelectElement>('profile-model-select')
+      expect(select.disabled).toBe(false)
+      expect(select.textContent).toContain('DeepSeek Chat')
+      expect(within(header).queryByTestId('retry-models-button')).toBeNull()
+      expect(within(header).queryByRole('alert')).toBeNull()
+    })
+    expect(document.body.textContent).not.toContain('SECRET_OPENAI_429_DETAIL')
+    view.unmount()
   })
 })

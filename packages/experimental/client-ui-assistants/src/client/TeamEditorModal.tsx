@@ -13,8 +13,27 @@ import type { PropsLocale } from '@deepseek-ai/dsh-client-ui-slots'
 import type { AssistantModelOption, ModelCatalogStatus } from './models.ts'
 import { FOLLOW_COORDINATOR_VALUE, parseModelRoute, seatRouteValue } from './models.ts'
 import { ModelSelect } from './ModelSelect.tsx'
-import { NS } from './locales.ts'
+import { NS, type AssistantLocaleKey } from './locales.ts'
 import css from './TeamView.module.css'
+
+function seatModelBlockReason(
+  seats: readonly TeamSeat[],
+  seatModels: Readonly<Record<string, string>>,
+  models: readonly AssistantModelOption[],
+  modelsStatus: ModelCatalogStatus,
+): AssistantLocaleKey | null {
+  for (const seat of seats) {
+    const prevValue = seatRouteValue(seat)
+    const modelKey = seatModels[seat.id] ?? prevValue
+    if (modelKey === prevValue || modelKey === '' || modelKey === FOLLOW_COORDINATOR_VALUE) continue
+    if (modelsStatus === 'loading') return 'selectorLoading'
+    if (modelsStatus === 'error') return 'modelsLoadFailed'
+    if (!parseModelRoute(modelKey) || !models.some(model => `${model.provider}:${model.id}` === modelKey)) {
+      return 'invalidModelSelection'
+    }
+  }
+  return null
+}
 
 /** One changed-seat patch; `modelOverride: null` clears the override so the seat inherits or follows coordinator. */
 export interface TeamSeatUpdatePatch {
@@ -80,23 +99,32 @@ function TeamEditorModalContent({
   const coordinatorLocked = team.leadSessionId !== undefined || seats.some(seat => seat.role === 'coordinator')
   const coordinatorValid = coordinatorId === team.coordinatorProfileId
     || profiles.some(profile => profile.id === coordinatorId)
+  const modelBlockReason = seatModelBlockReason(seats, seatModels, models, modelsStatus)
   const [saving, setSaving] = useState(false)
 
-  const [failed, setFailed] = useState(false)
+  const [submitError, setSubmitError] = useState<AssistantLocaleKey | null>(null)
   const mounted = useRef(true)
   useEffect(() => {
     mounted.current = true
     return () => { mounted.current = false }
   }, [])
+  useEffect(() => {
+    setSubmitError(current => (current === 'operationFailed' ? current : null))
+  }, [modelsStatus, models, seatModels])
 
   if (!isOpen) return null
+
+  const alertKey: AssistantLocaleKey | null = submitError
+    ?? (modelBlockReason === 'invalidModelSelection' ? 'invalidModelSelection' : null)
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault()
     if (!name.trim() || saving) return
-    if (!coordinatorValid) { setFailed(true); return }
+    if (!coordinatorValid) { setSubmitError('operationFailed'); return }
+    const blocked = seatModelBlockReason(seats, seatModels, models, modelsStatus)
+    if (blocked !== null) { setSubmitError(blocked); return }
     setSaving(true)
-    setFailed(false)
+    setSubmitError(null)
     try {
       const seatUpdates: SeatUpdateItem[] = []
       for (const seat of seats) {
@@ -107,8 +135,7 @@ function TeamEditorModalContent({
         const modelChanged = modelKey !== prevValue
         if (!dutyChanged && !modelChanged) continue
         const isFollow = modelKey === FOLLOW_COORDINATOR_VALUE
-        if (!onUpdateSeat || (modelChanged && modelKey !== '' && !isFollow
-          && (!parseModelRoute(modelKey) || !models.some(model => `${model.provider}:${model.id}` === modelKey)))) {
+        if (!onUpdateSeat) {
           throw new Error('Invalid seat update')
         }
         let nextRouteMode: TeamSeatRouteMode | undefined
@@ -153,7 +180,7 @@ function TeamEditorModalContent({
       })
       if (mounted.current) onClose()
     } catch {
-      if (mounted.current) setFailed(true)
+      if (mounted.current) setSubmitError('operationFailed')
     } finally {
       setSaving(false)
     }
@@ -163,7 +190,7 @@ function TeamEditorModalContent({
     <div className={css.modalOverlay} role="dialog" aria-modal="true">
       <div className={css.modalContent} style={{ maxHeight: '85vh', overflowY: 'auto' }}>
         <h3 className={css.modalTitle}>{t('editTeam')}</h3>
-        {failed && <div role="alert">{t('operationFailed')}</div>}
+        {alertKey && <div role="alert">{t(alertKey)}</div>}
         <form onSubmit={(event) => { void handleSubmit(event) }} style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
           <fieldset disabled={saving} style={{ display: 'contents' }}>
             <div className={css.formField}>
@@ -295,7 +322,7 @@ function TeamEditorModalContent({
                 type="submit"
                 data-testid="edit-team-save"
                 className={`${css.actionButton} ${css.primaryButton}`}
-                disabled={saving || !name.trim() || !coordinatorValid}
+                disabled={saving || !name.trim() || !coordinatorValid || modelBlockReason !== null}
               >
                 {t('save')}
               </button>

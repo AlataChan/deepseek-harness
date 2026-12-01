@@ -392,7 +392,11 @@ export function AssistantDirectory({
         </p>
       )}
       {teamsError && <p role="alert">{t('teamsLoadFailed')}: {teamsError}</p>}
-      {modelsError && <p role="alert">{t('modelsLoadFailed')}: {modelsError}</p>}
+      {modelsError && (
+        <p role="alert">
+          {modelsError === t('modelsLoadFailed') ? t('modelsLoadFailed') : `${t('modelsLoadFailed')}: ${modelsError}`}
+        </p>
+      )}
       {actionFailed && <p role="alert">{t('operationFailed')}</p>}
       {saveError && <p role="alert">{t('saveFailed')}: {saveError}</p>}
 

@@ -239,11 +239,18 @@ function unwrapRemote<T>(result: RemoteResult<T>): T {
 
 /**
  * Flatten the served session-controller catalog into picker options.
+ * Rejects failure-only catalogs (no selectable models with reported provider
+ * failures) using a localized message without exposing backend error details.
  * @param catalog - Host model catalog.
+ * @param unavailableMessage - localized error message for failure-only catalogs.
  * @returns one option per catalog model, carrying its provider id.
  */
-function modelOptions(catalog: ModelCatalog): AssistantModelOption[] {
-  return catalog.groups.flatMap(group => group.models.map(model => ({ id: model.id, name: model.name, provider: group.id })))
+function modelOptions(catalog: ModelCatalog, unavailableMessage: string): AssistantModelOption[] {
+  const options = catalog.groups.flatMap(group => group.models.map(model => ({ id: model.id, name: model.name, provider: group.id })))
+  if (options.length === 0 && catalog.failures.length > 0) {
+    throw new Error(unavailableMessage)
+  }
+  return options
 }
 
 /**
@@ -366,7 +373,9 @@ export function registerUi(ctx: ClientContext, ops?: AssistantClientOps): void {
       (remote ? async (id: AssistantConversationId) => unwrapRemote(await remote.clearConversationModelOverride(id)) : undefined),
     getProfile: ops?.getProfile ?? (remote ? async (id: AssistantProfileId) => unwrapRemote(await remote.getProfile(id)) : undefined),
     getAvailableModels:
-      ops?.getAvailableModels ?? (sessionRemote ? async () => modelOptions(unwrapRemote(await sessionRemote.modelCatalog())) : undefined),
+      ops?.getAvailableModels ?? (sessionRemote
+        ? async () => modelOptions(unwrapRemote(await sessionRemote.modelCatalog()), t('modelsLoadFailed'))
+        : undefined),
     listTeams: ops?.listTeams ?? (remote
       ? async (includeArchived?: boolean) => unwrapRemote(await remote.listTeams(includeArchived ?? false)) : undefined),
     getTeamBySession: ops?.getTeamBySession ?? (remote?.getTeamBySession
