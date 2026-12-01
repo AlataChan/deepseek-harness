@@ -16,6 +16,9 @@ export interface LoadModelsOptions {
   readonly fresh?: boolean | undefined
 }
 
+/** Readiness state of the served model catalog feeding assistant pickers. */
+export type ModelCatalogStatus = 'ready' | 'loading' | 'error'
+
 /** One provider/model route picked from the served catalog. */
 export interface ModelRoute {
   readonly provider: string

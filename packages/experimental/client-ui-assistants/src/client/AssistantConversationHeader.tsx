@@ -15,7 +15,7 @@ import type {
 } from '@deepseek-ai/dsh-experimental-assistant-registry'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import type { PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
-import type { AssistantModelOption, LoadModelsOptions } from './models.ts'
+import type { AssistantModelOption, LoadModelsOptions, ModelCatalogStatus } from './models.ts'
 import { NS } from './locales.ts'
 import { AssistantDetailDrawer } from './AssistantDetailDrawer.tsx'
 import css from './AssistantConversationHeader.module.css'
@@ -82,6 +82,7 @@ export function AssistantConversationHeader({
   const [conversation, setConversation] = useState<AssistantConversation | undefined>(undefined)
   const [profile, setProfile] = useState<AssistantProfile | undefined>(undefined)
   const [models, setModels] = useState<readonly AssistantModelOption[]>([])
+  const [modelsStatus, setModelsStatus] = useState<ModelCatalogStatus>('loading')
   const [actionFailed, setActionFailed] = useState(false)
   const [modelsFailed, setModelsFailed] = useState(false)
   const [isDrawerOpen, setIsDrawerOpen] = useState(false)
@@ -118,15 +119,19 @@ export function AssistantConversationHeader({
     const controller = new AbortController()
     activeModelAbort.current = controller
     const requestGeneration = ++modelsGeneration.current
+    setModelsStatus('loading')
     setModelsFailed(false)
     void loadModels(controller.signal, options)
       .then((next) => {
         if (mounted.current && !controller.signal.aborted && requestGeneration === modelsGeneration.current) {
           setModels(next)
+          setModelsStatus('ready')
         }
       })
       .catch(() => {
         if (mounted.current && !controller.signal.aborted && requestGeneration === modelsGeneration.current) {
+          setModels([])
+          setModelsStatus('error')
           setModelsFailed(true)
         }
       })
@@ -219,6 +224,8 @@ export function AssistantConversationHeader({
         profile={profile}
         conversation={conversation}
         availableModels={models}
+        modelsStatus={modelsStatus}
+        onRetryModels={() => { refreshModels({ fresh: true }) }}
         onSetModelOverride={onSetModelOverride ? handleSetModelOverride : undefined}
         onClearModelOverride={onClearModelOverride ? handleClearModelOverride : undefined}
         onUpdateProfile={onUpdateProfile ? handleUpdateProfile : undefined}

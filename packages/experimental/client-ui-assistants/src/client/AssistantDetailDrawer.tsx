@@ -11,7 +11,7 @@ import type {
   MemoryScope,
   UpdateAssistantProfileOptions,
 } from '@deepseek-ai/dsh-experimental-assistant-registry'
-import type { AssistantModelOption } from './models.ts'
+import type { AssistantModelOption, ModelCatalogStatus } from './models.ts'
 import { modelRouteValue, parseModelRoute } from './models.ts'
 import { ModelSelect } from './ModelSelect.tsx'
 import { MemoryPanel } from './MemoryPanel.tsx'
@@ -25,6 +25,8 @@ export interface AssistantDetailDrawerProps {
   profile: AssistantProfile
   conversation?: AssistantConversation | undefined
   availableModels?: readonly AssistantModelOption[] | undefined
+  modelsStatus?: ModelCatalogStatus | undefined
+  onRetryModels?: (() => void) | undefined
   onSetModelOverride?: ((model: ModelSelection) => Promise<void>) | undefined
   onClearModelOverride?: (() => Promise<void>) | undefined
   onUpdateProfile?: ((id: AssistantProfileId, options: UpdateAssistantProfileOptions) => Promise<void>) | undefined
@@ -55,6 +57,8 @@ function AssistantDetailDrawerContent({
   profile,
   conversation,
   availableModels = [],
+  modelsStatus = 'ready',
+  onRetryModels,
   onSetModelOverride,
   onClearModelOverride,
   onUpdateProfile,
@@ -215,6 +219,24 @@ function AssistantDetailDrawerContent({
             </div>
           )}
 
+          {(onUpdateProfile !== undefined || (conversation !== undefined && onSetModelOverride !== undefined))
+            && modelsStatus !== 'ready' && (
+            <div className={css.section}>
+              <span className={css.text}>
+                {modelsStatus === 'loading' ? t('selectorLoading') : t('modelsLoadFailed')}
+              </span>
+              {modelsStatus === 'error' && onRetryModels && (
+                <button
+                  type="button"
+                  data-testid="retry-models-button"
+                  onClick={onRetryModels}
+                >
+                  {t('selectorRetry')}
+                </button>
+              )}
+            </div>
+          )}
+
           {(profile.defaultModel !== undefined || onUpdateProfile !== undefined) && (
             <div className={css.section}>
               <span className={css.label}>{t('defaultModel')}</span>
@@ -223,6 +245,7 @@ function AssistantDetailDrawerContent({
                   className={css.select}
                   testId="profile-model-select"
                   options={availableModels}
+                  catalogStatus={modelsStatus}
                   value={profileModelKey}
                   onChange={(value) => {
                     void handleProfileModelChange(value)
@@ -246,6 +269,7 @@ function AssistantDetailDrawerContent({
               <ModelSelect
                 className={css.select}
                 options={availableModels}
+                catalogStatus={modelsStatus}
                 value={selectedModelKey}
                 onChange={(value) => {
                   void handleModelChange(value)

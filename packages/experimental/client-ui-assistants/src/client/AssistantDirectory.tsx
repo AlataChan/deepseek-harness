@@ -16,7 +16,7 @@ import type {
   UpdateAssistantProfileOptions,
 } from '@deepseek-ai/dsh-experimental-assistant-registry'
 import type { PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
-import type { AssistantModelOption, LoadModelsOptions } from './models.ts'
+import type { AssistantModelOption, LoadModelsOptions, ModelCatalogStatus } from './models.ts'
 import { NS } from './locales.ts'
 import { AssistantDetailDrawer } from './AssistantDetailDrawer.tsx'
 import { TeamCreationModal, type CreateTeamPayload } from './TeamCreationModal.tsx'
@@ -134,6 +134,7 @@ export function AssistantDirectory({
   const [seatsByTeam, setSeatsByTeam] = useState<ReadonlyMap<TeamDefinitionId, readonly TeamSeat[]>>(new Map())
   const [inspections, setInspections] = useState<readonly InstitutionSquadInspection[]>([])
   const [models, setModels] = useState<readonly AssistantModelOption[]>([])
+  const [modelsStatus, setModelsStatus] = useState<ModelCatalogStatus>('loading')
   const [showCreateForm, setShowCreateForm] = useState(false)
   const [showTeamModal, setShowTeamModal] = useState(false)
   const [selectedTeamId, setSelectedTeamId] = useState<TeamDefinitionId | null>(null)
@@ -180,15 +181,19 @@ export function AssistantDirectory({
     const request = { controller, fresh }
     activeModelRequest.current = request
     const generation = ++modelsGeneration.current
+    setModelsStatus('loading')
     setModelsError('')
     void (async () => {
       try {
         const nextModels = await loadModels(controller.signal, options)
         if (mounted.current && !controller.signal.aborted && generation === modelsGeneration.current) {
           setModels(nextModels)
+          setModelsStatus('ready')
         }
       } catch (error) {
         if (mounted.current && !controller.signal.aborted && generation === modelsGeneration.current) {
+          setModels([])
+          setModelsStatus('error')
           setModelsError(String(error instanceof Error ? error.message : error))
         }
       } finally {
@@ -524,6 +529,7 @@ export function AssistantDirectory({
             seats={seatsByTeam.get(selectedTeam.id) ?? []}
             profiles={profiles}
             models={models}
+            modelsStatus={modelsStatus}
             onRefreshModels={() => { refreshModels({ fresh: true }) }}
             renderRoom={renderRoom}
             onSaveTeam={async (updates) => { await onSaveTeam?.(selectedTeam.id, selectedTeam.revision, updates); await refresh() }}
@@ -715,6 +721,8 @@ export function AssistantDirectory({
           onClose={() => { setDetailProfileId(null) }}
           profile={detailProfile}
           availableModels={models}
+          modelsStatus={modelsStatus}
+          onRetryModels={() => { refreshModels({ fresh: true }) }}
           onUpdateProfile={handleUpdateProfile}
           loadMemories={loadMemories}
           onSaveMemory={onSaveMemory}

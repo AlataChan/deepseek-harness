@@ -10,7 +10,7 @@ import type {
   TeamSeatRouteMode,
 } from '@deepseek-ai/dsh-experimental-assistant-registry'
 import type { PropsLocale } from '@deepseek-ai/dsh-client-ui-slots'
-import type { AssistantModelOption } from './models.ts'
+import type { AssistantModelOption, ModelCatalogStatus } from './models.ts'
 import { FOLLOW_COORDINATOR_VALUE, parseModelRoute, seatRouteValue } from './models.ts'
 import { ModelSelect } from './ModelSelect.tsx'
 import { NS } from './locales.ts'
@@ -43,6 +43,8 @@ export interface TeamEditorModalProps extends PropsLocale<typeof NS> {
   seats: readonly TeamSeat[]
   profiles: readonly AssistantProfile[]
   models: readonly AssistantModelOption[]
+  modelsStatus?: ModelCatalogStatus | undefined
+  onRetryModels?: (() => void) | undefined
   onClose: () => void
   onSave: (payload: SaveTeamUpdatesPayload) => Promise<void> | void
   onUpdateSeat?: ((seatId: TeamSeatId, patch: TeamSeatUpdatePatch) => Promise<void> | void) | undefined
@@ -60,6 +62,8 @@ function TeamEditorModalContent({
   seats,
   profiles,
   models,
+  modelsStatus = 'ready',
+  onRetryModels,
   onClose,
   onSave,
   onUpdateSeat,
@@ -221,6 +225,21 @@ function TeamEditorModalContent({
 
             <div className={css.formField}>
               <label className={css.fieldLabel}>{t('seats')}</label>
+              {modelsStatus !== 'ready' && (
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12 }}>
+                  <span>{modelsStatus === 'loading' ? t('selectorLoading') : t('modelsLoadFailed')}</span>
+                  {modelsStatus === 'error' && onRetryModels && (
+                    <button
+                      type="button"
+                      data-testid="retry-models-button"
+                      className={css.actionButton}
+                      onClick={onRetryModels}
+                    >
+                      {t('selectorRetry')}
+                    </button>
+                  )}
+                </div>
+              )}
               <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
                 {seats.map(s => (
                   <div
@@ -249,6 +268,7 @@ function TeamEditorModalContent({
                       className={css.input}
                       testId={`seat-model-select-${s.name}`}
                       options={models}
+                      catalogStatus={modelsStatus}
                       value={seatModels[s.id] ?? seatRouteValue(s)}
                       onChange={(value) => { setSeatModels({ ...seatModels, [s.id]: value }) }}
                       t={t}

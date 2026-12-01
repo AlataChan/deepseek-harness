@@ -11,7 +11,7 @@ import type {
   TeamSeatId,
 } from '@deepseek-ai/dsh-experimental-assistant-registry'
 import type { PropsLocale } from '@deepseek-ai/dsh-client-ui-slots'
-import type { AssistantModelOption } from './models.ts'
+import type { AssistantModelOption, ModelCatalogStatus } from './models.ts'
 import { NS } from './locales.ts'
 import { TeamEditorModal, type SaveTeamUpdatesPayload, type TeamSeatUpdatePatch } from './TeamEditorModal.tsx'
 import { MemoryPanel } from './MemoryPanel.tsx'
@@ -27,6 +27,7 @@ export interface TeamViewProps extends PropsLocale<typeof NS> {
   seats: readonly TeamSeat[]
   profiles: readonly AssistantProfile[]
   models?: readonly AssistantModelOption[] | undefined
+  modelsStatus?: ModelCatalogStatus | undefined
   onRefreshModels?: (() => void) | undefined
   activeTab?: TeamViewTab | undefined
   onTabChange?: ((tab: TeamViewTab) => void) | undefined
@@ -54,6 +55,7 @@ export function TeamView({
   seats,
   profiles,
   models = [],
+  modelsStatus = 'ready',
   onRefreshModels,
   activeTab: controlledTab,
   onTabChange,
@@ -335,6 +337,8 @@ export function TeamView({
           seats={seats}
           profiles={profiles}
           models={models}
+          modelsStatus={modelsStatus}
+          onRetryModels={onRefreshModels}
           onClose={() =>{  setShowEditor(false) }}
           onSave={onSaveTeam}
           onUpdateSeat={onUpdateSeat}

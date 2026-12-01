@@ -835,22 +835,33 @@ describe('Mounted management deletion', () => {
     fireEvent.click(screen.getByLabelText(zh.cancel))
     fireEvent.click(screen.getByText(zh.details))
     expect(modelCatalog).toHaveBeenCalledTimes(baseCalls + 2)
+    // While awaiting the fresh catalog, only model selects are disabled so stale routes cannot be chosen.
+    const duringStaleReopen = screen.getByTestId('profile-model-select') as HTMLSelectElement
+    expect(duringStaleReopen.disabled).toBe(true)
+    expect(duringStaleReopen.getAttribute('aria-busy')).toBe('true')
+    expect((screen.getAllByRole('combobox')[1] as HTMLSelectElement).disabled).toBe(true)
+    expect((screen.getByLabelText(zh.cancel) as HTMLButtonElement).disabled).toBe(false)
 
     // Close while previous reopen request is still pending and reopen -> starts fresher call without coalescing.
     fireEvent.click(screen.getByLabelText(zh.cancel))
     fireEvent.click(screen.getByText(zh.details))
     expect(modelCatalog).toHaveBeenCalledTimes(baseCalls + 3)
+    const duringFreshReopen = screen.getByTestId('profile-model-select') as HTMLSelectElement
+    expect(duringFreshReopen.disabled).toBe(true)
+    expect((screen.getAllByRole('combobox')[1] as HTMLSelectElement).disabled).toBe(true)
 
     // Resolve newer reopen first with updated catalog where both removed-reasoner and legacy-override were removed.
     await act(async () => { reopenFresh.resolve({ ok: true, value: catalogV2 }) })
     await vi.waitFor(() => {
-      const profileSelect = screen.getByTestId('profile-model-select').textContent
-      expect(profileSelect).toContain('Current Flash')
-      expect(profileSelect).not.toContain('Removed Reasoner')
-      expect(profileSelect).not.toContain('Legacy Override')
+      const profileSelect = screen.getByTestId('profile-model-select') as HTMLSelectElement
+      expect(profileSelect.disabled).toBe(false)
+      expect(profileSelect.textContent).toContain('Current Flash')
+      expect(profileSelect.textContent).not.toContain('Removed Reasoner')
+      expect(profileSelect.textContent).not.toContain('Legacy Override')
     })
     const selects = screen.getAllByRole('combobox')
-    const conversationSelect = selects[1]!
+    const conversationSelect = selects[1] as HTMLSelectElement
+    expect(conversationSelect.disabled).toBe(false)
     expect(conversationSelect.textContent).toContain('Current Flash')
     expect(conversationSelect.textContent).not.toContain('Removed Reasoner')
     expect(conversationSelect.textContent).toContain('deepseek / legacy-override')
@@ -861,20 +872,33 @@ describe('Mounted management deletion', () => {
     expect(screen.getByTestId('profile-model-select').textContent).toContain('Current Flash')
     expect(screen.getByTestId('profile-model-select').textContent).not.toContain('Removed Reasoner')
 
-    // Failure on reopen surfaces an alert, and reopening again retries and clears the error.
+    // Failure on reopen disables model pickers, clears stale catalog options without false unavailable labels, and supports inline retry.
     fireEvent.click(screen.getByLabelText(zh.cancel))
     fireEvent.click(screen.getByText(zh.details))
     expect(modelCatalog).toHaveBeenCalledTimes(baseCalls + 4)
+    expect((screen.getByTestId('profile-model-select') as HTMLSelectElement).disabled).toBe(true)
     await act(async () => { reopenError.reject(new Error('catalog offline')) })
     expect(await screen.findByRole('alert')).toBeTruthy()
+    const failedProfileSelect = screen.getByTestId('profile-model-select') as HTMLSelectElement
+    const failedConversationSelect = screen.getAllByRole('combobox')[1] as HTMLSelectElement
+    expect(failedProfileSelect.disabled).toBe(true)
+    expect(failedProfileSelect.textContent).not.toContain('Current Flash')
+    expect(failedProfileSelect.textContent).not.toContain('Removed Reasoner')
+    expect(failedProfileSelect.textContent).not.toContain(zh.modelUnavailable)
+    expect(failedConversationSelect.disabled).toBe(true)
+    expect(failedConversationSelect.textContent).not.toContain('Current Flash')
+    expect(failedConversationSelect.textContent).not.toContain(zh.modelUnavailable)
 
-    fireEvent.click(screen.getByLabelText(zh.cancel))
-    fireEvent.click(screen.getByText(zh.details))
+    fireEvent.click(screen.getByTestId('retry-models-button'))
     expect(modelCatalog).toHaveBeenCalledTimes(baseCalls + 5)
+    expect((screen.getByTestId('profile-model-select') as HTMLSelectElement).disabled).toBe(true)
     await act(async () => { reopenRecovered.resolve({ ok: true, value: catalogV2 }) })
     await vi.waitFor(() => {
       expect(screen.queryByRole('alert')).toBeNull()
-      expect(screen.getByTestId('profile-model-select').textContent).toContain('Current Flash')
+      const recovered = screen.getByTestId('profile-model-select') as HTMLSelectElement
+      expect(recovered.disabled).toBe(false)
+      expect(recovered.textContent).toContain('Current Flash')
+      expect(screen.getAllByRole('combobox')[1]!.textContent).toContain(zh.modelUnavailable)
     })
   })
 
@@ -923,13 +947,17 @@ describe('Mounted management deletion', () => {
     const pendingProfileOpen = deferred<{ ok: true; value: ModelCatalog }>()
     const pendingTeamViewOpen = deferred<{ ok: true; value: ModelCatalog }>()
     const pendingTeamEditorOpen = deferred<{ ok: true; value: ModelCatalog }>()
+    const pendingTeamEditorFail = deferred<{ ok: true; value: ModelCatalog }>()
+    const pendingTeamEditorRetry = deferred<{ ok: true; value: ModelCatalog }>()
     let catalogCall = 0
     const modelCatalog = vi.fn(() => {
       catalogCall += 1
       if (catalogCall === 1) return pendingBackground.promise
       if (catalogCall === 2) return pendingProfileOpen.promise
       if (catalogCall === 3) return pendingTeamViewOpen.promise
-      return pendingTeamEditorOpen.promise
+      if (catalogCall === 4) return pendingTeamEditorOpen.promise
+      if (catalogCall === 5) return pendingTeamEditorFail.promise
+      return pendingTeamEditorRetry.promise
     })
 
     const seatsWithRemoved: readonly TeamSeat[] = [
@@ -952,20 +980,27 @@ describe('Mounted management deletion', () => {
       { session: { modelCatalog } },
     )
 
-    // Directory entry starts background catalog request (#1) and keeps it pending.
+    // Directory entry starts background catalog request (#1) and keeps it pending while the first list renders immediately.
     expect(await screen.findByText(testProfile.name)).toBeTruthy()
     await vi.waitFor(() => { expect(modelCatalog).toHaveBeenCalledTimes(1) })
 
-    // Settings change while #1 is still pending; opening Profile Details must NOT coalesce onto #1.
+    // Settings change while #1 is still pending; opening Profile Details must NOT coalesce onto #1
+    // and disables only the model select until #2 succeeds without falsely labeling the persisted route unavailable.
     fireEvent.click(screen.getAllByText(zh.details)[0]!)
     expect(modelCatalog).toHaveBeenCalledTimes(2)
+    const pendingProfileSelect = screen.getByTestId('profile-model-select') as HTMLSelectElement
+    expect(pendingProfileSelect.disabled).toBe(true)
+    expect(pendingProfileSelect.textContent).not.toContain('Removed Reasoner')
+    expect(pendingProfileSelect.textContent).not.toContain(zh.modelUnavailable)
+    expect((screen.getByLabelText(zh.cancel) as HTMLButtonElement).disabled).toBe(false)
 
     // Resolve foreground #2 first, then let older background #1 settle late.
     await act(async () => { pendingProfileOpen.resolve({ ok: true, value: freshProfileCatalog }) })
     await vi.waitFor(() => {
-      const select = screen.getByTestId('profile-model-select').textContent
-      expect(select).toContain('Current Flash')
-      expect(select).not.toContain('Removed Reasoner')
+      const select = screen.getByTestId('profile-model-select') as HTMLSelectElement
+      expect(select.disabled).toBe(false)
+      expect(select.textContent).toContain('Current Flash')
+      expect(select.textContent).not.toContain('Removed Reasoner')
     })
     await act(async () => { pendingBackground.resolve({ ok: true, value: staleCatalog }) })
     expect(screen.getByTestId('profile-model-select').textContent).toContain('Current Flash')
@@ -979,25 +1014,60 @@ describe('Mounted management deletion', () => {
 
     fireEvent.click(screen.getByTestId('edit-team-button'))
     expect(modelCatalog).toHaveBeenCalledTimes(4)
+    // Before #4 resolves, seat model selects are disabled while non-model team fields stay editable.
+    expect((screen.getByTestId('seat-model-select-drafter') as HTMLSelectElement).disabled).toBe(true)
+    expect((screen.getByTestId('seat-model-select-reviewer') as HTMLSelectElement).disabled).toBe(true)
+    expect((screen.getByTestId('edit-team-name-input') as HTMLInputElement).disabled).toBe(false)
+    expect((screen.getByTestId('seat-duty-input-drafter') as HTMLInputElement).disabled).toBe(false)
 
     await act(async () => { pendingTeamEditorOpen.resolve({ ok: true, value: freshTeamCatalog }) })
     await vi.waitFor(() => {
-      const drafterSelect = screen.getByTestId('seat-model-select-drafter').textContent
-      expect(drafterSelect).toContain('Next Ultra')
-      expect(drafterSelect).not.toContain('Current Flash')
+      const drafterSelect = screen.getByTestId('seat-model-select-drafter') as HTMLSelectElement
+      expect(drafterSelect.disabled).toBe(false)
+      expect(drafterSelect.textContent).toContain('Next Ultra')
+      expect(drafterSelect.textContent).not.toContain('Current Flash')
       // Established removed seat override stays visible only with compatibility unavailable label.
-      expect(drafterSelect).toContain('deepseek / removed-reasoner')
-      expect(drafterSelect).toContain(zh.modelUnavailable)
+      expect(drafterSelect.textContent).toContain('deepseek / removed-reasoner')
+      expect(drafterSelect.textContent).toContain(zh.modelUnavailable)
       // Unselected seat does not offer removed models.
-      const reviewerSelect = screen.getByTestId('seat-model-select-reviewer').textContent
-      expect(reviewerSelect).toContain('Next Ultra')
-      expect(reviewerSelect).not.toContain('removed-reasoner')
+      const reviewerSelect = screen.getByTestId('seat-model-select-reviewer') as HTMLSelectElement
+      expect(reviewerSelect.disabled).toBe(false)
+      expect(reviewerSelect.textContent).toContain('Next Ultra')
+      expect(reviewerSelect.textContent).not.toContain('removed-reasoner')
     })
 
     // Late resolution of #3 must not overwrite #4.
     await act(async () => { pendingTeamViewOpen.resolve({ ok: true, value: freshProfileCatalog }) })
     expect(screen.getByTestId('seat-model-select-drafter').textContent).toContain('Next Ultra')
     expect(screen.getByTestId('seat-model-select-drafter').textContent).not.toContain('Current Flash')
+
+    // Reopening Team Editor with a failing catalog fetch keeps non-model fields usable, clears stale options,
+    // avoids false unavailable labels on error, and recovers via inline retry.
+    fireEvent.click(screen.getByTestId('edit-team-cancel'))
+    fireEvent.click(screen.getByTestId('edit-team-button'))
+    expect(modelCatalog).toHaveBeenCalledTimes(5)
+    expect((screen.getByTestId('seat-model-select-drafter') as HTMLSelectElement).disabled).toBe(true)
+    await act(async () => { pendingTeamEditorFail.reject(new Error('team catalog offline')) })
+    expect(await screen.findByTestId('retry-models-button')).toBeTruthy()
+    const failedDrafter = screen.getByTestId('seat-model-select-drafter') as HTMLSelectElement
+    const failedReviewer = screen.getByTestId('seat-model-select-reviewer') as HTMLSelectElement
+    expect(failedDrafter.disabled).toBe(true)
+    expect(failedDrafter.textContent).not.toContain('Next Ultra')
+    expect(failedDrafter.textContent).not.toContain(zh.modelUnavailable)
+    expect(failedReviewer.disabled).toBe(true)
+    expect(failedReviewer.textContent).not.toContain('Next Ultra')
+    expect((screen.getByTestId('edit-team-name-input') as HTMLInputElement).disabled).toBe(false)
+
+    fireEvent.click(screen.getByTestId('retry-models-button'))
+    expect(modelCatalog).toHaveBeenCalledTimes(6)
+    expect((screen.getByTestId('seat-model-select-drafter') as HTMLSelectElement).disabled).toBe(true)
+    await act(async () => { pendingTeamEditorRetry.resolve({ ok: true, value: freshTeamCatalog }) })
+    await vi.waitFor(() => {
+      const recoveredDrafter = screen.getByTestId('seat-model-select-drafter') as HTMLSelectElement
+      expect(recoveredDrafter.disabled).toBe(false)
+      expect(recoveredDrafter.textContent).toContain('Next Ultra')
+      expect(recoveredDrafter.textContent).toContain(zh.modelUnavailable)
+    })
     view.unmount()
   })
 
