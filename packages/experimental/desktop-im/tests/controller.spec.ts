@@ -1,6 +1,6 @@
 import { z } from 'zod'
 import { describe, it, expect, vi } from 'vitest'
-import { mkdtemp, readFile, rm, writeFile, mkdir } from 'node:fs/promises'
+import { chmod, mkdtemp, readFile, rm, writeFile, mkdir } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { IncomingImMessage } from '@deepseek-ai/dsh-experimental-im-feishu/desktop'
@@ -384,6 +384,221 @@ describe('desktop IM connection settings', () => {
       expect(cancelled.config).toEqual(config)
       expect(f.getSecret()).toBe('orig-secret')
     } finally { await f.dispose() }
+  })
+
+  it('expires matched pairing identity and transient secret when clock passes timeout, and cleans up close-during-start', async () => {
+    let nowMs = 2_000_000
+    const f = await fixture({ pairingTimeoutMs: 100, now: () => nowMs })
+    try {
+      const started = await f.controller.beginPairing({ appId: 'app-new', secret: 'transient-secret' })
+      f.emitPairing({
+        provider: 'feishu',
+        appId: 'app-new',
+        tenantId: 'org-1',
+        chatId: 'chat-1',
+        senderId: 'ou_1',
+        eventId: 'evt-match-expire',
+        messageId: 'msg-match-expire',
+        createTime: nowMs,
+        chatType: 'p2p',
+        text: started.pairing!.code!,
+      })
+      const matched = await f.controller.snapshot()
+      expect(matched.pairing?.status).toBe('matched')
+      expect(matched.pairing?.detected?.senderId).toBe('ou_1')
+
+      // Advance fake clock past timeout while matched and unconfirmed.
+      nowMs += 101
+      const expired = await f.controller.snapshot()
+      expect(expired.pairing?.status).toBe('expired')
+      expect(expired.pairing?.detected).toBeNull()
+      expect(expired.pairing?.code).toBeNull()
+
+      // confirmPairing must also enforce expiry and write neither config nor secret.
+      await expect(f.controller.confirmPairing({
+        attemptId: started.pairing!.attemptId,
+        cwd: '/workspace',
+        provider: 'fixture',
+        model: 'fixture-model',
+      })).rejects.toThrow('expired')
+      expect(f.getSecret()).toBe('')
+      expect(await f.owner.hasSecret('feishu')).toBe(false)
+      expect((await f.controller.snapshot()).config).toBeNull()
+
+      // Close while pairing start() is still in flight must close the created transport and reject cleanly.
+      let releaseStart!: () => void
+      const startBlocked = new Promise<void>((resolve) => { releaseStart = resolve })
+      f.pairingStart.mockImplementationOnce(() => startBlocked)
+      const inFlight = f.controller.beginPairing({ appId: 'app-closing', secret: 'closing-secret' })
+      await vi.waitFor(() => { expect(f.pairingStart).toHaveBeenCalledTimes(2) })
+      const closing = f.controller.close()
+      releaseStart()
+      await expect(inFlight).rejects.toThrow('IM settings are closed')
+      await closing
+      expect(f.pairingClose).toHaveBeenCalledTimes(2)
+    } finally { await f.dispose() }
+  })
+
+  it('retains pairing transport ownership on close() rejection and blocks concurrent pairing, probe, enable, and confirm until retry closes', async () => {
+    const nowMs = 3_000_000
+    const f = await fixture({ pairingTimeoutMs: 5_000, now: () => nowMs })
+    try {
+      await f.controller.save(config, 'orig-secret')
+
+      // Case 1: Explicit cancelPairing with transport.close() rejecting.
+      const started = await f.controller.beginPairing({ appId: 'app', secret: '' })
+      f.pairingClose.mockRejectedValueOnce(new Error('raw socket stuck secret-token'))
+      await expect(f.controller.cancelPairing(started.pairing?.attemptId)).rejects.toThrow('IM pairing shutdown failed')
+
+      const stuck = await f.controller.snapshot()
+      expect(stuck.pairing?.error).toBe('shutdown')
+      expect(JSON.stringify(stuck)).not.toContain('secret-token')
+
+      // While stuck, beginPairing, test, and setEnabled(true) MUST refuse without opening a second transport.
+      const createPairingCallsBefore = vi.mocked(f.owner.createPairing).mock.calls.length
+      const createCallsBefore = vi.mocked(f.owner.create).mock.calls.length
+      await expect(f.controller.beginPairing({ appId: 'app', secret: '' })).rejects.toThrow('retry cancelling pairing')
+      await expect(f.controller.test()).rejects.toThrow('retry cancelling pairing')
+      await expect(f.controller.setEnabled(true)).rejects.toThrow('retry cancelling pairing')
+      expect(vi.mocked(f.owner.createPairing).mock.calls.length).toBe(createPairingCallsBefore)
+      expect(vi.mocked(f.owner.create).mock.calls.length).toBe(createCallsBefore)
+
+      // Retry cancelPairing once close() resolves -> clears ownership and unblocks operations.
+      const cleared = await f.controller.cancelPairing(started.pairing?.attemptId)
+      expect(cleared.pairing?.status).toBe('cancelled')
+      expect(cleared.pairing?.error).toBeNull()
+
+      // Case 2: Background teardown rejection on match keeps ownership, avoids unhandled rejection, blocks new ops, and recovers on retry.
+      const second = await f.controller.beginPairing({ appId: 'app', secret: '' })
+      f.pairingClose.mockRejectedValueOnce(new Error('bg close failed'))
+      f.emitPairing({
+        provider: 'feishu',
+        appId: 'app',
+        tenantId: 'org',
+        chatId: 'private-chat',
+        senderId: 'operator',
+        eventId: 'evt-bg-close',
+        messageId: 'msg-bg-close',
+        createTime: nowMs,
+        chatType: 'p2p',
+        text: second.pairing!.code!,
+      })
+      await vi.waitFor(async () => {
+        expect((await f.controller.snapshot()).pairing?.error).toBe('shutdown')
+      })
+      await expect(f.controller.beginPairing({ appId: 'app', secret: '' })).rejects.toThrow('retry cancelling pairing')
+      await expect(f.controller.test()).rejects.toThrow('retry cancelling pairing')
+      await expect(f.controller.setEnabled(true)).rejects.toThrow('retry cancelling pairing')
+
+      // Retrying cancelPairing closes definitively and restores normal operation.
+      const recovered = await f.controller.cancelPairing(second.pairing?.attemptId)
+      expect(recovered.pairing?.error).toBeNull()
+      const third = await f.controller.beginPairing({ appId: 'app', secret: '' })
+      expect(third.pairing?.status).toBe('listening')
+    } finally { await f.dispose() }
+  })
+
+  it('preserves prior usable binding and credentials (including no-secret state) on confirmPairing write or credential failures and retries deterministically', async () => {
+    const f = await fixture({ pairingTimeoutMs: 60_000 })
+    try {
+      // Sub-case A: Fresh channel with NO prior secret; forced config-write failure leaves no secret and no file, and retry succeeds.
+      const fresh = await f.controller.beginPairing({ appId: 'app-a', secret: 'secret-a' })
+      f.emitPairing({
+        provider: 'feishu',
+        appId: 'app-a',
+        tenantId: 'org-a',
+        chatId: 'chat-a',
+        senderId: 'ou_a',
+        eventId: 'evt-a',
+        messageId: 'msg-a',
+        createTime: Date.now(),
+        chatType: 'p2p',
+        text: fresh.pairing!.code!,
+      })
+      await chmod(f.directory, 0o500)
+      try {
+        await expect(f.controller.confirmPairing({
+          attemptId: fresh.pairing!.attemptId,
+          cwd: '/workspace/a',
+          provider: 'fixture',
+          model: 'fixture-model',
+        })).rejects.toThrow('IM settings could not be saved')
+      } finally {
+        await chmod(f.directory, 0o700)
+      }
+      expect(await f.owner.hasSecret('feishu')).toBe(false)
+      expect(f.getSecret()).toBe('')
+      expect((await f.controller.snapshot()).pairing?.status).toBe('matched')
+
+      // Deterministic retry succeeds after directory becomes writable again.
+      const committedA = await f.controller.confirmPairing({
+        attemptId: fresh.pairing!.attemptId,
+        cwd: '/workspace/a',
+        provider: 'fixture',
+        model: 'fixture-model',
+      })
+      expect(committedA.config?.appId).toBe('app-a')
+      expect(f.getSecret()).toBe('secret-a')
+
+      // Sub-case B: Re-pair to App B; forced config-write failure preserves App A config AND secret-a intact.
+      const rePair = await f.controller.beginPairing({ appId: 'app-b', secret: 'secret-b' })
+      f.emitPairing({
+        provider: 'feishu',
+        appId: 'app-b',
+        tenantId: 'org-b',
+        chatId: 'chat-b',
+        senderId: 'ou_b',
+        eventId: 'evt-b',
+        messageId: 'msg-b',
+        createTime: Date.now(),
+        chatType: 'p2p',
+        text: rePair.pairing!.code!,
+      })
+      await chmod(f.directory, 0o500)
+      try {
+        await expect(f.controller.confirmPairing({
+          attemptId: rePair.pairing!.attemptId,
+          cwd: '/workspace/b',
+          provider: 'fixture',
+          model: 'fixture-model',
+        })).rejects.toThrow('IM settings could not be saved')
+      } finally {
+        await chmod(f.directory, 0o700)
+      }
+      expect(f.getSecret()).toBe('secret-a')
+      const diskAfterConfigFail = storedMetaSchema.parse(JSON.parse(await readFile(join(f.directory, 'feishu.json'), 'utf8')))
+      expect(diskAfterConfigFail.enabled).toBe(false)
+      expect((await f.controller.snapshot()).config?.appId).toBe('app-a')
+
+      // Sub-case C: Forced credential-write failure rolls back feishu.json to App A and preserves secret-a, then retry succeeds.
+      const originalSetSecret = f.owner.setSecret
+      f.owner.setSecret = async () => { throw new Error('credential store unavailable') }
+      await expect(f.controller.confirmPairing({
+        attemptId: rePair.pairing!.attemptId,
+        cwd: '/workspace/b',
+        provider: 'fixture',
+        model: 'fixture-model',
+      })).rejects.toThrow('IM credentials could not be saved')
+      f.owner.setSecret = originalSetSecret
+      expect(f.getSecret()).toBe('secret-a')
+      expect((await f.controller.snapshot()).config?.appId).toBe('app-a')
+      const rolledBack = JSON.parse(await readFile(join(f.directory, 'feishu.json'), 'utf8')) as { config: ConnectionConfig }
+      expect(rolledBack.config.appId).toBe('app-a')
+
+      // Deterministic retry commits App B and secret-b cleanly.
+      const committedB = await f.controller.confirmPairing({
+        attemptId: rePair.pairing!.attemptId,
+        cwd: '/workspace/b',
+        provider: 'fixture',
+        model: 'fixture-model',
+      })
+      expect(committedB.config?.appId).toBe('app-b')
+      expect(committedB.pairing).toBeUndefined()
+      expect(f.getSecret()).toBe('secret-b')
+    } finally {
+      await chmod(f.directory, 0o700).catch(() => undefined)
+      await f.dispose()
+    }
   })
 
 })

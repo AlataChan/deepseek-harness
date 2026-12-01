@@ -124,4 +124,13 @@ describe('single-user desktop IM delivery', () => {
       const lease = DesktopImLease.acquire(join(root, 'state')); lease.release()
     } finally { await runtime?.close(); await ctx.fiber.dispose(); await rm(root, { recursive: true, force: true }) }
   }, 15000)
+
+  it('recognizes only exact reserved desktop pairing challenge codes for local retirement', async () => {
+    const { isDesktopImPairingCodeMessage } = await import('../src/desktop.ts')
+    expect(isDesktopImPairingCodeMessage('OCTOPUS-ABCDEF-234567-GHJKLM-NPQRST')).toBe(true)
+    expect(isDesktopImPairingCodeMessage('  OCTOPUS-ABCDEF-234567-GHJKLM-NPQRST \n')).toBe(true)
+    expect(isDesktopImPairingCodeMessage('Please check OCTOPUS-ABCDEF-234567-GHJKLM-NPQRST')).toBe(false)
+    expect(isDesktopImPairingCodeMessage('OCTOPUS-ABCDEF-234567-GHJKLM')).toBe(false)
+    expect(isDesktopImPairingCodeMessage('summarize status')).toBe(false)
+  })
 })

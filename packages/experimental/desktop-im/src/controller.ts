@@ -1,12 +1,13 @@
 /** Serialized per-channel settings transactions and owned platform lifetimes. */
 import { randomInt, randomUUID, timingSafeEqual } from 'node:crypto'
 import {
+  DESKTOP_IM_PAIRING_CODE_ALPHABET,
   parseCardGeneration,
   type CardChannel,
   type CardGeneration,
   type IncomingImMessage,
 } from '@deepseek-ai/dsh-experimental-im-feishu/desktop'
-import { readFile } from 'node:fs/promises'
+import { readFile, rm } from 'node:fs/promises'
 import { join } from 'node:path'
 import { z } from 'zod'
 import { writeFileAtomic } from '@deepseek-ai/dsh-atomic-write'
@@ -59,7 +60,6 @@ export interface ImControllerOptions {
 const storedSchema = z.object({
   schemaVersion: z.literal(1), config: connectionConfigSchema, enabled: z.boolean(), generation: z.uuid().optional(),
 }).strict()
-const PAIRING_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'
 const DEFAULT_PAIRING_TIMEOUT_MS = 300_000
 
 /** Generate one 120-bit single-use human-copyable pairing code without lookalike characters. */
@@ -68,7 +68,7 @@ function generatePairingCode(): string {
   for (let group = 0; group < 4; group += 1) {
     let part = ''
     for (let index = 0; index < 6; index += 1) {
-      part += PAIRING_ALPHABET.charAt(randomInt(0, PAIRING_ALPHABET.length))
+      part += DESKTOP_IM_PAIRING_CODE_ALPHABET.charAt(randomInt(0, DESKTOP_IM_PAIRING_CODE_ALPHABET.length))
     }
     groups.push(part)
   }
@@ -160,9 +160,7 @@ export class ImConnectionController {
    * @returns Redacted status, saved settings, and any active in-memory pairing state.
    */
   async snapshot(): Promise<ImSnapshot> {
-    if (this.pairing?.status === 'listening' && this.now() >= this.pairing.expiresAtMs) {
-      this.transitionPairingExpired(this.pairing)
-    }
+    this.enforcePairingExpiry()
     const deliveryFailure = this.connection?.hasDeliveryFailure() === true
     const phase = deliveryFailure ? 'error'
       : this.phase === 'connected' && this.connection && !this.connection.isConnected() ? 'connecting' : this.phase
@@ -209,9 +207,7 @@ export class ImConnectionController {
       z.boolean().parse(enabled)
       if (!enabled) await this.disable()
       else {
-        if (this.hasActivePairingListener()) {
-          throw new Error('Cancel active IM pairing before enabling this channel')
-        }
+        this.assertNoActivePairing('enable')
         if (!this.config) throw new Error('Save IM settings first')
         await this.clearPairing()
         await this.disable()
@@ -234,9 +230,7 @@ export class ImConnectionController {
   test(): Promise<ImSnapshot> {
     return this.mutate(async () => {
       if (this.connection) throw new Error('Turn off IM before testing its connection')
-      if (this.hasActivePairingListener()) {
-        throw new Error('Cancel active IM pairing before testing its connection')
-      }
+      this.assertNoActivePairing('test')
       await this.connect(true)
       await this.stop()
       return this.snapshot()
@@ -254,6 +248,10 @@ export class ImConnectionController {
       const parsed = beginPairingInputSchema.parse(input)
       if (this.enabled || this.connection !== undefined) {
         throw new Error('Turn off IM before pairing this channel')
+      }
+      this.enforcePairingExpiry()
+      if (this.pairing?.error === 'shutdown' && this.pairing.transport !== undefined) {
+        throw new Error('Previous IM pairing listener did not close; retry cancelling pairing first')
       }
       const suppliedSecret = parsed.secret.trim()
       const expectedChatId = parsed.expectedChatId?.trim() || null
@@ -314,22 +312,39 @@ export class ImConnectionController {
         if (this.isPairingClosing(attempt)) {
           throw new Error('IM pairing attempt is closing')
         }
-        // Only schedule the expiry timer if a synchronous delivery during start did not already settle it.
-        if (attempt.status === 'listening') {
-          attempt.timer = setTimeout(() => {
+        // Keep the expiry deadline active for both listening and matched-unconfirmed attempts.
+        if (attempt.status === 'listening' || attempt.status === 'matched') {
+          const remaining = attempt.expiresAtMs - this.now()
+          if (remaining <= 0) {
             this.transitionPairingExpired(attempt)
-          }, this.pairingTimeoutMs)
+          } else {
+            attempt.timer = setTimeout(() => {
+              this.transitionPairingExpired(attempt)
+            }, remaining)
+          }
         }
         return await this.snapshot()
       } catch (_error) {
         this.clearPairingTimer(attempt)
-        attempt.status = 'failed'
+        const disposed = this.disposed
+        attempt.status = disposed ? 'cancelled' : 'failed'
         attempt.code = null
         attempt.pendingSecret = null
         attempt.detected = null
-        attempt.error = 'startup'
+        attempt.error = disposed ? null : 'startup'
+        let shutdownFailed = false
         if (candidate !== undefined) {
-          await this.teardownPairingTransport(attempt)
+          try {
+            await this.teardownPairingTransport(attempt)
+          } catch (_cleanupError) {
+            shutdownFailed = true
+          }
+        }
+        if (shutdownFailed) {
+          throw new Error('IM pairing shutdown failed')
+        }
+        if (disposed) {
+          throw new Error('IM settings are closed')
         }
         // Never leak raw SDK error details or credentials to the page.
         throw new Error('IM pairing connection failed; check app credentials, permissions and network')
@@ -345,6 +360,7 @@ export class ImConnectionController {
   cancelPairing(attemptId?: string): Promise<ImSnapshot> {
     return this.mutate(async () => {
       const checkedAttemptId = attemptId === undefined ? undefined : z.uuid().parse(attemptId)
+      this.enforcePairingExpiry()
       if (checkedAttemptId !== undefined && this.pairing?.attemptId !== checkedAttemptId) {
         throw new Error('Pairing attempt is no longer active')
       }
@@ -367,9 +383,13 @@ export class ImConnectionController {
       if (this.enabled || this.connection !== undefined) {
         throw new Error('Turn off IM before saving a paired connection')
       }
+      this.enforcePairingExpiry()
       const attempt = this.pairing
       if (attempt === undefined || attempt.attemptId !== parsed.attemptId) {
         throw new Error('Pairing attempt is stale or does not match')
+      }
+      if (attempt.status === 'expired') {
+        throw new Error('Pairing attempt has expired')
       }
       if (attempt.status !== 'matched' || attempt.detected === null) {
         throw new Error('No verified pairing identity is ready to confirm')
@@ -387,29 +407,57 @@ export class ImConnectionController {
       }))
 
       const newSecret = attempt.pendingSecret
-      if (newSecret !== null) {
-        await this.owner.setSecret(this.channel, newSecret)
-      } else if (
-        !attempt.usingStoredSecret
-        || this.config === null
-        || this.config.appId !== config.appId
-        || !await this.owner.hasSecret(this.channel)
+      if (
+        newSecret === null
+        && (
+          !attempt.usingStoredSecret
+          || this.config === null
+          || this.config.appId !== config.appId
+          || !await this.owner.hasSecret(this.channel)
+        )
       ) {
         throw new Error('IM app secret is missing')
       }
 
-      this.generation = parseCardGeneration(randomUUID())
-      try { await this.persist(config, false) }
+      const previousConfig = this.config
+      const previousGeneration = this.generation
+      const nextGeneration = parseCardGeneration(randomUUID())
+
+      // Persist the committed configuration before mutating credentials so config-write failures
+      // never overwrite prior credentials or leak a secret for an uncommitted binding.
+      try { await this.persist(config, false, nextGeneration) }
       catch (_error) {
         this.phase = 'error'; this.error = 'storage'
         throw new Error('IM settings could not be saved')
       }
+
+      if (newSecret !== null) {
+        try {
+          await this.owner.setSecret(this.channel, newSecret)
+        } catch (_error) {
+          try {
+            if (previousConfig !== null) {
+              await this.persist(previousConfig, false, previousGeneration)
+            } else {
+              await rm(this.file(), { force: true })
+            }
+          } catch (_rollbackError) {
+            // Preserve safe storage error below even if rollback also fails.
+          }
+          this.phase = 'error'; this.error = 'storage'
+          throw new Error('IM credentials could not be saved')
+        }
+      }
+
       this.config = config
+      this.generation = nextGeneration
       this.enabled = false
       this.phase = 'off'
       this.error = null
+      this.clearPairingTimer(attempt)
       attempt.pendingSecret = null
       attempt.code = null
+      attempt.detected = null
       this.pairing = undefined
       return this.snapshot()
     })
@@ -425,17 +473,25 @@ export class ImConnectionController {
       this.clearPairingTimer(activePairing)
       activePairing.code = null
       activePairing.pendingSecret = null
+      activePairing.detected = null
     }
     const stopping = this.connection ? this.stop() : Promise.resolve()
     const stoppingPairing = activePairing ? this.teardownPairingTransport(activePairing) : Promise.resolve()
     const results = await Promise.allSettled([this.tail, stopping, stoppingPairing])
-    if (results[1].status === 'rejected') throw new Error('IM shutdown failed')
+    if (results[1].status === 'rejected' || results[2].status === 'rejected') {
+      throw new Error('IM shutdown failed')
+    }
     await this.stop()
     if (this.pairing !== undefined) {
       this.clearPairingTimer(this.pairing)
       this.pairing.code = null
       this.pairing.pendingSecret = null
-      await this.teardownPairingTransport(this.pairing)
+      this.pairing.detected = null
+      try {
+        await this.teardownPairingTransport(this.pairing)
+      } catch (_error) {
+        throw new Error('IM shutdown failed')
+      }
       this.pairing = undefined
     }
   }
@@ -451,12 +507,32 @@ export class ImConnectionController {
     return this.disposed || this.pairing !== attempt
   }
 
-  private hasActivePairingListener(): boolean {
-    if (this.pairing === undefined) return false
-    if (this.pairing.status === 'listening' && this.now() >= this.pairing.expiresAtMs) {
-      this.transitionPairingExpired(this.pairing)
+  private enforcePairingExpiry(): void {
+    const attempt = this.pairing
+    if (attempt === undefined) return
+    if ((attempt.status === 'listening' || attempt.status === 'matched') && this.now() >= attempt.expiresAtMs) {
+      this.transitionPairingExpired(attempt)
     }
-    return this.pairing.status === 'listening' || this.pairing.transport !== undefined
+  }
+
+  private assertNoActivePairing(action: 'enable' | 'test'): void {
+    this.enforcePairingExpiry()
+    const attempt = this.pairing
+    if (attempt === undefined) return
+    if (attempt.error === 'shutdown' && attempt.transport !== undefined) {
+      throw new Error(
+        action === 'enable'
+          ? 'Previous IM pairing listener did not close; retry cancelling pairing before enabling'
+          : 'Previous IM pairing listener did not close; retry cancelling pairing before testing',
+      )
+    }
+    if (attempt.status === 'listening' || attempt.transport !== undefined || attempt.closing !== undefined) {
+      throw new Error(
+        action === 'enable'
+          ? 'Cancel active IM pairing before enabling this channel'
+          : 'Cancel active IM pairing before testing its connection',
+      )
+    }
   }
 
   private projectPairing(attempt: ActivePairing): ImPairingState {
@@ -494,8 +570,8 @@ export class ImConnectionController {
     const candidateText = event.text.trim()
     if (!constantTimeEquals(candidateText, attempt.code)) return
 
-    // Consume synchronously so duplicate or replayed frames can never match twice.
-    this.clearPairingTimer(attempt)
+    // Consume synchronously so duplicate or replayed frames can never match twice,
+    // while keeping the expiry timer armed until confirmPairing consumes or expires it.
     attempt.status = 'matched'
     attempt.code = null
     attempt.detected = {
@@ -504,17 +580,17 @@ export class ImConnectionController {
       chatId,
       senderId,
     }
-    void this.teardownPairingTransport(attempt)
+    void this.teardownPairingTransport(attempt).catch(() => undefined)
   }
 
   private transitionPairingExpired(attempt: ActivePairing): void {
-    if (this.pairing !== attempt || attempt.status !== 'listening') return
+    if (this.pairing !== attempt || (attempt.status !== 'listening' && attempt.status !== 'matched')) return
     this.clearPairingTimer(attempt)
     attempt.status = 'expired'
     attempt.code = null
     attempt.pendingSecret = null
     attempt.detected = null
-    void this.teardownPairingTransport(attempt)
+    void this.teardownPairingTransport(attempt).catch(() => undefined)
   }
 
   private async cancelPairingInternal(attempt: ActivePairing): Promise<void> {
@@ -548,20 +624,25 @@ export class ImConnectionController {
     if (attempt.closing !== undefined) return attempt.closing
     const transport = attempt.transport
     if (transport === undefined) return Promise.resolve()
-    attempt.transport = undefined
-    attempt.closing = (async () => {
+    const run = (async () => {
       try {
         await transport.close()
+        attempt.transport = undefined
+        if (attempt.error === 'shutdown') attempt.error = null
       } catch (_error) {
         attempt.error = 'shutdown'
+        throw new Error('IM pairing shutdown failed')
+      } finally {
+        attempt.closing = undefined
       }
     })()
-    return attempt.closing
+    attempt.closing = run
+    return run
   }
 
   private file(): string { return join(this.directory, `${this.channel}.json`) }
-  private async persist(config: ConnectionConfig, enabled: boolean): Promise<void> {
-    await writeFileAtomic(this.file(), JSON.stringify({ schemaVersion: 1, config, enabled, generation: this.generation }) + '\n',
+  private async persist(config: ConnectionConfig, enabled: boolean, generation = this.generation): Promise<void> {
+    await writeFileAtomic(this.file(), JSON.stringify({ schemaVersion: 1, config, enabled, generation }) + '\n',
       { mode: 0o600, dirMode: 0o700 })
   }
   private async disable(): Promise<void> {

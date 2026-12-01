@@ -445,7 +445,15 @@ describe('local guided IM pairing through real normalizers and DesktopIm RPC gat
         await emit({ id: 'live-foreign-1', senderId: 'unauthorized-person', text: 'run task' })
         expect(h.model.calls).toBe(0)
 
-        // Matching bound tuple on live enabled channel -> executes real task & sends reply!
+        // Replay of the exact qualifying raw pairing event (and a fresh event carrying the reserved pairing code)
+        // on the enabled local runtime MUST be retired with zero tasks and zero outbound replies!
+        await emit({ id: 'match-1', text: code, nested: true })
+        await emit({ id: 'live-pairing-replay-2', text: `  ${code}\n` })
+        await new Promise((resolve) => { setTimeout(resolve, 80) })
+        expect(h.model.calls).toBe(0)
+        expect(h.outboundSent).toHaveLength(0)
+
+        // Matching bound tuple with ordinary authorized text -> executes real task & sends reply!
         await emit({ id: 'live-auth-1', text: 'summarize status' })
         await expect.poll(() => h.model.calls, { timeout: 2000 }).toBe(1)
         await expect.poll(() => h.outboundSent.length, { timeout: 2000 }).toBe(1)

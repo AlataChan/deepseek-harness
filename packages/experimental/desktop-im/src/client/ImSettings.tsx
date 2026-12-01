@@ -143,10 +143,12 @@ function ChannelCard({ row, actions, t, onChange }: {
   const activeCode = pairingListening ? pairing.code : null
   const matchedIdentity = pairing?.status === 'matched' ? pairing.detected : null
   const pairingMatched = matchedIdentity !== null
+  const pairingShutdownFailed = pairing?.error === 'shutdown'
+  const pairingBlocksRuntime = pairingListening || pairingShutdownFailed
   const guidedVisible = row.config === null || repairing || pairing !== undefined
 
-  const listeningAttemptRef = useRef<string | undefined>(undefined)
-  listeningAttemptRef.current = pairingListening ? pairing.attemptId : undefined
+  const activeAttemptRef = useRef<string | undefined>(undefined)
+  activeAttemptRef.current = pairing !== undefined && (pairingListening || pairingMatched) ? pairing.attemptId : undefined
 
   const cancelPairingRef = useRef(actions.cancelPairing)
   cancelPairingRef.current = actions.cancelPairing
@@ -154,7 +156,7 @@ function ChannelCard({ row, actions, t, onChange }: {
   channelRef.current = row.channel
 
   useEffect(() => () => {
-    const activeAttempt = listeningAttemptRef.current
+    const activeAttempt = activeAttemptRef.current
     if (activeAttempt !== undefined) {
       void cancelPairingRef.current(channelRef.current, activeAttempt).catch(() => undefined)
     }
@@ -248,8 +250,9 @@ function ChannelCard({ row, actions, t, onChange }: {
     { field: 'senderId', key: 'senderId', helpKey: isFeishu ? 'senderIdHelpFeishu' : 'senderIdHelpDingtalk' },
   ]
 
-  const canBeginPairing = !busy && !row.enabled && draft.appId.trim() !== '' && (secret.trim() !== '' || sameSavedApp)
-  const canConfirmPairing = !busy && !row.enabled && pairingMatched
+  const canBeginPairing = !busy && !row.enabled && !pairingShutdownFailed
+    && draft.appId.trim() !== '' && (secret.trim() !== '' || sameSavedApp)
+  const canConfirmPairing = !busy && !row.enabled && !pairingShutdownFailed && pairingMatched
     && draft.cwd.trim() !== '' && draft.provider.trim() !== '' && draft.model.trim() !== ''
 
   const renderCredentialFields = () => (
@@ -297,7 +300,7 @@ function ChannelCard({ row, actions, t, onChange }: {
         <div className={css.actions}>
           <button
             type="button"
-            disabled={busy || row.enabled}
+            disabled={busy || row.enabled || pairingShutdownFailed}
             onClick={() => {
               setDraft(row.config ?? { ...blank })
               setSecret('')
@@ -351,7 +354,7 @@ function ChannelCard({ row, actions, t, onChange }: {
               >
                 {t('generateCode')}
               </button>
-              {(pairingListening || pairingMatched) && (
+              {(pairingListening || pairingMatched || pairingShutdownFailed) && (
                 <button
                   type="button"
                   disabled={busy}
@@ -385,6 +388,7 @@ function ChannelCard({ row, actions, t, onChange }: {
                 <h4>{t('pairingMatchedTitle')}</h4>
                 <p>{t('pairingMatchedHint')}</p>
                 <IdentitySummary identity={matchedIdentity} appKey={appKey} t={t} />
+                <small className={css.hint}>{`${t('pairingExpiresAt')}: ${pairing.expiresAt}`}</small>
                 <div className={css.actions}>
                   <button
                     type="button"
@@ -407,9 +411,10 @@ function ChannelCard({ row, actions, t, onChange }: {
               </div>
             )}
 
-            {pairing?.status === 'expired' && <p role="alert">{t('pairingExpired')}</p>}
-            {pairing?.status === 'cancelled' && <p role="status">{t('pairingCancelled')}</p>}
-            {pairing?.status === 'failed' && <p role="alert">{t('pairingFailed')}</p>}
+            {pairingShutdownFailed && <p role="alert">{t('pairingShutdownFailed')}</p>}
+            {!pairingShutdownFailed && pairing?.status === 'expired' && <p role="alert">{t('pairingExpired')}</p>}
+            {!pairingShutdownFailed && pairing?.status === 'cancelled' && <p role="status">{t('pairingCancelled')}</p>}
+            {!pairingShutdownFailed && pairing?.status === 'failed' && <p role="alert">{t('pairingFailed')}</p>}
           </div>
         )}
 
@@ -489,7 +494,7 @@ function ChannelCard({ row, actions, t, onChange }: {
                   </div>
                 ))}
                 <div className={css.actions}>
-                  <button type="submit" disabled={!dirty || pairingListening}>{t('save')}</button>
+                  <button type="submit" disabled={!dirty || pairingBlocksRuntime}>{t('save')}</button>
                 </div>
               </div>
             </div>
@@ -500,14 +505,14 @@ function ChannelCard({ row, actions, t, onChange }: {
           <button
             type="button"
             aria-describedby={`${id}-test-help`}
-            disabled={dirty || !row.config || row.enabled || row.phase === 'connected' || pairingListening}
+            disabled={dirty || !row.config || row.enabled || row.phase === 'connected' || pairingBlocksRuntime}
             onClick={() => void run(() => actions.test(row.channel), 'other')}
           >
             {t('test')}
           </button>
           <button
             type="button"
-            disabled={(!row.enabled && (dirty || pairingListening)) || !row.config}
+            disabled={(!row.enabled && (dirty || pairingBlocksRuntime)) || !row.config}
             onClick={() => void run(() => actions.setEnabled(row.channel, !row.enabled), 'other')}
           >
             {t(row.enabled ? 'disable' : 'enable')}

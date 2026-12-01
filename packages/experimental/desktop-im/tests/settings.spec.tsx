@@ -338,6 +338,55 @@ describe('desktop IM settings', () => {
     })
   })
 
+  it('cancels unconfirmed matched pairing on unmount and surfaces actionable shutdown failure state', async () => {
+    const { actions, row } = fixture()
+    const matchedFeishu: ImSnapshot = {
+      ...row,
+      config: null,
+      secretConfigured: false,
+      pairing: {
+        attemptId: '33333333-3333-4333-8333-333333333333',
+        status: 'matched',
+        appId: 'cli_matched',
+        expectedChatId: null,
+        code: null,
+        expiresAt: '2026-12-01T00:05:00.000Z',
+        detected: { appId: 'cli_matched', tenantId: 't1', chatId: 'c1', senderId: 'ou_1' },
+        error: null,
+      },
+    }
+    const shutdownDingtalk: ImSnapshot = {
+      ...row,
+      channel: 'dingtalk',
+      pairing: {
+        attemptId: '44444444-4444-4444-8444-444444444444',
+        status: 'cancelled',
+        appId: 'app',
+        expectedChatId: null,
+        code: null,
+        expiresAt: '2026-12-01T00:05:00.000Z',
+        detected: null,
+        error: 'shutdown',
+      },
+    }
+    vi.mocked(actions.list).mockResolvedValue([matchedFeishu, shutdownDingtalk])
+    const view = render(<ImSettings actions={actions} t={locale(en)} />)
+    const dingtalkCard = (await screen.findByRole('heading', { name: en.dingtalk })).closest('article')!
+
+    // Shutdown failure displays actionable alert, disables new pairing/test/enable, and keeps Cancel pairing retryable.
+    expect(within(dingtalkCard).getByText(en.pairingShutdownFailed)).toBeTruthy()
+    expect(within(dingtalkCard).getByRole('button', { name: en.generateCode }).hasAttribute('disabled')).toBe(true)
+    expect(within(dingtalkCard).getByRole('button', { name: en.test }).hasAttribute('disabled')).toBe(true)
+    expect(within(dingtalkCard).getByRole('button', { name: en.enable }).hasAttribute('disabled')).toBe(true)
+    expect(within(dingtalkCard).getByRole('button', { name: en.cancelPairing }).hasAttribute('disabled')).toBe(false)
+
+    // Unmounting while matched cancels the unconfirmed attempt to clear matched identity and transient secret.
+    view.unmount()
+    await waitFor(() => {
+      expect(actions.cancelPairing).toHaveBeenCalledWith('feishu', '33333333-3333-4333-8333-333333333333')
+    })
+  })
+
   it('tests a saved connection and toggles its actual Host action', async () => {
     const { actions } = fixture()
     render(<ImSettings actions={actions} t={locale(en)} />)

@@ -40,6 +40,21 @@ import { parseOperatorId, parseTargetTenantId } from './types.ts'
 export type { IncomingImMessage } from './types.ts'
 import type { IncomingImMessage } from './types.ts'
 
+/** Unambiguous 32-character alphabet used for local desktop guided pairing challenge codes. */
+export const DESKTOP_IM_PAIRING_CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'
+
+const DESKTOP_IM_PAIRING_CODE_PATTERN = /^OCTOPUS(?:-[ABCDEFGHJKLMNPQRSTUVWXYZ23456789]{6}){4}$/
+
+/**
+ * Check whether an inbound message text matches the exact reserved local desktop guided pairing code format.
+ * Local desktop runtimes retire these messages so delayed or replayed pairing frames never trigger Agent tasks.
+ * @param text - Normalized inbound message text.
+ * @returns True only when the trimmed text is an exact reserved local pairing challenge code.
+ */
+export function isDesktopImPairingCodeMessage(text: string): boolean {
+  return DESKTOP_IM_PAIRING_CODE_PATTERN.test(text.trim())
+}
+
 /** Fixed desktop operator identity; remote messages cannot select execution settings. */
 export interface DesktopImRuntimeConfig {
   provider: 'feishu' | 'dingtalk'
@@ -156,6 +171,13 @@ export async function createDesktopImRuntime(ctx: Context, config: DesktopImRunt
       senderId: config.senderId, authorizedAt: new Date().toISOString(), revokedAt: null })
     const acceptor = { handleIncomingMessage: (event: IncomingImMessage) => {
       if (lifetime.signal.aborted || !ingress) return Promise.reject(new Error('Desktop IM is closed'))
+      if (isDesktopImPairingCodeMessage(event.text)) {
+        return Promise.resolve({
+          deliveryKey: 'pairing-retired',
+          requestId: 'pairing-retired',
+          duplicate: true,
+        })
+      }
       return ingress.handleIncomingMessage(event)
     } }
     if (config.provider === 'feishu') {
