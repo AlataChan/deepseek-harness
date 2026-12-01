@@ -233,8 +233,11 @@ function ChannelCard({ row, actions, t, onChange }: {
   const secretKey: ImLocaleKey = isFeishu ? 'secretFeishu' : 'secretDingtalk'
   const sameSavedApp = row.secretConfigured && row.config !== null && draft.appId.trim() === row.config.appId
   const changedSavedApp = row.secretConfigured && row.config !== null && draft.appId.trim() !== row.config.appId
+  const canReuseSavedSecretForManual = row.secretConfigured && (row.config === null || draft.appId.trim() === row.config.appId)
   const secretRequiredForPairing = !sameSavedApp
-  const secretHelpKey: ImLocaleKey = sameSavedApp
+  const secretRequiredForManual = !canReuseSavedSecretForManual
+  const secretReusable = manualOpen ? canReuseSavedSecretForManual : sameSavedApp
+  const secretHelpKey: ImLocaleKey = secretReusable
     ? (isFeishu ? 'secretSavedHelpFeishu' : 'secretSavedHelpDingtalk')
     : changedSavedApp
       ? (isFeishu ? 'secretNewAppFeishu' : 'secretNewAppDingtalk')
@@ -275,9 +278,9 @@ function ChannelCard({ row, actions, t, onChange }: {
           aria-describedby={`${id}-secret-help`}
           type="password"
           autoComplete="new-password"
-          required={manualOpen ? !row.secretConfigured : secretRequiredForPairing}
+          required={manualOpen ? secretRequiredForManual : secretRequiredForPairing}
           value={secret}
-          placeholder={sameSavedApp ? t('secretSaved') : ''}
+          placeholder={secretReusable ? t('secretSaved') : ''}
           onChange={(event) => { setSecret(event.target.value) }}
         />
         <small id={`${id}-secret-help`} className={css.hint}>{t(secretHelpKey)}</small>
@@ -494,7 +497,12 @@ function ChannelCard({ row, actions, t, onChange }: {
                   </div>
                 ))}
                 <div className={css.actions}>
-                  <button type="submit" disabled={!dirty || pairingBlocksRuntime}>{t('save')}</button>
+                  <button
+                    type="submit"
+                    disabled={!dirty || pairingBlocksRuntime || (secretRequiredForManual && secret.trim() === '')}
+                  >
+                    {t('save')}
+                  </button>
                 </div>
               </div>
             </div>

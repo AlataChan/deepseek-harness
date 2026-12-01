@@ -436,4 +436,44 @@ describe('desktop IM settings', () => {
     await waitFor(() => { expect(within(card).getByLabelText<HTMLInputElement>(en.cwd).value).toBe('/selected/workspace') })
     expect(actions.save).not.toHaveBeenCalled()
   })
+
+  it('aligns manual secret required/placeholder/help and Save button with saved App ID and credential availability', async () => {
+    const { actions, row } = fixture()
+    const missingSecretDingtalk: ImSnapshot = { ...row, channel: 'dingtalk', secretConfigured: false }
+    vi.mocked(actions.list).mockResolvedValue([row, missingSecretDingtalk])
+    render(<ImSettings actions={actions} t={locale(en)} />)
+
+    const feishuCard = (await screen.findByRole('heading', { name: en.feishu })).closest('article')!
+    fireEvent.click(within(feishuCard).getByRole('button', { name: en.manualToggle }))
+    const feishuSecret = within(feishuCard).getByLabelText<HTMLInputElement>(en.secretFeishu)
+    expect(feishuSecret.required).toBe(false)
+    expect(feishuSecret.placeholder).toBe(en.secretSaved)
+    expect(feishuCard.textContent).toContain(en.secretSavedHelpFeishu)
+
+    // Changing App ID requires a replacement secret and disables blank manual Save.
+    fireEvent.change(within(feishuCard).getByLabelText(en.appIdFeishu), { target: { value: 'app-b' } })
+    expect(feishuSecret.required).toBe(true)
+    expect(feishuSecret.placeholder).toBe('')
+    expect(feishuCard.textContent).toContain(en.secretNewAppFeishu)
+    const saveBtn = within(feishuCard).getByRole('button', { name: en.save })
+    expect(saveBtn.hasAttribute('disabled')).toBe(true)
+
+    // Entering an explicit replacement secret enables manual Save and submits the new secret.
+    fireEvent.change(feishuSecret, { target: { value: 'secret-b' } })
+    expect(saveBtn.hasAttribute('disabled')).toBe(false)
+    fireEvent.click(saveBtn)
+    await waitFor(() => {
+      expect(actions.save).toHaveBeenCalledWith('feishu', { ...row.config!, appId: 'app-b' }, 'secret-b')
+    })
+
+    // Missing credential on saved app also requires a secret in manual mode.
+    const dingtalkCard = screen.getByRole('heading', { name: en.dingtalk }).closest('article')!
+    fireEvent.click(within(dingtalkCard).getByRole('button', { name: en.manualToggle }))
+    const dingSecret = within(dingtalkCard).getByLabelText<HTMLInputElement>(en.secretDingtalk)
+    expect(dingSecret.required).toBe(true)
+    expect(dingSecret.placeholder).toBe('')
+    expect(dingtalkCard.textContent).toContain(en.secretHelpDingtalk)
+    fireEvent.change(within(dingtalkCard).getByLabelText(en.senderId), { target: { value: 'edited-sender' } })
+    expect(within(dingtalkCard).getByRole('button', { name: en.save }).hasAttribute('disabled')).toBe(true)
+  })
 })

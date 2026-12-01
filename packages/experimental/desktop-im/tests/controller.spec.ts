@@ -834,6 +834,57 @@ describe('desktop IM connection settings', () => {
       await expect(f.controller.test()).rejects.toThrow('not configured')
       await expect(f.controller.setEnabled(true)).rejects.toThrow('not configured')
       await expect(f.controller.beginPairing({ appId: 'app-explicit', secret: '' })).rejects.toThrow('Enter the app secret')
+      await expect(f.controller.save({
+        appId: 'app-explicit',
+        tenantId: 'org-exp',
+        chatId: 'chat-exp',
+        senderId: 'ou_exp',
+        cwd: '/workspace/manual',
+        provider: 'fixture',
+        model: 'fixture-model',
+      }, '')).rejects.toThrow('Enter the app secret')
+    } finally { await f.dispose() }
+  })
+
+  it('requires a replacement secret when manual save changes App ID or lacks a credential, leaving a running connection untouched', async () => {
+    const f = await fixture()
+    try {
+      // Save App A with generated explicit secretRef and start it.
+      await f.controller.save(config, 'secret-a')
+      const before = storedMetaSchema.parse(JSON.parse(await readFile(join(f.directory, 'feishu.json'), 'utf8')))
+      expect(before.secretRef).toMatch(/^desktop-im\/feishu-/)
+      await f.controller.setEnabled(true)
+      expect((await f.controller.snapshot()).phase).toBe('connected')
+
+      // Manual save switching to App B with blank secret MUST fail BEFORE stopping/disabling or modifying config/ref!
+      await expect(f.controller.save({ ...config, appId: 'app-b' }, '')).rejects.toThrow('Enter the app secret for the new App ID')
+      expect(f.close).not.toHaveBeenCalled()
+      const stillRunning = await f.controller.snapshot()
+      expect(stillRunning.enabled).toBe(true)
+      expect(stillRunning.phase).toBe('connected')
+      expect(stillRunning.config?.appId).toBe(config.appId)
+      const diskUnchanged = storedMetaSchema.parse(JSON.parse(await readFile(join(f.directory, 'feishu.json'), 'utf8')))
+      expect(diskUnchanged.secretRef).toBe(before.secretRef)
+      expect(await f.getCommittedSecret()).toBe('secret-a')
+
+      // Explicit replacement secret for App B stops App A, binds a fresh per-generation ref to secret-b, and retires App A's ref.
+      const switched = await f.controller.save({ ...config, appId: 'app-b' }, 'secret-b')
+      expect(f.close).toHaveBeenCalledTimes(1)
+      expect(switched.enabled).toBe(false)
+      expect(switched.config?.appId).toBe('app-b')
+      expect(switched.secretConfigured).toBe(true)
+      const after = storedMetaSchema.parse(JSON.parse(await readFile(join(f.directory, 'feishu.json'), 'utf8')))
+      expect(after.secretRef).toMatch(/^desktop-im\/feishu-/)
+      expect(after.secretRef).not.toBe(before.secretRef)
+      expect(await f.getCommittedSecret()).toBe('secret-b')
+      expect(f.recordSecrets.has(before.secretRef!)).toBe(false)
+
+      // Fresh channel with no secret refuses manual save with blank secret.
+      const fEmpty = await fixture()
+      try {
+        await expect(fEmpty.controller.save(config, '')).rejects.toThrow('Enter the app secret')
+        expect((await fEmpty.controller.snapshot()).config).toBeNull()
+      } finally { await fEmpty.dispose() }
     } finally { await f.dispose() }
   })
 

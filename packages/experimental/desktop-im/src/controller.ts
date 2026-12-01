@@ -202,6 +202,14 @@ export class ImConnectionController {
     return this.mutate(async () => {
       const config = await this.owner.validate(connectionConfigSchema.parse(input))
       const replacement = z.string().max(8192).parse(secret).trim()
+      if (replacement === '') {
+        if (this.config !== null && this.config.appId !== config.appId) {
+          throw new Error('Enter the app secret for the new App ID before saving')
+        }
+        if (!await this.owner.hasSecret(this.channel, this.secretRef)) {
+          throw new Error('Enter the app secret before saving')
+        }
+      }
       await this.clearPairing()
       await this.disable()
       const previousSecretRef = this.secretRef
