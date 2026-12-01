@@ -99,23 +99,96 @@ function ChannelCard({ row, actions, t, onChange }: {
     } catch (_error) { setError(true) }
     finally { setBusy(false) }
   }
+  const isFeishu = row.channel === 'feishu'
+  const textFields: readonly {
+    readonly field: 'appId' | 'tenantId' | 'chatId' | 'senderId' | 'cwd'
+    readonly key: ImLocaleKey
+    readonly helpKey: ImLocaleKey
+  }[] = [
+    { field: 'appId', key: isFeishu ? 'appIdFeishu' : 'appIdDingtalk', helpKey: isFeishu ? 'appIdHelpFeishu' : 'appIdHelpDingtalk' },
+    { field: 'tenantId', key: 'tenantId', helpKey: isFeishu ? 'tenantIdHelpFeishu' : 'tenantIdHelpDingtalk' },
+    { field: 'chatId', key: 'chatId', helpKey: isFeishu ? 'chatIdHelpFeishu' : 'chatIdHelpDingtalk' },
+    { field: 'senderId', key: 'senderId', helpKey: isFeishu ? 'senderIdHelpFeishu' : 'senderIdHelpDingtalk' },
+    { field: 'cwd', key: 'cwd', helpKey: 'cwdHelp' },
+  ]
+  const secretKey: ImLocaleKey = isFeishu ? 'secretFeishu' : 'secretDingtalk'
+  const secretHelpKey: ImLocaleKey = row.secretConfigured
+    ? (isFeishu ? 'secretSavedHelpFeishu' : 'secretSavedHelpDingtalk')
+    : (isFeishu ? 'secretHelpFeishu' : 'secretHelpDingtalk')
   return <article className={css.card}>
     <header><h3>{t(row.channel)}</h3><span role="status" data-phase={row.phase}>{t(row.phase)}</span></header>
-    <p>{t(row.channel === 'feishu' ? 'setupFeishu' : 'setupDingtalk')}</p>
+    <p>{t(isFeishu ? 'setupFeishu' : 'setupDingtalk')}</p>
     <p>{t('permissions')}</p>
     <form onSubmit={(event) => { event.preventDefault(); void run(() => actions.save(row.channel, draft, secret), 'saved') }}>
       <fieldset disabled={busy} className={css.fields}>
-        {(['appId', 'tenantId', 'chatId', 'senderId', 'cwd'] as const).map(field => <label key={field} htmlFor={`${id}-${field}`}>{t(field)}<input id={`${id}-${field}`} required value={draft[field]} onChange={(event) =>{  setDraft({ ...draft, [field]: event.target.value }) }} /></label>)}
-        <label htmlFor={`${id}-secret`}>{t('secret')}<input id={`${id}-secret`} type="password" autoComplete="new-password" required={!row.secretConfigured} value={secret} placeholder={row.secretConfigured ? t('secretSaved') : ''} onChange={(event) =>{  setSecret(event.target.value) }} /></label>
-        <label htmlFor={`${id}-provider`}>{t('provider')}<select id={`${id}-provider`} required value={draft.provider} onChange={(event) =>{  setDraft({ ...draft, provider: event.target.value, model: '' }) }}><option value="">{t('choose')}</option>{providers.map(provider => <option key={provider} value={provider}>{provider}</option>)}</select></label>
-        <label htmlFor={`${id}-model`}>{t('model')}<input id={`${id}-model`} list={`${id}-models`} required value={draft.model} onChange={(event) =>{  setDraft({ ...draft, model: event.target.value }) }} /><datalist id={`${id}-models`}>{models.map(model => <option key={model} value={model} />)}</datalist><small>{t('customModel')}</small></label>
-        <p className={css.full}>{t('identityHelp')}</p>
+        {textFields.map(({ field, key, helpKey }) => (
+          <div key={field} className={css.field}>
+            <label htmlFor={`${id}-${field}`}>{t(key)}</label>
+            <input
+              id={`${id}-${field}`}
+              aria-describedby={`${id}-${field}-help`}
+              required
+              value={draft[field]}
+              onChange={(event) => { setDraft({ ...draft, [field]: event.target.value }) }}
+            />
+            <small id={`${id}-${field}-help`} className={css.hint}>{t(helpKey)}</small>
+          </div>
+        ))}
+        <div className={css.field}>
+          <label htmlFor={`${id}-secret`}>{t(secretKey)}</label>
+          <input
+            id={`${id}-secret`}
+            aria-describedby={`${id}-secret-help`}
+            type="password"
+            autoComplete="new-password"
+            required={!row.secretConfigured}
+            value={secret}
+            placeholder={row.secretConfigured ? t('secretSaved') : ''}
+            onChange={(event) => { setSecret(event.target.value) }}
+          />
+          <small id={`${id}-secret-help`} className={css.hint}>{t(secretHelpKey)}</small>
+        </div>
+        <div className={css.field}>
+          <label htmlFor={`${id}-provider`}>{t('provider')}</label>
+          <select
+            id={`${id}-provider`}
+            aria-describedby={`${id}-provider-help`}
+            required
+            value={draft.provider}
+            onChange={(event) => { setDraft({ ...draft, provider: event.target.value, model: '' }) }}
+          >
+            <option value="">{t('choose')}</option>
+            {providers.map(provider => <option key={provider} value={provider}>{provider}</option>)}
+          </select>
+          <small id={`${id}-provider-help`} className={css.hint}>{t('providerHelp')}</small>
+        </div>
+        <div className={css.field}>
+          <label htmlFor={`${id}-model`}>{t('model')}</label>
+          <input
+            id={`${id}-model`}
+            aria-describedby={`${id}-model-help`}
+            list={`${id}-models`}
+            required
+            value={draft.model}
+            onChange={(event) => { setDraft({ ...draft, model: event.target.value }) }}
+          />
+          <datalist id={`${id}-models`}>{models.map(model => <option key={model} value={model} />)}</datalist>
+          <small id={`${id}-model-help`} className={css.hint}>{t('modelHelp')}</small>
+        </div>
         <div className={css.actions}>
           <button type="button" onClick={() => { void chooseWorkspace() }}>{t('browse')}</button>
           <button type="submit" disabled={!dirty}>{t('save')}</button>
-          <button type="button" disabled={dirty || !row.config || row.enabled || row.phase === 'connected'} onClick={() => void run(() => actions.test(row.channel), 'tested')}>{t('test')}</button>
+          <button
+            type="button"
+            aria-describedby={`${id}-test-help`}
+            disabled={dirty || !row.config || row.enabled || row.phase === 'connected'}
+            onClick={() => void run(() => actions.test(row.channel), 'tested')}
+          >
+            {t('test')}
+          </button>
           <button type="button" disabled={(!row.enabled && dirty) || !row.config} onClick={() => void run(() => actions.setEnabled(row.channel, !row.enabled), row.enabled ? 'disabled' : 'enabled')}>{t(row.enabled ? 'disable' : 'enable')}</button>
         </div>
+        <small id={`${id}-test-help`} className={`${css.full} ${css.hint}`}>{t('testNote')}</small>
       </fieldset>
     </form>
     <p>{t('approval')}</p>

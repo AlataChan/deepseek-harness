@@ -1,9 +1,11 @@
 .section { display: flex; flex-direction: column; gap: 16px; width: 100%; color: var(--dsw-alias-label-primary); }
 .section h2, .section h3 { margin: 0; font-size: 16px; font-weight: 500; }
 .section p, .section small { margin: 0; font-size: 13px; line-height: 1.6; color: var(--dsw-alias-label-secondary); }
+.hint { font-size: 12px; line-height: 1.5; }
 .card { display: flex; flex-direction: column; gap: 12px; padding: 16px; border: 1px solid var(--dsw-alias-border-l4); border-radius: 16px; min-width: 0; }
 .card header { display: flex; align-items: center; justify-content: space-between; gap: 12px; font-size: 13px; }
 .fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr)); gap: 12px; margin: 0; padding: 0; border: 0; min-width: 0; }
+.field { display: flex; flex-direction: column; gap: 6px; min-width: 0; font-size: 13px; }
 .fields label { display: flex; flex-direction: column; gap: 6px; min-width: 0; font-size: 13px; }
 .fields input, .fields select { width: 100%; box-sizing: border-box; min-width: 0; padding: 8px 10px; border: 1px solid var(--dsw-alias-border-l4); border-radius: 8px; background: var(--dsw-alias-bg-base); color: var(--dsw-alias-label-primary); font: inherit; }
 .fields input:focus-visible, .fields select:focus-visible, .section button:focus-visible { outline: 2px solid var(--dsw-alias-label-primary); outline-offset: 2px; }
