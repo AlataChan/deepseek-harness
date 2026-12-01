@@ -3,24 +3,53 @@ import { describe, it, expect, vi } from 'vitest'
 import { mkdtemp, readFile, rm, writeFile, mkdir } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { ImConnectionController, type ImControllerOwner } from '../src/controller.ts'
+import type { IncomingImMessage } from '@deepseek-ai/dsh-experimental-im-feishu/desktop'
+import { ImConnectionController, type ImControllerOptions, type ImControllerOwner } from '../src/controller.ts'
 import type { ConnectionConfig } from '../src/schema.ts'
+
+const storedMetaSchema = z.object({ generation: z.string(), enabled: z.boolean() })
 
 const config: ConnectionConfig = { appId: 'app', tenantId: 'org', chatId: 'private-chat', senderId: 'operator', cwd: '/workspace', provider: 'fixture', model: 'fixture-model' }
 
-async function fixture() {
+async function fixture(options: ImControllerOptions = {}) {
   const directory = await mkdtemp(join(tmpdir(), 'desktop-im-controller-'))
   let secret = ''
   const close = vi.fn(async () => {})
   const start = vi.fn(async () => {})
+  const pairingStart = vi.fn(async () => {})
+  const pairingClose = vi.fn(async () => {})
+  let pairingHandler: ((event: IncomingImMessage) => void) | undefined
   const owner: ImControllerOwner = {
-    hasSecret: async () => Boolean(secret), setSecret: async (_channel, value) => { secret = value },
-    validate: async value => value, create: vi.fn(async () => ({ start, close, isConnected: () => true, hasDeliveryFailure: () => false })),
+    hasSecret: async () => Boolean(secret),
+    getSecret: async () => secret || undefined,
+    setSecret: async (_channel, value) => { secret = value },
+    validate: async value => value,
+    create: vi.fn(async () => ({ start, close, isConnected: () => true, hasDeliveryFailure: () => false })),
+    createPairing: vi.fn(async (
+      _channel: 'feishu' | 'dingtalk',
+      _appId: string,
+      _secret: string,
+      onMessage: (event: IncomingImMessage) => void,
+    ) => {
+      pairingHandler = onMessage
+      return { start: pairingStart, close: pairingClose, isConnected: () => true, hasDeliveryFailure: () => false }
+    }),
   }
-  const controller = new ImConnectionController('feishu', directory, owner)
-  return { directory, owner, start, close, controller, async dispose() {
-    await controller.close(); await rm(directory, { recursive: true, force: true })
-  } }
+  const controller = new ImConnectionController('feishu', directory, owner, options)
+  return {
+    directory,
+    owner,
+    start,
+    close,
+    pairingStart,
+    pairingClose,
+    emitPairing: (event: IncomingImMessage) => { pairingHandler?.(event) },
+    getSecret: () => secret,
+    controller,
+    async dispose() {
+      await controller.close(); await rm(directory, { recursive: true, force: true })
+    },
+  }
 }
 
 describe('desktop IM connection settings', () => {
@@ -42,15 +71,15 @@ describe('desktop IM connection settings', () => {
     try {
       await f.controller.save(config, 'secret')
       await f.controller.setEnabled(true)
-      const original = JSON.parse(await readFile(join(f.directory, 'feishu.json'), 'utf8'))
+      const original = storedMetaSchema.parse(JSON.parse(await readFile(join(f.directory, 'feishu.json'), 'utf8')))
       expect(original.generation).toEqual(expect.any(String))
       await f.controller.close()
       second = new ImConnectionController('feishu', f.directory, f.owner)
       await second.load()
-      const restored = JSON.parse(await readFile(join(f.directory, 'feishu.json'), 'utf8'))
+      const restored = storedMetaSchema.parse(JSON.parse(await readFile(join(f.directory, 'feishu.json'), 'utf8')))
       expect(restored.generation).toBe(original.generation)
       f.owner.setSecret = async () => {
-        const revoked = JSON.parse(await readFile(join(f.directory, 'feishu.json'), 'utf8'))
+        const revoked = storedMetaSchema.parse(JSON.parse(await readFile(join(f.directory, 'feishu.json'), 'utf8')))
         expect(revoked.enabled).toBe(false)
         expect(revoked.generation).not.toBe(original.generation)
         throw new Error('credential write failed')
@@ -199,6 +228,161 @@ describe('desktop IM connection settings', () => {
       await expect(f.controller.setEnabled(true)).rejects.toThrow('enabled choice')
       expect(f.close).toHaveBeenCalledTimes(1)
       expect(await f.controller.snapshot()).toMatchObject({ enabled: false, phase: 'error', error: 'storage' })
+    } finally { await f.dispose() }
+  })
+
+  it('enforces per-channel listener exclusivity, same-app blank secret reuse, single-use pairing match, and server-derived confirmation', async () => {
+    const f = await fixture()
+    try {
+      await f.controller.save(config, 'saved-secret')
+      await f.controller.setEnabled(true)
+      // Must never silently stop an active running channel to re-pair.
+      await expect(f.controller.beginPairing({ appId: 'app', secret: '' })).rejects.toThrow('Turn off IM')
+      expect(f.close).not.toHaveBeenCalled()
+
+      await f.controller.setEnabled(false)
+      // Blank secret is refused when changing to a different app ID.
+      await expect(f.controller.beginPairing({ appId: 'different-app', secret: '' })).rejects.toThrow('app secret')
+      // Blank secret IS allowed for the same saved app ID.
+      const first = await f.controller.beginPairing({ appId: 'app', secret: '', expectedChatId: 'expected-chat' })
+      expect(first.pairing?.status).toBe('listening')
+      expect(first.pairing?.code).toMatch(/^OCTOPUS-[A-Z2-9]{6}-[A-Z2-9]{6}-[A-Z2-9]{6}-[A-Z2-9]{6}$/)
+      expect(JSON.stringify(first)).not.toContain('saved-secret')
+
+      // Probes and enables are refused while pairing is listening (no concurrent listeners).
+      await expect(f.controller.test()).rejects.toThrow('Cancel active IM pairing')
+      await expect(f.controller.setEnabled(true)).rejects.toThrow('Cancel active IM pairing')
+
+      // Replacing with a second attempt closes the first pairing socket cleanly.
+      const second = await f.controller.beginPairing({ appId: 'new-app', secret: 'new-secret' })
+      expect(f.pairingClose).toHaveBeenCalledTimes(1)
+      expect(second.pairing?.attemptId).not.toBe(first.pairing?.attemptId)
+      expect(f.getSecret()).toBe('saved-secret')
+
+      // Stale attempt ID cannot cancel or confirm.
+      await expect(f.controller.cancelPairing(first.pairing?.attemptId)).rejects.toThrow('no longer active')
+      await expect(f.controller.confirmPairing({
+        attemptId: first.pairing!.attemptId,
+        cwd: '/workspace',
+        provider: 'fixture',
+        model: 'fixture-model',
+      })).rejects.toThrow('stale')
+
+      // Emit matching private DM; consumes single-use challenge and closes transient socket.
+      const code = second.pairing!.code!
+      f.emitPairing({
+        provider: 'feishu',
+        appId: 'new-app',
+        tenantId: 'detected-tenant',
+        chatId: 'detected-chat',
+        senderId: 'ou_detected',
+        eventId: 'evt-1',
+        messageId: 'msg-1',
+        createTime: Date.now(),
+        chatType: 'p2p',
+        text: `  ${code}  `,
+      })
+      const matched = await f.controller.snapshot()
+      expect(matched.pairing).toMatchObject({
+        attemptId: second.pairing?.attemptId,
+        status: 'matched',
+        code: null,
+        detected: { appId: 'new-app', tenantId: 'detected-tenant', chatId: 'detected-chat', senderId: 'ou_detected' },
+      })
+      expect(f.pairingClose).toHaveBeenCalledTimes(2)
+
+      // Duplicate / replay frame after match cannot overwrite detected identity.
+      f.emitPairing({
+        provider: 'feishu',
+        appId: 'new-app',
+        tenantId: 'attacker-tenant',
+        chatId: 'attacker-chat',
+        senderId: 'ou_attacker',
+        eventId: 'evt-2',
+        messageId: 'msg-2',
+        createTime: Date.now(),
+        chatType: 'p2p',
+        text: code,
+      })
+      expect((await f.controller.snapshot()).pairing?.detected?.senderId).toBe('ou_detected')
+
+      // Explicit confirmation saves server-derived identity in OFF state and persists the new secret.
+      const confirmed = await f.controller.confirmPairing({
+        attemptId: second.pairing!.attemptId,
+        cwd: '/workspace/new',
+        provider: 'fixture',
+        model: 'fixture-model',
+      })
+      expect(confirmed.enabled).toBe(false)
+      expect(confirmed.pairing).toBeUndefined()
+      expect(confirmed.config).toEqual({
+        appId: 'new-app',
+        tenantId: 'detected-tenant',
+        chatId: 'detected-chat',
+        senderId: 'ou_detected',
+        cwd: '/workspace/new',
+        provider: 'fixture',
+        model: 'fixture-model',
+      })
+      expect(f.getSecret()).toBe('new-secret')
+
+      // Re-confirming the consumed attempt ID fails closed.
+      await expect(f.controller.confirmPairing({
+        attemptId: second.pairing!.attemptId,
+        cwd: '/workspace/new',
+        provider: 'fixture',
+        model: 'fixture-model',
+      })).rejects.toThrow('stale')
+    } finally { await f.dispose() }
+  })
+
+  it('preserves existing config on pairing expiry, cancel, startup failure, and disposal', async () => {
+    let nowMs = 1_000_000
+    const f = await fixture({ pairingTimeoutMs: 50, now: () => nowMs })
+    try {
+      await f.controller.save(config, 'orig-secret')
+
+      // Startup failure preserves existing saved config & secret and redacts SDK error.
+      f.pairingStart.mockRejectedValueOnce(new Error('Authorization: secret-leak'))
+      await expect(f.controller.beginPairing({ appId: 'app', secret: 'temp-secret' })).rejects.toThrow('IM pairing connection failed')
+      expect(f.pairingClose).toHaveBeenCalledTimes(1)
+      const afterFailure = await f.controller.snapshot()
+      expect(afterFailure.config).toEqual(config)
+      expect(afterFailure.pairing?.status).toBe('failed')
+      expect(JSON.stringify(afterFailure)).not.toContain('temp-secret')
+      expect(JSON.stringify(afterFailure)).not.toContain('Authorization')
+      expect(f.getSecret()).toBe('orig-secret')
+
+      // Expiry closes transport, wipes challenge code, and preserves saved config.
+      const started = await f.controller.beginPairing({ appId: 'app', secret: 'temp-secret-2' })
+      const expiredCode = started.pairing!.code!
+      nowMs += 60
+      const expired = await f.controller.snapshot()
+      expect(expired.pairing?.status).toBe('expired')
+      expect(expired.pairing?.code).toBeNull()
+      expect(expired.config).toEqual(config)
+      // Late DM after expiry does not match.
+      f.emitPairing({
+        provider: 'feishu',
+        appId: 'app',
+        tenantId: 'org',
+        chatId: 'chat',
+        senderId: 'ou_late',
+        eventId: 'evt-late',
+        messageId: 'msg-late',
+        createTime: Date.now(),
+        chatType: 'p2p',
+        text: expiredCode,
+      })
+      expect((await f.controller.snapshot()).pairing?.status).toBe('expired')
+
+      // Explicit cancel closes transport and preserves existing config.
+      const cancelling = await f.controller.beginPairing({ appId: 'app', secret: '' })
+      const cancelled = await f.controller.cancelPairing(cancelling.pairing?.attemptId)
+      expect(cancelled.pairing?.status).toBe('cancelled')
+      expect(cancelled.pairing?.code).toBeNull()
+      expect(cancelled.config).toEqual(config)
+      expect(f.getSecret()).toBe('orig-secret')
     } finally { await f.dispose() }
   })
 

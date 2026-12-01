@@ -949,7 +949,7 @@ export interface Config {
 
 - `inject`: `storageDomain` · `storage`
 - `refs`: `Volatile` (`@deepseek-ai/cordis`)
-- `source`: [`packages/experimental/assistant-registry/src/index.ts:313`](../packages/experimental/assistant-registry/src/index.ts)
+- `source`: [`packages/experimental/assistant-registry/src/index.ts:322`](../packages/experimental/assistant-registry/src/index.ts)
 
 ```ts config-catalog
 /** Deployment configuration for assistant registry. */
@@ -1301,7 +1301,7 @@ export interface Config {
 ## `@deepseek-ai/dsh-experimental-desktop-im`
 
 - `inject`: `credentials` · `agents` · `sessions` · `sessionPersistence` · `storage` · `llm`
-- `source`: [`packages/experimental/desktop-im/src/index.ts:51`](../packages/experimental/desktop-im/src/index.ts)
+- `source`: [`packages/experimental/desktop-im/src/index.ts:85`](../packages/experimental/desktop-im/src/index.ts)
 
 ```ts config-catalog
 /** Deployment limits for the desktop-owned message queues and connection teardown. */
@@ -1312,6 +1312,8 @@ export interface Config {
   dispatchIntervalMs: number
   /** Maximum wait for owned Agent shutdown in milliseconds. */
   shutdownTimeoutMs: number
+  /** Lifetime of an in-memory local guided pairing challenge in milliseconds. */
+  pairingTimeoutMs: number
   /** Maximum Session events read when reconciling a delivery. */
   maxReconciliationEvents: number
   /** Retained work and message admission limits. */
@@ -1426,6 +1428,27 @@ export interface Config {
 }
 ```
 <!-- END GENERATED config-catalog:@deepseek-ai/dsh-experimental-desktop-operation -->
+
+<!-- BEGIN GENERATED config-catalog:@deepseek-ai/dsh-experimental-desktop-product-library -->
+<a id="deepseek-aidsh-experimental-desktop-product-library"></a>
+
+## `@deepseek-ai/dsh-experimental-desktop-product-library`
+
+- `inject`: `connection` · `typert` · `desktopStartup`
+- `source`: [`packages/experimental/desktop-product-library/src/index.ts:36`](../packages/experimental/desktop-product-library/src/index.ts)
+
+```ts config-catalog
+/** Bounds applied to every Product Library call. */
+export interface Config {
+  /** Largest Open Artifact answer returned to the WebView, in bytes. */
+  maxResponseBytes: number
+  /** Largest thumbnail upload accepted from the WebView, in decoded bytes. */
+  maxThumbnailBytes: number
+  /** Deadline for one Open Artifact call (headers, body read/disposal and viewer handoff), in milliseconds. */
+  timeoutMs: number
+}
+```
+<!-- END GENERATED config-catalog:@deepseek-ai/dsh-experimental-desktop-product-library -->
 
 <!-- BEGIN GENERATED config-catalog:@deepseek-ai/dsh-experimental-desktop-speech-transcribe -->
 <a id="deepseek-aidsh-experimental-desktop-speech-transcribe"></a>

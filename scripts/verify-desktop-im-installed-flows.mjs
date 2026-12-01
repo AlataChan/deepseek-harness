@@ -72,6 +72,26 @@ export async function verifyInstalledImSettings(target) {
     }
     await assert.rejects(runner.call('desktopIm/setEnabled', { channel: 'unconfigured-platform', enabled: true }),
       'Invalid-channel control must fail')
+    // Keyless guided-pairing RPC boundary checks (fail closed without opening any platform socket).
+    await assert.rejects(
+      call('confirmPairing', {
+        channel: 'feishu',
+        input: {
+          attemptId: '00000000-0000-4000-8000-000000000000',
+          cwd: workspace,
+          provider: 'deepseek-official',
+          model: 'deepseek-v4-flash',
+        },
+      }),
+      'Stale or unmatched pairing attempt confirmation must fail closed',
+    )
+    await assert.rejects(
+      call('beginPairing', {
+        channel: 'feishu',
+        input: { appId: 'different-app-id', secret: '' },
+      }),
+      'Blank stored secret must not be reused for a different App ID',
+    )
     assert(!existsSync(join(profile, 'im', 'feishu')), 'Saving must not create a channel runtime')
     await runner.stop()
     runner = new InstalledCompanionRunner(bundle, home, workspace)

@@ -22,18 +22,18 @@ kind: "package-bundle"
 <a id="use-this-package"></a>
 ## 使用此包
 
-打开“设置 → IM 接入”，在这台电脑接收私聊并运行任务（连接期间需保持 Octopus 打开）。各渠道卡片使用平台对应凭证名称（飞书为 `App ID` / `App Secret`，钉钉为 `Client ID（AppKey）` / `Client Secret（AppSecret）`），并通过 `aria-describedby` 为每个必填字段关联简短提示。平台握手只使用应用凭证；Octopus 另外手动校验精确的组织、私聊与发送者三元组（飞书取同一私聊事件的 `header.tenant_key` 或扁平 SDK 事件的 `tenant_key`、`message.chat_id`、`sender.sender_id.open_id`；钉钉取同一私聊回调的 `senderCorpId`、`conversationId`、`senderId`，不要填 `chatbotCorpId` 或 `senderStaffId`）。选择已有模型服务商、模型及当前桌面用户的绝对工作目录；群聊和其他操作者会被拒绝。
+打开“设置 → IM 接入”，在这台电脑接收私聊并运行任务（连接期间需保持 Octopus 打开）。首次本机配置默认为飞书（`App ID` / `App Secret`）与钉钉（`Client ID（AppKey）` / `Client Secret（AppSecret）`）展示两步引导配对：填写应用凭证及可选预期私聊 ID，点击「生成配对码」，在机器人一对一私聊发送该 120 位一次性配对码，核对识别出的精确平台 ID（`appId`、`tenantId`、`chatId`、`senderId`），选择本机工作目录、模型服务商和模型后点击「确认并保存绑定」（保存后默认关闭，需手动点击「启用」）。已有授权绑定会展示精确身份 ID 与显式「重新配对」按钮（运行中需先手动「停用」，留空复用已保存密钥仅限同一 App ID）。「手动配置 / 高级设置」保留完整的 `aria-describedby` 字段提示（飞书取 `header.tenant_key` 或扁平 SDK 事件的 `tenant_key` 并区分管理后台「企业编号」、`message.chat_id`、`sender.sender_id.open_id`；钉钉取 `senderCorpId`、`conversationId`、`senderId`，不要填 `chatbotCorpId` 或 `senderStaffId`）。已由机构常驻服务监听的机器人应走常驻成员房间配对；飞书会将同一 App ID 的每条长连接事件随机发给其中一个在线客户端。
 
-保存设置、点击「测试平台连接」，再启用渠道。保存修改会停用该渠道，需手动重新启用。首次配置必须填写密钥；已保存后留空即保留原值。「测试平台连接」只验证应用凭证与平台认证连接，不接收消息也不调用模型；启用后仍需在授权私聊里给机器人发消息完成往返验证。
+保存或确认设置、可选点击「测试平台连接」，再手动启用渠道。保存手动修改会停用该渠道，需手动重新启用。首次配置必须填写密钥；已保存后留空可在手动保存及同 App 重新配对时保留原值。「测试平台连接」只验证应用凭证与平台认证连接，不接收消息也不调用模型；启用后仍需在授权私聊里给机器人发消息完成往返验证。
 
-连接期间保持桌面应用运行。停用会关闭新消息接入、取消所属 Agent 任务并等待资源释放。已启用状态会在重启后恢复，启动失败会显示错误。现有凭据服务保存密钥，读取配置仅返回密钥是否存在，连接 JSON 不含密钥。
+连接期间保持桌面应用运行。停用会关闭新消息接入、取消所属 Agent 任务并等待资源释放。已启用状态会在重启后恢复，启动失败会显示错误。配对验证码仅保存在内存中并受可配置的 `pairingTimeoutMs` 期限约束，在匹配、过期、取消、替换或 Host 关闭时释放临时连接；放弃或失败会保留既有已保存设置。现有凭据服务保存密钥，读取配置仅返回密钥是否存在，连接 JSON 不含密钥、配对码、消息正文或钉钉 webhook URL。
 
 <a id="understand-the-implementation"></a>
 ## 理解实现
 
-补丁插入 `desktop-im` Host 服务，Client 侧贡献本地化设置页和由应用外层持有的通知。`src/controller.ts` 串行执行配置操作并管理连接生命周期。`im-feishu/desktop` 提供单用户直接组合，复用 SQLite 收发记录、回执、精确操作者绑定及现有 Session 对账，不开放租户 TCP 服务，也不声明跨 UID 隔离。
+补丁插入 `desktop-im` Host 服务，Client 侧贡献本地化设置页和由应用外层持有的通知。`src/controller.ts` 串行执行配置操作、临时引导配对和连接生命周期，确保单渠道不会并发打开多个本机监听连接。引导配对通过 `createDesktopImPairingTransport` 建立经过真实归一化器的临时 `FeishuTransport` / `DingTalkTransport`，不挂载入站数据库、Agent 循环、卡片通道或外发回复；确认阶段校验 `attemptId` 并严格从服务端匹配态推导绑定身份。`im-feishu/desktop` 提供单用户直接组合，复用 SQLite 收发记录、回执、精确操作者绑定及现有 Session 对账，不开放租户 TCP 服务，也不声明跨 UID 隔离。
 
-配置文件位于 `$DSH_HOME/profiles/desktop/im/`，设置目录由一个桌面 Host 独占，各平台分别持有消息数据库；修改授权身份或工作目录会选择独立的消息状态。可在 Host 配置行中设置部署限额、派发间隔及停机期限。损坏配置会保留并在对应渠道报告。扩展打包其 IM 适配器和存储库，稳定应用默认依赖不引入实验包。
+配置文件位于 `$DSH_HOME/profiles/desktop/im/`，设置目录由一个桌面 Host 独占，各平台分别持有消息数据库；修改授权身份或工作目录会选择独立的消息状态。可在 Host 配置行中设置部署限额、派发间隔、配对超时（`pairingTimeoutMs`）及停机期限。损坏配置会保留并在对应渠道报告。扩展打包其 IM 适配器和存储库，稳定应用默认依赖不引入实验包。
 
 ### 远程数据
 
@@ -43,7 +43,11 @@ kind: "package-bundle"
 |---|---|
 | `ImChannel` | 飞书或钉钉渠道选择 |
 | `ConnectionConfig` | 不含密钥的应用、操作者、工作目录和模型配置 |
-| `ImSnapshot` | 已保存配置、启用状态、密钥是否存在、连接阶段及脱敏错误类别 |
+| `ImPairingIdentity` | 引导配对期间由服务端推导的应用、组织、私聊与发送者 ID |
+| `ImPairingState` | 内存中的配对状态、监听中的一次性配对码、过期时间及已识别身份 |
+| `BeginPairingInput` | 发起本机引导配对监听的应用凭证与可选预期私聊 ID |
+| `ConfirmPairingInput` | 用于提交服务端已识别绑定的匹配 `attemptId` 与本机工作目录、服务商及模型 |
+| `ImSnapshot` | 已保存配置、启用状态、密钥是否存在、连接阶段、脱敏错误类别及可选配对状态 |
 | `ParticipantRoomEndpointInput` | TLS 端点，以及可选的证书、指纹和超时 |
 | `ParticipantRoomStatus` | 端点配置、已绑定连接和所选任务 |
 | `DesktopParticipantRoomRead` | 已授权的任务视图、绑定提示或访问状态 |
@@ -61,7 +65,7 @@ kind: "package-bundle"
 
 <a id="known-limitations-and-deferred-work"></a>
 
-- 这是单用户桌面连接，不是 Linux systemd 多租户部署。身份 ID 当前从平台开发者后台获取。首版每个渠道支持一个授权私聊及用户组合，通用卡片注册器复用同一个飞书连接；可选的问题功能自行注册回调，不改变普通文字的会话路由。现有工具审批策略继续生效。真实飞书和钉钉应用权限、订阅及端到端回复需通过获授权的测试应用验证，模拟传输测试不能证明这些结果。
+- 这是单用户桌面连接，不是 Linux systemd 多租户部署。引导配对在本机直接采集精确平台 ID，不猜测显示名也不申请额外通讯录权限，同时保留手动配置用于受管或脚本部署。首版每个渠道支持一个授权私聊及用户组合；本机桌面设置无法检测同一 App ID 下的所有外部常驻监听。通用卡片注册器复用同一个飞书连接；可选的问题功能自行注册回调，不改变普通文字的会话路由。现有工具审批策略继续生效。真实飞书和钉钉应用权限、订阅及端到端私聊往返需通过获授权的线上测试应用验证，无密钥归一化器、传输夹具、RPC 及 WebKit 夹具测试不能证明真实平台往返结果。
 
 <a id="dev-note"></a>
 ### 开发备注

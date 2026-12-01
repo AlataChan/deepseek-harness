@@ -9,7 +9,17 @@ import { credentialRef } from '@deepseek-ai/dsh-credentials'
 import { dshHomePath } from '@deepseek-ai/dsh-home-paths'
 import type {} from '@deepseek-ai/dsh-llm'
 import type {} from '@deepseek-ai/dsh-session-persistence'
-import { createDesktopImRuntime, createDesktopImProbe, DesktopImLease, CardConsumers, type CardChannel, type CardChannelService, type CardConsumer } from '@deepseek-ai/dsh-experimental-im-feishu/desktop'
+import {
+  createDesktopImPairingTransport,
+  createDesktopImProbe,
+  createDesktopImRuntime,
+  DesktopImLease,
+  CardConsumers,
+  type CardChannel,
+  type CardChannelService,
+  type CardConsumer,
+  type DesktopImTransportDependencies,
+} from '@deepseek-ai/dsh-experimental-im-feishu/desktop'
 import { isParticipantRoomPort } from './participant-room-port.ts'
 import {
   ParticipantRoomStore,
@@ -19,14 +29,38 @@ import {
   type ParticipantRoomStatus,
 } from './participant-room-store.ts'
 import { ImConnectionController } from './controller.ts'
-import { channelSchema, type ImChannel, type ConnectionConfig, type ImSnapshot } from './schema.ts'
+import {
+  channelSchema,
+  type BeginPairingInput,
+  type ConfirmPairingInput,
+  type ConnectionConfig,
+  type ImChannel,
+  type ImSnapshot,
+} from './schema.ts'
 
+export type {
+  BeginPairingInput,
+  ConfirmPairingInput,
+  ConnectionConfig,
+  ImChannel,
+  ImPairingIdentity,
+  ImPairingState,
+  ImSnapshot,
+} from './schema.ts'
 export type {
   DesktopParticipantRoomRead,
   ParticipantRoomDeploymentConfig,
   ParticipantRoomEndpointInput,
   ParticipantRoomStatus,
 } from './participant-room-store.ts'
+
+/** Narrow Host integrations replaceable by owner-local tests without opening real platform sockets. */
+export interface DesktopImInternals {
+  /** Optional platform transport factories for keyless local runtime, probe, and pairing tests. */
+  readonly transportDependencies?: DesktopImTransportDependencies
+  /** Optional wall-clock source for deterministic pairing expiry tests. */
+  readonly now?: () => number
+}
 
 /** Resolve the dedicated IM credential reference.
  * @param channel - Platform whose app secret is stored.
@@ -55,6 +89,8 @@ export interface Config {
   dispatchIntervalMs: number
   /** Maximum wait for owned Agent shutdown in milliseconds. */
   shutdownTimeoutMs: number
+  /** Lifetime of an in-memory local guided pairing challenge in milliseconds. */
+  pairingTimeoutMs: number
   /** Maximum Session events read when reconciling a delivery. */
   maxReconciliationEvents: number
   /** Retained work and message admission limits. */
@@ -85,6 +121,7 @@ export default class DesktopIm extends TypertRemoteService {
     settingsDirectory: Schema.string().default(''),
     dispatchIntervalMs: Schema.number().min(10).default(1000),
     shutdownTimeoutMs: Schema.number().min(1).max(2147483647).default(15000),
+    pairingTimeoutMs: Schema.natural().min(100).max(900000).default(300000),
     maxReconciliationEvents: Schema.natural().min(1).default(1000),
     ingress: Schema.object({
       maxStoredDeliveries: Schema.natural().min(1).default(10000),
@@ -110,8 +147,12 @@ export default class DesktopIm extends TypertRemoteService {
   private readonly ready: Promise<void>
   private closed = false
 
-  /** @param ctx - Desktop Host services; no platform calls before an explicit saved enable. */
-  constructor(ctx: Context, deployment: Config) {
+  /**
+   * @param ctx - Desktop Host services; no platform calls before an explicit saved enable or guided pairing.
+   * @param deployment - Deployment timing, ingress, and participant-room limits.
+   * @param internals - Optional owner-local test dependencies; omitted in production.
+   */
+  constructor(ctx: Context, deployment: Config, internals: DesktopImInternals = {}) {
     super(ctx, 'desktopIm')
     const sharedCardChannel: CardChannelService = {
       cardChannel: () => this.cardChannel(),
@@ -129,9 +170,11 @@ export default class DesktopIm extends TypertRemoteService {
       },
     })
     this.roomStore = roomStore
+    const transportDeps = internals.transportDependencies ?? {}
     for (const channel of channelSchema.options) {
       const controller = new ImConnectionController(channel, directory, {
         hasSecret: async selected => (await ctx.credentials.describe(imSecretRef(selected))).configured,
+        getSecret: async selected => (await ctx.credentials.resolve(imSecretRef(selected)))?.value,
         setSecret: async (selected, secret) => { await ctx.credentials.set(imSecretRef(selected), secret) },
         validate: async (config) => {
           if (!isAbsolute(config.cwd)) throw new Error('Select an absolute workspace directory')
@@ -147,7 +190,7 @@ export default class DesktopIm extends TypertRemoteService {
           if (this.closed) throw new Error('Desktop IM is closing')
           const secret = await ctx.credentials.resolve(imSecretRef(selected))
           if (!secret) throw new Error('IM app secret is missing')
-          if (test) return createDesktopImProbe(selected, config.appId, secret.value, config.tenantId)
+          if (test) return createDesktopImProbe(selected, config.appId, secret.value, config.tenantId, transportDeps)
           return createDesktopImRuntime(ctx, { ...config, provider: selected, appSecret: secret.value,
             modelSelection: { provider: config.provider, model: config.model },
             stateDirectory: join(directory, selected, createHash('sha256')
@@ -155,8 +198,15 @@ export default class DesktopIm extends TypertRemoteService {
             dispatchIntervalMs: deployment.dispatchIntervalMs,
             shutdownTimeoutMs: deployment.shutdownTimeoutMs,
             ingress: deployment.ingress, maxReconciliationEvents: deployment.maxReconciliationEvents,
-          }, failure, {}, { generation, consumers: this.cardConsumers })
+          }, failure, transportDeps, { generation, consumers: this.cardConsumers })
         },
+        createPairing: (selected, appId, secret, onMessage) => {
+          if (this.closed) return Promise.reject(new Error('Desktop IM is closing'))
+          return Promise.resolve(createDesktopImPairingTransport(selected, appId, secret, onMessage, transportDeps))
+        },
+      }, {
+        pairingTimeoutMs: deployment.pairingTimeoutMs,
+        ...(internals.now === undefined ? {} : { now: internals.now }),
       })
       this.controllers.set(channel, controller)
     }
@@ -172,12 +222,13 @@ export default class DesktopIm extends TypertRemoteService {
       if (failed?.status === 'rejected') throw failed.reason
       lease?.release()
     }, 'desktop-im: owned connections')
+    const isClosed = () => this.closed
     this.ready = (async () => {
       await mkdir(directory, { recursive: true, mode: 0o700 })
       lease = DesktopImLease.acquire(directory)
-      if (this.closed) return
+      if (isClosed()) return
       await roomStore.load()
-      if (this.closed) return
+      if (isClosed()) return
       await Promise.all([...this.controllers.values()].map(controller => controller.load().catch(() => {
         ctx.logger.error('Desktop IM channel settings could not be loaded')
       })))
@@ -227,6 +278,44 @@ export default class DesktopIm extends TypertRemoteService {
   async test(channel: ImChannel): Promise<ImSnapshot> {
     await this.ready
     return this.controller(channel).test()
+  }
+
+  /**
+   * Start a temporary local guided pairing listener with a short-lived single-use challenge code.
+   * Requires the channel to be disabled and preserves existing saved settings until confirmation.
+   * @param channel - Target platform.
+   * @param input - App ID, secret (blank only for the same saved app), and optional expected private chat ID.
+   * @returns Redacted status containing the active listening attempt and copyable challenge code.
+   */
+  @Remote
+  async beginPairing(channel: ImChannel, input: BeginPairingInput): Promise<ImSnapshot> {
+    await this.ready
+    return this.controller(channel).beginPairing(input)
+  }
+
+  /**
+   * Cancel an active local guided pairing attempt and close its transient transport.
+   * @param channel - Target platform.
+   * @param attemptId - Optional expected attempt ID; mismatches are rejected.
+   * @returns Redacted status with preserved saved settings and cancelled pairing state.
+   */
+  @Remote
+  async cancelPairing(channel: ImChannel, attemptId?: string): Promise<ImSnapshot> {
+    await this.ready
+    return this.controller(channel).cancelPairing(attemptId)
+  }
+
+  /**
+   * Explicitly confirm a verified local guided pairing attempt and save the binding in OFF state.
+   * Derives app, organization, chat, and sender IDs strictly from server-side matched state.
+   * @param channel - Target platform.
+   * @param input - Matched attempt ID and local workspace/provider/model execution settings.
+   * @returns Saved OFF status ready for explicit operator enablement.
+   */
+  @Remote
+  async confirmPairing(channel: ImChannel, input: ConfirmPairingInput): Promise<ImSnapshot> {
+    await this.ready
+    return this.controller(channel).confirmPairing(input)
   }
 
   /**

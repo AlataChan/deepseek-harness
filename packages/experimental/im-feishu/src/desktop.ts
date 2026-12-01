@@ -37,6 +37,7 @@ export type { FeishuEventDispatcherLike } from './feishu-transport.ts'
 import { FeishuTransport, type FeishuTransportDependencies } from './feishu-transport.ts'
 import { FeishuReplySender, DingTalkReplySender } from './reply-senders.ts'
 import { parseOperatorId, parseTargetTenantId } from './types.ts'
+export type { IncomingImMessage } from './types.ts'
 import type { IncomingImMessage } from './types.ts'
 
 /** Fixed desktop operator identity; remote messages cannot select execution settings. */
@@ -210,14 +211,72 @@ export async function createDesktopImRuntime(ctx: Context, config: DesktopImRunt
  * @param appId - Application identifier.
  * @param appSecret - Credential resolved by the Host.
  * @param tenantId - Organization used by DingTalk's event filter.
+ * @param dependencies - Optional test transport dependencies; omitted in production.
  * @returns Probe resources that must be closed after start, including on failure.
  */
-export function createDesktopImProbe(provider: 'feishu' | 'dingtalk', appId: string, appSecret: string,
-  tenantId: string): DesktopImRuntime {
+export function createDesktopImProbe(
+  provider: 'feishu' | 'dingtalk',
+  appId: string,
+  appSecret: string,
+  tenantId: string,
+  dependencies: DesktopImTransportDependencies = {},
+): DesktopImRuntime {
   const reject = { handleIncomingMessage: () => Promise.reject(new Error('Connection test does not admit messages')) }
   const transport = provider === 'feishu'
-    ? new FeishuTransport({ appId, appSecret }, reject)
-    : new DingTalkTransport({ clientId: appId, clientSecret: appSecret, expectedCorpId: tenantId }, reject)
+    ? new FeishuTransport({ appId, appSecret, autoReconnect: false }, reject, undefined, dependencies.feishu)
+    : new DingTalkTransport(
+      { clientId: appId, clientSecret: appSecret, expectedCorpId: tenantId, autoReconnect: false },
+      reject,
+      dependencies.dingtalk,
+    )
   return { start: () => transport.start(), close: () => transport.close(),
     isConnected: () => transport.isConnected(), hasDeliveryFailure: () => false }
+}
+
+/**
+ * Connect a temporary authenticated channel transport strictly for local guided pairing.
+ * Uses the real platform normalizers with no ingress database, no Agent loop, no card channel,
+ * and no outbound reply capability.
+ * @param provider - Platform being paired.
+ * @param appId - Application identifier under pairing.
+ * @param appSecret - Credential verified for this pairing attempt.
+ * @param onMessage - Receives normalized inbound human private-chat events for in-memory challenge matching.
+ * @param dependencies - Optional test transport dependencies; omitted in production.
+ * @returns Transient transport owner that must be closed on match, expiry, cancel, or failure.
+ */
+export function createDesktopImPairingTransport(
+  provider: 'feishu' | 'dingtalk',
+  appId: string,
+  appSecret: string,
+  onMessage: (event: IncomingImMessage) => void,
+  dependencies: DesktopImTransportDependencies = {},
+): DesktopImRuntime {
+  const pairingAcceptor = {
+    handleIncomingMessage(event: IncomingImMessage) {
+      onMessage(event)
+      return Promise.resolve({
+        deliveryKey: 'pairing-only',
+        requestId: 'pairing-only',
+        duplicate: false,
+      })
+    },
+  }
+  const transport = provider === 'feishu'
+    ? new FeishuTransport(
+      { appId, appSecret, autoReconnect: false },
+      pairingAcceptor,
+      undefined,
+      dependencies.feishu,
+    )
+    : new DingTalkTransport(
+      { clientId: appId, clientSecret: appSecret, autoReconnect: false },
+      pairingAcceptor,
+      dependencies.dingtalk,
+    )
+  return {
+    start: () => transport.start(),
+    close: () => transport.close(),
+    isConnected: () => transport.isConnected(),
+    hasDeliveryFailure: () => false,
+  }
 }

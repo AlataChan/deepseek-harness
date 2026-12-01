@@ -50,6 +50,15 @@ export function apply(ctx: Context): void {
     save: async (channel, config, secret) => operate('save', { channel, config, secret }, 'saved'),
     test: async channel => operate('test', { channel }, 'tested'),
     setEnabled: async (channel, enabled) => operate('setEnabled', { channel, enabled }, enabled ? 'enabled' : 'disabled'),
+    beginPairing: async (channel, input) => operate('beginPairing', { channel, input }, 'pairingStarted'),
+    cancelPairing: async (channel, attemptId) => operate(
+      'cancelPairing',
+      attemptId === undefined ? { channel } : { channel, attemptId },
+      'pairingDoneCancelled',
+    ),
+    confirmPairing: async (channel, input) => operate('confirmPairing', { channel, input }, 'pairingConfirmed'),
+    participantRoomStatus: async signal => z.object({ configured: z.boolean() })
+      .parse(await call('desktopIm/getParticipantRoomStatus', {}, signal)),
   }
   ctx.slots.inject('settings.section', () => ctx.slots.register({
     name: 'settings.section', id: 'desktop-im', order: 12, label: () => t('nav'), locale: NS,

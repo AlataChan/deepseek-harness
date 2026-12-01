@@ -3,7 +3,7 @@ import { isAbsolute, win32 } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { clientBundle } from '../../client/tsdown.client.ts'
 
-const inline = /^@deepseek-ai\/dsh-(?:experimental-im-(?:feishu|dingtalk)|storage-domain|storage-sqlite)(\/|$)/
+const inline = /^@deepseek-ai\/dsh-(?:experimental-(?:im-(?:feishu|dingtalk)|agent-flow)|storage-domain|storage-sqlite)(\/|$)/
 
 export default clientBundle('@deepseek-ai/dsh-experimental-desktop-im', ['lib/types/index.js'], {
   hostPhase: true,
@@ -12,6 +12,7 @@ export default clientBundle('@deepseek-ai/dsh-experimental-desktop-im', ['lib/ty
     alias: {
       '@deepseek-ai/dsh-experimental-im-feishu/desktop': fileURLToPath(new URL('../im-feishu/lib/types/desktop.js', import.meta.url)),
       '@deepseek-ai/dsh-experimental-im-dingtalk': fileURLToPath(new URL('../im-dingtalk/lib/types/index.js', import.meta.url)),
+      '@deepseek-ai/dsh-experimental-agent-flow': fileURLToPath(new URL('../agent-flow/lib/types/index.js', import.meta.url)),
       '@deepseek-ai/dsh-storage-domain': fileURLToPath(new URL('../../storage/storage-domain/lib/types/index.js', import.meta.url)),
       '@deepseek-ai/dsh-storage-sqlite': fileURLToPath(new URL('../../storage/storage-sqlite/lib/types/index.js', import.meta.url)),
     },
