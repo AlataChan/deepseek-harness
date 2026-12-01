@@ -148,6 +148,16 @@ export function ConversationContent(props: ConversationContentProps) {
   // when both hold — picking a workspace is the earlier prerequisite.
   const blocked = !inert && composerBlock !== undefined
   const openWorkspacePicker = (): void => { setPickerOpen(true) }
+  const gateActive = askDataGateOccupied || commerceGateOccupied
+  // Keeps the historical `conversation.hero.belowComposer` registration key
+  // while placing the capability strip above the entire Hero composer (dock
+  // mode pills + input card) so the composer sits near the vertical center.
+  const heroCapabilities = hero && !gateActive
+    ? renderSlot('conversation.hero.belowComposer', {
+      inert,
+      onRequestWorkspace: openWorkspacePicker,
+    })
+    : null
   const inputBar = renderSlot('conversation.composer.bar', {
     variant: hero ? 'hero' : 'composer',
     ...(inert
@@ -164,17 +174,10 @@ export function ConversationContent(props: ConversationContentProps) {
         ? { blocked: composerBlock, placeholder: composerBlock.reason }
         : hero ? { placeholder: t('placeholder.hero') } : {}),
   })
-
-  const gateActive = askDataGateOccupied || commerceGateOccupied
-  const heroBelowComposer = hero && !gateActive
-    ? renderSlot('conversation.hero.belowComposer', {
-      inert,
-      onRequestWorkspace: openWorkspacePicker,
-    })
-    : null
   const heroSquadRow = hero && !gateActive
     ? renderSlot('conversation.hero.agentTeam', {
       ...squadWorkspaceId === undefined ? {} : { workspaceId: squadWorkspaceId },
+      ...sessionId === undefined ? {} : { sessionId },
     })
     : null
 
@@ -182,6 +185,7 @@ export function ConversationContent(props: ConversationContentProps) {
     <div className={clsx(css.composerStack, hero && css.composerHero)}>
       {hero && <HeroShell t={t} renderSlot={renderSlot} workspaceBound={!inert} />}
       {hero && heroWorkspaceRow}
+      {heroCapabilities}
       {renderSlot('conversation.askKnowledge.picker', {})}
       {askDataGateOccupied
         ? renderSlot('conversation.askData.gate', {})
@@ -193,7 +197,6 @@ export function ConversationContent(props: ConversationContentProps) {
               {inputBar}
             </>
           )}
-      {heroBelowComposer}
       {heroSquadRow}
     </div>
   )

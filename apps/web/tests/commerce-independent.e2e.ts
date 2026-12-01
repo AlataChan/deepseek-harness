@@ -43,11 +43,21 @@ describe('web e2e: commerce-mode independent Home launcher and Ask Data coexiste
   })
 
   it('opens and cancels the real Commerce gate when Ask Data is disabled, then yields to CapabilityStrip on live enable and returns on disable', async () => {
-    // 1. Independent mode (Commerce ON, Ask Data OFF): single specialist fallback launcher below composer.
+    // 1. Independent mode (Commerce ON, Ask Data OFF): single specialist fallback launcher above composer.
     const fallbackTrigger = page.getByRole('button', { name: '专项助手', exact: true })
     await fallbackTrigger.waitFor({ timeout: 20_000 })
     expect(await page.locator('[data-commerce-specialist-fallback]').count()).toBe(1)
     expect(await page.locator('[data-capability-strip]').count()).toBe(0)
+    const fallbackOrder = await page.evaluate(() => {
+      const fb = document.querySelector('[data-commerce-specialist-fallback]')
+      const card = document.querySelector('[data-composer-card]')
+      if (!fb || !card) return null
+      return {
+        domBefore: Boolean(fb.compareDocumentPosition(card) & Node.DOCUMENT_POSITION_FOLLOWING),
+        visualAbove: fb.getBoundingClientRect().bottom <= card.getBoundingClientRect().top + 2,
+      }
+    })
+    expect(fallbackOrder).toEqual({ domBefore: true, visualAbove: true })
 
     await fallbackTrigger.click()
     await page.getByRole('menuitem', { name: '公益项目助手', exact: true }).waitFor({ timeout: 10_000 })

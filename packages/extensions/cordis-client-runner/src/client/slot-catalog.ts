@@ -784,9 +784,10 @@ export const CLIENT_SLOT_API: readonly ClientSlotEntry[] = [
     doc: 'Institution-standing squad cards staged for a New Session.',
     registerOptions: [],
     ownerProps: [
-      '/** Owner share of the Hero institution-squad row. */\nexport interface HeroAgentTeamOwnerProps {\n  /** Workspace already chosen on the Hero; omitted until the user picks one. */\n  workspaceId?: WorkspaceId\n}',
+      '/** Owner share of the Hero institution-squad row. */\nexport interface HeroAgentTeamOwnerProps {\n  /** Workspace already chosen on the Hero; omitted until the user picks one. */\n  workspaceId?: WorkspaceId\n  /** Current blank Hero Session id, when available, so dispatched squad tasks inherit its selected model route. */\n  sessionId?: SessionId\n}',
     ],
     ownerPropsReferences: [
+      'SessionId',
       'Workspace',
     ],
     standardProps: [
@@ -888,11 +889,11 @@ export const CLIENT_SLOT_API: readonly ClientSlotEntry[] = [
     key: 'conversation.hero.belowComposer',
     kind: 'single',
     scope: 'root',
-    summary: 'Capability strip staged below the Hero composer card.',
-    doc: 'Capability strip staged below the Hero composer card.',
+    summary: 'Capability strip staged in the Hero stack above the composer dock and card; retains its historical slot key for compatibility.',
+    doc: 'Capability strip staged in the Hero stack above the composer dock and card; retains its historical slot key for compatibility.',
     registerOptions: [],
     ownerProps: [
-      '/** Owner share of the Hero strip below the composer card. */\nexport interface HeroBelowComposerOwnerProps {\n  /** True while the Hero composer cannot send yet (cold start or missing Workspace). */\n  readonly inert: boolean\n  /** Open the shared Workspace picker when an entry requires a bound Workspace. */\n  readonly onRequestWorkspace: () => void\n}',
+      '/** Owner share of the Hero capability strip (`conversation.hero.belowComposer`). */\nexport interface HeroBelowComposerOwnerProps {\n  /** True while the Hero composer cannot send yet (cold start or missing Workspace). */\n  readonly inert: boolean\n  /** Open the shared Workspace picker when an entry requires a bound Workspace. */\n  readonly onRequestWorkspace: () => void\n}',
     ],
     ownerPropsReferences: [
       'Workspace',
@@ -911,6 +912,7 @@ export const CLIENT_SLOT_API: readonly ClientSlotEntry[] = [
     slotInject: '',
     declaredBy: 'factory \'conversation.content\' (client-ui-conversation), so it exists while that definition is registered',
     occupants: [
+      'experimental-commerce-mode SpecialistFallbackMenu',
       'experimental-desktop-ask-data CapabilityStrip',
     ],
     replaceRisk: 'shadows-shipped-ui',

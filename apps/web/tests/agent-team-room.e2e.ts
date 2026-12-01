@@ -490,6 +490,49 @@ describe('Variant B Home: capability strip, mode pills, gates, and viewport scro
     expect(await selector.getByRole('button', { name: '常设团队', exact: true }).count()).toBe(1)
     expect(await selector.getByTestId('selector-current-name').count()).toBe(0)
 
+    // Verify accessible DOM order matches visual top-to-bottom order:
+    // heading -> workspace -> 专业能力 -> mode pills (普通对话 | AI员工 | 常设团队) -> composer -> 常设小队,
+    // with the composer centered near the vertical midpoint on desktop.
+    const layoutMetrics = await page.evaluate(() => {
+      const headline = Array.from(document.querySelectorAll('span')).find(el => el.textContent === '今天想推进哪项工作？')
+      const workspace = document.querySelector('button[aria-label="选择工作区"]')
+      const stripEl = document.querySelector('[data-capability-strip]')
+      const selectorEl = document.querySelector('[data-assistant-selector]')
+      const composerEl = document.querySelector('[data-composer-card]')
+      const squadsEl = document.querySelector('[aria-label="常设小队"]')
+      const scroller = document.querySelector('[data-conversation-scroll]')
+      if (!headline || !workspace || !stripEl || !selectorEl || !composerEl || !squadsEl || !scroller) return null
+      const follows = (a: Element, b: Element) => Boolean(a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING)
+      const hRect = headline.getBoundingClientRect()
+      const wRect = workspace.getBoundingClientRect()
+      const stRect = stripEl.getBoundingClientRect()
+      const seRect = selectorEl.getBoundingClientRect()
+      const cRect = composerEl.getBoundingClientRect()
+      const sqRect = squadsEl.getBoundingClientRect()
+      const scRect = scroller.getBoundingClientRect()
+      return {
+        domOrder: [
+          follows(headline, workspace),
+          follows(workspace, stripEl),
+          follows(stripEl, selectorEl),
+          follows(selectorEl, composerEl),
+          follows(composerEl, squadsEl),
+        ],
+        visualOrder: [
+          hRect.bottom <= wRect.top + 2,
+          wRect.bottom <= stRect.top + 2,
+          stRect.bottom <= seRect.top + 2,
+          seRect.bottom <= cRect.top + 4,
+          cRect.bottom <= sqRect.top + 2,
+        ],
+        composerMidRatio: ((seRect.top + cRect.bottom) / 2 - scRect.top) / scRect.height,
+      }
+    })
+    expect(layoutMetrics?.domOrder).toEqual([true, true, true, true, true])
+    expect(layoutMetrics?.visualOrder).toEqual([true, true, true, true, true])
+    expect(layoutMetrics?.composerMidRatio).toBeGreaterThan(0.35)
+    expect(layoutMetrics?.composerMidRatio).toBeLessThan(0.65)
+
     // Verify production HeroAtmosphere is active with embedded 1280x720 JPEG poster and honors reduced-motion.
     const atmosphere = page.locator('[data-hero-atmosphere]')
     await atmosphere.waitFor({ timeout: 15_000 })

@@ -1,5 +1,5 @@
 /**
- * Hero capability strip below the composer: renders up to four user-pinnable
+ * Hero capability strip above the composer: renders up to four user-pinnable
  * capability cards and a floating More capabilities popover (`<Menu portal align="end">`)
  * backed by validated `localStorage` persistence. Contributed actions arrive through
  * the fork-owned `conversation.hero.capabilities.item` slot and render individually

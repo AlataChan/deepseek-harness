@@ -710,12 +710,24 @@ describe('ConversationRoot resident composer', () => {
     expect(b.slotCalls).toContain('conversation.atmosphere')
     expect(b.slotCalls).not.toContain('conversation.hero.askData')
     expect(b.slotCalls).not.toContain('conversation.hero.commerce')
-    // Below-composer strip and standing squads render after the composer bar.
-    const composerIdx = b.slotCalls.indexOf('conversation.composer.bar')
+    // Capability strip (`conversation.hero.belowComposer`) renders above the entire
+    // composer (dock mode pills + composer bar), while standing squads stay below.
     const belowIdx = b.slotCalls.indexOf('conversation.hero.belowComposer')
+    const composerIdx = b.slotCalls.indexOf('conversation.composer.bar')
     const teamIdx = b.slotCalls.indexOf('conversation.hero.agentTeam')
-    expect(belowIdx).toBeGreaterThan(composerIdx)
-    expect(teamIdx).toBeGreaterThan(belowIdx)
+    expect(belowIdx).toBeGreaterThan(-1)
+    expect(belowIdx).toBeLessThan(composerIdx)
+    expect(teamIdx).toBeGreaterThan(composerIdx)
+    // Verify accessible DOM order matches visual order:
+    // heading -> workspace -> capability strip -> composer dock -> composer -> standing squads.
+    const capabilityEl = b.view.getByTestId('view-conversation.hero.belowComposer')
+    const dockEl = b.view.getByTestId('view-conversation.input.dock')
+    const textboxEl = b.view.getByRole('textbox')
+    const teamEl = b.view.getByTestId('view-conversation.hero.agentTeam')
+    expect(chip.compareDocumentPosition(capabilityEl) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+    expect(capabilityEl.compareDocumentPosition(dockEl) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+    expect(dockEl.compareDocumentPosition(textboxEl) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+    expect(textboxEl.compareDocumentPosition(teamEl) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
     expect(b.view.queryByText('问数')).toBeNull()
     expect(b.view.queryByText('知识库')).toBeNull()
   })
@@ -733,6 +745,14 @@ describe('ConversationRoot resident composer', () => {
     expect(b.slotCalls).not.toContain('conversation.hero.belowComposer')
     expect(b.view.queryByTestId('view-conversation.hero.agentTeam')).toBeNull()
     expect(b.view.queryByText('问数')).toBeNull()
+  })
+
+  it('hides the sendable composer, belowComposer strip, and squads while the commerce gate is occupied', () => {
+    const b = mount(sessionSnapshotOf({ blank: true }), undefined, undefined, { commerceGate: true })
+    expect(b.view.queryByRole('textbox')).toBeNull()
+    expect(b.view.getByTestId('view-conversation.commerce.gate')).toBeTruthy()
+    expect(b.slotCalls).not.toContain('conversation.hero.belowComposer')
+    expect(b.view.queryByTestId('view-conversation.hero.agentTeam')).toBeNull()
   })
 
   it('prompt failure renders the promptError strip (ordinary failure, no transaction UI)', () => {

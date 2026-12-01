@@ -245,7 +245,7 @@ declare module '@deepseek-ai/dsh-client-ui-slots' {
     'conversation.hero.agentPreset': { kind: 'single'; scope: 'session-maybe'; owner: HeroAgentPresetOwnerProps }
     /** Ask-knowledge chip staged for a New Session. */
     'conversation.hero.askKnowledge': { kind: 'single'; scope: 'root'; owner: HeroAskKnowledgeOwnerProps }
-    /** Capability strip staged below the Hero composer card. */
+    /** Capability strip staged in the Hero stack above the composer dock and card; retains its historical slot key for compatibility. */
     'conversation.hero.belowComposer': { kind: 'single'; scope: 'root'; owner: HeroBelowComposerOwnerProps }
     /** Institution-standing squad cards staged for a New Session. */
     'conversation.hero.agentTeam': { kind: 'single'; scope: 'root'; owner: HeroAgentTeamOwnerProps }
@@ -361,7 +361,7 @@ export interface HeroAgentPresetOwnerProps {
   children?: never
 }
 
-/** Owner share of the Hero strip below the composer card. */
+/** Owner share of the Hero capability strip (`conversation.hero.belowComposer`). */
 export interface HeroBelowComposerOwnerProps {
   /** True while the Hero composer cannot send yet (cold start or missing Workspace). */
   readonly inert: boolean
@@ -391,6 +391,8 @@ export interface HeroAskKnowledgeOwnerProps {
 export interface HeroAgentTeamOwnerProps {
   /** Workspace already chosen on the Hero; omitted until the user picks one. */
   workspaceId?: WorkspaceId
+  /** Current blank Hero Session id, when available, so dispatched squad tasks inherit its selected model route. */
+  sessionId?: SessionId
 }
 
 /** Owner share of the ask-knowledge library picker. */
