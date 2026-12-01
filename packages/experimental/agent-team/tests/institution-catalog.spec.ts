@@ -10,6 +10,7 @@ import {
   projectInstitutionSquad,
   requireInstitutionSquad,
   resolveInstitutionCatalogPath,
+  resolveTaskSeatBindings,
   standingLeadPrompt,
   standingSeatPrompt,
 } from '../src/institution.ts'
@@ -129,6 +130,44 @@ describe('institution catalog file', () => {
       provider: 'only-provider',
       model: 'only-model',
     })
+  })
+
+  it('preserves v1 catalogs without taskSeats and round-trips frozen per-task seat bindings', async () => {
+    const path = join(mkdtempSync(join(tmpdir(), 'dsh-inst-file-')), 'institution-squads.json')
+    roots.push(path.slice(0, path.lastIndexOf('/')))
+    writeFileSync(path, JSON.stringify({
+      version: 1,
+      taskSquads: { 'legacy-task': 'document' },
+      leads: {},
+      seats: { document: { drafter: { provider: 'p-old', model: 'm-old' } } },
+    }))
+    const catalog = new InstitutionCatalog(path)
+    const legacy = await catalog.read()
+    expect(legacy.version).toBe(1)
+    expect(legacy.taskSquads).toEqual({ 'legacy-task': 'document' })
+    expect(legacy.taskSeats).toBeUndefined()
+
+    const frozen = resolveTaskSeatBindings(INSTITUTION_SQUADS[0]!, {
+      drafter: { provider: 'p-old', model: 'm-old' },
+      reviewer: { mode: 'fixed', provider: 'p-fixed', model: 'm-fixed', reasoningEffort: 'high' },
+      archivist: { mode: 'follow_coordinator' },
+    })
+    expect(frozen).toEqual({
+      archivist: { mode: 'follow_coordinator' },
+      drafter: { mode: 'fixed', provider: 'p-old', model: 'm-old' },
+      'metric-checker': { mode: 'follow_coordinator' },
+      reviewer: { mode: 'fixed', provider: 'p-fixed', model: 'm-fixed', reasoningEffort: 'high' },
+    })
+
+    await catalog.update(file => ({
+      ...file,
+      taskSquads: { ...file.taskSquads, 'new-task': 'document' },
+      taskSeats: { ...file.taskSeats, 'new-task': frozen },
+    }))
+    const reloaded = await new InstitutionCatalog(path).read()
+    expect(reloaded.version).toBe(1)
+    expect(reloaded.taskSeats?.['new-task']).toEqual(frozen)
+    expect(reloaded.taskSeats?.['legacy-task']).toBeUndefined()
   })
 
   it('names a non-Error JSON parse failure', async () => {

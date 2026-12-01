@@ -13,7 +13,7 @@ import { mkdirSync, mkdtempSync, readdirSync, rmSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { TeamId } from '@deepseek-ai/dsh-experimental-agent-team'
+import { readPersistedSession, TeamError, TeamId } from '@deepseek-ai/dsh-experimental-agent-team'
 import {
   LlmError,
   ReasoningEffortId,
@@ -1777,6 +1777,353 @@ describe('Octopus Institution Standing Team Routing (Stage 0 & Stage 1)', { time
       expect(commsSourcer.lastActualRoute?.model).not.toBe('profile-only-model')
     } finally {
       await h.dispose()
+    }
+  })
+
+  it('persists per-task seat routing across full Host dispose/recreate with conflicting template edits, validates source route before Lead creation, and keeps pre-change tasks conservative', async () => {
+    const sharedStorageRoot = mkdtempSync(join(tmpdir(), 'dsh-inst-restart-'))
+    const wsPath = mkdtempSync(join(tmpdir(), 'dsh-inst-restart-ws-'))
+    const advertised: Record<string, string[]> = {
+      mock: ['mock'],
+      provB: ['model-b'],
+      provC: ['model-c'],
+      provFixed: ['fixed-ok'],
+      provOther: ['other-model'],
+    }
+    class RestartRoutingAdapter extends MockAdapter {
+      override listModels(provider: string) {
+        return Promise.resolve((advertised[provider] ?? []).map(id => ({ provider, id, name: id })))
+      }
+
+      override resolveModel(provider: string, model: string): Promise<LlmResolvedModelInfo> {
+        const models = advertised[provider]
+        if (models === undefined || !models.includes(model)) {
+          return Promise.reject(new LlmError(`Unavailable model ${provider}/${model}`, 'MODEL_NOT_FOUND'))
+        }
+        return Promise.resolve({
+          provider,
+          id: model,
+          name: model,
+          reasoning: {
+            efforts: [
+              { id: ReasoningEffortId('low'), name: 'Low' },
+              { id: ReasoningEffortId('high'), name: 'High' },
+            ],
+            defaultEffort: ReasoningEffortId('low'),
+          },
+        })
+      }
+
+      override async * stream(options: GenerateOptions): AsyncIterable<StreamChunk> {
+        this.requests.push(options)
+        const effort = options.reasoningEffort ?? 'none'
+        for (const chunk of textResponse(`hdr:${options.provider}:${options.model}:${effort}`)) {
+          yield chunk
+        }
+      }
+    }
+
+    const registerProviders = (
+      harness: Awaited<ReturnType<typeof setupAssistantHarness>>,
+      adapter: RestartRoutingAdapter,
+      attachSpy: (sessionId: string) => void,
+      saveDefaultSpy: () => Promise<void>,
+    ): void => {
+      harness.ctx.llm.registerAdapter(['provB', 'provC', 'provFixed', 'provOther'], adapter)
+      const ws = {
+        id: 'ws-restart',
+        title: 'Restart Workspace',
+        path: wsPath,
+        sessionIds: [] as string[],
+        attachSession: async (sessionId: string) => {
+          attachSpy(sessionId)
+          ws.sessionIds.push(sessionId)
+        },
+      }
+      const registry = harness.ctx.get('workspaceRegistry')!
+      Object.assign(registry, {
+        list: () => [ws],
+        get: (id: string) => (id === 'ws-restart' ? ws : undefined),
+      })
+      const defaultModel = harness.ctx.get('agentDefaultModel')!
+      Object.assign(defaultModel, {
+        currentSelection: () => ({ provider: 'mock', model: 'mock' }),
+        saveSelection: saveDefaultSpy,
+      })
+    }
+
+    const latestRequestHeaderConfig = async (
+      harness: Awaited<ReturnType<typeof setupAssistantHarness>>,
+      sessionId: SessionId,
+    ) => {
+      const live = harness.ctx.sessions.get(sessionId)
+      if (live !== undefined) {
+        return live.requestHeader()?.config
+      }
+      const persisted = await readPersistedSession(
+        harness.ctx.sessionPersistence,
+        sessionId,
+        new AbortController().signal,
+      )
+      for (let i = persisted.events.length - 1; i >= 0; i--) {
+        const event = persisted.events[i]
+        if (event?.type === 'request/header') return event.data.header.config
+      }
+      return undefined
+    }
+
+    try {
+      const attachSpy1 = vi.fn()
+      const saveDefaultSpy1 = vi.fn(async () => {})
+      const adapter1 = new RestartRoutingAdapter([])
+      const h1 = await setupAssistantHarness(adapter1, {}, {
+        storageRoot: sharedStorageRoot,
+        withAgentTeams: true,
+      })
+      let taskLeadId!: SessionId
+      let archivistId!: SessionId
+      let drafterId!: SessionId
+      let legacyLeadId!: SessionId
+      let legacyNotetakerId!: SessionId
+      try {
+        registerProviders(h1, adapter1, attachSpy1, saveDefaultSpy1)
+
+        // 1. Adopt `document` squad and configure an adopted fixed override on `drafter`
+        //    while keeping `archivist` on `follow_coordinator`.
+        const standingLead = await h1.ctx.agentLoop.create(
+          SessionId('standing-doc-restart'),
+          { provider: 'provB', model: 'model-b' },
+          { cwd: wsPath },
+        )
+        await h1.ctx.agentTeams.ensureInstitutionSquad(standingLead, { squadId: 'document', workspaceId: 'ws-restart' })
+        const adopted = await h1.assistants.adoptInstitutionSquad({
+          squadId: 'document',
+          expectedWorkspaceId: 'ws-restart',
+        })
+        const adoptedSeats = await h1.assistants.listSeats(adopted.team.id)
+        const drafterSeat = adoptedSeats.find(seat => seat.name === 'drafter')!
+        await h1.assistants.updateSeat(drafterSeat.id, {
+          routeMode: 'fixed',
+          modelOverride: { provider: 'provFixed', model: 'fixed-ok' },
+        })
+
+        // 2. Reject invalid Home source selections BEFORE creating or attaching any Lead session.
+        const { sessionId: badProviderHomeId } = await h1.controller.create({ workspaceId: 'ws-restart' as never })
+        h1.ctx.agents.get(badProviderHomeId)!.model.select({ provider: 'gone-prov', model: 'gone-model' })
+        const { sessionId: badModelHomeId } = await h1.controller.create({ workspaceId: 'ws-restart' as never })
+        h1.ctx.agents.get(badModelHomeId)!.model.select({ provider: 'provB', model: 'unlisted-model' })
+
+        const attachCountBefore = attachSpy1.mock.calls.length
+        const agentCountBefore = h1.ctx.agents.list().length
+        const catalogBefore = await h1.ctx.agentTeams.readInstitutionCatalog()
+
+        await expect(h1.ctx.agentTeams.startInstitutionTask({
+          squadId: 'document',
+          workspaceId: 'ws-restart',
+          sourceSessionId: badProviderHomeId,
+        })).rejects.toSatisfy((error: unknown) => error instanceof TeamError && error.code === 'TEAM_ROUTE_UNAVAILABLE')
+
+        await expect(h1.ctx.agentTeams.startInstitutionTask({
+          squadId: 'document',
+          workspaceId: 'ws-restart',
+          sourceSessionId: badModelHomeId,
+        })).rejects.toSatisfy((error: unknown) => error instanceof TeamError && error.code === 'TEAM_ROUTE_UNAVAILABLE')
+
+        expect(attachSpy1.mock.calls.length).toBe(attachCountBefore)
+        expect(h1.ctx.agents.list().length).toBe(agentCountBefore)
+        expect(await h1.ctx.agentTeams.readInstitutionCatalog()).toEqual(catalogBefore)
+
+        // 3. Start a real task from a valid non-default Home route (provB/model-b high)
+        //    while global default remains mock/mock; verify Lead's ACTUAL first request header.
+        const { sessionId: goodHomeId } = await h1.controller.create({ workspaceId: 'ws-restart' as never })
+        h1.ctx.agents.get(goodHomeId)!.model.select({
+          provider: 'provB',
+          model: 'model-b',
+          reasoningEffort: ReasoningEffortId('high'),
+        })
+        const task = await h1.ctx.agentTeams.startInstitutionTask({
+          squadId: 'document',
+          workspaceId: 'ws-restart',
+          sourceSessionId: goodHomeId,
+        })
+        taskLeadId = task.sessionId
+        const taskLead = h1.ctx.agents.get(taskLeadId)!
+
+        // Application default must remain untouched (no selectModel global default mutation).
+        expect(h1.ctx.agentDefaultModel.currentSelection()).toEqual({ provider: 'mock', model: 'mock' })
+        expect(saveDefaultSpy1).not.toHaveBeenCalled()
+
+        // Send an actual first user prompt through SessionController and verify the Lead's request header.
+        await h1.controller.prompt({
+          sessionId: taskLeadId,
+          requestId: 'req-lead-first' as never,
+          mode: 'queue',
+          content: [{ type: 'text', text: 'Run first Lead turn on inherited Home route' }],
+        }, new AbortController().signal)
+        await vi.waitFor(() => {
+          expect(taskLead.status).toBe('idle')
+          expect(taskLead.session.requestHeader()?.config).toMatchObject({
+            provider: 'provB',
+            model: 'model-b',
+            reasoningEffort: 'high',
+          })
+        })
+        expect(saveDefaultSpy1).not.toHaveBeenCalled()
+
+        // Wait for all 4 initial seat spawns to settle and record IDs.
+        await vi.waitFor(() => {
+          const rows = h1.ctx.agentTeams.listMembers(taskLead).filter(m => m.role === 'teammate')
+          expect(rows).toHaveLength(4)
+          expect(rows.every(r => r.execution?.phase === 'completed')).toBe(true)
+        })
+        const initialRows = h1.ctx.agentTeams.listMembers(taskLead)
+        archivistId = initialRows.find(m => m.name === 'archivist')!.id
+        drafterId = initialRows.find(m => m.name === 'drafter')!.id
+
+        // Verify durable v1 catalog persisted exact per-task seat bindings (including adopted drafter override).
+        const persistedCatalog = await h1.ctx.agentTeams.readInstitutionCatalog()
+        expect(persistedCatalog.version).toBe(1)
+        expect(persistedCatalog.taskSeats?.[taskLeadId]?.archivist).toEqual({ mode: 'follow_coordinator' })
+        expect(persistedCatalog.taskSeats?.[taskLeadId]?.drafter).toEqual({
+          mode: 'fixed',
+          provider: 'provFixed',
+          model: 'fixed-ok',
+        })
+
+        // 4. Create a second task for `case`, then strip its `taskSeats` entry to simulate a
+        //    pre-change v1 catalog task persisted before per-task `taskSeats` existed.
+        const legacyTask = await h1.ctx.agentTeams.startInstitutionTask({
+          squadId: 'case',
+          workspaceId: 'ws-restart',
+          sourceSessionId: goodHomeId,
+        })
+        legacyLeadId = legacyTask.sessionId
+        const legacyLead = h1.ctx.agents.get(legacyLeadId)!
+        await vi.waitFor(() => {
+          const rows = h1.ctx.agentTeams.listMembers(legacyLead).filter(m => m.role === 'teammate')
+          expect(rows).toHaveLength(4)
+          expect(rows.every(r => r.execution?.phase === 'completed')).toBe(true)
+        })
+        legacyNotetakerId = h1.ctx.agentTeams.listMembers(legacyLead).find(m => m.name === 'notetaker')!.id
+
+        // 5. Apply CONFLICTING future template edits:
+        //    - Flip `drafter` to `follow_coordinator` in both adopted governance and catalog template.
+        //    - Flip `archivist` to `fixed` (provOther/other-model) in both adopted governance and catalog template.
+        //    - Remove `taskSeats[legacyLeadId]` so `legacyLeadId` simulates a pre-change v1 task.
+        const archivistSeat = adoptedSeats.find(seat => seat.name === 'archivist')!
+        await h1.assistants.updateSeat(drafterSeat.id, { routeMode: 'follow_coordinator' })
+        await h1.assistants.updateSeat(archivistSeat.id, {
+          routeMode: 'fixed',
+          modelOverride: { provider: 'provOther', model: 'other-model' },
+        })
+        await h1.ctx.agentTeams.transactInstitutionCatalog(current => ({
+          next: {
+            ...current,
+            seats: {
+              ...current.seats,
+              document: {
+                ...current.seats.document,
+                drafter: { mode: 'follow_coordinator' },
+                archivist: { mode: 'fixed', provider: 'provOther', model: 'other-model' },
+              },
+              case: {
+                ...current.seats.case,
+                notetaker: { mode: 'follow_coordinator' },
+              },
+            },
+            taskSeats: Object.fromEntries(
+              Object.entries(current.taskSeats ?? {}).filter(([id]) => id !== legacyLeadId),
+            ),
+          },
+          result: undefined,
+        }))
+      } finally {
+        // Dispose the ENTIRE Host 1 while preserving on-disk storage.
+        await h1.dispose(true)
+      }
+
+      // 6. Boot a brand-new Host 2 on the same storageRoot after full process disposal.
+      const attachSpy2 = vi.fn()
+      const saveDefaultSpy2 = vi.fn(async () => {})
+      const adapter2 = new RestartRoutingAdapter([])
+      const h2 = await setupAssistantHarness(adapter2, {}, {
+        storageRoot: sharedStorageRoot,
+        withAgentTeams: true,
+      })
+      try {
+        registerProviders(h2, adapter2, attachSpy2, saveDefaultSpy2)
+
+        // Resume original task Lead on Host 2 and switch Lead model to provC/model-c (low).
+        const resolvedLead = await h2.controller.resolveAgent(taskLeadId)
+        expect('agent' in resolvedLead).toBe(true)
+        const resumedLead = ('agent' in resolvedLead ? resolvedLead.agent : undefined)!
+        resumedLead.model.select({
+          provider: 'provC',
+          model: 'model-c',
+          reasoningEffort: ReasoningEffortId('low'),
+        })
+
+        // Dispatch new turns to cold `archivist` (originally follow_coordinator, template now fixed)
+        // and cold `drafter` (originally fixed on provFixed/fixed-ok, template now follow_coordinator).
+        await Promise.all([
+          h2.ctx.agentTeams.sendMessage(resumedLead, {
+            target: 'archivist',
+            content: [{ type: 'text', text: 'post-restart-archivist' }],
+            signal: new AbortController().signal,
+          }),
+          h2.ctx.agentTeams.sendMessage(resumedLead, {
+            target: 'drafter',
+            content: [{ type: 'text', text: 'post-restart-drafter' }],
+            signal: new AbortController().signal,
+          }),
+        ])
+        await vi.waitFor(() => {
+          const rows = h2.ctx.agentTeams.listMembers(resumedLead)
+          expect(rows.find(m => m.name === 'archivist')?.result?.summary).toContain('hdr:provC:model-c:low')
+          expect(rows.find(m => m.name === 'drafter')?.result?.summary).toContain('hdr:provFixed:fixed-ok')
+        })
+
+        // Verify ACTUAL persisted/live request headers on both seats after restart.
+        expect(await latestRequestHeaderConfig(h2, archivistId)).toMatchObject({
+          provider: 'provC',
+          model: 'model-c',
+          reasoningEffort: 'low',
+        })
+        expect(await latestRequestHeaderConfig(h2, drafterId)).toMatchObject({
+          provider: 'provFixed',
+          model: 'fixed-ok',
+        })
+
+        // Verify pre-change legacy task (no `taskSeats` entry) behaves conservatively after restart:
+        // switching its Lead does NOT silently rewrite `notetaker` from the mutable template.
+        const resolvedLegacy = await h2.controller.resolveAgent(legacyLeadId)
+        expect('agent' in resolvedLegacy).toBe(true)
+        const resumedLegacyLead = ('agent' in resolvedLegacy ? resolvedLegacy.agent : undefined)!
+        resumedLegacyLead.model.select({
+          provider: 'provC',
+          model: 'model-c',
+          reasoningEffort: ReasoningEffortId('low'),
+        })
+        await h2.ctx.agentTeams.sendMessage(resumedLegacyLead, {
+          target: 'notetaker',
+          content: [{ type: 'text', text: 'post-restart-legacy-notetaker' }],
+          signal: new AbortController().signal,
+        })
+        await vi.waitFor(() => {
+          const row = h2.ctx.agentTeams.listMembers(resumedLegacyLead).find(m => m.name === 'notetaker')
+          expect(row?.result?.summary).toContain('hdr:provB:model-b:high')
+        })
+        expect(await latestRequestHeaderConfig(h2, legacyNotetakerId)).toMatchObject({
+          provider: 'provB',
+          model: 'model-b',
+          reasoningEffort: 'high',
+        })
+      } finally {
+        await h2.dispose()
+      }
+    } finally {
+      rmSync(sharedStorageRoot, { recursive: true, force: true })
+      rmSync(wsPath, { recursive: true, force: true })
     }
   })
 })

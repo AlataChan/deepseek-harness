@@ -33,6 +33,7 @@ import {
   canonicalWorkspacePath,
   memberExecutionProjectionDefinition,
   requireInstitutionSquad,
+  TeamError,
   type InstitutionCatalogFile,
 } from '@deepseek-ai/dsh-experimental-agent-team'
 import type { ModelSelection, Agent } from '@deepseek-ai/dsh-agent'
@@ -4487,6 +4488,59 @@ export class AssistantService extends TypertRemoteService {
     }
   }
 
+  private async resolveValidatedTaskSelection(
+    selection: { readonly provider: string; readonly model: string; readonly reasoningEffort?: string },
+    strictSource: boolean,
+  ): Promise<ModelSelection> {
+    const candidate: ModelSelection = {
+      provider: selection.provider,
+      model: selection.model,
+      ...(selection.reasoningEffort !== undefined
+        ? { reasoningEffort: ReasoningEffortId(selection.reasoningEffort) }
+        : {}),
+    }
+    if (this.llm === undefined) return candidate
+    try {
+      const resolved = await this.llm.resolveCallConfig({
+        provider: candidate.provider,
+        model: candidate.model,
+        ...(candidate.reasoningEffort !== undefined ? { reasoningEffort: candidate.reasoningEffort } : {}),
+      })
+      if (strictSource) {
+        const providers = this.llm.listProviders()
+        if (!providers.some(provider => provider.id === resolved.provider)) {
+          throw new TeamError(
+            `Selected Home route "${resolved.provider}/${resolved.model}" is unavailable: provider is not registered`,
+            'TEAM_ROUTE_UNAVAILABLE',
+          )
+        }
+        const configurableProviders = new Set(this.llm.listConfigurableProviders().map(item => item.provider))
+        const advertised = await this.llm.listModels(resolved.provider)
+        const requiresCatalogMatch = configurableProviders.has(resolved.provider) || advertised.length > 0
+        if (requiresCatalogMatch && !advertised.some(model => model.id === resolved.model)) {
+          throw new TeamError(
+            `Selected Home route "${resolved.provider}/${resolved.model}" is unavailable: model is not currently available`,
+            'TEAM_ROUTE_UNAVAILABLE',
+          )
+        }
+      }
+      return {
+        provider: resolved.provider,
+        model: resolved.model,
+        ...(resolved.reasoningEffort !== undefined ? { reasoningEffort: resolved.reasoningEffort } : {}),
+      }
+    } catch (error: unknown) {
+      if (!strictSource) return candidate
+      if (error instanceof TeamError) throw error
+      const detail = error instanceof Error ? error.message : String(error)
+      throw new TeamError(
+        `Selected Home route "${candidate.provider}/${candidate.model}" is unavailable: ${detail}`,
+        'TEAM_ROUTE_UNAVAILABLE',
+        { cause: error },
+      )
+    }
+  }
+
   private async createInstitutionTaskSession(
     workspaceId: string | undefined,
     sourceSessionId?: SessionId,
@@ -4497,61 +4551,29 @@ export class AssistantService extends TypertRemoteService {
     const sourceSelection = sourceAgent?.model.current()
     const defaultSelection = this.ctx.get('agentDefaultModel')?.currentSelection()
     const desiredSelection = sourceSelection ?? defaultSelection
+    // Validate the requested source route before creating a temporary directory,
+    // attaching a workspace, or instantiating the Lead session.
+    const effectiveSelection = desiredSelection !== undefined
+      ? await this.resolveValidatedTaskSelection(desiredSelection, sourceSelection !== undefined)
+      : undefined
     const location: SessionCreateRequest = workspaceId === undefined
       ? { cwd: await mkdtemp(join(tmpdir(), 'octopus-institution-task-')) }
       : { workspaceId: brandString<NonNullable<SessionCreateRequest['workspaceId']>>(workspaceId) }
     const { sessionId } = await controller.create(location)
     const lead = this.agents?.get(sessionId)
     if (lead === undefined) throw new Error('New institution task session is unavailable')
-    if (desiredSelection !== undefined) {
-      let effective: ModelSelection = {
-        provider: desiredSelection.provider,
-        model: desiredSelection.model,
-        ...(desiredSelection.reasoningEffort !== undefined
-          ? { reasoningEffort: ReasoningEffortId(String(desiredSelection.reasoningEffort)) }
-          : {}),
-      }
-      if (this.llm !== undefined) {
-        try {
-          const resolved = await this.llm.resolveCallConfig({
-            provider: effective.provider,
-            model: effective.model,
-            ...(effective.reasoningEffort !== undefined ? { reasoningEffort: effective.reasoningEffort } : {}),
-          })
-          effective = {
-            provider: resolved.provider,
-            model: resolved.model,
-            ...(resolved.reasoningEffort !== undefined ? { reasoningEffort: resolved.reasoningEffort } : {}),
-          }
-        } catch (error: unknown) {
-          if (sourceSelection !== undefined) throw error
-        }
-      }
+    if (effectiveSelection !== undefined) {
       const current = lead.model.current()
       const differs =
         current === undefined
-        || current.provider !== effective.provider
-        || current.model !== effective.model
-        || current.reasoningEffort !== effective.reasoningEffort
-      if (differs) {
-        lead.model.select(effective, 'inherited')
-      }
-      const scAgents = Reflect.get(controller, 'agents') as
-        | {
-          selectionFor?: (a: Agent) => {
-            adopt?: (next: ModelSelection) => void
-            assembled?: ModelSelection | undefined
-          }
-        }
-        | undefined
-      if (scAgents?.selectionFor) {
-        try {
-          const selectionRef = scAgents.selectionFor(lead)
-          selectionRef.adopt?.(effective)
-          selectionRef.assembled = undefined
-        } catch (error: unknown) {
-          this.ctx.logger.warn(error)
-        }
+        || current.provider !== effectiveSelection.provider
+        || current.model !== effectiveSelection.model
+        || current.reasoningEffort !== effectiveSelection.reasoningEffort
+      if (sourceSelection !== undefined || differs) {
+        // Record through the typed Agent model surface; SessionController reads
+        // `agent.model.current()` when no explicit session pick exists, and the
+        // application default model stays untouched.
+        lead.model.select(effectiveSelection, 'inherited')
       }
     }
     return lead

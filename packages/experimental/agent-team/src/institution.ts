@@ -99,9 +99,13 @@ const seatBindingSchema = z.object({
   reasoningEffort: z.string().min(1).max(200).optional(),
 })
 
+/** One validated per-seat route binding persisted in the institution catalog. */
+export type InstitutionSeatBinding = z.infer<typeof seatBindingSchema>
+
 const catalogSchema = z.object({
   version: z.literal(1),
   taskSquads: z.record(z.string().min(1), z.enum(INSTITUTION_SQUAD_IDS)).optional(),
+  taskSeats: z.record(z.string().min(1), z.record(z.string(), seatBindingSchema)).optional(),
   leads: z
     .object({
       document: z.string().min(1).optional(),
@@ -120,6 +124,38 @@ const catalogSchema = z.object({
 
 /** On-disk catalog after validation. */
 export type InstitutionCatalogFile = z.infer<typeof catalogSchema>
+
+/**
+ * Freeze every seat's effective routing policy for one task session so later template
+ * edits and Host restarts cannot silently flip fixed and follow-coordinator seats.
+ * @param squad - target institution squad definition.
+ * @param bindings - merged catalog and adopted-governance seat bindings at task start.
+ * @returns complete per-seat binding map keyed by seat name.
+ */
+export function resolveTaskSeatBindings(
+  squad: InstitutionSquadDefinition,
+  bindings: Readonly<Record<string, InstitutionSeatBinding | undefined>>,
+): Record<string, InstitutionSeatBinding> {
+  const resolved: Record<string, InstitutionSeatBinding> = {}
+  for (const seat of squad.seats) {
+    const binding = bindings[seat.name]
+    if (
+      binding === undefined
+      || binding.mode === 'follow_coordinator'
+      || (binding.provider === undefined && binding.model === undefined)
+    ) {
+      resolved[seat.name] = { mode: 'follow_coordinator' }
+      continue
+    }
+    resolved[seat.name] = {
+      mode: 'fixed',
+      ...(binding.provider === undefined ? {} : { provider: binding.provider }),
+      ...(binding.model === undefined ? {} : { model: binding.model }),
+      ...(binding.reasoningEffort === undefined ? {} : { reasoningEffort: binding.reasoningEffort }),
+    }
+  }
+  return resolved
+}
 
 const EMPTY_CATALOG: InstitutionCatalogFile = { version: 1, leads: {}, seats: {} }
 

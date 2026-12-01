@@ -69,8 +69,10 @@ import {
   requireInstitutionSeat,
   requireInstitutionSquad,
   resolveInstitutionCatalogPath,
+  resolveTaskSeatBindings,
   standingSeatPrompt,
   type InstitutionGovernanceProvider,
+  type InstitutionSeatBinding,
   type InstitutionSquadDefinition,
   type InstitutionCatalogFile,
   type ProjectInstitutionSquadContext,
@@ -167,11 +169,11 @@ export class TeamService extends TypertRemoteService {
   private readonly taskSquadBySession = new Map<string, InstitutionSquadId>()
   private readonly catalogSeats = new Map<
     InstitutionSquadId,
-    Readonly<Record<string, NonNullable<InstitutionCatalogFile['seats'][InstitutionSquadId]>[string]>>
+    Readonly<Record<string, InstitutionSeatBinding>>
   >()
   private readonly taskSeatBindings = new Map<
     string,
-    Readonly<Record<string, NonNullable<InstitutionCatalogFile['seats'][InstitutionSquadId]>[string]>>
+    Readonly<Record<string, InstitutionSeatBinding>>
   >()
   private readonly initialCatalogLoad: Promise<void>
 
@@ -347,8 +349,13 @@ export class TeamService extends TypertRemoteService {
   }
 
   private rememberStandingLeads(file: Awaited<ReturnType<InstitutionCatalog['read']>>): void {
+    this.taskSquadBySession.clear()
     for (const [sessionId, squadId] of Object.entries(file.taskSquads ?? {})) {
       this.taskSquadBySession.set(sessionId, squadId)
+    }
+    this.taskSeatBindings.clear()
+    for (const [sessionId, seats] of Object.entries(file.taskSeats ?? {})) {
+      this.taskSeatBindings.set(sessionId, seats)
     }
     this.standingLeadBySession.clear()
     this.catalogSeats.clear()
@@ -874,16 +881,16 @@ export class TeamService extends TypertRemoteService {
     const current = await this.institutionCatalog.read()
     const savedSeats = await governance.taskSeatBindings?.(squad.id)
     const bindings = { ...current.seats[squad.id], ...savedSeats }
-    await this.validateConfiguredSeatRoutes(squad, bindings)
+    const resolvedBindings = resolveTaskSeatBindings(squad, bindings)
+    await this.validateConfiguredSeatRoutes(squad, resolvedBindings)
     const lead = await governance.createTaskSession(request.workspaceId, request.sourceSessionId)
     const updated = await this.institutionCatalog.update(file => ({
       ...file,
       taskSquads: { ...file.taskSquads, [lead.session.id]: squad.id },
+      taskSeats: { ...file.taskSeats, [lead.session.id]: resolvedBindings },
     }))
     this.rememberStandingLeads(updated)
-    this.taskSquadBySession.set(lead.session.id, squad.id)
-    this.taskSeatBindings.set(lead.session.id, bindings)
-    await this.provisionInstitutionSeats(lead, squad, bindings)
+    await this.provisionInstitutionSeats(lead, squad, resolvedBindings)
     return { sessionId: lead.session.id, squadId: squad.id, members: this.listMembers(lead) }
   }
 
@@ -1091,7 +1098,17 @@ export class TeamService extends TypertRemoteService {
   private isSeatFollowingCoordinator(root: Agent, seatName: string): boolean {
     const squad = this.standingSquadFor(root)
     if (squad === undefined) return false
-    const bindings = this.taskSeatBindings.get(root.session.id) ?? this.catalogSeats.get(squad.id)
+    if (this.taskSquadBySession.has(root.session.id)) {
+      const taskBindings = this.taskSeatBindings.get(root.session.id)
+      // Pre-change task sessions (persisted before per-task `taskSeats`) stay
+      // conservative instead of reading the mutable squad template after restart.
+      if (taskBindings === undefined) return false
+      const binding = taskBindings[seatName]
+      if (binding === undefined) return false
+      if (binding.mode === 'follow_coordinator') return true
+      return binding.mode === undefined && binding.provider === undefined && binding.model === undefined
+    }
+    const bindings = this.catalogSeats.get(squad.id)
     const binding = bindings?.[seatName]
     if (binding === undefined) return true
     if (binding.mode === 'follow_coordinator') return true
