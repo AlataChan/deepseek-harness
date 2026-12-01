@@ -292,7 +292,13 @@ export class VsCodeHostGateway {
     this.activeRpcs.add(entry)
     const run = this.acceptRpc(message, abort.signal)
       .catch(async (error: unknown) => {
-        if (this.isReady()) await this.fail('gateway-failure', error)
+        if (!this.isReady()) return
+        try {
+          await this.fail('gateway-failure', error)
+        } catch {
+          // `fail()` already transitioned to closed and invoked `options.close()` in its `finally`;
+          // a second send rejection on an already-failed carrier must not escape the detached task.
+        }
       })
       .finally(() => {
         this.activeRpcs.delete(entry)
@@ -311,10 +317,16 @@ export class VsCodeHostGateway {
       body: JSON.stringify(message),
       signal,
     }))
-    if (!this.isReady()) return
+    if (!this.isReady()) {
+      void response.body?.cancel().catch(() => {
+        // Discarding an unread body after close cannot change gateway state.
+      })
+      return
+    }
     const result = response.ok
       ? serverResponseSchema.parse(await response.json())
       : await rpcFailureResponse(message.rpcId, response, message.method)
+    if (!this.isReady()) return
     await this.options.send({ type: 'rpc/message', message: result })
   }
 

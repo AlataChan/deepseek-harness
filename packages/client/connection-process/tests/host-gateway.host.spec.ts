@@ -569,4 +569,131 @@ describe('desktop companion handshake and RPC', () => {
       downlink.destroy()
     }
   })
+
+  it.each([
+    { label: 'successful body after control/shutdown', status: 200, terminal: 'shutdown' as const },
+    { label: 'HTTP failure body after control/shutdown', status: 500, terminal: 'shutdown' as const },
+    { label: 'successful body after dispose', status: 200, terminal: 'dispose' as const },
+    { label: 'HTTP failure body after dispose', status: 404, terminal: 'dispose' as const },
+  ])('drops a late RPC reply when its withheld response body finishes ($label)', async ({ status, terminal }) => {
+    let bodyController!: ReadableStreamDefaultController<Uint8Array>
+    let headersReturned!: () => void
+    const responseDelivered = new Promise<void>((resolve) => { headersReturned = resolve })
+    const fetch = vi.fn(async () => {
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) { bodyController = controller },
+      })
+      headersReturned()
+      return new Response(stream, { status, headers: { 'content-type': 'application/json' } })
+    })
+    const harness = createHarness({ apiFetchHandler: { fetch } })
+    await ready(harness)
+    await harness.gateway.accept({
+      type: 'rpc/message',
+      message: { type: 'client-request', rpcId: RpcId('rpc-late'), method: 'desktopIm/list', payload: {} },
+    })
+    await responseDelivered
+    // Allow acceptRpc() to advance past the initial isReady() check into awaiting response.json().
+    await new Promise<void>((resolve) => { setImmediate(resolve) })
+
+    if (terminal === 'shutdown') {
+      await harness.gateway.accept({ type: 'control/shutdown' })
+      expect(harness.sent.at(-1)).toMatchObject({ type: 'control/shutdown-complete' })
+    } else {
+      await harness.gateway.dispose()
+    }
+    const sentCount = harness.sent.length
+
+    const bodyText = status === 200
+      ? JSON.stringify({ type: 'server-response', rpcId: 'rpc-late', result: { ok: true, value: [] } })
+      : 'upstream error'
+    bodyController.enqueue(new TextEncoder().encode(bodyText))
+    bodyController.close()
+    await new Promise<void>((resolve) => { setImmediate(resolve) })
+    await new Promise(resolve => setTimeout(resolve, 20))
+    expect(harness.sent.slice(sentCount)).toEqual([])
+  })
+
+  it('settles detached RPC send failures cleanly without unhandled rejections when carrier send fails repeatedly', async () => {
+    const unhandled: unknown[] = []
+    const onUnhandled = (reason: unknown): void => { unhandled.push(reason) }
+    process.on('unhandledRejection', onUnhandled)
+    try {
+      let failSends = false
+      const send = vi.fn(async (frame: VsCodeCarrierFrame) => {
+        if (failSends) throw new Error(`carrier closed before ${frame.type}`)
+        harness.sent.push(frame)
+      })
+      const harness = createHarness({ send })
+      await ready(harness)
+      failSends = true
+
+      await harness.gateway.accept({
+        type: 'rpc/message',
+        message: { type: 'client-request', rpcId: RpcId('rpc-1'), method: 'desktopIm/list', payload: {} },
+      })
+      await vi.waitFor(() => {
+        expect(harness.close).toHaveBeenCalledOnce()
+      })
+      // Allow any detached promise rejections to surface on the microtask/timer queue.
+      await new Promise(resolve => setTimeout(resolve, 25))
+      expect(unhandled).toEqual([])
+      expect(send).toHaveBeenCalledWith(expect.objectContaining({ type: 'rpc/message' }))
+      expect(send).toHaveBeenCalledWith(expect.objectContaining({ type: 'control/error', code: 'gateway-failure' }))
+    } finally {
+      process.off('unhandledRejection', onUnhandled)
+    }
+  })
+
+  it('settles detached RPC failure over a real VsCodeIpcChannel whose port rejects sends', async () => {
+    const unhandled: unknown[] = []
+    const onUnhandled = (reason: unknown): void => { unhandled.push(reason) }
+    process.on('unhandledRejection', onUnhandled)
+    const port = new AutoPort()
+    const channel: VsCodeIpcChannel = new VsCodeIpcChannel({
+      port,
+      maxLogicalRpcBytes: DEFAULT_MAX_LOGICAL_RPC_BYTES,
+      onFrame: frame => gateway.accept(frame),
+    })
+    const gateway: VsCodeHostGateway = new VsCodeHostGateway({
+      apiFetchHandler: {
+        fetch: async () => new Response(JSON.stringify({
+          type: 'server-response',
+          rpcId: 'rpc-broken',
+          result: { ok: true, value: [] },
+        }), { status: 200, headers: { 'content-type': 'application/json' } }),
+      },
+      openStream: async () => (async function * () {})(),
+      clientModules: { graph: () => graph, clientPath: () => '/artifacts/client.js', onGraphChanged: () => () => {} },
+      expectedWorkspaceRoot: '/workspace',
+      runtimeVersion: '0.2.1-alpha.1',
+      maxLogicalRpcBytes: DEFAULT_MAX_LOGICAL_RPC_BYTES,
+      send: frame => channel.send(frame),
+      close: () => { port.disconnect() },
+      readBundle: async () => new TextEncoder().encode('bundle'),
+      sha256: async () => 'a'.repeat(64),
+    })
+    try {
+      await gateway.accept(hello())
+      expect(port.connected).toBe(true)
+      // Simulate the carrier IPC pipe breaking right as the RPC reply is written.
+      port.send = (_value, callback) => {
+        queueMicrotask(() => { callback(new Error('EPIPE broken pipe')) })
+        return false
+      }
+      await gateway.accept({
+        type: 'rpc/message',
+        message: { type: 'client-request', rpcId: RpcId('rpc-broken'), method: 'desktopIm/list', payload: {} },
+      })
+      await vi.waitFor(() => {
+        expect(port.connected).toBe(false)
+      })
+      await new Promise(resolve => setTimeout(resolve, 25))
+      expect(unhandled).toEqual([])
+    } finally {
+      process.off('unhandledRejection', onUnhandled)
+      await gateway.dispose()
+      await channel.dispose()
+    }
+  })
 })
