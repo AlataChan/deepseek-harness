@@ -27,6 +27,7 @@ export interface TeamViewProps extends PropsLocale<typeof NS> {
   seats: readonly TeamSeat[]
   profiles: readonly AssistantProfile[]
   models?: readonly AssistantModelOption[] | undefined
+  onRefreshModels?: (() => void) | undefined
   activeTab?: TeamViewTab | undefined
   onTabChange?: ((tab: TeamViewTab) => void) | undefined
   onSaveTeam?: ((updates: SaveTeamUpdatesPayload) => Promise<void> | void) | undefined
@@ -53,6 +54,7 @@ export function TeamView({
   seats,
   profiles,
   models = [],
+  onRefreshModels,
   activeTab: controlledTab,
   onTabChange,
   onSaveTeam,
@@ -139,7 +141,7 @@ export function TeamView({
             type="button"
             data-testid="edit-team-button"
             className={css.actionButton}
-            onClick={() =>{  setShowEditor(true) }}
+            onClick={() => { setShowEditor(true); onRefreshModels?.() }}
           >
             {t('editTeam')}
           </button>

@@ -450,19 +450,21 @@ export function registerUi(ctx: ClientContext, ops?: AssistantClientOps): void {
       }
       : undefined
 
+  interface InflightModels {
+    readonly promise: Promise<readonly AssistantModelOption[]>
+    activeWaiters: number
+  }
   const catalogRevision = createSnapshotStore(0)
   let cachedProfiles: { rev: number; value: readonly AssistantProfile[] } | undefined
   let inflightProfiles: { rev: number; promise: Promise<readonly AssistantProfile[]> } | undefined
   let cachedTeams: { rev: number; value: readonly TeamDefinition[] } | undefined
   let inflightTeams: { rev: number; promise: Promise<readonly TeamDefinition[]> } | undefined
-  let cachedModels: readonly AssistantModelOption[] | undefined
-  let inflightModels: Promise<readonly AssistantModelOption[]> | undefined
+  let inflightModels: InflightModels | undefined
   const invalidateCatalog = () => {
     cachedProfiles = undefined
     inflightProfiles = undefined
     cachedTeams = undefined
     inflightTeams = undefined
-    cachedModels = undefined
     inflightModels = undefined
     catalogRevision.set(catalogRevision.getSnapshot() + 1)
   }
@@ -516,25 +518,40 @@ export function registerUi(ctx: ClientContext, ops?: AssistantClientOps): void {
   const loadSeats = async (teamId: TeamDefinitionId): Promise<readonly TeamSeat[]> =>
     activeOps.listSeats ? await activeOps.listSeats(teamId) : []
 
-  const loadModels = async (): Promise<readonly AssistantModelOption[]> => {
-    if (!activeOps.getAvailableModels) return []
-    if (inflightModels) return await inflightModels
-    const promise = activeOps.getAvailableModels().then(
-      (result) => {
-        cachedModels = result
-        if (inflightModels === promise) inflightModels = undefined
-        return result
-      },
-      (error: unknown) => {
-        if (inflightModels === promise) inflightModels = undefined
-        throw error
-      },
-    )
-    inflightModels = promise
-    return await promise
+  const loadModels = async (signal?: AbortSignal): Promise<readonly AssistantModelOption[]> => {
+    if (!activeOps.getAvailableModels || signal?.aborted) return []
+    let entry = inflightModels
+    if (entry) {
+      entry.activeWaiters += 1
+    } else {
+      const created: InflightModels = {
+        activeWaiters: 1,
+        promise: activeOps.getAvailableModels().then(
+          (result) => {
+            if (inflightModels === created) inflightModels = undefined
+            return result
+          },
+          (error: unknown) => {
+            if (inflightModels === created) inflightModels = undefined
+            throw error
+          },
+        ),
+      }
+      inflightModels = created
+      entry = created
+    }
+    if (!signal) return await entry.promise
+    const onAbort = () => {
+      entry.activeWaiters -= 1
+      if (entry.activeWaiters === 0 && inflightModels === entry) inflightModels = undefined
+    }
+    signal.addEventListener('abort', onAbort, { once: true })
+    try {
+      return await entry.promise
+    } finally {
+      signal.removeEventListener('abort', onAbort)
+    }
   }
-
-  const getCachedModels = (): readonly AssistantModelOption[] | undefined => cachedModels
 
   const loadProfile = async (id: AssistantProfileId): Promise<AssistantProfile | undefined> => {
     if (activeOps.getProfile) return await activeOps.getProfile(id)
@@ -739,7 +756,6 @@ export function registerUi(ctx: ClientContext, ops?: AssistantClientOps): void {
           loadTeams,
           getCachedProfiles,
           getCachedTeams,
-          getCachedModels,
           ...(activeOps.inspectInstitutionSquads ? { loadInstitutionInspections: activeOps.inspectInstitutionSquads } : {}),
           ...(activeOps.adoptInstitutionSquad ? (() => {
             const adopt = activeOps.adoptInstitutionSquad

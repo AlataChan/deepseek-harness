@@ -610,4 +610,52 @@ describe('Directory loading priority, deferred secondary fetches, and failure re
     expect(await screen.findByText(zh.empty)).toBeTruthy()
     expect(screen.queryByRole('alert')).toBeNull()
   })
+
+  it('recovers from a model catalog load error when opening profile details and discards superseded model responses', async () => {
+    let modelAttempt = 0
+    let resolveSuperseded!: (value: readonly { id: string; name: string; provider: string }[]) => void
+    const loadModels = vi.fn(() => {
+      modelAttempt += 1
+      if (modelAttempt === 1) return Promise.reject(new Error('catalog offline'))
+      if (modelAttempt === 2) {
+        return new Promise<readonly { id: string; name: string; provider: string }[]>((resolve) => {
+          resolveSuperseded = resolve
+        })
+      }
+      return Promise.resolve([{ id: 'current-flash', name: 'Current Flash', provider: 'deepseek' }])
+    })
+
+    render(<AssistantDirectory {...{
+      t: tZh,
+      loadProfiles: async () => [testProfile],
+      loadTeams: async () => [],
+      loadSeats: async () => [],
+      loadModels,
+      onCreateProfile: vi.fn(),
+      onStartChat: vi.fn(),
+      onArchiveProfile: vi.fn(),
+      onUpdateProfile: vi.fn(),
+    } as AssistantDirectoryProps} />)
+
+    expect(await screen.findByText(testProfile.name)).toBeTruthy()
+    expect((await screen.findByRole('alert')).textContent).toContain('catalog offline')
+
+    // Opening profile details retries model loading and clears the prior error alert.
+    fireEvent.click(screen.getByText(zh.details))
+    expect(screen.queryByRole('alert')).toBeNull()
+
+    // Reopening details starts a newer model generation that resolves with the fresh catalog.
+    fireEvent.click(screen.getByLabelText(zh.cancel))
+    fireEvent.click(screen.getByText(zh.details))
+    await waitFor(() => {
+      expect(screen.getByTestId('profile-model-select').textContent).toContain('Current Flash')
+    })
+
+    // Late resolution of the superseded model fetch must not overwrite the newer catalog.
+    await act(async () => {
+      resolveSuperseded([{ id: 'deepseek-reasoner', name: 'DeepSeek Reasoner', provider: 'deepseek' }])
+    })
+    expect(screen.getByTestId('profile-model-select').textContent).toContain('Current Flash')
+    expect(screen.getByTestId('profile-model-select').textContent).not.toContain('DeepSeek Reasoner')
+  })
 })

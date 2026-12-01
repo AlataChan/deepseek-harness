@@ -25,7 +25,7 @@ export interface AssistantConversationHeaderInjected {
   sessionId: SessionId
   loadConversation: (sessionId: SessionId) => Promise<AssistantConversation | undefined>
   loadProfile: (profileId: AssistantProfileId) => Promise<AssistantProfile | undefined>
-  loadModels: () => Promise<readonly AssistantModelOption[]>
+  loadModels: (signal?: AbortSignal) => Promise<readonly AssistantModelOption[]>
   bindingChanges?: { subscribe: (listener: () => void) => () => void; getSnapshot: () => number } | undefined
   onStartNewTopic?: ((profileId: AssistantProfileId) => Promise<void>) | undefined
   onSetModelOverride?:
@@ -110,16 +110,16 @@ export function AssistantConversationHeader({
   }, [loadConversation, loadProfile, sessionId, bindingRevision])
 
   useEffect(() => {
-    let active = true
-    void loadModels()
+    const lifetime = new AbortController()
+    void loadModels(lifetime.signal)
       .then((next) => {
-        if (active) setModels(next)
+        if (!lifetime.signal.aborted) setModels(next)
       })
       .catch(() => {
-        if (active) setActionFailed(true)
+        if (!lifetime.signal.aborted) setActionFailed(true)
       })
     return () => {
-      active = false
+      lifetime.abort()
     }
   }, [loadModels])
 

@@ -577,4 +577,176 @@ describe('Mounted management deletion', () => {
       await ctx.fiber.dispose()
     }
   })
+
+  it('refreshes the model picker after the authoritative provider catalog changes between warm directory remounts', async () => {
+    let profileCalls = 0
+    let pendingRevalidation: ReturnType<typeof deferred<readonly AssistantProfile[]>> | undefined
+    const listProfiles = vi.fn(() => {
+      profileCalls += 1
+      if (profileCalls === 1) return Promise.resolve([testProfile])
+      pendingRevalidation = deferred<readonly AssistantProfile[]>()
+      return pendingRevalidation.promise
+    })
+
+    let activeCatalog: ModelCatalog = catalog
+    const modelCatalog = vi.fn(async () => ({ ok: true as const, value: activeCatalog }))
+
+    const { slots, view: firstVisit } = await mountBench(
+      {
+        listProfiles,
+        listTeams: async () => [testTeam],
+        listSeats: async () => testSeats,
+        updateProfile: async () => testProfile,
+        updateTeam: async () => testTeam,
+      },
+      { session: { modelCatalog } },
+    )
+
+    // First visit populates the warm profile/team cache and loads the initial model catalog.
+    fireEvent.click((await screen.findAllByText(zh.details))[0]!)
+    await vi.waitFor(() => {
+      const select = screen.getByTestId('profile-model-select').textContent
+      expect(select).toContain('DeepSeek Chat')
+      expect(select).toContain('DeepSeek Reasoner')
+    })
+    firstVisit.unmount()
+
+    // Provider settings change while the user is away from AI Employees.
+    activeCatalog = {
+      default: { provider: 'deepseek', model: 'deepseek-chat' },
+      routableProviders: ['deepseek'],
+      groups: [{
+        id: 'deepseek',
+        name: 'DeepSeek',
+        models: [
+          { id: 'deepseek-chat', name: 'DeepSeek Chat' },
+          { id: 'current-flash', name: 'Current Flash' },
+        ],
+      }],
+      failures: [],
+    }
+
+    // Warm revisit renders cached employees immediately while revalidating profiles in background,
+    // and opening the profile drawer fetches the authoritative new model catalog.
+    const secondVisit = render(<>{slots.renderSlot('root', {})}</>)
+    expect(screen.getByText(testProfile.name)).toBeTruthy()
+    expect(screen.queryByText(zh.loadingProfiles)).toBeNull()
+    fireEvent.click(screen.getAllByText(zh.details)[0]!)
+    await vi.waitFor(() => {
+      const select = screen.getByTestId('profile-model-select').textContent
+      expect(select).toContain('Current Flash')
+      expect(select).not.toContain('DeepSeek Reasoner')
+    })
+    await act(async () => { pendingRevalidation!.resolve([testProfile]) })
+
+    // Close profile drawer and enter team view, let its initial fetch settle, then change catalog before opening the team editor.
+    fireEvent.click(screen.getByLabelText(zh.cancel))
+    fireEvent.click(screen.getAllByText(zh.details)[1]!)
+    expect(await screen.findByTestId('edit-team-button')).toBeTruthy()
+    await act(async () => {})
+    activeCatalog = {
+      default: { provider: 'deepseek', model: 'deepseek-chat' },
+      routableProviders: ['deepseek'],
+      groups: [{
+        id: 'deepseek',
+        name: 'DeepSeek',
+        models: [
+          { id: 'deepseek-chat', name: 'DeepSeek Chat' },
+          { id: 'next-ultra', name: 'Next Ultra' },
+        ],
+      }],
+      failures: [],
+    }
+    fireEvent.click(screen.getByTestId('edit-team-button'))
+    await vi.waitFor(() => {
+      const select = screen.getByTestId('seat-model-select-drafter').textContent
+      expect(select).toContain('Next Ultra')
+      expect(select).not.toContain('Current Flash')
+    })
+    secondVisit.unmount()
+  })
+
+  it('coalesces concurrent model reads, cleans up after errors, and isolates invalidated in-flight reads', async () => {
+    const firstPending = deferred<{ ok: true; value: ModelCatalog }>()
+    const secondPending = deferred<{ ok: true; value: ModelCatalog }>()
+    const updatedCatalog: ModelCatalog = {
+      default: { provider: 'deepseek', model: 'current-flash' },
+      routableProviders: ['deepseek'],
+      groups: [{
+        id: 'deepseek',
+        name: 'DeepSeek',
+        models: [{ id: 'current-flash', name: 'Current Flash' }],
+      }],
+      failures: [],
+    }
+    let catalogAttempt = 0
+    const modelCatalog = vi.fn(() => {
+      catalogAttempt += 1
+      if (catalogAttempt === 1) return firstPending.promise
+      if (catalogAttempt === 2) return secondPending.promise
+      if (catalogAttempt === 3) return Promise.reject(new Error('catalog offline'))
+      return Promise.resolve({ ok: true as const, value: updatedCatalog })
+    })
+
+    const ctx = new Context()
+    contexts.push(ctx)
+    const locale = new LocaleRuntime(ctx)
+    locale.setLocale('zh')
+    ctx.provide('locale', locale)
+    ctx.provide('remote', { session: { modelCatalog } })
+    interface SlotMeta { name: string; key?: string; id?: string; inject?: () => Record<string, unknown> }
+    const registered = new Map<string, { meta: SlotMeta; component: React.ComponentType<Record<string, unknown>> }>()
+    ctx.provide('slots', {
+      inject: (_name: string, factory: () => () => void) => factory(),
+      register: (meta: SlotMeta, component: React.ComponentType<Record<string, unknown>>) => {
+        registered.set(`${meta.name}:${meta.key ?? meta.id ?? ''}`, { meta, component })
+        return () => { registered.delete(`${meta.name}:${meta.key ?? meta.id ?? ''}`) }
+      },
+    })
+
+    const dispose = await mountAssistantsUi(ctx, {
+      listProfiles: async () => [testProfile],
+      listTeams: async () => [],
+      listSeats: async () => [],
+      updateProfile: async () => testProfile,
+    })
+    try {
+      const injected = (registered.get('main:assistants')!.meta['inject'] as () => Record<string, unknown>)()
+      const loadModels = injected['loadModels'] as () => Promise<readonly { id: string; name: string; provider: string }[]>
+      const onUpdateProfile = injected['onUpdateProfile'] as (
+        id: AssistantProfileId,
+        opt: UpdateAssistantProfileOptions,
+      ) => Promise<AssistantProfile | undefined>
+
+      // Concurrent reads share one in-flight request.
+      const r1 = loadModels()
+      const r2 = loadModels()
+      expect(modelCatalog).toHaveBeenCalledTimes(1)
+
+      // A catalog invalidation clears in-flight ownership so the next read fetches freshly.
+      await onUpdateProfile(testProfile.id, { responsibility: 'updated' })
+      const r3 = loadModels()
+      const r4 = loadModels()
+      expect(modelCatalog).toHaveBeenCalledTimes(2)
+
+      // Late completion of the superseded read must neither poison any cache nor clear r3/r4's in-flight slot.
+      firstPending.resolve({ ok: true, value: catalog })
+      expect((await r1).map(m => m.name)).toContain('DeepSeek Reasoner')
+      expect((await r2).map(m => m.name)).toContain('DeepSeek Reasoner')
+      const r5 = loadModels()
+      expect(modelCatalog).toHaveBeenCalledTimes(2)
+
+      secondPending.resolve({ ok: true, value: updatedCatalog })
+      expect(await r3).toEqual([{ id: 'current-flash', name: 'Current Flash', provider: 'deepseek' }])
+      expect(await r4).toEqual([{ id: 'current-flash', name: 'Current Flash', provider: 'deepseek' }])
+      expect(await r5).toEqual([{ id: 'current-flash', name: 'Current Flash', provider: 'deepseek' }])
+
+      // Errors clear the in-flight slot so a follow-up read recovers cleanly.
+      await expect(loadModels()).rejects.toThrow('catalog offline')
+      expect(await loadModels()).toEqual([{ id: 'current-flash', name: 'Current Flash', provider: 'deepseek' }])
+      expect(modelCatalog).toHaveBeenCalledTimes(4)
+    } finally {
+      await dispose()
+    }
+  })
 })
