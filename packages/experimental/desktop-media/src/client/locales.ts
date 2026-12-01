@@ -9,8 +9,11 @@ export type MediaKey = keyof typeof zh
 /** Chinese desktop copy. */
 export const zh = {
   'shortcut.video': '做视频',
+  'shortcut.videoHint': '分镜与短视频生成',
   'shortcut.speech': '做配音',
+  'shortcut.speechHint': '旁白与多音色配音',
   'shortcut.clone': '克隆声音',
+  'shortcut.cloneHint': '上传样音克隆音色',
   'works.button': '作品',
   'works.title': '作品',
   'works.close': '关闭作品',
@@ -69,8 +72,11 @@ export const zh = {
 /** English fallback. */
 export const en = {
   'shortcut.video': 'Make video',
+  'shortcut.videoHint': 'Short video creation',
   'shortcut.speech': 'Make voiceover',
+  'shortcut.speechHint': 'Voiceover synthesis',
   'shortcut.clone': 'Clone voice',
+  'shortcut.cloneHint': 'Clone a voice sample',
   'works.button': 'Works',
   'works.title': 'Works',
   'works.close': 'Close works',

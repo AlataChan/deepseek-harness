@@ -4,6 +4,7 @@ import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from '
 import type {
   AssistantProfile,
   AssistantProfileId,
+  InstitutionSquadInspection,
   ListMemoryOptions,
   MemoryEntry,
   MemoryEntryId,
@@ -15,7 +16,7 @@ import type {
   UpdateAssistantProfileOptions,
 } from '@deepseek-ai/dsh-experimental-assistant-registry'
 import type { PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
-import type { AssistantModelOption } from './models.ts'
+import type { AssistantModelOption, LoadModelsOptions, ModelCatalogStatus } from './models.ts'
 import { NS } from './locales.ts'
 import { AssistantDetailDrawer } from './AssistantDetailDrawer.tsx'
 import { TeamCreationModal, type CreateTeamPayload } from './TeamCreationModal.tsx'
@@ -33,8 +34,13 @@ export interface AssistantDirectoryInjected {
   } | undefined
   loadProfiles: () => Promise<readonly AssistantProfile[]>
   loadTeams: () => Promise<readonly TeamDefinition[]>
+  getCachedProfiles?: (() => readonly AssistantProfile[] | undefined) | undefined
+  getCachedTeams?: (() => readonly TeamDefinition[] | undefined) | undefined
   loadSeats: (teamId: TeamDefinitionId) => Promise<readonly TeamSeat[]>
-  loadModels: () => Promise<readonly AssistantModelOption[]>
+  loadModels: (signal?: AbortSignal, options?: LoadModelsOptions) => Promise<readonly AssistantModelOption[]>
+  loadInstitutionInspections?: (() => Promise<readonly InstitutionSquadInspection[]>) | undefined
+  onAdoptSquad?: ((squadId: 'document' | 'case' | 'comms') => Promise<void>) | undefined
+  onRepairSquad?: ((squadId: 'document' | 'case' | 'comms') => Promise<void>) | undefined
   onCreateProfile: (data: { name: string; responsibility?: string; instructions?: string; avatar?: string }) => Promise<void>
   onStartChat: (profileId: AssistantProfileId) => Promise<void>
   onDeleteProfile?: ((id: AssistantProfileId, revision: number) => Promise<void>) | undefined
@@ -79,8 +85,13 @@ export function AssistantDirectory({
   teamRequest,
   loadProfiles,
   loadTeams,
+  getCachedProfiles,
+  getCachedTeams,
   loadSeats,
   loadModels,
+  loadInstitutionInspections,
+  onAdoptSquad,
+  onRepairSquad,
   onCreateProfile,
   onStartChat,
   onArchiveProfile,
@@ -116,10 +127,14 @@ export function AssistantDirectory({
   const [deleting, setDeleting] = useState(false)
   const [deleteError, setDeleteError] = useState('')
   const [deleteTarget, setDeleteTarget] = useState<{ kind: 'profile'; value: AssistantProfile } | { kind: 'team'; value: TeamDefinition }>()
-  const [profiles, setProfiles] = useState<readonly AssistantProfile[]>([])
-  const [teams, setTeams] = useState<readonly TeamDefinition[]>([])
+  const initialCachedProfiles = getCachedProfiles?.()
+  const [profiles, setProfiles] = useState<readonly AssistantProfile[]>(() => initialCachedProfiles ?? [])
+  const [profilesVerified, setProfilesVerified] = useState(false)
+  const [teams, setTeams] = useState<readonly TeamDefinition[]>(() => getCachedTeams?.() ?? [])
   const [seatsByTeam, setSeatsByTeam] = useState<ReadonlyMap<TeamDefinitionId, readonly TeamSeat[]>>(new Map())
+  const [inspections, setInspections] = useState<readonly InstitutionSquadInspection[]>([])
   const [models, setModels] = useState<readonly AssistantModelOption[]>([])
+  const [modelsStatus, setModelsStatus] = useState<ModelCatalogStatus>('loading')
   const [showCreateForm, setShowCreateForm] = useState(false)
   const [showTeamModal, setShowTeamModal] = useState(false)
   const [selectedTeamId, setSelectedTeamId] = useState<TeamDefinitionId | null>(null)
@@ -144,35 +159,103 @@ export function AssistantDirectory({
     finally { pendingActions.current.delete(key) }
   }
   const refreshGeneration = useRef(0)
+  const modelsGeneration = useRef(0)
+  const activeModelRequest = useRef<{ controller: AbortController; fresh: boolean } | null>(null)
+  const mounted = useRef(true)
+
+  useEffect(() => {
+    mounted.current = true
+    return () => {
+      mounted.current = false
+      modelsGeneration.current++
+      activeModelRequest.current?.controller.abort()
+      activeModelRequest.current = null
+    }
+  }, [])
+
+  const refreshModels = useCallback((options?: LoadModelsOptions) => {
+    const fresh = options?.fresh === true
+    if (!fresh && activeModelRequest.current?.fresh) return
+    activeModelRequest.current?.controller.abort()
+    const controller = new AbortController()
+    const request = { controller, fresh }
+    activeModelRequest.current = request
+    const generation = ++modelsGeneration.current
+    setModelsStatus('loading')
+    setModelsError('')
+    void (async () => {
+      try {
+        const nextModels = await loadModels(controller.signal, options)
+        if (mounted.current && !controller.signal.aborted && generation === modelsGeneration.current) {
+          setModels(nextModels)
+          setModelsStatus('ready')
+        }
+      } catch (error) {
+        if (mounted.current && !controller.signal.aborted && generation === modelsGeneration.current) {
+          setModels([])
+          setModelsStatus('error')
+          setModelsError(String(error instanceof Error ? error.message : error))
+        }
+      } finally {
+        if (activeModelRequest.current === request) activeModelRequest.current = null
+      }
+    })()
+  }, [loadModels])
 
   const refresh = useCallback(async () => {
     const generation = ++refreshGeneration.current
+    const modelGenAtStart = modelsGeneration.current
     setProfilesLoading(true)
     setProfilesError('')
     setTeamsError('')
+    // Queue profiles first so primary directory rows lead transport and Host scheduling.
+    const profilesRequest = loadProfiles()
     const readTeams = async () => {
       try {
         const nextTeams = await loadTeams()
-        const seatLists = await Promise.allSettled(nextTeams.map(team => loadSeats(team.id)))
         if (generation !== refreshGeneration.current) return
         setTeams(nextTeams)
-        setSeatsByTeam(new Map(nextTeams.map((team, index) => { const result = seatLists[index]; return [team.id, result?.status === 'fulfilled' ? result.value : []] })))
+        const seatLists = await Promise.allSettled(nextTeams.map(team => loadSeats(team.id)))
+        if (generation !== refreshGeneration.current) return
+        setSeatsByTeam(new Map(nextTeams.map((team, index) => {
+          const result = seatLists[index]
+          return [team.id, result?.status === 'fulfilled' ? result.value : []]
+        })))
         if (seatLists.some(result => result.status === 'rejected')) setTeamsError('seats')
       } catch (error) {
         if (generation === refreshGeneration.current) setTeamsError(String(error instanceof Error ? error.message : error))
       }
     }
-    const teamsRequest = readTeams()
-    try {
-      const nextProfiles = await loadProfiles()
-      if (generation === refreshGeneration.current) setProfiles(nextProfiles)
-    } catch (error) {
-      if (generation === refreshGeneration.current) setProfilesError(String(error instanceof Error ? error.message : error))
-    } finally {
-      if (generation === refreshGeneration.current) setProfilesLoading(false)
-      await teamsRequest
+    const readInspections = async () => {
+      if (!loadInstitutionInspections) return
+      try {
+        const nextInspections = await loadInstitutionInspections()
+        if (generation === refreshGeneration.current) setInspections(nextInspections)
+      } catch {
+        // Institution inspection is an optional enrichment; failures leave base teams and profiles intact.
+      }
     }
-  }, [loadProfiles, loadSeats, loadTeams])
+    void readTeams()
+    try {
+      const nextProfiles = await profilesRequest
+      if (generation === refreshGeneration.current) {
+        setProfiles(nextProfiles)
+        setProfilesVerified(true)
+      }
+    } catch (error) {
+      if (generation === refreshGeneration.current) {
+        setProfilesVerified(false)
+        setProfilesError(String(error instanceof Error ? error.message : error))
+      }
+    } finally {
+      if (generation === refreshGeneration.current) {
+        setProfilesLoading(false)
+        // Defer secondary disk-scanning inspection and model catalog until profiles settle.
+        void readInspections()
+        if (modelsGeneration.current === modelGenAtStart) refreshModels()
+      }
+    }
+  }, [loadInstitutionInspections, loadProfiles, loadSeats, loadTeams, refreshModels])
 
   useEffect(() => {
     void refresh()
@@ -180,18 +263,14 @@ export function AssistantDirectory({
   }, [refresh])
 
   useEffect(() => {
-    let active = true
-    setModelsError('')
-    void (async () => {
-      try {
-        const nextModels = await loadModels()
-        if (active) setModels(nextModels)
-      } catch (error) {
-        if (active) setModelsError(String(error instanceof Error ? error.message : error))
-      }
-    })()
-    return () => { active = false }
-  }, [loadModels])
+    if (detailProfileId === null && selectedTeamId === null) return
+    refreshModels({ fresh: true })
+    return () => {
+      modelsGeneration.current++
+      activeModelRequest.current?.controller.abort()
+      activeModelRequest.current = null
+    }
+  }, [detailProfileId, refreshModels, selectedTeamId])
 
   const handleCreate = async () => {
     if (!name.trim() || submitting) return
@@ -299,9 +378,25 @@ export function AssistantDirectory({
         </div>
       </header>
 
-      {profilesError && <p role="alert">{t('profilesLoadFailed')}: {profilesError}</p>}
+      {profilesError && (
+        <p role="alert">
+          {t('profilesLoadFailed')}: {profilesError}{' '}
+          <button
+            type="button"
+            className={css.secondaryButton}
+            disabled={profilesLoading}
+            onClick={() => { void refresh() }}
+          >
+            {t('selectorRetry')}
+          </button>
+        </p>
+      )}
       {teamsError && <p role="alert">{t('teamsLoadFailed')}: {teamsError}</p>}
-      {modelsError && <p role="alert">{t('modelsLoadFailed')}: {modelsError}</p>}
+      {modelsError && (
+        <p role="alert">
+          {modelsError === t('modelsLoadFailed') ? t('modelsLoadFailed') : `${t('modelsLoadFailed')}: ${modelsError}`}
+        </p>
+      )}
       {actionFailed && <p role="alert">{t('operationFailed')}</p>}
       {saveError && <p role="alert">{t('saveFailed')}: {saveError}</p>}
 
@@ -361,14 +456,12 @@ export function AssistantDirectory({
         </form>
       )}
 
-      {!selectedTeamId && (activeProfiles.length === 0 && profilesLoading ? <p>{t('loadingProfiles')}</p> : activeProfiles.length === 0 && !profilesError ? (
-        <div className={css.emptyState}>{t('empty')}</div>
-      ) : (
+      {!selectedTeamId && (activeProfiles.length > 0 ? (
         <div className={css.grid}>
           {activeProfiles.map(profile => (
             <article key={profile.id} className={css.card}>
               <div className={css.cardHeader}>
-                <EntityAvatar name={profile.name} avatar={profile.avatar} />
+                <EntityAvatar name={profile.name} identity={profile.id} avatar={profile.avatar} />
                 <div className={css.cardMeta}>
                   <span className={css.cardName}>{profile.name}</span>
                   {profile.archivedAt !== undefined && <span className={css.cardBadge}>{t('archivedEntity')}</span>}
@@ -418,7 +511,11 @@ export function AssistantDirectory({
             </article>
           ))}
         </div>
-      ))}
+      ) : profilesLoading ? (
+        <p>{t('loadingProfiles')}</p>
+      ) : !profilesError && profilesVerified ? (
+        <div className={css.emptyState}>{t('empty')}</div>
+      ) : null)}
 
       {selectedTeam && (
         <div style={{ marginTop: '24px' }}>
@@ -436,6 +533,8 @@ export function AssistantDirectory({
             seats={seatsByTeam.get(selectedTeam.id) ?? []}
             profiles={profiles}
             models={models}
+            modelsStatus={modelsStatus}
+            onRefreshModels={() => { refreshModels({ fresh: true }) }}
             renderRoom={renderRoom}
             onSaveTeam={async (updates) => { await onSaveTeam?.(selectedTeam.id, selectedTeam.revision, updates); await refresh() }}
             onUpdateSeat={onUpdateSeat}
@@ -460,31 +559,147 @@ export function AssistantDirectory({
         <div style={{ marginTop: '24px' }}>
           <h2 style={{ fontSize: '16px', fontWeight: 500, marginBottom: '12px' }}>{t('teamTemplates')}</h2>
           <div className={css.grid}>
-            {teams.filter(team => team.deletedAt === undefined && (showArchived || !team.archivedAt)).map(team => (
-              <article key={team.id} className={css.card}>
-                <div className={css.cardHeader}>
-                  <EntityAvatar name={team.name} avatar={team.avatar} />
-                  <div className={css.cardMeta}>
-                    <span className={css.cardName}>{team.name}</span>
-                    {team.archivedAt !== undefined && <span className={css.cardBadge}>{t('archivedEntity')}</span>}
-                    {team.description && <span className={css.cardBadge}>{team.description}</span>}
+            {teams.filter(team => team.deletedAt === undefined && (showArchived || !team.archivedAt)).map((team) => {
+              const inspection = inspections.find(i => i.adoptedTeamId === team.id)
+              const owner = inspection?.leadWorkspaceTitle ?? inspection?.leadWorkspacePath
+              const needsRepair = inspection?.classification === 'repair_needed' || inspection?.classification === 'partial_adoption'
+              return (
+                <article key={team.id} className={css.card}>
+                  <div className={css.cardHeader}>
+                    <EntityAvatar name={team.name} identity={team.id} avatar={team.avatar} team />
+                    <div className={css.cardMeta}>
+                      <span className={css.cardName}>{team.name}</span>
+                      {team.archivedAt !== undefined && <span className={css.cardBadge}>{t('archivedEntity')}</span>}
+                      {inspection?.classification === 'adopted' && (
+                        <span className={css.cardBadge}>{t('adoptedBadge')}</span>
+                      )}
+                      {needsRepair && <span className={css.cardBadge}>{t('repairNeededBadge')}</span>}
+                      {owner !== undefined && (
+                        <span className={css.cardBadge}>{t('workspaceOwnerLabel')}: {owner}</span>
+                      )}
+                      {team.description && <span className={css.cardBadge}>{team.description}</span>}
+                    </div>
                   </div>
-                </div>
-                <footer className={css.cardActions}>
-                  <button
-                    type="button"
-                    className={css.primaryButton}
-                    onClick={() => { setSelectedTeamId(team.id) }}
-                  >
-                    {t('details')}
-                  </button>
-                  {onArchiveTeam && !team.archivedAt && <button type="button" className={css.secondaryButton}
-                    onClick={() => { void runAction(`archive-team:${team.id}`, async () => { await onArchiveTeam(team.id); await refresh() }) }}>{t('archiveTeam')}</button>}
-                  {onDeleteTeam && <button type="button" className={css.secondaryButton} data-testid={`delete-team-${team.id}`}
-                    onClick={() => { requestDelete({ kind: 'team', value: team }) }}>{t('deletePermanently')}</button>}
-                </footer>
-              </article>
-            ))}
+                  <footer className={css.cardActions}>
+                    {!needsRepair && (
+                      <button
+                        type="button"
+                        className={css.primaryButton}
+                        onClick={() => { setSelectedTeamId(team.id) }}
+                      >
+                        {t('details')}
+                      </button>
+                    )}
+                    {needsRepair && onRepairSquad && (
+                      <button
+                        type="button"
+                        className={css.primaryButton}
+                        data-testid={`repair-squad-${inspection.squadId}`}
+                        onClick={() => { void runAction(`repair:${inspection.squadId}`, async () => { await onRepairSquad(inspection.squadId); await refresh() }) }}
+                      >
+                        {t('repairAdoption')}
+                      </button>
+                    )}
+                    {onArchiveTeam && !team.archivedAt && <button type="button" className={css.secondaryButton}
+                      onClick={() => { void runAction(`archive-team:${team.id}`, async () => { await onArchiveTeam(team.id); await refresh() }) }}>{t('archiveTeam')}</button>}
+                    {onDeleteTeam && <button type="button" className={css.secondaryButton} data-testid={`delete-team-${team.id}`}
+                      onClick={() => { requestDelete({ kind: 'team', value: team }) }}>{t('deletePermanently')}</button>}
+                  </footer>
+                </article>
+              )
+            })}
+          </div>
+        </div>
+      )}
+
+      {!selectedTeamId && inspections.some((insp) => {
+        const renderedInTeams = insp.adoptedTeamId !== undefined
+          && teams.some(team => team.deletedAt === undefined && team.id === insp.adoptedTeamId)
+        return !renderedInTeams
+      }) && (
+        <div style={{ marginTop: '24px' }}>
+          <h2 style={{ fontSize: '16px', fontWeight: 500, marginBottom: '12px' }}>{t('standingSquadsTitle')}</h2>
+          <div className={css.grid}>
+            {inspections.filter((insp) => {
+              const renderedInTeams = insp.adoptedTeamId !== undefined
+                && teams.some(team => team.deletedAt === undefined && team.id === insp.adoptedTeamId)
+              return !renderedInTeams
+            }).map((insp) => {
+              const owner = insp.leadWorkspaceTitle ?? insp.leadWorkspacePath
+              return (
+                <article key={`squad-${insp.squadId}`} className={css.card} data-testid={`institution-squad-${insp.squadId}`}>
+                  <div className={css.cardHeader}>
+                    <EntityAvatar name={insp.displayName} identity={insp.squadId} team />
+                    <div className={css.cardMeta}>
+                      <span className={css.cardName}>{insp.displayName}</span>
+                      <span className={css.cardBadge}>
+                        {insp.classification === 'repair_needed' || insp.classification === 'partial_adoption'
+                          ? t('repairNeededBadge')
+                          : insp.classification === 'adoptable'
+                            ? t('adoptableBadge')
+                            : t('unprovisionedBadge')}
+                      </span>
+                      {owner !== undefined && (
+                        <span className={css.cardBadge}>{t('workspaceOwnerLabel')}: {owner}</span>
+                      )}
+                    </div>
+                  </div>
+                  {insp.seats.length > 0 && insp.classification !== 'unprovisioned' && (
+                    <ul style={{ fontSize: '12px', margin: '6px 0', paddingLeft: '16px' }}>
+                      {insp.seats.map((s) => {
+                        const resolvedNext = s.effectiveRoute ?? s.descriptorRoute
+                        const nextText = resolvedNext
+                          ? `${resolvedNext.provider}/${resolvedNext.model}`
+                          : t('routeUnknown')
+                        const actualText = s.lastActualRoute
+                          ? `${s.lastActualRoute.provider}/${s.lastActualRoute.model}`
+                          : t('routeUnknown')
+                        return (
+                          <li key={s.name}>
+                            {s.title} ({s.name}) · {t('nextRouteLabel')}: {nextText} · {t('actualRouteLabel')}: {actualText}
+                            {s.pendingCatalogDiffers && s.catalogRoute !== undefined
+                              ? ` · ${t('legacyCatalogRouteLabel')}: ${s.catalogRoute.provider}/${s.catalogRoute.model}`
+                              : ''}
+                          </li>
+                        )
+                      })}
+                    </ul>
+                  )}
+                  <footer className={css.cardActions}>
+                    {(insp.classification === 'adoptable') && onAdoptSquad && (
+                      <button
+                        type="button"
+                        className={css.primaryButton}
+                        data-testid={`adopt-squad-${insp.squadId}`}
+                        onClick={() => { void runAction(`adopt:${insp.squadId}`, async () => { await onAdoptSquad(insp.squadId); await refresh() }) }}
+                      >
+                        {t('adoptSquad')}
+                      </button>
+                    )}
+                    {(insp.classification === 'repair_needed' || insp.classification === 'partial_adoption') && onRepairSquad && (
+                      <button
+                        type="button"
+                        className={css.primaryButton}
+                        data-testid={`repair-squad-${insp.squadId}`}
+                        onClick={() => { void runAction(`repair:${insp.squadId}`, async () => { await onRepairSquad(insp.squadId); await refresh() }) }}
+                      >
+                        {t('repairAdoption')}
+                      </button>
+                    )}
+                    {insp.classification === 'unprovisioned' && onCreateTeam && (
+                      <button
+                        type="button"
+                        className={css.secondaryButton}
+                        data-testid={`create-template-${insp.squadId}`}
+                        onClick={() => { setShowTeamModal(true) }}
+                      >
+                        {t('createFromTemplate')}
+                      </button>
+                    )}
+                  </footer>
+                </article>
+              )
+            })}
           </div>
         </div>
       )}
@@ -510,6 +725,8 @@ export function AssistantDirectory({
           onClose={() => { setDetailProfileId(null) }}
           profile={detailProfile}
           availableModels={models}
+          modelsStatus={modelsStatus}
+          onRetryModels={() => { refreshModels({ fresh: true }) }}
           onUpdateProfile={handleUpdateProfile}
           loadMemories={loadMemories}
           onSaveMemory={onSaveMemory}

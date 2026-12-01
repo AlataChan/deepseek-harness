@@ -524,6 +524,32 @@
   line-height: 1.4;
 }
 
+.roomToolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  justify-content: space-between;
+}
+
+.roomTheme {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--dsw-alias-label-secondary);
+  font-size: 12px;
+}
+
+.roomTheme select {
+  max-width: 100%;
+  padding: 3px 7px;
+  border: 1px solid var(--dsw-alias-border-l2);
+  border-radius: 8px;
+  background: var(--dsw-alias-bg-base);
+  color: var(--dsw-alias-label-primary);
+  font: inherit;
+}
+
 .topologyCanvas {
   position: relative;
   border: 0.5px solid var(--dsw-alias-border-l2);
@@ -533,6 +559,17 @@
   container-type: inline-size;
 }
 
+.roomLayout {
+  display: grid;
+  min-width: 0;
+  align-items: start;
+}
+
+@container (min-width: 440px) {
+  .roomLayout { grid-template-columns: minmax(0, 1fr) minmax(132px, 25%); }
+  .roomDetails { align-self: stretch; }
+}
+
 .topologyScene {
   position: relative;
   width: 100%;
@@ -540,162 +577,238 @@
   isolation: isolate;
 }
 
-.roomEnvironment {
+.roomEnvironment, .topologySvg {
   position: absolute;
   inset-inline: 0;
-  height: 640px;
-  overflow: hidden;
+  width: 100%;
   pointer-events: none;
 }
 
+.roomEnvironment { overflow: hidden; }
+
+.roomScenery {
+  position: absolute;
+  inset: 0;
+}
+
 .roomBackground {
+  display: block;
   width: 100%;
   height: 100%;
   object-fit: cover;
-  opacity: 0.76;
 }
 
 .roomTable {
   position: absolute;
   width: 68%;
-  height: 320px;
+  height: 54%;
   object-fit: contain;
   left: 16%;
-  top: 185px;
+  top: 38%;
 }
 
 .topologySvg {
-  position: absolute;
-  inset: 0 0 auto;
+  inset-block-start: 0;
+  height: 100%;
   z-index: 4;
-  width: 100%;
-  pointer-events: none;
 }
 
 .topologyNode {
   position: absolute;
   z-index: 5;
-  box-sizing: border-box;
-  width: min(190px, 38%);
-  height: 220px;
+  display: grid;
+  justify-items: center;
+  width: 23%;
+  padding: 0;
+  border: 0;
+  border-radius: 9px;
+  background: transparent;
   color: var(--dsw-alias-label-primary);
-  transform: translateX(-50%);
+  transform: translate(-50%, -50%);
+  cursor: pointer;
 }
 
-.roomNameplate {
-  position: relative;
-  z-index: 5;
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  --dsw-elevation-stroke-color: var(--dsw-alias-border-l2);
+.topologyNode[data-role='lead'] { width: 16%; }
 
-  min-height: 88px;
-  padding: 10px;
-  border: 0;
-  border-radius: 14px;
-  background: var(--dsw-alias-bg-base);
-  box-shadow: var(--dsw-elevation-soft);
+.topologyNode:focus-visible {
+  outline: 2px solid var(--dsw-alias-link);
+  outline-offset: 3px;
 }
 
 .roomWorker {
-  position: absolute;
-  top: 102px;
-  left: 50%;
-  width: min(128px, 100%);
-  height: 150px;
+  display: block;
+  width: 100%;
+  height: auto;
+  max-height: 130px;
   object-fit: contain;
-  transform: translateX(-50%);
+  pointer-events: none;
+  filter: drop-shadow(0 4px 3px rgb(0 0 0 / 0.26));
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  [data-room-depth='coastal'] {
+    --room-camera-easing: cubic-bezier(0.22, 0.61, 0.36, 1);
+  }
+
+  [data-room-depth='coastal'] .roomScenery[data-room-scenery='main'] {
+    translate: calc(var(--room-pointer-x, 0) * -1.5px) calc(var(--room-pointer-y, 0) * -1.5px);
+    scale: 1.035;
+    transition: translate 280ms var(--room-camera-easing),
+      scale 440ms var(--room-camera-easing), transform-origin 440ms var(--room-camera-easing);
+  }
+
+  [data-room-depth='coastal'] .roomScenery[data-room-focused] { scale: 1.065; }
+
+  [data-room-depth='coastal'] .topologyNode[data-room-plane] .roomWorker {
+    --room-seat-depth: 3px;
+    translate: calc(var(--room-pointer-x, 0) * var(--room-seat-depth))
+      calc(var(--room-pointer-y, 0) * var(--room-seat-depth) * 0.6);
+    scale: 1;
+    transform-origin: center bottom;
+    transition: translate 280ms var(--room-camera-easing), scale 440ms var(--room-camera-easing);
+  }
+
+  [data-room-depth='coastal'] .topologyNode[data-room-plane='front'] .roomWorker { --room-seat-depth: 7px; }
+  [data-room-depth='coastal'] .topologyNode[data-room-focused] .roomWorker { scale: 1.065; }
+}
+
+.roomWorker[data-room-mirror] { transform: scaleX(-1); }
+
+.roomWorker[data-room-pose='coordinator']:not([data-room-character='host']) {
+  clip-path: inset(0 0 42%);
+  transform: translateY(16%);
+}
+
+.roomMascot {
+  position: absolute;
+  width: 12%;
+  left: 51%;
+  top: 32%;
+}
+
+.roomActivity {
+  position: absolute;
+  inset-block-start: 1px;
+  inset-inline-end: -3px;
+  display: grid;
+  place-items: center;
+  width: 20px;
+  height: 20px;
+  border: 1px solid var(--dsw-alias-border-l2);
+  border-radius: 50%;
+  background: var(--dsw-alias-bg-base);
+  color: var(--dsw-alias-label-primary);
   pointer-events: none;
 }
 
-.topologyNode[data-role='lead'] .roomWorker {
-  top: 150px;
+.topologyNode[data-seat-position='2'] .roomActivity { inset-inline: -5px auto; }
+
+.roomActivity[data-room-activity='completed'] { color: var(--dsw-alias-state-success-primary); }
+
+@media (prefers-reduced-motion: no-preference) {
+  [data-reduce-motion='false'] .roomActivity[data-room-activity='working'] {
+    animation: room-working 2.4s ease-in-out infinite;
+  }
+
+  [data-reduce-motion='false'] .roomActivity[data-room-recent] {
+    animation: room-completed 480ms ease-out both;
+  }
 }
 
-.topologyNode[data-seat-side='right'] .roomWorker {
-  transform: translateX(-50%) scaleX(-1);
+@keyframes room-working {
+  50% { opacity: 0.62; }
 }
 
-@container (max-width: 420px) {
-  .roomNameplate { padding: 8px; gap: 6px; }
-  .roomNameplate > .avatar { width: 26px; height: 26px; }
-  .topologyMemberHeading { flex-wrap: wrap; }
-
+@keyframes room-completed {
+  from { opacity: 0; scale: 0.82; }
+  to { opacity: 1; scale: 1; }
 }
 
-.topologyMemberHeading > strong {
-  flex-basis: 100%;
-  max-width: 100%;
-  overflow: hidden;
-  font-size: 13px;
-  font-weight: 500;
-  white-space: nowrap;
-  text-overflow: ellipsis;
-}
-
-.topologyNode[data-role='lead'] .roomNameplate {
-  --dsw-elevation-stroke-color: color-mix(in srgb, var(--dsw-alias-state-success-primary) 45%, var(--dsw-alias-border-l2));
-}
-
-.topologyNode[data-status='failed'] .roomNameplate {
-  --dsw-elevation-stroke-color: var(--dsw-alias-state-error-primary);
-}
-
-.topologyRole {
-  box-sizing: border-box;
-  max-width: 100%;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  color: var(--dsw-alias-label-secondary);
-  background: var(--dsw-alias-fill-l2);
-  border-radius: 6px;
-  padding: 2px 4px;
-  font-size: 10px;
-  white-space: nowrap;
-}
-
-.topologyNode[data-role='lead'] .topologyRole {
-  box-sizing: border-box;
-  max-width: 100%;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  color: var(--dsw-alias-state-success-primary);
-}
-
-.topologyModel,
-.topologyTask {
-  max-width: 100%;
-  overflow: hidden;
-  color: var(--dsw-alias-label-secondary);
-  font-size: 10px;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.topologyMemberState {
-  display: flex;
+.roomNameplate {
+  display: inline-flex;
   align-items: center;
-  gap: 5px;
-  color: var(--dsw-alias-label-secondary);
-  font-size: 11px;
-}
-
-.topologyTask {
-  position: absolute;
-  top: 130px;
-  left: 5%;
-  z-index: 5;
-  box-sizing: border-box;
-  max-width: 90%;
-  --dsw-elevation-stroke-color: var(--dsw-alias-border-l2);
-
-  padding: 6px 8px;
-  border: 0;
-  border-radius: 8px;
+  gap: 4px;
+  min-width: 0;
+  max-width: 100%;
+  padding: 2px 6px;
+  border: 1px solid var(--dsw-alias-border-l2);
+  border-radius: 12px;
   background: var(--dsw-alias-bg-base);
   color: var(--dsw-alias-label-primary);
-  box-shadow: var(--dsw-elevation-soft);
+  font-size: 11px;
+  font-weight: 500;
+}
+
+.topologyNode[data-seat-position='1'] .roomNameplate { position: relative; left: -24%; }
+.topologyNode[data-seat-position='2'] .roomNameplate { position: relative; left: 24%; }
+
+.topologyNode[data-room-plane='back']:is([data-seat-position='1'], [data-seat-position='2']) {
+  width: 18%;
+}
+
+.topologyNode[data-room-plane='back']:is([data-seat-position='1'], [data-seat-position='2']) .roomNameplate {
+  box-sizing: border-box;
+  left: 0;
+}
+
+.roomNameplate > span:last-child {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.topologyNode[aria-pressed='true'] .roomNameplate,
+.topologyNodeActive .roomNameplate {
+  border-color: var(--dsw-alias-state-success-primary);
+}
+
+.roomDetails {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px;
+  background: var(--dsw-alias-bg-base);
+  color: var(--dsw-alias-label-primary);
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+
+.roomDetailsHeader {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.roomDetailsHeader img {
+  width: 46px;
+  height: 46px;
+  flex-shrink: 0;
+  object-fit: contain;
+}
+
+.roomDetailsHeader div, .roomMemberTasks {
+  display: grid;
+  gap: 3px;
+  min-width: 0;
+}
+
+.roomDetails strong { font-weight: 500; }
+.roomDetails small, .roomDetails p, .topologyMemberState { color: var(--dsw-alias-label-secondary); }
+.roomDetails p { margin: 0; }
+.roomMemberTasks { border-top: 1px solid var(--dsw-alias-border-l2); padding-top: 8px; }
+.roomMemberTasks ul { padding-inline-start: 16px; margin: 0; }
+
+.topologyCanvas[data-room-theme='night'] .roomDetails,
+.topologyCanvas[data-room-theme='night'] .roomNameplate {
+  background: #171e26;
+  color: #f2f5f7;
+}
+
+.topologyCanvas[data-room-theme='night'] .roomDetails small,
+.topologyCanvas[data-room-theme='night'] .roomDetails p,
+.topologyCanvas[data-room-theme='night'] .topologyMemberState {
+  color: #c3d2db;
 }
 
 .topologyProgress,
@@ -732,19 +845,6 @@
   color: var(--dsw-alias-link);
 }
 
-.topologyNodeActive .roomNameplate {
-  --dsw-elevation-stroke-color: var(--dsw-alias-state-success-primary);
-}
-
-.topologyNodeActive .roomNameplate::after {
-  content: '';
-  position: absolute;
-  inset: -3px;
-  border: 1px solid var(--dsw-alias-state-success-primary);
-  border-radius: 17px;
-  pointer-events: none;
-}
-
 .topologyEdgeMessage {
   fill: none;
   stroke: var(--dsw-alias-state-success-primary);
@@ -776,12 +876,6 @@
   pointer-events: none;
 }
 
-@media (prefers-reduced-motion: no-preference) {
-  .topology[data-reduce-motion='false'] .topologyNodeActive .roomNameplate::after {
-    animation: team-node-pulse 1.4s ease-out infinite;
-  }
-}
-
 @media (prefers-reduced-motion: reduce) {
   .topologyDot {
     display: none;
@@ -793,17 +887,14 @@
   100% { transform: scale(1.12); opacity: 0; }
 }
 
-/* Portrait colors are fixed illustration pigments, independent of UI text tokens. */
 .avatar {
-  --team-avatar-skin: #efd1b5;
-  --team-avatar-hair: #293543;
-  --team-avatar-mouth: #a66859;
-
   display: block;
   flex: none;
   width: 40px;
   height: 40px;
   border-radius: 50%;
+  object-fit: contain;
+  background: var(--dsw-alias-interactive-bg-hover);
 }
 
 .member > .avatar {
@@ -811,20 +902,7 @@
   height: 32px;
 }
 
-.topologyMemberInfo {
-  display: flex;
-  flex-direction: column;
-  gap: 5px;
-  min-width: 0;
-}
 
-.topologyMemberHeading {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 5px;
-  min-width: 0;
-}
 
 .topologyDescription {
   overflow: hidden;
@@ -886,13 +964,4 @@
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-}
-
-.topologyScene[data-columns='1'] .topologyNode {
-  width: min(230px, 85%);
-}
-
-.topologyNode .avatar {
-  width: 46px;
-  height: 46px;
 }

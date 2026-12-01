@@ -81,7 +81,7 @@ kind: "package-bundle"
 
 `./client` 表面为每个暂存工具、`commerce_discard_change` 与 `commerce_export_changes` 注册一张 `tool.call.toolview` 卡片，并在 `commerce-mode` 命名空间中提供中文与英文词典。Web 与桌面 Host 通过包的 `dsh.client` 清单行加载它。卡片只依据调用的日志参数、结果文本与结果 metadata 生成：暂存变更列出商品、字段、改前与改后行，并附促销日期或活动；导出卡片给出写入的 workspace 文件，并提供经 Host 打开该文件的「打开」操作。暂存、丢弃与导出结果还会显示来自 `commerceSession` projection 的 ledger 计数。metadata 校验失败时，卡片保留结果文本；其他电商工具仍使用通用工具行。
 
-同一表面还在 `conversation.hero.commerce` 注册「电商助手」新会话 chip，并在 `conversation.commerce.gate` 注册数据源页面。页面先给出随包示例，再按订单、商品、库存分别上传并选择导出它的平台，列出已导入的数据源；选定数据源后「开始提问」可用，它调用 `commitCommerce` Remote，把数据源绑定到空白会话或新建的 `commerce` preset 会话并打开它。
+同一表面还在 `conversation.hero.capabilities.item` 注册「公益项目助手」（`commerce-mode.ngo`）与「电商助手」（`commerce-mode.commerce`）能力条目，并在 `conversation.commerce.gate` 注册数据源页面。页面先给出随包示例，再按订单、商品、库存分别上传并选择导出它的平台，列出已导入的数据源；选定数据源后「开始提问」可用，它调用 `commitCommerce` Remote，把数据源绑定到空白会话或新建的 `commerce` preset 会话并打开它。
 
 <a id="understand-the-implementation"></a>
 ## 了解实现

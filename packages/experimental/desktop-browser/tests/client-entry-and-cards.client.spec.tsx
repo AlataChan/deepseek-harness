@@ -30,6 +30,7 @@ import {
 import { BrowserOperationModal } from '../src/client/BrowserOperationModal.tsx'
 import { createBrowserSource, type DesktopBrowserRemote } from '../src/client/browser-source.ts'
 import { en, zh } from '../src/client/locales.ts'
+import { registerUi } from '../src/client/mount.ts'
 import { launchBrowserTask } from '../src/client/session-launch.ts'
 import type { DesktopBrowserActionResult, DesktopBrowserStatus } from '../src/types.ts'
 
@@ -465,5 +466,179 @@ describe('desktop-browser client UI, session routing, preparation states, and to
       const img = screen.getByAltText('只读网页截图预览') as HTMLImageElement
       expect(img.src).toBe('blob:shot-preview')
     })
+  })
+
+  it('preserves composer inputActions ownership across simultaneous card, portal row, and composer button mount/unmount', async () => {
+    const status = makeStatus({ stage: 'ready', dependencyReady: true })
+    const remote: DesktopBrowserRemote = {
+      getStatus: vi.fn(async () => ({ ok: true as const, value: status })),
+      prepare: vi.fn(async () => ({ ok: true as const, value: { ok: true, status } })),
+      cancelPrepare: vi.fn(async () => ({ ok: true as const, value: { ok: true, status } })),
+    }
+    const harness = makeFakeContext({
+      sessions: [{
+        id: 'blank-owner-1',
+        blank: true,
+        mainView: true,
+        agentPreset: 'standard',
+      }],
+    })
+
+    const registrations = new Map<string, {
+      inject: () => Record<string, unknown>
+      component: unknown
+    }>()
+    const fakeCtx = Object.assign(harness.ctx, {
+      locale: {
+        register: () => () => {},
+        bind: () => tZh,
+      },
+      slots: {
+        inject: (_slot: string, factory: () => unknown) => {
+          const produced = factory()
+          if (produced && typeof produced === 'object' && Symbol.iterator in produced) {
+            for (const item of produced as Iterable<() => void>) void item
+          }
+          return () => {}
+        },
+        register: (meta: { id?: string; key?: string; inject: () => Record<string, unknown> }, component: unknown) => {
+          registrations.set(meta.id ?? meta.key ?? 'unknown', { inject: meta.inject, component })
+          return () => {}
+        },
+      },
+    }) as ClientContext
+
+    const dispose = registerUi(fakeCtx, remote)
+    const heroInjected = registrations.get('desktop-browser-entry')!.inject() as Pick<
+      BrowserCapabilitiesRowProps,
+      'source' | 'bindInputActions' | 'isActiveBrowserPreset'
+    >
+    const composerInjected = registrations.get('desktop-browser-composer')!.inject() as Pick<
+      BrowserComposerButtonProps,
+      'source' | 'bindInputActions' | 'isActiveBrowserPreset'
+    >
+    const modalInjected = registrations.get('desktop-browser-modal')!.inject() as {
+      readonly onSubmitPrompt: (promptText: string) => Promise<unknown>
+    }
+
+    const cardSetDraft = vi.fn()
+    const cardSubmit = vi.fn()
+    const cardActions: InputActions = {
+      setDraft: cardSetDraft,
+      submit: cardSubmit,
+      insertQuote: vi.fn(() => true),
+      removeAttachment: vi.fn(),
+      addFiles: vi.fn(),
+      focus: vi.fn(),
+    } as never
+
+    const composerSetDraft = vi.fn()
+    const composerSubmit = vi.fn()
+    const composerActions: InputActions = {
+      setDraft: composerSetDraft,
+      submit: composerSubmit,
+      insertQuote: vi.fn(() => true),
+      removeAttachment: vi.fn(),
+      addFiles: vi.fn(),
+      focus: vi.fn(),
+    } as never
+
+    // 1. Mount pinned card + simultaneous portal menu row; unmounting the portal row must NOT clear card's actions.
+    function Harness({
+      showCard,
+      showPortalRow,
+      portalActions,
+      showComposer,
+    }: {
+      showCard: boolean
+      showPortalRow: boolean
+      portalActions: InputActions | undefined
+      showComposer: boolean
+    }) {
+      return (
+        <>
+          {showCard && (
+            <BrowserCapabilitiesRow
+              {...({
+                ...heroInjected,
+                close: () => {},
+                presentation: 'card',
+                inert: false,
+                onRequestWorkspace: () => {},
+                inputActions: cardActions,
+                t: tZh,
+              } as BrowserCapabilitiesRowProps)}
+            />
+          )}
+          {showPortalRow && (
+            <BrowserCapabilitiesRow
+              {...({
+                ...heroInjected,
+                close: () => {},
+                presentation: 'row',
+                inert: false,
+                onRequestWorkspace: () => {},
+                inputActions: portalActions,
+                t: tZh,
+              } as BrowserCapabilitiesRowProps)}
+            />
+          )}
+          {showComposer && (
+            <BrowserComposerButton
+              {...({
+                ...composerInjected,
+                inputActions: composerActions,
+                t: tZh,
+              } as BrowserComposerButtonProps)}
+            />
+          )}
+        </>
+      )
+    }
+
+    const rendered = render(
+      <Harness showCard showPortalRow portalActions={cardActions} showComposer={false} />,
+    )
+
+    // Close the overflow menu (unmount portal row) while pinned card remains mounted.
+    rendered.rerender(
+      <Harness showCard showPortalRow={false} portalActions={cardActions} showComposer={false} />,
+    )
+    await modalInjected.onSubmitPrompt('After portal unmount')
+    expect(cardSetDraft).toHaveBeenCalledWith('After portal unmount')
+    expect(cardSubmit).toHaveBeenCalledTimes(1)
+
+    // Mounting and unmounting a portal row with undefined inputActions also preserves card ownership.
+    rendered.rerender(
+      <Harness showCard showPortalRow portalActions={undefined} showComposer={false} />,
+    )
+    rendered.rerender(
+      <Harness showCard showPortalRow={false} portalActions={undefined} showComposer={false} />,
+    )
+    await modalInjected.onSubmitPrompt('After undefined portal unmount')
+    expect(cardSetDraft).toHaveBeenLastCalledWith('After undefined portal unmount')
+    expect(cardSubmit).toHaveBeenCalledTimes(2)
+
+    // Mount composer button, then unmount card: ownership stays live on composerActions.
+    rendered.rerender(
+      <Harness showCard showPortalRow={false} portalActions={undefined} showComposer />,
+    )
+    rendered.rerender(
+      <Harness showCard={false} showPortalRow={false} portalActions={undefined} showComposer />,
+    )
+    await modalInjected.onSubmitPrompt('From surviving composer button')
+    expect(composerSetDraft).toHaveBeenCalledWith('From surviving composer button')
+    expect(composerSubmit).toHaveBeenCalledTimes(1)
+
+    // Unmount all entries: falls back to direct remote prompt (does not invoke unmounted inputActions).
+    rendered.rerender(
+      <Harness showCard={false} showPortalRow={false} portalActions={undefined} showComposer={false} />,
+    )
+    await modalInjected.onSubmitPrompt('No mounted entries')
+    expect(cardSubmit).toHaveBeenCalledTimes(2)
+    expect(composerSubmit).toHaveBeenCalledTimes(1)
+    expect(harness.promptRequests).toHaveLength(1)
+
+    dispose()
   })
 })

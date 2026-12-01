@@ -33,6 +33,12 @@
       "key": "forgeWorktree",
       "file": "packages/experimental/client-ui-forge/src/index.ts",
       "role": "reviewed-current"
+    },
+    {
+      "id": "team-member-execution",
+      "key": "teamMemberExecution",
+      "file": "packages/experimental/agent-team/src/index.ts",
+      "role": "reviewed-current"
     }
   ],
   "readers": [

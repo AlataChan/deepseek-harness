@@ -122,6 +122,7 @@ const SENTENCE_MODEL_EXPERIENCE: Readonly<Record<string, SentenceContract>> = {
   'packages/experimental/desktop-im': { kind: 'indirect', reason: 'Desktop controls delegate human prompt admission and model requests to the existing IM service and selected Agent preset.' },
   'packages/experimental/desktop-ngo': { kind: 'none', reason: 'The installer writes and registers an agent preset; the preset definition owns every model-visible persona, instruction, and skill.' },
   'packages/experimental/desktop-files': { kind: 'none', reason: 'The overlay serves the GUI file tree only; nothing here reaches a model request.' },
+  'packages/experimental/desktop-product-library': { kind: 'none', reason: 'Desktop UI bridge over the pinned Open Artifact Host routes; nothing here enters a model request.' },
   'packages/experimental/client-ui-claude-code-mods': { kind: 'none', reason: 'The browser draws Host-held mod trees and relays clicks; the mods\' own hooks own any model-visible effect.' },
   'packages/client/shortcuts': { kind: 'none', reason: 'Browser keyboard routing; registers nothing model-facing.' },
   'packages/client/ui-shortcuts': { kind: 'none', reason: 'Read-only browser reference; registers nothing model-facing.' },

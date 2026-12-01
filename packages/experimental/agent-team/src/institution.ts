@@ -1,12 +1,25 @@
 /** Institution-squad catalog: three standing 编制 rows and their Lead Session bindings. */
 
-import { mkdir, readFile, rename, writeFile } from 'node:fs/promises'
-import { dirname } from 'node:path'
+import { mkdir, readFile, realpath, rename, writeFile } from 'node:fs/promises'
+import { dirname, resolve as resolvePath } from 'node:path'
 import { dshHomePath } from '@deepseek-ai/dsh-home-paths'
+import type {
+  Agent,
+} from '@deepseek-ai/dsh-agent'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import { z } from 'zod'
 import { TeamError } from './error.ts'
-import type { InstitutionSeatView, InstitutionSquadId, InstitutionSquadView, UpdateInstitutionSeatRequest } from './types.ts'
+import type {
+  InstitutionSeatRouteMode,
+  InstitutionSeatView,
+  InstitutionSquadId,
+  InstitutionSquadRosterMember,
+  InstitutionSquadView,
+  OpenInstitutionSquadResult,
+  TeamProfileAppearance,
+  TeamRouteInfo,
+  UpdateInstitutionSeatRequest,
+} from './types.ts'
 
 /** Product-constant squad slugs. */
 export const INSTITUTION_SQUAD_IDS = ['document', 'case', 'comms'] as const
@@ -80,12 +93,19 @@ export const INSTITUTION_SQUADS: readonly InstitutionSquadDefinition[] = [
 ]
 
 const seatBindingSchema = z.object({
+  mode: z.enum(['fixed', 'follow_coordinator']).optional(),
   provider: z.string().min(1).max(200).optional(),
   model: z.string().min(1).max(200).optional(),
+  reasoningEffort: z.string().min(1).max(200).optional(),
 })
+
+/** One validated per-seat route binding persisted in the institution catalog. */
+export type InstitutionSeatBinding = z.infer<typeof seatBindingSchema>
 
 const catalogSchema = z.object({
   version: z.literal(1),
+  taskSquads: z.record(z.string().min(1), z.enum(INSTITUTION_SQUAD_IDS)).optional(),
+  taskSeats: z.record(z.string().min(1), z.record(z.string(), seatBindingSchema)).optional(),
   leads: z
     .object({
       document: z.string().min(1).optional(),
@@ -104,6 +124,38 @@ const catalogSchema = z.object({
 
 /** On-disk catalog after validation. */
 export type InstitutionCatalogFile = z.infer<typeof catalogSchema>
+
+/**
+ * Freeze every seat's effective routing policy for one task session so later template
+ * edits and Host restarts cannot silently flip fixed and follow-coordinator seats.
+ * @param squad - target institution squad definition.
+ * @param bindings - merged catalog and adopted-governance seat bindings at task start.
+ * @returns complete per-seat binding map keyed by seat name.
+ */
+export function resolveTaskSeatBindings(
+  squad: InstitutionSquadDefinition,
+  bindings: Readonly<Record<string, InstitutionSeatBinding | undefined>>,
+): Record<string, InstitutionSeatBinding> {
+  const resolved: Record<string, InstitutionSeatBinding> = {}
+  for (const seat of squad.seats) {
+    const binding = bindings[seat.name]
+    if (
+      binding === undefined
+      || binding.mode === 'follow_coordinator'
+      || (binding.provider === undefined && binding.model === undefined)
+    ) {
+      resolved[seat.name] = { mode: 'follow_coordinator' }
+      continue
+    }
+    resolved[seat.name] = {
+      mode: 'fixed',
+      ...(binding.provider === undefined ? {} : { provider: binding.provider }),
+      ...(binding.model === undefined ? {} : { model: binding.model }),
+      ...(binding.reasoningEffort === undefined ? {} : { reasoningEffort: binding.reasoningEffort }),
+    }
+  }
+  return resolved
+}
 
 const EMPTY_CATALOG: InstitutionCatalogFile = { version: 1, leads: {}, seats: {} }
 
@@ -247,32 +299,126 @@ export class InstitutionCatalog {
   }
 }
 
+/** Host-supplied live, persisted, and governance details merged into an {@link InstitutionSquadView}. */
+export interface ProjectInstitutionSquadContext {
+  readonly nextRoutes?: Readonly<Record<string, TeamRouteInfo | undefined>>
+  readonly actualRoutes?: Readonly<Record<string, TeamRouteInfo | undefined>>
+  readonly catalogRoutes?: Readonly<Record<string, TeamRouteInfo | undefined>>
+  readonly seatModes?: Readonly<Record<string, InstitutionSeatRouteMode | undefined>>
+  readonly adoptedTeamId?: string
+  readonly adoptionStatus?: 'active' | 'repair_needed' | 'superseded'
+  readonly boundWorkspacePath?: string
+  readonly boundWorkspaceTitle?: string
+  readonly workspaceAllowed?: boolean
+  readonly repairReasons?: readonly string[]
+  /** Authoritative workspace-scoped active roster in live/adopted order. */
+  readonly activeRoster?: readonly InstitutionSquadRosterMember[]
+  /** Retired or historical session IDs excluded from active roster derivation. */
+  readonly inactiveMemberIds?: readonly string[]
+  /** Authoritative active runtime instance per non-retired adopted teammate seat (`undefined` when unprovisioned). */
+  readonly activeInstanceBySeatName?: Readonly<Record<string, string | undefined>>
+  /** Seat names whose adopted seat is retired (no active seat shares that name). */
+  readonly retiredSeatNames?: readonly string[]
+  /** Coordinator profile appearance resolved by governance when authorized. */
+  readonly leadAppearance?: TeamProfileAppearance
+  /** Active seat profile appearances by seat name resolved by governance when authorized. */
+  readonly seatAppearances?: Readonly<Record<string, TeamProfileAppearance | undefined>>
+}
+
+/** Governance delegate registered by assistant-registry when mounted alongside agent-team. */
+export interface InstitutionGovernanceProvider {
+  createTaskSession?(workspaceId: string | undefined, sourceSessionId?: SessionId): Promise<Agent>
+  taskSeatBindings?(squadId: InstitutionSquadId): Promise<InstitutionCatalogFile['seats'][InstitutionSquadId]>
+  resolveMemberRoute?(sessionId: SessionId, role: 'lead' | 'teammate', root: Agent): {
+    readonly nextRoute?: TeamRouteInfo
+    readonly appearance?: TeamProfileAppearance
+  } | undefined
+  projectSquad?(squadId: InstitutionSquadId, workspaceId?: string): Promise<ProjectInstitutionSquadContext | undefined>
+  authorizeEnsure?(caller: Agent, squadId: InstitutionSquadId, workspaceId?: string, workspacePath?: string): Promise<void>
+  authorizeOpen?(squadId: InstitutionSquadId, workspaceId?: string): Promise<OpenInstitutionSquadResult>
+  authorizeSeatUpdate?(request: UpdateInstitutionSeatRequest): Promise<void>
+}
+
 /**
- * Project one squad for the Client, overlaying catalog bindings and an optional live model.
+ * Canonicalize a workspace path via realpath with resolved-path fallback.
+ * @param raw - raw directory path.
+ * @returns canonicalized path string.
+ */
+export async function canonicalWorkspacePath(raw: string): Promise<string> {
+  const resolved = resolvePath(raw)
+  try {
+    return await realpath(resolved)
+  } catch {
+    return resolved
+  }
+}
+
+/**
+ * Project one squad for the Client, overlaying catalog bindings and optional host-resolved state.
+ * Never mixes a catalog provider with a different live/effective model.
  * @param squad - baked-in definition.
  * @param file - current catalog.
- * @param liveModels - teammate name → model observed on a live Lead, when loaded.
+ * @param context - optional host-resolved routes, modes, workspace, and adoption metadata.
  * @returns the Client row.
  */
 export function projectInstitutionSquad(
   squad: InstitutionSquadDefinition,
   file: InstitutionCatalogFile,
-  liveModels: Readonly<Record<string, string | undefined>> = {},
+  context: ProjectInstitutionSquadContext = {},
 ): InstitutionSquadView {
   const lead = file.leads[squad.id]
   const bindings = file.seats[squad.id] ?? {}
   const seats: InstitutionSeatView[] = squad.seats.map((seat) => {
     const binding = bindings[seat.name]
-    const live = liveModels[seat.name]
-    const provider = binding?.provider
-    const model = live ?? binding?.model
+    const savedCatalogRoute: TeamRouteInfo | undefined =
+      binding?.provider !== undefined && binding.model !== undefined
+        ? {
+          provider: binding.provider,
+          model: binding.model,
+          ...(binding.reasoningEffort === undefined ? {} : { reasoningEffort: binding.reasoningEffort }),
+          source: 'catalog',
+        }
+        : undefined
+    const catalogRoute = context.catalogRoutes?.[seat.name] ?? savedCatalogRoute
+    const nextRoute = context.nextRoutes?.[seat.name]
+    const actualRoute = context.actualRoutes?.[seat.name]
+    const rawMode = context.seatModes?.[seat.name] ?? binding?.mode
+    const isLegacyCatalogOverride =
+      context.adoptedTeamId === undefined
+      && binding?.mode === undefined
+      && savedCatalogRoute !== undefined
+    const mode: InstitutionSeatRouteMode | undefined =
+      rawMode !== undefined
+        ? rawMode
+        : isLegacyCatalogOverride
+          ? undefined
+          : 'follow_coordinator'
+    let provider: string | undefined
+    let model: string | undefined
+    if (mode === 'follow_coordinator') {
+      provider = undefined
+      model = undefined
+    } else if (context.adoptedTeamId !== undefined) {
+      if (nextRoute !== undefined) {
+        provider = nextRoute.provider
+        model = nextRoute.model
+      }
+    } else if (savedCatalogRoute !== undefined) {
+      provider = savedCatalogRoute.provider
+      model = savedCatalogRoute.model
+    }
     return {
       name: seat.name,
       title: seat.title,
       titleEn: seat.titleEn,
       duty: seat.duty,
+      ...(mode === undefined ? {} : { mode }),
+      ...(isLegacyCatalogOverride ? { legacyRouteOverride: true } : {}),
       ...(provider === undefined ? {} : { provider }),
       ...(model === undefined ? {} : { model }),
+      ...(nextRoute === undefined ? {} : { nextRoute }),
+      ...(actualRoute === undefined ? {} : { lastActualRoute: actualRoute }),
+      ...(catalogRoute === undefined ? {} : { catalogRoute }),
     }
   })
   return {
@@ -281,14 +427,21 @@ export function projectInstitutionSquad(
     displayNameEn: squad.displayNameEn,
     ...(lead === undefined ? {} : { leadSessionId: lead as SessionId }),
     established: lead !== undefined,
+    ...(context.adoptedTeamId === undefined ? {} : { adoptedTeamId: context.adoptedTeamId }),
+    ...(context.adoptionStatus === undefined ? {} : { adoptionStatus: context.adoptionStatus }),
+    ...(context.boundWorkspacePath === undefined ? {} : { boundWorkspacePath: context.boundWorkspacePath }),
+    ...(context.boundWorkspaceTitle === undefined ? {} : { boundWorkspaceTitle: context.boundWorkspaceTitle }),
+    ...(context.workspaceAllowed === undefined ? {} : { workspaceAllowed: context.workspaceAllowed }),
+    ...(context.repairReasons === undefined ? {} : { repairReasons: context.repairReasons }),
+    ...(context.activeRoster === undefined ? {} : { activeRoster: context.activeRoster }),
     seats,
   }
 }
 
 /**
- * Merge one seat route into the catalog file.
+ * Merge one seat route into the catalog file, requiring either follow_coordinator, both provider and model, or clearing both.
  * @param file - current catalog.
- * @param request - seat identity and optional route.
+ * @param request - seat identity and optional route or mode.
  * @returns the next catalog.
  */
 export function applySeatUpdate(file: InstitutionCatalogFile, request: UpdateInstitutionSeatRequest): InstitutionCatalogFile {
@@ -296,20 +449,31 @@ export function applySeatUpdate(file: InstitutionCatalogFile, request: UpdateIns
   requireInstitutionSeat(squad, request.name)
   const provider = normalizeOptionalText(request.provider)
   const model = normalizeOptionalText(request.model)
+  const reasoningEffort = normalizeOptionalText(request.reasoningEffort)
   const current = { ...file.seats[squad.id] }
-  const nextSeats =
-    provider === undefined && model === undefined
-      ? Object.fromEntries(Object.entries(current).filter(([name]) => name !== request.name))
-      : {
-        ...current,
-        [request.name]: {
-          ...(provider === undefined ? {} : { provider }),
-          ...(model === undefined ? {} : { model }),
-        },
-      }
+  let nextSeats: Record<string, z.infer<typeof seatBindingSchema>>
+  if (request.mode === 'follow_coordinator') {
+    nextSeats = {
+      ...current,
+      [request.name]: { mode: 'follow_coordinator' },
+    }
+  } else if (provider === undefined && model === undefined) {
+    nextSeats = Object.fromEntries(Object.entries(current).filter(([name]) => name !== request.name))
+  } else if (provider === undefined || model === undefined) {
+    throw new TeamError('seat route override requires both provider and model', 'TEAM_INVALID_SEAT_ROUTE')
+  } else {
+    nextSeats = {
+      ...current,
+      [request.name]: {
+        mode: 'fixed',
+        provider,
+        model,
+        ...(reasoningEffort === undefined ? {} : { reasoningEffort }),
+      },
+    }
+  }
   return {
-    version: 1,
-    leads: { ...file.leads },
+    ...file,
     seats: { ...file.seats, [squad.id]: nextSeats },
   }
 }

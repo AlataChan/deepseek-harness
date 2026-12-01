@@ -147,7 +147,7 @@ export const CLIENT_SLOT_API: readonly ClientSlotEntry[] = [
     ],
     replaceRisk: 'shadows-shipped-ui',
     example: 'return {\n  inject: [\'slots\'],\n  apply(ctx) {\n    ctx.slots.inject(\'conversation.askData.gate\', () => ctx.slots.register(\n      { name: \'conversation.askData.gate\' },\n      () => React.createElement(\'div\', null, \'hello\'),\n    ))\n  },\n}',
-    source: 'packages/client/ui-conversation/src/client/contract/slots.ts:259',
+    source: 'packages/client/ui-conversation/src/client/contract/slots.ts:257',
   },
   {
     key: 'conversation.askKnowledge.picker',
@@ -178,7 +178,7 @@ export const CLIENT_SLOT_API: readonly ClientSlotEntry[] = [
     ],
     replaceRisk: 'shadows-shipped-ui',
     example: 'return {\n  inject: [\'slots\'],\n  apply(ctx) {\n    ctx.slots.inject(\'conversation.askKnowledge.picker\', () => ctx.slots.register(\n      { name: \'conversation.askKnowledge.picker\' },\n      () => React.createElement(\'div\', null, \'hello\'),\n    ))\n  },\n}',
-    source: 'packages/client/ui-conversation/src/client/contract/slots.ts:257',
+    source: 'packages/client/ui-conversation/src/client/contract/slots.ts:255',
   },
   {
     key: 'conversation.atmosphere',
@@ -209,7 +209,7 @@ export const CLIENT_SLOT_API: readonly ClientSlotEntry[] = [
     ],
     replaceRisk: 'shadows-shipped-ui',
     example: 'return {\n  inject: [\'slots\'],\n  apply(ctx) {\n    ctx.slots.inject(\'conversation.atmosphere\', () => ctx.slots.register(\n      { name: \'conversation.atmosphere\' },\n      () => React.createElement(\'div\', null, \'hello\'),\n    ))\n  },\n}',
-    source: 'packages/client/ui-conversation/src/client/contract/slots.ts:255',
+    source: 'packages/client/ui-conversation/src/client/contract/slots.ts:253',
   },
   {
     key: 'conversation.chat.assistant-actions',
@@ -525,7 +525,7 @@ export const CLIENT_SLOT_API: readonly ClientSlotEntry[] = [
     ],
     replaceRisk: 'shadows-shipped-ui',
     example: 'return {\n  inject: [\'slots\'],\n  apply(ctx) {\n    ctx.slots.inject(\'conversation.commerce.gate\', () => ctx.slots.register(\n      { name: \'conversation.commerce.gate\' },\n      () => React.createElement(\'div\', null, \'hello\'),\n    ))\n  },\n}',
-    source: 'packages/client/ui-conversation/src/client/contract/slots.ts:261',
+    source: 'packages/client/ui-conversation/src/client/contract/slots.ts:259',
   },
   {
     key: 'conversation.composer',
@@ -616,7 +616,7 @@ export const CLIENT_SLOT_API: readonly ClientSlotEntry[] = [
     ],
     replaceRisk: 'shadows-shipped-ui',
     example: 'return {\n  inject: [\'slots\'],\n  apply(ctx) {\n    ctx.slots.inject(\'conversation.composer.bar\', () => ctx.slots.register(\n      { name: \'conversation.composer.bar\' },\n      () => React.createElement(\'div\', null, \'hello\'),\n    ))\n  },\n}',
-    source: 'packages/client/ui-conversation/src/client/contract/slots.ts:275',
+    source: 'packages/client/ui-conversation/src/client/contract/slots.ts:273',
   },
   {
     key: 'conversation.composer.dock',
@@ -673,7 +673,7 @@ export const CLIENT_SLOT_API: readonly ClientSlotEntry[] = [
     ],
     replaceRisk: 'none',
     example: 'return {\n  inject: [\'slots\'],\n  apply(ctx) {\n    ctx.slots.inject(\'conversation.composer.dock\', () => ctx.slots.register(\n      { name: \'conversation.composer.dock\', id: \'my-entry\', order: 100, label: \'My entry\' },\n      () => React.createElement(\'div\', null, \'hello\'),\n    ))\n  },\n}',
-    source: 'packages/client/ui-conversation/src/client/contract/slots.ts:267',
+    source: 'packages/client/ui-conversation/src/client/contract/slots.ts:265',
   },
   {
     key: 'conversation.header',
@@ -784,9 +784,10 @@ export const CLIENT_SLOT_API: readonly ClientSlotEntry[] = [
     doc: 'Institution-standing squad cards staged for a New Session.',
     registerOptions: [],
     ownerProps: [
-      '/** Owner share of the Hero institution-squad row. */\nexport interface HeroAgentTeamOwnerProps {\n  /** Workspace already chosen on the Hero; omitted until the user picks one. */\n  workspaceId?: WorkspaceId\n}',
+      '/** Owner share of the Hero institution-squad row. */\nexport interface HeroAgentTeamOwnerProps {\n  /** Workspace already chosen on the Hero; omitted until the user picks one. */\n  workspaceId?: WorkspaceId\n  /** Current blank Hero Session id, when available, so dispatched squad tasks inherit its selected model route. */\n  sessionId?: SessionId\n}',
     ],
     ownerPropsReferences: [
+      'SessionId',
       'Workspace',
     ],
     standardProps: [
@@ -807,7 +808,7 @@ export const CLIENT_SLOT_API: readonly ClientSlotEntry[] = [
     ],
     replaceRisk: 'shadows-shipped-ui',
     example: 'return {\n  inject: [\'slots\'],\n  apply(ctx) {\n    ctx.slots.inject(\'conversation.hero.agentTeam\', () => ctx.slots.register(\n      { name: \'conversation.hero.agentTeam\' },\n      () => React.createElement(\'div\', null, \'hello\'),\n    ))\n  },\n}',
-    source: 'packages/client/ui-conversation/src/client/contract/slots.ts:253',
+    source: 'packages/client/ui-conversation/src/client/contract/slots.ts:251',
   },
   {
     key: 'conversation.hero.agentTeam.card',
@@ -850,43 +851,10 @@ export const CLIENT_SLOT_API: readonly ClientSlotEntry[] = [
     hookContext: '',
     slotInject: '',
     declaredBy: 'an entry in \'conversation.hero.agentTeam\' (experimental-client-ui-agent-team), so it exists while that entry is mounted',
-    occupants: [
-      'experimental-client-ui-assistants AssistantHeroSelector id \'assistants.selector\'',
-    ],
+    occupants: [],
     replaceRisk: 'none',
     example: 'return {\n  inject: [\'slots\'],\n  apply(ctx) {\n    ctx.slots.inject(\'conversation.hero.agentTeam.card\', () => ctx.slots.register(\n      { name: \'conversation.hero.agentTeam.card\', id: \'my-entry\', order: 100, label: \'My entry\' },\n      () => React.createElement(\'div\', null, \'hello\'),\n    ))\n  },\n}',
-    source: 'packages/experimental/client-ui-agent-team/src/client/InstitutionSquads.tsx:42',
-  },
-  {
-    key: 'conversation.hero.askData',
-    kind: 'single',
-    scope: 'root',
-    summary: 'Ask-data chip staged for a New Session.',
-    doc: 'Ask-data chip staged for a New Session.',
-    registerOptions: [],
-    ownerProps: [
-      '/** Owner share of the Hero ask-data chip. */\nexport interface HeroAskDataOwnerProps {\n  /** Marker field: the occupant owns its opener. */\n  children?: never\n}',
-    ],
-    ownerPropsReferences: [],
-    standardProps: [
-      'useResource: UseResource',
-      'useWorkspaces: SnapshotSelectorHook<WorkspaceSnapshot>',
-      'usePanelInfo: UsePanelInfo',
-      'useSessions: UseSessions',
-      'useSessionStatus: UseSessionStatus',
-      'useSessionRetainInfo: UseSessionRetainInfo',
-      'useWorkspaces: SnapshotSelectorHook<WorkspaceSnapshot>',
-    ],
-    keyDomain: '',
-    hookContext: '',
-    slotInject: '',
-    declaredBy: 'factory \'conversation.content\' (client-ui-conversation), so it exists while that definition is registered',
-    occupants: [
-      'experimental-desktop-ask-data CapabilitiesMenu',
-    ],
-    replaceRisk: 'shadows-shipped-ui',
-    example: 'return {\n  inject: [\'slots\'],\n  apply(ctx) {\n    ctx.slots.inject(\'conversation.hero.askData\', () => ctx.slots.register(\n      { name: \'conversation.hero.askData\' },\n      () => React.createElement(\'div\', null, \'hello\'),\n    ))\n  },\n}',
-    source: 'packages/client/ui-conversation/src/client/contract/slots.ts:247',
+    source: 'packages/experimental/client-ui-agent-team/src/client/InstitutionSquads.tsx:53',
   },
   {
     key: 'conversation.hero.askKnowledge',
@@ -915,6 +883,40 @@ export const CLIENT_SLOT_API: readonly ClientSlotEntry[] = [
     occupants: [],
     replaceRisk: 'none',
     example: 'return {\n  inject: [\'slots\'],\n  apply(ctx) {\n    ctx.slots.inject(\'conversation.hero.askKnowledge\', () => ctx.slots.register(\n      { name: \'conversation.hero.askKnowledge\' },\n      () => React.createElement(\'div\', null, \'hello\'),\n    ))\n  },\n}',
+    source: 'packages/client/ui-conversation/src/client/contract/slots.ts:247',
+  },
+  {
+    key: 'conversation.hero.belowComposer',
+    kind: 'single',
+    scope: 'root',
+    summary: 'Capability strip staged in the Hero stack above the composer dock and card; retains its historical slot key for compatibility.',
+    doc: 'Capability strip staged in the Hero stack above the composer dock and card; retains its historical slot key for compatibility.',
+    registerOptions: [],
+    ownerProps: [
+      '/** Owner share of the Hero capability strip (`conversation.hero.belowComposer`). */\nexport interface HeroBelowComposerOwnerProps {\n  /** True while the Hero composer cannot send yet (cold start or missing Workspace). */\n  readonly inert: boolean\n  /** Open the shared Workspace picker when an entry requires a bound Workspace. */\n  readonly onRequestWorkspace: () => void\n}',
+    ],
+    ownerPropsReferences: [
+      'Workspace',
+    ],
+    standardProps: [
+      'useResource: UseResource',
+      'useWorkspaces: SnapshotSelectorHook<WorkspaceSnapshot>',
+      'usePanelInfo: UsePanelInfo',
+      'useSessions: UseSessions',
+      'useSessionStatus: UseSessionStatus',
+      'useSessionRetainInfo: UseSessionRetainInfo',
+      'useWorkspaces: SnapshotSelectorHook<WorkspaceSnapshot>',
+    ],
+    keyDomain: '',
+    hookContext: '',
+    slotInject: '',
+    declaredBy: 'factory \'conversation.content\' (client-ui-conversation), so it exists while that definition is registered',
+    occupants: [
+      'experimental-commerce-mode SpecialistFallbackMenu',
+      'experimental-desktop-ask-data CapabilityStrip',
+    ],
+    replaceRisk: 'shadows-shipped-ui',
+    example: 'return {\n  inject: [\'slots\'],\n  apply(ctx) {\n    ctx.slots.inject(\'conversation.hero.belowComposer\', () => ctx.slots.register(\n      { name: \'conversation.hero.belowComposer\' },\n      () => React.createElement(\'div\', null, \'hello\'),\n    ))\n  },\n}',
     source: 'packages/client/ui-conversation/src/client/contract/slots.ts:249',
   },
   {
@@ -950,8 +952,8 @@ export const CLIENT_SLOT_API: readonly ClientSlotEntry[] = [
     key: 'conversation.hero.capabilities.item',
     kind: 'list',
     scope: 'session-maybe',
-    summary: 'One contributed row inside the 专业能力 menu.',
-    doc: 'One contributed row inside the 专业能力 menu.',
+    summary: 'One contributed action inside the Hero capability strip and More menu.',
+    doc: 'One contributed action inside the Hero capability strip and More menu.',
     registerOptions: [
       {
         name: 'id',
@@ -973,9 +975,11 @@ export const CLIENT_SLOT_API: readonly ClientSlotEntry[] = [
       },
     ],
     ownerProps: [
-      '/** Owner props handed to every contributed row. */\nexport interface CapabilitiesItemOwnerProps {\n  /** Close the menu before the row acts. */\n  readonly close: () => void\n}',
+      '/** Owner props handed to every contributed capability entry. */\nexport interface CapabilitiesItemOwnerProps {\n  /** Close the overflow menu before the entry acts (no-op on pinned cards). */\n  readonly close: () => void\n  /** Presentation surface: pinned card below the composer or row inside the overflow menu. */\n  readonly presentation: \'card\' | \'row\'\n  /** True while the Hero composer cannot send yet (cold start or missing workspace). */\n  readonly inert: boolean\n  /** Open the shared Hero Workspace picker when an action requires a bound workspace. */\n  readonly onRequestWorkspace: () => void\n}',
     ],
-    ownerPropsReferences: [],
+    ownerPropsReferences: [
+      'Workspace',
+    ],
     standardProps: [
       'useResource: UseResource',
       'useWorkspaces: SnapshotSelectorHook<WorkspaceSnapshot>',
@@ -994,47 +998,21 @@ export const CLIENT_SLOT_API: readonly ClientSlotEntry[] = [
     keyDomain: '',
     hookContext: '',
     slotInject: '',
-    declaredBy: 'an entry in \'conversation.hero.askData\' (experimental-desktop-ask-data), so it exists while that entry is mounted',
+    declaredBy: 'an entry in \'conversation.hero.belowComposer\' (experimental-desktop-ask-data), so it exists while that entry is mounted',
     occupants: [
+      'experimental-commerce-mode SpecialistCapabilityItem id \'commerce-mode.ngo\'',
+      'experimental-commerce-mode SpecialistCapabilityItem id \'commerce-mode.commerce\'',
+      'experimental-desktop-ask-data AskDataCapabilityItem id \'desktop-ask-data.data\'',
       'experimental-desktop-ask-knowledge KnowledgeCapabilitiesRow id \'desktop-ask-knowledge\'',
       'experimental-desktop-browser BrowserCapabilitiesRow id \'desktop-browser-entry\'',
-      'experimental-desktop-media CreationShortcuts id \'desktop-media\'',
+      'experimental-desktop-media CreationShortcuts id \'desktop-media.video\'',
+      'experimental-desktop-media CreationShortcuts id \'desktop-media.speech\'',
+      'experimental-desktop-media CreationShortcuts id \'desktop-media.clone\'',
       'experimental-desktop-speech-transcribe TranscriptAudioRow id \'desktop-speech-transcribe\'',
     ],
     replaceRisk: 'none',
     example: 'return {\n  inject: [\'slots\'],\n  apply(ctx) {\n    ctx.slots.inject(\'conversation.hero.capabilities.item\', () => ctx.slots.register(\n      { name: \'conversation.hero.capabilities.item\', id: \'my-entry\', order: 100, label: \'My entry\' },\n      () => React.createElement(\'div\', null, \'hello\'),\n    ))\n  },\n}',
-    source: 'packages/experimental/desktop-ask-data/src/client/CapabilitiesMenu.tsx:28',
-  },
-  {
-    key: 'conversation.hero.commerce',
-    kind: 'single',
-    scope: 'root',
-    summary: 'Commerce chip staged for a New Session.',
-    doc: 'Commerce chip staged for a New Session.',
-    registerOptions: [],
-    ownerProps: [
-      '/** Owner share of the Hero commerce chip. */\nexport interface HeroCommerceOwnerProps {\n  /** Marker field: the occupant owns its opener. */\n  children?: never\n}',
-    ],
-    ownerPropsReferences: [],
-    standardProps: [
-      'useResource: UseResource',
-      'useWorkspaces: SnapshotSelectorHook<WorkspaceSnapshot>',
-      'usePanelInfo: UsePanelInfo',
-      'useSessions: UseSessions',
-      'useSessionStatus: UseSessionStatus',
-      'useSessionRetainInfo: UseSessionRetainInfo',
-      'useWorkspaces: SnapshotSelectorHook<WorkspaceSnapshot>',
-    ],
-    keyDomain: '',
-    hookContext: '',
-    slotInject: '',
-    declaredBy: 'factory \'conversation.content\' (client-ui-conversation), so it exists while that definition is registered',
-    occupants: [
-      'experimental-commerce-mode CommerceChip',
-    ],
-    replaceRisk: 'shadows-shipped-ui',
-    example: 'return {\n  inject: [\'slots\'],\n  apply(ctx) {\n    ctx.slots.inject(\'conversation.hero.commerce\', () => ctx.slots.register(\n      { name: \'conversation.hero.commerce\' },\n      () => React.createElement(\'div\', null, \'hello\'),\n    ))\n  },\n}',
-    source: 'packages/client/ui-conversation/src/client/contract/slots.ts:251',
+    source: 'packages/experimental/desktop-ask-data/src/client/CapabilitiesMenu.tsx:66',
   },
   {
     key: 'conversation.hero.headline',
@@ -1044,9 +1022,11 @@ export const CLIENT_SLOT_API: readonly ClientSlotEntry[] = [
     doc: 'Blank-session headline; a later occupant replaces the official slogan.',
     registerOptions: [],
     ownerProps: [
-      '/** Presentation props supplied to the blank-session headline. */\nexport interface HeroHeadlineOwnerProps {\n  /** Host class preserving the official headline typography. */\n  className?: string | undefined\n}',
+      '/** Presentation props supplied to the blank-session headline. */\nexport interface HeroHeadlineOwnerProps {\n  /** Host class preserving the official headline typography. */\n  className?: string | undefined\n  /** True when a Workspace is bound to the Hero composer. */\n  workspaceBound?: boolean | undefined\n}',
     ],
-    ownerPropsReferences: [],
+    ownerPropsReferences: [
+      'Workspace',
+    ],
     standardProps: [
       'useResource: UseResource',
       'useWorkspaces: SnapshotSelectorHook<WorkspaceSnapshot>',
@@ -1171,7 +1151,7 @@ export const CLIENT_SLOT_API: readonly ClientSlotEntry[] = [
     ],
     replaceRisk: 'shadows-shipped-ui',
     example: 'return {\n  inject: [\'slots\'],\n  apply(ctx) {\n    ctx.slots.inject(\'conversation.input.activity\', () => ctx.slots.register(\n      { name: \'conversation.input.activity\' },\n      () => React.createElement(\'div\', null, \'hello\'),\n    ))\n  },\n}',
-    source: 'packages/client/ui-conversation/src/client/contract/slots.ts:273',
+    source: 'packages/client/ui-conversation/src/client/contract/slots.ts:271',
   },
   {
     key: 'conversation.input.attachKnowledge',
@@ -1208,7 +1188,7 @@ export const CLIENT_SLOT_API: readonly ClientSlotEntry[] = [
     ],
     replaceRisk: 'shadows-shipped-ui',
     example: 'return {\n  inject: [\'slots\'],\n  apply(ctx) {\n    ctx.slots.inject(\'conversation.input.attachKnowledge\', () => ctx.slots.register(\n      { name: \'conversation.input.attachKnowledge\' },\n      () => React.createElement(\'div\', null, \'hello\'),\n    ))\n  },\n}',
-    source: 'packages/client/ui-conversation/src/client/contract/slots.ts:283',
+    source: 'packages/client/ui-conversation/src/client/contract/slots.ts:281',
   },
   {
     key: 'conversation.input.attachments',
@@ -1249,7 +1229,7 @@ export const CLIENT_SLOT_API: readonly ClientSlotEntry[] = [
     ],
     replaceRisk: 'shadows-shipped-ui',
     example: 'return {\n  inject: [\'slots\'],\n  apply(ctx) {\n    ctx.slots.inject(\'conversation.input.attachments\', () => ctx.slots.register(\n      { name: \'conversation.input.attachments\' },\n      () => React.createElement(\'div\', null, \'hello\'),\n    ))\n  },\n}',
-    source: 'packages/client/ui-conversation/src/client/contract/slots.ts:277',
+    source: 'packages/client/ui-conversation/src/client/contract/slots.ts:275',
   },
   {
     key: 'conversation.input.attachSessionDocument',
@@ -1288,7 +1268,7 @@ export const CLIENT_SLOT_API: readonly ClientSlotEntry[] = [
     ],
     replaceRisk: 'shadows-shipped-ui',
     example: 'return {\n  inject: [\'slots\'],\n  apply(ctx) {\n    ctx.slots.inject(\'conversation.input.attachSessionDocument\', () => ctx.slots.register(\n      { name: \'conversation.input.attachSessionDocument\' },\n      () => React.createElement(\'div\', null, \'hello\'),\n    ))\n  },\n}',
-    source: 'packages/client/ui-conversation/src/client/contract/slots.ts:289',
+    source: 'packages/client/ui-conversation/src/client/contract/slots.ts:287',
   },
   {
     key: 'conversation.input.dock',
@@ -1356,7 +1336,7 @@ export const CLIENT_SLOT_API: readonly ClientSlotEntry[] = [
     ],
     replaceRisk: 'none',
     example: 'return {\n  inject: [\'slots\'],\n  apply(ctx) {\n    ctx.slots.inject(\'conversation.input.dock\', () => ctx.slots.register(\n      { name: \'conversation.input.dock\', id: \'my-entry\', order: 100, label: \'My entry\' },\n      () => React.createElement(\'div\', null, \'hello\'),\n    ))\n  },\n}',
-    source: 'packages/client/ui-conversation/src/client/contract/slots.ts:263',
+    source: 'packages/client/ui-conversation/src/client/contract/slots.ts:261',
   },
   {
     key: 'conversation.input.left',
@@ -1412,7 +1392,7 @@ export const CLIENT_SLOT_API: readonly ClientSlotEntry[] = [
     ],
     replaceRisk: 'none',
     example: 'return {\n  inject: [\'slots\'],\n  apply(ctx) {\n    ctx.slots.inject(\'conversation.input.left\', () => ctx.slots.register(\n      { name: \'conversation.input.left\', id: \'my-entry\', order: 100, label: \'My entry\' },\n      () => React.createElement(\'div\', null, \'hello\'),\n    ))\n  },\n}',
-    source: 'packages/client/ui-conversation/src/client/contract/slots.ts:269',
+    source: 'packages/client/ui-conversation/src/client/contract/slots.ts:267',
   },
   {
     key: 'conversation.input.model',
@@ -1451,7 +1431,7 @@ export const CLIENT_SLOT_API: readonly ClientSlotEntry[] = [
     ],
     replaceRisk: 'shadows-shipped-ui',
     example: 'return {\n  inject: [\'slots\'],\n  apply(ctx) {\n    ctx.slots.inject(\'conversation.input.model\', () => ctx.slots.register(\n      { name: \'conversation.input.model\' },\n      () => React.createElement(\'div\', null, \'hello\'),\n    ))\n  },\n}',
-    source: 'packages/client/ui-conversation/src/client/contract/slots.ts:303',
+    source: 'packages/client/ui-conversation/src/client/contract/slots.ts:301',
   },
   {
     key: 'conversation.input.model.label',
@@ -1550,7 +1530,7 @@ export const CLIENT_SLOT_API: readonly ClientSlotEntry[] = [
     ],
     replaceRisk: 'none',
     example: 'return {\n  inject: [\'slots\'],\n  apply(ctx) {\n    ctx.slots.inject(\'conversation.input.overlay\', () => ctx.slots.register(\n      { name: \'conversation.input.overlay\', id: \'my-entry\', order: 100, label: \'My entry\' },\n      () => React.createElement(\'div\', null, \'hello\'),\n    ))\n  },\n}',
-    source: 'packages/client/ui-conversation/src/client/contract/slots.ts:265',
+    source: 'packages/client/ui-conversation/src/client/contract/slots.ts:263',
   },
   {
     key: 'conversation.input.permission',
@@ -1589,7 +1569,7 @@ export const CLIENT_SLOT_API: readonly ClientSlotEntry[] = [
     ],
     replaceRisk: 'shadows-shipped-ui',
     example: 'return {\n  inject: [\'slots\'],\n  apply(ctx) {\n    ctx.slots.inject(\'conversation.input.permission\', () => ctx.slots.register(\n      { name: \'conversation.input.permission\' },\n      () => React.createElement(\'div\', null, \'hello\'),\n    ))\n  },\n}',
-    source: 'packages/client/ui-conversation/src/client/contract/slots.ts:297',
+    source: 'packages/client/ui-conversation/src/client/contract/slots.ts:295',
   },
   {
     key: 'conversation.input.plan',
@@ -1628,7 +1608,7 @@ export const CLIENT_SLOT_API: readonly ClientSlotEntry[] = [
     ],
     replaceRisk: 'shadows-shipped-ui',
     example: 'return {\n  inject: [\'slots\'],\n  apply(ctx) {\n    ctx.slots.inject(\'conversation.input.plan\', () => ctx.slots.register(\n      { name: \'conversation.input.plan\' },\n      () => React.createElement(\'div\', null, \'hello\'),\n    ))\n  },\n}',
-    source: 'packages/client/ui-conversation/src/client/contract/slots.ts:295',
+    source: 'packages/client/ui-conversation/src/client/contract/slots.ts:293',
   },
   {
     key: 'conversation.input.right',
@@ -1682,7 +1662,7 @@ export const CLIENT_SLOT_API: readonly ClientSlotEntry[] = [
     occupants: [],
     replaceRisk: 'none',
     example: 'return {\n  inject: [\'slots\'],\n  apply(ctx) {\n    ctx.slots.inject(\'conversation.input.right\', () => ctx.slots.register(\n      { name: \'conversation.input.right\', id: \'my-entry\', order: 100, label: \'My entry\' },\n      () => React.createElement(\'div\', null, \'hello\'),\n    ))\n  },\n}',
-    source: 'packages/client/ui-conversation/src/client/contract/slots.ts:271',
+    source: 'packages/client/ui-conversation/src/client/contract/slots.ts:269',
   },
   {
     key: 'conversation.message.images',

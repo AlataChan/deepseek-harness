@@ -153,10 +153,10 @@ it('drives cold/blank hero entry, lazy prepare/cancel/retry, custom model preser
   cleanups.push(() => page.close())
   await page.goto(scaffold.authenticatedUrl)
   await page.locator('[data-composer-input]').first().waitFor({ state: 'visible', timeout: 20_000 })
-  await page.getByRole('button', { name: /专业能力/ }).waitFor({ state: 'visible', timeout: 15_000 })
+  await page.getByRole('button', { name: '更多能力' }).waitFor({ state: 'visible', timeout: 15_000 })
 
   // Verify dialog starts with honest status badge.
-  await page.getByRole('button', { name: /专业能力/ }).click()
+  await page.getByRole('button', { name: '更多能力' }).click()
   await page.getByRole('menuitem', { name: '网页操作' }).click()
   const dialog = page.getByRole('dialog', { name: '网页操作（只读模式）' })
   await dialog.waitFor({ state: 'visible' })
@@ -185,9 +185,12 @@ it('drives cold/blank hero entry, lazy prepare/cancel/retry, custom model preser
     model: ALT_MODEL,
   })
 
-  // Open via 专业能力 -> test lazy prepare -> cancel -> retry -> ready!
-  await page.getByRole('button', { name: /专业能力/ }).click()
-  await page.getByRole('menuitem', { name: '网页操作' }).click()
+  // Pin 网页操作 onto the belowComposer strip, close the overflow popover (unmounting the portal row
+  // while the pinned card keeps composer inputActions alive), then open from the pinned card.
+  await page.getByRole('button', { name: '更多能力' }).click()
+  await page.locator('[data-capability-pin="desktop-browser-entry"]').click()
+  await page.keyboard.press('Escape')
+  await page.locator('[data-capability-card="desktop-browser-entry"] [data-capability-card-button]').click()
   await dialog.waitFor({ state: 'visible' })
 
   binServer.holdNextDownload(true)

@@ -32,6 +32,7 @@ import {
 import { tmpdir } from 'node:os'
 import { basename, dirname, join, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { adaptOpenArtifact } from './desktop-plugin-adapters/open-artifact.mjs'
 
 const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url))
 const PIN_PATH = join(SCRIPT_DIR, 'desktop-profile-plugins.json')
@@ -61,6 +62,14 @@ export const RETIRED_DESKTOP_BUNDLES = Object.freeze({
  * Leftover overlay names removed unconditionally from a desktop profile on seed and first launch.
  */
 export const STRIP_DESKTOP_BUNDLES = Object.freeze([])
+
+/**
+ * Desktop pins that are Host-only bundles (no dsh.client). The Product Library bridge
+ * answers the pinned Open Artifact Client over the desktop transport and has no UI.
+ */
+export const HOST_ONLY_DESKTOP_PLUGINS = Object.freeze(new Set([
+  '@deepseek-ai/dsh-experimental-desktop-product-library',
+]))
 
 /**
  * Returns true if the dependency specification for dsh-context is a legacy or unverified version
@@ -117,6 +126,7 @@ function npmExecutable() {
 
 /**
  * Fail loud when a directory is not a loadable dsh.bundle + dsh.client package.
+ * Packages in {@link HOST_ONLY_DESKTOP_PLUGINS} are Host-only bundles and must not declare dsh.client.
  * @param {string} dir
  * @param {PluginPin} [expected]
  */
@@ -142,13 +152,19 @@ export function validatePluginDir(dir, expected) {
       throw new Error(`seed: ${manifest.name} dsh.bundle.patch ${patch} is missing`)
     }
   }
-  if (manifest.dsh?.client?.platform !== 'web') {
-    throw new Error(`seed: ${manifest.name} is not a web dsh.client package`)
-  }
-  const clientExport = manifest.exports?.['./client']
-  const clientPath = typeof clientExport === 'string' ? clientExport : clientExport?.default
-  if (typeof clientPath !== 'string' || !existsSync(join(dir, clientPath))) {
-    throw new Error(`seed: ${manifest.name} ./client export is missing on disk`)
+  if (HOST_ONLY_DESKTOP_PLUGINS.has(manifest.name)) {
+    if (manifest.dsh?.client !== undefined) {
+      throw new Error(`seed: ${manifest.name} is registered Host-only but declares dsh.client`)
+    }
+  } else {
+    if (manifest.dsh?.client?.platform !== 'web') {
+      throw new Error(`seed: ${manifest.name} is not a web dsh.client package`)
+    }
+    const clientExport = manifest.exports?.['./client']
+    const clientPath = typeof clientExport === 'string' ? clientExport : clientExport?.default
+    if (typeof clientPath !== 'string' || !existsSync(join(dir, clientPath))) {
+      throw new Error(`seed: ${manifest.name} ./client export is missing on disk`)
+    }
   }
   const main = typeof manifest.main === 'string' ? manifest.main : 'lib/index.js'
   if (!existsSync(join(dir, main))) {
@@ -297,6 +313,21 @@ export function installPluginIntoProfile(src, profileDir, shippedBundles, option
 }
 
 /**
+ * Apply any registered build-time desktop plugin adapter once to a freshly
+ * unpacked npm pin directory before copying into profile resources.
+ * @param {PluginPin} plugin
+ * @param {string} dir
+ * @returns {boolean} true when an adapter ran on `dir`.
+ */
+export function applyDesktopPluginAdapter(plugin, dir) {
+  if (plugin.name === 'dsh-open-artifact') {
+    adaptOpenArtifact(dir)
+    return true
+  }
+  return false
+}
+
+/**
  * Download one pinned plugin from npm into `outDir/<name>`.
  * @param {PluginPin} plugin
  * @param {string} outDir
@@ -323,15 +354,20 @@ export function fetchPlugin(plugin, outDir, options = {}) {
     execFileSync('tar', ['-xzf', tarball, '-C', extract], { stdio: 'pipe' })
     const unpacked = join(extract, 'package')
     validatePluginDir(unpacked, plugin)
+    const staged = join(extract, 'staged')
+    copyPackageTree(unpacked, staged, { preserveNestedRuntime: true })
+    applyDesktopPluginAdapter(plugin, staged)
+    installProductionDependencies(staged)
+    pruneSeedModuleBins(staged)
+    validatePluginDir(staged, plugin)
+
     const dest = join(outDir, ...plugin.name.split('/'))
-    mkdirSync(outDir, { recursive: true })
+    mkdirSync(dirname(dest), { recursive: true })
     if (existsSync(dest) && lstatSync(dest).isSymbolicLink()) {
       throw new Error(`seed: dest ${dest} is a symlink`)
     }
     rmSync(dest, { recursive: true, force: true })
-    copyPackageTree(unpacked, dest, { preserveNestedRuntime: true })
-    installProductionDependencies(dest)
-    pruneSeedModuleBins(dest)
+    cpSync(staged, dest, { recursive: true })
     validatePluginDir(dest, plugin)
     return dest
   } finally {

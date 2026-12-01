@@ -1,0 +1,22 @@
+# Bilingual-pair consistency record for 2026-11-30-octopus-desktop-im-entry-and-pairing.md (docs/i18n/README.md): per heading
+# section, a hash of its English and Chinese blocks outside code blocks and generated regions.
+# After editing either side, bring the other along and re-record with:
+#   pnpm run verify-translation-pairing --write docs/plans/2026-11-30-octopus-desktop-im-entry-and-pairing.md
+/octopus-desktop-im-setup-and-pairing-plan:
+  en: 5d8cabe7cf01d3cf
+  zh: 6a6b517d63367f30
+/octopus-desktop-im-setup-and-pairing-plan/settings-entry:
+  en: a196b2a8bc47e46d
+  zh: 2c005c300c517da1
+/octopus-desktop-im-setup-and-pairing-plan/local-connector-fields:
+  en: ac19196cfa75e040
+  zh: e469a15f4b5e9fb1
+/octopus-desktop-im-setup-and-pairing-plan/local-guided-pairing-delivered-in-s6:
+  en: 643bab346c075534
+  zh: 562853a820d28eb0
+/octopus-desktop-im-setup-and-pairing-plan/resident-service-ownership:
+  en: 55023b42de82048b
+  zh: 32ffbbbee423b000
+/octopus-desktop-im-setup-and-pairing-plan/acceptance:
+  en: 24d39c6512caf666
+  zh: 756028d4144e99f2

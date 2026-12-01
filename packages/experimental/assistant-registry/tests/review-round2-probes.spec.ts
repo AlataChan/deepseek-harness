@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
+import { rmSync } from 'node:fs'
 import { join } from 'node:path'
 import Storage from '@deepseek-ai/dsh-storage'
 import * as StorageJson from '@deepseek-ai/dsh-storage-json'
@@ -74,5 +75,53 @@ describe('Round 2 residual acceptance controls', () => {
       expect(hadCommittedOperation).toBe(true)
       create.mockRestore()
     } finally { vi.restoreAllMocks(); await h.dispose() }
+  })
+
+  it('serves listProfiles and listTeams once SQLite catalog opens without waiting for persisted session replay', async () => {
+    const first = await setupAssistantHarness()
+    const storageRoot = first.storageRoot
+    try {
+      const profile = await first.assistants.createProfile({ name: 'Fast Listed', responsibility: 'Listing latency' })
+      await first.assistants.createConversation(profile.id, { cwd: storageRoot })
+      await first.assistants.createTeam({ name: 'Fast Team', coordinatorProfileId: profile.id })
+    } finally {
+      await first.dispose(true)
+    }
+
+    const second = await setupAssistantHarness([], {}, { withCatalog: false, storageRoot })
+    let releaseReplay!: () => void
+    let replayStarted!: () => void
+    const replayGate = new Promise<void>((resolve) => { releaseReplay = resolve })
+    const replayEntered = new Promise<void>((resolve) => { replayStarted = resolve })
+    let opening: Promise<AssistantCatalog | undefined> | undefined
+    const persistence = second.ctx.get('sessionPersistence')
+    expect(persistence).toBeDefined()
+    const replaySpy = vi.spyOn(persistence!, 'open').mockImplementation(async () => {
+      replayStarted()
+      await replayGate
+      throw new Error('delayed-session-open')
+    })
+    try {
+      await second.ctx.plugin(Storage)
+      await second.ctx.plugin(StorageJson, { root: join(storageRoot, 'storages') })
+      await second.ctx.plugin(StorageDomain, { backend: 'json' })
+
+      opening = second.assistants.initCatalog({ lockPath: join(storageRoot, 'storages', 'assistants.lock') })
+      await replayEntered
+
+      const profiles = await second.assistants.listProfiles(true)
+      const teams = await second.assistants.listTeams(true)
+      expect(profiles.map(item => item.name)).toContain('Fast Listed')
+      expect(teams.map(item => item.name)).toContain('Fast Team')
+
+      releaseReplay()
+      await opening
+    } finally {
+      releaseReplay()
+      await opening?.catch(() => {})
+      replaySpy.mockRestore()
+      await second.dispose()
+      rmSync(storageRoot, { recursive: true, force: true })
+    }
   })
 })

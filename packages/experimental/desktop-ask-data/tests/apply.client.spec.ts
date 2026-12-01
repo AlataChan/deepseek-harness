@@ -5,7 +5,7 @@ import { describe, expect, it, vi } from 'vitest'
 import { SlotRegistry } from '@deepseek-ai/dsh-client-ui-renderer/client'
 import { LocaleRuntime } from '@deepseek-ai/dsh-client-locale/client'
 import { apply, inject } from '../src/client/index.ts'
-import type { CapabilitiesMenuInjected } from '../src/client/index.ts'
+import type { AskDataCapabilityItemInjected } from '../src/client/index.ts'
 import type { DataSourcePageRemotes } from '../src/client/DataSourcePage.tsx'
 
 interface SessionRow {
@@ -68,7 +68,7 @@ async function bench(initial?: { current?: string; byId?: Record<string, Session
   slots.register({
     name: 'conversation',
     children: {
-      'conversation.hero.askData': { kind: 'single', scope: 'root' },
+      'conversation.hero.belowComposer': { kind: 'single', scope: 'root' },
       'conversation.askData.gate': { kind: 'single', scope: 'root' },
       'conversation.hero.brand.mark': { kind: 'single', scope: 'root' },
       'conversation.hero.headline': { kind: 'single', scope: 'root' },
@@ -103,6 +103,15 @@ type GateInjected = DataSourcePageRemotes & {
   currentBound?: { sessionId: string; sourceId: string }
 }
 
+function dataItemInjected(slots: SlotRegistry): AskDataCapabilityItemInjected {
+  const entry = slots.entries('conversation.hero.capabilities.item').find(row => row.options.id === 'desktop-ask-data.data')
+  if (entry?.inject === undefined) throw new Error('missing desktop-ask-data.data capability entry')
+  const result = entry.inject(undefined as never)
+  const openData = result['openData']
+  if (typeof openData !== 'function') throw new Error('missing openData on desktop-ask-data.data')
+  return { openData: openData as () => void }
+}
+
 function gate(slots: SlotRegistry): GateInjected {
   return (slots.entries('conversation.askData.gate')[0]!.inject as unknown as () => GateInjected)()
 }
@@ -130,11 +139,13 @@ describe('desktop-ask-data apply', () => {
     expect(b.slots.entries('settings.general.item')).toHaveLength(0)
   })
 
-  it('registers the chip and opens the gate only on click', async () => {
+  it('registers the belowComposer capability strip and opens the gate only on click', async () => {
     const b = await bench()
-    expect(b.slots.entries('conversation.hero.askData')).toHaveLength(1)
+    expect(b.slots.entries('conversation.hero.belowComposer')).toHaveLength(1)
+    expect(b.slots.entries('conversation.hero.capabilities.item').map(row => row.options.id))
+      .toEqual(['desktop-ask-data.data'])
     expect(b.slots.entries('conversation.askData.gate')).toHaveLength(0)
-    const injected = (b.slots.entries('conversation.hero.askData')[0]!.inject as unknown as () => CapabilitiesMenuInjected)()
+    const injected = dataItemInjected(b.slots)
     injected.openData()
     expect(b.seat.stage).toHaveBeenCalledWith('data-agent', { hold: true })
     expect(b.slots.entries('conversation.askData.gate')).toHaveLength(1)
@@ -154,7 +165,7 @@ describe('desktop-ask-data apply', () => {
         },
       },
     })
-    const injected = (b.slots.entries('conversation.hero.askData')[0]!.inject as unknown as () => CapabilitiesMenuInjected)()
+    const injected = dataItemInjected(b.slots)
     injected.openData()
     const page = gate(b.slots)
     expect(page.currentBlankSessionId).toBeUndefined()
@@ -167,7 +178,7 @@ describe('desktop-ask-data apply', () => {
       current: 's-blank',
       byId: { 's-blank': { id: 's-blank', blank: true } },
     })
-    const injected = (b.slots.entries('conversation.hero.askData')[0]!.inject as unknown as () => CapabilitiesMenuInjected)()
+    const injected = dataItemInjected(b.slots)
     injected.openData()
     const page = gate(b.slots)
     expect(page.currentBlankSessionId).toBe('s-blank')
@@ -198,7 +209,7 @@ describe('desktop-ask-data apply', () => {
 
   it('does not reopen the gate for an advanced-escape session', async () => {
     const b = await bench()
-    const injected = (b.slots.entries('conversation.hero.askData')[0]!.inject as unknown as () => CapabilitiesMenuInjected)()
+    const injected = dataItemInjected(b.slots)
     injected.openData()
     gate(b.slots).onAdvanced('s-adv')
     expect(b.slots.entries('conversation.askData.gate')).toHaveLength(0)
@@ -217,7 +228,7 @@ describe('desktop-ask-data apply', () => {
 
   it('creates an advanced session when the chip opened the gate without a current session', async () => {
     const b = await bench()
-    const injected = (b.slots.entries('conversation.hero.askData')[0]!.inject as unknown as () => CapabilitiesMenuInjected)()
+    const injected = dataItemInjected(b.slots)
     injected.openData()
     await gate(b.slots).createAdvanced({})
     expect(b.remotes.create).toHaveBeenCalledWith({ agentPreset: 'data-agent' })
@@ -235,7 +246,7 @@ describe('desktop-ask-data apply', () => {
         },
       },
     })
-    const injected = (b.slots.entries('conversation.hero.askData')[0]!.inject as unknown as () => CapabilitiesMenuInjected)()
+    const injected = dataItemInjected(b.slots)
     injected.openData()
     await gate(b.slots).createAdvanced({})
     expect(b.remotes.create).toHaveBeenCalledWith({ agentPreset: 'data-agent' })
@@ -253,7 +264,7 @@ describe('desktop-ask-data apply', () => {
         },
       },
     })
-    const injected = (b.slots.entries('conversation.hero.askData')[0]!.inject as unknown as () => CapabilitiesMenuInjected)()
+    const injected = dataItemInjected(b.slots)
     injected.openData()
     await gate(b.slots).createAdvanced({})
     expect(b.remotes.create).toHaveBeenCalledWith({ agentPreset: 'data-agent' })
@@ -262,7 +273,7 @@ describe('desktop-ask-data apply', () => {
 
   it('still opens the gate for a different unbound data-agent session', async () => {
     const b = await bench()
-    const injected = (b.slots.entries('conversation.hero.askData')[0]!.inject as unknown as () => CapabilitiesMenuInjected)()
+    const injected = dataItemInjected(b.slots)
     injected.openData()
     gate(b.slots).onAdvanced('s-adv')
     b.state.current = 's-other'
@@ -289,7 +300,7 @@ describe('desktop-ask-data apply', () => {
         },
       },
     })
-    const injected = (b.slots.entries('conversation.hero.askData')[0]!.inject as unknown as () => CapabilitiesMenuInjected)()
+    const injected = dataItemInjected(b.slots)
     injected.openData()
     const result = await gate(b.slots).createAdvanced({})
     expect(result).toEqual({ ok: true, value: { sessionId: 's-blank' } })
@@ -300,7 +311,7 @@ describe('desktop-ask-data apply', () => {
   it('still leaves the gate when cancel is refused', async () => {
     const b = await bench()
     b.seat.select.mockResolvedValueOnce('busy')
-    const injected = (b.slots.entries('conversation.hero.askData')[0]!.inject as unknown as () => CapabilitiesMenuInjected)()
+    const injected = dataItemInjected(b.slots)
     injected.openData()
     await gate(b.slots).cancel()
     expect(b.seat.clearStage).toHaveBeenCalled()
@@ -310,7 +321,7 @@ describe('desktop-ask-data apply', () => {
 
   it('toggles the gate closed from the chip', async () => {
     const b = await bench()
-    const injected = (b.slots.entries('conversation.hero.askData')[0]!.inject as unknown as () => CapabilitiesMenuInjected)()
+    const injected = dataItemInjected(b.slots)
     injected.openData()
     expect(b.slots.entries('conversation.askData.gate')).toHaveLength(1)
     injected.openData()
@@ -323,7 +334,7 @@ describe('desktop-ask-data apply', () => {
 
   it('closes the gate when cancel is accepted', async () => {
     const b = await bench()
-    const injected = (b.slots.entries('conversation.hero.askData')[0]!.inject as unknown as () => CapabilitiesMenuInjected)()
+    const injected = dataItemInjected(b.slots)
     injected.openData()
     await gate(b.slots).cancel()
     expect(b.seat.clearStage).toHaveBeenCalled()
@@ -356,7 +367,7 @@ describe('desktop-ask-data apply', () => {
       s1: { id: 's1', projectionValues: { agentPreset: 'minimal' } },
     }
     b.emit()
-    const injected = (b.slots.entries('conversation.hero.askData')[0]!.inject as unknown as () => CapabilitiesMenuInjected)()
+    const injected = dataItemInjected(b.slots)
     injected.openData()
     expect(b.seat.stage).toHaveBeenCalled()
     await gate(b.slots).cancel()

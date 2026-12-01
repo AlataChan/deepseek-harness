@@ -10,7 +10,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import { queueHostSubagentPrompt } from '@deepseek-ai/dsh-subagent/internal'
 import { readPersistedSession } from './persisted.ts'
 import type { AgentRegistry } from '@deepseek-ai/dsh-agent'
-import { TeamId, TeamMessageId } from '@deepseek-ai/dsh-experimental-agent-team'
+import { formatProviderFailureSummary, TeamId, TeamMessageId } from '@deepseek-ai/dsh-experimental-agent-team'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { createUserMessage, lastAssistantStreamChunk } from '@deepseek-ai/dsh-llm'
 import {
@@ -340,6 +340,8 @@ export interface GroupRoundSchedulerOptions {
   readonly catalog?: AssistantCatalog | undefined
   readonly seatResolver?: ((teamId: TeamDefinitionId) => Promise<readonly TeamSeat[]>) | undefined
   readonly teamResolver?: ((teamId: TeamDefinitionId) => Promise<TeamDefinition | undefined>) | undefined
+  /** Optional operational team guard blocking discussions/rounds on partial, repair-needed, or archived teams. */
+  readonly teamGuard?: ((teamId: TeamDefinitionId) => Promise<void>) | undefined
   readonly storagePath?: string | undefined
 }
 
@@ -378,6 +380,7 @@ export class GroupRoundScheduler {
    * @returns newly created discussion.
    */
   async createDiscussion(options: CreateGroupDiscussionOptions): Promise<GroupDiscussion> {
+    await this.options.teamGuard?.(options.teamId)
     const id = options.id ? GroupDiscussionId(options.id) : GroupDiscussionId(randomUUID())
     const now = Date.now()
     const discussion: GroupDiscussion = {
@@ -450,6 +453,7 @@ export class GroupRoundScheduler {
   }
 
   private async scheduleRoundStored(options: ScheduleRoundOptions): Promise<GroupRoundJournalEntry> {
+    await this.options.teamGuard?.(options.teamId)
     const bounds: ResolvedRoundBounds = {
       maxSeatsPerRound: options.bounds?.maxSeatsPerRound ?? DEFAULT_ROUND_BOUNDS.maxSeatsPerRound,
       maxHandoffsPerRound: options.bounds?.maxHandoffsPerRound ?? DEFAULT_ROUND_BOUNDS.maxHandoffsPerRound,
@@ -600,6 +604,7 @@ export class GroupRoundScheduler {
     if (initialRound.status === 'cancelled' || initialRound.status === 'failed') {
       return initialRound
     }
+    await this.options.teamGuard?.(initialRound.teamId)
 
     const roundAbort = new AbortController()
     if (options.signal) {
@@ -1321,9 +1326,24 @@ export class GroupRoundScheduler {
     }
     if (signal?.aborted) return { status: 'cancelled', tokensUsed: replyTokens }
     if (!msgEvent || !replyText) {
+      const turnEnd = newEvents.findLast(e => e.type === 'turn/end')
+      const attempt = newEvents.findLast(e => e.type === 'assistant/attempt')
+      const turnErr = turnEnd?.type === 'turn/end' && turnEnd.data.reason.kind === 'error'
+        ? turnEnd.data.reason.error
+        : undefined
+      const attemptFinish = attempt?.type === 'assistant/attempt'
+        ? lastAssistantStreamChunk(attempt.data.stream, 'finish')
+        : undefined
+      const attemptErr = attemptFinish?.reason.kind === 'error' ? attemptFinish.reason.failure : undefined
+      const failure = turnErr ?? attemptErr
+      const errorText = failure
+        ? formatProviderFailureSummary(failure)
+        : turnEnd?.type === 'turn/end' && turnEnd.data.reason.kind !== 'completed'
+          ? `Turn ended with ${turnEnd.data.reason.kind}`
+          : 'No response message produced by agent'
       return {
         status: 'failed',
-        error: 'No response message produced by agent',
+        error: errorText,
         tokensUsed: replyTokens,
       }
     }

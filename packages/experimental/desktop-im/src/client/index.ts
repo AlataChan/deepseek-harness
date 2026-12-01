@@ -8,7 +8,7 @@ import type {} from '@deepseek-ai/dsh-client-ui-layout/client'
 import type {} from '@deepseek-ai/dsh-client-ui-workspace/client'
 import { z } from 'zod'
 import { snapshotSchema } from '../schema.ts'
-import { ImSettings, type ImSettingsActions } from './ImSettings.tsx'
+import { DesktopImActionError, ImSettings, type ImSettingsActions } from './ImSettings.tsx'
 import { ImNotices, ImToast } from './ImToast.tsx'
 import { NS, en, zh, type ImLocaleKey } from './locales.ts'
 
@@ -26,8 +26,21 @@ export function apply(ctx: Context): void {
   const t = ctx.locale.bind(NS)
   const connection = ctx.get('connection') as ConnectionHandle
   const call = async (method: string, args: object, signal?: AbortSignal): Promise<unknown> => {
-    const result = await connection.rpc.call('/api', method, { args }, signal)
-    if (!result.ok) throw new Error('Desktop IM operation failed')
+    let result: Awaited<ReturnType<ConnectionHandle['rpc']['call']>>
+    try {
+      result = await connection.rpc.call('/api', method, { args }, signal)
+    } catch (error) {
+      if (error instanceof Error && /timed out/i.test(error.message)) {
+        throw new DesktopImActionError('timeout')
+      }
+      throw error
+    }
+    if (!result.ok) {
+      const code = result.error.code
+      if (code === 'desktopIm/ownership-busy') throw new DesktopImActionError('ownership-busy')
+      if (code === 'desktopIm/bootstrap-failed') throw new DesktopImActionError('bootstrap-failed')
+      throw new DesktopImActionError('failed')
+    }
     return result.value
   }
   const notices = new ImNotices()
@@ -50,6 +63,15 @@ export function apply(ctx: Context): void {
     save: async (channel, config, secret) => operate('save', { channel, config, secret }, 'saved'),
     test: async channel => operate('test', { channel }, 'tested'),
     setEnabled: async (channel, enabled) => operate('setEnabled', { channel, enabled }, enabled ? 'enabled' : 'disabled'),
+    beginPairing: async (channel, input) => operate('beginPairing', { channel, input }, 'pairingStarted'),
+    cancelPairing: async (channel, attemptId) => operate(
+      'cancelPairing',
+      attemptId === undefined ? { channel } : { channel, attemptId },
+      'pairingDoneCancelled',
+    ),
+    confirmPairing: async (channel, input) => operate('confirmPairing', { channel, input }, 'pairingConfirmed'),
+    participantRoomStatus: async signal => z.object({ configured: z.boolean() })
+      .parse(await call('desktopIm/getParticipantRoomStatus', {}, signal)),
   }
   ctx.slots.inject('settings.section', () => ctx.slots.register({
     name: 'settings.section', id: 'desktop-im', order: 12, label: () => t('nav'), locale: NS,

@@ -49,6 +49,38 @@ function isMainSessionBrowserPreset(ctx: ClientContext): boolean {
 }
 
 /**
+ * Track live composer `InputActions` across simultaneously mounted entries
+ * (pinned Hero card, overflow portal row, active composer trigger). Releasing
+ * one entry removes only its own registration and preserves any remaining owner.
+ * @returns owner-scoped bind/current/clear controller.
+ */
+export function createInputActionsRegistry(): {
+  readonly bind: (actions: InputActions | undefined) => () => void
+  readonly current: () => InputActions | undefined
+  readonly clear: () => void
+} {
+  const owners = new Map<symbol, InputActions>()
+  return {
+    bind(actions) {
+      if (actions === undefined) return () => {}
+      const token = Symbol('desktop-browser-input-actions')
+      owners.set(token, actions)
+      return () => {
+        owners.delete(token)
+      }
+    },
+    current() {
+      let latest: InputActions | undefined
+      for (const actions of owners.values()) latest = actions
+      return latest
+    },
+    clear() {
+      owners.clear()
+    },
+  }
+}
+
+/**
  * Register the Web Operation UI slots on `ctx`.
  * @param ctx - Browser Cordis client context.
  * @param remote - Mounted `desktopBrowser` Remote namespace (or resolved from `ctx.remote`).
@@ -56,20 +88,24 @@ function isMainSessionBrowserPreset(ctx: ClientContext): boolean {
  */
 export function registerUi(ctx: ClientContext, remote?: DesktopBrowserRemote): () => void {
   const source = createBrowserSource(remote ?? readRemoteNamespace(ctx))
+  const inputActions = createInputActionsRegistry()
   const disposeLocale = ctx.locale.register(NS, { zh, en })
-  const allocated: Array<() => void> = [() => { source.dispose() }, disposeLocale]
+  const allocated: Array<() => void> = [
+    () => { inputActions.clear() },
+    () => { source.dispose() },
+    disposeLocale,
+  ]
 
-  let activeInputActions: InputActions | undefined
-  const bindInputActions = (actions: InputActions | undefined): void => {
-    activeInputActions = actions
-  }
+  const bindInputActions = (actions: InputActions | undefined): (() => void) => inputActions.bind(actions)
 
   try {
+    const t = ctx.locale.bind(NS)
     allocated.push(ctx.slots.inject('conversation.hero.capabilities.item', () =>
       ctx.slots.register({
         name: 'conversation.hero.capabilities.item',
         id: 'desktop-browser-entry',
-        order: 35,
+        order: 40,
+        label: () => t('entry.label'),
         locale: NS,
         inject: () => ({
           source,
@@ -99,7 +135,7 @@ export function registerUi(ctx: ClientContext, remote?: DesktopBrowserRemote): (
         locale: NS,
         inject: () => ({
           source,
-          onSubmitPrompt: (promptText: string) => launchBrowserTask(ctx, promptText, activeInputActions),
+          onSubmitPrompt: (promptText: string) => launchBrowserTask(ctx, promptText, inputActions.current()),
         }),
       }, BrowserOperationModal)))
 

@@ -72,10 +72,12 @@ export function apply(ctx: ClientContext): void {
         ...workspaceId === undefined ? {} : { workspaceId },
       }
     }
+    const t = scope.locale.bind(NS)
     return scope.slots.inject('conversation.hero.capabilities.item', () => scope.slots.register({
       name: 'conversation.hero.capabilities.item',
       id: 'desktop-speech-transcribe',
       order: 35,
+      label: () => t('row.label'),
       locale: NS,
       inject: injectRow,
     }, TranscriptAudioRow))

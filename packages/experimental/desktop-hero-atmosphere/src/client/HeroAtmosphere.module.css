@@ -56,6 +56,20 @@
   position: absolute;
   inset: 0;
   z-index: 2;
-  background: color-mix(in srgb, var(--dsw-alias-bg-base) 48%, transparent);
+  background: linear-gradient(
+    180deg,
+    color-mix(in srgb, var(--dsw-alias-bg-base) 26%, transparent) 0%,
+    color-mix(in srgb, var(--dsw-alias-bg-base) 46%, transparent) 44%,
+    color-mix(in srgb, var(--dsw-alias-bg-base) 30%, transparent) 100%
+  );
   pointer-events: none;
+}
+
+:global(body[data-ds-dark-theme]) .veil {
+  background: linear-gradient(
+    180deg,
+    color-mix(in srgb, var(--dsw-alias-bg-base) 76%, transparent) 0%,
+    color-mix(in srgb, var(--dsw-alias-bg-base) 84%, transparent) 48%,
+    color-mix(in srgb, var(--dsw-alias-bg-base) 78%, transparent) 100%
+  );
 }

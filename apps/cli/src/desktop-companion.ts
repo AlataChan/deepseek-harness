@@ -77,7 +77,13 @@ async function main(): Promise<void> {
       patchFiles: [],
       args: ['--workspace-root', startup.workspaceRoot],
       onContextCreated: (ctx, shutdown) => {
+        // Parent stdin EOF emits `end`, `close`, and `port.disconnect` in the
+        // same turn; coalesce them into one graceful bounded shutdown instead
+        // of escalating straight to `process.exit(0)` before disposers run.
+        let stopping = false
         const stopFor = (trigger: string): void => {
+          if (stopping) return
+          stopping = true
           process.stderr.write(`dsh desktop companion: shutting down (${trigger})\n`)
           shutdown.interrupt(0)
         }

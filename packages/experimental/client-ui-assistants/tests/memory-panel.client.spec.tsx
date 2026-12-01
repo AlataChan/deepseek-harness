@@ -51,7 +51,7 @@ describe('MemoryPanel (S18 Client UI)', () => {
     )
 
     expect(screen.getByText('常驻记忆')).toBeDefined()
-    expect(screen.getByText('智能体记忆')).toBeDefined()
+    expect(screen.getByText('AI员工记忆')).toBeDefined()
     expect(screen.getByText('暂无常驻记忆')).toBeDefined()
   })
 

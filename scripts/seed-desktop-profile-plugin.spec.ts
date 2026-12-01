@@ -419,3 +419,36 @@ it('pins session-inspector as a loadable workspace desktop profile plugin', () =
   expect(manifest.dsh?.bundle?.patch).toBe('./cordis.patch.yml')
   expect(manifest.files).toContain('cordis.patch.yml')
 })
+
+it('pins dsh-open-artifact@0.17.0 as defaultEnabled: false and copies hero-atmosphere media without motion intermediates', () => {
+  const pins = JSON.parse(readFileSync(new URL('./desktop-profile-plugins.json', import.meta.url), 'utf8'))
+  const openArtifactPin = pins.plugins.find((entry: { name: string }) => entry.name === 'dsh-open-artifact')
+  expect(openArtifactPin).toEqual({
+    name: 'dsh-open-artifact',
+    version: '0.17.0',
+    defaultEnabled: false,
+  })
+
+  const heroPin = pins.plugins.find(
+    (entry: { name: string }) => entry.name === '@deepseek-ai/dsh-experimental-desktop-hero-atmosphere',
+  )
+  expect(heroPin).toMatchObject({
+    source: 'workspace',
+    path: 'packages/experimental/desktop-hero-atmosphere',
+  })
+  const heroDir = new URL('../packages/experimental/desktop-hero-atmosphere', import.meta.url).pathname
+  for (const leaf of ['poster.jpg', 'k1.jpg', 'hero.mp4']) {
+    expect(existsSync(join(heroDir, 'media', leaf))).toBe(true)
+    expect(isSeedPayloadPath(`/media/${leaf}`)).toBe(true)
+  }
+  if (existsSync(join(heroDir, 'lib', 'index.js')) && existsSync(join(heroDir, 'lib', 'client.js'))) {
+    const root = mkdtempSync(join(tmpdir(), 'dsh-seed-hero-real-'))
+    fixtures.push(root)
+    const staged = fetchWorkspacePlugin(heroPin, join(root, 'out'))
+    expect(existsSync(join(staged, 'motion'))).toBe(false)
+    expect(existsSync(join(staged, 'src'))).toBe(false)
+    expect(existsSync(join(staged, 'media', 'poster.jpg'))).toBe(true)
+    expect(existsSync(join(staged, 'media', 'k1.jpg'))).toBe(true)
+    expect(existsSync(join(staged, 'media', 'hero.mp4'))).toBe(true)
+  }
+})

@@ -5,7 +5,7 @@
  */
 
 import { useRef, useState, type ChangeEvent } from 'react'
-import { MenuItemButton } from '@deepseek-ai/dsh-client-ui-primitives'
+import { IconMicrophoneOutlineRegular, MenuItemButton } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import type { InjectFace, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
 import type { SpeechTranscribeKey } from './locales.ts'
@@ -83,7 +83,8 @@ export function encodeAudioBytes(bytes: Uint8Array): string {
  * @returns the row, its hidden file control, and any inline notice.
  */
 export function TranscriptAudioRow({
-  inputActions, sessionId, remotes, workspaceId, close: closeMenu, t,
+  inputActions, sessionId, remotes, workspaceId,
+  close: closeMenu, presentation = 'row', inert = false, onRequestWorkspace, t,
 }: TranscriptAudioRowProps) {
   const [notice, setNotice] = useState<string | undefined>()
   const [busy, setBusy] = useState(false)
@@ -148,12 +149,42 @@ export function TranscriptAudioRow({
     if (next === undefined) return
     void stage(next)
   }
+  const trigger = (): void => {
+    if (inert) {
+      closeMenu()
+      onRequestWorkspace?.()
+      return
+    }
+    fileInputRef.current?.click()
+  }
   return (
     <>
+      {presentation === 'card'
+        ? (
+          <button
+            type="button"
+            disabled={busy}
+            data-capability-card-button=""
+            data-capability-id="desktop-speech-transcribe"
+            onClick={trigger}
+          >
+            <span data-capability-card-head="">
+              <IconMicrophoneOutlineRegular size={15} />
+              <span data-capability-card-title="">{t('row.label')}</span>
+            </span>
+            <span data-capability-card-hint="">{t('row.hint')}</span>
+          </button>
+        )
+        : (
+          <MenuItemButton
+            icon={<IconMicrophoneOutlineRegular size={14} />}
+            disabled={busy}
+            onSelect={trigger}
+          >
+            {t('row.label')}
+          </MenuItemButton>
+        )}
       {notice === undefined ? null : <p className={css.notice} role="alert">{notice}</p>}
-      <MenuItemButton disabled={busy} onSelect={() => { fileInputRef.current?.click() }}>
-        {t('row.label')}
-      </MenuItemButton>
       <input
         ref={fileInputRef}
         type="file"

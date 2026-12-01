@@ -145,6 +145,9 @@ export const assistantConversationSchema: z.ZodType<AssistantConversation> = z.o
 /** Zod schema for team seat role enum. */
 export const teamSeatRoleSchema = z.enum(['coordinator', 'teammate'])
 
+/** Zod schema for team seat routing mode enum. */
+export const teamSeatRouteModeSchema = z.enum(['fixed', 'follow_coordinator', 'profile'])
+
 /** Zod schema for team seat records. */
 export const teamSeatSchema: z.ZodType<TeamSeat> = z.object({
   id: z.string().min(1).transform(TeamSeatId),
@@ -154,6 +157,7 @@ export const teamSeatSchema: z.ZodType<TeamSeat> = z.object({
   name: z.string().min(1),
   duty: z.string(),
   title: z.string().optional(),
+  routeMode: teamSeatRouteModeSchema.optional(),
   modelOverride: modelSelectionSchema.optional(),
   capabilities: capabilityPolicySchema.optional(),
   runtimeInstances: z.array(z.string().min(1).transform(SessionId)).default([]),
@@ -172,6 +176,7 @@ export const teamSeatSchema: z.ZodType<TeamSeat> = z.object({
   name: val.name,
   duty: val.duty,
   ...val.title !== undefined ? { title: val.title } : {},
+  ...val.routeMode !== undefined ? { routeMode: val.routeMode } : {},
   ...val.modelOverride !== undefined ? { modelOverride: val.modelOverride } : {},
   ...val.capabilities !== undefined ? { capabilities: val.capabilities } : {},
   runtimeInstances: val.runtimeInstances,
@@ -234,6 +239,8 @@ export const institutionAdoptionSchema: z.ZodType<InstitutionAdoptionRecord> = z
   revision: z.number().int().min(1),
   adoptedAt: z.number(),
   updatedAt: z.number(),
+  operationId: z.string().min(1).transform(ProvisioningOperationId).optional(),
+  sharedWorkspaceId: z.string().optional(),
   error: z.string().optional(),
 }).strict().transform((val): InstitutionAdoptionRecord => ({
   id: val.id,
@@ -245,6 +252,8 @@ export const institutionAdoptionSchema: z.ZodType<InstitutionAdoptionRecord> = z
   revision: val.revision,
   adoptedAt: val.adoptedAt,
   updatedAt: val.updatedAt,
+  ...val.operationId !== undefined ? { operationId: val.operationId } : {},
+  ...val.sharedWorkspaceId !== undefined ? { sharedWorkspaceId: val.sharedWorkspaceId } : {},
   ...val.error !== undefined ? { error: val.error } : {},
 }))
 

@@ -321,7 +321,10 @@ export class DingTalkTransport {
 
   private async doClose(): Promise<void> {
     const disconnect = Promise.resolve().then(() => this.dwClient?.disconnect())
-    const startup = this.startPromise?.then(async () => { await this.dwClient?.disconnect() })
+    const startup = this.startPromise?.then(
+      async () => { await this.dwClient?.disconnect() },
+      () => undefined,
+    )
     await Promise.all([disconnect, startup,
       Promise.allSettled([...this.inFlightHandshakes, ...this.inFlightSends])])
     this.dwClient = null

@@ -250,6 +250,17 @@ else
   bad "desktop-profile-plugins.json missing dsh-context"
 fi
 
+if grep -q '"name": "dsh-open-artifact"' "$PIN"; then
+  if grep -A 3 '"name": "dsh-open-artifact"' "$PIN" | grep -q '"version": "0.17.0"' && \
+     grep -A 3 '"name": "dsh-open-artifact"' "$PIN" | grep -q '"defaultEnabled": false'; then
+    ok "desktop-profile-plugins.json pins dsh-open-artifact@0.17.0 with defaultEnabled: false"
+  else
+    bad "desktop-profile-plugins.json has dsh-open-artifact without version 0.17.0 or defaultEnabled: false"
+  fi
+else
+  bad "desktop-profile-plugins.json missing dsh-open-artifact"
+fi
+
 if "$RES/node" "$REPO_ROOT/scripts/verify-agent-reach-payload.mjs" "$RES/profile-plugins/@deepseek-ai/dsh-experimental-agent-reach"; then
   ok "Agent-Reach includes frozen manifests and no eager runtime payload"
 else
@@ -264,6 +275,17 @@ if [[ -f "$BUNDLED_PLUGINS_JSON" ]]; then
     ok "packaged profile-plugins/plugins.json pins dsh-context@0.74.0 with defaultEnabled: false"
   else
     bad "packaged profile-plugins/plugins.json missing dsh-context@0.74.0 with defaultEnabled: false"
+  fi
+  if grep -A 3 '"dsh-open-artifact"' "$BUNDLED_PLUGINS_JSON" | grep -q '"version": "0.17.0"' && \
+     grep -A 3 '"dsh-open-artifact"' "$BUNDLED_PLUGINS_JSON" | grep -q '"defaultEnabled": false'; then
+    ok "packaged profile-plugins/plugins.json pins dsh-open-artifact@0.17.0 with defaultEnabled: false"
+  else
+    bad "packaged profile-plugins/plugins.json missing dsh-open-artifact@0.17.0 with defaultEnabled: false"
+  fi
+  if grep -A 3 '"@deepseek-ai/dsh-experimental-desktop-product-library"' "$BUNDLED_PLUGINS_JSON" | grep -q '"defaultEnabled": true'; then
+    ok "packaged profile-plugins/plugins.json pins desktop-product-library Host bridge with defaultEnabled: true"
+  else
+    bad "packaged profile-plugins/plugins.json missing desktop-product-library Host bridge"
   fi
 else
   bad "packaged profile-plugins/plugins.json is missing"
@@ -366,12 +388,32 @@ while IFS= read -r dest; do
     else
       bad "$dest failed seed validation"
     fi
+    if [[ "$dest" == "@deepseek-ai/dsh-experimental-desktop-product-library" ]]; then
+      if [[ -f "$plugin_dir/lib/index.js" && -f "$plugin_dir/lib/typert.host.js" && -f "$plugin_dir/cordis.patch.yml" ]] \
+        && grep -q 'productLibrary' "$plugin_dir/lib/index.js" \
+        && grep -q 'desktopStartup' "$plugin_dir/lib/index.js"; then
+        ok "$dest ships built Host productLibrary Remote gated by desktopStartup"
+      else
+        bad "$dest missing built Host productLibrary Remote or desktopStartup gate — run pnpm run build before packaging"
+      fi
+    fi
     if [[ "$dest" == "dsh-open-artifact" ]]; then
       if [[ -s "$plugin_dir/vendor/artifact-types/motion/artifact-type.json" \
         && -s "$plugin_dir/vendor/type-server/editors/motion/index.html" ]]; then
         ok "$dest includes the Motion type and editor"
       else
         bad "$dest is missing its packaged Motion runtime"
+      fi
+      if "$RES/node" "$REPO_ROOT/scripts/desktop-plugin-adapters/open-artifact.mjs" verify "$plugin_dir" >/dev/null; then
+        ok "$dest carries the verified 产品库 zh localization, native-carrier EventSource guard, and productLibrary transport/viewer adapter (en and PANEL_ID preserved)"
+      else
+        bad "$dest lib/client.js missing verified 产品库 localization, native-carrier EventSource guard, or productLibrary transport/viewer adapter"
+      fi
+      # WKWebView throws on a CSP-blocked EventSource; an enabled bundle must still activate at cold boot.
+      if "$RES/node" "$REPO_ROOT/scripts/desktop-plugin-adapters/qualify-open-artifact.mjs" native-apply "$plugin_dir/lib/client.js"; then
+        ok "$dest activates under native carrier CSP semantics without constructing an EventSource"
+      else
+        bad "$dest fails apply under native carrier CSP semantics (desktop cold boot would report dsh-open-artifact: failed)"
       fi
     fi
     if [[ "$dest" == "@deepseek-ai/dsh-experimental-desktop-ask-data" ]]; then
@@ -873,22 +915,25 @@ else
 fi
 
 if [[ -f "$ASSISTANT_CLIENT" ]] \
-  && grep -q 'sea-whale' "$ASSISTANT_CLIENT" \
-  && grep -q 'sea-seal-apricot' "$ASSISTANT_CLIENT" \
-  && grep -q 'bot-sprout' "$ASSISTANT_CLIENT" \
-  && grep -q 'bot-coral' "$ASSISTANT_CLIENT" \
-  && grep -q 'avatarSeaside' "$ASSISTANT_CLIENT" \
-  && grep -q 'avatarRobots' "$ASSISTANT_CLIENT" \
+  && grep -q 'avatarPeople' "$ASSISTANT_CLIENT" \
+  && grep -q 'roomCharacterPortrait' "$ASSISTANT_CLIENT" \
+  && grep -q 'data-team-badge' "$ASSISTANT_CLIENT" \
   && grep -q 'data-character' "$ASSISTANT_CLIENT"; then
-  ok "bundled assistants avatars include default Seaside Friends and optional Soft Robots"
+  ok "bundled assistants Client uses shared Team Room portraits and team portrait badges"
 else
-  bad "bundled assistants Client missing character avatar series — rebuild Client bundles"
+  bad "bundled assistants Client missing shared Team Room portrait controls — rebuild Client bundles"
 fi
 
 if "$RES/node" "$REPO_ROOT/scripts/verify-assistant-brand-assets.mjs" "$APP"; then
-  ok "approved whale brand and five generated portraits match the packaged Client plugins"
+  ok "approved whale brand and six shared Team Room portraits match the packaged Client plugins"
 else
   bad "packaged brand or generated portraits are stale or missing"
+fi
+
+if "$RES/node" "$REPO_ROOT/scripts/verify-desktop-team-v2.mjs" "$APP"; then
+  ok "bundled Team v2 Client (31+ WebP sprites, character/participant markers) and harness Host markers verified"
+else
+  bad "bundled Team v2 Client or harness Host markers are stale or missing — run pnpm run build before packaging"
 fi
 
 if [[ -f "$ASSISTANT_CLIENT" ]] \
@@ -912,7 +957,7 @@ if [[ -f "$ASSISTANT_CLIENT" ]] \
   && grep -q 'assistants.workspace-choice' "$ASSISTANT_CLIENT" \
   && grep -q 'assistants.selector' "$ASSISTANT_CLIENT" \
   && grep -q 'selector-current-name' "$ASSISTANT_CLIENT" \
-  && grep -q 'selector-avatar-shelf' "$ASSISTANT_CLIENT" \
+  && grep -q 'data-assistant-selector' "$ASSISTANT_CLIENT" \
   && grep -q 'Assistant binding does not match the selected Session' "$ASSISTANT_CLIENT"; then
   ok "bundled assistants bind workspace sessions before navigation and display confirmed identity"
 else

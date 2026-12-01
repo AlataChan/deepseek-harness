@@ -354,7 +354,7 @@ export type SessionEvent<T extends SessionEventType = SessionEventType> = {
 'assistant/auxiliary': AssistantAuxiliaryEvent
 ```
 
-来源：[`packages/experimental/assistant-registry/src/types.ts:664`](../packages/experimental/assistant-registry/src/types.ts)
+来源：[`packages/experimental/assistant-registry/src/types.ts:733`](../packages/experimental/assistant-registry/src/types.ts)
 
 <a id="assistantmessage--surface"></a>
 
@@ -1131,7 +1131,7 @@ export type SessionEvent<T extends SessionEventType = SessionEventType> = {
 
 类型：[TeamId](subsystems/agent-team.zh.md) · [TeamMemberSnapshot](subsystems/agent-team.zh.md)
 
-来源：[`packages/experimental/agent-team/src/types.ts:361`](../packages/experimental/agent-team/src/types.ts)
+来源：[`packages/experimental/agent-team/src/types.ts:476`](../packages/experimental/agent-team/src/types.ts)
 
 <a id="teammessagedelivered--log-only"></a>
 
@@ -1152,7 +1152,7 @@ export type SessionEvent<T extends SessionEventType = SessionEventType> = {
 
 类型：[TeamId](subsystems/agent-team.zh.md) · [TeamMessageId](subsystems/agent-team.zh.md)
 
-来源：[`packages/experimental/agent-team/src/types.ts:367`](../packages/experimental/agent-team/src/types.ts)
+来源：[`packages/experimental/agent-team/src/types.ts:482`](../packages/experimental/agent-team/src/types.ts)
 
 <a id="teammessagequeued--log-only"></a>
 
@@ -1165,7 +1165,7 @@ export type SessionEvent<T extends SessionEventType = SessionEventType> = {
 
 类型：[TeamId](subsystems/agent-team.zh.md) · [TeamMessageSnapshot](subsystems/agent-team.zh.md)
 
-来源：[`packages/experimental/agent-team/src/types.ts:365`](../packages/experimental/agent-team/src/types.ts)
+来源：[`packages/experimental/agent-team/src/types.ts:480`](../packages/experimental/agent-team/src/types.ts)
 
 <a id="teamtask--log-only"></a>
 
@@ -1178,7 +1178,7 @@ export type SessionEvent<T extends SessionEventType = SessionEventType> = {
 
 类型：[TeamId](subsystems/agent-team.zh.md) · [TeamTaskSnapshot](subsystems/agent-team.zh.md)
 
-来源：[`packages/experimental/agent-team/src/types.ts:363`](../packages/experimental/agent-team/src/types.ts)
+来源：[`packages/experimental/agent-team/src/types.ts:478`](../packages/experimental/agent-team/src/types.ts)
 
 ### `todo/*`
 
@@ -3562,7 +3562,7 @@ SHA-256: `8085524dd3661d98e93c7c99bf5ba1d0601c1e11fd3dc22ed2069a71a37e83ed`
 
 SHA-256: `e727e88ea2d5ae066e4d3b2862a5400b1483758e8e73edea898f2fbcd18f18e8`
 
-来源：[`packages/experimental/assistant-registry/src/types.ts:650`](../packages/experimental/assistant-registry/src/types.ts)
+来源：[`packages/experimental/assistant-registry/src/types.ts:719`](../packages/experimental/assistant-registry/src/types.ts)
 
 以下类型之一：
 
@@ -5465,7 +5465,7 @@ SHA-256: `dfce5db4aa42b7ebe0bb79eca92553587287e18c06b9eba85cbfb9d332e26acd`
 
 SHA-256: `5414fccb3ac68b960b81d1be8429c7469de28ff9993dc5700e218276ca9404a5`
 
-来源：[`packages/experimental/agent-team/src/types.ts:56`](../packages/experimental/agent-team/src/types.ts)
+来源：[`packages/experimental/agent-team/src/types.ts:91`](../packages/experimental/agent-team/src/types.ts)
 
 | 属性 | 存在性 | 类型 |
 |---|---|---|
@@ -5488,7 +5488,7 @@ SHA-256: `5414fccb3ac68b960b81d1be8429c7469de28ff9993dc5700e218276ca9404a5`
 
 SHA-256: `30dea6ff7bbf6b264e98412a1ea9f37ed6baf1c8a592a33cb57378c9535b5c99`
 
-来源：[`packages/experimental/agent-team/src/types.ts:159`](../packages/experimental/agent-team/src/types.ts)
+来源：[`packages/experimental/agent-team/src/types.ts:209`](../packages/experimental/agent-team/src/types.ts)
 
 | 属性 | 存在性 | 类型 |
 |---|---|---|
@@ -5511,7 +5511,7 @@ SHA-256: `30dea6ff7bbf6b264e98412a1ea9f37ed6baf1c8a592a33cb57378c9535b5c99`
 
 SHA-256: `b7f895af3e2dc477f8a41f8222430ab30627a5bf88117c7ea065ed0c9a428b12`
 
-来源：[`packages/experimental/agent-team/src/types.ts:171`](../packages/experimental/agent-team/src/types.ts)
+来源：[`packages/experimental/agent-team/src/types.ts:221`](../packages/experimental/agent-team/src/types.ts)
 
 | 属性 | 存在性 | 类型 |
 |---|---|---|
@@ -5534,7 +5534,7 @@ SHA-256: `b7f895af3e2dc477f8a41f8222430ab30627a5bf88117c7ea065ed0c9a428b12`
 
 SHA-256: `51edec100659da3a9bd9c3f6ba1180f5e64ec9a1585e5057080df45c180bd357`
 
-来源：[`packages/experimental/agent-team/src/types.ts:93`](../packages/experimental/agent-team/src/types.ts)
+来源：[`packages/experimental/agent-team/src/types.ts:143`](../packages/experimental/agent-team/src/types.ts)
 
 | 属性 | 存在性 | 类型 |
 |---|---|---|
@@ -5557,7 +5557,7 @@ SHA-256: `51edec100659da3a9bd9c3f6ba1180f5e64ec9a1585e5057080df45c180bd357`
 
 SHA-256: `b2d2a01e51341a3bfec809198952c8c830a7899f4cb6ecd3c1dc0b5d9a2af943`
 
-来源：[`packages/experimental/agent-team/src/types.ts:90`](../packages/experimental/agent-team/src/types.ts)
+来源：[`packages/experimental/agent-team/src/types.ts:140`](../packages/experimental/agent-team/src/types.ts)
 
 以下类型之一：
 
@@ -5639,7 +5639,7 @@ SHA-256: `fec5442b9ee4122e10514d81d5a43648003fe8bfb7ee2ba50c0cdbdd383ed394`
 
 SHA-256: `79de0f4aacab1b0dedd4890131e1a6e626811a032ba9d05e51fd05a2479bf306`
 
-来源：[`packages/experimental/assistant-registry/src/types.ts:631`](../packages/experimental/assistant-registry/src/types.ts)
+来源：[`packages/experimental/assistant-registry/src/types.ts:700`](../packages/experimental/assistant-registry/src/types.ts)
 
 | 属性 | 存在性 | 类型 |
 |---|---|---|
@@ -6530,7 +6530,7 @@ SHA-256: `cf4f0f4456d7332e17641a656504d80946f462ecc75abf1501c15a54223c8612`
 
 SHA-256: `bd1c8bf6c1322c75dcc66d8020c3dc0b54e2a3b90ee571916fd326448800d206`
 
-来源：[`packages/experimental/agent-team/src/types.ts:367`](../packages/experimental/agent-team/src/types.ts)
+来源：[`packages/experimental/agent-team/src/types.ts:482`](../packages/experimental/agent-team/src/types.ts)
 
 | 属性 | 存在性 | 类型 |
 |---|---|---|
@@ -8432,7 +8432,7 @@ SHA-256: `9c001ecb5e1d3c3894410db2a1e383842e5f8454fb52182338686158abc1b3ee`
 
 SHA-256: `f3d9a2a66cd1bb382c23a2964fbf771fd15ec14a08efbfd265bfbf76efd2592e`
 
-来源：[`packages/experimental/agent-team/src/types.ts:361`](../packages/experimental/agent-team/src/types.ts)
+来源：[`packages/experimental/agent-team/src/types.ts:476`](../packages/experimental/agent-team/src/types.ts)
 
 | 属性 | 存在性 | 类型 |
 |---|---|---|
@@ -8460,7 +8460,7 @@ SHA-256: `6bc8e51124d0874bc89e1d0ceff381a9c3cd0fc240667d69f841ce4f60f65fe5`
 
 SHA-256: `e949b39ec93240d3ecab242af8a122ef939b466f57aacd4de4df1f6669ba47d1`
 
-来源：[`packages/experimental/agent-team/src/types.ts:365`](../packages/experimental/agent-team/src/types.ts)
+来源：[`packages/experimental/agent-team/src/types.ts:480`](../packages/experimental/agent-team/src/types.ts)
 
 | 属性 | 存在性 | 类型 |
 |---|---|---|
@@ -8645,7 +8645,7 @@ SHA-256: `477614bca595a9e7adb5a1870be446b9a8684f3ba8950259d6289f2d3b74f028`
 
 SHA-256: `a40d12070f6f4a124f32fb3cc86e7857554702e32f0eda3080a25c4b9ac9b18c`
 
-来源：[`packages/experimental/agent-team/src/types.ts:363`](../packages/experimental/agent-team/src/types.ts)
+来源：[`packages/experimental/agent-team/src/types.ts:478`](../packages/experimental/agent-team/src/types.ts)
 
 | 属性 | 存在性 | 类型 |
 |---|---|---|

@@ -1,7 +1,14 @@
-/** Desktop settings section with independently managed channel forms. */
-import { useEffect, useId, useState } from 'react'
+/** Desktop settings section with independently managed channel forms and local guided pairing. */
+import { useEffect, useId, useRef, useState } from 'react'
 import type { PropsLocale } from '@deepseek-ai/dsh-client-ui-slots'
-import type { ConnectionConfig, ImChannel, ImSnapshot } from '../schema.ts'
+import type {
+  BeginPairingInput,
+  ConfirmPairingInput,
+  ConnectionConfig,
+  ImChannel,
+  ImPairingIdentity,
+  ImSnapshot,
+} from '../schema.ts'
 import type { ImLocaleKey } from './locales.ts'
 import css from './ImSettings.module.css'
 
@@ -14,44 +21,131 @@ export interface ImSettingsActions {
   save(this: void, channel: ImChannel, config: ConnectionConfig, secret: string): Promise<ImSnapshot>
   test(this: void, channel: ImChannel): Promise<ImSnapshot>
   setEnabled(this: void, channel: ImChannel, enabled: boolean): Promise<ImSnapshot>
+  beginPairing(this: void, channel: ImChannel, input: BeginPairingInput): Promise<ImSnapshot>
+  cancelPairing(this: void, channel: ImChannel, attemptId?: string): Promise<ImSnapshot>
+  confirmPairing(this: void, channel: ImChannel, input: ConfirmPairingInput): Promise<ImSnapshot>
+  participantRoomStatus?(this: void, signal?: AbortSignal): Promise<{ readonly configured: boolean }>
 }
+/** Browser-safe failure categories surfaced when loading IM settings fails. */
+export type ImLoadFailure = 'ownership-busy' | 'bootstrap-failed' | 'timeout' | 'failed'
+
+/** Safe typed error carrying a closed failure category from the Client RPC layer. */
+export class DesktopImActionError extends Error {
+  /**
+   * @param reason - Redacted failure category mapped to localized copy.
+   */
+  constructor(readonly reason: ImLoadFailure) {
+    super('Desktop IM operation failed')
+  }
+}
+
 /** Section injection, separate from locale/runtime props. */
 export interface ImSettingsInjected { actions: ImSettingsActions }
 type Translation = (key: ImLocaleKey) => string
 const failureKeys = { startup: 'failureStartup', delivery: 'failureDelivery', storage: 'failureStorage', shutdown: 'failureShutdown' } as const
+const loadFailureKeys: Record<ImLoadFailure, ImLocaleKey> = {
+  'ownership-busy': 'loadOwnershipBusy',
+  'bootstrap-failed': 'loadBootstrapFailed',
+  timeout: 'loadTimeout',
+  failed: 'failed',
+}
 const blank: ConnectionConfig = { appId: '', tenantId: '', chatId: '', senderId: '', cwd: '', provider: '', model: '' }
 
 /**
- * Render the platform setup and connection controls.
+ * Render the platform setup, default guided pairing flow, manual fallback, and connection controls.
  * @param props - Registered settings actions and locale.
  * @returns Two accessible channel forms.
  */
 export function ImSettings({ actions, t }: ImSettingsInjected & PropsLocale<'desktop-im'>) {
   const [rows, setRows] = useState<ImSnapshot[]>()
-  const [failed, setFailed] = useState(false)
+  const [loadFailure, setLoadFailure] = useState<ImLoadFailure | null>(null)
   const [retry, setRetry] = useState(0)
+  const [residentConfigured, setResidentConfigured] = useState(false)
+  const listening = rows?.some(row => row.pairing?.status === 'listening') === true
+  const listeningRef = useRef(false)
+  listeningRef.current = listening
+
+  useEffect(() => {
+    if (!actions.participantRoomStatus) return
+    const lifetime = new AbortController()
+    void actions.participantRoomStatus(lifetime.signal)
+      .then((status) => { if (!lifetime.signal.aborted) setResidentConfigured(status.configured) })
+      .catch(() => { /* Resident room status is optional in local-only compositions. */ })
+    return () => { lifetime.abort() }
+  }, [actions])
+
   useEffect(() => {
     const lifetime = new AbortController()
     let timer: ReturnType<typeof setTimeout> | undefined
     const refresh = async () => {
       try {
         const result = await actions.list(lifetime.signal)
-        if (!lifetime.signal.aborted) { setRows(result); setFailed(false) }
-      } catch (_error) { if (!lifetime.signal.aborted) setFailed(true) }
-      if (!lifetime.signal.aborted) timer = setTimeout(() => { void refresh() }, 3000)
+        if (!lifetime.signal.aborted) { setRows(result); setLoadFailure(null) }
+      } catch (error) {
+        if (!lifetime.signal.aborted) {
+          setLoadFailure(error instanceof DesktopImActionError ? error.reason : 'failed')
+        }
+      }
+      if (!lifetime.signal.aborted) {
+        timer = setTimeout(() => { void refresh() }, listeningRef.current ? 1000 : 3000)
+      }
     }
     void refresh()
     return () => { lifetime.abort(); clearTimeout(timer) }
   }, [actions, retry])
+
+  // When pairing starts listening, trigger a shorter 1s poll cycle without immediately overwriting fresh local state.
+  useEffect(() => {
+    if (!listening) return
+    const lifetime = new AbortController()
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const poll = () => {
+      timer = setTimeout(async () => {
+        try {
+          const result = await actions.list(lifetime.signal)
+          if (!lifetime.signal.aborted) { setRows(result); setLoadFailure(null) }
+        } catch (_error) {
+          // Main refresh loop reports persistent failures.
+        }
+        if (!lifetime.signal.aborted) poll()
+      }, 1000)
+    }
+    poll()
+    return () => { lifetime.abort(); clearTimeout(timer) }
+  }, [actions, listening])
+
   return <section className={css.section}>
-    <h2>{t('title')}</h2><p>{t('intro')}</p>
-    {failed && <div role="alert">{t('failed')} <button onClick={() =>{  setRetry(value => value + 1) }}>{t('retry')}</button></div>}
-    {!rows && !failed && <div role="status" aria-label={t('loading')} className={css.spinner} />}
+    <h2>{t('title')}</h2>
+    <p>{t('intro')}</p>
+    <div className={css.notice} role="note">
+      <p>{t('residentNotice')}</p>
+      {residentConfigured && <p role="status">{t('residentConfigured')}</p>}
+    </div>
+    {loadFailure !== null && (
+      <div role="alert">
+        {t(loadFailureKeys[loadFailure])}{' '}
+        <button type="button" onClick={() => { setLoadFailure(null); setRetry(value => value + 1) }}>{t('retry')}</button>
+      </div>
+    )}
+    {!rows && loadFailure === null && <div role="status" aria-label={t('loading')} className={css.spinner} />}
     {rows?.map(row => <ChannelCard key={row.channel} row={row} actions={actions} t={t}
       onChange={(updated) => {
         setRows(previous => previous?.map(item => item.channel === updated.channel ? updated : item))
       }} />)}
   </section>
+}
+
+function IdentitySummary({ identity, appKey, t }: {
+  identity: ImPairingIdentity
+  appKey: ImLocaleKey
+  t: Translation
+}) {
+  return <dl className={css.bindingList}>
+    <div><dt>{t(appKey)}</dt><dd>{identity.appId}</dd></div>
+    <div><dt>{t('tenantId')}</dt><dd>{identity.tenantId}</dd></div>
+    <div><dt>{t('chatId')}</dt><dd>{identity.chatId}</dd></div>
+    <div><dt>{t('senderId')}</dt><dd>{identity.senderId}</dd></div>
+  </dl>
 }
 
 function ChannelCard({ row, actions, t, onChange }: {
@@ -63,18 +157,49 @@ function ChannelCard({ row, actions, t, onChange }: {
   const id = useId()
   const [draft, setDraft] = useState<ConnectionConfig>(() => row.config ?? { ...blank })
   const [secret, setSecret] = useState('')
+  const [expectedChatId, setExpectedChatId] = useState('')
   const [providers, setProviders] = useState<string[]>([])
   const [models, setModels] = useState<string[]>([])
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState(false)
+  const [copied, setCopied] = useState(false)
+  const [repairing, setRepairing] = useState(false)
+  const [manualOpen, setManualOpen] = useState(false)
+
+  const pairing = row.pairing
+  const pairingListening = pairing?.status === 'listening'
+  const activeCode = pairingListening ? pairing.code : null
+  const matchedIdentity = pairing?.status === 'matched' ? pairing.detected : null
+  const pairingMatched = matchedIdentity !== null
+  const pairingShutdownFailed = pairing?.error === 'shutdown'
+  const pairingBlocksRuntime = pairingListening || pairingShutdownFailed
+  const guidedVisible = row.config === null || repairing || pairing !== undefined
+
+  const activeAttemptRef = useRef<string | undefined>(undefined)
+  activeAttemptRef.current = pairing !== undefined && (pairingListening || pairingMatched) ? pairing.attemptId : undefined
+
+  const cancelPairingRef = useRef(actions.cancelPairing)
+  cancelPairingRef.current = actions.cancelPairing
+  const channelRef = useRef(row.channel)
+  channelRef.current = row.channel
+
+  useEffect(() => () => {
+    const activeAttempt = activeAttemptRef.current
+    if (activeAttempt !== undefined) {
+      void cancelPairingRef.current(channelRef.current, activeAttempt).catch(() => undefined)
+    }
+  }, [])
+
   const dirty = secret !== '' || JSON.stringify(draft) !== JSON.stringify(row.config ?? blank)
+
   useEffect(() => {
     const lifetime = new AbortController()
     void actions.providers(lifetime.signal)
       .then((value) => { if (!lifetime.signal.aborted) setProviders(value) })
       .catch(() => { if (!lifetime.signal.aborted) setError(true) })
-    return () =>{  lifetime.abort() }
+    return () => { lifetime.abort() }
   }, [actions])
+
   useEffect(() => {
     const lifetime = new AbortController()
     setModels([])
@@ -83,14 +208,35 @@ function ChannelCard({ row, actions, t, onChange }: {
         .then((value) => { if (!lifetime.signal.aborted) setModels(value) })
         .catch(() => { /* Providers may support explicit IDs without a catalog. */ })
     }
-    return () =>{  lifetime.abort() }
+    return () => { lifetime.abort() }
   }, [actions, draft.provider])
-  const run = async (operation: () => Promise<ImSnapshot>, success: ImLocaleKey) => {
+
+  const run = async (operation: () => Promise<ImSnapshot>, mode: 'saved' | 'confirmed' | 'other') => {
     setBusy(true); setError(false)
-    try { const updated = await operation(); onChange(updated); if (success === 'saved') { setSecret(''); setDraft(updated.config ?? { ...blank }) } }
-    catch (_error) { setError(true) }
-    finally { setBusy(false) }
+    try {
+      const updated = await operation()
+      onChange(updated)
+      if (mode === 'saved' || mode === 'confirmed') {
+        setSecret('')
+        setExpectedChatId('')
+        setCopied(false)
+        setRepairing(false)
+        setDraft(updated.config ?? { ...blank })
+      }
+    } catch (_error) {
+      setError(true)
+      try {
+        const refreshed = await actions.list()
+        const current = refreshed.find(item => item.channel === row.channel)
+        if (current) onChange(current)
+      } catch (_refreshError) {
+        // Primary failure alert is already shown.
+      }
+    } finally {
+      setBusy(false)
+    }
   }
+
   const chooseWorkspace = async () => {
     setBusy(true); setError(false)
     try {
@@ -99,23 +245,316 @@ function ChannelCard({ row, actions, t, onChange }: {
     } catch (_error) { setError(true) }
     finally { setBusy(false) }
   }
+
+  const copyCode = async (code: string) => {
+    try {
+      await navigator.clipboard.writeText(code)
+      setCopied(true)
+    } catch (_error) {
+      setCopied(false)
+    }
+  }
+
+  const isFeishu = row.channel === 'feishu'
+  const appKey: ImLocaleKey = isFeishu ? 'appIdFeishu' : 'appIdDingtalk'
+  const appHelpKey: ImLocaleKey = isFeishu ? 'appIdHelpFeishu' : 'appIdHelpDingtalk'
+  const secretKey: ImLocaleKey = isFeishu ? 'secretFeishu' : 'secretDingtalk'
+  const sameSavedApp = row.secretConfigured && row.config !== null && draft.appId.trim() === row.config.appId
+  const changedSavedApp = row.secretConfigured && row.config !== null && draft.appId.trim() !== row.config.appId
+  const canReuseSavedSecretForManual = row.secretConfigured && (row.config === null || draft.appId.trim() === row.config.appId)
+  const secretRequiredForPairing = !sameSavedApp
+  const secretRequiredForManual = !canReuseSavedSecretForManual
+  const secretReusable = manualOpen ? canReuseSavedSecretForManual : sameSavedApp
+  const secretHelpKey: ImLocaleKey = secretReusable
+    ? (isFeishu ? 'secretSavedHelpFeishu' : 'secretSavedHelpDingtalk')
+    : changedSavedApp
+      ? (isFeishu ? 'secretNewAppFeishu' : 'secretNewAppDingtalk')
+      : (isFeishu ? 'secretHelpFeishu' : 'secretHelpDingtalk')
+
+  const manualIdentityFields: readonly {
+    readonly field: 'tenantId' | 'chatId' | 'senderId'
+    readonly key: ImLocaleKey
+    readonly helpKey: ImLocaleKey
+  }[] = [
+    { field: 'tenantId', key: 'tenantId', helpKey: isFeishu ? 'tenantIdHelpFeishu' : 'tenantIdHelpDingtalk' },
+    { field: 'chatId', key: 'chatId', helpKey: isFeishu ? 'chatIdHelpFeishu' : 'chatIdHelpDingtalk' },
+    { field: 'senderId', key: 'senderId', helpKey: isFeishu ? 'senderIdHelpFeishu' : 'senderIdHelpDingtalk' },
+  ]
+
+  const canBeginPairing = !busy && !row.enabled && !pairingShutdownFailed
+    && draft.appId.trim() !== '' && (secret.trim() !== '' || sameSavedApp)
+  const canConfirmPairing = !busy && !row.enabled && !pairingShutdownFailed && pairingMatched
+    && draft.cwd.trim() !== '' && draft.provider.trim() !== '' && draft.model.trim() !== ''
+
+  const renderCredentialFields = () => (
+    <>
+      <div className={css.field}>
+        <label htmlFor={`${id}-appId`}>{t(appKey)}</label>
+        <input
+          id={`${id}-appId`}
+          aria-describedby={`${id}-appId-help`}
+          required
+          value={draft.appId}
+          onChange={(event) => { setDraft({ ...draft, appId: event.target.value }) }}
+        />
+        <small id={`${id}-appId-help`} className={css.hint}>{t(appHelpKey)}</small>
+      </div>
+      <div className={css.field}>
+        <label htmlFor={`${id}-secret`}>{t(secretKey)}</label>
+        <input
+          id={`${id}-secret`}
+          aria-describedby={`${id}-secret-help`}
+          type="password"
+          autoComplete="new-password"
+          required={manualOpen ? secretRequiredForManual : secretRequiredForPairing}
+          value={secret}
+          placeholder={secretReusable ? t('secretSaved') : ''}
+          onChange={(event) => { setSecret(event.target.value) }}
+        />
+        <small id={`${id}-secret-help`} className={css.hint}>{t(secretHelpKey)}</small>
+      </div>
+    </>
+  )
+
   return <article className={css.card}>
-    <header><h3>{t(row.channel)}</h3><span role="status" data-phase={row.phase}>{t(row.phase)}</span></header>
-    <p>{t(row.channel === 'feishu' ? 'setupFeishu' : 'setupDingtalk')}</p>
+    <header>
+      <h3>{t(row.channel)}</h3>
+      <span role="status" data-phase={row.phase}>{t(row.phase)}</span>
+    </header>
+    <p>{t(isFeishu ? 'setupFeishu' : 'setupDingtalk')}</p>
     <p>{t('permissions')}</p>
+
+    {row.config !== null && (
+      <div className={css.panel}>
+        <h4>{t('savedBindingTitle')}</h4>
+        <IdentitySummary identity={row.config} appKey={appKey} t={t} />
+        <div className={css.actions}>
+          <button
+            type="button"
+            disabled={busy || row.enabled || pairingShutdownFailed}
+            onClick={() => {
+              setDraft(row.config ?? { ...blank })
+              setSecret('')
+              setExpectedChatId('')
+              setRepairing(true)
+            }}
+          >
+            {t('rePair')}
+          </button>
+        </div>
+        {row.enabled && <small className={css.hint}>{t('disableToRepair')}</small>}
+      </div>
+    )}
+
     <form onSubmit={(event) => { event.preventDefault(); void run(() => actions.save(row.channel, draft, secret), 'saved') }}>
       <fieldset disabled={busy} className={css.fields}>
-        {(['appId', 'tenantId', 'chatId', 'senderId', 'cwd'] as const).map(field => <label key={field} htmlFor={`${id}-${field}`}>{t(field)}<input id={`${id}-${field}`} required value={draft[field]} onChange={(event) =>{  setDraft({ ...draft, [field]: event.target.value }) }} /></label>)}
-        <label htmlFor={`${id}-secret`}>{t('secret')}<input id={`${id}-secret`} type="password" autoComplete="new-password" required={!row.secretConfigured} value={secret} placeholder={row.secretConfigured ? t('secretSaved') : ''} onChange={(event) =>{  setSecret(event.target.value) }} /></label>
-        <label htmlFor={`${id}-provider`}>{t('provider')}<select id={`${id}-provider`} required value={draft.provider} onChange={(event) =>{  setDraft({ ...draft, provider: event.target.value, model: '' }) }}><option value="">{t('choose')}</option>{providers.map(provider => <option key={provider} value={provider}>{provider}</option>)}</select></label>
-        <label htmlFor={`${id}-model`}>{t('model')}<input id={`${id}-model`} list={`${id}-models`} required value={draft.model} onChange={(event) =>{  setDraft({ ...draft, model: event.target.value }) }} /><datalist id={`${id}-models`}>{models.map(model => <option key={model} value={model} />)}</datalist><small>{t('customModel')}</small></label>
-        <p className={css.full}>{t('identityHelp')}</p>
-        <div className={css.actions}>
-          <button type="button" onClick={() => { void chooseWorkspace() }}>{t('browse')}</button>
-          <button type="submit" disabled={!dirty}>{t('save')}</button>
-          <button type="button" disabled={dirty || !row.config || row.enabled || row.phase === 'connected'} onClick={() => void run(() => actions.test(row.channel), 'tested')}>{t('test')}</button>
-          <button type="button" disabled={(!row.enabled && dirty) || !row.config} onClick={() => void run(() => actions.setEnabled(row.channel, !row.enabled), row.enabled ? 'disabled' : 'enabled')}>{t(row.enabled ? 'disable' : 'enable')}</button>
+        {guidedVisible && (
+          <div className={`${css.full} ${css.panel}`}>
+            <h4>{t('guidedTitle')}</h4>
+            <p>{t('guidedIntro')}</p>
+            <div className={css.fields}>
+              {renderCredentialFields()}
+              <div className={css.field}>
+                <label htmlFor={`${id}-expectedChatId`}>{t('expectedChatId')}</label>
+                <input
+                  id={`${id}-expectedChatId`}
+                  aria-describedby={`${id}-expectedChatId-help`}
+                  value={expectedChatId}
+                  onChange={(event) => { setExpectedChatId(event.target.value) }}
+                />
+                <small id={`${id}-expectedChatId-help`} className={css.hint}>
+                  {t(isFeishu ? 'expectedChatIdHelpFeishu' : 'expectedChatIdHelpDingtalk')}
+                </small>
+              </div>
+            </div>
+            <div className={css.actions}>
+              <button
+                type="button"
+                disabled={!canBeginPairing}
+                onClick={() => {
+                  setCopied(false)
+                  void run(
+                    () => actions.beginPairing(row.channel, {
+                      appId: draft.appId,
+                      secret,
+                      ...(expectedChatId.trim() === '' ? {} : { expectedChatId: expectedChatId.trim() }),
+                    }),
+                    'other',
+                  )
+                }}
+              >
+                {t('generateCode')}
+              </button>
+              {(pairingListening || pairingMatched || pairingShutdownFailed) && (
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => {
+                    setCopied(false)
+                    void run(() => actions.cancelPairing(row.channel, pairing?.attemptId), 'other')
+                  }}
+                >
+                  {t('cancelPairing')}
+                </button>
+              )}
+            </div>
+            {row.enabled && <small className={css.hint}>{t('disableToRepair')}</small>}
+
+            {activeCode !== null && pairing !== undefined && (
+              <div className={css.panel} role="status">
+                <p>{t('pairingListening')}</p>
+                <p>{t('pairingSendHint')}</p>
+                <div className={css.codeRow}>
+                  <code className={css.codeBox}>{activeCode}</code>
+                  <button type="button" onClick={() => { void copyCode(activeCode) }}>
+                    {t(copied ? 'copiedCode' : 'copyCode')}
+                  </button>
+                </div>
+                <small className={css.hint}>{`${t('pairingExpiresAt')}: ${pairing.expiresAt}`}</small>
+              </div>
+            )}
+
+            {matchedIdentity !== null && pairing !== undefined && (
+              <div className={css.panel} role="status">
+                <h4>{t('pairingMatchedTitle')}</h4>
+                <p>{t('pairingMatchedHint')}</p>
+                <IdentitySummary identity={matchedIdentity} appKey={appKey} t={t} />
+                <small className={css.hint}>{`${t('pairingExpiresAt')}: ${pairing.expiresAt}`}</small>
+                <div className={css.actions}>
+                  <button
+                    type="button"
+                    disabled={!canConfirmPairing}
+                    onClick={() => {
+                      void run(
+                        () => actions.confirmPairing(row.channel, {
+                          attemptId: pairing.attemptId,
+                          cwd: draft.cwd,
+                          provider: draft.provider,
+                          model: draft.model,
+                        }),
+                        'confirmed',
+                      )
+                    }}
+                  >
+                    {t('confirmBinding')}
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {pairingShutdownFailed && <p role="alert">{t('pairingShutdownFailed')}</p>}
+            {!pairingShutdownFailed && pairing?.status === 'expired' && <p role="alert">{t('pairingExpired')}</p>}
+            {!pairingShutdownFailed && pairing?.status === 'cancelled' && <p role="status">{t('pairingCancelled')}</p>}
+            {!pairingShutdownFailed && pairing?.status === 'failed' && <p role="alert">{t('pairingFailed')}</p>}
+          </div>
+        )}
+
+        <div className={`${css.full} ${css.panel}`}>
+          <h4>{t('localExecutionTitle')}</h4>
+          <div className={css.fields}>
+            <div className={css.field}>
+              <label htmlFor={`${id}-cwd`}>{t('cwd')}</label>
+              <input
+                id={`${id}-cwd`}
+                aria-describedby={`${id}-cwd-help`}
+                required
+                value={draft.cwd}
+                onChange={(event) => { setDraft({ ...draft, cwd: event.target.value }) }}
+              />
+              <small id={`${id}-cwd-help`} className={css.hint}>{t('cwdHelp')}</small>
+            </div>
+            <div className={css.field}>
+              <label htmlFor={`${id}-provider`}>{t('provider')}</label>
+              <select
+                id={`${id}-provider`}
+                aria-describedby={`${id}-provider-help`}
+                required
+                value={draft.provider}
+                onChange={(event) => { setDraft({ ...draft, provider: event.target.value, model: '' }) }}
+              >
+                <option value="">{t('choose')}</option>
+                {providers.map(provider => <option key={provider} value={provider}>{provider}</option>)}
+              </select>
+              <small id={`${id}-provider-help`} className={css.hint}>{t('providerHelp')}</small>
+            </div>
+            <div className={css.field}>
+              <label htmlFor={`${id}-model`}>{t('model')}</label>
+              <input
+                id={`${id}-model`}
+                aria-describedby={`${id}-model-help`}
+                list={`${id}-models`}
+                required
+                value={draft.model}
+                onChange={(event) => { setDraft({ ...draft, model: event.target.value }) }}
+              />
+              <datalist id={`${id}-models`}>{models.map(model => <option key={model} value={model} />)}</datalist>
+              <small id={`${id}-model-help`} className={css.hint}>{t('modelHelp')}</small>
+            </div>
+            <div className={css.actions}>
+              <button type="button" onClick={() => { void chooseWorkspace() }}>{t('browse')}</button>
+            </div>
+          </div>
         </div>
+
+        <div className={`${css.full} ${css.manualSection}`}>
+          <div className={css.actions}>
+            <button
+              type="button"
+              aria-expanded={manualOpen}
+              onClick={() => { setManualOpen(previous => !previous) }}
+            >
+              {t('manualToggle')}
+            </button>
+          </div>
+          {manualOpen && (
+            <div className={css.panel}>
+              <p>{t('manualIntro')}</p>
+              <div className={css.fields}>
+                {!guidedVisible && renderCredentialFields()}
+                {manualIdentityFields.map(({ field, key, helpKey }) => (
+                  <div key={field} className={css.field}>
+                    <label htmlFor={`${id}-${field}`}>{t(key)}</label>
+                    <input
+                      id={`${id}-${field}`}
+                      aria-describedby={`${id}-${field}-help`}
+                      required
+                      value={draft[field]}
+                      onChange={(event) => { setDraft({ ...draft, [field]: event.target.value }) }}
+                    />
+                    <small id={`${id}-${field}-help`} className={css.hint}>{t(helpKey)}</small>
+                  </div>
+                ))}
+                <div className={css.actions}>
+                  <button
+                    type="submit"
+                    disabled={!dirty || pairingBlocksRuntime || (secretRequiredForManual && secret.trim() === '')}
+                  >
+                    {t('save')}
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+        </div>
+
+        <div className={css.actions}>
+          <button
+            type="button"
+            aria-describedby={`${id}-test-help`}
+            disabled={dirty || !row.config || row.enabled || row.phase === 'connected' || pairingBlocksRuntime}
+            onClick={() => void run(() => actions.test(row.channel), 'other')}
+          >
+            {t('test')}
+          </button>
+          <button
+            type="button"
+            disabled={(!row.enabled && (dirty || pairingBlocksRuntime)) || !row.config}
+            onClick={() => void run(() => actions.setEnabled(row.channel, !row.enabled), 'other')}
+          >
+            {t(row.enabled ? 'disable' : 'enable')}
+          </button>
+        </div>
+        <small id={`${id}-test-help`} className={`${css.full} ${css.hint}`}>{t('testNote')}</small>
       </fieldset>
     </form>
     <p>{t('approval')}</p>

@@ -20,6 +20,22 @@ export async function verifyDesktopImSection(page, remote) {
     await dialog.getByRole('heading', { name: /^(钉钉|DingTalk)$/ }).waitFor()
     assert.equal(await dialog.locator('input[type=password]').count(), 2)
     assert.equal(await dialog.getByRole('button', { name: /^(选择工作目录|Choose workspace folder)$/ }).count(), 2)
+    // Default guided pairing path is visible on both cards, with resident boundary guidance and no raw 企业编号 helper yet.
+    assert.equal(await dialog.getByRole('button', { name: /^(生成配对码|Generate pairing code)$/ }).count(), 2)
+    assert.equal(await dialog.getByRole('button', { name: /^(手动配置 \/ 高级设置|Manual setup \/ Advanced settings)$/ }).count(), 2)
+    const beforeManualText = await dialog.textContent()
+    assert(beforeManualText && /(随机发给其中一个在线客户端|one random connected client)/.test(beforeManualText),
+      'IM settings must show the Feishu single-client resident service boundary notice')
+    assert(!beforeManualText.includes('企业编号'), 'Feishu 企业编号 helper must stay inside Manual setup')
+    // Expand Manual setup / Advanced settings on both forms to verify exact manual fallback fields and localized hints.
+    const manualButtons = dialog.getByRole('button', { name: /^(手动配置 \/ 高级设置|Manual setup \/ Advanced settings)$/ })
+    await manualButtons.nth(0).click()
+    await manualButtons.nth(1).click()
+    const afterManualText = await dialog.textContent()
+    assert(afterManualText && afterManualText.includes('header.tenant_key') && afterManualText.includes('企业编号'),
+      'Feishu manual fallback must expose header.tenant_key and the 企业编号 distinction')
+    assert(afterManualText && afterManualText.includes('senderCorpId') && afterManualText.includes('senderStaffId'),
+      'DingTalk manual fallback must expose senderCorpId and senderStaffId guardrails')
     await dialog.getByRole('combobox', { name: /模型服务商|Model provider/ }).first().selectOption('deepseek-official')
     await dialog.locator('datalist option').first().waitFor({ state: 'attached' })
   }

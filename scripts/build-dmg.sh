@@ -136,6 +136,13 @@ ok "Node binary embedded"
 # ── 2. Build and pack harness ───────────────────────────────────────────────
 
 # NOTE: 'pnpm run build' must have been run before this script.
+# Fail pre-seed if any workspace plugin or harness package has source or Client
+# type-emit files newer than its bundled lib/ output (or missing outputs).
+info "Checking workspace Host and Client build freshness before seeding..."
+node "$REPO_ROOT/scripts/verify-desktop-workspace-freshness.mjs" --root "$REPO_ROOT" \
+  || fail "Stale or missing built workspace output detected — run 'pnpm run build' before packaging"
+ok "Workspace Host and Client outputs are fresh"
+
 # The script uses the cached deploy from dist/.cache/harness-deploy/ if available.
 
 info "Assembling harness package for embedding..."

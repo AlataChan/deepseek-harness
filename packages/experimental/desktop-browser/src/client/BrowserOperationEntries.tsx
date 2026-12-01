@@ -16,7 +16,12 @@ import css from './BrowserOperationEntries.module.css'
 /** Injected controller shared by both entry buttons. */
 export interface BrowserEntryInjected {
   readonly source: BrowserSource
-  readonly bindInputActions: (actions: InputActions | undefined) => void
+  /**
+   * Register one mounted entry's composer `InputActions` handle and return a
+   * release disposer so unmounting a temporary entry (such as the overflow menu
+   * row) never clears another still-mounted owner.
+   */
+  readonly bindInputActions: (actions: InputActions | undefined) => (() => void) | void
   readonly isActiveBrowserPreset: () => boolean
 }
 
@@ -38,20 +43,40 @@ export type BrowserComposerButtonProps =
  * @returns MenuItemButton triggering the Web Operation modal.
  */
 export function BrowserCapabilitiesRow({
-  close, source, inputActions, bindInputActions, t,
+  close, presentation = 'row', source, inputActions, bindInputActions, t,
 }: BrowserCapabilitiesRowProps) {
   useEffect(() => {
-    bindInputActions(inputActions)
-    return () => { bindInputActions(undefined) }
+    const release = bindInputActions(inputActions)
+    return () => { release?.() }
   }, [bindInputActions, inputActions])
+
+  const act = (): void => {
+    close()
+    source.openModal()
+  }
+
+  if (presentation === 'card') {
+    return (
+      <button
+        type="button"
+        data-desktop-browser-hero-item=""
+        data-capability-card-button=""
+        data-capability-id="desktop-browser-entry"
+        onClick={act}
+      >
+        <span data-capability-card-head="">
+          <IconGlobeOutlineRegular size={15} />
+          <span data-capability-card-title="">{t('entry.label')}</span>
+        </span>
+        <span data-capability-card-hint="">{t('entry.hint')}</span>
+      </button>
+    )
+  }
 
   return (
     <MenuItemButton
       data-desktop-browser-hero-item=""
-      onSelect={() => {
-        close()
-        source.openModal()
-      }}
+      onSelect={act}
     >
       <span className={css.menuRow}>
         <IconGlobeOutlineRegular size={14} />
@@ -73,8 +98,8 @@ export function BrowserComposerButton({
   const status = useBrowserSource(source, snap => snap.status)
 
   useEffect(() => {
-    bindInputActions(inputActions)
-    return () => { bindInputActions(undefined) }
+    const release = bindInputActions(inputActions)
+    return () => { release?.() }
   }, [bindInputActions, inputActions])
 
   const active = isActiveBrowserPreset()

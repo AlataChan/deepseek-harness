@@ -17,7 +17,11 @@ import type {} from '@deepseek-ai/dsh-client-ui-tool/client'
 import type {} from '@deepseek-ai/dsh-client-ui-settings-models/client'
 // Type-only: the fork-owned capabilities-menu slot and its row owner props.
 import type {} from '@deepseek-ai/dsh-experimental-desktop-ask-data/client'
-import { CreationShortcuts, type CreationShortcutsInjected } from './CreationShortcuts.tsx'
+import {
+  CreationShortcuts,
+  type CreationShortcutsInjected,
+  type MediaCreationAction,
+} from './CreationShortcuts.tsx'
 import { MediaCard, type MediaCardInjected } from './MediaCard.tsx'
 import { MinimaxKeyCard, mediaCredentialsOf } from './MinimaxKeyCard.tsx'
 import { WorksButton } from './WorksButton.tsx'
@@ -40,6 +44,7 @@ export { mediaCardModel, firstLine, resultText } from './card-model.ts'
 export { encodeMediaBytes } from './VoicePicker.tsx'
 export { setWorksOpen, worksOpen, subscribeWorks } from './works-state.ts'
 export { CreationShortcuts, fileFromPicker } from './CreationShortcuts.tsx'
+export type { CreationShortcutsInjected, CreationShortcutsProps, MediaCreationAction } from './CreationShortcuts.tsx'
 export { importedCloneDraft, isCloneAudioName, readCloneFile } from './VoicePicker.tsx'
 export { WorksButton } from './WorksButton.tsx'
 export { WorksPanel } from './WorksPanel.tsx'
@@ -125,22 +130,43 @@ export function apply(ctx: ClientContext): void {
       } | undefined
       return sessions?.list?.getSnapshot().byId[sessionId]?.workspaceId
     }
-    const injectRows = (sessionId: SessionId | undefined): CreationShortcutsInjected => {
+    const t = scope.locale.bind(NS)
+    const injectRows = (action: MediaCreationAction) => (sessionId: SessionId | undefined): CreationShortcutsInjected => {
       const workspaceId = workspaceIdFor(sessionId)
       return {
         remotes: mediaRemotesOf(ctx),
         credentials: mediaCredentialsOf(ctx),
+        action,
         ...sessionId === undefined ? {} : { sessionId },
         ...workspaceId === undefined ? {} : { workspaceId },
       }
     }
-    return scope.slots.inject('conversation.hero.capabilities.item', () => scope.slots.register({
-      name: 'conversation.hero.capabilities.item',
-      id: 'desktop-media',
-      order: 30,
-      locale: NS,
-      inject: injectRows,
-    }, CreationShortcuts))
+    return scope.slots.inject('conversation.hero.capabilities.item', function* () {
+      yield scope.slots.register({
+        name: 'conversation.hero.capabilities.item',
+        id: 'desktop-media.video',
+        order: 30,
+        label: () => t('shortcut.video'),
+        locale: NS,
+        inject: injectRows('video'),
+      }, CreationShortcuts)
+      yield scope.slots.register({
+        name: 'conversation.hero.capabilities.item',
+        id: 'desktop-media.speech',
+        order: 31,
+        label: () => t('shortcut.speech'),
+        locale: NS,
+        inject: injectRows('speech'),
+      }, CreationShortcuts)
+      yield scope.slots.register({
+        name: 'conversation.hero.capabilities.item',
+        id: 'desktop-media.clone',
+        order: 32,
+        label: () => t('shortcut.clone'),
+        locale: NS,
+        inject: injectRows('clone'),
+      }, CreationShortcuts)
+    })
   })
   for (const key of TOOLS) {
     ctx.slots.inject('tool.call.toolview', () => ctx.slots.register({

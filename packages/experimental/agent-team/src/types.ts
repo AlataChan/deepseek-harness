@@ -50,6 +50,41 @@ export interface TeamMemberResult {
   readonly outcome: 'completed' | 'failed'
   /** Last assistant text summary, truncated to a bounded length. */
   readonly summary?: string
+  /** Machine error code when outcome is failed. */
+  readonly code?: string
+  /** HTTP status code when outcome is failed (for example 429). */
+  readonly status?: number
+}
+
+/** Provider/model route metadata exposed on Team members and institution seats. */
+export interface TeamRouteInfo {
+  readonly provider: string
+  readonly model: string
+  readonly reasoningEffort?: string
+  readonly source?: string
+}
+
+/** Explicit execution phase distinguishing delivery, running, failure, and completion. */
+export type TeamMemberExecutionPhase =
+  | 'unprovisioned'
+  | 'provisioning'
+  | 'idle'
+  | 'queued'
+  | 'received'
+  | 'running'
+  | 'completed'
+  | 'failed'
+
+/** Turn-scoped execution state for one Team member. */
+export interface TeamMemberExecutionView {
+  readonly phase: TeamMemberExecutionPhase
+  readonly turn?: number
+  readonly messageId?: string
+  readonly error?: {
+    readonly code?: string
+    readonly status?: number
+    readonly message: string
+  }
 }
 
 /** Whole durable value written on every teammate lifecycle change. */
@@ -65,16 +100,31 @@ export interface TeamMemberSnapshot {
   readonly error?: string
 }
 
+/** Optional presentation data from a profile associated with a running Team session. */
+export interface TeamProfileAppearance {
+  readonly id: Branded<'AssistantProfileId'>
+  readonly avatar?: string
+}
+
 /** Current runtime-enriched roster row. */
 export interface TeamMemberView {
   readonly id: SessionId
   readonly name: string
   readonly role: 'lead' | 'teammate'
+  /** Built-in institution seat key for localized display. */
+  readonly institutionSeat?: string
   readonly status: 'running' | 'inactive' | 'provisioning' | 'failed'
   readonly description?: string
+  readonly appearance?: TeamProfileAppearance
   readonly provider?: string
   readonly context?: 'fresh' | 'fork'
   readonly model?: string
+  /** Next route that will be used on the member's next request, when resolvable. */
+  readonly nextRoute?: TeamRouteInfo
+  /** Last actual provider/model recorded in a Session request/header, if any. */
+  readonly lastActualRoute?: TeamRouteInfo
+  /** Turn-scoped delivery/execution/failure/completion status. */
+  readonly execution?: TeamMemberExecutionView
   readonly diagnostics: string[]
   /** Durable worker result summary; absent while running, provisioning, or before first observation. */
   readonly result?: TeamMemberResult
@@ -209,6 +259,9 @@ export interface Config {
 /** Fixed institution-squad slug. The three squads are product constants. */
 export type InstitutionSquadId = 'document' | 'case' | 'comms'
 
+/** Route mode for an institution seat selector. */
+export type InstitutionSeatRouteMode = 'fixed' | 'follow_coordinator'
+
 /** One seat in an institution squad, as shown to the Client. */
 export interface InstitutionSeatView {
   /** Immutable lower-kebab teammate name. */
@@ -219,10 +272,34 @@ export interface InstitutionSeatView {
   readonly titleEn: string
   /** Standing duty text used as the spawn description. */
   readonly duty: string
-  /** Seat provider override from the catalog; omitted means inherit the Lead route. */
+  /** Explicit route mode when known (`follow_coordinator` or `fixed`). */
+  readonly mode?: InstitutionSeatRouteMode
+  /** True when the catalog holds a saved `provider`+`model` entry without an explicit `mode`. */
+  readonly legacyRouteOverride?: boolean
+  /** Seat provider override from the adopted seat or coherent catalog/effective route. */
   readonly provider?: string
-  /** Seat model override from the catalog or the live teammate when loaded. */
+  /** Seat model override from the adopted seat or coherent catalog/effective route. */
   readonly model?: string
+  /** Next route that will be used on the seat's next turn, when resolvable. */
+  readonly nextRoute?: TeamRouteInfo
+  /** Last actual provider/model recorded in the seat session's request/header. */
+  readonly lastActualRoute?: TeamRouteInfo
+  /** Pending or historical route stored in the legacy institution catalog, if any. */
+  readonly catalogRoute?: TeamRouteInfo
+}
+
+/** One authoritative workspace-scoped member shown on an established standing squad card. */
+export interface InstitutionSquadRosterMember {
+  /** Stable room seat identity (runtime SessionId when provisioned, or active seat identity). */
+  readonly id: string
+  /** Durable teammate name or `'lead'` for the squad coordinator. */
+  readonly name: string
+  /** Role matching Team Room seat assignment (`lead` occupies slot 0). */
+  readonly role: 'lead' | 'teammate'
+  /** Built-in institution seat key for localized display when applicable. */
+  readonly institutionSeat?: string
+  /** Profile appearance resolved by governance/registry so Home matches Team Room. */
+  readonly appearance?: TeamProfileAppearance
 }
 
 /** One institution squad on the Host catalog. */
@@ -236,28 +313,70 @@ export interface InstitutionSquadView {
   readonly leadSessionId?: SessionId
   /** True when {@link leadSessionId} is set and the Session is still persisted. */
   readonly established: boolean
+  /** Managed team definition identifier when adopted. */
+  readonly adoptedTeamId?: string
+  /** Adoption status when an adoption record exists. */
+  readonly adoptionStatus?: 'active' | 'repair_needed' | 'superseded'
+  /** Canonical workspace directory owning the bound Lead session, if known. */
+  readonly boundWorkspacePath?: string
+  /** Display title of the owning workspace, if known in workspaceRegistry. */
+  readonly boundWorkspaceTitle?: string
+  /** Whether the requested workspace is authorized to open/dispatch this squad. */
+  readonly workspaceAllowed?: boolean
+  /** Repair reasons when adoption or binding requires repair. */
+  readonly repairReasons?: readonly string[]
+  /** Authoritative workspace-scoped active roster in live/adopted order when established and authorized. */
+  readonly activeRoster?: readonly InstitutionSquadRosterMember[]
   readonly seats: readonly InstitutionSeatView[]
 }
 
-/** Request to persist one seat's model route in the institution catalog. */
+/** Request to persist one seat's model route in the institution catalog (or adopted team). */
 export interface UpdateInstitutionSeatRequest {
   readonly squadId: InstitutionSquadId
   readonly name: string
+  readonly mode?: InstitutionSeatRouteMode
   readonly provider?: string
   readonly model?: string
+  readonly reasoningEffort?: string
+  readonly workspaceId?: string
 }
 
 /** Request to provision missing seats on the caller's Lead Session. */
 export interface EnsureInstitutionSquadRequest {
   readonly squadId: InstitutionSquadId
+  readonly workspaceId?: string
+  readonly workspacePath?: string
   readonly seats?: readonly {
     readonly name: string
+    readonly mode?: InstitutionSeatRouteMode
     readonly provider?: string
     readonly model?: string
   }[]
 }
 
-/** Result after the caller's Session is bound as the squad Lead and missing seats are spawned. */
+/** Request to create a fresh task session from an institution squad. */
+export interface StartInstitutionTaskRequest {
+  readonly squadId: InstitutionSquadId
+  readonly workspaceId?: string
+  /** Optional blank Hero Session id whose active model selection should seed the new Lead. */
+  readonly sourceSessionId?: SessionId
+}
+
+/** Request to authorize opening a historical institution squad in a workspace. */
+export interface OpenInstitutionSquadRequest {
+  readonly squadId: InstitutionSquadId
+  readonly workspaceId?: string
+}
+
+/** Authorized result allowing a client to open the bound Lead session. */
+export interface OpenInstitutionSquadResult {
+  readonly sessionId: SessionId
+  readonly squadId: InstitutionSquadId
+  readonly teamId?: string
+  readonly boundWorkspacePath?: string
+}
+
+/** Result identifying a squad's task session and its provisioned roster. */
 export interface EnsureInstitutionSquadResult {
   readonly sessionId: SessionId
   readonly squadId: InstitutionSquadId

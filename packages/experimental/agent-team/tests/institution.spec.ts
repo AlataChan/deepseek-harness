@@ -98,6 +98,8 @@ describe('institution squads', () => {
     expect(listed.find(row => row.id === 'document')?.seats.find(seat => seat.name === 'archivist')?.model)
       .toBeDefined()
     expect(ctx.agentTeams.standingSquadFor(lead)?.id).toBe('document')
+    expect(ctx.agentTeams.remoteView(lead).members.map(member => [member.name, member.institutionSeat]))
+      .toEqual(['lead', 'archivist', 'drafter', 'metric-checker', 'reviewer'].map(name => [name, name]))
     const second = await ctx.agentTeams.ensureInstitutionSquad(lead, { squadId: 'document' })
     expect(second.members.filter(member => member.role === 'teammate').map(member => member.name)).toEqual(
       first.members.filter(member => member.role === 'teammate').map(member => member.name),
@@ -144,21 +146,43 @@ describe('institution squads', () => {
     await vi.waitFor(() => { expect(ctx.agents.get(spawned.member.id)).toBeUndefined() })
   })
 
-  it('accepts provider-only and model-only seat routes', async () => {
+  it('rejects incomplete provider-only and model-only seat routes and stores complete or follow_coordinator routes', async () => {
     const catalogPath = join(mkdtempSync(join(tmpdir(), 'dsh-inst-cat-')), 'institution-squads.json')
     roots.push(dirnameOf(catalogPath))
     const { ctx, lead } = await setup(catalogPath)
-    await ctx.agentTeams.ensureInstitutionSquad(lead, {
+    await expect(ctx.agentTeams.ensureInstitutionSquad(lead, {
       squadId: 'case',
       seats: [
         { name: 'notetaker', provider: 'mock' },
+      ],
+    })).rejects.toSatisfy(
+      (error: unknown) => error instanceof TeamError && error.code === 'TEAM_INVALID_SEAT_ROUTE',
+    )
+    await expect(ctx.agentTeams.ensureInstitutionSquad(lead, {
+      squadId: 'case',
+      seats: [
         { name: 'redactor', model: 'only-model' },
+      ],
+    })).rejects.toSatisfy(
+      (error: unknown) => error instanceof TeamError && error.code === 'TEAM_INVALID_SEAT_ROUTE',
+    )
+    await ctx.agentTeams.ensureInstitutionSquad(lead, {
+      squadId: 'case',
+      seats: [
+        { name: 'notetaker', provider: 'mock', model: 'only-model' },
+        { name: 'redactor', mode: 'follow_coordinator' },
       ],
     })
     const caseRow = (await ctx.agentTeams.listInstitutionSquads()).find(row => row.id === 'case')
     expect(caseRow?.established).toBe(true)
-    expect(caseRow?.seats.find(seat => seat.name === 'notetaker')?.provider).toBe('mock')
-    expect(caseRow?.seats.find(seat => seat.name === 'redactor')?.model).toBeDefined()
+    expect(caseRow?.seats.find(seat => seat.name === 'notetaker')).toMatchObject({
+      mode: 'fixed',
+      provider: 'mock',
+      model: 'only-model',
+    })
+    expect(caseRow?.seats.find(seat => seat.name === 'redactor')).toMatchObject({
+      mode: 'follow_coordinator',
+    })
   })
 
   it('spawns seats when the catalog stores an empty seat object', async () => {
@@ -272,6 +296,97 @@ describe('institution squads', () => {
     const { ctx, lead } = await setup(catalogPath)
     await expect(ctx.agentTeams.ensureInstitutionSquad(lead, { squadId: 'sales' as never })).rejects.toSatisfy(
       (error: unknown) => error instanceof TeamError && error.code === 'TEAM_INSTITUTION_SQUAD_UNKNOWN',
+    )
+  })
+
+  it('prevents rebinding an established squad to another Lead or binding one Lead to two squads', async () => {
+    const catalogPath = join(mkdtempSync(join(tmpdir(), 'dsh-inst-cat-')), 'institution-squads.json')
+    roots.push(dirnameOf(catalogPath))
+    const { ctx, lead } = await setup(catalogPath)
+    await ctx.agentTeams.ensureInstitutionSquad(lead, { squadId: 'document' })
+
+    const otherLead = await ctx.agentLoop.create(SessionId('other-lead'), { provider: 'mock', model: 'mock' })
+    await expect(ctx.agentTeams.ensureInstitutionSquad(otherLead, { squadId: 'document' })).rejects.toSatisfy(
+      (error: unknown) => error instanceof TeamError && error.code === 'TEAM_INSTITUTION_REBIND_FORBIDDEN',
+    )
+    await expect(ctx.agentTeams.ensureInstitutionSquad(lead, { squadId: 'case' })).rejects.toSatisfy(
+      (error: unknown) => error instanceof TeamError && error.code === 'TEAM_INSTITUTION_REBIND_FORBIDDEN',
+    )
+  })
+
+  it('propagates latest turn 429 failure instead of stale prior assistant text and tracks nextRoute vs lastActualRoute', async () => {
+    const catalogPath = join(mkdtempSync(join(tmpdir(), 'dsh-inst-cat-')), 'institution-squads.json')
+    roots.push(dirnameOf(catalogPath))
+    let return429 = false
+    const { ctx, lead } = await setup(catalogPath, [
+      () => textResponse('Earlier turn completed summary'),
+      () => (return429
+        ? [{
+          type: 'finish',
+          reason: { kind: 'error', failure: { code: 'RATE_LIMIT', status: 429, message: 'Too many requests' } },
+        }]
+        : textResponse('Earlier turn completed summary')),
+      () => [{
+        type: 'finish',
+        reason: { kind: 'error', failure: { code: 'RATE_LIMIT', status: 429, message: 'Too many requests' } },
+      }],
+    ])
+    const spawned = await ctx.agentTeams.spawnTeammate(lead, {
+      name: 'archivist',
+      description: 'worker',
+      prompt: [{ type: 'text', text: 'start' }],
+      context: 'fresh',
+      provider: 'spawn',
+      agentOptions: { provider: 'mock', model: 'mock' },
+      signal: new AbortController().signal,
+    })
+    await vi.waitFor(() => {
+      const m = ctx.agentTeams.listMembers(lead).find(row => row.name === 'archivist')
+      expect(m?.execution).toMatchObject({ phase: 'completed' })
+      expect(m?.result).toEqual({
+        outcome: 'completed',
+        summary: 'Earlier turn completed summary',
+      })
+    })
+    void spawned
+
+    // Turn 2 ends with a 429 rate-limit error; roster must propagate failure rather than turn 1's summary.
+    return429 = true
+    await ctx.agentTeams.sendMessage(lead, {
+      target: 'archivist',
+      content: [{ type: 'text', text: 'turn 2 rate limit' }],
+      signal: new AbortController().signal,
+    })
+    await vi.waitFor(() => {
+      const row = ctx.agentTeams.listMembers(lead).find(m => m.name === 'archivist')
+      expect(row?.execution).toMatchObject({
+        phase: 'failed',
+        turn: 2,
+        error: { code: 'RATE_LIMIT', status: 429, message: 'Too many requests' },
+      })
+      expect(row?.result).toMatchObject({
+        outcome: 'failed',
+        code: 'RATE_LIMIT',
+        status: 429,
+      })
+      expect(row?.result?.summary).toContain('Too many requests')
+      expect(row?.result?.summary).not.toContain('Earlier turn completed summary')
+      expect(row?.nextRoute).toMatchObject({ provider: 'mock', model: 'mock' })
+      expect(row?.lastActualRoute).toMatchObject({ provider: 'mock', model: 'mock' })
+    })
+  })
+
+  it('rejects openInstitutionSquad when workspaceId is missing or governance is absent', async () => {
+    const catalogPath = join(mkdtempSync(join(tmpdir(), 'dsh-inst-cat-')), 'institution-squads.json')
+    roots.push(dirnameOf(catalogPath))
+    const { ctx, lead } = await setup(catalogPath)
+    await ctx.agentTeams.ensureInstitutionSquad(lead, { squadId: 'document' })
+
+    await expect(ctx.agentTeams.remoteOpenInstitutionSquad({ squadId: 'document' })).rejects.toSatisfy(
+      (error: unknown) => error instanceof TeamError && error.code === 'TEAM_WORKSPACE_UNVERIFIED',
+    )
+    await expect(ctx.agentTeams.remoteOpenInstitutionSquad({ squadId: 'document', workspaceId: 'ws-a' })).rejects.toSatisfy(
+      (error: unknown) => error instanceof TeamError && error.code === 'TEAM_WORKSPACE_UNVERIFIED',
     )
   })
 })

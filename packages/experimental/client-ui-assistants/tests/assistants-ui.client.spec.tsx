@@ -433,7 +433,7 @@ describe('AssistantsPanelIcon', () => {
 })
 
 describe('mount and slot registrations', () => {
-  it('registers all 5 persistent assistant slots into Context', async () => {
+  it('registers the persistent assistant slots into Context without hero card duplication', async () => {
     const ctx = new Context()
 
     const registeredSlots: string[] = []
@@ -459,7 +459,7 @@ describe('mount and slot registrations', () => {
     const cleanupFn = await mountAssistantsUi(ctx)
     expect(registeredSlots).toContain('sidebar.panellist')
     expect(registeredSlots).toContain('main')
-    expect(registeredSlots).toContain('conversation.hero.agentTeam.card')
+    expect(registeredSlots).not.toContain('conversation.hero.agentTeam.card')
     expect(registeredSlots).toContain('conversation.session.header.actions')
     expect(registeredSlots).toContain('conversation.input.dock')
 
@@ -508,5 +508,154 @@ describe('Team shortcut navigation', () => {
     render(<AssistantDirectory {...props} />)
     expect(await screen.findByText(testProfile.name)).toBeTruthy()
     expect(screen.queryByTestId('team-name')).toBeNull()
+  })
+})
+
+describe('Directory loading priority, deferred secondary fetches, and failure recovery', () => {
+  it('loads profiles before teams, defers institution inspection and model catalog until profiles settle, and never blocks mutations on hung secondary fetches', async () => {
+    const order: string[] = []
+    let releaseProfiles!: (value: readonly AssistantProfile[]) => void
+    let profilesCall = 0
+    let releaseInspections!: () => void
+    const pendingInspections = new Promise<readonly []>((resolve) => { releaseInspections = () => { resolve([]) } })
+    const loadModels = vi.fn(async () => {
+      order.push('models')
+      return [{ id: 'deepseek-chat', name: 'DeepSeek Chat', provider: 'deepseek' }]
+    })
+    let profiles: readonly AssistantProfile[] = [testProfile]
+    const team = {
+      id: TeamDefinitionId('team-fast-1'),
+      name: '快速可见团队',
+      coordinatorProfileId: testProfile.id,
+      seatIds: [],
+      revision: 1,
+      createdAt: 1,
+      updatedAt: 1,
+    }
+
+    render(<AssistantDirectory {...{
+      t: tZh,
+      loadProfiles: () => {
+        order.push('profiles')
+        profilesCall += 1
+        if (profilesCall === 1) return new Promise<readonly AssistantProfile[]>((resolve) => { releaseProfiles = resolve })
+        return Promise.resolve(profiles)
+      },
+      loadTeams: async () => { order.push('teams'); return [team] },
+      loadSeats: async () => [],
+      loadInstitutionInspections: async () => { order.push('inspections'); return await pendingInspections },
+      loadModels,
+      onCreateProfile: async (data) => {
+        profiles = [...profiles, { ...testProfile, id: AssistantProfileId('asst-2'), name: data.name }]
+      },
+      onStartChat: vi.fn(),
+      onArchiveProfile: vi.fn(),
+      onUpdateProfile: vi.fn(),
+    } as AssistantDirectoryProps} />)
+
+    // While initial loadProfiles is still pending, neither institution inspection nor model catalog has started.
+    expect(screen.getByText(zh.loadingProfiles)).toBeTruthy()
+    expect(order).toEqual(['profiles', 'teams'])
+    expect(loadModels).not.toHaveBeenCalled()
+
+    await act(async () => { releaseProfiles(profiles) })
+
+    expect(await screen.findByText(testProfile.name)).toBeTruthy()
+    // Teams render without waiting for hung institution inspection.
+    expect(await screen.findByText(team.name)).toBeTruthy()
+    await waitFor(() => { expect(loadModels).toHaveBeenCalledTimes(1) })
+    expect(order.indexOf('profiles')).toBeLessThan(order.indexOf('teams'))
+    expect(order.indexOf('inspections')).toBeGreaterThan(order.indexOf('profiles'))
+    expect(order.indexOf('models')).toBeGreaterThan(order.indexOf('profiles'))
+
+    // Creating a new profile settles cleanly even while institution inspection stays pending.
+    fireEvent.click(screen.getByText(zh.newAssistant))
+    fireEvent.change(screen.getByLabelText(zh.name), { target: { value: '新增员工' } })
+    fireEvent.click(screen.getByText(zh.save))
+    expect(await screen.findByText('新增员工')).toBeTruthy()
+    releaseInspections()
+  })
+
+  it('shows retryable error without fake empty state on failed profiles load, then settles to verified empty or rows on retry', async () => {
+    let attempt = 0
+    let resolveSecond!: (value: readonly AssistantProfile[]) => void
+    const loadProfiles = vi.fn(() => {
+      attempt += 1
+      if (attempt === 1) return Promise.reject(new Error('rpc failed'))
+      if (attempt === 2) return new Promise<readonly AssistantProfile[]>((resolve) => { resolveSecond = resolve })
+      return Promise.resolve([testProfile])
+    })
+
+    render(<AssistantDirectory {...{
+      t: tZh,
+      loadProfiles,
+      loadTeams: async () => [],
+      loadSeats: async () => [],
+      loadModels: async () => [],
+      onCreateProfile: vi.fn(),
+      onStartChat: vi.fn(),
+      onArchiveProfile: vi.fn(),
+      onUpdateProfile: vi.fn(),
+    } as AssistantDirectoryProps} />)
+
+    expect((await screen.findByRole('alert')).textContent).toContain('rpc failed')
+    expect(screen.queryByText(zh.loadingProfiles)).toBeNull()
+    expect(screen.queryByText(zh.empty)).toBeNull()
+
+    // Retry shows loading (never empty) while pending, then verified empty when resolved with [].
+    fireEvent.click(screen.getByRole('button', { name: zh.selectorRetry }))
+    expect(screen.getByText(zh.loadingProfiles)).toBeTruthy()
+    expect(screen.queryByText(zh.empty)).toBeNull()
+    await act(async () => { resolveSecond([]) })
+    expect(await screen.findByText(zh.empty)).toBeTruthy()
+    expect(screen.queryByRole('alert')).toBeNull()
+  })
+
+  it('recovers from a model catalog load error when opening profile details and discards superseded model responses', async () => {
+    let modelAttempt = 0
+    let resolveSuperseded!: (value: readonly { id: string; name: string; provider: string }[]) => void
+    const loadModels = vi.fn(() => {
+      modelAttempt += 1
+      if (modelAttempt === 1) return Promise.reject(new Error('catalog offline'))
+      if (modelAttempt === 2) {
+        return new Promise<readonly { id: string; name: string; provider: string }[]>((resolve) => {
+          resolveSuperseded = resolve
+        })
+      }
+      return Promise.resolve([{ id: 'current-flash', name: 'Current Flash', provider: 'deepseek' }])
+    })
+
+    render(<AssistantDirectory {...{
+      t: tZh,
+      loadProfiles: async () => [testProfile],
+      loadTeams: async () => [],
+      loadSeats: async () => [],
+      loadModels,
+      onCreateProfile: vi.fn(),
+      onStartChat: vi.fn(),
+      onArchiveProfile: vi.fn(),
+      onUpdateProfile: vi.fn(),
+    } as AssistantDirectoryProps} />)
+
+    expect(await screen.findByText(testProfile.name)).toBeTruthy()
+    expect((await screen.findByRole('alert')).textContent).toContain('catalog offline')
+
+    // Opening profile details retries model loading and clears the prior error alert.
+    fireEvent.click(screen.getByText(zh.details))
+    expect(screen.queryByRole('alert')).toBeNull()
+
+    // Reopening details starts a newer model generation that resolves with the fresh catalog.
+    fireEvent.click(screen.getByLabelText(zh.cancel))
+    fireEvent.click(screen.getByText(zh.details))
+    await waitFor(() => {
+      expect(screen.getByTestId('profile-model-select').textContent).toContain('Current Flash')
+    })
+
+    // Late resolution of the superseded model fetch must not overwrite the newer catalog.
+    await act(async () => {
+      resolveSuperseded([{ id: 'deepseek-reasoner', name: 'DeepSeek Reasoner', provider: 'deepseek' }])
+    })
+    expect(screen.getByTestId('profile-model-select').textContent).toContain('Current Flash')
+    expect(screen.getByTestId('profile-model-select').textContent).not.toContain('DeepSeek Reasoner')
   })
 })

@@ -15,6 +15,12 @@
   font-size: 13px;
 }
 
+.teamIdentity {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
 .hint {
   margin: 0;
   color: var(--dsw-alias-label-secondary);
@@ -49,6 +55,16 @@
   justify-content: space-between;
   flex-wrap: wrap;
   gap: 8px;
+}
+
+.roomAvatar {
+  display: block;
+  width: 32px;
+  height: 32px;
+  flex: none;
+  border-radius: 50%;
+  object-fit: contain;
+  background: var(--dsw-alias-interactive-bg-hover);
 }
 
 .member > strong,

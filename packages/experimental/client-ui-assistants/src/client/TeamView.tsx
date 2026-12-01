@@ -11,7 +11,7 @@ import type {
   TeamSeatId,
 } from '@deepseek-ai/dsh-experimental-assistant-registry'
 import type { PropsLocale } from '@deepseek-ai/dsh-client-ui-slots'
-import type { AssistantModelOption } from './models.ts'
+import type { AssistantModelOption, ModelCatalogStatus } from './models.ts'
 import { NS } from './locales.ts'
 import { TeamEditorModal, type SaveTeamUpdatesPayload, type TeamSeatUpdatePatch } from './TeamEditorModal.tsx'
 import { MemoryPanel } from './MemoryPanel.tsx'
@@ -27,6 +27,8 @@ export interface TeamViewProps extends PropsLocale<typeof NS> {
   seats: readonly TeamSeat[]
   profiles: readonly AssistantProfile[]
   models?: readonly AssistantModelOption[] | undefined
+  modelsStatus?: ModelCatalogStatus | undefined
+  onRefreshModels?: (() => void) | undefined
   activeTab?: TeamViewTab | undefined
   onTabChange?: ((tab: TeamViewTab) => void) | undefined
   onSaveTeam?: ((updates: SaveTeamUpdatesPayload) => Promise<void> | void) | undefined
@@ -53,6 +55,8 @@ export function TeamView({
   seats,
   profiles,
   models = [],
+  modelsStatus = 'ready',
+  onRefreshModels,
   activeTab: controlledTab,
   onTabChange,
   onSaveTeam,
@@ -115,7 +119,7 @@ export function TeamView({
       {/* Header */}
       <div className={css.header}>
         <div className={css.headerLeft}>
-          <EntityAvatar name={team.name} avatar={team.avatar} small />
+          <EntityAvatar name={team.name} identity={team.id} avatar={team.avatar} team small />
           <h2 className={css.teamName} data-testid="team-name">{team.name}</h2>
           <span
             className={css.coordinatorBadge}
@@ -139,7 +143,7 @@ export function TeamView({
             type="button"
             data-testid="edit-team-button"
             className={css.actionButton}
-            onClick={() =>{  setShowEditor(true) }}
+            onClick={() => { setShowEditor(true); onRefreshModels?.() }}
           >
             {t('editTeam')}
           </button>
@@ -253,6 +257,16 @@ export function TeamView({
               const isSelected = selectedSeatId === seat.id
               const isRetired = seat.retiredAt !== undefined
               const boundProfile = profiles.find(p => p.id === seat.profileId)
+              const coordRoute = coordinator?.defaultModel
+              const effectiveRouteLabel = seat.routeMode === 'follow_coordinator'
+                ? (coordRoute
+                  ? `${coordRoute.provider} / ${coordRoute.model} (${t('followCoordinatorModel')})`
+                  : t('followCoordinatorModel'))
+                : seat.modelOverride
+                  ? `${seat.modelOverride.provider} / ${seat.modelOverride.model}`
+                  : boundProfile?.defaultModel?.model
+                    ? `${boundProfile.defaultModel.model} (${t('inheritProfileModel')})`
+                    : t('inheritProfileModel')
 
               return (
                 <div
@@ -262,7 +276,12 @@ export function TeamView({
                   onClick={() =>{  setSelectedSeatId(isSelected ? null : seat.id) }}
                 >
                   <div className={css.seatHeader}>
-                    <EntityAvatar name={boundProfile?.name ?? seat.title ?? seat.name} avatar={boundProfile?.avatar} small />
+                    <EntityAvatar
+                      name={boundProfile?.name ?? seat.title ?? seat.name}
+                      identity={boundProfile?.id ?? seat.id}
+                      avatar={boundProfile?.avatar}
+                      small
+                    />
                     <span className={css.seatTitle}>{seat.title ?? seat.name}</span>
                     <span className={css.seatName}>{seat.name}</span>
                   </div>
@@ -270,7 +289,7 @@ export function TeamView({
                   <div className={css.seatDuty}>{seat.duty}</div>
 
                   <div className={css.seatFooter}>
-                    <span>{seat.modelOverride?.model ?? (boundProfile?.defaultModel?.model ? `${boundProfile.defaultModel.model} (${t('inheritProfileModel')})` : t('inheritProfileModel'))}</span>
+                    <span>{t('nextRouteLabel')}: {effectiveRouteLabel}</span>
                     <span className={isRetired ? css.statusRetired : css.statusActive}>
                       {isRetired ? t('statusRetired') : seat.activeInstanceId ? t('dockReady') : t('dockUnprovisioned')}
                     </span>
@@ -318,6 +337,8 @@ export function TeamView({
           seats={seats}
           profiles={profiles}
           models={models}
+          modelsStatus={modelsStatus}
+          onRetryModels={onRefreshModels}
           onClose={() =>{  setShowEditor(false) }}
           onSave={onSaveTeam}
           onUpdateSeat={onUpdateSeat}

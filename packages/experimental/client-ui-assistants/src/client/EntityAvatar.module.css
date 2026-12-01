@@ -4,6 +4,39 @@
 .small svg { width: 17px; height: 17px; }
 .character { overflow: hidden; }
 .character img { width: 100%; height: 100%; }
+.teamBadge { position: relative; overflow: hidden; }
+
+.teamBadge::before {
+  position: absolute;
+  inset: 13%;
+  border: 1px solid var(--dsw-alias-border-l2);
+  border-radius: 50%;
+  content: '';
+}
+
+.teamBadge img {
+  position: absolute;
+  width: 29%;
+  height: 29%;
+  border: 1px solid var(--dsw-alias-bg-base);
+  border-radius: 50%;
+  box-sizing: border-box;
+  background: var(--dsw-alias-bg-layer-1);
+  object-fit: cover;
+}
+
+.teamBadge img[data-badge-position='center'] {
+  left: 23%;
+  top: 23%;
+  width: 54%;
+  height: 54%;
+  z-index: 1;
+}
+
+.teamBadge img:nth-child(2) { left: 35.5%; top: 2%; }
+.teamBadge img:nth-child(3) { right: 2%; top: 35.5%; }
+.teamBadge img:nth-child(4) { left: 35.5%; bottom: 2%; }
+.teamBadge img:nth-child(5) { left: 2%; top: 35.5%; }
 .color0 { --avatar-color: var(--dsw-static-blue-500); }
 .color1 { --avatar-color: var(--dsw-static-green-500); }
 .color2 { --avatar-color: var(--dsw-static-deepseek-500); }
@@ -13,8 +46,6 @@
 .picker { margin: 0; padding: 8px 0; border: 0; min-width: 0; color: var(--dsw-alias-label-primary); }
 .picker legend { font-size: 13px; }
 .series { margin-top: 10px; }
-.seriesTitle { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; font-size: 12px; }
-.badge { font-size: 11px; color: var(--dsw-alias-label-secondary); }
 .options { display: grid; grid-template-columns: repeat(auto-fit, minmax(56px, 1fr)); gap: 6px; }
 .choice { position: relative; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 5px; padding: 7px 3px; border: .5px solid var(--dsw-alias-border-l2); border-radius: 8px; cursor: pointer; font-size: 11px; text-align: center; overflow-wrap: anywhere; }
 .choice:has(input:checked) { border-color: var(--dsw-alias-state-business-primary); box-shadow: inset 0 0 0 1px var(--dsw-alias-state-business-primary); }

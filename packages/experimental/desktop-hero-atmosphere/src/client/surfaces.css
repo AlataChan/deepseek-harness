@@ -1,5 +1,6 @@
-/* Light desktop paper. The sidebar and the conversation share one warm sage;
-   the rail is only a small step deeper. Dark theme keeps the official tokens. */
+/* Light desktop paper + Light/Dark sea-emerald primary CTA accent.
+   The sidebar and conversation share one clean warm-sage Light base while
+   HeroAtmosphere owns the sunlit shallow-sea-to-sand backdrop plate. */
 body:not([data-ds-dark-theme]) {
   --dsw-alias-bg-base: rgb(244, 246, 237);
   --dsw-specific-sidebar-fill: rgb(236, 239, 228);
@@ -9,4 +10,15 @@ body:not([data-ds-dark-theme]) {
   --dsw-specific-input-major: rgb(250, 251, 245);
   --dsw-specific-bubble: rgb(232, 238, 220);
   --dsw-specific-bubble-highlight: rgb(220, 229, 204);
+  --dsw-alias-button-info-fill: rgb(15, 138, 114);
+  --dsw-alias-button-info-hover: rgb(12, 117, 96);
+  --dsw-alias-state-business-primary: rgb(15, 138, 114);
+  --dsw-alias-state-business-tertiary: rgb(225, 243, 237);
+}
+
+body[data-ds-dark-theme] {
+  --dsw-alias-button-info-fill: rgb(32, 168, 138);
+  --dsw-alias-button-info-hover: rgb(42, 188, 156);
+  --dsw-alias-state-business-primary: rgb(42, 188, 156);
+  --dsw-alias-state-business-tertiary: rgb(18, 56, 48);
 }

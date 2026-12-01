@@ -4,7 +4,10 @@
  */
 
 import { createHash, randomUUID } from 'node:crypto'
+import { mkdtemp } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
+import { brandString } from '@deepseek-ai/dsh-brand'
 import { dshHomePath } from '@deepseek-ai/dsh-home-paths'
 import { Context, Service, type Volatile } from '@deepseek-ai/cordis'
 import { completedPredictionContext, streamingPredictionContext } from './prediction-context.ts'
@@ -17,12 +20,25 @@ import type { SessionPersistence } from '@deepseek-ai/dsh-session-persistence'
 import type { AgentRegistry } from '@deepseek-ai/dsh-agent'
 import type { LlmRuntime } from '@deepseek-ai/dsh-llm'
 import type { SessionController } from '@deepseek-ai/dsh-api-session-controller'
-import type { TeamService, TeamView as AgentTeamView } from '@deepseek-ai/dsh-experimental-agent-team'
-import { requireInstitutionSquad } from '@deepseek-ai/dsh-experimental-agent-team'
-import { foldSubagentDescriptor } from '@deepseek-ai/dsh-subagent'
+import type {
+  TeamService,
+  TeamView as AgentTeamView,
+  TeamProfileAppearance,
+  TeamRouteInfo,
+  InstitutionSeatRouteMode,
+  InstitutionSquadRosterMember,
+  ProjectInstitutionSquadContext,
+} from '@deepseek-ai/dsh-experimental-agent-team'
+import {
+  canonicalWorkspacePath,
+  memberExecutionProjectionDefinition,
+  requireInstitutionSquad,
+  TeamError,
+  type InstitutionCatalogFile,
+} from '@deepseek-ai/dsh-experimental-agent-team'
 import type { ModelSelection, Agent } from '@deepseek-ai/dsh-agent'
 import { contentHasImage, LlmError, ReasoningEffortId, type LlmCallConfig, type UserMessage } from '@deepseek-ai/dsh-llm'
-import type { SessionPromptRequest, SessionPromptValue } from '@deepseek-ai/dsh-api-session-controller'
+import type { SessionCreateRequest, SessionPromptRequest, SessionPromptValue } from '@deepseek-ai/dsh-api-session-controller'
 import {
   AssistantConversationId,
   AssistantProfileId,
@@ -37,6 +53,7 @@ import {
   type UpdateAssistantProfileOptions,
   type TeamDefinition,
   type TeamSeat,
+  type TeamSeatRouteMode,
   type CreateTeamDefinitionOptions,
   type UpdateTeamDefinitionOptions,
   type CreateTeamSeatOptions,
@@ -46,7 +63,9 @@ import {
   type TeamCapacityAccounting,
   type InstitutionAdoptionRecord,
   type AdoptInstitutionSquadOptions,
+  type InternalAdoptInstitutionSquadOptions,
   type RepairInstitutionAdoptionOptions,
+  type InstitutionSquadInspection,
   MemoryEntryId,
   ProvisioningOperationId,
   type CapabilityPolicy,
@@ -77,7 +96,21 @@ import {
   type ComposerPredictionResult,
   type ComposerPredictionContext,
 } from './types.ts'
-import { readPersistedSession, type PersistedSessionView } from './persisted.ts'
+import { readPersistedSession } from './persisted.ts'
+import {
+  assertWorkspaceAuthorized,
+  inspectInstitutionSquadsReadOnly,
+  partialAdoptionReason,
+  resolveWorkspaceById,
+  resolveWorkspaceByPath,
+  validatePersistedInstitutionSquad,
+  workspaceDeniedError,
+  type ValidatedInstitutionSnapshot,
+} from './institution-governance.ts'
+
+function isInstitutionOrigin(origin: string | undefined): origin is 'document' | 'case' | 'comms' {
+  return origin === 'document' || origin === 'case' || origin === 'comms'
+}
 import { installRouteOverride, modelSwitchNotice, routeLabel, sameRoute } from './route-override.ts'
 
 import { installRoleInjection, formatAssistantRoleText, ASSISTANT_ROLE_SECTION_ORDER } from './role-injection.ts'
@@ -400,8 +433,12 @@ export class AssistantService extends TypertRemoteService {
   private readonly adoptions = new Map<string, InstitutionAdoptionRecord>()
 
   private readonly seatOverrides = new Map<TeamSeatId, AssistantModelSelection>()
+  private readonly seatRouteModes = new Map<TeamSeatId, TeamSeatRouteMode>()
   private readonly seatRevisions = new Map<TeamSeatId, number>()
   private readonly sessionToSeat = new Map<string, TeamSeatId>()
+  private readonly explicitSessionOverrides = new Map<string, { readonly route: AssistantModelSelection; readonly seq: number }>()
+  private readonly turnPinnedRoutes = new Map<string, CapturedRoute>()
+  private readonly persistedLeadRoutes = new Map<string, AssistantModelSelection>()
 
   private readonly lifecycleChanges = new Set<string>()
   /** Sessions whose current model/selection append comes from inherited-route sync, not an explicit pick. */
@@ -437,6 +474,7 @@ export class AssistantService extends TypertRemoteService {
   /** Active persistent catalog instance if opened or attached. */
   public catalog?: AssistantCatalog | undefined
 
+  private catalogOpenPromise?: Promise<AssistantCatalog | undefined> | undefined
   private catalogInitPromise?: Promise<AssistantCatalog | undefined> | undefined
   private readonly completedReviewTasks = new Map<string, Promise<void>>()
   private readonly predictionTurnStarts = new Map<SessionId, { session: Session; seq: number; turn: number }>()
@@ -452,6 +490,11 @@ export class AssistantService extends TypertRemoteService {
   ) {
     super(ctx, 'assistants')
     this.authorizeSessionSource = this.authorizeSessionSource.bind(this)
+    ctx.on('agent-teams/profile-appearance', (sessionId) => {
+      const profile = this.getBoundProfileSync(sessionId)
+      if (profile === undefined) return undefined
+      return { id: profile.id, ...(profile.avatar === undefined ? {} : { avatar: profile.avatar }) }
+    })
     this.ownership = new DispatchOwnershipManager(ctx)
     const storageDir = this.config.lockPath
       ? dirname(this.config.lockPath)
@@ -482,6 +525,9 @@ export class AssistantService extends TypertRemoteService {
         const team = cat ? cat.getTeam(teamId) : await this.getTeam(teamId)
         if (team?.deletedAt !== undefined) throw new Error('Team was permanently deleted')
         return team
+      },
+      teamGuard: async (teamId) => {
+        await this.assertTeamOperationalForSubmission(teamId)
       },
     })
     ctx.effect(
@@ -520,6 +566,23 @@ export class AssistantService extends TypertRemoteService {
       child.effect(() => child.settings.configure({ auto: false }, ctx.fiber))
     })
 
+    ctx.inject(['agentTeams'], (child) => {
+      child.effect(
+        () => child.agentTeams.registerInstitutionGovernance({
+          createTaskSession: (workspaceId, sourceSessionId) =>
+            this.createInstitutionTaskSession(workspaceId, sourceSessionId),
+          taskSeatBindings: squadId => this.readInstitutionTaskSeatBindings(squadId),
+          resolveMemberRoute: (sessionId, role, root) => this.resolveGovernanceMemberRoute(sessionId, role, root),
+          projectSquad: (squadId, workspaceId) => this.projectInstitutionSquadGovernance(squadId, workspaceId),
+          authorizeEnsure: (caller, squadId, workspaceId, workspacePath) =>
+            this.authorizeInstitutionEnsure(caller, squadId, workspaceId, workspacePath),
+          authorizeOpen: (squadId, workspaceId) => this.authorizeInstitutionOpen(squadId, workspaceId),
+          authorizeSeatUpdate: request => this.authorizeInstitutionSeatUpdate(request),
+        }),
+        'assistantRegistry.institutionGovernance()',
+      )
+    })
+
     ctx.on('loader/volatile-update', () => {
       if (!this.isComposerPredictionsEnabled()) {
         this.reviewPredictions.cancelAllPredictions()
@@ -532,6 +595,19 @@ export class AssistantService extends TypertRemoteService {
         this.reviewPredictions.cancelSession(session.id)
         this.cancelEarlyPrediction(session.id)
         this.predictionTurnStarts.set(session.id, { session, seq: event.seq, turn: event.data.turn })
+        const effectiveAtTurnStart = this.resolveEffectiveRoute(session.id)
+        if (effectiveAtTurnStart !== undefined) {
+          this.turnPinnedRoutes.set(String(session.id), effectiveAtTurnStart)
+        }
+      }
+      if (event.type === 'turn/end') {
+        this.turnPinnedRoutes.delete(String(session.id))
+        if (this.isAssistantBound(session.id)) {
+          const live = this.agents?.get(session.id)
+          if (live && live.status !== 'running') {
+            this.syncAgentSelection(session.id)
+          }
+        }
       }
       if (event.type === 'turn/end' && event.data.reason.kind !== 'completed') {
         this.cancelEarlyPrediction(session.id)
@@ -540,23 +616,39 @@ export class AssistantService extends TypertRemoteService {
       if (event.type === 'turn/end' && event.data.reason.kind === 'completed' &&
         !this.earlyPredictions.has(session.id)) this.predictionTurnStarts.delete(session.id)
       if (event.type === 'model/selection') {
-        const convId = this.conversationBySession.get(String(session.id))
-        if (!convId) return
-        const conv = this.conversations.get(convId)
-        if (!conv || conv.archivedAt !== undefined) return
-        if (event.seq > (conv.modelCheckpoint ?? -1)) {
-          if (event.data.origin === 'inherited' || this.publishingInheritedSelection.has(String(session.id))) return
+        const sid = String(session.id)
+        if (event.data.origin !== 'inherited' && !this.publishingInheritedSelection.has(sid)) {
           const selection = {
             provider: event.data.provider,
             model: event.data.model,
             ...(event.data.reasoningEffort !== undefined ? { reasoningEffort: event.data.reasoningEffort } : {}),
           }
-          void this.setConversationModelOverride(convId, selection, event.seq).catch((error: unknown) => {
-            if (this.getConversationBySessionSync(session.id)?.id === convId) {
-              console.error('Failed to persist assistant model selection:', error)
+          const convId = this.conversationBySession.get(sid)
+          if (convId) {
+            const conv = this.conversations.get(convId)
+            if (conv && conv.archivedAt === undefined && event.seq > (conv.modelCheckpoint ?? -1)) {
+              void this.setConversationModelOverride(convId, selection, event.seq).catch((error: unknown) => {
+                if (this.getConversationBySessionSync(session.id)?.id === convId) {
+                  console.error('Failed to persist assistant model selection:', error)
+                }
+              })
             }
-          })
+          } else {
+            const teamId = this.getTeamIdBySessionSync(session.id)
+            if (this.sessionToSeat.has(sid) || teamId !== undefined) {
+              const existingOverride = this.explicitSessionOverrides.get(sid)
+              if (!existingOverride || event.seq > existingOverride.seq) {
+                this.explicitSessionOverrides.set(sid, { route: selection, seq: event.seq })
+                this.syncAgentSelection(session.id)
+                const team = teamId ? this.getTeamSync(teamId) : undefined
+                if (team && String(team.leadSessionId) === sid) {
+                  this.syncFollowCoordinatorSeats(team.id)
+                }
+              }
+            }
+          }
         }
+        return
       } else if (this.config.enableMemoryReview && event.type === 'turn/end' && event.data.reason.kind === 'completed') {
         const conv = this.getConversationBySessionSync(session.id)
         const teamId = this.getTeamIdBySessionSync(session.id)
@@ -622,6 +714,7 @@ export class AssistantService extends TypertRemoteService {
     }, { global: true })
 
     ctx.on('agent/disposed', ({ agent }) => {
+      this.turnPinnedRoutes.delete(String(agent.session.id))
       this.cancelEarlyPrediction(agent.session.id)
       this.predictionTurnStarts.delete(agent.session.id)
     })
@@ -684,6 +777,21 @@ export class AssistantService extends TypertRemoteService {
   }
 
   /**
+   * Await core catalog availability (SQLite open + in-memory snapshot load) without blocking on
+   * persisted session-log replay or auxiliary sidecar file loads.
+   * @returns the opened catalog, or undefined without a storage service.
+   */
+  private async ensureCatalogOpen(): Promise<AssistantCatalog | undefined> {
+    if (this.catalog) return this.catalog
+    if (this.catalogOpenPromise) return await this.catalogOpenPromise
+    const { open, full } = this.startCatalogInit()
+    void full.catch(() => {
+      // Background sidecar warm errors do not become unhandled rejections; core open errors surface via open.
+    })
+    return await open
+  }
+
+  /**
    * Await durable catalog readiness before a public operation reads or writes catalog-backed state.
    * Direct construction without a storage service keeps the service on in-memory state and resolves with undefined.
    * @returns the opened catalog, or undefined without a storage service.
@@ -699,8 +807,21 @@ export class AssistantService extends TypertRemoteService {
    * @returns opened catalog or undefined if storageDomain is absent.
    */
   async initCatalog(options: AssistantCatalogOptions = {}): Promise<AssistantCatalog | undefined> {
-    if (this.catalog) return this.catalog
+    if (this.catalog && !this.catalogInitPromise) return this.catalog
     if (this.catalogInitPromise) return this.catalogInitPromise
+    return await this.startCatalogInit(options).full
+  }
+
+  private startCatalogInit(options: AssistantCatalogOptions = {}): {
+    open: Promise<AssistantCatalog | undefined>
+    full: Promise<AssistantCatalog | undefined>
+  } {
+    if (this.catalogInitPromise) {
+      return {
+        open: this.catalogOpenPromise ?? Promise.resolve(this.catalog),
+        full: this.catalogInitPromise,
+      }
+    }
 
     const effectiveLockPath = options.lockPath ?? this.config.lockPath
     const effectiveOptions: AssistantCatalogOptions = {
@@ -708,7 +829,7 @@ export class AssistantService extends TypertRemoteService {
       ...(effectiveLockPath !== undefined ? { lockPath: effectiveLockPath } : {}),
     }
 
-    this.catalogInitPromise = (async () => {
+    const openPromise = (async (): Promise<AssistantCatalog | undefined> => {
       try {
         if (this.catalog) return this.catalog
         if (!(await this.waitForStorageService())) return undefined
@@ -720,23 +841,37 @@ export class AssistantService extends TypertRemoteService {
         }
         this.attachCatalog(catalog)
         this.loadFromCatalog()
-        await this.restoreExplicitModelOverrides()
         if (effectiveLockPath) {
           const storageDir = dirname(effectiveLockPath)
           this.readCursors.setStoragePath(join(storageDir, 'assistant-read-cursors.json'))
           this.roundScheduler.journal.setStoragePath(join(storageDir, 'assistant-rounds.json'))
           this.usage.setStoragePath(join(storageDir, 'assistant-auxiliary-usage.json'))
         }
-        await this.roundScheduler.journal.load()
-        await this.readCursors.load()
-        await this.usage.load()
+        return catalog
+      } finally {
+        this.catalogOpenPromise = undefined
+      }
+    })()
+    this.catalogOpenPromise = openPromise
+
+    const fullPromise = (async () => {
+      try {
+        const catalog = await openPromise
+        if (catalog === undefined) return undefined
+        await this.restoreExplicitModelOverrides()
+        await Promise.all([
+          this.roundScheduler.journal.load(),
+          this.readCursors.load(),
+          this.usage.load(),
+        ])
         return catalog
       } finally {
         this.catalogInitPromise = undefined
       }
     })()
+    this.catalogInitPromise = fullPromise
 
-    return this.catalogInitPromise
+    return { open: openPromise, full: fullPromise }
   }
 
   /**
@@ -799,6 +934,9 @@ export class AssistantService extends TypertRemoteService {
       const seats = this.catalog.listSeats(team.id)
       for (const seat of seats) {
         this.seats.set(seat.id, seat)
+        if (seat.routeMode) {
+          this.seatRouteModes.set(seat.id, seat.routeMode)
+        }
         if (seat.modelOverride) {
           this.seatOverrides.set(seat.id, seat.modelOverride)
         }
@@ -922,12 +1060,14 @@ export class AssistantService extends TypertRemoteService {
   }
 
   /**
-   * Resolves the effective route for a session according to the frozen precedence:
-   * explicit conversation override -> seat override -> profile default.
+   * Resolves the effective route for a session according to precedence:
+   * explicit conversation override -> seat mode (`fixed` | `follow_coordinator` | `profile`) -> profile default.
+   * Never silently falls back across missing/incomplete routes when `fixed` or `follow_coordinator` is active.
    * @param sessionId - session identifier.
    * @returns resolved route snapshot with source revisions, or undefined.
    */
   resolveEffectiveRoute(sessionId: SessionId | string): CapturedRoute | undefined {
+    const sid = String(sessionId)
     const conv = this.getConversationBySessionSync(sessionId)
     const seat = this.getSeatBySessionSync(sessionId)
     const profile = (conv ? this.getProfileSync(conv.profileId) : undefined) ?? (seat ? this.getProfileSync(seat.profileId) : undefined)
@@ -935,10 +1075,11 @@ export class AssistantService extends TypertRemoteService {
     if (!conv && !seat) return undefined
     if (!profile) return undefined
 
-    const seatId = this.sessionToSeat.get(String(sessionId)) ?? seat?.id
+    const seatId = this.sessionToSeat.get(sid) ?? seat?.id
     const seatOverride = seatId ? this.seatOverrides.get(seatId) : undefined
     const effectiveSeatOverride = seatOverride ?? seat?.modelOverride
     const seatRev = seatId ? this.seatRevisions.get(seatId) : undefined
+    const explicitSeatConvOverride = seat && !conv ? this.readExplicitSessionOverrideSync(sessionId) : undefined
 
     if (conv?.modelOverride !== undefined) {
       return {
@@ -947,6 +1088,43 @@ export class AssistantService extends TypertRemoteService {
         conversationRevision: conv.modelCheckpoint ?? conv.updatedAt,
         profileRevision: profile.revision,
         ...(seatRev !== undefined ? { seatRevision: seatRev } : {}),
+      }
+    }
+
+    if (explicitSeatConvOverride !== undefined) {
+      return {
+        route: explicitSeatConvOverride,
+        source: 'conversation',
+        profileRevision: profile.revision,
+        ...(seatRev !== undefined ? { seatRevision: seatRev } : {}),
+      }
+    }
+
+    if (seat) {
+      const mode: TeamSeatRouteMode =
+        seat.routeMode
+        ?? (seatId ? this.seatRouteModes.get(seatId) : undefined)
+        ?? (effectiveSeatOverride !== undefined ? 'fixed' : 'profile')
+      if (mode === 'follow_coordinator' && seat.role !== 'coordinator') {
+        const team = this.getTeamSync(seat.teamId)
+        const coordRoute = team ? this.resolveCoordinatorRoute(team) : undefined
+        if (coordRoute === undefined) return undefined
+        return {
+          route: coordRoute,
+          source: 'follow_coordinator',
+          profileRevision: profile.revision,
+          ...(seatRev !== undefined ? { seatRevision: seatRev } : {}),
+        }
+      }
+      if (mode === 'fixed') {
+        if (effectiveSeatOverride === undefined) return undefined
+        return {
+          route: effectiveSeatOverride,
+          source: 'seat',
+          ...(conv !== undefined ? { conversationRevision: conv.modelCheckpoint ?? conv.updatedAt } : {}),
+          profileRevision: profile.revision,
+          ...(seatRev !== undefined ? { seatRevision: seatRev } : {}),
+        }
       }
     }
 
@@ -971,6 +1149,176 @@ export class AssistantService extends TypertRemoteService {
     }
 
     return undefined
+  }
+
+  private readExplicitSessionOverrideSync(sessionId: SessionId | string): AssistantModelSelection | undefined {
+    const sid = String(sessionId)
+    const cached = this.explicitSessionOverrides.get(sid)
+    if (cached !== undefined) return cached.route
+    const session = this.sessions?.get(SessionId(sid))
+    if (!session) return undefined
+    // oxlint-disable-next-line typescript/no-deprecated -- Scanning attached session suffix for explicit seat model/selection override.
+    const events = session.snapshotEvents(session.inheritedEventCount)
+    for (let i = events.length - 1; i >= 0; i--) {
+      const event = events[i]
+      if (event?.type !== 'model/selection' || event.data.origin === 'inherited') continue
+      const route: AssistantModelSelection = {
+        provider: event.data.provider,
+        model: event.data.model,
+        ...(event.data.reasoningEffort !== undefined ? { reasoningEffort: event.data.reasoningEffort } : {}),
+      }
+      this.explicitSessionOverrides.set(sid, { route, seq: event.seq })
+      return route
+    }
+    return undefined
+  }
+
+  /**
+   * Resolve the coordinator's current effective route for `follow_coordinator` seats.
+   * Checks conversation/explicit Lead session selection -> live Lead Agent options ->
+   * coordinator seat override -> coordinator profile default -> cached persisted Lead route.
+   * @param team - standing team definition whose coordinator route is resolved.
+   * @returns resolved model route selection, or `undefined` when unavailable.
+   */
+  resolveCoordinatorRoute(team: TeamDefinition): AssistantModelSelection | undefined {
+    if (team.leadSessionId !== undefined) {
+      const leadConv = this.getConversationBySessionSync(team.leadSessionId)
+      if (leadConv?.modelOverride !== undefined) return leadConv.modelOverride
+      const leadExplicit = this.readExplicitSessionOverrideSync(team.leadSessionId)
+      if (leadExplicit !== undefined) return leadExplicit
+      const leadAgent = this.agents?.get(team.leadSessionId)
+      if (leadAgent !== undefined) {
+        const liveSelection = leadAgent.model.current()
+        if (liveSelection !== undefined) {
+          return {
+            provider: liveSelection.provider,
+            model: liveSelection.model,
+            ...(liveSelection.reasoningEffort !== undefined
+              ? { reasoningEffort: String(liveSelection.reasoningEffort) }
+              : {}),
+          }
+        }
+        if (leadAgent.options.provider !== undefined && leadAgent.options.model !== undefined) {
+          return {
+            provider: leadAgent.options.provider,
+            model: leadAgent.options.model,
+            ...(leadAgent.options.reasoningEffort !== undefined
+              ? { reasoningEffort: String(leadAgent.options.reasoningEffort) }
+              : {}),
+          }
+        }
+      }
+    }
+    const coordSeat = this.listSeatsSync(team.id).find(s => s.role === 'coordinator' && s.retiredAt === undefined)
+    if (coordSeat !== undefined) {
+      const override = this.seatOverrides.get(coordSeat.id) ?? coordSeat.modelOverride
+      if (override !== undefined) return override
+    }
+    const coordProfile = this.getProfileSync(team.coordinatorProfileId)
+    if (coordProfile?.defaultModel !== undefined) return coordProfile.defaultModel
+    if (team.leadSessionId !== undefined) {
+      const persisted = this.persistedLeadRoutes.get(String(team.leadSessionId))
+      if (persisted !== undefined) return persisted
+    }
+    return undefined
+  }
+
+  /**
+   * Synchronize loaded idle `follow_coordinator` seats after a Lead or coordinator route change.
+   * @param teamId - team identifier whose following seats should refresh.
+   */
+  syncFollowCoordinatorSeats(teamId: TeamDefinitionId): void {
+    const seats = this.listSeatsSync(teamId)
+    for (const seat of seats) {
+      if (seat.role === 'coordinator' || seat.retiredAt !== undefined) continue
+      const mode: TeamSeatRouteMode =
+        seat.routeMode
+        ?? this.seatRouteModes.get(seat.id)
+        ?? (seat.modelOverride !== undefined || this.seatOverrides.has(seat.id) ? 'fixed' : 'profile')
+      if (mode !== 'follow_coordinator') continue
+      const targetIds = new Set<SessionId>([
+        ...seat.runtimeInstances,
+        ...(seat.activeInstanceId !== undefined ? [seat.activeInstanceId] : []),
+      ])
+      for (const sid of targetIds) {
+        const live = this.agents?.get(sid)
+        if (live && live.status === 'running') continue
+        this.syncAgentSelection(sid)
+      }
+    }
+  }
+
+  /**
+   * Verify before executing a step that an assistant-bound session has a complete, available route
+   * matching its resolved/pinned selection. Never permits silent fallback.
+   * @param sessionId - target session identifier.
+   * @param _step - current step number within the turn.
+   * @param modelSelection - selection captured by agent-loop for this step.
+   * @param signal - step cancellation signal.
+   */
+  async verifyStepRoute(
+    sessionId: SessionId | string,
+    _step: number,
+    modelSelection: { readonly provider: string; readonly model: string },
+    signal?: AbortSignal,
+  ): Promise<void> {
+    const sid = String(sessionId)
+    const pinned = this.turnPinnedRoutes.get(sid)
+    const expected = pinned ?? this.resolveEffectiveRoute(sessionId)
+    if (expected === undefined) {
+      const seat = this.getSeatBySessionSync(sessionId)
+      if (seat?.routeMode === 'fixed' || seat?.routeMode === 'follow_coordinator') {
+        throw new LlmError(
+          `No valid model route resolved for seat '${seat.name}' (${seat.routeMode}); refusing silent fallback`,
+          'ROUTE_UNAVAILABLE',
+        )
+      }
+      if (!modelSelection.provider || !modelSelection.model) {
+        throw new LlmError(
+          `Session '${sid}' has no provider/model selection`,
+          'ROUTE_UNAVAILABLE',
+        )
+      }
+      if (this.llm) {
+        await this.validateRoute(modelSelection, signal)
+      }
+      return
+    }
+    if (!sameRoute(expected.route, modelSelection)) {
+      throw new LlmError(
+        `Session '${sid}' captured stale route '${modelSelection.provider}:${modelSelection.model}' instead of expected '${expected.route.provider}:${expected.route.model}'`,
+        'ROUTE_MISMATCH',
+      )
+    }
+    if (this.llm) {
+      await this.validateRoute(expected.route, signal)
+    }
+  }
+
+  /**
+   * Verify at LLM request time that the resolved call configuration still matches the turn's expected route.
+   * @param sessionId - target session identifier.
+   * @param resolved - resolved call configuration passed downstream.
+   */
+  verifyRequestRoute(sessionId: SessionId | string, resolved: { readonly provider: string; readonly model: string }): void {
+    const sid = String(sessionId)
+    const expected = this.turnPinnedRoutes.get(sid) ?? this.resolveEffectiveRoute(sessionId)
+    if (expected === undefined) {
+      const seat = this.getSeatBySessionSync(sessionId)
+      if (seat?.routeMode === 'fixed' || seat?.routeMode === 'follow_coordinator') {
+        throw new LlmError(
+          `No valid model route resolved for seat '${seat.name}' (${seat.routeMode}) at request time`,
+          'ROUTE_UNAVAILABLE',
+        )
+      }
+      return
+    }
+    if (!sameRoute(expected.route, resolved)) {
+      throw new LlmError(
+        `Request route '${resolved.provider}:${resolved.model}' diverged from expected route '${expected.route.provider}:${expected.route.model}'`,
+        'ROUTE_MISMATCH',
+      )
+    }
   }
 
   /**
@@ -1236,7 +1584,7 @@ export class AssistantService extends TypertRemoteService {
    * @returns list of matching assistant profiles.
    */
   async listProfiles(includeArchived: boolean = false): Promise<readonly AssistantProfile[]> {
-    await this.ensureCatalogReady()
+    await this.ensureCatalogOpen()
     if (this.catalog) {
       return this.catalog.listProfiles(includeArchived)
     }
@@ -1250,7 +1598,7 @@ export class AssistantService extends TypertRemoteService {
    * @returns profile if found, otherwise undefined.
    */
   async getProfile(id: AssistantProfileId): Promise<AssistantProfile | undefined> {
-    await this.ensureCatalogReady()
+    await this.ensureCatalogOpen()
     if (this.catalog) {
       return this.catalog.getProfile(id)
     }
@@ -1773,6 +2121,10 @@ export class AssistantService extends TypertRemoteService {
     }
     this.conversations.set(id, updated)
     this.syncAgentSelection(updated.rootSessionId)
+    const teamId = this.getTeamIdBySessionSync(updated.rootSessionId)
+    if (teamId) {
+      this.syncFollowCoordinatorSeats(teamId)
+    }
     return updated
   }
 
@@ -1810,6 +2162,10 @@ export class AssistantService extends TypertRemoteService {
     }
     this.conversations.set(id, updated)
     this.syncAgentSelection(updated.rootSessionId)
+    const teamId = this.getTeamIdBySessionSync(updated.rootSessionId)
+    if (teamId) {
+      this.syncFollowCoordinatorSeats(teamId)
+    }
     return updated
   }
 
@@ -1849,6 +2205,93 @@ export class AssistantService extends TypertRemoteService {
     for (const conv of [...this.conversations.values()]) {
       if (conv.archivedAt !== undefined) continue
       await this.seedConversationFromPersistence(conv.id)
+    }
+    await this.warmPersistedSeatAndLeadRoutes()
+  }
+
+  /**
+   * Read persisted Lead request routes and explicit non-inherited seat `model/selection` events
+   * into in-memory lookup caches without opening writable Sessions.
+   */
+  private async warmPersistedSeatAndLeadRoutes(): Promise<void> {
+    const persistence = this.sessionPersistence
+    if (!persistence) return
+    for (const team of this.teams.values()) {
+      if (team.deletedAt !== undefined || team.leadSessionId === undefined) continue
+      const leadKey = String(team.leadSessionId)
+      if (!this.persistedLeadRoutes.has(leadKey)) {
+        try {
+          const stat = await persistence.stat(team.leadSessionId)
+          if (stat !== undefined) {
+            const persisted = await readPersistedSession(persistence, team.leadSessionId)
+            let exec = memberExecutionProjectionDefinition.init(persisted.header, persisted.inheritedEventCount)
+            for (const event of persisted.events) {
+              exec = memberExecutionProjectionDefinition.apply(exec, event)
+            }
+            const route = exec.lastActualRoute
+              ? {
+                provider: exec.lastActualRoute.provider,
+                model: exec.lastActualRoute.model,
+                ...(exec.lastActualRoute.reasoningEffort !== undefined
+                  ? { reasoningEffort: exec.lastActualRoute.reasoningEffort }
+                  : {}),
+              }
+              : undefined
+            if (route) {
+              this.persistedLeadRoutes.set(leadKey, route)
+            }
+            if (!this.explicitSessionOverrides.has(leadKey)) {
+              const suffix = persisted.events.slice(persisted.inheritedEventCount)
+              for (let i = suffix.length - 1; i >= 0; i--) {
+                const ev = suffix[i]
+                if (ev?.type !== 'model/selection' || ev.data.origin === 'inherited') continue
+                this.explicitSessionOverrides.set(leadKey, {
+                  route: {
+                    provider: ev.data.provider,
+                    model: ev.data.model,
+                    ...(ev.data.reasoningEffort !== undefined ? { reasoningEffort: ev.data.reasoningEffort } : {}),
+                  },
+                  seq: ev.seq,
+                })
+                break
+              }
+            }
+          }
+        } catch {
+          // Cold route warm never blocks startup; validation surfaces unreadable logs explicitly.
+        }
+      }
+      for (const seat of this.listSeatsSync(team.id)) {
+        const instanceIds = new Set<SessionId>([
+          ...seat.runtimeInstances,
+          ...(seat.activeInstanceId !== undefined ? [seat.activeInstanceId] : []),
+        ])
+        for (const instId of instanceIds) {
+          const key = String(instId)
+          if (this.explicitSessionOverrides.has(key)) continue
+          try {
+            const stat = await persistence.stat(instId)
+            if (stat === undefined) continue
+            const persisted = await readPersistedSession(persistence, instId)
+            const suffix = persisted.events.slice(persisted.inheritedEventCount)
+            for (let i = suffix.length - 1; i >= 0; i--) {
+              const ev = suffix[i]
+              if (ev?.type !== 'model/selection' || ev.data.origin === 'inherited') continue
+              this.explicitSessionOverrides.set(key, {
+                route: {
+                  provider: ev.data.provider,
+                  model: ev.data.model,
+                  ...(ev.data.reasoningEffort !== undefined ? { reasoningEffort: ev.data.reasoningEffort } : {}),
+                },
+                seq: ev.seq,
+              })
+              break
+            }
+          } catch {
+            // Unreadable cold seat logs stay uncached and fail loud when dispatched or inspected.
+          }
+        }
+      }
     }
   }
 
@@ -2027,6 +2470,9 @@ export class AssistantService extends TypertRemoteService {
       if (team?.archivedAt !== undefined) {
         throw new Error(`Cannot submit prompt to archived team '${team.id}'`)
       }
+      await this.assertTeamOperationalForSubmission(teamId, true)
+    } else {
+      await this.assertSessionNotBlockedByInstitutionState(request.sessionId)
     }
 
     const seatId = this.sessionToSeat.get(String(request.sessionId))
@@ -2066,7 +2512,7 @@ export class AssistantService extends TypertRemoteService {
    * @returns list of team definitions.
    */
   async listTeams(includeArchived: boolean = false): Promise<readonly TeamDefinition[]> {
-    await this.ensureCatalogReady()
+    await this.ensureCatalogOpen()
     if (this.catalog) {
       return this.catalog.listTeams({ includeArchived })
     }
@@ -2080,7 +2526,7 @@ export class AssistantService extends TypertRemoteService {
    * @returns team definition if found.
    */
   async getTeam(id: TeamDefinitionId): Promise<TeamDefinition | undefined> {
-    await this.ensureCatalogReady()
+    await this.ensureCatalogOpen()
     return this.getTeamSync(id)
   }
 
@@ -2297,7 +2743,7 @@ export class AssistantService extends TypertRemoteService {
    * @returns team seat if found.
    */
   async getSeat(id: TeamSeatId): Promise<TeamSeat | undefined> {
-    await this.ensureCatalogReady()
+    await this.ensureCatalogOpen()
     return this.getSeatSync(id)
   }
 
@@ -2319,7 +2765,7 @@ export class AssistantService extends TypertRemoteService {
    * @returns list of team seats.
    */
   async listSeats(teamId: TeamDefinitionId): Promise<readonly TeamSeat[]> {
-    await this.ensureCatalogReady()
+    await this.ensureCatalogOpen()
     return this.listSeatsSync(teamId)
   }
 
@@ -2331,6 +2777,9 @@ export class AssistantService extends TypertRemoteService {
    */
   async updateSeat(id: TeamSeatId, options: UpdateTeamSeatOptions): Promise<TeamSeat> {
     await this.ensureCatalogReady()
+    if (this.sessionPersistence) {
+      await this.warmPersistedSeatAndLeadRoutes()
+    }
     const existingCheck = this.getSeatSync(id)
     if (!existingCheck) {
       throw new Error(`Team seat '${id}' not found`)
@@ -2338,13 +2787,26 @@ export class AssistantService extends TypertRemoteService {
     if (existingCheck.retiredAt !== undefined) {
       throw new Error(`Cannot update retired team seat '${id}'`)
     }
+    if (options.routeMode === 'fixed') {
+      const effectiveModel = 'modelOverride' in options ? options.modelOverride : existingCheck.modelOverride
+      if (effectiveModel === undefined) {
+        throw new Error(`Fixed route mode on team seat '${id}' requires a complete provider and model`)
+      }
+    }
     if (options.modelOverride !== undefined) await this.validateRoute(options.modelOverride)
+    const normalizedOptions: UpdateTeamSeatOptions = options.routeMode === 'follow_coordinator'
+      ? { ...options, modelOverride: undefined }
+      : options.modelOverride !== undefined && !('routeMode' in options)
+        ? { ...options, routeMode: 'fixed' }
+        : 'modelOverride' in options && options.modelOverride === undefined && !('routeMode' in options)
+          ? { ...options, routeMode: 'profile' }
+          : options
     let updated: TeamSeat
     if (this.catalog) {
-      updated = await this.catalog.updateSeat(id, options)
+      updated = await this.catalog.updateSeat(id, normalizedOptions)
     } else {
       const existing = existingCheck
-      const appendInstanceId = options.appendInstanceId
+      const appendInstanceId = normalizedOptions.appendInstanceId
       const instances =
         appendInstanceId === undefined
           ? existing.runtimeInstances
@@ -2353,24 +2815,30 @@ export class AssistantService extends TypertRemoteService {
             : [...existing.runtimeInstances, appendInstanceId]
       updated = {
         ...existing,
-        ...(options.name !== undefined ? { name: options.name } : {}),
-        ...(options.duty !== undefined ? { duty: options.duty } : {}),
-        ...(options.title !== undefined ? { title: options.title } : {}),
-        ...(options.modelOverride !== undefined ? { modelOverride: options.modelOverride } : {}),
-        ...(options.capabilities !== undefined ? { capabilities: options.capabilities } : {}),
-        ...(options.activeInstanceId !== undefined ? { activeInstanceId: options.activeInstanceId } : {}),
-        ...(options.retiredAt !== undefined ? { retiredAt: options.retiredAt } : {}),
+        ...(normalizedOptions.name !== undefined ? { name: normalizedOptions.name } : {}),
+        ...(normalizedOptions.duty !== undefined ? { duty: normalizedOptions.duty } : {}),
+        ...(normalizedOptions.title !== undefined ? { title: normalizedOptions.title } : {}),
+        ...('routeMode' in normalizedOptions ? { routeMode: normalizedOptions.routeMode } : {}),
+        ...('modelOverride' in normalizedOptions ? { modelOverride: normalizedOptions.modelOverride } : {}),
+        ...(normalizedOptions.capabilities !== undefined ? { capabilities: normalizedOptions.capabilities } : {}),
+        ...(normalizedOptions.activeInstanceId !== undefined ? { activeInstanceId: normalizedOptions.activeInstanceId } : {}),
+        ...(normalizedOptions.retiredAt !== undefined ? { retiredAt: normalizedOptions.retiredAt } : {}),
         runtimeInstances: instances,
         updatedAt: Date.now(),
       }
     }
     this.seats.set(id, updated)
+    if (updated.routeMode) this.seatRouteModes.set(id, updated.routeMode)
+    else this.seatRouteModes.delete(id)
     if (updated.modelOverride) this.seatOverrides.set(id, updated.modelOverride)
     else this.seatOverrides.delete(id)
-    if ('modelOverride' in options) {
+    if ('modelOverride' in normalizedOptions || 'routeMode' in normalizedOptions) {
       this.seatRevisions.set(id, (this.seatRevisions.get(id) ?? 0) + 1)
       for (const [sessionId, seatId] of this.sessionToSeat) {
         if (seatId === id) this.syncAgentSelection(sessionId)
+      }
+      if (updated.role === 'coordinator') {
+        this.syncFollowCoordinatorSeats(updated.teamId)
       }
     }
     for (const inst of updated.runtimeInstances) {
@@ -2842,12 +3310,19 @@ export class AssistantService extends TypertRemoteService {
 
   /**
    * Dispatch a user prompt to a team's coordinator following coordinator-first dispatch.
+   * Blocks un-adopted/partial teams, repair-needed teams, and cross-workspace dispatch attempts.
    * @param teamId - team definition identifier.
    * @param request - prompt request.
    * @param signal - optional cancellation signal.
+   * @param workspaceOptions - optional caller workspace verification fields.
    * @returns prompt execution result.
    */
-  async dispatchCoordinator(teamId: TeamDefinitionId, request: SessionPromptRequest, signal?: AbortSignal): Promise<SessionPromptValue> {
+  async dispatchCoordinator(
+    teamId: TeamDefinitionId,
+    request: SessionPromptRequest,
+    signal?: AbortSignal,
+    workspaceOptions?: { readonly workspaceId?: string | undefined; readonly workspacePath?: string | undefined },
+  ): Promise<SessionPromptValue> {
     await this.ensureCatalogReady()
     const team = await this.getTeam(teamId)
     if (!team) {
@@ -2857,25 +3332,68 @@ export class AssistantService extends TypertRemoteService {
       throw new Error(`Cannot submit prompt to archived team '${teamId}'`)
     }
 
+    const operations = this.catalog?.listOperations() ?? []
+    const seats = this.listSeatsSync(teamId)
+    const legacyCatalog = this.agentTeams ? await this.agentTeams.readInstitutionCatalog() : undefined
+    const originSquad = isInstitutionOrigin(team.templateOrigin) ? team.templateOrigin : undefined
+    const adoption =
+      (originSquad !== undefined ? this.getAdoptionSync(originSquad) : undefined)
+      ?? (team.leadSessionId !== undefined ? this.getAdoptionByLeadSessionSync(team.leadSessionId) : undefined)
+    const squadId = originSquad ?? adoption?.squadId
+
+    if (squadId !== undefined) {
+      const partialReason = partialAdoptionReason(
+        squadId,
+        team,
+        seats,
+        adoption,
+        legacyCatalog?.leads[squadId],
+        operations,
+      )
+      if (partialReason !== undefined) {
+        throw new Error(`Cannot dispatch to team '${teamId}': ${partialReason}`)
+      }
+    }
+
     let coordinatorSessionId = team.leadSessionId
     if (!coordinatorSessionId) {
       const provisioned = await this.provisionTeam(teamId, signal !== undefined ? { signal } : undefined)
       coordinatorSessionId = provisioned.coordinatorSessionId
     }
 
-    // Operational use enforces the current adoption binding: a repaired-needed or diverged record blocks dispatch.
-    const adoption =
-      (team.templateOrigin !== undefined ? this.getAdoptionSync(team.templateOrigin) : undefined) ??
-      this.getAdoptionByLeadSessionSync(coordinatorSessionId)
-    if (adoption !== undefined) {
-      if (adoption.status !== 'active') {
-        throw new Error(`Cannot dispatch to team '${teamId}': adoption for squad '${adoption.squadId}' requires repair`)
+    // Operational use enforces the current adoption binding: a repair-needed or diverged record blocks dispatch.
+    const activeAdoption =
+      (squadId !== undefined ? this.getAdoptionSync(squadId) : undefined)
+      ?? this.getAdoptionByLeadSessionSync(coordinatorSessionId)
+    if (activeAdoption !== undefined) {
+      if (activeAdoption.status !== 'active') {
+        throw new Error(`Cannot dispatch to team '${teamId}': adoption for squad '${activeAdoption.squadId}' requires repair`)
       }
-      if (String(adoption.leadSessionId) !== String(coordinatorSessionId)) {
+      if (String(activeAdoption.leadSessionId) !== String(coordinatorSessionId)) {
         throw new Error(
-          `Cannot dispatch to team '${teamId}': adoption lead '${adoption.leadSessionId}' does not match the team lead '${coordinatorSessionId}'`,
+          `Cannot dispatch to team '${teamId}': adoption lead '${activeAdoption.leadSessionId}' does not match the team lead '${coordinatorSessionId}'`,
         )
       }
+    }
+
+    const isInstitutionTeam = squadId !== undefined || activeAdoption !== undefined
+    if (
+      isInstitutionTeam
+      || workspaceOptions?.workspaceId !== undefined
+      || workspaceOptions?.workspacePath !== undefined
+    ) {
+      const leadCwd = await this.resolveLeadWorkspaceCwd(coordinatorSessionId)
+      await assertWorkspaceAuthorized(
+        this.ctx,
+        team.name,
+        leadCwd,
+        team.sharedWorkspaceId ?? activeAdoption?.sharedWorkspaceId,
+        workspaceOptions?.workspaceId,
+        workspaceOptions?.workspacePath,
+        isInstitutionTeam
+          ? { requireWorkspaceContext: true, allowRequestedPathFallback: false }
+          : {},
+      )
     }
 
     const activeToken = this.ownership.getOwnership(coordinatorSessionId)
@@ -2953,10 +3471,15 @@ export class AssistantService extends TypertRemoteService {
   @Remote('updateSeat')
   async remoteUpdateSeat(
     id: TeamSeatId,
-    options: { readonly duty?: string | undefined; readonly modelOverride?: AssistantModelSelection | null | undefined },
+    options: {
+      readonly duty?: string | undefined
+      readonly routeMode?: TeamSeatRouteMode | null | undefined
+      readonly modelOverride?: AssistantModelSelection | null | undefined
+    },
   ): Promise<TeamSeat> {
     return await this.updateSeat(id, {
       ...(options.duty !== undefined ? { duty: options.duty } : {}),
+      ...(options.routeMode !== undefined ? { routeMode: options.routeMode ?? undefined } : {}),
       ...(options.modelOverride !== undefined ? { modelOverride: options.modelOverride ?? undefined } : {}),
     })
   }
@@ -3218,170 +3741,403 @@ export class AssistantService extends TypertRemoteService {
   }
 
   /**
-   * Adopt an existing institution squad into a managed team definition.
-   * Runs within the legacy catalog's serialized write chain to coordinate with legacy writers.
-   * Validates lead existence, child parent pointers, and continuable descriptors.
-   * Requires repair if bindings diverge or a child is unreadable.
-   * @param options - adoption parameters.
-   * @returns committed adoption record and created team definition.
+   * Stage 0 read-only inspection of all three baked-in institution squads.
+   * Never starts or resumes sessions, writes session logs, or invokes models.
+   * @returns per-squad inspection reports with classifications and route evidence.
+   */
+  @Remote('institution_squads_inspect')
+  async inspectInstitutionSquads(): Promise<readonly InstitutionSquadInspection[]> {
+    await this.ensureCatalogReady()
+    const persistence = this.sessionPersistence
+    if (!persistence) {
+      throw new Error('sessionPersistence service is required for institution inspection')
+    }
+    const legacyCatalog = this.agentTeams
+      ? await this.agentTeams.readInstitutionCatalog()
+      : { version: 1 as const, leads: {}, seats: {} }
+    const teams = await this.listTeams(true)
+    const operations = this.catalog?.listOperations() ?? []
+    return await inspectInstitutionSquadsReadOnly(
+      this.ctx,
+      persistence,
+      legacyCatalog,
+      teams,
+      teamId => this.listSeatsSync(teamId),
+      this.adoptions,
+      operations,
+    )
+  }
+
+  /**
+   * Public RPC entrypoint for adopting an institution squad.
+   * Requires explicit registered workspace identity matching the squad's Lead session before mutation.
+   * @param options - adoption parameters including caller `expectedWorkspaceId`.
+   * @returns committed adoption record and created/recovered team definition.
    */
   @Remote('institution_adoption_adopt')
-  async adoptInstitutionSquad(
+  async remoteAdoptInstitutionSquad(
     options: AdoptInstitutionSquadOptions,
+  ): Promise<{ adoption: InstitutionAdoptionRecord; team: TeamDefinition }> {
+    return await this.adoptInstitutionSquadInternal(options, true)
+  }
+
+  /**
+   * Trusted internal adoption helper allowing headless/test fixtures without registered workspaces
+   * while validating child routes, workspace consistency, and explicit workspace constraints when supplied.
+   * @param options - adoption parameters and optional crash hook for fault-injection tests.
+   * @returns committed adoption record and created/recovered team definition.
+   */
+  async adoptInstitutionSquad(
+    options: InternalAdoptInstitutionSquadOptions,
+  ): Promise<{ adoption: InstitutionAdoptionRecord; team: TeamDefinition }> {
+    return await this.adoptInstitutionSquadInternal(options, false)
+  }
+
+  private async adoptInstitutionSquadInternal(
+    options: InternalAdoptInstitutionSquadOptions,
+    enforceStrictWorkspace: boolean,
   ): Promise<{ adoption: InstitutionAdoptionRecord; team: TeamDefinition }> {
     await this.ensureCatalogReady()
     const agentTeams = this.agentTeams
     if (!agentTeams) {
       throw new Error('agentTeams service is required for institution adoption')
     }
-    const squadDef = requireInstitutionSquad(options.squadId)
-
-    // Check if squad is already actively adopted
-    const existing = this.getAdoptionSync(options.squadId)
-    if (existing && existing.status === 'active') {
-      throw new Error(`Institution squad '${options.squadId}' is already adopted`)
+    if (!this.sessionPersistence) {
+      throw new Error('sessionPersistence service is required for institution adoption validation')
     }
+    const squadDef = requireInstitutionSquad(options.squadId)
+    if (enforceStrictWorkspace) {
+      if (options.expectedWorkspaceId === undefined || options.expectedWorkspaceId.trim() === '') {
+        throw workspaceDeniedError(options.squadId, undefined)
+      }
+      const requestedWs = await resolveWorkspaceById(this.ctx, options.expectedWorkspaceId)
+      if (requestedWs === undefined) {
+        throw workspaceDeniedError(options.squadId, undefined)
+      }
+    }
+    const requestedOpId = options.operationId !== undefined ? ProvisioningOperationId(String(options.operationId)) : undefined
 
     return await agentTeams.transactInstitutionCatalog(async (legacyFile) => {
-      const legacyLeadId = legacyFile.leads[options.squadId]
-      if (!legacyLeadId) {
+      // Every admission check executes inside the serialized catalog lock to eliminate concurrent TOCTOU races.
+      const preExistingAdoption = this.getAdoptionSync(options.squadId)
+      if (preExistingAdoption) {
+        const sameOperation =
+          preExistingAdoption.status === 'active'
+          && requestedOpId !== undefined
+          && preExistingAdoption.operationId !== undefined
+          && String(requestedOpId) === String(preExistingAdoption.operationId)
+        if (!sameOperation) {
+          throw new Error(
+            preExistingAdoption.status === 'repair_needed'
+              ? `Institution squad '${options.squadId}' requires repair before re-adoption`
+              : `Institution squad '${options.squadId}' is already adopted`,
+          )
+        }
+      }
+
+      const legacyLeadRaw = legacyFile.leads[options.squadId]
+      if (!legacyLeadRaw) {
         throw new Error(`Squad '${options.squadId}' has no provisioned lead in institution catalog`)
       }
-      const leadSessionId = SessionId(legacyLeadId)
+      const leadSessionId = SessionId(legacyLeadRaw)
+      if (options.expectedLeadSessionId !== undefined && String(options.expectedLeadSessionId) !== legacyLeadRaw) {
+        throw new Error(
+          `Lead mismatch for squad '${options.squadId}': expected '${options.expectedLeadSessionId}', catalog has '${legacyLeadRaw}'`,
+        )
+      }
 
-      // Check if lead session is already adopted by another team
       const existingByLead = this.getAdoptionByLeadSessionSync(leadSessionId)
-      if (existingByLead && existingByLead.status === 'active') {
-        throw new Error(`Lead session '${legacyLeadId}' is already adopted by squad '${existingByLead.squadId}'`)
+      if (existingByLead && existingByLead.status === 'active' && existingByLead.squadId !== options.squadId) {
+        throw new Error(`Lead session '${legacyLeadRaw}' is already adopted by squad '${existingByLead.squadId}'`)
       }
 
-      // Validate lead session and every child's parent/continuation descriptor
-      const seatMappings = await this.validateInstitutionChildren(leadSessionId, options.squadId)
+      const validated = await this.validateInstitutionChildrenSnapshot(leadSessionId, options.squadId)
+      await assertWorkspaceAuthorized(
+        this.ctx,
+        options.squadId,
+        validated.leadWorkspacePath,
+        undefined,
+        options.expectedWorkspaceId,
+        options.expectedWorkspacePath,
+        enforceStrictWorkspace
+          ? { requireWorkspaceContext: true, allowRequestedPathFallback: false }
+          : {},
+      )
+      const matchedWs = validated.leadWorkspacePath !== undefined
+        ? await resolveWorkspaceByPath(this.ctx, validated.leadWorkspacePath)
+        : undefined
+      const sharedWorkspaceId = matchedWs?.id ?? options.expectedWorkspaceId
 
-      // Re-verify that legacy binding didn't change during validation
-      if (legacyFile.leads[options.squadId] !== legacyLeadId) {
-        throw new Error(`Legacy catalog lead binding changed during adoption of squad '${options.squadId}'`)
-      }
-
-      // Create coordinator profile if needed
-      let coordinatorProfileId = options.coordinatorProfileId
-      if (!coordinatorProfileId) {
-        const profile = await this.createProfile({
-          name: `${squadDef.displayName}协调员`,
-          responsibility: `协调${squadDef.displayName}各项事务`,
-        })
-        coordinatorProfileId = profile.id
-      }
-
-      // Create managed TeamDefinition
-      const team = await this.createTeam({
-        name: options.teamName ?? squadDef.displayName,
-        coordinatorProfileId,
-        leadSessionId,
-        templateOrigin: options.squadId,
+      const operations = this.catalog?.listOperations() ?? []
+      const blockingPendingOp = operations.find((op) => {
+        if (op.status === 'completed') return false
+        const payload = typeof op.payload === 'object' && op.payload !== null
+          ? (op.payload as Record<string, unknown>)
+          : undefined
+        if (payload?.kind !== 'adopt_institution_squad' || payload.squadId !== options.squadId) return false
+        return requestedOpId === undefined || String(op.id) !== String(requestedOpId)
       })
-
-      // Create and bind seats for each teammate
-      for (const seatDef of squadDef.seats) {
-        const memberId = seatMappings[seatDef.name]
-        if (memberId === undefined) {
-          throw new Error(`Seat mapping for '${seatDef.name}' was not committed`)
-        }
-        const seatProfile = await this.createProfile({
-          name: seatDef.title,
-          responsibility: seatDef.duty,
-        })
-        const seat = await this.createSeat({
-          teamId: team.id,
-          profileId: seatProfile.id,
-          role: 'teammate',
-          name: seatDef.name,
-          duty: seatDef.duty,
-          title: seatDef.title,
-        })
-        await this.bindSeatSession(seat.id, memberId)
+      if (blockingPendingOp !== undefined) {
+        throw new Error(
+          `Pending adoption operation '${blockingPendingOp.id}' already exists for squad '${options.squadId}'; retry with that operationId or repair`,
+        )
       }
 
-      const now = Date.now()
-      const adoption: InstitutionAdoptionRecord = {
-        id: options.squadId,
+      const resumingOwnOp = requestedOpId !== undefined && operations.some(op => String(op.id) === String(requestedOpId))
+      if (!preExistingAdoption && !resumingOwnOp) {
+        const partialTeams = [...this.teams.values()].filter(t => t.deletedAt === undefined && t.templateOrigin === options.squadId)
+        for (const team of partialTeams) {
+          const partialReason = partialAdoptionReason(
+            options.squadId,
+            team,
+            this.listSeatsSync(team.id),
+            undefined,
+            legacyLeadRaw,
+            operations,
+          )
+          if (partialReason !== undefined) {
+            throw new Error(`Partial adoption exists for squad '${options.squadId}': ${partialReason}`)
+          }
+        }
+      }
+
+      const opId = requestedOpId ?? ProvisioningOperationId(`adopt:${options.squadId}:${randomUUID()}`)
+      const normalizedTeamName = options.teamName ?? squadDef.displayName
+      const payload = {
+        kind: 'adopt_institution_squad' as const,
         squadId: options.squadId,
-        teamId: team.id,
-        leadSessionId,
-        seatMappings,
-        status: 'active',
-        revision: existing ? existing.revision + 1 : 1,
-        adoptedAt: existing ? existing.adoptedAt : now,
-        updatedAt: now,
+        leadSessionId: String(leadSessionId),
+        teamName: normalizedTeamName,
+        ...(options.coordinatorProfileId !== undefined ? { coordinatorProfileId: String(options.coordinatorProfileId) } : {}),
+        ...(sharedWorkspaceId !== undefined ? { sharedWorkspaceId } : {}),
+        ...(validated.leadWorkspacePath !== undefined ? { leadWorkspacePath: validated.leadWorkspacePath } : {}),
+        seats: validated.children.map(child => ({
+          name: child.seatName,
+          memberId: String(child.memberId),
+          ...(child.effectiveRoute !== undefined ? { effectiveRoute: child.effectiveRoute } : {}),
+        })),
+      }
+
+      const commitRecords = async (
+        alloc: Record<string, string>,
+        checkpointUpdate?: (name: string, patch: Record<string, string>) => Promise<void>,
+      ): Promise<Record<string, string>> => {
+        let coordinatorProfileIdRaw = options.coordinatorProfileId ? String(options.coordinatorProfileId) : alloc.coordinatorProfileId
+        if (!coordinatorProfileIdRaw) {
+          coordinatorProfileIdRaw = `asst-${randomUUID()}`
+          await checkpointUpdate?.('coordinator_profile_allocated', { coordinatorProfileId: coordinatorProfileIdRaw })
+        }
+        await options.crashHook?.('after-coord-profile-allocated')
+
+        let coordProfile = this.getProfileSync(AssistantProfileId(coordinatorProfileIdRaw))
+        if (!coordProfile) {
+          coordProfile = await this.createProfile({
+            id: coordinatorProfileIdRaw,
+            name: `${squadDef.displayName}协调员`,
+            responsibility: `协调${squadDef.displayName}各项事务`,
+          })
+        }
+        await options.crashHook?.('after-coord-profile-created')
+
+        let teamIdRaw = alloc.teamId
+        if (!teamIdRaw) {
+          teamIdRaw = randomUUID()
+          await checkpointUpdate?.('team_allocated', { teamId: teamIdRaw })
+        }
+        await options.crashHook?.('after-team-allocated')
+
+        let team = this.getTeamSync(TeamDefinitionId(teamIdRaw))
+        if (!team) {
+          team = await this.createTeam({
+            id: teamIdRaw,
+            name: normalizedTeamName,
+            coordinatorProfileId: coordProfile.id,
+            leadSessionId,
+            ...(sharedWorkspaceId !== undefined ? { sharedWorkspaceId } : {}),
+            templateOrigin: options.squadId,
+          })
+        }
+        await options.crashHook?.('after-team-created')
+
+        for (const seatDef of squadDef.seats) {
+          const childInfo = validated.children.find(c => c.seatName === seatDef.name)
+          const catalogSeat = legacyFile.seats[options.squadId]?.[seatDef.name]
+          const explicitCatalogFixedRoute: AssistantModelSelection | undefined =
+            catalogSeat !== undefined
+            && catalogSeat.mode !== 'follow_coordinator'
+            && catalogSeat.provider !== undefined
+            && catalogSeat.model !== undefined
+              ? (childInfo?.effectiveRoute ?? {
+                provider: catalogSeat.provider,
+                model: catalogSeat.model,
+                ...(catalogSeat.reasoningEffort !== undefined ? { reasoningEffort: catalogSeat.reasoningEffort } : {}),
+              })
+              : undefined
+          const memberId = validated.seatMappings[seatDef.name]
+          if (memberId === undefined) {
+            throw new Error(`Seat mapping for '${seatDef.name}' was not committed`)
+          }
+          const profileKey = `seatProfile:${seatDef.name}`
+          const seatKey = `seat:${seatDef.name}`
+          let seatProfileIdRaw = alloc[profileKey]
+          let seatIdRaw = alloc[seatKey]
+          if (!seatProfileIdRaw || !seatIdRaw) {
+            seatProfileIdRaw = seatProfileIdRaw ?? `asst-${randomUUID()}`
+            seatIdRaw = seatIdRaw ?? randomUUID()
+            await checkpointUpdate?.(`seat_allocated:${seatDef.name}`, {
+              [profileKey]: seatProfileIdRaw,
+              [seatKey]: seatIdRaw,
+            })
+          }
+          await options.crashHook?.(`after-seat-allocated:${seatDef.name}`)
+
+          let seatProfile = this.getProfileSync(AssistantProfileId(seatProfileIdRaw))
+          if (!seatProfile) {
+            seatProfile = await this.createProfile({
+              id: seatProfileIdRaw,
+              name: seatDef.title,
+              responsibility: seatDef.duty,
+            })
+          }
+
+          let seat = this.getSeatSync(TeamSeatId(seatIdRaw))
+          if (!seat) {
+            seat = await this.createSeat({
+              id: seatIdRaw,
+              teamId: team.id,
+              profileId: seatProfile.id,
+              role: 'teammate',
+              name: seatDef.name,
+              duty: seatDef.duty,
+              title: seatDef.title,
+              ...(explicitCatalogFixedRoute !== undefined
+                ? { routeMode: 'fixed' as const, modelOverride: explicitCatalogFixedRoute }
+                : { routeMode: 'follow_coordinator' as const }),
+            })
+          }
+          if (seat.activeInstanceId !== memberId) {
+            await this.bindSeatSession(seat.id, memberId)
+          }
+          await options.crashHook?.(`after-seat-committed:${seatDef.name}`)
+        }
+
+        await options.crashHook?.('before-adoption-commit')
+        const latestLegacy = await agentTeams.readInstitutionCatalog()
+        if (latestLegacy.leads[options.squadId] !== legacyLeadRaw) {
+          throw new Error(`Legacy catalog lead binding changed before committing adoption of '${options.squadId}'`)
+        }
+
+        const existingAdoption = this.getAdoptionSync(options.squadId)
+        if (existingAdoption) {
+          const sameCommittedOp =
+            existingAdoption.status === 'active'
+            && String(existingAdoption.teamId) === teamIdRaw
+            && existingAdoption.operationId !== undefined
+            && String(existingAdoption.operationId) === String(opId)
+          if (!sameCommittedOp) {
+            throw new Error(
+              `Institution squad '${options.squadId}' already has an adoption record owned by operation '${existingAdoption.operationId ?? 'unknown'}'`,
+            )
+          }
+        } else {
+          const now = Date.now()
+          const adoption: InstitutionAdoptionRecord = {
+            id: options.squadId,
+            squadId: options.squadId,
+            teamId: TeamDefinitionId(teamIdRaw),
+            leadSessionId,
+            seatMappings: validated.seatMappings,
+            status: 'active',
+            revision: 1,
+            adoptedAt: now,
+            updatedAt: now,
+            operationId: opId,
+            ...(sharedWorkspaceId !== undefined ? { sharedWorkspaceId } : {}),
+          }
+          if (this.catalog) {
+            await this.catalog.commitAdoption(adoption)
+          }
+          this.adoptions.set(options.squadId, adoption)
+        }
+
+        return {
+          ...alloc,
+          coordinatorProfileId: String(coordProfile.id),
+          teamId: String(team.id),
+        }
       }
 
       if (this.catalog) {
-        if (existing) {
-          await this.catalog.updateAdoption(options.squadId, existing.revision, adoption)
-        } else {
-          await this.catalog.commitAdoption(adoption)
+        const provResult = await this.catalog.executeProvisioning({
+          id: opId,
+          payload,
+          ...(options.crashHook !== undefined ? { crashHook: options.crashHook } : {}),
+          run: async (provCtx) => {
+            const mutableAlloc: Record<string, string> = { ...provCtx.allocations }
+            return await commitRecords(mutableAlloc, async (name, patch) => {
+              Object.assign(mutableAlloc, patch)
+              await provCtx.setCheckpoint(name, patch)
+            })
+          },
+        })
+        const finalTeamId = TeamDefinitionId(provResult.allocations.teamId ?? '')
+        const team = this.getTeamSync(finalTeamId)
+        const adoption = this.getAdoptionSync(options.squadId)
+        if (!team || !adoption) {
+          throw new Error(`Adoption recovery for squad '${options.squadId}' did not produce committed records`)
         }
+        if (validated.leadActualRoute !== undefined) {
+          this.persistedLeadRoutes.set(String(leadSessionId), validated.leadActualRoute)
+        }
+        this.syncAgentSelection(leadSessionId)
+        for (const memberId of Object.values(validated.seatMappings)) {
+          this.syncAgentSelection(memberId)
+        }
+        return { result: { adoption, team } }
       }
-      this.adoptions.set(options.squadId, adoption)
 
-      return {
-        result: { adoption, team },
+      const alloc = await commitRecords({})
+      const team = this.getTeamSync(TeamDefinitionId(alloc.teamId ?? ''))
+      const adoption = this.getAdoptionSync(options.squadId)
+      if (!team || !adoption) {
+        throw new Error(`Adoption for squad '${options.squadId}' did not produce committed records`)
       }
+      if (validated.leadActualRoute !== undefined) {
+        this.persistedLeadRoutes.set(String(leadSessionId), validated.leadActualRoute)
+      }
+      this.syncAgentSelection(leadSessionId)
+      for (const memberId of Object.values(validated.seatMappings)) {
+        this.syncAgentSelection(memberId)
+      }
+      return { result: { adoption, team } }
     })
   }
 
-  /**
-   * Validate an institution lead and every child's live member, parent pointer, and continuation descriptor.
-   * @param leadSessionId - lead session hosting the squad members.
-   * @param squadId - squad identifier selecting the required seat set.
-   * @returns seat name to child session mapping.
-   */
-  private async validateInstitutionChildren(
+  private async validateInstitutionChildrenSnapshot(
     leadSessionId: SessionId,
     squadId: 'document' | 'case' | 'comms',
-  ): Promise<Record<string, SessionId>> {
-    const agentTeams = this.agentTeams
-    if (!agentTeams) {
-      throw new Error('agentTeams service is required for institution adoption validation')
-    }
-    const leadAgent = this.agents?.get(leadSessionId)
-    if (!leadAgent) {
-      throw new Error(`Lead session '${leadSessionId}' is not active or loaded`)
-    }
+  ): Promise<ValidatedInstitutionSnapshot> {
     const persistence = this.sessionPersistence
     if (!persistence) {
       throw new Error('sessionPersistence service is required for institution adoption validation')
     }
     const squadDef = requireInstitutionSquad(squadId)
-    const members = agentTeams.listMembers(leadAgent)
-    const seatMappings: Record<string, SessionId> = {}
-
-    for (const seatDef of squadDef.seats) {
-      const member = members.find(m => m.name === seatDef.name && m.role === 'teammate')
-      if (!member) {
-        throw new Error(`Child member '${seatDef.name}' not found on squad lead '${leadSessionId}'`)
-      }
-      let loaded: PersistedSessionView
-      try {
-        loaded = await readPersistedSession(persistence, member.id, new AbortController().signal)
-      } catch (err: unknown) {
-        throw new Error(
-          `Child session '${member.id}' for seat '${seatDef.name}' is unreadable: ${err instanceof Error ? err.message : String(err)}`,
-        )
-      }
-      if (loaded.header.parentSession !== leadSessionId) {
-        throw new Error(
-          `Child session '${member.id}' parent descriptor mismatch: expected '${leadSessionId}', got '${loaded.header.parentSession}'`,
-        )
-      }
-      const suffix = loaded.events.slice(loaded.inheritedEventCount)
-      const descriptor = foldSubagentDescriptor(suffix)
-      if (descriptor?.mode !== 'continuable') {
-        throw new Error(`Child session '${member.id}' continuation descriptor mismatch: mode is not continuable`)
-      }
-      seatMappings[seatDef.name] = member.id
-    }
-    return seatMappings
+    return await validatePersistedInstitutionSquad(
+      persistence,
+      leadSessionId,
+      squadDef,
+      this.sessions?.get(leadSessionId),
+      id => this.sessions?.get(id),
+      (id) => {
+        const sel = this.agents?.get(id)?.model.current()
+        if (!sel) return undefined
+        return {
+          provider: sel.provider,
+          model: sel.model,
+          ...(sel.reasoningEffort !== undefined ? { reasoningEffort: String(sel.reasoningEffort) } : {}),
+        }
+      },
+    )
   }
 
   /**
@@ -3432,22 +4188,207 @@ export class AssistantService extends TypertRemoteService {
    * @param options - repair options.
    * @returns repaired adoption record.
    */
+  /**
+   * Public RPC entrypoint for repairing a diverged or partial institution squad adoption.
+   * Requires explicit registered workspace identity matching both the Lead session and bound team before mutation.
+   * @param options - repair parameters including caller `expectedWorkspaceId`.
+   * @returns repaired adoption record.
+   */
   @Remote('institution_adoption_repair')
+  async remoteRepairInstitutionAdoption(options: RepairInstitutionAdoptionOptions): Promise<InstitutionAdoptionRecord> {
+    return await this.repairInstitutionAdoptionInternal(options, true)
+  }
+
+  /**
+   * Trusted internal repair helper for a diverged or partial institution squad adoption.
+   * Runs inside the legacy catalog's serialized write chain, re-validates the repaired lead and every
+   * child descriptor, and re-reads the legacy binding after its write: a concurrent legacy writer that
+   * moves the lead again leaves the record in 'repair_needed' instead of silently diverging.
+   * @param options - repair options.
+   * @returns repaired adoption record.
+   */
   async repairInstitutionAdoption(options: RepairInstitutionAdoptionOptions): Promise<InstitutionAdoptionRecord> {
+    return await this.repairInstitutionAdoptionInternal(options, false)
+  }
+
+  private async repairInstitutionAdoptionInternal(
+    options: RepairInstitutionAdoptionOptions,
+    enforceStrictWorkspace: boolean,
+  ): Promise<InstitutionAdoptionRecord> {
     await this.ensureCatalogReady()
-    const adoption = this.getAdoptionSync(options.squadId)
-    if (!adoption) {
-      throw new Error(`Adoption record for squad '${options.squadId}' not found`)
-    }
-    if (adoption.status !== 'repair_needed' && !options.force) {
-      return adoption
-    }
     const agentTeams = this.agentTeams
     if (!agentTeams) {
       throw new Error('agentTeams service is required to repair institution adoption')
     }
+    const squadDef = requireInstitutionSquad(options.squadId)
+    if (enforceStrictWorkspace) {
+      if (options.expectedWorkspaceId === undefined || options.expectedWorkspaceId.trim() === '') {
+        throw workspaceDeniedError(options.squadId, undefined)
+      }
+      const requestedWs = await resolveWorkspaceById(this.ctx, options.expectedWorkspaceId)
+      if (requestedWs === undefined) {
+        throw workspaceDeniedError(options.squadId, undefined)
+      }
+    }
 
     return await agentTeams.transactInstitutionCatalog(async (legacyFile) => {
+      const adoption = this.getAdoptionSync(options.squadId)
+      const operations = this.catalog?.listOperations() ?? []
+
+      if (!adoption) {
+        // Check for partial/older team definition left without an adoption record.
+        const partialTeam = [...this.teams.values()].find((team) => {
+          if (team.deletedAt !== undefined) return false
+          return partialAdoptionReason(
+            options.squadId,
+            team,
+            this.listSeatsSync(team.id),
+            undefined,
+            legacyFile.leads[options.squadId],
+            operations,
+          ) !== undefined
+        })
+        const pendingOps = operations.filter((op) => {
+          if (op.status === 'completed') return false
+          const payload = typeof op.payload === 'object' && op.payload !== null
+            ? (op.payload as Record<string, unknown>)
+            : undefined
+          return payload?.kind === 'adopt_institution_squad' && payload.squadId === options.squadId
+        })
+        if (!partialTeam && pendingOps.length === 0) {
+          throw new Error(`Adoption record for squad '${options.squadId}' not found`)
+        }
+
+        const legacyLeadId = legacyFile.leads[options.squadId]
+        const effectiveLeadId = options.newLeadSessionId ?? (legacyLeadId !== undefined ? SessionId(legacyLeadId) : undefined)
+        if (!effectiveLeadId) {
+          throw new Error(`Cannot repair squad '${options.squadId}': no valid lead session found in legacy catalog`)
+        }
+        const validated = await this.validateInstitutionChildrenSnapshot(effectiveLeadId, options.squadId)
+        if (enforceStrictWorkspace || options.expectedWorkspaceId !== undefined) {
+          await assertWorkspaceAuthorized(
+            this.ctx,
+            options.squadId,
+            validated.leadWorkspacePath,
+            partialTeam?.sharedWorkspaceId,
+            options.expectedWorkspaceId,
+            undefined,
+            enforceStrictWorkspace
+              ? { requireWorkspaceContext: true, allowRequestedPathFallback: false }
+              : {},
+          )
+        }
+        const matchedWs = validated.leadWorkspacePath !== undefined
+          ? await resolveWorkspaceByPath(this.ctx, validated.leadWorkspacePath)
+          : undefined
+        const sharedWorkspaceId = matchedWs?.id ?? options.expectedWorkspaceId
+
+        let team = partialTeam
+        if (!team) {
+          const coordProfile = await this.createProfile({
+            name: `${squadDef.displayName}协调员`,
+            responsibility: `协调${squadDef.displayName}各项事务`,
+          })
+          team = await this.createTeam({
+            name: squadDef.displayName,
+            coordinatorProfileId: coordProfile.id,
+            leadSessionId: effectiveLeadId,
+            ...(sharedWorkspaceId !== undefined ? { sharedWorkspaceId } : {}),
+            templateOrigin: options.squadId,
+          })
+        } else {
+          team = await this.updateTeam(team.id, team.revision, {
+            leadSessionId: effectiveLeadId,
+            ...(sharedWorkspaceId !== undefined && team.sharedWorkspaceId === undefined ? { sharedWorkspaceId } : {}),
+          })
+        }
+
+        const existingSeats = this.listSeatsSync(team.id)
+        for (const seatDef of squadDef.seats) {
+          const childInfo = validated.children.find(c => c.seatName === seatDef.name)
+          const catalogSeat = legacyFile.seats[options.squadId]?.[seatDef.name]
+          const explicitCatalogFixedRoute: AssistantModelSelection | undefined =
+            catalogSeat !== undefined
+            && catalogSeat.mode !== 'follow_coordinator'
+            && catalogSeat.provider !== undefined
+            && catalogSeat.model !== undefined
+              ? (childInfo?.effectiveRoute ?? {
+                provider: catalogSeat.provider,
+                model: catalogSeat.model,
+                ...(catalogSeat.reasoningEffort !== undefined ? { reasoningEffort: catalogSeat.reasoningEffort } : {}),
+              })
+              : undefined
+          const memberId = validated.seatMappings[seatDef.name]
+          if (memberId === undefined) continue
+          let seat = existingSeats.find(s => s.name === seatDef.name && s.retiredAt === undefined)
+          if (!seat) {
+            const seatProfile = await this.createProfile({
+              name: seatDef.title,
+              responsibility: seatDef.duty,
+            })
+            seat = await this.createSeat({
+              teamId: team.id,
+              profileId: seatProfile.id,
+              role: 'teammate',
+              name: seatDef.name,
+              duty: seatDef.duty,
+              title: seatDef.title,
+              ...(explicitCatalogFixedRoute !== undefined
+                ? { routeMode: 'fixed' as const, modelOverride: explicitCatalogFixedRoute }
+                : { routeMode: 'follow_coordinator' as const }),
+            })
+          } else if (seat.modelOverride === undefined && explicitCatalogFixedRoute !== undefined && seat.routeMode !== 'follow_coordinator') {
+            seat = await this.updateSeat(seat.id, {
+              routeMode: 'fixed',
+              modelOverride: explicitCatalogFixedRoute,
+            })
+          } else if (seat.modelOverride === undefined && seat.routeMode === undefined) {
+            seat = await this.updateSeat(seat.id, {
+              routeMode: 'follow_coordinator',
+            })
+          }
+          if (seat.activeInstanceId !== memberId) {
+            await this.bindSeatSession(seat.id, memberId)
+          }
+        }
+
+        if (this.catalog) {
+          for (const op of pendingOps) {
+            await this.catalog.repairAmbiguousOperation(op.id, 'completed', { teamId: String(team.id) })
+          }
+        }
+
+        const now = Date.now()
+        const repairedRecord: InstitutionAdoptionRecord = {
+          id: options.squadId,
+          squadId: options.squadId,
+          teamId: team.id,
+          leadSessionId: effectiveLeadId,
+          seatMappings: validated.seatMappings,
+          status: 'active',
+          revision: 1,
+          adoptedAt: now,
+          updatedAt: now,
+          ...(sharedWorkspaceId !== undefined ? { sharedWorkspaceId } : {}),
+        }
+        const committed = this.catalog
+          ? await this.catalog.commitAdoption(repairedRecord)
+          : repairedRecord
+        this.adoptions.set(options.squadId, committed)
+        return { result: committed }
+      }
+
+      const partialPending = operations.some((op) => {
+        if (op.status === 'completed') return false
+        const payload = typeof op.payload === 'object' && op.payload !== null
+          ? (op.payload as Record<string, unknown>)
+          : undefined
+        return payload?.kind === 'adopt_institution_squad' && payload.squadId === options.squadId
+      })
+      if (adoption.status !== 'repair_needed' && !options.force && !partialPending) {
+        return { result: adoption }
+      }
+
       const legacyLeadId = legacyFile.leads[options.squadId]
       const effectiveLeadId = options.newLeadSessionId ?? (legacyLeadId !== undefined ? SessionId(legacyLeadId) : undefined)
       if (!effectiveLeadId) {
@@ -3455,14 +4396,57 @@ export class AssistantService extends TypertRemoteService {
       }
 
       // Re-validate the repaired lead and every child descriptor before committing the mapping once.
-      const seatMappings = await this.validateInstitutionChildren(effectiveLeadId, options.squadId)
-
+      const validated = await this.validateInstitutionChildrenSnapshot(effectiveLeadId, options.squadId)
       const team = this.getTeamSync(adoption.teamId)
+      if (enforceStrictWorkspace || options.expectedWorkspaceId !== undefined) {
+        await assertWorkspaceAuthorized(
+          this.ctx,
+          options.squadId,
+          validated.leadWorkspacePath,
+          team?.sharedWorkspaceId ?? adoption.sharedWorkspaceId,
+          options.expectedWorkspaceId,
+          undefined,
+          enforceStrictWorkspace
+            ? { requireWorkspaceContext: true, allowRequestedPathFallback: false }
+            : {},
+        )
+      }
+      const seatMappings = validated.seatMappings
+      const matchedWs = validated.leadWorkspacePath !== undefined
+        ? await resolveWorkspaceByPath(this.ctx, validated.leadWorkspacePath)
+        : undefined
+
       if (team) {
-        await this.updateTeam(team.id, team.revision, { leadSessionId: effectiveLeadId })
+        await this.updateTeam(team.id, team.revision, {
+          leadSessionId: effectiveLeadId,
+          ...(matchedWs !== undefined && team.sharedWorkspaceId === undefined ? { sharedWorkspaceId: matchedWs.id } : {}),
+        })
         const seats = this.listSeatsSync(team.id)
         for (const s of seats) {
           const newInstanceId = seatMappings[s.name]
+          const child = validated.children.find(c => c.seatName === s.name)
+          const catalogSeat = legacyFile.seats[options.squadId]?.[s.name]
+          const explicitCatalogFixedRoute: AssistantModelSelection | undefined =
+            catalogSeat !== undefined
+            && catalogSeat.mode !== 'follow_coordinator'
+            && catalogSeat.provider !== undefined
+            && catalogSeat.model !== undefined
+              ? (child?.effectiveRoute ?? {
+                provider: catalogSeat.provider,
+                model: catalogSeat.model,
+                ...(catalogSeat.reasoningEffort !== undefined ? { reasoningEffort: catalogSeat.reasoningEffort } : {}),
+              })
+              : undefined
+          if (s.modelOverride === undefined && explicitCatalogFixedRoute !== undefined && s.routeMode !== 'follow_coordinator') {
+            await this.updateSeat(s.id, {
+              routeMode: 'fixed',
+              modelOverride: explicitCatalogFixedRoute,
+            })
+          } else if (s.modelOverride === undefined && s.routeMode === undefined) {
+            await this.updateSeat(s.id, {
+              routeMode: 'follow_coordinator',
+            })
+          }
           if (newInstanceId && s.activeInstanceId !== newInstanceId) {
             await this.bindSeatSession(s.id, newInstanceId)
           }
@@ -3475,12 +4459,22 @@ export class AssistantService extends TypertRemoteService {
         seatMappings,
         status: 'active',
         error: undefined,
+        ...(matchedWs !== undefined ? { sharedWorkspaceId: matchedWs.id } : {}),
         updatedAt: Date.now(),
       }
 
       let committed: InstitutionAdoptionRecord
       if (this.catalog) {
         committed = await this.catalog.updateAdoption(options.squadId, adoption.revision, repaired)
+        for (const op of operations) {
+          if (op.status === 'completed') continue
+          const payload = typeof op.payload === 'object' && op.payload !== null
+            ? (op.payload as Record<string, unknown>)
+            : undefined
+          if (payload?.kind === 'adopt_institution_squad' && payload.squadId === options.squadId) {
+            await this.catalog.repairAmbiguousOperation(op.id, 'completed', { teamId: String(adoption.teamId) })
+          }
+        }
       } else {
         committed = { ...repaired, revision: adoption.revision + 1 }
       }
@@ -3507,6 +4501,604 @@ export class AssistantService extends TypertRemoteService {
     })
   }
 
+  private resolveGovernanceMemberRoute(
+    sessionId: SessionId,
+    _role: 'lead' | 'teammate',
+    _root: Agent,
+  ): {
+    readonly nextRoute?: TeamRouteInfo
+    readonly appearance?: { readonly id: AssistantProfileId; readonly avatar?: string }
+  } | undefined {
+    const profile = this.getBoundProfileSync(sessionId)
+    const effective = this.resolveEffectiveRoute(sessionId)
+    if (!profile && !effective) return undefined
+    return {
+      ...(effective !== undefined
+        ? {
+          nextRoute: {
+            provider: effective.route.provider,
+            model: effective.route.model,
+            ...(effective.route.reasoningEffort !== undefined
+              ? { reasoningEffort: effective.route.reasoningEffort }
+              : {}),
+            source: effective.source,
+          },
+        }
+        : {}),
+      ...(profile !== undefined
+        ? { appearance: { id: profile.id, ...(profile.avatar !== undefined ? { avatar: profile.avatar } : {}) } }
+        : {}),
+    }
+  }
+
+  private async resolveValidatedTaskSelection(
+    selection: { readonly provider: string; readonly model: string; readonly reasoningEffort?: string },
+    strictSource: boolean,
+  ): Promise<ModelSelection> {
+    const candidate: ModelSelection = {
+      provider: selection.provider,
+      model: selection.model,
+      ...(selection.reasoningEffort !== undefined
+        ? { reasoningEffort: ReasoningEffortId(selection.reasoningEffort) }
+        : {}),
+    }
+    if (this.llm === undefined) return candidate
+    try {
+      const resolved = await this.llm.resolveCallConfig({
+        provider: candidate.provider,
+        model: candidate.model,
+        ...(candidate.reasoningEffort !== undefined ? { reasoningEffort: candidate.reasoningEffort } : {}),
+      })
+      if (strictSource) {
+        const providers = this.llm.listProviders()
+        if (!providers.some(provider => provider.id === resolved.provider)) {
+          throw new TeamError(
+            `Selected Home route "${resolved.provider}/${resolved.model}" is unavailable: provider is not registered`,
+            'TEAM_ROUTE_UNAVAILABLE',
+          )
+        }
+        const configurableProviders = new Set(this.llm.listConfigurableProviders().map(item => item.provider))
+        const advertised = await this.llm.listModels(resolved.provider)
+        const requiresCatalogMatch = configurableProviders.has(resolved.provider) || advertised.length > 0
+        if (requiresCatalogMatch && !advertised.some(model => model.id === resolved.model)) {
+          throw new TeamError(
+            `Selected Home route "${resolved.provider}/${resolved.model}" is unavailable: model is not currently available`,
+            'TEAM_ROUTE_UNAVAILABLE',
+          )
+        }
+      }
+      return {
+        provider: resolved.provider,
+        model: resolved.model,
+        ...(resolved.reasoningEffort !== undefined ? { reasoningEffort: resolved.reasoningEffort } : {}),
+      }
+    } catch (error: unknown) {
+      if (!strictSource) return candidate
+      if (error instanceof TeamError) throw error
+      const detail = error instanceof Error ? error.message : String(error)
+      throw new TeamError(
+        `Selected Home route "${candidate.provider}/${candidate.model}" is unavailable: ${detail}`,
+        'TEAM_ROUTE_UNAVAILABLE',
+        { cause: error },
+      )
+    }
+  }
+
+  private async createInstitutionTaskSession(
+    workspaceId: string | undefined,
+    sourceSessionId?: SessionId,
+  ): Promise<Agent> {
+    const controller = this.sessionController
+    if (controller === undefined) throw new Error('Session creation is unavailable')
+    const sourceAgent = sourceSessionId !== undefined ? this.agents?.get(sourceSessionId) : undefined
+    const sourceSelection = sourceAgent?.model.current()
+    const defaultSelection = this.ctx.get('agentDefaultModel')?.currentSelection()
+    const desiredSelection = sourceSelection ?? defaultSelection
+    // Validate the requested source route before creating a temporary directory,
+    // attaching a workspace, or instantiating the Lead session.
+    const effectiveSelection = desiredSelection !== undefined
+      ? await this.resolveValidatedTaskSelection(desiredSelection, sourceSelection !== undefined)
+      : undefined
+    const location: SessionCreateRequest = workspaceId === undefined
+      ? { cwd: await mkdtemp(join(tmpdir(), 'octopus-institution-task-')) }
+      : { workspaceId: brandString<NonNullable<SessionCreateRequest['workspaceId']>>(workspaceId) }
+    const { sessionId } = await controller.create(location)
+    const lead = this.agents?.get(sessionId)
+    if (lead === undefined) throw new Error('New institution task session is unavailable')
+    if (effectiveSelection !== undefined) {
+      const current = lead.model.current()
+      const differs =
+        current === undefined
+        || current.provider !== effectiveSelection.provider
+        || current.model !== effectiveSelection.model
+        || current.reasoningEffort !== effectiveSelection.reasoningEffort
+      if (sourceSelection !== undefined || differs) {
+        // Record through the typed Agent model surface; SessionController reads
+        // `agent.model.current()` when no explicit session pick exists, and the
+        // application default model stays untouched.
+        lead.model.select(effectiveSelection, 'inherited')
+      }
+    }
+    return lead
+  }
+
+  private async readInstitutionTaskSeatBindings(
+    squadId: 'document' | 'case' | 'comms',
+  ): Promise<InstitutionCatalogFile['seats'][typeof squadId]> {
+    await this.ensureCatalogReady()
+    const adoption = this.getAdoptionSync(squadId)
+    if (adoption?.status !== 'active') return undefined
+    const bindings: NonNullable<InstitutionCatalogFile['seats'][typeof squadId]> = {}
+    for (const seat of this.listSeatsSync(adoption.teamId)) {
+      if (seat.role !== 'teammate' || seat.retiredAt !== undefined) continue
+      if (seat.routeMode === 'follow_coordinator') {
+        bindings[seat.name] = { mode: 'follow_coordinator' }
+        continue
+      }
+      if (seat.modelOverride !== undefined) {
+        bindings[seat.name] = { mode: 'fixed', ...seat.modelOverride }
+        continue
+      }
+      bindings[seat.name] = { mode: 'follow_coordinator' }
+    }
+    return bindings
+  }
+
+  private async projectInstitutionSquadGovernance(
+    squadId: 'document' | 'case' | 'comms',
+    workspaceId?: string,
+  ): Promise<ProjectInstitutionSquadContext | undefined> {
+    await this.ensureCatalogReady()
+    if (this.sessionPersistence) {
+      await this.warmPersistedSeatAndLeadRoutes()
+    }
+    const legacy = this.agentTeams
+      ? await this.agentTeams.readInstitutionCatalog()
+      : { version: 1 as const, leads: {}, seats: {} }
+    const adoption = this.getAdoptionSync(squadId)
+    const operations = this.catalog?.listOperations() ?? []
+    const squadDef = requireInstitutionSquad(squadId)
+
+    const partialTeam = !adoption
+      ? [...this.teams.values()].find(t =>
+        t.deletedAt === undefined
+        && partialAdoptionReason(squadId, t, this.listSeatsSync(t.id), undefined, legacy.leads[squadId], operations) !== undefined)
+      : undefined
+    const team = adoption ? this.getTeamSync(adoption.teamId) : partialTeam
+    const repairReasons: string[] = []
+    if (team) {
+      const reason = partialAdoptionReason(squadId, team, this.listSeatsSync(team.id), adoption, legacy.leads[squadId], operations)
+      if (reason !== undefined) repairReasons.push(reason)
+    } else if (adoption?.status === 'repair_needed') {
+      repairReasons.push(adoption.error ?? `Adoption for '${squadId}' requires repair`)
+    }
+
+    const legacyLeadRaw = legacy.leads[squadId]
+    const leadId = adoption?.leadSessionId ?? (legacyLeadRaw !== undefined ? SessionId(legacyLeadRaw) : undefined)
+    let boundWorkspacePath: string | undefined
+    if (leadId !== undefined) {
+      const liveLead = this.sessions?.get(leadId)
+      if (liveLead?.header.cwd !== undefined) {
+        boundWorkspacePath = await canonicalWorkspacePath(liveLead.header.cwd)
+      } else if (this.sessionPersistence) {
+        try {
+          const persisted = await readPersistedSession(this.sessionPersistence, leadId)
+          if (persisted.header.cwd !== undefined) {
+            boundWorkspacePath = await canonicalWorkspacePath(persisted.header.cwd)
+          }
+        } catch {
+          // Leave boundWorkspacePath undefined so workspace authorization fails loud.
+        }
+      }
+    }
+    const sharedWsId = team?.sharedWorkspaceId ?? adoption?.sharedWorkspaceId
+    const boundWsByPath = boundWorkspacePath !== undefined
+      ? await resolveWorkspaceByPath(this.ctx, boundWorkspacePath)
+      : undefined
+    const boundWsById = boundWsByPath === undefined && sharedWsId !== undefined
+      ? await resolveWorkspaceById(this.ctx, sharedWsId)
+      : undefined
+    const boundWs = boundWsByPath ?? boundWsById
+    const boundWorkspaceTitle = boundWs?.title
+
+    let workspaceAllowed: boolean | undefined
+    if (workspaceId !== undefined && leadId !== undefined) {
+      try {
+        await assertWorkspaceAuthorized(
+          this.ctx,
+          squadDef.displayName,
+          boundWorkspacePath,
+          team?.sharedWorkspaceId ?? adoption?.sharedWorkspaceId,
+          workspaceId,
+          undefined,
+          { requireWorkspaceContext: true, allowRequestedPathFallback: false },
+        )
+        workspaceAllowed = true
+      } catch {
+        workspaceAllowed = false
+      }
+    }
+
+    const seatModes: Record<string, InstitutionSeatRouteMode | undefined> = {}
+    const nextRoutes: Record<string, TeamRouteInfo | undefined> = {}
+    if (team !== undefined) {
+      const coordRoute = this.resolveCoordinatorRoute(team)
+      const seats = this.listSeatsSync(team.id)
+      for (const seat of seats) {
+        if (seat.role !== 'teammate' || seat.retiredAt !== undefined) continue
+        const effectiveMode = seat.routeMode ?? (seat.modelOverride !== undefined ? 'fixed' : 'follow_coordinator')
+        const instanceRoute = seat.activeInstanceId !== undefined
+          ? this.resolveEffectiveRoute(seat.activeInstanceId)
+          : undefined
+        if (effectiveMode === 'follow_coordinator' || (effectiveMode === 'profile' && seat.modelOverride === undefined)) {
+          seatModes[seat.name] = 'follow_coordinator'
+          const resolvedFollow = instanceRoute?.source === 'conversation' ? instanceRoute.route : coordRoute
+          if (resolvedFollow !== undefined) {
+            nextRoutes[seat.name] = {
+              provider: resolvedFollow.provider,
+              model: resolvedFollow.model,
+              ...(resolvedFollow.reasoningEffort !== undefined ? { reasoningEffort: resolvedFollow.reasoningEffort } : {}),
+              source: instanceRoute?.source === 'conversation' ? 'conversation' : 'follow_coordinator',
+            }
+          }
+        } else {
+          seatModes[seat.name] = 'fixed'
+          const fixedRoute = instanceRoute?.route ?? seat.modelOverride
+          if (fixedRoute !== undefined) {
+            nextRoutes[seat.name] = {
+              provider: fixedRoute.provider,
+              model: fixedRoute.model,
+              ...(fixedRoute.reasoningEffort !== undefined ? { reasoningEffort: fixedRoute.reasoningEffort } : {}),
+              source: instanceRoute?.source ?? 'seat',
+            }
+          }
+        }
+      }
+    }
+
+    const effectiveStatus = adoption?.status === 'repair_needed' || repairReasons.length > 0
+      ? 'repair_needed'
+      : adoption?.status
+
+    let leadAppearance: TeamProfileAppearance | undefined
+    const seatAppearances: Record<string, TeamProfileAppearance | undefined> = {}
+    const inactiveMemberIds = new Set<string>()
+    const activeInstanceBySeatName: Record<string, string | undefined> = {}
+    const retiredSeatNames = new Set<string>()
+    const activeRoster: InstitutionSquadRosterMember[] = []
+    if (workspaceAllowed === true && team !== undefined) {
+      const toAppearance = (profile: AssistantProfile | undefined): TeamProfileAppearance | undefined =>
+        profile === undefined
+          ? undefined
+          : { id: profile.id, ...(profile.avatar === undefined ? {} : { avatar: profile.avatar }) }
+
+      const hasLiveOrPersistedSession = async (sessionId: SessionId): Promise<boolean> => {
+        if (this.sessions?.get(sessionId) !== undefined || this.agents?.get(sessionId) !== undefined) {
+          return true
+        }
+        if (this.sessionPersistence === undefined) return false
+        return await this.sessionPersistence.stat(sessionId) !== undefined
+      }
+
+      const coordinator = this.getProfileSync(team.coordinatorProfileId)
+      leadAppearance = toAppearance(coordinator)
+      if (leadId !== undefined) {
+        activeRoster.push({
+          id: String(leadId),
+          name: 'lead',
+          role: 'lead',
+          institutionSeat: 'lead',
+          ...(leadAppearance === undefined ? {} : { appearance: leadAppearance }),
+        })
+      }
+
+      const allSeats = this.listSeatsSync(team.id)
+      const activeSeatNames = new Set(
+        allSeats.filter(seat => seat.role === 'teammate' && seat.retiredAt === undefined).map(seat => seat.name),
+      )
+
+      for (const seat of allSeats) {
+        if (seat.retiredAt !== undefined) {
+          if (seat.activeInstanceId !== undefined) inactiveMemberIds.add(String(seat.activeInstanceId))
+          for (const instanceId of seat.runtimeInstances) inactiveMemberIds.add(String(instanceId))
+          if (seat.role === 'teammate' && !activeSeatNames.has(seat.name)) retiredSeatNames.add(seat.name)
+          continue
+        }
+        for (const instanceId of seat.runtimeInstances) {
+          if (instanceId !== seat.activeInstanceId) inactiveMemberIds.add(String(instanceId))
+        }
+        if (seat.role !== 'teammate') continue
+        const profile = this.getProfileSync(seat.profileId)
+          ?? (seat.activeInstanceId !== undefined ? this.getBoundProfileSync(seat.activeInstanceId) : undefined)
+        const appearance = toAppearance(profile)
+        if (appearance !== undefined) seatAppearances[seat.name] = appearance
+        if (seat.activeInstanceId === undefined || !(await hasLiveOrPersistedSession(seat.activeInstanceId))) {
+          activeInstanceBySeatName[seat.name] = undefined
+          continue
+        }
+        activeInstanceBySeatName[seat.name] = String(seat.activeInstanceId)
+        const institutionSeat = squadDef.seats.find(candidate => candidate.name === seat.name)?.name
+        activeRoster.push({
+          id: String(seat.activeInstanceId),
+          name: seat.name,
+          role: 'teammate',
+          ...(institutionSeat === undefined ? {} : { institutionSeat }),
+          ...(appearance === undefined ? {} : { appearance }),
+        })
+      }
+    }
+
+    return {
+      ...(team !== undefined ? { adoptedTeamId: String(team.id) } : {}),
+      ...(effectiveStatus !== undefined ? { adoptionStatus: effectiveStatus } : {}),
+      ...(Object.keys(seatModes).length > 0 ? { seatModes } : {}),
+      ...(Object.keys(nextRoutes).length > 0 ? { nextRoutes } : {}),
+      ...(boundWorkspacePath !== undefined ? { boundWorkspacePath } : {}),
+      ...(boundWorkspaceTitle !== undefined ? { boundWorkspaceTitle } : {}),
+      ...(workspaceAllowed !== undefined ? { workspaceAllowed } : {}),
+      ...(repairReasons.length > 0 ? { repairReasons } : {}),
+      ...(leadAppearance !== undefined ? { leadAppearance } : {}),
+      ...(Object.keys(seatAppearances).length > 0 ? { seatAppearances } : {}),
+      ...(inactiveMemberIds.size > 0 ? { inactiveMemberIds: [...inactiveMemberIds] } : {}),
+      ...(Object.keys(activeInstanceBySeatName).length > 0 ? { activeInstanceBySeatName } : {}),
+      ...(retiredSeatNames.size > 0 ? { retiredSeatNames: [...retiredSeatNames] } : {}),
+      ...(workspaceAllowed === true && team !== undefined ? { activeRoster } : {}),
+    }
+  }
+
+  private async resolveLeadWorkspaceCwd(leadSessionId: SessionId): Promise<string | undefined> {
+    const live = this.sessions?.get(leadSessionId)?.header.cwd
+    if (live !== undefined) return live
+    if (!this.sessionPersistence) return undefined
+    try {
+      return (await readPersistedSession(this.sessionPersistence, leadSessionId)).header.cwd
+    } catch {
+      return undefined
+    }
+  }
+
+  private async assertTeamOperationalForSubmission(teamId: TeamDefinitionId, skipArchivedCheck: boolean = false): Promise<void> {
+    await this.ensureCatalogReady()
+    const team = this.getTeamSync(teamId) ?? (await this.getTeam(teamId))
+    if (!team || team.deletedAt !== undefined) return
+    if (!skipArchivedCheck && team.archivedAt !== undefined) {
+      throw new Error(`Cannot submit to archived team '${team.id}'`)
+    }
+    const originSquad = isInstitutionOrigin(team.templateOrigin) ? team.templateOrigin : undefined
+    const adoption =
+      (originSquad !== undefined ? this.getAdoptionSync(originSquad) : undefined)
+      ?? (team.leadSessionId !== undefined ? this.getAdoptionByLeadSessionSync(team.leadSessionId) : undefined)
+    const squadId = originSquad ?? adoption?.squadId
+    if (squadId === undefined) return
+
+    const operations = this.catalog?.listOperations() ?? []
+    const legacy = this.agentTeams ? await this.agentTeams.readInstitutionCatalog() : undefined
+    const partialReason = partialAdoptionReason(
+      squadId,
+      team,
+      this.listSeatsSync(teamId),
+      adoption,
+      legacy?.leads[squadId],
+      operations,
+    )
+    if (partialReason !== undefined) {
+      throw new Error(`Cannot submit to team '${teamId}': ${partialReason}`)
+    }
+    if (adoption !== undefined) {
+      if (adoption.status !== 'active') {
+        throw new Error(`Cannot submit to team '${teamId}': adoption for squad '${adoption.squadId}' requires repair`)
+      }
+      if (team.leadSessionId !== undefined && String(adoption.leadSessionId) !== String(team.leadSessionId)) {
+        throw new Error(
+          `Cannot submit to team '${teamId}': adoption lead '${adoption.leadSessionId}' does not match team lead '${team.leadSessionId}'`,
+        )
+      }
+    }
+    const ownerWorkspaceId = team.sharedWorkspaceId ?? adoption?.sharedWorkspaceId
+    if (ownerWorkspaceId !== undefined && team.leadSessionId !== undefined) {
+      const leadCwd = await this.resolveLeadWorkspaceCwd(team.leadSessionId)
+      await assertWorkspaceAuthorized(this.ctx, team.name, leadCwd, ownerWorkspaceId)
+    }
+  }
+
+  private async assertSessionNotBlockedByInstitutionState(sessionId: SessionId): Promise<void> {
+    const operations = this.catalog?.listOperations() ?? []
+    const sessionKey = String(sessionId)
+    for (const op of operations) {
+      if (op.status === 'completed') continue
+      const payload = typeof op.payload === 'object' && op.payload !== null
+        ? (op.payload as Record<string, unknown>)
+        : undefined
+      if (payload?.kind !== 'adopt_institution_squad') continue
+      const matchesAlloc = Object.values(op.allocations).includes(sessionKey)
+      const matchesLead = payload.leadSessionId === sessionKey
+      const matchesSeat = Array.isArray(payload.seats)
+        && payload.seats.some(seat => typeof seat === 'object' && seat !== null && (seat as { memberId?: unknown }).memberId === sessionKey)
+      if (matchesAlloc || matchesLead || matchesSeat) {
+        const squadLabel = typeof payload.squadId === 'string' ? payload.squadId : 'institution'
+        throw new Error(`Cannot submit prompt to session '${sessionId}': adoption operation '${op.id}' for squad '${squadLabel}' is incomplete`)
+      }
+    }
+    const adoptionByLead = this.getAdoptionByLeadSessionSync(sessionId)
+    if (adoptionByLead) {
+      await this.assertTeamOperationalForSubmission(adoptionByLead.teamId, true)
+    }
+  }
+
+  private async authorizeInstitutionEnsure(
+    caller: Agent,
+    squadId: 'document' | 'case' | 'comms',
+    workspaceId?: string,
+    workspacePath?: string,
+  ): Promise<void> {
+    await this.ensureCatalogReady()
+    const adoption = this.getAdoptionSync(squadId)
+    const legacy = this.agentTeams
+      ? await this.agentTeams.readInstitutionCatalog()
+      : { version: 1 as const, leads: {}, seats: {} }
+    if (adoption !== undefined) {
+      if (adoption.status === 'active' && String(adoption.leadSessionId) !== String(caller.session.id)) {
+        throw new Error(
+          `Squad '${squadId}' is already adopted on Lead session '${adoption.leadSessionId}' and cannot be rebound`,
+        )
+      }
+      if (adoption.status === 'repair_needed' && legacy.leads[squadId] !== String(caller.session.id)) {
+        throw new Error(`Squad '${squadId}' requires repair before re-provisioning`)
+      }
+    }
+    const existingOtherAdoption = this.getAdoptionByLeadSessionSync(caller.session.id)
+    if (existingOtherAdoption && existingOtherAdoption.status === 'active' && existingOtherAdoption.squadId !== squadId) {
+      throw new Error(
+        `Session '${caller.session.id}' is already bound to squad '${existingOtherAdoption.squadId}'`,
+      )
+    }
+    const registeredWorkspaces = (
+      this.ctx.get('workspaceRegistry') as { list?: () => readonly unknown[] } | undefined
+    )?.list?.() ?? []
+    const isFirstBinding = adoption === undefined && legacy.leads[squadId] === undefined
+    const hasWorkspaceConstraints = registeredWorkspaces.length > 0 || workspaceId !== undefined || workspacePath !== undefined
+    if (isFirstBinding && hasWorkspaceConstraints) {
+      const sessionWs = caller.session.header.cwd !== undefined
+        ? await resolveWorkspaceByPath(this.ctx, caller.session.header.cwd)
+        : undefined
+      if (sessionWs === undefined) {
+        throw workspaceDeniedError(squadId, undefined)
+      }
+    }
+    await assertWorkspaceAuthorized(
+      this.ctx,
+      squadId,
+      caller.session.header.cwd,
+      adoption?.sharedWorkspaceId,
+      workspaceId,
+      workspacePath,
+      {
+        requireWorkspaceContext: adoption?.sharedWorkspaceId !== undefined || workspaceId !== undefined || workspacePath !== undefined,
+        allowRequestedPathFallback: true,
+      },
+    )
+  }
+
+  private async authorizeInstitutionOpen(
+    squadId: 'document' | 'case' | 'comms',
+    workspaceId?: string,
+  ): Promise<{ sessionId: SessionId; squadId: 'document' | 'case' | 'comms'; teamId?: string; boundWorkspacePath?: string }> {
+    await this.ensureCatalogReady()
+    const legacy = this.agentTeams
+      ? await this.agentTeams.readInstitutionCatalog()
+      : { version: 1 as const, leads: {}, seats: {} }
+    const adoption = this.getAdoptionSync(squadId)
+    const operations = this.catalog?.listOperations() ?? []
+    const matchingPartial = !adoption
+      ? [...this.teams.values()].find(t =>
+        t.deletedAt === undefined
+        && partialAdoptionReason(squadId, t, this.listSeatsSync(t.id), undefined, legacy.leads[squadId], operations) !== undefined)
+      : undefined
+    const team = adoption ? this.getTeamSync(adoption.teamId) : matchingPartial
+    if (team) {
+      const reason = partialAdoptionReason(squadId, team, this.listSeatsSync(team.id), adoption, legacy.leads[squadId], operations)
+      if (reason !== undefined) {
+        throw new Error(`Cannot open squad '${squadId}': ${reason}`)
+      }
+    } else if (adoption && adoption.status !== 'active') {
+      throw new Error(`Cannot open squad '${squadId}': adoption requires repair`)
+    }
+    const leadId = adoption?.leadSessionId ?? (legacy.leads[squadId] !== undefined ? SessionId(legacy.leads[squadId]) : undefined)
+    if (leadId === undefined) {
+      throw new Error(`Squad '${squadId}' has no bound Lead Session`)
+    }
+    const boundWorkspacePath = await this.resolveLeadWorkspaceCwd(leadId)
+    await assertWorkspaceAuthorized(
+      this.ctx,
+      squadId,
+      boundWorkspacePath,
+      team?.sharedWorkspaceId ?? adoption?.sharedWorkspaceId,
+      workspaceId,
+      undefined,
+      { requireWorkspaceContext: true, allowRequestedPathFallback: false },
+    )
+    return {
+      sessionId: leadId,
+      squadId,
+      ...(team !== undefined ? { teamId: String(team.id) } : {}),
+      ...(boundWorkspacePath !== undefined ? { boundWorkspacePath } : {}),
+    }
+  }
+
+  private async authorizeInstitutionSeatUpdate(request: {
+    readonly squadId: 'document' | 'case' | 'comms'
+    readonly name: string
+    readonly mode?: 'fixed' | 'follow_coordinator'
+    readonly provider?: string
+    readonly model?: string
+    readonly reasoningEffort?: string
+    readonly workspaceId?: string
+  }): Promise<void> {
+    await this.ensureCatalogReady()
+    const adoption = this.getAdoptionSync(request.squadId)
+    const legacy = this.agentTeams
+      ? await this.agentTeams.readInstitutionCatalog()
+      : { version: 1 as const, leads: {}, seats: {} }
+    const operations = this.catalog?.listOperations() ?? []
+    const partialTeam = !adoption
+      ? [...this.teams.values()].find(t =>
+        t.deletedAt === undefined
+        && partialAdoptionReason(
+          request.squadId, t, this.listSeatsSync(t.id), undefined, legacy.leads[request.squadId], operations,
+        ) !== undefined)
+      : undefined
+    const team = adoption ? this.getTeamSync(adoption.teamId) : partialTeam
+    if (team) {
+      const reason = partialAdoptionReason(
+        request.squadId, team, this.listSeatsSync(team.id), adoption, legacy.leads[request.squadId], operations,
+      )
+      if (reason !== undefined) {
+        throw new Error(`Cannot update seat '${request.name}' on squad '${request.squadId}': ${reason}`)
+      }
+    } else if (adoption && adoption.status !== 'active') {
+      throw new Error(`Cannot update seat '${request.name}' on squad '${request.squadId}': adoption requires repair`)
+    }
+
+    const legacyRawLead = legacy.leads[request.squadId]
+    const leadId = adoption?.leadSessionId ?? (legacyRawLead !== undefined ? SessionId(legacyRawLead) : undefined)
+    const isBound = adoption !== undefined || leadId !== undefined || team !== undefined
+    if (isBound) {
+      const leadCwd = leadId !== undefined ? await this.resolveLeadWorkspaceCwd(leadId) : undefined
+      await assertWorkspaceAuthorized(
+        this.ctx,
+        request.squadId,
+        leadCwd,
+        team?.sharedWorkspaceId ?? adoption?.sharedWorkspaceId,
+        request.workspaceId,
+        undefined,
+        { requireWorkspaceContext: true, allowRequestedPathFallback: false },
+      )
+    } else if (request.workspaceId !== undefined) {
+      const requestedWs = await resolveWorkspaceById(this.ctx, request.workspaceId)
+      if (requestedWs === undefined) {
+        throw workspaceDeniedError(request.squadId, undefined)
+      }
+    }
+
+    if (adoption?.status === 'active') {
+      const seat = this.listSeatsSync(adoption.teamId).find(s => s.name === request.name && s.retiredAt === undefined)
+      if (seat !== undefined) {
+        if (request.mode === 'follow_coordinator') {
+          await this.updateSeat(seat.id, { routeMode: 'follow_coordinator', modelOverride: undefined })
+        } else if (request.provider !== undefined && request.model !== undefined) {
+          await this.updateSeat(seat.id, {
+            routeMode: 'fixed',
+            modelOverride: {
+              provider: request.provider,
+              model: request.model,
+              ...(request.reasoningEffort !== undefined ? { reasoningEffort: request.reasoningEffort } : {}),
+            },
+          })
+        }
+      }
+    }
+  }
+
   /**
    * Provision a team into runtime sessions through the generated Remote API.
    * @param teamId - team definition identifier.
@@ -3523,11 +5115,25 @@ export class AssistantService extends TypertRemoteService {
    * Dispatch a user prompt to a team's coordinator through the generated Remote API.
    * @param teamId - team definition identifier.
    * @param request - session prompt request.
+   * @param workspaceOptions - optional caller workspace verification fields.
    * @returns prompt execution result.
    */
   @Remote('dispatchCoordinator')
-  async remoteDispatchCoordinator(teamId: TeamDefinitionId, request: SessionPromptRequest): Promise<SessionPromptValue> {
-    return await this.dispatchCoordinator(teamId, request)
+  async remoteDispatchCoordinator(
+    teamId: TeamDefinitionId,
+    request: SessionPromptRequest,
+    workspaceOptions?: { readonly workspaceId?: string | undefined; readonly workspacePath?: string | undefined },
+  ): Promise<SessionPromptValue> {
+    await this.ensureCatalogReady()
+    const team = await this.getTeam(teamId)
+    if (team) {
+      const isInstitutionTeam = isInstitutionOrigin(team.templateOrigin)
+        || (team.leadSessionId !== undefined && this.getAdoptionByLeadSessionSync(team.leadSessionId) !== undefined)
+      if (isInstitutionTeam && (workspaceOptions?.workspaceId === undefined || workspaceOptions.workspaceId.trim() === '')) {
+        throw workspaceDeniedError(team.name, undefined)
+      }
+    }
+    return await this.dispatchCoordinator(teamId, request, undefined, workspaceOptions)
   }
 
   // --- Scoped Memory API ---

@@ -68,7 +68,7 @@ export type {
   ConversationWidthControlsInputProps, ConversationWidthControlsProps,
   ConversationStore, ConvViewOwnerProps, ConvViewProps, EmptyWorkspaceOwnerProps,
   AskKnowledgePickerOwnerProps, HeroAgentPresetOwnerProps, HeroAgentTeamOwnerProps, HeroAskKnowledgeOwnerProps,
-  HeroBrandMarkOwnerProps, HeroHeadlineOwnerProps,
+  HeroBelowComposerOwnerProps, HeroBrandMarkOwnerProps, HeroHeadlineOwnerProps,
   InputControlOwnerProps, InputZone, SessionDocumentExtractSettlement,
   MessageImageLoader, MessageImageSource, MessageImagesOwnerProps, RenderMessageImages, UseConversation,
   UseConversationViews,

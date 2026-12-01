@@ -57,6 +57,42 @@ const NO_ACTIVE_PEER_MESSAGE = 'No other Team member is running or provisioning.
  * teammate-only provisioning fields, so only identity, role, status, and
  * diagnostics are required.
  */
+const ROUTE_INFO_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    provider: { type: 'string', required: true },
+    model: { type: 'string', required: true },
+    reasoningEffort: { type: 'string' },
+    source: { type: 'string' },
+  },
+} as const
+
+const EXECUTION_ERROR_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    code: { type: 'string' },
+    status: { type: 'integer' },
+    message: { type: 'string', required: true },
+  },
+} as const
+
+const MEMBER_EXECUTION_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    phase: {
+      type: 'string',
+      required: true,
+      enum: ['unprovisioned', 'provisioning', 'idle', 'queued', 'received', 'running', 'completed', 'failed'],
+    },
+    turn: { type: 'integer' },
+    messageId: { type: 'string' },
+    error: EXECUTION_ERROR_SCHEMA,
+  },
+} as const
+
 const MEMBER_VIEW_SCHEMA = {
   type: 'object',
   additionalProperties: false,
@@ -69,6 +105,9 @@ const MEMBER_VIEW_SCHEMA = {
     provider: { type: 'string' },
     context: { type: 'string', enum: ['fresh', 'fork'] },
     model: { type: 'string' },
+    nextRoute: ROUTE_INFO_SCHEMA,
+    lastActualRoute: ROUTE_INFO_SCHEMA,
+    execution: MEMBER_EXECUTION_SCHEMA,
     diagnostics: { type: 'array', required: true, items: { type: 'string' } },
     result: {
       type: 'object',
@@ -76,6 +115,8 @@ const MEMBER_VIEW_SCHEMA = {
       properties: {
         outcome: { type: 'string', required: true, enum: ['completed', 'failed'] },
         summary: { type: 'string' },
+        code: { type: 'string' },
+        status: { type: 'integer' },
       },
     },
   },
@@ -115,6 +156,9 @@ const SEND_VALUE_SCHEMA = {
   properties: {
     messageId: { type: 'string', required: true },
     status: { type: 'string', required: true, enum: ['accepted', 'queued'] },
+    roundId: { type: 'string' },
+    slotId: { type: 'string' },
+    attemptId: { type: 'string' },
   },
 } as const
 
@@ -338,12 +382,19 @@ To message another teammate, use send_message({ target: "<teammate name>", messa
         message: { type: 'string', required: true, description: 'Self-contained message for the target.' },
       },
       output: jsonOutput(SEND_VALUE_SCHEMA),
-      execute(args, exec) {
-        return teamCtx.agentTeams.sendMessage(callingAgent(exec.agent, 'send_message'), {
+      async execute(args, exec) {
+        const res = await teamCtx.agentTeams.sendMessage(callingAgent(exec.agent, 'send_message'), {
           target: args.target,
           content: [{ type: 'text', text: args.message }],
           signal: exec.signal,
         })
+        return {
+          status: res.status,
+          messageId: res.messageId,
+          ...(res.roundId === undefined ? {} : { roundId: res.roundId }),
+          ...(res.slotId === undefined ? {} : { slotId: res.slotId }),
+          ...(res.attemptId === undefined ? {} : { attemptId: res.attemptId }),
+        }
       },
     })))
 
@@ -353,7 +404,9 @@ To message another teammate, use send_message({ target: "<teammate name>", messa
       parameters: {},
       output: jsonOutput(MEMBER_LIST_VALUE_SCHEMA),
       async execute(_args, exec) {
-        return Promise.resolve(teamCtx.agentTeams.listMembers(callingAgent(exec.agent, 'list_agents')))
+        const caller = callingAgent(exec.agent, 'list_agents')
+        await teamCtx.agentTeams.warmColdProjections(caller)
+        return teamCtx.agentTeams.listMembers(caller)
       },
     })))
 
@@ -378,7 +431,11 @@ To message another teammate, use send_message({ target: "<teammate name>", messa
         // The active-peer read and waiter registration must remain one synchronous
         // span; awaiting between them can lose the only peer-status edge.
         const hasActivePeer = teamCtx.agentTeams.listMembers(caller).some(member =>
-          member.id !== caller.id && ACTIVE_WAIT_STATUSES.has(member.status))
+          member.id !== caller.id && (
+            ACTIVE_WAIT_STATUSES.has(member.status)
+            || member.execution?.phase === 'queued'
+            || member.execution?.phase === 'received'
+          ))
         if (!hasActivePeer) {
           return {
             timedOut: false,

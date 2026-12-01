@@ -1,8 +1,10 @@
 /** Source-safe Agent Teams browser registration and Remote mount lifecycle. */
 
 import type {
-  EnsureInstitutionSquadRequest,
   EnsureInstitutionSquadResult,
+  OpenInstitutionSquadRequest,
+  OpenInstitutionSquadResult,
+  StartInstitutionTaskRequest,
   InstitutionSquadView,
   TeamMemberView as TeamRosterMember,
   TeamView,
@@ -92,27 +94,34 @@ function registerUi(ctx: ClientContext): void {
 
   type InstitutionTeamsRemote = {
     listInstitutionSquads: () => Promise<InstitutionRemoteResult<InstitutionSquadView[]>>
+    listInstitutionSquadsForWorkspace?: (
+      request?: { readonly workspaceId?: string },
+    ) => Promise<InstitutionRemoteResult<InstitutionSquadView[]>>
+    openInstitutionSquad?: (
+      request: OpenInstitutionSquadRequest,
+    ) => Promise<InstitutionRemoteResult<OpenInstitutionSquadResult>>
     updateInstitutionSeat: (
       request: UpdateInstitutionSeatRequest,
     ) => Promise<InstitutionRemoteResult<InstitutionSquadView[]>>
-    ensureInstitutionSquad: (
-      sessionId: SessionId,
-      request: EnsureInstitutionSquadRequest,
-    ) => Promise<InstitutionRemoteResult<EnsureInstitutionSquadResult>>
+    startInstitutionTask: (request: StartInstitutionTaskRequest) => Promise<InstitutionRemoteResult<EnsureInstitutionSquadResult>>
   }
-  type SessionRenameRemote = {
-    rename: (request: { sessionId: SessionId; title: string }) => Promise<InstitutionRemoteResult<{ title: string }>>
+  type SessionCatalogRemote = {
     modelCatalog: () => Promise<InstitutionRemoteResult<ModelCatalog>>
   }
   const teams = ctx.remote.agentTeams as InstitutionTeamsRemote
-  const sessionRemote = ctx.remote.session as SessionRenameRemote
+  const sessionRemote = ctx.remote.session as SessionCatalogRemote
+  const openInstitutionSquad = teams.openInstitutionSquad
   const squads: InstitutionSquadsInjected = {
-    list: () => teams.listInstitutionSquads(),
+    list: workspaceId =>
+      workspaceId !== undefined && teams.listInstitutionSquadsForWorkspace
+        ? teams.listInstitutionSquadsForWorkspace({ workspaceId })
+        : teams.listInstitutionSquads(),
+    startTask: request => teams.startInstitutionTask(request),
+    ...(openInstitutionSquad === undefined
+      ? {}
+      : { openSquad: request => openInstitutionSquad(request) }),
     updateSeat: request => teams.updateInstitutionSeat(request),
     models: () => sessionRemote.modelCatalog(),
-    createSession: workspaceId => sessions.create({ workspaceId }),
-    renameSession: (sessionId, title) => sessionRemote.rename({ sessionId, title }),
-    ensure: (sessionId, request) => teams.ensureInstitutionSquad(sessionId, request),
     openSession: (sessionId) => { ctx.uiWorkspace.openSession(sessionId) },
   }
   ctx.slots.inject(

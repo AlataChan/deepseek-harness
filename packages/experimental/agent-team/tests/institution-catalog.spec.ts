@@ -10,6 +10,7 @@ import {
   projectInstitutionSquad,
   requireInstitutionSquad,
   resolveInstitutionCatalogPath,
+  resolveTaskSeatBindings,
   standingLeadPrompt,
   standingSeatPrompt,
 } from '../src/institution.ts'
@@ -28,7 +29,7 @@ describe('institution catalog file', () => {
     await expect(catalog.read()).resolves.toEqual({ version: 1, leads: {}, seats: {} })
   })
 
-  it('round-trips a seat update and projects live model over the catalog route', async () => {
+  it('round-trips a seat update and separates catalog route from next/actual routes without mixing them', async () => {
     const path = join(mkdtempSync(join(tmpdir(), 'dsh-inst-file-')), 'institution-squads.json')
     roots.push(path.slice(0, path.lastIndexOf('/')))
     const catalog = new InstitutionCatalog(path)
@@ -39,10 +40,17 @@ describe('institution catalog file', () => {
       model: 'catalog-model',
     }))
     const file = await catalog.read()
-    const projected = projectInstitutionSquad(INSTITUTION_SQUADS[2]!, file, { copywriter: 'live-model' })
+    const projected = projectInstitutionSquad(INSTITUTION_SQUADS[2]!, file, {
+      nextRoutes: { copywriter: { provider: 'openrouter', model: 'live-model', source: 'subagent-descriptor' } },
+      actualRoutes: { copywriter: { provider: 'openrouter', model: 'actual-model', source: 'request-header' } },
+    })
     expect(projected.seats.find(seat => seat.name === 'copywriter')).toMatchObject({
+      mode: 'fixed',
       provider: 'deepseek',
-      model: 'live-model',
+      model: 'catalog-model',
+      catalogRoute: { provider: 'deepseek', model: 'catalog-model', source: 'catalog' },
+      nextRoute: { provider: 'openrouter', model: 'live-model', source: 'subagent-descriptor' },
+      lastActualRoute: { provider: 'openrouter', model: 'actual-model', source: 'request-header' },
     })
   })
 
@@ -66,14 +74,26 @@ describe('institution catalog file', () => {
     expect(leadPrompt).toContain('不要向用户追问每个工种的文件路径')
   })
 
-  it('clears a seat route and rejects a wrong catalog version', async () => {
-    const filled = applySeatUpdate({ version: 1, leads: {}, seats: {} }, {
+  it('clears a seat route, rejects incomplete overrides, and rejects a wrong catalog version', async () => {
+    expect(() => applySeatUpdate({ version: 1, leads: {}, seats: {} }, {
       squadId: 'comms',
       name: 'copywriter',
       model: 'x',
+    })).toThrowError(TeamError)
+    const filled = applySeatUpdate({ version: 1, leads: {}, seats: {} }, {
+      squadId: 'comms',
+      name: 'copywriter',
+      provider: 'p',
+      model: 'x',
     })
-    expect(filled.seats.comms?.copywriter).toEqual({ model: 'x' })
+    expect(filled.seats.comms?.copywriter).toEqual({ mode: 'fixed', provider: 'p', model: 'x' })
     expect(applySeatUpdate(filled, { squadId: 'comms', name: 'copywriter' }).seats.comms?.copywriter).toBeUndefined()
+    const following = applySeatUpdate(filled, {
+      squadId: 'comms',
+      name: 'copywriter',
+      mode: 'follow_coordinator',
+    })
+    expect(following.seats.comms?.copywriter).toEqual({ mode: 'follow_coordinator' })
     const path = join(mkdtempSync(join(tmpdir(), 'dsh-inst-file-')), 'institution-squads.json')
     roots.push(path.slice(0, path.lastIndexOf('/')))
     writeFileSync(path, '{"version":2}\n')
@@ -103,8 +123,51 @@ describe('institution catalog file', () => {
       squadId: 'document',
       name: 'reviewer',
       provider: 'only-provider',
+      model: 'only-model',
     }))
-    expect((await catalog.read()).seats.document?.reviewer).toEqual({ provider: 'only-provider' })
+    expect((await catalog.read()).seats.document?.reviewer).toEqual({
+      mode: 'fixed',
+      provider: 'only-provider',
+      model: 'only-model',
+    })
+  })
+
+  it('preserves v1 catalogs without taskSeats and round-trips frozen per-task seat bindings', async () => {
+    const path = join(mkdtempSync(join(tmpdir(), 'dsh-inst-file-')), 'institution-squads.json')
+    roots.push(path.slice(0, path.lastIndexOf('/')))
+    writeFileSync(path, JSON.stringify({
+      version: 1,
+      taskSquads: { 'legacy-task': 'document' },
+      leads: {},
+      seats: { document: { drafter: { provider: 'p-old', model: 'm-old' } } },
+    }))
+    const catalog = new InstitutionCatalog(path)
+    const legacy = await catalog.read()
+    expect(legacy.version).toBe(1)
+    expect(legacy.taskSquads).toEqual({ 'legacy-task': 'document' })
+    expect(legacy.taskSeats).toBeUndefined()
+
+    const frozen = resolveTaskSeatBindings(INSTITUTION_SQUADS[0]!, {
+      drafter: { provider: 'p-old', model: 'm-old' },
+      reviewer: { mode: 'fixed', provider: 'p-fixed', model: 'm-fixed', reasoningEffort: 'high' },
+      archivist: { mode: 'follow_coordinator' },
+    })
+    expect(frozen).toEqual({
+      archivist: { mode: 'follow_coordinator' },
+      drafter: { mode: 'fixed', provider: 'p-old', model: 'm-old' },
+      'metric-checker': { mode: 'follow_coordinator' },
+      reviewer: { mode: 'fixed', provider: 'p-fixed', model: 'm-fixed', reasoningEffort: 'high' },
+    })
+
+    await catalog.update(file => ({
+      ...file,
+      taskSquads: { ...file.taskSquads, 'new-task': 'document' },
+      taskSeats: { ...file.taskSeats, 'new-task': frozen },
+    }))
+    const reloaded = await new InstitutionCatalog(path).read()
+    expect(reloaded.version).toBe(1)
+    expect(reloaded.taskSeats?.['new-task']).toEqual(frozen)
+    expect(reloaded.taskSeats?.['legacy-task']).toBeUndefined()
   })
 
   it('names a non-Error JSON parse failure', async () => {

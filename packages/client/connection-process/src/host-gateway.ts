@@ -120,6 +120,10 @@ interface ActiveStream {
   promise: Promise<void>
 }
 
+interface ActiveRpc {
+  readonly abort: AbortController
+}
+
 type GatewayState = 'awaiting-hello' | 'ready' | 'closing' | 'closed'
 
 async function defaultReadBundle(path: string): Promise<Uint8Array> {
@@ -134,6 +138,7 @@ function defaultSha256(bytes: Uint8Array): Promise<string> {
 export class VsCodeHostGateway {
   private readonly fetchHandler: ApiFetchHandler
   private readonly streams = new Map<VsCodeStreamId, ActiveStream>()
+  private readonly activeRpcs = new Set<ActiveRpc>()
   private readonly readBundle: NonNullable<HostGatewayOptions['readBundle']>
   private readonly sha256: NonNullable<HostGatewayOptions['sha256']>
   private state: GatewayState = 'awaiting-hello'
@@ -151,6 +156,9 @@ export class VsCodeHostGateway {
 
   /**
    * Route one already-decoded logical frame in strict arrival order.
+   * Handshake and shutdown serialize directly; ready-state unary RPCs dispatch
+   * concurrently so one slow or blocked handler cannot head-of-line block
+   * unrelated requests or stream cancellation.
    * @param frame - carrier frame delivered by the IPC channel.
    */
   async accept(frame: VsCodeCarrierFrame): Promise<void> {
@@ -167,7 +175,7 @@ export class VsCodeHostGateway {
   }
 
   /**
-   * Abort and await every stream pump without sending further frames.
+   * Abort in-flight unary RPCs and await every stream pump without sending further frames.
    * @returns the shared idempotent disposal promise.
    */
   dispose(): Promise<void> {
@@ -175,6 +183,7 @@ export class VsCodeHostGateway {
     this.state = 'closed'
     this.detachGraph?.()
     this.detachGraph = undefined
+    this.abortRpcs()
     this.disposal = Promise.all([this.stopStreams(), this.graphUpdates]).then(() => {})
     return this.disposal
   }
@@ -213,11 +222,11 @@ export class VsCodeHostGateway {
 
   private queueGraph(): void {
     this.graphUpdates = this.graphUpdates.then(async () => {
-      if (this.state !== 'ready') return
+      if (!this.isReady()) return
       const graph = this.options.clientModules.graph()
       if (graph.rev === this.announcedRevision) return
       const bundles = await this.bundleLocations(graph)
-      if (this.state !== 'ready') return
+      if (!this.isReady()) return
       await this.options.send({
         type: 'control/ready', protocolVersion: VSCODE_CARRIER_PROTOCOL_VERSION,
         runtimeVersion: this.options.runtimeVersion, graph, bundles,
@@ -248,7 +257,11 @@ export class VsCodeHostGateway {
   private async acceptReadyFrame(frame: VsCodeCarrierFrame): Promise<void> {
     switch (frame.type) {
       case 'rpc/message':
-        await this.acceptRpc(frame.message)
+        if (frame.message.type !== 'client-request') {
+          await this.fail('unexpected-frame', new Error(`${frame.message.type} is downlink-only`))
+          return
+        }
+        this.dispatchRpc(frame.message)
         return
       case 'stream/open':
         await this.openStream(frame)
@@ -271,25 +284,50 @@ export class VsCodeHostGateway {
     }
   }
 
-  private async acceptRpc(message: Extract<VsCodeCarrierFrame, { type: 'rpc/message' }>['message']): Promise<void> {
-    if (message.type !== 'client-request') {
-      await this.fail('unexpected-frame', new Error(`${message.type} is downlink-only`))
-      return
-    }
+  private dispatchRpc(
+    message: Extract<Extract<VsCodeCarrierFrame, { type: 'rpc/message' }>['message'], { type: 'client-request' }>,
+  ): void {
+    const abort = new AbortController()
+    const entry: ActiveRpc = { abort }
+    this.activeRpcs.add(entry)
+    const run = this.acceptRpc(message, abort.signal)
+      .catch(async (error: unknown) => {
+        if (!this.isReady()) return
+        try {
+          await this.fail('gateway-failure', error)
+        } catch {
+          // `fail()` already transitioned to closed and invoked `options.close()` in its `finally`;
+          // a second send rejection on an already-failed carrier must not escape the detached task.
+        }
+      })
+      .finally(() => {
+        this.activeRpcs.delete(entry)
+      })
+    void run
+  }
+
+  private async acceptRpc(
+    message: Extract<Extract<VsCodeCarrierFrame, { type: 'rpc/message' }>['message'], { type: 'client-request' }>,
+    signal: AbortSignal,
+  ): Promise<void> {
     const endpoint = rpcEndpointPath(message.method)
     const response = await this.fetchHandler.fetch(new Request(new URL(`/api/${endpoint}`, INTERNAL_BASE), {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify(message),
+      signal,
     }))
-    if (!response.ok) {
-      await this.options.send({
-        type: 'rpc/message',
-        message: await rpcFailureResponse(message.rpcId, response, message.method),
+    if (!this.isReady()) {
+      void response.body?.cancel().catch(() => {
+        // Discarding an unread body after close cannot change gateway state.
       })
       return
     }
-    await this.options.send({ type: 'rpc/message', message: serverResponseSchema.parse(await response.json()) })
+    const result = response.ok
+      ? serverResponseSchema.parse(await response.json())
+      : await rpcFailureResponse(message.rpcId, response, message.method)
+    if (!this.isReady()) return
+    await this.options.send({ type: 'rpc/message', message: result })
   }
 
   private async openStream(frame: Extract<VsCodeCarrierFrame, { type: 'stream/open' }>): Promise<void> {
@@ -341,11 +379,11 @@ export class VsCodeHostGateway {
       return
     }
     active.abort.abort()
-    await active.promise
   }
 
   private async shutdown(): Promise<void> {
     this.state = 'closing'
+    this.abortRpcs()
     await this.stopStreams()
     await this.graphUpdates
     await this.options.send({ type: 'control/shutdown-complete' })
@@ -356,6 +394,7 @@ export class VsCodeHostGateway {
   private async fail(code: string, error: unknown): Promise<void> {
     if (this.state === 'closing' || this.state === 'closed') return
     this.state = 'closing'
+    this.abortRpcs()
     await this.stopStreams()
     await this.graphUpdates
     const message = error instanceof Error ? error.message : String(error)
@@ -365,6 +404,15 @@ export class VsCodeHostGateway {
       this.state = 'closed'
       this.options.close()
     }
+  }
+
+  private isReady(): boolean {
+    return this.state === 'ready'
+  }
+
+  private abortRpcs(): void {
+    for (const active of this.activeRpcs) active.abort.abort()
+    this.activeRpcs.clear()
   }
 
   private async stopStreams(): Promise<void> {

@@ -59,7 +59,7 @@ function stageFixture(holdStartup = false): CompanionFixture {
     "import { join } from 'node:path'",
     "export const name = 'startup-barrier'",
     'export async function apply(ctx) {',
-    "  ctx.effect(() => async () => { await writeFile(join(process.env.DSH_HOME, 'disposal-complete'), 'done') })",
+    "  ctx.effect(() => async () => { await new Promise(resolve => setTimeout(resolve, 60)); await writeFile(join(process.env.DSH_HOME, 'disposal-complete'), 'done') })",
     "  await writeFile(join(process.env.DSH_HOME, 'startup-entered'), 'ready')",
     "  await new Promise(resolve => { const timer = setInterval(() => { if (existsSync(join(process.env.DSH_HOME, 'release-startup'))) { clearInterval(timer); resolve() } }, 10) })",
     '}',
@@ -193,6 +193,50 @@ describe('the desktop companion entry', () => {
       ])
       expect(result).toEqual({ code: 0, signal: null })
       expect(readFileSync(join(fixture.home, 'disposal-complete'), 'utf8')).toBe('done')
+    } finally {
+      if (timer !== undefined) clearTimeout(timer)
+      if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL')
+      await exited
+      children.delete(child)
+      child.stdin?.destroy()
+      child.stdout?.destroy()
+      child.stderr?.destroy()
+      rmSync(fixture.home, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 })
+      rmSync(fixture.workspaceRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 })
+    }
+  })
+
+  it('completes async disposal and releases the home lease on abrupt stdin EOF', { timeout: 30_000 }, async () => {
+    const fixture = stageFixture(true)
+    const child = spawnDesktop(fixture)
+    const exited = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolveExit) => {
+      child.once('exit', (code, signal) => { resolveExit({ code, signal }) })
+    })
+    let timer: ReturnType<typeof setTimeout> | undefined
+    try {
+      const ready = firstRecord(child.stdout)
+      sendHello(child.stdin, fixture.workspaceRoot)
+      const startupDeadline = Date.now() + 15_000
+      while (!existsSync(join(fixture.home, 'startup-entered'))) {
+        if (Date.now() >= startupDeadline) throw new Error('Startup barrier was not entered')
+        await new Promise(resolve => setTimeout(resolve, 10))
+      }
+      writeFileSync(join(fixture.home, 'release-startup'), 'go')
+      await expect(ready).resolves.toMatchObject({ type: 'control/ready' })
+      child.stdout?.resume()
+      child.stderr?.resume()
+      // Close stdin directly (matching native app quit without control/shutdown) so both
+      // StdioLinePort disconnect and stdin end/close fire in the same turn.
+      child.stdin?.end()
+      const result = await Promise.race([
+        exited,
+        new Promise<never>((_resolve, reject) => {
+          timer = setTimeout(() => { reject(new Error('Companion did not exit after stdin EOF')) }, 4_500)
+        }),
+      ])
+      expect(result).toEqual({ code: 0, signal: null })
+      expect(readFileSync(join(fixture.home, 'disposal-complete'), 'utf8')).toBe('done')
+      expect(existsSync(join(fixture.home, '.locks', 'companion.lock'))).toBe(false)
     } finally {
       if (timer !== undefined) clearTimeout(timer)
       if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL')

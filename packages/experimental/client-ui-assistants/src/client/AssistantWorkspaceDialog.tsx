@@ -45,7 +45,7 @@ export function AssistantWorkspaceDialog({ launcher, workspaces, loadProfile, pi
       {...(css.scrollContent ? { contentClassName: css.scrollContent } : {})}
       onClose={() => { if (!busy) launcher.choose() }}>
       <div className={css.content}>
-        {profile && <div className={css.identity}><EntityAvatar name={profile.name} avatar={profile.avatar} small />
+        {profile && <div className={css.identity}><EntityAvatar name={profile.name} identity={profile.id} avatar={profile.avatar} small />
           <span>{t('currentAssistant')}: {profile.name}</span></div>}
         <p className={css.hint}>{t('assistantWorkspaceHint')}</p>
         {failed && <p role="alert">{t('operationFailed')}</p>}

@@ -19,8 +19,18 @@ import type {} from '@deepseek-ai/dsh-client-ui-tool/client'
 import type {} from '@deepseek-ai/dsh-api-session-controller/client'
 // Type-only: the uiWorkspace service merge (ctx.uiWorkspace).
 import type {} from '@deepseek-ai/dsh-client-ui-workspace/client'
+// Type-only: the fork-owned capabilities strip item slot declaration.
+import type {} from '@deepseek-ai/dsh-experimental-desktop-ask-data/client'
 import { CommerceChangeRow } from './CommerceChangeRow.tsx'
-import { CommerceChip, type CommerceChipInjected } from './CommerceChip.tsx'
+import {
+  SpecialistCapabilityItem,
+  SpecialistFallbackMenu,
+  type SpecialistCapabilityAction,
+  type SpecialistCapabilityInjected,
+  type SpecialistCapabilityItemProps,
+  type SpecialistFallbackInjected,
+  type SpecialistFallbackMenuProps,
+} from './CommerceChip.tsx'
 import { CommercePage, type CommercePageProps, type CommercePageRemotes } from './CommercePage.tsx'
 import { en, NS, zh, type CommerceKey } from './locales.ts'
 import { COMMERCE_CARD_TOOL_NAMES } from './models.ts'
@@ -29,7 +39,14 @@ export type { CommerceKey } from './locales.ts'
 export type {
   CommerceListedPreview, CommerceListedSource, CommercePageProps, CommercePageRemotes, CommerceTableKind,
 } from './CommercePage.tsx'
-export { CommerceChip } from './CommerceChip.tsx'
+export type {
+  SpecialistCapabilityAction,
+  SpecialistCapabilityInjected,
+  SpecialistCapabilityItemProps,
+  SpecialistFallbackInjected,
+  SpecialistFallbackMenuProps,
+}
+export { SpecialistCapabilityItem, SpecialistFallbackMenu } from './CommerceChip.tsx'
 export { CommercePage } from './CommercePage.tsx'
 
 declare module '@deepseek-ai/dsh-client-ui-slots' {
@@ -183,16 +200,40 @@ export function apply(ctx: ClientContext): void {
       }
     })
 
-    const chip = scope.slots.register({
-      name: 'conversation.hero.commerce',
+    const t = scope.locale.bind(NS)
+    // Lower-precedence contender on the shared belowComposer single slot: Ask Data's
+    // CapabilityStrip (default priority 0) shadows it when enabled; when Ask Data is
+    // disabled, SlotCore activates this fallback so Commerce and NGO stay reachable.
+    const fallback = scope.slots.inject('conversation.hero.belowComposer', () => scope.slots.register({
+      name: 'conversation.hero.belowComposer',
+      priority: 100,
       locale: NS,
-      inject: (): CommerceChipInjected => ({ openGate: openFromChip, openNgo }),
-    }, CommerceChip)
+      inject: (): SpecialistFallbackInjected => ({ openCommerce: openFromChip, openNgo }),
+    }, SpecialistFallbackMenu))
+    const capabilities = scope.slots.inject('conversation.hero.capabilities.item', function* () {
+      yield scope.slots.register({
+        name: 'conversation.hero.capabilities.item',
+        id: 'commerce-mode.ngo',
+        order: 50,
+        label: () => t('chip.ngo'),
+        locale: NS,
+        inject: (): SpecialistCapabilityInjected => ({ action: 'ngo', open: openNgo }),
+      }, SpecialistCapabilityItem)
+      yield scope.slots.register({
+        name: 'conversation.hero.capabilities.item',
+        id: 'commerce-mode.commerce',
+        order: 55,
+        label: () => t('chip'),
+        locale: NS,
+        inject: (): SpecialistCapabilityInjected => ({ action: 'commerce', open: openFromChip }),
+      }, SpecialistCapabilityItem)
+    })
 
     return () => {
       stopList()
       closeGate()
-      chip()
+      fallback()
+      capabilities()
     }
   })
 }

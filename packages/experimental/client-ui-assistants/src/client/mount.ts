@@ -15,19 +15,24 @@ import type {
   CreateAssistantConversationOptions,
   CreateAssistantProfileOptions,
   CreateTeamDefinitionOptions,
+  InstitutionAdoptionRecord,
+  InstitutionSquadInspection,
   ListMemoryOptions,
   MemoryEntry,
   MemoryEntryId,
   MemoryScope,
+  RepairInstitutionAdoptionOptions,
   SaveMemoryOptions,
   TeamDefinition,
   TeamDefinitionId,
   TeamSeat,
   TeamSeatId,
+  TeamSeatRouteMode,
   TeamTemplateOrigin,
   UpdateAssistantProfileOptions,
   UpdateTeamDefinitionOptions,
   UpdateTeamSeatOptions,
+  AdoptInstitutionSquadOptions,
   ComposerPredictionRequest,
   ComposerPredictionContext,
   ComposerPredictionResult,
@@ -38,14 +43,13 @@ import { AssistantWorkspaceDialog } from './AssistantWorkspaceDialog.tsx'
 import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
 import { AssistantActionToast, type AssistantActionNotice } from './AssistantActionToast.tsx'
 import { AssistantDirectory, type AssistantDirectoryInjected } from './AssistantDirectory.tsx'
-import { AssistantComposerSelector, AssistantHeroSelector, type AssistantComposerSelectorInjected } from './AssistantComposerSelector.tsx'
-import { createSelectorPreference, SELECTOR_PREFERENCE_KEY } from './selector-preference.ts'
+import { AssistantComposerSelector, type AssistantComposerSelectorInjected } from './AssistantComposerSelector.tsx'
 import { AssistantConversationHeader, type AssistantConversationHeaderInjected } from './AssistantConversationHeader.tsx'
 import { AssistantExampleChips, type AssistantExampleChipsInjected } from './AssistantExampleChips.tsx'
 import { AssistantPredictionDock, type AssistantPredictionDockInjected } from './ComposerPrediction.tsx'
 import type { TeamDiscussionOps } from './TeamDiscussion.tsx'
 import type { StandingTeamLiveView } from './StandingTeamDock.tsx'
-import type { AssistantModelOption } from './models.ts'
+import type { AssistantModelOption, LoadModelsOptions } from './models.ts'
 import type { CreateTeamPayload } from './TeamCreationModal.tsx'
 import type { SaveTeamUpdatesPayload, TeamSeatUpdatePatch } from './TeamEditorModal.tsx'
 import type {} from '@deepseek-ai/dsh-api-session-controller/remote'
@@ -87,8 +91,9 @@ export interface TeamFromTemplateResult {
   readonly seats: readonly TeamSeat[]
 }
 
-/** Seat patch carried over JSON, where null explicitly clears an override. */
-export type AssistantSeatWirePatch = Omit<UpdateTeamSeatOptions, 'modelOverride'> & {
+/** Seat patch carried over JSON, where null explicitly clears an override or route mode. */
+export type AssistantSeatWirePatch = Omit<UpdateTeamSeatOptions, 'modelOverride' | 'routeMode'> & {
+  readonly routeMode?: TeamSeatRouteMode | null | undefined
   readonly modelOverride?: AssistantModelSelection | null | undefined
 }
 
@@ -130,6 +135,11 @@ export interface AssistantClientOps extends OptionalDiscussionOps {
   getTeamActivity?: ((teamId: TeamDefinitionId) => Promise<StandingTeamLiveView | undefined>) | undefined
   listSeats?: ((teamId: TeamDefinitionId) => Promise<readonly TeamSeat[]>) | undefined
   updateSeat?: ((seatId: TeamSeatId, options: AssistantSeatWirePatch) => Promise<TeamSeat>) | undefined
+  inspectInstitutionSquads?: (() => Promise<readonly InstitutionSquadInspection[]>) | undefined
+  adoptInstitutionSquad?: (
+    (options: AdoptInstitutionSquadOptions) => Promise<{ adoption: InstitutionAdoptionRecord; team: TeamDefinition }>
+  ) | undefined
+  repairInstitutionAdoption?: ((options: RepairInstitutionAdoptionOptions) => Promise<InstitutionAdoptionRecord>) | undefined
   listMemory?: ((scope: MemoryScope, options?: ListMemoryOptions) => Promise<readonly MemoryEntry[]>) | undefined
   saveMemory?: ((scope: MemoryScope, text: string, options?: SaveMemoryOptions) => Promise<MemoryEntry>) | undefined
   updateMemory?: ((id: MemoryEntryId, expectedRevision: number, text: string) => Promise<MemoryEntry>) | undefined
@@ -197,6 +207,11 @@ interface AssistantRemoteMethods extends DiscussionRemoteMethods {
   getTeamActivity: (teamId: TeamDefinitionId) => Promise<RemoteResult<StandingTeamLiveView | undefined>>
   listSeats: (teamId: TeamDefinitionId) => Promise<RemoteResult<readonly TeamSeat[]>>
   updateSeat: (seatId: TeamSeatId, options: AssistantSeatWirePatch) => Promise<RemoteResult<TeamSeat>>
+  institution_squads_inspect?: () => Promise<RemoteResult<readonly InstitutionSquadInspection[]>>
+  institution_adoption_adopt?: (
+    options: AdoptInstitutionSquadOptions,
+  ) => Promise<RemoteResult<{ adoption: InstitutionAdoptionRecord; team: TeamDefinition }>>
+  institution_adoption_repair?: (options: RepairInstitutionAdoptionOptions) => Promise<RemoteResult<InstitutionAdoptionRecord>>
   listMemory: (scope: MemoryScope, options?: ListMemoryOptions) => Promise<RemoteResult<readonly MemoryEntry[]>>
   saveMemory: (scope: MemoryScope, text: string, options?: SaveMemoryOptions) => Promise<RemoteResult<MemoryEntry>>
   updateMemory: (id: MemoryEntryId, expectedRevision: number, text: string) => Promise<RemoteResult<MemoryEntry>>
@@ -224,11 +239,18 @@ function unwrapRemote<T>(result: RemoteResult<T>): T {
 
 /**
  * Flatten the served session-controller catalog into picker options.
+ * Rejects failure-only catalogs (no selectable models with reported provider
+ * failures) using a localized message without exposing backend error details.
  * @param catalog - Host model catalog.
+ * @param unavailableMessage - localized error message for failure-only catalogs.
  * @returns one option per catalog model, carrying its provider id.
  */
-function modelOptions(catalog: ModelCatalog): AssistantModelOption[] {
-  return catalog.groups.flatMap(group => group.models.map(model => ({ id: model.id, name: model.name, provider: group.id })))
+function modelOptions(catalog: ModelCatalog, unavailableMessage: string): AssistantModelOption[] {
+  const options = catalog.groups.flatMap(group => group.models.map(model => ({ id: model.id, name: model.name, provider: group.id })))
+  if (options.length === 0 && catalog.failures.length > 0) {
+    throw new Error(unavailableMessage)
+  }
+  return options
 }
 
 /**
@@ -252,6 +274,9 @@ export function registerUi(ctx: ClientContext, ops?: AssistantClientOps): void {
   // `assistants.updateSeat` is the Host seat-update Remote; it is declared on
   // the client side until the generated namespace carries it.
   const updateSeatRemote = remote?.updateSeat
+  const inspectRemote = remote?.institution_squads_inspect
+  const adoptRemote = remote?.institution_adoption_adopt
+  const repairRemote = remote?.institution_adoption_repair
   const activeOps: AssistantClientOps = {
     listDiscussions:
       ops?.listDiscussions ??
@@ -348,7 +373,9 @@ export function registerUi(ctx: ClientContext, ops?: AssistantClientOps): void {
       (remote ? async (id: AssistantConversationId) => unwrapRemote(await remote.clearConversationModelOverride(id)) : undefined),
     getProfile: ops?.getProfile ?? (remote ? async (id: AssistantProfileId) => unwrapRemote(await remote.getProfile(id)) : undefined),
     getAvailableModels:
-      ops?.getAvailableModels ?? (sessionRemote ? async () => modelOptions(unwrapRemote(await sessionRemote.modelCatalog())) : undefined),
+      ops?.getAvailableModels ?? (sessionRemote
+        ? async () => modelOptions(unwrapRemote(await sessionRemote.modelCatalog()), t('modelsLoadFailed'))
+        : undefined),
     listTeams: ops?.listTeams ?? (remote
       ? async (includeArchived?: boolean) => unwrapRemote(await remote.listTeams(includeArchived ?? false)) : undefined),
     getTeamBySession: ops?.getTeamBySession ?? (remote?.getTeamBySession
@@ -376,6 +403,15 @@ export function registerUi(ctx: ClientContext, ops?: AssistantClientOps): void {
       (updateSeatRemote
         ? async (seatId: TeamSeatId, opt: AssistantSeatWirePatch) => unwrapRemote(await updateSeatRemote(seatId, opt))
         : undefined),
+    inspectInstitutionSquads:
+      ops?.inspectInstitutionSquads ??
+      (inspectRemote ? async () => unwrapRemote(await inspectRemote()) : undefined),
+    adoptInstitutionSquad:
+      ops?.adoptInstitutionSquad ??
+      (adoptRemote ? async (options: AdoptInstitutionSquadOptions) => unwrapRemote(await adoptRemote(options)) : undefined),
+    repairInstitutionAdoption:
+      ops?.repairInstitutionAdoption ??
+      (repairRemote ? async (options: RepairInstitutionAdoptionOptions) => unwrapRemote(await repairRemote(options)) : undefined),
     listMemory: ops?.listMemory ?? (remote ? async (scope, opt) => unwrapRemote(await remote.listMemory(scope, opt)) : undefined),
     saveMemory:
       ops?.saveMemory ?? (remote ? async (scope, text, opt) => unwrapRemote(await remote.saveMemory(scope, text, opt)) : undefined),
@@ -423,18 +459,115 @@ export function registerUi(ctx: ClientContext, ops?: AssistantClientOps): void {
       }
       : undefined
 
+  interface InflightModels {
+    readonly promise: Promise<readonly AssistantModelOption[]>
+    activeWaiters: number
+  }
   const catalogRevision = createSnapshotStore(0)
-  const invalidateCatalog = () => { catalogRevision.set(catalogRevision.getSnapshot() + 1) }
+  let cachedProfiles: { rev: number; value: readonly AssistantProfile[] } | undefined
+  let inflightProfiles: { rev: number; promise: Promise<readonly AssistantProfile[]> } | undefined
+  let cachedTeams: { rev: number; value: readonly TeamDefinition[] } | undefined
+  let inflightTeams: { rev: number; promise: Promise<readonly TeamDefinition[]> } | undefined
+  let inflightModels: InflightModels | undefined
+  const invalidateCatalog = () => {
+    cachedProfiles = undefined
+    inflightProfiles = undefined
+    cachedTeams = undefined
+    inflightTeams = undefined
+    inflightModels = undefined
+    catalogRevision.set(catalogRevision.getSnapshot() + 1)
+  }
 
-  const loadProfiles = async (): Promise<readonly AssistantProfile[]> => (activeOps.listProfiles ? await activeOps.listProfiles(true) : [])
+  const loadProfiles = async (): Promise<readonly AssistantProfile[]> => {
+    if (!activeOps.listProfiles) return []
+    const rev = catalogRevision.getSnapshot()
+    if (inflightProfiles?.rev === rev) return await inflightProfiles.promise
+    const promise = activeOps.listProfiles(true).then(
+      (result) => {
+        if (catalogRevision.getSnapshot() === rev) cachedProfiles = { rev, value: result }
+        if (inflightProfiles?.promise === promise) inflightProfiles = undefined
+        return result
+      },
+      (error: unknown) => {
+        if (inflightProfiles?.promise === promise) inflightProfiles = undefined
+        throw error
+      },
+    )
+    inflightProfiles = { rev, promise }
+    return await promise
+  }
 
-  const loadTeams = async (): Promise<readonly TeamDefinition[]> => (activeOps.listTeams ? await activeOps.listTeams(true) : [])
+  const loadTeams = async (): Promise<readonly TeamDefinition[]> => {
+    if (!activeOps.listTeams) return []
+    const rev = catalogRevision.getSnapshot()
+    if (inflightTeams?.rev === rev) return await inflightTeams.promise
+    const promise = activeOps.listTeams(true).then(
+      (result) => {
+        if (catalogRevision.getSnapshot() === rev) cachedTeams = { rev, value: result }
+        if (inflightTeams?.promise === promise) inflightTeams = undefined
+        return result
+      },
+      (error: unknown) => {
+        if (inflightTeams?.promise === promise) inflightTeams = undefined
+        throw error
+      },
+    )
+    inflightTeams = { rev, promise }
+    return await promise
+  }
+
+  const getCachedProfiles = (): readonly AssistantProfile[] | undefined => (
+    cachedProfiles?.rev === catalogRevision.getSnapshot() ? cachedProfiles.value : undefined
+  )
+
+  const getCachedTeams = (): readonly TeamDefinition[] | undefined => (
+    cachedTeams?.rev === catalogRevision.getSnapshot() ? cachedTeams.value : undefined
+  )
 
   const loadSeats = async (teamId: TeamDefinitionId): Promise<readonly TeamSeat[]> =>
     activeOps.listSeats ? await activeOps.listSeats(teamId) : []
 
-  const loadModels = async (): Promise<readonly AssistantModelOption[]> =>
-    activeOps.getAvailableModels ? await activeOps.getAvailableModels() : []
+  const loadModels = async (
+    signal?: AbortSignal,
+    options?: LoadModelsOptions,
+  ): Promise<readonly AssistantModelOption[]> => {
+    if (!activeOps.getAvailableModels || signal?.aborted) return []
+    if (options?.fresh) {
+      inflightModels = undefined
+      return await activeOps.getAvailableModels()
+    }
+    let entry = inflightModels
+    if (entry) {
+      entry.activeWaiters += 1
+    } else {
+      const created: InflightModels = {
+        activeWaiters: 1,
+        promise: activeOps.getAvailableModels().then(
+          (result) => {
+            if (inflightModels === created) inflightModels = undefined
+            return result
+          },
+          (error: unknown) => {
+            if (inflightModels === created) inflightModels = undefined
+            throw error
+          },
+        ),
+      }
+      inflightModels = created
+      entry = created
+    }
+    if (!signal) return await entry.promise
+    const onAbort = () => {
+      entry.activeWaiters -= 1
+      if (entry.activeWaiters === 0 && inflightModels === entry) inflightModels = undefined
+    }
+    signal.addEventListener('abort', onAbort, { once: true })
+    try {
+      return await entry.promise
+    } finally {
+      signal.removeEventListener('abort', onAbort)
+    }
+  }
 
   const loadProfile = async (id: AssistantProfileId): Promise<AssistantProfile | undefined> => {
     if (activeOps.getProfile) return await activeOps.getProfile(id)
@@ -458,12 +591,14 @@ export function registerUi(ctx: ClientContext, ops?: AssistantClientOps): void {
       // JSON preserves null; undefined would drop the clear instruction on the wire.
       await activeOps.updateSeat(seatId, {
         ...(patch.duty === undefined ? {} : { duty: patch.duty }),
+        ...(patch.routeMode === undefined ? {} : { routeMode: patch.routeMode }),
         modelOverride: null,
       })
       return
     }
     await activeOps.updateSeat(seatId, {
       ...(patch.duty === undefined ? {} : { duty: patch.duty }),
+      ...(patch.routeMode === undefined ? {} : { routeMode: patch.routeMode }),
       ...(patch.modelOverride === undefined ? {} : { modelOverride: patch.modelOverride }),
     })
   }
@@ -507,17 +642,8 @@ export function registerUi(ctx: ClientContext, ops?: AssistantClientOps): void {
   }
   const teamRequest = createSnapshotStore<{ teamId: TeamDefinitionId; seq: number } | undefined>(undefined)
   let teamRequestSeq = 0
-  let storage: Storage | undefined
-  try { storage = window.localStorage }
-  catch (error) { void error /* Optional preference storage can be denied by browser settings. */ }
-  const preference = createSelectorPreference(storage)
-  ctx.effect(() => {
-    const sync = (event: StorageEvent) => { if (event.key === SELECTOR_PREFERENCE_KEY || event.key === null) preference.refresh() }
-    window.addEventListener('storage', sync)
-    return () => { window.removeEventListener('storage', sync) }
-  }, 'assistants: composer display preference')
   const selectorProps = (sessionId?: SessionId): AssistantComposerSelectorInjected => ({
-    sessionId, preference, changes: bindingChanges, loadProfiles, loadTeams,
+    sessionId, changes: bindingChanges, loadProfiles, loadTeams,
     sessionState: {
       subscribe: listener => clientSessions.list.subscribe(listener),
       getSnapshot: () => sessionId ? clientSessions.list.getSnapshot().byId[sessionId] : undefined,
@@ -536,7 +662,10 @@ export function registerUi(ctx: ClientContext, ops?: AssistantClientOps): void {
     },
     onManage: () => { ctx.layout.selectPanel(PANEL_ID) },
   })
-  ctx.effect(() => () => { launcher.dispose() }, 'assistants: pending workspace choice')
+  ctx.effect(() => () => {
+    invalidateCatalog()
+    launcher.dispose()
+  }, 'assistants: pending workspace choice')
   const startChat = (profileId: AssistantProfileId): Promise<void> => launcher.start(profileId)
   const startNewTopic = (profileId: AssistantProfileId): Promise<void> => launcher.start(profileId, true)
 
@@ -554,6 +683,7 @@ export function registerUi(ctx: ClientContext, ops?: AssistantClientOps): void {
       ...(payload.description === undefined ? {} : { description: payload.description }),
       ...(payload.sharedWorkspaceId === undefined ? {} : { sharedWorkspaceId: payload.sharedWorkspaceId }),
     })
+    invalidateCatalog()
   }
 
   const saveTeam = async (teamId: TeamDefinitionId, expectedRevision: number, updates: SaveTeamUpdatesPayload): Promise<void> => {
@@ -567,6 +697,7 @@ export function registerUi(ctx: ClientContext, ops?: AssistantClientOps): void {
     if (Object.keys(teamUpdates).length > 0) {
       if (!activeOps.updateTeam) throw new Error(t('operationFailed'))
       await activeOps.updateTeam(teamId, expectedRevision, teamUpdates)
+      invalidateCatalog()
     }
   }
 
@@ -622,6 +753,14 @@ export function registerUi(ctx: ClientContext, ops?: AssistantClientOps): void {
   )
 
   // 2. Main panel: Assistant Directory
+  const resolveActiveWorkspaceId = (): string | undefined => {
+    const list = clientSessions.list.getSnapshot()
+    const activeSessionId = list.ids.find(id => (list.byId[id]?.retainedBy.mainView ?? 0) > 0)
+    return activeSessionId !== undefined
+      ? ctx.workspaces.list.getSnapshot().items.find(item => item.sessionIds.includes(activeSessionId))?.workspaceId
+      : undefined
+  }
+
   ctx.slots.inject('main', () =>
     ctx.slots.register(
       {
@@ -631,11 +770,42 @@ export function registerUi(ctx: ClientContext, ops?: AssistantClientOps): void {
         inject: (): AssistantDirectoryInjected => ({
           loadProfiles,
           loadTeams,
+          getCachedProfiles,
+          getCachedTeams,
+          ...(activeOps.inspectInstitutionSquads ? { loadInstitutionInspections: activeOps.inspectInstitutionSquads } : {}),
+          ...(activeOps.adoptInstitutionSquad ? (() => {
+            const adopt = activeOps.adoptInstitutionSquad
+            return {
+              onAdoptSquad: async (squadId: 'document' | 'case' | 'comms') => {
+                const expectedWorkspaceId = resolveActiveWorkspaceId()
+                await adopt({
+                  squadId,
+                  ...(expectedWorkspaceId !== undefined ? { expectedWorkspaceId } : {}),
+                })
+                invalidateCatalog()
+              },
+            }
+          })() : {}),
+          ...(activeOps.repairInstitutionAdoption ? (() => {
+            const repair = activeOps.repairInstitutionAdoption
+            return {
+              onRepairSquad: async (squadId: 'document' | 'case' | 'comms') => {
+                const expectedWorkspaceId = resolveActiveWorkspaceId()
+                await repair({
+                  squadId,
+                  ...(expectedWorkspaceId !== undefined ? { expectedWorkspaceId } : {}),
+                })
+                invalidateCatalog()
+              },
+            }
+          })() : {}),
           teamRequest: { ...teamRequest, clear: () => { teamRequest.set(undefined) } },
           loadSeats,
           loadModels,
           loadLiveView: activeOps.getTeamActivity,
-          renderRoom: view => createElement(TeamTopology, { view, copy: teamRoomCopy(ctx.locale.bind('agent-team')) }),
+          renderRoom: (view, seatIds) => createElement(TeamTopology, {
+            view, seatIds, copy: teamRoomCopy(ctx.locale.bind('agent-team')),
+          }),
           discussionOps,
           onCreateProfile: async (data) => {
             if (!activeOps.createProfile) throw new Error(t('operationFailed'))
@@ -655,10 +825,20 @@ export function registerUi(ctx: ClientContext, ops?: AssistantClientOps): void {
           },
           onDeleteProfile: deleteProfile
             ? (id, revision) => deleteEntity(() => deleteProfile(id, revision)) : undefined,
-          onUnarchiveProfile: activeOps.unarchiveProfile,
+          onUnarchiveProfile: activeOps.unarchiveProfile
+            ? async (id) => {
+              await activeOps.unarchiveProfile?.(id)
+              invalidateCatalog()
+            }
+            : undefined,
           onDeleteTeam: deleteTeam
             ? (id, revision) => deleteEntity(() => deleteTeam(id, revision)) : undefined,
-          onArchiveTeam: activeOps.archiveTeam ? async (id) => { await activeOps.archiveTeam?.(id) } : undefined,
+          onArchiveTeam: activeOps.archiveTeam
+            ? async (id) => {
+              await activeOps.archiveTeam?.(id)
+              invalidateCatalog()
+            }
+            : undefined,
           onUpdateProfile: updateProfile,
           onCreateTeam: createTeam,
           onSaveTeam: saveTeam,
@@ -683,19 +863,7 @@ export function registerUi(ctx: ClientContext, ops?: AssistantClientOps): void {
     ),
   )
 
-  // Keep built-in standing squads visible alongside the saved assistant and team selector.
-  ctx.slots.inject('conversation.hero.agentTeam.card', () => ctx.slots.register({
-    name: 'conversation.hero.agentTeam.card', id: 'assistants.selector', locale: NS,
-    inject: () => ({ ...selectorProps(), activeSession: {
-      subscribe: (listener: () => void) => clientSessions.list.subscribe(listener),
-      getSnapshot: () => {
-        const list = clientSessions.list.getSnapshot()
-        return list.ids.find(id => (list.byId[id]?.retainedBy.mainView ?? 0) > 0)
-      },
-    } }),
-  }, AssistantHeroSelector))
-
-  // 4. Conversation header actions: AssistantConversationHeader
+  // 3. Conversation header actions: AssistantConversationHeader
   ctx.slots.inject('conversation.session.header.actions', () =>
     ctx.slots.register(
       {

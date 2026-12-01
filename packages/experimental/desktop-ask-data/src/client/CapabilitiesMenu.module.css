@@ -1,30 +1,179 @@
-/* Geometry matches HeroShell .workspace, AgentPresetSeat .seat, and the commerce chip. */
-.chip {
+/* Hero capability strip: 4-to-2 @container grid of pinned cards plus
+   a floating More capabilities menu trigger with pin toggles. */
+
+.strip {
+  container-type: inline-size;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  width: 100%;
+  padding: 0 20px;
+  box-sizing: border-box;
+}
+
+.header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.heading {
+  color: var(--dsw-alias-label-secondary);
+  font-size: 12px;
+  line-height: 18px;
+  font-weight: 500;
+}
+
+.moreButton {
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  max-width: min(100%, 240px);
-  min-height: 28px;
+  min-height: 26px;
   padding: 0 8px;
   border: none;
-  border-radius: 16px;
+  border-radius: var(--dsw-radius-sm);
   background: transparent;
-  color: var(--dsw-alias-label-primary);
-  font-size: 13px;
-  line-height: 20px;
+  color: var(--dsw-alias-label-secondary);
+  font-family: inherit;
+  font-size: 12px;
+  line-height: 18px;
   font-weight: 500;
   white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
   cursor: pointer;
 }
 
-.chip:hover {
+.moreButton:hover,
+.moreButton[aria-expanded='true'] {
   background: var(--dsw-alias-interactive-bg-hover);
+  color: var(--dsw-alias-label-primary);
 }
 
 .chevron {
   width: 12px;
   height: 12px;
   flex: none;
+}
+
+.grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+}
+
+@container (max-width: 560px) {
+  .grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+.cardCell {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.cardCell :global([data-capability-card-button]) {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+  width: 100%;
+  min-width: 0;
+  padding: 10px 12px;
+  border: 0;
+  border-radius: var(--dsw-radius-lg);
+  background: var(--dsw-alias-bg-layer-1);
+  --dsw-elevation-stroke-color: var(--dsw-alias-border-l2);
+  box-shadow: var(--dsw-elevation-soft);
+  color: var(--dsw-alias-label-primary);
+  font-family: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.cardCell :global([data-capability-card-button]:hover:not(:disabled)) {
+  background: var(--dsw-alias-interactive-bg-hover);
+}
+
+.cardCell :global([data-capability-card-button]:focus-visible) {
+  outline: 2px solid var(--dsw-alias-state-business-primary);
+  outline-offset: 2px;
+}
+
+.cardCell :global([data-capability-card-button]:disabled) {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.cardCell :global([data-capability-card-head]) {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  max-width: 100%;
+  color: var(--dsw-alias-state-business-primary);
+}
+
+.cardCell :global([data-capability-card-title]) {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--dsw-alias-label-primary);
+  font-size: 13px;
+  line-height: 18px;
+  font-weight: 500;
+}
+
+.cardCell :global([data-capability-card-hint]) {
+  display: block;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--dsw-alias-label-secondary);
+  font-size: 12px;
+  line-height: 16px;
+  font-weight: 400;
+}
+
+.menuRow {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 210px;
+}
+
+.menuAction {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.pinButton {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border: none;
+  border-radius: var(--dsw-radius-sm);
+  background: transparent;
+  color: var(--dsw-alias-label-tertiary);
+  cursor: pointer;
+}
+
+.pinButton:hover:not(:disabled) {
+  background: var(--dsw-alias-interactive-bg-hover);
+  color: var(--dsw-alias-label-primary);
+}
+
+.pinButton[aria-pressed='true'] {
+  color: var(--dsw-alias-state-business-primary);
+}
+
+.pinButton:disabled {
+  opacity: 0.35;
+  cursor: not-allowed;
 }

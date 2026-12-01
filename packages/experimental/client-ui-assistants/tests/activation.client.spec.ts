@@ -49,7 +49,7 @@ describe('Assistant browser activation', () => {
       expect(mount).toHaveBeenCalledOnce()
       expect(core.entries('main')).toHaveLength(1)
       expect(core.entriesOfSlot('conversation.hero.agentTeam')[0]?.component).toBe(legacy)
-      expect(core.entries('conversation.hero.agentTeam.card')).toHaveLength(1)
+      expect(core.entries('conversation.hero.agentTeam.card')).toHaveLength(0)
       expect(core.entries('conversation.input.dock')).toHaveLength(2)
       expect(core.entries('conversation.input.overlay')).toHaveLength(1)
       const predictionEntry = core.entries('conversation.input.overlay')[0]!

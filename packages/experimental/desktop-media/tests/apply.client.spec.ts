@@ -95,7 +95,7 @@ describe('desktop-media client apply', () => {
     expect(b.slots.entries('conversation.hero.capabilities.item')).toHaveLength(0)
     b.declareSlots()
     expect(b.slots.entries('conversation.hero.capabilities.item').map(row => row.options.id))
-      .toContain('desktop-media')
+      .toEqual(['desktop-media.video', 'desktop-media.speech', 'desktop-media.clone'])
     await b.dispose()
   })
 
@@ -105,13 +105,19 @@ describe('desktop-media client apply', () => {
       byId: { 's-1': { id: 's-1', workspaceId: 'w-1' } },
       pickDirectory: async () => '/tmp',
     })
-    expect(b.slots.entries('conversation.hero.capabilities.item').find(row => row.options.id === 'desktop-media')?.component).toBeDefined()
-    const shortcuts = (b.slots.entries('conversation.hero.capabilities.item').find(row => row.options.id === 'desktop-media')!.inject as (
+    expect(b.slots.entries('conversation.hero.capabilities.item').map(row => row.options.id))
+      .toEqual(['desktop-media.video', 'desktop-media.speech', 'desktop-media.clone'])
+    const videoEntry = b.slots.entries('conversation.hero.capabilities.item')
+      .find(row => row.options.id === 'desktop-media.video')
+    expect(videoEntry?.component).toBeDefined()
+    expect(videoEntry?.options.label).toBeDefined()
+    const shortcuts = (videoEntry!.inject as (
       sessionId: string,
-    ) => { remotes: object; sessionId: string; workspaceId?: string })('s-1')
+    ) => { remotes: object; sessionId: string; workspaceId?: string; action?: string })('s-1')
     expect(shortcuts.remotes).toBe(b.remotes)
     expect(shortcuts.sessionId).toBe('s-1')
     expect(shortcuts.workspaceId).toBe('w-1')
+    expect(shortcuts.action).toBe('video')
     expect(b.slots.entries('sidebar.footer.action')[0]?.component).toBe(WorksButton)
     expect(b.slots.entries('settings.models.footer')[0]?.component).toBe(MinimaxKeyCard)
     expect(b.slots.entries('shell.overlay').map(row => row.options.id)).toEqual([
