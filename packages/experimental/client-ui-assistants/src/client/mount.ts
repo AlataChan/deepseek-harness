@@ -49,7 +49,7 @@ import { AssistantExampleChips, type AssistantExampleChipsInjected } from './Ass
 import { AssistantPredictionDock, type AssistantPredictionDockInjected } from './ComposerPrediction.tsx'
 import type { TeamDiscussionOps } from './TeamDiscussion.tsx'
 import type { StandingTeamLiveView } from './StandingTeamDock.tsx'
-import type { AssistantModelOption } from './models.ts'
+import type { AssistantModelOption, LoadModelsOptions } from './models.ts'
 import type { CreateTeamPayload } from './TeamCreationModal.tsx'
 import type { SaveTeamUpdatesPayload, TeamSeatUpdatePatch } from './TeamEditorModal.tsx'
 import type {} from '@deepseek-ai/dsh-api-session-controller/remote'
@@ -518,8 +518,15 @@ export function registerUi(ctx: ClientContext, ops?: AssistantClientOps): void {
   const loadSeats = async (teamId: TeamDefinitionId): Promise<readonly TeamSeat[]> =>
     activeOps.listSeats ? await activeOps.listSeats(teamId) : []
 
-  const loadModels = async (signal?: AbortSignal): Promise<readonly AssistantModelOption[]> => {
+  const loadModels = async (
+    signal?: AbortSignal,
+    options?: LoadModelsOptions,
+  ): Promise<readonly AssistantModelOption[]> => {
     if (!activeOps.getAvailableModels || signal?.aborted) return []
+    if (options?.fresh) {
+      inflightModels = undefined
+      return await activeOps.getAvailableModels()
+    }
     let entry = inflightModels
     if (entry) {
       entry.activeWaiters += 1

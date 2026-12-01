@@ -113,8 +113,12 @@ const catalog: ModelCatalog = {
 
 function deferred<T>() {
   let resolve!: (value: T) => void
-  const promise = new Promise<T>((res) => { resolve = res })
-  return { promise, resolve }
+  let reject!: (reason?: unknown) => void
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res
+    reject = rej
+  })
+  return { promise, resolve, reject }
 }
 
 const contexts: Context[] = []
@@ -748,5 +752,357 @@ describe('Mounted management deletion', () => {
     } finally {
       await dispose()
     }
+  })
+
+  it('refreshes models when reopening a bound-session Details drawer after settings changes and fences superseded responses', async () => {
+    const conversationWithOverride: AssistantConversation = {
+      ...testConversation,
+      modelOverride: { provider: 'deepseek', model: 'legacy-override' },
+    }
+    const catalogV1: ModelCatalog = {
+      default: { provider: 'deepseek', model: 'deepseek-chat' },
+      routableProviders: ['deepseek'],
+      groups: [{
+        id: 'deepseek',
+        name: 'DeepSeek',
+        models: [
+          { id: 'deepseek-chat', name: 'DeepSeek Chat' },
+          { id: 'removed-reasoner', name: 'Removed Reasoner' },
+          { id: 'legacy-override', name: 'Legacy Override' },
+        ],
+      }],
+      failures: [],
+    }
+    const catalogV2: ModelCatalog = {
+      default: { provider: 'deepseek', model: 'deepseek-chat' },
+      routableProviders: ['deepseek'],
+      groups: [{
+        id: 'deepseek',
+        name: 'DeepSeek',
+        models: [
+          { id: 'deepseek-chat', name: 'DeepSeek Chat' },
+          { id: 'current-flash', name: 'Current Flash' },
+        ],
+      }],
+      failures: [],
+    }
+    const queuedResponses: Array<() => Promise<{ ok: true; value: ModelCatalog }>> = []
+    const reopenStale = deferred<{ ok: true; value: ModelCatalog }>()
+    const reopenFresh = deferred<{ ok: true; value: ModelCatalog }>()
+    const reopenError = deferred<{ ok: true; value: ModelCatalog }>()
+    const reopenRecovered = deferred<{ ok: true; value: ModelCatalog }>()
+    const modelCatalog = vi.fn(() => {
+      const next = queuedResponses.shift()
+      if (next) return next()
+      return Promise.resolve({ ok: true as const, value: catalogV1 })
+    })
+
+    await mountBench(
+      {
+        listProfiles: async () => [],
+        listTeams: async () => [],
+        listSeats: async () => [],
+        getConversationBySession: async () => conversationWithOverride,
+        getProfile: async () => testProfile,
+        updateProfile: async () => testProfile,
+        setConversationModelOverride: async () => conversationWithOverride,
+        clearConversationModelOverride: async () => testConversation,
+      },
+      { session: { modelCatalog } },
+    )
+
+    // Wait for both bound-session header and directory initial mounts to settle.
+    expect(await screen.findByText(testProfile.name)).toBeTruthy()
+    expect(await screen.findByText(zh.empty)).toBeTruthy()
+    await act(async () => {})
+    const baseCalls = modelCatalog.mock.calls.length
+    expect(baseCalls).toBeGreaterThanOrEqual(1)
+
+    // First open of bound-session Details drawer fetches fresh catalog.
+    fireEvent.click(screen.getByText(zh.details))
+    await vi.waitFor(() => {
+      expect(modelCatalog).toHaveBeenCalledTimes(baseCalls + 1)
+      expect(screen.getByTestId('profile-model-select').textContent).toContain('Removed Reasoner')
+    })
+
+    // Close drawer, settings change on Host, reopen drawer -> must fetch again instead of making zero calls.
+    queuedResponses.push(
+      () => reopenStale.promise,
+      () => reopenFresh.promise,
+      () => reopenError.promise,
+      () => reopenRecovered.promise,
+    )
+    fireEvent.click(screen.getByLabelText(zh.cancel))
+    fireEvent.click(screen.getByText(zh.details))
+    expect(modelCatalog).toHaveBeenCalledTimes(baseCalls + 2)
+
+    // Close while previous reopen request is still pending and reopen -> starts fresher call without coalescing.
+    fireEvent.click(screen.getByLabelText(zh.cancel))
+    fireEvent.click(screen.getByText(zh.details))
+    expect(modelCatalog).toHaveBeenCalledTimes(baseCalls + 3)
+
+    // Resolve newer reopen first with updated catalog where both removed-reasoner and legacy-override were removed.
+    await act(async () => { reopenFresh.resolve({ ok: true, value: catalogV2 }) })
+    await vi.waitFor(() => {
+      const profileSelect = screen.getByTestId('profile-model-select').textContent
+      expect(profileSelect).toContain('Current Flash')
+      expect(profileSelect).not.toContain('Removed Reasoner')
+      expect(profileSelect).not.toContain('Legacy Override')
+    })
+    const selects = screen.getAllByRole('combobox')
+    const conversationSelect = selects[1]!
+    expect(conversationSelect.textContent).toContain('Current Flash')
+    expect(conversationSelect.textContent).not.toContain('Removed Reasoner')
+    expect(conversationSelect.textContent).toContain('deepseek / legacy-override')
+    expect(conversationSelect.textContent).toContain(zh.modelUnavailable)
+
+    // Late resolution of superseded reopen must be fenced and must not restore removed models.
+    await act(async () => { reopenStale.resolve({ ok: true, value: catalogV1 }) })
+    expect(screen.getByTestId('profile-model-select').textContent).toContain('Current Flash')
+    expect(screen.getByTestId('profile-model-select').textContent).not.toContain('Removed Reasoner')
+
+    // Failure on reopen surfaces an alert, and reopening again retries and clears the error.
+    fireEvent.click(screen.getByLabelText(zh.cancel))
+    fireEvent.click(screen.getByText(zh.details))
+    expect(modelCatalog).toHaveBeenCalledTimes(baseCalls + 4)
+    await act(async () => { reopenError.reject(new Error('catalog offline')) })
+    expect(await screen.findByRole('alert')).toBeTruthy()
+
+    fireEvent.click(screen.getByLabelText(zh.cancel))
+    fireEvent.click(screen.getByText(zh.details))
+    expect(modelCatalog).toHaveBeenCalledTimes(baseCalls + 5)
+    await act(async () => { reopenRecovered.resolve({ ok: true, value: catalogV2 }) })
+    await vi.waitFor(() => {
+      expect(screen.queryByRole('alert')).toBeNull()
+      expect(screen.getByTestId('profile-model-select').textContent).toContain('Current Flash')
+    })
+  })
+
+  it('does not coalesce foreground model control open onto an older pending directory refresh and fences late stale responses', async () => {
+    const staleCatalog: ModelCatalog = {
+      default: { provider: 'deepseek', model: 'deepseek-chat' },
+      routableProviders: ['deepseek'],
+      groups: [{
+        id: 'deepseek',
+        name: 'DeepSeek',
+        models: [
+          { id: 'deepseek-chat', name: 'DeepSeek Chat' },
+          { id: 'removed-reasoner', name: 'Removed Reasoner' },
+        ],
+      }],
+      failures: [],
+    }
+    const freshProfileCatalog: ModelCatalog = {
+      default: { provider: 'deepseek', model: 'deepseek-chat' },
+      routableProviders: ['deepseek'],
+      groups: [{
+        id: 'deepseek',
+        name: 'DeepSeek',
+        models: [
+          { id: 'deepseek-chat', name: 'DeepSeek Chat' },
+          { id: 'current-flash', name: 'Current Flash' },
+        ],
+      }],
+      failures: [],
+    }
+    const freshTeamCatalog: ModelCatalog = {
+      default: { provider: 'deepseek', model: 'deepseek-chat' },
+      routableProviders: ['deepseek'],
+      groups: [{
+        id: 'deepseek',
+        name: 'DeepSeek',
+        models: [
+          { id: 'deepseek-chat', name: 'DeepSeek Chat' },
+          { id: 'next-ultra', name: 'Next Ultra' },
+        ],
+      }],
+      failures: [],
+    }
+
+    const pendingBackground = deferred<{ ok: true; value: ModelCatalog }>()
+    const pendingProfileOpen = deferred<{ ok: true; value: ModelCatalog }>()
+    const pendingTeamViewOpen = deferred<{ ok: true; value: ModelCatalog }>()
+    const pendingTeamEditorOpen = deferred<{ ok: true; value: ModelCatalog }>()
+    let catalogCall = 0
+    const modelCatalog = vi.fn(() => {
+      catalogCall += 1
+      if (catalogCall === 1) return pendingBackground.promise
+      if (catalogCall === 2) return pendingProfileOpen.promise
+      if (catalogCall === 3) return pendingTeamViewOpen.promise
+      return pendingTeamEditorOpen.promise
+    })
+
+    const seatsWithRemoved: readonly TeamSeat[] = [
+      {
+        ...testSeats[0]!,
+        modelOverride: { provider: 'deepseek', model: 'removed-reasoner' },
+      },
+      testSeats[1]!,
+    ]
+
+    const { view } = await mountBench(
+      {
+        listProfiles: async () => [testProfile],
+        listTeams: async () => [testTeam],
+        listSeats: async () => seatsWithRemoved,
+        getConversationBySession: async () => undefined,
+        updateProfile: async () => testProfile,
+        updateTeam: async () => testTeam,
+      },
+      { session: { modelCatalog } },
+    )
+
+    // Directory entry starts background catalog request (#1) and keeps it pending.
+    expect(await screen.findByText(testProfile.name)).toBeTruthy()
+    await vi.waitFor(() => { expect(modelCatalog).toHaveBeenCalledTimes(1) })
+
+    // Settings change while #1 is still pending; opening Profile Details must NOT coalesce onto #1.
+    fireEvent.click(screen.getAllByText(zh.details)[0]!)
+    expect(modelCatalog).toHaveBeenCalledTimes(2)
+
+    // Resolve foreground #2 first, then let older background #1 settle late.
+    await act(async () => { pendingProfileOpen.resolve({ ok: true, value: freshProfileCatalog }) })
+    await vi.waitFor(() => {
+      const select = screen.getByTestId('profile-model-select').textContent
+      expect(select).toContain('Current Flash')
+      expect(select).not.toContain('Removed Reasoner')
+    })
+    await act(async () => { pendingBackground.resolve({ ok: true, value: staleCatalog }) })
+    expect(screen.getByTestId('profile-model-select').textContent).toContain('Current Flash')
+    expect(screen.getByTestId('profile-model-select').textContent).not.toContain('Removed Reasoner')
+
+    // Close Profile Details, open Team View (#3 pending), change settings, then open Team Editor (#4 fresh).
+    fireEvent.click(screen.getByLabelText(zh.cancel))
+    fireEvent.click(screen.getAllByText(zh.details)[1]!)
+    expect(await screen.findByTestId('edit-team-button')).toBeTruthy()
+    expect(modelCatalog).toHaveBeenCalledTimes(3)
+
+    fireEvent.click(screen.getByTestId('edit-team-button'))
+    expect(modelCatalog).toHaveBeenCalledTimes(4)
+
+    await act(async () => { pendingTeamEditorOpen.resolve({ ok: true, value: freshTeamCatalog }) })
+    await vi.waitFor(() => {
+      const drafterSelect = screen.getByTestId('seat-model-select-drafter').textContent
+      expect(drafterSelect).toContain('Next Ultra')
+      expect(drafterSelect).not.toContain('Current Flash')
+      // Established removed seat override stays visible only with compatibility unavailable label.
+      expect(drafterSelect).toContain('deepseek / removed-reasoner')
+      expect(drafterSelect).toContain(zh.modelUnavailable)
+      // Unselected seat does not offer removed models.
+      const reviewerSelect = screen.getByTestId('seat-model-select-reviewer').textContent
+      expect(reviewerSelect).toContain('Next Ultra')
+      expect(reviewerSelect).not.toContain('removed-reasoner')
+    })
+
+    // Late resolution of #3 must not overwrite #4.
+    await act(async () => { pendingTeamViewOpen.resolve({ ok: true, value: freshProfileCatalog }) })
+    expect(screen.getByTestId('seat-model-select-drafter').textContent).toContain('Next Ultra')
+    expect(screen.getByTestId('seat-model-select-drafter').textContent).not.toContain('Current Flash')
+    view.unmount()
+  })
+
+  it('requires a current successful read before showing empty on warm revisit from cached empty or archived-only snapshots while preserving populated rows and retry recovery', async () => {
+    const archivedProfile: AssistantProfile = {
+      ...testProfile,
+      id: AssistantProfileId('asst-archived'),
+      name: '归档助手',
+      archivedAt: 5000,
+    }
+    const visit2Profiles = deferred<readonly AssistantProfile[]>()
+    const visit3Profiles = deferred<readonly AssistantProfile[]>()
+    const visit4Profiles = deferred<readonly AssistantProfile[]>()
+    const visit4Retry = deferred<readonly AssistantProfile[]>()
+    const visit5Fail = deferred<readonly AssistantProfile[]>()
+    const visit5Retry = deferred<readonly AssistantProfile[]>()
+    let call = 0
+    const listProfiles = vi.fn(() => {
+      call += 1
+      if (call === 1) return Promise.resolve([] as readonly AssistantProfile[])
+      if (call === 2) return visit2Profiles.promise
+      if (call === 3) return visit3Profiles.promise
+      if (call === 4) return visit4Profiles.promise
+      if (call === 5) return visit4Retry.promise
+      if (call === 6) return visit5Fail.promise
+      return visit5Retry.promise
+    })
+
+    const { slots, view: visit1 } = await mountBench({
+      listProfiles,
+      listTeams: async () => [],
+      listSeats: async () => [],
+      getAvailableModels: async () => [],
+    })
+
+    // Visit 1 settles empty and caches [].
+    expect(await screen.findByText(zh.empty)).toBeTruthy()
+    visit1.unmount()
+
+    // Visit 2 (warm remount from cached []): must NOT show empty while current read is pending.
+    const visit2 = render(<>{slots.renderSlot('root', {})}</>)
+    expect(screen.getByText(zh.loadingProfiles)).toBeTruthy()
+    expect(screen.queryByText(zh.empty)).toBeNull()
+    await act(async () => { visit2Profiles.resolve([testProfile]) })
+    expect(screen.getByText(testProfile.name)).toBeTruthy()
+    expect(screen.queryByText(zh.empty)).toBeNull()
+    visit2.unmount()
+
+    // Visit 3 (warm remount from cached populated [testProfile]): renders cached row immediately.
+    const visit3 = render(<>{slots.renderSlot('root', {})}</>)
+    expect(screen.getByText(testProfile.name)).toBeTruthy()
+    expect(screen.queryByText(zh.loadingProfiles)).toBeNull()
+    expect(screen.queryByText(zh.empty)).toBeNull()
+    // Revalidation returns only an archived profile -> verified empty under default filter.
+    await act(async () => { visit3Profiles.resolve([archivedProfile]) })
+    expect(screen.getByText(zh.empty)).toBeTruthy()
+    visit3.unmount()
+
+    // Visit 4 (warm remount from cached archived-only snapshot): active filter is empty while pending.
+    const visit4 = render(<>{slots.renderSlot('root', {})}</>)
+    expect(screen.getByText(zh.loadingProfiles)).toBeTruthy()
+    expect(screen.queryByText(zh.empty)).toBeNull()
+
+    // Enabling showArchived reveals the cached archived row immediately while revalidation stays pending.
+    const showArchivedToggle = screen.getByLabelText(zh.showArchived)
+    fireEvent.click(showArchivedToggle)
+    expect(screen.getByText(archivedProfile.name)).toBeTruthy()
+    expect(screen.queryByText(zh.loadingProfiles)).toBeNull()
+    expect(screen.queryByText(zh.empty)).toBeNull()
+
+    // Disabling showArchived while still pending returns to loading (never unverified empty).
+    fireEvent.click(showArchivedToggle)
+    expect(screen.getByText(zh.loadingProfiles)).toBeTruthy()
+    expect(screen.queryByText(zh.empty)).toBeNull()
+
+    // Failing the current read shows retryable error and never empty.
+    await act(async () => { visit4Profiles.reject(new Error('profiles rpc failed')) })
+    expect((await screen.findByRole('alert')).textContent).toContain('profiles rpc failed')
+    expect(screen.queryByText(zh.empty)).toBeNull()
+    expect(screen.queryByText(zh.loadingProfiles)).toBeNull()
+
+    // Retrying shows loading while pending, then verified empty when current read resolves with only archived rows.
+    fireEvent.click(screen.getByRole('button', { name: zh.selectorRetry }))
+    expect(screen.getByText(zh.loadingProfiles)).toBeTruthy()
+    expect(screen.queryByText(zh.empty)).toBeNull()
+    await act(async () => { visit4Retry.resolve([]) })
+    expect(screen.getByText(zh.empty)).toBeTruthy()
+    expect(screen.queryByRole('alert')).toBeNull()
+    visit4.unmount()
+
+    // Visit 5 (warm remount from cached [] where read fails and retry returns a real employee).
+    const visit5 = render(<>{slots.renderSlot('root', {})}</>)
+    expect(screen.getByText(zh.loadingProfiles)).toBeTruthy()
+    expect(screen.queryByText(zh.empty)).toBeNull()
+    await act(async () => { visit5Fail.reject(new Error('temporary outage')) })
+    expect((await screen.findByRole('alert')).textContent).toContain('temporary outage')
+    expect(screen.queryByText(zh.empty)).toBeNull()
+
+    fireEvent.click(screen.getByRole('button', { name: zh.selectorRetry }))
+    expect(screen.getByText(zh.loadingProfiles)).toBeTruthy()
+    expect(screen.queryByText(zh.empty)).toBeNull()
+    await act(async () => { visit5Retry.resolve([testProfile]) })
+    expect(screen.getByText(testProfile.name)).toBeTruthy()
+    expect(screen.queryByText(zh.empty)).toBeNull()
+    expect(screen.queryByRole('alert')).toBeNull()
+    visit5.unmount()
   })
 })

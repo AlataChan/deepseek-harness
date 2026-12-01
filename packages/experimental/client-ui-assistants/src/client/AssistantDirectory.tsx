@@ -16,7 +16,7 @@ import type {
   UpdateAssistantProfileOptions,
 } from '@deepseek-ai/dsh-experimental-assistant-registry'
 import type { PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
-import type { AssistantModelOption } from './models.ts'
+import type { AssistantModelOption, LoadModelsOptions } from './models.ts'
 import { NS } from './locales.ts'
 import { AssistantDetailDrawer } from './AssistantDetailDrawer.tsx'
 import { TeamCreationModal, type CreateTeamPayload } from './TeamCreationModal.tsx'
@@ -37,7 +37,7 @@ export interface AssistantDirectoryInjected {
   getCachedProfiles?: (() => readonly AssistantProfile[] | undefined) | undefined
   getCachedTeams?: (() => readonly TeamDefinition[] | undefined) | undefined
   loadSeats: (teamId: TeamDefinitionId) => Promise<readonly TeamSeat[]>
-  loadModels: (signal?: AbortSignal) => Promise<readonly AssistantModelOption[]>
+  loadModels: (signal?: AbortSignal, options?: LoadModelsOptions) => Promise<readonly AssistantModelOption[]>
   loadInstitutionInspections?: (() => Promise<readonly InstitutionSquadInspection[]>) | undefined
   onAdoptSquad?: ((squadId: 'document' | 'case' | 'comms') => Promise<void>) | undefined
   onRepairSquad?: ((squadId: 'document' | 'case' | 'comms') => Promise<void>) | undefined
@@ -129,7 +129,7 @@ export function AssistantDirectory({
   const [deleteTarget, setDeleteTarget] = useState<{ kind: 'profile'; value: AssistantProfile } | { kind: 'team'; value: TeamDefinition }>()
   const initialCachedProfiles = getCachedProfiles?.()
   const [profiles, setProfiles] = useState<readonly AssistantProfile[]>(() => initialCachedProfiles ?? [])
-  const [profilesLoaded, setProfilesLoaded] = useState(() => initialCachedProfiles !== undefined)
+  const [profilesVerified, setProfilesVerified] = useState(false)
   const [teams, setTeams] = useState<readonly TeamDefinition[]>(() => getCachedTeams?.() ?? [])
   const [seatsByTeam, setSeatsByTeam] = useState<ReadonlyMap<TeamDefinitionId, readonly TeamSeat[]>>(new Map())
   const [inspections, setInspections] = useState<readonly InstitutionSquadInspection[]>([])
@@ -143,7 +143,7 @@ export function AssistantDirectory({
   const [responsibility, setResponsibility] = useState('')
   const [instructions, setInstructions] = useState('')
   const [submitting, setSubmitting] = useState(false)
-  const [profilesLoading, setProfilesLoading] = useState(() => initialCachedProfiles === undefined)
+  const [profilesLoading, setProfilesLoading] = useState(true)
   const [profilesError, setProfilesError] = useState('')
   const [teamsError, setTeamsError] = useState('')
   const [modelsError, setModelsError] = useState('')
@@ -159,36 +159,48 @@ export function AssistantDirectory({
   }
   const refreshGeneration = useRef(0)
   const modelsGeneration = useRef(0)
-  const modelsMountAbort = useRef<AbortController | null>(null)
+  const activeModelRequest = useRef<{ controller: AbortController; fresh: boolean } | null>(null)
+  const mounted = useRef(true)
 
   useEffect(() => {
-    const controller = new AbortController()
-    modelsMountAbort.current = controller
+    mounted.current = true
     return () => {
+      mounted.current = false
       modelsGeneration.current++
-      controller.abort()
-      if (modelsMountAbort.current === controller) modelsMountAbort.current = null
+      activeModelRequest.current?.controller.abort()
+      activeModelRequest.current = null
     }
   }, [])
 
-  const refreshModels = useCallback(() => {
+  const refreshModels = useCallback((options?: LoadModelsOptions) => {
+    const fresh = options?.fresh === true
+    if (!fresh && activeModelRequest.current?.fresh) return
+    activeModelRequest.current?.controller.abort()
+    const controller = new AbortController()
+    const request = { controller, fresh }
+    activeModelRequest.current = request
     const generation = ++modelsGeneration.current
     setModelsError('')
     void (async () => {
       try {
-        const nextModels = await loadModels(modelsMountAbort.current?.signal)
-        if (generation === modelsGeneration.current) setModels(nextModels)
+        const nextModels = await loadModels(controller.signal, options)
+        if (mounted.current && !controller.signal.aborted && generation === modelsGeneration.current) {
+          setModels(nextModels)
+        }
       } catch (error) {
-        if (generation === modelsGeneration.current) {
+        if (mounted.current && !controller.signal.aborted && generation === modelsGeneration.current) {
           setModelsError(String(error instanceof Error ? error.message : error))
         }
+      } finally {
+        if (activeModelRequest.current === request) activeModelRequest.current = null
       }
     })()
   }, [loadModels])
 
-  const refresh = useCallback(async (options?: { background?: boolean }) => {
+  const refresh = useCallback(async () => {
     const generation = ++refreshGeneration.current
-    if (!options?.background) setProfilesLoading(true)
+    const modelGenAtStart = modelsGeneration.current
+    setProfilesLoading(true)
     setProfilesError('')
     setTeamsError('')
     // Queue profiles first so primary directory rows lead transport and Host scheduling.
@@ -223,27 +235,36 @@ export function AssistantDirectory({
       const nextProfiles = await profilesRequest
       if (generation === refreshGeneration.current) {
         setProfiles(nextProfiles)
-        setProfilesLoaded(true)
+        setProfilesVerified(true)
       }
     } catch (error) {
-      if (generation === refreshGeneration.current) setProfilesError(String(error instanceof Error ? error.message : error))
+      if (generation === refreshGeneration.current) {
+        setProfilesVerified(false)
+        setProfilesError(String(error instanceof Error ? error.message : error))
+      }
     } finally {
       if (generation === refreshGeneration.current) {
         setProfilesLoading(false)
         // Defer secondary disk-scanning inspection and model catalog until profiles settle.
         void readInspections()
-        refreshModels()
+        if (modelsGeneration.current === modelGenAtStart) refreshModels()
       }
     }
   }, [loadInstitutionInspections, loadProfiles, loadSeats, loadTeams, refreshModels])
 
   useEffect(() => {
-    void refresh({ background: getCachedProfiles?.() !== undefined })
+    void refresh()
     return () => { refreshGeneration.current++ }
-  }, [getCachedProfiles, refresh])
+  }, [refresh])
 
   useEffect(() => {
-    if (detailProfileId !== null || selectedTeamId !== null) refreshModels()
+    if (detailProfileId === null && selectedTeamId === null) return
+    refreshModels({ fresh: true })
+    return () => {
+      modelsGeneration.current++
+      activeModelRequest.current?.controller.abort()
+      activeModelRequest.current = null
+    }
   }, [detailProfileId, refreshModels, selectedTeamId])
 
   const handleCreate = async () => {
@@ -426,9 +447,7 @@ export function AssistantDirectory({
         </form>
       )}
 
-      {!selectedTeamId && (activeProfiles.length === 0 && profilesLoading ? <p>{t('loadingProfiles')}</p> : activeProfiles.length === 0 && !profilesError && profilesLoaded ? (
-        <div className={css.emptyState}>{t('empty')}</div>
-      ) : activeProfiles.length > 0 ? (
+      {!selectedTeamId && (activeProfiles.length > 0 ? (
         <div className={css.grid}>
           {activeProfiles.map(profile => (
             <article key={profile.id} className={css.card}>
@@ -483,6 +502,10 @@ export function AssistantDirectory({
             </article>
           ))}
         </div>
+      ) : profilesLoading ? (
+        <p>{t('loadingProfiles')}</p>
+      ) : !profilesError && profilesVerified ? (
+        <div className={css.emptyState}>{t('empty')}</div>
       ) : null)}
 
       {selectedTeam && (
@@ -501,7 +524,7 @@ export function AssistantDirectory({
             seats={seatsByTeam.get(selectedTeam.id) ?? []}
             profiles={profiles}
             models={models}
-            onRefreshModels={refreshModels}
+            onRefreshModels={() => { refreshModels({ fresh: true }) }}
             renderRoom={renderRoom}
             onSaveTeam={async (updates) => { await onSaveTeam?.(selectedTeam.id, selectedTeam.revision, updates); await refresh() }}
             onUpdateSeat={onUpdateSeat}

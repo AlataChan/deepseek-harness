@@ -11,7 +11,7 @@ export type {
   TeamFromTemplateResult,
   TeamTemplateId,
 } from './mount.ts'
-export type { AssistantModelOption } from './models.ts'
+export type { AssistantModelOption, LoadModelsOptions } from './models.ts'
 export { AssistantDirectory } from './AssistantDirectory.tsx'
 export type { AssistantDirectoryProps, AssistantDirectoryInjected } from './AssistantDirectory.tsx'
 export { AssistantHeroCard } from './AssistantHeroCard.tsx'

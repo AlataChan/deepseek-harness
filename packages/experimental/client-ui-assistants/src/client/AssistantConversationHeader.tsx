@@ -1,5 +1,5 @@
 import { EntityAvatar } from './EntityAvatar.tsx'
-import { useEffect, useRef, useState, useSyncExternalStore } from 'react'
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react'
 import type { ModelSelection } from '@deepseek-ai/dsh-agent'
 import type {
   AssistantConversation,
@@ -15,7 +15,7 @@ import type {
 } from '@deepseek-ai/dsh-experimental-assistant-registry'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import type { PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
-import type { AssistantModelOption } from './models.ts'
+import type { AssistantModelOption, LoadModelsOptions } from './models.ts'
 import { NS } from './locales.ts'
 import { AssistantDetailDrawer } from './AssistantDetailDrawer.tsx'
 import css from './AssistantConversationHeader.module.css'
@@ -25,7 +25,7 @@ export interface AssistantConversationHeaderInjected {
   sessionId: SessionId
   loadConversation: (sessionId: SessionId) => Promise<AssistantConversation | undefined>
   loadProfile: (profileId: AssistantProfileId) => Promise<AssistantProfile | undefined>
-  loadModels: (signal?: AbortSignal) => Promise<readonly AssistantModelOption[]>
+  loadModels: (signal?: AbortSignal, options?: LoadModelsOptions) => Promise<readonly AssistantModelOption[]>
   bindingChanges?: { subscribe: (listener: () => void) => () => void; getSnapshot: () => number } | undefined
   onStartNewTopic?: ((profileId: AssistantProfileId) => Promise<void>) | undefined
   onSetModelOverride?:
@@ -76,10 +76,14 @@ export function AssistantConversationHeader({
   const changes = bindingChanges ?? noBindingChanges
   const bindingRevision = useSyncExternalStore(changes.subscribe, changes.getSnapshot)
   const generation = useRef(0)
+  const modelsGeneration = useRef(0)
+  const activeModelAbort = useRef<AbortController | null>(null)
+  const mounted = useRef(true)
   const [conversation, setConversation] = useState<AssistantConversation | undefined>(undefined)
   const [profile, setProfile] = useState<AssistantProfile | undefined>(undefined)
   const [models, setModels] = useState<readonly AssistantModelOption[]>([])
   const [actionFailed, setActionFailed] = useState(false)
+  const [modelsFailed, setModelsFailed] = useState(false)
   const [isDrawerOpen, setIsDrawerOpen] = useState(false)
 
   useEffect(() => {
@@ -109,21 +113,50 @@ export function AssistantConversationHeader({
     }
   }, [loadConversation, loadProfile, sessionId, bindingRevision])
 
-  useEffect(() => {
-    const lifetime = new AbortController()
-    void loadModels(lifetime.signal)
+  const refreshModels = useCallback((options?: LoadModelsOptions) => {
+    activeModelAbort.current?.abort()
+    const controller = new AbortController()
+    activeModelAbort.current = controller
+    const requestGeneration = ++modelsGeneration.current
+    setModelsFailed(false)
+    void loadModels(controller.signal, options)
       .then((next) => {
-        if (!lifetime.signal.aborted) setModels(next)
+        if (mounted.current && !controller.signal.aborted && requestGeneration === modelsGeneration.current) {
+          setModels(next)
+        }
       })
       .catch(() => {
-        if (!lifetime.signal.aborted) setActionFailed(true)
+        if (mounted.current && !controller.signal.aborted && requestGeneration === modelsGeneration.current) {
+          setModelsFailed(true)
+        }
       })
-    return () => {
-      lifetime.abort()
-    }
+      .finally(() => {
+        if (activeModelAbort.current === controller) activeModelAbort.current = null
+      })
   }, [loadModels])
 
-  if (!profile) return actionFailed ? <p role="alert">{t('operationFailed')}</p> : null
+  useEffect(() => {
+    mounted.current = true
+    refreshModels()
+    return () => {
+      mounted.current = false
+      modelsGeneration.current++
+      activeModelAbort.current?.abort()
+      activeModelAbort.current = null
+    }
+  }, [refreshModels])
+
+  useEffect(() => {
+    if (!isDrawerOpen) return
+    refreshModels({ fresh: true })
+    return () => {
+      modelsGeneration.current++
+      activeModelAbort.current?.abort()
+      activeModelAbort.current = null
+    }
+  }, [isDrawerOpen, refreshModels])
+
+  if (!profile) return (actionFailed || modelsFailed) ? <p role="alert">{t('operationFailed')}</p> : null
 
   const handleSetModelOverride = async (model: ModelSelection) => {
     if (!conversation || !onSetModelOverride) return
@@ -148,7 +181,7 @@ export function AssistantConversationHeader({
 
   return (
     <div className={css.container}>
-      {actionFailed && <p role="alert">{t('operationFailed')}</p>}
+      {(actionFailed || modelsFailed) && <p role="alert">{t('operationFailed')}</p>}
       <span className={css.badge}>
         <EntityAvatar name={profile.name} avatar={profile.avatar} small />
         {profile.name}

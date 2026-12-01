@@ -7,6 +7,15 @@ export interface AssistantModelOption {
   readonly provider: string
 }
 
+/** Freshness options for loading the served model catalog. */
+export interface LoadModelsOptions {
+  /**
+   * Bypass background in-flight coalescing so a model control opened after
+   * settings changes always reads the current served catalog.
+   */
+  readonly fresh?: boolean | undefined
+}
+
 /** One provider/model route picked from the served catalog. */
 export interface ModelRoute {
   readonly provider: string
