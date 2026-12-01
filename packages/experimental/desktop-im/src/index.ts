@@ -125,6 +125,10 @@ export interface Config {
   participantRoom: ParticipantRoomDeploymentConfig
 }
 
+// Strongly root ownership leases whose teardown did not complete so GC cannot
+// finalize DatabaseSync and release ownership.sqlite while a transport survives.
+const retainedUnconfirmedLeases = new Set<DesktopImLease>()
+
 /** Remote service with two independently owned channel controllers. */
 export default class DesktopIm extends TypertRemoteService {
   static inject = ['credentials', 'agents', 'sessions', 'sessionPersistence', 'storage', 'llm']
@@ -250,18 +254,21 @@ export default class DesktopIm extends TypertRemoteService {
     }
     ctx.effect(() => async () => {
       this.closed = true
-      try {
-        const results = await Promise.allSettled([
-          roomStore.close(),
-          ...[...this.controllers.values()].map(controller => controller.close()),
-        ])
-        await this.bootstrapping?.catch(() => undefined)
-        const failed = results.find(result => result.status === 'rejected')
-        if (failed?.status === 'rejected') throw failed.reason
-      } finally {
-        this.lease?.release()
-        this.lease = undefined
+      const results = await Promise.allSettled([
+        roomStore.close(),
+        ...[...this.controllers.values()].map(controller => controller.close()),
+      ])
+      await this.bootstrapping?.catch(() => undefined)
+      const failed = results.find(result => result.status === 'rejected')
+      if (failed?.status === 'rejected') {
+        if (this.lease !== undefined) {
+          retainedUnconfirmedLeases.add(this.lease)
+          this.lease = undefined
+        }
+        throw failed.reason
       }
+      this.lease?.release()
+      this.lease = undefined
     }, 'desktop-im: owned connections')
     void this.ensureReady().catch(() => {
       // Bootstrap failures are logged in bootstrap() and retried by subsequent remote calls.
@@ -452,7 +459,7 @@ export default class DesktopIm extends TypertRemoteService {
       })))
       this.bootstrapped = true
     } catch (error) {
-      if (acquired !== undefined) {
+      if (acquired !== undefined && !this.isClosed()) {
         acquired.release()
         if (this.lease === acquired) this.lease = undefined
       }

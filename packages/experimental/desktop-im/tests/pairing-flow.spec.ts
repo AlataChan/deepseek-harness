@@ -68,6 +68,7 @@ class FakeDingTalkSocket implements DWClientLike {
   connected = false
   closedCount = 0
   failStart = false
+  failDisconnect = false
   listener: ((frame: DingTalkDownStream) => Promise<DingTalkCallbackAck>) | undefined
 
   registerCallbackListener(
@@ -86,6 +87,7 @@ class FakeDingTalkSocket implements DWClientLike {
   }
 
   disconnect(): void {
+    if (this.failDisconnect) throw new Error('DingTalk pairing socket disconnect failed')
     this.connected = false
     this.closedCount += 1
   }
@@ -682,6 +684,136 @@ describe('local guided IM pairing through real normalizers and DesktopIm RPC gat
     } finally {
       await restartedCtx?.fiber.dispose().catch(() => undefined)
       await h.dispose()
+    }
+  })
+
+  it('retains ownership.sqlite when pairing socket teardown fails during Host disposal so a replacement Host cannot start a duplicate transport', async () => {
+    const root = await realpath(await mkdtemp(join(tmpdir(), 'desktop-im-unconfirmed-close-')))
+    const settingsDirectory = join(root, 'settings')
+    const mountHost = async (failDisconnect: boolean) => {
+      const ctx = new Context()
+      const dingtalkSockets: FakeDingTalkSocket[] = []
+      await mountAgentLoopTestDependencies(ctx)
+      await ctx.plugin(JsonlSessionPersistence, { root: join(root, 'sessions'), compression: 'none' })
+      await ctx.plugin(AgentLoop, { agents: [] })
+      await ctx.plugin(Storage)
+      await ctx.plugin(CredentialsLocal, { path: join(root, 'credentials.yaml'), watch: false })
+      await ctx.plugin(TypertRegistry)
+      await ctx.plugin(TypertGatewayService, {})
+      const service = new DesktopIm(ctx, DesktopIm.Config({ settingsDirectory }), {
+        transportDependencies: {
+          dingtalk: {
+            clientFactory: {
+              createDWClient: () => {
+                const socket = new FakeDingTalkSocket()
+                socket.failDisconnect = failDisconnect
+                dingtalkSockets.push(socket)
+                return socket
+              },
+            },
+          },
+        },
+      })
+      return { ctx, service, dingtalkSockets }
+    }
+
+    let firstHost: Awaited<ReturnType<typeof mountHost>> | undefined
+    let replacementHost: Awaited<ReturnType<typeof mountHost>> | undefined
+    try {
+      firstHost = await mountHost(true)
+      const started = await firstHost.service.beginPairing('dingtalk', {
+        appId: 'ding_unconfirmed_app',
+        secret: 'secret-unconfirmed-1',
+      })
+      expect(started.pairing?.status).toBe('listening')
+      expect(firstHost.dingtalkSockets).toHaveLength(1)
+      expect(firstHost.dingtalkSockets[0]!.connected).toBe(true)
+
+      await firstHost.ctx.fiber.dispose().catch(() => undefined)
+      expect(firstHost.dingtalkSockets[0]!.connected).toBe(true)
+      expect(firstHost.dingtalkSockets[0]!.closedCount).toBe(0)
+      await expect(firstHost.service.list()).rejects.toMatchObject({ code: 'desktopIm/closed' })
+      firstHost = undefined
+
+      replacementHost = await mountHost(false)
+      await expect(replacementHost.service.list()).rejects.toMatchObject({ code: 'desktopIm/ownership-busy' })
+      await expect(replacementHost.service.beginPairing('dingtalk', {
+        appId: 'ding_unconfirmed_app',
+        secret: 'secret-unconfirmed-1',
+      })).rejects.toMatchObject({ code: 'desktopIm/ownership-busy' })
+      expect(replacementHost.dingtalkSockets).toHaveLength(0)
+    } finally {
+      await replacementHost?.ctx.fiber.dispose().catch(() => undefined)
+      await firstHost?.ctx.fiber.dispose().catch(() => undefined)
+      // Unconfirmed teardown intentionally retains ownership.sqlite until process exit; ignore EBUSY on Windows.
+      await rm(root, { recursive: true, force: true }).catch(() => undefined)
+    }
+  })
+
+  it('releases ownership.sqlite on clean Host disposal so a replacement Host reacquires ownership and pairs normally', async () => {
+    const root = await realpath(await mkdtemp(join(tmpdir(), 'desktop-im-clean-close-')))
+    const settingsDirectory = join(root, 'settings')
+    const mountHost = async () => {
+      const ctx = new Context()
+      const dingtalkSockets: FakeDingTalkSocket[] = []
+      await mountAgentLoopTestDependencies(ctx)
+      await ctx.plugin(JsonlSessionPersistence, { root: join(root, 'sessions'), compression: 'none' })
+      await ctx.plugin(AgentLoop, { agents: [] })
+      await ctx.plugin(Storage)
+      await ctx.plugin(CredentialsLocal, { path: join(root, 'credentials.yaml'), watch: false })
+      await ctx.plugin(TypertRegistry)
+      await ctx.plugin(TypertGatewayService, {})
+      const service = new DesktopIm(ctx, DesktopIm.Config({ settingsDirectory }), {
+        transportDependencies: {
+          dingtalk: {
+            clientFactory: {
+              createDWClient: () => {
+                const socket = new FakeDingTalkSocket()
+                dingtalkSockets.push(socket)
+                return socket
+              },
+            },
+          },
+        },
+      })
+      return { ctx, service, dingtalkSockets }
+    }
+
+    let firstHost: Awaited<ReturnType<typeof mountHost>> | undefined
+    let replacementHost: Awaited<ReturnType<typeof mountHost>> | undefined
+    try {
+      firstHost = await mountHost()
+      const firstPair = await firstHost.service.beginPairing('dingtalk', {
+        appId: 'ding_clean_app',
+        secret: 'secret-clean-1',
+      })
+      expect(firstPair.pairing?.status).toBe('listening')
+      expect(firstHost.dingtalkSockets).toHaveLength(1)
+      expect(firstHost.dingtalkSockets[0]!.connected).toBe(true)
+
+      await firstHost.ctx.fiber.dispose()
+      expect(firstHost.dingtalkSockets[0]!.connected).toBe(false)
+      expect(firstHost.dingtalkSockets[0]!.closedCount).toBe(1)
+      firstHost = undefined
+
+      replacementHost = await mountHost()
+      await expect(replacementHost.service.list()).resolves.toHaveLength(2)
+      const secondPair = await replacementHost.service.beginPairing('dingtalk', {
+        appId: 'ding_clean_app',
+        secret: 'secret-clean-1',
+      })
+      expect(secondPair.pairing?.status).toBe('listening')
+      expect(replacementHost.dingtalkSockets).toHaveLength(1)
+      expect(replacementHost.dingtalkSockets[0]!.connected).toBe(true)
+
+      await replacementHost.ctx.fiber.dispose()
+      expect(replacementHost.dingtalkSockets[0]!.connected).toBe(false)
+      expect(replacementHost.dingtalkSockets[0]!.closedCount).toBe(1)
+      replacementHost = undefined
+    } finally {
+      await replacementHost?.ctx.fiber.dispose().catch(() => undefined)
+      await firstHost?.ctx.fiber.dispose().catch(() => undefined)
+      await rm(root, { recursive: true, force: true })
     }
   })
 })
