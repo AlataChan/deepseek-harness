@@ -1,8 +1,12 @@
+import { PassThrough } from 'node:stream'
 import { describe, expect, it, vi } from 'vitest'
 import { RpcId } from '@deepseek-ai/dsh-client-connection'
 import type { WebBootGraph } from '@deepseek-ai/dsh-client-modules/client'
 import { Context } from '@deepseek-ai/cordis'
+import { ProcessTransport, type ProcessBridgePort } from '../src/client/api-client.ts'
+import { sendVsCodeFrame, VsCodeWireDecoder } from '../src/codec.ts'
 import {
+  DEFAULT_MAX_LOGICAL_RPC_BYTES,
   VSCODE_CARRIER_PROTOCOL_VERSION,
   VsCodeStreamId,
   type VsCodeCarrierFrame,
@@ -16,7 +20,8 @@ import {
   apply as applyPlugin,
   inject as pluginInject,
 } from '../src/index.ts'
-import type { NodeIpcPort } from '../src/ipc-channel.ts'
+import { VsCodeIpcChannel, type NodeIpcPort } from '../src/ipc-channel.ts'
+import { StdioLinePort } from '../src/stdio-line-port.ts'
 
 const graph: WebBootGraph = {
   rev: 'graph-1',
@@ -209,10 +214,12 @@ describe('desktop companion handshake and RPC', () => {
         payload: {},
       },
     })
-    expect(fetch).toHaveBeenCalledOnce()
-    expect(harness.sent[1]).toMatchObject({
-      type: 'rpc/message',
-      message: { type: 'server-response', rpcId: 'rpc-1', result: { ok: true } },
+    await vi.waitFor(() => {
+      expect(fetch).toHaveBeenCalledOnce()
+      expect(harness.sent[1]).toMatchObject({
+        type: 'rpc/message',
+        message: { type: 'server-response', rpcId: 'rpc-1', result: { ok: true } },
+      })
     })
   })
 
@@ -237,10 +244,12 @@ describe('desktop companion handshake and RPC', () => {
         payload: {},
       },
     })
-    expect(fetch).toHaveBeenCalledOnce()
-    expect(harness.sent[1]).toMatchObject({
-      type: 'rpc/message',
-      message: { type: 'server-response', rpcId: 'rpc-events', result: { ok: true } },
+    await vi.waitFor(() => {
+      expect(fetch).toHaveBeenCalledOnce()
+      expect(harness.sent[1]).toMatchObject({
+        type: 'rpc/message',
+        message: { type: 'server-response', rpcId: 'rpc-events', result: { ok: true } },
+      })
     })
     expect(harness.close).not.toHaveBeenCalled()
   })
@@ -270,21 +279,23 @@ describe('desktop companion handshake and RPC', () => {
         payload: {},
       },
     })
-    expect(harness.close).not.toHaveBeenCalled()
-    expect(harness.sent[1]).toMatchObject({
-      type: 'rpc/message',
-      message: {
-        type: 'server-response',
-        rpcId: 'rpc-events',
-        result: {
-          ok: false,
-          error: {
-            code: 'gateway/internal',
-            message: 'Connection carrier returned HTTP 404 for $events/result',
+    await vi.waitFor(() => {
+      expect(harness.sent[1]).toMatchObject({
+        type: 'rpc/message',
+        message: {
+          type: 'server-response',
+          rpcId: 'rpc-events',
+          result: {
+            ok: false,
+            error: {
+              code: 'gateway/internal',
+              message: 'Connection carrier returned HTTP 404 for $events/result',
+            },
           },
         },
-      },
+      })
     })
+    expect(harness.close).not.toHaveBeenCalled()
     await harness.gateway.accept({
       type: 'rpc/message',
       message: {
@@ -294,9 +305,11 @@ describe('desktop companion handshake and RPC', () => {
         payload: {},
       },
     })
-    expect(harness.sent[2]).toMatchObject({
-      type: 'rpc/message',
-      message: { type: 'server-response', rpcId: 'rpc-cancel', result: { ok: true } },
+    await vi.waitFor(() => {
+      expect(harness.sent[2]).toMatchObject({
+        type: 'rpc/message',
+        message: { type: 'server-response', rpcId: 'rpc-cancel', result: { ok: true } },
+      })
     })
     expect(harness.close).not.toHaveBeenCalled()
   })
@@ -336,5 +349,224 @@ describe('desktop companion handshake and RPC', () => {
     await harness.gateway.accept({ type: 'control/shutdown' })
     expect(harness.sent.at(-1)).toMatchObject({ type: 'control/shutdown-complete' })
     expect(harness.close).toHaveBeenCalledOnce()
+  })
+
+  it('dispatches concurrent unary RPCs without head-of-line blocking and aborts stalled calls on shutdown', async () => {
+    const releaseSlow = Promise.withResolvers<undefined>()
+    let slowAborted = false
+    let rejectOnAbortTriggered = false
+    const fetch = vi.fn(async (request: Request) => {
+      const pathname = new URL(request.url).pathname
+      const body = await request.json() as { rpcId: string }
+      if (pathname === '/api/slow/scan') {
+        request.signal.addEventListener('abort', () => { slowAborted = true }, { once: true })
+        await releaseSlow.promise
+        return new Response(JSON.stringify({
+          type: 'server-response',
+          rpcId: body.rpcId,
+          result: { ok: true, value: { slow: true } },
+        }), { status: 200 })
+      }
+      if (pathname === '/api/slow/abortable') {
+        await new Promise<never>((_resolve, reject) => {
+          request.signal.addEventListener('abort', () => {
+            rejectOnAbortTriggered = true
+            reject(new Error('aborted during shutdown'))
+          }, { once: true })
+        })
+      }
+      return new Response(JSON.stringify({
+        type: 'server-response',
+        rpcId: body.rpcId,
+        result: { ok: true, value: [{ channel: 'feishu' }] },
+      }), { status: 200 })
+    })
+    const harness = createHarness({ apiFetchHandler: { fetch } })
+    await ready(harness)
+    await harness.gateway.accept({
+      type: 'rpc/message',
+      message: { type: 'client-request', rpcId: RpcId('rpc-slow'), method: 'slow/scan', payload: {} },
+    })
+    await harness.gateway.accept({
+      type: 'rpc/message',
+      message: { type: 'client-request', rpcId: RpcId('rpc-abortable'), method: 'slow/abortable', payload: {} },
+    })
+    await harness.gateway.accept({
+      type: 'rpc/message',
+      message: { type: 'client-request', rpcId: RpcId('rpc-im'), method: 'desktopIm/list', payload: {} },
+    })
+    await vi.waitFor(() => {
+      expect(harness.sent).toContainEqual({
+        type: 'rpc/message',
+        message: { type: 'server-response', rpcId: 'rpc-im', result: { ok: true, value: [{ channel: 'feishu' }] } },
+      })
+    })
+    // Shutdown aborts stalled handlers and completes without waiting for non-abortable resolutions or failing on abort rejections.
+    await harness.gateway.accept({ type: 'control/shutdown' })
+    expect(slowAborted).toBe(true)
+    expect(rejectOnAbortTriggered).toBe(true)
+    expect(harness.sent.at(-1)).toMatchObject({ type: 'control/shutdown-complete' })
+    const sentAfterShutdown = harness.sent.length
+    releaseSlow.resolve(undefined)
+    await new Promise(resolve => setTimeout(resolve, 20))
+    expect(harness.sent).toHaveLength(sentAfterShutdown)
+  })
+
+  it('fails the gateway when a concurrent unary RPC throws unexpectedly', async () => {
+    const fetch = vi.fn(async () => { throw new Error('unexpected rpc transport fault') })
+    const harness = createHarness({ apiFetchHandler: { fetch } })
+    await ready(harness)
+    await harness.gateway.accept({
+      type: 'rpc/message',
+      message: { type: 'client-request', rpcId: RpcId('rpc-boom'), method: 'desktopIm/list', payload: {} },
+    })
+    await vi.waitFor(() => {
+      expect(harness.sent.at(-1)).toMatchObject({
+        type: 'control/error',
+        code: 'gateway-failure',
+        message: 'unexpected rpc transport fault',
+      })
+    })
+    expect(harness.close).toHaveBeenCalledOnce()
+  })
+
+  it('does not block subsequent unary RPCs when stream close teardown stalls', async () => {
+    const releaseTeardown = Promise.withResolvers<undefined>()
+    const openStream = vi.fn(async (_endpoint: string, _payload: unknown, signal: AbortSignal) => (
+      async function * () {
+        yield { kind: 'ready' }
+        await new Promise<void>((resolve) => {
+          signal.addEventListener('abort', () => { resolve() }, { once: true })
+        })
+        await releaseTeardown.promise
+      }
+    )())
+    const harness = createHarness({ openStream })
+    await ready(harness)
+    const streamId = VsCodeStreamId('stalled-stream')
+    await harness.gateway.accept({ type: 'stream/open', streamId, endpoint: 'workspaceFiles/changes', payload: {} })
+    await harness.gateway.accept({ type: 'stream/close', streamId })
+    await harness.gateway.accept({
+      type: 'rpc/message',
+      message: { type: 'client-request', rpcId: RpcId('rpc-1'), method: 'desktopIm/list', payload: {} },
+    })
+    await vi.waitFor(() => {
+      expect(harness.sent).toContainEqual({
+        type: 'rpc/message',
+        message: { type: 'server-response', rpcId: 'rpc-1', result: { ok: true, value: { items: [] } } },
+      })
+    })
+    releaseTeardown.resolve(undefined)
+    await harness.gateway.dispose()
+  })
+
+  it('serves desktopIm/list over real stdio pipes while an earlier unary RPC is stalled', async () => {
+    const uplink = new PassThrough()
+    const downlink = new PassThrough()
+    const hostPort = new StdioLinePort({ input: uplink, output: downlink })
+    const clientPort = new StdioLinePort({ input: downlink, output: uplink })
+    const releaseSlow = Promise.withResolvers<undefined>()
+    let slowStarted!: () => void
+    const slowEntered = new Promise<void>((resolve) => { slowStarted = resolve })
+    const fetch = vi.fn(async (request: Request) => {
+      const pathname = new URL(request.url).pathname
+      const body = await request.json() as { rpcId: string }
+      if (pathname === '/api/slow/scandir') {
+        slowStarted()
+        await releaseSlow.promise
+        return new Response(JSON.stringify({
+          type: 'server-response',
+          rpcId: body.rpcId,
+          result: { ok: true, value: { stalled: true } },
+        }), { status: 200 })
+      }
+      return new Response(JSON.stringify({
+        type: 'server-response',
+        rpcId: body.rpcId,
+        result: {
+          ok: true,
+          value: [
+            { channel: 'feishu', enabled: false },
+            { channel: 'dingtalk', enabled: false },
+          ],
+        },
+      }), { status: 200 })
+    })
+    const channel: VsCodeIpcChannel = new VsCodeIpcChannel({
+      port: hostPort,
+      maxLogicalRpcBytes: DEFAULT_MAX_LOGICAL_RPC_BYTES,
+      onFrame: frame => gateway.accept(frame),
+    })
+    const gateway: VsCodeHostGateway = new VsCodeHostGateway({
+      apiFetchHandler: { fetch },
+      openStream: async () => (async function * () {})(),
+      clientModules: { graph: () => graph, clientPath: () => '/artifacts/client.js', onGraphChanged: () => () => {} },
+      expectedWorkspaceRoot: '/workspace',
+      runtimeVersion: '0.2.1-alpha.1',
+      maxLogicalRpcBytes: DEFAULT_MAX_LOGICAL_RPC_BYTES,
+      send: frame => channel.send(frame),
+      close: () => { hostPort.disconnect() },
+      readBundle: async () => new TextEncoder().encode('bundle'),
+      sha256: async () => 'a'.repeat(64),
+    })
+    const bridgePort: ProcessBridgePort = {
+      maxLogicalRpcBytes: DEFAULT_MAX_LOGICAL_RPC_BYTES,
+      send: record => new Promise((resolve, reject) => {
+        clientPort.send(record, (error) => { if (error !== null) reject(error); else resolve() })
+      }),
+      subscribe: (listener) => {
+        clientPort.on('message', listener)
+        return () => { clientPort.off('message', listener) }
+      },
+    }
+    let transport: ProcessTransport | undefined
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const decoder = new VsCodeWireDecoder({ maxLogicalRpcBytes: DEFAULT_MAX_LOGICAL_RPC_BYTES, onViolation: reject })
+        const receive = (value: unknown): void => {
+          void decoder.accept(value).then((frame) => {
+            if (frame?.type === 'control/ready') {
+              clientPort.off('message', receive)
+              decoder.dispose()
+              resolve()
+            }
+          }, reject)
+        }
+        clientPort.on('message', receive)
+        void sendVsCodeFrame(hello(), record => bridgePort.send(record)).catch(reject)
+      })
+      transport = new ProcessTransport(bridgePort, { responseTimeoutMs: 2_000 })
+      const slowPending = transport.fetch('/api', {
+        method: 'POST',
+        body: JSON.stringify({ type: 'client-request', rpcId: 'rpc-slow-1', method: 'slow/scandir', payload: {} }),
+      })
+      await slowEntered
+      const imResponse = await transport.fetch('/api', {
+        method: 'POST',
+        body: JSON.stringify({ type: 'client-request', rpcId: 'rpc-im-1', method: 'desktopIm/list', payload: {} }),
+      })
+      const imBody = await imResponse.json() as { rpcId: string; result: { ok: boolean; value: Array<{ channel: string }> } }
+      expect(imBody).toEqual({
+        type: 'server-response',
+        rpcId: 'rpc-im-1',
+        result: {
+          ok: true,
+          value: [
+            { channel: 'feishu', enabled: false },
+            { channel: 'dingtalk', enabled: false },
+          ],
+        },
+      })
+      releaseSlow.resolve(undefined)
+      await slowPending
+    } finally {
+      transport?.dispose()
+      await gateway.dispose()
+      await channel.dispose()
+      clientPort.disconnect()
+      hostPort.disconnect()
+      uplink.destroy()
+      downlink.destroy()
+    }
   })
 })

@@ -26,10 +26,29 @@ export interface ImSettingsActions {
   confirmPairing(this: void, channel: ImChannel, input: ConfirmPairingInput): Promise<ImSnapshot>
   participantRoomStatus?(this: void, signal?: AbortSignal): Promise<{ readonly configured: boolean }>
 }
+/** Browser-safe failure categories surfaced when loading IM settings fails. */
+export type ImLoadFailure = 'ownership-busy' | 'bootstrap-failed' | 'timeout' | 'failed'
+
+/** Safe typed error carrying a closed failure category from the Client RPC layer. */
+export class DesktopImActionError extends Error {
+  /**
+   * @param reason - Redacted failure category mapped to localized copy.
+   */
+  constructor(readonly reason: ImLoadFailure) {
+    super('Desktop IM operation failed')
+  }
+}
+
 /** Section injection, separate from locale/runtime props. */
 export interface ImSettingsInjected { actions: ImSettingsActions }
 type Translation = (key: ImLocaleKey) => string
 const failureKeys = { startup: 'failureStartup', delivery: 'failureDelivery', storage: 'failureStorage', shutdown: 'failureShutdown' } as const
+const loadFailureKeys: Record<ImLoadFailure, ImLocaleKey> = {
+  'ownership-busy': 'loadOwnershipBusy',
+  'bootstrap-failed': 'loadBootstrapFailed',
+  timeout: 'loadTimeout',
+  failed: 'failed',
+}
 const blank: ConnectionConfig = { appId: '', tenantId: '', chatId: '', senderId: '', cwd: '', provider: '', model: '' }
 
 /**
@@ -39,7 +58,7 @@ const blank: ConnectionConfig = { appId: '', tenantId: '', chatId: '', senderId:
  */
 export function ImSettings({ actions, t }: ImSettingsInjected & PropsLocale<'desktop-im'>) {
   const [rows, setRows] = useState<ImSnapshot[]>()
-  const [failed, setFailed] = useState(false)
+  const [loadFailure, setLoadFailure] = useState<ImLoadFailure | null>(null)
   const [retry, setRetry] = useState(0)
   const [residentConfigured, setResidentConfigured] = useState(false)
   const listening = rows?.some(row => row.pairing?.status === 'listening') === true
@@ -61,8 +80,12 @@ export function ImSettings({ actions, t }: ImSettingsInjected & PropsLocale<'des
     const refresh = async () => {
       try {
         const result = await actions.list(lifetime.signal)
-        if (!lifetime.signal.aborted) { setRows(result); setFailed(false) }
-      } catch (_error) { if (!lifetime.signal.aborted) setFailed(true) }
+        if (!lifetime.signal.aborted) { setRows(result); setLoadFailure(null) }
+      } catch (error) {
+        if (!lifetime.signal.aborted) {
+          setLoadFailure(error instanceof DesktopImActionError ? error.reason : 'failed')
+        }
+      }
       if (!lifetime.signal.aborted) {
         timer = setTimeout(() => { void refresh() }, listeningRef.current ? 1000 : 3000)
       }
@@ -80,7 +103,7 @@ export function ImSettings({ actions, t }: ImSettingsInjected & PropsLocale<'des
       timer = setTimeout(async () => {
         try {
           const result = await actions.list(lifetime.signal)
-          if (!lifetime.signal.aborted) { setRows(result); setFailed(false) }
+          if (!lifetime.signal.aborted) { setRows(result); setLoadFailure(null) }
         } catch (_error) {
           // Main refresh loop reports persistent failures.
         }
@@ -98,8 +121,13 @@ export function ImSettings({ actions, t }: ImSettingsInjected & PropsLocale<'des
       <p>{t('residentNotice')}</p>
       {residentConfigured && <p role="status">{t('residentConfigured')}</p>}
     </div>
-    {failed && <div role="alert">{t('failed')} <button type="button" onClick={() => { setRetry(value => value + 1) }}>{t('retry')}</button></div>}
-    {!rows && !failed && <div role="status" aria-label={t('loading')} className={css.spinner} />}
+    {loadFailure !== null && (
+      <div role="alert">
+        {t(loadFailureKeys[loadFailure])}{' '}
+        <button type="button" onClick={() => { setLoadFailure(null); setRetry(value => value + 1) }}>{t('retry')}</button>
+      </div>
+    )}
+    {!rows && loadFailure === null && <div role="status" aria-label={t('loading')} className={css.spinner} />}
     {rows?.map(row => <ChannelCard key={row.channel} row={row} actions={actions} t={t}
       onChange={(updated) => {
         setRows(previous => previous?.map(item => item.channel === updated.channel ? updated : item))

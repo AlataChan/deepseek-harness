@@ -2,6 +2,7 @@
 /** Verify IM settings discovery and configuration against an explicit installed runtime, without platform calls. */
 import assert from 'node:assert/strict'
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { DatabaseSync } from 'node:sqlite'
 import { isAbsolute, join, resolve, win32 } from 'node:path'
 import { tmpdir } from 'node:os'
 import { fileURLToPath } from 'node:url'
@@ -94,11 +95,24 @@ export async function verifyInstalledImSettings(target) {
     )
     assert(!existsSync(join(profile, 'im', 'feishu')), 'Saving must not create a channel runtime')
     await runner.stop()
-    runner = new InstalledCompanionRunner(bundle, home, workspace)
-    await runner.start({ offline: process.platform === 'darwin' })
+    // Simulate a lingering companion holding ownership.sqlite during cold restart,
+    // verify structured desktopIm/ownership-busy refusal, then verify in-place recovery once released.
+    const externalLock = new DatabaseSync(join(profile, 'im', 'ownership.sqlite'))
+    try {
+      externalLock.exec('PRAGMA busy_timeout=0; BEGIN EXCLUSIVE;')
+      runner = new InstalledCompanionRunner(bundle, home, workspace)
+      await runner.start({ offline: process.platform === 'darwin' })
+      await assert.rejects(
+        call('list'),
+        error => typeof error === 'object' && error !== null && 'code' in error && error.code === 'desktopIm/ownership-busy',
+        'Blocked ownership.sqlite bootstrap must fail loudly with desktopIm/ownership-busy',
+      )
+    } finally {
+      externalLock.close()
+    }
     const restarted = await call('list')
     assert(restarted.every(row => row.enabled === false && row.secretConfigured === true && row.config?.appId === 'synthetic-app'))
-    console.log('READY: installed IM settings discovery, redaction, saved OFF state, invalid-channel refusal and cold restart passed')
+    console.log('READY: installed IM settings discovery, redaction, saved OFF state, invalid-channel refusal, blocked-ownership recovery and cold restart passed')
   } finally {
     await runner?.stop()
     rmSync(root, { recursive: true, force: true })
