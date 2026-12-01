@@ -1,0 +1,31 @@
+# Bilingual-pair consistency record for 2026-12-01-octopus-local-cloud-upgrade.md (docs/i18n/README.md): per heading
+# section, a hash of its English and Chinese blocks outside code blocks and generated regions.
+# After editing either side, bring the other along and re-record with:
+#   pnpm run verify-translation-pairing --write docs/plans/2026-12-01-octopus-local-cloud-upgrade.md
+/octopus-upgrade-plan-for-local-authoring-resident-im-and-desktop-operation:
+  en: dbac61fec1e85a88
+  zh: 4ead8451d6daadbd
+/octopus-upgrade-plan-for-local-authoring-resident-im-and-desktop-operation/first-user-and-release-decision:
+  en: 4d761a9a6fe26b7d
+  zh: 44408c8260d46d4c
+/octopus-upgrade-plan-for-local-authoring-resident-im-and-desktop-operation/starting-point-and-implementation-owners:
+  en: bb6287a744046d6b
+  zh: 8fd8f1e662acc86c
+/octopus-upgrade-plan-for-local-authoring-resident-im-and-desktop-operation/1-freeze-the-desktop-to-linux-release-format:
+  en: 796e5549d101159f
+  zh: b0b7807acdc34d17
+/octopus-upgrade-plan-for-local-authoring-resident-im-and-desktop-operation/2-prepare-the-resident-service-and-enroll-the-first-administrator:
+  en: b2ad530d8f0ad1fa
+  zh: c3ae4c2415a2e3a0
+/octopus-upgrade-plan-for-local-authoring-resident-im-and-desktop-operation/3-publish-and-bind-feishu-without-double-delivery:
+  en: cb4239778875930e
+  zh: 31fe6950cb8f668d
+/octopus-upgrade-plan-for-local-authoring-resident-im-and-desktop-operation/4-observe-a-cloud-run-and-continue-locally:
+  en: 80497c745c63f790
+  zh: e5ea8ac716b8c5e5
+/octopus-upgrade-plan-for-local-authoring-resident-im-and-desktop-operation/5-qualify-cua-as-an-optional-local-backend:
+  en: 2cd597375d612838
+  zh: af5843e08cf8adf2
+/octopus-upgrade-plan-for-local-authoring-resident-im-and-desktop-operation/delivery-sequence-and-pilot-acceptance:
+  en: 40ec5fff4d94ffc8
+  zh: cec195750b8b5662
