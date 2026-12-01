@@ -31,7 +31,7 @@ octopus_DSH desktop also seeds this package from [scripts/desktop-profile-plugin
 
 ### Dispatch a standing institution squad
 
-The Hero row occupies `conversation.hero.agentTeam` and lists the Document, Case, and Comms squads. Selecting a squad starts a new task session in the selected workspace. When no workspace is selected, the Host gives the task a private temporary directory. Open earlier tasks from the owning workspace’s session list. The seat dropdown displays the saved provider and model, Follow coordinator, or Unset. Member details display the next route and, when available, the last route actually used.
+The Hero row occupies `conversation.hero.agentTeam` and lists the Document, Case, and Comms squads. Selecting a squad starts a new task session in the selected workspace and forwards the active blank Hero session so the new Lead inherits its selected provider, model, and reasoning effort. When no workspace is selected, the Host gives the task a private temporary directory. Open earlier tasks from the owning workspace’s session list. Seats without an explicit route default to Follow coordinator; saved fixed or legacy routes remain visible with explicit per-seat and squad-level recovery back to Follow coordinator, and unavailable-route rejections expand Roster seats directly to the recovery controls. Member details display the next route (including reasoning effort when present) and, when available, the last route actually used.
 
 ### Inspect and navigate the roster
 

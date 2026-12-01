@@ -274,6 +274,8 @@ export interface InstitutionSeatView {
   readonly duty: string
   /** Explicit route mode when known (`follow_coordinator` or `fixed`). */
   readonly mode?: InstitutionSeatRouteMode
+  /** True when the catalog holds a saved `provider`+`model` entry without an explicit `mode`. */
+  readonly legacyRouteOverride?: boolean
   /** Seat provider override from the adopted seat or coherent catalog/effective route. */
   readonly provider?: string
   /** Seat model override from the adopted seat or coherent catalog/effective route. */
@@ -356,6 +358,8 @@ export interface EnsureInstitutionSquadRequest {
 export interface StartInstitutionTaskRequest {
   readonly squadId: InstitutionSquadId
   readonly workspaceId?: string
+  /** Optional blank Hero Session id whose active model selection should seed the new Lead. */
+  readonly sourceSessionId?: SessionId
 }
 
 /** Request to authorize opening a historical institution squad in a workspace. */

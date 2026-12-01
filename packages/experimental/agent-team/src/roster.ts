@@ -614,6 +614,8 @@ export class TeamRoster {
     live: Agent | undefined,
     root: Agent,
   ): string | undefined {
+    const liveCurrent = live?.model.current()
+    if (liveCurrent !== undefined) return liveCurrent.model
     if (live?.options.model !== undefined) return live.options.model
     if (member.model !== undefined) return member.model
     const session = live?.session ?? this.ctx.sessions.get(member.id)
@@ -629,11 +631,20 @@ export class TeamRoster {
       if (fromHeader !== undefined) return fromHeader
     }
     // Fork without an explicit child route reuses the Lead route for KV-cache prefix reuse.
-    if (member.context === 'fork') return root.options.model
+    if (member.context === 'fork') return root.model.current()?.model ?? root.options.model
     return undefined
   }
 
   private routeFromAgent(agent: Agent, source: string): TeamRouteInfo | undefined {
+    const current = agent.model.current()
+    if (current !== undefined) {
+      return {
+        provider: current.provider,
+        model: current.model,
+        ...(current.reasoningEffort === undefined ? {} : { reasoningEffort: String(current.reasoningEffort) }),
+        source,
+      }
+    }
     if (agent.options.provider === undefined || agent.options.model === undefined) return undefined
     return {
       provider: agent.options.provider,

@@ -4,10 +4,12 @@ import { readFile } from 'node:fs/promises'
 import { extname, isAbsolute, relative, resolve as resolvePath } from 'node:path'
 import { Context, Service } from '@deepseek-ai/cordis'
 import z from '@deepseek-ai/schemastery'
-import type { Agent } from '@deepseek-ai/dsh-agent'
+import type { Agent, AgentOptions } from '@deepseek-ai/dsh-agent'
 import { ReasoningEffortId } from '@deepseek-ai/dsh-llm'
+import type { LlmCallConfig } from '@deepseek-ai/dsh-llm'
 import type {} from '@deepseek-ai/dsh-fs'
 import { SessionId } from '@deepseek-ai/dsh-session'
+import type { Session } from '@deepseek-ai/dsh-session'
 import type { ProjectionHandle } from '@deepseek-ai/dsh-session-projection'
 import type {} from '@deepseek-ai/dsh-session-persistence'
 import { Remote, TypertRemoteService } from '@deepseek-ai/dsh-typert-protocol'
@@ -130,6 +132,19 @@ function positiveLimit(name: string, value: number): number {
   return value
 }
 
+/** Return true when the latest recorded `model/selection` on a session is an explicit user override. */
+function hasExplicitModelSelection(session: Session): boolean {
+  // oxlint-disable-next-line typescript/no-deprecated -- Scanning attached session suffix for explicit model/selection origin.
+  const events = session.snapshotEvents(session.inheritedEventCount)
+  for (let i = events.length - 1; i >= 0; i--) {
+    const event = events[i]
+    if (event?.type === 'model/selection') {
+      return event.data.origin !== 'inherited'
+    }
+  }
+  return false
+}
+
 /** Agent Teams service backed by the exact live Lead Session log. */
 export class TeamService extends TypertRemoteService {
   static inject = ['agents', 'sessions', 'sessionPersistence', 'sessionProjections', 'subagents']
@@ -150,6 +165,15 @@ export class TeamService extends TypertRemoteService {
   private readonly institutionFreshProvider: string
   private standingLeadBySession = new Map<string, InstitutionSquadId>()
   private readonly taskSquadBySession = new Map<string, InstitutionSquadId>()
+  private readonly catalogSeats = new Map<
+    InstitutionSquadId,
+    Readonly<Record<string, NonNullable<InstitutionCatalogFile['seats'][InstitutionSquadId]>[string]>>
+  >()
+  private readonly taskSeatBindings = new Map<
+    string,
+    Readonly<Record<string, NonNullable<InstitutionCatalogFile['seats'][InstitutionSquadId]>[string]>>
+  >()
+  private readonly initialCatalogLoad: Promise<void>
 
   private readonly activity: TeamActivity
   private readonly lifecycle: TeamRuntimeLifecycle
@@ -188,7 +212,7 @@ export class TeamService extends TypertRemoteService {
     this.roster = new TeamRoster(ctx, this.journal, this.lifecycle, this.config.maxMembers, {
       readExecution: session => this.memberExecutionProjection?.stateOf(session),
       onColdWarmed: (teamId) => { this.activity.notify(teamId) },
-      resolveMember: (sessionId, role, root) => this.governanceProvider?.resolveMemberRoute?.(sessionId, role, root),
+      resolveMember: (sessionId, role, root) => this.resolveRosterMember(sessionId, role, root),
     })
     this.attribution = new TeamAttribution(this.roster)
     this.mailbox = new TeamMailbox(
@@ -210,8 +234,23 @@ export class TeamService extends TypertRemoteService {
         || event.type === 'turn/end'
         || event.type === 'user/message'
         || event.type === 'request/header'
+        || event.type === 'model/selection'
       ) {
         this.roster.invalidateCold(session.id)
+      }
+      if (event.type === 'model/selection' || event.type === 'request/header') {
+        const liveLead = this.ctx.agents.get(session.id)
+        if (liveLead !== undefined && this.standingSquadFor(liveLead) !== undefined) {
+          this.syncLeadFollowingTeammates(liveLead)
+        }
+      } else if (event.type === 'turn/end') {
+        const liveChild = this.ctx.agents.get(session.id)
+        if (liveChild !== undefined) {
+          const membership = this.roster.tryMembership(liveChild)
+          if (membership?.role === 'teammate') {
+            this.syncFollowCoordinatorSeat(membership.root, liveChild, membership.name, true)
+          }
+        }
       }
     })
     ctx.on('fs/observed', (target, observation, actor, operation) => {
@@ -222,11 +261,20 @@ export class TeamService extends TypertRemoteService {
       return Promise.resolve(enriched === undefined ? next() : enriched)
     })
     ctx.on('agent/created', ({ agent }) => {
+      const membership = this.roster.tryMembership(agent)
+      if (membership?.role === 'teammate') {
+        this.syncFollowCoordinatorSeat(membership.root, agent, membership.name)
+      }
       this.scheduleRecovery(agent)
     })
     ctx.on('agent/status', ({ agent }) => {
       const membership = this.roster.tryMembership(agent)
-      if (membership !== undefined) this.activity.notify(membership.id)
+      if (membership !== undefined) {
+        if (membership.role === 'teammate' && agent.status === 'idle') {
+          this.syncFollowCoordinatorSeat(membership.root, agent, membership.name)
+        }
+        this.activity.notify(membership.id)
+      }
     })
     this.runtimeLifecycleEffect = ctx.effect(async () => {
       const handle = await ctx.root.sessionProjections.register(teamProjectionDefinition)
@@ -270,7 +318,7 @@ export class TeamService extends TypertRemoteService {
       }
     }, 'agentTeams.runtimeLifecycle()')
     for (const agent of ctx.agents.list()) this.scheduleRecovery(agent)
-    void this.institutionCatalog.read().then(
+    this.initialCatalogLoad = this.institutionCatalog.read().then(
       (file) => {
         this.rememberStandingLeads(file)
       },
@@ -280,9 +328,12 @@ export class TeamService extends TypertRemoteService {
     )
   }
 
-  /** Await dual root projection registration so partial-acquisition faults surface to Cordis. */
+  /**
+   * Await dual root projection registration and initial catalog hydration so cold
+   * restarts know standing/task Leads before first resume.
+   */
   protected async [Service.init](): Promise<void> {
-    await this.runtimeLifecycleEffect
+    await Promise.all([this.runtimeLifecycleEffect, this.initialCatalogLoad])
   }
 
   /**
@@ -300,9 +351,12 @@ export class TeamService extends TypertRemoteService {
       this.taskSquadBySession.set(sessionId, squadId)
     }
     this.standingLeadBySession.clear()
+    this.catalogSeats.clear()
     for (const squad of INSTITUTION_SQUADS) {
       const lead = file.leads[squad.id]
       if (lead !== undefined) this.standingLeadBySession.set(lead, squad.id)
+      const seats = file.seats[squad.id]
+      if (seats !== undefined) this.catalogSeats.set(squad.id, seats)
     }
   }
 
@@ -540,12 +594,28 @@ export class TeamService extends TypertRemoteService {
    */
   @Remote('updateInstitutionSeat')
   async remoteUpdateInstitutionSeat(request: UpdateInstitutionSeatRequest): Promise<InstitutionSquadView[]> {
-    requireInstitutionSeat(requireInstitutionSquad(request.squadId), request.name)
-    applySeatUpdate(await this.institutionCatalog.read(), request)
+    const squad = requireInstitutionSquad(request.squadId)
+    requireInstitutionSeat(squad, request.name)
+    const preview = applySeatUpdate(await this.institutionCatalog.read(), request)
+    const nextBinding = preview.seats[squad.id]?.[request.name]
+    if (
+      nextBinding !== undefined
+      && nextBinding.mode !== 'follow_coordinator'
+      && nextBinding.provider !== undefined
+      && nextBinding.model !== undefined
+    ) {
+      await this.validateConfiguredSeatRoutes(squad, { [request.name]: nextBinding })
+    }
     if (this.governanceProvider?.authorizeSeatUpdate !== undefined) {
       await this.governanceProvider.authorizeSeatUpdate(request)
     }
-    await this.institutionCatalog.update(file => applySeatUpdate(file, request))
+    const updated = await this.institutionCatalog.update(file => applySeatUpdate(file, request))
+    this.rememberStandingLeads(updated)
+    const standingLeadId = updated.leads[squad.id]
+    if (standingLeadId !== undefined) {
+      const liveLead = this.ctx.agents.get(SessionId(standingLeadId))
+      if (liveLead !== undefined) this.syncLeadFollowingTeammates(liveLead)
+    }
     return await this.listInstitutionSquads(request.workspaceId)
   }
 
@@ -804,12 +874,15 @@ export class TeamService extends TypertRemoteService {
     const current = await this.institutionCatalog.read()
     const savedSeats = await governance.taskSeatBindings?.(squad.id)
     const bindings = { ...current.seats[squad.id], ...savedSeats }
-    const lead = await governance.createTaskSession(request.workspaceId)
-    await this.institutionCatalog.update(file => ({
+    await this.validateConfiguredSeatRoutes(squad, bindings)
+    const lead = await governance.createTaskSession(request.workspaceId, request.sourceSessionId)
+    const updated = await this.institutionCatalog.update(file => ({
       ...file,
       taskSquads: { ...file.taskSquads, [lead.session.id]: squad.id },
     }))
+    this.rememberStandingLeads(updated)
     this.taskSquadBySession.set(lead.session.id, squad.id)
+    this.taskSeatBindings.set(lead.session.id, bindings)
     await this.provisionInstitutionSeats(lead, squad, bindings)
     return { sessionId: lead.session.id, squadId: squad.id, members: this.listMembers(lead) }
   }
@@ -868,6 +941,26 @@ export class TeamService extends TypertRemoteService {
     if (this.governanceProvider?.authorizeEnsure !== undefined) {
       await this.governanceProvider.authorizeEnsure(caller, squad.id, request.workspaceId, request.workspacePath)
     }
+    const existingNames = new Set(
+      this.listMembers(caller)
+        .filter(member => member.role === 'teammate')
+        .map(member => member.name),
+    )
+    const previewFile = await this.institutionCatalog.read()
+    let previewUpdated = previewFile
+    if (request.seats !== undefined) {
+      for (const seat of request.seats) {
+        requireInstitutionSeat(squad, seat.name)
+        previewUpdated = applySeatUpdate(previewUpdated, {
+          squadId: squad.id,
+          name: seat.name,
+          ...(seat.mode === undefined ? {} : { mode: seat.mode }),
+          ...(seat.provider === undefined ? {} : { provider: seat.provider }),
+          ...(seat.model === undefined ? {} : { model: seat.model }),
+        })
+      }
+    }
+    await this.validateConfiguredSeatRoutes(squad, previewUpdated.seats[squad.id] ?? {}, existingNames)
     const catalog = await this.institutionCatalog.transact(async (current) => {
       if (current.taskSquads?.[caller.session.id] !== undefined) {
         throw new TeamError('a task session cannot replace the historical Lead', 'TEAM_INSTITUTION_REBIND_FORBIDDEN')
@@ -925,25 +1018,33 @@ export class TeamService extends TypertRemoteService {
         .filter(member => member.role === 'teammate')
         .map(member => member.name),
     )
+    const leadSelection = this.resolveLeadSelection(caller)
     for (const seat of squad.seats) {
       if (existing.has(seat.name)) continue
       const binding = bindings[seat.name]
-      const agentOptions =
+      const followLead =
         binding === undefined
-          ? undefined
-          : binding.mode === 'follow_coordinator'
-            ? caller.options.provider !== undefined && caller.options.model !== undefined
-              ? { provider: caller.options.provider, model: caller.options.model }
-              : undefined
-            : binding.provider !== undefined && binding.model !== undefined
-              ? {
-                provider: binding.provider,
-                model: binding.model,
-                ...(binding.reasoningEffort === undefined
-                  ? {}
-                  : { reasoningEffort: ReasoningEffortId(binding.reasoningEffort) }),
-              }
-              : undefined
+        || binding.mode === 'follow_coordinator'
+        || (binding.provider === undefined && binding.model === undefined)
+      const agentOptions: AgentOptions | undefined = followLead
+        ? leadSelection !== undefined
+          ? {
+            provider: leadSelection.provider,
+            model: leadSelection.model,
+            ...(leadSelection.reasoningEffort === undefined
+              ? {}
+              : { reasoningEffort: leadSelection.reasoningEffort }),
+          }
+          : undefined
+        : binding.provider !== undefined && binding.model !== undefined
+          ? {
+            provider: binding.provider,
+            model: binding.model,
+            ...(binding.reasoningEffort === undefined
+              ? {}
+              : { reasoningEffort: ReasoningEffortId(binding.reasoningEffort) }),
+          }
+          : undefined
       await this.spawnTeammate(caller, {
         name: seat.name,
         description: `${seat.title}：${seat.duty}`,
@@ -953,6 +1054,166 @@ export class TeamService extends TypertRemoteService {
         ...(agentOptions === undefined ? {} : { agentOptions }),
         signal: this.lifecycle.signal,
       })
+    }
+  }
+
+  private resolveLeadSelection(lead: Agent): {
+    readonly provider: string
+    readonly model: string
+    readonly reasoningEffort?: ReasoningEffortId
+  } | undefined {
+    const current = lead.model.current()
+    if (current !== undefined) {
+      return {
+        provider: current.provider,
+        model: current.model,
+        ...(current.reasoningEffort === undefined ? {} : { reasoningEffort: current.reasoningEffort }),
+      }
+    }
+    const headerConfig = lead.session.requestHeader()?.config
+    if (headerConfig !== undefined) {
+      return {
+        provider: headerConfig.provider,
+        model: headerConfig.model,
+        ...(headerConfig.reasoningEffort === undefined ? {} : { reasoningEffort: headerConfig.reasoningEffort }),
+      }
+    }
+    if (lead.options.provider !== undefined && lead.options.model !== undefined) {
+      return {
+        provider: lead.options.provider,
+        model: lead.options.model,
+        ...(lead.options.reasoningEffort === undefined ? {} : { reasoningEffort: lead.options.reasoningEffort }),
+      }
+    }
+    return undefined
+  }
+
+  private isSeatFollowingCoordinator(root: Agent, seatName: string): boolean {
+    const squad = this.standingSquadFor(root)
+    if (squad === undefined) return false
+    const bindings = this.taskSeatBindings.get(root.session.id) ?? this.catalogSeats.get(squad.id)
+    const binding = bindings?.[seatName]
+    if (binding === undefined) return true
+    if (binding.mode === 'follow_coordinator') return true
+    return binding.provider === undefined && binding.model === undefined
+  }
+
+  private syncFollowCoordinatorSeat(
+    root: Agent,
+    child: Agent,
+    seatName: string,
+    afterTurnEnd: boolean = false,
+  ): void {
+    if (!afterTurnEnd && child.status === 'running') return
+    if (this.governanceProvider?.resolveMemberRoute?.(child.id, 'teammate', root)?.nextRoute !== undefined) return
+    if (!this.isSeatFollowingCoordinator(root, seatName)) return
+    if (child.model.origin() === 'explicit') return
+    const leadSelection = this.resolveLeadSelection(root)
+    if (leadSelection === undefined) return
+    child.model.select(leadSelection, 'inherited')
+  }
+
+  private syncLeadFollowingTeammates(root: Agent): void {
+    if (this.standingSquadFor(root) === undefined) return
+    const membership = this.roster.tryMembership(root)
+    if (membership?.role !== 'lead') return
+    for (const member of this.journal.state(root).members) {
+      if (member.phase !== 'active') continue
+      const child = this.ctx.agents.get(member.id)
+      if (child !== undefined && child.status !== 'running') {
+        this.syncFollowCoordinatorSeat(root, child, member.name)
+      }
+    }
+    this.activity.notify(TeamId(root.id))
+  }
+
+  private resolveRosterMember(
+    sessionId: SessionId,
+    role: 'lead' | 'teammate',
+    root: Agent,
+  ): {
+    readonly nextRoute?: TeamRouteInfo
+    readonly appearance?: TeamProfileAppearance
+  } | undefined {
+    const gov = this.governanceProvider?.resolveMemberRoute?.(sessionId, role, root)
+    if (gov?.nextRoute !== undefined || role !== 'teammate') return gov
+    if (this.standingSquadFor(root) === undefined) return gov
+    const member = this.journal.state(root).members.find(candidate => candidate.id === sessionId)
+    if (member === undefined || !this.isSeatFollowingCoordinator(root, member.name)) return gov
+    const live = this.ctx.agents.get(sessionId)
+    if (live?.model.origin() === 'explicit') return gov
+    const session = live?.session ?? this.ctx.sessions.get(sessionId)
+    if (session !== undefined && hasExplicitModelSelection(session)) return gov
+    const leadSel = this.resolveLeadSelection(root)
+    if (leadSel === undefined) return gov
+    return {
+      ...(gov === undefined ? {} : gov),
+      nextRoute: {
+        provider: leadSel.provider,
+        model: leadSel.model,
+        ...(leadSel.reasoningEffort === undefined ? {} : { reasoningEffort: String(leadSel.reasoningEffort) }),
+        source: 'follow_coordinator',
+      },
+    }
+  }
+
+  private async validateConfiguredSeatRoutes(
+    squad: InstitutionSquadDefinition,
+    bindings: NonNullable<InstitutionCatalogFile['seats'][InstitutionSquadId]>,
+    skipNames?: ReadonlySet<string>,
+  ): Promise<void> {
+    const llm = this.ctx.get('llm')
+    if (llm === undefined) return
+    const configurableProviders = new Set(llm.listConfigurableProviders().map(item => item.provider))
+    const advertisedCache = new Map<string, readonly { readonly id: string }[]>()
+    const failures: string[] = []
+    for (const seat of squad.seats) {
+      if (skipNames?.has(seat.name)) continue
+      const binding = bindings[seat.name]
+      if (
+        binding === undefined
+        || binding.mode === 'follow_coordinator'
+        || (binding.provider === undefined && binding.model === undefined)
+      ) {
+        continue
+      }
+      if (binding.provider === undefined || binding.model === undefined) {
+        failures.push(`${seat.name} (${seat.title}): incomplete route`)
+        continue
+      }
+      const routeText = `${binding.provider}/${binding.model}`
+      const callConfig: LlmCallConfig = {
+        provider: binding.provider,
+        model: binding.model,
+        ...(binding.reasoningEffort === undefined
+          ? {}
+          : { reasoningEffort: ReasoningEffortId(binding.reasoningEffort) }),
+      }
+      try {
+        await llm.resolveCallConfig(callConfig, this.lifecycle.signal)
+      } catch (error: unknown) {
+        failures.push(`${seat.name} (${seat.title}) [${routeText}]: ${errorMessage(error)}`)
+        continue
+      }
+      try {
+        let advertised = advertisedCache.get(binding.provider)
+        if (advertised === undefined) {
+          advertised = await llm.listModels(binding.provider)
+          advertisedCache.set(binding.provider, advertised)
+        }
+        const requiresCatalogMatch = configurableProviders.has(binding.provider) || advertised.length > 0
+        if (requiresCatalogMatch && !advertised.some(candidate => candidate.id === binding.model)) {
+          failures.push(`${seat.name} (${seat.title}) [${routeText}]: model is not currently available`)
+        }
+      } catch (error: unknown) {
+        failures.push(`${seat.name} (${seat.title}) [${routeText}]: ${errorMessage(error)}`)
+      }
+    }
+    if (failures.length > 0) {
+      throw new TeamError(
+        `Unavailable seat route(s) for squad "${squad.id}": ${failures.join('; ')}. Open 编制座位 (Roster seats) to reset affected seats to 跟随协调员 (Follow coordinator) or choose an available model.`,
+        'TEAM_ROUTE_UNAVAILABLE',
+      )
     }
   }
 

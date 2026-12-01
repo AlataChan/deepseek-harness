@@ -10,32 +10,28 @@
         - code: archivist
         - text: Archivist Model
         - combobox "Model":
-          - option "Unset (current default)" [selected]
-          - option "Follow coordinator"
+          - option "Follow coordinator" [selected]
           - option "DeepSeek / DeepSeek-V4-Flash"
           - option "DeepSeek / DeepSeek-V4-Flash-Vision-Exp"
       - listitem:
         - code: drafter
         - text: Drafter Model
         - combobox "Model":
-          - option "Unset (current default)" [selected]
-          - option "Follow coordinator"
+          - option "Follow coordinator" [selected]
           - option "DeepSeek / DeepSeek-V4-Flash"
           - option "DeepSeek / DeepSeek-V4-Flash-Vision-Exp"
       - listitem:
         - code: metric-checker
         - text: Metric checker Model
         - combobox "Model":
-          - option "Unset (current default)" [selected]
-          - option "Follow coordinator"
+          - option "Follow coordinator" [selected]
           - option "DeepSeek / DeepSeek-V4-Flash"
           - option "DeepSeek / DeepSeek-V4-Flash-Vision-Exp"
       - listitem:
         - code: reviewer
         - text: Reviewer Model
         - combobox "Model":
-          - option "Unset (current default)" [selected]
-          - option "Follow coordinator"
+          - option "Follow coordinator" [selected]
           - option "DeepSeek / DeepSeek-V4-Flash"
           - option "DeepSeek / DeepSeek-V4-Flash-Vision-Exp"
     - button "New task →"

@@ -279,7 +279,7 @@ describe('InstitutionSquads', () => {
 
     fireEvent.click(screen.getAllByText('编制座位')[0]!)
     const combos = screen.getAllByRole('combobox')
-    expect((combos[0] as HTMLSelectElement).value).toBe('__unset__')
+    expect((combos[0] as HTMLSelectElement).value).toBe('')
     expect((combos[1] as HTMLSelectElement).value).toBe('legacy-provider:removed-model')
     expect(screen.getByText(/未知/)).toBeTruthy()
     expect(screen.getByText(/freellmapi \/ auto/)).toBeTruthy()
@@ -479,5 +479,118 @@ describe('InstitutionSquads', () => {
     expect(caseCard.textContent).toContain('2 个座位')
     expect(Array.from(caseCard.querySelectorAll('img[data-room-character]'))
       .map(img => img.getAttribute('data-room-character'))).toEqual(['curl', 'bob'])
+  })
+
+  it('defaults unset seats to 跟随协调员, offers per-seat and team-level legacy recovery, forwards sourceSessionId, and opens 编制座位 on route rejection', async () => {
+    const legacyRow: InstitutionSquadView = {
+      id: 'document',
+      displayName: '文书组',
+      displayNameEn: 'Document squad',
+      established: false,
+      seats: [
+        {
+          name: 'archivist',
+          title: '资料员',
+          titleEn: 'Archivist',
+          duty: 'duty',
+          legacyRouteOverride: true,
+          provider: 'legacy-prov',
+          model: 'stale-403',
+          catalogRoute: { provider: 'legacy-prov', model: 'stale-403' },
+        },
+        {
+          name: 'drafter',
+          title: '文书员',
+          titleEn: 'Drafter',
+          duty: 'duty',
+          mode: 'fixed',
+          provider: 'mock',
+          model: 'fast',
+          nextRoute: { provider: 'mock', model: 'fast', reasoningEffort: 'high' },
+        },
+        {
+          name: 'metric-checker',
+          title: '指标核对员',
+          titleEn: 'Metric checker',
+          duty: 'duty',
+          mode: 'follow_coordinator',
+        },
+      ],
+    }
+
+    const updateSeat = vi.fn((request: { squadId: string; name: string; mode?: string }) => remoteOk([{
+      ...legacyRow,
+      seats: legacyRow.seats.map(seat => (
+        seat.name === request.name && request.mode === 'follow_coordinator'
+          ? { name: seat.name, title: seat.title, titleEn: seat.titleEn, duty: seat.duty, mode: 'follow_coordinator' as const }
+          : seat
+      )),
+    }]))
+    const startTask = vi.fn<InstitutionSquadsInjected['startTask']>()
+      .mockResolvedValueOnce({
+        ok: false,
+        error: new RemoteError(
+          'gateway/internal',
+          'Unavailable seat route(s) for squad "document": archivist (资料员) [legacy-prov/stale-403]',
+          {},
+        ),
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        value: { sessionId: LEAD, squadId: 'document', members: [] },
+      })
+    const openSession = vi.fn()
+    const homeSession = 'home-blank-session' as SessionId
+
+    const view = render(
+      <InstitutionSquads
+        {...props({ rows: [legacyRow], updateSeat, startTask, openSession })}
+        sessionId={homeSession}
+      />,
+    )
+    await waitFor(() => { expect(screen.getByText('文书组')).toBeTruthy() })
+
+    // 1. Clicking 派新任务 forwards sourceSessionId and auto-expands 编制座位 when route pre-flight rejects.
+    fireEvent.click(screen.getByRole('button', { name: '派新任务 →' }))
+    await waitFor(() => {
+      expect(screen.getByRole('alert').textContent).toContain('archivist')
+    })
+    expect(startTask).toHaveBeenCalledWith({
+      squadId: 'document',
+      workspaceId: WORKSPACE,
+      sourceSessionId: homeSession,
+    })
+
+    // 编制座位 auto-expanded showing legacy badge, unavailable hint, reasoningEffort, and recovery buttons.
+    expect(screen.getByText('旧保存路线')).toBeTruthy()
+    expect(screen.getByText(/mock \/ fast \(high\)/)).toBeTruthy()
+    const resetAllBtn = view.container.querySelector('[data-squad-reset-follow="document"]') as HTMLButtonElement
+    expect(resetAllBtn).not.toBeNull()
+    expect(view.container.querySelector('[data-seat-reset-follow="archivist"]')).not.toBeNull()
+    expect(view.container.querySelector('[data-seat-reset-follow="metric-checker"]')).toBeNull()
+
+    // 2. Per-seat recovery button sends explicit follow_coordinator update.
+    fireEvent.click(view.container.querySelector('[data-seat-reset-follow="archivist"]')!)
+    await waitFor(() => {
+      expect(updateSeat).toHaveBeenCalledWith({
+        squadId: 'document',
+        name: 'archivist',
+        mode: 'follow_coordinator',
+        workspaceId: WORKSPACE,
+      })
+    })
+
+    // 3. Team-level recovery button resets remaining overridden seat (`drafter`) without touching already-following seats.
+    updateSeat.mockClear()
+    fireEvent.click(view.container.querySelector('[data-squad-reset-follow="document"]')!)
+    await waitFor(() => {
+      expect(updateSeat).toHaveBeenCalledTimes(1)
+      expect(updateSeat).toHaveBeenCalledWith({
+        squadId: 'document',
+        name: 'drafter',
+        mode: 'follow_coordinator',
+        workspaceId: WORKSPACE,
+      })
+    })
   })
 })

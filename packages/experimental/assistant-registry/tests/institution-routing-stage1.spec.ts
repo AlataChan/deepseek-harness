@@ -16,6 +16,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { TeamId } from '@deepseek-ai/dsh-experimental-agent-team'
 import {
   LlmError,
+  ReasoningEffortId,
   type GenerateOptions,
   type LlmResolvedModelInfo,
   type StreamChunk,
@@ -387,8 +388,8 @@ describe('Octopus Institution Standing Team Routing (Stage 0 & Stage 1)', { time
       expect((await h2.assistants.listTeams(true))).toHaveLength(1)
       expect(await h2.assistants.listSeats(res1.team.id)).toHaveLength(4)
       for (const seat of await h2.assistants.listSeats(res1.team.id)) {
-        expect(seat.routeMode).toBe('fixed')
-        expect(seat.modelOverride).toEqual({ provider: 'mock', model: 'mock' })
+        expect(seat.routeMode).toBe('follow_coordinator')
+        expect(seat.modelOverride).toBeUndefined()
       }
       // Different operationId after commit still fails as already adopted.
       await expect(h2.assistants.adoptInstitutionSquad({
@@ -1494,6 +1495,286 @@ describe('Octopus Institution Standing Team Routing (Stage 0 & Stage 1)', { time
       // Workspace isolation still holds when all seats are retired.
       const allRetiredOther = (await h.ctx.agentTeams.listInstitutionSquads('ws-other')).find(row => row.id === 'document')!
       expect(allRetiredOther.activeRoster).toBeUndefined()
+    } finally {
+      await h.dispose()
+    }
+  })
+
+  it('defaults all three built-in squads to follow_coordinator, honors non-default Home route + reasoningEffort, follows live/cold Lead changes without breaking in-flight/explicit/fixed seats, and validates legacy routes before provisioning', async () => {
+    const storageRoot = mkdtempSync(join(tmpdir(), 'dsh-squad-follow-'))
+    const wsPath = mkdtempSync(join(tmpdir(), 'dsh-ws-squad-follow-'))
+    dirs.push(storageRoot, wsPath)
+
+    let releaseInFlight!: () => void
+    const inFlightGate = new Promise<void>((resolve) => { releaseInFlight = resolve })
+    let holdDrafterTurn = false
+    let drafterEnteredFlight!: () => void
+    const drafterInFlightStarted = new Promise<void>((resolve) => { drafterEnteredFlight = resolve })
+
+    class EffortRoutingAdapter extends MockAdapter {
+      readonly observed: Array<{
+        readonly provider: string
+        readonly model: string
+        readonly reasoningEffort?: string | undefined
+      }> = []
+
+      override resolveModel(provider: string, model: string): Promise<LlmResolvedModelInfo> {
+        if (model === 'stale-403' || provider === 'removed-prov') {
+          return Promise.reject(new LlmError(`Unavailable model ${provider}:${model}`, 'MODEL_NOT_FOUND'))
+        }
+        return Promise.resolve({
+          provider,
+          id: model,
+          name: model,
+          reasoning: {
+            efforts: [
+              { id: ReasoningEffortId('low'), name: 'Low' },
+              { id: ReasoningEffortId('high'), name: 'High' },
+            ],
+            defaultEffort: ReasoningEffortId('low'),
+          },
+        })
+      }
+
+      override async * stream(options: GenerateOptions): AsyncIterable<StreamChunk> {
+        this.requests.push(options)
+        this.observed.push({
+          provider: options.provider,
+          model: options.model,
+          ...(options.reasoningEffort === undefined ? {} : { reasoningEffort: String(options.reasoningEffort) }),
+        })
+        const lastUserText = JSON.stringify(options.messages.at(-1)?.content ?? [])
+        if (holdDrafterTurn && lastUserText.includes('hold-in-flight-drafter')) {
+          drafterEnteredFlight()
+          await inFlightGate
+        }
+        for (const chunk of textResponse(`ok:${options.provider}:${options.model}:${options.reasoningEffort ?? 'none'}`)) {
+          yield chunk
+        }
+      }
+    }
+
+    const adapter = new EffortRoutingAdapter([])
+    const h = await setupAssistantHarness(adapter, {}, { storageRoot, withCatalog: true, withAgentTeams: true })
+    try {
+      h.ctx.llm.registerAdapter(['provB', 'provC', 'provFixed', 'provExplicit'], adapter)
+      const workspaces = [
+        { id: 'ws-home', path: wsPath, title: 'Home Project', attachSession: async () => {} },
+      ]
+      const registry = h.ctx.get('workspaceRegistry')!
+      Object.assign(registry, {
+        list: () => workspaces,
+        get: (id: string) => workspaces.find(ws => ws.id === id),
+      })
+
+      // 1. All three built-in squads default to follow_coordinator for every seat without an explicit route.
+      const defaults = await h.ctx.agentTeams.listInstitutionSquads('ws-home')
+      expect(defaults.map(row => row.id)).toEqual(['document', 'case', 'comms'])
+      for (const row of defaults) {
+        for (const seat of row.seats) {
+          expect(seat.mode).toBe('follow_coordinator')
+          expect(seat.provider).toBeUndefined()
+          expect(seat.model).toBeUndefined()
+          expect(seat.legacyRouteOverride).toBeUndefined()
+        }
+      }
+
+      // 2. Seed four ambiguous legacy routes (no `mode`, only provider+model) on 文书组 like the user's real catalog.
+      //    Verify they are NOT silently erased, and pre-flight validation rejects `startInstitutionTask` BEFORE creating any Lead session.
+      await h.ctx.agentTeams.transactInstitutionCatalog(async file => ({
+        next: {
+          ...file,
+          seats: {
+            ...file.seats,
+            document: {
+              archivist: { provider: 'removed-prov', model: 'legacy-1' },
+              drafter: { provider: 'provB', model: 'stale-403' },
+              'metric-checker': { provider: 'provFixed', model: 'fixed-ok' },
+              reviewer: { provider: 'removed-prov', model: 'legacy-4' },
+            },
+          },
+        },
+        result: true,
+      }))
+      const withLegacy = (await h.ctx.agentTeams.listInstitutionSquads('ws-home')).find(r => r.id === 'document')!
+      expect(withLegacy.seats.find(s => s.name === 'archivist')).toMatchObject({
+        legacyRouteOverride: true,
+        provider: 'removed-prov',
+        model: 'legacy-1',
+      })
+      expect(withLegacy.seats.find(s => s.name === 'archivist')?.mode).toBeUndefined()
+
+      const sessionsBeforeRejected = h.ctx.agents.list().length
+      await expect(h.ctx.agentTeams.startInstitutionTask({
+        squadId: 'document',
+        workspaceId: 'ws-home',
+      })).rejects.toSatisfy((error: unknown) => (
+        error instanceof Error
+        && error.message.includes('archivist')
+        && error.message.includes('drafter')
+        && error.message.includes('reviewer')
+        && !error.message.includes('metric-checker')
+      ))
+      // Pre-flight rejection created zero new sessions and performed zero partial provisioning.
+      expect(h.ctx.agents.list().length).toBe(sessionsBeforeRejected)
+
+      // 3. Explicit per-seat recovery to follow_coordinator (keep metric-checker as explicit fixed choice).
+      for (const seatName of ['archivist', 'drafter', 'reviewer']) {
+        await h.ctx.agentTeams.remoteUpdateInstitutionSeat({
+          squadId: 'document',
+          name: seatName,
+          mode: 'follow_coordinator',
+          workspaceId: 'ws-home',
+        })
+      }
+      await h.ctx.agentTeams.remoteUpdateInstitutionSeat({
+        squadId: 'document',
+        name: 'metric-checker',
+        mode: 'fixed',
+        provider: 'provFixed',
+        model: 'fixed-ok',
+        workspaceId: 'ws-home',
+      })
+
+      // 4. Normal Home blank session selected on a non-default available route WITH explicit reasoningEffort: 'high'.
+      const { sessionId: homeSessionId } = await h.controller.create({ workspaceId: 'ws-home' as never })
+      const homeAgent = h.ctx.agents.get(homeSessionId)!
+      homeAgent.model.select({
+        provider: 'provB',
+        model: 'model-b',
+        reasoningEffort: ReasoningEffortId('high'),
+      })
+
+      // Dispatch `派新任务` from Home: Lead and following seats inherit provB/model-b (high); fixed seat uses provFixed/fixed-ok.
+      const task = await h.ctx.agentTeams.startInstitutionTask({
+        squadId: 'document',
+        workspaceId: 'ws-home',
+        sourceSessionId: homeSessionId,
+      })
+      const taskLead = h.ctx.agents.get(task.sessionId)!
+      expect(taskLead.model.current()).toEqual({
+        provider: 'provB',
+        model: 'model-b',
+        reasoningEffort: ReasoningEffortId('high'),
+      })
+
+      // Wait for all 4 initial standby spawns to settle on their expected initial routes.
+      await vi.waitFor(() => {
+        const rows = h.ctx.agentTeams.listMembers(taskLead).filter(m => m.role === 'teammate')
+        expect(rows).toHaveLength(4)
+        expect(rows.every(r => r.execution?.phase === 'completed')).toBe(true)
+      })
+      const afterInitial = h.ctx.agentTeams.listMembers(taskLead)
+      expect(afterInitial.find(m => m.name === 'archivist')?.lastActualRoute).toMatchObject({
+        provider: 'provB',
+        model: 'model-b',
+        reasoningEffort: 'high',
+      })
+      expect(afterInitial.find(m => m.name === 'drafter')?.lastActualRoute).toMatchObject({
+        provider: 'provB',
+        model: 'model-b',
+        reasoningEffort: 'high',
+      })
+      expect(afterInitial.find(m => m.name === 'metric-checker')?.lastActualRoute).toMatchObject({
+        provider: 'provFixed',
+        model: 'fixed-ok',
+      })
+
+      // Give `reviewer` a genuine explicit per-conversation override (`provExplicit / exp-1`).
+      const reviewerId = afterInitial.find(m => m.name === 'reviewer')!.id
+      await appendModelSelectionColdOrLive(h, reviewerId, { provider: 'provExplicit', model: 'exp-1' })
+
+      // Start an IN-FLIGHT turn on `drafter` (still on provB/model-b high), while `archivist` is cold/idle.
+      holdDrafterTurn = true
+      await h.ctx.agentTeams.sendMessage(taskLead, {
+        target: 'drafter',
+        content: [{ type: 'text', text: 'hold-in-flight-drafter' }],
+        signal: new AbortController().signal,
+      })
+      await drafterInFlightStarted
+
+      // Ensure `archivist` is cold/unloaded before Lead switches model!
+      const archivistId = afterInitial.find(m => m.name === 'archivist')!.id
+      await vi.waitFor(() => {
+        expect(h.ctx.agents.get(archivistId)).toBeUndefined()
+      })
+
+      // 5. Switch Lead model to provC/model-c (reasoningEffort: low) while drafter is IN-FLIGHT and archivist is COLD!
+      taskLead.model.select({
+        provider: 'provC',
+        model: 'model-c',
+        reasoningEffort: ReasoningEffortId('low'),
+      })
+      // UI / listMembers nextRoute immediately reflects Lead's new route for following seats while preserving fixed & explicit seats.
+      const midSwitchRows = h.ctx.agentTeams.listMembers(taskLead)
+      expect(midSwitchRows.find(m => m.name === 'archivist')?.nextRoute).toMatchObject({
+        provider: 'provC',
+        model: 'model-c',
+        reasoningEffort: 'low',
+        source: 'follow_coordinator',
+      })
+      expect(midSwitchRows.find(m => m.name === 'metric-checker')?.nextRoute).toMatchObject({
+        provider: 'provFixed',
+        model: 'fixed-ok',
+      })
+
+      // Release in-flight drafter turn -> MUST have completed pinned on provB/model-b (high), NOT provC!
+      holdDrafterTurn = false
+      releaseInFlight()
+      await vi.waitFor(() => {
+        const row = h.ctx.agentTeams.listMembers(taskLead).find(m => m.name === 'drafter')!
+        expect(row.execution?.phase).toBe('completed')
+        expect(row.result?.summary).toContain('ok:provB:model-b:high')
+      })
+
+      // 6. Send next turns to:
+      //    - cold-resumed `archivist` -> MUST run on provC/model-c (low)
+      //    - post-turn `drafter` -> MUST now run on provC/model-c (low)
+      //    - explicit-override `reviewer` -> MUST stay on provExplicit/exp-1
+      //    - explicit-fixed `metric-checker` -> MUST stay on provFixed/fixed-ok
+      await Promise.all(['archivist', 'drafter', 'reviewer', 'metric-checker'].map(target =>
+        h.ctx.agentTeams.sendMessage(taskLead, {
+          target,
+          content: [{ type: 'text', text: `next-turn-${target}` }],
+          signal: new AbortController().signal,
+        }),
+      ))
+      await vi.waitFor(() => {
+        const rows = h.ctx.agentTeams.listMembers(taskLead)
+        expect(rows.find(m => m.name === 'archivist')?.result?.summary).toContain('ok:provC:model-c:low')
+        expect(rows.find(m => m.name === 'drafter')?.result?.summary).toContain('ok:provC:model-c:low')
+        expect(rows.find(m => m.name === 'reviewer')?.result?.summary).toContain('ok:provExplicit:exp-1')
+        expect(rows.find(m => m.name === 'metric-checker')?.result?.summary).toContain('ok:provFixed:fixed-ok')
+      })
+
+      // 7. Adopted squad whose profiles have a defaultModel (without explicit seat modelOverride)
+      //    MUST NOT manufacture fixed bindings on startInstitutionTask.
+      const histLead = await h.ctx.agentLoop.create(SessionId('hist-comms-lead'), { provider: 'provB', model: 'model-b' }, { cwd: wsPath })
+      await h.ctx.agentTeams.ensureInstitutionSquad(histLead, { squadId: 'comms', workspaceId: 'ws-home' })
+      const adoptedComms = await h.assistants.adoptInstitutionSquad({ squadId: 'comms', expectedWorkspaceId: 'ws-home' })
+      const commsSeats = await h.assistants.listSeats(adoptedComms.team.id)
+      // Attach a distinct valid profile defaultModel on sourcer's profile while the seat itself has no modelOverride.
+      await h.assistants.updateProfile(commsSeats[0]!.profileId, {
+        defaultModel: { provider: 'provFixed', model: 'profile-only-model' },
+      })
+      const commsTask = await h.ctx.agentTeams.startInstitutionTask({
+        squadId: 'comms',
+        workspaceId: 'ws-home',
+        sourceSessionId: homeSessionId,
+      })
+      const commsLead = h.ctx.agents.get(commsTask.sessionId)!
+      await vi.waitFor(() => {
+        const rows = h.ctx.agentTeams.listMembers(commsLead).filter(m => m.role === 'teammate')
+        expect(rows).toHaveLength(4)
+        expect(rows.every(r => r.execution?.phase === 'completed')).toBe(true)
+      })
+      const commsSourcer = h.ctx.agentTeams.listMembers(commsLead).find(m => m.name === commsSeats[0]!.name)!
+      expect(commsSourcer.lastActualRoute).toMatchObject({
+        provider: 'provB',
+        model: 'model-b',
+        reasoningEffort: 'high',
+      })
+      expect(commsSourcer.lastActualRoute?.model).not.toBe('profile-only-model')
     } finally {
       await h.dispose()
     }

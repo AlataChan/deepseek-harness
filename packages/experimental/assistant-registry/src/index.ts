@@ -567,7 +567,8 @@ export class AssistantService extends TypertRemoteService {
     ctx.inject(['agentTeams'], (child) => {
       child.effect(
         () => child.agentTeams.registerInstitutionGovernance({
-          createTaskSession: workspaceId => this.createInstitutionTaskSession(workspaceId),
+          createTaskSession: (workspaceId, sourceSessionId) =>
+            this.createInstitutionTaskSession(workspaceId, sourceSessionId),
           taskSeatBindings: squadId => this.readInstitutionTaskSeatBindings(squadId),
           resolveMemberRoute: (sessionId, role, root) => this.resolveGovernanceMemberRoute(sessionId, role, root),
           projectSquad: (squadId, workspaceId) => this.projectInstitutionSquadGovernance(squadId, workspaceId),
@@ -630,15 +631,17 @@ export class AssistantService extends TypertRemoteService {
                 }
               })
             }
-          } else if (this.sessionToSeat.has(sid) || this.sessionToTeam.has(sid)) {
-            const existingOverride = this.explicitSessionOverrides.get(sid)
-            if (!existingOverride || event.seq > existingOverride.seq) {
-              this.explicitSessionOverrides.set(sid, { route: selection, seq: event.seq })
-              this.syncAgentSelection(session.id)
-              const teamId = this.sessionToTeam.get(sid)
-              const team = teamId ? this.getTeamSync(teamId) : undefined
-              if (team && String(team.leadSessionId) === sid) {
-                this.syncFollowCoordinatorSeats(team.id)
+          } else {
+            const teamId = this.getTeamIdBySessionSync(session.id)
+            if (this.sessionToSeat.has(sid) || teamId !== undefined) {
+              const existingOverride = this.explicitSessionOverrides.get(sid)
+              if (!existingOverride || event.seq > existingOverride.seq) {
+                this.explicitSessionOverrides.set(sid, { route: selection, seq: event.seq })
+                this.syncAgentSelection(session.id)
+                const team = teamId ? this.getTeamSync(teamId) : undefined
+                if (team && String(team.leadSessionId) === sid) {
+                  this.syncFollowCoordinatorSeats(team.id)
+                }
               }
             }
           }
@@ -1140,13 +1143,25 @@ export class AssistantService extends TypertRemoteService {
       const leadExplicit = this.readExplicitSessionOverrideSync(team.leadSessionId)
       if (leadExplicit !== undefined) return leadExplicit
       const leadAgent = this.agents?.get(team.leadSessionId)
-      if (leadAgent?.options.provider !== undefined && leadAgent.options.model !== undefined) {
-        return {
-          provider: leadAgent.options.provider,
-          model: leadAgent.options.model,
-          ...(leadAgent.options.reasoningEffort !== undefined
-            ? { reasoningEffort: String(leadAgent.options.reasoningEffort) }
-            : {}),
+      if (leadAgent !== undefined) {
+        const liveSelection = leadAgent.model.current()
+        if (liveSelection !== undefined) {
+          return {
+            provider: liveSelection.provider,
+            model: liveSelection.model,
+            ...(liveSelection.reasoningEffort !== undefined
+              ? { reasoningEffort: String(liveSelection.reasoningEffort) }
+              : {}),
+          }
+        }
+        if (leadAgent.options.provider !== undefined && leadAgent.options.model !== undefined) {
+          return {
+            provider: leadAgent.options.provider,
+            model: leadAgent.options.model,
+            ...(leadAgent.options.reasoningEffort !== undefined
+              ? { reasoningEffort: String(leadAgent.options.reasoningEffort) }
+              : {}),
+          }
         }
       }
     }
@@ -2062,7 +2077,7 @@ export class AssistantService extends TypertRemoteService {
     }
     this.conversations.set(id, updated)
     this.syncAgentSelection(updated.rootSessionId)
-    const teamId = this.sessionToTeam.get(String(updated.rootSessionId))
+    const teamId = this.getTeamIdBySessionSync(updated.rootSessionId)
     if (teamId) {
       this.syncFollowCoordinatorSeats(teamId)
     }
@@ -2103,7 +2118,7 @@ export class AssistantService extends TypertRemoteService {
     }
     this.conversations.set(id, updated)
     this.syncAgentSelection(updated.rootSessionId)
-    const teamId = this.sessionToTeam.get(String(updated.rootSessionId))
+    const teamId = this.getTeamIdBySessionSync(updated.rootSessionId)
     if (teamId) {
       this.syncFollowCoordinatorSeats(teamId)
     }
@@ -3872,21 +3887,10 @@ export class AssistantService extends TypertRemoteService {
 
         let coordProfile = this.getProfileSync(AssistantProfileId(coordinatorProfileIdRaw))
         if (!coordProfile) {
-          const leadLive = this.agents?.get(leadSessionId)
-          const leadDefaultRoute = leadLive?.options.provider && leadLive.options.model
-            ? {
-              provider: leadLive.options.provider,
-              model: leadLive.options.model,
-              ...(leadLive.options.reasoningEffort !== undefined
-                ? { reasoningEffort: String(leadLive.options.reasoningEffort) }
-                : {}),
-            }
-            : validated.leadActualRoute
           coordProfile = await this.createProfile({
             id: coordinatorProfileIdRaw,
             name: `${squadDef.displayName}协调员`,
             responsibility: `协调${squadDef.displayName}各项事务`,
-            ...(leadDefaultRoute !== undefined ? { defaultModel: leadDefaultRoute } : {}),
           })
         }
         await options.crashHook?.('after-coord-profile-created')
@@ -3913,6 +3917,18 @@ export class AssistantService extends TypertRemoteService {
 
         for (const seatDef of squadDef.seats) {
           const childInfo = validated.children.find(c => c.seatName === seatDef.name)
+          const catalogSeat = legacyFile.seats[options.squadId]?.[seatDef.name]
+          const explicitCatalogFixedRoute: AssistantModelSelection | undefined =
+            catalogSeat !== undefined
+            && catalogSeat.mode !== 'follow_coordinator'
+            && catalogSeat.provider !== undefined
+            && catalogSeat.model !== undefined
+              ? (childInfo?.effectiveRoute ?? {
+                provider: catalogSeat.provider,
+                model: catalogSeat.model,
+                ...(catalogSeat.reasoningEffort !== undefined ? { reasoningEffort: catalogSeat.reasoningEffort } : {}),
+              })
+              : undefined
           const memberId = validated.seatMappings[seatDef.name]
           if (memberId === undefined) {
             throw new Error(`Seat mapping for '${seatDef.name}' was not committed`)
@@ -3937,7 +3953,6 @@ export class AssistantService extends TypertRemoteService {
               id: seatProfileIdRaw,
               name: seatDef.title,
               responsibility: seatDef.duty,
-              ...(childInfo?.effectiveRoute !== undefined ? { defaultModel: childInfo.effectiveRoute } : {}),
             })
           }
 
@@ -3951,9 +3966,9 @@ export class AssistantService extends TypertRemoteService {
               name: seatDef.name,
               duty: seatDef.duty,
               title: seatDef.title,
-              ...(childInfo?.effectiveRoute !== undefined
-                ? { routeMode: 'fixed' as const, modelOverride: childInfo.effectiveRoute }
-                : {}),
+              ...(explicitCatalogFixedRoute !== undefined
+                ? { routeMode: 'fixed' as const, modelOverride: explicitCatalogFixedRoute }
+                : { routeMode: 'follow_coordinator' as const }),
             })
           }
           if (seat.activeInstanceId !== memberId) {
@@ -4042,6 +4057,13 @@ export class AssistantService extends TypertRemoteService {
       const adoption = this.getAdoptionSync(options.squadId)
       if (!team || !adoption) {
         throw new Error(`Adoption for squad '${options.squadId}' did not produce committed records`)
+      }
+      if (validated.leadActualRoute !== undefined) {
+        this.persistedLeadRoutes.set(String(leadSessionId), validated.leadActualRoute)
+      }
+      this.syncAgentSelection(leadSessionId)
+      for (const memberId of Object.values(validated.seatMappings)) {
+        this.syncAgentSelection(memberId)
       }
       return { result: { adoption, team } }
     })
@@ -4222,7 +4244,6 @@ export class AssistantService extends TypertRemoteService {
           const coordProfile = await this.createProfile({
             name: `${squadDef.displayName}协调员`,
             responsibility: `协调${squadDef.displayName}各项事务`,
-            ...(validated.leadActualRoute !== undefined ? { defaultModel: validated.leadActualRoute } : {}),
           })
           team = await this.createTeam({
             name: squadDef.displayName,
@@ -4240,7 +4261,19 @@ export class AssistantService extends TypertRemoteService {
 
         const existingSeats = this.listSeatsSync(team.id)
         for (const seatDef of squadDef.seats) {
-          const child = validated.children.find(c => c.seatName === seatDef.name)
+          const childInfo = validated.children.find(c => c.seatName === seatDef.name)
+          const catalogSeat = legacyFile.seats[options.squadId]?.[seatDef.name]
+          const explicitCatalogFixedRoute: AssistantModelSelection | undefined =
+            catalogSeat !== undefined
+            && catalogSeat.mode !== 'follow_coordinator'
+            && catalogSeat.provider !== undefined
+            && catalogSeat.model !== undefined
+              ? (childInfo?.effectiveRoute ?? {
+                provider: catalogSeat.provider,
+                model: catalogSeat.model,
+                ...(catalogSeat.reasoningEffort !== undefined ? { reasoningEffort: catalogSeat.reasoningEffort } : {}),
+              })
+              : undefined
           const memberId = validated.seatMappings[seatDef.name]
           if (memberId === undefined) continue
           let seat = existingSeats.find(s => s.name === seatDef.name && s.retiredAt === undefined)
@@ -4248,7 +4281,6 @@ export class AssistantService extends TypertRemoteService {
             const seatProfile = await this.createProfile({
               name: seatDef.title,
               responsibility: seatDef.duty,
-              ...(child?.effectiveRoute !== undefined ? { defaultModel: child.effectiveRoute } : {}),
             })
             seat = await this.createSeat({
               teamId: team.id,
@@ -4257,14 +4289,18 @@ export class AssistantService extends TypertRemoteService {
               name: seatDef.name,
               duty: seatDef.duty,
               title: seatDef.title,
-              ...(child?.effectiveRoute !== undefined
-                ? { routeMode: 'fixed', modelOverride: child.effectiveRoute }
-                : {}),
+              ...(explicitCatalogFixedRoute !== undefined
+                ? { routeMode: 'fixed' as const, modelOverride: explicitCatalogFixedRoute }
+                : { routeMode: 'follow_coordinator' as const }),
             })
-          } else if (seat.modelOverride === undefined && child?.effectiveRoute !== undefined && seat.routeMode !== 'follow_coordinator') {
+          } else if (seat.modelOverride === undefined && explicitCatalogFixedRoute !== undefined && seat.routeMode !== 'follow_coordinator') {
             seat = await this.updateSeat(seat.id, {
               routeMode: 'fixed',
-              modelOverride: child.effectiveRoute,
+              modelOverride: explicitCatalogFixedRoute,
+            })
+          } else if (seat.modelOverride === undefined && seat.routeMode === undefined) {
+            seat = await this.updateSeat(seat.id, {
+              routeMode: 'follow_coordinator',
             })
           }
           if (seat.activeInstanceId !== memberId) {
@@ -4345,10 +4381,26 @@ export class AssistantService extends TypertRemoteService {
         for (const s of seats) {
           const newInstanceId = seatMappings[s.name]
           const child = validated.children.find(c => c.seatName === s.name)
-          if (s.modelOverride === undefined && child?.effectiveRoute !== undefined && s.routeMode !== 'follow_coordinator') {
+          const catalogSeat = legacyFile.seats[options.squadId]?.[s.name]
+          const explicitCatalogFixedRoute: AssistantModelSelection | undefined =
+            catalogSeat !== undefined
+            && catalogSeat.mode !== 'follow_coordinator'
+            && catalogSeat.provider !== undefined
+            && catalogSeat.model !== undefined
+              ? (child?.effectiveRoute ?? {
+                provider: catalogSeat.provider,
+                model: catalogSeat.model,
+                ...(catalogSeat.reasoningEffort !== undefined ? { reasoningEffort: catalogSeat.reasoningEffort } : {}),
+              })
+              : undefined
+          if (s.modelOverride === undefined && explicitCatalogFixedRoute !== undefined && s.routeMode !== 'follow_coordinator') {
             await this.updateSeat(s.id, {
               routeMode: 'fixed',
-              modelOverride: child.effectiveRoute,
+              modelOverride: explicitCatalogFixedRoute,
+            })
+          } else if (s.modelOverride === undefined && s.routeMode === undefined) {
+            await this.updateSeat(s.id, {
+              routeMode: 'follow_coordinator',
             })
           }
           if (newInstanceId && s.activeInstanceId !== newInstanceId) {
@@ -4435,15 +4487,73 @@ export class AssistantService extends TypertRemoteService {
     }
   }
 
-  private async createInstitutionTaskSession(workspaceId: string | undefined): Promise<Agent> {
+  private async createInstitutionTaskSession(
+    workspaceId: string | undefined,
+    sourceSessionId?: SessionId,
+  ): Promise<Agent> {
     const controller = this.sessionController
     if (controller === undefined) throw new Error('Session creation is unavailable')
+    const sourceAgent = sourceSessionId !== undefined ? this.agents?.get(sourceSessionId) : undefined
+    const sourceSelection = sourceAgent?.model.current()
+    const defaultSelection = this.ctx.get('agentDefaultModel')?.currentSelection()
+    const desiredSelection = sourceSelection ?? defaultSelection
     const location: SessionCreateRequest = workspaceId === undefined
       ? { cwd: await mkdtemp(join(tmpdir(), 'octopus-institution-task-')) }
       : { workspaceId: brandString<NonNullable<SessionCreateRequest['workspaceId']>>(workspaceId) }
     const { sessionId } = await controller.create(location)
     const lead = this.agents?.get(sessionId)
     if (lead === undefined) throw new Error('New institution task session is unavailable')
+    if (desiredSelection !== undefined) {
+      let effective: ModelSelection = {
+        provider: desiredSelection.provider,
+        model: desiredSelection.model,
+        ...(desiredSelection.reasoningEffort !== undefined
+          ? { reasoningEffort: ReasoningEffortId(String(desiredSelection.reasoningEffort)) }
+          : {}),
+      }
+      if (this.llm !== undefined) {
+        try {
+          const resolved = await this.llm.resolveCallConfig({
+            provider: effective.provider,
+            model: effective.model,
+            ...(effective.reasoningEffort !== undefined ? { reasoningEffort: effective.reasoningEffort } : {}),
+          })
+          effective = {
+            provider: resolved.provider,
+            model: resolved.model,
+            ...(resolved.reasoningEffort !== undefined ? { reasoningEffort: resolved.reasoningEffort } : {}),
+          }
+        } catch (error: unknown) {
+          if (sourceSelection !== undefined) throw error
+        }
+      }
+      const current = lead.model.current()
+      const differs =
+        current === undefined
+        || current.provider !== effective.provider
+        || current.model !== effective.model
+        || current.reasoningEffort !== effective.reasoningEffort
+      if (differs) {
+        lead.model.select(effective, 'inherited')
+      }
+      const scAgents = Reflect.get(controller, 'agents') as
+        | {
+          selectionFor?: (a: Agent) => {
+            adopt?: (next: ModelSelection) => void
+            assembled?: ModelSelection | undefined
+          }
+        }
+        | undefined
+      if (scAgents?.selectionFor) {
+        try {
+          const selectionRef = scAgents.selectionFor(lead)
+          selectionRef.adopt?.(effective)
+          selectionRef.assembled = undefined
+        } catch (error: unknown) {
+          this.ctx.logger.warn(error)
+        }
+      }
+    }
     return lead
   }
 
@@ -4460,10 +4570,11 @@ export class AssistantService extends TypertRemoteService {
         bindings[seat.name] = { mode: 'follow_coordinator' }
         continue
       }
-      const model = seat.modelOverride ?? this.getProfileSync(seat.profileId)?.defaultModel
-      if (model !== undefined) {
-        bindings[seat.name] = { mode: 'fixed', ...model }
+      if (seat.modelOverride !== undefined) {
+        bindings[seat.name] = { mode: 'fixed', ...seat.modelOverride }
+        continue
       }
+      bindings[seat.name] = { mode: 'follow_coordinator' }
     }
     return bindings
   }
@@ -4550,25 +4661,24 @@ export class AssistantService extends TypertRemoteService {
       const seats = this.listSeatsSync(team.id)
       for (const seat of seats) {
         if (seat.role !== 'teammate' || seat.retiredAt !== undefined) continue
-        const effectiveMode = seat.routeMode ?? (seat.modelOverride !== undefined ? 'fixed' : 'profile')
-        if (effectiveMode === 'follow_coordinator') {
+        const effectiveMode = seat.routeMode ?? (seat.modelOverride !== undefined ? 'fixed' : 'follow_coordinator')
+        const instanceRoute = seat.activeInstanceId !== undefined
+          ? this.resolveEffectiveRoute(seat.activeInstanceId)
+          : undefined
+        if (effectiveMode === 'follow_coordinator' || (effectiveMode === 'profile' && seat.modelOverride === undefined)) {
           seatModes[seat.name] = 'follow_coordinator'
-          if (coordRoute !== undefined) {
+          const resolvedFollow = instanceRoute?.source === 'conversation' ? instanceRoute.route : coordRoute
+          if (resolvedFollow !== undefined) {
             nextRoutes[seat.name] = {
-              provider: coordRoute.provider,
-              model: coordRoute.model,
-              ...(coordRoute.reasoningEffort !== undefined ? { reasoningEffort: coordRoute.reasoningEffort } : {}),
-              source: 'follow_coordinator',
+              provider: resolvedFollow.provider,
+              model: resolvedFollow.model,
+              ...(resolvedFollow.reasoningEffort !== undefined ? { reasoningEffort: resolvedFollow.reasoningEffort } : {}),
+              source: instanceRoute?.source === 'conversation' ? 'conversation' : 'follow_coordinator',
             }
           }
         } else {
           seatModes[seat.name] = 'fixed'
-          const instanceRoute = seat.activeInstanceId !== undefined
-            ? this.resolveEffectiveRoute(seat.activeInstanceId)
-            : undefined
-          const fixedRoute = instanceRoute?.route
-            ?? seat.modelOverride
-            ?? this.getProfileSync(seat.profileId)?.defaultModel
+          const fixedRoute = instanceRoute?.route ?? seat.modelOverride
           if (fixedRoute !== undefined) {
             nextRoutes[seat.name] = {
               provider: fixedRoute.provider,

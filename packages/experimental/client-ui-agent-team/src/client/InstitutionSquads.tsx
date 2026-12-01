@@ -144,12 +144,15 @@ function seatSelectValue(seat: InstitutionSeatView): string {
   if (seat.provider !== undefined && seat.model !== undefined) {
     return `${seat.provider}:${seat.model}`
   }
-  return '__unset__'
+  return ''
 }
 
 function formatRouteText(route: TeamRouteInfo | undefined, unknownText: string): string {
   if (route === undefined) return unknownText
-  return `${route.provider} / ${route.model}`
+  const effort = route.reasoningEffort !== undefined && route.reasoningEffort !== ''
+    ? ` (${route.reasoningEffort})`
+    : ''
+  return `${route.provider} / ${route.model}${effort}`
 }
 
 /**
@@ -219,13 +222,14 @@ function resolveSquadPortraits(
  * @returns the standing-squads section.
  */
 export function InstitutionSquads({
-  t, workspaceId, list, startTask, openSquad, updateSeat, models, openSession, storage, renderSlot,
+  t, workspaceId, sessionId, list, startTask, openSquad, updateSeat, models, openSession, storage, renderSlot,
 }: InstitutionSquadsProps) {
   const cardsId = useId()
   const [rows, setRows] = useState<InstitutionSquadView[]>([])
   const [catalog, setCatalog] = useState<ModelCatalog | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [busy, setBusy] = useState<{ squadId: InstitutionSquadId; action: 'dispatch' | 'enter' } | null>(null)
+  const [resettingSquad, setResettingSquad] = useState<InstitutionSquadId | null>(null)
   const [openSeats, setOpenSeats] = useState<InstitutionSquadId | null>(null)
   const [folded, setFolded] = useState<boolean>(() => readSquadsFolded(storage))
   const foldedRef = useRef<boolean>(folded)
@@ -282,14 +286,25 @@ export function InstitutionSquads({
       const started = await startTask({
         squadId: row.id,
         ...(workspaceId === undefined ? {} : { workspaceId }),
+        ...(sessionId === undefined ? {} : { sourceSessionId: sessionId }),
       })
       if (!started.ok) {
         setError(failureText(started.error))
+        if (
+          started.error.message.includes('TEAM_ROUTE_UNAVAILABLE')
+          || started.error.message.includes('Unavailable seat route')
+        ) {
+          setOpenSeats(row.id)
+        }
         return
       }
       openSession(started.value.sessionId)
     } catch (caught: unknown) {
-      setError(caught instanceof Error ? caught.message : String(caught))
+      const message = caught instanceof Error ? caught.message : String(caught)
+      setError(message)
+      if (message.includes('TEAM_ROUTE_UNAVAILABLE') || message.includes('Unavailable seat route')) {
+        setOpenSeats(row.id)
+      }
     } finally {
       busyRef.current = false
       setBusy(null)
@@ -324,7 +339,6 @@ export function InstitutionSquads({
     name: string,
     value: string,
   ): Promise<void> => {
-    if (value === '__unset__') return
     const route = parseRoute(value)
     const result = await updateSeat({
       squadId,
@@ -338,7 +352,39 @@ export function InstitutionSquads({
       setError(failureText(result.error))
       return
     }
+    setError(null)
     setRows(result.value)
+  }
+
+  const resetSquadToFollow = async (row: InstitutionSquadView): Promise<void> => {
+    if (resettingSquad !== null || busyRef.current) return
+    const targets = row.seats.filter(seat => seatSelectValue(seat) !== '' || seat.legacyRouteOverride === true)
+    if (targets.length === 0) return
+    setResettingSquad(row.id)
+    setError(null)
+    let latestRows: InstitutionSquadView[] | null = null
+    try {
+      for (const seat of targets) {
+        const result = await updateSeat({
+          squadId: row.id,
+          name: seat.name,
+          mode: 'follow_coordinator',
+          ...(workspaceId === undefined ? {} : { workspaceId }),
+        })
+        if (!result.ok) {
+          if (latestRows !== null) setRows(latestRows)
+          setError(failureText(result.error))
+          return
+        }
+        latestRows = result.value
+      }
+      if (latestRows !== null) setRows(latestRows)
+    } catch (caught: unknown) {
+      if (latestRows !== null) setRows(latestRows)
+      setError(caught instanceof Error ? caught.message : String(caught))
+    } finally {
+      setResettingSquad(null)
+    }
   }
 
   const headingText = rows.length > 0
@@ -424,59 +470,104 @@ export function InstitutionSquads({
                 >
                   {t('squadSeats')}
                 </button>
-                {expanded && (
-                  <ul className={css.seats}>
-                    {row.seats.map((seat) => {
-                      const currentVal = seatSelectValue(seat)
-                      const hasSavedRoute = seat.provider !== undefined && seat.model !== undefined
-                      const routeKey = hasSavedRoute ? `${seat.provider}:${seat.model}` : undefined
-                      const savedMissing = routeKey !== undefined && !catalogOptionKeys.has(routeKey)
-                      return (
-                        <li key={seat.name} className={css.seat}>
-                          <span className={css.seatName}>
-                            <code>{seat.name}</code>
-                            <span>{t(seatTitleKey(seat.name))}</span>
-                          </span>
-                          <label className={css.seatModel}>
-                            {t('model')}
-                            <select
-                              value={currentVal}
-                              onChange={(event) => { void changeSeat(row.id, seat.name, event.target.value) }}
-                            >
-                              {currentVal === '__unset__' && (
-                                <option value="__unset__">{t('squadRouteUnset')}</option>
+                {expanded && (() => {
+                  const overriddenSeats = row.seats.filter(seat =>
+                    seatSelectValue(seat) !== '' || seat.legacyRouteOverride === true)
+                  const hasLegacy = row.seats.some(seat => seat.legacyRouteOverride === true)
+                  const hasUnavailable = row.seats.some(seat => (
+                    seat.mode !== 'follow_coordinator'
+                    && seat.provider !== undefined
+                    && seat.model !== undefined
+                    && !catalogOptionKeys.has(`${seat.provider}:${seat.model}`)
+                  ))
+                  const recoveryHint = hasUnavailable
+                    ? t('squadUnavailableHint')
+                    : hasLegacy
+                      ? t('squadLegacyRouteHint')
+                      : null
+                  return (
+                    <>
+                      {overriddenSeats.length > 0 && (
+                        <div className={css.seatRecoveryBar} data-squad-recovery={row.id}>
+                          {recoveryHint !== null && <p className={css.hint}>{recoveryHint}</p>}
+                          <button
+                            type="button"
+                            className={css.resetAll}
+                            data-squad-reset-follow={row.id}
+                            disabled={busy !== null || resettingSquad !== null}
+                            onClick={() => { void resetSquadToFollow(row) }}
+                          >
+                            {resettingSquad === row.id ? t('squadResetting') : t('squadResetAllFollow')}
+                          </button>
+                        </div>
+                      )}
+                      <ul className={css.seats}>
+                        {row.seats.map((seat) => {
+                          const currentVal = seatSelectValue(seat)
+                          const hasSavedRoute = seat.provider !== undefined && seat.model !== undefined
+                          const routeKey = hasSavedRoute ? `${seat.provider}:${seat.model}` : undefined
+                          const savedMissing = routeKey !== undefined && !catalogOptionKeys.has(routeKey)
+                          const canResetSeat = currentVal !== '' || seat.legacyRouteOverride === true
+                          return (
+                            <li key={seat.name} className={css.seat}>
+                              <span className={css.seatName}>
+                                <code>{seat.name}</code>
+                                <span>{t(seatTitleKey(seat.name))}</span>
+                                {seat.legacyRouteOverride === true && (
+                                  <span className={css.seatBadge}>{t('squadLegacyRouteBadge')}</span>
+                                )}
+                              </span>
+                              <label className={css.seatModel}>
+                                {t('model')}
+                                <select
+                                  value={currentVal}
+                                  disabled={busy !== null || resettingSquad !== null}
+                                  onChange={(event) => { void changeSeat(row.id, seat.name, event.target.value) }}
+                                >
+                                  <option value="">{t('squadFollowLead')}</option>
+                                  {(catalog?.groups ?? []).flatMap(group => group.models.map(model => (
+                                    <option key={`${group.id}:${model.id}`} value={`${group.id}:${model.id}`}>
+                                      {group.name} / {model.name}
+                                    </option>
+                                  )))}
+                                  {savedMissing && (
+                                    <option value={routeKey}>
+                                      {seat.provider} / {seat.model} ({t('squadUnavailableRoute')})
+                                    </option>
+                                  )}
+                                </select>
+                              </label>
+                              {canResetSeat && (
+                                <button
+                                  type="button"
+                                  className={css.seatReset}
+                                  data-seat-reset-follow={seat.name}
+                                  disabled={busy !== null || resettingSquad !== null}
+                                  onClick={() => { void changeSeat(row.id, seat.name, '') }}
+                                >
+                                  {t('squadResetSeatFollow')}
+                                </button>
                               )}
-                              <option value="">{t('squadFollowLead')}</option>
-                              {(catalog?.groups ?? []).flatMap(group => group.models.map(model => (
-                                <option key={`${group.id}:${model.id}`} value={`${group.id}:${model.id}`}>
-                                  {group.name} / {model.name}
-                                </option>
-                              )))}
-                              {savedMissing && (
-                                <option value={routeKey}>
-                                  {seat.provider} / {seat.model} ({t('squadUnavailableRoute')})
-                                </option>
-                              )}
-                            </select>
-                          </label>
-                          {(seat.nextRoute !== undefined || seat.lastActualRoute !== undefined || seat.catalogRoute !== undefined) && (
-                            <small className={css.hint}>
-                              {t('squadNextRoute')}: {formatRouteText(seat.nextRoute, t('squadRouteUnknown'))}
-                              {' · '}
-                              {t('squadActualRoute')}: {formatRouteText(seat.lastActualRoute, t('squadRouteUnknown'))}
-                              {seat.catalogRoute !== undefined && (
-                                <>
+                              {(seat.nextRoute !== undefined || seat.lastActualRoute !== undefined || seat.catalogRoute !== undefined) && (
+                                <small className={css.hint}>
+                                  {t('squadNextRoute')}: {formatRouteText(seat.nextRoute, t('squadRouteUnknown'))}
                                   {' · '}
-                                  {t('squadCatalogRoute')}: {formatRouteText(seat.catalogRoute, t('squadRouteUnknown'))}
-                                </>
+                                  {t('squadActualRoute')}: {formatRouteText(seat.lastActualRoute, t('squadRouteUnknown'))}
+                                  {seat.catalogRoute !== undefined && (
+                                    <>
+                                      {' · '}
+                                      {t('squadCatalogRoute')}: {formatRouteText(seat.catalogRoute, t('squadRouteUnknown'))}
+                                    </>
+                                  )}
+                                </small>
                               )}
-                            </small>
-                          )}
-                        </li>
-                      )
-                    })}
-                  </ul>
-                )}
+                            </li>
+                          )
+                        })}
+                      </ul>
+                    </>
+                  )
+                })()}
                 <div className={css.actions}>
                   {canEnterRoom && (
                     <button

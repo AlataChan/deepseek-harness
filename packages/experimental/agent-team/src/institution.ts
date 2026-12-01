@@ -291,7 +291,7 @@ export interface ProjectInstitutionSquadContext {
 
 /** Governance delegate registered by assistant-registry when mounted alongside agent-team. */
 export interface InstitutionGovernanceProvider {
-  createTaskSession?(workspaceId: string | undefined): Promise<Agent>
+  createTaskSession?(workspaceId: string | undefined, sourceSessionId?: SessionId): Promise<Agent>
   taskSeatBindings?(squadId: InstitutionSquadId): Promise<InstitutionCatalogFile['seats'][InstitutionSquadId]>
   resolveMemberRoute?(sessionId: SessionId, role: 'lead' | 'teammate', root: Agent): {
     readonly nextRoute?: TeamRouteInfo
@@ -346,7 +346,17 @@ export function projectInstitutionSquad(
     const catalogRoute = context.catalogRoutes?.[seat.name] ?? savedCatalogRoute
     const nextRoute = context.nextRoutes?.[seat.name]
     const actualRoute = context.actualRoutes?.[seat.name]
-    const mode = context.seatModes?.[seat.name] ?? binding?.mode
+    const rawMode = context.seatModes?.[seat.name] ?? binding?.mode
+    const isLegacyCatalogOverride =
+      context.adoptedTeamId === undefined
+      && binding?.mode === undefined
+      && savedCatalogRoute !== undefined
+    const mode: InstitutionSeatRouteMode | undefined =
+      rawMode !== undefined
+        ? rawMode
+        : isLegacyCatalogOverride
+          ? undefined
+          : 'follow_coordinator'
     let provider: string | undefined
     let model: string | undefined
     if (mode === 'follow_coordinator') {
@@ -367,6 +377,7 @@ export function projectInstitutionSquad(
       titleEn: seat.titleEn,
       duty: seat.duty,
       ...(mode === undefined ? {} : { mode }),
+      ...(isLegacyCatalogOverride ? { legacyRouteOverride: true } : {}),
       ...(provider === undefined ? {} : { provider }),
       ...(model === undefined ? {} : { model }),
       ...(nextRoute === undefined ? {} : { nextRoute }),
