@@ -474,6 +474,7 @@ export class AssistantService extends TypertRemoteService {
   /** Active persistent catalog instance if opened or attached. */
   public catalog?: AssistantCatalog | undefined
 
+  private catalogOpenPromise?: Promise<AssistantCatalog | undefined> | undefined
   private catalogInitPromise?: Promise<AssistantCatalog | undefined> | undefined
   private readonly completedReviewTasks = new Map<string, Promise<void>>()
   private readonly predictionTurnStarts = new Map<SessionId, { session: Session; seq: number; turn: number }>()
@@ -776,6 +777,21 @@ export class AssistantService extends TypertRemoteService {
   }
 
   /**
+   * Await core catalog availability (SQLite open + in-memory snapshot load) without blocking on
+   * persisted session-log replay or auxiliary sidecar file loads.
+   * @returns the opened catalog, or undefined without a storage service.
+   */
+  private async ensureCatalogOpen(): Promise<AssistantCatalog | undefined> {
+    if (this.catalog) return this.catalog
+    if (this.catalogOpenPromise) return await this.catalogOpenPromise
+    const { open, full } = this.startCatalogInit()
+    void full.catch(() => {
+      // Background sidecar warm errors do not become unhandled rejections; core open errors surface via open.
+    })
+    return await open
+  }
+
+  /**
    * Await durable catalog readiness before a public operation reads or writes catalog-backed state.
    * Direct construction without a storage service keeps the service on in-memory state and resolves with undefined.
    * @returns the opened catalog, or undefined without a storage service.
@@ -791,8 +807,21 @@ export class AssistantService extends TypertRemoteService {
    * @returns opened catalog or undefined if storageDomain is absent.
    */
   async initCatalog(options: AssistantCatalogOptions = {}): Promise<AssistantCatalog | undefined> {
-    if (this.catalog) return this.catalog
+    if (this.catalog && !this.catalogInitPromise) return this.catalog
     if (this.catalogInitPromise) return this.catalogInitPromise
+    return await this.startCatalogInit(options).full
+  }
+
+  private startCatalogInit(options: AssistantCatalogOptions = {}): {
+    open: Promise<AssistantCatalog | undefined>
+    full: Promise<AssistantCatalog | undefined>
+  } {
+    if (this.catalogInitPromise) {
+      return {
+        open: this.catalogOpenPromise ?? Promise.resolve(this.catalog),
+        full: this.catalogInitPromise,
+      }
+    }
 
     const effectiveLockPath = options.lockPath ?? this.config.lockPath
     const effectiveOptions: AssistantCatalogOptions = {
@@ -800,7 +829,7 @@ export class AssistantService extends TypertRemoteService {
       ...(effectiveLockPath !== undefined ? { lockPath: effectiveLockPath } : {}),
     }
 
-    this.catalogInitPromise = (async () => {
+    const openPromise = (async (): Promise<AssistantCatalog | undefined> => {
       try {
         if (this.catalog) return this.catalog
         if (!(await this.waitForStorageService())) return undefined
@@ -812,23 +841,37 @@ export class AssistantService extends TypertRemoteService {
         }
         this.attachCatalog(catalog)
         this.loadFromCatalog()
-        await this.restoreExplicitModelOverrides()
         if (effectiveLockPath) {
           const storageDir = dirname(effectiveLockPath)
           this.readCursors.setStoragePath(join(storageDir, 'assistant-read-cursors.json'))
           this.roundScheduler.journal.setStoragePath(join(storageDir, 'assistant-rounds.json'))
           this.usage.setStoragePath(join(storageDir, 'assistant-auxiliary-usage.json'))
         }
-        await this.roundScheduler.journal.load()
-        await this.readCursors.load()
-        await this.usage.load()
+        return catalog
+      } finally {
+        this.catalogOpenPromise = undefined
+      }
+    })()
+    this.catalogOpenPromise = openPromise
+
+    const fullPromise = (async () => {
+      try {
+        const catalog = await openPromise
+        if (catalog === undefined) return undefined
+        await this.restoreExplicitModelOverrides()
+        await Promise.all([
+          this.roundScheduler.journal.load(),
+          this.readCursors.load(),
+          this.usage.load(),
+        ])
         return catalog
       } finally {
         this.catalogInitPromise = undefined
       }
     })()
+    this.catalogInitPromise = fullPromise
 
-    return this.catalogInitPromise
+    return { open: openPromise, full: fullPromise }
   }
 
   /**
@@ -1541,7 +1584,7 @@ export class AssistantService extends TypertRemoteService {
    * @returns list of matching assistant profiles.
    */
   async listProfiles(includeArchived: boolean = false): Promise<readonly AssistantProfile[]> {
-    await this.ensureCatalogReady()
+    await this.ensureCatalogOpen()
     if (this.catalog) {
       return this.catalog.listProfiles(includeArchived)
     }
@@ -1555,7 +1598,7 @@ export class AssistantService extends TypertRemoteService {
    * @returns profile if found, otherwise undefined.
    */
   async getProfile(id: AssistantProfileId): Promise<AssistantProfile | undefined> {
-    await this.ensureCatalogReady()
+    await this.ensureCatalogOpen()
     if (this.catalog) {
       return this.catalog.getProfile(id)
     }
@@ -2469,7 +2512,7 @@ export class AssistantService extends TypertRemoteService {
    * @returns list of team definitions.
    */
   async listTeams(includeArchived: boolean = false): Promise<readonly TeamDefinition[]> {
-    await this.ensureCatalogReady()
+    await this.ensureCatalogOpen()
     if (this.catalog) {
       return this.catalog.listTeams({ includeArchived })
     }
@@ -2483,7 +2526,7 @@ export class AssistantService extends TypertRemoteService {
    * @returns team definition if found.
    */
   async getTeam(id: TeamDefinitionId): Promise<TeamDefinition | undefined> {
-    await this.ensureCatalogReady()
+    await this.ensureCatalogOpen()
     return this.getTeamSync(id)
   }
 
@@ -2700,7 +2743,7 @@ export class AssistantService extends TypertRemoteService {
    * @returns team seat if found.
    */
   async getSeat(id: TeamSeatId): Promise<TeamSeat | undefined> {
-    await this.ensureCatalogReady()
+    await this.ensureCatalogOpen()
     return this.getSeatSync(id)
   }
 
@@ -2722,7 +2765,7 @@ export class AssistantService extends TypertRemoteService {
    * @returns list of team seats.
    */
   async listSeats(teamId: TeamDefinitionId): Promise<readonly TeamSeat[]> {
-    await this.ensureCatalogReady()
+    await this.ensureCatalogOpen()
     return this.listSeatsSync(teamId)
   }
 

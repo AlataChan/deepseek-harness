@@ -451,17 +451,90 @@ export function registerUi(ctx: ClientContext, ops?: AssistantClientOps): void {
       : undefined
 
   const catalogRevision = createSnapshotStore(0)
-  const invalidateCatalog = () => { catalogRevision.set(catalogRevision.getSnapshot() + 1) }
+  let cachedProfiles: { rev: number; value: readonly AssistantProfile[] } | undefined
+  let inflightProfiles: { rev: number; promise: Promise<readonly AssistantProfile[]> } | undefined
+  let cachedTeams: { rev: number; value: readonly TeamDefinition[] } | undefined
+  let inflightTeams: { rev: number; promise: Promise<readonly TeamDefinition[]> } | undefined
+  let cachedModels: readonly AssistantModelOption[] | undefined
+  let inflightModels: Promise<readonly AssistantModelOption[]> | undefined
+  const invalidateCatalog = () => {
+    cachedProfiles = undefined
+    inflightProfiles = undefined
+    cachedTeams = undefined
+    inflightTeams = undefined
+    cachedModels = undefined
+    inflightModels = undefined
+    catalogRevision.set(catalogRevision.getSnapshot() + 1)
+  }
 
-  const loadProfiles = async (): Promise<readonly AssistantProfile[]> => (activeOps.listProfiles ? await activeOps.listProfiles(true) : [])
+  const loadProfiles = async (): Promise<readonly AssistantProfile[]> => {
+    if (!activeOps.listProfiles) return []
+    const rev = catalogRevision.getSnapshot()
+    if (inflightProfiles?.rev === rev) return await inflightProfiles.promise
+    const promise = activeOps.listProfiles(true).then(
+      (result) => {
+        if (catalogRevision.getSnapshot() === rev) cachedProfiles = { rev, value: result }
+        if (inflightProfiles?.promise === promise) inflightProfiles = undefined
+        return result
+      },
+      (error: unknown) => {
+        if (inflightProfiles?.promise === promise) inflightProfiles = undefined
+        throw error
+      },
+    )
+    inflightProfiles = { rev, promise }
+    return await promise
+  }
 
-  const loadTeams = async (): Promise<readonly TeamDefinition[]> => (activeOps.listTeams ? await activeOps.listTeams(true) : [])
+  const loadTeams = async (): Promise<readonly TeamDefinition[]> => {
+    if (!activeOps.listTeams) return []
+    const rev = catalogRevision.getSnapshot()
+    if (inflightTeams?.rev === rev) return await inflightTeams.promise
+    const promise = activeOps.listTeams(true).then(
+      (result) => {
+        if (catalogRevision.getSnapshot() === rev) cachedTeams = { rev, value: result }
+        if (inflightTeams?.promise === promise) inflightTeams = undefined
+        return result
+      },
+      (error: unknown) => {
+        if (inflightTeams?.promise === promise) inflightTeams = undefined
+        throw error
+      },
+    )
+    inflightTeams = { rev, promise }
+    return await promise
+  }
+
+  const getCachedProfiles = (): readonly AssistantProfile[] | undefined => (
+    cachedProfiles?.rev === catalogRevision.getSnapshot() ? cachedProfiles.value : undefined
+  )
+
+  const getCachedTeams = (): readonly TeamDefinition[] | undefined => (
+    cachedTeams?.rev === catalogRevision.getSnapshot() ? cachedTeams.value : undefined
+  )
 
   const loadSeats = async (teamId: TeamDefinitionId): Promise<readonly TeamSeat[]> =>
     activeOps.listSeats ? await activeOps.listSeats(teamId) : []
 
-  const loadModels = async (): Promise<readonly AssistantModelOption[]> =>
-    activeOps.getAvailableModels ? await activeOps.getAvailableModels() : []
+  const loadModels = async (): Promise<readonly AssistantModelOption[]> => {
+    if (!activeOps.getAvailableModels) return []
+    if (inflightModels) return await inflightModels
+    const promise = activeOps.getAvailableModels().then(
+      (result) => {
+        cachedModels = result
+        if (inflightModels === promise) inflightModels = undefined
+        return result
+      },
+      (error: unknown) => {
+        if (inflightModels === promise) inflightModels = undefined
+        throw error
+      },
+    )
+    inflightModels = promise
+    return await promise
+  }
+
+  const getCachedModels = (): readonly AssistantModelOption[] | undefined => cachedModels
 
   const loadProfile = async (id: AssistantProfileId): Promise<AssistantProfile | undefined> => {
     if (activeOps.getProfile) return await activeOps.getProfile(id)
@@ -556,7 +629,10 @@ export function registerUi(ctx: ClientContext, ops?: AssistantClientOps): void {
     },
     onManage: () => { ctx.layout.selectPanel(PANEL_ID) },
   })
-  ctx.effect(() => () => { launcher.dispose() }, 'assistants: pending workspace choice')
+  ctx.effect(() => () => {
+    invalidateCatalog()
+    launcher.dispose()
+  }, 'assistants: pending workspace choice')
   const startChat = (profileId: AssistantProfileId): Promise<void> => launcher.start(profileId)
   const startNewTopic = (profileId: AssistantProfileId): Promise<void> => launcher.start(profileId, true)
 
@@ -574,6 +650,7 @@ export function registerUi(ctx: ClientContext, ops?: AssistantClientOps): void {
       ...(payload.description === undefined ? {} : { description: payload.description }),
       ...(payload.sharedWorkspaceId === undefined ? {} : { sharedWorkspaceId: payload.sharedWorkspaceId }),
     })
+    invalidateCatalog()
   }
 
   const saveTeam = async (teamId: TeamDefinitionId, expectedRevision: number, updates: SaveTeamUpdatesPayload): Promise<void> => {
@@ -587,6 +664,7 @@ export function registerUi(ctx: ClientContext, ops?: AssistantClientOps): void {
     if (Object.keys(teamUpdates).length > 0) {
       if (!activeOps.updateTeam) throw new Error(t('operationFailed'))
       await activeOps.updateTeam(teamId, expectedRevision, teamUpdates)
+      invalidateCatalog()
     }
   }
 
@@ -659,6 +737,9 @@ export function registerUi(ctx: ClientContext, ops?: AssistantClientOps): void {
         inject: (): AssistantDirectoryInjected => ({
           loadProfiles,
           loadTeams,
+          getCachedProfiles,
+          getCachedTeams,
+          getCachedModels,
           ...(activeOps.inspectInstitutionSquads ? { loadInstitutionInspections: activeOps.inspectInstitutionSquads } : {}),
           ...(activeOps.adoptInstitutionSquad ? (() => {
             const adopt = activeOps.adoptInstitutionSquad
@@ -712,10 +793,20 @@ export function registerUi(ctx: ClientContext, ops?: AssistantClientOps): void {
           },
           onDeleteProfile: deleteProfile
             ? (id, revision) => deleteEntity(() => deleteProfile(id, revision)) : undefined,
-          onUnarchiveProfile: activeOps.unarchiveProfile,
+          onUnarchiveProfile: activeOps.unarchiveProfile
+            ? async (id) => {
+              await activeOps.unarchiveProfile?.(id)
+              invalidateCatalog()
+            }
+            : undefined,
           onDeleteTeam: deleteTeam
             ? (id, revision) => deleteEntity(() => deleteTeam(id, revision)) : undefined,
-          onArchiveTeam: activeOps.archiveTeam ? async (id) => { await activeOps.archiveTeam?.(id) } : undefined,
+          onArchiveTeam: activeOps.archiveTeam
+            ? async (id) => {
+              await activeOps.archiveTeam?.(id)
+              invalidateCatalog()
+            }
+            : undefined,
           onUpdateProfile: updateProfile,
           onCreateTeam: createTeam,
           onSaveTeam: saveTeam,

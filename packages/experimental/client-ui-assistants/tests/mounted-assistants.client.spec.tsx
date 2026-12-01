@@ -8,6 +8,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { Context } from '@deepseek-ai/cordis'
+import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
 import type { SessionBinding, SessionReference } from '@deepseek-ai/dsh-api-session-controller/client'
 import type { ModelCatalog } from '@deepseek-ai/dsh-api-session-controller/types'
 import { LocaleRuntime } from '@deepseek-ai/dsh-client-locale/client'
@@ -511,5 +512,69 @@ describe('Mounted management deletion', () => {
     fireEvent.click(screen.getByTestId('confirm-entity-delete'))
     await vi.waitFor(() => { expect(remove).toHaveBeenCalledExactlyOnceWith(testTeam.id, testTeam.revision) })
     await vi.waitFor(() => { expect(screen.queryByTestId(`delete-team-${testTeam.id}`)).toBeNull() })
+  })
+
+  it('reuses cached profiles immediately on warm directory remount through the public mount entry and coalesces concurrent reads', async () => {
+    let calls = 0
+    let pendingRevalidation: ReturnType<typeof deferred<readonly AssistantProfile[]>> | undefined
+    const listProfiles = vi.fn(() => {
+      calls += 1
+      if (calls === 1) return Promise.resolve([testProfile])
+      pendingRevalidation = deferred<readonly AssistantProfile[]>()
+      return pendingRevalidation.promise
+    })
+
+    const ctx = new Context()
+    ctx.provide('sessions', { list: createSnapshotStore({ ids: [], byId: {} }) })
+    ctx.provide('workspaces', { list: createSnapshotStore({ items: [] }) })
+    ctx.provide('layout', { selectPanel: vi.fn() })
+    ctx.provide('uiWorkspace', { openSession: vi.fn(), pickDirectory: vi.fn() })
+    ctx.provide('locale', {
+      register: () => () => {},
+      bind: () => (key: string) => (zh as Record<string, string>)[key] ?? key,
+    })
+    interface SlotMeta { name: string; key?: string; id?: string; inject?: () => Record<string, unknown> }
+    const registered = new Map<string, { meta: SlotMeta; component: React.ComponentType<Record<string, unknown>> }>()
+    ctx.provide('slots', {
+      inject: (_name: string, factory: () => () => void) => factory(),
+      register: (meta: SlotMeta, component: React.ComponentType<Record<string, unknown>>) => {
+        const key = `${meta.name}:${meta.key ?? meta.id ?? ''}`
+        registered.set(key, { meta, component })
+        return () => { registered.delete(key) }
+      },
+    })
+
+    const dispose = await mountAssistantsUi(ctx, {
+      listProfiles,
+      listTeams: async () => [],
+      listSeats: async () => [],
+      getAvailableModels: async () => [],
+    })
+    try {
+      expect(registered.has('sidebar.panellist:assistants')).toBe(true)
+      const mainSlot = registered.get('main:assistants')!
+      const injected = (mainSlot.meta['inject'] as () => Record<string, unknown>)()
+      const Directory = mainSlot.component
+
+      // Cold mount loads profiles once.
+      const first = render(<Directory {...injected} t={(k: string) => (zh as Record<string, string>)[k] ?? k} />)
+      expect(await screen.findByText(testProfile.name)).toBeTruthy()
+      first.unmount()
+
+      // Warm remount renders cached employee immediately even while background revalidation stays pending.
+      const second = render(<Directory {...injected} t={(k: string) => (zh as Record<string, string>)[k] ?? k} />)
+      expect(screen.getByText(testProfile.name)).toBeTruthy()
+      expect(screen.queryByText(zh.loadingProfiles)).toBeNull()
+
+      // Concurrent profile read shares the in-flight promise rather than firing a duplicate RPC.
+      const coalesced = (injected['loadProfiles'] as () => Promise<readonly AssistantProfile[]>)()
+      expect(listProfiles).toHaveBeenCalledTimes(2)
+      await act(async () => { pendingRevalidation!.resolve([testProfile]) })
+      expect(await coalesced).toEqual([testProfile])
+      second.unmount()
+    } finally {
+      await dispose()
+      await ctx.fiber.dispose()
+    }
   })
 })
