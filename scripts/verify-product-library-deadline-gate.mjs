@@ -22,6 +22,7 @@ import {
   realpathSync,
   rmSync,
   symlinkSync,
+  writeFileSync,
 } from 'node:fs'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
@@ -123,8 +124,8 @@ try {
   const { TYPERT } = await pkgImport('@deepseek-ai/dsh-experimental-desktop-product-library/lib/typert.host.js')
 
   const pinnedHost = readFileSync(openArtifactHostPath, 'utf8')
-  const routeModule = Buffer.from(`${pinnedHost}\nexport { registerRoutes, libraryApi };\n`).toString('base64')
-  const { registerRoutes, libraryApi } = await import(`data:text/javascript;base64,${routeModule}`)
+  const routeModule = Buffer.from(`${pinnedHost}\nexport { registerRoutes, libraryApi, updateChecker, changelogReader };\n`).toString('base64')
+  const { registerRoutes, libraryApi, updateChecker, changelogReader } = await import(`data:text/javascript;base64,${routeModule}`)
 
   let mode = 'fast'
   let fastOpenRequestBody = null
@@ -278,8 +279,61 @@ try {
     return waiter.promise
   }
 
+  let upstreamProbeCount = 0
+  const upstreamProbeFetcher = async (url) => {
+    upstreamProbeCount += 1
+    if (String(url).includes('dsh-open-artifact')) {
+      return Response.json({
+        'dist-tags': { latest: '0.19.1' },
+        versions: {
+          '0.19.1': {
+            dist: { tarball: 'https://registry.npmjs.org/dsh-open-artifact/-/dsh-open-artifact-0.19.1.tgz' },
+          },
+        },
+      })
+    }
+    return new Response('# Changelog\n## 0.19.1\n- Upstream release\n', { status: 200 })
+  }
+  const fakePluginManager = {
+    listBundles: async () => [{
+      name: 'dsh-open-artifact',
+      installed: true,
+      version: '0.17.0',
+      source: 'dsh-open-artifact@0.17.0',
+      enabled: true,
+      updatable: false,
+    }],
+    registries: async () => ({ registry: 'https://registry.npmjs.org/', fallbackRegistries: [], resolved: 'https://registry.npmjs.org/' }),
+  }
+  const changelogRoot = join(temp, 'open-artifact-changelog-fixture')
+  mkdirSync(changelogRoot, { recursive: true })
+  writeFileSync(join(changelogRoot, 'package.json'), JSON.stringify({ name: 'dsh-open-artifact', version: '0.17.0' }))
+  writeFileSync(join(changelogRoot, 'CHANGELOG.md'), '# Changelog\n\n## 0.17.0\n\n- Local installed release\n')
+  const realUpdates = updateChecker(['dsh-open-artifact'], () => fakePluginManager, upstreamProbeFetcher)
+  const realChangelog = changelogReader({
+    name: 'dsh-open-artifact',
+    root: changelogRoot,
+    updates: realUpdates,
+    fetcher: upstreamProbeFetcher,
+  })
+
+  let stalledStreamCancelled = false
   registerRoutes({
     register(route) {
+      if (route.path === '/api/open-artifact.artifacts.preview') {
+        return connection.fetch.register({
+          ...route,
+          fetch: async (request) => {
+            if (mode === 'stalled-stream') {
+              return new Response(new ReadableStream({
+                pull() { return new Promise(() => {}) },
+                cancel() { stalledStreamCancelled = true },
+              }), { headers: { 'content-type': 'application/json' } })
+            }
+            return route.fetch(request)
+          },
+        })
+      }
       if (route.path !== '/api/open-artifact.artifacts.open') {
         return connection.fetch.register(route)
       }
@@ -299,17 +353,8 @@ try {
     library: libraryApi({
       daemon: async () => ({ url: fixtureUrl, token: 'isolated-deadline-gate' }),
     }),
-  })
-
-  let stalledStreamCancelled = false
-  connection.fetch.register({
-    path: '/api/open-artifact.artifacts.updates',
-    methods: ['GET'],
-    requestBody: 'buffered',
-    fetch: async () => new Response(new ReadableStream({
-      pull() { return new Promise(() => {}) },
-      cancel() { stalledStreamCancelled = true },
-    }), { headers: { 'content-type': 'application/json' } }),
+    updates: realUpdates,
+    changelog: realChangelog,
   })
 
   const shared = connection.createSharedFetchHandler('/api')
@@ -421,14 +466,34 @@ try {
   assert(stalledDaemonMs < 1350, `stalled daemon body leaked (${stalledDaemonMs}ms)`)
 
   // 7. Direct stalled ReadableStream response body settles at deadline and cancels the stream.
+  mode = 'stalled-stream'
   const tStalledStream = performance.now()
-  const stalledStream = await invokeViaGateway({ operation: 'updates' })
+  const stalledStream = await invokeViaGateway({ operation: 'preview', id: 'art_fast_1' })
   const stalledStreamMs = Math.round(performance.now() - tStalledStream)
   assert.equal(stalledStream.result?.ok, false)
   assert.equal(stalledStream.result.error.code, 'productLibrary/timeout')
   assert(stalledStreamMs < 1350, `stalled response stream leaked (${stalledStreamMs}ms)`)
   await delay(50)
   assert.equal(stalledStreamCancelled, true, 'stalled response body stream must be cancelled on timeout')
+
+  // 7b. Desktop suppresses runtime update checks and upcoming release-note probes even when upstream advertises 0.19.1.
+  const updatesCheck = await invokeViaGateway({ operation: 'updates' })
+  assert.equal(updatesCheck.result?.ok, true, `expected synthetic no-update response: ${JSON.stringify(updatesCheck)}`)
+  assert.equal(updatesCheck.result.value.status, 200)
+  assert.deepEqual(JSON.parse(updatesCheck.result.value.body), { updates: [], failed: [] })
+  const changelogCheck = await invokeViaGateway({ operation: 'changelog', upcoming: true })
+  assert.equal(changelogCheck.result?.ok, true, `expected local changelog response: ${JSON.stringify(changelogCheck)}`)
+  assert.equal(changelogCheck.result.value.status, 200)
+  const changelogBody = JSON.parse(changelogCheck.result.value.body)
+  assert.equal(changelogBody.version, '0.17.0')
+  assert.deepEqual(changelogBody.upcoming, [])
+  assert.equal(upstreamProbeCount, 0, `desktop must trigger 0 upstream release probes, got ${upstreamProbeCount}`)
+
+  // Positive control: direct non-desktop Host updateChecker sees the upstream 0.19.1 release.
+  const directUpstreamCheck = await realUpdates()
+  assert.equal(directUpstreamCheck.updates.length, 1)
+  assert.equal(directUpstreamCheck.updates[0]?.latest, '0.19.1')
+  assert.equal(upstreamProbeCount, 1)
 
   // 8. Decoded thumbnail byte bound enforced over the real Typert wire codec (1024 accepted and stored, 1025 rejected before dispatch).
   mode = 'fast'

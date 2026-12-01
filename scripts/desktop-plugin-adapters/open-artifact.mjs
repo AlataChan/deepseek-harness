@@ -24,9 +24,9 @@ import { fileURLToPath } from 'node:url'
 export const OPEN_ARTIFACT_CLIENT_SHA256 =
   '3fe8962f5e761116e2741c3def020e0597a7d119eaa5c626030ec8c94530ea42'
 
-/** Exact SHA-256 of `dsh-open-artifact@0.17.0` `lib/client.js` after the scoped `产品库`, native-carrier `EventSource`, and native Product Library transport/viewer patch. */
+/** Exact SHA-256 of `dsh-open-artifact@0.17.0` `lib/client.js` after the scoped `产品库`, native-carrier `EventSource`, runtime-updater suppression, and native Product Library transport/viewer patch. */
 export const OPEN_ARTIFACT_PATCHED_CLIENT_SHA256 =
-  '41460ac16b5baea4de9f04cd7ad1d2778aaa07ef4d50889de2e9cba3e1f02f83'
+  'b5ccfb2e46d5217144c198a184a262632488117c1f265e81f505041ec7f3e09e'
 
 const ZH_HEADER_TARGET = [
   '\t\tvar zh = {',
@@ -103,19 +103,32 @@ const OPEN_REMOTE_SITE_REPLACEMENT = [
 const OPEN_THREAD_SITE_TARGET = '\t\t            if (data.artifactId && (onAnotherDevice() || !data.viewUrl)) return void openRemote(data.artifactId, threadId);'
 const OPEN_THREAD_SITE_REPLACEMENT = '\t\t            if (data.artifactId && (openArtifactNativeCarrier() || onAnotherDevice() || !data.viewUrl)) return void openRemote(data.artifactId, threadId);'
 
+const JOIN_UPDATES_SITE_TARGET = [
+  '\t\tfunction joinUpdates(ctx, plugin) {',
+  '\t\t  ctx.effect(() => injectStyles(`${plugin}/updates.css`, UPDATE_CSS + MARK_CSS), `${plugin}: update styles`);',
+].join('\n')
+
+const JOIN_UPDATES_SITE_REPLACEMENT = [
+  '\t\tfunction joinUpdates(ctx, plugin) {',
+  '\t\t  ctx.effect(() => injectStyles(`${plugin}/updates.css`, UPDATE_CSS + MARK_CSS), `${plugin}: update styles`);',
+  '\t\t  if (openArtifactNativeCarrier()) return;',
+].join('\n')
+
 /**
  * Native desktop Product Library transport. Inside the Tauri WebView every Open Artifact
  * route is mapped to one named `productLibrary/request` operation and sent over the
  * authenticated desktop transport (`__DSH_TRANSPORT__.fetch` client-request envelope);
- * other hosts keep the upstream same-origin `fetch`. Foreign origins and routes without
- * a named operation (`shell-command`, `host-opened`) are refused in the native carrier.
+ * other hosts keep the upstream same-origin `fetch`. Runtime self-updates are managed with
+ * the desktop bundle, so `GET open-artifact.artifacts.updates` answers locally with an
+ * empty update check and `GET open-artifact.artifacts.changelog` omits `upcoming` instead
+ * of triggering upstream registry or release-note probes. Foreign origins and routes
+ * without a named operation (`shell-command`, `host-opened`) are refused in the native carrier.
  */
 const NATIVE_TRANSPORT = [
   '\t\tvar OPEN_ARTIFACT_LOCAL_ORIGIN = "http://open-artifact.invalid";',
   '\t\tvar OPEN_ARTIFACT_NATIVE_ROUTES = {',
   '\t\t  "GET open-artifact.artifacts": (q) => ({ operation: "list" }),',
-  '\t\t  "GET open-artifact.artifacts.updates": (q) => ({ operation: "updates" }),',
-  '\t\t  "GET open-artifact.artifacts.changelog": (q) => ({ operation: "changelog", upcoming: q.get("upcoming") === "1" }),',
+  '\t\t  "GET open-artifact.artifacts.changelog": () => ({ operation: "changelog", upcoming: false }),',
   '\t\t  "POST open-artifact.artifacts.open": (q) => ({ operation: "open", id: q.get("id") ?? void 0 }),',
   '\t\t  "POST open-artifact.artifacts.preview": (q) => ({ operation: "preview", id: q.get("id") ?? void 0 }),',
   '\t\t  "POST open-artifact.artifacts.delete": (q) => ({ operation: "delete", id: q.get("id") ?? void 0 }),',
@@ -178,7 +191,12 @@ const NATIVE_TRANSPORT = [
   '\t\t  const parsed = new URL(url, `${OPEN_ARTIFACT_LOCAL_ORIGIN}/`);',
   '\t\t  if (parsed.origin !== OPEN_ARTIFACT_LOCAL_ORIGIN) throw new Error("Open Artifact desktop request must target a local library route");',
   '\t\t  const method = (init.method ?? "GET").toUpperCase();',
-  '\t\t  const build = OPEN_ARTIFACT_NATIVE_ROUTES[`${method} ${parsed.pathname.replace(/^\\/api\\//, "")}`];',
+  '\t\t  const routeKey = `${method} ${parsed.pathname.replace(/^\\/api\\//, "")}`;',
+  '\t\t  if (routeKey === "GET open-artifact.artifacts.updates") {',
+  '\t\t    init.signal?.throwIfAborted();',
+  '\t\t    return new Response("{\\"updates\\":[],\\"failed\\":[]}", { status: 200, headers: { "content-type": "application/json" } });',
+  '\t\t  }',
+  '\t\t  const build = OPEN_ARTIFACT_NATIVE_ROUTES[routeKey];',
   '\t\t  if (build === void 0) throw new Error("This Open Artifact action is not available in the desktop app");',
   '\t\t  const request = await build(parsed.searchParams, init.body);',
   '\t\t  const answer = await openArtifactCall(request, init.signal);',
@@ -266,6 +284,7 @@ function assertNativeAdapter(source) {
   assertSingleOccurrence(source, STORE_OPEN_SITE_REPLACEMENT, 'native store.open viewer site')
   assertSingleOccurrence(source, OPEN_REMOTE_SITE_REPLACEMENT, 'native openRemote viewer site')
   assertSingleOccurrence(source, OPEN_THREAD_SITE_REPLACEMENT, 'native openThread viewer site')
+  assertSingleOccurrence(source, JOIN_UPDATES_SITE_REPLACEMENT, 'native joinUpdates guard')
   const unrouted = countOccurrences(source, ROUTE_FETCH_TARGET)
   if (unrouted !== 0) {
     throw new Error(`Open Artifact desktop adapter left ${unrouted} direct route fetches outside the native transport`)
@@ -303,6 +322,7 @@ export function patchOpenArtifactClientSource(source, options = {}) {
   assertSingleOccurrence(source, STORE_OPEN_SITE_TARGET, 'store.open site')
   assertSingleOccurrence(source, OPEN_REMOTE_SITE_TARGET, 'openRemote site')
   assertSingleOccurrence(source, OPEN_THREAD_SITE_TARGET, 'openThread site')
+  assertSingleOccurrence(source, JOIN_UPDATES_SITE_TARGET, 'joinUpdates site')
   const fetchSites = countOccurrences(source, ROUTE_FETCH_TARGET)
   if (fetchSites !== ROUTE_FETCH_SITES) {
     throw new Error(`Open Artifact desktop adapter found ${fetchSites} route fetch sites (expected ${ROUTE_FETCH_SITES}) in lib/client.js`)
@@ -323,6 +343,7 @@ export function patchOpenArtifactClientSource(source, options = {}) {
     .replace(STORE_OPEN_SITE_TARGET, STORE_OPEN_SITE_REPLACEMENT)
     .replace(OPEN_REMOTE_SITE_TARGET, OPEN_REMOTE_SITE_REPLACEMENT)
     .replace(OPEN_THREAD_SITE_TARGET, OPEN_THREAD_SITE_REPLACEMENT)
+    .replace(JOIN_UPDATES_SITE_TARGET, JOIN_UPDATES_SITE_REPLACEMENT)
   assertSingleOccurrence(patched, ZH_HEADER_REPLACEMENT, 'patched zh panel/title target')
   assertSingleOccurrence(patched, EN_HEADER_EXPECTED, 'preserved en panel/title block')
   assertSingleOccurrence(patched, PANEL_ID_EXPECTED, 'preserved PANEL_ID declaration')

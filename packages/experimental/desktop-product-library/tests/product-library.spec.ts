@@ -48,7 +48,7 @@ describe('resolveProductLibraryRoute', () => {
     expect(resolveProductLibraryRoute({ operation: 'list' }, 1024)).toMatchObject({ method: 'GET', path: OPEN_ARTIFACT_ROUTE_BASE, query: {} })
     expect(resolveProductLibraryRoute({ operation: 'updates' }, 1024)).toMatchObject({ method: 'GET', path: `${OPEN_ARTIFACT_ROUTE_BASE}.updates`, query: {} })
     expect(resolveProductLibraryRoute({ operation: 'changelog' }, 1024)).toMatchObject({ path: `${OPEN_ARTIFACT_ROUTE_BASE}.changelog`, query: {} })
-    expect(resolveProductLibraryRoute({ operation: 'changelog', upcoming: true }, 1024)).toMatchObject({ path: `${OPEN_ARTIFACT_ROUTE_BASE}.changelog`, query: { upcoming: '1' } })
+    expect(resolveProductLibraryRoute({ operation: 'changelog', upcoming: true }, 1024)).toMatchObject({ path: `${OPEN_ARTIFACT_ROUTE_BASE}.changelog`, query: {} })
     expect(resolveProductLibraryRoute({ operation: 'open', id: 'art_0mx3' }, 1024)).toMatchObject({ method: 'POST', path: `${OPEN_ARTIFACT_ROUTE_BASE}.open`, query: { id: 'art_0mx3' } })
     expect(resolveProductLibraryRoute({ operation: 'open', id: 'art_0mx3', viewer: 'browser', panel: 'share', thread: 'thr_1' }, 1024))
       .toMatchObject({ method: 'POST', path: `${OPEN_ARTIFACT_ROUTE_BASE}.open`, query: { id: 'art_0mx3' }, viewer: 'browser', panel: 'share', thread: 'thr_1' })
@@ -251,10 +251,51 @@ describe('DesktopProductLibrary.request', () => {
     await expect(api.request({ operation: 'list' }, signal())).rejects.toThrow('daemon-down')
   })
 
+  it('suppresses desktop runtime update probes while keeping metadata update and local changelog routes working', async () => {
+    let updateRouteCalls = 0
+    const { api, seen } = fixture({
+      [`GET ${OPEN_ARTIFACT_ROUTE_BASE}.updates`]: async () => {
+        updateRouteCalls += 1
+        return Response.json({
+          updates: [{ name: 'dsh-open-artifact', version: '0.17.0', latest: '0.19.1', spec: 'https://registry.npmjs.org/dsh-open-artifact/-/dsh-open-artifact-0.19.1.tgz', registry: 'https://registry.npmjs.org/', enabled: true, native: false }],
+          failed: [],
+        })
+      },
+      [`GET ${OPEN_ARTIFACT_ROUTE_BASE}.changelog`]: async (request) => {
+        expect(new URL(request.url).searchParams.get('upcoming')).toBeNull()
+        return Response.json({ version: '0.17.0', releases: [], upcoming: [] })
+      },
+      [`POST ${OPEN_ARTIFACT_ROUTE_BASE}.update`]: async request => Response.json({
+        id: new URL(request.url).searchParams.get('id'),
+        patch: JSON.parse(await request.text()) as Record<string, unknown>,
+      }),
+    })
+    const updatesAnswer = await api.request({ operation: 'updates' }, signal())
+    expect(updatesAnswer).toEqual({
+      status: 200,
+      contentType: 'application/json',
+      encoding: 'utf8',
+      body: '{"updates":[],"failed":[]}',
+    })
+    expect(updateRouteCalls).toBe(0)
+
+    const changelogAnswer = await api.request({ operation: 'changelog', upcoming: true }, signal())
+    expect(changelogAnswer.status).toBe(200)
+    expect(JSON.parse(changelogAnswer.body)).toEqual({ version: '0.17.0', releases: [], upcoming: [] })
+
+    const metadataAnswer = await api.request({ operation: 'update', id: 'art_1', title: 'Renamed', pinned: true }, signal())
+    expect(metadataAnswer.status).toBe(200)
+    expect(JSON.parse(metadataAnswer.body)).toEqual({ id: 'art_1', patch: { title: 'Renamed', pinned: true } })
+    expect(seen.map(request => `${request.method} ${new URL(request.url).pathname}${new URL(request.url).search}`)).toEqual([
+      `GET ${OPEN_ARTIFACT_ROUTE_BASE}.changelog`,
+      `POST ${OPEN_ARTIFACT_ROUTE_BASE}.update?id=art_1`,
+    ])
+  })
+
   it('enforces the answer bound and honors cancellation before and during dispatch', async () => {
     const { api } = fixture({
       [`GET ${OPEN_ARTIFACT_ROUTE_BASE}`]: async () => new Response('x'.repeat(5000), { headers: { 'content-type': 'application/json' } }),
-      [`GET ${OPEN_ARTIFACT_ROUTE_BASE}.updates`]: async request => new Promise<Response>((_, reject) => {
+      [`GET ${OPEN_ARTIFACT_ROUTE_BASE}.changelog`]: async request => new Promise<Response>((_, reject) => {
         request.signal.addEventListener('abort', () => {
           reject(request.signal.reason instanceof Error ? request.signal.reason : new Error('aborted'))
         })
@@ -264,7 +305,7 @@ describe('DesktopProductLibrary.request', () => {
     const aborted = new AbortController(); aborted.abort()
     await expect(api.request({ operation: 'list' }, aborted.signal)).rejects.toThrow()
     const lifetime = new AbortController()
-    const pending = api.request({ operation: 'updates' }, lifetime.signal)
+    const pending = api.request({ operation: 'changelog' }, lifetime.signal)
     lifetime.abort()
     await expect(pending).rejects.toThrow()
   })
@@ -280,7 +321,7 @@ describe('DesktopProductLibrary.request', () => {
         forwardedSignal = request.signal
         return lateReply.promise
       },
-      [`GET ${OPEN_ARTIFACT_ROUTE_BASE}.updates`]: () => lateReject.promise,
+      [`GET ${OPEN_ARTIFACT_ROUTE_BASE}.changelog`]: () => lateReject.promise,
     }, { maxResponseBytes: 4096, maxThumbnailBytes: 1024, timeoutMs: 1000 }, async (url) => {
       openedUrls.push(url.href)
     })
@@ -303,8 +344,8 @@ describe('DesktopProductLibrary.request', () => {
       expect(lateBodyCancelled).toBe(true)
       expect(openedUrls).toHaveLength(0)
 
-      await expect(api.request({ operation: 'updates' }, signal()))
-        .rejects.toMatchObject({ code: 'productLibrary/timeout', details: { operation: 'updates', timeoutMs: 1000 } })
+      await expect(api.request({ operation: 'changelog' }, signal()))
+        .rejects.toMatchObject({ code: 'productLibrary/timeout', details: { operation: 'changelog', timeoutMs: 1000 } })
       lateReject.reject(new Error('late-daemon-reset'))
       await new Promise(resolve => setTimeout(resolve, 25))
       expect(unhandled).toHaveLength(0)
@@ -330,7 +371,7 @@ describe('DesktopProductLibrary.request', () => {
         pull() { return new Promise(() => {}) },
         cancel() { bodyCancelled = true },
       }), { headers: { 'content-type': 'application/json' } }),
-      [`GET ${OPEN_ARTIFACT_ROUTE_BASE}.updates`]: async () => new Response(new ReadableStream<Uint8Array>({
+      [`POST ${OPEN_ARTIFACT_ROUTE_BASE}.preview`]: async () => new Response(new ReadableStream<Uint8Array>({
         start(controller) { controller.enqueue(new Uint8Array(5000)) },
         cancel() { return new Promise(() => {}) },
       }), { headers: { 'content-type': 'application/json' } }),
@@ -366,7 +407,7 @@ describe('DesktopProductLibrary.request', () => {
 
     // 3. Stalled reader.cancel() after productLibrary/too-large stops waiting on caller abort and preserves too-large.
     const abortTooLarge = new AbortController()
-    const pendingTooLarge = api.request({ operation: 'updates' }, abortTooLarge.signal)
+    const pendingTooLarge = api.request({ operation: 'preview', id: 'art_1' }, abortTooLarge.signal)
     setTimeout(() => { abortTooLarge.abort(new Error('cancel-dispose')) }, 20)
     await expect(pendingTooLarge).rejects.toMatchObject({ code: 'productLibrary/too-large' })
 

@@ -24,6 +24,7 @@ export type { LocalViewerOpener, ProductLibraryRoute, ViewerCommandRunner } from
 export { openLocalViewerUrl, resolveProductLibraryRoute, toInProcessRequest, validateLocalViewerUrl } from './operations.ts'
 
 const PRODUCT_LIBRARY_TIMEOUT_CODE = 'PRODUCT_LIBRARY_TIMEOUT'
+const NO_UPDATES_RESPONSE_BODY = '{"updates":[],"failed":[]}'
 
 declare module '@deepseek-ai/cordis' {
   interface Context {
@@ -205,6 +206,16 @@ export default class DesktopProductLibrary extends TypertRemoteService {
   async request(request: ProductLibraryRequest, signal: AbortSignal): Promise<ProductLibraryResponse> {
     signal.throwIfAborted()
     const route = resolveProductLibraryRoute(request, this.config.maxThumbnailBytes)
+    if (route.operation === 'updates') {
+      // Desktop ships a pinned Open Artifact adapter; answer with the client's expected empty
+      // update check without dispatching to the Host route or probing upstream registries.
+      return {
+        status: 200,
+        contentType: 'application/json',
+        encoding: 'utf8',
+        body: NO_UPDATES_RESPONSE_BODY,
+      }
+    }
     using budget = deadline(signal, this.config.timeoutMs, PRODUCT_LIBRARY_TIMEOUT_CODE)
     const failAborted = (): Error => abortFailure(signal, budget.signal, route.operation, this.config.timeoutMs)
     const handler = this.ctx.connection.createSharedFetchHandler('/api')

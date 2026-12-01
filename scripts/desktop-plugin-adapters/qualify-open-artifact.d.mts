@@ -22,4 +22,6 @@ export function applyClientUnderNativeCarrier(source: string): {
   error?: string
   eventSourceConstructions: number
   panelRegistered: boolean
+  updateTimersScheduled: number
+  updateSlotsRegistered: number
 }

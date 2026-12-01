@@ -98,6 +98,9 @@ export function applyClientUnderNativeCarrier(source) {
   let eventSourceConstructions = 0
   let loadedModule
   let panelRegistered = false
+  let updateTimersScheduled = 0
+  let updateSlotsRegistered = 0
+  const injectedStyles = []
   class CspBlockedEventSource {
     constructor() {
       eventSourceConstructions += 1
@@ -124,11 +127,12 @@ export function applyClientUnderNativeCarrier(source) {
     console: { ...console, warn: () => {}, error: () => {} },
     URL, URLSearchParams, TextEncoder, TextDecoder, AbortController, AbortSignal, Blob, Uint8Array, Headers, Response,
     fetch: () => Promise.reject(new TypeError('Refused to connect: CSP connect-src')),
-    setTimeout: () => 0, clearTimeout: () => {}, setInterval: () => 0, clearInterval: () => {},
+    setTimeout: () => { updateTimersScheduled += 1; return 0 }, clearTimeout: () => {},
+    setInterval: () => { updateTimersScheduled += 1; return 0 }, clearInterval: () => {},
     location: new URL('tauri://localhost/'),
     navigator: { userAgent: 'dsh-native-carrier-qualifier' },
     document: {
-      head: { appendChild: () => {} }, getElementById: () => null, querySelector: () => null,
+      head: { appendChild: (el) => { if (el?.id) injectedStyles.push(el.id) } }, getElementById: () => null, querySelector: () => null,
       createElement: () => ({ id: '', dataset: {}, textContent: '', setAttribute: () => {}, remove: () => {} }),
     },
     addEventListener: () => {}, removeEventListener: () => {},
@@ -148,14 +152,15 @@ export function applyClientUnderNativeCarrier(source) {
         inject: (_slot, factory) => { factory() },
         register: (meta) => {
           if (meta.name === 'sidebar.panellist' && meta.id === 'open-artifact') panelRegistered = true
+          if (meta.name === 'plugins.detail.actions' || meta.name === 'plugins.detail.badge') updateSlotsRegistered += 1
           return () => {}
         },
       },
     }
     loadedModule.apply(ctx)
-    return { eventSourceConstructions, panelRegistered }
+    return { eventSourceConstructions, panelRegistered, updateTimersScheduled, updateSlotsRegistered }
   } catch (error) {
-    return { error: `${error?.name ?? 'Error'}: ${error?.message ?? String(error)}`, eventSourceConstructions, panelRegistered }
+    return { error: `${error?.name ?? 'Error'}: ${error?.message ?? String(error)}`, eventSourceConstructions, panelRegistered, updateTimersScheduled, updateSlotsRegistered }
   }
 }
 
@@ -351,6 +356,8 @@ export function qualifyOpenArtifactTarball(tarballPath) {
     assert(adaptedNative.error === undefined, `adapted client failed apply under the native carrier: ${adaptedNative.error}`)
     assert(adaptedNative.eventSourceConstructions === 0, 'adapted client constructed an EventSource under the native carrier')
     assert(adaptedNative.panelRegistered, 'adapted client did not register the open-artifact sidebar panel under the native carrier')
+    assert(adaptedNative.updateTimersScheduled === 0, `adapted client scheduled ${adaptedNative.updateTimersScheduled} update timers under the native carrier`)
+    assert(adaptedNative.updateSlotsRegistered === 0, `adapted client registered ${adaptedNative.updateSlotsRegistered} plugin update slots under the native carrier`)
 
     // 3. Brand-new profile: opt-in (installed with patched bytes, omitted from bundles).
     const freshProfile = join(root, 'fresh-profile')
@@ -435,7 +442,13 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
       if (!args[1]) throw new Error('usage: qualify-open-artifact.mjs native-apply <client.js>')
       const result = applyClientUnderNativeCarrier(readFileSync(args[1], 'utf8'))
       console.log(JSON.stringify(result))
-      if (result.error !== undefined || result.eventSourceConstructions !== 0 || !result.panelRegistered) process.exit(1)
+      if (
+        result.error !== undefined
+        || result.eventSourceConstructions !== 0
+        || !result.panelRegistered
+        || result.updateTimersScheduled !== 0
+        || result.updateSlotsRegistered !== 0
+      ) process.exit(1)
     } else {
       const tarballPath = resolveExplicitTarballPath(args)
       const result = qualifyOpenArtifactTarball(tarballPath)

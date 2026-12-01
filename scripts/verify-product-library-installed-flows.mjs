@@ -462,8 +462,12 @@ console.log('ProductLibrary: packaged Host bridge and adapted Open Artifact plug
 
     // Real seeded fixture artifact title MUST appear; `读取作品列表失败` MUST NOT appear.
     await session.page.getByText(FIXTURE_TITLE, { exact: false }).first().waitFor({ timeout: 30000 })
+    // Wait past upstream's 3s FIRST_CHECK_MS timer and confirm zero runtime update banner/CTA/sidebar badge appear.
+    await session.page.waitForTimeout(3200)
     const bodyText = await session.page.locator('body').innerText()
     assert(!bodyText.includes('读取作品列表失败'), `Product Library rendered load error:\n${bodyText.slice(0, 1200)}`)
+    assert(!bodyText.includes('Open Artifact 有新版本'), `Product Library rendered runtime update banner:\n${bodyText.slice(0, 1200)}`)
+    assert.equal(await session.page.locator('[data-testid="open-artifact-update"], [data-testid="open-artifact-update-line"], [data-testid="open-artifact-update-mark"]').count(), 0)
 
     // Exercise real update + normal reload/refresh through the Product Library Remote.
     const updated = await session.remote('productLibrary/request', {

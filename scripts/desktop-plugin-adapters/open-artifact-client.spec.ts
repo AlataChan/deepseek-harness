@@ -138,11 +138,27 @@ const SYNTHETIC_CLIENT = [
   '\t\t  const source = new EventSource(routeUrl(PATHS.hostOpens));',
   '\t\t  return () => source.close();',
   '\t\t}',
+  '\t\tvar UPDATE_CSS = ".oau-panel{}";',
+  '\t\tvar MARK_CSS = ".oau-mark-dot{}";',
+  '\t\tvar stylesInjected = [];',
+  '\t\tfunction injectStyles(id) { stylesInjected.push(id); return () => {}; }',
+  '\t\tfunction look() { return updates(); }',
+  '\t\tfunction joinUpdates(ctx, plugin) {',
+  '\t\t  ctx.effect(() => injectStyles(`${plugin}/updates.css`, UPDATE_CSS + MARK_CSS), `${plugin}: update styles`);',
+  '\t\t  ctx.effect(() => {',
+  '\t\t    const first = setTimeout(() => void look(), 3000);',
+  '\t\t    const every = setInterval(() => void look(), 21600000);',
+  '\t\t    return () => { clearTimeout(first); clearInterval(every); };',
+  '\t\t  }, `${plugin}: looking for updates`);',
+  '\t\t  ctx.slots.inject("plugins.detail.actions", () => ctx.slots.register({ name: "plugins.detail.actions", id: "open-artifact.update" }));',
+  '\t\t  ctx.slots.inject("plugins.detail.badge", () => ctx.slots.register({ name: "plugins.detail.badge", id: "open-artifact.update" }));',
+  '\t\t}',
   '\t\tfunction apply(ctx) {',
   '\t\t  ctx.slots.register({ name: "sidebar.panellist", id: PANEL_ID, label: () => zh.panel });',
   '\t\t  ctx.effect(() => followHostOpens(ctx), "host.open");',
+  '\t\t  joinUpdates(ctx, "dsh-open-artifact");',
   '\t\t}',
-  '\t\treturn { PANEL_ID, apply, events, call, list, changelog, shellCommand, hostOpened, updates, thumbnailSource, storeOpen, openRemote, makeCardOpener, getReloads: () => reloads };',
+  '\t\treturn { PANEL_ID, apply, events, call, list, changelog, shellCommand, hostOpened, updates, thumbnailSource, storeOpen, openRemote, makeCardOpener, getReloads: () => reloads, getStylesInjected: () => stylesInjected };',
   '}});',
   '',
 ].join('\n')
@@ -208,20 +224,21 @@ describe('open-artifact scoped desktop adapter (source-plane deterministic)', ()
     await native['call']!('/api/open-artifact.artifacts.preview', { id: 'art_1' })
     await native['call']!('/api/open-artifact.artifacts.update', { id: 'art_1' }, { method: 'POST', body: JSON.stringify({ pinned: true, ignored: 1 }) })
     await native['changelog']!()
-    await native['updates']!()
+    const updatesResponse = await native['updates']!() as Response
+    expect(updatesResponse.status).toBe(200)
+    expect(await updatesResponse.json()).toEqual({ updates: [], failed: [] })
     await native['storeOpen']!({ id: 'art_1' }, 'share')
     expect(native['getReloads']!()).toBe(1)
     const cardOpener = native['makeCardOpener']!({}, 's1') as { openThread: (data: Record<string, unknown>, thread?: string) => void }
     cardOpener.openThread({ artifactId: 'art_1', viewUrl: 'http://127.0.0.1:43210/a/art_1' }, 'thr_1')
     await new Promise(resolve => setTimeout(resolve, 10))
-    expect(envelopes.map(envelope => envelope.method)).toEqual(Array(8).fill('productLibrary/request'))
+    expect(envelopes.map(envelope => envelope.method)).toEqual(Array(7).fill('productLibrary/request'))
     expect(envelopes.map(envelope => envelope.payload.args.request)).toEqual([
       { operation: 'list' },
       { operation: 'open', id: 'art_1' },
       { operation: 'preview', id: 'art_1' },
       { operation: 'update', id: 'art_1', pinned: true },
-      { operation: 'changelog', upcoming: true },
-      { operation: 'updates' },
+      { operation: 'changelog', upcoming: false },
       { operation: 'open', id: 'art_1', viewer: 'browser', panel: 'share' },
       { operation: 'open', id: 'art_1', viewer: 'browser', thread: 'thr_1' },
     ])
@@ -233,7 +250,7 @@ describe('open-artifact scoped desktop adapter (source-plane deterministic)', ()
       .rejects.toThrow(/must target a local library route/)
     await expect(native['shellCommand']!('view-1')).rejects.toThrow(/not available in the desktop app/)
     await expect(native['hostOpened']!('req-1')).rejects.toThrow(/not available in the desktop app/)
-    expect(envelopes).toHaveLength(8)
+    expect(envelopes).toHaveLength(7)
 
     const aborted = new AbortController()
     aborted.abort(new Error('client-cancelled'))
@@ -246,10 +263,40 @@ describe('open-artifact scoped desktop adapter (source-plane deterministic)', ()
     })
     await expect(remoteFailure['list']!()).rejects.toThrow('Open Artifact is not enabled')
 
+    // Non-desktop apps preserve upstream update timers, plugin detail slots, and same-origin fetches.
     const sameOrigin: string[] = []
-    const web = load({ fetch: async (url: string) => { sameOrigin.push(url); return new Response('{"artifacts":[],"types":[]}') } })
+    let webTimers = 0
+    const webSlots: string[] = []
+    const web = load({
+      fetch: async (url: string) => {
+        sameOrigin.push(url)
+        if (url.includes('.updates')) {
+          return new Response(JSON.stringify({ updates: [{ name: 'dsh-open-artifact', version: '0.17.0', latest: '0.19.1' }], failed: [] }))
+        }
+        return new Response('{"artifacts":[],"types":[]}')
+      },
+      setTimeout: (fn: () => void) => { webTimers += 1; fn(); return 0 },
+      setInterval: () => { webTimers += 1; return 0 },
+      clearTimeout: () => {},
+      clearInterval: () => {},
+    })
+    web['apply']!({
+      effect: (fn: () => void) => { fn() },
+      slots: {
+        inject: (_name: string, factory: () => void) => { factory() },
+        register: (meta: { name: string }) => { webSlots.push(meta.name) },
+      },
+    })
     expect(await web['list']!()).toEqual({ artifacts: [], types: [] })
-    expect(sameOrigin).toEqual(['api/open-artifact.artifacts'])
+    await web['changelog']!()
+    expect(webTimers).toBe(2)
+    expect(webSlots).toContain('plugins.detail.actions')
+    expect(webSlots).toContain('plugins.detail.badge')
+    expect(sameOrigin).toEqual([
+      'api/open-artifact.artifacts.updates',
+      'api/open-artifact.artifacts',
+      'api/open-artifact.artifacts.changelog?upcoming=1',
+    ])
   })
 
   it('keeps the native desktop carrier boot alive where WebKit throws on CSP-blocked EventSource', () => {
@@ -262,7 +309,12 @@ describe('open-artifact scoped desktop adapter (source-plane deterministic)', ()
       expectedSha256: sha256(SYNTHETIC_CLIENT),
     })
     const adapted = applyClientUnderNativeCarrier(patched)
-    expect(adapted).toEqual({ eventSourceConstructions: 0, panelRegistered: true })
+    expect(adapted).toEqual({
+      eventSourceConstructions: 0,
+      panelRegistered: true,
+      updateTimersScheduled: 0,
+      updateSlotsRegistered: 0,
+    })
   })
 
   it('rejects a client whose EventSource, fetch, thumbnail, or viewer-open sites moved', () => {
@@ -298,6 +350,10 @@ describe('open-artifact scoped desktop adapter (source-plane deterministic)', ()
     expect(() => patchOpenArtifactClientSource(missingOpenThread, {
       expectedSha256: sha256(missingOpenThread),
     })).toThrow(/could not find openThread site/)
+    const missingJoinUpdates = SYNTHETIC_CLIENT.replace('function joinUpdates(ctx, plugin) {', 'function joinUpdatesMoved(ctx, plugin) {')
+    expect(() => patchOpenArtifactClientSource(missingJoinUpdates, {
+      expectedSha256: sha256(missingJoinUpdates),
+    })).toThrow(/could not find joinUpdates site/)
   })
 
   it('rejects tampered bytes, double-patching, and missing or ambiguous replacement targets', () => {

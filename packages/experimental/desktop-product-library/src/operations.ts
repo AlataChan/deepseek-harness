@@ -125,7 +125,9 @@ export function resolveProductLibraryRoute(raw: unknown, maxThumbnailBytes: numb
       return { ...base, method: 'GET', path: `${OPEN_ARTIFACT_ROUTE_BASE}.updates` }
     case 'changelog': {
       if (request.upcoming !== undefined && typeof request.upcoming !== 'boolean') throw invalid('upcoming must be a boolean')
-      return { ...base, method: 'GET', path: `${OPEN_ARTIFACT_ROUTE_BASE}.changelog`, query: request.upcoming === true ? { upcoming: '1' } : {} }
+      // Desktop pins Open Artifact and manages upgrades with the app bundle, so omit `upcoming=1`
+      // to keep changelog reads local without triggering upstream registry or GitHub probes.
+      return { ...base, method: 'GET', path: `${OPEN_ARTIFACT_ROUTE_BASE}.changelog` }
     }
     case 'open': {
       if (request.viewer !== undefined && request.viewer !== 'browser') throw invalid('viewer must be "browser"')
