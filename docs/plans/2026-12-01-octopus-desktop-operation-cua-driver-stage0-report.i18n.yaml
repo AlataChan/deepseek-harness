@@ -1,0 +1,31 @@
+# Bilingual-pair consistency record for 2026-12-01-octopus-desktop-operation-cua-driver-stage0-report.md (docs/i18n/README.md): per heading
+# section, a hash of its English and Chinese blocks outside code blocks and generated regions.
+# After editing either side, bring the other along and re-record with:
+#   pnpm run verify-translation-pairing --write docs/plans/2026-12-01-octopus-desktop-operation-cua-driver-stage0-report.md
+/octopus-desktop-operation-cua-driver-stage-0-qualification-report:
+  en: 8c45f6482e015570
+  zh: f67ee3d1b4865e2c
+/octopus-desktop-operation-cua-driver-stage-0-qualification-report/scope-and-host-environment:
+  en: d9af905789be7658
+  zh: e776dfa80f6ac9ac
+/octopus-desktop-operation-cua-driver-stage-0-qualification-report/locked-stage-0-decisions:
+  en: c3f4695343f64bdc
+  zh: 319a9839916acc4b
+/octopus-desktop-operation-cua-driver-stage-0-qualification-report/upstream-artifacts-sizes-signing-and-license-hygiene:
+  en: 484dcce42f793f22
+  zh: c120073c64ef3211
+/octopus-desktop-operation-cua-driver-stage-0-qualification-report/real-out-of-process-mcp-comparison:
+  en: 0007f838e1b41101
+  zh: b92151023e516f5d
+/octopus-desktop-operation-cua-driver-stage-0-qualification-report/benign-dedicated-test-windows-text-only-paths-and-lease-isolation:
+  en: b2709d894389e42e
+  zh: 57eddb2aadf32bef
+/octopus-desktop-operation-cua-driver-stage-0-qualification-report/windows-containment-feasibility-and-artifact-audit:
+  en: 1bc0c417f78a9e24
+  zh: 4efd21a9a3d7ba61
+/octopus-desktop-operation-cua-driver-stage-0-qualification-report/repeatable-qualification-harness-and-commands:
+  en: 784f5ba34b6ba9dd
+  zh: 63ecb33061ee8e4a
+/octopus-desktop-operation-cua-driver-stage-0-qualification-report/unverified-targets-and-exact-blockers:
+  en: fb84e7c911f9b786
+  zh: c8aa2bacda0159fa
