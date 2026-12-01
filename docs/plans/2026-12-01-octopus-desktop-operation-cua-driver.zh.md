@@ -52,7 +52,7 @@
 在 `src/lease.ts` 中将租约获取拆分为按平台选择的 `DesktopLease` 适配器，并且只在 POSIX 上加载 flock 绑定，使 Windows 托管器永远不会解析 POSIX 原生插件：
 
 - **macOS（`darwin-arm64`、`darwin-x64`）：** 保留现有的非阻塞独占 `flock`，锁定 `<appDataDirectory>/agent-desktop.lock` 并经 stdio fd 3 继承给子进程，确保托管器被杀后只要子进程仍在运行就不会提前释放租约。两个后端共用这一路径；若按后端使用不同锁文件，`agent-desktop` 子进程与 `cua-driver` 子进程就能同时操作同一桌面。该文件永不重命名、永不删除。
-- **Windows（`win32-x64`）：** 托管器用 `net.Server` 监听 `\\.\pipe\octopus-desktop-operation-<sha256(appDataDirectory)>`；libuv 以独占方式创建首个管道实例，第二个监听者会以 `EADDRINUSE` 失败，统一映射为 `DesktopLeaseBusyError` 与 `SHARED_DESKTOP_LEASE_HELD`。驱动开始执行前必须纳入关闭即终止、禁止脱离的专用 Windows 作业对象，辅助进程亦受约束。执行前若无法确认约束生效，终止启动。阶段 3 在 Windows 安装版验收。
+- **Windows（`win32-x64`）：** 托管器用 `net.Server` 监听 `\\.\pipe\octopus-desktop-operation-<sha256(appDataDirectory)>`；libuv 以独占方式创建首个管道实例，第二个监听者会以 `EADDRINUSE` 失败，统一映射为 `DesktopLeaseBusyError` 与 `SHARED_DESKTOP_LEASE_HELD`。驱动开始执行前必须纳入关闭即终止、禁止脱离的专用 Windows 作业对象，辅助进程亦受约束。执行前若无法确认约束生效，终止启动。由 Windows 专用托管启动器创建挂起的驱动进程，将其纳入专用作业对象，成功后才恢复执行。加入失败时终止并回收挂起的子进程。启动器随 EXE 打包校验。阶段 0 验证原型，阶段 3 在 Windows 安装版验收子进程和孙进程同时退出。
 
 ### 4. 分发模式与安装包体积预算
 
