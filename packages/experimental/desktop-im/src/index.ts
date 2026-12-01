@@ -5,7 +5,7 @@ import { isAbsolute, join } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import Schema from '@deepseek-ai/schemastery'
 import { TypertRemoteService, Remote } from '@deepseek-ai/dsh-typert-protocol'
-import { credentialRef } from '@deepseek-ai/dsh-credentials'
+import { credentialRef, parseCredentialKey } from '@deepseek-ai/dsh-credentials'
 import { dshHomePath } from '@deepseek-ai/dsh-home-paths'
 import type {} from '@deepseek-ai/dsh-llm'
 import type {} from '@deepseek-ai/dsh-session-persistence'
@@ -170,12 +170,35 @@ export default class DesktopIm extends TypertRemoteService {
       },
     })
     this.roomStore = roomStore
+    const resolveChannelSecret = async (selected: ImChannel, secretRef: string | null): Promise<string | undefined> => {
+      if (secretRef === null) return (await ctx.credentials.resolve(imSecretRef(selected)))?.value
+      const record = await ctx.credentials.readRecord(parseCredentialKey(secretRef))
+      return record?.kind === 'api-key' && typeof record.key === 'string' && record.key.length > 0
+        ? record.key
+        : undefined
+    }
     const transportDeps = internals.transportDependencies ?? {}
     for (const channel of channelSchema.options) {
       const controller = new ImConnectionController(channel, directory, {
-        hasSecret: async selected => (await ctx.credentials.describe(imSecretRef(selected))).configured,
-        getSecret: async selected => (await ctx.credentials.resolve(imSecretRef(selected)))?.value,
-        setSecret: async (selected, secret) => { await ctx.credentials.set(imSecretRef(selected), secret) },
+        hasSecret: async (selected, secretRef) => (
+          secretRef === null
+            ? (await ctx.credentials.describe(imSecretRef(selected))).configured
+            : (await resolveChannelSecret(selected, secretRef)) !== undefined
+        ),
+        getSecret: resolveChannelSecret,
+        setSecret: async (selected, secret, secretRef) => {
+          if (secretRef === null) {
+            await ctx.credentials.set(imSecretRef(selected), secret)
+            return
+          }
+          await ctx.credentials.modifyRecord(
+            parseCredentialKey(secretRef),
+            () => Promise.resolve({ kind: 'api-key' as const, key: secret }),
+          )
+        },
+        deleteSecret: async (_selected, secretRef) => {
+          await ctx.credentials.deleteRecord(parseCredentialKey(secretRef))
+        },
         validate: async (config) => {
           if (!isAbsolute(config.cwd)) throw new Error('Select an absolute workspace directory')
           const cwd = await realpath(config.cwd)
@@ -186,12 +209,12 @@ export default class DesktopIm extends TypertRemoteService {
           if (!ctx.llm.listProviders().some(provider => provider.id === config.provider)) throw new Error('Configure the selected model provider first')
           return { ...config, cwd }
         },
-        create: async (selected, config, failure, test, generation) => {
+        create: async (selected, config, failure, test, generation, secretRef) => {
           if (this.closed) throw new Error('Desktop IM is closing')
-          const secret = await ctx.credentials.resolve(imSecretRef(selected))
+          const secret = await resolveChannelSecret(selected, secretRef)
           if (!secret) throw new Error('IM app secret is missing')
-          if (test) return createDesktopImProbe(selected, config.appId, secret.value, config.tenantId, transportDeps)
-          return createDesktopImRuntime(ctx, { ...config, provider: selected, appSecret: secret.value,
+          if (test) return createDesktopImProbe(selected, config.appId, secret, config.tenantId, transportDeps)
+          return createDesktopImRuntime(ctx, { ...config, provider: selected, appSecret: secret,
             modelSelection: { provider: config.provider, model: config.model },
             stateDirectory: join(directory, selected, createHash('sha256')
               .update(JSON.stringify([config.appId, config.tenantId, config.chatId, config.senderId, config.cwd])).digest('hex')),

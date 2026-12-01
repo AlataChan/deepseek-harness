@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { mkdtemp, readFile, realpath, rm } from 'node:fs/promises'
+import { mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
@@ -7,13 +7,14 @@ import { mountAgentLoopTestDependencies } from '@deepseek-ai/dsh-agent-loop-test
 import AgentLoop from '@deepseek-ai/dsh-agent-loop'
 import JsonlSessionPersistence from '@deepseek-ai/dsh-session-persistence-jsonl'
 import CredentialsLocal from '@deepseek-ai/dsh-credentials-local'
+import { parseCredentialKey } from '@deepseek-ai/dsh-credentials'
 import Storage from '@deepseek-ai/dsh-storage'
 import { LlmAdapter, type GenerateOptions, type StreamChunk } from '@deepseek-ai/dsh-llm'
 import TypertRegistry from '@deepseek-ai/dsh-typert-registry'
 import { TypertGatewayService } from '@deepseek-ai/dsh-api-gateway'
 import type { FeishuEventDispatcherLike } from '@deepseek-ai/dsh-experimental-im-feishu/desktop'
 import { TOPIC_ROBOT, type DWClientLike, type DingTalkCallbackAck, type DingTalkDownStream } from '@deepseek-ai/dsh-experimental-im-dingtalk'
-import DesktopIm from '../src/index.ts'
+import DesktopIm, { imSecretRef } from '../src/index.ts'
 import type { ImChannel, ImSnapshot } from '../src/schema.ts'
 
 class FixtureModel extends LlmAdapter {
@@ -519,6 +520,167 @@ describe('local guided IM pairing through real normalizers and DesktopIm RPC gat
       await h.ctx.fiber.dispose()
       expect(dingSocket.closedCount).toBeGreaterThanOrEqual(1)
     } finally {
+      await h.dispose()
+    }
+  })
+
+  it('resolves exact per-generation credentials through real CredentialsLocal across restart, manual save, same-app reuse, legacy compat, and missing-ref isolation', async () => {
+    const h = await setupPairingHost()
+    let restartedCtx: Context | undefined
+    try {
+      const settingsPath = join(h.root, 'settings', 'feishu.json')
+      const credentialsPath = join(h.root, 'credentials.yaml')
+      // 1. Seed legacy v1 channel secret + legacy feishu.json (no secretRef), then boot fresh Host.
+      await h.ctx.credentials.set(imSecretRef('feishu'), 'legacy-feishu-secret')
+      await writeFile(settingsPath, JSON.stringify({
+        schemaVersion: 1,
+        config: {
+          appId: 'cli_legacy',
+          tenantId: 'tenant_legacy',
+          chatId: 'oc_legacy',
+          senderId: 'ou_legacy',
+          cwd: h.workspace,
+          provider: 'fixture',
+          model: 'fixture-model',
+        },
+        enabled: false,
+        generation: '550e8400-e29b-41d4-a716-446655440000',
+      }) + '\n')
+      await h.ctx.fiber.dispose()
+
+      const bootOnSameDisk = async () => {
+        const ctx = new Context()
+        await mountAgentLoopTestDependencies(ctx)
+        await ctx.plugin(Storage)
+        await ctx.plugin(JsonlSessionPersistence, { root: join(h.root, 'sessions') })
+        await ctx.plugin(AgentLoop)
+        await ctx.plugin(CredentialsLocal, { path: credentialsPath })
+        await ctx.plugin(TypertRegistry)
+        await ctx.plugin(TypertGatewayService)
+        ctx.llm.registerAdapter(['fixture'], new FixtureModel())
+        const dispatchers: FakeFeishuDispatcher[] = []
+        const observedSecrets: string[] = []
+        const deployment = DesktopIm.Config({
+          settingsDirectory: join(h.root, 'settings'),
+          dispatchIntervalMs: 15,
+          shutdownTimeoutMs: 2000,
+          pairingTimeoutMs: 60_000,
+          maxReconciliationEvents: 64,
+          ingress: {
+            maxStoredDeliveries: 100,
+            maxPendingAdmissions: 10,
+            maxPromptBytes: 32768,
+            maxReplyBytes: 32768,
+            maxEventAgeMs: 300_000,
+            maxFutureSkewMs: 30_000,
+            maxOutboxAttempts: 2,
+          },
+          participantRoom: {
+            endpointUrl: '',
+            caCertPath: '',
+            serverCertSha256: '',
+            clientCertPath: '',
+            clientKeyPath: '',
+            timeoutMs: 2000,
+          },
+        })
+        new DesktopIm(ctx, deployment, {
+          transportDependencies: {
+            feishu: {
+              clientFactory: {
+                createWSClient: (cfg) => {
+                  observedSecrets.push(cfg.appSecret)
+                  return new FakeFeishuSocket()
+                },
+                createEventDispatcher: () => {
+                  const dispatcher = new FakeFeishuDispatcher()
+                  dispatchers.push(dispatcher)
+                  return dispatcher
+                },
+              },
+            },
+          },
+        })
+        const rpc = <T = ImSnapshot>(method: string, args: Record<string, unknown> = {}) =>
+          ctx.typertGateway.invoke({ namespace: 'desktopIm', method, args }) as Promise<T>
+        return { ctx, dispatchers, observedSecrets, rpc }
+      }
+
+      const firstBoot = await bootOnSameDisk()
+      restartedCtx = firstBoot.ctx
+      const legacyRows = await firstBoot.rpc<ImSnapshot[]>('list')
+      expect(legacyRows.find(row => row.channel === 'feishu')?.secretConfigured).toBe(true)
+      await firstBoot.rpc('test', { channel: 'feishu' })
+      expect(firstBoot.observedSecrets.at(-1)).toBe('legacy-feishu-secret')
+
+      // 2. Cross-app guided pairing to App B writes opaque secretRef in feishu.json and keeps legacy secret intact.
+      const pairB = await firstBoot.rpc('beginPairing', {
+        channel: 'feishu',
+        input: { appId: 'cli_app_b', secret: 'secret-app-b' },
+      })
+      await firstBoot.dispatchers.at(-1)!.invoke(feishuFrame({
+        id: 'pair-b-1',
+        appId: 'cli_app_b',
+        tenantKey: 'tenant_b',
+        chatId: 'oc_b',
+        senderOpenId: 'ou_b',
+        text: pairB.pairing!.code!,
+      }))
+      const savedB = await firstBoot.rpc('confirmPairing', {
+        channel: 'feishu',
+        input: {
+          attemptId: pairB.pairing!.attemptId,
+          cwd: h.workspace,
+          provider: 'fixture',
+          model: 'fixture-model',
+        },
+      })
+      expect(savedB.config?.appId).toBe('cli_app_b')
+      expect(savedB.secretConfigured).toBe(true)
+      const diskText = await readFile(settingsPath, 'utf8')
+      expect(diskText).not.toContain('secret-app-b')
+      const diskJson = JSON.parse(diskText) as { secretRef?: string }
+      expect(diskJson.secretRef).toMatch(/^desktop-im\/feishu-/)
+      // Legacy credential ref was never overwritten.
+      expect((await firstBoot.ctx.credentials.resolve(imSecretRef('feishu')))?.value).toBe('legacy-feishu-secret')
+
+      // 3. Manual save with blank secret + same-app blank-secret pairing + enable + cold restart all resolve App B's exact ref.
+      await firstBoot.rpc('save', {
+        channel: 'feishu',
+        config: savedB.config,
+        secret: '',
+      })
+      const sameAppPair = await firstBoot.rpc('beginPairing', {
+        channel: 'feishu',
+        input: { appId: 'cli_app_b', secret: '' },
+      })
+      expect(sameAppPair.pairing?.status).toBe('listening')
+      await firstBoot.rpc('cancelPairing', { channel: 'feishu', attemptId: sameAppPair.pairing!.attemptId })
+      await firstBoot.rpc('setEnabled', { channel: 'feishu', enabled: true })
+      await firstBoot.ctx.fiber.dispose()
+
+      const secondBoot = await bootOnSameDisk()
+      restartedCtx = secondBoot.ctx
+      const restartedRow = (await secondBoot.rpc<ImSnapshot[]>('list')).find(row => row.channel === 'feishu')!
+      expect(restartedRow.config?.appId).toBe('cli_app_b')
+      expect(restartedRow.enabled).toBe(true)
+      expect(restartedRow.phase).toBe('connected')
+      expect(restartedRow.secretConfigured).toBe(true)
+      expect(secondBoot.observedSecrets).toEqual(['secret-app-b'])
+
+      // 4. Delete App B's exact record while legacy OCTOPUS_IM_FEISHU_APP_SECRET still exists -> fails closed (no legacy fallback!).
+      await secondBoot.rpc('setEnabled', { channel: 'feishu', enabled: false })
+      await secondBoot.ctx.credentials.deleteRecord(parseCredentialKey(diskJson.secretRef!))
+      const afterDelete = (await secondBoot.rpc<ImSnapshot[]>('list')).find(row => row.channel === 'feishu')!
+      expect(afterDelete.secretConfigured).toBe(false)
+      await expect(secondBoot.rpc('setEnabled', { channel: 'feishu', enabled: true })).rejects.toThrow('not configured')
+      await expect(secondBoot.rpc('test', { channel: 'feishu' })).rejects.toThrow('not configured')
+      await expect(secondBoot.rpc('beginPairing', {
+        channel: 'feishu',
+        input: { appId: 'cli_app_b', secret: '' },
+      })).rejects.toThrow('Enter the app secret')
+    } finally {
+      await restartedCtx?.fiber.dispose().catch(() => undefined)
       await h.dispose()
     }
   })

@@ -7,22 +7,36 @@ import type { IncomingImMessage } from '@deepseek-ai/dsh-experimental-im-feishu/
 import { ImConnectionController, type ImControllerOptions, type ImControllerOwner } from '../src/controller.ts'
 import type { ConnectionConfig } from '../src/schema.ts'
 
-const storedMetaSchema = z.object({ generation: z.string(), enabled: z.boolean() })
+const storedMetaSchema = z.object({
+  generation: z.string(),
+  enabled: z.boolean(),
+  secretRef: z.string().optional(),
+})
 
 const config: ConnectionConfig = { appId: 'app', tenantId: 'org', chatId: 'private-chat', senderId: 'operator', cwd: '/workspace', provider: 'fixture', model: 'fixture-model' }
 
 async function fixture(options: ImControllerOptions = {}) {
   const directory = await mkdtemp(join(tmpdir(), 'desktop-im-controller-'))
-  let secret = ''
+  let legacySecret = ''
+  const recordSecrets = new Map<string, string>()
   const close = vi.fn(async () => {})
   const start = vi.fn(async () => {})
   const pairingStart = vi.fn(async () => {})
   const pairingClose = vi.fn(async () => {})
   let pairingHandler: ((event: IncomingImMessage) => void) | undefined
+  const readActiveSecret = (secretRef: string | null) => (
+    secretRef === null ? (legacySecret || undefined) : recordSecrets.get(secretRef)
+  )
   const owner: ImControllerOwner = {
-    hasSecret: async () => Boolean(secret),
-    getSecret: async () => secret || undefined,
-    setSecret: async (_channel, value) => { secret = value },
+    hasSecret: async (_channel, secretRef) => readActiveSecret(secretRef) !== undefined,
+    getSecret: async (_channel, secretRef) => readActiveSecret(secretRef),
+    setSecret: async (_channel, value, secretRef) => {
+      if (secretRef === null) legacySecret = value
+      else recordSecrets.set(secretRef, value)
+    },
+    deleteSecret: async (_channel, secretRef) => {
+      recordSecrets.delete(secretRef)
+    },
     validate: async value => value,
     create: vi.fn(async () => ({ start, close, isConnected: () => true, hasDeliveryFailure: () => false })),
     createPairing: vi.fn(async (
@@ -36,6 +50,14 @@ async function fixture(options: ImControllerOptions = {}) {
     }),
   }
   const controller = new ImConnectionController('feishu', directory, owner, options)
+  const getCommittedSecret = async () => {
+    try {
+      const parsed = storedMetaSchema.parse(JSON.parse(await readFile(join(directory, 'feishu.json'), 'utf8')))
+      return readActiveSecret(parsed.secretRef ?? null) ?? ''
+    } catch {
+      return legacySecret
+    }
+  }
   return {
     directory,
     owner,
@@ -43,8 +65,15 @@ async function fixture(options: ImControllerOptions = {}) {
     close,
     pairingStart,
     pairingClose,
+    recordSecrets,
+    setLegacySecret: (value: string) => { legacySecret = value },
+    getLegacySecret: () => legacySecret,
     emitPairing: (event: IncomingImMessage) => { pairingHandler?.(event) },
-    getSecret: () => secret,
+    getSecret: () => {
+      if (recordSecrets.size === 1) return [...recordSecrets.values()][0] ?? ''
+      return legacySecret
+    },
+    getCommittedSecret,
     controller,
     async dispose() {
       await controller.close(); await rm(directory, { recursive: true, force: true })
@@ -93,7 +122,14 @@ describe('desktop IM connection settings', () => {
     try {
       await f.controller.save(config, 'secret')
       expect((await f.controller.test()).phase).toBe('off')
-      expect(f.owner.create).toHaveBeenCalledWith('feishu', config, expect.any(Function), true, expect.any(String))
+      expect(f.owner.create).toHaveBeenCalledWith(
+        'feishu',
+        config,
+        expect.any(Function),
+        true,
+        expect.any(String),
+        expect.stringMatching(/^desktop-im\/feishu-/),
+      )
       expect(f.close).toHaveBeenCalledTimes(1)
       expect((await f.controller.snapshot()).enabled).toBe(false)
     } finally { await f.dispose() }
@@ -421,8 +457,8 @@ describe('desktop IM connection settings', () => {
         provider: 'fixture',
         model: 'fixture-model',
       })).rejects.toThrow('expired')
-      expect(f.getSecret()).toBe('')
-      expect(await f.owner.hasSecret('feishu')).toBe(false)
+      expect(await f.getCommittedSecret()).toBe('')
+      expect(await f.owner.hasSecret('feishu', null)).toBe(false)
       expect((await f.controller.snapshot()).config).toBeNull()
 
       // Close while pairing start() is still in flight must close the created transport and reject cleanly.
@@ -526,8 +562,9 @@ describe('desktop IM connection settings', () => {
       } finally {
         await chmod(f.directory, 0o700)
       }
-      expect(await f.owner.hasSecret('feishu')).toBe(false)
-      expect(f.getSecret()).toBe('')
+      expect(await f.owner.hasSecret('feishu', null)).toBe(false)
+      expect(f.recordSecrets.size).toBe(0)
+      expect(await f.getCommittedSecret()).toBe('')
       expect((await f.controller.snapshot()).pairing?.status).toBe('matched')
 
       // Deterministic retry succeeds after directory becomes writable again.
@@ -538,9 +575,10 @@ describe('desktop IM connection settings', () => {
         model: 'fixture-model',
       })
       expect(committedA.config?.appId).toBe('app-a')
-      expect(f.getSecret()).toBe('secret-a')
+      expect(await f.getCommittedSecret()).toBe('secret-a')
 
-      // Sub-case B: Re-pair to App B; forced config-write failure preserves App A config AND secret-a intact.
+      // Sub-case B: Re-pair to App B; forced config-write failure preserves App A config AND secret-a intact
+      // even across a fresh controller reload and even if orphan cleanup fails.
       const rePair = await f.controller.beginPairing({ appId: 'app-b', secret: 'secret-b' })
       f.emitPairing({
         provider: 'feishu',
@@ -554,6 +592,8 @@ describe('desktop IM connection settings', () => {
         chatType: 'p2p',
         text: rePair.pairing!.code!,
       })
+      const originalDelete = f.owner.deleteSecret
+      f.owner.deleteSecret = async () => { throw new Error('orphan cleanup skipped') }
       await chmod(f.directory, 0o500)
       try {
         await expect(f.controller.confirmPairing({
@@ -564,41 +604,237 @@ describe('desktop IM connection settings', () => {
         })).rejects.toThrow('IM settings could not be saved')
       } finally {
         await chmod(f.directory, 0o700)
+        f.owner.deleteSecret = originalDelete
       }
-      expect(f.getSecret()).toBe('secret-a')
+      expect(await f.getCommittedSecret()).toBe('secret-a')
       const diskAfterConfigFail = storedMetaSchema.parse(JSON.parse(await readFile(join(f.directory, 'feishu.json'), 'utf8')))
       expect(diskAfterConfigFail.enabled).toBe(false)
       expect((await f.controller.snapshot()).config?.appId).toBe('app-a')
 
-      // Sub-case C: Forced credential-write failure rolls back feishu.json to App A and preserves secret-a, then retry succeeds.
-      const originalSetSecret = f.owner.setSecret
-      f.owner.setSecret = async () => { throw new Error('credential store unavailable') }
-      await expect(f.controller.confirmPairing({
-        attemptId: rePair.pairing!.attemptId,
-        cwd: '/workspace/b',
-        provider: 'fixture',
-        model: 'fixture-model',
-      })).rejects.toThrow('IM credentials could not be saved')
-      f.owner.setSecret = originalSetSecret
-      expect(f.getSecret()).toBe('secret-a')
-      expect((await f.controller.snapshot()).config?.appId).toBe('app-a')
-      const rolledBack = JSON.parse(await readFile(join(f.directory, 'feishu.json'), 'utf8')) as { config: ConnectionConfig }
-      expect(rolledBack.config.appId).toBe('app-a')
+      // Fresh controller loaded from disk still resolves App A and secret-a (never the orphan staged App B ref).
+      const restartedAfterFail = new ImConnectionController('feishu', f.directory, f.owner)
+      try {
+        await restartedAfterFail.load()
+        const snap = await restartedAfterFail.snapshot()
+        expect(snap.config?.appId).toBe('app-a')
+        expect(snap.secretConfigured).toBe(true)
+        await restartedAfterFail.test()
+        expect(f.owner.create).toHaveBeenLastCalledWith(
+          'feishu',
+          expect.objectContaining({ appId: 'app-a' }),
+          expect.any(Function),
+          true,
+          expect.any(String),
+          diskAfterConfigFail.secretRef,
+        )
+      } finally {
+        await restartedAfterFail.close()
+      }
 
-      // Deterministic retry commits App B and secret-b cleanly.
-      const committedB = await f.controller.confirmPairing({
+      // Sub-case C: Interrupted pre-publication while setSecret is in flight -> fresh reload sees App A + secret-a.
+      let releaseStaging!: () => void
+      const stagingGate = new Promise<void>((resolve) => { releaseStaging = resolve })
+      const originalSetSecret = f.owner.setSecret
+      f.owner.setSecret = async (channel, value, ref) => {
+        await originalSetSecret(channel, value, ref)
+        await stagingGate
+      }
+      const inFlightConfirm = f.controller.confirmPairing({
         attemptId: rePair.pairing!.attemptId,
         cwd: '/workspace/b',
         provider: 'fixture',
         model: 'fixture-model',
       })
+      await vi.waitFor(() => { expect([...f.recordSecrets.values()].includes('secret-b')).toBe(true) })
+      const restartedMidStaging = new ImConnectionController('feishu', f.directory, f.owner)
+      try {
+        await restartedMidStaging.load()
+        const midSnap = await restartedMidStaging.snapshot()
+        expect(midSnap.config?.appId).toBe('app-a')
+        expect(midSnap.secretConfigured).toBe(true)
+        expect(await f.getCommittedSecret()).toBe('secret-a')
+      } finally {
+        await restartedMidStaging.close()
+      }
+      releaseStaging()
+      const committedB = await inFlightConfirm
       expect(committedB.config?.appId).toBe('app-b')
       expect(committedB.pairing).toBeUndefined()
-      expect(f.getSecret()).toBe('secret-b')
+      expect(await f.getCommittedSecret()).toBe('secret-b')
     } finally {
       await chmod(f.directory, 0o700).catch(() => undefined)
       await f.dispose()
     }
+  })
+
+  it('guards matched state and expiry across async teardown, validation, and staging without null dereference or commit', async () => {
+    let nowMs = 4_000_000
+    const f = await fixture({ pairingTimeoutMs: 100, now: () => nowMs })
+    try {
+      // Case 1: Expiry elapses during async transport.close() teardown inside confirmPairing -> no null dereference, no validate/write.
+      const validateSpy = vi.spyOn(f.owner, 'validate')
+      const setSecretSpy = vi.spyOn(f.owner, 'setSecret')
+      const first = await f.controller.beginPairing({ appId: 'app-1', secret: 'sec-1' })
+      // Make background teardown reject once so confirmPairing must await teardown synchronously.
+      f.pairingClose.mockRejectedValueOnce(new Error('first bg close failed'))
+      f.emitPairing({
+        provider: 'feishu',
+        appId: 'app-1',
+        tenantId: 'org-1',
+        chatId: 'chat-1',
+        senderId: 'ou_1',
+        eventId: 'evt-td',
+        messageId: 'msg-td',
+        createTime: nowMs,
+        chatType: 'p2p',
+        text: first.pairing!.code!,
+      })
+      await vi.waitFor(async () => { expect((await f.controller.snapshot()).pairing?.error).toBe('shutdown') })
+      f.pairingClose.mockImplementationOnce(async () => { nowMs += 150 })
+      await expect(f.controller.confirmPairing({
+        attemptId: first.pairing!.attemptId,
+        cwd: '/workspace',
+        provider: 'fixture',
+        model: 'fixture-model',
+      })).rejects.toThrow('expired')
+      expect(validateSpy).not.toHaveBeenCalled()
+      expect(setSecretSpy).not.toHaveBeenCalled()
+      expect((await f.controller.snapshot()).config).toBeNull()
+
+      // Case 2: Expiry elapses during async owner.validate() on same-app stored-secret reuse -> refuses commit!
+      await f.controller.save(config, 'saved-secret')
+      const second = await f.controller.beginPairing({ appId: 'app', secret: '' })
+      f.emitPairing({
+        provider: 'feishu',
+        appId: 'app',
+        tenantId: 'org-new',
+        chatId: 'chat-new',
+        senderId: 'ou_new',
+        eventId: 'evt-val',
+        messageId: 'msg-val',
+        createTime: nowMs,
+        chatType: 'p2p',
+        text: second.pairing!.code!,
+      })
+      validateSpy.mockImplementationOnce(async (value) => { nowMs += 150; return value })
+      await expect(f.controller.confirmPairing({
+        attemptId: second.pairing!.attemptId,
+        cwd: '/workspace/new',
+        provider: 'fixture',
+        model: 'fixture-model',
+      })).rejects.toThrow('expired')
+      expect((await f.controller.snapshot()).config?.chatId).toBe('private-chat')
+
+      // Case 3: Expiry elapses during async setSecret staging -> cleans up staged orphan and never publishes config!
+      const third = await f.controller.beginPairing({ appId: 'app-3', secret: 'sec-3' })
+      f.emitPairing({
+        provider: 'feishu',
+        appId: 'app-3',
+        tenantId: 'org-3',
+        chatId: 'chat-3',
+        senderId: 'ou_3',
+        eventId: 'evt-stage',
+        messageId: 'msg-stage',
+        createTime: nowMs,
+        chatType: 'p2p',
+        text: third.pairing!.code!,
+      })
+      const baseSetSecret = f.owner.setSecret
+      f.owner.setSecret = async (ch, val, ref) => {
+        await baseSetSecret(ch, val, ref)
+        nowMs += 150
+      }
+      await expect(f.controller.confirmPairing({
+        attemptId: third.pairing!.attemptId,
+        cwd: '/workspace/3',
+        provider: 'fixture',
+        model: 'fixture-model',
+      })).rejects.toThrow('expired')
+      expect((await f.controller.snapshot()).config?.appId).toBe('app')
+      expect([...f.recordSecrets.values()]).not.toContain('sec-3')
+    } finally { await f.dispose() }
+  })
+
+  it('keeps legacy v1 refs readable while isolating explicit per-generation refs from legacy secrets', async () => {
+    const f = await fixture()
+    try {
+      // Seed a legacy v1 settings file with NO secretRef + legacy channel secret.
+      f.setLegacySecret('legacy-secret')
+      await writeFile(
+        join(f.directory, 'feishu.json'),
+        JSON.stringify({ schemaVersion: 1, config, enabled: false, generation: '550e8400-e29b-41d4-a716-446655440000' }) + '\n',
+      )
+      await f.controller.load()
+      expect((await f.controller.snapshot()).secretConfigured).toBe(true)
+      await f.controller.test()
+      expect(f.owner.create).toHaveBeenLastCalledWith('feishu', config, expect.any(Function), true, expect.any(String), null)
+
+      // Same-app blank-secret pairing reuses the legacy secret and preserves legacy compatibility.
+      const legacyPair = await f.controller.beginPairing({ appId: config.appId, secret: '' })
+      f.emitPairing({
+        provider: 'feishu',
+        appId: config.appId,
+        tenantId: 'org-legacy-2',
+        chatId: 'chat-legacy-2',
+        senderId: 'ou_legacy_2',
+        eventId: 'evt-leg',
+        messageId: 'msg-leg',
+        createTime: Date.now(),
+        chatType: 'p2p',
+        text: legacyPair.pairing!.code!,
+      })
+      await f.controller.confirmPairing({
+        attemptId: legacyPair.pairing!.attemptId,
+        cwd: '/workspace',
+        provider: 'fixture',
+        model: 'fixture-model',
+      })
+      expect(f.owner.createPairing).toHaveBeenLastCalledWith('feishu', config.appId, 'legacy-secret', expect.any(Function))
+
+      // Cross-app pairing publishes an explicit opaque secretRef without overwriting the legacy secret.
+      const nextPair = await f.controller.beginPairing({ appId: 'app-explicit', secret: 'explicit-secret' })
+      f.emitPairing({
+        provider: 'feishu',
+        appId: 'app-explicit',
+        tenantId: 'org-exp',
+        chatId: 'chat-exp',
+        senderId: 'ou_exp',
+        eventId: 'evt-exp',
+        messageId: 'msg-exp',
+        createTime: Date.now(),
+        chatType: 'p2p',
+        text: nextPair.pairing!.code!,
+      })
+      await f.controller.confirmPairing({
+        attemptId: nextPair.pairing!.attemptId,
+        cwd: '/workspace',
+        provider: 'fixture',
+        model: 'fixture-model',
+      })
+      const persisted = storedMetaSchema.parse(JSON.parse(await readFile(join(f.directory, 'feishu.json'), 'utf8')))
+      expect(persisted.secretRef).toMatch(/^desktop-im\/feishu-/)
+      expect(f.getLegacySecret()).toBe('legacy-secret')
+
+      // Manual save with blank secret after guided setup preserves the explicit secretRef.
+      await f.controller.save({
+        appId: 'app-explicit',
+        tenantId: 'org-exp',
+        chatId: 'chat-exp',
+        senderId: 'ou_exp',
+        cwd: '/workspace/manual',
+        provider: 'fixture',
+        model: 'fixture-model',
+      }, '')
+      const afterManual = storedMetaSchema.parse(JSON.parse(await readFile(join(f.directory, 'feishu.json'), 'utf8')))
+      expect(afterManual.secretRef).toBe(persisted.secretRef)
+
+      // Deleting the explicit record leaves secretConfigured false and refuses test/enable — NEVER falls back to legacy!
+      f.recordSecrets.delete(persisted.secretRef!)
+      expect((await f.controller.snapshot()).secretConfigured).toBe(false)
+      await expect(f.controller.test()).rejects.toThrow('not configured')
+      await expect(f.controller.setEnabled(true)).rejects.toThrow('not configured')
+      await expect(f.controller.beginPairing({ appId: 'app-explicit', secret: '' })).rejects.toThrow('Enter the app secret')
+    } finally { await f.dispose() }
   })
 
 })

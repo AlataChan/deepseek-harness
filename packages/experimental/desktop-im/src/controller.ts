@@ -7,7 +7,7 @@ import {
   type CardGeneration,
   type IncomingImMessage,
 } from '@deepseek-ai/dsh-experimental-im-feishu/desktop'
-import { readFile, rm } from 'node:fs/promises'
+import { readFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { z } from 'zod'
 import { writeFileAtomic } from '@deepseek-ai/dsh-atomic-write'
@@ -36,11 +36,12 @@ export interface ImConnection {
 }
 /** Secret storage and runtime composition supplied by the Host. */
 export interface ImControllerOwner {
-  hasSecret(this: void, channel: ImChannel): Promise<boolean>
-  getSecret(this: void, channel: ImChannel): Promise<string | undefined>
-  setSecret(this: void, channel: ImChannel, secret: string): Promise<void>
+  hasSecret(this: void, channel: ImChannel, secretRef: string | null): Promise<boolean>
+  getSecret(this: void, channel: ImChannel, secretRef: string | null): Promise<string | undefined>
+  setSecret(this: void, channel: ImChannel, secret: string, secretRef: string | null): Promise<void>
+  deleteSecret(this: void, channel: ImChannel, secretRef: string): Promise<void>
   create(this: void, channel: ImChannel, config: ConnectionConfig, onFailure: () => void,
-    test: boolean, generation: CardGeneration): Promise<ImConnection>
+    test: boolean, generation: CardGeneration, secretRef: string | null): Promise<ImConnection>
   createPairing(
     this: void,
     channel: ImChannel,
@@ -57,8 +58,15 @@ export interface ImControllerOptions {
   /** Wall-clock reader; defaults to `Date.now`. */
   readonly now?: () => number
 }
+const storedSecretRefSchema = z.string().regex(
+  /^desktop-im\/(?:feishu|dingtalk)-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/,
+)
 const storedSchema = z.object({
-  schemaVersion: z.literal(1), config: connectionConfigSchema, enabled: z.boolean(), generation: z.uuid().optional(),
+  schemaVersion: z.literal(1),
+  config: connectionConfigSchema,
+  enabled: z.boolean(),
+  generation: z.uuid().optional(),
+  secretRef: storedSecretRefSchema.optional(),
 }).strict()
 const DEFAULT_PAIRING_TIMEOUT_MS = 300_000
 
@@ -96,6 +104,8 @@ interface ActivePairing {
   /** Transient secret held only in memory until confirmPairing writes it or the attempt settles. */
   pendingSecret: string | null
   readonly usingStoredSecret: boolean
+  /** Exact credential reference captured when starting same-app stored-secret pairing. */
+  readonly storedSecretRef: string | null
   transport: ImConnection | undefined
   timer: ReturnType<typeof setTimeout> | undefined
   closing: Promise<void> | undefined
@@ -106,6 +116,8 @@ export class ImConnectionController {
   private config: ConnectionConfig | null = null
   private enabled = false
   private generation = parseCardGeneration(randomUUID())
+  /** Opaque per-generation credential key, or null for v1 legacy channel-ref bindings. */
+  private secretRef: string | null = null
   private phase: ImSnapshot['phase'] = 'off'
   private error: ImSnapshot['error'] = null
   private connection: ImConnection | undefined
@@ -147,10 +159,14 @@ export class ImConnectionController {
     try { text = await readFile(this.file(), 'utf8') }
     catch (error) { if (error instanceof Error && 'code' in error && error.code === 'ENOENT') return; throw error }
     const saved = storedSchema.parse(JSON.parse(text))
+    if (saved.secretRef !== undefined && !saved.secretRef.startsWith(`desktop-im/${this.channel}-`)) {
+      throw new Error('Stored IM credential reference does not match channel')
+    }
     this.config = saved.config
     this.enabled = saved.enabled
+    this.secretRef = saved.secretRef ?? null
     if (saved.generation !== undefined) this.generation = parseCardGeneration(saved.generation)
-    else await this.persist(this.config, this.enabled)
+    else await this.persist(this.config, this.enabled, this.generation, this.secretRef)
     if (this.enabled) {
       try { await this.connect(false) } catch (_error) { this.phase = 'error'; this.error = 'startup' }
     }
@@ -169,7 +185,7 @@ export class ImConnectionController {
       channel: this.channel,
       config: this.config ? { ...this.config } : null,
       enabled: this.enabled,
-      secretConfigured: await this.owner.hasSecret(this.channel),
+      secretConfigured: await this.owner.hasSecret(this.channel, this.secretRef),
       phase,
       error: this.error ?? (deliveryFailure ? 'delivery' : null),
       ...(pairing === undefined ? {} : { pairing }),
@@ -188,11 +204,26 @@ export class ImConnectionController {
       const replacement = z.string().max(8192).parse(secret).trim()
       await this.clearPairing()
       await this.disable()
-      if (replacement) await this.owner.setSecret(this.channel, replacement)
-      try { await this.persist(config, false) }
-      catch (_error) { this.phase = 'error'; this.error = 'storage'; throw new Error('IM settings could not be saved') }
+      const previousSecretRef = this.secretRef
+      const stagedSecretRef = replacement ? this.createSecretRef() : null
+      if (stagedSecretRef !== null) {
+        await this.owner.setSecret(this.channel, replacement, stagedSecretRef)
+      }
+      const nextSecretRef = stagedSecretRef ?? previousSecretRef
+      try { await this.persist(config, false, this.generation, nextSecretRef) }
+      catch (_error) {
+        if (stagedSecretRef !== null) {
+          await this.owner.deleteSecret(this.channel, stagedSecretRef).catch(() => undefined)
+        }
+        this.phase = 'error'; this.error = 'storage'
+        throw new Error('IM settings could not be saved')
+      }
       this.config = config
+      this.secretRef = nextSecretRef
       this.error = null
+      if (stagedSecretRef !== null && previousSecretRef !== null && previousSecretRef !== stagedSecretRef) {
+        await this.owner.deleteSecret(this.channel, previousSecretRef).catch(() => undefined)
+      }
       return this.snapshot()
     })
   }
@@ -258,19 +289,22 @@ export class ImConnectionController {
       let transportSecret: string
       let pendingSecret: string | null = null
       let usingStoredSecret = false
+      let storedSecretRef: string | null = null
       if (suppliedSecret !== '') {
         transportSecret = suppliedSecret
         pendingSecret = suppliedSecret
       } else {
         const sameSavedApp = this.config !== null && this.config.appId === parsed.appId
-        const stored = sameSavedApp && await this.owner.hasSecret(this.channel)
-          ? await this.owner.getSecret(this.channel)
+        const activeRef = this.secretRef
+        const stored = sameSavedApp && await this.owner.hasSecret(this.channel, activeRef)
+          ? await this.owner.getSecret(this.channel, activeRef)
           : undefined
         if (!stored) {
           throw new Error('Enter the app secret for this app before generating a pairing code')
         }
         transportSecret = stored
         usingStoredSecret = true
+        storedSecretRef = activeRef
       }
 
       if (this.pairing !== undefined) {
@@ -290,6 +324,7 @@ export class ImConnectionController {
         error: null,
         pendingSecret,
         usingStoredSecret,
+        storedSecretRef,
         transport: undefined,
         timer: undefined,
         closing: undefined,
@@ -383,82 +418,82 @@ export class ImConnectionController {
       if (this.enabled || this.connection !== undefined) {
         throw new Error('Turn off IM before saving a paired connection')
       }
-      this.enforcePairingExpiry()
-      const attempt = this.pairing
-      if (attempt === undefined || attempt.attemptId !== parsed.attemptId) {
-        throw new Error('Pairing attempt is stale or does not match')
-      }
-      if (attempt.status === 'expired') {
-        throw new Error('Pairing attempt has expired')
-      }
-      if (attempt.status !== 'matched' || attempt.detected === null) {
-        throw new Error('No verified pairing identity is ready to confirm')
-      }
-      await this.teardownPairingTransport(attempt)
 
+      const precheck = this.admitMatchedPairing(parsed.attemptId)
+      await this.teardownPairingTransport(precheck.attempt)
+
+      const afterTeardown = this.admitMatchedPairing(parsed.attemptId)
       const config = await this.owner.validate(connectionConfigSchema.parse({
-        appId: attempt.detected.appId,
-        tenantId: attempt.detected.tenantId,
-        chatId: attempt.detected.chatId,
-        senderId: attempt.detected.senderId,
+        appId: afterTeardown.detected.appId,
+        tenantId: afterTeardown.detected.tenantId,
+        chatId: afterTeardown.detected.chatId,
+        senderId: afterTeardown.detected.senderId,
         cwd: parsed.cwd,
         provider: parsed.provider,
         model: parsed.model,
       }))
 
-      const newSecret = attempt.pendingSecret
+      // Single confirmation admission point before any durable credential or settings writes.
+      const admitted = this.admitMatchedPairing(parsed.attemptId)
+      const newSecret = admitted.attempt.pendingSecret
+      const previousSecretRef = this.secretRef
       if (
         newSecret === null
         && (
-          !attempt.usingStoredSecret
+          !admitted.attempt.usingStoredSecret
           || this.config === null
           || this.config.appId !== config.appId
-          || !await this.owner.hasSecret(this.channel)
+          || previousSecretRef !== admitted.attempt.storedSecretRef
+          || !await this.owner.hasSecret(this.channel, previousSecretRef)
         )
       ) {
         throw new Error('IM app secret is missing')
       }
+      this.admitMatchedPairing(parsed.attemptId)
 
-      const previousConfig = this.config
-      const previousGeneration = this.generation
       const nextGeneration = parseCardGeneration(randomUUID())
+      const stagedSecretRef = newSecret !== null ? this.createSecretRef() : null
+      if (stagedSecretRef !== null && newSecret !== null) {
+        try {
+          await this.owner.setSecret(this.channel, newSecret, stagedSecretRef)
+        } catch (_error) {
+          this.phase = 'error'; this.error = 'storage'
+          throw new Error('IM credentials could not be saved')
+        }
+        // Re-check admission after async staging before publishing the new reference.
+        try {
+          this.admitMatchedPairing(parsed.attemptId)
+        } catch (admissionError) {
+          await this.owner.deleteSecret(this.channel, stagedSecretRef).catch(() => undefined)
+          throw admissionError
+        }
+      }
 
-      // Persist the committed configuration before mutating credentials so config-write failures
-      // never overwrite prior credentials or leak a secret for an uncommitted binding.
-      try { await this.persist(config, false, nextGeneration) }
+      const nextSecretRef = stagedSecretRef ?? previousSecretRef
+      // One atomic publication point: write OFF config plus opaque credential reference.
+      try { await this.persist(config, false, nextGeneration, nextSecretRef) }
       catch (_error) {
+        if (stagedSecretRef !== null) {
+          await this.owner.deleteSecret(this.channel, stagedSecretRef).catch(() => undefined)
+        }
         this.phase = 'error'; this.error = 'storage'
         throw new Error('IM settings could not be saved')
       }
 
-      if (newSecret !== null) {
-        try {
-          await this.owner.setSecret(this.channel, newSecret)
-        } catch (_error) {
-          try {
-            if (previousConfig !== null) {
-              await this.persist(previousConfig, false, previousGeneration)
-            } else {
-              await rm(this.file(), { force: true })
-            }
-          } catch (_rollbackError) {
-            // Preserve safe storage error below even if rollback also fails.
-          }
-          this.phase = 'error'; this.error = 'storage'
-          throw new Error('IM credentials could not be saved')
-        }
-      }
-
       this.config = config
       this.generation = nextGeneration
+      this.secretRef = nextSecretRef
       this.enabled = false
       this.phase = 'off'
       this.error = null
-      this.clearPairingTimer(attempt)
-      attempt.pendingSecret = null
-      attempt.code = null
-      attempt.detected = null
+      this.clearPairingTimer(admitted.attempt)
+      admitted.attempt.pendingSecret = null
+      admitted.attempt.code = null
+      admitted.attempt.detected = null
       this.pairing = undefined
+      if (stagedSecretRef !== null && previousSecretRef !== null && previousSecretRef !== stagedSecretRef) {
+        await this.owner.deleteSecret(this.channel, previousSecretRef).catch(() => undefined)
+      }
       return this.snapshot()
     })
   }
@@ -513,6 +548,29 @@ export class ImConnectionController {
     if ((attempt.status === 'listening' || attempt.status === 'matched') && this.now() >= attempt.expiresAtMs) {
       this.transitionPairingExpired(attempt)
     }
+  }
+
+  private admitMatchedPairing(attemptId: string): {
+    readonly attempt: ActivePairing
+    readonly detected: ImPairingIdentity
+  } {
+    if (this.disposed) throw new Error('IM settings are closed')
+    this.enforcePairingExpiry()
+    const attempt = this.pairing
+    if (attempt === undefined || attempt.attemptId !== attemptId) {
+      throw new Error('Pairing attempt is stale or does not match')
+    }
+    if (attempt.status === 'expired') {
+      throw new Error('Pairing attempt has expired')
+    }
+    if (attempt.status !== 'matched' || attempt.detected === null) {
+      throw new Error('No verified pairing identity is ready to confirm')
+    }
+    return { attempt, detected: { ...attempt.detected } }
+  }
+
+  private createSecretRef(): string {
+    return `desktop-im/${this.channel}-${randomUUID()}`
   }
 
   private assertNoActivePairing(action: 'enable' | 'test'): void {
@@ -641,16 +699,27 @@ export class ImConnectionController {
   }
 
   private file(): string { return join(this.directory, `${this.channel}.json`) }
-  private async persist(config: ConnectionConfig, enabled: boolean, generation = this.generation): Promise<void> {
-    await writeFileAtomic(this.file(), JSON.stringify({ schemaVersion: 1, config, enabled, generation }) + '\n',
-      { mode: 0o600, dirMode: 0o700 })
+  private async persist(
+    config: ConnectionConfig,
+    enabled: boolean,
+    generation = this.generation,
+    secretRef = this.secretRef,
+  ): Promise<void> {
+    const payload = {
+      schemaVersion: 1 as const,
+      config,
+      enabled,
+      generation,
+      ...(secretRef === null ? {} : { secretRef }),
+    }
+    await writeFileAtomic(this.file(), JSON.stringify(payload) + '\n', { mode: 0o600, dirMode: 0o700 })
   }
   private async disable(): Promise<void> {
     this.enabled = false
     this.generation = parseCardGeneration(randomUUID())
     // Stopping admission must not depend on a writable settings file.
     const results = await Promise.allSettled([
-      this.stop(), this.config ? this.persist(this.config, false) : Promise.resolve(),
+      this.stop(), this.config ? this.persist(this.config, false, this.generation, this.secretRef) : Promise.resolve(),
     ])
     if (results[0].status === 'rejected' || results[1].status === 'rejected') {
       this.phase = 'error'; this.error = results[0].status === 'rejected' ? 'shutdown' : 'storage'
@@ -658,12 +727,21 @@ export class ImConnectionController {
     }
   }
   private async connect(test: boolean): Promise<void> {
-    if (!this.config || !await this.owner.hasSecret(this.channel)) throw new Error('IM credentials are not configured')
+    if (!this.config || !await this.owner.hasSecret(this.channel, this.secretRef)) {
+      throw new Error('IM credentials are not configured')
+    }
     this.phase = 'connecting'; this.error = null
     let candidate: ImConnection | undefined
     try {
       const config = await this.owner.validate(this.config)
-      candidate = await this.owner.create(this.channel, config, () => { this.phase = 'error'; this.error = 'delivery' }, test, this.generation)
+      candidate = await this.owner.create(
+        this.channel,
+        config,
+        () => { this.phase = 'error'; this.error = 'delivery' },
+        test,
+        this.generation,
+        this.secretRef,
+      )
       this.connection = candidate
       if (this.disposed) throw new Error('IM settings are closing')
       await candidate.start()
