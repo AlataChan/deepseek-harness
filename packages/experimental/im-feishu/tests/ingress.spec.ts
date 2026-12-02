@@ -56,7 +56,24 @@ async function fixture(overrides: Partial<IngressConfig> = {}) {
     appId: input.appId, tenantId: input.tenantId, chatId: input.chatId, senderId: input.senderId,
     authorizedAt: new Date().toISOString(), revokedAt: null })
   const waitDelivered = async (key: string, status = 'sent') => {
-    await vi.waitFor(async () => { await ingress.dispatchPending(); expect(f.ingress.getDelivery(key)?.outboxStatus).toBe(status) })
+    while (f.ingress.getDelivery(key)?.outboxStatus !== status) {
+      try {
+        await ingress.dispatchPending()
+      } catch (error) {
+        if (!isRecoverableDispatchBusy(error) && !isRecoverableWriterBusy(error)) throw error
+      }
+      const delivery = f.ingress.getDelivery(key)
+      if (delivery?.outboxStatus === status) return
+      if (
+        delivery?.status === 'failed'
+        || (delivery?.outboxStatus !== null && delivery?.outboxStatus !== undefined
+          && delivery.outboxStatus !== 'pending' && delivery.outboxStatus !== 'in_flight')
+      ) {
+        expect(delivery?.outboxStatus).toBe(status)
+        return
+      }
+      await f.waitRuntimeTurnSettled()
+    }
   }
   return { ...f, input, bindingKey, service: ingress, waitDelivered,
     connects: () => connects, sends: () => sends, failOnce: () => { failOnce = true },

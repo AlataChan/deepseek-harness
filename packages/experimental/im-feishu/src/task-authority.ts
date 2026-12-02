@@ -10,7 +10,7 @@ import { z } from 'zod'
 import { defineDomain, domainTable } from '@deepseek-ai/dsh-storage-domain'
 import type { Domain, KvTable } from '@deepseek-ai/dsh-storage-domain'
 import { authorizePrivateTask, parseVerifiedPerson, personKey, TaskAdmissionError, type BoundAssistantRoute, type VerifiedPerson } from './person-identity.ts'
-import { ProjectPublisher, ProjectPublishError, canonicalDraft, confineTaskPath, type ProjectShare, type PublishedVersion } from './project-publication.ts'
+import { ProjectPublisher, ProjectPublishError, canonicalDraft, confineTaskPath, readSnapshotManifest, type ProjectShare, type PublishedVersion } from './project-publication.ts'
 
 /** Task states. Uncertain means the outcome cannot be established. Interrupted means the task stopped. */
 export const taskStates = ['reserved', 'provisioned', 'running', 'waiting', 'completed', 'failed', 'cancelled', 'interrupted', 'uncertain'] as const
@@ -115,6 +115,8 @@ export interface TaskCommand {
   readonly audienceChatId: string
   readonly taskId?: string
   readonly confirmation?: 'pending' | 'confirmed' | 'lost'
+  /** Optional immutable snapshot explicitly pinned by the active cloud deployment revision at admission time. */
+  readonly pinnedSnapshot?: { readonly version: string; readonly path: string } | undefined
 }
 
 /** Result of an explicit operation that does not open a session. */
@@ -719,9 +721,11 @@ export class TaskAuthority {
    * @returns The user message body.
    */
   async modelInput(task: TaskRecord, prompt: string): Promise<string> {
+    const manifest = await readSnapshotManifest(task.snapshotPath)
+    const guidelinesFile = manifest?.guidelines ?? this.share.guidelinesFile
     const guidelinesPath = await confineTaskPath(
       { snapshotPath: task.snapshotPath, draftPath: task.draftPath },
-      join(task.snapshotPath, this.share.guidelinesFile),
+      join(task.snapshotPath, guidelinesFile),
       'read',
     )
     const guidelines = await readFile(guidelinesPath, 'utf8')
@@ -818,7 +822,7 @@ export class TaskAuthority {
         }
         return { task: existing, created: false }
       }
-      const pinned = await this.publisher.current()
+      const pinned = command.pinnedSnapshot ?? await this.publisher.current()
       if (!pinned) throw new TaskAdmissionError('no-snapshot', 'Project has no committed snapshot')
       const now = new Date().toISOString()
       const taskId = randomUUID()

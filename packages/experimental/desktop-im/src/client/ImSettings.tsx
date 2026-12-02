@@ -10,6 +10,7 @@ import type {
   ImSnapshot,
 } from '../schema.ts'
 import type { ImLocaleKey } from './locales.ts'
+import { ResidentPublishPanel, type ResidentCloudActions } from './ResidentPublishPanel.tsx'
 import css from './ImSettings.module.css'
 
 /** Browser-safe configuration operations injected by the Client plugin. */
@@ -25,6 +26,7 @@ export interface ImSettingsActions {
   cancelPairing(this: void, channel: ImChannel, attemptId?: string): Promise<ImSnapshot>
   confirmPairing(this: void, channel: ImChannel, input: ConfirmPairingInput): Promise<ImSnapshot>
   participantRoomStatus?(this: void, signal?: AbortSignal): Promise<{ readonly configured: boolean }>
+  cloud?: ResidentCloudActions | undefined
 }
 /** Browser-safe failure categories surfaced when loading IM settings fails. */
 export type ImLoadFailure = 'ownership-busy' | 'bootstrap-failed' | 'timeout' | 'failed'
@@ -132,6 +134,7 @@ export function ImSettings({ actions, t }: ImSettingsInjected & PropsLocale<'des
       onChange={(updated) => {
         setRows(previous => previous?.map(item => item.channel === updated.channel ? updated : item))
       }} />)}
+    {rows && actions.cloud && <ResidentPublishPanel actions={actions.cloud} t={t} />}
   </section>
 }
 

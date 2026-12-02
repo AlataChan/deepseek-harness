@@ -27,12 +27,19 @@ import { isRecoverableDispatchBusy, isRecoverableWriterBusy, TenantIpcClient } f
 import { releaseAfterQuiescence } from './shutdown-barrier.ts'
 import { ImWriterLease } from './writer-lease.ts'
 import { feishuTransportConfigSchema, type FeishuTransport, type FeishuTransportDependencies } from './feishu-transport.ts'
-import type { IngressDurableAcceptor, TargetTenantId } from './types.ts'
+import { parseTargetTenantId, type IngressDurableAcceptor, type TargetTenantId } from './types.ts'
 import { InteractionIngress, interactionIngressConfigSchema, publishedInteractionDomain } from './interaction-ingress.ts'
 import { CardConsumers } from './card-channel.ts'
 import type { DurableHeadlessCardChannel } from './headless-card-channel.ts'
 import { isPublicationApprovalCardAction } from './publication-card.ts'
 import { PublicationIngressBridge, ingressPublicationConfigSchema } from './publication-ingress.ts'
+import { classifyGroupMention } from './group-mention.ts'
+import { extractGroupChallengeCode } from './cloud-deployment-store.ts'
+import {
+  IngressDeploymentRouteStore,
+  IngressRouteIpcServer,
+  ingressDeploymentRouteDomainSpec,
+} from './ingress-route-state.ts'
 import {
   OWNER_NOTICE_CAPABILITY_VERSION,
   OwnerNoticeDispatcher,
@@ -85,12 +92,24 @@ function deferTenantPass(error: unknown, isBusy: (error: unknown) => boolean): b
   }
   if (isBusy(error)) return true
   if (!(error instanceof Error)) return false
-  if ('code' in error && (error.code === 'ECONNRESET' || error.code === 'ECONNREFUSED' || error.code === 'EPIPE')) return true
+  if ('code' in error && (error.code === 'ECONNRESET' || error.code === 'ECONNREFUSED' || error.code === 'EPIPE' || error.code === 'ENOENT')) return true
   return error.message === 'IPC socket connection closed' || error.message === 'TenantIpcClient is not connected'
 }
 
+/**
+ * Optional Cordis seam providing external platform I/O fixtures for keyless qualification
+ * while keeping the shipped `im-ingress` package entry, tenant/socket config, and `FeishuTransport` intact.
+ */
+export interface ImIngressExternalFixture {
+  readonly feishu?: FeishuTransportDependencies | undefined
+  readonly dingtalk?: DingTalkTransportDependencies | undefined
+}
+
 declare module '@deepseek-ai/cordis' {
-  interface Context { imIngress: IngressService }
+  interface Context {
+    imIngress: IngressService
+    imIngressExternalFixture?: ImIngressExternalFixture
+  }
 }
 
 export const name = 'im-ingress'
@@ -110,12 +129,36 @@ export const tenantConnectionConfigSchema = z.object({
   socketPath: z.string().min(1), systemdSocketRoot: z.string().min(1).optional(),
   trustedUid: z.number().int().nonnegative().optional(), trustedGid: z.number().int().nonnegative().optional(),
   workspaceId: z.string().min(1).optional(),
+  /** Optional permissioned local Unix socket serving tenant-to-ingress route prepare/commit/inspect commands. */
+  routeIpcSocketPath: z.string().min(1).optional(),
+  /** Optional POSIX mode (`0o600` same-user or `0o660` per-tenant group) for `routeIpcSocketPath`. */
+  routeIpcSocketMode: z.union([z.literal(0o600), z.literal(0o660)]).optional(),
+  /** Optional required per-tenant GID for `routeIpcSocketPath` when serving cross-user `0o660` route IPC. */
+  routeIpcTrustedClientGid: z.number().int().nonnegative().optional(),
+  /** Optional authorized default operator ID used for dynamically bound cloud Feishu group routes on this tenant. */
+  defaultOperatorId: z.string().min(1).optional(),
   connectTimeoutMs: z.number().int().positive().default(5000),
   handshakeTimeoutMs: z.number().int().positive().default(5000),
   requestTimeoutMs: z.number().int().positive().default(30000),
   maxPendingRequests: z.number().int().positive().default(128),
   maxFrameBytes: z.number().int().positive().default(1048576),
-}).strict()
+}).strict().superRefine((endpoint, ctx) => {
+  if ((endpoint.routeIpcSocketMode !== undefined || endpoint.routeIpcTrustedClientGid !== undefined)
+    && endpoint.routeIpcSocketPath === undefined) {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['routeIpcSocketPath'],
+      message: 'routeIpcSocketMode and routeIpcTrustedClientGid require routeIpcSocketPath',
+    })
+  }
+  if (endpoint.routeIpcSocketMode === 0o660 && endpoint.routeIpcTrustedClientGid === undefined) {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['routeIpcTrustedClientGid'],
+      message: 'routeIpcSocketMode 0o660 requires routeIpcTrustedClientGid',
+    })
+  }
+})
 /** Resolved endpoint configuration; tests must explicitly supply their local client factory. */
 export type TenantConnectionConfig = z.output<typeof tenantConnectionConfigSchema>
 /** Explicit ingress process identity, channel, retained-work limits and shutdown deadline. */
@@ -171,6 +214,7 @@ export async function apply(ctx: Context, rawConfig: IngressPluginRawConfig,
   const config = ingressPluginConfigSchema.parse(rawConfig)
   const deps: IngressPluginDependencies = depsOrSender && 'sendReply' in depsOrSender
     ? { replySender: depsOrSender } : (depsOrSender ?? {})
+  const externalFixture = ctx.get('imIngressExternalFixture')
   if (config.interactions && config.channel?.kind !== 'feishu') throw new Error('Interactive cards require the Feishu channel')
   if (config.publication && config.channel?.kind !== 'feishu') {
     throw new Error('Stage 3 widened text publication requires the Feishu channel')
@@ -219,6 +263,7 @@ export async function apply(ctx: Context, rawConfig: IngressPluginRawConfig,
   let noticeSqlite: SqliteStorageBackend | undefined
   let unregisterNoticeBackend: (() => void) | undefined
   let ownerNoticesService: OwnerNoticeHandoffService | undefined
+  const routeIpcServers: IngressRouteIpcServer[] = []
   const isShuttingDown = (): boolean => closed || abort.signal.aborted
   const clients = new Set<TenantIpcClient>()
   const readyClients = new Map<string, TenantIpcClient>()
@@ -239,6 +284,7 @@ export async function apply(ctx: Context, rawConfig: IngressPluginRawConfig,
       const registrationErrors: unknown[] = []
       try { cancelReady?.() } catch (error) { registrationErrors.push(error) }
       const work: Promise<unknown>[] = [...connecting.values()]
+      for (const routeServer of routeIpcServers) work.push(routeServer.close())
       if (transport) work.push(transport.close())
       if (headlessCardChannel) work.push(headlessCardChannel.close())
       if (interactions) work.push(interactions.close())
@@ -291,6 +337,45 @@ export async function apply(ctx: Context, rawConfig: IngressPluginRawConfig,
     unregisterBackend = openedStorage.unregisterBackend
     const facility = openedStorage.facility
     const storage = openedStorage.storage
+    const deploymentRouteStore = new IngressDeploymentRouteStore(await facility.open(ingressDeploymentRouteDomainSpec))
+    const defaultOperators: Record<string, string> = {}
+    const routeCoordinatedTenants: string[] = []
+    for (const [tenantId, endpoint] of Object.entries(config.tenants)) {
+      const bindingOp = (config.operatorBindings ?? []).find(b => b.targetTenantId === tenantId)?.operatorId
+      const groupOp = config.channel?.kind === 'feishu' && config.channel.projectGroup?.targetTenantId === tenantId
+        ? config.channel.projectGroup.operatorId
+        : undefined
+      const resolvedOp = endpoint.defaultOperatorId ?? bindingOp ?? groupOp
+      if (resolvedOp !== undefined) defaultOperators[tenantId] = resolvedOp
+      if (endpoint.routeIpcSocketPath !== undefined) {
+        const hasStaticIngress = (config.operatorBindings ?? []).some(b => b.targetTenantId === tenantId)
+          || (config.channel?.kind === 'feishu' && config.channel.projectGroup?.targetTenantId === tenantId)
+        await deploymentRouteStore.ensureTenantSeed({
+          tenantId,
+          revisionId: 'rev-0',
+          ingressEnabled: hasStaticIngress,
+        })
+        const socketPolicy = endpoint.routeIpcSocketMode !== undefined || endpoint.routeIpcTrustedClientGid !== undefined
+          ? {
+            ...(endpoint.routeIpcSocketMode !== undefined ? { socketMode: endpoint.routeIpcSocketMode } : {}),
+            ...(endpoint.routeIpcTrustedClientGid !== undefined ? { expectedClientGid: endpoint.routeIpcTrustedClientGid } : {}),
+          }
+          : undefined
+        const routeServer = new IngressRouteIpcServer(
+          endpoint.routeIpcSocketPath,
+          tenantId,
+          deploymentRouteStore,
+          undefined,
+          socketPolicy,
+        )
+        await routeServer.listen()
+        routeIpcServers.push(routeServer)
+        routeCoordinatedTenants.push(tenantId)
+      }
+    }
+    const botOpenId = config.channel?.kind === 'feishu'
+      ? (config.channel.botOpenId ?? config.channel.projectGroup?.botOpenId)
+      : undefined
 
     const provider = {
       getClient(targetTenantId: TargetTenantId): Promise<TenantIpcClient> {
@@ -338,9 +423,11 @@ export async function apply(ctx: Context, rawConfig: IngressPluginRawConfig,
       channel: config.channel,
       acceptor,
       replySender: deps.replySender,
-      feishuDeps: deps.feishu,
-      dingtalkDeps: deps.dingtalk,
+      feishuDeps: deps.feishu ?? externalFixture?.feishu,
+      dingtalkDeps: deps.dingtalk ?? externalFixture?.dingtalk,
       requireSoleAppBot: config.publication !== undefined,
+      resolveGroupRoute: message => ingress?.resolveGroupRouteForMessage(message),
+      allowGroupBindingChallenges: Boolean(botOpenId && routeCoordinatedTenants.length > 0),
       handleFeishuCardAction: (action, rawEvent) => {
         if (closed) return Promise.reject(new Error('IM interactions are not accepting callbacks'))
         if (isPublicationApprovalCardAction(action.actionValue)) {
@@ -354,19 +441,77 @@ export async function apply(ctx: Context, rawConfig: IngressPluginRawConfig,
     })
     transport = builtTransport.transport
     feishuChannel = builtTransport.feishuChannel
+    const configuredFeishuAppId = config.channel?.kind === 'feishu' ? config.channel.appId : null
+    deploymentRouteStore.setFeishuListenerHooks({
+      configuredAppId: configuredFeishuAppId,
+      getListenerState: () => (feishuChannel ? feishuChannel.getListenerState() : 'not_configured'),
+      suspendFeishuApp: async (appId) => {
+        if (configuredFeishuAppId !== appId || !feishuChannel) return
+        await feishuChannel.suspendListener()
+      },
+      resumeFeishuApp: async (appId) => {
+        if (configuredFeishuAppId !== appId || !feishuChannel) return
+        if (feishuChannel.getListenerState() === 'stopped') {
+          await feishuChannel.resumeListener()
+        }
+      },
+    })
     const sender = builtTransport.sender
     if (!sender) throw new Error('No configured platform reply sender')
     const { projectGroup, audienceLookup, privateDmVerifier } = builtTransport
-    if (config.publication) {
+    const isCloudGroupChat = (appId: string, chatId: string): boolean => (
+      (projectGroup?.appId === appId && projectGroup.chatId === chatId)
+      || deploymentRouteStore.hasBoundGroupChat(appId, chatId)
+    )
+    const resolveCloudExpectedTenantId = (targetTenantId: string): string | undefined => {
+      const fromRoute = deploymentRouteStore.getTenantState(targetTenantId)?.activeGroupRoute?.feishuTenantId
+      if (fromRoute !== undefined) return fromRoute
+      if (config.channel?.kind !== 'feishu') return undefined
+      const appId = config.channel.appId
+      const binding = storage.listBindings().find(row => (
+        row.provider === 'feishu'
+        && row.revokedAt === null
+        && row.verifiedChatType !== 'group'
+        && row.targetTenantId === targetTenantId
+        && row.appId === appId
+        && !isCloudGroupChat(row.appId, row.chatId)
+        && !storage.hasObservedGroupChat(row.provider, row.appId, row.tenantId, row.chatId)
+      ))
+      return binding?.tenantId
+    }
+    if (config.publication || (feishuChannel !== undefined && routeCoordinatedTenants.length > 0)) {
       if (!feishuChannel) throw new Error('Stage 3 publication requires the Feishu channel')
       const channel = feishuChannel
+      const primaryTenant = routeCoordinatedTenants[0]
+      const pubConfig = config.publication ?? {
+        targetTenantId: primaryTenant ?? '',
+        expectedAppId: config.channel?.kind === 'feishu' ? config.channel.appId : '',
+        expectedTenantId: '__dynamic__',
+        memberIdType: 'open_id' as const,
+        locale: 'zh' as const,
+        maxPendingCallbacks: 32,
+        maxPromptsPerPoll: 8,
+      }
+      const extraTenants = routeCoordinatedTenants.filter(tid => tid !== pubConfig.targetTenantId)
       publicationBridge = new PublicationIngressBridge({
-        config: config.publication,
+        config: pubConfig,
         storage,
         getClient: tenant => provider.getClient(tenant),
         listChatMembers: request => channel.listChatMembers({ ...request, requireSoleAppBot: true }),
         sendInteractiveCard: (chatId, card, options) => channel.sendInteractiveCard(chatId, card, options),
         sendTextMessage: request => channel.sendTextMessage(request),
+        ...(extraTenants.length > 0 ? { additionalTargetTenantIds: extraTenants } : {}),
+        ...(config.publication === undefined
+          ? {
+            resolveExpectedTenantId: resolveCloudExpectedTenantId,
+            shouldPollTenant: (targetTenantId: string): boolean => {
+              const state = deploymentRouteStore.getTenantState(targetTenantId)
+              if (state !== undefined && (state.activeIngressEnabled || state.activeGroupRoute !== null)) return true
+              return storage.listBindings().some(row => row.targetTenantId === targetTenantId && row.revokedAt === null)
+            },
+          }
+          : {}),
+        isGroupChat: isCloudGroupChat,
       })
     }
     ingress = new IngressService({
@@ -375,6 +520,41 @@ export async function apply(ctx: Context, rawConfig: IngressPluginRawConfig,
       maxEventAgeMs: config.maxEventAgeMs, maxFutureSkewMs: config.maxFutureSkewMs,
       maxOutboxAttempts: config.maxOutboxAttempts,
     }, storage, provider, sender, projectGroup, audienceLookup, publicationBridge, privateDmVerifier)
+    ingress.attachDeploymentRouteStore(deploymentRouteStore, defaultOperators)
+    if (config.channel?.kind === 'feishu' && routeCoordinatedTenants.length > 0) {
+      ingress.attachGroupBindingChallengeIntake({
+        handleGroupBindingChallenge: async (event) => {
+          if (!botOpenId) return { handled: false }
+          if (extractGroupChallengeCode(event.text) === undefined) return { handled: false }
+          const botMentioned = classifyGroupMention(event.mentions ?? [], botOpenId) === 'bound-bot'
+          const sender = {
+            provider: 'feishu' as const,
+            appId: event.appId,
+            tenantId: event.tenantId,
+            family: event.senderFamily ?? ('open_id' as const),
+            value: event.senderId,
+          }
+          for (const tenantId of routeCoordinatedTenants) {
+            const client = await provider.getClient(parseTargetTenantId(tenantId))
+            const result = await client.consumeGroupBindingChallenge({
+              appId: event.appId,
+              tenantId: event.tenantId,
+              chatId: event.chatId,
+              chatType: event.chatType,
+              sender,
+              ...(event.senderIds !== undefined ? { senderIds: event.senderIds } : {}),
+              botMentioned,
+              text: event.text,
+              eventId: event.eventId,
+            })
+            if (result.matched && result.challengeId !== undefined) {
+              return { handled: true, requestId: `group-bind:${result.challengeId}`, duplicate: false }
+            }
+          }
+          return { handled: false }
+        },
+      })
+    }
     headlessCardChannel = registerSharedCardChannel({
       ctx,
       channel: config.channel,
@@ -441,12 +621,15 @@ export async function apply(ctx: Context, rawConfig: IngressPluginRawConfig,
       })
     }
     ctx.provide('imIngress', ingress)
-    await transport?.start()
+    if (configuredFeishuAppId !== null && feishuChannel && deploymentRouteStore.isFeishuAppReleased(configuredFeishuAppId)) {
+      feishuChannel.suspendWithoutStarting()
+    } else {
+      await transport?.start()
+    }
     const service = ingress
     if (config.dispatchIntervalMs > 0 && appReady && appExit) {
       const noticePoller = ownerNoticesService
       const noticeIntervalMs = config.ownerNotices?.pollIntervalMs ?? 5000
-      const hasProjectGroup = projectGroup !== undefined
       cancelReady = appReady.onReady(() => {
         if (closed || pump) return
         pump = runIngressDispatchLoop({
@@ -454,7 +637,7 @@ export async function apply(ctx: Context, rawConfig: IngressPluginRawConfig,
           isShuttingDown,
           dispatchIntervalMs: config.dispatchIntervalMs,
           audienceRefreshIntervalMs: config.audienceRefreshIntervalMs,
-          hasProjectGroup,
+          hasProjectGroup: () => service.hasActiveGroupRoute(),
           runPass: runIngressDispatchPass,
           dispatchPending: () => service.dispatchPending(),
           pollPending: () => {

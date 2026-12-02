@@ -26,11 +26,13 @@
         ingressStateDirectory: !!js "process.env.DSH_IM_INGRESS_STATE_DIR ?? '/var/lib/dsh-im-single/ingress'"
         targetTenantId: !!js "process.env.DSH_IM_TENANT_ID ?? 'tenant-a'"
         operatorBindingsJson: !!js "process.env.DSH_IM_OPERATOR_BINDINGS ?? ''"
+        routeIpcSocketPath: !!js "process.env.DSH_IM_ROUTE_IPC_SOCKET || undefined"
         shutdownTimeoutMs: !!js "Number(process.env.DSH_IM_GATEWAY_SHUTDOWN_TIMEOUT_MS ?? 10000)"
         channel:
           kind: feishu
           appId: !!js "process.env.FEISHU_APP_ID ?? ''"
           appSecret: !!js "process.env.FEISHU_APP_SECRET ?? ''"
+          botOpenId: !!js "process.env.FEISHU_BOT_OPEN_ID || undefined"
           pingTimeoutSeconds: 15
         operatorSocket:
           socketPath: !!js "process.env.DSH_IM_OPERATOR_SOCKET ?? '/run/dsh-im-single/operator.sock'"

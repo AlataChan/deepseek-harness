@@ -58,6 +58,11 @@ export interface ImControllerOptions {
   /** Wall-clock reader; defaults to `Date.now`. */
   readonly now?: () => number
 }
+/** Optional in-lock authorization hook run against the exact target App ID before opening a transport. */
+export interface ImListenerAuthorizationOptions {
+  /** Rejects when opening a local listener, probe, or pairing transport for `appId` is currently forbidden. */
+  readonly authorizeAppId?: (appId: string) => Promise<void>
+}
 const storedSecretRefSchema = z.string().regex(
   /^desktop-im\/(?:feishu|dingtalk)-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/,
 )
@@ -144,16 +149,18 @@ export class ImConnectionController {
   }
 
   /** Restore the saved configuration and enabled choice.
+   * @param shouldSuppressAutoConnect - Optional predicate returning true when a saved App ID has a durable cloud
+   *   transfer hold and must not auto-connect on startup.
    * @returns Completion after restoration; corrupt files fail loudly.
    */
-  load(): Promise<void> {
+  load(shouldSuppressAutoConnect?: (config: ConnectionConfig) => boolean): Promise<void> {
     return this.mutate(async () => {
-      try { await this.loadSaved() }
+      try { await this.loadSaved(shouldSuppressAutoConnect) }
       catch (error) { this.phase = 'error'; this.error = 'storage'; throw error }
     })
   }
 
-  private async loadSaved(): Promise<void> {
+  private async loadSaved(shouldSuppressAutoConnect?: (config: ConnectionConfig) => boolean): Promise<void> {
     channelSchema.parse(this.channel)
     let text: string
     try { text = await readFile(this.file(), 'utf8') }
@@ -167,8 +174,8 @@ export class ImConnectionController {
     this.secretRef = saved.secretRef ?? null
     if (saved.generation !== undefined) this.generation = parseCardGeneration(saved.generation)
     else await this.persist(this.config, this.enabled, this.generation, this.secretRef)
-    if (this.enabled) {
-      try { await this.connect(false) } catch (_error) { this.phase = 'error'; this.error = 'startup' }
+    if (this.enabled && !shouldSuppressAutoConnect?.(this.config)) {
+      try { await this.connect(false, this.config) } catch (_error) { this.phase = 'error'; this.error = 'startup' }
     }
   }
 
@@ -239,19 +246,24 @@ export class ImConnectionController {
   /**
    * Apply the enabled choice after queued settings mutations finish.
    * @param enabled - Explicit operator choice.
+   * @param options - Optional in-lock authorization hook for the exact configured App ID.
    * @returns Status only after connection or shutdown settles.
    */
-  setEnabled(enabled: boolean): Promise<ImSnapshot> {
+  setEnabled(enabled: boolean, options?: ImListenerAuthorizationOptions): Promise<ImSnapshot> {
     return this.mutate(async () => {
       z.boolean().parse(enabled)
       if (!enabled) await this.disable()
       else {
+        const targetConfig = this.config
+        if (targetConfig !== null) {
+          await options?.authorizeAppId?.(targetConfig.appId)
+        }
         this.assertNoActivePairing('enable')
-        if (!this.config) throw new Error('Save IM settings first')
+        if (targetConfig === null) throw new Error('Save IM settings first')
         await this.clearPairing()
         await this.disable()
-        await this.connect(false)
-        try { await this.persist(this.config, true) }
+        await this.connect(false, targetConfig)
+        try { await this.persist(targetConfig, true) }
         catch (_error) {
           const stopped = await Promise.allSettled([this.stop()])
           this.phase = 'error'; this.error = stopped[0].status === 'rejected' ? 'shutdown' : 'storage'
@@ -264,13 +276,19 @@ export class ImConnectionController {
   }
 
   /** Probe the saved credentials without admitting tasks.
+   * @param options - Optional in-lock authorization hook for the exact configured App ID.
    * @returns Completion after the authenticated probe is closed.
    */
-  test(): Promise<ImSnapshot> {
+  test(options?: ImListenerAuthorizationOptions): Promise<ImSnapshot> {
     return this.mutate(async () => {
+      const targetConfig = this.config
+      if (targetConfig !== null) {
+        await options?.authorizeAppId?.(targetConfig.appId)
+      }
       if (this.connection) throw new Error('Turn off IM before testing its connection')
       this.assertNoActivePairing('test')
-      await this.connect(true)
+      if (targetConfig === null) throw new Error('IM credentials are not configured')
+      await this.connect(true, targetConfig)
       await this.stop()
       return this.snapshot()
     })
@@ -280,11 +298,13 @@ export class ImConnectionController {
    * Open a temporary authenticated pairing listener with a short-lived single-use challenge code.
    * Preserves existing saved configuration and credentials until explicit confirmation.
    * @param input - Platform app credentials and optional expected private chat ID.
+   * @param options - Optional in-lock authorization hook for the exact parsed pairing App ID.
    * @returns Snapshot containing the active listening attempt and copyable challenge code.
    */
-  beginPairing(input: BeginPairingInput): Promise<ImSnapshot> {
+  beginPairing(input: BeginPairingInput, options?: ImListenerAuthorizationOptions): Promise<ImSnapshot> {
     return this.mutate(async () => {
       const parsed = beginPairingInputSchema.parse(input)
+      await options?.authorizeAppId?.(parsed.appId)
       if (this.enabled || this.connection !== undefined) {
         throw new Error('Turn off IM before pairing this channel')
       }
@@ -734,14 +754,14 @@ export class ImConnectionController {
       throw new Error(this.error === 'shutdown' ? 'IM shutdown failed' : 'IM disabled choice could not be saved')
     }
   }
-  private async connect(test: boolean): Promise<void> {
-    if (!this.config || !await this.owner.hasSecret(this.channel, this.secretRef)) {
+  private async connect(test: boolean, targetConfig: ConnectionConfig): Promise<void> {
+    if (!await this.owner.hasSecret(this.channel, this.secretRef)) {
       throw new Error('IM credentials are not configured')
     }
     this.phase = 'connecting'; this.error = null
     let candidate: ImConnection | undefined
     try {
-      const config = await this.owner.validate(this.config)
+      const config = await this.owner.validate(targetConfig)
       candidate = await this.owner.create(
         this.channel,
         config,

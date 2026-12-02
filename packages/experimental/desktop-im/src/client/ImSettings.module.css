@@ -7,8 +7,11 @@
 .fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr)); gap: 12px; margin: 0; padding: 0; border: 0; min-width: 0; }
 .field { display: flex; flex-direction: column; gap: 6px; min-width: 0; font-size: 13px; }
 .fields label { display: flex; flex-direction: column; gap: 6px; min-width: 0; font-size: 13px; }
-.fields input, .fields select { width: 100%; box-sizing: border-box; min-width: 0; padding: 8px 10px; border: 1px solid var(--dsw-alias-border-l4); border-radius: 8px; background: var(--dsw-alias-bg-base); color: var(--dsw-alias-label-primary); font: inherit; }
-.fields input:focus-visible, .fields select:focus-visible, .section button:focus-visible { outline: 2px solid var(--dsw-alias-label-primary); outline-offset: 2px; }
+.fields input, .fields select, .fields textarea { width: 100%; box-sizing: border-box; min-width: 0; padding: 8px 10px; border: 1px solid var(--dsw-alias-border-l4); border-radius: 8px; background: var(--dsw-alias-bg-base); color: var(--dsw-alias-label-primary); font: inherit; }
+.fields input:focus-visible, .fields select:focus-visible, .fields textarea:focus-visible, .section button:focus-visible { outline: 2px solid var(--dsw-alias-label-primary); outline-offset: 2px; }
+.checkboxRow { display: flex; align-items: center; gap: 8px; font-size: 13px; color: var(--dsw-alias-label-primary); }
+.checkboxRow input { width: auto; }
+.issueList { margin: 0; padding-left: 18px; display: flex; flex-direction: column; gap: 6px; font-size: 12px; color: var(--dsw-alias-label-primary); }
 .actions, .full { grid-column: 1 / -1; }
 .actions { display: flex; flex-wrap: wrap; gap: 8px; }
 .notice { padding: 10px 12px; border: 1px solid var(--dsw-alias-border-l4); border-radius: 10px; background: var(--dsw-alias-bg-base); display: flex; flex-direction: column; gap: 6px; }

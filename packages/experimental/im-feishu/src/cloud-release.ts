@@ -1,0 +1,1718 @@
+/**
+ * Versioned desktop-to-Linux portable release manifest, capability inventory,
+ * desktop preflight derivation, and independent Linux validation.
+ *
+ * Keeps credentials, conversation history, local absolute paths, and local-only
+ * tools off the portable manifest while mapping supported employees and standing
+ * teams explicitly to resident runtime dispatch targets.
+ *
+ * @module @deepseek-ai/dsh-experimental-im-feishu/cloud-release
+ */
+
+import { createHash } from 'node:crypto'
+import { lstat, readFile, realpath } from 'node:fs/promises'
+import { isAbsolute, join, relative, sep } from 'node:path'
+import { z } from 'zod'
+import {
+  isSupportedStandingTeamId,
+  standingTeamSeats,
+  SUPPORTED_STANDING_TEAM_IDS,
+  validateSeatRoutesForTeam,
+  type DispatchTarget,
+  type SupportedStandingTeamId,
+} from './dispatch-target.ts'
+import { identifierFamilies, type VerifiedPerson } from './person-identity.ts'
+import {
+  PRIVATE_PILOT_TOOLS,
+  TEAM_LEAD_PILOT_TOOLS,
+  TEAM_SEAT_PILOT_TOOLS,
+} from './task-tool-gate.ts'
+
+/** Current wire protocol version for desktop-to-Linux cloud publishing. */
+export const CLOUD_PUBLISH_PROTOCOL_VERSION = 1
+
+/** Current release manifest format version. */
+export const CLOUD_RELEASE_MANIFEST_VERSION = 1
+
+/** Protocol versions supported by this build. */
+export const SUPPORTED_CLOUD_PUBLISH_PROTOCOL_VERSIONS = [CLOUD_PUBLISH_PROTOCOL_VERSION] as const
+
+/** Manifest versions supported by this build. */
+export const SUPPORTED_CLOUD_RELEASE_MANIFEST_VERSIONS = [CLOUD_RELEASE_MANIFEST_VERSION] as const
+
+/** Default upload and prompt limits enforced across desktop preflight and Linux staging. */
+export const DEFAULT_CLOUD_RELEASE_LIMITS = {
+  maxFiles: 64,
+  maxFileBytes: 2 * 1024 * 1024,
+  maxTotalBytes: 8 * 1024 * 1024,
+  maxPromptChars: 32_768,
+} as const
+
+/** Closed reason codes emitted by desktop preflight and independent Linux validation. */
+export const cloudReleaseIssueCodeSchema = z.enum([
+  'UNSUPPORTED_PROTOCOL',
+  'UNSUPPORTED_MANIFEST_VERSION',
+  'TENANT_MISMATCH',
+  'PROJECT_NOT_AUTHORIZED',
+  'LOCAL_DESKTOP_CONTROL',
+  'LOCAL_BROWSER_CONTROL',
+  'LOCAL_DATA_SOURCE',
+  'LOCAL_MEDIA_RUNTIME',
+  'DISALLOWED_TOOL',
+  'LOCAL_TERMINAL_DISALLOWED',
+  'LOCAL_PATH_REJECTED',
+  'UNRECOGNIZED_SKILL',
+  'INCOMPATIBLE_SKILL_VERSION',
+  'UNSUPPORTED_ROSTER',
+  'SEAT_ROSTER_MISMATCH',
+  'DUPLICATE_SEAT_ID',
+  'MODEL_ROUTE_UNAVAILABLE',
+  'MODEL_CREDENTIAL_REF_MISSING',
+  'EMBEDDED_SECRET_REJECTED',
+  'FILE_PATH_INVALID',
+  'DUPLICATE_FILE_PATH',
+  'FILE_SYMLINK_REJECTED',
+  'FILE_UNREADABLE',
+  'FILE_COUNT_EXCEEDED',
+  'FILE_SIZE_EXCEEDED',
+  'TOTAL_BYTES_EXCEEDED',
+  'FILE_MISSING_CONTENT',
+  'FILE_DIGEST_MISMATCH',
+  'GUIDELINES_FILE_MISSING',
+  'GROUP_READABLE_GUIDELINES_REQUIRED',
+  'APPROVER_REQUIRED_FOR_GROUP_PUBLISH',
+  'PROMPT_TOO_LARGE',
+])
+
+/** One closed validation issue code. */
+export type CloudReleaseIssueCode = z.infer<typeof cloudReleaseIssueCodeSchema>
+
+/** One actionable compatibility or security issue found during preflight or Linux validation. */
+export const cloudReleaseIssueSchema = z.object({
+  severity: z.enum(['error', 'warning']),
+  code: cloudReleaseIssueCodeSchema,
+  seatId: z.string().min(1).optional(),
+  field: z.string().min(1).optional(),
+  dependency: z.string().min(1).optional(),
+  message: z.string().min(1),
+  remediation: z.string().min(1),
+}).strict()
+
+/** Structured issue returned by desktop preflight or independent Linux validation. */
+export type CloudReleaseIssue = z.infer<typeof cloudReleaseIssueSchema>
+
+/** Model provider/model pair referenced by a seat or advertised by Linux. */
+export const cloudModelRouteSchema = z.object({
+  provider: z.string().trim().min(1).max(128),
+  model: z.string().trim().min(1).max(256),
+  reasoningEffort: z.string().trim().min(1).max(64).optional(),
+}).strict()
+
+/** Portable model route reference. */
+export type CloudModelRoute = z.infer<typeof cloudModelRouteSchema>
+
+/** Required skill name and exact version pin declared on a release seat. */
+export const cloudSkillRequirementSchema = z.object({
+  id: z.string().trim().min(1).max(128),
+  version: z.string().trim().min(1).max(64),
+}).strict()
+
+/** Portable skill requirement entry. */
+export type CloudSkillRequirement = z.infer<typeof cloudSkillRequirementSchema>
+
+/** Verified Feishu person entry referenced in desired audience or approvers. */
+export const cloudAudiencePersonSchema = z.object({
+  provider: z.literal('feishu'),
+  appId: z.string().trim().min(1).max(256),
+  tenantId: z.string().trim().min(1).max(256),
+  family: z.enum(identifierFamilies),
+  value: z.string().trim().min(1).max(256),
+  label: z.string().trim().min(1).max(128).optional(),
+}).strict()
+
+/** Verified Feishu person reference for desired audience or approver lists. */
+export type CloudAudiencePerson = z.infer<typeof cloudAudiencePersonSchema>
+
+/** One approved relative file entry with byte count and SHA-256 digest. */
+export const cloudReleaseFileEntrySchema = z.object({
+  relativePath: z.string().min(1).max(512),
+  bytes: z.number().int().nonnegative(),
+  sha256: z.string().regex(/^[0-9a-f]{64}$/, 'File digest must be a 64-character lowercase SHA-256 hex digest'),
+  groupReadable: z.boolean().default(false),
+}).strict()
+
+/** Portable file manifest entry. */
+export type CloudReleaseFileEntry = z.infer<typeof cloudReleaseFileEntrySchema>
+
+/** One seat inside a portable cloud release manifest. */
+export const cloudReleaseSeatSchema = z.object({
+  seatId: z.string().trim().min(1).max(128),
+  sourceSeatId: z.string().trim().min(1).max(128).optional(),
+  sourceProfileId: z.string().trim().min(1).max(128),
+  role: z.enum(['lead', 'seat']),
+  name: z.string().trim().min(1).max(128),
+  responsibility: z.string().trim().min(1).max(2048),
+  prompt: z.string().max(65_536),
+  modelRoute: cloudModelRouteSchema,
+  modelCredentialRef: z.string().max(512),
+  requiredTools: z.array(z.string().trim().min(1).max(128)).max(128),
+  requiredSkills: z.array(cloudSkillRequirementSchema).max(64).default([]),
+  disallowedTools: z.array(z.string().trim().min(1).max(128)).max(128).optional(),
+  allowTerminal: z.boolean().optional(),
+  declaredPaths: z.array(z.string().min(1).max(512)).max(64).optional(),
+}).strict()
+
+/** Portable seat specification. */
+export type CloudReleaseSeat = z.infer<typeof cloudReleaseSeatSchema>
+
+/** Desired DM/group audience and approver policy, explicitly separate from live platform chat bindings. */
+export const cloudDesiredAudienceSchema = z.object({
+  dmMode: z.enum(['verified_grant_only', 'disabled']).default('verified_grant_only'),
+  groupReadable: z.boolean().default(false),
+  groupDeliveryPolicy: z.enum(['dm_only', 'group_notice_and_dm', 'approved_snapshot_to_group']).default('group_notice_and_dm'),
+  desiredGroupLabel: z.string().trim().min(1).max(128).optional(),
+  approvers: z.array(cloudAudiencePersonSchema).max(64).default([]),
+  readers: z.array(cloudAudiencePersonSchema).max(256).default([]),
+}).strict()
+
+/** Desired audience and approver references declared before route binding. */
+export type CloudDesiredAudience = z.infer<typeof cloudDesiredAudienceSchema>
+
+/** Explicit dispatch target mapping declared by a portable cloud release manifest. */
+export const cloudReleaseDispatchTargetSchema = z.discriminatedUnion('kind', [
+  z.object({
+    kind: z.literal('agent'),
+    assistantId: z.string().trim().min(1).max(128),
+  }).strict(),
+  z.object({
+    kind: z.literal('standing_team'),
+    teamId: z.string().trim().min(1).max(128),
+    workspaceId: z.string().trim().min(1).max(128),
+  }).strict(),
+])
+
+/** Portable dispatch target mapping. */
+export type CloudReleaseDispatchTarget = z.infer<typeof cloudReleaseDispatchTargetSchema>
+
+/** Versioned desktop-to-Linux portable release manifest schema (strict; rejects undeclared fields). */
+export const cloudReleaseManifestSchema = z.object({
+  manifestVersion: z.number().int().positive(),
+  protocolVersion: z.number().int().positive(),
+  tenantId: z.string().trim().min(1).max(128),
+  projectCode: z.string().trim().min(1).max(128),
+  projectTitle: z.string().trim().min(1).max(256).optional(),
+  guidelinesFile: z.string().min(1).max(512),
+  sourceKind: z.enum(['employee', 'standing_team']),
+  dispatchTarget: cloudReleaseDispatchTargetSchema,
+  target: z.object({
+    id: z.string().trim().min(1).max(128),
+    name: z.string().trim().min(1).max(128),
+    description: z.string().trim().max(2048).optional(),
+    sourceRevision: z.number().int().positive(),
+    rosterTemplate: z.string().trim().min(1).max(64).optional(),
+  }).strict(),
+  seats: z.array(cloudReleaseSeatSchema).min(1).max(32),
+  files: z.array(cloudReleaseFileEntrySchema).max(256),
+  desiredAudience: cloudDesiredAudienceSchema,
+}).strict()
+
+/** Portable release manifest transferred from Desktop to Linux. */
+export type CloudReleaseManifest = z.infer<typeof cloudReleaseManifestSchema>
+
+/** Linux upload and prompt ceiling limits advertised during capability negotiation. */
+export const cloudReleaseLimitsSchema = z.object({
+  maxFiles: z.number().int().positive().max(1024),
+  maxFileBytes: z.number().int().positive().max(64 * 1024 * 1024),
+  maxTotalBytes: z.number().int().positive().max(256 * 1024 * 1024),
+  maxPromptChars: z.number().int().positive().max(262_144),
+}).strict()
+
+/** Validated Linux capability inventory used for protocol negotiation and independent validation. */
+export const linuxCapabilityInventorySchema = z.object({
+  protocolVersions: z.array(z.number().int().positive()).min(1),
+  manifestVersions: z.array(z.number().int().positive()).min(1),
+  runtimeVersion: z.string().trim().min(1).max(64),
+  tenantId: z.string().trim().min(1).max(128),
+  platform: z.literal('linux'),
+  installedTools: z.array(z.string().trim().min(1).max(128)),
+  installedSkills: z.array(cloudSkillRequirementSchema),
+  supportedStandingTeams: z.array(z.enum(SUPPORTED_STANDING_TEAM_IDS)),
+  availableModelRoutes: z.array(cloudModelRouteSchema),
+  provisionedModelCredentialRefs: z.array(z.string().trim().min(1).max(128)),
+  authorizedProjects: z.array(z.string().trim().min(1).max(128)),
+  limits: cloudReleaseLimitsSchema,
+}).strict()
+
+/** Advertised Linux resident service capability inventory. */
+export type LinuxCapabilityInventory = z.infer<typeof linuxCapabilityInventorySchema>
+
+/** Per-seat compatibility summary included in validation reports. */
+export const cloudSeatValidationSummarySchema = z.object({
+  seatId: z.string().min(1),
+  name: z.string().min(1),
+  role: z.enum(['lead', 'seat']),
+  modelRoute: cloudModelRouteSchema,
+  modelCredentialRef: z.string(),
+  compatible: z.boolean(),
+  issueCount: z.number().int().nonnegative(),
+}).strict()
+
+/** Validation report returned by desktop preflight and by Linux independent validation. */
+export const cloudReleaseValidationReportSchema = z.object({
+  ok: z.boolean(),
+  checkedBy: z.enum(['desktop-preflight', 'linux-runtime']),
+  protocolVersion: z.number().int().positive(),
+  manifestDigest: z.string().regex(/^[0-9a-f]{64}$/),
+  resolvedDispatchTarget: cloudReleaseDispatchTargetSchema.nullable(),
+  issues: z.array(cloudReleaseIssueSchema),
+  seatSummaries: z.array(cloudSeatValidationSummarySchema),
+  includedFiles: z.array(cloudReleaseFileEntrySchema),
+  totalBytes: z.number().int().nonnegative(),
+}).strict()
+
+/** Validation report returned by desktop preflight or Linux independent validation. */
+export type CloudReleaseValidationReport = z.infer<typeof cloudReleaseValidationReportSchema>
+
+/** Result of negotiating the desktop-to-Linux publishing protocol version. */
+export type ProtocolNegotiationResult =
+  | { readonly ok: true; readonly protocolVersion: number }
+  | { readonly ok: false; readonly code: 'UNSUPPORTED_PROTOCOL'; readonly message: string; readonly remediation: string }
+
+/**
+ * Negotiate the highest mutually supported publishing protocol version.
+ *
+ * @param clientVersions - Protocol versions supported by the desktop client.
+ * @param serverVersions - Protocol versions advertised by the Linux resident service.
+ * @returns Selected protocol version, or an actionable incompatibility failure.
+ */
+export function negotiateCloudPublishProtocol(
+  clientVersions: readonly number[],
+  serverVersions: readonly number[],
+): ProtocolNegotiationResult {
+  const serverSet = new Set(serverVersions.filter(v => Number.isInteger(v) && v > 0))
+  const shared = clientVersions
+    .filter(v => Number.isInteger(v) && v > 0 && serverSet.has(v))
+    .sort((a, b) => b - a)
+  const selected = shared[0]
+  if (selected === undefined) {
+    return {
+      ok: false,
+      code: 'UNSUPPORTED_PROTOCOL',
+      message: `No shared cloud publishing protocol version (desktop: [${clientVersions.join(', ')}], server: [${serverVersions.join(', ')}])`,
+      remediation: 'Upgrade Octopus Desktop and the Linux resident service to compatible release versions before enrolling or publishing.',
+    }
+  }
+  return { ok: true, protocolVersion: selected }
+}
+
+/**
+ * Check whether a file path is a safe portable POSIX relative path inside a release snapshot.
+ * Rejects absolute paths, Windows drives, backslashes, traversal segments, control chars, and `manifest.json`.
+ *
+ * @param value - Candidate snapshot-relative file path.
+ * @returns True only when the path is a clean portable relative file path.
+ */
+export function isSafeRelativeReleasePath(value: string): boolean {
+  if (value.length === 0 || value.length > 512) return false
+  if (value.includes('\0') || /[\r\n\t]/.test(value)) return false
+  if (value.includes('\\') || value.startsWith('/') || /^[a-zA-Z]:/.test(value)) return false
+  const segments = value.split('/')
+  if (segments.some(segment => segment === '' || segment === '.' || segment === '..')) return false
+  if (value === 'manifest.json') return false
+  return true
+}
+
+const CREDENTIAL_REF_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,127}$/
+const RAW_SECRET_PATTERNS: readonly RegExp[] = [
+  /^sk-[a-zA-Z0-9_-]{8,}$/,
+  /^pk-[a-zA-Z0-9_-]{8,}$/,
+  /^Bearer\s+/i,
+  /^gh[pousr]_[a-zA-Z0-9]{10,}$/,
+  /^xox[baprs]-[a-zA-Z0-9-]+$/,
+  /^AKIA[0-9A-Z]{16}$/,
+  /-----BEGIN\s+[A-Z ]+KEY-----/,
+  /(?:api[_-]?key|app[_-]?secret|secret|token|password)\s*[:=]/i,
+]
+
+/**
+ * Validate that a model credential reference is an opaque server-side identifier rather than an embedded secret.
+ *
+ * @param ref - Model credential reference string from a release seat.
+ * @returns Ok when structurally valid, or a closed rejection code and reason.
+ */
+export function validateModelCredentialRefFormat(
+  ref: string,
+): { readonly ok: true } | { readonly ok: false; readonly code: 'MODEL_CREDENTIAL_REF_MISSING' | 'EMBEDDED_SECRET_REJECTED'; readonly reason: string } {
+  const trimmed = ref.trim()
+  if (trimmed === '') {
+    return { ok: false, code: 'MODEL_CREDENTIAL_REF_MISSING', reason: 'Model credential reference ID is required' }
+  }
+  if (RAW_SECRET_PATTERNS.some(pattern => pattern.test(trimmed))) {
+    return {
+      ok: false,
+      code: 'EMBEDDED_SECRET_REJECTED',
+      reason: 'Model credential reference resembles a raw secret or API key; reference a Linux-provisioned credential ID instead',
+    }
+  }
+  if (!CREDENTIAL_REF_PATTERN.test(trimmed)) {
+    return {
+      ok: false,
+      code: 'EMBEDDED_SECRET_REJECTED',
+      reason: 'Model credential reference must be an opaque identifier (letters, digits, ., _, :, /, -; max 128 chars)',
+    }
+  }
+  return { ok: true }
+}
+
+const FORBIDDEN_RAW_KEYS = new Set([
+  'appSecret',
+  'app_secret',
+  'apiKey',
+  'api_key',
+  'secret',
+  'secrets',
+  'accessToken',
+  'access_token',
+  'refreshToken',
+  'refresh_token',
+  'password',
+  'privateKey',
+  'private_key',
+  'conversationHistory',
+  'conversation_history',
+  'sessionLog',
+  'session_log',
+  'localWorkspacePath',
+  'local_workspace_path',
+  'cwd',
+])
+
+/**
+ * Inspect an untrusted raw release manifest object for forbidden secret, history, or host-path keys
+ * before strict schema validation.
+ *
+ * @param raw - Untrusted JSON payload received across a process or network boundary.
+ * @returns List of forbidden keys detected with their dotted field paths.
+ */
+export function detectForbiddenManifestFields(raw: unknown): readonly { readonly field: string; readonly key: string }[] {
+  const found: { readonly field: string; readonly key: string }[] = []
+  const visit = (value: unknown, prefix: string, depth: number): void => {
+    if (depth > 8 || value === null || typeof value !== 'object') return
+    if (Array.isArray(value)) {
+      for (let i = 0; i < value.length && i < 256; i++) {
+        visit(value[i], `${prefix}[${i}]`, depth + 1)
+      }
+      return
+    }
+    for (const [key, child] of Object.entries(value)) {
+      const path = prefix === '' ? key : `${prefix}.${key}`
+      if (FORBIDDEN_RAW_KEYS.has(key)) {
+        found.push({ field: path, key })
+      }
+      visit(child, path, depth + 1)
+    }
+  }
+  visit(raw, '', 0)
+  return found
+}
+
+interface CapabilityClassification {
+  readonly code: 'LOCAL_DESKTOP_CONTROL' | 'LOCAL_BROWSER_CONTROL' | 'LOCAL_DATA_SOURCE' | 'LOCAL_MEDIA_RUNTIME' | 'DISALLOWED_TOOL'
+  readonly message: string
+  readonly remediation: string
+}
+
+const LOCAL_DESKTOP_TOOLS = new Set([
+  'desktop-operation',
+  'desktop_operation',
+  'agent-desktop',
+  'agent_desktop',
+  'cua-driver',
+  'cua_driver',
+  'computer-use',
+  'computer_use',
+])
+
+const LOCAL_BROWSER_TOOLS = new Set([
+  'browser-operation',
+  'browser_operation',
+  'desktop-browser',
+  'desktop_browser',
+  'agent-browser',
+  'agent_browser',
+  'ego-lite',
+  'ego_lite',
+  'browser-use',
+  'browser_use',
+])
+
+const LOCAL_DATA_SOURCE_TOOLS = new Set([
+  'desktop-ask-data',
+  'desktop_ask_data',
+  'desktop-ask-knowledge',
+  'desktop_ask_knowledge',
+  'ask-data',
+  'ask_data',
+  'ask-knowledge',
+  'ask_knowledge',
+  'data-agent',
+  'data_agent',
+  'local-sqlite',
+  'local_sqlite',
+  'local-duckdb',
+  'local_duckdb',
+  'local-data-source',
+  'local_data_source',
+])
+
+const LOCAL_MEDIA_TOOLS = new Set([
+  'ffmpeg',
+  'desktop-media',
+  'desktop_media',
+  'desktop-speech-transcribe',
+  'desktop_speech_transcribe',
+  'speech-to-text',
+  'speech_to_text',
+  'sensevoice',
+  'conversation-media-creation',
+  'video-render',
+  'video_render',
+  'audio-clone',
+  'audio_clone',
+])
+
+const DISALLOWED_HOST_TOOLS = new Set([
+  'bash',
+  'shell',
+  'terminal',
+  'pty',
+  'exec',
+  'subprocess',
+  'patch',
+  'apply_patch',
+  'search',
+  'glob',
+  'grep',
+  'web_fetch',
+  'web_search',
+  'attachment_ingest',
+  'personal_connector',
+  'spawn_agent',
+])
+
+/**
+ * Classify a tool or skill identifier as a known local-only or host-disallowed capability.
+ *
+ * @param name - Tool or skill name declared on a local employee or seat.
+ * @returns Structured incompatibility classification, or undefined when not a known local-only dependency.
+ */
+export function classifyLocalOnlyCapability(name: string): CapabilityClassification | undefined {
+  const normalized = name.trim().toLowerCase()
+  if (
+    LOCAL_DESKTOP_TOOLS.has(normalized)
+    || normalized.startsWith('mcp__agent-desktop__')
+    || normalized.startsWith('mcp__cua-driver__')
+    || normalized.startsWith('cua_driver_')
+    || normalized.startsWith('agent_desktop_')
+  ) {
+    return {
+      code: 'LOCAL_DESKTOP_CONTROL',
+      message: `Local desktop control capability '${name}' cannot run on a headless Linux resident service`,
+      remediation: 'Remove desktop-operation / Cua / agent-desktop from this cloud revision and keep local desktop control on the desktop workstation.',
+    }
+  }
+  if (
+    LOCAL_BROWSER_TOOLS.has(normalized)
+    || normalized.startsWith('mcp__agent-browser__')
+    || normalized.startsWith('mcp__playwright__')
+    || normalized.startsWith('mcp__chrome-devtools__')
+  ) {
+    return {
+      code: 'LOCAL_BROWSER_CONTROL',
+      message: `Local browser automation capability '${name}' cannot run on this Linux resident service`,
+      remediation: 'Remove local browser automation tools or export static reference documents into the approved release file list.',
+    }
+  }
+  if (
+    LOCAL_DATA_SOURCE_TOOLS.has(normalized)
+    || normalized.startsWith('mcp__ask-data__')
+    || normalized.startsWith('mcp__ask-knowledge__')
+  ) {
+    return {
+      code: 'LOCAL_DATA_SOURCE',
+      message: `Local-only data source capability '${name}' cannot access desktop files or databases from Linux`,
+      remediation: 'Remove the local data source dependency or include portable read-only files in the approved snapshot.',
+    }
+  }
+  if (
+    LOCAL_MEDIA_TOOLS.has(normalized)
+    || normalized.includes('ffmpeg')
+  ) {
+    return {
+      code: 'LOCAL_MEDIA_RUNTIME',
+      message: `Local media/FFmpeg capability '${name}' is unavailable on the resident Linux service`,
+      remediation: 'Remove FFmpeg or local media tools from this cloud revision before publishing.',
+    }
+  }
+  if (DISALLOWED_HOST_TOOLS.has(normalized)) {
+    return {
+      code: 'DISALLOWED_TOOL',
+      message: `Tool '${name}' is outside the least-privilege Linux resident service allowlist`,
+      remediation: 'Remove shell, search, patch, connector, or spawn tools so the revision stays inside the confined snapshot/draft allowlist.',
+    }
+  }
+  return undefined
+}
+
+/**
+ * Compute a deterministic SHA-256 hex digest of a portable cloud release manifest.
+ *
+ * @param manifest - Validated portable release manifest.
+ * @returns 64-character lowercase SHA-256 hex digest.
+ */
+export function computeCloudReleaseManifestDigest(manifest: CloudReleaseManifest): string {
+  return createHash('sha256').update(canonicalJson(manifest), 'utf8').digest('hex')
+}
+
+function canonicalJson(value: unknown): string {
+  if (value === null || typeof value !== 'object') return JSON.stringify(value)
+  if (Array.isArray(value)) return `[${value.map(item => canonicalJson(item)).join(',')}]`
+  const entries = Object.entries(value)
+    .filter(([, child]) => child !== undefined)
+    .sort(([left], [right]) => left.localeCompare(right))
+  return `{${entries.map(([key, child]) => `${JSON.stringify(key)}:${canonicalJson(child)}`).join(',')}}`
+}
+
+/**
+ * Create a baseline portable Linux capability inventory representing the standard resident IM runtime.
+ *
+ * @param options - Tenant, projects, available model routes, provisioned credential refs, and optional skills/limits.
+ * @returns Validated `LinuxCapabilityInventory` suitable for desktop preflight or Linux server advertisement.
+ */
+export function createLinuxCapabilityInventory(options: {
+  readonly tenantId: string
+  readonly runtimeVersion?: string | undefined
+  readonly authorizedProjects: readonly string[]
+  readonly availableModelRoutes: readonly CloudModelRoute[]
+  readonly provisionedModelCredentialRefs: readonly string[]
+  readonly installedSkills?: readonly CloudSkillRequirement[] | undefined
+  readonly installedTools?: readonly string[] | undefined
+  readonly supportedStandingTeams?: readonly SupportedStandingTeamId[] | undefined
+  readonly limits?: Partial<z.output<typeof cloudReleaseLimitsSchema>> | undefined
+}): LinuxCapabilityInventory {
+  const defaultTools = Array.from(new Set<string>([
+    ...PRIVATE_PILOT_TOOLS,
+    ...TEAM_LEAD_PILOT_TOOLS,
+    ...TEAM_SEAT_PILOT_TOOLS,
+  ]))
+  return linuxCapabilityInventorySchema.parse({
+    protocolVersions: [...SUPPORTED_CLOUD_PUBLISH_PROTOCOL_VERSIONS],
+    manifestVersions: [...SUPPORTED_CLOUD_RELEASE_MANIFEST_VERSIONS],
+    runtimeVersion: options.runtimeVersion ?? '0.2.1-alpha.1',
+    tenantId: options.tenantId,
+    platform: 'linux',
+    installedTools: options.installedTools ? [...options.installedTools] : defaultTools,
+    installedSkills: options.installedSkills ? [...options.installedSkills] : [],
+    supportedStandingTeams: options.supportedStandingTeams
+      ? [...options.supportedStandingTeams]
+      : [...SUPPORTED_STANDING_TEAM_IDS],
+    availableModelRoutes: [...options.availableModelRoutes],
+    provisionedModelCredentialRefs: [...options.provisionedModelCredentialRefs],
+    authorizedProjects: [...options.authorizedProjects],
+    limits: {
+      maxFiles: options.limits?.maxFiles ?? DEFAULT_CLOUD_RELEASE_LIMITS.maxFiles,
+      maxFileBytes: options.limits?.maxFileBytes ?? DEFAULT_CLOUD_RELEASE_LIMITS.maxFileBytes,
+      maxTotalBytes: options.limits?.maxTotalBytes ?? DEFAULT_CLOUD_RELEASE_LIMITS.maxTotalBytes,
+      maxPromptChars: options.limits?.maxPromptChars ?? DEFAULT_CLOUD_RELEASE_LIMITS.maxPromptChars,
+    },
+  })
+}
+
+/** Options controlling independent validation on Desktop preflight vs Linux runtime. */
+export interface ValidateCloudReleaseOptions {
+  /** Whether validation is executing in Desktop preflight or independently on Linux. */
+  readonly checkedBy: 'desktop-preflight' | 'linux-runtime'
+  /** Target Linux capability inventory (live server inventory or portable baseline). */
+  readonly inventory: LinuxCapabilityInventory
+  /** Optional staged file byte payloads to verify byte lengths and SHA-256 digests against manifest entries. */
+  readonly stagedFiles?: ReadonlyMap<string, Buffer> | undefined
+  /** Enforce that `manifest.tenantId === inventory.tenantId`. Defaults to true. */
+  readonly enforceTenantMatch?: boolean | undefined
+  /** Enforce that `manifest.projectCode` is authorized in `inventory.authorizedProjects`. Defaults to true. */
+  readonly enforceProjectGrant?: boolean | undefined
+  /** Enforce that every seat's `modelCredentialRef` is listed in `inventory.provisionedModelCredentialRefs`. Defaults to true. */
+  readonly enforceProvisionedCredentialRefs?: boolean | undefined
+}
+
+/**
+ * Independently validate a portable cloud release manifest (and optional staged file payloads)
+ * against a Linux capability inventory, supported rosters, tool/skill ceilings, model routes,
+ * provisioned credential references, project grants, file limits, and digests.
+ *
+ * @param manifest - Portable release manifest to validate.
+ * @param options - Validation context including Linux inventory and optional staged file buffers.
+ * @returns Structured validation report with per-seat summaries and actionable issues.
+ */
+export function validateCloudReleaseManifest(
+  manifest: CloudReleaseManifest,
+  options: ValidateCloudReleaseOptions,
+): CloudReleaseValidationReport {
+  const {
+    checkedBy,
+    inventory,
+    stagedFiles,
+    enforceTenantMatch = true,
+    enforceProjectGrant = true,
+    enforceProvisionedCredentialRefs = true,
+  } = options
+
+  const issues: CloudReleaseIssue[] = []
+  const seatIssueCount = new Map<string, number>()
+  const addIssue = (issue: CloudReleaseIssue): void => {
+    issues.push(issue)
+    if (issue.seatId !== undefined) {
+      seatIssueCount.set(issue.seatId, (seatIssueCount.get(issue.seatId) ?? 0) + 1)
+    }
+  }
+
+  // 1. Protocol and manifest version checks.
+  if (!inventory.protocolVersions.includes(manifest.protocolVersion)) {
+    addIssue({
+      severity: 'error',
+      code: 'UNSUPPORTED_PROTOCOL',
+      field: 'protocolVersion',
+      message: `Manifest protocolVersion ${manifest.protocolVersion} is not supported by Linux runtime ([${inventory.protocolVersions.join(', ')}])`,
+      remediation: 'Align Desktop and Linux resident service versions before publishing.',
+    })
+  }
+  if (!inventory.manifestVersions.includes(manifest.manifestVersion)) {
+    addIssue({
+      severity: 'error',
+      code: 'UNSUPPORTED_MANIFEST_VERSION',
+      field: 'manifestVersion',
+      message: `Manifest version ${manifest.manifestVersion} is not supported by Linux runtime ([${inventory.manifestVersions.join(', ')}])`,
+      remediation: 'Regenerate the release manifest with a supported Octopus Desktop build.',
+    })
+  }
+
+  // 2. Tenant and project authorization checks.
+  if (enforceTenantMatch && manifest.tenantId !== inventory.tenantId) {
+    addIssue({
+      severity: 'error',
+      code: 'TENANT_MISMATCH',
+      field: 'tenantId',
+      message: `Manifest tenant '${manifest.tenantId}' does not match target Linux tenant '${inventory.tenantId}'`,
+      remediation: 'Select the matching Linux resident service or regenerate the release manifest for this tenant.',
+    })
+  }
+  if (enforceProjectGrant && !inventory.authorizedProjects.includes(manifest.projectCode)) {
+    addIssue({
+      severity: 'error',
+      code: 'PROJECT_NOT_AUTHORIZED',
+      field: 'projectCode',
+      message: `Project '${manifest.projectCode}' is not authorized for deployment on tenant '${inventory.tenantId}'`,
+      remediation: `Choose an authorized project code (${inventory.authorizedProjects.join(', ') || 'none configured'}) or ask the tenant operator to grant it.`,
+    })
+  }
+
+  // 3. Roster and dispatch-target validation.
+  let resolvedDispatchTarget: CloudReleaseDispatchTarget | null = null
+  const seenSeatIds = new Set<string>()
+  for (const seat of manifest.seats) {
+    if (seenSeatIds.has(seat.seatId)) {
+      addIssue({
+        severity: 'error',
+        code: 'DUPLICATE_SEAT_ID',
+        seatId: seat.seatId,
+        field: 'seats',
+        message: `Duplicate seat ID '${seat.seatId}' in release manifest`,
+        remediation: 'Ensure each seat has a unique stable seat ID.',
+      })
+    }
+    seenSeatIds.add(seat.seatId)
+  }
+
+  const leadSeats = manifest.seats.filter(seat => seat.role === 'lead')
+  const nonLeadSeats = manifest.seats.filter(seat => seat.role === 'seat')
+
+  if (manifest.sourceKind === 'employee') {
+    if (manifest.dispatchTarget.kind !== 'agent') {
+      addIssue({
+        severity: 'error',
+        code: 'UNSUPPORTED_ROSTER',
+        field: 'dispatchTarget',
+        message: 'Employee releases must map to an agent dispatch target',
+        remediation: 'Set dispatchTarget.kind to "agent" with the employee assistant ID.',
+      })
+    } else if (leadSeats.length !== 1 || nonLeadSeats.length !== 0) {
+      addIssue({
+        severity: 'error',
+        code: 'SEAT_ROSTER_MISMATCH',
+        field: 'seats',
+        message: 'Employee releases must declare exactly one lead seat and no teammate seats',
+        remediation: 'Regenerate the manifest from a single authored employee.',
+      })
+    } else {
+      resolvedDispatchTarget = manifest.dispatchTarget
+    }
+  } else {
+    if (manifest.dispatchTarget.kind !== 'standing_team') {
+      addIssue({
+        severity: 'error',
+        code: 'UNSUPPORTED_ROSTER',
+        field: 'dispatchTarget',
+        message: 'Standing-team releases must map to a standing_team dispatch target',
+        remediation: 'Set dispatchTarget.kind to "standing_team" with a supported teamId and workspaceId.',
+      })
+    } else if (
+      !isSupportedStandingTeamId(manifest.dispatchTarget.teamId)
+      || !inventory.supportedStandingTeams.includes(manifest.dispatchTarget.teamId)
+    ) {
+      addIssue({
+        severity: 'error',
+        code: 'UNSUPPORTED_ROSTER',
+        field: 'dispatchTarget.teamId',
+        dependency: manifest.dispatchTarget.teamId,
+        message: `Standing team roster '${manifest.dispatchTarget.teamId}' is not supported on Linux resident runtime (supported: ${inventory.supportedStandingTeams.join(', ')})`,
+        remediation: `Use one of the supported standing-team rosters (${inventory.supportedStandingTeams.join(', ')}) or publish a single employee instead.`,
+      })
+    } else {
+      const teamId = manifest.dispatchTarget.teamId
+      if (leadSeats.length !== 1) {
+        addIssue({
+          severity: 'error',
+          code: 'SEAT_ROSTER_MISMATCH',
+          field: 'seats',
+          message: `Standing team '${teamId}' requires exactly one coordinator lead seat (found ${leadSeats.length})`,
+          remediation: 'Assign one active coordinator seat for the standing team.',
+        })
+      }
+      const seatRouteMap: Record<string, CloudModelRoute> = {}
+      for (const seat of nonLeadSeats) {
+        seatRouteMap[seat.seatId] = seat.modelRoute
+      }
+      const rosterCheck = validateSeatRoutesForTeam(teamId, seatRouteMap)
+      if (!rosterCheck.ok) {
+        addIssue({
+          severity: 'error',
+          code: 'SEAT_ROSTER_MISMATCH',
+          field: 'seats',
+          dependency: teamId,
+          message: rosterCheck.reason,
+          remediation: `Standing team '${teamId}' requires exact seats: ${standingTeamSeats(teamId).join(', ')}.`,
+        })
+      } else if (leadSeats.length === 1) {
+        resolvedDispatchTarget = manifest.dispatchTarget
+      }
+    }
+  }
+
+  // 4. Per-seat capability, skill, path, model route, and credential ref validation.
+  const installedTools = new Set(inventory.installedTools)
+  const installedSkillMap = new Map(inventory.installedSkills.map(skill => [skill.id, skill.version]))
+  const availableRouteKeys = new Set(inventory.availableModelRoutes.map(route => `${route.provider}/${route.model}`))
+  const provisionedCredentialRefs = new Set(inventory.provisionedModelCredentialRefs)
+
+  for (const seat of manifest.seats) {
+    if (seat.prompt.length > inventory.limits.maxPromptChars) {
+      addIssue({
+        severity: 'error',
+        code: 'PROMPT_TOO_LARGE',
+        seatId: seat.seatId,
+        field: 'prompt',
+        message: `Seat '${seat.seatId}' prompt exceeds limit (${seat.prompt.length} > ${inventory.limits.maxPromptChars} chars)`,
+        remediation: 'Shorten the seat instructions or move reference material into approved release files.',
+      })
+    }
+
+    if (seat.allowTerminal === true) {
+      addIssue({
+        severity: 'error',
+        code: 'LOCAL_TERMINAL_DISALLOWED',
+        seatId: seat.seatId,
+        field: 'allowTerminal',
+        dependency: 'terminal',
+        message: `Seat '${seat.seatId}' enables terminal/shell execution, which is disallowed on the Linux resident service`,
+        remediation: 'Disable terminal access on this seat before publishing.',
+      })
+    }
+
+    for (const declaredPath of seat.declaredPaths ?? []) {
+      if (!isSafeRelativeReleasePath(declaredPath)) {
+        addIssue({
+          severity: 'error',
+          code: 'LOCAL_PATH_REJECTED',
+          seatId: seat.seatId,
+          field: 'declaredPaths',
+          dependency: declaredPath,
+          message: `Seat '${seat.seatId}' declares a local absolute or escaping path '${declaredPath}'`,
+          remediation: 'Remove local filesystem paths and publish required files via approved snapshot-relative paths.',
+        })
+      }
+    }
+
+    const roleCeiling: ReadonlySet<string> = manifest.sourceKind === 'employee'
+      ? new Set<string>(PRIVATE_PILOT_TOOLS)
+      : seat.role === 'lead'
+        ? new Set<string>(TEAM_LEAD_PILOT_TOOLS)
+        : new Set<string>(TEAM_SEAT_PILOT_TOOLS)
+
+    for (const tool of seat.requiredTools) {
+      const classified = classifyLocalOnlyCapability(tool)
+      if (classified !== undefined) {
+        addIssue({
+          severity: 'error',
+          code: classified.code,
+          seatId: seat.seatId,
+          field: 'requiredTools',
+          dependency: tool,
+          message: `Seat '${seat.seatId}': ${classified.message}`,
+          remediation: classified.remediation,
+        })
+        continue
+      }
+      if (!roleCeiling.has(tool) || !installedTools.has(tool)) {
+        addIssue({
+          severity: 'error',
+          code: 'DISALLOWED_TOOL',
+          seatId: seat.seatId,
+          field: 'requiredTools',
+          dependency: tool,
+          message: `Seat '${seat.seatId}' requires tool '${tool}', which is unavailable for role '${seat.role}' on Linux`,
+          remediation: `Restrict seat tools to the supported set: ${[...roleCeiling].filter(t => installedTools.has(t)).join(', ')}.`,
+        })
+      }
+    }
+
+    for (const skill of seat.requiredSkills) {
+      const classified = classifyLocalOnlyCapability(skill.id)
+      if (classified !== undefined) {
+        addIssue({
+          severity: 'error',
+          code: classified.code,
+          seatId: seat.seatId,
+          field: 'requiredSkills',
+          dependency: `${skill.id}@${skill.version}`,
+          message: `Seat '${seat.seatId}': ${classified.message}`,
+          remediation: classified.remediation,
+        })
+        continue
+      }
+      const installedVersion = installedSkillMap.get(skill.id)
+      if (installedVersion === undefined) {
+        addIssue({
+          severity: 'error',
+          code: 'UNRECOGNIZED_SKILL',
+          seatId: seat.seatId,
+          field: 'requiredSkills',
+          dependency: `${skill.id}@${skill.version}`,
+          message: `Seat '${seat.seatId}' requires unrecognized executable skill '${skill.id}@${skill.version}'`,
+          remediation: 'Remove the unsupported skill from this cloud revision or install a compatible version on Linux.',
+        })
+      } else if (installedVersion !== skill.version) {
+        addIssue({
+          severity: 'error',
+          code: 'INCOMPATIBLE_SKILL_VERSION',
+          seatId: seat.seatId,
+          field: 'requiredSkills',
+          dependency: `${skill.id}@${skill.version}`,
+          message: `Seat '${seat.seatId}' requires skill '${skill.id}@${skill.version}', but Linux has version '${installedVersion}'`,
+          remediation: `Update the skill pin to '${installedVersion}' or upgrade the Linux resident image.`,
+        })
+      }
+    }
+
+    const credCheck = validateModelCredentialRefFormat(seat.modelCredentialRef)
+    if (!credCheck.ok) {
+      addIssue({
+        severity: 'error',
+        code: credCheck.code,
+        seatId: seat.seatId,
+        field: 'modelCredentialRef',
+        message: `Seat '${seat.seatId}': ${credCheck.reason}`,
+        remediation: 'Provision the model API key on the Linux host and reference its opaque credential ID here.',
+      })
+    } else if (enforceProvisionedCredentialRefs && !provisionedCredentialRefs.has(seat.modelCredentialRef)) {
+      addIssue({
+        severity: 'error',
+        code: 'MODEL_CREDENTIAL_REF_MISSING',
+        seatId: seat.seatId,
+        field: 'modelCredentialRef',
+        dependency: seat.modelCredentialRef,
+        message: `Seat '${seat.seatId}' references unprovisioned Linux model credential '${seat.modelCredentialRef}'`,
+        remediation: `Select a provisioned Linux credential ID (${inventory.provisionedModelCredentialRefs.join(', ') || 'none provisioned'}) or ask the operator to provision it.`,
+      })
+    }
+
+    const routeKey = `${seat.modelRoute.provider}/${seat.modelRoute.model}`
+    if (!availableRouteKeys.has(routeKey)) {
+      addIssue({
+        severity: 'error',
+        code: 'MODEL_ROUTE_UNAVAILABLE',
+        seatId: seat.seatId,
+        field: 'modelRoute',
+        dependency: routeKey,
+        message: `Seat '${seat.seatId}' uses model route '${routeKey}', which is unavailable on Linux`,
+        remediation: `Select a supported replacement model route (${inventory.availableModelRoutes.map(r => `${r.provider}/${r.model}`).join(', ') || 'none configured'}).`,
+      })
+    }
+  }
+
+  // 5. File manifest, limits, guidelines, audience, and staged payload digest checks.
+  if (!isSafeRelativeReleasePath(manifest.guidelinesFile)) {
+    addIssue({
+      severity: 'error',
+      code: 'FILE_PATH_INVALID',
+      field: 'guidelinesFile',
+      dependency: manifest.guidelinesFile,
+      message: `Guidelines path '${manifest.guidelinesFile}' is not a valid portable relative file path`,
+      remediation: 'Use a relative path inside the workspace (for example, guidelines.md).',
+    })
+  }
+
+  if (manifest.files.length > inventory.limits.maxFiles) {
+    addIssue({
+      severity: 'error',
+      code: 'FILE_COUNT_EXCEEDED',
+      field: 'files',
+      message: `Release includes ${manifest.files.length} files, exceeding Linux limit of ${inventory.limits.maxFiles}`,
+      remediation: `Reduce the approved release file list to at most ${inventory.limits.maxFiles} files.`,
+    })
+  }
+
+  const seenPaths = new Set<string>()
+  let totalBytes = 0
+  let guidelinesEntry: CloudReleaseFileEntry | undefined
+
+  for (const file of manifest.files) {
+    if (!isSafeRelativeReleasePath(file.relativePath)) {
+      addIssue({
+        severity: 'error',
+        code: 'FILE_PATH_INVALID',
+        field: 'files',
+        dependency: file.relativePath,
+        message: `File path '${file.relativePath}' escapes or violates portable snapshot path rules`,
+        remediation: 'Include only normalized relative paths inside the approved project directory.',
+      })
+      continue
+    }
+    if (seenPaths.has(file.relativePath)) {
+      addIssue({
+        severity: 'error',
+        code: 'DUPLICATE_FILE_PATH',
+        field: 'files',
+        dependency: file.relativePath,
+        message: `Duplicate file path '${file.relativePath}' in release manifest`,
+        remediation: 'Include each relative path only once.',
+      })
+      continue
+    }
+    seenPaths.add(file.relativePath)
+    totalBytes += file.bytes
+    if (file.relativePath === manifest.guidelinesFile) {
+      guidelinesEntry = file
+    }
+    if (file.bytes > inventory.limits.maxFileBytes) {
+      addIssue({
+        severity: 'error',
+        code: 'FILE_SIZE_EXCEEDED',
+        field: 'files',
+        dependency: file.relativePath,
+        message: `File '${file.relativePath}' (${file.bytes} bytes) exceeds Linux per-file limit (${inventory.limits.maxFileBytes} bytes)`,
+        remediation: 'Trim or exclude oversized files from the cloud release snapshot.',
+      })
+    }
+
+    if (stagedFiles !== undefined) {
+      const payload = stagedFiles.get(file.relativePath)
+      if (payload === undefined) {
+        addIssue({
+          severity: 'error',
+          code: 'FILE_MISSING_CONTENT',
+          field: 'files',
+          dependency: file.relativePath,
+          message: `Staged upload is missing content for declared file '${file.relativePath}'`,
+          remediation: 'Re-upload all files declared in the manifest.',
+        })
+      } else {
+        const actualBytes = payload.byteLength
+        const actualSha256 = createHash('sha256').update(payload).digest('hex')
+        if (actualBytes !== file.bytes || actualSha256 !== file.sha256) {
+          addIssue({
+            severity: 'error',
+            code: 'FILE_DIGEST_MISMATCH',
+            field: 'files',
+            dependency: file.relativePath,
+            message: `Staged file '${file.relativePath}' failed byte-length or SHA-256 verification`,
+            remediation: 'Regenerate the release manifest from current workspace files and retry staging.',
+          })
+        }
+      }
+    }
+  }
+
+  if (stagedFiles !== undefined) {
+    for (const stagedPath of stagedFiles.keys()) {
+      if (!seenPaths.has(stagedPath)) {
+        addIssue({
+          severity: 'error',
+          code: 'FILE_PATH_INVALID',
+          field: 'files',
+          dependency: stagedPath,
+          message: `Staged upload contains undeclared file '${stagedPath}'`,
+          remediation: 'Upload only files declared in the release manifest.',
+        })
+      }
+    }
+  }
+
+  if (totalBytes > inventory.limits.maxTotalBytes) {
+    addIssue({
+      severity: 'error',
+      code: 'TOTAL_BYTES_EXCEEDED',
+      field: 'files',
+      message: `Total release size (${totalBytes} bytes) exceeds Linux upload limit (${inventory.limits.maxTotalBytes} bytes)`,
+      remediation: 'Remove large files so the total release snapshot stays within the Linux upload limit.',
+    })
+  }
+
+  if (guidelinesEntry === undefined) {
+    addIssue({
+      severity: 'error',
+      code: 'GUIDELINES_FILE_MISSING',
+      field: 'guidelinesFile',
+      dependency: manifest.guidelinesFile,
+      message: `Required guidelines file '${manifest.guidelinesFile}' is missing from approved release files`,
+      remediation: `Include '${manifest.guidelinesFile}' in the selected workspace files before publishing.`,
+    })
+  } else if (manifest.desiredAudience.groupReadable && !guidelinesEntry.groupReadable) {
+    addIssue({
+      severity: 'error',
+      code: 'GROUP_READABLE_GUIDELINES_REQUIRED',
+      field: 'desiredAudience.groupReadable',
+      dependency: manifest.guidelinesFile,
+      message: `Group-readable releases must mark guidelines file '${manifest.guidelinesFile}' as groupReadable`,
+      remediation: `Mark '${manifest.guidelinesFile}' as group-readable or disable group snapshot reads.`,
+    })
+  }
+
+  if (
+    manifest.desiredAudience.groupDeliveryPolicy === 'approved_snapshot_to_group'
+    && manifest.desiredAudience.approvers.length === 0
+  ) {
+    addIssue({
+      severity: 'error',
+      code: 'APPROVER_REQUIRED_FOR_GROUP_PUBLISH',
+      field: 'desiredAudience.approvers',
+      message: 'Publishing approved snapshots to a Feishu group requires at least one named approver',
+      remediation: 'Add at least one verified approver or switch groupDeliveryPolicy to group_notice_and_dm / dm_only.',
+    })
+  }
+
+  const hasErrors = issues.some(issue => issue.severity === 'error')
+  const seatSummaries = manifest.seats.map((seat) => {
+    const count = seatIssueCount.get(seat.seatId) ?? 0
+    return {
+      seatId: seat.seatId,
+      name: seat.name,
+      role: seat.role,
+      modelRoute: seat.modelRoute,
+      modelCredentialRef: seat.modelCredentialRef,
+      compatible: count === 0,
+      issueCount: count,
+    }
+  })
+
+  return {
+    ok: !hasErrors,
+    checkedBy,
+    protocolVersion: manifest.protocolVersion,
+    manifestDigest: computeCloudReleaseManifestDigest(manifest),
+    resolvedDispatchTarget: hasErrors ? null : resolvedDispatchTarget,
+    issues,
+    seatSummaries,
+    includedFiles: manifest.files,
+    totalBytes,
+  }
+}
+
+/** Structural capability policy matching `@deepseek-ai/dsh-experimental-assistant-registry` profiles/seats/teams. */
+export interface AuthoredCapabilityPolicyLike {
+  readonly allowedTools?: readonly string[] | undefined
+  readonly disallowedTools?: readonly string[] | undefined
+  readonly allowedPaths?: readonly string[] | undefined
+  readonly allowTerminal?: boolean | undefined
+  readonly allowSubagents?: boolean | undefined
+}
+
+/** Structural authored employee snapshot matching `AssistantProfile` from `assistant-registry`. */
+export interface AuthoredEmployeeProfileLike {
+  readonly id: string
+  readonly name: string
+  readonly responsibility: string
+  readonly instructions?: string | undefined
+  readonly capabilities?: AuthoredCapabilityPolicyLike | undefined
+  readonly revision: number
+  readonly defaultModel?: CloudModelRoute | undefined
+  readonly deletedAt?: number | undefined
+  readonly archivedAt?: number | undefined
+}
+
+/** Structural authored team seat snapshot matching `TeamSeat` from `assistant-registry`. */
+export interface AuthoredTeamSeatLike {
+  readonly id: string
+  readonly teamId: string
+  readonly profileId: string
+  readonly role: 'coordinator' | 'teammate'
+  readonly name: string
+  readonly duty: string
+  readonly routeMode?: 'fixed' | 'follow_coordinator' | 'profile' | undefined
+  readonly modelOverride?: CloudModelRoute | undefined
+  readonly capabilities?: AuthoredCapabilityPolicyLike | undefined
+  readonly retiredAt?: number | undefined
+}
+
+/** Structural authored standing team snapshot matching `TeamDefinition` from `assistant-registry`. */
+export interface AuthoredStandingTeamLike {
+  readonly id: string
+  readonly name: string
+  readonly description?: string | undefined
+  readonly coordinatorProfileId: string
+  readonly sharedWorkspaceId?: string | undefined
+  readonly templateOrigin?: 'blank' | 'document' | 'case' | 'comms' | undefined
+  readonly capabilities?: AuthoredCapabilityPolicyLike | undefined
+  readonly revision: number
+  readonly deletedAt?: number | undefined
+  readonly archivedAt?: number | undefined
+}
+
+/** Optional per-seat remediation override chosen by the local author during desktop preflight. */
+export interface SeatPublishOverride {
+  readonly modelRoute?: CloudModelRoute | undefined
+  readonly modelCredentialRef?: string | undefined
+  readonly stripLocalOnlyCapabilities?: boolean | undefined
+  readonly requiredTools?: readonly string[] | undefined
+  readonly requiredSkills?: readonly CloudSkillRequirement[] | undefined
+}
+
+/** Input to derive a portable cloud release manifest and preflight report from a local authored entity. */
+export interface DeriveCloudReleaseInput {
+  readonly source:
+    | {
+      readonly kind: 'employee'
+      readonly profile: AuthoredEmployeeProfileLike
+    }
+    | {
+      readonly kind: 'standing_team'
+      readonly team: AuthoredStandingTeamLike
+      readonly seats: readonly AuthoredTeamSeatLike[]
+      readonly profiles: readonly AuthoredEmployeeProfileLike[]
+    }
+  readonly tenantId: string
+  readonly projectCode: string
+  readonly projectTitle?: string | undefined
+  readonly workspaceDir: string
+  readonly workspaceId?: string | undefined
+  readonly selectedRelativePaths: readonly string[]
+  readonly groupReadablePaths?: readonly string[] | undefined
+  readonly guidelinesFile: string
+  readonly defaultModelRoute: CloudModelRoute
+  readonly defaultModelCredentialRef: string
+  readonly extraRequiredSkills?: readonly CloudSkillRequirement[] | undefined
+  readonly stripLocalOnlyCapabilities?: boolean | undefined
+  readonly seatOverrides?: Readonly<Record<string, SeatPublishOverride>> | undefined
+  readonly desiredAudience?: Partial<CloudDesiredAudience> | undefined
+  readonly inventory: LinuxCapabilityInventory
+  readonly enforceProvisionedCredentialRefs?: boolean | undefined
+}
+
+/** Derived portable release manifest, verified file byte payloads, and desktop preflight report. */
+export interface DerivedCloudRelease {
+  readonly manifest: CloudReleaseManifest
+  readonly files: ReadonlyMap<string, Buffer>
+  readonly validation: CloudReleaseValidationReport
+  readonly remediatedItems: readonly { readonly seatId: string; readonly removed: string }[]
+}
+
+/**
+ * Derive an explicit portable cloud release manifest from a real locally authored employee
+ * or standing team and preflight it against the portable Linux capability inventory.
+ *
+ * Reads only the selected approved relative workspace files (rejecting symlinks, absolute paths,
+ * and traversal) without copying local absolute paths, local secrets, or conversation history
+ * into the manifest.
+ *
+ * @param input - Local authored entity, workspace selection, overrides, audience intent, and target inventory.
+ * @returns Derived manifest, verified file buffers, desktop preflight report, and any applied remediations.
+ */
+export async function deriveCloudReleaseFromLocalAuthoring(
+  input: DeriveCloudReleaseInput,
+): Promise<DerivedCloudRelease> {
+  const fileIssues: CloudReleaseIssue[] = []
+  const files = new Map<string, Buffer>()
+  const fileEntries: CloudReleaseFileEntry[] = []
+  const groupReadableSet = new Set(input.groupReadablePaths ?? [])
+
+  let canonicalWorkspace: string | undefined
+  if (!isAbsolute(input.workspaceDir)) {
+    fileIssues.push({
+      severity: 'error',
+      code: 'LOCAL_PATH_REJECTED',
+      field: 'workspaceDir',
+      message: 'Selected local workspace directory must be an absolute path',
+      remediation: 'Choose an existing local folder owned by this desktop user.',
+    })
+  } else {
+    try {
+      const workspaceStat = await lstat(input.workspaceDir)
+      if (workspaceStat.isSymbolicLink() || !workspaceStat.isDirectory()) {
+        fileIssues.push({
+          severity: 'error',
+          code: 'FILE_UNREADABLE',
+          field: 'workspaceDir',
+          message: 'Selected local workspace must be a real directory, not a symlink or file',
+          remediation: 'Select a regular local project folder.',
+        })
+      } else {
+        canonicalWorkspace = await realpath(input.workspaceDir)
+      }
+    } catch {
+      fileIssues.push({
+        severity: 'error',
+        code: 'FILE_UNREADABLE',
+        field: 'workspaceDir',
+        message: 'Selected local workspace directory could not be read',
+        remediation: 'Verify the workspace folder exists and is readable.',
+      })
+    }
+  }
+
+  const seenSelected = new Set<string>()
+  for (const relPath of input.selectedRelativePaths) {
+    if (!isSafeRelativeReleasePath(relPath)) {
+      fileIssues.push({
+        severity: 'error',
+        code: 'FILE_PATH_INVALID',
+        field: 'files',
+        dependency: relPath,
+        message: `Selected file '${relPath}' is not a safe portable relative path`,
+        remediation: 'Select only relative file paths inside the workspace without .., backslashes, or leading slashes.',
+      })
+      continue
+    }
+    if (seenSelected.has(relPath)) {
+      fileIssues.push({
+        severity: 'error',
+        code: 'DUPLICATE_FILE_PATH',
+        field: 'files',
+        dependency: relPath,
+        message: `Selected file '${relPath}' was listed more than once`,
+        remediation: 'Remove duplicate file selections.',
+      })
+      continue
+    }
+    seenSelected.add(relPath)
+    if (canonicalWorkspace === undefined) continue
+
+    const readResult = await readSafeWorkspaceFile(canonicalWorkspace, relPath, input.inventory.limits.maxFileBytes)
+    if (!readResult.ok) {
+      fileIssues.push(readResult.issue)
+      continue
+    }
+    files.set(relPath, readResult.buffer)
+    fileEntries.push({
+      relativePath: relPath,
+      bytes: readResult.buffer.byteLength,
+      sha256: createHash('sha256').update(readResult.buffer).digest('hex'),
+      groupReadable: groupReadableSet.has(relPath),
+    })
+  }
+
+  const remediatedItems: { readonly seatId: string; readonly removed: string }[] = []
+  const seats: CloudReleaseSeat[] = []
+  const baseSkills = input.extraRequiredSkills ? [...input.extraRequiredSkills] : []
+
+  const buildSeat = (params: {
+    readonly seatId: string
+    readonly sourceSeatId?: string | undefined
+    readonly sourceProfileId: string
+    readonly role: 'lead' | 'seat'
+    readonly name: string
+    readonly responsibility: string
+    readonly prompt: string
+    readonly defaultTools: readonly string[]
+    readonly authoredTools?: readonly string[] | undefined
+    readonly disallowedTools?: readonly string[] | undefined
+    readonly allowTerminal?: boolean | undefined
+    readonly declaredPaths?: readonly string[] | undefined
+    readonly modelRoute: CloudModelRoute
+  }): CloudReleaseSeat => {
+    const override = input.seatOverrides?.[params.seatId]
+    const stripLocal = override?.stripLocalOnlyCapabilities ?? input.stripLocalOnlyCapabilities ?? false
+
+    const rawTools = override?.requiredTools
+      ? [...override.requiredTools]
+      : params.authoredTools !== undefined
+        ? [...params.authoredTools]
+        : [...params.defaultTools]
+    const rawSkills = override?.requiredSkills ? [...override.requiredSkills] : [...baseSkills]
+
+    const finalTools: string[] = []
+    for (const tool of rawTools) {
+      if (stripLocal && classifyLocalOnlyCapability(tool) !== undefined) {
+        remediatedItems.push({ seatId: params.seatId, removed: `tool:${tool}` })
+        continue
+      }
+      if (!finalTools.includes(tool)) finalTools.push(tool)
+    }
+    if (stripLocal && finalTools.length === 0) {
+      finalTools.push(...params.defaultTools)
+    }
+
+    const finalSkills: CloudSkillRequirement[] = []
+    for (const skill of rawSkills) {
+      if (stripLocal && classifyLocalOnlyCapability(skill.id) !== undefined) {
+        remediatedItems.push({ seatId: params.seatId, removed: `skill:${skill.id}@${skill.version}` })
+        continue
+      }
+      finalSkills.push(skill)
+    }
+
+    let allowTerminal = params.allowTerminal
+    if (stripLocal && allowTerminal === true) {
+      remediatedItems.push({ seatId: params.seatId, removed: 'allowTerminal' })
+      allowTerminal = false
+    }
+
+    let declaredPaths = params.declaredPaths ? [...params.declaredPaths] : undefined
+    if (stripLocal && declaredPaths !== undefined && declaredPaths.length > 0) {
+      for (const pathItem of declaredPaths) {
+        if (!isSafeRelativeReleasePath(pathItem)) {
+          remediatedItems.push({ seatId: params.seatId, removed: `path:${pathItem}` })
+        }
+      }
+      const portablePaths = declaredPaths.filter(isSafeRelativeReleasePath)
+      declaredPaths = portablePaths.length > 0 ? portablePaths : undefined
+    }
+
+    return {
+      seatId: params.seatId,
+      ...(params.sourceSeatId !== undefined ? { sourceSeatId: params.sourceSeatId } : {}),
+      sourceProfileId: params.sourceProfileId,
+      role: params.role,
+      name: params.name,
+      responsibility: params.responsibility,
+      prompt: params.prompt,
+      modelRoute: override?.modelRoute ?? params.modelRoute,
+      modelCredentialRef: override?.modelCredentialRef ?? input.defaultModelCredentialRef,
+      requiredTools: finalTools,
+      requiredSkills: finalSkills,
+      ...(params.disallowedTools !== undefined && params.disallowedTools.length > 0
+        ? { disallowedTools: [...params.disallowedTools] }
+        : {}),
+      ...(allowTerminal !== undefined ? { allowTerminal } : {}),
+      ...(declaredPaths !== undefined && declaredPaths.length > 0 ? { declaredPaths } : {}),
+    }
+  }
+
+  let dispatchTarget: CloudReleaseDispatchTarget
+  let targetMeta: CloudReleaseManifest['target']
+
+  if (input.source.kind === 'employee') {
+    const { profile } = input.source
+    const authoredTools = profile.capabilities?.allowedTools
+    seats.push(buildSeat({
+      seatId: 'lead',
+      sourceProfileId: profile.id,
+      role: 'lead',
+      name: profile.name,
+      responsibility: profile.responsibility,
+      prompt: profile.instructions?.trim() || profile.responsibility,
+      defaultTools: PRIVATE_PILOT_TOOLS,
+      authoredTools,
+      disallowedTools: profile.capabilities?.disallowedTools,
+      allowTerminal: profile.capabilities?.allowTerminal,
+      declaredPaths: profile.capabilities?.allowedPaths,
+      modelRoute: profile.defaultModel ?? input.defaultModelRoute,
+    }))
+    dispatchTarget = { kind: 'agent', assistantId: profile.id }
+    targetMeta = {
+      id: profile.id,
+      name: profile.name,
+      description: profile.responsibility,
+      sourceRevision: profile.revision,
+    }
+  } else {
+    const { team, seats: authoredSeats, profiles } = input.source
+    const profileMap = new Map(profiles.map(profile => [profile.id, profile]))
+    const activeSeats = authoredSeats.filter(seat => seat.retiredAt === undefined)
+    const coordSeat = activeSeats.find(seat => seat.role === 'coordinator')
+    const coordProfile = profileMap.get(team.coordinatorProfileId)
+    const coordModelRoute = coordSeat?.modelOverride ?? coordProfile?.defaultModel ?? input.defaultModelRoute
+
+    const mergeTools = (...policies: (AuthoredCapabilityPolicyLike | undefined)[]): readonly string[] | undefined => {
+      const explicit = policies.flatMap(policy => policy?.allowedTools ? [...policy.allowedTools] : [])
+      return explicit.length > 0 ? Array.from(new Set(explicit)) : undefined
+    }
+    const mergePaths = (...policies: (AuthoredCapabilityPolicyLike | undefined)[]): readonly string[] | undefined => {
+      const paths = policies.flatMap(policy => policy?.allowedPaths ? [...policy.allowedPaths] : [])
+      return paths.length > 0 ? Array.from(new Set(paths)) : undefined
+    }
+    const mergeTerminal = (...policies: (AuthoredCapabilityPolicyLike | undefined)[]): boolean | undefined => (
+      policies.some(policy => policy?.allowTerminal === true) ? true : undefined
+    )
+
+    seats.push(buildSeat({
+      seatId: 'lead',
+      ...(coordSeat !== undefined ? { sourceSeatId: coordSeat.id } : {}),
+      sourceProfileId: team.coordinatorProfileId,
+      role: 'lead',
+      name: coordSeat?.name ?? coordProfile?.name ?? `${team.name} Lead`,
+      responsibility: coordSeat?.duty ?? coordProfile?.responsibility ?? team.description ?? team.name,
+      prompt: coordProfile?.instructions?.trim() || coordSeat?.duty || team.description || team.name,
+      defaultTools: TEAM_LEAD_PILOT_TOOLS,
+      authoredTools: mergeTools(team.capabilities, coordSeat?.capabilities, coordProfile?.capabilities),
+      disallowedTools: coordSeat?.capabilities?.disallowedTools ?? coordProfile?.capabilities?.disallowedTools,
+      allowTerminal: mergeTerminal(team.capabilities, coordSeat?.capabilities, coordProfile?.capabilities),
+      declaredPaths: mergePaths(team.capabilities, coordSeat?.capabilities, coordProfile?.capabilities),
+      modelRoute: coordModelRoute,
+    }))
+
+    for (const seat of activeSeats) {
+      if (seat.role === 'coordinator') continue
+      const memberProfile = profileMap.get(seat.profileId)
+      const resolvedModelRoute: CloudModelRoute = seat.routeMode === 'fixed' && seat.modelOverride !== undefined
+        ? seat.modelOverride
+        : seat.routeMode === 'follow_coordinator'
+          ? coordModelRoute
+          : seat.modelOverride ?? memberProfile?.defaultModel ?? coordModelRoute
+
+      seats.push(buildSeat({
+        seatId: seat.name.trim(),
+        sourceSeatId: seat.id,
+        sourceProfileId: seat.profileId,
+        role: 'seat',
+        name: seat.name.trim(),
+        responsibility: seat.duty,
+        prompt: memberProfile?.instructions?.trim() || seat.duty,
+        defaultTools: TEAM_SEAT_PILOT_TOOLS,
+        authoredTools: mergeTools(team.capabilities, seat.capabilities, memberProfile?.capabilities),
+        disallowedTools: seat.capabilities?.disallowedTools ?? memberProfile?.capabilities?.disallowedTools,
+        allowTerminal: mergeTerminal(team.capabilities, seat.capabilities, memberProfile?.capabilities),
+        declaredPaths: mergePaths(team.capabilities, seat.capabilities, memberProfile?.capabilities),
+        modelRoute: resolvedModelRoute,
+      }))
+    }
+
+    const rosterId = team.templateOrigin ?? 'custom'
+    dispatchTarget = {
+      kind: 'standing_team',
+      teamId: rosterId,
+      workspaceId: input.workspaceId ?? team.sharedWorkspaceId ?? `ws-${input.projectCode}`,
+    }
+    targetMeta = {
+      id: team.id,
+      name: team.name,
+      ...(team.description !== undefined ? { description: team.description } : {}),
+      sourceRevision: team.revision,
+      rosterTemplate: rosterId,
+    }
+  }
+
+  const desiredAudience: CloudDesiredAudience = cloudDesiredAudienceSchema.parse({
+    dmMode: input.desiredAudience?.dmMode ?? 'verified_grant_only',
+    groupReadable: input.desiredAudience?.groupReadable ?? false,
+    groupDeliveryPolicy: input.desiredAudience?.groupDeliveryPolicy ?? 'group_notice_and_dm',
+    ...(input.desiredAudience?.desiredGroupLabel !== undefined
+      ? { desiredGroupLabel: input.desiredAudience.desiredGroupLabel }
+      : {}),
+    approvers: input.desiredAudience?.approvers ?? [],
+    readers: input.desiredAudience?.readers ?? [],
+  })
+
+  const manifest: CloudReleaseManifest = cloudReleaseManifestSchema.parse({
+    manifestVersion: CLOUD_RELEASE_MANIFEST_VERSION,
+    protocolVersion: CLOUD_PUBLISH_PROTOCOL_VERSION,
+    tenantId: input.tenantId,
+    projectCode: input.projectCode,
+    ...(input.projectTitle !== undefined ? { projectTitle: input.projectTitle } : {}),
+    guidelinesFile: input.guidelinesFile,
+    sourceKind: input.source.kind,
+    dispatchTarget,
+    target: targetMeta,
+    seats,
+    files: fileEntries,
+    desiredAudience,
+  })
+
+  const baseReport = validateCloudReleaseManifest(manifest, {
+    checkedBy: 'desktop-preflight',
+    inventory: input.inventory,
+    stagedFiles: files,
+    enforceTenantMatch: true,
+    enforceProjectGrant: true,
+    enforceProvisionedCredentialRefs: input.enforceProvisionedCredentialRefs ?? true,
+  })
+
+  const mergedIssues = [...fileIssues, ...baseReport.issues]
+  const ok = !mergedIssues.some(issue => issue.severity === 'error')
+  const validation: CloudReleaseValidationReport = {
+    ...baseReport,
+    ok,
+    resolvedDispatchTarget: ok ? baseReport.resolvedDispatchTarget : null,
+    issues: mergedIssues,
+  }
+
+  return {
+    manifest,
+    files,
+    validation,
+    remediatedItems,
+  }
+}
+
+async function readSafeWorkspaceFile(
+  canonicalWorkspace: string,
+  relPath: string,
+  maxFileBytes: number,
+): Promise<
+  | { readonly ok: true; readonly buffer: Buffer }
+  | { readonly ok: false; readonly issue: CloudReleaseIssue }
+> {
+  const segments = relPath.split('/')
+  let cursor = canonicalWorkspace
+  for (let i = 0; i < segments.length; i++) {
+    const segment = segments[i]
+    if (segment === undefined) continue
+    cursor = join(cursor, segment)
+    try {
+      const info = await lstat(cursor)
+      if (info.isSymbolicLink()) {
+        return {
+          ok: false,
+          issue: {
+            severity: 'error',
+            code: 'FILE_SYMLINK_REJECTED',
+            field: 'files',
+            dependency: relPath,
+            message: `Selected path '${relPath}' traverses or targets a symbolic link, which is forbidden in portable snapshots`,
+            remediation: 'Copy the file directly into the project folder instead of using a symlink.',
+          },
+        }
+      }
+      if (i === segments.length - 1) {
+        if (!info.isFile()) {
+          return {
+            ok: false,
+            issue: {
+              severity: 'error',
+              code: 'FILE_UNREADABLE',
+              field: 'files',
+              dependency: relPath,
+              message: `Selected path '${relPath}' is not a regular file`,
+              remediation: 'Select regular files rather than directories or special files.',
+            },
+          }
+        }
+        if (info.size > maxFileBytes) {
+          return {
+            ok: false,
+            issue: {
+              severity: 'error',
+              code: 'FILE_SIZE_EXCEEDED',
+              field: 'files',
+              dependency: relPath,
+              message: `Selected file '${relPath}' (${info.size} bytes) exceeds limit (${maxFileBytes} bytes)`,
+              remediation: 'Trim or exclude oversized files before publishing.',
+            },
+          }
+        }
+      }
+    } catch {
+      return {
+        ok: false,
+        issue: {
+          severity: 'error',
+          code: 'FILE_UNREADABLE',
+          field: 'files',
+          dependency: relPath,
+          message: `Selected file '${relPath}' does not exist or cannot be read`,
+          remediation: 'Verify the relative path exists inside the chosen workspace folder.',
+        },
+      }
+    }
+  }
+
+  try {
+    const resolvedFile = await realpath(cursor)
+    const rel = relative(canonicalWorkspace, resolvedFile)
+    if (rel === '' || rel.startsWith(`..${sep}`) || rel === '..' || isAbsolute(rel)) {
+      return {
+        ok: false,
+        issue: {
+          severity: 'error',
+          code: 'FILE_PATH_INVALID',
+          field: 'files',
+          dependency: relPath,
+          message: `Selected file '${relPath}' resolves outside the workspace root`,
+          remediation: 'Select files stored directly inside the chosen workspace directory.',
+        },
+      }
+    }
+    const buffer = await readFile(resolvedFile)
+    if (buffer.byteLength > maxFileBytes) {
+      return {
+        ok: false,
+        issue: {
+          severity: 'error',
+          code: 'FILE_SIZE_EXCEEDED',
+          field: 'files',
+          dependency: relPath,
+          message: `Selected file '${relPath}' (${buffer.byteLength} bytes) exceeds limit (${maxFileBytes} bytes)`,
+          remediation: 'Trim or exclude oversized files before publishing.',
+        },
+      }
+    }
+    return { ok: true, buffer }
+  } catch {
+    return {
+      ok: false,
+      issue: {
+        severity: 'error',
+        code: 'FILE_UNREADABLE',
+        field: 'files',
+        dependency: relPath,
+        message: `Selected file '${relPath}' could not be read`,
+        remediation: 'Verify file permissions and retry preflight.',
+      },
+    }
+  }
+}
+
+/**
+ * Convert a validated `CloudReleaseDispatchTarget` to a resident runtime `DispatchTarget`.
+ *
+ * @param target - Validated release dispatch target.
+ * @returns Equivalent runtime `DispatchTarget`.
+ */
+export function toRuntimeDispatchTarget(target: CloudReleaseDispatchTarget): DispatchTarget {
+  return target.kind === 'agent'
+    ? { kind: 'agent', assistantId: target.assistantId }
+    : { kind: 'standing_team', teamId: target.teamId, workspaceId: target.workspaceId }
+}
+
+/**
+ * Extract the verified Feishu person identity from a desired-audience person entry.
+ *
+ * @param person - Audience person entry.
+ * @returns `VerifiedPerson` compatible with `TaskAuthority` and `GroupDmRouter`.
+ */
+export function toVerifiedAudiencePerson(person: CloudAudiencePerson): VerifiedPerson {
+  return {
+    provider: person.provider,
+    appId: person.appId,
+    tenantId: person.tenantId,
+    family: person.family,
+    value: person.value,
+  }
+}

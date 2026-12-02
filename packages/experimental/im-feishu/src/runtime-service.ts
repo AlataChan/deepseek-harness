@@ -3,6 +3,8 @@
  * cause prompt replay, including the receipt-before-log crash window.
  * @module @deepseek-ai/dsh-experimental-im-feishu/runtime-service
  */
+import { createHash } from 'node:crypto'
+import { mkdir, readFile, realpath } from 'node:fs/promises'
 import { join } from 'node:path'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
@@ -24,12 +26,13 @@ import { encodeIngressDeliveryKey, parseIngressDeliveryKey, type IngressDelivery
 import { reconcileDelivery, type DeliveryReconciliationResult, type TenantReceiptRecord, type TenantReceiptStorage, type SessionLogSnapshot } from './storage.ts'
 import { IpcAdmissionRejectedError, IpcNotAdmittedError } from './ipc.ts'
 import { personKey, TaskAdmissionError, type VerifiedPerson } from './person-identity.ts'
-import { ProjectPublishError } from './project-publication.ts'
+import { confineTaskPath, ProjectPublishError } from './project-publication.ts'
 import type { TaskAuthority, TaskCommand, TaskRecord } from './task-authority.ts'
 import type { TeamExecution, TeamTaskRecord } from './team-execution.ts'
 import type { ClarificationStore } from './clarification-store.ts'
 import { decideRoute, taskTitle, type RouteDecision } from './conversation-route.ts'
 import { recallAcceptedFact, recallQuery, selectRecallSessions, type RecallHit } from './private-recall.ts'
+import { assessGroupAudience, composeGroupAudience, type GroupMembershipObservation } from './group-audience.ts'
 import type {
   TenantRuntimeIpcHandler, SubmitDeliveryRequest, SubmitDeliveryResponse,
   GetDeliveryRequest, GetDeliveryResponse, CancelDeliveryRequest,
@@ -37,12 +40,27 @@ import type {
   RouteCommandRequest, RouteCommandResponse, AuthorizeResultRequest, AuthorizeResultResponse,
   SyncGroupAudienceRequest, SyncGroupAudienceResponse,
   SettleResultRequest, SettleResultResponse,
+  GroupBindingChallengeRequest, GroupBindingChallengeResponse,
 } from './ipc.ts'
 import type { PublicationActionRequest, PublicationActionResponse } from './publication-protocol.ts'
 import type { RuntimePublicationService } from './publication-runtime.ts'
-import { isSupportedStandingTeamId, SUPPORTED_STANDING_TEAM_IDS, type DispatchTarget } from './dispatch-target.ts'
+import {
+  isSupportedStandingTeamId,
+  SUPPORTED_STANDING_TEAM_IDS,
+  type DispatchTarget,
+  type SupportedStandingTeamId,
+} from './dispatch-target.ts'
+import type { PrivateDmBindingAuthority } from './dm-binding-authority.ts'
 import type { GroupDmRouter } from './group-dm-routing.ts'
 import type { SelfServicePairingService } from './first-dm-pairing.ts'
+import {
+  CloudDeploymentError,
+  type ActiveDeploymentState,
+  type CloudDeploymentStore,
+  type DeploymentRevisionRecord,
+  type FeishuGroupRecipientPolicy,
+  type PinnedManifestExecution,
+} from './cloud-deployment-store.ts'
 import type {
   ScheduledDispatchController,
   ScheduledOutboundSink,
@@ -134,19 +152,44 @@ type PreparedAdmission =
   | { readonly kind: 'team'; readonly task: TeamTaskRecord; readonly prompt: string; readonly continued: boolean }
   | { readonly kind: 'group_notice'; readonly noticeText: string }
 
+/** Immutable published-revision execution context pinned to one admitted session or spawned seat. */
+export interface PinnedSessionExecution {
+  readonly deliveryKey: string
+  readonly revisionId: string
+  readonly generation: number
+  readonly projectCode: string
+  readonly role: 'private' | 'team-lead' | 'team-seat'
+  readonly seatId: string
+  readonly modelRoute: { readonly provider: string; readonly model: string }
+  readonly allowedTools: ReadonlySet<string>
+  readonly snapshotVersion: string
+  readonly snapshotPath: string
+  readonly draftPath: string
+  readonly readableSnapshotFiles: readonly string[]
+  readonly audience: 'private' | 'group'
+  readonly recipientPolicy: FeishuGroupRecipientPolicy
+  readonly dmMode: 'verified_grant_only' | 'disabled'
+  readonly boundGroupChatId: string | null
+  readonly approvers: readonly VerifiedPerson[]
+  readonly readers: readonly VerifiedPerson[]
+  readonly person?: VerifiedPerson | undefined
+}
+
 /** Seat creation for a reserved Lead. The standing-team service owns the child sessions. */
 export interface TeamSessionHooks {
   /**
    * Spawn the seats that this task has not recorded yet.
    * @param leadSessionId - Lead session reserved before this call.
-   * @param seats - Missing seat routes.
+   * @param seats - Missing seat routes and optional published seat prompts.
    * @param onSeatSpawned - Optional per-seat callback persisting progress immediately after each seat spawns.
+   * @param squadIdOverride - Optional standing team identifier overriding static team configuration.
    * @returns The seat name and the session id the harness assigned.
    */
   spawnSeats(
     leadSessionId: string,
-    seats: readonly { name: string; provider: string; model: string }[],
+    seats: readonly { name: string; provider: string; model: string; prompt?: string | undefined }[],
     onSeatSpawned?: (seat: { readonly name: string; readonly sessionId: string }) => Promise<void>,
+    squadIdOverride?: SupportedStandingTeamId,
   ): Promise<readonly { name: string; sessionId: string }[]>
   /**
    * Wait for all spawned seat sessions of this Lead to become idle and flushed before committing completion.
@@ -182,10 +225,19 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
   private readonly completedFlowReplies = new Map<string, string>()
   private readonly reservedDeliveries = new Set<string>()
   private readonly completions = new Map<string, Promise<void>>()
+  private readonly pinnedSessions = new Map<string, PinnedSessionExecution>()
+  private readonly spawningSeatByLead = new Map<string, string>()
+  private readonly dynamicGroupAudiences = new Map<string, GroupMembershipObservation>()
   private scheduledController: ScheduledDispatchController | undefined
   private pendingScheduledSink: ScheduledOutboundSink | undefined
   private detachScheduledSinkFn: (() => void) | undefined
   private selfServicePairingService: SelfServicePairingService | undefined
+  private cloudDeploymentStore: CloudDeploymentStore | undefined
+  private activeDeploymentState: ActiveDeploymentState | undefined
+  private activeDeploymentRevision: DeploymentRevisionRecord | undefined
+  private standaloneTeamHooks: TeamSessionHooks | undefined
+  private dmBindingAuthority: PrivateDmBindingAuthority | undefined
+  private audienceMaxAgeMs = 60_000
   private closing?: Promise<void>
   private backgroundFailure: Error | undefined
 
@@ -209,7 +261,7 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
     private readonly routes?: PrivateRouteServices,
     private readonly teams?: TeamExecution,
     private readonly teamHooks?: TeamSessionHooks,
-    private readonly publication?: RuntimePublicationService,
+    private publication?: RuntimePublicationService,
     private readonly checklistFlow?: ChecklistFlowRuntimeHooks,
     private readonly groupDm?: GroupDmRouter,
   ) {
@@ -247,6 +299,244 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
    */
   getSelfServicePairing(): SelfServicePairingService | undefined {
     return this.selfServicePairingService
+  }
+
+  /**
+   * Attach or update the runtime publication service (used when cloud deployment publication
+   * is mounted alongside `adminTls`).
+   *
+   * @param publication - Durable manager-approved text publication service.
+   */
+  attachPublicationService(publication: RuntimePublicationService): void {
+    this.publication = publication
+  }
+
+  /**
+   * Read the active runtime publication service when configured.
+   *
+   * @returns Runtime publication service or undefined.
+   */
+  getPublicationService(): RuntimePublicationService | undefined {
+    return this.publication
+  }
+
+  /**
+   * Attach the tenant-owned cloud deployment store so each admitted delivery pins its active
+   * revision, generation, and snapshot version atomically at admission time.
+   *
+   * @param store - Sole-writer tenant cloud deployment store.
+   */
+  attachCloudDeploymentStore(store: CloudDeploymentStore): void {
+    this.cloudDeploymentStore = store
+  }
+
+  /**
+   * Read the attached tenant cloud deployment store when enabled on this runtime.
+   *
+   * @returns Active cloud deployment store, or undefined when disabled.
+   */
+  getCloudDeploymentStore(): CloudDeploymentStore | undefined {
+    return this.cloudDeploymentStore
+  }
+
+  /**
+   * Attach a standing-team seat provisioner for published standing-team revisions even when no
+   * static `team` profile configuration is present.
+   *
+   * @param hooks - Standing-team seat spawn and settlement hooks.
+   */
+  attachStandaloneTeamHooks(hooks: TeamSessionHooks): void {
+    this.standaloneTeamHooks = hooks
+  }
+
+  /**
+   * Attach the durable private DM binding authority and optional audience freshness ceiling used
+   * when evaluating published-revision group-to-DM policies.
+   *
+   * @param authority - Verified private DM binding authority.
+   * @param audienceMaxAgeMs - Optional maximum age in milliseconds for group membership observations.
+   */
+  attachDmBindingAuthority(authority: PrivateDmBindingAuthority, audienceMaxAgeMs?: number): void {
+    this.dmBindingAuthority = authority
+    if (audienceMaxAgeMs !== undefined && Number.isInteger(audienceMaxAgeMs) && audienceMaxAgeMs > 0) {
+      this.audienceMaxAgeMs = audienceMaxAgeMs
+    }
+  }
+
+  /**
+   * Apply a newly active or rolled-back deployment revision for subsequent deliveries without
+   * mutating or interrupting any in-flight pinned sessions.
+   *
+   * @param state - Committed active deployment pointer and generation.
+   * @param revision - Active revision record.
+   */
+  applyActiveDeploymentRevision(state: ActiveDeploymentState, revision: DeploymentRevisionRecord): void {
+    this.activeDeploymentState = state
+    this.activeDeploymentRevision = revision
+    const activeRoute = this.cloudDeploymentStore?.activeBoundGroupRoute(revision.projectCode)
+    if (this.teams !== undefined) {
+      const groupReadable = activeRoute !== undefined && activeRoute !== null
+        ? activeRoute.groupReadable
+        : (revision.manifest?.desiredAudience.groupReadable ?? false)
+      const groupReadableFiles = revision.manifest !== null
+        ? revision.manifest.files.filter(file => file.groupReadable).map(file => file.relativePath)
+        : undefined
+      this.teams.updateActiveGroupPolicy({
+        groupChatId: activeRoute?.chatId,
+        groupReadable,
+        ...(groupReadableFiles !== undefined ? { groupReadableFiles } : {}),
+      })
+    }
+    if (this.publication !== undefined) {
+      void this.publication.reconcileActiveCloudRevision().catch(() => {
+        // Publication reconciliation failures are isolated so active revision pointers remain applied.
+      })
+    }
+  }
+
+  /**
+   * Read the latest active deployment state and revision applied through `onActiveRevisionChanged`.
+   *
+   * @returns Applied active deployment pointer and revision, or undefined when no cloud deployment is active.
+   */
+  getActiveDeploymentRevision(): {
+    readonly state: ActiveDeploymentState
+    readonly revision: DeploymentRevisionRecord
+  } | undefined {
+    if (this.activeDeploymentState === undefined || this.activeDeploymentRevision === undefined) {
+      return undefined
+    }
+    return { state: this.activeDeploymentState, revision: this.activeDeploymentRevision }
+  }
+
+  /**
+   * Mark which published standing-team seat is currently spawning for a pinned Lead session so
+   * `agent/created` listeners immediately apply that seat's exact published tool allowlist.
+   *
+   * @param leadSessionId - Pinned standing-team Lead session identifier.
+   * @param seatId - Seat identifier currently spawning, or undefined when spawning finished.
+   */
+  setSpawningPinnedSeat(leadSessionId: string, seatId: string | undefined): void {
+    if (seatId === undefined) {
+      this.spawningSeatByLead.delete(leadSessionId)
+      return
+    }
+    this.spawningSeatByLead.set(leadSessionId, seatId)
+  }
+
+  /**
+   * Permanently bind a spawned standing-team seat session to its Lead's pinned published revision
+   * so tool and path gates remain pinned even after subsequent updates or rollbacks.
+   *
+   * @param leadSessionId - Pinned standing-team Lead session identifier.
+   * @param seatId - Canonical seat identifier from the published manifest.
+   * @param seatSessionId - Harness-assigned child session identifier.
+   */
+  registerPinnedSeatSession(leadSessionId: string, seatId: string, seatSessionId: string): void {
+    const leadExec = this.resolvePinnedSession(leadSessionId)
+    if (leadExec === undefined || this.cloudDeploymentStore === undefined) return
+    const pin = this.cloudDeploymentStore.getPinnedDelivery(leadExec.deliveryKey)
+    const spec = pin !== undefined ? this.cloudDeploymentStore.resolvePinnedExecution(pin) : undefined
+    if (spec === undefined) return
+    const seat = spec.seatMap.get(seatId)
+    const seatTools = spec.seatAllowedTools.get(seatId)
+    if (seat === undefined || seatTools === undefined) return
+    this.pinnedSessions.set(seatSessionId, {
+      ...leadExec,
+      role: 'team-seat',
+      seatId: seat.seatId,
+      modelRoute: {
+        provider: seat.modelRoute.provider,
+        model: seat.modelRoute.model,
+      },
+      allowedTools: seatTools,
+    })
+  }
+
+  /**
+   * Resolve the immutable published-revision execution context pinned to a live or cold-resumed
+   * session (or one of its spawned standing-team seats).
+   *
+   * @param sessionId - Session identifier to inspect.
+   * @param parentSessionId - Optional parent session identifier for spawned team seats.
+   * @returns Pinned execution context, or undefined for legacy non-manifest sessions.
+   */
+  resolvePinnedSession(sessionId: string, parentSessionId?: string): PinnedSessionExecution | undefined {
+    const direct = this.pinnedSessions.get(sessionId)
+    if (direct !== undefined) return direct
+    if (parentSessionId !== undefined) {
+      const leadExec = this.resolvePinnedSession(parentSessionId)
+      if (leadExec !== undefined && leadExec.role === 'team-lead' && this.cloudDeploymentStore !== undefined) {
+        const pin = this.cloudDeploymentStore.getPinnedDelivery(leadExec.deliveryKey)
+        const spec = pin !== undefined ? this.cloudDeploymentStore.resolvePinnedExecution(pin) : undefined
+        const spawningSeat = this.spawningSeatByLead.get(parentSessionId)
+        if (spec !== undefined && spawningSeat !== undefined) {
+          const seat = spec.seatMap.get(spawningSeat)
+          const seatTools = spec.seatAllowedTools.get(spawningSeat)
+          if (seat !== undefined && seatTools !== undefined) {
+            return {
+              ...leadExec,
+              role: 'team-seat',
+              seatId: seat.seatId,
+              modelRoute: {
+                provider: seat.modelRoute.provider,
+                model: seat.modelRoute.model,
+              },
+              allowedTools: seatTools,
+            }
+          }
+        }
+        return {
+          ...leadExec,
+          role: 'team-seat',
+          seatId: 'unresolved-seat',
+          allowedTools: new Set<string>(),
+        }
+      }
+    }
+    if (this.cloudDeploymentStore === undefined) return undefined
+    const receipt = this.receiptStorage.listReceipts().find(item => item.sessionId === sessionId)
+    if (receipt === undefined) return undefined
+    const pin = this.cloudDeploymentStore.getPinnedDelivery(receipt.deliveryKey)
+    if (pin === undefined) return undefined
+    const spec = this.cloudDeploymentStore.resolvePinnedExecution(pin)
+    if (spec === undefined) return undefined
+    const identity = parseIngressDeliveryKey(receipt.deliveryKey)
+    const audience: 'private' | 'group' = identity.chatType === 'group' ? 'group' : 'private'
+    const readableSnapshotFiles = resolvePublishedReadableFiles(spec, audience)
+    const draftPath = deterministicPublishedDraftPath(
+      this.cloudDeploymentStore.getPublishRoot(),
+      spec.revisionId,
+      receipt.requestId,
+    )
+    const isTeam = spec.manifest.dispatchTarget.kind === 'standing_team'
+    const person = this.resolvePersonForPublishedDelivery(identity, spec)
+    const restored: PinnedSessionExecution = {
+      deliveryKey: receipt.deliveryKey,
+      revisionId: spec.revisionId,
+      generation: spec.generation,
+      projectCode: spec.projectCode,
+      role: isTeam ? 'team-lead' : 'private',
+      seatId: spec.leadSeat.seatId,
+      modelRoute: {
+        provider: spec.leadSeat.modelRoute.provider,
+        model: spec.leadSeat.modelRoute.model,
+      },
+      allowedTools: spec.leadAllowedTools,
+      snapshotVersion: spec.snapshotVersion,
+      snapshotPath: spec.snapshotPath,
+      draftPath,
+      readableSnapshotFiles,
+      audience,
+      recipientPolicy: spec.recipientPolicy,
+      dmMode: spec.dmMode,
+      boundGroupChatId: spec.pin.boundGroupChatId ?? spec.boundRoute?.chatId ?? null,
+      approvers: spec.approvers,
+      readers: spec.readers,
+      ...(person !== undefined ? { person } : {}),
+    }
+    this.pinnedSessions.set(sessionId, restored)
+    return restored
   }
 
   /**
@@ -507,6 +797,9 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
         }
         throw new IpcAdmissionRejectedError(error.message)
       }
+      if (error instanceof CloudDeploymentError && error.code === 'UNKNOWN_GENERATION') {
+        throw new IpcAdmissionRejectedError(error.message)
+      }
       throw error
     }
   }
@@ -541,6 +834,16 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
         throw new Error('Conflicting delivery receipt identity')
       }
       return this.acknowledge(request.id, existing)
+    }
+    if (this.cloudDeploymentStore !== undefined) {
+      const pinnedDelivery = await this.cloudDeploymentStore.pinDeliveryForAdmission(
+        request.deliveryKey,
+        request.deploymentGeneration,
+      )
+      const pinnedSpec = this.cloudDeploymentStore.resolvePinnedExecution(pinnedDelivery)
+      if (pinnedSpec !== undefined) {
+        return this.admitPublishedDelivery(request, operatorId, pinnedSpec)
+      }
     }
     const prepared = this.tasks || this.teams ? await this.prepareAdmission(request) : undefined
     // Deterministic unpaired group-to-DM pairing guidance never opens an Agent/Session or invokes the LLM.
@@ -660,6 +963,386 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
         sessionId: agent.session.id, requestId: receipt.requestId, status: 'admitted' }
     } finally {
       this.reservedDeliveries.delete(request.deliveryKey)
+    }
+  }
+
+  private async admitPublishedDelivery(
+    request: SubmitDeliveryRequest,
+    operatorId: OperatorId,
+    pinnedSpec: PinnedManifestExecution,
+  ): Promise<SubmitDeliveryResponse> {
+    if (this.cloudDeploymentStore === undefined) {
+      throw new Error('Cloud deployment store is not configured')
+    }
+    const identity = parseIngressDeliveryKey(request.deliveryKey)
+    if (identity.chatType === 'group' && request.groupAudience !== undefined) {
+      this.dynamicGroupAudiences.set(identity.chatId, request.groupAudience)
+    }
+    const { audience, person, readableSnapshotFiles, requesterDmChatId } = this.evaluatePublishedAudienceAdmission(
+      identity,
+      pinnedSpec,
+      request.groupAudience,
+      request.requesterDmChatId,
+    )
+    if (requesterDmChatId !== undefined) {
+      await this.cloudDeploymentStore.attachPinnedRequesterDmChat(request.deliveryKey, requesterDmChatId)
+    }
+    if (this.activeAgents.size + this.reservedDeliveries.size >= this.config.maxActiveDeliveries) {
+      throw new IpcNotAdmittedError('Runtime active delivery limit reached')
+    }
+    this.reservedDeliveries.add(request.deliveryKey)
+    try {
+      const rawDraftPath = deterministicPublishedDraftPath(
+        this.cloudDeploymentStore.getPublishRoot(),
+        pinnedSpec.revisionId,
+        request.requestId,
+      )
+      await mkdir(rawDraftPath, { recursive: true, mode: 0o700 })
+      const draftPath = await realpath(rawDraftPath)
+      const isTeam = pinnedSpec.manifest.dispatchTarget.kind === 'standing_team'
+      const reservedSessionId = request.sessionId !== null
+        ? SessionId(request.sessionId)
+        : deterministicPublishedSessionId(pinnedSpec.revisionId, request.deliveryKey)
+      const publishedConversationKey = `cloud:${pinnedSpec.revisionId}:${request.deliveryKey}`
+      const leadExec: PinnedSessionExecution = {
+        deliveryKey: request.deliveryKey,
+        revisionId: pinnedSpec.revisionId,
+        generation: pinnedSpec.generation,
+        projectCode: pinnedSpec.projectCode,
+        role: isTeam ? 'team-lead' : 'private',
+        seatId: pinnedSpec.leadSeat.seatId,
+        modelRoute: {
+          provider: pinnedSpec.leadSeat.modelRoute.provider,
+          model: pinnedSpec.leadSeat.modelRoute.model,
+        },
+        allowedTools: pinnedSpec.leadAllowedTools,
+        snapshotVersion: pinnedSpec.snapshotVersion,
+        snapshotPath: pinnedSpec.snapshotPath,
+        draftPath,
+        readableSnapshotFiles,
+        audience,
+        recipientPolicy: pinnedSpec.recipientPolicy,
+        dmMode: pinnedSpec.dmMode,
+        boundGroupChatId: pinnedSpec.pin.boundGroupChatId ?? pinnedSpec.boundRoute?.chatId ?? null,
+        approvers: pinnedSpec.approvers,
+        readers: pinnedSpec.readers,
+        ...(person !== undefined ? { person } : {}),
+      }
+      // Register BEFORE getOrCreateAgent so agent/created and limitAssistantTools enforce pinned tools immediately.
+      this.pinnedSessions.set(reservedSessionId, leadExec)
+      const agent = await this.agentProvider.getOrCreateAgent(
+        publishedConversationKey,
+        operatorId,
+        this.lifetime.signal,
+        reservedSessionId,
+        draftPath,
+        leadExec.modelRoute,
+      )
+      this.pinnedSessions.set(agent.session.id, leadExec)
+      this.lifetime.signal.throwIfAborted()
+      if (isTeam) {
+        const teamTarget = pinnedSpec.manifest.dispatchTarget
+        if (teamTarget.kind !== 'standing_team' || !isSupportedStandingTeamId(teamTarget.teamId)) {
+          throw new TaskAdmissionError(
+            'grant-mismatch',
+            `Unsupported published standing team '${teamTarget.kind === 'standing_team' ? teamTarget.teamId : 'unknown'}'`,
+          )
+        }
+        const hooks = this.teamHooks ?? this.standaloneTeamHooks
+        if (!hooks) {
+          throw new TaskAdmissionError(
+            'insufficient-identity',
+            'Standing team provisioner is not available for published team revision',
+          )
+        }
+        const publishedSeats = [...pinnedSpec.seatMap.values()].map(seat => ({
+          name: seat.seatId,
+          provider: seat.modelRoute.provider,
+          model: seat.modelRoute.model,
+          ...(seat.prompt.trim() !== '' ? { prompt: seat.prompt } : {}),
+        }))
+        await hooks.spawnSeats(
+          agent.session.id,
+          publishedSeats,
+          (spawned) => {
+            this.registerPinnedSeatSession(agent.session.id, spawned.name, spawned.sessionId)
+            return Promise.resolve()
+          },
+          teamTarget.teamId,
+        )
+        await hooks.waitForRosterReady?.(agent.session.id, this.lifetime.signal)
+      }
+      if (request.sessionId !== null && request.sessionId !== agent.session.id) {
+        throw new Error('Session is not bound to this conversation')
+      }
+      if (Array.from(this.activeAgents.values()).includes(agent)) {
+        throw new Error('Conversation has an unfinished delivery')
+      }
+      if (agent.status !== 'idle') {
+        throw new IpcNotAdmittedError('Conversation agent is not yet idle')
+      }
+      const logged = await this.agentProvider.readSessionLog(agent.session.id)
+      const already = promptIsLogged(logged, request.requestId)
+      const text = already
+        ? request.prompt
+        : await buildPublishedPrompt(pinnedSpec, request, draftPath, audience, readableSnapshotFiles)
+      const receipt = await this.receiptStorage.recordAdmitting({
+        deliveryKey: request.deliveryKey,
+        sessionId: agent.session.id,
+        requestId: request.requestId,
+        operatorId,
+      })
+      this.lifetime.signal.throwIfAborted()
+      this.activeAgents.set(request.deliveryKey, agent)
+      try {
+        if (!already) {
+          agent.followup(createUserMessage({
+            content: [{ type: 'text', text }],
+            source: createImPromptSource(brandString<SessionRequestId>(receipt.requestId), request.clientTimeZone),
+          }))
+        }
+      } catch (error) {
+        this.activeAgents.delete(request.deliveryKey)
+        throw error
+      }
+      const admitted = this.receiptStorage.markAdmitted(request.deliveryKey)
+      const completion = this.finishDelivery(request.deliveryKey, agent, admitted)
+      this.completions.set(request.deliveryKey, completion)
+      void completion.finally(() => {
+        if (this.completions.get(request.deliveryKey) === completion) this.completions.delete(request.deliveryKey)
+      }).catch((error: unknown) => {
+        this.backgroundFailure ??= error instanceof Error ? error : new Error('Delivery settlement failed', { cause: error })
+      })
+      await admitted
+      return {
+        id: request.id,
+        type: 'submit_delivery_ack',
+        deliveryKey: request.deliveryKey,
+        sessionId: agent.session.id,
+        requestId: receipt.requestId,
+        status: 'admitted',
+      }
+    } finally {
+      this.reservedDeliveries.delete(request.deliveryKey)
+    }
+  }
+
+  private resolvePersonForPublishedDelivery(
+    identity: IngressDeliveryIdentity,
+    pinnedSpec: PinnedManifestExecution,
+  ): VerifiedPerson | undefined {
+    const candidates = [...pinnedSpec.readers, ...pinnedSpec.approvers]
+    const matched = candidates.find(candidate => matchesVerifiedPerson(identity, candidate))
+    if (matched !== undefined) return matched
+    if (this.tasks !== undefined && identity.provider === 'feishu') {
+      const route = this.tasks.route
+      if (identity.appId === route.person.appId && identity.tenantId === route.person.tenantId) {
+        const value = identity.senderIds?.[route.person.family]
+        if (value !== undefined) {
+          return {
+            provider: 'feishu',
+            appId: identity.appId,
+            tenantId: identity.tenantId,
+            family: route.person.family,
+            value,
+          }
+        }
+      }
+    }
+    if (identity.provider === 'feishu') {
+      if (identity.senderIds?.open_id !== undefined) {
+        return {
+          provider: 'feishu',
+          appId: identity.appId,
+          tenantId: identity.tenantId,
+          family: 'open_id',
+          value: identity.senderIds.open_id,
+        }
+      }
+      if (identity.senderIds?.union_id !== undefined) {
+        return {
+          provider: 'feishu',
+          appId: identity.appId,
+          tenantId: identity.tenantId,
+          family: 'union_id',
+          value: identity.senderIds.union_id,
+        }
+      }
+      if (identity.senderIds?.user_id !== undefined) {
+        return {
+          provider: 'feishu',
+          appId: identity.appId,
+          tenantId: identity.tenantId,
+          family: 'user_id',
+          value: identity.senderIds.user_id,
+        }
+      }
+      return {
+        provider: 'feishu',
+        appId: identity.appId,
+        tenantId: identity.tenantId,
+        family: identity.senderFamily ?? 'open_id',
+        value: identity.senderId,
+      }
+    }
+    return undefined
+  }
+
+  private resolveVerifiedRequesterDmChat(
+    person: VerifiedPerson | undefined,
+    ingressDmChatId?: string,
+    originChatId?: string,
+    boundGroupChatId?: string | null,
+  ): string | undefined {
+    if (person === undefined) return undefined
+    const isGroupChat = (chatId: string): boolean => (
+      chatId === originChatId
+      || (boundGroupChatId !== undefined && boundGroupChatId !== null && chatId === boundGroupChatId)
+      || (this.cloudDeploymentStore?.listBoundGroupRoutes().some(route => route.chatId === chatId) ?? false)
+    )
+    const localDm = this.tasks?.routeFor(person)?.chatId
+      ?? this.dmBindingAuthority?.activeDmChatFor(person)
+      ?? this.groupDm?.bindingAuthority.activeDmChatFor(person)
+    if (localDm !== undefined) {
+      if (isGroupChat(localDm)) return undefined
+      if (ingressDmChatId !== undefined && ingressDmChatId !== localDm) return undefined
+      return localDm
+    }
+    if (ingressDmChatId !== undefined && ingressDmChatId.trim() !== '' && !isGroupChat(ingressDmChatId)) {
+      return ingressDmChatId
+    }
+    return undefined
+  }
+
+  private hasLocalDmAuthority(): boolean {
+    return this.tasks !== undefined || this.dmBindingAuthority !== undefined || this.groupDm !== undefined
+  }
+
+  private effectivePublishedGrantKeys(pinnedSpec: PinnedManifestExecution): readonly string[] {
+    const publishedPeople = [...pinnedSpec.readers, ...pinnedSpec.approvers]
+    if (publishedPeople.length > 0) {
+      const keys = new Set<string>()
+      for (const person of publishedPeople) {
+        if (this.tasks !== undefined && this.tasks.hasRevokedReader(pinnedSpec.projectCode, person)) continue
+        if (this.publication?.isPersonRevoked(personKey(person)) === true) continue
+        keys.add(personKey(person))
+      }
+      return [...keys]
+    }
+    return this.tasks?.grantKeys() ?? []
+  }
+
+  private evaluatePublishedAudienceAdmission(
+    identity: IngressDeliveryIdentity,
+    pinnedSpec: PinnedManifestExecution,
+    requestAudience?: GroupMembershipObservation,
+    requestDmChatId?: string,
+  ): {
+    readonly audience: 'private' | 'group'
+    readonly person: VerifiedPerson | undefined
+    readonly readableSnapshotFiles: readonly string[]
+    readonly requesterDmChatId?: string | undefined
+  } {
+    const person = this.resolvePersonForPublishedDelivery(identity, pinnedSpec)
+    if (person !== undefined && this.publication?.isPersonRevoked(personKey(person)) === true) {
+      throw new TaskAdmissionError('revoked', 'Sender binding or grant was revoked')
+    }
+    if (this.tasks !== undefined && pinnedSpec.projectCode === this.tasks.route.projectCode) {
+      if (this.tasks.grantKeys().length === 0) {
+        throw new TaskAdmissionError('revoked', 'Project has no active grants')
+      }
+      if (person !== undefined && this.tasks.hasRevokedReader(pinnedSpec.projectCode, person)) {
+        throw new TaskAdmissionError('revoked', 'Project grant was revoked')
+      }
+      if (person !== undefined && this.selfServicePairingService?.hasIncompleteEnrollment([person])) {
+        throw new TaskAdmissionError('revoked', 'Private DM enrollment is incomplete; awaiting approval reconciliation')
+      }
+    }
+    const publishedAllowlist = [...pinnedSpec.readers, ...pinnedSpec.approvers]
+    const boundGroupChatId = pinnedSpec.pin.boundGroupChatId ?? pinnedSpec.boundRoute?.chatId ?? null
+    if (identity.chatType === undefined && boundGroupChatId !== null && identity.chatId === boundGroupChatId) {
+      throw new TaskAdmissionError('insufficient-identity', 'Group delivery requires explicit chatType')
+    }
+    if (identity.chatType !== 'group') {
+      if (pinnedSpec.dmMode === 'disabled') {
+        throw new TaskAdmissionError('grant-mismatch', `Published revision '${pinnedSpec.revisionId}' disables direct messages`)
+      }
+      if (publishedAllowlist.length > 0) {
+        if (!publishedAllowlist.some(candidate => matchesVerifiedPerson(identity, candidate))) {
+          throw new TaskAdmissionError('grant-mismatch', `Sender is not in published revision '${pinnedSpec.revisionId}' audience`)
+        }
+      } else if (this.tasks !== undefined && pinnedSpec.projectCode === this.tasks.route.projectCode) {
+        if (person === undefined || this.tasks.roleInProject(person) === 'absent') {
+          throw new TaskAdmissionError('grant-mismatch', 'Sender has no active project grant')
+        }
+      }
+      return {
+        audience: 'private',
+        person,
+        readableSnapshotFiles: resolvePublishedReadableFiles(pinnedSpec, 'private'),
+      }
+    }
+    const expectedGroupChatId = pinnedSpec.pin.boundGroupChatId ?? pinnedSpec.boundRoute?.chatId ?? null
+    if (expectedGroupChatId === null || expectedGroupChatId !== identity.chatId) {
+      throw new TaskAdmissionError(
+        'grant-mismatch',
+        `Group '${identity.chatId}' is not bound to published revision '${pinnedSpec.revisionId}'`,
+      )
+    }
+    if (publishedAllowlist.length > 0) {
+      if (!publishedAllowlist.some(candidate => matchesVerifiedPerson(identity, candidate))) {
+        throw new TaskAdmissionError('grant-mismatch', `Group sender is not in published revision '${pinnedSpec.revisionId}' audience`)
+      }
+    } else if (this.tasks !== undefined && pinnedSpec.projectCode === this.tasks.route.projectCode) {
+      if (person === undefined || this.tasks.roleInProject(person) === 'absent') {
+        throw new TaskAdmissionError('grant-mismatch', 'Group sender has no active project grant')
+      }
+    }
+    const observation = requestAudience ?? this.dynamicGroupAudiences.get(identity.chatId)
+    const requesterDmChatId = this.resolveVerifiedRequesterDmChat(
+      person,
+      requestDmChatId,
+      identity.chatId,
+      expectedGroupChatId,
+    )
+    if (pinnedSpec.recipientPolicy === 'approved_snapshot_to_group') {
+      if (pinnedSpec.approvers.length === 0) {
+        throw new TaskAdmissionError('grant-mismatch', 'Approved group snapshot delivery requires at least one approver')
+      }
+      if (!pinnedSpec.groupReadable) {
+        throw new TaskAdmissionError('audience-unresolved', 'Published revision does not allow group-readable snapshots')
+      }
+      const access = assessGroupAudience(
+        composeGroupAudience(observation, pinnedSpec.groupReadable),
+        this.effectivePublishedGrantKeys(pinnedSpec),
+        Date.now(),
+        this.audienceMaxAgeMs,
+      )
+      if (!access.ok) {
+        throw new TaskAdmissionError('audience-unresolved', access.reason)
+      }
+      if (requesterDmChatId === undefined) {
+        throw new TaskAdmissionError(
+          'grant-mismatch',
+          'No verified private DM binding is available for requester (approved_snapshot_to_group)',
+        )
+      }
+    } else {
+      if (observation !== undefined && !observation.complete) {
+        throw new TaskAdmissionError('audience-unresolved', 'membership coverage is unresolved')
+      }
+      if (requesterDmChatId === undefined) {
+        throw new TaskAdmissionError(
+          'grant-mismatch',
+          `No verified private DM binding is available for requester (${pinnedSpec.recipientPolicy})`,
+        )
+      }
+    }
+    return {
+      audience: 'group',
+      person,
+      readableSnapshotFiles: resolvePublishedReadableFiles(pinnedSpec, 'group'),
+      requesterDmChatId,
     }
   }
 
@@ -1674,11 +2357,16 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
       await admitted
       await agent.whenIdle()
       const team = this.teams?.bySession(agent.session.id)
-      if (team && team.leadSessionId === agent.session.id && this.teamHooks?.waitForSeatsSettled) {
+      const pinnedLead = this.pinnedSessions.get(agent.session.id)?.role === 'team-lead'
+      const settlementHooks = this.teamHooks ?? this.standaloneTeamHooks
+      if (
+        ((team !== undefined && team.leadSessionId === agent.session.id) || pinnedLead)
+        && settlementHooks?.waitForSeatsSettled
+      ) {
         // Wait for child seats to settle and flush; re-await Lead if a settling seat posted a wakeup onto it.
         const maxCycles = 8
         for (let cycle = 0; cycle < maxCycles; cycle += 1) {
-          await this.teamHooks.waitForSeatsSettled(team.leadSessionId)
+          await settlementHooks.waitForSeatsSettled(agent.session.id)
           if (agent.status === 'idle') break
           await agent.whenIdle()
         }
@@ -2000,6 +2688,15 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
       return { id: request.id, type: 'authorize_result_ack', deliveryKey: request.deliveryKey,
         decision: allowed ? 'allow' : 'deny', reason: allowed ? null : 'No current private task grant for the intake acknowledgement' }
     }
+    if (this.cloudDeploymentStore !== undefined) {
+      const pinnedDelivery = this.cloudDeploymentStore.getPinnedDelivery(request.deliveryKey)
+      const pinnedSpec = pinnedDelivery !== undefined
+        ? this.cloudDeploymentStore.resolvePinnedExecution(pinnedDelivery)
+        : undefined
+      if (pinnedSpec !== undefined) {
+        return this.authorizePublishedResult(request, pinnedSpec)
+      }
+    }
     if (this.groupDm?.getDispatch(request.deliveryKey)) return this.authorizeGroupDm(request)
     if (this.teams?.byDelivery(request.deliveryKey)) return this.authorizeTeam(request)
     if (this.publication && request.sessionId === null) {
@@ -2074,6 +2771,19 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
    */
   async handleSettleResult(request: SettleResultRequest): Promise<SettleResultResponse> {
     if (request.messageId !== null) await this.routes?.clarifications.noteReply(request.deliveryKey, request.messageId)
+    if (this.cloudDeploymentStore !== undefined) {
+      const pinned = this.cloudDeploymentStore.getPinnedDelivery(request.deliveryKey)
+      if (pinned !== undefined && this.cloudDeploymentStore.resolvePinnedExecution(pinned) !== undefined) {
+        const purpose = request.purpose === 'group_notice' ? 'group_notice' : 'result'
+        await this.cloudDeploymentStore.recordPinnedDeliveryOutcome(request.deliveryKey, purpose, request.outcome)
+        return {
+          id: request.id,
+          type: 'settle_result_ack',
+          deliveryKey: request.deliveryKey,
+          status: request.outcome === 'lost' ? 'unknown' : 'sent',
+        }
+      }
+    }
     if (this.groupDm?.getDispatch(request.deliveryKey)) return this.settleGroupDm(request)
     if (this.teams?.byDelivery(request.deliveryKey)) return this.settleTeam(request)
     if (!this.tasks) return { id: request.id, type: 'settle_result_ack', deliveryKey: request.deliveryKey, status: 'none' }
@@ -2091,15 +2801,371 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
   }
 
   /**
-   * Refresh the verified group membership used by the standing-team runtime.
+   * Refresh the verified group membership used by the standing-team or published-cloud runtime.
    * @param request - Group ID and current membership observation from ingress.
-   * @returns Whether the team runtime accepted the observation.
+   * @returns Whether the runtime accepted the observation.
    */
   handleSyncGroupAudience(request: SyncGroupAudienceRequest): Promise<SyncGroupAudienceResponse> {
-    const accepted = this.teams?.recordIngressAudience(request.chatId, request.observation) ?? false
+    const teamAccepted = this.teams?.recordIngressAudience(request.chatId, request.observation) ?? false
+    const boundRoute = this.cloudDeploymentStore?.activeBoundGroupRoute()
+    const cloudAccepted = (boundRoute !== undefined && boundRoute !== null && boundRoute.chatId === request.chatId)
+      || (this.cloudDeploymentStore?.listBoundGroupRoutes().some(
+        route => route.chatId === request.chatId && route.enabled && route.disabledAt === null,
+      ) ?? false)
+    if (cloudAccepted) {
+      this.dynamicGroupAudiences.set(request.chatId, request.observation)
+    }
     return Promise.resolve({
-      id: request.id, type: 'sync_group_audience_ack', chatId: request.chatId, accepted,
+      id: request.id, type: 'sync_group_audience_ack', chatId: request.chatId, accepted: teamAccepted || cloudAccepted,
     })
+  }
+
+  /**
+   * Consume a single-use guided Feishu group binding challenge forwarded by ingress after
+   * normalizing an authentic group message carrying an `OCTOPUS-GRP-...` code.
+   * Fails closed when the cloud deployment store is not configured on this runtime.
+   *
+   * @param request - Normalized group binding challenge payload.
+   * @returns Whether an active challenge matched and captured the group chat ID.
+   */
+  async handleGroupBindingChallenge(request: GroupBindingChallengeRequest): Promise<GroupBindingChallengeResponse> {
+    if (this.cloudDeploymentStore === undefined) {
+      return {
+        id: request.id,
+        type: 'group_binding_challenge_ack',
+        matched: false,
+        reason: 'Cloud deployment store is not configured on this runtime',
+      }
+    }
+    if (request.chatType !== 'group') {
+      return {
+        id: request.id,
+        type: 'group_binding_challenge_ack',
+        matched: false,
+        reason: 'Group binding challenge must arrive from a Feishu group chat',
+      }
+    }
+    if (!request.botMentioned) {
+      return {
+        id: request.id,
+        type: 'group_binding_challenge_ack',
+        matched: false,
+        reason: 'Group binding challenge requires an explicit bot mention',
+      }
+    }
+    const result = await this.cloudDeploymentStore.consumeGroupBindingChallenge({
+      appId: request.appId,
+      tenantId: request.tenantId,
+      chatId: request.chatId,
+      chatType: request.chatType,
+      sender: request.sender,
+      ...(request.senderIds !== undefined ? { senderIds: request.senderIds } : {}),
+      botMentioned: request.botMentioned,
+      eventId: request.eventId,
+      text: request.text,
+    })
+    if (result.matched) {
+      return {
+        id: request.id,
+        type: 'group_binding_challenge_ack',
+        matched: true,
+        challengeId: result.challenge.challengeId,
+      }
+    }
+    return {
+      id: request.id,
+      type: 'group_binding_challenge_ack',
+      matched: false,
+      reason: result.reason,
+    }
+  }
+
+  private authorizePublishedResult(
+    request: AuthorizeResultRequest,
+    pinnedSpec: PinnedManifestExecution,
+  ): AuthorizeResultResponse {
+    const identity = parseIngressDeliveryKey(request.deliveryKey)
+    const person = this.resolvePersonForPublishedDelivery(identity, pinnedSpec)
+    if (request.purpose === 'group_notice') {
+      if (pinnedSpec.pin.groupNoticeStatus === 'unknown') {
+        return {
+          id: request.id,
+          type: 'authorize_result_ack',
+          deliveryKey: request.deliveryKey,
+          decision: 'uncertain',
+          reason: 'Previous group notice send confirmation was lost; refusing automatic replay',
+        }
+      }
+      if (pinnedSpec.pin.groupNoticeStatus === 'sent') {
+        return {
+          id: request.id,
+          type: 'authorize_result_ack',
+          deliveryKey: request.deliveryKey,
+          decision: 'deny',
+          reason: 'Group notice was already confirmed sent',
+        }
+      }
+    } else {
+      if (pinnedSpec.pin.resultDeliveryStatus === 'unknown') {
+        return {
+          id: request.id,
+          type: 'authorize_result_ack',
+          deliveryKey: request.deliveryKey,
+          decision: 'uncertain',
+          reason: 'Previous private result send confirmation was lost; refusing automatic replay',
+        }
+      }
+      if (pinnedSpec.pin.resultDeliveryStatus === 'sent') {
+        return {
+          id: request.id,
+          type: 'authorize_result_ack',
+          deliveryKey: request.deliveryKey,
+          decision: 'deny',
+          reason: 'Result was already confirmed sent',
+        }
+      }
+    }
+    if (person !== undefined && this.publication?.isPersonRevoked(personKey(person)) === true) {
+      return {
+        id: request.id,
+        type: 'authorize_result_ack',
+        deliveryKey: request.deliveryKey,
+        decision: 'deny',
+        reason: 'Sender binding or grant was revoked',
+      }
+    }
+    if (this.tasks !== undefined && pinnedSpec.projectCode === this.tasks.route.projectCode) {
+      if (this.tasks.grantKeys().length === 0) {
+        return {
+          id: request.id,
+          type: 'authorize_result_ack',
+          deliveryKey: request.deliveryKey,
+          decision: 'deny',
+          reason: 'Project has no active grants',
+        }
+      }
+      if (person !== undefined && this.tasks.hasRevokedReader(pinnedSpec.projectCode, person)) {
+        return {
+          id: request.id,
+          type: 'authorize_result_ack',
+          deliveryKey: request.deliveryKey,
+          decision: 'deny',
+          reason: 'Project grant was revoked',
+        }
+      }
+    }
+    const publishedAllowlist = [...pinnedSpec.readers, ...pinnedSpec.approvers]
+    const boundGroupChatId = pinnedSpec.pin.boundGroupChatId ?? pinnedSpec.boundRoute?.chatId ?? null
+    if (identity.chatType === undefined && boundGroupChatId !== null && identity.chatId === boundGroupChatId) {
+      return {
+        id: request.id,
+        type: 'authorize_result_ack',
+        deliveryKey: request.deliveryKey,
+        decision: 'deny',
+        reason: 'Group delivery requires explicit chatType',
+      }
+    }
+    if (identity.chatType !== 'group') {
+      if (request.purpose === 'group_notice') {
+        return {
+          id: request.id,
+          type: 'authorize_result_ack',
+          deliveryKey: request.deliveryKey,
+          decision: 'deny',
+          reason: 'Group notice is not valid for a private DM delivery',
+        }
+      }
+      if (pinnedSpec.dmMode === 'disabled') {
+        return {
+          id: request.id,
+          type: 'authorize_result_ack',
+          deliveryKey: request.deliveryKey,
+          decision: 'deny',
+          reason: `Published revision '${pinnedSpec.revisionId}' disables direct messages`,
+        }
+      }
+      if (publishedAllowlist.length > 0 && !publishedAllowlist.some(candidate => matchesVerifiedPerson(identity, candidate))) {
+        return {
+          id: request.id,
+          type: 'authorize_result_ack',
+          deliveryKey: request.deliveryKey,
+          decision: 'deny',
+          reason: `Sender is not authorized by pinned revision '${pinnedSpec.revisionId}'`,
+        }
+      }
+      return {
+        id: request.id,
+        type: 'authorize_result_ack',
+        deliveryKey: request.deliveryKey,
+        decision: 'allow',
+        reason: null,
+      }
+    }
+
+    const expectedGroupChatId = pinnedSpec.pin.boundGroupChatId ?? pinnedSpec.boundRoute?.chatId ?? null
+    if (expectedGroupChatId === null || expectedGroupChatId !== identity.chatId) {
+      return {
+        id: request.id,
+        type: 'authorize_result_ack',
+        deliveryKey: request.deliveryKey,
+        decision: 'deny',
+        reason: 'Group chat does not match pinned route',
+      }
+    }
+    if (publishedAllowlist.length > 0 && !publishedAllowlist.some(candidate => matchesVerifiedPerson(identity, candidate))) {
+      return {
+        id: request.id,
+        type: 'authorize_result_ack',
+        deliveryKey: request.deliveryKey,
+        decision: 'deny',
+        reason: `Group sender is not authorized by pinned revision '${pinnedSpec.revisionId}'`,
+      }
+    }
+    const observation = request.groupAudience ?? this.dynamicGroupAudiences.get(identity.chatId)
+    if (request.groupAudience !== undefined) {
+      this.dynamicGroupAudiences.set(identity.chatId, request.groupAudience)
+    }
+    const resolveRequesterDmForSend = (): string | undefined => {
+      if (this.hasLocalDmAuthority()) {
+        return this.resolveVerifiedRequesterDmChat(person, request.requesterDmChatId, identity.chatId, expectedGroupChatId)
+      }
+      // Without local DM authority, ingress must still report the active non-revoked DM binding
+      // matching any DM chat pinned at admission time.
+      if (request.requesterDmChatId === undefined) return undefined
+      if (
+        pinnedSpec.pin.requesterDmChatId !== undefined
+        && pinnedSpec.pin.requesterDmChatId !== null
+        && request.requesterDmChatId !== pinnedSpec.pin.requesterDmChatId
+      ) {
+        return undefined
+      }
+      return this.resolveVerifiedRequesterDmChat(person, request.requesterDmChatId, identity.chatId, expectedGroupChatId)
+    }
+
+    if (pinnedSpec.recipientPolicy === 'approved_snapshot_to_group') {
+      if (request.purpose === 'group_notice') {
+        return {
+          id: request.id,
+          type: 'authorize_result_ack',
+          deliveryKey: request.deliveryKey,
+          decision: 'deny',
+          reason: "Pinned revision policy 'approved_snapshot_to_group' releases group content only after manager publication approval",
+        }
+      }
+      if (pinnedSpec.approvers.length === 0) {
+        return {
+          id: request.id,
+          type: 'authorize_result_ack',
+          deliveryKey: request.deliveryKey,
+          decision: 'deny',
+          reason: 'Approved group snapshot delivery requires at least one approver',
+        }
+      }
+      if (!pinnedSpec.groupReadable) {
+        return {
+          id: request.id,
+          type: 'authorize_result_ack',
+          deliveryKey: request.deliveryKey,
+          decision: 'deny',
+          reason: 'Pinned revision does not allow group-readable snapshots',
+        }
+      }
+      // Raw model output always goes exclusively to the requester's verified private DM.
+      // Group release requires a separate version/digest-specific manager publication decision.
+      const dmChatId = resolveRequesterDmForSend()
+      if (dmChatId === undefined) {
+        return {
+          id: request.id,
+          type: 'authorize_result_ack',
+          deliveryKey: request.deliveryKey,
+          decision: 'deny',
+          reason: 'No verified private DM binding is available for requester (approved_snapshot_to_group)',
+        }
+      }
+      return {
+        id: request.id,
+        type: 'authorize_result_ack',
+        deliveryKey: request.deliveryKey,
+        decision: 'allow',
+        reason: null,
+        destinationChatId: dmChatId,
+        destinationKind: 'requester_dm',
+      }
+    }
+
+    if (observation !== undefined && !observation.complete) {
+      return {
+        id: request.id,
+        type: 'authorize_result_ack',
+        deliveryKey: request.deliveryKey,
+        decision: 'deny',
+        reason: 'membership coverage is unresolved',
+      }
+    }
+    if (pinnedSpec.recipientPolicy === 'dm_only') {
+      if (request.purpose === 'group_notice') {
+        return {
+          id: request.id,
+          type: 'authorize_result_ack',
+          deliveryKey: request.deliveryKey,
+          decision: 'deny',
+          reason: "Pinned revision policy 'dm_only' forbids group notices",
+        }
+      }
+      const dmChatId = resolveRequesterDmForSend()
+      if (dmChatId === undefined) {
+        return {
+          id: request.id,
+          type: 'authorize_result_ack',
+          deliveryKey: request.deliveryKey,
+          decision: 'deny',
+          reason: 'No verified private DM binding is available for requester (dm_only)',
+        }
+      }
+      return {
+        id: request.id,
+        type: 'authorize_result_ack',
+        deliveryKey: request.deliveryKey,
+        decision: 'allow',
+        reason: null,
+        destinationChatId: dmChatId,
+        destinationKind: 'requester_dm',
+      }
+    }
+
+    // group_notice_and_dm
+    if (request.purpose === 'group_notice') {
+      return {
+        id: request.id,
+        type: 'authorize_result_ack',
+        deliveryKey: request.deliveryKey,
+        decision: 'allow',
+        reason: null,
+        destinationChatId: identity.chatId,
+        destinationKind: 'group_notice',
+        groupNoticeText: '结果已通过私聊发送给发起人。',
+      }
+    }
+    const dmChatId = resolveRequesterDmForSend()
+    if (dmChatId === undefined) {
+      return {
+        id: request.id,
+        type: 'authorize_result_ack',
+        deliveryKey: request.deliveryKey,
+        decision: 'deny',
+        reason: 'No verified private DM binding is available for requester (group_notice_and_dm)',
+      }
+    }
+    return {
+      id: request.id,
+      type: 'authorize_result_ack',
+      deliveryKey: request.deliveryKey,
+      decision: 'allow',
+      reason: null,
+      destinationChatId: dmChatId,
+      destinationKind: 'requester_dm',
+      groupNoticeText: '结果已通过私聊发送给发起人。',
+    }
   }
 
   private async authorizeGroupDm(request: AuthorizeResultRequest): Promise<AuthorizeResultResponse> {
@@ -2459,4 +3525,105 @@ function promptIsLogged(log: SessionLogSnapshot | undefined, requestId: string):
     const source = event.data.source
     return source.kind === 'user' && 'rpcId' in source && source.rpcId === requestId
   })
+}
+
+function sanitizePublishedSlug(raw: string): string {
+  const cleaned = raw.replace(/[^a-zA-Z0-9._-]+/g, '_').slice(0, 64)
+  return cleaned === '' ? 'delivery' : cleaned
+}
+
+function deterministicPublishedDraftPath(publishRoot: string, revisionId: string, requestId: string): string {
+  const hash = createHash('sha256').update(`${revisionId}\0${requestId}`).digest('hex').slice(0, 16)
+  return join(publishRoot, 'cloud-drafts', `${sanitizePublishedSlug(revisionId)}-${hash}`)
+}
+
+function deterministicPublishedSessionId(revisionId: string, deliveryKey: string): SessionId {
+  const hex = createHash('sha256').update(`cloud-session\0${revisionId}\0${deliveryKey}`).digest('hex')
+  const formatted = [
+    hex.slice(0, 8),
+    hex.slice(8, 12),
+    `5${hex.slice(13, 16)}`,
+    `8${hex.slice(17, 20)}`,
+    hex.slice(20, 32),
+  ].join('-')
+  return SessionId(formatted)
+}
+
+function matchesVerifiedPerson(identity: IngressDeliveryIdentity, person: VerifiedPerson): boolean {
+  if (identity.provider !== person.provider || identity.appId !== person.appId || identity.tenantId !== person.tenantId) {
+    return false
+  }
+  const familyValue = identity.senderIds?.[person.family]
+  if (familyValue !== undefined) return familyValue === person.value
+  return identity.senderId === person.value
+}
+
+function resolvePublishedReadableFiles(
+  pinnedSpec: PinnedManifestExecution,
+  audience: 'private' | 'group',
+): readonly string[] {
+  if (audience === 'private') return pinnedSpec.allowedFiles
+  if (pinnedSpec.recipientPolicy === 'approved_snapshot_to_group') {
+    return pinnedSpec.groupReadable ? pinnedSpec.groupReadableFiles : []
+  }
+  return pinnedSpec.allowedFiles
+}
+
+async function buildPublishedPrompt(
+  pinnedSpec: PinnedManifestExecution,
+  request: SubmitDeliveryRequest,
+  draftPath: string,
+  audience: 'private' | 'group',
+  readableSnapshotFiles: readonly string[],
+): Promise<string> {
+  const guidelinesFile = pinnedSpec.manifest.guidelinesFile
+  let guidelinesText: string | undefined
+  if (readableSnapshotFiles.includes(guidelinesFile)) {
+    const confined = await confineTaskPath(
+      {
+        snapshotPath: pinnedSpec.snapshotPath,
+        draftPath,
+        cwd: pinnedSpec.snapshotPath,
+        readableSnapshotFiles,
+      },
+      join(pinnedSpec.snapshotPath, guidelinesFile),
+      'read',
+    )
+    guidelinesText = await readFile(confined, 'utf8')
+  }
+  const targetDesc = pinnedSpec.manifest.dispatchTarget.kind === 'standing_team'
+    ? `standing_team:${pinnedSpec.manifest.dispatchTarget.teamId}`
+    : `agent:${pinnedSpec.manifest.dispatchTarget.assistantId}`
+  const lines: string[] = [
+    'route:published',
+    `revision:${pinnedSpec.revisionId}`,
+    `generation:${pinnedSpec.generation}`,
+    `project:${pinnedSpec.projectCode}`,
+    `snapshot:${pinnedSpec.snapshotVersion}`,
+    `target:${targetDesc}`,
+    `seat:${pinnedSpec.leadSeat.seatId}`,
+    `model:${pinnedSpec.leadSeat.modelRoute.provider}/${pinnedSpec.leadSeat.modelRoute.model}`,
+    `audience:${audience}`,
+    `recipient-policy:${pinnedSpec.recipientPolicy}`,
+    `allowed-tools:${[...pinnedSpec.leadAllowedTools].join(',') || 'none'}`,
+    `readable-files:${readableSnapshotFiles.join(',') || 'none'}`,
+  ]
+  if (pinnedSpec.leadSeat.responsibility.trim() !== '') {
+    lines.push(`lead-responsibility:${pinnedSpec.leadSeat.responsibility.trim()}`)
+  }
+  if (pinnedSpec.leadSeat.prompt.trim() !== '') {
+    lines.push(`published-prompt:\n${pinnedSpec.leadSeat.prompt.trim()}`)
+  }
+  for (const seat of pinnedSpec.seatMap.values()) {
+    const tools = [...(pinnedSpec.seatAllowedTools.get(seat.seatId) ?? [])].join(',') || 'none'
+    lines.push(`team-seat:${seat.seatId} model=${seat.modelRoute.provider}/${seat.modelRoute.model} tools=${tools} responsibility=${seat.responsibility}`)
+    if (seat.prompt.trim() !== '') {
+      lines.push(`team-seat-prompt:${seat.seatId}\n${seat.prompt.trim()}`)
+    }
+  }
+  if (guidelinesText !== undefined) {
+    lines.push(`guidelines(${guidelinesFile}):\n${guidelinesText}`)
+  }
+  lines.push(`user-request:\n${request.prompt}`)
+  return lines.join('\n\n')
 }

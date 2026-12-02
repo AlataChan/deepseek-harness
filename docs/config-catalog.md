@@ -1301,7 +1301,7 @@ export interface Config {
 ## `@deepseek-ai/dsh-experimental-desktop-im`
 
 - `inject`: `credentials` · `agents` · `sessions` · `sessionPersistence` · `storage` · `llm`
-- `source`: [`packages/experimental/desktop-im/src/index.ts:96`](../packages/experimental/desktop-im/src/index.ts)
+- `source`: [`packages/experimental/desktop-im/src/index.ts:162`](../packages/experimental/desktop-im/src/index.ts)
 
 ```ts config-catalog
 /** Deployment limits for the desktop-owned message queues and connection teardown. */

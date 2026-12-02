@@ -14,6 +14,7 @@ import {
   type IngressDurableAcceptor,
 } from './types.ts'
 import { groupIntakeDecision, stripBoundBotMention, type RegisteredGroupRoute } from './group-mention.ts'
+import { extractGroupChallengeCode } from './cloud-deployment-store.ts'
 import { identifierFamilies } from './person-identity.ts'
 import type { GroupMembershipObservation } from './group-audience.ts'
 import {
@@ -76,6 +77,8 @@ export const feishuTransportConfigSchema = z.object({
   autoReconnect: z.boolean().default(true),
   pingTimeoutSeconds: z.number().int().positive().optional(),
   connectionStatusPollIntervalMs: z.number().int().min(1).max(5_000).default(10),
+  /** Optional exact open_id of this deployment's bot, required for pairing-only guided group binding challenges. */
+  botOpenId: z.string().min(1).optional(),
   /** Absent keeps every group ignored. Present admits only that chat's bound-bot mention. */
   projectGroup: z.object({
     appId: z.string().min(1),
@@ -147,6 +150,10 @@ export interface FeishuTransportDependencies {
   readonly clientFactory?: FeishuClientFactory | undefined
   readonly fetchFn?: HttpFetchFn | undefined
   readonly referenceTimeMs?: number | undefined
+  /** Optional dynamic resolver supplying committed bound group routes from ingress deployment route state. */
+  readonly resolveGroupRoute?: ((message: IncomingImMessage) => RegisteredGroupRoute | undefined) | undefined
+  /** When true, forwards normalized group messages carrying a single-use group binding code to ingress pairing-only intake. */
+  readonly allowGroupBindingChallenges?: boolean | undefined
 }
 
 /**
@@ -170,11 +177,15 @@ export class FeishuTransport {
   private readonly outboundClient: FeishuOutboundClient
   private readonly clientFactory: FeishuClientFactory | undefined
   private readonly referenceTimeMs: number | undefined
+  private readonly resolveGroupRoute: ((message: IncomingImMessage) => RegisteredGroupRoute | undefined) | undefined
+  private readonly allowGroupBindingChallenges: boolean
 
   private isStarted = false
+  private isSuspended = false
   private isClosed = false
   private isFailed = false
   private startPromise: Promise<void> | null = null
+  private suspendPromise: Promise<void> | null = null
   private closePromise: Promise<void> | null = null
 
   /** Monotonic startup generation to prevent older/late startups from affecting newer clients. */
@@ -204,10 +215,15 @@ export class FeishuTransport {
     if (this.config.projectGroup && (this.config.projectGroup.appId !== this.config.appId)) {
       throw new Error('Project group app id must match the Feishu app')
     }
+    if (this.config.botOpenId && this.config.projectGroup && this.config.botOpenId !== this.config.projectGroup.botOpenId) {
+      throw new Error('Feishu botOpenId must match projectGroup.botOpenId')
+    }
     this.inboundAcceptor = inboundAcceptor
     this.cardAcceptor = cardAcceptor
     this.clientFactory = deps.clientFactory
     this.referenceTimeMs = deps.referenceTimeMs
+    this.resolveGroupRoute = deps.resolveGroupRoute
+    this.allowGroupBindingChallenges = deps.allowGroupBindingChallenges === true
 
     const outboundConfig: FeishuOutboundConfig = {
       appId: this.config.appId,
@@ -223,11 +239,37 @@ export class FeishuTransport {
    * @returns Whether an owned socket reports connected.
    */
   isConnected(): boolean {
-    return !this.isClosed && !this.isFailed && [...this.ownedClients].some(client => client.getConnectionStatus().state === 'connected')
+    return !this.isClosed && !this.isFailed && !this.isSuspended
+      && [...this.ownedClients].some(client => client.getConnectionStatus().state === 'connected')
+  }
+
+  /**
+   * Read the live Feishu WebSocket listener ownership state for this transport.
+   *
+   * @returns `'active'` while starting or listening on Feishu WebSocket, `'stopped'` when suspended, idle, or closed.
+   */
+  getListenerState(): 'active' | 'stopped' {
+    if (this.isClosed || this.isFailed || this.isSuspended) return 'stopped'
+    if (this.isStarted || this.startPromise !== null) return 'active'
+    return 'stopped'
+  }
+
+  /**
+   * Mark the listener suspended before any WebSocket startup occurs (for example, on restart while
+   * this Feishu App ID has been durably released back to Desktop).
+   */
+  suspendWithoutStarting(): void {
+    if (this.isClosed) return
+    this.isSuspended = true
+    this.isStarted = false
   }
 
   private checkClosed(): boolean {
-    return this.isClosed
+    return this.isClosed || this.isSuspended
+  }
+
+  private checkTerminal(): boolean {
+    return this.isClosed || this.isFailed
   }
 
   /**
@@ -235,7 +277,7 @@ export class FeishuTransport {
    * and verifies live connected state under the startup deadline encompassing SDK start.
    * Safe against concurrent invocations; shares a single pending promise.
    *
-   * @throws Error if transport is closed, permanently fails, or exceeds startup timeout.
+   * @throws Error if transport is closed, suspended, permanently fails, or exceeds startup timeout.
    */
   start(): Promise<void> {
     if (this.isClosed || this.isFailed) {
@@ -243,11 +285,21 @@ export class FeishuTransport {
         new Error('Cannot start closed FeishuTransport: instance is terminal'),
       )
     }
+    if (this.isSuspended) {
+      return Promise.reject(
+        new Error('Cannot start suspended FeishuTransport: resume listener explicitly'),
+      )
+    }
     if (this.isStarted) {
       return Promise.resolve()
     }
     if (this.startPromise) {
       return this.startPromise
+    }
+    if (this.suspendPromise) {
+      return Promise.reject(
+        new Error('Cannot start FeishuTransport while listener suspension is in progress'),
+      )
     }
     if (this.rawStartupPromises.size > 0) {
       return Promise.reject(
@@ -290,16 +342,22 @@ export class FeishuTransport {
             }, timeoutMs)
           }),
         ])
-        if (generation === this.startupGeneration && !this.isClosed && !this.isFailed) {
+        if (generation === this.startupGeneration && !this.isClosed && !this.isFailed && !this.isSuspended) {
           this.isStarted = true
           this.activeStartupGeneration = 0
           resolveStart()
         } else {
-          throw new Error('FeishuTransport was closed during startup')
+          throw new Error(
+            this.isSuspended
+              ? 'FeishuTransport listener was suspended during startup'
+              : 'FeishuTransport was closed during startup',
+          )
         }
       } catch (err) {
-        this.isFailed = true
-        this.isClosed = true
+        if (!this.isSuspended) {
+          this.isFailed = true
+          this.isClosed = true
+        }
         this.activeStartupGeneration = 0
         this.cleanupFailedStartup(generation)
         rejectStart(err)
@@ -454,8 +512,12 @@ export class FeishuTransport {
    * @returns Success ACK payload or throws Error (yielding 500 ACK).
    */
   async onIncomingMessageEvent(raw: unknown): Promise<{ code: number; msg: string }> {
-    if (this.isClosed) {
-      throw new Error('FeishuTransport is closed: incoming messages refused')
+    if (this.isClosed || this.isSuspended) {
+      throw new Error(
+        this.isSuspended
+          ? 'FeishuTransport listener is suspended: incoming messages refused'
+          : 'FeishuTransport is closed: incoming messages refused',
+      )
     }
     if (this.activeInboundCount >= this.config.maxInboundConcurrency) {
       throw new Error(`Inbound concurrency limit (${this.config.maxInboundConcurrency}) exceeded`)
@@ -500,9 +562,20 @@ export class FeishuTransport {
       throw err
     }
 
-    const groupRoute: RegisteredGroupRoute | undefined = this.config.projectGroup
+    const groupRoute: RegisteredGroupRoute | undefined = this.resolveGroupRoute?.(normalized) ?? this.config.projectGroup
     const intake = groupIntakeDecision(normalized, groupRoute)
     if (intake === 'ignore') {
+      if (
+        normalized.chatType === 'group'
+        && this.allowGroupBindingChallenges
+        && extractGroupChallengeCode(normalized.text) !== undefined
+      ) {
+        const result: IngressAcceptResult = await this.inboundAcceptor.handleIncomingMessage(normalized)
+        return {
+          code: 0,
+          msg: result.duplicate ? 'duplicate_admitted' : 'admitted',
+        }
+      }
       return { code: 0, msg: `Ignored: group message in '${normalized.chatId}'` }
     }
     const admitted: IncomingImMessage = intake === 'admit' && groupRoute
@@ -523,8 +596,12 @@ export class FeishuTransport {
    * @returns Card response payload with user toast or throws on persistence failure.
    */
   async onCardActionEvent(raw: unknown): Promise<unknown> {
-    if (this.isClosed) {
-      throw new Error('FeishuTransport is closed: card actions refused')
+    if (this.isClosed || this.isSuspended) {
+      throw new Error(
+        this.isSuspended
+          ? 'FeishuTransport listener is suspended: card actions refused'
+          : 'FeishuTransport is closed: card actions refused',
+      )
     }
     if (!this.cardAcceptor) {
       throw new Error('No CardActionDurableAcceptor configured')
@@ -670,6 +747,44 @@ export class FeishuTransport {
   }
 
   /**
+   * Stop the live Feishu WebSocket listener and drain active operations without terminating the
+   * transport permanently, releasing this Feishu App ID cleanly back to Desktop.
+   *
+   * @returns Completion once every owned WebSocket client has closed and in-flight work has drained.
+   */
+  suspendListener(): Promise<void> {
+    if (this.isClosed) return this.close()
+    if (this.suspendPromise) return this.suspendPromise
+    if (this.isSuspended && this.ownedClients.size === 0 && this.startPromise === null && this.rawStartupPromises.size === 0) {
+      return Promise.resolve()
+    }
+    const op = this.drainAndCloseClients(false).finally(() => {
+      if (this.suspendPromise === op) this.suspendPromise = null
+    })
+    this.suspendPromise = op
+    return op
+  }
+
+  /**
+   * Resume a previously suspended Feishu WebSocket listener by opening a fresh connection.
+   *
+   * @returns Completion once the Feishu WebSocket listener reaches the connected state.
+   */
+  async resumeListener(): Promise<void> {
+    if (this.checkTerminal()) {
+      throw new Error('Cannot resume closed FeishuTransport: instance is terminal')
+    }
+    if (this.suspendPromise) {
+      await this.suspendPromise
+    }
+    if (this.checkTerminal()) {
+      throw new Error('Cannot resume closed FeishuTransport: instance is terminal')
+    }
+    this.isSuspended = false
+    await this.start()
+  }
+
+  /**
    * Gracefully close the transport:
    * 1. Publishes one shared close promise immediately before async work/reentry.
    * 2. Stops new incoming messages, card actions, and outbound sends first.
@@ -702,8 +817,21 @@ export class FeishuTransport {
   }
 
   private async doClose(): Promise<void> {
-    this.isClosed = true
+    if (this.suspendPromise) {
+      await this.suspendPromise.catch(() => undefined)
+    }
+    await this.drainAndCloseClients(true)
+  }
+
+  private async drainAndCloseClients(permanentClose: boolean): Promise<void> {
+    if (permanentClose) {
+      this.isClosed = true
+    } else {
+      this.isSuspended = true
+    }
     this.isStarted = false
+    this.startupGeneration++
+    this.activeStartupGeneration = 0
 
     let closeError: unknown = null
     for (const client of this.ownedClients) {
@@ -747,9 +875,11 @@ export class FeishuTransport {
         const isExpectedStartupCancellation = (msg: string): boolean => {
           return (
             msg === 'FeishuTransport was closed during startup' ||
+            msg === 'FeishuTransport listener was suspended during startup' ||
             msg === 'FeishuTransport was closed while waiting for connection' ||
             msg === 'Cannot start closed FeishuTransport' ||
-            msg === 'Cannot start closed FeishuTransport: instance is terminal'
+            msg === 'Cannot start closed FeishuTransport: instance is terminal' ||
+            msg === 'Cannot start suspended FeishuTransport: resume listener explicitly'
           )
         }
 

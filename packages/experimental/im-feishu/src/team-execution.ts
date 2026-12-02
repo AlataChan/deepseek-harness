@@ -217,6 +217,18 @@ interface ReserveInput {
   readonly audienceChatId: string
   readonly taskId?: string
   readonly groupAudience?: GroupMembershipObservation | undefined
+  /** Optional immutable snapshot explicitly pinned by the active cloud deployment revision. */
+  readonly pinnedSnapshot?: { readonly version: string; readonly path: string } | undefined
+  /** Optional Lead model route from the pinned cloud deployment revision. */
+  readonly leadRouteOverride?: { readonly provider: string; readonly model: string } | undefined
+  /** Optional per-seat model routes from the pinned cloud deployment revision. */
+  readonly seatRoutesOverride?: Readonly<Record<string, { readonly provider: string; readonly model: string }>> | undefined
+  /** Optional standing team ID from the pinned cloud deployment revision. */
+  readonly teamIdOverride?: SupportedStandingTeamId | undefined
+  /** Optional workspace ID from the pinned cloud deployment revision. */
+  readonly workspaceIdOverride?: string | undefined
+  /** Optional group-readable snapshot file list from the pinned cloud deployment revision. */
+  readonly readableSnapshotFilesOverride?: readonly string[] | undefined
 }
 
 interface ProvisionHooks {
@@ -236,6 +248,9 @@ export class TeamExecution {
   private readonly tasks: KvTable<string, TeamTaskRecord>
   private readonly pairings: KvTable<string, z.infer<typeof pairingSchema>>
   private latestIngressAudience: GroupMembershipObservation | undefined
+  private dynamicGroupChatId: string | undefined
+  private dynamicGroupReadable: boolean | undefined
+  private dynamicGroupReadableFiles: readonly string[] | undefined
   /** Canonical standing-team roster ID owned by this runtime instance. */
   readonly teamId: SupportedStandingTeamId
   /** Configured workspace ID authorized for this standing-team roster. */
@@ -288,14 +303,31 @@ export class TeamExecution {
   }
 
   /**
+   * Update live active group chat binding and readability for future team admissions
+   * after a cloud deployment revision promotion, rollback, or group binding confirmation.
+   * Never mutates already-reserved or in-flight `TeamTaskRecord` rows.
+   *
+   * @param policy - Newly active group chat ID, group readability flag, and group-readable file list.
+   */
+  updateActiveGroupPolicy(policy: {
+    readonly groupChatId?: string | undefined
+    readonly groupReadable?: boolean | undefined
+    readonly groupReadableFiles?: readonly string[] | undefined
+  }): void {
+    if (policy.groupChatId !== undefined) this.dynamicGroupChatId = policy.groupChatId
+    if (policy.groupReadable !== undefined) this.dynamicGroupReadable = policy.groupReadable
+    if (policy.groupReadableFiles !== undefined) this.dynamicGroupReadableFiles = [...policy.groupReadableFiles]
+  }
+
+  /**
    * Record an authenticated group membership observation pushed by `im-ingress`.
-   * Ignores observations for any chat other than the registered project group.
+   * Ignores observations for any chat other than the registered or dynamically bound project group.
    * @param chatId - Group chat id from the Feishu lookup.
    * @param observation - Fresh platform membership observation (including `complete: false` failures).
    * @returns True when the chat matches the registered project group and the observation was stored.
    */
   recordIngressAudience(chatId: string, observation: GroupMembershipObservation): boolean {
-    if (chatId !== this.roster.groupChatId) return false
+    if (!this.isGroupChat(chatId)) return false
     this.latestIngressAudience = observation
     return true
   }
@@ -490,11 +522,12 @@ export class TeamExecution {
   }
 
   /**
-   * Whether this chat is the registered project group.
+   * Whether this chat is the registered or dynamically bound project group.
    * @param chatId - Chat id from the delivery.
-   * @returns True only for the configured group.
+   * @returns True only for the configured or dynamically bound group.
    */
   isGroupChat(chatId: string): boolean {
+    if (this.dynamicGroupChatId !== undefined && chatId === this.dynamicGroupChatId) return true
     return chatId === this.roster.groupChatId
   }
 
@@ -538,12 +571,14 @@ export class TeamExecution {
    * @returns The user message body.
    */
   async modelInput(task: TeamTaskRecord, prompt: string): Promise<string> {
+    const manifest = await readSnapshotManifest(task.snapshotPath)
+    const guidelinesFile = manifest?.guidelines ?? this.share.guidelinesFile
     const guidelinesPath = await confineTaskPath(
       {
         snapshotPath: task.snapshotPath, draftPath: task.draftPath,
         ...(task.audience === 'group' && task.readableSnapshotFiles !== undefined ? { readableSnapshotFiles: task.readableSnapshotFiles } : {}),
       },
-      join(task.snapshotPath, this.share.guidelinesFile),
+      join(task.snapshotPath, guidelinesFile),
       'read',
     )
     return this.modelText(task, prompt, await readFile(guidelinesPath, 'utf8'))
@@ -815,7 +850,7 @@ export class TeamExecution {
   private roomVisible(task: TeamTaskRecord, key: string, grants: readonly string[]): boolean {
     if (!grants.includes(key)) return false
     if (task.audience === 'private') return task.personKey === key
-    return task.audienceChatId === this.roster.groupChatId && grants.includes(task.personKey)
+    return this.isGroupChat(task.audienceChatId) && grants.includes(task.personKey)
   }
 
   private project(task: TeamTaskRecord, live?: TeamRoomProjection): ParticipantRoomView {
@@ -870,12 +905,18 @@ export class TeamExecution {
 
   private async hostSourceReadable(snapshotPath?: string): Promise<boolean> {
     const mode = this.roster.audienceMode ?? 'file'
-    if (this.share.groupReadable === false) return false
-    if (mode === 'ingress' && this.share.groupReadable !== true) return false
-    if (snapshotPath === undefined) return true
-    const manifest = await readSnapshotManifest(snapshotPath)
-    if (mode === 'ingress') return manifest?.groupReadable === true
-    if (this.share.groupReadable === true && manifest !== undefined) return manifest.groupReadable === true
+    const effectiveGroupReadable = this.dynamicGroupReadable ?? this.share.groupReadable
+    if (snapshotPath !== undefined) {
+      const manifest = await readSnapshotManifest(snapshotPath)
+      if (manifest !== undefined) {
+        if (mode === 'ingress') return manifest.groupReadable
+        if (effectiveGroupReadable === true) return manifest.groupReadable
+        if (effectiveGroupReadable === false) return false
+        return true
+      }
+    }
+    if (effectiveGroupReadable === false) return false
+    if (mode === 'ingress' && effectiveGroupReadable !== true) return false
     return true
   }
 
@@ -903,7 +944,7 @@ export class TeamExecution {
       }
       return { task: existing, created: false }
     }
-    const pinned = await this.pin()
+    const pinned = input.pinnedSnapshot ?? await this.pin()
     if (!pinned) throw new TaskAdmissionError('no-snapshot', 'Project has no committed snapshot')
     if (input.audience === 'group') {
       const access = await this.assessGroup(input.groupAudience, pinned.path)
@@ -911,10 +952,20 @@ export class TeamExecution {
     }
     const manifest = input.audience === 'group' ? await readSnapshotManifest(pinned.path) : undefined
     const readableSnapshotFiles = input.audience === 'group'
-      ? (manifest?.groupReadableFiles !== undefined
-        ? [...manifest.groupReadableFiles]
-        : this.share.groupReadableFiles !== undefined ? [...this.share.groupReadableFiles] : undefined)
+      ? (input.readableSnapshotFilesOverride !== undefined
+        ? [...input.readableSnapshotFilesOverride]
+        : manifest?.groupReadableFiles !== undefined
+          ? [...manifest.groupReadableFiles]
+          : this.dynamicGroupReadableFiles !== undefined
+            ? [...this.dynamicGroupReadableFiles]
+            : this.share.groupReadableFiles !== undefined ? [...this.share.groupReadableFiles] : undefined)
       : undefined
+    const effectiveTeamId = input.teamIdOverride ?? this.teamId
+    const effectiveWorkspaceId = input.workspaceIdOverride ?? this.workspaceId
+    const effectiveLeadRoute = input.leadRouteOverride ?? this.roster.leadRoute
+    const effectiveSeatRoutes = input.seatRoutesOverride ?? this.roster.seatRoutes
+    const seatCheck = validateSeatRoutesForTeam(effectiveTeamId, effectiveSeatRoutes)
+    if (!seatCheck.ok) throw new TaskAdmissionError('grant-mismatch', seatCheck.reason)
     const taskId = randomUUID()
     const draftDir = join(this.share.publishRoot, 'drafts', taskId)
     await mkdir(draftDir, { recursive: true, mode: 0o700 })
@@ -923,10 +974,10 @@ export class TeamExecution {
     const now = this.stamp()
     const record: TeamTaskRecord = {
       taskId, deliveryKey: input.deliveryKey, requestId: input.requestId, personKey: personKey(input.person),
-      projectCode: this.share.projectCode, teamId: this.teamId, audience: input.audience, audienceChatId: input.audienceChatId,
-      workspaceId: this.roster.workspaceId, snapshotVersion: pinned.version, snapshotPath: pinned.path, draftPath,
-      prompt: input.prompt, leadSessionId: randomUUID(), leadRoute: this.roster.leadRoute,
-      seatRoutes: this.roster.seatRoutes, seatSessions: {},
+      projectCode: this.share.projectCode, teamId: effectiveTeamId, audience: input.audience, audienceChatId: input.audienceChatId,
+      workspaceId: effectiveWorkspaceId, snapshotVersion: pinned.version, snapshotPath: pinned.path, draftPath,
+      prompt: input.prompt, leadSessionId: randomUUID(), leadRoute: effectiveLeadRoute,
+      seatRoutes: { ...effectiveSeatRoutes }, seatSessions: {},
       provisionStep: 'reserved', queue: running ? 'queued' : 'running', state: 'reserved', resultText: null,
       resultDeliveryKey: null,
       sendStatus: 'none', sendReason: null, deliverySends: {}, linkedDeliveryKeys: [], linkedRequests: {},

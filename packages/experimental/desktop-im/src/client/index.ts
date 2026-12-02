@@ -8,7 +8,21 @@ import type {} from '@deepseek-ai/dsh-client-ui-layout/client'
 import type {} from '@deepseek-ai/dsh-client-ui-workspace/client'
 import { z } from 'zod'
 import { snapshotSchema } from '../schema.ts'
+import {
+  cloudActivateResultSchema,
+  cloudGroupBindingBeginResultSchema,
+  cloudGroupBindingConfirmResultSchema,
+  cloudGroupChallengeClientSchema,
+  cloudInspectResultSchema,
+  cloudPreflightResultSchema,
+  cloudReleaseOwnershipResultSchema,
+  cloudStageResultSchema,
+  cloudValidationReportClientSchema,
+  publishCandidateSchema,
+  residentAdminStatusSchema,
+} from '../cloud-publish-schema.ts'
 import { DesktopImActionError, ImSettings, type ImSettingsActions } from './ImSettings.tsx'
+import type { ResidentCloudActions } from './ResidentPublishPanel.tsx'
 import { ImNotices, ImToast } from './ImToast.tsx'
 import { NS, en, zh, type ImLocaleKey } from './locales.ts'
 
@@ -39,6 +53,9 @@ export function apply(ctx: Context): void {
       const code = result.error.code
       if (code === 'desktopIm/ownership-busy') throw new DesktopImActionError('ownership-busy')
       if (code === 'desktopIm/bootstrap-failed') throw new DesktopImActionError('bootstrap-failed')
+      if (code.startsWith('desktopIm/cloud-')) {
+        throw new Error(result.error.message || t('cloudActionError'))
+      }
       throw new DesktopImActionError('failed')
     }
     return result.value
@@ -47,6 +64,55 @@ export function apply(ctx: Context): void {
   const operate = async (method: string, args: object, success: ImLocaleKey) => {
     try { const row = snapshotSchema.parse(await call(`desktopIm/${method}`, args)); notices.show(success); return row }
     catch (error) { notices.show('failed'); throw error }
+  }
+  const cloudActions: ResidentCloudActions = {
+    pickDirectory: async () => {
+      try { return await ctx.uiWorkspace.pickDirectory() }
+      catch (error) { notices.show('failed'); throw error }
+    },
+    getStatus: async signal => residentAdminStatusSchema.parse(await call('desktopIm/getResidentAdminStatus', {}, signal)),
+    configureEndpoint: async input => residentAdminStatusSchema.parse(await call('desktopIm/configureResidentAdmin', { input })),
+    probeServer: async () => z.object({
+      protocolVersion: z.number().int().positive(),
+      status: residentAdminStatusSchema,
+    }).parse(await call('desktopIm/probeResidentAdmin', {})),
+    enroll: async input => residentAdminStatusSchema.parse(await call('desktopIm/enrollResidentAdmin', { input })),
+    rotateToken: async label => residentAdminStatusSchema.parse(
+      await call('desktopIm/rotateResidentAdminToken', label === undefined ? {} : { label }),
+    ),
+    listCandidates: async signal => z.array(publishCandidateSchema).parse(
+      await call('desktopIm/listPublishCandidates', {}, signal),
+    ),
+    preflight: async input => cloudPreflightResultSchema.parse(await call('desktopIm/preflightCloudRelease', { input })),
+    validateOnServer: async input => z.object({
+      desktopPreflight: cloudValidationReportClientSchema,
+      linuxValidation: cloudValidationReportClientSchema,
+    }).parse(await call('desktopIm/validateCloudReleaseOnServer', { input })),
+    stage: async input => cloudStageResultSchema.parse(await call('desktopIm/stageCloudRelease', { input })),
+    activate: async input => cloudActivateResultSchema.parse(await call('desktopIm/activateCloudRelease', { input })),
+    rollback: async input => cloudActivateResultSchema.parse(await call('desktopIm/rollbackCloudRelease', { input })),
+    inspect: async () => cloudInspectResultSchema.parse(await call('desktopIm/inspectResidentService', {})),
+    transferLocalOwnership: async appId => residentAdminStatusSchema.parse(
+      await call('desktopIm/transferLocalFeishuOwnership', { appId }),
+    ),
+    releaseCloudOwnership: async (appId, releaseRequestId) => cloudReleaseOwnershipResultSchema.parse(
+      await call(
+        'desktopIm/releaseCloudFeishuOwnership',
+        releaseRequestId === undefined ? { appId } : { appId, releaseRequestId },
+      ),
+    ),
+    beginGroupBinding: async input => cloudGroupBindingBeginResultSchema.parse(
+      await call('desktopIm/beginResidentGroupBinding', { input }),
+    ),
+    getGroupBindingStatus: async challengeId => cloudGroupChallengeClientSchema.parse(
+      await call('desktopIm/getResidentGroupBindingStatus', { challengeId }),
+    ),
+    confirmGroupBinding: async input => cloudGroupBindingConfirmResultSchema.parse(
+      await call('desktopIm/confirmResidentGroupBinding', { input }),
+    ),
+    cancelGroupBinding: async challengeId => cloudGroupChallengeClientSchema.parse(
+      await call('desktopIm/cancelResidentGroupBinding', { challengeId }),
+    ),
   }
   const actions: ImSettingsActions = {
     pickDirectory: async () => {
@@ -72,6 +138,7 @@ export function apply(ctx: Context): void {
     confirmPairing: async (channel, input) => operate('confirmPairing', { channel, input }, 'pairingConfirmed'),
     participantRoomStatus: async signal => z.object({ configured: z.boolean() })
       .parse(await call('desktopIm/getParticipantRoomStatus', {}, signal)),
+    cloud: cloudActions,
   }
   ctx.slots.inject('settings.section', () => ctx.slots.register({
     name: 'settings.section', id: 'desktop-im', order: 12, label: () => t('nav'), locale: NS,

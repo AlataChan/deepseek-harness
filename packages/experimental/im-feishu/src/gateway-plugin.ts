@@ -62,6 +62,15 @@ import {
   operatorSocketConfigSchema,
   type RedactedHealthSnapshot,
 } from './operator-socket.ts'
+import { classifyGroupMention } from './group-mention.ts'
+import { extractGroupChallengeCode } from './cloud-deployment-store.ts'
+import { isPublicationApprovalCardAction } from './publication-card.ts'
+import { PublicationIngressBridge } from './publication-ingress.ts'
+import {
+  IngressDeploymentRouteStore,
+  IngressRouteIpcServer,
+  ingressDeploymentRouteDomainSpec,
+} from './ingress-route-state.ts'
 
 function isBenignSessionFlush(error: unknown): boolean {
   if (error instanceof SessionFlushDetachedError || error instanceof SessionFlushClosedError) return true
@@ -134,6 +143,12 @@ export const gatewayPluginConfigSchema = z.object({
   cardChannelWorkspace: z.string().min(1).optional(),
   /** Optional explicit durable binding key scoping the shared headless `cardChannel` recipient. */
   cardChannelBindingKey: z.string().min(1).optional(),
+  /** Optional permissioned local Unix socket serving tenant-to-ingress route prepare/commit/inspect commands. */
+  routeIpcSocketPath: z.string().min(1).optional(),
+  /** Optional POSIX mode (`0o600` same-user or `0o660` per-tenant group) for `routeIpcSocketPath`. */
+  routeIpcSocketMode: z.union([z.literal(0o600), z.literal(0o660)]).optional(),
+  /** Optional required per-tenant GID for `routeIpcSocketPath` when serving cross-user `0o660` route IPC. */
+  routeIpcTrustedClientGid: z.number().int().nonnegative().optional(),
   operatorSocket: operatorSocketConfigSchema.optional(),
   systemd: systemdNotifyConfigSchema.optional(),
   lifecycle: lifecycleLedgerConfigSchema.optional(),
@@ -147,7 +162,23 @@ export const gatewayPluginConfigSchema = z.object({
   dispatchIntervalMs: z.number().int().nonnegative().default(1000),
   audienceRefreshIntervalMs: z.number().int().positive().default(15000),
   shutdownTimeoutMs: z.number().int().positive().max(2147483647).default(10000),
-}).strict()
+}).strict().superRefine((cfg, ctx) => {
+  if ((cfg.routeIpcSocketMode !== undefined || cfg.routeIpcTrustedClientGid !== undefined)
+    && cfg.routeIpcSocketPath === undefined) {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['routeIpcSocketPath'],
+      message: 'routeIpcSocketMode and routeIpcTrustedClientGid require routeIpcSocketPath',
+    })
+  }
+  if (cfg.routeIpcSocketMode === 0o660 && cfg.routeIpcTrustedClientGid === undefined) {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['routeIpcTrustedClientGid'],
+      message: 'routeIpcSocketMode 0o660 requires routeIpcTrustedClientGid',
+    })
+  }
+})
 
 /** Raw single-daemon configuration before default resolution. */
 export type GatewayPluginRawConfig = z.input<typeof gatewayPluginConfigSchema>
@@ -168,7 +199,7 @@ export interface GatewayPluginDependencies {
 
 /** Combined in-process delivery and interaction client for co-located single-daemon execution. */
 export type InProcessTenantClient = TenantDeliveryClient
-  & Pick<TenantIpcClient, 'listInteractions' | 'answerInteraction'>
+  & Pick<TenantIpcClient, 'listInteractions' | 'answerInteraction' | 'publicationAction'>
 
 /**
  * Create a direct in-process tenant client delegating to the co-located `TenantRuntimeService`
@@ -196,6 +227,8 @@ export function createInProcessTenantClient(
         ...(params.quotedMessageId !== undefined ? { quotedMessageId: params.quotedMessageId } : {}),
         ...(params.quotedDeliveryKey !== undefined ? { quotedDeliveryKey: params.quotedDeliveryKey } : {}),
         ...(params.groupAudience !== undefined ? { groupAudience: params.groupAudience } : {}),
+        ...(params.requesterDmChatId !== undefined ? { requesterDmChatId: params.requesterDmChatId } : {}),
+        ...(params.deploymentGeneration !== undefined ? { deploymentGeneration: params.deploymentGeneration } : {}),
       })
     },
     getDelivery(deliveryKey, sessionId) {
@@ -228,6 +261,7 @@ export function createInProcessTenantClient(
         sessionId: params.sessionId,
         ...(params.purpose !== undefined ? { purpose: params.purpose } : {}),
         ...(params.groupAudience !== undefined ? { groupAudience: params.groupAudience } : {}),
+        ...(params.requesterDmChatId !== undefined ? { requesterDmChatId: params.requesterDmChatId } : {}),
       })
     },
     syncGroupAudience(params) {
@@ -255,6 +289,21 @@ export function createInProcessTenantClient(
         action,
       })
       return ack.result
+    },
+    consumeGroupBindingChallenge(params) {
+      return runtime.handleGroupBindingChallenge({
+        id: randomUUID(),
+        type: 'group_binding_challenge',
+        appId: params.appId,
+        tenantId: params.tenantId,
+        chatId: params.chatId,
+        chatType: params.chatType,
+        sender: params.sender,
+        ...(params.senderIds !== undefined ? { senderIds: params.senderIds } : {}),
+        botMentioned: params.botMentioned,
+        text: params.text,
+        eventId: params.eventId,
+      })
     },
     listInteractions(deliveryKey, operatorId) {
       if (!handler.handleListInteractions) {
@@ -417,10 +466,12 @@ export async function apply(
   let detachScheduledSink: (() => void) | undefined
   let ingress: IngressService | undefined
   let interactions: InteractionIngress | undefined
+  let publicationBridge: PublicationIngressBridge | undefined
   let headlessCardChannel: DurableHeadlessCardChannel | undefined
   const cardConsumers = new CardConsumers()
   let storage: IngressStorage | undefined
   let operatorSocket: OperatorSocketServer | undefined
+  let routeIpcServer: IngressRouteIpcServer | undefined
   let sqlite: SqliteStorageBackend | undefined
   let unregisterBackend: (() => void) | undefined
   let ledgerOpened = false
@@ -475,8 +526,10 @@ export async function apply(
       detachScheduledSink?.()
       detachScheduledSink = undefined
       if (transport) work.push(transport.close().finally(() => { ingressConnected = false }))
+      if (routeIpcServer) work.push(routeIpcServer.close())
       if (headlessCardChannel) work.push(headlessCardChannel.close())
       if (interactions) work.push(interactions.close())
+      if (publicationBridge) work.push(publicationBridge.close())
       if (ingress) work.push(ingress.close())
       if (pump) work.push(pump)
       // Coordinate active tenant turn drain before persisting cleanShutdown=true in the ledger.
@@ -557,6 +610,37 @@ export async function apply(
     unregisterBackend = openedStorage.unregisterBackend
     const facility = openedStorage.facility
     storage = openedStorage.storage
+    const deploymentRouteStore = new IngressDeploymentRouteStore(await facility.open(ingressDeploymentRouteDomainSpec))
+    const cloudDeployment = runtime.getCloudDeploymentStore()
+    const cloudCoordinated = config.routeIpcSocketPath !== undefined || cloudDeployment !== undefined
+    if (cloudCoordinated) {
+      await deploymentRouteStore.ensureTenantSeed({
+        tenantId: config.targetTenantId,
+        revisionId: 'rev-0',
+        ingressEnabled: bindings.length > 0 || (config.channel?.kind === 'feishu' && config.channel.projectGroup !== undefined),
+      })
+      if (config.routeIpcSocketPath !== undefined) {
+        const socketPolicy = config.routeIpcSocketMode !== undefined || config.routeIpcTrustedClientGid !== undefined
+          ? {
+            ...(config.routeIpcSocketMode !== undefined ? { socketMode: config.routeIpcSocketMode } : {}),
+            ...(config.routeIpcTrustedClientGid !== undefined ? { expectedClientGid: config.routeIpcTrustedClientGid } : {}),
+          }
+          : undefined
+        routeIpcServer = new IngressRouteIpcServer(
+          config.routeIpcSocketPath,
+          config.targetTenantId,
+          deploymentRouteStore,
+          undefined,
+          socketPolicy,
+        )
+        await routeIpcServer.listen()
+      } else if (cloudDeployment !== undefined) {
+        cloudDeployment.setIngressCoordinator(deploymentRouteStore)
+      }
+    }
+    const botOpenId = config.channel?.kind === 'feishu'
+      ? (config.channel.botOpenId ?? config.channel.projectGroup?.botOpenId)
+      : undefined
 
     const runtimeHandler: Pick<TenantRuntimeIpcHandler, 'handleListInteractions' | 'handleAnswerInteraction'> = {
       handleListInteractions: (req) => {
@@ -614,8 +698,16 @@ export async function apply(
       feishuDeps,
       dingtalkDeps,
       requireSoleAppBot: false,
-      handleFeishuCardAction: (action) => {
+      resolveGroupRoute: message => ingress?.resolveGroupRouteForMessage(message),
+      allowGroupBindingChallenges: Boolean(botOpenId && cloudCoordinated),
+      handleFeishuCardAction: (action, rawEvent) => {
         if (closed) return Promise.reject(new Error('IM single-daemon gateway is not accepting card callbacks'))
+        if (isPublicationApprovalCardAction(action.actionValue)) {
+          if (!publicationBridge) {
+            return Promise.resolve({ success: false, toast: 'Publication approval is disabled.' })
+          }
+          return publicationBridge.handleRawCardAction(rawEvent)
+        }
         if (action.actionValue.kind === 'access_request') {
           if (!firstDmPairingCardHandler) {
             return Promise.resolve({ success: false, toast: '当前部署未启用私聊访问审批。' })
@@ -627,6 +719,26 @@ export async function apply(
     })
     transport = builtTransport.transport
     feishuChannel = builtTransport.feishuChannel
+    const configuredFeishuAppId = config.channel?.kind === 'feishu' ? config.channel.appId : null
+    deploymentRouteStore.setFeishuListenerHooks({
+      configuredAppId: configuredFeishuAppId,
+      getListenerState: () => (feishuChannel ? feishuChannel.getListenerState() : 'not_configured'),
+      suspendFeishuApp: async (appId) => {
+        if (configuredFeishuAppId !== appId || !feishuChannel) return
+        await feishuChannel.suspendListener()
+        ingressConnected = false
+      },
+      resumeFeishuApp: async (appId) => {
+        if (configuredFeishuAppId !== appId || !feishuChannel) return
+        if (feishuChannel.getListenerState() === 'stopped') {
+          await feishuChannel.resumeListener()
+          ingressConnected = true
+        }
+      },
+    })
+    if (cloudDeployment !== undefined && config.routeIpcSocketPath === undefined) {
+      await cloudDeployment.reconcilePendingActivation()
+    }
     const sender = builtTransport.sender
     if (!sender) throw new GatewayConfigError('No configured platform reply sender')
     const { projectGroup, audienceLookup, privateDmVerifier } = builtTransport
@@ -724,6 +836,52 @@ export async function apply(
       }
     }
 
+    if (cloudCoordinated && boundFeishu && config.channel?.kind === 'feishu') {
+      const channelAppId = config.channel.appId
+      const isCloudGroupChat = (appId: string, chatId: string): boolean => (
+        (projectGroup?.appId === appId && projectGroup.chatId === chatId)
+        || deploymentRouteStore.hasBoundGroupChat(appId, chatId)
+      )
+      const boundStorage = storage
+      publicationBridge = new PublicationIngressBridge({
+        config: {
+          targetTenantId: config.targetTenantId,
+          expectedAppId: channelAppId,
+          expectedTenantId: '__dynamic__',
+          memberIdType: 'open_id',
+          locale: 'zh',
+          maxPendingCallbacks: 32,
+          maxPromptsPerPoll: 8,
+        },
+        storage: boundStorage,
+        getClient: (targetTenantId) => {
+          if (closed) return Promise.reject(new Error('IM single-daemon gateway is closed'))
+          if (targetTenantId !== config.targetTenantId) {
+            return Promise.reject(new Error(`Unconfigured tenant ${targetTenantId}`))
+          }
+          return Promise.resolve(inProcessClient)
+        },
+        listChatMembers: request => boundFeishu.listChatMembers({ ...request, requireSoleAppBot: true }),
+        sendInteractiveCard: (chatId, card, options) => boundFeishu.sendInteractiveCard(chatId, card, options),
+        sendTextMessage: request => boundFeishu.sendTextMessage(request),
+        resolveExpectedTenantId: (targetTenantId) => {
+          const fromRoute = deploymentRouteStore.getTenantState(targetTenantId)?.activeGroupRoute?.feishuTenantId
+          if (fromRoute !== undefined) return fromRoute
+          const binding = boundStorage.listBindings().find(row => (
+            row.provider === 'feishu'
+            && row.revokedAt === null
+            && row.verifiedChatType !== 'group'
+            && row.targetTenantId === targetTenantId
+            && row.appId === channelAppId
+            && !isCloudGroupChat(row.appId, row.chatId)
+            && !boundStorage.hasObservedGroupChat(row.provider, row.appId, row.tenantId, row.chatId)
+          ))
+          return binding?.tenantId
+        },
+        isGroupChat: isCloudGroupChat,
+      })
+    }
+
     ingress = new IngressService({
       maxStoredDeliveries: config.maxStoredDeliveries,
       maxPendingAdmissions: config.maxPendingAdmissions,
@@ -732,7 +890,42 @@ export async function apply(
       maxEventAgeMs: config.maxEventAgeMs,
       maxFutureSkewMs: config.maxFutureSkewMs,
       maxOutboxAttempts: config.maxOutboxAttempts,
-    }, storage, provider, sender, projectGroup, audienceLookup, undefined, privateDmVerifier, firstDmPairingIntake)
+    }, storage, provider, sender, projectGroup, audienceLookup, publicationBridge, privateDmVerifier, firstDmPairingIntake)
+    const defaultOperatorId = runtime.config.operatorIds[0]
+    ingress.attachDeploymentRouteStore(
+      deploymentRouteStore,
+      defaultOperatorId !== undefined ? { [config.targetTenantId]: defaultOperatorId } : undefined,
+    )
+    if (config.channel?.kind === 'feishu' && cloudCoordinated) {
+      ingress.attachGroupBindingChallengeIntake({
+        handleGroupBindingChallenge: async (event) => {
+          if (!botOpenId) return { handled: false }
+          if (extractGroupChallengeCode(event.text) === undefined) return { handled: false }
+          const botMentioned = classifyGroupMention(event.mentions ?? [], botOpenId) === 'bound-bot'
+          const result = await inProcessClient.consumeGroupBindingChallenge?.({
+            appId: event.appId,
+            tenantId: event.tenantId,
+            chatId: event.chatId,
+            chatType: event.chatType,
+            sender: {
+              provider: 'feishu',
+              appId: event.appId,
+              tenantId: event.tenantId,
+              family: event.senderFamily ?? 'open_id',
+              value: event.senderId,
+            },
+            ...(event.senderIds !== undefined ? { senderIds: event.senderIds } : {}),
+            botMentioned,
+            text: event.text,
+            eventId: event.eventId,
+          })
+          if (result?.matched && result.challengeId !== undefined) {
+            return { handled: true, requestId: `group-bind:${result.challengeId}`, duplicate: false }
+          }
+          return { handled: false }
+        },
+      })
+    }
 
     if (config.interactions) {
       if (!feishuChannel) throw new GatewayConfigError('Interactive card publisher requires Feishu channel')
@@ -802,8 +995,13 @@ export async function apply(
     }
 
     if (transport) {
-      await transport.start()
-      ingressConnected = true
+      if (configuredFeishuAppId !== null && feishuChannel && deploymentRouteStore.isFeishuAppReleased(configuredFeishuAppId)) {
+        feishuChannel.suspendWithoutStarting()
+        ingressConnected = false
+      } else {
+        await transport.start()
+        ingressConnected = true
+      }
     } else {
       ingressConnected = true
     }
@@ -837,7 +1035,6 @@ export async function apply(
     }
 
     if (config.dispatchIntervalMs > 0 && appReady && appExit) {
-      const hasProjectGroup = projectGroup !== undefined
       cancelReady = appReady.onReady(() => {
         if (closed || pump) return
         activateReady()
@@ -846,12 +1043,18 @@ export async function apply(
           isShuttingDown,
           dispatchIntervalMs: config.dispatchIntervalMs,
           audienceRefreshIntervalMs: config.audienceRefreshIntervalMs,
-          hasProjectGroup,
+          hasProjectGroup: () => service.hasActiveGroupRoute(),
           runPass: runIngressDispatchPass,
           dispatchPending: () => service.dispatchPending(),
           pollPending: () => {
             const activeInteractions = interactions
-            return activeInteractions ? () => activeInteractions.pollPending() : undefined
+            const activePub = publicationBridge
+            return activeInteractions === undefined && activePub === undefined
+              ? undefined
+              : async () => {
+                await activeInteractions?.pollPending()
+                await activePub?.pollPending()
+              }
           },
           syncGroupAudience: () => service.syncGroupAudience(),
           logLabel: 'IM single-daemon',

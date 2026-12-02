@@ -32,6 +32,66 @@ export {
   type ParticipantRoomRead,
   type ParticipantRoomPort,
 } from './participant-room-port.ts'
+export {
+  CLOUD_PUBLISH_PROTOCOL_VERSION,
+  CLOUD_RELEASE_MANIFEST_VERSION,
+  SUPPORTED_CLOUD_PUBLISH_PROTOCOL_VERSIONS,
+  DEFAULT_CLOUD_RELEASE_LIMITS,
+  cloudReleaseManifestSchema,
+  linuxCapabilityInventorySchema,
+  cloudReleaseValidationReportSchema,
+  negotiateCloudPublishProtocol,
+  isSafeRelativeReleasePath,
+  validateModelCredentialRefFormat,
+  detectForbiddenManifestFields,
+  classifyLocalOnlyCapability,
+  computeCloudReleaseManifestDigest,
+  createLinuxCapabilityInventory,
+  validateCloudReleaseManifest,
+  deriveCloudReleaseFromLocalAuthoring,
+  type CloudReleaseIssueCode,
+  type CloudReleaseIssue,
+  type CloudModelRoute,
+  type CloudSkillRequirement,
+  type CloudAudiencePerson,
+  type CloudReleaseFileEntry,
+  type CloudReleaseSeat,
+  type CloudDesiredAudience,
+  type CloudReleaseDispatchTarget,
+  type CloudReleaseManifest,
+  type LinuxCapabilityInventory,
+  type CloudReleaseValidationReport,
+  type AuthoredEmployeeProfileLike,
+  type AuthoredTeamSeatLike,
+  type AuthoredStandingTeamLike,
+  type SeatPublishOverride,
+  type DeriveCloudReleaseInput,
+  type DerivedCloudRelease,
+} from './cloud-release.ts'
+export {
+  isSupportedStandingTeamId,
+  SUPPORTED_STANDING_TEAM_IDS,
+  STANDING_TEAM_DEFINITIONS,
+  type SupportedStandingTeamId,
+} from './dispatch-target.ts'
+export {
+  RemoteResidentAdminClient,
+  ResidentAdminClientError,
+  residentAdminRemoteConfigSchema,
+  type ResidentAdminRemoteRawConfig,
+  type ResidentAdminRemoteConfig,
+  type ResidentAdminInspectSnapshot,
+} from './admin-client.ts'
+export type {
+  ActiveDeploymentState,
+  BoundFeishuGroupRoute,
+  CloudAuditLogEntry,
+  CloudFeishuListenerSnapshot,
+  DeploymentRevisionRecord,
+  RedactedGroupBindingChallenge,
+  ReleasedFeishuAppRecord,
+} from './cloud-deployment-store.ts'
+export type { VerifiedPerson } from './person-identity.ts'
 export type { NormalizedFeishuCardAction } from './feishu-normalizer.ts'
 export type { FeishuEventDispatcherLike } from './feishu-transport.ts'
 import { FeishuTransport, type FeishuTransportDependencies } from './feishu-transport.ts'

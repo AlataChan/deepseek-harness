@@ -1,5 +1,6 @@
 [Unit]
 Description=DeepSeek Harness IM ingress
+After=systemd-tmpfiles-setup.service
 
 [Service]
 User=dsh-im-ingress
@@ -19,7 +20,7 @@ CPUQuotaPeriodSec=100ms
 NoNewPrivileges=yes
 PrivateTmp=yes
 ProtectSystem=strict
-ReadWritePaths=/var/lib/dsh-im/ingress
+ReadWritePaths=/var/lib/dsh-im/ingress -/run/dsh-im-routes
 StandardError=journal
 
 [Install]

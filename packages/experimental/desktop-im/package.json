@@ -27,6 +27,9 @@
     },
     "./participant-room-types": {
       "types": "./lib/types/participant-room-store.d.ts"
+    },
+    "./cloud-publish-types": {
+      "types": "./lib/types/cloud-publish-schema.d.ts"
     }
   },
   "files": [

@@ -28,6 +28,8 @@ Save or confirm settings, optionally run `Test platform connection`, then explic
 
 Keep the desktop running while connected. Disable closes admission, cancels owned Agent work and awaits disposal. An enabled choice restores on relaunch; failed startup remains visible as an error. Pairing challenges stay strictly in memory with a configurable `pairingTimeoutMs` lifetime and close their transient socket on match, expiry, cancel, replacement, or Host shutdown; existing saved settings are preserved when pairing is abandoned or fails. The existing credential provider stores secrets, while configuration reads return only presence. No secret, challenge code, message body, or DingTalk webhook URL is written to the connection JSON.
 
+Settings → IM integrations also exposes the resident cloud publishing panel for locally authored employees and supported standing teams (`document`, `case`, `comms`). Configure the pinned Linux TLS 1.3 admin endpoint, negotiate protocol and live Linux capabilities before sending the single-use bootstrap secret (storing the resulting tenant admin bearer token only in Desktop Host credentials), run local preflight and independent Linux validation, optionally strip local-only capabilities for the cloud revision, stage and activate or roll back revisions with compare-and-swap, transfer local Feishu App ID ownership (cancelling local pairing and stopping the local listener before cloud group binding), and complete guided single-use Feishu group binding challenges.
+
 <a id="understand-the-implementation"></a>
 ## Understand the implementation
 
@@ -51,6 +53,14 @@ The Participant Room Host uses the optional `ctx.imParticipantRoom` port when th
 | `ParticipantRoomEndpointInput` | TLS endpoint and optional certificate, fingerprint and timeout |
 | `ParticipantRoomStatus` | Endpoint configuration, paired connection and selected task |
 | `DesktopParticipantRoomRead` | Authorized task view, pairing prompt or access status |
+| `ResidentAdminStatus` | Non-secret Linux resident admin endpoint, enrollment, capability, and local Feishu ownership status |
+| `PublishCandidate` | Locally authored employee or standing team candidate with roster support and local-only dependency summary |
+| `CloudPreflightResult` | Derived portable release manifest, desktop preflight report, applied remediations, and inventory source |
+| `CloudStageResult` | Staged Linux revision record, Linux validation report, and idempotent replay flag |
+| `CloudActivateResult` | CAS-activated or rolled-back Linux revision and active generation state |
+| `CloudInspectResult` | Redacted Linux resident service snapshot with revisions, bound routes, challenges, and audit entries |
+| `CloudGroupBindingBeginResult` | Short-lived single-use guided Feishu group binding challenge and copyable code |
+| `CloudGroupBindingConfirmResult` | Confirmed Feishu group route record and settled challenge status |
 
 <a id="model-experience"></a>
 ## Model Experience
@@ -66,6 +76,7 @@ None from settings operations; the IM delivery service and selected Agent preset
 <a id="known-limitations-and-deferred-work"></a>
 
 - This is a single-user desktop connection, not the Linux systemd multi-tenant deployment. Guided pairing captures the exact platform IDs locally without guessing display names or requesting extra contact scopes, while manual setup remains available for managed or scripted setups. The first desktop integration supports one authorized private-chat/user tuple per channel. Local desktop settings cannot detect every external resident listener connected under the same App ID. The generic card registry uses the same Feishu connection; optional question features register their own consumers without changing free-text routing. Existing tool approval policy still applies. Real Feishu/DingTalk app permissions, subscriptions and end-to-end private-message round trips require an authorized live test application; keyless normalizer, transport, RPC, and WebKit fixture tests do not establish live platform qualification.
+- Cloud publishing from Settings → IM integrations covers desktop preflight, independent Linux TLS 1.3 validation, staged revisions, CAS activation and rollback, local Feishu App ID ownership transfer, and guided single-use group binding challenges in keyless unit, RPC, and UI tests. Fresh Linux multi-UID deployment, container delivery, installed macOS DMG and Windows EXE verification, live Feishu group delivery, and cloud-to-local artifact import remain separate gates.
 
 <a id="dev-note"></a>
 ### Dev Note

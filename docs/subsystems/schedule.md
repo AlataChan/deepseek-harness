@@ -644,6 +644,15 @@ Shared management service; reads, deletion, and timing edits never activate a Se
 `sessionPersistence` is a load-order requirement rather than a directly called service: a delivery commits only when `ctx.sessions.flush()` reports that a `session/flush` listener participated, and the persistence backend providing this service is the plugin that registers that listener.
 
 ```ts cordis-catalog
+/**
+ * Register an external occurrence dispatcher for tasks tagged with `dispatcherId`.
+ * Recomputes timers immediately so overdue tasks bound to this dispatcher wake up.
+ * @param dispatcherId - Trimmed non-empty dispatcher namespace.
+ * @param dispatcher - Callback delivering each due occurrence and returning its receipt.
+ * @returns Disposer unregistering this dispatcher.
+ */
+registerOccurrenceDispatcher(dispatcherId: string, dispatcher: ScheduleOccurrenceDispatcher): () => void
+
 /** Create a task for a human caller without manufacturing an acting Session.
  * @param request - Content, timing, and optional destination.
  * @param signal - Cancellation before persistence.
