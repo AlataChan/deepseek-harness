@@ -1,0 +1,25 @@
+# Bilingual-pair consistency record for 2026-12-02-octopus-cloud-onboarding-and-member-publishing.md (docs/i18n/README.md): per heading
+# section, a hash of its English and Chinese blocks outside code blocks and generated regions.
+# After editing either side, bring the other along and re-record with:
+#   pnpm run verify-translation-pairing --write docs/plans/2026-12-02-octopus-cloud-onboarding-and-member-publishing.md
+/octopus-cloud-setup-organization-roles-and-employee-publishing:
+  en: 8040d68827704d02
+  zh: 3625b03d47eb2185
+/octopus-cloud-setup-organization-roles-and-employee-publishing/scope-and-starting-point:
+  en: 931e453f7fcf4f9d
+  zh: 4fd3bb0cba7eb960
+/octopus-cloud-setup-organization-roles-and-employee-publishing/three-entry-points-in-one-desktop-app:
+  en: 8141036da0b3ab84
+  zh: ee7f28efdaa9d9ea
+/octopus-cloud-setup-organization-roles-and-employee-publishing/membership-and-permissions:
+  en: fce210b6ad1fb301
+  zh: 89e9e35e4c369c35
+/octopus-cloud-setup-organization-roles-and-employee-publishing/restricted-ssh-installation:
+  en: 113a8fba5d25c0c2
+  zh: f181c49083ee4c4e
+/octopus-cloud-setup-organization-roles-and-employee-publishing/review-a-release-and-connect-feishu:
+  en: c08670db311e65ff
+  zh: 0dcc4839714423eb
+/octopus-cloud-setup-organization-roles-and-employee-publishing/delivery-order-and-pilot-acceptance:
+  en: 104e042d13e08eb3
+  zh: 0e613de186442926
