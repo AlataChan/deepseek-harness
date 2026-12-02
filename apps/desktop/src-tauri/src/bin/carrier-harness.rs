@@ -19,6 +19,10 @@ struct HarnessConfirmationDriver {
 }
 
 impl ConfirmationDriver for HarnessConfirmationDriver {
+    fn is_available(&self) -> bool {
+        true
+    }
+
     fn confirm(&self, _spec: &AdminConfirmationSpec) -> Result<bool, String> {
         Ok(self.allow)
     }
@@ -330,17 +334,20 @@ fn main() {
     std::fs::create_dir_all(&config_dir).expect("create harness config dir");
     std::fs::create_dir_all(&cache_root).expect("create harness cache dir");
     let allow_confirm = std::env::var("DSH_HARNESS_CONFIRM_ADMIN").as_deref() != Ok("deny");
+    let explicit_node = std::env::var_os("DSH_DESKTOP_HARNESS_NODE").map(PathBuf::from);
     let broker = Arc::new(
         AdminBroker::with_confirmation_driver(
             &config_dir,
-            None,
-            std::env::var_os("SSH_AUTH_SOCK").map(PathBuf::from),
+            explicit_node,
             Arc::new(HarnessConfirmationDriver {
                 allow: allow_confirm,
             }),
         )
         .expect("create harness admin broker"),
     );
+    if std::env::var("DSH_HARNESS_ALLOW_SIMULATED_SIGNING_KEY").as_deref() == Ok("1") {
+        broker.set_allow_simulated_signing_key_for_harness(true);
+    }
     let shell = Arc::new(Mutex::new(DesktopShell::new(
         config_dir,
         cache_root,

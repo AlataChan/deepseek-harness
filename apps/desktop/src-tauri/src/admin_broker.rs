@@ -189,9 +189,15 @@ pub struct RedactedAdminSessionInfo {
 }
 
 /// Secret-bearing in-memory administrator session held ONLY inside Rust heap memory.
+/// Binds the verified endpoint, CA trust anchor, and leaf certificate pin at enrollment
+/// so later privileged calls never trust WebView-supplied TLS overrides.
 #[derive(Debug, Clone)]
 struct ActiveAdminSession {
     info: RedactedAdminSessionInfo,
+    /// Verified CA certificate PEM bound when this session was established.
+    ca_cert_pem: String,
+    /// Verified leaf certificate SHA-256 hex digest bound when this session was established.
+    server_cert_sha256: String,
     /// Secret bearer token (`dsh-admsess.<id>.<secret>`). Never serialized or written to disk.
     session_token: String,
 }
@@ -333,10 +339,14 @@ pub struct AdminBrokerApiRequestArgs {
     pub tenant_id: String,
     /// Target HTTPS endpoint URL (must match the active session's bound endpoint).
     pub endpoint_url: String,
-    /// Pinned CA certificate PEM.
-    pub ca_cert_pem: String,
-    /// Pinned leaf certificate SHA-256 hex digest.
-    pub server_cert_sha256: String,
+    /// Optional CA certificate PEM; when supplied it MUST match the session-bound trust anchor.
+    /// The broker always uses its trusted in-memory session CA on the wire.
+    #[serde(default)]
+    pub ca_cert_pem: Option<String>,
+    /// Optional leaf certificate SHA-256 pin; when supplied it MUST match the session-bound pin.
+    /// The broker always uses its trusted in-memory session pin on the wire.
+    #[serde(default)]
+    pub server_cert_sha256: Option<String>,
     /// HTTPS API path on `ResidentAdminTlsServer`.
     pub path: String,
     /// Request JSON body.
@@ -393,14 +403,26 @@ pub struct SshInstallResult {
     pub rejected_unauthorized_peers: usize,
 }
 
+#[cfg(target_os = "macos")]
+extern "C" {
+    fn dsh_macos_can_evaluate_device_owner_auth() -> libc::c_int;
+    fn dsh_macos_evaluate_device_owner_auth(reason_utf8: *const libc::c_char) -> libc::c_int;
+}
+
 /// Native user-present confirmation interface.
-/// Production desktop builds ALWAYS wire `MacOsNativeConfirmationDriver`.
+/// Production desktop builds ALWAYS wire `MacOsNativeConfirmationDriver` backed by
+/// macOS `LocalAuthentication.framework` (`LAPolicyDeviceOwnerAuthentication`).
 pub trait ConfirmationDriver: Send + Sync {
+    /// Return whether OS-owned user-present confirmation is genuinely available on this host.
+    fn is_available(&self) -> bool;
     /// Present the exact bound action details to the user and return `Ok(true)` only on explicit confirmation.
     fn confirm(&self, spec: &AdminConfirmationSpec) -> Result<bool, String>;
 }
 
-/// Production macOS native modal confirmation dialog using `/usr/bin/osascript`.
+/// Production macOS native confirmation driver backed by `LocalAuthentication.framework`
+/// (`LAPolicyDeviceOwnerAuthentication`: Touch ID / Apple Watch / secure macOS login password sheet).
+/// Unlike AppleScript dialogs (`osascript`), `LocalAuthentication` is enforced by the macOS secure
+/// system agent and blocks programmatic clicks from authorized Accessibility / AppleEvents automation.
 #[derive(Debug, Default)]
 pub struct MacOsNativeConfirmationDriver;
 
@@ -451,78 +473,67 @@ impl MacOsNativeConfirmationDriver {
 
 impl ConfirmationDriver for MacOsNativeConfirmationDriver {
     #[cfg(target_os = "macos")]
+    fn is_available(&self) -> bool {
+        // SAFETY: pure Objective-C LAContext capability query with no pointer arguments.
+        unsafe { dsh_macos_can_evaluate_device_owner_auth() == 1 }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn is_available(&self) -> bool {
+        false
+    }
+
+    #[cfg(target_os = "macos")]
     fn confirm(&self, spec: &AdminConfirmationSpec) -> Result<bool, String> {
         let prompt = Self::format_prompt(spec);
-        let script = r#"
-on run argv
-  set promptText to item 1 of argv
-  set confirmButton to "确认执行"
-  set cancelButton to "取消"
-  set dialogResult to display dialog promptText with title "小绿鲸 · 管理员操作确认" buttons {cancelButton, confirmButton} default button cancelButton with icon caution
-  if button returned of dialogResult is confirmButton then
-    return "CONFIRMED"
-  end if
-  return "CANCELLED"
-end run
-"#;
-        let mut cmd = Command::new("/usr/bin/osascript");
-        cmd.env_clear()
-            .env("PATH", "/usr/bin:/bin")
-            .arg("-e")
-            .arg(script)
-            .arg("--")
-            .arg(&prompt)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        hide_child_console(&mut cmd);
-        let output = cmd
-            .output()
-            .map_err(|err| format!("ISOLATION_UNAVAILABLE: native macOS confirmation failed to launch: {err}"))?;
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            if stderr.contains("-128") || stderr.contains("User canceled") {
-                return Ok(false);
-            }
-            return Err(format!("ADMIN_CONFIRMATION_FAILED: {}", stderr.trim()));
+        let c_reason = std::ffi::CString::new(prompt)
+            .map_err(|_| "ADMIN_CONFIRMATION_FAILED: prompt contains NUL byte".to_string())?;
+        // SAFETY: `c_reason` is a valid NUL-terminated UTF-8 string for the duration of the synchronous call.
+        let status = unsafe { dsh_macos_evaluate_device_owner_auth(c_reason.as_ptr()) };
+        match status {
+            1 => Ok(true),
+            0 => Ok(false),
+            _ => Err(
+                "ISOLATION_UNAVAILABLE: macOS LocalAuthentication (Touch ID / secure device owner password) is unavailable in this session"
+                    .into(),
+            ),
         }
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        Ok(stdout.trim() == "CONFIRMED")
     }
 
     #[cfg(not(target_os = "macos"))]
     fn confirm(&self, _spec: &AdminConfirmationSpec) -> Result<bool, String> {
-        Err("ISOLATION_UNAVAILABLE: native user-present administrator confirmation is unavailable on this platform".into())
+        Err("ISOLATION_UNAVAILABLE: native OS user-present administrator confirmation is unavailable on this platform".into())
     }
 }
 
 /// Core native administrator broker owned by the Tauri desktop window process.
 pub struct AdminBroker {
     broker_dir: PathBuf,
+    /// Authenticated bundled Node executable supplied exclusively by the native app bundle.
+    /// NEVER populated from `PATH` or WebView/user runtime configuration.
     node_path: Mutex<Option<PathBuf>>,
-    captured_upstream_auth_sock: Option<PathBuf>,
     sessions: Mutex<HashMap<String, ActiveAdminSession>>,
     confirmation: Arc<dyn ConfirmationDriver>,
     force_isolation_unavailable: AtomicBool,
+    #[cfg(any(test, feature = "harness"))]
+    allow_simulated_signing_key: AtomicBool,
 }
 
 impl AdminBroker {
     /// Construct a new native broker rooted at `<config_dir>/admin-broker`.
-    /// Captures the process's initial `SSH_AUTH_SOCK` once (before the companion strips it).
-    pub fn new(config_dir: &Path, node_path: Option<PathBuf>) -> Result<Self, String> {
+    /// Never inherits ambient `SSH_AUTH_SOCK` or `PATH` Node executables.
+    pub fn new(config_dir: &Path, bundled_node_path: Option<PathBuf>) -> Result<Self, String> {
         Self::with_confirmation_driver(
             config_dir,
-            node_path,
-            std::env::var_os("SSH_AUTH_SOCK").map(PathBuf::from),
+            bundled_node_path,
             Arc::new(MacOsNativeConfirmationDriver),
         )
     }
 
-    /// Construct a native broker with an explicit upstream SSH agent path and confirmation driver.
+    /// Construct a native broker with an explicit authenticated Node path and confirmation driver.
     pub fn with_confirmation_driver(
         config_dir: &Path,
-        node_path: Option<PathBuf>,
-        captured_upstream_auth_sock: Option<PathBuf>,
+        bundled_node_path: Option<PathBuf>,
         confirmation: Arc<dyn ConfirmationDriver>,
     ) -> Result<Self, String> {
         let broker_dir = config_dir.join("admin-broker");
@@ -531,26 +542,29 @@ impl AdminBroker {
         set_private_dir_mode(&broker_dir)?;
         Ok(Self {
             broker_dir,
-            node_path: Mutex::new(node_path),
-            captured_upstream_auth_sock,
+            node_path: Mutex::new(bundled_node_path),
             sessions: Mutex::new(HashMap::new()),
             confirmation,
             force_isolation_unavailable: AtomicBool::new(false),
+            #[cfg(any(test, feature = "harness"))]
+            allow_simulated_signing_key: AtomicBool::new(false),
         })
     }
 
-    /// Update the discovered Node binary path used for isolated TLS 1.3 pinned HTTPS transport.
-    pub fn set_node_path(&self, path: PathBuf) {
-        if let Ok(mut guard) = self.node_path.lock() {
-            *guard = Some(path);
-        }
-    }
-
-    /// Test helper: force platform isolation check to report unavailable so fail-closed paths can be verified.
+    /// Test/harness helper: force platform isolation check to report unavailable so fail-closed paths can be verified.
     #[cfg(any(test, feature = "harness"))]
     pub fn set_force_isolation_unavailable(&self, unavailable: bool) {
         self.force_isolation_unavailable
             .store(unavailable, Ordering::SeqCst);
+    }
+
+    /// Test/harness helper ONLY (compile-time excluded from release builds): permit ephemeral
+    /// software SSH test keys through the `LOCAL_PEERPID` proxy when no physical FIDO2/Secure-Enclave
+    /// hardware token is attached during automated Docker `sshd` qualification.
+    #[cfg(any(test, feature = "harness"))]
+    pub fn set_allow_simulated_signing_key_for_harness(&self, allow: bool) {
+        self.allow_simulated_signing_key
+            .store(allow, Ordering::SeqCst);
     }
 
     /// Dedicated broker-owned `known_hosts` file path (`0600`).
@@ -558,8 +572,12 @@ impl AdminBroker {
         self.broker_dir.join("admin_known_hosts")
     }
 
-    /// Actively probe OS-level administrator isolation (kernel peer-PID gate + SSH/confirmation binaries).
-    /// Fails closed whenever kernel peer identity or native confirmation cannot be verified.
+    /// Actively probe OS-level administrator isolation:
+    /// 1. macOS host with `/usr/bin/ssh`
+    /// 2. Kernel `LOCAL_PEERPID` peer-identity verification
+    /// 3. Authenticated bundled Node executable for TLS 1.3 leaf-pinned transport (no `PATH` fallback)
+    /// 4. Native OS `LocalAuthentication.framework` user-present confirmation availability
+    /// Fails closed (`ISOLATION_UNAVAILABLE`) whenever any requirement is missing.
     pub fn isolation_status(&self) -> AdminIsolationStatus {
         let platform = std::env::consts::OS.to_string();
         if self.force_isolation_unavailable.load(Ordering::SeqCst) {
@@ -575,13 +593,36 @@ impl AdminBroker {
 
         #[cfg(target_os = "macos")]
         {
-            if !Path::new("/usr/bin/ssh").is_file() || !Path::new("/usr/bin/osascript").is_file() {
+            if !Path::new("/usr/bin/ssh").is_file() {
                 return AdminIsolationStatus {
                     isolated: false,
                     platform,
                     mechanism: None,
                     code: Some("ISOLATION_UNAVAILABLE".into()),
-                    reason: Some("Required macOS OpenSSH or native confirmation binary is missing".into()),
+                    reason: Some("Required macOS OpenSSH binary (/usr/bin/ssh) is missing".into()),
+                    verified_peer_pid: None,
+                };
+            }
+            if let Err(reason) = self.resolve_authenticated_node_binary() {
+                return AdminIsolationStatus {
+                    isolated: false,
+                    platform,
+                    mechanism: None,
+                    code: Some("ISOLATION_UNAVAILABLE".into()),
+                    reason: Some(reason),
+                    verified_peer_pid: None,
+                };
+            }
+            if !self.confirmation.is_available() {
+                return AdminIsolationStatus {
+                    isolated: false,
+                    platform,
+                    mechanism: None,
+                    code: Some("ISOLATION_UNAVAILABLE".into()),
+                    reason: Some(
+                        "Native macOS LocalAuthentication (Touch ID / secure device owner password) is unavailable in this session; use IT host installation and invitation-based connection"
+                            .into(),
+                    ),
                     verified_peer_pid: None,
                 };
             }
@@ -589,7 +630,9 @@ impl AdminBroker {
                 Ok(pid) => AdminIsolationStatus {
                     isolated: true,
                     platform,
-                    mechanism: Some("macos_native_broker_local_peerpid_and_osascript".into()),
+                    mechanism: Some(
+                        "macos_native_broker_local_peerpid_local_auth_and_hardware_sk_ssh".into(),
+                    ),
                     code: None,
                     reason: None,
                     verified_peer_pid: Some(pid),
@@ -1045,6 +1088,7 @@ impl AdminBroker {
             .and_then(Value::as_u64)
             .ok_or_else(|| "ADMIN_SESSION_EXCHANGE_FAILED: missing registerGeneration".to_string())?;
 
+        let canonical_pin = args.server_cert_sha256.trim().to_ascii_lowercase();
         let info = RedactedAdminSessionInfo {
             session_id,
             tenant_id: tenant_id.clone(),
@@ -1065,6 +1109,8 @@ impl AdminBroker {
                 tenant_id,
                 ActiveAdminSession {
                     info: info.clone(),
+                    ca_cert_pem: args.ca_cert_pem.clone(),
+                    server_cert_sha256: canonical_pin,
                     session_token,
                 },
             );
@@ -1093,17 +1139,22 @@ impl AdminBroker {
         })?;
         validate_confirmation_binding(&args.path, &args.body, spec)?;
 
-        let active = self.get_bound_session(&args.tenant_id, &args.endpoint_url)?;
+        let active = self.get_bound_session(
+            &args.tenant_id,
+            &args.endpoint_url,
+            args.ca_cert_pem.as_deref(),
+            args.server_cert_sha256.as_deref(),
+        )?;
         let confirmed = self.confirmation.confirm(spec)?;
         if !confirmed {
             return Err("ADMIN_CONFIRMATION_CANCELLED: administrator cancelled the native confirmation prompt".into());
         }
 
         let response = self.tls13_pinned_post(
-            &args.endpoint_url,
+            &active.info.endpoint_url,
             &args.path,
-            &args.ca_cert_pem,
-            &args.server_cert_sha256,
+            &active.ca_cert_pem,
+            &active.server_cert_sha256,
             Some(&format!("Bearer {}", active.session_token)),
             &args.body,
         )?;
@@ -1130,12 +1181,17 @@ impl AdminBroker {
                 args.path
             ));
         }
-        let active = self.get_bound_session(&args.tenant_id, &args.endpoint_url)?;
-        let response = self.tls13_pinned_post(
+        let active = self.get_bound_session(
+            &args.tenant_id,
             &args.endpoint_url,
+            args.ca_cert_pem.as_deref(),
+            args.server_cert_sha256.as_deref(),
+        )?;
+        let response = self.tls13_pinned_post(
+            &active.info.endpoint_url,
             &args.path,
-            &args.ca_cert_pem,
-            &args.server_cert_sha256,
+            &active.ca_cert_pem,
+            &active.server_cert_sha256,
             Some(&format!("Bearer {}", active.session_token)),
             &args.body,
         )?;
@@ -1147,6 +1203,8 @@ impl AdminBroker {
         &self,
         tenant_id: &str,
         endpoint_url: &str,
+        supplied_ca_pem: Option<&str>,
+        supplied_cert_pin: Option<&str>,
     ) -> Result<ActiveAdminSession, String> {
         let guard = self
             .sessions
@@ -1161,6 +1219,22 @@ impl AdminBroker {
                 "ADMIN_SESSION_ENDPOINT_MISMATCH: target endpoint does not match verified administrator session"
                     .into(),
             );
+        }
+        if let Some(ca) = supplied_ca_pem.filter(|s| !s.trim().is_empty()) {
+            if ca.trim() != active.ca_cert_pem.trim() {
+                return Err(
+                    "ADMIN_SESSION_TLS_PIN_MISMATCH: caller CA certificate does not match verified session trust anchor"
+                        .into(),
+                );
+            }
+        }
+        if let Some(pin) = supplied_cert_pin.filter(|s| !s.trim().is_empty()) {
+            if pin.trim().to_ascii_lowercase() != active.server_cert_sha256 {
+                return Err(
+                    "ADMIN_SESSION_TLS_PIN_MISMATCH: caller leaf certificate pin does not match verified session"
+                        .into(),
+                );
+            }
         }
         Ok(active)
     }
@@ -1230,11 +1304,93 @@ impl AdminBroker {
         remote_command: &str,
         timeout: Duration,
     ) -> Result<(String, String, i32, usize), String> {
-        let proxy = SshSigningProxy::start(
-            identity_path,
-            self.captured_upstream_auth_sock.as_deref(),
-        )?;
+        let Some(id_path) = identity_path else {
+            return Err(
+                "ISOLATION_UNAVAILABLE: ambient SSH_AUTH_SOCK agents are not isolated from same-user agent processes; configure a hardware/OS user-presence SSH key (sk-ssh-ed25519@openssh.com or sk-ecdsa-sha2-nistp256@openssh.com) or use IT host installation and invitation-based connection"
+                    .into(),
+            );
+        };
+
+        let key_kind = validate_ssh_signing_identity_file(id_path)?;
+        let use_direct_hardware_sk = matches!(key_kind, QualifiedSshSigningKeyKind::HardwareUserPresenceSk);
+
+        #[cfg(any(test, feature = "harness"))]
+        let harness_simulated_allowed = self.allow_simulated_signing_key.load(Ordering::SeqCst);
+        #[cfg(not(any(test, feature = "harness")))]
+        let harness_simulated_allowed = false;
+
+        if !use_direct_hardware_sk && !harness_simulated_allowed {
+            return Err(
+                "ISOLATION_UNAVAILABLE: ordinary same-user-readable software SSH key files cannot be isolated from same-user local agent processes; configure a hardware/Secure-Enclave FIDO2 user-presence SSH key (sk-ssh-ed25519@openssh.com or sk-ecdsa-sha2-nistp256@openssh.com) or use IT host installation and invitation-based connection"
+                    .into(),
+            );
+        }
+
         let known_hosts = self.known_hosts_path();
+
+        if use_direct_hardware_sk {
+            // Hardware/OS user-presence FIDO2/Secure-Enclave key handle: invoke `/usr/bin/ssh`
+            // directly with `IdentityAgent=none` and `IdentitiesOnly=yes` (ZERO same-UID ssh-agent).
+            let (tmp_dir, home_dir) = create_short_private_socket_dir("h")?;
+            let mut cmd = Command::new("/usr/bin/ssh");
+            cmd.env_clear()
+                .env("PATH", "/usr/bin:/bin")
+                .env("HOME", &home_dir)
+                .arg("-p")
+                .arg(port.to_string())
+                .arg("-i")
+                .arg(id_path)
+                .arg("-o")
+                .arg("IdentityAgent=none")
+                .arg("-o")
+                .arg("IdentitiesOnly=yes")
+                .arg("-o")
+                .arg("BatchMode=yes")
+                .arg("-o")
+                .arg("ControlMaster=no")
+                .arg("-o")
+                .arg("ControlPath=none")
+                .arg("-o")
+                .arg("ControlPersist=no")
+                .arg("-o")
+                .arg("ForwardAgent=no")
+                .arg("-o")
+                .arg("ForwardX11=no")
+                .arg("-o")
+                .arg("ClearAllForwardings=yes")
+                .arg("-o")
+                .arg("PermitLocalCommand=no")
+                .arg("-o")
+                .arg("RequestTTY=no")
+                .arg("-o")
+                .arg("StrictHostKeyChecking=yes")
+                .arg("-o")
+                .arg(format!("UserKnownHostsFile={}", known_hosts.display()))
+                .arg("-o")
+                .arg("ConnectTimeout=15")
+                .arg("-o")
+                .arg("ServerAliveInterval=10")
+                .arg("-o")
+                .arg("ServerAliveCountMax=3")
+                .arg(format!("{ssh_user}@{host}"))
+                .arg(remote_command)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            hide_child_console(&mut cmd);
+
+            let child = cmd
+                .spawn()
+                .map_err(|err| format!("SSH_SPAWN_FAILED: {err}"))?;
+            let result = wait_child_with_timeout_draining(child, timeout)
+                .map(|(stdout, stderr, code)| (stdout, stderr, code, 0usize));
+            let _ = fs::remove_dir_all(&tmp_dir);
+            return result;
+        }
+
+        // Harness-only simulated software key path (compile-time excluded from release builds):
+        // exercises the kernel `LOCAL_PEERPID` signing proxy against real OpenSSH `sshd`.
+        let proxy = SshSigningProxy::start(Some(id_path), None)?;
         let mut cmd = Command::new("/usr/bin/ssh");
         cmd.env_clear()
             .env("PATH", "/usr/bin:/bin")
@@ -1279,38 +1435,15 @@ impl AdminBroker {
             .stderr(Stdio::piped());
         hide_child_console(&mut cmd);
 
-        let mut child = cmd
+        let child = cmd
             .spawn()
             .map_err(|err| format!("SSH_SPAWN_FAILED: {err}"))?;
-        // Authorize ONLY this exact spawned ssh child PID on the signing socket proxy!
         proxy.authorize_pid(child.id());
 
-        let deadline = SystemTime::now() + timeout;
-        loop {
-            if let Some(status) = child
-                .try_wait()
-                .map_err(|err| format!("SSH_WAIT_FAILED: {err}"))?
-            {
-                let mut stdout = String::new();
-                let mut stderr = String::new();
-                if let Some(mut out) = child.stdout.take() {
-                    let _ = out.read_to_string(&mut stdout);
-                }
-                if let Some(mut err_stream) = child.stderr.take() {
-                    let _ = err_stream.read_to_string(&mut stderr);
-                }
-                let rejected = proxy.rejected_unauthorized_peers();
-                drop(proxy);
-                return Ok((stdout, stderr, status.code().unwrap_or(1), rejected));
-            }
-            if SystemTime::now() >= deadline {
-                let _ = child.kill();
-                let _ = child.wait();
-                drop(proxy);
-                return Err("SSH_TIMEOUT: remote SSH operation exceeded deadline".into());
-            }
-            thread::sleep(Duration::from_millis(20));
-        }
+        let result = wait_child_with_timeout_draining(child, timeout);
+        let rejected = proxy.rejected_unauthorized_peers();
+        drop(proxy);
+        result.map(|(stdout, stderr, code)| (stdout, stderr, code, rejected))
     }
 
     #[cfg(not(unix))]
@@ -1326,22 +1459,54 @@ impl AdminBroker {
         Err("ISOLATION_UNAVAILABLE: kernel peer-PID SSH signing isolation requires Unix".into())
     }
 
-    fn resolve_node_binary(&self) -> Result<PathBuf, String> {
-        if let Ok(guard) = self.node_path.lock() {
-            if let Some(path) = guard.as_ref() {
-                if path.is_file() {
-                    return Ok(path.clone());
-                }
+    /// Resolve ONLY the explicitly authenticated bundled Node binary path.
+    /// NEVER searches `PATH` or accepts group/world-writable executables.
+    fn resolve_authenticated_node_binary(&self) -> Result<PathBuf, String> {
+        let guard = self
+            .node_path
+            .lock()
+            .map_err(|err| format!("ISOLATION_UNAVAILABLE: node path lock poisoned: {err}"))?;
+        let Some(path) = guard.as_ref() else {
+            return Err(
+                "ISOLATION_UNAVAILABLE: authenticated bundled TLS transport executable is not configured (PATH fallback disabled)"
+                    .into(),
+            );
+        };
+        if !path.is_absolute() {
+            return Err(
+                "ISOLATION_UNAVAILABLE: authenticated bundled TLS transport executable must be an absolute path"
+                    .into(),
+            );
+        }
+        let canonical = fs::canonicalize(path).map_err(|err| {
+            format!("ISOLATION_UNAVAILABLE: authenticated bundled TLS transport executable is inaccessible: {err}")
+        })?;
+        let meta = fs::metadata(&canonical).map_err(|err| {
+            format!("ISOLATION_UNAVAILABLE: unable to stat bundled TLS transport executable: {err}")
+        })?;
+        if !meta.is_file() {
+            return Err(
+                "ISOLATION_UNAVAILABLE: authenticated bundled TLS transport path is not a regular file"
+                    .into(),
+            );
+        }
+        #[cfg(unix)]
+        {
+            let mode = meta.permissions().mode();
+            if (mode & 0o111) == 0 {
+                return Err(
+                    "ISOLATION_UNAVAILABLE: authenticated bundled TLS transport binary is not executable"
+                        .into(),
+                );
+            }
+            if (mode & 0o002) != 0 {
+                return Err(
+                    "ISOLATION_UNAVAILABLE: bundled TLS transport binary is world-writable"
+                        .into(),
+                );
             }
         }
-        let path_env = std::env::var("PATH").unwrap_or_default();
-        for dir in std::env::split_paths(&path_env) {
-            let candidate = dir.join(if cfg!(windows) { "node.exe" } else { "node" });
-            if candidate.is_file() {
-                return Ok(candidate);
-            }
-        }
-        Err("TLS_TRANSPORT_UNAVAILABLE: bundled or PATH Node 24 runtime not found".into())
+        Ok(canonical)
     }
 
     fn tls13_pinned_post(
@@ -1353,7 +1518,7 @@ impl AdminBroker {
         authorization: Option<&str>,
         body: &Value,
     ) -> Result<AdminBrokerApiResponse, String> {
-        let node = self.resolve_node_binary()?;
+        let node = self.resolve_authenticated_node_binary()?;
         let mut cmd = Command::new(node);
         cmd.env_clear()
             .env("PATH", "/usr/bin:/bin")
@@ -2000,6 +2165,169 @@ fn set_private_file_mode(_path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Wait for a spawned child process up to `timeout` while concurrently draining stdout/stderr
+/// on dedicated threads so outputs exceeding the OS 64KB pipe buffer can never deadlock.
+#[cfg(unix)]
+fn wait_child_with_timeout_draining(
+    mut child: Child,
+    timeout: Duration,
+) -> Result<(String, String, i32), String> {
+    let stdout_handle = child.stdout.take().map(|mut stream| {
+        thread::spawn(move || {
+            let mut buf = String::new();
+            let _ = stream.read_to_string(&mut buf);
+            buf
+        })
+    });
+    let stderr_handle = child.stderr.take().map(|mut stream| {
+        thread::spawn(move || {
+            let mut buf = String::new();
+            let _ = stream.read_to_string(&mut buf);
+            buf
+        })
+    });
+    let deadline = SystemTime::now() + timeout;
+    loop {
+        if let Some(status) = child
+            .try_wait()
+            .map_err(|err| format!("SSH_WAIT_FAILED: {err}"))?
+        {
+            let stdout = stdout_handle
+                .and_then(|h| h.join().ok())
+                .unwrap_or_default();
+            let stderr = stderr_handle
+                .and_then(|h| h.join().ok())
+                .unwrap_or_default();
+            return Ok((stdout, stderr, status.code().unwrap_or(1)));
+        }
+        if SystemTime::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = stdout_handle.map(|h| h.join());
+            let _ = stderr_handle.map(|h| h.join());
+            return Err("SSH_TIMEOUT: remote SSH operation exceeded deadline".into());
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Classification of an SSH identity file inspected by the native broker before use.
+#[cfg(unix)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QualifiedSshSigningKeyKind {
+    /// Hardware FIDO2 or macOS Secure-Enclave user-presence key (`sk-ssh-ed25519@openssh.com` / `sk-ecdsa-sha2-nistp256@openssh.com`).
+    HardwareUserPresenceSk,
+    /// Ordinary software private key (rejected in production builds; allowed only under test/harness simulation).
+    SoftwareKey,
+}
+
+#[cfg(unix)]
+fn read_ssh_string<'a>(slice: &'a [u8], cursor: &mut usize) -> Option<&'a [u8]> {
+    if *cursor + 4 > slice.len() {
+        return None;
+    }
+    let len = u32::from_be_bytes([
+        slice[*cursor],
+        slice[*cursor + 1],
+        slice[*cursor + 2],
+        slice[*cursor + 3],
+    ]) as usize;
+    *cursor += 4;
+    if *cursor + len > slice.len() {
+        return None;
+    }
+    let out = &slice[*cursor..*cursor + len];
+    *cursor += len;
+    Some(out)
+}
+
+/// Inspect an OpenSSH private key file on disk, enforcing strict POSIX permissions (`0600`, non-symlink)
+/// and parsing the OpenSSH v1 binary header to classify whether it is a hardware/OS user-presence
+/// `sk-*` key handle or an ordinary software private key.
+#[cfg(unix)]
+pub fn validate_ssh_signing_identity_file(path: &Path) -> Result<QualifiedSshSigningKeyKind, String> {
+    let meta = fs::symlink_metadata(path).map_err(|err| {
+        format!("SSH_IDENTITY_NOT_FOUND: key file '{}' is inaccessible: {err}", path.display())
+    })?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err(format!(
+            "ISOLATION_UNAVAILABLE: SSH key '{}' must be a regular non-symlink file",
+            path.display()
+        ));
+    }
+    let mode = meta.permissions().mode();
+    if (mode & 0o077) != 0 {
+        return Err(format!(
+            "ISOLATION_UNAVAILABLE: SSH key '{}' permissions 0{:o} are accessible to group/others (must be 0600)",
+            path.display(),
+            mode & 0o777
+        ));
+    }
+    let raw = fs::read_to_string(path).map_err(|err| {
+        format!("SSH_IDENTITY_UNREADABLE: failed to read '{}': {err}", path.display())
+    })?;
+    let mut b64 = String::new();
+    let mut in_body = false;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed == "-----BEGIN OPENSSH PRIVATE KEY-----" {
+            in_body = true;
+            continue;
+        }
+        if trimmed == "-----END OPENSSH PRIVATE KEY-----" {
+            break;
+        }
+        if in_body {
+            b64.push_str(trimmed);
+        }
+    }
+    if b64.is_empty() {
+        return Err("ISOLATION_UNAVAILABLE: SSH identity file is not a valid OpenSSH v1 private key".into());
+    }
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(&b64)
+        .map_err(|err| format!("ISOLATION_UNAVAILABLE: malformed OpenSSH private key base64: {err}"))?;
+    const MAGIC: &[u8] = b"openssh-key-v1\0";
+    if !decoded.starts_with(MAGIC) {
+        return Err("ISOLATION_UNAVAILABLE: unsupported SSH private key header".into());
+    }
+    let mut cursor = MAGIC.len();
+    let _cipher = read_ssh_string(&decoded, &mut cursor)
+        .ok_or_else(|| "ISOLATION_UNAVAILABLE: truncated OpenSSH key ciphername".to_string())?;
+    let _kdf = read_ssh_string(&decoded, &mut cursor)
+        .ok_or_else(|| "ISOLATION_UNAVAILABLE: truncated OpenSSH key kdfname".to_string())?;
+    let _kdf_opts = read_ssh_string(&decoded, &mut cursor)
+        .ok_or_else(|| "ISOLATION_UNAVAILABLE: truncated OpenSSH key kdfoptions".to_string())?;
+    if cursor + 4 > decoded.len() {
+        return Err("ISOLATION_UNAVAILABLE: truncated OpenSSH key count".into());
+    }
+    let num_keys = u32::from_be_bytes([
+        decoded[cursor],
+        decoded[cursor + 1],
+        decoded[cursor + 2],
+        decoded[cursor + 3],
+    ]);
+    cursor += 4;
+    if num_keys == 0 {
+        return Err("ISOLATION_UNAVAILABLE: OpenSSH private key contains zero keys".into());
+    }
+    let pub_blob = read_ssh_string(&decoded, &mut cursor)
+        .ok_or_else(|| "ISOLATION_UNAVAILABLE: truncated OpenSSH public key blob".to_string())?;
+    let mut pub_cursor = 0usize;
+    let key_type_bytes = read_ssh_string(pub_blob, &mut pub_cursor)
+        .ok_or_else(|| "ISOLATION_UNAVAILABLE: truncated OpenSSH public key algorithm".to_string())?;
+    let key_type = std::str::from_utf8(key_type_bytes)
+        .map_err(|_| "ISOLATION_UNAVAILABLE: non-UTF8 OpenSSH key algorithm".to_string())?;
+    if matches!(
+        key_type,
+        "sk-ssh-ed25519@openssh.com" | "sk-ecdsa-sha2-nistp256@openssh.com"
+    ) {
+        Ok(QualifiedSshSigningKeyKind::HardwareUserPresenceSk)
+    } else {
+        Ok(QualifiedSshSigningKeyKind::SoftwareKey)
+    }
+}
+
 /// Monotonic epoch seconds helper (used in audit/diagnostics).
 pub fn current_epoch_seconds() -> u64 {
     SystemTime::now()
@@ -2031,6 +2359,10 @@ mod tests {
     }
 
     impl ConfirmationDriver for ScriptedConfirmationDriver {
+        fn is_available(&self) -> bool {
+            true
+        }
+
         fn confirm(&self, spec: &AdminConfirmationSpec) -> Result<bool, String> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             if let Ok(mut guard) = self.last_spec.lock() {
@@ -2040,11 +2372,51 @@ mod tests {
         }
     }
 
+    fn make_fake_bundled_node(dir: &Path) -> PathBuf {
+        let p = dir.join("bundled-node");
+        fs::write(&p, "#!/bin/sh\nexit 0\n").expect("write fake bundled node");
+        #[cfg(unix)]
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).expect("chmod 0755");
+        p
+    }
+
+    fn build_openssh_key_with_type(key_type: &str) -> String {
+        fn push_ssh_str(buf: &mut Vec<u8>, bytes: &[u8]) {
+            buf.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
+            buf.extend_from_slice(bytes);
+        }
+        let mut pub_blob = Vec::new();
+        push_ssh_str(&mut pub_blob, key_type.as_bytes());
+        push_ssh_str(&mut pub_blob, &[1u8; 32]);
+        let mut body = Vec::new();
+        body.extend_from_slice(b"openssh-key-v1\0");
+        push_ssh_str(&mut body, b"none");
+        push_ssh_str(&mut body, b"none");
+        push_ssh_str(&mut body, b"");
+        body.extend_from_slice(&1u32.to_be_bytes());
+        push_ssh_str(&mut body, &pub_blob);
+        push_ssh_str(&mut body, &[0u8; 16]);
+        let encoded = base64::engine::general_purpose::STANDARD.encode(&body);
+        format!(
+            "-----BEGIN OPENSSH PRIVATE KEY-----\n{encoded}\n-----END OPENSSH PRIVATE KEY-----\n"
+        )
+    }
+
     #[test]
-    fn macos_isolation_status_verifies_local_peerpid_and_fails_closed_when_unavailable() {
+    fn macos_isolation_status_requires_bundled_node_and_local_peerpid_and_fails_closed() {
         let dir = tempdir().expect("tempdir");
         let driver = Arc::new(ScriptedConfirmationDriver::new(true));
-        let broker = AdminBroker::with_confirmation_driver(dir.path(), None, None, driver)
+
+        // 1. Missing authenticated bundled Node binary MUST fail closed even when PATH has `node`!
+        let unbundled = AdminBroker::with_confirmation_driver(dir.path(), None, driver.clone())
+            .expect("broker without bundled node");
+        let no_node_status = unbundled.isolation_status();
+        assert!(!no_node_status.isolated, "must fail closed without authenticated bundled node");
+        assert_eq!(no_node_status.code.as_deref(), Some("ISOLATION_UNAVAILABLE"));
+
+        // 2. With authenticated bundled Node + confirmation + macOS LOCAL_PEERPID -> isolated.
+        let fake_node = make_fake_bundled_node(dir.path());
+        let broker = AdminBroker::with_confirmation_driver(dir.path(), Some(fake_node), driver)
             .expect("broker");
 
         #[cfg(target_os = "macos")]
@@ -2055,7 +2427,7 @@ mod tests {
             assert_eq!(status.code, None);
         }
 
-        // Simulate unsupported platform / unavailable isolation -> MUST fail closed!
+        // 3. Simulate unsupported platform / unavailable isolation -> MUST fail closed!
         broker.set_force_isolation_unavailable(true);
         let degraded = broker.isolation_status();
         assert!(!degraded.isolated);
@@ -2065,14 +2437,57 @@ mod tests {
             .admin_api_request(&AdminBrokerApiRequestArgs {
                 tenant_id: "tenant-a".into(),
                 endpoint_url: "https://127.0.0.1:8444".into(),
-                ca_cert_pem: String::new(),
-                server_cert_sha256: "0".repeat(64),
+                ca_cert_pem: None,
+                server_cert_sha256: None,
                 path: "/v1/admin/deployments/inspect".into(),
                 body: json!({}),
                 confirmation: None,
             })
             .expect_err("must fail closed when isolation unavailable");
         assert!(err.contains("ISOLATION_UNAVAILABLE"), "unexpected err: {err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn production_ssh_rejects_ambient_agent_and_ordinary_software_key_and_accepts_hardware_sk_header() {
+        let dir = tempdir().expect("tempdir");
+        let fake_node = make_fake_bundled_node(dir.path());
+        let driver = Arc::new(ScriptedConfirmationDriver::new(true));
+        let broker = AdminBroker::with_confirmation_driver(dir.path(), Some(fake_node), driver)
+            .expect("broker");
+        // Production default: simulated signing key is FALSE!
+
+        // 1. Ambient SSH_AUTH_SOCK (no explicit key) MUST fail closed with ISOLATION_UNAVAILABLE!
+        let ambient_err = broker
+            .run_isolated_ssh("192.0.2.10", 22, "octopus-verify", None, "octopus-ssh-admin-verify", Duration::from_secs(5))
+            .expect_err("must reject ambient SSH_AUTH_SOCK");
+        assert!(ambient_err.contains("ISOLATION_UNAVAILABLE"), "got: {ambient_err}");
+
+        // 2. Ordinary same-user software ssh-ed25519 key file MUST fail closed in production!
+        let sw_key = dir.path().join("id_ed25519");
+        fs::write(&sw_key, build_openssh_key_with_type("ssh-ed25519")).expect("write sw key");
+        set_private_file_mode(&sw_key).expect("chmod 0600");
+        assert_eq!(
+            validate_ssh_signing_identity_file(&sw_key).expect("classify sw key"),
+            QualifiedSshSigningKeyKind::SoftwareKey
+        );
+        let sw_err = broker
+            .run_isolated_ssh("192.0.2.10", 22, "octopus-verify", Some(&sw_key), "octopus-ssh-admin-verify", Duration::from_secs(5))
+            .expect_err("must reject ordinary same-user software SSH key");
+        assert!(sw_err.contains("ISOLATION_UNAVAILABLE"), "got: {sw_err}");
+
+        // 3. Hardware/Secure-Enclave FIDO2 user-presence sk-* key classifies cleanly; world-readable rejected!
+        let sk_key = dir.path().join("id_ed25519_sk");
+        fs::write(&sk_key, build_openssh_key_with_type("sk-ssh-ed25519@openssh.com")).expect("write sk key");
+        set_private_file_mode(&sk_key).expect("chmod 0600");
+        assert_eq!(
+            validate_ssh_signing_identity_file(&sk_key).expect("classify sk key"),
+            QualifiedSshSigningKeyKind::HardwareUserPresenceSk
+        );
+        fs::set_permissions(&sk_key, fs::Permissions::from_mode(0o644)).expect("chmod 0644");
+        let perm_err = validate_ssh_signing_identity_file(&sk_key)
+            .expect_err("must reject group/world readable key");
+        assert!(perm_err.contains("ISOLATION_UNAVAILABLE"), "got: {perm_err}");
     }
 
     #[cfg(target_os = "macos")]
@@ -2163,8 +2578,9 @@ sock.on("error", () => { console.log("BYTES=0"); process.exit(0); });
     #[test]
     fn host_key_pinning_rejects_mismatched_key_without_silent_overwrite() {
         let dir = tempdir().expect("tempdir");
+        let fake_node = make_fake_bundled_node(dir.path());
         let driver = Arc::new(ScriptedConfirmationDriver::new(true));
-        let broker = AdminBroker::with_confirmation_driver(dir.path(), None, None, driver)
+        let broker = AdminBroker::with_confirmation_driver(dir.path(), Some(fake_node), driver)
             .expect("broker");
 
         let blob1 = base64::engine::general_purpose::STANDARD.encode(b"ssh-ed25519-key-one-bytes");
@@ -2194,18 +2610,20 @@ sock.on("error", () => { console.log("BYTES=0"); process.exit(0); });
     }
 
     #[test]
-    fn confirmation_binding_blocks_mismatched_revision_or_bypass_and_keeps_tokens_off_disk() {
+    fn confirmation_binding_blocks_mismatched_revision_or_bypass_and_binds_session_tls_pin() {
         let dir = tempdir().expect("tempdir");
+        let fake_node = make_fake_bundled_node(dir.path());
         let cancel_driver = Arc::new(ScriptedConfirmationDriver::new(false));
         let broker = AdminBroker::with_confirmation_driver(
             dir.path(),
-            None,
-            None,
+            Some(fake_node),
             cancel_driver.clone(),
         )
         .expect("broker");
 
         let secret_token = "dsh-admsess.sess-1.super-secret-in-ram-only";
+        let bound_ca = "-----BEGIN CERTIFICATE-----\nTRUSTED_SESSION_CA\n-----END CERTIFICATE-----";
+        let bound_pin = "a".repeat(64);
         {
             let mut guard = broker.sessions.lock().expect("lock");
             guard.insert(
@@ -2222,6 +2640,8 @@ sock.on("error", () => { console.log("BYTES=0"); process.exit(0); });
                         grant_generation: 1,
                         register_generation: 1,
                     },
+                    ca_cert_pem: bound_ca.into(),
+                    server_cert_sha256: bound_pin.clone(),
                     session_token: secret_token.into(),
                 },
             );
@@ -2240,13 +2660,27 @@ sock.on("error", () => { console.log("BYTES=0"); process.exit(0); });
             }
         }
 
+        // Tampering with CA or leaf pin from WebView MUST fail with ADMIN_SESSION_TLS_PIN_MISMATCH!
+        let pin_tamper_err = broker
+            .admin_api_request(&AdminBrokerApiRequestArgs {
+                tenant_id: "tenant-a".into(),
+                endpoint_url: "https://127.0.0.1:8444".into(),
+                ca_cert_pem: Some("-----BEGIN CERTIFICATE-----\nROGUE_CA\n-----END CERTIFICATE-----".into()),
+                server_cert_sha256: Some("b".repeat(64)),
+                path: "/v1/admin/deployments/inspect".into(),
+                body: json!({}),
+                confirmation: None,
+            })
+            .expect_err("must reject WebView-supplied CA/pin mismatch");
+        assert!(pin_tamper_err.contains("ADMIN_SESSION_TLS_PIN_MISMATCH"), "got: {pin_tamper_err}");
+
         // Calling admin_api_request on /v1/org/requests/decide MUST fail closed (cannot bypass confirmation).
         let bypass_err = broker
             .admin_api_request(&AdminBrokerApiRequestArgs {
                 tenant_id: "tenant-a".into(),
                 endpoint_url: "https://127.0.0.1:8444".into(),
-                ca_cert_pem: String::new(),
-                server_cert_sha256: "0".repeat(64),
+                ca_cert_pem: None,
+                server_cert_sha256: None,
                 path: "/v1/org/requests/decide".into(),
                 body: json!({
                     "requestId": "req-1",
@@ -2263,8 +2697,8 @@ sock.on("error", () => { console.log("BYTES=0"); process.exit(0); });
             .privileged_request(&AdminBrokerApiRequestArgs {
                 tenant_id: "tenant-a".into(),
                 endpoint_url: "https://127.0.0.1:8444".into(),
-                ca_cert_pem: String::new(),
-                server_cert_sha256: "0".repeat(64),
+                ca_cert_pem: None,
+                server_cert_sha256: None,
                 path: "/v1/org/requests/decide".into(),
                 body: json!({
                     "requestId": "req-1",
@@ -2287,13 +2721,13 @@ sock.on("error", () => { console.log("BYTES=0"); process.exit(0); });
         assert!(mismatch_err.contains("CONFIRMATION_BINDING_MISMATCH"), "got: {mismatch_err}");
         assert_eq!(cancel_driver.calls.load(Ordering::SeqCst), 0);
 
-        // Matching confirmation spec invokes native driver; user cancel stops transmission cleanly!
+        // Matching confirmation spec invokes native driver using trusted session CA/pin; cancel stops transmission!
         let cancel_err = broker
             .privileged_request(&AdminBrokerApiRequestArgs {
                 tenant_id: "tenant-a".into(),
                 endpoint_url: "https://127.0.0.1:8444".into(),
-                ca_cert_pem: String::new(),
-                server_cert_sha256: "0".repeat(64),
+                ca_cert_pem: Some(bound_ca.into()),
+                server_cert_sha256: Some(bound_pin),
                 path: "/v1/org/requests/decide".into(),
                 body: json!({
                     "requestId": "req-1",

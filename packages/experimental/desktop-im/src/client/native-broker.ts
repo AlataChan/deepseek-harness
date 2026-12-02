@@ -149,8 +149,8 @@ export interface NativeAdminBrokerClient {
   privilegedRequest(this: void, args: {
     readonly tenantId: string
     readonly endpointUrl: string
-    readonly caCertPem: string
-    readonly serverCertSha256: string
+    readonly caCertPem?: string | undefined
+    readonly serverCertSha256?: string | undefined
     readonly path: string
     readonly body: Record<string, unknown>
     readonly confirmation: AdminConfirmationSpecClient
@@ -158,8 +158,8 @@ export interface NativeAdminBrokerClient {
   adminApiRequest(this: void, args: {
     readonly tenantId: string
     readonly endpointUrl: string
-    readonly caCertPem: string
-    readonly serverCertSha256: string
+    readonly caCertPem?: string | undefined
+    readonly serverCertSha256?: string | undefined
     readonly path: string
     readonly body: Record<string, unknown>
   }): Promise<AdminBrokerApiResponseClient>

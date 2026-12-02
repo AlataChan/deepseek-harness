@@ -82,6 +82,7 @@ class NativeBrokerHarnessClient {
         PATH: process.env.PATH ?? '/usr/bin:/bin',
         HOME: homeDir,
         DSH_DESKTOP_HARNESS_HOME: homeDir,
+        DSH_DESKTOP_HARNESS_NODE: process.execPath,
         DSH_HARNESS_CONFIRM_ADMIN: confirmMode,
       },
       stdio: ['pipe', 'pipe', 'pipe'],

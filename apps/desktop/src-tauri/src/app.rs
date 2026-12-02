@@ -57,14 +57,13 @@ fn runtime_get_config(state: State<'_, AppState>) -> Result<RuntimeConfig, Strin
 }
 
 /// Discover Node and run the bundled installed-runtime CLI.
+/// Note: `AdminBroker` intentionally retains ONLY the app-bundle-authenticated Node binary
+/// discovered at startup; `runtime_resolve` never replaces broker transport binaries.
 #[tauri::command]
 fn runtime_resolve(
     state: State<'_, AppState>,
-    broker: State<'_, AdminBrokerState>,
 ) -> Result<crate::ResolvedRuntime, String> {
-    let resolved = lock(&state)?.resolve().map_err(map_err)?;
-    broker.0.set_node_path(PathBuf::from(&resolved.node_path));
-    Ok(resolved)
+    lock(&state)?.resolve().map_err(map_err)
 }
 
 /// Probe OS-level administrator isolation (kernel peer-PID gate and native confirmation).
