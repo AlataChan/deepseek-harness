@@ -34,6 +34,20 @@ import { ProviderRequestGate } from './provider-request-gate.ts'
 import { TeamExecution, teamDomainSpec, type TeamRoomProjection, type TeamRosterConfig } from './team-execution.ts'
 import { openParticipantRoom } from './participant-room-gateway.ts'
 import { ParticipantRoomTlsServer, participantRoomTlsConfigSchema } from './participant-room-tls.ts'
+import {
+  cloudModelRouteSchema,
+  cloudSkillRequirementSchema,
+  createLinuxCapabilityInventory,
+} from './cloud-release.ts'
+import {
+  CloudDeploymentStore,
+  cloudDeploymentDomainSpec,
+} from './cloud-deployment-store.ts'
+import {
+  ResidentAdminTlsServer,
+  residentAdminTlsConfigSchema,
+} from './admin-tls.ts'
+import { IngressRouteIpcClient } from './ingress-route-state.ts'
 import { TenantReceiptStorage, tenantReceiptDomainSpec } from './storage.ts'
 import { TenantRuntimeService, type ChecklistFlowRuntimeHooks, type PrivateRouteServices, type TeamSessionHooks } from './runtime-service.ts'
 import { emitFatalDiagnostic } from './fatal-diagnostics.ts'
@@ -102,6 +116,8 @@ declare module '@deepseek-ai/cordis' {
   interface Context {
     imRuntime: TenantRuntimeService
     imRuntimeHandler?: TenantRuntimeIpcHandler
+    imCloudDeployment?: CloudDeploymentStore
+    imAdminTlsAddress?: { readonly host: string; readonly port: number }
   }
 }
 
@@ -193,6 +209,16 @@ export const runtimePluginConfigSchema = z.object({
   groupToDm: groupToDmConfigSchema.optional(),
   /** Opt-in M4 recurring schedule dispatches bound to typed DispatchTarget; omitted keeps existing schedule defaults. */
   scheduledDispatches: scheduledDispatchesConfigSchema.optional(),
+  /** Opt-in separate tenant admin TLS 1.3 listener for cloud publishing, staged revisions, and guided group binding. */
+  adminTls: residentAdminTlsConfigSchema.extend({
+    bootstrapSecret: z.string().min(16).optional(),
+    bootstrapExpiresAt: z.iso.datetime().optional(),
+    authorizedProjects: z.array(z.string().min(1)).optional(),
+    availableModelRoutes: z.array(cloudModelRouteSchema).optional(),
+    provisionedModelCredentialRefs: z.array(z.string().min(1)).optional(),
+    installedSkills: z.array(cloudSkillRequirementSchema).optional(),
+    ingressRouteSocketPath: z.string().min(1).optional(),
+  }).strict().optional(),
 }).strict().refine(config => !config.team || (config.assistant !== undefined && config.project !== undefined),
   'Team roster requires an assistant and a project')
   .refine(config => !config.checklistFlow?.enabled || (config.assistant !== undefined && config.project !== undefined),
@@ -288,6 +314,7 @@ export async function apply(ctx: Context, rawConfig: RuntimePluginRawConfig): Pr
   let session: TenantIpcSession | undefined
   let server: TenantIpcServer | undefined
   let roomTlsServer: ParticipantRoomTlsServer | undefined
+  let adminTlsServer: ResidentAdminTlsServer | undefined
   let runtime: TenantRuntimeService | undefined
   let scheduledController: ScheduledDispatchController | undefined
   let provider: TenantAgentSessionProvider | undefined
@@ -304,6 +331,7 @@ export async function apply(ctx: Context, rawConfig: RuntimePluginRawConfig): Pr
       if (approvals) drains.push(approvals.close())
       if (questions) drains.push(questions.close())
       if (roomTlsServer) drains.push(roomTlsServer.close())
+      if (adminTlsServer) drains.push(adminTlsServer.close())
       if (session) drains.push(session.close())
       if (server) drains.push(server.close())
       let disconnectError: unknown
@@ -869,6 +897,91 @@ export async function apply(ctx: Context, rawConfig: RuntimePluginRawConfig): Pr
       server = new TenantIpcServer({ ...ipcConfig, socketPath: config.socketPath,
         ...(config.resident ? { releaseOnDisconnect: true } : {}) }, undefined, handler)
       await server.listen()
+    }
+    if (config.adminTls) {
+      const adminConfig = config.adminTls
+      const defaultProject = config.project?.projectCode ?? 'default'
+      const authorizedProjects = adminConfig.authorizedProjects && adminConfig.authorizedProjects.length > 0
+        ? adminConfig.authorizedProjects
+        : [defaultProject]
+      const configuredRoutes = adminConfig.availableModelRoutes ?? [
+        ...(config.modelSelection ? [config.modelSelection] : []),
+        ...(config.team ? [config.team.leadRoute, ...Object.values(config.team.seatRoutes)] : []),
+      ]
+      const uniqueRoutes = Array.from(
+        new Map(configuredRoutes.map(route => [`${route.provider}/${route.model}`, route])).values(),
+      )
+      const publishRoot = config.project?.publishRoot ?? join(config.stateDirectory, 'deployments', 'snapshots')
+      const initialSnapshot = tasks ? await tasks.currentSnapshot() : undefined
+      const ingressCoordinator = adminConfig.ingressRouteSocketPath !== undefined
+        ? new IngressRouteIpcClient(adminConfig.ingressRouteSocketPath, config.tenantId)
+        : undefined
+      const deploymentStore = await CloudDeploymentStore.open({
+        domain: await facility.open(cloudDeploymentDomainSpec),
+        stateDirectory: config.stateDirectory,
+        publishRoot,
+        getInventory: () => createLinuxCapabilityInventory({
+          tenantId: config.tenantId,
+          authorizedProjects,
+          availableModelRoutes: uniqueRoutes,
+          provisionedModelCredentialRefs: adminConfig.provisionedModelCredentialRefs ?? [],
+          ...(adminConfig.installedSkills !== undefined ? { installedSkills: adminConfig.installedSkills } : {}),
+        }),
+        ...(adminConfig.bootstrapSecret !== undefined && adminConfig.bootstrapExpiresAt !== undefined
+          ? {
+            bootstrap: {
+              secret: adminConfig.bootstrapSecret,
+              expiresAt: adminConfig.bootstrapExpiresAt,
+              authorizedProjects,
+            },
+          }
+          : {}),
+        initialSeed: {
+          projectCode: defaultProject,
+          ...(initialSnapshot !== undefined
+            ? { snapshotVersion: initialSnapshot.version, snapshotPath: initialSnapshot.path }
+            : {}),
+          ingressEnabled: Boolean(config.assistant || config.team),
+        },
+        ...(ingressCoordinator !== undefined ? { ingressCoordinator } : {}),
+        ...(tasks !== undefined
+          ? {
+            verifyActiveGrants: (projectCode, actorPerson) => {
+              if (config.project?.projectCode !== projectCode) {
+                return Promise.resolve({ ok: false, reason: `Project '${projectCode}' has no active grant` })
+              }
+              if (tasks.grantKeys().length === 0) {
+                return Promise.resolve({ ok: false, reason: `Project '${projectCode}' has no active grants` })
+              }
+              if (actorPerson !== undefined && tasks.roleInProject(actorPerson) !== 'owner') {
+                return Promise.resolve({ ok: false, reason: 'Platform sender is no longer an authorized project owner' })
+              }
+              return Promise.resolve({ ok: true })
+            },
+          }
+          : {}),
+      })
+      await deploymentStore.reconcilePendingActivation()
+      service.attachCloudDeploymentStore(deploymentStore)
+      adminTlsServer = new ResidentAdminTlsServer({
+        host: adminConfig.host,
+        port: adminConfig.port,
+        certPath: adminConfig.certPath,
+        keyPath: adminConfig.keyPath,
+        ...(adminConfig.caPath !== undefined ? { caPath: adminConfig.caPath } : {}),
+        requireClientCert: adminConfig.requireClientCert,
+        requestTimeoutMs: adminConfig.requestTimeoutMs,
+        maxControlBodyBytes: adminConfig.maxControlBodyBytes,
+        maxStageBodyBytes: adminConfig.maxStageBodyBytes,
+        maxConcurrentRequests: adminConfig.maxConcurrentRequests,
+        enrollRateLimitWindowMs: adminConfig.enrollRateLimitWindowMs,
+        maxEnrollsPerWindow: adminConfig.maxEnrollsPerWindow,
+        mutationRateLimitWindowMs: adminConfig.mutationRateLimitWindowMs,
+        maxMutationsPerWindow: adminConfig.maxMutationsPerWindow,
+      }, deploymentStore)
+      const adminAddress = await adminTlsServer.listen()
+      ctx.provide('imCloudDeployment', deploymentStore)
+      ctx.provide('imAdminTlsAddress', adminAddress)
     }
     // Provide imRuntimeHandler before imRuntime so plugins injecting imRuntime observe the interaction handler on activation.
     ctx.provide('imRuntimeHandler', handler)

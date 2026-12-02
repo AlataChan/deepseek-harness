@@ -43,6 +43,7 @@ import type { RuntimePublicationService } from './publication-runtime.ts'
 import { isSupportedStandingTeamId, SUPPORTED_STANDING_TEAM_IDS, type DispatchTarget } from './dispatch-target.ts'
 import type { GroupDmRouter } from './group-dm-routing.ts'
 import type { SelfServicePairingService } from './first-dm-pairing.ts'
+import type { CloudDeploymentStore } from './cloud-deployment-store.ts'
 import type {
   ScheduledDispatchController,
   ScheduledOutboundSink,
@@ -186,6 +187,7 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
   private pendingScheduledSink: ScheduledOutboundSink | undefined
   private detachScheduledSinkFn: (() => void) | undefined
   private selfServicePairingService: SelfServicePairingService | undefined
+  private cloudDeploymentStore: CloudDeploymentStore | undefined
   private closing?: Promise<void>
   private backgroundFailure: Error | undefined
 
@@ -247,6 +249,25 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
    */
   getSelfServicePairing(): SelfServicePairingService | undefined {
     return this.selfServicePairingService
+  }
+
+  /**
+   * Attach the tenant-owned cloud deployment store so each admitted delivery pins its active
+   * revision, generation, and snapshot version atomically at admission time.
+   *
+   * @param store - Sole-writer tenant cloud deployment store.
+   */
+  attachCloudDeploymentStore(store: CloudDeploymentStore): void {
+    this.cloudDeploymentStore = store
+  }
+
+  /**
+   * Read the attached tenant cloud deployment store when enabled on this runtime.
+   *
+   * @returns Active cloud deployment store, or undefined when disabled.
+   */
+  getCloudDeploymentStore(): CloudDeploymentStore | undefined {
+    return this.cloudDeploymentStore
   }
 
   /**
@@ -541,6 +562,9 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
         throw new Error('Conflicting delivery receipt identity')
       }
       return this.acknowledge(request.id, existing)
+    }
+    if (this.cloudDeploymentStore !== undefined) {
+      await this.cloudDeploymentStore.pinDeliveryForAdmission(request.deliveryKey, request.deploymentGeneration)
     }
     const prepared = this.tasks || this.teams ? await this.prepareAdmission(request) : undefined
     // Deterministic unpaired group-to-DM pairing guidance never opens an Agent/Session or invokes the LLM.

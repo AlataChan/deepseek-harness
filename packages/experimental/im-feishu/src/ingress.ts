@@ -15,6 +15,7 @@ import type { GroupMembershipObservation } from './group-audience.ts'
 import type { IdentifierFamily } from './person-identity.ts'
 import { parseStage3Command } from './publication-protocol.ts'
 import type { PublicationIngressBridge } from './publication-ingress.ts'
+import type { IngressDeploymentRouteStore } from './ingress-route-state.ts'
 
 /** Expected denial when a callback no longer has an active authorization binding. */
 export class OperatorBindingUnavailableError extends Error {}
@@ -104,6 +105,24 @@ export interface FirstDmPairingIntake {
   onOperatorBindingRevoked?(binding: OperatorBindingRecord): Promise<void>
 }
 
+/** Optional pairing-only intake hook consuming authenticated Feishu group binding challenges before a route exists. */
+export interface GroupBindingChallengeIntake {
+  /**
+   * Inspect an authenticated inbound Feishu group message for a single-use group binding code.
+   * Returning `handled: true` settles the challenge without queueing a model delivery.
+   * @param event - Normalized inbound Feishu group message.
+   * @param deliveryKey - Canonical ingress delivery key.
+   * @returns Whether the message matched a pending single-use group binding challenge.
+   */
+  handleGroupBindingChallenge(
+    event: IncomingImMessage,
+    deliveryKey: string,
+  ): Promise<
+    | { readonly handled: false }
+    | { readonly handled: true; readonly requestId: string; readonly duplicate: boolean }
+  >
+}
+
 /** Tenant client lookup must validate deployed socket ownership before connecting. */
 export interface TenantIpcClientProvider {
   /**
@@ -145,6 +164,8 @@ export class IngressService implements IngressDurableAcceptor {
   private bindingTail: Promise<void> = Promise.resolve()
   private pendingBindingOperations = 0
   private readonly config: IngressConfig
+  private groupBindingChallengeIntake: GroupBindingChallengeIntake | undefined
+  private deploymentRouteStore: IngressDeploymentRouteStore | undefined
 
   /**
    * @param config - Validated deployment limits.
@@ -165,6 +186,24 @@ export class IngressService implements IngressDurableAcceptor {
     private readonly privateDmVerifier?: PrivateDmVerifier,
     private readonly firstDmPairingIntake?: FirstDmPairingIntake) {
     this.config = ingressConfigSchema.parse(config)
+  }
+
+  /**
+   * Attach a pairing-only group binding challenge consumer so cloud ingress can capture
+   * authenticated single-use `@bot + code` challenges before a group route is committed.
+   * @param intake - Group binding challenge consumer.
+   */
+  attachGroupBindingChallengeIntake(intake: GroupBindingChallengeIntake | undefined): void {
+    this.groupBindingChallengeIntake = intake
+  }
+
+  /**
+   * Attach the ingress-owned deployment route generation store so admitted deliveries carry
+   * their pinned deployment generation and retain previous mappings until settled.
+   * @param store - Durable ingress deployment route store.
+   */
+  attachDeploymentRouteStore(store: IngressDeploymentRouteStore | undefined): void {
+    this.deploymentRouteStore = store
   }
 
   /**
@@ -203,6 +242,12 @@ export class IngressService implements IngressDurableAcceptor {
         throw new Error('DingTalk requires an unexpired durable reply route')
       }
       if (event.chatType === 'group') {
+        if (event.provider === 'feishu' && this.groupBindingChallengeIntake !== undefined) {
+          const captured = await this.groupBindingChallengeIntake.handleGroupBindingChallenge(event, key)
+          if (captured.handled) {
+            return { deliveryKey: key, requestId: captured.requestId, duplicate: captured.duplicate }
+          }
+        }
         for (const stored of this.ingressStorage.listBindings()) {
           if (stored.provider === event.provider && stored.appId === event.appId
             && stored.tenantId === event.tenantId && stored.chatId === event.chatId) {
@@ -313,11 +358,15 @@ export class IngressService implements IngressDurableAcceptor {
                 await this.issueStage3Command(record, client)
               } else {
                 const groupAudience = isGroupDelivery ? await this.fetchGroupAudience() : undefined
+                const pinnedRoute = this.deploymentRouteStore?.getTenantState(record.targetTenantId) !== undefined
+                  ? await this.deploymentRouteStore.trackInFlightDelivery(record.targetTenantId, record.deliveryKey)
+                  : undefined
                 const accepted = await client.submitDelivery({
                   deliveryKey: record.deliveryKey, requestId: record.requestId, operatorId: record.operatorId,
                   prompt: record.prompt, sessionId: record.sessionId,
                   ...this.quoteFields(record),
                   ...(groupAudience !== undefined ? { groupAudience } : {}),
+                  ...(pinnedRoute !== undefined ? { deploymentGeneration: pinnedRoute.generation } : {}),
                 })
                 await this.ingressStorage.updateDeliveryStatus(record.deliveryKey, 'in_flight', accepted.sessionId)
               }
@@ -331,11 +380,15 @@ export class IngressService implements IngressDurableAcceptor {
               if (outcome.state === 'reserved' && outcome.queued !== true && command === undefined
                 && !blocked.has(conversation)) {
                 const groupAudience = isGroupDelivery ? await this.fetchGroupAudience() : undefined
+                const pinnedRoute = this.deploymentRouteStore?.getTenantState(record.targetTenantId) !== undefined
+                  ? await this.deploymentRouteStore.trackInFlightDelivery(record.targetTenantId, record.deliveryKey)
+                  : undefined
                 const accepted = await client.submitDelivery({
                   deliveryKey: record.deliveryKey, requestId: record.requestId, operatorId: record.operatorId,
                   prompt: record.prompt, sessionId: record.sessionId,
                   ...this.quoteFields(record),
                   ...(groupAudience !== undefined ? { groupAudience } : {}),
+                  ...(pinnedRoute !== undefined ? { deploymentGeneration: pinnedRoute.generation } : {}),
                 })
                 await this.ingressStorage.updateDeliveryStatus(record.deliveryKey, 'in_flight', accepted.sessionId)
                 delivery = await client.getDelivery(record.deliveryKey)
@@ -356,8 +409,10 @@ export class IngressService implements IngressDurableAcceptor {
                 await this.ingressStorage.completeWithReply(
                   record.deliveryKey, outcome.sessionId, outcome.resultText, outcome.correlate === true,
                 )
+                await this.deploymentRouteStore?.settleInFlightDelivery(record.targetTenantId, record.deliveryKey)
               } else if (outcome.state === 'failed' || outcome.state === 'cancelled') {
                 await this.ingressStorage.updateDeliveryStatus(record.deliveryKey, 'failed', outcome.sessionId)
+                await this.deploymentRouteStore?.settleInFlightDelivery(record.targetTenantId, record.deliveryKey)
               } else if (outcome.state !== 'admitted' && outcome.state !== 'reserved' && outcome.state !== 'published') {
                 await this.ingressStorage.updateDeliveryStatus(record.deliveryKey, 'unknown')
               }

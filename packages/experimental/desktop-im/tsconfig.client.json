@@ -7,6 +7,7 @@
   "include": [
     "src/client",
     "src/schema.ts",
+    "src/cloud-publish-schema.ts",
     "src/css-modules.d.ts",
     "src/types.ts"
   ],

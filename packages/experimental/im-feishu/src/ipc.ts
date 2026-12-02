@@ -164,6 +164,8 @@ export const submitDeliveryRequestSchema = z.object({
   quotedDeliveryKey: z.string().min(1).optional(),
   /** Authoritative platform membership captured by ingress for a group delivery. */
   groupAudience: groupMembershipObservationSchema.optional(),
+  /** Optional deployment generation pinned by ingress at admission time. */
+  deploymentGeneration: z.number().int().nonnegative().optional(),
 }).strict()
 /** Validated durable delivery admission request. */
 export type SubmitDeliveryRequest = z.infer<typeof submitDeliveryRequestSchema>

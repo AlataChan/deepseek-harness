@@ -75,6 +75,11 @@ import * as runtimePlugin from '@deepseek-ai/dsh-experimental-im-feishu/runtime'
 | [`src/group-dm-routing.ts`](src/group-dm-routing.ts) | 持久化 `im_group_dm_routing` 分发记录与已观测群列表，按 `im_private_dm_bindings` 发送前重验、有界群状态通知与不确定暂停 |
 | [`src/first-dm-pairing.ts`](src/first-dm-pairing.ts) | 经认证的首条私聊仅配对自助绑定与持久化项目管理员访问审批 |
 | [`src/approval-context.ts`](src/approval-context.ts) | 轮次作用域的原生与 PTC 工具审批上下文解析，遇畸变或已结算调用时安全失败 |
+| [`src/cloud-release.ts`](src/cloud-release.ts) | 版本化可移植发布清单推导、仅本机能力分类以及桌面端与 Linux 端独立校验 |
+| [`src/cloud-deployment-store.ts`](src/cloud-deployment-store.ts) | 单写者 `im_cloud_deployment` SQLite 存储，管理引导注册、可撤销管理员令牌、暂存版本、CAS 激活回滚、投递版本固定与飞书群引导绑定挑战 |
+| [`src/admin-tls.ts`](src/admin-tls.ts) | 独立 TLS 1.3 常驻管理服务，拒绝成员凭证与浏览器 Cookie |
+| [`src/admin-client.ts`](src/admin-client.ts) | 支持证书指纹固定且在凭证交换前先协商协议的 TLS 1.3 桌面管理客户端 |
+| [`src/ingress-route-state.ts`](src/ingress-route-state.ts) | 入口持有的 `im_ingress_deployment_routes` SQLite 存储及 Unix 套接字 IPC 协调器，负责路由代次预备、确认、提交与崩溃对账 |
 
 runtime 持有正在执行的 delivery 时，即使提示词尚未能从持久日志读到，状态也保持 admitted。执行结束后，由 receipt 和关联的 Session 日志确定状态；恢复出的 receipt 若没有匹配提示词则保持 unknown，不自动重放。
 
@@ -141,6 +146,7 @@ runtime 持有正在执行的 delivery 时，即使提示词尚未能从持久�
 - **可选群聊转私聊投递** — 启用 `groupToDm.enabled` 后，白名单群聊中的 `@机器人` 任务按类型化 `DispatchTarget`（`agent`、已配置的 `document`、`case` 或 `comms` `standing_team` 编制且省略 `team.teamId` 时保留旧默认 `document`，或 `flow`）执行，详细结果仅发送至独立于路由开关的 `im_private_dm_bindings` 权威存储中精确匹配发起人、租户/应用、目标及固定绑定版本的已验证 1:1（`p2p`）私聊。任何群聊 ID（源群或其他群）及未经平台 `p2p` 成员校验或持久入站 `p2p` 观测证实的裸配置行均会在发送前被拒绝。未绑定发起人会收到确定性拒绝或有界私聊配对指引，不调用模型。发送前若绑定过期、变更或撤销则安全失败；私聊发送确认时原子持久化运行时确认与有界群状态通知意图，重启可幂等补发且不重放私聊，而未确认的私聊或群通知发送保持 `unknown` 且不自动重放。未配置 `groupToDm` 时默认群聊路径保持不变。较早的群请求执行结果未知时会保持挂起，之后已受理的任务仍可投递其已确认的结果。
 - **可选周期定时投递** — 启用 `scheduledDispatches.enabled` 后，`im-runtime` 通过 `registerOccurrenceDispatcher` 将配置的周期规则对账到 `@deepseek-ai/dsh-schedule`，触发时固定已提交项目快照版本，按规范触发键在重启间幂等执行一次类型化 `DispatchTarget`（`agent`、已配置的 `document`、`case` 或 `comms` `standing_team` 且保留旧默认 `document`，或 `flow`），发送前重新校验项目授权、`im_private_dm_bindings` 中未撤销的私聊绑定版本与平台实时 1:1 `p2p` 成员身份，并在发送结果不明时将记录保持在 `uncertain` 而不自动重放。`groupToDm` 与 `scheduledDispatches` 共用单一且独立于路由开关的 `im_private_dm_bindings` 权威存储（与 `IngressStorage` 中的入口操作员绑定相区分），在迁移或清理任何旧行前对全部 `im_group_dm_routing.bindings` 与 `im_scheduled_dispatches.dm_bindings` 旧记录执行冲突预检，并在路由开关切换间完整保留活跃绑定、修订号与撤销状态。未配置 `scheduledDispatches` 时既有定时任务与 IM 路由保持不变。
 - **首条私聊自助配对与管理员访问审批** — 当 `groupToDm.enabled` 与 `groupToDm.selfServicePairing`（默认 `true`）均启用时，已持有活跃项目授权（`owner` 或 `reader`）的成员发来经认证的首条飞书 `p2p` 私聊仅完成配对且不触发模型执行，实时校验 1:1 `p2p` 成员后同时将运行时私聊绑定持久化到 `im_private_dm_bindings`（经由 `GroupDmRouter` 共享的 `PrivateDmBindingAuthority`），并将独立的入口操作员绑定持久化到 `IngressStorage`，以供后续私聊与白名单群任务跨重启复用，且普通消息绝不覆盖既有活跃配对会话。尚未获得项目授权的成员不会触发模型或看到任何项目内容，仅收到有界脱敏指引，并可回复 `申请访问`（`申请权限` / `/request-access`）创建受 `groupToDm.accessRequestTtlMs` 限制且可跨重启恢复的 `AccessRequestRecord`；仅当前在任项目管理员（`owner`）可通过飞书交互卡片（`kind: 'access_request'`）或管理员私聊指令（`审批通过 <requestId>` / `审批拒绝 <requestId>`）完成审批，复用 `TaskAuthority.enrollReader`。被显式撤销的配对绝不会在新私聊、重放、重启加载、路由开关切换或操作员变更时静默重新激活。
+- **可选常驻云端发布管理面** — 在 `im-runtime` 启用 `adminTls.enabled` 后，租户进程开放与成员房间凭证及 Cookie 完全隔离的独立 TLS 1.3 管理端点（`im_cloud_deployment`）。桌面作者通过限时一次性引导密钥完成注册，按 Linux 实际能力清单独立校验可移植发布清单（拒绝仅本机的桌面操作/浏览器/本地数据源/媒体/Shell 能力、越界或符号链接路径、被篡改的摘要、内嵌密钥、未预置模型凭证引用及不受支持的自定义团队编制），在默认不开启入口的前提下私密暂存不可变快照，通过 Unix 套接字 IPC（`im_ingress_deployment_routes`）协调完成带 CAS 保护的激活、回滚、崩溃对账与投递版本固定，并通过一次性 `@机器人` 挑战引导绑定飞书群路由。全新独立 Linux 多 UID 部署、容器打包与真实飞书投递仍属于后续验收门禁。
 - **限额与轮询来自部署配置** — 就绪轮询间隔（`connectionStatusPollIntervalMs`）、启动、发送与关闭超时均为经验证的配置字段。入口限制保留记录数、提示词和回复字节数、消息时效及发送次数。
 - **Phase 2 默认安全失败与 SDK 终态失败** — 未配置的卡片接收器、过期操作或畸变载荷安全失败并提示警告。SDK 连接耗尽或永久失败使传输通道进入终态，需要重新创建实例。
 - **审批权限显式配置** — 默认运行时不通过 IPC 暴露审批参数。可选交互回答器要求精确的实时请求身份、当前已认证绑定和单次持久决定；带时限的结构化问题交由其他回答器处理或失败关闭。

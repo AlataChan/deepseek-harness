@@ -1,0 +1,2065 @@
+/**
+ * Sole-writer tenant-scoped deployment store for cloud publishing revisions,
+ * revocable admin credentials, redacted audit logs, CAS-guarded promotion with
+ * ingress preparation/acknowledgement, rollback, and guided Feishu group binding.
+ *
+ * @module @deepseek-ai/dsh-experimental-im-feishu/cloud-deployment-store
+ */
+
+import { createHash, randomBytes, randomInt, randomUUID, timingSafeEqual } from 'node:crypto'
+import { mkdir, open, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises'
+import { dirname, join } from 'node:path'
+import { z } from 'zod'
+import { defineDomain, domainTable, type Domain, type KvTable } from '@deepseek-ai/dsh-storage-domain'
+import {
+  cloudAudiencePersonSchema,
+  cloudReleaseManifestSchema,
+  computeCloudReleaseManifestDigest,
+  isSafeRelativeReleasePath,
+  validateCloudReleaseManifest,
+  type CloudAudiencePerson,
+  type CloudReleaseManifest,
+  type CloudReleaseValidationReport,
+  type LinuxCapabilityInventory,
+} from './cloud-release.ts'
+import { identifierFamilies, personKey, type VerifiedPerson } from './person-identity.ts'
+import { readSnapshotManifest, type SnapshotManifest } from './project-publication.ts'
+
+/** Schema version for the tenant cloud deployment storage domain. */
+export const CLOUD_DEPLOYMENT_SCHEMA_VERSION = 1
+
+/** Storage domain name for tenant-owned deployment records and admin auth. */
+export const CLOUD_DEPLOYMENT_DOMAIN_NAME = 'im_cloud_deployment'
+
+const GROUP_CHALLENGE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'
+const GROUP_CHALLENGE_PATTERN = /^OCTOPUS-GRP(?:-[ABCDEFGHJKLMNPQRSTUVWXYZ23456789]{6}){4}$/
+
+const sha256HexSchema = z.string().regex(/^[0-9a-f]{64}$/)
+
+const verifiedPersonStoredSchema = z.object({
+  provider: z.literal('feishu'),
+  appId: z.string().min(1),
+  tenantId: z.string().min(1),
+  family: z.enum(identifierFamilies),
+  value: z.string().min(1),
+}).strict()
+
+const adminAuthRecordSchema = z.object({
+  id: z.literal('bootstrap'),
+  tenantId: z.string().min(1),
+  bootstrapSecretHash: sha256HexSchema,
+  bootstrapExpiresAt: z.iso.datetime(),
+  bootstrapConsumedAt: z.iso.datetime().nullable(),
+  bootstrapConsumedByTokenId: z.uuid().nullable(),
+  authorizedProjects: z.array(z.string().min(1)),
+  updatedAt: z.iso.datetime(),
+}).strict()
+
+/** Durable single-use bootstrap enrollment state. */
+export type AdminAuthRecord = z.infer<typeof adminAuthRecordSchema>
+
+const adminTokenRecordSchema = z.object({
+  tokenId: z.uuid(),
+  tenantId: z.string().min(1),
+  label: z.string().min(1).max(128),
+  tokenHash: sha256HexSchema,
+  authorizedProjects: z.array(z.string().min(1)),
+  createdAt: z.iso.datetime(),
+  rotatedFromTokenId: z.uuid().nullable(),
+  revokedAt: z.iso.datetime().nullable(),
+  revokedReason: z.string().min(1).max(256).nullable(),
+}).strict()
+
+/** Durable revocable tenant-scoped admin token record (hash only, never plaintext). */
+export type AdminTokenRecord = z.infer<typeof adminTokenRecordSchema>
+
+/** Lifecycle states for one immutable deployment revision. */
+export const deploymentRevisionStatusSchema = z.enum([
+  'staged',
+  'preparing_ingress',
+  'ingress_prepared',
+  'active',
+  'superseded',
+  'failed',
+])
+
+/** Lifecycle state of a tenant deployment revision. */
+export type DeploymentRevisionStatus = z.infer<typeof deploymentRevisionStatusSchema>
+
+/** Durable immutable deployment revision record schema. */
+export const deploymentRevisionRecordSchema = z.object({
+  revisionId: z.string().min(1),
+  tenantId: z.string().min(1),
+  projectCode: z.string().min(1),
+  uploadRequestId: z.string().min(1),
+  manifestDigest: sha256HexSchema,
+  manifest: cloudReleaseManifestSchema.nullable(),
+  snapshotVersion: z.string().min(1).nullable(),
+  snapshotPath: z.string().min(1).nullable(),
+  status: deploymentRevisionStatusSchema,
+  generation: z.number().int().nonnegative(),
+  ingressEnabled: z.boolean(),
+  createdAt: z.iso.datetime(),
+  activatedAt: z.iso.datetime().nullable(),
+  supersededAt: z.iso.datetime().nullable(),
+  createdByTokenId: z.string().min(1),
+  lastActivationRequestId: z.string().min(1).nullable(),
+  lastError: z.string().max(512).nullable(),
+}).strict()
+
+/** Durable immutable deployment revision record. */
+export type DeploymentRevisionRecord = z.infer<typeof deploymentRevisionRecordSchema>
+
+const pendingActivationRecordSchema = z.object({
+  activationRequestId: z.string().min(1),
+  targetRevisionId: z.string().min(1),
+  expectedActiveRevisionId: z.string().min(1),
+  targetGeneration: z.number().int().positive(),
+  enableIngress: z.boolean(),
+  phase: z.enum(['preparing_ingress', 'ingress_prepared']),
+  startedAt: z.iso.datetime(),
+  preparedAt: z.iso.datetime().nullable(),
+  actorTokenId: z.string().min(1),
+}).strict()
+
+/** Durable in-flight promotion state used to reconcile crashes before/after ingress acknowledgement. */
+export type PendingActivationRecord = z.infer<typeof pendingActivationRecordSchema>
+
+/** Durable active deployment pointer and generation schema. */
+export const activeDeploymentStateSchema = z.object({
+  id: z.literal('current'),
+  tenantId: z.string().min(1),
+  activeRevisionId: z.string().min(1),
+  generation: z.number().int().nonnegative(),
+  previousRevisionId: z.string().min(1).nullable(),
+  previousGeneration: z.number().int().nonnegative().nullable(),
+  pendingActivation: pendingActivationRecordSchema.nullable(),
+  updatedAt: z.iso.datetime(),
+}).strict()
+
+/** Durable active deployment pointer and generation state. */
+export type ActiveDeploymentState = z.infer<typeof activeDeploymentStateSchema>
+
+/** Lifecycle states for a single-use guided Feishu group binding challenge. */
+export const groupBindingChallengeStatusSchema = z.enum([
+  'pending',
+  'captured',
+  'confirmed',
+  'cancelled',
+  'expired',
+])
+
+const groupBindingChallengeRecordSchema = z.object({
+  challengeId: z.uuid(),
+  tenantId: z.string().min(1),
+  appId: z.string().min(1),
+  projectCode: z.string().min(1),
+  targetRevisionId: z.string().min(1),
+  authorizedSender: verifiedPersonStoredSchema,
+  codeHash: sha256HexSchema,
+  status: groupBindingChallengeStatusSchema,
+  expiresAt: z.iso.datetime(),
+  capturedChatId: z.string().min(1).nullable(),
+  capturedAt: z.iso.datetime().nullable(),
+  capturedByEventId: z.string().min(1).nullable(),
+  confirmedAt: z.iso.datetime().nullable(),
+  createdByTokenId: z.string().min(1),
+  createdAt: z.iso.datetime(),
+}).strict()
+
+/** Durable single-use guided Feishu group binding challenge record (hash only). */
+export type GroupBindingChallengeRecord = z.infer<typeof groupBindingChallengeRecordSchema>
+
+/** Recipient delivery policy confirmed for a bound Feishu group route. */
+export const feishuGroupRecipientPolicySchema = z.enum([
+  'dm_only',
+  'group_notice_and_dm',
+  'approved_snapshot_to_group',
+])
+
+/** Durable confirmed Feishu group route record bound to a deployment revision. */
+export const boundFeishuGroupRouteSchema = z.object({
+  routeId: z.string().min(1),
+  tenantId: z.string().min(1),
+  appId: z.string().min(1),
+  projectCode: z.string().min(1),
+  revisionId: z.string().min(1),
+  generation: z.number().int().nonnegative(),
+  chatId: z.string().min(1),
+  botOpenId: z.string().min(1),
+  recipientPolicy: feishuGroupRecipientPolicySchema,
+  groupReadable: z.boolean(),
+  approvers: z.array(cloudAudiencePersonSchema),
+  enabled: z.boolean(),
+  confirmedByTokenId: z.string().min(1),
+  confirmedAt: z.iso.datetime(),
+  disabledAt: z.iso.datetime().nullable(),
+}).strict()
+
+/** Confirmed bound Feishu group route. */
+export type BoundFeishuGroupRoute = z.infer<typeof boundFeishuGroupRouteSchema>
+
+/** Redacted deployment and admin audit entry schema. */
+export const cloudAuditLogEntrySchema = z.object({
+  seq: z.number().int().positive(),
+  at: z.iso.datetime(),
+  actorTokenId: z.string().min(1).nullable(),
+  action: z.string().min(1).max(128),
+  tenantId: z.string().min(1),
+  projectCode: z.string().min(1).nullable(),
+  revisionId: z.string().min(1).nullable(),
+  outcome: z.enum(['ok', 'denied', 'conflict', 'failed']),
+  detail: z.string().max(512),
+}).strict()
+
+/** Redacted deployment and admin audit entry (never stores secrets, codes, or message text). */
+export type CloudAuditLogEntry = z.infer<typeof cloudAuditLogEntrySchema>
+
+/** Durable admission pin binding one admitted delivery key to an immutable deployment revision and snapshot. */
+export const pinnedDeliveryRecordSchema = z.object({
+  deliveryKey: z.string().min(1),
+  tenantId: z.string().min(1),
+  projectCode: z.string().min(1),
+  revisionId: z.string().min(1),
+  generation: z.number().int().nonnegative(),
+  snapshotVersion: z.string().min(1).nullable(),
+  snapshotPath: z.string().min(1).nullable(),
+  groupReadable: z.boolean(),
+  pinnedAt: z.iso.datetime(),
+}).strict()
+
+/** Durable admission pin recorded when a delivery enters execution. */
+export type PinnedDeliveryRecord = z.infer<typeof pinnedDeliveryRecordSchema>
+
+/** Redacted public view schema for a group binding challenge (never includes secret code or hash). */
+export const redactedGroupBindingChallengeSchema = z.object({
+  challengeId: z.uuid(),
+  tenantId: z.string().min(1),
+  appId: z.string().min(1),
+  projectCode: z.string().min(1),
+  targetRevisionId: z.string().min(1),
+  authorizedSender: verifiedPersonStoredSchema,
+  status: groupBindingChallengeStatusSchema,
+  expiresAt: z.iso.datetime(),
+  capturedChatId: z.string().min(1).nullable(),
+  capturedAt: z.iso.datetime().nullable(),
+  confirmedAt: z.iso.datetime().nullable(),
+  createdAt: z.iso.datetime(),
+}).strict()
+
+/** Storage domain definition for tenant-owned deployment state. */
+export const cloudDeploymentDomainSpec = defineDomain({
+  name: CLOUD_DEPLOYMENT_DOMAIN_NAME,
+  version: CLOUD_DEPLOYMENT_SCHEMA_VERSION,
+  tables: {
+    admin_auth: domainTable<string, AdminAuthRecord>(adminAuthRecordSchema),
+    admin_tokens: domainTable<string, AdminTokenRecord>(adminTokenRecordSchema),
+    revisions: domainTable<string, DeploymentRevisionRecord>(deploymentRevisionRecordSchema),
+    active_state: domainTable<string, ActiveDeploymentState>(activeDeploymentStateSchema),
+    group_challenges: domainTable<string, GroupBindingChallengeRecord>(groupBindingChallengeRecordSchema),
+    feishu_routes: domainTable<string, BoundFeishuGroupRoute>(boundFeishuGroupRouteSchema),
+    audit_log: domainTable<string, CloudAuditLogEntry>(cloudAuditLogEntrySchema),
+    pinned_deliveries: domainTable<string, PinnedDeliveryRecord>(pinnedDeliveryRecordSchema),
+  },
+})
+
+/** Closed error codes thrown by `CloudDeploymentStore`. */
+export type CloudDeploymentErrorCode =
+  | 'BOOTSTRAP_INVALID'
+  | 'BOOTSTRAP_EXPIRED'
+  | 'BOOTSTRAP_USED'
+  | 'INVALID_ADMIN_CREDENTIAL'
+  | 'ADMIN_TOKEN_REVOKED'
+  | 'TENANT_MISMATCH'
+  | 'PROJECT_NOT_AUTHORIZED'
+  | 'MANIFEST_VALIDATION_FAILED'
+  | 'UPLOAD_REQUEST_CONFLICT'
+  | 'REVISION_NOT_FOUND'
+  | 'REVISION_NOT_ROLLBACK_ELIGIBLE'
+  | 'CAS_CONFLICT'
+  | 'INGRESS_PREPARE_FAILED'
+  | 'ACTIVATION_IN_PROGRESS'
+  | 'CHALLENGE_NOT_FOUND'
+  | 'CHALLENGE_INVALID_STATE'
+  | 'CHALLENGE_EXPIRED'
+  | 'APPROVER_REQUIRED'
+  | 'GRANT_REVOKED'
+
+/** Typed operational error carrying a closed code, HTTP status, and optional validation report. */
+export class CloudDeploymentError extends Error {
+  /**
+   * @param code - Closed machine-readable error code.
+   * @param statusCode - HTTP status code for the admin TLS API.
+   * @param message - Safe non-secret diagnostic message.
+   * @param details - Optional structured details such as a validation report or current active revision ID.
+   */
+  constructor(
+    readonly code: CloudDeploymentErrorCode,
+    readonly statusCode: number,
+    message: string,
+    readonly details?: {
+      readonly validation?: CloudReleaseValidationReport | undefined
+      readonly currentActiveRevisionId?: string | undefined
+      readonly currentGeneration?: number | undefined
+    },
+  ) {
+    super(message)
+    this.name = 'CloudDeploymentError'
+  }
+}
+
+/** Command sent from the tenant runtime to ingress to durably stage candidate route/generation state. */
+export interface IngressRoutePrepareCommand {
+  readonly requestId: string
+  readonly tenantId: string
+  readonly revisionId: string
+  readonly generation: number
+  readonly projectCode: string
+  readonly ingressEnabled: boolean
+  readonly groupRoute: BoundFeishuGroupRoute | null
+}
+
+/** Command sent from the tenant runtime to ingress after CAS promotion completes. */
+export interface IngressRouteCommitCommand {
+  readonly requestId: string
+  readonly tenantId: string
+  readonly revisionId: string
+  readonly generation: number
+  readonly previousGeneration: number | null
+  readonly ingressEnabled: boolean
+  readonly groupRoute: BoundFeishuGroupRoute | null
+}
+
+/**
+ * Authenticated, idempotent ingress coordination port used by `CloudDeploymentStore`
+ * during guarded promotion, rollback, crash reconciliation, and group route activation.
+ */
+export interface IngressRouteCoordinator {
+  /** Durably stage the candidate route/generation at ingress while ingress continues serving the active revision. */
+  prepareRoute(command: IngressRoutePrepareCommand): Promise<{ readonly prepared: true; readonly generation: number }>
+  /** Promote the previously acknowledged generation on ingress while retaining the previous generation for in-flight work. */
+  commitRoute(command: IngressRouteCommitCommand): Promise<{ readonly committed: true; readonly activeGeneration: number }>
+  /** Query durable ingress preparation/commit state for a request ID when reconciling after a restart. */
+  inspectRequest(requestId: string): Promise<{
+    readonly prepared: boolean
+    readonly committed: boolean
+    readonly generation?: number | undefined
+  }>
+}
+
+/** Redacted public view of a group binding challenge (never includes secret code or hash). */
+export interface RedactedGroupBindingChallenge {
+  readonly challengeId: string
+  readonly tenantId: string
+  readonly appId: string
+  readonly projectCode: string
+  readonly targetRevisionId: string
+  readonly authorizedSender: VerifiedPerson
+  readonly status: GroupBindingChallengeRecord['status']
+  readonly expiresAt: string
+  readonly capturedChatId: string | null
+  readonly capturedAt: string | null
+  readonly confirmedAt: string | null
+  readonly createdAt: string
+}
+
+/** Seed metadata captured from existing static profile configuration on first boot. */
+export interface InitialDeploymentSeed {
+  readonly projectCode: string
+  readonly snapshotVersion?: string | undefined
+  readonly snapshotPath?: string | undefined
+  readonly ingressEnabled?: boolean | undefined
+  readonly manifestDigest?: string | undefined
+}
+
+/** Options controlling `CloudDeploymentStore.open`. */
+export interface CloudDeploymentStoreOptions {
+  /** Durable tenant storage domain (`im_cloud_deployment`). */
+  readonly domain: Domain<typeof cloudDeploymentDomainSpec>
+  /** Tenant runtime private state directory (used for private upload staging). */
+  readonly stateDirectory: string
+  /** Project snapshot publish root (immutable `versions/<vN>` directories + `current`). */
+  readonly publishRoot: string
+  /** Dynamic getter for live Linux capability inventory (installed tools/skills, model routes, credentials, grants). */
+  readonly getInventory: () => LinuxCapabilityInventory
+  /** Initial expiring single-use bootstrap secret provisioned at install (optional if already enrolled). */
+  readonly bootstrap?: {
+    readonly secret: string
+    readonly expiresAt: string
+    readonly authorizedProjects: readonly string[]
+  } | undefined
+  /** Initial profile settings seeded as `rev-0` when no deployment revision exists yet. */
+  readonly initialSeed: InitialDeploymentSeed
+  /** Optional ingress coordinator bridging durable route preparation/commit over local IPC. */
+  readonly ingressCoordinator?: IngressRouteCoordinator | undefined
+  /** Optional grant/revocation verifier invoked during rollback and group challenge consumption. */
+  readonly verifyActiveGrants?: ((
+    projectCode: string,
+    actor?: VerifiedPerson,
+  ) => Promise<{ readonly ok: boolean; readonly reason?: string | undefined }>) | undefined
+  /** Optional observer called after active revision changes (promotion, rollback, reconciliation). */
+  readonly onActiveRevisionChanged?: ((state: ActiveDeploymentState, revision: DeploymentRevisionRecord) => void) | undefined
+  /** Optional deterministic clock for tests. */
+  readonly now?: (() => number) | undefined
+}
+
+/** Authenticated admin principal derived from a valid revocable bearer token. */
+export interface AuthenticatedAdmin {
+  readonly tokenId: string
+  readonly tenantId: string
+  readonly label: string
+  readonly authorizedProjects: readonly string[]
+}
+
+/** Staged file payload supplied to `stageRevision`. */
+export interface StagedFileInput {
+  readonly relativePath: string
+  readonly content: Buffer
+}
+
+/** Optional crash-injection hooks used strictly by Milestone B recovery tests. */
+export interface ActivationTestHooks {
+  /** Invoked immediately after ingress acknowledges durable prepare and before CAS promotion commits. */
+  readonly onAfterPrepareBeforeCommit?: (() => Promise<void> | void) | undefined
+}
+
+/**
+ * Sole-writer tenant deployment store owning bootstrap enrollment, revocable admin tokens,
+ * private file staging, immutable snapshot revisions, CAS-guarded promotion, crash reconciliation,
+ * rollback, guided Feishu group binding, and redacted audit logging.
+ */
+export class CloudDeploymentStore {
+  private readonly adminAuth: KvTable<string, AdminAuthRecord>
+  private readonly adminTokens: KvTable<string, AdminTokenRecord>
+  private readonly revisions: KvTable<string, DeploymentRevisionRecord>
+  private readonly activeState: KvTable<string, ActiveDeploymentState>
+  private readonly groupChallenges: KvTable<string, GroupBindingChallengeRecord>
+  private readonly feishuRoutes: KvTable<string, BoundFeishuGroupRoute>
+  private readonly auditLog: KvTable<string, CloudAuditLogEntry>
+  private readonly pinnedDeliveries: KvTable<string, PinnedDeliveryRecord>
+  private readonly stateDirectory: string
+  private readonly publishRoot: string
+  private readonly getInventory: () => LinuxCapabilityInventory
+  private readonly now: () => number
+  private readonly verifyActiveGrants: CloudDeploymentStoreOptions['verifyActiveGrants']
+  private readonly onActiveRevisionChanged: CloudDeploymentStoreOptions['onActiveRevisionChanged']
+  private ingressCoordinator: IngressRouteCoordinator | undefined
+  private chain: Promise<unknown> = Promise.resolve()
+
+  private constructor(options: CloudDeploymentStoreOptions) {
+    this.adminAuth = options.domain.table('admin_auth')
+    this.adminTokens = options.domain.table('admin_tokens')
+    this.revisions = options.domain.table('revisions')
+    this.activeState = options.domain.table('active_state')
+    this.groupChallenges = options.domain.table('group_challenges')
+    this.feishuRoutes = options.domain.table('feishu_routes')
+    this.auditLog = options.domain.table('audit_log')
+    this.pinnedDeliveries = options.domain.table('pinned_deliveries')
+    this.stateDirectory = options.stateDirectory
+    this.publishRoot = options.publishRoot
+    this.getInventory = options.getInventory
+    this.ingressCoordinator = options.ingressCoordinator
+    this.verifyActiveGrants = options.verifyActiveGrants
+    this.onActiveRevisionChanged = options.onActiveRevisionChanged
+    this.now = options.now ?? Date.now
+  }
+
+  /**
+   * Open the tenant deployment store, seed `rev-0` on first boot, initialize bootstrap auth if supplied,
+   * and expire stale group challenges.
+   *
+   * @param options - Storage domain, directories, inventory provider, bootstrap secret, and initial seed.
+   * @returns Ready `CloudDeploymentStore`.
+   */
+  static async open(options: CloudDeploymentStoreOptions): Promise<CloudDeploymentStore> {
+    const store = new CloudDeploymentStore(options)
+    await store.initialize(options.bootstrap, options.initialSeed)
+    return store
+  }
+
+  /**
+   * Attach or replace the ingress route coordinator (for example after IPC wiring initializes).
+   *
+   * @param coordinator - Authenticated ingress route coordinator.
+   */
+  setIngressCoordinator(coordinator: IngressRouteCoordinator | undefined): void {
+    this.ingressCoordinator = coordinator
+  }
+
+  /**
+   * Return the current Linux capability inventory advertised before enrollment and used for validation.
+   *
+   * @returns Validated live capability inventory.
+   */
+  capabilities(): LinuxCapabilityInventory {
+    return this.getInventory()
+  }
+
+  /**
+   * Read the current active deployment state synchronously for admission-time revision pinning.
+   *
+   * @returns Active deployment state (`activeRevisionId`, `generation`, `previousRevisionId`).
+   */
+  currentActiveState(): ActiveDeploymentState {
+    const current = this.activeState.get('current')
+    if (!current) throw new Error('Cloud deployment store is not initialized')
+    return current
+  }
+
+  /**
+   * Read one revision record by ID synchronously.
+   *
+   * @param revisionId - Revision identifier.
+   * @returns Stored revision record or undefined.
+   */
+  getRevision(revisionId: string): DeploymentRevisionRecord | undefined {
+    return this.revisions.get(revisionId)
+  }
+
+  /**
+   * Read the active revision record synchronously for admission-time resolution.
+   *
+   * @returns Active revision record.
+   */
+  currentActiveRevision(): DeploymentRevisionRecord {
+    const active = this.currentActiveState()
+    const rev = this.revisions.get(active.activeRevisionId)
+    if (!rev) throw new Error(`Active deployment revision '${active.activeRevisionId}' is missing`)
+    return rev
+  }
+
+  /**
+   * Atomically pin an admitted delivery to either its explicitly carried generation (active or retained previous)
+   * or the current active deployment revision and snapshot. Repeated calls for the same `deliveryKey` return
+   * the already-pinned immutable record without moving it to a later revision.
+   *
+   * @param deliveryKey - Canonical ingress delivery key.
+   * @param requestedGeneration - Optional deployment generation carried by ingress at admission.
+   * @returns Durable admission pin binding this delivery to one immutable revision and snapshot.
+   */
+  pinDeliveryForAdmission(deliveryKey: string, requestedGeneration?: number): Promise<PinnedDeliveryRecord> {
+    return this.mutate(async () => {
+      const existing = this.pinnedDeliveries.get(deliveryKey)
+      if (existing) return existing
+      const active = this.currentActiveState()
+      let chosenRevisionId = active.activeRevisionId
+      let chosenGeneration = active.generation
+      if (
+        requestedGeneration !== undefined
+        && requestedGeneration === active.previousGeneration
+        && active.previousRevisionId !== null
+      ) {
+        chosenRevisionId = active.previousRevisionId
+        chosenGeneration = active.previousGeneration
+      }
+      const revision = this.revisions.get(chosenRevisionId)
+      if (!revision) {
+        throw new Error(`Deployment revision '${chosenRevisionId}' is missing during admission`)
+      }
+      const record: PinnedDeliveryRecord = {
+        deliveryKey,
+        tenantId: revision.tenantId,
+        projectCode: revision.projectCode,
+        revisionId: revision.revisionId,
+        generation: chosenGeneration,
+        snapshotVersion: revision.snapshotVersion,
+        snapshotPath: revision.snapshotPath,
+        groupReadable: revision.manifest?.desiredAudience.groupReadable ?? false,
+        pinnedAt: this.nowIso(),
+      }
+      await this.pinnedDeliveries.put(deliveryKey, record)
+      return record
+    })
+  }
+
+  /**
+   * Look up the immutable revision pin recorded when a delivery was admitted.
+   *
+   * @param deliveryKey - Canonical ingress delivery key.
+   * @returns Pinned delivery record or undefined.
+   */
+  getPinnedDelivery(deliveryKey: string): PinnedDeliveryRecord | undefined {
+    return this.pinnedDeliveries.get(deliveryKey)
+  }
+
+  /**
+   * Reissue a fresh expiring single-use bootstrap secret for operator-local recovery.
+   * Existing non-revoked tokens remain valid unless explicitly revoked.
+   *
+   * @param secret - New single-use bootstrap secret.
+   * @param expiresAt - ISO-8601 expiry timestamp.
+   * @param authorizedProjects - Projects granted to the next enrolled admin credential.
+   * @returns Completion once persisted and audited.
+   */
+  reissueBootstrapSecret(secret: string, expiresAt: string, authorizedProjects: readonly string[]): Promise<void> {
+    return this.mutate(async () => {
+      if (secret.trim().length < 16) throw new Error('Bootstrap secret must be at least 16 characters')
+      const tenantId = this.getInventory().tenantId
+      await this.adminAuth.put('bootstrap', {
+        id: 'bootstrap',
+        tenantId,
+        bootstrapSecretHash: sha256Hex(secret),
+        bootstrapExpiresAt: expiresAt,
+        bootstrapConsumedAt: null,
+        bootstrapConsumedByTokenId: null,
+        authorizedProjects: [...authorizedProjects],
+        updatedAt: this.nowIso(),
+      })
+      await this.appendAudit({
+        actorTokenId: null,
+        action: 'bootstrap_reissued',
+        tenantId,
+        projectCode: null,
+        revisionId: null,
+        outcome: 'ok',
+        detail: `Reissued expiring bootstrap secret for ${authorizedProjects.length} project(s)`,
+      })
+    })
+  }
+
+  /**
+   * Exchange the single-use expiring bootstrap secret for a revocable, tenant-scoped admin bearer credential.
+   *
+   * @param input - Bootstrap secret and administrator device label.
+   * @returns Newly minted token ID, bearer secret (returned once), tenant ID, and authorized projects.
+   */
+  enrollAdmin(input: {
+    readonly bootstrapSecret: string
+    readonly label: string
+  }): Promise<{
+    readonly tokenId: string
+    readonly adminToken: string
+    readonly tenantId: string
+    readonly authorizedProjects: readonly string[]
+  }> {
+    return this.mutate(async () => {
+      const tenantId = this.getInventory().tenantId
+      const auth = this.adminAuth.get('bootstrap')
+      if (!auth) {
+        await this.appendAudit({
+          actorTokenId: null, action: 'admin_enroll', tenantId, projectCode: null, revisionId: null,
+          outcome: 'denied', detail: 'Bootstrap secret is not provisioned',
+        })
+        throw new CloudDeploymentError('BOOTSTRAP_INVALID', 401, 'Bootstrap enrollment is not provisioned on this server')
+      }
+      if (auth.bootstrapConsumedAt !== null) {
+        await this.appendAudit({
+          actorTokenId: null, action: 'admin_enroll', tenantId, projectCode: null, revisionId: null,
+          outcome: 'denied', detail: 'Rejected replay of consumed bootstrap secret',
+        })
+        throw new CloudDeploymentError('BOOTSTRAP_USED', 401, 'Bootstrap secret was already used; ask the host operator to issue a recovery secret')
+      }
+      const expiresMs = Date.parse(auth.bootstrapExpiresAt)
+      if (!Number.isFinite(expiresMs) || this.now() >= expiresMs) {
+        await this.appendAudit({
+          actorTokenId: null, action: 'admin_enroll', tenantId, projectCode: null, revisionId: null,
+          outcome: 'denied', detail: 'Rejected expired bootstrap secret',
+        })
+        throw new CloudDeploymentError('BOOTSTRAP_EXPIRED', 401, 'Bootstrap secret has expired; ask the host operator to issue a new secret')
+      }
+      if (!constantTimeHexEqual(sha256Hex(input.bootstrapSecret), auth.bootstrapSecretHash)) {
+        await this.appendAudit({
+          actorTokenId: null, action: 'admin_enroll', tenantId, projectCode: null, revisionId: null,
+          outcome: 'denied', detail: 'Rejected invalid bootstrap secret',
+        })
+        throw new CloudDeploymentError('BOOTSTRAP_INVALID', 401, 'Bootstrap secret is invalid')
+      }
+
+      const tokenId = randomUUID()
+      const secretPart = randomBytes(32).toString('base64url')
+      const adminToken = `dsh-adm.${tokenId}.${secretPart}`
+      const nowIso = this.nowIso()
+      await this.adminTokens.put(tokenId, {
+        tokenId,
+        tenantId: auth.tenantId,
+        label: input.label.trim() || 'Octopus Desktop Admin',
+        tokenHash: sha256Hex(secretPart),
+        authorizedProjects: [...auth.authorizedProjects],
+        createdAt: nowIso,
+        rotatedFromTokenId: null,
+        revokedAt: null,
+        revokedReason: null,
+      })
+      await this.adminAuth.put('bootstrap', {
+        ...auth,
+        bootstrapConsumedAt: nowIso,
+        bootstrapConsumedByTokenId: tokenId,
+        updatedAt: nowIso,
+      })
+      await this.appendAudit({
+        actorTokenId: tokenId, action: 'admin_enroll', tenantId: auth.tenantId, projectCode: null, revisionId: null,
+        outcome: 'ok', detail: 'Admin credential enrolled via single-use bootstrap secret',
+      })
+      return {
+        tokenId,
+        adminToken,
+        tenantId: auth.tenantId,
+        authorizedProjects: [...auth.authorizedProjects],
+      }
+    })
+  }
+
+  /**
+   * Authenticate a presented admin bearer credential (`dsh-adm.<tokenId>.<secret>`).
+   * Rejects participant room tokens, malformed tokens, unknown tokens, and revoked tokens.
+   *
+   * @param bearerToken - Raw token string without the `Bearer ` prefix.
+   * @returns Authenticated tenant-scoped admin principal.
+   */
+  authenticateAdminToken(bearerToken: string): AuthenticatedAdmin {
+    const match = /^dsh-adm\.([0-9a-f-]{36})\.([a-zA-Z0-9_-]{24,256})$/.exec(bearerToken.trim())
+    if (!match?.[1] || !match[2] || !z.uuid().safeParse(match[1]).success) {
+      throw new CloudDeploymentError('INVALID_ADMIN_CREDENTIAL', 401, 'Valid tenant admin credential is required')
+    }
+    const tokenId = match[1]
+    const secretPart = match[2]
+    const record = this.adminTokens.get(tokenId)
+    if (!record) {
+      throw new CloudDeploymentError('INVALID_ADMIN_CREDENTIAL', 401, 'Admin credential is not recognized')
+    }
+    if (record.revokedAt !== null) {
+      throw new CloudDeploymentError('ADMIN_TOKEN_REVOKED', 401, 'Admin credential has been revoked')
+    }
+    if (!constantTimeHexEqual(sha256Hex(secretPart), record.tokenHash)) {
+      throw new CloudDeploymentError('INVALID_ADMIN_CREDENTIAL', 401, 'Admin credential is invalid')
+    }
+    const expectedTenant = this.getInventory().tenantId
+    if (record.tenantId !== expectedTenant) {
+      throw new CloudDeploymentError('TENANT_MISMATCH', 403, 'Admin credential belongs to a different tenant')
+    }
+    return {
+      tokenId: record.tokenId,
+      tenantId: record.tenantId,
+      label: record.label,
+      authorizedProjects: [...record.authorizedProjects],
+    }
+  }
+
+  /**
+   * Rotate an active admin token, issuing a fresh bearer secret and revoking the superseded token.
+   *
+   * @param actor - Authenticated admin requesting rotation.
+   * @param label - Optional replacement label.
+   * @returns New token ID and one-time bearer secret.
+   */
+  rotateAdminToken(actor: AuthenticatedAdmin, label?: string): Promise<{
+    readonly tokenId: string
+    readonly adminToken: string
+    readonly rotatedFromTokenId: string
+  }> {
+    return this.mutate(async () => {
+      const existing = this.adminTokens.get(actor.tokenId)
+      if (!existing || existing.revokedAt !== null) {
+        throw new CloudDeploymentError('ADMIN_TOKEN_REVOKED', 401, 'Admin credential is no longer active')
+      }
+      const nextTokenId = randomUUID()
+      const secretPart = randomBytes(32).toString('base64url')
+      const adminToken = `dsh-adm.${nextTokenId}.${secretPart}`
+      const nowIso = this.nowIso()
+      await this.adminTokens.put(nextTokenId, {
+        tokenId: nextTokenId,
+        tenantId: existing.tenantId,
+        label: label?.trim() || existing.label,
+        tokenHash: sha256Hex(secretPart),
+        authorizedProjects: [...existing.authorizedProjects],
+        createdAt: nowIso,
+        rotatedFromTokenId: existing.tokenId,
+        revokedAt: null,
+        revokedReason: null,
+      })
+      await this.adminTokens.put(existing.tokenId, {
+        ...existing,
+        revokedAt: nowIso,
+        revokedReason: 'rotated',
+      })
+      await this.appendAudit({
+        actorTokenId: nextTokenId, action: 'admin_token_rotate', tenantId: existing.tenantId,
+        projectCode: null, revisionId: null, outcome: 'ok',
+        detail: `Rotated admin token from ${existing.tokenId} to ${nextTokenId}`,
+      })
+      return { tokenId: nextTokenId, adminToken, rotatedFromTokenId: existing.tokenId }
+    })
+  }
+
+  /**
+   * Explicitly revoke an admin token; revocations persist independently of deployment rollback.
+   *
+   * @param tokenId - Token ID to revoke.
+   * @param reason - Redacted revocation reason.
+   * @returns Completion once persisted and audited.
+   */
+  revokeAdminToken(tokenId: string, reason: string = 'operator_revoked'): Promise<void> {
+    return this.mutate(async () => {
+      const existing = this.adminTokens.get(tokenId)
+      if (!existing) throw new CloudDeploymentError('INVALID_ADMIN_CREDENTIAL', 404, 'Admin token not found')
+      if (existing.revokedAt !== null) return
+      await this.adminTokens.put(tokenId, {
+        ...existing,
+        revokedAt: this.nowIso(),
+        revokedReason: reason.slice(0, 256),
+      })
+      await this.appendAudit({
+        actorTokenId: null, action: 'admin_token_revoke', tenantId: existing.tenantId,
+        projectCode: null, revisionId: null, outcome: 'ok',
+        detail: `Revoked admin token ${tokenId} (${reason.slice(0, 64)})`,
+      })
+    })
+  }
+
+  /**
+   * Independently validate a portable release manifest against Linux's live inventory and admin authorization
+   * without mutating any revision or filesystem state.
+   *
+   * @param actor - Authenticated tenant admin.
+   * @param manifest - Portable release manifest received from Desktop.
+   * @returns Structured Linux validation report.
+   */
+  validateManifest(actor: AuthenticatedAdmin, manifest: CloudReleaseManifest): Promise<CloudReleaseValidationReport> {
+    return this.mutate(async () => {
+      this.assertTenantAndProject(actor, manifest.tenantId, manifest.projectCode)
+      const report = validateCloudReleaseManifest(manifest, {
+        checkedBy: 'linux-runtime',
+        inventory: this.getInventory(),
+        enforceTenantMatch: true,
+        enforceProjectGrant: true,
+        enforceProvisionedCredentialRefs: true,
+      })
+      await this.appendAudit({
+        actorTokenId: actor.tokenId,
+        action: 'deployment_validate',
+        tenantId: actor.tenantId,
+        projectCode: manifest.projectCode,
+        revisionId: null,
+        outcome: report.ok ? 'ok' : 'denied',
+        detail: report.ok
+          ? `Manifest ${report.manifestDigest.slice(0, 12)} passed independent Linux validation`
+          : `Manifest ${report.manifestDigest.slice(0, 12)} rejected with ${report.issues.length} issue(s)`,
+      })
+      return report
+    })
+  }
+
+  /**
+   * Privately stage files, verify complete manifest + byte lengths + SHA-256 digests, and materialize
+   * an immutable snapshot revision without activating it.
+   *
+   * Retrying with the same `uploadRequestId` and identical manifest returns the existing revision idempotently.
+   * A failed stage leaves the active revision serving cleanly.
+   *
+   * @param actor - Authenticated tenant admin.
+   * @param input - Persistent upload request ID, portable manifest, and file byte payloads.
+   * @returns Staged revision record, validation report, and idempotency flag.
+   */
+  stageRevision(actor: AuthenticatedAdmin, input: {
+    readonly uploadRequestId: string
+    readonly manifest: CloudReleaseManifest
+    readonly files: readonly StagedFileInput[]
+  }): Promise<{
+    readonly revision: DeploymentRevisionRecord
+    readonly validation: CloudReleaseValidationReport
+    readonly idempotentReplay: boolean
+  }> {
+    return this.mutate(async () => {
+      this.assertTenantAndProject(actor, input.manifest.tenantId, input.manifest.projectCode)
+      const manifestDigest = computeCloudReleaseManifestDigest(input.manifest)
+
+      // Check idempotent retry by persistent uploadRequestId.
+      const existingByRequest = this.findRevisionByUploadRequestId(input.uploadRequestId)
+      if (existingByRequest !== undefined) {
+        if (existingByRequest.manifestDigest !== manifestDigest || existingByRequest.projectCode !== input.manifest.projectCode) {
+          await this.appendAudit({
+            actorTokenId: actor.tokenId,
+            action: 'deployment_stage',
+            tenantId: actor.tenantId,
+            projectCode: input.manifest.projectCode,
+            revisionId: existingByRequest.revisionId,
+            outcome: 'conflict',
+            detail: `Conflicting payload for uploadRequestId ${input.uploadRequestId}`,
+          })
+          throw new CloudDeploymentError(
+            'UPLOAD_REQUEST_CONFLICT',
+            409,
+            `Upload request ID '${input.uploadRequestId}' was already used for a different manifest payload`,
+          )
+        }
+        const replayValidation = validateCloudReleaseManifest(input.manifest, {
+          checkedBy: 'linux-runtime',
+          inventory: this.getInventory(),
+          enforceTenantMatch: true,
+          enforceProjectGrant: true,
+          enforceProvisionedCredentialRefs: true,
+        })
+        return { revision: existingByRequest, validation: replayValidation, idempotentReplay: true }
+      }
+
+      // Build file buffer map and reject duplicate paths cleanly before touching disk.
+      const stagedMap = new Map<string, Buffer>()
+      for (const file of input.files) {
+        if (!isSafeRelativeReleasePath(file.relativePath) || stagedMap.has(file.relativePath)) {
+          const invalidReport = validateCloudReleaseManifest(input.manifest, {
+            checkedBy: 'linux-runtime',
+            inventory: this.getInventory(),
+            stagedFiles: stagedMap,
+            enforceTenantMatch: true,
+            enforceProjectGrant: true,
+            enforceProvisionedCredentialRefs: true,
+          })
+          throw new CloudDeploymentError(
+            'MANIFEST_VALIDATION_FAILED',
+            422,
+            `Invalid or duplicate staged file path '${file.relativePath}'`,
+            { validation: invalidReport },
+          )
+        }
+        stagedMap.set(file.relativePath, file.content)
+      }
+
+      const validation = validateCloudReleaseManifest(input.manifest, {
+        checkedBy: 'linux-runtime',
+        inventory: this.getInventory(),
+        stagedFiles: stagedMap,
+        enforceTenantMatch: true,
+        enforceProjectGrant: true,
+        enforceProvisionedCredentialRefs: true,
+      })
+      if (!validation.ok) {
+        await this.appendAudit({
+          actorTokenId: actor.tokenId,
+          action: 'deployment_stage',
+          tenantId: actor.tenantId,
+          projectCode: input.manifest.projectCode,
+          revisionId: null,
+          outcome: 'denied',
+          detail: `Rejected stage (${validation.issues.length} validation issue(s))`,
+        })
+        throw new CloudDeploymentError(
+          'MANIFEST_VALIDATION_FAILED',
+          422,
+          `Release manifest failed independent Linux validation (${validation.issues.length} issue(s))`,
+          { validation },
+        )
+      }
+
+      const revisionNumber = this.nextRevisionNumber()
+      const revisionId = `rev-${revisionNumber}`
+      const snapshotVersion = await this.nextSnapshotVersion()
+      const stagingDir = join(this.stateDirectory, 'deployments', 'staging', `${revisionId}-${randomUUID()}`)
+      const versionsRoot = join(this.publishRoot, 'versions')
+      const finalSnapshotDir = join(versionsRoot, snapshotVersion)
+
+      await mkdir(stagingDir, { recursive: true, mode: 0o700 })
+      try {
+        for (const entry of input.manifest.files) {
+          const content = stagedMap.get(entry.relativePath)
+          if (content === undefined) {
+            throw new CloudDeploymentError('MANIFEST_VALIDATION_FAILED', 422, `Missing content for '${entry.relativePath}'`)
+          }
+          const targetPath = join(stagingDir, ...entry.relativePath.split('/'))
+          await mkdir(dirname(targetPath), { recursive: true, mode: 0o700 })
+          await writeFile(targetPath, content, { mode: 0o444 })
+        }
+
+        const groupReadableFiles = input.manifest.desiredAudience.groupReadable
+          ? input.manifest.files.filter(f => f.groupReadable).map(f => f.relativePath)
+          : undefined
+        const snapshotManifest: SnapshotManifest = {
+          version: snapshotVersion,
+          projectCode: input.manifest.projectCode,
+          ...(input.manifest.projectTitle !== undefined ? { projectTitle: input.manifest.projectTitle } : {}),
+          guidelines: input.manifest.guidelinesFile,
+          groupReadable: input.manifest.desiredAudience.groupReadable,
+          ...(groupReadableFiles !== undefined ? { groupReadableFiles } : {}),
+        }
+        const manifestHandle = await open(join(stagingDir, 'manifest.json'), 'w', 0o444)
+        try {
+          await manifestHandle.writeFile(JSON.stringify(snapshotManifest))
+          await manifestHandle.sync()
+        } finally {
+          await manifestHandle.close()
+        }
+
+        await mkdir(versionsRoot, { recursive: true, mode: 0o700 })
+        await rename(stagingDir, finalSnapshotDir)
+        const canonicalSnapshotPath = await realpath(finalSnapshotDir)
+        const nowIso = this.nowIso()
+        const record: DeploymentRevisionRecord = {
+          revisionId,
+          tenantId: actor.tenantId,
+          projectCode: input.manifest.projectCode,
+          uploadRequestId: input.uploadRequestId,
+          manifestDigest,
+          manifest: input.manifest,
+          snapshotVersion,
+          snapshotPath: canonicalSnapshotPath,
+          status: 'staged',
+          generation: 0,
+          ingressEnabled: false,
+          createdAt: nowIso,
+          activatedAt: null,
+          supersededAt: null,
+          createdByTokenId: actor.tokenId,
+          lastActivationRequestId: null,
+          lastError: null,
+        }
+        await this.revisions.put(revisionId, record)
+        await this.appendAudit({
+          actorTokenId: actor.tokenId,
+          action: 'deployment_stage',
+          tenantId: actor.tenantId,
+          projectCode: input.manifest.projectCode,
+          revisionId,
+          outcome: 'ok',
+          detail: `Staged immutable revision ${revisionId} (${snapshotVersion}, ${input.manifest.files.length} file(s), ingress disabled)`,
+        })
+        return { revision: record, validation, idempotentReplay: false }
+      } catch (error) {
+        await rm(stagingDir, { recursive: true, force: true }).catch(() => undefined)
+        throw error
+      }
+    })
+  }
+
+  /**
+   * Promote a staged verified revision with compare-and-swap against the previous active revision
+   * and durable ingress preparation/acknowledgement before commit.
+   *
+   * Retrying with the same `activationRequestId` after a lost response returns the active revision idempotently.
+   *
+   * @param actor - Authenticated tenant admin.
+   * @param input - Persistent activation request ID, target revision ID, expected active revision ID, and optional ingress enable flag.
+   * @param hooks - Optional Milestone B crash-injection hooks; omitted in production.
+   * @returns Activated revision, updated active state, and idempotency flag.
+   */
+  activateRevision(
+    actor: AuthenticatedAdmin,
+    input: {
+      readonly activationRequestId: string
+      readonly revisionId: string
+      readonly expectedActiveRevisionId: string
+      readonly enableIngress?: boolean | undefined
+    },
+    hooks?: ActivationTestHooks,
+  ): Promise<{
+    readonly revision: DeploymentRevisionRecord
+    readonly active: ActiveDeploymentState
+    readonly idempotentReplay: boolean
+  }> {
+    return this.mutate(async () => {
+      const target = this.revisions.get(input.revisionId)
+      if (!target) {
+        throw new CloudDeploymentError('REVISION_NOT_FOUND', 404, `Revision '${input.revisionId}' does not exist`)
+      }
+      this.assertTenantAndProject(actor, target.tenantId, target.projectCode)
+
+      const active = this.currentActiveState()
+      // Idempotent retry when an earlier response was lost after promotion succeeded.
+      if (target.lastActivationRequestId === input.activationRequestId && active.activeRevisionId === target.revisionId) {
+        return { revision: target, active, idempotentReplay: true }
+      }
+      if (active.pendingActivation !== null && active.pendingActivation.activationRequestId !== input.activationRequestId) {
+        throw new CloudDeploymentError(
+          'ACTIVATION_IN_PROGRESS',
+          409,
+          `Another activation ('${active.pendingActivation.activationRequestId}') is pending reconciliation`,
+          { currentActiveRevisionId: active.activeRevisionId, currentGeneration: active.generation },
+        )
+      }
+      if (active.activeRevisionId !== input.expectedActiveRevisionId) {
+        await this.appendAudit({
+          actorTokenId: actor.tokenId,
+          action: 'deployment_activate',
+          tenantId: actor.tenantId,
+          projectCode: target.projectCode,
+          revisionId: target.revisionId,
+          outcome: 'conflict',
+          detail: `CAS conflict: expected ${input.expectedActiveRevisionId}, actual ${active.activeRevisionId}`,
+        })
+        throw new CloudDeploymentError(
+          'CAS_CONFLICT',
+          409,
+          `Active revision changed (expected '${input.expectedActiveRevisionId}', current '${active.activeRevisionId}'); refresh before activating`,
+          { currentActiveRevisionId: active.activeRevisionId, currentGeneration: active.generation },
+        )
+      }
+
+      return this.promoteRevisionLocked(actor, target, active, {
+        activationRequestId: input.activationRequestId,
+        expectedActiveRevisionId: input.expectedActiveRevisionId,
+        enableIngress: input.enableIngress ?? false,
+        actionName: 'deployment_activate',
+      }, hooks)
+    })
+  }
+
+  /**
+   * Roll back future runs to an earlier verified revision with CAS protection.
+   * Rechecks current grants, Linux inventory, and revocations; revocations are never undone by rollback.
+   *
+   * @param actor - Authenticated tenant admin.
+   * @param input - Persistent rollback request ID, target prior revision ID, and expected current active revision ID.
+   * @returns Newly active rolled-back revision and updated active state.
+   */
+  rollbackRevision(actor: AuthenticatedAdmin, input: {
+    readonly rollbackRequestId: string
+    readonly targetRevisionId: string
+    readonly expectedActiveRevisionId: string
+  }): Promise<{
+    readonly revision: DeploymentRevisionRecord
+    readonly active: ActiveDeploymentState
+    readonly idempotentReplay: boolean
+  }> {
+    return this.mutate(async () => {
+      const target = this.revisions.get(input.targetRevisionId)
+      if (!target) {
+        throw new CloudDeploymentError('REVISION_NOT_FOUND', 404, `Revision '${input.targetRevisionId}' does not exist`)
+      }
+      this.assertTenantAndProject(actor, target.tenantId, target.projectCode)
+
+      const active = this.currentActiveState()
+      if (target.lastActivationRequestId === input.rollbackRequestId && active.activeRevisionId === target.revisionId) {
+        return { revision: target, active, idempotentReplay: true }
+      }
+      if (target.status !== 'superseded' && target.status !== 'staged') {
+        throw new CloudDeploymentError(
+          'REVISION_NOT_ROLLBACK_ELIGIBLE',
+          409,
+          `Revision '${target.revisionId}' (status '${target.status}') cannot be rolled back to`,
+        )
+      }
+      if (active.activeRevisionId !== input.expectedActiveRevisionId) {
+        throw new CloudDeploymentError(
+          'CAS_CONFLICT',
+          409,
+          `Active revision changed (expected '${input.expectedActiveRevisionId}', current '${active.activeRevisionId}'); refresh before rolling back`,
+          { currentActiveRevisionId: active.activeRevisionId, currentGeneration: active.generation },
+        )
+      }
+      if (this.verifyActiveGrants !== undefined) {
+        const grantCheck = await this.verifyActiveGrants(target.projectCode)
+        if (!grantCheck.ok) {
+          throw new CloudDeploymentError('GRANT_REVOKED', 403, grantCheck.reason ?? 'Current project grants do not allow rollback')
+        }
+      }
+
+      return this.promoteRevisionLocked(actor, target, active, {
+        activationRequestId: input.rollbackRequestId,
+        expectedActiveRevisionId: input.expectedActiveRevisionId,
+        enableIngress: target.ingressEnabled,
+        actionName: 'deployment_rollback',
+      })
+    })
+  }
+
+  /**
+   * Reconcile any interrupted activation left in SQLite after a crash before or after ingress acknowledgement.
+   * Reconciles lost acknowledgements by request ID without dropping the previous generation mapping.
+   *
+   * @returns Outcome describing whether no work was pending, an unprepared activation was aborted, or a prepared activation was promoted.
+   */
+  reconcilePendingActivation(): Promise<{
+    readonly status: 'clean' | 'aborted_unprepared' | 'promoted_prepared'
+    readonly active: ActiveDeploymentState
+  }> {
+    return this.mutate(async () => {
+      const active = this.currentActiveState()
+      const pending = active.pendingActivation
+      if (!pending) {
+        return { status: 'clean', active }
+      }
+      const target = this.revisions.get(pending.targetRevisionId)
+      if (!target) {
+        const cleared: ActiveDeploymentState = { ...active, pendingActivation: null, updatedAt: this.nowIso() }
+        await this.activeState.put('current', cleared)
+        return { status: 'aborted_unprepared', active: cleared }
+      }
+
+      let ingressPrepared = pending.phase === 'ingress_prepared'
+      if (!ingressPrepared && this.ingressCoordinator !== undefined) {
+        const inspected = await this.ingressCoordinator.inspectRequest(pending.activationRequestId)
+        ingressPrepared = inspected.prepared || inspected.committed
+      }
+
+      if (!ingressPrepared) {
+        await this.revisions.put(target.revisionId, {
+          ...target,
+          status: target.activatedAt === null ? 'staged' : 'superseded',
+          lastError: 'Interrupted before ingress acknowledged durable preparation',
+        })
+        const cleared: ActiveDeploymentState = { ...active, pendingActivation: null, updatedAt: this.nowIso() }
+        await this.activeState.put('current', cleared)
+        await this.appendAudit({
+          actorTokenId: pending.actorTokenId,
+          action: 'deployment_reconcile',
+          tenantId: active.tenantId,
+          projectCode: target.projectCode,
+          revisionId: target.revisionId,
+          outcome: 'failed',
+          detail: `Reconciled interrupted activation ${pending.activationRequestId}: ingress had not prepared; retained ${active.activeRevisionId}`,
+        })
+        return { status: 'aborted_unprepared', active: cleared }
+      }
+
+      // Ingress durably acknowledged preparation (or lost ack was recovered): finish CAS promotion idempotently.
+      const promoted = await this.finishPromotionCommitLocked(target, active, {
+        activationRequestId: pending.activationRequestId,
+        targetGeneration: pending.targetGeneration,
+        enableIngress: pending.enableIngress,
+        actorTokenId: pending.actorTokenId,
+        actionName: 'deployment_reconcile',
+      })
+      return { status: 'promoted_prepared', active: promoted.active }
+    })
+  }
+
+  /**
+   * Start a short-lived single-use guided Feishu group binding challenge scoped to tenant, app,
+   * project, target revision, and authorized platform sender.
+   *
+   * @param actor - Authenticated tenant admin.
+   * @param input - App ID, project code, target revision ID, authorized Feishu sender, and optional TTL.
+   * @returns Challenge metadata plus the one-time human-copyable verification code.
+   */
+  beginGroupBinding(actor: AuthenticatedAdmin, input: {
+    readonly appId: string
+    readonly projectCode: string
+    readonly targetRevisionId: string
+    readonly authorizedSender: VerifiedPerson
+    readonly ttlMs?: number | undefined
+  }): Promise<{
+    readonly challenge: RedactedGroupBindingChallenge
+    readonly code: string
+  }> {
+    return this.mutate(async () => {
+      const target = this.revisions.get(input.targetRevisionId)
+      if (!target) {
+        throw new CloudDeploymentError('REVISION_NOT_FOUND', 404, `Revision '${input.targetRevisionId}' does not exist`)
+      }
+      this.assertTenantAndProject(actor, target.tenantId, input.projectCode)
+      if (target.projectCode !== input.projectCode) {
+        throw new CloudDeploymentError('PROJECT_NOT_AUTHORIZED', 403, 'Target revision belongs to a different project')
+      }
+      if (input.authorizedSender.appId !== input.appId) {
+        throw new CloudDeploymentError('CHALLENGE_INVALID_STATE', 400, 'Authorized sender appId must match target Feishu appId')
+      }
+      await this.expireStaleChallengesLocked()
+
+      const ttlMs = Math.min(Math.max(input.ttlMs ?? 300_000, 1_000), 900_000)
+      const nowMs = this.now()
+      const nowIso = new Date(nowMs).toISOString()
+      const expiresAt = new Date(nowMs + ttlMs).toISOString()
+      const challengeId = randomUUID()
+      const code = generateGroupChallengeCode()
+
+      const record: GroupBindingChallengeRecord = {
+        challengeId,
+        tenantId: actor.tenantId,
+        appId: input.appId,
+        projectCode: input.projectCode,
+        targetRevisionId: target.revisionId,
+        authorizedSender: input.authorizedSender,
+        codeHash: sha256Hex(code),
+        status: 'pending',
+        expiresAt,
+        capturedChatId: null,
+        capturedAt: null,
+        capturedByEventId: null,
+        confirmedAt: null,
+        createdByTokenId: actor.tokenId,
+        createdAt: nowIso,
+      }
+      await this.groupChallenges.put(challengeId, record)
+      await this.appendAudit({
+        actorTokenId: actor.tokenId,
+        action: 'feishu_group_binding_begin',
+        tenantId: actor.tenantId,
+        projectCode: input.projectCode,
+        revisionId: target.revisionId,
+        outcome: 'ok',
+        detail: `Started single-use group binding challenge ${challengeId} for app ${input.appId}`,
+      })
+      return { challenge: redactChallenge(record), code }
+    })
+  }
+
+  /**
+   * Consume an authenticated Feishu group `@bot` mention carrying a single-use group binding code.
+   * Atomically rejects wrong chat types, non-bot mentions, wrong senders, wrong apps/tenants,
+   * expired/replayed/concurrent challenges, and revoked authority, yielding no route.
+   *
+   * @param event - Normalized authenticated Feishu message observed by cloud ingress in pairing-only mode.
+   * @returns Capture result identifying the matched challenge and normalized group `chatId`, or denial reason.
+   */
+  consumeGroupBindingChallenge(event: {
+    readonly appId: string
+    readonly tenantId: string
+    readonly chatId: string
+    readonly chatType: 'p2p' | 'group'
+    readonly sender: VerifiedPerson
+    readonly botMentioned: boolean
+    readonly text: string
+    readonly eventId: string
+  }): Promise<
+    | { readonly matched: true; readonly challenge: RedactedGroupBindingChallenge }
+    | { readonly matched: false; readonly reason: string }
+  > {
+    return this.mutate(async () => {
+      await this.expireStaleChallengesLocked()
+      if (event.chatType !== 'group') {
+        return { matched: false, reason: 'Group binding challenge requires a Feishu group chat, not a private DM' }
+      }
+      if (!event.botMentioned) {
+        return { matched: false, reason: 'Group binding challenge requires an explicit bound-bot @mention' }
+      }
+      const extracted = extractGroupChallengeCode(event.text)
+      if (extracted === undefined) {
+        return { matched: false, reason: 'Message does not contain a valid single-use group binding code' }
+      }
+      const candidateHash = sha256Hex(extracted)
+      const nowMs = this.now()
+      const expectedSenderKey = personKey(event.sender)
+
+      for (const record of tableValues(this.groupChallenges)) {
+        if (!constantTimeHexEqual(record.codeHash, candidateHash)) continue
+        if (record.status !== 'pending') {
+          return { matched: false, reason: `Challenge ${record.challengeId} is no longer pending (${record.status})` }
+        }
+        if (Date.parse(record.expiresAt) <= nowMs) {
+          await this.groupChallenges.put(record.challengeId, { ...record, status: 'expired' })
+          return { matched: false, reason: 'Group binding challenge has expired' }
+        }
+        if (record.appId !== event.appId) {
+          return { matched: false, reason: 'App ID does not match group binding challenge' }
+        }
+        if (record.authorizedSender.tenantId !== event.tenantId) {
+          return { matched: false, reason: 'Feishu organization tenant does not match group binding challenge' }
+        }
+        if (personKey(record.authorizedSender) !== expectedSenderKey) {
+          await this.appendAudit({
+            actorTokenId: record.createdByTokenId,
+            action: 'feishu_group_binding_capture',
+            tenantId: record.tenantId,
+            projectCode: record.projectCode,
+            revisionId: record.targetRevisionId,
+            outcome: 'denied',
+            detail: `Rejected wrong group claimant for challenge ${record.challengeId}`,
+          })
+          return { matched: false, reason: 'Sender is not the authorized platform claimant for this challenge' }
+        }
+        const creatorToken = this.adminTokens.get(record.createdByTokenId)
+        if (!creatorToken || creatorToken.revokedAt !== null) {
+          await this.appendAudit({
+            actorTokenId: record.createdByTokenId,
+            action: 'feishu_group_binding_capture',
+            tenantId: record.tenantId,
+            projectCode: record.projectCode,
+            revisionId: record.targetRevisionId,
+            outcome: 'denied',
+            detail: `Rejected challenge ${record.challengeId} because admin credential was revoked`,
+          })
+          return { matched: false, reason: 'Admin authority for this challenge has been revoked' }
+        }
+        if (this.verifyActiveGrants !== undefined) {
+          const grantCheck = await this.verifyActiveGrants(record.projectCode, event.sender)
+          if (!grantCheck.ok) {
+            await this.appendAudit({
+              actorTokenId: record.createdByTokenId,
+              action: 'feishu_group_binding_capture',
+              tenantId: record.tenantId,
+              projectCode: record.projectCode,
+              revisionId: record.targetRevisionId,
+              outcome: 'denied',
+              detail: `Rejected challenge ${record.challengeId}: sender project grant revoked`,
+            })
+            return { matched: false, reason: grantCheck.reason ?? 'Sender authority has been revoked' }
+          }
+        }
+
+        const updated: GroupBindingChallengeRecord = {
+          ...record,
+          status: 'captured',
+          capturedChatId: event.chatId,
+          capturedAt: this.nowIso(),
+          capturedByEventId: event.eventId,
+        }
+        await this.groupChallenges.put(record.challengeId, updated)
+        await this.appendAudit({
+          actorTokenId: record.createdByTokenId,
+          action: 'feishu_group_binding_capture',
+          tenantId: record.tenantId,
+          projectCode: record.projectCode,
+          revisionId: record.targetRevisionId,
+          outcome: 'ok',
+          detail: `Captured normalized group chat ${event.chatId} for challenge ${record.challengeId}`,
+        })
+        return { matched: true, challenge: redactChallenge(updated) }
+      }
+      return { matched: false, reason: 'No matching active group binding challenge' }
+    })
+  }
+
+  /**
+   * Read the redacted status of one guided Feishu group binding challenge.
+   *
+   * @param actor - Authenticated tenant admin.
+   * @param challengeId - Challenge UUID.
+   * @returns Redacted challenge status.
+   */
+  getGroupBindingStatus(actor: AuthenticatedAdmin, challengeId: string): Promise<RedactedGroupBindingChallenge> {
+    return this.mutate(async () => {
+      await this.expireStaleChallengesLocked()
+      const record = this.groupChallenges.get(challengeId)
+      if (!record) {
+        throw new CloudDeploymentError('CHALLENGE_NOT_FOUND', 404, `Group binding challenge '${challengeId}' not found`)
+      }
+      this.assertTenantAndProject(actor, record.tenantId, record.projectCode)
+      return redactChallenge(record)
+    })
+  }
+
+  /**
+   * Confirm a captured Feishu group binding challenge, committing the route with recipient policy
+   * and named approvers and activating task admission for that bound group on ingress.
+   *
+   * @param actor - Authenticated tenant admin.
+   * @param input - Challenge ID, bot Open ID, recipient policy, group readability, and named approvers.
+   * @returns Committed route record and updated challenge status.
+   */
+  confirmGroupBinding(actor: AuthenticatedAdmin, input: {
+    readonly challengeId: string
+    readonly botOpenId: string
+    readonly recipientPolicy: z.infer<typeof feishuGroupRecipientPolicySchema>
+    readonly groupReadable: boolean
+    readonly approvers: readonly CloudAudiencePerson[]
+  }): Promise<{
+    readonly route: BoundFeishuGroupRoute
+    readonly challenge: RedactedGroupBindingChallenge
+  }> {
+    return this.mutate(async () => {
+      await this.expireStaleChallengesLocked()
+      const record = this.groupChallenges.get(input.challengeId)
+      if (!record) {
+        throw new CloudDeploymentError('CHALLENGE_NOT_FOUND', 404, `Group binding challenge '${input.challengeId}' not found`)
+      }
+      this.assertTenantAndProject(actor, record.tenantId, record.projectCode)
+      if (record.status === 'expired') {
+        throw new CloudDeploymentError('CHALLENGE_EXPIRED', 410, 'Group binding challenge expired before confirmation')
+      }
+      if (record.status !== 'captured' || record.capturedChatId === null) {
+        throw new CloudDeploymentError(
+          'CHALLENGE_INVALID_STATE',
+          409,
+          `Group binding challenge '${record.challengeId}' is '${record.status}' and has not captured a verified group`,
+        )
+      }
+      if (input.recipientPolicy === 'approved_snapshot_to_group' && input.approvers.length === 0) {
+        throw new CloudDeploymentError(
+          'APPROVER_REQUIRED',
+          422,
+          'Publishing approved snapshots to a group requires at least one named approver',
+        )
+      }
+      if (this.verifyActiveGrants !== undefined) {
+        const grantCheck = await this.verifyActiveGrants(record.projectCode, record.authorizedSender)
+        if (!grantCheck.ok) {
+          throw new CloudDeploymentError('GRANT_REVOKED', 403, grantCheck.reason ?? 'Authorized sender grant was revoked')
+        }
+      }
+
+      const active = this.currentActiveState()
+      const revision = this.revisions.get(record.targetRevisionId)
+      if (!revision) {
+        throw new CloudDeploymentError('REVISION_NOT_FOUND', 404, `Target revision '${record.targetRevisionId}' is missing`)
+      }
+      const nextGeneration = active.generation + 1
+      const routeId = `${record.appId}:${record.capturedChatId}`
+      const nowIso = this.nowIso()
+      const route: BoundFeishuGroupRoute = {
+        routeId,
+        tenantId: record.tenantId,
+        appId: record.appId,
+        projectCode: record.projectCode,
+        revisionId: record.targetRevisionId,
+        generation: nextGeneration,
+        chatId: record.capturedChatId,
+        botOpenId: input.botOpenId,
+        recipientPolicy: input.recipientPolicy,
+        groupReadable: input.groupReadable,
+        approvers: [...input.approvers],
+        enabled: true,
+        confirmedByTokenId: actor.tokenId,
+        confirmedAt: nowIso,
+        disabledAt: null,
+      }
+
+      const bindRequestId = `group-bind:${record.challengeId}`
+      if (this.ingressCoordinator !== undefined) {
+        await this.ingressCoordinator.prepareRoute({
+          requestId: bindRequestId,
+          tenantId: record.tenantId,
+          revisionId: record.targetRevisionId,
+          generation: nextGeneration,
+          projectCode: record.projectCode,
+          ingressEnabled: true,
+          groupRoute: route,
+        })
+      }
+
+      await this.feishuRoutes.put(routeId, route)
+      const confirmedChallenge: GroupBindingChallengeRecord = {
+        ...record,
+        status: 'confirmed',
+        confirmedAt: nowIso,
+      }
+      await this.groupChallenges.put(record.challengeId, confirmedChallenge)
+      await this.revisions.put(revision.revisionId, { ...revision, ingressEnabled: true })
+      const updatedActive: ActiveDeploymentState = {
+        ...active,
+        generation: nextGeneration,
+        previousGeneration: active.generation,
+        updatedAt: nowIso,
+      }
+      await this.activeState.put('current', updatedActive)
+
+      if (this.ingressCoordinator !== undefined) {
+        await this.ingressCoordinator.commitRoute({
+          requestId: bindRequestId,
+          tenantId: record.tenantId,
+          revisionId: record.targetRevisionId,
+          generation: nextGeneration,
+          previousGeneration: active.generation,
+          ingressEnabled: true,
+          groupRoute: route,
+        })
+      }
+
+      await this.appendAudit({
+        actorTokenId: actor.tokenId,
+        action: 'feishu_group_binding_confirm',
+        tenantId: record.tenantId,
+        projectCode: record.projectCode,
+        revisionId: record.targetRevisionId,
+        outcome: 'ok',
+        detail: `Confirmed Feishu group route ${routeId} (policy: ${input.recipientPolicy}, approvers: ${input.approvers.length})`,
+      })
+      return { route, challenge: redactChallenge(confirmedChallenge) }
+    })
+  }
+
+  /**
+   * Cancel a pending or captured Feishu group binding challenge without activating any route.
+   *
+   * @param actor - Authenticated tenant admin.
+   * @param challengeId - Challenge UUID.
+   * @returns Updated cancelled challenge status.
+   */
+  cancelGroupBinding(actor: AuthenticatedAdmin, challengeId: string): Promise<RedactedGroupBindingChallenge> {
+    return this.mutate(async () => {
+      const record = this.groupChallenges.get(challengeId)
+      if (!record) {
+        throw new CloudDeploymentError('CHALLENGE_NOT_FOUND', 404, `Group binding challenge '${challengeId}' not found`)
+      }
+      this.assertTenantAndProject(actor, record.tenantId, record.projectCode)
+      if (record.status === 'confirmed') {
+        throw new CloudDeploymentError('CHALLENGE_INVALID_STATE', 409, 'Confirmed group binding challenge cannot be cancelled')
+      }
+      const updated: GroupBindingChallengeRecord = { ...record, status: 'cancelled' }
+      await this.groupChallenges.put(challengeId, updated)
+      await this.appendAudit({
+        actorTokenId: actor.tokenId,
+        action: 'feishu_group_binding_cancel',
+        tenantId: record.tenantId,
+        projectCode: record.projectCode,
+        revisionId: record.targetRevisionId,
+        outcome: 'ok',
+        detail: `Cancelled group binding challenge ${challengeId} with no active route`,
+      })
+      return redactChallenge(updated)
+    })
+  }
+
+  /**
+   * Inspect active deployment state, revision history, bound Feishu routes, active challenges,
+   * and recent redacted audit log entries for an authenticated tenant admin.
+   *
+   * @param actor - Authenticated tenant admin.
+   * @returns Redacted operational snapshot of the tenant deployment service.
+   */
+  inspect(actor: AuthenticatedAdmin): Promise<{
+    readonly tenantId: string
+    readonly capabilities: LinuxCapabilityInventory
+    readonly active: ActiveDeploymentState
+    readonly revisions: readonly DeploymentRevisionRecord[]
+    readonly routes: readonly BoundFeishuGroupRoute[]
+    readonly activeChallenges: readonly RedactedGroupBindingChallenge[]
+    readonly auditLog: readonly CloudAuditLogEntry[]
+  }> {
+    return this.mutate(async () => {
+      await this.expireStaleChallengesLocked()
+      const active = this.currentActiveState()
+      const revisions = Array.from(tableValues(this.revisions))
+        .filter(rev => rev.tenantId === actor.tenantId && actor.authorizedProjects.includes(rev.projectCode))
+        .sort((left, right) => revisionOrder(right.revisionId) - revisionOrder(left.revisionId))
+      const routes = Array.from(tableValues(this.feishuRoutes))
+        .filter(route => route.tenantId === actor.tenantId && actor.authorizedProjects.includes(route.projectCode))
+      const activeChallenges = Array.from(tableValues(this.groupChallenges))
+        .filter(c => c.tenantId === actor.tenantId && (c.status === 'pending' || c.status === 'captured'))
+        .map(redactChallenge)
+      const auditLog = Array.from(tableValues(this.auditLog))
+        .sort((left, right) => right.seq - left.seq)
+        .slice(0, 50)
+      return {
+        tenantId: actor.tenantId,
+        capabilities: this.getInventory(),
+        active,
+        revisions,
+        routes,
+        activeChallenges,
+        auditLog,
+      }
+    })
+  }
+
+  /**
+   * List pending group binding challenges scoped to an app (for pairing-only ingress polling).
+   * Never returns secret codes.
+   *
+   * @returns Non-expired pending challenge metadata.
+   */
+  listPendingChallengeSummaries(): readonly {
+    readonly challengeId: string
+    readonly tenantId: string
+    readonly appId: string
+    readonly expiresAt: string
+  }[] {
+    const nowMs = this.now()
+    return Array.from(tableValues(this.groupChallenges))
+      .filter(record => record.status === 'pending' && Date.parse(record.expiresAt) > nowMs)
+      .map(record => ({
+        challengeId: record.challengeId,
+        tenantId: record.tenantId,
+        appId: record.appId,
+        expiresAt: record.expiresAt,
+      }))
+  }
+
+  private async initialize(
+    bootstrap: CloudDeploymentStoreOptions['bootstrap'],
+    seed: InitialDeploymentSeed,
+  ): Promise<void> {
+    const tenantId = this.getInventory().tenantId
+    const nowIso = this.nowIso()
+
+    if (bootstrap !== undefined && this.adminAuth.get('bootstrap') === undefined) {
+      if (bootstrap.secret.trim().length < 16) {
+        throw new Error('Bootstrap secret must be at least 16 characters')
+      }
+      await this.adminAuth.put('bootstrap', {
+        id: 'bootstrap',
+        tenantId,
+        bootstrapSecretHash: sha256Hex(bootstrap.secret),
+        bootstrapExpiresAt: bootstrap.expiresAt,
+        bootstrapConsumedAt: null,
+        bootstrapConsumedByTokenId: null,
+        authorizedProjects: [...bootstrap.authorizedProjects],
+        updatedAt: nowIso,
+      })
+    }
+
+    if (this.activeState.get('current') === undefined) {
+      const seedDigest = seed.manifestDigest ?? sha256Hex(JSON.stringify({
+        seed: 'profile-initial',
+        tenantId,
+        projectCode: seed.projectCode,
+        snapshotVersion: seed.snapshotVersion ?? null,
+      }))
+      const initialRev: DeploymentRevisionRecord = {
+        revisionId: 'rev-0',
+        tenantId,
+        projectCode: seed.projectCode,
+        uploadRequestId: 'seed-initial-profile',
+        manifestDigest: seedDigest,
+        manifest: null,
+        snapshotVersion: seed.snapshotVersion ?? null,
+        snapshotPath: seed.snapshotPath ?? null,
+        status: 'active',
+        generation: 0,
+        ingressEnabled: seed.ingressEnabled ?? false,
+        createdAt: nowIso,
+        activatedAt: nowIso,
+        supersededAt: null,
+        createdByTokenId: 'system-seed',
+        lastActivationRequestId: 'seed-initial-profile',
+        lastError: null,
+      }
+      await this.revisions.put('rev-0', initialRev)
+      await this.activeState.put('current', {
+        id: 'current',
+        tenantId,
+        activeRevisionId: 'rev-0',
+        generation: 0,
+        previousRevisionId: null,
+        previousGeneration: null,
+        pendingActivation: null,
+        updatedAt: nowIso,
+      })
+    }
+
+    await this.expireStaleChallengesLocked()
+  }
+
+  private async promoteRevisionLocked(
+    actor: AuthenticatedAdmin,
+    target: DeploymentRevisionRecord,
+    active: ActiveDeploymentState,
+    params: {
+      readonly activationRequestId: string
+      readonly expectedActiveRevisionId: string
+      readonly enableIngress: boolean
+      readonly actionName: string
+    },
+    hooks?: ActivationTestHooks,
+  ): Promise<{
+    readonly revision: DeploymentRevisionRecord
+    readonly active: ActiveDeploymentState
+    readonly idempotentReplay: boolean
+  }> {
+    // Re-validate manifest & snapshot on disk before promotion.
+    if (target.manifest !== null) {
+      const recheck = validateCloudReleaseManifest(target.manifest, {
+        checkedBy: 'linux-runtime',
+        inventory: this.getInventory(),
+        enforceTenantMatch: true,
+        enforceProjectGrant: true,
+        enforceProvisionedCredentialRefs: true,
+      })
+      if (!recheck.ok) {
+        throw new CloudDeploymentError(
+          'MANIFEST_VALIDATION_FAILED',
+          422,
+          `Revision '${target.revisionId}' no longer passes Linux validation`,
+          { validation: recheck },
+        )
+      }
+    }
+    if (target.snapshotPath !== null) {
+      await readSnapshotManifest(target.snapshotPath)
+    }
+
+    const nextGeneration = active.generation + 1
+    const startedAt = this.nowIso()
+    const pendingPrepare: PendingActivationRecord = {
+      activationRequestId: params.activationRequestId,
+      targetRevisionId: target.revisionId,
+      expectedActiveRevisionId: params.expectedActiveRevisionId,
+      targetGeneration: nextGeneration,
+      enableIngress: params.enableIngress,
+      phase: 'preparing_ingress',
+      startedAt,
+      preparedAt: null,
+      actorTokenId: actor.tokenId,
+    }
+    await this.revisions.put(target.revisionId, { ...target, status: 'preparing_ingress', lastError: null })
+    await this.activeState.put('current', { ...active, pendingActivation: pendingPrepare, updatedAt: startedAt })
+
+    const activeRouteForProject = this.activeRouteForProject(target.projectCode)
+    if (this.ingressCoordinator !== undefined) {
+      try {
+        await this.ingressCoordinator.prepareRoute({
+          requestId: params.activationRequestId,
+          tenantId: target.tenantId,
+          revisionId: target.revisionId,
+          generation: nextGeneration,
+          projectCode: target.projectCode,
+          ingressEnabled: params.enableIngress,
+          groupRoute: params.enableIngress ? activeRouteForProject : null,
+        })
+      } catch (error) {
+        const message = error instanceof Error ? error.message : 'Ingress durable preparation failed'
+        await this.revisions.put(target.revisionId, {
+          ...target,
+          status: target.activatedAt === null ? 'staged' : 'superseded',
+          lastError: message.slice(0, 512),
+        })
+        await this.activeState.put('current', { ...active, pendingActivation: null, updatedAt: this.nowIso() })
+        await this.appendAudit({
+          actorTokenId: actor.tokenId,
+          action: params.actionName,
+          tenantId: target.tenantId,
+          projectCode: target.projectCode,
+          revisionId: target.revisionId,
+          outcome: 'failed',
+          detail: `Ingress prepare failed; retained ${active.activeRevisionId} (${message.slice(0, 120)})`,
+        })
+        throw new CloudDeploymentError(
+          'INGRESS_PREPARE_FAILED',
+          503,
+          `Ingress did not acknowledge durable preparation; previous revision '${active.activeRevisionId}' remains active`,
+          { currentActiveRevisionId: active.activeRevisionId, currentGeneration: active.generation },
+        )
+      }
+    }
+
+    const preparedAt = this.nowIso()
+    const preparedPending: PendingActivationRecord = {
+      ...pendingPrepare,
+      phase: 'ingress_prepared',
+      preparedAt,
+    }
+    await this.revisions.put(target.revisionId, { ...target, status: 'ingress_prepared', lastError: null })
+    await this.activeState.put('current', { ...active, pendingActivation: preparedPending, updatedAt: preparedAt })
+
+    if (hooks?.onAfterPrepareBeforeCommit !== undefined) {
+      await hooks.onAfterPrepareBeforeCommit()
+    }
+
+    const committed = await this.finishPromotionCommitLocked(target, active, {
+      activationRequestId: params.activationRequestId,
+      targetGeneration: nextGeneration,
+      enableIngress: params.enableIngress,
+      actorTokenId: actor.tokenId,
+      actionName: params.actionName,
+    })
+    return { ...committed, idempotentReplay: false }
+  }
+
+  private async finishPromotionCommitLocked(
+    target: DeploymentRevisionRecord,
+    active: ActiveDeploymentState,
+    params: {
+      readonly activationRequestId: string
+      readonly targetGeneration: number
+      readonly enableIngress: boolean
+      readonly actorTokenId: string
+      readonly actionName: string
+    },
+  ): Promise<{
+    readonly revision: DeploymentRevisionRecord
+    readonly active: ActiveDeploymentState
+  }> {
+    const nowIso = this.nowIso()
+    if (target.snapshotVersion !== null) {
+      await writeCurrentSnapshotPointer(this.publishRoot, target.snapshotVersion)
+    }
+
+    const previousRev = this.revisions.get(active.activeRevisionId)
+    if (previousRev !== undefined && previousRev.revisionId !== target.revisionId) {
+      await this.revisions.put(previousRev.revisionId, {
+        ...previousRev,
+        status: 'superseded',
+        supersededAt: nowIso,
+      })
+    }
+
+    const promotedRev: DeploymentRevisionRecord = {
+      ...target,
+      status: 'active',
+      generation: params.targetGeneration,
+      ingressEnabled: params.enableIngress,
+      activatedAt: nowIso,
+      supersededAt: null,
+      lastActivationRequestId: params.activationRequestId,
+      lastError: null,
+    }
+    await this.revisions.put(promotedRev.revisionId, promotedRev)
+
+    const nextActive: ActiveDeploymentState = {
+      id: 'current',
+      tenantId: active.tenantId,
+      activeRevisionId: promotedRev.revisionId,
+      generation: params.targetGeneration,
+      previousRevisionId: active.activeRevisionId,
+      previousGeneration: active.generation,
+      pendingActivation: null,
+      updatedAt: nowIso,
+    }
+    await this.activeState.put('current', nextActive)
+
+    const activeRoute = this.activeRouteForProject(promotedRev.projectCode)
+    if (this.ingressCoordinator !== undefined) {
+      await this.ingressCoordinator.commitRoute({
+        requestId: params.activationRequestId,
+        tenantId: promotedRev.tenantId,
+        revisionId: promotedRev.revisionId,
+        generation: params.targetGeneration,
+        previousGeneration: active.generation,
+        ingressEnabled: params.enableIngress,
+        groupRoute: params.enableIngress ? activeRoute : null,
+      })
+    }
+
+    await this.appendAudit({
+      actorTokenId: params.actorTokenId,
+      action: params.actionName,
+      tenantId: promotedRev.tenantId,
+      projectCode: promotedRev.projectCode,
+      revisionId: promotedRev.revisionId,
+      outcome: 'ok',
+      detail: `Promoted ${promotedRev.revisionId} at generation ${params.targetGeneration} (previous: ${active.activeRevisionId}@${active.generation}, ingressEnabled=${String(params.enableIngress)})`,
+    })
+    this.onActiveRevisionChanged?.(nextActive, promotedRev)
+    return { revision: promotedRev, active: nextActive }
+  }
+
+  private activeRouteForProject(projectCode: string): BoundFeishuGroupRoute | null {
+    for (const route of tableValues(this.feishuRoutes)) {
+      if (route.projectCode === projectCode && route.enabled && route.disabledAt === null) {
+        return route
+      }
+    }
+    return null
+  }
+
+  private assertTenantAndProject(actor: AuthenticatedAdmin, tenantId: string, projectCode: string): void {
+    const expectedTenant = this.getInventory().tenantId
+    if (tenantId !== expectedTenant || actor.tenantId !== expectedTenant) {
+      throw new CloudDeploymentError('TENANT_MISMATCH', 403, `Tenant '${tenantId}' does not match authorized tenant '${expectedTenant}'`)
+    }
+    if (!actor.authorizedProjects.includes(projectCode)) {
+      throw new CloudDeploymentError('PROJECT_NOT_AUTHORIZED', 403, `Admin credential is not authorized for project '${projectCode}'`)
+    }
+  }
+
+  private findRevisionByUploadRequestId(uploadRequestId: string): DeploymentRevisionRecord | undefined {
+    for (const revision of tableValues(this.revisions)) {
+      if (revision.uploadRequestId === uploadRequestId) return revision
+    }
+    return undefined
+  }
+
+  private nextRevisionNumber(): number {
+    let max = 0
+    for (const revision of tableValues(this.revisions)) {
+      const n = revisionOrder(revision.revisionId)
+      if (n > max) max = n
+    }
+    return max + 1
+  }
+
+  private async nextSnapshotVersion(): Promise<string> {
+    let max = 0
+    for (const revision of tableValues(this.revisions)) {
+      if (revision.snapshotVersion !== null && /^v[1-9]\d*$/.test(revision.snapshotVersion)) {
+        const n = Number(revision.snapshotVersion.slice(1))
+        if (n > max) max = n
+      }
+    }
+    try {
+      const current = (await readFile(join(this.publishRoot, 'current'), 'utf8')).trim()
+      if (/^v[1-9]\d*$/.test(current)) {
+        const n = Number(current.slice(1))
+        if (n > max) max = n
+      }
+    } catch {
+      // No existing current pointer yet; start at v1.
+    }
+    return `v${max + 1}`
+  }
+
+  private async expireStaleChallengesLocked(): Promise<void> {
+    const nowMs = this.now()
+    for (const record of tableValues(this.groupChallenges)) {
+      if ((record.status === 'pending' || record.status === 'captured') && Date.parse(record.expiresAt) <= nowMs) {
+        await this.groupChallenges.put(record.challengeId, { ...record, status: 'expired' })
+      }
+    }
+  }
+
+  private async appendAudit(entry: Omit<CloudAuditLogEntry, 'seq' | 'at'>): Promise<void> {
+    let maxSeq = 0
+    for (const item of tableValues(this.auditLog)) {
+      if (item.seq > maxSeq) maxSeq = item.seq
+    }
+    const seq = maxSeq + 1
+    const key = String(seq).padStart(8, '0')
+    await this.auditLog.put(key, {
+      ...entry,
+      seq,
+      at: this.nowIso(),
+    })
+  }
+
+  private nowIso(): string {
+    return new Date(this.now()).toISOString()
+  }
+
+  private mutate<T>(work: () => Promise<T>): Promise<T> {
+    const next = this.chain.then(work, work)
+    this.chain = next.then(() => undefined, () => undefined)
+    return next
+  }
+}
+
+function tableValues<V>(table: KvTable<string, V>): V[] {
+  return Array.from(table.entries(), ([, value]) => value)
+}
+
+function sha256Hex(value: string): string {
+  return createHash('sha256').update(value, 'utf8').digest('hex')
+}
+
+function constantTimeHexEqual(left: string, right: string): boolean {
+  const leftBuf = Buffer.from(left, 'hex')
+  const rightBuf = Buffer.from(right, 'hex')
+  if (leftBuf.length !== rightBuf.length || leftBuf.length === 0) return false
+  return timingSafeEqual(leftBuf, rightBuf)
+}
+
+function revisionOrder(revisionId: string): number {
+  const match = /^rev-(\d+)$/.exec(revisionId)
+  return match?.[1] ? Number(match[1]) : 0
+}
+
+function generateGroupChallengeCode(): string {
+  const groups: string[] = []
+  for (let group = 0; group < 4; group++) {
+    let part = ''
+    for (let i = 0; i < 6; i++) {
+      part += GROUP_CHALLENGE_ALPHABET.charAt(randomInt(0, GROUP_CHALLENGE_ALPHABET.length))
+    }
+    groups.push(part)
+  }
+  return `OCTOPUS-GRP-${groups.join('-')}`
+}
+
+/**
+ * Extract an exact single-use guided Feishu group binding code from stripped message text.
+ *
+ * @param text - Normalized inbound Feishu group message text (with or without bot mention placeholder).
+ * @returns Exact challenge code string, or undefined when none is present.
+ */
+export function extractGroupChallengeCode(text: string): string | undefined {
+  const trimmed = text.trim()
+  if (GROUP_CHALLENGE_PATTERN.test(trimmed)) return trimmed
+  const match = /OCTOPUS-GRP(?:-[ABCDEFGHJKLMNPQRSTUVWXYZ23456789]{6}){4}/.exec(trimmed)
+  return match?.[0]
+}
+
+function redactChallenge(record: GroupBindingChallengeRecord): RedactedGroupBindingChallenge {
+  return {
+    challengeId: record.challengeId,
+    tenantId: record.tenantId,
+    appId: record.appId,
+    projectCode: record.projectCode,
+    targetRevisionId: record.targetRevisionId,
+    authorizedSender: record.authorizedSender,
+    status: record.status,
+    expiresAt: record.expiresAt,
+    capturedChatId: record.capturedChatId,
+    capturedAt: record.capturedAt,
+    confirmedAt: record.confirmedAt,
+    createdAt: record.createdAt,
+  }
+}
+
+async function writeCurrentSnapshotPointer(publishRoot: string, version: string): Promise<void> {
+  await mkdir(publishRoot, { recursive: true, mode: 0o700 })
+  const tempPath = join(publishRoot, `.current-${randomUUID()}`)
+  const handle = await open(tempPath, 'w', 0o600)
+  try {
+    await handle.writeFile(`${version}\n`, 'utf8')
+    await handle.sync()
+  } finally {
+    await handle.close()
+  }
+  await rename(tempPath, join(publishRoot, 'current'))
+}

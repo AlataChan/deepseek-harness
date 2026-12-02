@@ -124,7 +124,7 @@ describe('desktop-im Client/Host bootstrap failure and recovery', () => {
       fireEvent.click(screen.getByRole('button', { name: zh.retry }))
 
       await waitFor(() => {
-        expect(screen.getAllByRole('heading', { level: 3 }).map(node => node.textContent)).toEqual([zh.feishu, zh.dingtalk])
+        expect(screen.getAllByRole('heading', { level: 3 }).map(node => node.textContent)).toEqual([zh.feishu, zh.dingtalk, zh.cloudSectionTitle])
       })
       expect(screen.queryByRole('alert')).toBeNull()
       expect(screen.getAllByText(zh.guidedTitle)).toHaveLength(2)
@@ -152,7 +152,7 @@ describe('desktop-im Client/Host bootstrap failure and recovery', () => {
       fireEvent.click(screen.getByRole('button', { name: zh.retry }))
 
       await waitFor(() => {
-        expect(screen.getAllByRole('heading', { level: 3 }).map(node => node.textContent)).toEqual([zh.feishu, zh.dingtalk])
+        expect(screen.getAllByRole('heading', { level: 3 }).map(node => node.textContent)).toEqual([zh.feishu, zh.dingtalk, zh.cloudSectionTitle])
       })
       expect(screen.queryByRole('alert')).toBeNull()
     } finally {
@@ -186,7 +186,7 @@ describe('desktop-im Client/Host bootstrap failure and recovery', () => {
       mode = 'ok'
       fireEvent.click(screen.getByRole('button', { name: zh.retry }))
       await waitFor(() => {
-        expect(screen.getAllByRole('heading', { level: 3 }).map(node => node.textContent)).toEqual([zh.feishu, zh.dingtalk])
+        expect(screen.getAllByRole('heading', { level: 3 }).map(node => node.textContent)).toEqual([zh.feishu, zh.dingtalk, zh.cloudSectionTitle])
       })
     } finally {
       await composed.dispose()

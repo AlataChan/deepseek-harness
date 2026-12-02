@@ -28,6 +28,31 @@ import {
   type ParticipantRoomEndpointInput,
   type ParticipantRoomStatus,
 } from './participant-room-store.ts'
+import {
+  CloudPublishStore,
+  isDesktopAssistantRegistry,
+} from './cloud-publish-store.ts'
+import type {
+  CloudActivateInput,
+  CloudActivateResult,
+  CloudGroupBindingBeginInput,
+  CloudGroupBindingBeginResult,
+  CloudGroupBindingConfirmInput,
+  CloudGroupBindingConfirmResult,
+  CloudGroupChallengeClient,
+  CloudInspectResult,
+  CloudPreflightInput,
+  CloudPreflightResult,
+  CloudProbeResult,
+  CloudRollbackInput,
+  CloudServerValidationResult,
+  CloudStageInput,
+  CloudStageResult,
+  PublishCandidate,
+  ResidentAdminEndpointInput,
+  ResidentAdminEnrollInput,
+  ResidentAdminStatus,
+} from './cloud-publish-schema.ts'
 import { ImConnectionController } from './controller.ts'
 import {
   channelSchema,
@@ -53,6 +78,24 @@ export type {
   ParticipantRoomEndpointInput,
   ParticipantRoomStatus,
 } from './participant-room-store.ts'
+export type {
+  CloudActivateInput,
+  CloudActivateResult,
+  CloudGroupBindingBeginInput,
+  CloudGroupBindingBeginResult,
+  CloudGroupBindingConfirmInput,
+  CloudGroupBindingConfirmResult,
+  CloudInspectResult,
+  CloudPreflightInput,
+  CloudPreflightResult,
+  CloudRollbackInput,
+  CloudStageInput,
+  CloudStageResult,
+  PublishCandidate,
+  ResidentAdminEndpointInput,
+  ResidentAdminEnrollInput,
+  ResidentAdminStatus,
+} from './cloud-publish-schema.ts'
 
 /** Narrow Host integrations replaceable by owner-local tests without opening real platform sockets. */
 export interface DesktopImInternals {
@@ -77,6 +120,13 @@ export function participantRoomTokenRef(): ReturnType<typeof credentialRef> {
   return credentialRef('OCTOPUS_IM_PARTICIPANT_ROOM_TOKEN')
 }
 
+/** Resolve the dedicated credential reference for the Linux resident administrator bearer token.
+ * @returns Credential reference strictly isolated from participant-room tokens, IM app secrets, and model keys.
+ */
+export function residentAdminTokenRef(): ReturnType<typeof credentialRef> {
+  return credentialRef('OCTOPUS_IM_RESIDENT_ADMIN_TOKEN')
+}
+
 declare module '@deepseek-ai/cordis' {
   interface Context { desktopIm: DesktopIm }
 }
@@ -89,6 +139,20 @@ declare module '@deepseek-ai/dsh-typert-protocol' {
     'desktopIm/bootstrap-failed': Record<string, never>
     /** Desktop IM service has already begun disposal. */
     'desktopIm/closed': Record<string, never>
+    /** Resident Linux admin endpoint is not yet configured. */
+    'desktopIm/cloud-not-configured': Record<string, never>
+    /** Desktop administrator credential is not yet enrolled. */
+    'desktopIm/cloud-not-enrolled': Record<string, never>
+    /** Linux resident administration service rejected a request or failed TLS pinning/protocol negotiation. */
+    'desktopIm/cloud-admin-rejected': { readonly code: string; readonly statusCode: number }
+    /** Invalid local preflight or publishing input. */
+    'desktopIm/cloud-invalid-input': Record<string, never>
+    /** Selected locally authored employee or standing team is missing or archived. */
+    'desktopIm/cloud-candidate-not-found': Record<string, never>
+    /** Assistant registry service is unavailable in this composition. */
+    'desktopIm/cloud-assistants-unavailable': Record<string, never>
+    /** Local Feishu listener still owns the target App ID; transfer ownership before binding cloud admission. */
+    'desktopIm/cloud-ownership-active': Record<string, never>
   }
 }
 
@@ -160,6 +224,7 @@ export default class DesktopIm extends TypertRemoteService {
   private readonly controllers = new Map<ImChannel, ImConnectionController>()
   private readonly directory: string
   private readonly roomStore: ParticipantRoomStore
+  private readonly cloudPublishStore: CloudPublishStore
   private lease: DesktopImLease | undefined
   private bootstrapped = false
   private bootstrapping: Promise<void> | undefined
@@ -189,6 +254,20 @@ export default class DesktopIm extends TypertRemoteService {
       },
     })
     this.roomStore = roomStore
+    const cloudPublishStore = new CloudPublishStore(directory, {
+      getAdminToken: async () => (await ctx.credentials.resolve(residentAdminTokenRef()))?.value,
+      setAdminToken: async (token) => { await ctx.credentials.set(residentAdminTokenRef(), token) },
+      clearAdminToken: async () => { await ctx.credentials.unset(residentAdminTokenRef()) },
+      getAssistants: () => {
+        const value: unknown = this.ctx.get('assistants')
+        return isDesktopAssistantRegistry(value) ? value : undefined
+      },
+      listLocalProviders: () => ctx.llm.listProviders().map(provider => provider.id),
+      getLocalFeishuSnapshot: () => this.controller('feishu').snapshot(),
+      disableLocalFeishu: () => this.controller('feishu').setEnabled(false),
+      cancelLocalFeishuPairing: () => this.controller('feishu').cancelPairing(),
+    })
+    this.cloudPublishStore = cloudPublishStore
     const resolveChannelSecret = async (selected: ImChannel, secretRef: string | null): Promise<string | undefined> => {
       if (secretRef === null) return (await ctx.credentials.resolve(imSecretRef(selected)))?.value
       const record = await ctx.credentials.readRecord(parseCredentialKey(secretRef))
@@ -256,6 +335,7 @@ export default class DesktopIm extends TypertRemoteService {
       this.closed = true
       const results = await Promise.allSettled([
         roomStore.close(),
+        cloudPublishStore.close(),
         ...[...this.controllers.values()].map(controller => controller.close()),
       ])
       await this.bootstrapping?.catch(() => undefined)
@@ -400,6 +480,195 @@ export default class DesktopIm extends TypertRemoteService {
     return this.roomStore.read(connectionId, taskId)
   }
 
+  /**
+   * Read non-secret status of the Linux resident administration endpoint, enrollment, and local Feishu ownership.
+   * @returns Redacted resident administration status.
+   */
+  @Remote
+  async getResidentAdminStatus(): Promise<ResidentAdminStatus> {
+    await this.ensureReady()
+    return this.cloudPublishStore.getStatus()
+  }
+
+  /**
+   * Configure the pinned TLS 1.3 endpoint for the Linux resident administration service.
+   * @param input - Clean `https://` URL and optional CA PEM or leaf SHA-256 certificate pin.
+   * @returns Updated non-secret resident administration status.
+   */
+  @Remote
+  async configureResidentAdmin(input: ResidentAdminEndpointInput): Promise<ResidentAdminStatus> {
+    await this.ensureReady()
+    return this.cloudPublishStore.configureEndpoint(input)
+  }
+
+  /**
+   * Verify the pinned Linux TLS 1.3 server and negotiate protocol versions and capabilities
+   * before sending any bootstrap secret.
+   * @returns Negotiated protocol version, live Linux capabilities, and updated status.
+   */
+  @Remote
+  async probeResidentAdmin(): Promise<CloudProbeResult> {
+    await this.ensureReady()
+    return this.cloudPublishStore.probeServer()
+  }
+
+  /**
+   * Negotiate protocol and exchange the expiring single-use bootstrap secret for a revocable
+   * tenant-scoped admin token kept strictly in Desktop Host credentials.
+   * @param input - Single-use bootstrap secret and optional label.
+   * @returns Updated non-secret resident administration status.
+   */
+  @Remote
+  async enrollResidentAdmin(input: ResidentAdminEnrollInput): Promise<ResidentAdminStatus> {
+    await this.ensureReady()
+    return this.cloudPublishStore.enroll(input)
+  }
+
+  /**
+   * Rotate the active tenant admin credential on Linux and replace the stored desktop credential.
+   * @param label - Optional replacement token label.
+   * @returns Updated non-secret resident administration status.
+   */
+  @Remote
+  async rotateResidentAdminToken(label?: string): Promise<ResidentAdminStatus> {
+    await this.ensureReady()
+    return this.cloudPublishStore.rotateToken(label)
+  }
+
+  /**
+   * List real locally authored employees and standing teams from `ctx.assistants`
+   * with roster compatibility and local-only dependency summaries.
+   * @returns Publishable and inspectable local candidates.
+   */
+  @Remote
+  async listPublishCandidates(): Promise<readonly PublishCandidate[]> {
+    await this.ensureReady()
+    return this.cloudPublishStore.listPublishCandidates()
+  }
+
+  /**
+   * Derive an explicit portable release manifest from a real locally authored employee or standing team
+   * and run desktop preflight against the live negotiated Linux inventory (or portable baseline when offline).
+   * @param input - Local entity selection, workspace folder, approved relative paths, and optional overrides.
+   * @returns Derived manifest, desktop preflight report, applied remediations, and inventory source.
+   */
+  @Remote
+  async preflightCloudRelease(input: CloudPreflightInput): Promise<CloudPreflightResult> {
+    await this.ensureReady()
+    return this.cloudPublishStore.preflightRelease(input)
+  }
+
+  /**
+   * Derive the portable release manifest and submit it over TLS 1.3 to Linux for independent validation.
+   * @param input - Local entity selection, workspace folder, and approved relative paths.
+   * @returns Derived manifest, desktop preflight report, and independent Linux validation report.
+   */
+  @Remote
+  async validateCloudReleaseOnServer(input: CloudPreflightInput): Promise<CloudServerValidationResult> {
+    await this.ensureReady()
+    return this.cloudPublishStore.validateReleaseOnServer(input)
+  }
+
+  /**
+   * Stage a derived portable release manifest and its approved files privately on the Linux service.
+   * @param input - Local entity selection, workspace folder, approved files, and optional uploadRequestId.
+   * @returns Staged Linux revision record, validation report, uploadRequestId, and idempotency flag.
+   */
+  @Remote
+  async stageCloudRelease(input: CloudStageInput): Promise<CloudStageResult> {
+    await this.ensureReady()
+    return this.cloudPublishStore.stageRelease(input)
+  }
+
+  /**
+   * Promote a staged verified revision on Linux with compare-and-swap against the previous active revision.
+   * @param input - Target revision ID, expected active revision ID, optional request ID, and ingress toggle.
+   * @returns Activated revision and active deployment state.
+   */
+  @Remote
+  async activateCloudRelease(input: CloudActivateInput): Promise<CloudActivateResult> {
+    await this.ensureReady()
+    return this.cloudPublishStore.activateRelease(input)
+  }
+
+  /**
+   * Roll back future runs on Linux to an earlier verified revision with compare-and-swap.
+   * @param input - Target prior revision ID, expected current active revision ID, and optional request ID.
+   * @returns Activated rolled-back revision and active deployment state.
+   */
+  @Remote
+  async rollbackCloudRelease(input: CloudRollbackInput): Promise<CloudActivateResult> {
+    await this.ensureReady()
+    return this.cloudPublishStore.rollbackRelease(input)
+  }
+
+  /**
+   * Inspect active revision, revision history, bound Feishu routes, active challenges, and redacted audit log.
+   * @returns Redacted operational snapshot from the Linux resident service.
+   */
+  @Remote
+  async inspectResidentService(): Promise<CloudInspectResult> {
+    await this.ensureReady()
+    return this.cloudPublishStore.inspectServer()
+  }
+
+  /**
+   * Transfer ownership of a locally configured Feishu App ID to the cloud resident service by durably
+   * recording intent, cancelling local pairing, disabling and draining the local listener, and verifying stop.
+   * @param appId - Feishu App ID to stop locally before cloud binding.
+   * @returns Updated resident administration status.
+   */
+  @Remote
+  async transferLocalFeishuOwnership(appId: string): Promise<ResidentAdminStatus> {
+    await this.ensureReady()
+    return this.cloudPublishStore.transferLocalFeishuOwnership(appId)
+  }
+
+  /**
+   * Start a short-lived single-use guided Feishu group binding challenge on Linux after verifying
+   * no local listener actively owns the same App ID.
+   * @param input - App ID, project code, target revision ID, authorized Feishu sender, and optional TTL.
+   * @returns Challenge metadata and one-time copyable code.
+   */
+  @Remote
+  async beginResidentGroupBinding(input: CloudGroupBindingBeginInput): Promise<CloudGroupBindingBeginResult> {
+    await this.ensureReady()
+    return this.cloudPublishStore.beginGroupBinding(input)
+  }
+
+  /**
+   * Read the redacted status of an active guided Feishu group binding challenge.
+   * @param challengeId - Challenge UUID.
+   * @returns Updated redacted challenge status including captured group chat ID once matched.
+   */
+  @Remote
+  async getResidentGroupBindingStatus(challengeId: string): Promise<CloudGroupChallengeClient> {
+    await this.ensureReady()
+    return this.cloudPublishStore.getGroupBindingStatus(challengeId)
+  }
+
+  /**
+   * Confirm a captured guided Feishu group binding challenge, committing the route and enabling admission.
+   * @param input - Challenge ID, App ID, bot Open ID, recipient policy, group readability, and named approvers.
+   * @returns Committed group route and confirmed challenge.
+   */
+  @Remote
+  async confirmResidentGroupBinding(input: CloudGroupBindingConfirmInput): Promise<CloudGroupBindingConfirmResult> {
+    await this.ensureReady()
+    return this.cloudPublishStore.confirmGroupBinding(input)
+  }
+
+  /**
+   * Cancel a pending or captured guided Feishu group binding challenge without activating any route.
+   * @param challengeId - Challenge UUID.
+   * @returns Cancelled challenge status.
+   */
+  @Remote
+  async cancelResidentGroupBinding(challengeId: string): Promise<CloudGroupChallengeClient> {
+    await this.ensureReady()
+    return this.cloudPublishStore.cancelGroupBinding(challengeId)
+  }
+
   /** Register a generic card kind on the existing Feishu connection.
    * @param kind - Explicit card action kind.
    * @param consumer - Callback receiving normalized SDK identity and the configured binding.
@@ -453,6 +722,8 @@ export default class DesktopIm extends TypertRemoteService {
       this.lease = acquired
       if (this.isClosed()) throw new RemoteError('desktopIm/closed', 'Desktop IM is closed', {})
       await this.roomStore.load()
+      if (this.isClosed()) throw new RemoteError('desktopIm/closed', 'Desktop IM is closed', {})
+      await this.cloudPublishStore.load()
       if (this.isClosed()) throw new RemoteError('desktopIm/closed', 'Desktop IM is closed', {})
       await Promise.all([...this.controllers.values()].map(controller => controller.load().catch(() => {
         this.ctx.logger.error('Desktop IM channel settings could not be loaded')

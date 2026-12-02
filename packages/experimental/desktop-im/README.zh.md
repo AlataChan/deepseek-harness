@@ -28,6 +28,8 @@ kind: "package-bundle"
 
 连接期间保持桌面应用运行。停用会关闭新消息接入、取消所属 Agent 任务并等待资源释放。已启用状态会在重启后恢复，启动失败会显示错误。配对验证码仅保存在内存中并受可配置的 `pairingTimeoutMs` 期限约束，在匹配、过期、取消、替换或 Host 关闭时释放临时连接；放弃或失败会保留既有已保存设置。现有凭据服务保存密钥，读取配置仅返回密钥是否存在，连接 JSON 不含密钥、配对码、消息正文或钉钉 webhook URL。
 
+“设置 → IM 接入”同时提供团队常驻服务云端发布面板，支持从本地已创建的 AI 员工与受支持的常设团队（`document`、`case`、`comms`）生成可移植发布清单。先配置固定证书指纹的 Linux TLS 1.3 管理端点，在发送一次性引导密钥前先协商协议与 Linux 实时能力（生成的租户管理员令牌仅保存在桌面 Host 凭据存储中），运行本地预检与 Linux 端独立校验，按需为云端版本移除仅本机能力，执行带 CAS 保护的暂存、激活与回滚，在引导绑定飞书群前先完成本机飞书 App ID 监听所有权移交（取消本机配对并确认停用本机监听），再完成一次性飞书群路由引导绑定。
+
 <a id="understand-the-implementation"></a>
 ## 理解实现
 
@@ -51,6 +53,14 @@ kind: "package-bundle"
 | `ParticipantRoomEndpointInput` | TLS 端点，以及可选的证书、指纹和超时 |
 | `ParticipantRoomStatus` | 端点配置、已绑定连接和所选任务 |
 | `DesktopParticipantRoomRead` | 已授权的任务视图、绑定提示或访问状态 |
+| `ResidentAdminStatus` | 不含密钥的 Linux 常驻管理端点、注册状态、能力清单与本机飞书监听所有权状态 |
+| `PublishCandidate` | 附带编制支持状态与仅本机依赖摘要的本地 AI 员工或常设团队候选 |
+| `CloudPreflightResult` | 推导出的可移植发布清单、桌面预检报告、已应用清理项与能力清单来源 |
+| `CloudStageResult` | Linux 端已暂存版本记录、Linux 独立校验报告及幂等重放标记 |
+| `CloudActivateResult` | 经 CAS 激活或回滚的 Linux 版本与当前活跃代次状态 |
+| `CloudInspectResult` | 脱敏的 Linux 常驻服务快照，含版本列表、已绑定路由、活动挑战与审计日志 |
+| `CloudGroupBindingBeginResult` | 限时一次性飞书群引导绑定挑战及可复制验证码 |
+| `CloudGroupBindingConfirmResult` | 已确认的飞书群路由记录与已结算的挑战状态 |
 
 <a id="model-experience"></a>
 ## 模型体验
@@ -66,6 +76,7 @@ kind: "package-bundle"
 <a id="known-limitations-and-deferred-work"></a>
 
 - 这是单用户桌面连接，不是 Linux systemd 多租户部署。引导配对在本机直接采集精确平台 ID，不猜测显示名也不申请额外通讯录权限，同时保留手动配置用于受管或脚本部署。首版每个渠道支持一个授权私聊及用户组合；本机桌面设置无法检测同一 App ID 下的所有外部常驻监听。通用卡片注册器复用同一个飞书连接；可选的问题功能自行注册回调，不改变普通文字的会话路由。现有工具审批策略继续生效。真实飞书和钉钉应用权限、订阅及端到端私聊往返需通过获授权的线上测试应用验证，无密钥归一化器、传输夹具、RPC 及 WebKit 夹具测试不能证明真实平台往返结果。
+- “设置 → IM 接入”中的云端发布路径已通过无密钥单元测试、RPC 集成测试与界面测试验证桌面预检、Linux TLS 1.3 独立校验、版本暂存、CAS 激活回滚、本机飞书 App ID 监听所有权移交及一次性群路由引导绑定。全新独立 Linux 多 UID 部署、容器化交付、已安装 macOS DMG 与 Windows EXE 实测、真实飞书群投递以及云端产物回流本地导入仍为单独未运行门禁。
 
 <a id="dev-note"></a>
 ### 开发备注
