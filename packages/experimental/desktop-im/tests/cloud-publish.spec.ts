@@ -28,19 +28,24 @@ import * as runtimePlugin from '@deepseek-ai/dsh-experimental-im-feishu/runtime'
 import * as ingressPlugin from '@deepseek-ai/dsh-experimental-im-feishu/ingress'
 import {
   encodeOperatorBindingKey,
+  initAdminRegister,
   RemoteResidentAdminClient,
+  ResidentAdminClientError,
   STANDING_TEAM_DEFINITIONS,
   TenantIpcClient,
   type VerifiedPerson,
 } from '@deepseek-ai/dsh-experimental-im-feishu'
 import type { DesktopImTransportDependencies } from '@deepseek-ai/dsh-experimental-im-feishu/desktop'
+import { RemoteError } from '@deepseek-ai/dsh-typert-protocol'
 import { afterEach, describe, expect, it } from 'vitest'
 import DesktopIm, { type ImSnapshot } from '../src/index.ts'
 import type {
   CloudActivateResult,
+  CloudFirstAdminBeginResult,
   CloudGroupBindingBeginResult,
   CloudGroupBindingConfirmResult,
   CloudInspectResult,
+  CloudOrgConnectionSummary,
   CloudPreflightResult,
   CloudReleaseOwnershipResult,
   CloudStageResult,
@@ -118,6 +123,261 @@ const cleanups: Array<() => Promise<void>> = []
 afterEach(async () => {
   while (cleanups.length > 0) await cleanups.pop()?.()
 })
+
+const V2_ADMIN_MEMBER_ID = 'mem-publish-admin'
+const V2_ADMIN_SSH_PRINCIPAL = 'publish-admin-ssh'
+
+async function initPublishRegister(root: string, tenantId: string, projectCode: string): Promise<string> {
+  const registerPath = join(root, `admin-register-${tenantId}.json`)
+  await initAdminRegister({
+    registerPath,
+    tenantId,
+    organizationName: `Org ${tenantId}`,
+    hostActor: 'it:test',
+    firstAdmin: {
+      memberId: V2_ADMIN_MEMBER_ID,
+      displayName: 'Publish Test Admin',
+      sshPrincipal: V2_ADMIN_SSH_PRINCIPAL,
+      authorizedProjects: [projectCode],
+    },
+  })
+  return registerPath
+}
+
+function createV2PublishInvoke(
+  getDesktop: () => Awaited<ReturnType<typeof bootDesktopWithCatalog>>,
+  getLinuxCtx: () => Context,
+  config: {
+    readonly endpointUrl: string
+    readonly caCertPem: string
+    readonly serverCertSha256: string
+    readonly tenantId: string
+  },
+) {
+  let adminSessionToken: string | undefined
+  const client = new RemoteResidentAdminClient({
+    endpointUrl: config.endpointUrl,
+    caCertPem: config.caCertPem,
+    serverCertSha256: config.serverCertSha256,
+  })
+  const rawInvoke = <T>(method: string, args: Record<string, unknown> = {}): Promise<T> =>
+    getDesktop().ctx.typertGateway.invoke({ namespace: 'desktopIm', method, args }) as Promise<T>
+
+  const wrapAdmin = async <T>(work: () => Promise<T>): Promise<T> => {
+    try {
+      return await work()
+    } catch (error) {
+      if (error instanceof RemoteError) throw error
+      if (error instanceof ResidentAdminClientError) {
+        throw new RemoteError('desktopIm/cloud-admin-rejected', `${error.code}: ${error.message}`, {
+          code: error.code,
+          statusCode: error.statusCode,
+        })
+      }
+      throw new RemoteError(
+        'desktopIm/cloud-admin-rejected',
+        error instanceof Error ? error.message : 'Admin call failed',
+        { code: 'TRANSPORT_ERROR', statusCode: 0 },
+      )
+    }
+  }
+
+  const enrollSshAdmin = async (label = 'V2 Admin Mac'): Promise<CloudOrgConnectionSummary> => {
+    const begun = await rawInvoke<CloudFirstAdminBeginResult>('beginFirstAdminCloudEnrollment', {
+      input: {
+        endpointUrl: config.endpointUrl,
+        caCertPem: config.caCertPem,
+        serverCertSha256: config.serverCertSha256,
+        memberId: V2_ADMIN_MEMBER_ID,
+        deviceLabel: label,
+      },
+    })
+    await getLinuxCtx().get('imCloudDeployment')!.verifySshChallenge({
+      tenantId: config.tenantId,
+      challengeId: begun.challengeId,
+      nonce: begun.nonce,
+      memberId: V2_ADMIN_MEMBER_ID,
+      deviceId: begun.deviceId,
+      publicKeyFingerprint: begun.publicKeyFingerprint,
+      verifiedSshPrincipal: V2_ADMIN_SSH_PRINCIPAL,
+      sshKeyKind: 'admin_personal',
+    })
+    const completed = await client.completeFirstAdminEnrollment({
+      enrollmentId: begun.enrollmentId,
+      challengeId: begun.challengeId,
+      signatureBase64: begun.signatureBase64,
+    })
+    adminSessionToken = completed.adminSession.sessionToken
+    return rawInvoke<CloudOrgConnectionSummary>('saveEnrolledFirstAdminDevice', {
+      input: {
+        enrollmentId: begun.enrollmentId,
+        tenantId: completed.tenantId,
+        organizationName: completed.organizationName,
+        member: completed.member,
+        device: completed.device,
+        deviceToken: completed.deviceToken,
+        capabilities: completed.capabilities,
+      },
+    })
+  }
+
+  const requireSession = (): string => {
+    if (!adminSessionToken) throw new RemoteError('desktopIm/cloud-not-enrolled', 'Enroll SSH admin first', {})
+    return adminSessionToken
+  }
+
+  const prepareClaimForTransition = async (targetRevisionId: string, enableIngress?: boolean): Promise<void> => {
+    if (enableIngress === false) return
+    const tok = requireSession()
+    const snap = await wrapAdmin(() => client.inspect(tok))
+    const activeRev = snap.revisions.find(r => r.revisionId === snap.active.activeRevisionId)
+    const targetRev = snap.revisions.find(r => r.revisionId === targetRevisionId)
+    const proj = targetRev?.projectCode ?? activeRev?.projectCode
+    const activeRoutes = snap.routes.filter(r => r.enabled && r.disabledAt === null && (!proj || r.projectCode === proj))
+    const willEnable = enableIngress === true
+      || activeRev?.ingressEnabled === true
+      || snap.feishuListener.ingressEnabled === true
+      || activeRoutes.length > 0
+      || snap.active.pendingActivation?.enableIngress === true
+    if (!willEnable) return
+    if (snap.feishuListener.verification !== 'verified') {
+      throw new RemoteError('desktopIm/cloud-ownership-active', 'Ingress unreachable', {})
+    }
+    const apps = new Set<string>()
+    if (snap.feishuListener.configuredAppId) apps.add(snap.feishuListener.configuredAppId)
+    for (const r of activeRoutes) apps.add(r.appId)
+    if (snap.active.pendingActivation?.resumeFeishuAppId) apps.add(snap.active.pendingActivation.resumeFeishuAppId)
+    for (const appId of apps) {
+      await rawInvoke('prepareLocalFeishuForCloudClaim', { appId })
+    }
+  }
+
+  const invoke = async <T>(method: string, args: Record<string, unknown> = {}): Promise<T> => {
+    switch (method) {
+      case 'stageCloudRelease': {
+        const tok = requireSession()
+        const input = args.input as Record<string, unknown>
+        const pre = await rawInvoke<CloudPreflightResult>('preflightCloudRelease', {
+          input: Object.fromEntries(Object.entries(input).filter(([k]) => k !== 'uploadRequestId')),
+        })
+        const wsDir = input.workspaceDir as string
+        const fileMap = new Map<string, Buffer>()
+        for (const f of pre.manifest.files) {
+          fileMap.set(f.relativePath, await readFile(join(wsDir, f.relativePath)))
+        }
+        const uploadRequestId = (input.uploadRequestId as string | undefined) ?? `stage-${Date.now()}`
+        const staged = await wrapAdmin(() => client.stageRevision(tok, {
+          uploadRequestId,
+          manifest: pre.manifest,
+          files: fileMap,
+        }))
+        return { uploadRequestId, ...staged } as T
+      }
+      case 'activateCloudRelease': {
+        const tok = requireSession()
+        const input = args.input as {
+          activationRequestId?: string
+          revisionId: string
+          expectedActiveRevisionId: string
+          enableIngress?: boolean
+        }
+        await prepareClaimForTransition(input.revisionId, input.enableIngress)
+        return wrapAdmin(() => client.activateRevision(tok, {
+          activationRequestId: input.activationRequestId ?? `act-${Date.now()}`,
+          revisionId: input.revisionId,
+          expectedActiveRevisionId: input.expectedActiveRevisionId,
+          ...(input.enableIngress !== undefined ? { enableIngress: input.enableIngress } : {}),
+        })) as Promise<T>
+      }
+      case 'rollbackCloudRelease': {
+        const tok = requireSession()
+        const input = args.input as {
+          rollbackRequestId?: string
+          targetRevisionId: string
+          expectedActiveRevisionId: string
+          enableIngress?: boolean
+        }
+        await prepareClaimForTransition(input.targetRevisionId, input.enableIngress)
+        return wrapAdmin(() => client.rollbackRevision(tok, {
+          rollbackRequestId: input.rollbackRequestId ?? `rb-${Date.now()}`,
+          targetRevisionId: input.targetRevisionId,
+          expectedActiveRevisionId: input.expectedActiveRevisionId,
+          ...(input.enableIngress !== undefined ? { enableIngress: input.enableIngress } : {}),
+        })) as Promise<T>
+      }
+      case 'inspectResidentService': {
+        const tok = requireSession()
+        return wrapAdmin(() => client.inspect(tok)) as Promise<T>
+      }
+      case 'beginResidentGroupBinding': {
+        const tok = requireSession()
+        const input = args.input as {
+          appId: string
+          projectCode: string
+          targetRevisionId: string
+          authorizedSender: VerifiedPerson
+          ttlMs?: number
+        }
+        await rawInvoke('prepareLocalFeishuForCloudClaim', { appId: input.appId })
+        return wrapAdmin(() => client.beginGroupBinding(tok, input)) as Promise<T>
+      }
+      case 'getResidentGroupBindingStatus': {
+        const tok = requireSession()
+        return wrapAdmin(() => client.getGroupBindingStatus(tok, args.challengeId as string)) as Promise<T>
+      }
+      case 'confirmResidentGroupBinding': {
+        const tok = requireSession()
+        const input = args.input as {
+          challengeId: string
+          appId: string
+          botOpenId: string
+          recipientPolicy: 'dm_only' | 'group_notice_and_dm' | 'approved_snapshot_to_group'
+          groupReadable: boolean
+          approvers: readonly VerifiedPerson[]
+        }
+        await rawInvoke('prepareLocalFeishuForCloudClaim', { appId: input.appId })
+        return wrapAdmin(() => client.confirmGroupBinding(tok, {
+          challengeId: input.challengeId,
+          botOpenId: input.botOpenId,
+          recipientPolicy: input.recipientPolicy,
+          groupReadable: input.groupReadable,
+          approvers: input.approvers,
+        })) as Promise<T>
+      }
+      case 'releaseCloudFeishuOwnership': {
+        const tok = requireSession()
+        const appId = args.appId as string
+        const releaseRequestId = (args.releaseRequestId as string | undefined) ?? `rel-${Date.now()}`
+        const snap = await wrapAdmin(() => client.inspect(tok))
+        const released = await wrapAdmin(() => client.releaseFeishuApp(tok, {
+          releaseRequestId,
+          appId,
+          expectedActiveRevisionId: snap.active.activeRevisionId,
+        }))
+        const status = await rawInvoke<ResidentAdminStatus>('recordCloudFeishuReleaseVerified', {
+          appId,
+          releaseProof: {
+            released: true,
+            listenerStopped: true,
+            releasedAt: released.releasedAt,
+          },
+        })
+        return {
+          released: true,
+          appId,
+          listenerStopped: true,
+          releasedAt: released.releasedAt,
+          status,
+          idempotentReplay: released.idempotentReplay,
+        } as T
+      }
+      default:
+        return rawInvoke<T>(method, args)
+    }
+  }
+
+  return { invoke, rawInvoke, enrollSshAdmin, client, getSessionToken: () => requireSession() }
+}
 
 async function bootDesktopWithCatalog(
   paths: {
@@ -367,6 +627,7 @@ describe('DesktopIm end-to-end cloud publishing vertical slice (real AssistantCa
         port: 0,
         certPath: cert.certPath,
         keyPath: cert.keyPath,
+        adminRegisterPath: await initPublishRegister(root, 'tenant-org-1', 'proj-ngo-1'),
         bootstrapSecret: 'org-pilot-bootstrap-secret-123456',
         bootstrapExpiresAt: new Date(Date.now() + 300_000).toISOString(),
         authorizedProjects: ['proj-ngo-1'],
@@ -437,8 +698,12 @@ describe('DesktopIm end-to-end cloud publishing vertical slice (real AssistantCa
       teamId: customTeam.id, profileId: docLead.id, role: 'coordinator', name: 'lead', duty: '自定义统筹',
     })
 
-    const invoke = <T>(method: string, args: Record<string, unknown> = {}) =>
-      desktop.ctx.typertGateway.invoke({ namespace: 'desktopIm', method, args }) as Promise<T>
+    const v2 = createV2PublishInvoke(
+      () => desktop,
+      () => linuxCtx,
+      { endpointUrl, caCertPem: cert.certPem, serverCertSha256: cert.sha256, tenantId: 'tenant-org-1' },
+    )
+    const invoke = v2.invoke
 
     // Verify real publish candidate discovery.
     const candidates = await invoke<PublishCandidate[]>('listPublishCandidates')
@@ -446,7 +711,8 @@ describe('DesktopIm end-to-end cloud publishing vertical slice (real AssistantCa
     expect(candidates.some(c => c.kind === 'standing_team' && c.id === docTeam.id && c.rosterSupported)).toBe(true)
     expect(candidates.some(c => c.kind === 'standing_team' && c.id === customTeam.id && !c.rosterSupported)).toBe(true)
 
-    // Configure pinned Linux endpoint, probe capabilities, and enroll admin credential.
+    // Configure pinned Linux endpoint, probe capabilities, verify legacy bootstrap token cannot administer,
+    // and enroll v2 SSH-verified first admin keeping AdminSession out of credentials.yaml!
     await invoke<ResidentAdminStatus>('configureResidentAdmin', {
       input: { endpointUrl, caCertPem: cert.certPem, serverCertSha256: cert.sha256 },
     })
@@ -454,24 +720,34 @@ describe('DesktopIm end-to-end cloud publishing vertical slice (real AssistantCa
     expect(probed.protocolVersion).toBe(1)
     expect(probed.status.capabilities?.tenantId).toBe('tenant-org-1')
 
-    const enrolledStatus = await invoke<ResidentAdminStatus>('enrollResidentAdmin', {
-      input: { bootstrapSecret: 'org-pilot-bootstrap-secret-123456', label: 'Pilot Mac' },
+    const legacyEnrolled = await invoke<ResidentAdminStatus>('enrollResidentAdmin', {
+      input: { bootstrapSecret: 'org-pilot-bootstrap-secret-123456', label: 'Legacy Pilot' },
     })
-    expect(enrolledStatus.enrolled).toBe(true)
-    expect(enrolledStatus.tokenId).toBeTruthy()
-    expect(JSON.stringify(enrolledStatus)).not.toContain('dsh-adm.')
+    expect(legacyEnrolled.enrolled).toBe(true)
+    await expect(v2.rawInvoke('activateCloudRelease', {
+      input: { revisionId: 'rev-0', expectedActiveRevisionId: 'rev-0', enableIngress: false },
+    })).rejects.toThrow(/LEGACY_TOKEN_PRIVILEGES_DISABLED/)
 
-    // Verify secret isolation: admin bearer credential is ONLY in credentials.yaml, never resident-admin.json!
-    expect(await readFile(desktopPaths.credentialsPath, 'utf8')).toContain('OCTOPUS_IM_RESIDENT_ADMIN_TOKEN')
+    const orgStatus = await v2.enrollSshAdmin('Pilot Mac')
+    expect(orgStatus.connected).toBe(true)
+    expect(orgStatus.role).toBe('admin')
+    expect(JSON.stringify(orgStatus)).not.toContain('dsh-admsess.')
+
+    // Verify secret isolation: member device token is in credentials.yaml, NEVER AdminSession (`dsh-admsess.`)!
+    const credsText = await readFile(desktopPaths.credentialsPath, 'utf8')
+    expect(credsText).toContain('OCTOPUS_IM_CLOUD_ORG_DEVICE_TOKEN')
+    expect(credsText).not.toContain('dsh-admsess.')
     const persistedAdminJson = await readFile(join(desktopPaths.settingsDir, 'resident-admin.json'), 'utf8')
     expect(persistedAdminJson).not.toContain('dsh-adm.')
+    expect(persistedAdminJson).not.toContain('dsh-admsess.')
+    expect(persistedAdminJson).not.toContain('dsh-dev.')
     expect(persistedAdminJson).not.toContain('org-pilot-bootstrap-secret')
 
-    // Close and reopen Desktop -> enrollment persists cleanly without re-entering bootstrap secret!
+    // Close and reopen Desktop -> org device connection persists cleanly without re-entering secrets!
     await desktop.dispose()
     desktop = await bootDesktopWithCatalog(desktopPaths)
-    const reopenedStatus = await invoke<ResidentAdminStatus>('getResidentAdminStatus')
-    expect(reopenedStatus.enrolled).toBe(true)
+    const reopenedStatus = await invoke<CloudOrgConnectionSummary>('getCloudOrgConnectionStatus')
+    expect(reopenedStatus.connected).toBe(true)
     expect(reopenedStatus.tenantId).toBe('tenant-org-1')
 
     // Preflight employee with Cua + terminal + symlink -> rejected on Desktop AND rejected independently on Linux!
@@ -957,6 +1233,7 @@ describe('DesktopIm end-to-end cloud publishing vertical slice (real AssistantCa
       },
     })
 
+    const dmRegisterPath = await initPublishRegister(root, 'tenant-dm-only', 'proj-dm-only')
     const bootLinuxRuntime = async (port = 0) => {
       const ctx = new Context()
       await mountAgentLoopTestDependencies(ctx)
@@ -976,6 +1253,7 @@ describe('DesktopIm end-to-end cloud publishing vertical slice (real AssistantCa
           port,
           certPath: cert.certPath,
           keyPath: cert.keyPath,
+          adminRegisterPath: dmRegisterPath,
           bootstrapSecret: 'dm-only-bootstrap-secret-123456',
           bootstrapExpiresAt: new Date(Date.now() + 300_000).toISOString(),
           authorizedProjects: ['proj-dm-only'],
@@ -999,8 +1277,12 @@ describe('DesktopIm end-to-end cloud publishing vertical slice (real AssistantCa
       await rm(root, { recursive: true, force: true })
     })
 
-    const invoke = <T>(method: string, args: Record<string, unknown> = {}) =>
-      desktop.ctx.typertGateway.invoke({ namespace: 'desktopIm', method, args }) as Promise<T>
+    const v2 = createV2PublishInvoke(
+      () => desktop,
+      () => linuxCtx,
+      { endpointUrl, caCertPem: cert.certPem, serverCertSha256: cert.sha256, tenantId: 'tenant-dm-only' },
+    )
+    const invoke = v2.invoke
 
     const emp = await desktop.catalog.createProfile({
       name: 'DM 专属助理',
@@ -1010,13 +1292,8 @@ describe('DesktopIm end-to-end cloud publishing vertical slice (real AssistantCa
       capabilities: { allowedTools: ['read'] },
     })
 
-    // Configure & enroll Desktop with Linux resident service, stage rev-1.
-    await invoke('configureResidentAdmin', {
-      input: { endpointUrl, caCertPem: cert.certPem, serverCertSha256: cert.sha256 },
-    })
-    await invoke('enrollResidentAdmin', {
-      input: { bootstrapSecret: 'dm-only-bootstrap-secret-123456', label: 'DM-Only Desktop' },
-    })
+    // Configure & enroll v2 SSH admin with Linux resident service, stage rev-1.
+    await v2.enrollSshAdmin('DM-Only Desktop')
     await invoke<CloudStageResult>('stageCloudRelease', {
       input: {
         uploadRequestId: 'dm-only-stage-1',
@@ -1140,31 +1417,26 @@ describe('DesktopIm end-to-end cloud publishing vertical slice (real AssistantCa
     expect(cloudWsState).toBe('connected')
 
     // Release on server out-of-band (leaving Desktop's resident-admin.json with transferredApps still populated).
-    const secondaryBootstrap = 'dm-only-recovery-bootstrap-123456'
-    await linuxCtx.get('imCloudDeployment')!.reissueBootstrapSecret(
-      secondaryBootstrap,
-      new Date(Date.now() + 60_000).toISOString(),
-      ['proj-dm-only'],
-    )
-    const directClient = new RemoteResidentAdminClient({
-      endpointUrl,
-      caCertPem: cert.certPem,
-      serverCertSha256: cert.sha256,
-    })
-    const directEnrolled = await directClient.enroll({ bootstrapSecret: secondaryBootstrap })
-    await directClient.releaseFeishuApp(directEnrolled.adminToken, {
+    const directReleased = await v2.client.releaseFeishuApp(v2.getSessionToken(), {
       releaseRequestId: 'dm-only-crash-release-2',
       appId: DM_OWNER.appId,
       expectedActiveRevisionId: 'rev-2',
     })
     expect(cloudWsState).toBe('idle')
 
-    // Restart Desktop -> local stays off until explicitly enabled, then recovers cleanly via live server confirmation!
+    // Restart Desktop -> local stays blocked fail-closed until verified server release clears the stale local hold!
     await desktop.dispose()
     desktop = await bootDesktopWithCatalog(desktopPaths)
     const statusAfterRestart = await invoke<ResidentAdminStatus>('getResidentAdminStatus')
     expect(statusAfterRestart.localFeishuEnabled).toBe(false)
     expect(statusAfterRestart.transferredApps[DM_OWNER.appId]).toBeDefined()
+    await expect(invoke('setEnabled', { channel: 'feishu', enabled: true })).rejects.toMatchObject({
+      code: 'desktopIm/cloud-ownership-active',
+    })
+    await invoke('recordCloudFeishuReleaseVerified', {
+      appId: DM_OWNER.appId,
+      releaseProof: { released: true, listenerStopped: true, releasedAt: directReleased.releasedAt },
+    })
     await expect(invoke('setEnabled', { channel: 'feishu', enabled: true })).resolves.toMatchObject({
       channel: 'feishu',
       enabled: true,
@@ -1289,6 +1561,7 @@ describe('DesktopIm end-to-end cloud publishing vertical slice (real AssistantCa
         port: 0,
         certPath: cert.certPath,
         keyPath: cert.keyPath,
+        adminRegisterPath: await initPublishRegister(root, 'tenant-rebind', 'proj-rebind'),
         bootstrapSecret: 'rebind-bootstrap-secret-123456',
         bootstrapExpiresAt: new Date(Date.now() + 300_000).toISOString(),
         authorizedProjects: ['proj-rebind'],
@@ -1309,8 +1582,12 @@ describe('DesktopIm end-to-end cloud publishing vertical slice (real AssistantCa
       await rm(root, { recursive: true, force: true })
     })
 
-    const invoke = <T>(method: string, args: Record<string, unknown> = {}) =>
-      desktop.ctx.typertGateway.invoke({ namespace: 'desktopIm', method, args }) as Promise<T>
+    const v2 = createV2PublishInvoke(
+      () => desktop,
+      () => linuxCtx,
+      { endpointUrl, caCertPem: cert.certPem, serverCertSha256: cert.sha256, tenantId: 'tenant-rebind' },
+    )
+    const invoke = v2.invoke
 
     const emp = await desktop.catalog.createProfile({
       name: '群绑定专员',
@@ -1320,12 +1597,7 @@ describe('DesktopIm end-to-end cloud publishing vertical slice (real AssistantCa
       capabilities: { allowedTools: ['read'] },
     })
 
-    await invoke('configureResidentAdmin', {
-      input: { endpointUrl, caCertPem: cert.certPem, serverCertSha256: cert.sha256 },
-    })
-    await invoke('enrollResidentAdmin', {
-      input: { bootstrapSecret: 'rebind-bootstrap-secret-123456', label: 'Rebind Desktop' },
-    })
+    await v2.enrollSshAdmin('Rebind Desktop')
 
     const stageInput = (uploadRequestId: string) => ({
       uploadRequestId,
@@ -1656,6 +1928,7 @@ describe('DesktopIm end-to-end cloud publishing vertical slice (real AssistantCa
         port: 0,
         certPath: cert.certPath,
         keyPath: cert.keyPath,
+        adminRegisterPath: await initPublishRegister(root, 'tenant-claim', 'proj-claim'),
         bootstrapSecret: 'claim-bootstrap-secret-123456',
         bootstrapExpiresAt: new Date(Date.now() + 300_000).toISOString(),
         authorizedProjects: ['proj-claim'],
@@ -1712,8 +1985,12 @@ describe('DesktopIm end-to-end cloud publishing vertical slice (real AssistantCa
       await rm(root, { recursive: true, force: true })
     })
 
-    const invoke = <T>(method: string, args: Record<string, unknown> = {}) =>
-      desktop.ctx.typertGateway.invoke({ namespace: 'desktopIm', method, args }) as Promise<T>
+    const v2 = createV2PublishInvoke(
+      () => desktop,
+      () => linuxCtx,
+      { endpointUrl, caCertPem: cert.certPem, serverCertSha256: cert.sha256, tenantId: 'tenant-claim' },
+    )
+    const invoke = v2.invoke
 
     const emp = await desktop.catalog.createProfile({
       name: '激活托管专员',
@@ -1723,12 +2000,7 @@ describe('DesktopIm end-to-end cloud publishing vertical slice (real AssistantCa
       capabilities: { allowedTools: ['read'] },
     })
 
-    await invoke('configureResidentAdmin', {
-      input: { endpointUrl, caCertPem: cert.certPem, serverCertSha256: cert.sha256 },
-    })
-    await invoke('enrollResidentAdmin', {
-      input: { bootstrapSecret: 'claim-bootstrap-secret-123456', label: 'Claim Desktop' },
-    })
+    await v2.enrollSshAdmin('Claim Desktop')
 
     const stagePayload = (uploadRequestId: string) => ({
       uploadRequestId,
@@ -2020,6 +2292,7 @@ describe('DesktopIm end-to-end cloud publishing vertical slice (real AssistantCa
         port: 0,
         certPath: cert.certPath,
         keyPath: cert.keyPath,
+        adminRegisterPath: await initPublishRegister(root, 'tenant-atomic', 'proj-atomic'),
         bootstrapSecret: 'atomic-bootstrap-secret-123456',
         bootstrapExpiresAt: new Date(Date.now() + 300_000).toISOString(),
         authorizedProjects: ['proj-atomic'],
@@ -2047,8 +2320,12 @@ describe('DesktopIm end-to-end cloud publishing vertical slice (real AssistantCa
       await rm(root, { recursive: true, force: true })
     })
 
-    const invoke = <T>(method: string, args: Record<string, unknown> = {}) =>
-      desktop.ctx.typertGateway.invoke({ namespace: 'desktopIm', method, args }) as Promise<T>
+    const v2 = createV2PublishInvoke(
+      () => desktop,
+      () => linuxCtx,
+      { endpointUrl, caCertPem: cert.certPem, serverCertSha256: cert.sha256, tenantId: 'tenant-atomic' },
+    )
+    const invoke = v2.invoke
 
     const readFeishu = async (): Promise<ImSnapshot> => {
       const rows = await invoke<ImSnapshot[]>('list')
@@ -2114,12 +2391,7 @@ describe('DesktopIm end-to-end cloud publishing vertical slice (real AssistantCa
       capabilities: { allowedTools: ['read'] },
     })
 
-    await invoke('configureResidentAdmin', {
-      input: { endpointUrl, caCertPem: cert.certPem, serverCertSha256: cert.sha256 },
-    })
-    await invoke('enrollResidentAdmin', {
-      input: { bootstrapSecret: 'atomic-bootstrap-secret-123456', label: 'Atomic Desktop' },
-    })
+    await v2.enrollSshAdmin('Atomic Desktop')
     await invoke<CloudStageResult>('stageCloudRelease', {
       input: {
         uploadRequestId: 'atomic-stage-1',

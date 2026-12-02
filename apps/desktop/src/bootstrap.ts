@@ -96,6 +96,30 @@ export interface BootDesktopOptions {
   loadBundle?: (url: string) => Promise<void>
 }
 
+/** Direct native Rust administrator broker bridge (bypasses the Node companion completely). */
+export interface DesktopAdminBrokerBridge {
+  /** Probe OS-level administrator isolation (kernel peer-PID gate + native confirmation). */
+  isolationStatus(): Promise<unknown>
+  /** Read redacted metadata for an active in-memory administrator session (zero raw token). */
+  sessionStatus(tenantId: string): Promise<unknown>
+  /** Clear in-memory administrator session(s) from Rust RAM. */
+  clearSession(tenantId?: string): Promise<void>
+  /** Probe an SSH host's public key against the broker's dedicated `known_hosts`. */
+  probeSshHostKey(host: string, port?: number): Promise<unknown>
+  /** Pin a user-verified SSH host key into the broker's dedicated `known_hosts`. */
+  trustSshHostKey(args: Record<string, unknown>): Promise<unknown>
+  /** Execute restricted SSH administrator challenge verification through the kernel peer-PID proxy. */
+  sshVerifyChallenge(args: Record<string, unknown>): Promise<unknown>
+  /** Exchange a verified SSH challenge into an in-memory `AdminSession` held only in Rust RAM. */
+  exchangeAdminSession(args: Record<string, unknown>): Promise<unknown>
+  /** Execute a confirmed high-impact privileged administrator mutation through native confirmation. */
+  privilegedRequest(args: Record<string, unknown>): Promise<unknown>
+  /** Execute a read-only or non-destructive administration API call through the in-memory session. */
+  adminApiRequest(args: Record<string, unknown>): Promise<unknown>
+  /** Execute restricted SSH deployment (`octopus-ssh-deploy`) and verify HTTPS after SSH closes. */
+  sshInstall(args: Record<string, unknown>): Promise<unknown>
+}
+
 /**
  * Reset one-shot flags. Product code must reload the document instead.
  */
@@ -106,10 +130,14 @@ export function resetDesktopBootstrapForTests(): void {
   transport = undefined
   detachGraphTransport?.()
   detachGraphTransport = undefined
-  const win = globalThis as DshWindow & { __DSH_TRANSPORT__?: ClientTransportHooks }
+  const win = globalThis as DshWindow & {
+    __DSH_TRANSPORT__?: ClientTransportHooks
+    __DSH_ADMIN_BROKER__?: DesktopAdminBrokerBridge
+  }
   delete win.__ModuleLoader__
   delete win.__DSH_BOOT__
   delete win.__DSH_TRANSPORT__
+  delete win.__DSH_ADMIN_BROKER__
 }
 
 function installModuleLoaderQueue(onCreate: (modules: ClientModuleSystem) => void): void {
@@ -474,6 +502,24 @@ async function finishDesktopClient(
     ownsHost: true,
   }
   ;(globalThis as { __DSH_TRANSPORT__?: ClientTransportHooks }).__DSH_TRANSPORT__ = hooks
+  const adminBroker: DesktopAdminBrokerBridge = {
+    isolationStatus: () => options.port.invoke('admin_broker_isolation_status'),
+    sessionStatus: (tenantId: string) => options.port.invoke('admin_broker_session_status', { tenantId }),
+    clearSession: async (tenantId?: string) => {
+      await options.port.invoke('admin_broker_clear_session', tenantId !== undefined ? { tenantId } : {})
+    },
+    probeSshHostKey: (host: string, port?: number) => options.port.invoke(
+      'admin_broker_ssh_host_key_probe',
+      port !== undefined ? { host, port } : { host },
+    ),
+    trustSshHostKey: (args: Record<string, unknown>) => options.port.invoke('admin_broker_ssh_trust_host_key', { args }),
+    sshVerifyChallenge: (args: Record<string, unknown>) => options.port.invoke('admin_broker_ssh_verify_challenge', { args }),
+    exchangeAdminSession: (args: Record<string, unknown>) => options.port.invoke('admin_broker_exchange_admin_session', { args }),
+    privilegedRequest: (args: Record<string, unknown>) => options.port.invoke('admin_broker_privileged_request', { args }),
+    adminApiRequest: (args: Record<string, unknown>) => options.port.invoke('admin_broker_admin_api', { args }),
+    sshInstall: (args: Record<string, unknown>) => options.port.invoke('admin_broker_ssh_install', { args }),
+  }
+  ;(globalThis as { __DSH_ADMIN_BROKER__?: DesktopAdminBrokerBridge }).__DSH_ADMIN_BROKER__ = adminBroker
   const seams: BootSeams = { loadBundle }
   options.root.replaceChildren()
   const createAppEntry = options.createAppEntry

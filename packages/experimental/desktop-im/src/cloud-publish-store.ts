@@ -10,9 +10,9 @@
  * @module @deepseek-ai/dsh-experimental-desktop-im/cloud-publish-store
  */
 
-import { randomUUID } from 'node:crypto'
-import { readFile, realpath, stat } from 'node:fs/promises'
-import { isAbsolute, join } from 'node:path'
+import { createHash, randomUUID } from 'node:crypto'
+import { lstat, readdir, readFile, realpath, stat } from 'node:fs/promises'
+import { isAbsolute, join, relative, sep } from 'node:path'
 import { z } from 'zod'
 import { writeFileAtomic } from '@deepseek-ai/dsh-atomic-write'
 import { RemoteError } from '@deepseek-ai/dsh-typert-protocol'
@@ -20,11 +20,13 @@ import {
   classifyLocalOnlyCapability,
   createLinuxCapabilityInventory,
   deriveCloudReleaseFromLocalAuthoring,
+  generateDeviceKeyPair,
   isSafeRelativeReleasePath,
   isSupportedStandingTeamId,
   linuxCapabilityInventorySchema,
   RemoteResidentAdminClient,
   ResidentAdminClientError,
+  signDeviceProof,
   type AuthoredEmployeeProfileLike,
   type AuthoredStandingTeamLike,
   type AuthoredTeamSeatLike,
@@ -35,10 +37,16 @@ import {
 } from '@deepseek-ai/dsh-experimental-im-feishu/desktop'
 import {
   cloudActivateInputSchema,
+  cloudFirstAdminBeginInputSchema,
   cloudGroupBindingBeginInputSchema,
   cloudGroupBindingConfirmInputSchema,
+  cloudInviteClaimInputSchema,
+  cloudInviteInspectInputSchema,
   cloudPreflightInputSchema,
+  cloudPublicationRequestSubmitInputSchema,
+  cloudPublishDraftSchema,
   cloudRollbackInputSchema,
+  cloudSaveFirstAdminDeviceInputSchema,
   cloudStageInputSchema,
   residentAdminEndpointInputSchema,
   residentAdminEndpointUrlClientSchema,
@@ -46,21 +54,37 @@ import {
   residentAdminSha256ClientSchema,
   type CloudActivateInput,
   type CloudActivateResult,
+  type CloudAdminChallengeBeginResult,
+  type CloudFirstAdminBeginInput,
+  type CloudFirstAdminBeginResult,
   type CloudGroupBindingBeginInput,
   type CloudGroupBindingBeginResult,
   type CloudGroupBindingConfirmInput,
   type CloudGroupBindingConfirmResult,
   type CloudInspectResult,
+  type CloudInviteClaimInput,
+  type CloudInviteClaimResult,
+  type CloudInviteInspectInput,
+  type CloudInviteInspectResult,
+  type CloudOrgConnectionSummary,
   type CloudPreflightInput,
   type CloudPreflightResult,
+  type CloudPublicationInboxResult,
+  type CloudPublicationRequestClient,
+  type CloudPublicationRequestSubmitInput,
+  type CloudPublicationRequestSubmitResult,
+  type CloudPublishDraft,
   type CloudReleaseOwnershipResult,
   type CloudRollbackInput,
+  type CloudSaveFirstAdminDeviceInput,
   type CloudStageInput,
   type CloudStageResult,
   type PublishCandidate,
   type ResidentAdminEndpointInput,
   type ResidentAdminEnrollInput,
   type ResidentAdminStatus,
+  type WorkspaceReleaseFileCandidate,
+  type WorkspaceReleaseFileListResult,
 } from './cloud-publish-schema.ts'
 import type { ImSnapshot } from './schema.ts'
 
@@ -91,6 +115,16 @@ export interface CloudPublishStoreOwner {
   getAdminToken(this: void): Promise<string | undefined>
   setAdminToken(this: void, token: string): Promise<void>
   clearAdminToken(this: void): Promise<void>
+  /** Optional v2 member device credential callbacks (never store SSH AdminSession tokens). */
+  getOrgDeviceToken?(this: void): Promise<string | undefined>
+  setOrgDeviceToken?(this: void, token: string): Promise<void>
+  clearOrgDeviceToken?(this: void): Promise<void>
+  getOrgDevicePrivateKey?(this: void): Promise<string | undefined>
+  setOrgDevicePrivateKey?(this: void, privateKeyPem: string): Promise<void>
+  clearOrgDevicePrivateKey?(this: void): Promise<void>
+  getPendingEnrollmentPrivateKey?(this: void): Promise<string | undefined>
+  setPendingEnrollmentPrivateKey?(this: void, privateKeyPem: string): Promise<void>
+  clearPendingEnrollmentPrivateKey?(this: void): Promise<void>
   getAssistants(this: void): DesktopAssistantRegistryLike | undefined
   listLocalProviders(this: void): readonly string[]
   getLocalFeishuSnapshot(this: void): Promise<ImSnapshot>
@@ -103,16 +137,45 @@ const storedTransferIntentSchema = z.object({
   localStoppedConfirmedAt: z.iso.datetime().nullable(),
 }).strict()
 
+const storedOrgMemberSchema = z.object({
+  memberId: z.string().min(1),
+  displayName: z.string().min(1),
+  role: z.enum(['member', 'admin']),
+  authorizedProjects: z.array(z.string().min(1)),
+  deviceId: z.uuid(),
+  deviceLabel: z.string().min(1),
+  publicKeyFingerprint: z.string().regex(/^[0-9a-f]{64}$/),
+}).strict()
+
+const storedPendingEnrollmentSchema = z.object({
+  kind: z.enum(['member', 'first_admin']),
+  enrollmentId: z.uuid(),
+  tenantId: z.string().min(1),
+  organizationName: z.string().min(1),
+  intendedMemberId: z.string().min(1),
+  intendedDisplayName: z.string().min(1),
+  deviceId: z.uuid(),
+  deviceLabel: z.string().min(1),
+  publicKeyFingerprint: z.string().regex(/^[0-9a-f]{64}$/),
+  verificationCode: z.string().min(1),
+  proofChallenge: z.string().min(16),
+  expiresAt: z.string(),
+}).strict()
+
 const storedResidentAdminSchema = z.object({
-  schemaVersion: z.literal(1),
+  schemaVersion: z.union([z.literal(1), z.literal(2)]),
   endpointUrl: residentAdminEndpointUrlClientSchema.optional(),
   caCertPem: z.string().min(1).optional(),
   serverCertSha256: residentAdminSha256ClientSchema.optional(),
   timeoutMs: z.number().int().positive().max(60_000).optional(),
   tenantId: z.string().min(1).optional(),
+  organizationName: z.string().min(1).optional(),
   tokenId: z.uuid().optional(),
   negotiatedProtocolVersion: z.number().int().positive().optional(),
   lastCapabilities: linuxCapabilityInventorySchema.optional(),
+  orgMember: storedOrgMemberSchema.optional(),
+  pendingEnrollment: storedPendingEnrollmentSchema.optional(),
+  draft: cloudPublishDraftSchema.optional(),
   transferredApps: z.record(z.string().min(1), storedTransferIntentSchema).default({}),
 }).strict()
 
@@ -180,14 +243,16 @@ export class CloudPublishStore {
         || this.state.serverCertSha256 !== input.serverCertSha256
       if (changed) {
         await this.owner.clearAdminToken()
+        await this.clearOrgDeviceSecretsLocked()
       }
       this.state = {
-        schemaVersion: 1,
+        schemaVersion: 2,
         endpointUrl: input.endpointUrl,
         ...(input.caCertPem !== undefined ? { caCertPem: input.caCertPem } : {}),
         ...(input.serverCertSha256 !== undefined ? { serverCertSha256: input.serverCertSha256 } : {}),
         ...(input.timeoutMs !== undefined ? { timeoutMs: input.timeoutMs } : {}),
         ...(!changed && this.state.tenantId !== undefined ? { tenantId: this.state.tenantId } : {}),
+        ...(!changed && this.state.organizationName !== undefined ? { organizationName: this.state.organizationName } : {}),
         ...(!changed && this.state.tokenId !== undefined ? { tokenId: this.state.tokenId } : {}),
         ...(!changed && this.state.negotiatedProtocolVersion !== undefined
           ? { negotiatedProtocolVersion: this.state.negotiatedProtocolVersion }
@@ -195,6 +260,9 @@ export class CloudPublishStore {
         ...(!changed && this.state.lastCapabilities !== undefined
           ? { lastCapabilities: this.state.lastCapabilities }
           : {}),
+        ...(!changed && this.state.orgMember !== undefined ? { orgMember: this.state.orgMember } : {}),
+        ...(!changed && this.state.pendingEnrollment !== undefined ? { pendingEnrollment: this.state.pendingEnrollment } : {}),
+        ...(this.state.draft !== undefined ? { draft: this.state.draft } : {}),
         transferredApps: { ...this.state.transferredApps },
       }
       this.rebuildClient()
@@ -416,8 +484,18 @@ export class CloudPublishStore {
   }> {
     return this.mutate(async () => {
       const input = cloudPreflightInputSchema.parse(rawInput)
-      const { client, token } = await this.requireEnrolledClient()
       const { derived } = await this.deriveFromLocalAuthoringLocked(input)
+      const deviceToken = await this.owner.getOrgDeviceToken?.()
+      if (this.client && this.state.orgMember && deviceToken && deviceToken.trim() !== '') {
+        const client = this.client
+        const linuxValidation = await this.callAdmin(() => client.validateManifestAsMember(deviceToken, derived.manifest))
+        return {
+          manifest: derived.manifest,
+          desktopPreflight: derived.validation,
+          linuxValidation,
+        }
+      }
+      const { client, token } = await this.requireEnrolledClient()
       const linuxValidation = await this.callAdmin(() => client.validateManifest(token, derived.manifest))
       return {
         manifest: derived.manifest,
@@ -532,6 +610,53 @@ export class CloudPublishStore {
         feishuListener: snapshot.feishuListener,
         auditLog: [...snapshot.auditLog],
       }
+    })
+  }
+
+  /**
+   * Verify no conflicting local Feishu listener or pairing session is active for `appId`, and
+   * durably record a local cloud transfer hold BEFORE the OS-isolated native administrator broker
+   * enables cloud ingress or binds a group for that App ID.
+   *
+   * @param appId - Feishu App ID being claimed by the cloud service.
+   * @returns Updated non-secret resident admin status.
+   */
+  prepareLocalFeishuForCloudClaim(appId: string): Promise<ResidentAdminStatus> {
+    return this.mutate(async () => {
+      const trimmed = appId.trim()
+      if (trimmed === '') {
+        throw new RemoteError('desktopIm/cloud-invalid-input', 'Feishu App ID is required', {})
+      }
+      await this.assertNoConflictingLocalListenerLocked(trimmed)
+      await this.recordCloudClaimLocked(trimmed)
+      return this.snapshotStatusLocked()
+    })
+  }
+
+  /**
+   * Clear the durable local cloud transfer hold for `appId` ONLY AFTER the OS-isolated native
+   * administrator broker received server-confirmed Feishu listener stop (`listenerStopped: true`)
+   * from Linux `/v1/admin/feishu/release`.
+   *
+   * @param appId - Released Feishu App ID.
+   * @param releaseProof - Server-confirmed release fields returned by the native broker.
+   * @returns Updated non-secret resident admin status.
+   */
+  recordCloudFeishuReleaseVerified(
+    appId: string,
+    releaseProof: { readonly released: true; readonly listenerStopped: true; readonly releasedAt: string },
+  ): Promise<ResidentAdminStatus> {
+    return this.mutate(async () => {
+      const trimmed = appId.trim()
+      if (trimmed === '' || releaseProof.released !== true || releaseProof.listenerStopped !== true) {
+        throw new RemoteError('desktopIm/cloud-invalid-input', 'Server-confirmed Feishu listener stop proof is required', {})
+      }
+      const nextTransferred = Object.fromEntries(
+        Object.entries(this.state.transferredApps).filter(([key]) => key !== trimmed),
+      )
+      this.state = { ...this.state, transferredApps: nextTransferred }
+      await this.persist()
+      return this.snapshotStatusLocked()
     })
   }
 
@@ -1059,6 +1184,689 @@ export class CloudPublishStore {
         `Feishu App ID '${appId}' is currently owned by the local desktop listener. Transfer ownership (stopping the local listener) or choose a separate Feishu App ID first.`,
         {},
       )
+    }
+  }
+
+  /**
+   * Read the non-secret v2 organization connection, enrolled device identity, pending enrollment, and publish draft.
+   * Never returns private keys, device bearer tokens, or administrator session tokens.
+   *
+   * @returns Redacted organization connection summary.
+   */
+  getOrgConnectionStatus(): Promise<CloudOrgConnectionSummary> {
+    return this.mutate(() => this.snapshotOrgConnectionLocked())
+  }
+
+  /**
+   * Inspect a trusted organization invitation over pinned TLS 1.3 BEFORE joining so Desktop displays
+   * the verified organization name, intended member identity, and authorized projects.
+   *
+   * @param rawInput - Invitation code and optional endpoint/pin override.
+   * @returns Verified invitation metadata from Linux.
+   */
+  inspectCloudInvite(rawInput: CloudInviteInspectInput): Promise<CloudInviteInspectResult> {
+    return this.mutate(async () => {
+      const input = cloudInviteInspectInputSchema.parse(rawInput)
+      const client = this.buildTransientOrConfiguredClient(input)
+      const inspected = await this.callAdmin(() => client.inspectInvitation(input.inviteCode))
+      return {
+        inviteId: inspected.inviteId,
+        tenantId: inspected.tenantId,
+        organizationName: inspected.organizationName,
+        intendedMemberId: inspected.intendedMemberId,
+        intendedDisplayName: inspected.intendedDisplayName,
+        authorizedProjects: [...inspected.authorizedProjects],
+        status: inspected.status,
+        expiresAt: inspected.expiresAt,
+      }
+    })
+  }
+
+  /**
+   * Claim a trusted organization invitation using a freshly generated Ed25519 device key pair,
+   * storing only the pending member device private key in Desktop credentials and displaying
+   * the server-issued verification code for administrator confirmation.
+   *
+   * @param rawInput - Invitation code, optional endpoint/pin override, and device label.
+   * @returns Pending enrollment verification code and updated non-secret connection status.
+   */
+  claimCloudInvite(rawInput: CloudInviteClaimInput): Promise<CloudInviteClaimResult> {
+    return this.mutate(async () => {
+      const input = cloudInviteClaimInputSchema.parse(rawInput)
+      if (input.endpointUrl !== undefined) {
+        await this.applyEndpointChangeLocked({
+          endpointUrl: input.endpointUrl,
+          ...(input.caCertPem !== undefined ? { caCertPem: input.caCertPem } : {}),
+          ...(input.serverCertSha256 !== undefined ? { serverCertSha256: input.serverCertSha256 } : {}),
+        })
+      }
+      const client = this.requireClient()
+      const keyPair = generateDeviceKeyPair()
+      const deviceLabel = input.deviceLabel ?? 'Octopus Desktop'
+      const claimed = await this.callAdmin(() => client.claimInvitation({
+        inviteCode: input.inviteCode,
+        deviceLabel,
+        publicKeyPem: keyPair.publicKeyPem,
+      }))
+      await this.setPendingEnrollmentKeyLocked(keyPair.privateKeyPem)
+      this.state = {
+        ...this.state,
+        schemaVersion: 2,
+        tenantId: claimed.tenantId,
+        organizationName: claimed.organizationName,
+        pendingEnrollment: {
+          kind: 'member',
+          enrollmentId: claimed.enrollmentId,
+          tenantId: claimed.tenantId,
+          organizationName: claimed.organizationName,
+          intendedMemberId: claimed.memberId,
+          intendedDisplayName: claimed.displayName,
+          deviceId: claimed.deviceId,
+          deviceLabel,
+          publicKeyFingerprint: claimed.publicKeyFingerprint,
+          verificationCode: claimed.verificationCode,
+          proofChallenge: claimed.proofChallenge,
+          expiresAt: claimed.expiresAt,
+        },
+      }
+      await this.persist()
+      const status = await this.snapshotOrgConnectionLocked()
+      return {
+        enrollment: {
+          enrollmentId: claimed.enrollmentId,
+          tenantId: claimed.tenantId,
+          organizationName: claimed.organizationName,
+          intendedMemberId: claimed.memberId,
+          intendedDisplayName: claimed.displayName,
+          deviceId: claimed.deviceId,
+          verificationCode: claimed.verificationCode,
+          expiresAt: claimed.expiresAt,
+        },
+        status,
+      }
+    })
+  }
+
+  /**
+   * Complete a confirmed member invitation enrollment by proving possession of the pending Ed25519
+   * device key and storing only the resulting member device credential in Desktop credentials.
+   *
+   * @param enrollmentId - Optional pending enrollment UUID (defaults to the stored pending enrollment).
+   * @returns Updated non-secret organization connection summary.
+   */
+  completeCloudInvite(enrollmentId?: string): Promise<CloudOrgConnectionSummary> {
+    return this.mutate(async () => {
+      const client = this.requireClient()
+      const pending = this.state.pendingEnrollment
+      if (!pending || pending.kind !== 'member') {
+        throw new RemoteError('desktopIm/cloud-not-enrolled', 'No pending organization invitation claim to complete', {})
+      }
+      const targetEnrollmentId = enrollmentId ?? pending.enrollmentId
+      if (targetEnrollmentId !== pending.enrollmentId) {
+        throw new RemoteError('desktopIm/cloud-invalid-input', 'Enrollment ID does not match the active pending claim', {})
+      }
+      const privateKeyPem = await this.getPendingEnrollmentKeyLocked()
+      if (!privateKeyPem) {
+        throw new RemoteError('desktopIm/cloud-not-enrolled', 'Pending device signing key is missing; claim the invitation again', {})
+      }
+      const signatureBase64 = signDeviceProof(privateKeyPem, pending.proofChallenge)
+      const completed = await this.callAdmin(() => client.completeMemberEnrollment({
+        enrollmentId: pending.enrollmentId,
+        signatureBase64,
+      }))
+      await this.setOrgDeviceSecretsLocked(completed.deviceToken, privateKeyPem)
+      await this.clearPendingEnrollmentKeyLocked()
+      const { pendingEnrollment: _cleared, ...restState } = this.state
+      this.state = {
+        ...restState,
+        schemaVersion: 2,
+        tenantId: completed.tenantId,
+        organizationName: completed.organizationName,
+        lastCapabilities: completed.capabilities,
+        orgMember: {
+          memberId: completed.member.memberId,
+          displayName: completed.member.displayName,
+          role: completed.member.role,
+          authorizedProjects: [...completed.member.authorizedProjects],
+          deviceId: completed.device.deviceId,
+          deviceLabel: completed.device.label,
+          publicKeyFingerprint: completed.device.publicKeyFingerprint,
+        },
+      }
+      await this.persist()
+      return this.snapshotOrgConnectionLocked()
+    })
+  }
+
+  /**
+   * Start first-device administrator enrollment on the companion side: generates an Ed25519 device key pair,
+   * requests the Linux SSH challenge, signs the device proof, and returns the challenge payload for the
+   * OS-isolated native Rust administrator broker (companion never sees the resulting `AdminSession`).
+   *
+   * @param rawInput - Member ID, optional endpoint/pin override, and device label.
+   * @returns Challenge details and Ed25519 signature ready for the native Rust broker.
+   */
+  beginFirstAdminEnrollment(rawInput: CloudFirstAdminBeginInput): Promise<CloudFirstAdminBeginResult> {
+    return this.mutate(async () => {
+      const input = cloudFirstAdminBeginInputSchema.parse(rawInput)
+      if (input.endpointUrl !== undefined) {
+        await this.applyEndpointChangeLocked({
+          endpointUrl: input.endpointUrl,
+          ...(input.caCertPem !== undefined ? { caCertPem: input.caCertPem } : {}),
+          ...(input.serverCertSha256 !== undefined ? { serverCertSha256: input.serverCertSha256 } : {}),
+        })
+      }
+      const client = this.requireClient()
+      const keyPair = generateDeviceKeyPair()
+      const deviceLabel = input.deviceLabel ?? 'Octopus Desktop'
+      const begun = await this.callAdmin(() => client.beginFirstAdminEnrollment({
+        memberId: input.memberId,
+        deviceLabel,
+        publicKeyPem: keyPair.publicKeyPem,
+      }))
+      const signatureBase64 = signDeviceProof(keyPair.privateKeyPem, begun.proofChallenge)
+      await this.setPendingEnrollmentKeyLocked(keyPair.privateKeyPem)
+      this.state = {
+        ...this.state,
+        schemaVersion: 2,
+        tenantId: begun.tenantId,
+        organizationName: begun.organizationName,
+        negotiatedProtocolVersion: begun.protocolVersion,
+        lastCapabilities: begun.capabilities,
+        pendingEnrollment: {
+          kind: 'first_admin',
+          enrollmentId: begun.enrollmentId,
+          tenantId: begun.tenantId,
+          organizationName: begun.organizationName,
+          intendedMemberId: begun.memberId,
+          intendedDisplayName: begun.displayName,
+          deviceId: begun.deviceId,
+          deviceLabel,
+          publicKeyFingerprint: begun.publicKeyFingerprint,
+          verificationCode: 'SSH-VERIFIED',
+          proofChallenge: begun.proofChallenge,
+          expiresAt: begun.expiresAt,
+        },
+      }
+      await this.persist()
+      const endpointUrl = this.state.endpointUrl
+      if (!endpointUrl) {
+        throw new RemoteError('desktopIm/cloud-not-configured', 'Configure the Linux resident service endpoint first', {})
+      }
+      return {
+        enrollmentId: begun.enrollmentId,
+        challengeId: begun.challengeId,
+        nonce: begun.nonce,
+        tenantId: begun.tenantId,
+        organizationName: begun.organizationName,
+        memberId: begun.memberId,
+        displayName: begun.displayName,
+        deviceId: begun.deviceId,
+        publicKeyFingerprint: begun.publicKeyFingerprint,
+        signatureBase64,
+        expiresAt: begun.expiresAt,
+        endpointUrl,
+        caCertPem: this.state.caCertPem ?? null,
+        serverCertSha256: this.state.serverCertSha256 ?? null,
+      }
+    })
+  }
+
+  /**
+   * Persist ONLY the ordinary member device credential and non-secret organization metadata after
+   * the native Rust administrator broker completed `/v1/org/enroll/first-admin/complete` and retained
+   * `adminSession.sessionToken` strictly in Rust process RAM.
+   *
+   * @param rawInput - Redacted enrollment response from the native Rust broker.
+   * @returns Updated non-secret organization connection summary.
+   */
+  saveEnrolledFirstAdminDevice(rawInput: CloudSaveFirstAdminDeviceInput): Promise<CloudOrgConnectionSummary> {
+    return this.mutate(async () => {
+      const input = cloudSaveFirstAdminDeviceInputSchema.parse(rawInput)
+      const pending = this.state.pendingEnrollment
+      const privateKeyPem = await this.getPendingEnrollmentKeyLocked()
+      if (!pending || pending.enrollmentId !== input.enrollmentId || !privateKeyPem) {
+        throw new RemoteError('desktopIm/cloud-invalid-input', 'Matching pending first-administrator device key not found', {})
+      }
+      await this.setOrgDeviceSecretsLocked(input.deviceToken, privateKeyPem)
+      await this.clearPendingEnrollmentKeyLocked()
+      const { pendingEnrollment: _cleared, ...restState } = this.state
+      this.state = {
+        ...restState,
+        schemaVersion: 2,
+        tenantId: input.tenantId,
+        organizationName: input.organizationName,
+        lastCapabilities: input.capabilities,
+        orgMember: {
+          memberId: input.member.memberId,
+          displayName: input.member.displayName,
+          role: input.member.role,
+          authorizedProjects: [...input.member.authorizedProjects],
+          deviceId: input.device.deviceId,
+          deviceLabel: input.device.label,
+          publicKeyFingerprint: input.device.publicKeyFingerprint,
+        },
+      }
+      await this.persist()
+      return this.snapshotOrgConnectionLocked()
+    })
+  }
+
+  /**
+   * Start a fresh SSH administrator session challenge using the enrolled member device credential
+   * and sign the device proof so the native Rust broker can complete SSH verification and exchange
+   * into Rust RAM without exposing any `AdminSession` token to the companion.
+   *
+   * @returns Challenge and device proof handed to the native Rust broker.
+   */
+  beginAdminSessionChallenge(): Promise<CloudAdminChallengeBeginResult> {
+    return this.mutate(async () => {
+      const { client, deviceToken, privateKeyPem, member } = await this.requireEnrolledDeviceLocked()
+      const challenge = await this.callAdmin(() => client.beginAdminSessionChallenge(deviceToken))
+      const signatureBase64 = signDeviceProof(privateKeyPem, challenge.proofChallenge)
+      const endpointUrl = this.state.endpointUrl
+      if (!endpointUrl) {
+        throw new RemoteError('desktopIm/cloud-not-configured', 'Configure the Linux resident service endpoint first', {})
+      }
+      return {
+        challengeId: challenge.challengeId,
+        nonce: challenge.nonce,
+        tenantId: challenge.tenantId,
+        memberId: challenge.memberId,
+        deviceId: challenge.deviceId,
+        publicKeyFingerprint: member.publicKeyFingerprint,
+        signatureBase64,
+        deviceToken,
+        endpointUrl,
+        caCertPem: this.state.caCertPem ?? null,
+        serverCertSha256: this.state.serverCertSha256 ?? null,
+        expiresAt: challenge.expiresAt,
+      }
+    })
+  }
+
+  /**
+   * Revoke the current desktop device on Linux using its own member device token and wipe local device secrets.
+   *
+   * @param reason - Optional revocation reason recorded in the Linux audit log.
+   * @returns Updated disconnected organization summary.
+   */
+  revokeOwnDevice(reason?: string): Promise<CloudOrgConnectionSummary> {
+    return this.mutate(async () => {
+      const { client, deviceToken, member } = await this.requireEnrolledDeviceLocked()
+      await this.callAdmin(() => client.revokeOwnDevice(deviceToken, member.deviceId, reason))
+      await this.clearOrgDeviceSecretsLocked()
+      const { orgMember: _m, pendingEnrollment: _p, ...rest } = this.state
+      this.state = { ...rest, schemaVersion: 2 }
+      await this.persist()
+      return this.snapshotOrgConnectionLocked()
+    })
+  }
+
+  /**
+   * Disconnect the local Desktop from the current organization, clearing stored device credentials
+   * while preserving local authoring profiles, standing teams, and any saved publish draft.
+   *
+   * @returns Updated disconnected organization summary.
+   */
+  disconnectOrgConnection(): Promise<CloudOrgConnectionSummary> {
+    return this.mutate(async () => {
+      await this.clearOrgDeviceSecretsLocked()
+      const { orgMember: _m, pendingEnrollment: _p, ...rest } = this.state
+      this.state = { ...rest, schemaVersion: 2 }
+      await this.persist()
+      return this.snapshotOrgConnectionLocked()
+    })
+  }
+
+  /**
+   * Save a local cloud-publishing draft so a user who initiates publishing before joining an
+   * organization returns directly to their chosen employee or standing team after connecting.
+   *
+   * @param rawDraft - Selected local entity, optional workspace, files, and audience scope.
+   * @returns Updated organization summary carrying the saved draft.
+   */
+  savePublishDraft(rawDraft: CloudPublishDraft): Promise<CloudOrgConnectionSummary> {
+    return this.mutate(async () => {
+      const draft = cloudPublishDraftSchema.parse(rawDraft)
+      this.state = { ...this.state, schemaVersion: 2, draft }
+      await this.persist()
+      return this.snapshotOrgConnectionLocked()
+    })
+  }
+
+  /**
+   * Clear any saved local cloud-publishing draft.
+   *
+   * @returns Updated organization summary with `draft: null`.
+   */
+  clearPublishDraft(): Promise<CloudOrgConnectionSummary> {
+    return this.mutate(async () => {
+      const { draft: _d, ...rest } = this.state
+      this.state = { ...rest, schemaVersion: 2 }
+      await this.persist()
+      return this.snapshotOrgConnectionLocked()
+    })
+  }
+
+  /**
+   * Safely enumerate candidate files inside a local workspace directory for the interactive
+   * release file picker and upload preview (rejecting symlinks, escapes, binary/NUL bytes,
+   * and oversized files against active Linux limits).
+   *
+   * @param workspaceDir - Absolute local workspace directory path.
+   * @returns Bounded list of workspace file candidates with byte sizes and SHA-256 digests.
+   */
+  listWorkspaceReleaseFiles(workspaceDir: string): Promise<WorkspaceReleaseFileListResult> {
+    return this.mutate(async () => {
+      if (!isAbsolute(workspaceDir)) {
+        throw new RemoteError('desktopIm/cloud-invalid-input', 'Workspace folder path must be absolute', {})
+      }
+      const canonicalRoot = await realpath(workspaceDir).catch(() => {
+        throw new RemoteError('desktopIm/cloud-invalid-input', `Workspace folder '${workspaceDir}' does not exist`, {})
+      })
+      const rootStat = await stat(canonicalRoot)
+      if (!rootStat.isDirectory()) {
+        throw new RemoteError('desktopIm/cloud-invalid-input', `Workspace path '${workspaceDir}' is not a directory`, {})
+      }
+      const maxFileBytes = this.state.lastCapabilities?.limits.maxFileBytes ?? 512 * 1024
+      const MAX_ENTRIES = 200
+      const MAX_DEPTH = 5
+      const SKIP_DIRS = new Set(['.git', 'node_modules', 'dist', 'build', 'target', '.next', '.turbo', '.memory'])
+      const files: WorkspaceReleaseFileCandidate[] = []
+      let truncated = false
+
+      const walk = async (dir: string, depth: number): Promise<void> => {
+        if (depth > MAX_DEPTH || files.length >= MAX_ENTRIES) {
+          if (files.length >= MAX_ENTRIES) truncated = true
+          return
+        }
+        const entries = await readdir(dir, { withFileTypes: true })
+        entries.sort((a, b) => a.name.localeCompare(b.name))
+        for (const entry of entries) {
+          if (files.length >= MAX_ENTRIES) {
+            truncated = true
+            return
+          }
+          if (entry.name.startsWith('.') && entry.name !== '.env.example') continue
+          const full = join(dir, entry.name)
+          const relRaw = relative(canonicalRoot, full)
+          const relPosix = sep === '\\' ? relRaw.replaceAll('\\', '/') : relRaw
+          const st = await lstat(full).catch(() => undefined)
+          if (!st) continue
+          if (st.isSymbolicLink()) {
+            files.push({
+              relativePath: relPosix,
+              bytes: 0,
+              sha256: null,
+              selectable: false,
+              reason: 'symlink_not_allowed',
+            })
+            continue
+          }
+          if (st.isDirectory()) {
+            if (SKIP_DIRS.has(entry.name)) continue
+            await walk(full, depth + 1)
+            continue
+          }
+          if (!st.isFile()) continue
+          if (!isSafeRelativeReleasePath(relPosix)) {
+            files.push({
+              relativePath: relPosix,
+              bytes: st.size,
+              sha256: null,
+              selectable: false,
+              reason: 'unsafe_relative_path',
+            })
+            continue
+          }
+          if (st.size > maxFileBytes) {
+            files.push({
+              relativePath: relPosix,
+              bytes: st.size,
+              sha256: null,
+              selectable: false,
+              reason: `exceeds_max_file_bytes:${maxFileBytes}`,
+            })
+            continue
+          }
+          const buf = await readFile(full)
+          if (buf.includes(0)) {
+            files.push({
+              relativePath: relPosix,
+              bytes: buf.length,
+              sha256: null,
+              selectable: false,
+              reason: 'binary_file_not_supported',
+            })
+            continue
+          }
+          const sha256 = createHash('sha256').update(buf).digest('hex')
+          files.push({
+            relativePath: relPosix,
+            bytes: buf.length,
+            sha256,
+            selectable: true,
+          })
+        }
+      }
+
+      await walk(canonicalRoot, 0)
+      return { workspaceDir: canonicalRoot, files, truncated }
+    })
+  }
+
+  /**
+   * Submit an immutable candidate release into Linux's durable publication approval inbox using
+   * the enrolled member device credential (works completely without Feishu). Enforces narrowest
+   * default audience and explicit confirmation for `organization_wide` scope.
+   *
+   * @param rawInput - Local candidate selection, workspace files, audience scope, and confirmation flag.
+   * @returns Created publication request, staged revision, validation report, and idempotency flag.
+   */
+  submitPublicationRequest(rawInput: CloudPublicationRequestSubmitInput): Promise<CloudPublicationRequestSubmitResult> {
+    return this.mutate(async () => {
+      const input = cloudPublicationRequestSubmitInputSchema.parse(rawInput)
+      if (input.audienceScope === 'organization_wide' && !input.organizationWideConfirmed) {
+        throw new RemoteError(
+          'desktopIm/cloud-invalid-input',
+          'Organization-wide publication scope requires explicit confirmation before submission',
+          {},
+        )
+      }
+      const { client, deviceToken } = await this.requireEnrolledDeviceLocked()
+      const { derived } = await this.deriveFromLocalAuthoringLocked(input)
+      if (!derived.validation.ok) {
+        throw new RemoteError(
+          'desktopIm/cloud-invalid-input',
+          `Desktop preflight found ${derived.validation.issues.filter(i => i.severity === 'error').length} blocking issue(s); resolve before submitting`,
+          {},
+        )
+      }
+      const submissionRequestId = input.submissionRequestId ?? randomUUID()
+      const submitted = await this.callAdmin(() => client.submitPublicationRequest(deviceToken, {
+        submissionRequestId,
+        manifest: derived.manifest,
+        files: derived.files,
+        audienceScope: input.audienceScope,
+        organizationWideConfirmed: input.organizationWideConfirmed,
+        ...(input.baseActiveRevisionId !== undefined ? { baseActiveRevisionId: input.baseActiveRevisionId } : {}),
+      }))
+      const { draft: _d, ...rest } = this.state
+      this.state = { ...rest, schemaVersion: 2 }
+      await this.persist()
+      return submitted
+    })
+  }
+
+  /**
+   * List durable publication requests from Linux's server-backed inbox using the enrolled member
+   * device credential (works completely without Feishu and computes pending count on reconnect).
+   *
+   * @param filter - Optional status filter or search query (including request ID).
+   * @returns Pending count, admin role flag, total count, and full request summaries.
+   */
+  listPublicationRequests(filter?: {
+    readonly status?: CloudPublicationRequestClient['status'] | undefined
+    readonly query?: string | undefined
+  }): Promise<CloudPublicationInboxResult> {
+    return this.mutate(async () => {
+      const { client, deviceToken } = await this.requireEnrolledDeviceLocked()
+      const listed = await this.callAdmin(() => client.listPublicationRequests(deviceToken, filter))
+      return {
+        tenantId: this.state.tenantId ?? listed.requests[0]?.tenantId ?? 'unknown',
+        organizationName: this.state.organizationName ?? null,
+        isHostAdmin: listed.isHostAdmin,
+        pendingCount: listed.pendingCount,
+        totalCount: listed.requests.length,
+        requests: [...listed.requests],
+      }
+    })
+  }
+
+  /**
+   * Look up a single publication request by exact request ID from Linux's durable inbox
+   * (enables direct `requestId` lookup from Feishu DM alerts or Desktop search without Feishu APIs).
+   *
+   * @param requestId - Publication request ID.
+   * @returns Exact publication request record including diff summary and notification states.
+   */
+  getPublicationRequest(requestId: string): Promise<CloudPublicationRequestClient> {
+    return this.mutate(async () => {
+      const { client, deviceToken } = await this.requireEnrolledDeviceLocked()
+      return this.callAdmin(() => client.getPublicationRequest(deviceToken, requestId))
+    })
+  }
+
+  private buildTransientOrConfiguredClient(input: {
+    readonly endpointUrl?: string | undefined
+    readonly caCertPem?: string | undefined
+    readonly serverCertSha256?: string | undefined
+  }): RemoteResidentAdminClient {
+    if (input.endpointUrl !== undefined) {
+      return new RemoteResidentAdminClient({
+        endpointUrl: input.endpointUrl,
+        ...(input.caCertPem !== undefined ? { caCertPem: input.caCertPem } : {}),
+        ...(input.serverCertSha256 !== undefined ? { serverCertSha256: input.serverCertSha256 } : {}),
+        ...(this.state.timeoutMs !== undefined ? { timeoutMs: this.state.timeoutMs } : {}),
+      })
+    }
+    return this.requireClient()
+  }
+
+  private async applyEndpointChangeLocked(input: ResidentAdminEndpointInput): Promise<void> {
+    const parsed = residentAdminEndpointInputSchema.parse(input)
+    const changed = this.state.endpointUrl !== parsed.endpointUrl
+      || this.state.caCertPem !== parsed.caCertPem
+      || this.state.serverCertSha256 !== parsed.serverCertSha256
+    if (changed) {
+      await this.owner.clearAdminToken()
+      await this.clearOrgDeviceSecretsLocked()
+    }
+    this.state = {
+      schemaVersion: 2,
+      endpointUrl: parsed.endpointUrl,
+      ...(parsed.caCertPem !== undefined ? { caCertPem: parsed.caCertPem } : {}),
+      ...(parsed.serverCertSha256 !== undefined ? { serverCertSha256: parsed.serverCertSha256 } : {}),
+      ...(parsed.timeoutMs !== undefined ? { timeoutMs: parsed.timeoutMs } : {}),
+      ...(!changed && this.state.tenantId !== undefined ? { tenantId: this.state.tenantId } : {}),
+      ...(!changed && this.state.organizationName !== undefined ? { organizationName: this.state.organizationName } : {}),
+      ...(!changed && this.state.negotiatedProtocolVersion !== undefined
+        ? { negotiatedProtocolVersion: this.state.negotiatedProtocolVersion }
+        : {}),
+      ...(!changed && this.state.lastCapabilities !== undefined
+        ? { lastCapabilities: this.state.lastCapabilities }
+        : {}),
+      ...(!changed && this.state.orgMember !== undefined ? { orgMember: this.state.orgMember } : {}),
+      ...(!changed && this.state.pendingEnrollment !== undefined ? { pendingEnrollment: this.state.pendingEnrollment } : {}),
+      ...(this.state.draft !== undefined ? { draft: this.state.draft } : {}),
+      transferredApps: { ...this.state.transferredApps },
+    }
+    this.rebuildClient()
+    await this.persist()
+  }
+
+  private async requireEnrolledDeviceLocked(): Promise<{
+    readonly client: RemoteResidentAdminClient
+    readonly deviceToken: string
+    readonly privateKeyPem: string
+    readonly member: NonNullable<StoredResidentAdmin['orgMember']>
+  }> {
+    const client = this.requireClient()
+    const member = this.state.orgMember
+    const deviceToken = await this.owner.getOrgDeviceToken?.()
+    const privateKeyPem = await this.owner.getOrgDevicePrivateKey?.()
+    if (!member || !deviceToken || deviceToken.trim() === '' || !privateKeyPem || privateKeyPem.trim() === '') {
+      throw new RemoteError('desktopIm/cloud-not-enrolled', 'Connect this device to an organization first', {})
+    }
+    return { client, deviceToken, privateKeyPem, member }
+  }
+
+  private async setOrgDeviceSecretsLocked(deviceToken: string, privateKeyPem: string): Promise<void> {
+    if (!this.owner.setOrgDeviceToken || !this.owner.setOrgDevicePrivateKey) {
+      throw new RemoteError('desktopIm/bootstrap-failed', 'Device credential storage callbacks are not wired', {})
+    }
+    await this.owner.setOrgDeviceToken(deviceToken)
+    await this.owner.setOrgDevicePrivateKey(privateKeyPem)
+  }
+
+  private async clearOrgDeviceSecretsLocked(): Promise<void> {
+    await this.owner.clearOrgDeviceToken?.()
+    await this.owner.clearOrgDevicePrivateKey?.()
+    await this.owner.clearPendingEnrollmentPrivateKey?.()
+  }
+
+  private async setPendingEnrollmentKeyLocked(privateKeyPem: string): Promise<void> {
+    if (!this.owner.setPendingEnrollmentPrivateKey) {
+      throw new RemoteError('desktopIm/bootstrap-failed', 'Pending enrollment key storage callback is not wired', {})
+    }
+    await this.owner.setPendingEnrollmentPrivateKey(privateKeyPem)
+  }
+
+  private async getPendingEnrollmentKeyLocked(): Promise<string | undefined> {
+    return this.owner.getPendingEnrollmentPrivateKey?.()
+  }
+
+  private async clearPendingEnrollmentKeyLocked(): Promise<void> {
+    await this.owner.clearPendingEnrollmentPrivateKey?.()
+  }
+
+  private async snapshotOrgConnectionLocked(): Promise<CloudOrgConnectionSummary> {
+    const deviceToken = await this.owner.getOrgDeviceToken?.()
+    const member = this.state.orgMember
+    const connected = Boolean(this.client && member && deviceToken && deviceToken.trim() !== '')
+    const pending = this.state.pendingEnrollment
+    const activeMember = connected ? member : undefined
+    return {
+      configured: this.client !== undefined,
+      connected,
+      endpointUrl: this.state.endpointUrl ?? null,
+      caCertPem: this.state.caCertPem ?? null,
+      serverCertSha256: this.state.serverCertSha256 ?? null,
+      tenantId: this.state.tenantId ?? null,
+      organizationName: this.state.organizationName ?? null,
+      memberId: activeMember?.memberId ?? null,
+      displayName: activeMember?.displayName ?? null,
+      role: activeMember?.role ?? null,
+      deviceId: activeMember?.deviceId ?? null,
+      deviceLabel: activeMember?.deviceLabel ?? null,
+      publicKeyFingerprint: activeMember?.publicKeyFingerprint ?? null,
+      authorizedProjects: activeMember ? [...activeMember.authorizedProjects] : [],
+      negotiatedProtocolVersion: this.state.negotiatedProtocolVersion ?? null,
+      capabilities: this.state.lastCapabilities ?? null,
+      pendingEnrollment: pending && pending.kind === 'member'
+        ? {
+          enrollmentId: pending.enrollmentId,
+          tenantId: pending.tenantId,
+          organizationName: pending.organizationName,
+          intendedMemberId: pending.intendedMemberId,
+          intendedDisplayName: pending.intendedDisplayName,
+          deviceId: pending.deviceId,
+          verificationCode: pending.verificationCode,
+          expiresAt: pending.expiresAt,
+        }
+        : null,
+      draft: this.state.draft ?? null,
     }
   }
 

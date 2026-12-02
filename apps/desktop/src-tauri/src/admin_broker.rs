@@ -1,0 +1,2327 @@
+//! OS-isolated native desktop administrator broker.
+//!
+//! Owns short-lived SSH-verified `AdminSession` custody in Rust process memory,
+//! per-invocation kernel-verified (`LOCAL_PEERPID` / `SO_PEERCRED`) SSH signing
+//! socket proxying, dedicated `known_hosts` host-key pinning, TLS 1.3 leaf-pinned
+//! HTTPS transport, and native OS user-present approval confirmation.
+//!
+//! Neither the local Node companion nor agent shell processes can access the
+//! in-memory `AdminSession`, connect to the signing proxy socket, or confirm an
+//! approval or rollback decision.
+
+use base64::Engine as _;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use std::fs::{self, OpenOptions};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use uuid::Uuid;
+
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
+#[cfg(unix)]
+use std::os::unix::io::AsRawFd;
+#[cfg(unix)]
+use std::os::unix::net::{UnixListener, UnixStream};
+
+use crate::hide_child_console;
+
+/// Privileged admin HTTPS paths that ALWAYS require native user-present confirmation.
+const CONFIRMATION_REQUIRED_PATHS: &[&str] = &[
+    "/v1/org/requests/decide",
+    "/v1/org/requests/activate",
+    "/v1/admin/deployments/activate",
+    "/v1/admin/deployments/rollback",
+    "/v1/org/members/remove",
+    "/v1/org/devices/revoke",
+    "/v1/admin/feishu/group-binding/confirm",
+    "/v1/admin/feishu/release",
+];
+
+/// Non-destructive admin HTTPS paths permitted through the unconfirmed admin API helper.
+const ADMIN_READ_OR_SETUP_PATHS: &[&str] = &[
+    "/v1/admin/deployments/inspect",
+    "/v1/admin/validate",
+    "/v1/admin/deployments/stage",
+    "/v1/org/requests/list",
+    "/v1/org/requests/get",
+    "/v1/org/directory",
+    "/v1/org/invites/create",
+    "/v1/org/invites/confirm",
+    "/v1/admin/feishu/group-binding/begin",
+    "/v1/admin/feishu/group-binding/status",
+    "/v1/admin/feishu/group-binding/cancel",
+    "/v1/org/notifications/test-dm",
+];
+
+/// Inline Node TLS 1.3 leaf-pinned HTTPS transport script.
+/// Reads `{ endpointUrl, path, caCertPem, serverCertSha256, authorization, body }`
+/// from stdin so bearer credentials never appear in argv, env, or disk files.
+const TLS13_PINNED_POST_SCRIPT: &str = r#"
+import https from 'node:https';
+import { createHash } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+
+const raw = readFileSync(0, 'utf8');
+const req = JSON.parse(raw);
+const url = new URL(req.path, req.endpointUrl);
+if (url.protocol !== 'https:') {
+  process.stdout.write(JSON.stringify({ ok: false, statusCode: 0, code: 'INSECURE_ENDPOINT', message: 'Admin endpoint must use HTTPS' }));
+  process.exit(0);
+}
+const payload = JSON.stringify(req.body ?? {});
+const expectedPin = String(req.serverCertSha256 || '').trim().toLowerCase();
+const headers = {
+  'content-type': 'application/json',
+  'content-length': String(Buffer.byteLength(payload)),
+  'connection': 'close',
+};
+if (req.authorization) headers['authorization'] = req.authorization;
+
+let finished = false;
+const finish = (obj) => {
+  if (finished) return;
+  finished = true;
+  process.stdout.write(JSON.stringify(obj));
+};
+
+const clientReq = https.request({
+  protocol: url.protocol,
+  hostname: url.hostname,
+  port: url.port ? Number(url.port) : 443,
+  path: `${url.pathname}${url.search}`,
+  method: 'POST',
+  ca: req.caCertPem,
+  rejectUnauthorized: true,
+  minVersion: 'TLSv1.3',
+  maxVersion: 'TLSv1.3',
+  headers,
+  timeout: 20000,
+}, (res) => {
+  const chunks = [];
+  res.on('data', (c) => chunks.push(c));
+  res.on('end', () => {
+    const text = Buffer.concat(chunks).toString('utf8');
+    let parsed = null;
+    try { parsed = text ? JSON.parse(text) : null; } catch { parsed = { raw: text }; }
+    finish({ ok: true, statusCode: res.statusCode ?? 0, body: parsed });
+  });
+});
+
+let pinVerified = false;
+clientReq.on('socket', (socket) => {
+  socket.on('secureConnect', () => {
+    const peer = socket.getPeerCertificate(true);
+    if (!peer || !peer.raw) {
+      clientReq.destroy(new Error('TLS_PIN_MISMATCH: missing peer certificate'));
+      return;
+    }
+    const actualPin = createHash('sha256').update(peer.raw).digest('hex').toLowerCase();
+    if (actualPin !== expectedPin) {
+      clientReq.destroy(new Error(`TLS_PIN_MISMATCH: expected ${expectedPin}, got ${actualPin}`));
+      return;
+    }
+    pinVerified = true;
+    clientReq.write(payload);
+    clientReq.end();
+  });
+});
+
+clientReq.on('timeout', () => {
+  clientReq.destroy(new Error('TLS_TIMEOUT: request timed out'));
+});
+
+clientReq.on('error', (err) => {
+  const msg = err instanceof Error ? err.message : String(err);
+  const code = !pinVerified && msg.includes('TLS_PIN_MISMATCH') ? 'TLS_PIN_MISMATCH' : 'TLS_TRANSPORT_ERROR';
+  finish({ ok: false, statusCode: 0, code, message: msg });
+});
+"#;
+
+/// Platform isolation capability report returned to Desktop UI.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AdminIsolationStatus {
+    /// True only when OS-level signing socket isolation and native confirmation are verified.
+    pub isolated: bool,
+    /// Host operating system tag (`macos`, `linux`, `windows`, etc.).
+    pub platform: String,
+    /// Enforcement mechanism description when `isolated` is true.
+    pub mechanism: Option<String>,
+    /// Failure code when `isolated` is false (`ISOLATION_UNAVAILABLE`).
+    pub code: Option<String>,
+    /// Human-readable reason when `isolated` is false.
+    pub reason: Option<String>,
+    /// Verified self PID returned by kernel peer-identity probe, if available.
+    pub verified_peer_pid: Option<u32>,
+}
+
+/// Redacted summary of an in-memory SSH-verified administrator session.
+/// The raw bearer token is NEVER serialized or exposed outside Rust RAM.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RedactedAdminSessionInfo {
+    /// Server-issued session UUID.
+    pub session_id: String,
+    /// Tenant identifier bound to this session.
+    pub tenant_id: String,
+    /// Verified organization display name.
+    pub organization_name: String,
+    /// Verified administrator member identifier.
+    pub member_id: String,
+    /// Enrolled device identifier bound to this session.
+    pub device_id: String,
+    /// Target HTTPS admin endpoint URL.
+    pub endpoint_url: String,
+    /// Session expiry ISO-8601 timestamp.
+    pub expires_at: String,
+    /// Host register grant generation bound to this session.
+    pub grant_generation: u64,
+    /// Host register generation bound to this session.
+    pub register_generation: u64,
+}
+
+/// Secret-bearing in-memory administrator session held ONLY inside Rust heap memory.
+#[derive(Debug, Clone)]
+struct ActiveAdminSession {
+    info: RedactedAdminSessionInfo,
+    /// Secret bearer token (`dsh-admsess.<id>.<secret>`). Never serialized or written to disk.
+    session_token: String,
+}
+
+/// Result of probing an SSH server's host key against the broker's dedicated `known_hosts`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SshHostKeyProbeResult {
+    /// `new_host`, `matched`, or `mismatch`.
+    pub status: String,
+    /// Error code (`HOST_KEY_MISMATCH`) when a pinned host key changed.
+    pub code: Option<String>,
+    /// Target host name or IP address.
+    pub host: String,
+    /// Target SSH port.
+    pub port: u16,
+    /// SSH host key algorithm (e.g. `ssh-ed25519`).
+    pub key_type: String,
+    /// Raw `known_hosts` entry line returned by the server.
+    pub public_key_line: String,
+    /// SHA-256 fingerprint (`SHA256:...`) of the server's presented key.
+    pub fingerprint_sha256: String,
+    /// Previously pinned fingerprint when `status == "mismatch"`.
+    pub expected_fingerprint_sha256: Option<String>,
+}
+
+/// Arguments for pinning a user-verified SSH host key into the broker's dedicated `known_hosts`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TrustSshHostKeyArgs {
+    /// Target SSH host name or IP address.
+    pub host: String,
+    /// Target SSH port (defaults to 22).
+    pub port: Option<u16>,
+    /// Exact raw public key line returned by `admin_broker_ssh_host_key_probe`.
+    pub public_key_line: String,
+    /// Exact SHA-256 fingerprint (`SHA256:...`) displayed to and confirmed by the user.
+    pub expected_fingerprint_sha256: String,
+}
+
+/// Arguments for running restricted SSH administrator challenge verification (`octopus-ssh-admin-verify`).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SshVerifyChallengeArgs {
+    /// Target Linux host name or IP address.
+    pub host: String,
+    /// Target SSH port (defaults to 22).
+    pub port: Option<u16>,
+    /// SSH login username on the Linux host.
+    pub ssh_user: String,
+    /// Optional explicit SSH key path for isolated key custody (otherwise uses broker-proxied upstream agent).
+    pub identity_path: Option<String>,
+    /// Target tenant identifier.
+    pub tenant_id: String,
+    /// Pending challenge UUID issued by Linux HTTPS.
+    pub challenge_id: String,
+    /// One-time challenge nonce issued by Linux HTTPS.
+    pub nonce: String,
+    /// Claimed administrator member identifier.
+    pub member_id: String,
+    /// Enrolled device UUID.
+    pub device_id: String,
+    /// SHA-256 hex fingerprint of the enrolled Ed25519 device public key.
+    pub public_key_fingerprint: String,
+}
+
+/// Structured result of a restricted SSH challenge verification call.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SshVerifyChallengeResult {
+    /// True when the host verifier confirmed the challenge over local tenant IPC.
+    pub verified: bool,
+    /// Verified challenge UUID.
+    pub challenge_id: String,
+    /// Verified administrator member identifier.
+    pub member_id: String,
+    /// Verified SSH principal reported by the Linux host.
+    pub verified_ssh_principal: Option<String>,
+    /// Count of unauthorized external peer connections rejected by kernel peer-PID gate.
+    pub rejected_unauthorized_peers: usize,
+    /// Raw structured response payload from the Linux host verifier.
+    pub host_response: Value,
+}
+
+/// Arguments for exchanging a verified SSH challenge for an in-memory `AdminSession`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExchangeAdminSessionArgs {
+    /// Tenant HTTPS admin endpoint URL.
+    pub endpoint_url: String,
+    /// Pinned CA certificate PEM.
+    pub ca_cert_pem: String,
+    /// Pinned leaf certificate SHA-256 hex digest.
+    pub server_cert_sha256: String,
+    /// Route path (`/v1/org/enroll/first-admin/complete` or `/v1/org/admin-sessions/exchange`).
+    pub mode: String,
+    /// Optional device bearer token (required when `mode == "exchange"`).
+    pub device_token: Option<String>,
+    /// JSON body sent to the selected exchange endpoint.
+    pub body: Value,
+}
+
+/// Result of exchanging an SSH-verified challenge into the broker's in-memory session store.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExchangeAdminSessionResult {
+    /// Redacted metadata of the stored in-memory `AdminSession` (zero raw token).
+    pub session: RedactedAdminSessionInfo,
+    /// Redacted enrollment payload (present when `mode == "first_admin"`, with `adminSession.sessionToken` stripped).
+    pub enrollment: Option<Value>,
+}
+
+/// Exact confirmation binding shown to the administrator in the native OS confirmation dialog.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AdminConfirmationSpec {
+    /// Action tag: `approve_publication`, `reject_publication`, `activate_revision`, `rollback_revision`,
+    /// `revoke_member`, `revoke_device`, `confirm_group_binding`, or `release_feishu_app`.
+    pub action: String,
+    /// Verified organization display name.
+    pub organization_name: String,
+    /// Publication request UUID when approving, rejecting, or activating a request.
+    pub request_id: Option<String>,
+    /// Exact candidate or target revision identifier.
+    pub candidate_revision_id: Option<String>,
+    /// Exact SHA-256 manifest digest bound to the approval decision.
+    pub manifest_digest: Option<String>,
+    /// Audience scope (`narrow` or `organization_wide`).
+    pub audience_scope: Option<String>,
+    /// Human-readable summary of target audience, member, or change impact.
+    pub audience_summary: String,
+}
+
+/// Arguments for an authenticated HTTPS administration call executed by the native broker.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AdminBrokerApiRequestArgs {
+    /// Tenant identifier selecting the in-memory `AdminSession`.
+    pub tenant_id: String,
+    /// Target HTTPS endpoint URL (must match the active session's bound endpoint).
+    pub endpoint_url: String,
+    /// Pinned CA certificate PEM.
+    pub ca_cert_pem: String,
+    /// Pinned leaf certificate SHA-256 hex digest.
+    pub server_cert_sha256: String,
+    /// HTTPS API path on `ResidentAdminTlsServer`.
+    pub path: String,
+    /// Request JSON body.
+    pub body: Value,
+    /// Native confirmation binding (REQUIRED for all privileged approval/activation/rollback/revocation paths).
+    pub confirmation: Option<AdminConfirmationSpec>,
+}
+
+/// Structured response from a broker-executed HTTPS administration call.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AdminBrokerApiResponse {
+    /// HTTP status code returned by the Linux resident service.
+    pub status_code: u16,
+    /// Parsed JSON response body.
+    pub body: Value,
+}
+
+/// Arguments for guided restricted SSH installation (`octopus-ssh-deploy`).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SshInstallArgs {
+    /// Target Linux host name or IP address.
+    pub host: String,
+    /// Target SSH port (defaults to 22).
+    pub port: Option<u16>,
+    /// SSH login username mapped to the restricted deployment authorized_keys entry.
+    pub ssh_user: String,
+    /// Optional explicit SSH deployment key path (otherwise uses broker-proxied upstream agent).
+    pub identity_path: Option<String>,
+    /// One-time deployment grant identifier issued by Linux IT.
+    pub grant_id: String,
+    /// Release bundle path or URL accepted by `octopus-ssh-deploy`.
+    pub bundle_source: String,
+    /// Expected SHA-256 hex digest of the signed Linux release manifest.
+    pub manifest_sha256: String,
+    /// Organization name to stamp on initial installation.
+    pub organization_name: String,
+    /// First administrator member identifier to initialize in the host register.
+    pub first_admin_member_id: String,
+    /// Optional expected HTTPS endpoint override for post-SSH TLS verification.
+    pub verify_https_after_close: Option<bool>,
+}
+
+/// Structured result returned after restricted SSH deployment and post-SSH HTTPS verification.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SshInstallResult {
+    /// Raw JSON summary printed by `octopus-ssh-deploy`.
+    pub deploy_summary: Value,
+    /// Whether post-SSH TLS 1.3 `/v1/admin/capabilities` check succeeded after SSH exited.
+    pub https_verified_after_ssh_close: bool,
+    /// Count of unauthorized external peer connections rejected by kernel peer-PID gate.
+    pub rejected_unauthorized_peers: usize,
+}
+
+/// Native user-present confirmation interface.
+/// Production desktop builds ALWAYS wire `MacOsNativeConfirmationDriver`.
+pub trait ConfirmationDriver: Send + Sync {
+    /// Present the exact bound action details to the user and return `Ok(true)` only on explicit confirmation.
+    fn confirm(&self, spec: &AdminConfirmationSpec) -> Result<bool, String>;
+}
+
+/// Production macOS native modal confirmation dialog using `/usr/bin/osascript`.
+#[derive(Debug, Default)]
+pub struct MacOsNativeConfirmationDriver;
+
+impl MacOsNativeConfirmationDriver {
+    /// Render the exact human-readable confirmation prompt text bound to the revision and audience fields.
+    pub fn format_prompt(spec: &AdminConfirmationSpec) -> String {
+        let action_label = match spec.action.as_str() {
+            "approve_publication" => "批准上线并发布到云端",
+            "reject_publication" => "驳回云端上线申请",
+            "activate_revision" => "激活指定云端版本",
+            "rollback_revision" => "回滚云端版本",
+            "revoke_member" => "移出组织成员并撤销其访问权限",
+            "revoke_device" => "撤销设备访问权限",
+            "confirm_group_binding" => "确认绑定飞书群聊",
+            "release_feishu_app" => "解绑并停止飞书监听",
+            other => other,
+        };
+        let mut lines = vec![
+            format!("组织：{}", spec.organization_name),
+            format!("操作：{action_label}"),
+        ];
+        if let Some(req_id) = &spec.request_id {
+            lines.push(format!("申请单号：{req_id}"));
+        }
+        if let Some(rev_id) = &spec.candidate_revision_id {
+            lines.push(format!("目标版本：{rev_id}"));
+        }
+        if let Some(digest) = &spec.manifest_digest {
+            let short = if digest.len() > 24 {
+                format!("{}…{}", &digest[..12], &digest[digest.len() - 8..])
+            } else {
+                digest.clone()
+            };
+            lines.push(format!("清单摘要：{short}"));
+        }
+        if let Some(scope) = &spec.audience_scope {
+            let scope_label = if scope == "organization_wide" {
+                "全组织可见（高风险）"
+            } else {
+                "窄范围可见"
+            };
+            lines.push(format!("可见范围：{scope_label}"));
+        }
+        lines.push(format!("影响说明：{}", spec.audience_summary));
+        lines.join("\n")
+    }
+}
+
+impl ConfirmationDriver for MacOsNativeConfirmationDriver {
+    #[cfg(target_os = "macos")]
+    fn confirm(&self, spec: &AdminConfirmationSpec) -> Result<bool, String> {
+        let prompt = Self::format_prompt(spec);
+        let script = r#"
+on run argv
+  set promptText to item 1 of argv
+  set confirmButton to "确认执行"
+  set cancelButton to "取消"
+  set dialogResult to display dialog promptText with title "小绿鲸 · 管理员操作确认" buttons {cancelButton, confirmButton} default button cancelButton with icon caution
+  if button returned of dialogResult is confirmButton then
+    return "CONFIRMED"
+  end if
+  return "CANCELLED"
+end run
+"#;
+        let mut cmd = Command::new("/usr/bin/osascript");
+        cmd.env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .arg("-e")
+            .arg(script)
+            .arg("--")
+            .arg(&prompt)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        hide_child_console(&mut cmd);
+        let output = cmd
+            .output()
+            .map_err(|err| format!("ISOLATION_UNAVAILABLE: native macOS confirmation failed to launch: {err}"))?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            if stderr.contains("-128") || stderr.contains("User canceled") {
+                return Ok(false);
+            }
+            return Err(format!("ADMIN_CONFIRMATION_FAILED: {}", stderr.trim()));
+        }
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        Ok(stdout.trim() == "CONFIRMED")
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn confirm(&self, _spec: &AdminConfirmationSpec) -> Result<bool, String> {
+        Err("ISOLATION_UNAVAILABLE: native user-present administrator confirmation is unavailable on this platform".into())
+    }
+}
+
+/// Core native administrator broker owned by the Tauri desktop window process.
+pub struct AdminBroker {
+    broker_dir: PathBuf,
+    node_path: Mutex<Option<PathBuf>>,
+    captured_upstream_auth_sock: Option<PathBuf>,
+    sessions: Mutex<HashMap<String, ActiveAdminSession>>,
+    confirmation: Arc<dyn ConfirmationDriver>,
+    force_isolation_unavailable: AtomicBool,
+}
+
+impl AdminBroker {
+    /// Construct a new native broker rooted at `<config_dir>/admin-broker`.
+    /// Captures the process's initial `SSH_AUTH_SOCK` once (before the companion strips it).
+    pub fn new(config_dir: &Path, node_path: Option<PathBuf>) -> Result<Self, String> {
+        Self::with_confirmation_driver(
+            config_dir,
+            node_path,
+            std::env::var_os("SSH_AUTH_SOCK").map(PathBuf::from),
+            Arc::new(MacOsNativeConfirmationDriver),
+        )
+    }
+
+    /// Construct a native broker with an explicit upstream SSH agent path and confirmation driver.
+    pub fn with_confirmation_driver(
+        config_dir: &Path,
+        node_path: Option<PathBuf>,
+        captured_upstream_auth_sock: Option<PathBuf>,
+        confirmation: Arc<dyn ConfirmationDriver>,
+    ) -> Result<Self, String> {
+        let broker_dir = config_dir.join("admin-broker");
+        fs::create_dir_all(&broker_dir)
+            .map_err(|err| format!("failed to create broker directory: {err}"))?;
+        set_private_dir_mode(&broker_dir)?;
+        Ok(Self {
+            broker_dir,
+            node_path: Mutex::new(node_path),
+            captured_upstream_auth_sock,
+            sessions: Mutex::new(HashMap::new()),
+            confirmation,
+            force_isolation_unavailable: AtomicBool::new(false),
+        })
+    }
+
+    /// Update the discovered Node binary path used for isolated TLS 1.3 pinned HTTPS transport.
+    pub fn set_node_path(&self, path: PathBuf) {
+        if let Ok(mut guard) = self.node_path.lock() {
+            *guard = Some(path);
+        }
+    }
+
+    /// Test helper: force platform isolation check to report unavailable so fail-closed paths can be verified.
+    #[cfg(any(test, feature = "harness"))]
+    pub fn set_force_isolation_unavailable(&self, unavailable: bool) {
+        self.force_isolation_unavailable
+            .store(unavailable, Ordering::SeqCst);
+    }
+
+    /// Dedicated broker-owned `known_hosts` file path (`0600`).
+    pub fn known_hosts_path(&self) -> PathBuf {
+        self.broker_dir.join("admin_known_hosts")
+    }
+
+    /// Actively probe OS-level administrator isolation (kernel peer-PID gate + SSH/confirmation binaries).
+    /// Fails closed whenever kernel peer identity or native confirmation cannot be verified.
+    pub fn isolation_status(&self) -> AdminIsolationStatus {
+        let platform = std::env::consts::OS.to_string();
+        if self.force_isolation_unavailable.load(Ordering::SeqCst) {
+            return AdminIsolationStatus {
+                isolated: false,
+                platform,
+                mechanism: None,
+                code: Some("ISOLATION_UNAVAILABLE".into()),
+                reason: Some("OS-level administrator isolation is disabled or unavailable on this host".into()),
+                verified_peer_pid: None,
+            };
+        }
+
+        #[cfg(target_os = "macos")]
+        {
+            if !Path::new("/usr/bin/ssh").is_file() || !Path::new("/usr/bin/osascript").is_file() {
+                return AdminIsolationStatus {
+                    isolated: false,
+                    platform,
+                    mechanism: None,
+                    code: Some("ISOLATION_UNAVAILABLE".into()),
+                    reason: Some("Required macOS OpenSSH or native confirmation binary is missing".into()),
+                    verified_peer_pid: None,
+                };
+            }
+            match probe_kernel_peer_pid_self() {
+                Ok(pid) => AdminIsolationStatus {
+                    isolated: true,
+                    platform,
+                    mechanism: Some("macos_native_broker_local_peerpid_and_osascript".into()),
+                    code: None,
+                    reason: None,
+                    verified_peer_pid: Some(pid),
+                },
+                Err(reason) => AdminIsolationStatus {
+                    isolated: false,
+                    platform,
+                    mechanism: None,
+                    code: Some("ISOLATION_UNAVAILABLE".into()),
+                    reason: Some(reason),
+                    verified_peer_pid: None,
+                },
+            }
+        }
+
+        #[cfg(not(target_os = "macos"))]
+        {
+            AdminIsolationStatus {
+                isolated: false,
+                platform,
+                mechanism: None,
+                code: Some("ISOLATION_UNAVAILABLE".into()),
+                reason: Some("OS-level administrator isolation is not supported on this platform; use IT host CLI and member enrollment".into()),
+                verified_peer_pid: None,
+            }
+        }
+    }
+
+    fn require_isolated(&self) -> Result<(), String> {
+        let status = self.isolation_status();
+        if !status.isolated {
+            return Err(format!(
+                "{}: {}",
+                status.code.unwrap_or_else(|| "ISOLATION_UNAVAILABLE".into()),
+                status
+                    .reason
+                    .unwrap_or_else(|| "OS-level administrator isolation unavailable".into())
+            ));
+        }
+        Ok(())
+    }
+
+    /// Return redacted metadata for an active in-memory `AdminSession`, if present and unexpired.
+    pub fn session_status(&self, tenant_id: &str) -> Option<RedactedAdminSessionInfo> {
+        let guard = self.sessions.lock().ok()?;
+        guard.get(tenant_id).map(|entry| entry.info.clone())
+    }
+
+    /// Clear any in-memory `AdminSession` for the specified tenant (or all tenants when `None`).
+    pub fn clear_session(&self, tenant_id: Option<&str>) {
+        if let Ok(mut guard) = self.sessions.lock() {
+            match tenant_id {
+                Some(tid) => {
+                    guard.remove(tid);
+                }
+                None => guard.clear(),
+            }
+        }
+    }
+
+    /// Probe the SSH host key of `host:port` and compare against the broker's dedicated `known_hosts`.
+    pub fn probe_ssh_host_key(&self, host: &str, port: Option<u16>) -> Result<SshHostKeyProbeResult, String> {
+        validate_ssh_host(host)?;
+        let port = port.unwrap_or(22);
+        let mut cmd = Command::new("/usr/bin/ssh-keyscan");
+        cmd.env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .arg("-T")
+            .arg("5")
+            .arg("-p")
+            .arg(port.to_string())
+            .arg("-t")
+            .arg("ed25519")
+            .arg(host)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        hide_child_console(&mut cmd);
+        let output = cmd
+            .output()
+            .map_err(|err| format!("SSH_HOST_PROBE_FAILED: {err}"))?;
+        if !output.status.success() {
+            return Err(format!(
+                "SSH_HOST_PROBE_FAILED: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            ));
+        }
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let line = stdout
+            .lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty() && !l.starts_with('#'))
+            .ok_or_else(|| "SSH_HOST_PROBE_FAILED: no SSH host key returned".to_string())?;
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        if parts.len() < 3 {
+            return Err("SSH_HOST_PROBE_FAILED: malformed ssh-keyscan line".into());
+        }
+        let key_type = parts[1].to_string();
+        let actual_fp = compute_ssh_public_key_sha256(parts[2])?;
+        let canonical_host = format_known_hosts_host(host, port);
+        let normalized_line = format!("{canonical_host} {key_type} {}", parts[2]);
+
+        let pinned = self.find_pinned_host_key(&canonical_host)?;
+        match pinned {
+            None => Ok(SshHostKeyProbeResult {
+                status: "new_host".into(),
+                code: None,
+                host: host.to_string(),
+                port,
+                key_type,
+                public_key_line: normalized_line,
+                fingerprint_sha256: actual_fp,
+                expected_fingerprint_sha256: None,
+            }),
+            Some(expected_fp) if expected_fp == actual_fp => Ok(SshHostKeyProbeResult {
+                status: "matched".into(),
+                code: None,
+                host: host.to_string(),
+                port,
+                key_type,
+                public_key_line: normalized_line,
+                fingerprint_sha256: actual_fp,
+                expected_fingerprint_sha256: Some(expected_fp),
+            }),
+            Some(expected_fp) => Ok(SshHostKeyProbeResult {
+                status: "mismatch".into(),
+                code: Some("HOST_KEY_MISMATCH".into()),
+                host: host.to_string(),
+                port,
+                key_type,
+                public_key_line: normalized_line,
+                fingerprint_sha256: actual_fp,
+                expected_fingerprint_sha256: Some(expected_fp),
+            }),
+        }
+    }
+
+    /// Pin a newly verified SSH host key into `<broker_dir>/admin_known_hosts`.
+    /// Refuses to overwrite an existing conflicting key for the same host:port.
+    pub fn trust_ssh_host_key(&self, args: &TrustSshHostKeyArgs) -> Result<SshHostKeyProbeResult, String> {
+        validate_ssh_host(&args.host)?;
+        let port = args.port.unwrap_or(22);
+        let canonical_host = format_known_hosts_host(&args.host, port);
+        let parts: Vec<&str> = args.public_key_line.split_whitespace().collect();
+        if parts.len() < 3 {
+            return Err("HOST_KEY_INVALID: malformed public key line".into());
+        }
+        let key_type = parts[1].to_string();
+        let actual_fp = compute_ssh_public_key_sha256(parts[2])?;
+        if actual_fp != args.expected_fingerprint_sha256 {
+            return Err(format!(
+                "HOST_KEY_MISMATCH: confirmed fingerprint {} does not match key {}",
+                args.expected_fingerprint_sha256, actual_fp
+            ));
+        }
+        if let Some(existing_fp) = self.find_pinned_host_key(&canonical_host)? {
+            if existing_fp != actual_fp {
+                return Err(format!(
+                    "HOST_KEY_MISMATCH: host {} already pinned to {}; refusing silent overwrite with {}",
+                    canonical_host, existing_fp, actual_fp
+                ));
+            }
+            return Ok(SshHostKeyProbeResult {
+                status: "matched".into(),
+                code: None,
+                host: args.host.clone(),
+                port,
+                public_key_line: format!("{canonical_host} {key_type} {}", parts[2]),
+                key_type,
+                fingerprint_sha256: actual_fp,
+                expected_fingerprint_sha256: Some(existing_fp),
+            });
+        }
+        let normalized_line = format!("{canonical_host} {key_type} {}", parts[2]);
+        let known_hosts = self.known_hosts_path();
+        let mut file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&known_hosts)
+            .map_err(|err| format!("failed to open admin_known_hosts: {err}"))?;
+        set_private_file_mode(&known_hosts)?;
+        writeln!(file, "{normalized_line}")
+            .map_err(|err| format!("failed to write admin_known_hosts: {err}"))?;
+        Ok(SshHostKeyProbeResult {
+            status: "matched".into(),
+            code: None,
+            host: args.host.clone(),
+            port,
+            key_type,
+            public_key_line: normalized_line,
+            fingerprint_sha256: actual_fp.clone(),
+            expected_fingerprint_sha256: Some(actual_fp),
+        })
+    }
+
+    /// Execute the restricted SSH administrator challenge verification command (`octopus-ssh-admin-verify`)
+    /// over a kernel `LOCAL_PEERPID`-gated per-invocation signing socket proxy.
+    pub fn ssh_verify_challenge(
+        &self,
+        args: &SshVerifyChallengeArgs,
+    ) -> Result<SshVerifyChallengeResult, String> {
+        self.require_isolated()?;
+        validate_ssh_host(&args.host)?;
+        validate_ssh_token(&args.ssh_user, "ssh_user")?;
+        validate_ssh_token(&args.tenant_id, "tenant_id")?;
+        validate_ssh_token(&args.challenge_id, "challenge_id")?;
+        validate_ssh_token(&args.nonce, "nonce")?;
+        validate_ssh_token(&args.member_id, "member_id")?;
+        validate_ssh_token(&args.device_id, "device_id")?;
+        validate_ssh_token(&args.public_key_fingerprint, "public_key_fingerprint")?;
+
+        let port = args.port.unwrap_or(22);
+        self.assert_host_key_pinned_and_matching(&args.host, port)?;
+
+        let remote_cmd = format!(
+            "octopus-ssh-admin-verify {} {} {} {} {} {}",
+            args.tenant_id,
+            args.challenge_id,
+            args.nonce,
+            args.member_id,
+            args.device_id,
+            args.public_key_fingerprint
+        );
+        let (stdout, stderr, exit_code, rejected_peers) = self.run_isolated_ssh(
+            &args.host,
+            port,
+            &args.ssh_user,
+            args.identity_path.as_deref().map(Path::new),
+            &remote_cmd,
+            Duration::from_secs(30),
+        )?;
+        if exit_code != 0 {
+            let detail = if !stderr.trim().is_empty() {
+                stderr.trim().to_string()
+            } else {
+                stdout.trim().to_string()
+            };
+            return Err(format!(
+                "SSH_ADMIN_VERIFY_FAILED (exit {exit_code}): {detail}"
+            ));
+        }
+        let parsed: Value = serde_json::from_str(stdout.trim()).map_err(|err| {
+            format!(
+                "SSH_ADMIN_VERIFY_FAILED: invalid JSON output from Linux verifier: {err} ({})",
+                stdout.trim()
+            )
+        })?;
+        let verified = parsed
+            .get("verified")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if !verified {
+            return Err(format!("SSH_ADMIN_VERIFY_DENIED: {parsed}"));
+        }
+        Ok(SshVerifyChallengeResult {
+            verified: true,
+            challenge_id: args.challenge_id.clone(),
+            member_id: args.member_id.clone(),
+            verified_ssh_principal: parsed
+                .get("verifiedSshPrincipal")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned),
+            rejected_unauthorized_peers: rejected_peers,
+            host_response: parsed,
+        })
+    }
+
+    /// Execute the restricted SSH deployment command (`octopus-ssh-deploy`) through the
+    /// `LOCAL_PEERPID`-gated signing socket proxy, then verify HTTPS reachability after SSH closes.
+    pub fn ssh_install(&self, args: &SshInstallArgs) -> Result<SshInstallResult, String> {
+        self.require_isolated()?;
+        validate_ssh_host(&args.host)?;
+        validate_ssh_token(&args.ssh_user, "ssh_user")?;
+        validate_ssh_token(&args.grant_id, "grant_id")?;
+        validate_ssh_token(&args.manifest_sha256, "manifest_sha256")?;
+        validate_ssh_token(&args.first_admin_member_id, "first_admin_member_id")?;
+        if args.bundle_source.trim().is_empty()
+            || args.bundle_source.contains('\n')
+            || args.bundle_source.contains('\r')
+            || args.bundle_source.contains('\'')
+        {
+            return Err("INVALID_BUNDLE_SOURCE: bundle source contains forbidden characters".into());
+        }
+        if args.organization_name.trim().is_empty()
+            || args.organization_name.contains('\n')
+            || args.organization_name.contains('\r')
+        {
+            return Err("INVALID_ORGANIZATION_NAME: organization name must be a single non-empty line".into());
+        }
+
+        let port = args.port.unwrap_or(22);
+        self.assert_host_key_pinned_and_matching(&args.host, port)?;
+
+        let org_b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(args.organization_name.trim().as_bytes());
+        let bundle_b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(args.bundle_source.trim().as_bytes());
+        let remote_cmd = format!(
+            "octopus-ssh-deploy {} {} {} {} {}",
+            args.grant_id,
+            bundle_b64,
+            args.manifest_sha256,
+            org_b64,
+            args.first_admin_member_id
+        );
+        let (stdout, stderr, exit_code, rejected_peers) = self.run_isolated_ssh(
+            &args.host,
+            port,
+            &args.ssh_user,
+            args.identity_path.as_deref().map(Path::new),
+            &remote_cmd,
+            Duration::from_secs(180),
+        )?;
+        if exit_code != 0 {
+            let detail = if !stderr.trim().is_empty() {
+                stderr.trim().to_string()
+            } else {
+                stdout.trim().to_string()
+            };
+            return Err(format!("SSH_DEPLOY_FAILED (exit {exit_code}): {detail}"));
+        }
+        let deploy_summary: Value = serde_json::from_str(stdout.trim()).map_err(|err| {
+            format!(
+                "SSH_DEPLOY_FAILED: invalid JSON output from octopus-ssh-deploy: {err} ({})",
+                stdout.trim()
+            )
+        })?;
+
+        let mut https_verified = false;
+        if args.verify_https_after_close.unwrap_or(true) {
+            if let (Some(endpoint), Some(ca_pem), Some(cert_pin)) = (
+                deploy_summary.get("endpointUrl").and_then(Value::as_str),
+                deploy_summary.get("caCertPem").and_then(Value::as_str),
+                deploy_summary
+                    .get("serverCertSha256")
+                    .and_then(Value::as_str),
+            ) {
+                let probe = self.tls13_pinned_post(
+                    endpoint,
+                    "/v1/admin/capabilities",
+                    ca_pem,
+                    cert_pin,
+                    None,
+                    &json!({ "clientProtocolVersions": [1] }),
+                )?;
+                if probe.status_code != 200 {
+                    return Err(format!(
+                        "POST_INSTALL_HTTPS_FAILED: status {} body {}",
+                        probe.status_code, probe.body
+                    ));
+                }
+                https_verified = true;
+            }
+        }
+
+        Ok(SshInstallResult {
+            deploy_summary,
+            https_verified_after_ssh_close: https_verified,
+            rejected_unauthorized_peers: rejected_peers,
+        })
+    }
+
+    /// Exchange a verified SSH challenge into an in-memory `AdminSession` held exclusively in Rust RAM.
+    /// Never returns the raw `sessionToken` to the WebView or writes it to disk.
+    pub fn exchange_admin_session(
+        &self,
+        args: &ExchangeAdminSessionArgs,
+    ) -> Result<ExchangeAdminSessionResult, String> {
+        self.require_isolated()?;
+        let (path, auth_header) = match args.mode.as_str() {
+            "first_admin" => ("/v1/org/enroll/first-admin/complete", None),
+            "exchange" => {
+                let device_token = args
+                    .device_token
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or_else(|| "DEVICE_TOKEN_REQUIRED: missing enrolled device token".to_string())?;
+                (
+                    "/v1/org/admin-session/exchange",
+                    Some(format!("Bearer {device_token}")),
+                )
+            }
+            other => return Err(format!("INVALID_EXCHANGE_MODE: unsupported mode '{other}'")),
+        };
+
+        let response = self.tls13_pinned_post(
+            &args.endpoint_url,
+            path,
+            &args.ca_cert_pem,
+            &args.server_cert_sha256,
+            auth_header.as_deref(),
+            &args.body,
+        )?;
+        if response.status_code != 200 {
+            return Err(format!(
+                "ADMIN_SESSION_EXCHANGE_FAILED ({}): {}",
+                response.status_code, response.body
+            ));
+        }
+
+        let (session_obj, tenant_id, org_name, member_id, device_id, enrollment_redacted) =
+            if args.mode == "first_admin" {
+                let s = response
+                    .body
+                    .get("adminSession")
+                    .ok_or_else(|| "ADMIN_SESSION_EXCHANGE_FAILED: missing adminSession".to_string())?;
+                let tid = required_str(&response.body, "tenantId")?;
+                let org = required_str(&response.body, "organizationName")?;
+                let mid = required_str(
+                    response
+                        .body
+                        .get("member")
+                        .ok_or_else(|| "missing member".to_string())?,
+                    "memberId",
+                )?;
+                let did = required_str(
+                    response
+                        .body
+                        .get("device")
+                        .ok_or_else(|| "missing device".to_string())?,
+                    "deviceId",
+                )?;
+                let mut redacted = response.body.clone();
+                if let Some(obj) = redacted
+                    .get_mut("adminSession")
+                    .and_then(Value::as_object_mut)
+                {
+                    obj.remove("sessionToken");
+                }
+                (s, tid, org, mid, did, Some(redacted))
+            } else {
+                let s = &response.body;
+                let tid = required_str(s, "tenantId")?;
+                let org = s
+                    .get("organizationName")
+                    .and_then(Value::as_str)
+                    .unwrap_or(&tid)
+                    .to_string();
+                let mid = required_str(s, "memberId")?;
+                let did = required_str(s, "deviceId")?;
+                (s, tid, org, mid, did, None)
+            };
+
+        let session_id = required_str(session_obj, "sessionId")?;
+        let session_token = required_str(session_obj, "sessionToken")?;
+        let expires_at = required_str(session_obj, "expiresAt")?;
+        let grant_generation = session_obj
+            .get("grantGeneration")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| "ADMIN_SESSION_EXCHANGE_FAILED: missing grantGeneration".to_string())?;
+        let register_generation = session_obj
+            .get("registerGeneration")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| "ADMIN_SESSION_EXCHANGE_FAILED: missing registerGeneration".to_string())?;
+
+        let info = RedactedAdminSessionInfo {
+            session_id,
+            tenant_id: tenant_id.clone(),
+            organization_name: org_name,
+            member_id,
+            device_id,
+            endpoint_url: args.endpoint_url.clone(),
+            expires_at,
+            grant_generation,
+            register_generation,
+        };
+        {
+            let mut guard = self
+                .sessions
+                .lock()
+                .map_err(|err| format!("session lock poisoned: {err}"))?;
+            guard.insert(
+                tenant_id,
+                ActiveAdminSession {
+                    info: info.clone(),
+                    session_token,
+                },
+            );
+        }
+        Ok(ExchangeAdminSessionResult {
+            session: info,
+            enrollment: enrollment_redacted,
+        })
+    }
+
+    /// Execute a high-impact privileged administrator action (approve, reject, activate, rollback, revoke, bind/release)
+    /// AFTER validating payload-to-confirmation binding and obtaining native OS user-present confirmation.
+    pub fn privileged_request(
+        &self,
+        args: &AdminBrokerApiRequestArgs,
+    ) -> Result<AdminBrokerApiResponse, String> {
+        self.require_isolated()?;
+        if !CONFIRMATION_REQUIRED_PATHS.contains(&args.path.as_str()) {
+            return Err(format!(
+                "UNSUPPORTED_PRIVILEGED_PATH: '{}' is not a recognized privileged action path",
+                args.path
+            ));
+        }
+        let spec = args.confirmation.as_ref().ok_or_else(|| {
+            "ADMIN_CONFIRMATION_REQUIRED: native user-present confirmation specification is required".to_string()
+        })?;
+        validate_confirmation_binding(&args.path, &args.body, spec)?;
+
+        let active = self.get_bound_session(&args.tenant_id, &args.endpoint_url)?;
+        let confirmed = self.confirmation.confirm(spec)?;
+        if !confirmed {
+            return Err("ADMIN_CONFIRMATION_CANCELLED: administrator cancelled the native confirmation prompt".into());
+        }
+
+        let response = self.tls13_pinned_post(
+            &args.endpoint_url,
+            &args.path,
+            &args.ca_cert_pem,
+            &args.server_cert_sha256,
+            Some(&format!("Bearer {}", active.session_token)),
+            &args.body,
+        )?;
+        self.evict_session_if_auth_failed(&args.tenant_id, &response);
+        Ok(response)
+    }
+
+    /// Execute a read-only or non-destructive administration API request using the broker's in-memory session.
+    /// Explicitly rejects high-impact paths so callers can never bypass native confirmation.
+    pub fn admin_api_request(
+        &self,
+        args: &AdminBrokerApiRequestArgs,
+    ) -> Result<AdminBrokerApiResponse, String> {
+        self.require_isolated()?;
+        if CONFIRMATION_REQUIRED_PATHS.contains(&args.path.as_str()) {
+            return Err(format!(
+                "ADMIN_CONFIRMATION_REQUIRED: '{}' must invoke admin_broker_privileged_request with native confirmation",
+                args.path
+            ));
+        }
+        if !ADMIN_READ_OR_SETUP_PATHS.contains(&args.path.as_str()) {
+            return Err(format!(
+                "UNSUPPORTED_ADMIN_API_PATH: '{}' is not an allowed broker admin path",
+                args.path
+            ));
+        }
+        let active = self.get_bound_session(&args.tenant_id, &args.endpoint_url)?;
+        let response = self.tls13_pinned_post(
+            &args.endpoint_url,
+            &args.path,
+            &args.ca_cert_pem,
+            &args.server_cert_sha256,
+            Some(&format!("Bearer {}", active.session_token)),
+            &args.body,
+        )?;
+        self.evict_session_if_auth_failed(&args.tenant_id, &response);
+        Ok(response)
+    }
+
+    fn get_bound_session(
+        &self,
+        tenant_id: &str,
+        endpoint_url: &str,
+    ) -> Result<ActiveAdminSession, String> {
+        let guard = self
+            .sessions
+            .lock()
+            .map_err(|err| format!("session lock poisoned: {err}"))?;
+        let active = guard.get(tenant_id).cloned().ok_or_else(|| {
+            "ADMIN_SESSION_REQUIRED: no active SSH-verified administrator session in native broker"
+                .to_string()
+        })?;
+        if active.info.endpoint_url != endpoint_url {
+            return Err(
+                "ADMIN_SESSION_ENDPOINT_MISMATCH: target endpoint does not match verified administrator session"
+                    .into(),
+            );
+        }
+        Ok(active)
+    }
+
+    fn evict_session_if_auth_failed(&self, tenant_id: &str, response: &AdminBrokerApiResponse) {
+        if response.status_code == 401 || response.status_code == 403 {
+            let code = response.body.get("code").and_then(Value::as_str).unwrap_or("");
+            if matches!(
+                code,
+                "ADMIN_SESSION_EXPIRED"
+                    | "ADMIN_SESSION_REVOKED"
+                    | "ADMIN_GRANT_REVOKED"
+                    | "ADMIN_SESSION_REQUIRED"
+                    | "MEMBER_REMOVED"
+                    | "DEVICE_REVOKED"
+            ) {
+                self.clear_session(Some(tenant_id));
+            }
+        }
+    }
+
+    fn find_pinned_host_key(&self, canonical_host: &str) -> Result<Option<String>, String> {
+        let path = self.known_hosts_path();
+        if !path.is_file() {
+            return Ok(None);
+        }
+        let contents = fs::read_to_string(&path)
+            .map_err(|err| format!("failed to read admin_known_hosts: {err}"))?;
+        for line in contents.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            let parts: Vec<&str> = trimmed.split_whitespace().collect();
+            if parts.len() >= 3 && parts[0].split(',').any(|h| h == canonical_host) {
+                return Ok(Some(compute_ssh_public_key_sha256(parts[2])?));
+            }
+        }
+        Ok(None)
+    }
+
+    fn assert_host_key_pinned_and_matching(&self, host: &str, port: u16) -> Result<(), String> {
+        let probe = self.probe_ssh_host_key(host, Some(port))?;
+        match probe.status.as_str() {
+            "matched" => Ok(()),
+            "mismatch" => Err(format!(
+                "HOST_KEY_MISMATCH: SSH host key for {}:{} changed (expected {}, got {})",
+                host,
+                port,
+                probe.expected_fingerprint_sha256.unwrap_or_default(),
+                probe.fingerprint_sha256
+            )),
+            _ => Err(format!(
+                "HOST_KEY_UNTRUSTED: SSH host key for {}:{} ({}) must be verified and pinned before connecting",
+                host, port, probe.fingerprint_sha256
+            )),
+        }
+    }
+
+    #[cfg(unix)]
+    fn run_isolated_ssh(
+        &self,
+        host: &str,
+        port: u16,
+        ssh_user: &str,
+        identity_path: Option<&Path>,
+        remote_command: &str,
+        timeout: Duration,
+    ) -> Result<(String, String, i32, usize), String> {
+        let proxy = SshSigningProxy::start(
+            identity_path,
+            self.captured_upstream_auth_sock.as_deref(),
+        )?;
+        let known_hosts = self.known_hosts_path();
+        let mut cmd = Command::new("/usr/bin/ssh");
+        cmd.env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", proxy.home_dir())
+            .env("SSH_AUTH_SOCK", proxy.socket_path())
+            .arg("-p")
+            .arg(port.to_string())
+            .arg("-o")
+            .arg("BatchMode=yes")
+            .arg("-o")
+            .arg("ControlMaster=no")
+            .arg("-o")
+            .arg("ControlPath=none")
+            .arg("-o")
+            .arg("ControlPersist=no")
+            .arg("-o")
+            .arg("ForwardAgent=no")
+            .arg("-o")
+            .arg("ForwardX11=no")
+            .arg("-o")
+            .arg("ClearAllForwardings=yes")
+            .arg("-o")
+            .arg("PermitLocalCommand=no")
+            .arg("-o")
+            .arg("RequestTTY=no")
+            .arg("-o")
+            .arg("StrictHostKeyChecking=yes")
+            .arg("-o")
+            .arg(format!("UserKnownHostsFile={}", known_hosts.display()))
+            .arg("-o")
+            .arg("ConnectTimeout=15")
+            .arg("-o")
+            .arg("ServerAliveInterval=10")
+            .arg("-o")
+            .arg("ServerAliveCountMax=3")
+            .arg("-o")
+            .arg("IdentitiesOnly=no")
+            .arg(format!("{ssh_user}@{host}"))
+            .arg(remote_command)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        hide_child_console(&mut cmd);
+
+        let mut child = cmd
+            .spawn()
+            .map_err(|err| format!("SSH_SPAWN_FAILED: {err}"))?;
+        // Authorize ONLY this exact spawned ssh child PID on the signing socket proxy!
+        proxy.authorize_pid(child.id());
+
+        let deadline = SystemTime::now() + timeout;
+        loop {
+            if let Some(status) = child
+                .try_wait()
+                .map_err(|err| format!("SSH_WAIT_FAILED: {err}"))?
+            {
+                let mut stdout = String::new();
+                let mut stderr = String::new();
+                if let Some(mut out) = child.stdout.take() {
+                    let _ = out.read_to_string(&mut stdout);
+                }
+                if let Some(mut err_stream) = child.stderr.take() {
+                    let _ = err_stream.read_to_string(&mut stderr);
+                }
+                let rejected = proxy.rejected_unauthorized_peers();
+                drop(proxy);
+                return Ok((stdout, stderr, status.code().unwrap_or(1), rejected));
+            }
+            if SystemTime::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                drop(proxy);
+                return Err("SSH_TIMEOUT: remote SSH operation exceeded deadline".into());
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[cfg(not(unix))]
+    fn run_isolated_ssh(
+        &self,
+        _host: &str,
+        _port: u16,
+        _ssh_user: &str,
+        _identity_path: Option<&Path>,
+        _remote_command: &str,
+        _timeout: Duration,
+    ) -> Result<(String, String, i32, usize), String> {
+        Err("ISOLATION_UNAVAILABLE: kernel peer-PID SSH signing isolation requires Unix".into())
+    }
+
+    fn resolve_node_binary(&self) -> Result<PathBuf, String> {
+        if let Ok(guard) = self.node_path.lock() {
+            if let Some(path) = guard.as_ref() {
+                if path.is_file() {
+                    return Ok(path.clone());
+                }
+            }
+        }
+        let path_env = std::env::var("PATH").unwrap_or_default();
+        for dir in std::env::split_paths(&path_env) {
+            let candidate = dir.join(if cfg!(windows) { "node.exe" } else { "node" });
+            if candidate.is_file() {
+                return Ok(candidate);
+            }
+        }
+        Err("TLS_TRANSPORT_UNAVAILABLE: bundled or PATH Node 24 runtime not found".into())
+    }
+
+    fn tls13_pinned_post(
+        &self,
+        endpoint_url: &str,
+        path: &str,
+        ca_cert_pem: &str,
+        server_cert_sha256: &str,
+        authorization: Option<&str>,
+        body: &Value,
+    ) -> Result<AdminBrokerApiResponse, String> {
+        let node = self.resolve_node_binary()?;
+        let mut cmd = Command::new(node);
+        cmd.env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .arg("--input-type=module")
+            .arg("-e")
+            .arg(TLS13_PINNED_POST_SCRIPT)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        hide_child_console(&mut cmd);
+        let mut child = cmd
+            .spawn()
+            .map_err(|err| format!("TLS_TRANSPORT_SPAWN_FAILED: {err}"))?;
+        let request_payload = json!({
+            "endpointUrl": endpoint_url,
+            "path": path,
+            "caCertPem": ca_cert_pem,
+            "serverCertSha256": server_cert_sha256,
+            "authorization": authorization,
+            "body": body,
+        });
+        {
+            let mut stdin = child
+                .stdin
+                .take()
+                .ok_or_else(|| "TLS_TRANSPORT_FAILED: missing stdin pipe".to_string())?;
+            serde_json::to_writer(&mut stdin, &request_payload)
+                .map_err(|err| format!("TLS_TRANSPORT_WRITE_FAILED: {err}"))?;
+        }
+        let output = child
+            .wait_with_output()
+            .map_err(|err| format!("TLS_TRANSPORT_WAIT_FAILED: {err}"))?;
+        if !output.status.success() {
+            return Err(format!(
+                "TLS_TRANSPORT_ERROR: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            ));
+        }
+        let parsed: Value = serde_json::from_slice(&output.stdout).map_err(|err| {
+            format!(
+                "TLS_TRANSPORT_ERROR: malformed transport response: {err} ({})",
+                String::from_utf8_lossy(&output.stdout).trim()
+            )
+        })?;
+        if !parsed.get("ok").and_then(Value::as_bool).unwrap_or(false) {
+            let code = parsed
+                .get("code")
+                .and_then(Value::as_str)
+                .unwrap_or("TLS_TRANSPORT_ERROR");
+            let msg = parsed
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("TLS 1.3 transport failure");
+            return Err(format!("{code}: {msg}"));
+        }
+        let status_code = parsed
+            .get("statusCode")
+            .and_then(Value::as_u64)
+            .unwrap_or(0) as u16;
+        let resp_body = parsed.get("body").cloned().unwrap_or(Value::Null);
+        Ok(AdminBrokerApiResponse {
+            status_code,
+            body: resp_body,
+        })
+    }
+}
+
+/// Kernel peer-PID-gated per-invocation SSH-agent signing socket proxy.
+/// Only allows `SSH_AGENTC_REQUEST_IDENTITIES (11)` and `SSH_AGENTC_SIGN_REQUEST (13)`
+/// from the single authorized PID matching the broker-spawned `/usr/bin/ssh` process.
+#[cfg(unix)]
+pub struct SshSigningProxy {
+    proxy_dir: PathBuf,
+    home_dir: PathBuf,
+    socket_path: PathBuf,
+    ephemeral_agent_dir: Option<PathBuf>,
+    ephemeral_agent: Option<Child>,
+    allowed_pid: Arc<(Mutex<Option<u32>>, Condvar)>,
+    stop: Arc<AtomicBool>,
+    rejected_unauthorized_peers: Arc<AtomicUsize>,
+    thread_handle: Option<thread::JoinHandle<()>>,
+}
+
+#[cfg(unix)]
+impl SshSigningProxy {
+    /// Start a fresh per-invocation signing proxy socket inside a `0700` temp directory.
+    pub fn start(
+        identity_path: Option<&Path>,
+        upstream_auth_sock: Option<&Path>,
+    ) -> Result<Self, String> {
+        let (base_tmp, home_dir) = create_short_private_socket_dir("p")?;
+
+        let (upstream_sock, ephemeral_agent_dir, ephemeral_agent) =
+            if let Some(id_path) = identity_path {
+                let (dir, sock, child) = start_ephemeral_ssh_agent(id_path)?;
+                (sock, Some(dir), Some(child))
+            } else {
+                let sock = upstream_auth_sock
+                    .ok_or_else(|| {
+                        "SSH_AGENT_UNAVAILABLE: no SSH signing agent or dedicated admin key available"
+                            .to_string()
+                    })?
+                    .to_path_buf();
+                (sock, None, None)
+            };
+
+        let socket_path = base_tmp.join("s.sock");
+        let listener = UnixListener::bind(&socket_path)
+            .map_err(|err| format!("failed to bind signing proxy socket: {err}"))?;
+        set_private_file_mode(&socket_path)?;
+        listener
+            .set_nonblocking(true)
+            .map_err(|err| format!("failed to configure nonblocking listener: {err}"))?;
+
+        let allowed_pid = Arc::new((Mutex::new(None), Condvar::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let rejected = Arc::new(AtomicUsize::new(0));
+
+        let allowed_clone = Arc::clone(&allowed_pid);
+        let stop_clone = Arc::clone(&stop);
+        let rejected_clone = Arc::clone(&rejected);
+        let upstream_clone = upstream_sock.clone();
+
+        let thread_handle = thread::spawn(move || {
+            while !stop_clone.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((stream, _addr)) => {
+                        let expected_pid = wait_for_authorized_pid(&allowed_clone, &stop_clone);
+                        let Some(expected) = expected_pid else {
+                            continue;
+                        };
+                        match verify_peer_pid_and_uid(&stream, expected) {
+                            Ok(true) => {
+                                let _ = stream.set_nonblocking(false);
+                                let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+                                let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+                                proxy_ssh_agent_session(stream, &upstream_clone);
+                            }
+                            Ok(false) | Err(_) => {
+                                rejected_clone.fetch_add(1, Ordering::SeqCst);
+                                drop(stream);
+                            }
+                        }
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        Ok(Self {
+            proxy_dir: base_tmp,
+            home_dir,
+            socket_path,
+            ephemeral_agent_dir,
+            ephemeral_agent,
+            allowed_pid,
+            stop,
+            rejected_unauthorized_peers: rejected,
+            thread_handle: Some(thread_handle),
+        })
+    }
+
+    /// Publish the exact single child PID permitted to connect to the signing socket.
+    pub fn authorize_pid(&self, pid: u32) {
+        let (lock, cvar) = &*self.allowed_pid;
+        if let Ok(mut guard) = lock.lock() {
+            *guard = Some(pid);
+            cvar.notify_all();
+        }
+    }
+
+    /// Path of the per-invocation `LOCAL_PEERPID`-gated signing socket.
+    pub fn socket_path(&self) -> &Path {
+        &self.socket_path
+    }
+
+    /// Scrubbed `0700` temporary HOME directory passed to `/usr/bin/ssh`.
+    pub fn home_dir(&self) -> &Path {
+        &self.home_dir
+    }
+
+    /// Number of unauthorized peer connections rejected by kernel peer-PID verification.
+    pub fn rejected_unauthorized_peers(&self) -> usize {
+        self.rejected_unauthorized_peers.load(Ordering::SeqCst)
+    }
+}
+
+#[cfg(unix)]
+impl Drop for SshSigningProxy {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        let (_, cvar) = &*self.allowed_pid;
+        cvar.notify_all();
+        if let Some(handle) = self.thread_handle.take() {
+            let _ = handle.join();
+        }
+        if let Some(mut agent) = self.ephemeral_agent.take() {
+            let _ = agent.kill();
+            let _ = agent.wait();
+        }
+        let _ = fs::remove_dir_all(&self.proxy_dir);
+        if let Some(dir) = &self.ephemeral_agent_dir {
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
+}
+
+#[cfg(unix)]
+fn start_ephemeral_ssh_agent(identity_path: &Path) -> Result<(PathBuf, PathBuf, Child), String> {
+    if !identity_path.is_file() {
+        return Err(format!(
+            "SSH_IDENTITY_NOT_FOUND: key file '{}' does not exist",
+            identity_path.display()
+        ));
+    }
+    let (agent_dir, _) = create_short_private_socket_dir("a")?;
+    let sock = agent_dir.join("u.sock");
+
+    let mut agent_cmd = Command::new("/usr/bin/ssh-agent");
+    agent_cmd
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .arg("-D")
+        .arg("-a")
+        .arg(&sock)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    hide_child_console(&mut agent_cmd);
+    let mut agent = agent_cmd
+        .spawn()
+        .map_err(|err| format!("SSH_AGENT_SPAWN_FAILED: {err}"))?;
+
+    let ready_deadline = SystemTime::now() + Duration::from_secs(5);
+    while !sock.exists() {
+        if let Ok(Some(_)) = agent.try_wait() {
+            let _ = fs::remove_dir_all(&agent_dir);
+            return Err("SSH_AGENT_SPAWN_FAILED: ephemeral ssh-agent exited early".into());
+        }
+        if SystemTime::now() >= ready_deadline {
+            let _ = agent.kill();
+            let _ = agent.wait();
+            let _ = fs::remove_dir_all(&agent_dir);
+            return Err("SSH_AGENT_SPAWN_FAILED: timed out waiting for ephemeral ssh-agent socket".into());
+        }
+        thread::sleep(Duration::from_millis(15));
+    }
+
+    let mut add_cmd = Command::new("/usr/bin/ssh-add");
+    add_cmd
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("SSH_AUTH_SOCK", &sock)
+        .env("SSH_ASKPASS_REQUIRE", "never")
+        .arg(identity_path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    hide_child_console(&mut add_cmd);
+    let add_out = add_cmd
+        .output()
+        .map_err(|err| format!("SSH_ADD_FAILED: {err}"))?;
+    if !add_out.status.success() {
+        let _ = agent.kill();
+        let _ = agent.wait();
+        let _ = fs::remove_dir_all(&agent_dir);
+        return Err(format!(
+            "SSH_ADD_FAILED: {}",
+            String::from_utf8_lossy(&add_out.stderr).trim()
+        ));
+    }
+    Ok((agent_dir, sock, agent))
+}
+
+#[cfg(unix)]
+fn wait_for_authorized_pid(
+    shared: &Arc<(Mutex<Option<u32>>, Condvar)>,
+    stop: &Arc<AtomicBool>,
+) -> Option<u32> {
+    let (lock, cvar) = &**shared;
+    let mut guard = lock.lock().ok()?;
+    let deadline = SystemTime::now() + Duration::from_secs(5);
+    while guard.is_none() && !stop.load(Ordering::SeqCst) {
+        let remaining = deadline
+            .duration_since(SystemTime::now())
+            .unwrap_or(Duration::ZERO);
+        if remaining.is_zero() {
+            return None;
+        }
+        let Ok((next, _)) = cvar.wait_timeout(guard, remaining) else {
+            return None;
+        };
+        guard = next;
+    }
+    *guard
+}
+
+#[cfg(target_os = "macos")]
+fn verify_peer_pid_and_uid(stream: &UnixStream, expected_pid: u32) -> Result<bool, String> {
+    const SOL_LOCAL: libc::c_int = 0;
+    const LOCAL_PEERPID: libc::c_int = 0x002;
+    let fd = stream.as_raw_fd();
+    let mut peer_pid: libc::pid_t = 0;
+    let mut len = std::mem::size_of::<libc::pid_t>() as libc::socklen_t;
+    let rc = unsafe {
+        libc::getsockopt(
+            fd,
+            SOL_LOCAL,
+            LOCAL_PEERPID,
+            (&mut peer_pid as *mut libc::pid_t).cast::<libc::c_void>(),
+            &mut len,
+        )
+    };
+    if rc != 0 {
+        return Err(format!(
+            "getsockopt(LOCAL_PEERPID) failed: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    let mut euid: libc::uid_t = 0;
+    let mut egid: libc::gid_t = 0;
+    let eid_rc = unsafe { libc::getpeereid(fd, &mut euid, &mut egid) };
+    if eid_rc != 0 {
+        return Err(format!(
+            "getpeereid failed: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    let my_uid = unsafe { libc::geteuid() };
+    Ok(peer_pid > 0 && (peer_pid as u32) == expected_pid && euid == my_uid)
+}
+
+#[cfg(target_os = "linux")]
+fn verify_peer_pid_and_uid(stream: &UnixStream, expected_pid: u32) -> Result<bool, String> {
+    let fd = stream.as_raw_fd();
+    let mut cred = libc::ucred {
+        pid: 0,
+        uid: 0,
+        gid: 0,
+    };
+    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    let rc = unsafe {
+        libc::getsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            (&mut cred as *mut libc::ucred).cast::<libc::c_void>(),
+            &mut len,
+        )
+    };
+    if rc != 0 {
+        return Err(format!(
+            "getsockopt(SO_PEERCRED) failed: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    let my_uid = unsafe { libc::geteuid() };
+    Ok(cred.pid > 0 && (cred.pid as u32) == expected_pid && cred.uid == my_uid)
+}
+
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "linux"))))]
+fn verify_peer_pid_and_uid(_stream: &UnixStream, _expected_pid: u32) -> Result<bool, String> {
+    Err("ISOLATION_UNAVAILABLE: peer PID verification not implemented on this Unix platform".into())
+}
+
+#[cfg(unix)]
+fn create_short_private_socket_dir(tag: &str) -> Result<(PathBuf, PathBuf), String> {
+    let root = if Path::new("/tmp").is_dir() {
+        PathBuf::from("/tmp")
+    } else {
+        std::env::temp_dir()
+    };
+    let short_id = &Uuid::new_v4().simple().to_string()[..12];
+    let dir = root.join(format!("dsh-{tag}-{short_id}"));
+    // Atomic mkdir without create_dir_all prevents pre-existing symlink hijacking in /tmp.
+    fs::create_dir(&dir)
+        .map_err(|err| format!("failed to create private socket dir {}: {err}", dir.display()))?;
+    set_private_dir_mode(&dir)?;
+    let home = dir.join("h");
+    fs::create_dir(&home)
+        .map_err(|err| format!("failed to create private home dir: {err}"))?;
+    set_private_dir_mode(&home)?;
+    Ok((dir, home))
+}
+
+#[cfg(target_os = "macos")]
+fn probe_kernel_peer_pid_self() -> Result<u32, String> {
+    let (probe_dir, _) = create_short_private_socket_dir("k")?;
+    let sock_path = probe_dir.join("p.sock");
+    let listener =
+        UnixListener::bind(&sock_path).map_err(|err| format!("peerpid probe bind failed: {err}"))?;
+    let client = UnixStream::connect(&sock_path)
+        .map_err(|err| format!("peerpid probe connect failed: {err}"))?;
+    let (server_stream, _) = listener
+        .accept()
+        .map_err(|err| format!("peerpid probe accept failed: {err}"))?;
+    let self_pid = std::process::id();
+    let verified = verify_peer_pid_and_uid(&server_stream, self_pid);
+    drop(client);
+    drop(server_stream);
+    drop(listener);
+    let _ = fs::remove_dir_all(&probe_dir);
+    if verified? {
+        Ok(self_pid)
+    } else {
+        Err("LOCAL_PEERPID self-check returned mismatched PID".into())
+    }
+}
+
+/// Forward ONLY `SSH_AGENTC_REQUEST_IDENTITIES (11)` and `SSH_AGENTC_SIGN_REQUEST (13)`
+/// between the kernel-verified `ssh` child and the upstream signing agent.
+#[cfg(unix)]
+fn proxy_ssh_agent_session(mut client: UnixStream, upstream_sock: &Path) {
+    const MAX_AGENT_FRAME: usize = 256 * 1024;
+    const SSH_AGENT_FAILURE: [u8; 5] = [0, 0, 0, 1, 5];
+    const SSH_AGENTC_REQUEST_IDENTITIES: u8 = 11;
+    const SSH_AGENTC_SIGN_REQUEST: u8 = 13;
+
+    let Ok(mut upstream) = UnixStream::connect(upstream_sock) else {
+        return;
+    };
+    let _ = upstream.set_read_timeout(Some(Duration::from_secs(10)));
+    let _ = upstream.set_write_timeout(Some(Duration::from_secs(10)));
+
+    loop {
+        let mut len_buf = [0u8; 4];
+        if client.read_exact(&mut len_buf).is_err() {
+            break;
+        }
+        let frame_len = u32::from_be_bytes(len_buf) as usize;
+        if frame_len == 0 || frame_len > MAX_AGENT_FRAME {
+            break;
+        }
+        let mut payload = vec![0u8; frame_len];
+        if client.read_exact(&mut payload).is_err() {
+            break;
+        }
+        let msg_type = payload[0];
+        if msg_type != SSH_AGENTC_REQUEST_IDENTITIES && msg_type != SSH_AGENTC_SIGN_REQUEST {
+            let _ = client.write_all(&SSH_AGENT_FAILURE);
+            continue;
+        }
+        if upstream.write_all(&len_buf).is_err() || upstream.write_all(&payload).is_err() {
+            break;
+        }
+        let mut resp_len_buf = [0u8; 4];
+        if upstream.read_exact(&mut resp_len_buf).is_err() {
+            break;
+        }
+        let resp_len = u32::from_be_bytes(resp_len_buf) as usize;
+        if resp_len == 0 || resp_len > MAX_AGENT_FRAME {
+            break;
+        }
+        let mut resp_payload = vec![0u8; resp_len];
+        if upstream.read_exact(&mut resp_payload).is_err() {
+            break;
+        }
+        if client.write_all(&resp_len_buf).is_err() || client.write_all(&resp_payload).is_err() {
+            break;
+        }
+    }
+}
+
+/// Strictly validate that the native confirmation details shown to the administrator
+/// match the exact wire request body before showing the OS confirmation prompt.
+pub fn validate_confirmation_binding(
+    path: &str,
+    body: &Value,
+    spec: &AdminConfirmationSpec,
+) -> Result<(), String> {
+    if spec.organization_name.trim().is_empty() || spec.audience_summary.trim().is_empty() {
+        return Err("CONFIRMATION_BINDING_MISMATCH: organizationName and audienceSummary are required".into());
+    }
+    match path {
+        "/v1/org/requests/decide" => {
+            let decision = required_str(body, "decision")?;
+            let expected_action = match decision.as_str() {
+                "approve" | "approved" => "approve_publication",
+                "reject" | "rejected" => "reject_publication",
+                other => {
+                    return Err(format!(
+                        "CONFIRMATION_BINDING_MISMATCH: unsupported request decision '{other}'"
+                    ))
+                }
+            };
+            if spec.action != expected_action {
+                return Err(format!(
+                    "CONFIRMATION_BINDING_MISMATCH: confirmation action '{}' does not match decision '{}'",
+                    spec.action, decision
+                ));
+            }
+            let body_req_id = required_str(body, "requestId")?;
+            if spec.request_id.as_deref() != Some(body_req_id.as_str()) {
+                return Err("CONFIRMATION_BINDING_MISMATCH: requestId mismatch".into());
+            }
+            let body_manifest = required_str(body, "expectedManifestDigest")?;
+            if spec.manifest_digest.as_deref() != Some(body_manifest.as_str()) {
+                return Err("CONFIRMATION_BINDING_MISMATCH: manifestDigest mismatch".into());
+            }
+            if let Some(body_rev) = body.get("expectedCandidateRevisionId").and_then(Value::as_str) {
+                if spec.candidate_revision_id.as_deref() != Some(body_rev) {
+                    return Err("CONFIRMATION_BINDING_MISMATCH: candidateRevisionId mismatch".into());
+                }
+            } else if spec.candidate_revision_id.as_deref().unwrap_or("").is_empty() {
+                return Err("CONFIRMATION_BINDING_MISMATCH: candidateRevisionId is required".into());
+            }
+            if let Some(body_scope) = body.get("expectedAudienceScope").and_then(Value::as_str) {
+                if spec.audience_scope.as_deref() != Some(body_scope) {
+                    return Err("CONFIRMATION_BINDING_MISMATCH: audienceScope mismatch".into());
+                }
+            }
+        }
+        "/v1/org/requests/activate" => {
+            if spec.action != "activate_revision" {
+                return Err("CONFIRMATION_BINDING_MISMATCH: expected activate_revision action".into());
+            }
+            let body_req_id = required_str(body, "requestId")?;
+            if spec.request_id.as_deref() != Some(body_req_id.as_str()) {
+                return Err("CONFIRMATION_BINDING_MISMATCH: requestId mismatch".into());
+            }
+        }
+        "/v1/admin/deployments/activate" => {
+            if spec.action != "activate_revision" {
+                return Err("CONFIRMATION_BINDING_MISMATCH: expected activate_revision action".into());
+            }
+            let body_rev = required_str(body, "revisionId")?;
+            if spec.candidate_revision_id.as_deref() != Some(body_rev.as_str()) {
+                return Err("CONFIRMATION_BINDING_MISMATCH: revisionId mismatch".into());
+            }
+        }
+        "/v1/admin/deployments/rollback" => {
+            if spec.action != "rollback_revision" {
+                return Err("CONFIRMATION_BINDING_MISMATCH: expected rollback_revision action".into());
+            }
+            let body_rev = required_str(body, "targetRevisionId")?;
+            if spec.candidate_revision_id.as_deref() != Some(body_rev.as_str()) {
+                return Err("CONFIRMATION_BINDING_MISMATCH: targetRevisionId mismatch".into());
+            }
+        }
+        "/v1/org/members/remove" => {
+            if spec.action != "revoke_member" {
+                return Err("CONFIRMATION_BINDING_MISMATCH: expected revoke_member action".into());
+            }
+        }
+        "/v1/org/devices/revoke" => {
+            if spec.action != "revoke_device" {
+                return Err("CONFIRMATION_BINDING_MISMATCH: expected revoke_device action".into());
+            }
+        }
+        "/v1/admin/feishu/group-binding/confirm" => {
+            if spec.action != "confirm_group_binding" {
+                return Err("CONFIRMATION_BINDING_MISMATCH: expected confirm_group_binding action".into());
+            }
+        }
+        "/v1/admin/feishu/release" => {
+            if spec.action != "release_feishu_app" {
+                return Err("CONFIRMATION_BINDING_MISMATCH: expected release_feishu_app action".into());
+            }
+        }
+        other => {
+            return Err(format!("CONFIRMATION_BINDING_MISMATCH: unsupported path '{other}'"));
+        }
+    }
+    Ok(())
+}
+
+fn required_str(value: &Value, field: &str) -> Result<String, String> {
+    value
+        .get(field)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .ok_or_else(|| format!("MISSING_FIELD: expected non-empty string field '{field}'"))
+}
+
+fn validate_ssh_host(host: &str) -> Result<(), String> {
+    let trimmed = host.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with('-')
+        || trimmed.len() > 253
+        || !trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':' | '[' | ']'))
+    {
+        return Err(format!("INVALID_SSH_HOST: '{host}'"));
+    }
+    Ok(())
+}
+
+fn validate_ssh_token(value: &str, name: &str) -> Result<(), String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with('-')
+        || trimmed.len() > 256
+        || !trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ':' | '=' | '/'))
+    {
+        return Err(format!("INVALID_SSH_TOKEN: invalid {name}"));
+    }
+    Ok(())
+}
+
+fn format_known_hosts_host(host: &str, port: u16) -> String {
+    if port == 22 {
+        host.to_string()
+    } else {
+        format!("[{host}]:{port}")
+    }
+}
+
+fn compute_ssh_public_key_sha256(base64_blob: &str) -> Result<String, String> {
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(base64_blob.trim())
+        .map_err(|err| format!("SSH_HOST_KEY_INVALID: bad base64 blob: {err}"))?;
+    let digest = Sha256::digest(&decoded);
+    let encoded = base64::engine::general_purpose::STANDARD_NO_PAD.encode(digest);
+    Ok(format!("SHA256:{encoded}"))
+}
+
+#[cfg(unix)]
+fn set_private_dir_mode(path: &Path) -> Result<(), String> {
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700))
+        .map_err(|err| format!("failed to chmod 0700 {}: {err}", path.display()))
+}
+
+#[cfg(not(unix))]
+fn set_private_dir_mode(_path: &Path) -> Result<(), String> {
+    Ok(())
+}
+
+#[cfg(unix)]
+fn set_private_file_mode(path: &Path) -> Result<(), String> {
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+        .map_err(|err| format!("failed to chmod 0600 {}: {err}", path.display()))
+}
+
+#[cfg(not(unix))]
+fn set_private_file_mode(_path: &Path) -> Result<(), String> {
+    Ok(())
+}
+
+/// Monotonic epoch seconds helper (used in audit/diagnostics).
+pub fn current_epoch_seconds() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+    use tempfile::tempdir;
+
+    struct ScriptedConfirmationDriver {
+        allow: bool,
+        calls: AtomicUsize,
+        last_spec: Mutex<Option<AdminConfirmationSpec>>,
+    }
+
+    impl ScriptedConfirmationDriver {
+        fn new(allow: bool) -> Self {
+            Self {
+                allow,
+                calls: AtomicUsize::new(0),
+                last_spec: Mutex::new(None),
+            }
+        }
+    }
+
+    impl ConfirmationDriver for ScriptedConfirmationDriver {
+        fn confirm(&self, spec: &AdminConfirmationSpec) -> Result<bool, String> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            if let Ok(mut guard) = self.last_spec.lock() {
+                *guard = Some(spec.clone());
+            }
+            Ok(self.allow)
+        }
+    }
+
+    #[test]
+    fn macos_isolation_status_verifies_local_peerpid_and_fails_closed_when_unavailable() {
+        let dir = tempdir().expect("tempdir");
+        let driver = Arc::new(ScriptedConfirmationDriver::new(true));
+        let broker = AdminBroker::with_confirmation_driver(dir.path(), None, None, driver)
+            .expect("broker");
+
+        #[cfg(target_os = "macos")]
+        {
+            let status = broker.isolation_status();
+            assert!(status.isolated, "expected macOS LOCAL_PEERPID isolation: {status:?}");
+            assert_eq!(status.verified_peer_pid, Some(std::process::id()));
+            assert_eq!(status.code, None);
+        }
+
+        // Simulate unsupported platform / unavailable isolation -> MUST fail closed!
+        broker.set_force_isolation_unavailable(true);
+        let degraded = broker.isolation_status();
+        assert!(!degraded.isolated);
+        assert_eq!(degraded.code.as_deref(), Some("ISOLATION_UNAVAILABLE"));
+
+        let err = broker
+            .admin_api_request(&AdminBrokerApiRequestArgs {
+                tenant_id: "tenant-a".into(),
+                endpoint_url: "https://127.0.0.1:8444".into(),
+                ca_cert_pem: String::new(),
+                server_cert_sha256: "0".repeat(64),
+                path: "/v1/admin/deployments/inspect".into(),
+                body: json!({}),
+                confirmation: None,
+            })
+            .expect_err("must fail closed when isolation unavailable");
+        assert!(err.contains("ISOLATION_UNAVAILABLE"), "unexpected err: {err}");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn signing_proxy_rejects_external_same_user_shell_knowing_exact_socket_path() {
+        let dir = tempdir().expect("tempdir");
+        let key_path = dir.path().join("id_ed25519");
+        let mut keygen = Command::new("/usr/bin/ssh-keygen");
+        keygen
+            .arg("-t")
+            .arg("ed25519")
+            .arg("-N")
+            .arg("")
+            .arg("-f")
+            .arg(&key_path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        hide_child_console(&mut keygen);
+        assert!(keygen.status().expect("ssh-keygen").success());
+
+        let proxy = SshSigningProxy::start(Some(&key_path), None).expect("start proxy");
+        let exact_socket_path = proxy.socket_path().to_path_buf();
+
+        // Authorize ONLY the current test process PID (simulating the single spawned ssh child).
+        proxy.authorize_pid(std::process::id());
+
+        // 1. Authorized PID connects and lists identities -> receives valid SSH_AGENT_IDENTITIES_ANSWER (12).
+        {
+            let mut ok_stream = UnixStream::connect(&exact_socket_path).expect("authorized connect");
+            ok_stream
+                .write_all(&[0, 0, 0, 1, 11])
+                .expect("write REQUEST_IDENTITIES");
+            let mut len_buf = [0u8; 4];
+            ok_stream.read_exact(&mut len_buf).expect("read resp len");
+            let resp_len = u32::from_be_bytes(len_buf) as usize;
+            let mut resp = vec![0u8; resp_len];
+            ok_stream.read_exact(&mut resp).expect("read resp payload");
+            assert_eq!(resp[0], 12, "expected SSH_AGENT_IDENTITIES_ANSWER (12)");
+
+            // Disallowed opcode (19 = REMOVE_ALL_IDENTITIES) MUST be blocked with SSH_AGENT_FAILURE (5)!
+            ok_stream
+                .write_all(&[0, 0, 0, 1, 19])
+                .expect("write blocked opcode");
+            let mut fail_buf = [0u8; 5];
+            ok_stream.read_exact(&mut fail_buf).expect("read failure frame");
+            assert_eq!(fail_buf, [0, 0, 0, 1, 5]);
+        }
+
+        // 2. Concurrent same-user external agent shell process KNOWING the exact socket path tries to connect!
+        let mut attacker = Command::new("/bin/sh");
+        attacker
+            .arg("-c")
+            .arg(
+                r#"node --input-type=module -e '
+import { createConnection } from "node:net";
+const sock = createConnection(process.argv[1]);
+let bytes = 0;
+sock.on("connect", () => { sock.write(Buffer.from([0, 0, 0, 1, 11])); });
+sock.on("data", (d) => { bytes += d.length; });
+sock.on("close", () => { console.log("BYTES=" + bytes); process.exit(bytes === 0 ? 0 : 2); });
+sock.on("error", () => { console.log("BYTES=0"); process.exit(0); });
+' "$1""#,
+            )
+            .arg("--")
+            .arg(&exact_socket_path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        hide_child_console(&mut attacker);
+        let attack_out = attacker.output().expect("run external shell attacker");
+        assert!(
+            attack_out.status.success(),
+            "external shell received agent bytes! stdout={} stderr={}",
+            String::from_utf8_lossy(&attack_out.stdout),
+            String::from_utf8_lossy(&attack_out.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&attack_out.stdout).contains("BYTES=0"),
+            "external shell must receive 0 bytes"
+        );
+        assert!(
+            proxy.rejected_unauthorized_peers() >= 1,
+            "proxy must record kernel LOCAL_PEERPID rejection"
+        );
+    }
+
+    #[test]
+    fn host_key_pinning_rejects_mismatched_key_without_silent_overwrite() {
+        let dir = tempdir().expect("tempdir");
+        let driver = Arc::new(ScriptedConfirmationDriver::new(true));
+        let broker = AdminBroker::with_confirmation_driver(dir.path(), None, None, driver)
+            .expect("broker");
+
+        let blob1 = base64::engine::general_purpose::STANDARD.encode(b"ssh-ed25519-key-one-bytes");
+        let fp1 = compute_ssh_public_key_sha256(&blob1).expect("fp1");
+        let blob2 = base64::engine::general_purpose::STANDARD.encode(b"ssh-ed25519-key-two-tampered");
+        let fp2 = compute_ssh_public_key_sha256(&blob2).expect("fp2");
+
+        let pinned = broker
+            .trust_ssh_host_key(&TrustSshHostKeyArgs {
+                host: "192.0.2.10".into(),
+                port: Some(2222),
+                public_key_line: format!("[192.0.2.10]:2222 ssh-ed25519 {blob1}"),
+                expected_fingerprint_sha256: fp1.clone(),
+            })
+            .expect("first pin");
+        assert_eq!(pinned.status, "matched");
+
+        let mismatch_err = broker
+            .trust_ssh_host_key(&TrustSshHostKeyArgs {
+                host: "192.0.2.10".into(),
+                port: Some(2222),
+                public_key_line: format!("[192.0.2.10]:2222 ssh-ed25519 {blob2}"),
+                expected_fingerprint_sha256: fp2,
+            })
+            .expect_err("must reject changed host key");
+        assert!(mismatch_err.contains("HOST_KEY_MISMATCH"), "got: {mismatch_err}");
+    }
+
+    #[test]
+    fn confirmation_binding_blocks_mismatched_revision_or_bypass_and_keeps_tokens_off_disk() {
+        let dir = tempdir().expect("tempdir");
+        let cancel_driver = Arc::new(ScriptedConfirmationDriver::new(false));
+        let broker = AdminBroker::with_confirmation_driver(
+            dir.path(),
+            None,
+            None,
+            cancel_driver.clone(),
+        )
+        .expect("broker");
+
+        let secret_token = "dsh-admsess.sess-1.super-secret-in-ram-only";
+        {
+            let mut guard = broker.sessions.lock().expect("lock");
+            guard.insert(
+                "tenant-a".into(),
+                ActiveAdminSession {
+                    info: RedactedAdminSessionInfo {
+                        session_id: "sess-1".into(),
+                        tenant_id: "tenant-a".into(),
+                        organization_name: "Green Eco NGO".into(),
+                        member_id: "mem-admin".into(),
+                        device_id: "dev-1".into(),
+                        endpoint_url: "https://127.0.0.1:8444".into(),
+                        expires_at: "2099-01-01T00:00:00.000Z".into(),
+                        grant_generation: 1,
+                        register_generation: 1,
+                    },
+                    session_token: secret_token.into(),
+                },
+            );
+        }
+
+        // Redacted session status NEVER leaks raw bearer token.
+        let status_json = serde_json::to_string(&broker.session_status("tenant-a")).expect("json");
+        assert!(!status_json.contains(secret_token));
+
+        // Broker directory on disk NEVER contains raw bearer token.
+        for entry in fs::read_dir(dir.path().join("admin-broker")).expect("read_dir") {
+            let p = entry.expect("entry").path();
+            if p.is_file() {
+                let text = fs::read_to_string(&p).unwrap_or_default();
+                assert!(!text.contains(secret_token));
+            }
+        }
+
+        // Calling admin_api_request on /v1/org/requests/decide MUST fail closed (cannot bypass confirmation).
+        let bypass_err = broker
+            .admin_api_request(&AdminBrokerApiRequestArgs {
+                tenant_id: "tenant-a".into(),
+                endpoint_url: "https://127.0.0.1:8444".into(),
+                ca_cert_pem: String::new(),
+                server_cert_sha256: "0".repeat(64),
+                path: "/v1/org/requests/decide".into(),
+                body: json!({
+                    "requestId": "req-1",
+                    "decision": "approved",
+                    "expectedManifestDigest": "a".repeat(64),
+                }),
+                confirmation: None,
+            })
+            .expect_err("must block unconfirmed approval path");
+        assert!(bypass_err.contains("ADMIN_CONFIRMATION_REQUIRED"), "got: {bypass_err}");
+
+        // Mismatched manifestDigest between UI confirmation spec and wire payload MUST fail BEFORE prompting!
+        let mismatch_err = broker
+            .privileged_request(&AdminBrokerApiRequestArgs {
+                tenant_id: "tenant-a".into(),
+                endpoint_url: "https://127.0.0.1:8444".into(),
+                ca_cert_pem: String::new(),
+                server_cert_sha256: "0".repeat(64),
+                path: "/v1/org/requests/decide".into(),
+                body: json!({
+                    "requestId": "req-1",
+                    "decision": "approved",
+                    "expectedCandidateRevisionId": "rev-2",
+                    "expectedManifestDigest": "b".repeat(64),
+                    "expectedAudienceScope": "organization_wide",
+                }),
+                confirmation: Some(AdminConfirmationSpec {
+                    action: "approve_publication".into(),
+                    organization_name: "Green Eco NGO".into(),
+                    request_id: Some("req-1".into()),
+                    candidate_revision_id: Some("rev-2".into()),
+                    manifest_digest: Some("a".repeat(64)),
+                    audience_scope: Some("narrow".into()),
+                    audience_summary: "Only Alice".into(),
+                }),
+            })
+            .expect_err("must reject confirmation mismatch");
+        assert!(mismatch_err.contains("CONFIRMATION_BINDING_MISMATCH"), "got: {mismatch_err}");
+        assert_eq!(cancel_driver.calls.load(Ordering::SeqCst), 0);
+
+        // Matching confirmation spec invokes native driver; user cancel stops transmission cleanly!
+        let cancel_err = broker
+            .privileged_request(&AdminBrokerApiRequestArgs {
+                tenant_id: "tenant-a".into(),
+                endpoint_url: "https://127.0.0.1:8444".into(),
+                ca_cert_pem: String::new(),
+                server_cert_sha256: "0".repeat(64),
+                path: "/v1/org/requests/decide".into(),
+                body: json!({
+                    "requestId": "req-1",
+                    "decision": "approved",
+                    "expectedCandidateRevisionId": "rev-2",
+                    "expectedManifestDigest": "a".repeat(64),
+                    "expectedAudienceScope": "narrow",
+                }),
+                confirmation: Some(AdminConfirmationSpec {
+                    action: "approve_publication".into(),
+                    organization_name: "Green Eco NGO".into(),
+                    request_id: Some("req-1".into()),
+                    candidate_revision_id: Some("rev-2".into()),
+                    manifest_digest: Some("a".repeat(64)),
+                    audience_scope: Some("narrow".into()),
+                    audience_summary: "Only Alice".into(),
+                }),
+            })
+            .expect_err("user cancel must stop request");
+        assert!(cancel_err.contains("ADMIN_CONFIRMATION_CANCELLED"), "got: {cancel_err}");
+        assert_eq!(cancel_driver.calls.load(Ordering::SeqCst), 1);
+
+        let prompt_text = MacOsNativeConfirmationDriver::format_prompt(
+            cancel_driver.last_spec.lock().expect("lock").as_ref().expect("spec"),
+        );
+        assert!(prompt_text.contains("Green Eco NGO"));
+        assert!(prompt_text.contains("req-1"));
+        assert!(prompt_text.contains("rev-2"));
+        assert!(prompt_text.contains("窄范围可见"));
+    }
+}

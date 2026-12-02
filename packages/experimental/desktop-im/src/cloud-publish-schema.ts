@@ -325,6 +325,13 @@ export const cloudDeploymentRevisionClientSchema = z.object({
   createdByTokenId: z.string(),
   lastActivationRequestId: z.string().nullable(),
   lastError: z.string().nullable(),
+  requestedByMemberId: z.string().nullable().optional(),
+  approvedByMemberId: z.string().nullable().optional(),
+  approvedBySessionId: z.string().nullable().optional(),
+  activatedByMemberId: z.string().nullable().optional(),
+  rolledBackByMemberId: z.string().nullable().optional(),
+  sourceRequestId: z.string().nullable().optional(),
+  audienceScope: z.enum(['narrow', 'project_members', 'organization_wide']).optional(),
 }).strict()
 
 /** Confirmed Feishu group route record returned to the Desktop UI. */
@@ -562,3 +569,396 @@ export interface CloudServerValidationResult {
   readonly desktopPreflight: CloudValidationReportClient
   readonly linuxValidation: CloudValidationReportClient
 }
+
+// ---------------------------------------------------------------------------
+// v2 Organization onboarding, member devices, file picker, drafts, and inbox
+// ---------------------------------------------------------------------------
+
+/** Organization membership role synchronized from Linux. */
+export const cloudOrgRoleSchema = z.enum(['member', 'admin'])
+
+/** Organization membership role. */
+export type CloudOrgRole = z.infer<typeof cloudOrgRoleSchema>
+
+/** Publication audience scope (`narrow` by default; `organization_wide` requires explicit confirmation). */
+export const cloudAudienceScopeSchema = z.enum(['narrow', 'project_members', 'organization_wide'])
+
+/** Audience scope label. */
+export type CloudAudienceScope = z.infer<typeof cloudAudienceScopeSchema>
+
+/** Browser-safe enrolled member summary. */
+export const cloudOrgMemberClientSchema = z.object({
+  memberId: z.string().min(1),
+  tenantId: z.string().min(1),
+  organizationName: z.string().min(1),
+  displayName: z.string().min(1),
+  role: cloudOrgRoleSchema,
+  status: z.enum(['active', 'removed']),
+  authorizedProjects: z.array(z.string().min(1)),
+  feishuPerson: cloudFeishuPersonClientSchema.nullable().optional(),
+  createdAt: z.string(),
+  updatedAt: z.string(),
+  removedAt: z.string().nullable(),
+  removedByMemberId: z.string().nullable(),
+  removedReason: z.string().nullable(),
+}).strict()
+
+/** Browser-safe enrolled member summary. */
+export type CloudOrgMemberClient = z.infer<typeof cloudOrgMemberClientSchema>
+
+/** Browser-safe redacted enrolled device summary. */
+export const cloudOrgDeviceClientSchema = z.object({
+  deviceId: z.uuid(),
+  tenantId: z.string().min(1),
+  memberId: z.string().min(1),
+  label: z.string().min(1),
+  publicKeyPem: z.string().min(1),
+  publicKeyFingerprint: z.string().regex(/^[0-9a-f]{64}$/),
+  status: z.enum(['active', 'revoked']),
+  enrolledVia: z.enum(['first_admin_ssh', 'invite_admin_confirmed', 'invite_feishu_confirmed']),
+  createdAt: z.string(),
+  revokedAt: z.string().nullable(),
+  revokedByMemberId: z.string().nullable(),
+  revokedReason: z.string().nullable(),
+}).strict()
+
+/** Browser-safe redacted enrolled device summary. */
+export type CloudOrgDeviceClient = z.infer<typeof cloudOrgDeviceClientSchema>
+
+/** Pending member enrollment awaiting admin confirmation of the displayed verification code. */
+export const cloudPendingEnrollmentClientSchema = z.object({
+  enrollmentId: z.uuid(),
+  tenantId: z.string().min(1),
+  organizationName: z.string().min(1),
+  intendedMemberId: z.string().min(1),
+  intendedDisplayName: z.string().min(1),
+  deviceId: z.uuid(),
+  verificationCode: z.string().min(1),
+  expiresAt: z.string(),
+}).strict()
+
+/** Pending member enrollment awaiting verification-code confirmation. */
+export type CloudPendingEnrollmentClient = z.infer<typeof cloudPendingEnrollmentClientSchema>
+
+/** Saved local publish draft preserved when a user initiates cloud publishing before joining an org. */
+export const cloudPublishDraftSchema = z.object({
+  sourceKind: z.enum(['employee', 'standing_team']),
+  sourceId: z.string().trim().min(1).max(128),
+  sourceName: z.string().trim().min(1).max(256),
+  workspaceDir: z.string().max(4096).optional(),
+  selectedRelativePaths: z.array(z.string().min(1).max(512)).max(256).optional(),
+  audienceScope: cloudAudienceScopeSchema.optional(),
+  savedAt: z.string(),
+}).strict()
+
+/** Saved publish draft resumed after organization enrollment. */
+export type CloudPublishDraft = z.infer<typeof cloudPublishDraftSchema>
+
+/** Non-secret organization connection, device identity, and draft state returned to Desktop UI. */
+export const cloudOrgConnectionSummarySchema = z.object({
+  configured: z.boolean(),
+  connected: z.boolean(),
+  endpointUrl: z.string().nullable(),
+  caCertPem: z.string().nullable(),
+  serverCertSha256: z.string().nullable(),
+  tenantId: z.string().nullable(),
+  organizationName: z.string().nullable(),
+  memberId: z.string().nullable(),
+  displayName: z.string().nullable(),
+  role: cloudOrgRoleSchema.nullable(),
+  deviceId: z.string().nullable(),
+  deviceLabel: z.string().nullable(),
+  publicKeyFingerprint: z.string().nullable(),
+  authorizedProjects: z.array(z.string().min(1)),
+  negotiatedProtocolVersion: z.number().int().positive().nullable(),
+  capabilities: linuxCapabilitiesClientSchema.nullable(),
+  pendingEnrollment: cloudPendingEnrollmentClientSchema.nullable(),
+  draft: cloudPublishDraftSchema.nullable(),
+}).strict()
+
+/** Non-secret organization connection summary. */
+export type CloudOrgConnectionSummary = z.infer<typeof cloudOrgConnectionSummarySchema>
+
+/** Input to inspect a trusted organization invitation before joining. */
+export const cloudInviteInspectInputSchema = z.object({
+  endpointUrl: residentAdminEndpointUrlClientSchema.optional(),
+  caCertPem: z.string().min(1).optional(),
+  serverCertSha256: residentAdminSha256ClientSchema.optional(),
+  inviteCode: z.string().trim().min(4).max(256),
+}).strict()
+
+/** Input accepted by `DesktopIm.inspectCloudInvite`. */
+export type CloudInviteInspectInput = z.input<typeof cloudInviteInspectInputSchema>
+
+/** Verified organization and user identity shown before joining an invitation. */
+export const cloudInviteInspectResultSchema = z.object({
+  inviteId: z.uuid(),
+  tenantId: z.string().min(1),
+  organizationName: z.string().min(1),
+  intendedMemberId: z.string().min(1),
+  intendedDisplayName: z.string().min(1),
+  authorizedProjects: z.array(z.string().min(1)),
+  status: z.enum(['pending', 'consumed', 'revoked', 'expired']),
+  expiresAt: z.string(),
+}).strict()
+
+/** Verified invitation inspection result. */
+export type CloudInviteInspectResult = z.infer<typeof cloudInviteInspectResultSchema>
+
+/** Input to claim a trusted organization invitation with a fresh per-device Ed25519 key pair. */
+export const cloudInviteClaimInputSchema = z.object({
+  endpointUrl: residentAdminEndpointUrlClientSchema.optional(),
+  caCertPem: z.string().min(1).optional(),
+  serverCertSha256: residentAdminSha256ClientSchema.optional(),
+  inviteCode: z.string().trim().min(4).max(256),
+  deviceLabel: z.string().trim().min(1).max(128).optional(),
+}).strict()
+
+/** Input accepted by `DesktopIm.claimCloudInvite`. */
+export type CloudInviteClaimInput = z.input<typeof cloudInviteClaimInputSchema>
+
+/** Result of claiming an invitation; displays `verificationCode` for admin confirmation. */
+export const cloudInviteClaimResultSchema = z.object({
+  enrollment: cloudPendingEnrollmentClientSchema,
+  status: cloudOrgConnectionSummarySchema,
+}).strict()
+
+/** Invitation claim result. */
+export type CloudInviteClaimResult = z.infer<typeof cloudInviteClaimResultSchema>
+
+/** Input to start first-device administrator enrollment (companion generates key & device signature; native broker runs SSH). */
+export const cloudFirstAdminBeginInputSchema = z.object({
+  endpointUrl: residentAdminEndpointUrlClientSchema.optional(),
+  caCertPem: z.string().min(1).optional(),
+  serverCertSha256: residentAdminSha256ClientSchema.optional(),
+  memberId: z.string().trim().min(1).max(128),
+  deviceLabel: z.string().trim().min(1).max(128).optional(),
+}).strict()
+
+/** Input accepted by `DesktopIm.beginFirstAdminCloudEnrollment`. */
+export type CloudFirstAdminBeginInput = z.input<typeof cloudFirstAdminBeginInputSchema>
+
+/** Output of beginning first-admin enrollment, handed directly to the native Rust admin broker. */
+export const cloudFirstAdminBeginResultSchema = z.object({
+  enrollmentId: z.uuid(),
+  challengeId: z.uuid(),
+  nonce: z.string().min(16),
+  tenantId: z.string().min(1),
+  organizationName: z.string().min(1),
+  memberId: z.string().min(1),
+  displayName: z.string().min(1),
+  deviceId: z.uuid(),
+  publicKeyFingerprint: z.string().regex(/^[0-9a-f]{64}$/),
+  signatureBase64: z.string().min(16),
+  expiresAt: z.string(),
+  endpointUrl: z.string().min(1),
+  caCertPem: z.string().nullable(),
+  serverCertSha256: z.string().nullable(),
+}).strict()
+
+/** Result handed to the native broker for SSH challenge verification and first-admin exchange. */
+export type CloudFirstAdminBeginResult = z.infer<typeof cloudFirstAdminBeginResultSchema>
+
+/** Input to persist ONLY the member device credential after the native broker exchanged the AdminSession into Rust RAM. */
+export const cloudSaveFirstAdminDeviceInputSchema = z.object({
+  enrollmentId: z.uuid(),
+  tenantId: z.string().min(1),
+  organizationName: z.string().min(1),
+  member: cloudOrgMemberClientSchema,
+  device: cloudOrgDeviceClientSchema,
+  deviceToken: z.string().min(1),
+  capabilities: linuxCapabilitiesClientSchema,
+}).strict()
+
+/** Input accepted by `DesktopIm.saveEnrolledFirstAdminDevice`. */
+export type CloudSaveFirstAdminDeviceInput = z.input<typeof cloudSaveFirstAdminDeviceInputSchema>
+
+/** Output of beginning an SSH administrator session challenge, handed to the native Rust admin broker. */
+export const cloudAdminChallengeBeginResultSchema = z.object({
+  challengeId: z.uuid(),
+  nonce: z.string().min(16),
+  tenantId: z.string().min(1),
+  memberId: z.string().min(1),
+  deviceId: z.uuid(),
+  publicKeyFingerprint: z.string().regex(/^[0-9a-f]{64}$/),
+  signatureBase64: z.string().min(16),
+  deviceToken: z.string().min(1),
+  endpointUrl: z.string().min(1),
+  caCertPem: z.string().nullable(),
+  serverCertSha256: z.string().nullable(),
+  expiresAt: z.string(),
+}).strict()
+
+/** Result handed to the native broker to obtain an in-memory `AdminSession`. */
+export type CloudAdminChallengeBeginResult = z.infer<typeof cloudAdminChallengeBeginResultSchema>
+
+/** One workspace file candidate returned for the interactive file picker and upload preview. */
+export const workspaceReleaseFileCandidateSchema = z.object({
+  relativePath: z.string().min(1),
+  bytes: z.number().int().nonnegative(),
+  sha256: z.string().regex(/^[0-9a-f]{64}$/).nullable(),
+  selectable: z.boolean(),
+  reason: z.string().optional(),
+}).strict()
+
+/** Workspace file candidate shown in the release file picker. */
+export type WorkspaceReleaseFileCandidate = z.infer<typeof workspaceReleaseFileCandidateSchema>
+
+/** Result of scanning a local workspace folder for candidate release files. */
+export const workspaceReleaseFileListResultSchema = z.object({
+  workspaceDir: z.string().min(1),
+  files: z.array(workspaceReleaseFileCandidateSchema),
+  truncated: z.boolean(),
+}).strict()
+
+/** Workspace file picker scan result. */
+export type WorkspaceReleaseFileListResult = z.infer<typeof workspaceReleaseFileListResultSchema>
+
+/** Input for submitting an immutable member publication request into the Linux durable inbox. */
+export const cloudPublicationRequestSubmitInputSchema = cloudPreflightInputSchema.extend({
+  submissionRequestId: z.string().trim().min(1).max(128).optional(),
+  audienceScope: cloudAudienceScopeSchema.default('narrow'),
+  organizationWideConfirmed: z.boolean().default(false),
+  baseActiveRevisionId: z.string().trim().min(1).max(128).optional(),
+}).strict()
+
+/** Input accepted by `DesktopIm.submitCloudPublicationRequest`. */
+export type CloudPublicationRequestSubmitInput = z.input<typeof cloudPublicationRequestSubmitInputSchema>
+
+/** Safe non-secret notification summary embedded inside each durable notification record. */
+export const cloudRequestNotificationSummaryClientSchema = z.object({
+  requestId: z.string().min(1),
+  applicantName: z.string().min(1),
+  employeeName: z.string().min(1),
+  revisionId: z.string().min(1),
+  requestedAudienceSummary: z.string().min(1),
+  desktopInboxPath: z.string().min(1),
+  decisionOutcome: z.enum(['approved', 'rejected']).optional(),
+  decisionReason: z.string().optional(),
+  activationOutcome: z.enum(['succeeded', 'failed']).optional(),
+  activationError: z.string().optional(),
+}).strict()
+
+/** Durable per-recipient Feishu notification record inside a publication request. */
+export const cloudRequestNotificationClientSchema = z.object({
+  notificationId: z.string().min(1),
+  eventKind: z.enum([
+    'approval_requested',
+    'decision_approved',
+    'decision_rejected',
+    'activation_succeeded',
+    'activation_failed',
+    'test_admin_dm',
+  ]),
+  recipientMemberId: z.string().min(1),
+  recipientDisplayName: z.string().min(1),
+  recipientRole: z.enum(['admin', 'author']),
+  recipientFeishuPerson: cloudFeishuPersonClientSchema.nullable().optional(),
+  providerIdempotencyKey: z.uuid(),
+  summary: cloudRequestNotificationSummaryClientSchema,
+  status: z.enum(['pending', 'retrying', 'sent', 'uncertain', 'unbound', 'ineligible', 'failed']),
+  attempts: z.number().int().nonnegative(),
+  nextAttemptAt: z.string().nullable(),
+  lastAttemptAt: z.string().nullable(),
+  lastError: z.string().nullable(),
+  providerMessageId: z.string().nullable(),
+  resolvedChatId: z.string().nullable(),
+  createdAt: z.string(),
+  sentAt: z.string().nullable(),
+}).strict()
+
+/** Structured diff summary between a candidate revision and the currently active revision. */
+export const cloudPublicationDiffSummaryClientSchema = z.object({
+  filesAdded: z.array(z.string()),
+  filesRemoved: z.array(z.string()),
+  filesChanged: z.array(z.string()),
+  toolsAdded: z.array(z.string()),
+  toolsRemoved: z.array(z.string()),
+  audienceChanged: z.boolean(),
+  previousAudienceSummary: z.string(),
+  requestedAudienceSummary: z.string(),
+}).strict()
+
+/** Server-backed publication request record displayed in Desktop inbox and lookup views. */
+export const cloudPublicationRequestClientSchema = z.object({
+  requestId: z.string().min(1),
+  submissionRequestId: z.string().min(1),
+  tenantId: z.string().min(1),
+  organizationName: z.string().min(1),
+  projectCode: z.string().min(1),
+  sourceKind: z.enum(['employee', 'standing_team']),
+  targetId: z.string().min(1),
+  targetName: z.string().min(1),
+  authorMemberId: z.string().min(1),
+  authorDisplayName: z.string().min(1),
+  authorDeviceId: z.uuid(),
+  candidateRevisionId: z.string().min(1),
+  manifestDigest: z.string().regex(/^[0-9a-f]{64}$/),
+  fileDigests: z.record(z.string().min(1), z.string().regex(/^[0-9a-f]{64}$/)),
+  audienceScope: cloudAudienceScopeSchema,
+  requestedAudience: z.object({
+    dmMode: z.enum(['verified_grant_only', 'disabled']),
+    groupReadable: z.boolean(),
+    groupDeliveryPolicy: z.enum(['dm_only', 'group_notice_and_dm', 'approved_snapshot_to_group']),
+    desiredGroupLabel: z.string().min(1).optional(),
+    approvers: z.array(cloudFeishuPersonClientSchema),
+    readers: z.array(cloudFeishuPersonClientSchema),
+  }).strict(),
+  requestedAudienceDigest: z.string().regex(/^[0-9a-f]{64}$/),
+  organizationWideConfirmed: z.boolean(),
+  baseActiveRevisionId: z.string().min(1),
+  diffSummary: cloudPublicationDiffSummaryClientSchema,
+  status: z.enum(['pending', 'approved', 'rejected', 'activated', 'activation_failed']),
+  decision: z.object({
+    outcome: z.enum(['approved', 'rejected']),
+    decidedByMemberId: z.string().min(1),
+    decidedByDisplayName: z.string().min(1),
+    decidedByDeviceId: z.uuid(),
+    decidedBySessionId: z.uuid(),
+    decidedAt: z.string(),
+    reason: z.string().nullable(),
+    activationRequestId: z.string().nullable(),
+    boundManifestDigest: z.string().regex(/^[0-9a-f]{64}$/),
+    boundAudienceDigest: z.string().regex(/^[0-9a-f]{64}$/),
+    boundAudienceScope: cloudAudienceScopeSchema,
+  }).strict().nullable(),
+  activation: z.object({
+    activationRequestId: z.string().min(1),
+    activatedByMemberId: z.string().min(1),
+    activatedAt: z.string(),
+    outcome: z.enum(['succeeded', 'failed']),
+    error: z.string().nullable(),
+    activeRevisionId: z.string().nullable(),
+    generation: z.number().int().nonnegative().nullable(),
+  }).strict().nullable(),
+  notifications: z.array(cloudRequestNotificationClientSchema),
+  createdAt: z.string(),
+  updatedAt: z.string(),
+}).strict()
+
+/** Server-backed publication request record. */
+export type CloudPublicationRequestClient = z.infer<typeof cloudPublicationRequestClientSchema>
+
+/** Result of submitting a publication request from Desktop. */
+export const cloudPublicationRequestSubmitResultSchema = z.object({
+  request: cloudPublicationRequestClientSchema,
+  revision: cloudDeploymentRevisionClientSchema,
+  validation: cloudValidationReportClientSchema,
+  idempotentReplay: z.boolean(),
+}).strict()
+
+/** Publication request submission result. */
+export type CloudPublicationRequestSubmitResult = z.infer<typeof cloudPublicationRequestSubmitResultSchema>
+
+/** Server-backed inbox snapshot returned to Desktop UI without requiring Feishu. */
+export const cloudPublicationInboxResultSchema = z.object({
+  tenantId: z.string().min(1),
+  organizationName: z.string().nullable(),
+  isHostAdmin: z.boolean(),
+  pendingCount: z.number().int().nonnegative(),
+  totalCount: z.number().int().nonnegative(),
+  requests: z.array(cloudPublicationRequestClientSchema),
+}).strict()
+
+/** Server-backed publication inbox result. */
+export type CloudPublicationInboxResult = z.infer<typeof cloudPublicationInboxResultSchema>

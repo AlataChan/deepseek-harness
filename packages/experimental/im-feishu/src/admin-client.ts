@@ -34,8 +34,23 @@ import {
   type CloudAuditLogEntry,
   type CloudFeishuListenerSnapshot,
   type DeploymentRevisionRecord,
+  type IngressNotificationDeliveryResult,
   type RedactedGroupBindingChallenge,
 } from './cloud-deployment-store.ts'
+import {
+  orgMemberRecordSchema,
+  pendingDeviceEnrollmentRecordSchema,
+  publicationAudienceScopeSchema,
+  publicationRequestRecordSchema,
+  redactedOrgDeviceSchema,
+  redactedOrgInvitationSchema,
+  type OrgMemberRecord,
+  type PendingDeviceEnrollmentRecord,
+  type PublicationAudienceScope,
+  type PublicationRequestRecord,
+  type RedactedOrgDevice,
+  type RedactedOrgInvitation,
+} from './cloud-org-schema.ts'
 import type { VerifiedPerson } from './person-identity.ts'
 import {
   participantRoomEndpointUrlSchema,
@@ -122,20 +137,27 @@ export class RemoteResidentAdminClient {
    */
   async probeCapabilities(
     clientProtocolVersions: readonly number[] = SUPPORTED_CLOUD_PUBLISH_PROTOCOL_VERSIONS,
-  ): Promise<{ readonly protocolVersion: number; readonly capabilities: LinuxCapabilityInventory }> {
+  ): Promise<{
+    readonly protocolVersion: number
+    readonly capabilities: LinuxCapabilityInventory
+    readonly organizationName: string
+  }> {
     const response = await this.postJson('/v1/admin/capabilities', {}, undefined)
     if (response.statusCode !== 200) {
       throw this.toError(response.statusCode, response.body, 'Capability probe rejected')
     }
     const rawCapabilities = isRecord(response.body) ? response.body.capabilities : undefined
     const capabilities = linuxCapabilityInventorySchema.parse(rawCapabilities)
+    const organizationName = isRecord(response.body) && typeof response.body.organizationName === 'string'
+      ? response.body.organizationName
+      : capabilities.tenantId
     const negotiated = negotiateCloudPublishProtocol(clientProtocolVersions, capabilities.protocolVersions)
     if (!negotiated.ok) {
       throw new ResidentAdminClientError(426, negotiated.code, negotiated.message, {
         remediation: negotiated.remediation,
       })
     }
-    return { protocolVersion: negotiated.protocolVersion, capabilities }
+    return { protocolVersion: negotiated.protocolVersion, capabilities, organizationName }
   }
 
   /**
@@ -455,6 +477,689 @@ export class RemoteResidentAdminClient {
       active: activeDeploymentStateSchema,
       revision: deploymentRevisionRecordSchema,
       idempotentReplay: z.boolean(),
+    }).strict().parse(response.body)
+  }
+
+  /**
+   * Begin first-device enrollment for a host-preassigned administrator (no Feishu required).
+   *
+   * @param input - Member ID, device label, Ed25519 public key PEM, and optional supported protocol versions.
+   * @returns Enrollment ID, single-use SSH challenge/nonce, and proof-of-possession challenge.
+   */
+  async beginFirstAdminEnrollment(input: {
+    readonly memberId: string
+    readonly deviceLabel?: string | undefined
+    readonly publicKeyPem: string
+    readonly clientProtocolVersions?: readonly number[] | undefined
+  }): Promise<{
+    readonly protocolVersion: number
+    readonly enrollmentId: string
+    readonly tenantId: string
+    readonly organizationName: string
+    readonly memberId: string
+    readonly displayName: string
+    readonly deviceId: string
+    readonly publicKeyFingerprint: string
+    readonly challengeId: string
+    readonly nonce: string
+    readonly proofChallenge: string
+    readonly expiresAt: string
+    readonly capabilities: LinuxCapabilityInventory
+  }> {
+    const clientVersions = input.clientProtocolVersions ?? SUPPORTED_CLOUD_PUBLISH_PROTOCOL_VERSIONS
+    await this.probeCapabilities(clientVersions)
+    const response = await this.postJson('/v1/org/enroll/first-admin/begin', {
+      memberId: input.memberId,
+      deviceLabel: input.deviceLabel ?? 'Octopus Desktop',
+      publicKeyPem: input.publicKeyPem,
+      clientProtocolVersions: [...clientVersions],
+    }, undefined)
+    if (response.statusCode !== 200) {
+      throw this.toError(response.statusCode, response.body, 'First-administrator enrollment begin failed')
+    }
+    return z.object({
+      protocolVersion: z.number().int().positive(),
+      enrollmentId: z.uuid(),
+      tenantId: z.string().min(1),
+      organizationName: z.string().min(1),
+      memberId: z.string().min(1),
+      displayName: z.string().min(1),
+      deviceId: z.uuid(),
+      publicKeyFingerprint: z.string().regex(/^[0-9a-f]{64}$/),
+      challengeId: z.uuid(),
+      nonce: z.string().min(16),
+      proofChallenge: z.string().min(16),
+      expiresAt: z.iso.datetime(),
+      capabilities: linuxCapabilityInventorySchema,
+    }).strict().parse(response.body)
+  }
+
+  /**
+   * Complete first-device administrator enrollment after restricted SSH verification and device key proof.
+   *
+   * @param input - Enrollment ID, verified SSH challenge ID, and Ed25519 signature over `proofChallenge`.
+   * @returns Enrolled member/device, persistent device token, and initial short-lived admin session.
+   */
+  async completeFirstAdminEnrollment(input: {
+    readonly enrollmentId: string
+    readonly challengeId: string
+    readonly signatureBase64: string
+  }): Promise<{
+    readonly tenantId: string
+    readonly organizationName: string
+    readonly member: OrgMemberRecord
+    readonly device: RedactedOrgDevice
+    readonly deviceToken: string
+    readonly adminSession: {
+      readonly sessionId: string
+      readonly sessionToken: string
+      readonly expiresAt: string
+      readonly grantGeneration: number
+      readonly registerGeneration: number
+    }
+    readonly capabilities: LinuxCapabilityInventory
+  }> {
+    const response = await this.postJson('/v1/org/enroll/first-admin/complete', input, undefined)
+    if (response.statusCode !== 200) {
+      throw this.toError(response.statusCode, response.body, 'First-administrator enrollment completion failed')
+    }
+    return z.object({
+      tenantId: z.string().min(1),
+      organizationName: z.string().min(1),
+      member: orgMemberRecordSchema,
+      device: redactedOrgDeviceSchema,
+      deviceToken: z.string().min(1),
+      adminSession: z.object({
+        sessionId: z.uuid(),
+        sessionToken: z.string().min(1),
+        expiresAt: z.iso.datetime(),
+        grantGeneration: z.number().int().positive(),
+        registerGeneration: z.number().int().positive(),
+      }).strict(),
+      capabilities: linuxCapabilityInventorySchema,
+    }).strict().parse(response.body)
+  }
+
+  /**
+   * Create a trusted member invitation as an SSH-verified administrator.
+   *
+   * @param adminSessionToken - Active SSH-verified HTTPS administration session token.
+   * @param input - Intended member ID, display name, authorized projects, optional TTL and Feishu identity.
+   * @returns Redacted invitation metadata and one-time invite code.
+   */
+  async createInvitation(adminSessionToken: string, input: {
+    readonly intendedMemberId: string
+    readonly intendedDisplayName: string
+    readonly authorizedProjects: readonly string[]
+    readonly ttlMs?: number | undefined
+    readonly intendedFeishuPerson?: VerifiedPerson | null | undefined
+  }): Promise<{ readonly invitation: RedactedOrgInvitation; readonly inviteCode: string }> {
+    const response = await this.postJson('/v1/org/invites/create', input, `Bearer ${adminSessionToken}`)
+    if (response.statusCode !== 200) {
+      throw this.toError(response.statusCode, response.body, 'Creating organization invitation failed')
+    }
+    return z.object({
+      invitation: redactedOrgInvitationSchema,
+      inviteCode: z.string().min(8),
+    }).strict().parse(response.body)
+  }
+
+  /**
+   * Inspect a trusted organization invitation before joining so Desktop displays verified org & user identity.
+   *
+   * @param inviteCode - Trusted invitation code.
+   * @returns Verified organization name, intended member ID/name, projects, status, and expiry.
+   */
+  async inspectInvitation(inviteCode: string): Promise<{
+    readonly inviteId: string
+    readonly tenantId: string
+    readonly organizationName: string
+    readonly intendedMemberId: string
+    readonly intendedDisplayName: string
+    readonly authorizedProjects: readonly string[]
+    readonly status: 'pending' | 'consumed' | 'revoked' | 'expired'
+    readonly expiresAt: string
+    readonly feishuPairingAvailable: boolean
+  }> {
+    const response = await this.postJson('/v1/org/invites/inspect', { inviteCode }, undefined)
+    if (response.statusCode !== 200) {
+      throw this.toError(response.statusCode, response.body, 'Inspecting organization invitation failed')
+    }
+    return z.object({
+      inviteId: z.uuid(),
+      tenantId: z.string().min(1),
+      organizationName: z.string().min(1),
+      intendedMemberId: z.string().min(1),
+      intendedDisplayName: z.string().min(1),
+      authorizedProjects: z.array(z.string().min(1)),
+      status: z.enum(['pending', 'consumed', 'revoked', 'expired']),
+      expiresAt: z.iso.datetime(),
+      feishuPairingAvailable: z.boolean(),
+    }).strict().parse(response.body)
+  }
+
+  /**
+   * Register a generated device key against a trusted invitation without consuming the invite yet.
+   *
+   * @param input - Invite code, device label, Ed25519 public key PEM, and optional protocol versions.
+   * @returns Pending enrollment ID, human verification code, and proof challenge.
+   */
+  async claimInvitation(input: {
+    readonly inviteCode: string
+    readonly deviceLabel?: string | undefined
+    readonly publicKeyPem: string
+    readonly clientProtocolVersions?: readonly number[] | undefined
+  }): Promise<{
+    readonly protocolVersion: number
+    readonly enrollmentId: string
+    readonly inviteId: string
+    readonly tenantId: string
+    readonly organizationName: string
+    readonly memberId: string
+    readonly displayName: string
+    readonly deviceId: string
+    readonly publicKeyFingerprint: string
+    readonly verificationCode: string
+    readonly proofChallenge: string
+    readonly expiresAt: string
+  }> {
+    const clientVersions = input.clientProtocolVersions ?? SUPPORTED_CLOUD_PUBLISH_PROTOCOL_VERSIONS
+    await this.probeCapabilities(clientVersions)
+    const response = await this.postJson('/v1/org/invites/claim', {
+      inviteCode: input.inviteCode,
+      deviceLabel: input.deviceLabel ?? 'Octopus Desktop',
+      publicKeyPem: input.publicKeyPem,
+      clientProtocolVersions: [...clientVersions],
+    }, undefined)
+    if (response.statusCode !== 200) {
+      throw this.toError(response.statusCode, response.body, 'Claiming organization invitation failed')
+    }
+    return z.object({
+      protocolVersion: z.number().int().positive(),
+      enrollmentId: z.uuid(),
+      inviteId: z.uuid(),
+      tenantId: z.string().min(1),
+      organizationName: z.string().min(1),
+      memberId: z.string().min(1),
+      displayName: z.string().min(1),
+      deviceId: z.uuid(),
+      publicKeyFingerprint: z.string().regex(/^[0-9a-f]{64}$/),
+      verificationCode: z.string().min(4),
+      proofChallenge: z.string().min(16),
+      expiresAt: z.iso.datetime(),
+    }).strict().parse(response.body)
+  }
+
+  /**
+   * Confirm a pending member device enrollment after out-of-band verification of the recipient and code.
+   *
+   * @param adminSessionToken - Active SSH-verified HTTPS administration session token.
+   * @param input - Pending enrollment ID and exact verification code.
+   * @returns Confirmed enrollment record.
+   */
+  async confirmMemberEnrollment(adminSessionToken: string, input: {
+    readonly enrollmentId: string
+    readonly verificationCode: string
+  }): Promise<PendingDeviceEnrollmentRecord> {
+    const response = await this.postJson('/v1/org/invites/confirm', input, `Bearer ${adminSessionToken}`)
+    if (response.statusCode !== 200) {
+      throw this.toError(response.statusCode, response.body, 'Confirming member device enrollment failed')
+    }
+    return z.object({ enrollment: pendingDeviceEnrollmentRecordSchema }).strict().parse(response.body).enrollment
+  }
+
+  /**
+   * Complete member device enrollment after confirmation and Ed25519 proof of private key possession.
+   *
+   * @param input - Pending enrollment ID and Ed25519 signature over `proofChallenge`.
+   * @returns Enrolled member, redacted device, persistent device token, and server capabilities.
+   */
+  async completeMemberEnrollment(input: {
+    readonly enrollmentId: string
+    readonly signatureBase64: string
+  }): Promise<{
+    readonly tenantId: string
+    readonly organizationName: string
+    readonly member: OrgMemberRecord
+    readonly device: RedactedOrgDevice
+    readonly deviceToken: string
+    readonly capabilities: LinuxCapabilityInventory
+  }> {
+    const response = await this.postJson('/v1/org/invites/complete', input, undefined)
+    if (response.statusCode !== 200) {
+      throw this.toError(response.statusCode, response.body, 'Completing member enrollment failed')
+    }
+    return z.object({
+      tenantId: z.string().min(1),
+      organizationName: z.string().min(1),
+      member: orgMemberRecordSchema,
+      device: redactedOrgDeviceSchema,
+      deviceToken: z.string().min(1),
+      capabilities: linuxCapabilityInventorySchema,
+    }).strict().parse(response.body)
+  }
+
+  /**
+   * Fetch authenticated member/organization status, live capabilities, and pending inbox count on reconnect.
+   *
+   * @param deviceToken - Active enrolled device bearer token (`dsh-dev...`).
+   * @returns Current organization membership, active revision summary, pending inbox count, and inventory.
+   */
+  async getOrgStatus(deviceToken: string): Promise<{
+    readonly tenantId: string
+    readonly organizationName: string
+    readonly memberId: string
+    readonly displayName: string
+    readonly role: 'member' | 'admin'
+    readonly isHostAdmin: boolean
+    readonly deviceId: string
+    readonly deviceLabel: string
+    readonly authorizedProjects: readonly string[]
+    readonly pendingCount: number
+    readonly activeRevisionId: string
+    readonly activeGeneration: number
+    readonly activeIngressEnabled: boolean
+    readonly capabilities: LinuxCapabilityInventory
+  }> {
+    const response = await this.postJson('/v1/org/status', {}, `Bearer ${deviceToken}`)
+    if (response.statusCode !== 200) {
+      throw this.toError(response.statusCode, response.body, 'Fetching organization status failed')
+    }
+    return z.object({
+      tenantId: z.string().min(1),
+      organizationName: z.string().min(1),
+      memberId: z.string().min(1),
+      displayName: z.string().min(1),
+      role: z.enum(['member', 'admin']),
+      isHostAdmin: z.boolean(),
+      deviceId: z.uuid(),
+      deviceLabel: z.string().min(1),
+      authorizedProjects: z.array(z.string().min(1)),
+      pendingCount: z.number().int().nonnegative(),
+      activeRevisionId: z.string().min(1),
+      activeGeneration: z.number().int().nonnegative(),
+      activeIngressEnabled: z.boolean(),
+      capabilities: linuxCapabilityInventorySchema,
+    }).strict().parse(response.body)
+  }
+
+  /**
+   * Fetch the role-scoped organization member, device, pending enrollment, and invitation directory.
+   *
+   * @param deviceToken - Active enrolled device bearer token.
+   * @returns Role-scoped directory snapshot.
+   */
+  async listOrgDirectory(deviceToken: string): Promise<{
+    readonly tenantId: string
+    readonly organizationName: string
+    readonly isHostAdmin: boolean
+    readonly members: readonly OrgMemberRecord[]
+    readonly devices: readonly RedactedOrgDevice[]
+    readonly pendingEnrollments: readonly PendingDeviceEnrollmentRecord[]
+    readonly invitations: readonly RedactedOrgInvitation[]
+  }> {
+    const response = await this.postJson('/v1/org/directory', {}, `Bearer ${deviceToken}`)
+    if (response.statusCode !== 200) {
+      throw this.toError(response.statusCode, response.body, 'Listing organization directory failed')
+    }
+    return z.object({
+      tenantId: z.string().min(1),
+      organizationName: z.string().min(1),
+      isHostAdmin: z.boolean(),
+      members: z.array(orgMemberRecordSchema),
+      devices: z.array(redactedOrgDeviceSchema),
+      pendingEnrollments: z.array(pendingDeviceEnrollmentRecordSchema),
+      invitations: z.array(redactedOrgInvitationSchema),
+    }).strict().parse(response.body)
+  }
+
+  /**
+   * Begin an SSH challenge for an enrolled administrator device to obtain a short-lived admin session.
+   *
+   * @param deviceToken - Active enrolled device bearer token.
+   * @returns Single-use SSH challenge parameters.
+   */
+  async beginAdminSessionChallenge(deviceToken: string): Promise<{
+    readonly challengeId: string
+    readonly tenantId: string
+    readonly memberId: string
+    readonly deviceId: string
+    readonly publicKeyFingerprint: string
+    readonly nonce: string
+    readonly proofChallenge: string
+    readonly expiresAt: string
+  }> {
+    const response = await this.postJson('/v1/org/admin-session/begin', {}, `Bearer ${deviceToken}`)
+    if (response.statusCode !== 200) {
+      throw this.toError(response.statusCode, response.body, 'Starting SSH administrator verification challenge failed')
+    }
+    return z.object({
+      challengeId: z.uuid(),
+      tenantId: z.string().min(1),
+      memberId: z.string().min(1),
+      deviceId: z.uuid(),
+      publicKeyFingerprint: z.string().regex(/^[0-9a-f]{64}$/),
+      nonce: z.string().min(16),
+      proofChallenge: z.string().min(16),
+      expiresAt: z.iso.datetime(),
+    }).strict().parse(response.body)
+  }
+
+  /**
+   * Exchange a host-SSH-verified challenge and device key signature for a short-lived HTTPS admin session.
+   *
+   * @param deviceToken - Active enrolled device bearer token.
+   * @param input - Verified challenge ID and Ed25519 signature over `proofChallenge`.
+   * @returns Short-lived revocable HTTPS admin session credential.
+   */
+  async exchangeAdminSession(deviceToken: string, input: {
+    readonly challengeId: string
+    readonly signatureBase64: string
+  }): Promise<{
+    readonly sessionId: string
+    readonly sessionToken: string
+    readonly tenantId: string
+    readonly memberId: string
+    readonly deviceId: string
+    readonly sshPrincipal: string
+    readonly grantGeneration: number
+    readonly registerGeneration: number
+    readonly expiresAt: string
+  }> {
+    const response = await this.postJson('/v1/org/admin-session/exchange', input, `Bearer ${deviceToken}`)
+    if (response.statusCode !== 200) {
+      throw this.toError(response.statusCode, response.body, 'Exchanging SSH challenge for admin session failed')
+    }
+    return z.object({
+      sessionId: z.uuid(),
+      sessionToken: z.string().min(1),
+      tenantId: z.string().min(1),
+      memberId: z.string().min(1),
+      deviceId: z.uuid(),
+      sshPrincipal: z.string().min(1),
+      grantGeneration: z.number().int().positive(),
+      registerGeneration: z.number().int().positive(),
+      expiresAt: z.iso.datetime(),
+    }).strict().parse(response.body)
+  }
+
+  /**
+   * Revoke one of the authenticated member's own devices while leaving other devices usable.
+   *
+   * @param deviceToken - Active enrolled device bearer token.
+   * @param deviceId - Target device UUID owned by the authenticated member.
+   * @param reason - Optional revocation reason.
+   * @returns Revoked device record.
+   */
+  async revokeOwnDevice(deviceToken: string, deviceId: string, reason?: string): Promise<RedactedOrgDevice> {
+    const response = await this.postJson(
+      '/v1/org/devices/revoke-self',
+      reason === undefined ? { deviceId } : { deviceId, reason },
+      `Bearer ${deviceToken}`,
+    )
+    if (response.statusCode !== 200) {
+      throw this.toError(response.statusCode, response.body, 'Revoking own device failed')
+    }
+    return z.object({ device: redactedOrgDeviceSchema }).strict().parse(response.body).device
+  }
+
+  /**
+   * Revoke a single device as an SSH-verified administrator.
+   *
+   * @param adminSessionToken - Active SSH-verified HTTPS administration session token.
+   * @param deviceId - Target device UUID.
+   * @param reason - Optional revocation reason.
+   * @returns Revoked device record.
+   */
+  async revokeDeviceAsAdmin(adminSessionToken: string, deviceId: string, reason?: string): Promise<RedactedOrgDevice> {
+    const response = await this.postJson(
+      '/v1/org/devices/revoke',
+      reason === undefined ? { deviceId } : { deviceId, reason },
+      `Bearer ${adminSessionToken}`,
+    )
+    if (response.statusCode !== 200) {
+      throw this.toError(response.statusCode, response.body, 'Revoking organization device failed')
+    }
+    return z.object({ device: redactedOrgDeviceSchema }).strict().parse(response.body).device
+  }
+
+  /**
+   * Remove an organization member as an SSH-verified administrator, invalidating all their devices.
+   *
+   * @param adminSessionToken - Active SSH-verified HTTPS administration session token.
+   * @param memberId - Member ID to remove.
+   * @param reason - Optional removal reason.
+   * @returns Removed member record and invalidated device IDs.
+   */
+  async removeMemberAsAdmin(adminSessionToken: string, memberId: string, reason?: string): Promise<{
+    readonly member: OrgMemberRecord
+    readonly revokedDeviceIds: readonly string[]
+  }> {
+    const response = await this.postJson(
+      '/v1/org/members/remove',
+      reason === undefined ? { memberId } : { memberId, reason },
+      `Bearer ${adminSessionToken}`,
+    )
+    if (response.statusCode !== 200) {
+      throw this.toError(response.statusCode, response.body, 'Removing organization member failed')
+    }
+    return z.object({
+      member: orgMemberRecordSchema,
+      revokedDeviceIds: z.array(z.uuid()),
+    }).strict().parse(response.body)
+  }
+
+  /**
+   * Request independent Linux manifest validation as an enrolled organization member.
+   *
+   * @param deviceToken - Active enrolled device bearer token.
+   * @param manifest - Portable release manifest.
+   * @returns Independent Linux validation report.
+   */
+  async validateManifestAsMember(deviceToken: string, manifest: CloudReleaseManifest): Promise<CloudReleaseValidationReport> {
+    const response = await this.postJson('/v1/org/validate', { manifest }, `Bearer ${deviceToken}`)
+    if (response.statusCode !== 200) {
+      throw this.toError(response.statusCode, response.body, 'Linux manifest validation failed')
+    }
+    const body = isRecord(response.body) ? response.body.validation : undefined
+    return cloudReleaseValidationReportSchema.parse(body)
+  }
+
+  /**
+   * Submit an employee or supported standing team revision for organization approval.
+   *
+   * @param deviceToken - Active enrolled device bearer token.
+   * @param input - Submission request ID, manifest, verified file bytes, audience scope, and confirmation flag.
+   * @returns Persisted request record, staged revision, validation report, and idempotency flag.
+   */
+  async submitPublicationRequest(deviceToken: string, input: {
+    readonly submissionRequestId: string
+    readonly manifest: CloudReleaseManifest
+    readonly files: ReadonlyMap<string, Buffer>
+    readonly audienceScope?: PublicationAudienceScope | undefined
+    readonly organizationWideConfirmed?: boolean | undefined
+    readonly baseActiveRevisionId?: string | undefined
+  }): Promise<{
+    readonly request: PublicationRequestRecord
+    readonly revision: DeploymentRevisionRecord
+    readonly validation: CloudReleaseValidationReport
+    readonly idempotentReplay: boolean
+  }> {
+    const encodedFiles = Array.from(input.files.entries()).map(([relativePath, buffer]) => ({
+      relativePath,
+      contentBase64: buffer.toString('base64'),
+    }))
+    const response = await this.postJson('/v1/org/requests/submit', {
+      submissionRequestId: input.submissionRequestId,
+      manifest: input.manifest,
+      files: encodedFiles,
+      ...(input.audienceScope !== undefined ? { audienceScope: input.audienceScope } : {}),
+      ...(input.organizationWideConfirmed !== undefined ? { organizationWideConfirmed: input.organizationWideConfirmed } : {}),
+      ...(input.baseActiveRevisionId !== undefined ? { baseActiveRevisionId: input.baseActiveRevisionId } : {}),
+    }, `Bearer ${deviceToken}`)
+    if (response.statusCode !== 200) {
+      throw this.toError(response.statusCode, response.body, 'Submitting cloud publication request failed')
+    }
+    return z.object({
+      request: publicationRequestRecordSchema,
+      revision: deploymentRevisionRecordSchema,
+      validation: cloudReleaseValidationReportSchema,
+      idempotentReplay: z.boolean(),
+    }).strict().parse(response.body)
+  }
+
+  /**
+   * List visible publication requests from the server-backed Linux inbox.
+   *
+   * @param deviceToken - Active enrolled device bearer token.
+   * @param filter - Optional status filter or search query (including request ID lookup).
+   * @returns Pending count, host-admin indicator, and matching request records.
+   */
+  async listPublicationRequests(
+    deviceToken: string,
+    filter?: { readonly status?: PublicationRequestRecord['status'] | undefined; readonly query?: string | undefined },
+  ): Promise<{
+    readonly pendingCount: number
+    readonly isHostAdmin: boolean
+    readonly requests: readonly PublicationRequestRecord[]
+  }> {
+    const response = await this.postJson('/v1/org/requests/list', filter ?? {}, `Bearer ${deviceToken}`)
+    if (response.statusCode !== 200) {
+      throw this.toError(response.statusCode, response.body, 'Listing cloud approval inbox failed')
+    }
+    return z.object({
+      pendingCount: z.number().int().nonnegative(),
+      isHostAdmin: z.boolean(),
+      requests: z.array(publicationRequestRecordSchema),
+    }).strict().parse(response.body)
+  }
+
+  /**
+   * Fetch one publication request by exact request ID.
+   *
+   * @param deviceToken - Active enrolled device bearer token.
+   * @param requestId - Exact request ID from the inbox or Feishu reminder DM.
+   * @returns Publication request record.
+   */
+  async getPublicationRequest(deviceToken: string, requestId: string): Promise<PublicationRequestRecord> {
+    const response = await this.postJson('/v1/org/requests/get', { requestId }, `Bearer ${deviceToken}`)
+    if (response.statusCode !== 200) {
+      throw this.toError(response.statusCode, response.body, 'Looking up publication request failed')
+    }
+    return z.object({ request: publicationRequestRecordSchema }).strict().parse(response.body).request
+  }
+
+  /**
+   * Approve or reject a pending publication request bound to its exact candidate revision,
+   * manifest digest, and audience using an active SSH-verified admin session.
+   *
+   * @param adminSessionToken - Active SSH-verified HTTPS administration session token.
+   * @param input - Exact bound decision payload.
+   * @returns Stored decision result, concurrent loser flag, and optional activation state.
+   */
+  async decidePublicationRequest(adminSessionToken: string, input: {
+    readonly requestId: string
+    readonly decision: 'approve' | 'reject'
+    readonly expectedCandidateRevisionId: string
+    readonly expectedManifestDigest: string
+    readonly expectedAudienceDigest: string
+    readonly expectedAudienceScope: PublicationAudienceScope
+    readonly expectedBaseActiveRevisionId?: string | undefined
+    readonly reason?: string | undefined
+    readonly enableIngress?: boolean | undefined
+    readonly autoActivate?: boolean | undefined
+  }): Promise<{
+    readonly alreadyDecided: boolean
+    readonly request: PublicationRequestRecord
+    readonly active?: ActiveDeploymentState | undefined
+    readonly revision?: DeploymentRevisionRecord | undefined
+  }> {
+    const response = await this.postJson('/v1/org/requests/decide', input, `Bearer ${adminSessionToken}`)
+    if (response.statusCode !== 200) {
+      throw this.toError(response.statusCode, response.body, 'Recording publication decision failed')
+    }
+    return z.object({
+      alreadyDecided: z.boolean(),
+      request: publicationRequestRecordSchema,
+      active: activeDeploymentStateSchema.optional(),
+      revision: deploymentRevisionRecordSchema.optional(),
+    }).strict().parse(response.body)
+  }
+
+  /**
+   * Activate a previously approved publication request with an active SSH-verified admin session.
+   *
+   * @param adminSessionToken - Active SSH-verified HTTPS administration session token.
+   * @param input - Request ID and optional ingress enable flag.
+   * @returns Updated request record, active state, revision, and idempotency flag.
+   */
+  async activateApprovedRequest(adminSessionToken: string, input: {
+    readonly requestId: string
+    readonly enableIngress?: boolean | undefined
+  }): Promise<{
+    readonly request: PublicationRequestRecord
+    readonly active?: ActiveDeploymentState | undefined
+    readonly revision?: DeploymentRevisionRecord | undefined
+    readonly idempotentReplay: boolean
+  }> {
+    const response = await this.postJson('/v1/org/requests/activate', input, `Bearer ${adminSessionToken}`)
+    if (response.statusCode !== 200) {
+      throw this.toError(response.statusCode, response.body, 'Activating approved publication request failed')
+    }
+    return z.object({
+      request: publicationRequestRecordSchema,
+      active: activeDeploymentStateSchema.optional(),
+      revision: deploymentRevisionRecordSchema.optional(),
+      idempotentReplay: z.boolean(),
+    }).strict().parse(response.body)
+  }
+
+  /**
+   * Check whether the authenticated member is permitted by the approved audience of a published revision.
+   *
+   * @param deviceToken - Active enrolled device bearer token.
+   * @param input - Optional revision ID and private-task requester member ID.
+   * @returns Allowed revision access summary (throws `ResidentAdminClientError` 403 `AUDIENCE_DENIED` when denied).
+   */
+  async checkRevisionAccess(deviceToken: string, input?: {
+    readonly revisionId?: string | undefined
+    readonly requesterMemberId?: string | undefined
+  }): Promise<{
+    readonly allowed: true
+    readonly revisionId: string
+    readonly audienceScope: PublicationAudienceScope
+  }> {
+    const response = await this.postJson('/v1/org/deployments/check-access', input ?? {}, `Bearer ${deviceToken}`)
+    if (response.statusCode !== 200) {
+      throw this.toError(response.statusCode, response.body, 'Revision audience access denied')
+    }
+    return z.object({
+      access: z.object({
+        allowed: z.literal(true),
+        revisionId: z.string().min(1),
+        audienceScope: publicationAudienceScopeSchema,
+      }).strict(),
+    }).strict().parse(response.body).access
+  }
+
+  /**
+   * Trigger a test private Feishu DM reminder to the authenticated administrator during setup.
+   *
+   * @param adminSessionToken - Active SSH-verified HTTPS administration session token.
+   * @returns Live delivery outcome returned by ingress.
+   */
+  async sendTestAdminDm(adminSessionToken: string): Promise<IngressNotificationDeliveryResult> {
+    const response = await this.postJson('/v1/org/notifications/test-dm', {}, `Bearer ${adminSessionToken}`)
+    if (response.statusCode !== 200) {
+      throw this.toError(response.statusCode, response.body, 'Sending test administrator DM failed')
+    }
+    return z.object({
+      eventId: z.string().min(1),
+      status: z.enum(['sent', 'uncertain', 'unbound', 'ineligible', 'failed']),
+      retryable: z.boolean().optional(),
+      providerMessageId: z.string().min(1).nullable().optional(),
+      resolvedChatId: z.string().min(1).nullable().optional(),
+      error: z.string().nullable().optional(),
     }).strict().parse(response.body)
   }
 

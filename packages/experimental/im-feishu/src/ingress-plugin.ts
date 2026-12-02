@@ -39,7 +39,9 @@ import {
   IngressDeploymentRouteStore,
   IngressRouteIpcServer,
   ingressDeploymentRouteDomainSpec,
+  type IngressNotificationDeliveryHooks,
 } from './ingress-route-state.ts'
+import { FeishuAmbiguousTimeoutError, FeishuOutboundError } from './feishu-outbound.ts'
 import {
   OWNER_NOTICE_CAPABILITY_VERSION,
   OwnerNoticeDispatcher,
@@ -103,6 +105,7 @@ function deferTenantPass(error: unknown, isBusy: (error: unknown) => boolean): b
 export interface ImIngressExternalFixture {
   readonly feishu?: FeishuTransportDependencies | undefined
   readonly dingtalk?: DingTalkTransportDependencies | undefined
+  readonly reconcileNotification?: IngressNotificationDeliveryHooks['reconcileByIdempotencyKey']
 }
 
 declare module '@deepseek-ai/cordis' {
@@ -201,6 +204,7 @@ export interface IngressPluginDependencies {
   readonly clientFactory?: TenantIpcClientFactory | undefined
   readonly feishu?: FeishuTransportDependencies | undefined
   readonly dingtalk?: DingTalkTransportDependencies | undefined
+  readonly reconcileNotification?: IngressNotificationDeliveryHooks['reconcileByIdempotencyKey']
 }
 
 /**
@@ -456,6 +460,53 @@ export async function apply(ctx: Context, rawConfig: IngressPluginRawConfig,
         }
       },
     })
+    const notificationSender = feishuChannel ?? deps.ownerNoticeSender
+    if (notificationSender) {
+      deploymentRouteStore.setNotificationDeliveryHooks({
+        resolveRecipientDmChat: async (query) => {
+          const bindings = storage.listBindings().filter(row => row.targetTenantId === query.tenantId)
+          const targetPerson = query.recipientFeishuPerson
+          const matchByPerson = targetPerson
+            ? bindings.find(row =>
+              row.appId === targetPerson.appId
+              && row.tenantId === targetPerson.tenantId
+              && row.senderId === targetPerson.value)
+            : undefined
+          const matchByMember = bindings.find(row => row.operatorId === query.recipientMemberId)
+          const matched = matchByPerson ?? matchByMember
+          if (!matched) {
+            return { status: 'unbound', reason: `No verified private Feishu DM binding for recipient '${query.recipientMemberId}'` }
+          }
+          if (matched.revokedAt !== null) {
+            return { status: 'ineligible', reason: `Private Feishu DM binding for '${query.recipientMemberId}' was revoked on ingress` }
+          }
+          return { status: 'bound', chatId: matched.chatId }
+        },
+        sendPrivateDm: async (input) => {
+          try {
+            const sent = await notificationSender.sendTextMessage({
+              chatId: input.chatId,
+              text: input.text,
+              uuid: input.providerIdempotencyKey,
+            })
+            return { status: 'sent', providerMessageId: sent.messageId }
+          } catch (error) {
+            if (error instanceof FeishuAmbiguousTimeoutError) {
+              return { status: 'uncertain', error: error.message }
+            }
+            if (error instanceof FeishuOutboundError) {
+              const retryable = error.code === undefined || error.code >= 500 || error.code === 429
+              return { status: 'failed', retryable, error: error.message }
+            }
+            return {
+              status: 'uncertain',
+              error: error instanceof Error ? error.message : 'Ambiguous Feishu DM send failure',
+            }
+          }
+        },
+        reconcileByIdempotencyKey: deps.reconcileNotification ?? externalFixture?.reconcileNotification,
+      })
+    }
     const sender = builtTransport.sender
     if (!sender) throw new Error('No configured platform reply sender')
     const { projectGroup, audienceLookup, privateDmVerifier } = builtTransport

@@ -827,8 +827,10 @@ dependencies = [
 name = "dsh-desktop"
 version = "0.1.2-rc.3"
 dependencies = [
+ "base64 0.22.1",
  "dunce",
  "hex",
+ "libc",
  "percent-encoding",
  "serde",
  "serde_json",

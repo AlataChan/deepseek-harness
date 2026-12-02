@@ -43,6 +43,14 @@ import {
   CloudDeploymentStore,
   cloudDeploymentDomainSpec,
 } from './cloud-deployment-store.ts'
+import { AdminControlIpcServer } from './admin-register.ts'
+import {
+  DEFAULT_ADMIN_SESSION_TTL_MS,
+  DEFAULT_NOTIFICATION_RETRY_DELAYS_MS,
+  DEFAULT_SSH_CHALLENGE_TTL_MS,
+  MAX_ADMIN_SESSION_TTL_MS,
+  MIN_ADMIN_SESSION_TTL_MS,
+} from './cloud-org-schema.ts'
 import {
   ResidentAdminTlsServer,
   residentAdminTlsConfigSchema,
@@ -230,6 +238,24 @@ export const runtimePluginConfigSchema = z.object({
     ingressRouteTrustedUid: z.number().int().nonnegative().optional(),
     /** Expected tenant GID granted group access (`0660`) to the route IPC socket. */
     ingressRouteTrustedGid: z.number().int().nonnegative().optional(),
+    /** Host-owned per-tenant administrator register JSON path (read-only for tenant runtime). */
+    adminRegisterPath: z.string().min(1).optional(),
+    /** Enforce non-group/world-writable POSIX permissions on `adminRegisterPath`. */
+    enforceRegisterPermissions: z.boolean().default(false),
+    /** Display name of the organization when no host register has been read yet. */
+    organizationName: z.string().min(1).optional(),
+    /** Permissioned local Unix socket for host SSH challenge verification and IT revocation fencing. */
+    adminControlSocketPath: z.string().min(1).optional(),
+    /** POSIX mode (`0o600` or `0o660`) for `adminControlSocketPath`. */
+    adminControlSocketMode: z.union([z.literal(0o600), z.literal(0o660)]).default(0o660),
+    /** Validated lifetime in milliseconds for short-lived SSH-verified HTTPS administration sessions. */
+    adminSessionTtlMs: z.number().int().min(MIN_ADMIN_SESSION_TTL_MS).max(MAX_ADMIN_SESSION_TTL_MS).default(DEFAULT_ADMIN_SESSION_TTL_MS),
+    /** Validated lifetime in milliseconds for single-use SSH challenges. */
+    sshChallengeTtlMs: z.number().int().min(5_000).max(15 * 60_000).default(DEFAULT_SSH_CHALLENGE_TTL_MS),
+    /** Validated bounded retry backoff schedule in milliseconds for pending request notifications. */
+    notificationRetryDelaysMs: z.array(z.number().int().min(0).max(3_600_000)).max(16).default([...DEFAULT_NOTIFICATION_RETRY_DELAYS_MS]),
+    /** Polling interval in milliseconds for resuming pending/retrying publication notifications. */
+    notificationPollIntervalMs: z.number().int().min(100).max(60_000).default(2_000),
   }).strict().superRefine((admin, ctx) => {
     const policyFields = [
       admin.ingressRouteSocketRoot,
@@ -348,6 +374,9 @@ export async function apply(ctx: Context, rawConfig: RuntimePluginRawConfig): Pr
   let server: TenantIpcServer | undefined
   let roomTlsServer: ParticipantRoomTlsServer | undefined
   let adminTlsServer: ResidentAdminTlsServer | undefined
+  let adminControlServer: AdminControlIpcServer | undefined
+  let notificationWorkerAbort: AbortController | undefined
+  let notificationWorkerPromise: Promise<void> | undefined
   let runtime: TenantRuntimeService | undefined
   let scheduledController: ScheduledDispatchController | undefined
   let provider: TenantAgentSessionProvider | undefined
@@ -365,6 +394,9 @@ export async function apply(ctx: Context, rawConfig: RuntimePluginRawConfig): Pr
       if (questions) drains.push(questions.close())
       if (roomTlsServer) drains.push(roomTlsServer.close())
       if (adminTlsServer) drains.push(adminTlsServer.close())
+      if (adminControlServer) drains.push(adminControlServer.close())
+      if (notificationWorkerAbort) notificationWorkerAbort.abort()
+      if (notificationWorkerPromise) drains.push(notificationWorkerPromise)
       if (session) drains.push(session.close())
       if (server) drains.push(server.close())
       let disconnectError: unknown
@@ -1000,6 +1032,7 @@ export async function apply(ctx: Context, rawConfig: RuntimePluginRawConfig): Pr
           ingressRouteSocketPolicy,
         )
         : undefined
+      let wakeNotificationWorker = (): void => {}
       deploymentStore = await CloudDeploymentStore.open({
         domain: await facility.open(cloudDeploymentDomainSpec),
         stateDirectory: config.stateDirectory,
@@ -1029,6 +1062,13 @@ export async function apply(ctx: Context, rawConfig: RuntimePluginRawConfig): Pr
         },
         ...(config.operatorIds[0] !== undefined ? { defaultOperatorId: config.operatorIds[0] } : {}),
         ...(ingressCoordinator !== undefined ? { ingressCoordinator } : {}),
+        ...(adminConfig.adminRegisterPath !== undefined ? { adminRegisterPath: adminConfig.adminRegisterPath } : {}),
+        enforceRegisterPermissions: adminConfig.enforceRegisterPermissions,
+        ...(adminConfig.organizationName !== undefined ? { organizationName: adminConfig.organizationName } : {}),
+        adminSessionTtlMs: adminConfig.adminSessionTtlMs,
+        sshChallengeTtlMs: adminConfig.sshChallengeTtlMs,
+        notificationRetryDelaysMs: adminConfig.notificationRetryDelaysMs,
+        onPublicationNotificationPending: () => { wakeNotificationWorker() },
         onActiveRevisionChanged: (state, revision) => {
           service.applyActiveDeploymentRevision(state, revision)
         },
@@ -1055,6 +1095,58 @@ export async function apply(ctx: Context, rawConfig: RuntimePluginRawConfig): Pr
         deploymentStore.currentActiveState(),
         deploymentStore.currentActiveRevision(),
       )
+      if (adminConfig.adminControlSocketPath !== undefined) {
+        adminControlServer = new AdminControlIpcServer(
+          adminConfig.adminControlSocketPath,
+          config.tenantId,
+          deploymentStore,
+          adminConfig.adminControlSocketMode,
+        )
+        await adminControlServer.listen()
+      }
+      // Resume durable pending/retrying/uncertain publication notifications immediately after startup and on wakes.
+      const boundStore = deploymentStore
+      const workerAbort = new AbortController()
+      notificationWorkerAbort = workerAbort
+      let pendingWake: (() => void) | undefined
+      wakeNotificationWorker = () => {
+        const resolveWake = pendingWake
+        pendingWake = undefined
+        resolveWake?.()
+      }
+      const runNotificationPass = async () => {
+        try {
+          await boundStore.processPendingNotifications()
+        } catch (error) {
+          if (!workerAbort.signal.aborted) {
+            ctx.logger.warn('Cloud publication notification pass failed', error)
+          }
+        }
+      }
+      await runNotificationPass()
+      notificationWorkerPromise = (async () => {
+        while (!workerAbort.signal.aborted) {
+          await new Promise<void>((resolveWait) => {
+            const timer = setTimeout(() => {
+              pendingWake = undefined
+              resolveWait()
+            }, adminConfig.notificationPollIntervalMs)
+            const onAbort = () => {
+              clearTimeout(timer)
+              pendingWake = undefined
+              resolveWait()
+            }
+            workerAbort.signal.addEventListener('abort', onAbort, { once: true })
+            pendingWake = () => {
+              clearTimeout(timer)
+              workerAbort.signal.removeEventListener('abort', onAbort)
+              resolveWait()
+            }
+          })
+          if (workerAbort.signal.aborted) break
+          await runNotificationPass()
+        }
+      })()
       adminTlsServer = new ResidentAdminTlsServer({
         host: adminConfig.host,
         port: adminConfig.port,

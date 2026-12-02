@@ -1,5 +1,6 @@
 //! Shared desktop-shell logic used by the Tauri window and the carrier harness.
 
+pub mod admin_broker;
 pub mod app;
 pub mod bundle_cache;
 pub mod carrier;
@@ -8,6 +9,12 @@ pub mod record;
 pub mod runtime;
 pub mod shell;
 
+pub use admin_broker::{
+    AdminBroker, AdminBrokerApiRequestArgs, AdminBrokerApiResponse, AdminConfirmationSpec,
+    AdminIsolationStatus, ExchangeAdminSessionArgs, ExchangeAdminSessionResult,
+    RedactedAdminSessionInfo, SshHostKeyProbeResult, SshInstallArgs, SshInstallResult,
+    SshVerifyChallengeArgs, SshVerifyChallengeResult, TrustSshHostKeyArgs,
+};
 pub use app::run;
 pub use bundle_cache::{asset_src, cache_bundle, BundleCacheRequest, CachedBundle};
 pub use carrier::{spawn_companion, CarrierChild, CarrierEvent, ShutdownOutcome};
@@ -176,7 +183,7 @@ mod spec_tests {
     }
 
     #[test]
-    fn registered_commands_are_exactly_the_six_shell_commands() {
+    fn registered_commands_match_shell_and_admin_broker_contract() {
         let app = include_str!("app.rs");
         let harness = include_str!("bin/carrier-harness.rs");
         for command in [
@@ -186,6 +193,16 @@ mod spec_tests {
             "carrier_open",
             "carrier_send",
             "cache_bundle",
+            "admin_broker_isolation_status",
+            "admin_broker_session_status",
+            "admin_broker_clear_session",
+            "admin_broker_ssh_host_key_probe",
+            "admin_broker_ssh_trust_host_key",
+            "admin_broker_ssh_verify_challenge",
+            "admin_broker_exchange_admin_session",
+            "admin_broker_privileged_request",
+            "admin_broker_admin_api",
+            "admin_broker_ssh_install",
         ] {
             assert!(app.contains(command), "{command} missing from app.rs");
             assert!(
@@ -201,6 +218,7 @@ mod spec_tests {
     #[test]
     fn every_desktop_child_process_hides_its_console() {
         for (name, source) in [
+            ("admin_broker.rs", include_str!("admin_broker.rs")),
             ("carrier.rs", include_str!("carrier.rs")),
             ("runtime.rs", include_str!("runtime.rs")),
             ("shell.rs", include_str!("shell.rs")),

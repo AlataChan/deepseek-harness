@@ -46,6 +46,11 @@ import {
   CloudDeploymentStore,
   cloudDeploymentDomainSpec,
 } from '../src/cloud-deployment-store.ts'
+import { initAdminRegister } from '../src/admin-register.ts'
+import {
+  generateDeviceKeyPair,
+  signDeviceProof,
+} from '../src/cloud-org-schema.ts'
 import { ResidentAdminTlsServer } from '../src/admin-tls.ts'
 import { RemoteResidentAdminClient } from '../src/admin-client.ts'
 import {
@@ -124,6 +129,109 @@ async function makeWorkspace(root: string, content = '# Project Guidelines\nRule
   return ws
 }
 
+const TEST_ADMIN_MEMBER_ID = 'mem-b-admin'
+const TEST_ADMIN_SSH_PRINCIPAL = 'admin-ssh-principal'
+const TEST_ADMIN_AUTHORIZED_PROJECTS = [
+  'proj-a', 'proj-real', 'proj-b1', 'proj-wired', 'proj-gw', 'proj-b3',
+  'proj-unc', 'proj-mg', 'proj-repub', 'proj-rev', 'proj-rel', 'proj-appr',
+] as const
+
+async function initTestRegister(dir: string, tenantId: string, nowIso?: string): Promise<string> {
+  const registerPath = join(dir, `admin-register-${tenantId}.json`)
+  const fixedNow = nowIso ? Date.parse(nowIso) : undefined
+  await initAdminRegister({
+    registerPath,
+    tenantId,
+    organizationName: `Org ${tenantId}`,
+    hostActor: 'it:test-harness',
+    ...(fixedNow !== undefined ? { now: () => fixedNow } : {}),
+    firstAdmin: {
+      memberId: TEST_ADMIN_MEMBER_ID,
+      displayName: 'Milestone B Admin',
+      sshPrincipal: TEST_ADMIN_SSH_PRINCIPAL,
+      authorizedProjects: [...TEST_ADMIN_AUTHORIZED_PROJECTS],
+    },
+  })
+  return registerPath
+}
+
+async function enrollSshAdminSession(
+  client: RemoteResidentAdminClient,
+  store: CloudDeploymentStore,
+  tenantId: string,
+  label = 'Mac SSH Admin',
+): Promise<{
+  readonly adminToken: string
+  readonly sessionId: string
+  readonly deviceToken: string
+  readonly deviceId: string
+  readonly memberId: string
+  readonly tenantId: string
+  readonly capabilities: Awaited<ReturnType<RemoteResidentAdminClient['completeFirstAdminEnrollment']>>['capabilities']
+}> {
+  const keys = generateDeviceKeyPair()
+  const begin = await client.beginFirstAdminEnrollment({
+    memberId: TEST_ADMIN_MEMBER_ID,
+    deviceLabel: label,
+    publicKeyPem: keys.publicKeyPem,
+  })
+  await store.verifySshChallenge({
+    tenantId,
+    challengeId: begin.challengeId,
+    nonce: begin.nonce,
+    memberId: TEST_ADMIN_MEMBER_ID,
+    deviceId: begin.deviceId,
+    publicKeyFingerprint: begin.publicKeyFingerprint,
+    verifiedSshPrincipal: TEST_ADMIN_SSH_PRINCIPAL,
+    sshKeyKind: 'admin_personal',
+  })
+  const signatureBase64 = signDeviceProof(keys.privateKeyPem, begin.proofChallenge)
+  const completed = await client.completeFirstAdminEnrollment({
+    enrollmentId: begin.enrollmentId,
+    challengeId: begin.challengeId,
+    signatureBase64,
+  })
+  return {
+    adminToken: completed.adminSession.sessionToken,
+    sessionId: completed.adminSession.sessionId,
+    deviceToken: completed.deviceToken,
+    deviceId: completed.device.deviceId,
+    memberId: TEST_ADMIN_MEMBER_ID,
+    tenantId,
+    capabilities: completed.capabilities,
+  }
+}
+
+async function enrollSshAdminSessionDirect(
+  store: CloudDeploymentStore,
+  tenantId: string,
+  label = 'Direct SSH Admin',
+): Promise<{ readonly adminToken: string; readonly sessionId: string }> {
+  const keys = generateDeviceKeyPair()
+  const begin = await store.beginFirstAdminEnrollment({
+    memberId: TEST_ADMIN_MEMBER_ID,
+    deviceLabel: label,
+    publicKeyPem: keys.publicKeyPem,
+  })
+  await store.verifySshChallenge({
+    tenantId,
+    challengeId: begin.challengeId,
+    nonce: begin.nonce,
+    memberId: TEST_ADMIN_MEMBER_ID,
+    deviceId: begin.deviceId,
+    publicKeyFingerprint: begin.publicKeyFingerprint,
+    verifiedSshPrincipal: TEST_ADMIN_SSH_PRINCIPAL,
+    sshKeyKind: 'admin_personal',
+  })
+  const signatureBase64 = signDeviceProof(keys.privateKeyPem, begin.proofChallenge)
+  const completed = await store.completeFirstAdminEnrollment({
+    enrollmentId: begin.enrollmentId,
+    challengeId: begin.challengeId,
+    signatureBase64,
+  })
+  return { adminToken: completed.adminSession.sessionToken, sessionId: completed.adminSession.sessionId }
+}
+
 describe('Milestone B · Linux admin TLS 1.3, staged revisions, IPC crash recovery, and guided Feishu group binding', () => {
   it('enforces TLS pin, protocol negotiation, single-use bootstrap expiry/replay, credential isolation between admin and participant room, tenant/project isolation, rotation, and redacted audit', async () => {
     const root = await mkdtemp(join(tmpdir(), 'dsh-admin-tls-'))
@@ -147,11 +255,13 @@ describe('Milestone B · Linux admin TLS 1.3, staged revisions, IPC crash recove
       provisionedModelCredentialRefs: ['cred-deepseek-prod'],
     })
     const bootstrapSecret = 'bootstrap-secret-single-use-123456'
+    const adminRegisterPath = await initTestRegister(root, 'tenant-a', new Date(nowMs).toISOString())
     const store = await CloudDeploymentStore.open({
       domain: await db.facility.open(cloudDeploymentDomainSpec),
       stateDirectory: stateDir,
       publishRoot,
       getInventory: () => inventory,
+      adminRegisterPath,
       bootstrap: {
         secret: bootstrapSecret,
         expiresAt: new Date(nowMs + 60_000).toISOString(),
@@ -281,18 +391,19 @@ describe('Milestone B · Linux admin TLS 1.3, staged revisions, IPC crash recove
       statusCode: 403, code: 'PROJECT_NOT_AUTHORIZED',
     })
 
-    // 7. Token rotation invalidates old token immediately and audit log contains ZERO secrets.
-    const rotated = await adminClient.rotateToken(enrolled.adminToken, 'Rotated Admin')
-    await expect(adminClient.inspect(enrolled.adminToken)).rejects.toMatchObject({
-      statusCode: 401, code: 'ADMIN_TOKEN_REVOKED',
+    // 7. Legacy bearer tokens are denied privileged operations in v2;
+    //    SSH-verified admin session inspects cleanly and audit log contains ZERO secrets.
+    await expect(adminClient.rotateToken(enrolled.adminToken, 'Rotated Admin')).rejects.toMatchObject({
+      statusCode: 403, code: 'LEGACY_TOKEN_PRIVILEGES_DISABLED',
     })
-    const inspected = await adminClient.inspect(rotated.adminToken)
+    const sshAdmin = await enrollSshAdminSession(adminClient, store, 'tenant-a', 'Mac Admin')
+    const inspected = await adminClient.inspect(sshAdmin.adminToken)
     expect(inspected.active.activeRevisionId).toBe('rev-0')
     const auditJson = JSON.stringify(inspected.auditLog)
     expect(auditJson).not.toContain(bootstrapSecret)
     expect(auditJson).not.toContain(recoverySecret)
     expect(auditJson).not.toContain(enrolled.adminToken)
-    expect(auditJson).not.toContain(rotated.adminToken)
+    expect(auditJson).not.toContain(sshAdmin.adminToken)
   }, 20_000)
 
   it('exercises staged upload idempotency/conflict, failed upload preservation, CAS promotion, crash before/after ingress ack over Unix IPC, pinned generations, and rollback preserving revocations', async () => {
@@ -328,6 +439,7 @@ describe('Milestone B · Linux admin TLS 1.3, staged revisions, IPC crash recove
     await routeIpcServer.listen()
 
     // Helper to open/reopen tenant process side against durable tenant-runtime.sqlite.
+    const adminRegisterPath = await initTestRegister(root, 'tenant-a')
     const openTenant = async () => {
       const tCtx = new Context()
       await tCtx.plugin(Storage)
@@ -338,6 +450,7 @@ describe('Milestone B · Linux admin TLS 1.3, staged revisions, IPC crash recove
         stateDirectory: tenantStateDir,
         publishRoot,
         getInventory: () => inventory,
+        adminRegisterPath,
         bootstrap: {
           secret: 'bootstrap-ipc-recovery-123456',
           expiresAt: new Date(Date.now() + 300_000).toISOString(),
@@ -375,8 +488,8 @@ describe('Milestone B · Linux admin TLS 1.3, staged revisions, IPC crash recove
       await rm(root, { recursive: true, force: true })
     })
 
-    const enrolled = await tenant.client.enroll({ bootstrapSecret: 'bootstrap-ipc-recovery-123456' })
-    const adminPrincipal = tenant.store.authenticateAdminToken(enrolled.adminToken)
+    const enrolled = await enrollSshAdminSession(tenant.client, tenant.store, 'tenant-a')
+    const adminPrincipal = tenant.store.authenticateAnyAdminCredential(enrolled.adminToken)
 
     // Derive v1 and v2 workspaces.
     const ws1 = await makeWorkspace(root, '# Guidelines V1\nRule A.\n')
@@ -587,11 +700,13 @@ describe('Milestone B · Linux admin TLS 1.3, staged revisions, IPC crash recove
     await routeServer.listen()
     const routeClient = new IngressRouteIpcClient(routeSocket, 'tenant-a')
 
+    const adminRegisterPath = await initTestRegister(root, 'tenant-a', new Date(nowMs).toISOString())
     const store = await CloudDeploymentStore.open({
       domain: await db.facility.open(cloudDeploymentDomainSpec),
       stateDirectory: stateDir,
       publishRoot,
       getInventory: () => inventory,
+      adminRegisterPath,
       bootstrap: {
         secret: 'bootstrap-group-bind-123456',
         expiresAt: new Date(nowMs + 300_000).toISOString(),
@@ -661,7 +776,7 @@ describe('Milestone B · Linux admin TLS 1.3, staged revisions, IPC crash recove
       await rm(root, { recursive: true, force: true })
     })
 
-    const enrolled = await client.enroll({ bootstrapSecret: 'bootstrap-group-bind-123456' })
+    const enrolled = await enrollSshAdminSession(client, store, 'tenant-a')
     const started = await client.beginGroupBinding(enrolled.adminToken, {
       appId: OWNER.appId,
       projectCode: 'proj-a',
@@ -831,6 +946,7 @@ describe('Milestone B · Linux admin TLS 1.3, staged revisions, IPC crash recove
         port: 0,
         certPath: cert.certPath,
         keyPath: cert.keyPath,
+        adminRegisterPath: await initTestRegister(root, 'tenant-real-1'),
         bootstrapSecret: 'runtime-plugin-bootstrap-123456',
         bootstrapExpiresAt: new Date(Date.now() + 300_000).toISOString(),
         authorizedProjects: ['proj-real'],
@@ -861,7 +977,7 @@ describe('Milestone B · Linux admin TLS 1.3, staged revisions, IPC crash recove
     })
 
     // Enroll and inspect seeded rev-0 through real im-runtime plugin.
-    const enrolled = await adminClient.enroll({ bootstrapSecret: 'runtime-plugin-bootstrap-123456' })
+    const enrolled = await enrollSshAdminSession(adminClient, ctx.get('imCloudDeployment')!, 'tenant-real-1')
     expect(enrolled.tenantId).toBe('tenant-real-1')
     const initial = await adminClient.inspect(enrolled.adminToken)
     expect(initial.active.activeRevisionId).toBe('rev-0')
@@ -979,6 +1095,7 @@ describe('Milestone B · Linux admin TLS 1.3, staged revisions, IPC crash recove
       provisionedModelCredentialRefs: ['cred-b1'],
     })
 
+    const adminRegisterPath = await initTestRegister(root, 'tenant-b1')
     const openTenant = async () => {
       const tCtx = new Context()
       await tCtx.plugin(Storage)
@@ -988,6 +1105,7 @@ describe('Milestone B · Linux admin TLS 1.3, staged revisions, IPC crash recove
         stateDirectory: tenantStateDir,
         publishRoot,
         getInventory: () => inventory,
+        adminRegisterPath,
         bootstrap: {
           secret: 'blocker1-bootstrap-secret-123456',
           expiresAt: new Date(Date.now() + 300_000).toISOString(),
@@ -1015,11 +1133,8 @@ describe('Milestone B · Linux admin TLS 1.3, staged revisions, IPC crash recove
       await rm(root, { recursive: true, force: true })
     })
 
-    const enrolled = await tenant.store.enrollAdmin({
-      bootstrapSecret: 'blocker1-bootstrap-secret-123456',
-      label: 'Blocker1 Admin',
-    })
-    const admin = tenant.store.authenticateAdminToken(enrolled.adminToken)
+    const enrolled = await enrollSshAdminSessionDirect(tenant.store, 'tenant-b1', 'Blocker1 Admin')
+    const admin = tenant.store.authenticateAnyAdminCredential(enrolled.adminToken)
 
     const ws1 = await makeWorkspace(root, '# B1 Guidelines V1\nRecovery V1 Marker.\n')
     const rel1 = await deriveCloudReleaseFromLocalAuthoring({
@@ -1190,6 +1305,7 @@ describe('Milestone B · Linux admin TLS 1.3, staged revisions, IPC crash recove
         port: 0,
         certPath: cert.certPath,
         keyPath: cert.keyPath,
+        adminRegisterPath,
         authorizedProjects: ['proj-b1'],
         availableModelRoutes: [ROUTE_V1, ROUTE_V2],
         provisionedModelCredentialRefs: ['cred-b1'],
@@ -1218,7 +1334,7 @@ describe('Milestone B · Linux admin TLS 1.3, staged revisions, IPC crash recove
       caCertPem: cert.certPem,
       serverCertSha256: cert.sha256,
     })
-    const rtEnrolled = await rtAdminClient.enroll({ bootstrapSecret: 'b1-live-bootstrap-secret-123456' })
+    const rtEnrolled = await enrollSshAdminSession(rtAdminClient, rtStore!, 'tenant-b1')
     await rtAdminClient.stageRevision(rtEnrolled.adminToken, { uploadRequestId: 'live-s1', manifest: rel1.manifest, files: rel1.files })
     await rtAdminClient.stageRevision(rtEnrolled.adminToken, { uploadRequestId: 'live-s2', manifest: rel2.manifest, files: rel2.files })
     await rtAdminClient.activateRevision(rtEnrolled.adminToken, {
@@ -1488,6 +1604,7 @@ describe('Milestone B · Linux admin TLS 1.3, staged revisions, IPC crash recove
         port: 0,
         certPath: cert.certPath,
         keyPath: cert.keyPath,
+        adminRegisterPath: await initTestRegister(root, 'tenant-wired'),
         bootstrapSecret: 'wired-bootstrap-secret-123456',
         bootstrapExpiresAt: new Date(Date.now() + 300_000).toISOString(),
         authorizedProjects: ['proj-wired'],
@@ -1548,7 +1665,7 @@ describe('Milestone B · Linux admin TLS 1.3, staged revisions, IPC crash recove
       caCertPem: cert.certPem,
       serverCertSha256: cert.sha256,
     })
-    const enrolled = await adminClient.enroll({ bootstrapSecret: 'wired-bootstrap-secret-123456' })
+    const enrolled = await enrollSshAdminSession(adminClient, rtCtx.get('imCloudDeployment')!, 'tenant-wired')
     const ws = await makeWorkspace(root, '# Wired Group Guidelines\nPublished group text.\n')
     const rel = await deriveCloudReleaseFromLocalAuthoring({
       source: { kind: 'employee', profile: { ...EMPLOYEE, instructions: 'WIRED_PUBLISHED_PROMPT' } },
@@ -1868,6 +1985,7 @@ describe('Milestone B · Linux admin TLS 1.3, staged revisions, IPC crash recove
         port: 0,
         certPath: cert.certPath,
         keyPath: cert.keyPath,
+        adminRegisterPath: await initTestRegister(root, 'tenant-gw'),
         bootstrapSecret: 'gw-bootstrap-secret-123456',
         bootstrapExpiresAt: new Date(Date.now() + 300_000).toISOString(),
         authorizedProjects: ['proj-gw'],
@@ -1918,7 +2036,7 @@ describe('Milestone B · Linux admin TLS 1.3, staged revisions, IPC crash recove
       caCertPem: cert.certPem,
       serverCertSha256: cert.sha256,
     })
-    const gwEnrolled = await gwAdmin.enroll({ bootstrapSecret: 'gw-bootstrap-secret-123456' })
+    const gwEnrolled = await enrollSshAdminSession(gwAdmin, gwCtx.get('imCloudDeployment')!, 'tenant-gw')
     const gwChallenge = await gwAdmin.beginGroupBinding(gwEnrolled.adminToken, {
       appId: OWNER.appId, projectCode: 'proj-gw', targetRevisionId: 'rev-0', authorizedSender: OWNER, ttlMs: 60_000,
     })
@@ -2221,6 +2339,7 @@ describe('Milestone B · Linux admin TLS 1.3, staged revisions, IPC crash recove
         port: 0,
         certPath: cert.certPath,
         keyPath: cert.keyPath,
+        adminRegisterPath: await initTestRegister(root, 'tenant-b3'),
         bootstrapSecret: 'blocker3-bootstrap-secret-123456',
         bootstrapExpiresAt: new Date(Date.now() + 300_000).toISOString(),
         authorizedProjects: ['proj-b3'],
@@ -2254,7 +2373,7 @@ describe('Milestone B · Linux admin TLS 1.3, staged revisions, IPC crash recove
       caCertPem: cert.certPem,
       serverCertSha256: cert.sha256,
     })
-    const enrolled = await admin.enroll({ bootstrapSecret: 'blocker3-bootstrap-secret-123456' })
+    const enrolled = await enrollSshAdminSession(admin, rtCtx.get('imCloudDeployment')!, 'tenant-b3')
     await ipc.connect()
 
     const waitDeliveryDone = async (deliveryKey: string) => {
@@ -2850,6 +2969,7 @@ describe('Milestone B · Linux admin TLS 1.3, staged revisions, IPC crash recove
           port: 0,
           certPath: cert.certPath,
           keyPath: cert.keyPath,
+          adminRegisterPath: await initTestRegister(root, 'tenant-unc'),
           bootstrapSecret: 'uncertain-bootstrap-secret-12345',
           bootstrapExpiresAt: new Date(Date.now() + 300_000).toISOString(),
           authorizedProjects: ['proj-unc'],
@@ -2881,7 +3001,7 @@ describe('Milestone B · Linux admin TLS 1.3, staged revisions, IPC crash recove
       caCertPem: cert.certPem,
       serverCertSha256: cert.sha256,
     })
-    const enrolled = await admin.enroll({ bootstrapSecret: 'uncertain-bootstrap-secret-12345' })
+    const enrolled = await enrollSshAdminSession(admin, pair.rtCtx.get('imCloudDeployment')!, 'tenant-unc')
     const ws = await makeWorkspace(root, '# Uncertain Test Guidelines\nImmutable bytes.\n')
     const rel = await deriveCloudReleaseFromLocalAuthoring({
       source: { kind: 'employee', profile: EMPLOYEE },
@@ -3222,6 +3342,7 @@ describe('Milestone B · Linux admin TLS 1.3, staged revisions, IPC crash recove
           port: 0,
           certPath: cert.certPath,
           keyPath: cert.keyPath,
+          adminRegisterPath: await initTestRegister(root, 'tenant-mg'),
           bootstrapSecret: 'multigen-bootstrap-secret-12345',
           bootstrapExpiresAt: new Date(Date.now() + 300_000).toISOString(),
           authorizedProjects: ['proj-mg'],
@@ -3253,7 +3374,7 @@ describe('Milestone B · Linux admin TLS 1.3, staged revisions, IPC crash recove
       await rm(root, { recursive: true, force: true })
     })
 
-    const enrolled = await rt.admin.enroll({ bootstrapSecret: 'multigen-bootstrap-secret-12345' })
+    const enrolled = await enrollSshAdminSession(rt.admin, rt.ctx.get('imCloudDeployment')!, 'tenant-mg')
     const ws1 = await makeWorkspace(root, '# Gen1 Guidelines (Alice only)\n')
     const ws2 = await makeWorkspace(root, '# Gen2 Guidelines (Bob only)\n')
 
@@ -3656,6 +3777,7 @@ describe('Milestone B · Linux admin TLS 1.3, staged revisions, IPC crash recove
         port: 0,
         certPath: cert.certPath,
         keyPath: cert.keyPath,
+        adminRegisterPath: await initTestRegister(root, 'tenant-repub'),
         bootstrapSecret: 'repub-bootstrap-secret-123456',
         bootstrapExpiresAt: new Date(Date.now() + 300_000).toISOString(),
         authorizedProjects: ['proj-repub'],
@@ -3676,7 +3798,7 @@ describe('Milestone B · Linux admin TLS 1.3, staged revisions, IPC crash recove
       caCertPem: cert.certPem,
       serverCertSha256: cert.sha256,
     })
-    const enrolled = await admin.enroll({ bootstrapSecret: 'repub-bootstrap-secret-123456' })
+    const enrolled = await enrollSshAdminSession(admin, rtCtx.get('imCloudDeployment')!, 'tenant-repub')
 
     const buildRelease = (marker: string, wsDir: string, policy: 'dm_only' | 'group_notice_and_dm') =>
       deriveCloudReleaseFromLocalAuthoring({
@@ -3913,6 +4035,7 @@ describe('Milestone B · Linux admin TLS 1.3, staged revisions, IPC crash recove
         port: 0,
         certPath: cert.certPath,
         keyPath: cert.keyPath,
+        adminRegisterPath: await initTestRegister(root, 'tenant-rev'),
         bootstrapSecret: 'rev-bootstrap-secret-123456',
         bootstrapExpiresAt: new Date(Date.now() + 300_000).toISOString(),
         authorizedProjects: ['proj-rev'],
@@ -3935,8 +4058,8 @@ describe('Milestone B · Linux admin TLS 1.3, staged revisions, IPC crash recove
       caCertPem: cert.certPem,
       serverCertSha256: cert.sha256,
     })
-    const enrolled = await admin.enroll({ bootstrapSecret: 'rev-bootstrap-secret-123456' })
     const deploymentStore = rtCtx.get('imCloudDeployment')!
+    const enrolled = await enrollSshAdminSession(admin, deploymentStore, 'tenant-rev')
 
     const buildRel = (marker: string, wsDir: string, readers: readonly VerifiedPerson[]) =>
       deriveCloudReleaseFromLocalAuthoring({
@@ -4368,6 +4491,7 @@ describe('Milestone B · Linux admin TLS 1.3, staged revisions, IPC crash recove
         port: 0,
         certPath: cert.certPath,
         keyPath: cert.keyPath,
+        adminRegisterPath: await initTestRegister(root, 'tenant-rel'),
         bootstrapSecret: 'rel-bootstrap-secret-123456',
         bootstrapExpiresAt: new Date(Date.now() + 300_000).toISOString(),
         authorizedProjects: ['proj-rel'],
@@ -4388,8 +4512,8 @@ describe('Milestone B · Linux admin TLS 1.3, staged revisions, IPC crash recove
       caCertPem: cert.certPem,
       serverCertSha256: cert.sha256,
     })
-    const enrolled = await admin.enroll({ bootstrapSecret: 'rel-bootstrap-secret-123456' })
     const store = rtCtx.get('imCloudDeployment')!
+    const enrolled = await enrollSshAdminSession(admin, store, 'tenant-rel')
 
     // Initial inspect proves live Feishu listener is active on ingress.
     const initialInspect = await admin.inspect(enrolled.adminToken)
@@ -4498,7 +4622,7 @@ describe('Milestone B · Linux admin TLS 1.3, staged revisions, IPC crash recove
       approvers: [],
     })
 
-    const actor = store.authenticateAdminToken(enrolled.adminToken)
+    const actor = store.authenticateAnyAdminCredential(enrolled.adminToken)
     await expect(store.releaseFeishuApp(actor, {
       releaseRequestId: 'rel-crash-1',
       appId: REL_OWNER.appId,
@@ -4635,6 +4759,7 @@ describe('Milestone B · Linux admin TLS 1.3, staged revisions, IPC crash recove
         port: 0,
         certPath: cert.certPath,
         keyPath: cert.keyPath,
+        adminRegisterPath: await initTestRegister(root, 'tenant-appr'),
         bootstrapSecret: 'appr-bootstrap-secret-123456',
         bootstrapExpiresAt: new Date(Date.now() + 300_000).toISOString(),
         authorizedProjects: ['proj-appr'],
@@ -4656,8 +4781,8 @@ describe('Milestone B · Linux admin TLS 1.3, staged revisions, IPC crash recove
       caCertPem: cert.certPem,
       serverCertSha256: cert.sha256,
     })
-    const enrolled = await admin.enroll({ bootstrapSecret: 'appr-bootstrap-secret-123456' })
     const store = rtCtx.get('imCloudDeployment')!
+    const enrolled = await enrollSshAdminSession(admin, store, 'tenant-appr')
 
     const buildRel = (
       wsDir: string,

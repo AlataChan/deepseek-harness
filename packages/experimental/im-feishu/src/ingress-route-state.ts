@@ -16,17 +16,22 @@ import {
   boundFeishuGroupRouteSchema,
   type BoundFeishuGroupRoute,
   type IngressFeishuListenerStatus,
+  type IngressNotificationDeliveryCommand,
+  type IngressNotificationDeliveryResult,
+  type IngressNotificationReconcileResult,
   type IngressRouteCommitCommand,
   type IngressRouteCoordinator,
   type IngressRoutePrepareCommand,
 } from './cloud-deployment-store.ts'
+import { requestNotificationEventKindSchema } from './cloud-org-schema.ts'
+import { identifierFamilies, type VerifiedPerson } from './person-identity.ts'
 import { NdjsonLineBuffer, MAX_FRAME_BYTES } from './ipc.ts'
 
 /** Storage domain name for ingress-owned deployment route generations. */
 export const INGRESS_DEPLOYMENT_ROUTE_DOMAIN_NAME = 'im_ingress_deployment_routes'
 
-/** Schema version for the ingress deployment route storage domain. */
-export const INGRESS_DEPLOYMENT_ROUTE_SCHEMA_VERSION = 1
+/** Monotonic schema version for the ingress deployment route storage domain. */
+export const INGRESS_DEPLOYMENT_ROUTE_SCHEMA_VERSION = 2
 
 /** Wire protocol version for tenant-to-ingress route coordination IPC. */
 export const ROUTE_IPC_PROTOCOL_VERSION = 1
@@ -84,13 +89,31 @@ const ingressPreparedRequestSchema = z.object({
 /** Durable record proving ingress acknowledged preparation for a specific request ID. */
 export type IngressPreparedRequestRecord = z.infer<typeof ingressPreparedRequestSchema>
 
+const ingressNotificationDeliveryRecordSchema = z.object({
+  eventId: z.string().min(1),
+  tenantId: z.string().min(1),
+  requestId: z.string().min(1),
+  recipientMemberId: z.string().min(1),
+  providerIdempotencyKey: z.uuid(),
+  status: z.enum(['sent', 'uncertain', 'unbound', 'ineligible', 'failed']),
+  providerMessageId: z.string().min(1).nullable(),
+  resolvedChatId: z.string().min(1).nullable(),
+  error: z.string().max(512).nullable(),
+  updatedAt: z.iso.datetime(),
+}).strict()
+
+/** Durable ingress-side record of a tenant-scoped notification delivery attempt keyed by eventId. */
+export type IngressNotificationDeliveryRecord = z.infer<typeof ingressNotificationDeliveryRecordSchema>
+
 /** Storage domain spec owned exclusively by the ingress process. */
 export const ingressDeploymentRouteDomainSpec = defineDomain({
   name: INGRESS_DEPLOYMENT_ROUTE_DOMAIN_NAME,
   version: INGRESS_DEPLOYMENT_ROUTE_SCHEMA_VERSION,
+  compatibleVersions: [1],
   tables: {
     active_routes: domainTable<string, IngressTenantRouteState>(ingressTenantRouteStateSchema),
     prepared_requests: domainTable<string, IngressPreparedRequestRecord>(ingressPreparedRequestSchema),
+    notification_deliveries: domainTable<string, IngressNotificationDeliveryRecord>(ingressNotificationDeliveryRecordSchema),
   },
 })
 
@@ -107,15 +130,53 @@ export interface IngressFeishuListenerHooks {
 }
 
 /**
+ * Ingress-only private Feishu notification delivery hooks.
+ * Only ingress holds the Feishu app secret, resolves currently bound DM recipients,
+ * sends private reminders, and reconciles ambiguous sends by provider idempotency key.
+ */
+export interface IngressNotificationDeliveryHooks {
+  /** Resolve the recipient's currently bound private DM chat ID on ingress, or report unbound/ineligible. */
+  readonly resolveRecipientDmChat: (query: {
+    readonly tenantId: string
+    readonly recipientMemberId: string
+    readonly recipientFeishuPerson: VerifiedPerson | null
+  }) => Promise<
+    | { readonly status: 'bound'; readonly chatId: string }
+    | { readonly status: 'unbound'; readonly reason?: string | undefined }
+    | { readonly status: 'ineligible'; readonly reason?: string | undefined }
+  >
+  /** Transmit a private DM text using ingress-owned Feishu credentials and idempotency key. */
+  readonly sendPrivateDm: (input: {
+    readonly tenantId: string
+    readonly chatId: string
+    readonly text: string
+    readonly providerIdempotencyKey: string
+    readonly eventId: string
+  }) => Promise<
+    | { readonly status: 'sent'; readonly providerMessageId: string }
+    | { readonly status: 'uncertain'; readonly error: string }
+    | { readonly status: 'failed'; readonly retryable: boolean; readonly error: string }
+  >
+  /** Optional provider lookup by idempotency key for reconciling previously uncertain sends. */
+  readonly reconcileByIdempotencyKey?: ((query: {
+    readonly tenantId: string
+    readonly eventId: string
+    readonly providerIdempotencyKey: string
+  }) => Promise<{ readonly status: 'sent'; readonly providerMessageId: string } | { readonly status: 'uncertain' | 'not_found' }>) | undefined
+}
+
+/**
  * Sole-writer ingress route store handling idempotent prepare/commit commands,
  * admission generation tagging, previous-generation retention for in-flight deliveries,
- * and server-confirmed Feishu App-ID listener release/resume.
+ * server-confirmed Feishu App-ID listener release/resume, and tenant-scoped private DM alerts.
  */
 export class IngressDeploymentRouteStore implements IngressRouteCoordinator {
   private readonly activeRoutes: KvTable<string, IngressTenantRouteState>
   private readonly preparedRequests: KvTable<string, IngressPreparedRequestRecord>
+  private readonly notificationDeliveries: KvTable<string, IngressNotificationDeliveryRecord>
   private readonly now: () => number
   private listenerHooks: IngressFeishuListenerHooks | undefined
+  private notificationHooks: IngressNotificationDeliveryHooks | undefined
   private chain: Promise<unknown> = Promise.resolve()
 
   /**
@@ -128,6 +189,7 @@ export class IngressDeploymentRouteStore implements IngressRouteCoordinator {
   ) {
     this.activeRoutes = domain.table('active_routes')
     this.preparedRequests = domain.table('prepared_requests')
+    this.notificationDeliveries = domain.table('notification_deliveries')
     this.now = now
   }
 
@@ -139,6 +201,186 @@ export class IngressDeploymentRouteStore implements IngressRouteCoordinator {
    */
   setFeishuListenerHooks(hooks: IngressFeishuListenerHooks | undefined): void {
     this.listenerHooks = hooks
+  }
+
+  /**
+   * Attach ingress-owned private Feishu DM notification hooks.
+   *
+   * @param hooks - Recipient binding resolver, Feishu outbound sender, and optional idempotency reconciler.
+   */
+  setNotificationDeliveryHooks(hooks: IngressNotificationDeliveryHooks | undefined): void {
+    this.notificationHooks = hooks
+  }
+
+  /**
+   * Deliver an authenticated, tenant-scoped private DM notification on ingress without exposing
+   * Feishu app secrets to the tenant process. Deduplicates confirmed sends and refuses blind
+   * replay of previously uncertain sends.
+   *
+   * @param command - Tenant-scoped notification delivery command.
+   * @returns Delivery status keyed by `eventId`.
+   */
+  deliverNotification(command: IngressNotificationDeliveryCommand): Promise<IngressNotificationDeliveryResult> {
+    return this.mutate(async () => {
+      const existing = this.notificationDeliveries.get(command.eventId)
+      if (existing !== undefined) {
+        if (existing.tenantId !== command.tenantId) {
+          throw new Error(`Notification event '${command.eventId}' belongs to a different tenant`)
+        }
+        if (existing.status === 'sent') {
+          return {
+            eventId: existing.eventId,
+            status: 'sent',
+            providerMessageId: existing.providerMessageId,
+            resolvedChatId: existing.resolvedChatId,
+          }
+        }
+        if (existing.status === 'uncertain') {
+          return {
+            eventId: existing.eventId,
+            status: 'uncertain',
+            resolvedChatId: existing.resolvedChatId,
+            error: existing.error ?? 'Prior send outcome uncertain; reconcile instead of blind replay',
+          }
+        }
+      }
+
+      const nowIso = this.nowIso()
+      if (!this.notificationHooks) {
+        const unbound: IngressNotificationDeliveryRecord = {
+          eventId: command.eventId,
+          tenantId: command.tenantId,
+          requestId: command.requestId,
+          recipientMemberId: command.recipientMemberId,
+          providerIdempotencyKey: command.providerIdempotencyKey,
+          status: 'unbound',
+          providerMessageId: null,
+          resolvedChatId: null,
+          error: 'Feishu private DM notification sender is not configured on ingress',
+          updatedAt: nowIso,
+        }
+        await this.notificationDeliveries.put(command.eventId, unbound)
+        return { eventId: command.eventId, status: 'unbound', error: unbound.error }
+      }
+
+      const resolved = await this.notificationHooks.resolveRecipientDmChat({
+        tenantId: command.tenantId,
+        recipientMemberId: command.recipientMemberId,
+        recipientFeishuPerson: command.recipientFeishuPerson,
+      })
+      if (resolved.status === 'unbound' || resolved.status === 'ineligible') {
+        const rec: IngressNotificationDeliveryRecord = {
+          eventId: command.eventId,
+          tenantId: command.tenantId,
+          requestId: command.requestId,
+          recipientMemberId: command.recipientMemberId,
+          providerIdempotencyKey: command.providerIdempotencyKey,
+          status: resolved.status,
+          providerMessageId: null,
+          resolvedChatId: null,
+          error: resolved.reason ?? (resolved.status === 'unbound' ? 'Recipient has no verified private DM binding' : 'Recipient is no longer eligible'),
+          updatedAt: nowIso,
+        }
+        await this.notificationDeliveries.put(command.eventId, rec)
+        return { eventId: command.eventId, status: resolved.status, error: rec.error }
+      }
+
+      const outcome = await this.notificationHooks.sendPrivateDm({
+        tenantId: command.tenantId,
+        chatId: resolved.chatId,
+        text: command.text,
+        providerIdempotencyKey: command.providerIdempotencyKey,
+        eventId: command.eventId,
+      })
+      const persisted: IngressNotificationDeliveryRecord = {
+        eventId: command.eventId,
+        tenantId: command.tenantId,
+        requestId: command.requestId,
+        recipientMemberId: command.recipientMemberId,
+        providerIdempotencyKey: command.providerIdempotencyKey,
+        status: outcome.status,
+        providerMessageId: outcome.status === 'sent' ? outcome.providerMessageId : null,
+        resolvedChatId: resolved.chatId,
+        error: outcome.status === 'sent' ? null : outcome.error.slice(0, 512),
+        updatedAt: this.nowIso(),
+      }
+      await this.notificationDeliveries.put(command.eventId, persisted)
+      if (outcome.status === 'sent') {
+        return {
+          eventId: command.eventId,
+          status: 'sent',
+          providerMessageId: outcome.providerMessageId,
+          resolvedChatId: resolved.chatId,
+        }
+      }
+      if (outcome.status === 'uncertain') {
+        return {
+          eventId: command.eventId,
+          status: 'uncertain',
+          resolvedChatId: resolved.chatId,
+          error: outcome.error,
+        }
+      }
+      return {
+        eventId: command.eventId,
+        status: 'failed',
+        retryable: outcome.retryable,
+        resolvedChatId: resolved.chatId,
+        error: outcome.error,
+      }
+    })
+  }
+
+  /**
+   * Reconcile a previously ambiguous notification send by event ID / provider idempotency key.
+   *
+   * @param query - Tenant ID, notification event ID, and provider idempotency key.
+   * @returns Reconciled delivery state (`sent`, `uncertain`, or `not_found`).
+   */
+  reconcileNotification(query: {
+    readonly tenantId: string
+    readonly eventId: string
+    readonly providerIdempotencyKey: string
+  }): Promise<IngressNotificationReconcileResult> {
+    return this.mutate(async () => {
+      const existing = this.notificationDeliveries.get(query.eventId)
+      if (existing !== undefined && existing.tenantId !== query.tenantId) {
+        throw new Error(`Notification event '${query.eventId}' belongs to a different tenant`)
+      }
+      if (existing?.status === 'sent') {
+        return {
+          eventId: query.eventId,
+          status: 'sent',
+          providerMessageId: existing.providerMessageId,
+          resolvedChatId: existing.resolvedChatId,
+        }
+      }
+      if (this.notificationHooks?.reconcileByIdempotencyKey) {
+        const looked = await this.notificationHooks.reconcileByIdempotencyKey(query)
+        if (looked.status === 'sent') {
+          if (existing) {
+            await this.notificationDeliveries.put(query.eventId, {
+              ...existing,
+              status: 'sent',
+              providerMessageId: looked.providerMessageId,
+              error: null,
+              updatedAt: this.nowIso(),
+            })
+          }
+          return {
+            eventId: query.eventId,
+            status: 'sent',
+            providerMessageId: looked.providerMessageId,
+            resolvedChatId: existing?.resolvedChatId ?? null,
+          }
+        }
+        return { eventId: query.eventId, status: looked.status }
+      }
+      return {
+        eventId: query.eventId,
+        status: existing?.status === 'uncertain' ? 'uncertain' : 'not_found',
+      }
+    })
   }
 
   /**
@@ -740,6 +982,33 @@ const routeIpcRequestSchema = z.discriminatedUnion('type', [
     tenantId: z.string().min(1),
     appId: z.string().min(1),
   }).strict(),
+  z.object({
+    id: z.string().min(1),
+    type: z.literal('deliver_notification'),
+    command: z.object({
+      eventId: z.string().min(1),
+      tenantId: z.string().min(1),
+      requestId: z.string().min(1),
+      recipientMemberId: z.string().min(1),
+      recipientFeishuPerson: z.object({
+        provider: z.literal('feishu'),
+        appId: z.string().min(1),
+        tenantId: z.string().min(1),
+        family: z.enum(identifierFamilies),
+        value: z.string().min(1),
+      }).strict().nullable(),
+      providerIdempotencyKey: z.uuid(),
+      eventKind: requestNotificationEventKindSchema,
+      text: z.string().min(1).max(4096),
+    }).strict(),
+  }).strict(),
+  z.object({
+    id: z.string().min(1),
+    type: z.literal('reconcile_notification'),
+    tenantId: z.string().min(1),
+    eventId: z.string().min(1),
+    providerIdempotencyKey: z.uuid(),
+  }).strict(),
 ])
 
 const routeIpcResponseSchema = z.discriminatedUnion('type', [
@@ -782,6 +1051,24 @@ const routeIpcResponseSchema = z.discriminatedUnion('type', [
     id: z.string().min(1),
     type: z.literal('resume_feishu_app_ack'),
     resumed: z.literal(true),
+  }).strict(),
+  z.object({
+    id: z.string().min(1),
+    type: z.literal('deliver_notification_ack'),
+    eventId: z.string().min(1),
+    status: z.enum(['sent', 'uncertain', 'unbound', 'ineligible', 'failed']),
+    retryable: z.boolean().optional(),
+    providerMessageId: z.string().min(1).nullable().optional(),
+    resolvedChatId: z.string().min(1).nullable().optional(),
+    error: z.string().nullable().optional(),
+  }).strict(),
+  z.object({
+    id: z.string().min(1),
+    type: z.literal('reconcile_notification_ack'),
+    eventId: z.string().min(1),
+    status: z.enum(['sent', 'uncertain', 'not_found']),
+    providerMessageId: z.string().min(1).nullable().optional(),
+    resolvedChatId: z.string().min(1).nullable().optional(),
   }).strict(),
   z.object({
     id: z.string().min(1),
@@ -1151,6 +1438,44 @@ export class IngressRouteIpcServer {
         writeFrame(socket, { id: frame.id, type: 'resume_feishu_app_ack', resumed: true })
         return
       }
+      if (frame.type === 'deliver_notification') {
+        if (frame.command.tenantId !== this.expectedTenantId) {
+          writeFrame(socket, { id: frame.id, type: 'error', message: 'Tenant mismatch on deliver_notification' })
+          return
+        }
+        const delivered = await this.store.deliverNotification(frame.command)
+        writeFrame(socket, {
+          id: frame.id,
+          type: 'deliver_notification_ack',
+          eventId: delivered.eventId,
+          status: delivered.status,
+          ...(delivered.retryable !== undefined ? { retryable: delivered.retryable } : {}),
+          ...(delivered.providerMessageId !== undefined ? { providerMessageId: delivered.providerMessageId } : {}),
+          ...(delivered.resolvedChatId !== undefined ? { resolvedChatId: delivered.resolvedChatId } : {}),
+          ...(delivered.error !== undefined ? { error: delivered.error } : {}),
+        })
+        return
+      }
+      if (frame.type === 'reconcile_notification') {
+        if (frame.tenantId !== this.expectedTenantId) {
+          writeFrame(socket, { id: frame.id, type: 'error', message: 'Tenant mismatch on reconcile_notification' })
+          return
+        }
+        const reconciled = await this.store.reconcileNotification({
+          tenantId: frame.tenantId,
+          eventId: frame.eventId,
+          providerIdempotencyKey: frame.providerIdempotencyKey,
+        })
+        writeFrame(socket, {
+          id: frame.id,
+          type: 'reconcile_notification_ack',
+          eventId: reconciled.eventId,
+          status: reconciled.status,
+          ...(reconciled.providerMessageId !== undefined ? { providerMessageId: reconciled.providerMessageId } : {}),
+          ...(reconciled.resolvedChatId !== undefined ? { resolvedChatId: reconciled.resolvedChatId } : {}),
+        })
+        return
+      }
       const inspected = await this.store.inspectRequest(frame.requestId)
       writeFrame(socket, {
         id: frame.id,
@@ -1280,6 +1605,56 @@ export class IngressRouteIpcClient implements IngressRouteCoordinator {
       throw new IngressRouteIpcError('server_error', res.type === 'error' ? res.message : 'Unexpected resume_feishu_app response')
     }
     return { resumed: true }
+  }
+
+  /**
+   * Dispatch an authenticated, tenant-scoped private Feishu notification through ingress.
+   *
+   * @param command - Notification payload, recipient identity hint, and provider idempotency key.
+   * @returns Delivery outcome keyed by `eventId`.
+   */
+  async deliverNotification(command: IngressNotificationDeliveryCommand): Promise<IngressNotificationDeliveryResult> {
+    const res = await this.roundTrip({ id: randomUUID(), type: 'deliver_notification', command })
+    if (res.type !== 'deliver_notification_ack') {
+      throw new IngressRouteIpcError('server_error', res.type === 'error' ? res.message : 'Unexpected deliver_notification response')
+    }
+    return {
+      eventId: res.eventId,
+      status: res.status,
+      ...(res.retryable !== undefined ? { retryable: res.retryable } : {}),
+      ...(res.providerMessageId !== undefined ? { providerMessageId: res.providerMessageId } : {}),
+      ...(res.resolvedChatId !== undefined ? { resolvedChatId: res.resolvedChatId } : {}),
+      ...(res.error !== undefined ? { error: res.error } : {}),
+    }
+  }
+
+  /**
+   * Reconcile an ambiguous prior notification send by provider idempotency key without blind replay.
+   *
+   * @param query - Tenant ID, notification event ID, and provider idempotency key.
+   * @returns Reconciled delivery state from ingress.
+   */
+  async reconcileNotification(query: {
+    readonly tenantId: string
+    readonly eventId: string
+    readonly providerIdempotencyKey: string
+  }): Promise<IngressNotificationReconcileResult> {
+    const res = await this.roundTrip({
+      id: randomUUID(),
+      type: 'reconcile_notification',
+      tenantId: query.tenantId,
+      eventId: query.eventId,
+      providerIdempotencyKey: query.providerIdempotencyKey,
+    })
+    if (res.type !== 'reconcile_notification_ack') {
+      throw new IngressRouteIpcError('server_error', res.type === 'error' ? res.message : 'Unexpected reconcile_notification response')
+    }
+    return {
+      eventId: res.eventId,
+      status: res.status,
+      ...(res.providerMessageId !== undefined ? { providerMessageId: res.providerMessageId } : {}),
+      ...(res.resolvedChatId !== undefined ? { resolvedChatId: res.resolvedChatId } : {}),
+    }
   }
 
   private async roundTrip(request: z.infer<typeof routeIpcRequestSchema>): Promise<z.infer<typeof routeIpcResponseSchema>> {

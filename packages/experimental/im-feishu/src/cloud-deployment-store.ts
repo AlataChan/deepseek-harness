@@ -26,13 +26,61 @@ import {
 import { identifierFamilies, personKey, type VerifiedPerson } from './person-identity.ts'
 import { readSnapshotManifest, type SnapshotManifest } from './project-publication.ts'
 import {
+  AdminRegisterError,
+  findActiveAdminByPrincipal,
+  findActiveAdminInRegister,
+  readTenantAdminRegister,
+  type AdminControlHandler,
+  type AdminRegisterEntry,
+  type FenceAdminRegisterCommand,
+  type TenantAdminRegister,
+  type VerifySshChallengeCommand,
+} from './admin-register.ts'
+import {
+  adminSessionRecordSchema,
+  adminSshChallengeRecordSchema,
+  computeAudienceDigest,
+  computePublicKeyFingerprint,
+  computePublicationDiffSummary,
+  DEFAULT_ADMIN_SESSION_TTL_MS,
+  DEFAULT_INVITE_TTL_MS,
+  DEFAULT_NOTIFICATION_RETRY_DELAYS_MS,
+  DEFAULT_SSH_CHALLENGE_TTL_MS,
+  deterministicUuid,
+  formatNotificationDmText,
+  MAX_ADMIN_SESSION_TTL_MS,
+  MIN_ADMIN_SESSION_TTL_MS,
+  orgDeviceRecordSchema,
+  orgInvitationRecordSchema,
+  orgMemberRecordSchema,
+  orgStateRecordSchema,
+  pendingDeviceEnrollmentRecordSchema,
+  publicationAudienceScopeSchema,
+  publicationRequestRecordSchema,
+  summarizeAudience,
+  verifyDeviceKeySignature,
+  type AdminSessionRecord,
+  type AdminSshChallengeRecord,
+  type OrgDeviceRecord,
+  type OrgInvitationRecord,
+  type OrgMemberRecord,
+  type OrgStateRecord,
+  type PendingDeviceEnrollmentRecord,
+  type PublicationAudienceScope,
+  type PublicationRequestRecord,
+  type RedactedOrgDevice,
+  type RedactedOrgInvitation,
+  type RequestNotificationEventKind,
+  type RequestNotificationRecord,
+} from './cloud-org-schema.ts'
+import {
   PRIVATE_PILOT_TOOLS,
   TEAM_LEAD_PILOT_TOOLS,
   TEAM_SEAT_PILOT_TOOLS,
 } from './task-tool-gate.ts'
 
-/** Schema version for the tenant cloud deployment storage domain. */
-export const CLOUD_DEPLOYMENT_SCHEMA_VERSION = 1
+/** Monotonic schema version for the tenant cloud deployment storage domain. */
+export const CLOUD_DEPLOYMENT_SCHEMA_VERSION = 2
 
 /** Storage domain name for tenant-owned deployment records and admin auth. */
 export const CLOUD_DEPLOYMENT_DOMAIN_NAME = 'im_cloud_deployment'
@@ -74,6 +122,8 @@ const adminTokenRecordSchema = z.object({
   rotatedFromTokenId: z.uuid().nullable(),
   revokedAt: z.iso.datetime().nullable(),
   revokedReason: z.string().min(1).max(256).nullable(),
+  /** True after v2 migration disables activation/approval privileges on legacy bearer tokens while retaining history. */
+  legacyPrivilegesDisabled: z.boolean().optional(),
 }).strict()
 
 /** Durable revocable tenant-scoped admin token record (hash only, never plaintext). */
@@ -111,6 +161,14 @@ export const deploymentRevisionRecordSchema = z.object({
   createdByTokenId: z.string().min(1),
   lastActivationRequestId: z.string().min(1).nullable(),
   lastError: z.string().max(512).nullable(),
+  requestedByMemberId: z.string().min(1).nullable().optional(),
+  requestedAt: z.iso.datetime().nullable().optional(),
+  approvedByMemberId: z.string().min(1).nullable().optional(),
+  approvedAt: z.iso.datetime().nullable().optional(),
+  activatedByMemberId: z.string().min(1).nullable().optional(),
+  rolledBackByMemberId: z.string().min(1).nullable().optional(),
+  rolledBackAt: z.iso.datetime().nullable().optional(),
+  audienceScope: publicationAudienceScopeSchema.optional(),
 }).strict()
 
 /** Durable immutable deployment revision record. */
@@ -196,6 +254,7 @@ const pendingActivationRecordSchema = z.object({
   startedAt: z.iso.datetime(),
   preparedAt: z.iso.datetime().nullable(),
   actorTokenId: z.string().min(1),
+  actorMemberId: z.string().min(1).nullable().optional(),
 }).strict()
 
 /** Durable in-flight promotion state used to reconcile crashes across every pointer, ledger, and ingress IPC phase. */
@@ -327,10 +386,11 @@ export const redactedGroupBindingChallengeSchema = z.object({
   createdAt: z.iso.datetime(),
 }).strict()
 
-/** Storage domain definition for tenant-owned deployment state. */
+/** Storage domain definition for tenant-owned deployment state (monotonically migrated from v1 to v2). */
 export const cloudDeploymentDomainSpec = defineDomain({
   name: CLOUD_DEPLOYMENT_DOMAIN_NAME,
   version: CLOUD_DEPLOYMENT_SCHEMA_VERSION,
+  compatibleVersions: [1],
   tables: {
     admin_auth: domainTable<string, AdminAuthRecord>(adminAuthRecordSchema),
     admin_tokens: domainTable<string, AdminTokenRecord>(adminTokenRecordSchema),
@@ -341,6 +401,14 @@ export const cloudDeploymentDomainSpec = defineDomain({
     feishu_routes: domainTable<string, BoundFeishuGroupRoute>(boundFeishuGroupRouteSchema),
     audit_log: domainTable<string, CloudAuditLogEntry>(cloudAuditLogEntrySchema),
     pinned_deliveries: domainTable<string, PinnedDeliveryRecord>(pinnedDeliveryRecordSchema),
+    org_state: domainTable<string, OrgStateRecord>(orgStateRecordSchema),
+    org_members: domainTable<string, OrgMemberRecord>(orgMemberRecordSchema),
+    org_devices: domainTable<string, OrgDeviceRecord>(orgDeviceRecordSchema),
+    org_invitations: domainTable<string, OrgInvitationRecord>(orgInvitationRecordSchema),
+    pending_enrollments: domainTable<string, PendingDeviceEnrollmentRecord>(pendingDeviceEnrollmentRecordSchema),
+    ssh_challenges: domainTable<string, AdminSshChallengeRecord>(adminSshChallengeRecordSchema),
+    admin_sessions: domainTable<string, AdminSessionRecord>(adminSessionRecordSchema),
+    publication_requests: domainTable<string, PublicationRequestRecord>(publicationRequestRecordSchema),
   },
 })
 
@@ -351,6 +419,38 @@ export type CloudDeploymentErrorCode =
   | 'BOOTSTRAP_USED'
   | 'INVALID_ADMIN_CREDENTIAL'
   | 'ADMIN_TOKEN_REVOKED'
+  | 'LEGACY_TOKEN_PRIVILEGES_DISABLED'
+  | 'ADMIN_SESSION_REQUIRED'
+  | 'ADMIN_SESSION_EXPIRED'
+  | 'ADMIN_SESSION_REVOKED'
+  | 'ADMIN_GRANT_REVOKED'
+  | 'ADMIN_REGISTER_UNAVAILABLE'
+  | 'ADMIN_REGISTER_STALE'
+  | 'DEPLOYMENT_KEY_DENIED'
+  | 'CHALLENGE_REPLAYED'
+  | 'CHALLENGE_MISMATCH'
+  | 'INVALID_DEVICE_CREDENTIAL'
+  | 'DEVICE_REVOKED'
+  | 'DEVICE_PROOF_INVALID'
+  | 'MEMBER_REMOVED'
+  | 'MEMBER_NOT_FOUND'
+  | 'ADMIN_REQUIRED'
+  | 'INVITE_NOT_FOUND'
+  | 'INVITE_EXPIRED'
+  | 'INVITE_CONSUMED'
+  | 'INVITE_REVOKED'
+  | 'ENROLLMENT_NOT_FOUND'
+  | 'ENROLLMENT_NOT_CONFIRMED'
+  | 'ENROLLMENT_EXPIRED'
+  | 'VERIFICATION_CODE_MISMATCH'
+  | 'REQUEST_NOT_FOUND'
+  | 'CANDIDATE_MISMATCH'
+  | 'CANDIDATE_FILES_ALTERED'
+  | 'BASE_REVISION_MISMATCH'
+  | 'ORGANIZATION_WIDE_CONFIRMATION_REQUIRED'
+  | 'REJECTION_REASON_REQUIRED'
+  | 'AUDIENCE_DENIED'
+  | 'LAST_ADMIN_PROTECTED'
   | 'TENANT_MISMATCH'
   | 'PROJECT_NOT_AUTHORIZED'
   | 'MANIFEST_VALIDATION_FAILED'
@@ -426,10 +526,40 @@ export interface IngressFeishuListenerStatus {
   readonly releasedApps: Readonly<Record<string, { readonly releasedAt: string; readonly releaseRequestId: string }>>
 }
 
+/** Authenticated tenant-to-ingress private notification dispatch command. */
+export interface IngressNotificationDeliveryCommand {
+  readonly eventId: string
+  readonly tenantId: string
+  readonly requestId: string
+  readonly recipientMemberId: string
+  readonly recipientFeishuPerson: VerifiedPerson | null
+  readonly providerIdempotencyKey: string
+  readonly eventKind: RequestNotificationEventKind
+  readonly text: string
+}
+
+/** Delivery outcome returned by ingress for one notification event ID. */
+export interface IngressNotificationDeliveryResult {
+  readonly eventId: string
+  readonly status: 'sent' | 'uncertain' | 'unbound' | 'ineligible' | 'failed'
+  readonly retryable?: boolean | undefined
+  readonly providerMessageId?: string | null | undefined
+  readonly resolvedChatId?: string | null | undefined
+  readonly error?: string | null | undefined
+}
+
+/** Reconciliation status returned by ingress for a previously uncertain notification send. */
+export interface IngressNotificationReconcileResult {
+  readonly eventId: string
+  readonly status: 'sent' | 'uncertain' | 'not_found'
+  readonly providerMessageId?: string | null | undefined
+  readonly resolvedChatId?: string | null | undefined
+}
+
 /**
  * Authenticated, idempotent ingress coordination port used by `CloudDeploymentStore`
  * during guarded promotion, rollback, crash reconciliation, group route activation,
- * and server-confirmed Feishu App-ID listener release.
+ * server-confirmed Feishu App-ID listener release, and tenant-scoped private DM alerts.
  */
 export interface IngressRouteCoordinator {
   /** Durably stage the candidate route/generation at ingress while ingress continues serving the active revision. */
@@ -450,6 +580,14 @@ export interface IngressRouteCoordinator {
   inspectListenerStatus?(tenantId: string): Promise<IngressFeishuListenerStatus>
   /** Clear a durable release flag and resume a suspended Feishu listener for an explicitly re-bound App ID. */
   resumeFeishuApp?(tenantId: string, appId: string): Promise<{ readonly resumed: true }>
+  /** Dispatch a tenant-scoped private DM notification through ingress without exposing Feishu secrets to tenant. */
+  deliverNotification?(command: IngressNotificationDeliveryCommand): Promise<IngressNotificationDeliveryResult>
+  /** Reconcile an ambiguous prior notification send by provider idempotency key without blind replay. */
+  reconcileNotification?(query: {
+    readonly tenantId: string
+    readonly eventId: string
+    readonly providerIdempotencyKey: string
+  }): Promise<IngressNotificationReconcileResult>
 }
 
 /** Redacted public view of a group binding challenge (never includes secret code or hash). */
@@ -506,16 +644,53 @@ export interface CloudDeploymentStoreOptions {
   ) => Promise<{ readonly ok: boolean; readonly reason?: string | undefined }>) | undefined
   /** Optional observer called after active revision or bound group route changes (promotion, rollback, binding, reconciliation). */
   readonly onActiveRevisionChanged?: ((state: ActiveDeploymentState, revision: DeploymentRevisionRecord) => void) | undefined
+  /** Host-owned per-tenant administrator register JSON path (read-only for tenant runtime). */
+  readonly adminRegisterPath?: string | undefined
+  /** Enforce non-group/world-writable POSIX permissions on `adminRegisterPath`. */
+  readonly enforceRegisterPermissions?: boolean | undefined
+  /** Organization display name when no host register has been read yet. */
+  readonly organizationName?: string | undefined
+  /** Validated lifetime for short-lived SSH-verified HTTPS administration sessions (1m–60m). */
+  readonly adminSessionTtlMs?: number | undefined
+  /** Validated lifetime for single-use SSH challenges. */
+  readonly sshChallengeTtlMs?: number | undefined
+  /** Validated bounded retry backoff schedule in milliseconds for pending request notifications. */
+  readonly notificationRetryDelaysMs?: readonly number[] | undefined
+  /** Optional wake callback invoked after persisting pending request notifications. */
+  readonly onPublicationNotificationPending?: (() => void) | undefined
   /** Optional deterministic clock for tests. */
   readonly now?: (() => number) | undefined
 }
 
-/** Authenticated admin principal derived from a valid revocable bearer token. */
+/** Authenticated admin principal derived either from a live SSH-verified session or a legacy (disabled) token. */
 export interface AuthenticatedAdmin {
   readonly tokenId: string
   readonly tenantId: string
   readonly label: string
   readonly authorizedProjects: readonly string[]
+  /** `'ssh_session'` holds live admin authority; `'legacy_bearer'` is retained for audit/denial only. */
+  readonly authKind: 'ssh_session' | 'legacy_bearer'
+  readonly memberId?: string | undefined
+  readonly displayName?: string | undefined
+  readonly deviceId?: string | undefined
+  readonly sessionId?: string | undefined
+  readonly sshPrincipal?: string | undefined
+  readonly grantGeneration?: number | undefined
+  readonly registerGeneration?: number | undefined
+}
+
+/** Authenticated enrolled organization member device derived from `dsh-dev.<deviceId>.<secret>`. */
+export interface AuthenticatedOrgDevice {
+  readonly tenantId: string
+  readonly organizationName: string
+  readonly memberId: string
+  readonly displayName: string
+  readonly role: 'member' | 'admin'
+  readonly deviceId: string
+  readonly deviceLabel: string
+  readonly publicKeyFingerprint: string
+  readonly authorizedProjects: readonly string[]
+  readonly feishuPerson: VerifiedPerson | null
 }
 
 /** Staged file payload supplied to `stageRevision`. */
@@ -589,7 +764,7 @@ export function resolvePublishedSeatAllowedTools(
  * private file staging, immutable snapshot revisions, CAS-guarded promotion, crash reconciliation,
  * rollback, guided Feishu group binding, and redacted audit logging.
  */
-export class CloudDeploymentStore {
+export class CloudDeploymentStore implements AdminControlHandler {
   private readonly adminAuth: KvTable<string, AdminAuthRecord>
   private readonly adminTokens: KvTable<string, AdminTokenRecord>
   private readonly revisions: KvTable<string, DeploymentRevisionRecord>
@@ -599,9 +774,24 @@ export class CloudDeploymentStore {
   private readonly feishuRoutes: KvTable<string, BoundFeishuGroupRoute>
   private readonly auditLog: KvTable<string, CloudAuditLogEntry>
   private readonly pinnedDeliveries: KvTable<string, PinnedDeliveryRecord>
+  private readonly orgState: KvTable<string, OrgStateRecord>
+  private readonly orgMembers: KvTable<string, OrgMemberRecord>
+  private readonly orgDevices: KvTable<string, OrgDeviceRecord>
+  private readonly orgInvitations: KvTable<string, OrgInvitationRecord>
+  private readonly pendingEnrollments: KvTable<string, PendingDeviceEnrollmentRecord>
+  private readonly sshChallenges: KvTable<string, AdminSshChallengeRecord>
+  private readonly adminSessions: KvTable<string, AdminSessionRecord>
+  private readonly publicationRequests: KvTable<string, PublicationRequestRecord>
   private readonly stateDirectory: string
   private readonly publishRoot: string
   private readonly defaultOperatorId: string | undefined
+  private readonly adminRegisterPath: string | undefined
+  private readonly enforceRegisterPermissions: boolean
+  private readonly fallbackOrganizationName: string
+  private readonly adminSessionTtlMs: number
+  private readonly sshChallengeTtlMs: number
+  private readonly notificationRetryDelaysMs: readonly number[]
+  private readonly onPublicationNotificationPending: (() => void) | undefined
   private readonly getInventory: () => LinuxCapabilityInventory
   private readonly now: () => number
   private readonly verifyActiveGrants: CloudDeploymentStoreOptions['verifyActiveGrants']
@@ -610,6 +800,24 @@ export class CloudDeploymentStore {
   private chain: Promise<unknown> = Promise.resolve()
 
   private constructor(options: CloudDeploymentStoreOptions) {
+    const sessionTtlMs = options.adminSessionTtlMs ?? DEFAULT_ADMIN_SESSION_TTL_MS
+    if (
+      !Number.isInteger(sessionTtlMs)
+      || sessionTtlMs < MIN_ADMIN_SESSION_TTL_MS
+      || sessionTtlMs > MAX_ADMIN_SESSION_TTL_MS
+    ) {
+      throw new Error(
+        `adminSessionTtlMs must be an integer between ${MIN_ADMIN_SESSION_TTL_MS} and ${MAX_ADMIN_SESSION_TTL_MS}ms`,
+      )
+    }
+    const challengeTtlMs = options.sshChallengeTtlMs ?? DEFAULT_SSH_CHALLENGE_TTL_MS
+    if (!Number.isInteger(challengeTtlMs) || challengeTtlMs < 5_000 || challengeTtlMs > 15 * 60_000) {
+      throw new Error('sshChallengeTtlMs must be an integer between 5000 and 900000ms')
+    }
+    const retryDelays = options.notificationRetryDelaysMs ?? DEFAULT_NOTIFICATION_RETRY_DELAYS_MS
+    if (retryDelays.some(ms => !Number.isInteger(ms) || ms < 0 || ms > 3_600_000)) {
+      throw new Error('notificationRetryDelaysMs entries must be integers between 0 and 3600000ms')
+    }
     this.adminAuth = options.domain.table('admin_auth')
     this.adminTokens = options.domain.table('admin_tokens')
     this.revisions = options.domain.table('revisions')
@@ -619,9 +827,24 @@ export class CloudDeploymentStore {
     this.feishuRoutes = options.domain.table('feishu_routes')
     this.auditLog = options.domain.table('audit_log')
     this.pinnedDeliveries = options.domain.table('pinned_deliveries')
+    this.orgState = options.domain.table('org_state')
+    this.orgMembers = options.domain.table('org_members')
+    this.orgDevices = options.domain.table('org_devices')
+    this.orgInvitations = options.domain.table('org_invitations')
+    this.pendingEnrollments = options.domain.table('pending_enrollments')
+    this.sshChallenges = options.domain.table('ssh_challenges')
+    this.adminSessions = options.domain.table('admin_sessions')
+    this.publicationRequests = options.domain.table('publication_requests')
     this.stateDirectory = options.stateDirectory
     this.publishRoot = options.publishRoot
     this.defaultOperatorId = options.defaultOperatorId
+    this.adminRegisterPath = options.adminRegisterPath
+    this.enforceRegisterPermissions = options.enforceRegisterPermissions ?? false
+    this.fallbackOrganizationName = options.organizationName?.trim() || options.getInventory().tenantId
+    this.adminSessionTtlMs = sessionTtlMs
+    this.sshChallengeTtlMs = challengeTtlMs
+    this.notificationRetryDelaysMs = [...retryDelays]
+    this.onPublicationNotificationPending = options.onPublicationNotificationPending
     this.getInventory = options.getInventory
     this.ingressCoordinator = options.ingressCoordinator
     this.verifyActiveGrants = options.verifyActiveGrants
@@ -1064,6 +1287,7 @@ export class CloudDeploymentStore {
         rotatedFromTokenId: null,
         revokedAt: null,
         revokedReason: null,
+        legacyPrivilegesDisabled: true,
       })
       await this.adminAuth.put('bootstrap', {
         ...auth,
@@ -1117,7 +1341,165 @@ export class CloudDeploymentStore {
       tenantId: record.tenantId,
       label: record.label,
       authorizedProjects: [...record.authorizedProjects],
+      authKind: 'legacy_bearer',
     }
+  }
+
+  /**
+   * Return all historic legacy admin token records (redacted; token hashes omitted)
+   * retained across v1 → v2 schema migration.
+   *
+   * @returns Historical legacy token metadata records.
+   */
+  listHistoricalAdminTokens(): readonly Omit<AdminTokenRecord, 'tokenHash'>[] {
+    return tableValues(this.adminTokens).map(({ tokenHash: _hash, ...rest }) => rest)
+  }
+
+  /**
+   * Read the durable singleton organization state (fenced register generation and migration metadata).
+   *
+   * @returns Current `OrgStateRecord`.
+   */
+  currentOrgState(): OrgStateRecord {
+    const state = this.orgState.get('current')
+    if (!state) throw new Error('Organization state is not initialized')
+    return state
+  }
+
+  /**
+   * Authenticate an enrolled organization member device bearer token (`dsh-dev.<deviceId>.<secret>`).
+   * Rejects removed members (invalidating all their devices), revoked single devices (leaving other
+   * devices usable), wrong-tenant tokens, legacy tokens, and participant room credentials.
+   *
+   * @param bearerToken - Raw bearer token string without the `Bearer ` prefix.
+   * @returns Authenticated organization device identity.
+   */
+  authenticateDeviceToken(bearerToken: string): AuthenticatedOrgDevice {
+    const match = /^dsh-dev\.([0-9a-f-]{36})\.([a-zA-Z0-9_-]{24,256})$/.exec(bearerToken.trim())
+    if (!match?.[1] || !match[2] || !z.uuid().safeParse(match[1]).success) {
+      throw new CloudDeploymentError('INVALID_DEVICE_CREDENTIAL', 401, 'Valid enrolled device credential is required')
+    }
+    const deviceId = match[1]
+    const secretPart = match[2]
+    const device = this.orgDevices.get(deviceId)
+    if (!device) {
+      throw new CloudDeploymentError('INVALID_DEVICE_CREDENTIAL', 401, 'Device credential is not recognized')
+    }
+    if (!constantTimeHexEqual(sha256Hex(secretPart), device.tokenHash)) {
+      throw new CloudDeploymentError('INVALID_DEVICE_CREDENTIAL', 401, 'Device credential is invalid')
+    }
+    const expectedTenant = this.getInventory().tenantId
+    if (device.tenantId !== expectedTenant) {
+      throw new CloudDeploymentError('TENANT_MISMATCH', 403, 'Device credential belongs to a different organization')
+    }
+    const member = this.orgMembers.get(device.memberId)
+    if (!member || member.tenantId !== expectedTenant) {
+      throw new CloudDeploymentError('MEMBER_NOT_FOUND', 401, 'Member account for this device does not exist')
+    }
+    if (member.status !== 'active') {
+      throw new CloudDeploymentError('MEMBER_REMOVED', 403, 'Member account has been removed from this organization')
+    }
+    if (device.status !== 'active') {
+      throw new CloudDeploymentError('DEVICE_REVOKED', 401, 'This device credential has been revoked')
+    }
+    return {
+      tenantId: member.tenantId,
+      organizationName: member.organizationName,
+      memberId: member.memberId,
+      displayName: member.displayName,
+      role: member.role,
+      deviceId: device.deviceId,
+      deviceLabel: device.label,
+      publicKeyFingerprint: device.publicKeyFingerprint,
+      authorizedProjects: [...member.authorizedProjects],
+      feishuPerson: member.feishuPerson ?? null,
+    }
+  }
+
+  /**
+   * Authenticate a short-lived, revocable SSH-verified HTTPS administration session token
+   * (`dsh-admsess.<sessionId>.<secret>`). Live host-register freshness and grant generation are
+   * additionally re-checked inside the sole writer at every privileged decision.
+   *
+   * @param sessionToken - Raw session token string without `Bearer ` prefix.
+   * @param boundDevice - Optional enrolled device context that must match the session's member/device.
+   * @returns Authenticated SSH-verified administrator principal.
+   */
+  authenticateAdminSessionToken(
+    sessionToken: string,
+    boundDevice?: AuthenticatedOrgDevice,
+  ): AuthenticatedAdmin {
+    const match = /^dsh-admsess\.([0-9a-f-]{36})\.([a-zA-Z0-9_-]{24,256})$/.exec(sessionToken.trim())
+    if (!match?.[1] || !match[2] || !z.uuid().safeParse(match[1]).success) {
+      throw new CloudDeploymentError('ADMIN_SESSION_REQUIRED', 401, 'Valid SSH-verified administrator session is required')
+    }
+    const sessionId = match[1]
+    const secretPart = match[2]
+    const session = this.adminSessions.get(sessionId)
+    if (!session) {
+      throw new CloudDeploymentError('ADMIN_SESSION_REQUIRED', 401, 'Administrator session is not recognized')
+    }
+    if (!constantTimeHexEqual(sha256Hex(secretPart), session.sessionTokenHash)) {
+      throw new CloudDeploymentError('ADMIN_SESSION_REQUIRED', 401, 'Administrator session credential is invalid')
+    }
+    const expectedTenant = this.getInventory().tenantId
+    if (session.tenantId !== expectedTenant) {
+      throw new CloudDeploymentError('TENANT_MISMATCH', 403, 'Administrator session belongs to a different organization')
+    }
+    if (session.revokedAt !== null) {
+      throw new CloudDeploymentError('ADMIN_SESSION_REVOKED', 403, 'Administrator session has been revoked')
+    }
+    if (this.now() >= Date.parse(session.expiresAt)) {
+      throw new CloudDeploymentError('ADMIN_SESSION_EXPIRED', 401, 'Administrator session has expired; re-verify over SSH')
+    }
+    if (boundDevice && (boundDevice.memberId !== session.memberId || boundDevice.deviceId !== session.deviceId)) {
+      throw new CloudDeploymentError('ADMIN_SESSION_REQUIRED', 403, 'Administrator session does not match authenticated device')
+    }
+    const member = this.orgMembers.get(session.memberId)
+    if (!member || member.status !== 'active') {
+      throw new CloudDeploymentError('MEMBER_REMOVED', 403, 'Administrator member account is no longer active')
+    }
+    const device = this.orgDevices.get(session.deviceId)
+    if (!device || device.status !== 'active') {
+      throw new CloudDeploymentError('DEVICE_REVOKED', 401, 'Administrator device has been revoked')
+    }
+    return {
+      tokenId: session.sessionId,
+      tenantId: session.tenantId,
+      label: `${member.displayName} (${device.label})`,
+      authorizedProjects: [...session.authorizedProjects],
+      authKind: 'ssh_session',
+      memberId: session.memberId,
+      displayName: member.displayName,
+      deviceId: session.deviceId,
+      sessionId: session.sessionId,
+      sshPrincipal: session.sshPrincipal,
+      grantGeneration: session.grantGeneration,
+      registerGeneration: session.registerGeneration,
+    }
+  }
+
+  /**
+   * Authenticate any presented admin credential header — distinguishing SSH-verified admin sessions
+   * from legacy bearer tokens (which are denied for privileged operations) and member device tokens.
+   *
+   * @param bearerToken - Raw bearer token presented on an admin route.
+   * @returns Authenticated admin principal (tagged by `authKind`).
+   */
+  authenticateAnyAdminCredential(bearerToken: string): AuthenticatedAdmin {
+    const trimmed = bearerToken.trim()
+    if (trimmed.startsWith('dsh-admsess.')) {
+      return this.authenticateAdminSessionToken(trimmed)
+    }
+    if (trimmed.startsWith('dsh-dev.')) {
+      this.authenticateDeviceToken(trimmed)
+      throw new CloudDeploymentError(
+        'ADMIN_SESSION_REQUIRED',
+        403,
+        'Member device credentials cannot perform administration operations; SSH administrator verification is required',
+      )
+    }
+    return this.authenticateAdminToken(trimmed)
   }
 
   /**
@@ -1133,6 +1515,7 @@ export class CloudDeploymentStore {
     readonly rotatedFromTokenId: string
   }> {
     return this.mutate(async () => {
+      await this.assertPrivilegedAdminLocked(actor)
       const existing = this.adminTokens.get(actor.tokenId)
       if (!existing || existing.revokedAt !== null) {
         throw new CloudDeploymentError('ADMIN_TOKEN_REVOKED', 401, 'Admin credential is no longer active')
@@ -1244,164 +1627,174 @@ export class CloudDeploymentStore {
     readonly validation: CloudReleaseValidationReport
     readonly idempotentReplay: boolean
   }> {
-    return this.mutate(async () => {
-      this.assertTenantAndProject(actor, input.manifest.tenantId, input.manifest.projectCode)
-      const manifestDigest = computeCloudReleaseManifestDigest(input.manifest)
+    return this.mutate(() => this.stageRevisionLocked(actor, input))
+  }
 
-      // Check idempotent retry by persistent uploadRequestId.
-      const existingByRequest = this.findRevisionByUploadRequestId(input.uploadRequestId)
-      if (existingByRequest !== undefined) {
-        if (existingByRequest.manifestDigest !== manifestDigest || existingByRequest.projectCode !== input.manifest.projectCode) {
-          await this.appendAudit({
-            actorTokenId: actor.tokenId,
-            action: 'deployment_stage',
-            tenantId: actor.tenantId,
-            projectCode: input.manifest.projectCode,
-            revisionId: existingByRequest.revisionId,
-            outcome: 'conflict',
-            detail: `Conflicting payload for uploadRequestId ${input.uploadRequestId}`,
-          })
-          throw new CloudDeploymentError(
-            'UPLOAD_REQUEST_CONFLICT',
-            409,
-            `Upload request ID '${input.uploadRequestId}' was already used for a different manifest payload`,
-          )
-        }
-        const replayValidation = validateCloudReleaseManifest(input.manifest, {
-          checkedBy: 'linux-runtime',
-          inventory: this.getInventory(),
-          enforceTenantMatch: true,
-          enforceProjectGrant: true,
-          enforceProvisionedCredentialRefs: true,
+  private async stageRevisionLocked(actor: AuthenticatedAdmin, input: {
+    readonly uploadRequestId: string
+    readonly manifest: CloudReleaseManifest
+    readonly files: readonly StagedFileInput[]
+  }): Promise<{
+    readonly revision: DeploymentRevisionRecord
+    readonly validation: CloudReleaseValidationReport
+    readonly idempotentReplay: boolean
+  }> {
+    this.assertTenantAndProject(actor, input.manifest.tenantId, input.manifest.projectCode)
+    const manifestDigest = computeCloudReleaseManifestDigest(input.manifest)
+
+    // Check idempotent retry by persistent uploadRequestId.
+    const existingByRequest = this.findRevisionByUploadRequestId(input.uploadRequestId)
+    if (existingByRequest !== undefined) {
+      if (existingByRequest.manifestDigest !== manifestDigest || existingByRequest.projectCode !== input.manifest.projectCode) {
+        await this.appendAudit({
+          actorTokenId: actor.tokenId,
+          action: 'deployment_stage',
+          tenantId: actor.tenantId,
+          projectCode: input.manifest.projectCode,
+          revisionId: existingByRequest.revisionId,
+          outcome: 'conflict',
+          detail: `Conflicting payload for uploadRequestId ${input.uploadRequestId}`,
         })
-        return { revision: existingByRequest, validation: replayValidation, idempotentReplay: true }
+        throw new CloudDeploymentError(
+          'UPLOAD_REQUEST_CONFLICT',
+          409,
+          `Upload request ID '${input.uploadRequestId}' was already used for a different manifest payload`,
+        )
       }
-
-      // Build file buffer map and reject duplicate paths cleanly before touching disk.
-      const stagedMap = new Map<string, Buffer>()
-      for (const file of input.files) {
-        if (!isSafeRelativeReleasePath(file.relativePath) || stagedMap.has(file.relativePath)) {
-          const invalidReport = validateCloudReleaseManifest(input.manifest, {
-            checkedBy: 'linux-runtime',
-            inventory: this.getInventory(),
-            stagedFiles: stagedMap,
-            enforceTenantMatch: true,
-            enforceProjectGrant: true,
-            enforceProvisionedCredentialRefs: true,
-          })
-          throw new CloudDeploymentError(
-            'MANIFEST_VALIDATION_FAILED',
-            422,
-            `Invalid or duplicate staged file path '${file.relativePath}'`,
-            { validation: invalidReport },
-          )
-        }
-        stagedMap.set(file.relativePath, file.content)
-      }
-
-      const validation = validateCloudReleaseManifest(input.manifest, {
+      const replayValidation = validateCloudReleaseManifest(input.manifest, {
         checkedBy: 'linux-runtime',
         inventory: this.getInventory(),
-        stagedFiles: stagedMap,
         enforceTenantMatch: true,
         enforceProjectGrant: true,
         enforceProvisionedCredentialRefs: true,
       })
-      if (!validation.ok) {
-        await this.appendAudit({
-          actorTokenId: actor.tokenId,
-          action: 'deployment_stage',
-          tenantId: actor.tenantId,
-          projectCode: input.manifest.projectCode,
-          revisionId: null,
-          outcome: 'denied',
-          detail: `Rejected stage (${validation.issues.length} validation issue(s))`,
+      return { revision: existingByRequest, validation: replayValidation, idempotentReplay: true }
+    }
+
+    // Build file buffer map and reject duplicate paths cleanly before touching disk.
+    const stagedMap = new Map<string, Buffer>()
+    for (const file of input.files) {
+      if (!isSafeRelativeReleasePath(file.relativePath) || stagedMap.has(file.relativePath)) {
+        const invalidReport = validateCloudReleaseManifest(input.manifest, {
+          checkedBy: 'linux-runtime',
+          inventory: this.getInventory(),
+          stagedFiles: stagedMap,
+          enforceTenantMatch: true,
+          enforceProjectGrant: true,
+          enforceProvisionedCredentialRefs: true,
         })
         throw new CloudDeploymentError(
           'MANIFEST_VALIDATION_FAILED',
           422,
-          `Release manifest failed independent Linux validation (${validation.issues.length} issue(s))`,
-          { validation },
+          `Invalid or duplicate staged file path '${file.relativePath}'`,
+          { validation: invalidReport },
         )
       }
+      stagedMap.set(file.relativePath, file.content)
+    }
 
-      const revisionNumber = this.nextRevisionNumber()
-      const revisionId = `rev-${revisionNumber}`
-      const snapshotVersion = await this.nextSnapshotVersion()
-      const stagingDir = join(this.stateDirectory, 'deployments', 'staging', `${revisionId}-${randomUUID()}`)
-      const versionsRoot = join(this.publishRoot, 'versions')
-      const finalSnapshotDir = join(versionsRoot, snapshotVersion)
-
-      await mkdir(stagingDir, { recursive: true, mode: 0o700 })
-      try {
-        for (const entry of input.manifest.files) {
-          const content = stagedMap.get(entry.relativePath)
-          if (content === undefined) {
-            throw new CloudDeploymentError('MANIFEST_VALIDATION_FAILED', 422, `Missing content for '${entry.relativePath}'`)
-          }
-          const targetPath = join(stagingDir, ...entry.relativePath.split('/'))
-          await mkdir(dirname(targetPath), { recursive: true, mode: 0o700 })
-          await writeFile(targetPath, content, { mode: 0o444 })
-        }
-
-        const groupReadableFiles = input.manifest.desiredAudience.groupReadable
-          ? input.manifest.files.filter(f => f.groupReadable).map(f => f.relativePath)
-          : undefined
-        const snapshotManifest: SnapshotManifest = {
-          version: snapshotVersion,
-          projectCode: input.manifest.projectCode,
-          ...(input.manifest.projectTitle !== undefined ? { projectTitle: input.manifest.projectTitle } : {}),
-          guidelines: input.manifest.guidelinesFile,
-          groupReadable: input.manifest.desiredAudience.groupReadable,
-          ...(groupReadableFiles !== undefined ? { groupReadableFiles } : {}),
-        }
-        const manifestHandle = await open(join(stagingDir, 'manifest.json'), 'w', 0o444)
-        try {
-          await manifestHandle.writeFile(JSON.stringify(snapshotManifest))
-          await manifestHandle.sync()
-        } finally {
-          await manifestHandle.close()
-        }
-
-        await mkdir(versionsRoot, { recursive: true, mode: 0o700 })
-        await rename(stagingDir, finalSnapshotDir)
-        const canonicalSnapshotPath = await realpath(finalSnapshotDir)
-        const nowIso = this.nowIso()
-        const record: DeploymentRevisionRecord = {
-          revisionId,
-          tenantId: actor.tenantId,
-          projectCode: input.manifest.projectCode,
-          uploadRequestId: input.uploadRequestId,
-          manifestDigest,
-          manifest: input.manifest,
-          snapshotVersion,
-          snapshotPath: canonicalSnapshotPath,
-          status: 'staged',
-          generation: 0,
-          ingressEnabled: false,
-          createdAt: nowIso,
-          activatedAt: null,
-          supersededAt: null,
-          createdByTokenId: actor.tokenId,
-          lastActivationRequestId: null,
-          lastError: null,
-        }
-        await this.revisions.put(revisionId, record)
-        await this.appendAudit({
-          actorTokenId: actor.tokenId,
-          action: 'deployment_stage',
-          tenantId: actor.tenantId,
-          projectCode: input.manifest.projectCode,
-          revisionId,
-          outcome: 'ok',
-          detail: `Staged immutable revision ${revisionId} (${snapshotVersion}, ${input.manifest.files.length} file(s), ingress disabled)`,
-        })
-        return { revision: record, validation, idempotentReplay: false }
-      } catch (error) {
-        await rm(stagingDir, { recursive: true, force: true }).catch(() => undefined)
-        throw error
-      }
+    const validation = validateCloudReleaseManifest(input.manifest, {
+      checkedBy: 'linux-runtime',
+      inventory: this.getInventory(),
+      stagedFiles: stagedMap,
+      enforceTenantMatch: true,
+      enforceProjectGrant: true,
+      enforceProvisionedCredentialRefs: true,
     })
+    if (!validation.ok) {
+      await this.appendAudit({
+        actorTokenId: actor.tokenId,
+        action: 'deployment_stage',
+        tenantId: actor.tenantId,
+        projectCode: input.manifest.projectCode,
+        revisionId: null,
+        outcome: 'denied',
+        detail: `Rejected stage (${validation.issues.length} validation issue(s))`,
+      })
+      throw new CloudDeploymentError(
+        'MANIFEST_VALIDATION_FAILED',
+        422,
+        `Release manifest failed independent Linux validation (${validation.issues.length} issue(s))`,
+        { validation },
+      )
+    }
+
+    const revisionNumber = this.nextRevisionNumber()
+    const revisionId = `rev-${revisionNumber}`
+    const snapshotVersion = await this.nextSnapshotVersion()
+    const stagingDir = join(this.stateDirectory, 'deployments', 'staging', `${revisionId}-${randomUUID()}`)
+    const versionsRoot = join(this.publishRoot, 'versions')
+    const finalSnapshotDir = join(versionsRoot, snapshotVersion)
+
+    await mkdir(stagingDir, { recursive: true, mode: 0o700 })
+    try {
+      for (const entry of input.manifest.files) {
+        const content = stagedMap.get(entry.relativePath)
+        if (content === undefined) {
+          throw new CloudDeploymentError('MANIFEST_VALIDATION_FAILED', 422, `Missing content for '${entry.relativePath}'`)
+        }
+        const targetPath = join(stagingDir, ...entry.relativePath.split('/'))
+        await mkdir(dirname(targetPath), { recursive: true, mode: 0o700 })
+        await writeFile(targetPath, content, { mode: 0o444 })
+      }
+
+      const groupReadableFiles = input.manifest.desiredAudience.groupReadable
+        ? input.manifest.files.filter(f => f.groupReadable).map(f => f.relativePath)
+        : undefined
+      const snapshotManifest: SnapshotManifest = {
+        version: snapshotVersion,
+        projectCode: input.manifest.projectCode,
+        ...(input.manifest.projectTitle !== undefined ? { projectTitle: input.manifest.projectTitle } : {}),
+        guidelines: input.manifest.guidelinesFile,
+        groupReadable: input.manifest.desiredAudience.groupReadable,
+        ...(groupReadableFiles !== undefined ? { groupReadableFiles } : {}),
+      }
+      const manifestHandle = await open(join(stagingDir, 'manifest.json'), 'w', 0o444)
+      try {
+        await manifestHandle.writeFile(JSON.stringify(snapshotManifest))
+        await manifestHandle.sync()
+      } finally {
+        await manifestHandle.close()
+      }
+
+      await mkdir(versionsRoot, { recursive: true, mode: 0o700 })
+      await rename(stagingDir, finalSnapshotDir)
+      const canonicalSnapshotPath = await realpath(finalSnapshotDir)
+      const nowIso = this.nowIso()
+      const record: DeploymentRevisionRecord = {
+        revisionId,
+        tenantId: actor.tenantId,
+        projectCode: input.manifest.projectCode,
+        uploadRequestId: input.uploadRequestId,
+        manifestDigest,
+        manifest: input.manifest,
+        snapshotVersion,
+        snapshotPath: canonicalSnapshotPath,
+        status: 'staged',
+        generation: 0,
+        ingressEnabled: false,
+        createdAt: nowIso,
+        activatedAt: null,
+        supersededAt: null,
+        createdByTokenId: actor.tokenId,
+        lastActivationRequestId: null,
+        lastError: null,
+      }
+      await this.revisions.put(revisionId, record)
+      await this.appendAudit({
+        actorTokenId: actor.tokenId,
+        action: 'deployment_stage',
+        tenantId: actor.tenantId,
+        projectCode: input.manifest.projectCode,
+        revisionId,
+        outcome: 'ok',
+        detail: `Staged immutable revision ${revisionId} (${snapshotVersion}, ${input.manifest.files.length} file(s), ingress disabled)`,
+      })
+      return { revision: record, validation, idempotentReplay: false }
+    } catch (error) {
+      await rm(stagingDir, { recursive: true, force: true }).catch(() => undefined)
+      throw error
+    }
   }
 
   /**
@@ -1430,6 +1823,7 @@ export class CloudDeploymentStore {
     readonly idempotentReplay: boolean
   }> {
     return this.mutate(async () => {
+      await this.assertPrivilegedAdminLocked(actor)
       const target = this.revisions.get(input.revisionId)
       if (!target) {
         throw new CloudDeploymentError('REVISION_NOT_FOUND', 404, `Revision '${input.revisionId}' does not exist`)
@@ -1522,6 +1916,7 @@ export class CloudDeploymentStore {
     readonly idempotentReplay: boolean
   }> {
     return this.mutate(async () => {
+      await this.assertPrivilegedAdminLocked(actor)
       const target = this.revisions.get(input.targetRevisionId)
       if (!target) {
         throw new CloudDeploymentError('REVISION_NOT_FOUND', 404, `Revision '${input.targetRevisionId}' does not exist`)
@@ -1696,6 +2091,7 @@ export class CloudDeploymentStore {
     readonly code: string
   }> {
     return this.mutate(async () => {
+      await this.assertPrivilegedAdminLocked(actor)
       const target = this.revisions.get(input.targetRevisionId)
       if (!target) {
         throw new CloudDeploymentError('REVISION_NOT_FOUND', 404, `Revision '${input.targetRevisionId}' does not exist`)
@@ -1884,8 +2280,37 @@ export class CloudDeploymentStore {
           })
           return { matched: false, reason: 'Sender is not the authorized platform claimant for this challenge' }
         }
-        const creatorToken = this.adminTokens.get(record.createdByTokenId)
-        if (!creatorToken || creatorToken.revokedAt !== null) {
+        let creatorAuthorityValid = false
+        const creatorSession = this.adminSessions.get(record.createdByTokenId)
+        if (creatorSession !== undefined) {
+          if (creatorSession.revokedAt === null && Date.parse(creatorSession.expiresAt) > nowMs) {
+            const creatorMember = this.orgMembers.get(creatorSession.memberId)
+            const creatorDevice = this.orgDevices.get(creatorSession.deviceId)
+            if (creatorMember?.status === 'active' && creatorDevice?.status === 'active') {
+              let register: TenantAdminRegister | undefined
+              try {
+                register = await this.loadAdminRegisterLocked()
+              } catch (_registerError) {
+                // Unreadable or stale host register fails closed for group binding capture.
+                register = undefined
+              }
+              const entry = register?.admins.find(a => a.memberId === creatorSession.memberId)
+              creatorAuthorityValid = Boolean(
+                entry
+                && entry.status === 'active'
+                && entry.grantGeneration === creatorSession.grantGeneration,
+              )
+            }
+          }
+        } else {
+          const creatorToken = this.adminTokens.get(record.createdByTokenId)
+          creatorAuthorityValid = Boolean(
+            creatorToken
+            && creatorToken.revokedAt === null
+            && creatorToken.legacyPrivilegesDisabled !== true,
+          )
+        }
+        if (!creatorAuthorityValid) {
           await this.appendAudit({
             actorTokenId: record.createdByTokenId,
             action: 'feishu_group_binding_capture',
@@ -1975,6 +2400,7 @@ export class CloudDeploymentStore {
     readonly challenge: RedactedGroupBindingChallenge
   }> {
     return this.mutate(async () => {
+      await this.assertPrivilegedAdminLocked(actor)
       await this.expireStaleChallengesLocked()
       const record = this.groupChallenges.get(input.challengeId)
       if (!record) {
@@ -2144,6 +2570,7 @@ export class CloudDeploymentStore {
    */
   cancelGroupBinding(actor: AuthenticatedAdmin, challengeId: string): Promise<RedactedGroupBindingChallenge> {
     return this.mutate(async () => {
+      await this.assertPrivilegedAdminLocked(actor)
       const record = this.groupChallenges.get(challengeId)
       if (!record) {
         throw new CloudDeploymentError('CHALLENGE_NOT_FOUND', 404, `Group binding challenge '${challengeId}' not found`)
@@ -2193,6 +2620,7 @@ export class CloudDeploymentStore {
     readonly idempotentReplay: boolean
   }> {
     return this.mutate(async () => {
+      await this.assertPrivilegedAdminLocked(actor)
       const appId = input.appId.trim()
       if (appId === '') {
         throw new CloudDeploymentError('CHALLENGE_INVALID_STATE', 400, 'Feishu App ID is required for listener release')
@@ -2567,6 +2995,2666 @@ export class CloudDeploymentStore {
     }
 
     await this.expireStaleChallengesLocked()
+
+    // Schema v1 -> v2 monotonic migration: disable activation/approval privileges on all legacy bearer tokens
+    // while retaining historic token IDs as historical records, and fence any loaded host admin register.
+    const existingOrg = this.orgState.get('current')
+    const legacyTokens = tableValues(this.adminTokens)
+    const disabledIds: string[] = []
+    for (const token of legacyTokens) {
+      if (token.legacyPrivilegesDisabled !== true) {
+        await this.adminTokens.put(token.tokenId, {
+          ...token,
+          legacyPrivilegesDisabled: true,
+        })
+        disabledIds.push(token.tokenId)
+      }
+    }
+    let organizationName = existingOrg?.organizationName ?? this.fallbackOrganizationName
+    let fencedRegisterGeneration = existingOrg?.fencedRegisterGeneration ?? 0
+    let startupRegister: TenantAdminRegister | undefined
+    if (this.adminRegisterPath !== undefined) {
+      try {
+        startupRegister = await readTenantAdminRegister(this.adminRegisterPath, tenantId, {
+          minRegisterGeneration: fencedRegisterGeneration > 0 ? fencedRegisterGeneration : undefined,
+          enforcePermissions: this.enforceRegisterPermissions,
+        })
+        organizationName = startupRegister.organizationName
+        if (startupRegister.registerGeneration > fencedRegisterGeneration) {
+          fencedRegisterGeneration = startupRegister.registerGeneration
+        }
+      } catch {
+        // Register may be provisioned later or unavailable at startup; privileged operations fail closed on live reads.
+      }
+    }
+    const nextMigration = existingOrg?.schemaMigration ?? (disabledIds.length > 0
+      ? {
+        fromVersion: 1,
+        toVersion: CLOUD_DEPLOYMENT_SCHEMA_VERSION,
+        migratedAt: nowIso,
+        legacyTokensDisabledAt: nowIso,
+        legacyTokenIdsDisabled: disabledIds,
+      }
+      : null)
+    const nextOrgState: OrgStateRecord = {
+      id: 'current',
+      tenantId,
+      organizationName,
+      fencedRegisterGeneration,
+      revokedMemberGenerations: existingOrg?.revokedMemberGenerations ?? {},
+      schemaMigration: nextMigration,
+      updatedAt: nowIso,
+    }
+    await this.orgState.put('current', nextOrgState)
+    if (disabledIds.length > 0) {
+      await this.appendAudit({
+        actorTokenId: null,
+        action: 'schema_migrate_v2_disable_legacy_tokens',
+        tenantId,
+        projectCode: null,
+        revisionId: null,
+        outcome: 'ok',
+        detail: `Migrated to schema v2 and disabled privileged ops on ${disabledIds.length} legacy bearer token(s)`,
+      })
+    }
+    if (startupRegister !== undefined) {
+      await this.reconcileSessionsAgainstRegisterLocked(startupRegister)
+    }
+  }
+
+  /**
+   * Read and validate the live host administrator register against the tenant's fenced generation.
+   */
+  private async loadAdminRegisterLocked(): Promise<TenantAdminRegister> {
+    if (!this.adminRegisterPath) {
+      throw new CloudDeploymentError(
+        'ADMIN_REGISTER_UNAVAILABLE',
+        503,
+        'Host administrator register is not configured for this tenant',
+      )
+    }
+    const tenantId = this.getInventory().tenantId
+    const org = this.currentOrgState()
+    try {
+      const register = await readTenantAdminRegister(this.adminRegisterPath, tenantId, {
+        minRegisterGeneration: org.fencedRegisterGeneration > 0 ? org.fencedRegisterGeneration : undefined,
+        enforcePermissions: this.enforceRegisterPermissions,
+      })
+      if (
+        register.registerGeneration > org.fencedRegisterGeneration
+        || register.organizationName !== org.organizationName
+      ) {
+        await this.orgState.put('current', {
+          ...org,
+          organizationName: register.organizationName,
+          fencedRegisterGeneration: Math.max(org.fencedRegisterGeneration, register.registerGeneration),
+          updatedAt: this.nowIso(),
+        })
+      }
+      return register
+    } catch (error) {
+      if (error instanceof AdminRegisterError) {
+        if (error.code === 'ADMIN_REGISTER_STALE') {
+          throw new CloudDeploymentError('ADMIN_REGISTER_STALE', 503, error.message)
+        }
+        throw new CloudDeploymentError('ADMIN_REGISTER_UNAVAILABLE', 503, error.message)
+      }
+      throw new CloudDeploymentError(
+        'ADMIN_REGISTER_UNAVAILABLE',
+        503,
+        error instanceof Error ? error.message : 'Unable to read host administrator register',
+      )
+    }
+  }
+
+  /**
+   * Enforce live SSH-verified administrator authority inside the serialized tenant writer.
+   * Rejects legacy bearer tokens, stale/missing host registers, expired/revoked sessions,
+   * revoked devices, removed members, and superseded/revoked host SSH grants.
+   */
+  private async assertPrivilegedAdminLocked(actor: AuthenticatedAdmin): Promise<{
+    readonly register: TenantAdminRegister
+    readonly entry: AdminRegisterEntry
+    readonly session: AdminSessionRecord
+    readonly member: OrgMemberRecord
+    readonly device: OrgDeviceRecord
+  }> {
+    if (actor.authKind !== 'ssh_session' || !actor.sessionId || !actor.memberId || !actor.deviceId) {
+      throw new CloudDeploymentError(
+        'LEGACY_TOKEN_PRIVILEGES_DISABLED',
+        403,
+        'Legacy bearer tokens cannot perform activation, approval, rollback, or organization administration; verify a named administrator over SSH',
+      )
+    }
+    const register = await this.loadAdminRegisterLocked()
+    const session = this.adminSessions.get(actor.sessionId)
+    if (!session) {
+      throw new CloudDeploymentError('ADMIN_SESSION_REQUIRED', 401, 'Administrator session is not recognized')
+    }
+    if (session.revokedAt !== null) {
+      throw new CloudDeploymentError('ADMIN_SESSION_REVOKED', 403, 'Administrator session has been revoked')
+    }
+    if (this.now() >= Date.parse(session.expiresAt)) {
+      throw new CloudDeploymentError('ADMIN_SESSION_EXPIRED', 401, 'Administrator session has expired; re-verify over SSH')
+    }
+    const member = this.orgMembers.get(session.memberId)
+    if (!member || member.status !== 'active') {
+      throw new CloudDeploymentError('MEMBER_REMOVED', 403, 'Administrator member account is not active')
+    }
+    const device = this.orgDevices.get(session.deviceId)
+    if (!device || device.status !== 'active') {
+      throw new CloudDeploymentError('DEVICE_REVOKED', 401, 'Administrator device has been revoked')
+    }
+    const entry = findActiveAdminInRegister(register, session.memberId)
+    const org = this.currentOrgState()
+    const fencedMemberGen = org.revokedMemberGenerations[session.memberId]
+    if (
+      !entry
+      || entry.sshPrincipal !== session.sshPrincipal
+      || entry.grantGeneration !== session.grantGeneration
+      || (fencedMemberGen !== undefined && session.grantGeneration <= fencedMemberGen)
+    ) {
+      await this.adminSessions.put(session.sessionId, {
+        ...session,
+        revokedAt: this.nowIso(),
+        revokedReason: 'host_admin_grant_revoked_or_superseded',
+      })
+      throw new CloudDeploymentError(
+        'ADMIN_GRANT_REVOKED',
+        403,
+        `Administrator SSH grant for '${session.memberId}' is revoked or superseded on this host`,
+      )
+    }
+    return { register, entry, session, member, device }
+  }
+
+  private async reconcileSessionsAgainstRegisterLocked(register: TenantAdminRegister): Promise<string[]> {
+    const invalidated: string[] = []
+    const nowIso = this.nowIso()
+    for (const session of tableValues(this.adminSessions)) {
+      if (session.revokedAt !== null) continue
+      const entry = findActiveAdminInRegister(register, session.memberId)
+      if (!entry || entry.grantGeneration !== session.grantGeneration || entry.sshPrincipal !== session.sshPrincipal) {
+        await this.adminSessions.put(session.sessionId, {
+          ...session,
+          revokedAt: nowIso,
+          revokedReason: `register_generation_${register.registerGeneration}_reconciled`,
+        })
+        invalidated.push(session.sessionId)
+      }
+    }
+    return invalidated
+  }
+
+  /**
+   * Handle host-side restricted SSH challenge verification inside the sole writer.
+   * Rejects deployment keys, shared logins, wrong principals, wrong members/devices,
+   * expired challenges, and nonce replays.
+   *
+   * @param command - Verified SSH challenge command from `octopus-ssh-admin-verify`.
+   * @returns Verification confirmation with effective host grant and register generations.
+   */
+  verifySshChallenge(command: VerifySshChallengeCommand): Promise<{
+    readonly verified: true
+    readonly challengeId: string
+    readonly memberId: string
+    readonly deviceId: string
+    readonly grantGeneration: number
+    readonly registerGeneration: number
+  }> {
+    return this.mutate(async () => {
+      const tenantId = this.getInventory().tenantId
+      if (command.tenantId !== tenantId) {
+        throw new CloudDeploymentError('TENANT_MISMATCH', 403, 'SSH challenge belongs to a different organization')
+      }
+      if (command.sshKeyKind !== 'admin_personal') {
+        await this.appendAudit({
+          actorTokenId: null,
+          action: 'ssh_challenge_verify',
+          tenantId,
+          projectCode: null,
+          revisionId: null,
+          outcome: 'denied',
+          detail: `Rejected ${command.sshKeyKind} SSH key for administrator challenge ${command.challengeId}`,
+        })
+        throw new CloudDeploymentError(
+          'DEPLOYMENT_KEY_DENIED',
+          403,
+          'Deployment keys and shared logins confer no administrator approval or enrollment rights',
+        )
+      }
+      const register = await this.loadAdminRegisterLocked()
+      const entry = findActiveAdminByPrincipal(register, command.memberId, command.verifiedSshPrincipal)
+      if (!entry) {
+        await this.appendAudit({
+          actorTokenId: null,
+          action: 'ssh_challenge_verify',
+          tenantId,
+          projectCode: null,
+          revisionId: null,
+          outcome: 'denied',
+          detail: `Rejected SSH principal '${command.verifiedSshPrincipal}' for member '${command.memberId}'`,
+        })
+        throw new CloudDeploymentError(
+          'ADMIN_GRANT_REVOKED',
+          403,
+          `SSH principal '${command.verifiedSshPrincipal}' is not an active administrator grant for '${command.memberId}'`,
+        )
+      }
+      const challenge = this.sshChallenges.get(command.challengeId)
+      if (!challenge) {
+        throw new CloudDeploymentError('CHALLENGE_NOT_FOUND', 404, 'SSH verification challenge was not found')
+      }
+      if (challenge.status === 'verified' || challenge.status === 'consumed') {
+        await this.appendAudit({
+          actorTokenId: null,
+          action: 'ssh_challenge_verify',
+          tenantId,
+          projectCode: null,
+          revisionId: null,
+          outcome: 'denied',
+          detail: `Rejected replayed SSH challenge ${command.challengeId}`,
+        })
+        throw new CloudDeploymentError('CHALLENGE_REPLAYED', 409, 'SSH challenge nonce was already used')
+      }
+      if (challenge.status !== 'pending') {
+        throw new CloudDeploymentError('CHALLENGE_INVALID_STATE', 409, `SSH challenge is '${challenge.status}'`)
+      }
+      if (this.now() >= Date.parse(challenge.expiresAt)) {
+        await this.sshChallenges.put(challenge.challengeId, { ...challenge, status: 'expired' })
+        throw new CloudDeploymentError('CHALLENGE_EXPIRED', 401, 'SSH verification challenge has expired')
+      }
+      if (
+        challenge.tenantId !== command.tenantId
+        || challenge.memberId !== command.memberId
+        || challenge.deviceId !== command.deviceId
+        || challenge.devicePublicKeyFingerprint !== command.publicKeyFingerprint
+        || !constantTimeHexEqual(sha256Hex(command.nonce), challenge.nonceHash)
+      ) {
+        await this.appendAudit({
+          actorTokenId: null,
+          action: 'ssh_challenge_verify',
+          tenantId,
+          projectCode: null,
+          revisionId: null,
+          outcome: 'denied',
+          detail: `SSH challenge ${command.challengeId} failed tenant/member/device/key/nonce binding`,
+        })
+        throw new CloudDeploymentError(
+          'CHALLENGE_MISMATCH',
+          403,
+          'SSH challenge does not match the bound organization, member, device, key fingerprint, or nonce',
+        )
+      }
+      const nowIso = this.nowIso()
+      await this.sshChallenges.put(challenge.challengeId, {
+        ...challenge,
+        status: 'verified',
+        verifiedSshPrincipal: entry.sshPrincipal,
+        verifiedGrantGeneration: entry.grantGeneration,
+        verifiedRegisterGeneration: register.registerGeneration,
+        verifiedAt: nowIso,
+      })
+      await this.appendAudit({
+        actorTokenId: null,
+        action: 'ssh_challenge_verify',
+        tenantId,
+        projectCode: null,
+        revisionId: null,
+        outcome: 'ok',
+        detail: `Verified SSH principal '${entry.sshPrincipal}' for ${entry.memberId} device ${challenge.deviceId} (grant gen ${entry.grantGeneration})`,
+      })
+      return {
+        verified: true,
+        challengeId: challenge.challengeId,
+        memberId: entry.memberId,
+        deviceId: challenge.deviceId,
+        grantGeneration: entry.grantGeneration,
+        registerGeneration: register.registerGeneration,
+      }
+    })
+  }
+
+  /**
+   * Synchronously fence an updated host administrator register generation inside the tenant
+   * writer queue, immediately invalidating active HTTPS admin sessions and pending challenges
+   * for revoked/superseded grants (persisting across restarts).
+   *
+   * @param command - Register generation and optional revoked member/generation details.
+   * @returns Fencing acknowledgement and invalidated session IDs.
+   */
+  fenceAdminRegister(command: FenceAdminRegisterCommand): Promise<{
+    readonly fenced: true
+    readonly fencedRegisterGeneration: number
+    readonly invalidatedSessionIds: readonly string[]
+  }> {
+    return this.mutate(async () => {
+      const tenantId = this.getInventory().tenantId
+      if (command.tenantId !== tenantId) {
+        throw new CloudDeploymentError('TENANT_MISMATCH', 403, 'Fence command belongs to a different organization')
+      }
+      const org = this.currentOrgState()
+      const nextFencedGen = Math.max(org.fencedRegisterGeneration, command.registerGeneration)
+      const nextRevokedMap: Record<string, number> = { ...org.revokedMemberGenerations }
+      if (command.revokedMemberId !== undefined) {
+        const prior = nextRevokedMap[command.revokedMemberId] ?? 0
+        nextRevokedMap[command.revokedMemberId] = Math.max(prior, command.revokedGrantGeneration ?? Number.MAX_SAFE_INTEGER)
+      }
+      const nowIso = this.nowIso()
+      await this.orgState.put('current', {
+        ...org,
+        fencedRegisterGeneration: nextFencedGen,
+        revokedMemberGenerations: nextRevokedMap,
+        updatedAt: nowIso,
+      })
+      const invalidated: string[] = []
+      if (command.revokedMemberId !== undefined) {
+        for (const session of tableValues(this.adminSessions)) {
+          if (session.revokedAt !== null) continue
+          if (
+            session.memberId === command.revokedMemberId
+            && (command.revokedGrantGeneration === undefined || session.grantGeneration <= command.revokedGrantGeneration)
+          ) {
+            await this.adminSessions.put(session.sessionId, {
+              ...session,
+              revokedAt: nowIso,
+              revokedReason: `fenced_revocation_gen_${nextFencedGen}`,
+            })
+            invalidated.push(session.sessionId)
+          }
+        }
+        for (const challenge of tableValues(this.sshChallenges)) {
+          if (
+            challenge.memberId === command.revokedMemberId
+            && (challenge.status === 'pending' || challenge.status === 'verified')
+          ) {
+            await this.sshChallenges.put(challenge.challengeId, { ...challenge, status: 'rejected' })
+          }
+        }
+      }
+      if (this.adminRegisterPath !== undefined) {
+        try {
+          const register = await readTenantAdminRegister(this.adminRegisterPath, tenantId, {
+            minRegisterGeneration: nextFencedGen,
+            enforcePermissions: this.enforceRegisterPermissions,
+          })
+          const extra = await this.reconcileSessionsAgainstRegisterLocked(register)
+          invalidated.push(...extra)
+        } catch {
+          // Even if the file is momentarily unreadable, explicit fence state above remains durably persisted.
+        }
+      }
+      await this.appendAudit({
+        actorTokenId: null,
+        action: 'admin_register_fenced',
+        tenantId,
+        projectCode: null,
+        revisionId: null,
+        outcome: 'ok',
+        detail: `Fenced host register generation ${nextFencedGen}; invalidated ${invalidated.length} admin session(s)`,
+      })
+      return {
+        fenced: true,
+        fencedRegisterGeneration: nextFencedGen,
+        invalidatedSessionIds: invalidated,
+      }
+    })
+  }
+
+  /**
+   * Begin first-device enrollment for a host-preassigned administrator before Feishu is configured.
+   * Issues a short-lived single-use SSH challenge bound to the exact `(tenantId, memberId, deviceId, publicKeyFingerprint)`.
+   *
+   * @param input - Host-assigned member ID, desktop device label, and Ed25519 SPKI public key PEM.
+   * @returns Enrollment metadata, single-use SSH challenge/nonce, and proof-of-possession challenge.
+   */
+  beginFirstAdminEnrollment(input: {
+    readonly memberId: string
+    readonly deviceLabel: string
+    readonly publicKeyPem: string
+  }): Promise<{
+    readonly enrollmentId: string
+    readonly tenantId: string
+    readonly organizationName: string
+    readonly memberId: string
+    readonly displayName: string
+    readonly deviceId: string
+    readonly publicKeyFingerprint: string
+    readonly challengeId: string
+    readonly nonce: string
+    readonly proofChallenge: string
+    readonly expiresAt: string
+  }> {
+    return this.mutate(async () => {
+      const register = await this.loadAdminRegisterLocked()
+      const entry = findActiveAdminInRegister(register, input.memberId)
+      if (!entry) {
+        throw new CloudDeploymentError(
+          'ADMIN_GRANT_REVOKED',
+          403,
+          `Member '${input.memberId}' is not an active host-assigned administrator`,
+        )
+      }
+      let publicKeyFingerprint: string
+      try {
+        publicKeyFingerprint = computePublicKeyFingerprint(input.publicKeyPem)
+      } catch (error) {
+        throw new CloudDeploymentError(
+          'DEVICE_PROOF_INVALID',
+          400,
+          error instanceof Error ? error.message : 'Invalid Ed25519 device public key',
+        )
+      }
+      const nowMs = this.now()
+      const nowIso = new Date(nowMs).toISOString()
+      const expiresAt = new Date(nowMs + this.sshChallengeTtlMs).toISOString()
+      const enrollmentId = randomUUID()
+      const deviceId = randomUUID()
+      const challengeId = randomUUID()
+      const nonce = randomBytes(24).toString('base64url')
+      const proofChallenge = randomBytes(24).toString('base64url')
+      const verificationCode = generateShortVerificationCode()
+
+      await this.pendingEnrollments.put(enrollmentId, {
+        enrollmentId,
+        kind: 'first_admin',
+        tenantId: register.tenantId,
+        organizationName: register.organizationName,
+        inviteId: null,
+        memberId: entry.memberId,
+        displayName: entry.displayName,
+        authorizedProjects: [...entry.authorizedProjects],
+        deviceId,
+        deviceLabel: input.deviceLabel.trim() || 'Octopus Desktop',
+        publicKeyPem: input.publicKeyPem,
+        publicKeyFingerprint,
+        verificationCode,
+        proofChallenge,
+        confirmationMode: 'ssh_first_admin',
+        status: 'awaiting_confirmation',
+        confirmedAt: null,
+        confirmedByMemberId: null,
+        expiresAt,
+        createdAt: nowIso,
+      })
+      await this.sshChallenges.put(challengeId, {
+        challengeId,
+        nonceHash: sha256Hex(nonce),
+        proofChallenge,
+        purpose: 'first_device_enroll',
+        tenantId: register.tenantId,
+        memberId: entry.memberId,
+        deviceId,
+        devicePublicKeyFingerprint: publicKeyFingerprint,
+        enrollmentId,
+        status: 'pending',
+        verifiedSshPrincipal: null,
+        verifiedGrantGeneration: null,
+        verifiedRegisterGeneration: null,
+        verifiedAt: null,
+        consumedAt: null,
+        expiresAt,
+        createdAt: nowIso,
+      })
+      await this.appendAudit({
+        actorTokenId: null,
+        action: 'first_admin_enroll_begin',
+        tenantId: register.tenantId,
+        projectCode: null,
+        revisionId: null,
+        outcome: 'ok',
+        detail: `Issued first-device SSH challenge ${challengeId} for admin ${entry.memberId} device ${deviceId}`,
+      })
+      return {
+        enrollmentId,
+        tenantId: register.tenantId,
+        organizationName: register.organizationName,
+        memberId: entry.memberId,
+        displayName: entry.displayName,
+        deviceId,
+        publicKeyFingerprint,
+        challengeId,
+        nonce,
+        proofChallenge,
+        expiresAt,
+      }
+    })
+  }
+
+  /**
+   * Complete first-device administrator enrollment after the restricted SSH challenge helper
+   * verified the administrator's SSH principal and Desktop signed the proof-of-possession challenge.
+   *
+   * @param input - Enrollment ID, verified SSH challenge ID, and Ed25519 signature over `proofChallenge`.
+   * @returns Enrolled member/device metadata, persistent device token, and initial short-lived admin session.
+   */
+  completeFirstAdminEnrollment(input: {
+    readonly enrollmentId: string
+    readonly challengeId: string
+    readonly signatureBase64: string
+  }): Promise<{
+    readonly tenantId: string
+    readonly organizationName: string
+    readonly member: OrgMemberRecord
+    readonly device: RedactedOrgDevice
+    readonly deviceToken: string
+    readonly adminSession: {
+      readonly sessionId: string
+      readonly sessionToken: string
+      readonly expiresAt: string
+      readonly grantGeneration: number
+      readonly registerGeneration: number
+    }
+  }> {
+    return this.mutate(async () => {
+      const register = await this.loadAdminRegisterLocked()
+      const enrollment = this.pendingEnrollments.get(input.enrollmentId)
+      if (!enrollment || enrollment.kind !== 'first_admin') {
+        throw new CloudDeploymentError('ENROLLMENT_NOT_FOUND', 404, 'First-administrator enrollment was not found')
+      }
+      if (enrollment.status !== 'awaiting_confirmation') {
+        throw new CloudDeploymentError('CHALLENGE_INVALID_STATE', 409, `Enrollment is '${enrollment.status}'`)
+      }
+      if (this.now() >= Date.parse(enrollment.expiresAt)) {
+        await this.pendingEnrollments.put(enrollment.enrollmentId, { ...enrollment, status: 'expired' })
+        throw new CloudDeploymentError('ENROLLMENT_EXPIRED', 410, 'First-administrator enrollment expired')
+      }
+      const challenge = this.sshChallenges.get(input.challengeId)
+      if (!challenge || challenge.enrollmentId !== enrollment.enrollmentId || challenge.purpose !== 'first_device_enroll') {
+        throw new CloudDeploymentError('CHALLENGE_MISMATCH', 403, 'SSH challenge does not match this enrollment')
+      }
+      if (challenge.status === 'consumed') {
+        throw new CloudDeploymentError('CHALLENGE_REPLAYED', 409, 'SSH challenge was already consumed')
+      }
+      if (challenge.status !== 'verified' || !challenge.verifiedSshPrincipal || challenge.verifiedGrantGeneration === null) {
+        throw new CloudDeploymentError('ENROLLMENT_NOT_CONFIRMED', 403, 'SSH verification has not completed for this device')
+      }
+      if (this.now() >= Date.parse(challenge.expiresAt)) {
+        await this.sshChallenges.put(challenge.challengeId, { ...challenge, status: 'expired' })
+        throw new CloudDeploymentError('CHALLENGE_EXPIRED', 401, 'SSH challenge expired before completion')
+      }
+      const entry = findActiveAdminByPrincipal(register, enrollment.memberId, challenge.verifiedSshPrincipal)
+      if (!entry || entry.grantGeneration !== challenge.verifiedGrantGeneration) {
+        throw new CloudDeploymentError('ADMIN_GRANT_REVOKED', 403, 'Host administrator grant changed or was revoked before completion')
+      }
+      if (!verifyDeviceKeySignature(enrollment.publicKeyPem, enrollment.proofChallenge, input.signatureBase64)) {
+        throw new CloudDeploymentError('DEVICE_PROOF_INVALID', 403, 'Device Ed25519 proof-of-possession signature is invalid')
+      }
+
+      const nowIso = this.nowIso()
+      const existingMember = this.orgMembers.get(entry.memberId)
+      const member: OrgMemberRecord = {
+        memberId: entry.memberId,
+        tenantId: register.tenantId,
+        organizationName: register.organizationName,
+        displayName: entry.displayName,
+        role: 'admin',
+        authorizedProjects: [...entry.authorizedProjects],
+        status: 'active',
+        ...(entry.feishuPerson !== undefined
+          ? { feishuPerson: entry.feishuPerson }
+          : existingMember?.feishuPerson !== undefined ? { feishuPerson: existingMember.feishuPerson } : {}),
+        createdAt: existingMember?.createdAt ?? nowIso,
+        updatedAt: nowIso,
+        removedAt: null,
+        removedByMemberId: null,
+        removedReason: null,
+      }
+      const deviceSecret = randomBytes(32).toString('base64url')
+      const deviceToken = `dsh-dev.${enrollment.deviceId}.${deviceSecret}`
+      const device: OrgDeviceRecord = {
+        deviceId: enrollment.deviceId,
+        tenantId: register.tenantId,
+        memberId: entry.memberId,
+        label: enrollment.deviceLabel,
+        publicKeyPem: enrollment.publicKeyPem,
+        publicKeyFingerprint: enrollment.publicKeyFingerprint,
+        tokenHash: sha256Hex(deviceSecret),
+        status: 'active',
+        enrolledVia: 'first_admin_ssh',
+        createdAt: nowIso,
+        revokedAt: null,
+        revokedByMemberId: null,
+        revokedReason: null,
+      }
+      const sessionId = randomUUID()
+      const sessionSecret = randomBytes(32).toString('base64url')
+      const sessionToken = `dsh-admsess.${sessionId}.${sessionSecret}`
+      const sessionExpiresAt = new Date(this.now() + this.adminSessionTtlMs).toISOString()
+      const sessionRecord: AdminSessionRecord = {
+        sessionId,
+        sessionTokenHash: sha256Hex(sessionSecret),
+        tenantId: register.tenantId,
+        memberId: entry.memberId,
+        deviceId: device.deviceId,
+        sshPrincipal: entry.sshPrincipal,
+        grantGeneration: entry.grantGeneration,
+        registerGeneration: register.registerGeneration,
+        authorizedProjects: [...entry.authorizedProjects],
+        issuedAt: nowIso,
+        expiresAt: sessionExpiresAt,
+        revokedAt: null,
+        revokedReason: null,
+      }
+
+      await this.sshChallenges.put(challenge.challengeId, { ...challenge, status: 'consumed', consumedAt: nowIso })
+      await this.pendingEnrollments.put(enrollment.enrollmentId, {
+        ...enrollment,
+        status: 'completed',
+        confirmedAt: challenge.verifiedAt ?? nowIso,
+        confirmedByMemberId: entry.memberId,
+      })
+      await this.orgMembers.put(member.memberId, member)
+      await this.orgDevices.put(device.deviceId, device)
+      await this.adminSessions.put(sessionId, sessionRecord)
+      await this.appendAudit({
+        actorTokenId: sessionId,
+        action: 'first_admin_enroll_complete',
+        tenantId: register.tenantId,
+        projectCode: null,
+        revisionId: null,
+        outcome: 'ok',
+        detail: `Enrolled first administrator ${member.memberId} device ${device.deviceId} via SSH principal '${entry.sshPrincipal}'`,
+      })
+
+      const { tokenHash: _hash, ...redactedDevice } = device
+      return {
+        tenantId: register.tenantId,
+        organizationName: register.organizationName,
+        member,
+        device: redactedDevice,
+        deviceToken,
+        adminSession: {
+          sessionId,
+          sessionToken,
+          expiresAt: sessionExpiresAt,
+          grantGeneration: entry.grantGeneration,
+          registerGeneration: register.registerGeneration,
+        },
+      }
+    })
+  }
+
+  /**
+   * Issue a short-lived single-use SSH challenge for an enrolled administrator device to obtain
+   * a fresh short-lived HTTPS administration session.
+   *
+   * @param device - Authenticated enrolled organization device.
+   * @returns Single-use SSH challenge ID, nonce, proof challenge, and expiry.
+   */
+  beginAdminSessionChallenge(device: AuthenticatedOrgDevice): Promise<{
+    readonly challengeId: string
+    readonly tenantId: string
+    readonly memberId: string
+    readonly deviceId: string
+    readonly publicKeyFingerprint: string
+    readonly nonce: string
+    readonly proofChallenge: string
+    readonly expiresAt: string
+  }> {
+    return this.mutate(async () => {
+      const register = await this.loadAdminRegisterLocked()
+      const entry = findActiveAdminInRegister(register, device.memberId)
+      if (!entry) {
+        throw new CloudDeploymentError(
+          'ADMIN_REQUIRED',
+          403,
+          `Member '${device.memberId}' does not have an active SSH administrator grant on this host`,
+        )
+      }
+      const storedDevice = this.orgDevices.get(device.deviceId)
+      if (!storedDevice || storedDevice.status !== 'active') {
+        throw new CloudDeploymentError('DEVICE_REVOKED', 401, 'Device credential has been revoked')
+      }
+      const nowMs = this.now()
+      const nowIso = new Date(nowMs).toISOString()
+      const expiresAt = new Date(nowMs + this.sshChallengeTtlMs).toISOString()
+      const challengeId = randomUUID()
+      const nonce = randomBytes(24).toString('base64url')
+      const proofChallenge = randomBytes(24).toString('base64url')
+      await this.sshChallenges.put(challengeId, {
+        challengeId,
+        nonceHash: sha256Hex(nonce),
+        proofChallenge,
+        purpose: 'admin_session',
+        tenantId: register.tenantId,
+        memberId: device.memberId,
+        deviceId: device.deviceId,
+        devicePublicKeyFingerprint: storedDevice.publicKeyFingerprint,
+        enrollmentId: null,
+        status: 'pending',
+        verifiedSshPrincipal: null,
+        verifiedGrantGeneration: null,
+        verifiedRegisterGeneration: null,
+        verifiedAt: null,
+        consumedAt: null,
+        expiresAt,
+        createdAt: nowIso,
+      })
+      return {
+        challengeId,
+        tenantId: register.tenantId,
+        memberId: device.memberId,
+        deviceId: device.deviceId,
+        publicKeyFingerprint: storedDevice.publicKeyFingerprint,
+        nonce,
+        proofChallenge,
+        expiresAt,
+      }
+    })
+  }
+
+  /**
+   * Exchange a host-SSH-verified challenge and device Ed25519 proof for a short-lived,
+   * revocable HTTPS administration session bound to `(tenantId, memberId, deviceId, grantGeneration)`.
+   *
+   * @param device - Authenticated enrolled organization device.
+   * @param input - Verified challenge ID and device Ed25519 signature over `proofChallenge`.
+   * @returns Short-lived HTTPS admin session credential and metadata.
+   */
+  exchangeAdminSession(device: AuthenticatedOrgDevice, input: {
+    readonly challengeId: string
+    readonly signatureBase64: string
+  }): Promise<{
+    readonly sessionId: string
+    readonly sessionToken: string
+    readonly tenantId: string
+    readonly memberId: string
+    readonly deviceId: string
+    readonly sshPrincipal: string
+    readonly grantGeneration: number
+    readonly registerGeneration: number
+    readonly expiresAt: string
+  }> {
+    return this.mutate(async () => {
+      const register = await this.loadAdminRegisterLocked()
+      const storedDevice = this.orgDevices.get(device.deviceId)
+      if (!storedDevice || storedDevice.status !== 'active') {
+        throw new CloudDeploymentError('DEVICE_REVOKED', 401, 'Device credential has been revoked')
+      }
+      const member = this.orgMembers.get(device.memberId)
+      if (!member || member.status !== 'active') {
+        throw new CloudDeploymentError('MEMBER_REMOVED', 403, 'Member account is no longer active')
+      }
+      const challenge = this.sshChallenges.get(input.challengeId)
+      if (!challenge || challenge.purpose !== 'admin_session') {
+        throw new CloudDeploymentError('CHALLENGE_NOT_FOUND', 404, 'Admin session challenge was not found')
+      }
+      if (challenge.status === 'consumed') {
+        throw new CloudDeploymentError('CHALLENGE_REPLAYED', 409, 'Admin session challenge was already consumed')
+      }
+      if (challenge.status !== 'verified' || !challenge.verifiedSshPrincipal || challenge.verifiedGrantGeneration === null) {
+        throw new CloudDeploymentError('ADMIN_SESSION_REQUIRED', 403, 'SSH verification has not completed for this challenge')
+      }
+      if (
+        challenge.tenantId !== device.tenantId
+        || challenge.memberId !== device.memberId
+        || challenge.deviceId !== device.deviceId
+        || challenge.devicePublicKeyFingerprint !== storedDevice.publicKeyFingerprint
+      ) {
+        throw new CloudDeploymentError('CHALLENGE_MISMATCH', 403, 'Challenge does not match authenticated member and device')
+      }
+      if (this.now() >= Date.parse(challenge.expiresAt)) {
+        await this.sshChallenges.put(challenge.challengeId, { ...challenge, status: 'expired' })
+        throw new CloudDeploymentError('CHALLENGE_EXPIRED', 401, 'Admin session challenge expired')
+      }
+      const entry = findActiveAdminByPrincipal(register, device.memberId, challenge.verifiedSshPrincipal)
+      if (!entry || entry.grantGeneration !== challenge.verifiedGrantGeneration) {
+        throw new CloudDeploymentError('ADMIN_GRANT_REVOKED', 403, 'Administrator SSH grant was revoked or superseded')
+      }
+      if (!verifyDeviceKeySignature(storedDevice.publicKeyPem, challenge.proofChallenge, input.signatureBase64)) {
+        throw new CloudDeploymentError('DEVICE_PROOF_INVALID', 403, 'Device Ed25519 proof signature is invalid')
+      }
+
+      const nowIso = this.nowIso()
+      const sessionId = randomUUID()
+      const sessionSecret = randomBytes(32).toString('base64url')
+      const sessionToken = `dsh-admsess.${sessionId}.${sessionSecret}`
+      const expiresAt = new Date(this.now() + this.adminSessionTtlMs).toISOString()
+
+      await this.sshChallenges.put(challenge.challengeId, { ...challenge, status: 'consumed', consumedAt: nowIso })
+      await this.adminSessions.put(sessionId, {
+        sessionId,
+        sessionTokenHash: sha256Hex(sessionSecret),
+        tenantId: register.tenantId,
+        memberId: member.memberId,
+        deviceId: storedDevice.deviceId,
+        sshPrincipal: entry.sshPrincipal,
+        grantGeneration: entry.grantGeneration,
+        registerGeneration: register.registerGeneration,
+        authorizedProjects: [...entry.authorizedProjects],
+        issuedAt: nowIso,
+        expiresAt,
+        revokedAt: null,
+        revokedReason: null,
+      })
+      if (member.role !== 'admin') {
+        await this.orgMembers.put(member.memberId, {
+          ...member,
+          role: 'admin',
+          authorizedProjects: [...new Set([...member.authorizedProjects, ...entry.authorizedProjects])],
+          updatedAt: nowIso,
+        })
+      }
+      await this.appendAudit({
+        actorTokenId: sessionId,
+        action: 'admin_session_issued',
+        tenantId: register.tenantId,
+        projectCode: null,
+        revisionId: null,
+        outcome: 'ok',
+        detail: `Issued short-lived HTTPS admin session for ${member.memberId} device ${storedDevice.deviceId} (grant gen ${entry.grantGeneration})`,
+      })
+      return {
+        sessionId,
+        sessionToken,
+        tenantId: register.tenantId,
+        memberId: member.memberId,
+        deviceId: storedDevice.deviceId,
+        sshPrincipal: entry.sshPrincipal,
+        grantGeneration: entry.grantGeneration,
+        registerGeneration: register.registerGeneration,
+        expiresAt,
+      }
+    })
+  }
+
+  /**
+   * Create a trusted organization invitation for an intended member.
+   * Requires an active SSH-verified administrator session.
+   *
+   * @param actor - Active SSH-verified administrator.
+   * @param input - Intended member ID, display name, projects, optional TTL and optional Feishu identity.
+   * @returns Redacted invitation metadata and one-time invite code.
+   */
+  createInvitation(actor: AuthenticatedAdmin, input: {
+    readonly intendedMemberId: string
+    readonly intendedDisplayName: string
+    readonly authorizedProjects: readonly string[]
+    readonly ttlMs?: number | undefined
+    readonly intendedFeishuPerson?: VerifiedPerson | null | undefined
+  }): Promise<{
+    readonly invitation: RedactedOrgInvitation
+    readonly inviteCode: string
+  }> {
+    return this.mutate(async () => {
+      const { register, entry } = await this.assertPrivilegedAdminLocked(actor)
+      for (const projectCode of input.authorizedProjects) {
+        if (!entry.authorizedProjects.includes(projectCode)) {
+          throw new CloudDeploymentError(
+            'PROJECT_NOT_AUTHORIZED',
+            403,
+            `Administrator is not authorized to invite members to project '${projectCode}'`,
+          )
+        }
+      }
+      const ttlMs = input.ttlMs ?? DEFAULT_INVITE_TTL_MS
+      if (!Number.isInteger(ttlMs) || ttlMs < 5_000 || ttlMs > 30 * 24 * 60 * 60_000) {
+        throw new CloudDeploymentError('CHALLENGE_INVALID_STATE', 400, 'Invitation TTL is out of allowed bounds')
+      }
+      const nowMs = this.now()
+      const nowIso = new Date(nowMs).toISOString()
+      const expiresAt = new Date(nowMs + ttlMs).toISOString()
+      const inviteId = randomUUID()
+      const inviteCode = `oct-inv-${randomBytes(20).toString('base64url')}`
+      const record: OrgInvitationRecord = {
+        inviteId,
+        tenantId: register.tenantId,
+        organizationName: register.organizationName,
+        inviteCodeHash: sha256Hex(inviteCode),
+        intendedMemberId: input.intendedMemberId.trim(),
+        intendedDisplayName: input.intendedDisplayName.trim(),
+        authorizedProjects: [...input.authorizedProjects],
+        ...(input.intendedFeishuPerson !== undefined ? { intendedFeishuPerson: input.intendedFeishuPerson } : {}),
+        status: 'pending',
+        expiresAt,
+        createdByMemberId: entry.memberId,
+        createdAt: nowIso,
+        consumedAt: null,
+        consumedByDeviceId: null,
+        revokedAt: null,
+      }
+      await this.orgInvitations.put(inviteId, record)
+      await this.appendAudit({
+        actorTokenId: actor.tokenId,
+        action: 'org_invite_create',
+        tenantId: register.tenantId,
+        projectCode: input.authorizedProjects[0] ?? null,
+        revisionId: null,
+        outcome: 'ok',
+        detail: `Created invitation ${inviteId} for member ${record.intendedMemberId}`,
+      })
+      const { inviteCodeHash: _hash, ...redacted } = record
+      return { invitation: redacted, inviteCode }
+    })
+  }
+
+  /**
+   * Inspect a trusted invitation over verified TLS before joining so Desktop can display
+   * the verified organization name and intended member identity.
+   *
+   * @param inviteCode - Invitation secret code presented by Desktop.
+   * @returns Verified organization and intended member preview.
+   */
+  inspectInvitation(inviteCode: string): Promise<{
+    readonly inviteId: string
+    readonly tenantId: string
+    readonly organizationName: string
+    readonly intendedMemberId: string
+    readonly intendedDisplayName: string
+    readonly authorizedProjects: readonly string[]
+    readonly status: OrgInvitationRecord['status']
+    readonly expiresAt: string
+    readonly feishuPairingAvailable: boolean
+  }> {
+    return this.mutate(async () => {
+      const record = await this.findInvitationByCodeLocked(inviteCode)
+      if (!record) {
+        throw new CloudDeploymentError('INVITE_NOT_FOUND', 404, 'Organization invitation was not found')
+      }
+      return {
+        inviteId: record.inviteId,
+        tenantId: record.tenantId,
+        organizationName: record.organizationName,
+        intendedMemberId: record.intendedMemberId,
+        intendedDisplayName: record.intendedDisplayName,
+        authorizedProjects: [...record.authorizedProjects],
+        status: record.status,
+        expiresAt: record.expiresAt,
+        feishuPairingAvailable: record.intendedFeishuPerson != null,
+      }
+    })
+  }
+
+  /**
+   * Submit a newly generated device public key against an invitation.
+   * Does NOT consume the invitation, so a forwarded invite alone can never enroll or
+   * displace the intended recipient before out-of-band or Feishu confirmation.
+   *
+   * @param input - Invite code, device label, and Ed25519 SPKI public key PEM.
+   * @returns Pending enrollment record with human verification code and proof challenge.
+   */
+  claimInvitation(input: {
+    readonly inviteCode: string
+    readonly deviceLabel: string
+    readonly publicKeyPem: string
+  }): Promise<{
+    readonly enrollmentId: string
+    readonly inviteId: string
+    readonly tenantId: string
+    readonly organizationName: string
+    readonly memberId: string
+    readonly displayName: string
+    readonly deviceId: string
+    readonly publicKeyFingerprint: string
+    readonly verificationCode: string
+    readonly proofChallenge: string
+    readonly expiresAt: string
+  }> {
+    return this.mutate(async () => {
+      const invite = await this.findInvitationByCodeLocked(input.inviteCode)
+      if (!invite) {
+        throw new CloudDeploymentError('INVITE_NOT_FOUND', 404, 'Organization invitation was not found')
+      }
+      if (invite.status === 'consumed') {
+        throw new CloudDeploymentError('INVITE_CONSUMED', 409, 'This invitation has already been used')
+      }
+      if (invite.status === 'revoked') {
+        throw new CloudDeploymentError('INVITE_REVOKED', 403, 'This invitation was revoked')
+      }
+      if (invite.status === 'expired' || this.now() >= Date.parse(invite.expiresAt)) {
+        if (invite.status !== 'expired') {
+          await this.orgInvitations.put(invite.inviteId, { ...invite, status: 'expired' })
+        }
+        throw new CloudDeploymentError('INVITE_EXPIRED', 410, 'This invitation has expired')
+      }
+      let publicKeyFingerprint: string
+      try {
+        publicKeyFingerprint = computePublicKeyFingerprint(input.publicKeyPem)
+      } catch (error) {
+        throw new CloudDeploymentError(
+          'DEVICE_PROOF_INVALID',
+          400,
+          error instanceof Error ? error.message : 'Invalid Ed25519 device public key',
+        )
+      }
+      const nowIso = this.nowIso()
+      const enrollmentId = randomUUID()
+      const deviceId = randomUUID()
+      const verificationCode = generateShortVerificationCode()
+      const proofChallenge = randomBytes(24).toString('base64url')
+      await this.pendingEnrollments.put(enrollmentId, {
+        enrollmentId,
+        kind: 'member_invite',
+        tenantId: invite.tenantId,
+        organizationName: invite.organizationName,
+        inviteId: invite.inviteId,
+        memberId: invite.intendedMemberId,
+        displayName: invite.intendedDisplayName,
+        authorizedProjects: [...invite.authorizedProjects],
+        deviceId,
+        deviceLabel: input.deviceLabel.trim() || 'Octopus Desktop',
+        publicKeyPem: input.publicKeyPem,
+        publicKeyFingerprint,
+        verificationCode,
+        proofChallenge,
+        confirmationMode: invite.intendedFeishuPerson ? 'feishu_private_pairing' : 'admin_manual_code',
+        status: 'awaiting_confirmation',
+        confirmedAt: null,
+        confirmedByMemberId: null,
+        expiresAt: invite.expiresAt,
+        createdAt: nowIso,
+      })
+      return {
+        enrollmentId,
+        inviteId: invite.inviteId,
+        tenantId: invite.tenantId,
+        organizationName: invite.organizationName,
+        memberId: invite.intendedMemberId,
+        displayName: invite.intendedDisplayName,
+        deviceId,
+        publicKeyFingerprint,
+        verificationCode,
+        proofChallenge,
+        expiresAt: invite.expiresAt,
+      }
+    })
+  }
+
+  /**
+   * Approve a pending member device enrollment after verifying the intended recipient
+   * and verification code over an independently trusted channel (without Feishu).
+   *
+   * @param actor - Active SSH-verified administrator.
+   * @param input - Pending enrollment ID and exact verification code confirmed out-of-band.
+   * @returns Confirmed pending enrollment record.
+   */
+  confirmMemberEnrollment(actor: AuthenticatedAdmin, input: {
+    readonly enrollmentId: string
+    readonly verificationCode: string
+  }): Promise<PendingDeviceEnrollmentRecord> {
+    return this.mutate(async () => {
+      const { entry } = await this.assertPrivilegedAdminLocked(actor)
+      const enrollment = this.pendingEnrollments.get(input.enrollmentId)
+      if (!enrollment || enrollment.kind !== 'member_invite' || !enrollment.inviteId) {
+        throw new CloudDeploymentError('ENROLLMENT_NOT_FOUND', 404, 'Pending member enrollment was not found')
+      }
+      const invite = this.orgInvitations.get(enrollment.inviteId)
+      if (!invite || invite.status !== 'pending' || this.now() >= Date.parse(invite.expiresAt)) {
+        throw new CloudDeploymentError('INVITE_EXPIRED', 410, 'Associated invitation is no longer active')
+      }
+      if (enrollment.status !== 'awaiting_confirmation') {
+        throw new CloudDeploymentError('CHALLENGE_INVALID_STATE', 409, `Enrollment is already '${enrollment.status}'`)
+      }
+      if (!constantTimeHexEqual(
+        sha256Hex(input.verificationCode.trim().toUpperCase()),
+        sha256Hex(enrollment.verificationCode.trim().toUpperCase()),
+      )) {
+        throw new CloudDeploymentError('VERIFICATION_CODE_MISMATCH', 403, 'Verification code does not match this device')
+      }
+      const nowIso = this.nowIso()
+      const confirmed: PendingDeviceEnrollmentRecord = {
+        ...enrollment,
+        confirmationMode: 'admin_manual_code',
+        status: 'confirmed',
+        confirmedAt: nowIso,
+        confirmedByMemberId: entry.memberId,
+      }
+      await this.pendingEnrollments.put(enrollment.enrollmentId, confirmed)
+      await this.appendAudit({
+        actorTokenId: actor.tokenId,
+        action: 'org_enrollment_confirm',
+        tenantId: enrollment.tenantId,
+        projectCode: enrollment.authorizedProjects[0] ?? null,
+        revisionId: null,
+        outcome: 'ok',
+        detail: `Confirmed device ${enrollment.deviceId} for member ${enrollment.memberId}`,
+      })
+      return confirmed
+    })
+  }
+
+  /**
+   * Optional Feishu-configured confirmation path: confirm a pending member enrollment when the
+   * intended recipient sends their exact verification code over a verified private Feishu DM.
+   *
+   * @param input - Verified Feishu sender and verification code sent over private DM.
+   * @returns Confirmed enrollment record or null when no pending enrollment matches.
+   */
+  confirmMemberEnrollmentByFeishuDm(input: {
+    readonly person: VerifiedPerson
+    readonly verificationCode: string
+  }): Promise<PendingDeviceEnrollmentRecord | null> {
+    return this.mutate(async () => {
+      const normalized = input.verificationCode.trim().toUpperCase()
+      const nowMs = this.now()
+      for (const enrollment of tableValues(this.pendingEnrollments)) {
+        if (enrollment.kind !== 'member_invite' || enrollment.status !== 'awaiting_confirmation' || !enrollment.inviteId) {
+          continue
+        }
+        if (nowMs >= Date.parse(enrollment.expiresAt)) continue
+        const invite = this.orgInvitations.get(enrollment.inviteId)
+        if (!invite || invite.status !== 'pending' || !invite.intendedFeishuPerson) continue
+        if (
+          personKey(invite.intendedFeishuPerson) === personKey(input.person)
+          && invite.intendedFeishuPerson.appId === input.person.appId
+          && invite.intendedFeishuPerson.tenantId === input.person.tenantId
+          && constantTimeHexEqual(sha256Hex(normalized), sha256Hex(enrollment.verificationCode.toUpperCase()))
+        ) {
+          const confirmed: PendingDeviceEnrollmentRecord = {
+            ...enrollment,
+            confirmationMode: 'feishu_private_pairing',
+            status: 'confirmed',
+            confirmedAt: this.nowIso(),
+            confirmedByMemberId: enrollment.memberId,
+          }
+          await this.pendingEnrollments.put(enrollment.enrollmentId, confirmed)
+          return confirmed
+        }
+      }
+      return null
+    })
+  }
+
+  /**
+   * Finalize member device enrollment after confirmation and cryptographic proof of private key
+   * possession. Consumes the invitation atomically ONLY when enrollment succeeds, rejecting any
+   * competing forwarded-invite enrollment attempts.
+   *
+   * @param input - Pending enrollment ID and Ed25519 signature over `proofChallenge`.
+   * @returns Active member record, redacted device record, and per-device bearer credential.
+   */
+  completeMemberEnrollment(input: {
+    readonly enrollmentId: string
+    readonly signatureBase64: string
+  }): Promise<{
+    readonly tenantId: string
+    readonly organizationName: string
+    readonly member: OrgMemberRecord
+    readonly device: RedactedOrgDevice
+    readonly deviceToken: string
+  }> {
+    return this.mutate(async () => {
+      const enrollment = this.pendingEnrollments.get(input.enrollmentId)
+      if (!enrollment || enrollment.kind !== 'member_invite' || !enrollment.inviteId) {
+        throw new CloudDeploymentError('ENROLLMENT_NOT_FOUND', 404, 'Member enrollment was not found')
+      }
+      if (this.now() >= Date.parse(enrollment.expiresAt)) {
+        await this.pendingEnrollments.put(enrollment.enrollmentId, { ...enrollment, status: 'expired' })
+        throw new CloudDeploymentError('ENROLLMENT_EXPIRED', 410, 'Member enrollment has expired')
+      }
+      if (enrollment.status !== 'confirmed') {
+        throw new CloudDeploymentError(
+          'ENROLLMENT_NOT_CONFIRMED',
+          403,
+          'Administrator or verified recipient confirmation is required before completing enrollment',
+        )
+      }
+      const invite = this.orgInvitations.get(enrollment.inviteId)
+      if (!invite) {
+        throw new CloudDeploymentError('INVITE_NOT_FOUND', 404, 'Associated invitation was not found')
+      }
+      if (invite.status === 'consumed') {
+        throw new CloudDeploymentError('INVITE_CONSUMED', 409, 'Invitation was already consumed by another confirmed device')
+      }
+      if (invite.status === 'revoked') {
+        throw new CloudDeploymentError('INVITE_REVOKED', 403, 'Invitation has been revoked')
+      }
+      if (invite.status === 'expired' || this.now() >= Date.parse(invite.expiresAt)) {
+        await this.orgInvitations.put(invite.inviteId, { ...invite, status: 'expired' })
+        throw new CloudDeploymentError('INVITE_EXPIRED', 410, 'Invitation expired before enrollment completed')
+      }
+      if (!verifyDeviceKeySignature(enrollment.publicKeyPem, enrollment.proofChallenge, input.signatureBase64)) {
+        throw new CloudDeploymentError('DEVICE_PROOF_INVALID', 403, 'Device Ed25519 proof-of-possession signature is invalid')
+      }
+
+      const nowIso = this.nowIso()
+      const existingMember = this.orgMembers.get(enrollment.memberId)
+      const member: OrgMemberRecord = {
+        memberId: enrollment.memberId,
+        tenantId: enrollment.tenantId,
+        organizationName: enrollment.organizationName,
+        displayName: enrollment.displayName,
+        role: existingMember?.role === 'admin' ? 'admin' : 'member',
+        authorizedProjects: [
+          ...new Set([...(existingMember?.authorizedProjects ?? []), ...enrollment.authorizedProjects]),
+        ],
+        status: 'active',
+        ...(invite.intendedFeishuPerson !== undefined
+          ? { feishuPerson: invite.intendedFeishuPerson }
+          : existingMember?.feishuPerson !== undefined ? { feishuPerson: existingMember.feishuPerson } : {}),
+        createdAt: existingMember?.createdAt ?? nowIso,
+        updatedAt: nowIso,
+        removedAt: null,
+        removedByMemberId: null,
+        removedReason: null,
+      }
+      const deviceSecret = randomBytes(32).toString('base64url')
+      const deviceToken = `dsh-dev.${enrollment.deviceId}.${deviceSecret}`
+      const device: OrgDeviceRecord = {
+        deviceId: enrollment.deviceId,
+        tenantId: enrollment.tenantId,
+        memberId: enrollment.memberId,
+        label: enrollment.deviceLabel,
+        publicKeyPem: enrollment.publicKeyPem,
+        publicKeyFingerprint: enrollment.publicKeyFingerprint,
+        tokenHash: sha256Hex(deviceSecret),
+        status: 'active',
+        enrolledVia: enrollment.confirmationMode === 'feishu_private_pairing'
+          ? 'invite_feishu_confirmed'
+          : 'invite_admin_confirmed',
+        createdAt: nowIso,
+        revokedAt: null,
+        revokedByMemberId: null,
+        revokedReason: null,
+      }
+
+      // Consume the invite atomically only once key proof succeeds, and reject any competing unconfirmed claims.
+      await this.orgInvitations.put(invite.inviteId, {
+        ...invite,
+        status: 'consumed',
+        consumedAt: nowIso,
+        consumedByDeviceId: device.deviceId,
+      })
+      for (const other of tableValues(this.pendingEnrollments)) {
+        if (other.inviteId === invite.inviteId && other.enrollmentId !== enrollment.enrollmentId && other.status === 'awaiting_confirmation') {
+          await this.pendingEnrollments.put(other.enrollmentId, { ...other, status: 'rejected' })
+        }
+      }
+      await this.pendingEnrollments.put(enrollment.enrollmentId, { ...enrollment, status: 'completed' })
+      await this.orgMembers.put(member.memberId, member)
+      await this.orgDevices.put(device.deviceId, device)
+      await this.appendAudit({
+        actorTokenId: enrollment.confirmedByMemberId,
+        action: 'org_member_enroll_complete',
+        tenantId: enrollment.tenantId,
+        projectCode: enrollment.authorizedProjects[0] ?? null,
+        revisionId: null,
+        outcome: 'ok',
+        detail: `Completed enrollment of member ${member.memberId} device ${device.deviceId} and consumed invite ${invite.inviteId}`,
+      })
+      const { tokenHash: _hash, ...redactedDevice } = device
+      return {
+        tenantId: enrollment.tenantId,
+        organizationName: enrollment.organizationName,
+        member,
+        device: redactedDevice,
+        deviceToken,
+      }
+    })
+  }
+
+  /**
+   * Allow a member to revoke one of their own lost devices while leaving their other devices usable.
+   *
+   * @param actor - Authenticated organization device.
+   * @param targetDeviceId - Device UUID owned by `actor.memberId`.
+   * @param reason - Optional revocation reason.
+   * @returns Revoked device record.
+   */
+  revokeOwnDevice(
+    actor: AuthenticatedOrgDevice,
+    targetDeviceId: string,
+    reason = 'member_revoked_own_device',
+  ): Promise<RedactedOrgDevice> {
+    return this.mutate(async () => {
+      const target = this.orgDevices.get(targetDeviceId)
+      if (!target || target.tenantId !== actor.tenantId || target.memberId !== actor.memberId) {
+        throw new CloudDeploymentError('INVALID_DEVICE_CREDENTIAL', 404, 'Target device was not found for this member')
+      }
+      return this.revokeDeviceLocked(target, actor.memberId, reason)
+    })
+  }
+
+  /**
+   * Revoke a single device as an SSH-verified administrator while leaving the member's other devices usable.
+   *
+   * @param actor - Active SSH-verified administrator.
+   * @param targetDeviceId - Target device UUID.
+   * @param reason - Optional revocation reason.
+   * @returns Revoked device record.
+   */
+  revokeDeviceAsAdmin(
+    actor: AuthenticatedAdmin,
+    targetDeviceId: string,
+    reason = 'admin_revoked_device',
+  ): Promise<RedactedOrgDevice> {
+    return this.mutate(async () => {
+      const { entry } = await this.assertPrivilegedAdminLocked(actor)
+      const target = this.orgDevices.get(targetDeviceId)
+      if (!target || target.tenantId !== actor.tenantId) {
+        throw new CloudDeploymentError('INVALID_DEVICE_CREDENTIAL', 404, 'Target device was not found')
+      }
+      return this.revokeDeviceLocked(target, entry.memberId, reason)
+    })
+  }
+
+  /**
+   * Remove an organization member as an SSH-verified administrator, immediately invalidating ALL of their devices
+   * and any active sessions. Active host administrators must be revoked through the host IT register command first.
+   *
+   * @param actor - Active SSH-verified administrator.
+   * @param targetMemberId - Member ID to remove.
+   * @param reason - Optional removal reason.
+   * @returns Removed member record and list of invalidated device IDs.
+   */
+  removeMemberAsAdmin(
+    actor: AuthenticatedAdmin,
+    targetMemberId: string,
+    reason = 'admin_removed_member',
+  ): Promise<{
+    readonly member: OrgMemberRecord
+    readonly revokedDeviceIds: readonly string[]
+  }> {
+    return this.mutate(async () => {
+      const { register, entry } = await this.assertPrivilegedAdminLocked(actor)
+      if (findActiveAdminInRegister(register, targetMemberId)) {
+        throw new CloudDeploymentError(
+          'LAST_ADMIN_PROTECTED',
+          409,
+          `Member '${targetMemberId}' holds an active host SSH administrator grant; revoke the host grant first via IT tooling`,
+        )
+      }
+      const member = this.orgMembers.get(targetMemberId)
+      if (!member || member.tenantId !== actor.tenantId) {
+        throw new CloudDeploymentError('MEMBER_NOT_FOUND', 404, `Member '${targetMemberId}' was not found`)
+      }
+      const nowIso = this.nowIso()
+      const updated: OrgMemberRecord = {
+        ...member,
+        status: 'removed',
+        updatedAt: nowIso,
+        removedAt: nowIso,
+        removedByMemberId: entry.memberId,
+        removedReason: reason.slice(0, 256),
+      }
+      await this.orgMembers.put(member.memberId, updated)
+      const revokedDeviceIds: string[] = []
+      for (const device of tableValues(this.orgDevices)) {
+        if (device.memberId === member.memberId && device.status === 'active') {
+          await this.revokeDeviceLocked(device, entry.memberId, `member_removed: ${reason}`)
+          revokedDeviceIds.push(device.deviceId)
+        }
+      }
+      for (const session of tableValues(this.adminSessions)) {
+        if (session.memberId === member.memberId && session.revokedAt === null) {
+          await this.adminSessions.put(session.sessionId, {
+            ...session,
+            revokedAt: nowIso,
+            revokedReason: `member_removed: ${reason}`,
+          })
+        }
+      }
+      await this.appendAudit({
+        actorTokenId: actor.tokenId,
+        action: 'org_member_remove',
+        tenantId: actor.tenantId,
+        projectCode: null,
+        revisionId: null,
+        outcome: 'ok',
+        detail: `Removed member ${member.memberId} and invalidated ${revokedDeviceIds.length} device(s)`,
+      })
+      return { member: updated, revokedDeviceIds }
+    })
+  }
+
+  /**
+   * Read the organization directory scoped to the caller's role (administrators see full roster,
+   * pending enrollments, and invitations; regular members see only their own account and devices).
+   *
+   * @param device - Authenticated organization device.
+   * @returns Role-scoped organization directory snapshot.
+   */
+  listOrgDirectory(device: AuthenticatedOrgDevice): Promise<{
+    readonly tenantId: string
+    readonly organizationName: string
+    readonly isHostAdmin: boolean
+    readonly members: readonly OrgMemberRecord[]
+    readonly devices: readonly RedactedOrgDevice[]
+    readonly pendingEnrollments: readonly PendingDeviceEnrollmentRecord[]
+    readonly invitations: readonly RedactedOrgInvitation[]
+  }> {
+    return this.mutate(async () => {
+      let isHostAdmin = false
+      if (this.adminRegisterPath !== undefined) {
+        try {
+          const register = await this.loadAdminRegisterLocked()
+          isHostAdmin = findActiveAdminInRegister(register, device.memberId) !== undefined
+        } catch {
+          isHostAdmin = false
+        }
+      }
+      const redactDevice = ({ tokenHash: _hash, ...rest }: OrgDeviceRecord): RedactedOrgDevice => rest
+      const redactInvite = ({ inviteCodeHash: _hash, ...rest }: OrgInvitationRecord): RedactedOrgInvitation => rest
+      if (!isHostAdmin) {
+        const self = this.orgMembers.get(device.memberId)
+        return {
+          tenantId: device.tenantId,
+          organizationName: device.organizationName,
+          isHostAdmin: false,
+          members: self ? [self] : [],
+          devices: tableValues(this.orgDevices)
+            .filter(d => d.memberId === device.memberId)
+            .map(redactDevice),
+          pendingEnrollments: [],
+          invitations: [],
+        }
+      }
+      return {
+        tenantId: device.tenantId,
+        organizationName: device.organizationName,
+        isHostAdmin: true,
+        members: tableValues(this.orgMembers),
+        devices: tableValues(this.orgDevices).map(redactDevice),
+        pendingEnrollments: tableValues(this.pendingEnrollments).filter(e => e.status === 'awaiting_confirmation' || e.status === 'confirmed'),
+        invitations: tableValues(this.orgInvitations).map(redactInvite),
+      }
+    })
+  }
+
+  /**
+   * Submit an employee or supported standing team revision for cloud approval.
+   * Independently validates the manifest and uploaded files, stages an immutable candidate
+   * revision, computes file/tool/audience diffs against the base online revision, and persists
+   * ONE `PublicationRequestRecord` containing the immutable candidate reference, decision state,
+   * and pending administrator notifications before acknowledging the request ID.
+   *
+   * @param device - Authenticated organization member or administrator device.
+   * @param input - Submission request ID, manifest, files, audience scope, and optional base revision.
+   * @returns Persisted request record, staged revision, validation report, and idempotency flag.
+   */
+  submitPublicationRequest(device: AuthenticatedOrgDevice, input: {
+    readonly submissionRequestId: string
+    readonly manifest: CloudReleaseManifest
+    readonly files: readonly StagedFileInput[]
+    readonly audienceScope?: PublicationAudienceScope | undefined
+    readonly organizationWideConfirmed?: boolean | undefined
+    readonly baseActiveRevisionId?: string | undefined
+  }): Promise<{
+    readonly request: PublicationRequestRecord
+    readonly revision: DeploymentRevisionRecord
+    readonly validation: CloudReleaseValidationReport
+    readonly idempotentReplay: boolean
+  }> {
+    return this.mutate(async () => {
+      const tenantId = this.getInventory().tenantId
+      if (input.manifest.tenantId !== tenantId || device.tenantId !== tenantId) {
+        throw new CloudDeploymentError('TENANT_MISMATCH', 403, 'Publication request belongs to a different organization')
+      }
+      if (!device.authorizedProjects.includes(input.manifest.projectCode)) {
+        throw new CloudDeploymentError(
+          'PROJECT_NOT_AUTHORIZED',
+          403,
+          `Member '${device.memberId}' is not authorized to submit to project '${input.manifest.projectCode}'`,
+        )
+      }
+      const audienceScope: PublicationAudienceScope = input.audienceScope ?? 'narrow'
+      const organizationWideConfirmed = input.organizationWideConfirmed === true
+      if (audienceScope === 'organization_wide' && !organizationWideConfirmed) {
+        throw new CloudDeploymentError(
+          'ORGANIZATION_WIDE_CONFIRMATION_REQUIRED',
+          422,
+          'Publishing organization-wide requires explicit author confirmation',
+        )
+      }
+
+      const manifestDigest = computeCloudReleaseManifestDigest(input.manifest)
+      const requestedAudienceDigest = computeAudienceDigest(audienceScope, input.manifest.desiredAudience)
+
+      for (const existing of tableValues(this.publicationRequests)) {
+        if (existing.submissionRequestId === input.submissionRequestId) {
+          if (
+            existing.manifestDigest !== manifestDigest
+            || existing.requestedAudienceDigest !== requestedAudienceDigest
+            || existing.authorMemberId !== device.memberId
+          ) {
+            throw new CloudDeploymentError(
+              'UPLOAD_REQUEST_CONFLICT',
+              409,
+              `Submission request ID '${input.submissionRequestId}' was already used for a different candidate or audience`,
+            )
+          }
+          const rev = this.revisions.get(existing.candidateRevisionId)
+          if (!rev) throw new CloudDeploymentError('REVISION_NOT_FOUND', 404, 'Staged candidate revision is missing')
+          const validation = validateCloudReleaseManifest(input.manifest, {
+            checkedBy: 'linux-runtime',
+            inventory: this.getInventory(),
+            enforceTenantMatch: true,
+            enforceProjectGrant: true,
+            enforceProvisionedCredentialRefs: true,
+          })
+          return { request: existing, revision: rev, validation, idempotentReplay: true }
+        }
+      }
+
+      const stageActor: AuthenticatedAdmin = {
+        tokenId: `member:${device.memberId}:${device.deviceId}`,
+        tenantId: device.tenantId,
+        label: device.displayName,
+        authorizedProjects: [...device.authorizedProjects],
+        authKind: 'ssh_session',
+        memberId: device.memberId,
+        displayName: device.displayName,
+        deviceId: device.deviceId,
+      }
+      const staged = await this.stageRevisionLocked(stageActor, {
+        uploadRequestId: `req:${input.submissionRequestId}`,
+        manifest: input.manifest,
+        files: input.files,
+      })
+
+      const nowIso = this.nowIso()
+      const updatedRev: DeploymentRevisionRecord = {
+        ...staged.revision,
+        requestedByMemberId: device.memberId,
+        requestedAt: nowIso,
+        audienceScope,
+      }
+      await this.revisions.put(updatedRev.revisionId, updatedRev)
+
+      const active = this.currentActiveState()
+      const baseActiveRevisionId = input.baseActiveRevisionId ?? active.activeRevisionId
+      const baseRevision = this.revisions.get(baseActiveRevisionId) ?? null
+      const diffSummary = computePublicationDiffSummary(
+        baseRevision?.manifest ?? null,
+        input.manifest,
+        audienceScope,
+        baseRevision?.audienceScope ?? 'narrow',
+      )
+
+      const fileDigests: Record<string, string> = {}
+      for (const file of input.manifest.files) {
+        fileDigests[file.relativePath] = file.sha256
+      }
+
+      const requestId = `pubreq_${randomUUID().replaceAll('-', '').slice(0, 12)}`
+      const requestedAudienceSummary = summarizeAudience(audienceScope, input.manifest.desiredAudience)
+
+      // Build pending administrator reminder notifications embedded inside this single request record.
+      const notifications: RequestNotificationRecord[] = []
+      let activeAdmins: readonly AdminRegisterEntry[] = []
+      if (this.adminRegisterPath !== undefined) {
+        try {
+          const register = await this.loadAdminRegisterLocked()
+          activeAdmins = register.admins.filter(
+            admin => admin.status === 'active' && admin.authorizedProjects.includes(input.manifest.projectCode),
+          )
+        } catch {
+          activeAdmins = []
+        }
+      }
+      for (const admin of activeAdmins) {
+        const storedMember = this.orgMembers.get(admin.memberId)
+        const feishuPerson = admin.feishuPerson ?? storedMember?.feishuPerson ?? null
+        notifications.push({
+          notificationId: `notif:${requestId}:${admin.memberId}:approval_requested`,
+          eventKind: 'approval_requested',
+          recipientMemberId: admin.memberId,
+          recipientDisplayName: admin.displayName,
+          recipientRole: 'admin',
+          recipientFeishuPerson: feishuPerson,
+          providerIdempotencyKey: deterministicUuid(`${tenantId}:${requestId}:${admin.memberId}:approval_requested`),
+          summary: {
+            requestId,
+            applicantName: device.displayName,
+            employeeName: input.manifest.target.name,
+            revisionId: updatedRev.revisionId,
+            requestedAudienceSummary,
+            desktopInboxPath: '云端管理 → 待审批',
+          },
+          status: 'pending',
+          attempts: 0,
+          nextAttemptAt: nowIso,
+          lastAttemptAt: null,
+          lastError: null,
+          providerMessageId: null,
+          resolvedChatId: null,
+          createdAt: nowIso,
+          sentAt: null,
+        })
+      }
+
+      const record: PublicationRequestRecord = {
+        requestId,
+        submissionRequestId: input.submissionRequestId,
+        tenantId,
+        organizationName: device.organizationName,
+        projectCode: input.manifest.projectCode,
+        sourceKind: input.manifest.sourceKind,
+        targetId: input.manifest.target.id,
+        targetName: input.manifest.target.name,
+        authorMemberId: device.memberId,
+        authorDisplayName: device.displayName,
+        authorDeviceId: device.deviceId,
+        candidateRevisionId: updatedRev.revisionId,
+        manifestDigest,
+        fileDigests,
+        audienceScope,
+        requestedAudience: input.manifest.desiredAudience,
+        requestedAudienceDigest,
+        organizationWideConfirmed,
+        baseActiveRevisionId,
+        diffSummary,
+        status: 'pending',
+        decision: null,
+        activation: null,
+        notifications,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      }
+      // Single-record durable write before acknowledging requestId.
+      await this.publicationRequests.put(requestId, record)
+      await this.appendAudit({
+        actorTokenId: `member:${device.memberId}`,
+        action: 'publication_request_submit',
+        tenantId,
+        projectCode: input.manifest.projectCode,
+        revisionId: updatedRev.revisionId,
+        outcome: 'ok',
+        detail: `Submitted request ${requestId} for ${input.manifest.target.name} (${updatedRev.revisionId}, scope=${audienceScope})`,
+      })
+      if (notifications.length > 0) {
+        this.onPublicationNotificationPending?.()
+      }
+      return { request: record, revision: updatedRev, validation: staged.validation, idempotentReplay: false }
+    })
+  }
+
+  /**
+   * List publication requests from the server-backed Linux inbox, scoped to the authenticated
+   * caller (active host administrators see all organization requests; members see their own).
+   *
+   * @param device - Authenticated organization device.
+   * @param filter - Optional status or request-ID substring filter.
+   * @returns Visible publication requests and pending count.
+   */
+  listPublicationRequests(
+    device: AuthenticatedOrgDevice,
+    filter?: { readonly status?: PublicationRequestRecord['status'] | undefined; readonly query?: string | undefined },
+  ): Promise<{
+    readonly pendingCount: number
+    readonly isHostAdmin: boolean
+    readonly requests: readonly PublicationRequestRecord[]
+  }> {
+    return this.mutate(async () => {
+      let isHostAdmin = false
+      if (this.adminRegisterPath !== undefined) {
+        try {
+          const register = await this.loadAdminRegisterLocked()
+          isHostAdmin = findActiveAdminInRegister(register, device.memberId) !== undefined
+        } catch {
+          isHostAdmin = false
+        }
+      }
+      const all = tableValues(this.publicationRequests)
+        .filter(item => isHostAdmin || item.authorMemberId === device.memberId)
+        .sort((left, right) => right.createdAt.localeCompare(left.createdAt))
+      const pendingCount = all.filter(item => item.status === 'pending').length
+      const needle = filter?.query?.trim().toLowerCase() ?? ''
+      const filtered = all.filter((item) => {
+        if (filter?.status !== undefined && item.status !== filter.status) return false
+        if (needle !== '') {
+          const haystack = `${item.requestId} ${item.targetName} ${item.authorDisplayName} ${item.candidateRevisionId} ${item.projectCode}`.toLowerCase()
+          if (!haystack.includes(needle)) return false
+        }
+        return true
+      })
+      return { pendingCount, isHostAdmin, requests: filtered }
+    })
+  }
+
+  /**
+   * Look up one publication request by exact request ID for inbox review.
+   *
+   * @param device - Authenticated organization device.
+   * @param requestId - Publication request ID (for example from a Feishu reminder DM).
+   * @returns Matching publication request record.
+   */
+  getPublicationRequest(device: AuthenticatedOrgDevice, requestId: string): Promise<PublicationRequestRecord> {
+    return this.mutate(async () => {
+      const record = this.publicationRequests.get(requestId)
+      if (!record || record.tenantId !== device.tenantId) {
+        throw new CloudDeploymentError('REQUEST_NOT_FOUND', 404, `Publication request '${requestId}' was not found`)
+      }
+      let isHostAdmin = false
+      if (this.adminRegisterPath !== undefined) {
+        try {
+          const register = await this.loadAdminRegisterLocked()
+          isHostAdmin = findActiveAdminInRegister(register, device.memberId) !== undefined
+        } catch {
+          isHostAdmin = false
+        }
+      }
+      if (!isHostAdmin && record.authorMemberId !== device.memberId) {
+        throw new CloudDeploymentError('ADMIN_REQUIRED', 403, 'You do not have permission to view this publication request')
+      }
+      return record
+    })
+  }
+
+  /**
+   * Approve or reject a pending publication request inside the same sole writer that orders
+   * administrator revocations. Re-reads the live host register, device, and session at decision time;
+   * conditionally updates a pending request exactly once; returns the stored result to losing
+   * concurrent decisions; and when activating, rechecks authority under the writer before committing
+   * any active revision change.
+   *
+   * @param actor - Active SSH-verified administrator.
+   * @param input - Exact bound candidate revision, manifest digest, audience digest, and decision.
+   * @param hooks - Optional crash/concurrency test hooks.
+   * @returns Stored decision result, idempotency/loser flag, and optional activation result.
+   */
+  async decidePublicationRequest(
+    actor: AuthenticatedAdmin,
+    input: {
+      readonly requestId: string
+      readonly decision: 'approve' | 'reject'
+      readonly expectedCandidateRevisionId: string
+      readonly expectedManifestDigest: string
+      readonly expectedAudienceDigest: string
+      readonly expectedAudienceScope: PublicationAudienceScope
+      readonly expectedBaseActiveRevisionId?: string | undefined
+      readonly reason?: string | undefined
+      readonly enableIngress?: boolean | undefined
+      readonly autoActivate?: boolean | undefined
+    },
+    hooks?: ActivationTestHooks & { readonly onAfterApproveBeforeActivate?: (() => Promise<void> | void) | undefined },
+  ): Promise<{
+    readonly alreadyDecided: boolean
+    readonly request: PublicationRequestRecord
+    readonly active?: ActiveDeploymentState | undefined
+    readonly revision?: DeploymentRevisionRecord | undefined
+  }> {
+    const step1 = await this.mutate(async () => {
+      const { entry, session } = await this.assertPrivilegedAdminLocked(actor)
+      const record = this.publicationRequests.get(input.requestId)
+      if (!record || record.tenantId !== actor.tenantId) {
+        throw new CloudDeploymentError('REQUEST_NOT_FOUND', 404, `Publication request '${input.requestId}' was not found`)
+      }
+      this.assertTenantAndProject(actor, record.tenantId, record.projectCode)
+
+      // Conditionally update a pending request ONCE; a losing concurrent decision returns the stored result.
+      if (record.status !== 'pending') {
+        return { wonDecision: false as const, request: record }
+      }
+
+      if (
+        record.candidateRevisionId !== input.expectedCandidateRevisionId
+        || record.manifestDigest !== input.expectedManifestDigest
+        || record.requestedAudienceDigest !== input.expectedAudienceDigest
+        || record.audienceScope !== input.expectedAudienceScope
+        || (input.expectedBaseActiveRevisionId !== undefined && record.baseActiveRevisionId !== input.expectedBaseActiveRevisionId)
+      ) {
+        await this.appendAudit({
+          actorTokenId: actor.tokenId,
+          action: 'publication_request_decide',
+          tenantId: record.tenantId,
+          projectCode: record.projectCode,
+          revisionId: record.candidateRevisionId,
+          outcome: 'conflict',
+          detail: `Decision binding mismatch on ${record.requestId} (candidate, files, or audience changed)`,
+        })
+        throw new CloudDeploymentError(
+          'CANDIDATE_MISMATCH',
+          409,
+          'Approval binding does not match the frozen candidate revision, file digests, or requested audience',
+        )
+      }
+
+      const nowIso = this.nowIso()
+      const authorMember = this.orgMembers.get(record.authorMemberId)
+      const authorFeishu = authorMember?.feishuPerson ?? null
+
+      if (input.decision === 'reject') {
+        const reason = input.reason?.trim() ?? ''
+        if (reason.length === 0) {
+          throw new CloudDeploymentError('REJECTION_REASON_REQUIRED', 400, 'Rejecting a publication request requires a reason')
+        }
+        const rejectNotice: RequestNotificationRecord = {
+          notificationId: `notif:${record.requestId}:${record.authorMemberId}:decision_rejected`,
+          eventKind: 'decision_rejected',
+          recipientMemberId: record.authorMemberId,
+          recipientDisplayName: record.authorDisplayName,
+          recipientRole: 'author',
+          recipientFeishuPerson: authorFeishu,
+          providerIdempotencyKey: deterministicUuid(`${record.tenantId}:${record.requestId}:${record.authorMemberId}:decision_rejected`),
+          summary: {
+            requestId: record.requestId,
+            applicantName: record.authorDisplayName,
+            employeeName: record.targetName,
+            revisionId: record.candidateRevisionId,
+            requestedAudienceSummary: record.diffSummary.requestedAudienceSummary,
+            desktopInboxPath: '云端管理 → 待审批',
+            decisionOutcome: 'rejected',
+            decisionReason: reason,
+          },
+          status: 'pending',
+          attempts: 0,
+          nextAttemptAt: nowIso,
+          lastAttemptAt: null,
+          lastError: null,
+          providerMessageId: null,
+          resolvedChatId: null,
+          createdAt: nowIso,
+          sentAt: null,
+        }
+        const rejectedRecord: PublicationRequestRecord = {
+          ...record,
+          status: 'rejected',
+          decision: {
+            outcome: 'rejected',
+            decidedByMemberId: entry.memberId,
+            decidedByDisplayName: entry.displayName,
+            decidedByDeviceId: session.deviceId,
+            decidedBySessionId: session.sessionId,
+            decidedAt: nowIso,
+            reason,
+            activationRequestId: null,
+            boundManifestDigest: record.manifestDigest,
+            boundAudienceDigest: record.requestedAudienceDigest,
+            boundAudienceScope: record.audienceScope,
+          },
+          notifications: [...record.notifications, rejectNotice],
+          updatedAt: nowIso,
+        }
+        await this.publicationRequests.put(record.requestId, rejectedRecord)
+        await this.appendAudit({
+          actorTokenId: actor.tokenId,
+          action: 'publication_request_reject',
+          tenantId: record.tenantId,
+          projectCode: record.projectCode,
+          revisionId: record.candidateRevisionId,
+          outcome: 'ok',
+          detail: `Admin ${entry.memberId} rejected request ${record.requestId}: ${reason.slice(0, 120)}`,
+        })
+        this.onPublicationNotificationPending?.()
+        return { wonDecision: true as const, outcome: 'rejected' as const, request: rejectedRecord }
+      }
+
+      // Independent server-side checks before approving: recheck base revision and verify staged files on disk!
+      const active = this.currentActiveState()
+      if (active.activeRevisionId !== record.baseActiveRevisionId) {
+        throw new CloudDeploymentError(
+          'BASE_REVISION_MISMATCH',
+          409,
+          `Online revision changed from '${record.baseActiveRevisionId}' to '${active.activeRevisionId}'; revise and resubmit`,
+          { currentActiveRevisionId: active.activeRevisionId, currentGeneration: active.generation },
+        )
+      }
+      const candidateRev = this.revisions.get(record.candidateRevisionId)
+      if (!candidateRev || !candidateRev.manifest || !candidateRev.snapshotPath) {
+        throw new CloudDeploymentError('REVISION_NOT_FOUND', 404, `Candidate revision '${record.candidateRevisionId}' is missing`)
+      }
+      await this.verifyCandidateFilesUnmodifiedLocked(candidateRev.snapshotPath, record.fileDigests)
+      const recheck = validateCloudReleaseManifest(candidateRev.manifest, {
+        checkedBy: 'linux-runtime',
+        inventory: this.getInventory(),
+        enforceTenantMatch: true,
+        enforceProjectGrant: true,
+        enforceProvisionedCredentialRefs: true,
+      })
+      if (!recheck.ok) {
+        throw new CloudDeploymentError(
+          'MANIFEST_VALIDATION_FAILED',
+          422,
+          `Candidate '${candidateRev.revisionId}' failed independent Linux validation at approval time`,
+          { validation: recheck },
+        )
+      }
+
+      const activationRequestId = `act-${record.requestId}`
+      const approveNotice: RequestNotificationRecord = {
+        notificationId: `notif:${record.requestId}:${record.authorMemberId}:decision_approved`,
+        eventKind: 'decision_approved',
+        recipientMemberId: record.authorMemberId,
+        recipientDisplayName: record.authorDisplayName,
+        recipientRole: 'author',
+        recipientFeishuPerson: authorFeishu,
+        providerIdempotencyKey: deterministicUuid(`${record.tenantId}:${record.requestId}:${record.authorMemberId}:decision_approved`),
+        summary: {
+          requestId: record.requestId,
+          applicantName: record.authorDisplayName,
+          employeeName: record.targetName,
+          revisionId: record.candidateRevisionId,
+          requestedAudienceSummary: record.diffSummary.requestedAudienceSummary,
+          desktopInboxPath: '云端管理 → 待审批',
+          decisionOutcome: 'approved',
+        },
+        status: 'pending',
+        attempts: 0,
+        nextAttemptAt: nowIso,
+        lastAttemptAt: null,
+        lastError: null,
+        providerMessageId: null,
+        resolvedChatId: null,
+        createdAt: nowIso,
+        sentAt: null,
+      }
+      await this.revisions.put(candidateRev.revisionId, {
+        ...candidateRev,
+        approvedByMemberId: entry.memberId,
+        approvedAt: nowIso,
+      })
+      const approvedRecord: PublicationRequestRecord = {
+        ...record,
+        status: 'approved',
+        decision: {
+          outcome: 'approved',
+          decidedByMemberId: entry.memberId,
+          decidedByDisplayName: entry.displayName,
+          decidedByDeviceId: session.deviceId,
+          decidedBySessionId: session.sessionId,
+          decidedAt: nowIso,
+          reason: input.reason?.trim() || null,
+          activationRequestId,
+          boundManifestDigest: record.manifestDigest,
+          boundAudienceDigest: record.requestedAudienceDigest,
+          boundAudienceScope: record.audienceScope,
+        },
+        notifications: [...record.notifications, approveNotice],
+        updatedAt: nowIso,
+      }
+      await this.publicationRequests.put(record.requestId, approvedRecord)
+      await this.appendAudit({
+        actorTokenId: actor.tokenId,
+        action: 'publication_request_approve',
+        tenantId: record.tenantId,
+        projectCode: record.projectCode,
+        revisionId: record.candidateRevisionId,
+        outcome: 'ok',
+        detail: `Admin ${entry.memberId} approved request ${record.requestId} (activation ${activationRequestId})`,
+      })
+      this.onPublicationNotificationPending?.()
+      return { wonDecision: true as const, outcome: 'approved' as const, request: approvedRecord }
+    })
+
+    if (!step1.wonDecision) {
+      return { alreadyDecided: true, request: step1.request }
+    }
+    if (step1.outcome === 'rejected' || input.autoActivate === false) {
+      return { alreadyDecided: false, request: step1.request }
+    }
+    if (hooks?.onAfterApproveBeforeActivate) {
+      await hooks.onAfterApproveBeforeActivate()
+    }
+    const activated = await this.activateApprovedRequest(
+      actor,
+      input.requestId,
+      { enableIngress: input.enableIngress },
+      hooks,
+    )
+    return {
+      alreadyDecided: false,
+      request: activated.request,
+      active: activated.active,
+      revision: activated.revision,
+    }
+  }
+
+  /**
+   * Activate an already-approved publication request under the sole writer, rechecking live
+   * administrator authority, base revision, and candidate file digests BEFORE committing any
+   * change to the active revision. Reports activation success or failure separately to the author.
+   *
+   * @param actor - Active SSH-verified administrator.
+   * @param requestId - Approved publication request ID.
+   * @param options - Optional ingress enablement flag.
+   * @param hooks - Optional crash-injection hooks.
+   * @returns Updated request record plus active state and revision on success.
+   */
+  activateApprovedRequest(
+    actor: AuthenticatedAdmin,
+    requestId: string,
+    options?: { readonly enableIngress?: boolean | undefined },
+    hooks?: ActivationTestHooks,
+  ): Promise<{
+    readonly request: PublicationRequestRecord
+    readonly active?: ActiveDeploymentState | undefined
+    readonly revision?: DeploymentRevisionRecord | undefined
+    readonly idempotentReplay: boolean
+  }> {
+    return this.mutate(async () => {
+      const record = this.publicationRequests.get(requestId)
+      if (!record || record.tenantId !== actor.tenantId) {
+        throw new CloudDeploymentError('REQUEST_NOT_FOUND', 404, `Publication request '${requestId}' was not found`)
+      }
+      if (record.status === 'activated') {
+        const rev = this.revisions.get(record.candidateRevisionId)
+        return { request: record, active: this.currentActiveState(), revision: rev, idempotentReplay: true }
+      }
+      if (record.status !== 'approved' || !record.decision?.activationRequestId) {
+        throw new CloudDeploymentError('CHALLENGE_INVALID_STATE', 409, `Publication request '${requestId}' is '${record.status}' and cannot be activated`)
+      }
+
+      const nowIso = this.nowIso()
+      const authorMember = this.orgMembers.get(record.authorMemberId)
+      const authorFeishu = authorMember?.feishuPerson ?? null
+      const activationRequestId = record.decision.activationRequestId
+
+      // Recheck administrator authority under the sole writer BEFORE committing the active revision!
+      try {
+        await this.assertPrivilegedAdminLocked(actor)
+      } catch (error) {
+        const message = error instanceof Error ? error.message : 'Administrator authority revoked before activation'
+        const failedNotice: RequestNotificationRecord = {
+          notificationId: `notif:${record.requestId}:${record.authorMemberId}:activation_failed`,
+          eventKind: 'activation_failed',
+          recipientMemberId: record.authorMemberId,
+          recipientDisplayName: record.authorDisplayName,
+          recipientRole: 'author',
+          recipientFeishuPerson: authorFeishu,
+          providerIdempotencyKey: deterministicUuid(`${record.tenantId}:${record.requestId}:${record.authorMemberId}:activation_failed`),
+          summary: {
+            requestId: record.requestId,
+            applicantName: record.authorDisplayName,
+            employeeName: record.targetName,
+            revisionId: record.candidateRevisionId,
+            requestedAudienceSummary: record.diffSummary.requestedAudienceSummary,
+            desktopInboxPath: '云端管理 → 待审批',
+            activationOutcome: 'failed',
+            activationError: message.slice(0, 512),
+          },
+          status: 'pending',
+          attempts: 0,
+          nextAttemptAt: nowIso,
+          lastAttemptAt: null,
+          lastError: null,
+          providerMessageId: null,
+          resolvedChatId: null,
+          createdAt: nowIso,
+          sentAt: null,
+        }
+        await this.publicationRequests.put(record.requestId, {
+          ...record,
+          status: 'activation_failed',
+          activation: {
+            activationRequestId,
+            activatedByMemberId: actor.memberId ?? actor.tokenId,
+            activatedAt: nowIso,
+            outcome: 'failed',
+            error: message.slice(0, 512),
+            activeRevisionId: null,
+            generation: null,
+          },
+          notifications: [...record.notifications, failedNotice],
+          updatedAt: nowIso,
+        })
+        this.onPublicationNotificationPending?.()
+        throw error
+      }
+
+      const target = this.revisions.get(record.candidateRevisionId)
+      if (!target) {
+        throw new CloudDeploymentError('REVISION_NOT_FOUND', 404, `Candidate revision '${record.candidateRevisionId}' is missing`)
+      }
+      const active = this.currentActiveState()
+      // Recovery: if this activationRequestId already won on the active revision, reconcile without double activation!
+      if (target.lastActivationRequestId === activationRequestId && active.activeRevisionId === target.revisionId) {
+        const synced: PublicationRequestRecord = {
+          ...record,
+          status: 'activated',
+          activation: record.activation ?? {
+            activationRequestId,
+            activatedByMemberId: actor.memberId ?? actor.tokenId,
+            activatedAt: target.activatedAt ?? nowIso,
+            outcome: 'succeeded',
+            error: null,
+            activeRevisionId: active.activeRevisionId,
+            generation: active.generation,
+          },
+          updatedAt: nowIso,
+        }
+        await this.publicationRequests.put(record.requestId, synced)
+        return { request: synced, active, revision: target, idempotentReplay: true }
+      }
+      if (active.activeRevisionId !== record.baseActiveRevisionId) {
+        throw new CloudDeploymentError(
+          'BASE_REVISION_MISMATCH',
+          409,
+          `Online revision changed from '${record.baseActiveRevisionId}' to '${active.activeRevisionId}' before activation`,
+          { currentActiveRevisionId: active.activeRevisionId, currentGeneration: active.generation },
+        )
+      }
+      if (target.snapshotPath !== null) {
+        await this.verifyCandidateFilesUnmodifiedLocked(target.snapshotPath, record.fileDigests)
+      }
+
+      const currentActiveRev = this.revisions.get(active.activeRevisionId)
+      const currentIngressActive = currentActiveRev?.ingressEnabled === true
+        || this.activeRouteForProject(target.projectCode) !== null
+      const enableIngress = options?.enableIngress ?? currentIngressActive
+      if (enableIngress && this.ingressCoordinator === undefined) {
+        throw new CloudDeploymentError(
+          'INGRESS_PREPARE_FAILED',
+          503,
+          'Cannot enable ingress task admission without an active ingress route coordinator',
+          { currentActiveRevisionId: active.activeRevisionId, currentGeneration: active.generation },
+        )
+      }
+
+      const promoted = await this.promoteRevisionLocked(actor, target, active, {
+        activationRequestId,
+        expectedActiveRevisionId: record.baseActiveRevisionId,
+        enableIngress,
+        actionName: 'deployment_activate',
+      }, hooks)
+
+      const successNotice: RequestNotificationRecord = {
+        notificationId: `notif:${record.requestId}:${record.authorMemberId}:activation_succeeded`,
+        eventKind: 'activation_succeeded',
+        recipientMemberId: record.authorMemberId,
+        recipientDisplayName: record.authorDisplayName,
+        recipientRole: 'author',
+        recipientFeishuPerson: authorFeishu,
+        providerIdempotencyKey: deterministicUuid(`${record.tenantId}:${record.requestId}:${record.authorMemberId}:activation_succeeded`),
+        summary: {
+          requestId: record.requestId,
+          applicantName: record.authorDisplayName,
+          employeeName: record.targetName,
+          revisionId: promoted.revision.revisionId,
+          requestedAudienceSummary: record.diffSummary.requestedAudienceSummary,
+          desktopInboxPath: '云端管理 → 待审批',
+          activationOutcome: 'succeeded',
+        },
+        status: 'pending',
+        attempts: 0,
+        nextAttemptAt: nowIso,
+        lastAttemptAt: null,
+        lastError: null,
+        providerMessageId: null,
+        resolvedChatId: null,
+        createdAt: nowIso,
+        sentAt: null,
+      }
+      const activatedRecord: PublicationRequestRecord = {
+        ...record,
+        status: 'activated',
+        activation: {
+          activationRequestId,
+          activatedByMemberId: actor.memberId ?? actor.tokenId,
+          activatedAt: promoted.revision.activatedAt ?? nowIso,
+          outcome: 'succeeded',
+          error: null,
+          activeRevisionId: promoted.active.activeRevisionId,
+          generation: promoted.active.generation,
+        },
+        notifications: [...record.notifications, successNotice],
+        updatedAt: nowIso,
+      }
+      await this.publicationRequests.put(record.requestId, activatedRecord)
+      this.onPublicationNotificationPending?.()
+      return {
+        request: activatedRecord,
+        active: promoted.active,
+        revision: promoted.revision,
+        idempotentReplay: promoted.idempotentReplay,
+      }
+    })
+  }
+
+  /**
+   * Enforce approved revision audience rules symmetrically for both regular members and administrators
+   * when reading task data or using a published employee.
+   *
+   * @param memberId - Authenticated organization member ID.
+   * @param options - Optional revision ID (defaults to active revision) and requester member ID for private tasks.
+   * @returns Structured allow/deny decision with active revision and audience scope.
+   */
+  authorizeRevisionReader(
+    memberId: string,
+    options?: { readonly revisionId?: string | undefined; readonly requesterMemberId?: string | undefined },
+  ): {
+    readonly allowed: boolean
+    readonly reason?: string | undefined
+    readonly revisionId: string
+    readonly audienceScope: PublicationAudienceScope
+  } {
+    const member = this.orgMembers.get(memberId)
+    const active = this.currentActiveState()
+    const targetRev = this.revisions.get(options?.revisionId ?? active.activeRevisionId)
+    const scope: PublicationAudienceScope = targetRev?.audienceScope ?? 'narrow'
+    if (!targetRev) {
+      return { allowed: false, reason: 'Target revision does not exist', revisionId: options?.revisionId ?? active.activeRevisionId, audienceScope: scope }
+    }
+    if (!member || member.status !== 'active' || member.tenantId !== targetRev.tenantId) {
+      return { allowed: false, reason: 'Member is not active in this organization', revisionId: targetRev.revisionId, audienceScope: scope }
+    }
+    if (scope === 'organization_wide') {
+      return { allowed: true, revisionId: targetRev.revisionId, audienceScope: scope }
+    }
+    if (scope === 'project_members') {
+      if (member.authorizedProjects.includes(targetRev.projectCode)) {
+        return { allowed: true, revisionId: targetRev.revisionId, audienceScope: scope }
+      }
+      return {
+        allowed: false,
+        reason: `Member '${memberId}' is not authorized for project '${targetRev.projectCode}'`,
+        revisionId: targetRev.revisionId,
+        audienceScope: scope,
+      }
+    }
+    // Narrow audience: only explicitly listed readers or the private task's own requester may read (admins do not bypass!).
+    if (options?.requesterMemberId !== undefined && options.requesterMemberId === memberId) {
+      return { allowed: true, revisionId: targetRev.revisionId, audienceScope: scope }
+    }
+    const readers = targetRev.manifest?.desiredAudience.readers ?? []
+    const matchedReader = readers.some((reader) => {
+      if (reader.label === member.memberId || reader.value === member.memberId) return true
+      if (member.feishuPerson) {
+        return reader.appId === member.feishuPerson.appId
+          && reader.tenantId === member.feishuPerson.tenantId
+          && reader.family === member.feishuPerson.family
+          && reader.value === member.feishuPerson.value
+      }
+      return false
+    })
+    if (matchedReader) {
+      return { allowed: true, revisionId: targetRev.revisionId, audienceScope: scope }
+    }
+    return {
+      allowed: false,
+      reason: `Member '${memberId}' is outside the approved narrow audience for revision '${targetRev.revisionId}'`,
+      revisionId: targetRev.revisionId,
+      audienceScope: scope,
+    }
+  }
+
+  /**
+   * Process all due pending, retrying, and uncertain notifications across persisted
+   * `publication_requests` records using the authenticated ingress IPC coordinator.
+   * Rechecks recipient eligibility before dispatch, reconciles uncertain sends without blind
+   * replay, and persists updated delivery outcomes back into each owning request record.
+   *
+   * @param coordinatorOverride - Optional override coordinator (defaults to attached ingress coordinator).
+   * @returns Summary counts of notifications processed in this pass.
+   */
+  processPendingNotifications(coordinatorOverride?: IngressRouteCoordinator): Promise<{
+    readonly processed: number
+    readonly sent: number
+    readonly uncertain: number
+    readonly unbound: number
+    readonly ineligible: number
+    readonly retrying: number
+    readonly failed: number
+  }> {
+    return this.mutate(async () => {
+      const coordinator = coordinatorOverride ?? this.ingressCoordinator
+      const counts = { processed: 0, sent: 0, uncertain: 0, unbound: 0, ineligible: 0, retrying: 0, failed: 0 }
+      const nowMs = this.now()
+      const nowIso = new Date(nowMs).toISOString()
+
+      let register: TenantAdminRegister | undefined
+      if (this.adminRegisterPath !== undefined) {
+        try {
+          register = await this.loadAdminRegisterLocked()
+        } catch {
+          register = undefined
+        }
+      }
+
+      for (const record of tableValues(this.publicationRequests)) {
+        let changed = false
+        const updatedNotifications: RequestNotificationRecord[] = []
+        for (const notification of record.notifications) {
+          const isActionable = notification.status === 'pending'
+            || notification.status === 'retrying'
+            || notification.status === 'uncertain'
+          if (!isActionable) {
+            updatedNotifications.push(notification)
+            continue
+          }
+          if (notification.nextAttemptAt !== null && Date.parse(notification.nextAttemptAt) > nowMs) {
+            updatedNotifications.push(notification)
+            continue
+          }
+          counts.processed += 1
+          changed = true
+
+          // Recheck recipient eligibility before any external dispatch!
+          const eligible = this.checkNotificationRecipientEligibleLocked(notification, register)
+          if (!eligible.ok) {
+            counts.ineligible += 1
+            updatedNotifications.push({
+              ...notification,
+              status: 'ineligible',
+              nextAttemptAt: null,
+              lastAttemptAt: nowIso,
+              lastError: eligible.reason,
+            })
+            continue
+          }
+
+          // Reconcile ambiguous sends first — NEVER blindly replay an uncertain external send.
+          if (notification.status === 'uncertain') {
+            if (coordinator?.reconcileNotification) {
+              try {
+                const reconciled = await coordinator.reconcileNotification({
+                  tenantId: record.tenantId,
+                  eventId: notification.notificationId,
+                  providerIdempotencyKey: notification.providerIdempotencyKey,
+                })
+                if (reconciled.status === 'sent') {
+                  counts.sent += 1
+                  updatedNotifications.push({
+                    ...notification,
+                    status: 'sent',
+                    nextAttemptAt: null,
+                    lastAttemptAt: nowIso,
+                    lastError: null,
+                    providerMessageId: reconciled.providerMessageId ?? notification.providerMessageId,
+                    resolvedChatId: reconciled.resolvedChatId ?? notification.resolvedChatId,
+                    sentAt: nowIso,
+                  })
+                  continue
+                }
+              } catch {
+                // Keep uncertain visible for manual reconciliation.
+              }
+            }
+            counts.uncertain += 1
+            updatedNotifications.push({
+              ...notification,
+              status: 'uncertain',
+              nextAttemptAt: null,
+              lastAttemptAt: nowIso,
+            })
+            continue
+          }
+
+          if (!coordinator?.deliverNotification) {
+            counts.unbound += 1
+            updatedNotifications.push({
+              ...notification,
+              status: 'unbound',
+              nextAttemptAt: null,
+              lastAttemptAt: nowIso,
+              lastError: 'Feishu ingress delivery is not configured; review in Desktop inbox',
+            })
+            continue
+          }
+
+          const nextAttempts = notification.attempts + 1
+          try {
+            const result = await coordinator.deliverNotification({
+              eventId: notification.notificationId,
+              tenantId: record.tenantId,
+              requestId: record.requestId,
+              recipientMemberId: notification.recipientMemberId,
+              recipientFeishuPerson: eligible.feishuPerson,
+              providerIdempotencyKey: notification.providerIdempotencyKey,
+              eventKind: notification.eventKind,
+              text: formatNotificationDmText(notification.eventKind, notification.summary),
+            })
+            if (result.status === 'sent') {
+              counts.sent += 1
+              updatedNotifications.push({
+                ...notification,
+                status: 'sent',
+                attempts: nextAttempts,
+                nextAttemptAt: null,
+                lastAttemptAt: nowIso,
+                lastError: null,
+                providerMessageId: result.providerMessageId ?? null,
+                resolvedChatId: result.resolvedChatId ?? null,
+                sentAt: nowIso,
+              })
+            } else if (result.status === 'unbound') {
+              counts.unbound += 1
+              updatedNotifications.push({
+                ...notification,
+                status: 'unbound',
+                attempts: nextAttempts,
+                nextAttemptAt: null,
+                lastAttemptAt: nowIso,
+                lastError: result.error ?? 'Recipient has no verified Feishu private DM binding',
+              })
+            } else if (result.status === 'ineligible') {
+              counts.ineligible += 1
+              updatedNotifications.push({
+                ...notification,
+                status: 'ineligible',
+                attempts: nextAttempts,
+                nextAttemptAt: null,
+                lastAttemptAt: nowIso,
+                lastError: result.error ?? 'Recipient is no longer eligible on ingress',
+              })
+            } else if (result.status === 'uncertain') {
+              counts.uncertain += 1
+              updatedNotifications.push({
+                ...notification,
+                status: 'uncertain',
+                attempts: nextAttempts,
+                nextAttemptAt: null,
+                lastAttemptAt: nowIso,
+                lastError: result.error ?? 'Delivery outcome uncertain; requires reconciliation',
+              })
+            } else {
+              const retryDelay = this.notificationRetryDelaysMs[nextAttempts - 1]
+              if (result.retryable !== false && retryDelay !== undefined) {
+                counts.retrying += 1
+                updatedNotifications.push({
+                  ...notification,
+                  status: 'retrying',
+                  attempts: nextAttempts,
+                  nextAttemptAt: new Date(nowMs + retryDelay).toISOString(),
+                  lastAttemptAt: nowIso,
+                  lastError: result.error ?? 'Transient Feishu delivery failure',
+                })
+              } else {
+                counts.failed += 1
+                updatedNotifications.push({
+                  ...notification,
+                  status: 'failed',
+                  attempts: nextAttempts,
+                  nextAttemptAt: null,
+                  lastAttemptAt: nowIso,
+                  lastError: result.error ?? 'Feishu delivery failed after bounded retries',
+                })
+              }
+            }
+          } catch (error) {
+            const message = error instanceof Error ? error.message : String(error)
+            // IPC after_send errors are ambiguous and MUST NOT blindly replay.
+            const isUncertain = typeof error === 'object' && error !== null && 'phase' in error && error.phase === 'after_send'
+            if (isUncertain) {
+              counts.uncertain += 1
+              updatedNotifications.push({
+                ...notification,
+                status: 'uncertain',
+                attempts: nextAttempts,
+                nextAttemptAt: null,
+                lastAttemptAt: nowIso,
+                lastError: message.slice(0, 512),
+              })
+            } else {
+              const retryDelay = this.notificationRetryDelaysMs[nextAttempts - 1]
+              if (retryDelay !== undefined) {
+                counts.retrying += 1
+                updatedNotifications.push({
+                  ...notification,
+                  status: 'retrying',
+                  attempts: nextAttempts,
+                  nextAttemptAt: new Date(nowMs + retryDelay).toISOString(),
+                  lastAttemptAt: nowIso,
+                  lastError: message.slice(0, 512),
+                })
+              } else {
+                counts.failed += 1
+                updatedNotifications.push({
+                  ...notification,
+                  status: 'failed',
+                  attempts: nextAttempts,
+                  nextAttemptAt: null,
+                  lastAttemptAt: nowIso,
+                  lastError: message.slice(0, 512),
+                })
+              }
+            }
+          }
+        }
+        if (changed) {
+          await this.publicationRequests.put(record.requestId, {
+            ...record,
+            notifications: updatedNotifications,
+            updatedAt: nowIso,
+          })
+        }
+      }
+      return counts
+    })
+  }
+
+  /**
+   * Offer the identified administrator a test private DM during setup through the exact same
+   * tenant-to-ingress IPC path used for live approval alerts.
+   *
+   * @param actor - Active SSH-verified administrator.
+   * @param coordinatorOverride - Optional override coordinator.
+   * @returns Live delivery outcome returned by ingress.
+   */
+  sendTestAdminDm(
+    actor: AuthenticatedAdmin,
+    coordinatorOverride?: IngressRouteCoordinator,
+  ): Promise<IngressNotificationDeliveryResult> {
+    return this.mutate(async () => {
+      const { entry, member } = await this.assertPrivilegedAdminLocked(actor)
+      const coordinator = coordinatorOverride ?? this.ingressCoordinator
+      const testId = `testdm_${randomUUID().replaceAll('-', '').slice(0, 12)}`
+      if (!coordinator?.deliverNotification) {
+        return {
+          eventId: testId,
+          status: 'unbound',
+          error: 'Feishu ingress delivery is not configured on this server',
+        }
+      }
+      const feishuPerson = entry.feishuPerson ?? member.feishuPerson ?? null
+      return coordinator.deliverNotification({
+        eventId: testId,
+        tenantId: actor.tenantId,
+        requestId: testId,
+        recipientMemberId: entry.memberId,
+        recipientFeishuPerson: feishuPerson,
+        providerIdempotencyKey: deterministicUuid(`${actor.tenantId}:${testId}:${entry.memberId}:test_admin_dm`),
+        eventKind: 'test_admin_dm',
+        text: formatNotificationDmText('test_admin_dm', {
+          requestId: testId,
+          applicantName: entry.displayName,
+          employeeName: 'Octopus Cloud',
+          revisionId: this.currentActiveState().activeRevisionId,
+          requestedAudienceSummary: 'administrator verification test',
+          desktopInboxPath: '云端管理 → 待审批',
+        }),
+      })
+    })
+  }
+
+  private checkNotificationRecipientEligibleLocked(
+    notification: RequestNotificationRecord,
+    register: TenantAdminRegister | undefined,
+  ): { readonly ok: true; readonly feishuPerson: VerifiedPerson | null } | { readonly ok: false; readonly reason: string } {
+    const member = this.orgMembers.get(notification.recipientMemberId)
+    if (member && member.status !== 'active') {
+      return { ok: false, reason: `Recipient '${notification.recipientMemberId}' was removed from the organization` }
+    }
+    if (notification.recipientRole === 'admin') {
+      if (!register) {
+        return { ok: false, reason: 'Host administrator register unavailable for recipient check' }
+      }
+      const entry = findActiveAdminInRegister(register, notification.recipientMemberId)
+      if (!entry) {
+        return { ok: false, reason: `Administrator '${notification.recipientMemberId}' is no longer active in host register` }
+      }
+      return {
+        ok: true,
+        feishuPerson: entry.feishuPerson ?? member?.feishuPerson ?? notification.recipientFeishuPerson ?? null,
+      }
+    }
+    if (!member) {
+      return { ok: false, reason: `Author '${notification.recipientMemberId}' is not an active member` }
+    }
+    return {
+      ok: true,
+      feishuPerson: member.feishuPerson ?? notification.recipientFeishuPerson ?? null,
+    }
+  }
+
+  private async verifyCandidateFilesUnmodifiedLocked(
+    snapshotPath: string,
+    expectedDigests: Readonly<Record<string, string>>,
+  ): Promise<void> {
+    const snapshotReal = await realpath(snapshotPath)
+    for (const [relativePath, expectedSha256] of Object.entries(expectedDigests)) {
+      const fullPath = join(snapshotReal, relativePath)
+      let bytes: Buffer
+      try {
+        bytes = await readFile(fullPath)
+      } catch {
+        throw new CloudDeploymentError(
+          'CANDIDATE_FILES_ALTERED',
+          422,
+          `Staged candidate file '${relativePath}' is missing or unreadable`,
+        )
+      }
+      const actual = createHash('sha256').update(bytes).digest('hex')
+      if (actual !== expectedSha256) {
+        throw new CloudDeploymentError(
+          'CANDIDATE_FILES_ALTERED',
+          422,
+          `Staged candidate file '${relativePath}' digest changed after submission`,
+        )
+      }
+    }
+  }
+
+  private async findInvitationByCodeLocked(inviteCode: string): Promise<OrgInvitationRecord | undefined> {
+    const targetHash = sha256Hex(inviteCode.trim())
+    for (const record of tableValues(this.orgInvitations)) {
+      if (constantTimeHexEqual(record.inviteCodeHash, targetHash)) {
+        if (record.status === 'pending' && this.now() >= Date.parse(record.expiresAt)) {
+          const expired: OrgInvitationRecord = { ...record, status: 'expired' }
+          await this.orgInvitations.put(record.inviteId, expired)
+          return expired
+        }
+        return record
+      }
+    }
+    return undefined
+  }
+
+  private async revokeDeviceLocked(
+    device: OrgDeviceRecord,
+    actorMemberId: string,
+    reason: string,
+  ): Promise<RedactedOrgDevice> {
+    const nowIso = this.nowIso()
+    const revoked: OrgDeviceRecord = {
+      ...device,
+      status: 'revoked',
+      revokedAt: device.revokedAt ?? nowIso,
+      revokedByMemberId: device.revokedByMemberId ?? actorMemberId,
+      revokedReason: device.revokedReason ?? reason.slice(0, 256),
+    }
+    await this.orgDevices.put(device.deviceId, revoked)
+    for (const session of tableValues(this.adminSessions)) {
+      if (session.deviceId === device.deviceId && session.revokedAt === null) {
+        await this.adminSessions.put(session.sessionId, {
+          ...session,
+          revokedAt: nowIso,
+          revokedReason: `device_revoked: ${reason.slice(0, 128)}`,
+        })
+      }
+    }
+    await this.appendAudit({
+      actorTokenId: actorMemberId,
+      action: 'org_device_revoke',
+      tenantId: device.tenantId,
+      projectCode: null,
+      revisionId: null,
+      outcome: 'ok',
+      detail: `Revoked device ${device.deviceId} for member ${device.memberId}`,
+    })
+    const { tokenHash: _hash, ...redacted } = revoked
+    return redacted
   }
 
   private async promoteRevisionLocked(
@@ -2629,6 +5717,7 @@ export class CloudDeploymentStore {
       startedAt,
       preparedAt: null,
       actorTokenId: actor.tokenId,
+      actorMemberId: actor.memberId ?? null,
     }
     await this.revisions.put(target.revisionId, { ...target, status: 'preparing_ingress', lastError: null })
     await this.activeState.put('current', { ...active, pendingActivation: pendingPrepare, updatedAt: startedAt })
@@ -2661,6 +5750,19 @@ export class CloudDeploymentStore {
 
     if (hooks?.onAfterPrepareBeforeCommit !== undefined) {
       await hooks.onAfterPrepareBeforeCommit()
+    }
+
+    // Recheck live administrator authority immediately before committing any active revision change.
+    try {
+      await this.assertPrivilegedAdminLocked(actor)
+    } catch (error) {
+      await this.revisions.put(target.revisionId, {
+        ...target,
+        status: target.activatedAt === null ? 'staged' : 'superseded',
+        lastError: error instanceof Error ? error.message.slice(0, 512) : 'Authority revoked before commit',
+      })
+      await this.activeState.put('current', { ...active, pendingActivation: null, updatedAt: this.nowIso() })
+      throw error
     }
 
     const committed = await this.advancePendingActivationLocked(preparedPending, hooks)
@@ -2884,6 +5986,14 @@ export class CloudDeploymentStore {
           supersededAt: null,
           lastActivationRequestId: pending.activationRequestId,
           lastError: null,
+          ...(pending.actorMemberId
+            ? {
+              activatedByMemberId: pending.actorMemberId,
+              ...(pending.actionName === 'deployment_rollback'
+                ? { rolledBackByMemberId: pending.actorMemberId, rolledBackAt: nowIso }
+                : {}),
+            }
+            : {}),
         }
         await this.revisions.put(promotedRev.revisionId, promotedRev)
         if (pending.enableIngress && effectiveGroupRoute !== null) {
@@ -3219,6 +6329,17 @@ function generateGroupChallengeCode(): string {
     groups.push(part)
   }
   return `OCTOPUS-GRP-${groups.join('-')}`
+}
+
+function generateShortVerificationCode(): string {
+  const pick = (count: number) => {
+    let out = ''
+    for (let i = 0; i < count; i++) {
+      out += GROUP_CHALLENGE_ALPHABET.charAt(randomInt(0, GROUP_CHALLENGE_ALPHABET.length))
+    }
+    return out
+  }
+  return `${pick(4)}-${pick(4)}`
 }
 
 /**

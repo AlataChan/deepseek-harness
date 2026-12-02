@@ -35,17 +35,31 @@ import {
 import type {
   CloudActivateInput,
   CloudActivateResult,
+  CloudAdminChallengeBeginResult,
+  CloudFirstAdminBeginInput,
+  CloudFirstAdminBeginResult,
   CloudGroupBindingBeginInput,
   CloudGroupBindingBeginResult,
   CloudGroupBindingConfirmInput,
   CloudGroupBindingConfirmResult,
   CloudGroupChallengeClient,
   CloudInspectResult,
+  CloudInviteClaimInput,
+  CloudInviteClaimResult,
+  CloudInviteInspectInput,
+  CloudInviteInspectResult,
+  CloudOrgConnectionSummary,
   CloudPreflightInput,
   CloudPreflightResult,
   CloudProbeResult,
+  CloudPublicationInboxResult,
+  CloudPublicationRequestClient,
+  CloudPublicationRequestSubmitInput,
+  CloudPublicationRequestSubmitResult,
+  CloudPublishDraft,
   CloudReleaseOwnershipResult,
   CloudRollbackInput,
+  CloudSaveFirstAdminDeviceInput,
   CloudServerValidationResult,
   CloudStageInput,
   CloudStageResult,
@@ -53,6 +67,7 @@ import type {
   ResidentAdminEndpointInput,
   ResidentAdminEnrollInput,
   ResidentAdminStatus,
+  WorkspaceReleaseFileListResult,
 } from './cloud-publish-schema.ts'
 import { ImConnectionController } from './controller.ts'
 import {
@@ -82,21 +97,36 @@ export type {
 export type {
   CloudActivateInput,
   CloudActivateResult,
+  CloudAdminChallengeBeginResult,
+  CloudFirstAdminBeginInput,
+  CloudFirstAdminBeginResult,
   CloudGroupBindingBeginInput,
   CloudGroupBindingBeginResult,
   CloudGroupBindingConfirmInput,
   CloudGroupBindingConfirmResult,
   CloudInspectResult,
+  CloudInviteClaimInput,
+  CloudInviteClaimResult,
+  CloudInviteInspectInput,
+  CloudInviteInspectResult,
+  CloudOrgConnectionSummary,
   CloudPreflightInput,
   CloudPreflightResult,
+  CloudPublicationInboxResult,
+  CloudPublicationRequestClient,
+  CloudPublicationRequestSubmitInput,
+  CloudPublicationRequestSubmitResult,
+  CloudPublishDraft,
   CloudReleaseOwnershipResult,
   CloudRollbackInput,
+  CloudSaveFirstAdminDeviceInput,
   CloudStageInput,
   CloudStageResult,
   PublishCandidate,
   ResidentAdminEndpointInput,
   ResidentAdminEnrollInput,
   ResidentAdminStatus,
+  WorkspaceReleaseFileListResult,
 } from './cloud-publish-schema.ts'
 
 /** Narrow Host integrations replaceable by owner-local tests without opening real platform sockets. */
@@ -127,6 +157,28 @@ export function participantRoomTokenRef(): ReturnType<typeof credentialRef> {
  */
 export function residentAdminTokenRef(): ReturnType<typeof credentialRef> {
   return credentialRef('OCTOPUS_IM_RESIDENT_ADMIN_TOKEN')
+}
+
+/** Resolve the dedicated credential reference for the enrolled organization member device bearer token.
+ * Never holds an SSH-verified administrator session token (which lives strictly in the native desktop broker RAM).
+ * @returns Credential reference for member device authentication.
+ */
+export function cloudOrgDeviceTokenRef(): ReturnType<typeof credentialRef> {
+  return credentialRef('OCTOPUS_IM_CLOUD_ORG_DEVICE_TOKEN')
+}
+
+/** Resolve the dedicated credential reference for the enrolled member device Ed25519 private key PEM.
+ * @returns Credential reference for per-device Ed25519 signing.
+ */
+export function cloudOrgDevicePrivateKeyRef(): ReturnType<typeof credentialRef> {
+  return credentialRef('OCTOPUS_IM_CLOUD_ORG_DEVICE_PRIVATE_KEY')
+}
+
+/** Resolve the temporary credential reference holding a pending enrollment's Ed25519 private key PEM.
+ * @returns Credential reference cleared immediately upon enrollment completion or reset.
+ */
+export function cloudOrgPendingEnrollmentKeyRef(): ReturnType<typeof credentialRef> {
+  return credentialRef('OCTOPUS_IM_CLOUD_ORG_PENDING_ENROLLMENT_KEY')
 }
 
 declare module '@deepseek-ai/cordis' {
@@ -260,6 +312,15 @@ export default class DesktopIm extends TypertRemoteService {
       getAdminToken: async () => (await ctx.credentials.resolve(residentAdminTokenRef()))?.value,
       setAdminToken: async (token) => { await ctx.credentials.set(residentAdminTokenRef(), token) },
       clearAdminToken: async () => { await ctx.credentials.unset(residentAdminTokenRef()) },
+      getOrgDeviceToken: async () => (await ctx.credentials.resolve(cloudOrgDeviceTokenRef()))?.value,
+      setOrgDeviceToken: async (token) => { await ctx.credentials.set(cloudOrgDeviceTokenRef(), token) },
+      clearOrgDeviceToken: async () => { await ctx.credentials.unset(cloudOrgDeviceTokenRef()) },
+      getOrgDevicePrivateKey: async () => (await ctx.credentials.resolve(cloudOrgDevicePrivateKeyRef()))?.value,
+      setOrgDevicePrivateKey: async (pem) => { await ctx.credentials.set(cloudOrgDevicePrivateKeyRef(), pem) },
+      clearOrgDevicePrivateKey: async () => { await ctx.credentials.unset(cloudOrgDevicePrivateKeyRef()) },
+      getPendingEnrollmentPrivateKey: async () => (await ctx.credentials.resolve(cloudOrgPendingEnrollmentKeyRef()))?.value,
+      setPendingEnrollmentPrivateKey: async (pem) => { await ctx.credentials.set(cloudOrgPendingEnrollmentKeyRef(), pem) },
+      clearPendingEnrollmentPrivateKey: async () => { await ctx.credentials.unset(cloudOrgPendingEnrollmentKeyRef()) },
       getAssistants: () => {
         const value: unknown = this.ctx.get('assistants')
         return isDesktopAssistantRegistry(value) ? value : undefined
@@ -662,6 +723,34 @@ export default class DesktopIm extends TypertRemoteService {
   }
 
   /**
+   * Verify no conflicting local Feishu listener is active for `appId` and durably record a local
+   * cloud ownership hold before the OS-isolated native broker activates cloud ingress or binds a group.
+   * @param appId - Feishu App ID being claimed by cloud.
+   * @returns Updated resident administration status.
+   */
+  @Remote
+  async prepareLocalFeishuForCloudClaim(appId: string): Promise<ResidentAdminStatus> {
+    await this.ensureReady()
+    return this.cloudPublishStore.prepareLocalFeishuForCloudClaim(appId)
+  }
+
+  /**
+   * Clear a durable local Feishu transfer hold after the OS-isolated native administrator broker
+   * receives server-confirmed listener stop from Linux `/v1/admin/feishu/release`.
+   * @param appId - Released Feishu App ID.
+   * @param releaseProof - Server-confirmed release proof fields.
+   * @returns Updated resident administration status.
+   */
+  @Remote
+  async recordCloudFeishuReleaseVerified(
+    appId: string,
+    releaseProof: { readonly released: true; readonly listenerStopped: true; readonly releasedAt: string },
+  ): Promise<ResidentAdminStatus> {
+    await this.ensureReady()
+    return this.cloudPublishStore.recordCloudFeishuReleaseVerified(appId, releaseProof)
+  }
+
+  /**
    * Shut down cloud task admission and obtain server-confirmed Feishu WebSocket listener stop
    * for `appId`, releasing the local Desktop transfer hold only after the server confirms stop.
    * @param appId - Feishu App ID to release from cloud back to local Desktop.
@@ -717,6 +806,178 @@ export default class DesktopIm extends TypertRemoteService {
   async cancelResidentGroupBinding(challengeId: string): Promise<CloudGroupChallengeClient> {
     await this.ensureReady()
     return this.cloudPublishStore.cancelGroupBinding(challengeId)
+  }
+
+  /**
+   * Read the non-secret v2 organization connection summary, enrolled member device metadata,
+   * pending enrollment verification code, and saved local publish draft.
+   * @returns Non-secret organization connection status.
+   */
+  @Remote
+  async getCloudOrgConnectionStatus(): Promise<CloudOrgConnectionSummary> {
+    await this.ensureReady()
+    return this.cloudPublishStore.getOrgConnectionStatus()
+  }
+
+  /**
+   * Inspect a trusted organization invitation over pinned TLS 1.3 BEFORE joining so Desktop displays
+   * verified organization name and intended member identity without requiring Feishu.
+   * @param input - Invitation code and optional endpoint/pin configuration.
+   * @returns Verified organization and intended member identity.
+   */
+  @Remote
+  async inspectCloudInvite(input: CloudInviteInspectInput): Promise<CloudInviteInspectResult> {
+    await this.ensureReady()
+    return this.cloudPublishStore.inspectCloudInvite(input)
+  }
+
+  /**
+   * Claim a trusted organization invitation using a fresh Ed25519 device key pair and return the
+   * verification code for administrator confirmation.
+   * @param input - Invitation code, optional endpoint/pin configuration, and device label.
+   * @returns Verification code and updated connection summary.
+   */
+  @Remote
+  async claimCloudInvite(input: CloudInviteClaimInput): Promise<CloudInviteClaimResult> {
+    await this.ensureReady()
+    return this.cloudPublishStore.claimCloudInvite(input)
+  }
+
+  /**
+   * Complete a confirmed organization invitation enrollment and store only the member device credential.
+   * @param enrollmentId - Optional pending enrollment UUID.
+   * @returns Updated connected organization summary.
+   */
+  @Remote
+  async completeCloudInvite(enrollmentId?: string): Promise<CloudOrgConnectionSummary> {
+    await this.ensureReady()
+    return this.cloudPublishStore.completeCloudInvite(enrollmentId)
+  }
+
+  /**
+   * Begin first-device administrator enrollment on the companion side (generates Ed25519 key pair
+   * and signed device proof; native Rust broker owns SSH verification and `AdminSession` custody).
+   * @param input - Member ID, optional endpoint/pin configuration, and device label.
+   * @returns Challenge payload handed to the native Rust administrator broker.
+   */
+  @Remote
+  async beginFirstAdminCloudEnrollment(input: CloudFirstAdminBeginInput): Promise<CloudFirstAdminBeginResult> {
+    await this.ensureReady()
+    return this.cloudPublishStore.beginFirstAdminEnrollment(input)
+  }
+
+  /**
+   * Persist only the member device credential and non-secret metadata after the native Rust broker
+   * completed first-admin enrollment and kept `adminSession.sessionToken` strictly in Rust RAM.
+   * @param input - Redacted enrollment output from the native Rust broker.
+   * @returns Updated connected organization summary.
+   */
+  @Remote
+  async saveEnrolledFirstAdminDevice(input: CloudSaveFirstAdminDeviceInput): Promise<CloudOrgConnectionSummary> {
+    await this.ensureReady()
+    return this.cloudPublishStore.saveEnrolledFirstAdminDevice(input)
+  }
+
+  /**
+   * Start an SSH administrator session challenge using the enrolled device credential and return
+   * the signed device proof payload for the native Rust administrator broker.
+   * @returns Challenge payload handed to the native Rust broker.
+   */
+  @Remote
+  async beginCloudAdminSessionChallenge(): Promise<CloudAdminChallengeBeginResult> {
+    await this.ensureReady()
+    return this.cloudPublishStore.beginAdminSessionChallenge()
+  }
+
+  /**
+   * Revoke the current desktop device on Linux and wipe its local device credentials.
+   * @param reason - Optional revocation reason recorded in the Linux audit log.
+   * @returns Updated disconnected organization summary.
+   */
+  @Remote
+  async revokeOwnCloudDevice(reason?: string): Promise<CloudOrgConnectionSummary> {
+    await this.ensureReady()
+    return this.cloudPublishStore.revokeOwnDevice(reason)
+  }
+
+  /**
+   * Disconnect the local desktop from the organization while keeping local authoring data intact.
+   * @returns Updated disconnected organization summary.
+   */
+  @Remote
+  async disconnectCloudOrg(): Promise<CloudOrgConnectionSummary> {
+    await this.ensureReady()
+    return this.cloudPublishStore.disconnectOrgConnection()
+  }
+
+  /**
+   * Persist a local cloud-publishing draft so a disconnected user returns straight to their chosen
+   * employee or standing team after enrolling into an organization.
+   * @param draft - Selected local entity and optional file/audience draft.
+   * @returns Updated organization summary carrying the draft.
+   */
+  @Remote
+  async saveCloudPublishDraft(draft: CloudPublishDraft): Promise<CloudOrgConnectionSummary> {
+    await this.ensureReady()
+    return this.cloudPublishStore.savePublishDraft(draft)
+  }
+
+  /**
+   * Clear any saved local cloud-publishing draft.
+   * @returns Updated organization summary without a pending draft.
+   */
+  @Remote
+  async clearCloudPublishDraft(): Promise<CloudOrgConnectionSummary> {
+    await this.ensureReady()
+    return this.cloudPublishStore.clearPublishDraft()
+  }
+
+  /**
+   * Enumerate safe workspace files with byte sizes and SHA-256 digests for the release file picker.
+   * @param workspaceDir - Absolute local workspace directory path.
+   * @returns Bounded file picker candidate list.
+   */
+  @Remote
+  async listWorkspaceReleaseFiles(workspaceDir: string): Promise<WorkspaceReleaseFileListResult> {
+    await this.ensureReady()
+    return this.cloudPublishStore.listWorkspaceReleaseFiles(workspaceDir)
+  }
+
+  /**
+   * Submit an immutable candidate release into Linux's durable approval inbox using the enrolled
+   * member device credential (works completely without Feishu).
+   * @param input - Release selection, workspace files, audience scope, and optional summary note.
+   * @returns Created publication request, staged revision, validation report, and idempotency flag.
+   */
+  @Remote
+  async submitCloudPublicationRequest(input: CloudPublicationRequestSubmitInput): Promise<CloudPublicationRequestSubmitResult> {
+    await this.ensureReady()
+    return this.cloudPublishStore.submitPublicationRequest(input)
+  }
+
+  /**
+   * List durable publication requests from Linux's server-backed inbox without requiring Feishu.
+   * @param filter - Optional status filter or search query (including request ID).
+   * @returns Pending count, admin role flag, total count, and full request summaries.
+   */
+  @Remote
+  async listCloudPublicationRequests(filter?: {
+    readonly status?: CloudPublicationRequestClient['status'] | undefined
+    readonly query?: string | undefined
+  }): Promise<CloudPublicationInboxResult> {
+    await this.ensureReady()
+    return this.cloudPublishStore.listPublicationRequests(filter)
+  }
+
+  /**
+   * Look up a single durable publication request by exact request ID without requiring Feishu.
+   * @param requestId - Publication request UUID.
+   * @returns Exact publication request record including diff summary and notification states.
+   */
+  @Remote
+  async getCloudPublicationRequest(requestId: string): Promise<CloudPublicationRequestClient> {
+    await this.ensureReady()
+    return this.cloudPublishStore.getPublicationRequest(requestId)
   }
 
   /** Register a generic card kind on the existing Feishu connection.

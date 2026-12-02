@@ -1,8 +1,11 @@
 //! Tauri window process: persist, resolve, relay, and bundle cache.
 
 use crate::{
-    forward_carrier_events, CacheBundleArgs, CacheBundleResult, DesktopShell, DownlinkEvent,
-    RuntimeConfig,
+    forward_carrier_events, AdminBroker, AdminBrokerApiRequestArgs, AdminBrokerApiResponse,
+    AdminIsolationStatus, CacheBundleArgs, CacheBundleResult, DesktopShell, DownlinkEvent,
+    ExchangeAdminSessionArgs, ExchangeAdminSessionResult, RedactedAdminSessionInfo, RuntimeConfig,
+    SshHostKeyProbeResult, SshInstallArgs, SshInstallResult, SshVerifyChallengeArgs,
+    SshVerifyChallengeResult, TrustSshHostKeyArgs,
 };
 use std::fs::OpenOptions;
 use std::io::Write;
@@ -12,6 +15,9 @@ use tauri::{ipc::Channel, AppHandle, Manager, State};
 
 /// Shared window-process state.
 pub struct AppState(pub Arc<Mutex<DesktopShell>>);
+
+/// Shared OS-isolated native administrator broker state (never exposed to the Node companion).
+pub struct AdminBrokerState(pub Arc<AdminBroker>);
 
 fn map_err(error: impl ToString) -> String {
     error.to_string()
@@ -52,8 +58,102 @@ fn runtime_get_config(state: State<'_, AppState>) -> Result<RuntimeConfig, Strin
 
 /// Discover Node and run the bundled installed-runtime CLI.
 #[tauri::command]
-fn runtime_resolve(state: State<'_, AppState>) -> Result<crate::ResolvedRuntime, String> {
-    lock(&state)?.resolve().map_err(map_err)
+fn runtime_resolve(
+    state: State<'_, AppState>,
+    broker: State<'_, AdminBrokerState>,
+) -> Result<crate::ResolvedRuntime, String> {
+    let resolved = lock(&state)?.resolve().map_err(map_err)?;
+    broker.0.set_node_path(PathBuf::from(&resolved.node_path));
+    Ok(resolved)
+}
+
+/// Probe OS-level administrator isolation (kernel peer-PID gate and native confirmation).
+#[tauri::command]
+fn admin_broker_isolation_status(broker: State<'_, AdminBrokerState>) -> AdminIsolationStatus {
+    broker.0.isolation_status()
+}
+
+/// Return redacted metadata for an active in-memory SSH-verified administrator session.
+#[tauri::command]
+fn admin_broker_session_status(
+    tenant_id: String,
+    broker: State<'_, AdminBrokerState>,
+) -> Option<RedactedAdminSessionInfo> {
+    broker.0.session_status(&tenant_id)
+}
+
+/// Clear an in-memory SSH-verified administrator session from Rust RAM.
+#[tauri::command]
+fn admin_broker_clear_session(
+    tenant_id: Option<String>,
+    broker: State<'_, AdminBrokerState>,
+) -> Result<(), String> {
+    broker.0.clear_session(tenant_id.as_deref());
+    Ok(())
+}
+
+/// Probe an SSH host's public key against the broker's dedicated `known_hosts` file.
+#[tauri::command]
+fn admin_broker_ssh_host_key_probe(
+    host: String,
+    port: Option<u16>,
+    broker: State<'_, AdminBrokerState>,
+) -> Result<SshHostKeyProbeResult, String> {
+    broker.0.probe_ssh_host_key(&host, port)
+}
+
+/// Pin a newly confirmed SSH host key into the broker's dedicated `known_hosts` file.
+#[tauri::command]
+fn admin_broker_ssh_trust_host_key(
+    args: TrustSshHostKeyArgs,
+    broker: State<'_, AdminBrokerState>,
+) -> Result<SshHostKeyProbeResult, String> {
+    broker.0.trust_ssh_host_key(&args)
+}
+
+/// Execute restricted SSH administrator challenge verification through the kernel peer-PID proxy.
+#[tauri::command]
+fn admin_broker_ssh_verify_challenge(
+    args: SshVerifyChallengeArgs,
+    broker: State<'_, AdminBrokerState>,
+) -> Result<SshVerifyChallengeResult, String> {
+    broker.0.ssh_verify_challenge(&args)
+}
+
+/// Exchange a verified SSH challenge into an in-memory `AdminSession` kept exclusively in Rust RAM.
+#[tauri::command]
+fn admin_broker_exchange_admin_session(
+    args: ExchangeAdminSessionArgs,
+    broker: State<'_, AdminBrokerState>,
+) -> Result<ExchangeAdminSessionResult, String> {
+    broker.0.exchange_admin_session(&args)
+}
+
+/// Execute a privileged administrator mutation after native OS user-present confirmation.
+#[tauri::command]
+fn admin_broker_privileged_request(
+    args: AdminBrokerApiRequestArgs,
+    broker: State<'_, AdminBrokerState>,
+) -> Result<AdminBrokerApiResponse, String> {
+    broker.0.privileged_request(&args)
+}
+
+/// Execute a read-only or non-destructive administration API call using the in-memory session.
+#[tauri::command]
+fn admin_broker_admin_api(
+    args: AdminBrokerApiRequestArgs,
+    broker: State<'_, AdminBrokerState>,
+) -> Result<AdminBrokerApiResponse, String> {
+    broker.0.admin_api_request(&args)
+}
+
+/// Execute restricted SSH deployment (`octopus-ssh-deploy`) and post-SSH TLS 1.3 verification.
+#[tauri::command]
+fn admin_broker_ssh_install(
+    args: SshInstallArgs,
+    broker: State<'_, AdminBrokerState>,
+) -> Result<SshInstallResult, String> {
+    broker.0.ssh_install(&args)
 }
 
 /**
@@ -998,6 +1098,9 @@ pub fn run() {
                 plugins,
                 skills,
             );
+            let admin_broker = AdminBroker::new(&config_dir, bundled.node.clone())
+                .map_err(|err| std::io::Error::new(std::io::ErrorKind::Other, err))?;
+            app.manage(AdminBrokerState(Arc::new(admin_broker)));
             app.manage(AppState(Arc::new(Mutex::new(DesktopShell::new(
                 config_dir, cache_root, cli_path, path_value, bundled,
             )))));
@@ -1010,6 +1113,16 @@ pub fn run() {
             carrier_open,
             carrier_send,
             cache_bundle,
+            admin_broker_isolation_status,
+            admin_broker_session_status,
+            admin_broker_clear_session,
+            admin_broker_ssh_host_key_probe,
+            admin_broker_ssh_trust_host_key,
+            admin_broker_ssh_verify_challenge,
+            admin_broker_exchange_admin_session,
+            admin_broker_privileged_request,
+            admin_broker_admin_api,
+            admin_broker_ssh_install,
         ])
         .run(tauri::generate_context!())
         .expect("error while running octopus_DSH desktop");

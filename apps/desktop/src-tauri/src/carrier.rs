@@ -80,6 +80,9 @@ pub fn spawn_companion(
         .arg(dunce::simplified(Path::new(workspace_root)))
         .env("OCTOPUS_APP_DATA", &app_data_dir)
         .env("OCTOPUS_SIDECAR_HOME", &sidecar_home)
+        .env_remove("SSH_AUTH_SOCK")
+        .env_remove("SSH_AGENT_PID")
+        .env_remove("OCTOPUS_ADMIN_SESSION")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());

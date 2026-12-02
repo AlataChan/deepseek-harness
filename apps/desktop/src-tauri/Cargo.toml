@@ -29,6 +29,7 @@ harness = []
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
+base64 = "0.22"
 dunce = "1"
 percent-encoding = "2"
 hex = "0.4"
@@ -39,6 +40,9 @@ tauri = { version = "2", features = ["protocol-asset"] }
 tauri-plugin-single-instance = "2"
 thiserror = "2"
 uuid = { version = "1", features = ["v4"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [dev-dependencies]
 tempfile = "3"

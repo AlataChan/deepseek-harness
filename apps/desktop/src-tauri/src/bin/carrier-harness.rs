@@ -1,12 +1,53 @@
 //! NDJSON stand-in for the Tauri invoke + Channel surface.
 
+use dsh_desktop::admin_broker::{AdminConfirmationSpec, ConfirmationDriver};
 use dsh_desktop::carrier::ShutdownOutcome;
-use dsh_desktop::{forward_carrier_events, CacheBundleArgs, DesktopShell, RuntimeConfig};
+use dsh_desktop::{
+    forward_carrier_events, AdminBroker, AdminBrokerApiRequestArgs, CacheBundleArgs, DesktopShell,
+    ExchangeAdminSessionArgs, RuntimeConfig, SshInstallArgs, SshVerifyChallengeArgs,
+    TrustSshHostKeyArgs,
+};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+
+/// Harness-only deterministic confirmation driver (never compiled into the production desktop binary).
+struct HarnessConfirmationDriver {
+    allow: bool,
+}
+
+impl ConfirmationDriver for HarnessConfirmationDriver {
+    fn confirm(&self, _spec: &AdminConfirmationSpec) -> Result<bool, String> {
+        Ok(self.allow)
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TenantIdArgs {
+    tenant_id: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct OptionalTenantIdArgs {
+    tenant_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct HostKeyProbeArgs {
+    host: String,
+    port: Option<u16>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ForceIsolationArgs {
+    unavailable: bool,
+}
 
 #[derive(Debug, Deserialize)]
 struct HarnessRequest {
@@ -60,9 +101,126 @@ fn reply_err(out: &Mutex<std::io::Stdout>, id: u64, error: impl ToString) -> Res
 
 fn dispatch(
     shell: &Arc<Mutex<DesktopShell>>,
+    broker: &Arc<AdminBroker>,
     out: &Arc<Mutex<std::io::Stdout>>,
     request: HarnessRequest,
 ) -> Result<(), String> {
+    match request.cmd.as_str() {
+        "admin_broker_isolation_status" => {
+            return reply_ok(
+                out,
+                request.id,
+                serde_json::to_value(broker.isolation_status()).map_err(|e| e.to_string())?,
+            );
+        }
+        "admin_broker_set_isolation_unavailable_for_harness" => {
+            let args: ForceIsolationArgs =
+                serde_json::from_value(request.args).map_err(|e| e.to_string())?;
+            broker.set_force_isolation_unavailable(args.unavailable);
+            return reply_ok(out, request.id, Value::Null);
+        }
+        "admin_broker_session_status" => {
+            let args: TenantIdArgs =
+                serde_json::from_value(request.args).map_err(|e| e.to_string())?;
+            return reply_ok(
+                out,
+                request.id,
+                serde_json::to_value(broker.session_status(&args.tenant_id))
+                    .map_err(|e| e.to_string())?,
+            );
+        }
+        "admin_broker_clear_session" => {
+            let args: OptionalTenantIdArgs =
+                serde_json::from_value(request.args).map_err(|e| e.to_string())?;
+            broker.clear_session(args.tenant_id.as_deref());
+            return reply_ok(out, request.id, Value::Null);
+        }
+        "admin_broker_ssh_host_key_probe" => {
+            let args: HostKeyProbeArgs =
+                serde_json::from_value(request.args).map_err(|e| e.to_string())?;
+            return match broker.probe_ssh_host_key(&args.host, args.port) {
+                Ok(res) => reply_ok(
+                    out,
+                    request.id,
+                    serde_json::to_value(res).map_err(|e| e.to_string())?,
+                ),
+                Err(error) => reply_err(out, request.id, error),
+            };
+        }
+        "admin_broker_ssh_trust_host_key" => {
+            let args: TrustSshHostKeyArgs =
+                serde_json::from_value(request.args).map_err(|e| e.to_string())?;
+            return match broker.trust_ssh_host_key(&args) {
+                Ok(res) => reply_ok(
+                    out,
+                    request.id,
+                    serde_json::to_value(res).map_err(|e| e.to_string())?,
+                ),
+                Err(error) => reply_err(out, request.id, error),
+            };
+        }
+        "admin_broker_ssh_verify_challenge" => {
+            let args: SshVerifyChallengeArgs =
+                serde_json::from_value(request.args).map_err(|e| e.to_string())?;
+            return match broker.ssh_verify_challenge(&args) {
+                Ok(res) => reply_ok(
+                    out,
+                    request.id,
+                    serde_json::to_value(res).map_err(|e| e.to_string())?,
+                ),
+                Err(error) => reply_err(out, request.id, error),
+            };
+        }
+        "admin_broker_exchange_admin_session" => {
+            let args: ExchangeAdminSessionArgs =
+                serde_json::from_value(request.args).map_err(|e| e.to_string())?;
+            return match broker.exchange_admin_session(&args) {
+                Ok(res) => reply_ok(
+                    out,
+                    request.id,
+                    serde_json::to_value(res).map_err(|e| e.to_string())?,
+                ),
+                Err(error) => reply_err(out, request.id, error),
+            };
+        }
+        "admin_broker_privileged_request" => {
+            let args: AdminBrokerApiRequestArgs =
+                serde_json::from_value(request.args).map_err(|e| e.to_string())?;
+            return match broker.privileged_request(&args) {
+                Ok(res) => reply_ok(
+                    out,
+                    request.id,
+                    serde_json::to_value(res).map_err(|e| e.to_string())?,
+                ),
+                Err(error) => reply_err(out, request.id, error),
+            };
+        }
+        "admin_broker_admin_api" => {
+            let args: AdminBrokerApiRequestArgs =
+                serde_json::from_value(request.args).map_err(|e| e.to_string())?;
+            return match broker.admin_api_request(&args) {
+                Ok(res) => reply_ok(
+                    out,
+                    request.id,
+                    serde_json::to_value(res).map_err(|e| e.to_string())?,
+                ),
+                Err(error) => reply_err(out, request.id, error),
+            };
+        }
+        "admin_broker_ssh_install" => {
+            let args: SshInstallArgs =
+                serde_json::from_value(request.args).map_err(|e| e.to_string())?;
+            return match broker.ssh_install(&args) {
+                Ok(res) => reply_ok(
+                    out,
+                    request.id,
+                    serde_json::to_value(res).map_err(|e| e.to_string())?,
+                ),
+                Err(error) => reply_err(out, request.id, error),
+            };
+        }
+        _ => {}
+    }
     let mut guard = shell.lock().map_err(|error| error.to_string())?;
     match request.cmd.as_str() {
         "seed_profile" => {
@@ -171,6 +329,18 @@ fn main() {
     let path_value = std::env::var("PATH").unwrap_or_default();
     std::fs::create_dir_all(&config_dir).expect("create harness config dir");
     std::fs::create_dir_all(&cache_root).expect("create harness cache dir");
+    let allow_confirm = std::env::var("DSH_HARNESS_CONFIRM_ADMIN").as_deref() != Ok("deny");
+    let broker = Arc::new(
+        AdminBroker::with_confirmation_driver(
+            &config_dir,
+            None,
+            std::env::var_os("SSH_AUTH_SOCK").map(PathBuf::from),
+            Arc::new(HarnessConfirmationDriver {
+                allow: allow_confirm,
+            }),
+        )
+        .expect("create harness admin broker"),
+    );
     let shell = Arc::new(Mutex::new(DesktopShell::new(
         config_dir,
         cache_root,
@@ -196,7 +366,7 @@ fn main() {
                 continue;
             }
         };
-        if let Err(error) = dispatch(&shell, &out, request) {
+        if let Err(error) = dispatch(&shell, &broker, &out, request) {
             eprintln!("carrier-harness: {error}");
             break;
         }

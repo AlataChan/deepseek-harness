@@ -82,6 +82,21 @@ export {
   type ResidentAdminRemoteConfig,
   type ResidentAdminInspectSnapshot,
 } from './admin-client.ts'
+export {
+  computeAudienceDigest,
+  computePublicKeyFingerprint,
+  generateDeviceKeyPair,
+  orgMemberRecordSchema,
+  publicationRequestRecordSchema,
+  redactedOrgDeviceSchema,
+  redactedOrgInvitationSchema,
+  signDeviceProof,
+  type OrgMemberRecord,
+  type PublicationRequestRecord,
+  type RedactedOrgDevice,
+  type RedactedOrgInvitation,
+  type RequestNotificationRecord,
+} from './cloud-org-schema.ts'
 export type {
   ActiveDeploymentState,
   BoundFeishuGroupRoute,

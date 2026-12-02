@@ -25,8 +25,10 @@ import {
   CloudDeploymentError,
   feishuGroupRecipientPolicySchema,
   type AuthenticatedAdmin,
+  type AuthenticatedOrgDevice,
   type CloudDeploymentStore,
 } from './cloud-deployment-store.ts'
+import { publicationAudienceScopeSchema } from './cloud-org-schema.ts'
 import { identifierFamilies } from './person-identity.ts'
 
 /** Validated deployment configuration for the separate Linux tenant admin TLS 1.3 listener. */
@@ -130,6 +132,104 @@ const groupBindingConfirmBodySchema = z.object({
   recipientPolicy: feishuGroupRecipientPolicySchema,
   groupReadable: z.boolean(),
   approvers: z.array(cloudAudiencePersonSchema).max(64),
+}).strict()
+
+const firstAdminBeginBodySchema = z.object({
+  memberId: z.string().trim().min(1).max(128),
+  deviceLabel: z.string().trim().min(1).max(128).default('Octopus Desktop'),
+  publicKeyPem: z.string().min(32).max(4096),
+  clientProtocolVersions: z.array(z.number().int().positive()).min(1).max(16),
+}).strict()
+
+const firstAdminCompleteBodySchema = z.object({
+  enrollmentId: z.uuid(),
+  challengeId: z.uuid(),
+  signatureBase64: z.string().min(16).max(512),
+}).strict()
+
+const inviteCreateBodySchema = z.object({
+  intendedMemberId: z.string().trim().min(1).max(128),
+  intendedDisplayName: z.string().trim().min(1).max(128),
+  authorizedProjects: z.array(z.string().trim().min(1).max(128)).min(1).max(64),
+  ttlMs: z.number().int().positive().max(30 * 24 * 60 * 60_000).optional(),
+  intendedFeishuPerson: verifiedPersonBodySchema.nullable().optional(),
+}).strict()
+
+const inviteInspectBodySchema = z.object({
+  inviteCode: z.string().trim().min(8).max(512),
+}).strict()
+
+const inviteClaimBodySchema = z.object({
+  inviteCode: z.string().trim().min(8).max(512),
+  deviceLabel: z.string().trim().min(1).max(128).default('Octopus Desktop'),
+  publicKeyPem: z.string().min(32).max(4096),
+  clientProtocolVersions: z.array(z.number().int().positive()).min(1).max(16),
+}).strict()
+
+const inviteConfirmBodySchema = z.object({
+  enrollmentId: z.uuid(),
+  verificationCode: z.string().trim().min(4).max(32),
+}).strict()
+
+const inviteCompleteBodySchema = z.object({
+  enrollmentId: z.uuid(),
+  signatureBase64: z.string().min(16).max(512),
+}).strict()
+
+const adminSessionExchangeBodySchema = z.object({
+  challengeId: z.uuid(),
+  signatureBase64: z.string().min(16).max(512),
+}).strict()
+
+const deviceRevokeBodySchema = z.object({
+  deviceId: z.uuid(),
+  reason: z.string().trim().min(1).max(256).optional(),
+}).strict()
+
+const memberRemoveBodySchema = z.object({
+  memberId: z.string().trim().min(1).max(128),
+  reason: z.string().trim().min(1).max(256).optional(),
+}).strict()
+
+const requestSubmitBodySchema = z.object({
+  submissionRequestId: z.string().trim().min(1).max(128),
+  manifest: z.unknown(),
+  files: z.array(stageFileSchema).max(256),
+  audienceScope: publicationAudienceScopeSchema.optional(),
+  organizationWideConfirmed: z.boolean().optional(),
+  baseActiveRevisionId: z.string().trim().min(1).max(128).optional(),
+}).strict()
+
+const requestListBodySchema = z.object({
+  status: z.enum(['pending', 'approved', 'rejected', 'activated', 'activation_failed']).optional(),
+  query: z.string().max(128).optional(),
+}).strict()
+
+const requestGetBodySchema = z.object({
+  requestId: z.string().trim().min(1).max(128),
+}).strict()
+
+const requestDecideBodySchema = z.object({
+  requestId: z.string().trim().min(1).max(128),
+  decision: z.enum(['approve', 'reject']),
+  expectedCandidateRevisionId: z.string().trim().min(1).max(128),
+  expectedManifestDigest: z.string().regex(/^[0-9a-f]{64}$/),
+  expectedAudienceDigest: z.string().regex(/^[0-9a-f]{64}$/),
+  expectedAudienceScope: publicationAudienceScopeSchema,
+  expectedBaseActiveRevisionId: z.string().trim().min(1).max(128).optional(),
+  reason: z.string().max(512).optional(),
+  enableIngress: z.boolean().optional(),
+  autoActivate: z.boolean().optional(),
+}).strict()
+
+const requestActivateBodySchema = z.object({
+  requestId: z.string().trim().min(1).max(128),
+  enableIngress: z.boolean().optional(),
+}).strict()
+
+const checkAccessBodySchema = z.object({
+  revisionId: z.string().trim().min(1).max(128).optional(),
+  requesterMemberId: z.string().trim().min(1).max(128).optional(),
 }).strict()
 
 /**
@@ -252,7 +352,7 @@ export class ResidentAdminTlsServer {
       return
     }
     const pathname = new URL(req.url ?? '/', 'https://resident-admin.invalid').pathname
-    const maxBytes = pathname === '/v1/admin/deployments/stage'
+    const maxBytes = pathname === '/v1/admin/deployments/stage' || pathname === '/v1/org/requests/submit'
       ? this.config.maxStageBodyBytes
       : this.config.maxControlBodyBytes
 
@@ -281,7 +381,105 @@ export class ResidentAdminTlsServer {
           sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'Capabilities endpoint accepts an empty object' })
           return
         }
-        sendJson(res, 200, { capabilities: this.store.capabilities() })
+        sendJson(res, 200, {
+          capabilities: this.store.capabilities(),
+          organizationName: this.store.currentOrgState().organizationName,
+        })
+        return
+      }
+
+      if (pathname === '/v1/org/enroll/first-admin/begin') {
+        if (!this.consumeQuota(this.enrollTimestamps, this.config.enrollRateLimitWindowMs, this.config.maxEnrollsPerWindow)) {
+          sendJson(res, 429, { code: 'RATE_LIMITED', message: 'Too many enrollment attempts; retry later' })
+          return
+        }
+        const parsed = firstAdminBeginBodySchema.safeParse(parsedJson)
+        if (!parsed.success) {
+          sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'Invalid first-administrator enrollment fields' })
+          return
+        }
+        const capabilities = this.store.capabilities()
+        const negotiated = negotiateCloudPublishProtocol(parsed.data.clientProtocolVersions, capabilities.protocolVersions)
+        if (!negotiated.ok) {
+          sendJson(res, 426, { code: negotiated.code, message: negotiated.message, remediation: negotiated.remediation })
+          return
+        }
+        const started = await this.store.beginFirstAdminEnrollment({
+          memberId: parsed.data.memberId,
+          deviceLabel: parsed.data.deviceLabel,
+          publicKeyPem: parsed.data.publicKeyPem,
+        })
+        sendJson(res, 200, { protocolVersion: negotiated.protocolVersion, ...started, capabilities })
+        return
+      }
+
+      if (pathname === '/v1/org/enroll/first-admin/complete') {
+        if (!this.consumeQuota(this.enrollTimestamps, this.config.enrollRateLimitWindowMs, this.config.maxEnrollsPerWindow)) {
+          sendJson(res, 429, { code: 'RATE_LIMITED', message: 'Too many enrollment attempts; retry later' })
+          return
+        }
+        const parsed = firstAdminCompleteBodySchema.safeParse(parsedJson)
+        if (!parsed.success) {
+          sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'Invalid first-administrator completion fields' })
+          return
+        }
+        const completed = await this.store.completeFirstAdminEnrollment(parsed.data)
+        sendJson(res, 200, { ...completed, capabilities: this.store.capabilities() })
+        return
+      }
+
+      if (pathname === '/v1/org/invites/inspect') {
+        if (!this.consumeQuota(this.enrollTimestamps, this.config.enrollRateLimitWindowMs, this.config.maxEnrollsPerWindow)) {
+          sendJson(res, 429, { code: 'RATE_LIMITED', message: 'Too many invitation lookups; retry later' })
+          return
+        }
+        const parsed = inviteInspectBodySchema.safeParse(parsedJson)
+        if (!parsed.success) {
+          sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'inviteCode is required' })
+          return
+        }
+        const preview = await this.store.inspectInvitation(parsed.data.inviteCode)
+        sendJson(res, 200, preview)
+        return
+      }
+
+      if (pathname === '/v1/org/invites/claim') {
+        if (!this.consumeQuota(this.enrollTimestamps, this.config.enrollRateLimitWindowMs, this.config.maxEnrollsPerWindow)) {
+          sendJson(res, 429, { code: 'RATE_LIMITED', message: 'Too many enrollment attempts; retry later' })
+          return
+        }
+        const parsed = inviteClaimBodySchema.safeParse(parsedJson)
+        if (!parsed.success) {
+          sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'Invalid invitation claim fields' })
+          return
+        }
+        const capabilities = this.store.capabilities()
+        const negotiated = negotiateCloudPublishProtocol(parsed.data.clientProtocolVersions, capabilities.protocolVersions)
+        if (!negotiated.ok) {
+          sendJson(res, 426, { code: negotiated.code, message: negotiated.message, remediation: negotiated.remediation })
+          return
+        }
+        const claimed = await this.store.claimInvitation({
+          inviteCode: parsed.data.inviteCode,
+          deviceLabel: parsed.data.deviceLabel,
+          publicKeyPem: parsed.data.publicKeyPem,
+        })
+        sendJson(res, 200, { protocolVersion: negotiated.protocolVersion, ...claimed })
+        return
+      }
+
+      if (pathname === '/v1/org/invites/complete') {
+        if (!this.consumeQuota(this.enrollTimestamps, this.config.enrollRateLimitWindowMs, this.config.maxEnrollsPerWindow)) {
+          sendJson(res, 429, { code: 'RATE_LIMITED', message: 'Too many enrollment attempts; retry later' })
+          return
+        }
+        const parsed = inviteCompleteBodySchema.safeParse(parsedJson)
+        if (!parsed.success) {
+          sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'Invalid invitation completion fields' })
+          return
+        }
+        const completed = await this.store.completeMemberEnrollment(parsed.data)
+        sendJson(res, 200, { ...completed, capabilities: this.store.capabilities() })
         return
       }
 
@@ -320,7 +518,173 @@ export class ResidentAdminTlsServer {
         return
       }
 
-      // Every other endpoint requires an active revocable tenant admin bearer token.
+      // Enrolled organization member-device routes (`Bearer dsh-dev.<deviceId>.<secret>`).
+      if (
+        pathname === '/v1/org/status'
+        || pathname === '/v1/org/directory'
+        || pathname === '/v1/org/devices/revoke-self'
+        || pathname === '/v1/org/admin-session/begin'
+        || pathname === '/v1/org/admin-session/exchange'
+        || pathname === '/v1/org/validate'
+        || pathname === '/v1/org/requests/submit'
+        || pathname === '/v1/org/requests/list'
+        || pathname === '/v1/org/requests/get'
+        || pathname === '/v1/org/deployments/check-access'
+      ) {
+        const device = this.authenticateDeviceRequest(req)
+        if (!this.consumeQuota(this.mutationTimestamps, this.config.mutationRateLimitWindowMs, this.config.maxMutationsPerWindow)) {
+          sendJson(res, 429, { code: 'RATE_LIMITED', message: 'Organization rate limit exceeded' })
+          return
+        }
+        switch (pathname) {
+          case '/v1/org/status': {
+            if (!emptyBodySchema.safeParse(parsedJson).success) {
+              sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'Status endpoint accepts an empty object' })
+              return
+            }
+            const inbox = await this.store.listPublicationRequests(device)
+            const active = this.store.currentActiveState()
+            const activeRev = this.store.currentActiveRevision()
+            sendJson(res, 200, {
+              tenantId: device.tenantId,
+              organizationName: device.organizationName,
+              memberId: device.memberId,
+              displayName: device.displayName,
+              role: device.role,
+              isHostAdmin: inbox.isHostAdmin,
+              deviceId: device.deviceId,
+              deviceLabel: device.deviceLabel,
+              authorizedProjects: device.authorizedProjects,
+              pendingCount: inbox.pendingCount,
+              activeRevisionId: active.activeRevisionId,
+              activeGeneration: active.generation,
+              activeIngressEnabled: activeRev.ingressEnabled,
+              capabilities: this.store.capabilities(),
+            })
+            return
+          }
+          case '/v1/org/directory': {
+            if (!emptyBodySchema.safeParse(parsedJson).success) {
+              sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'Directory endpoint accepts an empty object' })
+              return
+            }
+            sendJson(res, 200, await this.store.listOrgDirectory(device))
+            return
+          }
+          case '/v1/org/devices/revoke-self': {
+            const parsed = deviceRevokeBodySchema.safeParse(parsedJson)
+            if (!parsed.success) {
+              sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'Valid deviceId is required' })
+              return
+            }
+            const revoked = await this.store.revokeOwnDevice(device, parsed.data.deviceId, parsed.data.reason)
+            sendJson(res, 200, { device: revoked })
+            return
+          }
+          case '/v1/org/admin-session/begin': {
+            if (!emptyBodySchema.safeParse(parsedJson).success) {
+              sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'Admin session begin accepts an empty object' })
+              return
+            }
+            const challenge = await this.store.beginAdminSessionChallenge(device)
+            sendJson(res, 200, challenge)
+            return
+          }
+          case '/v1/org/admin-session/exchange': {
+            const parsed = adminSessionExchangeBodySchema.safeParse(parsedJson)
+            if (!parsed.success) {
+              sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'challengeId and signatureBase64 are required' })
+              return
+            }
+            const session = await this.store.exchangeAdminSession(device, parsed.data)
+            sendJson(res, 200, session)
+            return
+          }
+          case '/v1/org/validate': {
+            const parsed = validateBodySchema.safeParse(parsedJson)
+            if (!parsed.success) {
+              sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'Validation request requires a manifest object' })
+              return
+            }
+            const manifest = parseManifestOrRespond(parsed.data.manifest, res)
+            if (!manifest) return
+            const validation = await this.store.validateManifest({
+              tokenId: `member:${device.memberId}:${device.deviceId}`,
+              tenantId: device.tenantId,
+              label: device.displayName,
+              authorizedProjects: device.authorizedProjects,
+              authKind: 'ssh_session',
+              memberId: device.memberId,
+              displayName: device.displayName,
+              deviceId: device.deviceId,
+            }, manifest)
+            sendJson(res, 200, { validation })
+            return
+          }
+          case '/v1/org/requests/submit': {
+            const parsed = requestSubmitBodySchema.safeParse(parsedJson)
+            if (!parsed.success) {
+              sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'Invalid publication submission fields' })
+              return
+            }
+            const manifest = parseManifestOrRespond(parsed.data.manifest, res)
+            if (!manifest) return
+            const decodedFiles = parsed.data.files.map(file => ({
+              relativePath: file.relativePath,
+              content: Buffer.from(file.contentBase64, 'base64'),
+            }))
+            const submitted = await this.store.submitPublicationRequest(device, {
+              submissionRequestId: parsed.data.submissionRequestId,
+              manifest,
+              files: decodedFiles,
+              ...(parsed.data.audienceScope !== undefined ? { audienceScope: parsed.data.audienceScope } : {}),
+              ...(parsed.data.organizationWideConfirmed !== undefined
+                ? { organizationWideConfirmed: parsed.data.organizationWideConfirmed }
+                : {}),
+              ...(parsed.data.baseActiveRevisionId !== undefined
+                ? { baseActiveRevisionId: parsed.data.baseActiveRevisionId }
+                : {}),
+            })
+            sendJson(res, 200, submitted)
+            return
+          }
+          case '/v1/org/requests/list': {
+            const parsed = requestListBodySchema.safeParse(parsedJson)
+            if (!parsed.success) {
+              sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'Invalid request list filter' })
+              return
+            }
+            sendJson(res, 200, await this.store.listPublicationRequests(device, parsed.data))
+            return
+          }
+          case '/v1/org/requests/get': {
+            const parsed = requestGetBodySchema.safeParse(parsedJson)
+            if (!parsed.success) {
+              sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'requestId is required' })
+              return
+            }
+            const requestRecord = await this.store.getPublicationRequest(device, parsed.data.requestId)
+            sendJson(res, 200, { request: requestRecord })
+            return
+          }
+          case '/v1/org/deployments/check-access': {
+            const parsed = checkAccessBodySchema.safeParse(parsedJson)
+            if (!parsed.success) {
+              sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'Invalid access check fields' })
+              return
+            }
+            const access = this.store.authorizeRevisionReader(device.memberId, parsed.data)
+            if (!access.allowed) {
+              sendJson(res, 403, { code: 'AUDIENCE_DENIED', message: access.reason ?? 'Reader is outside approved audience', access })
+              return
+            }
+            sendJson(res, 200, { access })
+            return
+          }
+        }
+      }
+
+      // Every other endpoint requires an SSH-verified admin session (legacy tokens fail closed on privileged mutations).
       const actor = this.authenticateRequest(req)
       if (!this.consumeQuota(this.mutationTimestamps, this.config.mutationRateLimitWindowMs, this.config.maxMutationsPerWindow)) {
         sendJson(res, 429, { code: 'RATE_LIMITED', message: 'Administration rate limit exceeded' })
@@ -328,6 +692,72 @@ export class ResidentAdminTlsServer {
       }
 
       switch (pathname) {
+        case '/v1/org/invites/create': {
+          const parsed = inviteCreateBodySchema.safeParse(parsedJson)
+          if (!parsed.success) {
+            sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'Invalid invitation creation fields' })
+            return
+          }
+          sendJson(res, 200, await this.store.createInvitation(actor, parsed.data))
+          return
+        }
+        case '/v1/org/invites/confirm': {
+          const parsed = inviteConfirmBodySchema.safeParse(parsedJson)
+          if (!parsed.success) {
+            sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'enrollmentId and verificationCode are required' })
+            return
+          }
+          const enrollment = await this.store.confirmMemberEnrollment(actor, parsed.data)
+          sendJson(res, 200, { enrollment })
+          return
+        }
+        case '/v1/org/members/remove': {
+          const parsed = memberRemoveBodySchema.safeParse(parsedJson)
+          if (!parsed.success) {
+            sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'memberId is required' })
+            return
+          }
+          sendJson(res, 200, await this.store.removeMemberAsAdmin(actor, parsed.data.memberId, parsed.data.reason))
+          return
+        }
+        case '/v1/org/devices/revoke': {
+          const parsed = deviceRevokeBodySchema.safeParse(parsedJson)
+          if (!parsed.success) {
+            sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'Valid deviceId is required' })
+            return
+          }
+          const revoked = await this.store.revokeDeviceAsAdmin(actor, parsed.data.deviceId, parsed.data.reason)
+          sendJson(res, 200, { device: revoked })
+          return
+        }
+        case '/v1/org/requests/decide': {
+          const parsed = requestDecideBodySchema.safeParse(parsedJson)
+          if (!parsed.success) {
+            sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'Invalid publication decision fields' })
+            return
+          }
+          sendJson(res, 200, await this.store.decidePublicationRequest(actor, parsed.data))
+          return
+        }
+        case '/v1/org/requests/activate': {
+          const parsed = requestActivateBodySchema.safeParse(parsedJson)
+          if (!parsed.success) {
+            sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'requestId is required' })
+            return
+          }
+          sendJson(res, 200, await this.store.activateApprovedRequest(actor, parsed.data.requestId, {
+            enableIngress: parsed.data.enableIngress,
+          }))
+          return
+        }
+        case '/v1/org/notifications/test-dm': {
+          if (!emptyBodySchema.safeParse(parsedJson).success) {
+            sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'Test DM accepts an empty object' })
+            return
+          }
+          sendJson(res, 200, await this.store.sendTestAdminDm(actor))
+          return
+        }
         case '/v1/admin/tokens/rotate': {
           const parsed = rotateTokenBodySchema.safeParse(parsedJson)
           if (!parsed.success) {
@@ -474,13 +904,31 @@ export class ResidentAdminTlsServer {
     }
   }
 
-  private authenticateRequest(req: IncomingMessage): AuthenticatedAdmin {
+  private authenticateDeviceRequest(req: IncomingMessage): AuthenticatedOrgDevice {
     const authHeader = typeof req.headers.authorization === 'string' ? req.headers.authorization : ''
     const match = /^Bearer\s+(\S+)$/i.exec(authHeader.trim())
     if (!match?.[1]) {
+      throw new CloudDeploymentError('INVALID_DEVICE_CREDENTIAL', 401, 'Bearer organization device credential is required')
+    }
+    return this.store.authenticateDeviceToken(match[1])
+  }
+
+  private authenticateRequest(req: IncomingMessage): AuthenticatedAdmin {
+    const adminSessionHeader = typeof req.headers['x-octopus-admin-session'] === 'string'
+      ? req.headers['x-octopus-admin-session'].trim()
+      : ''
+    const authHeader = typeof req.headers.authorization === 'string' ? req.headers.authorization : ''
+    const match = /^Bearer\s+(\S+)$/i.exec(authHeader.trim())
+    if (adminSessionHeader !== '') {
+      const boundDevice = match?.[1]?.startsWith('dsh-dev.')
+        ? this.store.authenticateDeviceToken(match[1])
+        : undefined
+      return this.store.authenticateAdminSessionToken(adminSessionHeader, boundDevice)
+    }
+    if (!match?.[1]) {
       throw new CloudDeploymentError('INVALID_ADMIN_CREDENTIAL', 401, 'Bearer tenant admin credential is required')
     }
-    return this.store.authenticateAdminToken(match[1])
+    return this.store.authenticateAnyAdminCredential(match[1])
   }
 
   private consumeQuota(timestamps: number[], windowMs: number, limit: number): boolean {
