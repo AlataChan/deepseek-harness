@@ -68,11 +68,12 @@ export async function bindSource(
     return lease
   }
   const row = await getStoredSource(dataHome, request.sourceId)
+  const sqlite = await assertInsideImport(dataHome, row.id, row.sqlitePath)
   const already = row.connectionRef !== undefined
     && previous?.profileId === row.connectionRef
+    && (row.kind !== 'sample' || previous.database === sqlite)
   const profileId = row.connectionRef ?? brandString<AskDataConnectionRef>(`ask-data:${row.id}`)
   const createdProfile = row.connectionRef === undefined
-  const sqlite = await assertInsideImport(dataHome, row.id, row.sqlitePath)
   const snapshot = { ...row }
   if (!already) {
     await connections.connect(request.sessionId, {

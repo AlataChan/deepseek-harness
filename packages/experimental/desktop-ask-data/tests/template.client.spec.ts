@@ -1,4 +1,6 @@
 /** @vitest-environment jsdom */
+import { readFileSync } from 'node:fs'
+import { URL as NodeURL } from 'node:url'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   ASK_DATA_TEMPLATE_CSV,
@@ -26,6 +28,8 @@ describe('ask-data fill-in template', () => {
     expect(ASK_DATA_TEMPLATE_FILENAME).toBe('问数据填写模板.csv')
     expect(ASK_DATA_TEMPLATE_CSV.startsWith('\uFEFF')).toBe(true)
     expect(ASK_DATA_TEMPLATE_CSV).toContain('日期,渠道,商品,数量,金额')
+    const packaged = readFileSync(new NodeURL('../samples/ask-data-template.csv', import.meta.url), 'utf8')
+    expect(ASK_DATA_TEMPLATE_CSV).toBe('\uFEFF' + packaged)
     expect(ASK_DATA_TEMPLATE_CSV).toContain('线上')
     expect(ASK_DATA_TEMPLATE_CSV).toContain('门店')
   })

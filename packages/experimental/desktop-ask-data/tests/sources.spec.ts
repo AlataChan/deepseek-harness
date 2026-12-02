@@ -29,6 +29,18 @@ describe('overlay sources', () => {
     expect(listed[0]?.missing).toBe(false)
   })
 
+  it('upgrades a legacy demo before preview without changing its id or reading imported rows', async () => {
+    const home = await mkdtemp(join(tmpdir(), 'ask-data-demo-upgrade-'))
+    const imported = await importSpreadsheetSource(home, 'fixture.csv', new TextEncoder().encode('列\n旧行\n'))
+    const row = await getStoredSource(home, imported.source.id)
+    await putStoredSource(home, { ...row, kind: 'sample' })
+    const preview = await previewManagedSource(home, row.id)
+    expect(preview?.source.id).toBe(row.id)
+    expect(preview?.tables[0]?.sampleRows?.[0]).toContain('样品 A')
+    expect((await getStoredSource(home, row.id)).sqlitePath).toBe('demo-sales-v2.sqlite')
+    expect(await readFile(join(home, 'imports', row.id, 'source.csv'), 'utf8')).toBe('列\n旧行\n')
+  })
+
   it('imports the sample CSV with zero warnings', async () => {
     const home = await mkdtemp(join(tmpdir(), 'ask-data-csv-'))
     const bytes = await readFile(new URL('../samples/sample-sales.csv', import.meta.url))

@@ -154,7 +154,7 @@ export function DataSourcePage({
     setPreviewCache(current => ({ ...current, [imported.source.id]: imported }))
     setFreshPreviewId(imported.source.id)
     setPickedId(imported.source.id)
-    setTab('all')
+    setTab(imported.source.kind === 'sample' ? 'sample' : 'all')
     setQuery('')
     reload()
   }
@@ -245,7 +245,8 @@ export function DataSourcePage({
     return haystack.includes(normalizedQuery)
   }), [orderedSources, tab, normalizedQuery])
 
-  const selectedSource = resolveSelectedSource(pickedId, freshPreview, orderedSources)
+  const selectedSource = filteredSources.find(row => row.id === pickedId)
+    ?? filteredSources.find(row => row.kind === 'sample' && !row.missing)
   const selectedId = selectedSource?.id
   const selectedKind = selectedSource?.kind
   const selectedMissing = selectedSource?.missing === true
@@ -659,21 +660,6 @@ export function DataSourcePage({
       </div>
     </div>
   )
-}
-
-function resolveSelectedSource(
-  pickedId: string | undefined,
-  preview: ListedPreview | undefined,
-  ordered: readonly ListedSource[],
-): ListedSource | undefined {
-  if (pickedId !== undefined) {
-    const found = ordered.find(item => item.id === pickedId)
-    if (found !== undefined) return found
-    if (preview?.source.id === pickedId) {
-      return { ...preview.source, warnings: preview.warnings }
-    }
-  }
-  return ordered.find(item => !item.missing) ?? ordered[0]
 }
 
 function sourceFormatLabel(row: ListedSource, t: (key: AskDataKey) => string): string {

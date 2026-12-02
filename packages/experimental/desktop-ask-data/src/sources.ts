@@ -26,6 +26,8 @@ const SAMPLE_SQLITE = fileURLToPath(new URL('../samples/sample-sales.sqlite', im
 /** Packaged spreadsheet sample for the data-source chooser. */
 const SAMPLE_XLSX = fileURLToPath(new URL('../samples/sample-sales.xlsx', import.meta.url))
 
+const sampleCopyPaths = { sqlitePath: 'demo-sales-v2.sqlite', sourceCopyPath: 'demo-sales-v2.xlsx' }
+
 /** Known sample preview when host sqlite3 is absent. */
 const SAMPLE_TABLE_PREVIEW = {
   name: '销售明细',
@@ -72,7 +74,7 @@ export async function listAllSources(ctx: Context, dataHome: string): Promise<As
 }
 
 /**
- * Load one stored row.
+ * Load a stored row, upgrading legacy demo copies before preview or binding.
  * @param dataHome - resolved data-sources directory.
  * @param sourceId - row id.
  * @returns stored row.
@@ -86,7 +88,26 @@ export async function getStoredSource(
   if (row === undefined) {
     throw new AskDataError('source-missing', `data source "${sourceId}" is not in the overlay manifest`)
   }
-  return row
+  if (row.kind !== 'sample' || row.sqlitePath !== 'data.sqlite') return row
+  return withManifestLock(async () => {
+    const current = await readManifest(dataHome)
+    const stored = current.sources.find(item => item.id === sourceId)
+    if (stored === undefined) throw new AskDataError('source-missing', 'Selected source no longer exists')
+    if (stored.kind !== 'sample' || stored.sqlitePath !== 'data.sqlite') return stored
+    await copyPackagedSample(dataHome, sourceId)
+    const updated = { ...stored, ...sampleCopyPaths, displayName: SAMPLE_DISPLAY_NAME, warnings: [] }
+    await writeManifest(dataHome, { ...current, sources: current.sources.map(item => item.id === sourceId ? updated : item) })
+    return updated
+  })
+}
+
+async function copyPackagedSample(dataHome: string, id: AskDataSourceId): Promise<string> {
+  await mkdir(importDir(dataHome, id), { recursive: true })
+  const sqlite = await assertInsideImport(dataHome, id, sampleCopyPaths.sqlitePath)
+  const workbook = await assertInsideImport(dataHome, id, sampleCopyPaths.sourceCopyPath)
+  await copyFile(SAMPLE_SQLITE, sqlite)
+  await copyFile(SAMPLE_XLSX, workbook)
+  return sqlite
 }
 
 /**
@@ -171,20 +192,12 @@ export function importSampleSource(
     const document = await readManifest(dataHome)
     const existing = document.sources.find(item => item.kind === 'sample')
     const id = existing?.id ?? brandString<AskDataSourceId>(`src-${randomUUID()}`)
-    const dir = importDir(dataHome, id)
-    await mkdir(dir, { recursive: true })
-    const sqlitePath = 'data.sqlite'
-    const sourceCopyPath = 'source.xlsx'
-    const absSqlite = await assertInsideImport(dataHome, id, sqlitePath)
-    const absCopy = await assertInsideImport(dataHome, id, sourceCopyPath)
-    await copyFile(SAMPLE_SQLITE, absSqlite)
-    await copyFile(SAMPLE_XLSX, absCopy)
+    const absSqlite = await copyPackagedSample(dataHome, id)
     const row: StoredAskDataSource = {
       id,
       displayName: SAMPLE_DISPLAY_NAME,
       kind: 'sample',
-      sqlitePath,
-      sourceCopyPath,
+      ...sampleCopyPaths,
       ...existing?.connectionRef === undefined ? {} : { connectionRef: existing.connectionRef },
       ...existing?.lastUsedAt === undefined ? {} : { lastUsedAt: existing.lastUsedAt },
       warnings: [],

@@ -9,7 +9,7 @@ kind: "package-bundle"
 
 ## 概述
 
-`desktop-ask-data` 是私有桌面 overlay：先选或导入数据源，再开始提问。它提供 `ctx.askData`、占用问数据 Hero、gate 与窗内品牌孔位，并拥有其他 workspace 包复用的表格解码器；数据源行来自 overlay 账本与未匹配的 data-agent 连接，只有「开始提问」才会把数据源提交到会话。桌面 profile 种子会安装本包；官方 `dsh-desktop-app` 与默认 `standard` 助理不点名它。
+`desktop-ask-data` 是私有桌面 overlay：先选或导入数据源，再开始提问。它提供 `ctx.askData`、占用问数据 Hero、gate 与窗内品牌孔位，并拥有其他 workspace 包复用的表格解码器；数据源行来自 overlay 账本与未匹配的 data-agent 连接，只有「开始提问」才会把数据源提交到会话。桌面 profile 种子会安装本包；官方 `dsh-desktop-app` 与默认 `standard` 助理不点名它。 选中已导入的表格后才会预览其数据行。「示例」标签下只能预览内置的虚构销售数据，并以该数据开始提问。
 
 ## 目录
 

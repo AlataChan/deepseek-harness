@@ -417,10 +417,10 @@ while IFS= read -r dest; do
       fi
     fi
     if [[ "$dest" == "@deepseek-ai/dsh-experimental-desktop-ask-data" ]]; then
-      if [[ -f "$plugin_dir/samples/sample-sales.xlsx" && -f "$plugin_dir/samples/sample-sales.sqlite" ]]; then
-        ok "$dest includes sample-sales.xlsx and sample-sales.sqlite"
+      if "$RES/node" "$REPO_ROOT/scripts/verify-ask-data-samples.mjs" "$plugin_dir/samples"; then
+        ok "$dest contains exactly the four reviewed synthetic sample files"
       else
-        bad "$dest is missing sample-sales.xlsx or sample-sales.sqlite"
+        bad "$dest sample inventory or contents differ from the reviewed data"
       fi
       if [[ -d "$plugin_dir/node_modules/exceljs" ]]; then
         ok "$dest includes exceljs for Host spreadsheet import"

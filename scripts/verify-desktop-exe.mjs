@@ -342,6 +342,11 @@ for (const name of pinnedNames) {
     bad(`profile-plugins/${name} missing — overlay will not install on first run`)
     continue
   }
+  if (name === '@deepseek-ai/dsh-experimental-desktop-ask-data') {
+    const samples = capture(nodeExe, [join(REPO_ROOT, 'scripts', 'verify-ask-data-samples.mjs'), join(pluginDir, 'samples')])
+    if (samples.status === 0) ok('Ask Data contains the reviewed synthetic sample files')
+    else bad('Ask Data sample inventory or contents differ from the reviewed data')
+  }
   const validation = capture(nodeExe, [
     join(REPO_ROOT, 'scripts', 'seed-desktop-profile-plugin.mjs'),
     'validate', '--dir', pluginDir,

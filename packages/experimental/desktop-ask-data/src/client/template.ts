@@ -11,7 +11,7 @@ export const ASK_DATA_TEMPLATE_FILENAME = '问数据填写模板.csv'
  * UTF-8 BOM plus header and two example rows. Excel on Windows needs the BOM
  * to keep 日期 / 渠道 readable.
  */
-export const ASK_DATA_TEMPLATE_CSV = '\uFEFF日期,渠道,商品,数量,金额\n2026-01-02,线上,绿茶,3,120\n2026-01-03,门店,红茶,2,80\n'
+export const ASK_DATA_TEMPLATE_CSV = '\uFEFF日期,渠道,商品,数量,金额\n2000-01-01,线上,样品 A,1,10\n2000-01-02,门店,样品 B,2,40\n'
 
 /** How {@link offerAskDataTemplate} delivered the CSV. */
 export type AskDataTemplateOffer = 'saved' | 'copied' | 'shown'

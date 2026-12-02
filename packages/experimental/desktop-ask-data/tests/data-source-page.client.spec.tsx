@@ -302,6 +302,8 @@ describe('DataSourcePage (1A split-pane bench)', () => {
       expect(view.getByText(/将按同一套规则入库/)).toBeTruthy()
       expect(view.getByText('preview-col')).toBeTruthy()
     })
+    expect(view.queryByRole('button', { name: /other\.csv/ })).toBeNull()
+    fireEvent.click(view.getByRole('tab', { name: /全部/ }))
     fireEvent.click(view.getByRole('button', { name: /other\.csv/ }))
     await waitFor(() => {
       expect(view.queryByText(/将按同一套规则入库/)).toBeNull()
@@ -342,7 +344,7 @@ describe('DataSourcePage (1A split-pane bench)', () => {
           value: {
             source: {
               id: 'src-dup-1',
-              displayName: '捐赠人回访记录.csv',
+              displayName: '样品库存.csv',
               kind: 'import' as const,
               sourceFormat: 'csv',
               sizeBytes: 120 * 1024,
@@ -350,7 +352,7 @@ describe('DataSourcePage (1A split-pane bench)', () => {
               missing: false,
               warnings: [],
             },
-            tables: [{ name: '回访', rowCount: 3640, columns: ['日期', '姓名'], sampleRows: [['2026-11-29', '林女士']] }],
+            tables: [{ name: '库存', rowCount: 3640, columns: ['日期', '商品'], sampleRows: [['2026-11-29', '样品 A']] }],
             warnings: [] as string[],
           },
         }
@@ -361,7 +363,7 @@ describe('DataSourcePage (1A split-pane bench)', () => {
           value: {
             source: {
               id: 'src-dup-2',
-              displayName: '捐赠人回访记录.csv',
+              displayName: '样品库存.csv',
               kind: 'import' as const,
               sourceFormat: 'csv',
               sizeBytes: 94 * 1024,
@@ -369,7 +371,7 @@ describe('DataSourcePage (1A split-pane bench)', () => {
               missing: false,
               warnings: [],
             },
-            tables: [{ name: '回访', rowCount: 2910, columns: ['日期', '姓名'], sampleRows: [['2026-11-18', '陈先生']] }],
+            tables: [{ name: '库存', rowCount: 2910, columns: ['日期', '商品'], sampleRows: [['2026-11-18', '样品 B']] }],
             warnings: [] as string[],
           },
         }
@@ -383,7 +385,7 @@ describe('DataSourcePage (1A split-pane bench)', () => {
           value: [
             {
               id: 'src-dup-1',
-              displayName: '捐赠人回访记录.csv',
+              displayName: '样品库存.csv',
               kind: 'import',
               sourceFormat: 'csv',
               sizeBytes: 120 * 1024,
@@ -393,7 +395,7 @@ describe('DataSourcePage (1A split-pane bench)', () => {
             },
             {
               id: 'src-dup-2',
-              displayName: '捐赠人回访记录.csv',
+              displayName: '样品库存.csv',
               kind: 'import',
               sourceFormat: 'csv',
               sizeBytes: 94 * 1024,
@@ -403,10 +405,10 @@ describe('DataSourcePage (1A split-pane bench)', () => {
             },
             {
               id: 'saved:finance',
-              displayName: '华东项目台账库',
+              displayName: '演示库存库',
               kind: 'saved',
               sourceFormat: 'postgres',
-              databaseHint: 'finance_2026',
+              databaseHint: 'demo_inventory',
               readonly: true,
               missing: false,
               warnings: [],
@@ -424,8 +426,11 @@ describe('DataSourcePage (1A split-pane bench)', () => {
         t={t}
       />,
     )
+    const duplicates = await view.findAllByRole('button', { name: /样品库存\.csv/ })
+    expect(previewSource).not.toHaveBeenCalled()
+    fireEvent.click(duplicates[0]!)
     await waitFor(() => {
-      expect(view.getByText('林女士')).toBeTruthy()
+      expect(view.getByText('样品 A')).toBeTruthy()
     })
     // Only the selected source was previewed; list stayed metadata-only.
     expect(previewSource).toHaveBeenCalledTimes(1)
@@ -435,17 +440,22 @@ describe('DataSourcePage (1A split-pane bench)', () => {
     expect(view.getByText('1 表 · 3,640 行')).toBeTruthy()
 
     // Selecting the second same-named source fetches its preview on demand.
-    const dupButtons = view.getAllByRole('button', { name: /捐赠人回访记录\.csv/ })
+    const dupButtons = view.getAllByRole('button', { name: /样品库存\.csv/ })
     fireEvent.click(dupButtons[1]!)
     await waitFor(() => {
-      expect(view.getByText('陈先生')).toBeTruthy()
+      expect(view.getByText('样品 B')).toBeTruthy()
     })
     expect(previewSource).toHaveBeenCalledTimes(2)
     expect(previewSource).toHaveBeenLastCalledWith({ sourceId: 'src-dup-2' }, expect.any(AbortSignal))
 
+    fireEvent.click(view.getByRole('tab', { name: /示例/ }))
+    expect(view.queryByText('样品 B')).toBeNull()
+    expect(view.queryByRole('table')).toBeNull()
+    expect((view.getByRole('button', { name: '开始提问' }) as HTMLButtonElement).disabled).toBe(true)
+
     // Filter to saved databases and verify no previewSource call or fake rows occur.
     fireEvent.click(view.getByRole('tab', { name: '数据库 (1)' }))
-    fireEvent.click(view.getByRole('button', { name: /华东项目台账库/ }))
+    fireEvent.click(view.getByRole('button', { name: /演示库存库/ }))
     expect(view.getByText(zh.inspectorNoPreviewSaved)).toBeTruthy()
     expect(view.queryByRole('table')).toBeNull()
     expect(previewSource).toHaveBeenCalledTimes(2)
@@ -493,6 +503,7 @@ describe('DataSourcePage (1A split-pane bench)', () => {
         t={t}
       />,
     )
+    fireEvent.click(await view.findByRole('button', { name: /alpha\.csv/ }))
     await waitFor(() => {
       expect(previewSource).toHaveBeenCalledWith({ sourceId: 'src-a' }, expect.any(AbortSignal))
     })
