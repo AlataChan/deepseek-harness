@@ -62,6 +62,13 @@ import {
   operatorSocketConfigSchema,
   type RedactedHealthSnapshot,
 } from './operator-socket.ts'
+import { classifyGroupMention } from './group-mention.ts'
+import { extractGroupChallengeCode } from './cloud-deployment-store.ts'
+import {
+  IngressDeploymentRouteStore,
+  IngressRouteIpcServer,
+  ingressDeploymentRouteDomainSpec,
+} from './ingress-route-state.ts'
 
 function isBenignSessionFlush(error: unknown): boolean {
   if (error instanceof SessionFlushDetachedError || error instanceof SessionFlushClosedError) return true
@@ -134,6 +141,8 @@ export const gatewayPluginConfigSchema = z.object({
   cardChannelWorkspace: z.string().min(1).optional(),
   /** Optional explicit durable binding key scoping the shared headless `cardChannel` recipient. */
   cardChannelBindingKey: z.string().min(1).optional(),
+  /** Optional permissioned local Unix socket serving tenant-to-ingress route prepare/commit/inspect commands. */
+  routeIpcSocketPath: z.string().min(1).optional(),
   operatorSocket: operatorSocketConfigSchema.optional(),
   systemd: systemdNotifyConfigSchema.optional(),
   lifecycle: lifecycleLedgerConfigSchema.optional(),
@@ -196,6 +205,7 @@ export function createInProcessTenantClient(
         ...(params.quotedMessageId !== undefined ? { quotedMessageId: params.quotedMessageId } : {}),
         ...(params.quotedDeliveryKey !== undefined ? { quotedDeliveryKey: params.quotedDeliveryKey } : {}),
         ...(params.groupAudience !== undefined ? { groupAudience: params.groupAudience } : {}),
+        ...(params.deploymentGeneration !== undefined ? { deploymentGeneration: params.deploymentGeneration } : {}),
       })
     },
     getDelivery(deliveryKey, sessionId) {
@@ -255,6 +265,21 @@ export function createInProcessTenantClient(
         action,
       })
       return ack.result
+    },
+    consumeGroupBindingChallenge(params) {
+      return runtime.handleGroupBindingChallenge({
+        id: randomUUID(),
+        type: 'group_binding_challenge',
+        appId: params.appId,
+        tenantId: params.tenantId,
+        chatId: params.chatId,
+        chatType: params.chatType,
+        sender: params.sender,
+        ...(params.senderIds !== undefined ? { senderIds: params.senderIds } : {}),
+        botMentioned: params.botMentioned,
+        text: params.text,
+        eventId: params.eventId,
+      })
     },
     listInteractions(deliveryKey, operatorId) {
       if (!handler.handleListInteractions) {
@@ -421,6 +446,7 @@ export async function apply(
   const cardConsumers = new CardConsumers()
   let storage: IngressStorage | undefined
   let operatorSocket: OperatorSocketServer | undefined
+  let routeIpcServer: IngressRouteIpcServer | undefined
   let sqlite: SqliteStorageBackend | undefined
   let unregisterBackend: (() => void) | undefined
   let ledgerOpened = false
@@ -475,6 +501,7 @@ export async function apply(
       detachScheduledSink?.()
       detachScheduledSink = undefined
       if (transport) work.push(transport.close().finally(() => { ingressConnected = false }))
+      if (routeIpcServer) work.push(routeIpcServer.close())
       if (headlessCardChannel) work.push(headlessCardChannel.close())
       if (interactions) work.push(interactions.close())
       if (ingress) work.push(ingress.close())
@@ -557,6 +584,26 @@ export async function apply(
     unregisterBackend = openedStorage.unregisterBackend
     const facility = openedStorage.facility
     storage = openedStorage.storage
+    const deploymentRouteStore = new IngressDeploymentRouteStore(await facility.open(ingressDeploymentRouteDomainSpec))
+    const cloudDeployment = runtime.getCloudDeploymentStore()
+    const cloudCoordinated = config.routeIpcSocketPath !== undefined || cloudDeployment !== undefined
+    if (cloudCoordinated) {
+      await deploymentRouteStore.ensureTenantSeed({
+        tenantId: config.targetTenantId,
+        revisionId: 'rev-0',
+        ingressEnabled: bindings.length > 0 || (config.channel?.kind === 'feishu' && config.channel.projectGroup !== undefined),
+      })
+      if (config.routeIpcSocketPath !== undefined) {
+        routeIpcServer = new IngressRouteIpcServer(config.routeIpcSocketPath, config.targetTenantId, deploymentRouteStore)
+        await routeIpcServer.listen()
+      } else if (cloudDeployment !== undefined) {
+        cloudDeployment.setIngressCoordinator(deploymentRouteStore)
+        await cloudDeployment.reconcilePendingActivation()
+      }
+    }
+    const botOpenId = config.channel?.kind === 'feishu'
+      ? (config.channel.botOpenId ?? config.channel.projectGroup?.botOpenId)
+      : undefined
 
     const runtimeHandler: Pick<TenantRuntimeIpcHandler, 'handleListInteractions' | 'handleAnswerInteraction'> = {
       handleListInteractions: (req) => {
@@ -614,6 +661,8 @@ export async function apply(
       feishuDeps,
       dingtalkDeps,
       requireSoleAppBot: false,
+      resolveGroupRoute: message => ingress?.resolveGroupRouteForMessage(message),
+      allowGroupBindingChallenges: Boolean(botOpenId && cloudCoordinated),
       handleFeishuCardAction: (action) => {
         if (closed) return Promise.reject(new Error('IM single-daemon gateway is not accepting card callbacks'))
         if (action.actionValue.kind === 'access_request') {
@@ -733,6 +782,41 @@ export async function apply(
       maxFutureSkewMs: config.maxFutureSkewMs,
       maxOutboxAttempts: config.maxOutboxAttempts,
     }, storage, provider, sender, projectGroup, audienceLookup, undefined, privateDmVerifier, firstDmPairingIntake)
+    const defaultOperatorId = runtime.config.operatorIds[0]
+    ingress.attachDeploymentRouteStore(
+      deploymentRouteStore,
+      defaultOperatorId !== undefined ? { [config.targetTenantId]: defaultOperatorId } : undefined,
+    )
+    if (config.channel?.kind === 'feishu' && cloudCoordinated) {
+      ingress.attachGroupBindingChallengeIntake({
+        handleGroupBindingChallenge: async (event) => {
+          if (!botOpenId) return { handled: false }
+          if (extractGroupChallengeCode(event.text) === undefined) return { handled: false }
+          const botMentioned = classifyGroupMention(event.mentions ?? [], botOpenId) === 'bound-bot'
+          const result = await inProcessClient.consumeGroupBindingChallenge?.({
+            appId: event.appId,
+            tenantId: event.tenantId,
+            chatId: event.chatId,
+            chatType: event.chatType,
+            sender: {
+              provider: 'feishu',
+              appId: event.appId,
+              tenantId: event.tenantId,
+              family: event.senderFamily ?? 'open_id',
+              value: event.senderId,
+            },
+            ...(event.senderIds !== undefined ? { senderIds: event.senderIds } : {}),
+            botMentioned,
+            text: event.text,
+            eventId: event.eventId,
+          })
+          if (result?.matched && result.challengeId !== undefined) {
+            return { handled: true, requestId: `group-bind:${result.challengeId}`, duplicate: false }
+          }
+          return { handled: false }
+        },
+      })
+    }
 
     if (config.interactions) {
       if (!feishuChannel) throw new GatewayConfigError('Interactive card publisher requires Feishu channel')
@@ -837,7 +921,6 @@ export async function apply(
     }
 
     if (config.dispatchIntervalMs > 0 && appReady && appExit) {
-      const hasProjectGroup = projectGroup !== undefined
       cancelReady = appReady.onReady(() => {
         if (closed || pump) return
         activateReady()
@@ -846,7 +929,7 @@ export async function apply(
           isShuttingDown,
           dispatchIntervalMs: config.dispatchIntervalMs,
           audienceRefreshIntervalMs: config.audienceRefreshIntervalMs,
-          hasProjectGroup,
+          hasProjectGroup: () => service.hasActiveGroupRoute(),
           runPass: runIngressDispatchPass,
           dispatchPending: () => service.dispatchPending(),
           pollPending: () => {

@@ -28,10 +28,11 @@ import { formatRedactedDiagnosticError } from './fatal-diagnostics.ts'
 import { FeishuTransport, type FeishuTransportDependencies } from './feishu-transport.ts'
 import { DurableHeadlessCardChannel } from './headless-card-channel.ts'
 import type { GroupAudienceLookup, ImReplySender, IngressService, PrivateDmVerifier } from './ingress.ts'
+import type { RegisteredGroupRoute } from './group-mention.ts'
 import { isRecoverableWriterBusy } from './ipc.ts'
 import { DingTalkReplySender, FeishuReplySender } from './reply-senders.ts'
 import { IngressStorage, ingressDomainSpec, type OperatorBindingRecord } from './storage.ts'
-import type { IngressDurableAcceptor } from './types.ts'
+import type { IncomingImMessage, IngressDurableAcceptor } from './types.ts'
 import type { ImChannelConfig } from './ingress-plugin.ts'
 
 /** Opened ingress SQLite backend, Cordis registration disposer, domain facility, and reconciled storage. */
@@ -97,6 +98,8 @@ export function buildPlatformTransport(options: {
   readonly dingtalkDeps?: DingTalkTransportDependencies | undefined
   readonly handleFeishuCardAction: (action: NormalizedFeishuCardAction, rawEvent?: unknown) => Promise<CardCallbackResult>
   readonly requireSoleAppBot: boolean
+  readonly resolveGroupRoute?: ((message: IncomingImMessage) => RegisteredGroupRoute | undefined) | undefined
+  readonly allowGroupBindingChallenges?: boolean | undefined
 }): BuiltPlatformTransport {
   let transport: FeishuTransport | DingTalkTransport | undefined
   let feishuChannel: FeishuTransport | undefined
@@ -104,11 +107,18 @@ export function buildPlatformTransport(options: {
 
   if (options.channel?.kind === 'feishu') {
     const { kind: _kind, ...settings } = options.channel
+    const mergedFeishuDeps: FeishuTransportDependencies = {
+      ...options.feishuDeps,
+      ...(options.resolveGroupRoute !== undefined ? { resolveGroupRoute: options.resolveGroupRoute } : {}),
+      ...(options.allowGroupBindingChallenges !== undefined
+        ? { allowGroupBindingChallenges: options.allowGroupBindingChallenges }
+        : {}),
+    }
     const channel = new FeishuTransport(
       settings,
       options.acceptor,
       { handleCardAction: options.handleFeishuCardAction },
-      options.feishuDeps,
+      mergedFeishuDeps,
     )
     feishuChannel = channel
     transport = channel
@@ -122,7 +132,7 @@ export function buildPlatformTransport(options: {
 
   const projectGroup = options.channel?.kind === 'feishu' ? options.channel.projectGroup : undefined
   const boundFeishu = feishuChannel
-  const audienceLookup: GroupAudienceLookup | undefined = projectGroup && boundFeishu ? {
+  const audienceLookup: GroupAudienceLookup | undefined = boundFeishu ? {
     fetchGroupMembers: route => boundFeishu.listChatMembers({
       chatId: route.chatId,
       memberIdType: route.memberIdType ?? 'open_id',
@@ -227,7 +237,7 @@ export async function runIngressDispatchLoop(options: {
   readonly isShuttingDown: () => boolean
   readonly dispatchIntervalMs: number
   readonly audienceRefreshIntervalMs: number
-  readonly hasProjectGroup: boolean
+  readonly hasProjectGroup: boolean | (() => boolean)
   readonly runPass: (
     dispatch: () => Promise<void>,
     poll: (() => Promise<void>) | undefined,
@@ -248,7 +258,10 @@ export async function runIngressDispatchLoop(options: {
       (error) => { deferralReason ??= formatRedactedDiagnosticError(error) },
     )
     if (deferred) options.warn(`${options.logLabel} deferred dispatch: ${deferralReason ?? 'tenant busy'}`)
-    if (options.hasProjectGroup && !options.isShuttingDown() && Date.now() - lastAudienceSync >= options.audienceRefreshIntervalMs) {
+    const groupActive = typeof options.hasProjectGroup === 'function'
+      ? options.hasProjectGroup()
+      : options.hasProjectGroup
+    if (groupActive && !options.isShuttingDown() && Date.now() - lastAudienceSync >= options.audienceRefreshIntervalMs) {
       lastAudienceSync = Date.now()
       try {
         await options.syncGroupAudience()

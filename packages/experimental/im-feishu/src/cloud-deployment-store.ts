@@ -19,11 +19,17 @@ import {
   validateCloudReleaseManifest,
   type CloudAudiencePerson,
   type CloudReleaseManifest,
+  type CloudReleaseSeat,
   type CloudReleaseValidationReport,
   type LinuxCapabilityInventory,
 } from './cloud-release.ts'
 import { identifierFamilies, personKey, type VerifiedPerson } from './person-identity.ts'
 import { readSnapshotManifest, type SnapshotManifest } from './project-publication.ts'
+import {
+  PRIVATE_PILOT_TOOLS,
+  TEAM_LEAD_PILOT_TOOLS,
+  TEAM_SEAT_PILOT_TOOLS,
+} from './task-tool-gate.ts'
 
 /** Schema version for the tenant cloud deployment storage domain. */
 export const CLOUD_DEPLOYMENT_SCHEMA_VERSION = 1
@@ -110,19 +116,65 @@ export const deploymentRevisionRecordSchema = z.object({
 /** Durable immutable deployment revision record. */
 export type DeploymentRevisionRecord = z.infer<typeof deploymentRevisionRecordSchema>
 
+/** Recipient delivery policy confirmed for a bound Feishu group route. */
+export const feishuGroupRecipientPolicySchema = z.enum([
+  'dm_only',
+  'group_notice_and_dm',
+  'approved_snapshot_to_group',
+])
+/** Confirmed recipient delivery policy for a bound Feishu group route. */
+export type FeishuGroupRecipientPolicy = z.infer<typeof feishuGroupRecipientPolicySchema>
+
+/** Durable confirmed Feishu group route record bound to a deployment revision. */
+export const boundFeishuGroupRouteSchema = z.object({
+  routeId: z.string().min(1),
+  tenantId: z.string().min(1),
+  /** Feishu organization tenant key captured from the authenticated group binding challenge. */
+  feishuTenantId: z.string().min(1).optional(),
+  /** Authorized runtime operator ID used when ingress admits bound group deliveries. */
+  operatorId: z.string().min(1).optional(),
+  appId: z.string().min(1),
+  projectCode: z.string().min(1),
+  revisionId: z.string().min(1),
+  generation: z.number().int().nonnegative(),
+  chatId: z.string().min(1),
+  botOpenId: z.string().min(1),
+  recipientPolicy: feishuGroupRecipientPolicySchema,
+  groupReadable: z.boolean(),
+  approvers: z.array(cloudAudiencePersonSchema),
+  enabled: z.boolean(),
+  confirmedByTokenId: z.string().min(1),
+  confirmedAt: z.iso.datetime(),
+  disabledAt: z.iso.datetime().nullable(),
+}).strict()
+
+/** Confirmed bound Feishu group route. */
+export type BoundFeishuGroupRoute = z.infer<typeof boundFeishuGroupRouteSchema>
+
 const pendingActivationRecordSchema = z.object({
   activationRequestId: z.string().min(1),
   targetRevisionId: z.string().min(1),
   expectedActiveRevisionId: z.string().min(1),
+  previousGeneration: z.number().int().nonnegative().optional(),
   targetGeneration: z.number().int().positive(),
   enableIngress: z.boolean(),
-  phase: z.enum(['preparing_ingress', 'ingress_prepared']),
+  kind: z.enum(['revision_activation', 'group_binding']).optional(),
+  groupRoute: boundFeishuGroupRouteSchema.nullable().optional(),
+  groupChallengeId: z.uuid().nullable().optional(),
+  actionName: z.string().min(1).optional(),
+  phase: z.enum([
+    'preparing_ingress',
+    'ingress_prepared',
+    'pointer_written',
+    'ledger_committed',
+    'ingress_committed',
+  ]),
   startedAt: z.iso.datetime(),
   preparedAt: z.iso.datetime().nullable(),
   actorTokenId: z.string().min(1),
 }).strict()
 
-/** Durable in-flight promotion state used to reconcile crashes before/after ingress acknowledgement. */
+/** Durable in-flight promotion state used to reconcile crashes across every pointer, ledger, and ingress IPC phase. */
 export type PendingActivationRecord = z.infer<typeof pendingActivationRecordSchema>
 
 /** Durable active deployment pointer and generation schema. */
@@ -170,35 +222,6 @@ const groupBindingChallengeRecordSchema = z.object({
 /** Durable single-use guided Feishu group binding challenge record (hash only). */
 export type GroupBindingChallengeRecord = z.infer<typeof groupBindingChallengeRecordSchema>
 
-/** Recipient delivery policy confirmed for a bound Feishu group route. */
-export const feishuGroupRecipientPolicySchema = z.enum([
-  'dm_only',
-  'group_notice_and_dm',
-  'approved_snapshot_to_group',
-])
-
-/** Durable confirmed Feishu group route record bound to a deployment revision. */
-export const boundFeishuGroupRouteSchema = z.object({
-  routeId: z.string().min(1),
-  tenantId: z.string().min(1),
-  appId: z.string().min(1),
-  projectCode: z.string().min(1),
-  revisionId: z.string().min(1),
-  generation: z.number().int().nonnegative(),
-  chatId: z.string().min(1),
-  botOpenId: z.string().min(1),
-  recipientPolicy: feishuGroupRecipientPolicySchema,
-  groupReadable: z.boolean(),
-  approvers: z.array(cloudAudiencePersonSchema),
-  enabled: z.boolean(),
-  confirmedByTokenId: z.string().min(1),
-  confirmedAt: z.iso.datetime(),
-  disabledAt: z.iso.datetime().nullable(),
-}).strict()
-
-/** Confirmed bound Feishu group route. */
-export type BoundFeishuGroupRoute = z.infer<typeof boundFeishuGroupRouteSchema>
-
 /** Redacted deployment and admin audit entry schema. */
 export const cloudAuditLogEntrySchema = z.object({
   seq: z.number().int().positive(),
@@ -225,6 +248,9 @@ export const pinnedDeliveryRecordSchema = z.object({
   snapshotVersion: z.string().min(1).nullable(),
   snapshotPath: z.string().min(1).nullable(),
   groupReadable: z.boolean(),
+  routeId: z.string().min(1).nullable().optional(),
+  boundGroupChatId: z.string().min(1).nullable().optional(),
+  recipientPolicy: feishuGroupRecipientPolicySchema.nullable().optional(),
   pinnedAt: z.iso.datetime(),
 }).strict()
 
@@ -390,6 +416,8 @@ export interface CloudDeploymentStoreOptions {
   } | undefined
   /** Initial profile settings seeded as `rev-0` when no deployment revision exists yet. */
   readonly initialSeed: InitialDeploymentSeed
+  /** Optional default authorized operator ID stamped onto confirmed Feishu group routes. */
+  readonly defaultOperatorId?: string | undefined
   /** Optional ingress coordinator bridging durable route preparation/commit over local IPC. */
   readonly ingressCoordinator?: IngressRouteCoordinator | undefined
   /** Optional grant/revocation verifier invoked during rollback and group challenge consumption. */
@@ -397,7 +425,7 @@ export interface CloudDeploymentStoreOptions {
     projectCode: string,
     actor?: VerifiedPerson,
   ) => Promise<{ readonly ok: boolean; readonly reason?: string | undefined }>) | undefined
-  /** Optional observer called after active revision changes (promotion, rollback, reconciliation). */
+  /** Optional observer called after active revision or bound group route changes (promotion, rollback, binding, reconciliation). */
   readonly onActiveRevisionChanged?: ((state: ActiveDeploymentState, revision: DeploymentRevisionRecord) => void) | undefined
   /** Optional deterministic clock for tests. */
   readonly now?: (() => number) | undefined
@@ -421,6 +449,60 @@ export interface StagedFileInput {
 export interface ActivationTestHooks {
   /** Invoked immediately after ingress acknowledges durable prepare and before CAS promotion commits. */
   readonly onAfterPrepareBeforeCommit?: (() => Promise<void> | void) | undefined
+  /** Invoked immediately after writing the snapshot current pointer and before committing SQLite ledger rows. */
+  readonly onAfterPointerBeforeLedger?: (() => Promise<void> | void) | undefined
+  /** Invoked immediately after committing SQLite ledger rows and before calling ingress commitRoute. */
+  readonly onAfterLedgerBeforeIngressCommit?: (() => Promise<void> | void) | undefined
+  /** Invoked immediately after ingress commitRoute succeeds and before clearing pendingActivation. */
+  readonly onAfterIngressCommitBeforeClear?: (() => Promise<void> | void) | undefined
+}
+
+/** Resolved immutable execution policy derived from a pinned published cloud revision. */
+export interface PinnedManifestExecution {
+  readonly pin: PinnedDeliveryRecord
+  readonly revisionId: string
+  readonly generation: number
+  readonly projectCode: string
+  readonly revision: DeploymentRevisionRecord
+  readonly manifest: CloudReleaseManifest
+  readonly boundRoute: BoundFeishuGroupRoute | null
+  readonly leadSeat: CloudReleaseSeat
+  readonly seatMap: ReadonlyMap<string, CloudReleaseSeat>
+  readonly leadAllowedTools: ReadonlySet<string>
+  readonly seatAllowedTools: ReadonlyMap<string, ReadonlySet<string>>
+  readonly snapshotVersion: string
+  readonly snapshotPath: string
+  readonly allowedFiles: readonly string[]
+  readonly groupReadable: boolean
+  readonly groupReadableFiles: readonly string[]
+  readonly dmMode: 'verified_grant_only' | 'disabled'
+  readonly recipientPolicy: FeishuGroupRecipientPolicy
+  readonly approvers: readonly CloudAudiencePerson[]
+  readonly readers: readonly CloudAudiencePerson[]
+}
+
+/**
+ * Compute the exact least-privilege tool allowlist for one published release seat,
+ * intersecting its declared tools with the pilot ceiling and subtracting disallowed tools.
+ *
+ * @param seat - Published seat specification from a verified release manifest.
+ * @param role - Execution role (`private`, `team-lead`, or `team-seat`).
+ * @returns Effective tool allowlist for that seat.
+ */
+export function resolvePublishedSeatAllowedTools(
+  seat: CloudReleaseSeat,
+  role: 'private' | 'team-lead' | 'team-seat',
+): ReadonlySet<string> {
+  const ceiling: readonly string[] = role === 'team-seat'
+    ? TEAM_SEAT_PILOT_TOOLS
+    : role === 'team-lead'
+      ? TEAM_LEAD_PILOT_TOOLS
+      : PRIVATE_PILOT_TOOLS
+  const disallowed = new Set(seat.disallowedTools ?? [])
+  const base = seat.requiredTools.length > 0
+    ? seat.requiredTools.filter(tool => ceiling.includes(tool))
+    : [...ceiling]
+  return new Set(base.filter(tool => !disallowed.has(tool)))
 }
 
 /**
@@ -439,6 +521,7 @@ export class CloudDeploymentStore {
   private readonly pinnedDeliveries: KvTable<string, PinnedDeliveryRecord>
   private readonly stateDirectory: string
   private readonly publishRoot: string
+  private readonly defaultOperatorId: string | undefined
   private readonly getInventory: () => LinuxCapabilityInventory
   private readonly now: () => number
   private readonly verifyActiveGrants: CloudDeploymentStoreOptions['verifyActiveGrants']
@@ -457,6 +540,7 @@ export class CloudDeploymentStore {
     this.pinnedDeliveries = options.domain.table('pinned_deliveries')
     this.stateDirectory = options.stateDirectory
     this.publishRoot = options.publishRoot
+    this.defaultOperatorId = options.defaultOperatorId
     this.getInventory = options.getInventory
     this.ingressCoordinator = options.ingressCoordinator
     this.verifyActiveGrants = options.verifyActiveGrants
@@ -484,6 +568,26 @@ export class CloudDeploymentStore {
    */
   setIngressCoordinator(coordinator: IngressRouteCoordinator | undefined): void {
     this.ingressCoordinator = coordinator
+  }
+
+  /**
+   * Read the project snapshot publish root owned by this deployment store.
+   *
+   * @returns Absolute publish root directory containing `versions/` and `drafts/`.
+   */
+  getPublishRoot(): string {
+    return this.publishRoot
+  }
+
+  /**
+   * Read the currently enabled bound Feishu group route for a project (or the active project when omitted).
+   *
+   * @param projectCode - Optional project code filter.
+   * @returns Active enabled Feishu group route, or null when absent.
+   */
+  activeBoundGroupRoute(projectCode?: string): BoundFeishuGroupRoute | null {
+    const targetProject = projectCode ?? this.currentActiveRevision().projectCode
+    return this.activeRouteForProject(targetProject)
   }
 
   /**
@@ -551,11 +655,23 @@ export class CloudDeploymentStore {
       ) {
         chosenRevisionId = active.previousRevisionId
         chosenGeneration = active.previousGeneration
+      } else if (
+        requestedGeneration !== undefined
+        && active.pendingActivation !== null
+        && requestedGeneration === active.pendingActivation.targetGeneration
+      ) {
+        chosenRevisionId = active.pendingActivation.targetRevisionId
+        chosenGeneration = active.pendingActivation.targetGeneration
       }
       const revision = this.revisions.get(chosenRevisionId)
       if (!revision) {
         throw new Error(`Deployment revision '${chosenRevisionId}' is missing during admission`)
       }
+      const route = this.activeRouteForProject(revision.projectCode)
+      const recipientPolicy = route?.recipientPolicy ?? revision.manifest?.desiredAudience.groupDeliveryPolicy ?? null
+      const groupReadable = route !== null
+        ? route.groupReadable
+        : (revision.manifest?.desiredAudience.groupReadable ?? false)
       const record: PinnedDeliveryRecord = {
         deliveryKey,
         tenantId: revision.tenantId,
@@ -564,7 +680,10 @@ export class CloudDeploymentStore {
         generation: chosenGeneration,
         snapshotVersion: revision.snapshotVersion,
         snapshotPath: revision.snapshotPath,
-        groupReadable: revision.manifest?.desiredAudience.groupReadable ?? false,
+        groupReadable,
+        routeId: route?.routeId ?? null,
+        boundGroupChatId: route?.chatId ?? null,
+        recipientPolicy,
         pinnedAt: this.nowIso(),
       }
       await this.pinnedDeliveries.put(deliveryKey, record)
@@ -580,6 +699,68 @@ export class CloudDeploymentStore {
    */
   getPinnedDelivery(deliveryKey: string): PinnedDeliveryRecord | undefined {
     return this.pinnedDeliveries.get(deliveryKey)
+  }
+
+  /**
+   * Resolve the complete immutable manifest execution policy (prompt, model/seat routes, tool allowlists,
+   * snapshot files, and recipient policy) for a pinned delivery. Returns `undefined` for seeded `rev-0`
+   * deliveries that have no published manifest.
+   *
+   * @param pin - Durable delivery pin created at admission time.
+   * @returns Resolved published execution policy, or undefined when the pinned revision has no manifest.
+   */
+  resolvePinnedExecution(pin: PinnedDeliveryRecord): PinnedManifestExecution | undefined {
+    const revision = this.revisions.get(pin.revisionId)
+    if (!revision || revision.manifest === null) return undefined
+    if (revision.snapshotVersion === null || revision.snapshotPath === null) {
+      throw new Error(`Published revision '${revision.revisionId}' is missing its immutable snapshot directory`)
+    }
+    const manifest = revision.manifest
+    const leadSeat = manifest.seats.find(seat => seat.role === 'lead') ?? manifest.seats[0]
+    if (!leadSeat) {
+      throw new Error(`Published revision '${revision.revisionId}' contains no seats`)
+    }
+    const isTeam = manifest.dispatchTarget.kind === 'standing_team'
+    const seatMap = new Map<string, CloudReleaseSeat>()
+    const seatAllowedTools = new Map<string, ReadonlySet<string>>()
+    for (const seat of manifest.seats) {
+      if (seat.role === 'seat') {
+        seatMap.set(seat.seatId, seat)
+        seatAllowedTools.set(seat.seatId, resolvePublishedSeatAllowedTools(seat, 'team-seat'))
+      }
+    }
+    const leadAllowedTools = resolvePublishedSeatAllowedTools(leadSeat, isTeam ? 'team-lead' : 'private')
+    const boundRoute = (pin.routeId !== undefined && pin.routeId !== null ? this.feishuRoutes.get(pin.routeId) : undefined)
+      ?? this.activeRouteForProject(revision.projectCode)
+    const recipientPolicy = pin.recipientPolicy ?? boundRoute?.recipientPolicy ?? manifest.desiredAudience.groupDeliveryPolicy
+    const groupReadable = pin.groupReadable
+    const allowedFiles = manifest.files.map(file => file.relativePath)
+    const groupReadableFiles = manifest.files.filter(file => file.groupReadable).map(file => file.relativePath)
+    const approvers = boundRoute && boundRoute.approvers.length > 0
+      ? boundRoute.approvers
+      : manifest.desiredAudience.approvers
+    return {
+      pin,
+      revisionId: pin.revisionId,
+      generation: pin.generation,
+      projectCode: pin.projectCode,
+      revision,
+      manifest,
+      boundRoute,
+      leadSeat,
+      seatMap,
+      leadAllowedTools,
+      seatAllowedTools,
+      snapshotVersion: revision.snapshotVersion,
+      snapshotPath: revision.snapshotPath,
+      allowedFiles,
+      groupReadable,
+      groupReadableFiles,
+      dmMode: manifest.desiredAudience.dmMode,
+      recipientPolicy,
+      approvers,
+      readers: manifest.desiredAudience.readers,
+    }
   }
 
   /**
@@ -1052,17 +1233,30 @@ export class CloudDeploymentStore {
       this.assertTenantAndProject(actor, target.tenantId, target.projectCode)
 
       const active = this.currentActiveState()
-      // Idempotent retry when an earlier response was lost after promotion succeeded.
-      if (target.lastActivationRequestId === input.activationRequestId && active.activeRevisionId === target.revisionId) {
-        return { revision: target, active, idempotentReplay: true }
-      }
-      if (active.pendingActivation !== null && active.pendingActivation.activationRequestId !== input.activationRequestId) {
+      if (active.pendingActivation !== null) {
+        if (active.pendingActivation.activationRequestId === input.activationRequestId) {
+          const reconciled = await this.reconcilePendingActivationLocked(hooks)
+          if (reconciled.status === 'promoted_prepared' && reconciled.active.activeRevisionId === target.revisionId) {
+            const currentRev = this.revisions.get(target.revisionId) ?? target
+            return { revision: currentRev, active: reconciled.active, idempotentReplay: true }
+          }
+          throw new CloudDeploymentError(
+            'INGRESS_PREPARE_FAILED',
+            503,
+            `Interrupted activation '${input.activationRequestId}' was not prepared on ingress and has been aborted`,
+            { currentActiveRevisionId: reconciled.active.activeRevisionId, currentGeneration: reconciled.active.generation },
+          )
+        }
         throw new CloudDeploymentError(
           'ACTIVATION_IN_PROGRESS',
           409,
           `Another activation ('${active.pendingActivation.activationRequestId}') is pending reconciliation`,
           { currentActiveRevisionId: active.activeRevisionId, currentGeneration: active.generation },
         )
+      }
+      // Idempotent retry when an earlier response was lost after promotion and ingress commit completed.
+      if (target.lastActivationRequestId === input.activationRequestId && active.activeRevisionId === target.revisionId) {
+        return { revision: target, active, idempotentReplay: true }
       }
       if (active.activeRevisionId !== input.expectedActiveRevisionId) {
         await this.appendAudit({
@@ -1081,11 +1275,20 @@ export class CloudDeploymentStore {
           { currentActiveRevisionId: active.activeRevisionId, currentGeneration: active.generation },
         )
       }
+      const enableIngress = input.enableIngress ?? false
+      if (enableIngress && this.ingressCoordinator === undefined) {
+        throw new CloudDeploymentError(
+          'INGRESS_PREPARE_FAILED',
+          503,
+          'Cannot enable ingress task admission without an active ingress route coordinator',
+          { currentActiveRevisionId: active.activeRevisionId, currentGeneration: active.generation },
+        )
+      }
 
       return this.promoteRevisionLocked(actor, target, active, {
         activationRequestId: input.activationRequestId,
         expectedActiveRevisionId: input.expectedActiveRevisionId,
-        enableIngress: input.enableIngress ?? false,
+        enableIngress,
         actionName: 'deployment_activate',
       }, hooks)
     })
@@ -1097,13 +1300,14 @@ export class CloudDeploymentStore {
    *
    * @param actor - Authenticated tenant admin.
    * @param input - Persistent rollback request ID, target prior revision ID, and expected current active revision ID.
+   * @param hooks - Optional crash-injection hooks; omitted in production.
    * @returns Newly active rolled-back revision and updated active state.
    */
   rollbackRevision(actor: AuthenticatedAdmin, input: {
     readonly rollbackRequestId: string
     readonly targetRevisionId: string
     readonly expectedActiveRevisionId: string
-  }): Promise<{
+  }, hooks?: ActivationTestHooks): Promise<{
     readonly revision: DeploymentRevisionRecord
     readonly active: ActiveDeploymentState
     readonly idempotentReplay: boolean
@@ -1116,6 +1320,27 @@ export class CloudDeploymentStore {
       this.assertTenantAndProject(actor, target.tenantId, target.projectCode)
 
       const active = this.currentActiveState()
+      if (active.pendingActivation !== null) {
+        if (active.pendingActivation.activationRequestId === input.rollbackRequestId) {
+          const reconciled = await this.reconcilePendingActivationLocked(hooks)
+          if (reconciled.status === 'promoted_prepared' && reconciled.active.activeRevisionId === target.revisionId) {
+            const currentRev = this.revisions.get(target.revisionId) ?? target
+            return { revision: currentRev, active: reconciled.active, idempotentReplay: true }
+          }
+          throw new CloudDeploymentError(
+            'INGRESS_PREPARE_FAILED',
+            503,
+            `Interrupted rollback '${input.rollbackRequestId}' was not prepared on ingress and has been aborted`,
+            { currentActiveRevisionId: reconciled.active.activeRevisionId, currentGeneration: reconciled.active.generation },
+          )
+        }
+        throw new CloudDeploymentError(
+          'ACTIVATION_IN_PROGRESS',
+          409,
+          `Another activation ('${active.pendingActivation.activationRequestId}') is pending reconciliation`,
+          { currentActiveRevisionId: active.activeRevisionId, currentGeneration: active.generation },
+        )
+      }
       if (target.lastActivationRequestId === input.rollbackRequestId && active.activeRevisionId === target.revisionId) {
         return { revision: target, active, idempotentReplay: true }
       }
@@ -1140,51 +1365,74 @@ export class CloudDeploymentStore {
           throw new CloudDeploymentError('GRANT_REVOKED', 403, grantCheck.reason ?? 'Current project grants do not allow rollback')
         }
       }
+      if (target.ingressEnabled && this.ingressCoordinator === undefined) {
+        throw new CloudDeploymentError(
+          'INGRESS_PREPARE_FAILED',
+          503,
+          'Cannot roll back to an ingress-enabled revision without an active ingress route coordinator',
+          { currentActiveRevisionId: active.activeRevisionId, currentGeneration: active.generation },
+        )
+      }
 
       return this.promoteRevisionLocked(actor, target, active, {
         activationRequestId: input.rollbackRequestId,
         expectedActiveRevisionId: input.expectedActiveRevisionId,
         enableIngress: target.ingressEnabled,
         actionName: 'deployment_rollback',
-      })
+      }, hooks)
     })
   }
 
   /**
-   * Reconcile any interrupted activation left in SQLite after a crash before or after ingress acknowledgement.
-   * Reconciles lost acknowledgements by request ID without dropping the previous generation mapping.
+   * Reconcile any interrupted activation or group route binding left in SQLite across every
+   * prepare, pointer, ledger, and ingress IPC commit phase (including commit-applied / ack-lost).
    *
    * @returns Outcome describing whether no work was pending, an unprepared activation was aborted, or a prepared activation was promoted.
    */
-  reconcilePendingActivation(): Promise<{
+  /**
+   * Reconcile any interrupted `pendingActivation` left behind by a crash during pointer, ledger,
+   * or ingress IPC commit phases.
+   *
+   * @param hooks - Optional fault-injection hooks for crash-recovery testing.
+   * @returns Reconciliation outcome and active deployment state.
+   */
+  reconcilePendingActivation(hooks?: ActivationTestHooks): Promise<{
     readonly status: 'clean' | 'aborted_unprepared' | 'promoted_prepared'
     readonly active: ActiveDeploymentState
   }> {
-    return this.mutate(async () => {
-      const active = this.currentActiveState()
-      const pending = active.pendingActivation
-      if (!pending) {
-        return { status: 'clean', active }
-      }
-      const target = this.revisions.get(pending.targetRevisionId)
-      if (!target) {
-        const cleared: ActiveDeploymentState = { ...active, pendingActivation: null, updatedAt: this.nowIso() }
-        await this.activeState.put('current', cleared)
-        return { status: 'aborted_unprepared', active: cleared }
-      }
+    return this.mutate(() => this.reconcilePendingActivationLocked(hooks))
+  }
 
-      let ingressPrepared = pending.phase === 'ingress_prepared'
-      if (!ingressPrepared && this.ingressCoordinator !== undefined) {
+  private async reconcilePendingActivationLocked(hooks?: ActivationTestHooks): Promise<{
+    readonly status: 'clean' | 'aborted_unprepared' | 'promoted_prepared'
+    readonly active: ActiveDeploymentState
+  }> {
+    const active = this.currentActiveState()
+    const pending = active.pendingActivation
+    if (!pending) {
+      return { status: 'clean', active }
+    }
+    const target = this.revisions.get(pending.targetRevisionId)
+    if (!target) {
+      const cleared: ActiveDeploymentState = { ...active, pendingActivation: null, updatedAt: this.nowIso() }
+      await this.activeState.put('current', cleared)
+      return { status: 'aborted_unprepared', active: cleared }
+    }
+
+    if (pending.phase === 'preparing_ingress') {
+      let ingressPrepared = false
+      if (this.ingressCoordinator !== undefined) {
         const inspected = await this.ingressCoordinator.inspectRequest(pending.activationRequestId)
         ingressPrepared = inspected.prepared || inspected.committed
       }
-
       if (!ingressPrepared) {
-        await this.revisions.put(target.revisionId, {
-          ...target,
-          status: target.activatedAt === null ? 'staged' : 'superseded',
-          lastError: 'Interrupted before ingress acknowledged durable preparation',
-        })
+        if ((pending.kind ?? 'revision_activation') === 'revision_activation') {
+          await this.revisions.put(target.revisionId, {
+            ...target,
+            status: target.activatedAt === null ? 'staged' : 'superseded',
+            lastError: 'Interrupted before ingress acknowledged durable preparation',
+          })
+        }
         const cleared: ActiveDeploymentState = { ...active, pendingActivation: null, updatedAt: this.nowIso() }
         await this.activeState.put('current', cleared)
         await this.appendAudit({
@@ -1198,17 +1446,22 @@ export class CloudDeploymentStore {
         })
         return { status: 'aborted_unprepared', active: cleared }
       }
-
-      // Ingress durably acknowledged preparation (or lost ack was recovered): finish CAS promotion idempotently.
-      const promoted = await this.finishPromotionCommitLocked(target, active, {
-        activationRequestId: pending.activationRequestId,
-        targetGeneration: pending.targetGeneration,
-        enableIngress: pending.enableIngress,
-        actorTokenId: pending.actorTokenId,
-        actionName: 'deployment_reconcile',
-      })
+      const preparedAt = this.nowIso()
+      const preparedPending: PendingActivationRecord = {
+        ...pending,
+        phase: 'ingress_prepared',
+        preparedAt,
+      }
+      if ((pending.kind ?? 'revision_activation') === 'revision_activation') {
+        await this.revisions.put(target.revisionId, { ...target, status: 'ingress_prepared', lastError: null })
+      }
+      await this.activeState.put('current', { ...active, pendingActivation: preparedPending, updatedAt: preparedAt })
+      const promoted = await this.advancePendingActivationLocked(preparedPending, hooks)
       return { status: 'promoted_prepared', active: promoted.active }
-    })
+    }
+
+    const promoted = await this.advancePendingActivationLocked(pending, hooks)
+    return { status: 'promoted_prepared', active: promoted.active }
   }
 
   /**
@@ -1295,6 +1548,11 @@ export class CloudDeploymentStore {
     readonly chatId: string
     readonly chatType: 'p2p' | 'group'
     readonly sender: VerifiedPerson
+    readonly senderIds?: {
+      readonly open_id?: string | undefined
+      readonly user_id?: string | undefined
+      readonly union_id?: string | undefined
+    } | undefined
     readonly botMentioned: boolean
     readonly text: string
     readonly eventId: string
@@ -1316,7 +1574,23 @@ export class CloudDeploymentStore {
       }
       const candidateHash = sha256Hex(extracted)
       const nowMs = this.now()
-      const expectedSenderKey = personKey(event.sender)
+      const candidateSenders = new Map<string, VerifiedPerson>()
+      candidateSenders.set(personKey(event.sender), event.sender)
+      if (event.senderIds !== undefined) {
+        for (const family of identifierFamilies) {
+          const val = event.senderIds[family]
+          if (val !== undefined && val !== '') {
+            const p: VerifiedPerson = {
+              provider: 'feishu',
+              appId: event.appId,
+              tenantId: event.tenantId,
+              family,
+              value: val,
+            }
+            candidateSenders.set(personKey(p), p)
+          }
+        }
+      }
 
       for (const record of tableValues(this.groupChallenges)) {
         if (!constantTimeHexEqual(record.codeHash, candidateHash)) continue
@@ -1333,7 +1607,8 @@ export class CloudDeploymentStore {
         if (record.authorizedSender.tenantId !== event.tenantId) {
           return { matched: false, reason: 'Feishu organization tenant does not match group binding challenge' }
         }
-        if (personKey(record.authorizedSender) !== expectedSenderKey) {
+        const matchedSender = candidateSenders.get(personKey(record.authorizedSender))
+        if (!matchedSender) {
           await this.appendAudit({
             actorTokenId: record.createdByTokenId,
             action: 'feishu_group_binding_capture',
@@ -1359,7 +1634,7 @@ export class CloudDeploymentStore {
           return { matched: false, reason: 'Admin authority for this challenge has been revoked' }
         }
         if (this.verifyActiveGrants !== undefined) {
-          const grantCheck = await this.verifyActiveGrants(record.projectCode, event.sender)
+          const grantCheck = await this.verifyActiveGrants(record.projectCode, matchedSender)
           if (!grantCheck.ok) {
             await this.appendAudit({
               actorTokenId: record.createdByTokenId,
@@ -1422,6 +1697,7 @@ export class CloudDeploymentStore {
    *
    * @param actor - Authenticated tenant admin.
    * @param input - Challenge ID, bot Open ID, recipient policy, group readability, and named approvers.
+   * @param hooks - Optional crash-injection hooks for testing commit-phase recovery.
    * @returns Committed route record and updated challenge status.
    */
   confirmGroupBinding(actor: AuthenticatedAdmin, input: {
@@ -1430,7 +1706,7 @@ export class CloudDeploymentStore {
     readonly recipientPolicy: z.infer<typeof feishuGroupRecipientPolicySchema>
     readonly groupReadable: boolean
     readonly approvers: readonly CloudAudiencePerson[]
-  }): Promise<{
+  }, hooks?: ActivationTestHooks): Promise<{
     readonly route: BoundFeishuGroupRoute
     readonly challenge: RedactedGroupBindingChallenge
   }> {
@@ -1441,6 +1717,33 @@ export class CloudDeploymentStore {
         throw new CloudDeploymentError('CHALLENGE_NOT_FOUND', 404, `Group binding challenge '${input.challengeId}' not found`)
       }
       this.assertTenantAndProject(actor, record.tenantId, record.projectCode)
+
+      const bindRequestId = `group-bind:${record.challengeId}`
+      const active = this.currentActiveState()
+      if (active.pendingActivation !== null) {
+        if (active.pendingActivation.activationRequestId === bindRequestId) {
+          const reconciled = await this.reconcilePendingActivationLocked(hooks)
+          const updatedChallenge = this.groupChallenges.get(record.challengeId) ?? record
+          const routeId = `${record.appId}:${record.capturedChatId ?? ''}`
+          const committedRoute = this.feishuRoutes.get(routeId)
+          if (reconciled.status === 'promoted_prepared' && committedRoute !== undefined) {
+            return { route: committedRoute, challenge: redactChallenge(updatedChallenge) }
+          }
+          throw new CloudDeploymentError(
+            'INGRESS_PREPARE_FAILED',
+            503,
+            `Interrupted group route binding '${bindRequestId}' could not be completed`,
+            { currentActiveRevisionId: reconciled.active.activeRevisionId, currentGeneration: reconciled.active.generation },
+          )
+        }
+        throw new CloudDeploymentError(
+          'ACTIVATION_IN_PROGRESS',
+          409,
+          `Another activation ('${active.pendingActivation.activationRequestId}') is pending reconciliation`,
+          { currentActiveRevisionId: active.activeRevisionId, currentGeneration: active.generation },
+        )
+      }
+
       if (record.status === 'expired') {
         throw new CloudDeploymentError('CHALLENGE_EXPIRED', 410, 'Group binding challenge expired before confirmation')
       }
@@ -1464,8 +1767,15 @@ export class CloudDeploymentStore {
           throw new CloudDeploymentError('GRANT_REVOKED', 403, grantCheck.reason ?? 'Authorized sender grant was revoked')
         }
       }
+      if (this.ingressCoordinator === undefined) {
+        throw new CloudDeploymentError(
+          'INGRESS_PREPARE_FAILED',
+          503,
+          'Cannot confirm a Feishu group route without an active ingress route coordinator',
+          { currentActiveRevisionId: active.activeRevisionId, currentGeneration: active.generation },
+        )
+      }
 
-      const active = this.currentActiveState()
       const revision = this.revisions.get(record.targetRevisionId)
       if (!revision) {
         throw new CloudDeploymentError('REVISION_NOT_FOUND', 404, `Target revision '${record.targetRevisionId}' is missing`)
@@ -1476,6 +1786,8 @@ export class CloudDeploymentStore {
       const route: BoundFeishuGroupRoute = {
         routeId,
         tenantId: record.tenantId,
+        feishuTenantId: record.authorizedSender.tenantId,
+        ...(this.defaultOperatorId !== undefined ? { operatorId: this.defaultOperatorId } : {}),
         appId: record.appId,
         projectCode: record.projectCode,
         revisionId: record.targetRevisionId,
@@ -1491,56 +1803,55 @@ export class CloudDeploymentStore {
         disabledAt: null,
       }
 
-      const bindRequestId = `group-bind:${record.challengeId}`
-      if (this.ingressCoordinator !== undefined) {
+      const pendingPrepare: PendingActivationRecord = {
+        activationRequestId: bindRequestId,
+        targetRevisionId: revision.revisionId,
+        expectedActiveRevisionId: active.activeRevisionId,
+        previousGeneration: active.generation,
+        targetGeneration: nextGeneration,
+        enableIngress: true,
+        kind: 'group_binding',
+        groupRoute: route,
+        groupChallengeId: record.challengeId,
+        actionName: 'feishu_group_binding_confirm',
+        phase: 'preparing_ingress',
+        startedAt: nowIso,
+        preparedAt: null,
+        actorTokenId: actor.tokenId,
+      }
+      await this.activeState.put('current', { ...active, pendingActivation: pendingPrepare, updatedAt: nowIso })
+
+      try {
         await this.ingressCoordinator.prepareRoute({
           requestId: bindRequestId,
           tenantId: record.tenantId,
-          revisionId: record.targetRevisionId,
+          revisionId: active.activeRevisionId,
           generation: nextGeneration,
           projectCode: record.projectCode,
           ingressEnabled: true,
           groupRoute: route,
         })
+      } catch (error) {
+        await this.handlePrepareFailureLocked(actor, revision, active, pendingPrepare, error, 'feishu_group_binding_confirm')
       }
 
-      await this.feishuRoutes.put(routeId, route)
-      const confirmedChallenge: GroupBindingChallengeRecord = {
+      const preparedAt = this.nowIso()
+      const preparedPending: PendingActivationRecord = {
+        ...pendingPrepare,
+        phase: 'ingress_prepared',
+        preparedAt,
+      }
+      await this.activeState.put('current', { ...active, pendingActivation: preparedPending, updatedAt: preparedAt })
+      if (hooks?.onAfterPrepareBeforeCommit !== undefined) {
+        await hooks.onAfterPrepareBeforeCommit()
+      }
+
+      await this.advancePendingActivationLocked(preparedPending, hooks)
+      const confirmedChallenge = this.groupChallenges.get(record.challengeId) ?? {
         ...record,
-        status: 'confirmed',
-        confirmedAt: nowIso,
+        status: 'confirmed' as const,
+        confirmedAt: this.nowIso(),
       }
-      await this.groupChallenges.put(record.challengeId, confirmedChallenge)
-      await this.revisions.put(revision.revisionId, { ...revision, ingressEnabled: true })
-      const updatedActive: ActiveDeploymentState = {
-        ...active,
-        generation: nextGeneration,
-        previousGeneration: active.generation,
-        updatedAt: nowIso,
-      }
-      await this.activeState.put('current', updatedActive)
-
-      if (this.ingressCoordinator !== undefined) {
-        await this.ingressCoordinator.commitRoute({
-          requestId: bindRequestId,
-          tenantId: record.tenantId,
-          revisionId: record.targetRevisionId,
-          generation: nextGeneration,
-          previousGeneration: active.generation,
-          ingressEnabled: true,
-          groupRoute: route,
-        })
-      }
-
-      await this.appendAudit({
-        actorTokenId: actor.tokenId,
-        action: 'feishu_group_binding_confirm',
-        tenantId: record.tenantId,
-        projectCode: record.projectCode,
-        revisionId: record.targetRevisionId,
-        outcome: 'ok',
-        detail: `Confirmed Feishu group route ${routeId} (policy: ${input.recipientPolicy}, approvers: ${input.approvers.length})`,
-      })
       return { route, challenge: redactChallenge(confirmedChallenge) }
     })
   }
@@ -1747,12 +2058,19 @@ export class CloudDeploymentStore {
 
     const nextGeneration = active.generation + 1
     const startedAt = this.nowIso()
+    const activeRouteForProject = this.activeRouteForProject(target.projectCode)
+    const effectiveGroupRoute = params.enableIngress ? activeRouteForProject : null
     const pendingPrepare: PendingActivationRecord = {
       activationRequestId: params.activationRequestId,
       targetRevisionId: target.revisionId,
       expectedActiveRevisionId: params.expectedActiveRevisionId,
+      previousGeneration: active.generation,
       targetGeneration: nextGeneration,
       enableIngress: params.enableIngress,
+      kind: 'revision_activation',
+      groupRoute: effectiveGroupRoute,
+      groupChallengeId: null,
+      actionName: params.actionName,
       phase: 'preparing_ingress',
       startedAt,
       preparedAt: null,
@@ -1761,7 +2079,6 @@ export class CloudDeploymentStore {
     await this.revisions.put(target.revisionId, { ...target, status: 'preparing_ingress', lastError: null })
     await this.activeState.put('current', { ...active, pendingActivation: pendingPrepare, updatedAt: startedAt })
 
-    const activeRouteForProject = this.activeRouteForProject(target.projectCode)
     if (this.ingressCoordinator !== undefined) {
       try {
         await this.ingressCoordinator.prepareRoute({
@@ -1771,31 +2088,10 @@ export class CloudDeploymentStore {
           generation: nextGeneration,
           projectCode: target.projectCode,
           ingressEnabled: params.enableIngress,
-          groupRoute: params.enableIngress ? activeRouteForProject : null,
+          groupRoute: effectiveGroupRoute,
         })
       } catch (error) {
-        const message = error instanceof Error ? error.message : 'Ingress durable preparation failed'
-        await this.revisions.put(target.revisionId, {
-          ...target,
-          status: target.activatedAt === null ? 'staged' : 'superseded',
-          lastError: message.slice(0, 512),
-        })
-        await this.activeState.put('current', { ...active, pendingActivation: null, updatedAt: this.nowIso() })
-        await this.appendAudit({
-          actorTokenId: actor.tokenId,
-          action: params.actionName,
-          tenantId: target.tenantId,
-          projectCode: target.projectCode,
-          revisionId: target.revisionId,
-          outcome: 'failed',
-          detail: `Ingress prepare failed; retained ${active.activeRevisionId} (${message.slice(0, 120)})`,
-        })
-        throw new CloudDeploymentError(
-          'INGRESS_PREPARE_FAILED',
-          503,
-          `Ingress did not acknowledge durable preparation; previous revision '${active.activeRevisionId}' remains active`,
-          { currentActiveRevisionId: active.activeRevisionId, currentGeneration: active.generation },
-        )
+        await this.handlePrepareFailureLocked(actor, target, active, pendingPrepare, error, params.actionName)
       }
     }
 
@@ -1812,92 +2108,218 @@ export class CloudDeploymentStore {
       await hooks.onAfterPrepareBeforeCommit()
     }
 
-    const committed = await this.finishPromotionCommitLocked(target, active, {
-      activationRequestId: params.activationRequestId,
-      targetGeneration: nextGeneration,
-      enableIngress: params.enableIngress,
-      actorTokenId: actor.tokenId,
-      actionName: params.actionName,
-    })
+    const committed = await this.advancePendingActivationLocked(preparedPending, hooks)
     return { ...committed, idempotentReplay: false }
   }
 
-  private async finishPromotionCommitLocked(
+  private async handlePrepareFailureLocked(
+    actor: AuthenticatedAdmin,
     target: DeploymentRevisionRecord,
     active: ActiveDeploymentState,
-    params: {
-      readonly activationRequestId: string
-      readonly targetGeneration: number
-      readonly enableIngress: boolean
-      readonly actorTokenId: string
-      readonly actionName: string
-    },
+    pendingPrepare: PendingActivationRecord,
+    error: unknown,
+    actionName: string,
+  ): Promise<never> {
+    const message = error instanceof Error ? error.message : 'Ingress durable preparation failed'
+    const ipcPhase = typeof error === 'object' && error !== null && 'phase' in error
+      ? error.phase
+      : undefined
+    let definiteUnprepared = ipcPhase === 'before_send'
+    let provenPrepared = false
+    if (!definiteUnprepared && this.ingressCoordinator !== undefined) {
+      try {
+        const inspected = await this.ingressCoordinator.inspectRequest(pendingPrepare.activationRequestId)
+        if (inspected.prepared || inspected.committed) {
+          provenPrepared = true
+        } else {
+          definiteUnprepared = true
+        }
+      } catch {
+        // Ingress is unreachable after sending prepare_route; keep pendingActivation durably for reconciliation.
+      }
+    }
+
+    if (definiteUnprepared) {
+      if ((pendingPrepare.kind ?? 'revision_activation') === 'revision_activation') {
+        await this.revisions.put(target.revisionId, {
+          ...target,
+          status: target.activatedAt === null ? 'staged' : 'superseded',
+          lastError: message.slice(0, 512),
+        })
+      }
+      await this.activeState.put('current', { ...active, pendingActivation: null, updatedAt: this.nowIso() })
+      await this.appendAudit({
+        actorTokenId: actor.tokenId,
+        action: actionName,
+        tenantId: target.tenantId,
+        projectCode: target.projectCode,
+        revisionId: target.revisionId,
+        outcome: 'failed',
+        detail: `Ingress prepare failed; retained ${active.activeRevisionId} (${message.slice(0, 120)})`,
+      })
+    } else if (provenPrepared) {
+      const preparedAt = this.nowIso()
+      const recoveredPending: PendingActivationRecord = {
+        ...pendingPrepare,
+        phase: 'ingress_prepared',
+        preparedAt,
+      }
+      if ((pendingPrepare.kind ?? 'revision_activation') === 'revision_activation') {
+        await this.revisions.put(target.revisionId, { ...target, status: 'ingress_prepared', lastError: message.slice(0, 512) })
+      }
+      await this.activeState.put('current', { ...active, pendingActivation: recoveredPending, updatedAt: preparedAt })
+    }
+
+    throw new CloudDeploymentError(
+      'INGRESS_PREPARE_FAILED',
+      503,
+      `Ingress did not acknowledge durable preparation; previous revision '${active.activeRevisionId}' remains active`,
+      { currentActiveRevisionId: active.activeRevisionId, currentGeneration: active.generation },
+    )
+  }
+
+  private async advancePendingActivationLocked(
+    initialPending: PendingActivationRecord,
+    hooks?: ActivationTestHooks,
   ): Promise<{
     readonly revision: DeploymentRevisionRecord
     readonly active: ActiveDeploymentState
   }> {
+    let pending = initialPending
+    const kind = pending.kind ?? 'revision_activation'
+    const target = this.revisions.get(pending.targetRevisionId)
+    if (!target) {
+      throw new Error(`Pending activation target revision '${pending.targetRevisionId}' is missing`)
+    }
+    const previousGeneration = pending.previousGeneration ?? Math.max(0, pending.targetGeneration - 1)
+    const effectiveGroupRoute = pending.groupRoute !== undefined
+      ? pending.groupRoute
+      : (pending.enableIngress ? this.activeRouteForProject(target.projectCode) : null)
+
+    if (pending.phase === 'ingress_prepared') {
+      if (kind === 'revision_activation' && target.snapshotVersion !== null) {
+        await writeCurrentSnapshotPointer(this.publishRoot, target.snapshotVersion)
+      }
+      pending = { ...pending, phase: 'pointer_written' }
+      const current = this.currentActiveState()
+      await this.activeState.put('current', { ...current, pendingActivation: pending, updatedAt: this.nowIso() })
+      if (hooks?.onAfterPointerBeforeLedger !== undefined) {
+        await hooks.onAfterPointerBeforeLedger()
+      }
+    }
+
+    if (pending.phase === 'pointer_written') {
+      const nowIso = this.nowIso()
+      const current = this.currentActiveState()
+      const ledgerPending: PendingActivationRecord = { ...pending, phase: 'ledger_committed' }
+      if (kind === 'group_binding') {
+        if (!effectiveGroupRoute) {
+          throw new Error(`Pending group binding '${pending.activationRequestId}' is missing its route payload`)
+        }
+        await this.feishuRoutes.put(effectiveGroupRoute.routeId, effectiveGroupRoute)
+        if (pending.groupChallengeId !== undefined && pending.groupChallengeId !== null) {
+          const existingChallenge = this.groupChallenges.get(pending.groupChallengeId)
+          if (existingChallenge) {
+            await this.groupChallenges.put(existingChallenge.challengeId, {
+              ...existingChallenge,
+              status: 'confirmed',
+              confirmedAt: existingChallenge.confirmedAt ?? nowIso,
+            })
+          }
+        }
+        await this.revisions.put(target.revisionId, { ...target, ingressEnabled: true })
+        await this.activeState.put('current', {
+          id: 'current',
+          tenantId: current.tenantId,
+          activeRevisionId: pending.expectedActiveRevisionId,
+          generation: pending.targetGeneration,
+          previousRevisionId: pending.expectedActiveRevisionId,
+          previousGeneration,
+          pendingActivation: ledgerPending,
+          updatedAt: nowIso,
+        })
+      } else {
+        const previousRev = this.revisions.get(pending.expectedActiveRevisionId)
+        if (previousRev !== undefined && previousRev.revisionId !== target.revisionId) {
+          await this.revisions.put(previousRev.revisionId, {
+            ...previousRev,
+            status: 'superseded',
+            supersededAt: previousRev.supersededAt ?? nowIso,
+          })
+        }
+        const promotedRev: DeploymentRevisionRecord = {
+          ...target,
+          status: 'active',
+          generation: pending.targetGeneration,
+          ingressEnabled: pending.enableIngress,
+          activatedAt: nowIso,
+          supersededAt: null,
+          lastActivationRequestId: pending.activationRequestId,
+          lastError: null,
+        }
+        await this.revisions.put(promotedRev.revisionId, promotedRev)
+        await this.activeState.put('current', {
+          id: 'current',
+          tenantId: current.tenantId,
+          activeRevisionId: promotedRev.revisionId,
+          generation: pending.targetGeneration,
+          previousRevisionId: pending.expectedActiveRevisionId,
+          previousGeneration,
+          pendingActivation: ledgerPending,
+          updatedAt: nowIso,
+        })
+      }
+      pending = ledgerPending
+      if (hooks?.onAfterLedgerBeforeIngressCommit !== undefined) {
+        await hooks.onAfterLedgerBeforeIngressCommit()
+      }
+    }
+
+    if (pending.phase === 'ledger_committed') {
+      if (this.ingressCoordinator !== undefined) {
+        const commitRevisionId = kind === 'group_binding' ? pending.expectedActiveRevisionId : target.revisionId
+        await this.ingressCoordinator.commitRoute({
+          requestId: pending.activationRequestId,
+          tenantId: target.tenantId,
+          revisionId: commitRevisionId,
+          generation: pending.targetGeneration,
+          previousGeneration,
+          ingressEnabled: pending.enableIngress,
+          groupRoute: effectiveGroupRoute,
+        })
+      }
+      pending = { ...pending, phase: 'ingress_committed' }
+      const current = this.currentActiveState()
+      await this.activeState.put('current', { ...current, pendingActivation: pending, updatedAt: this.nowIso() })
+      if (hooks?.onAfterIngressCommitBeforeClear !== undefined) {
+        await hooks.onAfterIngressCommitBeforeClear()
+      }
+    }
+
     const nowIso = this.nowIso()
-    if (target.snapshotVersion !== null) {
-      await writeCurrentSnapshotPointer(this.publishRoot, target.snapshotVersion)
-    }
-
-    const previousRev = this.revisions.get(active.activeRevisionId)
-    if (previousRev !== undefined && previousRev.revisionId !== target.revisionId) {
-      await this.revisions.put(previousRev.revisionId, {
-        ...previousRev,
-        status: 'superseded',
-        supersededAt: nowIso,
-      })
-    }
-
-    const promotedRev: DeploymentRevisionRecord = {
-      ...target,
-      status: 'active',
-      generation: params.targetGeneration,
-      ingressEnabled: params.enableIngress,
-      activatedAt: nowIso,
-      supersededAt: null,
-      lastActivationRequestId: params.activationRequestId,
-      lastError: null,
-    }
-    await this.revisions.put(promotedRev.revisionId, promotedRev)
-
-    const nextActive: ActiveDeploymentState = {
-      id: 'current',
-      tenantId: active.tenantId,
-      activeRevisionId: promotedRev.revisionId,
-      generation: params.targetGeneration,
-      previousRevisionId: active.activeRevisionId,
-      previousGeneration: active.generation,
+    const current = this.currentActiveState()
+    const finalActive: ActiveDeploymentState = {
+      ...current,
       pendingActivation: null,
       updatedAt: nowIso,
     }
-    await this.activeState.put('current', nextActive)
+    await this.activeState.put('current', finalActive)
 
-    const activeRoute = this.activeRouteForProject(promotedRev.projectCode)
-    if (this.ingressCoordinator !== undefined) {
-      await this.ingressCoordinator.commitRoute({
-        requestId: params.activationRequestId,
-        tenantId: promotedRev.tenantId,
-        revisionId: promotedRev.revisionId,
-        generation: params.targetGeneration,
-        previousGeneration: active.generation,
-        ingressEnabled: params.enableIngress,
-        groupRoute: params.enableIngress ? activeRoute : null,
-      })
-    }
-
+    const finalRev = this.revisions.get(finalActive.activeRevisionId) ?? target
+    const auditAction = pending.actionName ?? 'deployment_reconcile'
     await this.appendAudit({
-      actorTokenId: params.actorTokenId,
-      action: params.actionName,
-      tenantId: promotedRev.tenantId,
-      projectCode: promotedRev.projectCode,
-      revisionId: promotedRev.revisionId,
+      actorTokenId: pending.actorTokenId,
+      action: auditAction,
+      tenantId: finalRev.tenantId,
+      projectCode: finalRev.projectCode,
+      revisionId: finalRev.revisionId,
       outcome: 'ok',
-      detail: `Promoted ${promotedRev.revisionId} at generation ${params.targetGeneration} (previous: ${active.activeRevisionId}@${active.generation}, ingressEnabled=${String(params.enableIngress)})`,
+      detail: kind === 'group_binding' && effectiveGroupRoute !== null
+        ? `Confirmed Feishu group route ${effectiveGroupRoute.routeId} (policy: ${effectiveGroupRoute.recipientPolicy}, approvers: ${effectiveGroupRoute.approvers.length})`
+        : `Promoted ${finalRev.revisionId} at generation ${pending.targetGeneration} (previous: ${pending.expectedActiveRevisionId}@${previousGeneration}, ingressEnabled=${String(pending.enableIngress)})`,
     })
-    this.onActiveRevisionChanged?.(nextActive, promotedRev)
-    return { revision: promotedRev, active: nextActive }
+    this.onActiveRevisionChanged?.(finalActive, finalRev)
+    return { revision: finalRev, active: finalActive }
   }
 
   private activeRouteForProject(projectCode: string): BoundFeishuGroupRoute | null {

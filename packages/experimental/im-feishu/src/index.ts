@@ -97,6 +97,10 @@ export {
   type PingRequest,
   type PongResponse,
   type ErrorResponse,
+  groupBindingChallengeRequestSchema,
+  groupBindingChallengeResponseSchema,
+  type GroupBindingChallengeRequest,
+  type GroupBindingChallengeResponse,
   type IpcClientMessage,
   type IpcServerMessage,
   type TenantRuntimeIpcHandler,
@@ -107,6 +111,7 @@ export {
   type AgentSessionProvider,
   type TenantRuntimeConfig,
   type ChecklistFlowRuntimeHooks,
+  type PinnedSessionExecution,
 } from './runtime-service.ts'
 
 export {
@@ -646,6 +651,7 @@ export {
   CloudDeploymentError,
   CloudDeploymentStore,
   extractGroupChallengeCode,
+  resolvePublishedSeatAllowedTools,
   type AdminAuthRecord,
   type AdminTokenRecord,
   type DeploymentRevisionStatus,
@@ -656,6 +662,7 @@ export {
   type BoundFeishuGroupRoute,
   type CloudAuditLogEntry,
   type PinnedDeliveryRecord,
+  type PinnedManifestExecution,
   type CloudDeploymentErrorCode,
   type IngressRoutePrepareCommand,
   type IngressRouteCommitCommand,
@@ -690,6 +697,7 @@ export {
   ROUTE_IPC_PROTOCOL_VERSION,
   ingressDeploymentRouteDomainSpec,
   IngressDeploymentRouteStore,
+  IngressRouteIpcError,
   IngressRouteIpcServer,
   IngressRouteIpcClient,
   type IngressTenantRouteState,

@@ -9,7 +9,9 @@ import { createHash, X509Certificate } from 'node:crypto'
 import { chmod, mkdtemp, mkdir, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { setTimeout as delay } from 'node:timers/promises'
 import { Context } from '@deepseek-ai/cordis'
+import { EventDispatcher } from '@larksuiteoapi/node-sdk'
 import { mountAgentLoopTestDependencies } from '@deepseek-ai/dsh-agent-loop-testkit'
 import AgentLoop from '@deepseek-ai/dsh-agent-loop'
 import JsonlSessionPersistence from '@deepseek-ai/dsh-session-persistence-jsonl'
@@ -17,13 +19,16 @@ import CredentialsLocal from '@deepseek-ai/dsh-credentials-local'
 import Storage from '@deepseek-ai/dsh-storage'
 import * as StorageDomain from '@deepseek-ai/dsh-storage-domain'
 import * as StorageJson from '@deepseek-ai/dsh-storage-json'
-import { LlmAdapter, type StreamChunk } from '@deepseek-ai/dsh-llm'
+import { LlmAdapter, type GenerateOptions, type StreamChunk } from '@deepseek-ai/dsh-llm'
 import TypertRegistry from '@deepseek-ai/dsh-typert-registry'
 import { TypertGatewayService } from '@deepseek-ai/dsh-api-gateway'
 import { AssistantCatalog } from '@deepseek-ai/dsh-experimental-assistant-registry'
 import * as runtimePlugin from '@deepseek-ai/dsh-experimental-im-feishu/runtime'
+import * as ingressPlugin from '@deepseek-ai/dsh-experimental-im-feishu/ingress'
 import {
+  encodeOperatorBindingKey,
   STANDING_TEAM_DEFINITIONS,
+  TenantIpcClient,
   type VerifiedPerson,
 } from '@deepseek-ai/dsh-experimental-im-feishu'
 import type { DesktopImTransportDependencies } from '@deepseek-ai/dsh-experimental-im-feishu/desktop'
@@ -149,19 +154,27 @@ describe('DesktopIm end-to-end cloud publishing vertical slice (real AssistantCa
       storagesRoot: join(root, 'desktop-storages'),
     }
     const linuxStateDir = join(root, 'linux-state')
+    const linuxIngressDir = join(root, 'linux-ingress')
     const linuxSessionsDir = join(root, 'linux-sessions')
     const linuxCwd = join(root, 'linux-cwd')
     const workspaceDir = join(root, 'authored-workspace')
     const outsideDir = join(root, 'outside')
+    const linuxTenantSocket = join(root, 'linux-tenant.sock')
+    const linuxRouteSocket = join(root, 'linux-route.sock')
+    const CLOUD_BOT_OPEN_ID = 'ou_cloud_bot_1'
+    const CLOUD_GROUP_CHAT_ID = 'oc_cloud_group_99'
+    const OWNER_DM_CHAT_ID = 'oc_cloud_dm_owner'
     await Promise.all([
       mkdir(desktopPaths.storagesRoot, { recursive: true }),
       mkdir(linuxStateDir, { recursive: true, mode: 0o700 }),
+      mkdir(linuxIngressDir, { recursive: true, mode: 0o700 }),
       mkdir(linuxSessionsDir, { recursive: true }),
       mkdir(linuxCwd, { recursive: true }),
       mkdir(workspaceDir, { recursive: true }),
       mkdir(outsideDir, { recursive: true }),
     ])
     await chmod(linuxStateDir, 0o700)
+    await chmod(linuxIngressDir, 0o700)
     await chmod(linuxCwd, 0o700)
     await chmod(workspaceDir, 0o700)
     await writeFile(join(workspaceDir, 'guidelines.md'), '# Project Guidelines\nAlways verify facts.\n')
@@ -171,10 +184,128 @@ describe('DesktopIm end-to-end cloud publishing vertical slice (real AssistantCa
 
     const cert = await generateCert(root)
 
-    // Boot real Linux im-runtime Cordis plugin with separate Admin TLS 1.3 listener.
+    // Synthetic Feishu transport + HTTP API for Linux im-ingress (zero live platform calls).
+    const cloudSentMessages: Array<{ readonly chatId: string; readonly text: string }> = []
+    let cloudMembershipFetches = 0
+    const cloudDispatcher = new EventDispatcher({})
+    const cloudFeishuFetch: typeof fetch = (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      if (url.includes('/open-apis/auth/v3/tenant_access_token/internal')) {
+        return Promise.resolve(new Response(JSON.stringify({ code: 0, msg: 'ok', tenant_access_token: 'cloud-tok', expire: 3600 }), { status: 200 }))
+      }
+      if (url.includes(`/open-apis/im/v1/chats/${CLOUD_GROUP_CHAT_ID}/members`)) {
+        cloudMembershipFetches += 1
+        return Promise.resolve(new Response(JSON.stringify({
+          code: 0,
+          msg: 'ok',
+          data: {
+            items: [{ member_id_type: 'open_id', member_id: OWNER.value, tenant_key: OWNER.tenantId }],
+            has_more: false,
+            member_total: 1,
+          },
+        }), { status: 200 }))
+      }
+      if (url.includes(`/open-apis/im/v1/chats/${OWNER_DM_CHAT_ID}/members`)) {
+        return Promise.resolve(new Response(JSON.stringify({
+          code: 0,
+          msg: 'ok',
+          data: {
+            items: [{ member_id_type: 'open_id', member_id: OWNER.value, tenant_key: OWNER.tenantId }],
+            has_more: false,
+            member_total: 1,
+          },
+        }), { status: 200 }))
+      }
+      if (url.includes(`/open-apis/im/v1/chats/${OWNER_DM_CHAT_ID}`)) {
+        return Promise.resolve(new Response(JSON.stringify({
+          code: 0,
+          msg: 'ok',
+          data: { chat_mode: 'p2p', chat_type: 'private', tenant_key: OWNER.tenantId },
+        }), { status: 200 }))
+      }
+      if (url.includes('/open-apis/im/v1/messages')) {
+        const body = typeof init?.body === 'string' ? JSON.parse(init.body) as { receive_id?: string; content?: string } : {}
+        const parsedContent = typeof body.content === 'string' ? JSON.parse(body.content) as { text?: string } : {}
+        cloudSentMessages.push({ chatId: body.receive_id ?? '', text: parsedContent.text ?? '' })
+        return Promise.resolve(new Response(JSON.stringify({
+          code: 0,
+          msg: 'ok',
+          data: { message_id: `om_cloud_${cloudSentMessages.length}` },
+        }), { status: 200 }))
+      }
+      return Promise.resolve(new Response(JSON.stringify({ code: 0, msg: 'ok', data: {} }), { status: 200 }))
+    }
+
+    // Boot real Linux im-ingress Cordis plugin (owns IngressRouteIpcServer + IngressDeploymentRouteStore + FeishuTransport).
+    const linuxIngressCtx = new Context()
+    await linuxIngressCtx.plugin(Storage)
+    linuxIngressCtx.provide('appExit', () => { throw new Error('Unexpected cloud ingress exit') })
+    linuxIngressCtx.provide('appReady', { onReady: () => () => undefined })
+    await ingressPlugin.apply(linuxIngressCtx, {
+      stateDirectory: linuxIngressDir,
+      dispatchIntervalMs: 50,
+      channel: {
+        kind: 'feishu',
+        appId: OWNER.appId,
+        appSecret: 'cloud-fixture-secret',
+        botOpenId: CLOUD_BOT_OPEN_ID,
+      },
+      tenants: {
+        'tenant-org-1': {
+          socketPath: linuxTenantSocket,
+          routeIpcSocketPath: linuxRouteSocket,
+          defaultOperatorId: 'op-org-1',
+        },
+      },
+      operatorBindings: [{
+        provider: 'feishu',
+        appId: OWNER.appId,
+        tenantId: OWNER.tenantId,
+        chatId: OWNER_DM_CHAT_ID,
+        senderId: OWNER.value,
+        senderFamily: 'open_id',
+        bindingKey: encodeOperatorBindingKey('feishu', OWNER.appId, OWNER.tenantId, OWNER_DM_CHAT_ID, OWNER.value),
+        operatorId: 'op-org-1',
+        targetTenantId: 'tenant-org-1',
+        authorizedAt: new Date().toISOString(),
+        revokedAt: null,
+      }],
+    }, {
+      clientFactory: (targetTenantId, endpoint) => new TenantIpcClient({
+        socketPath: endpoint.socketPath,
+        ingressId: 'cloud-e2e-ingress',
+        targetTenantId,
+        workspaceId: linuxCwd,
+      }),
+      feishu: {
+        clientFactory: {
+          createWSClient: () => ({
+            start: () => Promise.resolve(),
+            close: () => undefined,
+            getConnectionStatus: () => ({ state: 'connected' }),
+          }),
+          createEventDispatcher: () => cloudDispatcher,
+        },
+        fetchFn: cloudFeishuFetch,
+      },
+    })
+
+    const cloudObservedPrompts: string[] = []
+    class CloudRuntimeAdapter extends LlmAdapter {
+      async *stream(options: GenerateOptions): AsyncIterable<StreamChunk> {
+        const text = options.messages.flatMap(m => m.content.flatMap(b => (b.type === 'text' ? [b.text] : []))).join('\n')
+        cloudObservedPrompts.push(text)
+        yield { type: 'block-start', index: 0, blockType: 'text' }
+        yield { type: 'text-delta', index: 0, text: 'CLOUD_E2E_GROUP_RESULT' }
+        yield { type: 'block-end', index: 0, block: { type: 'text', text: 'CLOUD_E2E_GROUP_RESULT' } }
+        yield { type: 'finish', reason: { kind: 'stop' } }
+      }
+    }
+
+    // Boot real Linux im-runtime Cordis plugin with separate Admin TLS 1.3 listener and ingress route IPC coordinator.
     const linuxCtx = new Context()
     await mountAgentLoopTestDependencies(linuxCtx)
-    linuxCtx.llm.registerAdapter(['deepseek-official'], new KeylessFixtureAdapter())
+    linuxCtx.llm.registerAdapter(['deepseek-official'], new CloudRuntimeAdapter())
     await linuxCtx.plugin(JsonlSessionPersistence, { root: linuxSessionsDir, compression: 'none' })
     await linuxCtx.plugin(AgentLoop, { agents: [] })
     await linuxCtx.plugin(Storage)
@@ -183,7 +314,7 @@ describe('DesktopIm end-to-end cloud publishing vertical slice (real AssistantCa
       operatorIds: ['op-org-1'],
       stateDirectory: linuxStateDir,
       cwd: linuxCwd,
-      socketPath: join(root, 'linux-tenant.sock'),
+      socketPath: linuxTenantSocket,
       resident: true,
       modelSelection: ROUTE,
       adminTls: {
@@ -196,6 +327,7 @@ describe('DesktopIm end-to-end cloud publishing vertical slice (real AssistantCa
         authorizedProjects: ['proj-ngo-1'],
         availableModelRoutes: [ROUTE],
         provisionedModelCredentialRefs: ['cred-deepseek-org1'],
+        ingressRouteSocketPath: linuxRouteSocket,
       },
     })
 
@@ -206,6 +338,7 @@ describe('DesktopIm end-to-end cloud publishing vertical slice (real AssistantCa
     let desktop = await bootDesktopWithCatalog(desktopPaths)
     cleanups.push(async () => {
       await desktop.dispose()
+      await linuxIngressCtx.fiber.dispose()
       await linuxCtx.fiber.dispose()
       await rm(root, { recursive: true, force: true })
     })
@@ -335,11 +468,19 @@ describe('DesktopIm end-to-end cloud publishing vertical slice (real AssistantCa
       sourceId: employee.id,
       workspaceDir,
       selectedRelativePaths: ['guidelines.md', 'metrics.md'],
+      groupReadablePaths: ['guidelines.md'],
       guidelinesFile: 'guidelines.md',
       projectCode: 'proj-ngo-1',
       defaultModelRoute: ROUTE,
       defaultModelCredentialRef: 'cred-deepseek-org1',
       stripLocalOnlyCapabilities: true,
+      desiredAudience: {
+        dmMode: 'verified_grant_only' as const,
+        groupReadable: true,
+        groupDeliveryPolicy: 'approved_snapshot_to_group' as const,
+        approvers: [{ ...OWNER, label: 'Pilot Owner' }],
+        readers: [{ ...OWNER, label: 'Pilot Owner' }],
+      },
     }
     const preflightOk = await invoke<CloudPreflightResult>('preflightCloudRelease', { input: remediatedInput })
     expect(preflightOk.validation.ok).toBe(true)
@@ -469,43 +610,97 @@ describe('DesktopIm end-to-end cloud publishing vertical slice (real AssistantCa
     })
     expect(startedBind.code).toMatch(/^OCTOPUS-GRP-/)
 
-    // Simulate Linux cloud ingress capturing the authenticated Feishu group @bot + code event.
-    const linuxDeploymentStore = linuxCtx.get('imCloudDeployment')
-    expect(linuxDeploymentStore).toBeDefined()
-    const captured = await linuxDeploymentStore!.consumeGroupBindingChallenge({
-      appId: OWNER.appId,
-      tenantId: OWNER.tenantId,
-      chatId: 'oc_cloud_group_99',
-      chatType: 'group',
-      sender: OWNER,
-      botMentioned: true,
-      text: `@_bot ${startedBind.code}`,
-      eventId: 'evt-cloud-bind-1',
-    })
-    expect(captured.matched).toBe(true)
+    // Feed a RAW Feishu wire `im.message.receive_v1` event through real EventDispatcher -> FeishuTransport
+    // -> normalizeFeishuMessage -> IngressService -> TenantIpcClient -> TenantIpcServer -> CloudDeploymentStore!
+    // (Never calls linuxDeploymentStore.consumeGroupBindingChallenge directly!)
+    await expect(cloudDispatcher.invoke({
+      schema: '2.0',
+      header: {
+        event_id: 'evt-cloud-bind-1',
+        event_type: 'im.message.receive_v1',
+        create_time: String(Date.now()),
+        app_id: OWNER.appId,
+        tenant_key: OWNER.tenantId,
+      },
+      event: {
+        sender: {
+          sender_type: 'user',
+          sender_id: { open_id: OWNER.value },
+        },
+        message: {
+          message_id: 'om_cloud_bind_1',
+          chat_id: CLOUD_GROUP_CHAT_ID,
+          chat_type: 'group',
+          message_type: 'text',
+          content: JSON.stringify({ text: `@_user_1 ${startedBind.code}` }),
+          mentions: [{ key: '@_user_1', id: { open_id: CLOUD_BOT_OPEN_ID }, name: 'CloudBot' }],
+        },
+      },
+    })).resolves.toMatchObject({ code: 0, msg: 'admitted' })
 
     const polled = await invoke<{ status: string; capturedChatId: string | null }>('getResidentGroupBindingStatus', {
       challengeId: startedBind.challenge.challengeId,
     })
     expect(polled.status).toBe('captured')
-    expect(polled.capturedChatId).toBe('oc_cloud_group_99')
+    expect(polled.capturedChatId).toBe(CLOUD_GROUP_CHAT_ID)
 
     const confirmed = await invoke<CloudGroupBindingConfirmResult>('confirmResidentGroupBinding', {
       input: {
         challengeId: startedBind.challenge.challengeId,
         appId: OWNER.appId,
-        botOpenId: 'ou_cloud_bot_1',
-        recipientPolicy: 'group_notice_and_dm',
-        groupReadable: false,
+        botOpenId: CLOUD_BOT_OPEN_ID,
+        recipientPolicy: 'approved_snapshot_to_group',
+        groupReadable: true,
         approvers: [{ ...OWNER, label: 'Pilot Owner' }],
       },
     })
-    expect(confirmed.route.chatId).toBe('oc_cloud_group_99')
+    expect(confirmed.route.chatId).toBe(CLOUD_GROUP_CHAT_ID)
     expect(confirmed.route.enabled).toBe(true)
+
+    // Listener ownership fail-closed guard: local Desktop MUST NOT re-enable the transferred App ID while cloud owns it!
+    await expect(invoke('setEnabled', { channel: 'feishu', enabled: true })).rejects.toThrow(/transferred to cloud|cloud/i)
+
+    // Exercise live membership refresh + real raw Feishu group delivery through shipped im-ingress -> im-runtime!
+    await linuxIngressCtx.imIngress.syncGroupAudience()
+    expect(cloudMembershipFetches).toBeGreaterThanOrEqual(1)
+    await expect(cloudDispatcher.invoke({
+      schema: '2.0',
+      header: {
+        event_id: 'evt-cloud-group-task-1',
+        event_type: 'im.message.receive_v1',
+        create_time: String(Date.now()),
+        app_id: OWNER.appId,
+        tenant_key: OWNER.tenantId,
+      },
+      event: {
+        sender: {
+          sender_type: 'user',
+          sender_id: { open_id: OWNER.value },
+        },
+        message: {
+          message_id: 'om_cloud_task_1',
+          chat_id: CLOUD_GROUP_CHAT_ID,
+          chat_type: 'group',
+          message_type: 'text',
+          content: JSON.stringify({ text: '@_user_1 生成本周项目汇报' }),
+          mentions: [{ key: '@_user_1', id: { open_id: CLOUD_BOT_OPEN_ID }, name: 'CloudBot' }],
+        },
+      },
+    })).resolves.toMatchObject({ code: 0, msg: 'admitted' })
+
+    for (let i = 0; i < 80; i++) {
+      await linuxIngressCtx.imIngress.pump()
+      if (cloudSentMessages.length > 0) break
+      await delay(25)
+    }
+    expect(cloudObservedPrompts.length).toBeGreaterThanOrEqual(1)
+    expect(cloudObservedPrompts[0]).toContain('先阅读 guidelines.md，再核对 metrics.md 输出汇报。')
+    expect(cloudObservedPrompts[0]).toContain('Always verify facts.')
+    expect(cloudSentMessages.some(m => m.chatId === CLOUD_GROUP_CHAT_ID && m.text.includes('CLOUD_E2E_GROUP_RESULT'))).toBe(true)
 
     const finalInspect = await invoke<CloudInspectResult>('inspectResidentService')
     expect(finalInspect.active.activeRevisionId).toBe('rev-1')
     expect(finalInspect.routes).toHaveLength(1)
-    expect(finalInspect.routes[0]?.chatId).toBe('oc_cloud_group_99')
+    expect(finalInspect.routes[0]?.chatId).toBe(CLOUD_GROUP_CHAT_ID)
   }, 25_000)
 })

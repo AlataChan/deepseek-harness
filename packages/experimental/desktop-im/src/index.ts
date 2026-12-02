@@ -385,6 +385,12 @@ export default class DesktopIm extends TypertRemoteService {
   @Remote
   async setEnabled(channel: ImChannel, enabled: boolean): Promise<ImSnapshot> {
     await this.ensureReady()
+    if (channel === 'feishu' && enabled) {
+      const snapshot = await this.controller('feishu').snapshot()
+      if (snapshot.config?.appId) {
+        await this.cloudPublishStore.assertLocalListenerAllowed(snapshot.config.appId)
+      }
+    }
     return this.controller(channel).setEnabled(enabled)
   }
 
@@ -409,6 +415,9 @@ export default class DesktopIm extends TypertRemoteService {
   @Remote
   async beginPairing(channel: ImChannel, input: BeginPairingInput): Promise<ImSnapshot> {
     await this.ensureReady()
+    if (channel === 'feishu') {
+      await this.cloudPublishStore.assertLocalListenerAllowed(input.appId)
+    }
     return this.controller(channel).beginPairing(input)
   }
 
@@ -728,6 +737,7 @@ export default class DesktopIm extends TypertRemoteService {
       await Promise.all([...this.controllers.values()].map(controller => controller.load().catch(() => {
         this.ctx.logger.error('Desktop IM channel settings could not be loaded')
       })))
+      await this.cloudPublishStore.reconcileTransferredLocalListener()
       this.bootstrapped = true
     } catch (error) {
       if (acquired !== undefined && !this.isClosed()) {

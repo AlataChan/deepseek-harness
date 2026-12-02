@@ -29158,7 +29158,7 @@
       "digest": "a40d12070f6f4a124f32fb3cc86e7857554702e32f0eda3080a25c4b9ac9b18c",
       "names": [],
       "sources": [
-        "packages/experimental/agent-team/src/types.ts:478"
+        "packages/experimental/agent-team/src/types.ts:482"
       ]
     },
     {
@@ -29650,7 +29650,7 @@
       "digest": "bd1c8bf6c1322c75dcc66d8020c3dc0b54e2a3b90ee571916fd326448800d206",
       "names": [],
       "sources": [
-        "packages/experimental/agent-team/src/types.ts:482"
+        "packages/experimental/agent-team/src/types.ts:486"
       ]
     },
     {
@@ -30199,7 +30199,7 @@
       "digest": "e949b39ec93240d3ecab242af8a122ef939b466f57aacd4de4df1f6669ba47d1",
       "names": [],
       "sources": [
-        "packages/experimental/agent-team/src/types.ts:480"
+        "packages/experimental/agent-team/src/types.ts:484"
       ]
     },
     {
@@ -30349,7 +30349,7 @@
       "digest": "f3d9a2a66cd1bb382c23a2964fbf771fd15ec14a08efbfd265bfbf76efd2592e",
       "names": [],
       "sources": [
-        "packages/experimental/agent-team/src/types.ts:476"
+        "packages/experimental/agent-team/src/types.ts:480"
       ]
     },
     {

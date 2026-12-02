@@ -14,6 +14,7 @@ import {
   type IngressDurableAcceptor,
 } from './types.ts'
 import { groupIntakeDecision, stripBoundBotMention, type RegisteredGroupRoute } from './group-mention.ts'
+import { extractGroupChallengeCode } from './cloud-deployment-store.ts'
 import { identifierFamilies } from './person-identity.ts'
 import type { GroupMembershipObservation } from './group-audience.ts'
 import {
@@ -76,6 +77,8 @@ export const feishuTransportConfigSchema = z.object({
   autoReconnect: z.boolean().default(true),
   pingTimeoutSeconds: z.number().int().positive().optional(),
   connectionStatusPollIntervalMs: z.number().int().min(1).max(5_000).default(10),
+  /** Optional exact open_id of this deployment's bot, required for pairing-only guided group binding challenges. */
+  botOpenId: z.string().min(1).optional(),
   /** Absent keeps every group ignored. Present admits only that chat's bound-bot mention. */
   projectGroup: z.object({
     appId: z.string().min(1),
@@ -147,6 +150,10 @@ export interface FeishuTransportDependencies {
   readonly clientFactory?: FeishuClientFactory | undefined
   readonly fetchFn?: HttpFetchFn | undefined
   readonly referenceTimeMs?: number | undefined
+  /** Optional dynamic resolver supplying committed bound group routes from ingress deployment route state. */
+  readonly resolveGroupRoute?: ((message: IncomingImMessage) => RegisteredGroupRoute | undefined) | undefined
+  /** When true, forwards normalized group messages carrying a single-use group binding code to ingress pairing-only intake. */
+  readonly allowGroupBindingChallenges?: boolean | undefined
 }
 
 /**
@@ -170,6 +177,8 @@ export class FeishuTransport {
   private readonly outboundClient: FeishuOutboundClient
   private readonly clientFactory: FeishuClientFactory | undefined
   private readonly referenceTimeMs: number | undefined
+  private readonly resolveGroupRoute: ((message: IncomingImMessage) => RegisteredGroupRoute | undefined) | undefined
+  private readonly allowGroupBindingChallenges: boolean
 
   private isStarted = false
   private isClosed = false
@@ -204,10 +213,15 @@ export class FeishuTransport {
     if (this.config.projectGroup && (this.config.projectGroup.appId !== this.config.appId)) {
       throw new Error('Project group app id must match the Feishu app')
     }
+    if (this.config.botOpenId && this.config.projectGroup && this.config.botOpenId !== this.config.projectGroup.botOpenId) {
+      throw new Error('Feishu botOpenId must match projectGroup.botOpenId')
+    }
     this.inboundAcceptor = inboundAcceptor
     this.cardAcceptor = cardAcceptor
     this.clientFactory = deps.clientFactory
     this.referenceTimeMs = deps.referenceTimeMs
+    this.resolveGroupRoute = deps.resolveGroupRoute
+    this.allowGroupBindingChallenges = deps.allowGroupBindingChallenges === true
 
     const outboundConfig: FeishuOutboundConfig = {
       appId: this.config.appId,
@@ -500,9 +514,20 @@ export class FeishuTransport {
       throw err
     }
 
-    const groupRoute: RegisteredGroupRoute | undefined = this.config.projectGroup
+    const groupRoute: RegisteredGroupRoute | undefined = this.resolveGroupRoute?.(normalized) ?? this.config.projectGroup
     const intake = groupIntakeDecision(normalized, groupRoute)
     if (intake === 'ignore') {
+      if (
+        normalized.chatType === 'group'
+        && this.allowGroupBindingChallenges
+        && extractGroupChallengeCode(normalized.text) !== undefined
+      ) {
+        const result: IngressAcceptResult = await this.inboundAcceptor.handleIncomingMessage(normalized)
+        return {
+          code: 0,
+          msg: result.duplicate ? 'duplicate_admitted' : 'admitted',
+        }
+      }
       return { code: 0, msg: `Ignored: group message in '${normalized.chatId}'` }
     }
     const admitted: IncomingImMessage = intake === 'admit' && groupRoute

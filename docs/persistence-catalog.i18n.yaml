@@ -258,17 +258,17 @@
   en: a640800a38b3c874
   zh: a640800a38b3c874
 /session-persistence-event-catalog/events/team/team-member-log-only:
-  en: e0c47b5f76315955
-  zh: 935288e8eefba40f
+  en: 0161b2350ae691a3
+  zh: 363e4567206efad7
 /session-persistence-event-catalog/events/team/team-message-delivered-log-only:
-  en: 833c92d6288152f4
-  zh: 1aa7178d74c364b5
+  en: 9b527ea4b3bc603f
+  zh: d4a897004eb59dad
 /session-persistence-event-catalog/events/team/team-message-queued-log-only:
-  en: dc56870b1b3c30f8
-  zh: 2dd16fd71e984c8b
+  en: e72a80865bc388c2
+  zh: cd488bd882cc2dcf
 /session-persistence-event-catalog/events/team/team-task-log-only:
-  en: bd401a18234bb47f
-  zh: f5e222f158de3cd1
+  en: 97ae3ed24bc32a14
+  zh: af58970081ccb747
 /session-persistence-event-catalog/events/todo:
   en: 308d4bb4b6b96e35
   zh: 308d4bb4b6b96e35
@@ -1596,8 +1596,8 @@
   en: 20528b6fa8972769
   zh: 1657913f4a65f179
 /session-persistence-event-catalog/resolved-persistence-types/attemptid-messageid-roundid-slotid:
-  en: 75c73845c16b4f58
-  zh: 5682e352c21ba27c
+  en: 6ff6beac3db4d273
+  zh: d05b6a830cdebb63
 /session-persistence-event-catalog/resolved-persistence-types/callid-files-turn:
   en: 5f4d3f66ed86a14d
   zh: 7c729360fa1279e6
@@ -2058,14 +2058,14 @@
   en: 5ae61c0dd7545eec
   zh: 0bc8ca95ffb1dd17
 /session-persistence-event-catalog/resolved-persistence-types/member-teamid-version:
-  en: 4d683b388d0e378c
-  zh: fabd2ccdbff55bfc
+  en: d8a9d68aa71c8460
+  zh: 8f8b2c44b23bf908
 /session-persistence-event-catalog/resolved-persistence-types/message-step-turn:
   en: dfc8460f622e86ef
   zh: e639668b706d7882
 /session-persistence-event-catalog/resolved-persistence-types/message-teamid-version:
-  en: 9dd7a515a6cd276e
-  zh: 57d50b358086138c
+  en: bd66a5aeaa77b40c
+  zh: 0d3e6bfaf9e86d20
 /session-persistence-event-catalog/resolved-persistence-types/mode-source:
   en: 3028b222670ce5ad
   zh: cae4c9437e560d61
@@ -2106,8 +2106,8 @@
   en: 5360af614fe753e3
   zh: 96427c489cc71de6
 /session-persistence-event-catalog/resolved-persistence-types/task-teamid-version:
-  en: 0689f95970a2304f
-  zh: 886d95070e12a9ee
+  en: d7818feedc999a7f
+  zh: 83fff50c1c8cbbdb
 /session-persistence-event-catalog/resolved-persistence-types/todos:
   en: 06e6c1837e2b5d50
   zh: 37cebfe3e41294ec

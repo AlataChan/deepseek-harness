@@ -1245,7 +1245,12 @@ export class TeamService extends TypertRemoteService {
     caller: Agent,
     request: {
       readonly squadId: InstitutionSquadId
-      readonly seats: readonly { readonly name: string; readonly provider: string; readonly model: string }[]
+      readonly seats: readonly {
+        readonly name: string
+        readonly provider: string
+        readonly model: string
+        readonly prompt?: string | undefined
+      }[]
       readonly onSeatSpawned?: (seat: { readonly name: string; readonly sessionId: string }) => Promise<void> | void
     },
   ): Promise<readonly { readonly name: string; readonly sessionId: string }[]> {
@@ -1267,10 +1272,13 @@ export class TeamService extends TypertRemoteService {
         spawned.push(entry)
         continue
       }
+      const seatPrompt = seat.prompt !== undefined && seat.prompt.trim() !== ''
+        ? `${standingSeatPrompt(squad, definition)}\n\nPublished seat instructions:\n${seat.prompt.trim()}`
+        : standingSeatPrompt(squad, definition)
       const result = await this.spawnTeammate(caller, {
         name: seat.name,
         description: `${definition.title}：${definition.duty}`,
-        prompt: [{ type: 'text', text: standingSeatPrompt(squad, definition) }],
+        prompt: [{ type: 'text', text: seatPrompt }],
         context: 'fresh',
         provider: this.institutionFreshProvider,
         agentOptions: { provider: seat.provider, model: seat.model },

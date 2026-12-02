@@ -133,11 +133,24 @@ Agent Teams service backed by the exact live Lead Session log.
 
 ```ts cordis-catalog
 /**
- * Return the baked-in squad when this Agent is that squad's standing Lead.
+ * Return the baked-in squad for a task or historical Lead Agent.
  * @param agent - exact live Agent.
- * @returns the squad, or `undefined` when this Session is not a standing Lead.
+ * @returns the squad, or `undefined` for an ordinary Agent.
  */
 standingSquadFor(agent: Agent): InstitutionSquadDefinition | undefined
+
+/**
+ * Register the host governance provider used to project adopted teams and authorize workspace-scoped operations.
+ * @param provider - governance provider implemented by assistant-registry.
+ * @returns disposer unregistering the provider when it is still active.
+ */
+registerInstitutionGovernance(provider: InstitutionGovernanceProvider): () => void
+
+/**
+ * Warm execution and descriptor projections once for unloaded teammates of this caller's Team.
+ * @param agent - exact live Team member.
+ */
+async warmColdProjections(agent: Agent): Promise<void>
 
 /**
  * Resolve one exact live Agent's Team role.
@@ -264,19 +277,27 @@ tryMembership(agent: Agent): TeamMembership | undefined
 @Remote('listInstitutionSquads') async remoteListInstitutionSquads(): Promise<InstitutionSquadView[]>
 
 /**
- * Persist one seat's provider/model in the institution catalog.
- * Already-spawned teammates keep the route recorded on their member snapshot.
- * @param request - squad, seat name, and optional route.
+ * List institution squads annotated with workspace authorization for the active project.
+ * @param request - optional active workspace identity.
+ * @returns detached squad rows with workspace/adoption governance fields.
+ */
+@Remote('listInstitutionSquadsForWorkspace') async remoteListInstitutionSquadsForWorkspace( request: { readonly workspaceId?: string }, ): Promise<InstitutionSquadView[]>
+
+/**
+ * Authorize and resolve the Lead Session for opening or dispatching a bound institution squad.
+ * Rejects cross-workspace, unverified-workspace, and repair-needed squads.
+ * @param request - target squad slug and optional caller workspace identity.
+ * @returns authorized Lead Session identity and canonical workspace path.
+ */
+@Remote('openInstitutionSquad') async remoteOpenInstitutionSquad(request: OpenInstitutionSquadRequest): Promise<OpenInstitutionSquadResult>
+
+/**
+ * Persist one seat's complete route or `follow_coordinator` mode in the institution catalog
+ * and propagate to any active adopted team.
+ * @param request - squad, seat name, mode/route, and optional caller workspace identity.
  * @returns the refreshed squad list.
  */
 @Remote('updateInstitutionSeat') async remoteUpdateInstitutionSeat(request: UpdateInstitutionSeatRequest): Promise<InstitutionSquadView[]>
-
-/**
- * Create a task with a new Lead and roster in the selected workspace or a private temporary directory.
- * @param request - squad and optional registered workspace.
- * @returns the new team session and provisioned roster.
- */
-@Remote('startInstitutionTask') async startInstitutionTask(request: StartInstitutionTaskRequest): Promise<EnsureInstitutionSquadResult>
 
 /**
  * Bind or continue the historical Lead and spawn any missing seats.
@@ -298,9 +319,25 @@ tryMembership(agent: Agent): TeamMembership | undefined
 
 /**
  * List institution squads after dropping Lead bindings whose Sessions are gone.
+ * Reads persisted/cold projections without mutating sessions or calling models.
+ * @param workspaceId - optional active workspace identifier for host authorization flags.
  * @returns detached squad rows in product order.
  */
-async listInstitutionSquads(): Promise<InstitutionSquadView[]>
+async listInstitutionSquads(workspaceId?: string): Promise<InstitutionSquadView[]>
+
+/**
+ * Authorize and return the bound Lead Session for opening or dispatching an institution squad.
+ * @param request - target squad slug and optional caller workspace identifier.
+ * @returns authorized Lead Session identity and workspace path.
+ */
+async openInstitutionSquad(request: OpenInstitutionSquadRequest): Promise<OpenInstitutionSquadResult>
+
+/**
+ * Create a task with a new Lead and roster in the selected workspace or a private temporary directory.
+ * @param request - squad and optional registered workspace.
+ * @returns the new team session and provisioned roster.
+ */
+@Remote('startInstitutionTask') async startInstitutionTask(request: StartInstitutionTaskRequest): Promise<EnsureInstitutionSquadResult>
 
 /**
  * Execute an operation inside the serialized institution catalog write chain.
@@ -317,8 +354,10 @@ async readInstitutionCatalog(): Promise<InstitutionCatalogFile>
 
 /**
  * Bind the caller as the standing Lead and spawn seats that are not yet on the roster.
+ * Refuses rebinding when another live/persisted Lead already owns the squad or the caller owns a different squad,
+ * and enforces workspace consistency.
  * @param caller - exact live Lead Agent.
- * @param request - squad slug and optional seat-route overrides.
+ * @param request - squad slug and optional workspace/seat-route constraints.
  * @returns the bound Session and roster.
  */
 async ensureInstitutionSquad(caller: Agent, request: EnsureInstitutionSquadRequest): Promise<EnsureInstitutionSquadResult>
@@ -330,7 +369,7 @@ async ensureInstitutionSquad(caller: Agent, request: EnsureInstitutionSquadReque
  * @param request - squad, reserved seat routes, and optional per-seat progress callback.
  * @returns Seat names and the session ids the harness assigned.
  */
-async provisionReservedRoster( caller: Agent, request: { readonly squadId: InstitutionSquadId readonly seats: readonly { readonly name: string; readonly provider: string; readonly model: string }[] readonly onSeatSpawned?: (seat: { readonly name: string; readonly sessionId: string }) => Promise<void> | void }, ): Promise<readonly { readonly name: string; readonly sessionId: string }[]>
+async provisionReservedRoster( caller: Agent, request: { readonly squadId: InstitutionSquadId readonly seats: readonly { readonly name: string readonly provider: string readonly model: string readonly prompt?: string | undefined }[] readonly onSeatSpawned?: (seat: { readonly name: string; readonly sessionId: string }) => Promise<void> | void }, ): Promise<readonly { readonly name: string; readonly sessionId: string }[]>
 
 /**
  * Project one task's Team room without loading, resuming, or mutating an unloaded Lead session.
@@ -421,12 +460,45 @@ getSeatBySessionSync(sessionId: SessionId | string): TeamSeat | undefined
 getTeamIdBySessionSync(sessionId: SessionId | string): TeamDefinitionId | undefined
 
 /**
- * Resolves the effective route for a session according to the frozen precedence:
- * explicit conversation override -> seat override -> profile default.
+ * Resolves the effective route for a session according to precedence:
+ * explicit conversation override -> seat mode (`fixed` | `follow_coordinator` | `profile`) -> profile default.
+ * Never silently falls back across missing/incomplete routes when `fixed` or `follow_coordinator` is active.
  * @param sessionId - session identifier.
  * @returns resolved route snapshot with source revisions, or undefined.
  */
 resolveEffectiveRoute(sessionId: SessionId | string): CapturedRoute | undefined
+
+/**
+ * Resolve the coordinator's current effective route for `follow_coordinator` seats.
+ * Checks conversation/explicit Lead session selection -> live Lead Agent options ->
+ * coordinator seat override -> coordinator profile default -> cached persisted Lead route.
+ * @param team - standing team definition whose coordinator route is resolved.
+ * @returns resolved model route selection, or `undefined` when unavailable.
+ */
+resolveCoordinatorRoute(team: TeamDefinition): AssistantModelSelection | undefined
+
+/**
+ * Synchronize loaded idle `follow_coordinator` seats after a Lead or coordinator route change.
+ * @param teamId - team identifier whose following seats should refresh.
+ */
+syncFollowCoordinatorSeats(teamId: TeamDefinitionId): void
+
+/**
+ * Verify before executing a step that an assistant-bound session has a complete, available route
+ * matching its resolved/pinned selection. Never permits silent fallback.
+ * @param sessionId - target session identifier.
+ * @param _step - current step number within the turn.
+ * @param modelSelection - selection captured by agent-loop for this step.
+ * @param signal - step cancellation signal.
+ */
+async verifyStepRoute( sessionId: SessionId | string, _step: number, modelSelection: { readonly provider: string; readonly model: string }, signal?: AbortSignal, ): Promise<void>
+
+/**
+ * Verify at LLM request time that the resolved call configuration still matches the turn's expected route.
+ * @param sessionId - target session identifier.
+ * @param resolved - resolved call configuration passed downstream.
+ */
+verifyRequestRoute(sessionId: SessionId | string, resolved: { readonly provider: string; readonly model: string }): void
 
 /**
  * Stores the captured route snapshot for an in-flight request.
@@ -854,12 +926,14 @@ async provisionTeam( teamId: TeamDefinitionId, options?: { signal?: AbortSignal 
 
 /**
  * Dispatch a user prompt to a team's coordinator following coordinator-first dispatch.
+ * Blocks un-adopted/partial teams, repair-needed teams, and cross-workspace dispatch attempts.
  * @param teamId - team definition identifier.
  * @param request - prompt request.
  * @param signal - optional cancellation signal.
+ * @param workspaceOptions - optional caller workspace verification fields.
  * @returns prompt execution result.
  */
-async dispatchCoordinator(teamId: TeamDefinitionId, request: SessionPromptRequest, signal?: AbortSignal): Promise<SessionPromptValue>
+async dispatchCoordinator( teamId: TeamDefinitionId, request: SessionPromptRequest, signal?: AbortSignal, workspaceOptions?: { readonly workspaceId?: string | undefined; readonly workspacePath?: string | undefined }, ): Promise<SessionPromptValue>
 
 /**
  * List all non-archived assistant profiles through the generated Remote API.
@@ -897,7 +971,7 @@ async dispatchCoordinator(teamId: TeamDefinitionId, request: SessionPromptReques
  * @param options - seat fields to update; `modelOverride: null` clears the override to inherit.
  * @returns updated team seat.
  */
-@Remote('updateSeat') async remoteUpdateSeat( id: TeamSeatId, options: { readonly duty?: string | undefined; readonly modelOverride?: AssistantModelSelection | null | undefined }, ): Promise<TeamSeat>
+@Remote('updateSeat') async remoteUpdateSeat( id: TeamSeatId, options: { readonly duty?: string | undefined readonly routeMode?: TeamSeatRouteMode | null | undefined readonly modelOverride?: AssistantModelSelection | null | undefined }, ): Promise<TeamSeat>
 
 /**
  * Soft-archive an assistant profile through the generated Remote API.
@@ -1064,14 +1138,27 @@ listAdoptionsSync(): readonly InstitutionAdoptionRecord[]
 @Remote('institution_adoption_list') listAdoptions(): Promise<readonly InstitutionAdoptionRecord[]>
 
 /**
- * Adopt an existing institution squad into a managed team definition.
- * Runs within the legacy catalog's serialized write chain to coordinate with legacy writers.
- * Validates lead existence, child parent pointers, and continuable descriptors.
- * Requires repair if bindings diverge or a child is unreadable.
- * @param options - adoption parameters.
- * @returns committed adoption record and created team definition.
+ * Stage 0 read-only inspection of all three baked-in institution squads.
+ * Never starts or resumes sessions, writes session logs, or invokes models.
+ * @returns per-squad inspection reports with classifications and route evidence.
  */
-@Remote('institution_adoption_adopt') async adoptInstitutionSquad( options: AdoptInstitutionSquadOptions, ): Promise<{ adoption: InstitutionAdoptionRecord; team: TeamDefinition }>
+@Remote('institution_squads_inspect') async inspectInstitutionSquads(): Promise<readonly InstitutionSquadInspection[]>
+
+/**
+ * Public RPC entrypoint for adopting an institution squad.
+ * Requires explicit registered workspace identity matching the squad's Lead session before mutation.
+ * @param options - adoption parameters including caller `expectedWorkspaceId`.
+ * @returns committed adoption record and created/recovered team definition.
+ */
+@Remote('institution_adoption_adopt') async remoteAdoptInstitutionSquad( options: AdoptInstitutionSquadOptions, ): Promise<{ adoption: InstitutionAdoptionRecord; team: TeamDefinition }>
+
+/**
+ * Trusted internal adoption helper allowing headless/test fixtures without registered workspaces
+ * while validating child routes, workspace consistency, and explicit workspace constraints when supplied.
+ * @param options - adoption parameters and optional crash hook for fault-injection tests.
+ * @returns committed adoption record and created/recovered team definition.
+ */
+async adoptInstitutionSquad( options: InternalAdoptInstitutionSquadOptions, ): Promise<{ adoption: InstitutionAdoptionRecord; team: TeamDefinition }>
 
 /**
  * Validate an existing adoption record against the current legacy institution catalog.
@@ -1082,14 +1169,22 @@ listAdoptionsSync(): readonly InstitutionAdoptionRecord[]
 @Remote('institution_adoption_validate') async validateAdoptionState(squadId: 'document' | 'case' | 'comms'): Promise<InstitutionAdoptionRecord>
 
 /**
- * Repair an adopted institution squad whose binding or child sessions diverged.
+ * Public RPC entrypoint for repairing a diverged or partial institution squad adoption.
+ * Requires explicit registered workspace identity matching both the Lead session and bound team before mutation.
+ * @param options - repair parameters including caller `expectedWorkspaceId`.
+ * @returns repaired adoption record.
+ */
+@Remote('institution_adoption_repair') async remoteRepairInstitutionAdoption(options: RepairInstitutionAdoptionOptions): Promise<InstitutionAdoptionRecord>
+
+/**
+ * Trusted internal repair helper for a diverged or partial institution squad adoption.
  * Runs inside the legacy catalog's serialized write chain, re-validates the repaired lead and every
  * child descriptor, and re-reads the legacy binding after its write: a concurrent legacy writer that
  * moves the lead again leaves the record in 'repair_needed' instead of silently diverging.
  * @param options - repair options.
  * @returns repaired adoption record.
  */
-@Remote('institution_adoption_repair') async repairInstitutionAdoption(options: RepairInstitutionAdoptionOptions): Promise<InstitutionAdoptionRecord>
+async repairInstitutionAdoption(options: RepairInstitutionAdoptionOptions): Promise<InstitutionAdoptionRecord>
 
 /**
  * Provision a team into runtime sessions through the generated Remote API.
@@ -1102,9 +1197,10 @@ listAdoptionsSync(): readonly InstitutionAdoptionRecord[]
  * Dispatch a user prompt to a team's coordinator through the generated Remote API.
  * @param teamId - team definition identifier.
  * @param request - session prompt request.
+ * @param workspaceOptions - optional caller workspace verification fields.
  * @returns prompt execution result.
  */
-@Remote('dispatchCoordinator') async remoteDispatchCoordinator(teamId: TeamDefinitionId, request: SessionPromptRequest): Promise<SessionPromptValue>
+@Remote('dispatchCoordinator') async remoteDispatchCoordinator( teamId: TeamDefinitionId, request: SessionPromptRequest, workspaceOptions?: { readonly workspaceId?: string | undefined; readonly workspacePath?: string | undefined }, ): Promise<SessionPromptValue>
 
 /**
  * Save a persistent memory entry for a profile or team scope.
@@ -1520,6 +1616,52 @@ async dispose(): Promise<void>
 Types: [LlmCallConfig](llm-streaming.md) · [ModelSelection](core.md) · [Session](session.md) · [SessionId](core.md) · [SessionPersistence](persistence.md) · [SessionPromptRequest](session.md) · [SessionPromptValue](session.md) · [UserMessage](session.md)
 
 Source: [`packages/experimental/assistant-registry/src/index.ts`](../../packages/experimental/assistant-registry/src/index.ts)
+
+<a id="ctxdesktopproductlibrary--desktopproductlibrary"></a>
+
+### `ctx.desktopProductLibrary` — `DesktopProductLibrary`
+
+`productLibrary` Remote namespace; active only in the desktop composition (`desktopStartup`).
+
+```ts cordis-catalog
+/**
+ * Run one named Product Library operation against the pinned Open Artifact Host route.
+ * Enforces `timeoutMs` and caller cancellation across waiting for headers, reading/disposing
+ * the body, and local viewer handoff even when the route ignores `Request.signal`. Late route
+ * answers are discarded without delivering success or opening a viewer. Mutating operations
+ * are never auto-retried, and a timeout or cancellation does not imply the daemon rolled back
+ * a write it already accepted before cutoff.
+ * @param request - operation and its operation-specific fields.
+ * @param signal - Client cancellation or Remote contribution disposal.
+ * @returns the route status, content type and bounded body.
+ */
+@Remote async request(request: ProductLibraryRequest, signal: AbortSignal): Promise<ProductLibraryResponse>
+```
+
+Source: [`packages/experimental/desktop-product-library/src/index.ts`](../../packages/experimental/desktop-product-library/src/index.ts)
+
+<a id="agent-teams-events"></a>
+
+### `agent-teams/*` events
+
+<a id="agent-teamsprofile-appearance--bail"></a>
+
+#### `agent-teams/profile-appearance` — bail
+
+Resolve the optional profile appearance for a Team member shown in the client.
+
+```ts cordis-catalog
+/**
+ * Resolve the optional profile appearance for a Team member shown in the client.
+ * @mode bail
+ * @param id - member Session identity.
+ */
+'agent-teams/profile-appearance'(id: SessionId): TeamProfileAppearance | undefined
+```
+
+Types: [SessionId](core.md)
+
+Source: [`packages/experimental/agent-team/src/index.ts`](../../packages/experimental/agent-team/src/index.ts)
 <!-- END GENERATED cordis-surface -->
 
 `ComposerPredictionContext` contains the successful completed turn event sequence (`asOfSeq`) and at most ten user/assistant text blocks (`recentTexts`), each limited to 500 characters. The Host prepares this value for an eligible persistent-assistant composer; the Client does not derive turn identity from draft revisions. Auxiliary request and outcome events retain the exact model input and deduplicated billing without creating a conversation turn.

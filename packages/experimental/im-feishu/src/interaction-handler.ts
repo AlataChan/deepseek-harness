@@ -7,7 +7,8 @@ import type { TenantRuntimeService } from './runtime-service.ts'
 import type { TenantRuntimeIpcHandler, SubmitDeliveryRequest, GetDeliveryRequest, CancelDeliveryRequest, GetApprovalContextRequest,
   RouteCommandRequest, RouteCommandResponse, AuthorizeResultRequest, AuthorizeResultResponse,
   SyncGroupAudienceRequest, SyncGroupAudienceResponse,
-  SettleResultRequest, SettleResultResponse } from './ipc.ts'
+  SettleResultRequest, SettleResultResponse,
+  GroupBindingChallengeRequest, GroupBindingChallengeResponse } from './ipc.ts'
 import type { ListInteractionsRequest, ListInteractionsResponse, AnswerInteractionRequest, AnswerInteractionResponse } from './interaction-protocol.ts'
 import type { PublicationActionRequest, PublicationActionResponse } from './publication-protocol.ts'
 
@@ -42,6 +43,9 @@ export class TenantInteractionHandler implements TenantRuntimeIpcHandler {
   handleGetApprovalContext(request: GetApprovalContextRequest) { return this.runtime.handleGetApprovalContext(request) }
   handlePublicationAction(request: PublicationActionRequest): Promise<PublicationActionResponse> {
     return this.runtime.handlePublicationAction(request)
+  }
+  handleGroupBindingChallenge(request: GroupBindingChallengeRequest): Promise<GroupBindingChallengeResponse> {
+    return this.runtime.handleGroupBindingChallenge(request)
   }
   handleClientDisconnected() { return this.runtime.handleClientDisconnected() }
 

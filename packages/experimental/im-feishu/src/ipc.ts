@@ -29,6 +29,7 @@ import {
 } from './publication-protocol.ts'
 import { groupMembershipObservationSchema, type GroupMembershipObservation } from './group-audience.ts'
 import { dispatchTargetSchema } from './dispatch-target.ts'
+import { identifierFamilies } from './person-identity.ts'
 
 
 /** Format protocol version for Unix domain socket IPC framing. */
@@ -271,6 +272,35 @@ export const settleResultRequestSchema = z.object({
 export type SettleResultRequest = z.infer<typeof settleResultRequestSchema>
 
 /**
+ * Authenticated Feishu group binding challenge forwarded from ingress to the tenant runtime.
+ */
+export const groupBindingChallengeRequestSchema = z.object({
+  id: z.string().min(1),
+  type: z.literal('group_binding_challenge'),
+  appId: z.string().min(1),
+  tenantId: z.string().min(1),
+  chatId: z.string().min(1),
+  chatType: z.enum(['p2p', 'group']),
+  sender: z.object({
+    provider: z.literal('feishu'),
+    appId: z.string().min(1),
+    tenantId: z.string().min(1),
+    family: z.enum(identifierFamilies),
+    value: z.string().min(1),
+  }).strict(),
+  senderIds: z.object({
+    open_id: z.string().min(1).optional(),
+    user_id: z.string().min(1).optional(),
+    union_id: z.string().min(1).optional(),
+  }).strict().optional(),
+  botMentioned: z.boolean(),
+  text: z.string(),
+  eventId: z.string().min(1),
+}).strict()
+/** Group binding challenge consumption request sent over tenant IPC. */
+export type GroupBindingChallengeRequest = z.infer<typeof groupBindingChallengeRequestSchema>
+
+/**
  * Discriminated union schema validating any incoming client request message.
  */
 export const ipcClientMessageSchema = z.discriminatedUnion('type', [
@@ -287,6 +317,7 @@ export const ipcClientMessageSchema = z.discriminatedUnion('type', [
   listInteractionsRequestSchema,
   answerInteractionRequestSchema,
   publicationActionRequestSchema,
+  groupBindingChallengeRequestSchema,
 ])
 /** Accepted client protocol messages. */
 export type IpcClientMessage = z.infer<typeof ipcClientMessageSchema>
@@ -500,6 +531,17 @@ export const errorResponseSchema = z.object({
 /** Correlated protocol or operation failure. */
 export type ErrorResponse = z.infer<typeof errorResponseSchema>
 
+/** Result of matching an inbound Feishu group binding challenge on the tenant runtime. */
+export const groupBindingChallengeResponseSchema = z.object({
+  id: z.string().min(1),
+  type: z.literal('group_binding_challenge_ack'),
+  matched: z.boolean(),
+  challengeId: z.string().min(1).optional(),
+  reason: z.string().optional(),
+}).strict()
+/** Acknowledgement of a group binding challenge attempt. */
+export type GroupBindingChallengeResponse = z.infer<typeof groupBindingChallengeResponseSchema>
+
 /**
  * Discriminated union schema validating any incoming server response message.
  */
@@ -518,6 +560,7 @@ export const ipcServerMessageSchema = z.discriminatedUnion('type', [
   listInteractionsResponseSchema,
   answerInteractionResponseSchema,
   publicationActionResponseSchema,
+  groupBindingChallengeResponseSchema,
 ])
 /** Accepted server protocol messages. */
 export type IpcServerMessage = z.infer<typeof ipcServerMessageSchema>
@@ -881,6 +924,8 @@ export interface TenantRuntimeIpcHandler {
   handleAnswerInteraction?(request: AnswerInteractionRequest): Promise<AnswerInteractionResponse>
   /** Handle a Stage 3 widened text publication operation when explicitly configured. */
   handlePublicationAction?(request: PublicationActionRequest): Promise<PublicationActionResponse>
+  /** Consume an authenticated Feishu group binding challenge when cloud deployment is enabled. */
+  handleGroupBindingChallenge?(request: GroupBindingChallengeRequest): Promise<GroupBindingChallengeResponse>
 
 }
 
@@ -1251,6 +1296,18 @@ export class TenantIpcSession {
           case 'publication_action':
             if (!this.handler.handlePublicationAction) throw new Error('Stage 3 widened text publication is not configured')
             reply = await withTimeout(this.handler.handlePublicationAction(msg), this.operationTimeoutMs, timeoutErr)
+            break
+          case 'group_binding_challenge':
+            if (!this.handler.handleGroupBindingChallenge) {
+              reply = {
+                id: msg.id,
+                type: 'group_binding_challenge_ack',
+                matched: false,
+                reason: 'Group binding challenge handler is unavailable',
+              }
+              break
+            }
+            reply = await withTimeout(this.handler.handleGroupBindingChallenge(msg), this.operationTimeoutMs, timeoutErr)
             break
           case 'get_approval_context': {
             const rawReply = await withTimeout(this.handler.handleGetApprovalContext(msg), this.operationTimeoutMs, timeoutErr)
@@ -1912,6 +1969,7 @@ export class TenantIpcClient {
       readonly quotedMessageId?: string | undefined
       readonly quotedDeliveryKey?: string | undefined
       readonly groupAudience?: GroupMembershipObservation | undefined
+      readonly deploymentGeneration?: number | undefined
     },
     timeoutMs?: number,
   ): Promise<SubmitDeliveryResponse> {
@@ -1927,6 +1985,7 @@ export class TenantIpcClient {
       ...(params.quotedMessageId !== undefined ? { quotedMessageId: params.quotedMessageId } : {}),
       ...(params.quotedDeliveryKey !== undefined ? { quotedDeliveryKey: params.quotedDeliveryKey } : {}),
       ...(params.groupAudience !== undefined ? { groupAudience: params.groupAudience } : {}),
+      ...(params.deploymentGeneration !== undefined ? { deploymentGeneration: params.deploymentGeneration } : {}),
     }
     return this.sendRequest<SubmitDeliveryResponse>(req, 'submit_delivery_ack', timeoutMs)
   }
@@ -1964,6 +2023,39 @@ export class TenantIpcClient {
       ...(params.groupAudience !== undefined ? { groupAudience: params.groupAudience } : {}),
     }
     return this.sendRequest<AuthorizeResultResponse>(req, 'authorize_result_ack')
+  }
+
+  /**
+   * Forward an authenticated Feishu group binding challenge event to the tenant runtime for atomic verification.
+   *
+   * @param params - Normalized Feishu group message fields and verified bound-bot mention flag.
+   * @returns Whether the challenge matched a pending single-use binding request.
+   */
+  consumeGroupBindingChallenge(params: {
+    readonly appId: string
+    readonly tenantId: string
+    readonly chatId: string
+    readonly chatType: 'p2p' | 'group'
+    readonly sender: GroupBindingChallengeRequest['sender']
+    readonly senderIds?: GroupBindingChallengeRequest['senderIds']
+    readonly botMentioned: boolean
+    readonly text: string
+    readonly eventId: string
+  }): Promise<GroupBindingChallengeResponse> {
+    const req: GroupBindingChallengeRequest = {
+      id: randomUUID(),
+      type: 'group_binding_challenge',
+      appId: params.appId,
+      tenantId: params.tenantId,
+      chatId: params.chatId,
+      chatType: params.chatType,
+      sender: params.sender,
+      ...(params.senderIds !== undefined ? { senderIds: params.senderIds } : {}),
+      botMentioned: params.botMentioned,
+      text: params.text,
+      eventId: params.eventId,
+    }
+    return this.sendRequest<GroupBindingChallengeResponse>(req, 'group_binding_challenge_ack')
   }
 
   /**

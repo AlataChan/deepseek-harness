@@ -520,6 +520,81 @@ export class CloudPublishStore {
   }
 
   /**
+   * Verify that starting or pairing a local Desktop Feishu listener for `appId` will not conflict
+   * with an App ID transferred to the cloud resident service. Fails closed when transfer intent
+   * exists and confirmed cloud shutdown cannot be proven.
+   *
+   * @param appId - Feishu App ID the local listener intends to start or pair with.
+   * @returns Resolution when local ownership is permitted; throws `desktopIm/cloud-ownership-active` otherwise.
+   */
+  assertLocalListenerAllowed(appId: string): Promise<void> {
+    return this.mutate(async () => {
+      const trimmed = appId.trim()
+      if (trimmed === '') return
+      const transfer = this.state.transferredApps[trimmed]
+      if (transfer === undefined) return
+      // Reversing a cloud transfer requires live confirmation that the cloud service has no enabled route for this App ID.
+      if (!this.client || this.state.tokenId === undefined) {
+        throw new RemoteError(
+          'desktopIm/cloud-ownership-active',
+          `Feishu App ID '${trimmed}' was transferred to the cloud resident service; confirm cloud shutdown before enabling a local listener.`,
+          {},
+        )
+      }
+      const token = await this.owner.getAdminToken()
+      if (!token || token.trim() === '') {
+        throw new RemoteError(
+          'desktopIm/cloud-ownership-active',
+          `Feishu App ID '${trimmed}' was transferred to the cloud resident service; admin verification is required to confirm cloud shutdown.`,
+          {},
+        )
+      }
+      let snapshot: Awaited<ReturnType<RemoteResidentAdminClient['inspect']>>
+      try {
+        snapshot = await this.client.inspect(token)
+      } catch {
+        throw new RemoteError(
+          'desktopIm/cloud-ownership-active',
+          `Cannot verify cloud shutdown for transferred Feishu App ID '${trimmed}'; local listener remains blocked to prevent double delivery.`,
+          {},
+        )
+      }
+      const cloudActiveForApp = snapshot.routes.some(route => route.appId === trimmed && route.enabled && route.disabledAt === null)
+        || snapshot.activeChallenges.some(challenge => challenge.appId === trimmed && (challenge.status === 'pending' || challenge.status === 'captured'))
+      if (cloudActiveForApp) {
+        throw new RemoteError(
+          'desktopIm/cloud-ownership-active',
+          `Feishu App ID '${trimmed}' is still active on the cloud resident service; disable the cloud route first before re-enabling locally.`,
+          {},
+        )
+      }
+      // Cloud shutdown confirmed; clear local transfer hold so local ownership may resume cleanly.
+      const nextTransferred = Object.fromEntries(
+        Object.entries(this.state.transferredApps).filter(([key]) => key !== trimmed),
+      )
+      this.state = { ...this.state, transferredApps: nextTransferred }
+      await this.persist()
+    })
+  }
+
+  /**
+   * Reconcile durable cloud transfer intent against local Feishu settings on startup so a transferred
+   * App ID never reconnects locally after a restart.
+   *
+   * @returns Completion once any conflicting local Feishu listener has been disabled.
+   */
+  reconcileTransferredLocalListener(): Promise<void> {
+    return this.mutate(async () => {
+      const local = await this.owner.getLocalFeishuSnapshot()
+      const localAppId = local.config?.appId
+      if (!localAppId || this.state.transferredApps[localAppId] === undefined) return
+      if (local.enabled || local.phase !== 'off') {
+        await this.owner.disableLocalFeishu()
+      }
+    })
+  }
+
+  /**
    * Explicitly transfer ownership of a locally managed Feishu App ID to the cloud resident service:
    * durably records transfer intent, cancels any active local pairing, disables the local listener,
    * awaits drain and disabled-on-restart persistence, and confirms the local listener stopped.

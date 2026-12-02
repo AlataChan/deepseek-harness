@@ -183,6 +183,20 @@ export class IngressDeploymentRouteStore implements IngressRouteCoordinator {
       if (prepared.committedAt !== null && current !== undefined && current.activeGeneration >= command.generation) {
         return { committed: true, activeGeneration: current.activeGeneration }
       }
+      // Recover idempotently if a prior commit wrote active_routes before crashing ahead of prepared_requests update.
+      if (
+        current !== undefined
+        && (current.activeGeneration > command.generation
+          || (current.activeGeneration === command.generation
+            && current.activeRevisionId === command.revisionId
+            && current.activeIngressEnabled === command.ingressEnabled
+            && (current.activeGroupRoute?.routeId ?? null) === (command.groupRoute?.routeId ?? null)))
+      ) {
+        if (prepared.committedAt === null) {
+          await this.preparedRequests.put(command.requestId, { ...prepared, committedAt: nowIso })
+        }
+        return { committed: true, activeGeneration: current.activeGeneration }
+      }
 
       const previousInFlight = current?.inFlightDeliveryGenerations ?? {}
       const hasPreviousInFlight = current !== undefined
@@ -226,9 +240,16 @@ export class IngressDeploymentRouteStore implements IngressRouteCoordinator {
     }>(() => {
       const record = this.preparedRequests.get(requestId)
       if (!record) return Promise.resolve({ prepared: false, committed: false })
+      const current = this.activeRoutes.get(record.tenantId)
+      const appliedOnActive = current !== undefined
+        && (current.activeGeneration > record.generation
+          || (current.activeGeneration === record.generation
+            && current.activeRevisionId === record.revisionId
+            && current.activeIngressEnabled === record.ingressEnabled
+            && (current.activeGroupRoute?.routeId ?? null) === (record.groupRoute?.routeId ?? null)))
       return Promise.resolve({
         prepared: true,
-        committed: record.committedAt !== null,
+        committed: record.committedAt !== null || appliedOnActive,
         generation: record.generation,
       })
     })
@@ -317,6 +338,82 @@ export class IngressDeploymentRouteStore implements IngressRouteCoordinator {
    */
   getTenantState(tenantId: string): IngressTenantRouteState | undefined {
     return this.activeRoutes.get(tenantId)
+  }
+
+  /**
+   * List all durable tenant route states managed by this ingress store.
+   *
+   * @returns Array of all stored tenant route states.
+   */
+  listTenantStates(): readonly IngressTenantRouteState[] {
+    return Array.from(this.activeRoutes.entries(), ([, state]) => state)
+  }
+
+  /**
+   * List all currently enabled bound Feishu group routes across managed tenants whose ingress task admission is active.
+   *
+   * @returns Enabled active Feishu group routes.
+   */
+  listActiveGroupRoutes(): readonly BoundFeishuGroupRoute[] {
+    const routes: BoundFeishuGroupRoute[] = []
+    for (const state of this.listTenantStates()) {
+      if (
+        state.activeIngressEnabled
+        && state.activeGroupRoute !== null
+        && state.activeGroupRoute.enabled
+        && state.activeGroupRoute.disabledAt === null
+      ) {
+        routes.push(state.activeGroupRoute)
+      }
+    }
+    return routes
+  }
+
+  /**
+   * Find an active enabled Feishu group route matching `(appId, chatId)` across managed tenants.
+   *
+   * @param appId - Feishu application ID.
+   * @param chatId - Feishu group chat ID.
+   * @returns Matching active group route, or undefined when none is enabled.
+   */
+  findActiveGroupRoute(appId: string, chatId: string): BoundFeishuGroupRoute | undefined {
+    return this.listActiveGroupRoutes().find(route => route.appId === appId && route.chatId === chatId)
+  }
+
+  /**
+   * Resolve the group route applicable to one in-flight or active delivery on `tenantId`,
+   * preserving the retained previous-generation route while an earlier-generation delivery settles.
+   *
+   * @param tenantId - Target tenant ID.
+   * @param deliveryKey - Canonical ingress delivery key.
+   * @returns Pinned or active bound Feishu group route, or undefined.
+   */
+  findGroupRouteForDelivery(tenantId: string, deliveryKey: string): BoundFeishuGroupRoute | undefined {
+    const state = this.activeRoutes.get(tenantId)
+    if (!state) return undefined
+    const pinnedGen = state.inFlightDeliveryGenerations[deliveryKey]
+    if (pinnedGen !== undefined && pinnedGen === state.previousGeneration && pinnedGen !== state.activeGeneration) {
+      return state.previousGroupRoute ?? undefined
+    }
+    if (!state.activeIngressEnabled || !state.activeGroupRoute?.enabled || state.activeGroupRoute.disabledAt !== null) {
+      return undefined
+    }
+    return state.activeGroupRoute
+  }
+
+  /**
+   * Check whether a Feishu `(appId, chatId)` is any active or previously retained bound group route.
+   *
+   * @param appId - Feishu application ID.
+   * @param chatId - Candidate chat ID.
+   * @returns True when `chatId` is known as a bound group route.
+   */
+  hasBoundGroupChat(appId: string, chatId: string): boolean {
+    for (const state of this.listTenantStates()) {
+      if (state.activeGroupRoute?.appId === appId && state.activeGroupRoute.chatId === chatId) return true
+      if (state.previousGroupRoute?.appId === appId && state.previousGroupRoute.chatId === chatId) return true
+    }
+    return false
   }
 
   private nowIso(): string {
@@ -411,6 +508,26 @@ export interface RouteIpcServerFaultHooks {
   readonly onBeforePrepare?: ((command: IngressRoutePrepareCommand) => Promise<void> | void) | undefined
   /** Called AFTER durable prepare persists to SQLite and BEFORE writing the IPC ack frame (lost ack). */
   readonly onAfterPrepareBeforeAck?: ((command: IngressRoutePrepareCommand) => Promise<void> | void) | undefined
+  /** Called BEFORE durable commit runs; throwing simulates a failure before commit applies. */
+  readonly onBeforeCommit?: ((command: IngressRouteCommitCommand) => Promise<void> | void) | undefined
+  /** Called AFTER durable commit persists to SQLite and BEFORE writing the IPC ack frame (commit-applied / ack-lost). */
+  readonly onAfterCommitBeforeAck?: ((command: IngressRouteCommitCommand) => Promise<void> | void) | undefined
+}
+
+/** Typed error distinguishing pre-send, server-refused, and uncertain post-send IPC failures. */
+export class IngressRouteIpcError extends Error {
+  /**
+   * @param phase - Whether the error occurred before sending, as an explicit server error,
+   * or after transmitting (ack-lost / uncertain).
+   * @param message - Safe non-secret diagnostic message.
+   */
+  constructor(
+    readonly phase: 'before_send' | 'server_error' | 'after_send',
+    message: string,
+  ) {
+    super(message)
+    this.name = 'IngressRouteIpcError'
+  }
 }
 
 /**
@@ -544,7 +661,13 @@ export class IngressRouteIpcServer {
         }
         const prepared = await this.store.prepareRoute(frame.command)
         if (this.faultHooks?.onAfterPrepareBeforeAck) {
-          await this.faultHooks.onAfterPrepareBeforeAck(frame.command)
+          try {
+            await this.faultHooks.onAfterPrepareBeforeAck(frame.command)
+          } catch {
+            // Simulate crash/lost-ack after durable prepare by severing the socket without sending a reply frame.
+            socket.destroy()
+            return
+          }
         }
         writeFrame(socket, { id: frame.id, type: 'prepare_route_ack', prepared: true, generation: prepared.generation })
         return
@@ -554,7 +677,19 @@ export class IngressRouteIpcServer {
           writeFrame(socket, { id: frame.id, type: 'error', message: 'Tenant mismatch on commit_route' })
           return
         }
+        if (this.faultHooks?.onBeforeCommit) {
+          await this.faultHooks.onBeforeCommit(frame.command)
+        }
         const committed = await this.store.commitRoute(frame.command)
+        if (this.faultHooks?.onAfterCommitBeforeAck) {
+          try {
+            await this.faultHooks.onAfterCommitBeforeAck(frame.command)
+          } catch {
+            // Simulate commit-applied / ack-lost by severing the socket without sending commit_route_ack.
+            socket.destroy()
+            return
+          }
+        }
         writeFrame(socket, {
           id: frame.id,
           type: 'commit_route_ack',
@@ -607,7 +742,9 @@ export class IngressRouteIpcClient implements IngressRouteCoordinator {
    */
   async prepareRoute(command: IngressRoutePrepareCommand): Promise<{ readonly prepared: true; readonly generation: number }> {
     const res = await this.roundTrip({ id: randomUUID(), type: 'prepare_route', command })
-    if (res.type !== 'prepare_route_ack') throw new Error(res.type === 'error' ? res.message : 'Unexpected prepare_route response')
+    if (res.type !== 'prepare_route_ack') {
+      throw new IngressRouteIpcError('server_error', res.type === 'error' ? res.message : 'Unexpected prepare_route response')
+    }
     return { prepared: true, generation: res.generation }
   }
 
@@ -619,7 +756,9 @@ export class IngressRouteIpcClient implements IngressRouteCoordinator {
    */
   async commitRoute(command: IngressRouteCommitCommand): Promise<{ readonly committed: true; readonly activeGeneration: number }> {
     const res = await this.roundTrip({ id: randomUUID(), type: 'commit_route', command })
-    if (res.type !== 'commit_route_ack') throw new Error(res.type === 'error' ? res.message : 'Unexpected commit_route response')
+    if (res.type !== 'commit_route_ack') {
+      throw new IngressRouteIpcError('server_error', res.type === 'error' ? res.message : 'Unexpected commit_route response')
+    }
     return { committed: true, activeGeneration: res.activeGeneration }
   }
 
@@ -635,7 +774,9 @@ export class IngressRouteIpcClient implements IngressRouteCoordinator {
     readonly generation?: number | undefined
   }> {
     const res = await this.roundTrip({ id: randomUUID(), type: 'inspect_request', requestId })
-    if (res.type !== 'inspect_request_ack') throw new Error(res.type === 'error' ? res.message : 'Unexpected inspect_request response')
+    if (res.type !== 'inspect_request_ack') {
+      throw new IngressRouteIpcError('server_error', res.type === 'error' ? res.message : 'Unexpected inspect_request response')
+    }
     return {
       prepared: res.prepared,
       committed: res.committed,
@@ -650,6 +791,7 @@ export class IngressRouteIpcClient implements IngressRouteCoordinator {
       const buffer = new NdjsonLineBuffer(MAX_FRAME_BYTES)
       const initId = randomUUID()
       let handshaken = false
+      let requestSent = false
 
       const finish = (error: Error | null, response?: z.infer<typeof routeIpcResponseSchema>) => {
         if (settled) return
@@ -661,12 +803,22 @@ export class IngressRouteIpcClient implements IngressRouteCoordinator {
       }
 
       const timer = setTimeout(() => {
-        finish(new Error(`Ingress route IPC timed out after ${this.timeoutMs}ms`))
+        finish(new IngressRouteIpcError(
+          requestSent ? 'after_send' : 'before_send',
+          `Ingress route IPC timed out after ${this.timeoutMs}ms`,
+        ))
       }, this.timeoutMs)
 
-      socket.once('error', (err) => { finish(err) })
+      socket.once('error', (err) => {
+        finish(new IngressRouteIpcError(requestSent ? 'after_send' : 'before_send', err.message))
+      })
       socket.once('close', () => {
-        if (!settled) finish(new Error('Ingress route IPC socket closed before response'))
+        if (!settled) {
+          finish(new IngressRouteIpcError(
+            requestSent ? 'after_send' : 'before_send',
+            'Ingress route IPC socket closed before response',
+          ))
+        }
       })
       socket.once('connect', () => {
         writeFrame(socket, {
@@ -681,22 +833,32 @@ export class IngressRouteIpcClient implements IngressRouteCoordinator {
         try {
           messages = buffer.push(chunk)
         } catch (error) {
-          finish(error instanceof Error ? error : new Error('Malformed route IPC frame'))
+          finish(new IngressRouteIpcError(
+            requestSent ? 'after_send' : 'before_send',
+            error instanceof Error ? error.message : 'Malformed route IPC frame',
+          ))
           return
         }
         for (const raw of messages) {
           const parsed = routeIpcResponseSchema.safeParse(raw)
           if (!parsed.success) {
-            finish(new Error('Schema validation failed on ingress route IPC response'))
+            finish(new IngressRouteIpcError(
+              requestSent ? 'after_send' : 'before_send',
+              'Schema validation failed on ingress route IPC response',
+            ))
             return
           }
           const msg = parsed.data
           if (!handshaken) {
             if (msg.id !== initId || msg.type !== 'init_ack') {
-              finish(new Error(msg.type === 'error' ? msg.message : 'Ingress route IPC handshake failed'))
+              finish(new IngressRouteIpcError(
+                'before_send',
+                msg.type === 'error' ? msg.message : 'Ingress route IPC handshake failed',
+              ))
               return
             }
             handshaken = true
+            requestSent = true
             writeFrame(socket, request)
             continue
           }

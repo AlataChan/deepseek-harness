@@ -49,7 +49,13 @@ import {
 } from './admin-tls.ts'
 import { IngressRouteIpcClient } from './ingress-route-state.ts'
 import { TenantReceiptStorage, tenantReceiptDomainSpec } from './storage.ts'
-import { TenantRuntimeService, type ChecklistFlowRuntimeHooks, type PrivateRouteServices, type TeamSessionHooks } from './runtime-service.ts'
+import {
+  TenantRuntimeService,
+  type ChecklistFlowRuntimeHooks,
+  type PinnedSessionExecution,
+  type PrivateRouteServices,
+  type TeamSessionHooks,
+} from './runtime-service.ts'
 import { emitFatalDiagnostic } from './fatal-diagnostics.ts'
 import { IpcNotAdmittedError, TenantIpcSession, TenantIpcServer, readSystemdListeningFd, type TenantRuntimeIpcHandler,
   DEFAULT_HANDSHAKE_TIMEOUT_MS, DEFAULT_REQUEST_TIMEOUT_MS, MAX_FRAME_BYTES,
@@ -400,6 +406,32 @@ export async function apply(ctx: Context, rawConfig: RuntimePluginRawConfig): Pr
     unregisterBackend = ctx.storage.backend.register(backendKey, sqlite)
     const facility = new DomainFacility(ctx, { backend: backendKey, routes: {} })
     const receipts = new TenantReceiptStorage(await facility.open(tenantReceiptDomainSpec))
+    const limitAgentTools = (agent: Parameters<NonNullable<Parameters<typeof createTenantAgentSessionProvider>[2]['limitAssistantTools']>>[0]): void => {
+      const tools = agent.ctx.get('tools')
+      const pinned = runtime?.resolvePinnedSession(agent.session.id, agent.session.header.parentSession)
+      if (pinned !== undefined) {
+        if (tools === undefined) throw new TaskAdmissionError('insufficient-identity', 'Tool registry is not available')
+        applyPinnedToolRestrictions(ctx.tools, tools, pinned)
+        return
+      }
+      if (!config.assistant) return
+      const allowed = assistantCatalog(ctx)?.getEffectiveCapabilities?.(agent.session.id)?.allowedTools
+      if (tools === undefined) {
+        if (allowed !== undefined) throw new TaskAdmissionError('insufficient-identity', 'Tool registry is not available')
+        return
+      }
+      const teamRole = teamExecution?.resolveSessionRole(agent.session.id, agent.session.header.parentSession)?.role
+      const globalCeiling: readonly string[] = teamRole === 'team-seat'
+        ? ['read', 'write', 'edit']
+        : PRIVATE_PILOT_TOOLS
+      if (allowed === undefined) {
+        if (teamRole !== undefined) tools.restrict({ allow: [...globalCeiling] })
+        return
+      }
+      const intersected = [...allowed].filter(name => globalCeiling.includes(name))
+      // Global tools are restricted via tools.restrict(); scoped Team tools are gated by tools.guard() and tools/pre-execute.
+      tools.restrict({ allow: intersected })
+    }
     provider = await createTenantAgentSessionProvider(ctx, facility, { cwd: config.cwd,
       maxReconciliationEvents: config.maxReconciliationEvents,
       ...(config.modelSelection ? { modelSelection: config.modelSelection } : {}),
@@ -419,25 +451,9 @@ export async function apply(ctx: Context, rawConfig: RuntimePluginRawConfig): Pr
           if (existing) return
           await catalog.createConversation(profileId, sessionId, { cwd })
         },
-        limitAssistantTools: (agent) => {
-          const allowed = assistantCatalog(ctx)?.getEffectiveCapabilities?.(agent.session.id)?.allowedTools
-          const tools = agent.ctx.get('tools')
-          if (tools === undefined) {
-            if (allowed !== undefined) throw new TaskAdmissionError('insufficient-identity', 'Tool registry is not available')
-            return
-          }
-          const teamRole = teamExecution?.resolveSessionRole(agent.session.id, agent.session.header.parentSession)?.role
-          const globalCeiling: readonly string[] = teamRole === 'team-seat'
-            ? ['read', 'write', 'edit']
-            : PRIVATE_PILOT_TOOLS
-          if (allowed === undefined) {
-            if (teamRole !== undefined) tools.restrict({ allow: [...globalCeiling] })
-            return
-          }
-          const intersected = [...allowed].filter(name => globalCeiling.includes(name))
-          // Global tools are restricted via tools.restrict(); scoped Team tools are gated by tools.guard() and tools/pre-execute.
-          tools.restrict({ allow: intersected })
-        },
+        limitAssistantTools: limitAgentTools,
+      } : config.adminTls ? {
+        limitAssistantTools: limitAgentTools,
       } : {}),
     })
     const expectedDmNamespace = config.assistant
@@ -533,7 +549,7 @@ export async function apply(ctx: Context, rawConfig: RuntimePluginRawConfig): Pr
         await facility.open(taskDomainSpec),
         config.assistant,
         config.project,
-        config.publication ? (config.team?.participantChats ?? []) : [],
+        config.publication || config.adminTls ? (config.team?.participantChats ?? []) : [],
         {
           reconcileConfiguredGrants: Boolean(config.publication),
           ...(resolvedDmBindingAuthority !== undefined
@@ -569,30 +585,66 @@ export async function apply(ctx: Context, rawConfig: RuntimePluginRawConfig): Pr
       const boundTeams = teamExecution
       reservedProvisioner(ctx)
       ctx.provide('imParticipantRoom', openParticipantRoom(boundTeams))
+      if (config.team?.participantRoomTls) {
+        roomTlsServer = new ParticipantRoomTlsServer(config.team.participantRoomTls, boundTeams)
+        await roomTlsServer.listen()
+      }
+    }
+    if (teamExecution !== undefined || config.adminTls !== undefined) {
+      const boundTeams = teamExecution
       ctx.effect(() => ctx.on('agent/created', ({ agent }) => {
-        const resolved = boundTeams.resolveSessionRole(agent.session.id, agent.session.header.parentSession)
-        if (!resolved) return
         const tools = agent.ctx.get('tools')
         if (!tools) return
+        const pinned = runtime?.resolvePinnedSession(agent.session.id, agent.session.header.parentSession)
+        if (pinned !== undefined) {
+          applyPinnedToolRestrictions(ctx.tools, tools, pinned)
+          return
+        }
+        const resolved = boundTeams?.resolveSessionRole(agent.session.id, agent.session.header.parentSession)
+        if (!resolved) return
         const globalAllowed: readonly string[] = resolved.role === 'team-seat'
           ? ['read', 'write', 'edit']
           : PRIVATE_PILOT_TOOLS
         const roleAllowed = new Set<string>(resolved.role === 'team-seat' ? TEAM_SEAT_PILOT_TOOLS : TEAM_LEAD_PILOT_TOOLS)
         tools.restrict({ allow: [...globalAllowed] })
         tools.guard(call => (roleAllowed.has(call.name) ? undefined : `Tool ${call.name} is outside the Stage 2 team ceiling`))
-      }), 'IM team seat tool ceiling')
-      if (config.team?.participantRoomTls) {
-        roomTlsServer = new ParticipantRoomTlsServer(config.team.participantRoomTls, boundTeams)
-        await roomTlsServer.listen()
-      }
+      }), 'IM team and published revision tool ceiling')
     }
     let flowStore: AgentFlowStore | undefined
-    if (tasks) {
+    if (tasks !== undefined || config.adminTls !== undefined) {
       const authority = tasks
       const boundTeams = teamExecution
       ctx.effect(() => ctx.on('tools/pre-execute', async (exec, next) => {
         const sessionId = exec.agent?.session.id
         const parentId = exec.agent?.session.header.parentSession
+        const pinned = sessionId === undefined ? undefined : runtime?.resolvePinnedSession(sessionId, parentId)
+        if (pinned !== undefined) {
+          if (authority !== undefined && pinned.projectCode === authority.route.projectCode) {
+            if (
+              authority.grantKeys().length === 0
+              || (pinned.person !== undefined && authority.hasRevokedReader(pinned.projectCode, pinned.person))
+            ) {
+              return { kind: 'deny', reason: 'Project grant was revoked' }
+            }
+          }
+          if (!pinned.allowedTools.has(exec.name)) {
+            return { kind: 'deny', reason: `Tool '${exec.name}' is not allowed by pinned revision '${pinned.revisionId}'` }
+          }
+          const decision = await decideTaskTool(
+            {
+              snapshotPath: pinned.snapshotPath,
+              draftPath: pinned.draftPath,
+              cwd: pinned.draftPath,
+              readableSnapshotFiles: pinned.readableSnapshotFiles,
+            },
+            exec.name,
+            exec.arguments,
+            pinned.role,
+          )
+          if (decision.kind === 'deny') return { kind: 'deny', reason: decision.reason }
+          return next()
+        }
+        if (authority === undefined) return next()
         const task = sessionId === undefined
           ? undefined
           : (authority.taskForSession(sessionId)
@@ -708,17 +760,39 @@ export async function apply(ctx: Context, rawConfig: RuntimePluginRawConfig): Pr
       config.shutdownTimeoutMs,
       config.requestTimeoutMs > 2000 ? config.requestTimeoutMs - 2000 : Math.max(1, Math.floor(config.requestTimeoutMs / 2)),
     )
-    const teamHooks: TeamSessionHooks | undefined = teamExecution ? {
-      spawnSeats: async (leadSessionId, seats, onSeatSpawned) => {
+    const createTeamHooks = (): TeamSessionHooks => ({
+      spawnSeats: async (leadSessionId, seats, onSeatSpawned, squadIdOverride) => {
         const lead = ctx.agents.get(SessionId(leadSessionId))
         if (!lead) throw new TaskAdmissionError('grant-mismatch', 'Reserved Lead is not running')
         spawnStartedAt.set(leadSessionId, Date.now())
-        const task = teamExecution.bySession(leadSessionId)
-        const squadId: SupportedStandingTeamId = task?.teamId ?? teamExecution.teamId
-        return reservedProvisioner(ctx).provisionReservedRoster(lead, {
-          squadId, seats,
-          ...(onSeatSpawned !== undefined ? { onSeatSpawned } : {}),
-        })
+        const task = teamExecution?.bySession(leadSessionId)
+        const squadId: SupportedStandingTeamId | undefined = squadIdOverride ?? task?.teamId ?? teamExecution?.teamId
+        if (squadId === undefined) {
+          throw new TaskAdmissionError('grant-mismatch', 'Standing team identifier is unavailable for seat provisioning')
+        }
+        const provisioner = reservedProvisioner(ctx)
+        if (runtime?.resolvePinnedSession(leadSessionId) === undefined) {
+          return provisioner.provisionReservedRoster(lead, {
+            squadId,
+            seats,
+            ...(onSeatSpawned !== undefined ? { onSeatSpawned } : {}),
+          })
+        }
+        const spawned: { name: string; sessionId: string }[] = []
+        for (const seat of seats) {
+          runtime.setSpawningPinnedSeat(leadSessionId, seat.name)
+          try {
+            const batch = await provisioner.provisionReservedRoster(lead, {
+              squadId,
+              seats: [seat],
+              ...(onSeatSpawned !== undefined ? { onSeatSpawned } : {}),
+            })
+            spawned.push(...batch)
+          } finally {
+            runtime.setSpawningPinnedSeat(leadSessionId, undefined)
+          }
+        }
+        return spawned
       },
       waitForRosterReady: async (leadSessionId, signal) => {
         const started = spawnStartedAt.get(leadSessionId)
@@ -728,13 +802,13 @@ export async function apply(ctx: Context, rawConfig: RuntimePluginRawConfig): Pr
           ? Math.max(50, config.requestTimeoutMs - 1000 - elapsed)
           : Math.max(1, Math.floor(config.requestTimeoutMs / 2))
         const waitMs = Math.min(configuredProvisionWaitMs, headroom)
-        const task = teamExecution.bySession(leadSessionId)
+        const task = teamExecution?.bySession(leadSessionId)
         const recordedSeats = Object.values(task?.seatSessions ?? {}).filter((id): id is string => id !== undefined)
         const settled = await waitForTeamSeatsSettled(ctx, leadSessionId, recordedSeats, waitMs, signal)
         if (!settled) throw new IpcNotAdmittedError('Team roster is still initializing')
       },
       waitForSeatsSettled: async (leadSessionId) => {
-        const task = teamExecution.bySession(leadSessionId)
+        const task = teamExecution?.bySession(leadSessionId)
         const recordedSeats = Object.values(task?.seatSessions ?? {}).filter((id): id is string => id !== undefined)
         const settled = await waitForTeamSeatsSettled(ctx, leadSessionId, recordedSeats, config.shutdownTimeoutMs)
         if (!settled) throw new Error('Team seats did not settle before completion deadline')
@@ -745,7 +819,8 @@ export async function apply(ctx: Context, rawConfig: RuntimePluginRawConfig): Pr
           }
         }
       },
-    } : undefined
+    })
+    const teamHooks: TeamSessionHooks | undefined = teamExecution ? createTeamHooks() : undefined
     const publicationService = config.publication && tasks && teamExecution
       ? new RuntimePublicationService({
         tenantId: parseTargetTenantId(config.tenantId),
@@ -820,6 +895,12 @@ export async function apply(ctx: Context, rawConfig: RuntimePluginRawConfig): Pr
       })
     }
     runtime = service
+    if (resolvedDmBindingAuthority !== undefined) {
+      service.attachDmBindingAuthority(resolvedDmBindingAuthority, config.team?.audienceMaxAgeMs)
+    }
+    if (teamExecution === undefined && config.adminTls !== undefined && isReservedProvisioner(ctx.get('agentTeams'))) {
+      service.attachStandaloneTeamHooks(createTeamHooks())
+    }
     // Resume interrupted checklist Flow runs before receipt settlement so open Flow receipts continue from durable artifacts.
     await service.resumePendingFlows()
     // A stopped process can leave an admitted receipt after the session log already records the abort.
@@ -900,7 +981,7 @@ export async function apply(ctx: Context, rawConfig: RuntimePluginRawConfig): Pr
     }
     if (config.adminTls) {
       const adminConfig = config.adminTls
-      const defaultProject = config.project?.projectCode ?? 'default'
+      const defaultProject = config.project?.projectCode ?? adminConfig.authorizedProjects?.[0] ?? 'default'
       const authorizedProjects = adminConfig.authorizedProjects && adminConfig.authorizedProjects.length > 0
         ? adminConfig.authorizedProjects
         : [defaultProject]
@@ -943,7 +1024,11 @@ export async function apply(ctx: Context, rawConfig: RuntimePluginRawConfig): Pr
             : {}),
           ingressEnabled: Boolean(config.assistant || config.team),
         },
+        ...(config.operatorIds[0] !== undefined ? { defaultOperatorId: config.operatorIds[0] } : {}),
         ...(ingressCoordinator !== undefined ? { ingressCoordinator } : {}),
+        onActiveRevisionChanged: (state, revision) => {
+          service.applyActiveDeploymentRevision(state, revision)
+        },
         ...(tasks !== undefined
           ? {
             verifyActiveGrants: (projectCode, actorPerson) => {
@@ -961,8 +1046,12 @@ export async function apply(ctx: Context, rawConfig: RuntimePluginRawConfig): Pr
           }
           : {}),
       })
-      await deploymentStore.reconcilePendingActivation()
       service.attachCloudDeploymentStore(deploymentStore)
+      await deploymentStore.reconcilePendingActivation()
+      service.applyActiveDeploymentRevision(
+        deploymentStore.currentActiveState(),
+        deploymentStore.currentActiveRevision(),
+      )
       adminTlsServer = new ResidentAdminTlsServer({
         host: adminConfig.host,
         port: adminConfig.port,
@@ -1016,12 +1105,38 @@ function teamRoster(
   }
 }
 
+function applyPinnedToolRestrictions(
+  rootTools: Context['tools'],
+  tools: Context['tools'],
+  pinned: PinnedSessionExecution,
+): void {
+  const globalCeiling: readonly string[] = pinned.role === 'team-seat'
+    ? ['read', 'write', 'edit']
+    : PRIVATE_PILOT_TOOLS
+  const globalAllowed = [...pinned.allowedTools].filter(
+    name => globalCeiling.includes(name) && rootTools.get(name) !== undefined,
+  )
+  if (globalAllowed.length > 0 || rootTools.schemas().length > 0) {
+    tools.restrict({ allow: globalAllowed })
+  }
+  tools.guard(call => (
+    pinned.allowedTools.has(call.name)
+      ? undefined
+      : `Tool ${call.name} is not allowed by pinned revision '${pinned.revisionId}'`
+  ))
+}
+
 interface ReservedProvisioner {
   provisionReservedRoster(
     caller: NonNullable<ReturnType<Context['agents']['get']>>,
     request: {
       readonly squadId: SupportedStandingTeamId
-      readonly seats: readonly { readonly name: string; readonly provider: string; readonly model: string }[]
+      readonly seats: readonly {
+        readonly name: string
+        readonly provider: string
+        readonly model: string
+        readonly prompt?: string | undefined
+      }[]
       readonly onSeatSpawned?: (seat: { readonly name: string; readonly sessionId: string }) => Promise<void>
     },
   ): Promise<readonly { readonly name: string; readonly sessionId: string }[]>
