@@ -1,21 +1,32 @@
 /**
- * Keyless unit tests for Stage 0 artifact inspection, PE header parsing,
- * license/AGPL rejection, 15 MB installer delta evaluation, and unchanged
- * desktop-operation defaults.
+ * Keyless unit tests for Stage 0 pinned binary digest enforcement, PE header parsing,
+ * disallowed-component screening, 15 MB size-budget evaluation, leased permission-probe
+ * observation validation, and unchanged desktop-operation defaults.
  */
+import { existsSync } from 'node:fs'
+import { chmod, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import { Config as DesktopOperationConfig } from '../src/index.ts'
+import { SHARED_DESKTOP_LEASE_HELD } from '../src/lease.ts'
 import { isDesktopOperationPlatform } from '../src/platform.ts'
 import {
   DEEPSEEK_MAX_TOOL_NAME_LENGTH,
   evaluateInstallerSizeBudget,
   inspectPeBinary,
   INSTALLER_DELTA_BUDGET_DECIMAL_BYTES,
+  parsePsProcessTable,
   PINNED_STAGE0_ARTIFACTS,
+  PINNED_STAGE0_BINARIES,
   scanDisallowedLicenseArtifacts,
   summarizeCatalogMetrics,
   summarizeLatencySamples,
+  validatePermissionProbeObservation,
+  verifyPinnedArchiveBytes,
+  verifyPinnedBinaryBytes,
 } from './stage0/artifact-inspector.ts'
+import { runStage0Qualification, verifyStage0InputFiles } from './stage0/stage0-harness.ts'
 
 /** Build a minimal synthetic PE32+ image for cross-platform parser tests. */
 function makeSyntheticPe64(options: {
@@ -206,14 +217,31 @@ describe('Stage 0 artifact inspector', () => {
   })
 
   it('pins Stage 0 digests and leaves desktop-operation product defaults unchanged', () => {
-    expect(PINNED_STAGE0_ARTIFACTS.agentDesktopDarwinArm64?.sha256).toBe(
+    expect(PINNED_STAGE0_ARTIFACTS.agentDesktopDarwinArm64.sha256).toBe(
       '219813428bb1ad8decae172faed05c5964a2415170df402e2786ccfa6452ba82',
     )
-    expect(PINNED_STAGE0_ARTIFACTS.cuaDriverDarwinUniversalBinary?.sha256).toBe(
+    expect(PINNED_STAGE0_ARTIFACTS.cuaDriverDarwinUniversalBinary.sha256).toBe(
       'aaaa29538fe7b1f103afb4eddeefe2dc137690f91f8074e333cfe0e76b49918d',
     )
-    expect(PINNED_STAGE0_ARTIFACTS.cuaDriverWin64Binary?.sha256).toBe(
+    expect(PINNED_STAGE0_ARTIFACTS.cuaDriverWin64Binary.sha256).toBe(
       '9db2096df8d80da4e73ffb797947dcdfab2a362faddd9d1b77682c77aace5aa9',
+    )
+    expect(PINNED_STAGE0_BINARIES.agentDesktop[0]?.sha256).toBe(
+      'dec75e0bba0d1f9b589bdb88188770ad1a199cde9e02cf0a5b94175491f738e9',
+    )
+    expect(PINNED_STAGE0_BINARIES.agentDesktopHelper[0]?.sha256).toBe(
+      '4a795a40ba7fc93b726b0834342f0225779c30d83e28f1f219db479860c38a78',
+    )
+    expect(PINNED_STAGE0_BINARIES.cuaDriverMacos.map(entry => entry.variant)).toEqual([
+      'darwin-universal',
+      'darwin-arm64-thin',
+      'darwin-x86_64-thin',
+    ])
+    expect(PINNED_STAGE0_BINARIES.cuaDriverWin64[0]?.sha256).toBe(
+      'b67f6bf2f6066000c8efb809a49df34f88e51ac3bdf77e454c4da5fcc431fc22',
+    )
+    expect(PINNED_STAGE0_BINARIES.cuaDriverUiaWin64[0]?.sha256).toBe(
+      '066c0ef4af907c183cb3a38d053b6648ea178b3a847e0e52557dca01ea529ee4',
     )
 
     // Stage 0 makes no product default change: macOS arm64 only, unchanged config defaults.
@@ -225,5 +253,157 @@ describe('Stage 0 artifact inspector', () => {
       assetDirectory: '',
       statusTimeoutMs: 5000,
     })
+  })
+
+  it('rejects wrong archive and executable bytes before executing supplied files', async () => {
+    expect(() => verifyPinnedArchiveBytes('cuaDriverWin64Binary', new Uint8Array([1, 2, 3]))).toThrow(
+      /pinned archive mismatch/,
+    )
+    expect(() => verifyPinnedBinaryBytes('cuaDriverMacos', new Uint8Array([0, 1, 2]), {
+      label: 'fake-cua-driver',
+      allowedVariants: ['darwin-universal', 'darwin-arm64-thin'],
+    })).toThrow(/pinned binary digest mismatch for fake-cua-driver/)
+    expect(() => verifyPinnedBinaryBytes('cuaDriverWin64', new Uint8Array([0x4d, 0x5a]))).toThrow(
+      /pinned binary digest mismatch for cuaDriverWin64/,
+    )
+
+    const tempDir = await mkdtemp(join(tmpdir(), 'stage0-neg-digest-'))
+    try {
+      const adDir = join(tempDir, 'agent-desktop')
+      const winDir = join(tempDir, 'win64')
+      const marker = join(tempDir, 'EXECUTED_MARKER')
+      await mkdir(adDir, { recursive: true })
+      await mkdir(winDir, { recursive: true })
+
+      const trapScript = `#!/bin/sh\necho executed > "${marker}"\nexit 0\n`
+      for (const file of [
+        join(adDir, 'agent-desktop'),
+        join(adDir, 'agent-desktop-macos-helper'),
+        join(tempDir, 'cua-driver'),
+      ]) {
+        await writeFile(file, trapScript, 'utf8')
+        await chmod(file, 0o755)
+      }
+      await writeFile(join(winDir, 'cua-driver.exe'), 'not-the-pinned-exe', 'utf8')
+      await writeFile(join(winDir, 'cua-driver-uia.exe'), 'not-the-pinned-uia', 'utf8')
+
+      await expect(
+        verifyStage0InputFiles({
+          agentDesktopDir: adDir,
+          cuaDriverBin: join(tempDir, 'cua-driver'),
+          cuaWin64Dir: winDir,
+        }),
+      ).rejects.toThrow(/pinned binary digest mismatch/)
+
+      if (process.platform === 'darwin' && process.arch === 'arm64') {
+        await expect(
+          runStage0Qualification({
+            agentDesktopDir: adDir,
+            cuaDriverBin: join(tempDir, 'cua-driver'),
+            cuaWin64Dir: winDir,
+            coldStartRuns: 1,
+            skipGuiFixtures: true,
+          }),
+        ).rejects.toThrow(/pinned binary digest mismatch/)
+      }
+
+      // None of the tampered executables may have been spawned.
+      expect(existsSync(marker)).toBe(false)
+    } finally {
+      await rm(tempDir, { recursive: true, force: true })
+    }
+  })
+
+  it('validates leased permission-probe observations and fails loud on missing PID, unleased parent, or unknown focus', () => {
+    const lockPath = '/tmp/stage0-test/cold-cua.lock'
+    const cuaBin = '/opt/stage0/cua-driver'
+    const psOutput = [
+      '  100     1 /usr/local/bin/node --import tsx/esm /repo/supervisor.ts --lock /tmp/stage0-test/cold-cua.lock --binary /opt/stage0/cua-driver -- mcp --direct',
+      '  200   100 /opt/stage0/cua-driver mcp --direct',
+      '  300     1 /Applications/FocusHolder.app/Contents/MacOS/FocusHolder',
+    ].join('\n')
+    const table = parsePsProcessTable(psOutput)
+    expect(table).toHaveLength(3)
+    expect(() => parsePsProcessTable('   \n  ')).toThrow(/zero valid entries/)
+
+    const baseInput = {
+      elapsedMs: 24.5,
+      isError: false,
+      accessibility: true,
+      screenRecording: true,
+      attribution: 'host',
+      directRuntime: true,
+      driverPid: 200,
+      lockPath,
+      cuaDriverPaths: [cuaBin],
+      processTableDuringProbe: table,
+      frontmostPidBefore: 300,
+      frontmostPidAfter: 300,
+      probeHoldsLease: true,
+      contendingSupervisorPid: 400,
+      contentionExitCode: 2,
+      contentionStderr: SHARED_DESKTOP_LEASE_HELD,
+      processTableDuringContention: [
+        ...table,
+        {
+          pid: 400,
+          ppid: 1,
+          command: '/usr/local/bin/node --import tsx/esm /repo/supervisor.ts --lock /tmp/stage0-test/cold-cua.lock --binary /opt/stage0/cua-driver -- mcp --direct',
+        },
+      ],
+    }
+
+    const grantedObservation = validatePermissionProbeObservation(baseInput)
+    expect(grantedObservation).toMatchObject({
+      ok: true,
+      leasedThroughSupervisor: true,
+      supervisorPid: 100,
+      driverPid: 200,
+      driverChildPids: [],
+      activeDriverPidsDuringProbe: [200],
+      activeDriverPidsDuringContention: [200],
+      contendingSupervisorChildPids: [],
+      noSecondDriverDuringContention: true,
+      probeHoldsLease: true,
+      contentionExitCode: 2,
+      frontmostPidUnchanged: true,
+      hostAlreadyGrantedTcc: true,
+      ungrantedTccBehaviorVerified: false,
+    })
+    expect(grantedObservation.tccBehaviorNote).toMatch(/cannot be established from an already-granted host/i)
+
+    const ungrantedObservation = validatePermissionProbeObservation({
+      ...baseInput,
+      accessibility: false,
+      screenRecording: false,
+    })
+    expect(ungrantedObservation.hostAlreadyGrantedTcc).toBe(false)
+    expect(ungrantedObservation.ungrantedTccBehaviorVerified).toBe(true)
+
+    const secondDriverObservation = validatePermissionProbeObservation({
+      ...baseInput,
+      processTableDuringContention: [
+        ...baseInput.processTableDuringContention,
+        { pid: 401, ppid: 400, command: '/opt/stage0/cua-driver mcp --direct' },
+      ],
+    })
+    expect(secondDriverObservation.noSecondDriverDuringContention).toBe(false)
+    expect(secondDriverObservation.activeDriverPidsDuringContention).toEqual([200, 401])
+    expect(secondDriverObservation.contendingSupervisorChildPids).toEqual([401])
+
+    expect(() => validatePermissionProbeObservation({ ...baseInput, driverPid: undefined })).toThrow(/source\.pid/)
+    expect(() => validatePermissionProbeObservation({ ...baseInput, frontmostPidBefore: null })).toThrow(/frontmost/)
+    expect(() => validatePermissionProbeObservation({ ...baseInput, accessibility: undefined })).toThrow(/accessibility/)
+    expect(() => validatePermissionProbeObservation({
+      ...baseInput,
+      processTableDuringProbe: [{ pid: 100, ppid: 1, command: '/usr/local/bin/node /repo/other.ts' }],
+    })).toThrow(/reported driver PID 200 was not found/)
+    expect(() => validatePermissionProbeObservation({
+      ...baseInput,
+      processTableDuringProbe: [
+        { pid: 100, ppid: 1, command: '/usr/local/bin/node /repo/direct-client.ts' },
+        { pid: 200, ppid: 100, command: '/opt/stage0/cua-driver mcp --direct' },
+      ],
+    })).toThrow(/did not run under a leased supervisor/)
   })
 })

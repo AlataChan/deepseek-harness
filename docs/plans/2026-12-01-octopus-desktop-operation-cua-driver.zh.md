@@ -19,7 +19,7 @@
 | 共享桌面租约 | 基于 `<appData>/agent-desktop.lock` 的 POSIX `flock`，经 fd 3 继承（[lease.ts](../../packages/experimental/desktop-operation/src/lease.ts)） | 无（由调用方在多会话间自行协调） | POSIX 上两个后端共用同一锁文件；Windows 上使用单实例命名管道并配合关闭即终止的作业对象 |
 | 单 Agent 激活 | `agent/created` 时为每个 Agent 启动原始 `dsh-mcp-client` 实例（[index.ts](../../packages/experimental/desktop-operation/src/index.ts)）；`composePresetPlugins` 拒绝任何 `computer-use` 行 | `ctx.computerUse` 注册，每个组合仅一个提供方 | 保持原始单 Agent `dsh-mcp-client` 不变；由后端决定启动参数、`serverName` 与技能 |
 | 已安装预设 | 仅复制一次到 `~/.dsh/.agent-presets/desktop-operation`；已存在的目录永不刷新，其中的 `skills/agent-desktop` 与描述「在这台 Mac 上…」会一直保留 | 不适用 | 后端技能与平台描述在注册时取自包内，而非仅复制一次的目录 |
-| 桌面交互模型 | 共享桌面 MCP 工具目录（67 个工具） | 原生无障碍树（macOS AX / Windows UIA）、后台窗口定向、批量动作（`run_steps`） | 后台优先窗口定向 + 批量执行 + 持久化截图附件 |
+| 桌面交互模型 | 共享桌面 MCP 工具目录（67 个工具） | 原生无障碍树（macOS AX / Windows UIA）、后台窗口定向、`verify_state` 与录制回放 `replay_trajectory`（`0.28.0` 不存在内联 `run_steps`） | 后台优先窗口定向 + 经 `verify_state` 核验的顺序 `element_token` 动作 + 持久化截图附件（`0.28.0` 内联批处理未验证） |
 | 打包与体积 | 在 `build-dmg.sh` 中经 `AGENT_DESKTOP_ARCHIVE` 离线归档置入 | `native` 的 npm 可选依赖在 `darwin-arm64` 未压缩约 50.6 MB（`libcua_driver_sdk.dylib` 49 MB + `cua_driver_node_runtime.node` 1.6 MB） | 固定 SHA-256 的独立 `cua-driver` 二进制，按体积阈值决定离线内置或首次按需准备 |
 | 许可证合规 | Apache-2.0（`PIN.json` + `LICENSE`） | 核心 `cua-driver` 为 MIT；`cua_driver_node_runtime.node` 为 MPL-2.0；可选 `cua-perception` 为 AGPL-3.0-only | 优先纯 MIT 独立 `cua-driver`；硬性打包检查禁止 `cua-perception` 及任何 AGPL 产物 |
 | 权限引导体验 | 启动时探测 `agent-desktop status` 并输出中文拒绝文案 | 无桌面权限界面；仅暴露 `check_permissions` 工具 | 非弹窗启动探测 + macOS TCC 与 Windows UIPI 中文引导 |
@@ -56,7 +56,7 @@
 
 ### 4. 分发模式与安装包体积预算
 
-Octopus 安装包对体积高度敏感。根据阶段 0 实测的压缩体积增量选择运行时分发模式：
+Octopus 安装包对体积高度敏感。根据阶段 0 实测的压缩体积增量选择运行时分发模式（阶段 0 单文件压缩数值为估算值，最终须在阶段 2 与阶段 3 对实产 DMG 与 Windows NSIS EXE 增量复核）：
 
 - **阈值 ≤ 15 MB（单平台压缩后）：** 在 `build-dmg.sh` 与 `build-exe.mjs` 阶段将固定平台二进制离线置入 `profile-plugins/@deepseek-ai/dsh-experimental-desktop-operation/native/`，签名之前以 `PIN.json` 校验 SHA-256，普通用户开箱即用、零首次下载。
 - **阈值 > 15 MB（单平台压缩后）：** 复用 [browser-operation](../../packages/experimental/browser-operation/README.zh.md) 与 [desktop-browser](../../packages/experimental/desktop-browser/README.zh.md) 已验证的首次按需准备模式：保持 DMG/EXE 精简，暴露显式 `getStatus` / `prepare` / `cancelPrepare` 远程方法，按仓库内 `dependency-lock.json` 校验精确字节数与 SHA-256 后原子切换至 `<appDataDirectory>/runtimes/desktop-operation/`，严禁启动时自动下载；同时为受管或离线环境保留本地归档覆盖项。
@@ -68,16 +68,16 @@ Octopus 安装包对体积高度敏感。根据阶段 0 实测的压缩体积增
 - 在 `PIN.json`（或 `dependency-lock.json`）中锁定上游发布标签、各平台产物文件名、字节长度与 SHA-256 摘要。
 - 仅允许 MIT 协议的 `cua-driver` 核心产物（仅当启用方案 B 时，允许 MPL-2.0 的 `cua_driver_node_runtime.node` 并附带 `node-runtime-NOTICE.md`）。
 - 在 `scripts/verify-desktop-bundle.sh` 与 `scripts/verify-desktop-exe.mjs` 中增加硬性校验：一旦 `profile-plugins/` 或伴随进程 `node_modules` 中出现任何 `cua-perception`、OmniParser、GPL 或 AGPL-3.0 产物与依赖，直接阻断构建。须对一个含 `cua-perception` 文件的夹具目录运行一次该校验，证明它确实会失败。
-- 在置入产物中保留固定的 `LICENSE` 文件，并在随包发布该二进制的同一 PR 中更新 `THIRD_PARTY_NOTICES.md`。
+- 在置入产物中保留固定的 `LICENSE` 文件，并在随包发布该二进制的同一 PR 中更新 `THIRD_PARTY_NOTICES.md`。文件名与字符串筛查用于拦截已知禁止组件（`cua-perception`、OmniParser、MPL-2.0 运行时及显式 GPL/AGPL 标记），正式分发前仍须补齐完整传递依赖/SBOM 许可证核查与 Windows `WinVerifyTrust` 信任链校验。
 
 ### 6. 权限引导、安全边界与桌面中文体验
 
 不能要求普通桌面用户通过原始 MCP JSON 报错自行排查系统权限问题：
 
-- **启动权限探测：** `check_permissions` 是 MCP 工具而非 CLI 子命令。对 `cua-driver` 后端，注册器的探测会在现有 `statusTimeoutMs`（默认 5000 ms）限时内打开一次短 MCP 会话（initialize、以 `prompt: false` 调用 `tools/call check_permissions`、关闭），先非阻塞获取同一桌面租约并持有至子进程退出，并将结果映射为 `desktopOperationDescription` 已在使用的 `ready` / `denied` / `unavailable`。阶段 0 确认该调用既不弹窗也不操作桌面。绝不静默修改 TCC。输出简明中文指引，说明需要开启的系统设置面板（辅助功能 `辅助功能`、屏幕录制 `屏幕录制`），并说明开启屏幕录制后需重启 Octopus。 验证已有 Agent 占用租约时，显示忙碌，保留上次权限状态，不启动探测子进程。
+- **启动权限探测：** `check_permissions` 是 MCP 工具而非 CLI 子命令。对 `cua-driver` 后端，注册器的探测会在现有 `statusTimeoutMs`（默认 5000 ms）限时内打开一次短 MCP 会话（initialize、以 `prompt: false` 调用 `tools/call check_permissions`、关闭），先非阻塞获取同一桌面租约并持有至子进程退出，并将结果映射为 `desktopOperationDescription` 已在使用的 `ready` / `denied` / `unavailable`。阶段 0 已在 `darwin-arm64` 验证该受租约托管探测可持有锁、在租约竞争时拒绝并发拉起且不产生第二个驱动进程、不改变前台焦点且无子进程；但因阶段 0 的 macOS 宿主已预先授予辅助功能与屏幕录制权限，未授权机器上的 TCC 静默表现与拒绝态上报仍未验证，须在阶段 2 于未授权宿主复测。绝不静默修改 TCC。输出简明中文指引，说明需要开启的系统设置面板（辅助功能 `辅助功能`、屏幕录制 `屏幕录制`），并说明开启屏幕录制后需重启 Octopus。验证已有 Agent 占用租约时，显示忙碌，保留上次权限状态，不启动探测子进程。
 - **Windows UIA / UIPI 提示：** 以中文明确说明 UIPI 限制（非管理员权限的 Octopus 无法操作管理员权限窗口或 UAC 安全桌面）。所有 Windows 子进程都隐藏控制台窗口，这是现有 Tauri 测试 `every_desktop_child_process_hides_its_console` 对桌面拉起进程的要求。
 - **按平台给出预设文案：** 打包的描述写的是「在这台 Mac 上…」。将按平台区分的句子移入 `desktopOperationCopy`，使 Windows 主机永远不显示 Mac 措辞，包括预设目录早已复制过的用户。
-- **后台优先模型指引：** 参照 [computer-use-cua-driver-native](../../packages/experimental/computer-use-cua-driver-native/README.zh.md#model-experience) 提供 `cua-driver` 技能：先定位目标应用与窗口，操作前获取最新状态，优先使用 `element_token` 而非原始坐标，优先后台投递并在被拒时禁止静默切前台重试，支持时用 `run_steps` 批量执行连续机械操作，每次操作后通过新状态核验结果，取消后先检查当前状态再决定是否重试（已投递输入不可回滚）。
+- **后台优先模型指引：** 参照 [computer-use-cua-driver-native](../../packages/experimental/computer-use-cua-driver-native/README.zh.md#model-experience) 提供 `cua-driver` 技能：先定位目标应用与窗口，操作前获取最新状态，优先使用 `element_token` 而非原始坐标，优先后台投递并在被拒时禁止静默切前台重试，在锁定的 `0.28.0` 上使用顺序 `element_token` 动作配合 `verify_state`（内联 `run_steps` 批处理在 `0.28.0` 中不存在且保持未验证，直至后续锁定版本提供），禁止调用 `install_ffmpeg`、`check_for_update` 与个人浏览器配置挂载，并在取消后先检查当前状态再决定是否重试（已投递输入不可回滚）。托管器须通过环境变量禁用 `cua-driver` 遥测与更新检查。
 - **纯文本模型路由：** 默认模型目录中 `DeepSeek-V4.1-Flash` 声明支持图片输入，`DeepSeek-V4-Pro` 仅支持文本。技能必须仅凭 AX/UIA 树即可完成任务，截图只作为补充。
 - **截图附件准入：** 持久化截图继续走现有 `dsh-mcp-client` 图片准入通道，避免原始 base64 膨胀会话日志；当所选模型路由未声明图片输入能力时，透出该通道的诊断提示。
 
@@ -92,8 +92,9 @@ Octopus 安装包对体积高度敏感。根据阶段 0 实测的压缩体积增
 ### 阶段 0：基线评估与后端选型验证（不改变用户可见行为）
 
 1. 在 `darwin-arm64` 与 `win32-x64` 上，用现有 [computer-use-cua-driver-mcp](../../packages/experimental/computer-use-cua-driver-mcp/README.zh.md) 的 e2e 测试（`DSH_COMPUTER_USE_MCP_EXECUTABLE`）实测 `cua-driver-rs-v0.28.0` 独立 `cua-driver` 的 `mcp` 模式（macOS 上加 `--direct`），并记录上游是否为每个平台发布已签名的独立二进制。
-2. 实测并记录基准数据：各平台未压缩与压缩后二进制体积、发现的工具数量与 Schema Token 开销（对比 `agent-desktop 1.2.0` 的 67 个工具）、冷启动耗时、五类常用软件（访达/资源管理器、Chrome/Edge、Excel/WPS、飞书/微信、文本编辑/记事本）的后台窗口命中率、`DeepSeek-V4.1-Flash`（图片输入）与 `DeepSeek-V4-Pro`（纯文本）上的任务成功率、`run_steps` 批量执行稳定性、Windows 上拉起的辅助进程、以 `prompt: false` 调用 `check_permissions` 是否无副作用，以及 macOS `codesign` 与公证表现。
+2. 实测并记录基准数据：各平台未压缩与压缩后二进制体积、发现的工具数量与 Schema Token 开销（对比 `agent-desktop 1.2.0` 的 67 个工具）、冷启动耗时、五类常用软件（访达/资源管理器、Chrome/Edge、Excel/WPS、飞书/微信、文本编辑/记事本）的后台窗口命中率、`DeepSeek-V4.1-Flash`（图片输入）与 `DeepSeek-V4-Pro`（纯文本）上的任务成功率、内联批处理（`run_steps`）是否存在、Windows 上拉起的辅助进程、受租约托管的 `check_permissions({ prompt: false })` 探测及其租约竞争表现，以及 macOS `codesign` 与公证表现。
 3. 在进入阶段 1 前拍板两项决策：选用方案 A（独立 CLI）还是方案 B（独立 Node 子进程），以及按 15 MB 压缩体积阈值选用离线内置还是首次按需准备。
+4. **阶段 0 实测状态：** `darwin-arm64` 良性夹具子集已通过（[阶段 0 报告](2026-12-01-octopus-desktop-operation-cua-driver-stage0-report.zh.md)），在 `darwin-arm64` 选定方案 A，在 `win32-x64` 暂定方案 A（有待实机复核），并将独立文件压缩数值视为估算值，待阶段 2 实产 DMG 与阶段 3 实产 Windows EXE 体积增量实测定案。Windows `win32-x64` 实机执行、`darwin-x64` 实机执行、未授权 macOS TCC 表现、五类真实/实验应用矩阵、真实 DeepSeek API 运行、Windows `WinVerifyTrust` 信任链校验、完整传递依赖 SBOM 许可证核查、内联 `run_steps` 批处理（`0.28.0` 缺失）及 macOS Developer ID 公证仍处于待验收状态。
 
 ### 阶段 1：后端抽象、跨平台租约与托管器重构
 
@@ -110,7 +111,7 @@ Octopus 安装包对体积高度敏感。根据阶段 0 实测的压缩体积增
 1. 新增固定版 Cua Driver macOS 产物的置入与未签名摘要校验脚本（若采用按需准备，则新增锁定清单与本地镜像覆盖校验），与 `scripts/stage-agent-desktop-assets.ts` 及 `scripts/verify-agent-desktop-digest.ts` 保持同等严格度。
 2. 将产物置入、`codesign` 与包体验证接入 [scripts/build-dmg.sh](../../scripts/build-dmg.sh) 和 [scripts/verify-desktop-bundle.sh](../../scripts/verify-desktop-bundle.sh)，包含硬性 AGPL-3.0 / `cua-perception` 拦截检查与 DMG 体积回归检查。
 3. 保持 `@deepseek-ai/dsh-experimental-desktop-operation` 在 [scripts/desktop-profile-plugins.json](../../scripts/desktop-profile-plugins.json) 与 `lockedBundles` 中的固定注册，并通过 `scripts/verify-default-product-isolation.ts` 确认 `standard` 助手未受影响。
-4. 构建可安装 DMG，覆盖安装到已有预设复制目录的旧版 Octopus 上，实测 macOS 上 `desktop-operation` 工具发现、非弹窗权限探测、后台窗口快照与操作、批量 `run_steps`、`agent-desktop` 技能已不存在，以及会话关闭后的租约清理。
+4. 构建可安装 DMG，实测最终压缩后 DMG 体积增量是否满足 15 MB 阈值，覆盖安装到已有预设复制目录的旧版 Octopus 上，实测 macOS 上 `desktop-operation` 工具发现（`mcp__cua-driver__*`）、在已授权与未授权 macOS TCC 状态下的受租约非弹窗 `check_permissions({ prompt: false })` 探测、后台窗口 `get_window_state` 与顺序 `element_token` 动作并经 `verify_state` 核验（内联 `run_steps` 批处理在 `0.28.0` 中不存在且保持未验证）、`agent-desktop` 技能已不存在，以及会话关闭后的租约清理。
 
 ### 阶段 3：Windows EXE（`win32-x64`）落地
 
@@ -131,7 +132,7 @@ Octopus 安装包对体积高度敏感。根据阶段 0 实测的压缩体积增
 | 组合与快照 | 真实组合测试断言 `mcp__cua-driver__*` 工具目录；`pnpm run test:snapshot` 回放新增的 `cua-driver` 会话快照 |
 | 许可证与供应链检查 | 签名前 `PIN.json` / `dependency-lock.json` SHA-256 校验通过；macOS 与 Windows 打包校验器在含 `cua-perception` 或 AGPL-3.0 产物的夹具上必然失败；`THIRD_PARTY_NOTICES.md` 已同步更新 |
 | 安装包体积预算 | 压缩后的 DMG 与 Windows EXE 体积增量处于阶段 0 设定预算内（离线内置 ≤ 15 MB，或按需准备约 0 MB） |
-| macOS 安装后实测 | 构建出的 DMG 覆盖安装旧版后在 `darwin-arm64` 运行 `desktop-operation`：权限探测返回如实中文状态，后台窗口快照与批量动作在不抢焦点的前提下成功，`agent-desktop` 技能不存在，第二个并发 Agent 收到 `SHARED_DESKTOP_LEASE_HELD`，关闭 Agent 后租约释放 |
+| macOS 安装后实测 | 构建出的 DMG 覆盖安装旧版后在 `darwin-arm64` 运行 `desktop-operation`：受租约的 `check_permissions({ prompt: false })` 在已授权与未授权 macOS TCC 宿主上返回如实中文状态，后台 `get_window_state`、顺序 `element_token` 动作与 `verify_state` 在不抢焦点的前提下成功（内联 `run_steps` 批处理在 `0.28.0` 中缺失且保持未验证），`agent-desktop` 技能不存在，第二个并发 Agent 收到 `SHARED_DESKTOP_LEASE_HELD` 且未派生第二个驱动进程，关闭 Agent 后租约释放 |
 | Windows 安装后实测 | `desktop-windows.yml` 构建的 EXE 在 `win32-x64` 通过 `verify-desktop-exe.mjs`：无控制台弹窗闪烁，预设使用 Windows 措辞，后台 UIA 操作成功，第二个并发 Agent 被明确拒绝，杀死托管器会终止 `cua-driver` 并释放租约 |
 | 文档与国际化门禁 | 包 README（Config、Model Experience、Known Limitations）、`config-catalog`、升级指南、`doc-sync` 与 `test:docs` 全部通过，且无硬编码客户端文案（`verify-client-ui-i18n`） |
 

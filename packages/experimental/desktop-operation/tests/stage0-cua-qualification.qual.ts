@@ -11,9 +11,12 @@
  *   pnpm exec vitest run --config packages/experimental/desktop-operation/vitest.qual.config.ts
  */
 import { existsSync } from 'node:fs'
-import { isAbsolute } from 'node:path'
+import { chmod, copyFile, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { isAbsolute, join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import { SHARED_DESKTOP_LEASE_HELD } from '../src/lease.ts'
+import { PINNED_STAGE0_BINARIES } from './stage0/artifact-inspector.ts'
 import { runStage0Qualification } from './stage0/stage0-harness.ts'
 
 function requiredAbsoluteEnv(name: string): string {
@@ -49,14 +52,21 @@ describe('Stage 0 real out-of-process MCP qualification (darwin-arm64)', () => {
       coldStartRuns: 3,
     })
 
-    // 1. Binary signing, thinning, and size budget assertions.
+    // 1. Pinned digest verification, binary signing, thinning, and size-budget estimate assertions.
+    expect(report.verifiedInputs.agentDesktop.variant.variant).toBe('darwin-arm64')
+    expect(report.verifiedInputs.agentDesktopHelper.variant.variant).toBe('darwin-arm64')
+    expect(['darwin-universal', 'darwin-arm64-thin']).toContain(report.verifiedInputs.cuaDriverMacos.variant.variant)
     expect(report.macBinaries.cuaDriver.codesignVerifyOk).toBe(true)
     expect(report.macBinaries.cuaDriver.codesignAuthority).toContain('Cua AI, Inc.')
+    expect(report.macBinaries.cuaDriver.arm64Thin?.sha256).toBe(
+      PINNED_STAGE0_BINARIES.cuaDriverMacos.find(entry => entry.variant === 'darwin-arm64-thin')?.sha256,
+    )
     expect(report.macBinaries.cuaDriver.arm64Thin?.codesignVerifyBeforeResignOk).toBe(true)
     expect(report.macBinaries.cuaDriver.arm64Thin?.adHocHardenedResignRunsVersionOk).toBe(true)
     expect(report.macBinaries.cuaDriver.arm64Thin?.budgetDecimal15Mb.deliveryMode).toBe('offline-bundled')
 
     if (report.win64Artifacts !== undefined) {
+      expect(report.verifiedInputs.cuaDriverWin64?.variant.variant).toBe('win32-x64')
       expect(report.win64Artifacts.driverExe.machine).toBe('x86_64')
       expect(report.win64Artifacts.driverExe.subsystem).toBe('WINDOWS_CUI')
       expect(report.win64Artifacts.driverExe.hasAuthenticodeTable).toBe(true)
@@ -80,12 +90,27 @@ describe('Stage 0 real out-of-process MCP qualification (darwin-arm64)', () => {
       report.mcpComparison.agentDesktop.catalog.schemaJsonBytes,
     )
 
-    // 3. Side-effect-free permission probe under `--direct`.
-    expect(report.mcpComparison.cuaDriver.permissions.ok).toBe(true)
-    expect(report.mcpComparison.cuaDriver.permissions.attribution).toBe('host')
-    expect(report.mcpComparison.cuaDriver.permissions.directRuntime).toBe(true)
-    expect(report.mcpComparison.cuaDriver.permissions.driverChildPids).toEqual([])
-    expect(report.mcpComparison.cuaDriver.permissions.promptTrueSideEffectFree).toBe(true)
+    // 3. Leased supervised `check_permissions({ prompt: false })` probe & contention assertions.
+    const permissions = report.mcpComparison.cuaDriver.permissions
+    expect(permissions.ok).toBe(true)
+    expect(permissions.leasedThroughSupervisor).toBe(true)
+    expect(permissions.supervisorPid).toBeGreaterThan(0)
+    expect(permissions.driverPid).toBeGreaterThan(0)
+    expect(permissions.attribution).toBe('host')
+    expect(permissions.directRuntime).toBe(true)
+    expect(permissions.driverChildPids).toEqual([])
+    expect(permissions.activeDriverPidsDuringProbe).toEqual([permissions.driverPid])
+    expect(permissions.activeDriverPidsDuringContention).toEqual([permissions.driverPid])
+    expect(permissions.contendingSupervisorChildPids).toEqual([])
+    expect(permissions.noSecondDriverDuringContention).toBe(true)
+    expect(permissions.probeHoldsLease).toBe(true)
+    expect(permissions.contentionExitCode).toBe(2)
+    expect(permissions.contentionStderr).toContain(SHARED_DESKTOP_LEASE_HELD)
+    expect(permissions.frontmostPidUnchanged).toBe(true)
+    expect(permissions.leaseReleasedAfterProbe).toBe(true)
+    if (permissions.hostAlreadyGrantedTcc) {
+      expect(permissions.ungrantedTccBehaviorVerified).toBe(false)
+    }
 
     // 4. Benign dedicated test windows: background hit rate & no focus steal.
     const cuaFixtures = report.benignFixtures?.cuaDriver ?? []
@@ -142,5 +167,62 @@ describe('Stage 0 real out-of-process MCP qualification (darwin-arm64)', () => {
     expect(report.crossBackendLease.agentDesktopBlockedByCuaExitCode).toBe(2)
     expect(report.crossBackendLease.cuaRetainsFd3AfterSupervisorSigkill).toBe(true)
     expect(report.crossBackendLease.releasedAfterCuaSigkill).toBe(true)
+  })
+
+  it('rejects tampered macOS helper, cua-driver, or Windows executable bytes before spawning anything', async () => {
+    const agentDesktopDir = requiredAbsoluteEnv('DSH_STAGE0_AGENT_DESKTOP_DIR')
+    const cuaDriverBin = requiredAbsoluteEnv('DSH_STAGE0_CUA_DRIVER_BIN')
+
+    const tempDir = await mkdtemp(join(tmpdir(), 'stage0-qual-neg-'))
+    try {
+      const marker = join(tempDir, 'MUST_NOT_RUN')
+      const trap = `#!/bin/sh\necho ran > "${marker}"\nexit 0\n`
+
+      // Case A: valid agent-desktop dir + tampered cua-driver binary.
+      const fakeCua = join(tempDir, 'cua-driver')
+      await writeFile(fakeCua, trap, 'utf8')
+      await chmod(fakeCua, 0o755)
+      await expect(
+        runStage0Qualification({
+          agentDesktopDir,
+          cuaDriverBin: fakeCua,
+          coldStartRuns: 1,
+          skipGuiFixtures: true,
+        }),
+      ).rejects.toThrow(/pinned binary digest mismatch/)
+
+      // Case B: valid agent-desktop binary + tampered macOS helper + valid cua-driver.
+      const tamperedAdDir = join(tempDir, 'tampered-ad')
+      await mkdir(tamperedAdDir)
+      await copyFile(join(agentDesktopDir, 'agent-desktop'), join(tamperedAdDir, 'agent-desktop'))
+      await writeFile(join(tamperedAdDir, 'agent-desktop-macos-helper'), trap, 'utf8')
+      await chmod(join(tamperedAdDir, 'agent-desktop-macos-helper'), 0o755)
+      await expect(
+        runStage0Qualification({
+          agentDesktopDir: tamperedAdDir,
+          cuaDriverBin,
+          coldStartRuns: 1,
+          skipGuiFixtures: true,
+        }),
+      ).rejects.toThrow(/pinned binary digest mismatch/)
+
+      // Case C: valid macOS binaries + tampered optional Windows cua-driver.exe.
+      const tamperedWinDir = join(tempDir, 'tampered-win64')
+      await mkdir(tamperedWinDir)
+      await writeFile(join(tamperedWinDir, 'cua-driver.exe'), 'tampered-pe-bytes', 'utf8')
+      await expect(
+        runStage0Qualification({
+          agentDesktopDir,
+          cuaDriverBin,
+          cuaWin64Dir: tamperedWinDir,
+          coldStartRuns: 1,
+          skipGuiFixtures: true,
+        }),
+      ).rejects.toThrow(/pinned binary digest mismatch/)
+
+      expect(existsSync(marker)).toBe(false)
+    } finally {
+      await rm(tempDir, { recursive: true, force: true })
+    }
   })
 })

@@ -6,26 +6,26 @@
   en: 8c45f6482e015570
   zh: f67ee3d1b4865e2c
 /octopus-desktop-operation-cua-driver-stage-0-qualification-report/scope-and-host-environment:
-  en: d9af905789be7658
-  zh: e776dfa80f6ac9ac
-/octopus-desktop-operation-cua-driver-stage-0-qualification-report/locked-stage-0-decisions:
-  en: c3f4695343f64bdc
-  zh: 319a9839916acc4b
-/octopus-desktop-operation-cua-driver-stage-0-qualification-report/upstream-artifacts-sizes-signing-and-license-hygiene:
-  en: 484dcce42f793f22
-  zh: c120073c64ef3211
+  en: 5c82867463facd85
+  zh: e697e3a9f45e76b6
+/octopus-desktop-operation-cua-driver-stage-0-qualification-report/stage-0-decisions-and-provisional-status:
+  en: d1bacad78367001b
+  zh: 1c4a842ac7ff79cb
+/octopus-desktop-operation-cua-driver-stage-0-qualification-report/upstream-artifacts-enforced-digests-signing-and-screening-limits:
+  en: 45a56d6b2bd0d37e
+  zh: 4188a5a711653949
 /octopus-desktop-operation-cua-driver-stage-0-qualification-report/real-out-of-process-mcp-comparison:
-  en: 0007f838e1b41101
-  zh: b92151023e516f5d
+  en: 03990dc27d1ffb2a
+  zh: d4874c9ccbcac770
 /octopus-desktop-operation-cua-driver-stage-0-qualification-report/benign-dedicated-test-windows-text-only-paths-and-lease-isolation:
-  en: b2709d894389e42e
-  zh: 57eddb2aadf32bef
+  en: e66ee0804501c789
+  zh: 0a5f14212a299293
 /octopus-desktop-operation-cua-driver-stage-0-qualification-report/windows-containment-feasibility-and-artifact-audit:
-  en: 1bc0c417f78a9e24
-  zh: 4efd21a9a3d7ba61
+  en: a6e52ecdd2818d9c
+  zh: b3260e9f35a81ae4
 /octopus-desktop-operation-cua-driver-stage-0-qualification-report/repeatable-qualification-harness-and-commands:
-  en: 784f5ba34b6ba9dd
-  zh: 63ecb33061ee8e4a
+  en: 6974891359572126
+  zh: b8df37ef33c2e4e7
 /octopus-desktop-operation-cua-driver-stage-0-qualification-report/unverified-targets-and-exact-blockers:
-  en: fb84e7c911f9b786
-  zh: c8aa2bacda0159fa
+  en: 434fadf16a693690
+  zh: da45c1aa9c66626f

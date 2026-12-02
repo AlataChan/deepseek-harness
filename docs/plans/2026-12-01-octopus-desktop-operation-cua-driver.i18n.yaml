@@ -9,8 +9,8 @@
   en: bbc91f7f1b95aa5c
   zh: c18b2c0f3f737271
 /octopus-desktop-operation-cua-driver-integration-plan/current-baseline-and-gaps:
-  en: c8ad7081d513b2b2
-  zh: 3956f2a8f9dc74a6
+  en: 925d8a0ed2363949
+  zh: 6c73052876db5106
 /octopus-desktop-operation-cua-driver-integration-plan/architecture-decisions:
   en: 84aee57fab95d088
   zh: 3304b4ceec3b5d85
@@ -24,14 +24,14 @@
   en: 56ab7ae73709c9b0
   zh: 76ff09db7593603b
 /octopus-desktop-operation-cua-driver-integration-plan/architecture-decisions/4-delivery-model-and-installer-size-budget:
-  en: cc27240ac1878124
-  zh: b3fed5ad3747ed18
+  en: bdd2453f22402e5a
+  zh: c0c0238d7b600804
 /octopus-desktop-operation-cua-driver-integration-plan/architecture-decisions/5-license-hygiene-and-supply-chain-checks:
-  en: 96a005b5fdb61271
-  zh: 8dec84f860ce43ec
+  en: f9fbf10b54b5b41f
+  zh: 978e54ecd577a57f
 /octopus-desktop-operation-cua-driver-integration-plan/architecture-decisions/6-permissions-safety-boundaries-and-chinese-desktop-ux:
-  en: 58de26d7a0ae8425
-  zh: 6aee3b8565bf072d
+  en: 3922c33edb7e5ad3
+  zh: f12aba98b0c49821
 /octopus-desktop-operation-cua-driver-integration-plan/architecture-decisions/7-installed-preset-refresh:
   en: 931417d7fb489a68
   zh: aa05a7d8f20b1266
@@ -39,14 +39,14 @@
   en: 4e7dbcb3809d9fcf
   zh: 0705e0036b4c9bf9
 /octopus-desktop-operation-cua-driver-integration-plan/staged-implementation-plan/stage-0-benchmark-and-backend-selection-spike-no-user-facing-change:
-  en: 12e7ed8fc2f91e03
-  zh: 27c5cd8a34a51660
+  en: 9f6a8d0faf940238
+  zh: 9b353a9ab8519c8e
 /octopus-desktop-operation-cua-driver-integration-plan/staged-implementation-plan/stage-1-backend-adapter-cross-platform-lease-and-supervisor-refactor:
   en: a59cca3b3fc8b8ca
   zh: 6cc24cb509c2e3ae
 /octopus-desktop-operation-cua-driver-integration-plan/staged-implementation-plan/stage-2-macos-dmg-staging-signing-and-verification:
-  en: b99a8751131a84d9
-  zh: 5c279236fd5dece2
+  en: 576176847fbce79a
+  zh: fc45d71f312da266
 /octopus-desktop-operation-cua-driver-integration-plan/staged-implementation-plan/stage-3-windows-exe-win32-x64-rollout:
   en: 2250e42a25bbf44f
   zh: fec3f1da06e97227
@@ -54,8 +54,8 @@
   en: 1300f227fc46541b
   zh: aa265e267cac07df
 /octopus-desktop-operation-cua-driver-integration-plan/acceptance-gates:
-  en: d4853e7c2126adde
-  zh: 0035718bd5750d1a
+  en: 5d3f790725d50905
+  zh: a825e7867df89bce
 /octopus-desktop-operation-cua-driver-integration-plan/risks-and-mitigations:
   en: 7b007fb5cec13c85
   zh: 3562eb8552b076ae

@@ -1,8 +1,11 @@
 /**
- * Pure artifact, PE header, license hygiene, size budget, and MCP catalog metrics
+ * Pure artifact digest verification, PE header parsing, disallowed-component scanning,
+ * size-budget evaluation, MCP catalog metrics, and leased permission-probe validation
  * used by the desktop-operation Stage 0 Cua Driver qualification suite.
  * @module @deepseek-ai/dsh-experimental-desktop-operation/tests/stage0/artifact-inspector
  */
+
+import { createHash } from 'node:crypto'
 
 /** Pinned archive metadata verified during Stage 0 qualification. */
 export interface PinnedArchiveRecord {
@@ -16,19 +19,19 @@ export interface PinnedArchiveRecord {
   readonly sha256: string
   /** Target host tuple or role label. */
   readonly target: string
-  /** SPDX license posture of the staged payload. */
+  /** Declared upstream license summary (not a full transitive SBOM audit). */
   readonly license: string
 }
 
 /** Pinned Stage 0 baseline and Cua Driver upstream archives. */
-export const PINNED_STAGE0_ARTIFACTS: Readonly<Record<string, PinnedArchiveRecord>> = {
+export const PINNED_STAGE0_ARTIFACTS = {
   agentDesktopDarwinArm64: {
     releaseTag: 'v1.2.0',
     filename: 'agent-desktop-v1.2.0-aarch64-apple-darwin.tar.gz',
     bytes: 2_230_641,
     sha256: '219813428bb1ad8decae172faed05c5964a2415170df402e2786ccfa6452ba82',
     target: 'darwin-arm64',
-    license: 'Apache-2.0',
+    license: 'Apache-2.0 (declared upstream)',
   },
   cuaDriverDarwinUniversalBinary: {
     releaseTag: 'cua-driver-rs-v0.28.0',
@@ -36,7 +39,7 @@ export const PINNED_STAGE0_ARTIFACTS: Readonly<Record<string, PinnedArchiveRecor
     bytes: 43_487_545,
     sha256: 'aaaa29538fe7b1f103afb4eddeefe2dc137690f91f8074e333cfe0e76b49918d',
     target: 'darwin-universal',
-    license: 'MIT (standalone CLI); composite archive also includes MPL-2.0 Node runtime',
+    license: 'Upstream declares MIT for standalone CLI; composite archive also includes MPL-2.0 Node runtime',
   },
   cuaDriverWin64Binary: {
     releaseTag: 'cua-driver-rs-v0.28.0',
@@ -44,7 +47,7 @@ export const PINNED_STAGE0_ARTIFACTS: Readonly<Record<string, PinnedArchiveRecor
     bytes: 29_006_005,
     sha256: '9db2096df8d80da4e73ffb797947dcdfab2a362faddd9d1b77682c77aace5aa9',
     target: 'win32-x64',
-    license: 'MIT (standalone CLI); composite archive also includes MPL-2.0 Node runtime',
+    license: 'Upstream declares MIT for standalone CLI; composite archive also includes MPL-2.0 Node runtime',
   },
   cuaDriverSkills: {
     releaseTag: 'cua-driver-rs-v0.28.0',
@@ -52,7 +55,7 @@ export const PINNED_STAGE0_ARTIFACTS: Readonly<Record<string, PinnedArchiveRecor
     bytes: 83_205,
     sha256: 'c5592f4bc13e16784a8458db9412d88cd606fbd6f9574be7e1a386030c580f60',
     target: 'cross-platform-docs',
-    license: 'MIT',
+    license: 'MIT (declared upstream)',
   },
   cuaDriverNpmDarwinArm64: {
     releaseTag: 'cua-driver-rs-v0.28.0',
@@ -60,7 +63,7 @@ export const PINNED_STAGE0_ARTIFACTS: Readonly<Record<string, PinnedArchiveRecor
     bytes: 18_211_746,
     sha256: '9a7cddd8d44d929b8b9f47e32f8d9820475b14b89dbf974db07729ea95950e04',
     target: 'darwin-arm64-npm-sdk',
-    license: 'MIT AND MPL-2.0',
+    license: 'MIT AND MPL-2.0 (declared upstream)',
   },
   cuaDriverNpmWin64: {
     releaseTag: 'cua-driver-rs-v0.28.0',
@@ -68,8 +71,176 @@ export const PINNED_STAGE0_ARTIFACTS: Readonly<Record<string, PinnedArchiveRecor
     bytes: 9_203_498,
     sha256: 'b05d12dce2c2afde83376136c42c19dc2816a138d597998c7802485681be8dbd',
     target: 'win32-x64-npm-sdk',
-    license: 'MIT AND MPL-2.0',
+    license: 'MIT AND MPL-2.0 (declared upstream)',
   },
+} as const satisfies Readonly<Record<string, PinnedArchiveRecord>>
+
+/** Key identifying one pinned upstream archive in {@link PINNED_STAGE0_ARTIFACTS}. */
+export type PinnedArchiveKey = keyof typeof PINNED_STAGE0_ARTIFACTS
+
+/** Executable or helper role verified against pinned extracted release digests before running. */
+export type PinnedBinaryRole =
+  | 'agentDesktop'
+  | 'agentDesktopHelper'
+  | 'cuaDriverMacos'
+  | 'cuaDriverWin64'
+  | 'cuaDriverUiaWin64'
+
+/** Exact byte length and SHA-256 of one extracted executable/helper or deterministic Mach-O slice. */
+export interface PinnedBinaryVariant {
+  /** Variant label (for example `darwin-universal`, `darwin-arm64-thin`, or `win32-x64`). */
+  readonly variant: string
+  /** Archive key in {@link PINNED_STAGE0_ARTIFACTS} from which these exact bytes are derived. */
+  readonly sourceArchiveKey: PinnedArchiveKey
+  /** Expected extracted executable basename. */
+  readonly filename: string
+  /** Exact expected byte length. */
+  readonly bytes: number
+  /** Lowercase hex SHA-256 digest of the executable bytes. */
+  readonly sha256: string
+}
+
+/** Pinned extracted executable, helper, and deterministic `lipo -thin` slice digests. */
+export const PINNED_STAGE0_BINARIES: Readonly<Record<PinnedBinaryRole, readonly PinnedBinaryVariant[]>> = {
+  agentDesktop: [
+    {
+      variant: 'darwin-arm64',
+      sourceArchiveKey: 'agentDesktopDarwinArm64',
+      filename: 'agent-desktop',
+      bytes: 3_824_448,
+      sha256: 'dec75e0bba0d1f9b589bdb88188770ad1a199cde9e02cf0a5b94175491f738e9',
+    },
+  ],
+  agentDesktopHelper: [
+    {
+      variant: 'darwin-arm64',
+      sourceArchiveKey: 'agentDesktopDarwinArm64',
+      filename: 'agent-desktop-macos-helper',
+      bytes: 529_616,
+      sha256: '4a795a40ba7fc93b726b0834342f0225779c30d83e28f1f219db479860c38a78',
+    },
+  ],
+  cuaDriverMacos: [
+    {
+      variant: 'darwin-universal',
+      sourceArchiveKey: 'cuaDriverDarwinUniversalBinary',
+      filename: 'cua-driver',
+      bytes: 65_520_416,
+      sha256: 'e0d802a126a8fc90af74ef9cccd7dde5ba82feea26c3a2ad8c492ad1f444bb1e',
+    },
+    {
+      variant: 'darwin-arm64-thin',
+      sourceArchiveKey: 'cuaDriverDarwinUniversalBinary',
+      filename: 'cua-driver',
+      bytes: 31_621_920,
+      sha256: 'a29bfdcda708a28bdb0f844d9d360f3de0f5d0171eac29f2d3e82b45df08808a',
+    },
+    {
+      variant: 'darwin-x86_64-thin',
+      sourceArchiveKey: 'cuaDriverDarwinUniversalBinary',
+      filename: 'cua-driver',
+      bytes: 33_867_856,
+      sha256: 'fbb88f2f703aca9c884b769e23416be303e90ebad7d3ab394234ed6a0e0b8363',
+    },
+  ],
+  cuaDriverWin64: [
+    {
+      variant: 'win32-x64',
+      sourceArchiveKey: 'cuaDriverWin64Binary',
+      filename: 'cua-driver.exe',
+      bytes: 30_883_144,
+      sha256: 'b67f6bf2f6066000c8efb809a49df34f88e51ac3bdf77e454c4da5fcc431fc22',
+    },
+  ],
+  cuaDriverUiaWin64: [
+    {
+      variant: 'win32-x64',
+      sourceArchiveKey: 'cuaDriverWin64Binary',
+      filename: 'cua-driver-uia.exe',
+      bytes: 21_161_296,
+      sha256: '066c0ef4af907c183cb3a38d053b6648ea178b3a847e0e52557dca01ea529ee4',
+    },
+  ],
+}
+
+/** Verified binding between supplied executable bytes and a pinned upstream release variant. */
+export interface VerifiedPinnedBinary {
+  /** Role verified (`agentDesktop`, `cuaDriverMacos`, etc.). */
+  readonly role: PinnedBinaryRole
+  /** Matched pinned variant entry. */
+  readonly variant: PinnedBinaryVariant
+  /** Upstream archive record from which the matched binary derives. */
+  readonly archive: PinnedArchiveRecord
+  /** Measured byte length of the supplied file. */
+  readonly actualBytes: number
+  /** Measured lowercase hex SHA-256 digest of the supplied file. */
+  readonly actualSha256: string
+}
+
+/**
+ * Verify raw archive bytes against {@link PINNED_STAGE0_ARTIFACTS}.
+ * @param archiveKey - archive identifier in {@link PINNED_STAGE0_ARTIFACTS}.
+ * @param bytes - complete archive bytes read from disk.
+ * @param label - optional display label included in mismatch diagnostics.
+ * @returns matched archive record with observed byte length and SHA-256.
+ * @throws {Error} when byte length or SHA-256 differs from the pinned archive.
+ */
+export function verifyPinnedArchiveBytes(
+  archiveKey: PinnedArchiveKey,
+  bytes: Uint8Array,
+  label?: string,
+): { readonly archive: PinnedArchiveRecord; readonly actualBytes: number; readonly actualSha256: string } {
+  const archive = PINNED_STAGE0_ARTIFACTS[archiveKey]
+  const actualSha256 = createHash('sha256').update(bytes).digest('hex')
+  if (bytes.byteLength !== archive.bytes || actualSha256 !== archive.sha256) {
+    throw new Error(
+      `stage0: pinned archive mismatch for ${label ?? archive.filename}: `
+      + `expected ${String(archive.bytes)} B (${archive.sha256}), `
+      + `got ${String(bytes.byteLength)} B (${actualSha256})`,
+    )
+  }
+  return { archive, actualBytes: bytes.byteLength, actualSha256 }
+}
+
+/**
+ * Verify extracted executable or helper bytes against {@link PINNED_STAGE0_BINARIES} before execution.
+ * @param role - executable or helper role being checked.
+ * @param bytes - complete binary bytes read from disk.
+ * @param options - optional file label and restricted subset of accepted variant names.
+ * @returns verified match linking the supplied bytes to its pinned upstream archive.
+ * @throws {Error} when byte length or SHA-256 does not match any accepted pinned variant.
+ */
+export function verifyPinnedBinaryBytes(
+  role: PinnedBinaryRole,
+  bytes: Uint8Array,
+  options: {
+    readonly label?: string
+    readonly allowedVariants?: readonly string[]
+  } = {},
+): VerifiedPinnedBinary {
+  const allVariants = PINNED_STAGE0_BINARIES[role]
+  const candidates = options.allowedVariants === undefined
+    ? allVariants
+    : allVariants.filter(entry => options.allowedVariants?.includes(entry.variant) === true)
+  if (candidates.length === 0) {
+    throw new Error(`stage0: no pinned binary variants configured for ${role}`)
+  }
+  const actualSha256 = createHash('sha256').update(bytes).digest('hex')
+  const matched = candidates.find(entry => entry.bytes === bytes.byteLength && entry.sha256 === actualSha256)
+  if (matched === undefined) {
+    const expected = candidates.map(entry => `${entry.variant}=${String(entry.bytes)}B:${entry.sha256}`).join(', ')
+    throw new Error(
+      `stage0: pinned binary digest mismatch for ${options.label ?? role}: `
+      + `got ${String(bytes.byteLength)} B (${actualSha256}); expected one of [${expected}]`,
+    )
+  }
+  return {
+    role,
+    variant: matched,
+    archive: PINNED_STAGE0_ARTIFACTS[matched.sourceArchiveKey],
+    actualBytes: bytes.byteLength,
+    actualSha256,
+  }
 }
 
 /** 15 MB binary size budget threshold in bytes (decimal 15,000,000 and binary 15 MiB). */
@@ -81,7 +252,11 @@ export const INSTALLER_DELTA_BUDGET_MIB_BYTES = 15 * 1024 * 1024
 /** DeepSeek function-name character limit enforced across model requests. */
 export const DEEPSEEK_MAX_TOOL_NAME_LENGTH = 64
 
-/** Static PE header, import table, and Authenticode summary for a Windows binary. */
+/**
+ * Static PE header, import table, and Authenticode Security Directory summary for a Windows binary.
+ * Presence of an Authenticode table confirms embedded PKCS#7 metadata only; it does not perform
+ * cryptographic Authenticode verification or Windows trust-chain (`WinVerifyTrust`) validation.
+ */
 export interface PeBinarySummary {
   /** Total byte length of the inspected image. */
   readonly bytes: number
@@ -93,9 +268,9 @@ export interface PeBinarySummary {
   readonly subsystem: string
   /** DLL names referenced in the PE import directory table. */
   readonly imports: readonly string[]
-  /** Whether a non-empty Authenticode Security Directory table is present. */
+  /** Whether a non-empty Authenticode Security Directory table is present (not trust-chain validation). */
   readonly hasAuthenticodeTable: boolean
-  /** Security Directory byte length (0 when unsigned). */
+  /** Security Directory byte length (0 when absent). */
   readonly authenticodeTableBytes: number
 }
 
@@ -106,10 +281,10 @@ interface PeSection {
 }
 
 /**
- * Parse PE32/PE32+ headers, DLL imports, and Authenticode certificate table presence.
- * Runs purely on bytes so macOS and Linux hosts can verify Windows artifacts statically.
+ * Parse PE32/PE32+ headers, DLL imports, and Authenticode Security Directory presence.
+ * Runs purely on bytes on non-Windows hosts; does not verify cryptographic signatures or Windows trust chains.
  * @param bytes - complete PE binary bytes.
- * @returns machine, subsystem, imported DLL names, and Authenticode table metadata.
+ * @returns machine, subsystem, imported DLL names, and Security Directory metadata.
  * @throws {Error} when `bytes` does not begin with valid MZ and PE signatures.
  */
 export function inspectPeBinary(bytes: Uint8Array): PeBinarySummary {
@@ -240,11 +415,13 @@ const DISALLOWED_CONTENT_RULES: ReadonlyArray<readonly [RegExp, DisallowedArtifa
 ]
 
 /**
- * Scan staged file names and optional text contents for disallowed perception, AGPL/GPL,
+ * Scan staged file names and optional text contents for known disallowed perception, AGPL/GPL,
  * and Candidate-B MPL-2.0 Node runtime artifacts.
+ * Component and string screening does not audit all transitive statically linked dependencies
+ * or replace a full SBOM/license review.
  * @param entries - file names or relative paths inside a staged tree.
- * @param options - whether Candidate-A MIT-only mode forbids `cua_driver_node_runtime.node`, plus optional text bodies.
- * @returns deterministic list of violations; empty means the staged set is clean.
+ * @param options - whether Candidate-A mode forbids `cua_driver_node_runtime.node`, plus optional text bodies.
+ * @returns deterministic list of violations; empty means no screened rule matched.
  */
 export function scanDisallowedLicenseArtifacts(
   entries: readonly string[],
@@ -423,4 +600,260 @@ export function summarizeCatalogMetrics(
 function stripMcpPrefix(name: string): string {
   const match = /^mcp__[^_]+(?:-[^_]+)*__(.+)$/.exec(name)
   return match?.[1] ?? name
+}
+
+/** One parsed row from `ps -axww -o pid=,ppid=,command=`. */
+export interface ProcessTableEntry {
+  /** Process identifier. */
+  readonly pid: number
+  /** Parent process identifier. */
+  readonly ppid: number
+  /** Full command line string reported by `ps`. */
+  readonly command: string
+}
+
+/**
+ * Parse output from `ps -axww -o pid=,ppid=,command=`.
+ * Fails loud when output is empty or contains no valid process rows.
+ * @param stdout - raw stdout text captured from `ps`.
+ * @returns non-empty array of parsed process rows.
+ * @throws {Error} when no process rows can be parsed.
+ */
+export function parsePsProcessTable(stdout: string): ProcessTableEntry[] {
+  const entries: ProcessTableEntry[] = []
+  for (const rawLine of stdout.split('\n')) {
+    const line = rawLine.trim()
+    if (line === '') continue
+    const match = /^(\d+)\s+(\d+)\s+(.+)$/.exec(line)
+    if (match === null) continue
+    const pid = Number(match[1])
+    const ppid = Number(match[2])
+    const command = match[3]!.trim()
+    if (Number.isInteger(pid) && pid > 0 && Number.isInteger(ppid) && ppid >= 0 && command !== '') {
+      entries.push({ pid, ppid, command })
+    }
+  }
+  if (entries.length === 0) {
+    throw new Error('stage0: OS process table observation returned zero valid entries')
+  }
+  return entries
+}
+
+/** Raw runtime observations collected during a leased `check_permissions({ prompt: false })` probe. */
+export interface PermissionProbeObservationInput {
+  /** Round-trip latency of `check_permissions({ prompt: false })` in milliseconds. */
+  readonly elapsedMs: number
+  /** Whether the MCP tool execution reported `isError`. */
+  readonly isError: boolean
+  /** Structured `accessibility` boolean from the MCP response. */
+  readonly accessibility: boolean | undefined
+  /** Structured `screen_recording` boolean from the MCP response. */
+  readonly screenRecording: boolean | undefined
+  /** Structured `source.attribution` string from the MCP response. */
+  readonly attribution: string | undefined
+  /** Structured `source.direct_runtime` boolean from the MCP response. */
+  readonly directRuntime: boolean | undefined
+  /** Structured `source.pid` reported by the driver. */
+  readonly driverPid: number | undefined
+  /** Lock file path held by the leased supervisor. */
+  readonly lockPath: string
+  /** Executable paths matching the staged `cua-driver` binary (requested and resolved realpath). */
+  readonly cuaDriverPaths: readonly string[]
+  /** Full OS process table observed while the leased probe session is open. */
+  readonly processTableDuringProbe: readonly ProcessTableEntry[]
+  /** Frontmost application PID observed before `check_permissions({ prompt: false })`. */
+  readonly frontmostPidBefore: number | null
+  /** Frontmost application PID observed after `check_permissions({ prompt: false })`. */
+  readonly frontmostPidAfter: number | null
+  /** Whether a nonblocking `acquireDesktopLease(lockPath)` was rejected while the probe was open. */
+  readonly probeHoldsLease: boolean
+  /** PID of the contending supervisor process attempted during lease contention. */
+  readonly contendingSupervisorPid: number | undefined
+  /** Exit code of the contending supervisor process. */
+  readonly contentionExitCode: number | null
+  /** Stderr output from the contending supervisor process. */
+  readonly contentionStderr: string
+  /** Process rows observed across snapshots taken during and immediately after contention. */
+  readonly processTableDuringContention: readonly ProcessTableEntry[]
+}
+
+/** Validated, fail-closed observations from a leased `check_permissions({ prompt: false })` probe. */
+export interface ValidatedPermissionProbe {
+  /** Round-trip latency of `check_permissions({ prompt: false })` in milliseconds. */
+  readonly elapsedMs: number
+  /** Whether `check_permissions({ prompt: false })` completed without error. */
+  readonly ok: boolean
+  /** Whether the driver ran as a child of the leased desktop-operation supervisor for `lockPath`. */
+  readonly leasedThroughSupervisor: boolean
+  /** Observed PID of the leased supervisor parent process. */
+  readonly supervisorPid: number
+  /** Observed PID of the leased `cua-driver` process. */
+  readonly driverPid: number
+  /** Reported Accessibility grant boolean. */
+  readonly accessibility: boolean
+  /** Reported Screen Recording grant boolean. */
+  readonly screenRecording: boolean
+  /** Reported TCC attribution (`host` expected under `--direct`). */
+  readonly attribution: string
+  /** Reported `direct_runtime` boolean (`true` expected under `--direct`). */
+  readonly directRuntime: boolean
+  /** Direct child PIDs of `driverPid` observed in the OS process table (empty expected). */
+  readonly driverChildPids: readonly number[]
+  /** All `cua-driver` executable PIDs observed while the probe session was open. */
+  readonly activeDriverPidsDuringProbe: readonly number[]
+  /** All `cua-driver` executable PIDs observed across contention snapshots. */
+  readonly activeDriverPidsDuringContention: readonly number[]
+  /** Direct child PIDs observed for the contending supervisor (empty expected). */
+  readonly contendingSupervisorChildPids: readonly number[]
+  /** Whether contention kept exactly the single holder `driverPid` with zero second driver. */
+  readonly noSecondDriverDuringContention: boolean
+  /** Whether `lockPath` rejected nonblocking `acquireDesktopLease` while the probe was open. */
+  readonly probeHoldsLease: boolean
+  /** Exit code from the contending supervised launch (2 expected). */
+  readonly contentionExitCode: number | null
+  /** Stderr line emitted by the contending supervised launch. */
+  readonly contentionStderr: string
+  /** Frontmost application PID observed before the probe call. */
+  readonly frontmostPidBefore: number
+  /** Frontmost application PID observed after the probe call. */
+  readonly frontmostPidAfter: number
+  /** Whether frontmost application focus stayed unchanged across the probe. */
+  readonly frontmostPidUnchanged: boolean
+  /** True when the host already held both Accessibility and Screen Recording grants before the probe. */
+  readonly hostAlreadyGrantedTcc: boolean
+  /** False when the host was already granted both TCC permissions, because ungranted prompt suppression cannot be established. */
+  readonly ungrantedTccBehaviorVerified: boolean
+  /** Explicit statement describing what TCC behavior this host could or could not establish. */
+  readonly tccBehaviorNote: string
+}
+
+function isCuaDriverExecutableCommand(command: string, cuaDriverPaths: readonly string[]): boolean {
+  for (const candidate of cuaDriverPaths) {
+    if (candidate !== '' && (command === candidate || command.startsWith(`${candidate} `))) {
+      return true
+    }
+  }
+  const executableToken = command.split(/\s+/, 1)[0] ?? ''
+  return executableToken === 'cua-driver' || executableToken.endsWith('/cua-driver')
+}
+
+function uniqueSortedPids(rows: readonly ProcessTableEntry[]): number[] {
+  return [...new Set(rows.map(row => row.pid))].sort((a, b) => a - b)
+}
+
+/**
+ * Validate raw observations from a leased `check_permissions({ prompt: false })` probe.
+ * Fails loud on missing PID, missing structured fields, unknown frontmost/process observations,
+ * or execution outside the leased desktop-operation supervisor.
+ * @param input - collected MCP response fields, process tables, focus PIDs, and contention output.
+ * @returns validated structured observations including TCC host-grant limitation metadata.
+ * @throws {Error} when any required observation is missing, invalid, or unleased.
+ */
+export function validatePermissionProbeObservation(
+  input: PermissionProbeObservationInput,
+): ValidatedPermissionProbe {
+  if (input.isError) {
+    throw new Error('stage0: check_permissions({ prompt: false }) returned an MCP tool error')
+  }
+  if (input.driverPid === undefined || !Number.isInteger(input.driverPid) || input.driverPid <= 0) {
+    throw new Error('stage0: check_permissions response omitted a valid positive integer source.pid')
+  }
+  if (typeof input.accessibility !== 'boolean' || typeof input.screenRecording !== 'boolean') {
+    throw new Error('stage0: check_permissions response omitted boolean accessibility or screen_recording status')
+  }
+  if (typeof input.attribution !== 'string' || input.attribution === '' || typeof input.directRuntime !== 'boolean') {
+    throw new Error('stage0: check_permissions response omitted source.attribution or source.direct_runtime')
+  }
+  if (
+    input.frontmostPidBefore === null
+    || !Number.isInteger(input.frontmostPidBefore)
+    || input.frontmostPidBefore <= 0
+    || input.frontmostPidAfter === null
+    || !Number.isInteger(input.frontmostPidAfter)
+    || input.frontmostPidAfter <= 0
+  ) {
+    throw new Error('stage0: frontmost application PID observation was missing or invalid')
+  }
+  if (input.processTableDuringProbe.length === 0 || input.processTableDuringContention.length === 0) {
+    throw new Error('stage0: OS process table observation was empty')
+  }
+  if (
+    input.contendingSupervisorPid === undefined
+    || !Number.isInteger(input.contendingSupervisorPid)
+    || input.contendingSupervisorPid <= 0
+  ) {
+    throw new Error('stage0: contending supervisor PID observation was missing')
+  }
+
+  const driverRow = input.processTableDuringProbe.find(row => row.pid === input.driverPid)
+  if (driverRow === undefined) {
+    throw new Error(`stage0: reported driver PID ${String(input.driverPid)} was not found in OS process table`)
+  }
+  const supervisorRow = input.processTableDuringProbe.find(row => row.pid === driverRow.ppid)
+  if (supervisorRow === undefined) {
+    throw new Error(`stage0: parent PID ${String(driverRow.ppid)} of driver ${String(input.driverPid)} was not found in OS process table`)
+  }
+  const leasedThroughSupervisor = /supervisor\.(?:ts|js)\b/.test(supervisorRow.command)
+    && supervisorRow.command.includes(input.lockPath)
+  if (!leasedThroughSupervisor) {
+    throw new Error(
+      `stage0: permission probe driver ${String(input.driverPid)} did not run under a leased supervisor for ${input.lockPath} `
+      + `(parent: ${supervisorRow.command})`,
+    )
+  }
+
+  const driverChildPids = uniqueSortedPids(
+    input.processTableDuringProbe.filter(row => row.ppid === input.driverPid),
+  )
+  const activeDriverPidsDuringProbe = uniqueSortedPids(
+    input.processTableDuringProbe.filter(
+      row => row.pid === input.driverPid || isCuaDriverExecutableCommand(row.command, input.cuaDriverPaths),
+    ),
+  )
+  const activeDriverPidsDuringContention = uniqueSortedPids(
+    input.processTableDuringContention.filter(
+      row => row.pid === input.driverPid || isCuaDriverExecutableCommand(row.command, input.cuaDriverPaths),
+    ),
+  )
+  const contendingSupervisorChildPids = uniqueSortedPids(
+    input.processTableDuringContention.filter(row => row.ppid === input.contendingSupervisorPid),
+  )
+  const noSecondDriverDuringContention = activeDriverPidsDuringProbe.length === 1
+    && activeDriverPidsDuringProbe[0] === input.driverPid
+    && activeDriverPidsDuringContention.length === 1
+    && activeDriverPidsDuringContention[0] === input.driverPid
+    && contendingSupervisorChildPids.length === 0
+
+  const frontmostPidUnchanged = input.frontmostPidBefore === input.frontmostPidAfter
+  const hostAlreadyGrantedTcc = input.accessibility && input.screenRecording
+  const ungrantedTccBehaviorVerified = !hostAlreadyGrantedTcc && frontmostPidUnchanged
+  const tccBehaviorNote = hostAlreadyGrantedTcc
+    ? 'Both Accessibility and Screen Recording were already granted on this host prior to Stage 0; ungranted macOS TCC prompt-suppression and denied-state behavior cannot be established from an already-granted host.'
+    : 'At least one macOS TCC permission was ungranted during check_permissions({ prompt: false }) while frontmost focus remained observable.'
+
+  return {
+    elapsedMs: input.elapsedMs,
+    ok: true,
+    leasedThroughSupervisor,
+    supervisorPid: supervisorRow.pid,
+    driverPid: input.driverPid,
+    accessibility: input.accessibility,
+    screenRecording: input.screenRecording,
+    attribution: input.attribution,
+    directRuntime: input.directRuntime,
+    driverChildPids,
+    activeDriverPidsDuringProbe,
+    activeDriverPidsDuringContention,
+    contendingSupervisorChildPids,
+    noSecondDriverDuringContention,
+    probeHoldsLease: input.probeHoldsLease,
+    contentionExitCode: input.contentionExitCode,
+    contentionStderr: input.contentionStderr,
+    frontmostPidBefore: input.frontmostPidBefore,
+    frontmostPidAfter: input.frontmostPidAfter,
+    frontmostPidUnchanged,
+    hostAlreadyGrantedTcc,
+    ungrantedTccBehaviorVerified,
+    tccBehaviorNote,
+  }
 }

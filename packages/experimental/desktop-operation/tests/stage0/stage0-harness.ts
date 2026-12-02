@@ -9,7 +9,7 @@
 
 import { execFile, spawn, type ChildProcess } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { chmod, copyFile, mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
+import { chmod, copyFile, mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { basename, join } from 'node:path'
 import { performance } from 'node:perf_hooks'
@@ -28,18 +28,24 @@ import LlmRuntime, {
 import { apply as applyMcp, type Config as McpConfig } from '@deepseek-ai/dsh-mcp-client'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import ToolRuntime, { type ToolExecution } from '@deepseek-ai/dsh-tools'
-import { acquireDesktopLease, SHARED_DESKTOP_LEASE_HELD } from '../../src/lease.ts'
+import { acquireDesktopLease, DesktopLeaseBusyError, SHARED_DESKTOP_LEASE_HELD } from '../../src/lease.ts'
 import {
   evaluateInstallerSizeBudget,
   inspectPeBinary,
+  parsePsProcessTable,
   scanDisallowedLicenseArtifacts,
   summarizeCatalogMetrics,
   summarizeLatencySamples,
+  validatePermissionProbeObservation,
+  verifyPinnedBinaryBytes,
   type CatalogMetrics,
   type DisallowedArtifactFinding,
   type LatencySummary,
   type PeBinarySummary,
+  type ProcessTableEntry,
   type SizeBudgetDecision,
+  type ValidatedPermissionProbe,
+  type VerifiedPinnedBinary,
 } from './artifact-inspector.ts'
 
 const execFileAsync = promisify(execFile)
@@ -69,15 +75,21 @@ export interface MacBinaryAudit {
   readonly gzipBytes: number
   /** Lowercase SHA-256 hex digest of the inspected file. */
   readonly sha256: string
+  /** Matched pinned variant label verified before execution. */
+  readonly pinnedVariant: string
   /** `lipo -info` summary line. */
   readonly architectures: string
   /** Code signing authority / ad-hoc status extracted from `codesign -dvvv`. */
   readonly codesignAuthority: string
   /** Whether `codesign --verify --deep --strict` exited 0. */
   readonly codesignVerifyOk: boolean
-  /** Thinned `arm64` measurements when the input is a universal Mach-O binary. */
+  /**
+   * Standalone `arm64` thin binary measurements and UDZO DMG compression estimate
+   * (standalone file estimate, not final signed Octopus DMG delta).
+   */
   readonly arm64Thin?: {
     readonly rawBytes: number
+    readonly sha256: string
     readonly gzipBytes: number
     readonly dmgUdzoBytes: number
     readonly codesignVerifyBeforeResignOk: boolean
@@ -86,11 +98,25 @@ export interface MacBinaryAudit {
   }
 }
 
+/** Verified pinned binary matches bound to all supplied executables/helpers before execution. */
+export interface VerifiedStage0Inputs {
+  /** Verified `agent-desktop` executable match. */
+  readonly agentDesktop: VerifiedPinnedBinary
+  /** Verified `agent-desktop-macos-helper` executable match. */
+  readonly agentDesktopHelper: VerifiedPinnedBinary
+  /** Verified `cua-driver` macOS executable match (`darwin-universal` or valid thin slice). */
+  readonly cuaDriverMacos: VerifiedPinnedBinary
+  /** Verified optional Windows `cua-driver.exe` match. */
+  readonly cuaDriverWin64?: VerifiedPinnedBinary
+  /** Verified optional Windows `cua-driver-uia.exe` match when present in `cuaWin64Dir`. */
+  readonly cuaDriverUiaWin64?: VerifiedPinnedBinary
+}
+
 /** Observed Windows binary static audit from macOS/Linux/Windows. */
 export interface Win64ArtifactAudit {
   /** Directory file names found in the extracted Windows archive. */
   readonly entries: readonly string[]
-  /** Static PE inspection of `cua-driver.exe`. */
+  /** Static PE inspection of `cua-driver.exe` (metadata only; not Windows `WinVerifyTrust`). */
   readonly driverExe: PeBinarySummary & {
     readonly sha256: string
     readonly gzipBytes: number
@@ -100,30 +126,16 @@ export interface Win64ArtifactAudit {
   readonly uiaHelperExe?: PeBinarySummary & {
     readonly sha256: string
   }
-  /** Supply-chain findings across the full composite archive (flags MPL-2.0 Node runtime). */
+  /** Screened disallowed-component findings across the full composite archive (not a full SBOM audit). */
   readonly compositeArchiveFindings: readonly DisallowedArtifactFinding[]
-  /** Supply-chain findings when staging only standalone `cua-driver.exe`. */
+  /** Screened disallowed-component findings when staging only standalone `cua-driver.exe`. */
   readonly standaloneExeFindings: readonly DisallowedArtifactFinding[]
 }
 
-/** Observed permission probe outcome for Cua Driver MCP `--direct`. */
-export interface PermissionProbeResult {
-  /** Round-trip latency of `check_permissions({ prompt: false })` in milliseconds. */
-  readonly elapsedMs: number
-  /** Whether the MCP tool returned without error. */
-  readonly ok: boolean
-  /** Reported Accessibility grant boolean. */
-  readonly accessibility: boolean | null
-  /** Reported Screen Recording grant boolean. */
-  readonly screenRecording: boolean | null
-  /** Reported TCC attribution (`host` expected under `--direct`). */
-  readonly attribution: string | null
-  /** Whether Cua Driver reported `direct_runtime: true`. */
-  readonly directRuntime: boolean | null
-  /** Child PIDs owned by `cua-driver` during direct MCP operation (empty expected). */
-  readonly driverChildPids: readonly number[]
-  /** Whether `prompt: true` also returned read-only without launching a TCC prompt. */
-  readonly promptTrueSideEffectFree: boolean
+/** Observed leased permission probe outcome for Cua Driver MCP `--direct` using `prompt: false` only. */
+export interface PermissionProbeResult extends ValidatedPermissionProbe {
+  /** Whether closing the leased probe MCP session exited the driver and released the shared lock. */
+  readonly leaseReleasedAfterProbe: boolean
 }
 
 /** Observed benign dedicated test window comparison for one driver. */
@@ -186,6 +198,8 @@ export interface Stage0QualificationReport {
     readonly arch: string
     readonly nodeVersion: string
   }
+  /** Verified pinned executable/helper digests enforced prior to execution. */
+  readonly verifiedInputs: VerifiedStage0Inputs
   /** Static and thinning/signing audit of macOS binaries. */
   readonly macBinaries: {
     readonly agentDesktop: MacBinaryAudit
@@ -261,8 +275,95 @@ async function execCapture(command: string, args: readonly string[]): Promise<{ 
   }
 }
 
-async function auditMacBinary(binaryPath: string, inspectThinning: boolean): Promise<MacBinaryAudit> {
-  const raw = await readFile(binaryPath)
+interface VerifiedStage0InputBuffers {
+  readonly verified: VerifiedStage0Inputs
+  readonly adBinBytes: Uint8Array
+  readonly adHelperBytes: Uint8Array
+  readonly cuaDriverBytes: Uint8Array
+  readonly win64?: {
+    readonly entries: readonly string[]
+    readonly driverExeBytes: Uint8Array
+    readonly uiaHelperBytes?: Uint8Array
+  }
+}
+
+async function verifyStage0InputFilesInternal(
+  options: Pick<Stage0QualificationOptions, 'agentDesktopDir' | 'cuaDriverBin' | 'cuaWin64Dir'>,
+  allowedMacVariants: readonly string[] = ['darwin-universal', 'darwin-arm64-thin'],
+): Promise<VerifiedStage0InputBuffers> {
+  const adBinPath = join(options.agentDesktopDir, 'agent-desktop')
+  const adHelperPath = join(options.agentDesktopDir, 'agent-desktop-macos-helper')
+  const [adBinBytes, adHelperBytes, cuaDriverBytes] = await Promise.all([
+    readFile(adBinPath),
+    readFile(adHelperPath),
+    readFile(options.cuaDriverBin),
+  ])
+
+  const agentDesktop = verifyPinnedBinaryBytes('agentDesktop', adBinBytes, { label: adBinPath })
+  const agentDesktopHelper = verifyPinnedBinaryBytes('agentDesktopHelper', adHelperBytes, { label: adHelperPath })
+  const cuaDriverMacos = verifyPinnedBinaryBytes('cuaDriverMacos', cuaDriverBytes, {
+    label: options.cuaDriverBin,
+    allowedVariants: allowedMacVariants,
+  })
+
+  let cuaDriverWin64: VerifiedPinnedBinary | undefined
+  let cuaDriverUiaWin64: VerifiedPinnedBinary | undefined
+  let win64: VerifiedStage0InputBuffers['win64']
+  if (options.cuaWin64Dir !== undefined) {
+    const entries = (await readdir(options.cuaWin64Dir)).sort()
+    const exePath = join(options.cuaWin64Dir, 'cua-driver.exe')
+    const driverExeBytes = await readFile(exePath)
+    cuaDriverWin64 = verifyPinnedBinaryBytes('cuaDriverWin64', driverExeBytes, { label: exePath })
+    let uiaHelperBytes: Uint8Array | undefined
+    if (entries.includes('cua-driver-uia.exe')) {
+      const uiaPath = join(options.cuaWin64Dir, 'cua-driver-uia.exe')
+      uiaHelperBytes = await readFile(uiaPath)
+      cuaDriverUiaWin64 = verifyPinnedBinaryBytes('cuaDriverUiaWin64', uiaHelperBytes, { label: uiaPath })
+    }
+    win64 = {
+      entries,
+      driverExeBytes,
+      ...(uiaHelperBytes === undefined ? {} : { uiaHelperBytes }),
+    }
+  }
+
+  return {
+    verified: {
+      agentDesktop,
+      agentDesktopHelper,
+      cuaDriverMacos,
+      ...(cuaDriverWin64 === undefined ? {} : { cuaDriverWin64 }),
+      ...(cuaDriverUiaWin64 === undefined ? {} : { cuaDriverUiaWin64 }),
+    },
+    adBinBytes,
+    adHelperBytes,
+    cuaDriverBytes,
+    ...(win64 === undefined ? {} : { win64 }),
+  }
+}
+
+/**
+ * Enforce pinned SHA-256 and byte-length digests on all supplied Stage 0 binaries before any execution.
+ * Rejects tampered, mismatched, or wrong-architecture binaries across macOS and optional Windows inputs.
+ * @param options - explicit local binary paths (`agentDesktopDir`, `cuaDriverBin`, optional `cuaWin64Dir`).
+ * @param allowedMacVariants - permitted `cua-driver` macOS variants (defaults to `darwin-universal` and `darwin-arm64-thin`).
+ * @returns verified pinned binary bindings for every supplied file.
+ * @throws {Error} when any executable or helper fails pinned digest or byte-length verification.
+ */
+export async function verifyStage0InputFiles(
+  options: Pick<Stage0QualificationOptions, 'agentDesktopDir' | 'cuaDriverBin' | 'cuaWin64Dir'>,
+  allowedMacVariants: readonly string[] = ['darwin-universal', 'darwin-arm64-thin'],
+): Promise<VerifiedStage0Inputs> {
+  const checked = await verifyStage0InputFilesInternal(options, allowedMacVariants)
+  return checked.verified
+}
+
+async function auditMacBinary(
+  binaryPath: string,
+  raw: Uint8Array,
+  verified: VerifiedPinnedBinary,
+  inspectArm64ThinBudget: boolean,
+): Promise<MacBinaryAudit> {
   const gzipped = gzipSync(raw, { level: 9 })
   const lipo = await execCapture('lipo', ['-info', binaryPath])
   const detail = await execCapture('codesign', ['-dvvv', binaryPath])
@@ -273,15 +374,25 @@ async function auditMacBinary(binaryPath: string, inspectThinning: boolean): Pro
     ?? 'unknown'
 
   let arm64Thin: MacBinaryAudit['arm64Thin']
-  if (inspectThinning && lipo.output.includes('arm64') && lipo.output.includes('x86_64')) {
+  const isUniversal = verified.variant.variant === 'darwin-universal'
+  const isPreThinnedArm64 = verified.variant.variant === 'darwin-arm64-thin'
+  if (inspectArm64ThinBudget && (isUniversal || isPreThinnedArm64)) {
     const tempDir = await mkdtemp(join(tmpdir(), 'stage0-thin-'))
     try {
       const stageDir = join(tempDir, 'stage')
       await mkdir(stageDir)
       const thinnedPath = join(stageDir, 'cua-driver')
-      await execFileAsync('lipo', ['-thin', 'arm64', binaryPath, '-output', thinnedPath])
+      if (isUniversal) {
+        await execFileAsync('lipo', ['-thin', 'arm64', binaryPath, '-output', thinnedPath])
+      } else {
+        await copyFile(binaryPath, thinnedPath)
+      }
       await chmod(thinnedPath, 0o755)
       const thinnedBytes = await readFile(thinnedPath)
+      const verifiedThin = verifyPinnedBinaryBytes('cuaDriverMacos', thinnedBytes, {
+        label: thinnedPath,
+        allowedVariants: ['darwin-arm64-thin'],
+      })
       const verifyBefore = await execCapture('codesign', ['--verify', '--deep', '--strict', thinnedPath])
       const dmgPath = join(tempDir, 'arm64-udzo.dmg')
       await execFileAsync('hdiutil', ['create', '-quiet', '-format', 'UDZO', '-srcfolder', stageDir, dmgPath])
@@ -290,6 +401,7 @@ async function auditMacBinary(binaryPath: string, inspectThinning: boolean): Pro
       const version = resign.code === 0 ? await execCapture(thinnedPath, ['--version']) : { code: 1, output: '' }
       arm64Thin = {
         rawBytes: thinnedBytes.byteLength,
+        sha256: verifiedThin.actualSha256,
         gzipBytes: gzipSync(thinnedBytes, { level: 9 }).byteLength,
         dmgUdzoBytes: dmgStat.size,
         codesignVerifyBeforeResignOk: verifyBefore.code === 0,
@@ -304,7 +416,8 @@ async function auditMacBinary(binaryPath: string, inspectThinning: boolean): Pro
   return {
     rawBytes: raw.byteLength,
     gzipBytes: gzipped.byteLength,
-    sha256: sha256Buffer(raw),
+    sha256: verified.actualSha256,
+    pinnedVariant: verified.variant.variant,
     architectures: lipo.output,
     codesignAuthority: authorityLine,
     codesignVerifyOk: verify.code === 0,
@@ -312,30 +425,27 @@ async function auditMacBinary(binaryPath: string, inspectThinning: boolean): Pro
   }
 }
 
-async function auditWin64Dir(win64Dir: string): Promise<Win64ArtifactAudit> {
-  const entries = (await readdir(win64Dir)).sort()
-  const exePath = join(win64Dir, 'cua-driver.exe')
-  const exeBytes = await readFile(exePath)
-  const exePe = inspectPeBinary(exeBytes)
-  const exeGzip = gzipSync(exeBytes, { level: 9 }).byteLength
-
-  let uiaHelperExe: Win64ArtifactAudit['uiaHelperExe']
-  const uiaPath = join(win64Dir, 'cua-driver-uia.exe')
-  if (entries.includes('cua-driver-uia.exe')) {
-    const uiaBytes = await readFile(uiaPath)
-    uiaHelperExe = { ...inspectPeBinary(uiaBytes), sha256: sha256Buffer(uiaBytes) }
-  }
+function auditWin64Buffers(
+  win64: NonNullable<VerifiedStage0InputBuffers['win64']>,
+  verifiedExe: VerifiedPinnedBinary,
+  verifiedUia?: VerifiedPinnedBinary,
+): Win64ArtifactAudit {
+  const exePe = inspectPeBinary(win64.driverExeBytes)
+  const exeGzip = gzipSync(win64.driverExeBytes, { level: 9 }).byteLength
+  const uiaHelperExe = win64.uiaHelperBytes === undefined || verifiedUia === undefined
+    ? undefined
+    : { ...inspectPeBinary(win64.uiaHelperBytes), sha256: verifiedUia.actualSha256 }
 
   return {
-    entries,
+    entries: win64.entries,
     driverExe: {
       ...exePe,
-      sha256: sha256Buffer(exeBytes),
+      sha256: verifiedExe.actualSha256,
       gzipBytes: exeGzip,
       budgetGzipDecimal15Mb: evaluateInstallerSizeBudget(exeGzip),
     },
     ...(uiaHelperExe === undefined ? {} : { uiaHelperExe }),
-    compositeArchiveFindings: scanDisallowedLicenseArtifacts(entries),
+    compositeArchiveFindings: scanDisallowedLicenseArtifacts(win64.entries),
     standaloneExeFindings: scanDisallowedLicenseArtifacts(['cua-driver.exe']),
   }
 }
@@ -350,13 +460,20 @@ function isolatedCuaEnv(root: string): Record<string, string> {
   }
 }
 
+async function readOsProcessTable(): Promise<ProcessTableEntry[]> {
+  const result = await execCapture('ps', ['-axww', '-o', 'pid=,ppid=,command='])
+  if (result.code !== 0) {
+    throw new Error(`stage0: ps process-table observation failed (code ${String(result.code)}): ${result.output}`)
+  }
+  return parsePsProcessTable(result.output)
+}
+
 async function childPidsOf(parentPid: number): Promise<number[]> {
-  const result = await execCapture('pgrep', ['-P', String(parentPid)])
-  if (result.code !== 0 || result.output === '') return []
-  return result.output
-    .split('\n')
-    .map(line => Number(line.trim()))
-    .filter(pid => Number.isInteger(pid) && pid > 0)
+  const rows = await readOsProcessTable()
+  return rows
+    .filter(row => row.ppid === parentPid)
+    .map(row => row.pid)
+    .sort((a, b) => a - b)
 }
 
 async function measureMcpStartups(input: {
@@ -366,18 +483,25 @@ async function measureMcpStartups(input: {
   readonly env: Readonly<Record<string, string>>
   readonly runs: number
   readonly lockPath?: string
-  readonly probePermissions?: boolean
+  readonly leasedPermissionProbe?: {
+    readonly cuaDriverBin: string
+    readonly workDir: string
+  }
 }): Promise<{
   readonly catalog: CatalogMetrics
   readonly latency: LatencySummary
   readonly permissions?: PermissionProbeResult
 }> {
+  if (input.leasedPermissionProbe !== undefined && input.lockPath === undefined) {
+    throw new Error('stage0: permission probe must run through a leased supervisor with an explicit lockPath')
+  }
   const samples: number[] = []
   let catalog: CatalogMetrics | undefined
   let permissions: PermissionProbeResult | undefined
 
   for (let run = 0; run < input.runs; run += 1) {
     const ctx = new Context()
+    let validatedProbe: ValidatedPermissionProbe | undefined
     try {
       await ctx.plugin(SystemPrompt)
       await ctx.plugin(ToolRuntime)
@@ -407,14 +531,26 @@ async function measureMcpStartups(input: {
           })),
           section?.text ?? '',
         )
-        if (input.probePermissions === true) {
-          permissions = await runCuaPermissionProbe(ctx)
+        if (input.leasedPermissionProbe !== undefined && input.lockPath !== undefined) {
+          validatedProbe = await runLeasedCuaPermissionProbe(ctx, {
+            lockPath: input.lockPath,
+            cuaDriverBin: input.leasedPermissionProbe.cuaDriverBin,
+            workDir: input.leasedPermissionProbe.workDir,
+          })
         }
       }
     } finally {
       await ctx.fiber.dispose()
     }
-    if (input.lockPath !== undefined) {
+    if (validatedProbe !== undefined && input.lockPath !== undefined) {
+      await waitUntilPidExits(validatedProbe.driverPid)
+      const lease = await acquireDesktopLease(input.lockPath)
+      await lease.release()
+      permissions = {
+        ...validatedProbe,
+        leaseReleasedAfterProbe: true,
+      }
+    } else if (input.lockPath !== undefined) {
       const lease = await acquireDesktopLease(input.lockPath)
       await lease.release()
     }
@@ -428,35 +564,77 @@ async function measureMcpStartups(input: {
   }
 }
 
-async function runCuaPermissionProbe(ctx: Context): Promise<PermissionProbeResult> {
+async function runLeasedCuaPermissionProbe(
+  ctx: Context,
+  options: {
+    readonly lockPath: string
+    readonly cuaDriverBin: string
+    readonly workDir: string
+  },
+): Promise<ValidatedPermissionProbe> {
+  const resolvedBin = await realpath(options.cuaDriverBin)
+  const cuaDriverPaths = resolvedBin === options.cuaDriverBin
+    ? [options.cuaDriverBin]
+    : [options.cuaDriverBin, resolvedBin]
+
+  const frontmostPidBefore = await readFrontmostPid()
   const start = performance.now()
   const result = await ctx.tools.execute({
     name: 'mcp__cua-driver__check_permissions',
     arguments: { prompt: false },
-    callId: ToolCallId('stage0-check-permissions'),
+    callId: ToolCallId('stage0-check-permissions-prompt-false'),
     signal: AbortSignal.timeout(10_000),
   })
   const elapsedMs = Math.round((performance.now() - start) * 10) / 10
+
+  const processTableDuringProbe = await readOsProcessTable()
+
+  let probeHoldsLease = false
+  try {
+    const unexpected = await acquireDesktopLease(options.lockPath)
+    await unexpected.release()
+    probeHoldsLease = false
+  } catch (error: unknown) {
+    if (error instanceof DesktopLeaseBusyError) {
+      probeHoldsLease = true
+    } else {
+      throw error
+    }
+  }
+
+  const contention = await runBlockedSupervisorWithObservation(
+    options.lockPath,
+    options.cuaDriverBin,
+    ['mcp', '--direct'],
+    {
+      AGENT_DESKTOP_HOME: join(options.workDir, 'perm-contention-home'),
+      ...isolatedCuaEnv(join(options.workDir, 'perm-contention')),
+    },
+  )
+
+  const frontmostPidAfter = await readFrontmostPid()
+
   const structured = asObject(asObject(result.value)?.structuredContent)
   const source = asObject(structured?.source)
-  const pid = asNumber(source?.pid)
-  const driverChildPids = pid === undefined ? [] : await childPidsOf(pid)
-  const promptTrue = await ctx.tools.execute({
-    name: 'mcp__cua-driver__check_permissions',
-    arguments: { prompt: true },
-    callId: ToolCallId('stage0-check-permissions-prompt-true'),
-    signal: AbortSignal.timeout(10_000),
-  })
-  return {
+  return validatePermissionProbeObservation({
     elapsedMs,
-    ok: !result.isError,
-    accessibility: asBoolean(structured?.accessibility) ?? null,
-    screenRecording: asBoolean(structured?.screen_recording) ?? null,
-    attribution: asString(source?.attribution) ?? null,
-    directRuntime: asBoolean(source?.direct_runtime) ?? null,
-    driverChildPids,
-    promptTrueSideEffectFree: !promptTrue.isError,
-  }
+    isError: result.isError,
+    accessibility: asBoolean(structured?.accessibility),
+    screenRecording: asBoolean(structured?.screen_recording),
+    attribution: asString(source?.attribution),
+    directRuntime: asBoolean(source?.direct_runtime),
+    driverPid: asNumber(source?.pid),
+    lockPath: options.lockPath,
+    cuaDriverPaths,
+    processTableDuringProbe,
+    frontmostPidBefore,
+    frontmostPidAfter,
+    probeHoldsLease,
+    contendingSupervisorPid: contention.pid,
+    contentionExitCode: contention.code,
+    contentionStderr: contention.stderr,
+    processTableDuringContention: contention.observedProcessRows,
+  })
 }
 
 async function compileBenignFixture(buildDir: string): Promise<string> {
@@ -1144,15 +1322,68 @@ function runBlockedSupervisor(
   })
 }
 
+async function runBlockedSupervisorWithObservation(
+  lockPath: string,
+  binary: string,
+  driverArgs: readonly string[],
+  env: Readonly<Record<string, string>>,
+): Promise<{
+  readonly pid: number | undefined
+  readonly code: number | null
+  readonly stderr: string
+  readonly observedProcessRows: readonly ProcessTableEntry[]
+}> {
+  const child = spawn(process.execPath, [
+    '--import', 'tsx/esm', SUPERVISOR_SCRIPT,
+    '--lock', lockPath,
+    '--binary', binary,
+    '--', ...driverArgs,
+  ], {
+    stdio: ['pipe', 'ignore', 'pipe'],
+    env: { ...process.env, ...env },
+  })
+  let stderr = ''
+  let exited = false
+  child.stderr.on('data', (chunk: Buffer) => { stderr += chunk.toString('utf8') })
+  const exitPromise = new Promise<number | null>((resolve, reject) => {
+    child.once('error', (error) => {
+      exited = true
+      reject(error)
+    })
+    child.once('exit', (code) => {
+      exited = true
+      resolve(code)
+    })
+  })
+
+  const observed: ProcessTableEntry[] = []
+  while (!exited) {
+    observed.push(...(await readOsProcessTable()))
+    if (!exited) await sleep(20)
+  }
+  const code = await exitPromise
+  observed.push(...(await readOsProcessTable()))
+
+  return {
+    pid: child.pid,
+    code,
+    stderr: stderr.trim(),
+    observedProcessRows: observed,
+  }
+}
+
 /**
  * Execute the repeatable Stage 0 qualification suite on macOS Apple Silicon.
+ * Verifies pinned executable and helper SHA-256 digests before executing any supplied binary.
  * @param options - explicit local binary paths and sample count.
  * @returns complete structured comparison evidence.
+ * @throws {Error} when the host is not `darwin-arm64`, any binary fails pinned digest verification, or a required observation is missing.
  */
 export async function runStage0Qualification(options: Stage0QualificationOptions): Promise<Stage0QualificationReport> {
   if (process.platform !== 'darwin' || process.arch !== 'arm64') {
     throw new Error(`stage0: real macOS qualification requires darwin-arm64 (got ${process.platform}-${process.arch})`)
   }
+  const checked = await verifyStage0InputFilesInternal(options, ['darwin-universal', 'darwin-arm64-thin'])
   const runs = options.coldStartRuns ?? 5
   const workDir = await mkdtemp(join(tmpdir(), 'octopus-cua-stage0-'))
   try {
@@ -1160,13 +1391,13 @@ export async function runStage0Qualification(options: Stage0QualificationOptions
     const adHelper = join(options.agentDesktopDir, 'agent-desktop-macos-helper')
 
     const [agentDesktopAudit, agentDesktopHelperAudit, cuaDriverAudit] = await Promise.all([
-      auditMacBinary(adBin, false),
-      auditMacBinary(adHelper, false),
-      auditMacBinary(options.cuaDriverBin, true),
+      auditMacBinary(adBin, checked.adBinBytes, checked.verified.agentDesktop, false),
+      auditMacBinary(adHelper, checked.adHelperBytes, checked.verified.agentDesktopHelper, false),
+      auditMacBinary(options.cuaDriverBin, checked.cuaDriverBytes, checked.verified.cuaDriverMacos, true),
     ])
-    const win64Artifacts = options.cuaWin64Dir === undefined
+    const win64Artifacts = checked.win64 === undefined || checked.verified.cuaDriverWin64 === undefined
       ? undefined
-      : await auditWin64Dir(options.cuaWin64Dir)
+      : auditWin64Buffers(checked.win64, checked.verified.cuaDriverWin64, checked.verified.cuaDriverUiaWin64)
 
     const adEnv = {
       AGENT_DESKTOP_HOME: join(workDir, 'mcp-ad-home'),
@@ -1200,7 +1431,6 @@ export async function runStage0Qualification(options: Stage0QualificationOptions
       args: ['mcp', '--direct'],
       env: cuaEnv,
       runs,
-      probePermissions: true,
     })
     const cuaSupervised = await measureMcpStartups({
       serverName: 'cua-driver',
@@ -1209,7 +1439,14 @@ export async function runStage0Qualification(options: Stage0QualificationOptions
       env: cuaEnv,
       runs,
       lockPath: lockCua,
+      leasedPermissionProbe: {
+        cuaDriverBin: options.cuaDriverBin,
+        workDir,
+      },
     })
+    if (cuaSupervised.permissions === undefined) {
+      throw new Error('stage0: leased cua-driver permission probe did not produce an observation')
+    }
 
     const guiResults = options.skipGuiFixtures === true
       ? undefined
@@ -1223,6 +1460,7 @@ export async function runStage0Qualification(options: Stage0QualificationOptions
         arch: process.arch,
         nodeVersion: process.version,
       },
+      verifiedInputs: checked.verified,
       macBinaries: {
         agentDesktop: agentDesktopAudit,
         agentDesktopHelper: agentDesktopHelperAudit,
@@ -1239,7 +1477,7 @@ export async function runStage0Qualification(options: Stage0QualificationOptions
           catalog: cuaDirect.catalog,
           directColdStart: cuaDirect.latency,
           supervisedColdStart: cuaSupervised.latency,
-          permissions: cuaDirect.permissions!,
+          permissions: cuaSupervised.permissions,
         },
       },
       ...(guiResults === undefined
