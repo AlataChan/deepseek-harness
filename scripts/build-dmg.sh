@@ -248,9 +248,19 @@ if [[ "$ARCH" == arm64 ]]; then
   BROWSER_SHA="$(node -p 'require(process.argv[1]).platforms["darwin-arm64"].sha256' "$BROWSER_LOCK")"
   BROWSER_VERSION="$(node -p 'require(process.argv[1]).version' "$BROWSER_LOCK")"
   BROWSER_NATIVE="$PLUGIN_RESOURCES/@deepseek-ai/dsh-experimental-desktop-browser/native"
-  mkdir -p "$BROWSER_NATIVE"
-  curl --fail --silent --show-error --location --retry 2 --max-time 120 "$BROWSER_URL" \
-    | gzip -n > "$BROWSER_NATIVE/agent-browser.gz"
+  BROWSER_CACHE="$REPO_ROOT/dist/.cache/agent-browser/$BROWSER_SHA"
+  mkdir -p "$BROWSER_NATIVE" "$(dirname "$BROWSER_CACHE")"
+  if [[ ! -f "$BROWSER_CACHE" ]] || [[ "$(shasum -a 256 "$BROWSER_CACHE" | cut -d ' ' -f 1)" != "$BROWSER_SHA" ]]; then
+    # curl can rewind a regular output file on retry. A pipe retains the partial first response.
+    BROWSER_DOWNLOAD="$(mktemp "${BROWSER_CACHE}.XXXXXXXX")"
+    if ! curl --fail --silent --show-error --location --retry 2 --max-time 120 "$BROWSER_URL" -o "$BROWSER_DOWNLOAD" ||
+       [[ "$(shasum -a 256 "$BROWSER_DOWNLOAD" | cut -d ' ' -f 1)" != "$BROWSER_SHA" ]]; then
+      rm -f "$BROWSER_DOWNLOAD"
+      fail "Unable to download the pinned agent-browser binary with its expected SHA-256"
+    fi
+    mv -f "$BROWSER_DOWNLOAD" "$BROWSER_CACHE"
+  fi
+  gzip -nc "$BROWSER_CACHE" > "$BROWSER_NATIVE/agent-browser.gz"
   BROWSER_ACTUAL_SHA="$(gzip -dc "$BROWSER_NATIVE/agent-browser.gz" | shasum -a 256 | cut -d ' ' -f 1)"
   [[ "$BROWSER_ACTUAL_SHA" == "$BROWSER_SHA" ]] || fail "Bundled agent-browser SHA-256 mismatch"
   curl --fail --silent --show-error --location --retry 2 --max-time 30 \
