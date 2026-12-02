@@ -103,6 +103,12 @@ export function payloadDigest(root: string): string {
   visit(physicalRoot)
   return hash.digest('hex')
 }
+/** Approved fork release repositories (`AlataChan/octopus_DSH` origin and `AlataChan/deepseek-harness`). */
+export const ALLOWED_DESKTOP_REPOSITORIES: ReadonlySet<string> = new Set([
+  'AlataChan/octopus_DSH',
+  'AlataChan/deepseek-harness',
+])
+
 /** Parse an untrusted release record. @param value - JSON decoded from disk or a release asset. @returns validated manifest. */
 export function validateReleaseManifest(value: unknown): DesktopReleaseManifest {
   if (typeof value !== 'object' || value === null) throw new Error('Manifest must be an object')
@@ -115,7 +121,7 @@ export function validateReleaseManifest(value: unknown): DesktopReleaseManifest 
   const target = text('target')
   if (target !== 'windows-x64' && target !== 'macos-arm64' && target !== 'macos-x64') throw new Error('Unsupported target')
   const repository = text('repository')
-  if (repository !== 'AlataChan/deepseek-harness') throw new Error('Only the fork release repository is allowed')
+  if (!ALLOWED_DESKTOP_REPOSITORIES.has(repository)) throw new Error('Only the fork release repository is allowed')
   const payloadSha256 = text('payloadSha256')
   if (!/^[a-f0-9]{64}$/.test(payloadSha256)) throw new Error('Invalid payload digest')
   if (typeof v.artifact !== 'object' || v.artifact === null) throw new Error('Missing artifact')

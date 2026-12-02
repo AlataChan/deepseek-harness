@@ -88,6 +88,8 @@ describe('desktop release manifest', () => {
       artifact: { name: 'test.dmg', bytes: 42, sha256: 'c'.repeat(64) },
     }
     expect(validateReleaseManifest(fixture).sourceState).toEqual(fixture.sourceState)
+    expect(validateReleaseManifest({ ...fixture, repository: 'AlataChan/octopus_DSH' }).repository).toBe('AlataChan/octopus_DSH')
+    expect(() => validateReleaseManifest({ ...fixture, repository: 'deepseek-ai/deepseek-harness' })).toThrow('fork release repository')
     const workflow = { path: '.github/workflows/desktop-macos.yml', commit: release.commit, runId: 1, attempt: 1, artifactName: 'candidate' }
     for (const sourceState of [
       fixture.sourceState,

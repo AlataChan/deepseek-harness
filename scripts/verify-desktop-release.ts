@@ -3,7 +3,7 @@ import { spawnSync } from 'node:child_process'
 import { readFileSync } from 'node:fs'
 import { basename, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { artifactDigest, payloadDigest, validateReleaseManifest, type DesktopReleaseManifest } from './desktop-release-manifest.ts'
+import { ALLOWED_DESKTOP_REPOSITORIES, artifactDigest, payloadDigest, validateReleaseManifest, type DesktopReleaseManifest } from './desktop-release-manifest.ts'
 
 /** Observations fetched from the CI service, not copied from a producer's manifest. */
 export interface DesktopRunEvidence {
@@ -28,7 +28,8 @@ export function assertRunEvidence(manifest: DesktopReleaseManifest, run: Desktop
   const w = manifest.workflow
   const approvedWorkflow = target === 'windows-x64' ? '.github/workflows/desktop-windows.yml' : '.github/workflows/desktop-macos.yml'
   if (w === undefined || !['refs/heads/master', 'refs/heads/release'].includes(run.ref)
-    || run.workflow !== approvedWorkflow || run.repository !== 'AlataChan/deepseek-harness' || manifest.target !== target || run.repository !== manifest.repository || run.ref !== manifest.ref
+    || run.workflow !== approvedWorkflow || !ALLOWED_DESKTOP_REPOSITORIES.has(run.repository)
+    || manifest.target !== target || run.repository !== manifest.repository || run.ref !== manifest.ref
     || run.commit !== manifest.release.commit || run.commit !== w.commit || run.runId !== w.runId || run.attempt !== w.attempt
     || run.workflow !== w.path || run.status !== 'completed' || run.conclusion !== 'success'
     || run.jobs.length === 0 || run.jobs.some(job => job.conclusion !== 'success') || !run.installedVerified) {

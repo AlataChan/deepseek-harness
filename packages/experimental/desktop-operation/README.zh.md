@@ -1,5 +1,5 @@
 ---
-description: "桌面操作预设：通过固定的 agent-desktop MCP 服务器独占一台 macOS 桌面会话。"
+description: "桌面操作预设：通过固定的 agent-desktop 或 cua-driver MCP 服务器独占一台本机桌面会话。"
 kind: "package-bundle"
 ---
 
@@ -9,9 +9,9 @@ kind: "package-bundle"
 
 ## 概述
 
-`desktop-operation` 是专用 Agent 预设，独占一台 macOS 桌面。选中它的 Agent 会启动自己的 mcp-client，连接固定的 agent-desktop 1.2.0 二进制，并挂上随包的 `agent-desktop` 技能。共享的预设树不启动服务器。standard 预设保持不变，本包也不在 profile 根插入 MCP client。
+`desktop-operation` 是独占一台本机桌面会话的专用 Agent 预设。选中它会为该 Agent 挂载专属 `mcp-client`，连接固定的 `agent-desktop` 1.2.0（Apple 芯片 macOS）或独立 `cua-driver` 0.28.0（Apple 芯片 macOS 与 Windows `x64`）及配套技能。共享预设树不启动服务器，`standard` 保持不变，也不在 profile 根插入 MCP client。
 
-桌面聊天可委派当前用户的 Codex 或 CodeBuddy CLI 进行只读审查。两个工具分别在委派前检查安装和登录状态。只查询状态时不会发送模型请求。
+桌面聊天还可在校验安装和登录状态后，委派已安装的 Codex 或 CodeBuddy CLI 执行只读审查。
 
 ## 目录
 
@@ -25,11 +25,11 @@ kind: "package-bundle"
 <a id="use-this-package"></a>
 ## 使用此包
 
-桌面 profile 播种安装本包。注册器把预设复制到用户预设目录，并在现有 Agent 预设名册上登记 `desktop-operation`。在搭载 Apple 芯片的 macOS 上，它可能运行一次 `agent-desktop status`，并从 `desktopOperationCopy` 发布一句状态。不支持的宿主不拉起进程，并发布平台句。登记预设不会启动 MCP 服务器。`agent/created` 只给预设为 `desktop-operation` 的 Agent 启动一个客户端。卸载注册器会释放它仍然拥有的每个客户端，包括尚未完成启动的客户端。后来的注册器启动的客户端不会因为更早的 Agent 被释放而关掉。`AgentPresetSection` 按原文显示该说明，预设挂载审计失败时显示 `row.broken`。`presetDisplayText` 只本地化内置预设 id，因此这个具名预设不会在卡片上切换语言。
+桌面 profile 播种安装本包。注册器把预设复制到用户预设目录，在不覆盖用户手改文件的前提下刷新匹配当前后端的技能，并在现有 Agent 预设名册上登记 `desktop-operation`。在受支持的系统上，注册器会执行一次受时限约束的权限探测（`agent-desktop status`，或在共享租约下以 `prompt: false` 调用 `cua-driver` 的 `check_permissions`），并从 `desktopOperationCopy` 发布一句中文状态。不支持的宿主不拉起进程，并发布平台提示句。登记预设不会启动会话 MCP 服务器。`agent/created` 只给预设为 `desktop-operation` 的 Agent 启动一个客户端。卸载注册器会释放它仍然拥有的每个客户端，包括尚未完成启动的客户端。后来的注册器启动的客户端不会因为更早的 Agent 被释放而关掉。`AgentPresetSection` 按原文显示该说明，预设挂载审计失败时显示 `row.broken`。`presetDisplayText` 只本地化内置预设 id，因此这个具名预设不会在卡片上切换语言。
 
-监督进程对 `<appDataDirectory>/agent-desktop.lock` 取得排他 flock，并且从不删除该文件。它把同一描述符作为 stdio fd 3 交给 `agent-desktop`，所以监督进程被杀死后，只要子进程仍持有描述符，桌面就不会被释放。第二个监督进程在启动前退出，并写出 `desktop-operation: shared desktop lease is held`。进程入口必须带 `--lock` 和 `--binary`；`--` 之后是子进程命令，缺少路径时在取锁之前以退出码 1 结束。`AGENT_DESKTOP_HOME` 始终是 `<appDataDirectory>/agent-desktop`。适配器不修改 `HOME`。
+两个后端共用同一把以 `<appDataDirectory>/agent-desktop.lock` 为根的排他桌面租约（POSIX 上为 `flock`，Windows 上为排他命名管道加 Win32 Job 启动器文件锁）。在 `agent-desktop` 后端下，监督进程通过 stdio fd 3 传递锁描述符，并把 `AGENT_DESKTOP_HOME` 设为 `<appDataDirectory>/agent-desktop`。在 `cua-driver` 后端下，监督进程在 macOS 上拉起 `cua-driver mcp --direct`，或在 Windows 上通过 `desktop-operation-win32-launcher.exe`（启用 `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`、禁止脱离 Job 并携带 `CREATE_NO_WINDOW`）托管 `cua-driver.exe mcp`，同时关闭 Cua 遥测并把 `CUA_DRIVER_RS_HOME` 设为 `<appDataDirectory>/cua-driver`。第二个监督进程在拉起子进程前以退出码 2 结束，并写出 `desktop-operation: shared desktop lease is held`。适配器不修改 `HOME`。
 
-固定的 `agent-desktop`、`agent-desktop-macos-helper`、`LICENSE`、`PIN.json` 和 `skills/agent-desktop/SKILL.md` 离线放入已播种插件的 `native/` 目录。`scripts/build-dmg.sh` 核对归档 sha256，写入这些文件，并在第一次 codesign 之前只运行一次 `verify-agent-desktop-digest.ts --unsigned`。签名后的 Mach-O 字节不与 pin 比较。本包不下载发行包，也不依赖 npm 上的 `agent-desktop`。
+固定的 `agent-desktop`（`PIN.json`）与独立 `cua-driver`（`CUA_PIN.json`）产物、许可证和技能均离线放入已播种插件的 `native/` 目录。`scripts/build-dmg.sh` 和 `scripts/build-exe.mjs` 核对归档 SHA-256 摘要，写入单架构二进制，在 codesign 之前运行 `verify-agent-desktop-digest.ts --unsigned` 与 `verify-cua-driver-digest.ts --unsigned`，并通过 `verify-desktop-cua-hygiene.mjs` 拒绝 `cua-perception` 及任何 AGPL 包。本包不会在运行时下载发行包，也不在进程内依赖 `@trycua/cua-driver`。
 
 <a id="config"></a>
 ## 配置
@@ -38,12 +38,13 @@ kind: "package-bundle"
 - id: desktop-operation
   name: '@deepseek-ai/dsh-experimental-desktop-operation'
   config:
+    backend: agent-desktop
     appDataDirectory: ''
     assetDirectory: ''
     statusTimeoutMs: 5000
 ```
 
-`appDataDirectory` 是状态目录和锁文件的绝对父目录。留空时使用绝对路径 `OCTOPUS_APP_DATA`。支持的系统上，缺失或相对路径仍会登记预设。选中它的 Agent 在创建时失败，因为监督进程在拉起前退出，失败的不是整个应用。`assetDirectory` 覆盖已安装的 `native/` 目录。留空时解析插件旁边的 `../native`。
+`backend` 选择 `'agent-desktop'`（默认值，Apple 芯片 macOS）或 `'cua-driver'`（Apple 芯片 macOS 与 Windows `x64`）。`appDataDirectory` 是后端状态目录与共享锁文件的绝对父目录；留空时使用绝对路径 `OCTOPUS_APP_DATA`。在受支持的系统上，缺失或相对路径仍会登记预设，选中它的 Agent 会在拉起子进程前创建失败，而不会拖垮整个应用启动。`assetDirectory` 覆盖已安装的 `native/` 目录；留空时解析插件旁边的 `../native`。
 
 <a id="model-experience"></a>
 ## 模型体验
@@ -52,11 +53,11 @@ kind: "package-bundle"
 
 #### 模型看到什么
 
-选中 `desktop-operation` 的 Agent 会得到固定的 agent-desktop MCP 目录，从 `desktop_snapshot` 到 `desktop_trace_export` 共 67 个工具，以及随包的 `agent-desktop` 技能。另一个仍在运行的 Agent 拿不到这些工具。工具结果是服务器自己的信封。合成的权限拒绝和 `error.code` 为 `STALE_REF` 由本包分类，本包不重试。本包不新增会话事件，也不在核心循环上挂监听。
+选中 `desktop-operation` 的 Agent 会得到当前后端的 MCP 目录——`agent-desktop` 下为从 `desktop_snapshot` 到 `desktop_trace_export` 的 67 个工具，`cua-driver` 下在 macOS 上为 56 个工具、在 Windows 上为 57 个工具（额外包含 `debug_window_info`，共有 `check_permissions`、`list_windows`、`get_window_state`、`find_elements`、顺序执行的 `click` / `set_value` / `type_text`、`verify_state`、`screenshot` 及坐标兜底工具）——以及配套技能。另一个仍在运行的 Agent 拿不到这些工具。工具结果是服务器自己的信封。权限拒绝、Windows 提权窗口（`UIPI`）拦截以及失效句柄（`STALE_REF` 或失效 `element_token`）由本包分类，不自动重试。本包不新增会话事件，也不在核心循环上挂监听。
 
 #### Token 影响
 
-选中该预设期间，工具定义和技能文本进入请求。目录比 standard 预设大，因为 67 个工具一次挂上。结果留在工具调用路径上；除了当前 mcp-client 已经发布的 MCP 服务器说明，本包不把结果再复制进额外提示段。
+选中该预设期间，工具定义和当前后端的技能文本进入请求。结果留在工具调用路径上；除了 `mcp-client` 已经发布的 MCP 服务器说明，本包不把结果再复制进额外提示段。
 
 #### KV Cache 影响
 
@@ -65,13 +66,12 @@ kind: "package-bundle"
 <a id="known-limitations-and-deferred-work"></a>
 ## 已知限制与后续工作
 
-- **一台桌面** — flock 只允许该应用数据锁上有一个存活的 agent-desktop 子进程。第二个 Agent 的客户端在拉起前退出，该次创建失败。第一个 Agent 释放后，后来的 Agent 可以取得这把锁。卸载注册器要等该客户端清理结束后才放开这把锁。
-- **Apple 芯片的 macOS** — 其他平台登记预设并且不启动客户端。注册器从 `desktopOperationCopy` 发布中文平台句。
-- **权限** — `granted` 和 `unknown` 不是拒绝。其他权限状态从同一词典发布中文拒绝句。状态缺失、损坏或超时会发布不可用句，预设仍然登记。本应用不修改 TCC。具名预设还没有显示键挂钩，卡片不能切换这句的语言。`statusTimeoutMs` 默认 5000。
-- **签名前核对一次** — `PIN.json` 里的二进制哈希是 codesign 之前的字节。打包检查不对签名后的二进制做哈希。
-- **首次启动不下载** — 缺少归档时 `build-dmg.sh` 失败。二进制不进 git。
-- **调用超时** — 每个 Agent 的客户端保留预设文件中的 `toolCallTimeoutMs`，由 mcp-client 校验。重连仍关闭，启动失败会使该 Agent 的创建失败。
-- **不重连** — mcp-client 不会在服务器崩溃后重新拉起。
+- **一台桌面** — 共享租约在两个后端之间只允许一个存活的桌面 MCP 子进程。第二个 Agent 的客户端在拉起前以退出码 2 退出，该次创建失败。第一个 Agent 释放后，后来的 Agent 可以取得租约。
+- **受支持平台** — `agent-desktop` 支持 Apple 芯片 macOS；`cua-driver` 支持 Apple 芯片 macOS 与 Windows `x64`。不受支持的宿主登记预设、不拉起进程，并从 `desktopOperationCopy` 发布中文平台提示句。
+- **权限与 UIPI** — macOS 辅助功能与屏幕录制授权由用户在「系统设置」中自行管理，启动登记期间 `check_permissions` 始终以 `prompt: false` 运行。在 Windows 上，标准权限会话无法操作管理员提权或 UAC 窗口（`UIPI`）。
+- **签名前核对一次** — `PIN.json` 与 `CUA_PIN.json` 里的二进制哈希记录的是 codesign 之前的字节。打包检查验证签名，而不对重签名后的二进制做哈希比对。
+- **首次启动不下载** — 缺少归档时 `build-dmg.sh` 与 `build-exe.mjs` 直接失败。原生二进制在构建阶段写入，不提交进 git。
+- **调用超时与不重连** — 每个 Agent 的客户端保留预设文件中的 `toolCallTimeoutMs`（由 `mcp-client` 校验），重连保持关闭，服务器崩溃后不会静默重拉起。
 
 <a id="dev-note"></a>
 ### 开发备注

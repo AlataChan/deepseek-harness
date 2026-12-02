@@ -722,11 +722,18 @@ if [[ -f "$DESKTOP_OPERATION_SKILL" ]] && [[ "$(shasum -a 256 "$DESKTOP_OPERATIO
 else
   bad "desktop-operation skill does not match the pinned digest"
 fi
+BUNDLE_NODE_ARCH="$("$RES/node" -p process.arch)"
 if [[ -f "$DESKTOP_OPERATION/node_modules/@deepseek-ai/node-addon-system/lib/flock.js" \
-  && -f "$DESKTOP_OPERATION/node_modules/@deepseek-ai/node-addon-system-darwin-arm64/bin/system.node" ]]; then
+  && -f "$DESKTOP_OPERATION/node_modules/@deepseek-ai/node-addon-system-darwin-$BUNDLE_NODE_ARCH/bin/system.node" ]]; then
   ok "desktop-operation carries the flock addon beside the plugin"
 else
   bad "desktop-operation is missing the flock addon copied by stage-agent-desktop-assets"
+fi
+
+if "$RES/node" "$REPO_ROOT/scripts/verify-desktop-cua-hygiene.mjs" --resources "$RES" --require-cua --platform darwin >/dev/null 2>&1; then
+  ok "desktop-operation carries standalone cua-driver + MIT notice/skill and zero perception/AGPL/MPL artifacts"
+else
+  bad "desktop-operation Cua asset or license hygiene check failed"
 fi
 
 # desktop-browser carries the dual-face browser-operation UI + platform-gated

@@ -145,7 +145,7 @@ D为搭子材料，A为 AgentBridge 材料；证据编号对应下方仓库索�
 - **E10 — 沙箱约束范围与策略归属：** [sandbox-local/README.md](../../packages/sandbox/sandbox-local/README.zh.md); [sandbox-policy/README.md](../../packages/sandbox/sandbox-policy/README.zh.md)
 - **E11 — 浏览器归属与provider选择：** [browser-use/README.md](../../packages/browser-use/browser-use/README.zh.md); [browser-use-runtime/README.md](../../packages/experimental/browser-use-runtime/README.zh.md)
 - **E13 — 持久会话、用量与有限遥测导出：** [session-persistence-jsonl/README.md](../../packages/session/session-persistence-jsonl/README.zh.md); [session-stats/README.md](../../packages/session/session-stats/README.zh.md); [session-telemetry-otel/README.md](../../packages/session/session-telemetry-otel/README.zh.md)
-- **E12 — 桌面专项组合：** [桌面操作](../../packages/experimental/desktop-operation/README.zh.md)、[固定技能](../../packages/experimental/desktop-operation/preset/desktop-operation/skills/agent-desktop/SKILL.md)、[原生MCP测试](../../packages/experimental/desktop-operation/tests/native-mcp.spec.ts)、[工作树审查](../../packages/experimental/worktree-review/README.zh.md)、[Agent-Reach](../../packages/experimental/agent-reach/README.zh.md)与[植入清单](../../scripts/desktop-profile-plugins.json)。来源存在和清单植入不等于所有平台、应用与业务流程均已验收。
+- **E12 — 桌面专项组合：** [桌面操作](../../packages/experimental/desktop-operation/README.zh.md)、[固定技能](../../packages/experimental/desktop-operation/native/skills/agent-desktop/SKILL.md)、[原生MCP测试](../../packages/experimental/desktop-operation/tests/native-mcp.spec.ts)、[工作树审查](../../packages/experimental/worktree-review/README.zh.md)、[Agent-Reach](../../packages/experimental/agent-reach/README.zh.md)与[植入清单](../../scripts/desktop-profile-plugins.json)。来源存在和清单植入不等于所有平台、应用与业务流程均已验收。
 
 <a id="dev-note"></a>
 ## 维护说明

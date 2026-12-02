@@ -1423,18 +1423,23 @@ export interface ImportLimits {
 ## `@deepseek-ai/dsh-experimental-desktop-operation`
 
 - `inject`: `agentPresets`
-- `source`: [`packages/experimental/desktop-operation/src/index.ts:39`](../packages/experimental/desktop-operation/src/index.ts)
+- `source`: [`packages/experimental/desktop-operation/src/index.ts:49`](../packages/experimental/desktop-operation/src/index.ts)
 
 ```ts config-catalog
 /** Validated plugin configuration. */
 export interface Config {
+  /** Supervised out-of-process MCP backend (`'agent-desktop'` by default so macOS migration stays reversible). */
+  backend?: DesktopOperationBackend
   /** Absolute app-data directory. Empty uses `OCTOPUS_APP_DATA` when that value is absolute. */
   appDataDirectory: string
   /** Absolute native asset directory. Empty uses `../native` beside this plugin. */
   assetDirectory: string
-  /** How long to wait for `agent-desktop status` before publishing the unavailable sentence. */
+  /** How long to wait for the startup permission probe before publishing the unavailable sentence. */
   statusTimeoutMs: number
 }
+
+/** Supervised out-of-process MCP backend identity. */
+export type DesktopOperationBackend = 'agent-desktop' | 'cua-driver'
 ```
 <!-- END GENERATED config-catalog:@deepseek-ai/dsh-experimental-desktop-operation -->
 

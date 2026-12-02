@@ -429,6 +429,8 @@ const LOCAL_DESKTOP_TOOLS = new Set([
   'agent_desktop',
   'cua-driver',
   'cua_driver',
+  'cua-driver-mcp',
+  'cua_driver_mcp',
   'computer-use',
   'computer_use',
 ])
@@ -512,6 +514,7 @@ export function classifyLocalOnlyCapability(name: string): CapabilityClassificat
     LOCAL_DESKTOP_TOOLS.has(normalized)
     || normalized.startsWith('mcp__agent-desktop__')
     || normalized.startsWith('mcp__cua-driver__')
+    || normalized.startsWith('mcp__cua-driver-mcp__')
     || normalized.startsWith('cua_driver_')
     || normalized.startsWith('agent_desktop_')
   ) {

@@ -6,7 +6,10 @@
  */
 
 import { desktopOperationCopy, type DesktopOperationLocale } from './copy.ts'
-import { isDesktopOperationPlatform } from './platform.ts'
+import { assertNeverBackend, isDesktopOperationPlatform, type DesktopOperationBackend } from './platform.ts'
+
+/** Outcome of a startup permission probe, including non-spawning lease contention (`'busy'`). */
+export type PermissionProbeOutcome = 'ready' | 'denied' | 'unavailable' | 'busy'
 
 /**
  * Whether a native permission state is a denial.
@@ -37,30 +40,76 @@ export function publishedDescription(options: {
   readonly permissionDenied: boolean
   readonly fallback: string
   readonly locale?: DesktopOperationLocale
+  readonly backend?: DesktopOperationBackend
+  readonly platform?: NodeJS.Platform
 }): string {
   const copy = desktopOperationCopy[options.locale ?? 'zh']
-  if (!options.supported) return copy.platformUnsupported
-  if (options.permissionDenied) return copy.permissionDenied
+  const backend = options.backend ?? 'agent-desktop'
+  if (!options.supported) {
+    return backend === 'cua-driver' ? copy.cuaPlatformUnsupported : copy.platformUnsupported
+  }
+  if (options.permissionDenied) {
+    if (backend === 'cua-driver') {
+      return options.platform === 'win32' ? copy.cuaPermissionDeniedWindows : copy.cuaPermissionDeniedMacos
+    }
+    return copy.permissionDenied
+  }
   return options.fallback
+}
+
+function isPackagedDefaultDescription(text: string): boolean {
+  return text === desktopOperationCopy.zh.readyMacos
+    || text === desktopOperationCopy.en.readyMacos
+    || text === desktopOperationCopy.zh.readyWindows
+    || text === desktopOperationCopy.en.readyWindows
 }
 
 /**
  * Roster description for one host tuple and a status probe.
  * The default locale is Chinese because the preset card shows this string verbatim.
- * @param input - platform tuple, packaged fallback, and probe result.
+ * When `probe` is `'busy'`, retains `lastKnownProbe` if available or publishes `leaseBusy`.
+ * Replaces the unmodified packaged Mac sentence with `readyWindows` on `win32` so a copied preset never shows Mac wording on Windows.
+ * @param input - platform tuple, backend, packaged fallback, probe result, and optional prior permission state.
  * @returns the sentence `register` publishes.
  */
 export function desktopOperationDescription(input: {
   readonly platform: NodeJS.Platform
   readonly arch: string
   readonly fallback: string
-  readonly probe: 'ready' | 'denied' | 'unavailable'
+  readonly probe: PermissionProbeOutcome
   readonly locale?: DesktopOperationLocale
+  readonly backend?: DesktopOperationBackend
+  readonly lastKnownProbe?: 'ready' | 'denied'
 }): string {
   const copy = desktopOperationCopy[input.locale ?? 'zh']
-  if (!isDesktopOperationPlatform(input.platform, input.arch)) return copy.platformUnsupported
-  if (input.probe === 'unavailable') return copy.statusUnavailable
-  if (input.probe === 'denied') return copy.permissionDenied
+  const backend = input.backend ?? 'agent-desktop'
+  if (!isDesktopOperationPlatform(input.platform, input.arch, backend)) {
+    return backend === 'cua-driver' ? copy.cuaPlatformUnsupported : copy.platformUnsupported
+  }
+  const effectiveProbe: 'ready' | 'denied' | 'unavailable' | 'busy' = input.probe === 'busy' && input.lastKnownProbe !== undefined
+    ? input.lastKnownProbe
+    : input.probe
+  if (effectiveProbe === 'busy') return copy.leaseBusy
+  if (effectiveProbe === 'unavailable') {
+    switch (backend) {
+      case 'agent-desktop':
+        return copy.statusUnavailable
+      case 'cua-driver':
+        return copy.cuaStatusUnavailable
+      /* v8 ignore next 2 -- closed-union exhaustiveness guard */
+      default:
+        return assertNeverBackend(backend)
+    }
+  }
+  if (effectiveProbe === 'denied') {
+    if (backend === 'cua-driver') {
+      return input.platform === 'win32' ? copy.cuaPermissionDeniedWindows : copy.cuaPermissionDeniedMacos
+    }
+    return copy.permissionDenied
+  }
+  if (isPackagedDefaultDescription(input.fallback)) {
+    return input.platform === 'win32' ? copy.readyWindows : copy.readyMacos
+  }
   return input.fallback
 }
 
@@ -76,7 +125,7 @@ export class StatusPayloadError extends Error {
 }
 
 /**
- * Classify one status payload.
+ * Classify one `agent-desktop status` payload.
  * Empty stdout, non-JSON, an empty `data.permissions` map, and JSON without a well-formed map are unavailable.
  * `granted` and `unknown` are not denials. Any other string state is a denial.
  * @param stdout - status stdout, or undefined when the process did not finish with output.
@@ -105,6 +154,64 @@ export function permissionDeniedFromStatus(stdout: string): boolean {
   const states = permissionStates(parsed)
   if (states === undefined) throw new StatusPayloadError()
   return states.some(state => isPermissionDenial(state))
+}
+
+const CUA_CAPABILITY_BOOLEAN_KEYS = [
+  'accessibility',
+  'screen_recording',
+  'input_simulation',
+  'uia',
+  'post_message',
+] as const
+
+/**
+ * Classify a Cua Driver MCP `tools/call` `check_permissions` result object across macOS and Windows.
+ * Supports macOS TCC boolean flags (`accessibility`, optional `screen_recording` and `input_simulation`)
+ * and Windows desktop capability/integrity fields (`uia`, `post_message`, `elevated`, `integrity_level`,
+ * where `elevated: false` is normal standard-user integrity rather than a denial).
+ * @param mcpResult - JSON-RPC `result` payload from `tools/call` `check_permissions`.
+ * @returns `'ready'` when reported capability flags are `true`, `'denied'` when any is `false`,
+ *   or `'unavailable'` when malformed or errored.
+ */
+export function classifyCuaPermissionResult(mcpResult: unknown): 'ready' | 'denied' | 'unavailable' {
+  if (!isPlainObject(mcpResult)) return 'unavailable'
+  if (mcpResult.isError === true) return 'unavailable'
+  const structured = extractCuaPermissionRecord(mcpResult)
+  if (structured === undefined) return 'unavailable'
+  const flags: boolean[] = []
+  for (const key of CUA_CAPABILITY_BOOLEAN_KEYS) {
+    if (key in structured) {
+      const value = structured[key]
+      if (typeof value !== 'boolean') return 'unavailable'
+      flags.push(value)
+    }
+  }
+  if ('elevated' in structured && typeof structured.elevated !== 'boolean') return 'unavailable'
+  if ('integrity_level' in structured && typeof structured.integrity_level !== 'string') return 'unavailable'
+  const hasWindowsIdentity = typeof structured.elevated === 'boolean' || typeof structured.integrity_level === 'string'
+  if (flags.length === 0 && !hasWindowsIdentity) return 'unavailable'
+  return flags.every(Boolean) ? 'ready' : 'denied'
+}
+
+function extractCuaPermissionRecord(mcpResult: Record<string, unknown>): Record<string, unknown> | undefined {
+  if (isPlainObject(mcpResult.structuredContent)) {
+    return mcpResult.structuredContent
+  }
+  if (!Array.isArray(mcpResult.content)) return undefined
+  for (const item of mcpResult.content) {
+    if (!isPlainObject(item) || item.type !== 'text' || typeof item.text !== 'string') continue
+    try {
+      const parsed: unknown = JSON.parse(item.text)
+      if (isPlainObject(parsed)) return parsed
+    } catch (_syntaxError: unknown) {
+      // Ignore non-JSON text blocks and continue scanning.
+    }
+  }
+  return undefined
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
 function permissionStates(parsed: unknown): readonly string[] | undefined {

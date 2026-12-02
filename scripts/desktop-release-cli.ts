@@ -36,7 +36,7 @@ if (command === 'identity') {
   const workflow = process.env.GITHUB_RUN_ID === undefined ? undefined : {
     path: process.env.DSH_BUILD_WORKFLOW, commit: process.env.GITHUB_SHA, runId: envInt('GITHUB_RUN_ID'), attempt: envInt('GITHUB_RUN_ATTEMPT'), artifactName: process.env.DSH_BUILD_ARTIFACT_NAME,
   }
-  const manifest = validateReleaseManifest({ schemaVersion: 1, mode, repository: process.env.GITHUB_REPOSITORY ?? 'AlataChan/deepseek-harness',
+  const manifest = validateReleaseManifest({ schemaVersion: 1, mode, repository: process.env.GITHUB_REPOSITORY ?? 'AlataChan/octopus_DSH',
     sourceState, ref: process.env.GITHUB_REF ?? 'local', release, shellVersion: desktopShellVersion(root), target, payloadSha256: payloadDigest(payload), artifact: artifactDigest(artifact), workflow })
   assertArtifactBytes(manifest, artifact, payload)
   if (manifest.mode === 'public' && !signaturePayload) throw new Error('Explicit signed app/executable path is required')

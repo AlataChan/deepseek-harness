@@ -35,6 +35,8 @@ describe('THIRD_PARTY_NOTICES.md', () => {
     expect(generated).toContain('It depends on the third-party software listed below.')
     expect(generated).toContain(`| [\`numpy\`](https://github.com/numpy/numpy) | ${primaryRuntimeLock.pythonPackages.numpy} | BSD-3-Clause |`)
     expect(generated).toContain('## LibreOffice conversion kit')
+    expect(generated).toContain('## Desktop standalone runtimes')
+    expect(generated).toContain('| [`cua-driver`](https://github.com/trycua/cua) | 0.28.0 | MIT |')
     expect(generated).toContain('Recipients must have access to those corresponding sources and notices.')
     expect(generated.split('## Development-only npm dependencies')[0]).toContain('| [`chrome-devtools-frontend`]')
     expect(generated).toContain('third-party license and notice files supplied by the npm source')

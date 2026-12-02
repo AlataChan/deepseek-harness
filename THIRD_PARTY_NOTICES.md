@@ -295,6 +295,15 @@ The [shared runtime lock](scripts/primary-runtime/lock.json) records each distri
 | [`tzdata`](https://github.com/python/tzdata) | 2025.2 | Apache-2.0 |
 | [`xlsxwriter`](https://github.com/jmcnamara/XlsxWriter) | 3.2.9 | BSD-2-Clause |
 
+## Desktop standalone runtimes
+
+The optional `desktop-operation` desktop preset stages digest-pinned standalone out-of-process binaries from [`PIN.json`](packages/experimental/desktop-operation/native/PIN.json) and [`CUA_PIN.json`](packages/experimental/desktop-operation/native/CUA_PIN.json) during installer assembly without embedding in-process native addons or perception weights.
+
+| Runtime | Locked version | License | License text |
+| --- | --- | --- | --- |
+| [`agent-desktop`](https://github.com/lahfir/agent-desktop) | 1.2.0 | Apache-2.0 | [`packages/experimental/desktop-operation/native/LICENSE`](packages/experimental/desktop-operation/native/LICENSE) |
+| [`cua-driver`](https://github.com/trycua/cua) | 0.28.0 | MIT | [`packages/experimental/desktop-operation/native/CUA_LICENSE`](packages/experimental/desktop-operation/native/CUA_LICENSE) |
+
 ## First-party native packages
 
 `@deepseek-ai/node-addon-system` (and its platform packages) is built and released from this repository under BSD 3-Clause. It is listed here for completeness; it is first-party, not third-party.

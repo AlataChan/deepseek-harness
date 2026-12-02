@@ -42,7 +42,7 @@ export async function stageAssets(options: {
     await copyFile(join(options.packageRoot, 'native', 'LICENSE'), join(native, 'LICENSE'))
     await copyFile(join(options.packageRoot, 'native', 'PIN.json'), join(native, 'PIN.json'))
     await copyFile(
-      join(options.packageRoot, 'preset', 'desktop-operation', 'skills', 'agent-desktop', 'SKILL.md'),
+      join(options.packageRoot, 'native', 'skills', 'agent-desktop', 'SKILL.md'),
       join(native, 'skills', 'agent-desktop', 'SKILL.md'),
     )
   } finally {
@@ -59,19 +59,25 @@ const PLATFORM_RUNTIME = ['package.json', 'LICENSE', 'bin/system.node'] as const
  * The list is the files `flock.js` loads. Source, tests, and build info stay out.
  * @param repoRoot - repository root that contains `native/system/packages`.
  * @param dest - plugin directory that will contain `node_modules`.
+ * @param arch - macOS CPU architecture (`'arm64'` or `'x64'`).
  * @returns when both packages have been copied.
  * @throws {Error} when a built runtime file is absent.
  */
-export async function copyAddonRuntime(repoRoot: string, dest: string): Promise<void> {
+export async function copyAddonRuntime(
+  repoRoot: string,
+  dest: string,
+  arch: 'arm64' | 'x64' = process.arch === 'x64' ? 'x64' : 'arm64',
+): Promise<void> {
   const scope = join(dest, 'node_modules', '@deepseek-ai')
+  const darwinPkg = `darwin-${arch}`
   await copyRuntime(
     join(repoRoot, 'native', 'system', 'packages', 'entry'),
     join(scope, 'node-addon-system'),
     ENTRY_RUNTIME,
   )
   await copyRuntime(
-    join(repoRoot, 'native', 'system', 'packages', 'darwin-arm64'),
-    join(scope, 'node-addon-system-darwin-arm64'),
+    join(repoRoot, 'native', 'system', 'packages', darwinPkg),
+    join(scope, `node-addon-system-${darwinPkg}`),
     PLATFORM_RUNTIME,
   )
 }

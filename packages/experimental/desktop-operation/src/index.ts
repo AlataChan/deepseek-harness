@@ -1,21 +1,24 @@
 /**
- * Register the desktop-operation preset.
+ * Register the desktop-operation preset across `agent-desktop` and `cua-driver` backends.
  * The shared preset tree does not start the MCP server. Each matching Agent starts its own.
  * This plugin does not insert an MCP client at the profile root.
  * @module @deepseek-ai/dsh-experimental-desktop-operation
  */
 
-import { spawn } from 'node:child_process'
-import { readFile } from 'node:fs/promises'
+import { spawn, type ChildProcess } from 'node:child_process'
+import { randomUUID } from 'node:crypto'
+import { mkdir, readFile, stat } from 'node:fs/promises'
+import { join } from 'node:path'
+import { createInterface } from 'node:readline'
 import type { Context } from '@deepseek-ai/cordis'
 import z from '@deepseek-ai/schemastery'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import * as McpClient from '@deepseek-ai/dsh-mcp-client'
 import type {} from '@deepseek-ai/dsh-agent-preset-registry'
 import { dshHomePath } from '@deepseek-ai/dsh-home-paths'
-import { resolveNativeAssets } from './assets.ts'
-import { isDesktopOperationPlatform } from './platform.ts'
-import { desktopOperationDescription, statusProbe } from './refusal.ts'
+import { resolveBackend, type BackendSpec } from './assets.ts'
+import { acquireDesktopLease, DesktopLeaseBusyError } from './lease.ts'
+import { assertNeverBackend, type DesktopOperationBackend } from './platform.ts'
 import {
   compositionPath,
   composePresetPlugins,
@@ -25,9 +28,16 @@ import {
   installDesktopOperationPreset,
   readComposition,
   readPresetMetadata,
+  refreshInstalledPresetSkills,
   supervisorProgram,
 } from './preset.ts'
-import { lockFilePath, resolveAppDataDirectory, stateDirectory } from './state-directory.ts'
+import {
+  classifyCuaPermissionResult,
+  desktopOperationDescription,
+  statusProbe,
+  type PermissionProbeOutcome,
+} from './refusal.ts'
+import { buildSupervisorChildEnv, openStopChannel, type StopChannel } from './supervisor.ts'
 
 /** Loader-facing plugin name. */
 export const name = 'desktop-operation'
@@ -37,16 +47,27 @@ export const inject = ['agentPresets']
 
 /** Validated plugin configuration. */
 export interface Config {
+  /** Supervised out-of-process MCP backend (`'agent-desktop'` by default so macOS migration stays reversible). */
+  backend?: DesktopOperationBackend
   /** Absolute app-data directory. Empty uses `OCTOPUS_APP_DATA` when that value is absolute. */
   appDataDirectory: string
   /** Absolute native asset directory. Empty uses `../native` beside this plugin. */
   assetDirectory: string
-  /** How long to wait for `agent-desktop status` before publishing the unavailable sentence. */
+  /** How long to wait for the startup permission probe before publishing the unavailable sentence. */
   statusTimeoutMs: number
 }
 
 /** Largest delay `setTimeout` accepts without overflowing a 32-bit signed integer. */
 const MAX_STATUS_TIMEOUT_MS = 2_147_483_647
+
+const lastKnownPermissions = new Map<string, 'ready' | 'denied'>()
+
+/**
+ * Clear cached startup permission probe states (used by isolated test suites).
+ */
+export function clearPermissionProbeCache(): void {
+  lastKnownPermissions.clear()
+}
 
 /**
  * Reject a timeout `setTimeout` would clamp, overflow, or fire immediately.
@@ -59,50 +80,71 @@ export function assertStatusTimeoutMs(timeoutMs: number): void {
   }
 }
 
-/** Plugin configuration. Empty strings select the runtime defaults. */
+/** Plugin configuration. Empty strings select the runtime defaults; `backend` defaults to `'agent-desktop'`. */
 export const Config: z<Config> = z.object({
+  backend: z.union([z.const('agent-desktop'), z.const('cua-driver')]).default('agent-desktop'),
   appDataDirectory: z.string().default(''),
   assetDirectory: z.string().default(''),
   statusTimeoutMs: z.number().step(1).min(1).max(MAX_STATUS_TIMEOUT_MS).default(5000),
 })
 
 /**
- * Install the preset and register it on the roster.
- * A supported host may run `agent-desktop status` once. An unsupported host does not spawn.
+ * Install/refresh the preset and register it on the roster.
+ * A supported host runs one non-prompting startup permission probe. An unsupported host spawns nothing.
  * @param ctx - host context holding the preset roster.
- * @param config - app-data and asset directories.
+ * @param config - backend selection, app-data directory, asset directory, and probe timeout.
  * @returns when the roster entry is registered.
  */
 export async function apply(ctx: Context, config: Config): Promise<void> {
+  const backend: DesktopOperationBackend = config.backend ?? 'agent-desktop'
+  assertStatusTimeoutMs(config.statusTimeoutMs)
+  const spec = resolveBackend({
+    backend,
+    assetDirectory: config.assetDirectory,
+    appDataDirectory: config.appDataDirectory,
+    platform: process.platform,
+    arch: process.arch,
+    moduleUrl: import.meta.url,
+    env: process.env,
+  })
   const target = dshHomePath('.agent-presets', DESKTOP_OPERATION_PRESET_ID)
   await installDesktopOperationPreset(import.meta.url, target)
+  await refreshInstalledPresetSkills(target, spec.agentDesktopPin)
   const metadata = await readPresetMetadata(`${target}/preset.yml`)
   const rows = readComposition(await readFile(compositionPath(target), 'utf8'))
-  const assets = resolveNativeAssets(config.assetDirectory, import.meta.url)
-  assertStatusTimeoutMs(config.statusTimeoutMs)
-  const appData = resolveAppDataDirectory(config.appDataDirectory, process.env)
-  const supported = isDesktopOperationPlatform(process.platform, process.arch)
-  const probe = supported && appData !== undefined
-    ? await probeDesktopStatus(assets.binary, stateDirectory(appData), assets.helper, config.statusTimeoutMs)
-    : supported ? 'unavailable' : 'ready'
+  const cacheKey = `${spec.backend}:${spec.lockPath}`
+  const lastKnownProbe = lastKnownPermissions.get(cacheKey)
+  const probe = await probeBackendPermissions(spec, config.statusTimeoutMs)
+  if (probe === 'ready' || probe === 'denied') {
+    lastKnownPermissions.set(cacheKey, probe)
+  }
   const fallback = metadata.description ?? ''
   const description = desktopOperationDescription({
-    platform: process.platform,
-    arch: process.arch,
+    platform: spec.platform,
+    arch: spec.arch,
+    backend: spec.backend,
     fallback,
     probe,
+    ...(lastKnownProbe === undefined ? {} : { lastKnownProbe }),
   })
   const launchInput = {
-    platform: process.platform,
-    arch: process.arch,
-    home: appData === undefined ? '' : stateDirectory(appData),
-    lockPath: appData === undefined ? '' : lockFilePath(appData),
-    binary: assets.binary,
-    helper: assets.helper,
+    platform: spec.platform,
+    arch: spec.arch,
+    backend: spec.backend,
+    home: spec.stateHome,
+    lockPath: spec.lockPath,
+    binary: spec.binary,
+    helper: spec.helper,
+    win32Launcher: spec.win32Launcher,
+    mcpArgs: spec.mcpArgs,
+    childEnv: spec.childEnv,
     supervisor: supervisorProgram(import.meta.url),
     node: process.execPath,
   }
-  const plugins = composePresetPlugins(rows)
+  const plugins = composePresetPlugins(rows, {
+    backendSkillDirectory: spec.skillDirectory,
+    userSkillDirectory: join(target, 'skills'),
+  })
   bindDesktopAgents(ctx, desktopMcpLaunch(launchInput, rows))
   const unregister = await ctx.agentPresets.register({
     id: DESKTOP_OPERATION_PRESET_ID,
@@ -113,6 +155,31 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
     plugins,
   })
   ctx.effect(() => unregister, 'desktop-operation.definition')
+}
+
+async function probeBackendPermissions(
+  spec: BackendSpec,
+  timeoutMs: number,
+): Promise<PermissionProbeOutcome> {
+  if (!spec.supported) return 'ready'
+  if (spec.appData === undefined) return 'unavailable'
+  switch (spec.backend) {
+    case 'agent-desktop':
+      return probeDesktopStatus(spec.binary, spec.stateHome, spec.helper, timeoutMs)
+    case 'cua-driver':
+      return probeCuaPermissions({
+        platform: spec.platform,
+        binary: spec.binary,
+        mcpArgs: spec.mcpArgs,
+        home: spec.stateHome,
+        lockPath: spec.lockPath,
+        win32Launcher: spec.win32Launcher,
+        timeoutMs,
+      })
+    /* v8 ignore next 2 -- closed-union exhaustiveness guard */
+    default:
+      return assertNeverBackend(spec.backend)
+  }
 }
 
 /**
@@ -172,6 +239,228 @@ export async function probeDesktopStatus(binary: string, home: string, helper: s
   return statusProbe(await readStatus(binary, home, helper, timeoutMs))
 }
 
+/** Options for {@link probeCuaPermissions}. */
+export interface CuaPermissionProbeOptions {
+  /** Host platform (`process.platform` or test platform). */
+  readonly platform: NodeJS.Platform
+  /** Pinned `cua-driver` executable path. */
+  readonly binary: string
+  /** MCP launch arguments (`['mcp', '--direct']` on macOS, `['mcp']` on Windows). */
+  readonly mcpArgs: readonly string[]
+  /** Absolute `CUA_DRIVER_RS_HOME` directory. */
+  readonly home: string
+  /** Shared desktop lock path (`<appData>/agent-desktop.lock`). */
+  readonly lockPath: string
+  /** Windows native Job-containment launcher path (`win32` only). */
+  readonly win32Launcher?: string
+  /** Validated probe timeout in milliseconds. */
+  readonly timeoutMs: number
+  /** Optional Windows lease pipe override for cross-platform tests. */
+  readonly windowsEndpointOverride?: string
+  /** Optional Windows stop pipe override for cross-platform tests. */
+  readonly windowsStopEndpointOverride?: string
+}
+
+/**
+ * Probe Cua Driver permissions over one leased, non-prompting (`prompt: false`) MCP session.
+ * Acquires the shared nonblocking desktop lease before spawning any process and holds it until
+ * the child process has exited. When an active Agent already holds the lease, returns `'busy'`
+ * immediately without spawning a child process.
+ * @param options - binary, MCP arguments, state home, shared lock path, and timeout.
+ * @returns `'ready'`, `'denied'`, `'unavailable'`, or `'busy'`.
+ */
+export async function probeCuaPermissions(options: CuaPermissionProbeOptions): Promise<PermissionProbeOutcome> {
+  assertStatusTimeoutMs(options.timeoutMs)
+  let lease
+  try {
+    lease = await acquireDesktopLease(options.lockPath, {
+      platform: options.platform,
+      ...(options.windowsEndpointOverride === undefined ? {} : { windowsEndpointOverride: options.windowsEndpointOverride }),
+    })
+  } catch (error: unknown) {
+    if (error instanceof DesktopLeaseBusyError) return 'busy'
+    return 'unavailable'
+  }
+
+  let stopChannel: StopChannel | undefined
+  try {
+    const childEnv = buildSupervisorChildEnv(process.env, 'cua-driver', options.home, '')
+    let child: ChildProcess
+    if (options.platform === 'win32') {
+      const launcher = options.win32Launcher?.trim() ?? ''
+      if (launcher === '' || !await stat(launcher).then(info => info.isFile(), () => false)) {
+        return 'unavailable'
+      }
+      await mkdir(options.home, { recursive: true, mode: 0o700 })
+      await mkdir(join(options.home, 'telemetry'), { recursive: true, mode: 0o700 })
+      const stopEndpoint = options.windowsStopEndpointOverride ?? `\\\\.\\pipe\\octopus-do-probe-stop-${randomUUID()}`
+      stopChannel = await openStopChannel(stopEndpoint)
+      child = spawn(
+        launcher,
+        [
+          '--parent-pid',
+          String(process.pid),
+          '--lock-file',
+          options.lockPath,
+          '--stop-pipe',
+          stopChannel.endpoint,
+          '--',
+          options.binary,
+          ...options.mcpArgs,
+        ],
+        {
+          stdio: ['pipe', 'pipe', 'ignore'],
+          env: childEnv,
+          windowsHide: true,
+        },
+      )
+    } else {
+      await mkdir(options.home, { recursive: true, mode: 0o700 })
+      await mkdir(join(options.home, 'telemetry'), { recursive: true, mode: 0o700 })
+      child = spawn(options.binary, [...options.mcpArgs], {
+        stdio: ['pipe', 'pipe', 'ignore', lease.fd],
+        env: childEnv,
+      })
+    }
+
+    return await runMcpPermissionSession(child, options.platform, stopChannel, options.timeoutMs)
+  } catch (_probeError: unknown) {
+    return 'unavailable'
+  } finally {
+    if (stopChannel !== undefined) {
+      await stopChannel.signalAndClose()
+    }
+    await lease.release()
+  }
+}
+
+async function runMcpPermissionSession(
+  child: ChildProcess,
+  platform: NodeJS.Platform,
+  stopChannel: StopChannel | undefined,
+  timeoutMs: number,
+): Promise<'ready' | 'denied' | 'unavailable'> {
+  const { stdin, stdout } = child
+  /* v8 ignore next -- child is always spawned with piped stdin and stdout */
+  if (stdin === null || stdout === null) return 'unavailable'
+  let childExited = false
+  /* v8 ignore next -- asynchronous EPIPE guard when child closes stdin mid-write */
+  stdin.on('error', () => {})
+  const exitedPromise = new Promise<void>((resolve) => {
+    child.once('error', () => {
+      childExited = true
+      resolve()
+    })
+    child.once('exit', () => {
+      childExited = true
+      resolve()
+    })
+  })
+
+  const terminateAndWait = async (): Promise<void> => {
+    stdin.end()
+    stopChannel?.signal()
+    if (!childExited) {
+      const killTimer = setTimeout(() => {
+        if (platform === 'win32') child.kill()
+        else child.kill('SIGKILL')
+      }, 150)
+      try {
+        await exitedPromise
+      } finally {
+        clearTimeout(killTimer)
+      }
+    }
+  }
+
+  let outcome: 'ready' | 'denied' | 'unavailable' = 'unavailable'
+  let timer!: ReturnType<typeof setTimeout>
+  try {
+    outcome = await new Promise<'ready' | 'denied' | 'unavailable'>((resolve) => {
+      let settled = false
+      const finish = (value: 'ready' | 'denied' | 'unavailable'): void => {
+        if (settled) return
+        settled = true
+        resolve(value)
+      }
+
+      timer = setTimeout(() => {
+        finish('unavailable')
+      }, timeoutMs)
+
+      const rl = createInterface({ input: stdout })
+      let initialized = false
+
+      const sendJsonRpc = (message: Record<string, unknown>): void => {
+        stdin.write(`${JSON.stringify(message)}\n`)
+      }
+
+      rl.on('line', (line) => {
+        let parsed: unknown
+        try {
+          parsed = JSON.parse(line)
+        } catch (_parseErr: unknown) {
+          return
+        }
+        if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return
+        const record = parsed as Record<string, unknown>
+        if (record.id === 1 && !initialized) {
+          if (record.error !== undefined) {
+            rl.close()
+            finish('unavailable')
+            return
+          }
+          initialized = true
+          sendJsonRpc({ jsonrpc: '2.0', method: 'notifications/initialized', params: {} })
+          sendJsonRpc({
+            jsonrpc: '2.0',
+            id: 2,
+            method: 'tools/call',
+            params: {
+              name: 'check_permissions',
+              arguments: platform === 'win32' ? {} : { prompt: false },
+            },
+          })
+          return
+        }
+        if (record.id === 2) {
+          rl.close()
+          if (record.error !== undefined) {
+            finish('unavailable')
+            return
+          }
+          finish(classifyCuaPermissionResult(record.result))
+        }
+      })
+
+      child.once('error', () => {
+        rl.close()
+        finish('unavailable')
+      })
+      child.once('exit', () => {
+        rl.close()
+        finish('unavailable')
+      })
+
+      sendJsonRpc({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'initialize',
+        params: {
+          protocolVersion: '2024-11-05',
+          capabilities: {},
+          clientInfo: { name: 'octopus-desktop-operation-probe', version: '1.0.0' },
+        },
+      })
+    })
+  } finally {
+    clearTimeout(timer)
+    await terminateAndWait()
+  }
+
+  return outcome
+}
+
 /**
  * Run `agent-desktop status` and return stdout after the process has exited.
  * A timeout kills the child and waits for that exit before returning.
@@ -186,11 +475,7 @@ function readStatus(binary: string, home: string, helper: string, timeoutMs: num
   return new Promise((resolve) => {
     const child = spawn(binary, ['status'], {
       stdio: ['ignore', 'pipe', 'ignore'],
-      env: {
-        ...process.env,
-        AGENT_DESKTOP_HOME: home,
-        AGENT_DESKTOP_MACOS_HELPER_PATH: helper,
-      },
+      env: buildSupervisorChildEnv(process.env, 'agent-desktop', home, helper),
     })
     const chunks: Buffer[] = []
     let settled = false

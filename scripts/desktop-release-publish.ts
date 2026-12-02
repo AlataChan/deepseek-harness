@@ -1,5 +1,6 @@
 /** Resumable immutable desktop publication; channel replacement requires a serialized writer. */
 import { createHash } from 'node:crypto'
+import { ALLOWED_DESKTOP_REPOSITORIES } from './desktop-release-manifest.ts'
 
 /** An observed asset revision includes the remote asset identity and actual content. */
 export interface ReleaseAsset { bytes: Uint8Array; revision: string }
@@ -33,7 +34,7 @@ const channelBytes = (plan: DesktopPublicationInput): Uint8Array => Buffer.from(
 export function validatePublicationPlan(value: unknown): DesktopPublicationPlan {
   if (typeof value !== 'object' || value === null) throw new Error('Invalid publication plan')
   const v = value as Record<string, unknown>
-  if (v.schemaVersion !== 1 || v.repository !== 'AlataChan/deepseek-harness' || typeof v.commit !== 'string' || !/^[a-f0-9]{40}$/.test(v.commit)
+  if (v.schemaVersion !== 1 || typeof v.repository !== 'string' || !ALLOWED_DESKTOP_REPOSITORIES.has(v.repository) || typeof v.commit !== 'string' || !/^[a-f0-9]{40}$/.test(v.commit)
     || typeof v.channel !== 'string' || !/^[a-z][a-z0-9-]{0,30}$/.test(v.channel)
     || typeof v.version !== 'string' || !/^[0-9]+\.[0-9]+\.[0-9]+(?:-[A-Za-z0-9.-]+)?$/.test(v.version)
     || (v.channelRevision !== null && typeof v.channelRevision !== 'string') || !Array.isArray(v.assets) || v.assets.length === 0) throw new Error('Invalid publication identity')

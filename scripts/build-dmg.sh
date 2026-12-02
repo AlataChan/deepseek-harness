@@ -213,6 +213,34 @@ node --import tsx/esm "$REPO_ROOT/scripts/verify-agent-desktop-digest.ts" \
   || fail "Unsigned agent-desktop digest check failed"
 ok "Pinned agent-desktop assets staged and verified unsigned"
 
+CUA_PIN_JSON="$REPO_ROOT/packages/experimental/desktop-operation/native/CUA_PIN.json"
+CUA_ARCHIVE_FILE="${CUA_DRIVER_ARCHIVE:-}"
+if [[ -z "$CUA_ARCHIVE_FILE" ]]; then
+  CUA_CACHE_DIR="$REPO_ROOT/dist/.cache/cua-driver"
+  mkdir -p "$CUA_CACHE_DIR"
+  CUA_ARCHIVE_NAME="$(node -p 'JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8")).archives["darwin-universal"].name' "$CUA_PIN_JSON")"
+  CUA_ARCHIVE_URL="$(node -p 'JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8")).archives["darwin-universal"].url' "$CUA_PIN_JSON")"
+  CUA_ARCHIVE_SHA="$(node -p 'JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8")).archives["darwin-universal"].sha256' "$CUA_PIN_JSON")"
+  CUA_ARCHIVE_FILE="$CUA_CACHE_DIR/$CUA_ARCHIVE_NAME"
+  if [[ ! -f "$CUA_ARCHIVE_FILE" ]] || [[ "$(shasum -a 256 "$CUA_ARCHIVE_FILE" | awk '{print $1}')" != "$CUA_ARCHIVE_SHA" ]]; then
+    info "Downloading pinned Cua Driver macOS archive..."
+    curl --fail --silent --show-error --location --retry 2 --max-time 300 "$CUA_ARCHIVE_URL" -o "$CUA_ARCHIVE_FILE" \
+      || fail "Failed to download Cua Driver archive from $CUA_ARCHIVE_URL"
+  fi
+fi
+info "Staging pinned standalone cua-driver ($ARCH)..."
+node --import tsx/esm "$REPO_ROOT/scripts/stage-cua-driver-assets.ts" \
+  --archive "$CUA_ARCHIVE_FILE" \
+  --dest "$DESKTOP_OPERATION_PLUGIN" \
+  --target "darwin-$ARCH" \
+  || fail "Failed to stage standalone cua-driver assets"
+node --import tsx/esm "$REPO_ROOT/scripts/verify-cua-driver-digest.ts" \
+  --unsigned \
+  --target "darwin-$ARCH" \
+  --root "$DESKTOP_OPERATION_PLUGIN" \
+  || fail "Unsigned cua-driver digest check failed"
+ok "Pinned standalone cua-driver staged and verified unsigned"
+
 if [[ "$ARCH" == arm64 ]]; then
   info "Staging pinned agent-browser for first use without a network download..."
   BROWSER_LOCK="$REPO_ROOT/packages/experimental/browser-operation/dependency-lock.json"
