@@ -60,10 +60,16 @@ export async function createServiceFixture(
   const ctx = new Context()
   let sqlite: SqliteStorageBackend | undefined
   const handles = new Map<string, AgentHandle>()
+  const settlementWaiters = new Set<() => void>()
+  const notifyReceiptSettled = () => {
+    for (const resolve of settlementWaiters) resolve()
+    settlementWaiters.clear()
+  }
   let closed = false
   const close = async () => {
     if (closed) return
     closed = true
+    notifyReceiptSettled()
     for (const handle of handles.values()) handle.agent.cancel({ kind: 'user' })
     for (const handle of handles.values()) await handle.dispose()
     await ctx.fiber.dispose()
@@ -81,6 +87,24 @@ export async function createServiceFixture(
     const facility = new DomainFacility(ctx, { backend: 'sqlite', routes: {} })
     const ingress = new IngressStorage(await facility.open(ingressDomainSpec))
     const receipts = new TenantReceiptStorage(await facility.open(tenantReceiptDomainSpec))
+    const originalMarkCompleted = receipts.markCompleted.bind(receipts)
+    receipts.markCompleted = async (...args) => {
+      const record = await originalMarkCompleted(...args)
+      notifyReceiptSettled()
+      return record
+    }
+    const originalMarkFailed = receipts.markFailed.bind(receipts)
+    receipts.markFailed = async (...args) => {
+      const record = await originalMarkFailed(...args)
+      notifyReceiptSettled()
+      return record
+    }
+    const originalMarkCancelled = receipts.markCancelled.bind(receipts)
+    receipts.markCancelled = async (...args) => {
+      const record = await originalMarkCancelled(...args)
+      notifyReceiptSettled()
+      return record
+    }
     const adapter = new FixtureAdapter(block)
     ctx.llm.registerAdapter(['fixture'], adapter)
     const operatorId = parseOperatorId('operator-a')
@@ -118,7 +142,21 @@ export async function createServiceFixture(
     const extras = attach ? await attach({ facility, directory }) : {}
     const runtime = new TenantRuntimeService({ tenantId: parseTargetTenantId('runtime-a'), operatorIds: [operatorId], shutdownTimeoutMs: 1000, maxActiveDeliveries: 1 }, receipts, provider,
       extras.tasks, extras.routes, extras.teams, extras.teamHooks)
-    return { ctx, directory, adapter, ingress, receipts, runtime, provider, handles, operatorId, facility, close }
+    const waitRuntimeTurnSettled = async (): Promise<void> => {
+      const liveHandles = [...handles.values()]
+      if (liveHandles.length > 0) {
+        await Promise.all(liveHandles.map(handle => handle.agent.whenIdle()))
+      }
+      if (runtime.hasOpenReceipt() && !closed) {
+        await new Promise<void>((resolve) => {
+          if (!runtime.hasOpenReceipt() || closed) { resolve(); return }
+          settlementWaiters.add(resolve)
+        })
+      }
+      // Yield one turn so TenantRuntimeService.finishDelivery's finally clears activeAgents.
+      await new Promise<void>(resolve => setImmediate(resolve))
+    }
+    return { ctx, directory, adapter, ingress, receipts, runtime, provider, handles, operatorId, facility, waitRuntimeTurnSettled, close }
   } catch (error) {
     await close()
     throw error

@@ -171,6 +171,17 @@ export function ResidentPublishPanel({ actions, t }: {
         dmMode: 'verified_grant_only',
         groupReadable,
         groupDeliveryPolicy: bindingPolicy,
+        ...(bindingApproverId.trim() !== '' && bindingAppId.trim() !== '' && bindingTenantId.trim() !== ''
+          ? {
+            approvers: [{
+              provider: 'feishu' as const,
+              appId: bindingAppId.trim(),
+              tenantId: bindingTenantId.trim(),
+              family: 'open_id' as const,
+              value: bindingApproverId.trim(),
+            }],
+          }
+          : {}),
       },
     }
   }
@@ -523,12 +534,16 @@ export function ResidentPublishPanel({ actions, t }: {
               onClick={() => {
                 void runAction(async () => {
                   if (!stagedResult || !activeRevisionId) return
-                  await actions.activate({
-                    revisionId: stagedResult.revision.revisionId,
-                    expectedActiveRevisionId: activeRevisionId,
-                  })
-                  setInspectData(await actions.inspect())
-                  setNotice(t('cloudActionSuccess'))
+                  try {
+                    await actions.activate({
+                      revisionId: stagedResult.revision.revisionId,
+                      expectedActiveRevisionId: activeRevisionId,
+                    })
+                    setInspectData(await actions.inspect())
+                    setNotice(t('cloudActionSuccess'))
+                  } finally {
+                    await actions.getStatus().then(setStatus).catch(() => undefined)
+                  }
                 })
               }}
             >
@@ -594,12 +609,16 @@ export function ResidentPublishPanel({ actions, t }: {
                 disabled={busy}
                 onClick={() => {
                   void runAction(async () => {
-                    await actions.rollback({
-                      targetRevisionId: rev.revisionId,
-                      expectedActiveRevisionId: activeRevisionId,
-                    })
-                    setInspectData(await actions.inspect())
-                    setNotice(t('cloudActionSuccess'))
+                    try {
+                      await actions.rollback({
+                        targetRevisionId: rev.revisionId,
+                        expectedActiveRevisionId: activeRevisionId,
+                      })
+                      setInspectData(await actions.inspect())
+                      setNotice(t('cloudActionSuccess'))
+                    } finally {
+                      await actions.getStatus().then(setStatus).catch(() => undefined)
+                    }
                   })
                 }}
               >
@@ -677,6 +696,7 @@ export function ResidentPublishPanel({ actions, t }: {
               onChange={(event) => { setBindingApproverId(event.target.value) }}
             />
           </div>
+          <small className={css.hint}>{t('cloudApproversManifestNotice')}</small>
           <div className={css.actions}>
             {localOwnsBindingApp && (
               <button
@@ -726,20 +746,25 @@ export function ResidentPublishPanel({ actions, t }: {
               onClick={() => {
                 void runAction(async () => {
                   if (!activeRevisionId) return
-                  const started = await actions.beginGroupBinding({
-                    appId: bindingAppId.trim(),
-                    projectCode: projectCode.trim(),
-                    targetRevisionId: activeRevisionId,
-                    authorizedSender: {
-                      provider: 'feishu',
+                  try {
+                    const started = await actions.beginGroupBinding({
                       appId: bindingAppId.trim(),
-                      tenantId: bindingTenantId.trim(),
-                      family: 'open_id',
-                      value: bindingSenderId.trim(),
-                    },
-                  })
-                  setActiveChallenge(started.challenge)
-                  setChallengeCode(started.code)
+                      projectCode: projectCode.trim(),
+                      targetRevisionId: activeRevisionId,
+                      authorizedSender: {
+                        provider: 'feishu',
+                        appId: bindingAppId.trim(),
+                        tenantId: bindingTenantId.trim(),
+                        family: 'open_id',
+                        value: bindingSenderId.trim(),
+                      },
+                    })
+                    setActiveChallenge(started.challenge)
+                    setChallengeCode(started.code)
+                    setInspectData(await actions.inspect())
+                  } finally {
+                    await actions.getStatus().then(setStatus).catch(() => undefined)
+                  }
                 })
               }}
             >
@@ -804,18 +829,22 @@ export function ResidentPublishPanel({ actions, t }: {
                         family: 'open_id' as const,
                         value: bindingApproverId.trim(),
                       }]
-                    const confirmed = await actions.confirmGroupBinding({
-                      challengeId: activeChallenge.challengeId,
-                      appId: bindingAppId.trim(),
-                      botOpenId: bindingBotOpenId.trim(),
-                      recipientPolicy: bindingPolicy,
-                      groupReadable,
-                      approvers,
-                    })
-                    setActiveChallenge(confirmed.challenge)
-                    setChallengeCode(null)
-                    setInspectData(await actions.inspect())
-                    setNotice(t('cloudActionSuccess'))
+                    try {
+                      const confirmed = await actions.confirmGroupBinding({
+                        challengeId: activeChallenge.challengeId,
+                        appId: bindingAppId.trim(),
+                        botOpenId: bindingBotOpenId.trim(),
+                        recipientPolicy: bindingPolicy,
+                        groupReadable,
+                        approvers,
+                      })
+                      setActiveChallenge(confirmed.challenge)
+                      setChallengeCode(null)
+                      setInspectData(await actions.inspect())
+                      setNotice(t('cloudActionSuccess'))
+                    } finally {
+                      await actions.getStatus().then(setStatus).catch(() => undefined)
+                    }
                   })
                 }}
               >

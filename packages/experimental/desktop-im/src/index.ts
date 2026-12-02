@@ -388,10 +388,10 @@ export default class DesktopIm extends TypertRemoteService {
   async setEnabled(channel: ImChannel, enabled: boolean): Promise<ImSnapshot> {
     await this.ensureReady()
     if (channel === 'feishu' && enabled) {
-      const snapshot = await this.controller('feishu').snapshot()
-      if (snapshot.config?.appId) {
-        await this.cloudPublishStore.assertLocalListenerAllowed(snapshot.config.appId)
-      }
+      return this.cloudPublishStore.runWithLocalFeishuListenerAllowed(
+        async () => (await this.controller('feishu').snapshot()).config?.appId,
+        () => this.controller('feishu').setEnabled(true),
+      )
     }
     return this.controller(channel).setEnabled(enabled)
   }
@@ -404,6 +404,12 @@ export default class DesktopIm extends TypertRemoteService {
   @Remote
   async test(channel: ImChannel): Promise<ImSnapshot> {
     await this.ensureReady()
+    if (channel === 'feishu') {
+      return this.cloudPublishStore.runWithLocalFeishuListenerAllowed(
+        async () => (await this.controller('feishu').snapshot()).config?.appId,
+        () => this.controller('feishu').test(),
+      )
+    }
     return this.controller(channel).test()
   }
 
@@ -418,7 +424,10 @@ export default class DesktopIm extends TypertRemoteService {
   async beginPairing(channel: ImChannel, input: BeginPairingInput): Promise<ImSnapshot> {
     await this.ensureReady()
     if (channel === 'feishu') {
-      await this.cloudPublishStore.assertLocalListenerAllowed(input.appId)
+      return this.cloudPublishStore.runWithLocalFeishuListenerAllowed(
+        () => Promise.resolve(input.appId),
+        () => this.controller('feishu').beginPairing(input),
+      )
     }
     return this.controller(channel).beginPairing(input)
   }
@@ -749,7 +758,11 @@ export default class DesktopIm extends TypertRemoteService {
       if (this.isClosed()) throw new RemoteError('desktopIm/closed', 'Desktop IM is closed', {})
       await this.cloudPublishStore.load()
       if (this.isClosed()) throw new RemoteError('desktopIm/closed', 'Desktop IM is closed', {})
-      await Promise.all([...this.controllers.values()].map(controller => controller.load().catch(() => {
+      await Promise.all([...this.controllers.entries()].map(([channel, controller]) => controller.load(
+        channel === 'feishu'
+          ? config => this.cloudPublishStore.hasTransferHold(config.appId)
+          : undefined,
+      ).catch(() => {
         this.ctx.logger.error('Desktop IM channel settings could not be loaded')
       })))
       await this.cloudPublishStore.reconcileTransferredLocalListener()

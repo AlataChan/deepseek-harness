@@ -7,6 +7,7 @@
 import { execFileSync } from 'node:child_process'
 import { createHash, X509Certificate } from 'node:crypto'
 import { chmod, mkdtemp, mkdir, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises'
+import { connect as connectTcp, createServer as createTcpServer, type Socket } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
@@ -1158,4 +1159,739 @@ describe('DesktopIm end-to-end cloud publishing vertical slice (real AssistantCa
     const statusAfterRecover = await invoke<ResidentAdminStatus>('getResidentAdminStatus')
     expect(statusAfterRecover.transferredApps[DM_OWNER.appId]).toBeUndefined()
   }, 35_000)
+
+  it('records durable transfer hold on first bind with local bot OFF and on release -> begin rebind -> confirm, refusing local enable/pair/test while cloud listens and across Desktop restart until verified release', async () => {
+    const root = await realpath(await mkdtemp(join(tmpdir(), 'dsh-desktop-rebind-hold-')))
+    const desktopPaths = {
+      settingsDir: join(root, 'desktop-im'),
+      credentialsPath: join(root, 'desktop-credentials.yaml'),
+      sessionsRoot: join(root, 'desktop-sessions'),
+      storagesRoot: join(root, 'desktop-storages'),
+    }
+    const linuxStateDir = join(root, 'linux-state')
+    const linuxIngressDir = join(root, 'linux-ingress')
+    const linuxSessionsDir = join(root, 'linux-sessions')
+    const linuxCwd = join(root, 'linux-cwd')
+    const linuxTenantSocket = join(root, 'tenant.sock')
+    const linuxRouteSocket = join(root, 'route.sock')
+    const workspaceDir = join(root, 'project-ws')
+    await Promise.all([
+      mkdir(desktopPaths.settingsDir, { recursive: true, mode: 0o700 }),
+      mkdir(desktopPaths.sessionsRoot, { recursive: true }),
+      mkdir(desktopPaths.storagesRoot, { recursive: true }),
+      mkdir(linuxStateDir, { recursive: true, mode: 0o700 }),
+      mkdir(linuxIngressDir, { recursive: true, mode: 0o700 }),
+      mkdir(linuxSessionsDir, { recursive: true }),
+      mkdir(linuxCwd, { recursive: true, mode: 0o700 }),
+      mkdir(workspaceDir, { recursive: true, mode: 0o700 }),
+    ])
+    await chmod(linuxStateDir, 0o700)
+    await chmod(linuxIngressDir, 0o700)
+    await chmod(linuxCwd, 0o700)
+    await writeFile(join(workspaceDir, 'guidelines.md'), '# Rebind guidelines\n')
+
+    const cert = await generateCert(root)
+    const BIND_OWNER: VerifiedPerson = {
+      provider: 'feishu', appId: 'cli_rebind_hold_app', tenantId: 'org_rebind_hold', family: 'open_id', value: 'ou_rebind_owner',
+    }
+    const BIND_GROUP_CHAT_ID = 'oc_rebind_group_1'
+    const BIND_BOT_OPEN_ID = 'ou_rebind_bot'
+
+    let cloudWsState: 'connected' | 'idle' = 'idle'
+    let cloudWsStarts = 0
+    let cloudWsCloses = 0
+    const cloudDispatcher = new EventDispatcher({})
+
+    const linuxIngressCtx = new Context()
+    await linuxIngressCtx.plugin(Storage)
+    linuxIngressCtx.provide('appExit', () => { throw new Error('Unexpected rebind ingress exit') })
+    linuxIngressCtx.provide('appReady', { onReady: () => () => undefined })
+    await ingressPlugin.apply(linuxIngressCtx, {
+      stateDirectory: linuxIngressDir,
+      dispatchIntervalMs: 60_000,
+      channel: { kind: 'feishu', appId: BIND_OWNER.appId, appSecret: 'rebind-cloud-secret', botOpenId: BIND_BOT_OPEN_ID },
+      tenants: {
+        'tenant-rebind': {
+          socketPath: linuxTenantSocket,
+          routeIpcSocketPath: linuxRouteSocket,
+          defaultOperatorId: 'op-rebind',
+        },
+      },
+      operatorBindings: [{
+        bindingKey: encodeOperatorBindingKey('feishu', BIND_OWNER.appId, BIND_OWNER.tenantId, 'oc_rebind_dm', BIND_OWNER.value),
+        operatorId: 'op-rebind',
+        provider: 'feishu',
+        appId: BIND_OWNER.appId,
+        tenantId: BIND_OWNER.tenantId,
+        chatId: 'oc_rebind_dm',
+        senderId: BIND_OWNER.value,
+        senderFamily: 'open_id',
+        verifiedChatType: 'p2p',
+        targetTenantId: 'tenant-rebind',
+        authorizedAt: new Date().toISOString(),
+        revokedAt: null,
+      }],
+    }, {
+      clientFactory: (targetTenantId, endpoint) => new TenantIpcClient({
+        socketPath: endpoint.socketPath,
+        ingressId: 'rebind-ingress',
+        targetTenantId,
+        workspaceId: linuxCwd,
+      }),
+      feishu: {
+        clientFactory: {
+          createWSClient: () => ({
+            start: () => {
+              cloudWsStarts++
+              cloudWsState = 'connected'
+              return Promise.resolve()
+            },
+            close: () => {
+              cloudWsCloses++
+              cloudWsState = 'idle'
+            },
+            getConnectionStatus: () => ({ state: cloudWsState }),
+          }),
+          createEventDispatcher: () => cloudDispatcher,
+        },
+        fetchFn: async () => new Response(JSON.stringify({ code: 0, msg: 'ok', data: { items: [] } }), { status: 200 }),
+      },
+    })
+
+    const linuxCtx = new Context()
+    await mountAgentLoopTestDependencies(linuxCtx)
+    await linuxCtx.plugin(JsonlSessionPersistence, { root: linuxSessionsDir, compression: 'none' })
+    await linuxCtx.plugin(AgentLoop, { agents: [] })
+    await linuxCtx.plugin(Storage)
+    await linuxCtx.plugin(runtimePlugin, {
+      tenantId: 'tenant-rebind',
+      operatorIds: ['op-rebind'],
+      stateDirectory: linuxStateDir,
+      cwd: linuxCwd,
+      socketPath: linuxTenantSocket,
+      resident: true,
+      modelSelection: ROUTE,
+      adminTls: {
+        host: '127.0.0.1',
+        port: 0,
+        certPath: cert.certPath,
+        keyPath: cert.keyPath,
+        bootstrapSecret: 'rebind-bootstrap-secret-123456',
+        bootstrapExpiresAt: new Date(Date.now() + 300_000).toISOString(),
+        authorizedProjects: ['proj-rebind'],
+        availableModelRoutes: [ROUTE],
+        provisionedModelCredentialRefs: ['cred-rebind'],
+        ingressRouteSocketPath: linuxRouteSocket,
+      },
+    })
+
+    const adminPort = linuxCtx.get('imAdminTlsAddress')!.port
+    const endpointUrl = `https://127.0.0.1:${adminPort}`
+
+    let desktop = await bootDesktopWithCatalog(desktopPaths)
+    cleanups.push(async () => {
+      await desktop.dispose().catch(() => undefined)
+      await linuxIngressCtx.fiber.dispose().catch(() => undefined)
+      await linuxCtx.fiber.dispose().catch(() => undefined)
+      await rm(root, { recursive: true, force: true })
+    })
+
+    const invoke = <T>(method: string, args: Record<string, unknown> = {}) =>
+      desktop.ctx.typertGateway.invoke({ namespace: 'desktopIm', method, args }) as Promise<T>
+
+    const emp = await desktop.catalog.createProfile({
+      name: '群绑定专员',
+      responsibility: '处理群内汇报',
+      instructions: '先阅读 guidelines.md 再回复。',
+      defaultModel: ROUTE,
+      capabilities: { allowedTools: ['read'] },
+    })
+
+    await invoke('configureResidentAdmin', {
+      input: { endpointUrl, caCertPem: cert.certPem, serverCertSha256: cert.sha256 },
+    })
+    await invoke('enrollResidentAdmin', {
+      input: { bootstrapSecret: 'rebind-bootstrap-secret-123456', label: 'Rebind Desktop' },
+    })
+
+    const stageInput = (uploadRequestId: string) => ({
+      uploadRequestId,
+      sourceKind: 'employee' as const,
+      sourceId: emp.id,
+      workspaceDir,
+      selectedRelativePaths: ['guidelines.md'],
+      groupReadablePaths: ['guidelines.md'],
+      guidelinesFile: 'guidelines.md',
+      projectCode: 'proj-rebind',
+      defaultModelRoute: ROUTE,
+      defaultModelCredentialRef: 'cred-rebind',
+      desiredAudience: {
+        dmMode: 'verified_grant_only' as const,
+        groupReadable: true,
+        groupDeliveryPolicy: 'approved_snapshot_to_group' as const,
+        approvers: [{ ...BIND_OWNER, label: 'Owner' }],
+        readers: [{ ...BIND_OWNER, label: 'Owner' }],
+      },
+    })
+
+    await invoke<CloudStageResult>('stageCloudRelease', { input: stageInput('rebind-stage-1') })
+    await invoke<CloudActivateResult>('activateCloudRelease', {
+      input: { activationRequestId: 'rebind-act-1', revisionId: 'rev-1', expectedActiveRevisionId: 'rev-0', enableIngress: false },
+    })
+
+    // Save local Desktop Feishu configured OFF (never enabled, never called transferLocalFeishuOwnership).
+    const savedLocal = await invoke<{ enabled: boolean; phase: string }>('save', {
+      channel: 'feishu',
+      config: {
+        appId: BIND_OWNER.appId,
+        tenantId: BIND_OWNER.tenantId,
+        chatId: 'oc_rebind_dm',
+        senderId: BIND_OWNER.value,
+        cwd: workspaceDir,
+        provider: 'deepseek-official',
+        model: 'deepseek-chat',
+      },
+      secret: 'local-rebind-secret',
+    })
+    expect(savedLocal.enabled).toBe(false)
+    expect(savedLocal.phase).toBe('off')
+    expect((await invoke<ResidentAdminStatus>('getResidentAdminStatus')).transferredApps[BIND_OWNER.appId]).toBeUndefined()
+
+    // 1. First bind of configured-but-OFF App ID: beginResidentGroupBinding records durable hold immediately!
+    const firstBind = await invoke<CloudGroupBindingBeginResult>('beginResidentGroupBinding', {
+      input: {
+        appId: BIND_OWNER.appId,
+        projectCode: 'proj-rebind',
+        targetRevisionId: 'rev-1',
+        authorizedSender: BIND_OWNER,
+      },
+    })
+    expect((await invoke<ResidentAdminStatus>('getResidentAdminStatus')).transferredApps[BIND_OWNER.appId]).toBeDefined()
+
+    // While cloud listens in pairing-only mode (before confirmation), local enable/pair/test MUST ALL be refused!
+    await expect(invoke('setEnabled', { channel: 'feishu', enabled: true })).rejects.toMatchObject({
+      code: 'desktopIm/cloud-ownership-active',
+    })
+    await expect(invoke('beginPairing', {
+      channel: 'feishu',
+      input: { appId: BIND_OWNER.appId, secret: '' },
+    })).rejects.toMatchObject({
+      code: 'desktopIm/cloud-ownership-active',
+    })
+    await expect(invoke('test', { channel: 'feishu' })).rejects.toMatchObject({
+      code: 'desktopIm/cloud-ownership-active',
+    })
+
+    // Capture & confirm first bind -> local enable & pair remain refused after confirmation!
+    await expect(cloudDispatcher.invoke({
+      schema: '2.0',
+      header: {
+        event_id: 'evt-first-bind-cap', event_type: 'im.message.receive_v1',
+        create_time: String(Date.now()), app_id: BIND_OWNER.appId, tenant_key: BIND_OWNER.tenantId,
+      },
+      event: {
+        sender: { sender_type: 'user', sender_id: { open_id: BIND_OWNER.value } },
+        message: {
+          message_id: 'om-first-bind-cap', chat_id: BIND_GROUP_CHAT_ID, chat_type: 'group', message_type: 'text',
+          content: JSON.stringify({ text: `@_user_1 ${firstBind.code}` }),
+          mentions: [{ key: '@_user_1', id: { open_id: BIND_BOT_OPEN_ID }, name: 'RebindBot' }],
+        },
+      },
+    })).resolves.toMatchObject({ code: 0, msg: 'admitted' })
+    await invoke<CloudGroupBindingConfirmResult>('confirmResidentGroupBinding', {
+      input: {
+        challengeId: firstBind.challenge.challengeId,
+        appId: BIND_OWNER.appId,
+        botOpenId: BIND_BOT_OPEN_ID,
+        recipientPolicy: 'approved_snapshot_to_group',
+        groupReadable: true,
+        approvers: [{ ...BIND_OWNER, label: 'Owner' }],
+      },
+    })
+    await expect(invoke('setEnabled', { channel: 'feishu', enabled: true })).rejects.toMatchObject({
+      code: 'desktopIm/cloud-ownership-active',
+    })
+    await expect(invoke('beginPairing', {
+      channel: 'feishu',
+      input: { appId: BIND_OWNER.appId, secret: '' },
+    })).rejects.toMatchObject({
+      code: 'desktopIm/cloud-ownership-active',
+    })
+
+    // 2. Stage & activate rev-2, release back to Desktop (clears transferredApps[X]), then begin rebind with local bot OFF!
+    await invoke<CloudStageResult>('stageCloudRelease', { input: stageInput('rebind-stage-2') })
+    await invoke<CloudActivateResult>('activateCloudRelease', {
+      input: { activationRequestId: 'rebind-act-2', revisionId: 'rev-2', expectedActiveRevisionId: 'rev-1' },
+    })
+    const released1 = await invoke<CloudReleaseOwnershipResult>('releaseCloudFeishuOwnership', {
+      appId: BIND_OWNER.appId,
+      releaseRequestId: 'rebind-release-1',
+    })
+    expect(released1.released).toBe(true)
+    expect(released1.listenerStopped).toBe(true)
+    expect(released1.status.transferredApps[BIND_OWNER.appId]).toBeUndefined()
+    expect(cloudWsCloses).toBeGreaterThanOrEqual(1)
+    expect(cloudWsState).toBe('idle')
+
+    const startsBeforeRebind = cloudWsStarts
+    const rebind = await invoke<CloudGroupBindingBeginResult>('beginResidentGroupBinding', {
+      input: {
+        appId: BIND_OWNER.appId,
+        projectCode: 'proj-rebind',
+        targetRevisionId: 'rev-2',
+        authorizedSender: BIND_OWNER,
+      },
+    })
+    expect(cloudWsStarts).toBe(startsBeforeRebind + 1)
+    expect(cloudWsState).toBe('connected')
+    const inspectDuringRebind = await invoke<CloudInspectResult>('inspectResidentService')
+    expect(inspectDuringRebind.feishuListener.listenerState).toBe('active')
+    expect(inspectDuringRebind.feishuListener.releasedApps[BIND_OWNER.appId]).toBeUndefined()
+    expect((await invoke<ResidentAdminStatus>('getResidentAdminStatus')).transferredApps[BIND_OWNER.appId]).toBeDefined()
+
+    // While cloud listens for the rebind challenge, local enable & pair MUST be refused!
+    await expect(invoke('setEnabled', { channel: 'feishu', enabled: true })).rejects.toMatchObject({
+      code: 'desktopIm/cloud-ownership-active',
+    })
+    await expect(invoke('beginPairing', {
+      channel: 'feishu',
+      input: { appId: BIND_OWNER.appId, secret: '' },
+    })).rejects.toMatchObject({
+      code: 'desktopIm/cloud-ownership-active',
+    })
+
+    // Durable across Desktop restart while rebind challenge is still pending!
+    await desktop.dispose()
+    desktop = await bootDesktopWithCatalog(desktopPaths)
+    const statusAfterRestart = await invoke<ResidentAdminStatus>('getResidentAdminStatus')
+    expect(statusAfterRestart.localFeishuEnabled).toBe(false)
+    expect(statusAfterRestart.transferredApps[BIND_OWNER.appId]).toBeDefined()
+    await expect(invoke('setEnabled', { channel: 'feishu', enabled: true })).rejects.toMatchObject({
+      code: 'desktopIm/cloud-ownership-active',
+    })
+    await expect(invoke('beginPairing', {
+      channel: 'feishu',
+      input: { appId: BIND_OWNER.appId, secret: '' },
+    })).rejects.toMatchObject({
+      code: 'desktopIm/cloud-ownership-active',
+    })
+
+    // Confirm rebind -> local enable & pair remain refused after confirmation!
+    await expect(cloudDispatcher.invoke({
+      schema: '2.0',
+      header: {
+        event_id: 'evt-rebind-cap', event_type: 'im.message.receive_v1',
+        create_time: String(Date.now()), app_id: BIND_OWNER.appId, tenant_key: BIND_OWNER.tenantId,
+      },
+      event: {
+        sender: { sender_type: 'user', sender_id: { open_id: BIND_OWNER.value } },
+        message: {
+          message_id: 'om-rebind-cap', chat_id: BIND_GROUP_CHAT_ID, chat_type: 'group', message_type: 'text',
+          content: JSON.stringify({ text: `@_user_1 ${rebind.code}` }),
+          mentions: [{ key: '@_user_1', id: { open_id: BIND_BOT_OPEN_ID }, name: 'RebindBot' }],
+        },
+      },
+    })).resolves.toMatchObject({ code: 0, msg: 'admitted' })
+    await invoke<CloudGroupBindingConfirmResult>('confirmResidentGroupBinding', {
+      input: {
+        challengeId: rebind.challenge.challengeId,
+        appId: BIND_OWNER.appId,
+        botOpenId: BIND_BOT_OPEN_ID,
+        recipientPolicy: 'approved_snapshot_to_group',
+        groupReadable: true,
+        approvers: [{ ...BIND_OWNER, label: 'Owner' }],
+      },
+    })
+    await expect(invoke('setEnabled', { channel: 'feishu', enabled: true })).rejects.toMatchObject({
+      code: 'desktopIm/cloud-ownership-active',
+    })
+    await expect(invoke('beginPairing', {
+      channel: 'feishu',
+      input: { appId: BIND_OWNER.appId, secret: '' },
+    })).rejects.toMatchObject({
+      code: 'desktopIm/cloud-ownership-active',
+    })
+
+    // Usable verified release returns ownership cleanly so local Desktop can enable without split-brain!
+    const released2 = await invoke<CloudReleaseOwnershipResult>('releaseCloudFeishuOwnership', {
+      appId: BIND_OWNER.appId,
+      releaseRequestId: 'rebind-release-2',
+    })
+    expect(released2.released).toBe(true)
+    expect(released2.listenerStopped).toBe(true)
+    expect(released2.status.transferredApps[BIND_OWNER.appId]).toBeUndefined()
+    expect(cloudWsState).toBe('idle')
+    await expect(invoke('setEnabled', { channel: 'feishu', enabled: true })).resolves.toMatchObject({
+      channel: 'feishu',
+      enabled: true,
+      phase: 'connected',
+    })
+  }, 40_000)
+
+  it('claims cloud ownership on activation/rollback when local bot is OFF, holds durably across ambiguous responses and restart until verified release, and preserves offline local-first startup for unrelated bots', async () => {
+    const root = await realpath(await mkdtemp(join(tmpdir(), 'dsh-desktop-claim-ambiguous-')))
+    const desktopPaths = {
+      settingsDir: join(root, 'desktop-im'),
+      credentialsPath: join(root, 'desktop-credentials.yaml'),
+      sessionsRoot: join(root, 'desktop-sessions'),
+      storagesRoot: join(root, 'desktop-storages'),
+    }
+    const linuxStateDir = join(root, 'linux-state')
+    const linuxIngressDir = join(root, 'linux-ingress')
+    const linuxSessionsDir = join(root, 'linux-sessions')
+    const linuxCwd = join(root, 'linux-cwd')
+    const linuxTenantSocket = join(root, 'tenant.sock')
+    const linuxRouteSocket = join(root, 'route.sock')
+    const workspaceDir = join(root, 'project-ws')
+    await Promise.all([
+      mkdir(desktopPaths.settingsDir, { recursive: true, mode: 0o700 }),
+      mkdir(desktopPaths.sessionsRoot, { recursive: true }),
+      mkdir(desktopPaths.storagesRoot, { recursive: true }),
+      mkdir(linuxStateDir, { recursive: true, mode: 0o700 }),
+      mkdir(linuxIngressDir, { recursive: true, mode: 0o700 }),
+      mkdir(linuxSessionsDir, { recursive: true }),
+      mkdir(linuxCwd, { recursive: true, mode: 0o700 }),
+      mkdir(workspaceDir, { recursive: true, mode: 0o700 }),
+    ])
+    await chmod(linuxStateDir, 0o700)
+    await chmod(linuxIngressDir, 0o700)
+    await chmod(linuxCwd, 0o700)
+    await writeFile(join(workspaceDir, 'guidelines.md'), '# Activation claim guidelines\n')
+
+    const cert = await generateCert(root)
+    const CLAIM_OWNER: VerifiedPerson = {
+      provider: 'feishu', appId: 'cli_claim_act_app', tenantId: 'org_claim_act', family: 'open_id', value: 'ou_claim_owner',
+    }
+    const UNRELATED_APP_ID = 'cli_unrelated_offline_bot'
+
+    let cloudWsState: 'connected' | 'idle' = 'idle'
+    let cloudWsStarts = 0
+    const onCloudWsResumeListeners = new Set<() => void>()
+    const cloudDispatcher = new EventDispatcher({})
+
+    const linuxIngressCtx = new Context()
+    await linuxIngressCtx.plugin(Storage)
+    linuxIngressCtx.provide('appExit', () => { throw new Error('Unexpected claim ingress exit') })
+    linuxIngressCtx.provide('appReady', { onReady: () => () => undefined })
+    await ingressPlugin.apply(linuxIngressCtx, {
+      stateDirectory: linuxIngressDir,
+      dispatchIntervalMs: 60_000,
+      channel: { kind: 'feishu', appId: CLAIM_OWNER.appId, appSecret: 'claim-cloud-secret' },
+      tenants: {
+        'tenant-claim': {
+          socketPath: linuxTenantSocket,
+          routeIpcSocketPath: linuxRouteSocket,
+          defaultOperatorId: 'op-claim',
+        },
+      },
+      operatorBindings: [{
+        bindingKey: encodeOperatorBindingKey('feishu', CLAIM_OWNER.appId, CLAIM_OWNER.tenantId, 'oc_claim_dm', CLAIM_OWNER.value),
+        operatorId: 'op-claim',
+        provider: 'feishu',
+        appId: CLAIM_OWNER.appId,
+        tenantId: CLAIM_OWNER.tenantId,
+        chatId: 'oc_claim_dm',
+        senderId: CLAIM_OWNER.value,
+        senderFamily: 'open_id',
+        verifiedChatType: 'p2p',
+        targetTenantId: 'tenant-claim',
+        authorizedAt: new Date().toISOString(),
+        revokedAt: null,
+      }],
+    }, {
+      clientFactory: (targetTenantId, endpoint) => new TenantIpcClient({
+        socketPath: endpoint.socketPath,
+        ingressId: 'claim-ingress',
+        targetTenantId,
+        workspaceId: linuxCwd,
+      }),
+      feishu: {
+        clientFactory: {
+          createWSClient: () => ({
+            start: () => {
+              cloudWsStarts++
+              cloudWsState = 'connected'
+              for (const fn of onCloudWsResumeListeners) fn()
+              return Promise.resolve()
+            },
+            close: () => {
+              cloudWsState = 'idle'
+            },
+            getConnectionStatus: () => ({ state: cloudWsState }),
+          }),
+          createEventDispatcher: () => cloudDispatcher,
+        },
+        fetchFn: async () => new Response(JSON.stringify({ code: 0, msg: 'ok', data: {} }), { status: 200 }),
+      },
+    })
+
+    const linuxCtx = new Context()
+    await mountAgentLoopTestDependencies(linuxCtx)
+    await linuxCtx.plugin(JsonlSessionPersistence, { root: linuxSessionsDir, compression: 'none' })
+    await linuxCtx.plugin(AgentLoop, { agents: [] })
+    await linuxCtx.plugin(Storage)
+    await linuxCtx.plugin(runtimePlugin, {
+      tenantId: 'tenant-claim',
+      operatorIds: ['op-claim'],
+      stateDirectory: linuxStateDir,
+      cwd: linuxCwd,
+      socketPath: linuxTenantSocket,
+      resident: true,
+      modelSelection: ROUTE,
+      adminTls: {
+        host: '127.0.0.1',
+        port: 0,
+        certPath: cert.certPath,
+        keyPath: cert.keyPath,
+        bootstrapSecret: 'claim-bootstrap-secret-123456',
+        bootstrapExpiresAt: new Date(Date.now() + 300_000).toISOString(),
+        authorizedProjects: ['proj-claim'],
+        availableModelRoutes: [ROUTE],
+        provisionedModelCredentialRefs: ['cred-claim'],
+        ingressRouteSocketPath: linuxRouteSocket,
+      },
+    })
+
+    const adminPort = linuxCtx.get('imAdminTlsAddress')!.port
+    // Raw TCP pass-through preserves real TLS 1.3 leaf cert pinning while letting us drop the response
+    // right after Linux resumes the cloud WebSocket listener (simulating a true ambiguous response).
+    let dropResponseAfterResume = false
+    const activeProxySockets = new Set<Socket>()
+    const tcpProxy = createTcpServer((clientSocket) => {
+      activeProxySockets.add(clientSocket)
+      const upstream = connectTcp({ host: '127.0.0.1', port: adminPort })
+      activeProxySockets.add(upstream)
+      const onResume = () => {
+        if (!dropResponseAfterResume) return
+        dropResponseAfterResume = false
+        clientSocket.destroy()
+      }
+      onCloudWsResumeListeners.add(onResume)
+      clientSocket.pipe(upstream)
+      upstream.on('data', (chunk) => {
+        if (!clientSocket.destroyed) clientSocket.write(chunk)
+      })
+      const cleanupSockets = () => {
+        onCloudWsResumeListeners.delete(onResume)
+        activeProxySockets.delete(clientSocket)
+        activeProxySockets.delete(upstream)
+      }
+      clientSocket.on('close', () => { cleanupSockets(); upstream.destroy() })
+      upstream.on('close', () => { cleanupSockets(); clientSocket.destroy() })
+      clientSocket.on('error', () => { cleanupSockets(); upstream.destroy() })
+      upstream.on('error', () => { cleanupSockets(); clientSocket.destroy() })
+    })
+    await new Promise<void>((resolve, reject) => {
+      tcpProxy.once('error', reject)
+      tcpProxy.listen(0, '127.0.0.1', () => { resolve() })
+    })
+    const proxyAddr = tcpProxy.address()
+    if (!proxyAddr || typeof proxyAddr === 'string') throw new Error('Expected TCP proxy port')
+    const endpointUrl = `https://127.0.0.1:${proxyAddr.port}`
+
+    let desktop = await bootDesktopWithCatalog(desktopPaths)
+    cleanups.push(async () => {
+      for (const sock of activeProxySockets) sock.destroy()
+      await new Promise<void>(resolve => tcpProxy.close(() => { resolve() }))
+      await desktop.dispose().catch(() => undefined)
+      await linuxIngressCtx.fiber.dispose().catch(() => undefined)
+      await linuxCtx.fiber.dispose().catch(() => undefined)
+      await rm(root, { recursive: true, force: true })
+    })
+
+    const invoke = <T>(method: string, args: Record<string, unknown> = {}) =>
+      desktop.ctx.typertGateway.invoke({ namespace: 'desktopIm', method, args }) as Promise<T>
+
+    const emp = await desktop.catalog.createProfile({
+      name: '激活托管专员',
+      responsibility: '处理云端私聊任务',
+      instructions: '先阅读 guidelines.md 再回复。',
+      defaultModel: ROUTE,
+      capabilities: { allowedTools: ['read'] },
+    })
+
+    await invoke('configureResidentAdmin', {
+      input: { endpointUrl, caCertPem: cert.certPem, serverCertSha256: cert.sha256 },
+    })
+    await invoke('enrollResidentAdmin', {
+      input: { bootstrapSecret: 'claim-bootstrap-secret-123456', label: 'Claim Desktop' },
+    })
+
+    const stagePayload = (uploadRequestId: string) => ({
+      uploadRequestId,
+      sourceKind: 'employee' as const,
+      sourceId: emp.id,
+      workspaceDir,
+      selectedRelativePaths: ['guidelines.md'],
+      guidelinesFile: 'guidelines.md',
+      projectCode: 'proj-claim',
+      defaultModelRoute: ROUTE,
+      defaultModelCredentialRef: 'cred-claim',
+      desiredAudience: { dmMode: 'verified_grant_only' as const, groupReadable: false, groupDeliveryPolicy: 'dm_only' as const },
+    })
+    await invoke<CloudStageResult>('stageCloudRelease', { input: stagePayload('claim-stage-1') })
+    await invoke<CloudStageResult>('stageCloudRelease', { input: stagePayload('claim-stage-2') })
+    await invoke<CloudActivateResult>('activateCloudRelease', {
+      input: { activationRequestId: 'claim-act-1', revisionId: 'rev-1', expectedActiveRevisionId: 'rev-0', enableIngress: false },
+    })
+
+    // 1. Local bot ON blocks activateCloudRelease(enableIngress: true) before cloud admission starts!
+    await invoke('save', {
+      channel: 'feishu',
+      config: {
+        appId: CLAIM_OWNER.appId,
+        tenantId: CLAIM_OWNER.tenantId,
+        chatId: 'oc_claim_dm',
+        senderId: CLAIM_OWNER.value,
+        cwd: workspaceDir,
+        provider: 'deepseek-official',
+        model: 'deepseek-chat',
+      },
+      secret: 'local-claim-secret',
+    })
+    await invoke('setEnabled', { channel: 'feishu', enabled: true })
+    await expect(invoke('activateCloudRelease', {
+      input: { activationRequestId: 'claim-act-2-blocked', revisionId: 'rev-2', expectedActiveRevisionId: 'rev-1', enableIngress: true },
+    })).rejects.toMatchObject({ code: 'desktopIm/cloud-ownership-active' })
+
+    // 2. With local bot OFF (and NO transferLocalFeishuOwnership), activateCloudRelease(enableIngress: true)
+    //    records durable hold and blocks subsequent local enable & pair!
+    await invoke('setEnabled', { channel: 'feishu', enabled: false })
+    expect((await invoke<ResidentAdminStatus>('getResidentAdminStatus')).transferredApps[CLAIM_OWNER.appId]).toBeUndefined()
+
+    await invoke<CloudActivateResult>('activateCloudRelease', {
+      input: { activationRequestId: 'claim-act-2', revisionId: 'rev-2', expectedActiveRevisionId: 'rev-1', enableIngress: true },
+    })
+    expect((await invoke<ResidentAdminStatus>('getResidentAdminStatus')).transferredApps[CLAIM_OWNER.appId]).toBeDefined()
+    await expect(invoke('setEnabled', { channel: 'feishu', enabled: true })).rejects.toMatchObject({
+      code: 'desktopIm/cloud-ownership-active',
+    })
+    await expect(invoke('beginPairing', {
+      channel: 'feishu',
+      input: { appId: CLAIM_OWNER.appId, secret: '' },
+    })).rejects.toMatchObject({
+      code: 'desktopIm/cloud-ownership-active',
+    })
+
+    // 3. Release -> rollbackCloudRelease(enableIngress: true) with local bot OFF re-records durable hold & resumes cloud WS!
+    const relAfterAct = await invoke<CloudReleaseOwnershipResult>('releaseCloudFeishuOwnership', {
+      appId: CLAIM_OWNER.appId,
+      releaseRequestId: 'claim-rel-1',
+    })
+    expect(relAfterAct.listenerStopped).toBe(true)
+    expect(relAfterAct.status.transferredApps[CLAIM_OWNER.appId]).toBeUndefined()
+    expect(cloudWsState).toBe('idle')
+
+    const startsBeforeRb = cloudWsStarts
+    await invoke<CloudActivateResult>('rollbackCloudRelease', {
+      input: { rollbackRequestId: 'claim-rb-1', targetRevisionId: 'rev-1', expectedActiveRevisionId: 'rev-2', enableIngress: true },
+    })
+    expect(cloudWsStarts).toBe(startsBeforeRb + 1)
+    expect(cloudWsState).toBe('connected')
+    expect((await invoke<ResidentAdminStatus>('getResidentAdminStatus')).transferredApps[CLAIM_OWNER.appId]).toBeDefined()
+    await expect(invoke('setEnabled', { channel: 'feishu', enabled: true })).rejects.toMatchObject({
+      code: 'desktopIm/cloud-ownership-active',
+    })
+
+    // 4. Release -> ambiguous transport response AFTER cloud resumed listener on beginResidentGroupBinding:
+    //    durable hold survives the dropped response and Desktop restart until verified release!
+    await invoke<CloudReleaseOwnershipResult>('releaseCloudFeishuOwnership', {
+      appId: CLAIM_OWNER.appId,
+      releaseRequestId: 'claim-rel-2',
+    })
+    expect(cloudWsState).toBe('idle')
+    expect((await invoke<ResidentAdminStatus>('getResidentAdminStatus')).transferredApps[CLAIM_OWNER.appId]).toBeUndefined()
+
+    const startsBeforeAmbiguous = cloudWsStarts
+    dropResponseAfterResume = true
+    await expect(invoke('beginResidentGroupBinding', {
+      input: {
+        appId: CLAIM_OWNER.appId,
+        projectCode: 'proj-claim',
+        targetRevisionId: 'rev-1',
+        authorizedSender: CLAIM_OWNER,
+      },
+    })).rejects.toMatchObject({ code: 'desktopIm/cloud-admin-rejected' })
+    // Server DID resume the cloud listener before the socket dropped; Desktop MUST still hold the App ID durably!
+    expect(cloudWsStarts).toBe(startsBeforeAmbiguous + 1)
+    expect(cloudWsState).toBe('connected')
+    expect((await invoke<ResidentAdminStatus>('getResidentAdminStatus')).transferredApps[CLAIM_OWNER.appId]).toBeDefined()
+
+    // Restart Desktop -> hold persists; local enable & pair remain refused!
+    await desktop.dispose()
+    desktop = await bootDesktopWithCatalog(desktopPaths)
+    expect((await invoke<ResidentAdminStatus>('getResidentAdminStatus')).transferredApps[CLAIM_OWNER.appId]).toBeDefined()
+    await expect(invoke('setEnabled', { channel: 'feishu', enabled: true })).rejects.toMatchObject({
+      code: 'desktopIm/cloud-ownership-active',
+    })
+    await expect(invoke('beginPairing', {
+      channel: 'feishu',
+      input: { appId: CLAIM_OWNER.appId, secret: '' },
+    })).rejects.toMatchObject({
+      code: 'desktopIm/cloud-ownership-active',
+    })
+
+    // Verified release stops the resumed cloud listener cleanly and allows local enable!
+    const relAfterAmbiguous = await invoke<CloudReleaseOwnershipResult>('releaseCloudFeishuOwnership', {
+      appId: CLAIM_OWNER.appId,
+      releaseRequestId: 'claim-rel-3',
+    })
+    expect(relAfterAmbiguous.listenerStopped).toBe(true)
+    expect(relAfterAmbiguous.status.transferredApps[CLAIM_OWNER.appId]).toBeUndefined()
+    expect(cloudWsState).toBe('idle')
+    await expect(invoke('setEnabled', { channel: 'feishu', enabled: true })).resolves.toMatchObject({
+      channel: 'feishu',
+      enabled: true,
+      phase: 'connected',
+    })
+
+    // 5. Ordinary offline local-first startup for an UNRELATED local bot while CLAIM_OWNER.appId stays held
+    //    and the Linux resident service is completely unreachable!
+    await invoke('transferLocalFeishuOwnership', { appId: CLAIM_OWNER.appId })
+    for (const sock of activeProxySockets) sock.destroy()
+    await new Promise<void>(resolve => tcpProxy.close(() => { resolve() }))
+    await linuxCtx.fiber.dispose()
+
+    // Held cloud App ID fails closed offline...
+    await expect(invoke('beginPairing', {
+      channel: 'feishu',
+      input: { appId: CLAIM_OWNER.appId, secret: 'local-claim-secret' },
+    })).rejects.toMatchObject({ code: 'desktopIm/cloud-ownership-active' })
+
+    // ...while an UNRELATED local Feishu bot pairs, enables, and auto-connects on restart completely offline!
+    await invoke('save', {
+      channel: 'feishu',
+      config: {
+        appId: UNRELATED_APP_ID,
+        tenantId: 'org_unrelated',
+        chatId: 'oc_unrelated_dm',
+        senderId: 'ou_unrelated_user',
+        cwd: workspaceDir,
+        provider: 'deepseek-official',
+        model: 'deepseek-chat',
+      },
+      secret: 'unrelated-local-secret',
+    })
+    await expect(invoke('beginPairing', {
+      channel: 'feishu',
+      input: { appId: UNRELATED_APP_ID, secret: '' },
+    })).resolves.toMatchObject({ channel: 'feishu', pairing: { appId: UNRELATED_APP_ID, status: 'listening' } })
+    await invoke('cancelPairing', { channel: 'feishu' })
+    await expect(invoke('setEnabled', { channel: 'feishu', enabled: true })).resolves.toMatchObject({
+      channel: 'feishu',
+      enabled: true,
+      phase: 'connected',
+    })
+
+    await desktop.dispose()
+    desktop = await bootDesktopWithCatalog(desktopPaths)
+    const offlineSnapshots = await invoke<Array<{ channel: string; enabled: boolean; phase: string; config: { appId: string } | null }>>('list')
+    const offlineFeishu = offlineSnapshots.find(row => row.channel === 'feishu')
+    expect(offlineFeishu).toMatchObject({
+      channel: 'feishu',
+      enabled: true,
+      phase: 'connected',
+      config: { appId: UNRELATED_APP_ID },
+    })
+  }, 45_000)
 })

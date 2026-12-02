@@ -35,8 +35,8 @@ async function makeWorkspace(): Promise<string> {
   const dir = await mkdtemp(join(tmpdir(), 'dsh-cloud-release-'))
   tempDirs.push(dir)
   await writeFile(join(dir, 'guidelines.md'), '# Guidelines\nFollow project standards.\n')
-  await mkdir(join(dir, 'docs'), { recursive: true })
-  await writeFile(join(dir, 'docs', 'brief.md'), 'Project brief content.\n')
+  await mkdir(join(dir, 'materials'), { recursive: true })
+  await writeFile(join(dir, 'materials', 'brief.md'), 'Project brief content.\n')
   return dir
 }
 
@@ -96,7 +96,7 @@ describe('Milestone A · paired Desktop-to-Linux release specification fixtures'
       projectCode: 'proj-alpha',
       projectTitle: 'Alpha Pilot',
       workspaceDir: workspace,
-      selectedRelativePaths: ['guidelines.md', 'docs/brief.md'],
+      selectedRelativePaths: ['guidelines.md', 'materials/brief.md'],
       groupReadablePaths: ['guidelines.md'],
       guidelinesFile: 'guidelines.md',
       defaultModelRoute: { provider: 'deepseek-official', model: 'deepseek-chat' },

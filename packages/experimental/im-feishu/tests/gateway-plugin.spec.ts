@@ -124,10 +124,10 @@ describe('gateway-plugin (M1 single-daemon)', () => {
         createTime: Date.now(),
       })
       expect(accepted1.duplicate).toBe(false)
-      await vi.waitFor(async () => {
-        await f.ctx.imIngress.dispatchPending()
-        expect(sentReplies).toEqual(['public final reply'])
-      })
+      await f.ctx.imIngress.dispatchPending()
+      await f.waitRuntimeTurnSettled()
+      await f.ctx.imIngress.dispatchPending()
+      expect(sentReplies).toEqual(['public final reply'])
 
       // 2. Unconfirmed send stays held in unknown (uncertain)
       failSend = true
@@ -145,11 +145,11 @@ describe('gateway-plugin (M1 single-daemon)', () => {
         createTime: Date.now(),
       })
       expect(accepted2.duplicate).toBe(false)
-      await vi.waitFor(async () => {
-        await f.ctx.imIngress.dispatchPending()
-        const outbox = await httpGet(socketPath, '/outbox')
-        expect(outbox.json).toMatchObject({ counts: { total: 2, uncertainCount: 1 } })
-      })
+      await f.ctx.imIngress.dispatchPending()
+      await f.waitRuntimeTurnSettled()
+      await f.ctx.imIngress.dispatchPending()
+      const outboxAfterUncertain = await httpGet(socketPath, '/outbox')
+      expect(outboxAfterUncertain.json).toMatchObject({ counts: { total: 2, uncertainCount: 1 } })
       failSend = false
       await f.ctx.imIngress.dispatchPending()
       expect(sentReplies).toHaveLength(1)

@@ -941,9 +941,8 @@ export class CloudDeploymentStore {
     const groupReadable = pin.groupReadable
     const allowedFiles = manifest.files.map(file => file.relativePath)
     const groupReadableFiles = manifest.files.filter(file => file.groupReadable).map(file => file.relativePath)
-    const approvers = boundRoute && boundRoute.approvers.length > 0
-      ? boundRoute.approvers
-      : manifest.desiredAudience.approvers
+    // Published revisions govern group publication approvers solely from the release manifest.
+    const approvers = manifest.desiredAudience.approvers
     return {
       pin,
       revisionId: pin.revisionId,
@@ -2019,11 +2018,28 @@ export class CloudDeploymentStore {
           `Group binding challenge '${record.challengeId}' is '${record.status}' and has not captured a verified group`,
         )
       }
-      if (input.recipientPolicy === 'approved_snapshot_to_group' && input.approvers.length === 0) {
+      const revision = this.revisions.get(record.targetRevisionId)
+      if (!revision) {
+        throw new CloudDeploymentError('REVISION_NOT_FOUND', 404, `Target revision '${record.targetRevisionId}' is missing`)
+      }
+      if (record.targetRevisionId !== active.activeRevisionId || revision.status !== 'active') {
+        throw new CloudDeploymentError(
+          'REVISION_NOT_ACTIVE',
+          409,
+          `Active revision changed from '${record.targetRevisionId}' to '${active.activeRevisionId}'; start a new group binding challenge for '${active.activeRevisionId}'`,
+          { currentActiveRevisionId: active.activeRevisionId, currentGeneration: active.generation },
+        )
+      }
+      const effectiveApprovers = revision.manifest !== null
+        ? [...revision.manifest.desiredAudience.approvers]
+        : [...input.approvers]
+      if (input.recipientPolicy === 'approved_snapshot_to_group' && effectiveApprovers.length === 0) {
         throw new CloudDeploymentError(
           'APPROVER_REQUIRED',
           422,
-          'Publishing approved snapshots to a group requires at least one named approver',
+          revision.manifest !== null
+            ? 'Publishing approved snapshots to a group requires at least one named approver in the active release manifest'
+            : 'Publishing approved snapshots to a group requires at least one named approver',
         )
       }
       if (this.verifyActiveGrants !== undefined) {
@@ -2041,18 +2057,6 @@ export class CloudDeploymentStore {
         )
       }
 
-      const revision = this.revisions.get(record.targetRevisionId)
-      if (!revision) {
-        throw new CloudDeploymentError('REVISION_NOT_FOUND', 404, `Target revision '${record.targetRevisionId}' is missing`)
-      }
-      if (record.targetRevisionId !== active.activeRevisionId || revision.status !== 'active') {
-        throw new CloudDeploymentError(
-          'REVISION_NOT_ACTIVE',
-          409,
-          `Active revision changed from '${record.targetRevisionId}' to '${active.activeRevisionId}'; start a new group binding challenge for '${active.activeRevisionId}'`,
-          { currentActiveRevisionId: active.activeRevisionId, currentGeneration: active.generation },
-        )
-      }
       const nextGeneration = active.generation + 1
       const routeId = `${record.appId}:${record.capturedChatId}`
       const nowIso = this.nowIso()
@@ -2069,7 +2073,7 @@ export class CloudDeploymentStore {
         botOpenId: input.botOpenId,
         recipientPolicy: input.recipientPolicy,
         groupReadable: input.groupReadable,
-        approvers: [...input.approvers],
+        approvers: effectiveApprovers,
         enabled: true,
         confirmedByTokenId: actor.tokenId,
         confirmedAt: nowIso,
@@ -2404,12 +2408,18 @@ export class CloudDeploymentStore {
       if (this.ingressCoordinator?.inspectListenerStatus !== undefined) {
         try {
           const live = await this.ingressCoordinator.inspectListenerStatus(actor.tenantId)
+          const verifiedReleasedApps = Object.fromEntries(
+            Object.entries(active.releasedFeishuApps).filter(([appId]) => (
+              live.releasedApps[appId] !== undefined
+              && !(live.configuredAppId === appId && live.listenerState === 'active')
+            )),
+          )
           feishuListener = {
             verification: 'verified',
             configuredAppId: live.configuredAppId,
             listenerState: live.listenerState,
             ingressEnabled: live.activeIngressEnabled,
-            releasedApps: { ...active.releasedFeishuApps },
+            releasedApps: verifiedReleasedApps,
           }
         } catch {
           // Ingress coordinator is temporarily unreachable; report verification:'unreachable' so Desktop fails closed.

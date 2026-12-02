@@ -424,31 +424,36 @@ describe('Desktop IM Settings · ResidentPublishPanel user-accessible flow', () 
 
       const panel = await screen.findByRole('article', { name: dictionary.cloudSectionTitle })
       const scope = within(panel)
+      const clickWhenEnabled = async (name: string) => {
+        const button = scope.getByRole('button', { name }) as HTMLButtonElement
+        await waitFor(() => { expect(button.disabled).toBe(false) })
+        fireEvent.click(button)
+      }
 
-      // 1. Enroll with bootstrap secret.
+      // 1. Enroll with bootstrap secret after async initial status confirms endpoint configuration.
       fireEvent.change(scope.getByLabelText(dictionary.cloudBootstrapSecret), { target: { value: 'bootstrap-1234567890' } })
-      fireEvent.click(scope.getByRole('button', { name: dictionary.cloudEnroll }))
+      await clickWhenEnabled(dictionary.cloudEnroll)
       await waitFor(() => { expect(scope.getByText(dictionary.cloudStatusConnected)).toBeTruthy() })
       expect(cloud.enroll).toHaveBeenCalledTimes(1)
 
       // 2. Run desktop preflight before remediation -> surfaces LOCAL_DESKTOP_CONTROL incompatibility.
       fireEvent.change(scope.getByLabelText(dictionary.cloudWorkspaceDir), { target: { value: '/Users/pilot/project' } })
-      fireEvent.click(scope.getByRole('button', { name: dictionary.cloudRunPreflight }))
+      await clickWhenEnabled(dictionary.cloudRunPreflight)
       await waitFor(() => { expect(scope.getByText(dictionary.cloudPreflightFailed)).toBeTruthy() })
       expect(panel.textContent).toContain('LOCAL_DESKTOP_CONTROL')
 
       // 3. Author enables strip local-only capabilities and re-runs preflight -> passes, then validates on Linux, stages, and activates!
       fireEvent.click(scope.getByLabelText(dictionary.cloudStripLocalOnly))
-      fireEvent.click(scope.getByRole('button', { name: dictionary.cloudRunPreflight }))
+      await clickWhenEnabled(dictionary.cloudRunPreflight)
       await waitFor(() => { expect(scope.getByText(dictionary.cloudPreflightPassed)).toBeTruthy() })
 
-      fireEvent.click(scope.getByRole('button', { name: dictionary.cloudValidateLinux }))
+      await clickWhenEnabled(dictionary.cloudValidateLinux)
       await waitFor(() => { expect(scope.getByText(dictionary.cloudLinuxValidationPassed)).toBeTruthy() })
 
-      fireEvent.click(scope.getByRole('button', { name: dictionary.cloudStageRevision }))
+      await clickWhenEnabled(dictionary.cloudStageRevision)
       await waitFor(() => { expect(scope.getByText('rev-1 (v1)')).toBeTruthy() })
 
-      fireEvent.click(scope.getByRole('button', { name: dictionary.cloudActivateRevision }))
+      await clickWhenEnabled(dictionary.cloudActivateRevision)
       await waitFor(() => { expect(cloud.activate).toHaveBeenCalledTimes(1) })
       // Activate must NOT hardcode enableIngress: false so server preserves admission on republish while keeping first publish safe.
       expect(cloud.activate).toHaveBeenCalledWith({
@@ -457,6 +462,7 @@ describe('Desktop IM Settings · ResidentPublishPanel user-accessible flow', () 
       })
 
       // 4. Local Feishu App ID conflict blocks group binding until explicit transfer stops local listener.
+      expect(scope.getByText(dictionary.cloudApproversManifestNotice)).toBeTruthy()
       fireEvent.change(scope.getByLabelText(dictionary.cloudBindingAppId), { target: { value: 'cli_shared_app' } })
       fireEvent.change(scope.getByLabelText(dictionary.cloudBindingTenantId), { target: { value: 'org_1' } })
       fireEvent.change(scope.getByLabelText(dictionary.cloudBindingSenderId), { target: { value: 'ou_1' } })
@@ -466,28 +472,58 @@ describe('Desktop IM Settings · ResidentPublishPanel user-accessible flow', () 
       const beginBtn = scope.getByRole('button', { name: dictionary.cloudBeginGroupBinding })
       expect((beginBtn as HTMLButtonElement).disabled).toBe(true)
 
-      fireEvent.click(scope.getByRole('button', { name: dictionary.cloudTransferOwnership }))
+      await clickWhenEnabled(dictionary.cloudTransferOwnership)
       await waitFor(() => { expect(scope.getByText(dictionary.cloudOwnershipLocalStopped)).toBeTruthy() })
 
       // 5. Start group binding challenge, check capture, and confirm group route!
-      fireEvent.click(scope.getByRole('button', { name: dictionary.cloudBeginGroupBinding }))
+      await clickWhenEnabled(dictionary.cloudBeginGroupBinding)
       await waitFor(() => { expect(panel.textContent).toContain('OCTOPUS-GRP-ABCDEF-GHJKLM-NPQRST-UVWXYZ') })
 
-      fireEvent.click(scope.getByRole('button', { name: dictionary.cloudPollGroupBinding }))
+      await clickWhenEnabled(dictionary.cloudPollGroupBinding)
       await waitFor(() => { expect(panel.textContent).toContain('oc_captured_group') })
 
-      fireEvent.click(scope.getByRole('button', { name: dictionary.cloudConfirmGroupBinding }))
+      await clickWhenEnabled(dictionary.cloudConfirmGroupBinding)
       await waitFor(() => { expect(scope.getByText(dictionary.cloudBoundRoutesTitle)).toBeTruthy() })
       expect(panel.textContent).toContain('cli_shared_app / oc_captured_group')
       expect(scope.getByText(dictionary.cloudIngressPreservedNotice)).toBeTruthy()
       expect(scope.getByText(dictionary.cloudListenerActive)).toBeTruthy()
 
       // 6. Release cloud listener & return App ID to local Desktop cleanly from the Settings UI!
-      fireEvent.click(scope.getByRole('button', { name: dictionary.cloudReleaseOwnership }))
+      await clickWhenEnabled(dictionary.cloudReleaseOwnership)
       await waitFor(() => { expect(cloud.releaseCloudOwnership).toHaveBeenCalledWith('cli_shared_app') })
       await waitFor(() => { expect(scope.getByText(dictionary.cloudReleaseSuccess)).toBeTruthy() })
       expect(scope.getByText(dictionary.cloudListenerStopped)).toBeTruthy()
       expect(panel.textContent).toContain(dictionary.cloudRouteDisabled)
     })
   }
+
+  it('keeps Enroll disabled until async configured status resolves and succeeds once enabled', async () => {
+    const { actions, cloud } = makeCloudFixture()
+    const initialStatus = Promise.withResolvers<ResidentAdminStatus>()
+    const originalGetStatus = cloud.getStatus
+    let firstLoad = true
+    cloud.getStatus = vi.fn((signal?: AbortSignal) => {
+      if (firstLoad) {
+        firstLoad = false
+        return initialStatus.promise
+      }
+      return originalGetStatus(signal)
+    })
+
+    const t = (key: ImLocaleKey) => en[key]
+    render(<ImSettings actions={actions} t={t} />)
+
+    const panel = await screen.findByRole('article', { name: en.cloudSectionTitle })
+    const scope = within(panel)
+    fireEvent.change(scope.getByLabelText(en.cloudBootstrapSecret), { target: { value: 'bootstrap-1234567890' } })
+    const enrollBtn = scope.getByRole('button', { name: en.cloudEnroll }) as HTMLButtonElement
+    // Before async getStatus settles, Enroll MUST remain disabled even with a non-empty bootstrap secret.
+    expect(enrollBtn.disabled).toBe(true)
+
+    initialStatus.resolve(await originalGetStatus())
+    await waitFor(() => { expect(enrollBtn.disabled).toBe(false) })
+    fireEvent.click(enrollBtn)
+    await waitFor(() => { expect(scope.getByText(en.cloudStatusConnected)).toBeTruthy() })
+    expect(cloud.enroll).toHaveBeenCalledTimes(1)
+  })
 })

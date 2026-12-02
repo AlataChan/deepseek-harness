@@ -456,6 +456,8 @@ export class CloudPublishStore {
 
   /**
    * Promote a staged verified revision on Linux using compare-and-swap against `expectedActiveRevisionId`.
+   * When activation enables or preserves cloud ingress, verifies no conflicting local Feishu listener
+   * is active and durably records local transfer intent before the cloud can resume the listener.
    *
    * @param rawInput - Revision ID, expected active revision ID, optional persistent activationRequestId, and ingress toggle.
    * @returns Activated revision and updated active deployment state.
@@ -465,6 +467,10 @@ export class CloudPublishStore {
       const input = cloudActivateInputSchema.parse(rawInput)
       const { client, token } = await this.requireEnrolledClient()
       const activationRequestId = input.activationRequestId ?? randomUUID()
+      await this.prepareCloudIngressClaimLocked(client, token, {
+        targetRevisionId: input.revisionId,
+        enableIngress: input.enableIngress,
+      })
       return this.callAdmin(() => client.activateRevision(token, {
         activationRequestId,
         revisionId: input.revisionId,
@@ -476,6 +482,8 @@ export class CloudPublishStore {
 
   /**
    * Roll back future runs on Linux to an earlier verified revision using compare-and-swap.
+   * When rollback enables or preserves cloud ingress, verifies no conflicting local Feishu listener
+   * is active and durably records local transfer intent before the cloud can resume the listener.
    *
    * @param rawInput - Target prior revision ID, expected current active revision ID, and optional rollbackRequestId.
    * @returns Activated rolled-back revision and updated active deployment state.
@@ -485,6 +493,10 @@ export class CloudPublishStore {
       const input = cloudRollbackInputSchema.parse(rawInput)
       const { client, token } = await this.requireEnrolledClient()
       const rollbackRequestId = input.rollbackRequestId ?? randomUUID()
+      await this.prepareCloudIngressClaimLocked(client, token, {
+        targetRevisionId: input.targetRevisionId,
+        enableIngress: input.enableIngress,
+      })
       return this.callAdmin(() => client.rollbackRevision(token, {
         rollbackRequestId,
         targetRevisionId: input.targetRevisionId,
@@ -524,6 +536,18 @@ export class CloudPublishStore {
   }
 
   /**
+   * Check synchronously after `load()` whether `appId` currently has a durable local cloud transfer hold.
+   * Unrelated App IDs return `false` so ordinary offline local-first startup proceeds without cloud contact.
+   *
+   * @param appId - Feishu App ID to check.
+   * @returns True when a durable cloud transfer hold is recorded for `appId`.
+   */
+  hasTransferHold(appId: string): boolean {
+    const trimmed = appId.trim()
+    return trimmed !== '' && this.state.transferredApps[trimmed] !== undefined
+  }
+
+  /**
    * Verify that starting or pairing a local Desktop Feishu listener for `appId` will not conflict
    * with an App ID transferred to the cloud resident service. Fails closed unless the cloud service
    * responds live and proves no active routes, challenges, pending transitions, DM admission, or
@@ -533,73 +557,99 @@ export class CloudPublishStore {
    * @returns Resolution when local ownership is permitted; throws `desktopIm/cloud-ownership-active` otherwise.
    */
   assertLocalListenerAllowed(appId: string): Promise<void> {
+    return this.mutate(() => this.assertLocalListenerAllowedLocked(appId))
+  }
+
+  /**
+   * Serialize local Feishu listener startup, probing, or pairing against concurrent cloud claim operations,
+   * verifying any recorded cloud transfer hold for the resolved App ID before running `work`.
+   *
+   * @param resolveAppId - Callback resolving the target local Feishu App ID under the store lock.
+   * @param work - Local Feishu controller operation to execute once ownership is permitted.
+   * @returns Result of `work` once ownership verification succeeds.
+   */
+  runWithLocalFeishuListenerAllowed<T>(
+    resolveAppId: () => Promise<string | undefined>,
+    work: () => Promise<T>,
+  ): Promise<T> {
     return this.mutate(async () => {
-      const trimmed = appId.trim()
-      if (trimmed === '') return
-      const transfer = this.state.transferredApps[trimmed]
-      if (transfer === undefined) return
-      // Reversing a cloud transfer requires live server-confirmed shutdown of the cloud Feishu listener.
-      if (!this.client || this.state.tokenId === undefined) {
-        throw new RemoteError(
-          'desktopIm/cloud-ownership-active',
-          `Feishu App ID '${trimmed}' was transferred to the cloud resident service; confirm cloud shutdown before enabling a local listener.`,
-          {},
-        )
+      const appId = await resolveAppId()
+      if (appId !== undefined) {
+        await this.assertLocalListenerAllowedLocked(appId)
       }
-      const token = await this.owner.getAdminToken()
-      if (!token || token.trim() === '') {
-        throw new RemoteError(
-          'desktopIm/cloud-ownership-active',
-          `Feishu App ID '${trimmed}' was transferred to the cloud resident service; admin verification is required to confirm cloud shutdown.`,
-          {},
-        )
-      }
-      let snapshot: Awaited<ReturnType<RemoteResidentAdminClient['inspect']>>
-      try {
-        snapshot = await this.client.inspect(token)
-      } catch {
-        throw new RemoteError(
-          'desktopIm/cloud-ownership-active',
-          `Cannot verify cloud shutdown for transferred Feishu App ID '${trimmed}'; local listener remains blocked to prevent double delivery.`,
-          {},
-        )
-      }
-      const activeRevision = snapshot.revisions.find(rev => rev.revisionId === snapshot.active.activeRevisionId)
-      const hasEnabledRouteForApp = snapshot.routes.some(
-        route => route.appId === trimmed && route.enabled && route.disabledAt === null,
-      )
-      const hasActiveChallengeForApp = snapshot.activeChallenges.some(
-        challenge => challenge.appId === trimmed && (challenge.status === 'pending' || challenge.status === 'captured'),
-      )
-      const hasPendingTransition = snapshot.active.pendingActivation !== null
-      const listener = snapshot.feishuListener
-      const ingressVerified = listener.verification === 'verified'
-      const listenerStopped = listener.listenerState === 'stopped'
-        || (listener.listenerState === 'not_configured' && listener.configuredAppId !== trimmed)
-      const ingressDisabled = listener.ingressEnabled === false && activeRevision?.ingressEnabled === false
-      const serverConfirmedRelease = listener.releasedApps[trimmed] !== undefined
-      if (
-        hasPendingTransition
-        || hasEnabledRouteForApp
-        || hasActiveChallengeForApp
-        || !ingressVerified
-        || !listenerStopped
-        || !ingressDisabled
-        || !serverConfirmedRelease
-      ) {
-        throw new RemoteError(
-          'desktopIm/cloud-ownership-active',
-          `Feishu App ID '${trimmed}' is still active or unconfirmed on the cloud resident service; release the cloud listener first before re-enabling locally.`,
-          {},
-        )
-      }
-      // Server-confirmed cloud listener shutdown verified; clear local transfer hold so local ownership may resume cleanly.
-      const nextTransferred = Object.fromEntries(
-        Object.entries(this.state.transferredApps).filter(([key]) => key !== trimmed),
-      )
-      this.state = { ...this.state, transferredApps: nextTransferred }
-      await this.persist()
+      return work()
     })
+  }
+
+  private async assertLocalListenerAllowedLocked(appId: string): Promise<void> {
+    const trimmed = appId.trim()
+    if (trimmed === '') return
+    const transfer = this.state.transferredApps[trimmed]
+    if (transfer === undefined) return
+    // Reversing a cloud transfer requires live server-confirmed shutdown of the cloud Feishu listener.
+    if (!this.client || this.state.tokenId === undefined) {
+      throw new RemoteError(
+        'desktopIm/cloud-ownership-active',
+        `Feishu App ID '${trimmed}' was transferred to the cloud resident service; confirm cloud shutdown before enabling a local listener.`,
+        {},
+      )
+    }
+    const token = await this.owner.getAdminToken()
+    if (!token || token.trim() === '') {
+      throw new RemoteError(
+        'desktopIm/cloud-ownership-active',
+        `Feishu App ID '${trimmed}' was transferred to the cloud resident service; admin verification is required to confirm cloud shutdown.`,
+        {},
+      )
+    }
+    let snapshot: Awaited<ReturnType<RemoteResidentAdminClient['inspect']>>
+    try {
+      snapshot = await this.client.inspect(token)
+    } catch {
+      throw new RemoteError(
+        'desktopIm/cloud-ownership-active',
+        `Cannot verify cloud shutdown for transferred Feishu App ID '${trimmed}'; local listener remains blocked to prevent double delivery.`,
+        {},
+      )
+    }
+    const activeRevision = snapshot.revisions.find(rev => rev.revisionId === snapshot.active.activeRevisionId)
+    const hasEnabledRouteForApp = snapshot.routes.some(
+      route => route.appId === trimmed && route.enabled && route.disabledAt === null,
+    )
+    const hasActiveChallengeForApp = snapshot.activeChallenges.some(
+      challenge => challenge.appId === trimmed && (challenge.status === 'pending' || challenge.status === 'captured'),
+    )
+    const hasPendingTransition = snapshot.active.pendingActivation !== null
+    const listener = snapshot.feishuListener
+    const ingressVerified = listener.verification === 'verified'
+    const listenerStopped = listener.configuredAppId === trimmed
+      ? listener.listenerState === 'stopped'
+      : listener.listenerState === 'stopped'
+        || listener.listenerState === 'not_configured'
+        || (listener.configuredAppId !== null && listener.listenerState !== 'unknown')
+    const ingressDisabled = listener.ingressEnabled === false && activeRevision?.ingressEnabled === false
+    const serverConfirmedRelease = listener.releasedApps[trimmed] !== undefined
+    if (
+      hasPendingTransition
+      || hasEnabledRouteForApp
+      || hasActiveChallengeForApp
+      || !ingressVerified
+      || !listenerStopped
+      || !ingressDisabled
+      || !serverConfirmedRelease
+    ) {
+      throw new RemoteError(
+        'desktopIm/cloud-ownership-active',
+        `Feishu App ID '${trimmed}' is still active or unconfirmed on the cloud resident service; release the cloud listener first before re-enabling locally.`,
+        {},
+      )
+    }
+    // Server-confirmed cloud listener shutdown verified; clear local transfer hold so local ownership may resume cleanly.
+    const nextTransferred = Object.fromEntries(
+      Object.entries(this.state.transferredApps).filter(([key]) => key !== trimmed),
+    )
+    this.state = { ...this.state, transferredApps: nextTransferred }
+    await this.persist()
   }
 
   /**
@@ -656,9 +706,25 @@ export class CloudPublishStore {
     return this.mutate(async () => {
       const local = await this.owner.getLocalFeishuSnapshot()
       const localAppId = local.config?.appId
-      if (!localAppId || this.state.transferredApps[localAppId] === undefined) return
+      if (!localAppId) return
+      const existing = this.state.transferredApps[localAppId]
+      if (existing === undefined) return
+      let settled = local
       if (local.enabled || local.phase !== 'off') {
-        await this.owner.disableLocalFeishu()
+        settled = await this.owner.disableLocalFeishu()
+      }
+      if (existing.localStoppedConfirmedAt === null && !settled.enabled && settled.phase === 'off') {
+        this.state = {
+          ...this.state,
+          transferredApps: {
+            ...this.state.transferredApps,
+            [localAppId]: {
+              recordedAt: existing.recordedAt,
+              localStoppedConfirmedAt: new Date().toISOString(),
+            },
+          },
+        }
+        await this.persist()
       }
     })
   }
@@ -721,7 +787,8 @@ export class CloudPublishStore {
 
   /**
    * Start a single-use guided Feishu group binding challenge on Linux after verifying no active local
-   * Feishu listener owns the same App ID (preventing double delivery).
+   * Feishu listener owns the same App ID and durably recording local transfer intent before cloud
+   * resume or challenge listening starts.
    *
    * @param rawInput - App ID, project code, target revision ID, authorized platform sender, and optional TTL.
    * @returns Challenge metadata and single-use copyable code.
@@ -731,6 +798,7 @@ export class CloudPublishStore {
       const input = cloudGroupBindingBeginInputSchema.parse(rawInput)
       await this.assertNoConflictingLocalListenerLocked(input.appId)
       const { client, token } = await this.requireEnrolledClient()
+      await this.recordCloudClaimLocked(input.appId)
       return this.callAdmin(() => client.beginGroupBinding(token, {
         appId: input.appId,
         projectCode: input.projectCode,
@@ -763,7 +831,7 @@ export class CloudPublishStore {
 
   /**
    * Confirm a captured Feishu group binding challenge on Linux after re-checking that no local listener
-   * is active for the same App ID.
+   * is active for the same App ID and ensuring durable local transfer intent is recorded before commit.
    *
    * @param rawInput - Challenge ID, App ID, bot Open ID, recipient policy, group readability, and named approvers.
    * @returns Committed cloud group route and confirmed challenge.
@@ -773,6 +841,7 @@ export class CloudPublishStore {
       const input = cloudGroupBindingConfirmInputSchema.parse(rawInput)
       await this.assertNoConflictingLocalListenerLocked(input.appId)
       const { client, token } = await this.requireEnrolledClient()
+      await this.recordCloudClaimLocked(input.appId)
       return this.callAdmin(() => client.confirmGroupBinding(token, {
         challengeId: input.challengeId,
         botOpenId: input.botOpenId,
@@ -911,6 +980,80 @@ export class CloudPublishStore {
       enforceProvisionedCredentialRefs: liveInventory !== undefined,
     })
     return { derived, inventorySource }
+  }
+
+  private async prepareCloudIngressClaimLocked(
+    client: RemoteResidentAdminClient,
+    token: string,
+    params: {
+      readonly targetRevisionId: string
+      readonly enableIngress?: boolean | undefined
+    },
+  ): Promise<void> {
+    if (params.enableIngress === false) return
+    const snapshot = await this.callAdmin(() => client.inspect(token))
+    const activeRev = snapshot.revisions.find(rev => rev.revisionId === snapshot.active.activeRevisionId)
+    const targetRev = snapshot.revisions.find(rev => rev.revisionId === params.targetRevisionId)
+    const targetProjectCode = targetRev?.projectCode ?? activeRev?.projectCode
+    const activeRoutesForProject = snapshot.routes.filter(
+      route => route.enabled
+        && route.disabledAt === null
+        && (targetProjectCode === undefined || route.projectCode === targetProjectCode),
+    )
+    const willEnableIngress = params.enableIngress === true
+      || activeRev?.ingressEnabled === true
+      || snapshot.feishuListener.ingressEnabled === true
+      || activeRoutesForProject.length > 0
+      || snapshot.active.pendingActivation?.enableIngress === true
+    if (!willEnableIngress) return
+
+    if (snapshot.feishuListener.verification !== 'verified') {
+      throw new RemoteError(
+        'desktopIm/cloud-ownership-active',
+        'Cannot verify cloud Feishu listener ownership before enabling cloud ingress (ingress unreachable); verify cloud status before activating.',
+        {},
+      )
+    }
+
+    const claimedAppIds = new Set<string>()
+    if (snapshot.feishuListener.configuredAppId !== null) {
+      claimedAppIds.add(snapshot.feishuListener.configuredAppId)
+    }
+    for (const route of activeRoutesForProject) {
+      claimedAppIds.add(route.appId)
+    }
+    if (snapshot.active.pendingActivation?.resumeFeishuAppId) {
+      claimedAppIds.add(snapshot.active.pendingActivation.resumeFeishuAppId)
+    }
+    if (snapshot.active.pendingActivation?.groupRoute?.appId) {
+      claimedAppIds.add(snapshot.active.pendingActivation.groupRoute.appId)
+    }
+
+    for (const appId of claimedAppIds) {
+      await this.assertNoConflictingLocalListenerLocked(appId)
+    }
+    for (const appId of claimedAppIds) {
+      await this.recordCloudClaimLocked(appId)
+    }
+  }
+
+  private async recordCloudClaimLocked(appId: string): Promise<void> {
+    const trimmed = appId.trim()
+    if (trimmed === '') return
+    const existing = this.state.transferredApps[trimmed]
+    if (existing !== undefined && existing.localStoppedConfirmedAt !== null) return
+    const nowIso = new Date().toISOString()
+    this.state = {
+      ...this.state,
+      transferredApps: {
+        ...this.state.transferredApps,
+        [trimmed]: {
+          recordedAt: existing?.recordedAt ?? nowIso,
+          localStoppedConfirmedAt: existing?.localStoppedConfirmedAt ?? nowIso,
+        },
+      },
+    }
+    await this.persist()
   }
 
   private async assertNoConflictingLocalListenerLocked(appId: string): Promise<void> {

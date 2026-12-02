@@ -1476,7 +1476,11 @@ export class RuntimePublicationService {
     route: BoundFeishuGroupRoute,
     managerSenderId?: string,
   ): VerifiedPerson | undefined {
-    const candidates = route.approvers.map(approver => createVerifiedPerson({
+    const activeRev = this.cloudDeployment?.currentActiveRevision()
+    const approverList = activeRev?.manifest !== null && activeRev?.manifest !== undefined
+      ? activeRev.manifest.desiredAudience.approvers
+      : route.approvers
+    const candidates = approverList.map(approver => createVerifiedPerson({
       personId: parsePublicationPersonId(`feishu:${approver.family}:${approver.value}`),
       provider: 'feishu',
       appId: parseFeishuAppId(approver.appId),

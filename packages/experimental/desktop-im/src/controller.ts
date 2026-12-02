@@ -144,16 +144,18 @@ export class ImConnectionController {
   }
 
   /** Restore the saved configuration and enabled choice.
+   * @param shouldSuppressAutoConnect - Optional predicate returning true when a saved App ID has a durable cloud
+   *   transfer hold and must not auto-connect on startup.
    * @returns Completion after restoration; corrupt files fail loudly.
    */
-  load(): Promise<void> {
+  load(shouldSuppressAutoConnect?: (config: ConnectionConfig) => boolean): Promise<void> {
     return this.mutate(async () => {
-      try { await this.loadSaved() }
+      try { await this.loadSaved(shouldSuppressAutoConnect) }
       catch (error) { this.phase = 'error'; this.error = 'storage'; throw error }
     })
   }
 
-  private async loadSaved(): Promise<void> {
+  private async loadSaved(shouldSuppressAutoConnect?: (config: ConnectionConfig) => boolean): Promise<void> {
     channelSchema.parse(this.channel)
     let text: string
     try { text = await readFile(this.file(), 'utf8') }
@@ -167,7 +169,7 @@ export class ImConnectionController {
     this.secretRef = saved.secretRef ?? null
     if (saved.generation !== undefined) this.generation = parseCardGeneration(saved.generation)
     else await this.persist(this.config, this.enabled, this.generation, this.secretRef)
-    if (this.enabled) {
+    if (this.enabled && !shouldSuppressAutoConnect?.(this.config)) {
       try { await this.connect(false) } catch (_error) { this.phase = 'error'; this.error = 'startup' }
     }
   }

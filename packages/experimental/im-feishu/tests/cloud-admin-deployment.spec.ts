@@ -4532,4 +4532,224 @@ describe('Milestone B · Linux admin TLS 1.3, staged revisions, IPC crash recove
       expectedActiveRevisionId: 'rev-0',
     })).rejects.toMatchObject({ statusCode: 503, code: 'INGRESS_PREPARE_FAILED' })
   }, 45_000)
+
+  it('aligns bind-time confirmGroupBinding, admission resolvePinnedExecution, and publication manager selection onto manifest desiredAudience.approvers for published revisions', async () => {
+    const root = await realpath(await mkdtemp(join(tmpdir(), 'dsh-manifest-approvers-')))
+    const cert = await generateCert(root)
+    const stateDir = join(root, 'tenant-state')
+    const ingressDir = join(root, 'ingress-state')
+    const sessionsDir = join(root, 'sessions')
+    const cwd = join(root, 'cwd')
+    const tenantSock = join(root, 'tenant.sock')
+    const routeSock = join(root, 'route.sock')
+    const ws1 = join(root, 'ws-1')
+    const ws2 = join(root, 'ws-2')
+    await Promise.all([
+      mkdir(stateDir, { recursive: true, mode: 0o700 }),
+      mkdir(ingressDir, { recursive: true, mode: 0o700 }),
+      mkdir(sessionsDir, { recursive: true }),
+      mkdir(cwd, { recursive: true, mode: 0o700 }),
+      mkdir(ws1, { recursive: true, mode: 0o700 }),
+      mkdir(ws2, { recursive: true, mode: 0o700 }),
+    ])
+    await chmod(stateDir, 0o700)
+    await chmod(ingressDir, 0o700)
+    await chmod(cwd, 0o700)
+    await writeFile(join(ws1, 'guidelines.md'), '# Rev 1 Guidelines\n')
+    await writeFile(join(ws2, 'guidelines.md'), '# Rev 2 Guidelines\n')
+
+    const MANIFEST_APPROVER: VerifiedPerson = {
+      provider: 'feishu', appId: 'cli_appr_align', tenantId: 'org_appr_align', family: 'open_id', value: 'ou_manifest_approver',
+    }
+    const BIND_TIME_OUTSIDER: VerifiedPerson = {
+      provider: 'feishu', appId: 'cli_appr_align', tenantId: 'org_appr_align', family: 'open_id', value: 'ou_bind_outsider',
+    }
+    const GROUP_CHAT_ID = 'oc_appr_align_grp'
+    const BOT_OPEN_ID = 'ou_appr_align_bot'
+    const ROUTE = { provider: 'deepseek-official', model: 'deepseek-chat' }
+
+    const ingressCtx = new Context()
+    await ingressCtx.plugin(Storage)
+    ingressCtx.provide('appExit', () => { throw new Error('Unexpected approver-align ingress exit') })
+    ingressCtx.provide('appReady', { onReady: () => () => undefined })
+    await ingressPlugin.apply(ingressCtx, {
+      stateDirectory: ingressDir,
+      dispatchIntervalMs: 60_000,
+      channel: { kind: 'feishu', appId: MANIFEST_APPROVER.appId, appSecret: 'appr-secret' },
+      tenants: {
+        'tenant-appr': {
+          socketPath: tenantSock,
+          routeIpcSocketPath: routeSock,
+          defaultOperatorId: 'op-appr',
+        },
+      },
+      operatorBindings: [{
+        bindingKey: encodeOperatorBindingKey('feishu', MANIFEST_APPROVER.appId, MANIFEST_APPROVER.tenantId, 'oc_dm_approver', MANIFEST_APPROVER.value),
+        operatorId: 'op-appr',
+        provider: 'feishu',
+        appId: MANIFEST_APPROVER.appId,
+        tenantId: MANIFEST_APPROVER.tenantId,
+        chatId: 'oc_dm_approver',
+        senderId: MANIFEST_APPROVER.value,
+        senderFamily: 'open_id',
+        verifiedChatType: 'p2p',
+        targetTenantId: 'tenant-appr',
+        authorizedAt: new Date().toISOString(),
+        revokedAt: null,
+      }],
+    }, {
+      clientFactory: (targetTenantId, endpoint) => new TenantIpcClient({
+        socketPath: endpoint.socketPath,
+        ingressId: 'appr-ingress',
+        targetTenantId,
+        workspaceId: cwd,
+      }),
+      feishu: {
+        clientFactory: {
+          createWSClient: () => ({
+            start: () => Promise.resolve(),
+            close: () => undefined,
+            getConnectionStatus: () => ({ state: 'connected' }),
+          }),
+          createEventDispatcher: () => new EventDispatcher({}),
+        },
+        fetchFn: async () => new Response(JSON.stringify({ code: 0, msg: 'ok', data: { items: [] } }), { status: 200 }),
+      },
+    })
+
+    const rtCtx = new Context()
+    await mountAgentLoopTestDependencies(rtCtx)
+    await rtCtx.plugin(JsonlSessionPersistence, { root: sessionsDir, compression: 'none' })
+    await rtCtx.plugin(AgentLoop, { agents: [] })
+    await rtCtx.plugin(Storage)
+    await rtCtx.plugin(runtimePlugin, {
+      tenantId: 'tenant-appr',
+      operatorIds: ['op-appr'],
+      stateDirectory: stateDir,
+      cwd,
+      socketPath: tenantSock,
+      resident: true,
+      modelSelection: ROUTE,
+      adminTls: {
+        host: '127.0.0.1',
+        port: 0,
+        certPath: cert.certPath,
+        keyPath: cert.keyPath,
+        bootstrapSecret: 'appr-bootstrap-secret-123456',
+        bootstrapExpiresAt: new Date(Date.now() + 300_000).toISOString(),
+        authorizedProjects: ['proj-appr'],
+        availableModelRoutes: [ROUTE],
+        provisionedModelCredentialRefs: ['cred-appr'],
+        ingressRouteSocketPath: routeSock,
+      },
+    })
+
+    cleanups.push(async () => {
+      await ingressCtx.fiber.dispose().catch(() => undefined)
+      await rtCtx.fiber.dispose().catch(() => undefined)
+      await rm(root, { recursive: true, force: true })
+    })
+
+    const addr = rtCtx.get('imAdminTlsAddress')!
+    const admin = new RemoteResidentAdminClient({
+      endpointUrl: `https://${addr.host}:${addr.port}`,
+      caCertPem: cert.certPem,
+      serverCertSha256: cert.sha256,
+    })
+    const enrolled = await admin.enroll({ bootstrapSecret: 'appr-bootstrap-secret-123456' })
+    const store = rtCtx.get('imCloudDeployment')!
+
+    const buildRel = (
+      wsDir: string,
+      policy: 'dm_only' | 'approved_snapshot_to_group',
+      approvers: readonly VerifiedPerson[],
+    ) => deriveCloudReleaseFromLocalAuthoring({
+      source: {
+        kind: 'employee',
+        profile: {
+          id: 'emp-appr',
+          name: '审批一致性专员',
+          responsibility: '核对发布审批人来源',
+          instructions: '阅读 guidelines.md 后输出摘要。',
+          revision: 1,
+          defaultModel: ROUTE,
+          capabilities: { allowedTools: ['read'] },
+        },
+      },
+      tenantId: 'tenant-appr',
+      projectCode: 'proj-appr',
+      workspaceDir: wsDir,
+      selectedRelativePaths: ['guidelines.md'],
+      groupReadablePaths: ['guidelines.md'],
+      guidelinesFile: 'guidelines.md',
+      defaultModelRoute: ROUTE,
+      defaultModelCredentialRef: 'cred-appr',
+      inventory: enrolled.capabilities,
+      desiredAudience: {
+        dmMode: 'verified_grant_only',
+        groupReadable: true,
+        groupDeliveryPolicy: policy,
+        approvers: [...approvers],
+        readers: [MANIFEST_APPROVER],
+      },
+    })
+
+    // 1. Published rev-1 names MANIFEST_APPROVER in manifest; bind-time confirm attempts to supply BIND_TIME_OUTSIDER.
+    const rel1 = await buildRel(ws1, 'approved_snapshot_to_group', [MANIFEST_APPROVER])
+    await admin.stageRevision(enrolled.adminToken, { uploadRequestId: 'appr-s1', manifest: rel1.manifest, files: rel1.files })
+    await admin.activateRevision(enrolled.adminToken, {
+      activationRequestId: 'appr-a1', revisionId: 'rev-1', expectedActiveRevisionId: 'rev-0', enableIngress: false,
+    })
+    const ch1 = await admin.beginGroupBinding(enrolled.adminToken, {
+      appId: MANIFEST_APPROVER.appId, projectCode: 'proj-appr', targetRevisionId: 'rev-1', authorizedSender: MANIFEST_APPROVER, ttlMs: 60_000,
+    })
+    const cap1 = await store.consumeGroupBindingChallenge({
+      appId: MANIFEST_APPROVER.appId, tenantId: MANIFEST_APPROVER.tenantId, chatId: GROUP_CHAT_ID, chatType: 'group',
+      sender: MANIFEST_APPROVER, botMentioned: true, text: `@_bot ${ch1.code}`, eventId: 'evt-appr-cap-1',
+    })
+    expect(cap1.matched).toBe(true)
+
+    const confirmed1 = await admin.confirmGroupBinding(enrolled.adminToken, {
+      challengeId: ch1.challenge.challengeId,
+      botOpenId: BOT_OPEN_ID,
+      recipientPolicy: 'approved_snapshot_to_group',
+      groupReadable: true,
+      approvers: [{ ...BIND_TIME_OUTSIDER, label: 'Outsider' }],
+    })
+    // Committed route & admission pin BOTH align to manifest approvers (never smuggling bind-time outsider!).
+    expect(confirmed1.route.approvers.map(a => a.value)).toEqual([MANIFEST_APPROVER.value])
+    const pin = await store.pinDeliveryForAdmission(
+      encodeIngressDeliveryKey({
+        provider: 'feishu', appId: MANIFEST_APPROVER.appId, tenantId: MANIFEST_APPROVER.tenantId,
+        chatId: GROUP_CHAT_ID, senderId: MANIFEST_APPROVER.value, eventId: 'evt-appr-pin-1',
+        senderFamily: 'open_id', chatType: 'group',
+      }),
+      confirmed1.route.generation,
+    )
+    const resolvedSpec = store.resolvePinnedExecution(pin)
+    expect(resolvedSpec?.approvers.map(a => a.value)).toEqual([MANIFEST_APPROVER.value])
+
+    // 2. Published rev-2 has EMPTY manifest approvers -> confirmGroupBinding with approved_snapshot_to_group
+    //    MUST fail 422 APPROVER_REQUIRED even when bind-time input supplies an approver!
+    const rel2 = await buildRel(ws2, 'dm_only', [])
+    await admin.stageRevision(enrolled.adminToken, { uploadRequestId: 'appr-s2', manifest: rel2.manifest, files: rel2.files })
+    await admin.activateRevision(enrolled.adminToken, {
+      activationRequestId: 'appr-a2', revisionId: 'rev-2', expectedActiveRevisionId: 'rev-1', enableIngress: false,
+    })
+    const ch2 = await admin.beginGroupBinding(enrolled.adminToken, {
+      appId: MANIFEST_APPROVER.appId, projectCode: 'proj-appr', targetRevisionId: 'rev-2', authorizedSender: MANIFEST_APPROVER, ttlMs: 60_000,
+    })
+    const cap2 = await store.consumeGroupBindingChallenge({
+      appId: MANIFEST_APPROVER.appId, tenantId: MANIFEST_APPROVER.tenantId, chatId: GROUP_CHAT_ID, chatType: 'group',
+      sender: MANIFEST_APPROVER, botMentioned: true, text: `@_bot ${ch2.code}`, eventId: 'evt-appr-cap-2',
+    })
+    expect(cap2.matched).toBe(true)
+    await expect(admin.confirmGroupBinding(enrolled.adminToken, {
+      challengeId: ch2.challenge.challengeId,
+      botOpenId: BOT_OPEN_ID,
+      recipientPolicy: 'approved_snapshot_to_group',
+      groupReadable: true,
+      approvers: [{ ...BIND_TIME_OUTSIDER, label: 'Outsider' }],
+    })).rejects.toMatchObject({ statusCode: 422, code: 'APPROVER_REQUIRED' })
+  }, 30_000)
 })
