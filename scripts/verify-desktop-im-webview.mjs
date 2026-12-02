@@ -16,13 +16,19 @@ export async function verifyDesktopImSection(page, remote) {
     const dialog = page.getByRole('dialog').filter({ has: page.getByRole('button', { name: /^(IM 接入|IM integrations)$/ }) })
     await dialog.waitFor()
     await dialog.getByRole('button', { name: /^(IM 接入|IM integrations)$/ }).click()
-    await dialog.getByRole('heading', { name: /^(飞书|Feishu)$/ }).waitFor()
-    await dialog.getByRole('heading', { name: /^(钉钉|DingTalk)$/ }).waitFor()
-    assert.equal(await dialog.locator('input[type=password]').count(), 2)
-    assert.equal(await dialog.getByRole('button', { name: /^(选择工作目录|Choose workspace folder)$/ }).count(), 2)
-    // Default guided pairing path is visible on both cards, with resident boundary guidance and no raw 企业编号 helper yet.
-    assert.equal(await dialog.getByRole('button', { name: /^(生成配对码|Generate pairing code)$/ }).count(), 2)
-    assert.equal(await dialog.getByRole('button', { name: /^(手动配置 \/ 高级设置|Manual setup \/ Advanced settings)$/ }).count(), 2)
+    for (const name of [/^(飞书|Feishu)$/, /^(钉钉|DingTalk)$/]) {
+      const card = dialog.getByRole('article').filter({ has: page.getByRole('heading', { name }) })
+      await card.waitFor()
+      assert.equal(await card.locator('input[type=password]').count(), 1)
+      assert.equal(await card.getByRole('button', { name: /^(选择工作目录|Choose workspace folder)$/ }).count(), 1)
+      assert.equal(await card.getByRole('button', { name: /^(生成配对码|Generate pairing code)$/ }).count(), 1)
+      assert.equal(await card.getByRole('button', { name: /^(手动配置 \/ 高级设置|Manual setup \/ Advanced settings)$/ }).count(), 1)
+    }
+    const cloud = dialog.getByRole('article', { name: /^(团队常驻服务 · 发布到云端常驻服务|Resident team service · Publish to cloud)$/ })
+    const bootstrap = cloud.getByLabel(/^(一次性引导密钥|Single-use bootstrap secret)$/)
+    await bootstrap.waitFor()
+    assert.equal(await bootstrap.getAttribute('type'), 'password')
+    assert.equal(await bootstrap.inputValue(), '')
     const beforeManualText = await dialog.textContent()
     assert(beforeManualText && /(随机发给其中一个在线客户端|one random connected client)/.test(beforeManualText),
       'IM settings must show the Feishu single-client resident service boundary notice')
