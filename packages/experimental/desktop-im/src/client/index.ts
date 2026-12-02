@@ -10,19 +10,29 @@ import { z } from 'zod'
 import { snapshotSchema } from '../schema.ts'
 import {
   cloudActivateResultSchema,
+  cloudAdminChallengeBeginResultSchema,
+  cloudFirstAdminBeginResultSchema,
   cloudGroupBindingBeginResultSchema,
   cloudGroupBindingConfirmResultSchema,
   cloudGroupChallengeClientSchema,
   cloudInspectResultSchema,
+  cloudInviteClaimResultSchema,
+  cloudInviteInspectResultSchema,
+  cloudOrgConnectionSummarySchema,
   cloudPreflightResultSchema,
+  cloudPublicationInboxResultSchema,
+  cloudPublicationRequestClientSchema,
+  cloudPublicationRequestSubmitResultSchema,
   cloudReleaseOwnershipResultSchema,
   cloudStageResultSchema,
   cloudValidationReportClientSchema,
   publishCandidateSchema,
   residentAdminStatusSchema,
+  workspaceReleaseFileListResultSchema,
 } from '../cloud-publish-schema.ts'
 import { DesktopImActionError, ImSettings, type ImSettingsActions } from './ImSettings.tsx'
 import type { ResidentCloudActions } from './ResidentPublishPanel.tsx'
+import { createWindowNativeAdminBroker } from './native-broker.ts'
 import { ImNotices, ImToast } from './ImToast.tsx'
 import { NS, en, zh, type ImLocaleKey } from './locales.ts'
 
@@ -113,6 +123,66 @@ export function apply(ctx: Context): void {
     cancelGroupBinding: async challengeId => cloudGroupChallengeClientSchema.parse(
       await call('desktopIm/cancelResidentGroupBinding', { challengeId }),
     ),
+    broker: createWindowNativeAdminBroker(),
+    org: {
+      getOrgStatus: async signal => cloudOrgConnectionSummarySchema.parse(
+        await call('desktopIm/getCloudOrgConnectionStatus', {}, signal),
+      ),
+      inspectInvite: async input => cloudInviteInspectResultSchema.parse(
+        await call('desktopIm/inspectCloudInvite', { input }),
+      ),
+      claimInvite: async input => cloudInviteClaimResultSchema.parse(
+        await call('desktopIm/claimCloudInvite', { input }),
+      ),
+      completeInvite: async enrollmentId => cloudOrgConnectionSummarySchema.parse(
+        await call('desktopIm/completeCloudInvite', enrollmentId === undefined ? {} : { enrollmentId }),
+      ),
+      beginFirstAdmin: async input => cloudFirstAdminBeginResultSchema.parse(
+        await call('desktopIm/beginFirstAdminCloudEnrollment', { input }),
+      ),
+      saveFirstAdminDevice: async input => cloudOrgConnectionSummarySchema.parse(
+        await call('desktopIm/saveEnrolledFirstAdminDevice', { input }),
+      ),
+      beginAdminChallenge: async () => cloudAdminChallengeBeginResultSchema.parse(
+        await call('desktopIm/beginCloudAdminSessionChallenge', {}),
+      ),
+      revokeOwnDevice: async reason => cloudOrgConnectionSummarySchema.parse(
+        await call('desktopIm/revokeOwnCloudDevice', reason === undefined ? {} : { reason }),
+      ),
+      disconnectOrg: async () => cloudOrgConnectionSummarySchema.parse(
+        await call('desktopIm/disconnectCloudOrg', {}),
+      ),
+      clearDraft: async () => cloudOrgConnectionSummarySchema.parse(
+        await call('desktopIm/clearCloudPublishDraft', {}),
+      ),
+    },
+    review: {
+      pickDirectory: async () => {
+        try { return await ctx.uiWorkspace.pickDirectory() }
+        catch (error) { notices.show('failed'); throw error }
+      },
+      listWorkspaceFiles: async workspaceDir => workspaceReleaseFileListResultSchema.parse(
+        await call('desktopIm/listWorkspaceReleaseFiles', { workspaceDir }),
+      ),
+      preflight: async input => cloudPreflightResultSchema.parse(
+        await call('desktopIm/preflightCloudRelease', { input }),
+      ),
+      validateOnServer: async input => z.object({
+        desktopPreflight: cloudValidationReportClientSchema,
+        linuxValidation: cloudValidationReportClientSchema,
+      }).parse(await call('desktopIm/validateCloudReleaseOnServer', { input })),
+      submitPublicationRequest: async input => cloudPublicationRequestSubmitResultSchema.parse(
+        await call('desktopIm/submitCloudPublicationRequest', { input }),
+      ),
+    },
+    inbox: {
+      listRequests: async filter => cloudPublicationInboxResultSchema.parse(
+        await call('desktopIm/listCloudPublicationRequests', filter === undefined ? {} : { filter }),
+      ),
+      getRequest: async requestId => cloudPublicationRequestClientSchema.parse(
+        await call('desktopIm/getCloudPublicationRequest', { requestId }),
+      ),
+    },
   }
   const actions: ImSettingsActions = {
     pickDirectory: async () => {

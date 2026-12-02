@@ -1,0 +1,275 @@
+/**
+ * Typed browser client for the OS-isolated native desktop administrator broker
+ * (`window.__DSH_ADMIN_BROKER__` exposed directly via Tauri IPC, bypassing the Node companion).
+ *
+ * Fails closed (`isolated: false`, `ISOLATION_UNAVAILABLE`) whenever the native desktop
+ * broker is absent (for example in browser-only web mode or unsupported platforms).
+ *
+ * @module @deepseek-ai/dsh-experimental-desktop-im/client/native-broker
+ */
+
+import { z } from 'zod'
+
+/** Platform isolation capability status returned by the native Rust broker. */
+export const adminIsolationStatusSchema = z.object({
+  isolated: z.boolean(),
+  platform: z.string().min(1),
+  mechanism: z.string().nullable().optional(),
+  code: z.string().nullable().optional(),
+  reason: z.string().nullable().optional(),
+  verifiedPeerPid: z.number().int().positive().nullable().optional(),
+}).strict()
+
+/** Parsed OS-level administrator isolation status. */
+export type AdminIsolationStatusClient = z.infer<typeof adminIsolationStatusSchema>
+
+/** Redacted summary of an active in-RAM SSH-verified administrator session (zero raw bearer token). */
+export const redactedAdminSessionSchema = z.object({
+  sessionId: z.string().min(1),
+  tenantId: z.string().min(1),
+  organizationName: z.string().min(1),
+  memberId: z.string().min(1),
+  deviceId: z.string().min(1),
+  endpointUrl: z.string().min(1),
+  expiresAt: z.string().min(1),
+  grantGeneration: z.number().int().positive(),
+  registerGeneration: z.number().int().positive(),
+}).strict()
+
+/** Redacted administrator session metadata. */
+export type RedactedAdminSessionClient = z.infer<typeof redactedAdminSessionSchema>
+
+/** Result of probing an SSH server's host key against the broker's dedicated `known_hosts`. */
+export const sshHostKeyProbeResultSchema = z.object({
+  status: z.enum(['new_host', 'matched', 'mismatch']),
+  code: z.string().nullable().optional(),
+  host: z.string().min(1),
+  port: z.number().int().positive(),
+  keyType: z.string().min(1),
+  publicKeyLine: z.string().min(1),
+  fingerprintSha256: z.string().min(1),
+  expectedFingerprintSha256: z.string().nullable().optional(),
+}).strict()
+
+/** Parsed SSH host-key probe outcome. */
+export type SshHostKeyProbeClient = z.infer<typeof sshHostKeyProbeResultSchema>
+
+/** Result of executing restricted SSH administrator challenge verification. */
+export const sshVerifyChallengeResultSchema = z.object({
+  verified: z.boolean(),
+  challengeId: z.string().min(1),
+  memberId: z.string().min(1),
+  verifiedSshPrincipal: z.string().nullable().optional(),
+  rejectedUnauthorizedPeers: z.number().int().nonnegative(),
+  hostResponse: z.unknown(),
+}).strict()
+
+/** Parsed restricted SSH challenge verification outcome. */
+export type SshVerifyChallengeClient = z.infer<typeof sshVerifyChallengeResultSchema>
+
+/** Result of exchanging a verified SSH challenge into Rust broker RAM. */
+export const exchangeAdminSessionResultSchema = z.object({
+  session: redactedAdminSessionSchema,
+  enrollment: z.record(z.string(), z.unknown()).nullable().optional(),
+}).strict()
+
+/** Parsed session exchange result (never contains `sessionToken`). */
+export type ExchangeAdminSessionClient = z.infer<typeof exchangeAdminSessionResultSchema>
+
+/** Exact confirmation binding validated by the native OS confirmation prompt. */
+export interface AdminConfirmationSpecClient {
+  readonly action:
+    | 'approve_publication'
+    | 'reject_publication'
+    | 'activate_revision'
+    | 'rollback_revision'
+    | 'revoke_member'
+    | 'revoke_device'
+    | 'confirm_group_binding'
+    | 'release_feishu_app'
+  readonly organizationName: string
+  readonly requestId?: string | undefined
+  readonly candidateRevisionId?: string | undefined
+  readonly manifestDigest?: string | undefined
+  readonly audienceScope?: 'narrow' | 'project_members' | 'organization_wide' | undefined
+  readonly audienceSummary: string
+}
+
+/** Structured response from a broker-executed HTTPS admin API request. */
+export const adminBrokerApiResponseSchema = z.object({
+  statusCode: z.number().int().nonnegative(),
+  body: z.unknown(),
+}).strict()
+
+/** Parsed response from the native Rust broker HTTPS client. */
+export type AdminBrokerApiResponseClient = z.infer<typeof adminBrokerApiResponseSchema>
+
+/** Result of restricted SSH deployment (`octopus-ssh-deploy`) + post-SSH TLS 1.3 verification. */
+export const sshInstallResultSchema = z.object({
+  deploySummary: z.record(z.string(), z.unknown()),
+  httpsVerifiedAfterSshClose: z.boolean(),
+  rejectedUnauthorizedPeers: z.number().int().nonnegative(),
+}).strict()
+
+/** Parsed guided SSH installation result. */
+export type SshInstallClient = z.infer<typeof sshInstallResultSchema>
+
+/** Browser-safe client interface to the OS-isolated native administrator broker. */
+export interface NativeAdminBrokerClient {
+  isolationStatus(this: void): Promise<AdminIsolationStatusClient>
+  sessionStatus(this: void, tenantId: string): Promise<RedactedAdminSessionClient | null>
+  clearSession(this: void, tenantId?: string): Promise<void>
+  probeSshHostKey(this: void, host: string, port?: number): Promise<SshHostKeyProbeClient>
+  trustSshHostKey(this: void, args: {
+    readonly host: string
+    readonly port?: number | undefined
+    readonly publicKeyLine: string
+    readonly expectedFingerprintSha256: string
+  }): Promise<SshHostKeyProbeClient>
+  sshVerifyChallenge(this: void, args: {
+    readonly host: string
+    readonly port?: number | undefined
+    readonly sshUser: string
+    readonly identityPath?: string | undefined
+    readonly tenantId: string
+    readonly challengeId: string
+    readonly nonce: string
+    readonly memberId: string
+    readonly deviceId: string
+    readonly publicKeyFingerprint: string
+  }): Promise<SshVerifyChallengeClient>
+  exchangeAdminSession(this: void, args: {
+    readonly endpointUrl: string
+    readonly caCertPem: string
+    readonly serverCertSha256: string
+    readonly mode: 'first_admin' | 'exchange'
+    readonly deviceToken?: string | undefined
+    readonly body: Record<string, unknown>
+  }): Promise<ExchangeAdminSessionClient>
+  privilegedRequest(this: void, args: {
+    readonly tenantId: string
+    readonly endpointUrl: string
+    readonly caCertPem: string
+    readonly serverCertSha256: string
+    readonly path: string
+    readonly body: Record<string, unknown>
+    readonly confirmation: AdminConfirmationSpecClient
+  }): Promise<AdminBrokerApiResponseClient>
+  adminApiRequest(this: void, args: {
+    readonly tenantId: string
+    readonly endpointUrl: string
+    readonly caCertPem: string
+    readonly serverCertSha256: string
+    readonly path: string
+    readonly body: Record<string, unknown>
+  }): Promise<AdminBrokerApiResponseClient>
+  sshInstall(this: void, args: {
+    readonly host: string
+    readonly port?: number | undefined
+    readonly sshUser: string
+    readonly identityPath?: string | undefined
+    readonly grantId: string
+    readonly bundleSource: string
+    readonly manifestSha256: string
+    readonly organizationName: string
+    readonly firstAdminMemberId: string
+    readonly verifyHttpsAfterClose?: boolean | undefined
+  }): Promise<SshInstallClient>
+}
+
+interface RawWindowAdminBroker {
+  isolationStatus(): Promise<unknown>
+  sessionStatus(tenantId: string): Promise<unknown>
+  clearSession(tenantId?: string): Promise<void>
+  probeSshHostKey(host: string, port?: number): Promise<unknown>
+  trustSshHostKey(args: Record<string, unknown>): Promise<unknown>
+  sshVerifyChallenge(args: Record<string, unknown>): Promise<unknown>
+  exchangeAdminSession(args: Record<string, unknown>): Promise<unknown>
+  privilegedRequest(args: Record<string, unknown>): Promise<unknown>
+  adminApiRequest(args: Record<string, unknown>): Promise<unknown>
+  sshInstall(args: Record<string, unknown>): Promise<unknown>
+}
+
+function getRawWindowBroker(): RawWindowAdminBroker | undefined {
+  const win = globalThis as { __DSH_ADMIN_BROKER__?: RawWindowAdminBroker }
+  return win.__DSH_ADMIN_BROKER__
+}
+
+const FAIL_CLOSED_STATUS: AdminIsolationStatusClient = {
+  isolated: false,
+  platform: 'web',
+  mechanism: null,
+  code: 'ISOLATION_UNAVAILABLE',
+  reason: 'OS-level administrator isolation requires the native Octopus Desktop application.',
+  verifiedPeerPid: null,
+}
+
+function unavailableError(): Error {
+  return new Error('ISOLATION_UNAVAILABLE: native desktop administrator broker is unavailable in this environment')
+}
+
+/**
+ * Resolve the browser-side native administrator broker client backed by Tauri IPC.
+ * Returns a fail-closed client when running outside the native Tauri desktop shell.
+ *
+ * @returns Typed native administrator broker client.
+ */
+export function createWindowNativeAdminBroker(): NativeAdminBrokerClient {
+  return {
+    isolationStatus: async () => {
+      const raw = getRawWindowBroker()
+      if (!raw) return FAIL_CLOSED_STATUS
+      try {
+        return adminIsolationStatusSchema.parse(await raw.isolationStatus())
+      } catch {
+        return FAIL_CLOSED_STATUS
+      }
+    },
+    sessionStatus: async (tenantId) => {
+      const raw = getRawWindowBroker()
+      if (!raw) return null
+      const value = await raw.sessionStatus(tenantId)
+      return value === null || value === undefined ? null : redactedAdminSessionSchema.parse(value)
+    },
+    clearSession: async (tenantId) => {
+      const raw = getRawWindowBroker()
+      if (!raw) return
+      await raw.clearSession(tenantId)
+    },
+    probeSshHostKey: async (host, port) => {
+      const raw = getRawWindowBroker()
+      if (!raw) throw unavailableError()
+      return sshHostKeyProbeResultSchema.parse(await raw.probeSshHostKey(host, port))
+    },
+    trustSshHostKey: async (args) => {
+      const raw = getRawWindowBroker()
+      if (!raw) throw unavailableError()
+      return sshHostKeyProbeResultSchema.parse(await raw.trustSshHostKey(args))
+    },
+    sshVerifyChallenge: async (args) => {
+      const raw = getRawWindowBroker()
+      if (!raw) throw unavailableError()
+      return sshVerifyChallengeResultSchema.parse(await raw.sshVerifyChallenge(args))
+    },
+    exchangeAdminSession: async (args) => {
+      const raw = getRawWindowBroker()
+      if (!raw) throw unavailableError()
+      return exchangeAdminSessionResultSchema.parse(await raw.exchangeAdminSession(args))
+    },
+    privilegedRequest: async (args) => {
+      const raw = getRawWindowBroker()
+      if (!raw) throw unavailableError()
+      return adminBrokerApiResponseSchema.parse(await raw.privilegedRequest(args))
+    },
+    adminApiRequest: async (args) => {
+      const raw = getRawWindowBroker()
+      if (!raw) throw unavailableError()
+      return adminBrokerApiResponseSchema.parse(await raw.adminApiRequest(args))
+    },
+    sshInstall: async (args) => {
+      const raw = getRawWindowBroker()
+      if (!raw) throw unavailableError()
+      return sshInstallResultSchema.parse(await raw.sshInstall(args))
+    },
+  }
+}
