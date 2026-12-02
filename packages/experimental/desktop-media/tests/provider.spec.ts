@@ -1,6 +1,6 @@
 /** MiniMax adapter: credentials, validation, poll, and redacted errors. */
 
-import { mkdtemp, readFile } from 'node:fs/promises'
+import { mkdtemp, readFile, readdir, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
@@ -9,6 +9,7 @@ import { MediaError } from '../src/error.ts'
 import {
   cloneVoice,
   createCloneVoiceId,
+  createImage,
   createMinimaxTransport,
   createVideoTask,
   decodeHexAudio,
@@ -395,5 +396,54 @@ describe('downloadProviderFile', () => {
       'https://cdn.example/a.mp4', dest, signal)).rejects.toMatchObject({ code: 'provider-http' })
     await expect(downloadProviderFile(transport(async () => new Response(new Uint8Array(), { status: 200 })),
       'https://cdn.example/a.mp4', dest, signal)).rejects.toMatchObject({ code: 'provider-invalid' })
+  })
+})
+
+describe('Image-01', () => {
+  it('requests one image and refuses responses with more than one result', async () => {
+    const signal = new AbortController().signal
+    const urls = ['https://cdn.example/still.jpg']
+    const t = transport(async (input, init) => {
+      expect(input).toBe('https://api.example.test/v1/image_generation')
+      expect(init?.method).toBe('POST')
+      if (typeof init?.body !== 'string') throw new Error('Expected a JSON provider request')
+      expect(JSON.parse(init.body)).toEqual({
+        model: 'image-01', prompt: 'One landscape still', aspect_ratio: '16:9', response_format: 'url', n: 1,
+      })
+      return jsonResponse({ base_resp: { status_code: 0 }, data: { image_urls: urls } })
+    })
+    await expect(createImage(t, 'One landscape still', '16:9', signal)).resolves.toBe(urls[0])
+    urls.push('https://cdn.example/extra.jpg')
+    await expect(createImage(t, 'One landscape still', '16:9', signal)).rejects.toMatchObject({ code: 'provider-invalid' })
+  })
+
+  it('keeps the previous file when a signed download expires or ends midstream', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'desktop-media-signed-'))
+    const dest = join(root, 'out.jpg')
+    const url = 'https://cdn.example/still.jpg?signature=synthetic'
+    const signal = new AbortController().signal
+    await writeFile(dest, 'prior')
+    const expired = transport(async (_input, init) => {
+      expect(new Headers(init?.headers).has('Authorization')).toBe(false)
+      expect(init?.redirect).toBe('error')
+      return new Response('', { status: 403 })
+    })
+    await expect(downloadProviderFile(expired, url, dest, signal)).rejects.toMatchObject({ code: 'provider-http' })
+    const interrupted = transport(async () => {
+      let sent = false
+      return new Response(new ReadableStream<Uint8Array>({
+        pull(controller) {
+          if (sent) {
+            controller.error(new Error('connection interrupted'))
+            return
+          }
+          controller.enqueue(new Uint8Array([1, 2, 3]))
+          sent = true
+        },
+      }))
+    })
+    await expect(downloadProviderFile(interrupted, url, dest, signal)).rejects.toThrow()
+    expect(await readFile(dest, 'utf8')).toBe('prior')
+    expect(await readdir(root)).toEqual(['out.jpg'])
   })
 })

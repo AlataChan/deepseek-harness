@@ -10,7 +10,7 @@ whenToUse: 用户明确提出"用团队/队友协作、委派、多智能体分�
 
 ## 第一步：判断团队形态
 
-- **常设编制（standing squad）**：会话已是某个编制（文书组/案例组/传播部）的常设 Lead。识别依据：系统提示的 Team 政策里有"你是机构小队「…」的主控"字样，且 `list_agents` 能看到编制座位的常驻成员。只使用已有席位，绝不为本主题追加新成员。席位的 provider/model 绑定属于编制目录（institution catalog），由 Host 管理；模型不修改席位配置。Host 的 round 远程接口不是模型可调用的工具。向自己所属的常设 round 发普通消息可能需要等待；不要通过另招替补来"绕过"等待。`list_agents` 里看不到编制座位，或某个座位 `status` 为 `failed`（原因见 `diagnostics`），说明本会话的常设编制配置尚未完成或被中断：如实向用户转述 `list_agents` 的状态和诊断信息，请用户从首页「机构常驻小队」卡片重新进入该编制或调整座位模型；重新进入不保证 failed 的座位会被自动修复。不用 `spawn_teammate` 顶替席位。
+- **常设编制（standing squad）**：会话已是某个编制（文书组/案例组/传播部）的常设 Lead。识别依据：系统提示的 Team 政策里有"你是机构小队「…」的主控"字样，且 `list_agents` 能看到编制座位的常驻成员。只使用已有席位，绝不为本主题追加新成员。席位的 provider/model 绑定属于编制目录（institution catalog），由 Host 管理；模型不修改席位配置。Host 的 round 远程接口不是模型可调用的工具。向自己所属的常设 round 发普通消息可能需要等待；不要通过另招替补来"绕过"等待。`list_agents` 里看不到编制座位，或某个座位 `status` 为 `failed`（原因见 `diagnostics`），说明本会话的常设编制配置尚未完成或被中断：如实向用户转述 `list_agents` 的状态和诊断信息，请用户从首页「常设小队」卡片重新进入该编制或调整座位模型；重新进入不保证 failed 的座位会被自动修复。不用 `spawn_teammate` 顶替席位。
 - **临时团队（ad-hoc）**：用户要求为本次任务组建团队。Lead 用 `spawn_teammate` 显式创建每一名成员；成员是耐久的，任务结束后不自动销毁，也不自动重生。
 
 ## 队友模型路由（spawn_teammate）

@@ -33,6 +33,22 @@ export type MediaErrorCode =
   | 'artifact-missing'
   | 'voice-unavailable'
   | 'session-mismatch'
+  | 'project-invalid'
+  | 'project-missing'
+  | 'project-conflict'
+  | 'preview-unavailable'
+  | 'preview-cancelled'
+  | 'recipe-runtime-missing'
+  | 'workbench-disabled'
+  | 'workspace-mismatch'
+  | 'source-unavailable'
+  | 'install-failed'
+  | 'install-cancelled'
+  | 'install-in-progress'
+  | 'install-unconfigured'
+  | 'signature-invalid'
+  | 'checksum-mismatch'
+  | 'capability-missing'
 
 /**
  * Host-local media failure. Callers switch on {@link MediaError.code}.

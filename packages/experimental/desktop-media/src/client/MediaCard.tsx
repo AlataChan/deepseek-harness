@@ -2,7 +2,7 @@
  * Keyed tool card for media creation, speech, clone, and compose.
  */
 
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { DisclosureRow, IconPlayOutlineRegular, IconSparkleRegular, StateDot } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { PropsLocale } from '@deepseek-ai/dsh-client-ui-slots'
 import type { ToolCallViewProps } from '@deepseek-ai/dsh-client-ui-tool/client'
@@ -19,6 +19,8 @@ export interface MediaCardInjected {
   remotes: MediaSessionRemotes
   sessionId: string
   workspaceId?: string
+  workbenchEnabled?: boolean
+  openProject?: (projectId: string) => void
   onCloneImported?: (artifactId: string, label: string, speakerIsUser: boolean) => void
 }
 
@@ -27,9 +29,11 @@ export type MediaCardProps = ToolCallViewProps & MediaCardInjected & PropsLocale
 
 const TITLE: Record<string, MediaKey> = {
   media_create_video: 'card.video',
+  media_create_image: 'card.image',
   media_synthesize_speech: 'card.speech',
   media_clone_voice: 'voice.add',
   media_compose: 'card.composed',
+  media_save_video_project: 'card.project',
 }
 
 const STATUS: Readonly<Record<MediaRowState, MediaKey | null>> = {
@@ -45,13 +49,28 @@ const STATUS: Readonly<Record<MediaRowState, MediaKey | null>> = {
  * @returns the media card.
  */
 export function MediaCard({
-  toolName, block, remotes, sessionId, workspaceId, onCloneImported, t,
+  toolName, block, remotes, sessionId, workspaceId, workbenchEnabled: initialWorkbenchEnabled = true, openProject, onCloneImported, t,
 }: MediaCardProps) {
   const model = mediaCardModel(block)
   const [expanded, setExpanded] = useState(false)
+  const [workbenchEnabled, setWorkbenchEnabled] = useState(initialWorkbenchEnabled)
+  useEffect(() => {
+    setWorkbenchEnabled(initialWorkbenchEnabled)
+  }, [initialWorkbenchEnabled])
+  useEffect(() => {
+    if (toolName !== 'media_save_video_project') return
+    const ac = new AbortController()
+    void remotes.mediaRuntimeStatus(ac.signal).then((res) => {
+      if (res.ok && !ac.signal.aborted && res.value.workbenchEnabled !== undefined) {
+        setWorkbenchEnabled(res.value.workbenchEnabled)
+      }
+    })
+    return () => { ac.abort() }
+  }, [remotes, toolName])
   const statusKey = STATUS[model.state]
-  const title = t(TITLE[toolName] ?? 'card.import')
+  const title = model.projectTitle ?? t(TITLE[toolName] ?? 'card.import')
   const artifactId = model.artifactId
+  const projectId = model.projectId
   return (
     <div className={css.card} data-tool={toolName} data-state={model.state}>
       <DisclosureRow
@@ -74,6 +93,24 @@ export function MediaCard({
         )}
       >
         <div className={css.body}>
+          {projectId === null
+            ? null
+            : workbenchEnabled && openProject !== undefined
+              ? (
+                <div className={css.actions}>
+                  <button type="button" onClick={() => { openProject(projectId) }}>
+                    {t('workbench.openFromCard')}
+                  </button>
+                </div>
+              )
+              : (
+                <div className={css.actions}>
+                  <span>{t('workbench.disabledBody')}</span>
+                  <button type="button" onClick={() => { setWorksOpen(true) }}>
+                    {t('workbench.openWorks')}
+                  </button>
+                </div>
+              )}
           {artifactId === null
             ? null
             : (

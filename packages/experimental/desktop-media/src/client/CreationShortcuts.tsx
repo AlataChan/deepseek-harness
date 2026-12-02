@@ -1,11 +1,11 @@
 /**
  * Hero capability entries for media creation: Make Video (`desktop-media.video`),
- * Make Voiceover (`desktop-media.speech`), and Clone Voice (`desktop-media.clone`).
- * Each entry renders as either a pinned Hero card or an overflow menu row; the
- * clone dialog clips as a body portal sheet.
+ * Video Workbench (`desktop-media.workbench`), Make Voiceover (`desktop-media.speech`),
+ * and Clone Voice (`desktop-media.clone`). Each entry renders as either a pinned
+ * Hero card or an overflow menu row; the clone dialog clips as a body portal sheet.
  */
 
-import { useRef, useState, type ChangeEvent } from 'react'
+import { useEffect, useRef, useState, type ChangeEvent } from 'react'
 import { createPortal } from 'react-dom'
 import {
   IconMicrophoneOutlineRegular,
@@ -21,10 +21,11 @@ import type { MediaCredentialsRemotes, MediaSessionRemotes } from './remotes.ts'
 import {
   encodeMediaBytes, importedCloneDraft, isCloneAudioName, readCloneFile,
 } from './VoicePicker.tsx'
+import { setWorksOpen } from './works-state.ts'
 import css from './CreationShortcuts.module.css'
 
 /** Single creation action hosted by one `conversation.hero.capabilities.item` entry. */
-export type MediaCreationAction = 'video' | 'speech' | 'clone'
+export type MediaCreationAction = 'video' | 'workbench' | 'speech' | 'clone'
 
 /** Actions the creation entries need from their registrant. */
 export interface CreationShortcutsInjected {
@@ -32,7 +33,9 @@ export interface CreationShortcutsInjected {
   credentials?: MediaCredentialsRemotes | undefined
   sessionId?: SessionId | undefined
   workspaceId?: string | undefined
-  /** Narrow this entry to one action; omitted renders all three menu rows together. */
+  /** Open the unified main-window Video Workbench panel. */
+  openWorkbench?: (() => void) | undefined
+  /** Narrow this entry to one action; omitted renders all menu rows together. */
   action?: MediaCreationAction | undefined
 }
 
@@ -57,6 +60,7 @@ const ACTION_COPY: Record<MediaCreationAction, {
   readonly hintKey: MediaKey
 }> = {
   video: { id: 'desktop-media.video', labelKey: 'shortcut.video', hintKey: 'shortcut.videoHint' },
+  workbench: { id: 'desktop-media.workbench', labelKey: 'shortcut.workbench', hintKey: 'shortcut.workbenchHint' },
   speech: { id: 'desktop-media.speech', labelKey: 'shortcut.speech', hintKey: 'shortcut.speechHint' },
   clone: { id: 'desktop-media.clone', labelKey: 'shortcut.clone', hintKey: 'shortcut.cloneHint' },
 }
@@ -64,18 +68,19 @@ const ACTION_COPY: Record<MediaCreationAction, {
 function actionIcon(action: MediaCreationAction, size: number) {
   switch (action) {
     case 'video': return <IconPlayOutlineRegular size={size} />
+    case 'workbench': return <IconPlayOutlineRegular size={size} />
     case 'speech': return <IconMicrophoneOutlineRegular size={size} />
     case 'clone': return <IconSparkleRegular size={size} />
   }
 }
 
 /**
- * Render one creation action (or all three legacy rows when `action` is omitted).
+ * Render one creation action (or all legacy rows when `action` is omitted).
  * @param props - session input actions, remotes, presentation mode, menu close seat, and locale.
  * @returns the card/row entry and, for clone, its hidden picker and consent dialog.
  */
 export function CreationShortcuts({
-  inputActions, sessionId, remotes, credentials, workspaceId, action,
+  inputActions, sessionId, remotes, credentials, workspaceId, openWorkbench, action,
   close: closeMenu, presentation = 'row', inert = false, onRequestWorkspace, t,
 }: CreationShortcutsProps) {
   const [file, setFile] = useState<File | undefined>()
@@ -84,7 +89,20 @@ export function CreationShortcuts({
   const [error, setError] = useState<string | undefined>()
   const [notice, setNotice] = useState<string | undefined>()
   const [saving, setSaving] = useState(false)
+  const [workbenchEnabled, setWorkbenchEnabled] = useState(true)
   const fileInputRef = useRef<HTMLInputElement | null>(null)
+  const hasWorkbenchCapability = remotes?.videoProject !== undefined || openWorkbench !== undefined
+  const checkWorkbench = (action === undefined || action === 'workbench') && hasWorkbenchCapability
+  useEffect(() => {
+    if (!checkWorkbench || remotes === undefined) return
+    let active = true
+    void remotes.mediaRuntimeStatus().then((res) => {
+      if (active && res.ok && res.value.workbenchEnabled === false) {
+        setWorkbenchEnabled(false)
+      }
+    })
+    return () => { active = false }
+  }, [checkWorkbench, remotes])
   const blocked = async (): Promise<string | undefined> => {
     if (inputActions === undefined) return t('preflight.noSession')
     if (remotes === undefined) return t('preflight.unavailable')
@@ -97,7 +115,7 @@ export function CreationShortcuts({
     }
     return undefined
   }
-  const send = (key: MediaKey): void => {
+  const send = async (kind: 'video' | 'speech'): Promise<void> => {
     if (inert) {
       closeMenu()
       onRequestWorkspace?.()
@@ -107,17 +125,18 @@ export function CreationShortcuts({
       setNotice(t('preflight.noSession'))
       return
     }
-    const actions = inputActions
-    void blocked().then((reason) => {
-      if (reason !== undefined) {
-        setNotice(reason)
-        return
-      }
-      setNotice(undefined)
-      actions.setDraft(t(key))
-      actions.submit()
-      closeMenu()
-    })
+    const reason = kind === 'speech' ? await blocked() : undefined
+    if (reason !== undefined) {
+      setNotice(reason)
+      return
+    }
+    setNotice(undefined)
+    const draft = kind === 'video'
+      ? `/conversation-media-creation /octopus-shortform-story-gates ${t('prompt.video')}`
+      : t('prompt.speech')
+    inputActions.setDraft(draft)
+    inputActions.submit()
+    closeMenu()
   }
   const triggerClone = (): void => {
     if (inert) {
@@ -194,13 +213,25 @@ export function CreationShortcuts({
     dismiss()
   }
 
-  const runAction = (kind: MediaCreationAction): void => {
-    if (kind === 'video') send('prompt.video')
-    else if (kind === 'speech') send('prompt.speech')
-    else triggerClone()
+  const triggerWorkbench = (): void => {
+    if (openWorkbench !== undefined) {
+      openWorkbench()
+    } else {
+      setWorksOpen(true, 'project')
+    }
+    closeMenu()
   }
 
+  const runAction = (kind: MediaCreationAction): void => {
+    if (kind === 'workbench') triggerWorkbench()
+    else if (kind === 'clone') triggerClone()
+    else void send(kind)
+  }
+
+  const workbenchAvailable = workbenchEnabled && (remotes?.videoProject !== undefined || openWorkbench !== undefined)
+
   const renderEntry = (kind: MediaCreationAction) => {
+    if (kind === 'workbench' && !workbenchAvailable) return null
     const meta = ACTION_COPY[kind]
     if (presentation === 'card') {
       return (
@@ -231,7 +262,7 @@ export function CreationShortcuts({
   }
 
   const actionsToRender: readonly MediaCreationAction[] =
-    action === undefined ? ['video', 'speech', 'clone'] : [action]
+    action === undefined ? ['video', 'workbench', 'speech', 'clone'] : [action]
   const includesClone = actionsToRender.includes('clone')
 
   return (

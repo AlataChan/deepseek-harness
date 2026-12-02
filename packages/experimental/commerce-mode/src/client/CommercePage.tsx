@@ -1,10 +1,17 @@
 /**
- * Root-scope commerce gate: the packaged sample first, then one upload per
- * table family with the platform that produced it, then 开始提问.
+ * Root-scope commerce gate (split-pane workbench aligned with Ask Data):
+ * imported store sources on the left, platform/kind upload dropzone + sample
+ * action + upload checklist on the right, and a single pinned footer CTA.
  */
 
 import { useEffect, useState } from 'react'
-import { Button } from '@deepseek-ai/dsh-client-ui-primitives'
+import {
+  Button,
+  IconChevronDownOutlineRegular,
+  IconCloseOutlineRegular,
+  IconPaperclipOutlineRegular,
+  IconSparkleRegular,
+} from '@deepseek-ai/dsh-client-ui-primitives'
 import { bytesToBase64 } from '@deepseek-ai/dsh-util-crypto'
 import type { RemoteResult } from '@deepseek-ai/dsh-typert-protocol'
 import type { CommerceKey } from './locales.ts'
@@ -79,7 +86,7 @@ export interface CommercePageProps extends CommercePageRemotes, CommercePageActi
 }
 
 /**
- * Render the commerce source gate.
+ * Render the split-pane commerce source workbench.
  * @param props - Host remotes, page actions, and the commerce locale seat.
  * @returns the gate page.
  */
@@ -95,6 +102,7 @@ export function CommercePage({
   const [preview, setPreview] = useState<CommerceListedPreview | undefined>()
   const [failure, setFailure] = useState<string | undefined>()
   const [busy, setBusy] = useState(false)
+  const [dragActive, setDragActive] = useState(false)
 
   useEffect(() => {
     const controller = new AbortController()
@@ -160,101 +168,210 @@ export function CommercePage({
     })()
   }
 
+  const selectedSource = selected === undefined
+    ? undefined
+    : sources.find(source => source.id === selected)
+  const uploadDisabled = busy || platform === undefined
+
   return (
-    <section className={css.page} aria-label={t('page.title')}>
-      <h2 className={css.title}>{t('page.title')}</h2>
-      <p className={css.lead}>{t('page.lead')}</p>
+    <section className={css.card} aria-label={t('page.title')}>
+      <div className={css.header}>
+        <div className={css.headerText}>
+          <h2 className={css.title}>{t('page.title')}</h2>
+          <p className={css.lead}>{t('page.lead')}</p>
+        </div>
+        <button
+          type="button"
+          className={css.close}
+          aria-label={t('page.close')}
+          onClick={() => { void cancel() }}
+        >
+          <IconCloseOutlineRegular size={16} />
+        </button>
+      </div>
 
-      <div className={css.actions}>
-        <Button variant="primary" disabled={busy} onClick={onSample}>{t('page.sample')}</Button>
-        <label className={css.field}>
-          <span className={css.fieldLabel}>{t('page.kind')}</span>
-          <select
-            className={css.select}
-            value={kind}
-            aria-label={t('page.kind')}
-            onChange={(event) => { setKind(event.target.value as CommerceTableKind) }}
-          >
-            {(Object.keys(KIND_KEYS) as CommerceTableKind[]).map(value => (
-              <option key={value} value={value}>{t(KIND_KEYS[value])}</option>
-            ))}
-          </select>
-        </label>
-        <label className={css.field}>
-          <span className={css.fieldLabel}>{t('page.platform')}</span>
-          <select
-            className={css.select}
-            value={platform ?? ''}
-            aria-label={t('page.platform')}
-            onChange={(event) => { setPlatform(event.target.value) }}
-          >
-            {platforms.map(value => <option key={value} value={value}>{value}</option>)}
-          </select>
-        </label>
-        <label className={css.upload}>
-          <span>{t('page.upload')}</span>
-          <input
-            type="file"
-            accept=".csv,.xlsx"
-            aria-label={t('page.upload')}
-            disabled={busy || platform === undefined}
-            onChange={(event) => {
-              onUpload(event.target.files?.[0])
-              event.target.value = ''
+      <div className={css.body}>
+        <div className={css.leftPane} aria-label={t('page.recent')}>
+          <div className={css.paneToolbar}>
+            <h3 className={css.paneTitle}>{t('page.recent')}</h3>
+            <span className={css.countTag}>{String(sources.length)}</span>
+          </div>
+
+          <div className={css.list}>
+            {sources.length === 0 ? (
+              <p className={css.listEmpty}>{t('page.empty')}</p>
+            ) : (
+              <ul className={css.sourceList}>
+                {sources.map((source) => {
+                  const isSelected = source.id === selected
+                  return (
+                    <li key={source.id}>
+                      <button
+                        type="button"
+                        className={isSelected ? `${css.sourceRow} ${css.sourceRowSelected}` : css.sourceRow}
+                        data-selected={isSelected || undefined}
+                        aria-pressed={isSelected}
+                        onClick={() => { setSelected(source.id) }}
+                      >
+                        <span
+                          className={isSelected ? `${css.radio} ${css.radioSelected}` : css.radio}
+                          aria-hidden
+                        />
+                        <span className={css.sourceMain}>
+                          <span className={css.sourceName}>{source.displayName}</span>
+                          <span className={css.sourceKinds}>
+                            {source.kinds.map(value => t(KIND_KEYS[value])).join(' · ')}
+                          </span>
+                        </span>
+                      </button>
+                    </li>
+                  )
+                })}
+              </ul>
+            )}
+          </div>
+        </div>
+
+        <div className={css.rightPane}>
+          <div
+            className={dragActive ? `${css.dropzone} ${css.dropzoneDrag}` : css.dropzone}
+            onDragOver={(event) => {
+              if (uploadDisabled) return
+              event.preventDefault()
+              setDragActive(true)
             }}
-          />
-        </label>
-      </div>
+            onDragLeave={() => { setDragActive(false) }}
+            onDrop={(event) => {
+              event.preventDefault()
+              setDragActive(false)
+              if (uploadDisabled) return
+              onUpload(event.dataTransfer.files[0])
+            }}
+          >
+            <div className={css.dropzoneTop}>
+              <div className={css.dropzoneCopy}>
+                <div className={css.dropzoneTitle}>{t('page.dropzoneTitle')}</div>
+                <div className={css.dropzoneRule}>{t('page.dropzoneRule')}</div>
+              </div>
+              <label className={uploadDisabled ? `${css.chooseFile} ${css.chooseFileDisabled}` : css.chooseFile}>
+                <IconPaperclipOutlineRegular size={14} />
+                <span>{t('page.upload')}</span>
+                <input
+                  className={css.fileInputOverlay}
+                  type="file"
+                  accept=".csv,.xlsx"
+                  aria-label={t('page.upload')}
+                  disabled={uploadDisabled}
+                  onChange={(event) => {
+                    onUpload(event.target.files?.[0])
+                    event.target.value = ''
+                  }}
+                />
+              </label>
+            </div>
 
-      {failure === undefined ? null : <p className={css.failure}>{failure}</p>}
-      {preview === undefined ? null : (
-        <p className={css.preview}>
-          {t('page.imported', {
-            name: preview.source.displayName,
-            tables: preview.tables
-              .map(table => t('page.table', { kind: t(KIND_KEYS[table.kind]), rowCount: table.rowCount }))
-              .join(' · '),
-          })}
-        </p>
-      )}
-
-      <div className={css.sources} aria-label={t('page.recent')}>
-        <h3 className={css.sectionTitle}>{t('page.recent')}</h3>
-        {sources.length === 0
-          ? <p className={css.empty}>{t('page.empty')}</p>
-          : (
-            <ul className={css.sourceList}>
-              {sources.map(source => (
-                <li key={source.id}>
-                  <button
-                    type="button"
-                    className={css.sourceRow}
-                    data-selected={source.id === selected || undefined}
-                    onClick={() => { setSelected(source.id) }}
+            <div className={css.fieldGrid}>
+              <label className={css.field}>
+                <span className={css.fieldLabel}>{t('page.kind')}</span>
+                <span className={css.selectWrap}>
+                  <select
+                    className={css.select}
+                    value={kind}
+                    aria-label={t('page.kind')}
+                    onChange={(event) => { setKind(event.target.value as CommerceTableKind) }}
                   >
-                    <span className={css.sourceName}>{source.displayName}</span>
-                    <span className={css.sourceKinds}>
-                      {source.kinds.map(value => t(KIND_KEYS[value])).join(' · ')}
-                    </span>
-                  </button>
-                </li>
-              ))}
-            </ul>
-          )}
-      </div>
+                    {(Object.keys(KIND_KEYS) as CommerceTableKind[]).map(value => (
+                      <option key={value} value={value}>{t(KIND_KEYS[value])}</option>
+                    ))}
+                  </select>
+                  <span className={css.selectChevron} aria-hidden>
+                    <IconChevronDownOutlineRegular size={13} />
+                  </span>
+                </span>
+              </label>
 
-      <section className={css.pitfalls} aria-label={t('page.pitfallsTitle')}>
-        <h3 className={css.sectionTitle}>{t('page.pitfallsTitle')}</h3>
-        <ul>
-          {PITFALL_KEYS.map(key => <li key={key}>{t(key)}</li>)}
-        </ul>
-      </section>
+              <label className={css.field}>
+                <span className={css.fieldLabel}>{t('page.platform')}</span>
+                <span className={css.selectWrap}>
+                  <select
+                    className={css.select}
+                    value={platform ?? ''}
+                    aria-label={t('page.platform')}
+                    onChange={(event) => { setPlatform(event.target.value) }}
+                  >
+                    {platforms.map(value => <option key={value} value={value}>{value}</option>)}
+                  </select>
+                  <span className={css.selectChevron} aria-hidden>
+                    <IconChevronDownOutlineRegular size={13} />
+                  </span>
+                </span>
+              </label>
+            </div>
+
+            <div className={css.dropzoneLinks}>
+              <button
+                type="button"
+                className={css.textLink}
+                disabled={busy}
+                onClick={onSample}
+              >
+                <IconSparkleRegular size={13} />
+                <span>{t('page.sample')}</span>
+              </button>
+            </div>
+          </div>
+
+          {failure === undefined ? null : (
+            <p className={css.calloutDanger} role="alert">{failure}</p>
+          )}
+
+          {preview === undefined ? null : (
+            <p className={css.calloutInfo} role="status">
+              {t('page.imported', {
+                name: preview.source.displayName,
+                tables: preview.tables
+                  .map(table => t('page.table', { kind: t(KIND_KEYS[table.kind]), rowCount: table.rowCount }))
+                  .join(' · '),
+              })}
+            </p>
+          )}
+
+          <section className={css.pitfallBox} aria-label={t('page.pitfallsTitle')}>
+            <h3 className={css.pitfallHeading}>{t('page.pitfallsTitle')}</h3>
+            <ul className={css.pitfalls}>
+              {PITFALL_KEYS.map(key => <li key={key}>{t(key)}</li>)}
+            </ul>
+          </section>
+        </div>
+      </div>
 
       <div className={css.footer}>
-        <Button variant="ghost" onClick={() => { void cancel() }}>{t('page.cancel')}</Button>
-        <Button variant="primary" disabled={busy || selected === undefined} onClick={onStart}>
-          {t('page.start')}
-        </Button>
+        <div className={css.footerSelected}>
+          <span
+            className={`${css.statusDot} ${selectedSource === undefined ? css.dotIdle : css.dotOk}`}
+            aria-hidden
+          />
+          {selectedSource === undefined ? (
+            <span className={css.footerMuted}>{t('page.footerNone')}</span>
+          ) : (
+            <span className={css.footerName} title={selectedSource.displayName}>
+              {`${t('page.footerSelected')} · ${selectedSource.displayName}`}
+            </span>
+          )}
+        </div>
+        <div className={css.footerActions}>
+          <Button variant="ghost" size="sm" disabled={busy} onClick={() => { void cancel() }}>
+            {t('page.cancel')}
+          </Button>
+          <button
+            type="button"
+            className={css.startButton}
+            disabled={busy || selected === undefined}
+            onClick={onStart}
+          >
+            {t('page.start')}
+          </button>
+        </div>
       </div>
     </section>
   )

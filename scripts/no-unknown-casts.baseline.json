@@ -1108,9 +1108,6 @@
   "packages/experimental/desktop-hero-atmosphere/tests/apply.client.spec.ts": {
     "0ae78f8b23c791f8ae085d95dff61f34189f6c2a749e52b383fc6105071572fb": 1
   },
-  "packages/experimental/desktop-media/src/client/index.ts": {
-    "48584e11058a7a43845bad499c865d8eeed32ce2bfee55d71cc969abc9fbb232": 1
-  },
   "packages/experimental/desktop-media/src/projection.ts": {
     "8bd626822e836b9cf834e20bcdf69c4ac7be58b86b488c4428bb7cfdd20c5948": 1
   },
@@ -1149,7 +1146,6 @@
     "f6198b216aaca3c5a0e6d3d3a9196a78f207ef0de0d17e856df8e82cd8ed3293": 1
   },
   "packages/experimental/desktop-media/tests/tools.spec.ts": {
-    "269d7be49538aa4e1d98890a943ab722daf356c6d45709cf65f02b05d0993010": 1,
     "39fb3a84c217629cba4e76f715be5ebd5569ab59580f47053d0918eb037f17a8": 1
   },
   "packages/experimental/inspector/src/client/cdp/console.ts": {

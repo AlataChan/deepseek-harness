@@ -16,6 +16,7 @@ const requestSchema = z.object({
   ]),
   label: z.string(),
   model: z.string().optional(),
+  seedanceBaseUrl: z.string().optional(),
   promptHash: z.string().optional(),
   inputHashes: z.array(z.string()),
   estimatedYuan: z.number(),

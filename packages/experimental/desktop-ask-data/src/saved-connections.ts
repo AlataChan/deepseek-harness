@@ -16,6 +16,8 @@ export interface SavedConnectionProfile {
   readonly profileId: string
   readonly displayName: string
   readonly database: string
+  readonly databaseHint?: string
+  readonly sourceFormat?: string
   readonly readonly: boolean
   readonly updatedAt?: string
 }
@@ -70,7 +72,10 @@ export function listUnmatchedSaved(
       displayName: profile.displayName,
       kind: 'saved',
       connectionRef: brandString<AskDataConnectionRef>(profile.profileId),
-      ...profile.updatedAt === undefined ? {} : { lastUsedAt: profile.updatedAt },
+      ...profile.updatedAt === undefined ? {} : { lastUsedAt: profile.updatedAt, updatedAt: profile.updatedAt },
+      ...profile.sourceFormat === undefined ? {} : { sourceFormat: profile.sourceFormat },
+      ...profile.databaseHint === undefined ? {} : { databaseHint: profile.databaseHint },
+      readonly: profile.readonly,
       warnings: [],
       missing: false,
     })
@@ -121,10 +126,16 @@ function listSavedProfiles(ctx: Context): SavedConnectionProfile[] {
   const rows: SavedConnectionProfile[] = []
   try {
     for (const [profileId, profile] of domain.table('profiles').entries()) {
+      const databaseBase = basename(profile.database)
+      const displayName = profile.name ?? databaseBase
+      const databaseHint = databaseBase !== '' && databaseBase !== displayName ? databaseBase : undefined
+      const sourceFormat = typeof profile.type === 'string' && profile.type.trim() !== '' ? profile.type.trim().toLowerCase() : undefined
       rows.push({
         profileId,
-        displayName: profile.name ?? basename(profile.database),
+        displayName,
         database: profile.database,
+        ...databaseHint === undefined ? {} : { databaseHint },
+        ...sourceFormat === undefined ? {} : { sourceFormat },
         readonly: profile.readonly === true,
         ...profile.updatedAt === undefined ? {} : { updatedAt: profile.updatedAt },
       })

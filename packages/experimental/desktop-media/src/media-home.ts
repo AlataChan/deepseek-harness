@@ -3,19 +3,23 @@
  * @module @deepseek-ai/dsh-experimental-desktop-media/media-home
  */
 
-import { readFileSync } from 'node:fs'
-import { mkdir, readFile, writeFile } from 'node:fs/promises'
+import { existsSync, readFileSync } from 'node:fs'
+import { access, mkdir, readFile, writeFile } from 'node:fs/promises'
 import { isAbsolute, join, resolve } from 'node:path'
 import { dshHomeDisplay, resolveDshHome } from '@deepseek-ai/dsh-home-paths'
 import { MediaError } from './error.ts'
 
 /** Filename under `$DSH_HOME/media` written by `scripts/install-media-runtime.sh`. */
 export const USER_RUNTIME_HOME_FILE = 'user-runtime-home'
+/** Filename inside the app-managed runtime directory recording verified installation. */
+export const MANAGED_RUNTIME_RECORD_FILE = 'install-record.json'
 
 /** Plugin fields that can pin the media-runtime tree. */
 export interface MediaRuntimeHomeConfig {
   /** Absolute media-runtime root. Empty falls through to `OCTOPUS_MEDIA_HOME`. */
   readonly mediaRuntimePath?: string
+  /** Optional local or release-candidate runtime manifest path. */
+  readonly mediaRuntimeManifestPath?: string
 }
 
 /**
@@ -27,6 +31,50 @@ export function resolveMediaHome(
   env: NodeJS.ProcessEnv = process.env,
 ): string {
   return join(resolveDshHome(undefined, env), 'media')
+}
+
+/**
+ * Absolute managed runtime directory under application data:
+ * `$DSH_HOME/media/runtime/darwin-arm64`.
+ * @param env - process environment, injectable for tests.
+ * @returns canonical absolute managed runtime home.
+ */
+export function managedRuntimeHome(env: NodeJS.ProcessEnv = process.env): string {
+  return join(resolveMediaHome(env), 'runtime', 'darwin-arm64')
+}
+
+/**
+ * Synchronous check for a verified app-managed FFmpeg/ffprobe installation.
+ * @param env - process environment, injectable for tests.
+ * @returns managed runtime root when both record and binaries exist.
+ */
+export function readManagedRuntimeHomeSync(env: NodeJS.ProcessEnv = process.env): string | undefined {
+  const root = managedRuntimeHome(env)
+  const recordPath = join(root, MANAGED_RUNTIME_RECORD_FILE)
+  const bins = mediaRuntimeBinaries(root)
+  if (!existsSync(recordPath) || !existsSync(bins.ffmpeg) || !existsSync(bins.ffprobe)) {
+    return undefined
+  }
+  return root
+}
+
+/**
+ * Async check for a verified app-managed FFmpeg/ffprobe installation.
+ * @param env - process environment, injectable for tests.
+ * @returns managed runtime root when both record and binaries exist.
+ */
+export async function readManagedRuntimeHome(env: NodeJS.ProcessEnv = process.env): Promise<string | undefined> {
+  const root = managedRuntimeHome(env)
+  const bins = mediaRuntimeBinaries(root)
+  try {
+    await access(join(root, MANAGED_RUNTIME_RECORD_FILE))
+    await access(bins.ffmpeg)
+    await access(bins.ffprobe)
+    return root
+  } catch {
+    // Missing or incomplete managed installation falls through to user-runtime-home.
+    return undefined
+  }
 }
 
 /**
@@ -48,11 +96,13 @@ export function resolveMediaRuntimeHome(
   }
   const fromEnv = env.OCTOPUS_MEDIA_HOME?.trim() ?? ''
   if (fromEnv !== '' && isAbsolute(fromEnv)) return resolve(fromEnv)
+  const managed = readManagedRuntimeHomeSync(env)
+  if (managed !== undefined) return managed
   const recorded = readUserRuntimeHomeSync(env)
   if (recorded !== undefined) return recorded
   throw new MediaError(
     'runtime-missing',
-    'media runtime is missing; run scripts/install-media-runtime.sh',
+    'media runtime is missing. Open the disk image and run 设置视频工具.command',
   )
 }
 
@@ -143,6 +193,8 @@ export async function tryResolveMediaRuntimeHome(
   }
   const fromEnv = env.OCTOPUS_MEDIA_HOME?.trim() ?? ''
   if (fromEnv !== '' && isAbsolute(fromEnv)) return resolve(fromEnv)
+  const managed = await readManagedRuntimeHome(env)
+  if (managed !== undefined) return managed
   return readUserRuntimeHome(env, readText)
 }
 

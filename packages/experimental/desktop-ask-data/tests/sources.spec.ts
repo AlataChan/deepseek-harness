@@ -1,6 +1,6 @@
 /** Overlay importSample / importSpreadsheet write sqlite + manifest only. */
 
-import { mkdtemp, readFile } from 'node:fs/promises'
+import { mkdtemp, readFile, rm, symlink } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it, vi } from 'vitest'
@@ -8,8 +8,8 @@ import { Context } from '@deepseek-ai/cordis'
 import { brandString } from '@deepseek-ai/dsh-brand'
 import { AskDataConnectionRef, type AskDataSourceId } from '@deepseek-ai/dsh-host-ask-data'
 import {
-  getStoredSource, importSampleSource, importSpreadsheetSource, listAllSources, putStoredSource,
-  withManifestLock,
+  getStoredSource, importSampleSource, importSpreadsheetSource, listAllSources,
+  previewManagedSource, putStoredSource, withManifestLock,
 } from '../src/sources.ts'
 import { SAMPLE_DISPLAY_NAME } from '../src/limits.ts'
 import * as sqliteWrite from '../src/sqlite-write.ts'
@@ -179,5 +179,92 @@ describe('overlay sources', () => {
       throw new Error('writer failed')
     })).rejects.toThrow('writer failed')
     await expect(withManifestLock(async () => 'ok')).resolves.toBe('ok')
+  })
+
+  it('keeps listAllSources metadata-only without opening SQLite and previews one managed source on demand', async () => {
+    const home = await mkdtemp(join(tmpdir(), 'ask-data-preview-'))
+    const bytes = await readFile(new URL('../samples/sample-sales.csv', import.meta.url))
+    const imported = await importSpreadsheetSource(home, 'donations.csv', bytes)
+
+    const previewSpy = vi.spyOn(sqliteWrite, 'readSqlitePreviewReadOnly')
+    const fullPreviewSpy = vi.spyOn(sqliteWrite, 'readSqlitePreview')
+    const listed = await listAllSources(new Context(), home)
+    expect(listed).toHaveLength(1)
+    expect(listed[0]?.sourceFormat).toBe('csv')
+    expect(listed[0]?.sizeBytes).toBe(bytes.byteLength)
+    expect(typeof listed[0]?.updatedAt).toBe('string')
+    expect(Object.hasOwn(listed[0]!, 'tables')).toBe(false)
+    expect(previewSpy).not.toHaveBeenCalled()
+    expect(fullPreviewSpy).not.toHaveBeenCalled()
+
+    // On-demand preview reads schema and bounded real sample rows for one selected managed source.
+    const preview = await previewManagedSource(home, imported.source.id)
+    expect(preview).toBeDefined()
+    expect(preview?.source.id).toBe(imported.source.id)
+    expect(preview?.tables[0]?.columns).toEqual(['日期', '渠道', '商品', '数量', '金额'])
+    expect(preview?.tables[0]?.rowCount).toBe(20)
+    expect(preview?.tables[0]?.sampleRows?.length).toBeGreaterThan(0)
+    expect(preview?.tables[0]?.sampleRows?.length).toBeLessThanOrEqual(3)
+
+    // External saved connections never probe SQLite or external databases.
+    previewSpy.mockClear()
+    await expect(previewManagedSource(home, brandString<AskDataSourceId>('saved:warehouse')))
+      .resolves.toBeUndefined()
+    expect(previewSpy).not.toHaveBeenCalled()
+
+    // Missing sqlite file returns undefined cleanly.
+    await rm(join(home, 'imports', imported.source.id, 'data.sqlite'))
+    await expect(previewManagedSource(home, imported.source.id)).resolves.toBeUndefined()
+
+    // Path escapes outside the managed import directory are rejected.
+    await putStoredSource(home, {
+      id: brandString<AskDataSourceId>('src-escape'),
+      displayName: 'escape.csv',
+      kind: 'import',
+      sqlitePath: '../../outside.sqlite',
+      sourceCopyPath: 'source.csv',
+      warnings: [],
+    })
+    await expect(previewManagedSource(home, brandString<AskDataSourceId>('src-escape')))
+      .resolves.toBeUndefined()
+
+    // A symlink inside one managed import pointing to another managed import's sqlite is rejected before reading rows.
+    const victim = await importSpreadsheetSource(home, 'victim.csv', bytes)
+    const attacker = await importSpreadsheetSource(home, 'attacker.csv', bytes)
+    const attackerSqlite = join(home, 'imports', attacker.source.id, 'data.sqlite')
+    const victimSqlite = join(home, 'imports', victim.source.id, 'data.sqlite')
+    await rm(attackerSqlite)
+    await symlink(victimSqlite, attackerSqlite)
+    previewSpy.mockClear()
+    await expect(previewManagedSource(home, attacker.source.id)).rejects.toMatchObject({
+      code: 'source-invalid',
+    })
+    expect(previewSpy).not.toHaveBeenCalled()
+
+    // Replacing the selected import directory itself with a symlink to a sibling import is also rejected.
+    const dirRedirected = await importSpreadsheetSource(home, 'dir-redirect.csv', bytes)
+    const redirectedDir = join(home, 'imports', dirRedirected.source.id)
+    const victimDir = join(home, 'imports', victim.source.id)
+    await rm(redirectedDir, { recursive: true, force: true })
+    await symlink(victimDir, redirectedDir)
+    previewSpy.mockClear()
+    await expect(previewManagedSource(home, dirRedirected.source.id)).rejects.toMatchObject({
+      code: 'source-invalid',
+    })
+    expect(previewSpy).not.toHaveBeenCalled()
+
+    // A legitimate symlink strictly inside the same import directory remains readable.
+    const internal = await importSpreadsheetSource(home, 'internal-link.csv', bytes)
+    const internalDir = join(home, 'imports', internal.source.id)
+    await symlink(join(internalDir, 'data.sqlite'), join(internalDir, 'alias.sqlite'))
+    await putStoredSource(home, {
+      ...await getStoredSource(home, internal.source.id),
+      sqlitePath: 'alias.sqlite',
+    })
+    const aliasedPreview = await previewManagedSource(home, internal.source.id)
+    expect(aliasedPreview?.tables[0]?.rowCount).toBe(20)
+
+    previewSpy.mockRestore()
+    fullPreviewSpy.mockRestore()
   })
 })

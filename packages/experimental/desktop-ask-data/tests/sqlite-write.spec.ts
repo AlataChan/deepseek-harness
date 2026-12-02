@@ -4,7 +4,7 @@ import { chmod, mkdtemp, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
-import { findSqlite3, quoteIdent, quoteValue, readSqlitePreview, writeSqliteFile } from '../src/sqlite-write.ts'
+import { findSqlite3, quoteIdent, quoteValue, readSqlitePreview, readSqlitePreviewReadOnly, writeSqliteFile } from '../src/sqlite-write.ts'
 
 const originalPath = process.env.PATH
 
@@ -54,7 +54,17 @@ describe('sqlite-write', { timeout: 20_000 }, () => {
       rows: [['2026-01-02', "it's"]],
     }])
     const tables = await readSqlitePreview(path)
-    expect(tables).toEqual([{ name: '销售明细', rowCount: 1, columns: ['日期', '渠道'] }])
+    expect(tables).toEqual([{
+      name: '销售明细',
+      rowCount: 1,
+      columns: ['日期', '渠道'],
+      sampleRows: [['2026-01-02', "it's"]],
+    }])
+    const readonly = await readSqlitePreviewReadOnly(path)
+    expect(readonly).toEqual(tables)
+    const bogus = join(dir, 'not-a-db.sqlite')
+    await writeFile(bogus, 'not sqlite')
+    await expect(readSqlitePreviewReadOnly(bogus)).resolves.toBeUndefined()
   })
 
   it('skips the readonly probe when there are no tables', async () => {

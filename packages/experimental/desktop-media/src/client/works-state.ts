@@ -6,6 +6,7 @@
 type Listener = () => void
 
 let open = false
+let destination: 'works' | 'project' = 'works'
 const listeners = new Set<Listener>()
 
 /**
@@ -16,13 +17,22 @@ export function worksOpen(): boolean {
   return open
 }
 
+/** Whether the open action selected the project editor.
+ * @returns the requested initial panel.
+ */
+export function worksProjectsRequested(): boolean {
+  return destination === 'project'
+}
+
 /**
  * Open or close the Works overlay.
  * @param next - next open flag.
+ * @param target - initial section when opening.
  */
-export function setWorksOpen(next: boolean): void {
-  if (open === next) return
+export function setWorksOpen(next: boolean, target: 'works' | 'project' = 'works'): void {
+  if (open === next && destination === target) return
   open = next
+  destination = target
   for (const listener of listeners) listener()
 }
 

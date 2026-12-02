@@ -197,6 +197,7 @@ export class InstalledCompanionRunner {
       USERPROFILE: this.home,
       DSH_HOME: join(this.home, '.dsh'),
       OCTOPUS_APP_DATA: join(this.home, 'app-data'),
+      DSH_TELEMETRY_DISABLED: '1',
       DEEPSEEK_API_KEY: 'synthetic-loopback-only',
       PATH: verificationPath(this.target.node),
       TMPDIR: this.home,

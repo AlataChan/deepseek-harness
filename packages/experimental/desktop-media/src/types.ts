@@ -28,6 +28,8 @@ export interface MediaRequestRecord {
   readonly stage: MediaStage
   readonly label: string
   readonly model?: string
+  /** Ark API address used for submission and subsequent task lookup. */
+  readonly seedanceBaseUrl?: string
   readonly promptHash?: string
   readonly inputHashes: readonly string[]
   readonly estimatedYuan: number

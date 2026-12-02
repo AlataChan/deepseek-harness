@@ -6,7 +6,7 @@ import type { MediaProjectionState } from '../src/types.ts'
 import { MediaRequestId } from '../src/ids.ts'
 
 describe('budget', () => {
-  it('ignores proposed and approved spend', () => {
+  it('counts approved reservations and holds after dispatch, and ignores released or proposed work', () => {
     expect(spentBudget(emptyMediaState())).toEqual({ calls: 0, yuan: 0 })
     expect(spentBudget({
       requests: {
@@ -26,9 +26,15 @@ describe('budget', () => {
           inputHashes: [],
           estimatedYuan: 2.5,
         },
+        c: {
+          requestId: MediaRequestId('r_c'), kind: 'speech', stage: 'approved', label: 'reserved', inputHashes: [], estimatedYuan: 0.01,
+        },
+        d: {
+          requestId: MediaRequestId('r_d'), kind: 'video', stage: 'stopped', label: 'released', inputHashes: [], estimatedYuan: 0,
+        },
       },
       artifacts: {},
-    })).toEqual({ calls: 1, yuan: 2.5 })
+    })).toEqual({ calls: 2, yuan: 2.51 })
   })
 
   it('rejects exhausted call and spend ceilings', () => {

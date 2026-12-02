@@ -67,6 +67,7 @@ describe('AskData seam', () => {
     await fiber.await()
     expect(ctx.get('askData')).toBeInstanceOf(StubAskData)
     await expect(ctx.get('askData')!.listSources()).resolves.toEqual([])
+    await expect(ctx.get('askData')!.previewSource(AskDataSourceId('src-1'))).resolves.toBeUndefined()
     await fiber.dispose()
     expect(ctx.get('askData')).toBeUndefined()
   })

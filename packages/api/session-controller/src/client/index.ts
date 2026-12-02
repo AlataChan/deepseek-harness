@@ -29,6 +29,26 @@ export type { AgentContext, AgentScopeHandle } from './scope.ts'
 export { SessionCreateError, SessionForkError } from './sessions/service.ts'
 export type { SessionBinding, SessionListState, SessionSummary } from './sessions/service.ts'
 export type {
+  SessionVideoProjectRequest,
+  SessionVideoProjectResult,
+  VideoCaptionCue,
+  VideoCaptionStyle,
+  VideoNarrationTrackItem,
+  VideoProject,
+  VideoProjectDraft,
+  VideoProjectGenerationRecord,
+  VideoProjectRecipe,
+  VideoProjectRevision,
+  VideoProjectShot,
+  VideoProjectShotInput,
+  VideoProjectSource,
+  VideoProjectSourceAssetRef,
+  VideoProjectSourceShot,
+  VideoProjectTracks,
+  VideoShotCrop,
+  VideoShotFraming,
+} from '../types.ts'
+export type {
   SessionListPhase,
   SessionListSnapshot,
   SessionSearchResultItem,

@@ -29,7 +29,7 @@ The agent can read and edit workspace files, run commands, delegate work, and ma
 - **Ask data:** select or upload an Excel/CSV source, then start asking about that data.
 - **Ask knowledge:** import documents into a library and inspect their conversion status. Model-assisted wiki enrichment requires separate approval; conversion alone does not establish complete knowledge coverage.
 - **Assistants and standing teams:** save reusable roles, choose models, and start a task explicitly. Opening a saved roster does not itself run the team. Temporary delegation inside a conversation is a separate capability.
-- **Voice and media:** use transcription or request media in a conversation. MiniMax generation needs its own credentials; video composition also needs a user-installed media runtime. See the [media plugin](../../../packages/experimental/desktop-media/README.md) for setup and limitations.
+- **Voice and media:** use transcription, request media in a conversation, or open the **Video Workbench** to draft scripts and missing-footage storyboards by topic, audition voiceovers, edit captions and styles, substitute local clips, and confirm shot-by-shot generation (`8` calls / `¥40` session default budget). Paid generation needs MiniMax/Ark credentials; video preview and composition require a user-installed media runtime. See the [media plugin](../../../packages/experimental/desktop-media/README.md) for setup and limitations.
 
 <a id="local-data-and-coexistence"></a>
 

@@ -132,7 +132,7 @@ describe('team-orchestration tool accuracy against the runtime registration', ()
 
   it('routes the standing-squad no-seat fallback to the real home card, not a nonexistent Host settings page', () => {
     const body = skillFile('SKILL.md')
-    expect(body).toContain('首页「机构常驻小队」卡片')
+    expect(body).toContain('首页「常设小队」卡片')
     expect(body).toContain('如实向用户转述 `list_agents` 的状态和诊断信息')
     expect(body).toContain('不保证 failed 的座位会被自动修复')
     expect(body).toContain('不用 `spawn_teammate` 顶替席位')

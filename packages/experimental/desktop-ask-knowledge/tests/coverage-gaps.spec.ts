@@ -409,7 +409,11 @@ describe('unbind leftover', () => {
       list: () => [live],
       get: (id: string) => id === live.id ? live : undefined,
     })
-    ctx.provide('sessionProjections', { stateOf: () => ({ libraryId: 'lib', displayName: 'L' }) })
+    ctx.provide('sessionProjections', {
+      snapshot: (_session: unknown, _keys: readonly string[]) => ({
+        values: { askKnowledgeBinding: { libraryId: 'lib', displayName: 'L' } },
+      }),
+    })
     ctx.provide('sessionPersistence', {
       list: async () => [{ header: { id: SessionId('cold') } }, { header: { id: live.id } }],
       open: async () => ({

@@ -11,6 +11,7 @@ import { artifactFilePath } from '../src/admission.ts'
 import { upsertVoice, upsertWork } from '../src/catalogue.ts'
 import { MediaArtifactId, MediaRequestId, MediaVoiceId } from '../src/ids.ts'
 import { createMinimaxTransport } from '../src/provider.ts'
+import { SEEDANCE_MODEL } from '../src/seedance.ts'
 import { DesktopMedia, type DesktopMediaConfig } from '../src/service.ts'
 import type { MediaArtifactRecord } from '../src/types.ts'
 
@@ -170,6 +171,109 @@ async function bench(options: {
 }
 
 describe('DesktopMedia', () => {
+  it('saves a conversation draft with current-workspace assets only', async () => {
+    const { ctx, media } = await bench()
+    ctx.provide('workspaceRegistry', {
+      list: () => [{ id: 'work-a', sessionIds: ['s-1', 's-2'] }, { id: 'work-b', sessionIds: ['s-3'] }],
+    })
+    await upsertWork(work('a_public', { workspaceId: 'work-a' }))
+    await upsertWork(work('a_other', { workspaceId: 'work-b', sessionId: SessionId('s-3') }))
+    const signal = new AbortController().signal
+    const draft = { kind: 'save' as const, expectedRevision: 0, title: '回顾', shots: [{ artifactId: 'a_public', durationSeconds: 4 }] }
+    await expect(media.conversationProjectAssets(owner())).resolves.toMatchObject([{ artifactId: 'a_public' }])
+    const saved = await media.saveConversationProject(owner(), draft, signal)
+    await expect(media.videoProject({
+      workspaceId: 'work-a', sessionId: SessionId('s-2'), operation: { kind: 'list' },
+    }, signal)).resolves.toMatchObject({ kind: 'list', projects: [saved.project] })
+    await expect(media.saveConversationProject(owner('s-3'), draft, signal)).rejects.toMatchObject({ code: 'artifact-missing' })
+    await expect(media.saveConversationProject(owner('s-unbound'), draft, signal)).rejects.toMatchObject({ code: 'project-missing' })
+
+    // Existing-project writes must stay within the owning workspace: unbound and other-workspace owners are denied.
+    const existingUpdate = {
+      kind: 'save' as const,
+      projectId: saved.project.projectId,
+      expectedRevision: 1,
+      title: '篡改标题',
+      shots: [],
+    }
+    await expect(media.saveConversationProject(owner('s-unbound'), existingUpdate, signal))
+      .rejects.toMatchObject({ code: 'project-missing' })
+    await expect(media.saveConversationProject(owner('s-3'), existingUpdate, signal))
+      .rejects.toMatchObject({ code: 'project-missing' })
+
+    // A valid owning-workspace source session updates the existing project normally.
+    const updated = await media.saveConversationProject(owner('s-1'), {
+      ...existingUpdate,
+      title: '回顾第二版',
+      shots: [{ artifactId: 'a_public', durationSeconds: 5 }],
+    }, signal)
+    expect(updated.project.revisions[0]).toMatchObject({ revision: 2, title: '回顾第二版' })
+
+    // A dedicated backing session may update only its own project, never another project.
+    const secondProject = await media.saveConversationProject(owner('s-1'), {
+      kind: 'save',
+      expectedRevision: 0,
+      title: '第二个工程',
+      shots: [{ artifactId: 'a_public', durationSeconds: 3 }],
+    }, signal)
+    const firstBacking = owner(saved.project.backingSessionId!)
+    await expect(media.saveConversationProject(firstBacking, {
+      kind: 'save',
+      projectId: secondProject.project.projectId,
+      expectedRevision: 1,
+      title: '跨项目覆盖',
+      shots: [],
+    }, signal)).rejects.toMatchObject({ code: 'project-missing' })
+    const backingUpdated = await media.saveConversationProject(firstBacking, {
+      kind: 'save',
+      projectId: saved.project.projectId,
+      expectedRevision: 2,
+      title: '专属会话更新',
+      shots: [{ artifactId: 'a_public', durationSeconds: 6 }],
+    }, signal)
+    expect(backingUpdated.project.revisions[0]).toMatchObject({ revision: 3, title: '专属会话更新' })
+  })
+
+  it('reopens a project with its historical asset costs and the new session limits', async () => {
+    const { ctx, media } = await bench()
+    const origin = SessionId('s-origin')
+    const reopen = SessionId('s-reopen')
+    const input = work('a_paid', { workspaceId: 'work-a', sessionId: origin })
+    const estimate = 2.5
+    const close = vi.fn(async () => {})
+    ctx.provide('sessionPersistence', {
+      async open(id: string) {
+        return {
+          close,
+          async read() {
+            return {
+              events: id === origin ? [{
+                type: 'media/request', data: { request: { requestId: input.requestId, stage: 'downloaded', estimatedYuan: estimate } },
+              }] : [],
+            }
+          },
+        }
+      },
+    })
+    await upsertWork(input)
+    const signal = new AbortController().signal
+    const scope = { workspaceId: 'work-a', sessionId: reopen }
+    const draft = { kind: 'save' as const, expectedRevision: 0, title: '回顾', shots: [{ artifactId: input.artifactId }] }
+    const saved = await media.videoProject({ ...scope, operation: draft }, signal)
+    if (saved.kind !== 'save') throw new Error('Expected a saved revision')
+    const { projectId } = saved.project
+    await media.videoProject({ ...scope, operation: { ...draft, projectId, expectedRevision: 1 } }, signal)
+    await expect(media.videoProject({ ...scope, operation: { kind: 'budget', projectId } }, signal)).resolves.toEqual({
+      kind: 'budget',
+      session: { calls: 0, yuan: 0, maxCalls: 8, maxYuan: 40 },
+      project: { calls: 1, yuan: estimate, unavailableSources: 0 },
+    })
+    expect(close).toHaveBeenCalledTimes(2)
+    await expect(media.videoProject({
+      ...scope, workspaceId: 'work-b', operation: { kind: 'budget', projectId },
+    }, signal)).rejects.toMatchObject({ code: 'project-missing' })
+  })
+
   it('reports runtime from the inject, a missing home, a failed probe, and a ready fake binary', async () => {
     const injected = await bench({
       internals: {
@@ -182,7 +286,7 @@ describe('DesktopMedia', () => {
     const missing = await bench()
     await expect(missing.media.runtimeStatus(new AbortController().signal)).resolves.toMatchObject({
       ready: false,
-      guidance: 'run scripts/install-media-runtime.sh',
+      guidance: 'open the disk image and run 设置视频工具.command',
     })
 
     const failed = await bench({ config: { mediaRuntimePath: '/tmp/missing-media-runtime' } })
@@ -248,6 +352,80 @@ describe('DesktopMedia', () => {
     await expect(media.openWork('missing', new AbortController().signal))
       .rejects.toMatchObject({ code: 'artifact-missing' })
     expect(env.DSH_HOME).toBe(root)
+  })
+
+  it('recovers a recorded Seedance task through Ark and downloads without a bearer key', async () => {
+    const jobs = jobsCapture()
+    const fetchImpl = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(jsonResponse({
+        id: 'cgt-test', status: 'succeeded', content: { video_url: 'https://cdn.example/out.mp4' },
+      }))
+      .mockResolvedValueOnce(new Response('mp4'))
+    const { media } = await bench({
+      jobs: jobs.service,
+      config: { pollTimeoutMs: 1000 },
+      projections: {
+        stateOf: () => ({
+          requests: {
+            r_ark: {
+              requestId: MediaRequestId('r_ark'),
+              kind: 'video',
+              model: SEEDANCE_MODEL,
+              label: 'shot',
+              stage: 'running',
+              providerTaskId: 'cgt-test',
+              inputHashes: [],
+              estimatedYuan: 2.31,
+            },
+          },
+          artifacts: {},
+        }),
+      },
+      internals: {
+        seedanceFetch: fetchImpl,
+        credentials: { resolve: async ref => ref === 'ARK_API_KEY' ? { value: 'ark-test', source: 'test' } : undefined },
+      },
+    })
+    expect(media.recover(owner())).toEqual(['job-1'])
+    await expect(jobs.hooks()!.done).resolves.toMatchObject({ status: 'completed' })
+    const [poll, download] = fetchImpl.mock.calls
+    expect(poll?.[0]).toBe('https://ark.cn-beijing.volces.com/api/v3/contents/generations/tasks/cgt-test')
+    expect(poll?.[1]?.method).toBe('GET')
+    expect(new Headers(poll?.[1]?.headers).get('Authorization')).toBe('Bearer ark-test')
+    expect(download?.[0]).toBe('https://cdn.example/out.mp4')
+    expect(new Headers(download?.[1]?.headers).has('Authorization')).toBe(false)
+  })
+
+  it('keeps a recorded Ark route and refuses to use the key on an address no longer configured', async () => {
+    const jobs = jobsCapture()
+    const fetchImpl = vi.fn<typeof fetch>()
+    const resolve = vi.fn(async () => ({ value: 'ark-test', source: 'test' }))
+    const { media } = await bench({
+      jobs: jobs.service,
+      config: {
+        seedanceBaseUrl: { get: () => 'https://new.example.test/api/v3' },
+        seedanceModel: { get: () => 'ep-new' },
+      },
+      projections: {
+        stateOf: () => ({
+          requests: {
+            r_ark: {
+              requestId: MediaRequestId('r_ark'), kind: 'video', label: 'shot', stage: 'running',
+              model: 'ep-old', seedanceBaseUrl: 'https://old.example.test/api/v3', providerTaskId: 'cgt-test',
+              inputHashes: [], estimatedYuan: 2.31,
+            },
+          },
+          artifacts: {},
+        }),
+      },
+      internals: { seedanceFetch: fetchImpl, credentials: { resolve } },
+    })
+    expect(media.recover(owner())).toEqual(['job-1'])
+    await expect(jobs.hooks()!.done).resolves.toMatchObject({
+      status: 'failed', detail: 'Restore the original Seedance API address before recovering this task',
+    })
+    expect(fetchImpl).not.toHaveBeenCalled()
+    expect(resolve).not.toHaveBeenCalled()
   })
 
   it('creates video and speech jobs and persists artifacts', async () => {
@@ -455,6 +633,21 @@ describe('DesktopMedia', () => {
     }, { promptHash: 'p-changed', estimatedYuan: 2.5 })
     await expect(videoJobs.hooks()!.done).resolves.toMatchObject({ status: 'failed' })
     await expect(videoJobs.hooks()!.done).resolves.toHaveProperty('detail', expect.stringContaining('image bytes changed'))
+  })
+
+  it('rejects a foreign still and changes before reserving a confirmed video', async () => {
+    const { media } = await bench()
+    const still = await media.importBytes({ filename: 'ref.webp', bytes: new Uint8Array([7, 8, 9]) }, 's-1', undefined)
+    const args = {
+      prompt: 'The cup stays.', duration: 5, ratio: '16:9', resolution: '768P', model: 'MiniMax-H3-Max',
+      imageIds: [still.artifactId],
+    } as const
+    await expect(media.videoInputHashes(owner('s-2'), args)).rejects.toMatchObject({ code: 'artifact-missing' })
+    const inputHashes = await media.videoInputHashes(owner(), args)
+    await writeFile(artifactFilePath(still.artifactId, still.file), new Uint8Array([9, 9, 9]))
+    await expect(media.createVideo(owner(), args, {
+      promptHash: 'approved', estimatedYuan: 2.5, inputHashes,
+    })).rejects.toMatchObject({ code: 'approval-mismatch' })
   })
 
   it('flushes through sessions when internals.flush is omitted', async () => {
@@ -893,5 +1086,164 @@ describe('DesktopMedia', () => {
     })
     expect(readMissing).toBe(true)
     await upsertWork(work('a_keep'), { DSH_HOME: emptyProj.root })
+  })
+
+  it('runs draftTopic with standard backing agent and retains editable draft on model-missing', async () => {
+    const signal = new AbortController().signal
+    const { ctx, media } = await bench()
+    const followups: unknown[] = []
+    ctx.provide('workspaceRegistry', {
+      list: () => [{ id: 'ws-topic', title: 'Topic WS', path: '/tmp/ws-topic', sessionIds: [] }],
+    })
+    const agentsMap = new Map<string, ReturnType<typeof owner>>()
+    ctx.provide('agents', {
+      get: (id: string) => agentsMap.get(id),
+      async create(opts: { sessionId: string; meta?: { agentPreset?: string } }) {
+        usedPreset = opts.meta?.agentPreset
+        const createdAgent = Object.assign(owner(opts.sessionId), {
+          followup: (msg: unknown) => { followups.push(msg) },
+        })
+        agentsMap.set(opts.sessionId, createdAgent)
+        return { agent: createdAgent }
+      },
+    })
+    ctx.provide('agentPresets', {
+      async resolve(id?: string) { return { id: id ?? 'standard' } },
+      async mount() {},
+    })
+
+    const created = await media.videoProject({
+      workspaceId: 'ws-topic',
+      operation: {
+        kind: 'create',
+        createRequestId: 'topic-drv-1',
+        title: '湿地保护宣传',
+        script: '湿地是地球之肾。',
+        targetDurationSeconds: 18,
+        shots: [],
+      },
+    }, signal)
+    if (created.kind !== 'create') throw new Error('Expected create')
+    const pid = created.project.projectId
+
+    // Without a model registry, draftTopic reports model-missing while retaining editable draft
+    const noModelRes = await media.videoProject({
+      workspaceId: 'ws-topic',
+      operation: {
+        kind: 'draftTopic',
+        projectId: pid,
+        topic: '湿地保护宣传',
+        targetDurationSeconds: 18,
+        layout: 'portrait',
+        expectedRevision: 1,
+        notes: '保留手工草稿',
+      },
+    }, signal)
+    expect(noModelRes).toMatchObject({ kind: 'draftTopic', status: 'model-missing' })
+
+    // When agentDefaultModel and llm resolve cleanly, draftTopic steers standard backing agent without making paid calls
+    let usedPreset: string | undefined
+    let resolveCallConfigImpl: () => Promise<{ baseUrl: string; apiKey: string }> = async () => ({
+      baseUrl: 'https://api.deepseek.com',
+      apiKey: 'k',
+    })
+    ctx.provide('agentDefaultModel', { currentSelection: () => ({ provider: 'deepseek', model: 'deepseek-chat' }) })
+    ctx.provide('llm', { resolveCallConfig: () => resolveCallConfigImpl() })
+    const startedRes = await media.videoProject({
+      workspaceId: 'ws-topic',
+      operation: {
+        kind: 'draftTopic',
+        projectId: pid,
+        topic: '湿地保护宣传',
+        targetDurationSeconds: 18,
+        layout: 'portrait',
+        expectedRevision: 1,
+        notes: '分段文案',
+      },
+    }, signal)
+    expect(startedRes).toMatchObject({ kind: 'draftTopic', status: 'started' })
+    expect(usedPreset).toBe('standard')
+    expect(followups).toHaveLength(1)
+    const statusRunning = await media.videoProject({
+      workspaceId: 'ws-topic',
+      operation: { kind: 'generationStatus', projectId: pid },
+    }, signal)
+    expect(statusRunning).toMatchObject({ kind: 'generationStatus', topicDraftStatus: 'running' })
+
+    // Backing session agent finishes turn WITHOUT calling saveConversationProject -> marked failed (not completed) and association cleared
+    const sessionAgent = agentsMap.get(created.project.backingSessionId!)!
+    ctx.emit('agent/status', { agent: sessionAgent, status: 'idle' } as never)
+    const statusAfterNoSave = await media.videoProject({
+      workspaceId: 'ws-topic',
+      operation: { kind: 'generationStatus', projectId: pid },
+    }, signal)
+    expect(statusAfterNoSave).toMatchObject({ kind: 'generationStatus', topicDraftStatus: 'failed' })
+
+    // Duplicate concurrent starts during async model resolution only dispatch one attempt
+    let releaseResolveCallConfig: (() => void) | undefined
+    const enteredResolve = Promise.withResolvers<undefined>()
+    resolveCallConfigImpl = () => {
+      enteredResolve.resolve(undefined)
+      return new Promise((resolve) => {
+        releaseResolveCallConfig = () => { resolve({ baseUrl: 'https://api.deepseek.com', apiKey: 'k' }) }
+      })
+    }
+    const firstAttemptPromise = media.videoProject({
+      workspaceId: 'ws-topic',
+      operation: {
+        kind: 'draftTopic',
+        projectId: pid,
+        topic: '湿地保护宣传',
+        targetDurationSeconds: 18,
+        layout: 'portrait',
+        expectedRevision: 1,
+      },
+    }, signal)
+    await enteredResolve.promise
+    const duplicateDuringAsync = await media.videoProject({
+      workspaceId: 'ws-topic',
+      operation: {
+        kind: 'draftTopic',
+        projectId: pid,
+        topic: '湿地保护宣传',
+        targetDurationSeconds: 18,
+        layout: 'portrait',
+        expectedRevision: 1,
+      },
+    }, signal)
+    expect(duplicateDuringAsync).toMatchObject({ kind: 'draftTopic', status: 'already-running' })
+    releaseResolveCallConfig?.()
+    await expect(firstAttemptPromise).resolves.toMatchObject({ kind: 'draftTopic', status: 'started' })
+    expect(followups).toHaveLength(2)
+
+    // Backing session agent calls saveConversationProject updating existing projectId -> marks completed & clears association
+    const backingAgent = owner(created.project.backingSessionId!)
+    const updated = await media.saveConversationProject(backingAgent, {
+      kind: 'save',
+      projectId: pid,
+      expectedRevision: 1,
+      title: '湿地保护宣传',
+      script: '湿地守护生命之源。',
+      targetDurationSeconds: 18,
+      shots: [{ label: '湿地震撼航拍', copy: '湿地守护生命之源。', durationSeconds: 6, visualSource: 'missing', visualPrompt: '晨雾中的红树林湿地航拍' }],
+      tracks: { layout: 'portrait' },
+    }, signal)
+    expect(updated.project.revisions[0]?.revision).toBe(2)
+    expect(updated.project.revisions[0]?.shots[0]?.visualSource).toBe('missing')
+    const statusDone = await media.videoProject({
+      workspaceId: 'ws-topic',
+      operation: { kind: 'generationStatus', projectId: pid },
+    }, signal)
+    expect(statusDone).toMatchObject({ kind: 'generationStatus', topicDraftStatus: 'completed' })
+
+    // Subsequent agent/error or agent/status after settlement cannot clobber completed state
+    ctx.emit('agent/error', { agent: sessionAgent, error: new Error('unrelated later turn error') } as never)
+    ctx.emit('agent/status', { agent: sessionAgent, status: 'idle' } as never)
+    const statusAfterLaterEvents = await media.videoProject({
+      workspaceId: 'ws-topic',
+      operation: { kind: 'generationStatus', projectId: pid },
+    }, signal)
+    expect(statusAfterLaterEvents).toMatchObject({ kind: 'generationStatus', topicDraftStatus: 'completed' })
+    void usedPreset
   })
 })

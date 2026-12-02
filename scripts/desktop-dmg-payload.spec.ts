@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process'
-import { mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync, symlinkSync } from 'node:fs'
+import { mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync, symlinkSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { describe, expect, it } from 'vitest'
@@ -15,9 +15,14 @@ describe('DMG shipping payload by build mode', () => {
         const result = spawnSync(process.execPath, [script, mode, app, out], { encoding: 'utf8', timeout: 10_000 })
         expect(result.status, result.stderr).toBe(0)
         expect(readdirSync(out).sort()).toEqual(mode === 'public'
-          ? ['octopus_DSH.app', '安装说明.txt'] : ['octopus_DSH.app', '安装并打开.command', '安装说明.txt'])
+          ? ['octopus_DSH.app', '安装说明.txt', '设置视频工具.command']
+          : ['octopus_DSH.app', '安装并打开.command', '安装说明.txt', '设置视频工具.command'])
         expect(readFileSync(join(out, 'octopus_DSH.app', 'binary'), 'utf8')).toBe('tested app bytes')
+        const setup = join(out, '设置视频工具.command')
+        expect(readFileSync(setup)).toEqual(readFileSync(resolve(import.meta.dirname, 'install-media-runtime.sh')))
+        if (process.platform !== 'win32') expect(statSync(setup).mode & 0o111).toBe(0o111)
         const instructions = readFileSync(join(out, '安装说明.txt'), 'utf8')
+        expect(instructions).toContain('设置视频工具.command')
         if (mode === 'public') expect(instructions).not.toMatch(/xattr|quarantine|已损坏|未.*公证|安装并打开\.command/i)
         else expect(instructions).toContain('xattr -cr')
       }

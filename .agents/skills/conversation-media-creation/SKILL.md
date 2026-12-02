@@ -11,7 +11,7 @@ whenToUse: 用户要做视频、做配音、克隆声音，或把已有片段和
 ## 硬性规则
 
 1. **先提案，后付费。** 说明方法、比例、时长、音色和预计花费。在用户确认前不要调用 `media_create_video`、`media_synthesize_speech` 或 `media_clone_voice`。
-2. **一次一个镜头。** 文生视频用 `media_create_video`。优先 5 秒、768P、16:9。用户给出照片时传入 `imageIds`；两张端点帧用 `imageMode: first_last`，不要和参考图混用。
+2. **一次一个镜头。** 文生视频用 `media_create_video`。默认 MiniMax，优先 5 秒、768P、16:9。用户选择火山方舟时传 `provider: seedance`，支持 480p 或 720p，首尾帧模式的画幅跟随首帧。提案应说明供应商，费用确认前保持该选择。用户给出照片时传入 `imageIds`；两张端点帧用 `imageMode: first_last`，不要和参考图混用。
 3. **配音先选音色。** 系统音色或「我的声音」。克隆样音从会话里的「克隆声音」上传，只接受 mp3、m4a、wav。不要让用户用输入框旁的加号上传声音。用户已经同意并给出产物标识后，先说明克隆费用，确认前不要调用 `media_clone_voice`。
 4. **合成默认替换原音。** `media_compose` 按用户指定顺序拼接。只有用户明确要求时才 `mix: true`。旁白过长时请用户缩短文案或补画面，不要截断或拉伸。
 5. **打开文件不是播放。** 系统打开成功后只说「已请求系统打开文件」。在用户明确确认前，不要声称已观看、已试听或已批准样片。
@@ -20,9 +20,18 @@ whenToUse: 用户要做视频、做配音、克隆声音，或把已有片段和
 ## 工具
 
 - `media_create_video` — 提交一段短视频（付费）。
+- `media_create_image` — 用户确认费用后，用国内 MiniMax Image-01 生成一张可加入工程的图片。
 - `media_synthesize_speech` — 合成配音（付费）。
 - `media_clone_voice` — 从已导入录音克隆音色（付费，需同意）。
 - `media_compose` — 本地拼接片段和旁白。需要用户已安装 FFmpeg 并运行 `scripts/install-media-runtime.sh`。
+
+## 可继续编辑的视频工程
+
+用户要做可修改的成片时，先用 `media_list_project_assets` 查看当前工作区近期开片素材。给出镜头顺序、时长和素材来源，允许用不带 `artifactId`、带 `visualSource: "missing"` 的待补镜头占位标明要补录或生成的素材，禁止在用户确认前提交付费生成。如果已有项目且在底层会话更新，传入 `projectId` 和 `expectedRevision`。保存后告知用户在「作品 → 视频工程」或 **视频工作台** 打开，草稿保存无需付费，素材如需生成仍逐项确认。
+
+## 可选镜头配方
+
+仅当用户主动选择「镜头配方」或 Shotcraft 时，读取 [本地渲染说明](shotcraft/README.md)。本地试用可选定模板主题、镜头和真实截图，生成静帧或 MP4。短视频默认流程不加载模板，也不安装渲染依赖。需要生成新素材时，沿用本技能的媒体供应商和逐项付费确认规则。
 
 ## 样片确认
 

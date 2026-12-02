@@ -43,13 +43,20 @@ function buildValidPayload(base: string): string {
     mkdirSync(resolve(path, '..'), { recursive: true })
     writeFileSync(path, content)
   }
-  for (const name of ['wechat-article-extractor', 'archify', 'conversation-media-creation', 'term-glossary', 'team-orchestration', 'user-own-skill']) {
+  for (const name of ['external-code-review', 'wechat-article-extractor', 'archify', 'conversation-media-creation', 'octopus-shortform-story-gates', 'term-glossary', 'team-orchestration', 'user-own-skill']) {
     file(`${name}/SKILL.md`, `# ${name}\n`)
   }
+  file('external-code-review/SKILL.md', 'desktop_review_codebuddy\n')
   file('wechat-article-extractor/scripts/rate-limit.js', 'export const limit = 8\n')
   mkdirSync(join(skills, 'wechat-article-extractor', 'node_modules', 'fixture-dep'), { recursive: true })
   file('archify/bin/archify.mjs', '#!/usr/bin/env node\n')
   file('conversation-media-creation/SKILL.md', '5. 打开文件不是播放。系统打开成功后只说「已请求系统打开文件」。\n')
+  file('conversation-media-creation/shotcraft/README.md', '# Optional rendering\n')
+  file('conversation-media-creation/shotcraft/LICENSE.txt', 'Apache License\n')
+  file('conversation-media-creation/shotcraft/configure.mjs', 'export {}\n')
+  file('conversation-media-creation/shotcraft/ink-press.json', '{}\n')
+  file('conversation-media-creation/shotcraft/render.mjs', 'export {}\n')
+  file('octopus-shortform-story-gates/SKILL.md', '# 停 → 留 → 代入 → 看完 → 转发\n')
   file('term-glossary/data/glossary.json', '{}\n')
   file('term-glossary/scripts/lookup.mjs', 'export {}\n')
   file('team-orchestration/references/task-spec.md', '# 任务模板\n')
@@ -64,10 +71,20 @@ function runValidator(payloadRoot: string, pin = REAL_PIN): { status: number | n
 }
 
 describe('bundled-skill-files manifest rules', () => {
+  it('has both entry files for every pinned workspace skill', () => {
+    for (const entry of loadSkillPin(REAL_PIN).raw) {
+      if (!('path' in entry) || typeof entry.path !== 'string') continue
+      for (const file of ['SKILL.md', 'package.json']) {
+        const path = resolve(root, entry.path, file)
+        expect(existsSync(path), path).toBe(true)
+      }
+    }
+  })
+
   it('validates the real pin shape and collects every declared requirement', () => {
     const pin = loadSkillPin(REAL_PIN)
     expect(pin.skills.map(skill => skill.name)).toEqual([
-      'wechat-article-extractor', 'archify', 'conversation-media-creation', 'term-glossary', 'team-orchestration',
+      'external-code-review', 'wechat-article-extractor', 'archify', 'conversation-media-creation', 'octopus-shortform-story-gates', 'term-glossary', 'team-orchestration',
     ])
     const byName = new Map(pin.skills.map(skill => [skill.name, skill]))
     expect(byName.get('wechat-article-extractor')?.requirements).toEqual([
@@ -76,6 +93,11 @@ describe('bundled-skill-files manifest rules', () => {
     ])
     expect(byName.get('archify')?.requirements).toEqual([{ kind: 'file', path: 'bin/archify.mjs' }])
     expect(byName.get('conversation-media-creation')?.requirements).toEqual([
+      { kind: 'file', path: 'shotcraft/LICENSE.txt' },
+      { kind: 'file', path: 'shotcraft/README.md' },
+      { kind: 'file', path: 'shotcraft/configure.mjs' },
+      { kind: 'file', path: 'shotcraft/ink-press.json' },
+      { kind: 'file', path: 'shotcraft/render.mjs' },
       { kind: 'text', path: 'SKILL.md', text: '已请求系统打开文件' },
     ])
     expect(byName.get('term-glossary')?.requirements).toEqual([
@@ -152,7 +174,7 @@ describe('verify-desktop-bundled-skills CLI against the real pin', () => {
     const skills = buildValidPayload(base)
     const run = runValidator(skills)
     expect(run.status, run.stderr).toBe(0)
-    expect(run.stdout).toContain('5 bundled skill(s) match desktop-bundled-skills.json requirements')
+    expect(run.stdout).toContain('7 bundled skill(s) match desktop-bundled-skills.json requirements')
     expect(existsSync(join(skills, 'user-own-skill', 'SKILL.md'))).toBe(true)
   })
 
@@ -167,6 +189,7 @@ describe('verify-desktop-bundled-skills CLI against the real pin', () => {
     ['glossary data', 'term-glossary/data/glossary.json', (skills) => { rmSync(join(skills, 'term-glossary', 'data', 'glossary.json')) }],
     ['glossary lookup script', 'term-glossary/scripts/lookup.mjs', (skills) => { rmSync(join(skills, 'term-glossary', 'scripts', 'lookup.mjs')) }],
     ['media required wording', 'conversation-media-creation/SKILL.md', (skills) => { writeFileSync(join(skills, 'conversation-media-creation', 'SKILL.md'), 'no wording\n') }],
+    ['short-video story gates', 'octopus-shortform-story-gates/SKILL.md', (skills) => { rmSync(join(skills, 'octopus-shortform-story-gates', 'SKILL.md')) }],
   ]
   for (const [label, relative, breakPayload] of missingCases) {
     it(`fails with the exact relative path when ${label} is missing`, () => {

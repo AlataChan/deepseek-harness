@@ -9,6 +9,7 @@
   "references": [
     { "path": "../../../vendor/schemastery" },
     { "path": "../../../vendor/cordis" },
+    { "path": "../../api/session-controller/tsconfig.host.json" },
     { "path": "../../core/agent" },
     { "path": "../../core/session" },
     { "path": "../../core/system-prompt" },
@@ -17,6 +18,7 @@
     { "path": "../../interaction/user-questions" },
     { "path": "../../jobs/jobs" },
     { "path": "../../session/session-projection" },
+    { "path": "../../util/atomic-write" },
     { "path": "../../util/brand" },
     { "path": "../../util/home-paths" },
     { "path": "../../util/native-command" }

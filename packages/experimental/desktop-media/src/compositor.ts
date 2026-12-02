@@ -5,6 +5,7 @@
 
 import { stat } from 'node:fs/promises'
 import { isAbsolute } from 'node:path'
+import type { VideoShotCrop } from '@deepseek-ai/dsh-api-session-controller'
 import type { NativeCommandRunner } from '@deepseek-ai/dsh-native-command'
 import { MediaError } from './error.ts'
 import { assertEncodersAvailable, DEFAULT_AUDIO_ENCODER, DEFAULT_VIDEO_ENCODER } from './runtime.ts'
@@ -15,6 +16,46 @@ export interface ComposeClip {
   readonly id: string
   /** Absolute Host-resolved media path. */
   readonly path: string
+  /** Loop a still image for the full requested duration. */
+  readonly still?: boolean
+  /** Maximum time to read this clip, or the exact duration of a still image. */
+  readonly durationSeconds?: number
+  /** Optional aspect crop framing applied at the target resolution. */
+  readonly crop?: VideoShotCrop
+}
+
+/**
+ * Clamp and normalize a shot crop framing setting.
+ * @param crop - focal point and zoom.
+ * @returns sanitized crop parameters.
+ */
+export function normalizeShotCrop(crop: VideoShotCrop): VideoShotCrop {
+  const clamp = (value: number, min: number, max: number): number =>
+    Number.isFinite(value) ? Math.min(max, Math.max(min, value)) : min
+  return {
+    focalX: Number(clamp(crop.focalX, 0, 1).toFixed(4)),
+    focalY: Number(clamp(crop.focalY, 0, 1).toFixed(4)),
+    zoom: Number(clamp(crop.zoom, 1, 4).toFixed(4)),
+  }
+}
+
+/**
+ * Build the FFmpeg scale/crop filter chain shared between preview and export.
+ * @param width - target even frame width.
+ * @param height - target even frame height.
+ * @param crop - optional per-aspect crop focal point and zoom.
+ * @returns FFmpeg video filter segment.
+ */
+export function buildClipFramingFilter(width: number, height: number, crop?: VideoShotCrop): string {
+  if (crop === undefined) {
+    return `scale=${width}:${height}:force_original_aspect_ratio=decrease,`
+      + `pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2`
+  }
+  const { focalX, focalY, zoom } = normalizeShotCrop(crop)
+  const cover = `scale=${width}:${height}:force_original_aspect_ratio=increase`
+  const zoomed = zoom > 1 ? `,scale=trunc(iw*${zoom}/2)*2:trunc(ih*${zoom}/2)*2` : ''
+  const cropExpr = `crop=${width}:${height}:'max(0,min(iw-${width},(iw-${width})*${focalX}))':'max(0,min(ih-${height},(ih-${height})*${focalY}))'`
+  return `${cover}${zoomed},${cropExpr}`
 }
 
 /** Optional narration audio that replaces or mixes with the joined soundtrack. */
@@ -41,6 +82,8 @@ export interface ComposeRequest {
   readonly narration?: ComposeNarration
   /** When true, mix narration with the joined clip audio. Default replaces it. */
   readonly mixOriginalAudio?: boolean
+  /** Fixed frame size for horizontal and vertical project exports. */
+  readonly frameSize?: { readonly width: number; readonly height: number }
   /** Video encoder name. Default {@link DEFAULT_VIDEO_ENCODER}. */
   readonly videoEncoder?: string
   /** Audio encoder name. Default {@link DEFAULT_AUDIO_ENCODER}. */
@@ -116,11 +159,19 @@ export async function composeAudiovisual(request: ComposeRequest): Promise<Compo
   const audioEncoder = request.audioEncoder ?? DEFAULT_AUDIO_ENCODER
   await assertEncodersAvailable(request.binaries.ffmpeg, [videoEncoder, audioEncoder], signal, run)
 
-  const target = await probeMedia(request.binaries.ffprobe, firstClip.path, signal, run)
-  const probes: MediaProbe[] = [target]
-  for (const clip of request.clips.slice(1)) {
-    probes.push(await probeMedia(request.binaries.ffprobe, clip.path, signal, run))
-  }
+  const probes = await Promise.all(request.clips.map(async (clip) => {
+    if (clip.still) {
+      await assertExistingAbsoluteFile(clip.path)
+      if (clip.durationSeconds === undefined || request.frameSize === undefined) {
+        throw new MediaError('probe-invalid', 'A still image needs a duration and output frame size')
+      }
+      return { ...request.frameSize, hasAudio: false, durationSeconds: clip.durationSeconds }
+    }
+    const probe = await probeMedia(request.binaries.ffprobe, clip.path, signal, run)
+    return { ...probe, durationSeconds: Math.min(clip.durationSeconds ?? probe.durationSeconds, probe.durationSeconds) }
+  }))
+  const target = request.frameSize ?? probes[0]
+  if (target === undefined) throw new MediaError('clips-empty', 'Composition requires a clip')
   const width = even(target.width)
   const height = even(target.height)
   const totalDuration = probes.reduce((sum, probe) => sum + probe.durationSeconds, 0)
@@ -143,6 +194,8 @@ export async function composeAudiovisual(request: ComposeRequest): Promise<Compo
 
   const inputs: string[] = []
   for (const clip of request.clips) {
+    if (clip.still) inputs.push('-loop', '1', '-framerate', '30')
+    if (clip.durationSeconds !== undefined) inputs.push('-t', String(clip.durationSeconds))
     inputs.push('-i', clip.path)
   }
   if (request.narration !== undefined) {
@@ -151,9 +204,10 @@ export async function composeAudiovisual(request: ComposeRequest): Promise<Compo
 
   const filters: string[] = []
   for (const [index, probe] of probes.entries()) {
+    const clip = request.clips[index]
+    const framing = buildClipFramingFilter(width, height, clip?.crop)
     filters.push(
-      `[${index}:v]scale=${width}:${height}:force_original_aspect_ratio=decrease,`
-      + `pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2,fps=30,format=yuv420p[v${index}]`,
+      `[${index}:v]${framing},fps=30,format=yuv420p[v${index}]`,
     )
     if (keepJoinedAudio) {
       if (probe.hasAudio) {

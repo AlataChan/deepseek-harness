@@ -1,0 +1,240 @@
+{
+  "formatVersion": 2,
+  "roots": [
+    {
+      "key": "event:media/request",
+      "kind": "event",
+      "event": "media/request",
+      "surface": false,
+      "digest": "97422f2bff2938b46970c76ac8a6d64afb0cf2d7fe020b6363ca106525934b20",
+      "schema": {
+        "root": 0,
+        "nodes": [
+          {
+            "kind": "object",
+            "properties": [
+              {
+                "name": "data",
+                "type": 1,
+                "optional": false
+              },
+              {
+                "name": "ignorable",
+                "type": 22,
+                "optional": true
+              },
+              {
+                "name": "seq",
+                "type": 4,
+                "optional": false
+              },
+              {
+                "name": "time",
+                "type": 4,
+                "optional": false
+              },
+              {
+                "name": "type",
+                "type": 23,
+                "optional": false
+              }
+            ],
+            "indices": []
+          },
+          {
+            "kind": "object",
+            "properties": [
+              {
+                "name": "request",
+                "type": 2,
+                "optional": false
+              },
+              {
+                "name": "version",
+                "type": 21,
+                "optional": false
+              }
+            ],
+            "indices": []
+          },
+          {
+            "kind": "object",
+            "properties": [
+              {
+                "name": "artifactId",
+                "type": 3,
+                "optional": true
+              },
+              {
+                "name": "estimatedYuan",
+                "type": 4,
+                "optional": false
+              },
+              {
+                "name": "failure",
+                "type": 3,
+                "optional": true
+              },
+              {
+                "name": "inputHashes",
+                "type": 5,
+                "optional": false
+              },
+              {
+                "name": "jobId",
+                "type": 3,
+                "optional": true
+              },
+              {
+                "name": "kind",
+                "type": 6,
+                "optional": false
+              },
+              {
+                "name": "label",
+                "type": 3,
+                "optional": false
+              },
+              {
+                "name": "model",
+                "type": 3,
+                "optional": true
+              },
+              {
+                "name": "promptHash",
+                "type": 3,
+                "optional": true
+              },
+              {
+                "name": "providerTaskId",
+                "type": 3,
+                "optional": true
+              },
+              {
+                "name": "requestId",
+                "type": 3,
+                "optional": false
+              },
+              {
+                "name": "seedanceBaseUrl",
+                "type": 3,
+                "optional": true
+              },
+              {
+                "name": "stage",
+                "type": 11,
+                "optional": false
+              },
+              {
+                "name": "stopIntent",
+                "type": 20,
+                "optional": true
+              }
+            ],
+            "indices": []
+          },
+          {
+            "kind": "primitive",
+            "type": "string"
+          },
+          {
+            "kind": "primitive",
+            "type": "number"
+          },
+          {
+            "kind": "array",
+            "element": 3
+          },
+          {
+            "kind": "union",
+            "types": [
+              7,
+              8,
+              9,
+              10
+            ]
+          },
+          {
+            "kind": "literal",
+            "value": "composed"
+          },
+          {
+            "kind": "literal",
+            "value": "import"
+          },
+          {
+            "kind": "literal",
+            "value": "speech"
+          },
+          {
+            "kind": "literal",
+            "value": "video"
+          },
+          {
+            "kind": "union",
+            "types": [
+              7,
+              12,
+              13,
+              14,
+              15,
+              16,
+              17,
+              18,
+              19
+            ]
+          },
+          {
+            "kind": "literal",
+            "value": "approved"
+          },
+          {
+            "kind": "literal",
+            "value": "downloaded"
+          },
+          {
+            "kind": "literal",
+            "value": "failed"
+          },
+          {
+            "kind": "literal",
+            "value": "pending-recovery"
+          },
+          {
+            "kind": "literal",
+            "value": "proposed"
+          },
+          {
+            "kind": "literal",
+            "value": "running"
+          },
+          {
+            "kind": "literal",
+            "value": "stopped"
+          },
+          {
+            "kind": "literal",
+            "value": "submitted"
+          },
+          {
+            "kind": "primitive",
+            "type": "boolean"
+          },
+          {
+            "kind": "literal",
+            "value": 1
+          },
+          {
+            "kind": "literal",
+            "value": true
+          },
+          {
+            "kind": "literal",
+            "value": "media/request"
+          }
+        ]
+      }
+    }
+  ],
+  "types": []
+}

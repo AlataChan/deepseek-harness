@@ -23,6 +23,7 @@ import {
   type SessionCommitAskDataRequest,
   type SessionCommitAskDataValue,
   type SessionImportAskDataSpreadsheetRequest,
+  type SessionPreviewAskDataSourceRequest,
 } from './types.ts'
 
 /**
@@ -108,6 +109,31 @@ export class SessionAskDataController {
     signal.throwIfAborted()
     try {
       return await this.requireAskData().importSample(signal)
+    } catch (error: unknown) {
+      mapAskDataError(error, signal)
+    }
+  }
+
+  /**
+   * Read a bounded schema and sample-row preview for one locally managed source.
+   * @param request - source identity.
+   * @param signal - caller lifetime.
+   * @returns bounded preview, or null when the source has no local preview.
+   */
+  async previewSource(
+    request: SessionPreviewAskDataSourceRequest,
+    signal: AbortSignal,
+  ): Promise<SessionAskDataImportPreview | null> {
+    signal.throwIfAborted()
+    if (typeof request.sourceId !== 'string' || request.sourceId.trim() === '') {
+      throw new RemoteError('gateway/bad-request', 'sourceId must be a non-empty string', {})
+    }
+    try {
+      const preview = await this.requireAskData().previewSource(
+        brandString<AskDataSourceId>(request.sourceId),
+        signal,
+      )
+      return preview ?? null
     } catch (error: unknown) {
       mapAskDataError(error, signal)
     }

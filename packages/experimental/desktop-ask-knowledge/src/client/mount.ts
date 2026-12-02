@@ -18,7 +18,7 @@ import type {} from '@deepseek-ai/dsh-client-ui-workspace/client'
 // Type-only: the fork-owned capabilities-menu slot and its row owner props.
 import type {} from '@deepseek-ai/dsh-experimental-desktop-ask-data/client'
 import { AskKnowledgeDock } from './AskKnowledgeDock.tsx'
-import type { AskKnowledgeDockInjected } from './AskKnowledgeDock.tsx'
+import type { AskKnowledgeDockInjected, AskKnowledgeSelection } from './AskKnowledgeDock.tsx'
 import { KnowledgeCapabilitiesRow } from './KnowledgeCapabilitiesRow.tsx'
 import type { KnowledgeCapabilitiesRowInjected } from './KnowledgeCapabilitiesRow.tsx'
 import { AttachKnowledgeBridge } from './AttachKnowledgeBridge.tsx'
@@ -37,7 +37,10 @@ import { en, zh, type AskKnowledgeKey } from './locales.ts'
 
 export type { AskKnowledgeChipInjected, AskKnowledgeChipProps } from './AskKnowledgeChip.tsx'
 export { AskKnowledgeChip } from './AskKnowledgeChip.tsx'
-export type { AskKnowledgeDockInjected, AskKnowledgeDockProps } from './AskKnowledgeDock.tsx'
+export type {
+  AskKnowledgeDockInjected, AskKnowledgeDockProps, AskKnowledgeSelection,
+  AskKnowledgeSelectionItem, SelectedKnowledgeDocument,
+} from './AskKnowledgeDock.tsx'
 export type {
   KnowledgeCapabilitiesRowInjected, KnowledgeCapabilitiesRowProps,
 } from './KnowledgeCapabilitiesRow.tsx'
@@ -100,7 +103,7 @@ export function apply(ctx: ClientContext): void {
   ctx.inject(['conversation', 'sessions', 'uiWorkspace'], (scope: ClientContext) => {
     let pickerDispose: (() => void) | undefined
     // Documents picked per Session, published to the composer dock.
-    const selection = createSnapshotStore<Record<string, string[] | undefined>>({})
+    const selection = createSnapshotStore<AskKnowledgeSelection>({})
 
     const currentSession = (): ListedSession | undefined => {
       const state = scope.sessions.list.getSnapshot() as {
@@ -115,6 +118,7 @@ export function apply(ctx: ClientContext): void {
     }
 
     const openPanel = (): void => {
+      let lastAttachedSessionId: string | undefined
       pickerDispose = scope.slots.register({
         name: 'conversation.askKnowledge.picker',
         locale: NS,
@@ -126,18 +130,18 @@ export function apply(ctx: ClientContext): void {
               libraryId,
               ...session === undefined ? {} : { sessionId: SessionId(session.id) },
             })
-            if (
-              result.ok
-              && result.value.sessionId !== session?.id
-            ) {
-              scope.uiWorkspace.openSession(SessionId(result.value.sessionId))
+            if (result.ok) {
+              lastAttachedSessionId = result.value.sessionId
+              if (result.value.sessionId !== session?.id) {
+                scope.uiWorkspace.openSession(SessionId(result.value.sessionId))
+              }
             }
             return result
           },
-          rememberSelection: (docs) => {
-            const session = currentSession()
-            if (session !== undefined) {
-              selection.update((draft) => { draft[session.id] = [...docs] })
+          rememberSelection: (docs, sessionId) => {
+            const targetSessionId = sessionId ?? lastAttachedSessionId ?? currentSession()?.id
+            if (targetSessionId !== undefined) {
+              selection.update((draft) => { draft[targetSessionId] = [...docs] })
             }
           },
           close: closePicker,
@@ -157,6 +161,12 @@ export function apply(ctx: ClientContext): void {
       locale: NS,
       inject: (): AskKnowledgeDockInjected => ({
         openPicker,
+        detach: async (sessionId) => {
+          const result = await scope.remote.session.detachAskKnowledge({ sessionId })
+          if (!result.ok) return false
+          selection.update((draft) => { Reflect.deleteProperty(draft, sessionId) })
+          return true
+        },
         hooks: { askKnowledgeSelection: selection },
       }),
     }, AskKnowledgeDock)
@@ -239,7 +249,7 @@ function remotesOf(ctx: ClientContext): LibrarySettingsRemotes & LibraryPickerRe
       return result.ok && result.value !== undefined
         ? { ok: true, value: result.value.documentPaths.map(path => ({ id: path, libraryId,
           filename: path, originalAvailable: false, searchable: true, status: 'retained' as const })) }
-        : { ok: false }
+        : { ok: false, ...result.error === undefined ? {} : { error: result.error } }
     },
     listLibraryDocuments: async (libraryId) => {
       const result = await session.askKnowledgeListDocuments({ libraryId })

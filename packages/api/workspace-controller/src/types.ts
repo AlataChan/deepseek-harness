@@ -44,6 +44,11 @@ declare module '@deepseek-ai/dsh-typert-protocol' {
       readonly sessionId: SessionId
       readonly activity: readonly SessionActivity[]
     }
+    /** The Session is referenced by an active owner and cannot be archived. */
+    'workspace/session-protected': {
+      readonly sessionId: SessionId
+      readonly reason: string
+    }
     /** The Session or its anchor is not in the Workspace's manual order. */
     'workspace/move-invalid': {
       readonly workspaceId: WorkspaceId

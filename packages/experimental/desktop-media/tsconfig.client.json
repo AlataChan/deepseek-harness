@@ -6,6 +6,8 @@
   },
   "include": [
     "src/client",
+    "src/caption-utils.ts",
+    "src/seedance-route.ts",
     "src/css-modules.d.ts"
   ],
   "references": [

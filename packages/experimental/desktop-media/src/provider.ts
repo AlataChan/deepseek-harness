@@ -5,7 +5,7 @@
  */
 
 import { randomUUID } from 'node:crypto'
-import { writeFile } from 'node:fs/promises'
+import { rename, rm, writeFile } from 'node:fs/promises'
 import { isAbsolute } from 'node:path'
 import { credentialRef, type CredentialRef, type ResolvedCredential } from '@deepseek-ai/dsh-credentials'
 import { MediaError } from './error.ts'
@@ -38,7 +38,7 @@ export interface MinimaxTransport {
 
 /** One still sent with a video create. */
 export interface VideoImageInput {
-  /** MiniMax image role. Reference and first/last-frame are exclusive. */
+  /** Reference or endpoint role, encoded using the selected provider’s vocabulary. */
   readonly role: 'reference' | 'first_frame' | 'last_frame'
   /** Declared MIME for the data URL. */
   readonly mediaType: 'image/png' | 'image/jpeg' | 'image/webp'
@@ -174,6 +174,29 @@ export function createCloneVoiceId(randomId: () => string = randomUUID): string 
     throw new MediaError('provider-invalid', 'generated voice_id failed MiniMax grammar')
   }
   return voiceId
+}
+
+/** Generate one still with the verified domestic Image-01 route.
+ * @param transport - authenticated domestic MiniMax transport.
+ * @param prompt - approved still description.
+ * @param ratio - approved image aspect ratio.
+ * @param signal - caller lifetime.
+ * @returns signed URL for immediate download.
+ */
+export async function createImage(
+  transport: MinimaxTransport, prompt: string, ratio: string, signal: AbortSignal,
+): Promise<string> {
+  const doc = await jsonRequest(transport, 'POST', '/v1/image_generation', {
+    model: 'image-01', prompt, aspect_ratio: ratio, response_format: 'url', n: 1,
+  }, signal)
+  assertBaseResp(doc)
+  const data = doc.data
+  const urls = typeof data === 'object' && data !== null && 'image_urls' in data ? data.image_urls : undefined
+  const url: unknown = Array.isArray(urls) && urls.length === 1 ? urls[0] : undefined
+  if (typeof url !== 'string' || !url.startsWith('https://')) {
+    throw new MediaError('provider-invalid', 'MiniMax did not return a single HTTPS image URL')
+  }
+  return url
 }
 
 /**
@@ -412,37 +435,60 @@ export async function cloneVoice(
 
 /**
  * Download one provider file to an absolute path. The URL is not copied into errors.
- * @param transport - authenticated transport.
+ * @param transport - HTTP implementation. Credentials are not sent to the CDN.
  * @param url - time-limited provider URL.
  * @param destPath - absolute output path.
  * @param signal - caller lifetime.
  */
 export async function downloadProviderFile(
-  transport: MinimaxTransport,
+  transport: Pick<MinimaxTransport, 'fetch'>,
   url: string,
   destPath: string,
   signal: AbortSignal,
 ): Promise<void> {
-  if (!/^https?:\/\//i.test(url)) {
-    throw new MediaError('provider-invalid', 'download accepts only an http(s) URL')
+  if (!/^https:\/\//iu.test(url)) {
+    throw new MediaError('provider-invalid', 'download accepts only an HTTPS URL')
   }
   if (!isAbsolute(destPath)) {
     throw new MediaError('path-not-absolute', 'download requires an absolute filesystem path')
   }
   let response: Response
   try {
-    response = await transport.fetch(url, { signal })
+    response = await transport.fetch(url, { signal, redirect: 'error' })
   } catch {
     throw new MediaError('provider-http', 'provider download failed')
   }
   if (!response.ok) {
     throw new MediaError('provider-http', `provider download HTTP ${response.status}`)
   }
-  const bytes = Buffer.from(await response.arrayBuffer())
-  if (bytes.byteLength === 0) {
-    throw new MediaError('provider-invalid', 'provider download returned an empty body')
+  const ceiling = 128 * 1024 * 1024
+  const reader = response.body?.getReader()
+  if (reader === undefined) throw new MediaError('provider-invalid', 'provider download returned an empty body')
+  const temporary = destPath + '.' + randomUUID() + '.part'
+  try {
+    await writeFile(temporary, async function* () {
+      let size = 0
+      for (;;) {
+        signal.throwIfAborted()
+        const part = await reader.read()
+        if (part.done) break
+        size += part.value.byteLength
+        if (size > ceiling) throw new MediaError('provider-invalid', 'provider download exceeds the media limit')
+        yield part.value
+      }
+      if (size === 0) throw new MediaError('provider-invalid', 'provider download returned an empty body')
+    }(), { mode: 0o600, flag: 'wx', signal })
+    signal.throwIfAborted()
+    await rename(temporary, destPath)
+  } finally {
+    try {
+      await reader.cancel()
+    } catch (error) {
+      // A failed stream already rejects the write and has no bytes to drain.
+      void error
+    }
+    await rm(temporary, { force: true })
   }
-  await writeFile(destPath, bytes)
 }
 
 /**
@@ -537,6 +583,7 @@ async function jsonRequest(
       method,
       headers,
       signal,
+      redirect: 'error',
       ...payload === undefined ? {} : { body: payload },
     })
   } catch {

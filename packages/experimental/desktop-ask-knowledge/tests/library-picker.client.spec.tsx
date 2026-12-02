@@ -167,9 +167,9 @@ describe('ask-knowledge picker', () => {
   it('shows the upload panel from the create control without an accept attribute', async () => {
     const { view } = renderPicker()
     await waitFor(() => {
-      expect(view.getByText('制度 A')).toBeTruthy()
+      expect(view.getByRole('button', { name: '制度 A' })).toBeTruthy()
     })
-    view.getByRole('button', { name: '+ 新建知识库' }).click()
+    fireEvent.click(view.getByRole('button', { name: '+ 新建知识库' }))
     await waitFor(() => {
       expect(view.getByText('上传本地文档')).toBeTruthy()
     })
@@ -183,24 +183,24 @@ describe('ask-knowledge picker', () => {
     const close = vi.fn()
     const { view } = renderPicker({ close })
     await waitFor(() => {
-      expect(view.getByText('制度 A')).toBeTruthy()
+      expect(view.getByRole('button', { name: '制度 A' })).toBeTruthy()
     })
-    view.getByRole('button', { name: '关闭知识库' }).click()
+    fireEvent.click(view.getByRole('button', { name: '关闭知识库' }))
     expect(close).toHaveBeenCalledTimes(1)
-    view.getByRole('button', { name: '+ 新建知识库' }).click()
+    fireEvent.click(view.getByRole('button', { name: '+ 新建知识库' }))
     await waitFor(() => {
       expect(view.getByText('上传本地文档')).toBeTruthy()
     })
-    view.getByRole('button', { name: '关闭知识库' }).click()
+    fireEvent.click(view.getByRole('button', { name: '关闭知识库' }))
     expect(close).toHaveBeenCalledTimes(2)
   })
 
   it('toasts when the upload picker closes without a File', async () => {
     const { view } = renderPicker()
     await waitFor(() => {
-      expect(view.getByText('制度 A')).toBeTruthy()
+      expect(view.getByRole('button', { name: '制度 A' })).toBeTruthy()
     })
-    view.getByRole('button', { name: '+ 新建知识库' }).click()
+    fireEvent.click(view.getByRole('button', { name: '+ 新建知识库' }))
     await waitFor(() => {
       expect(fileInput(view)).toBeTruthy()
     })
@@ -214,9 +214,9 @@ describe('ask-knowledge picker', () => {
     const beginIngest = vi.fn(async () => ({ ok: true as const, value: 'h1' }))
     const { view } = renderPicker({ beginIngest })
     await waitFor(() => {
-      expect(view.getByText('制度 A')).toBeTruthy()
+      expect(view.getByRole('button', { name: '制度 A' })).toBeTruthy()
     })
-    view.getByRole('button', { name: '+ 新建知识库' }).click()
+    fireEvent.click(view.getByRole('button', { name: '+ 新建知识库' }))
     await waitFor(() => {
       expect(fileInput(view)).toBeTruthy()
     })
@@ -231,9 +231,9 @@ describe('ask-knowledge picker', () => {
     const beginIngest = vi.fn(async () => ({ ok: true as const, value: 'h1' }))
     const { view } = renderPicker({ beginIngest })
     await waitFor(() => {
-      expect(view.getByText('制度 A')).toBeTruthy()
+      expect(view.getByRole('button', { name: '制度 A' })).toBeTruthy()
     })
-    view.getByRole('button', { name: '+ 新建知识库' }).click()
+    fireEvent.click(view.getByRole('button', { name: '+ 新建知识库' }))
     await waitFor(() => {
       expect(fileInput(view)).toBeTruthy()
     })
@@ -250,9 +250,9 @@ describe('ask-knowledge picker', () => {
     const beginIngest = vi.fn(async () => ({ ok: true as const, value: 'h1' }))
     const { view } = renderPicker({ beginIngest })
     await waitFor(() => {
-      expect(view.getByText('制度 A')).toBeTruthy()
+      expect(view.getByRole('button', { name: '制度 A' })).toBeTruthy()
     })
-    view.getByRole('button', { name: '+ 新建知识库' }).click()
+    fireEvent.click(view.getByRole('button', { name: '+ 新建知识库' }))
     await waitFor(() => {
       expect(fileInput(view)).toBeTruthy()
     })
@@ -275,12 +275,12 @@ describe('ask-knowledge picker', () => {
     })
     expect(view.container.getAttribute('role')).toBe('dialog')
     expect(view.getByRole('heading', { name: '选一个知识库' })).toBeTruthy()
-    view.getByText('规则').click()
+    fireEvent.click(view.getByRole('button', { name: '规则' }))
     expect(view.getByText('问数据是这一次问一张表，问完锁在这个会话。')).toBeTruthy()
     expect(view.getByText('知识库是问一套会变厚的材料，换会话还能用。')).toBeTruthy()
     expect(view.getByText('挂上库不是换成另一种助理，默认仍是标准模式，只是多了检索工具。')).toBeTruthy()
     expect(view.getByText('点库名挂到这个会话。点添加文档，往这个库再放一份材料。点删除，从名单去掉。')).toBeTruthy()
-    expect(view.getAllByText('制度 A').length).toBeGreaterThan(0)
+    expect(view.getByRole('button', { name: '制度 A' })).toBeTruthy()
     expect(view.getByText('文档库')).toBeTruthy()
   })
 
@@ -346,7 +346,7 @@ describe('ask-knowledge picker', () => {
     expect(view.getByRole('button', { name: '+ 新建知识库' })).toBeTruthy()
   })
 
-  it('lists library documents and hangs the chosen ones', async () => {
+  it('lists library documents, honestly describes focus selection, and attaches with remembered docs', async () => {
     const attach = vi.fn(async () => ({ ok: true as const }))
     const rememberSelection = vi.fn()
     const close = vi.fn()
@@ -357,15 +357,14 @@ describe('ask-knowledge picker', () => {
       listLibraryDocuments: async () => ({ ok: true, value: ['raw/制度.md', 'raw/会议.md'] }),
     })
     await waitFor(() => {
-      expect(view.getByRole('button', { name: '制度 A' })).toBeTruthy()
-    })
-    fireEvent.click(view.getByText('从库中选文件'))
-    await waitFor(() => {
       expect(view.getByText('制度')).toBeTruthy()
     })
     expect(view.getByText('会议')).toBeTruthy()
+    // Switch to focus-documents tab and verify honest retrieval-scope note.
+    fireEvent.click(view.getByRole('tab', { name: '标记重点文档' }))
+    expect(view.getByText(zh['picker.selectHint'])).toBeTruthy()
     fireEvent.click(view.getAllByRole('checkbox')[0]!)
-    fireEvent.click(view.getByText('挂载所选文档'))
+    fireEvent.click(view.getByRole('button', { name: '挂载知识库并标记 1 篇' }))
     await waitFor(() => {
       expect(attach).toHaveBeenCalledWith('1')
     })
@@ -373,7 +372,7 @@ describe('ask-knowledge picker', () => {
     expect(close).toHaveBeenCalled()
   })
 
-  it('hangs the whole library without recording documents', async () => {
+  it('hangs the whole library in one click without recording focused documents', async () => {
     const attach = vi.fn(async () => ({ ok: true as const }))
     const rememberSelection = vi.fn()
     const { view } = renderPicker({
@@ -382,47 +381,289 @@ describe('ask-knowledge picker', () => {
       listLibraryDocuments: async () => ({ ok: true, value: ['raw/制度.md'] }),
     })
     await waitFor(() => {
-      expect(view.getByRole('button', { name: '制度 A' })).toBeTruthy()
-    })
-    fireEvent.click(view.getByText('从库中选文件'))
-    await waitFor(() => {
       expect(view.getByText('制度')).toBeTruthy()
     })
-    fireEvent.click(view.getByText('挂载整个库'))
+    fireEvent.click(view.getByRole('button', { name: '挂载整个知识库（1 篇）' }))
     await waitFor(() => {
       expect(rememberSelection).toHaveBeenCalledWith([])
     })
     expect(attach).toHaveBeenCalledWith('1')
   })
 
-  it('returns to the library list when documents cannot be read', async () => {
+  it('reports document load failures in the right pane without losing library selection', async () => {
     const { view } = renderPicker({
       listLibraryDocuments: async () => ({ ok: false, error: { message: '读不到' } }),
     })
     await waitFor(() => {
-      expect(view.getByRole('button', { name: '制度 A' })).toBeTruthy()
-    })
-    fireEvent.click(view.getByText('从库中选文件'))
-    await waitFor(() => {
       expect(view.getByText('读不到')).toBeTruthy()
     })
-    expect(view.getByText('从库中选文件')).toBeTruthy()
+    expect(view.getByRole('button', { name: '制度 A' })).toBeTruthy()
   })
 
-  it('reports an empty library in the document phase', async () => {
+  it('reports an empty library in the document pane', async () => {
     const { view } = renderPicker({
       listLibraryDocuments: async () => ({ ok: true, value: [] }),
     })
-    await waitFor(() => {
-      expect(view.getByRole('button', { name: '制度 A' })).toBeTruthy()
-    })
-    fireEvent.click(view.getByText('从库中选文件'))
     await waitFor(() => {
       expect(view.getByText('这个库还没有文档。先添加文档，或直接挂整个库。')).toBeTruthy()
     })
   })
 
-  it('lists libraries on the settings page and can remove one', async () => {
+  it('uses modern listDocuments with original names, actual searchability, lifecycle statuses, and independent duplicate selection', async () => {
+    const legacyList = vi.fn(async () => ({ ok: true as const, value: ['doc-internal-uuid.md'] }))
+    const attach = vi.fn(async () => ({ ok: true as const, value: { sessionId: 's-modern' } }))
+    const rememberSelection = vi.fn()
+    const { view } = renderPicker({
+      attach,
+      rememberSelection,
+      listLibraryDocuments: legacyList,
+      listDocuments: async () => ({
+        ok: true,
+        value: [
+          {
+            id: 'doc-dup-1',
+            libraryId: '1',
+            filename: '季度复盘.md',
+            originalAvailable: true,
+            searchable: true,
+            status: 'paused',
+            stage: 'awaiting_approval',
+          },
+          {
+            id: 'doc-dup-2',
+            libraryId: '1',
+            filename: '季度复盘.md',
+            originalAvailable: true,
+            searchable: false,
+            status: 'active',
+            stage: 'conversion',
+          },
+          {
+            id: 'doc-failed',
+            libraryId: '1',
+            filename: '扫描件.pdf',
+            originalAvailable: true,
+            searchable: false,
+            status: 'failed',
+            stage: 'conversion',
+          },
+        ],
+      }),
+    })
+    await waitFor(() => {
+      expect(view.getAllByText('季度复盘.md')).toHaveLength(2)
+    })
+    expect(legacyList).not.toHaveBeenCalled()
+    expect(view.container.textContent).not.toContain('doc-dup-1')
+    expect(view.container.textContent).not.toContain('doc-internal-uuid')
+
+    const rows = view.getAllByRole('listitem')
+    expect(rows).toHaveLength(3)
+    expect(within(rows[0]!).getByText(zh['picker.docSearchable'])).toBeTruthy()
+    expect(within(rows[0]!).getByText(zh['docs.statusAwaitingApproval'])).toBeTruthy()
+    expect(within(rows[0]!).getByText('MD')).toBeTruthy()
+
+    // Pending converting document is not labeled searchable.
+    expect(within(rows[1]!).queryByText(zh['picker.docSearchable'])).toBeNull()
+    expect(within(rows[1]!).getByText(zh['docs.statusConverting'])).toBeTruthy()
+
+    // Failed non-searchable PDF is not labeled searchable.
+    expect(within(rows[2]!).queryByText(zh['picker.docSearchable'])).toBeNull()
+    expect(within(rows[2]!).getByText(zh['docs.statusFailed'])).toBeTruthy()
+    expect(within(rows[2]!).getByText('PDF')).toBeTruthy()
+
+    // Switch to focus mode and verify duplicate original filenames toggle independently.
+    fireEvent.click(view.getByRole('tab', { name: '标记重点文档' }))
+    const checkboxes = view.getAllByRole('checkbox') as HTMLInputElement[]
+    fireEvent.click(checkboxes[1]!)
+    expect(checkboxes[0]!.checked).toBe(false)
+    expect(checkboxes[1]!.checked).toBe(true)
+
+    fireEvent.click(checkboxes[0]!)
+    expect(checkboxes[0]!.checked).toBe(true)
+    expect(checkboxes[1]!.checked).toBe(true)
+
+    fireEvent.click(checkboxes[1]!)
+    expect(checkboxes[0]!.checked).toBe(true)
+    expect(checkboxes[1]!.checked).toBe(false)
+
+    fireEvent.click(checkboxes[1]!)
+    fireEvent.click(view.getByRole('button', { name: '挂载知识库并标记 2 篇' }))
+    await waitFor(() => {
+      expect(attach).toHaveBeenCalledWith('1')
+      expect(rememberSelection).toHaveBeenCalledWith(
+        [
+          { id: 'doc-dup-1', name: '季度复盘.md' },
+          { id: 'doc-dup-2', name: '季度复盘.md' },
+        ],
+        's-modern',
+      )
+    })
+  })
+
+  it('maps every modern document lifecycle state, fallback filename, and modern load failure honestly', async () => {
+    const { view } = renderPicker({
+      listDocuments: async () => ({
+        ok: true,
+        value: [
+          { id: 'd-chunk', filename: '分块中.md', originalAvailable: true, searchable: false, status: 'queued', stage: 'chunking' },
+          { id: 'd-enrich', filename: '提取中.md', originalAvailable: true, searchable: true, status: 'active', stage: 'enriching' },
+          { id: 'd-paused', filename: '暂停中.md', originalAvailable: true, searchable: false, status: 'paused', stage: 'paused' },
+          { id: 'd-done', filename: '已完成.md', originalAvailable: true, searchable: true, status: 'completed', wikiReady: true },
+          { id: 'd-incomplete', filename: '待核验.md', originalAvailable: true, searchable: true, status: 'completed', wikiReady: false },
+          { id: 'd-cancelled', filename: '已取消.md', originalAvailable: true, searchable: false, status: 'cancelled' },
+          { id: 'd-saved', filename: '仅保存.md', originalAvailable: true, searchable: false, status: 'retained' },
+          { id: 'd-missing', filename: '缺失件.md', originalAvailable: false, searchable: false, status: 'retained' },
+          { id: 'raw/旧制度.md', filename: 'raw/旧制度.md', originalAvailable: false, searchable: true, status: 'retained' },
+          { id: 'raw/无名.md', filename: '   ', originalAvailable: true, searchable: true, status: 'retained' },
+        ],
+      }),
+    })
+    await waitFor(() => {
+      expect(view.getByText('分块中.md')).toBeTruthy()
+    })
+    const rows = view.getAllByRole('listitem')
+    expect(within(rows[0]!).getByText(zh['docs.statusChunking'])).toBeTruthy()
+    expect(within(rows[0]!).queryByText(zh['picker.docSearchable'])).toBeNull()
+    expect(within(rows[1]!).getByText(zh['docs.statusEnriching'])).toBeTruthy()
+    expect(within(rows[1]!).getByText(zh['picker.docSearchable'])).toBeTruthy()
+    expect(within(rows[2]!).getByText(zh['docs.statusPaused'])).toBeTruthy()
+    expect(within(rows[2]!).queryByText(zh['picker.docSearchable'])).toBeNull()
+    expect(within(rows[3]!).getByText(zh['docs.statusCompleted'])).toBeTruthy()
+    expect(within(rows[4]!).getByText(zh['docs.statusWikiIncomplete'])).toBeTruthy()
+    expect(within(rows[5]!).getByText(zh['docs.statusCancelled'])).toBeTruthy()
+    expect(within(rows[6]!).getByText(zh['docs.originalSaved'])).toBeTruthy()
+    expect(within(rows[6]!).queryByText(zh['picker.docSearchable'])).toBeNull()
+    expect(within(rows[7]!).getByText(zh['docs.originalUnavailable'])).toBeTruthy()
+    expect(within(rows[7]!).queryByText(zh['picker.docSearchable'])).toBeNull()
+    expect(within(rows[8]!).getByText('旧制度')).toBeTruthy()
+    expect(within(rows[8]!).getByText(zh['picker.docSearchable'])).toBeTruthy()
+    expect(within(rows[9]!).getByText('无名')).toBeTruthy()
+    view.unmount()
+
+    const failed = renderPicker({
+      listDocuments: async () => ({ ok: false, error: { message: '现代列表失败' } }),
+    }).view
+    await waitFor(() => {
+      expect(failed.getByText('现代列表失败')).toBeTruthy()
+    })
+    failed.unmount()
+
+    const fallbackFailed = renderPicker({
+      listDocuments: async () => ({ ok: false }),
+    }).view
+    await waitFor(() => {
+      expect(fallbackFailed.getByText(zh['error.docsFailed'])).toBeTruthy()
+    })
+  })
+
+  it('searches libraries and renames one via the portaled overflow menu', async () => {
+    const renameLibrary = vi.fn(async () => ({ ok: true as const }))
+    const { view } = renderPicker({
+      renameLibrary,
+      listLibraries: async () => ({
+        ok: true,
+        value: [
+          { id: '1', displayName: '华东政策库', documentCount: 2 },
+          { id: '2', displayName: '志愿者手册', documentCount: 1 },
+        ],
+      }),
+    })
+    await waitFor(() => {
+      expect(view.getByRole('button', { name: '华东政策库' })).toBeTruthy()
+    })
+    const search = view.getByLabelText(zh['picker.searchPlaceholder'])
+    fireEvent.change(search, { target: { value: '志愿者' } })
+    expect(view.queryByRole('button', { name: '华东政策库' })).toBeNull()
+    expect(view.getByRole('button', { name: '志愿者手册' })).toBeTruthy()
+    fireEvent.change(search, { target: { value: '不存在' } })
+    expect(view.getByText(zh['picker.noMatches'])).toBeTruthy()
+    fireEvent.change(search, { target: { value: '' } })
+
+    fireEvent.click(view.getByRole('button', { name: '更多操作: 华东政策库' }))
+    const menuItem = await waitFor(() => {
+      const item = document.body.querySelector('[role="menuitem"]')
+      expect(item).toBeTruthy()
+      return [...document.body.querySelectorAll('[role="menuitem"]')].find(el => el.textContent?.includes('重命名知识库'))
+    })
+    expect(menuItem).toBeTruthy()
+    fireEvent.click(menuItem!)
+    const input = view.getByLabelText(zh['picker.renamePlaceholder'])
+    fireEvent.change(input, { target: { value: '华东合规资料库' } })
+    fireEvent.click(view.getByRole('button', { name: zh['picker.renameSave'] }))
+    await waitFor(() => {
+      expect(renameLibrary).toHaveBeenCalledWith('1', '华东合规资料库')
+      expect(view.getByRole('button', { name: '华东合规资料库' })).toBeTruthy()
+    })
+  })
+
+  it('resets focus markers across menu actions, clears markers on upload/skip, and deduplicates pending attach clicks', async () => {
+    const rememberSelection = vi.fn()
+    const attachDeferred = Promise.withResolvers<{ ok: true; value: { sessionId: string } }>()
+    const attach = vi.fn(() => attachDeferred.promise)
+    const { view } = renderPicker({
+      attach,
+      rememberSelection,
+      listLibraries: async () => ({
+        ok: true,
+        value: [
+          { id: 'lib-a', displayName: '库 A', documentCount: 2 },
+          { id: 'lib-b', displayName: '库 B', documentCount: 1 },
+        ],
+      }),
+      listLibraryDocuments: async id => ({
+        ok: true,
+        value: id === 'lib-a' ? ['raw/a1.md', 'raw/a2.md'] : ['raw/b1.md'],
+      }),
+    })
+    await waitFor(() => {
+      expect(view.getByText('a1')).toBeTruthy()
+    })
+    // Select focus markers on Library A.
+    fireEvent.click(view.getByRole('tab', { name: '标记重点文档' }))
+    fireEvent.click(view.getAllByRole('checkbox')[0]!)
+    expect(view.getByRole('button', { name: '挂载知识库并标记 1 篇' })).toBeTruthy()
+
+    // Trigger Rename on Library B from its overflow menu: focus markers from A must reset.
+    fireEvent.click(view.getByRole('button', { name: '更多操作: 库 B' }))
+    const renameItem = await waitFor(() => {
+      const found = [...document.body.querySelectorAll('[role="menuitem"]')].find(el => el.textContent?.includes('重命名知识库'))
+      expect(found).toBeTruthy()
+      return found!
+    })
+    fireEvent.click(renameItem)
+    await waitFor(() => {
+      expect(view.getByText('b1')).toBeTruthy()
+    })
+    // Back to whole-library default on Library B (no leaked A marker).
+    const attachBtn = view.getByRole('button', { name: '挂载整个知识库（1 篇）' })
+    fireEvent.click(attachBtn)
+    fireEvent.click(attachBtn)
+    expect(attach).toHaveBeenCalledTimes(1)
+    expect(attach).toHaveBeenCalledWith('lib-b')
+    attachDeferred.resolve({ ok: true, value: { sessionId: 's-target' } })
+    await waitFor(() => {
+      expect(rememberSelection).toHaveBeenCalledWith([], 's-target')
+    })
+    view.unmount()
+
+    // Upload-skip also clears markers on the attached session.
+    const skipRemember = vi.fn()
+    const skipView = renderPicker({
+      attach: async () => ({ ok: true, value: { sessionId: 's-skip' } }),
+      rememberSelection: skipRemember,
+    }).view
+    await waitFor(() => {
+      expect(skipView.getByRole('button', { name: '制度 A' })).toBeTruthy()
+    })
+    fireEvent.click(skipView.getByRole('button', { name: '+ 新建知识库' }))
+    fireEvent.click(await skipView.findByRole('button', { name: '先空着，直接提问' }))
+    await waitFor(() => {
+      expect(skipRemember).toHaveBeenCalledWith([], 's-skip')
+    })
+  })
+
+  it('lists libraries on the settings page and can remove one via the overflow menu', async () => {
     const removeLibrary = vi.fn(async () => ({ ok: true as const }))
     const view = render(
       <LibrarySettingsSection
@@ -433,10 +674,17 @@ describe('ask-knowledge picker', () => {
     )
     await waitFor(() => {
       expect(view.getByText('我的知识库')).toBeTruthy()
+      expect(view.getByRole('button', { name: /制度 A/ })).toBeTruthy()
     })
     expect(view.getByText('文档库')).toBeTruthy()
     expect(view.getByText('2 篇')).toBeTruthy()
-    view.getByRole('button', { name: '从名单移除' }).click()
+    fireEvent.click(view.getByRole('button', { name: zh['settings.moreActions'] }))
+    const removeItem = await waitFor(() => {
+      const found = [...document.body.querySelectorAll('[role="menuitem"]')].find(el => el.textContent?.includes('从名单移除'))
+      expect(found).toBeTruthy()
+      return found!
+    })
+    fireEvent.click(removeItem)
     await waitFor(() => {
       expect(removeLibrary).toHaveBeenCalledWith('1')
     })
@@ -463,13 +711,13 @@ describe('ask-knowledge picker', () => {
     resolveList?.({ ok: true, value: [{ id: '1', displayName: '迟到' }] })
     const view = renderPicker({ attach, close }).view
     await waitFor(() => {
-      expect(view.getByText('制度 A')).toBeTruthy()
+      expect(view.getByRole('button', { name: '制度 A' })).toBeTruthy()
     })
-    view.getByText('制度 A').click()
+    fireEvent.click(view.getByRole('button', { name: /挂载整个知识库/ }))
     await waitFor(() => {
       expect(view.getByText('挂不上')).toBeTruthy()
     })
-    view.getByRole('button', { name: '+ 新建知识库' }).click()
+    fireEvent.click(view.getByRole('button', { name: '+ 新建知识库' }))
     await waitFor(() => {
       expect(view.getByText('上传本地文档')).toBeTruthy()
       expect(view.getByText('选一份文档写进这个知识库。可以用 .md、.txt、.html、.pdf、.docx、.csv、.json、.xlsx。表格更适合走问数据。')).toBeTruthy()
@@ -488,12 +736,12 @@ describe('ask-knowledge picker', () => {
     await waitFor(() => {
       expect(createFail.getByRole('button', { name: '+ 新建知识库' })).toBeTruthy()
     })
-    createFail.getByRole('button', { name: '+ 新建知识库' }).click()
+    fireEvent.click(createFail.getByRole('button', { name: '+ 新建知识库' }))
     await waitFor(() => {
       expect(createFail.getByRole('button', { name: '先空着，直接提问' })).toBeTruthy()
     })
     expect(createLibrary).not.toHaveBeenCalled()
-    createFail.getByRole('button', { name: '先空着，直接提问' }).click()
+    fireEvent.click(createFail.getByRole('button', { name: '先空着，直接提问' }))
     await waitFor(() => {
       expect(createFail.getByText('建不了')).toBeTruthy()
       expect(createFail.getByRole('button', { name: '+ 新建知识库' })).toBeTruthy()
@@ -504,17 +752,17 @@ describe('ask-knowledge picker', () => {
       attach: async () => ({ ok: false }),
     }).view
     await waitFor(() => {
-      expect(createEmpty.getByText('制度 A')).toBeTruthy()
+      expect(createEmpty.getByRole('button', { name: '制度 A' })).toBeTruthy()
     })
-    createEmpty.getByRole('button', { name: '+ 新建知识库' }).click()
+    fireEvent.click(createEmpty.getByRole('button', { name: '+ 新建知识库' }))
     await waitFor(() => {
       expect(createEmpty.getByRole('button', { name: '先空着，直接提问' })).toBeTruthy()
     })
-    createEmpty.getByRole('button', { name: '先空着，直接提问' }).click()
+    fireEvent.click(createEmpty.getByRole('button', { name: '先空着，直接提问' }))
     await waitFor(() => {
       expect(createEmpty.getByText('还没有 API Key')).toBeTruthy()
     })
-    createEmpty.getByText('制度 A').click()
+    fireEvent.click(createEmpty.getByRole('button', { name: /挂载整个知识库/ }))
     await waitFor(() => {
       expect(createEmpty.getByText('先在上方挂上一个知识库。')).toBeTruthy()
     })
@@ -539,9 +787,9 @@ describe('ask-knowledge picker', () => {
       finishIngest,
     })
     await waitFor(() => {
-      expect(view.getByText('制度 A')).toBeTruthy()
+      expect(view.getByRole('button', { name: '制度 A' })).toBeTruthy()
     })
-    view.getByRole('button', { name: '+ 新建知识库' }).click()
+    fireEvent.click(view.getByRole('button', { name: '+ 新建知识库' }))
     expect(createLibrary).not.toHaveBeenCalled()
     await waitFor(() => {
       expect(view.getByText('选择本地文档')).toBeTruthy()
@@ -574,9 +822,9 @@ describe('ask-knowledge picker', () => {
       renameLibrary: stemlessRename,
     }).view
     await waitFor(() => {
-      expect(stemless.getByText('制度 A')).toBeTruthy()
+      expect(stemless.getByRole('button', { name: '制度 A' })).toBeTruthy()
     })
-    stemless.getByRole('button', { name: '+ 新建知识库' }).click()
+    fireEvent.click(stemless.getByRole('button', { name: '+ 新建知识库' }))
     await changeFile(stemless, new File([new Uint8Array([97])], '.md', { type: 'text/markdown' }))
     await waitFor(() => {
       expect(stemlessRename).toHaveBeenCalledWith('2', '未命名知识库')
@@ -590,9 +838,9 @@ describe('ask-knowledge picker', () => {
     }))
     const { view } = renderPicker({ finishIngest })
     await waitFor(() => {
-      expect(view.getByText('制度 A')).toBeTruthy()
+      expect(view.getByRole('button', { name: '制度 A' })).toBeTruthy()
     })
-    view.getByRole('button', { name: '+ 新建知识库' }).click()
+    fireEvent.click(view.getByRole('button', { name: '+ 新建知识库' }))
     await changeFile(view, new File([new Uint8Array([97])], '意见.pdf', { type: 'application/pdf' }))
     await waitFor(() => {
       expect(finishIngest).toHaveBeenCalled()
@@ -610,9 +858,9 @@ describe('ask-knowledge picker', () => {
     }))
     const { view, remotes } = renderPicker({ createLibrary })
     await waitFor(() => {
-      expect(view.getByText('制度 A')).toBeTruthy()
+      expect(view.getByRole('button', { name: '制度 A' })).toBeTruthy()
     })
-    view.getByRole('button', { name: '+ 新建知识库' }).click()
+    fireEvent.click(view.getByRole('button', { name: '+ 新建知识库' }))
     await changeFile(view, new File([new Uint8Array([97])], 'a.md', { type: 'text/markdown' }))
     await changeFile(view, new File([new Uint8Array([98])], 'b.md', { type: 'text/markdown' }))
     expect(createLibrary).toHaveBeenCalledTimes(1)
@@ -630,13 +878,13 @@ describe('ask-knowledge picker', () => {
     const attach = vi.fn(async () => ({ ok: false as const, error: { message: '挂不上' } }))
     const { view, remotes } = renderPicker({ createLibrary, attach })
     await waitFor(() => {
-      expect(view.getByText('制度 A')).toBeTruthy()
+      expect(view.getByRole('button', { name: '制度 A' })).toBeTruthy()
     })
-    view.getByRole('button', { name: '+ 新建知识库' }).click()
+    fireEvent.click(view.getByRole('button', { name: '+ 新建知识库' }))
     await waitFor(() => {
       expect(view.getByRole('button', { name: '先空着，直接提问' })).toBeTruthy()
     })
-    view.getByRole('button', { name: '先空着，直接提问' }).click()
+    fireEvent.click(view.getByRole('button', { name: '先空着，直接提问' }))
     await waitFor(() => {
       expect(view.getByText('挂不上')).toBeTruthy()
     })
@@ -654,15 +902,15 @@ describe('ask-knowledge picker', () => {
     const createLibrary = vi.fn(async () => ({ ok: true as const, value: { id: '2', displayName: '未命名知识库' } }))
     const { view, remotes } = renderPicker({ attach, close, createLibrary })
     await waitFor(() => {
-      expect(view.getByText('制度 A')).toBeTruthy()
+      expect(view.getByRole('button', { name: '制度 A' })).toBeTruthy()
     })
-    view.getByRole('button', { name: '+ 新建知识库' }).click()
+    fireEvent.click(view.getByRole('button', { name: '+ 新建知识库' }))
     await waitFor(() => {
       expect(view.getByRole('button', { name: '先空着，直接提问' })).toBeTruthy()
     })
     const choose = view.getByText('选择本地文档')
     expect(choose.closest('[data-file-pick="library"]')?.contains(fileInput(view))).toBe(true)
-    view.getByRole('button', { name: '先空着，直接提问' }).click()
+    fireEvent.click(view.getByRole('button', { name: '先空着，直接提问' }))
     await waitFor(() => {
       expect(createLibrary).toHaveBeenCalledWith('未命名知识库')
       expect(attach).toHaveBeenCalledWith('2')
@@ -677,13 +925,13 @@ describe('ask-knowledge picker', () => {
       createLibrary: () => new Promise((resolve) => { resolveCreate = resolve }),
     }).view
     await waitFor(() => {
-      expect(skipped.getByText('制度 A')).toBeTruthy()
+      expect(skipped.getByRole('button', { name: '制度 A' })).toBeTruthy()
     })
-    skipped.getByRole('button', { name: '+ 新建知识库' }).click()
+    fireEvent.click(skipped.getByRole('button', { name: '+ 新建知识库' }))
     await waitFor(() => {
       expect(skipped.getByRole('button', { name: '先空着，直接提问' })).toBeTruthy()
     })
-    skipped.getByRole('button', { name: '先空着，直接提问' }).click()
+    fireEvent.click(skipped.getByRole('button', { name: '先空着，直接提问' }))
     resolveCreate?.({ ok: false, error: { message: '建不了' } })
     await waitFor(() => {
       expect(skipped.getByText('建不了')).toBeTruthy()
@@ -697,9 +945,9 @@ describe('ask-knowledge picker', () => {
     const renameLibrary = vi.fn(async () => ({ ok: true as const }))
     const { view, remotes } = renderPicker({ close, createLibrary, renameLibrary })
     await waitFor(() => {
-      expect(view.getByText('制度 A')).toBeTruthy()
+      expect(view.getByRole('button', { name: '制度 A' })).toBeTruthy()
     })
-    view.getByRole('button', { name: '+ 新建知识库' }).click()
+    fireEvent.click(view.getByRole('button', { name: '+ 新建知识库' }))
     await waitFor(() => {
       expect(fileInput(view)).toBeTruthy()
     })
@@ -724,9 +972,9 @@ describe('ask-knowledge picker', () => {
     }))
     const { view } = renderPicker({ finishIngest })
     await waitFor(() => {
-      expect(view.getByText('制度 A')).toBeTruthy()
+      expect(view.getByRole('button', { name: '制度 A' })).toBeTruthy()
     })
-    view.getByRole('button', { name: '+ 新建知识库' }).click()
+    fireEvent.click(view.getByRole('button', { name: '+ 新建知识库' }))
     await changeFiles(view, ['第一份.md', '第二份.md'])
     await waitFor(() => {
       expect(pending).toHaveLength(1)
@@ -749,9 +997,9 @@ describe('ask-knowledge picker', () => {
       : { ok: true as const, value: 'h1' })
     const { view } = renderPicker({ beginIngest })
     await waitFor(() => {
-      expect(view.getByText('制度 A')).toBeTruthy()
+      expect(view.getByRole('button', { name: '制度 A' })).toBeTruthy()
     })
-    view.getByRole('button', { name: '+ 新建知识库' }).click()
+    fireEvent.click(view.getByRole('button', { name: '+ 新建知识库' }))
     await changeFiles(view, ['一.md', '坏.pdf', '三.md'])
     await waitFor(() => {
       expect(beginIngest).toHaveBeenCalledTimes(3)
@@ -771,9 +1019,9 @@ describe('ask-knowledge picker', () => {
     const abortIngest = vi.fn(async () => ({ ok: true as const }))
     const { view } = renderPicker({ beginIngest, abortIngest })
     await waitFor(() => {
-      expect(view.getByText('制度 A')).toBeTruthy()
+      expect(view.getByRole('button', { name: '制度 A' })).toBeTruthy()
     })
-    view.getByRole('button', { name: '+ 新建知识库' }).click()
+    fireEvent.click(view.getByRole('button', { name: '+ 新建知识库' }))
     await waitFor(() => {
       expect(fileInput(view)).toBeTruthy()
     })
@@ -807,9 +1055,9 @@ describe('ask-knowledge picker', () => {
   it('treats a missing file list as no file chosen', async () => {
     const { view } = renderPicker()
     await waitFor(() => {
-      expect(view.getByText('制度 A')).toBeTruthy()
+      expect(view.getByRole('button', { name: '制度 A' })).toBeTruthy()
     })
-    view.getByRole('button', { name: '+ 新建知识库' }).click()
+    fireEvent.click(view.getByRole('button', { name: '+ 新建知识库' }))
     await waitFor(() => {
       expect(fileInput(view)).toBeTruthy()
     })
@@ -825,9 +1073,9 @@ describe('ask-knowledge picker', () => {
     const beginIngest = vi.fn(async () => ({ ok: false as const, error: { message: '挂了' } }))
     const { view } = renderPicker({ attach, close, beginIngest })
     await waitFor(() => {
-      expect(view.getByText('制度 A')).toBeTruthy()
+      expect(view.getByRole('button', { name: '制度 A' })).toBeTruthy()
     })
-    view.getByRole('button', { name: '+ 新建知识库' }).click()
+    fireEvent.click(view.getByRole('button', { name: '+ 新建知识库' }))
     await changeFiles(view, ['一.md', '二.md'])
     await waitFor(() => {
       expect(beginIngest).toHaveBeenCalledTimes(2)
@@ -846,9 +1094,9 @@ describe('ask-knowledge picker', () => {
       beginIngest: vi.fn(async () => ({ ok: false as const, error: {} })),
     })
     await waitFor(() => {
-      expect(view.getByText('制度 A')).toBeTruthy()
+      expect(view.getByRole('button', { name: '制度 A' })).toBeTruthy()
     })
-    view.getByRole('button', { name: '+ 新建知识库' }).click()
+    fireEvent.click(view.getByRole('button', { name: '+ 新建知识库' }))
     await changeFile(view, new File([new Uint8Array([97])], 'notes.pptx'))
     await waitFor(() => {
       expect(view.getByText('这种文件还不能入库。请用 .md、.txt、.html、.pdf、.docx、.csv、.json 或 .xlsx。')).toBeTruthy()
@@ -861,9 +1109,9 @@ describe('ask-knowledge picker', () => {
       beginIngest: async () => ({ ok: false, error: { message: '打不开' } }),
     }).view
     await waitFor(() => {
-      expect(beginNamed.getByText('制度 A')).toBeTruthy()
+      expect(beginNamed.getByRole('button', { name: '制度 A' })).toBeTruthy()
     })
-    beginNamed.getByRole('button', { name: '+ 新建知识库' }).click()
+    fireEvent.click(beginNamed.getByRole('button', { name: '+ 新建知识库' }))
     await changeFile(beginNamed, new File([new Uint8Array([97])], 'notes.md'))
     await waitFor(() => {
       expect(beginNamed.getByText('打不开')).toBeTruthy()
@@ -874,9 +1122,9 @@ describe('ask-knowledge picker', () => {
       beginIngest: vi.fn(async () => ({ ok: false as const, error: {} })),
     }).view
     await waitFor(() => {
-      expect(beginFalse.getByText('制度 A')).toBeTruthy()
+      expect(beginFalse.getByRole('button', { name: '制度 A' })).toBeTruthy()
     })
-    beginFalse.getByRole('button', { name: '+ 新建知识库' }).click()
+    fireEvent.click(beginFalse.getByRole('button', { name: '+ 新建知识库' }))
     await changeFile(beginFalse, new File([new Uint8Array([97])], 'notes.md'))
     await waitFor(() => {
       expect(beginFalse.getByText('文档没有写进知识库。')).toBeTruthy()
@@ -887,9 +1135,9 @@ describe('ask-knowledge picker', () => {
       beginIngest: async () => ({ ok: true }),
     }).view
     await waitFor(() => {
-      expect(beginEmpty.getByText('制度 A')).toBeTruthy()
+      expect(beginEmpty.getByRole('button', { name: '制度 A' })).toBeTruthy()
     })
-    beginEmpty.getByRole('button', { name: '+ 新建知识库' }).click()
+    fireEvent.click(beginEmpty.getByRole('button', { name: '+ 新建知识库' }))
     await changeFile(beginEmpty, new File([new Uint8Array([97])], 'notes.md'))
     await waitFor(() => {
       expect(beginEmpty.getByText('文档没有写进知识库。')).toBeTruthy()
@@ -900,9 +1148,9 @@ describe('ask-knowledge picker', () => {
       appendIngestChunk: async () => ({ ok: false, error: { message: '块失败' } }),
     }).view
     await waitFor(() => {
-      expect(appendFail.getByText('制度 A')).toBeTruthy()
+      expect(appendFail.getByRole('button', { name: '制度 A' })).toBeTruthy()
     })
-    appendFail.getByRole('button', { name: '+ 新建知识库' }).click()
+    fireEvent.click(appendFail.getByRole('button', { name: '+ 新建知识库' }))
     await changeFile(appendFail, new File([new Uint8Array([97])], 'notes.md'))
     await waitFor(() => {
       expect(appendFail.getByText('块失败')).toBeTruthy()
@@ -913,9 +1161,9 @@ describe('ask-knowledge picker', () => {
       appendIngestChunk: async () => ({ ok: false }),
     }).view
     await waitFor(() => {
-      expect(appendEmpty.getByText('制度 A')).toBeTruthy()
+      expect(appendEmpty.getByRole('button', { name: '制度 A' })).toBeTruthy()
     })
-    appendEmpty.getByRole('button', { name: '+ 新建知识库' }).click()
+    fireEvent.click(appendEmpty.getByRole('button', { name: '+ 新建知识库' }))
     await changeFile(appendEmpty, new File([new Uint8Array([97])], 'notes.md'))
     await waitFor(() => {
       expect(appendEmpty.getByText('文档没有写进知识库。')).toBeTruthy()
@@ -926,9 +1174,9 @@ describe('ask-knowledge picker', () => {
       finishIngest: async () => ({ ok: false, error: { message: '写失败' } }),
     }).view
     await waitFor(() => {
-      expect(finishFail.getByText('制度 A')).toBeTruthy()
+      expect(finishFail.getByRole('button', { name: '制度 A' })).toBeTruthy()
     })
-    finishFail.getByRole('button', { name: '+ 新建知识库' }).click()
+    fireEvent.click(finishFail.getByRole('button', { name: '+ 新建知识库' }))
     await changeFile(finishFail, new File([new Uint8Array([97])], 'notes.md'))
     await waitFor(() => {
       expect(finishFail.getByText('写失败')).toBeTruthy()
@@ -939,9 +1187,9 @@ describe('ask-knowledge picker', () => {
       finishIngest: async () => ({ ok: true }),
     }).view
     await waitFor(() => {
-      expect(finishEmpty.getByText('制度 A')).toBeTruthy()
+      expect(finishEmpty.getByRole('button', { name: '制度 A' })).toBeTruthy()
     })
-    finishEmpty.getByRole('button', { name: '+ 新建知识库' }).click()
+    fireEvent.click(finishEmpty.getByRole('button', { name: '+ 新建知识库' }))
     await changeFile(finishEmpty, new File([new Uint8Array([97])], 'notes.md'))
     await waitFor(() => {
       expect(finishEmpty.getByText('文档没有写进知识库。')).toBeTruthy()
@@ -952,9 +1200,9 @@ describe('ask-knowledge picker', () => {
       finishIngest: async () => ({ ok: true, value: { status: 'failed' as const } }),
     }).view
     await waitFor(() => {
-      expect(finishStatus.getByText('制度 A')).toBeTruthy()
+      expect(finishStatus.getByRole('button', { name: '制度 A' })).toBeTruthy()
     })
-    finishStatus.getByRole('button', { name: '+ 新建知识库' }).click()
+    fireEvent.click(finishStatus.getByRole('button', { name: '+ 新建知识库' }))
     await changeFile(finishStatus, new File([new Uint8Array([97])], 'notes.md'))
     await waitFor(() => {
       expect(finishStatus.getByText('文档没有写进知识库。')).toBeTruthy()
@@ -968,9 +1216,9 @@ describe('ask-knowledge picker', () => {
       }),
     }).view
     await waitFor(() => {
-      expect(finishDetail.getByText('制度 A')).toBeTruthy()
+      expect(finishDetail.getByRole('button', { name: '制度 A' })).toBeTruthy()
     })
-    finishDetail.getByRole('button', { name: '+ 新建知识库' }).click()
+    fireEvent.click(finishDetail.getByRole('button', { name: '+ 新建知识库' }))
     await changeFile(finishDetail, new File([new Uint8Array([97])], 'notes.md'))
     await waitFor(() => {
       expect(finishDetail.getByText('模型给出的词条格式不对，请再试一次。')).toBeTruthy()
@@ -985,9 +1233,9 @@ describe('ask-knowledge picker', () => {
     const renameLibrary = vi.fn(async () => ({ ok: true as const }))
     const { view, remotes } = renderPicker({ attach, close, createLibrary, renameLibrary })
     await waitFor(() => {
-      expect(view.getByText('制度 A')).toBeTruthy()
+      expect(view.getByRole('button', { name: '制度 A' })).toBeTruthy()
     })
-    view.getByRole('button', { name: '添加文档' }).click()
+    fireEvent.click(view.getByRole('button', { name: '添加文档' }))
     await waitFor(() => {
       expect(view.getByText('上传本地文档')).toBeTruthy()
     })
@@ -1015,9 +1263,9 @@ describe('ask-knowledge picker', () => {
       listLibraries: async () => ({ ok: true, value: [{ id: '4', displayName: '未命名知识库 4' }] }),
     })
     await waitFor(() => {
-      expect(view.getByText('未命名知识库 4')).toBeTruthy()
+      expect(view.getByRole('button', { name: '未命名知识库 4' })).toBeTruthy()
     })
-    view.getByRole('button', { name: '添加文档' }).click()
+    fireEvent.click(view.getByRole('button', { name: '添加文档' }))
     await changeFile(view, new File([new Uint8Array([97])], '意见.pdf', { type: 'application/pdf' }))
     await waitFor(() => {
       expect(remotes.beginIngest).toHaveBeenCalledWith('4', '意见.pdf')
@@ -1034,13 +1282,13 @@ describe('ask-knowledge picker', () => {
       listLibraries: async () => ({ ok: true, value: [{ id: '1', displayName: '制度 A' }] }),
     }).view
     await waitFor(() => {
-      expect(skipped.getByText('制度 A')).toBeTruthy()
+      expect(skipped.getByRole('button', { name: '制度 A' })).toBeTruthy()
     })
-    skipped.getByRole('button', { name: '添加文档' }).click()
+    fireEvent.click(skipped.getByRole('button', { name: '添加文档' }))
     await waitFor(() => {
       expect(skipped.getByRole('button', { name: '先空着，直接提问' })).toBeTruthy()
     })
-    skipped.getByRole('button', { name: '先空着，直接提问' }).click()
+    fireEvent.click(skipped.getByRole('button', { name: '先空着，直接提问' }))
     await waitFor(() => {
       expect(skipAttach).toHaveBeenCalledWith('1')
     })
@@ -1056,9 +1304,9 @@ describe('ask-knowledge picker', () => {
       finishIngest: async () => ({ ok: true, value: { status: 'deferred' as const, deferredCount: 1 } }),
     })
     await waitFor(() => {
-      expect(view.getByText('制度 A')).toBeTruthy()
+      expect(view.getByRole('button', { name: '制度 A' })).toBeTruthy()
     })
-    view.getByRole('button', { name: '+ 新建知识库' }).click()
+    fireEvent.click(view.getByRole('button', { name: '+ 新建知识库' }))
     await changeFile(view, new File([new Uint8Array([97])], 'notes.md'))
     await waitFor(() => {
       expect(view.getByText('这次没有写进去，需要人工确认后才能入库。')).toBeTruthy()
@@ -1073,9 +1321,9 @@ describe('ask-knowledge picker', () => {
       beginIngest,
     }).view
     await waitFor(() => {
-      expect(failed.getByText('制度 A')).toBeTruthy()
+      expect(failed.getByRole('button', { name: '制度 A' })).toBeTruthy()
     })
-    failed.getByRole('button', { name: '+ 新建知识库' }).click()
+    fireEvent.click(failed.getByRole('button', { name: '+ 新建知识库' }))
     await changeFile(failed, new File([new Uint8Array([97])], 'notes.md'))
     await waitFor(() => {
       expect(failed.getByText('建不了')).toBeTruthy()
@@ -1084,6 +1332,16 @@ describe('ask-knowledge picker', () => {
   })
 
   it('leaves a settings row in place when remove fails and ignores a failed list', async () => {
+    const clickSettingsRemove = async (view: { getByRole: (role: string, opts: { name: string }) => HTMLElement }) => {
+      fireEvent.click(view.getByRole('button', { name: zh['settings.moreActions'] }))
+      const removeItem = await waitFor(() => {
+        const found = [...document.body.querySelectorAll('[role="menuitem"]')].find(el => el.textContent?.includes('从名单移除'))
+        expect(found).toBeTruthy()
+        return found!
+      })
+      fireEvent.click(removeItem)
+    }
+
     const view = render(
       <LibrarySettingsSection
         listLibraries={async () => ({ ok: false })}
@@ -1094,7 +1352,8 @@ describe('ask-knowledge picker', () => {
     await waitFor(() => {
       expect(view.getByText('我的知识库')).toBeTruthy()
     })
-    expect(view.queryByText('制度 A')).toBeNull()
+    expect(view.queryByRole('button', { name: /制度 A/ })).toBeNull()
+    view.unmount()
     const populated = render(
       <LibrarySettingsSection
         listLibraries={async () => ({ ok: true, value: [{ id: '1', displayName: '制度 A' }] })}
@@ -1103,11 +1362,11 @@ describe('ask-knowledge picker', () => {
       />,
     )
     await waitFor(() => {
-      expect(populated.getByText('制度 A')).toBeTruthy()
+      expect(populated.getByRole('button', { name: /制度 A/ })).toBeTruthy()
     })
-    populated.getByRole('button', { name: '从名单移除' }).click()
+    await clickSettingsRemove(populated)
     await waitFor(() => {
-      expect(populated.getByText('制度 A')).toBeTruthy()
+      expect(populated.getByRole('button', { name: /制度 A/ })).toBeTruthy()
       expect(populated.getByText('没能从名单移除。')).toBeTruthy()
     })
     populated.unmount()
@@ -1119,25 +1378,36 @@ describe('ask-knowledge picker', () => {
       />,
     )
     await waitFor(() => {
-      expect(named.getByText('制度 A')).toBeTruthy()
+      expect(named.getByRole('button', { name: /制度 A/ })).toBeTruthy()
     })
-    named.getByRole('button', { name: '从名单移除' }).click()
+    await clickSettingsRemove(named)
     await waitFor(() => {
       expect(named.getByText('库正忙')).toBeTruthy()
     })
   })
 
-  it('deletes a picker row without hanging and shows a remove failure', async () => {
+  it('deletes a picker row via the overflow menu without hanging and shows a remove failure', async () => {
+    const clickMenuDelete = async (view: { getByRole: (role: string, opts: { name: string }) => HTMLElement }) => {
+      fireEvent.click(view.getByRole('button', { name: '更多操作: 制度 A' }))
+      const deleteItem = await waitFor(() => {
+        const items = [...document.body.querySelectorAll('[role="menuitem"]')]
+        const found = items.find(item => item.textContent?.includes('删除'))
+        expect(found).toBeTruthy()
+        return found!
+      })
+      fireEvent.click(deleteItem)
+    }
+
     const attach = vi.fn(async () => ({ ok: true as const }))
     const removeLibrary = vi.fn(async () => ({ ok: true as const }))
     const { view } = renderPicker({ attach, removeLibrary })
     await waitFor(() => {
-      expect(view.getByText('制度 A')).toBeTruthy()
+      expect(view.getByRole('button', { name: '制度 A' })).toBeTruthy()
     })
-    view.getByRole('button', { name: '删除' }).click()
+    await clickMenuDelete(view)
     await waitFor(() => {
       expect(removeLibrary).toHaveBeenCalledWith('1')
-      expect(view.queryByText('制度 A')).toBeNull()
+      expect(view.queryByRole('button', { name: '制度 A' })).toBeNull()
     })
     expect(attach).not.toHaveBeenCalled()
     view.unmount()
@@ -1146,11 +1416,11 @@ describe('ask-knowledge picker', () => {
       removeLibrary: async () => ({ ok: false }),
     }).view
     await waitFor(() => {
-      expect(failed.getByText('制度 A')).toBeTruthy()
+      expect(failed.getByRole('button', { name: '制度 A' })).toBeTruthy()
     })
-    failed.getByRole('button', { name: '删除' }).click()
+    await clickMenuDelete(failed)
     await waitFor(() => {
-      expect(failed.getByText('制度 A')).toBeTruthy()
+      expect(failed.getByRole('button', { name: '制度 A' })).toBeTruthy()
       expect(failed.getByText('没能从名单移除。')).toBeTruthy()
     })
     expect(attach).not.toHaveBeenCalled()
@@ -1160,9 +1430,9 @@ describe('ask-knowledge picker', () => {
       removeLibrary: async () => ({ ok: false, error: { message: '库正忙' } }),
     }).view
     await waitFor(() => {
-      expect(named.getByText('制度 A')).toBeTruthy()
+      expect(named.getByRole('button', { name: '制度 A' })).toBeTruthy()
     })
-    named.getByRole('button', { name: '删除' }).click()
+    await clickMenuDelete(named)
     await waitFor(() => {
       expect(named.getByText('库正忙')).toBeTruthy()
     })
@@ -1178,6 +1448,6 @@ it('attaches retained searchable uploads while wiki extraction awaits spending a
   })
   fireEvent.click(await view.findByRole('button', { name: '+ 新建知识库' }))
   await changeFile(view, new File(['retained content'], 'retained.md', { type: 'text/markdown' }))
-  await waitFor(() => expect(attach).toHaveBeenCalled())
+  await waitFor(() => { expect(attach).toHaveBeenCalled() })
   expect(close).toHaveBeenCalled()
 })

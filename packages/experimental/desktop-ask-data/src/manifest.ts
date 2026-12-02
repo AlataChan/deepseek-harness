@@ -4,7 +4,7 @@
  */
 
 import { mkdir, readFile, realpath, rename, stat, unlink, writeFile } from 'node:fs/promises'
-import { dirname, join, relative, resolve, sep } from 'node:path'
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { z } from 'zod'
 import { brandString } from '@deepseek-ai/dsh-brand'
 import {
@@ -128,6 +128,35 @@ export async function assertInsideImport(
 }
 
 /**
+ * Resolve `candidate` and verify its canonical realpath stays strictly inside
+ * `data-sources/imports/<id>/`, blocking symlinks that cross into another
+ * managed import or outside the profile root.
+ * @param dataHome - already-resolved profile data-sources directory.
+ * @param id - selected source id whose import directory fences the read.
+ * @param candidate - relative or absolute path from the manifest row.
+ * @returns verified canonical file path inside `data-sources/imports/<id>/`.
+ */
+export async function assertRealpathInsideImport(
+  dataHome: string,
+  id: AskDataSourceId,
+  candidate: string,
+): Promise<string> {
+  const resolved = await assertInsideImport(dataHome, id, candidate)
+  const importsParent = join(dataSourcesRoot(dataHome), 'imports')
+  const expectedImportDir = join(await realpath(importsParent), id)
+  const actualImportDir = await realpath(importDir(dataHome, id))
+  if (actualImportDir !== expectedImportDir) {
+    throw new ManifestError('path-escape', `import directory symlink redirects data-sources/imports/${id}/`)
+  }
+  const realPath = await realpath(resolved)
+  const rel = relative(expectedImportDir, realPath)
+  if (rel === '' || rel.startsWith('..') || rel.split(sep).includes('..') || isAbsolute(rel)) {
+    throw new ManifestError('path-escape', `symlink leaves data-sources/imports/${id}/`)
+  }
+  return realPath
+}
+
+/**
  * Read the manifest, or return an empty document when the file is absent.
  * @param dataHome - already-resolved profile data-sources directory.
  * @returns parsed document.
@@ -194,22 +223,42 @@ export async function writeManifest(
 }
 
 /**
- * Project a stored row to the list face, marking a vanished sqlite as missing.
+ * Project a stored row to the metadata-only list face, marking a vanished
+ * sqlite as missing without opening SQLite or reading table rows.
  * @param dataHome - already-resolved profile data-sources directory.
  * @param row - stored row.
- * @returns list row.
+ * @returns metadata-only list row.
  */
 export async function toListSource(
   dataHome: string,
   row: StoredAskDataSource,
 ): Promise<AskDataSource> {
   let missing = false
+  let sizeBytes: number | undefined
+  let updatedAt: string | undefined
   try {
     const sqlite = await assertInsideImport(dataHome, row.id, row.sqlitePath)
-    await stat(sqlite)
+    const sqliteStat = await stat(sqlite)
+    sizeBytes = sqliteStat.size
+    updatedAt = sqliteStat.mtime.toISOString()
   } catch {
     missing = true
   }
+  if (!missing) {
+    try {
+      const copy = await assertInsideImport(dataHome, row.id, row.sourceCopyPath)
+      const copyStat = await stat(copy)
+      sizeBytes = copyStat.size
+      updatedAt = copyStat.mtime.toISOString()
+    } catch {
+      // original copy is optional for legacy rows; keep sqlite stat metadata
+    }
+  }
+  const sourceFormat = row.sourceCopyPath.toLowerCase().endsWith('.csv')
+    ? 'csv'
+    : row.sourceCopyPath.toLowerCase().endsWith('.xlsx')
+      ? 'xlsx'
+      : undefined
   return {
     id: row.id,
     displayName: row.displayName,
@@ -218,6 +267,9 @@ export async function toListSource(
     ...row.lastUsedAt === undefined ? {} : { lastUsedAt: row.lastUsedAt },
     warnings: [...row.warnings],
     missing,
+    ...sourceFormat === undefined ? {} : { sourceFormat },
+    ...sizeBytes === undefined ? {} : { sizeBytes },
+    ...updatedAt === undefined ? {} : { updatedAt },
   }
 }
 

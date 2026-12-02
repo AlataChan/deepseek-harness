@@ -1,0 +1,12 @@
+version: 1
+scenario: shortform-video-skills
+profile: headless
+composition: desktop-media
+recording: authored
+permission: workspace-write
+header:
+  class: desktop-media
+workspace:
+  setup: shortform-video-skills
+replay:
+  override: true

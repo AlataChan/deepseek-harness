@@ -5,13 +5,19 @@ import { spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { createServer } from 'node:http'
 import { createInterface } from 'node:readline'
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, existsSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, existsSync, symlinkSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, extname, join, relative, resolve } from 'node:path'
 import { createRequire } from 'node:module'
 import { fileURLToPath } from 'node:url'
 import { OFFLINE_POLICY, validateInstalledTarget } from './verify-dsh-context-installed-flows.mjs'
 import { verifyDesktopImSection } from './verify-desktop-im-webview.mjs'
+import {
+  partitionMediaCspViolations,
+  resolveTargetDesktopCsp,
+  verifyBlobVideoPlaybackFromHero,
+  verifyHeroAtmospherePlayback,
+} from './verify-video-workbench-webview.mjs'
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const { chromium } = createRequire(join(root, 'apps/web/package.json'))('playwright')
@@ -23,6 +29,10 @@ const home = join(temp, 'home')
 const workspace = join(temp, 'workspace')
 const cache = join(temp, 'cache')
 for (const dir of [home, workspace, cache]) mkdirSync(dir)
+// The carrier harness resolves sidecars from its cache when no bundle is configured.
+if (existsSync(join(target.resources, 'kb-runtime'))) {
+  symlinkSync(join(target.resources, 'kb-runtime'), join(cache, 'kb-runtime'), 'dir')
+}
 const pending = new Map()
 let sequence = 0
 let channelId
@@ -41,8 +51,10 @@ let rejectBridgeFailure
 const bridgeFailure = new Promise((_, reject) => { rejectBridgeFailure = reject })
 void bridgeFailure.catch(error => { deliveryError ??= error })
 const files = new Map()
-const desktopCsp = JSON.parse(readFileSync(join(root, 'apps/desktop/src-tauri/tauri.conf.json'), 'utf8')).app.security.csp
+const cspInfo = resolveTargetDesktopCsp(process.argv[2], root)
+const desktopCsp = cspInfo.csp
 assert.equal(typeof desktopCsp, 'string')
+console.log('WebView CSP source:', cspInfo.source)
 const env = {
   HOME: home, DSH_HOME: join(home, '.dsh'), PATH: `${dirname(target.node)}:/usr/bin:/bin:/usr/sbin:/sbin`,
   DSH_DESKTOP_HARNESS_HOME: home, DSH_DESKTOP_HARNESS_CONFIG: join(temp, 'config'),
@@ -142,8 +154,9 @@ try {
   page.on('pageerror', error => { errors.push(error.message); console.error('Page error:', error.message) })
   page.on('console', message => { if (message.type() === 'error') console.error('Page console:', message.text().slice(0, 600)) })
   await page.route('**/*', route => {
-    if (route.request().url().startsWith(origin + '/') || route.request().url().startsWith('data:')) return route.continue()
-    errors.push(`Foreign page request: ${route.request().url()}`)
+    const reqUrl = route.request().url()
+    if (reqUrl.startsWith(origin + '/') || reqUrl.startsWith('data:') || reqUrl.startsWith('blob:')) return route.continue()
+    errors.push(`Foreign page request: ${reqUrl}`)
     return route.abort()
   })
   await page.exposeFunction('__nativeInvoke', async (cmd, args, callbackId) => {
@@ -158,6 +171,14 @@ try {
   })
   await page.addInitScript(() => {
     let id = 0
+    window.__cspViolations = []
+    document.addEventListener('securitypolicyviolation', (event) => {
+      window.__cspViolations.push({
+        effectiveDirective: event.effectiveDirective,
+        violatedDirective: event.violatedDirective,
+        blockedURI: event.blockedURI,
+      })
+    })
     window.__nativeCallbacks = new Map()
     window.__TAURI_INTERNALS__ = {
       transformCallback(callback) { const key = ++id; window.__nativeCallbacks.set(key, callback); return key },
@@ -208,6 +229,13 @@ try {
   await page.locator('[data-assistant-selector]').waitFor()
   assert.equal((await remote('agentTeams/listInstitutionSquads')).length, 3)
   console.log('READY: packaged homepage retains all three built-in squads alongside the saved selector')
+  const heroPlayback = await verifyHeroAtmospherePlayback(page)
+  const blobPlayback = await verifyBlobVideoPlaybackFromHero(page)
+  console.log(
+    `READY: packaged media playback succeeded under installed carrier CSP `
+    + `(Hero data:video/mp4 ${heroPlayback.videoWidth}x${heroPlayback.videoHeight} readyState=${heroPlayback.readyState}; `
+    + `blob: MP4 ${blobPlayback.videoWidth}x${blobPlayback.videoHeight} readyState=${blobPlayback.readyState})`,
+  )
   await page.screenshot({ path: '/tmp/octopus-default-teams-native-home.png' })
   const uploadName = 'Desktop-upload-verification.pdf'
   let pdf = '%PDF-1.4\n'
@@ -234,6 +262,37 @@ try {
   assert.equal(uploaded.value.file.bytes, pdfBytes.length)
   assert.equal(uploaded.value.file.attachmentId, 'sha256:' + createHash('sha256').update(pdfBytes).digest('hex'))
   console.log('READY: packaged composer uploaded a 5 MiB PDF under desktop CSP; exact-byte Remote stored matching bytes and digest')
+  const libraryName = 'Desktop clear selection verification'
+  const library = await remote('session/createAskKnowledgeLibrary', { request: { displayName: libraryName } })
+  const sessionId = uploadSession.sessionId
+  const binding = await remote('session/attachAskKnowledge', { request: { libraryId: library.id, sessionId } })
+  assert.equal(binding.sessionId, sessionId)
+  const readProjections = () => remote('session/projections', { request: { sessionId } })
+  assert.equal((await readProjections()).values.askKnowledgeBinding.libraryId, library.id)
+  await page.evaluate(id => window.__nativeModules.entries.loader.ctx.get('uiWorkspace').openSession(id), sessionId)
+  await page.getByText(libraryName, { exact: true }).waitFor()
+  const clearLibrary = page.getByRole('button', { name: /^(Clear selection|取消选择)$/ })
+  await clearLibrary.click()
+  await page.getByText(libraryName, { exact: true }).waitFor({ state: 'hidden' })
+  assert.equal((await readProjections()).values.askKnowledgeBinding, null, 'The Host must clear the current session binding')
+  assert((await remote('session/listAskKnowledgeLibraries')).some(row => row.id === library.id),
+    'Clearing the composer must preserve the library')
+  console.log('READY: packaged Ask Knowledge clear selection removed the real session binding and kept its library')
+  const homeSlots = await page.evaluate(() =>
+    window.__nativeModules.entries.loader.ctx.get('slots').entries('conversation.hero.capabilities.item').map(row => row.options.id))
+  assert(homeSlots.includes('desktop-media.video'), 'Packaged Home capabilities must retain desktop-media.video')
+  assert(homeSlots.includes('desktop-media.workbench'), 'Packaged Home capabilities must include desktop-media.workbench')
+  const { mediaViolations, otherViolations } = partitionMediaCspViolations(
+    await page.evaluate(() => window.__cspViolations),
+  )
+  if (otherViolations.length > 0) {
+    console.warn('WebView non-media CSP violations (preserved, not suppressed):', JSON.stringify(otherViolations))
+  }
+  assert.deepEqual(
+    mediaViolations,
+    [],
+    'Packaged desktop page must have zero media-src CSP violations (HeroAtmosphere data: and Workbench blob:)',
+  )
   assert.deepEqual(errors, [])
   assert.equal(deliveryError, undefined)
   assert.deepEqual(await page.evaluate(() => window.__nativeModules.entries.state.getSnapshot().failures), [])

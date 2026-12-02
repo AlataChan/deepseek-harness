@@ -22,7 +22,19 @@
     {
       "name": "conversation-media-creation",
       "path": ".agents/skills/conversation-media-creation",
+      "requiredFiles": [
+        "shotcraft/LICENSE.txt",
+        "shotcraft/README.md",
+        "shotcraft/configure.mjs",
+        "shotcraft/ink-press.json",
+        "shotcraft/render.mjs"
+      ],
       "requiredText": [{ "file": "SKILL.md", "text": "已请求系统打开文件" }]
+    },
+    {
+      "name": "octopus-shortform-story-gates",
+      "path": ".agents/skills/octopus-shortform-story-gates",
+      "requiredText": [{ "file": "SKILL.md", "text": "停 → 留 → 代入 → 看完 → 转发" }]
     },
     {
       "name": "term-glossary",

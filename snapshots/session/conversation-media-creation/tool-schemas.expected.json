@@ -320,8 +320,33 @@
       }
     },
     {
+      "name": "media_create_image",
+      "description": "Generate one still with domestic MiniMax Image-01 after paid confirmation. Returns request and job ids.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "prompt": {
+            "type": "string",
+            "description": "Still description, at most 1500 characters."
+          },
+          "ratio": {
+            "type": "string",
+            "description": "Image aspect ratio. Default 16:9.",
+            "enum": [
+              "16:9",
+              "9:16",
+              "1:1"
+            ]
+          }
+        },
+        "required": [
+          "prompt"
+        ]
+      }
+    },
+    {
       "name": "media_create_video",
-      "description": "Submit one short MiniMax video after the user confirms the paid proposal. Returns request and job ids.",
+      "description": "Submit one short video after the user confirms the selected provider and paid proposal. Returns request and job ids.",
       "parameters": {
         "type": "object",
         "properties": {
@@ -329,9 +354,17 @@
             "type": "string",
             "description": "One-shot visual prompt."
           },
+          "provider": {
+            "type": "string",
+            "description": "Video provider. Default minimax.",
+            "enum": [
+              "minimax",
+              "seedance"
+            ]
+          },
           "duration": {
             "type": "integer",
-            "description": "Seconds. Default 5."
+            "description": "Seconds. Default 5. Seedance accepts 4–15."
           },
           "ratio": {
             "type": "string",
@@ -339,7 +372,7 @@
           },
           "resolution": {
             "type": "string",
-            "description": "480P or 768P."
+            "description": "MiniMax: 480P or 768P. Seedance: 480p or 720p."
           },
           "approvedRequestId": {
             "type": "string",
@@ -360,6 +393,175 @@
         },
         "required": [
           "prompt"
+        ]
+      }
+    },
+    {
+      "name": "media_list_project_assets",
+      "description": "Find recent local video project assets in the current workspace.",
+      "parameters": {
+        "type": "object",
+        "properties": {}
+      }
+    },
+    {
+      "name": "media_save_video_project",
+      "description": "Create or revise an editable video project in the current workspace with copy, ordered shots (including missing-asset placeholders), and optional captions.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "projectId": {
+            "type": "string",
+            "description": "Existing project id to update; omit to create a new project."
+          },
+          "expectedRevision": {
+            "type": "integer",
+            "description": "Expected latest revision when updating an existing project (0 when creating)."
+          },
+          "title": {
+            "type": "string",
+            "description": "Project title."
+          },
+          "script": {
+            "type": "string",
+            "description": "Editable full narration or script copy."
+          },
+          "targetDurationSeconds": {
+            "type": "number",
+            "description": "Target video duration in seconds (5–300)."
+          },
+          "shots": {
+            "type": "array",
+            "description": "Ordered shots with optional local asset ids or generation placeholders.",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "shotId": {
+                  "type": "string"
+                },
+                "artifactId": {
+                  "type": "string"
+                },
+                "label": {
+                  "type": "string"
+                },
+                "copy": {
+                  "type": "string"
+                },
+                "durationSeconds": {
+                  "type": "number"
+                },
+                "visualSource": {
+                  "type": "string",
+                  "enum": [
+                    "local",
+                    "generate-still",
+                    "generate-video",
+                    "missing"
+                  ]
+                },
+                "visualPrompt": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "layout": {
+            "type": "string",
+            "enum": [
+              "landscape",
+              "portrait"
+            ]
+          },
+          "narration": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "artifactId": {
+                  "type": "string"
+                },
+                "startsAtSeconds": {
+                  "type": "number"
+                },
+                "shotId": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "artifactId",
+                "startsAtSeconds"
+              ]
+            }
+          },
+          "musicId": {
+            "type": "string"
+          },
+          "subtitlesId": {
+            "type": "string"
+          },
+          "captions": {
+            "type": "array",
+            "description": "Optional timed editable caption cues.",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "cueId": {
+                  "type": "string"
+                },
+                "startSeconds": {
+                  "type": "number"
+                },
+                "endSeconds": {
+                  "type": "number"
+                },
+                "text": {
+                  "type": "string"
+                },
+                "shotId": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "startSeconds",
+                "endSeconds",
+                "text"
+              ]
+            }
+          },
+          "sourceCopy": {
+            "type": "string",
+            "description": "Optional agreed script or copy from the source conversation."
+          },
+          "sourceShots": {
+            "type": "array",
+            "description": "Optional agreed storyboard outline from the source conversation.",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "label": {
+                  "type": "string"
+                },
+                "durationSeconds": {
+                  "type": "number"
+                },
+                "assetRef": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "label"
+              ]
+            }
+          }
+        },
+        "required": [
+          "title",
+          "shots"
         ]
       }
     },
@@ -706,6 +908,19 @@
           "script",
           "meta"
         ]
+      }
+    },
+    {
+      "name": "working_directory",
+      "description": "Read the current working directory, or change it with cd. Relative paths use the current directory. Existing shells and running processes keep their own directories.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "cd": {
+            "type": "string",
+            "description": "Existing directory to enter. Omit to read the current directory."
+          }
+        }
       }
     },
     {

@@ -143,12 +143,14 @@ export class ApiSessionList {
   summaryFor(session: Session): SessionSummary {
     const projections = this.projectionsFor(session.header, session)
     const metadata = projections?.values.sessionListMetadata
+    const hidden = this.isHiddenSession(session.id)
     return {
       sessionId: session.id,
       updatedAt: updatedAt(session.header, metadata),
       agentAvailable: this.ctx.agents.get(session.id)?.session === session,
       running: this.ctx.agents.get(session.id)?.status === 'running',
       blank: metadata?.blank ?? session.seq === 0,
+      ...(hidden ? { hidden: true } : {}),
       ...listFields(session.header),
       ...(projections === undefined ? {} : { projections }),
     }
@@ -197,6 +199,7 @@ export class ApiSessionList {
   private summarizeCold(header: SessionHeader): SessionSummary {
     const projections = this.projectionsFor(header, undefined)
     const metadata = projections?.values.sessionListMetadata
+    const hidden = this.isHiddenSession(header.id)
     return {
       sessionId: header.id,
       updatedAt: updatedAt(header, metadata),
@@ -204,9 +207,15 @@ export class ApiSessionList {
       running: false,
       // A large, metadata-less, or inaccessible cache miss remains unknown and visible.
       blank: metadata?.blank ?? false,
+      ...(hidden ? { hidden: true } : {}),
       ...listFields(header),
       ...(projections === undefined ? {} : { projections }),
     }
+  }
+
+  private isHiddenSession(sessionId: SessionId): boolean {
+    const media = this.ctx.get('desktopMedia') as { isDedicatedProjectSession?: (id: SessionId) => boolean } | undefined
+    return media?.isDedicatedProjectSession?.(sessionId) === true
   }
 
   /**
@@ -230,7 +239,7 @@ export class ApiSessionList {
       const visible = await provider.listSessions(signal)
       signal.throwIfAborted()
       const visibleIds = new Set(visible
-        .filter(record => record.header.cwd !== undefined)
+        .filter(record => record.header.cwd !== undefined && !this.isHiddenSession(record.header.id))
         .map(record => record.header.id))
       if (visibleIds.size === 0) return { items: [], hasMore: false }
       const authorized: SessionSearchItem[] = []

@@ -9,7 +9,12 @@ import { useEffect, useId, useState } from 'react'
 import { createPortal } from 'react-dom'
 import clsx from 'clsx'
 import type { PropsLocale } from '@deepseek-ai/dsh-client-ui-slots'
-import { IconGlobeOutlineRegular, StateDot } from '@deepseek-ai/dsh-client-ui-primitives'
+import {
+  Button,
+  IconCloseOutlineRegular,
+  IconGlobeOutlineRegular,
+  StateDot,
+} from '@deepseek-ai/dsh-client-ui-primitives'
 import type { DesktopBrowserStatus } from '../types.ts'
 import { useBrowserSource, type BrowserSource } from './browser-source.ts'
 import {
@@ -181,165 +186,174 @@ export function BrowserOperationModal({ source, onSubmitPrompt, t }: BrowserOper
             </div>
             <p className={css.subtitle}>{t('modal.subtitle')}</p>
           </div>
-          <button type="button" className={css.closeButton} onClick={() => { source.closeModal() }}>
-            {t('modal.close')}
+          <button
+            type="button"
+            className={css.closeButton}
+            aria-label={t('modal.close')}
+            onClick={() => { source.closeModal() }}
+          >
+            <IconCloseOutlineRegular size={16} />
           </button>
         </div>
 
-        <div className={css.statusCard}>
-          <div className={css.statusRow}>
-            <p className={css.statusText}>{statusDetailText(status, error, t)}</p>
-            {busyPreparing ? (
-              <button
-                type="button"
-                className={css.secondaryBtn}
-                onClick={() => { void source.cancelPrepare() }}
-              >
-                {t('action.cancel')}
-              </button>
-            ) : canPrepare ? (
-              <button
-                type="button"
-                className={css.secondaryBtn}
-                onClick={() => { void source.prepare() }}
-              >
-                {t(status?.stage === 'failed' || status?.stage === 'canceled' ? 'action.retry' : 'action.prepare')}
-              </button>
-            ) : null}
+        <div className={css.content}>
+          <div className={css.statusCard}>
+            <div className={css.statusRow}>
+              <p className={css.statusText}>{statusDetailText(status, error, t)}</p>
+              {busyPreparing ? (
+                <Button
+                  variant="outline"
+                  size="sm"
+                  onClick={() => { void source.cancelPrepare() }}
+                >
+                  {t('action.cancel')}
+                </Button>
+              ) : canPrepare ? (
+                <Button
+                  variant="outline"
+                  size="sm"
+                  onClick={() => { void source.prepare() }}
+                >
+                  {t(status?.stage === 'failed' || status?.stage === 'canceled' ? 'action.retry' : 'action.prepare')}
+                </Button>
+              ) : null}
+            </div>
           </div>
+
+          <div className={css.tabs} role="tablist">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={draft.template === 'public-collect'}
+              className={clsx(css.tabButton, draft.template === 'public-collect' && css.tabButtonActive)}
+              onClick={() => {
+                setNotice(null)
+                source.updateDraft({ template: 'public-collect' })
+              }}
+            >
+              <div className={css.tabHeader}>
+                <span className={css.tabTitle}>{t('template.publicCollect.title')}</span>
+                <span className={css.tabBadge}>{t('template.publicCollect.badge')}</span>
+              </div>
+              <p className={css.tabDesc}>{t('template.publicCollect.desc')}</p>
+            </button>
+
+            <button
+              type="button"
+              role="tab"
+              aria-selected={draft.template === 'local-draft'}
+              className={clsx(css.tabButton, draft.template === 'local-draft' && css.tabButtonActive)}
+              onClick={() => {
+                setNotice(null)
+                source.updateDraft({ template: 'local-draft' })
+              }}
+            >
+              <div className={css.tabHeader}>
+                <span className={css.tabTitle}>{t('template.localDraft.title')}</span>
+                <span className={css.tabBadge}>{t('template.localDraft.badge')}</span>
+              </div>
+              <p className={css.tabDesc}>{t('template.localDraft.desc')}</p>
+            </button>
+          </div>
+
+          <div className={css.form}>
+            {draft.template === 'public-collect' ? (
+              <>
+                <div className={css.field}>
+                  <label className={css.label} htmlFor={topicId}>{t('template.publicCollect.topicLabel')}</label>
+                  <input
+                    id={topicId}
+                    className={css.input}
+                    value={draft.topic}
+                    placeholder={t('template.publicCollect.topicPlaceholder')}
+                    disabled={blockedByPlatformOrConflict}
+                    onChange={(event) => { source.updateDraft({ topic: event.target.value }) }}
+                  />
+                </div>
+                <div className={css.fieldGrid}>
+                  <div className={css.field}>
+                    <label className={css.label} htmlFor={regionId}>{t('template.publicCollect.regionLabel')}</label>
+                    <input
+                      id={regionId}
+                      className={css.input}
+                      value={draft.region}
+                      placeholder={t('template.publicCollect.regionPlaceholder')}
+                      disabled={blockedByPlatformOrConflict}
+                      onChange={(event) => { source.updateDraft({ region: event.target.value }) }}
+                    />
+                  </div>
+                  <div className={css.field}>
+                    <label className={css.label} htmlFor={dateRangeId}>{t('template.publicCollect.dateRangeLabel')}</label>
+                    <input
+                      id={dateRangeId}
+                      className={css.input}
+                      value={draft.dateRange}
+                      placeholder={t('template.publicCollect.dateRangePlaceholder')}
+                      disabled={blockedByPlatformOrConflict}
+                      onChange={(event) => { source.updateDraft({ dateRange: event.target.value }) }}
+                    />
+                  </div>
+                </div>
+                <div className={css.field}>
+                  <label className={css.label} htmlFor={urlsId}>{t('template.publicCollect.urlsLabel')}</label>
+                  <textarea
+                    id={urlsId}
+                    className={css.textarea}
+                    value={draft.urls}
+                    placeholder={t('template.publicCollect.urlsPlaceholder')}
+                    disabled={blockedByPlatformOrConflict}
+                    onChange={(event) => { source.updateDraft({ urls: event.target.value }) }}
+                  />
+                </div>
+                <p className={css.disclaimer}>{t('modal.localDisclaimer')}</p>
+              </>
+            ) : (
+              <>
+                <div className={css.field}>
+                  <label className={css.label} htmlFor={projectNameId}>{t('template.localDraft.projectLabel')}</label>
+                  <input
+                    id={projectNameId}
+                    className={css.input}
+                    value={draft.projectName}
+                    placeholder={t('template.localDraft.projectPlaceholder')}
+                    disabled={blockedByPlatformOrConflict}
+                    onChange={(event) => { source.updateDraft({ projectName: event.target.value }) }}
+                  />
+                </div>
+                <div className={css.field}>
+                  <label className={css.label} htmlFor={portalUrlId}>{t('template.localDraft.portalLabel')}</label>
+                  <input
+                    id={portalUrlId}
+                    className={css.input}
+                    value={draft.portalUrl}
+                    placeholder={t('template.localDraft.portalPlaceholder')}
+                    disabled={blockedByPlatformOrConflict}
+                    onChange={(event) => { source.updateDraft({ portalUrl: event.target.value }) }}
+                  />
+                </div>
+                <div className={css.field}>
+                  <label className={css.label} htmlFor={materialsId}>{t('template.localDraft.materialsLabel')}</label>
+                  <textarea
+                    id={materialsId}
+                    className={css.textarea}
+                    value={draft.materials}
+                    placeholder={t('template.localDraft.materialsPlaceholder')}
+                    disabled={blockedByPlatformOrConflict}
+                    onChange={(event) => { source.updateDraft({ materials: event.target.value }) }}
+                  />
+                </div>
+                <p className={css.disclaimer}>{t('template.localDraft.boundary')}</p>
+              </>
+            )}
+          </div>
+
+          {notice === null ? null : <p className={css.notice} role="status">{notice}</p>}
         </div>
-
-        <div className={css.tabs} role="tablist">
-          <button
-            type="button"
-            role="tab"
-            aria-selected={draft.template === 'public-collect'}
-            className={clsx(css.tabButton, draft.template === 'public-collect' && css.tabButtonActive)}
-            onClick={() => {
-              setNotice(null)
-              source.updateDraft({ template: 'public-collect' })
-            }}
-          >
-            <div className={css.tabHeader}>
-              <span className={css.tabTitle}>{t('template.publicCollect.title')}</span>
-              <span className={css.tabBadge}>{t('template.publicCollect.badge')}</span>
-            </div>
-            <p className={css.tabDesc}>{t('template.publicCollect.desc')}</p>
-          </button>
-
-          <button
-            type="button"
-            role="tab"
-            aria-selected={draft.template === 'local-draft'}
-            className={clsx(css.tabButton, draft.template === 'local-draft' && css.tabButtonActive)}
-            onClick={() => {
-              setNotice(null)
-              source.updateDraft({ template: 'local-draft' })
-            }}
-          >
-            <div className={css.tabHeader}>
-              <span className={css.tabTitle}>{t('template.localDraft.title')}</span>
-              <span className={css.tabBadge}>{t('template.localDraft.badge')}</span>
-            </div>
-            <p className={css.tabDesc}>{t('template.localDraft.desc')}</p>
-          </button>
-        </div>
-
-        <div className={css.form}>
-          {draft.template === 'public-collect' ? (
-            <>
-              <div className={css.field}>
-                <label className={css.label} htmlFor={topicId}>{t('template.publicCollect.topicLabel')}</label>
-                <input
-                  id={topicId}
-                  className={css.input}
-                  value={draft.topic}
-                  placeholder={t('template.publicCollect.topicPlaceholder')}
-                  disabled={blockedByPlatformOrConflict}
-                  onChange={(event) => { source.updateDraft({ topic: event.target.value }) }}
-                />
-              </div>
-              <div className={css.field}>
-                <label className={css.label} htmlFor={regionId}>{t('template.publicCollect.regionLabel')}</label>
-                <input
-                  id={regionId}
-                  className={css.input}
-                  value={draft.region}
-                  placeholder={t('template.publicCollect.regionPlaceholder')}
-                  disabled={blockedByPlatformOrConflict}
-                  onChange={(event) => { source.updateDraft({ region: event.target.value }) }}
-                />
-              </div>
-              <div className={css.field}>
-                <label className={css.label} htmlFor={dateRangeId}>{t('template.publicCollect.dateRangeLabel')}</label>
-                <input
-                  id={dateRangeId}
-                  className={css.input}
-                  value={draft.dateRange}
-                  placeholder={t('template.publicCollect.dateRangePlaceholder')}
-                  disabled={blockedByPlatformOrConflict}
-                  onChange={(event) => { source.updateDraft({ dateRange: event.target.value }) }}
-                />
-              </div>
-              <div className={css.field}>
-                <label className={css.label} htmlFor={urlsId}>{t('template.publicCollect.urlsLabel')}</label>
-                <textarea
-                  id={urlsId}
-                  className={css.textarea}
-                  value={draft.urls}
-                  placeholder={t('template.publicCollect.urlsPlaceholder')}
-                  disabled={blockedByPlatformOrConflict}
-                  onChange={(event) => { source.updateDraft({ urls: event.target.value }) }}
-                />
-              </div>
-              <p className={css.disclaimer}>{t('modal.localDisclaimer')}</p>
-            </>
-          ) : (
-            <>
-              <div className={css.field}>
-                <label className={css.label} htmlFor={projectNameId}>{t('template.localDraft.projectLabel')}</label>
-                <input
-                  id={projectNameId}
-                  className={css.input}
-                  value={draft.projectName}
-                  placeholder={t('template.localDraft.projectPlaceholder')}
-                  disabled={blockedByPlatformOrConflict}
-                  onChange={(event) => { source.updateDraft({ projectName: event.target.value }) }}
-                />
-              </div>
-              <div className={css.field}>
-                <label className={css.label} htmlFor={portalUrlId}>{t('template.localDraft.portalLabel')}</label>
-                <input
-                  id={portalUrlId}
-                  className={css.input}
-                  value={draft.portalUrl}
-                  placeholder={t('template.localDraft.portalPlaceholder')}
-                  disabled={blockedByPlatformOrConflict}
-                  onChange={(event) => { source.updateDraft({ portalUrl: event.target.value }) }}
-                />
-              </div>
-              <div className={css.field}>
-                <label className={css.label} htmlFor={materialsId}>{t('template.localDraft.materialsLabel')}</label>
-                <textarea
-                  id={materialsId}
-                  className={css.textarea}
-                  value={draft.materials}
-                  placeholder={t('template.localDraft.materialsPlaceholder')}
-                  disabled={blockedByPlatformOrConflict}
-                  onChange={(event) => { source.updateDraft({ materials: event.target.value }) }}
-                />
-              </div>
-              <p className={css.disclaimer}>{t('template.localDraft.boundary')}</p>
-            </>
-          )}
-        </div>
-
-        {notice === null ? null : <p className={css.notice} role="status">{notice}</p>}
 
         <div className={css.footer}>
-          <button type="button" className={css.secondaryBtn} onClick={() => { source.closeModal() }}>
+          <Button variant="ghost" size="sm" onClick={() => { source.closeModal() }}>
             {t('action.close')}
-          </button>
+          </Button>
           <button
             type="button"
             className={css.primaryBtn}

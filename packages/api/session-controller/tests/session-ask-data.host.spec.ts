@@ -505,6 +505,60 @@ describe('session ask-data remotes', () => {
     })
   })
 
+  it('previews one selected source on demand and maps unavailable, null, and AskDataError cases', async () => {
+    const unavailable = await harness({ askData: false })
+    await expect(unavailable.remote.previewAskDataSource({ sourceId: 'src-1' })).resolves.toMatchObject({
+      ok: false,
+      error: { code: 'session/ask-data-unavailable' },
+    })
+
+    const { remote, ctx } = await harness()
+    await expect(remote.previewAskDataSource({ sourceId: '' })).resolves.toMatchObject({
+      ok: false,
+      error: { code: 'gateway/bad-request' },
+    })
+    // Default AskData.previewSource returns undefined -> wire null (e.g. saved connections).
+    await expect(remote.previewAskDataSource({ sourceId: 'saved:finance' })).resolves.toEqual({
+      ok: true,
+      value: null,
+    })
+
+    const stub = ctx.get('askData') as StubAskData
+    stub.previewSource = async sourceId => ({
+      source: {
+        id: sourceId,
+        displayName: 'sales.csv',
+        kind: 'import',
+        sourceFormat: 'csv',
+        sizeBytes: 512,
+        warnings: [],
+        missing: false,
+      },
+      tables: [{
+        name: 'sales',
+        rowCount: 2,
+        columns: ['日期', '金额'],
+        sampleRows: [['2026-11-01', 100]],
+      }],
+      warnings: [],
+    })
+    await expect(remote.previewAskDataSource({ sourceId: 'src-1' })).resolves.toMatchObject({
+      ok: true,
+      value: {
+        source: { id: 'src-1', sourceFormat: 'csv', sizeBytes: 512 },
+        tables: [{ name: 'sales', rowCount: 2, sampleRows: [['2026-11-01', 100]] }],
+      },
+    })
+
+    stub.previewSource = async () => {
+      throw new AskDataError('source-missing', 'gone')
+    }
+    await expect(remote.previewAskDataSource({ sourceId: 'src-missing' })).resolves.toMatchObject({
+      ok: false,
+      error: { code: 'session/ask-data-failed' },
+    })
+  })
+
   it('maps aborted, unavailable, remote, and generic import failures', async () => {
     const { remote, ctx } = await harness()
     const stub = ctx.get('askData') as StubAskData

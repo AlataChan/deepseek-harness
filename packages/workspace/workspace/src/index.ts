@@ -82,6 +82,21 @@ export class WorkspaceArchivedSessionPinError extends Error {
   }
 }
 
+/**
+ * An archiveSession request named a session referenced by a durable owner
+ * (such as a video project) whose archive guard refused archival.
+ */
+export class WorkspaceProtectedSessionError extends Error {
+  /**
+   * @param sessionId - The protected session id.
+   * @param reason - Explanation reported by the protecting guard.
+   */
+  constructor(readonly sessionId: SessionId, readonly reason: string) {
+    super(`cannot archive session '${sessionId}': ${reason}`)
+    this.name = 'WorkspaceProtectedSessionError'
+  }
+}
+
 /** A workspace reorder named a source or anchor absent from the durable registry order. */
 export class WorkspaceOrderInvalidError extends Error {
   /**
@@ -130,6 +145,18 @@ declare module '@deepseek-ai/cordis' {
       request: SessionActivityRequest,
       next: () => Promise<readonly SessionActivity[]>,
     ): Promise<readonly SessionActivity[]>
+    /**
+     * Ask composed guards whether a session is protected from archival (for
+     * example, a video project still references the session). Any defined string
+     * refuses archival regardless of `stopActivity`.
+     * @param request - the session about to be archived.
+     * @param next - delegate to remaining guards.
+     * @mode waterfall
+     */
+    'workspace/session-archive-guard'(
+      request: SessionActivityRequest,
+      next: () => Promise<string | undefined>,
+    ): Promise<string | undefined>
     /**
      * Stop a session's running work because the caller archived it with
      * `stopActivity`; the archive set is durable when this dispatches. Each
@@ -367,6 +394,12 @@ export class WorkspaceRegistry extends Service {
       if (this.requireState().archivedSessionIds.includes(sessionId)) return
       if (!(await this.sessionKnown(sessionId))) {
         throw new WorkspaceUnknownSessionError(sessionId, 'archive')
+      }
+      const protectedReason = await this.ctx.waterfall(
+        'workspace/session-archive-guard', { sessionId }, () => Promise.resolve(undefined),
+      )
+      if (protectedReason !== undefined) {
+        throw new WorkspaceProtectedSessionError(sessionId, protectedReason)
       }
       if (options.stopActivity !== true) {
         const activity = await this.ctx.waterfall(

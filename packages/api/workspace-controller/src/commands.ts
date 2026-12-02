@@ -8,6 +8,7 @@ import {
   WorkspaceId,
   WorkspaceMoveInvalidError,
   WorkspaceOrderInvalidError,
+  WorkspaceProtectedSessionError,
   WorkspaceUnknownSessionError,
 } from '@deepseek-ai/dsh-workspace'
 import { RemoteError, remoteErrorOf } from '@deepseek-ai/dsh-typert-protocol'
@@ -168,6 +169,14 @@ export class WorkspaceCommands {
     } catch (error) {
       if (error instanceof WorkspaceUnknownSessionError) {
         throw new RemoteError('session/not-found', error.message, { sessionId: request.sessionId }, { cause: error })
+      }
+      if (error instanceof WorkspaceProtectedSessionError) {
+        throw new RemoteError(
+          'workspace/session-protected',
+          error.message,
+          { sessionId: request.sessionId, reason: error.reason },
+          { cause: error },
+        )
       }
       if (error instanceof WorkspaceActiveSessionError) {
         throw new RemoteError(

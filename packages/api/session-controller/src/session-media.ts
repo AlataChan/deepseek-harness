@@ -5,7 +5,9 @@
  */
 
 import type { Context } from '@deepseek-ai/cordis'
+import type { SessionId } from '@deepseek-ai/dsh-session'
 import { RemoteError } from '@deepseek-ai/dsh-typert-protocol'
+import { WorkspaceId } from '@deepseek-ai/dsh-workspace'
 import { decodeBase64Payload } from './wire-bytes.ts'
 import {
   MEDIA_MAX_DECODED_BYTES,
@@ -16,6 +18,8 @@ import {
   type SessionMediaWork,
   type SessionMediaWorkRequest,
   type SessionSaveMediaWorkAsRequest,
+  type SessionVideoProjectRequest,
+  type SessionVideoProjectResult,
 } from './types.ts'
 
 /** Host methods the overlay registers as `ctx.desktopMedia`. */
@@ -32,6 +36,8 @@ export interface DesktopMediaSeam {
     workspaceId: string | undefined,
   ): Promise<SessionMediaWork>
   saveWorkAs(artifactId: string, destDir: string, filename: string): Promise<{ path: string }>
+  videoProject?(request: SessionVideoProjectRequest, signal: AbortSignal): Promise<SessionVideoProjectResult>
+  isDedicatedProjectSession?(sessionId: SessionId): boolean
 }
 
 /**
@@ -113,6 +119,31 @@ export class SessionMediaController {
         ...request.sessionId === undefined ? {} : { sessionId: request.sessionId },
       })
     } catch (error: unknown) {
+      throw mapMediaError(error, signal)
+    }
+  }
+
+  /** Run one video project operation for a Session or authorized Workspace.
+   * @param request - optional workspace, optional owning session, and operation.
+   * @param signal - caller lifetime.
+   * @returns the requested projects, saved revision, preview, or export.
+   */
+  async videoProject(request: SessionVideoProjectRequest, signal: AbortSignal): Promise<SessionVideoProjectResult> {
+    signal.throwIfAborted()
+    if (request.workspaceId !== undefined) {
+      const workspaceId = WorkspaceId(request.workspaceId)
+      const workspace = this.ctx.workspaceRegistry.get(workspaceId)
+      if (!workspace || (request.sessionId !== undefined && !workspace.sessionIds.includes(request.sessionId))) {
+        throw new RemoteError('workspace/not-found', 'Video project workspace is unavailable to this Session', { workspaceId })
+      }
+    }
+    const media = this.requireMedia()
+    if (media.videoProject === undefined) {
+      throw new RemoteError('session/media-unavailable', 'Video projects need the desktop-media overlay', {})
+    }
+    try {
+      return await media.videoProject(request, signal)
+    } catch (error) {
       throw mapMediaError(error, signal)
     }
   }

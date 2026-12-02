@@ -35,14 +35,15 @@ export type ImportImageMediaType = 'image/png' | 'image/jpeg' | 'image/webp'
 /**
  * Classify a selected filename.
  * @param filename - user-visible name.
- * @returns audio, video, or image kind.
+ * @returns audio, video, image, or subtitle kind.
  */
-export function classifyImportName(filename: string): 'audio' | 'video' | 'image' {
+export function classifyImportName(filename: string): 'audio' | 'video' | 'image' | 'subtitle' {
   const ext = extname(filename).toLowerCase()
   if (AUDIO_EXT.has(ext)) return 'audio'
   if (VIDEO_EXT.has(ext)) return 'video'
   if (IMAGE_EXT.has(ext)) return 'image'
-  throw new MediaError('import-rejected', 'import accepts mp3, m4a, wav, mp4, mov, png, jpg, or webp')
+  if (ext === '.srt') return 'subtitle'
+  throw new MediaError('import-rejected', 'import accepts mp3, m4a, wav, mp4, mov, png, jpg, webp, or srt')
 }
 
 /**
@@ -90,8 +91,19 @@ export async function admitImportBytes(
   env: NodeJS.ProcessEnv = process.env,
   now: () => Date = () => new Date(),
 ): Promise<MediaArtifactRecord> {
-  classifyImportName(request.filename)
+  const kind = classifyImportName(request.filename)
   assertImportSize(request.bytes, limits)
+  if (kind === 'subtitle') {
+    let text: string
+    try {
+      text = new TextDecoder('utf-8', { fatal: true }).decode(request.bytes)
+    } catch {
+      throw new MediaError('import-rejected', 'SRT subtitles must use UTF-8')
+    }
+    if (!/^\d{2,}:\d{2}:\d{2},\d{3}[ \t]+-->[ \t]+\d{2,}:\d{2}:\d{2},\d{3}/mu.test(text)) {
+      throw new MediaError('import-rejected', 'SRT subtitles need a time range')
+    }
+  }
   const digest = sha256Bytes(request.bytes)
   const artifactId = MediaArtifactId(mintMediaId('a'))
   const requestId = MediaRequestId(mintMediaId('r'))

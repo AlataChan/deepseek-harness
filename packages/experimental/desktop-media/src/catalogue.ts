@@ -6,6 +6,7 @@
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
+import { withFileLock, writeFileAtomic } from '@deepseek-ai/dsh-atomic-write'
 import { resolveMediaHome } from './media-home.ts'
 import type { MediaArtifactRecord, MediaVoiceRecord } from './types.ts'
 
@@ -58,9 +59,9 @@ export async function readJsonCatalogue<T>(path: string, fallback: T): Promise<T
   let text: string
   try {
     text = await readFile(path, 'utf8')
-  } catch {
-    // First use, or a missing catalogue file after a clean media home.
-    return fallback
+  } catch (error) {
+    if (error instanceof Error && 'code' in error && error.code === 'ENOENT') return fallback
+    throw error
   }
   return JSON.parse(text) as T
 }
@@ -104,14 +105,14 @@ export async function upsertWork(
   env: NodeJS.ProcessEnv = process.env,
 ): Promise<WorksCatalogue> {
   const path = cataloguePaths(env).works
-  const current = await readJsonCatalogue(path, emptyWorks())
-  const works = [
-    artifact,
-    ...current.works.filter(row => row.artifactId !== artifact.artifactId),
-  ]
-  const next: WorksCatalogue = { version: 1, works }
-  await writeJsonCatalogue(path, next)
-  return next
+  await mkdir(join(path, '..'), { recursive: true })
+  return await withFileLock(path, async () => {
+    const current = await readJsonCatalogue(path, emptyWorks())
+    const works = [artifact, ...current.works.filter(row => row.artifactId !== artifact.artifactId)]
+    const next: WorksCatalogue = { version: 1, works }
+    await writeFileAtomic(path, JSON.stringify(next, null, 2) + '\n', { mode: 0o600 })
+    return next
+  })
 }
 
 /**

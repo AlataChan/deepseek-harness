@@ -1,20 +1,26 @@
 /**
- * Models-page footer: store MINIMAX_API_KEY without adding a chat provider.
+ * Models-page footer for video and speech credentials.
  */
 
 import { useEffect, useState, type FormEvent } from 'react'
 import type { Context as ClientContext } from '@deepseek-ai/cordis'
 import type { PropsLocale } from '@deepseek-ai/dsh-client-ui-slots'
 import { NS } from './locales.ts'
-import type { MediaCredentialsRemotes } from './remotes.ts'
+import { ArkRouteFields } from './ArkRouteFields.tsx'
+import type { ArkSettingsRemotes, MediaCredentialsRemotes } from './remotes.ts'
 import css from './MinimaxKeyCard.module.css'
 
 /** Credential reference the Host media transport resolves. */
 export const MINIMAX_API_KEY_NAME = 'MINIMAX_API_KEY'
 
+/** Ark credential reference used for Seedance video. */
+export const ARK_API_KEY_NAME = 'ARK_API_KEY'
+
 /** Actions injected by the browser plugin. */
 export interface MinimaxKeyCardInjected {
   credentials?: MediaCredentialsRemotes | undefined
+  provider?: 'minimax' | 'seedance'
+  settings?: ArkSettingsRemotes
 }
 
 /** Full props of the MiniMax key card. */
@@ -35,11 +41,14 @@ export function mediaCredentialsOf(ctx: ClientContext): MediaCredentialsRemotes 
 }
 
 /**
- * Render the MiniMax key field for 做视频 / 做配音.
+ * Render one provider key field for conversation media.
  * @param props - credentials remotes and locale.
  * @returns the Models footer card.
  */
-export function MinimaxKeyCard({ credentials, t }: MinimaxKeyCardProps) {
+export function MinimaxKeyCard({ credentials, provider = 'minimax', settings, t }: MinimaxKeyCardProps) {
+  const isArk = provider === 'seedance'
+  const credentialName = isArk ? ARK_API_KEY_NAME : MINIMAX_API_KEY_NAME
+  const name = `desktop-media-${provider}`
   const [draft, setDraft] = useState('')
   const [configured, setConfigured] = useState(false)
   const [writable, setWritable] = useState(true)
@@ -53,19 +62,19 @@ export function MinimaxKeyCard({ credentials, t }: MinimaxKeyCardProps) {
       return
     }
     let cancelled = false
-    void credentials.describe([MINIMAX_API_KEY_NAME]).then((result) => {
+    void credentials.describe([credentialName]).then((result) => {
       if (cancelled) return
       if (!result.ok) {
         setError(t('settings.saveFailed'))
         return
       }
-      const info = result.value[MINIMAX_API_KEY_NAME]
+      const info = result.value[credentialName]
       setConfigured(info?.configured ?? false)
       setWritable(info?.writable ?? true)
       setError(undefined)
     })
     return () => { cancelled = true }
-  }, [credentials, t])
+  }, [credentialName, credentials, t])
 
   const onSubmit = (event: FormEvent<HTMLFormElement>): void => {
     event.preventDefault()
@@ -76,7 +85,7 @@ export function MinimaxKeyCard({ credentials, t }: MinimaxKeyCardProps) {
     }
     if (credentials === undefined || !writable || saving) return
     setSaving(true)
-    void credentials.set(MINIMAX_API_KEY_NAME, value).then((result) => {
+    void credentials.set(credentialName, value).then((result) => {
       setSaving(false)
       if (!result.ok) {
         const message = result.error.message.trim()
@@ -90,17 +99,17 @@ export function MinimaxKeyCard({ credentials, t }: MinimaxKeyCardProps) {
   }
 
   return (
-    <section className={css.card} aria-labelledby="desktop-media-minimax-title">
-      <h2 id="desktop-media-minimax-title" className={css.title}>{t('settings.title')}</h2>
-      <p className={css.description}>{t('settings.description')}</p>
+    <section className={css.card} aria-labelledby={`${name}-title`}>
+      <h2 id={`${name}-title`} className={css.title}>{t(isArk ? 'settings.arkTitle' : 'settings.title')}</h2>
+      <p className={css.description}>{t(isArk ? 'settings.arkDescription' : 'settings.description')}</p>
       <p className={css.status} data-configured={configured || undefined}>
         {configured ? t('settings.configured') : t('settings.missing')}
       </p>
       {!writable && <p className={css.locked}>{t('settings.locked')}</p>}
       <form className={css.form} onSubmit={onSubmit}>
-        <label className={css.label} htmlFor="desktop-media-minimax-key">{t('settings.apiKey')}</label>
+        <label className={css.label} htmlFor={`${name}-key`}>{t('settings.apiKey')}</label>
         <input
-          id="desktop-media-minimax-key"
+          id={`${name}-key`}
           className={css.input}
           type="password"
           autoComplete="off"
@@ -108,11 +117,12 @@ export function MinimaxKeyCard({ credentials, t }: MinimaxKeyCardProps) {
           value={draft}
           onChange={(event) => { setDraft(event.target.value) }}
         />
-        <p className={css.hint}>{t('settings.hint')}</p>
+        <p className={css.hint}>{t(isArk ? 'settings.arkHint' : 'settings.hint')}</p>
         <button type="submit" className={css.save} disabled={!writable || saving}>
-          {t('settings.save')}
+          {t(isArk ? 'settings.arkKeySave' : 'settings.save')}
         </button>
       </form>
+      {isArk && settings !== undefined && <ArkRouteFields settings={settings} t={t} />}
       {error !== undefined && <p className={css.error} role="alert">{error}</p>}
     </section>
   )

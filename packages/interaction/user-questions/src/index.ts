@@ -151,6 +151,15 @@ export class UserQuestionService extends TypertRemoteService {
   }
 
   /**
+   * Read all unresolved questions tracked for one Session.
+   * @param session - Live Session to inspect.
+   * @returns Pending open or continued questions, or empty when the projection is unavailable.
+   */
+  pendingOf(session: Session): readonly PendingUserQuestion[] {
+    return this.questionProjection?.stateOf(session).questions.active ?? []
+  }
+
+  /**
    * Answer a continued question. The reply is steered into the agent as a
    * user message whose source names the call; that message is also the
    * record that closes the question in the projection.

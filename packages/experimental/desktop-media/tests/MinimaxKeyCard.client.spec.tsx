@@ -3,12 +3,14 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { cleanup, fireEvent, render, waitFor } from '@testing-library/react'
 import {
+  ARK_API_KEY_NAME,
   MINIMAX_API_KEY_NAME,
   MinimaxKeyCard,
 } from '../src/client/MinimaxKeyCard.tsx'
 import { zh } from '../src/client/locales.ts'
 import type { TranslateNS } from '@deepseek-ai/dsh-client-ui-slots'
-import type { MediaCredentialsRemotes } from '../src/client/remotes.ts'
+import type { SettingsNamespaceView } from '@deepseek-ai/dsh-api-remotes/client'
+import type { ArkSettingsRemotes, MediaCredentialsRemotes } from '../src/client/remotes.ts'
 
 const t: TranslateNS<'desktop-media'> = key => (
   key in zh ? zh[key as keyof typeof zh] : key
@@ -41,6 +43,42 @@ describe('MinimaxKeyCard', () => {
     })
     await waitFor(() => { expect(view.getByText(zh['settings.configured'])).toBeTruthy() })
     expect((view.getByLabelText(zh['settings.apiKey']) as HTMLInputElement).value).toBe('')
+  })
+
+  it('saves Seedance credentials under the Ark key', async () => {
+    const remotes = credentials()
+    const view = render(<MinimaxKeyCard credentials={remotes} provider="seedance" t={t} />)
+    expect(view.getByRole('heading', { name: zh['settings.arkTitle'] })).toBeTruthy()
+    await waitFor(() => { expect(remotes.describe).toHaveBeenCalledWith([ARK_API_KEY_NAME]) })
+    fireEvent.change(view.getByLabelText(zh['settings.apiKey']), { target: { value: 'ark-test' } })
+    fireEvent.click(view.getByRole('button', { name: zh['settings.arkKeySave'] }))
+    await waitFor(() => { expect(remotes.set).toHaveBeenCalledWith(ARK_API_KEY_NAME, 'ark-test') })
+  })
+
+  it('writes the Ark URL and inference endpoint together at the current settings revision', async () => {
+    const view: SettingsNamespaceView = {
+      ns: 'desktop-media', autoGenerate: true, applies: 'live', schema: {}, secrets: [], revision: 3,
+      value: { seedanceBaseUrl: 'https://ark.cn-beijing.volces.com/api/v3', seedanceModel: 'doubao-seedance-2-0-260128' },
+    }
+    const settings: ArkSettingsRemotes = {
+      describe: vi.fn(async () => ({
+        ok: true as const, value: { namespaces: [view], writable: true, hasDocument: true },
+      })),
+      mutate: vi.fn(async () => ({ ok: true as const, value: { ...view, revision: 4 } })),
+    }
+    const remotes = credentials()
+    const screen = render(<MinimaxKeyCard credentials={remotes} provider="seedance" settings={settings} t={t} />)
+    const url = screen.getByLabelText(zh['settings.arkUrl'])
+    const model = screen.getByLabelText(zh['settings.arkModel'])
+    await waitFor(() => { expect(url).toHaveProperty('value', 'https://ark.cn-beijing.volces.com/api/v3') })
+    fireEvent.change(url, { target: { value: 'https://ark.example.test/api/v3/contents/generations/tasks' } })
+    fireEvent.change(model, { target: { value: 'ep-test' } })
+    fireEvent.click(screen.getByRole('button', { name: zh['settings.arkRouteSave'] }))
+    await waitFor(() => { expect(settings.mutate).toHaveBeenCalledWith('desktop-media', [
+      { op: 'set', path: ['seedanceBaseUrl'], value: 'https://ark.example.test/api/v3' },
+      { op: 'set', path: ['seedanceModel'], value: 'ep-test' },
+    ], 3) })
+    expect(remotes.set).not.toHaveBeenCalled()
   })
 
   it('refuses a blank draft and a missing credentials face', async () => {

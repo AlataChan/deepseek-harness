@@ -13,7 +13,7 @@ import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import { RemoteError } from '@deepseek-ai/dsh-typert-protocol'
 import { createSessionTestRemote } from './test-remote.ts'
 import { isMediaFailure, mapMediaError, type DesktopMediaSeam } from '../src/session-media.ts'
-import type { SessionMediaWork as WireWork } from '../src/types.ts'
+import { MEDIA_MAX_DECODED_BYTES, type SessionMediaWork as WireWork } from '../src/types.ts'
 
 class MediaError extends Error {
   constructor(readonly code: string, message: string) {
@@ -35,7 +35,7 @@ function stubAgent(session: Session): Agent {
   return { id: session.id, session, status: 'idle' } as unknown as Agent
 }
 
-async function harness(options: { media?: DesktopMediaSeam } = {}) {
+async function harness(options: { media?: DesktopMediaSeam; setup?: (ctx: Context) => void } = {}) {
   const cwd = realpathSync(mkdtempSync(join(tmpdir(), 'dsh-media-session-')))
   const ctx = new Context()
   await ctx.plugin(SessionStore)
@@ -67,6 +67,7 @@ async function harness(options: { media?: DesktopMediaSeam } = {}) {
   ctx.agents.setFactory(factory)
   ctx.provide('workspaceRegistry', { get: () => undefined } as never)
   if (options.media !== undefined) ctx.provide('desktopMedia', options.media)
+  options.setup?.(ctx)
   const remote = createSessionTestRemote(ctx, {
     defaultModelSelection: () => ({ provider: 'test', model: 'test-model' }),
     cwd,
@@ -148,6 +149,23 @@ describe('session media remotes', () => {
     })).resolves.toMatchObject({ ok: true, value: { path: '/tmp/saved.mp4' } })
   })
 
+  it('imports media at the decoded byte limit without changing the bytes', async () => {
+    const file = Buffer.alloc(MEDIA_MAX_DECODED_BYTES, 0xa7)
+    const { remote } = await harness({
+      media: mediaStub({
+        importBytes: ({ bytes }) => {
+          expect(file.equals(bytes)).toBe(true)
+          return Promise.resolve(sampleWork)
+        },
+      }),
+    })
+    await expect(remote.importMediaBytes({
+      filename: 'clip.mp4',
+      bytes: file.toString('base64'),
+      sessionId: SessionId('s-1'),
+    })).resolves.toMatchObject({ ok: true, value: sampleWork })
+  })
+
   it('rejects non-canonical import bytes and maps MediaError', async () => {
     const { remote } = await harness({
       media: mediaStub({
@@ -157,6 +175,14 @@ describe('session media remotes', () => {
     await expect(remote.importMediaBytes({
       filename: 'a.mp4',
       bytes: 'aGk',
+      sessionId: SessionId('s-1'),
+    })).resolves.toMatchObject({
+      ok: false,
+      error: { code: 'gateway/bad-request' },
+    })
+    await expect(remote.importMediaBytes({
+      filename: 'a.mp4',
+      bytes: 'aGl=',
       sessionId: SessionId('s-1'),
     })).resolves.toMatchObject({
       ok: false,
@@ -266,5 +292,74 @@ describe('session media remotes', () => {
       ok: false,
       error: { code: 'session/media-failed' },
     })
+  })
+
+  it('routes optional-workspace videoProject requests, rejects foreign workspaces, and hides dedicated project sessions in list & search', async () => {
+    const videoProject = async (req: { workspaceId?: string; operation: { kind: string } }) => {
+      if (req.operation.kind === 'listAll') return { kind: 'listAll' as const, projects: [] }
+      return { kind: 'list' as const, projects: [] }
+    }
+    const dedicatedId = SessionId('video-proj-dedicated')
+    const regularId = SessionId('regular-chat')
+    const { remote } = await harness({
+      media: mediaStub({
+        videoProject,
+        isDedicatedProjectSession: id => id === dedicatedId,
+      }),
+      setup: (ctx) => {
+        ctx.provide('sessionQuery', {
+          listSessions: async () => [
+            { header: { id: dedicatedId, cwd: '/tmp' } },
+            { header: { id: regularId, cwd: '/tmp' } },
+          ],
+          searchSessions: async (request: { query: string }) => ({
+            items: request.query.includes('video-proj')
+              ? [{
+                header: { id: dedicatedId },
+                bestMatch: {
+                  sessionId: dedicatedId,
+                  surface: 'current',
+                  type: 'assistant/message',
+                  snippet: 'video-proj internal',
+                },
+              }]
+              : [{
+                header: { id: regularId },
+                bestMatch: {
+                  sessionId: regularId,
+                  surface: 'current',
+                  type: 'assistant/message',
+                  snippet: 'regular chat',
+                },
+              }],
+          }),
+          searchEvents: async () => ({ items: [] }),
+        } as never)
+      },
+    })
+    await remote.create({ sessionId: regularId })
+    await remote.create({ sessionId: dedicatedId })
+
+    await expect(remote.videoProject({ operation: { kind: 'listAll' } })).resolves.toMatchObject({
+      ok: true,
+      value: { kind: 'listAll', projects: [] },
+    })
+    await expect(remote.videoProject({
+      workspaceId: 'ws-unknown' as never,
+      operation: { kind: 'list' },
+    })).resolves.toMatchObject({
+      ok: false,
+      error: { code: 'workspace/not-found' },
+    })
+    const listed = await remote.list({})
+    if (!listed.ok) throw new Error('Expected list ok')
+    expect(listed.value.items.find(s => s.sessionId === dedicatedId)?.hidden).toBe(true)
+    expect(listed.value.items.find(s => s.sessionId === regularId)?.hidden).toBeUndefined()
+    const hiddenSearch = await remote.search({ query: 'video-proj' })
+    if (!hiddenSearch.ok) throw new Error('Expected search ok')
+    expect(hiddenSearch.value.items).toEqual([])
+    const visibleSearch = await remote.search({ query: 'regular' })
+    if (!visibleSearch.ok) throw new Error('Expected search ok')
+    expect(visibleSearch.value.items.map(item => item.sessionId)).toEqual([regularId])
   })
 })

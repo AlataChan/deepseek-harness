@@ -24,7 +24,7 @@ const config: DesktopMediaConfig = {
 const approved = {
   requestId: MediaRequestId('r_1'),
   kind: 'video' as const,
-  stage: 'approved' as const,
+  stage: 'proposed' as const,
   label: 'pilot',
   inputHashes: ['aa'],
   promptHash: 'p1',
@@ -73,7 +73,7 @@ describe('pilot approval', () => {
     })).rejects.toMatchObject({ code: 'approval-required' })
   })
 
-  it('reuses an unchanged stored approval', async () => {
+  it('reserves a matching proposal before attempting to start a job', async () => {
     const ctx = new Context()
     ctx.provide('jobs', {
       start() { throw new Error('no job controller attached') },

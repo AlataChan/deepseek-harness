@@ -3,8 +3,28 @@
  * @module @deepseek-ai/dsh-experimental-desktop-media/runtime
  */
 
+import { access } from 'node:fs/promises'
 import { runNativeCommand, type NativeCommandRunner } from '@deepseek-ai/dsh-native-command'
 import { MediaError } from './error.ts'
+
+/** Default candidate macOS Chinese font files checked for subtitle burn-in. */
+export const CHINESE_FONT_CANDIDATES: readonly { readonly fontName: string; readonly path: string }[] = [
+  { fontName: 'PingFang SC', path: '/System/Library/Fonts/PingFang.ttc' },
+  { fontName: 'STHeiti', path: '/System/Library/Fonts/STHeiti Light.ttc' },
+  { fontName: 'Songti SC', path: '/System/Library/Fonts/Supplemental/Songti.ttc' },
+  { fontName: 'Noto Sans CJK SC', path: '/Library/Fonts/NotoSansCJKsc-Regular.otf' },
+]
+
+/** Detailed capability probe result for a candidate FFmpeg/ffprobe pair. */
+export interface RuntimeCapabilities {
+  readonly encodersReady: boolean
+  readonly ffprobeReady: boolean
+  readonly libassAvailable: boolean
+  readonly chineseFontAvailable: boolean
+  readonly fontName?: string
+  readonly subtitleMode: 'burn-in' | 'external-srt'
+  readonly versionLine: string
+}
 
 /** Parsed `ffmpeg -version` configuration flags that decide shippability. */
 export interface FfmpegLicenseReport {
@@ -121,6 +141,77 @@ export async function assertUserRuntimeReady(
     signal,
     run,
   )
+}
+
+/**
+ * Probe encoders, ffprobe availability, libass subtitle filter support, and readable Chinese fonts.
+ * @param binaries - absolute ffmpeg and ffprobe executables.
+ * @param signal - caller lifetime.
+ * @param options - injectable runner and font checker for deterministic tests.
+ * @returns capability summary and resolved subtitle mode.
+ */
+export async function probeRuntimeCapabilities(
+  binaries: { readonly ffmpeg: string; readonly ffprobe: string },
+  signal: AbortSignal,
+  options: {
+    readonly run?: NativeCommandRunner
+    readonly fontExists?: (path: string) => Promise<boolean>
+  } = {},
+): Promise<RuntimeCapabilities> {
+  const run = options.run ?? runNativeCommand
+  const fontExists = options.fontExists ?? (async (path: string) => {
+    try {
+      await access(path)
+      return true
+    } catch {
+      return false
+    }
+  })
+
+  await assertEncodersAvailable(
+    binaries.ffmpeg,
+    [DEFAULT_VIDEO_ENCODER, DEFAULT_AUDIO_ENCODER],
+    signal,
+    run,
+  )
+
+  const versionOut = await run(binaries.ffmpeg, ['-version'], signal, 'hidden')
+  const versionLine = versionOut.stdout.split(/\r?\n/u)[0]?.trim() ?? ''
+
+  let ffprobeReady = false
+  try {
+    await run(binaries.ffprobe, ['-version'], signal, 'hidden')
+    ffprobeReady = true
+  } catch {
+    ffprobeReady = false
+  }
+
+  let libassAvailable = false
+  try {
+    const filtersOut = await run(binaries.ffmpeg, ['-hide_banner', '-filters'], signal, 'hidden')
+    libassAvailable = /^\s*[A-Z.]{2,3}\s+subtitles\s+V->V\b/mu.test(filtersOut.stdout)
+      && /^\s*[A-Z.]{2,3}\s+ass\s+V->V\b/mu.test(filtersOut.stdout)
+  } catch {
+    libassAvailable = false
+  }
+
+  let fontName: string | undefined
+  for (const candidate of CHINESE_FONT_CANDIDATES) {
+    if (await fontExists(candidate.path)) {
+      fontName = candidate.fontName
+      break
+    }
+  }
+  const chineseFontAvailable = fontName !== undefined
+  return {
+    encodersReady: true,
+    ffprobeReady,
+    libassAvailable,
+    chineseFontAvailable,
+    ...(fontName === undefined ? {} : { fontName }),
+    subtitleMode: libassAvailable && chineseFontAvailable ? 'burn-in' : 'external-srt',
+    versionLine,
+  }
 }
 
 /**

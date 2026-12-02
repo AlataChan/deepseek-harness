@@ -1006,6 +1006,7 @@ export const CLIENT_SLOT_API: readonly ClientSlotEntry[] = [
       'experimental-desktop-ask-knowledge KnowledgeCapabilitiesRow id \'desktop-ask-knowledge\'',
       'experimental-desktop-browser BrowserCapabilitiesRow id \'desktop-browser-entry\'',
       'experimental-desktop-media CreationShortcuts id \'desktop-media.video\'',
+      'experimental-desktop-media CreationShortcuts id \'desktop-media.workbench\'',
       'experimental-desktop-media CreationShortcuts id \'desktop-media.speech\'',
       'experimental-desktop-media CreationShortcuts id \'desktop-media.clone\'',
       'experimental-desktop-speech-transcribe TranscriptAudioRow id \'desktop-speech-transcribe\'',
@@ -2335,6 +2336,7 @@ export const CLIENT_SLOT_API: readonly ClientSlotEntry[] = [
       'client-ui-plugin-manager PluginManagerPage',
       'client-ui-schedule TaskManagerPage',
       'experimental-client-ui-assistants AssistantDirectory',
+      'experimental-desktop-media WorkbenchPage',
     ],
     replaceRisk: 'shadows-shipped-ui',
     example: 'return {\n  inject: [\'slots\'],\n  apply(ctx) {\n    ctx.slots.inject(\'main\', () => ctx.slots.register(\n      { name: \'main\', key: \'<one key the owner dispatches>\' },\n      () => React.createElement(\'div\', null, \'hello\'),\n    ))\n  },\n}',
@@ -3102,6 +3104,7 @@ export const CLIENT_SLOT_API: readonly ClientSlotEntry[] = [
     declaredBy: 'an entry in \'settings.section\' (client-ui-settings-models), so it exists while that entry is mounted',
     occupants: [
       'experimental-desktop-media MinimaxKeyCard id \'desktop-media-minimax-key\'',
+      'experimental-desktop-media MinimaxKeyCard id \'desktop-media-ark-key\'',
     ],
     replaceRisk: 'none',
     example: 'return {\n  inject: [\'slots\'],\n  apply(ctx) {\n    ctx.slots.inject(\'settings.models.footer\', () => ctx.slots.register(\n      { name: \'settings.models.footer\', id: \'my-entry\', order: 100, label: \'My entry\' },\n      () => React.createElement(\'div\', null, \'hello\'),\n    ))\n  },\n}',

@@ -181,25 +181,22 @@ describe('DocumentList client component', () => {
   })
 })
 
-describe('LibrarySettingsSection with DocumentList expansion', () => {
-  it('expands library and fetches documents when listDocuments is provided', async () => {
+describe('LibrarySettingsSection 3A split workspace', () => {
+  it('auto-selects the first library, switches libraries in the persistent rail, and fetches documents', async () => {
     const listLibraries = vi.fn().mockResolvedValue({
       ok: true,
-      value: [{ id: 'lib-1', displayName: '机构规范库', documentCount: 2 }],
-    })
-    const removeLibrary = vi.fn().mockResolvedValue({ ok: true })
-    const listDocuments = vi.fn().mockResolvedValue({
-      ok: true,
       value: [
-        {
-          id: 'doc-x',
-          filename: 'charter.md',
-          originalAvailable: true,
-          searchable: true,
-          status: 'completed',
-        },
+        { id: 'lib-1', displayName: '机构规范库', documentCount: 2 },
+        { id: 'lib-2', displayName: '志愿者手册', documentCount: 1 },
       ],
     })
+    const removeLibrary = vi.fn().mockResolvedValue({ ok: true })
+    const listDocuments = vi.fn(async (id: string) => ({
+      ok: true,
+      value: id === 'lib-1'
+        ? [{ id: 'doc-x', filename: 'charter.md', originalAvailable: true, searchable: true, status: 'completed' as const }]
+        : [{ id: 'doc-y', filename: 'handbook.pdf', originalAvailable: true, searchable: true, status: 'paused' as const, stage: 'awaiting_approval', estimatedTokens: 1200, planHash: 'p2' }],
+    }))
 
     const view = render(
       <LibrarySettingsSection
@@ -210,14 +207,236 @@ describe('LibrarySettingsSection with DocumentList expansion', () => {
       />,
     )
 
-    expect(await view.findByText('机构规范库')).toBeTruthy()
-
-    // Click toggle button to expand documents
-    const toggle = view.getByRole('button', { expanded: false })
-    fireEvent.click(toggle)
-
-    expect(listDocuments).toHaveBeenCalledWith('lib-1')
     expect(await view.findByText('charter.md')).toBeTruthy()
+    expect(listDocuments).toHaveBeenCalledWith('lib-1')
+
+    // Switch to the second library in the persistent left rail.
+    fireEvent.click(view.getByRole('button', { name: /志愿者手册/ }))
+    expect(await view.findByText('handbook.pdf')).toBeTruthy()
+    expect(listDocuments).toHaveBeenCalledWith('lib-2')
+
+    // Filter to 需处理 tab: only 志愿者手册 (awaiting_approval) stays visible.
+    fireEvent.click(view.getByRole('tab', { name: /需处理/ }))
+    expect(view.queryByRole('button', { name: /机构规范库/ })).toBeNull()
+    expect(view.getByRole('button', { name: /志愿者手册/ })).toBeTruthy()
+
+    // Search filter narrows the rail live.
+    fireEvent.click(view.getByRole('tab', { name: '全部' }))
+    const search = view.getByLabelText(zh['settings.searchPlaceholder'])
+    fireEvent.change(search, { target: { value: '机构' } })
+    expect(view.getByRole('button', { name: /机构规范库/ })).toBeTruthy()
+    expect(view.queryByRole('button', { name: /志愿者手册/ })).toBeNull()
+  })
+
+  it('creates and renames libraries via inline controls and portaled overflow menu', async () => {
+    const createLibrary = vi.fn(async (name: string) => ({
+      ok: true as const,
+      value: { id: 'lib-new', displayName: name, documentCount: 0 },
+    }))
+    const renameLibrary = vi.fn(async () => ({ ok: true as const }))
+    const view = render(
+      <LibrarySettingsSection
+        listLibraries={async () => ({ ok: true, value: [{ id: 'lib-1', displayName: '旧库名', documentCount: 1 }] })}
+        removeLibrary={async () => ({ ok: true })}
+        createLibrary={createLibrary}
+        renameLibrary={renameLibrary}
+        t={t}
+      />,
+    )
+    await view.findByRole('button', { name: /旧库名/ })
+
+    // Create a new library inline.
+    fireEvent.click(view.getByRole('button', { name: zh['settings.newLibrary'] }))
+    fireEvent.change(view.getByLabelText(zh['settings.createPlaceholder']), { target: { value: '2026 年度项目库' } })
+    fireEvent.click(view.getByRole('button', { name: zh['settings.createConfirm'] }))
+    await waitFor(() => {
+      expect(createLibrary).toHaveBeenCalledWith('2026 年度项目库')
+      expect(view.getByRole('button', { name: /2026 年度项目库/ })).toBeTruthy()
+    })
+
+    // Rename the selected library through the portaled overflow menu.
+    fireEvent.click(view.getByRole('button', { name: zh['settings.moreActions'] }))
+    const renameItem = await waitFor(() => {
+      const found = [...document.body.querySelectorAll('[role="menuitem"]')].find(el => el.textContent?.includes(zh['picker.rename']))
+      expect(found).toBeTruthy()
+      return found!
+    })
+    fireEvent.click(renameItem)
+    fireEvent.change(view.getByLabelText(zh['picker.renamePlaceholder']), { target: { value: '2026 项目归档库' } })
+    fireEvent.click(view.getByRole('button', { name: zh['picker.renameSave'] }))
+    await waitFor(() => {
+      expect(renameLibrary).toHaveBeenCalledWith('lib-new', '2026 项目归档库')
+      expect(view.getByRole('button', { name: /2026 项目归档库/ })).toBeTruthy()
+    })
+  })
+
+  it('discovers issues in initially unselected libraries on cold open without polling them and reports scan failures honestly', async () => {
+    vi.useFakeTimers()
+    const listDocuments = vi.fn(async (id: string) => {
+      if (id === 'lib-1') {
+        return {
+          ok: true,
+          value: [{ id: 'd1', filename: 'ok.md', originalAvailable: true, searchable: true, status: 'completed' as const, wikiReady: true }],
+        }
+      }
+      if (id === 'lib-2') {
+        return {
+          ok: true,
+          value: [{ id: 'd2', filename: 'pending.pdf', originalAvailable: true, searchable: true, status: 'paused' as const, stage: 'awaiting_approval', estimatedTokens: 2000, planHash: 'p2' }],
+        }
+      }
+      return { ok: false }
+    })
+    const view = render(
+      <LibrarySettingsSection
+        listLibraries={async () => ({
+          ok: true,
+          value: [
+            { id: 'lib-1', displayName: '健康库', documentCount: 1 },
+            { id: 'lib-2', displayName: '待审批库', documentCount: 1 },
+            { id: 'lib-3', displayName: '异常库', documentCount: 1 },
+          ],
+        })}
+        removeLibrary={async () => ({ ok: true })}
+        listDocuments={listDocuments}
+        t={t}
+      />,
+    )
+    // Flush cold-open listLibraries + initial selected fetch + one-shot unselected scan.
+    await act(async () => {
+      for (let i = 0; i < 6; i += 1) await Promise.resolve()
+    })
+    // Without clicking lib-2 or lib-3, 需处理 already shows both libraries (1 awaiting approval + 1 failed scan).
+    const attentionTab = view.getByRole('tab', { name: /需处理/ })
+    expect(attentionTab.textContent).toContain('2')
+    fireEvent.click(attentionTab)
+    expect(view.queryByRole('button', { name: /健康库/ })).toBeNull()
+    expect(view.getByRole('button', { name: /待审批库/ })).toBeTruthy()
+    expect(view.getByRole('button', { name: /异常库/ })).toBeTruthy()
+    expect(view.getByText(zh['settings.scanFailedBadge'])).toBeTruthy()
+
+    // Advancing timers polls ONLY the selected library (lib-1), never unselected lib-2 or lib-3.
+    const lib2CallsBefore = listDocuments.mock.calls.filter(([id]) => id === 'lib-2').length
+    const lib3CallsBefore = listDocuments.mock.calls.filter(([id]) => id === 'lib-3').length
+    expect(lib2CallsBefore).toBe(1)
+    expect(lib3CallsBefore).toBe(1)
+    await act(async () => { await vi.advanceTimersByTimeAsync(4600) })
+    expect(listDocuments.mock.calls.filter(([id]) => id === 'lib-2')).toHaveLength(1)
+    expect(listDocuments.mock.calls.filter(([id]) => id === 'lib-3')).toHaveLength(1)
+    expect(listDocuments.mock.calls.filter(([id]) => id === 'lib-1').length).toBeGreaterThan(2)
+  })
+
+  it('preserves a newly selected library when an earlier library removal settles afterwards', async () => {
+    const removal = Promise.withResolvers<{ ok: boolean }>()
+    const removeLibrary = vi.fn(() => removal.promise)
+    const view = render(
+      <LibrarySettingsSection
+        listLibraries={async () => ({
+          ok: true,
+          value: [
+            { id: 'lib-a', displayName: '库 A' },
+            { id: 'lib-b', displayName: '库 B' },
+            { id: 'lib-c', displayName: '库 C' },
+          ],
+        })}
+        removeLibrary={removeLibrary}
+        t={t}
+      />,
+    )
+    await view.findByRole('button', { name: /库 A/ })
+    // Start removing 库 A (currently selected).
+    fireEvent.click(view.getByRole('button', { name: zh['settings.moreActions'] }))
+    const removeItem = await waitFor(() => {
+      const found = [...document.body.querySelectorAll('[role="menuitem"]')].find(el => el.textContent?.includes(zh['settings.remove']))
+      expect(found).toBeTruthy()
+      return found!
+    })
+    fireEvent.click(removeItem)
+    expect(removeLibrary).toHaveBeenCalledWith('lib-a')
+
+    // Before removal settles, user switches to 库 C.
+    fireEvent.click(view.getByRole('button', { name: /库 C/ }))
+    expect(view.getByRole('heading', { name: '库 C' })).toBeTruthy()
+
+    // Removal of 库 A resolves: selection MUST remain on 库 C, not jump to 库 B!
+    await act(async () => {
+      removal.resolve({ ok: true })
+      await removal.promise
+    })
+    expect(view.queryByRole('button', { name: /库 A/ })).toBeNull()
+    expect(view.getByRole('heading', { name: '库 C' })).toBeTruthy()
+  })
+
+  it('completes the bounded attention scan and settles loading when rows mutate mid-scan across >3 libraries', async () => {
+    const pending = new Map<string, ReturnType<typeof Promise.withResolvers<{ ok: boolean; value: readonly DocumentStatusItem[] }>>>()
+    const listDocuments = vi.fn((id: string) => {
+      const deferred = Promise.withResolvers<{ ok: boolean; value: readonly DocumentStatusItem[] }>()
+      pending.set(id, deferred)
+      return deferred.promise
+    })
+    const renameLibrary = vi.fn(async () => ({ ok: true as const }))
+    const view = render(
+      <LibrarySettingsSection
+        listLibraries={async () => ({
+          ok: true,
+          value: [
+            { id: 'lib-1', displayName: '库 1' },
+            { id: 'lib-2', displayName: '库 2' },
+            { id: 'lib-3', displayName: '库 3' },
+            { id: 'lib-4', displayName: '库 4' },
+            { id: 'lib-5', displayName: '库 5' },
+          ],
+        })}
+        removeLibrary={async () => ({ ok: true })}
+        renameLibrary={renameLibrary}
+        listDocuments={listDocuments}
+        t={t}
+      />,
+    )
+    await view.findByRole('button', { name: /库 1/ })
+    // Concurrency is 3 for unselected libraries (lib-2, lib-3, lib-4 started; lib-5 queued).
+    await waitFor(() => {
+      expect(pending.has('lib-2')).toBe(true)
+      expect(pending.has('lib-3')).toBe(true)
+      expect(pending.has('lib-4')).toBe(true)
+    })
+    expect(pending.has('lib-5')).toBe(false)
+
+    // Switch to 需处理 tab while scan is active: shows honest checking status.
+    fireEvent.click(view.getByRole('tab', { name: /需处理/ }))
+    expect(view.getAllByText(zh['settings.scanChecking']).length).toBeGreaterThan(0)
+
+    // Mutate rows mid-scan by renaming lib-1 via the overflow menu.
+    fireEvent.click(view.getByRole('button', { name: zh['settings.moreActions'] }))
+    const renameItem = await waitFor(() => {
+      const found = [...document.body.querySelectorAll('[role="menuitem"]')].find(el => el.textContent?.includes(zh['picker.rename']))
+      expect(found).toBeTruthy()
+      return found!
+    })
+    fireEvent.click(renameItem)
+    fireEvent.change(view.getByLabelText(zh['picker.renamePlaceholder']), { target: { value: '库 1 重命名' } })
+    fireEvent.click(view.getByRole('button', { name: zh['picker.renameSave'] }))
+    await waitFor(() => { expect(renameLibrary).toHaveBeenCalledWith('lib-1', '库 1 重命名') })
+
+    // Resolve lib-1..lib-4 as healthy; queued lib-5 must still start and report its pending approval!
+    const okDoc: DocumentStatusItem = { id: 'ok', filename: 'ok.md', originalAvailable: true, searchable: true, status: 'completed', wikiReady: true }
+    const attnDoc: DocumentStatusItem = { id: 'attn', filename: 'approval.pdf', originalAvailable: true, searchable: true, status: 'paused', stage: 'awaiting_approval', estimatedTokens: 900, planHash: 'p5' }
+    await act(async () => {
+      pending.get('lib-1')?.resolve({ ok: true, value: [okDoc] })
+      pending.get('lib-2')?.resolve({ ok: true, value: [okDoc] })
+      pending.get('lib-3')?.resolve({ ok: true, value: [okDoc] })
+      pending.get('lib-4')?.resolve({ ok: true, value: [okDoc] })
+      await Promise.resolve()
+    })
+    await waitFor(() => { expect(pending.has('lib-5')).toBe(true) })
+    await act(async () => {
+      pending.get('lib-5')?.resolve({ ok: true, value: [attnDoc] })
+      await Promise.resolve()
+    })
+    await waitFor(() => {
+      expect(view.queryByText(zh['settings.scanChecking'])).toBeNull()
+      expect(view.getByRole('button', { name: /库 5/ })).toBeTruthy()
+    })
   })
 })
 
@@ -303,20 +522,21 @@ it('shows a separate migration warning while keeping document controls usable', 
   expect(view.getByRole('alert').textContent).toContain('本次启动不再自动重试')
   expect(view.getByText('Still usable.md')).toBeTruthy()
   fireEvent.click(view.getByRole('button', { name: zh['docs.approveBudget'] }))
-  await waitFor(() => expect(approve).toHaveBeenCalledWith(item))
+  await waitFor(() => { expect(approve).toHaveBeenCalledWith(item) })
 })
 
 it('keeps a newer document poll when an older request settles last', async () => {
+  vi.useFakeTimers()
   const old = Promise.withResolvers<{ ok: boolean; value: readonly DocumentStatusItem[] }>()
   const recent = Promise.withResolvers<{ ok: boolean; value: readonly DocumentStatusItem[] }>()
   const listDocuments = vi.fn().mockReturnValueOnce(old.promise).mockReturnValueOnce(recent.promise)
   const view = render(<LibrarySettingsSection t={t}
     listLibraries={async () => ({ ok: true, value: [{ id: 'poll', displayName: '状态轮询' }] })}
     removeLibrary={async () => ({ ok: true })} listDocuments={listDocuments} />)
-  const toggle = await view.findByRole('button', { name: /状态轮询/ })
-  vi.useFakeTimers()
-  fireEvent.click(toggle)
+  await act(async () => { await Promise.resolve(); await Promise.resolve() })
+  expect(listDocuments).toHaveBeenCalledTimes(1)
   await act(async () => { await vi.advanceTimersByTimeAsync(1500) })
+  expect(listDocuments).toHaveBeenCalledTimes(2)
   const item: DocumentStatusItem = { id: 'poll-doc', filename: 'New completed state', status: 'completed', originalAvailable: true, searchable: true }
   await act(async () => { recent.resolve({ ok: true, value: [item] }) })
   expect(view.getByText('New completed state')).toBeTruthy()
@@ -411,9 +631,9 @@ it('reports a viewer failure and enables another attempt without leaving the but
   const button = view.getByRole('button', { name: zh['docs.viewSources'] })
   fireEvent.click(button)
   expect((await view.findByRole('alert')).textContent).toBe('VIEWER_UNAVAILABLE_4471')
-  await waitFor(() => expect(button.hasAttribute('disabled')).toBe(false))
+  await waitFor(() => { expect(button.hasAttribute('disabled')).toBe(false) })
   fireEvent.click(button)
-  await waitFor(() => expect(button.hasAttribute('disabled')).toBe(false))
+  await waitFor(() => { expect(button.hasAttribute('disabled')).toBe(false) })
   expect(viewSources).toHaveBeenCalledTimes(2)
   expect(view.queryByRole('alert')).toBeNull()
 })
@@ -428,14 +648,14 @@ it('adds several files into the selected library, retains failures, and refreshe
   const first = new File(['first'], 'first.md')
   const second = new File(['second'], 'second.pdf')
   fireEvent.change(input, { target: { files: [first, second] } })
-  await waitFor(() => expect(addDocument).toHaveBeenCalledTimes(2))
+  await waitFor(() => { expect(addDocument).toHaveBeenCalledTimes(2) })
   expect(addDocument).toHaveBeenNthCalledWith(1, 'library-a', first)
   expect(addDocument).toHaveBeenNthCalledWith(2, 'library-a', second)
-  await waitFor(() => expect(view.getByRole('status').textContent).toContain('已添加 1 份文档'))
+  await waitFor(() => { expect(view.getByRole('status').textContent).toContain('已添加 1 份文档') })
   expect(view.getByRole('alert').textContent).toContain('first.md: refused file')
   expect(listLibraries).toHaveBeenCalledTimes(2)
   expect(listDocuments).toHaveBeenCalledWith('library-a')
-  expect(view.getByText('Training')).toBeTruthy()
+  expect(view.getByRole('button', { name: /Training/ })).toBeTruthy()
 })
 
 it('prevents duplicate upload gestures while an addition is still pending', async () => {
@@ -450,7 +670,13 @@ it('prevents duplicate upload gestures while an addition is still pending', asyn
   fireEvent.change(input, { target: { files: [file] } })
   expect(addDocument).toHaveBeenCalledTimes(1)
   expect(input.hasAttribute('disabled')).toBe(true)
-  expect(view.getByRole('button', { name: zh['settings.remove'] }).hasAttribute('disabled')).toBe(true)
+  fireEvent.click(view.getByRole('button', { name: zh['settings.moreActions'] }))
+  const removeItem = await waitFor(() => {
+    const found = [...document.body.querySelectorAll('[role="menuitem"]')].find(el => el.textContent?.includes(zh['settings.remove']))
+    expect(found).toBeTruthy()
+    return found as HTMLButtonElement
+  })
+  expect(removeItem.disabled || removeItem.getAttribute('aria-disabled') === 'true').toBe(true)
   await act(async () => { wait.resolve(undefined); await wait.promise })
-  await waitFor(() => expect(input.hasAttribute('disabled')).toBe(false))
+  await waitFor(() => { expect(input.hasAttribute('disabled')).toBe(false) })
 })

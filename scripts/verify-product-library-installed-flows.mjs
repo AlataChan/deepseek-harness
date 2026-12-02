@@ -85,10 +85,13 @@ async function withWebKitSession({ name, locale = 'zh-CN', prepareHome, openArti
   for (const dir of [home, workspace, cache, oaHome]) mkdirSync(dir, { recursive: true })
 
   let child
+  let exited
+  let lines
   let server
   let browser
   let browserServer
   let page
+  let stopPromise
   let closing = false
   let deliveryError
   let rejectBridgeFailure
@@ -120,33 +123,59 @@ async function withWebKitSession({ name, locale = 'zh-CN', prepareHome, openArti
     })
   }
 
-  const stop = async () => {
-    closing = true
-    if (page) await page.close().catch(() => {})
-    if (browser) await browser.close().catch(() => {})
-    if (browserServer) await browserServer.close().catch(() => {})
-    if (server) await new Promise(done => server.close(done))
-    if (child && !child.killed) {
-      child.kill('SIGTERM')
-      await new Promise(done => {
-        const timer = setTimeout(() => { child.kill('SIGKILL'); done() }, 3000)
-        child.once('exit', () => { clearTimeout(timer); done() })
-      })
-    }
-    try {
-      const oaCli = join(target.pluginRoot, 'dsh-open-artifact', 'scripts', 'open-artifact.mjs')
-      if (existsSync(oaCli)) {
-        execFileSync(target.node, [oaCli, 'daemon', 'stop'], {
-          cwd: workspace,
-          env: { HOME: home, PATH: `${dirname(target.node)}:/usr/bin:/bin`, OPEN_ARTIFACT_HOME: oaHome },
-          stdio: 'pipe',
-          timeout: 10000,
-        })
+  const stop = () => {
+    if (stopPromise) return stopPromise
+    stopPromise = (async () => {
+      closing = true
+      const failures = []
+      if (browserServer) {
+        const proc = browserServer.process()
+        const killBrowser = setTimeout(() => { proc.kill('SIGKILL') }, 5000)
+        try { await browserServer.close() } catch (error) { failures.push(error) } finally { clearTimeout(killBrowser) }
       }
-    } catch {
-      // Daemon may not have been started in this session.
-    }
-    rmSync(temp, { recursive: true, force: true })
+      if (server) {
+        server.closeAllConnections()
+        await new Promise(done => server.close(done))
+      }
+      for (const job of pending.values()) {
+        clearTimeout(job.timer)
+        job.reject(new Error('Verifier closing'))
+      }
+      pending.clear()
+      if (child) {
+        // End stdin so carrier-harness reaches EOF and runs shutdown_for_harness(),
+        // which cleanly shuts down and reaps the Node companion before exiting.
+        if (!child.stdin.destroyed && !child.stdin.writableEnded) child.stdin.end()
+        const kill = setTimeout(() => {
+          if (child.exitCode === null && child.signalCode === null) {
+            failures.push(new Error('carrier-harness did not exit after stdin EOF within 8s'))
+            child.kill('SIGKILL')
+          }
+        }, 8000)
+        try {
+          await exited
+        } finally {
+          clearTimeout(kill)
+        }
+      }
+      if (lines) lines.close()
+      try {
+        const oaCli = join(target.pluginRoot, 'dsh-open-artifact', 'scripts', 'open-artifact.mjs')
+        if (existsSync(oaCli)) {
+          execFileSync(target.node, [oaCli, 'daemon', 'stop'], {
+            cwd: workspace,
+            env: { HOME: home, PATH: `${dirname(target.node)}:/usr/bin:/bin`, OPEN_ARTIFACT_HOME: oaHome },
+            stdio: 'pipe',
+            timeout: 15000,
+          })
+        }
+      } catch (error) {
+        failures.push(error)
+      }
+      rmSync(temp, { recursive: true, force: true })
+      if (failures.length) throw new AggregateError(failures, `[${name}] Teardown failed`)
+    })()
+    return stopPromise
   }
 
   try {
@@ -172,12 +201,13 @@ async function withWebKitSession({ name, locale = 'zh-CN', prepareHome, openArti
       cwd: workspace,
       stdio: ['pipe', 'pipe', 'pipe'],
     })
+    exited = new Promise(done => { child.once('exit', done); child.once('error', done) })
     child.stderr.on('data', chunk => { stderr = (stderr + chunk).slice(-16000) })
     child.on('error', failBridge)
     child.stdin.on('error', failBridge)
     child.on('exit', code => { failBridge(new Error(`Rust bridge exited ${code}: ${stderr}`)) })
 
-    const lines = createInterface({ input: child.stdout })
+    lines = createInterface({ input: child.stdout })
     lines.on('line', line => {
       let value
       try {

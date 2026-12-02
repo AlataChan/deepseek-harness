@@ -40,6 +40,11 @@ export function DocumentList({
     <div className={css.container}>
       <div className={css.header}>
         <h3 className={css.title}>{t('docs.title')}</h3>
+        {items.length > 0 && (
+          <span className={css.count}>
+            {t('picker.documentCount').replace('{count}', String(items.length))}
+          </span>
+        )}
       </div>
       {items.length === 0 ? (
         <p className={css.empty}>{t('docs.empty')}</p>

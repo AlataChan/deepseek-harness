@@ -72,7 +72,9 @@ describe('CreationShortcuts', () => {
     )
     fireEvent.click(view.getByRole('menuitem', { name: '做视频' }))
     await waitFor(() => {
-      expect(inputActions.setDraft).toHaveBeenCalledWith(zh['prompt.video'])
+      expect(inputActions.setDraft).toHaveBeenCalledWith(
+        `/conversation-media-creation /octopus-shortform-story-gates ${zh['prompt.video']}`,
+      )
     })
     expect(inputActions.submit).toHaveBeenCalledTimes(1)
     fireEvent.click(view.getByRole('menuitem', { name: '做配音' }))
@@ -153,7 +155,7 @@ describe('CreationShortcuts', () => {
     })
   })
 
-  it('asks for the MiniMax key before sending a shortcut', async () => {
+  it('starts video planning before checking the media runtime and requires a key for voiceover', async () => {
     const inputActions = {
       setDraft: vi.fn(),
       submit: vi.fn(),
@@ -161,20 +163,68 @@ describe('CreationShortcuts', () => {
       removeAttachment: vi.fn(),
       pruneAttachments: vi.fn(),
     }
+    const api = remotes()
+    const mediaCredentials = credentials(false)
     const view = render(
       <CreationShortcuts {...({
         inputActions,
         close: () => {},
-        remotes: remotes(),
-        credentials: credentials(false),
+        remotes: api,
+        credentials: mediaCredentials,
         t,
       } as CreationShortcutsProps)} />,
     )
     fireEvent.click(view.getByRole('menuitem', { name: '做视频' }))
+    expect(inputActions.submit).toHaveBeenCalledTimes(1)
+    expect(api.mediaRuntimeStatus).not.toHaveBeenCalled()
+    expect(mediaCredentials.describe).not.toHaveBeenCalled()
+    fireEvent.click(view.getByRole('menuitem', { name: '做配音' }))
     await waitFor(() => {
       expect(view.getByRole('alert').textContent).toBe(zh['preflight.keyMissing'])
     })
-    expect(inputActions.setDraft).not.toHaveBeenCalled()
-    expect(inputActions.submit).not.toHaveBeenCalled()
+    expect(inputActions.setDraft).toHaveBeenCalledTimes(1)
+    expect(inputActions.submit).toHaveBeenCalledTimes(1)
+  })
+
+  it('opens Video Workbench from Home without sessionId and hides it when workbenchEnabled is false', async () => {
+    const openWorkbench = vi.fn()
+    const close = vi.fn()
+    const view = render(
+      <CreationShortcuts {...({
+        close,
+        action: 'workbench',
+        presentation: 'card',
+        inert: true,
+        remotes: remotes(),
+        credentials: credentials(true),
+        openWorkbench,
+        t,
+      } as CreationShortcutsProps)} />,
+    )
+    const card = await view.findByRole('button', { name: new RegExp(zh['shortcut.workbench']) })
+    expect(card.getAttribute('data-capability-id')).toBe('desktop-media.workbench')
+    fireEvent.click(card)
+    expect(openWorkbench).toHaveBeenCalledTimes(1)
+    expect(close).toHaveBeenCalledTimes(1)
+    view.unmount()
+
+    const disabled = render(
+      <CreationShortcuts {...({
+        close,
+        action: 'workbench',
+        remotes: remotes({
+          mediaRuntimeStatus: vi.fn(async () => ({
+            ok: true as const,
+            value: { ready: true, guidance: '', workbenchEnabled: false },
+          })),
+        }),
+        credentials: credentials(true),
+        openWorkbench,
+        t,
+      } as CreationShortcutsProps)} />,
+    )
+    await waitFor(() => {
+      expect(disabled.queryByRole('menuitem', { name: zh['shortcut.workbench'] })).toBeNull()
+    })
   })
 })

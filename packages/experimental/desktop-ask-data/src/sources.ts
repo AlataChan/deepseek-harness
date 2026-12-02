@@ -15,11 +15,11 @@ import type { Context } from '@deepseek-ai/cordis'
 import { parseSpreadsheet, extensionOf } from './import-spreadsheet.ts'
 import { SAMPLE_DISPLAY_NAME } from './limits.ts'
 import {
-  assertInsideImport, importDir, readManifest, toListSource, writeManifest,
-  type StoredAskDataSource,
+  assertInsideImport, assertRealpathInsideImport, importDir, ManifestError, readManifest,
+  toListSource, writeManifest, type StoredAskDataSource,
 } from './manifest.ts'
-import { listUnmatchedSaved } from './saved-connections.ts'
-import { findSqlite3, readSqlitePreview, writeSqliteFile } from './sqlite-write.ts'
+import { listUnmatchedSaved, profileIdFromSavedSource } from './saved-connections.ts'
+import { findSqlite3, readSqlitePreview, readSqlitePreviewReadOnly, writeSqliteFile } from './sqlite-write.ts'
 
 /** Packaged stock SQLite sample used when the Host has no sqlite3 binary. */
 const SAMPLE_SQLITE = fileURLToPath(new URL('../samples/sample-sales.sqlite', import.meta.url))
@@ -203,6 +203,46 @@ export function importSampleSource(
     const source = await toListSource(dataHome, row)
     return { source, tables, warnings: [] }
   })
+}
+
+/**
+ * Read a bounded schema and sample-row preview for one selected managed source
+ * inside `data-sources/imports/<id>/`. External saved connections return
+ * undefined without probing.
+ * @param dataHome - resolved data-sources directory.
+ * @param sourceId - selected source id.
+ * @param signal - caller lifetime.
+ * @returns bounded preview, or undefined when preview is unavailable.
+ */
+export async function previewManagedSource(
+  dataHome: string,
+  sourceId: AskDataSourceId,
+  signal?: AbortSignal,
+): Promise<AskDataImportPreview | undefined> {
+  signal?.throwIfAborted()
+  if (profileIdFromSavedSource(sourceId) !== undefined) return undefined
+  const row = await getStoredSource(dataHome, sourceId)
+  signal?.throwIfAborted()
+  const source = await toListSource(dataHome, row)
+  if (source.missing) return undefined
+  let verifiedSqlite: string
+  try {
+    verifiedSqlite = await assertRealpathInsideImport(dataHome, row.id, row.sqlitePath)
+  } catch (error: unknown) {
+    if (error instanceof ManifestError && error.code === 'path-escape') {
+      throw new AskDataError('source-invalid', `data source "${sourceId}" escapes its import directory`)
+    }
+    return undefined
+  }
+  signal?.throwIfAborted()
+  const readTables = await readSqlitePreviewReadOnly(verifiedSqlite)
+  const tables = readTables !== undefined && readTables.length > 0
+    ? readTables
+    : row.kind === 'sample'
+      ? [SAMPLE_TABLE_PREVIEW]
+      : undefined
+  if (tables === undefined) return undefined
+  return { source, tables, warnings: [...row.warnings] }
 }
 
 /**

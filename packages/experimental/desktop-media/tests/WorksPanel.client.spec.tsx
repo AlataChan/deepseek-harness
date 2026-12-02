@@ -3,7 +3,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { cleanup, fireEvent, render, waitFor } from '@testing-library/react'
 import { openListedSession, WorksPanel } from '../src/client/WorksPanel.tsx'
-import { setWorksOpen } from '../src/client/works-state.ts'
+import { setWorksOpen, worksOpen } from '../src/client/works-state.ts'
 import { zh } from '../src/client/locales.ts'
 import type { TranslateNS } from '@deepseek-ai/dsh-client-ui-slots'
 import type { MediaSessionRemotes, MediaWorkRow } from '../src/client/remotes.ts'
@@ -114,7 +114,7 @@ describe('WorksPanel', () => {
     })
     expect(view.baseElement.querySelector('[data-kind="video"]')).toBeTruthy()
     expect(view.baseElement.querySelector('[data-kind="speech"]')).toBeTruthy()
-    expect(view.getByText('还没有安装视频工具。请安装 FFmpeg 后运行 scripts/install-media-runtime.sh')).toBeTruthy()
+    expect(view.getByText('还没有设置视频工具。请打开安装包，双击「设置视频工具.command」')).toBeTruthy()
     expect(view.getByText('5s')).toBeTruthy()
     expect(view.getByText('来源会话已删除')).toBeTruthy()
 
@@ -193,7 +193,7 @@ describe('WorksPanel', () => {
     await waitFor(() => {
       expect(view.getByText('样片.mp4')).toBeTruthy()
     })
-    expect(view.queryByText('还没有安装视频工具。请安装 FFmpeg 后运行 scripts/install-media-runtime.sh')).toBeNull()
+    expect(view.queryByText('还没有设置视频工具。请打开安装包，双击「设置视频工具.command」')).toBeNull()
     fireEvent.click(view.getAllByText('复制路径')[0]!)
     await waitFor(() => {
       expect(api.copyMediaWorkPath).toHaveBeenCalled()
@@ -219,9 +219,87 @@ describe('WorksPanel', () => {
     expect(again.queryByRole('dialog')).toBeNull()
   })
 
+  it('imports an MP4 into the selected session and refreshes Works', async () => {
+    setWorksOpen(true)
+    const imported: MediaWorkRow = {
+      ...sample, name: '镜头配方.mp4', kind: 'import', artifactId: 'local-export', workspaceId: 'w-1',
+    }
+    let available: readonly MediaWorkRow[] = []
+    const importMediaBytes = vi.fn<MediaSessionRemotes['importMediaBytes']>(async () => {
+      available = [imported]
+      return { ok: true, value: imported }
+    })
+    const view = render(
+      <WorksPanel
+        remotes={remotes({
+          importMediaBytes,
+          listMediaWorks: async () => ({ ok: true, value: available }),
+        })}
+        current={{ id: 's-1', workspaceId: 'w-1' }}
+        sessionsById={{ 's-1': { id: 's-1', workspaceId: 'w-1' } }}
+        openSession={() => {}}
+        t={t}
+      />,
+    )
+    const picker = view.getByLabelText('导入 MP4')
+    fireEvent.change(picker, { target: { files: [new File(['bytes'], 'wrong.txt')] } })
+    expect(view.getByRole('alert').textContent).toContain('MP4')
+    expect(importMediaBytes).not.toHaveBeenCalled()
+    fireEvent.change(picker, { target: { files: [new File(['bytes'], imported.name, { type: 'video/mp4' })] } })
+    expect(await view.findByText(imported.name)).toBeTruthy()
+    expect(importMediaBytes).toHaveBeenCalledExactlyOnceWith({
+      filename: imported.name, bytes: 'Ynl0ZXM=', sessionId: 's-1', workspaceId: 'w-1',
+    }, expect.any(AbortSignal))
+  })
+
   it('opens a listed session through the helper', () => {
     const open = vi.fn()
     openListedSession('s-9', open)
     expect(open).toHaveBeenCalledWith(SessionId('s-9'))
+  })
+
+  it('lists projects with active job & pending approval status, quick-plays latestExport, and navigates to the workbench without the old editing form', async () => {
+    setWorksOpen(true)
+    const openProject = vi.fn()
+    const project = {
+      projectId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+      workspaceId: 'w-1',
+      sessionStatus: 'dedicated' as const,
+      activeJob: { kind: 'export' as const, startedAt: '2026-11-26T00:00:00.000Z' },
+      pendingApprovalCount: 2,
+      latestExport: { ...sample, artifactId: 'a_exported', workspaceId: 'w-1', name: '导出成片.mp4', kind: 'composed' as const },
+      draft: {
+        baseRevision: 1,
+        updatedAt: '2026-11-26T00:00:00.000Z',
+        title: '作品项目',
+        shots: [],
+      },
+      revisions: [{ revision: 1, title: '作品项目', shots: [] }],
+    }
+    const videoProject = vi.fn(async (req: { operation: { kind: string } }) => {
+      if (req.operation.kind === 'listAll') {
+        return { ok: true as const, value: { kind: 'listAll' as const, projects: [project] } }
+      }
+      return { ok: true as const, value: { kind: 'preview' as const, size: 1, version: 'v1', bytes: 'AA==' } }
+    })
+    const view = render(
+      <WorksPanel
+        remotes={remotes({ videoProject })}
+        current={{ id: 's-1', workspaceId: 'w-1' }}
+        sessionsById={{ 's-1': { id: 's-1', workspaceId: 'w-1' } }}
+        openSession={() => {}}
+        openProject={openProject}
+        t={t}
+      />,
+    )
+    await waitFor(() => {
+      expect(view.getByText('作品项目')).toBeTruthy()
+    })
+    expect(view.getByText(zh['works.jobExport'])).toBeTruthy()
+    expect(view.getByText('待确认 2')).toBeTruthy()
+    expect(view.queryByRole('button', { name: zh['projects.save'] })).toBeNull()
+    fireEvent.click(view.getByRole('button', { name: zh['works.continueEditing'] }))
+    expect(openProject).toHaveBeenCalledWith(project.projectId)
+    expect(worksOpen()).toBe(false)
   })
 })

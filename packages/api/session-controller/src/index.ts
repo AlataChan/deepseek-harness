@@ -85,6 +85,7 @@ import type {
   SessionCommitAskDataRequest,
   SessionCommitAskDataValue,
   SessionImportAskDataSpreadsheetRequest,
+  SessionPreviewAskDataSourceRequest,
   SessionCommerceImportPreview,
   SessionCommerceSource,
   SessionCommitCommerceRequest,
@@ -122,6 +123,8 @@ import type {
   SessionMediaWork,
   SessionMediaWorkRequest,
   SessionSaveMediaWorkAsRequest,
+  SessionVideoProjectRequest,
+  SessionVideoProjectResult,
 } from './types.ts'
 import { SessionAskDataController } from './ask-data.ts'
 import { SessionCommerceController } from './commerce.ts'
@@ -587,6 +590,20 @@ export class SessionController extends TypertRemoteService {
   }
 
   /**
+   * Read a bounded schema and sample preview for one locally managed ask-data source.
+   * @param request - source identity.
+   * @param signal - caller lifetime; abort stops the preview read.
+   * @returns bounded preview, or null when the source has no local preview.
+   */
+  @Remote('previewAskDataSource')
+  previewAskDataSource(
+    request: SessionPreviewAskDataSourceRequest,
+    signal: AbortSignal,
+  ): Promise<SessionAskDataImportPreview | null> {
+    return this.askData.previewSource(request, signal)
+  }
+
+  /**
    * Bind one source to a Session. Host does not guess the current Session.
    * Pass `sessionId` only when the caller already has a blank (or already
    * bound-to-this-source) Session.
@@ -762,6 +779,17 @@ export class SessionController extends TypertRemoteService {
     signal: AbortSignal,
   ): Promise<SessionMediaWork> {
     return this.media.importBytes(request, signal)
+  }
+
+  /**
+   * Read, save, or export a video project without activating an Agent.
+   * @param request - workspace, session, and operation.
+   * @param signal - caller lifetime.
+   * @returns result of the selected operation.
+   */
+  @Remote('videoProject')
+  videoProject(request: SessionVideoProjectRequest, signal: AbortSignal): Promise<SessionVideoProjectResult> {
+    return this.media.videoProject(request, signal)
   }
 
   /**

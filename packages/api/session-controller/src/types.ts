@@ -169,6 +169,8 @@ export interface SessionSummary {
   readonly blank: boolean
   readonly parentSessionId?: SessionId
   readonly origin?: 'subagent'
+  /** True when the Session is a dedicated backing record hidden from ordinary lists and search. */
+  readonly hidden?: boolean
   readonly cwd?: string
   readonly projections?: SessionProjectionHints
 }
@@ -286,6 +288,17 @@ export interface SessionMediaVoice {
 export interface SessionMediaRuntimeStatus {
   readonly ready: boolean
   readonly guidance: string
+  readonly homeDisplay?: string | undefined
+  readonly workbenchEnabled?: boolean | undefined
+  readonly source?: 'configured' | 'env' | 'managed' | 'user' | 'none' | undefined
+  readonly subtitleMode?: 'burn-in' | 'external-srt' | undefined
+  readonly libassAvailable?: boolean | undefined
+  readonly chineseFontAvailable?: boolean | undefined
+  readonly fontName?: string | undefined
+  readonly distributionConfigured?: boolean | undefined
+  readonly installState?: 'idle' | 'installing' | 'failed' | 'cancelled' | undefined
+  readonly installError?: string | undefined
+  readonly runtimeVersion?: string | undefined
 }
 
 /** Optional workspace or session filter for Works. */
@@ -293,6 +306,370 @@ export interface SessionListMediaWorksRequest {
   readonly workspaceId?: string
   readonly sessionId?: string
 }
+
+/** Normalized crop framing for one aspect ratio. */
+export interface VideoShotCrop {
+  readonly focalX: number
+  readonly focalY: number
+  readonly zoom: number
+}
+
+/** Independent aspect framing settings stored per shot. */
+export interface VideoShotFraming {
+  readonly landscape?: VideoShotCrop | undefined
+  readonly portrait?: VideoShotCrop | undefined
+}
+
+/** One saved position in a video timeline. */
+export interface VideoProjectShot {
+  readonly shotId: string
+  readonly artifactId?: string | undefined
+  readonly label?: string | undefined
+  readonly copy?: string | undefined
+  readonly durationSeconds?: number | undefined
+  readonly visualSource?: 'local' | 'generate-still' | 'generate-video' | 'missing' | undefined
+  readonly visualPrompt?: string | undefined
+  readonly framing?: VideoShotFraming | undefined
+}
+
+/** One editable caption cue timed from narration duration or imported SRT. */
+export interface VideoCaptionCue {
+  readonly cueId: string
+  readonly startSeconds: number
+  readonly endSeconds: number
+  readonly text: string
+  readonly shotId?: string | undefined
+}
+
+/** Initial caption presentation presets shared between preview and export. */
+export interface VideoCaptionStyle {
+  readonly size?: 'small' | 'medium' | 'large' | undefined
+  readonly position?: 'bottom' | 'center' | 'top' | undefined
+  readonly background?: 'none' | 'dark' | 'light' | undefined
+}
+
+/** One timed narration segment bound to an audio artifact and optional shot. */
+export interface VideoNarrationTrackItem {
+  readonly artifactId: string
+  readonly startsAtSeconds: number
+  readonly shotId?: string | undefined
+  readonly label?: string | undefined
+  readonly durationSeconds?: number | undefined
+}
+
+/** Optional local tracks and output aspect ratio for a project revision. */
+export interface VideoProjectTracks {
+  readonly layout?: 'landscape' | 'portrait' | undefined
+  readonly narration?: readonly VideoNarrationTrackItem[] | undefined
+  readonly musicId?: string | undefined
+  readonly subtitlesId?: string | undefined
+  readonly captions?: readonly VideoCaptionCue[] | undefined
+  readonly captionSource?: 'editable' | 'srt' | undefined
+  readonly captionStyle?: VideoCaptionStyle | undefined
+}
+
+/** Parameters for the pinned Shotcraft template and workspace PNG replacements. */
+export interface VideoProjectRecipe {
+  readonly theme: string
+  readonly shot?: string | undefined
+  readonly frame: number
+  readonly screenshots?: readonly { readonly texture: string; readonly artifactId: string }[] | undefined
+}
+
+/** Read-only source shot entry captured from a conversation or topic draft. */
+export interface VideoProjectSourceShot {
+  readonly label: string
+  readonly durationSeconds?: number | undefined
+  readonly assetRef?: string | undefined
+}
+
+/** Read-only source asset reference captured for the workbench source panel. */
+export interface VideoProjectSourceAssetRef {
+  readonly artifactId: string
+  readonly name: string
+  readonly kind: string
+}
+
+/** Read-only source context attached to a video project. */
+export interface VideoProjectSource {
+  readonly sessionId?: SessionId | undefined
+  readonly copy?: string | undefined
+  readonly shots?: readonly VideoProjectSourceShot[] | undefined
+  readonly assetRefs?: readonly VideoProjectSourceAssetRef[] | undefined
+}
+
+/** Autosaved working draft distinct from immutable formal revisions. */
+export interface VideoProjectDraft {
+  readonly baseRevision: number
+  readonly updatedAt: string
+  readonly title: string
+  readonly script?: string | undefined
+  readonly targetDurationSeconds?: number | undefined
+  readonly shots: readonly VideoProjectShot[]
+  readonly tracks?: VideoProjectTracks | undefined
+  readonly recipe?: VideoProjectRecipe | undefined
+  readonly selectedShotId?: string | undefined
+  readonly previewPositionSeconds?: number | undefined
+}
+
+/** Immutable saved title and ordered shots. */
+export interface VideoProjectRevision {
+  readonly revision: number
+  readonly title: string
+  readonly script?: string | undefined
+  readonly targetDurationSeconds?: number | undefined
+  readonly shots: readonly VideoProjectShot[]
+  readonly tracks?: VideoProjectTracks | undefined
+  readonly recipe?: VideoProjectRecipe | undefined
+}
+
+/** Status of one project-scoped paid media generation request. */
+export interface VideoProjectGenerationRecord {
+  readonly requestId: string
+  readonly createRequestId: string
+  readonly projectId: string
+  readonly shotId?: string | undefined
+  readonly mode: 'still' | 'video' | 'speech'
+  readonly stage:
+    | 'proposed'
+    | 'approved'
+    | 'submitted'
+    | 'running'
+    | 'downloaded'
+    | 'composed'
+    | 'failed'
+    | 'stopped'
+    | 'pending-recovery'
+  readonly label: string
+  readonly prompt: string
+  readonly model?: string | undefined
+  readonly provider?: 'minimax' | 'seedance' | undefined
+  readonly seedanceBaseUrl?: string | undefined
+  readonly ratio?: '21:9' | '16:9' | '4:3' | '1:1' | '3:4' | '9:16' | undefined
+  readonly duration?: number | undefined
+  readonly resolution?: string | undefined
+  readonly imageIds?: readonly string[] | undefined
+  readonly imageMode?: 'reference' | 'first_last' | undefined
+  readonly voiceId?: string | undefined
+  readonly promptHash: string
+  readonly inputHashes: readonly string[]
+  readonly estimatedYuan: number
+  readonly providerTaskId?: string | undefined
+  readonly jobId?: string | undefined
+  readonly artifactId?: string | undefined
+  readonly durationSeconds?: number | undefined
+  readonly failure?: string | undefined
+  readonly createdAt: string
+}
+
+/** A workspace project and its saved history, newest first. */
+export interface VideoProject {
+  readonly projectId: string
+  readonly workspaceId?: string
+  readonly workspaceTitle?: string
+  readonly backingSessionId?: SessionId
+  readonly sessionStatus?: 'dedicated' | 'verified-legacy' | 'unverified'
+  readonly source?: VideoProjectSource | undefined
+  readonly sourceAccessible?: boolean
+  readonly draft?: VideoProjectDraft | undefined
+  readonly draftConflict?: boolean
+  readonly archived?: boolean
+  readonly activeJob?: { readonly kind: 'export' | 'preview'; readonly startedAt: string }
+  readonly pendingApprovalCount?: number
+  readonly latestExport?: SessionMediaWork
+  readonly revisions: readonly VideoProjectRevision[]
+}
+
+/** Shot input accepted by project save, create, draft, and preview operations. */
+export interface VideoProjectShotInput {
+  readonly shotId?: string | undefined
+  readonly artifactId?: string | undefined
+  readonly label?: string | undefined
+  readonly copy?: string | undefined
+  readonly durationSeconds?: number | undefined
+  readonly visualSource?: 'local' | 'generate-still' | 'generate-video' | 'missing' | undefined
+  readonly visualPrompt?: string | undefined
+  readonly framing?: VideoShotFraming | undefined
+}
+
+/** Workspace-scoped video workbench operation. */
+export interface SessionVideoProjectRequest {
+  readonly sessionId?: SessionId
+  readonly workspaceId?: string
+  readonly operation:
+    | { readonly kind: 'list'; readonly includeArchived?: boolean }
+    | { readonly kind: 'listAll'; readonly includeArchived?: boolean }
+    | { readonly kind: 'get'; readonly projectId: string }
+    | {
+      readonly kind: 'create'
+      readonly createRequestId: string
+      readonly title: string
+      readonly script?: string | undefined
+      readonly targetDurationSeconds?: number | undefined
+      readonly shots?: readonly VideoProjectShotInput[]
+      readonly tracks?: VideoProjectTracks | undefined
+      readonly recipe?: VideoProjectRecipe | undefined
+      readonly source?: VideoProjectSource | undefined
+    }
+    | {
+      readonly kind: 'save'
+      readonly projectId?: string
+      readonly createRequestId?: string
+      readonly expectedRevision: number
+      readonly clearDraft?: boolean | undefined
+      readonly title: string
+      readonly script?: string | undefined
+      readonly targetDurationSeconds?: number | undefined
+      readonly shots: readonly VideoProjectShotInput[]
+      readonly tracks?: VideoProjectTracks | undefined
+      readonly recipe?: VideoProjectRecipe | undefined
+      readonly source?: VideoProjectSource | undefined
+    }
+    | {
+      readonly kind: 'saveDraft'
+      readonly projectId: string
+      readonly baseRevision: number
+      readonly title: string
+      readonly script?: string | undefined
+      readonly targetDurationSeconds?: number | undefined
+      readonly shots: readonly VideoProjectShotInput[]
+      readonly tracks?: VideoProjectTracks | undefined
+      readonly recipe?: VideoProjectRecipe | undefined
+      readonly selectedShotId?: string | undefined
+      readonly previewPositionSeconds?: number | undefined
+    }
+    | { readonly kind: 'discardDraft'; readonly projectId: string }
+    | { readonly kind: 'duplicate'; readonly projectId: string; readonly createRequestId: string; readonly fromDraft?: boolean }
+    | { readonly kind: 'archive'; readonly projectId: string; readonly archived: boolean }
+    | { readonly kind: 'export'; readonly projectId: string; readonly revision: number }
+    | { readonly kind: 'budget'; readonly projectId: string }
+    | { readonly kind: 'preview'; readonly artifactId: string; readonly projectId?: string; readonly offset: number; readonly version?: string; readonly lease?: boolean }
+    | { readonly kind: 'readAudio'; readonly artifactId: string; readonly projectId?: string; readonly offset: number }
+    | {
+      readonly kind: 'renderPreview'
+      readonly projectId: string
+      readonly scope: 'full' | 'shot'
+      readonly shotId?: string
+      readonly title: string
+      readonly script?: string | undefined
+      readonly targetDurationSeconds?: number | undefined
+      readonly shots: readonly VideoProjectShotInput[]
+      readonly tracks?: VideoProjectTracks | undefined
+      readonly recipe?: VideoProjectRecipe | undefined
+    }
+    | { readonly kind: 'cancelPreview'; readonly projectId: string }
+    | { readonly kind: 'releasePreview'; readonly projectId: string; readonly version: string }
+    | { readonly kind: 'openSource'; readonly projectId: string }
+    | {
+      readonly kind: 'draftTopic'
+      readonly projectId: string
+      readonly topic: string
+      readonly targetDurationSeconds: number
+      readonly layout: 'landscape' | 'portrait'
+      readonly expectedRevision: number
+      readonly notes?: string | undefined
+    }
+    | {
+      readonly kind: 'proposeGeneration'
+      readonly projectId: string
+      readonly createRequestId: string
+      readonly shotId?: string | undefined
+      readonly mode: 'still' | 'video' | 'speech'
+      readonly prompt: string
+      readonly provider?: 'minimax' | 'seedance' | undefined
+      readonly ratio?: '21:9' | '16:9' | '4:3' | '1:1' | '3:4' | '9:16' | undefined
+      readonly duration?: number | undefined
+      readonly resolution?: string | undefined
+      readonly imageIds?: readonly string[] | undefined
+      readonly imageMode?: 'reference' | 'first_last' | undefined
+      readonly voiceId?: string | undefined
+    }
+    | {
+      readonly kind: 'confirmGeneration'
+      readonly projectId: string
+      readonly requestId: string
+      readonly promptHash: string
+      readonly inputHashes: readonly string[]
+      readonly estimatedYuan: number
+      readonly decision: 'approve' | 'reject'
+    }
+    | { readonly kind: 'cancelGeneration'; readonly projectId: string; readonly requestId: string }
+    | { readonly kind: 'generationStatus'; readonly projectId: string }
+    | { readonly kind: 'runtimeInstall' }
+    | { readonly kind: 'runtimeDetect' }
+    | { readonly kind: 'runtimeCancel' }
+    | { readonly kind: 'recipeOptions' }
+    | { readonly kind: 'recipePreview'; readonly projectId: string; readonly revision: number }
+}
+
+/** Result of a video workbench operation. */
+export type SessionVideoProjectResult =
+  | { readonly kind: 'list'; readonly projects: readonly VideoProject[] }
+  | { readonly kind: 'listAll'; readonly projects: readonly VideoProject[] }
+  | { readonly kind: 'get'; readonly project: VideoProject }
+  | { readonly kind: 'create'; readonly project: VideoProject }
+  | { readonly kind: 'save'; readonly project: VideoProject }
+  | { readonly kind: 'saveDraft'; readonly project: VideoProject }
+  | { readonly kind: 'discardDraft'; readonly project: VideoProject }
+  | { readonly kind: 'duplicate'; readonly project: VideoProject }
+  | { readonly kind: 'archive'; readonly project: VideoProject }
+  | { readonly kind: 'export'; readonly work: SessionMediaWork; readonly subtitleMode?: 'burn-in' | 'external-srt' }
+  | {
+    readonly kind: 'budget'
+    readonly session: { readonly calls: number; readonly yuan: number; readonly maxCalls: number; readonly maxYuan: number }
+    readonly project: { readonly calls: number; readonly yuan: number; readonly unavailableSources: number }
+  }
+  | { readonly kind: 'preview'; readonly size: number; readonly version: string; readonly bytes: string }
+  | { readonly kind: 'readAudio'; readonly size: number; readonly mimeType: string; readonly bytes: string }
+  | {
+    readonly kind: 'renderPreview'
+    readonly artifactId: string
+    readonly version: string
+    readonly size: number
+    readonly subtitleMode: 'burn-in' | 'external-srt'
+    readonly durationSeconds: number
+    readonly cached: boolean
+    readonly token: number
+  }
+  | { readonly kind: 'cancelPreview'; readonly cancelled: boolean }
+  | { readonly kind: 'releasePreview'; readonly released: boolean }
+  | { readonly kind: 'openSource'; readonly sessionId: SessionId; readonly workspaceId: string }
+  | {
+    readonly kind: 'draftTopic'
+    readonly status: 'started' | 'model-missing' | 'already-running'
+    readonly project: VideoProject
+    readonly message?: string | undefined
+  }
+  | {
+    readonly kind: 'proposeGeneration'
+    readonly record: VideoProjectGenerationRecord
+    readonly budget: { readonly calls: number; readonly yuan: number; readonly maxCalls: number; readonly maxYuan: number }
+  }
+  | {
+    readonly kind: 'confirmGeneration'
+    readonly record: VideoProjectGenerationRecord
+    readonly deduplicated?: boolean | undefined
+  }
+  | { readonly kind: 'cancelGeneration'; readonly record: VideoProjectGenerationRecord }
+  | {
+    readonly kind: 'generationStatus'
+    readonly generations: readonly VideoProjectGenerationRecord[]
+    readonly topicDraftStatus: 'idle' | 'running' | 'completed' | 'model-missing' | 'failed'
+    readonly topicDraftError?: string | undefined
+    readonly budget: { readonly calls: number; readonly yuan: number; readonly maxCalls: number; readonly maxYuan: number }
+  }
+  | { readonly kind: 'runtimeInstall'; readonly status: SessionMediaRuntimeStatus }
+  | { readonly kind: 'runtimeDetect'; readonly detected: boolean; readonly status: SessionMediaRuntimeStatus }
+  | { readonly kind: 'runtimeCancel'; readonly cancelled: boolean; readonly status: SessionMediaRuntimeStatus }
+  | {
+    readonly kind: 'recipeOptions'
+    readonly ready: boolean
+    readonly themes: readonly string[]
+    readonly frames: number
+    readonly shots: readonly { readonly id: string; readonly frames: number }[]
+    readonly textures: readonly string[]
+  }
+  | { readonly kind: 'recipePreview'; readonly bytes: string }
 
 /** Artifact addressed by an opaque catalogue id. */
 export interface SessionMediaWorkRequest {
@@ -531,13 +908,27 @@ export interface SessionAskDataSource {
   readonly lastUsedAt?: string
   readonly warnings: readonly string[]
   readonly missing: boolean
+  readonly sourceFormat?: string
+  readonly sizeBytes?: number
+  readonly updatedAt?: string
+  readonly databaseHint?: string
+  readonly readonly?: boolean
 }
+
+/** Request a bounded preview for one locally managed ask-data source. */
+export interface SessionPreviewAskDataSourceRequest {
+  readonly sourceId: string
+}
+
+/** One cell value in a bounded table sample preview. */
+export type SessionAskDataPreviewCell = string | number | null
 
 /** One imported table as shown in preview. */
 export interface SessionAskDataTablePreview {
   readonly name: string
   readonly rowCount: number
   readonly columns: readonly string[]
+  readonly sampleRows?: readonly (readonly SessionAskDataPreviewCell[])[]
 }
 
 /** Result of an ask-data import Remote. */

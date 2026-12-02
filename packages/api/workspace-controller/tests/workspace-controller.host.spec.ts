@@ -477,4 +477,27 @@ describe('first-use Remote', () => {
     await expect(controller.initializeDefault(new AbortController().signal))
       .rejects.toThrow('permission denied')
   })
+
+  it('rejects session archival with workspace/session-protected when an archive guard protects the session even with stopActivity', async () => {
+    const { controller, ctx, root } = await harness()
+    const path = stageDir(root, 'protected-ws')
+    const { workspace } = await controller.create({ path })
+    const sid = SessionId('s-protected-project')
+    const session = ctx.sessions.create(sid, { meta: { cwd: path } })
+    const ownerWs = ctx.workspaceRegistry.get(workspace.workspaceId)!
+    await ownerWs.attachSession(session.id)
+
+    ctx.on('workspace/session-archive-guard', ({ sessionId: target }, next) => {
+      if (target === sid) return Promise.resolve('referenced by a video project')
+      return next()
+    })
+
+    await expect(controller.archiveSession({
+      sessionId: sid,
+      stopActivity: true,
+    })).rejects.toMatchObject({
+      code: 'workspace/session-protected',
+      details: { sessionId: sid },
+    })
+  })
 })

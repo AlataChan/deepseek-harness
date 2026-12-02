@@ -16,14 +16,14 @@ import { askDataBindingProjectionDefinition, type AskDataBinding } from '@deepse
 import type { ProjectionHandle } from '@deepseek-ai/dsh-session-projection'
 import type {
   AskDataBindLease, AskDataBindRequest, AskDataImportPreview, AskDataImportSpreadsheetRequest,
-  AskDataSource,
+  AskDataSource, AskDataSourceId,
 } from '@deepseek-ai/dsh-host-ask-data'
 import type {} from '@deepseek-ai/dsh-agent'
 import type {} from '@deepseek-ai/dsh-session-projection'
 import type {} from '@deepseek-ai/dsh-system-prompt'
 import { bindSource } from './bind.ts'
 import { renderAskDataLimitsPrompt } from './prompt-limits.ts'
-import { importSampleSource, importSpreadsheetSource, listAllSources } from './sources.ts'
+import { importSampleSource, importSpreadsheetSource, listAllSources, previewManagedSource } from './sources.ts'
 
 /** Validated plugin configuration. */
 export interface Config {
@@ -118,6 +118,20 @@ export default class DesktopAskData extends AskData {
    */
   override importSample(signal?: AbortSignal): Promise<AskDataImportPreview> {
     return importSampleSource(this.dataHome, signal)
+  }
+
+  /**
+   * Read a bounded schema and sample-row preview for one locally managed source.
+   * External saved connections return undefined without probing.
+   * @param sourceId - selected source identity.
+   * @param signal - caller lifetime; abort stops the preview read.
+   * @returns bounded preview, or undefined when unavailable.
+   */
+  override previewSource(
+    sourceId: AskDataSourceId,
+    signal?: AbortSignal,
+  ): Promise<AskDataImportPreview | undefined> {
+    return previewManagedSource(this.dataHome, sourceId, signal)
   }
 
   /**

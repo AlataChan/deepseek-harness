@@ -53,6 +53,8 @@ Extraction uses paragraph or sentence boundaries where available and labels ever
 
 ## Model Experience
 
+Use **Clear selection** in the composer’s knowledge bar to detach the library from the current conversation. The next turn omits the library retrieval instructions. The library, its documents, and the conversation history are preserved.
+
 ### Bound retrieve prompt
 
 #### What the model sees

@@ -18,3 +18,5 @@ xattr -cr /Applications/octopus_DSH.app
 也可以双击「安装并打开.command」，若系统拦截，改用上面三、四步。
 
 装好后：Settings → Models 填 API Key，新建会话选「公益项目助手」。
+
+使用视频功能时，双击此安装包中的「设置视频工具.command」。如未安装 Homebrew，请先按终端提示安装。

@@ -581,13 +581,35 @@ if [[ -f "$SESSION_CLIENT" ]] && grep -q 'askKnowledgeListDocuments' "$SESSION_C
 else
   bad "bundled session-controller remote face missing askKnowledgeListDocuments — rebuild that Host face before packaging"
 fi
+KNOWLEDGE_CLIENT="$RES/profile-plugins/@deepseek-ai/dsh-experimental-desktop-ask-knowledge/lib/client.js"
+if [[ -f "$KNOWLEDGE_CLIENT" && -f "$SESSION_CLIENT" ]] \
+  && grep -q 'dock.detach' "$KNOWLEDGE_CLIENT" \
+  && grep -q '取消选择' "$KNOWLEDGE_CLIENT" \
+  && grep -q 'detachAskKnowledge' "$KNOWLEDGE_CLIENT" \
+  && grep -q 'detachAskKnowledge' "$SESSION_CLIENT"; then
+  ok "bundled Ask Knowledge includes the clear selection action and session Remote"
+else
+  bad "bundled Ask Knowledge is missing the clear selection action or session Remote"
+fi
 if [[ -f "$SESSION_CLIENT" ]] && grep -q 'listMediaWorks' "$SESSION_CLIENT"; then
   ok "bundled session-controller remote face includes listMediaWorks"
 else
   bad "bundled session-controller remote face missing listMediaWorks — rebuild that Host face before packaging"
 fi
 
+MEDIA_HOST="$RES/profile-plugins/@deepseek-ai/dsh-experimental-desktop-media/lib/index.js"
 MEDIA_CLIENT="$RES/profile-plugins/@deepseek-ai/dsh-experimental-desktop-media/lib/client.js"
+if [[ -f "$MEDIA_HOST" && -f "$MEDIA_CLIENT" && -f "$SESSION_CLIENT" ]] \
+  && grep -q 'media_create_image' "$MEDIA_HOST" \
+  && grep -q 'media_list_project_assets' "$MEDIA_HOST" \
+  && grep -q 'seedance' "$MEDIA_HOST" \
+  && grep -q 'desktop-media.workbench' "$MEDIA_CLIENT" \
+  && grep -q '视频工作台' "$MEDIA_CLIENT" \
+  && grep -q 'videoProject' "$SESSION_CLIENT"; then
+  ok "bundled video workbench includes Host tools/projects, Home workbench slot, and session Remote"
+else
+  bad "bundled video workbench is missing Host tools/projects, Home workbench slot, or session Remote"
+fi
 if [[ -f "$MEDIA_CLIENT" ]] \
   && grep -q '做视频' "$MEDIA_CLIENT" \
   && grep -q '做配音' "$MEDIA_CLIENT" \
@@ -598,6 +620,17 @@ if [[ -f "$MEDIA_CLIENT" ]] \
   ok "bundled desktop-media Client has Chinese shortcuts, Works empty state, and the 专业能力 menu rows"
 else
   bad "bundled desktop-media Client missing Chinese creation, the 专业能力 menu rows, or MiniMax key copy — run tsdown before packaging"
+fi
+if [[ -f "$MEDIA_CLIENT" ]] && grep -Fq '/conversation-media-creation /octopus-shortform-story-gates ' "$MEDIA_CLIENT"; then
+  ok "bundled desktop-media Client invokes both default video skills"
+else
+  bad "bundled desktop-media Client missing default video skill invocations"
+fi
+TAURI_CONF="$REPO_ROOT/apps/desktop/src-tauri/tauri.conf.json"
+if [[ -f "$TAURI_CONF" ]] && grep -q "media-src 'self' blob: data:" "$TAURI_CONF"; then
+  ok "desktop Tauri CSP permits local blob: and data: media-src playback"
+else
+  bad "desktop Tauri CSP missing media-src 'self' blob: data: — Hero video loop and Workbench preview fail under WKWebView CSP"
 fi
 if [[ -f "$MEDIA_CLIENT" ]] \
   && ! grep -q 'require("module")' "$MEDIA_CLIENT"; then

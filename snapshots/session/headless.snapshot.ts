@@ -507,6 +507,13 @@ const workspaceSetups: Record<string, (cwd: string) => Promise<void>> = {
     await mkdir(dirname(target), { recursive: true })
     await copyFile(conversationMediaCreationSkill, target)
   },
+  async 'shortform-video-skills'(cwd) {
+    await Promise.all(['conversation-media-creation', 'octopus-shortform-story-gates'].map(async name => {
+      const target = join(cwd, '.dsh', 'skills', name, 'SKILL.md')
+      await mkdir(dirname(target), { recursive: true })
+      await copyFile(join(repoRoot, '.agents', 'skills', name, 'SKILL.md'), target)
+    }))
+  },
   async 'editing-cordis-skill'(cwd) {
     const target = join(cwd, '.dsh', 'skills', 'editing-cordis-compositions', 'SKILL.md')
     await mkdir(dirname(target), { recursive: true })

@@ -14375,7 +14375,7 @@
       "kind": "event",
       "event": "media/request",
       "surface": false,
-      "digest": "004db5896647b3b64baca0623c7ba8527ff436fc046b2e016edc0b3e79867cd5",
+      "digest": "97422f2bff2938b46970c76ac8a6d64afb0cf2d7fe020b6363ca106525934b20",
       "schema": {
         "root": 0,
         "nodes": [
@@ -14483,6 +14483,11 @@
                 "name": "requestId",
                 "type": 3,
                 "optional": false
+              },
+              {
+                "name": "seedanceBaseUrl",
+                "type": 3,
+                "optional": true
               },
               {
                 "name": "stage",
@@ -26390,11 +26395,6 @@
   ],
   "types": [
     {
-      "digest": "004db5896647b3b64baca0623c7ba8527ff436fc046b2e016edc0b3e79867cd5",
-      "names": [],
-      "sources": []
-    },
-    {
       "digest": "0116b1f89c05221d56b0ba35c83d302bf4857bc7277d247e9bbaf74b27d2c66e",
       "names": [],
       "sources": []
@@ -26506,6 +26506,15 @@
       "names": [],
       "sources": [
         "packages/core/session/src/types.ts:204"
+      ]
+    },
+    {
+      "digest": "0a5d75d94200a85a8662d0d6276e7c567e1d87fa3c568c7102b35e95cece56d9",
+      "names": [
+        "packages/experimental/desktop-media/src/types.ts#MediaRequestRecord"
+      ],
+      "sources": [
+        "packages/experimental/desktop-media/src/types.ts:25"
       ]
     },
     {
@@ -26816,7 +26825,7 @@
       "digest": "199bbb443268caf43aee0a2aab553a0806dbc4321a77e658c75c2f9f1379d389",
       "names": [],
       "sources": [
-        "packages/experimental/desktop-media/src/types.ts:98"
+        "packages/experimental/desktop-media/src/types.ts:100"
       ]
     },
     {
@@ -27482,6 +27491,13 @@
       "sources": []
     },
     {
+      "digest": "43215d3e6ca22ee3bc929b2b12a8cbeeda83f4826876c699e2a44adb83b14810",
+      "names": [],
+      "sources": [
+        "packages/experimental/desktop-media/src/types.ts:84"
+      ]
+    },
+    {
       "digest": "43e311235aa537df1bacdd92d144df8a952337a76e9ac892cdf670f1a797bad8",
       "names": [
         "packages/llm/llm/src/types.ts#ToolRemovalBlock"
@@ -27666,7 +27682,7 @@
         "packages/workflow/workflow/src/types.ts#WorkflowRunId"
       ],
       "sources": [
-        "packages/api/session-controller/src/types.ts:784",
+        "packages/api/session-controller/src/types.ts:1175",
         "packages/attachment/attachment/src/brand.ts:6",
         "packages/compaction/compaction/src/brand.ts:4",
         "packages/core/session/src/types.ts:20",
@@ -27748,15 +27764,6 @@
       "names": [],
       "sources": [
         "packages/context/session-reference/src/types.ts:18"
-      ]
-    },
-    {
-      "digest": "4fb9fa3b9a2c29b6308f0cfc8755b4fd3644f81de708354c5b7ced8d565d607b",
-      "names": [
-        "packages/experimental/desktop-media/src/types.ts#MediaRequestRecord"
-      ],
-      "sources": [
-        "packages/experimental/desktop-media/src/types.ts:25"
       ]
     },
     {
@@ -28040,7 +28047,7 @@
       "digest": "5f315c1de642dcae178d259af2d6134e082b452baa534e2be1aab53293222bc9",
       "names": [],
       "sources": [
-        "packages/experimental/desktop-media/src/types.ts:100"
+        "packages/experimental/desktop-media/src/types.ts:102"
       ]
     },
     {
@@ -28163,7 +28170,7 @@
       "digest": "6a4f72e2e179e17b922f2a9392c0e1c8f8c707f32494372454850a3eb184a6e7",
       "names": [],
       "sources": [
-        "packages/api/session-controller/src/types.ts:794"
+        "packages/api/session-controller/src/types.ts:1185"
       ]
     },
     {
@@ -28639,7 +28646,7 @@
       "digest": "8485913f2d7e842ab1c79cf5ce5ca7d4509639b2965397ccbf5d4d76cb4ffda1",
       "names": [],
       "sources": [
-        "packages/experimental/desktop-media/src/types.ts:92"
+        "packages/experimental/desktop-media/src/types.ts:94"
       ]
     },
     {
@@ -28914,6 +28921,11 @@
       ]
     },
     {
+      "digest": "97422f2bff2938b46970c76ac8a6d64afb0cf2d7fe020b6363ca106525934b20",
+      "names": [],
+      "sources": []
+    },
+    {
       "digest": "9890113e97dd3541787bfe6704f2b223d3a890b5325ca0acae2b0398909b413e",
       "names": [],
       "sources": [
@@ -28941,7 +28953,7 @@
         "packages/experimental/desktop-media/src/types.ts#MediaArtifactRecord"
       ],
       "sources": [
-        "packages/experimental/desktop-media/src/types.ts:42"
+        "packages/experimental/desktop-media/src/types.ts:44"
       ]
     },
     {
@@ -29106,13 +29118,6 @@
       "sources": []
     },
     {
-      "digest": "a1eeda2096abce66ca83518f487842a47612f67ac393859192d4882dbf347c55",
-      "names": [],
-      "sources": [
-        "packages/experimental/desktop-media/src/types.ts:82"
-      ]
-    },
-    {
       "digest": "a201c0ea1efbb71830cec881e89db236320c085f1a3a2e2c4277761f25e2378b",
       "names": [],
       "sources": []
@@ -29158,7 +29163,7 @@
       "digest": "a40d12070f6f4a124f32fb3cc86e7857554702e32f0eda3080a25c4b9ac9b18c",
       "names": [],
       "sources": [
-        "packages/experimental/agent-team/src/types.ts:478"
+        "packages/experimental/agent-team/src/types.ts:482"
       ]
     },
     {
@@ -29650,7 +29655,7 @@
       "digest": "bd1c8bf6c1322c75dcc66d8020c3dc0b54e2a3b90ee571916fd326448800d206",
       "names": [],
       "sources": [
-        "packages/experimental/agent-team/src/types.ts:482"
+        "packages/experimental/agent-team/src/types.ts:486"
       ]
     },
     {
@@ -29918,7 +29923,7 @@
       "digest": "d89a95664f6d8166e566837431d6abf993cb688aec56700acc0e24cb6f7e65d0",
       "names": [],
       "sources": [
-        "packages/experimental/desktop-media/src/types.ts:84"
+        "packages/experimental/desktop-media/src/types.ts:86"
       ]
     },
     {
@@ -30199,7 +30204,7 @@
       "digest": "e949b39ec93240d3ecab242af8a122ef939b466f57aacd4de4df1f6669ba47d1",
       "names": [],
       "sources": [
-        "packages/experimental/agent-team/src/types.ts:480"
+        "packages/experimental/agent-team/src/types.ts:484"
       ]
     },
     {
@@ -30349,7 +30354,7 @@
       "digest": "f3d9a2a66cd1bb382c23a2964fbf771fd15ec14a08efbfd265bfbf76efd2592e",
       "names": [],
       "sources": [
-        "packages/experimental/agent-team/src/types.ts:476"
+        "packages/experimental/agent-team/src/types.ts:480"
       ]
     },
     {

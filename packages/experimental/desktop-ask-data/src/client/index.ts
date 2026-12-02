@@ -190,13 +190,18 @@ export function apply(ctx: ClientContext): void {
         listAskDataSources: (signal?: AbortSignal) => ReturnType<DataSourcePageRemotes['listSources']>
         importAskDataSpreadsheet: DataSourcePageRemotes['importSpreadsheet']
         importAskDataSample: DataSourcePageRemotes['importSample']
+        previewAskDataSource?: DataSourcePageRemotes['previewSource']
         commitAskData: DataSourcePageRemotes['commit']
         create: (request: { workspaceId?: string; agentPreset?: string }) => ReturnType<DataSourcePageRemotes['createAdvanced']>
       }
+      const previewAskDataSource = session.previewAskDataSource
       return {
         listSources: signal => session.listAskDataSources(signal),
         importSpreadsheet: (request, signal) => session.importAskDataSpreadsheet(request, signal),
         importSample: signal => session.importAskDataSample(signal),
+        ...previewAskDataSource === undefined
+          ? {}
+          : { previewSource: (request, signal) => previewAskDataSource(request, signal) },
         commit: (request, signal) => session.commitAskData(request, signal),
         createAdvanced: (request) => {
           const current = currentSession()

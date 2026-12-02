@@ -1,0 +1,16 @@
+# Bilingual-pair consistency record for guide.md (docs/i18n/README.md): per heading
+# section, a hash of its English and Chinese blocks outside code blocks and generated regions.
+# After editing either side, bring the other along and re-record with:
+#   pnpm run verify-translation-pairing --write docs/upgrade-guide/v0.2.1-alpha.1/video-workbench-editor/guide.md
+/:
+  en: 504647cba586c497
+  zh: 24158abfd7b8571b
+/unified-main-window-video-workbench-and-verified-ffmpeg-setup:
+  en: de3e9fbc6361f368
+  zh: f683ce41c8117c05
+/unified-main-window-video-workbench-and-verified-ffmpeg-setup/change:
+  en: 3aec402fa146d37c
+  zh: 3d698b08e9e19b7f
+/unified-main-window-video-workbench-and-verified-ffmpeg-setup/migration:
+  en: 00a76620d0379ecb
+  zh: 64d3a3c35aa786fe

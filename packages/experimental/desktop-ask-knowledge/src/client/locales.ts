@@ -38,6 +38,8 @@ export type AskKnowledgeKey =
   | 'dock.docsOne'
   | 'dock.docsMany'
   | 'dock.change'
+  | 'dock.detach'
+  | 'dock.detachFailed'
   | 'picker.skipEmpty'
   | 'batchQueued'
   | 'batchRunning'
@@ -96,6 +98,57 @@ export type AskKnowledgeKey =
   | 'docs.statusPaused'
   | 'docs.statusFailed'
   | 'docs.statusCompleted'
+  | 'picker.searchPlaceholder'
+  | 'picker.searchPlaceholderCount'
+  | 'picker.noMatches'
+  | 'picker.moreActions'
+  | 'picker.addToLibrary'
+  | 'picker.rename'
+  | 'picker.renamePlaceholder'
+  | 'picker.renameSave'
+  | 'picker.renameCancel'
+  | 'picker.renameFailed'
+  | 'picker.scopeWhole'
+  | 'picker.scopeSelected'
+  | 'picker.scopeWholeCount'
+  | 'picker.scopeSelectedCount'
+  | 'picker.attachWholeCta'
+  | 'picker.attachWholeCountCta'
+  | 'picker.attachSelectedCountCta'
+  | 'picker.uploadTarget'
+  | 'picker.uploadNewTarget'
+  | 'picker.backToDocs'
+  | 'picker.batchHint'
+  | 'picker.batchQueueTitle'
+  | 'picker.uploadDropPrompt'
+  | 'picker.footerWillAttach'
+  | 'picker.footerNone'
+  | 'picker.cancel'
+  | 'picker.docSearchable'
+  | 'picker.docExtFallback'
+  | 'picker.selectHint'
+  | 'settings.newLibrary'
+  | 'settings.createFailed'
+  | 'settings.searchPlaceholder'
+  | 'settings.filterAll'
+  | 'settings.filterAttention'
+  | 'settings.summaryStats'
+  | 'settings.summaryStatsAttention'
+  | 'settings.noMatches'
+  | 'settings.emptyLibraries'
+  | 'settings.selectLibraryPrompt'
+  | 'settings.detailMeta'
+  | 'settings.detailUpdated'
+  | 'settings.detailReady'
+  | 'settings.attentionCount'
+  | 'settings.moreActions'
+  | 'settings.createPlaceholder'
+  | 'settings.createConfirm'
+  | 'settings.confirmRemoveTitle'
+  | 'settings.confirmRemoveAction'
+  | 'settings.scanChecking'
+  | 'settings.scanFailedBadge'
+  | 'settings.scanCappedNote'
 
 /** Chinese copy for the ask-knowledge chip, picker, settings, and ingest. */
 const zh = {
@@ -132,6 +185,8 @@ const zh = {
   'dock.docsOne': '已选：{name}',
   'dock.docsMany': '已选：{name} 等 {count} 篇',
   'dock.change': '更换',
+  'dock.detach': '取消选择',
+  'dock.detachFailed': '无法取消知识库选择，请重试',
   'picker.skipEmpty': '先空着，直接提问',
   batchQueued: '排队中',
   batchRunning: '正在处理',
@@ -190,6 +245,57 @@ const zh = {
   'docs.statusPaused': '提取已暂停',
   'docs.statusFailed': '处理失败',
   'docs.statusCompleted': '提取完成',
+  'picker.searchPlaceholder': '搜索知识库…',
+  'picker.searchPlaceholderCount': '搜索 {count} 个知识库…',
+  'picker.noMatches': '未找到匹配的知识库',
+  'picker.moreActions': '更多操作',
+  'picker.addToLibrary': '向此库添加文档',
+  'picker.rename': '重命名知识库',
+  'picker.renamePlaceholder': '输入知识库名称',
+  'picker.renameSave': '保存',
+  'picker.renameCancel': '取消',
+  'picker.renameFailed': '未能重命名知识库。',
+  'picker.scopeWhole': '挂载整个库',
+  'picker.scopeSelected': '标记重点文档',
+  'picker.scopeWholeCount': '挂载整个库 ({count})',
+  'picker.scopeSelectedCount': '标记重点文档 ({count})',
+  'picker.attachWholeCta': '挂载整个知识库',
+  'picker.attachWholeCountCta': '挂载整个知识库（{count} 篇）',
+  'picker.attachSelectedCountCta': '挂载知识库并标记 {count} 篇',
+  'picker.uploadTarget': '上传文档至：{name}',
+  'picker.uploadNewTarget': '新建知识库并上传文档',
+  'picker.backToDocs': '返回库内文档',
+  'picker.batchHint': '批量逐份入库',
+  'picker.batchQueueTitle': '本次导入队列（{count} 份）',
+  'picker.uploadDropPrompt': '选择本地文档（支持多选）',
+  'picker.footerWillAttach': '将挂载：',
+  'picker.footerNone': '请先选择或新建知识库',
+  'picker.cancel': '取消',
+  'picker.docSearchable': '可检索',
+  'picker.docExtFallback': 'DOC',
+  'picker.selectHint': '勾选文档将在对话栏显示为参考标记；检索范围仍覆盖整个知识库。',
+  'settings.newLibrary': '新建知识库',
+  'settings.createFailed': '未能新建知识库。',
+  'settings.searchPlaceholder': '筛选知识库…',
+  'settings.filterAll': '全部',
+  'settings.filterAttention': '需处理',
+  'settings.summaryStats': '{libraries} 个库 · {docs} 篇文档',
+  'settings.summaryStatsAttention': '{libraries} 个库 · {docs} 篇文档 · {attention} 个库需关注',
+  'settings.noMatches': '未找到匹配的知识库',
+  'settings.emptyLibraries': '还没有知识库，点击右上角「新建知识库」开始整理资料',
+  'settings.selectLibraryPrompt': '在左侧选择一个知识库查看库内文档与处理状态',
+  'settings.detailMeta': '共 {count} 篇文档',
+  'settings.detailUpdated': '最近更新 {time}',
+  'settings.detailReady': '全部文档就绪',
+  'settings.attentionCount': '{count} 篇待处理',
+  'settings.moreActions': '更多管理操作',
+  'settings.createPlaceholder': '输入新知识库名称',
+  'settings.createConfirm': '创建',
+  'settings.confirmRemoveTitle': '确认从名单移除「{name}」？',
+  'settings.confirmRemoveAction': '确认移除',
+  'settings.scanChecking': '正在检查其他知识库状态…',
+  'settings.scanFailedBadge': '状态读取失败',
+  'settings.scanCappedNote': '已自动检查前 {count} 个知识库；点击其余库可实时查看状态。',
 } as const satisfies Record<AskKnowledgeKey, string>
 
 /** English copy for the ask-knowledge chip, picker, settings, and ingest. */
@@ -227,6 +333,8 @@ const en = {
   'dock.docsOne': 'Selected: {name}',
   'dock.docsMany': 'Selected: {name} and {count} more',
   'dock.change': 'Change',
+  'dock.detach': 'Clear selection',
+  'dock.detachFailed': 'Could not clear the knowledge library. Try again.',
   'picker.skipEmpty': 'Skip and ask with an empty library',
   batchQueued: 'Queued',
   batchRunning: 'Working',
@@ -285,6 +393,57 @@ const en = {
   'docs.statusPaused': 'Extraction paused',
   'docs.statusFailed': 'Processing failed',
   'docs.statusCompleted': 'Extraction completed',
+  'picker.searchPlaceholder': 'Search knowledge libraries…',
+  'picker.searchPlaceholderCount': 'Search {count} libraries…',
+  'picker.noMatches': 'No matching knowledge libraries',
+  'picker.moreActions': 'More actions',
+  'picker.addToLibrary': 'Add documents to library',
+  'picker.rename': 'Rename library',
+  'picker.renamePlaceholder': 'Enter library name',
+  'picker.renameSave': 'Save',
+  'picker.renameCancel': 'Cancel',
+  'picker.renameFailed': 'Could not rename the library.',
+  'picker.scopeWhole': 'Attach whole library',
+  'picker.scopeSelected': 'Focus documents',
+  'picker.scopeWholeCount': 'Attach whole library ({count})',
+  'picker.scopeSelectedCount': 'Focus documents ({count})',
+  'picker.attachWholeCta': 'Attach whole library',
+  'picker.attachWholeCountCta': 'Attach whole library ({count})',
+  'picker.attachSelectedCountCta': 'Attach library ({count} focused)',
+  'picker.uploadTarget': 'Upload documents to: {name}',
+  'picker.uploadNewTarget': 'Create library and upload documents',
+  'picker.backToDocs': 'Back to library documents',
+  'picker.batchHint': 'Queued one by one',
+  'picker.batchQueueTitle': 'Import queue ({count})',
+  'picker.uploadDropPrompt': 'Choose local documents (multiple allowed)',
+  'picker.footerWillAttach': 'Will attach:',
+  'picker.footerNone': 'Choose or create a library',
+  'picker.cancel': 'Cancel',
+  'picker.docSearchable': 'Searchable',
+  'picker.docExtFallback': 'DOC',
+  'picker.selectHint': 'Checked documents appear as reference hints in the composer bar; retrieval still searches the whole library.',
+  'settings.newLibrary': 'New knowledge library',
+  'settings.createFailed': 'Could not create the library.',
+  'settings.searchPlaceholder': 'Filter libraries…',
+  'settings.filterAll': 'All',
+  'settings.filterAttention': 'Needs attention',
+  'settings.summaryStats': '{libraries} libraries · {docs} documents',
+  'settings.summaryStatsAttention': '{libraries} libraries · {docs} documents · {attention} need attention',
+  'settings.noMatches': 'No matching knowledge libraries',
+  'settings.emptyLibraries': 'No knowledge libraries yet. Click New knowledge library to get started',
+  'settings.selectLibraryPrompt': 'Select a library on the left to inspect its documents and status',
+  'settings.detailMeta': '{count} documents',
+  'settings.detailUpdated': 'Updated {time}',
+  'settings.detailReady': 'All documents ready',
+  'settings.attentionCount': '{count} need attention',
+  'settings.moreActions': 'More management actions',
+  'settings.createPlaceholder': 'Enter new library name',
+  'settings.createConfirm': 'Create',
+  'settings.confirmRemoveTitle': 'Remove "{name}" from list?',
+  'settings.confirmRemoveAction': 'Confirm remove',
+  'settings.scanChecking': 'Checking other libraries…',
+  'settings.scanFailedBadge': 'Status unavailable',
+  'settings.scanCappedNote': 'Checked the first {count} libraries automatically; select any other library to inspect it.',
 } as const satisfies Record<AskKnowledgeKey, string>
 
 export { en, zh }

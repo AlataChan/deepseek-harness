@@ -226,7 +226,7 @@ export interface Config {
 ## `@deepseek-ai/dsh-api-session-controller`
 
 - `inject`: `agentDefaultModel` · `agents` · `attachments` · `fileUploads` · `fs` · `llm` · `sessions` · `sessionProjections` · `sessionQuery` · `typert` · `workspaceRegistry`
-- `source`: [`packages/api/session-controller/src/index.ts:147`](../packages/api/session-controller/src/index.ts)
+- `source`: [`packages/api/session-controller/src/index.ts:150`](../packages/api/session-controller/src/index.ts)
 
 ```ts config-catalog
 /** Session Controller deployment policy. */
@@ -1301,7 +1301,7 @@ export interface Config {
 ## `@deepseek-ai/dsh-experimental-desktop-im`
 
 - `inject`: `credentials` · `agents` · `sessions` · `sessionPersistence` · `storage` · `llm`
-- `source`: [`packages/experimental/desktop-im/src/index.ts:85`](../packages/experimental/desktop-im/src/index.ts)
+- `source`: [`packages/experimental/desktop-im/src/index.ts:96`](../packages/experimental/desktop-im/src/index.ts)
 
 ```ts config-catalog
 /** Deployment limits for the desktop-owned message queues and connection teardown. */
@@ -1361,7 +1361,8 @@ export interface ParticipantRoomDeploymentConfig {
 ## `@deepseek-ai/dsh-experimental-desktop-media`
 
 - `inject`: `tools` · `jobs` · `sessionProjections` · `systemPrompt` · `sessions`
-- `source`: [`packages/experimental/desktop-media/src/service.ts:43`](../packages/experimental/desktop-media/src/service.ts)
+- `refs`: `Volatile` (`@deepseek-ai/cordis`)
+- `source`: [`packages/experimental/desktop-media/src/service.ts:80`](../packages/experimental/desktop-media/src/service.ts)
 
 ```ts config-catalog
 /** Validated plugin configuration. */
@@ -1372,6 +1373,10 @@ export interface DesktopMediaConfig extends MediaRuntimeHomeConfig, MediaBudgetC
   readonly pollTimeoutMs: number
   /** Video provider model id sent in create requests. */
   readonly videoModel: 'MiniMax-H3' | 'MiniMax-H3-Max'
+  /** Editable Ark API base URL. */
+  readonly seedanceBaseUrl?: Volatile<string>
+  /** Editable Seedance model or inference endpoint ID. */
+  readonly seedanceModel?: Volatile<string>
   /** TTS provider model id sent in speech requests. */
   readonly ttsModel: string
   /** Default video duration in seconds when the caller omits one. */
@@ -1382,12 +1387,16 @@ export interface DesktopMediaConfig extends MediaRuntimeHomeConfig, MediaBudgetC
   readonly defaultRatio: '21:9' | '16:9' | '4:3' | '1:1' | '3:4' | '9:16'
   /** Maximum clips one compose call may join. */
   readonly maxClipCount: number
+  /** Allow editing/exporting projects while preserving the existing Works surface. */
+  readonly workbenchEnabled?: boolean
 }
 
 /** Plugin fields that can pin the media-runtime tree. */
 export interface MediaRuntimeHomeConfig {
   /** Absolute media-runtime root. Empty falls through to `OCTOPUS_MEDIA_HOME`. */
   readonly mediaRuntimePath?: string
+  /** Optional local or release-candidate runtime manifest path. */
+  readonly mediaRuntimeManifestPath?: string
 }
 
 /** Tunable spend limits from plugin config. */
@@ -1435,7 +1444,7 @@ export interface Config {
 ## `@deepseek-ai/dsh-experimental-desktop-product-library`
 
 - `inject`: `connection` · `typert` · `desktopStartup`
-- `source`: [`packages/experimental/desktop-product-library/src/index.ts:36`](../packages/experimental/desktop-product-library/src/index.ts)
+- `source`: [`packages/experimental/desktop-product-library/src/index.ts:37`](../packages/experimental/desktop-product-library/src/index.ts)
 
 ```ts config-catalog
 /** Bounds applied to every Product Library call. */

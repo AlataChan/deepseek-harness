@@ -7,8 +7,6 @@ import { Buffer } from 'node:buffer'
 import { RemoteError } from '@deepseek-ai/dsh-typert-protocol'
 import type {} from './types.ts'
 
-const CANONICAL_BASE64 = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/
-
 /** Seam-specific limit and the failure a payload over it reports. */
 export interface DecodedBytesPolicy {
   /** Maximum decoded bytes this Remote accepts. */
@@ -42,9 +40,6 @@ export function decodeBase64Payload(bytes: unknown, policy: DecodedBytesPolicy):
       ruleId: policy.ruleId,
       limit: policy.limit,
     })
-  }
-  if (!CANONICAL_BASE64.test(bytes)) {
-    throw new RemoteError('gateway/bad-request', 'bytes must be canonical base64', {})
   }
   const buf = Buffer.from(bytes, 'base64')
   if (buf.toString('base64') !== bytes) {

@@ -25,6 +25,7 @@ async function bench(initial?: { current?: string; byId?: Record<string, Session
   }) } as never)
   const remotes = {
     listAskDataSources: vi.fn(async () => ({ ok: true as const, value: [] })),
+    previewAskDataSource: vi.fn(async () => ({ ok: true as const, value: null })),
     importAskDataSpreadsheet: vi.fn(async () => ({ ok: true as const, value: {} })),
     importAskDataSample: vi.fn(async () => ({ ok: true as const, value: {} })),
     commitAskData: vi.fn(async () => ({ ok: true as const, value: { sessionId: 's-new' } })),
@@ -184,6 +185,8 @@ describe('desktop-ask-data apply', () => {
     expect(page.currentBlankSessionId).toBe('s-blank')
     await page.listSources()
     expect(b.remotes.listAskDataSources).toHaveBeenCalled()
+    await page.previewSource?.({ sourceId: 'src-1' })
+    expect(b.remotes.previewAskDataSource).toHaveBeenCalledWith({ sourceId: 'src-1' }, undefined)
     await page.importSample()
     expect(b.remotes.importAskDataSample).toHaveBeenCalled()
     await page.importSpreadsheet({ filename: 'a.csv', bytes: 'aGk=' })

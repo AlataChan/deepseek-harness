@@ -885,3 +885,31 @@ it('leaves unnamed history titles empty for locale-owned row labels', () => {
   const sessions = list(item)
   expect(deriveFlat(sessions, [item.id], noRows, noAttention)[0]?.title).toBe('')
 })
+
+it('hides project-owned sessions marked hidden from flat lists, workspace groups, search, and visible ids', () => {
+  const hiddenSession = { ...summary('video-proj-1', 100), hidden: true }
+  const visibleSession = summary('normal-chat', 50)
+  const sessions = list(hiddenSession, visibleSession)
+  const workspaces = [workspace('ws-a', ['video-proj-1', 'normal-chat'])]
+  expect(deriveFlat(sessions, [sid('video-proj-1'), sid('normal-chat')], noRows, noAttention).map(r => r.id))
+    .toEqual([sid('normal-chat')])
+  expect(deriveGroups(sessions, workspaces, noRows, noAttention, view(['ws-a']))[0]?.sessions.map(r => r.id))
+    .toEqual([sid('normal-chat')])
+  expect(visibleSessionIds(sessions, noArchive, 'default')).toEqual([sid('normal-chat')])
+  expect(deriveSearchResults(
+    sessions,
+    workspaces,
+    'video-proj',
+    noArchive,
+    'default',
+    noAttention,
+    {
+      items: [
+        { sessionId: sid('video-proj-1'), snippet: 'hit' },
+        { sessionId: sid('normal-chat'), snippet: 'hit' },
+      ] as never,
+      hasMore: false,
+    },
+    20,
+  ).items.map(r => r.id)).toEqual([sid('normal-chat')])
+})

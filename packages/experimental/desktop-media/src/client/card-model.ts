@@ -6,7 +6,7 @@
 import type { ToolCallViewProps } from '@deepseek-ai/dsh-client-ui-tool/client'
 
 /** Work kind shown on cards. */
-export type MediaWorkKind = 'video' | 'speech' | 'composed' | 'import'
+export type MediaWorkKind = 'video' | 'speech' | 'composed' | 'import' | 'project'
 
 /** Card lifecycle derived from the call slice alone. */
 export type MediaRowState = 'running' | 'ok' | 'error' | 'stopped'
@@ -19,12 +19,15 @@ export interface MediaCardModel {
   readonly jobId: string | null
   readonly artifactId: string | null
   readonly voiceId: string | null
+  readonly projectId: string | null
+  readonly revision: number | null
+  readonly projectTitle: string | null
   readonly output: string | null
 }
 
 type Block = ToolCallViewProps['block']
 
-const KINDS: readonly MediaWorkKind[] = ['video', 'speech', 'composed', 'import']
+const KINDS: readonly MediaWorkKind[] = ['video', 'speech', 'composed', 'import', 'project']
 
 /**
  * Whether a value is a plain object.
@@ -73,6 +76,8 @@ export function mediaCardModel(block: Block): MediaCardModel {
   const kind = typeof meta?.kind === 'string' && KINDS.includes(meta.kind as MediaWorkKind)
     ? meta.kind as MediaWorkKind
     : null
+  const output = resultText(block)
+  const fallbackMatch = output === null ? null : /^saved video project ([0-9a-f-]+) revision (\d+)/iu.exec(output.trim())
   return {
     state,
     kind,
@@ -80,6 +85,9 @@ export function mediaCardModel(block: Block): MediaCardModel {
     jobId: typeof meta?.jobId === 'string' ? meta.jobId : null,
     artifactId: typeof meta?.artifactId === 'string' ? meta.artifactId : null,
     voiceId: typeof meta?.voiceId === 'string' ? meta.voiceId : null,
-    output: resultText(block),
+    projectId: typeof meta?.projectId === 'string' ? meta.projectId : fallbackMatch?.[1] ?? null,
+    revision: typeof meta?.revision === 'number' ? meta.revision : fallbackMatch?.[2] !== undefined ? Number(fallbackMatch[2]) : null,
+    projectTitle: typeof meta?.title === 'string' ? meta.title : null,
+    output,
   }
 }

@@ -14,7 +14,9 @@ import type { TypertRemoteContribution } from '@deepseek-ai/dsh-typert-protocol'
 import type {
   AskKnowledgeDockInjected, AttachKnowledgeBridgeInjected, KnowledgeCapabilitiesRowInjected,
 } from '../src/client/mount.ts'
-import type { LibraryPickerInjected } from '../src/client/LibraryPicker.tsx'
+import { LibraryPicker, type LibraryPickerInjected } from '../src/client/LibraryPicker.tsx'
+import { AskKnowledgeDock } from '../src/client/AskKnowledgeDock.tsx'
+import { SessionId } from '@deepseek-ai/dsh-session/types'
 import type { LibrarySettingsRemotes } from '../src/client/LibrarySettingsSection.tsx'
 
 interface SessionRow {
@@ -53,6 +55,7 @@ async function bench(initial?: {
       ok: true as const,
       value: { sessionId: 's1' },
     })),
+    detachAskKnowledge: vi.fn(async () => ({ ok: true as const, value: undefined })),
     renameAskKnowledgeLibrary: vi.fn(async () => ({ ok: true as const })),
     removeAskKnowledgeLibrary: vi.fn(async () => ({ ok: true as const })),
     askKnowledgeListDocuments: vi.fn(async () => ({
@@ -209,6 +212,16 @@ describe('desktop-ask-knowledge apply', () => {
     expect(dock.hooks.askKnowledgeSelection.getSnapshot()).toEqual({})
     picker.rememberSelection(['raw/制度.md'])
     expect(dock.hooks.askKnowledgeSelection.getSnapshot()).toEqual({ s1: ['raw/制度.md'] })
+    // The dock owns the target session even when selection can follow another view.
+    await expect(dock.detach(SessionId('s2'))).resolves.toBe(true)
+    expect(b.remotes.detachAskKnowledge).toHaveBeenLastCalledWith({ sessionId: 's2' })
+    expect(dock.hooks.askKnowledgeSelection.getSnapshot()).toEqual({ s1: ['raw/制度.md'] })
+    b.remotes.detachAskKnowledge.mockResolvedValueOnce({ ok: false as const, error: { message: 'busy' } } as never)
+    await expect(dock.detach(SessionId('s1'))).resolves.toBe(false)
+    expect(dock.hooks.askKnowledgeSelection.getSnapshot()).toEqual({ s1: ['raw/制度.md'] })
+    await expect(dock.detach(SessionId('s1'))).resolves.toBe(true)
+    expect(b.remotes.detachAskKnowledge).toHaveBeenLastCalledWith({ sessionId: 's1' })
+    expect(dock.hooks.askKnowledgeSelection.getSnapshot()).toEqual({})
     attach.openPicker()
     expect(b.slots.entries('conversation.askKnowledge.picker')).toHaveLength(1)
     const settings = (b.slots.entries('settings.section')[0]!.inject as unknown as () => LibrarySettingsRemotes & { attach: (id: string) => Promise<unknown> })()
@@ -248,6 +261,143 @@ describe('desktop-ask-knowledge apply', () => {
       sessionId: 's-data',
     })
     expect(b.openSession).toHaveBeenCalledWith('s-knowledge')
+    picker.rememberSelection(['raw/policy.md'], 's-knowledge')
+    const dock = injectedOf<AskKnowledgeDockInjected>(b.slots.entries('conversation.input.dock')[0])
+    expect(dock.hooks.askKnowledgeSelection.getSnapshot()).toEqual({ 's-knowledge': ['raw/policy.md'] })
+    // Even without an explicit second arg, rememberSelection binds to the last attached session (not stale s-data).
+    picker.rememberSelection([])
+    expect(dock.hooks.askKnowledgeSelection.getSnapshot()).toEqual({ 's-knowledge': [] })
+    await b.dispose()
+  })
+  it('routes picker listing through modern remote.askKnowledge when present and renders selected names in AskKnowledgeDock', async () => {
+    const b = await bench({
+      namespacedRemote: true,
+      current: 's-data',
+      byId: { 's-data': { id: 's-data' } },
+      libraries: [{ id: 'lib-1', displayName: '公益项目资料库', documentCount: 3 }],
+    })
+    b.remotes.attachAskKnowledge.mockResolvedValue({
+      ok: true as const,
+      value: { sessionId: 's-modern' },
+    })
+    const modernDocuments = vi.fn(async () => ({
+      ok: true as const,
+      value: {
+        documents: [
+          {
+            id: 'doc-uuid-1',
+            libraryId: 'lib-1',
+            filename: '季度复盘.md',
+            originalAvailable: true,
+            searchable: true,
+            status: 'paused' as const,
+            stage: 'awaiting_approval',
+          },
+          {
+            id: 'doc-uuid-2',
+            libraryId: 'lib-1',
+            filename: '季度复盘.md',
+            originalAvailable: true,
+            searchable: false,
+            status: 'active' as const,
+            stage: 'conversion',
+          },
+        ],
+      },
+    }))
+    await b.ctx.plugin({
+      name: 'picker-modern-remote-provider',
+      apply: (scope: Context) => {
+        scope.provide('remote.askKnowledge', {
+          documentList: modernDocuments,
+          documentAction: vi.fn(async () => ({ ok: true as const, value: undefined })),
+          startDocumentAction: vi.fn(async () => ({ ok: true as const, value: undefined })),
+        } as never)
+      },
+    }).await()
+    const row = injectedOf<KnowledgeCapabilitiesRowInjected>(b.slots.entries('conversation.hero.capabilities.item')[0])
+    row.openPicker()
+    const picker = injectedOf<LibraryPickerInjected>(b.slots.entries('conversation.askKnowledge.picker')[0])
+    const dockInjected = injectedOf<AskKnowledgeDockInjected>(b.slots.entries('conversation.input.dock')[0])
+    const view = render(createElement(LibraryPicker, { ...picker, t: key => zh[key] }))
+    try {
+      await waitFor(() => {
+        expect(view.getAllByText('季度复盘.md')).toHaveLength(2)
+      })
+      expect(modernDocuments).toHaveBeenCalledWith('lib-1')
+      expect(b.remotes.askKnowledgeListDocuments).not.toHaveBeenCalled()
+      expect(view.getByText(zh['docs.statusConverting'])).toBeTruthy()
+      expect(view.getByText(zh['docs.statusAwaitingApproval'])).toBeTruthy()
+      fireEvent.click(view.getByRole('tab', { name: '标记重点文档' }))
+      const checkboxes = view.getAllByRole('checkbox') as HTMLInputElement[]
+      fireEvent.click(checkboxes[1]!)
+      expect(checkboxes[0]!.checked).toBe(false)
+      expect(checkboxes[1]!.checked).toBe(true)
+      fireEvent.click(view.getByRole('button', { name: '挂载知识库并标记 1 篇' }))
+      await waitFor(() => {
+        expect(b.openSession).toHaveBeenCalledWith('s-modern')
+      })
+      expect(dockInjected.hooks.askKnowledgeSelection.getSnapshot()).toEqual({
+        's-modern': [{ id: 'doc-uuid-2', name: '季度复盘.md' }],
+      })
+      const dockT = (key: keyof typeof zh, params?: Record<string, unknown>) =>
+        zh[key].replace(/\{(\w+)\}/g, (match, name: string) =>
+          (params ?? {})[name] === undefined ? match : String((params ?? {})[name]))
+      const dockView = render(createElement(AskKnowledgeDock, {
+        sessionId: SessionId('s-modern'),
+        openPicker: dockInjected.openPicker,
+        detach: dockInjected.detach,
+        t: dockT,
+        useProjection: () => ({ libraryId: 'lib-1', displayName: '公益项目资料库' }),
+        useAskKnowledgeSelection: selector => selector(dockInjected.hooks.askKnowledgeSelection.getSnapshot()),
+      } as Partial<Parameters<typeof AskKnowledgeDock>[0]> as Parameters<typeof AskKnowledgeDock>[0]))
+      try {
+        expect(dockView.getByText('已选：季度复盘.md')).toBeTruthy()
+        expect(dockView.container.textContent).not.toContain('doc-uuid-2')
+        fireEvent.click(dockView.getByRole('button', { name: '取消选择' }))
+        await waitFor(() => {
+          expect(b.remotes.detachAskKnowledge).toHaveBeenCalledWith({ sessionId: 's-modern' })
+        })
+        expect(dockInjected.hooks.askKnowledgeSelection.getSnapshot()).toEqual({})
+      } finally {
+        dockView.unmount()
+      }
+    } finally {
+      view.unmount()
+      await b.dispose()
+      await b.ctx.fiber.dispose()
+    }
+  })
+
+  it('preserves legacy raw-file listing and error propagation when remote.askKnowledge is absent', async () => {
+    const b = await bench({
+      current: 's1',
+      byId: { s1: { id: 's1' } },
+      libraries: [{ id: 'legacy-lib', displayName: '旧主机知识库', documentCount: 1 }],
+    })
+    const row = injectedOf<KnowledgeCapabilitiesRowInjected>(b.slots.entries('conversation.hero.capabilities.item')[0])
+    row.openPicker()
+    const picker = injectedOf<LibraryPickerInjected>(b.slots.entries('conversation.askKnowledge.picker')[0])
+    const view = render(createElement(LibraryPicker, { ...picker, t: key => zh[key] }))
+    try {
+      await waitFor(() => {
+        expect(view.getByText('制度')).toBeTruthy()
+      })
+      expect(b.remotes.askKnowledgeListDocuments).toHaveBeenCalledWith({ libraryId: 'legacy-lib' })
+      expect(view.getByText(zh['picker.docSearchable'])).toBeTruthy()
+    } finally {
+      view.unmount()
+    }
+    b.remotes.askKnowledgeListDocuments.mockResolvedValueOnce({
+      ok: false as const,
+      error: { message: '旧主机列表失败' },
+    } as never)
+    expect(await picker.listDocuments!('legacy-lib')).toEqual({
+      ok: false,
+      error: { message: '旧主机列表失败' },
+    })
+    b.remotes.askKnowledgeListDocuments.mockResolvedValueOnce({ ok: false as const } as never)
+    expect(await picker.listDocuments!('legacy-lib')).toEqual({ ok: false })
     await b.dispose()
   })
 })
@@ -342,11 +492,13 @@ it.each([
     fireEvent.click(await view.findByRole('button', { name: /按钮验收库/ }))
     fireEvent.click(await view.findByRole('button', { name: zh[label] }))
     const background = ['retry', 'resume', 'approve', 'replay'].includes(operation)
-    await waitFor(() => expect(background ? startDocumentAction : documentAction).toHaveBeenCalledExactlyOnceWith({
-      libraryId: 'actions', documentId: 'doc-actions', action: operation === 'replay' ? 'resume' : operation,
-      planHash: 'visible-action-plan', approvedTokens: 42000,
-      ...operation === 'replay' ? { uncertainOutcome: 'replay' } : {},
-    }))
+    await waitFor(() => {
+      expect(background ? startDocumentAction : documentAction).toHaveBeenCalledExactlyOnceWith({
+        libraryId: 'actions', documentId: 'doc-actions', action: operation === 'replay' ? 'resume' : operation,
+        planHash: 'visible-action-plan', approvedTokens: 42000,
+        ...operation === 'replay' ? { uncertainOutcome: 'replay' } : {},
+      })
+    })
     expect(background ? documentAction : startDocumentAction).not.toHaveBeenCalled()
   } finally { view.unmount(); await b.dispose(); await b.ctx.fiber.dispose() }
 })
@@ -358,11 +510,11 @@ it('routes settings uploads through the existing ingestion remotes without chang
   try {
     const input = await view.findByLabelText('添加文档: Training')
     fireEvent.change(input, { target: { files: [new File(['policy body'], 'policy.md')] } })
-    await waitFor(() => expect(b.remotes.finishAskKnowledgeIngest).toHaveBeenCalledWith({ handle: 'h1' }))
+    await waitFor(() => { expect(b.remotes.finishAskKnowledgeIngest).toHaveBeenCalledWith({ handle: 'h1' }) })
     expect(b.remotes.beginAskKnowledgeIngest).toHaveBeenCalledWith({ libraryId: 'target', filename: 'policy.md' })
     expect(b.remotes.appendAskKnowledgeIngestChunk).toHaveBeenCalledWith({ handle: 'h1', bytes: btoa('policy body') })
     expect(b.remotes.attachAskKnowledge).not.toHaveBeenCalled()
     expect(b.remotes.createAskKnowledgeLibrary).not.toHaveBeenCalled()
-    await waitFor(() => expect(view.getByRole('status').textContent).toContain('已添加 1 份文档'))
+    await waitFor(() => { expect(view.getByRole('status').textContent).toContain('已添加 1 份文档') })
   } finally { view.unmount(); await b.dispose(); await b.ctx.fiber.dispose() }
 })

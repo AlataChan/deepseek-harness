@@ -53,7 +53,7 @@
 }
 
 .name {
-  flex: none;
+  flex: 0 1 auto;
   min-width: 0;
   max-width: 240px;
   overflow: hidden;
@@ -75,7 +75,7 @@
   white-space: nowrap;
 }
 
-.change {
+.action {
   flex: none;
   min-height: 28px;
   padding: 0 10px;
@@ -88,10 +88,20 @@
   cursor: pointer;
 }
 
-.change:hover {
+.action:hover:not(:disabled) {
   background: var(--dsw-alias-interactive-bg-hover);
 }
 
-.change:focus-visible {
+.action:focus-visible {
   box-shadow: 0 0 0 2px var(--dsw-alias-border-l3);
+}
+
+.action:disabled {
+  cursor: default;
+}
+
+.error {
+  padding: 4px 12px;
+  color: var(--dsw-alias-state-error-primary);
+  font: var(--dsw-font-xxs-12);
 }

@@ -18,12 +18,19 @@ function mediaStub(overrides: Partial<DesktopMedia> = {}): DesktopMedia {
       defaultResolution: '768P',
       videoModel: 'MiniMax-H3-Max',
     },
+    seedanceRoute: () => ({ baseUrl: 'https://ark.example.test/api/v3', model: 'ep-test' }),
+    videoInputHashes: vi.fn(async () => []),
     createVideo: vi.fn(async () => ({ requestId: 'r_v', jobId: 'j_v' })),
     createSpeech: vi.fn(async () => ({ requestId: 'r_s', jobId: 'j_s' })),
     cloneVoiceFromArtifact: vi.fn(async () => ({ voiceId: 'v_1' })),
     compose: vi.fn(async () => ({ artifactId: 'a_1' })),
+    conversationProjectAssets: vi.fn(async () => []),
+    saveConversationProject: vi.fn(async () => ({
+      kind: 'save' as const,
+      project: { projectId: 'draft-1', revisions: [{ revision: 1, title: '回顾', shots: [] }] },
+    })),
     ...overrides,
-  } as unknown as DesktopMedia
+  } as never
 }
 
 function exec(owner?: Agent) {
@@ -37,7 +44,7 @@ describe('tools', () => {
     dispose()
   })
 
-  it('registers, presents, executes, and disposes the four tools', async () => {
+  it('registers, presents, executes, and disposes the media tools', async () => {
     const ctx = new Context()
     const registered: ToolDefinition[] = []
     ctx.provide('tools', {
@@ -56,6 +63,9 @@ describe('tools', () => {
       'media_synthesize_speech',
       'media_clone_voice',
       'media_compose',
+      'media_create_image',
+      'media_list_project_assets',
+      'media_save_video_project',
     ])
 
     const [video, speech, clone, compose] = registered as [
@@ -114,6 +124,16 @@ describe('tools', () => {
       imageIds: ['a_img'],
       imageMode: 'first_last',
     }, exec(owner))).resolves.toEqual({ requestId: 'r_v', jobId: 'j_v' })
+    await expect(video.execute({
+      prompt: 'shot', provider: 'seedance', resolution: '768P',
+    }, exec(owner))).rejects.toMatchObject({ code: 'provider-invalid' })
+    await expect(video.execute({
+      prompt: 'shot', provider: 'seedance', duration: 4, resolution: '480p',
+    }, exec(owner))).resolves.toEqual({ requestId: 'r_v', jobId: 'j_v' })
+    expect(media.createVideo).toHaveBeenLastCalledWith(owner, expect.objectContaining({
+      provider: 'seedance', duration: 4, resolution: '480p',
+      seedanceRoute: { baseUrl: 'https://ark.example.test/api/v3', model: 'ep-test' },
+    }), expect.objectContaining({ estimatedYuan: 1.85 }))
     await expect(speech.execute({ text: 'hi', voiceId: 'v' }, exec(owner))).resolves.toEqual({
       requestId: 'r_s', jobId: 'j_s',
     })
@@ -133,6 +153,48 @@ describe('tools', () => {
       narrationId: 'n',
       mix: true,
     }, exec(owner))).resolves.toEqual({ artifactId: 'a_1' })
+
+    const assetTool = registered.find(row => row.name === 'media_list_project_assets')
+    const projectTool = registered.find(row => row.name === 'media_save_video_project')
+    expect(assetTool).toBeDefined()
+    expect(projectTool).toBeDefined()
+    await expect(assetTool?.execute({}, exec(owner))).resolves.toEqual({ assets: [] })
+    await expect(projectTool?.execute({
+      title: '回顾', shots: [{ artifactId: 'a_1', durationSeconds: 4 }], layout: 'portrait',
+      narration: [{ artifactId: 'a_speech', startsAtSeconds: 1 }],
+    }, exec(owner))).resolves.toEqual({ projectId: 'draft-1', revision: 1, title: '回顾' })
+    expect(vi.mocked(media.saveConversationProject)).toHaveBeenCalledWith(owner, {
+      kind: 'save', title: '回顾', expectedRevision: 0, shots: [{ artifactId: 'a_1', durationSeconds: 4 }],
+      source: { sessionId: owner.session.id },
+      tracks: { layout: 'portrait', narration: [{ artifactId: 'a_speech', startsAtSeconds: 1 }] },
+    }, expect.any(AbortSignal))
+
+    await expect(projectTool?.execute({
+      projectId: 'draft-1',
+      expectedRevision: 1,
+      title: '主题分镜',
+      script: '完整解说稿',
+      targetDurationSeconds: 15,
+      shots: [{ label: '开场待补', copy: '第一句', visualSource: 'missing', visualPrompt: '阳光海滩', durationSeconds: 5 }],
+      captions: [{ cueId: 'c1', startSeconds: 0, endSeconds: 2.5, text: '第一句' }],
+    }, exec(owner))).resolves.toEqual({ projectId: 'draft-1', revision: 1, title: '回顾' })
+    expect(vi.mocked(media.saveConversationProject)).toHaveBeenLastCalledWith(owner, {
+      projectId: 'draft-1',
+      kind: 'save',
+      title: '主题分镜',
+      script: '完整解说稿',
+      targetDurationSeconds: 15,
+      expectedRevision: 1,
+      shots: [{ label: '开场待补', copy: '第一句', visualSource: 'missing', visualPrompt: '阳光海滩', durationSeconds: 5 }],
+      tracks: {
+        layout: undefined,
+        narration: undefined,
+        musicId: undefined,
+        subtitlesId: undefined,
+        captions: [{ cueId: 'c1', startSeconds: 0, endSeconds: 2.5, text: '第一句' }],
+        captionSource: 'editable',
+      },
+    }, expect.any(AbortSignal))
 
     dispose()
     expect(registered).toEqual([])

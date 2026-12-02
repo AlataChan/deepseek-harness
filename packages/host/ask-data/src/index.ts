@@ -51,13 +51,28 @@ export interface AskDataSource {
   readonly lastUsedAt?: string
   readonly warnings: readonly string[]
   readonly missing: boolean
+  /** Detected spreadsheet extension or saved database type when known. */
+  readonly sourceFormat?: string
+  /** Stored file size in bytes for managed imports when available. */
+  readonly sizeBytes?: number
+  /** Last modified timestamp (ISO 8601) from managed file stat or saved profile. */
+  readonly updatedAt?: string
+  /** Password-free database basename when distinct from `displayName`. */
+  readonly databaseHint?: string
+  /** Whether a saved connection is marked read-only. */
+  readonly readonly?: boolean
 }
+
+/** One cell value in a bounded table sample preview. */
+export type AskDataPreviewCell = string | number | null
 
 /** One imported table as shown in preview. */
 export interface AskDataTablePreview {
   readonly name: string
   readonly rowCount: number
   readonly columns: readonly string[]
+  /** Up to a few real sample rows read from the managed SQLite copy. */
+  readonly sampleRows?: readonly (readonly AskDataPreviewCell[])[]
 }
 
 /** Result of {@link AskData.importSpreadsheet} / {@link AskData.importSample}. */
@@ -153,6 +168,20 @@ export abstract class AskData extends Service {
    * @returns preview read from the copied sqlite.
    */
   abstract importSample(signal?: AbortSignal): Promise<AskDataImportPreview>
+
+  /**
+   * Read a bounded schema and sample-row preview for one locally managed
+   * source. External saved connections return undefined without probing.
+   * @param _sourceId - managed source id.
+   * @param _signal - caller lifetime; abort stops the preview read.
+   * @returns bounded preview, or undefined when preview is unavailable.
+   */
+  previewSource(
+    _sourceId: AskDataSourceId,
+    _signal?: AbortSignal,
+  ): Promise<AskDataImportPreview | undefined> {
+    return Promise.resolve(undefined)
+  }
 
   /**
    * Register or reuse the readonly data-agent profile, write overlay

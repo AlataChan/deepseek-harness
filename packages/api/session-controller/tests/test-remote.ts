@@ -72,6 +72,7 @@ import type {
   SessionCommitAskDataRequest,
   SessionCommitAskDataValue,
   SessionImportAskDataSpreadsheetRequest,
+  SessionPreviewAskDataSourceRequest,
   SessionCommerceImportPreview,
   SessionCommerceSource,
   SessionCommitCommerceRequest,
@@ -107,6 +108,8 @@ import type {
   SessionMediaWork,
   SessionMediaWorkRequest,
   SessionSaveMediaWorkAsRequest,
+  SessionVideoProjectRequest,
+  SessionVideoProjectResult,
 } from '../src/types.ts'
 
 /** Direct test face matching the generated `ctx.remote.session` unary methods. */
@@ -140,6 +143,10 @@ export interface TestSessionRemote {
     signal?: AbortSignal,
   ): Promise<RemoteResult<SessionAskDataImportPreview>>
   importAskDataSample(signal?: AbortSignal): Promise<RemoteResult<SessionAskDataImportPreview>>
+  previewAskDataSource(
+    request: SessionPreviewAskDataSourceRequest,
+    signal?: AbortSignal,
+  ): Promise<RemoteResult<SessionAskDataImportPreview | null>>
   commitAskData(
     request: SessionCommitAskDataRequest,
     signal?: AbortSignal,
@@ -243,6 +250,10 @@ export interface TestSessionRemote {
     request: SessionSaveMediaWorkAsRequest,
     signal?: AbortSignal,
   ): Promise<RemoteResult<{ path: string }>>
+  videoProject(
+    request: SessionVideoProjectRequest,
+    signal?: AbortSignal,
+  ): Promise<RemoteResult<SessionVideoProjectResult>>
   page(request: SessionPageRequest, signal?: AbortSignal): Promise<RemoteResult<SessionPage>>
   projections(request: SessionProjectionsRequest, signal?: AbortSignal): Promise<RemoteResult<SessionProjectionsValue>>
   follow(request: SessionFollowRequest, signal?: AbortSignal): AsyncIterable<SessionFollowFrame>
@@ -548,6 +559,10 @@ export function createSessionTestRemote(
       () => direct.importAskDataSample(signal),
       signal,
     ),
+    previewAskDataSource: (request, signal = new AbortController().signal) => remoteResult(
+      () => direct.previewAskDataSource(request, signal),
+      signal,
+    ),
     commitAskData: (request, signal = new AbortController().signal) => remoteResult(
       () => direct.commitAskData(request, signal),
       signal,
@@ -658,6 +673,10 @@ export function createSessionTestRemote(
     ),
     saveMediaWorkAs: (request, signal = new AbortController().signal) => remoteResult(
       () => direct.saveMediaWorkAs(request, signal),
+      signal,
+    ),
+    videoProject: (request, signal = new AbortController().signal) => remoteResult(
+      () => direct.videoProject(request, signal),
       signal,
     ),
     page: (request, signal = new AbortController().signal) => remoteResult(
