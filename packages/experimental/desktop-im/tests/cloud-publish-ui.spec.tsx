@@ -116,6 +116,9 @@ function makeCloudFixture() {
 
   let activeRev = 'rev-0'
   let generation = 0
+  let ingressEnabled = false
+  let listenerState: 'active' | 'stopped' = 'active'
+  let releasedApps: CloudInspectResult['feishuListener']['releasedApps'] = {}
   let routes: CloudInspectResult['routes'] = []
 
   const makeInspect = (): CloudInspectResult => ({
@@ -129,6 +132,7 @@ function makeCloudFixture() {
       previousRevisionId: activeRev === 'rev-1' ? 'rev-0' : null,
       previousGeneration: activeRev === 'rev-1' ? 0 : null,
       pendingActivation: null,
+      releasedFeishuApps: releasedApps,
       updatedAt: '2026-12-01T00:00:00.000Z',
     },
     revisions: [
@@ -163,7 +167,7 @@ function makeCloudFixture() {
           snapshotPath: '/var/lib/dsh/v1',
           status: 'active' as const,
           generation: 1,
-          ingressEnabled: false,
+          ingressEnabled,
           createdAt: '2026-12-01T00:01:00.000Z',
           activatedAt: '2026-12-01T00:01:00.000Z',
           supersededAt: null,
@@ -175,6 +179,13 @@ function makeCloudFixture() {
     ],
     routes,
     activeChallenges: [],
+    feishuListener: {
+      verification: 'verified',
+      configuredAppId: 'cli_shared_app',
+      listenerState,
+      ingressEnabled,
+      releasedApps,
+    },
     auditLog: [],
   })
 
@@ -271,6 +282,28 @@ function makeCloudFixture() {
       localFeishuEnabled = false
       return makeStatus()
     }),
+    releaseCloudOwnership: vi.fn(async (appId: string) => {
+      ingressEnabled = false
+      listenerState = 'stopped'
+      generation += 1
+      releasedApps = {
+        ...releasedApps,
+        [appId]: {
+          releasedAt: '2026-12-01T00:05:00.000Z',
+          releaseRequestId: 'rel-ui-1',
+          generation,
+        },
+      }
+      routes = routes.map(route => ({ ...route, enabled: false, disabledAt: '2026-12-01T00:05:00.000Z' }))
+      return {
+        released: true as const,
+        appId,
+        listenerStopped: true as const,
+        releasedAt: '2026-12-01T00:05:00.000Z',
+        status: makeStatus(),
+        idempotentReplay: false,
+      }
+    }),
     beginGroupBinding: vi.fn(async (): Promise<CloudGroupBindingBeginResult> => ({
       challenge: {
         challengeId: '33333333-3333-4333-8333-333333333333',
@@ -321,6 +354,8 @@ function makeCloudFixture() {
         disabledAt: null,
       }
       routes = [route]
+      ingressEnabled = true
+      listenerState = 'active'
       return {
         route,
         challenge: {
@@ -415,6 +450,11 @@ describe('Desktop IM Settings · ResidentPublishPanel user-accessible flow', () 
 
       fireEvent.click(scope.getByRole('button', { name: dictionary.cloudActivateRevision }))
       await waitFor(() => { expect(cloud.activate).toHaveBeenCalledTimes(1) })
+      // Activate must NOT hardcode enableIngress: false so server preserves admission on republish while keeping first publish safe.
+      expect(cloud.activate).toHaveBeenCalledWith({
+        revisionId: 'rev-1',
+        expectedActiveRevisionId: 'rev-0',
+      })
 
       // 4. Local Feishu App ID conflict blocks group binding until explicit transfer stops local listener.
       fireEvent.change(scope.getByLabelText(dictionary.cloudBindingAppId), { target: { value: 'cli_shared_app' } })
@@ -439,6 +479,15 @@ describe('Desktop IM Settings · ResidentPublishPanel user-accessible flow', () 
       fireEvent.click(scope.getByRole('button', { name: dictionary.cloudConfirmGroupBinding }))
       await waitFor(() => { expect(scope.getByText(dictionary.cloudBoundRoutesTitle)).toBeTruthy() })
       expect(panel.textContent).toContain('cli_shared_app / oc_captured_group')
+      expect(scope.getByText(dictionary.cloudIngressPreservedNotice)).toBeTruthy()
+      expect(scope.getByText(dictionary.cloudListenerActive)).toBeTruthy()
+
+      // 6. Release cloud listener & return App ID to local Desktop cleanly from the Settings UI!
+      fireEvent.click(scope.getByRole('button', { name: dictionary.cloudReleaseOwnership }))
+      await waitFor(() => { expect(cloud.releaseCloudOwnership).toHaveBeenCalledWith('cli_shared_app') })
+      await waitFor(() => { expect(scope.getByText(dictionary.cloudReleaseSuccess)).toBeTruthy() })
+      expect(scope.getByText(dictionary.cloudListenerStopped)).toBeTruthy()
+      expect(panel.textContent).toContain(dictionary.cloudRouteDisabled)
     })
   }
 })

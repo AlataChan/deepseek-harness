@@ -285,6 +285,9 @@ export class IngressService implements IngressDurableAcceptor {
     if (pending) return pending.then(() => this.accept(event))
     const operation = this.admissionTail.then(async () => {
       if (this.closed) throw new Error('Ingress admission is closed')
+      if (event.provider === 'feishu' && this.deploymentRouteStore?.isFeishuAppReleased(event.appId) === true) {
+        throw new Error(`Feishu App ID '${event.appId}' listener has been released from cloud ingress`)
+      }
       if (Buffer.byteLength(event.text, 'utf8') > this.config.maxPromptBytes) throw new Error('Unsupported or oversized message')
       const age = Date.now() - event.createTime
       if (!Number.isFinite(age) || age > this.config.maxEventAgeMs || age < -this.config.maxFutureSkewMs) throw new Error('Message outside admission time window')

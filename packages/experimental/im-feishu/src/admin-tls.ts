@@ -94,6 +94,14 @@ const rollbackBodySchema = z.object({
   rollbackRequestId: z.string().trim().min(1).max(128),
   targetRevisionId: z.string().trim().min(1).max(128),
   expectedActiveRevisionId: z.string().trim().min(1).max(128),
+  enableIngress: z.boolean().optional(),
+}).strict()
+
+const feishuReleaseBodySchema = z.object({
+  releaseRequestId: z.string().trim().min(1).max(128),
+  appId: z.string().trim().min(1).max(256),
+  expectedActiveRevisionId: z.string().trim().min(1).max(128),
+  expectedGeneration: z.number().int().nonnegative().optional(),
 }).strict()
 
 const verifiedPersonBodySchema = z.object({
@@ -429,6 +437,19 @@ export class ResidentAdminTlsServer {
           }
           const challenge = await this.store.cancelGroupBinding(actor, parsed.data.challengeId)
           sendJson(res, 200, { challenge })
+          return
+        }
+        case '/v1/admin/feishu/release': {
+          const parsed = feishuReleaseBodySchema.safeParse(parsedJson)
+          if (!parsed.success) {
+            sendJson(res, 400, {
+              code: 'INVALID_REQUEST',
+              message: 'Release request requires releaseRequestId, appId, and expectedActiveRevisionId',
+            })
+            return
+          }
+          const released = await this.store.releaseFeishuApp(actor, parsed.data)
+          sendJson(res, 200, released)
           return
         }
         default:

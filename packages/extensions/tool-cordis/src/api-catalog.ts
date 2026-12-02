@@ -2601,6 +2601,12 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
         returns: 'Updated resident administration status.',
       },
       {
+        signature: '@Remote async releaseCloudFeishuOwnership(appId: string, releaseRequestId?: string): Promise<CloudReleaseOwnershipResult>',
+        description: 'Shut down cloud task admission and obtain server-confirmed Feishu WebSocket listener stop for `appId`, releasing the local Desktop transfer hold only after the server confirms stop.',
+        parameters: [{ name: 'appId', description: 'Feishu App ID to release from cloud back to local Desktop.' }, { name: 'releaseRequestId', description: 'Optional persistent idempotency request ID for retry recovery.' }],
+        returns: 'Confirmed server listener stop metadata and updated resident administration status.',
+      },
+      {
         signature: '@Remote async beginResidentGroupBinding(input: CloudGroupBindingBeginInput): Promise<CloudGroupBindingBeginResult>',
         description: 'Start a short-lived single-use guided Feishu group binding challenge on Linux after verifying no local listener actively owns the same App ID.',
         parameters: [{ name: 'input', description: 'App ID, project code, target revision ID, authorized Feishu sender, and optional TTL.' }],
@@ -7777,6 +7783,10 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export type CloudReleaseManifestClient = z.infer<typeof cloudReleaseManifestClientSchema>;',
   },
   {
+    name: 'CloudReleaseOwnershipResult',
+    declaration: 'export type CloudReleaseOwnershipResult = z.infer<typeof cloudReleaseOwnershipResultSchema>;',
+  },
+  {
     name: 'CloudRollbackInput',
     declaration: 'export type CloudRollbackInput = z.input<typeof cloudRollbackInputSchema>;',
   },
@@ -8954,7 +8964,15 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   },
   {
     name: 'IngressDeploymentRouteStore',
-    declaration: 'export class IngressDeploymentRouteStore implements IngressRouteCoordinator {\n    constructor(domain: Domain<typeof ingressDeploymentRouteDomainSpec>, now: () => number = Date.now);\n    ensureTenantSeed(input: {\n        readonly tenantId: string;\n        readonly revisionId: string;\n        readonly ingressEnabled: boolean;\n        readonly groupRoute?: BoundFeishuGroupRoute | null | undefined;\n    }): Promise<IngressTenantRouteState>;\n    prepareRoute(command: IngressRoutePrepareCommand): Promise<{\n        readonly prepared: true;\n        readonly generation: number;\n    }>;\n    commitRoute(command: IngressRouteCommitCommand): Promise<{\n        readonly committed: true;\n        readonly activeGeneration: number;\n    }>;\n    inspectRequest(requestId: string): Promise<{\n        readonly prepared: boolean;\n        readonly committed: boolean;\n        readonly generation?: number | undefined;\n    }>;\n    trackInFlightDelivery(tenantId: string, deliveryKey: string, expectedGeneration?: number): Promise<IngressGenerationSnapshot>;\n    settleInFlightDelivery(tenantId: string, deliveryKey: string): Promise<IngressTenantRouteState | undefined>;\n    getRetainedGeneration(tenantId: string, generation: number): IngressGenerationSnapshot | undefined;\n    getTenantState(tenantId: string): IngressTenantRouteState | undefined;\n    listTenantStates(): readonly IngressTenantRouteState[];\n    listActiveGroupRoutes(): readonly BoundFeishuGroupRoute[];\n    findActiveGroupRoute(appId: string, cha /* …truncated — full shape in source */',
+    declaration: 'export class IngressDeploymentRouteStore implements IngressRouteCoordinator {\n    constructor(domain: Domain<typeof ingressDeploymentRouteDomainSpec>, now: () => number = Date.now);\n    setFeishuListenerHooks(hooks: IngressFeishuListenerHooks | undefined): void;\n    isFeishuAppReleased(appId: string): boolean;\n    ensureTenantSeed(input: {\n        readonly tenantId: string;\n        readonly revisionId: string;\n        readonly ingressEnabled: boolean;\n        readonly groupRoute?: BoundFeishuGroupRoute | null | undefined;\n    }): Promise<IngressTenantRouteState>;\n    prepareRoute(command: IngressRoutePrepareCommand): Promise<{\n        readonly prepared: true;\n        readonly generation: number;\n    }>;\n    commitRoute(command: IngressRouteCommitCommand): Promise<{\n        readonly committed: true;\n        readonly activeGeneration: number;\n        readonly listenerStopped?: boolean | undefined;\n    }>;\n    inspectListenerStatus(tenantId: string): Promise<IngressFeishuListenerStatus>;\n    resumeFeishuApp(tenantId: string, appId: string): Promise<{\n        readonly resumed: true;\n    }>;\n    inspectRequest(requestId: string): Promise<{\n        readonly prepared: boolean;\n        readonly committed: boolean;\n        readonly generation?: number | undefined;\n    }>;\n    trackInFlightDelivery(tenantId: string, deliveryKey: string, expectedGeneration?: number): Promise<IngressGenerationSnapshot>;\n    settleInFlightDelivery(tenantId: string, deliveryKey: string): Promise<IngressTen /* …truncated — full shape in source */',
+  },
+  {
+    name: 'IngressFeishuListenerHooks',
+    declaration: 'export interface IngressFeishuListenerHooks {\n    readonly configuredAppId: string | null;\n    readonly getListenerState: () => \'active\' | \'stopped\' | \'not_configured\';\n    readonly suspendFeishuApp: (appId: string) => Promise<void>;\n    readonly resumeFeishuApp: (appId: string) => Promise<void>;\n}',
+  },
+  {
+    name: 'IngressFeishuListenerStatus',
+    declaration: 'export interface IngressFeishuListenerStatus {\n    readonly configuredAppId: string | null;\n    readonly listenerState: \'active\' | \'stopped\' | \'not_configured\';\n    readonly activeIngressEnabled: boolean;\n    readonly activeGroupRouteChatId: string | null;\n    readonly releasedApps: Readonly<Record<string, {\n        readonly releasedAt: string;\n        readonly releaseRequestId: string;\n    }>>;\n}',
   },
   {
     name: 'IngressGenerationSnapshot',
@@ -8962,15 +8980,15 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   },
   {
     name: 'IngressRouteCommitCommand',
-    declaration: 'export interface IngressRouteCommitCommand {\n    readonly requestId: string;\n    readonly tenantId: string;\n    readonly revisionId: string;\n    readonly generation: number;\n    readonly previousGeneration: number | null;\n    readonly ingressEnabled: boolean;\n    readonly groupRoute: BoundFeishuGroupRoute | null;\n}',
+    declaration: 'export interface IngressRouteCommitCommand {\n    readonly requestId: string;\n    readonly tenantId: string;\n    readonly revisionId: string;\n    readonly generation: number;\n    readonly previousGeneration: number | null;\n    readonly ingressEnabled: boolean;\n    readonly groupRoute: BoundFeishuGroupRoute | null;\n    readonly releaseFeishuAppId?: string | null | undefined;\n    readonly resumeFeishuAppId?: string | null | undefined;\n}',
   },
   {
     name: 'IngressRouteCoordinator',
-    declaration: 'export interface IngressRouteCoordinator {\n    prepareRoute(command: IngressRoutePrepareCommand): Promise<{\n        readonly prepared: true;\n        readonly generation: number;\n    }>;\n    commitRoute(command: IngressRouteCommitCommand): Promise<{\n        readonly committed: true;\n        readonly activeGeneration: number;\n    }>;\n    inspectRequest(requestId: string): Promise<{\n        readonly prepared: boolean;\n        readonly committed: boolean;\n        readonly generation?: number | undefined;\n    }>;\n}',
+    declaration: 'export interface IngressRouteCoordinator {\n    prepareRoute(command: IngressRoutePrepareCommand): Promise<{\n        readonly prepared: true;\n        readonly generation: number;\n    }>;\n    commitRoute(command: IngressRouteCommitCommand): Promise<{\n        readonly committed: true;\n        readonly activeGeneration: number;\n        readonly listenerStopped?: boolean | undefined;\n    }>;\n    inspectRequest(requestId: string): Promise<{\n        readonly prepared: boolean;\n        readonly committed: boolean;\n        readonly generation?: number | undefined;\n    }>;\n    inspectListenerStatus?(tenantId: string): Promise<IngressFeishuListenerStatus>;\n    resumeFeishuApp?(tenantId: string, appId: string): Promise<{\n        readonly resumed: true;\n    }>;\n}',
   },
   {
     name: 'IngressRoutePrepareCommand',
-    declaration: 'export interface IngressRoutePrepareCommand {\n    readonly requestId: string;\n    readonly tenantId: string;\n    readonly revisionId: string;\n    readonly generation: number;\n    readonly projectCode: string;\n    readonly ingressEnabled: boolean;\n    readonly groupRoute: BoundFeishuGroupRoute | null;\n}',
+    declaration: 'export interface IngressRoutePrepareCommand {\n    readonly requestId: string;\n    readonly tenantId: string;\n    readonly revisionId: string;\n    readonly generation: number;\n    readonly projectCode: string;\n    readonly ingressEnabled: boolean;\n    readonly groupRoute: BoundFeishuGroupRoute | null;\n    readonly releaseFeishuAppId?: string | null | undefined;\n    readonly resumeFeishuAppId?: string | null | undefined;\n}',
   },
   {
     name: 'IngressTenantRouteState',
@@ -10386,7 +10404,7 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   },
   {
     name: 'RuntimePublicationService',
-    declaration: 'export class RuntimePublicationService {\n    constructor(deps: RuntimePublicationServiceDeps);\n    isPersonRevoked(personKey: string): boolean;\n    reconcileStartup(): Promise<readonly TextPublicationRecord[]>;\n    listPublications(): readonly TextPublicationRecord[];\n    async authorizeCommandReply(deliveryKey: string, groupAudience?: GroupMembershipObservation): Promise<{\n        readonly decision: \'allow\' | \'deny\';\n        readonly reason: string | null;\n    } | null>;\n    handleAction(action: PublicationAction): Promise<PublicationActionResult>;\n}',
+    declaration: 'export class RuntimePublicationService {\n    constructor(deps: RuntimePublicationServiceDeps);\n    isPersonRevoked(personKey: string): boolean;\n    reconcileStartup(): Promise<readonly TextPublicationRecord[]>;\n    listPublications(): readonly TextPublicationRecord[];\n    async authorizeCommandReply(deliveryKey: string, groupAudience?: GroupMembershipObservation): Promise<{\n        readonly decision: \'allow\' | \'deny\';\n        readonly reason: string | null;\n    } | null>;\n    reconcileActiveCloudRevision(): Promise<number>;\n    handleAction(action: PublicationAction): Promise<PublicationActionResult>;\n}',
   },
   {
     name: 'RuntimePublicationServiceDeps',

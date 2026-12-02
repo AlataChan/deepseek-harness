@@ -53,6 +53,7 @@ import {
   type CloudInspectResult,
   type CloudPreflightInput,
   type CloudPreflightResult,
+  type CloudReleaseOwnershipResult,
   type CloudRollbackInput,
   type CloudStageInput,
   type CloudStageResult,
@@ -488,12 +489,14 @@ export class CloudPublishStore {
         rollbackRequestId,
         targetRevisionId: input.targetRevisionId,
         expectedActiveRevisionId: input.expectedActiveRevisionId,
+        ...(input.enableIngress !== undefined ? { enableIngress: input.enableIngress } : {}),
       }))
     })
   }
 
   /**
-   * Inspect active revision, revision history, bound routes, active challenges, and redacted audit log on Linux.
+   * Inspect active revision, revision history, bound routes, active challenges, live Feishu listener state,
+   * and redacted audit log on Linux.
    *
    * @returns Redacted operational snapshot from the Linux resident service.
    */
@@ -514,6 +517,7 @@ export class CloudPublishStore {
         revisions: [...snapshot.revisions],
         routes: [...snapshot.routes],
         activeChallenges: [...snapshot.activeChallenges],
+        feishuListener: snapshot.feishuListener,
         auditLog: [...snapshot.auditLog],
       }
     })
@@ -521,8 +525,9 @@ export class CloudPublishStore {
 
   /**
    * Verify that starting or pairing a local Desktop Feishu listener for `appId` will not conflict
-   * with an App ID transferred to the cloud resident service. Fails closed when transfer intent
-   * exists and confirmed cloud shutdown cannot be proven.
+   * with an App ID transferred to the cloud resident service. Fails closed unless the cloud service
+   * responds live and proves no active routes, challenges, pending transitions, DM admission, or
+   * running Feishu WebSocket listener remain for this App ID.
    *
    * @param appId - Feishu App ID the local listener intends to start or pair with.
    * @returns Resolution when local ownership is permitted; throws `desktopIm/cloud-ownership-active` otherwise.
@@ -533,7 +538,7 @@ export class CloudPublishStore {
       if (trimmed === '') return
       const transfer = this.state.transferredApps[trimmed]
       if (transfer === undefined) return
-      // Reversing a cloud transfer requires live confirmation that the cloud service has no enabled route for this App ID.
+      // Reversing a cloud transfer requires live server-confirmed shutdown of the cloud Feishu listener.
       if (!this.client || this.state.tokenId === undefined) {
         throw new RemoteError(
           'desktopIm/cloud-ownership-active',
@@ -559,21 +564,85 @@ export class CloudPublishStore {
           {},
         )
       }
-      const cloudActiveForApp = snapshot.routes.some(route => route.appId === trimmed && route.enabled && route.disabledAt === null)
-        || snapshot.activeChallenges.some(challenge => challenge.appId === trimmed && (challenge.status === 'pending' || challenge.status === 'captured'))
-      if (cloudActiveForApp) {
+      const activeRevision = snapshot.revisions.find(rev => rev.revisionId === snapshot.active.activeRevisionId)
+      const hasEnabledRouteForApp = snapshot.routes.some(
+        route => route.appId === trimmed && route.enabled && route.disabledAt === null,
+      )
+      const hasActiveChallengeForApp = snapshot.activeChallenges.some(
+        challenge => challenge.appId === trimmed && (challenge.status === 'pending' || challenge.status === 'captured'),
+      )
+      const hasPendingTransition = snapshot.active.pendingActivation !== null
+      const listener = snapshot.feishuListener
+      const ingressVerified = listener.verification === 'verified'
+      const listenerStopped = listener.listenerState === 'stopped'
+        || (listener.listenerState === 'not_configured' && listener.configuredAppId !== trimmed)
+      const ingressDisabled = listener.ingressEnabled === false && activeRevision?.ingressEnabled === false
+      const serverConfirmedRelease = listener.releasedApps[trimmed] !== undefined
+      if (
+        hasPendingTransition
+        || hasEnabledRouteForApp
+        || hasActiveChallengeForApp
+        || !ingressVerified
+        || !listenerStopped
+        || !ingressDisabled
+        || !serverConfirmedRelease
+      ) {
         throw new RemoteError(
           'desktopIm/cloud-ownership-active',
-          `Feishu App ID '${trimmed}' is still active on the cloud resident service; disable the cloud route first before re-enabling locally.`,
+          `Feishu App ID '${trimmed}' is still active or unconfirmed on the cloud resident service; release the cloud listener first before re-enabling locally.`,
           {},
         )
       }
-      // Cloud shutdown confirmed; clear local transfer hold so local ownership may resume cleanly.
+      // Server-confirmed cloud listener shutdown verified; clear local transfer hold so local ownership may resume cleanly.
       const nextTransferred = Object.fromEntries(
         Object.entries(this.state.transferredApps).filter(([key]) => key !== trimmed),
       )
       this.state = { ...this.state, transferredApps: nextTransferred }
       await this.persist()
+    })
+  }
+
+  /**
+   * Request server-confirmed shutdown of cloud task admission and Feishu WebSocket listener ownership
+   * for `appId`, clearing the local Desktop transfer hold only after the server proves the listener stopped.
+   *
+   * @param appId - Feishu App ID to release from cloud back to local Desktop.
+   * @param releaseRequestId - Optional persistent idempotency request ID for crash/retry recovery.
+   * @returns Confirmed release metadata and updated resident admin status.
+   */
+  releaseCloudFeishuOwnership(
+    appId: string,
+    releaseRequestId?: string,
+  ): Promise<CloudReleaseOwnershipResult> {
+    return this.mutate(async () => {
+      const trimmedAppId = appId.trim()
+      if (trimmedAppId === '') {
+        throw new RemoteError('desktopIm/cloud-invalid-input', 'Feishu App ID is required to release cloud listener ownership', {})
+      }
+      const { client, token } = await this.requireEnrolledClient()
+      const snapshot = await this.callAdmin(() => client.inspect(token))
+      const requestId = releaseRequestId?.trim() || randomUUID()
+      const released = await this.callAdmin(() => client.releaseFeishuApp(token, {
+        releaseRequestId: requestId,
+        appId: trimmedAppId,
+        expectedActiveRevisionId: snapshot.active.activeRevisionId,
+        expectedGeneration: snapshot.active.generation,
+      }))
+      if (this.state.transferredApps[trimmedAppId] !== undefined) {
+        const nextTransferred = Object.fromEntries(
+          Object.entries(this.state.transferredApps).filter(([key]) => key !== trimmedAppId),
+        )
+        this.state = { ...this.state, transferredApps: nextTransferred }
+        await this.persist()
+      }
+      return {
+        released: true,
+        appId: trimmedAppId,
+        listenerStopped: true,
+        releasedAt: released.releasedAt,
+        status: await this.snapshotStatusLocked(),
+        idempotentReplay: released.idempotentReplay,
+      }
     })
   }
 

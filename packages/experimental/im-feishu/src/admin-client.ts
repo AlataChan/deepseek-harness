@@ -26,11 +26,13 @@ import {
   activeDeploymentStateSchema,
   boundFeishuGroupRouteSchema,
   cloudAuditLogEntrySchema,
+  cloudFeishuListenerSnapshotSchema,
   deploymentRevisionRecordSchema,
   redactedGroupBindingChallengeSchema,
   type ActiveDeploymentState,
   type BoundFeishuGroupRoute,
   type CloudAuditLogEntry,
+  type CloudFeishuListenerSnapshot,
   type DeploymentRevisionRecord,
   type RedactedGroupBindingChallenge,
 } from './cloud-deployment-store.ts'
@@ -92,6 +94,7 @@ export interface ResidentAdminInspectSnapshot {
   readonly revisions: readonly DeploymentRevisionRecord[]
   readonly routes: readonly BoundFeishuGroupRoute[]
   readonly activeChallenges: readonly RedactedGroupBindingChallenge[]
+  readonly feishuListener: CloudFeishuListenerSnapshot
   readonly auditLog: readonly CloudAuditLogEntry[]
 }
 
@@ -288,13 +291,14 @@ export class RemoteResidentAdminClient {
    * Roll back future runs to an earlier verified revision using compare-and-swap.
    *
    * @param adminToken - Active tenant admin bearer token.
-   * @param input - Rollback request ID, target revision ID, and expected current active revision ID.
+   * @param input - Rollback request ID, target revision ID, expected current active revision ID, and optional ingress flag.
    * @returns Activated rolled-back revision, active state, and idempotency flag.
    */
   async rollbackRevision(adminToken: string, input: {
     readonly rollbackRequestId: string
     readonly targetRevisionId: string
     readonly expectedActiveRevisionId: string
+    readonly enableIngress?: boolean | undefined
   }): Promise<{
     readonly revision: DeploymentRevisionRecord
     readonly active: ActiveDeploymentState
@@ -312,7 +316,8 @@ export class RemoteResidentAdminClient {
   }
 
   /**
-   * Inspect active revision, revision history, bound routes, challenges, and redacted audit log.
+   * Inspect active revision, revision history, bound routes, challenges, live Feishu listener state,
+   * and redacted audit log.
    *
    * @param adminToken - Active tenant admin bearer token.
    * @returns Redacted operational snapshot.
@@ -329,6 +334,7 @@ export class RemoteResidentAdminClient {
       revisions: z.array(deploymentRevisionRecordSchema),
       routes: z.array(boundFeishuGroupRouteSchema),
       activeChallenges: z.array(redactedGroupBindingChallengeSchema),
+      feishuListener: cloudFeishuListenerSnapshotSchema,
       auditLog: z.array(cloudAuditLogEntrySchema),
     }).strict().parse(response.body)
   }
@@ -413,6 +419,43 @@ export class RemoteResidentAdminClient {
     return z.object({
       challenge: redactedGroupBindingChallengeSchema,
     }).strict().parse(response.body).challenge
+  }
+
+  /**
+   * Shut down cloud task admission and obtain server confirmation that the Feishu App-ID
+   * WebSocket listener stopped on ingress before returning ownership to local Desktop.
+   *
+   * @param adminToken - Active tenant admin bearer token.
+   * @param input - Persistent release request ID, Feishu App ID, expected active revision ID, and optional generation.
+   * @returns Server-confirmed listener stop status and updated active deployment state.
+   */
+  async releaseFeishuApp(adminToken: string, input: {
+    readonly releaseRequestId: string
+    readonly appId: string
+    readonly expectedActiveRevisionId: string
+    readonly expectedGeneration?: number | undefined
+  }): Promise<{
+    readonly released: true
+    readonly appId: string
+    readonly listenerStopped: true
+    readonly releasedAt: string
+    readonly active: ActiveDeploymentState
+    readonly revision: DeploymentRevisionRecord
+    readonly idempotentReplay: boolean
+  }> {
+    const response = await this.postJson('/v1/admin/feishu/release', input, `Bearer ${adminToken}`)
+    if (response.statusCode !== 200) {
+      throw this.toError(response.statusCode, response.body, 'Releasing cloud Feishu App-ID listener failed')
+    }
+    return z.object({
+      released: z.literal(true),
+      appId: z.string().min(1),
+      listenerStopped: z.literal(true),
+      releasedAt: z.iso.datetime(),
+      active: activeDeploymentStateSchema,
+      revision: deploymentRevisionRecordSchema,
+      idempotentReplay: z.boolean(),
+    }).strict().parse(response.body)
   }
 
   private toError(statusCode: number, body: unknown, fallback: string): ResidentAdminClientError {

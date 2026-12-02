@@ -15,6 +15,7 @@ import { defineDomain, domainTable, type Domain, type KvTable } from '@deepseek-
 import {
   boundFeishuGroupRouteSchema,
   type BoundFeishuGroupRoute,
+  type IngressFeishuListenerStatus,
   type IngressRouteCommitCommand,
   type IngressRouteCoordinator,
   type IngressRoutePrepareCommand,
@@ -40,6 +41,11 @@ const ingressGenerationSnapshotSchema = z.object({
 /** Exact durable ingress route snapshot retained for one active or in-flight deployment generation. */
 export type IngressGenerationSnapshot = z.infer<typeof ingressGenerationSnapshotSchema>
 
+const ingressReleasedAppRecordSchema = z.object({
+  releasedAt: z.iso.datetime(),
+  releaseRequestId: z.string().min(1),
+}).strict()
+
 const ingressTenantRouteStateSchema = z.object({
   tenantId: z.string().min(1),
   activeRevisionId: z.string().min(1),
@@ -53,6 +59,8 @@ const ingressTenantRouteStateSchema = z.object({
   retainedGenerations: z.record(z.string().min(1), ingressGenerationSnapshotSchema).default({}),
   /** Map of in-flight deliveryKey -> pinned generation retained until settled. */
   inFlightDeliveryGenerations: z.record(z.string().min(1), z.number().int().nonnegative()).default({}),
+  /** Map of Feishu appId -> durable release record while this tenant's cloud Feishu listener is released. */
+  releasedFeishuApps: z.record(z.string().min(1), ingressReleasedAppRecordSchema).default({}),
   updatedAt: z.iso.datetime(),
 }).strict()
 
@@ -67,6 +75,8 @@ const ingressPreparedRequestSchema = z.object({
   projectCode: z.string().min(1),
   ingressEnabled: z.boolean(),
   groupRoute: boundFeishuGroupRouteSchema.nullable(),
+  releaseFeishuAppId: z.string().min(1).nullable().optional(),
+  resumeFeishuAppId: z.string().min(1).nullable().optional(),
   preparedAt: z.iso.datetime(),
   committedAt: z.iso.datetime().nullable(),
 }).strict()
@@ -84,14 +94,28 @@ export const ingressDeploymentRouteDomainSpec = defineDomain({
   },
 })
 
+/** Live Feishu WebSocket listener control hooks attached by `im-ingress` or `im-gateway`. */
+export interface IngressFeishuListenerHooks {
+  /** Feishu App ID configured on this ingress process, or null when no Feishu channel is configured. */
+  readonly configuredAppId: string | null
+  /** Read current live listener state (`'active'`, `'stopped'`, or `'not_configured'`). */
+  readonly getListenerState: () => 'active' | 'stopped' | 'not_configured'
+  /** Stop and drain the live Feishu WebSocket listener if it owns `appId`. */
+  readonly suspendFeishuApp: (appId: string) => Promise<void>
+  /** Resume a previously suspended Feishu WebSocket listener if it owns `appId`. */
+  readonly resumeFeishuApp: (appId: string) => Promise<void>
+}
+
 /**
  * Sole-writer ingress route store handling idempotent prepare/commit commands,
- * admission generation tagging, and previous-generation retention for in-flight deliveries.
+ * admission generation tagging, previous-generation retention for in-flight deliveries,
+ * and server-confirmed Feishu App-ID listener release/resume.
  */
 export class IngressDeploymentRouteStore implements IngressRouteCoordinator {
   private readonly activeRoutes: KvTable<string, IngressTenantRouteState>
   private readonly preparedRequests: KvTable<string, IngressPreparedRequestRecord>
   private readonly now: () => number
+  private listenerHooks: IngressFeishuListenerHooks | undefined
   private chain: Promise<unknown> = Promise.resolve()
 
   /**
@@ -105,6 +129,38 @@ export class IngressDeploymentRouteStore implements IngressRouteCoordinator {
     this.activeRoutes = domain.table('active_routes')
     this.preparedRequests = domain.table('prepared_requests')
     this.now = now
+  }
+
+  /**
+   * Attach live Feishu WebSocket listener control hooks so release, resume, and inspection
+   * operate directly on the owning ingress transport.
+   *
+   * @param hooks - Transport lifecycle and status callbacks.
+   */
+  setFeishuListenerHooks(hooks: IngressFeishuListenerHooks | undefined): void {
+    this.listenerHooks = hooks
+  }
+
+  /**
+   * Check whether `appId` is durably marked released on this ingress and no active tenant requires it.
+   *
+   * @param appId - Feishu application ID.
+   * @returns True when at least one tenant durably released `appId` and no tenant has active ingress enabled.
+   */
+  isFeishuAppReleased(appId: string): boolean {
+    let anyReleased = false
+    for (const state of this.listTenantStates()) {
+      if (state.releasedFeishuApps[appId] !== undefined) anyReleased = true
+      if (state.activeIngressEnabled && state.releasedFeishuApps[appId] === undefined) {
+        if (state.activeGroupRoute === null || state.activeGroupRoute.appId === appId) {
+          return false
+        }
+      }
+      if (state.activeGroupRoute?.appId === appId && state.activeGroupRoute.enabled && state.activeGroupRoute.disabledAt === null) {
+        return false
+      }
+    }
+    return anyReleased
   }
 
   /**
@@ -139,6 +195,7 @@ export class IngressDeploymentRouteStore implements IngressRouteCoordinator {
         previousGroupRoute: null,
         retainedGenerations: { '0': initialSnapshot },
         inFlightDeliveryGenerations: {},
+        releasedFeishuApps: {},
         updatedAt: this.nowIso(),
       }
       await this.activeRoutes.put(input.tenantId, seeded)
@@ -166,6 +223,10 @@ export class IngressDeploymentRouteStore implements IngressRouteCoordinator {
         }
         return { prepared: true, generation: existing.generation }
       }
+      const releaseAppId = command.releaseFeishuAppId ?? null
+      if (releaseAppId !== null) {
+        this.assertNoOtherActiveTenantForApp(command.tenantId, releaseAppId)
+      }
       const record: IngressPreparedRequestRecord = {
         requestId: command.requestId,
         tenantId: command.tenantId,
@@ -174,6 +235,8 @@ export class IngressDeploymentRouteStore implements IngressRouteCoordinator {
         projectCode: command.projectCode,
         ingressEnabled: command.ingressEnabled,
         groupRoute: command.groupRoute,
+        ...(command.releaseFeishuAppId !== undefined ? { releaseFeishuAppId: command.releaseFeishuAppId } : {}),
+        ...(command.resumeFeishuAppId !== undefined ? { resumeFeishuAppId: command.resumeFeishuAppId } : {}),
         preparedAt: this.nowIso(),
         committedAt: null,
       }
@@ -183,13 +246,17 @@ export class IngressDeploymentRouteStore implements IngressRouteCoordinator {
   }
 
   /**
-   * Promote a previously prepared generation while retaining the previous generation mapping
-   * until all in-flight deliveries tagged with that generation have settled.
+   * Promote a previously prepared generation while retaining prior generations until all in-flight
+   * deliveries settle, and execute any confirmed Feishu App-ID listener release or resume.
    *
    * @param command - Commit request referencing the prepared `requestId` and generation.
-   * @returns Commit confirmation with the newly active generation.
+   * @returns Commit confirmation with the newly active generation and listener-stop confirmation when releasing.
    */
-  commitRoute(command: IngressRouteCommitCommand): Promise<{ readonly committed: true; readonly activeGeneration: number }> {
+  commitRoute(command: IngressRouteCommitCommand): Promise<{
+    readonly committed: true
+    readonly activeGeneration: number
+    readonly listenerStopped?: boolean | undefined
+  }> {
     return this.mutate(async () => {
       const prepared = this.preparedRequests.get(command.requestId)
       if (!prepared) {
@@ -198,22 +265,36 @@ export class IngressDeploymentRouteStore implements IngressRouteCoordinator {
       if (prepared.tenantId !== command.tenantId || prepared.generation !== command.generation) {
         throw new Error(`Ingress commit mismatch for request '${command.requestId}'`)
       }
+      const releaseAppId = command.releaseFeishuAppId ?? prepared.releaseFeishuAppId ?? null
+      const resumeAppId = command.resumeFeishuAppId ?? prepared.resumeFeishuAppId ?? null
       const nowIso = this.nowIso()
       const current = this.activeRoutes.get(command.tenantId)
-      if (prepared.committedAt !== null && current !== undefined && current.activeGeneration >= command.generation) {
-        return { committed: true, activeGeneration: current.activeGeneration }
+      if (releaseAppId !== null) {
+        this.assertNoOtherActiveTenantForApp(command.tenantId, releaseAppId)
       }
-      // Recover idempotently if a prior commit wrote active_routes before crashing ahead of prepared_requests update.
-      if (
-        current !== undefined
+
+      const alreadyCommitted = prepared.committedAt !== null
+        && current !== undefined
+        && current.activeGeneration >= command.generation
+      const recoveredApplied = !alreadyCommitted
+        && current !== undefined
         && (current.activeGeneration > command.generation
           || (current.activeGeneration === command.generation
             && current.activeRevisionId === command.revisionId
             && current.activeIngressEnabled === command.ingressEnabled
-            && (current.activeGroupRoute?.routeId ?? null) === (command.groupRoute?.routeId ?? null)))
-      ) {
+            && (current.activeGroupRoute?.routeId ?? null) === (command.groupRoute?.routeId ?? null)
+            && (releaseAppId === null || current.releasedFeishuApps[releaseAppId] !== undefined)))
+
+      if (alreadyCommitted || recoveredApplied) {
         if (prepared.committedAt === null) {
           await this.preparedRequests.put(command.requestId, { ...prepared, committedAt: nowIso })
+        }
+        if (releaseAppId !== null) {
+          await this.enforceFeishuAppStopped(releaseAppId)
+          return { committed: true, activeGeneration: current.activeGeneration, listenerStopped: true }
+        }
+        if (command.ingressEnabled) {
+          await this.enforceFeishuAppResumed(resumeAppId ?? command.groupRoute?.appId ?? null)
         }
         return { committed: true, activeGeneration: current.activeGeneration }
       }
@@ -235,6 +316,21 @@ export class IngressDeploymentRouteStore implements IngressRouteCoordinator {
         }
       }
       const latestPrior = latestRetainedNonActiveSnapshot(nextRetained, command.generation)
+      let nextReleasedApps: Record<string, { releasedAt: string; releaseRequestId: string }> = {
+        ...(current?.releasedFeishuApps ?? {}),
+      }
+      if (releaseAppId !== null) {
+        nextReleasedApps[releaseAppId] = { releasedAt: nowIso, releaseRequestId: command.requestId }
+      } else if (command.ingressEnabled) {
+        const targetResumeApp = resumeAppId ?? command.groupRoute?.appId ?? null
+        if (targetResumeApp !== null) {
+          nextReleasedApps = Object.fromEntries(
+            Object.entries(nextReleasedApps).filter(([key]) => key !== targetResumeApp),
+          )
+        } else {
+          nextReleasedApps = {}
+        }
+      }
 
       const nextState: IngressTenantRouteState = {
         tenantId: command.tenantId,
@@ -247,12 +343,100 @@ export class IngressDeploymentRouteStore implements IngressRouteCoordinator {
         previousGroupRoute: latestPrior?.groupRoute ?? null,
         retainedGenerations: nextRetained,
         inFlightDeliveryGenerations: { ...previousInFlight },
+        releasedFeishuApps: nextReleasedApps,
         updatedAt: nowIso,
       }
       await this.activeRoutes.put(command.tenantId, nextState)
       await this.preparedRequests.put(command.requestId, { ...prepared, committedAt: nowIso })
+      if (releaseAppId !== null) {
+        await this.enforceFeishuAppStopped(releaseAppId)
+        return { committed: true, activeGeneration: nextState.activeGeneration, listenerStopped: true }
+      }
+      if (command.ingressEnabled) {
+        await this.enforceFeishuAppResumed(resumeAppId ?? command.groupRoute?.appId ?? null)
+      }
       return { committed: true, activeGeneration: nextState.activeGeneration }
     })
+  }
+
+  /**
+   * Inspect live Feishu listener state and durable release flags on ingress for one tenant.
+   *
+   * @param tenantId - Tenant identifier.
+   * @returns Live-verified Feishu listener ownership snapshot from ingress.
+   */
+  inspectListenerStatus(tenantId: string): Promise<IngressFeishuListenerStatus> {
+    return this.mutate(() => {
+      const state = this.activeRoutes.get(tenantId)
+      const configuredAppId = this.listenerHooks?.configuredAppId ?? null
+      const listenerState = this.listenerHooks?.getListenerState() ?? 'not_configured'
+      return Promise.resolve({
+        configuredAppId,
+        listenerState,
+        activeIngressEnabled: state?.activeIngressEnabled ?? false,
+        activeGroupRouteChatId: state?.activeGroupRoute?.enabled && state.activeGroupRoute.disabledAt === null
+          ? state.activeGroupRoute.chatId
+          : null,
+        releasedApps: { ...(state?.releasedFeishuApps ?? {}) },
+      })
+    })
+  }
+
+  /**
+   * Clear a durable release marker for `appId` on `tenantId` and resume the suspended Feishu
+   * listener so an explicitly re-transferred App ID can capture challenges or serve DMs again.
+   *
+   * @param tenantId - Tenant identifier.
+   * @param appId - Feishu application ID to resume on cloud ingress.
+   * @returns Confirmation once durable release state is cleared and the listener resumed.
+   */
+  resumeFeishuApp(tenantId: string, appId: string): Promise<{ readonly resumed: true }> {
+    return this.mutate(async () => {
+      const state = this.activeRoutes.get(tenantId)
+      if (state !== undefined && state.releasedFeishuApps[appId] !== undefined) {
+        const nextReleased = Object.fromEntries(
+          Object.entries(state.releasedFeishuApps).filter(([key]) => key !== appId),
+        )
+        await this.activeRoutes.put(tenantId, {
+          ...state,
+          releasedFeishuApps: nextReleased,
+          updatedAt: this.nowIso(),
+        })
+      }
+      await this.enforceFeishuAppResumed(appId)
+      return { resumed: true }
+    })
+  }
+
+  private assertNoOtherActiveTenantForApp(requestingTenantId: string, appId: string): void {
+    for (const other of this.listTenantStates()) {
+      if (other.tenantId === requestingTenantId) continue
+      const otherUsesApp = other.activeGroupRoute?.appId === appId
+        || (other.activeIngressEnabled && this.listenerHooks?.configuredAppId === appId && other.releasedFeishuApps[appId] === undefined)
+      if (otherUsesApp) {
+        throw new Error(
+          `Cannot release shared Feishu App ID '${appId}' while tenant '${other.tenantId}' still has active ingress admission`,
+        )
+      }
+    }
+  }
+
+  private async enforceFeishuAppStopped(appId: string): Promise<void> {
+    if (!this.listenerHooks) return
+    await this.listenerHooks.suspendFeishuApp(appId)
+    if (this.listenerHooks.configuredAppId === appId && this.listenerHooks.getListenerState() === 'active') {
+      throw new Error(`Feishu listener for App ID '${appId}' remained active after suspension`)
+    }
+  }
+
+  private async enforceFeishuAppResumed(appId: string | null): Promise<void> {
+    if (!this.listenerHooks || this.listenerHooks.configuredAppId === null) return
+    const targetApp = appId ?? this.listenerHooks.configuredAppId
+    if (targetApp !== this.listenerHooks.configuredAppId) return
+    if (this.isFeishuAppReleased(targetApp)) return
+    if (this.listenerHooks.getListenerState() === 'stopped') {
+      await this.listenerHooks.resumeFeishuApp(targetApp)
+    }
   }
 
   /**
@@ -521,6 +705,8 @@ const routeIpcRequestSchema = z.discriminatedUnion('type', [
       projectCode: z.string().min(1),
       ingressEnabled: z.boolean(),
       groupRoute: boundFeishuGroupRouteSchema.nullable(),
+      releaseFeishuAppId: z.string().min(1).nullable().optional(),
+      resumeFeishuAppId: z.string().min(1).nullable().optional(),
     }).strict(),
   }).strict(),
   z.object({
@@ -534,12 +720,25 @@ const routeIpcRequestSchema = z.discriminatedUnion('type', [
       previousGeneration: z.number().int().nonnegative().nullable(),
       ingressEnabled: z.boolean(),
       groupRoute: boundFeishuGroupRouteSchema.nullable(),
+      releaseFeishuAppId: z.string().min(1).nullable().optional(),
+      resumeFeishuAppId: z.string().min(1).nullable().optional(),
     }).strict(),
   }).strict(),
   z.object({
     id: z.string().min(1),
     type: z.literal('inspect_request'),
     requestId: z.string().min(1),
+  }).strict(),
+  z.object({
+    id: z.string().min(1),
+    type: z.literal('inspect_listener'),
+    tenantId: z.string().min(1),
+  }).strict(),
+  z.object({
+    id: z.string().min(1),
+    type: z.literal('resume_feishu_app'),
+    tenantId: z.string().min(1),
+    appId: z.string().min(1),
   }).strict(),
 ])
 
@@ -561,6 +760,7 @@ const routeIpcResponseSchema = z.discriminatedUnion('type', [
     type: z.literal('commit_route_ack'),
     committed: z.literal(true),
     activeGeneration: z.number().int().nonnegative(),
+    listenerStopped: z.boolean().optional(),
   }).strict(),
   z.object({
     id: z.string().min(1),
@@ -568,6 +768,20 @@ const routeIpcResponseSchema = z.discriminatedUnion('type', [
     prepared: z.boolean(),
     committed: z.boolean(),
     generation: z.number().int().nonnegative().optional(),
+  }).strict(),
+  z.object({
+    id: z.string().min(1),
+    type: z.literal('inspect_listener_ack'),
+    configuredAppId: z.string().min(1).nullable(),
+    listenerState: z.enum(['active', 'stopped', 'not_configured']),
+    activeIngressEnabled: z.boolean(),
+    activeGroupRouteChatId: z.string().min(1).nullable(),
+    releasedApps: z.record(z.string().min(1), ingressReleasedAppRecordSchema),
+  }).strict(),
+  z.object({
+    id: z.string().min(1),
+    type: z.literal('resume_feishu_app_ack'),
+    resumed: z.literal(true),
   }).strict(),
   z.object({
     id: z.string().min(1),
@@ -907,7 +1121,34 @@ export class IngressRouteIpcServer {
           type: 'commit_route_ack',
           committed: true,
           activeGeneration: committed.activeGeneration,
+          ...(committed.listenerStopped !== undefined ? { listenerStopped: committed.listenerStopped } : {}),
         })
+        return
+      }
+      if (frame.type === 'inspect_listener') {
+        if (frame.tenantId !== this.expectedTenantId) {
+          writeFrame(socket, { id: frame.id, type: 'error', message: 'Tenant mismatch on inspect_listener' })
+          return
+        }
+        const status = await this.store.inspectListenerStatus(frame.tenantId)
+        writeFrame(socket, {
+          id: frame.id,
+          type: 'inspect_listener_ack',
+          configuredAppId: status.configuredAppId,
+          listenerState: status.listenerState,
+          activeIngressEnabled: status.activeIngressEnabled,
+          activeGroupRouteChatId: status.activeGroupRouteChatId,
+          releasedApps: status.releasedApps,
+        })
+        return
+      }
+      if (frame.type === 'resume_feishu_app') {
+        if (frame.tenantId !== this.expectedTenantId) {
+          writeFrame(socket, { id: frame.id, type: 'error', message: 'Tenant mismatch on resume_feishu_app' })
+          return
+        }
+        await this.store.resumeFeishuApp(frame.tenantId, frame.appId)
+        writeFrame(socket, { id: frame.id, type: 'resume_feishu_app_ack', resumed: true })
         return
       }
       const inspected = await this.store.inspectRequest(frame.requestId)
@@ -932,7 +1173,7 @@ export class IngressRouteIpcServer {
 
 /**
  * Authenticated local Unix-socket client used by the tenant runtime to coordinate
- * idempotent route preparation, commit, and restart reconciliation with ingress.
+ * idempotent route preparation, commit, listener inspection/resume, and restart reconciliation with ingress.
  */
 export class IngressRouteIpcClient implements IngressRouteCoordinator {
   /**
@@ -966,14 +1207,22 @@ export class IngressRouteIpcClient implements IngressRouteCoordinator {
    * Send an idempotent `commit_route` command to ingress after CAS promotion succeeds.
    *
    * @param command - Promoted revision and generation with previous generation reference.
-   * @returns Commit confirmation from ingress.
+   * @returns Commit confirmation from ingress including listener-stop confirmation on App-ID release.
    */
-  async commitRoute(command: IngressRouteCommitCommand): Promise<{ readonly committed: true; readonly activeGeneration: number }> {
+  async commitRoute(command: IngressRouteCommitCommand): Promise<{
+    readonly committed: true
+    readonly activeGeneration: number
+    readonly listenerStopped?: boolean | undefined
+  }> {
     const res = await this.roundTrip({ id: randomUUID(), type: 'commit_route', command })
     if (res.type !== 'commit_route_ack') {
       throw new IngressRouteIpcError('server_error', res.type === 'error' ? res.message : 'Unexpected commit_route response')
     }
-    return { committed: true, activeGeneration: res.activeGeneration }
+    return {
+      committed: true,
+      activeGeneration: res.activeGeneration,
+      ...(res.listenerStopped !== undefined ? { listenerStopped: res.listenerStopped } : {}),
+    }
   }
 
   /**
@@ -996,6 +1245,41 @@ export class IngressRouteIpcClient implements IngressRouteCoordinator {
       committed: res.committed,
       ...(res.generation !== undefined ? { generation: res.generation } : {}),
     }
+  }
+
+  /**
+   * Query live Feishu listener state and durable release records from ingress over local route IPC.
+   *
+   * @param tenantId - Tenant identifier matching this IPC client.
+   * @returns Live-verified Feishu listener status from ingress.
+   */
+  async inspectListenerStatus(tenantId: string): Promise<IngressFeishuListenerStatus> {
+    const res = await this.roundTrip({ id: randomUUID(), type: 'inspect_listener', tenantId })
+    if (res.type !== 'inspect_listener_ack') {
+      throw new IngressRouteIpcError('server_error', res.type === 'error' ? res.message : 'Unexpected inspect_listener response')
+    }
+    return {
+      configuredAppId: res.configuredAppId,
+      listenerState: res.listenerState,
+      activeIngressEnabled: res.activeIngressEnabled,
+      activeGroupRouteChatId: res.activeGroupRouteChatId,
+      releasedApps: res.releasedApps,
+    }
+  }
+
+  /**
+   * Clear a durable Feishu App-ID release flag on ingress and resume the suspended Feishu listener.
+   *
+   * @param tenantId - Tenant identifier matching this IPC client.
+   * @param appId - Feishu application ID to resume.
+   * @returns Confirmation once ingress cleared the release marker and resumed listening.
+   */
+  async resumeFeishuApp(tenantId: string, appId: string): Promise<{ readonly resumed: true }> {
+    const res = await this.roundTrip({ id: randomUUID(), type: 'resume_feishu_app', tenantId, appId })
+    if (res.type !== 'resume_feishu_app_ack') {
+      throw new IngressRouteIpcError('server_error', res.type === 'error' ? res.message : 'Unexpected resume_feishu_app response')
+    }
+    return { resumed: true }
   }
 
   private async roundTrip(request: z.infer<typeof routeIpcRequestSchema>): Promise<z.infer<typeof routeIpcResponseSchema>> {

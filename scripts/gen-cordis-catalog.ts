@@ -1295,6 +1295,7 @@ export const TYPE_LINK_EXEMPTIONS: Readonly<Record<string, string>> = {
   CloudActivateResult: 'Desktop cloud publish activation result is owned by packages/experimental/desktop-im/src/cloud-publish-schema.ts',
   CloudRollbackInput: 'Desktop cloud publish rollback input is owned by packages/experimental/desktop-im/src/cloud-publish-schema.ts',
   CloudInspectResult: 'Desktop cloud publish inspection result is owned by packages/experimental/desktop-im/src/cloud-publish-schema.ts',
+  CloudReleaseOwnershipResult: 'Desktop cloud Feishu listener release confirmation is owned by packages/experimental/desktop-im/src/cloud-publish-schema.ts',
   CloudGroupBindingBeginInput: 'Desktop cloud publish group binding input is owned by packages/experimental/desktop-im/src/cloud-publish-schema.ts',
   CloudGroupBindingBeginResult: 'Desktop cloud publish group binding result is owned by packages/experimental/desktop-im/src/cloud-publish-schema.ts',
   CloudGroupChallengeClient: 'Desktop cloud publish group challenge view is owned by packages/experimental/desktop-im/src/cloud-publish-schema.ts',

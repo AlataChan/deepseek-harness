@@ -348,6 +348,25 @@ export const cloudBoundRouteClientSchema = z.object({
   disabledAt: z.string().nullable(),
 }).strict()
 
+/** Server-confirmed Feishu App-ID release metadata persisted on Linux. */
+export const cloudReleasedFeishuAppClientSchema = z.object({
+  releasedAt: z.string(),
+  releaseRequestId: z.string().min(1),
+  generation: z.number().int().nonnegative(),
+}).strict()
+
+/** Live-verified Feishu listener ownership status reported by `inspectResidentService`. */
+export const cloudFeishuListenerClientSchema = z.object({
+  verification: z.enum(['verified', 'unreachable']),
+  configuredAppId: z.string().min(1).nullable(),
+  listenerState: z.enum(['active', 'stopped', 'not_configured', 'unknown']),
+  ingressEnabled: z.boolean().nullable(),
+  releasedApps: z.record(z.string().min(1), cloudReleasedFeishuAppClientSchema),
+}).strict()
+
+/** Browser-safe live Feishu listener status snapshot. */
+export type CloudFeishuListenerClient = z.infer<typeof cloudFeishuListenerClientSchema>
+
 /** Redacted active deployment state returned from Linux. */
 export const cloudActiveStateClientSchema = z.object({
   id: z.literal('current'),
@@ -363,9 +382,11 @@ export const cloudActiveStateClientSchema = z.object({
     previousGeneration: z.number().int().nonnegative().optional(),
     targetGeneration: z.number().int().positive(),
     enableIngress: z.boolean(),
-    kind: z.enum(['revision_activation', 'group_binding']).optional(),
+    kind: z.enum(['revision_activation', 'group_binding', 'feishu_app_release']).optional(),
     groupRoute: cloudBoundRouteClientSchema.nullable().optional(),
     groupChallengeId: z.uuid().nullable().optional(),
+    releaseFeishuAppId: z.string().min(1).nullable().optional(),
+    resumeFeishuAppId: z.string().min(1).nullable().optional(),
     actionName: z.string().min(1).optional(),
     phase: z.enum([
       'preparing_ingress',
@@ -378,6 +399,7 @@ export const cloudActiveStateClientSchema = z.object({
     preparedAt: z.string().nullable(),
     actorTokenId: z.string(),
   }).strict().nullable(),
+  releasedFeishuApps: z.record(z.string().min(1), cloudReleasedFeishuAppClientSchema).default({}),
   updatedAt: z.string(),
 }).strict()
 
@@ -450,6 +472,7 @@ export const cloudRollbackInputSchema = z.object({
   rollbackRequestId: z.string().trim().min(1).max(128).optional(),
   targetRevisionId: z.string().trim().min(1).max(128),
   expectedActiveRevisionId: z.string().trim().min(1).max(128),
+  enableIngress: z.boolean().optional(),
 }).strict()
 
 /** Input accepted by `DesktopIm.rollbackCloudRelease`. */
@@ -463,11 +486,25 @@ export const cloudInspectResultSchema = z.object({
   revisions: z.array(cloudDeploymentRevisionClientSchema),
   routes: z.array(cloudBoundRouteClientSchema),
   activeChallenges: z.array(cloudGroupChallengeClientSchema),
+  feishuListener: cloudFeishuListenerClientSchema,
   auditLog: z.array(cloudAuditEntryClientSchema),
 }).strict()
 
 /** Redacted Linux resident service inspection snapshot. */
 export type CloudInspectResult = z.infer<typeof cloudInspectResultSchema>
+
+/** Result returned by `DesktopIm.releaseCloudFeishuOwnership` after server confirms listener stop. */
+export const cloudReleaseOwnershipResultSchema = z.object({
+  released: z.literal(true),
+  appId: z.string().min(1),
+  listenerStopped: z.literal(true),
+  releasedAt: z.string(),
+  status: residentAdminStatusSchema,
+  idempotentReplay: z.boolean(),
+}).strict()
+
+/** Server-confirmed Feishu App-ID release outcome returned to Desktop UI. */
+export type CloudReleaseOwnershipResult = z.infer<typeof cloudReleaseOwnershipResultSchema>
 
 /** Input to begin a single-use guided Feishu group binding challenge. */
 export const cloudGroupBindingBeginInputSchema = z.object({

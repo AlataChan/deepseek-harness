@@ -151,6 +151,28 @@ export const boundFeishuGroupRouteSchema = z.object({
 /** Confirmed bound Feishu group route. */
 export type BoundFeishuGroupRoute = z.infer<typeof boundFeishuGroupRouteSchema>
 
+/** Durable record of a server-confirmed Feishu App-ID listener release back to Desktop. */
+export const releasedFeishuAppRecordSchema = z.object({
+  releasedAt: z.iso.datetime(),
+  releaseRequestId: z.string().min(1),
+  generation: z.number().int().nonnegative(),
+}).strict()
+
+/** Durable record proving a Feishu App ID was released on this tenant. */
+export type ReleasedFeishuAppRecord = z.infer<typeof releasedFeishuAppRecordSchema>
+
+/** Live-verified Feishu listener ownership snapshot returned by `CloudDeploymentStore.inspect`. */
+export const cloudFeishuListenerSnapshotSchema = z.object({
+  verification: z.enum(['verified', 'unreachable']),
+  configuredAppId: z.string().min(1).nullable(),
+  listenerState: z.enum(['active', 'stopped', 'not_configured', 'unknown']),
+  ingressEnabled: z.boolean().nullable(),
+  releasedApps: z.record(z.string().min(1), releasedFeishuAppRecordSchema),
+}).strict()
+
+/** Live-verified Feishu listener ownership snapshot returned to Desktop admin inspection. */
+export type CloudFeishuListenerSnapshot = z.infer<typeof cloudFeishuListenerSnapshotSchema>
+
 const pendingActivationRecordSchema = z.object({
   activationRequestId: z.string().min(1),
   targetRevisionId: z.string().min(1),
@@ -158,9 +180,11 @@ const pendingActivationRecordSchema = z.object({
   previousGeneration: z.number().int().nonnegative().optional(),
   targetGeneration: z.number().int().positive(),
   enableIngress: z.boolean(),
-  kind: z.enum(['revision_activation', 'group_binding']).optional(),
+  kind: z.enum(['revision_activation', 'group_binding', 'feishu_app_release']).optional(),
   groupRoute: boundFeishuGroupRouteSchema.nullable().optional(),
   groupChallengeId: z.uuid().nullable().optional(),
+  releaseFeishuAppId: z.string().min(1).nullable().optional(),
+  resumeFeishuAppId: z.string().min(1).nullable().optional(),
   actionName: z.string().min(1).optional(),
   phase: z.enum([
     'preparing_ingress',
@@ -186,6 +210,7 @@ export const activeDeploymentStateSchema = z.object({
   previousRevisionId: z.string().min(1).nullable(),
   previousGeneration: z.number().int().nonnegative().nullable(),
   pendingActivation: pendingActivationRecordSchema.nullable(),
+  releasedFeishuApps: z.record(z.string().min(1), releasedFeishuAppRecordSchema).default({}),
   updatedAt: z.iso.datetime(),
 }).strict()
 
@@ -331,6 +356,7 @@ export type CloudDeploymentErrorCode =
   | 'MANIFEST_VALIDATION_FAILED'
   | 'UPLOAD_REQUEST_CONFLICT'
   | 'REVISION_NOT_FOUND'
+  | 'REVISION_NOT_ACTIVE'
   | 'REVISION_NOT_ROLLBACK_ELIGIBLE'
   | 'CAS_CONFLICT'
   | 'INGRESS_PREPARE_FAILED'
@@ -374,6 +400,8 @@ export interface IngressRoutePrepareCommand {
   readonly projectCode: string
   readonly ingressEnabled: boolean
   readonly groupRoute: BoundFeishuGroupRoute | null
+  readonly releaseFeishuAppId?: string | null | undefined
+  readonly resumeFeishuAppId?: string | null | undefined
 }
 
 /** Command sent from the tenant runtime to ingress after CAS promotion completes. */
@@ -385,23 +413,43 @@ export interface IngressRouteCommitCommand {
   readonly previousGeneration: number | null
   readonly ingressEnabled: boolean
   readonly groupRoute: BoundFeishuGroupRoute | null
+  readonly releaseFeishuAppId?: string | null | undefined
+  readonly resumeFeishuAppId?: string | null | undefined
+}
+
+/** Live ingress Feishu listener status reported over route coordination IPC. */
+export interface IngressFeishuListenerStatus {
+  readonly configuredAppId: string | null
+  readonly listenerState: 'active' | 'stopped' | 'not_configured'
+  readonly activeIngressEnabled: boolean
+  readonly activeGroupRouteChatId: string | null
+  readonly releasedApps: Readonly<Record<string, { readonly releasedAt: string; readonly releaseRequestId: string }>>
 }
 
 /**
  * Authenticated, idempotent ingress coordination port used by `CloudDeploymentStore`
- * during guarded promotion, rollback, crash reconciliation, and group route activation.
+ * during guarded promotion, rollback, crash reconciliation, group route activation,
+ * and server-confirmed Feishu App-ID listener release.
  */
 export interface IngressRouteCoordinator {
   /** Durably stage the candidate route/generation at ingress while ingress continues serving the active revision. */
   prepareRoute(command: IngressRoutePrepareCommand): Promise<{ readonly prepared: true; readonly generation: number }>
-  /** Promote the previously acknowledged generation on ingress while retaining the previous generation for in-flight work. */
-  commitRoute(command: IngressRouteCommitCommand): Promise<{ readonly committed: true; readonly activeGeneration: number }>
+  /** Promote the previously acknowledged generation on ingress while retaining prior generations for in-flight work. */
+  commitRoute(command: IngressRouteCommitCommand): Promise<{
+    readonly committed: true
+    readonly activeGeneration: number
+    readonly listenerStopped?: boolean | undefined
+  }>
   /** Query durable ingress preparation/commit state for a request ID when reconciling after a restart. */
   inspectRequest(requestId: string): Promise<{
     readonly prepared: boolean
     readonly committed: boolean
     readonly generation?: number | undefined
   }>
+  /** Query live Feishu listener state and durable release flags from ingress. */
+  inspectListenerStatus?(tenantId: string): Promise<IngressFeishuListenerStatus>
+  /** Clear a durable release flag and resume a suspended Feishu listener for an explicitly re-bound App ID. */
+  resumeFeishuApp?(tenantId: string, appId: string): Promise<{ readonly resumed: true }>
 }
 
 /** Redacted public view of a group binding challenge (never includes secret code or hash). */
@@ -1432,7 +1480,10 @@ export class CloudDeploymentStore {
           { currentActiveRevisionId: active.activeRevisionId, currentGeneration: active.generation },
         )
       }
-      const enableIngress = input.enableIngress ?? false
+      const currentActiveRev = this.revisions.get(active.activeRevisionId)
+      const currentIngressActive = currentActiveRev?.ingressEnabled === true
+        || this.activeRouteForProject(target.projectCode) !== null
+      const enableIngress = input.enableIngress ?? currentIngressActive
       if (enableIngress && this.ingressCoordinator === undefined) {
         throw new CloudDeploymentError(
           'INGRESS_PREPARE_FAILED',
@@ -1454,9 +1505,10 @@ export class CloudDeploymentStore {
   /**
    * Roll back future runs to an earlier verified revision with CAS protection.
    * Rechecks current grants, Linux inventory, and revocations; revocations are never undone by rollback.
+   * Preserves current active ingress admission when `enableIngress` is omitted.
    *
    * @param actor - Authenticated tenant admin.
-   * @param input - Persistent rollback request ID, target prior revision ID, and expected current active revision ID.
+   * @param input - Persistent rollback request ID, target prior revision ID, expected active revision ID, and optional ingress flag.
    * @param hooks - Optional crash-injection hooks; omitted in production.
    * @returns Newly active rolled-back revision and updated active state.
    */
@@ -1464,6 +1516,7 @@ export class CloudDeploymentStore {
     readonly rollbackRequestId: string
     readonly targetRevisionId: string
     readonly expectedActiveRevisionId: string
+    readonly enableIngress?: boolean | undefined
   }, hooks?: ActivationTestHooks): Promise<{
     readonly revision: DeploymentRevisionRecord
     readonly active: ActiveDeploymentState
@@ -1522,11 +1575,15 @@ export class CloudDeploymentStore {
           throw new CloudDeploymentError('GRANT_REVOKED', 403, grantCheck.reason ?? 'Current project grants do not allow rollback')
         }
       }
-      if (target.ingressEnabled && this.ingressCoordinator === undefined) {
+      const currentActiveRev = this.revisions.get(active.activeRevisionId)
+      const currentIngressActive = currentActiveRev?.ingressEnabled === true
+        || this.activeRouteForProject(target.projectCode) !== null
+      const enableIngress = input.enableIngress ?? currentIngressActive
+      if (enableIngress && this.ingressCoordinator === undefined) {
         throw new CloudDeploymentError(
           'INGRESS_PREPARE_FAILED',
           503,
-          'Cannot roll back to an ingress-enabled revision without an active ingress route coordinator',
+          'Cannot roll back with ingress admission enabled without an active ingress route coordinator',
           { currentActiveRevisionId: active.activeRevisionId, currentGeneration: active.generation },
         )
       }
@@ -1534,7 +1591,7 @@ export class CloudDeploymentStore {
       return this.promoteRevisionLocked(actor, target, active, {
         activationRequestId: input.rollbackRequestId,
         expectedActiveRevisionId: input.expectedActiveRevisionId,
-        enableIngress: target.ingressEnabled,
+        enableIngress,
         actionName: 'deployment_rollback',
       }, hooks)
     })
@@ -1648,10 +1705,54 @@ export class CloudDeploymentStore {
       if (target.projectCode !== input.projectCode) {
         throw new CloudDeploymentError('PROJECT_NOT_AUTHORIZED', 403, 'Target revision belongs to a different project')
       }
+      const active = this.currentActiveState()
+      if (active.pendingActivation !== null) {
+        throw new CloudDeploymentError(
+          'ACTIVATION_IN_PROGRESS',
+          409,
+          `Another deployment transition ('${active.pendingActivation.activationRequestId}') is pending reconciliation`,
+          { currentActiveRevisionId: active.activeRevisionId, currentGeneration: active.generation },
+        )
+      }
+      if (target.revisionId !== active.activeRevisionId || target.status !== 'active') {
+        throw new CloudDeploymentError(
+          'REVISION_NOT_ACTIVE',
+          409,
+          `Group binding requires the currently active revision ('${active.activeRevisionId}'), not '${target.revisionId}'`,
+          { currentActiveRevisionId: active.activeRevisionId, currentGeneration: active.generation },
+        )
+      }
       if (input.authorizedSender.appId !== input.appId) {
         throw new CloudDeploymentError('CHALLENGE_INVALID_STATE', 400, 'Authorized sender appId must match target Feishu appId')
       }
       await this.expireStaleChallengesLocked()
+
+      if (active.releasedFeishuApps[input.appId] !== undefined) {
+        if (this.ingressCoordinator?.resumeFeishuApp === undefined) {
+          throw new CloudDeploymentError(
+            'INGRESS_PREPARE_FAILED',
+            503,
+            `Feishu App ID '${input.appId}' is released; an active ingress coordinator is required to resume cloud listening`,
+            { currentActiveRevisionId: active.activeRevisionId, currentGeneration: active.generation },
+          )
+        }
+        try {
+          await this.ingressCoordinator.resumeFeishuApp(actor.tenantId, input.appId)
+        } catch (error) {
+          throw new CloudDeploymentError(
+            'INGRESS_PREPARE_FAILED',
+            503,
+            error instanceof Error ? error.message : `Failed to resume Feishu listener for '${input.appId}' on ingress`,
+            { currentActiveRevisionId: active.activeRevisionId, currentGeneration: active.generation },
+          )
+        }
+        const remainingReleased = omitRecordKey(active.releasedFeishuApps, input.appId)
+        await this.activeState.put('current', {
+          ...active,
+          releasedFeishuApps: remainingReleased,
+          updatedAt: this.nowIso(),
+        })
+      }
 
       const ttlMs = Math.min(Math.max(input.ttlMs ?? 300_000, 1_000), 900_000)
       const nowMs = this.now()
@@ -1753,6 +1854,13 @@ export class CloudDeploymentStore {
         if (!constantTimeHexEqual(record.codeHash, candidateHash)) continue
         if (record.status !== 'pending') {
           return { matched: false, reason: `Challenge ${record.challengeId} is no longer pending (${record.status})` }
+        }
+        const currentActive = this.currentActiveState()
+        if (record.targetRevisionId !== currentActive.activeRevisionId) {
+          return {
+            matched: false,
+            reason: `Challenge ${record.challengeId} targets inactive revision '${record.targetRevisionId}' (active is '${currentActive.activeRevisionId}')`,
+          }
         }
         if (Date.parse(record.expiresAt) <= nowMs) {
           await this.groupChallenges.put(record.challengeId, { ...record, status: 'expired' })
@@ -1937,6 +2045,14 @@ export class CloudDeploymentStore {
       if (!revision) {
         throw new CloudDeploymentError('REVISION_NOT_FOUND', 404, `Target revision '${record.targetRevisionId}' is missing`)
       }
+      if (record.targetRevisionId !== active.activeRevisionId || revision.status !== 'active') {
+        throw new CloudDeploymentError(
+          'REVISION_NOT_ACTIVE',
+          409,
+          `Active revision changed from '${record.targetRevisionId}' to '${active.activeRevisionId}'; start a new group binding challenge for '${active.activeRevisionId}'`,
+          { currentActiveRevisionId: active.activeRevisionId, currentGeneration: active.generation },
+        )
+      }
       const nextGeneration = active.generation + 1
       const routeId = `${record.appId}:${record.capturedChatId}`
       const nowIso = this.nowIso()
@@ -1970,6 +2086,7 @@ export class CloudDeploymentStore {
         kind: 'group_binding',
         groupRoute: route,
         groupChallengeId: record.challengeId,
+        resumeFeishuAppId: route.appId,
         actionName: 'feishu_group_binding_confirm',
         phase: 'preparing_ingress',
         startedAt: nowIso,
@@ -1987,6 +2104,7 @@ export class CloudDeploymentStore {
           projectCode: record.projectCode,
           ingressEnabled: true,
           groupRoute: route,
+          resumeFeishuAppId: route.appId,
         })
       } catch (error) {
         await this.handlePrepareFailureLocked(actor, revision, active, pendingPrepare, error, 'feishu_group_binding_confirm')
@@ -2046,8 +2164,208 @@ export class CloudDeploymentStore {
   }
 
   /**
+   * Shut down cloud task admission and release ownership of a Feishu App ID back to Desktop.
+   * Disables active ingress admission, disables bound routes for the App ID/project, cancels
+   * pending/captured group challenges, persists durable release state on both tenant and ingress,
+   * and requires live ingress confirmation that the Feishu WebSocket listener stopped.
+   *
+   * @param actor - Authenticated tenant admin.
+   * @param input - Persistent release request ID, Feishu App ID, expected active revision ID, and optional expected generation.
+   * @param hooks - Optional crash-injection hooks for testing commit-phase recovery.
+   * @returns Server-confirmed listener stop status, release timestamp, and updated deployment state.
+   */
+  releaseFeishuApp(actor: AuthenticatedAdmin, input: {
+    readonly releaseRequestId: string
+    readonly appId: string
+    readonly expectedActiveRevisionId: string
+    readonly expectedGeneration?: number | undefined
+  }, hooks?: ActivationTestHooks): Promise<{
+    readonly released: true
+    readonly appId: string
+    readonly listenerStopped: true
+    readonly releasedAt: string
+    readonly active: ActiveDeploymentState
+    readonly revision: DeploymentRevisionRecord
+    readonly idempotentReplay: boolean
+  }> {
+    return this.mutate(async () => {
+      const appId = input.appId.trim()
+      if (appId === '') {
+        throw new CloudDeploymentError('CHALLENGE_INVALID_STATE', 400, 'Feishu App ID is required for listener release')
+      }
+      const active = this.currentActiveState()
+      const activeRev = this.revisions.get(active.activeRevisionId)
+      if (!activeRev) {
+        throw new CloudDeploymentError('REVISION_NOT_FOUND', 404, `Active revision '${active.activeRevisionId}' is missing`)
+      }
+      this.assertTenantAndProject(actor, activeRev.tenantId, activeRev.projectCode)
+
+      if (active.pendingActivation !== null) {
+        if (
+          active.pendingActivation.activationRequestId === input.releaseRequestId
+          && active.pendingActivation.kind === 'feishu_app_release'
+          && active.pendingActivation.releaseFeishuAppId === appId
+        ) {
+          const reconciled = await this.reconcilePendingActivationLocked(hooks)
+          const releasedRecord = reconciled.active.releasedFeishuApps[appId]
+          const currentRev = this.revisions.get(reconciled.active.activeRevisionId) ?? activeRev
+          if (reconciled.status === 'promoted_prepared' && releasedRecord !== undefined) {
+            return {
+              released: true,
+              appId,
+              listenerStopped: true,
+              releasedAt: releasedRecord.releasedAt,
+              active: reconciled.active,
+              revision: currentRev,
+              idempotentReplay: true,
+            }
+          }
+          throw new CloudDeploymentError(
+            'INGRESS_PREPARE_FAILED',
+            503,
+            `Interrupted Feishu App-ID release '${input.releaseRequestId}' was not prepared on ingress and has been aborted`,
+            { currentActiveRevisionId: reconciled.active.activeRevisionId, currentGeneration: reconciled.active.generation },
+          )
+        }
+        throw new CloudDeploymentError(
+          'ACTIVATION_IN_PROGRESS',
+          409,
+          `Another deployment transition ('${active.pendingActivation.activationRequestId}') is pending reconciliation`,
+          { currentActiveRevisionId: active.activeRevisionId, currentGeneration: active.generation },
+        )
+      }
+
+      const priorRelease = active.releasedFeishuApps[appId]
+      if (priorRelease !== undefined && priorRelease.releaseRequestId === input.releaseRequestId) {
+        if (this.ingressCoordinator === undefined) {
+          throw new CloudDeploymentError(
+            'INGRESS_PREPARE_FAILED',
+            503,
+            'Cannot verify Feishu App-ID listener release without an active ingress route coordinator',
+            { currentActiveRevisionId: active.activeRevisionId, currentGeneration: active.generation },
+          )
+        }
+        if (this.ingressCoordinator.inspectListenerStatus !== undefined) {
+          let liveStatus: IngressFeishuListenerStatus
+          try {
+            liveStatus = await this.ingressCoordinator.inspectListenerStatus(actor.tenantId)
+          } catch (error) {
+            throw new CloudDeploymentError(
+              'INGRESS_PREPARE_FAILED',
+              503,
+              error instanceof Error ? error.message : 'Unable to verify Feishu listener state on ingress',
+              { currentActiveRevisionId: active.activeRevisionId, currentGeneration: active.generation },
+            )
+          }
+          if (liveStatus.configuredAppId === appId && liveStatus.listenerState === 'active') {
+            throw new CloudDeploymentError(
+              'INGRESS_PREPARE_FAILED',
+              503,
+              `Feishu listener for '${appId}' is still active on ingress`,
+              { currentActiveRevisionId: active.activeRevisionId, currentGeneration: active.generation },
+            )
+          }
+        }
+        return {
+          released: true,
+          appId,
+          listenerStopped: true,
+          releasedAt: priorRelease.releasedAt,
+          active,
+          revision: activeRev,
+          idempotentReplay: true,
+        }
+      }
+
+      if (active.activeRevisionId !== input.expectedActiveRevisionId) {
+        throw new CloudDeploymentError(
+          'CAS_CONFLICT',
+          409,
+          `Active revision changed (expected '${input.expectedActiveRevisionId}', current '${active.activeRevisionId}'); refresh before releasing`,
+          { currentActiveRevisionId: active.activeRevisionId, currentGeneration: active.generation },
+        )
+      }
+      if (input.expectedGeneration !== undefined && active.generation !== input.expectedGeneration) {
+        throw new CloudDeploymentError(
+          'CAS_CONFLICT',
+          409,
+          `Active generation changed (expected ${input.expectedGeneration}, current ${active.generation}); refresh before releasing`,
+          { currentActiveRevisionId: active.activeRevisionId, currentGeneration: active.generation },
+        )
+      }
+      if (this.ingressCoordinator === undefined) {
+        throw new CloudDeploymentError(
+          'INGRESS_PREPARE_FAILED',
+          503,
+          'Cannot release Feishu App-ID listener ownership without an active ingress route coordinator',
+          { currentActiveRevisionId: active.activeRevisionId, currentGeneration: active.generation },
+        )
+      }
+
+      const nextGeneration = active.generation + 1
+      const startedAt = this.nowIso()
+      const pendingPrepare: PendingActivationRecord = {
+        activationRequestId: input.releaseRequestId,
+        targetRevisionId: activeRev.revisionId,
+        expectedActiveRevisionId: active.activeRevisionId,
+        previousGeneration: active.generation,
+        targetGeneration: nextGeneration,
+        enableIngress: false,
+        kind: 'feishu_app_release',
+        groupRoute: null,
+        groupChallengeId: null,
+        releaseFeishuAppId: appId,
+        actionName: 'feishu_app_release',
+        phase: 'preparing_ingress',
+        startedAt,
+        preparedAt: null,
+        actorTokenId: actor.tokenId,
+      }
+      await this.activeState.put('current', { ...active, pendingActivation: pendingPrepare, updatedAt: startedAt })
+
+      try {
+        await this.ingressCoordinator.prepareRoute({
+          requestId: input.releaseRequestId,
+          tenantId: activeRev.tenantId,
+          revisionId: activeRev.revisionId,
+          generation: nextGeneration,
+          projectCode: activeRev.projectCode,
+          ingressEnabled: false,
+          groupRoute: null,
+          releaseFeishuAppId: appId,
+        })
+      } catch (error) {
+        await this.handlePrepareFailureLocked(actor, activeRev, active, pendingPrepare, error, 'feishu_app_release')
+      }
+
+      const preparedAt = this.nowIso()
+      const preparedPending: PendingActivationRecord = {
+        ...pendingPrepare,
+        phase: 'ingress_prepared',
+        preparedAt,
+      }
+      await this.activeState.put('current', { ...active, pendingActivation: preparedPending, updatedAt: preparedAt })
+      if (hooks?.onAfterPrepareBeforeCommit !== undefined) {
+        await hooks.onAfterPrepareBeforeCommit()
+      }
+
+      const committed = await this.advancePendingActivationLocked(preparedPending, hooks)
+      const releasedAt = committed.active.releasedFeishuApps[appId]?.releasedAt ?? this.nowIso()
+      return {
+        released: true,
+        appId,
+        listenerStopped: true,
+        releasedAt,
+        active: committed.active,
+        revision: committed.revision,
+        idempotentReplay: false,
+      }
+    })
+  }
+
+  /**
    * Inspect active deployment state, revision history, bound Feishu routes, active challenges,
-   * and recent redacted audit log entries for an authenticated tenant admin.
+   * live-verified Feishu listener ownership, and recent redacted audit log entries for an authenticated tenant admin.
    *
    * @param actor - Authenticated tenant admin.
    * @returns Redacted operational snapshot of the tenant deployment service.
@@ -2059,6 +2377,7 @@ export class CloudDeploymentStore {
     readonly revisions: readonly DeploymentRevisionRecord[]
     readonly routes: readonly BoundFeishuGroupRoute[]
     readonly activeChallenges: readonly RedactedGroupBindingChallenge[]
+    readonly feishuListener: CloudFeishuListenerSnapshot
     readonly auditLog: readonly CloudAuditLogEntry[]
   }> {
     return this.mutate(async () => {
@@ -2075,6 +2394,27 @@ export class CloudDeploymentStore {
       const auditLog = Array.from(tableValues(this.auditLog))
         .sort((left, right) => right.seq - left.seq)
         .slice(0, 50)
+      let feishuListener: CloudFeishuListenerSnapshot = {
+        verification: 'unreachable',
+        configuredAppId: null,
+        listenerState: 'unknown',
+        ingressEnabled: null,
+        releasedApps: { ...active.releasedFeishuApps },
+      }
+      if (this.ingressCoordinator?.inspectListenerStatus !== undefined) {
+        try {
+          const live = await this.ingressCoordinator.inspectListenerStatus(actor.tenantId)
+          feishuListener = {
+            verification: 'verified',
+            configuredAppId: live.configuredAppId,
+            listenerState: live.listenerState,
+            ingressEnabled: live.activeIngressEnabled,
+            releasedApps: { ...active.releasedFeishuApps },
+          }
+        } catch {
+          // Ingress coordinator is temporarily unreachable; report verification:'unreachable' so Desktop fails closed.
+        }
+      }
       return {
         tenantId: actor.tenantId,
         capabilities: this.getInventory(),
@@ -2082,6 +2422,7 @@ export class CloudDeploymentStore {
         revisions,
         routes,
         activeChallenges,
+        feishuListener,
         auditLog,
       }
     })
@@ -2183,6 +2524,7 @@ export class CloudDeploymentStore {
         previousRevisionId: null,
         previousGeneration: null,
         pendingActivation: null,
+        releasedFeishuApps: {},
         updatedAt: nowIso,
       })
     } else {
@@ -2258,7 +2600,9 @@ export class CloudDeploymentStore {
     const nextGeneration = active.generation + 1
     const startedAt = this.nowIso()
     const activeRouteForProject = this.activeRouteForProject(target.projectCode)
-    const effectiveGroupRoute = params.enableIngress ? activeRouteForProject : null
+    const effectiveGroupRoute = params.enableIngress && activeRouteForProject !== null
+      ? alignRouteForRevision(activeRouteForProject, target, nextGeneration)
+      : null
     const pendingPrepare: PendingActivationRecord = {
       activationRequestId: params.activationRequestId,
       targetRevisionId: target.revisionId,
@@ -2269,6 +2613,7 @@ export class CloudDeploymentStore {
       kind: 'revision_activation',
       groupRoute: effectiveGroupRoute,
       groupChallengeId: null,
+      ...(params.enableIngress && effectiveGroupRoute !== null ? { resumeFeishuAppId: effectiveGroupRoute.appId } : {}),
       actionName: params.actionName,
       phase: 'preparing_ingress',
       startedAt,
@@ -2288,6 +2633,7 @@ export class CloudDeploymentStore {
           projectCode: target.projectCode,
           ingressEnabled: params.enableIngress,
           groupRoute: effectiveGroupRoute,
+          ...(params.enableIngress && effectiveGroupRoute !== null ? { resumeFeishuAppId: effectiveGroupRoute.appId } : {}),
         })
       } catch (error) {
         await this.handlePrepareFailureLocked(actor, target, active, pendingPrepare, error, params.actionName)
@@ -2415,6 +2761,20 @@ export class CloudDeploymentStore {
         if (!effectiveGroupRoute) {
           throw new Error(`Pending group binding '${pending.activationRequestId}' is missing its route payload`)
         }
+        for (const existing of tableValues(this.feishuRoutes)) {
+          if (
+            existing.projectCode === effectiveGroupRoute.projectCode
+            && existing.routeId !== effectiveGroupRoute.routeId
+            && existing.enabled
+            && existing.disabledAt === null
+          ) {
+            await this.feishuRoutes.put(existing.routeId, {
+              ...existing,
+              enabled: false,
+              disabledAt: nowIso,
+            })
+          }
+        }
         await this.feishuRoutes.put(effectiveGroupRoute.routeId, effectiveGroupRoute)
         if (pending.groupChallengeId !== undefined && pending.groupChallengeId !== null) {
           const existingChallenge = this.groupChallenges.get(pending.groupChallengeId)
@@ -2440,6 +2800,60 @@ export class CloudDeploymentStore {
           previousRevisionId: pending.expectedActiveRevisionId,
           previousGeneration,
           pendingActivation: ledgerPending,
+          releasedFeishuApps: omitRecordKey(current.releasedFeishuApps, effectiveGroupRoute.appId),
+          updatedAt: nowIso,
+        })
+      } else if (kind === 'feishu_app_release') {
+        const releaseAppId = pending.releaseFeishuAppId
+        if (!releaseAppId) {
+          throw new Error(`Pending Feishu App-ID release '${pending.activationRequestId}' is missing releaseFeishuAppId`)
+        }
+        for (const route of tableValues(this.feishuRoutes)) {
+          if ((route.appId === releaseAppId || route.projectCode === target.projectCode) && route.enabled && route.disabledAt === null) {
+            await this.feishuRoutes.put(route.routeId, {
+              ...route,
+              enabled: false,
+              disabledAt: nowIso,
+            })
+          }
+        }
+        for (const challenge of tableValues(this.groupChallenges)) {
+          if (challenge.appId === releaseAppId && (challenge.status === 'pending' || challenge.status === 'captured')) {
+            await this.groupChallenges.put(challenge.challengeId, {
+              ...challenge,
+              status: 'cancelled',
+            })
+          }
+        }
+        const disabledRev: DeploymentRevisionRecord = {
+          ...target,
+          status: 'active',
+          generation: pending.targetGeneration,
+          ingressEnabled: false,
+          lastActivationRequestId: pending.activationRequestId,
+          lastError: null,
+        }
+        await this.revisions.put(disabledRev.revisionId, disabledRev)
+        await this.generations.put(
+          String(pending.targetGeneration),
+          buildGenerationRecord(pending.targetGeneration, disabledRev, false, null, nowIso),
+        )
+        await this.activeState.put('current', {
+          id: 'current',
+          tenantId: current.tenantId,
+          activeRevisionId: disabledRev.revisionId,
+          generation: pending.targetGeneration,
+          previousRevisionId: pending.expectedActiveRevisionId,
+          previousGeneration,
+          pendingActivation: ledgerPending,
+          releasedFeishuApps: {
+            ...current.releasedFeishuApps,
+            [releaseAppId]: {
+              releasedAt: nowIso,
+              releaseRequestId: pending.activationRequestId,
+              generation: pending.targetGeneration,
+            },
+          },
           updatedAt: nowIso,
         })
       } else {
@@ -2462,10 +2876,28 @@ export class CloudDeploymentStore {
           lastError: null,
         }
         await this.revisions.put(promotedRev.revisionId, promotedRev)
+        if (pending.enableIngress && effectiveGroupRoute !== null) {
+          await this.feishuRoutes.put(effectiveGroupRoute.routeId, effectiveGroupRoute)
+        } else if (!pending.enableIngress) {
+          for (const route of tableValues(this.feishuRoutes)) {
+            if (route.projectCode === promotedRev.projectCode && route.enabled && route.disabledAt === null) {
+              await this.feishuRoutes.put(route.routeId, {
+                ...route,
+                enabled: false,
+                disabledAt: nowIso,
+              })
+            }
+          }
+        }
         await this.generations.put(
           String(pending.targetGeneration),
           buildGenerationRecord(pending.targetGeneration, promotedRev, pending.enableIngress, effectiveGroupRoute, nowIso),
         )
+        const nextReleasedApps = !pending.enableIngress
+          ? { ...current.releasedFeishuApps }
+          : effectiveGroupRoute !== null
+            ? omitRecordKey(current.releasedFeishuApps, effectiveGroupRoute.appId)
+            : {}
         await this.activeState.put('current', {
           id: 'current',
           tenantId: current.tenantId,
@@ -2474,6 +2906,7 @@ export class CloudDeploymentStore {
           previousRevisionId: pending.expectedActiveRevisionId,
           previousGeneration,
           pendingActivation: ledgerPending,
+          releasedFeishuApps: nextReleasedApps,
           updatedAt: nowIso,
         })
       }
@@ -2485,8 +2918,10 @@ export class CloudDeploymentStore {
 
     if (pending.phase === 'ledger_committed') {
       if (this.ingressCoordinator !== undefined) {
-        const commitRevisionId = kind === 'group_binding' ? pending.expectedActiveRevisionId : target.revisionId
-        await this.ingressCoordinator.commitRoute({
+        const commitRevisionId = kind === 'group_binding' || kind === 'feishu_app_release'
+          ? pending.expectedActiveRevisionId
+          : target.revisionId
+        const commitRes = await this.ingressCoordinator.commitRoute({
           requestId: pending.activationRequestId,
           tenantId: target.tenantId,
           revisionId: commitRevisionId,
@@ -2494,7 +2929,17 @@ export class CloudDeploymentStore {
           previousGeneration,
           ingressEnabled: pending.enableIngress,
           groupRoute: effectiveGroupRoute,
+          ...(pending.releaseFeishuAppId !== undefined ? { releaseFeishuAppId: pending.releaseFeishuAppId } : {}),
+          ...(pending.resumeFeishuAppId !== undefined ? { resumeFeishuAppId: pending.resumeFeishuAppId } : {}),
         })
+        if (kind === 'feishu_app_release' && commitRes.listenerStopped !== true) {
+          throw new CloudDeploymentError(
+            'INGRESS_PREPARE_FAILED',
+            503,
+            'Ingress did not confirm that the Feishu App-ID listener stopped',
+            { currentActiveRevisionId: commitRevisionId, currentGeneration: pending.targetGeneration },
+          )
+        }
       }
       pending = { ...pending, phase: 'ingress_committed' }
       const current = this.currentActiveState()
@@ -2524,7 +2969,9 @@ export class CloudDeploymentStore {
       outcome: 'ok',
       detail: kind === 'group_binding' && effectiveGroupRoute !== null
         ? `Confirmed Feishu group route ${effectiveGroupRoute.routeId} (policy: ${effectiveGroupRoute.recipientPolicy}, approvers: ${effectiveGroupRoute.approvers.length})`
-        : `Promoted ${finalRev.revisionId} at generation ${pending.targetGeneration} (previous: ${pending.expectedActiveRevisionId}@${previousGeneration}, ingressEnabled=${String(pending.enableIngress)})`,
+        : kind === 'feishu_app_release'
+          ? `Released cloud Feishu App ID ${pending.releaseFeishuAppId ?? 'unknown'} at generation ${pending.targetGeneration} (listenerStopped=true, ingressEnabled=false)`
+          : `Promoted ${finalRev.revisionId} at generation ${pending.targetGeneration} (previous: ${pending.expectedActiveRevisionId}@${previousGeneration}, ingressEnabled=${String(pending.enableIngress)})`,
     })
     this.onActiveRevisionChanged?.(finalActive, finalRev)
     return { revision: finalRev, active: finalActive }
@@ -2551,7 +2998,8 @@ export class CloudDeploymentStore {
         && pending.targetGeneration === requestedGeneration
         && pending.phase !== 'preparing_ingress'
       ) {
-        const revId = (pending.kind ?? 'revision_activation') === 'group_binding'
+        const pendingKind = pending.kind ?? 'revision_activation'
+        const revId = pendingKind === 'group_binding' || pendingKind === 'feishu_app_release'
           ? pending.expectedActiveRevisionId
           : pending.targetRevisionId
         const pendingRev = this.revisions.get(revId)
@@ -2678,6 +3126,37 @@ function sha256Hex(value: string): string {
 
 function deterministicPublishedTaskId(deliveryKey: string): string {
   return `pubtask-${sha256Hex(`cloud-task\0${deliveryKey}`).slice(0, 16)}`
+}
+
+function alignRouteForRevision(
+  existingRoute: BoundFeishuGroupRoute,
+  target: DeploymentRevisionRecord,
+  targetGeneration: number,
+): BoundFeishuGroupRoute {
+  if (target.manifest === null) {
+    return {
+      ...existingRoute,
+      revisionId: target.revisionId,
+      generation: targetGeneration,
+    }
+  }
+  const desired = target.manifest.desiredAudience
+  return {
+    ...existingRoute,
+    revisionId: target.revisionId,
+    generation: targetGeneration,
+    groupReadable: desired.groupReadable,
+    recipientPolicy: desired.groupDeliveryPolicy,
+    approvers: [...desired.approvers],
+  }
+}
+
+function omitRecordKey<V>(record: Readonly<Record<string, V>>, keyToOmit: string): Record<string, V> {
+  const next: Record<string, V> = {}
+  for (const [key, value] of Object.entries(record)) {
+    if (key !== keyToOmit) next[key] = value
+  }
+  return next
 }
 
 function buildGenerationRecord(

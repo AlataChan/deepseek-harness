@@ -44,6 +44,7 @@ import type {
   CloudPreflightInput,
   CloudPreflightResult,
   CloudProbeResult,
+  CloudReleaseOwnershipResult,
   CloudRollbackInput,
   CloudServerValidationResult,
   CloudStageInput,
@@ -88,6 +89,7 @@ export type {
   CloudInspectResult,
   CloudPreflightInput,
   CloudPreflightResult,
+  CloudReleaseOwnershipResult,
   CloudRollbackInput,
   CloudStageInput,
   CloudStageResult,
@@ -631,6 +633,19 @@ export default class DesktopIm extends TypertRemoteService {
   async transferLocalFeishuOwnership(appId: string): Promise<ResidentAdminStatus> {
     await this.ensureReady()
     return this.cloudPublishStore.transferLocalFeishuOwnership(appId)
+  }
+
+  /**
+   * Shut down cloud task admission and obtain server-confirmed Feishu WebSocket listener stop
+   * for `appId`, releasing the local Desktop transfer hold only after the server confirms stop.
+   * @param appId - Feishu App ID to release from cloud back to local Desktop.
+   * @param releaseRequestId - Optional persistent idempotency request ID for retry recovery.
+   * @returns Confirmed server listener stop metadata and updated resident administration status.
+   */
+  @Remote
+  async releaseCloudFeishuOwnership(appId: string, releaseRequestId?: string): Promise<CloudReleaseOwnershipResult> {
+    await this.ensureReady()
+    return this.cloudPublishStore.releaseCloudFeishuOwnership(appId, releaseRequestId)
   }
 
   /**

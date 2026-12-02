@@ -3505,4 +3505,1031 @@ describe('Milestone B · Linux admin TLS 1.3, staged revisions, IPC crash recove
     expect(ingressRoutes.store.getRetainedGeneration('tenant-mg', 4)?.revisionId).toBe('rev-2')
     await expect(ingressRoutes.store.trackInFlightDelivery('tenant-mg', 'del-after-prune', 2)).rejects.toThrow(/generation 2/i)
   }, 45_000)
+
+  it('preserves active DM and group admission across republish and rollback, keeps first publish safe, and keeps inspect() and ingress aligned when admission is disabled', async () => {
+    const root = await realpath(await mkdtemp(join(tmpdir(), 'dsh-repub-preserve-')))
+    const stateDir = join(root, 'runtime-state')
+    const ingressDir = join(root, 'ingress-state')
+    const sessionsDir = join(root, 'sessions')
+    const cwdDir = join(root, 'cwd')
+    const ws1 = join(root, 'ws1')
+    const ws2 = join(root, 'ws2')
+    const tenantSock = join(root, 'tenant.sock')
+    const routeSock = join(root, 'route.sock')
+    await Promise.all([
+      mkdir(stateDir, { recursive: true, mode: 0o700 }),
+      mkdir(ingressDir, { recursive: true, mode: 0o700 }),
+      mkdir(sessionsDir, { recursive: true }),
+      mkdir(cwdDir, { recursive: true, mode: 0o700 }),
+      mkdir(ws1, { recursive: true }),
+      mkdir(ws2, { recursive: true }),
+    ])
+    await chmod(stateDir, 0o700)
+    await chmod(ingressDir, 0o700)
+    await chmod(cwdDir, 0o700)
+    await writeFile(join(ws1, 'guidelines.md'), '# Guidelines V1\n')
+    await writeFile(join(ws2, 'guidelines.md'), '# Guidelines V2\n')
+    const cert = await generateCert(root)
+
+    const REPUB_OWNER: VerifiedPerson = {
+      provider: 'feishu', appId: 'cli_repub_1', tenantId: 'org_repub_1', family: 'open_id', value: 'ou_repub_owner',
+    }
+    const GROUP_CHAT_ID = 'oc_repub_group'
+    const DM_CHAT_ID = 'oc_repub_dm_owner'
+    const BOT_OPEN_ID = 'ou_repub_bot'
+
+    const dispatcher = new EventDispatcher({})
+    const sentMessages: Array<{ readonly chatId: string; readonly text: string }> = []
+    const syntheticFetch = async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      if (url.includes('/auth/v3/tenant_access_token/internal')) {
+        return new Response(JSON.stringify({ code: 0, msg: 'ok', tenant_access_token: 't-repub', expire: 7200 }), { status: 200 })
+      }
+      if (url.includes(`/im/v1/chats/${GROUP_CHAT_ID}/members`) || url.includes(`/im/v1/chats/${DM_CHAT_ID}/members`)) {
+        return new Response(JSON.stringify({
+          code: 0,
+          msg: 'ok',
+          data: {
+            items: [{ member_id: REPUB_OWNER.value, member_id_type: 'open_id', tenant_key: REPUB_OWNER.tenantId, name: 'Owner' }],
+            has_more: false,
+            member_total: 1,
+          },
+        }), { status: 200 })
+      }
+      if (url.includes(`/im/v1/chats/${DM_CHAT_ID}`)) {
+        return new Response(JSON.stringify({
+          code: 0,
+          msg: 'ok',
+          data: { chat_id: DM_CHAT_ID, chat_mode: 'p2p', chat_type: 'private', tenant_key: REPUB_OWNER.tenantId },
+        }), { status: 200 })
+      }
+      if (url.includes('/im/v1/messages')) {
+        const body = typeof init?.body === 'string'
+          ? JSON.parse(init.body) as { receive_id?: string; content?: string }
+          : {}
+        const parsedContent = JSON.parse(body.content ?? '{}') as { text?: string }
+        const chatId = body.receive_id ?? (url.includes('/om_repub_dm_v2/reply') ? DM_CHAT_ID : '')
+        sentMessages.push({ chatId, text: parsedContent.text ?? '' })
+        return new Response(JSON.stringify({ code: 0, msg: 'ok', data: { message_id: `om_repub_${sentMessages.length}` } }), { status: 200 })
+      }
+      return new Response(JSON.stringify({ code: 0, data: {} }), { status: 200 })
+    }
+
+    const ingressCtx = new Context()
+    provideCmdline(ingressCtx, { args: [], exit: () => undefined, ready: { onReady: () => () => undefined } })
+    await ingressCtx.plugin(Storage)
+    await ingressPlugin.apply(ingressCtx, {
+      ingressId: 'ing-repub',
+      stateDirectory: ingressDir,
+      dispatchIntervalMs: 60_000,
+      tenants: {
+        'tenant-repub': { socketPath: tenantSock, routeIpcSocketPath: routeSock, defaultOperatorId: 'op-repub' },
+      },
+      operatorBindings: [{
+        bindingKey: encodeOperatorBindingKey('feishu', REPUB_OWNER.appId, REPUB_OWNER.tenantId, DM_CHAT_ID, REPUB_OWNER.value),
+        operatorId: 'op-repub',
+        targetTenantId: 'tenant-repub',
+        provider: 'feishu',
+        appId: REPUB_OWNER.appId,
+        tenantId: REPUB_OWNER.tenantId,
+        chatId: DM_CHAT_ID,
+        senderId: REPUB_OWNER.value,
+        senderFamily: 'open_id',
+        verifiedChatType: 'p2p',
+        authorizedAt: new Date().toISOString(),
+        revokedAt: null,
+      }],
+      channel: {
+        kind: 'feishu',
+        appId: REPUB_OWNER.appId,
+        appSecret: 'sec-repub',
+        botOpenId: BOT_OPEN_ID,
+      },
+    }, {
+      clientFactory: (tid, endpoint) => new TenantIpcClient({
+        socketPath: endpoint.socketPath, ingressId: 'ing-repub', targetTenantId: tid, workspaceId: cwdDir,
+      }),
+      feishu: {
+        clientFactory: {
+          createWSClient: () => ({
+            start: () => Promise.resolve(),
+            close: () => undefined,
+            getConnectionStatus: () => ({ state: 'connected' }),
+          }),
+          createEventDispatcher: () => dispatcher,
+        },
+        fetchFn: syntheticFetch,
+      },
+    })
+
+    const rtCtx = new Context()
+    await mountAgentLoopTestDependencies(rtCtx)
+    const observedPrompts: string[] = []
+    class RepubModel extends LlmAdapter {
+      async *stream(options: GenerateOptions): AsyncIterable<StreamChunk> {
+        const prompt = [
+          options.system ?? '',
+          ...options.messages.flatMap(m => m.content.flatMap(b => (b.type === 'text' ? [b.text] : []))),
+        ].join('\n')
+        observedPrompts.push(prompt)
+        const reply = prompt.includes('PROMPT_REPUB_V2') ? 'REPLY_V2_OK' : 'REPLY_V1_OK'
+        yield { type: 'block-start', index: 0, blockType: 'text' }
+        yield { type: 'text-delta', index: 0, text: reply }
+        yield { type: 'block-end', index: 0, block: { type: 'text', text: reply } }
+        yield { type: 'finish', reason: { kind: 'stop' } }
+      }
+    }
+    rtCtx.llm.registerAdapter(['deepseek-official'], new RepubModel())
+    await rtCtx.plugin(JsonlSessionPersistence, { root: sessionsDir, compression: 'none' })
+    await rtCtx.plugin(AgentLoop, { agents: [] })
+    await rtCtx.plugin(Storage)
+    await rtCtx.plugin(runtimePlugin, {
+      tenantId: 'tenant-repub',
+      operatorIds: ['op-repub'],
+      stateDirectory: stateDir,
+      cwd: cwdDir,
+      socketPath: tenantSock,
+      resident: true,
+      modelSelection: ROUTE,
+      adminTls: {
+        host: '127.0.0.1',
+        port: 0,
+        certPath: cert.certPath,
+        keyPath: cert.keyPath,
+        bootstrapSecret: 'repub-bootstrap-secret-123456',
+        bootstrapExpiresAt: new Date(Date.now() + 300_000).toISOString(),
+        authorizedProjects: ['proj-repub'],
+        availableModelRoutes: [ROUTE],
+        provisionedModelCredentialRefs: ['cred-repub'],
+        ingressRouteSocketPath: routeSock,
+      },
+    })
+    cleanups.push(async () => {
+      await ingressCtx.fiber.dispose().catch(() => undefined)
+      await rtCtx.fiber.dispose().catch(() => undefined)
+      await rm(root, { recursive: true, force: true })
+    })
+
+    const adminAddr = rtCtx.get('imAdminTlsAddress')!
+    const admin = new RemoteResidentAdminClient({
+      endpointUrl: `https://${adminAddr.host}:${adminAddr.port}`,
+      caCertPem: cert.certPem,
+      serverCertSha256: cert.sha256,
+    })
+    const enrolled = await admin.enroll({ bootstrapSecret: 'repub-bootstrap-secret-123456' })
+
+    const buildRelease = (marker: string, wsDir: string, policy: 'dm_only' | 'group_notice_and_dm') =>
+      deriveCloudReleaseFromLocalAuthoring({
+        source: {
+          kind: 'employee',
+          profile: {
+            id: 'emp-repub',
+            name: 'Repub Emp',
+            responsibility: 'Test republish',
+            instructions: `PROMPT_REPUB_${marker}`,
+            revision: marker === 'V1' ? 1 : 2,
+            defaultModel: ROUTE,
+            capabilities: { allowedTools: ['read'] },
+          },
+        },
+        tenantId: 'tenant-repub',
+        projectCode: 'proj-repub',
+        workspaceDir: wsDir,
+        selectedRelativePaths: ['guidelines.md'],
+        groupReadablePaths: ['guidelines.md'],
+        guidelinesFile: 'guidelines.md',
+        defaultModelRoute: ROUTE,
+        defaultModelCredentialRef: 'cred-repub',
+        inventory: enrolled.capabilities,
+        desiredAudience: {
+          dmMode: 'verified_grant_only',
+          groupReadable: true,
+          groupDeliveryPolicy: policy,
+          readers: [REPUB_OWNER],
+          approvers: [{ ...REPUB_OWNER, label: 'Owner' }],
+        },
+      })
+
+    // 1. First publish with omitted enableIngress stays safe (ingressEnabled === false).
+    const rel1 = await buildRelease('V1', ws1, 'group_notice_and_dm')
+    await admin.stageRevision(enrolled.adminToken, { uploadRequestId: 'repub-s1', manifest: rel1.manifest, files: rel1.files })
+    const act1 = await admin.activateRevision(enrolled.adminToken, {
+      activationRequestId: 'repub-a1', revisionId: 'rev-1', expectedActiveRevisionId: 'rev-0',
+    })
+    expect(act1.revision.ingressEnabled).toBe(false)
+    const inspectAfterFirst = await admin.inspect(enrolled.adminToken)
+    expect(inspectAfterFirst.feishuListener.verification).toBe('verified')
+    expect(inspectAfterFirst.feishuListener.ingressEnabled).toBe(false)
+    expect(inspectAfterFirst.routes).toHaveLength(0)
+
+    // 2. Bind Feishu group on rev-1 -> ingress & route become enabled.
+    const bindStart = await admin.beginGroupBinding(enrolled.adminToken, {
+      appId: REPUB_OWNER.appId, projectCode: 'proj-repub', targetRevisionId: 'rev-1', authorizedSender: REPUB_OWNER, ttlMs: 60_000,
+    })
+    await expect(dispatcher.invoke({
+      schema: '2.0',
+      header: {
+        event_id: 'evt-repub-bind', event_type: 'im.message.receive_v1',
+        create_time: String(Date.now()), app_id: REPUB_OWNER.appId, tenant_key: REPUB_OWNER.tenantId,
+      },
+      event: {
+        sender: { sender_type: 'user', sender_id: { open_id: REPUB_OWNER.value } },
+        message: {
+          message_id: 'om_repub_bind', chat_id: GROUP_CHAT_ID, chat_type: 'group', message_type: 'text',
+          content: JSON.stringify({ text: `@_user_1 ${bindStart.code}` }),
+          mentions: [{ key: '@_user_1', id: { open_id: BOT_OPEN_ID }, name: 'RepubBot' }],
+        },
+      },
+    })).resolves.toMatchObject({ code: 0, msg: 'admitted' })
+    await admin.confirmGroupBinding(enrolled.adminToken, {
+      challengeId: bindStart.challenge.challengeId,
+      botOpenId: BOT_OPEN_ID,
+      recipientPolicy: 'group_notice_and_dm',
+      groupReadable: true,
+      approvers: [{ ...REPUB_OWNER, label: 'Owner' }],
+    })
+
+    // 3. Republish rev-2 with OMITTED enableIngress -> MUST preserve DM & group admission AND align route!
+    const rel2 = await buildRelease('V2', ws2, 'dm_only')
+    await admin.stageRevision(enrolled.adminToken, { uploadRequestId: 'repub-s2', manifest: rel2.manifest, files: rel2.files })
+    const act2 = await admin.activateRevision(enrolled.adminToken, {
+      activationRequestId: 'repub-a2', revisionId: 'rev-2', expectedActiveRevisionId: 'rev-1',
+    })
+    expect(act2.revision.ingressEnabled).toBe(true)
+    const inspectAfterRepub = await admin.inspect(enrolled.adminToken)
+    expect(inspectAfterRepub.feishuListener.ingressEnabled).toBe(true)
+    expect(inspectAfterRepub.routes).toHaveLength(1)
+    expect(inspectAfterRepub.routes[0]?.enabled).toBe(true)
+    expect(inspectAfterRepub.routes[0]?.disabledAt).toBeNull()
+    expect(inspectAfterRepub.routes[0]?.revisionId).toBe('rev-2')
+    expect(inspectAfterRepub.routes[0]?.generation).toBe(act2.active.generation)
+    expect(inspectAfterRepub.routes[0]?.recipientPolicy).toBe('dm_only')
+
+    // Prove real ingress admits BOTH DM and group message on rev-2!
+    await ingressCtx.imIngress.syncGroupAudience()
+    await expect(dispatcher.invoke({
+      schema: '2.0',
+      header: {
+        event_id: 'evt-repub-dm-v2', event_type: 'im.message.receive_v1',
+        create_time: String(Date.now()), app_id: REPUB_OWNER.appId, tenant_key: REPUB_OWNER.tenantId,
+      },
+      event: {
+        sender: { sender_type: 'user', sender_id: { open_id: REPUB_OWNER.value } },
+        message: {
+          message_id: 'om_repub_dm_v2', chat_id: DM_CHAT_ID, chat_type: 'p2p', message_type: 'text',
+          content: JSON.stringify({ text: 'DM check after republish' }),
+        },
+      },
+    })).resolves.toMatchObject({ code: 0, msg: 'admitted' })
+    await expect(dispatcher.invoke({
+      schema: '2.0',
+      header: {
+        event_id: 'evt-repub-grp-v2', event_type: 'im.message.receive_v1',
+        create_time: String(Date.now()), app_id: REPUB_OWNER.appId, tenant_key: REPUB_OWNER.tenantId,
+      },
+      event: {
+        sender: { sender_type: 'user', sender_id: { open_id: REPUB_OWNER.value } },
+        message: {
+          message_id: 'om_repub_grp_v2', chat_id: GROUP_CHAT_ID, chat_type: 'group', message_type: 'text',
+          content: JSON.stringify({ text: '@_user_1 Group check after republish' }),
+          mentions: [{ key: '@_user_1', id: { open_id: BOT_OPEN_ID }, name: 'RepubBot' }],
+        },
+      },
+    })).resolves.toMatchObject({ code: 0, msg: 'admitted' })
+    for (let i = 0; i < 60; i++) {
+      await ingressCtx.imIngress.dispatchPending()
+      if (sentMessages.filter(m => m.chatId === DM_CHAT_ID && m.text.includes('REPLY_V2_OK')).length >= 2) break
+      await delay(25)
+    }
+    expect({ observedCount: observedPrompts.length, sentMessages }).toMatchObject({ observedCount: 2 })
+    expect(sentMessages.filter(m => m.chatId === DM_CHAT_ID && m.text.includes('REPLY_V2_OK'))).toHaveLength(2)
+
+    // 4. Roll back rev-2 -> rev-1 (omitted enableIngress) preserves active admission & realigns route to rev-1!
+    const rb1 = await admin.rollbackRevision(enrolled.adminToken, {
+      rollbackRequestId: 'repub-rb1', targetRevisionId: 'rev-1', expectedActiveRevisionId: 'rev-2',
+    })
+    expect(rb1.revision.ingressEnabled).toBe(true)
+    const inspectAfterRb = await admin.inspect(enrolled.adminToken)
+    expect(inspectAfterRb.feishuListener.ingressEnabled).toBe(true)
+    expect(inspectAfterRb.routes[0]?.enabled).toBe(true)
+    expect(inspectAfterRb.routes[0]?.revisionId).toBe('rev-1')
+    expect(inspectAfterRb.routes[0]?.generation).toBe(rb1.active.generation)
+    expect(inspectAfterRb.routes[0]?.recipientPolicy).toBe('group_notice_and_dm')
+
+    // 5. Explicit enableIngress: false disables BOTH real ingress AND inspect().routes (zero disagreement)!
+    const disabledAct = await admin.activateRevision(enrolled.adminToken, {
+      activationRequestId: 'repub-disable', revisionId: 'rev-2', expectedActiveRevisionId: 'rev-1', enableIngress: false,
+    })
+    expect(disabledAct.revision.ingressEnabled).toBe(false)
+    const inspectAfterDisable = await admin.inspect(enrolled.adminToken)
+    expect(inspectAfterDisable.feishuListener.ingressEnabled).toBe(false)
+    expect(inspectAfterDisable.routes).toHaveLength(1)
+    expect(inspectAfterDisable.routes[0]?.enabled).toBe(false)
+    expect(inspectAfterDisable.routes[0]?.disabledAt).not.toBeNull()
+    expect(ingressCtx.imIngress.hasActiveGroupRoute()).toBe(false)
+  }, 45_000)
+
+  it('rejects mismatched or inactive bind targets, aligns effective route/generation/publication grants across promotion and rollback, and revokes removed readers from pending approval, pending delivery, and fresh access while preserving valid in-flight execution pins', async () => {
+    const root = await realpath(await mkdtemp(join(tmpdir(), 'dsh-reader-revoke-')))
+    const stateDir = join(root, 'runtime-state')
+    const ingressDir = join(root, 'ingress-state')
+    const sessionsDir = join(root, 'sessions')
+    const cwdDir = join(root, 'cwd')
+    const ws1 = join(root, 'ws1')
+    const ws2 = join(root, 'ws2')
+    const tenantSock = join(root, 'tenant.sock')
+    const routeSock = join(root, 'route.sock')
+    await Promise.all([
+      mkdir(stateDir, { recursive: true, mode: 0o700 }),
+      mkdir(ingressDir, { recursive: true, mode: 0o700 }),
+      mkdir(sessionsDir, { recursive: true }),
+      mkdir(cwdDir, { recursive: true, mode: 0o700 }),
+      mkdir(ws1, { recursive: true }),
+      mkdir(ws2, { recursive: true }),
+    ])
+    await chmod(stateDir, 0o700)
+    await chmod(ingressDir, 0o700)
+    await chmod(cwdDir, 0o700)
+    await writeFile(join(ws1, 'guidelines.md'), '# Guidelines V1\n')
+    await writeFile(join(ws2, 'guidelines.md'), '# Guidelines V2\n')
+    const cert = await generateCert(root)
+
+    const REV_OWNER: VerifiedPerson = {
+      provider: 'feishu', appId: 'cli_rev_1', tenantId: 'org_rev_1', family: 'open_id', value: 'ou_rev_owner',
+    }
+    const READER_A: VerifiedPerson = {
+      provider: 'feishu', appId: 'cli_rev_1', tenantId: 'org_rev_1', family: 'open_id', value: 'ou_rev_reader_a',
+    }
+    const GROUP_CHAT_ID = 'oc_rev_group'
+    const OWNER_DM = 'oc_rev_dm_owner'
+    const READER_A_DM = 'oc_rev_dm_reader_a'
+    const BOT_OPEN_ID = 'ou_rev_bot'
+
+    let resolveInFlightEntered!: () => void
+    const inFlightEntered = new Promise<void>((resolve) => { resolveInFlightEntered = resolve })
+    let releaseInFlight!: () => void
+    const inFlightGate = new Promise<void>((resolve) => { releaseInFlight = resolve })
+
+    const rtCtx = new Context()
+    await mountAgentLoopTestDependencies(rtCtx)
+    class RevokeTestAdapter extends LlmAdapter {
+      async *stream(options: GenerateOptions): AsyncIterable<StreamChunk> {
+        const prompt = options.messages.flatMap(m => m.content.flatMap(b => (b.type === 'text' ? [b.text] : []))).join('\n')
+        if (prompt.includes('HOLD_INFLIGHT')) {
+          resolveInFlightEntered()
+          await inFlightGate
+        }
+        const reply = prompt.includes('HOLD_INFLIGHT')
+          ? 'INFLIGHT_REV1_RESULT'
+          : prompt.includes('OWNER_TASK')
+            ? 'OWNER_TASK_SUMMARY_V1'
+            : 'READER_A_TASK_SUMMARY_V1'
+        yield { type: 'block-start', index: 0, blockType: 'text' }
+        yield { type: 'text-delta', index: 0, text: reply }
+        yield { type: 'block-end', index: 0, block: { type: 'text', text: reply } }
+        yield { type: 'finish', reason: { kind: 'stop' } }
+      }
+    }
+    rtCtx.llm.registerAdapter(['deepseek-official'], new RevokeTestAdapter())
+    await rtCtx.plugin(JsonlSessionPersistence, { root: sessionsDir, compression: 'none' })
+    await rtCtx.plugin(AgentLoop, { agents: [] })
+    await rtCtx.plugin(Storage)
+    const ingRouteDb = await createSqliteFacility(rtCtx, join(ingressDir, 'ingress-routes.sqlite'), 'sqlite:rev-ing-routes')
+    const ingressRouteStore = new IngressDeploymentRouteStore(await ingRouteDb.facility.open(ingressDeploymentRouteDomainSpec))
+    await ingressRouteStore.ensureTenantSeed({ tenantId: 'tenant-rev', revisionId: 'rev-0', ingressEnabled: false })
+    const routeServer = new IngressRouteIpcServer(routeSock, 'tenant-rev', ingressRouteStore)
+    await routeServer.listen()
+
+    await rtCtx.plugin(runtimePlugin, {
+      tenantId: 'tenant-rev',
+      operatorIds: ['op-rev'],
+      stateDirectory: stateDir,
+      cwd: cwdDir,
+      socketPath: tenantSock,
+      resident: true,
+      modelSelection: ROUTE,
+      adminTls: {
+        host: '127.0.0.1',
+        port: 0,
+        certPath: cert.certPath,
+        keyPath: cert.keyPath,
+        bootstrapSecret: 'rev-bootstrap-secret-123456',
+        bootstrapExpiresAt: new Date(Date.now() + 300_000).toISOString(),
+        authorizedProjects: ['proj-rev'],
+        availableModelRoutes: [ROUTE],
+        provisionedModelCredentialRefs: ['cred-rev'],
+        ingressRouteSocketPath: routeSock,
+      },
+    })
+    cleanups.push(async () => {
+      releaseInFlight()
+      await routeServer.close().catch(() => undefined)
+      await ingRouteDb.close().catch(() => undefined)
+      await rtCtx.fiber.dispose().catch(() => undefined)
+      await rm(root, { recursive: true, force: true })
+    })
+
+    const adminAddr = rtCtx.get('imAdminTlsAddress')!
+    const admin = new RemoteResidentAdminClient({
+      endpointUrl: `https://${adminAddr.host}:${adminAddr.port}`,
+      caCertPem: cert.certPem,
+      serverCertSha256: cert.sha256,
+    })
+    const enrolled = await admin.enroll({ bootstrapSecret: 'rev-bootstrap-secret-123456' })
+    const deploymentStore = rtCtx.get('imCloudDeployment')!
+
+    const buildRel = (marker: string, wsDir: string, readers: readonly VerifiedPerson[]) =>
+      deriveCloudReleaseFromLocalAuthoring({
+        source: {
+          kind: 'employee',
+          profile: {
+            id: 'emp-rev',
+            name: 'Rev Emp',
+            responsibility: 'Audience test',
+            instructions: `PROMPT_REV_${marker}`,
+            revision: marker === 'V1' ? 1 : 2,
+            defaultModel: ROUTE,
+            capabilities: { allowedTools: ['read'] },
+          },
+        },
+        tenantId: 'tenant-rev',
+        projectCode: 'proj-rev',
+        workspaceDir: wsDir,
+        selectedRelativePaths: ['guidelines.md'],
+        groupReadablePaths: ['guidelines.md'],
+        guidelinesFile: 'guidelines.md',
+        defaultModelRoute: ROUTE,
+        defaultModelCredentialRef: 'cred-rev',
+        inventory: enrolled.capabilities,
+        desiredAudience: {
+          dmMode: 'verified_grant_only',
+          groupReadable: true,
+          groupDeliveryPolicy: 'approved_snapshot_to_group',
+          readers: readers.map(r => ({ ...r })),
+          approvers: [{ ...REV_OWNER, label: 'Owner' }],
+        },
+      })
+
+    // Stage rev-1 (still staged, NOT active yet) -> beginGroupBinding targeting inactive rev-1 MUST be rejected!
+    const rel1 = await buildRel('V1', ws1, [REV_OWNER, READER_A])
+    await admin.stageRevision(enrolled.adminToken, { uploadRequestId: 'rev-s1', manifest: rel1.manifest, files: rel1.files })
+    await expect(admin.beginGroupBinding(enrolled.adminToken, {
+      appId: REV_OWNER.appId, projectCode: 'proj-rev', targetRevisionId: 'rev-1', authorizedSender: REV_OWNER, ttlMs: 60_000,
+    })).rejects.toMatchObject({ statusCode: 409, code: 'REVISION_NOT_ACTIVE' })
+
+    // Activate rev-1, then verify stale challenge rejection when active revision moves before confirm!
+    await admin.activateRevision(enrolled.adminToken, {
+      activationRequestId: 'rev-a1', revisionId: 'rev-1', expectedActiveRevisionId: 'rev-0', enableIngress: false,
+    })
+    const staleChallenge = await admin.beginGroupBinding(enrolled.adminToken, {
+      appId: REV_OWNER.appId, projectCode: 'proj-rev', targetRevisionId: 'rev-1', authorizedSender: REV_OWNER, ttlMs: 60_000,
+    })
+    const staleCapture = await deploymentStore.consumeGroupBindingChallenge({
+      appId: REV_OWNER.appId, tenantId: REV_OWNER.tenantId, chatId: GROUP_CHAT_ID, chatType: 'group',
+      sender: REV_OWNER, botMentioned: true, text: `@_bot ${staleChallenge.code}`, eventId: 'evt-stale-cap',
+    })
+    expect(staleCapture.matched).toBe(true)
+
+    // Stage & activate rev-2 briefly, verify stale challenge targeting rev-1 CANNOT be confirmed while rev-2 is active!
+    const rel2 = await buildRel('V2', ws2, [REV_OWNER])
+    await admin.stageRevision(enrolled.adminToken, { uploadRequestId: 'rev-s2', manifest: rel2.manifest, files: rel2.files })
+    await admin.activateRevision(enrolled.adminToken, {
+      activationRequestId: 'rev-a2-pre', revisionId: 'rev-2', expectedActiveRevisionId: 'rev-1', enableIngress: false,
+    })
+    await expect(admin.confirmGroupBinding(enrolled.adminToken, {
+      challengeId: staleChallenge.challenge.challengeId,
+      botOpenId: BOT_OPEN_ID,
+      recipientPolicy: 'approved_snapshot_to_group',
+      groupReadable: true,
+      approvers: [{ ...REV_OWNER, label: 'Owner' }],
+    })).rejects.toMatchObject({ statusCode: 409, code: 'REVISION_NOT_ACTIVE' })
+
+    // Roll back to rev-1 (with READER_A authorized) and bind group cleanly on active rev-1!
+    await admin.rollbackRevision(enrolled.adminToken, {
+      rollbackRequestId: 'rev-rb-to-1', targetRevisionId: 'rev-1', expectedActiveRevisionId: 'rev-2', enableIngress: false,
+    })
+    const bind1 = await admin.beginGroupBinding(enrolled.adminToken, {
+      appId: REV_OWNER.appId, projectCode: 'proj-rev', targetRevisionId: 'rev-1', authorizedSender: REV_OWNER, ttlMs: 60_000,
+    })
+    const cap1 = await deploymentStore.consumeGroupBindingChallenge({
+      appId: REV_OWNER.appId, tenantId: REV_OWNER.tenantId, chatId: GROUP_CHAT_ID, chatType: 'group',
+      sender: REV_OWNER, botMentioned: true, text: `@_bot ${bind1.code}`, eventId: 'evt-bind1-cap',
+    })
+    expect(cap1.matched).toBe(true)
+    const confirmed1 = await admin.confirmGroupBinding(enrolled.adminToken, {
+      challengeId: bind1.challenge.challengeId,
+      botOpenId: BOT_OPEN_ID,
+      recipientPolicy: 'approved_snapshot_to_group',
+      groupReadable: true,
+      approvers: [{ ...REV_OWNER, label: 'Owner' }],
+    })
+    const rev1Gen = confirmed1.route.generation
+
+    // Complete 2 tasks under rev-1 (one by READER_A, one by OWNER) + start 1 in-flight task by READER_A pinned on rev-1!
+    const waitDone = async (deliveryKey: string, sessionId: string) => {
+      for (let i = 0; i < 60; i++) {
+        const res = await rtCtx.imRuntime.handleGetDelivery({
+          id: randomUUID(), type: 'get_delivery', deliveryKey, sessionId,
+        })
+        if (res.reconciliation.state === 'completed' || res.reconciliation.state === 'failed') return res
+        await delay(25)
+      }
+      throw new Error(`Delivery ${deliveryKey} did not settle`)
+    }
+    const activeDmBindings = [
+      { personKey: personKey(REV_OWNER), chatId: OWNER_DM },
+      { personKey: personKey(READER_A), chatId: READER_A_DM },
+    ]
+    const groupAudienceWithReaderA = {
+      complete: true,
+      members: [personKey(REV_OWNER), personKey(READER_A)],
+      observedAt: new Date().toISOString(),
+    }
+
+    const readerTaskKey = encodeIngressDeliveryKey({
+      provider: 'feishu', appId: REV_OWNER.appId, tenantId: REV_OWNER.tenantId, chatId: GROUP_CHAT_ID,
+      senderId: READER_A.value, eventId: 'evt-rev-reader-done', senderFamily: 'open_id', chatType: 'group',
+    })
+    const readerSub = await rtCtx.imRuntime.handleSubmitDelivery({
+      id: randomUUID(), type: 'submit_delivery', deliveryKey: readerTaskKey, requestId: randomUUID(),
+      operatorId: 'op-rev', prompt: 'READER_TASK', sessionId: null, clientTimeZone: 'UTC',
+      deploymentGeneration: rev1Gen, requesterDmChatId: READER_A_DM, groupAudience: groupAudienceWithReaderA,
+    })
+    await waitDone(readerTaskKey, readerSub.sessionId)
+    const readerTaskId = deploymentStore.getPinnedDelivery(readerTaskKey)!.taskId!
+
+    const ownerTaskKey = encodeIngressDeliveryKey({
+      provider: 'feishu', appId: REV_OWNER.appId, tenantId: REV_OWNER.tenantId, chatId: GROUP_CHAT_ID,
+      senderId: REV_OWNER.value, eventId: 'evt-rev-owner-done', senderFamily: 'open_id', chatType: 'group',
+    })
+    const ownerSub = await rtCtx.imRuntime.handleSubmitDelivery({
+      id: randomUUID(), type: 'submit_delivery', deliveryKey: ownerTaskKey, requestId: randomUUID(),
+      operatorId: 'op-rev', prompt: 'OWNER_TASK', sessionId: null, clientTimeZone: 'UTC',
+      deploymentGeneration: rev1Gen, requesterDmChatId: OWNER_DM, groupAudience: groupAudienceWithReaderA,
+    })
+    await waitDone(ownerTaskKey, ownerSub.sessionId)
+    const ownerTaskId = deploymentStore.getPinnedDelivery(ownerTaskKey)!.taskId!
+
+    // Start in-flight task by READER_A pinned on rev-1 and hold it across promotion to rev-2!
+    const inFlightKey = encodeIngressDeliveryKey({
+      provider: 'feishu', appId: REV_OWNER.appId, tenantId: REV_OWNER.tenantId, chatId: GROUP_CHAT_ID,
+      senderId: READER_A.value, eventId: 'evt-rev-inflight', senderFamily: 'open_id', chatType: 'group',
+    })
+    const inFlightSub = await rtCtx.imRuntime.handleSubmitDelivery({
+      id: randomUUID(), type: 'submit_delivery', deliveryKey: inFlightKey, requestId: randomUUID(),
+      operatorId: 'op-rev', prompt: 'HOLD_INFLIGHT', sessionId: null, clientTimeZone: 'UTC',
+      deploymentGeneration: rev1Gen, requesterDmChatId: READER_A_DM, groupAudience: groupAudienceWithReaderA,
+    })
+    await inFlightEntered
+
+    // Request publication (pending_approval) by READER_A AND approve one by OWNER (approved_queued, before dispatch)!
+    const readerPubReqKey = encodeIngressDeliveryKey({
+      provider: 'feishu', appId: REV_OWNER.appId, tenantId: REV_OWNER.tenantId, chatId: READER_A_DM,
+      senderId: READER_A.value, eventId: 'evt-pub-req-reader', senderFamily: 'open_id', chatType: 'p2p',
+    })
+    const readerPubReq = await rtCtx.imRuntime.handlePublicationAction({
+      id: randomUUID(),
+      type: 'publication_action',
+      action: {
+        op: 'request',
+        deliveryKey: readerPubReqKey,
+        requestId: randomUUID(),
+        operatorId: 'op-rev',
+        text: `im-op:publish ${readerTaskId} ${GROUP_CHAT_ID}`,
+        destinationAudience: groupAudienceWithReaderA,
+        activeDmBindings,
+      },
+    })
+    expect(readerPubReq.result).toMatchObject({ op: 'request', status: 'pending_approval' })
+
+    const ownerPubReqKey = encodeIngressDeliveryKey({
+      provider: 'feishu', appId: REV_OWNER.appId, tenantId: REV_OWNER.tenantId, chatId: OWNER_DM,
+      senderId: REV_OWNER.value, eventId: 'evt-pub-req-owner', senderFamily: 'open_id', chatType: 'p2p',
+    })
+    const ownerPubReq = await rtCtx.imRuntime.handlePublicationAction({
+      id: randomUUID(),
+      type: 'publication_action',
+      action: {
+        op: 'request',
+        deliveryKey: ownerPubReqKey,
+        requestId: randomUUID(),
+        operatorId: 'op-rev',
+        text: `im-op:publish ${ownerTaskId} ${GROUP_CHAT_ID}`,
+        destinationAudience: groupAudienceWithReaderA,
+        activeDmBindings,
+      },
+    })
+    expect(ownerPubReq.result).toMatchObject({ op: 'request', status: 'pending_approval' })
+    const ownerPubId = (ownerPubReq.result as { publicationId: string }).publicationId
+
+    // Claim prompts for both publications and approve OWNER's publication (leaving it in approved_queued before send!).
+    const claimedCards: Array<{ publicationId: string; card: Record<string, unknown> }> = []
+    for (let i = 0; i < 2; i++) {
+      const claim = await rtCtx.imRuntime.handlePublicationAction({
+        id: randomUUID(), type: 'publication_action',
+        action: { op: 'poll_and_claim_prompt', activeDmBindings },
+      })
+      const c = (claim.result as { claimed: { publicationId: string; attempt: number; card: Record<string, unknown> } | null }).claimed
+      expect(c).not.toBeNull()
+      claimedCards.push({ publicationId: c!.publicationId, card: c!.card })
+      await rtCtx.imRuntime.handlePublicationAction({
+        id: randomUUID(), type: 'publication_action',
+        action: { op: 'settle_prompt', publicationId: c!.publicationId, attempt: c!.attempt, outcome: 'sent', openMessageId: `om_card_${i}` },
+      })
+    }
+    const ownerCardEntry = claimedCards.find(c => c.publicationId === ownerPubId)!
+    const ownerCardIdx = claimedCards.indexOf(ownerCardEntry)
+    const ownerBody = ownerCardEntry.card.body as { elements: Array<Record<string, unknown>> }
+    const ownerApproveBtn = ownerBody.elements.find(
+      el => el.tag === 'button' && ((el.behaviors as Array<{ value: Record<string, unknown> }>)[0]?.value?.decision === 'approve'),
+    )
+    const ownerApproveVal = (ownerApproveBtn!.behaviors as Array<{ value: Record<string, unknown> }>)[0]!.value
+    const ownerApproveRes = await rtCtx.imRuntime.handlePublicationAction({
+      id: randomUUID(),
+      type: 'publication_action',
+      action: {
+        op: 'card_decision',
+        callbackEventId: 'cb-owner-approve-1',
+        appId: REV_OWNER.appId,
+        tenantId: REV_OWNER.tenantId,
+        chatId: OWNER_DM,
+        chatKind: 'dm',
+        openMessageId: `om_card_${ownerCardIdx}`,
+        senderFamily: 'open_id',
+        senderId: REV_OWNER.value,
+        actionValue: ownerApproveVal as never,
+        destinationAudience: groupAudienceWithReaderA,
+        activeDmBindings,
+      },
+    })
+    expect(ownerApproveRes.result).toMatchObject({ op: 'card_decision', ok: true, decision: 'approved' })
+
+    // NOW promote rev-2 (which REMOVES READER_A from desiredAudience.readers!) preserving ingress admission!
+    const act2 = await admin.activateRevision(enrolled.adminToken, {
+      activationRequestId: 'rev-a2-revoke', revisionId: 'rev-2', expectedActiveRevisionId: 'rev-1',
+    })
+    expect(act2.revision.ingressEnabled).toBe(true)
+    const inspectedV2 = await admin.inspect(enrolled.adminToken)
+    expect(inspectedV2.routes[0]?.revisionId).toBe('rev-2')
+    expect(inspectedV2.routes[0]?.generation).toBe(act2.active.generation)
+
+    // (a) READER_A's pending approval card MUST fail if manager tries to approve it under rev-2!
+    const readerCardEntry = claimedCards.find(c => c.publicationId !== ownerPubId)!
+    const readerCardIdx = claimedCards.indexOf(readerCardEntry)
+    const readerBody = readerCardEntry.card.body as { elements: Array<Record<string, unknown>> }
+    const readerApproveBtn = readerBody.elements.find(
+      el => el.tag === 'button' && ((el.behaviors as Array<{ value: Record<string, unknown> }>)[0]?.value?.decision === 'approve'),
+    )
+    const readerApproveVal = (readerApproveBtn!.behaviors as Array<{ value: Record<string, unknown> }>)[0]!.value
+    const readerApproveRes = await rtCtx.imRuntime.handlePublicationAction({
+      id: randomUUID(),
+      type: 'publication_action',
+      action: {
+        op: 'card_decision',
+        callbackEventId: 'cb-reader-approve-revoked',
+        appId: REV_OWNER.appId,
+        tenantId: REV_OWNER.tenantId,
+        chatId: OWNER_DM,
+        chatKind: 'dm',
+        openMessageId: `om_card_${readerCardIdx}`,
+        senderFamily: 'open_id',
+        senderId: REV_OWNER.value,
+        actionValue: readerApproveVal as never,
+        destinationAudience: groupAudienceWithReaderA,
+        activeDmBindings,
+      },
+    })
+    expect(readerApproveRes.result).toMatchObject({ op: 'card_decision', ok: false })
+
+    // (b) OWNER's already-approved pending delivery MUST be suppressed at send time because READER_A is still in the group audience!
+    const ownerClaimDispatch = await rtCtx.imRuntime.handlePublicationAction({
+      id: randomUUID(),
+      type: 'publication_action',
+      action: {
+        op: 'claim_dispatch',
+        publicationId: ownerPubId,
+        destinationAudience: groupAudienceWithReaderA,
+        activeDmBindings,
+      },
+    })
+    expect(ownerClaimDispatch.result).toMatchObject({
+      op: 'claim_dispatch',
+      decision: 'suppressed',
+      publicationId: ownerPubId,
+    })
+
+    // (c) READER_A fresh access (new delivery AND new publication request) MUST be denied under rev-2!
+    const readerFreshKey = encodeIngressDeliveryKey({
+      provider: 'feishu', appId: REV_OWNER.appId, tenantId: REV_OWNER.tenantId, chatId: GROUP_CHAT_ID,
+      senderId: READER_A.value, eventId: 'evt-rev-reader-fresh-v2', senderFamily: 'open_id', chatType: 'group',
+    })
+    await expect(rtCtx.imRuntime.handleSubmitDelivery({
+      id: randomUUID(), type: 'submit_delivery', deliveryKey: readerFreshKey, requestId: randomUUID(),
+      operatorId: 'op-rev', prompt: 'Should fail on rev-2', sessionId: null, clientTimeZone: 'UTC',
+      deploymentGeneration: act2.active.generation, requesterDmChatId: READER_A_DM,
+    })).rejects.toThrow(IpcAdmissionRejectedError)
+
+    const readerFreshPubKey = encodeIngressDeliveryKey({
+      provider: 'feishu', appId: REV_OWNER.appId, tenantId: REV_OWNER.tenantId, chatId: READER_A_DM,
+      senderId: READER_A.value, eventId: 'evt-pub-req-reader-fresh-v2', senderFamily: 'open_id', chatType: 'p2p',
+    })
+    const readerFreshPub = await rtCtx.imRuntime.handlePublicationAction({
+      id: randomUUID(),
+      type: 'publication_action',
+      action: {
+        op: 'request',
+        deliveryKey: readerFreshPubKey,
+        requestId: randomUUID(),
+        operatorId: 'op-rev',
+        text: `im-op:publish ${readerTaskId} ${GROUP_CHAT_ID}`,
+        destinationAudience: { complete: true, members: [personKey(REV_OWNER)], observedAt: new Date().toISOString() },
+        activeDmBindings,
+      },
+    })
+    expect(readerFreshPub.result).toMatchObject({ op: 'request', status: 'rejected' })
+
+    // (d) Valid in-flight execution pinned on rev-1 STILL completes cleanly on its pinned rev-1 execution!
+    releaseInFlight()
+    const settledInFlight = await waitDone(inFlightKey, inFlightSub.sessionId)
+    expect(settledInFlight.reconciliation.state).toBe('completed')
+    if (settledInFlight.reconciliation.state === 'completed') {
+      expect(settledInFlight.reconciliation.resultText).toBe('INFLIGHT_REV1_RESULT')
+    }
+    const inFlightAuth = await rtCtx.imRuntime.handleAuthorizeResult({
+      id: randomUUID(),
+      type: 'authorize_result',
+      deliveryKey: inFlightKey,
+      sessionId: inFlightSub.sessionId,
+      requesterDmChatId: READER_A_DM,
+    })
+    expect(inFlightAuth.decision).toBe('allow')
+    expect(inFlightAuth.destinationChatId).toBe(READER_A_DM)
+
+    // (e) Roll back rev-2 -> rev-1 re-aligns route.revisionId and route.generation cleanly!
+    const rb2 = await admin.rollbackRevision(enrolled.adminToken, {
+      rollbackRequestId: 'rev-rb-back-to-1', targetRevisionId: 'rev-1', expectedActiveRevisionId: 'rev-2',
+    })
+    const inspectedAfterRb = await admin.inspect(enrolled.adminToken)
+    expect(inspectedAfterRb.routes[0]?.revisionId).toBe('rev-1')
+    expect(inspectedAfterRb.routes[0]?.generation).toBe(rb2.active.generation)
+  }, 45_000)
+
+  it('releases Feishu App-ID listener with server-confirmed WebSocket stop, survives crash/restart without reconnecting, serializes concurrent claims, and fails closed when ingress is unreachable', async () => {
+    const root = await realpath(await mkdtemp(join(tmpdir(), 'dsh-release-app-')))
+    const stateDir = join(root, 'runtime-state')
+    const ingressDir = join(root, 'ingress-state')
+    const sessionsDir = join(root, 'sessions')
+    const cwdDir = join(root, 'cwd')
+    const tenantSock = join(root, 'tenant.sock')
+    const routeSock = join(root, 'route.sock')
+    await Promise.all([
+      mkdir(stateDir, { recursive: true, mode: 0o700 }),
+      mkdir(ingressDir, { recursive: true, mode: 0o700 }),
+      mkdir(sessionsDir, { recursive: true }),
+      mkdir(cwdDir, { recursive: true, mode: 0o700 }),
+    ])
+    await chmod(stateDir, 0o700)
+    await chmod(ingressDir, 0o700)
+    await chmod(cwdDir, 0o700)
+    const cert = await generateCert(root)
+
+    const REL_OWNER: VerifiedPerson = {
+      provider: 'feishu', appId: 'cli_rel_1', tenantId: 'org_rel_1', family: 'open_id', value: 'ou_rel_owner',
+    }
+    const BOT_OPEN_ID = 'ou_rel_bot'
+    const GROUP_CHAT_ID = 'oc_rel_group'
+
+    let wsStartCount = 0
+    let wsCloseCount = 0
+    let wsState: 'connected' | 'idle' = 'idle'
+    const dispatcher = new EventDispatcher({})
+
+    const bootIngress = async () => {
+      const ctx = new Context()
+      provideCmdline(ctx, { args: [], exit: () => undefined, ready: { onReady: () => () => undefined } })
+      await ctx.plugin(Storage)
+      await ingressPlugin.apply(ctx, {
+        ingressId: 'ing-rel',
+        stateDirectory: ingressDir,
+        dispatchIntervalMs: 60_000,
+        tenants: {
+          'tenant-rel': { socketPath: tenantSock, routeIpcSocketPath: routeSock, defaultOperatorId: 'op-rel' },
+        },
+        channel: {
+          kind: 'feishu',
+          appId: REL_OWNER.appId,
+          appSecret: 'sec-rel',
+          botOpenId: BOT_OPEN_ID,
+        },
+      }, {
+        clientFactory: (tid, endpoint) => new TenantIpcClient({
+          socketPath: endpoint.socketPath, ingressId: 'ing-rel', targetTenantId: tid, workspaceId: cwdDir,
+        }),
+        feishu: {
+          clientFactory: {
+            createWSClient: () => ({
+              start: () => {
+                wsStartCount++
+                wsState = 'connected'
+                return Promise.resolve()
+              },
+              close: () => {
+                wsCloseCount++
+                wsState = 'idle'
+              },
+              getConnectionStatus: () => ({ state: wsState }),
+            }),
+            createEventDispatcher: () => dispatcher,
+          },
+          fetchFn: async () => new Response(JSON.stringify({ code: 0, data: {} }), { status: 200 }),
+        },
+      })
+      return ctx
+    }
+
+    let ingressCtx = await bootIngress()
+    expect(wsStartCount).toBe(1)
+
+    const rtCtx = new Context()
+    await mountAgentLoopTestDependencies(rtCtx)
+    await rtCtx.plugin(JsonlSessionPersistence, { root: sessionsDir, compression: 'none' })
+    await rtCtx.plugin(AgentLoop, { agents: [] })
+    await rtCtx.plugin(Storage)
+    await rtCtx.plugin(runtimePlugin, {
+      tenantId: 'tenant-rel',
+      operatorIds: ['op-rel'],
+      stateDirectory: stateDir,
+      cwd: cwdDir,
+      socketPath: tenantSock,
+      resident: true,
+      modelSelection: ROUTE,
+      adminTls: {
+        host: '127.0.0.1',
+        port: 0,
+        certPath: cert.certPath,
+        keyPath: cert.keyPath,
+        bootstrapSecret: 'rel-bootstrap-secret-123456',
+        bootstrapExpiresAt: new Date(Date.now() + 300_000).toISOString(),
+        authorizedProjects: ['proj-rel'],
+        availableModelRoutes: [ROUTE],
+        provisionedModelCredentialRefs: ['cred-rel'],
+        ingressRouteSocketPath: routeSock,
+      },
+    })
+    cleanups.push(async () => {
+      await ingressCtx.fiber.dispose().catch(() => undefined)
+      await rtCtx.fiber.dispose().catch(() => undefined)
+      await rm(root, { recursive: true, force: true })
+    })
+
+    const adminAddr = rtCtx.get('imAdminTlsAddress')!
+    const admin = new RemoteResidentAdminClient({
+      endpointUrl: `https://${adminAddr.host}:${adminAddr.port}`,
+      caCertPem: cert.certPem,
+      serverCertSha256: cert.sha256,
+    })
+    const enrolled = await admin.enroll({ bootstrapSecret: 'rel-bootstrap-secret-123456' })
+    const store = rtCtx.get('imCloudDeployment')!
+
+    // Initial inspect proves live Feishu listener is active on ingress.
+    const initialInspect = await admin.inspect(enrolled.adminToken)
+    expect(initialInspect.feishuListener).toMatchObject({
+      verification: 'verified',
+      configuredAppId: REL_OWNER.appId,
+      listenerState: 'active',
+    })
+
+    // Start & capture a group binding challenge, then race confirmGroupBinding vs releaseFeishuApp!
+    const ch1 = await admin.beginGroupBinding(enrolled.adminToken, {
+      appId: REL_OWNER.appId, projectCode: 'proj-rel', targetRevisionId: 'rev-0', authorizedSender: REL_OWNER, ttlMs: 60_000,
+    })
+    await expect(dispatcher.invoke({
+      schema: '2.0',
+      header: {
+        event_id: 'evt-rel-bind-1', event_type: 'im.message.receive_v1',
+        create_time: String(Date.now()), app_id: REL_OWNER.appId, tenant_key: REL_OWNER.tenantId,
+      },
+      event: {
+        sender: { sender_type: 'user', sender_id: { open_id: REL_OWNER.value } },
+        message: {
+          message_id: 'om_rel_bind_1', chat_id: GROUP_CHAT_ID, chat_type: 'group', message_type: 'text',
+          content: JSON.stringify({ text: `@_user_1 ${ch1.code}` }),
+          mentions: [{ key: '@_user_1', id: { open_id: BOT_OPEN_ID }, name: 'RelBot' }],
+        },
+      },
+    })).resolves.toMatchObject({ code: 0, msg: 'admitted' })
+
+    // Concurrent race: releaseFeishuApp vs confirmGroupBinding MUST serialize with zero split-brain!
+    const [raceRelease, raceConfirm] = await Promise.allSettled([
+      admin.releaseFeishuApp(enrolled.adminToken, {
+        releaseRequestId: 'rel-race-1',
+        appId: REL_OWNER.appId,
+        expectedActiveRevisionId: 'rev-0',
+      }),
+      admin.confirmGroupBinding(enrolled.adminToken, {
+        challengeId: ch1.challenge.challengeId,
+        botOpenId: BOT_OPEN_ID,
+        recipientPolicy: 'group_notice_and_dm',
+        groupReadable: false,
+        approvers: [],
+      }),
+    ])
+    expect(raceRelease.status).toBe('fulfilled')
+    // Either release won first (cancelling challenge -> confirm rejected) or confirm won first then release stopped it;
+    // in ALL cases the final state is strictly released + stopped with zero enabled routes!
+    const postRaceInspect = await admin.inspect(enrolled.adminToken)
+    expect(postRaceInspect.feishuListener.listenerState).toBe('stopped')
+    expect(postRaceInspect.feishuListener.ingressEnabled).toBe(false)
+    expect(postRaceInspect.feishuListener.releasedApps[REL_OWNER.appId]).toBeDefined()
+    expect(postRaceInspect.routes.filter(r => r.enabled && r.disabledAt === null)).toHaveLength(0)
+    expect(postRaceInspect.activeChallenges).toHaveLength(0)
+    expect(wsCloseCount).toBeGreaterThanOrEqual(1)
+    expect(wsState).toBe('idle')
+    if (raceConfirm.status === 'rejected') {
+      expect(raceConfirm.reason).toMatchObject({ code: 'CHALLENGE_INVALID_STATE' })
+    }
+
+    // Inbound Feishu events are refused while suspended!
+    await expect(dispatcher.invoke({
+      schema: '2.0',
+      header: {
+        event_id: 'evt-rel-after-stop', event_type: 'im.message.receive_v1',
+        create_time: String(Date.now()), app_id: REL_OWNER.appId, tenant_key: REL_OWNER.tenantId,
+      },
+      event: {
+        sender: { sender_type: 'user', sender_id: { open_id: REL_OWNER.value } },
+        message: {
+          message_id: 'om_rel_after_stop', chat_id: GROUP_CHAT_ID, chat_type: 'group', message_type: 'text',
+          content: JSON.stringify({ text: '@_user_1 should be refused' }),
+          mentions: [{ key: '@_user_1', id: { open_id: BOT_OPEN_ID }, name: 'RelBot' }],
+        },
+      },
+    })).rejects.toThrow(/suspended|released/i)
+
+    // Restart im-ingress -> MUST NOT open a Feishu WebSocket while App ID is durably released!
+    const startsBeforeRestart = wsStartCount
+    await ingressCtx.fiber.dispose()
+    ingressCtx = await bootIngress()
+    expect(wsStartCount).toBe(startsBeforeRestart)
+    const afterRestartInspect = await admin.inspect(enrolled.adminToken)
+    expect(afterRestartInspect.feishuListener).toMatchObject({
+      verification: 'verified',
+      configuredAppId: REL_OWNER.appId,
+      listenerState: 'stopped',
+      ingressEnabled: false,
+    })
+
+    // Crash recovery during releaseFeishuApp: re-bind (resumes listener!), then crash after ledger_committed before ingress commit!
+    const ch2 = await admin.beginGroupBinding(enrolled.adminToken, {
+      appId: REL_OWNER.appId, projectCode: 'proj-rel', targetRevisionId: 'rev-0', authorizedSender: REL_OWNER, ttlMs: 60_000,
+    })
+    expect(wsStartCount).toBe(startsBeforeRestart + 1)
+    expect(wsState).toBe('connected')
+    const cap2 = await store.consumeGroupBindingChallenge({
+      appId: REL_OWNER.appId, tenantId: REL_OWNER.tenantId, chatId: GROUP_CHAT_ID, chatType: 'group',
+      sender: REL_OWNER, botMentioned: true, text: `@_bot ${ch2.code}`, eventId: 'evt-rel-bind-2',
+    })
+    expect(cap2.matched).toBe(true)
+    await admin.confirmGroupBinding(enrolled.adminToken, {
+      challengeId: ch2.challenge.challengeId,
+      botOpenId: BOT_OPEN_ID,
+      recipientPolicy: 'dm_only',
+      groupReadable: false,
+      approvers: [],
+    })
+
+    const actor = store.authenticateAdminToken(enrolled.adminToken)
+    await expect(store.releaseFeishuApp(actor, {
+      releaseRequestId: 'rel-crash-1',
+      appId: REL_OWNER.appId,
+      expectedActiveRevisionId: 'rev-0',
+    }, {
+      onAfterLedgerBeforeIngressCommit: () => { throw new Error('Simulated crash before ingress release commit') },
+    })).rejects.toThrow(/Simulated crash/)
+    expect(store.currentActiveState().pendingActivation?.kind).toBe('feishu_app_release')
+    // Retry with same releaseRequestId reconciles cleanly and stops the WebSocket listener!
+    const reconciledRelease = await admin.releaseFeishuApp(enrolled.adminToken, {
+      releaseRequestId: 'rel-crash-1',
+      appId: REL_OWNER.appId,
+      expectedActiveRevisionId: 'rev-0',
+    })
+    expect(reconciledRelease.listenerStopped).toBe(true)
+    expect(reconciledRelease.idempotentReplay).toBe(true)
+    expect(store.currentActiveState().pendingActivation).toBeNull()
+    expect(wsState).toBe('idle')
+
+    // Unreachable ingress -> inspect reports verification:'unreachable', listenerState:'unknown' and release fails closed 503!
+    await ingressCtx.fiber.dispose()
+    const unreachableInspect = await admin.inspect(enrolled.adminToken)
+    expect(unreachableInspect.feishuListener).toMatchObject({
+      verification: 'unreachable',
+      listenerState: 'unknown',
+      ingressEnabled: null,
+    })
+    await expect(admin.releaseFeishuApp(enrolled.adminToken, {
+      releaseRequestId: 'rel-unreachable-1',
+      appId: REL_OWNER.appId,
+      expectedActiveRevisionId: 'rev-0',
+    })).rejects.toMatchObject({ statusCode: 503, code: 'INGRESS_PREPARE_FAILED' })
+  }, 45_000)
 })

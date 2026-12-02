@@ -15,6 +15,7 @@ import {
   cloudGroupChallengeClientSchema,
   cloudInspectResultSchema,
   cloudPreflightResultSchema,
+  cloudReleaseOwnershipResultSchema,
   cloudStageResultSchema,
   cloudValidationReportClientSchema,
   publishCandidateSchema,
@@ -93,6 +94,12 @@ export function apply(ctx: Context): void {
     inspect: async () => cloudInspectResultSchema.parse(await call('desktopIm/inspectResidentService', {})),
     transferLocalOwnership: async appId => residentAdminStatusSchema.parse(
       await call('desktopIm/transferLocalFeishuOwnership', { appId }),
+    ),
+    releaseCloudOwnership: async (appId, releaseRequestId) => cloudReleaseOwnershipResultSchema.parse(
+      await call(
+        'desktopIm/releaseCloudFeishuOwnership',
+        releaseRequestId === undefined ? { appId } : { appId, releaseRequestId },
+      ),
     ),
     beginGroupBinding: async input => cloudGroupBindingBeginResultSchema.parse(
       await call('desktopIm/beginResidentGroupBinding', { input }),

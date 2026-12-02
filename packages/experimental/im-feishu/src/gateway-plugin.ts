@@ -636,7 +636,6 @@ export async function apply(
         await routeIpcServer.listen()
       } else if (cloudDeployment !== undefined) {
         cloudDeployment.setIngressCoordinator(deploymentRouteStore)
-        await cloudDeployment.reconcilePendingActivation()
       }
     }
     const botOpenId = config.channel?.kind === 'feishu'
@@ -720,6 +719,26 @@ export async function apply(
     })
     transport = builtTransport.transport
     feishuChannel = builtTransport.feishuChannel
+    const configuredFeishuAppId = config.channel?.kind === 'feishu' ? config.channel.appId : null
+    deploymentRouteStore.setFeishuListenerHooks({
+      configuredAppId: configuredFeishuAppId,
+      getListenerState: () => (feishuChannel ? feishuChannel.getListenerState() : 'not_configured'),
+      suspendFeishuApp: async (appId) => {
+        if (configuredFeishuAppId !== appId || !feishuChannel) return
+        await feishuChannel.suspendListener()
+        ingressConnected = false
+      },
+      resumeFeishuApp: async (appId) => {
+        if (configuredFeishuAppId !== appId || !feishuChannel) return
+        if (feishuChannel.getListenerState() === 'stopped') {
+          await feishuChannel.resumeListener()
+          ingressConnected = true
+        }
+      },
+    })
+    if (cloudDeployment !== undefined && config.routeIpcSocketPath === undefined) {
+      await cloudDeployment.reconcilePendingActivation()
+    }
     const sender = builtTransport.sender
     if (!sender) throw new GatewayConfigError('No configured platform reply sender')
     const { projectGroup, audienceLookup, privateDmVerifier } = builtTransport
@@ -976,8 +995,13 @@ export async function apply(
     }
 
     if (transport) {
-      await transport.start()
-      ingressConnected = true
+      if (configuredFeishuAppId !== null && feishuChannel && deploymentRouteStore.isFeishuAppReleased(configuredFeishuAppId)) {
+        feishuChannel.suspendWithoutStarting()
+        ingressConnected = false
+      } else {
+        await transport.start()
+        ingressConnected = true
+      }
     } else {
       ingressConnected = true
     }

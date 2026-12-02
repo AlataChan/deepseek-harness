@@ -402,8 +402,15 @@ export class RuntimePublicationService {
     }
     if (this.cloudDeployment !== undefined) {
       const activeRev = this.cloudDeployment.currentActiveRevision()
+      if (!activeRev.ingressEnabled) {
+        return { decision: 'deny', reason: 'Cloud ingress admission is currently disabled' }
+      }
       const routes = this.cloudDeployment.listBoundGroupRoutes().filter(
-        r => r.enabled && r.disabledAt === null && r.appId === identity.appId && r.feishuTenantId === identity.tenantId,
+        r => r.enabled
+          && r.disabledAt === null
+          && r.projectCode === activeRev.projectCode
+          && r.appId === identity.appId
+          && r.feishuTenantId === identity.tenantId,
       )
       const matchingRoute = identity.chatType === 'group'
         ? routes.find(r => r.chatId === identity.chatId)
@@ -434,6 +441,92 @@ export class RuntimePublicationService {
       return { decision: 'allow', reason: null }
     }
     return { decision: 'deny', reason: 'Publication authority is unavailable' }
+  }
+
+  /**
+   * Reconcile any un-sent publication records against the newly active cloud deployment revision,
+   * immediately suppressing pending approvals or queued deliveries whose route, requester, or manager
+   * is no longer authorized by the active revision.
+   *
+   * @returns Number of publications suppressed during active-revision reconciliation.
+   */
+  reconcileActiveCloudRevision(): Promise<number> {
+    return this.serialized(async () => {
+      if (!this.cloudDeployment) return 0
+      const grants = this.createGrantDirectory()
+      const nowMs = this.now()
+      let suppressed = 0
+      for (const candidate of this.storage.list()) {
+        if (
+          candidate.state !== 'pending_approval'
+          && candidate.state !== 'approved_queued'
+          && candidate.state !== 'retry_pending'
+        ) {
+          continue
+        }
+        if (this.tasks !== undefined && this.destinationsByChat.has(candidate.destination.chatId)) {
+          continue
+        }
+        const didSuppress = await this.workflow.runExclusive(candidate.publicationId, async () => {
+          const current = this.storage.get(candidate.publicationId)
+          if (
+            !current
+            || (current.state !== 'pending_approval'
+              && current.state !== 'approved_queued'
+              && current.state !== 'retry_pending')
+          ) {
+            return false
+          }
+          const destActive = await grants.isDestinationActive({
+            appId: current.appId,
+            tenantId: current.tenantId,
+            projectCode: current.projectCode,
+            destination: current.destination,
+          })
+          if (!destActive) {
+            await this.storage.suppress(current.publicationId, {
+              code: 'destination_not_allowed',
+              reason: 'Destination route is no longer active under the current cloud revision',
+              actorPersonKey: null,
+              nowMs,
+            })
+            return true
+          }
+          const requesterAllowed = await grants.canRequestPublication({
+            requester: current.requester,
+            projectCode: current.projectCode,
+            taskId: current.taskId,
+            destination: current.destination,
+          })
+          if (!requesterAllowed) {
+            await this.storage.suppress(current.publicationId, {
+              code: 'requester_revoked',
+              reason: 'Requester is no longer authorized under the current cloud revision',
+              actorPersonKey: null,
+              nowMs,
+            })
+            return true
+          }
+          const managerAllowed = await grants.hasManagerPublicationGrant({
+            manager: current.designatedManager,
+            projectCode: current.projectCode,
+            destination: current.destination,
+          })
+          if (!managerAllowed) {
+            await this.storage.suppress(current.publicationId, {
+              code: 'manager_revoked',
+              reason: 'Designated approver is no longer authorized under the current cloud revision',
+              actorPersonKey: null,
+              nowMs,
+            })
+            return true
+          }
+          return false
+        })
+        if (didSuppress) suppressed++
+      }
+      return suppressed
+    })
   }
 
   /**
@@ -662,7 +755,33 @@ export class RuntimePublicationService {
             && matchingCloudRoute.feishuTenantId !== undefined
             && current.tenantId === parseFeishuTenantId(matchingCloudRoute.feishuTenantId)
           if (!isStaticNamespace && !isCloudNamespace) {
+            if (this.cloudDeployment !== undefined && !this.destinationsByChat.has(current.destination.chatId)) {
+              await this.storage.suppress(current.publicationId, {
+                code: 'destination_not_allowed',
+                reason: 'Destination route is no longer active under the current cloud revision',
+                actorPersonKey: null,
+                nowMs,
+              })
+            }
             return null
+          }
+          if (isCloudNamespace) {
+            const grants = this.createGrantDirectory()
+            const requesterAllowed = await grants.canRequestPublication({
+              requester: current.requester,
+              projectCode: current.projectCode,
+              taskId: current.taskId,
+              destination: current.destination,
+            })
+            if (!requesterAllowed) {
+              await this.storage.suppress(current.publicationId, {
+                code: 'requester_revoked',
+                reason: 'Requester is no longer authorized under the current cloud revision',
+                actorPersonKey: null,
+                nowMs,
+              })
+              return null
+            }
           }
           const channelAuth = await this.workflow.verifyApprovalChannel(current)
           if (!channelAuth.ok) {
@@ -1376,10 +1495,13 @@ export class RuntimePublicationService {
 
   private findActiveCloudRoute(chatId: string): BoundFeishuGroupRoute | undefined {
     if (!this.cloudDeployment) return undefined
+    const activeRev = this.cloudDeployment.currentActiveRevision()
+    if (!activeRev.ingressEnabled) return undefined
     return this.cloudDeployment.listBoundGroupRoutes().find(
       route => route.chatId === chatId
         && route.enabled
         && route.disabledAt === null
+        && route.projectCode === activeRev.projectCode
         && route.recipientPolicy === 'approved_snapshot_to_group'
         && route.groupReadable,
     )
@@ -1426,11 +1548,10 @@ export class RuntimePublicationService {
   }
 
   private cloudGrantKeysFor(route: BoundFeishuGroupRoute, revision?: DeploymentRevisionRecord): readonly string[] {
-    const allowlist = [
-      ...(revision?.manifest?.desiredAudience.readers ?? []),
-      ...(revision?.manifest?.desiredAudience.approvers ?? []),
-      ...route.approvers,
-    ]
+    const manifestAudience = revision?.manifest?.desiredAudience
+    const allowlist = manifestAudience !== undefined
+      ? [...manifestAudience.readers, ...manifestAudience.approvers]
+      : [...route.approvers]
     const keys = new Set<string>()
     for (const person of allowlist) {
       const key = formatPersonKey(person)
@@ -1474,11 +1595,10 @@ export class RuntimePublicationService {
       })
       if (role === 'absent') return false
     }
-    const allowlist = [
-      ...(revision?.manifest?.desiredAudience.readers ?? []),
-      ...(revision?.manifest?.desiredAudience.approvers ?? []),
-      ...route.approvers,
-    ]
+    const manifestAudience = revision?.manifest?.desiredAudience
+    const allowlist = manifestAudience !== undefined
+      ? [...manifestAudience.readers, ...manifestAudience.approvers]
+      : [...route.approvers]
     if (allowlist.length > 0) {
       return allowlist.some(candidate => (
         candidate.appId === person.appId
@@ -1610,15 +1730,24 @@ export class RuntimePublicationService {
           return Promise.resolve(true)
         }
         if (this.cloudDeployment !== undefined) {
+          const activeRev = this.cloudDeployment.currentActiveRevision()
+          if (!activeRev.ingressEnabled) return Promise.resolve(false)
           const routes = this.cloudDeployment.listBoundGroupRoutes().filter(
-            r => r.enabled && r.disabledAt === null && r.appId === person.appId && r.feishuTenantId === person.tenantId,
+            r => r.enabled
+              && r.disabledAt === null
+              && r.projectCode === activeRev.projectCode
+              && r.appId === person.appId
+              && r.feishuTenantId === person.tenantId,
           )
-          const isCloudApprover = routes.some(r => r.approvers.some(a => (
+          const activeApprovers = activeRev.manifest !== null
+            ? activeRev.manifest.desiredAudience.approvers
+            : routes.flatMap(r => r.approvers)
+          const isCloudApprover = routes.length > 0 && activeApprovers.some(a => (
             a.appId === person.appId
             && a.tenantId === person.tenantId
             && a.family === person.senderFamily
             && a.value === person.senderId
-          )))
+          ))
           if (isCloudApprover) {
             return Promise.resolve(this.activeContext.activeDmBindings.some(
               binding => binding.personKey === person.personKey && !this.isKnownGroupChat(binding.chatId),
@@ -1627,7 +1756,7 @@ export class RuntimePublicationService {
           return Promise.resolve(routes.some(route => this.isPersonAuthorizedForCloud(
             person,
             route,
-            this.cloudDeployment?.getRevision(route.revisionId),
+            activeRev,
           )))
         }
         return Promise.resolve(false)
@@ -1651,7 +1780,7 @@ export class RuntimePublicationService {
         return Promise.resolve(this.isPersonAuthorizedForCloud(
           requester,
           route,
-          this.cloudDeployment?.getRevision(route.revisionId) ?? this.cloudDeployment?.currentActiveRevision(),
+          this.cloudDeployment?.currentActiveRevision(),
         ))
       },
       hasManagerPublicationGrant: ({ manager, projectCode, destination }) => {
@@ -1680,7 +1809,11 @@ export class RuntimePublicationService {
             return Promise.resolve(false)
           }
         }
-        return Promise.resolve(route.approvers.some(approver => (
+        const activeRev = this.cloudDeployment?.currentActiveRevision()
+        const activeApprovers = activeRev?.manifest !== null && activeRev?.manifest !== undefined
+          ? activeRev.manifest.desiredAudience.approvers
+          : route.approvers
+        return Promise.resolve(activeApprovers.some(approver => (
           approver.appId === manager.appId
           && approver.tenantId === manager.tenantId
           && approver.family === manager.senderFamily
@@ -1723,6 +1856,8 @@ export class RuntimePublicationService {
           }) !== 'absent')
         }
         if (this.cloudDeployment !== undefined) {
+          const activeRev = this.cloudDeployment.currentActiveRevision()
+          if (!activeRev.ingressEnabled || activeRev.projectCode !== projectCode) return Promise.resolve(false)
           const route = this.cloudDeployment.listBoundGroupRoutes().find(
             r => (
               r.enabled
@@ -1736,7 +1871,7 @@ export class RuntimePublicationService {
           return Promise.resolve(this.isPersonAuthorizedForCloud(
             member,
             route,
-            this.cloudDeployment.getRevision(route.revisionId) ?? this.cloudDeployment.currentActiveRevision(),
+            activeRev,
           ))
         }
         return Promise.resolve(false)

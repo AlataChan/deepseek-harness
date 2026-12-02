@@ -387,6 +387,11 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
         ...(groupReadableFiles !== undefined ? { groupReadableFiles } : {}),
       })
     }
+    if (this.publication !== undefined) {
+      void this.publication.reconcileActiveCloudRevision().catch(() => {
+        // Publication reconciliation failures are isolated so active revision pointers remain applied.
+      })
+    }
   }
 
   /**

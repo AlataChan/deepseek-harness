@@ -27,6 +27,7 @@ import * as runtimePlugin from '@deepseek-ai/dsh-experimental-im-feishu/runtime'
 import * as ingressPlugin from '@deepseek-ai/dsh-experimental-im-feishu/ingress'
 import {
   encodeOperatorBindingKey,
+  RemoteResidentAdminClient,
   STANDING_TEAM_DEFINITIONS,
   TenantIpcClient,
   type VerifiedPerson,
@@ -40,6 +41,7 @@ import type {
   CloudGroupBindingConfirmResult,
   CloudInspectResult,
   CloudPreflightResult,
+  CloudReleaseOwnershipResult,
   CloudStageResult,
   PublishCandidate,
   ResidentAdminStatus,
@@ -262,6 +264,8 @@ describe('DesktopIm end-to-end cloud publishing vertical slice (real AssistantCa
     await linuxIngressCtx.plugin(Storage)
     linuxIngressCtx.provide('appExit', () => { throw new Error('Unexpected cloud ingress exit') })
     linuxIngressCtx.provide('appReady', { onReady: () => () => undefined })
+    let cloudWsCloses = 0
+    let cloudWsState: 'connected' | 'idle' = 'idle'
     await ingressPlugin.apply(linuxIngressCtx, {
       stateDirectory: linuxIngressDir,
       dispatchIntervalMs: 50,
@@ -301,9 +305,15 @@ describe('DesktopIm end-to-end cloud publishing vertical slice (real AssistantCa
       feishu: {
         clientFactory: {
           createWSClient: () => ({
-            start: () => Promise.resolve(),
-            close: () => undefined,
-            getConnectionStatus: () => ({ state: 'connected' }),
+            start: () => {
+              cloudWsState = 'connected'
+              return Promise.resolve()
+            },
+            close: () => {
+              cloudWsCloses++
+              cloudWsState = 'idle'
+            },
+            getConnectionStatus: () => ({ state: cloudWsState }),
           }),
           createEventDispatcher: () => cloudDispatcher,
         },
@@ -782,5 +792,370 @@ describe('DesktopIm end-to-end cloud publishing vertical slice (real AssistantCa
     expect(finalInspect.active.activeRevisionId).toBe('rev-1')
     expect(finalInspect.routes).toHaveLength(1)
     expect(finalInspect.routes[0]?.chatId).toBe(CLOUD_GROUP_CHAT_ID)
-  }, 25_000)
+    expect(finalInspect.feishuListener).toMatchObject({
+      verification: 'verified',
+      configuredAppId: OWNER.appId,
+      listenerState: 'active',
+      ingressEnabled: true,
+    })
+
+    // Republish rev-2 WITHOUT passing enableIngress (matching ResidentPublishPanel) -> preserves group & DM admission!
+    const repubAct = await invoke<CloudActivateResult>('activateCloudRelease', {
+      input: {
+        activationRequestId: 'desktop-repub-preserve-1',
+        revisionId: 'rev-2',
+        expectedActiveRevisionId: 'rev-1',
+      },
+    })
+    expect(repubAct.revision.ingressEnabled).toBe(true)
+    const afterRepubInspect = await invoke<CloudInspectResult>('inspectResidentService')
+    expect(afterRepubInspect.feishuListener.ingressEnabled).toBe(true)
+    expect(afterRepubInspect.routes[0]?.enabled).toBe(true)
+    expect(afterRepubInspect.routes[0]?.revisionId).toBe('rev-2')
+    expect(afterRepubInspect.routes[0]?.generation).toBe(repubAct.active.generation)
+
+    // Usable cloud shutdown & server-confirmed Feishu App-ID release back to Desktop!
+    const released = await invoke<CloudReleaseOwnershipResult>('releaseCloudFeishuOwnership', {
+      appId: OWNER.appId,
+      releaseRequestId: 'desktop-release-group-1',
+    })
+    expect(released.released).toBe(true)
+    expect(released.listenerStopped).toBe(true)
+    expect(released.status.transferredApps[OWNER.appId]).toBeUndefined()
+    expect(cloudWsCloses).toBeGreaterThanOrEqual(1)
+    expect(cloudWsState).toBe('idle')
+
+    const afterReleaseInspect = await invoke<CloudInspectResult>('inspectResidentService')
+    expect(afterReleaseInspect.feishuListener).toMatchObject({
+      verification: 'verified',
+      configuredAppId: OWNER.appId,
+      listenerState: 'stopped',
+      ingressEnabled: false,
+    })
+    expect(afterReleaseInspect.routes[0]?.enabled).toBe(false)
+    expect(afterReleaseInspect.routes[0]?.disabledAt).not.toBeNull()
+
+    // Now local Desktop Feishu listener re-enables cleanly without split-brain!
+    await expect(invoke('setEnabled', { channel: 'feishu', enabled: true })).resolves.toMatchObject({
+      channel: 'feishu',
+      enabled: true,
+    })
+  }, 30_000)
+
+  it('enforces fail-closed Desktop transfer hold for DM-only cloud ownership (zero group routes/challenges), stays blocked when cloud is unreachable, releases only on server-confirmed listener stop, and recovers across Desktop restart', async () => {
+    const root = await realpath(await mkdtemp(join(tmpdir(), 'dsh-desktop-dm-only-')))
+    const desktopPaths = {
+      settingsDir: join(root, 'desktop-im'),
+      credentialsPath: join(root, 'desktop-credentials.yaml'),
+      sessionsRoot: join(root, 'desktop-sessions'),
+      storagesRoot: join(root, 'desktop-storages'),
+    }
+    const linuxStateDir = join(root, 'linux-state')
+    const linuxIngressDir = join(root, 'linux-ingress')
+    const linuxSessionsDir = join(root, 'linux-sessions')
+    const linuxCwd = join(root, 'linux-cwd')
+    const linuxTenantSocket = join(root, 'tenant.sock')
+    const linuxRouteSocket = join(root, 'route.sock')
+    const workspaceDir = join(root, 'project-ws')
+    await Promise.all([
+      mkdir(desktopPaths.settingsDir, { recursive: true, mode: 0o700 }),
+      mkdir(desktopPaths.sessionsRoot, { recursive: true }),
+      mkdir(desktopPaths.storagesRoot, { recursive: true }),
+      mkdir(linuxStateDir, { recursive: true, mode: 0o700 }),
+      mkdir(linuxIngressDir, { recursive: true, mode: 0o700 }),
+      mkdir(linuxSessionsDir, { recursive: true }),
+      mkdir(linuxCwd, { recursive: true, mode: 0o700 }),
+      mkdir(workspaceDir, { recursive: true, mode: 0o700 }),
+    ])
+    await chmod(linuxStateDir, 0o700)
+    await chmod(linuxIngressDir, 0o700)
+    await chmod(linuxCwd, 0o700)
+    await writeFile(join(workspaceDir, 'guidelines.md'), '# DM-only guidelines\n')
+
+    const cert = await generateCert(root)
+    const DM_OWNER: VerifiedPerson = {
+      provider: 'feishu', appId: 'cli_dm_only_app', tenantId: 'org_dm_only', family: 'open_id', value: 'ou_dm_owner',
+    }
+    const DM_CHAT_ID = 'oc_dm_only_p2p'
+
+    let cloudWsState: 'connected' | 'idle' = 'idle'
+    let cloudWsStarts = 0
+    let cloudWsCloses = 0
+    const cloudDispatcher = new EventDispatcher({})
+
+    const linuxIngressCtx = new Context()
+    await linuxIngressCtx.plugin(Storage)
+    linuxIngressCtx.provide('appExit', () => { throw new Error('Unexpected DM-only ingress exit') })
+    linuxIngressCtx.provide('appReady', { onReady: () => () => undefined })
+    await ingressPlugin.apply(linuxIngressCtx, {
+      stateDirectory: linuxIngressDir,
+      dispatchIntervalMs: 60_000,
+      channel: {
+        kind: 'feishu',
+        appId: DM_OWNER.appId,
+        appSecret: 'dm-only-secret',
+      },
+      tenants: {
+        'tenant-dm-only': {
+          socketPath: linuxTenantSocket,
+          routeIpcSocketPath: linuxRouteSocket,
+          defaultOperatorId: 'op-dm-only',
+        },
+      },
+      operatorBindings: [{
+        bindingKey: encodeOperatorBindingKey('feishu', DM_OWNER.appId, DM_OWNER.tenantId, DM_CHAT_ID, DM_OWNER.value),
+        operatorId: 'op-dm-only',
+        provider: 'feishu',
+        appId: DM_OWNER.appId,
+        tenantId: DM_OWNER.tenantId,
+        chatId: DM_CHAT_ID,
+        senderId: DM_OWNER.value,
+        senderFamily: 'open_id',
+        verifiedChatType: 'p2p',
+        targetTenantId: 'tenant-dm-only',
+        authorizedAt: new Date().toISOString(),
+        revokedAt: null,
+      }],
+    }, {
+      clientFactory: (targetTenantId, endpoint) => new TenantIpcClient({
+        socketPath: endpoint.socketPath,
+        ingressId: 'dm-only-ingress',
+        targetTenantId,
+        workspaceId: linuxCwd,
+      }),
+      feishu: {
+        clientFactory: {
+          createWSClient: () => ({
+            start: () => {
+              cloudWsStarts++
+              cloudWsState = 'connected'
+              return Promise.resolve()
+            },
+            close: () => {
+              cloudWsCloses++
+              cloudWsState = 'idle'
+            },
+            getConnectionStatus: () => ({ state: cloudWsState }),
+          }),
+          createEventDispatcher: () => cloudDispatcher,
+        },
+        fetchFn: async () => new Response(JSON.stringify({ code: 0, msg: 'ok', data: {} }), { status: 200 }),
+      },
+    })
+
+    const bootLinuxRuntime = async (port = 0) => {
+      const ctx = new Context()
+      await mountAgentLoopTestDependencies(ctx)
+      await ctx.plugin(JsonlSessionPersistence, { root: linuxSessionsDir, compression: 'none' })
+      await ctx.plugin(AgentLoop, { agents: [] })
+      await ctx.plugin(Storage)
+      await ctx.plugin(runtimePlugin, {
+        tenantId: 'tenant-dm-only',
+        operatorIds: ['op-dm-only'],
+        stateDirectory: linuxStateDir,
+        cwd: linuxCwd,
+        socketPath: linuxTenantSocket,
+        resident: true,
+        modelSelection: ROUTE,
+        adminTls: {
+          host: '127.0.0.1',
+          port,
+          certPath: cert.certPath,
+          keyPath: cert.keyPath,
+          bootstrapSecret: 'dm-only-bootstrap-secret-123456',
+          bootstrapExpiresAt: new Date(Date.now() + 300_000).toISOString(),
+          authorizedProjects: ['proj-dm-only'],
+          availableModelRoutes: [ROUTE],
+          provisionedModelCredentialRefs: ['cred-dm-only'],
+          ingressRouteSocketPath: linuxRouteSocket,
+        },
+      })
+      return ctx
+    }
+
+    let linuxCtx = await bootLinuxRuntime(0)
+    const adminPort = linuxCtx.get('imAdminTlsAddress')!.port
+    const endpointUrl = `https://127.0.0.1:${adminPort}`
+
+    let desktop = await bootDesktopWithCatalog(desktopPaths)
+    cleanups.push(async () => {
+      await desktop.dispose().catch(() => undefined)
+      await linuxIngressCtx.fiber.dispose().catch(() => undefined)
+      await linuxCtx.fiber.dispose().catch(() => undefined)
+      await rm(root, { recursive: true, force: true })
+    })
+
+    const invoke = <T>(method: string, args: Record<string, unknown> = {}) =>
+      desktop.ctx.typertGateway.invoke({ namespace: 'desktopIm', method, args }) as Promise<T>
+
+    const emp = await desktop.catalog.createProfile({
+      name: 'DM 专属助理',
+      responsibility: '处理私聊问题',
+      instructions: '根据 guidelines.md 回答私聊提问。',
+      defaultModel: ROUTE,
+      capabilities: { allowedTools: ['read'] },
+    })
+
+    // Configure & enroll Desktop with Linux resident service, stage rev-1.
+    await invoke('configureResidentAdmin', {
+      input: { endpointUrl, caCertPem: cert.certPem, serverCertSha256: cert.sha256 },
+    })
+    await invoke('enrollResidentAdmin', {
+      input: { bootstrapSecret: 'dm-only-bootstrap-secret-123456', label: 'DM-Only Desktop' },
+    })
+    await invoke<CloudStageResult>('stageCloudRelease', {
+      input: {
+        uploadRequestId: 'dm-only-stage-1',
+        sourceKind: 'employee',
+        sourceId: emp.id,
+        workspaceDir,
+        selectedRelativePaths: ['guidelines.md'],
+        guidelinesFile: 'guidelines.md',
+        projectCode: 'proj-dm-only',
+        defaultModelRoute: ROUTE,
+        defaultModelCredentialRef: 'cred-dm-only',
+        desiredAudience: { dmMode: 'verified_grant_only', groupReadable: false, groupDeliveryPolicy: 'dm_only' },
+      },
+    })
+
+    // Enable local Desktop Feishu on DM_OWNER.appId, transfer ownership to cloud, and enable DM-only cloud admission (NO group route!).
+    await invoke('save', {
+      channel: 'feishu',
+      config: {
+        appId: DM_OWNER.appId,
+        tenantId: DM_OWNER.tenantId,
+        chatId: DM_CHAT_ID,
+        senderId: DM_OWNER.value,
+        cwd: workspaceDir,
+        provider: 'deepseek-official',
+        model: 'deepseek-chat',
+      },
+      secret: 'local-dm-only-secret',
+    })
+    await invoke('setEnabled', { channel: 'feishu', enabled: true })
+    const afterTransfer = await invoke<ResidentAdminStatus>('transferLocalFeishuOwnership', { appId: DM_OWNER.appId })
+    expect(afterTransfer.localFeishuEnabled).toBe(false)
+    expect(afterTransfer.transferredApps[DM_OWNER.appId]?.localStoppedConfirmedAt).toBeTruthy()
+
+    await invoke<CloudActivateResult>('activateCloudRelease', {
+      input: {
+        activationRequestId: 'dm-only-act-1',
+        revisionId: 'rev-1',
+        expectedActiveRevisionId: 'rev-0',
+        enableIngress: true,
+      },
+    })
+
+    // Confirm ZERO group routes & ZERO active challenges, yet cloud is listening for DMs!
+    const dmOnlyInspect = await invoke<CloudInspectResult>('inspectResidentService')
+    expect(dmOnlyInspect.routes).toHaveLength(0)
+    expect(dmOnlyInspect.activeChallenges).toHaveLength(0)
+    expect(dmOnlyInspect.feishuListener).toMatchObject({
+      verification: 'verified',
+      configuredAppId: DM_OWNER.appId,
+      listenerState: 'active',
+      ingressEnabled: true,
+    })
+
+    // Local Desktop MUST stay blocked for BOTH setEnabled AND beginPairing despite empty routes/activeChallenges!
+    await expect(invoke('setEnabled', { channel: 'feishu', enabled: true })).rejects.toMatchObject({
+      code: 'desktopIm/cloud-ownership-active',
+    })
+    await expect(invoke('beginPairing', {
+      channel: 'feishu',
+      input: { appId: DM_OWNER.appId, secret: 'local-dm-only-secret' },
+    })).rejects.toMatchObject({
+      code: 'desktopIm/cloud-ownership-active',
+    })
+
+    // Unreachable cloud: release fails AND transfer hold remains intact (never clears on network outage!).
+    await linuxCtx.fiber.dispose()
+    await expect(invoke('releaseCloudFeishuOwnership', { appId: DM_OWNER.appId })).rejects.toThrow()
+    await expect(invoke('setEnabled', { channel: 'feishu', enabled: true })).rejects.toMatchObject({
+      code: 'desktopIm/cloud-ownership-active',
+    })
+    const statusWhileOffline = await invoke<ResidentAdminStatus>('getResidentAdminStatus')
+    expect(statusWhileOffline.transferredApps[DM_OWNER.appId]).toBeDefined()
+
+    // Bring Linux runtime back on the same port -> call real public Desktop releaseCloudFeishuOwnership -> server stops WS!
+    linuxCtx = await bootLinuxRuntime(adminPort)
+    const releasedDm = await invoke<CloudReleaseOwnershipResult>('releaseCloudFeishuOwnership', {
+      appId: DM_OWNER.appId,
+      releaseRequestId: 'dm-only-release-1',
+    })
+    expect(releasedDm.released).toBe(true)
+    expect(releasedDm.listenerStopped).toBe(true)
+    expect(releasedDm.status.transferredApps[DM_OWNER.appId]).toBeUndefined()
+    expect(cloudWsCloses).toBeGreaterThanOrEqual(1)
+    expect(cloudWsState).toBe('idle')
+
+    // Local Desktop now re-enables cleanly!
+    await expect(invoke('setEnabled', { channel: 'feishu', enabled: true })).resolves.toMatchObject({
+      channel: 'feishu',
+      enabled: true,
+    })
+
+    // Crash/restart recovery test: transfer back to cloud, re-enable DM ingress, release directly on server
+    // (simulating Desktop crashing before clearing resident-admin.json), restart Desktop -> assertLocalListenerAllowed
+    // verifies durable server release and clears the stale local hold cleanly!
+    await invoke('transferLocalFeishuOwnership', { appId: DM_OWNER.appId })
+    const startsBeforeResume = cloudWsStarts
+    await invoke<CloudStageResult>('stageCloudRelease', {
+      input: {
+        uploadRequestId: 'dm-only-stage-2',
+        sourceKind: 'employee',
+        sourceId: emp.id,
+        workspaceDir,
+        selectedRelativePaths: ['guidelines.md'],
+        guidelinesFile: 'guidelines.md',
+        projectCode: 'proj-dm-only',
+        defaultModelRoute: ROUTE,
+        defaultModelCredentialRef: 'cred-dm-only',
+        desiredAudience: { dmMode: 'verified_grant_only', groupReadable: false, groupDeliveryPolicy: 'dm_only' },
+      },
+    })
+    await invoke<CloudActivateResult>('activateCloudRelease', {
+      input: {
+        activationRequestId: 'dm-only-act-2',
+        revisionId: 'rev-2',
+        expectedActiveRevisionId: 'rev-1',
+        enableIngress: true,
+      },
+    })
+    expect(cloudWsStarts).toBe(startsBeforeResume + 1)
+    expect(cloudWsState).toBe('connected')
+
+    // Release on server out-of-band (leaving Desktop's resident-admin.json with transferredApps still populated).
+    const secondaryBootstrap = 'dm-only-recovery-bootstrap-123456'
+    await linuxCtx.get('imCloudDeployment')!.reissueBootstrapSecret(
+      secondaryBootstrap,
+      new Date(Date.now() + 60_000).toISOString(),
+      ['proj-dm-only'],
+    )
+    const directClient = new RemoteResidentAdminClient({
+      endpointUrl,
+      caCertPem: cert.certPem,
+      serverCertSha256: cert.sha256,
+    })
+    const directEnrolled = await directClient.enroll({ bootstrapSecret: secondaryBootstrap })
+    await directClient.releaseFeishuApp(directEnrolled.adminToken, {
+      releaseRequestId: 'dm-only-crash-release-2',
+      appId: DM_OWNER.appId,
+      expectedActiveRevisionId: 'rev-2',
+    })
+    expect(cloudWsState).toBe('idle')
+
+    // Restart Desktop -> local stays off until explicitly enabled, then recovers cleanly via live server confirmation!
+    await desktop.dispose()
+    desktop = await bootDesktopWithCatalog(desktopPaths)
+    const statusAfterRestart = await invoke<ResidentAdminStatus>('getResidentAdminStatus')
+    expect(statusAfterRestart.localFeishuEnabled).toBe(false)
+    expect(statusAfterRestart.transferredApps[DM_OWNER.appId]).toBeDefined()
+    await expect(invoke('setEnabled', { channel: 'feishu', enabled: true })).resolves.toMatchObject({
+      channel: 'feishu',
+      enabled: true,
+    })
+    const statusAfterRecover = await invoke<ResidentAdminStatus>('getResidentAdminStatus')
+    expect(statusAfterRecover.transferredApps[DM_OWNER.appId]).toBeUndefined()
+  }, 35_000)
 })

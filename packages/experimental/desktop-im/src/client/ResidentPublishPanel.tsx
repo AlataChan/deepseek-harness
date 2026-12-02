@@ -16,6 +16,7 @@ import type {
   CloudInspectResult,
   CloudPreflightInput,
   CloudPreflightResult,
+  CloudReleaseOwnershipResult,
   CloudRollbackInput,
   CloudStageInput,
   CloudStageResult,
@@ -47,6 +48,7 @@ export interface ResidentCloudActions {
   rollback(this: void, input: CloudRollbackInput): Promise<CloudActivateResult>
   inspect(this: void): Promise<CloudInspectResult>
   transferLocalOwnership(this: void, appId: string): Promise<ResidentAdminStatus>
+  releaseCloudOwnership(this: void, appId: string, releaseRequestId?: string): Promise<CloudReleaseOwnershipResult>
   beginGroupBinding(this: void, input: CloudGroupBindingBeginInput): Promise<CloudGroupBindingBeginResult>
   getGroupBindingStatus(this: void, challengeId: string): Promise<CloudGroupChallengeClient>
   confirmGroupBinding(this: void, input: CloudGroupBindingConfirmInput): Promise<CloudGroupBindingConfirmResult>
@@ -178,6 +180,21 @@ export function ResidentPublishPanel({ actions, t }: {
     && (status.localFeishuEnabled || status.localFeishuPairingActive)
 
   const activeRevisionId = inspectData?.active.activeRevisionId ?? null
+  const activeRevisionRecord = inspectData?.revisions.find(rev => rev.revisionId === activeRevisionId) ?? null
+  const hasActiveCloudAdmission = activeRevisionRecord?.ingressEnabled === true
+    || (inspectData?.routes.some(route => route.enabled && route.disabledAt === null) ?? false)
+  const releaseTargetAppId = bindingAppId.trim()
+    || inspectData?.routes.find(route => route.enabled && route.disabledAt === null)?.appId
+    || inspectData?.feishuListener.configuredAppId
+    || Object.keys(status?.transferredApps ?? {})[0]
+    || ''
+  const cloudListenerKey: ImLocaleKey | null = inspectData === null
+    ? null
+    : inspectData.feishuListener.verification !== 'verified'
+      ? 'cloudListenerUnreachable'
+      : inspectData.feishuListener.listenerState === 'active'
+        ? 'cloudListenerActive'
+        : 'cloudListenerStopped'
   const rollbackTargets = (inspectData?.revisions ?? []).filter(
     rev => rev.revisionId !== activeRevisionId && (rev.status === 'superseded' || rev.status === 'staged'),
   )
@@ -509,7 +526,6 @@ export function ResidentPublishPanel({ actions, t }: {
                   await actions.activate({
                     revisionId: stagedResult.revision.revisionId,
                     expectedActiveRevisionId: activeRevisionId,
-                    enableIngress: false,
                   })
                   setInspectData(await actions.inspect())
                   setNotice(t('cloudActionSuccess'))
@@ -521,7 +537,7 @@ export function ResidentPublishPanel({ actions, t }: {
           </div>
         </div>
 
-        <small className={css.hint}>{t('cloudIngressDisabledNotice')}</small>
+        <small className={css.hint}>{t(hasActiveCloudAdmission ? 'cloudIngressPreservedNotice' : 'cloudIngressDisabledNotice')}</small>
 
         {preflightResult && (
           <div className={css.panel} role="status">
@@ -600,6 +616,9 @@ export function ResidentPublishPanel({ actions, t }: {
         {bindingAppId.trim() !== '' && (
           <p role="status">{t(localOwnsBindingApp ? 'cloudOwnershipLocalActive' : 'cloudOwnershipLocalStopped')}</p>
         )}
+        {cloudListenerKey !== null && (
+          <p role="status">{t(cloudListenerKey)}</p>
+        )}
         <div className={css.fields}>
           <div className={css.field}>
             <label htmlFor={`${id}-bindAppId`}>{t('cloudBindingAppId')}</label>
@@ -672,6 +691,24 @@ export function ResidentPublishPanel({ actions, t }: {
                 }}
               >
                 {t('cloudTransferOwnership')}
+              </button>
+            )}
+            {status?.enrolled && releaseTargetAppId !== '' && (
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => {
+                  void runAction(async () => {
+                    const released = await actions.releaseCloudOwnership(releaseTargetAppId)
+                    setStatus(released.status)
+                    setActiveChallenge(null)
+                    setChallengeCode(null)
+                    setInspectData(await actions.inspect())
+                    setNotice(t('cloudReleaseSuccess'))
+                  })
+                }}
+              >
+                {t('cloudReleaseOwnership')}
               </button>
             )}
             <button
@@ -794,7 +831,7 @@ export function ResidentPublishPanel({ actions, t }: {
             <ul className={css.issueList}>
               {inspectData.routes.map(route => (
                 <li key={route.routeId}>
-                  {`${route.appId} / ${route.chatId} → ${route.revisionId} (${route.recipientPolicy})`}
+                  {`${route.appId} / ${route.chatId} → ${route.revisionId} (${route.recipientPolicy}${route.enabled && route.disabledAt === null ? '' : `, ${t('cloudRouteDisabled')}`})`}
                 </li>
               ))}
             </ul>

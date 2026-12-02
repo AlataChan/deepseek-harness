@@ -201,6 +201,15 @@ Remote service with two independently owned channel controllers.
 @Remote async transferLocalFeishuOwnership(appId: string): Promise<ResidentAdminStatus>
 
 /**
+ * Shut down cloud task admission and obtain server-confirmed Feishu WebSocket listener stop
+ * for `appId`, releasing the local Desktop transfer hold only after the server confirms stop.
+ * @param appId - Feishu App ID to release from cloud back to local Desktop.
+ * @param releaseRequestId - Optional persistent idempotency request ID for retry recovery.
+ * @returns Confirmed server listener stop metadata and updated resident administration status.
+ */
+@Remote async releaseCloudFeishuOwnership(appId: string, releaseRequestId?: string): Promise<CloudReleaseOwnershipResult>
+
+/**
  * Start a short-lived single-use guided Feishu group binding challenge on Linux after verifying
  * no local listener actively owns the same App ID.
  * @param input - App ID, project code, target revision ID, authorized Feishu sender, and optional TTL.

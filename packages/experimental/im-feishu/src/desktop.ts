@@ -86,8 +86,10 @@ export type {
   ActiveDeploymentState,
   BoundFeishuGroupRoute,
   CloudAuditLogEntry,
+  CloudFeishuListenerSnapshot,
   DeploymentRevisionRecord,
   RedactedGroupBindingChallenge,
+  ReleasedFeishuAppRecord,
 } from './cloud-deployment-store.ts'
 export type { VerifiedPerson } from './person-identity.ts'
 export type { NormalizedFeishuCardAction } from './feishu-normalizer.ts'

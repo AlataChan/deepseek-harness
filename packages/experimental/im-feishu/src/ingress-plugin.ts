@@ -441,6 +441,21 @@ export async function apply(ctx: Context, rawConfig: IngressPluginRawConfig,
     })
     transport = builtTransport.transport
     feishuChannel = builtTransport.feishuChannel
+    const configuredFeishuAppId = config.channel?.kind === 'feishu' ? config.channel.appId : null
+    deploymentRouteStore.setFeishuListenerHooks({
+      configuredAppId: configuredFeishuAppId,
+      getListenerState: () => (feishuChannel ? feishuChannel.getListenerState() : 'not_configured'),
+      suspendFeishuApp: async (appId) => {
+        if (configuredFeishuAppId !== appId || !feishuChannel) return
+        await feishuChannel.suspendListener()
+      },
+      resumeFeishuApp: async (appId) => {
+        if (configuredFeishuAppId !== appId || !feishuChannel) return
+        if (feishuChannel.getListenerState() === 'stopped') {
+          await feishuChannel.resumeListener()
+        }
+      },
+    })
     const sender = builtTransport.sender
     if (!sender) throw new Error('No configured platform reply sender')
     const { projectGroup, audienceLookup, privateDmVerifier } = builtTransport
@@ -606,7 +621,11 @@ export async function apply(ctx: Context, rawConfig: IngressPluginRawConfig,
       })
     }
     ctx.provide('imIngress', ingress)
-    await transport?.start()
+    if (configuredFeishuAppId !== null && feishuChannel && deploymentRouteStore.isFeishuAppReleased(configuredFeishuAppId)) {
+      feishuChannel.suspendWithoutStarting()
+    } else {
+      await transport?.start()
+    }
     const service = ingress
     if (config.dispatchIntervalMs > 0 && appReady && appExit) {
       const noticePoller = ownerNoticesService
