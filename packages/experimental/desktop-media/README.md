@@ -9,9 +9,9 @@ English | [中文](README.zh.md)
 
 ## Summary
 
-`desktop-media` is the private desktop overlay for conversation-driven media: the Host half registers MiniMax and Seedance media tools, a `media` job producer, session events/projection, and catalogues under `$DSH_HOME/media`, while the Client half occupies the composer, tool-view, sidebar-footer, overlay, and settings-footer slots. No media runtime is bundled; composition fails only when the user-installed FFmpeg or a required encoder is absent. The desktop profile seed installs it; official `dsh-desktop-app` and `PROFILE_TEMPLATES.desktop` do not name it.
+The desktop profile seed installs this private media overlay. Its Host registers MiniMax and Seedance tools, media jobs, session events and catalogues under `$DSH_HOME/media`. Its Client adds composer shortcuts, tool cards, the workbench and provider settings.
 
-The desktop **Make video** entry loads the bundled short-video story gates and conversation media skills. Script and storyboard planning use the conversation model. Paid video generation uses a MiniMax key and starts after the user approves the proposal. Local composition uses the separately installed media runtime.
+**Make video** loads the bundled story and conversation media skills. The conversation model plans scripts and storyboards. Paid generation requires provider credentials and user approval. Local composition requires a separately installed FFmpeg runtime with the necessary encoders.
 
 ## Table of Contents
 

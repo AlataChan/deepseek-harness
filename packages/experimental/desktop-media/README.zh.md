@@ -9,9 +9,9 @@ kind: "package-bundle"
 
 ## 概述
 
-`desktop-media` 是会话驱动的私有桌面媒体 overlay：Host 半面注册 MiniMax 和 Seedance 媒体工具、`media` 任务生产者、会话事件/投影以及 `$DSH_HOME/media` 下的目录，Client 半面占用 composer、tool-view、sidebar-footer、overlay 与 settings-footer 孔位。DMG 不随包媒体运行时；只有用户自装的 FFmpeg 或必需编码器缺失时，合成才会失败。桌面 profile 种子会安装本包；官方 `dsh-desktop-app` 与 `PROFILE_TEMPLATES.desktop` 不点名它。
+桌面配置种子安装此私有媒体扩展。Host 注册 MiniMax 和 Seedance 工具、媒体任务、会话事件，以及 `$DSH_HOME/media` 下的媒体目录。Client 提供输入框快捷入口、工具卡片、视频工作台和服务商设置。
 
-桌面「做视频」入口加载内置的短视频叙事五关和会话媒体技能。脚本和分镜使用当前会话模型。付费生成使用 MiniMax 密钥，需用户确认提案后开始。本地合成使用独立安装的媒体运行时。
+「做视频」加载内置的短视频叙事和会话媒体技能。当前会话模型负责脚本与分镜。付费生成需要服务商凭据和用户确认。本地合成需要另行安装 FFmpeg 及所需编码器。
 
 ## 目录
 
