@@ -22,6 +22,20 @@ afterEach(async () => {
 })
 
 describe('verify-desktop-cua-hygiene', () => {
+  it.each([
+    ['AGPL-3.0-only AND (MIT OR Apache-2.0)', 1],
+    ['(MIT OR Apache-2.0) AND GPL-3.0-only', 1],
+    ['MIT OR (AGPL-3.0-only AND BSD-3-Clause)', 0],
+    ['(MIT OR AGPL-3.0-only', 1],
+  ])('checks all obligations for %s', async (license, expectedViolations) => {
+    const dir = await mkdtemp(join(tmpdir(), 'cua-spdx-'))
+    tempDirs.push(dir)
+    const pkg = join(dir, 'profile-plugins', 'sample')
+    await mkdir(pkg, { recursive: true })
+    await writeFile(join(pkg, 'package.json'), JSON.stringify({ name: 'sample', license }))
+    expect(scanDesktopCuaHygiene(dir).violations).toHaveLength(Number(expectedViolations))
+  })
+
   it('passes a clean desktop resources tree and allows dual MIT OR GPL-3.0 SPDX expressions', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'cua-hygiene-ok-'))
     tempDirs.push(dir)

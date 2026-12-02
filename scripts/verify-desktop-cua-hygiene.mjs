@@ -11,6 +11,7 @@
  *    with default `--max-delta-bytes 15000000`).
  */
 
+import { isPermissive } from './permissive-license.mjs'
 import { createHash } from 'node:crypto'
 import { lstatSync, readdirSync, readFileSync, statSync } from 'node:fs'
 import { join, resolve } from 'node:path'
@@ -121,12 +122,8 @@ function inspectManifest(manifestPath, violations) {
   }
 
   const licenseText = extractLicenseField(parsed.license)
-  if (licenseText && FORBIDDEN_LICENSE_PATTERN.test(licenseText)) {
-    // Allow dual-licensed SPDX expressions such as "MIT OR GPL-3.0" or "(MPL-2.0 OR Apache-2.0)" when permissive alternative is present.
-    const hasPermissiveOr = /\bOR\b/u.test(licenseText) && /\b(?:MIT|ISC|BSD|Apache-2\.0|0BSD|Unlicense)\b/u.test(licenseText)
-    if (!hasPermissiveOr) {
-      violations.push(`[copyleft-license] ${pkgName || manifestPath} declares disallowed license "${licenseText}"`)
-    }
+  if (FORBIDDEN_LICENSE_PATTERN.test(licenseText) && !isPermissive(licenseText)) {
+    violations.push(`[copyleft-license] ${pkgName || manifestPath} declares disallowed license "${licenseText}"`)
   }
 
   for (const depSection of ['dependencies', 'optionalDependencies']) {
@@ -167,10 +164,11 @@ function verifyStagedCuaTree(resourcesDir, platform, violations) {
     'native',
   )
   const pinFile = join(nativeDir, 'CUA_PIN.json')
+  const componentNotices = join(nativeDir, 'CUA_COMPONENT_NOTICES')
   const licenseFile = join(nativeDir, 'CUA_LICENSE')
   const skillFile = join(nativeDir, 'skills', 'cua-driver', 'SKILL.md')
 
-  for (const required of [pinFile, licenseFile, skillFile]) {
+  for (const required of [pinFile, licenseFile, componentNotices, skillFile]) {
     if (!isNonEmptyFile(required)) {
       violations.push(`[missing-cua-asset] missing or empty ${required}`)
     }
@@ -185,6 +183,11 @@ function verifyStagedCuaTree(resourcesDir, platform, violations) {
     return
   }
 
+  if (!pin?.componentNotices?.sha256 || !pin?.componentNotices?.bytes) {
+    violations.push('[invalid-cua-pin] Missing component notice digest or size')
+  } else if (isNonEmptyFile(componentNotices)) {
+    checkSha256(componentNotices, pin.componentNotices.sha256, pin.componentNotices.bytes, violations)
+  }
   if (isNonEmptyFile(licenseFile)) {
     checkSha256(licenseFile, pin?.license?.sha256, pin?.license?.bytes, violations)
   }

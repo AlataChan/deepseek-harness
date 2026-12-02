@@ -44,5 +44,9 @@
   "skill": {
     "bytes": 4188,
     "sha256": "792eea3339ddd20b58d6a760ae12930f1259b6b21b647cb6b3b1ee8afab0ad07"
+  },
+  "componentNotices": {
+    "bytes": 937922,
+    "sha256": "d90d6c1019f91646d77f247cacc4a5786a8ca4f23efd3a75f9afde7cefbcecd0"
   }
 }

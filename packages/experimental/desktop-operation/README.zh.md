@@ -29,7 +29,7 @@ kind: "package-bundle"
 
 两个后端共用同一把以 `<appDataDirectory>/agent-desktop.lock` 为根的排他桌面租约（POSIX 上为 `flock`，Windows 上为排他命名管道加 Win32 Job 启动器文件锁）。在 `agent-desktop` 后端下，监督进程通过 stdio fd 3 传递锁描述符，并把 `AGENT_DESKTOP_HOME` 设为 `<appDataDirectory>/agent-desktop`。在 `cua-driver` 后端下，监督进程在 macOS 上拉起 `cua-driver mcp --direct`，或在 Windows 上通过 `desktop-operation-win32-launcher.exe`（启用 `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`、禁止脱离 Job 并携带 `CREATE_NO_WINDOW`）托管 `cua-driver.exe mcp`，同时关闭 Cua 遥测并把 `CUA_DRIVER_RS_HOME` 设为 `<appDataDirectory>/cua-driver`。第二个监督进程在拉起子进程前以退出码 2 结束，并写出 `desktop-operation: shared desktop lease is held`。适配器不修改 `HOME`。
 
-固定的 `agent-desktop`（`PIN.json`）与独立 `cua-driver`（`CUA_PIN.json`）产物、许可证和技能均离线放入已播种插件的 `native/` 目录。`scripts/build-dmg.sh` 和 `scripts/build-exe.mjs` 核对归档 SHA-256 摘要，写入单架构二进制，在 codesign 之前运行 `verify-agent-desktop-digest.ts --unsigned` 与 `verify-cua-driver-digest.ts --unsigned`，并通过 `verify-desktop-cua-hygiene.mjs` 拒绝 `cua-perception` 及任何 AGPL 包。本包不会在运行时下载发行包，也不在进程内依赖 `@trycua/cua-driver`。
+固定的 `agent-desktop`（`PIN.json`）与独立 `cua-driver`（`CUA_PIN.json`）产物、许可证和技能均离线放入已播种插件的 `native/` 目录。`scripts/build-dmg.sh` 和 `scripts/build-exe.mjs` 核对归档 SHA-256 摘要，写入单架构二进制，在 codesign 之前运行 `verify-agent-desktop-digest.ts --unsigned` 与 `verify-cua-driver-digest.ts --unsigned`，并通过 `verify-desktop-cua-hygiene.mjs` 拒绝 `cua-perception` 及任何 AGPL 包。本包不会在运行时下载发行包，也不在进程内依赖 `@trycua/cua-driver`。 随包提供的[组件许可声明](native/CUA_COMPONENT_NOTICES)列出固定版本的 Rust 依赖和 MPL-2.0 组件对应版本的源码地址。
 
 <a id="config"></a>
 ## 配置

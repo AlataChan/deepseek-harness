@@ -22,6 +22,7 @@ export async function verifyCuaDriverAssets(options: {
 }): Promise<void> {
   const nativeDir = join(options.root, 'native')
   const pin = await readCuaPin(join(nativeDir, 'CUA_PIN.json'))
+  await expectDigest(join(nativeDir, 'CUA_COMPONENT_NOTICES'), pin.componentNotices)
   await expectDigest(join(nativeDir, 'CUA_LICENSE'), pin.license)
   await expectDigest(join(nativeDir, 'skills', 'cua-driver', 'SKILL.md'), pin.skill)
 

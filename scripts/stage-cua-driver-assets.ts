@@ -29,6 +29,7 @@ interface DigestEntry {
 interface CuaPinManifest {
   readonly archives: Readonly<Record<'darwin-universal' | 'win32-x64', DigestEntry>>
   readonly binaries: Readonly<Record<CuaStageTarget, DigestEntry & { readonly filename: string }>>
+  readonly componentNotices: DigestEntry
   readonly license: DigestEntry
   readonly skill: DigestEntry
 }
@@ -63,6 +64,7 @@ export async function readCuaPin(pinPath: string): Promise<CuaPinManifest> {
       'darwin-x64': parseBinaryDigest(binaries['darwin-x64'], 'binaries.darwin-x64'),
       'win32-x64': parseBinaryDigest(binaries['win32-x64'], 'binaries.win32-x64'),
     },
+    componentNotices: parseDigest(record.componentNotices, 'componentNotices'),
     license: parseDigest(record.license, 'license'),
     skill: parseDigest(record.skill, 'skill'),
   }
@@ -178,6 +180,7 @@ export async function stageCuaDriverAssets(options: {
     }
 
     await copyFile(join(options.packageRoot, 'native', 'CUA_LICENSE'), join(nativeDir, 'CUA_LICENSE'))
+    await copyFile(join(options.packageRoot, 'native', 'CUA_COMPONENT_NOTICES'), join(nativeDir, 'CUA_COMPONENT_NOTICES'))
     await copyFile(pinPath, join(nativeDir, 'CUA_PIN.json'))
     await copyFile(
       join(options.packageRoot, 'native', 'skills', 'cua-driver', 'SKILL.md'),

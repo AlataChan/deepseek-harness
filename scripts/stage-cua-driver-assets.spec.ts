@@ -44,6 +44,7 @@ describe('stage-cua-driver-assets and verify-cua-driver-digest', () => {
     const fakePkg = join(dir, 'pkg')
     await mkdir(join(fakePkg, 'native/skills/cua-driver'), { recursive: true })
     const licenseBuf = Buffer.from('MIT License\n')
+    const noticesBuf = Buffer.from('MPL-2.0 component source locations\n')
     const skillBuf = Buffer.from('---\nname: cua-driver\n---\n')
     const binBuf = Buffer.from('standalone-cua-driver-binary-payload')
 
@@ -100,9 +101,11 @@ describe('stage-cua-driver-assets and verify-cua-driver-digest', () => {
           sha256: sha256Buffer(binBuf),
         },
       },
+      componentNotices: { bytes: noticesBuf.length, sha256: sha256Buffer(noticesBuf) },
       license: { bytes: licenseBuf.length, sha256: sha256Buffer(licenseBuf) },
       skill: { bytes: skillBuf.length, sha256: sha256Buffer(skillBuf) },
     }
+    await writeFile(join(fakePkg, 'native/CUA_COMPONENT_NOTICES'), noticesBuf)
     await writeFile(join(fakePkg, 'native/CUA_LICENSE'), licenseBuf)
     await writeFile(join(fakePkg, 'native/skills/cua-driver/SKILL.md'), skillBuf)
     await writeFile(join(fakePkg, 'native/CUA_PIN.json'), JSON.stringify(pinJson, null, 2))
@@ -124,7 +127,7 @@ describe('stage-cua-driver-assets and verify-cua-driver-digest', () => {
     ).rejects.toThrow(/digest mismatch/)
     expect(existsSync(destBad)).toBe(false)
 
-    // 2. Valid archive stages ONLY cua-driver + CUA_LICENSE + CUA_PIN.json + SKILL.md!
+    // The composite archive also contains native SDK helpers that the desktop preset excludes.
     const destOk = join(dir, 'dest-ok')
     await stageCuaDriverAssets({
       archive: tarGz,
@@ -142,6 +145,14 @@ describe('stage-cua-driver-assets and verify-cua-driver-digest', () => {
     await expect(
       verifyCuaDriverAssets({ root: destOk, target: 'darwin-universal', signed: true }),
     ).rejects.toThrow(/refusing to compare signed Mach-O bytes/)
+
+    const noticePath = join(destOk, 'native/CUA_COMPONENT_NOTICES')
+    expect(await readFile(noticePath)).toEqual(noticesBuf)
+    await writeFile(noticePath, Buffer.alloc(noticesBuf.length))
+    await expect(
+      verifyCuaDriverAssets({ root: destOk, target: 'darwin-universal', signed: false }),
+    ).rejects.toThrow(/CUA_COMPONENT_NOTICES digest mismatch/)
+    await writeFile(noticePath, noticesBuf)
 
     // 4. Tampering with staged SKILL.md fails verifyCuaDriverAssets!
     await writeFile(join(destOk, 'native/skills/cua-driver/SKILL.md'), 'tampered')

@@ -297,7 +297,7 @@ The [shared runtime lock](scripts/primary-runtime/lock.json) records each distri
 
 ## Desktop standalone runtimes
 
-The optional `desktop-operation` desktop preset stages digest-pinned standalone out-of-process binaries from [`PIN.json`](packages/experimental/desktop-operation/native/PIN.json) and [`CUA_PIN.json`](packages/experimental/desktop-operation/native/CUA_PIN.json) during installer assembly without embedding in-process native addons or perception weights.
+The optional `desktop-operation` desktop preset stages digest-pinned standalone out-of-process binaries from [`PIN.json`](packages/experimental/desktop-operation/native/PIN.json) and [`CUA_PIN.json`](packages/experimental/desktop-operation/native/CUA_PIN.json) during installer assembly without embedding in-process native addons or perception weights. The [Cua component notices](packages/experimental/desktop-operation/native/CUA_COMPONENT_NOTICES) include the pinned Rust dependency inventory, license texts and versioned source locations for MPL-2.0 components.
 
 | Runtime | Locked version | License | License text |
 | --- | --- | --- | --- |

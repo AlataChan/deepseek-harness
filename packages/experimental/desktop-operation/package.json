@@ -36,6 +36,7 @@
     "native/LICENSE",
     "native/PIN.json",
     "native/CUA_LICENSE",
+    "native/CUA_COMPONENT_NOTICES",
     "native/CUA_PIN.json",
     "native/skills/**",
     "lib/types/**/*.d.ts"
