@@ -376,6 +376,11 @@ export default class DesktopIm extends TypertRemoteService {
   @Remote
   async save(channel: ImChannel, config: ConnectionConfig, secret: string): Promise<ImSnapshot> {
     await this.ensureReady()
+    if (channel === 'feishu') {
+      return this.cloudPublishStore.runWithLocalFeishuStateLock(
+        () => this.controller('feishu').save(config, secret),
+      )
+    }
     return this.controller(channel).save(config, secret)
   }
 
@@ -387,10 +392,14 @@ export default class DesktopIm extends TypertRemoteService {
   @Remote
   async setEnabled(channel: ImChannel, enabled: boolean): Promise<ImSnapshot> {
     await this.ensureReady()
-    if (channel === 'feishu' && enabled) {
-      return this.cloudPublishStore.runWithLocalFeishuListenerAllowed(
-        async () => (await this.controller('feishu').snapshot()).config?.appId,
-        () => this.controller('feishu').setEnabled(true),
+    if (channel === 'feishu') {
+      if (enabled) {
+        return this.cloudPublishStore.runWithLocalFeishuListenerGuard(
+          authorizeAppId => this.controller('feishu').setEnabled(enabled, { authorizeAppId }),
+        )
+      }
+      return this.cloudPublishStore.runWithLocalFeishuStateLock(
+        () => this.controller('feishu').setEnabled(enabled),
       )
     }
     return this.controller(channel).setEnabled(enabled)
@@ -405,9 +414,8 @@ export default class DesktopIm extends TypertRemoteService {
   async test(channel: ImChannel): Promise<ImSnapshot> {
     await this.ensureReady()
     if (channel === 'feishu') {
-      return this.cloudPublishStore.runWithLocalFeishuListenerAllowed(
-        async () => (await this.controller('feishu').snapshot()).config?.appId,
-        () => this.controller('feishu').test(),
+      return this.cloudPublishStore.runWithLocalFeishuListenerGuard(
+        authorizeAppId => this.controller('feishu').test({ authorizeAppId }),
       )
     }
     return this.controller(channel).test()
@@ -424,9 +432,8 @@ export default class DesktopIm extends TypertRemoteService {
   async beginPairing(channel: ImChannel, input: BeginPairingInput): Promise<ImSnapshot> {
     await this.ensureReady()
     if (channel === 'feishu') {
-      return this.cloudPublishStore.runWithLocalFeishuListenerAllowed(
-        () => Promise.resolve(input.appId),
-        () => this.controller('feishu').beginPairing(input),
+      return this.cloudPublishStore.runWithLocalFeishuListenerGuard(
+        authorizeAppId => this.controller('feishu').beginPairing(input, { authorizeAppId }),
       )
     }
     return this.controller(channel).beginPairing(input)
@@ -441,6 +448,11 @@ export default class DesktopIm extends TypertRemoteService {
   @Remote
   async cancelPairing(channel: ImChannel, attemptId?: string): Promise<ImSnapshot> {
     await this.ensureReady()
+    if (channel === 'feishu') {
+      return this.cloudPublishStore.runWithLocalFeishuStateLock(
+        () => this.controller('feishu').cancelPairing(attemptId),
+      )
+    }
     return this.controller(channel).cancelPairing(attemptId)
   }
 
@@ -454,6 +466,11 @@ export default class DesktopIm extends TypertRemoteService {
   @Remote
   async confirmPairing(channel: ImChannel, input: ConfirmPairingInput): Promise<ImSnapshot> {
     await this.ensureReady()
+    if (channel === 'feishu') {
+      return this.cloudPublishStore.runWithLocalFeishuStateLock(
+        () => this.controller('feishu').confirmPairing(input),
+      )
+    }
     return this.controller(channel).confirmPairing(input)
   }
 

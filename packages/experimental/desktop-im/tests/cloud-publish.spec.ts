@@ -35,7 +35,7 @@ import {
 } from '@deepseek-ai/dsh-experimental-im-feishu'
 import type { DesktopImTransportDependencies } from '@deepseek-ai/dsh-experimental-im-feishu/desktop'
 import { afterEach, describe, expect, it } from 'vitest'
-import DesktopIm from '../src/index.ts'
+import DesktopIm, { type ImSnapshot } from '../src/index.ts'
 import type {
   CloudActivateResult,
   CloudGroupBindingBeginResult,
@@ -59,12 +59,16 @@ class KeylessFixtureAdapter extends LlmAdapter {
   }
 }
 
-function fakeFeishuTransportDeps(): DesktopImTransportDependencies {
-  let connected = false
+interface FakeFeishuTransportObserver {
+  readonly startedAppIds: string[]
+  readonly activeDispatchers: Map<string, (data: unknown) => Promise<unknown>>
+}
+
+function fakeFeishuTransportDeps(observer?: FakeFeishuTransportObserver): DesktopImTransportDependencies {
   return {
     feishu: {
       clientFactory: {
-        createEventDispatcher() {
+        createEventDispatcher(config) {
           const handlers: Record<string, (data: unknown) => Promise<unknown>> = {}
           const dispatcher = {
             register(map: Record<string, (data: unknown) => Promise<unknown>>) {
@@ -76,11 +80,17 @@ function fakeFeishuTransportDeps(): DesktopImTransportDependencies {
               return fn ? fn(data) : Promise.resolve(undefined)
             },
           }
+          observer?.activeDispatchers.set(config.appId, data => dispatcher.invoke(data))
           return dispatcher
         },
-        createWSClient() {
+        createWSClient(config) {
+          let connected = false
           return {
-            start: () => { connected = true; return Promise.resolve() },
+            start: () => {
+              connected = true
+              observer?.startedAppIds.push(config.appId)
+              return Promise.resolve()
+            },
             close: () => { connected = false },
             getConnectionStatus: () => ({ state: connected ? ('connected' as const) : ('idle' as const) }),
           }
@@ -109,12 +119,15 @@ afterEach(async () => {
   while (cleanups.length > 0) await cleanups.pop()?.()
 })
 
-async function bootDesktopWithCatalog(paths: {
-  readonly settingsDir: string
-  readonly credentialsPath: string
-  readonly sessionsRoot: string
-  readonly storagesRoot: string
-}) {
+async function bootDesktopWithCatalog(
+  paths: {
+    readonly settingsDir: string
+    readonly credentialsPath: string
+    readonly sessionsRoot: string
+    readonly storagesRoot: string
+  },
+  observer?: FakeFeishuTransportObserver,
+) {
   const ctx = new Context()
   await mountAgentLoopTestDependencies(ctx)
   ctx.llm.registerAdapter(['deepseek-official'], new KeylessFixtureAdapter())
@@ -135,7 +148,7 @@ async function bootDesktopWithCatalog(paths: {
   await ctx.plugin(TypertRegistry)
   await ctx.plugin(TypertGatewayService, {})
   new DesktopIm(ctx, DesktopIm.Config({ settingsDirectory: paths.settingsDir }), {
-    transportDependencies: fakeFeishuTransportDeps(),
+    transportDependencies: fakeFeishuTransportDeps(observer),
   })
   return {
     ctx,
@@ -1894,4 +1907,586 @@ describe('DesktopIm end-to-end cloud publishing vertical slice (real AssistantCa
       config: { appId: UNRELATED_APP_ID },
     })
   }, 45_000)
+
+  it('serializes save and confirmPairing atomically with Feishu listener authorization across both orderings for enable and test, and preserves offline disabled saves', async () => {
+    const root = await realpath(await mkdtemp(join(tmpdir(), 'dsh-desktop-atomic-app-id-')))
+    const desktopPaths = {
+      settingsDir: join(root, 'desktop-im'),
+      credentialsPath: join(root, 'desktop-credentials.yaml'),
+      sessionsRoot: join(root, 'desktop-sessions'),
+      storagesRoot: join(root, 'desktop-storages'),
+    }
+    const linuxStateDir = join(root, 'linux-state')
+    const linuxIngressDir = join(root, 'linux-ingress')
+    const linuxSessionsDir = join(root, 'linux-sessions')
+    const linuxCwd = join(root, 'linux-cwd')
+    const workspaceDir = join(root, 'workspace')
+    const linuxTenantSocket = join(root, 'tenant.sock')
+    const linuxRouteSocket = join(root, 'route.sock')
+    await Promise.all([
+      mkdir(desktopPaths.storagesRoot, { recursive: true }),
+      mkdir(linuxStateDir, { recursive: true, mode: 0o700 }),
+      mkdir(linuxIngressDir, { recursive: true, mode: 0o700 }),
+      mkdir(linuxSessionsDir, { recursive: true }),
+      mkdir(linuxCwd, { recursive: true, mode: 0o700 }),
+      mkdir(workspaceDir, { recursive: true, mode: 0o700 }),
+    ])
+    await chmod(linuxStateDir, 0o700)
+    await chmod(linuxIngressDir, 0o700)
+    await chmod(linuxCwd, 0o700)
+    await writeFile(join(workspaceDir, 'guidelines.md'), '# Atomic ownership guidelines\n')
+
+    const cert = await generateCert(root)
+    const BIND_OWNER: VerifiedPerson = {
+      provider: 'feishu', appId: 'cli_atomic_owner_app', tenantId: 'org_atomic_owner', family: 'open_id', value: 'ou_atomic_owner',
+    }
+    const UNRELATED_APP_ID = 'cli_atomic_unrelated_app'
+    const PAIRED_APP_ID = 'cli_atomic_paired_app'
+    const OFFLINE_PAIRED_APP_ID = 'cli_atomic_offline_paired_app'
+    const BIND_BOT_OPEN_ID = 'ou_atomic_bot'
+
+    let cloudWsState: 'connected' | 'idle' = 'idle'
+    const cloudDispatcher = new EventDispatcher({})
+
+    const linuxIngressCtx = new Context()
+    await linuxIngressCtx.plugin(Storage)
+    linuxIngressCtx.provide('appExit', () => { throw new Error('Unexpected atomic ingress exit') })
+    linuxIngressCtx.provide('appReady', { onReady: () => () => undefined })
+    await ingressPlugin.apply(linuxIngressCtx, {
+      stateDirectory: linuxIngressDir,
+      dispatchIntervalMs: 60_000,
+      channel: { kind: 'feishu', appId: BIND_OWNER.appId, appSecret: 'atomic-cloud-secret', botOpenId: BIND_BOT_OPEN_ID },
+      tenants: {
+        'tenant-atomic': {
+          socketPath: linuxTenantSocket,
+          routeIpcSocketPath: linuxRouteSocket,
+          defaultOperatorId: 'op-atomic',
+        },
+      },
+      operatorBindings: [{
+        bindingKey: encodeOperatorBindingKey('feishu', BIND_OWNER.appId, BIND_OWNER.tenantId, 'oc_atomic_dm', BIND_OWNER.value),
+        operatorId: 'op-atomic',
+        provider: 'feishu',
+        appId: BIND_OWNER.appId,
+        tenantId: BIND_OWNER.tenantId,
+        chatId: 'oc_atomic_dm',
+        senderId: BIND_OWNER.value,
+        senderFamily: 'open_id',
+        verifiedChatType: 'p2p',
+        targetTenantId: 'tenant-atomic',
+        authorizedAt: new Date().toISOString(),
+        revokedAt: null,
+      }],
+    }, {
+      clientFactory: (targetTenantId, endpoint) => new TenantIpcClient({
+        socketPath: endpoint.socketPath,
+        ingressId: 'atomic-ingress',
+        targetTenantId,
+        workspaceId: linuxCwd,
+      }),
+      feishu: {
+        clientFactory: {
+          createWSClient: () => ({
+            start: () => {
+              cloudWsState = 'connected'
+              return Promise.resolve()
+            },
+            close: () => {
+              cloudWsState = 'idle'
+            },
+            getConnectionStatus: () => ({ state: cloudWsState }),
+          }),
+          createEventDispatcher: () => cloudDispatcher,
+        },
+        fetchFn: async () => new Response(JSON.stringify({ code: 0, msg: 'ok', data: { items: [] } }), { status: 200 }),
+      },
+    })
+
+    const linuxCtx = new Context()
+    await mountAgentLoopTestDependencies(linuxCtx)
+    await linuxCtx.plugin(JsonlSessionPersistence, { root: linuxSessionsDir, compression: 'none' })
+    await linuxCtx.plugin(AgentLoop, { agents: [] })
+    await linuxCtx.plugin(Storage)
+    await linuxCtx.plugin(runtimePlugin, {
+      tenantId: 'tenant-atomic',
+      operatorIds: ['op-atomic'],
+      stateDirectory: linuxStateDir,
+      cwd: linuxCwd,
+      socketPath: linuxTenantSocket,
+      resident: true,
+      modelSelection: ROUTE,
+      adminTls: {
+        host: '127.0.0.1',
+        port: 0,
+        certPath: cert.certPath,
+        keyPath: cert.keyPath,
+        bootstrapSecret: 'atomic-bootstrap-secret-123456',
+        bootstrapExpiresAt: new Date(Date.now() + 300_000).toISOString(),
+        authorizedProjects: ['proj-atomic'],
+        availableModelRoutes: [ROUTE],
+        provisionedModelCredentialRefs: ['cred-atomic'],
+        ingressRouteSocketPath: linuxRouteSocket,
+      },
+    })
+
+    const adminPort = linuxCtx.get('imAdminTlsAddress')!.port
+    const endpointUrl = `https://127.0.0.1:${adminPort}`
+
+    const observer: FakeFeishuTransportObserver = {
+      startedAppIds: [],
+      activeDispatchers: new Map(),
+    }
+    const desktop = await bootDesktopWithCatalog(desktopPaths, observer)
+    let linuxDisposed = false
+    cleanups.push(async () => {
+      await desktop.dispose().catch(() => undefined)
+      if (!linuxDisposed) {
+        await linuxIngressCtx.fiber.dispose().catch(() => undefined)
+        await linuxCtx.fiber.dispose().catch(() => undefined)
+      }
+      await rm(root, { recursive: true, force: true })
+    })
+
+    const invoke = <T>(method: string, args: Record<string, unknown> = {}) =>
+      desktop.ctx.typertGateway.invoke({ namespace: 'desktopIm', method, args }) as Promise<T>
+
+    const readFeishu = async (): Promise<ImSnapshot> => {
+      const rows = await invoke<ImSnapshot[]>('list')
+      return rows.find(row => row.channel === 'feishu')!
+    }
+
+    const saveConfig = (appId: string) => ({
+      appId,
+      tenantId: appId === BIND_OWNER.appId ? BIND_OWNER.tenantId : `org_${appId}`,
+      chatId: appId === BIND_OWNER.appId ? 'oc_atomic_dm' : `oc_${appId}_dm`,
+      senderId: appId === BIND_OWNER.appId ? BIND_OWNER.value : `ou_${appId}_user`,
+      cwd: workspaceDir,
+      provider: ROUTE.provider,
+      model: ROUTE.model,
+    })
+
+    const startAndMatchLocalPairing = async (appId: string, secret: string, messageId: string): Promise<string> => {
+      const started = await invoke<ImSnapshot>('beginPairing', {
+        channel: 'feishu',
+        input: { appId, secret },
+      })
+      const attemptId = started.pairing?.attemptId
+      const code = started.pairing?.code
+      expect(started.pairing?.status).toBe('listening')
+      expect(attemptId).toBeTruthy()
+      expect(code).toBeTruthy()
+      const dispatcher = observer.activeDispatchers.get(appId)
+      expect(dispatcher).toBeDefined()
+      await dispatcher!({
+        schema: '2.0',
+        header: {
+          event_id: `evt-${messageId}`,
+          event_type: 'im.message.receive_v1',
+          create_time: String(Date.now()),
+          app_id: appId,
+          tenant_key: appId === BIND_OWNER.appId ? BIND_OWNER.tenantId : `org_${appId}`,
+        },
+        event: {
+          sender: {
+            sender_type: 'user',
+            sender_id: { open_id: appId === BIND_OWNER.appId ? BIND_OWNER.value : `ou_${appId}_user` },
+          },
+          message: {
+            message_id: messageId,
+            chat_id: appId === BIND_OWNER.appId ? 'oc_atomic_dm' : `oc_${appId}_dm`,
+            chat_type: 'p2p',
+            message_type: 'text',
+            content: JSON.stringify({ text: code }),
+          },
+        },
+      })
+      const matched = await readFeishu()
+      expect(matched.pairing?.status).toBe('matched')
+      expect(matched.pairing?.detected?.appId).toBe(appId)
+      return attemptId!
+    }
+
+    const emp = await desktop.catalog.createProfile({
+      name: '原子所有权测试员',
+      responsibility: '核验本地与云端 App ID 原子互斥',
+      instructions: '先阅读 guidelines.md 再回复。',
+      defaultModel: ROUTE,
+      capabilities: { allowedTools: ['read'] },
+    })
+
+    await invoke('configureResidentAdmin', {
+      input: { endpointUrl, caCertPem: cert.certPem, serverCertSha256: cert.sha256 },
+    })
+    await invoke('enrollResidentAdmin', {
+      input: { bootstrapSecret: 'atomic-bootstrap-secret-123456', label: 'Atomic Desktop' },
+    })
+    await invoke<CloudStageResult>('stageCloudRelease', {
+      input: {
+        uploadRequestId: 'atomic-stage-1',
+        sourceKind: 'employee',
+        sourceId: emp.id,
+        workspaceDir,
+        selectedRelativePaths: ['guidelines.md'],
+        groupReadablePaths: ['guidelines.md'],
+        guidelinesFile: 'guidelines.md',
+        projectCode: 'proj-atomic',
+        defaultModelRoute: ROUTE,
+        defaultModelCredentialRef: 'cred-atomic',
+        desiredAudience: {
+          dmMode: 'verified_grant_only',
+          groupReadable: true,
+          groupDeliveryPolicy: 'approved_snapshot_to_group',
+          approvers: [{ ...BIND_OWNER, label: 'Owner' }],
+          readers: [{ ...BIND_OWNER, label: 'Owner' }],
+        },
+      },
+    })
+    await invoke<CloudActivateResult>('activateCloudRelease', {
+      input: { activationRequestId: 'atomic-act-1', revisionId: 'rev-1', expectedActiveRevisionId: 'rev-0', enableIngress: false },
+    })
+
+    // First bind claims BIND_OWNER.appId on cloud and brings the cloud WS online.
+    await invoke<ImSnapshot>('save', {
+      channel: 'feishu',
+      config: saveConfig(BIND_OWNER.appId),
+      secret: 'initial-local-bind-secret',
+    })
+    await invoke<CloudGroupBindingBeginResult>('beginResidentGroupBinding', {
+      input: {
+        appId: BIND_OWNER.appId,
+        projectCode: 'proj-atomic',
+        targetRevisionId: 'rev-1',
+        authorizedSender: BIND_OWNER,
+      },
+    })
+    expect(cloudWsState).toBe('connected')
+
+    // 1. save(BIND_OWNER) + setEnabled(true) racing from unrelated OFF: Ordering A ([save, setEnabled]).
+    await invoke<ImSnapshot>('save', {
+      channel: 'feishu',
+      config: saveConfig(UNRELATED_APP_ID),
+      secret: 'unrelated-secret-1',
+    })
+    observer.startedAppIds.length = 0
+    const [saveThenEnableSave, saveThenEnableRun] = await Promise.allSettled([
+      invoke<ImSnapshot>('save', {
+        channel: 'feishu',
+        config: saveConfig(BIND_OWNER.appId),
+        secret: 'fresh-synth-secret-a1',
+      }),
+      invoke<ImSnapshot>('setEnabled', { channel: 'feishu', enabled: true }),
+    ])
+    expect(saveThenEnableSave).toMatchObject({
+      status: 'fulfilled',
+      value: { enabled: false, phase: 'off', config: { appId: BIND_OWNER.appId } },
+    })
+    expect(saveThenEnableRun).toMatchObject({
+      status: 'rejected',
+      reason: { code: 'desktopIm/cloud-ownership-active' },
+    })
+    expect(cloudWsState).toBe('connected')
+    expect(observer.startedAppIds).toEqual([])
+    expect(await readFeishu()).toMatchObject({ enabled: false, phase: 'off', config: { appId: BIND_OWNER.appId } })
+
+    // 2. setEnabled(true) + save(BIND_OWNER) racing from unrelated OFF: Ordering B ([setEnabled, save]).
+    await invoke<ImSnapshot>('save', {
+      channel: 'feishu',
+      config: saveConfig(UNRELATED_APP_ID),
+      secret: 'unrelated-secret-2',
+    })
+    observer.startedAppIds.length = 0
+    const [enableThenSaveRun, enableThenSaveSave] = await Promise.allSettled([
+      invoke<ImSnapshot>('setEnabled', { channel: 'feishu', enabled: true }),
+      invoke<ImSnapshot>('save', {
+        channel: 'feishu',
+        config: saveConfig(BIND_OWNER.appId),
+        secret: 'fresh-synth-secret-b1',
+      }),
+    ])
+    expect(enableThenSaveRun).toMatchObject({
+      status: 'fulfilled',
+      value: { enabled: true, phase: 'connected', config: { appId: UNRELATED_APP_ID } },
+    })
+    expect(enableThenSaveSave).toMatchObject({
+      status: 'fulfilled',
+      value: { enabled: false, phase: 'off', config: { appId: BIND_OWNER.appId } },
+    })
+    expect(cloudWsState).toBe('connected')
+    expect(observer.startedAppIds).toEqual([UNRELATED_APP_ID])
+    expect(await readFeishu()).toMatchObject({ enabled: false, phase: 'off', config: { appId: BIND_OWNER.appId } })
+
+    // 3. save(BIND_OWNER) + test() probe racing from unrelated OFF: both orderings.
+    await invoke<ImSnapshot>('save', {
+      channel: 'feishu',
+      config: saveConfig(UNRELATED_APP_ID),
+      secret: 'unrelated-secret-3',
+    })
+    observer.startedAppIds.length = 0
+    const [saveThenTestSave, saveThenTestRun] = await Promise.allSettled([
+      invoke<ImSnapshot>('save', {
+        channel: 'feishu',
+        config: saveConfig(BIND_OWNER.appId),
+        secret: 'fresh-synth-secret-p1',
+      }),
+      invoke<ImSnapshot>('test', { channel: 'feishu' }),
+    ])
+    expect(saveThenTestSave).toMatchObject({
+      status: 'fulfilled',
+      value: { enabled: false, phase: 'off', config: { appId: BIND_OWNER.appId } },
+    })
+    expect(saveThenTestRun).toMatchObject({
+      status: 'rejected',
+      reason: { code: 'desktopIm/cloud-ownership-active' },
+    })
+    expect(cloudWsState).toBe('connected')
+    expect(observer.startedAppIds).toEqual([])
+
+    await invoke<ImSnapshot>('save', {
+      channel: 'feishu',
+      config: saveConfig(UNRELATED_APP_ID),
+      secret: 'unrelated-secret-4',
+    })
+    observer.startedAppIds.length = 0
+    const [testThenSaveRun, testThenSaveSave] = await Promise.allSettled([
+      invoke<ImSnapshot>('test', { channel: 'feishu' }),
+      invoke<ImSnapshot>('save', {
+        channel: 'feishu',
+        config: saveConfig(BIND_OWNER.appId),
+        secret: 'fresh-synth-secret-p2',
+      }),
+    ])
+    expect(testThenSaveRun).toMatchObject({
+      status: 'fulfilled',
+      value: { enabled: false, phase: 'off', config: { appId: UNRELATED_APP_ID } },
+    })
+    expect(testThenSaveSave).toMatchObject({
+      status: 'fulfilled',
+      value: { enabled: false, phase: 'off', config: { appId: BIND_OWNER.appId } },
+    })
+    expect(cloudWsState).toBe('connected')
+    expect(observer.startedAppIds).toEqual([UNRELATED_APP_ID])
+
+    // 4. confirmPairing atomicity with setEnabled(true) and test() across both orderings.
+    await invoke<ImSnapshot>('save', {
+      channel: 'feishu',
+      config: saveConfig(UNRELATED_APP_ID),
+      secret: 'unrelated-secret-5',
+    })
+    const pairAttempt1 = await startAndMatchLocalPairing(PAIRED_APP_ID, 'paired-secret-1', 'om-pair-1')
+    observer.startedAppIds.length = 0
+    const [confirmThenEnableConfirm, confirmThenEnableRun] = await Promise.allSettled([
+      invoke<ImSnapshot>('confirmPairing', {
+        channel: 'feishu',
+        input: { attemptId: pairAttempt1, cwd: workspaceDir, provider: ROUTE.provider, model: ROUTE.model },
+      }),
+      invoke<ImSnapshot>('setEnabled', { channel: 'feishu', enabled: true }),
+    ])
+    expect(confirmThenEnableConfirm).toMatchObject({
+      status: 'fulfilled',
+      value: { enabled: false, phase: 'off', config: { appId: PAIRED_APP_ID } },
+    })
+    expect(confirmThenEnableRun).toMatchObject({
+      status: 'fulfilled',
+      value: { enabled: true, phase: 'connected', config: { appId: PAIRED_APP_ID } },
+    })
+    expect(observer.startedAppIds).toEqual([PAIRED_APP_ID])
+    await invoke<ImSnapshot>('setEnabled', { channel: 'feishu', enabled: false })
+
+    await invoke<ImSnapshot>('save', {
+      channel: 'feishu',
+      config: saveConfig(UNRELATED_APP_ID),
+      secret: 'unrelated-secret-6',
+    })
+    const pairAttempt2 = await startAndMatchLocalPairing(PAIRED_APP_ID, 'paired-secret-2', 'om-pair-2')
+    observer.startedAppIds.length = 0
+    const [enableThenConfirmRun, enableThenConfirmConfirm] = await Promise.allSettled([
+      invoke<ImSnapshot>('setEnabled', { channel: 'feishu', enabled: true }),
+      invoke<ImSnapshot>('confirmPairing', {
+        channel: 'feishu',
+        input: { attemptId: pairAttempt2, cwd: workspaceDir, provider: ROUTE.provider, model: ROUTE.model },
+      }),
+    ])
+    expect(enableThenConfirmRun).toMatchObject({
+      status: 'fulfilled',
+      value: { enabled: true, phase: 'connected', config: { appId: UNRELATED_APP_ID } },
+    })
+    expect(enableThenConfirmConfirm.status).toBe('rejected')
+    expect(observer.startedAppIds).toEqual([UNRELATED_APP_ID])
+    await invoke<ImSnapshot>('setEnabled', { channel: 'feishu', enabled: false })
+
+    await invoke<ImSnapshot>('save', {
+      channel: 'feishu',
+      config: saveConfig(UNRELATED_APP_ID),
+      secret: 'unrelated-secret-7',
+    })
+    const pairAttempt3 = await startAndMatchLocalPairing(PAIRED_APP_ID, 'paired-secret-3', 'om-pair-3')
+    observer.startedAppIds.length = 0
+    const [confirmThenTestConfirm, confirmThenTestRun] = await Promise.allSettled([
+      invoke<ImSnapshot>('confirmPairing', {
+        channel: 'feishu',
+        input: { attemptId: pairAttempt3, cwd: workspaceDir, provider: ROUTE.provider, model: ROUTE.model },
+      }),
+      invoke<ImSnapshot>('test', { channel: 'feishu' }),
+    ])
+    expect(confirmThenTestConfirm).toMatchObject({
+      status: 'fulfilled',
+      value: { enabled: false, phase: 'off', config: { appId: PAIRED_APP_ID } },
+    })
+    expect(confirmThenTestRun).toMatchObject({
+      status: 'fulfilled',
+      value: { enabled: false, phase: 'off', config: { appId: PAIRED_APP_ID } },
+    })
+    expect(observer.startedAppIds).toEqual([PAIRED_APP_ID])
+
+    await invoke<ImSnapshot>('save', {
+      channel: 'feishu',
+      config: saveConfig(UNRELATED_APP_ID),
+      secret: 'unrelated-secret-8',
+    })
+    const pairAttempt4 = await startAndMatchLocalPairing(PAIRED_APP_ID, 'paired-secret-4', 'om-pair-4')
+    observer.startedAppIds.length = 0
+    const [testThenConfirmRun, testThenConfirmConfirm] = await Promise.allSettled([
+      invoke<ImSnapshot>('test', { channel: 'feishu' }),
+      invoke<ImSnapshot>('confirmPairing', {
+        channel: 'feishu',
+        input: { attemptId: pairAttempt4, cwd: workspaceDir, provider: ROUTE.provider, model: ROUTE.model },
+      }),
+    ])
+    expect(testThenConfirmRun).toMatchObject({
+      status: 'fulfilled',
+      value: { enabled: false, phase: 'off', config: { appId: UNRELATED_APP_ID } },
+    })
+    expect(testThenConfirmConfirm).toMatchObject({
+      status: 'fulfilled',
+      value: { enabled: false, phase: 'off', config: { appId: PAIRED_APP_ID } },
+    })
+    expect(observer.startedAppIds).toEqual([UNRELATED_APP_ID])
+
+    // 5. Release BIND_OWNER, match local pairing for BIND_OWNER, then race confirmPairing + cloud bind + setEnabled(true).
+    await invoke<CloudReleaseOwnershipResult>('releaseCloudFeishuOwnership', {
+      appId: BIND_OWNER.appId,
+      releaseRequestId: 'atomic-release-1',
+    })
+    expect(cloudWsState).toBe('idle')
+    await invoke<ImSnapshot>('save', {
+      channel: 'feishu',
+      config: saveConfig(UNRELATED_APP_ID),
+      secret: 'unrelated-secret-9',
+    })
+    const bindOwnerPairAttempt = await startAndMatchLocalPairing(BIND_OWNER.appId, 'paired-bind-owner-secret', 'om-pair-bind')
+    observer.startedAppIds.length = 0
+    const [confirmBindOwner, cloudRebind, enableAfterConfirmAndBind] = await Promise.allSettled([
+      invoke<ImSnapshot>('confirmPairing', {
+        channel: 'feishu',
+        input: { attemptId: bindOwnerPairAttempt, cwd: workspaceDir, provider: ROUTE.provider, model: ROUTE.model },
+      }),
+      invoke<CloudGroupBindingBeginResult>('beginResidentGroupBinding', {
+        input: {
+          appId: BIND_OWNER.appId,
+          projectCode: 'proj-atomic',
+          targetRevisionId: 'rev-1',
+          authorizedSender: BIND_OWNER,
+        },
+      }),
+      invoke<ImSnapshot>('setEnabled', { channel: 'feishu', enabled: true }),
+    ])
+    expect(confirmBindOwner).toMatchObject({
+      status: 'fulfilled',
+      value: { enabled: false, phase: 'off', config: { appId: BIND_OWNER.appId } },
+    })
+    expect(cloudRebind.status).toBe('fulfilled')
+    expect(enableAfterConfirmAndBind).toMatchObject({
+      status: 'rejected',
+      reason: { code: 'desktopIm/cloud-ownership-active' },
+    })
+    expect(cloudWsState).toBe('connected')
+    expect(observer.startedAppIds).toEqual([])
+    expect(await readFeishu()).toMatchObject({ enabled: false, phase: 'off', config: { appId: BIND_OWNER.appId } })
+
+    // 6. Take cloud completely offline: disabled save and confirmPairing still succeed while enable/test fail closed.
+    await linuxIngressCtx.fiber.dispose()
+    await linuxCtx.fiber.dispose()
+    linuxDisposed = true
+
+    const offlineUnrelatedSave = await invoke<ImSnapshot>('save', {
+      channel: 'feishu',
+      config: saveConfig(UNRELATED_APP_ID),
+      secret: 'offline-unrelated-secret',
+    })
+    expect(offlineUnrelatedSave).toMatchObject({ enabled: false, phase: 'off', config: { appId: UNRELATED_APP_ID } })
+
+    observer.startedAppIds.length = 0
+    const [offlineSaveBindOwner, offlineEnableBindOwner] = await Promise.allSettled([
+      invoke<ImSnapshot>('save', {
+        channel: 'feishu',
+        config: saveConfig(BIND_OWNER.appId),
+        secret: 'offline-bind-owner-secret-1',
+      }),
+      invoke<ImSnapshot>('setEnabled', { channel: 'feishu', enabled: true }),
+    ])
+    expect(offlineSaveBindOwner).toMatchObject({
+      status: 'fulfilled',
+      value: { enabled: false, phase: 'off', config: { appId: BIND_OWNER.appId } },
+    })
+    expect(offlineEnableBindOwner).toMatchObject({
+      status: 'rejected',
+      reason: { code: 'desktopIm/cloud-ownership-active' },
+    })
+    expect(observer.startedAppIds).toEqual([])
+
+    await invoke<ImSnapshot>('save', {
+      channel: 'feishu',
+      config: saveConfig(UNRELATED_APP_ID),
+      secret: 'offline-unrelated-secret-2',
+    })
+    observer.startedAppIds.length = 0
+    const [offlineSaveBindOwner2, offlineTestBindOwner] = await Promise.allSettled([
+      invoke<ImSnapshot>('save', {
+        channel: 'feishu',
+        config: saveConfig(BIND_OWNER.appId),
+        secret: 'offline-bind-owner-secret-2',
+      }),
+      invoke<ImSnapshot>('test', { channel: 'feishu' }),
+    ])
+    expect(offlineSaveBindOwner2).toMatchObject({
+      status: 'fulfilled',
+      value: { enabled: false, phase: 'off', config: { appId: BIND_OWNER.appId } },
+    })
+    expect(offlineTestBindOwner).toMatchObject({
+      status: 'rejected',
+      reason: { code: 'desktopIm/cloud-ownership-active' },
+    })
+    expect(observer.startedAppIds).toEqual([])
+
+    await invoke<ImSnapshot>('save', {
+      channel: 'feishu',
+      config: saveConfig(UNRELATED_APP_ID),
+      secret: 'offline-unrelated-secret-3',
+    })
+    observer.startedAppIds.length = 0
+    const [offlineEnableThenSaveRun, offlineEnableThenSaveSave] = await Promise.allSettled([
+      invoke<ImSnapshot>('setEnabled', { channel: 'feishu', enabled: true }),
+      invoke<ImSnapshot>('save', {
+        channel: 'feishu',
+        config: saveConfig(BIND_OWNER.appId),
+        secret: 'offline-bind-owner-secret-3',
+      }),
+    ])
+    expect(offlineEnableThenSaveRun).toMatchObject({
+      status: 'fulfilled',
+      value: { enabled: true, phase: 'connected', config: { appId: UNRELATED_APP_ID } },
+    })
+    expect(offlineEnableThenSaveSave).toMatchObject({
+      status: 'fulfilled',
+      value: { enabled: false, phase: 'off', config: { appId: BIND_OWNER.appId } },
+    })
+    expect(observer.startedAppIds).toEqual([UNRELATED_APP_ID])
+
+    const offlinePairAttempt = await startAndMatchLocalPairing(OFFLINE_PAIRED_APP_ID, 'offline-paired-secret', 'om-pair-offline')
+    const offlineConfirm = await invoke<ImSnapshot>('confirmPairing', {
+      channel: 'feishu',
+      input: { attemptId: offlinePairAttempt, cwd: workspaceDir, provider: ROUTE.provider, model: ROUTE.model },
+    })
+    expect(offlineConfirm).toMatchObject({ enabled: false, phase: 'off', config: { appId: OFFLINE_PAIRED_APP_ID } })
+  })
 })

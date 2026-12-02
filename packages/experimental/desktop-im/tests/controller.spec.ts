@@ -888,4 +888,58 @@ describe('desktop IM connection settings', () => {
     } finally { await f.dispose() }
   })
 
+  it('authorizes the exact configured or parsed App ID inside the controller lock before opening any listener, probe, or pairing transport', async () => {
+    const f = await fixture()
+    try {
+      await f.controller.save({ ...config, appId: 'app-old' }, 'secret-old')
+      const authorizedEnable: string[] = []
+      const [saveRes, enableRes] = await Promise.allSettled([
+        f.controller.save({ ...config, appId: 'app-claimed' }, 'secret-claimed'),
+        f.controller.setEnabled(true, {
+          authorizeAppId: async (appId) => {
+            authorizedEnable.push(appId)
+            if (appId === 'app-claimed') throw new Error('blocked-by-cloud-claim')
+          },
+        }),
+      ])
+      expect(saveRes.status).toBe('fulfilled')
+      expect(enableRes.status).toBe('rejected')
+      if (enableRes.status === 'rejected') {
+        expect(enableRes.reason).toBeInstanceOf(Error)
+        expect((enableRes.reason as Error).message).toBe('blocked-by-cloud-claim')
+      }
+      expect(authorizedEnable).toEqual(['app-claimed'])
+      expect(f.owner.create).not.toHaveBeenCalled()
+      expect(await f.controller.snapshot()).toMatchObject({
+        enabled: false,
+        phase: 'off',
+        error: null,
+        config: { appId: 'app-claimed' },
+      })
+
+      const authorizedProbe: string[] = []
+      await expect(f.controller.test({
+        authorizeAppId: async (appId) => {
+          authorizedProbe.push(appId)
+          if (appId === 'app-claimed') throw new Error('probe-blocked')
+        },
+      })).rejects.toThrow('probe-blocked')
+      expect(authorizedProbe).toEqual(['app-claimed'])
+      expect(f.owner.create).not.toHaveBeenCalled()
+      expect(await f.controller.snapshot()).toMatchObject({ enabled: false, phase: 'off', error: null })
+
+      const authorizedPairing: string[] = []
+      await expect(f.controller.beginPairing(
+        { appId: '  app-claimed  ', secret: 'pair-secret' },
+        {
+          authorizeAppId: async (appId) => {
+            authorizedPairing.push(appId)
+            if (appId === 'app-claimed') throw new Error('pairing-blocked')
+          },
+        },
+      )).rejects.toThrow('pairing-blocked')
+      expect(authorizedPairing).toEqual(['app-claimed'])
+      expect(f.owner.createPairing).not.toHaveBeenCalled()
+    } finally { await f.dispose() }
+  })
 })

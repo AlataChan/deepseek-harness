@@ -548,37 +548,29 @@ export class CloudPublishStore {
   }
 
   /**
-   * Verify that starting or pairing a local Desktop Feishu listener for `appId` will not conflict
-   * with an App ID transferred to the cloud resident service. Fails closed unless the cloud service
-   * responds live and proves no active routes, challenges, pending transitions, DM admission, or
-   * running Feishu WebSocket listener remain for this App ID.
+   * Serialize a local Feishu configuration or pairing state mutation on the ownership queue without
+   * contacting the cloud service, preserving offline disabled saves and cancellations while staying
+   * atomic with listener authorization and cloud ownership claims.
    *
-   * @param appId - Feishu App ID the local listener intends to start or pair with.
-   * @returns Resolution when local ownership is permitted; throws `desktopIm/cloud-ownership-active` otherwise.
+   * @param work - Local Feishu controller mutation to run exclusively on the ownership queue.
+   * @returns Result of `work`.
    */
-  assertLocalListenerAllowed(appId: string): Promise<void> {
-    return this.mutate(() => this.assertLocalListenerAllowedLocked(appId))
+  runWithLocalFeishuStateLock<T>(work: () => Promise<T>): Promise<T> {
+    return this.mutate(work)
   }
 
   /**
-   * Serialize local Feishu listener startup, probing, or pairing against concurrent cloud claim operations,
-   * verifying any recorded cloud transfer hold for the resolved App ID before running `work`.
+   * Serialize local Feishu listener startup, probing, or pairing against concurrent config writers
+   * and cloud claim operations, providing an in-lock authorization callback bound to the exact
+   * configured or pairing App ID checked inside the controller transaction.
    *
-   * @param resolveAppId - Callback resolving the target local Feishu App ID under the store lock.
-   * @param work - Local Feishu controller operation to execute once ownership is permitted.
+   * @param work - Local Feishu controller operation receiving the in-lock App ID authorizer.
    * @returns Result of `work` once ownership verification succeeds.
    */
-  runWithLocalFeishuListenerAllowed<T>(
-    resolveAppId: () => Promise<string | undefined>,
-    work: () => Promise<T>,
+  runWithLocalFeishuListenerGuard<T>(
+    work: (authorizeAppId: (appId: string) => Promise<void>) => Promise<T>,
   ): Promise<T> {
-    return this.mutate(async () => {
-      const appId = await resolveAppId()
-      if (appId !== undefined) {
-        await this.assertLocalListenerAllowedLocked(appId)
-      }
-      return work()
-    })
+    return this.mutate(() => work(appId => this.assertLocalListenerAllowedLocked(appId)))
   }
 
   private async assertLocalListenerAllowedLocked(appId: string): Promise<void> {
