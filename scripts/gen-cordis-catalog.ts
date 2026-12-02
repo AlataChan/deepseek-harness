@@ -194,6 +194,7 @@ export const SERVICE_WALK_EXEMPTIONS: Record<string, string> = {
   agentFlowCrashObserver: 'optional experimental flow crash observer — packages/experimental/agent-flow/src/plugin.ts owns the API',
   cardChannel: 'interface-typed Feishu interactive card channel — packages/experimental/im-feishu/src/card-channel.ts owns the API',
   imGatewayExternalFixture: 'optional single-daemon gateway fixture hook — packages/experimental/im-feishu/src/gateway-plugin.ts owns the API',
+  imIngressExternalFixture: 'optional ingress external platform fixture hook — packages/experimental/im-feishu/src/ingress-plugin.ts owns the API',
   imRuntimeHandler: 'interface-typed tenant runtime IPC handler — packages/experimental/im-feishu/src/runtime-plugin.ts owns the API',
   imCloudDeployment: 'optional tenant cloud deployment store exposed when adminTls is enabled — packages/experimental/im-feishu/src/runtime-plugin.ts owns the API',
   imAdminTlsAddress: 'optional bound admin TLS listener address — packages/experimental/im-feishu/src/runtime-plugin.ts owns the API',

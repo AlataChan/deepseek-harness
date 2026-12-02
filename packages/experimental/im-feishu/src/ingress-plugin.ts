@@ -96,8 +96,20 @@ function deferTenantPass(error: unknown, isBusy: (error: unknown) => boolean): b
   return error.message === 'IPC socket connection closed' || error.message === 'TenantIpcClient is not connected'
 }
 
+/**
+ * Optional Cordis seam providing external platform I/O fixtures for keyless qualification
+ * while keeping the shipped `im-ingress` package entry, tenant/socket config, and `FeishuTransport` intact.
+ */
+export interface ImIngressExternalFixture {
+  readonly feishu?: FeishuTransportDependencies | undefined
+  readonly dingtalk?: DingTalkTransportDependencies | undefined
+}
+
 declare module '@deepseek-ai/cordis' {
-  interface Context { imIngress: IngressService }
+  interface Context {
+    imIngress: IngressService
+    imIngressExternalFixture?: ImIngressExternalFixture
+  }
 }
 
 export const name = 'im-ingress'
@@ -202,6 +214,7 @@ export async function apply(ctx: Context, rawConfig: IngressPluginRawConfig,
   const config = ingressPluginConfigSchema.parse(rawConfig)
   const deps: IngressPluginDependencies = depsOrSender && 'sendReply' in depsOrSender
     ? { replySender: depsOrSender } : (depsOrSender ?? {})
+  const externalFixture = ctx.get('imIngressExternalFixture')
   if (config.interactions && config.channel?.kind !== 'feishu') throw new Error('Interactive cards require the Feishu channel')
   if (config.publication && config.channel?.kind !== 'feishu') {
     throw new Error('Stage 3 widened text publication requires the Feishu channel')
@@ -410,8 +423,8 @@ export async function apply(ctx: Context, rawConfig: IngressPluginRawConfig,
       channel: config.channel,
       acceptor,
       replySender: deps.replySender,
-      feishuDeps: deps.feishu,
-      dingtalkDeps: deps.dingtalk,
+      feishuDeps: deps.feishu ?? externalFixture?.feishu,
+      dingtalkDeps: deps.dingtalk ?? externalFixture?.dingtalk,
       requireSoleAppBot: config.publication !== undefined,
       resolveGroupRoute: message => ingress?.resolveGroupRouteForMessage(message),
       allowGroupBindingChallenges: Boolean(botOpenId && routeCoordinatedTenants.length > 0),

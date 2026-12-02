@@ -1,23 +1,17 @@
-/** Qualification-only Cordis provider: mounts the built im-ingress plugin with synthetic Feishu WS/HTTP while keeping real Unix-socket IPC and route IPC intact. */
+/**
+ * Keyless qualification fixture plugin providing synthetic Feishu WS/HTTP I/O to the
+ * unmodified shipped `im-ingress` plugin via `ctx.imIngressExternalFixture`.
+ * Never overrides `im-ingress` config, tenant endpoints, Unix sockets, or route IPC policy.
+ */
 import assert from 'node:assert/strict'
-import { join } from 'node:path'
-import { pathToFileURL } from 'node:url'
 
-const artifact = process.env.DSH_TEST_ARTIFACT_ROOT
-if (!artifact) throw new Error('Missing installed qualification artifact')
-const installed = path => pathToFileURL(join(artifact, 'node_modules', path)).href
-const { apply: mountIngress } = await import(installed('@deepseek-ai/dsh-experimental-im-feishu/lib/ingress-plugin.js'))
-const { EventDispatcher } = await import(installed('@larksuiteoapi/node-sdk/lib/index.js'))
+export const name = 'cloud-route-ingress-fixture'
 
-export const name = 'cloud-route-ingress-qualification'
-export const inject = ['storage']
-
-/** Mount real im-ingress without overriding TenantIpcClient or IngressRouteIpcServer; only external Feishu I/O is stubbed for --network none. */
-export async function apply(ctx, config) {
+/** Provide narrow synthetic Feishu I/O for `--network none` while leaving shipped `im-ingress` config untouched. */
+export function apply(ctx) {
   for (const service of ['agents', 'tools', 'llm', 'subprocess']) {
     assert.equal(ctx.get(service), undefined, `Tool-free ingress mounted ${service}`)
   }
-  const dispatcher = new EventDispatcher({})
   const fetchFn = async (input) => {
     const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
     if (url.includes('/open-apis/auth/v3/tenant_access_token/internal')) {
@@ -25,11 +19,14 @@ export async function apply(ctx, config) {
     }
     return Response.json({ code: 0, msg: 'ok', data: {} })
   }
-  await mountIngress(ctx, config, {
+  ctx.provide('imIngressExternalFixture', {
     feishu: {
       fetchFn,
       clientFactory: {
-        createEventDispatcher: () => dispatcher,
+        createEventDispatcher: () => ({
+          register() { return this },
+          invoke: async () => ({ code: 0 }),
+        }),
         createWSClient: () => ({
           start: async () => {},
           close: () => {},

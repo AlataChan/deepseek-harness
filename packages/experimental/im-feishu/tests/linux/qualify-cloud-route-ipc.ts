@@ -151,7 +151,6 @@ try {
     join(temporary, 'dsh-im-ingress.service'),
     shippedIngress
       .replaceAll('/var/lib/dsh-im/ingress', '/srv/ingress')
-      .replace('Environment=DSH_HOME=', 'Environment=DSH_TEST_ARTIFACT_ROOT=/opt/dsh DSH_HOME=')
       .replace(
         'ExecStart=/usr/local/bin/dsh --profile im-ingress',
         'ExecStart=/usr/local/bin/dsh --profile im-ingress --patch /etc/dsh-im/cloud-ingress-qual.patch.yml',
@@ -183,53 +182,17 @@ try {
     { id: 'session-persistence-jsonl', config: { root: '/srv/a/sessions', compression: 'none' } },
   ]))
 
-  // Keyless overlay for ingress under --network none: disables live Feishu WS connection by delegating
-  // the exact shipped ingress tenant/route config into the real built ingress-plugin.js with synthetic Feishu WS/HTTP.
+  // Keyless overlay for ingress under --network none: keeps the EXACT shipped `im-ingress` row,
+  // tenant endpoints, route IPC socket policy, and FeishuTransport intact; only injects synthetic Feishu I/O.
   await writeFile(join(temporary, 'cloud-ingress-qual.patch.yml'), JSON.stringify([
-    { id: 'im-ingress', disabled: true },
+    {
+      id: 'im-ingress',
+      inject: ['storage', 'imIngressExternalFixture'],
+    },
     {
       insert: [{
-        id: 'cloud-route-ingress-qualification',
+        id: 'cloud-route-ingress-fixture',
         name: '/opt/qualification/cloud-route-ingress-provider.mjs',
-        inject: ['storage'],
-        config: {
-          ingressId: 'im-ingress-production',
-          stateDirectory: '/srv/ingress',
-          dispatchIntervalMs: 1000,
-          shutdownTimeoutMs: 15000,
-          tenants: {
-            'tenant-a': {
-              socketPath: '/run/dsh-im/a/rpc.sock',
-              systemdSocketRoot: '/run/dsh-im',
-              trustedUid: 0,
-              trustedGid: 22001,
-              workspaceId: 'workspace-a',
-              defaultOperatorId: 'operator-feishu-a',
-              routeIpcSocketPath: '/run/dsh-im-routes/a/route.sock',
-              routeIpcSocketMode: 0o660,
-              routeIpcTrustedClientGid: 22002,
-            },
-            'tenant-b': {
-              socketPath: '/run/dsh-im/b/rpc.sock',
-              systemdSocketRoot: '/run/dsh-im',
-              trustedUid: 0,
-              trustedGid: 22001,
-              workspaceId: 'workspace-b',
-              defaultOperatorId: 'operator-feishu-b',
-              routeIpcSocketPath: '/run/dsh-im-routes/b/route.sock',
-              routeIpcSocketMode: 0o660,
-              routeIpcTrustedClientGid: 22003,
-            },
-          },
-          operatorBindings: [],
-          channel: {
-            kind: 'feishu',
-            appId: 'cli_qual_cloud',
-            appSecret: 'qual-cloud-secret',
-            botOpenId: 'ou_qual_bot',
-            pingTimeoutSeconds: 15,
-          },
-        },
       }],
     },
   ]))
@@ -257,14 +220,30 @@ try {
   // In-container driver script for TLS 1.3 admin client + SQLite verification + wrong-tenant protocol check.
   await writeFile(join(temporary, 'admin-driver.mjs'), `
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { createRequire } from 'node:module'
 import { createConnection } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { pathToFileURL } from 'node:url'
+import vm from 'node:vm'
 
+const requireFromDsh = createRequire('/opt/dsh/node_modules/@deepseek-ai/dsh-app-boot/package.json')
+const jsYaml = requireFromDsh('js-yaml')
 const imMod = await import(pathToFileURL('/opt/dsh/node_modules/@deepseek-ai/dsh-experimental-im-feishu/lib/index.js').href)
 const { RemoteResidentAdminClient, deriveCloudReleaseFromLocalAuthoring } = imMod
+
+function findEntryRecursive(entries, targetId) {
+  for (const entry of entries) {
+    if (!entry || typeof entry !== 'object') continue
+    if (entry.id === targetId) return entry
+    if (Array.isArray(entry.config)) {
+      const nested = findEntryRecursive(entry.config, targetId)
+      if (nested) return nested
+    }
+  }
+  return undefined
+}
 
 const [action, ...rest] = process.argv.slice(2)
 const certPem = await readFile('/opt/qualification/admin-cert.pem', 'utf8')
@@ -390,6 +369,43 @@ if (action === 'enroll') {
     tenantDb: readTenantActiveState(),
     ingressDb: readIngressRouteState('tenant-a'),
   }))
+} else if (action === 'eval_dump') {
+  const [dumpFile, targetId] = rest
+  const rawYaml = await readFile(dumpFile, 'utf8')
+  const jsMarker = Symbol('js')
+  const jsTag = new jsYaml.Type('tag:yaml.org,2002:js', {
+    kind: 'scalar',
+    construct(source) {
+      return { [jsMarker]: String(source) }
+    },
+  })
+  const evalNode = (node) => {
+    if (node && typeof node === 'object' && Object.prototype.hasOwnProperty.call(node, jsMarker)) {
+      return vm.runInNewContext('(' + node[jsMarker] + ')', { process: { env: process.env } })
+    }
+    if (Array.isArray(node)) return node.map(evalNode)
+    if (node && typeof node === 'object') {
+      const out = {}
+      for (const [k, v] of Object.entries(node)) {
+        const val = evalNode(v)
+        if (val !== undefined) out[k] = val
+      }
+      return out
+    }
+    return node
+  }
+  const schema = jsYaml.DEFAULT_SCHEMA.extend([jsTag])
+  const parsed = jsYaml.load(rawYaml, { schema })
+  const entry = Array.isArray(parsed) ? findEntryRecursive(parsed, targetId) : undefined
+  if (!entry) throw new Error('Entry not found in config dump: ' + targetId)
+  const resolvedEntry = evalNode(entry)
+  console.log(JSON.stringify({
+    id: resolvedEntry.id,
+    name: resolvedEntry.name ?? null,
+    disabled: Boolean(resolvedEntry.disabled),
+    inject: resolvedEntry.inject ?? null,
+    config: resolvedEntry.config ?? null,
+  }))
 } else if (action === 'wrong_tenant_handshake') {
   const socketPath = rest[0]
   const claimedTenant = rest[1]
@@ -478,38 +494,109 @@ systemctl enable --now dsh-im-a-resident.socket
   )
   checks.push('Shipped dsh-im.conf provisioned /run/dsh-im-routes (root:root:711) and setgid per-tenant dirs (2750 dsh-im-ingress:dsh-im-a / dsh-im-b)')
 
-  // 2. Verify unmodified shipped profiles via --dump-config under their real Linux users!
-  const ingressDump = await asUser('dsh-im-ingress', {
+  // 2. Verify exact resolved config values from --dump-config (both unmodified and with keyless fixture overlay)!
+  const ingressEnv = {
     HOME: '/srv/ingress/home', DSH_HOME: '/srv/ingress/home', TMPDIR: '/srv/ingress/tmp',
     PATH: '/usr/local/bin:/usr/bin:/bin', DSH_TELEMETRY_DISABLED: '1',
     FEISHU_APP_ID: 'cli_qual_cloud', FEISHU_APP_SECRET: 'qual-cloud-secret', FEISHU_BOT_OPEN_ID: 'ou_qual_bot',
     DSH_IM_TENANT_A_ROUTE_IPC_SOCKET: '/run/dsh-im-routes/a/route.sock',
     DSH_IM_TENANT_B_ROUTE_IPC_SOCKET: '/run/dsh-im-routes/b/route.sock',
-  }, ['/usr/local/bin/dsh', '--profile', 'im-ingress', '--dump-config'], 120000)
-  requireCondition(
-    ingressDump.code === 0
-      && ingressDump.stdout.includes('routeIpcSocketPath')
-      && ingressDump.stdout.includes('routeIpcSocketMode')
-      && ingressDump.stdout.includes('routeIpcTrustedClientGid'),
-    `Shipped im-ingress profile --dump-config failed (${ingressDump.code}): ${ingressDump.stderr.slice(0, 400)}`,
-  )
-
-  const residentDump = await asUser('dsh-im-a', {
+  }
+  const residentEnv = {
     HOME: '/srv/a/home', DSH_HOME: '/srv/a/home', TMPDIR: '/srv/a/tmp',
     PATH: '/usr/local/bin:/usr/bin:/bin', DSH_TELEMETRY_DISABLED: '1',
+    DSH_IM_ADMIN_TLS_HOST: '127.0.0.1',
+    DSH_IM_ADMIN_TLS_PORT: '8444',
     DSH_IM_ADMIN_TLS_CERT: '/srv/a/state/admin-cert.pem',
     DSH_IM_ADMIN_TLS_KEY: '/srv/a/state/admin-key.pem',
     DSH_IM_ROUTE_IPC_SOCKET: '/run/dsh-im-routes/a/route.sock',
-  }, ['/usr/local/bin/dsh', '--profile', 'tenant-a-resident', '--dump-config'], 120000)
+  }
+  const evalDumpEntry = async (
+    user: string,
+    env: Record<string, string>,
+    dshArgs: readonly string[],
+    targetId: string,
+  ): Promise<unknown> => {
+    const dump = await asUser(user, env, ['/usr/local/bin/dsh', ...dshArgs, '--dump-config'], 120000)
+    requireCondition(
+      dump.code === 0,
+      `dsh ${dshArgs.join(' ')} --dump-config failed (${dump.code}): ${dump.stderr.slice(0, 400)}`,
+    )
+    const dumpPath = `/tmp/dump-${targetId}-${randomUUID().slice(0, 8)}.yml`
+    await inside('bash', '-c', `cat > ${dumpPath} <<'__DSH_DUMP_EOF__'\n${dump.stdout}\n__DSH_DUMP_EOF__`)
+    const evaluated = await asUser(user, env, ['node', '/opt/qualification/admin-driver.mjs', 'eval_dump', dumpPath, targetId], 30000)
+    await inside('rm', '-f', dumpPath)
+    requireCondition(evaluated.code === 0, `eval_dump failed for ${targetId}: ${evaluated.stderr}`)
+    return JSON.parse(evaluated.stdout)
+  }
+
+  const ingressEntrySchema = z.object({
+    id: z.literal('im-ingress'),
+    name: z.literal('@deepseek-ai/dsh-experimental-im-feishu/ingress'),
+    disabled: z.literal(false),
+    config: z.object({
+      ingressId: z.literal('im-ingress-production'),
+      stateDirectory: z.literal('/srv/ingress'),
+      operatorBindings: z.array(z.unknown()).length(0),
+      tenants: z.object({
+        'tenant-a': z.object({
+          socketPath: z.literal('/run/dsh-im/a/rpc.sock'),
+          systemdSocketRoot: z.literal('/run/dsh-im'),
+          trustedUid: z.literal(0),
+          trustedGid: z.literal(22001),
+          routeIpcSocketPath: z.literal('/run/dsh-im-routes/a/route.sock'),
+          routeIpcSocketMode: z.literal(0o660),
+          routeIpcTrustedClientGid: z.literal(22002),
+        }),
+        'tenant-b': z.object({
+          socketPath: z.literal('/run/dsh-im/b/rpc.sock'),
+          systemdSocketRoot: z.literal('/run/dsh-im'),
+          trustedUid: z.literal(0),
+          trustedGid: z.literal(22001),
+          routeIpcSocketPath: z.literal('/run/dsh-im-routes/b/route.sock'),
+          routeIpcSocketMode: z.literal(0o660),
+          routeIpcTrustedClientGid: z.literal(22003),
+        }),
+      }),
+    }),
+  })
+  const residentEntrySchema = z.object({
+    id: z.literal('im-runtime'),
+    disabled: z.literal(false),
+    config: z.object({
+      tenantId: z.literal('tenant-a'),
+      resident: z.literal(true),
+      systemdListenFd: z.literal(true),
+      adminTls: z.object({
+        ingressRouteSocketPath: z.literal('/run/dsh-im-routes/a/route.sock'),
+        ingressRouteSocketRoot: z.literal('/run/dsh-im-routes'),
+        ingressRouteTrustedUid: z.literal(22001),
+        ingressRouteTrustedGid: z.literal(22002),
+      }),
+    }),
+  })
+
+  ingressEntrySchema.parse(await evalDumpEntry('dsh-im-ingress', ingressEnv, ['--profile', 'im-ingress'], 'im-ingress'))
+  const patchedIngressEntry = ingressEntrySchema.extend({
+    inject: z.array(z.string()),
+  }).parse(await evalDumpEntry(
+    'dsh-im-ingress',
+    ingressEnv,
+    ['--profile', 'im-ingress', '--patch', '/etc/dsh-im/cloud-ingress-qual.patch.yml'],
+    'im-ingress',
+  ))
   requireCondition(
-    residentDump.code === 0
-      && residentDump.stdout.includes('ingressRouteSocketPath')
-      && residentDump.stdout.includes('ingressRouteSocketRoot')
-      && residentDump.stdout.includes('ingressRouteTrustedUid')
-      && residentDump.stdout.includes('ingressRouteTrustedGid'),
-    `Shipped tenant-a-resident profile --dump-config failed (${residentDump.code}): ${residentDump.stderr.slice(0, 400)}`,
+    patchedIngressEntry.inject.includes('imIngressExternalFixture'),
+    `Patched im-ingress entry did not inject imIngressExternalFixture: ${JSON.stringify(patchedIngressEntry.inject)}`,
   )
-  checks.push('Unmodified shipped im-ingress and tenant-a-resident profiles resolved route IPC socket policy fields via --dump-config under distinct Linux users')
+  residentEntrySchema.parse(await evalDumpEntry('dsh-im-a', residentEnv, ['--profile', 'tenant-a-resident'], 'im-runtime'))
+  residentEntrySchema.parse(await evalDumpEntry(
+    'dsh-im-a',
+    residentEnv,
+    ['--profile', 'tenant-a-resident', '--patch', '/etc/dsh-im/cloud-resident-qual.patch.yml'],
+    'im-runtime',
+  ))
+  checks.push('Verified exact resolved route IPC values (0660, GIDs 22002/22003, root /run/dsh-im-routes, UID 22001) on unmodified and patched im-ingress and tenant-a-resident rows')
 
   // 3. Start BOTH real systemd services under distinct Linux users!
   await inside('systemctl', 'start', 'dsh-im-ingress.service', 'dsh-im-a-resident.service')
@@ -597,7 +684,7 @@ systemctl enable --now dsh-im-a-resident.socket
   checks.push(`Ingress restart (${ingressPid1} -> ${ingressPid2}) rebound 0660 socket cleanly and activated rev-2 gen=${act2.generation}`)
 
   // 7. SIGKILL ingress (stale socket left on disk) -> systemd restarts, rebinds 0660, rollback to rev-1 (gen 3) succeeds.
-  await inside('systemctl', 'kill', '-s', 'SIGKILL', 'dsh-im-ingress.service')
+  await inside('systemctl', 'kill', '--kill-whom=main', '-s', 'SIGKILL', 'dsh-im-ingress.service')
   await waitFor(async () => {
     const state = await activeState('dsh-im-ingress.service')
     const pid = await mainPid('dsh-im-ingress.service')
@@ -640,6 +727,18 @@ systemctl enable --now dsh-im-a-resident.socket
   const residentStopResult = await inside('systemctl', 'show', '--value', '--property=Result', 'dsh-im-a-resident.service')
   requireCondition(residentStopResult === 'success', `Resident stop result was ${residentStopResult}`)
   checks.push('Clean shutdown of both services exited Result=success and unlinked all per-tenant route IPC sockets cleanly')
+
+  // 10. Negative runtime check: mismatched tenant GID causes shipped im-ingress row to fail loud without binding!
+  await inside('bash', '-c', 'printf \'DSH_IM_TENANT_A_ROUTE_IPC_GID="22003"\\n\' >> /etc/dsh-im/ingress.env')
+  await inside('bash', '-c', 'systemctl start dsh-im-ingress.service || true')
+  await waitFor(async () => {
+    const journal = await inside('journalctl', '--no-pager', '-u', 'dsh-im-ingress.service', '-n', '40')
+    return journal.includes('group mismatch (expected gid 22003, got 22002)')
+  }, 30000, 'ingress fail-loud group mismatch on wrong GID')
+  await inside('systemctl', 'stop', 'dsh-im-ingress.service')
+  const socketsAfterMismatch = await inside('find', '/run/dsh-im-routes/a', '-mindepth', '1')
+  requireCondition(socketsAfterMismatch === '', `Expected no bound socket on group mismatch, found: ${socketsAfterMismatch}`)
+  checks.push('Negative live check: wrong DSH_IM_TENANT_A_ROUTE_IPC_GID=22003 failed loud in shipped im-ingress with group mismatch and left no socket')
 
   console.log(JSON.stringify({ result: 'passed', image, checks }, null, 2))
 } catch (error) {

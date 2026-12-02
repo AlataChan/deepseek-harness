@@ -712,3 +712,4 @@ export {
 } from './ingress-route-state.ts'
 
 export type { GroupBindingChallengeIntake } from './ingress.ts'
+export type { ImIngressExternalFixture } from './ingress-plugin.ts'
