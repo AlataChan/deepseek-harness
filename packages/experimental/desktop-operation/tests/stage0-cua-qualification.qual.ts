@@ -108,9 +108,9 @@ describe('Stage 0 real out-of-process MCP qualification (darwin-arm64)', () => {
     expect(permissions.contentionStderr).toContain(SHARED_DESKTOP_LEASE_HELD)
     expect(permissions.frontmostPidUnchanged).toBe(true)
     expect(permissions.leaseReleasedAfterProbe).toBe(true)
-    if (permissions.hostAlreadyGrantedTcc) {
-      expect(permissions.ungrantedTccBehaviorVerified).toBe(false)
-    }
+    expect(['both-granted', 'partial-grant', 'both-denied']).toContain(permissions.tccGrantState)
+    // This harness cannot independently prove absence of OS TCC prompts from foreground PID polling alone.
+    expect(permissions.ungrantedTccBehaviorVerified).toBe(false)
 
     // 4. Benign dedicated test windows: background hit rate & no focus steal.
     const cuaFixtures = report.benignFixtures?.cuaDriver ?? []

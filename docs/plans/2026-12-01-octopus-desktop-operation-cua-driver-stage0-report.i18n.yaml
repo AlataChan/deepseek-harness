@@ -9,23 +9,23 @@
   en: 5c82867463facd85
   zh: e697e3a9f45e76b6
 /octopus-desktop-operation-cua-driver-stage-0-qualification-report/stage-0-decisions-and-provisional-status:
-  en: d1bacad78367001b
-  zh: 1c4a842ac7ff79cb
+  en: e6a668f3f6d7eeff
+  zh: 2274fab01ccb3a8d
 /octopus-desktop-operation-cua-driver-stage-0-qualification-report/upstream-artifacts-enforced-digests-signing-and-screening-limits:
   en: 45a56d6b2bd0d37e
   zh: 4188a5a711653949
 /octopus-desktop-operation-cua-driver-stage-0-qualification-report/real-out-of-process-mcp-comparison:
-  en: 03990dc27d1ffb2a
-  zh: d4874c9ccbcac770
+  en: e00487d898d41100
+  zh: 2741590efeef217d
 /octopus-desktop-operation-cua-driver-stage-0-qualification-report/benign-dedicated-test-windows-text-only-paths-and-lease-isolation:
   en: e66ee0804501c789
   zh: 0a5f14212a299293
 /octopus-desktop-operation-cua-driver-stage-0-qualification-report/windows-containment-feasibility-and-artifact-audit:
-  en: a6e52ecdd2818d9c
-  zh: b3260e9f35a81ae4
+  en: d6cf54b29d593d0a
+  zh: 9728ba7d04f87ed9
 /octopus-desktop-operation-cua-driver-stage-0-qualification-report/repeatable-qualification-harness-and-commands:
   en: 6974891359572126
   zh: b8df37ef33c2e4e7
 /octopus-desktop-operation-cua-driver-stage-0-qualification-report/unverified-targets-and-exact-blockers:
-  en: 434fadf16a693690
-  zh: da45c1aa9c66626f
+  en: 26c4aaa9f144f665
+  zh: f271659281de35bc

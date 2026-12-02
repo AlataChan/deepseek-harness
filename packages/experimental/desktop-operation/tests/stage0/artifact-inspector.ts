@@ -677,6 +677,9 @@ export interface PermissionProbeObservationInput {
   readonly processTableDuringContention: readonly ProcessTableEntry[]
 }
 
+/** Reported macOS TCC grant posture from `check_permissions({ prompt: false })`. */
+export type TccGrantState = 'both-granted' | 'partial-grant' | 'both-denied'
+
 /** Validated, fail-closed observations from a leased `check_permissions({ prompt: false })` probe. */
 export interface ValidatedPermissionProbe {
   /** Round-trip latency of `check_permissions({ prompt: false })` in milliseconds. */
@@ -719,11 +722,16 @@ export interface ValidatedPermissionProbe {
   readonly frontmostPidAfter: number
   /** Whether frontmost application focus stayed unchanged across the probe. */
   readonly frontmostPidUnchanged: boolean
+  /** Categorized TCC permission state reported by the host (`both-granted`, `partial-grant`, or `both-denied`). */
+  readonly tccGrantState: TccGrantState
   /** True when the host already held both Accessibility and Screen Recording grants before the probe. */
   readonly hostAlreadyGrantedTcc: boolean
-  /** False when the host was already granted both TCC permissions, because ungranted prompt suppression cannot be established. */
-  readonly ungrantedTccBehaviorVerified: boolean
-  /** Explicit statement describing what TCC behavior this host could or could not establish. */
+  /**
+   * Always false for this harness regardless of `frontmostPidUnchanged`: foreground PID polling
+   * cannot independently prove absence of OS TCC prompts on granted, partially denied, or fully denied hosts.
+   */
+  readonly ungrantedTccBehaviorVerified: false
+  /** Explicit statement describing what TCC behavior this harness could or could not establish. */
   readonly tccBehaviorNote: string
 }
 
@@ -825,11 +833,18 @@ export function validatePermissionProbeObservation(
     && contendingSupervisorChildPids.length === 0
 
   const frontmostPidUnchanged = input.frontmostPidBefore === input.frontmostPidAfter
-  const hostAlreadyGrantedTcc = input.accessibility && input.screenRecording
-  const ungrantedTccBehaviorVerified = !hostAlreadyGrantedTcc && frontmostPidUnchanged
-  const tccBehaviorNote = hostAlreadyGrantedTcc
-    ? 'Both Accessibility and Screen Recording were already granted on this host prior to Stage 0; ungranted macOS TCC prompt-suppression and denied-state behavior cannot be established from an already-granted host.'
-    : 'At least one macOS TCC permission was ungranted during check_permissions({ prompt: false }) while frontmost focus remained observable.'
+  const tccGrantState: TccGrantState = input.accessibility && input.screenRecording
+    ? 'both-granted'
+    : (!input.accessibility && !input.screenRecording ? 'both-denied' : 'partial-grant')
+  const hostAlreadyGrantedTcc = tccGrantState === 'both-granted'
+  // This harness cannot independently prove absence of OS TCC prompts on granted, partial-denial,
+  // or full-denial hosts from foreground PID polling alone.
+  const ungrantedTccBehaviorVerified = false
+  const tccBehaviorNote = tccGrantState === 'both-granted'
+    ? 'Both Accessibility and Screen Recording were already granted on this host prior to Stage 0; this harness cannot establish ungranted macOS TCC prompt-suppression or denied-state behavior from an already-granted host.'
+    : tccGrantState === 'partial-grant'
+      ? 'Host reported partial macOS TCC denial, but foreground PID polling cannot independently prove absence of OS TCC prompts; ungranted TCC prompt-suppression remains unverified without direct OS prompt evidence.'
+      : 'Host reported full macOS TCC denial, but foreground PID polling cannot independently prove absence of OS TCC prompts; ungranted TCC prompt-suppression remains unverified without direct OS prompt evidence.'
 
   return {
     elapsedMs: input.elapsedMs,
@@ -852,6 +867,7 @@ export function validatePermissionProbeObservation(
     frontmostPidBefore: input.frontmostPidBefore,
     frontmostPidAfter: input.frontmostPidAfter,
     frontmostPidUnchanged,
+    tccGrantState,
     hostAlreadyGrantedTcc,
     ungrantedTccBehaviorVerified,
     tccBehaviorNote,

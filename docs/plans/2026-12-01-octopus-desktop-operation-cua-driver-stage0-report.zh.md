@@ -10,12 +10,12 @@
 
 ## Stage 0 决策与暂定状态
 
-Stage 0 实测证据在 `darwin-arm64` 上支持选用方案 A，同时明确标注 Windows 候选方案与最终安装包交付模式仍为暂定状态，须待真实构建安装包与 Windows 实机验证后定案。
+Stage 0 实测证据支持在 macOS 上基于方案 A 推进可逆的 Stage 1 适配器开发，同时保持发布默认行为不变（仅在 `darwin-arm64` 默认 `'agent-desktop'`、`win32-x64` 保持禁用、`standard` 不变），安装包交付模式保持暂定直至实测真实构建的 DMG/EXE 增量，Windows 放行以原生 `win32-x64` 原型与运行时遏制实证为前置门禁。
 
-| 决策项 | 当前状态 | 依据与回退触发条件 |
+| 决策项 | 当前状态 | 依据、分平台依赖与回退触发条件 |
 | --- | --- | --- |
-| 运行时候选方案 | **`darwin-arm64` 选定方案 A；`win32-x64` 暂定方案 A**（独立 `cua-driver` CLI：macOS 用 `mcp --direct`，Windows 用 `mcp`） | 在 `darwin-arm64` 上，仅提取独立 CLI 可避开 MPL-2.0 的 `cua_driver_node_runtime.node`，通过 `codesign --verify --deep --strict`（`Cua AI, Inc.`），仅链接 Apple 系统框架与 `/usr/lib/swift`，并已通过 `installed-driver.e2e.ts` 与 DSH 受监督 stdio MCP 验证。方案 B（`@trycua/cua-driver@0.28.0`）引入 MPL-2.0 的 `cua_driver_node_runtime.node`，其 macOS Mach-O 无法通过 `codesign --verify`，且压缩包达 `18.21 MB` 超出 15 MB 阈值。在 `win32-x64` 上方案 A 保持**暂定**，须待 Stage 3 实机验证 Windows 运行、`WinVerifyTrust`、辅助进程表现、命名管道互斥与强杀作业回收。 |
-| 交付模式（15 MB 压缩增量阈值） | **基于单文件压缩估算值暂定单架构离线内嵌 CLI；未达标时回退首次按需准备** | 上游原始复合归档（macOS `43.49 MB`、Windows `29.01 MB`）与未瘦身的 macOS 通用二进制（独立 UDZO 估算 `27.60 MB`）均超过 15 MB。仅提取单架构可执行文件后的独立压缩**估算值**均低于 15 MB：macOS 经 `lipo -thin arm64` 瘦身后的独立 UDZO DMG 估算为 `12.46 MB`（`11.88 MiB`），Windows 单独 `cua-driver.exe` 为 `11.24 MB`（`10.72 MiB`）gzip-9 / `7.29 MB`（`6.95 MiB`）LZMA-6 估算。上述数值仅为单文件载荷估算，并非最终签名 Octopus DMG 或 Windows NSIS EXE 的真实增量；若 Stage 2/3 实产安装包增量超过 15 MB、macOS 公证拒绝瘦身 `arm64`，或 Stage 3 证实 Windows 依赖 `cua-driver-uia.exe`（原始 `21.16 MB`），则立即切换为参照 [browser-operation](../../packages/experimental/browser-operation/README.zh.md) 的按需首次准备模式。 |
+| 运行时候选方案 | **`darwin-arm64` 选定方案 A（用于可逆 macOS 适配器开发）；`win32-x64` 暂定方案 A**（独立 `cua-driver` CLI：macOS 用 `mcp --direct`，Windows 用 `mcp`） | 在 `darwin-arm64` 上，仅提取独立 CLI 可避开 MPL-2.0 的 `cua_driver_node_runtime.node`，通过 `codesign --verify --deep --strict`（`Cua AI, Inc.`），仅链接 Apple 系统框架与 `/usr/lib/swift`，并已通过 `installed-driver.e2e.ts` 与 DSH 受监督 stdio MCP 验证；可逆的 Stage 1 macOS 适配器工作可先行推进，发布默认后端保持 `'agent-desktop'` 直至 Stage 2 与 Stage 3 全部通过（Stage 4 切换）。方案 B（`@trycua/cua-driver@0.28.0`）引入 MPL-2.0 的 `cua_driver_node_runtime.node`，其 macOS Mach-O 无法通过 `codesign --verify`，且压缩包达 `18.21 MB` 超出 15 MB 阈值。在 `win32-x64` 上方案 A 保持**暂定**，Windows 放行前须先完成原生 `win32-x64` 挂起拉起/作业对象原型与强杀遏制实证、`cua-driver.exe mcp` 实机与辅助进程检查及 `WinVerifyTrust` 校验。 |
+| 交付模式（15 MB 压缩增量阈值） | **基于单文件压缩估算值暂定单架构离线内嵌 CLI；未达标时回退首次按需准备** | 上游原始复合归档（macOS `43.49 MB`、Windows `29.01 MB`）与未瘦身的 macOS 通用二进制（独立 UDZO 估算 `27.60 MB`）均超过 15 MB。仅提取单架构可执行文件后的独立压缩**估算值**均低于 15 MB：macOS 经 `lipo -thin arm64` 瘦身后的独立 UDZO DMG 估算为 `12.46 MB`（`11.88 MiB`），Windows 单独 `cua-driver.exe` 为 `11.24 MB`（`10.72 MiB`）gzip-9 / `7.29 MB`（`6.95 MiB`）LZMA-6 估算。安装包交付模式在 Stage 2 实产 DMG 与 Stage 3 实产 Windows NSIS EXE 真实增量实测前保持暂定；若实产安装包增量超过 15 MB、macOS 公证拒绝瘦身 `arm64`，或 Stage 3 证实 Windows 依赖 `cua-driver-uia.exe`（原始 `21.16 MB`），则立即切换为参照 [browser-operation](../../packages/experimental/browser-operation/README.zh.md) 的按需首次准备模式。 |
 
 ## 上游产物、强制摘要校验、签名与筛查边界
 
@@ -49,8 +49,8 @@ Stage 0 实测证据在 `darwin-arm64` 上支持选用方案 A，同时明确标
 | 最长公开工具名（`mcp__<server>__<tool>`） | `53` 字符（`mcp__agent-desktop__desktop_dismiss_all_notifications`） | `41` 字符（`mcp__cua-driver__set_agent_cursor_enabled`） | 均低于 DeepSeek 64 字符上限，无截断风险 |
 | 直连冷启动（`initialize` + `tools/list`，5 次） | 最小 `42.5 ms`、中位 `46.9 ms`、最大 `123.6 ms` | 最小 `112.1 ms`、中位 `138.8 ms`、最大 `146.7 ms` | 双后端 stdio 启动均较快 |
 | 受监督冷启动（Node + `tsx/esm` + `flock`，5 次） | 最小 `214.7 ms`、中位 `225.8 ms`、最大 `270.8 ms` | 最小 `243.3 ms`、中位 `261.7 ms`、最大 `281.3 ms` | 编译后的 `supervisor.js` 去除 `tsx/esm` 启动开销；远低于 `5,000 ms` 的 `statusTimeoutMs` |
-| 受租约启动权限探测（仅 `prompt: false`） | `agent-desktop status` CLI 子命令 | 经监督器调用 `check_permissions({ prompt: false })`：`26.9 ms`、`ok: true`、`leasedThroughSupervisor: true`、`attribution: "host"`、`direct_runtime: true`、`driverChildPids: []`、`probeHoldsLease: true`、并发竞争退出码 `2` 且含 `SHARED_DESKTOP_LEASE_HELD`、`noSecondDriverDuringContention: true`、`frontmostPidUnchanged: true`、`leaseReleasedAfterProbe: true` | 在独占租约下满足 `statusTimeoutMs`；**TCC 限制说明：** 本机此前已授予辅助功能与屏幕录制权限（`hostAlreadyGrantedTcc: true`、`ungrantedTccBehaviorVerified: false`），因此无法由已授权宿主证明未授权机器上的 TCC 静默与拒绝态行为 |
-| 内联多步批处理工具 | `desktop_batch`（实测可用） | **`0.28.0` 不存在 `run_steps`**；仅提供按录制目录回放的 `replay_trajectory` | Stage 1 技能禁止引导模型在 `0.28.0` 上调用 `run_steps`，改为顺序 `element_token` 动作加 `verify_state`，并显式保持内联批处理为未验证 |
+| 受租约启动权限探测（仅 `prompt: false`） | `agent-desktop status` CLI 子命令 | 经监督器调用 `check_permissions({ prompt: false })`：`26.9 ms`、`ok: true`、`leasedThroughSupervisor: true`、`attribution: "host"`、`direct_runtime: true`、`driverChildPids: []`、`probeHoldsLease: true`、并发竞争退出码 `2` 且含 `SHARED_DESKTOP_LEASE_HELD`、`noSecondDriverDuringContention: true`、`frontmostPidUnchanged: true`、`leaseReleasedAfterProbe: true`、`tccGrantState: "both-granted"`、`ungrantedTccBehaviorVerified: false` | 在独占租约下满足 `statusTimeoutMs`；**TCC 局限：** 本机已具备双项授权，且仅靠前台 PID 轮询无法在已授权、部分拒绝或完全拒绝宿主上独立证明系统未弹出 TCC 提示（缺少直接系统弹窗证据时 `ungrantedTccBehaviorVerified` 恒为 `false`） |
+| `run_steps` 批量执行稳定性（Stage 0 原定指标） | `desktop_batch`（实测可用） | **在锁定版本 `0.28.0` 上不支持且不可测量**：56 工具 MCP 目录与 55 工具原生 SDK 均缺失 `run_steps`（仅有录制目录回放 `replay_trajectory`） | Stage 1 技能禁止引导模型在 `0.28.0` 上调用 `run_steps`；顺序 `element_token` 步骤加 `verify_state` 已在良性夹具上单独实测，内联批处理保持未测量/不支持 |
 
 Stage 0 发现四项必须在 Stage 1 监督器与 `cua-driver` 技能中显式处理的运行细节：
 
@@ -78,7 +78,7 @@ Stage 0 发现四项必须在 Stage 1 监督器与 `cua-driver` 技能中显式�
 
 ## Windows 进程遏制可行性与产物核查
 
-由于当前宿主为 macOS `darwin-arm64`，未执行 Windows 实机运行验证，方案 A 在 `win32-x64` 上保持暂定。已对锁定的 `win32-x64` 产物以及仓库既有 Win32 进程与打包机制完成静态审计：
+**状态：真实 Windows 挂起拉起/作业对象原型与强杀遏制在 Stage 0 中未执行（仅有静态可行性证据）。** 由于当前宿主为 macOS `darwin-arm64`，Windows 挂起拉起/作业对象启动器原型与 Windows 运行时均未编译运行；方案 A 在 `win32-x64` 上保持暂定，且 `win32-x64` 在发布默认配置中保持禁用。**下一门禁：** 在 Stage 1/3 放行 Windows 支持前，于原生 `win32-x64` 主机编译并运行挂起拉起/作业对象原型与强杀子孙进程回收测试，同时完成真实 `cua-driver.exe mcp` 运行时与 `WinVerifyTrust` 校验，随后在 Stage 3 于已安装 EXE 上复测强杀回收。本机采集的静态可行性证据如下：
 
 - **产物可用性与 PE 元数据：** `cua-driver-rs-0.28.0-windows-x86_64-binary.zip`（`29.01 MB`）包含带非空 Authenticode 安全目录表的 PE32+ x86_64 可执行文件（含 `Cua AI, Inc.` 元数据；密码学 `WinVerifyTrust` 信任链校验待 Windows 实机验证）。`cua-driver.exe`（原始 `30.88 MB`、gz9 估算 `11.24 MB`、LZMA-6 估算 `7.29 MB`）为 `WINDOWS_CUI` 控制台子系统程序，仅导入 20 个 Windows 系统 DLL（无 `cua_driver_sdk.dll` 或 `.node` 导入）。同归档内的 `cua-driver-uia.exe`（原始 `21.16 MB`，`WINDOWS_CUI`）被上游 `EMBEDDING.md` 声明为默认关闭的守护进程内部保留组件，嵌入宿主不得拉起；Stage 3 仍需在真实 Windows 上确认单独 `cua-driver.exe mcp` 不触发或依赖该文件。
 - **命名管道独占租约：** Node 24 的 `net.Server.listen('\\\\.\\pipe\\octopus-desktop-operation-<sha256(appDataDirectory)>')` 经由 libuv `uv_pipe_bind` 携带 `FILE_FLAG_FIRST_PIPE_INSTANCE` 创建首实例，并发监听会收到 `EADDRINUSE`（映射为 `DesktopLeaseBusyError` / `SHARED_DESKTOP_LEASE_HELD`）。
@@ -118,14 +118,15 @@ node --import tsx/esm packages/experimental/desktop-operation/tests/stage0/stage
 
 ## 未验证目标与精确阻塞项
 
-| 目标 / 门禁 | 状态 | 精确阻塞项 |
+| 目标 / 门禁 | 状态 | 精确阻塞项与下一门禁 |
 | --- | --- | --- |
-| Windows `win32-x64` 运行时（`cua-driver.exe mcp`、`installed-driver.e2e.ts`、辅助进程派生、命名管道租约竞争、强杀监督器回收子孙进程、Explorer/Edge/WPS/Notepad 与 UIPI 拒绝） | **未验证** | 执行宿主为 macOS `darwin-arm64`（Darwin 25.5.0），本地无 Windows `win32-x64` 运行环境。方案 A 在 Windows 保持暂定，归属 Stage 3 与 `desktop-windows.yml`。 |
-| Windows Authenticode 密码学与信任链校验（`WinVerifyTrust` / `Get-AuthenticodeSignature`） | **未验证** | macOS 宿主仅能静态解析 PE 安全目录元数据；密码学验签、时间戳/吊销检查与 Windows 信任链校验须在 Stage 3 于 Windows 主机执行。 |
+| 真实 Windows 挂起拉起 / 作业对象遏制原型与强杀回收 | **未执行 / 未验证** | 执行宿主为 macOS `darwin-arm64`，Stage 0 仅取得静态可行性证据（`packages/subprocess/win32-process` 32 项无密钥单元测试、PE `WINDOWS_CUI` 解析、libuv 命名管道设计核查）。**下一门禁：** 在放行 Windows 前于原生 `win32-x64` 运行环境编译并实测挂起拉起/作业对象启动器原型及强杀子孙进程退出（Stage 1 Windows 测试），再于 Stage 3 已安装 EXE 上复测。 |
+| Windows `win32-x64` 运行时（`cua-driver.exe mcp`、`installed-driver.e2e.ts`、辅助进程派生、命名管道租约竞争、Explorer/Edge/WPS/Notepad 与 UIPI 拒绝） | **未验证** | 执行宿主为 macOS `darwin-arm64`（Darwin 25.5.0），本地无 Windows `win32-x64` 运行环境。方案 A 在 Windows 保持暂定，且 `win32-x64` 在发布默认配置中保持禁用，直至原生 Windows 实证与 Stage 3 / `desktop-windows.yml` 通过。 |
+| Windows Authenticode 密码学与信任链校验（`WinVerifyTrust` / `Get-AuthenticodeSignature`） | **未验证** | macOS 宿主仅能静态解析 PE 安全目录元数据；密码学验签、时间戳/吊销检查与 Windows 信任链校验须在 Stage 3 放行前于 Windows 主机执行。 |
 | 完整第三方传递依赖 / SBOM 许可证审计 | **未验证** | Stage 0 仅对已知禁止组件（`cua-perception`、OmniParser、MPL-2.0 运行时、显式 GPL/AGPL 标记）执行文件名与字符串筛查并记录上游 MIT 声明；完整静态链接 Rust/C 依赖许可证核查须在 Stage 2/3 分发前结合上游 SBOM/声明完成。 |
-| 未授权 / 拒绝态 macOS TCC 静默表现与拒绝上报 | **未验证** | Stage 0 的 macOS 宿主在执行前已授予辅助功能（`true`）与屏幕录制（`true`）权限（`hostAlreadyGrantedTcc: true`、`ungrantedTccBehaviorVerified: false`）；须在 Stage 2 于全新未授权 macOS 用户或虚拟机复测。 |
-| 实产 Octopus DMG 与 Windows NSIS EXE 安装包真实体积增量 | **未验证** | Stage 0 压缩数值（独立 UDZO `12.46 MB`、gz9 `11.24 MB`、LZMA-6 `7.29 MB`）仅为单文件载荷估算；Stage 0 禁止构建发布安装包，真实增量须在 Stage 2 与 Stage 3 实测。 |
-| 内联多步批处理（`run_steps`） | **未验证 / 缺失** | 锁定的 `cua-driver-rs-v0.28.0` 暴露 56 个 MCP 工具（原生 SDK 为 55 个），不存在 `run_steps` 工具（仅有录制目录回放 `replay_trajectory`）。Stage 2 改为验证 `get_window_state`、顺序 `element_token` 动作与 `verify_state`。 |
+| 未授权 / 拒绝态 macOS TCC 静默与无副作用表现（`check_permissions({ prompt: false })`） | **未验证** | Stage 0 的 macOS 宿主已持有辅助功能（`true`）与屏幕录制（`true`）双项授权（`tccGrantState: "both-granted"`），且本测试框架无法仅凭前台 PID 轮询在已授权、部分拒绝或完全拒绝宿主上独立证明系统未弹出 TCC 提示（`ungrantedTccBehaviorVerified` 恒为 `false`）。须在 Stage 2 于未授权 macOS 用户或虚拟机结合直接系统弹窗观测复测。 |
+| 实产 Octopus DMG 与 Windows NSIS EXE 安装包真实体积增量 | **未验证** | Stage 0 压缩数值（独立 UDZO `12.46 MB`、gz9 `11.24 MB`、LZMA-6 `7.29 MB`）仅为单文件载荷估算；Stage 0 禁止构建发布安装包。交付模式保持暂定，待 Stage 2 实产 DMG 与 Stage 3 实产 NSIS EXE 增量实测定案。 |
+| `run_steps` 批量执行稳定性（Stage 0 原定指标） | **不支持 / 不可测量** | 锁定的 `cua-driver-rs-v0.28.0` 暴露 56 个 MCP 工具（原生 SDK 为 55 个），不存在 `run_steps` 工具（仅有录制目录回放 `replay_trajectory`）。顺序 `element_token` 步骤与 `verify_state` 已在良性夹具上单独实测；Stage 2 验证这些可观测能力，并显式保持内联批处理为未验证。 |
 | macOS `darwin-x64` 运行时 | **未验证** | 执行宿主为 Apple Silicon `darwin-arm64`，本地无 Intel Mac（`x86_64`）宿主。 |
 | 生产/个人五类桌面应用矩阵（Finder、Chrome、Excel/WPS、飞书/微信、TextEdit） | **未验证** | Stage 0 安全约束禁止操作个人应用、用户配置或发送真实消息，需在独立干净实验虚拟机与测试账号下验证。 |
 | `DeepSeek-V4.1-Flash`（图像）与 `DeepSeek-V4-Pro`（纯文本）真实 API 模型端到端任务成功率 | **未验证** | 当前环境未配置 `DEEPSEEK_API_KEY`。本地已完成无密钥 DSH MCP 桥接层模态准入（`text` vs `text+image`）与纯文本 AX 任务闭环验证。 |

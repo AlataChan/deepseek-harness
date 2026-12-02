@@ -21,8 +21,8 @@
   en: 9871a0af48f0ce10
   zh: c924202e0b426d7e
 /octopus-desktop-operation-cua-driver-integration-plan/architecture-decisions/3-cross-platform-exclusive-desktop-lease:
-  en: 56ab7ae73709c9b0
-  zh: 76ff09db7593603b
+  en: 7bdbf02a2c3a062a
+  zh: 20c90781844b4fb3
 /octopus-desktop-operation-cua-driver-integration-plan/architecture-decisions/4-delivery-model-and-installer-size-budget:
   en: bdd2453f22402e5a
   zh: c0c0238d7b600804
@@ -30,8 +30,8 @@
   en: f9fbf10b54b5b41f
   zh: 978e54ecd577a57f
 /octopus-desktop-operation-cua-driver-integration-plan/architecture-decisions/6-permissions-safety-boundaries-and-chinese-desktop-ux:
-  en: 3922c33edb7e5ad3
-  zh: f12aba98b0c49821
+  en: 49445ae6da4e3d4f
+  zh: fb41f918eecd6812
 /octopus-desktop-operation-cua-driver-integration-plan/architecture-decisions/7-installed-preset-refresh:
   en: 931417d7fb489a68
   zh: aa05a7d8f20b1266
@@ -39,17 +39,17 @@
   en: 4e7dbcb3809d9fcf
   zh: 0705e0036b4c9bf9
 /octopus-desktop-operation-cua-driver-integration-plan/staged-implementation-plan/stage-0-benchmark-and-backend-selection-spike-no-user-facing-change:
-  en: 9f6a8d0faf940238
-  zh: 9b353a9ab8519c8e
+  en: e4a23552a81f68e8
+  zh: c81cc7ebed70e0e8
 /octopus-desktop-operation-cua-driver-integration-plan/staged-implementation-plan/stage-1-backend-adapter-cross-platform-lease-and-supervisor-refactor:
-  en: a59cca3b3fc8b8ca
-  zh: 6cc24cb509c2e3ae
+  en: 81d2fe99c6b7afb6
+  zh: 470d9cecf36b0f13
 /octopus-desktop-operation-cua-driver-integration-plan/staged-implementation-plan/stage-2-macos-dmg-staging-signing-and-verification:
   en: 576176847fbce79a
   zh: fc45d71f312da266
 /octopus-desktop-operation-cua-driver-integration-plan/staged-implementation-plan/stage-3-windows-exe-win32-x64-rollout:
-  en: 2250e42a25bbf44f
-  zh: fec3f1da06e97227
+  en: 0d6e832cab70e47c
+  zh: c984c6444915489a
 /octopus-desktop-operation-cua-driver-integration-plan/staged-implementation-plan/stage-4-default-cutover-and-agent-desktop-retirement:
   en: 1300f227fc46541b
   zh: aa265e267cac07df

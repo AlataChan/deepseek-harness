@@ -52,7 +52,7 @@
 在 `src/lease.ts` 中将租约获取拆分为按平台选择的 `DesktopLease` 适配器，并且只在 POSIX 上加载 flock 绑定，使 Windows 托管器永远不会解析 POSIX 原生插件：
 
 - **macOS（`darwin-arm64`、`darwin-x64`）：** 保留现有的非阻塞独占 `flock`，锁定 `<appDataDirectory>/agent-desktop.lock` 并经 stdio fd 3 继承给子进程，确保托管器被杀后只要子进程仍在运行就不会提前释放租约。两个后端共用这一路径；若按后端使用不同锁文件，`agent-desktop` 子进程与 `cua-driver` 子进程就能同时操作同一桌面。该文件永不重命名、永不删除。
-- **Windows（`win32-x64`）：** 托管器用 `net.Server` 监听 `\\.\pipe\octopus-desktop-operation-<sha256(appDataDirectory)>`；libuv 以独占方式创建首个管道实例，第二个监听者会以 `EADDRINUSE` 失败，统一映射为 `DesktopLeaseBusyError` 与 `SHARED_DESKTOP_LEASE_HELD`。驱动开始执行前必须纳入关闭即终止、禁止脱离的专用 Windows 作业对象，辅助进程亦受约束。执行前若无法确认约束生效，终止启动。由 Windows 专用托管启动器创建挂起的驱动进程，将其纳入专用作业对象，成功后才恢复执行。加入失败时终止并回收挂起的子进程。启动器随 EXE 打包校验。阶段 0 验证原型，阶段 3 在 Windows 安装版验收子进程和孙进程同时退出。
+- **Windows（`win32-x64`）：** 托管器用 `net.Server` 监听 `\\.\pipe\octopus-desktop-operation-<sha256(appDataDirectory)>`；libuv 以独占方式创建首个管道实例，第二个监听者会以 `EADDRINUSE` 失败，统一映射为 `DesktopLeaseBusyError` 与 `SHARED_DESKTOP_LEASE_HELD`。驱动开始执行前必须纳入关闭即终止、禁止脱离的专用 Windows 作业对象，辅助进程亦受约束。执行前若无法确认约束生效，终止启动。由 Windows 专用托管启动器创建挂起的驱动进程，将其纳入专用作业对象，成功后才恢复执行。加入失败时终止并回收挂起的子进程。启动器随 EXE 打包校验。阶段 0 验证原型，阶段 3 在 Windows 安装版验收子进程和孙进程同时退出（阶段 0 在 macOS 上未执行该真实原型，仅完成静态可行性核查；在 Windows 放行前仍须补齐原生 `win32-x64` 原型与强杀遏制实证）。
 
 ### 4. 分发模式与安装包体积预算
 
@@ -74,7 +74,7 @@ Octopus 安装包对体积高度敏感。根据阶段 0 实测的压缩体积增
 
 不能要求普通桌面用户通过原始 MCP JSON 报错自行排查系统权限问题：
 
-- **启动权限探测：** `check_permissions` 是 MCP 工具而非 CLI 子命令。对 `cua-driver` 后端，注册器的探测会在现有 `statusTimeoutMs`（默认 5000 ms）限时内打开一次短 MCP 会话（initialize、以 `prompt: false` 调用 `tools/call check_permissions`、关闭），先非阻塞获取同一桌面租约并持有至子进程退出，并将结果映射为 `desktopOperationDescription` 已在使用的 `ready` / `denied` / `unavailable`。阶段 0 已在 `darwin-arm64` 验证该受租约托管探测可持有锁、在租约竞争时拒绝并发拉起且不产生第二个驱动进程、不改变前台焦点且无子进程；但因阶段 0 的 macOS 宿主已预先授予辅助功能与屏幕录制权限，未授权机器上的 TCC 静默表现与拒绝态上报仍未验证，须在阶段 2 于未授权宿主复测。绝不静默修改 TCC。输出简明中文指引，说明需要开启的系统设置面板（辅助功能 `辅助功能`、屏幕录制 `屏幕录制`），并说明开启屏幕录制后需重启 Octopus。验证已有 Agent 占用租约时，显示忙碌，保留上次权限状态，不启动探测子进程。
+- **启动权限探测：** `check_permissions` 是 MCP 工具而非 CLI 子命令。对 `cua-driver` 后端，注册器的探测会在现有 `statusTimeoutMs`（默认 5000 ms）限时内打开一次短 MCP 会话（initialize、以 `prompt: false` 调用 `tools/call check_permissions`、关闭），先非阻塞获取同一桌面租约并持有至子进程退出，并将结果映射为 `desktopOperationDescription` 已在使用的 `ready` / `denied` / `unavailable`。阶段 0 已在 `darwin-arm64` 验证该受租约托管探测可持有锁、在租约竞争时拒绝并发拉起且不产生第二个驱动进程、前台 PID 未变且无子进程；但仅靠前台 PID 轮询无法在已授权、部分拒绝或完全拒绝宿主上独立证明系统未弹出 TCC 提示（且本机此前已双项授权），因此未授权态 TCC 无副作用表现仍未验证，须在阶段 2 于未授权宿主结合直接系统弹窗观测复测。绝不静默修改 TCC。输出简明中文指引，说明需要开启的系统设置面板（辅助功能 `辅助功能`、屏幕录制 `屏幕录制`），并说明开启屏幕录制后需重启 Octopus。验证已有 Agent 占用租约时，显示忙碌，保留上次权限状态，不启动探测子进程。
 - **Windows UIA / UIPI 提示：** 以中文明确说明 UIPI 限制（非管理员权限的 Octopus 无法操作管理员权限窗口或 UAC 安全桌面）。所有 Windows 子进程都隐藏控制台窗口，这是现有 Tauri 测试 `every_desktop_child_process_hides_its_console` 对桌面拉起进程的要求。
 - **按平台给出预设文案：** 打包的描述写的是「在这台 Mac 上…」。将按平台区分的句子移入 `desktopOperationCopy`，使 Windows 主机永远不显示 Mac 措辞，包括预设目录早已复制过的用户。
 - **后台优先模型指引：** 参照 [computer-use-cua-driver-native](../../packages/experimental/computer-use-cua-driver-native/README.zh.md#model-experience) 提供 `cua-driver` 技能：先定位目标应用与窗口，操作前获取最新状态，优先使用 `element_token` 而非原始坐标，优先后台投递并在被拒时禁止静默切前台重试，在锁定的 `0.28.0` 上使用顺序 `element_token` 动作配合 `verify_state`（内联 `run_steps` 批处理在 `0.28.0` 中不存在且保持未验证，直至后续锁定版本提供），禁止调用 `install_ffmpeg`、`check_for_update` 与个人浏览器配置挂载，并在取消后先检查当前状态再决定是否重试（已投递输入不可回滚）。托管器须通过环境变量禁用 `cua-driver` 遥测与更新检查。
@@ -92,18 +92,18 @@ Octopus 安装包对体积高度敏感。根据阶段 0 实测的压缩体积增
 ### 阶段 0：基线评估与后端选型验证（不改变用户可见行为）
 
 1. 在 `darwin-arm64` 与 `win32-x64` 上，用现有 [computer-use-cua-driver-mcp](../../packages/experimental/computer-use-cua-driver-mcp/README.zh.md) 的 e2e 测试（`DSH_COMPUTER_USE_MCP_EXECUTABLE`）实测 `cua-driver-rs-v0.28.0` 独立 `cua-driver` 的 `mcp` 模式（macOS 上加 `--direct`），并记录上游是否为每个平台发布已签名的独立二进制。
-2. 实测并记录基准数据：各平台未压缩与压缩后二进制体积、发现的工具数量与 Schema Token 开销（对比 `agent-desktop 1.2.0` 的 67 个工具）、冷启动耗时、五类常用软件（访达/资源管理器、Chrome/Edge、Excel/WPS、飞书/微信、文本编辑/记事本）的后台窗口命中率、`DeepSeek-V4.1-Flash`（图片输入）与 `DeepSeek-V4-Pro`（纯文本）上的任务成功率、内联批处理（`run_steps`）是否存在、Windows 上拉起的辅助进程、受租约托管的 `check_permissions({ prompt: false })` 探测及其租约竞争表现，以及 macOS `codesign` 与公证表现。
+2. 实测并记录基准数据：各平台未压缩与压缩后二进制体积、发现的工具数量与 Schema Token 开销（对比 `agent-desktop 1.2.0` 的 67 个工具）、冷启动耗时、五类常用软件（访达/资源管理器、Chrome/Edge、Excel/WPS、飞书/微信、文本编辑/记事本）的后台窗口命中率、`DeepSeek-V4.1-Flash`（图片输入）与 `DeepSeek-V4-Pro`（纯文本）上的任务成功率、`run_steps` 批量执行稳定性、Windows 上拉起的辅助进程、以 `prompt: false` 调用 `check_permissions` 是否无副作用，以及 macOS `codesign` 与公证表现。
 3. 在进入阶段 1 前拍板两项决策：选用方案 A（独立 CLI）还是方案 B（独立 Node 子进程），以及按 15 MB 压缩体积阈值选用离线内置还是首次按需准备。
-4. **阶段 0 实测状态：** `darwin-arm64` 良性夹具子集已通过（[阶段 0 报告](2026-12-01-octopus-desktop-operation-cua-driver-stage0-report.zh.md)），在 `darwin-arm64` 选定方案 A，在 `win32-x64` 暂定方案 A（有待实机复核），并将独立文件压缩数值视为估算值，待阶段 2 实产 DMG 与阶段 3 实产 Windows EXE 体积增量实测定案。Windows `win32-x64` 实机执行、`darwin-x64` 实机执行、未授权 macOS TCC 表现、五类真实/实验应用矩阵、真实 DeepSeek API 运行、Windows `WinVerifyTrust` 信任链校验、完整传递依赖 SBOM 许可证核查、内联 `run_steps` 批处理（`0.28.0` 缺失）及 macOS Developer ID 公证仍处于待验收状态。
+4. **阶段 0 实测状态与分平台依赖：** `darwin-arm64` 良性夹具子集已通过（[阶段 0 报告](2026-12-01-octopus-desktop-operation-cua-driver-stage0-report.zh.md)）；在锁定的 `cua-driver-rs-v0.28.0` 上，`run_steps` 批量执行稳定性**不支持且不可测量**（56 工具 MCP 目录缺失该接口；顺序 `element_token` 动作与 `verify_state` 已单独实测）；未授权态 `check_permissions({ prompt: false })` 的无弹窗表现仍未验证（本机已授权，且前台 PID 轮询无法在部分或完全拒绝态证明无系统弹窗）；真实 Windows 挂起拉起/作业对象原型与强杀遏制在阶段 0 **未执行**（macOS 宿主，仅有静态可行性证据）。分平台依赖与发布默认行为：macOS 上可基于方案 A 推进可逆的阶段 1 适配器开发，同时保持发布默认行为不变（默认后端维持 `'agent-desktop'` 且仅限 `darwin-arm64`，`win32-x64` 保持禁用，`standard` 不变）；安装包交付模式（离线内置或按需准备）基于单文件压缩估算值保持**暂定**，待阶段 2 实产 DMG 与阶段 3 实产 Windows NSIS EXE 体积增量（及 macOS 公证）实测定案；Windows 放行及 `win32-x64` 方案 A 确认须先完成原生 `win32-x64` 挂起拉起/作业对象原型、强杀遏制、`cua-driver.exe mcp` 运行时与 `WinVerifyTrust` 实证。
 
 ### 阶段 1：后端抽象、跨平台租约与托管器重构
 
-1. 为 `packages/experimental/desktop-operation` 增加经过校验的 `backend` 配置字段（`'agent-desktop' | 'cua-driver'`，在阶段 2 验收通过前默认保持 `'agent-desktop'`），确保迁移可逆。
+1. 为 `packages/experimental/desktop-operation` 增加经过校验的 `backend` 配置字段（`'agent-desktop' | 'cua-driver'`，在阶段 2 macOS 与阶段 3 Windows 全部验收通过并进入阶段 4 切换前，发布默认保持仅在 `darwin-arm64` 上使用 `'agent-desktop'`、`win32-x64` 保持禁用且 `standard` 不变），确保 macOS 适配器迁移可逆。
 2. 重构 `src/assets.ts`、`src/platform.ts`、`src/preset.ts`、`src/refusal.ts` 与 `src/supervisor.ts`，将后端专属二进制路径、启动权限探测、环境变量、启动参数、`serverName` 与技能目录收拢到强类型的 `resolveBackend(config, platform, arch): BackendSpec` 步骤中，消除对 `agent-desktop` 路径的硬编码。托管器不再向 `cua-driver` 子进程转发 `AGENT_DESKTOP_*` 变量。
-3. 在 `src/lease.ts` 中与现有 POSIX `flock` 并列实现 Windows 命名管道租约，仅在 POSIX 上加载 flock 绑定，两个后端保持共用 `agent-desktop.lock` 这一路径，并在 `win32` 隐藏子进程控制台窗口。
+3. 在 `src/lease.ts` 中实现按平台选择的 `DesktopLease` 适配器（仅在 POSIX 上加载 `flock` 绑定且两后端继续共用 `agent-desktop.lock`），并同步构建 Windows 命名管道租约与挂起拉起/作业对象遏制启动器原型（在 `win32` 隐藏子进程控制台窗口）。在原生 `win32-x64` 原型与运行时遏制实证通过前，`src/platform.ts` 发布默认配置继续禁用 `win32-x64`。
 4. 实现决策 7 的已安装预设刷新，并将按平台区分的预设描述移入 `desktopOperationCopy`。
 5. 新增 `cua-driver` 技能与中文文案（`src/copy.ts`，如需新增状态卡片或弹窗则补充客户端词典条目），覆盖 macOS TCC 缺权、Windows UIPI 拒绝、租约竞争（`SHARED_DESKTOP_LEASE_HELD`）与纯文本模型路由。
-6. 补齐单元测试与 Mock MCP 生命周期测试：两种后端解析；同一锁文件上 `agent-desktop` 子进程与 `cua-driver` 子进程之间的 POSIX 互斥；Windows 互斥；Windows 上杀死托管器会终止子进程并释放管道，杀死子进程会使托管器退出并释放管道；启动超时；子进程崩溃不拖垮伴随进程；取消传播；陈旧的已安装预设不会泄漏 `agent-desktop` 技能；以及 `standard` 预设隔离。
+6. 补齐单元测试与 Mock MCP 生命周期测试：两种后端解析；同一锁文件上 `agent-desktop` 子进程与 `cua-driver` 子进程之间的 POSIX 互斥；启动超时；子进程崩溃不拖垮伴随进程；取消传播；陈旧的已安装预设不会泄漏 `agent-desktop` 技能；以及 `standard` 预设隔离。在原生 `win32-x64` 运行环境执行 Windows 命名管道互斥及强杀托管器后子孙进程退出测试（补齐阶段 0 未执行的 Windows 原型与遏制门禁，作为阶段 3 放行前置条件）。
 7. 新增真实组合测试：经 Loader 启动仅供测试的 `cordis.yml` 并接入 Mock Cua Driver MCP 服务器，断言 `mcp__cua-driver__*` 工具目录；并在 `snapshots/session/` 下新增无密钥录制会话快照，固定 `cua-driver` 后端模型可见的工具目录与技能文本。
 
 ### 阶段 2：macOS DMG 置入、签名与验收
@@ -115,7 +115,7 @@ Octopus 安装包对体积高度敏感。根据阶段 0 实测的压缩体积增
 
 ### 阶段 3：Windows EXE（`win32-x64`）落地
 
-1. 在 `packages/experimental/desktop-operation/src/platform.ts` 中为 `cua-driver` 后端放开 `win32-x64` 支持，同时保持 `agent-desktop` 仅限 macOS。
+1. 仅在原生 `win32-x64` 挂起拉起/作业对象原型与强杀遏制实证、`cua-driver.exe mcp` 实机与辅助进程核验及 `WinVerifyTrust` 校验全部通过后，在 `packages/experimental/desktop-operation/src/platform.ts` 中为 `cua-driver` 后端放开 `win32-x64` 支持，同时保持 `agent-desktop` 仅限 macOS。
 2. 将 Windows 产物置入（或按需准备校验）接入 [scripts/build-exe.mjs](../../scripts/build-exe.mjs)、[scripts/verify-desktop-exe.mjs](../../scripts/verify-desktop-exe.mjs) 与 [.github/workflows/desktop-windows.yml](../../.github/workflows/desktop-windows.yml)，加入 AGPL-3.0 拦截与零控制台闪烁检查。`verify-desktop-exe.mjs` 在 Windows 上不得要求 POSIX flock 原生插件。
 3. 在 `master`（或特性验证触发）运行 `desktop-windows.yml`，实测安装后的 Windows EXE 启动、以 Windows 措辞注册的 `desktop-operation` 预设、命名管道租约互斥、记事本/资源管理器/Edge 的后台 UIA 操作，以及面对管理员窗口时的 UIPI 如实拒绝提示。
 

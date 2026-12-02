@@ -367,18 +367,30 @@ describe('Stage 0 artifact inspector', () => {
       probeHoldsLease: true,
       contentionExitCode: 2,
       frontmostPidUnchanged: true,
+      tccGrantState: 'both-granted',
       hostAlreadyGrantedTcc: true,
       ungrantedTccBehaviorVerified: false,
     })
-    expect(grantedObservation.tccBehaviorNote).toMatch(/cannot be established from an already-granted host/i)
+    expect(grantedObservation.tccBehaviorNote).toMatch(/cannot establish ungranted macOS TCC/i)
 
-    const ungrantedObservation = validatePermissionProbeObservation({
-      ...baseInput,
-      accessibility: false,
-      screenRecording: false,
-    })
-    expect(ungrantedObservation.hostAlreadyGrantedTcc).toBe(false)
-    expect(ungrantedObservation.ungrantedTccBehaviorVerified).toBe(true)
+    // Partial and full denial must still report ungranted TCC prompt-suppression as unverified
+    // even when frontmostPidBefore === frontmostPidAfter, because PID polling cannot prove absence of OS prompts.
+    for (const deniedCase of [
+      { accessibility: true, screenRecording: false, expectedState: 'partial-grant' },
+      { accessibility: false, screenRecording: true, expectedState: 'partial-grant' },
+      { accessibility: false, screenRecording: false, expectedState: 'both-denied' },
+    ] as const) {
+      const deniedObservation = validatePermissionProbeObservation({
+        ...baseInput,
+        accessibility: deniedCase.accessibility,
+        screenRecording: deniedCase.screenRecording,
+      })
+      expect(deniedObservation.tccGrantState).toBe(deniedCase.expectedState)
+      expect(deniedObservation.hostAlreadyGrantedTcc).toBe(false)
+      expect(deniedObservation.frontmostPidUnchanged).toBe(true)
+      expect(deniedObservation.ungrantedTccBehaviorVerified).toBe(false)
+      expect(deniedObservation.tccBehaviorNote).toMatch(/remains unverified without direct OS prompt evidence/i)
+    }
 
     const secondDriverObservation = validatePermissionProbeObservation({
       ...baseInput,
