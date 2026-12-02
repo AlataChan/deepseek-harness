@@ -1,6 +1,6 @@
 {
   "name": "@deepseek-ai/dsh-experimental-desktop-operation",
-  "description": "Desktop-operation preset that owns one shared macOS desktop session through pinned agent-desktop",
+  "description": "Desktop-operation preset that owns one shared local desktop session through pinned agent-desktop or cua-driver",
   "version": "0.2.1-alpha.1",
   "repository": {
     "type": "git",
@@ -35,6 +35,9 @@
     "preset/**",
     "native/LICENSE",
     "native/PIN.json",
+    "native/CUA_LICENSE",
+    "native/CUA_PIN.json",
+    "native/skills/**",
     "lib/types/**/*.d.ts"
   ],
   "scripts": {

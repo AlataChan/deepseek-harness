@@ -70,6 +70,21 @@ jobs:
       - name: Build Tauri application
         working-directory: apps/desktop/src-tauri
         run: pnpm dlx @tauri-apps/cli@2.11.4 build --bundles app
+      - name: Build Rust carrier harness for readiness checks
+        run: cargo build --manifest-path apps/desktop/src-tauri/Cargo.toml --features harness --bin carrier-harness
+      - name: Fetch pinned desktop-operation archives
+        run: |
+          set -euo pipefail
+          ad_archive="$RUNNER_TEMP/agent-desktop-v1.2.0-aarch64-apple-darwin.tar.gz"
+          curl --fail --silent --show-error --location --retry 2 --max-time 180 \
+            "https://github.com/lahfir/agent-desktop/releases/download/v1.2.0/agent-desktop-v1.2.0-aarch64-apple-darwin.tar.gz" \
+            -o "$ad_archive"
+          echo "AGENT_DESKTOP_ARCHIVE=$ad_archive" >> "$GITHUB_ENV"
+          cua_pin="packages/experimental/desktop-operation/native/CUA_PIN.json"
+          cua_url="$(node -p 'JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8")).archives["darwin-universal"].url' "$cua_pin")"
+          cua_archive="$RUNNER_TEMP/cua-driver-rs-0.28.0-darwin-universal-binary.tar.gz"
+          curl --fail --silent --show-error --location --retry 2 --max-time 300 "$cua_url" -o "$cua_archive"
+          echo "CUA_DRIVER_ARCHIVE=$cua_archive" >> "$GITHUB_ENV"
       - name: Assemble and verify application before importing credentials
         run: bash scripts/build-dmg.sh --arch "$DSH_BUILD_ARCH" --prepare-only
       - name: Import public Developer ID and notary credentials
@@ -114,10 +129,15 @@ jobs:
           images=(dist/*.dmg)
           [[ ${#images[@]} == 1 ]] || exit 1
           mountpoint="$(mktemp -d)"
-          trap 'hdiutil detach "$mountpoint"; rmdir "$mountpoint"' EXIT
+          installed="$RUNNER_TEMP/installed-cua-check"
+          trap 'hdiutil detach "$mountpoint" || true; rm -rf "$mountpoint" "$installed"' EXIT
           hdiutil verify "${images[0]}"
           hdiutil attach -readonly -nobrowse -mountpoint "$mountpoint" "${images[0]}"
           bash scripts/verify-desktop-bundle.sh "$mountpoint/octopus_DSH.app"
+          mkdir -p "$installed"
+          ditto "$mountpoint/octopus_DSH.app" "$installed/octopus_DSH.app"
+          xattr -cr "$installed/octopus_DSH.app" || true
+          node scripts/verify-desktop-operation-macos-installed.mjs "$installed/octopus_DSH.app"
       - name: Upload the disk image
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:

@@ -1,0 +1,14 @@
+version: 1
+scenario: desktop-operation-cua-driver
+profile: headless
+composition: desktop-operation-cua-driver
+recording: authored
+header:
+  class: desktop-operation-cua-driver
+  pin: true
+replay:
+  override: true
+workspace:
+  setup: desktop-operation-cua-driver-skill
+input:
+  task: Load the cua-driver skill, check desktop permissions without prompting, inspect window 101 in the background, click Apply, verify the window state, and reply with DONE.

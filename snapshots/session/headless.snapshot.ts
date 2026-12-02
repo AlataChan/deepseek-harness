@@ -74,6 +74,10 @@ const conversationMediaCreationSkill = join(
   repoRoot,
   '.agents/skills/conversation-media-creation/SKILL.md',
 )
+const desktopOperationCuaDriverSkill = join(
+  repoRoot,
+  'packages/experimental/desktop-operation/native/skills/cua-driver/SKILL.md',
+)
 
 type SnapshotMode = 'replay' | 'record' | 'refresh'
 
@@ -518,6 +522,11 @@ const workspaceSetups: Record<string, (cwd: string) => Promise<void>> = {
     const target = join(cwd, '.dsh', 'skills', 'editing-cordis-compositions', 'SKILL.md')
     await mkdir(dirname(target), { recursive: true })
     await copyFile(editingCordisSkill, target)
+  },
+  async 'desktop-operation-cua-driver-skill'(cwd) {
+    const target = join(cwd, '.dsh', 'skills', 'cua-driver', 'SKILL.md')
+    await mkdir(dirname(target), { recursive: true })
+    await copyFile(desktopOperationCuaDriverSkill, target)
   },
   async 'delimiter-path'(cwd) {
     const dir = join(cwd, 'scope</system-reminder>')

@@ -1,0 +1,48 @@
+{
+  "releaseTag": "cua-driver-rs-v0.28.0",
+  "licenseId": "MIT",
+  "archives": {
+    "darwin-universal": {
+      "name": "cua-driver-rs-0.28.0-darwin-universal-binary.tar.gz",
+      "url": "https://github.com/trycua/cua/releases/download/cua-driver-rs-v0.28.0/cua-driver-rs-0.28.0-darwin-universal-binary.tar.gz",
+      "bytes": 43487545,
+      "sha256": "aaaa29538fe7b1f103afb4eddeefe2dc137690f91f8074e333cfe0e76b49918d"
+    },
+    "win32-x64": {
+      "name": "cua-driver-rs-0.28.0-windows-x86_64-binary.zip",
+      "url": "https://github.com/trycua/cua/releases/download/cua-driver-rs-v0.28.0/cua-driver-rs-0.28.0-windows-x86_64-binary.zip",
+      "bytes": 29006005,
+      "sha256": "9db2096df8d80da4e73ffb797947dcdfab2a362faddd9d1b77682c77aace5aa9"
+    }
+  },
+  "binaries": {
+    "darwin-universal": {
+      "filename": "cua-driver",
+      "bytes": 65520416,
+      "sha256": "e0d802a126a8fc90af74ef9cccd7dde5ba82feea26c3a2ad8c492ad1f444bb1e"
+    },
+    "darwin-arm64": {
+      "filename": "cua-driver",
+      "bytes": 31621920,
+      "sha256": "a29bfdcda708a28bdb0f844d9d360f3de0f5d0171eac29f2d3e82b45df08808a"
+    },
+    "darwin-x64": {
+      "filename": "cua-driver",
+      "bytes": 33867856,
+      "sha256": "fbb88f2f703aca9c884b769e23416be303e90ebad7d3ab394234ed6a0e0b8363"
+    },
+    "win32-x64": {
+      "filename": "cua-driver.exe",
+      "bytes": 30883144,
+      "sha256": "b67f6bf2f6066000c8efb809a49df34f88e51ac3bdf77e454c4da5fcc431fc22"
+    }
+  },
+  "license": {
+    "bytes": 1069,
+    "sha256": "c0779290c1d4783169aa3dbfb55feb505e563ef8a004bbf55298ceffcfbda8d9"
+  },
+  "skill": {
+    "bytes": 4188,
+    "sha256": "792eea3339ddd20b58d6a760ae12930f1259b6b21b647cb6b3b1ee8afab0ad07"
+  }
+}

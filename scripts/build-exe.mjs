@@ -279,6 +279,54 @@ run(process.execPath, [
 ])
 ok('Desktop profile plugins staged')
 
+info('Staging pinned standalone Cua Driver and Windows Job containment launcher')
+const desktopOperationPlugin = join(pluginResources, '@deepseek-ai', 'dsh-experimental-desktop-operation')
+const cuaPin = JSON.parse(
+  readFileSync(join(REPO_ROOT, 'packages', 'experimental', 'desktop-operation', 'native', 'CUA_PIN.json'), 'utf8'),
+)
+const cuaWinArchiveSpec = cuaPin.archives['win32-x64']
+const cuaWinArchive = process.env.CUA_DRIVER_WINDOWS_ARCHIVE?.trim()
+  || process.env.CUA_DRIVER_ARCHIVE?.trim()
+  || join(CACHE, cuaWinArchiveSpec.name)
+if (!existsSync(cuaWinArchive) || sha256(cuaWinArchive) !== cuaWinArchiveSpec.sha256) {
+  await download(cuaWinArchiveSpec.url, cuaWinArchive)
+}
+run(process.execPath, [
+  '--import',
+  'tsx/esm',
+  join(REPO_ROOT, 'scripts', 'stage-cua-driver-assets.ts'),
+  '--archive',
+  cuaWinArchive,
+  '--dest',
+  desktopOperationPlugin,
+  '--target',
+  'win32-x64',
+])
+run(process.execPath, [
+  '--import',
+  'tsx/esm',
+  join(REPO_ROOT, 'scripts', 'verify-cua-driver-digest.ts'),
+  '--unsigned',
+  '--target',
+  'win32-x64',
+  '--root',
+  desktopOperationPlugin,
+])
+run(process.execPath, [
+  join(REPO_ROOT, 'scripts', 'build-desktop-win32-launcher.mjs'),
+  '--output',
+  join(desktopOperationPlugin, 'native', 'desktop-operation-win32-launcher.exe'),
+])
+run(process.execPath, [
+  join(REPO_ROOT, 'scripts', 'verify-desktop-cua-hygiene.mjs'),
+  '--resources',
+  RESOURCES,
+  '--require-cua',
+  '--platform',
+  'win32',
+])
+ok('Standalone cua-driver.exe + Win32 Job launcher staged and verified')
+
 info('Preparing bundled skills')
 const skillResources = join(RESOURCES, 'bundled-skills')
 rmSync(skillResources, { recursive: true, force: true })

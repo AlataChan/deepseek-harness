@@ -204,6 +204,19 @@ try {
   bad(`Agent-Reach payload validation failed: ${String(error)}`)
 }
 
+const cuaHygiene = capture(nodeExe, [
+  join(REPO_ROOT, 'scripts', 'verify-desktop-cua-hygiene.mjs'),
+  '--resources', RES,
+  '--require-cua',
+  '--platform', 'win32',
+])
+if (cuaHygiene.status === 0) {
+  ok('desktop-operation carries cua-driver.exe + Win32 Job launcher + MIT notice/skill and zero perception/AGPL/MPL artifacts')
+} else {
+  bad('desktop-operation Windows Cua asset or license hygiene check failed')
+  quote(`${cuaHygiene.stdout}\n${cuaHygiene.stderr}`)
+}
+
 const pinPath = join(REPO_ROOT, 'scripts', 'desktop-profile-plugins.json')
 const pinnedNames = JSON.parse(readFileSync(pinPath, 'utf8')).plugins.map(plugin => plugin.name)
 const smokeProfile = join(SMOKE_HOME, '.dsh', 'profiles', 'desktop')

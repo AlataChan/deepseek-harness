@@ -218,7 +218,13 @@ export {
   type TaskToolRole,
 } from './task-tool-gate.ts'
 
-export { tenantConversationDomainSpec, type ConversationRecord } from './session-provider.ts'
+export {
+  DISALLOWED_IM_AGENT_PRESETS,
+  ImDisallowedPresetError,
+  isDisallowedImAgentPreset,
+  tenantConversationDomainSpec,
+  type ConversationRecord,
+} from './session-provider.ts'
 
 export {
   selectRecallSessions,

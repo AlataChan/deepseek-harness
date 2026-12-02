@@ -205,6 +205,32 @@ jobs:
       - name: Run the Windows readiness gate
         shell: pwsh
         run: node scripts/verify-desktop-exe.mjs D:\octo-dsh
+      - name: Verify native Win32 Job containment, Cua staging, and hygiene unit specs
+        shell: pwsh
+        run: |
+          pnpm exec vitest run packages/experimental/desktop-operation/tests/win32-containment.spec.ts scripts/stage-cua-driver-assets.spec.ts scripts/verify-desktop-cua-hygiene.spec.ts --maxWorkers=2
+          if ($LASTEXITCODE -ne 0) { throw "Win32 containment or Cua staging specs failed" }
+      - name: Verify readiness gate rejects banned cua-perception / AGPL-3.0 artifacts
+        shell: pwsh
+        run: |
+          $negRoot = Join-Path $env:RUNNER_TEMP 'octo-dsh-cua-negative'
+          Remove-Item $negRoot -Recurse -Force -ErrorAction SilentlyContinue
+          try {
+            Copy-Item 'D:\octo-dsh' $negRoot -Recurse
+            $badPkg = Join-Path $negRoot 'resources\profile-plugins\cua-perception'
+            New-Item -ItemType Directory -Force -Path $badPkg | Out-Null
+            Set-Content -Path (Join-Path $badPkg 'package.json') -Value '{"name":"cua-perception","version":"0.1.0","license":"AGPL-3.0-only"}'
+            node scripts/verify-desktop-exe.mjs $negRoot
+            if ($LASTEXITCODE -eq 0) { throw "verify-desktop-exe.mjs unexpectedly accepted cua-perception / AGPL-3.0-only" }
+            Write-Output "Verified: verify-desktop-exe.mjs rejected cua-perception / AGPL-3.0-only (exit $LASTEXITCODE)"
+          } finally {
+            Remove-Item $negRoot -Recurse -Force -ErrorAction SilentlyContinue
+          }
+      - name: Verify installed Windows Cua desktop-operation workflows and UIPI containment
+        shell: pwsh
+        run: |
+          node scripts/verify-desktop-operation-windows.mjs D:\octo-dsh
+          if ($LASTEXITCODE -ne 0) { throw "Installed Windows Cua desktop-operation verification failed" }
       - name: Verify installed IM settings without platform calls
         shell: pwsh
         run: node scripts/verify-desktop-im-installed-flows.mjs D:\octo-dsh
@@ -230,6 +256,32 @@ jobs:
             dist/*.exe
             dist/*.exe.release.json
           if-no-files-found: error
+      - name: Verify NSIS installer compressed Cua byte delta (<= 15 MB)
+        if: inputs.build_mode == 'internal'
+        shell: pwsh
+        run: |
+          $candidateExe = (Get-Item 'dist\octopus_DSH_Setup.exe').FullName
+          $candidateBytes = (Get-Item $candidateExe).Length
+          $nativeDir = 'apps\desktop\src-tauri\resources\profile-plugins\@deepseek-ai\dsh-experimental-desktop-operation\native'
+          foreach ($entry in @('cua-driver.exe', 'desktop-operation-win32-launcher.exe', 'CUA_LICENSE', 'CUA_PIN.json', 'skills\cua-driver')) {
+            $p = Join-Path $nativeDir $entry
+            if (Test-Path $p) { Remove-Item $p -Recurse -Force }
+          }
+          $nsisDir = 'apps\desktop\src-tauri\target\release\bundle\nsis'
+          Remove-Item $nsisDir -Recurse -Force -ErrorAction SilentlyContinue
+          Push-Location 'apps\desktop\src-tauri'
+          try {
+            pnpm dlx @tauri-apps/cli@2.11.4 build --bundles nsis
+            if ($LASTEXITCODE -ne 0) { throw "Baseline NSIS repack failed" }
+          } finally {
+            Pop-Location
+          }
+          $baseSetup = @(Get-ChildItem $nsisDir -Filter '*-setup.exe')[0]
+          if (-not $baseSetup) { throw "Baseline NSIS setup exe missing" }
+          $baselineBytes = $baseSetup.Length
+          Write-Output "Windows NSIS baseline bytes: $baselineBytes, candidate bytes: $candidateBytes, delta: $($candidateBytes - $baselineBytes)"
+          node scripts/verify-desktop-cua-hygiene.mjs --installer $candidateExe --baseline-bytes $baselineBytes
+          if ($LASTEXITCODE -ne 0) { throw "Windows NSIS installer Cua size delta gate failed" }
       - name: Save Tauri build cache
         if: always() && steps.tauri-target.outputs.cache-hit != 'true'
         uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4

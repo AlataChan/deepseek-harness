@@ -1,5 +1,5 @@
 ---
-description: "Desktop-operation preset that owns one shared macOS desktop session through the pinned agent-desktop MCP server."
+description: "Desktop-operation preset that owns one shared local desktop session through pinned agent-desktop or cua-driver MCP servers."
 kind: "package-bundle"
 ---
 
@@ -9,9 +9,9 @@ English | [中文](README.zh.md)
 
 ## Summary
 
-`desktop-operation` is a dedicated agent preset for one shared macOS desktop. Selecting it gives that Agent its own mcp-client against the pinned agent-desktop 1.2.0 binary and the packaged `agent-desktop` skill. The shared preset tree does not start the server. The standard preset is unchanged, and this package does not insert an MCP client at the profile root.
+`desktop-operation` is a dedicated agent preset for one shared local desktop session. Selecting it mounts a per-Agent `mcp-client` against pinned `agent-desktop` 1.2.0 (macOS Apple Silicon) or standalone `cua-driver` 0.28.0 (macOS Apple Silicon and Windows `x64`), plus the matching skill. The shared preset tree starts no server, `standard` stays unchanged, and no MCP client mounts at the profile root.
 
-Desktop chats can request read-only reviews from the current user’s Codex or CodeBuddy CLI. Each tool checks installation and login independently before delegation. A status-only call sends no model prompt.
+Desktop chats can also request read-only reviews from installed Codex or CodeBuddy CLIs after checking installation and login.
 
 ## Table of Contents
 
@@ -25,11 +25,11 @@ Desktop chats can request read-only reviews from the current user’s Codex or C
 <a id="use-this-package"></a>
 ## Use this package
 
-The desktop profile seed installs this package. The registrar copies the preset into the user preset directory and registers `desktop-operation` on the existing agent-preset roster. On macOS Apple Silicon it may run `agent-desktop status` once and publish a sentence from `desktopOperationCopy`. An unsupported host spawns nothing and publishes the platform sentence. Registering the preset does not start the MCP server. `agent/created` starts one client for an Agent whose preset is `desktop-operation`. Unloading the registrar disposes every client it still owns, including one that has not finished starting. A later registrar's client stays when an older Agent is disposed. `AgentPresetSection` shows that description verbatim, and it shows `row.broken` when the preset mount audit fails. `presetDisplayText` localizes only the built-in preset ids, so this named preset does not switch locale on the card.
+The desktop profile seed installs this package. The registrar copies the preset into the user preset directory, refreshes the backend-matched skill without overwriting user-edited files, and registers `desktop-operation` on the existing agent-preset roster. On supported hosts it runs one bounded permission probe (`agent-desktop status` or `cua-driver` `check_permissions` with `prompt: false` under the shared lease) and publishes a Chinese sentence from `desktopOperationCopy`. An unsupported host spawns nothing and publishes the platform sentence. Registering the preset does not start a session MCP server. `agent/created` starts one client for an Agent whose preset is `desktop-operation`. Unloading the registrar disposes every client it still owns, including one that has not finished starting. A later registrar's client stays when an older Agent is disposed. `AgentPresetSection` shows that description verbatim, and it shows `row.broken` when the preset mount audit fails. `presetDisplayText` localizes only the built-in preset ids, so this named preset does not switch locale on the card.
 
-The supervisor takes an exclusive flock on `<appDataDirectory>/agent-desktop.lock` and never unlinks that file. It passes the same descriptor to `agent-desktop` on stdio fd 3, so a killed supervisor does not release the desktop while the child still has the descriptor. A second supervisor exits before spawn and writes `desktop-operation: shared desktop lease is held`. The process entry requires `--lock` and `--binary`; arguments after `--` are the child command, and a missing path exits 1 before the lock. `AGENT_DESKTOP_HOME` is always `<appDataDirectory>/agent-desktop`. The adapter does not change `HOME`.
+Both backends share one exclusive desktop lease rooted at `<appDataDirectory>/agent-desktop.lock` (`flock` on POSIX and an exclusive named pipe plus Win32 Job launcher file lock on Windows). Under `agent-desktop`, the supervisor passes the lock descriptor on stdio fd 3 and sets `AGENT_DESKTOP_HOME` to `<appDataDirectory>/agent-desktop`. Under `cua-driver`, the supervisor spawns `cua-driver mcp --direct` on macOS or `desktop-operation-win32-launcher.exe` (with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, breakaway disallowed, and `CREATE_NO_WINDOW`) around `cua-driver.exe mcp` on Windows, disables Cua telemetry, and sets `CUA_DRIVER_RS_HOME` to `<appDataDirectory>/cua-driver`. A second supervisor exits with code 2 before spawn and writes `desktop-operation: shared desktop lease is held`. The adapter does not change `HOME`.
 
-Pinned `agent-desktop`, `agent-desktop-macos-helper`, `LICENSE`, `PIN.json`, and `skills/agent-desktop/SKILL.md` are staged offline into the seeded plugin `native/` directory. `scripts/build-dmg.sh` checks the archive sha256, stages those files, and runs `verify-agent-desktop-digest.ts --unsigned` once before the first codesign. Signed Mach-O bytes are not compared with the pin. Nothing in this package downloads a release or depends on the npm `agent-desktop` package.
+Pinned `agent-desktop` (`PIN.json`) and standalone `cua-driver` (`CUA_PIN.json`) assets, licenses, and skills are staged offline into the seeded plugin `native/` directory. `scripts/build-dmg.sh` and `scripts/build-exe.mjs` verify archive SHA-256 digests, stage thin platform binaries, run `verify-agent-desktop-digest.ts --unsigned` and `verify-cua-driver-digest.ts --unsigned` before codesign, and reject `cua-perception` or AGPL packages through `verify-desktop-cua-hygiene.mjs`. Nothing in this package downloads a release at runtime or depends on `@trycua/cua-driver` in-process.
 
 <a id="config"></a>
 ## Config
@@ -38,12 +38,13 @@ Pinned `agent-desktop`, `agent-desktop-macos-helper`, `LICENSE`, `PIN.json`, and
 - id: desktop-operation
   name: '@deepseek-ai/dsh-experimental-desktop-operation'
   config:
+    backend: agent-desktop
     appDataDirectory: ''
     assetDirectory: ''
     statusTimeoutMs: 5000
 ```
 
-`appDataDirectory` is the absolute parent of the state directory and the lock file. Empty uses absolute `OCTOPUS_APP_DATA`. A missing or relative value still registers the preset on a supported host. The Agent that selects it then fails during creation, because the supervisor exits before spawn, instead of failing the whole app. `assetDirectory` overrides the installed `native/` directory. Empty resolves `../native` beside the plugin.
+`backend` selects `'agent-desktop'` (default, macOS Apple Silicon) or `'cua-driver'` (macOS Apple Silicon and Windows `x64`). `appDataDirectory` is the absolute parent of the backend state directory and the shared lock file; empty uses absolute `OCTOPUS_APP_DATA`. A missing or relative value still registers the preset on a supported host, and an Agent that selects it fails during creation before spawn instead of failing application boot. `assetDirectory` overrides the installed `native/` directory; empty resolves `../native` beside the plugin.
 
 ## Model Experience
 
@@ -51,11 +52,11 @@ Pinned `agent-desktop`, `agent-desktop-macos-helper`, `LICENSE`, `PIN.json`, and
 
 #### What the model sees
 
-An Agent that selects `desktop-operation` receives the pinned agent-desktop MCP catalog, 67 tools from `desktop_snapshot` through `desktop_trace_export`, and the packaged `agent-desktop` skill. Another live Agent does not receive those tools. Tool results are the server's own envelopes. A synthetic permission denial and `error.code` `STALE_REF` are classified by this package and are not retried here. This package does not add a session event or a core-loop listener.
+An Agent that selects `desktop-operation` receives the active backend's MCP catalog — 67 tools from `desktop_snapshot` through `desktop_trace_export` with `agent-desktop`, or 56 tools (`check_permissions`, `list_windows`, `get_window_state`, `find_elements`, sequential `click` / `set_value` / `type_text`, `verify_state`, `screenshot`, and raw coordinate fallbacks) with `cua-driver` — plus the matching packaged skill. Another live Agent does not receive those tools. Tool results are the server's own envelopes. Permission denials, Windows elevation (`UIPI`) blocks, and stale tokens (`STALE_REF` or invalid `element_token`) are classified by this package and are not retried automatically. This package does not add a session event or a core-loop listener.
 
 #### Token effect
 
-The tool definitions and the skill text enter the request while this preset is selected. The catalog is large relative to the standard preset because all 67 tools are mounted together. Results stay on the tool-call path; this package does not copy them into an extra prompt section beyond the MCP server instructions the current mcp-client already publishes.
+The tool definitions and the active backend's skill text enter the request while this preset is selected. Results stay on the tool-call path; this package does not copy them into an extra prompt section beyond the MCP server instructions `mcp-client` already publishes.
 
 #### KV Cache effect
 
@@ -63,13 +64,12 @@ The catalog and skill are stable for the life of the preset selection. A refused
 
 ## Known Limitations and Deferred Work
 
-- **One desktop** — the flock admits one live agent-desktop child for the app-data lock. A second Agent's client exits before spawn and that creation fails. After the first Agent is disposed, a later Agent can take the lock. Unloading the registrar releases that lock only after the client's cleanup settles.
-- **macOS Apple Silicon** — other platforms register the preset and do not start a client. The registrar publishes the Chinese platform sentence from `desktopOperationCopy`.
-- **Permissions** — `granted` and `unknown` are not denials. Any other permission state publishes the Chinese denial sentence from the same dictionary. A missing, corrupt, or timed-out status publishes the unavailable sentence and still registers the preset. This app does not change TCC. The card cannot localize that sentence until named presets gain a display-key hook. `statusTimeoutMs` defaults to 5000.
-- **Unsigned once** — binary hashes in `PIN.json` are the bytes before codesign. The bundle check does not hash the signed binaries.
-- **No first-launch download** — a missing archive fails `build-dmg.sh`. The binaries are not committed.
-- **Call timeout** — the per-Agent client keeps `toolCallTimeoutMs` from the packaged preset row, and mcp-client validates it. Reconnect stays off, and startup failure fails that Agent's creation.
-- **Reconnect stays off** — a crashed server is not respawned by mcp-client.
+- **One desktop** — the shared lease admits one live desktop MCP child across both backends. A second Agent's client exits with code 2 before spawn and that creation fails. After the first Agent is disposed, a later Agent can acquire the lease.
+- **Supported hosts** — `agent-desktop` supports macOS Apple Silicon; `cua-driver` supports macOS Apple Silicon and Windows `x64`. Unsupported hosts register the preset, spawn nothing, and publish the Chinese platform sentence from `desktopOperationCopy`.
+- **Permissions and UIPI** — macOS Accessibility and Screen Recording grants remain user-owned in System Settings, and `check_permissions` always runs with `prompt: false` during startup registration. On Windows, a standard-integrity session cannot drive elevated Administrator or UAC windows (`UIPI`).
+- **Unsigned once** — binary hashes in `PIN.json` and `CUA_PIN.json` record the bytes before codesign. Bundle checks verify signatures rather than hashing re-signed binaries.
+- **No first-launch download** — missing archives fail `build-dmg.sh` and `build-exe.mjs`. Native binaries are staged at build time, not committed.
+- **Call timeout and no reconnect** — the per-Agent client keeps `toolCallTimeoutMs` from the packaged preset row (`mcp-client` validates it), and reconnect stays off so a crashed server is not respawned silently.
 
 <a id="dev-note"></a>
 ### Dev Note

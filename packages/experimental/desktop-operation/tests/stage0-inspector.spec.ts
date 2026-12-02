@@ -244,11 +244,12 @@ describe('Stage 0 artifact inspector', () => {
       '066c0ef4af907c183cb3a38d053b6648ea178b3a847e0e52557dca01ea529ee4',
     )
 
-    // Stage 0 makes no product default change: macOS arm64 only, unchanged config defaults.
+    // Release defaults remain 'agent-desktop' on macOS arm64 only until cutover gates pass.
     expect(isDesktopOperationPlatform('darwin', 'arm64')).toBe(true)
     expect(isDesktopOperationPlatform('win32', 'x64')).toBe(false)
     expect(isDesktopOperationPlatform('darwin', 'x64')).toBe(false)
     expect(DesktopOperationConfig()).toEqual({
+      backend: 'agent-desktop',
       appDataDirectory: '',
       assetDirectory: '',
       statusTimeoutMs: 5000,

@@ -26,6 +26,62 @@ import type { OperatorId } from './types.ts'
 import type { AgentSessionProvider } from './runtime-service.ts'
 import type { SessionLogSnapshot } from './storage.ts'
 
+interface OptionalAgentPresetRegistry {
+  presetOf(session: Agent['session']): string | null
+  composedPreset(ctx: Context): string | undefined
+  admitSelect(hook: (agent: Agent, agentPreset: string) => void | Promise<void>): () => void
+}
+
+function resolveAgentPresetRegistry(ctx: Context): OptionalAgentPresetRegistry | undefined {
+  const candidate: unknown = Reflect.get(ctx, 'agentPresets')
+  if (
+    typeof candidate === 'object'
+    && candidate !== null
+    && 'presetOf' in candidate
+    && 'composedPreset' in candidate
+    && 'admitSelect' in candidate
+  ) {
+    return candidate as OptionalAgentPresetRegistry
+  }
+  return undefined
+}
+
+/** Agent presets strictly prohibited on IM-admitted conversations (direct local desktop only). */
+export const DISALLOWED_IM_AGENT_PRESETS: ReadonlySet<string> = new Set([
+  'desktop-operation',
+])
+
+/**
+ * Determine whether a preset identity is forbidden on IM-admitted conversations.
+ * @param presetId - candidate preset identifier, if any.
+ * @returns true when `presetId` resolves to a direct-desktop-only preset.
+ */
+export function isDisallowedImAgentPreset(presetId: string | null | undefined): boolean {
+  if (typeof presetId !== 'string') return false
+  const trimmed = presetId.trim()
+  return trimmed !== '' && DISALLOWED_IM_AGENT_PRESETS.has(trimmed)
+}
+
+/**
+ * Raised when an IM session attempts to create, resume, or select a forbidden desktop-only preset.
+ */
+export class ImDisallowedPresetError extends Error {
+  /** Rejected preset identifier. */
+  readonly presetId: string
+
+  /**
+   * @param presetId - rejected preset identifier.
+   */
+  constructor(presetId: string) {
+    const normalized = presetId.trim()
+    super(
+      `Local IM admission rejects agent preset '${normalized}': desktop-operation is restricted to direct local desktop sessions`,
+    )
+    this.name = 'ImDisallowedPresetError'
+    this.presetId = normalized
+  }
+}
+
 /** Schema version for tenant conversation persistence. */
 export const TENANT_CONVERSATION_SCHEMA_VERSION = 1
 
@@ -60,6 +116,8 @@ export const tenantConversationDomainSpec = defineDomain({
 export interface TenantAgentSessionProviderConfig {
   /** Fixed, canonical, owner-only working directory for agents. */
   readonly cwd: string
+  /** Optional preset requested for IM sessions; direct-desktop presets are rejected at admission. */
+  readonly agentPreset?: string | undefined
   /** Optional model provider configuration. */
   readonly modelSelection?: {
     readonly provider: string
@@ -167,6 +225,8 @@ export class TenantAgentSessionProvider implements AgentSessionProvider {
   private readonly sessions: Context['sessions']
   private readonly agents: Context['agents']
   private readonly persistence: Context['sessionPersistence']
+  private readonly presets: OptionalAgentPresetRegistry | undefined
+  private readonly disposePresetGuard: (() => void) | undefined
 
   /**
    * @param ctx - Cordis context providing `agents`, `sessions`, and `sessionPersistence` services.
@@ -186,11 +246,45 @@ export class TenantAgentSessionProvider implements AgentSessionProvider {
         `maxReconciliationEvents must be a positive integer, received: ${config.maxReconciliationEvents}`,
       )
     }
+    if (isDisallowedImAgentPreset(config.agentPreset)) {
+      throw new ImDisallowedPresetError(config.agentPreset as string)
+    }
     this.maxReconciliationEvents = config.maxReconciliationEvents
     this.sessions = ctx.sessions
     this.agents = ctx.agents
     this.persistence = ctx.sessionPersistence
+    this.presets = resolveAgentPresetRegistry(ctx)
     this.cwd = validateCwd(config.cwd)
+    this.disposePresetGuard = this.presets?.admitSelect((agent: Agent, agentPreset: string) => {
+      if (this.ownsSessionId(agent.session.id) && isDisallowedImAgentPreset(agentPreset)) {
+        throw new ImDisallowedPresetError(agentPreset)
+      }
+    })
+  }
+
+  private ownsSessionId(sessionId: string): boolean {
+    if (this.ownedSessions.has(sessionId)) return true
+    for (const handle of this.handles.values()) {
+      if (handle.agent.session.id === sessionId) return true
+    }
+    for (const [, rec] of this.conversationsTable.entries()) {
+      if (rec.sessionId === sessionId) return true
+    }
+    return false
+  }
+
+  private assertAllowedAgentPreset(agentCtx: Context, agent: Agent): void {
+    const candidates = [
+      this.config.agentPreset,
+      agent.session.header.agentPreset,
+      this.presets?.presetOf(agent.session) ?? undefined,
+      this.presets?.composedPreset(agentCtx),
+    ]
+    for (const candidate of candidates) {
+      if (isDisallowedImAgentPreset(candidate)) {
+        throw new ImDisallowedPresetError(candidate as string)
+      }
+    }
   }
 
   /**
@@ -242,6 +336,7 @@ export class TenantAgentSessionProvider implements AgentSessionProvider {
       if (reservedSessionId !== undefined && active.agent.session.id !== reservedSessionId) {
         throw new Error(`Conversation '${conversationKey}' session does not match the reserved execution session`)
       }
+      this.assertAllowedAgentPreset(active.agent.ctx, active.agent)
       return active.agent
     }
 
@@ -296,13 +391,22 @@ export class TenantAgentSessionProvider implements AgentSessionProvider {
       handle = await this.agents.resume({
         resumeSessionId: sessionId,
         ...(agentOptions ? { agentOptions } : {}),
+        setup: (agentCtx, agent) => {
+          this.assertAllowedAgentPreset(agentCtx, agent)
+        },
         signal,
       })
     } else {
       handle = await this.agents.create({
         sessionId,
-        meta: { cwd: executionCwd ?? this.cwd },
+        meta: {
+          cwd: executionCwd ?? this.cwd,
+          ...(this.config.agentPreset !== undefined ? { agentPreset: this.config.agentPreset } : {}),
+        },
         ...(agentOptions ? { agentOptions } : {}),
+        setup: (agentCtx, agent) => {
+          this.assertAllowedAgentPreset(agentCtx, agent)
+        },
         signal,
       })
     }
@@ -462,7 +566,10 @@ export class TenantAgentSessionProvider implements AgentSessionProvider {
     const settled = await Promise.allSettled(handles.map(h => h.dispose()))
     const failures: unknown[] = []
     for (const result of settled) if (result.status === 'rejected') failures.push(result.reason)
-    if (failures.length === 0) this.handles.clear()
+    if (failures.length === 0) {
+      this.handles.clear()
+      this.disposePresetGuard?.()
+    }
     const primary = failures[0]
     if (failures.length === 1) {
       if (primary instanceof Error) throw primary
