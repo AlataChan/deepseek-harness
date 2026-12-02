@@ -12,7 +12,7 @@ import { assertNever } from '@deepseek-ai/dsh-util-values'
 import type { Domain } from '@deepseek-ai/dsh-storage-domain'
 import { parseIngressDeliveryKey } from './delivery-identity.ts'
 import { sanitizeOutboundText } from './feishu-normalizer.ts'
-import type { GroupMembershipObservation } from './group-audience.ts'
+import { assessGroupAudience, composeGroupAudience, type GroupMembershipObservation } from './group-audience.ts'
 import {
   identifierFamilies,
   personKey as formatPersonKey,
@@ -55,6 +55,9 @@ import {
   type VerifiedPerson,
 } from './publication-types.ts'
 import { ManagerTextPublicationWorkflow } from './publication-workflow.ts'
+import type { BoundFeishuGroupRoute, CloudDeploymentStore, DeploymentRevisionRecord } from './cloud-deployment-store.ts'
+import type { PrivateDmBindingAuthority } from './dm-binding-authority.ts'
+import type { TenantReceiptStorage } from './storage.ts'
 import type { TaskAuthority } from './task-authority.ts'
 import type { TeamExecution } from './team-execution.ts'
 import {
@@ -115,10 +118,39 @@ export type RuntimePublicationConfig = z.output<typeof runtimePublicationConfigS
 export interface RuntimePublicationServiceDeps {
   readonly tenantId: TargetTenantId
   readonly domain: Domain<typeof textPublicationDomainSpec>
-  readonly config: RuntimePublicationConfig
-  readonly tasks: TaskAuthority
-  readonly teams: TeamExecution
+  readonly config?: RuntimePublicationConfig | undefined
+  readonly tasks?: TaskAuthority | undefined
+  readonly teams?: TeamExecution | undefined
+  readonly cloudDeployment?: CloudDeploymentStore | undefined
+  readonly receipts?: TenantReceiptStorage | undefined
+  readonly dmBindingAuthority?: PrivateDmBindingAuthority | undefined
   readonly now?: (() => number) | undefined
+}
+
+interface PublicationLimits {
+  readonly audienceMaxAgeMs: number
+  readonly maxRecords: number
+  readonly maxPendingApprovals: number
+  readonly approvalTtlMs: number
+  readonly maxSummaryBytes: number
+  readonly maxSendAttempts: number
+  readonly maxAuditEntries: number
+  readonly locale: 'en' | 'zh'
+  readonly maxCardBytes: number
+  readonly maxElementTextChars: number
+}
+
+const DEFAULT_PUBLICATION_LIMITS: PublicationLimits = {
+  audienceMaxAgeMs: 60_000,
+  maxRecords: 64,
+  maxPendingApprovals: 16,
+  approvalTtlMs: 300_000,
+  maxSummaryBytes: 8192,
+  maxSendAttempts: 3,
+  maxAuditEntries: 32,
+  locale: 'zh',
+  maxCardBytes: 20_000,
+  maxElementTextChars: 8_000,
 }
 
 interface ScopedIngressContext {
@@ -189,12 +221,16 @@ function parseMemberKey(
  * rechecks on top of durable `TextPublicationStorage` and `ManagerTextPublicationWorkflow`.
  */
 export class RuntimePublicationService {
-  private readonly config: RuntimePublicationConfig
+  private readonly config: RuntimePublicationConfig | undefined
+  private readonly limits: PublicationLimits
   private readonly tenantId: TargetTenantId
   private readonly storage: TextPublicationStorage
   private readonly workflow: ManagerTextPublicationWorkflow
-  private readonly tasks: TaskAuthority
-  private readonly teams: TeamExecution
+  private readonly tasks: TaskAuthority | undefined
+  private readonly teams: TeamExecution | undefined
+  private readonly cloudDeployment: CloudDeploymentStore | undefined
+  private readonly receipts: TenantReceiptStorage | undefined
+  private readonly dmBindingAuthority: PrivateDmBindingAuthority | undefined
   private readonly now: () => number
   private readonly managersByKey = new Map<string, VerifiedPerson>()
   private readonly managerDmByKey = new Map<string, string>()
@@ -208,47 +244,60 @@ export class RuntimePublicationService {
   private operationChain: Promise<unknown> = Promise.resolve()
 
   /**
-   * @param deps - Runtime tenant identity, open storage domain, validated config, task/team authorities, and clock.
+   * @param deps - Runtime tenant identity, open storage domain, optional static config, task/team/cloud authorities, and clock.
    */
   constructor(deps: RuntimePublicationServiceDeps) {
-    this.config = runtimePublicationConfigSchema.parse(deps.config)
+    const parsedConfig = deps.config !== undefined ? runtimePublicationConfigSchema.parse(deps.config) : undefined
+    if (parsedConfig !== undefined && (deps.tasks === undefined || deps.teams === undefined)) {
+      throw new Error('Static Stage 3 publication config requires both tasks and teams authorities')
+    }
+    if (parsedConfig === undefined && (deps.cloudDeployment === undefined || deps.receipts === undefined)) {
+      throw new Error('RuntimePublicationService requires either static publication config or cloudDeployment + receipts')
+    }
+    this.config = parsedConfig
+    this.limits = parsedConfig ?? DEFAULT_PUBLICATION_LIMITS
     this.tenantId = deps.tenantId
     this.tasks = deps.tasks
     this.teams = deps.teams
+    this.cloudDeployment = deps.cloudDeployment
+    this.receipts = deps.receipts
+    this.dmBindingAuthority = deps.dmBindingAuthority
     this.now = deps.now ?? Date.now
     this.storage = new TextPublicationStorage(deps.domain, {
-      maxRecords: this.config.maxRecords,
-      maxPendingApprovals: this.config.maxPendingApprovals,
-      approvalTtlMs: this.config.approvalTtlMs,
-      maxSummaryBytes: this.config.maxSummaryBytes,
-      maxSendAttempts: this.config.maxSendAttempts,
-      maxAuditEntries: this.config.maxAuditEntries,
+      maxRecords: this.limits.maxRecords,
+      maxPendingApprovals: this.limits.maxPendingApprovals,
+      approvalTtlMs: this.limits.approvalTtlMs,
+      maxSummaryBytes: this.limits.maxSummaryBytes,
+      maxSendAttempts: this.limits.maxSendAttempts,
+      maxAuditEntries: this.limits.maxAuditEntries,
     })
 
-    for (const entry of this.config.managers) {
-      const person = createVerifiedPerson({
-        personId: parsePublicationPersonId(entry.personId),
-        provider: 'feishu',
-        appId: parseFeishuAppId(entry.appId),
-        tenantId: parseFeishuTenantId(entry.tenantId),
-        senderFamily: entry.family,
-        senderId: parseFeishuSenderId(entry.value),
-        ...(entry.displayName !== undefined ? { displayName: entry.displayName } : {}),
-      })
-      this.managersByKey.set(person.personKey, person)
-    }
-    for (const dm of this.config.managerDmChats) {
-      this.managerDmByKey.set(dm.personKey, dm.chatId)
-    }
-    for (const dest of this.config.destinations) {
-      this.destinationsByChat.set(dest.chatId, {
-        destination: {
-          chatId: parseFeishuChatId(dest.chatId),
-          chatKind: dest.chatKind,
-          ...(dest.label !== undefined ? { label: dest.label } : {}),
-        },
-        sourceReadable: dest.sourceReadable,
-      })
+    if (parsedConfig !== undefined) {
+      for (const entry of parsedConfig.managers) {
+        const person = createVerifiedPerson({
+          personId: parsePublicationPersonId(entry.personId),
+          provider: 'feishu',
+          appId: parseFeishuAppId(entry.appId),
+          tenantId: parseFeishuTenantId(entry.tenantId),
+          senderFamily: entry.family,
+          senderId: parseFeishuSenderId(entry.value),
+          ...(entry.displayName !== undefined ? { displayName: entry.displayName } : {}),
+        })
+        this.managersByKey.set(person.personKey, person)
+      }
+      for (const dm of parsedConfig.managerDmChats) {
+        this.managerDmByKey.set(dm.personKey, dm.chatId)
+      }
+      for (const dest of parsedConfig.destinations) {
+        this.destinationsByChat.set(dest.chatId, {
+          destination: {
+            chatId: parseFeishuChatId(dest.chatId),
+            chatKind: dest.chatKind,
+            ...(dest.label !== undefined ? { label: dest.label } : {}),
+          },
+          sourceReadable: dest.sourceReadable,
+        })
+      }
     }
 
     const grants = this.createGrantDirectory()
@@ -272,6 +321,16 @@ export class RuntimePublicationService {
       },
       now: this.now,
     })
+  }
+
+  /**
+   * Check whether a canonical person key was revoked via ingress operator-binding revocation cascade.
+   *
+   * @param personKey - Canonical Feishu 5-tuple person key.
+   * @returns True when revoked.
+   */
+  isPersonRevoked(personKey: string): boolean {
+    return this.revokedIngressPersons.has(personKey)
   }
 
   /**
@@ -307,23 +366,74 @@ export class RuntimePublicationService {
   ): Promise<{ readonly decision: 'allow' | 'deny'; readonly reason: string | null } | null> {
     if (!this.authorizedCommandDeliveries.has(deliveryKey)) return null
     const identity = parseIngressDeliveryKey(deliveryKey)
-    const route = this.tasks.route
-    const senderValue = identity.senderIds?.[route.person.family] ?? identity.senderId
-    const person: RoutePerson = {
+    if (identity.provider !== 'feishu') return { decision: 'deny', reason: 'Unsupported command provider' }
+    const senderFamily = identity.senderFamily ?? this.tasks?.route.person.family ?? 'open_id'
+    const senderValue = identity.senderIds?.[senderFamily] ?? identity.senderId
+    const personKeyStr = formatPersonKey({
       provider: 'feishu',
       appId: identity.appId,
       tenantId: identity.tenantId,
-      family: route.person.family,
+      family: senderFamily,
       value: senderValue,
+    })
+    if (this.revokedIngressPersons.has(personKeyStr)) {
+      return { decision: 'deny', reason: 'Sender operator binding was revoked' }
     }
-    if (this.tasks.roleInProject(person) === 'absent') {
-      return { decision: 'deny', reason: 'Project grant is not current' }
+    if (this.tasks !== undefined && this.teams !== undefined
+      && identity.appId === this.tasks.route.person.appId
+      && identity.tenantId === this.tasks.route.person.tenantId) {
+      const route = this.tasks.route
+      const routeValue = identity.senderIds?.[route.person.family] ?? identity.senderId
+      const person: RoutePerson = {
+        provider: 'feishu',
+        appId: identity.appId,
+        tenantId: identity.tenantId,
+        family: route.person.family,
+        value: routeValue,
+      }
+      if (this.tasks.roleInProject(person) === 'absent') {
+        return { decision: 'deny', reason: 'Project grant is not current' }
+      }
+      if (identity.chatType === 'group') {
+        const access = await this.teams.assessGroup(groupAudience)
+        if (!access.ok) return { decision: 'deny', reason: access.reason }
+      }
+      return { decision: 'allow', reason: null }
     }
-    if (identity.chatType === 'group') {
-      const access = await this.teams.assessGroup(groupAudience)
-      if (!access.ok) return { decision: 'deny', reason: access.reason }
+    if (this.cloudDeployment !== undefined) {
+      const activeRev = this.cloudDeployment.currentActiveRevision()
+      const routes = this.cloudDeployment.listBoundGroupRoutes().filter(
+        r => r.enabled && r.disabledAt === null && r.appId === identity.appId && r.feishuTenantId === identity.tenantId,
+      )
+      const matchingRoute = identity.chatType === 'group'
+        ? routes.find(r => r.chatId === identity.chatId)
+        : (routes[0] ?? this.cloudDeployment.activeBoundGroupRoute(activeRev.projectCode) ?? undefined)
+      if (!matchingRoute) {
+        return { decision: 'deny', reason: 'No active bound group route authorizes this publication command' }
+      }
+      const allowed = this.isPersonAuthorizedForCloud({
+        provider: 'feishu',
+        appId: identity.appId,
+        tenantId: identity.tenantId,
+        senderFamily,
+        senderId: senderValue,
+      }, matchingRoute, activeRev)
+      if (!allowed) {
+        return { decision: 'deny', reason: 'Sender is not authorized by active cloud deployment route' }
+      }
+      if (identity.chatType === 'group') {
+        const grantKeys = this.cloudGrantKeysFor(matchingRoute, activeRev)
+        const access = assessGroupAudience(
+          composeGroupAudience(groupAudience, matchingRoute.groupReadable),
+          grantKeys,
+          this.now(),
+          this.limits.audienceMaxAgeMs,
+        )
+        if (!access.ok) return { decision: 'deny', reason: access.reason }
+      }
+      return { decision: 'allow', reason: null }
     }
-    return { decision: 'allow', reason: null }
+    return { decision: 'deny', reason: 'Publication authority is unavailable' }
   }
 
   /**
@@ -412,7 +522,19 @@ export class RuntimePublicationService {
       }
     }
 
-    const destEntry = this.destinationsByChat.get(command.destinationChatId)
+    const staticDestEntry = this.destinationsByChat.get(command.destinationChatId)
+    const cloudRoute = staticDestEntry === undefined
+      ? this.findActiveCloudRoute(command.destinationChatId)
+      : undefined
+    const destEntry = staticDestEntry ?? (cloudRoute !== undefined
+      ? {
+        destination: {
+          chatId: parseFeishuChatId(cloudRoute.chatId),
+          chatKind: 'group' as const,
+        },
+        sourceReadable: cloudRoute.groupReadable,
+      }
+      : undefined)
     if (!destEntry) {
       return {
         op: 'request',
@@ -422,7 +544,9 @@ export class RuntimePublicationService {
       }
     }
 
-    const manager = this.selectDesignatedManager(command.managerSenderId)
+    const manager = staticDestEntry !== undefined
+      ? this.selectDesignatedManager(command.managerSenderId)
+      : (cloudRoute !== undefined ? this.selectCloudDesignatedManager(cloudRoute, command.managerSenderId) : undefined)
     if (!manager) {
       return {
         op: 'request',
@@ -432,7 +556,9 @@ export class RuntimePublicationService {
       }
     }
 
-    const managerDmChatId = this.managerDmByKey.get(manager.personKey)
+    const managerDmChatId = staticDestEntry !== undefined
+      ? this.managerDmByKey.get(manager.personKey)
+      : this.resolveCloudManagerDmChat(manager, action.activeDmBindings)
     if (!managerDmChatId) {
       return {
         op: 'request',
@@ -452,15 +578,25 @@ export class RuntimePublicationService {
       }
     }
 
+    const requestAppId = staticDestEntry !== undefined && this.tasks !== undefined
+      ? parseFeishuAppId(this.tasks.route.person.appId)
+      : (cloudRoute !== undefined ? parseFeishuAppId(cloudRoute.appId) : requester.appId)
+    const requestTenantId = staticDestEntry !== undefined && this.tasks !== undefined
+      ? parseFeishuTenantId(this.tasks.route.person.tenantId)
+      : (cloudRoute?.feishuTenantId !== undefined ? parseFeishuTenantId(cloudRoute.feishuTenantId) : requester.tenantId)
+    const requestProjectCode = staticDestEntry !== undefined && this.tasks !== undefined
+      ? parseProjectCode(this.tasks.route.projectCode)
+      : (cloudRoute !== undefined ? parseProjectCode(cloudRoute.projectCode) : liveTask.projectCode)
+
     const result = await this.withContext({
       destinationAudience: action.destinationAudience,
       activeDmBindings: action.activeDmBindings,
     }, () => this.workflow.requestPublication({
       provider: 'feishu',
-      appId: parseFeishuAppId(this.tasks.route.person.appId),
-      tenantId: parseFeishuTenantId(this.tasks.route.person.tenantId),
+      appId: requestAppId,
+      tenantId: requestTenantId,
       targetTenantId: this.tenantId,
-      projectCode: parseProjectCode(this.tasks.route.projectCode),
+      projectCode: requestProjectCode,
       taskId: liveTask.taskId,
       resultVersion: liveTask.resultVersion,
       sourceSnapshotVersion: liveTask.sourceSnapshotVersion,
@@ -501,8 +637,6 @@ export class RuntimePublicationService {
   ): Promise<Extract<PublicationActionResult, { op: 'poll_and_claim_prompt' }>> {
     return this.withContext({ activeDmBindings }, async () => {
       const nowMs = this.now()
-      const expectedAppId = parseFeishuAppId(this.tasks.route.person.appId)
-      const expectedTenantId = parseFeishuTenantId(this.tasks.route.person.tenantId)
       for (const candidate of this.storage.list()) {
         if (candidate.state !== 'pending_approval') continue
         const promptState = candidate.approvalChannel.promptState
@@ -518,7 +652,16 @@ export class RuntimePublicationService {
             await this.storage.markExpired(current.publicationId, nowMs)
             return null
           }
-          if (current.appId !== expectedAppId || current.tenantId !== expectedTenantId) {
+          const isStaticNamespace = this.tasks !== undefined
+            && this.destinationsByChat.has(current.destination.chatId)
+            && current.appId === parseFeishuAppId(this.tasks.route.person.appId)
+            && current.tenantId === parseFeishuTenantId(this.tasks.route.person.tenantId)
+          const matchingCloudRoute = this.findActiveCloudRoute(current.destination.chatId)
+          const isCloudNamespace = matchingCloudRoute !== undefined
+            && current.appId === parseFeishuAppId(matchingCloudRoute.appId)
+            && matchingCloudRoute.feishuTenantId !== undefined
+            && current.tenantId === parseFeishuTenantId(matchingCloudRoute.feishuTenantId)
+          if (!isStaticNamespace && !isCloudNamespace) {
             return null
           }
           const channelAuth = await this.workflow.verifyApprovalChannel(current)
@@ -534,9 +677,9 @@ export class RuntimePublicationService {
             return null
           }
           const built = buildPublicationApprovalCard(current, {
-            locale: this.config.locale,
-            maxCardBytes: this.config.maxCardBytes,
-            maxElementTextChars: this.config.maxElementTextChars,
+            locale: this.limits.locale,
+            maxCardBytes: this.limits.maxCardBytes,
+            maxElementTextChars: this.limits.maxElementTextChars,
           })
           if (!built.ok) return null
           try {
@@ -617,7 +760,7 @@ export class RuntimePublicationService {
   private async handleCardDecision(
     action: Extract<PublicationAction, { op: 'card_decision' }>,
   ): Promise<Extract<PublicationActionResult, { op: 'card_decision' }>> {
-    const labels = cardToastCopy[this.config.locale]
+    const labels = cardToastCopy[this.limits.locale]
     const appId = parseFeishuAppId(action.appId)
     const tenantId = parseFeishuTenantId(action.tenantId)
     const senderId = parseFeishuSenderId(action.senderId)
@@ -849,7 +992,7 @@ export class RuntimePublicationService {
       family: actor.senderFamily,
       value: actor.senderId,
     }
-    if (this.tasks.roleInProject(actorRoute) !== 'owner') {
+    if (!this.tasks || this.tasks.roleInProject(actorRoute) !== 'owner') {
       return {
         op: 'revoke_participant',
         ok: false,
@@ -933,7 +1076,7 @@ export class RuntimePublicationService {
       family: actor.senderFamily,
       value: actor.senderId,
     }
-    if (this.tasks.roleInProject(actorRoute) !== 'owner') {
+    if (!this.tasks || this.tasks.roleInProject(actorRoute) !== 'owner') {
       return {
         op: 'enroll_participant',
         ok: false,
@@ -1005,7 +1148,7 @@ export class RuntimePublicationService {
       family: actor.senderFamily,
       value: actor.senderId,
     }
-    if (this.tasks.roleInProject(actorRoute) !== 'owner') {
+    if (!this.tasks || this.tasks.roleInProject(actorRoute) !== 'owner') {
       return {
         op: 'list_grants',
         ok: false,
@@ -1128,7 +1271,7 @@ export class RuntimePublicationService {
 
   private resolveTargetRoutePerson(target: string): RoutePerson | undefined {
     const trimmed = target.trim()
-    if (trimmed === '') return undefined
+    if (trimmed === '' || !this.tasks) return undefined
     const routePerson = this.tasks.route.person
     if (trimmed.startsWith('[')) {
       let parsed: unknown
@@ -1161,9 +1304,15 @@ export class RuntimePublicationService {
   private resolvePersonFromDelivery(deliveryKey: string): VerifiedPerson | undefined {
     const identity = parseIngressDeliveryKey(deliveryKey)
     if (identity.provider !== 'feishu') return undefined
-    const route = this.tasks.route
-    if (identity.appId !== route.person.appId || identity.tenantId !== route.person.tenantId) return undefined
-    const family = identity.senderFamily ?? route.person.family
+    const matchesStatic = this.tasks !== undefined
+      && identity.appId === this.tasks.route.person.appId
+      && identity.tenantId === this.tasks.route.person.tenantId
+    const matchesCloud = this.cloudDeployment !== undefined
+      && this.cloudDeployment.listBoundGroupRoutes().some(
+        route => route.appId === identity.appId && (route.feishuTenantId === undefined || route.feishuTenantId === identity.tenantId),
+      )
+    if (!matchesStatic && !matchesCloud) return undefined
+    const family = identity.senderFamily ?? this.tasks?.route.person.family ?? 'open_id'
     const senderValue = identity.senderIds?.[family] ?? identity.senderId
     if (!senderValue || senderValue.trim() === '') return undefined
     const appId = parseFeishuAppId(identity.appId)
@@ -1204,37 +1353,235 @@ export class RuntimePublicationService {
     return undefined
   }
 
+  private selectCloudDesignatedManager(
+    route: BoundFeishuGroupRoute,
+    managerSenderId?: string,
+  ): VerifiedPerson | undefined {
+    const candidates = route.approvers.map(approver => createVerifiedPerson({
+      personId: parsePublicationPersonId(`feishu:${approver.family}:${approver.value}`),
+      provider: 'feishu',
+      appId: parseFeishuAppId(approver.appId),
+      tenantId: parseFeishuTenantId(approver.tenantId),
+      senderFamily: approver.family,
+      senderId: parseFeishuSenderId(approver.value),
+      ...(approver.label !== undefined ? { displayName: approver.label } : {}),
+    }))
+    if (managerSenderId !== undefined && managerSenderId.trim() !== '') {
+      const trimmed = managerSenderId.trim()
+      return candidates.find(m => m.senderId === trimmed || m.personKey === trimmed || m.personId === trimmed)
+    }
+    if (candidates.length === 1) return candidates[0]
+    return undefined
+  }
+
+  private findActiveCloudRoute(chatId: string): BoundFeishuGroupRoute | undefined {
+    if (!this.cloudDeployment) return undefined
+    return this.cloudDeployment.listBoundGroupRoutes().find(
+      route => route.chatId === chatId
+        && route.enabled
+        && route.disabledAt === null
+        && route.recipientPolicy === 'approved_snapshot_to_group'
+        && route.groupReadable,
+    )
+  }
+
+  private findCloudRouteByChat(chatId: string): BoundFeishuGroupRoute | undefined {
+    if (!this.cloudDeployment) return undefined
+    return this.cloudDeployment.listBoundGroupRoutes().find(route => route.chatId === chatId)
+  }
+
+  private isKnownGroupChat(chatId: string): boolean {
+    if (this.destinationsByChat.get(chatId)?.destination.chatKind === 'group') return true
+    if (this.cloudDeployment?.listBoundGroupRoutes().some(route => route.chatId === chatId) === true) return true
+    return false
+  }
+
+  private resolveCloudManagerDmChat(
+    manager: VerifiedPerson,
+    activeDmBindings: readonly ActiveDmBinding[],
+  ): string | undefined {
+    const localDm = this.managerDmByKey.get(manager.personKey)
+      ?? this.tasks?.routeFor({
+        provider: 'feishu',
+        appId: manager.appId,
+        tenantId: manager.tenantId,
+        family: manager.senderFamily,
+        value: manager.senderId,
+      })?.chatId
+      ?? this.dmBindingAuthority?.activeDmChatFor({
+        provider: 'feishu',
+        appId: manager.appId,
+        tenantId: manager.tenantId,
+        family: manager.senderFamily,
+        value: manager.senderId,
+      })
+    if (localDm !== undefined && !this.isKnownGroupChat(localDm)) {
+      const confirmed = activeDmBindings.some(binding => binding.personKey === manager.personKey && binding.chatId === localDm)
+      return confirmed ? localDm : undefined
+    }
+    const observed = activeDmBindings.find(
+      binding => binding.personKey === manager.personKey && !this.isKnownGroupChat(binding.chatId),
+    )
+    return observed?.chatId
+  }
+
+  private cloudGrantKeysFor(route: BoundFeishuGroupRoute, revision?: DeploymentRevisionRecord): readonly string[] {
+    const allowlist = [
+      ...(revision?.manifest?.desiredAudience.readers ?? []),
+      ...(revision?.manifest?.desiredAudience.approvers ?? []),
+      ...route.approvers,
+    ]
+    const keys = new Set<string>()
+    for (const person of allowlist) {
+      const key = formatPersonKey(person)
+      if (this.revokedIngressPersons.has(key)) continue
+      if (this.tasks !== undefined && route.projectCode === this.tasks.route.projectCode
+        && this.tasks.hasRevokedReader(route.projectCode, person)) continue
+      keys.add(key)
+    }
+    if (keys.size === 0 && this.tasks !== undefined && route.projectCode === this.tasks.route.projectCode) {
+      return this.tasks.grantKeys()
+    }
+    return [...keys]
+  }
+
+  private isPersonAuthorizedForCloud(
+    person: {
+      readonly provider: 'feishu'
+      readonly appId: string
+      readonly tenantId: string
+      readonly senderFamily: 'open_id' | 'user_id' | 'union_id'
+      readonly senderId: string
+    },
+    route: BoundFeishuGroupRoute,
+    revision?: DeploymentRevisionRecord,
+  ): boolean {
+    const key = formatPersonKey({
+      provider: 'feishu',
+      appId: person.appId,
+      tenantId: person.tenantId,
+      family: person.senderFamily,
+      value: person.senderId,
+    })
+    if (this.revokedIngressPersons.has(key)) return false
+    if (this.tasks !== undefined && route.projectCode === this.tasks.route.projectCode) {
+      const role = this.tasks.roleInProject({
+        provider: 'feishu',
+        appId: person.appId,
+        tenantId: person.tenantId,
+        family: person.senderFamily,
+        value: person.senderId,
+      })
+      if (role === 'absent') return false
+    }
+    const allowlist = [
+      ...(revision?.manifest?.desiredAudience.readers ?? []),
+      ...(revision?.manifest?.desiredAudience.approvers ?? []),
+      ...route.approvers,
+    ]
+    if (allowlist.length > 0) {
+      return allowlist.some(candidate => (
+        candidate.appId === person.appId
+        && candidate.tenantId === person.tenantId
+        && candidate.family === person.senderFamily
+        && candidate.value === person.senderId
+      ))
+    }
+    return this.tasks !== undefined && route.projectCode === this.tasks.route.projectCode
+  }
+
   private async readCompletedTaskSnapshot(rawTaskId: string): Promise<LiveTaskPublicationSnapshot | undefined> {
-    const task = this.teams.task(rawTaskId)
-    if (!task) return undefined
-    if (task.projectCode !== this.tasks.route.projectCode) return undefined
-    if (task.state !== 'completed' || task.resultText === null) return undefined
-    const sanitized = sanitizeOutboundText(task.resultText)
+    if (this.teams !== undefined && this.tasks !== undefined) {
+      const task = this.teams.task(rawTaskId)
+      if (task && task.projectCode === this.tasks.route.projectCode && task.state === 'completed' && task.resultText !== null) {
+        const sanitized = sanitizeOutboundText(task.resultText)
+        if (sanitized.trim() === '') return undefined
+        const manifest = await readSnapshotManifest(task.snapshotPath)
+        const sourceRefs = task.readableSnapshotFiles !== undefined && task.readableSnapshotFiles.length > 0
+          ? [...task.readableSnapshotFiles]
+          : manifest?.guidelines !== undefined
+            ? [manifest.guidelines]
+            : ['guidelines.md']
+        const summarySha256 = hashSummaryText(sanitized)
+        const resultVersion = parseResultVersion(`${task.snapshotVersion}:${summarySha256.slice(0, 12)}`)
+        const publishable = task.audience === 'group' && manifest?.groupReadable === true
+        return {
+          targetTenantId: this.tenantId,
+          projectCode: parseProjectCode(task.projectCode),
+          taskId: parsePublicationTaskId(task.taskId),
+          resultVersion,
+          sourceSnapshotVersion: parseSnapshotVersion(task.snapshotVersion),
+          publishable,
+          summaryText: sanitized,
+          summarySha256,
+          sourceRefs,
+          originConversation: {
+            chatId: parseFeishuChatId(task.audienceChatId),
+            chatKind: task.audience === 'group' ? 'group' : 'dm',
+          },
+          requesterPersonKey: task.personKey,
+        }
+      }
+    }
+    return this.readCompletedCloudTaskSnapshot(rawTaskId)
+  }
+
+  private async readCompletedCloudTaskSnapshot(rawTaskId: string): Promise<LiveTaskPublicationSnapshot | undefined> {
+    if (!this.cloudDeployment || !this.receipts) return undefined
+    let pin = this.cloudDeployment.findPinnedDeliveryByTaskId(rawTaskId)
+    if (!pin) {
+      for (const candidate of this.cloudDeployment.listPinnedDeliveries()) {
+        const candidateReceipt = this.receipts.getReceipt(candidate.deliveryKey)
+        if (candidateReceipt && (candidateReceipt.sessionId === rawTaskId || candidateReceipt.requestId === rawTaskId)) {
+          pin = candidate
+          break
+        }
+      }
+    }
+    if (!pin) return undefined
+    const receipt = this.receipts.getReceipt(pin.deliveryKey)
+    if (!receipt || receipt.status !== 'completed' || receipt.resultText === null) return undefined
+    const pinnedSpec = this.cloudDeployment.resolvePinnedExecution(pin)
+    if (!pinnedSpec || pinnedSpec.recipientPolicy !== 'approved_snapshot_to_group') {
+      return undefined
+    }
+    const sanitized = sanitizeOutboundText(receipt.resultText)
     if (sanitized.trim() === '') return undefined
-    const manifest = await readSnapshotManifest(task.snapshotPath)
-    const sourceRefs = task.readableSnapshotFiles !== undefined && task.readableSnapshotFiles.length > 0
-      ? [...task.readableSnapshotFiles]
+    const manifest = await readSnapshotManifest(pinnedSpec.snapshotPath)
+    const sourceRefs = pinnedSpec.groupReadableFiles.length > 0
+      ? [...pinnedSpec.groupReadableFiles]
       : manifest?.guidelines !== undefined
         ? [manifest.guidelines]
-        : ['guidelines.md']
+        : [pinnedSpec.manifest.guidelinesFile]
     const summarySha256 = hashSummaryText(sanitized)
-    const resultVersion = parseResultVersion(`${task.snapshotVersion}:${summarySha256.slice(0, 12)}`)
-    const publishable = task.audience === 'group' && manifest?.groupReadable === true
+    const resultVersion = parseResultVersion(`${pinnedSpec.snapshotVersion}:${summarySha256.slice(0, 12)}`)
+    const identity = parseIngressDeliveryKey(pin.deliveryKey)
+    if (identity.provider !== 'feishu') return undefined
+    const publishable = identity.chatType === 'group' && pinnedSpec.groupReadable && manifest?.groupReadable === true
+    const senderFamily = identity.senderFamily ?? 'open_id'
+    const senderValue = identity.senderIds?.[senderFamily] ?? identity.senderId
+    const requesterPersonKey = encodePublicationPersonKey({
+      provider: 'feishu',
+      appId: parseFeishuAppId(identity.appId),
+      tenantId: parseFeishuTenantId(identity.tenantId),
+      senderFamily,
+      senderId: parseFeishuSenderId(senderValue),
+    })
     return {
       targetTenantId: this.tenantId,
-      projectCode: parseProjectCode(task.projectCode),
-      taskId: parsePublicationTaskId(task.taskId),
+      projectCode: parseProjectCode(pinnedSpec.projectCode),
+      taskId: parsePublicationTaskId(pin.taskId ?? rawTaskId),
       resultVersion,
-      sourceSnapshotVersion: parseSnapshotVersion(task.snapshotVersion),
+      sourceSnapshotVersion: parseSnapshotVersion(pinnedSpec.snapshotVersion),
       publishable,
       summaryText: sanitized,
       summarySha256,
       sourceRefs,
       originConversation: {
-        chatId: parseFeishuChatId(task.audienceChatId),
-        chatKind: task.audience === 'group' ? 'group' : 'dm',
+        chatId: parseFeishuChatId(identity.chatId),
+        chatKind: identity.chatType === 'group' ? 'group' : 'dm',
       },
-      requesterPersonKey: task.personKey,
+      requesterPersonKey,
     }
   }
 
@@ -1242,57 +1589,123 @@ export class RuntimePublicationService {
     return {
       isPersonActive: (person) => {
         if (this.revokedIngressPersons.has(person.personKey)) return Promise.resolve(false)
-        const role = this.tasks.roleInProject({
-          provider: 'feishu',
-          appId: person.appId,
-          tenantId: person.tenantId,
-          family: person.senderFamily,
-          value: person.senderId,
-        })
-        if (role === 'absent') return Promise.resolve(false)
-        // If the person is a configured manager, their private DM binding in ingress must remain active too.
-        if (this.managersByKey.has(person.personKey)) {
-          const dmChatId = this.managerDmByKey.get(person.personKey)
-          if (!dmChatId) return Promise.resolve(false)
-          return Promise.resolve(this.activeContext.activeDmBindings.some(
-            binding => binding.personKey === person.personKey && binding.chatId === dmChatId,
-          ))
+        if (this.tasks !== undefined
+          && person.appId === this.tasks.route.person.appId
+          && person.tenantId === this.tasks.route.person.tenantId) {
+          const role = this.tasks.roleInProject({
+            provider: 'feishu',
+            appId: person.appId,
+            tenantId: person.tenantId,
+            family: person.senderFamily,
+            value: person.senderId,
+          })
+          if (role === 'absent') return Promise.resolve(false)
+          if (this.managersByKey.has(person.personKey)) {
+            const dmChatId = this.managerDmByKey.get(person.personKey)
+            if (!dmChatId) return Promise.resolve(false)
+            return Promise.resolve(this.activeContext.activeDmBindings.some(
+              binding => binding.personKey === person.personKey && binding.chatId === dmChatId,
+            ))
+          }
+          return Promise.resolve(true)
         }
-        return Promise.resolve(true)
+        if (this.cloudDeployment !== undefined) {
+          const routes = this.cloudDeployment.listBoundGroupRoutes().filter(
+            r => r.enabled && r.disabledAt === null && r.appId === person.appId && r.feishuTenantId === person.tenantId,
+          )
+          const isCloudApprover = routes.some(r => r.approvers.some(a => (
+            a.appId === person.appId
+            && a.tenantId === person.tenantId
+            && a.family === person.senderFamily
+            && a.value === person.senderId
+          )))
+          if (isCloudApprover) {
+            return Promise.resolve(this.activeContext.activeDmBindings.some(
+              binding => binding.personKey === person.personKey && !this.isKnownGroupChat(binding.chatId),
+            ))
+          }
+          return Promise.resolve(routes.some(route => this.isPersonAuthorizedForCloud(
+            person,
+            route,
+            this.cloudDeployment?.getRevision(route.revisionId),
+          )))
+        }
+        return Promise.resolve(false)
       },
       canRequestPublication: ({ requester, projectCode, destination }) => {
-        if (projectCode !== this.tasks.route.projectCode) return Promise.resolve(false)
-        if (!this.destinationsByChat.has(destination.chatId)) return Promise.resolve(false)
-        return Promise.resolve(this.tasks.roleInProject({
-          provider: 'feishu',
-          appId: requester.appId,
-          tenantId: requester.tenantId,
-          family: requester.senderFamily,
-          value: requester.senderId,
-        }) !== 'absent')
-      },
-      hasManagerPublicationGrant: ({ manager, projectCode, destination }) => {
-        if (projectCode !== this.tasks.route.projectCode) return Promise.resolve(false)
-        if (!this.managersByKey.has(manager.personKey)) return Promise.resolve(false)
-        if (!this.destinationsByChat.has(destination.chatId)) return Promise.resolve(false)
-        return Promise.resolve(this.tasks.roleInProject({
-          provider: 'feishu',
-          appId: manager.appId,
-          tenantId: manager.tenantId,
-          family: manager.senderFamily,
-          value: manager.senderId,
-        }) !== 'absent')
-      },
-      isDestinationActive: ({ appId, tenantId, projectCode, destination }) => {
-        if (appId !== this.tasks.route.person.appId || tenantId !== this.tasks.route.person.tenantId) {
+        if (this.tasks !== undefined && this.destinationsByChat.has(destination.chatId)) {
+          if (projectCode !== this.tasks.route.projectCode) return Promise.resolve(false)
+          return Promise.resolve(this.tasks.roleInProject({
+            provider: 'feishu',
+            appId: requester.appId,
+            tenantId: requester.tenantId,
+            family: requester.senderFamily,
+            value: requester.senderId,
+          }) !== 'absent')
+        }
+        const route = this.findActiveCloudRoute(destination.chatId)
+        if (!route || route.projectCode !== projectCode) return Promise.resolve(false)
+        if (requester.appId !== route.appId || (route.feishuTenantId !== undefined && requester.tenantId !== route.feishuTenantId)) {
           return Promise.resolve(false)
         }
-        if (projectCode !== this.tasks.route.projectCode) return Promise.resolve(false)
-        const entry = this.destinationsByChat.get(destination.chatId)
-        return Promise.resolve(entry !== undefined && entry.destination.chatKind === destination.chatKind)
+        return Promise.resolve(this.isPersonAuthorizedForCloud(
+          requester,
+          route,
+          this.cloudDeployment?.getRevision(route.revisionId) ?? this.cloudDeployment?.currentActiveRevision(),
+        ))
+      },
+      hasManagerPublicationGrant: ({ manager, projectCode, destination }) => {
+        if (this.tasks !== undefined && this.destinationsByChat.has(destination.chatId)) {
+          if (projectCode !== this.tasks.route.projectCode) return Promise.resolve(false)
+          if (!this.managersByKey.has(manager.personKey)) return Promise.resolve(false)
+          return Promise.resolve(this.tasks.roleInProject({
+            provider: 'feishu',
+            appId: manager.appId,
+            tenantId: manager.tenantId,
+            family: manager.senderFamily,
+            value: manager.senderId,
+          }) !== 'absent')
+        }
+        const route = this.findActiveCloudRoute(destination.chatId)
+        if (!route || route.projectCode !== projectCode) return Promise.resolve(false)
+        if (this.revokedIngressPersons.has(manager.personKey)) return Promise.resolve(false)
+        if (this.tasks !== undefined && projectCode === this.tasks.route.projectCode) {
+          if (this.tasks.roleInProject({
+            provider: 'feishu',
+            appId: manager.appId,
+            tenantId: manager.tenantId,
+            family: manager.senderFamily,
+            value: manager.senderId,
+          }) === 'absent') {
+            return Promise.resolve(false)
+          }
+        }
+        return Promise.resolve(route.approvers.some(approver => (
+          approver.appId === manager.appId
+          && approver.tenantId === manager.tenantId
+          && approver.family === manager.senderFamily
+          && approver.value === manager.senderId
+        )))
+      },
+      isDestinationActive: ({ appId, tenantId, projectCode, destination }) => {
+        if (this.tasks !== undefined && this.destinationsByChat.has(destination.chatId)) {
+          if (appId !== this.tasks.route.person.appId || tenantId !== this.tasks.route.person.tenantId) {
+            return Promise.resolve(false)
+          }
+          if (projectCode !== this.tasks.route.projectCode) return Promise.resolve(false)
+          const entry = this.destinationsByChat.get(destination.chatId)
+          return Promise.resolve(entry !== undefined && entry.destination.chatKind === destination.chatKind)
+        }
+        const route = this.findActiveCloudRoute(destination.chatId)
+        if (!route) return Promise.resolve(false)
+        return Promise.resolve(
+          destination.chatKind === 'group'
+          && route.appId === appId
+          && route.feishuTenantId === tenantId
+          && route.projectCode === projectCode,
+        )
       },
       hasAudienceReadGrant: ({ member, projectCode }) => {
-        if (projectCode !== this.tasks.route.projectCode) return Promise.resolve(false)
         if (this.revokedIngressPersons.has(encodePublicationPersonKey({
           provider: 'feishu',
           appId: member.appId,
@@ -1300,18 +1713,58 @@ export class RuntimePublicationService {
           senderFamily: member.senderFamily,
           senderId: member.senderId,
         }))) return Promise.resolve(false)
-        return Promise.resolve(this.tasks.roleInProject({
-          provider: 'feishu',
-          appId: member.appId,
-          tenantId: member.tenantId,
-          family: member.senderFamily,
-          value: member.senderId,
-        }) !== 'absent')
+        if (this.tasks !== undefined && projectCode === this.tasks.route.projectCode) {
+          return Promise.resolve(this.tasks.roleInProject({
+            provider: 'feishu',
+            appId: member.appId,
+            tenantId: member.tenantId,
+            family: member.senderFamily,
+            value: member.senderId,
+          }) !== 'absent')
+        }
+        if (this.cloudDeployment !== undefined) {
+          const route = this.cloudDeployment.listBoundGroupRoutes().find(
+            r => (
+              r.enabled
+              && r.disabledAt === null
+              && r.projectCode === projectCode
+              && r.appId === member.appId
+              && r.feishuTenantId === member.tenantId
+            ),
+          )
+          if (!route) return Promise.resolve(false)
+          return Promise.resolve(this.isPersonAuthorizedForCloud(
+            member,
+            route,
+            this.cloudDeployment.getRevision(route.revisionId) ?? this.cloudDeployment.currentActiveRevision(),
+          ))
+        }
+        return Promise.resolve(false)
       },
       verifyManagerPrivateDm: ({ manager, appId, tenantId, chatId }) => {
         if (manager.appId !== appId || manager.tenantId !== tenantId) return Promise.resolve(false)
-        const configuredChat = this.managerDmByKey.get(manager.personKey)
-        if (!configuredChat || configuredChat !== chatId) return Promise.resolve(false)
+        if (this.isKnownGroupChat(chatId)) return Promise.resolve(false)
+        if (this.managersByKey.has(manager.personKey)) {
+          const configuredChat = this.managerDmByKey.get(manager.personKey)
+          if (!configuredChat || configuredChat !== chatId) return Promise.resolve(false)
+          return Promise.resolve(this.activeContext.activeDmBindings.some(
+            binding => binding.personKey === manager.personKey && binding.chatId === chatId,
+          ))
+        }
+        const localDm = this.tasks?.routeFor({
+          provider: 'feishu',
+          appId: manager.appId,
+          tenantId: manager.tenantId,
+          family: manager.senderFamily,
+          value: manager.senderId,
+        })?.chatId ?? this.dmBindingAuthority?.activeDmChatFor({
+          provider: 'feishu',
+          appId: manager.appId,
+          tenantId: manager.tenantId,
+          family: manager.senderFamily,
+          value: manager.senderId,
+        })
+        if (localDm !== undefined && localDm !== chatId) return Promise.resolve(false)
         return Promise.resolve(this.activeContext.activeDmBindings.some(
           binding => binding.personKey === manager.personKey && binding.chatId === chatId,
         ))
@@ -1322,8 +1775,10 @@ export class RuntimePublicationService {
   private createTaskReader(): PublicationTaskReader {
     return {
       readTaskSummary: async ({ targetTenantId, projectCode, taskId }) => {
-        if (targetTenantId !== this.tenantId || projectCode !== this.tasks.route.projectCode) return undefined
-        return this.readCompletedTaskSnapshot(taskId)
+        if (targetTenantId !== this.tenantId) return undefined
+        const snapshot = await this.readCompletedTaskSnapshot(taskId)
+        if (!snapshot || snapshot.projectCode !== projectCode) return undefined
+        return snapshot
       },
     }
   }
@@ -1333,22 +1788,25 @@ export class RuntimePublicationService {
       resolveDestinationAudience: ({ appId, tenantId, destination }) => {
         const observation = this.activeContext.destinationAudience
         const nowMs = this.now()
-        if (!observation) {
+        const ownBotId = this.destinationsByChat.has(destination.chatId)
+          ? this.config?.ownBotSenderId
+          : (this.findCloudRouteByChat(destination.chatId)?.botOpenId ?? this.config?.ownBotSenderId)
+        if (!observation || !ownBotId) {
           return Promise.resolve({
             destination,
             complete: false,
-            ownBotSenderId: parseFeishuSenderId(this.config.ownBotSenderId),
+            ownBotSenderId: parseFeishuSenderId(ownBotId ?? 'unknown-bot'),
             members: [],
             fetchedAt: nowMs,
           })
         }
         const observedAt = Date.parse(observation.observedAt)
-        const fresh = Number.isFinite(observedAt) && observedAt <= nowMs && nowMs - observedAt <= this.config.audienceMaxAgeMs
-        const members = observation.members.map(key => parseMemberKey(key, appId, tenantId, this.config.ownBotSenderId))
+        const fresh = Number.isFinite(observedAt) && observedAt <= nowMs && nowMs - observedAt <= this.limits.audienceMaxAgeMs
+        const members = observation.members.map(key => parseMemberKey(key, appId, tenantId, ownBotId))
         return Promise.resolve({
           destination,
           complete: observation.complete && fresh,
-          ownBotSenderId: parseFeishuSenderId(this.config.ownBotSenderId),
+          ownBotSenderId: parseFeishuSenderId(ownBotId),
           members,
           fetchedAt: Number.isFinite(observedAt) ? observedAt : nowMs,
         })
@@ -1359,20 +1817,46 @@ export class RuntimePublicationService {
   private createSourceChecker(): PublicationSourceReadabilityChecker {
     return {
       checkSourceReadability: async ({ projectCode, sourceSnapshotVersion, sourceRefs, destination }) => {
-        if (projectCode !== this.tasks.route.projectCode) {
-          return { readable: false, unreadableRefs: [...sourceRefs], reason: 'Project does not match runtime publication share' }
+        if (this.tasks !== undefined && this.teams !== undefined && this.destinationsByChat.has(destination.chatId)) {
+          if (projectCode !== this.tasks.route.projectCode) {
+            return { readable: false, unreadableRefs: [...sourceRefs], reason: 'Project does not match runtime publication share' }
+          }
+          const destEntry = this.destinationsByChat.get(destination.chatId)
+          if (!destEntry || !destEntry.sourceReadable) {
+            return { readable: false, unreadableRefs: [...sourceRefs], reason: 'Destination is not approved for snapshot source reading' }
+          }
+          const task = this.teams.listTasks().find(item => item.snapshotVersion === sourceSnapshotVersion && item.audience === 'group')
+          if (!task) {
+            return { readable: false, unreadableRefs: [...sourceRefs], reason: 'Pinned group snapshot is unavailable' }
+          }
+          const manifest = await readSnapshotManifest(task.snapshotPath)
+          if (!manifest || !manifest.groupReadable) {
+            return { readable: false, unreadableRefs: [...sourceRefs], reason: 'Pinned snapshot is not marked group-readable' }
+          }
+          if (manifest.groupReadableFiles !== undefined) {
+            const allowed = new Set(manifest.groupReadableFiles)
+            const unreadable = sourceRefs.filter(ref => !allowed.has(ref))
+            if (unreadable.length > 0) {
+              return {
+                readable: false,
+                unreadableRefs: unreadable,
+                reason: 'One or more cited snapshot files are outside groupReadableFiles',
+              }
+            }
+          }
+          return { readable: true, unreadableRefs: [] }
         }
-        const destEntry = this.destinationsByChat.get(destination.chatId)
-        if (!destEntry || !destEntry.sourceReadable) {
-          return { readable: false, unreadableRefs: [...sourceRefs], reason: 'Destination is not approved for snapshot source reading' }
+        const route = this.findActiveCloudRoute(destination.chatId)
+        if (!route || route.projectCode !== projectCode || !route.groupReadable) {
+          return { readable: false, unreadableRefs: [...sourceRefs], reason: 'Destination is not an active group-readable bound route' }
         }
-        const task = this.teams.listTasks().find(item => item.snapshotVersion === sourceSnapshotVersion && item.audience === 'group')
-        if (!task) {
-          return { readable: false, unreadableRefs: [...sourceRefs], reason: 'Pinned group snapshot is unavailable' }
+        const revision = this.cloudDeployment?.findRevisionBySnapshotVersion(projectCode, sourceSnapshotVersion)
+        if (!revision || revision.snapshotPath === null) {
+          return { readable: false, unreadableRefs: [...sourceRefs], reason: 'Pinned cloud snapshot is unavailable' }
         }
-        const manifest = await readSnapshotManifest(task.snapshotPath)
+        const manifest = await readSnapshotManifest(revision.snapshotPath)
         if (!manifest || !manifest.groupReadable) {
-          return { readable: false, unreadableRefs: [...sourceRefs], reason: 'Pinned snapshot is not marked group-readable' }
+          return { readable: false, unreadableRefs: [...sourceRefs], reason: 'Pinned cloud snapshot is not marked group-readable' }
         }
         if (manifest.groupReadableFiles !== undefined) {
           const allowed = new Set(manifest.groupReadableFiles)

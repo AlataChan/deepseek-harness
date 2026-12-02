@@ -327,6 +327,27 @@ export const cloudDeploymentRevisionClientSchema = z.object({
   lastError: z.string().nullable(),
 }).strict()
 
+/** Confirmed Feishu group route record returned to the Desktop UI. */
+export const cloudBoundRouteClientSchema = z.object({
+  routeId: z.string().min(1),
+  tenantId: z.string().min(1),
+  feishuTenantId: z.string().min(1).optional(),
+  operatorId: z.string().min(1).optional(),
+  appId: z.string().min(1),
+  projectCode: z.string().min(1),
+  revisionId: z.string().min(1),
+  generation: z.number().int().nonnegative(),
+  chatId: z.string().min(1),
+  botOpenId: z.string().min(1),
+  recipientPolicy: z.enum(['dm_only', 'group_notice_and_dm', 'approved_snapshot_to_group']),
+  groupReadable: z.boolean(),
+  approvers: z.array(cloudFeishuPersonClientSchema),
+  enabled: z.boolean(),
+  confirmedByTokenId: z.string().min(1),
+  confirmedAt: z.string(),
+  disabledAt: z.string().nullable(),
+}).strict()
+
 /** Redacted active deployment state returned from Linux. */
 export const cloudActiveStateClientSchema = z.object({
   id: z.literal('current'),
@@ -339,9 +360,20 @@ export const cloudActiveStateClientSchema = z.object({
     activationRequestId: z.string(),
     targetRevisionId: z.string(),
     expectedActiveRevisionId: z.string(),
+    previousGeneration: z.number().int().nonnegative().optional(),
     targetGeneration: z.number().int().positive(),
     enableIngress: z.boolean(),
-    phase: z.enum(['preparing_ingress', 'ingress_prepared']),
+    kind: z.enum(['revision_activation', 'group_binding']).optional(),
+    groupRoute: cloudBoundRouteClientSchema.nullable().optional(),
+    groupChallengeId: z.uuid().nullable().optional(),
+    actionName: z.string().min(1).optional(),
+    phase: z.enum([
+      'preparing_ingress',
+      'ingress_prepared',
+      'pointer_written',
+      'ledger_committed',
+      'ingress_committed',
+    ]),
     startedAt: z.string(),
     preparedAt: z.string().nullable(),
     actorTokenId: z.string(),
@@ -367,25 +399,6 @@ export const cloudGroupChallengeClientSchema = z.object({
 
 /** Redacted group binding challenge summary. */
 export type CloudGroupChallengeClient = z.infer<typeof cloudGroupChallengeClientSchema>
-
-/** Confirmed Feishu group route record returned to the Desktop UI. */
-export const cloudBoundRouteClientSchema = z.object({
-  routeId: z.string().min(1),
-  tenantId: z.string().min(1),
-  appId: z.string().min(1),
-  projectCode: z.string().min(1),
-  revisionId: z.string().min(1),
-  generation: z.number().int().nonnegative(),
-  chatId: z.string().min(1),
-  botOpenId: z.string().min(1),
-  recipientPolicy: z.enum(['dm_only', 'group_notice_and_dm', 'approved_snapshot_to_group']),
-  groupReadable: z.boolean(),
-  approvers: z.array(cloudFeishuPersonClientSchema),
-  enabled: z.boolean(),
-  confirmedByTokenId: z.string().min(1),
-  confirmedAt: z.string(),
-  disabledAt: z.string().nullable(),
-}).strict()
 
 /** Redacted audit log entry returned by `inspectResidentService`. */
 export const cloudAuditEntryClientSchema = z.object({

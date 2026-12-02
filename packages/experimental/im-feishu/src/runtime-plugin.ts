@@ -224,7 +224,34 @@ export const runtimePluginConfigSchema = z.object({
     provisionedModelCredentialRefs: z.array(z.string().min(1)).optional(),
     installedSkills: z.array(cloudSkillRequirementSchema).optional(),
     ingressRouteSocketPath: z.string().min(1).optional(),
-  }).strict().optional(),
+    /** Canonical protected root containing per-tenant route IPC directories (e.g. `/run/dsh-im-routes`). */
+    ingressRouteSocketRoot: z.string().min(1).optional(),
+    /** Trusted ingress UID owning the per-tenant route IPC directory and socket. */
+    ingressRouteTrustedUid: z.number().int().nonnegative().optional(),
+    /** Expected tenant GID granted group access (`0660`) to the route IPC socket. */
+    ingressRouteTrustedGid: z.number().int().nonnegative().optional(),
+  }).strict().superRefine((admin, ctx) => {
+    const policyFields = [
+      admin.ingressRouteSocketRoot,
+      admin.ingressRouteTrustedUid,
+      admin.ingressRouteTrustedGid,
+    ]
+    const configuredCount = policyFields.filter(value => value !== undefined).length
+    if (configuredCount > 0 && configuredCount < policyFields.length) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['ingressRouteSocketRoot'],
+        message: 'ingressRouteSocketRoot, ingressRouteTrustedUid, and ingressRouteTrustedGid must be configured together',
+      })
+    }
+    if (configuredCount > 0 && admin.ingressRouteSocketPath === undefined) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['ingressRouteSocketPath'],
+        message: 'Route IPC socket policy fields require ingressRouteSocketPath',
+      })
+    }
+  }).optional(),
 }).strict().refine(config => !config.team || (config.assistant !== undefined && config.project !== undefined),
   'Team roster requires an assistant and a project')
   .refine(config => !config.checklistFlow?.enabled || (config.assistant !== undefined && config.project !== undefined),
@@ -821,18 +848,6 @@ export async function apply(ctx: Context, rawConfig: RuntimePluginRawConfig): Pr
       },
     })
     const teamHooks: TeamSessionHooks | undefined = teamExecution ? createTeamHooks() : undefined
-    const publicationService = config.publication && tasks && teamExecution
-      ? new RuntimePublicationService({
-        tenantId: parseTargetTenantId(config.tenantId),
-        domain: await facility.open(textPublicationDomainSpec),
-        config: config.publication,
-        tasks,
-        teams: teamExecution,
-      })
-      : undefined
-    if (publicationService) {
-      await publicationService.reconcileStartup()
-    }
     let checklistFlowHooks: ChecklistFlowRuntimeHooks | undefined
     if (config.checklistFlow?.enabled && tasks && config.project) {
       const crashObserver = ctx.get('agentFlowCrashObserver')
@@ -883,7 +898,7 @@ export async function apply(ctx: Context, rawConfig: RuntimePluginRawConfig): Pr
       shutdownTimeoutMs: config.shutdownTimeoutMs,
       maxActiveDeliveries: config.maxActiveDeliveries,
       intakeAcknowledgements: config.intakeAcknowledgements,
-    }, receipts, provider, tasks, routes, teamExecution, teamHooks, publicationService, checklistFlowHooks, groupDmRouter)
+    }, receipts, provider, tasks, routes, teamExecution, teamHooks, undefined, checklistFlowHooks, groupDmRouter)
     if (routes && tasks) {
       bindFactQuestions(ctx, tasks, routes.clarifications, config.clarificationTtlMs, agent => service.ownerOf(agent), teamExecution)
       ctx.on('agent/pre-step', (payload, next) => {
@@ -952,33 +967,7 @@ export async function apply(ctx: Context, rawConfig: RuntimePluginRawConfig): Pr
         agent => service.ownerOf(agent))
       handler = new TenantInteractionHandler(service, approvals, questions)
     }
-    const ipcConfig = { expectedTenantId: config.tenantId, expectedWorkspaceId: config.workspaceId,
-      handshakeTimeoutMs: config.handshakeTimeoutMs,
-      operationTimeoutMs: config.requestTimeoutMs, shutdownTimeoutMs: config.shutdownTimeoutMs,
-      maxFrameBytes: config.maxFrameBytes, maxActiveOperations: config.maxActiveOperations,
-      maxBufferedBytes: config.maxBufferedBytes }
-    if (config.useSystemdStdio && appExit && appReady) {
-      let exitActive = true
-      let cancelReady = (): void => {}
-      ctx.effect(() => () => { exitActive = false; cancelReady() }, 'IM stdio completion exit')
-      session = new TenantIpcSession(process.stdin, process.stdout, ipcConfig, handler,
-        () => service.handleClientDisconnected())
-      void session.done.then(() => {
-        if (exitActive) cancelReady = appReady.onReady(() => { appExit(0) })
-      }, (error: unknown) => {
-        ctx.logger.error('IM runtime transport shutdown failed', error)
-        emitFatalDiagnostic('im-runtime', 'IM runtime transport shutdown failed', error)
-        if (exitActive) cancelReady = appReady.onReady(() => { appExit(1) })
-      })
-    } else if (config.systemdListenFd) {
-      // The descriptor is already the protected listening socket; this process must not rebind it.
-      server = new TenantIpcServer({ ...ipcConfig, listeningFd: readSystemdListeningFd(), releaseOnDisconnect: true }, undefined, handler)
-      await server.listen()
-    } else if (config.socketPath) {
-      server = new TenantIpcServer({ ...ipcConfig, socketPath: config.socketPath,
-        ...(config.resident ? { releaseOnDisconnect: true } : {}) }, undefined, handler)
-      await server.listen()
-    }
+    let deploymentStore: CloudDeploymentStore | undefined
     if (config.adminTls) {
       const adminConfig = config.adminTls
       const defaultProject = config.project?.projectCode ?? adminConfig.authorizedProjects?.[0] ?? 'default'
@@ -994,10 +983,24 @@ export async function apply(ctx: Context, rawConfig: RuntimePluginRawConfig): Pr
       )
       const publishRoot = config.project?.publishRoot ?? join(config.stateDirectory, 'deployments', 'snapshots')
       const initialSnapshot = tasks ? await tasks.currentSnapshot() : undefined
-      const ingressCoordinator = adminConfig.ingressRouteSocketPath !== undefined
-        ? new IngressRouteIpcClient(adminConfig.ingressRouteSocketPath, config.tenantId)
+      const ingressRouteSocketPolicy = adminConfig.ingressRouteSocketRoot !== undefined
+        && adminConfig.ingressRouteTrustedUid !== undefined
+        && adminConfig.ingressRouteTrustedGid !== undefined
+        ? {
+          root: adminConfig.ingressRouteSocketRoot,
+          trustedIngressUid: adminConfig.ingressRouteTrustedUid,
+          expectedClientGid: adminConfig.ingressRouteTrustedGid,
+        }
         : undefined
-      const deploymentStore = await CloudDeploymentStore.open({
+      const ingressCoordinator = adminConfig.ingressRouteSocketPath !== undefined
+        ? new IngressRouteIpcClient(
+          adminConfig.ingressRouteSocketPath,
+          config.tenantId,
+          undefined,
+          ingressRouteSocketPolicy,
+        )
+        : undefined
+      deploymentStore = await CloudDeploymentStore.open({
         domain: await facility.open(cloudDeploymentDomainSpec),
         stateDirectory: config.stateDirectory,
         publishRoot,
@@ -1071,6 +1074,47 @@ export async function apply(ctx: Context, rawConfig: RuntimePluginRawConfig): Pr
       const adminAddress = await adminTlsServer.listen()
       ctx.provide('imCloudDeployment', deploymentStore)
       ctx.provide('imAdminTlsAddress', adminAddress)
+    }
+    if ((config.publication !== undefined && tasks !== undefined && teamExecution !== undefined) || deploymentStore !== undefined) {
+      const publicationService = new RuntimePublicationService({
+        tenantId: parseTargetTenantId(config.tenantId),
+        domain: await facility.open(textPublicationDomainSpec),
+        ...(config.publication !== undefined ? { config: config.publication } : {}),
+        ...(tasks !== undefined ? { tasks } : {}),
+        ...(teamExecution !== undefined ? { teams: teamExecution } : {}),
+        ...(deploymentStore !== undefined ? { cloudDeployment: deploymentStore } : {}),
+        receipts,
+        ...(resolvedDmBindingAuthority !== undefined ? { dmBindingAuthority: resolvedDmBindingAuthority } : {}),
+      })
+      await publicationService.reconcileStartup()
+      service.attachPublicationService(publicationService)
+    }
+    const ipcConfig = { expectedTenantId: config.tenantId, expectedWorkspaceId: config.workspaceId,
+      handshakeTimeoutMs: config.handshakeTimeoutMs,
+      operationTimeoutMs: config.requestTimeoutMs, shutdownTimeoutMs: config.shutdownTimeoutMs,
+      maxFrameBytes: config.maxFrameBytes, maxActiveOperations: config.maxActiveOperations,
+      maxBufferedBytes: config.maxBufferedBytes }
+    if (config.useSystemdStdio && appExit && appReady) {
+      let exitActive = true
+      let cancelReady = (): void => {}
+      ctx.effect(() => () => { exitActive = false; cancelReady() }, 'IM stdio completion exit')
+      session = new TenantIpcSession(process.stdin, process.stdout, ipcConfig, handler,
+        () => service.handleClientDisconnected())
+      void session.done.then(() => {
+        if (exitActive) cancelReady = appReady.onReady(() => { appExit(0) })
+      }, (error: unknown) => {
+        ctx.logger.error('IM runtime transport shutdown failed', error)
+        emitFatalDiagnostic('im-runtime', 'IM runtime transport shutdown failed', error)
+        if (exitActive) cancelReady = appReady.onReady(() => { appExit(1) })
+      })
+    } else if (config.systemdListenFd) {
+      // The descriptor is already the protected listening socket; this process must not rebind it.
+      server = new TenantIpcServer({ ...ipcConfig, listeningFd: readSystemdListeningFd(), releaseOnDisconnect: true }, undefined, handler)
+      await server.listen()
+    } else if (config.socketPath) {
+      server = new TenantIpcServer({ ...ipcConfig, socketPath: config.socketPath,
+        ...(config.resident ? { releaseOnDisconnect: true } : {}) }, undefined, handler)
+      await server.listen()
     }
     // Provide imRuntimeHandler before imRuntime so plugins injecting imRuntime observe the interaction handler on activation.
     ctx.provide('imRuntimeHandler', handler)

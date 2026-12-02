@@ -83,7 +83,7 @@ function fakeFeishuTransportDeps(): DesktopImTransportDependencies {
           }
         },
       },
-      httpFetch: () => Promise.resolve(new Response(JSON.stringify({ code: 0, tenant_access_token: 'fake-token', expire: 3600 }), { status: 200 })),
+      fetchFn: () => Promise.resolve(new Response(JSON.stringify({ code: 0, tenant_access_token: 'fake-token', expire: 3600 }), { status: 200 })),
     },
   }
 }
@@ -185,13 +185,22 @@ describe('DesktopIm end-to-end cloud publishing vertical slice (real AssistantCa
     const cert = await generateCert(root)
 
     // Synthetic Feishu transport + HTTP API for Linux im-ingress (zero live platform calls).
-    const cloudSentMessages: Array<{ readonly chatId: string; readonly text: string }> = []
+    const cloudSentMessages: Array<{
+      readonly chatId: string
+      readonly text: string
+      readonly uuid?: string | undefined
+      readonly messageId: string
+    }> = []
+    const cloudSentCards: Array<{ readonly chatId: string; readonly card: Record<string, unknown>; readonly messageId: string }> = []
     let cloudMembershipFetches = 0
     const cloudDispatcher = new EventDispatcher({})
     const cloudFeishuFetch: typeof fetch = (input, init) => {
       const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
       if (url.includes('/open-apis/auth/v3/tenant_access_token/internal')) {
         return Promise.resolve(new Response(JSON.stringify({ code: 0, msg: 'ok', tenant_access_token: 'cloud-tok', expire: 3600 }), { status: 200 }))
+      }
+      if (url.includes(`/open-apis/im/v1/chats/${CLOUD_GROUP_CHAT_ID}/members/is_in_chat`)) {
+        return Promise.resolve(new Response(JSON.stringify({ code: 0, msg: 'ok', data: { is_in_chat: true } }), { status: 200 }))
       }
       if (url.includes(`/open-apis/im/v1/chats/${CLOUD_GROUP_CHAT_ID}/members`)) {
         cloudMembershipFetches += 1
@@ -203,6 +212,13 @@ describe('DesktopIm end-to-end cloud publishing vertical slice (real AssistantCa
             has_more: false,
             member_total: 1,
           },
+        }), { status: 200 }))
+      }
+      if (url.includes(`/open-apis/im/v1/chats/${CLOUD_GROUP_CHAT_ID}`)) {
+        return Promise.resolve(new Response(JSON.stringify({
+          code: 0,
+          msg: 'ok',
+          data: { bot_count: '1', external: false, tenant_key: OWNER.tenantId },
         }), { status: 200 }))
       }
       if (url.includes(`/open-apis/im/v1/chats/${OWNER_DM_CHAT_ID}/members`)) {
@@ -224,14 +240,19 @@ describe('DesktopIm end-to-end cloud publishing vertical slice (real AssistantCa
         }), { status: 200 }))
       }
       if (url.includes('/open-apis/im/v1/messages')) {
-        const body = typeof init?.body === 'string' ? JSON.parse(init.body) as { receive_id?: string; content?: string } : {}
+        const body = typeof init?.body === 'string'
+          ? JSON.parse(init.body) as { receive_id?: string; msg_type?: string; content?: string; uuid?: string }
+          : {}
+        if (body.msg_type === 'interactive') {
+          const messageId = `om_cloud_card_${cloudSentCards.length + 1}`
+          const parsedCard = typeof body.content === 'string' ? JSON.parse(body.content) as Record<string, unknown> : {}
+          cloudSentCards.push({ chatId: body.receive_id ?? '', card: parsedCard, messageId })
+          return Promise.resolve(new Response(JSON.stringify({ code: 0, msg: 'ok', data: { message_id: messageId } }), { status: 200 }))
+        }
+        const messageId = `om_cloud_${cloudSentMessages.length + 1}`
         const parsedContent = typeof body.content === 'string' ? JSON.parse(body.content) as { text?: string } : {}
-        cloudSentMessages.push({ chatId: body.receive_id ?? '', text: parsedContent.text ?? '' })
-        return Promise.resolve(new Response(JSON.stringify({
-          code: 0,
-          msg: 'ok',
-          data: { message_id: `om_cloud_${cloudSentMessages.length}` },
-        }), { status: 200 }))
+        cloudSentMessages.push({ chatId: body.receive_id ?? '', text: parsedContent.text ?? '', uuid: body.uuid, messageId })
+        return Promise.resolve(new Response(JSON.stringify({ code: 0, msg: 'ok', data: { message_id: messageId } }), { status: 200 }))
       }
       return Promise.resolve(new Response(JSON.stringify({ code: 0, msg: 'ok', data: {} }), { status: 200 }))
     }
@@ -689,14 +710,73 @@ describe('DesktopIm end-to-end cloud publishing vertical slice (real AssistantCa
     })).resolves.toMatchObject({ code: 0, msg: 'admitted' })
 
     for (let i = 0; i < 80; i++) {
-      await linuxIngressCtx.imIngress.pump()
+      await linuxIngressCtx.imIngress.dispatchPending()
       if (cloudSentMessages.length > 0) break
       await delay(25)
     }
     expect(cloudObservedPrompts.length).toBeGreaterThanOrEqual(1)
     expect(cloudObservedPrompts[0]).toContain('先阅读 guidelines.md，再核对 metrics.md 输出汇报。')
     expect(cloudObservedPrompts[0]).toContain('Always verify facts.')
-    expect(cloudSentMessages.some(m => m.chatId === CLOUD_GROUP_CHAT_ID && m.text.includes('CLOUD_E2E_GROUP_RESULT'))).toBe(true)
+    // Raw model output goes ONLY to the verified requester DM; ZERO messages reach the group before explicit manager approval!
+    expect(cloudSentMessages.some(m => m.chatId === OWNER_DM_CHAT_ID && m.text.includes('CLOUD_E2E_GROUP_RESULT'))).toBe(true)
+    expect(cloudSentMessages.filter(m => m.chatId === CLOUD_GROUP_CHAT_ID)).toHaveLength(0)
+
+    // Explicit version/digest-specific manager approval releases ONLY the authorized immutable bytes to the group!
+    const cloudTaskId = linuxCtx.get('imCloudDeployment')?.listPinnedDeliveries().find(p => p.taskId !== undefined)?.taskId
+    expect(cloudTaskId).toBeDefined()
+    await expect(cloudDispatcher.invoke({
+      schema: '2.0',
+      header: {
+        event_id: 'evt-cloud-pub-req-1',
+        event_type: 'im.message.receive_v1',
+        create_time: String(Date.now()),
+        app_id: OWNER.appId,
+        tenant_key: OWNER.tenantId,
+      },
+      event: {
+        sender: { sender_type: 'user', sender_id: { open_id: OWNER.value } },
+        message: {
+          message_id: 'om_cloud_pub_req_1',
+          chat_id: OWNER_DM_CHAT_ID,
+          chat_type: 'p2p',
+          message_type: 'text',
+          content: JSON.stringify({ text: `im-op:publish ${cloudTaskId} ${CLOUD_GROUP_CHAT_ID}` }),
+        },
+      },
+    })).resolves.toMatchObject({ code: 0, msg: 'admitted' })
+    for (let i = 0; i < 40; i++) {
+      await linuxIngressCtx.imIngress.dispatchPending()
+      await linuxIngressCtx.imIngress.pollPublications()
+      if (cloudSentCards.length > 0) break
+      await delay(25)
+    }
+    expect(cloudSentCards).toHaveLength(1)
+    expect(cloudSentCards[0]!.chatId).toBe(OWNER_DM_CHAT_ID)
+    expect(cloudSentMessages.filter(m => m.chatId === CLOUD_GROUP_CHAT_ID)).toHaveLength(0)
+
+    const cardBody = cloudSentCards[0]!.card.body as { elements: Array<Record<string, unknown>> }
+    const approveBtn = cardBody.elements.find(el => el.tag === 'button' && ((el.behaviors as Array<{ value: Record<string, unknown> }>)[0]?.value?.decision === 'approve'))
+    const approveValue = ((approveBtn?.behaviors as Array<{ value: Record<string, unknown> }>)[0]?.value) ?? {}
+    await cloudDispatcher.invoke({
+      schema: '2.0',
+      header: {
+        event_id: 'evt-cloud-pub-approve-1',
+        event_type: 'card.action.trigger',
+        app_id: OWNER.appId,
+        tenant_key: OWNER.tenantId,
+        token: 'tok_verified',
+      },
+      event: {
+        operator: { operator_id: { open_id: OWNER.value }, tenant_key: OWNER.tenantId },
+        context: { open_message_id: cloudSentCards[0]!.messageId, open_chat_id: OWNER_DM_CHAT_ID },
+        action: { tag: 'button', value: approveValue },
+      },
+    })
+    await linuxIngressCtx.imIngress.pollPublications()
+    const publishedGroupMessages = cloudSentMessages.filter(m => m.chatId === CLOUD_GROUP_CHAT_ID)
+    expect(publishedGroupMessages).toHaveLength(1)
+    expect(publishedGroupMessages[0]!.text).toBe('CLOUD_E2E_GROUP_RESULT')
+    expect(publishedGroupMessages[0]!.uuid).toMatch(/^pub_/)
 
     const finalInspect = await invoke<CloudInspectResult>('inspectResidentService')
     expect(finalInspect.active.activeRevisionId).toBe('rev-1')

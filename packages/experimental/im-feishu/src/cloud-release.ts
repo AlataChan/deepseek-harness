@@ -598,7 +598,7 @@ export function createLinuxCapabilityInventory(options: {
   readonly installedSkills?: readonly CloudSkillRequirement[] | undefined
   readonly installedTools?: readonly string[] | undefined
   readonly supportedStandingTeams?: readonly SupportedStandingTeamId[] | undefined
-  readonly limits?: Partial<typeof DEFAULT_CLOUD_RELEASE_LIMITS> | undefined
+  readonly limits?: Partial<z.output<typeof cloudReleaseLimitsSchema>> | undefined
 }): LinuxCapabilityInventory {
   const defaultTools = Array.from(new Set<string>([
     ...PRIVATE_PILOT_TOOLS,

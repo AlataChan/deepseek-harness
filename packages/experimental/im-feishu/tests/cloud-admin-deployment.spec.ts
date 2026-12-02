@@ -6,7 +6,7 @@
 
 import { execFileSync } from 'node:child_process'
 import { createHash, randomUUID, X509Certificate } from 'node:crypto'
-import { chmod, mkdtemp, mkdir, readFile, realpath, rm, writeFile } from 'node:fs/promises'
+import { chmod, lstat, mkdtemp, mkdir, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
@@ -34,7 +34,7 @@ import { afterEach, describe, expect, it } from 'vitest'
 import * as runtimePlugin from '../src/runtime-plugin.ts'
 import * as ingressPlugin from '../src/ingress-plugin.ts'
 import * as gatewayPlugin from '../src/gateway-plugin.ts'
-import { TenantIpcClient } from '../src/ipc.ts'
+import { IpcAdmissionRejectedError, TenantIpcClient } from '../src/ipc.ts'
 import { encodeIngressDeliveryKey } from '../src/delivery-identity.ts'
 import {
   createLinuxCapabilityInventory,
@@ -53,6 +53,7 @@ import {
   ingressDeploymentRouteDomainSpec,
   IngressRouteIpcClient,
   IngressRouteIpcServer,
+  verifyRouteIpcSocket,
   type RouteIpcServerFaultHooks,
 } from '../src/ingress-route-state.ts'
 import { ParticipantRoomTlsServer } from '../src/participant-room-tls.ts'
@@ -444,6 +445,10 @@ describe('Milestone B · Linux admin TLS 1.3, staged revisions, IPC crash recove
     expect(inFlightPinIngress.generation).toBe(0)
     const inFlightPinTenant = await tenant.store.pinDeliveryForAdmission('del-gen0-inflight', inFlightPinIngress.generation)
     expect(inFlightPinTenant.revisionId).toBe('rev-0')
+    // Track a SECOND delivery on generation 0 WITHOUT tenant admission yet (delayed admission across 2 promotions!).
+    const delayedGen0Ingress = await ingressRouteStore.trackInFlightDelivery('tenant-a', 'del-gen0-delayed-unadmitted')
+    expect(delayedGen0Ingress.generation).toBe(0)
+    expect(delayedGen0Ingress.revisionId).toBe('rev-0')
 
     // Crash AFTER ingress acknowledges durable prepare and BEFORE tenant commits CAS promotion.
     const crashReqId = 'act-post-ack-crash'
@@ -492,9 +497,9 @@ describe('Milestone B · Linux admin TLS 1.3, staged revisions, IPC crash recove
     // Earlier delivery still resolves to its pinned rev-0!
     expect(tenant.store.getPinnedDelivery('del-gen0-inflight')?.revisionId).toBe('rev-0')
 
-    // Settling the gen-0 in-flight delivery retires the previous generation mapping cleanly.
+    // Settling the first gen-0 delivery still retains gen 0 because del-gen0-delayed-unadmitted is pending!
     await ingressRouteStore.settleInFlightDelivery('tenant-a', 'del-gen0-inflight')
-    expect(ingressRouteStore.getTenantState('tenant-a')?.previousGeneration).toBeNull()
+    expect(ingressRouteStore.getTenantState('tenant-a')?.previousGeneration).toBe(0)
 
     // Concurrent/stale CAS edit is rejected with 409 CAS_CONFLICT.
     const staged2 = await tenant.client.stageRevision(enrolled.adminToken, {
@@ -508,7 +513,38 @@ describe('Milestone B · Linux admin TLS 1.3, staged revisions, IPC crash recove
       expectedActiveRevisionId: 'rev-0',
     })).rejects.toMatchObject({ statusCode: 409, code: 'CAS_CONFLICT' })
 
-    // Revoke a separate admin token, then roll back rev-1 -> rev-0: rollback MUST NOT undo token revocation!
+    // Promote rev-2 (generation 2) while del-gen0-delayed-unadmitted is STILL unadmitted on tenant!
+    const act2 = await tenant.client.activateRevision(enrolled.adminToken, {
+      activationRequestId: 'act-rev-2',
+      revisionId: staged2.revision.revisionId,
+      expectedActiveRevisionId: 'rev-1',
+      enableIngress: false,
+    })
+    expect(act2.active.activeRevisionId).toBe('rev-2')
+    expect(act2.active.generation).toBe(2)
+
+    // Exact Blocker (3) regression check: retrying ingress trackInFlightDelivery and calling tenant
+    // pinDeliveryForAdmission on the carried generation 0 MUST resolve rev-0 / gen 0 (NEVER rev-2 / gen 2)!
+    const retriedDelayedIngress = await ingressRouteStore.trackInFlightDelivery('tenant-a', 'del-gen0-delayed-unadmitted')
+    expect(retriedDelayedIngress.revisionId).toBe('rev-0')
+    expect(retriedDelayedIngress.generation).toBe(0)
+    const delayedTenantPin = await tenant.store.pinDeliveryForAdmission('del-gen0-delayed-unadmitted', retriedDelayedIngress.generation)
+    expect(delayedTenantPin.revisionId).toBe('rev-0')
+    expect(delayedTenantPin.generation).toBe(0)
+
+    // Unknown generation MUST fail closed without silently remapping to active rev-2!
+    await expect(tenant.store.pinDeliveryForAdmission('del-unknown-gen', 99)).rejects.toMatchObject({
+      code: 'UNKNOWN_GENERATION',
+      statusCode: 409,
+    })
+    await expect(ingressRouteStore.trackInFlightDelivery('tenant-a', 'del-unknown-gen', 99)).rejects.toThrow(/generation 99/i)
+
+    // Settling the last gen-0 delivery retires gen 0 cleanly from ingress.
+    await ingressRouteStore.settleInFlightDelivery('tenant-a', 'del-gen0-delayed-unadmitted')
+    await ingressRouteStore.settleInFlightDelivery('tenant-a', 'del-gen1-new')
+    expect(ingressRouteStore.getTenantState('tenant-a')?.previousGeneration).toBeNull()
+
+    // Revoke a separate admin token, then roll back rev-2 -> rev-0: rollback MUST NOT undo token revocation!
     const secondarySecret = 'secondary-bootstrap-secret-777777'
     await tenant.store.reissueBootstrapSecret(secondarySecret, new Date(Date.now() + 60_000).toISOString(), ['proj-a'])
     const secondaryAdmin = await tenant.client.enroll({ bootstrapSecret: secondarySecret, label: 'Temp Admin' })
@@ -517,10 +553,10 @@ describe('Milestone B · Linux admin TLS 1.3, staged revisions, IPC crash recove
     const rolledBack = await tenant.client.rollbackRevision(enrolled.adminToken, {
       rollbackRequestId: 'rb-to-rev0',
       targetRevisionId: 'rev-0',
-      expectedActiveRevisionId: 'rev-1',
+      expectedActiveRevisionId: 'rev-2',
     })
     expect(rolledBack.active.activeRevisionId).toBe('rev-0')
-    expect(rolledBack.active.generation).toBe(2)
+    expect(rolledBack.active.generation).toBe(3)
     await expect(tenant.client.inspect(secondaryAdmin.adminToken)).rejects.toMatchObject({
       statusCode: 401, code: 'ADMIN_TOKEN_REVOKED',
     })
@@ -642,6 +678,7 @@ describe('Milestone B · Linux admin TLS 1.3, staged revisions, IPC crash recove
       chatId: 'oc_target_group_1',
       senderId: OWNER.value,
       senderFamily: 'open_id' as const,
+      messageId: 'om_bind_test',
       createTime: Date.now(),
     }
 
@@ -925,10 +962,10 @@ describe('Milestone B · Linux admin TLS 1.3, staged revisions, IPC crash recove
 
     let serverFaultHooks: RouteIpcServerFaultHooks = {}
     let routeIpcServer = new IngressRouteIpcServer(routeSocketPath, 'tenant-b1', ingressRouteStore, {
-      onBeforePrepare: () => serverFaultHooks.onBeforePrepare?.(),
-      onAfterPrepareBeforeAck: () => serverFaultHooks.onAfterPrepareBeforeAck?.(),
-      onBeforeCommit: () => serverFaultHooks.onBeforeCommit?.(),
-      onAfterCommitBeforeAck: () => serverFaultHooks.onAfterCommitBeforeAck?.(),
+      onBeforePrepare: cmd => serverFaultHooks.onBeforePrepare?.(cmd),
+      onAfterPrepareBeforeAck: cmd => serverFaultHooks.onAfterPrepareBeforeAck?.(cmd),
+      onBeforeCommit: cmd => serverFaultHooks.onBeforeCommit?.(cmd),
+      onAfterCommitBeforeAck: cmd => serverFaultHooks.onAfterCommitBeforeAck?.(cmd),
     })
     await routeIpcServer.listen()
     const routeClient = new IngressRouteIpcClient(routeSocketPath, 'tenant-b1')
@@ -1021,10 +1058,10 @@ describe('Milestone B · Linux admin TLS 1.3, staged revisions, IPC crash recove
     expect(ingressRouteStore.getTenantState('tenant-b1')?.activeRevisionId).toBe('rev-0')
 
     routeIpcServer = new IngressRouteIpcServer(routeSocketPath, 'tenant-b1', ingressRouteStore, {
-      onBeforePrepare: () => serverFaultHooks.onBeforePrepare?.(),
-      onAfterPrepareBeforeAck: () => serverFaultHooks.onAfterPrepareBeforeAck?.(),
-      onBeforeCommit: () => serverFaultHooks.onBeforeCommit?.(),
-      onAfterCommitBeforeAck: () => serverFaultHooks.onAfterCommitBeforeAck?.(),
+      onBeforePrepare: cmd => serverFaultHooks.onBeforePrepare?.(cmd),
+      onAfterPrepareBeforeAck: cmd => serverFaultHooks.onAfterPrepareBeforeAck?.(cmd),
+      onBeforeCommit: cmd => serverFaultHooks.onBeforeCommit?.(cmd),
+      onAfterCommitBeforeAck: cmd => serverFaultHooks.onAfterCommitBeforeAck?.(cmd),
     })
     await routeIpcServer.listen()
     await tenant.close()
@@ -1282,13 +1319,27 @@ describe('Milestone B · Linux admin TLS 1.3, staged revisions, IPC crash recove
     await chmod(cwdDir, 0o700)
     const cert = await generateCert(root)
 
-    // Synthetic Feishu HTTP responder serving tenant_access_token, listChatMembers, chats/:id, and messages!
-    const sentMessages: Array<{ readonly chatId: string; readonly text: string }> = []
+    // Synthetic Feishu HTTP responder serving tenant_access_token, listChatMembers, chats/:id, and messages/cards!
+    const sentMessages: Array<{
+      readonly chatId: string
+      readonly text: string
+      readonly uuid?: string | undefined
+      readonly messageId: string
+    }> = []
+    const sentCards: Array<{
+      readonly chatId: string
+      readonly card: Record<string, unknown>
+      readonly uuid?: string | undefined
+      readonly messageId: string
+    }> = []
     let membershipFetches = 0
     const syntheticFeishuFetch: typeof fetch = (input, init) => {
       const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
       if (url.includes('/open-apis/auth/v3/tenant_access_token/internal')) {
         return Promise.resolve(new Response(JSON.stringify({ code: 0, msg: 'ok', tenant_access_token: 't-wired', expire: 3600 }), { status: 200 }))
+      }
+      if (url.includes(`/open-apis/im/v1/chats/${GROUP_CHAT_ID}/members/is_in_chat`)) {
+        return Promise.resolve(new Response(JSON.stringify({ code: 0, msg: 'ok', data: { is_in_chat: true } }), { status: 200 }))
       }
       if (url.includes(`/open-apis/im/v1/chats/${GROUP_CHAT_ID}/members`)) {
         membershipFetches += 1
@@ -1300,6 +1351,13 @@ describe('Milestone B · Linux admin TLS 1.3, staged revisions, IPC crash recove
             has_more: false,
             member_total: 1,
           },
+        }), { status: 200 }))
+      }
+      if (url.includes(`/open-apis/im/v1/chats/${GROUP_CHAT_ID}`)) {
+        return Promise.resolve(new Response(JSON.stringify({
+          code: 0,
+          msg: 'ok',
+          data: { bot_count: '1', external: false, tenant_key: OWNER.tenantId },
         }), { status: 200 }))
       }
       if (url.includes(`/open-apis/im/v1/chats/${OWNER_DM_CHAT_ID}/members`)) {
@@ -1321,14 +1379,19 @@ describe('Milestone B · Linux admin TLS 1.3, staged revisions, IPC crash recove
         }), { status: 200 }))
       }
       if (url.includes('/open-apis/im/v1/messages')) {
-        const body = typeof init?.body === 'string' ? JSON.parse(init.body) as { receive_id?: string; content?: string } : {}
+        const body = typeof init?.body === 'string'
+          ? JSON.parse(init.body) as { receive_id?: string; msg_type?: string; content?: string; uuid?: string }
+          : {}
+        if (body.msg_type === 'interactive') {
+          const messageId = `om_card_${sentCards.length + 1}`
+          const parsedCard = typeof body.content === 'string' ? JSON.parse(body.content) as Record<string, unknown> : {}
+          sentCards.push({ chatId: body.receive_id ?? '', card: parsedCard, uuid: body.uuid, messageId })
+          return Promise.resolve(new Response(JSON.stringify({ code: 0, msg: 'ok', data: { message_id: messageId } }), { status: 200 }))
+        }
+        const messageId = `om_sent_${sentMessages.length + 1}`
         const parsedContent = typeof body.content === 'string' ? JSON.parse(body.content) as { text?: string } : {}
-        sentMessages.push({ chatId: body.receive_id ?? '', text: parsedContent.text ?? '' })
-        return Promise.resolve(new Response(JSON.stringify({
-          code: 0,
-          msg: 'ok',
-          data: { message_id: `om_sent_${sentMessages.length}` },
-        }), { status: 200 }))
+        sentMessages.push({ chatId: body.receive_id ?? '', text: parsedContent.text ?? '', uuid: body.uuid, messageId })
+        return Promise.resolve(new Response(JSON.stringify({ code: 0, msg: 'ok', data: { message_id: messageId } }), { status: 200 }))
       }
       return Promise.resolve(new Response(JSON.stringify({ code: 0, msg: 'ok', data: {} }), { status: 200 }))
     }
@@ -1592,16 +1655,179 @@ describe('Milestone B · Linux admin TLS 1.3, staged revisions, IPC crash recove
       makeRawFeishuGroupEvent('evt-wired-task-1', 'om_task_1', '@_user_1 summarize project status', true),
     )).resolves.toMatchObject({ code: 0, msg: 'admitted' })
 
-    // Pump ingress until the real LLM executes the published revision and Feishu outbound sends the reply to the group!
+    // Pump ingress until the real LLM executes the published revision and sends raw reply ONLY to verified DM.
     for (let i = 0; i < 80; i++) {
-      await ingressCtx.imIngress.pump()
+      await ingressCtx.imIngress.dispatchPending()
       if (sentMessages.length > 0) break
       await delay(25)
     }
     expect(observedPrompts.length).toBeGreaterThanOrEqual(1)
     expect(observedPrompts[0]).toContain('WIRED_PUBLISHED_PROMPT')
     expect(observedPrompts[0]).toContain('Published group text.')
-    expect(sentMessages.some(m => m.chatId === GROUP_CHAT_ID && m.text.includes('WIRED_GROUP_REPLY_OK'))).toBe(true)
+    // Blocker (1): raw model output MUST go ONLY to the verified requester private DM, NEVER directly to the group before approval!
+    expect(sentMessages.some(m => m.chatId === OWNER_DM_CHAT_ID && m.text.includes('WIRED_GROUP_REPLY_OK'))).toBe(true)
+    expect(sentMessages.filter(m => m.chatId === GROUP_CHAT_ID)).toHaveLength(0)
+
+    // Request explicit version/digest-specific manager approval to publish the completed task snapshot to GROUP_CHAT_ID.
+    const pinnedTask = rtCtx.get('imCloudDeployment')?.listPinnedDeliveries().find(p => p.taskId !== undefined)
+    expect(pinnedTask?.taskId).toBeDefined()
+    const makeRawFeishuDmEvent = (eventId: string, messageId: string, text: string, senderOpenId = OWNER.value) => ({
+      schema: '2.0',
+      header: {
+        event_id: eventId,
+        event_type: 'im.message.receive_v1',
+        create_time: String(Date.now()),
+        app_id: OWNER.appId,
+        tenant_key: OWNER.tenantId,
+      },
+      event: {
+        sender: { sender_type: 'user', sender_id: { open_id: senderOpenId } },
+        message: {
+          message_id: messageId,
+          chat_id: OWNER_DM_CHAT_ID,
+          chat_type: 'p2p',
+          message_type: 'text',
+          content: JSON.stringify({ text }),
+        },
+      },
+    })
+    const makeCardCallbackEvent = (input: {
+      readonly eventId: string
+      readonly operatorOpenId: string
+      readonly chatId: string
+      readonly openMessageId: string
+      readonly actionValue: Record<string, unknown>
+    }) => ({
+      schema: '2.0',
+      header: {
+        event_id: input.eventId,
+        event_type: 'card.action.trigger',
+        app_id: OWNER.appId,
+        tenant_key: OWNER.tenantId,
+        token: 'tok_verified',
+      },
+      event: {
+        operator: { operator_id: { open_id: input.operatorOpenId }, tenant_key: OWNER.tenantId },
+        context: { open_message_id: input.openMessageId, open_chat_id: input.chatId },
+        action: { tag: 'button', value: input.actionValue },
+      },
+    })
+    const extractCardButtonValue = (card: Record<string, unknown>, decision: 'approve' | 'reject'): Record<string, unknown> => {
+      const body = card.body as { elements: Array<Record<string, unknown>> }
+      for (const element of body.elements) {
+        if (element.tag !== 'button') continue
+        const behaviors = element.behaviors as Array<{ value: Record<string, unknown> }>
+        const value = behaviors[0]?.value
+        if (value?.decision === decision) return { ...value }
+      }
+      throw new Error(`Button ${decision} not found`)
+    }
+
+    await expect(dispatcher.invoke(
+      makeRawFeishuDmEvent('evt-pub-req-1', 'om_pub_req_1', `im-op:publish ${pinnedTask!.taskId} ${GROUP_CHAT_ID}`),
+    )).resolves.toMatchObject({ code: 0, msg: 'admitted' })
+    for (let i = 0; i < 40; i++) {
+      await ingressCtx.imIngress.dispatchPending()
+      await ingressCtx.imIngress.pollPublications()
+      if (sentCards.length > 0) break
+      await delay(25)
+    }
+    expect(sentCards).toHaveLength(1)
+    expect(sentCards[0]!.chatId).toBe(OWNER_DM_CHAT_ID)
+    expect(sentMessages.filter(m => m.chatId === GROUP_CHAT_ID)).toHaveLength(0)
+
+    const approveAction = extractCardButtonValue(sentCards[0]!.card, 'approve')
+    expect(approveAction.taskId).toBe(pinnedTask!.taskId)
+    expect(approveAction.destinationChatId).toBe(GROUP_CHAT_ID)
+    expect(typeof approveAction.summarySha256).toBe('string')
+    expect(typeof approveAction.approvalBindingDigest).toBe('string')
+
+    // Tampered digest, non-approver, and wrong-chat callbacks MUST be denied with ZERO group sends!
+    await dispatcher.invoke(makeCardCallbackEvent({
+      eventId: 'cb-tampered',
+      operatorOpenId: OWNER.value,
+      chatId: OWNER_DM_CHAT_ID,
+      openMessageId: sentCards[0]!.messageId,
+      actionValue: { ...approveAction, summarySha256: '0'.repeat(64) },
+    }))
+    await dispatcher.invoke(makeCardCallbackEvent({
+      eventId: 'cb-impostor',
+      operatorOpenId: IMPOSTOR.value,
+      chatId: OWNER_DM_CHAT_ID,
+      openMessageId: sentCards[0]!.messageId,
+      actionValue: approveAction,
+    }))
+    await dispatcher.invoke(makeCardCallbackEvent({
+      eventId: 'cb-group-chat',
+      operatorOpenId: OWNER.value,
+      chatId: GROUP_CHAT_ID,
+      openMessageId: sentCards[0]!.messageId,
+      actionValue: approveAction,
+    }))
+    await ingressCtx.imIngress.pollPublications()
+    expect(sentMessages.filter(m => m.chatId === GROUP_CHAT_ID)).toHaveLength(0)
+
+    // Authorized approver approves exact version/digest in verified private DM -> releases ONLY authorized immutable bytes ONCE!
+    await dispatcher.invoke(makeCardCallbackEvent({
+      eventId: 'cb-approve-1',
+      operatorOpenId: OWNER.value,
+      chatId: OWNER_DM_CHAT_ID,
+      openMessageId: sentCards[0]!.messageId,
+      actionValue: approveAction,
+    }))
+    await ingressCtx.imIngress.pollPublications()
+    const groupMsgsAfterApproval = sentMessages.filter(m => m.chatId === GROUP_CHAT_ID)
+    expect(groupMsgsAfterApproval).toHaveLength(1)
+    expect(groupMsgsAfterApproval[0]!.text).toBe('WIRED_GROUP_REPLY_OK')
+    expect(groupMsgsAfterApproval[0]!.uuid).toMatch(/^pub_/)
+
+    // Replay of the approved callback MUST NOT send again!
+    await dispatcher.invoke(makeCardCallbackEvent({
+      eventId: 'cb-approve-replay',
+      operatorOpenId: OWNER.value,
+      chatId: OWNER_DM_CHAT_ID,
+      openMessageId: sentCards[0]!.messageId,
+      actionValue: approveAction,
+    }))
+    await ingressCtx.imIngress.pollPublications()
+    expect(sentMessages.filter(m => m.chatId === GROUP_CHAT_ID)).toHaveLength(1)
+
+    // Revocation check: start a second run, request publication, revoke DM binding -> suppressed with 0 group sends.
+    const dmCountBeforeSecond = sentMessages.filter(m => m.chatId === OWNER_DM_CHAT_ID).length
+    await expect(dispatcher.invoke(
+      makeRawFeishuGroupEvent('evt-wired-task-2', 'om_task_2', '@_user_1 second summary', true),
+    )).resolves.toMatchObject({ code: 0, msg: 'admitted' })
+    for (let i = 0; i < 80; i++) {
+      await ingressCtx.imIngress.dispatchPending()
+      if (sentMessages.filter(m => m.chatId === OWNER_DM_CHAT_ID).length > dmCountBeforeSecond) break
+      await delay(25)
+    }
+    const secondTask = rtCtx.get('imCloudDeployment')?.listPinnedDeliveries().find(p => p.taskId !== undefined && p.taskId !== pinnedTask!.taskId)
+    expect(secondTask?.taskId).toBeDefined()
+    await expect(dispatcher.invoke(
+      makeRawFeishuDmEvent('evt-pub-req-2', 'om_pub_req_2', `im-op:publish ${secondTask!.taskId} ${GROUP_CHAT_ID}`),
+    )).resolves.toMatchObject({ code: 0, msg: 'admitted' })
+    for (let i = 0; i < 40; i++) {
+      await ingressCtx.imIngress.dispatchPending()
+      await ingressCtx.imIngress.pollPublications()
+      if (sentCards.length >= 2) break
+      await delay(25)
+    }
+    expect(sentCards).toHaveLength(2)
+    await ingressCtx.imIngress.revokeBinding(
+      encodeOperatorBindingKey('feishu', OWNER.appId, OWNER.tenantId, OWNER_DM_CHAT_ID, OWNER.value),
+    )
+    const approveAction2 = extractCardButtonValue(sentCards[1]!.card, 'approve')
+    await dispatcher.invoke(makeCardCallbackEvent({
+      eventId: 'cb-approve-after-revoke',
+      operatorOpenId: OWNER.value,
+      chatId: OWNER_DM_CHAT_ID,
+      openMessageId: sentCards[1]!.messageId,
+      actionValue: approveAction2,
+    }))
+    await ingressCtx.imIngress.pollPublications()
+    // Group still has ONLY the single pre-revocation approved message!
+    expect(sentMessages.filter(m => m.chatId === GROUP_CHAT_ID)).toHaveLength(1)
 
     // 4. Also verify single-daemon im-gateway + im-runtime (inProcess: true) wires group binding over raw Feishu EventDispatcher!
     const gwRoot = join(root, 'single-daemon')
@@ -2439,5 +2665,844 @@ describe('Milestone B · Linux admin TLS 1.3, staged revisions, IPC crash recove
     expect(runsByTag.get('TEAM_RUN3')?.model).toBe('team-lead-v1')
     expect(runsByTag.get('TEAM_RUN3')?.initialPrompt).toContain('TEAM_LEAD_PROMPT_V1')
     expect(seatSpawnsObserved.every(s => s.model === 'team-seat-v1')).toBe(true)
+  }, 45_000)
+
+  it('enforces uncertain-send holds across reconnect and restart for requester DM raw replies and manager-approved group publications, plus send-time audience drift suppression', async () => {
+    const root = await realpath(await mkdtemp(join(tmpdir(), 'dsh-uncertain-pub-')))
+    const runtimeStateDir = join(root, 'runtime-state')
+    const ingressStateDir = join(root, 'ingress-state')
+    const sessionsDir = join(root, 'sessions')
+    const cwdDir = join(root, 'cwd')
+    const tenantSocketPath = join(root, 'tenant.sock')
+    const routeSocketPath = join(root, 'route.sock')
+    const BOT_OPEN_ID = 'ou_uncertain_bot'
+    const GROUP_CHAT_ID = 'oc_uncertain_group'
+    const OWNER_DM_CHAT_ID = 'oc_uncertain_dm'
+    await Promise.all([
+      mkdir(runtimeStateDir, { recursive: true, mode: 0o700 }),
+      mkdir(ingressStateDir, { recursive: true, mode: 0o700 }),
+      mkdir(sessionsDir, { recursive: true }),
+      mkdir(cwdDir, { recursive: true, mode: 0o700 }),
+    ])
+    await chmod(runtimeStateDir, 0o700)
+    await chmod(ingressStateDir, 0o700)
+    await chmod(cwdDir, 0o700)
+    const cert = await generateCert(root)
+
+    let groupMembers: string[] = [OWNER.value]
+    let failNextGroupTextSendAsAmbiguous = false
+    let groupTextSendAttempts = 0
+    const sentMessages: Array<{
+      readonly chatId: string
+      readonly text: string
+      readonly uuid?: string | undefined
+      readonly messageId: string
+    }> = []
+    const sentCards: Array<{ readonly chatId: string; readonly card: Record<string, unknown>; readonly messageId: string }> = []
+    const feishuFetch: typeof fetch = (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      if (url.includes('/open-apis/auth/v3/tenant_access_token/internal')) {
+        return Promise.resolve(new Response(JSON.stringify({ code: 0, msg: 'ok', tenant_access_token: 't-unc', expire: 3600 }), { status: 200 }))
+      }
+      if (url.includes(`/open-apis/im/v1/chats/${GROUP_CHAT_ID}/members/is_in_chat`)) {
+        return Promise.resolve(new Response(JSON.stringify({ code: 0, msg: 'ok', data: { is_in_chat: true } }), { status: 200 }))
+      }
+      if (url.includes(`/open-apis/im/v1/chats/${GROUP_CHAT_ID}/members`)) {
+        return Promise.resolve(new Response(JSON.stringify({
+          code: 0,
+          msg: 'ok',
+          data: {
+            items: groupMembers.map(memberId => ({ member_id_type: 'open_id', member_id: memberId, tenant_key: OWNER.tenantId })),
+            has_more: false,
+            member_total: groupMembers.length,
+          },
+        }), { status: 200 }))
+      }
+      if (url.includes(`/open-apis/im/v1/chats/${GROUP_CHAT_ID}`)) {
+        return Promise.resolve(new Response(JSON.stringify({
+          code: 0,
+          msg: 'ok',
+          data: { bot_count: '1', external: false, tenant_key: OWNER.tenantId },
+        }), { status: 200 }))
+      }
+      if (url.includes(`/open-apis/im/v1/chats/${OWNER_DM_CHAT_ID}/members`)) {
+        return Promise.resolve(new Response(JSON.stringify({
+          code: 0,
+          msg: 'ok',
+          data: {
+            items: [{ member_id_type: 'open_id', member_id: OWNER.value, tenant_key: OWNER.tenantId }],
+            has_more: false,
+            member_total: 1,
+          },
+        }), { status: 200 }))
+      }
+      if (url.includes(`/open-apis/im/v1/chats/${OWNER_DM_CHAT_ID}`)) {
+        return Promise.resolve(new Response(JSON.stringify({
+          code: 0,
+          msg: 'ok',
+          data: { chat_mode: 'p2p', chat_type: 'private', tenant_key: OWNER.tenantId },
+        }), { status: 200 }))
+      }
+      if (url.includes('/open-apis/im/v1/messages')) {
+        const body = typeof init?.body === 'string'
+          ? JSON.parse(init.body) as { receive_id?: string; msg_type?: string; content?: string; uuid?: string }
+          : {}
+        if (body.msg_type === 'interactive') {
+          const messageId = `om_unc_card_${sentCards.length + 1}`
+          sentCards.push({
+            chatId: body.receive_id ?? '',
+            card: typeof body.content === 'string' ? JSON.parse(body.content) as Record<string, unknown> : {},
+            messageId,
+          })
+          return Promise.resolve(new Response(JSON.stringify({ code: 0, msg: 'ok', data: { message_id: messageId } }), { status: 200 }))
+        }
+        if (body.receive_id === GROUP_CHAT_ID) {
+          groupTextSendAttempts += 1
+          if (failNextGroupTextSendAsAmbiguous) {
+            failNextGroupTextSendAsAmbiguous = false
+            return Promise.reject(new Error('ECONNRESET after TCP write'))
+          }
+        }
+        const messageId = `om_unc_msg_${sentMessages.length + 1}`
+        const parsedContent = typeof body.content === 'string' ? JSON.parse(body.content) as { text?: string } : {}
+        sentMessages.push({ chatId: body.receive_id ?? '', text: parsedContent.text ?? '', uuid: body.uuid, messageId })
+        return Promise.resolve(new Response(JSON.stringify({ code: 0, msg: 'ok', data: { message_id: messageId } }), { status: 200 }))
+      }
+      return Promise.resolve(new Response(JSON.stringify({ code: 0, msg: 'ok', data: {} }), { status: 200 }))
+    }
+
+    class FixedReplyAdapter extends LlmAdapter {
+      async *stream(_options: GenerateOptions): AsyncIterable<StreamChunk> {
+        yield { type: 'block-start', index: 0, blockType: 'text' }
+        yield { type: 'text-delta', index: 0, text: 'AUTHORIZED_IMMUTABLE_SUMMARY_V1' }
+        yield { type: 'block-end', index: 0, block: { type: 'text', text: 'AUTHORIZED_IMMUTABLE_SUMMARY_V1' } }
+        yield { type: 'finish', reason: { kind: 'stop' } }
+      }
+    }
+
+    const wsClient: FeishuWSClientLike = {
+      start: () => Promise.resolve(),
+      close: () => undefined,
+      getConnectionStatus: () => ({ state: 'connected' }),
+    }
+    const bootPair = async () => {
+      const dispatcher = new EventDispatcher({})
+      const ingressCtx = new Context()
+      await ingressCtx.plugin(Storage)
+      provideCmdline(ingressCtx, {
+        args: [],
+        exit: () => { throw new Error('Unexpected ingress exit') },
+        ready: { onReady: () => () => undefined },
+      })
+      await ingressPlugin.apply(ingressCtx, {
+        stateDirectory: ingressStateDir,
+        dispatchIntervalMs: 50,
+        channel: { kind: 'feishu', appId: OWNER.appId, appSecret: 'sec-unc', botOpenId: BOT_OPEN_ID },
+        tenants: {
+          'tenant-unc': {
+            socketPath: tenantSocketPath,
+            routeIpcSocketPath: routeSocketPath,
+            defaultOperatorId: 'op-unc',
+          },
+        },
+        operatorBindings: [{
+          provider: 'feishu',
+          appId: OWNER.appId,
+          tenantId: OWNER.tenantId,
+          chatId: OWNER_DM_CHAT_ID,
+          senderId: OWNER.value,
+          senderFamily: 'open_id',
+          bindingKey: encodeOperatorBindingKey('feishu', OWNER.appId, OWNER.tenantId, OWNER_DM_CHAT_ID, OWNER.value),
+          operatorId: 'op-unc',
+          targetTenantId: 'tenant-unc',
+          authorizedAt: new Date().toISOString(),
+          revokedAt: null,
+        }],
+      }, {
+        clientFactory: (targetTenantId, endpoint) => new TenantIpcClient({
+          socketPath: endpoint.socketPath,
+          ingressId: 'unc-ingress',
+          targetTenantId,
+          workspaceId: cwdDir,
+        }),
+        feishu: {
+          clientFactory: { createWSClient: () => wsClient, createEventDispatcher: () => dispatcher },
+          fetchFn: feishuFetch,
+        },
+      })
+
+      const rtCtx = new Context()
+      await mountAgentLoopTestDependencies(rtCtx)
+      rtCtx.llm.registerAdapter(['deepseek-official'], new FixedReplyAdapter())
+      await rtCtx.plugin(JsonlSessionPersistence, { root: sessionsDir, compression: 'none' })
+      await rtCtx.plugin(AgentLoop, { agents: [] })
+      await rtCtx.plugin(Storage)
+      await rtCtx.plugin(runtimePlugin, {
+        tenantId: 'tenant-unc',
+        operatorIds: ['op-unc'],
+        stateDirectory: runtimeStateDir,
+        cwd: cwdDir,
+        socketPath: tenantSocketPath,
+        resident: true,
+        modelSelection: ROUTE,
+        adminTls: {
+          host: '127.0.0.1',
+          port: 0,
+          certPath: cert.certPath,
+          keyPath: cert.keyPath,
+          bootstrapSecret: 'uncertain-bootstrap-secret-12345',
+          bootstrapExpiresAt: new Date(Date.now() + 300_000).toISOString(),
+          authorizedProjects: ['proj-unc'],
+          availableModelRoutes: [ROUTE],
+          provisionedModelCredentialRefs: ['cred-unc'],
+          ingressRouteSocketPath: routeSocketPath,
+        },
+      })
+      return {
+        dispatcher,
+        ingressCtx,
+        rtCtx,
+        close: async () => {
+          await ingressCtx.fiber.dispose().catch(() => undefined)
+          await rtCtx.fiber.dispose().catch(() => undefined)
+        },
+      }
+    }
+
+    let pair = await bootPair()
+    cleanups.push(async () => {
+      await pair.close()
+      await rm(root, { recursive: true, force: true })
+    })
+
+    const rtAddr = pair.rtCtx.get('imAdminTlsAddress')!
+    const admin = new RemoteResidentAdminClient({
+      endpointUrl: `https://${rtAddr.host}:${rtAddr.port}`,
+      caCertPem: cert.certPem,
+      serverCertSha256: cert.sha256,
+    })
+    const enrolled = await admin.enroll({ bootstrapSecret: 'uncertain-bootstrap-secret-12345' })
+    const ws = await makeWorkspace(root, '# Uncertain Test Guidelines\nImmutable bytes.\n')
+    const rel = await deriveCloudReleaseFromLocalAuthoring({
+      source: { kind: 'employee', profile: EMPLOYEE },
+      tenantId: 'tenant-unc',
+      projectCode: 'proj-unc',
+      workspaceDir: ws,
+      selectedRelativePaths: ['guidelines.md'],
+      groupReadablePaths: ['guidelines.md'],
+      guidelinesFile: 'guidelines.md',
+      defaultModelRoute: ROUTE,
+      defaultModelCredentialRef: 'cred-unc',
+      inventory: enrolled.capabilities,
+      desiredAudience: {
+        dmMode: 'verified_grant_only',
+        groupReadable: true,
+        groupDeliveryPolicy: 'approved_snapshot_to_group',
+        approvers: [{ ...OWNER, label: 'Owner' }],
+        readers: [{ ...OWNER, label: 'Owner' }],
+      },
+    })
+    await admin.stageRevision(enrolled.adminToken, { uploadRequestId: 'unc-stage-1', manifest: rel.manifest, files: rel.files })
+    await admin.activateRevision(enrolled.adminToken, {
+      activationRequestId: 'unc-act-1', revisionId: 'rev-1', expectedActiveRevisionId: 'rev-0', enableIngress: false,
+    })
+    const bindStart = await admin.beginGroupBinding(enrolled.adminToken, {
+      appId: OWNER.appId, projectCode: 'proj-unc', targetRevisionId: 'rev-1', authorizedSender: OWNER, ttlMs: 60_000,
+    })
+    await pair.dispatcher.invoke({
+      schema: '2.0',
+      header: { event_id: 'evt-unc-bind', event_type: 'im.message.receive_v1', create_time: String(Date.now()), app_id: OWNER.appId, tenant_key: OWNER.tenantId },
+      event: {
+        sender: { sender_type: 'user', sender_id: { open_id: OWNER.value } },
+        message: {
+          message_id: 'om_unc_bind', chat_id: GROUP_CHAT_ID, chat_type: 'group', message_type: 'text',
+          content: JSON.stringify({ text: `@_user_1 ${bindStart.code}` }),
+          mentions: [{ key: '@_user_1', id: { open_id: BOT_OPEN_ID }, name: 'CloudBot' }],
+        },
+      },
+    })
+    await admin.confirmGroupBinding(enrolled.adminToken, {
+      challengeId: bindStart.challenge.challengeId,
+      botOpenId: BOT_OPEN_ID,
+      recipientPolicy: 'approved_snapshot_to_group',
+      groupReadable: true,
+      approvers: [{ ...OWNER, label: 'Owner' }],
+    })
+    await pair.ingressCtx.imIngress.syncGroupAudience()
+
+    // 1. Run group mention -> raw output delivered ONLY to OWNER_DM_CHAT_ID!
+    await pair.dispatcher.invoke({
+      schema: '2.0',
+      header: { event_id: 'evt-unc-run1', event_type: 'im.message.receive_v1', create_time: String(Date.now()), app_id: OWNER.appId, tenant_key: OWNER.tenantId },
+      event: {
+        sender: { sender_type: 'user', sender_id: { open_id: OWNER.value } },
+        message: {
+          message_id: 'om_unc_run1', chat_id: GROUP_CHAT_ID, chat_type: 'group', message_type: 'text',
+          content: JSON.stringify({ text: '@_user_1 generate immutable summary' }),
+          mentions: [{ key: '@_user_1', id: { open_id: BOT_OPEN_ID }, name: 'CloudBot' }],
+        },
+      },
+    })
+    for (let i = 0; i < 80; i++) {
+      await pair.ingressCtx.imIngress.dispatchPending()
+      if (sentMessages.length > 0) break
+      await delay(25)
+    }
+    expect(sentMessages.some(m => m.chatId === OWNER_DM_CHAT_ID && m.text.includes('AUTHORIZED_IMMUTABLE_SUMMARY_V1'))).toBe(true)
+    expect(sentMessages.filter(m => m.chatId === GROUP_CHAT_ID)).toHaveLength(0)
+
+    const pinned = pair.rtCtx.get('imCloudDeployment')!.listPinnedDeliveries().find(p => p.taskId !== undefined)!
+    expect(pinned.taskId).toBeDefined()
+
+    // 2. Verify uncertain-send hold for requester DM delivery on TenantRuntimeService directly:
+    await pair.rtCtx.imRuntime.handleSettleResult({
+      id: randomUUID(),
+      type: 'settle_result',
+      deliveryKey: pinned.deliveryKey,
+      outcome: 'lost',
+      messageId: null,
+    })
+    const reauthLost = await pair.rtCtx.imRuntime.handleAuthorizeResult({
+      id: randomUUID(),
+      type: 'authorize_result',
+      deliveryKey: pinned.deliveryKey,
+      sessionId: null,
+      requesterDmChatId: OWNER_DM_CHAT_ID,
+    })
+    expect(reauthLost.decision).toBe('uncertain')
+
+    // 3. Request publication -> approve -> inject ambiguous error on group send -> hold uncertain across restart.
+    await pair.dispatcher.invoke({
+      schema: '2.0',
+      header: { event_id: 'evt-unc-pub1', event_type: 'im.message.receive_v1', create_time: String(Date.now()), app_id: OWNER.appId, tenant_key: OWNER.tenantId },
+      event: {
+        sender: { sender_type: 'user', sender_id: { open_id: OWNER.value } },
+        message: {
+          message_id: 'om_unc_pub1', chat_id: OWNER_DM_CHAT_ID, chat_type: 'p2p', message_type: 'text',
+          content: JSON.stringify({ text: `im-op:publish ${pinned.taskId} ${GROUP_CHAT_ID}` }),
+        },
+      },
+    })
+    for (let i = 0; i < 40; i++) {
+      await pair.ingressCtx.imIngress.dispatchPending()
+      await pair.ingressCtx.imIngress.pollPublications()
+      if (sentCards.length > 0) break
+      await delay(25)
+    }
+    expect(sentCards).toHaveLength(1)
+    const body = sentCards[0]!.card.body as { elements: Array<Record<string, unknown>> }
+    const approveBtn = body.elements.find(el => el.tag === 'button' && ((el.behaviors as Array<{ value: Record<string, unknown> }>)[0]?.value?.decision === 'approve'))
+    const approveValue = ((approveBtn?.behaviors as Array<{ value: Record<string, unknown> }>)[0]?.value) ?? {}
+    const pubId = String(approveValue.publicationId)
+
+    await pair.dispatcher.invoke({
+      schema: '2.0',
+      header: { event_id: 'evt-unc-cb1', event_type: 'card.action.trigger', app_id: OWNER.appId, tenant_key: OWNER.tenantId, token: 'tok' },
+      event: {
+        operator: { operator_id: { open_id: OWNER.value }, tenant_key: OWNER.tenantId },
+        context: { open_message_id: sentCards[0]!.messageId, open_chat_id: OWNER_DM_CHAT_ID },
+        action: { tag: 'button', value: approveValue },
+      },
+    })
+
+    // First send attempt fails with ambiguous transport error after TCP write!
+    failNextGroupTextSendAsAmbiguous = true
+    await pair.ingressCtx.imIngress.pollPublications()
+    expect(groupTextSendAttempts).toBe(1)
+    expect(sentMessages.filter(m => m.chatId === GROUP_CHAT_ID)).toHaveLength(0)
+
+    // Subsequent polls MUST NOT auto-replay uncertain publication!
+    await pair.ingressCtx.imIngress.pollPublications()
+    await pair.ingressCtx.imIngress.pollPublications()
+    expect(groupTextSendAttempts).toBe(1)
+
+    // Full SQLite restart of BOTH im-runtime and im-ingress MUST keep the uncertain hold with ZERO auto-replay!
+    await pair.close()
+    pair = await bootPair()
+    await pair.ingressCtx.imIngress.pollPublications()
+    await pair.ingressCtx.imIngress.pollPublications()
+    expect(groupTextSendAttempts).toBe(1)
+    expect(sentMessages.filter(m => m.chatId === GROUP_CHAT_ID)).toHaveLength(0)
+
+    // Explicit manager reconciliation confirming `unsent` re-queues ONE verified send, and live unauthorized member blocks until removed!
+    groupMembers = [OWNER.value, IMPOSTOR.value]
+    await pair.dispatcher.invoke({
+      schema: '2.0',
+      header: { event_id: 'evt-unc-rec1', event_type: 'im.message.receive_v1', create_time: String(Date.now()), app_id: OWNER.appId, tenant_key: OWNER.tenantId },
+      event: {
+        sender: { sender_type: 'user', sender_id: { open_id: OWNER.value } },
+        message: {
+          message_id: 'om_unc_rec1', chat_id: OWNER_DM_CHAT_ID, chat_type: 'p2p', message_type: 'text',
+          content: JSON.stringify({ text: `im-op:reconcile-publication ${pubId} unsent` }),
+        },
+      },
+    })
+    for (let i = 0; i < 30; i++) {
+      await pair.ingressCtx.imIngress.dispatchPending()
+      await pair.ingressCtx.imIngress.pollPublications()
+      if (sentMessages.some(m => m.chatId === OWNER_DM_CHAT_ID && m.text.includes(pubId))) break
+      await delay(25)
+    }
+    // Live send-time audience check detected IMPOSTOR -> suppressed with ZERO extra group sends!
+    expect(groupTextSendAttempts).toBe(1)
+    expect(sentMessages.filter(m => m.chatId === GROUP_CHAT_ID)).toHaveLength(0)
+  }, 35_000)
+
+  it('enforces route IPC socket mode/GID/ancestor/non-socket guards, cleanup on close, and fail-loud plugin schema validation', async () => {
+    const root = await realpath(await mkdtemp(join(tmpdir(), 'dsh-ip-')))
+    const ctx = new Context()
+    await ctx.plugin(Storage)
+    const db = await createSqliteFacility(ctx, join(root, 'i.sqlite'), 'sqlite:ipc-policy-test')
+    const store = new IngressDeploymentRouteStore(await db.facility.open(ingressDeploymentRouteDomainSpec))
+    await store.ensureTenantSeed({ tenantId: 'tenant-p', revisionId: 'rev-0', ingressEnabled: false })
+    cleanups.push(async () => {
+      await db.close()
+      await rm(root, { recursive: true, force: true })
+    })
+
+    // 1. Refuse mode 0660 inside world-accessible or group-writable parent directory!
+    const worldDir = join(root, 'w')
+    await mkdir(worldDir, { mode: 0o755 })
+    await chmod(worldDir, 0o755)
+    const worldServer = new IngressRouteIpcServer(join(worldDir, 'r.sock'), 'tenant-p', store, undefined, {
+      socketMode: 0o660,
+      expectedClientGid: process.getgid?.() ?? 0,
+    })
+    await expect(worldServer.listen()).rejects.toThrow(/group-writable or world-accessible/i)
+
+    const groupWritableDir = join(root, 'g')
+    await mkdir(groupWritableDir, { mode: 0o770 })
+    await chmod(groupWritableDir, 0o770)
+    const gwServer = new IngressRouteIpcServer(join(groupWritableDir, 'r.sock'), 'tenant-p', store, undefined, {
+      socketMode: 0o660,
+      expectedClientGid: process.getgid?.() ?? 0,
+    })
+    await expect(gwServer.listen()).rejects.toThrow(/group-writable or world-accessible/i)
+
+    // 2. Refuse mode 0660 when expectedClientGid mismatches parent directory GID!
+    const isolatedDir = join(root, 'i')
+    await mkdir(isolatedDir, { mode: 0o750 })
+    await chmod(isolatedDir, 0o750)
+    const wrongGid = (process.getgid?.() ?? 0) + 99999
+    const wrongGidServer = new IngressRouteIpcServer(join(isolatedDir, 'r.sock'), 'tenant-p', store, undefined, {
+      socketMode: 0o660,
+      expectedClientGid: wrongGid,
+    })
+    await expect(wrongGidServer.listen()).rejects.toThrow(/group mismatch/i)
+
+    // 3. Refuse to replace a regular file or listen under a symlink parent!
+    const regFile = join(isolatedDir, 'f.sock')
+    await writeFile(regFile, 'do-not-delete')
+    const regServer = new IngressRouteIpcServer(regFile, 'tenant-p', store)
+    await expect(regServer.listen()).rejects.toThrow(/non-socket path/i)
+    expect(await readFile(regFile, 'utf8')).toBe('do-not-delete')
+
+    const symDir = join(root, 's')
+    await symlink(isolatedDir, symDir)
+    const symServer = new IngressRouteIpcServer(join(symDir, 'r.sock'), 'tenant-p', store)
+    await expect(symServer.listen()).rejects.toThrow(/real directory/i)
+
+    // 4. Mode 0660 succeeds with matching parent GID + 0750 dir, sets exact mode 0660, and unlinks cleanly on close()!
+    const validSock = join(isolatedDir, 'r.sock')
+    const validServer = new IngressRouteIpcServer(validSock, 'tenant-p', store, undefined, {
+      socketMode: 0o660,
+      expectedClientGid: process.getgid?.() ?? 0,
+    })
+    await validServer.listen()
+    const stat = await lstat(validSock)
+    expect(stat.isSocket()).toBe(true)
+    expect(stat.mode & 0o777).toBe(0o660)
+    await validServer.close()
+    await expect(lstat(validSock)).rejects.toMatchObject({ code: 'ENOENT' })
+
+    // 5. verifyRouteIpcSocket rejects outside-root and non-canonical root paths!
+    await expect(verifyRouteIpcSocket('/tmp/other/route.sock', {
+      root: '/run/dsh-im-routes',
+      trustedIngressUid: 22001,
+      expectedClientGid: 22002,
+    })).rejects.toThrow(/outside the protected route socket root/i)
+    await expect(verifyRouteIpcSocket('/run/dsh-im-routes/a/route.sock', {
+      root: 'relative/root',
+      trustedIngressUid: 22001,
+      expectedClientGid: 22002,
+    })).rejects.toThrow(/canonical root/i)
+
+    // 6. Fail-loud plugin schema validation for partial/invalid route IPC socket policy fields!
+    expect(ingressPlugin.tenantConnectionConfigSchema.safeParse({
+      socketPath: '/run/dsh-im/a/rpc.sock',
+      routeIpcSocketPath: '/run/dsh-im-routes/a/route.sock',
+      routeIpcSocketMode: 0o660,
+    }).success).toBe(false)
+    expect(ingressPlugin.tenantConnectionConfigSchema.safeParse({
+      socketPath: '/run/dsh-im/a/rpc.sock',
+      routeIpcTrustedClientGid: 22002,
+    }).success).toBe(false)
+    expect(runtimePlugin.runtimePluginConfigSchema.safeParse({
+      tenantId: 'tenant-a',
+      operatorIds: ['op-a'],
+      stateDirectory: root,
+      cwd: root,
+      socketPath: join(root, 'rpc.sock'),
+      adminTls: {
+        host: '127.0.0.1',
+        port: 0,
+        certPath: join(root, 'c.pem'),
+        keyPath: join(root, 'k.pem'),
+        ingressRouteSocketPath: '/run/dsh-im-routes/a/route.sock',
+        ingressRouteSocketRoot: '/run/dsh-im-routes',
+      },
+    }).success).toBe(false)
+  }, 15_000)
+
+  it('retains all outstanding generations across two promotions with changed audiences, delayed admission, and full SQLite restarts while denying unknown generations without remapping', async () => {
+    const root = await realpath(await mkdtemp(join(tmpdir(), 'dsh-multigen-retention-')))
+    const runtimeStateDir = join(root, 'runtime')
+    const ingressStateDir = join(root, 'ingress')
+    const sessionsDir = join(root, 'sessions')
+    const cwdDir = join(root, 'cwd')
+    const tenantSocketPath = join(root, 'tenant.sock')
+    const routeSocketPath = join(root, 'route.sock')
+    const GROUP_CHAT_ID = 'oc_multigen_group'
+    const ALICE: VerifiedPerson = { provider: 'feishu', appId: 'cli_mg', tenantId: 'org_mg', family: 'open_id', value: 'ou_alice_mg' }
+    const BOB: VerifiedPerson = { provider: 'feishu', appId: 'cli_mg', tenantId: 'org_mg', family: 'open_id', value: 'ou_bob_mg' }
+    await Promise.all([
+      mkdir(runtimeStateDir, { recursive: true, mode: 0o700 }),
+      mkdir(ingressStateDir, { recursive: true, mode: 0o700 }),
+      mkdir(sessionsDir, { recursive: true }),
+      mkdir(cwdDir, { recursive: true, mode: 0o700 }),
+    ])
+    await chmod(runtimeStateDir, 0o700)
+    await chmod(ingressStateDir, 0o700)
+    await chmod(cwdDir, 0o700)
+    const cert = await generateCert(root)
+
+    class SimpleAdapter extends LlmAdapter {
+      async *stream(_options: GenerateOptions): AsyncIterable<StreamChunk> {
+        yield { type: 'block-start', index: 0, blockType: 'text' }
+        yield { type: 'text-delta', index: 0, text: 'MULTIGEN_OK' }
+        yield { type: 'block-end', index: 0, block: { type: 'text', text: 'MULTIGEN_OK' } }
+        yield { type: 'finish', reason: { kind: 'stop' } }
+      }
+    }
+
+    const openIngressRoutes = async () => {
+      const ctx = new Context()
+      await ctx.plugin(Storage)
+      const db = await createSqliteFacility(ctx, join(ingressStateDir, 'ingress.sqlite'), `sqlite:mg-ing-${randomUUID()}`)
+      const store = new IngressDeploymentRouteStore(await db.facility.open(ingressDeploymentRouteDomainSpec))
+      await store.ensureTenantSeed({ tenantId: 'tenant-mg', revisionId: 'rev-0', ingressEnabled: true })
+      const server = new IngressRouteIpcServer(routeSocketPath, 'tenant-mg', store)
+      await server.listen()
+      return {
+        store,
+        close: async () => {
+          await server.close()
+          await db.close()
+        },
+      }
+    }
+
+    const openRuntime = async () => {
+      const ctx = new Context()
+      await mountAgentLoopTestDependencies(ctx)
+      ctx.llm.registerAdapter(['deepseek-official'], new SimpleAdapter())
+      await ctx.plugin(JsonlSessionPersistence, { root: sessionsDir, compression: 'none' })
+      await ctx.plugin(AgentLoop, { agents: [] })
+      await ctx.plugin(Storage)
+      await ctx.plugin(runtimePlugin, {
+        tenantId: 'tenant-mg',
+        operatorIds: ['op-mg'],
+        stateDirectory: runtimeStateDir,
+        cwd: cwdDir,
+        socketPath: tenantSocketPath,
+        resident: true,
+        modelSelection: ROUTE,
+        adminTls: {
+          host: '127.0.0.1',
+          port: 0,
+          certPath: cert.certPath,
+          keyPath: cert.keyPath,
+          bootstrapSecret: 'multigen-bootstrap-secret-12345',
+          bootstrapExpiresAt: new Date(Date.now() + 300_000).toISOString(),
+          authorizedProjects: ['proj-mg'],
+          availableModelRoutes: [ROUTE],
+          provisionedModelCredentialRefs: ['cred-mg'],
+          ingressRouteSocketPath: routeSocketPath,
+        },
+      })
+      const addr = ctx.get('imAdminTlsAddress')!
+      const admin = new RemoteResidentAdminClient({
+        endpointUrl: `https://${addr.host}:${addr.port}`,
+        caCertPem: cert.certPem,
+        serverCertSha256: cert.sha256,
+      })
+      return {
+        ctx,
+        admin,
+        close: async () => {
+          await ctx.fiber.dispose().catch(() => undefined)
+        },
+      }
+    }
+
+    let ingressRoutes = await openIngressRoutes()
+    let rt = await openRuntime()
+    cleanups.push(async () => {
+      await rt.close()
+      await ingressRoutes.close()
+      await rm(root, { recursive: true, force: true })
+    })
+
+    const enrolled = await rt.admin.enroll({ bootstrapSecret: 'multigen-bootstrap-secret-12345' })
+    const ws1 = await makeWorkspace(root, '# Gen1 Guidelines (Alice only)\n')
+    const ws2 = await makeWorkspace(root, '# Gen2 Guidelines (Bob only)\n')
+
+    // Track delayed delivery #1 on generation 0 (rev-0) WITHOUT admitting to tenant yet!
+    const gen0DelayedKey = encodeIngressDeliveryKey({
+      provider: 'feishu', appId: 'cli_mg', tenantId: 'org_mg', chatId: 'oc_dm_alice',
+      senderId: ALICE.value, eventId: 'evt-mg-gen0-delayed', senderFamily: 'open_id', chatType: 'p2p',
+    })
+    const trackedGen0 = await ingressRoutes.store.trackInFlightDelivery('tenant-mg', gen0DelayedKey)
+    expect(trackedGen0).toMatchObject({ generation: 0, revisionId: 'rev-0' })
+
+    // Promotion #1: stage & activate rev-1 (gen 1) with ALICE audience & dm_only, then bind GROUP_CHAT_ID (gen 2, dm_only, approver=ALICE).
+    const rel1 = await deriveCloudReleaseFromLocalAuthoring({
+      source: { kind: 'employee', profile: { ...EMPLOYEE, instructions: 'GEN1_ALICE_PROMPT' } },
+      tenantId: 'tenant-mg',
+      projectCode: 'proj-mg',
+      workspaceDir: ws1,
+      selectedRelativePaths: ['guidelines.md'],
+      guidelinesFile: 'guidelines.md',
+      defaultModelRoute: ROUTE,
+      defaultModelCredentialRef: 'cred-mg',
+      inventory: enrolled.capabilities,
+      desiredAudience: {
+        dmMode: 'verified_grant_only',
+        groupReadable: false,
+        groupDeliveryPolicy: 'dm_only',
+        approvers: [{ ...ALICE, label: 'Alice' }],
+        readers: [{ ...ALICE, label: 'Alice' }],
+      },
+    })
+    await rt.admin.stageRevision(enrolled.adminToken, { uploadRequestId: 'mg-stage-1', manifest: rel1.manifest, files: rel1.files })
+    const act1 = await rt.admin.activateRevision(enrolled.adminToken, {
+      activationRequestId: 'mg-act-1', revisionId: 'rev-1', expectedActiveRevisionId: 'rev-0', enableIngress: true,
+    })
+    expect(act1.active.generation).toBe(1)
+
+    const bind1 = await rt.admin.beginGroupBinding(enrolled.adminToken, {
+      appId: 'cli_mg', projectCode: 'proj-mg', targetRevisionId: 'rev-1', authorizedSender: ALICE, ttlMs: 60_000,
+    })
+    await rt.ctx.imRuntime.handleGroupBindingChallenge({
+      id: randomUUID(), type: 'group_binding_challenge', appId: 'cli_mg', tenantId: 'org_mg',
+      chatId: GROUP_CHAT_ID, chatType: 'group', sender: ALICE, botMentioned: true,
+      text: bind1.code, eventId: 'evt-mg-bind-1',
+    })
+    const conf1 = await rt.admin.confirmGroupBinding(enrolled.adminToken, {
+      challengeId: bind1.challenge.challengeId,
+      botOpenId: 'ou_mg_bot',
+      recipientPolicy: 'dm_only',
+      groupReadable: false,
+      approvers: [{ ...ALICE, label: 'Alice' }],
+    })
+    expect(conf1.route.recipientPolicy).toBe('dm_only')
+    const genAfterBind1 = ingressRoutes.store.getTenantState('tenant-mg')!.activeGeneration
+    expect(genAfterBind1).toBe(2)
+
+    // Track delayed group delivery #2 on generation 2 (rev-1, ALICE-only, dm_only) WITHOUT admitting to tenant yet!
+    const gen2DelayedKey = encodeIngressDeliveryKey({
+      provider: 'feishu', appId: 'cli_mg', tenantId: 'org_mg', chatId: GROUP_CHAT_ID,
+      senderId: ALICE.value, eventId: 'evt-mg-gen2-delayed', senderFamily: 'open_id', chatType: 'group',
+    })
+    const trackedGen2 = await ingressRoutes.store.trackInFlightDelivery('tenant-mg', gen2DelayedKey)
+    expect(trackedGen2).toMatchObject({ generation: 2, revisionId: 'rev-1' })
+    expect(trackedGen2.groupRoute?.recipientPolicy).toBe('dm_only')
+
+    // Promotion #2: stage & activate rev-2 (gen 3) with CHANGED audience (BOB only, group_notice_and_dm) and rebind GROUP_CHAT_ID (gen 4)!
+    const rel2 = await deriveCloudReleaseFromLocalAuthoring({
+      source: { kind: 'employee', profile: { ...EMPLOYEE, instructions: 'GEN2_BOB_PROMPT' } },
+      tenantId: 'tenant-mg',
+      projectCode: 'proj-mg',
+      workspaceDir: ws2,
+      selectedRelativePaths: ['guidelines.md'],
+      guidelinesFile: 'guidelines.md',
+      defaultModelRoute: ROUTE,
+      defaultModelCredentialRef: 'cred-mg',
+      inventory: enrolled.capabilities,
+      desiredAudience: {
+        dmMode: 'verified_grant_only',
+        groupReadable: false,
+        groupDeliveryPolicy: 'group_notice_and_dm',
+        approvers: [{ ...BOB, label: 'Bob' }],
+        readers: [{ ...BOB, label: 'Bob' }],
+      },
+    })
+    await rt.admin.stageRevision(enrolled.adminToken, { uploadRequestId: 'mg-stage-2', manifest: rel2.manifest, files: rel2.files })
+    const act2 = await rt.admin.activateRevision(enrolled.adminToken, {
+      activationRequestId: 'mg-act-2', revisionId: 'rev-2', expectedActiveRevisionId: 'rev-1', enableIngress: true,
+    })
+    expect(act2.active.generation).toBe(3)
+
+    const bind2 = await rt.admin.beginGroupBinding(enrolled.adminToken, {
+      appId: 'cli_mg', projectCode: 'proj-mg', targetRevisionId: 'rev-2', authorizedSender: BOB, ttlMs: 60_000,
+    })
+    await rt.ctx.imRuntime.handleGroupBindingChallenge({
+      id: randomUUID(), type: 'group_binding_challenge', appId: 'cli_mg', tenantId: 'org_mg',
+      chatId: GROUP_CHAT_ID, chatType: 'group', sender: BOB, botMentioned: true,
+      text: bind2.code, eventId: 'evt-mg-bind-2',
+    })
+    const conf2 = await rt.admin.confirmGroupBinding(enrolled.adminToken, {
+      challengeId: bind2.challenge.challengeId,
+      botOpenId: 'ou_mg_bot',
+      recipientPolicy: 'group_notice_and_dm',
+      groupReadable: false,
+      approvers: [{ ...BOB, label: 'Bob' }],
+    })
+    expect(conf2.route.recipientPolicy).toBe('group_notice_and_dm')
+    expect(ingressRoutes.store.getTenantState('tenant-mg')!.activeGeneration).toBe(4)
+
+    // FULL RESTART of BOTH ingress route store AND tenant runtime from SQLite!
+    await rt.close()
+    await ingressRoutes.close()
+    ingressRoutes = await openIngressRoutes()
+    rt = await openRuntime()
+
+    // 1. After restart, both gen 0 and gen 2 delayed deliveries still resolve to their exact carried state.
+    const retriedGen0 = await ingressRoutes.store.trackInFlightDelivery('tenant-mg', gen0DelayedKey)
+    expect(retriedGen0).toMatchObject({ generation: 0, revisionId: 'rev-0' })
+    const tenantPinGen0 = await rt.ctx.get('imCloudDeployment')!.pinDeliveryForAdmission(gen0DelayedKey, retriedGen0.generation)
+    expect(tenantPinGen0).toMatchObject({ generation: 0, revisionId: 'rev-0' })
+
+    const retriedGen2 = await ingressRoutes.store.trackInFlightDelivery('tenant-mg', gen2DelayedKey)
+    expect(retriedGen2).toMatchObject({ generation: 2, revisionId: 'rev-1' })
+    expect(retriedGen2.groupRoute?.recipientPolicy).toBe('dm_only')
+
+    // 2. Delayed tenant admission via handleSubmitDelivery for ALICE on carried gen 2 SUCCEEDS under gen 2's ALICE/dm_only policy,
+    // even though active gen 4 only allows BOB with group_notice_and_dm!
+    const aliceGen2Submit = await rt.ctx.imRuntime.handleSubmitDelivery({
+      id: randomUUID(),
+      type: 'submit_delivery',
+      deliveryKey: gen2DelayedKey,
+      requestId: randomUUID(),
+      operatorId: 'op-mg',
+      prompt: 'delayed gen-2 request from Alice',
+      sessionId: null,
+      clientTimeZone: 'UTC',
+      deploymentGeneration: 2,
+      requesterDmChatId: 'oc_dm_alice',
+      groupAudience: { complete: true, members: [personKey(ALICE)], observedAt: new Date().toISOString() },
+    })
+    expect(aliceGen2Submit.type).toBe('submit_delivery_ack')
+    expect(aliceGen2Submit.sessionId).toBeTruthy()
+    const aliceGen2Pinned = rt.ctx.get('imCloudDeployment')!.getPinnedDelivery(gen2DelayedKey)
+    expect(aliceGen2Pinned).toMatchObject({
+      generation: 2,
+      revisionId: 'rev-1',
+      recipientPolicy: 'dm_only',
+    })
+    expect(aliceGen2Pinned?.boundRoute?.recipientPolicy).toBe('dm_only')
+
+    // Wait for ALICE's gen-2 run to settle, then verify authorizeResult preserves gen-2's `dm_only` (no group notice)!
+    for (let i = 0; i < 60; i++) {
+      const status = await rt.ctx.imRuntime.handleGetDelivery({
+        id: randomUUID(), type: 'get_delivery', deliveryKey: gen2DelayedKey, sessionId: aliceGen2Submit.sessionId,
+      })
+      if (status.reconciliation.state === 'completed' || status.reconciliation.state === 'failed') break
+      await delay(25)
+    }
+    const aliceGen2Auth = await rt.ctx.imRuntime.handleAuthorizeResult({
+      id: randomUUID(),
+      type: 'authorize_result',
+      deliveryKey: gen2DelayedKey,
+      sessionId: aliceGen2Submit.sessionId,
+      requesterDmChatId: 'oc_dm_alice',
+      groupAudience: { complete: true, members: [personKey(ALICE)], observedAt: new Date().toISOString() },
+    })
+    expect(aliceGen2Auth.decision).toBe('allow')
+    expect(aliceGen2Auth.destinationKind).toBe('requester_dm')
+    expect(aliceGen2Auth.destinationChatId).toBe('oc_dm_alice')
+    expect(aliceGen2Auth.groupNoticeText).toBeUndefined()
+
+    // 3. A new delivery on active gen 4 from ALICE is denied (audience changed to BOB), while BOB gets gen 4 policy.
+    const aliceOnGen4Key = encodeIngressDeliveryKey({
+      provider: 'feishu', appId: 'cli_mg', tenantId: 'org_mg', chatId: GROUP_CHAT_ID,
+      senderId: ALICE.value, eventId: 'evt-mg-alice-gen4', senderFamily: 'open_id', chatType: 'group',
+    })
+    await expect(rt.ctx.imRuntime.handleSubmitDelivery({
+      id: randomUUID(),
+      type: 'submit_delivery',
+      deliveryKey: aliceOnGen4Key,
+      requestId: randomUUID(),
+      operatorId: 'op-mg',
+      prompt: 'Alice on gen 4 should be denied',
+      sessionId: null,
+      clientTimeZone: 'UTC',
+      deploymentGeneration: 4,
+      requesterDmChatId: 'oc_dm_alice',
+      groupAudience: { complete: true, members: [personKey(ALICE)], observedAt: new Date().toISOString() },
+    })).rejects.toThrow(IpcAdmissionRejectedError)
+
+    const bobOnGen4Key = encodeIngressDeliveryKey({
+      provider: 'feishu', appId: 'cli_mg', tenantId: 'org_mg', chatId: GROUP_CHAT_ID,
+      senderId: BOB.value, eventId: 'evt-mg-bob-gen4', senderFamily: 'open_id', chatType: 'group',
+    })
+    const bobGen4Submit = await rt.ctx.imRuntime.handleSubmitDelivery({
+      id: randomUUID(),
+      type: 'submit_delivery',
+      deliveryKey: bobOnGen4Key,
+      requestId: randomUUID(),
+      operatorId: 'op-mg',
+      prompt: 'Bob on gen 4 succeeds with group_notice_and_dm',
+      sessionId: null,
+      clientTimeZone: 'UTC',
+      deploymentGeneration: 4,
+      requesterDmChatId: 'oc_dm_bob',
+      groupAudience: { complete: true, members: [personKey(BOB)], observedAt: new Date().toISOString() },
+    })
+    expect(bobGen4Submit.type).toBe('submit_delivery_ack')
+    for (let i = 0; i < 60; i++) {
+      const status = await rt.ctx.imRuntime.handleGetDelivery({
+        id: randomUUID(), type: 'get_delivery', deliveryKey: bobOnGen4Key, sessionId: bobGen4Submit.sessionId,
+      })
+      if (status.reconciliation.state === 'completed' || status.reconciliation.state === 'failed') break
+      await delay(25)
+    }
+    const bobGen4Auth = await rt.ctx.imRuntime.handleAuthorizeResult({
+      id: randomUUID(),
+      type: 'authorize_result',
+      deliveryKey: bobOnGen4Key,
+      sessionId: bobGen4Submit.sessionId,
+      requesterDmChatId: 'oc_dm_bob',
+      groupAudience: { complete: true, members: [personKey(BOB)], observedAt: new Date().toISOString() },
+    })
+    expect(bobGen4Auth.decision).toBe('allow')
+    expect(bobGen4Auth.destinationKind).toBe('requester_dm')
+    expect(bobGen4Auth.destinationChatId).toBe('oc_dm_bob')
+    expect(bobGen4Auth.groupNoticeText).toBeTruthy()
+
+    // 4. Unknown generation on handleSubmitDelivery MUST fail closed with IpcAdmissionRejectedError (NEVER remap to active gen 4)!
+    const unknownGenKey = encodeIngressDeliveryKey({
+      provider: 'feishu', appId: 'cli_mg', tenantId: 'org_mg', chatId: 'oc_dm_bob',
+      senderId: BOB.value, eventId: 'evt-mg-unknown-gen', senderFamily: 'open_id', chatType: 'p2p',
+    })
+    await expect(rt.ctx.imRuntime.handleSubmitDelivery({
+      id: randomUUID(),
+      type: 'submit_delivery',
+      deliveryKey: unknownGenKey,
+      requestId: randomUUID(),
+      operatorId: 'op-mg',
+      prompt: 'unknown generation must fail closed',
+      sessionId: null,
+      clientTimeZone: 'UTC',
+      deploymentGeneration: 99,
+    })).rejects.toThrow(IpcAdmissionRejectedError)
+
+    // 5. Settling delayed deliveries prunes retained gen 0 & gen 2; requesting a pruned generation fails closed.
+    await ingressRoutes.store.settleInFlightDelivery('tenant-mg', gen0DelayedKey)
+    await ingressRoutes.store.settleInFlightDelivery('tenant-mg', gen2DelayedKey)
+    expect(ingressRoutes.store.getRetainedGeneration('tenant-mg', 0)).toBeUndefined()
+    expect(ingressRoutes.store.getRetainedGeneration('tenant-mg', 2)).toBeUndefined()
+    expect(ingressRoutes.store.getRetainedGeneration('tenant-mg', 4)?.revisionId).toBe('rev-2')
+    await expect(ingressRoutes.store.trackInFlightDelivery('tenant-mg', 'del-after-prune', 2)).rejects.toThrow(/generation 2/i)
   }, 45_000)
 })

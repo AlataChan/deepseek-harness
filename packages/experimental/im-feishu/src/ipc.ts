@@ -167,6 +167,8 @@ export const submitDeliveryRequestSchema = z.object({
   groupAudience: groupMembershipObservationSchema.optional(),
   /** Optional deployment generation pinned by ingress at admission time. */
   deploymentGeneration: z.number().int().nonnegative().optional(),
+  /** Optional verified active private DM chat ID observed by ingress for the requester. */
+  requesterDmChatId: z.string().min(1).optional(),
 }).strict()
 /** Validated durable delivery admission request. */
 export type SubmitDeliveryRequest = z.infer<typeof submitDeliveryRequestSchema>
@@ -241,6 +243,8 @@ export const authorizeResultRequestSchema = z.object({
   purpose: z.enum(['intake', 'group_notice']).optional(),
   /** Fresh authoritative platform membership fetched by ingress immediately before delivery. */
   groupAudience: groupMembershipObservationSchema.optional(),
+  /** Optional active non-revoked private DM chat ID currently held by ingress for the requester. */
+  requesterDmChatId: z.string().min(1).optional(),
 }).strict()
 /** Request to revalidate the audience and grant before a result leaves the runtime. */
 export type AuthorizeResultRequest = z.infer<typeof authorizeResultRequestSchema>
@@ -1970,6 +1974,7 @@ export class TenantIpcClient {
       readonly quotedDeliveryKey?: string | undefined
       readonly groupAudience?: GroupMembershipObservation | undefined
       readonly deploymentGeneration?: number | undefined
+      readonly requesterDmChatId?: string | undefined
     },
     timeoutMs?: number,
   ): Promise<SubmitDeliveryResponse> {
@@ -1986,6 +1991,7 @@ export class TenantIpcClient {
       ...(params.quotedDeliveryKey !== undefined ? { quotedDeliveryKey: params.quotedDeliveryKey } : {}),
       ...(params.groupAudience !== undefined ? { groupAudience: params.groupAudience } : {}),
       ...(params.deploymentGeneration !== undefined ? { deploymentGeneration: params.deploymentGeneration } : {}),
+      ...(params.requesterDmChatId !== undefined ? { requesterDmChatId: params.requesterDmChatId } : {}),
     }
     return this.sendRequest<SubmitDeliveryResponse>(req, 'submit_delivery_ack', timeoutMs)
   }
@@ -2015,12 +2021,14 @@ export class TenantIpcClient {
     readonly sessionId: string | null
     readonly purpose?: 'intake' | 'group_notice' | undefined
     readonly groupAudience?: GroupMembershipObservation | undefined
+    readonly requesterDmChatId?: string | undefined
   }): Promise<AuthorizeResultResponse> {
     const req: AuthorizeResultRequest = {
       id: randomUUID(), type: 'authorize_result',
       deliveryKey: params.deliveryKey, sessionId: params.sessionId,
       ...(params.purpose !== undefined ? { purpose: params.purpose } : {}),
       ...(params.groupAudience !== undefined ? { groupAudience: params.groupAudience } : {}),
+      ...(params.requesterDmChatId !== undefined ? { requesterDmChatId: params.requesterDmChatId } : {}),
     }
     return this.sendRequest<AuthorizeResultResponse>(req, 'authorize_result_ack')
   }

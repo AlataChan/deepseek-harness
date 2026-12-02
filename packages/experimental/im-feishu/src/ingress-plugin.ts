@@ -92,7 +92,7 @@ function deferTenantPass(error: unknown, isBusy: (error: unknown) => boolean): b
   }
   if (isBusy(error)) return true
   if (!(error instanceof Error)) return false
-  if ('code' in error && (error.code === 'ECONNRESET' || error.code === 'ECONNREFUSED' || error.code === 'EPIPE')) return true
+  if ('code' in error && (error.code === 'ECONNRESET' || error.code === 'ECONNREFUSED' || error.code === 'EPIPE' || error.code === 'ENOENT')) return true
   return error.message === 'IPC socket connection closed' || error.message === 'TenantIpcClient is not connected'
 }
 
@@ -119,6 +119,10 @@ export const tenantConnectionConfigSchema = z.object({
   workspaceId: z.string().min(1).optional(),
   /** Optional permissioned local Unix socket serving tenant-to-ingress route prepare/commit/inspect commands. */
   routeIpcSocketPath: z.string().min(1).optional(),
+  /** Optional POSIX mode (`0o600` same-user or `0o660` per-tenant group) for `routeIpcSocketPath`. */
+  routeIpcSocketMode: z.union([z.literal(0o600), z.literal(0o660)]).optional(),
+  /** Optional required per-tenant GID for `routeIpcSocketPath` when serving cross-user `0o660` route IPC. */
+  routeIpcTrustedClientGid: z.number().int().nonnegative().optional(),
   /** Optional authorized default operator ID used for dynamically bound cloud Feishu group routes on this tenant. */
   defaultOperatorId: z.string().min(1).optional(),
   connectTimeoutMs: z.number().int().positive().default(5000),
@@ -126,7 +130,23 @@ export const tenantConnectionConfigSchema = z.object({
   requestTimeoutMs: z.number().int().positive().default(30000),
   maxPendingRequests: z.number().int().positive().default(128),
   maxFrameBytes: z.number().int().positive().default(1048576),
-}).strict()
+}).strict().superRefine((endpoint, ctx) => {
+  if ((endpoint.routeIpcSocketMode !== undefined || endpoint.routeIpcTrustedClientGid !== undefined)
+    && endpoint.routeIpcSocketPath === undefined) {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['routeIpcSocketPath'],
+      message: 'routeIpcSocketMode and routeIpcTrustedClientGid require routeIpcSocketPath',
+    })
+  }
+  if (endpoint.routeIpcSocketMode === 0o660 && endpoint.routeIpcTrustedClientGid === undefined) {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['routeIpcTrustedClientGid'],
+      message: 'routeIpcSocketMode 0o660 requires routeIpcTrustedClientGid',
+    })
+  }
+})
 /** Resolved endpoint configuration; tests must explicitly supply their local client factory. */
 export type TenantConnectionConfig = z.output<typeof tenantConnectionConfigSchema>
 /** Explicit ingress process identity, channel, retained-work limits and shutdown deadline. */
@@ -322,7 +342,19 @@ export async function apply(ctx: Context, rawConfig: IngressPluginRawConfig,
           revisionId: 'rev-0',
           ingressEnabled: hasStaticIngress,
         })
-        const routeServer = new IngressRouteIpcServer(endpoint.routeIpcSocketPath, tenantId, deploymentRouteStore)
+        const socketPolicy = endpoint.routeIpcSocketMode !== undefined || endpoint.routeIpcTrustedClientGid !== undefined
+          ? {
+            ...(endpoint.routeIpcSocketMode !== undefined ? { socketMode: endpoint.routeIpcSocketMode } : {}),
+            ...(endpoint.routeIpcTrustedClientGid !== undefined ? { expectedClientGid: endpoint.routeIpcTrustedClientGid } : {}),
+          }
+          : undefined
+        const routeServer = new IngressRouteIpcServer(
+          endpoint.routeIpcSocketPath,
+          tenantId,
+          deploymentRouteStore,
+          undefined,
+          socketPolicy,
+        )
         await routeServer.listen()
         routeIpcServers.push(routeServer)
         routeCoordinatedTenants.push(tenantId)
@@ -399,16 +431,59 @@ export async function apply(ctx: Context, rawConfig: IngressPluginRawConfig,
     const sender = builtTransport.sender
     if (!sender) throw new Error('No configured platform reply sender')
     const { projectGroup, audienceLookup, privateDmVerifier } = builtTransport
-    if (config.publication) {
+    const isCloudGroupChat = (appId: string, chatId: string): boolean => (
+      (projectGroup?.appId === appId && projectGroup.chatId === chatId)
+      || deploymentRouteStore.hasBoundGroupChat(appId, chatId)
+    )
+    const resolveCloudExpectedTenantId = (targetTenantId: string): string | undefined => {
+      const fromRoute = deploymentRouteStore.getTenantState(targetTenantId)?.activeGroupRoute?.feishuTenantId
+      if (fromRoute !== undefined) return fromRoute
+      if (config.channel?.kind !== 'feishu') return undefined
+      const appId = config.channel.appId
+      const binding = storage.listBindings().find(row => (
+        row.provider === 'feishu'
+        && row.revokedAt === null
+        && row.verifiedChatType !== 'group'
+        && row.targetTenantId === targetTenantId
+        && row.appId === appId
+        && !isCloudGroupChat(row.appId, row.chatId)
+        && !storage.hasObservedGroupChat(row.provider, row.appId, row.tenantId, row.chatId)
+      ))
+      return binding?.tenantId
+    }
+    if (config.publication || (feishuChannel !== undefined && routeCoordinatedTenants.length > 0)) {
       if (!feishuChannel) throw new Error('Stage 3 publication requires the Feishu channel')
       const channel = feishuChannel
+      const primaryTenant = routeCoordinatedTenants[0]
+      const pubConfig = config.publication ?? {
+        targetTenantId: primaryTenant ?? '',
+        expectedAppId: config.channel?.kind === 'feishu' ? config.channel.appId : '',
+        expectedTenantId: '__dynamic__',
+        memberIdType: 'open_id' as const,
+        locale: 'zh' as const,
+        maxPendingCallbacks: 32,
+        maxPromptsPerPoll: 8,
+      }
+      const extraTenants = routeCoordinatedTenants.filter(tid => tid !== pubConfig.targetTenantId)
       publicationBridge = new PublicationIngressBridge({
-        config: config.publication,
+        config: pubConfig,
         storage,
         getClient: tenant => provider.getClient(tenant),
         listChatMembers: request => channel.listChatMembers({ ...request, requireSoleAppBot: true }),
         sendInteractiveCard: (chatId, card, options) => channel.sendInteractiveCard(chatId, card, options),
         sendTextMessage: request => channel.sendTextMessage(request),
+        ...(extraTenants.length > 0 ? { additionalTargetTenantIds: extraTenants } : {}),
+        ...(config.publication === undefined
+          ? {
+            resolveExpectedTenantId: resolveCloudExpectedTenantId,
+            shouldPollTenant: (targetTenantId: string): boolean => {
+              const state = deploymentRouteStore.getTenantState(targetTenantId)
+              if (state !== undefined && (state.activeIngressEnabled || state.activeGroupRoute !== null)) return true
+              return storage.listBindings().some(row => row.targetTenantId === targetTenantId && row.revokedAt === null)
+            },
+          }
+          : {}),
+        isGroupChat: isCloudGroupChat,
       })
     }
     ingress = new IngressService({

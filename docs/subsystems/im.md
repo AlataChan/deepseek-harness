@@ -305,6 +305,12 @@ handleIncomingMessage(event: IncomingImMessage): Promise<IngressAcceptResult>
 dispatchPending(): Promise<void>
 
 /**
+ * Poll pending Stage 3 / cloud manager-approved publication prompts and dispatches when wired.
+ * @returns Completion of one publication poll pass (no-op when publication bridge is absent).
+ */
+async pollPublications(): Promise<void>
+
+/**
  * Fetch authoritative group membership and push it to each registered tenant runtime
  * for both static project groups and dynamically bound cloud deployment group routes.
  * When no project group is active, this is a no-op.
@@ -387,6 +393,21 @@ attachSelfServicePairing(service: SelfServicePairingService): void
  * @returns Active self-service pairing service, or undefined when disabled.
  */
 getSelfServicePairing(): SelfServicePairingService | undefined
+
+/**
+ * Attach or update the runtime publication service (used when cloud deployment publication
+ * is mounted alongside `adminTls`).
+ *
+ * @param publication - Durable manager-approved text publication service.
+ */
+attachPublicationService(publication: RuntimePublicationService): void
+
+/**
+ * Read the active runtime publication service when configured.
+ *
+ * @returns Runtime publication service or undefined.
+ */
+getPublicationService(): RuntimePublicationService | undefined
 
 /**
  * Attach the tenant-owned cloud deployment store so each admitted delivery pins its active

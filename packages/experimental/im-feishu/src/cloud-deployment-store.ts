@@ -241,6 +241,7 @@ export type CloudAuditLogEntry = z.infer<typeof cloudAuditLogEntrySchema>
 /** Durable admission pin binding one admitted delivery key to an immutable deployment revision and snapshot. */
 export const pinnedDeliveryRecordSchema = z.object({
   deliveryKey: z.string().min(1),
+  taskId: z.string().min(1).optional(),
   tenantId: z.string().min(1),
   projectCode: z.string().min(1),
   revisionId: z.string().min(1),
@@ -251,11 +252,39 @@ export const pinnedDeliveryRecordSchema = z.object({
   routeId: z.string().min(1).nullable().optional(),
   boundGroupChatId: z.string().min(1).nullable().optional(),
   recipientPolicy: feishuGroupRecipientPolicySchema.nullable().optional(),
+  /** Exact bound Feishu group route frozen at the pinned generation (null when no group route applied). */
+  boundRoute: boundFeishuGroupRouteSchema.nullable().optional(),
+  /** Verified requester private DM chat ID pinned for group-originated private result delivery. */
+  requesterDmChatId: z.string().min(1).nullable().optional(),
+  /** Durable send settlement status for the private result delivery (prevents uncertain auto-replay). */
+  resultDeliveryStatus: z.enum(['pending', 'sent', 'unknown']).optional(),
+  /** Durable send settlement status for any bounded group status notice. */
+  groupNoticeStatus: z.enum(['pending', 'sent', 'unknown']).optional(),
   pinnedAt: z.iso.datetime(),
 }).strict()
 
 /** Durable admission pin recorded when a delivery enters execution. */
 export type PinnedDeliveryRecord = z.infer<typeof pinnedDeliveryRecordSchema>
+
+/** Durable immutable snapshot of the exact revision, route, and policy active at one deployment generation. */
+export const deploymentGenerationRecordSchema = z.object({
+  generation: z.number().int().nonnegative(),
+  tenantId: z.string().min(1),
+  projectCode: z.string().min(1),
+  revisionId: z.string().min(1),
+  snapshotVersion: z.string().min(1).nullable(),
+  snapshotPath: z.string().min(1).nullable(),
+  ingressEnabled: z.boolean(),
+  routeId: z.string().min(1).nullable(),
+  boundGroupChatId: z.string().min(1).nullable(),
+  recipientPolicy: feishuGroupRecipientPolicySchema.nullable(),
+  groupReadable: z.boolean(),
+  boundRoute: boundFeishuGroupRouteSchema.nullable(),
+  recordedAt: z.iso.datetime(),
+}).strict()
+
+/** Durable immutable generation snapshot retained for delayed admission across multiple promotions. */
+export type DeploymentGenerationRecord = z.infer<typeof deploymentGenerationRecordSchema>
 
 /** Redacted public view schema for a group binding challenge (never includes secret code or hash). */
 export const redactedGroupBindingChallengeSchema = z.object({
@@ -282,6 +311,7 @@ export const cloudDeploymentDomainSpec = defineDomain({
     admin_tokens: domainTable<string, AdminTokenRecord>(adminTokenRecordSchema),
     revisions: domainTable<string, DeploymentRevisionRecord>(deploymentRevisionRecordSchema),
     active_state: domainTable<string, ActiveDeploymentState>(activeDeploymentStateSchema),
+    generations: domainTable<string, DeploymentGenerationRecord>(deploymentGenerationRecordSchema),
     group_challenges: domainTable<string, GroupBindingChallengeRecord>(groupBindingChallengeRecordSchema),
     feishu_routes: domainTable<string, BoundFeishuGroupRoute>(boundFeishuGroupRouteSchema),
     audit_log: domainTable<string, CloudAuditLogEntry>(cloudAuditLogEntrySchema),
@@ -305,6 +335,7 @@ export type CloudDeploymentErrorCode =
   | 'CAS_CONFLICT'
   | 'INGRESS_PREPARE_FAILED'
   | 'ACTIVATION_IN_PROGRESS'
+  | 'UNKNOWN_GENERATION'
   | 'CHALLENGE_NOT_FOUND'
   | 'CHALLENGE_INVALID_STATE'
   | 'CHALLENGE_EXPIRED'
@@ -515,6 +546,7 @@ export class CloudDeploymentStore {
   private readonly adminTokens: KvTable<string, AdminTokenRecord>
   private readonly revisions: KvTable<string, DeploymentRevisionRecord>
   private readonly activeState: KvTable<string, ActiveDeploymentState>
+  private readonly generations: KvTable<string, DeploymentGenerationRecord>
   private readonly groupChallenges: KvTable<string, GroupBindingChallengeRecord>
   private readonly feishuRoutes: KvTable<string, BoundFeishuGroupRoute>
   private readonly auditLog: KvTable<string, CloudAuditLogEntry>
@@ -534,6 +566,7 @@ export class CloudDeploymentStore {
     this.adminTokens = options.domain.table('admin_tokens')
     this.revisions = options.domain.table('revisions')
     this.activeState = options.domain.table('active_state')
+    this.generations = options.domain.table('generations')
     this.groupChallenges = options.domain.table('group_challenges')
     this.feishuRoutes = options.domain.table('feishu_routes')
     this.auditLog = options.domain.table('audit_log')
@@ -633,57 +666,109 @@ export class CloudDeploymentStore {
   }
 
   /**
-   * Atomically pin an admitted delivery to either its explicitly carried generation (active or retained previous)
-   * or the current active deployment revision and snapshot. Repeated calls for the same `deliveryKey` return
-   * the already-pinned immutable record without moving it to a later revision.
+   * List all stored Feishu group routes for this tenant (active and disabled).
+   *
+   * @returns All stored bound Feishu group routes.
+   */
+  listBoundGroupRoutes(): readonly BoundFeishuGroupRoute[] {
+    return tableValues(this.feishuRoutes)
+  }
+
+  /**
+   * Read the durable immutable generation record for one deployment generation synchronously.
+   *
+   * @param generation - Deployment generation number.
+   * @returns Stored generation snapshot, or undefined when unknown.
+   */
+  getGenerationRecord(generation: number): DeploymentGenerationRecord | undefined {
+    return this.generations.get(String(generation))
+  }
+
+  /**
+   * Look up a deployment revision matching `(projectCode, snapshotVersion)` synchronously.
+   *
+   * @param projectCode - Project code.
+   * @param snapshotVersion - Snapshot version identifier (e.g. `v1`).
+   * @returns Matching deployment revision record, or undefined.
+   */
+  findRevisionBySnapshotVersion(projectCode: string, snapshotVersion: string): DeploymentRevisionRecord | undefined {
+    for (const revision of tableValues(this.revisions)) {
+      if (revision.projectCode === projectCode && revision.snapshotVersion === snapshotVersion) {
+        return revision
+      }
+    }
+    return undefined
+  }
+
+  /**
+   * Atomically pin an admitted delivery to either its explicitly carried generation (preserved across
+   * multiple promotions until settlement) or the current active deployment generation. Denies any
+   * unknown generation without remapping to the active revision. Repeated calls for the same
+   * `deliveryKey` return the already-pinned immutable record without moving it to another generation.
    *
    * @param deliveryKey - Canonical ingress delivery key.
    * @param requestedGeneration - Optional deployment generation carried by ingress at admission.
-   * @returns Durable admission pin binding this delivery to one immutable revision and snapshot.
+   * @param options - Optional admission metadata such as the verified requester DM chat ID.
+   * @returns Durable admission pin binding this delivery to one immutable revision, snapshot, and route policy.
    */
-  pinDeliveryForAdmission(deliveryKey: string, requestedGeneration?: number): Promise<PinnedDeliveryRecord> {
+  pinDeliveryForAdmission(
+    deliveryKey: string,
+    requestedGeneration?: number,
+    options?: { readonly requesterDmChatId?: string | undefined },
+  ): Promise<PinnedDeliveryRecord> {
     return this.mutate(async () => {
       const existing = this.pinnedDeliveries.get(deliveryKey)
-      if (existing) return existing
+      if (existing) {
+        if (requestedGeneration !== undefined && existing.generation !== requestedGeneration) {
+          throw new CloudDeploymentError(
+            'UNKNOWN_GENERATION',
+            409,
+            `Delivery '${deliveryKey}' is already pinned to generation ${existing.generation}; cannot remap to generation ${requestedGeneration}`,
+            {
+              currentActiveRevisionId: this.currentActiveState().activeRevisionId,
+              currentGeneration: this.currentActiveState().generation,
+            },
+          )
+        }
+        if (
+          options?.requesterDmChatId !== undefined
+          && (existing.requesterDmChatId === undefined || existing.requesterDmChatId === null)
+        ) {
+          const updated: PinnedDeliveryRecord = { ...existing, requesterDmChatId: options.requesterDmChatId }
+          await this.pinnedDeliveries.put(deliveryKey, updated)
+          return updated
+        }
+        return existing
+      }
       const active = this.currentActiveState()
-      let chosenRevisionId = active.activeRevisionId
-      let chosenGeneration = active.generation
-      if (
-        requestedGeneration !== undefined
-        && requestedGeneration === active.previousGeneration
-        && active.previousRevisionId !== null
-      ) {
-        chosenRevisionId = active.previousRevisionId
-        chosenGeneration = active.previousGeneration
-      } else if (
-        requestedGeneration !== undefined
-        && active.pendingActivation !== null
-        && requestedGeneration === active.pendingActivation.targetGeneration
-      ) {
-        chosenRevisionId = active.pendingActivation.targetRevisionId
-        chosenGeneration = active.pendingActivation.targetGeneration
-      }
-      const revision = this.revisions.get(chosenRevisionId)
+      const targetSnapshot = this.resolveGenerationForAdmission(active, requestedGeneration)
+      const revision = this.revisions.get(targetSnapshot.revisionId)
       if (!revision) {
-        throw new Error(`Deployment revision '${chosenRevisionId}' is missing during admission`)
+        throw new Error(`Deployment revision '${targetSnapshot.revisionId}' is missing during admission`)
       }
-      const route = this.activeRouteForProject(revision.projectCode)
-      const recipientPolicy = route?.recipientPolicy ?? revision.manifest?.desiredAudience.groupDeliveryPolicy ?? null
-      const groupReadable = route !== null
-        ? route.groupReadable
-        : (revision.manifest?.desiredAudience.groupReadable ?? false)
+      const route = targetSnapshot.boundRoute
+      const recipientPolicy = targetSnapshot.recipientPolicy
+        ?? route?.recipientPolicy
+        ?? revision.manifest?.desiredAudience.groupDeliveryPolicy
+        ?? null
+      const groupReadable = targetSnapshot.groupReadable
       const record: PinnedDeliveryRecord = {
         deliveryKey,
+        taskId: deterministicPublishedTaskId(deliveryKey),
         tenantId: revision.tenantId,
         projectCode: revision.projectCode,
         revisionId: revision.revisionId,
-        generation: chosenGeneration,
-        snapshotVersion: revision.snapshotVersion,
-        snapshotPath: revision.snapshotPath,
+        generation: targetSnapshot.generation,
+        snapshotVersion: targetSnapshot.snapshotVersion,
+        snapshotPath: targetSnapshot.snapshotPath,
         groupReadable,
-        routeId: route?.routeId ?? null,
-        boundGroupChatId: route?.chatId ?? null,
+        routeId: targetSnapshot.routeId,
+        boundGroupChatId: targetSnapshot.boundGroupChatId,
         recipientPolicy,
+        boundRoute: route,
+        requesterDmChatId: options?.requesterDmChatId ?? null,
+        resultDeliveryStatus: 'pending',
+        groupNoticeStatus: 'pending',
         pinnedAt: this.nowIso(),
       }
       await this.pinnedDeliveries.put(deliveryKey, record)
@@ -699,6 +784,74 @@ export class CloudDeploymentStore {
    */
   getPinnedDelivery(deliveryKey: string): PinnedDeliveryRecord | undefined {
     return this.pinnedDeliveries.get(deliveryKey)
+  }
+
+  /**
+   * List all durable pinned delivery records for this tenant synchronously.
+   *
+   * @returns Array of pinned delivery records.
+   */
+  listPinnedDeliveries(): readonly PinnedDeliveryRecord[] {
+    return tableValues(this.pinnedDeliveries)
+  }
+
+  /**
+   * Look up a pinned delivery by its publication task ID or raw delivery key synchronously.
+   *
+   * @param taskId - Published task identifier (`pubtask-...`) or canonical delivery key.
+   * @returns Matching pinned delivery record, or undefined.
+   */
+  findPinnedDeliveryByTaskId(taskId: string): PinnedDeliveryRecord | undefined {
+    const direct = this.pinnedDeliveries.get(taskId)
+    if (direct !== undefined) return direct
+    for (const pin of tableValues(this.pinnedDeliveries)) {
+      if (pin.taskId === taskId) return pin
+    }
+    return undefined
+  }
+
+  /**
+   * Persist the verified requester DM chat ID onto an existing pinned delivery when first resolved.
+   *
+   * @param deliveryKey - Canonical ingress delivery key.
+   * @param dmChatId - Verified private DM chat ID for the requester.
+   * @returns Updated pinned delivery record, or undefined if absent.
+   */
+  attachPinnedRequesterDmChat(deliveryKey: string, dmChatId: string): Promise<PinnedDeliveryRecord | undefined> {
+    return this.mutate(async () => {
+      const existing = this.pinnedDeliveries.get(deliveryKey)
+      if (!existing) return undefined
+      if (existing.requesterDmChatId === dmChatId) return existing
+      const updated: PinnedDeliveryRecord = { ...existing, requesterDmChatId: dmChatId }
+      await this.pinnedDeliveries.put(deliveryKey, updated)
+      return updated
+    })
+  }
+
+  /**
+   * Durably record the outbound platform settlement outcome (`confirmed` or `lost`) for a pinned
+   * published delivery so held uncertain sends survive reconnects and restarts without auto-replay.
+   *
+   * @param deliveryKey - Canonical ingress delivery key.
+   * @param purpose - Whether settling the primary result delivery or a bounded group notice.
+   * @param outcome - Confirmed platform delivery or lost/uncertain outcome.
+   * @returns Updated pinned delivery record, or undefined when the delivery is not pinned.
+   */
+  recordPinnedDeliveryOutcome(
+    deliveryKey: string,
+    purpose: 'result' | 'group_notice',
+    outcome: 'confirmed' | 'lost',
+  ): Promise<PinnedDeliveryRecord | undefined> {
+    return this.mutate(async () => {
+      const existing = this.pinnedDeliveries.get(deliveryKey)
+      if (!existing) return undefined
+      const status = outcome === 'lost' ? 'unknown' : 'sent'
+      const updated: PinnedDeliveryRecord = purpose === 'group_notice'
+        ? { ...existing, groupNoticeStatus: status }
+        : { ...existing, resultDeliveryStatus: status }
+      await this.pinnedDeliveries.put(deliveryKey, updated)
+      return updated
+    })
   }
 
   /**
@@ -730,8 +883,12 @@ export class CloudDeploymentStore {
       }
     }
     const leadAllowedTools = resolvePublishedSeatAllowedTools(leadSeat, isTeam ? 'team-lead' : 'private')
-    const boundRoute = (pin.routeId !== undefined && pin.routeId !== null ? this.feishuRoutes.get(pin.routeId) : undefined)
-      ?? this.activeRouteForProject(revision.projectCode)
+    const generationRecord = this.generations.get(String(pin.generation))
+    const boundRoute = pin.boundRoute !== undefined
+      ? pin.boundRoute
+      : (generationRecord !== undefined
+        ? generationRecord.boundRoute
+        : (pin.routeId !== undefined && pin.routeId !== null ? this.feishuRoutes.get(pin.routeId) ?? null : null))
     const recipientPolicy = pin.recipientPolicy ?? boundRoute?.recipientPolicy ?? manifest.desiredAudience.groupDeliveryPolicy
     const groupReadable = pin.groupReadable
     const allowedFiles = manifest.files.map(file => file.relativePath)
@@ -2003,6 +2160,21 @@ export class CloudDeploymentStore {
         lastError: null,
       }
       await this.revisions.put('rev-0', initialRev)
+      await this.generations.put('0', {
+        generation: 0,
+        tenantId,
+        projectCode: seed.projectCode,
+        revisionId: 'rev-0',
+        snapshotVersion: seed.snapshotVersion ?? null,
+        snapshotPath: seed.snapshotPath ?? null,
+        ingressEnabled: seed.ingressEnabled ?? false,
+        routeId: null,
+        boundGroupChatId: null,
+        recipientPolicy: null,
+        groupReadable: false,
+        boundRoute: null,
+        recordedAt: nowIso,
+      })
       await this.activeState.put('current', {
         id: 'current',
         tenantId,
@@ -2013,6 +2185,33 @@ export class CloudDeploymentStore {
         pendingActivation: null,
         updatedAt: nowIso,
       })
+    } else {
+      const active = this.activeState.get('current')
+      if (active !== undefined && this.generations.get(String(active.generation)) === undefined) {
+        const activeRev = this.revisions.get(active.activeRevisionId)
+        if (activeRev !== undefined) {
+          const activeRoute = activeRev.ingressEnabled ? this.activeRouteForProject(activeRev.projectCode) : null
+          await this.generations.put(
+            String(active.generation),
+            buildGenerationRecord(active.generation, activeRev, activeRev.ingressEnabled, activeRoute, nowIso),
+          )
+        }
+      }
+      if (
+        active !== undefined
+        && active.previousGeneration !== null
+        && active.previousRevisionId !== null
+        && this.generations.get(String(active.previousGeneration)) === undefined
+      ) {
+        const prevRev = this.revisions.get(active.previousRevisionId)
+        if (prevRev !== undefined) {
+          const prevRoute = prevRev.ingressEnabled ? this.activeRouteForProject(prevRev.projectCode) : null
+          await this.generations.put(
+            String(active.previousGeneration),
+            buildGenerationRecord(active.previousGeneration, prevRev, prevRev.ingressEnabled, prevRoute, nowIso),
+          )
+        }
+      }
     }
 
     await this.expireStaleChallengesLocked()
@@ -2228,6 +2427,11 @@ export class CloudDeploymentStore {
           }
         }
         await this.revisions.put(target.revisionId, { ...target, ingressEnabled: true })
+        const activeRevForGen = this.revisions.get(pending.expectedActiveRevisionId) ?? target
+        await this.generations.put(
+          String(pending.targetGeneration),
+          buildGenerationRecord(pending.targetGeneration, activeRevForGen, true, effectiveGroupRoute, nowIso),
+        )
         await this.activeState.put('current', {
           id: 'current',
           tenantId: current.tenantId,
@@ -2258,6 +2462,10 @@ export class CloudDeploymentStore {
           lastError: null,
         }
         await this.revisions.put(promotedRev.revisionId, promotedRev)
+        await this.generations.put(
+          String(pending.targetGeneration),
+          buildGenerationRecord(pending.targetGeneration, promotedRev, pending.enableIngress, effectiveGroupRoute, nowIso),
+        )
         await this.activeState.put('current', {
           id: 'current',
           tenantId: current.tenantId,
@@ -2320,6 +2528,55 @@ export class CloudDeploymentStore {
     })
     this.onActiveRevisionChanged?.(finalActive, finalRev)
     return { revision: finalRev, active: finalActive }
+  }
+
+  private resolveGenerationForAdmission(
+    active: ActiveDeploymentState,
+    requestedGeneration?: number,
+  ): DeploymentGenerationRecord {
+    if (requestedGeneration !== undefined) {
+      if (!Number.isInteger(requestedGeneration) || requestedGeneration < 0) {
+        throw new CloudDeploymentError(
+          'UNKNOWN_GENERATION',
+          409,
+          `Invalid deployment generation '${String(requestedGeneration)}' cannot be admitted (active generation is ${active.generation})`,
+          { currentActiveRevisionId: active.activeRevisionId, currentGeneration: active.generation },
+        )
+      }
+      const recorded = this.generations.get(String(requestedGeneration))
+      if (recorded !== undefined) return recorded
+      const pending = active.pendingActivation
+      if (
+        pending !== null
+        && pending.targetGeneration === requestedGeneration
+        && pending.phase !== 'preparing_ingress'
+      ) {
+        const revId = (pending.kind ?? 'revision_activation') === 'group_binding'
+          ? pending.expectedActiveRevisionId
+          : pending.targetRevisionId
+        const pendingRev = this.revisions.get(revId)
+        if (pendingRev !== undefined) {
+          const pendingRoute = pending.groupRoute !== undefined
+            ? pending.groupRoute
+            : (pending.enableIngress ? this.activeRouteForProject(pendingRev.projectCode) : null)
+          return buildGenerationRecord(pending.targetGeneration, pendingRev, pending.enableIngress, pendingRoute, this.nowIso())
+        }
+      }
+      throw new CloudDeploymentError(
+        'UNKNOWN_GENERATION',
+        409,
+        `Unknown deployment generation '${requestedGeneration}' cannot be admitted (active generation is ${active.generation})`,
+        { currentActiveRevisionId: active.activeRevisionId, currentGeneration: active.generation },
+      )
+    }
+    const currentGen = this.generations.get(String(active.generation))
+    if (currentGen !== undefined) return currentGen
+    const activeRev = this.revisions.get(active.activeRevisionId)
+    if (!activeRev) {
+      throw new Error(`Deployment revision '${active.activeRevisionId}' is missing during admission`)
+    }
+    const route = activeRev.ingressEnabled ? this.activeRouteForProject(activeRev.projectCode) : null
+    return buildGenerationRecord(active.generation, activeRev, activeRev.ingressEnabled, route, this.nowIso())
   }
 
   private activeRouteForProject(projectCode: string): BoundFeishuGroupRoute | null {
@@ -2417,6 +2674,38 @@ function tableValues<V>(table: KvTable<string, V>): V[] {
 
 function sha256Hex(value: string): string {
   return createHash('sha256').update(value, 'utf8').digest('hex')
+}
+
+function deterministicPublishedTaskId(deliveryKey: string): string {
+  return `pubtask-${sha256Hex(`cloud-task\0${deliveryKey}`).slice(0, 16)}`
+}
+
+function buildGenerationRecord(
+  generation: number,
+  revision: DeploymentRevisionRecord,
+  ingressEnabled: boolean,
+  boundRoute: BoundFeishuGroupRoute | null,
+  recordedAt: string,
+): DeploymentGenerationRecord {
+  const recipientPolicy = boundRoute?.recipientPolicy ?? revision.manifest?.desiredAudience.groupDeliveryPolicy ?? null
+  const groupReadable = boundRoute !== null
+    ? boundRoute.groupReadable
+    : (revision.manifest?.desiredAudience.groupReadable ?? false)
+  return {
+    generation,
+    tenantId: revision.tenantId,
+    projectCode: revision.projectCode,
+    revisionId: revision.revisionId,
+    snapshotVersion: revision.snapshotVersion,
+    snapshotPath: revision.snapshotPath,
+    ingressEnabled,
+    routeId: boundRoute?.routeId ?? null,
+    boundGroupChatId: boundRoute?.chatId ?? null,
+    recipientPolicy,
+    groupReadable,
+    boundRoute,
+    recordedAt,
+  }
 }
 
 function constantTimeHexEqual(left: string, right: string): boolean {

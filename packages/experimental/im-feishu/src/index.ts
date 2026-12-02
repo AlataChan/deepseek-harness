@@ -640,6 +640,7 @@ export {
   CLOUD_DEPLOYMENT_DOMAIN_NAME,
   deploymentRevisionStatusSchema,
   deploymentRevisionRecordSchema,
+  deploymentGenerationRecordSchema,
   activeDeploymentStateSchema,
   groupBindingChallengeStatusSchema,
   feishuGroupRecipientPolicySchema,
@@ -656,6 +657,7 @@ export {
   type AdminTokenRecord,
   type DeploymentRevisionStatus,
   type DeploymentRevisionRecord,
+  type DeploymentGenerationRecord,
   type PendingActivationRecord,
   type ActiveDeploymentState,
   type GroupBindingChallengeRecord,
@@ -700,9 +702,13 @@ export {
   IngressRouteIpcError,
   IngressRouteIpcServer,
   IngressRouteIpcClient,
+  verifyRouteIpcSocket,
+  type IngressGenerationSnapshot,
   type IngressTenantRouteState,
   type IngressPreparedRequestRecord,
   type RouteIpcServerFaultHooks,
+  type RouteIpcSocketServerPolicy,
+  type RouteIpcSocketClientPolicy,
 } from './ingress-route-state.ts'
 
 export type { GroupBindingChallengeIntake } from './ingress.ts'

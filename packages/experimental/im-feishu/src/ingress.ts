@@ -368,6 +368,15 @@ export class IngressService implements IngressDurableAcceptor {
     return operation
   }
 
+  /**
+   * Poll pending Stage 3 / cloud manager-approved publication prompts and dispatches when wired.
+   * @returns Completion of one publication poll pass (no-op when publication bridge is absent).
+   */
+  async pollPublications(): Promise<void> {
+    if (this.closed) return
+    await this.publication?.pollPending()
+  }
+
   private async pump(): Promise<void> {
     const blocked = new Set<string>()
     const occupiedTenants = new Set<string>()
@@ -414,6 +423,9 @@ export class IngressService implements IngressDurableAcceptor {
                 await this.issueStage3Command(record, client)
               } else {
                 const groupAudience = isGroupDelivery ? await this.fetchGroupAudience(activeGroupForRecord) : undefined
+                const requesterDmChatId = isGroupDelivery
+                  ? this.activeRequesterDmChatFor(parsedIdentity, record.targetTenantId)
+                  : undefined
                 const pinnedRoute = this.deploymentRouteStore?.getTenantState(record.targetTenantId) !== undefined
                   ? await this.deploymentRouteStore.trackInFlightDelivery(record.targetTenantId, record.deliveryKey)
                   : undefined
@@ -423,6 +435,7 @@ export class IngressService implements IngressDurableAcceptor {
                   ...this.quoteFields(record),
                   ...(groupAudience !== undefined ? { groupAudience } : {}),
                   ...(pinnedRoute !== undefined ? { deploymentGeneration: pinnedRoute.generation } : {}),
+                  ...(requesterDmChatId !== undefined ? { requesterDmChatId } : {}),
                 })
                 await this.ingressStorage.updateDeliveryStatus(record.deliveryKey, 'in_flight', accepted.sessionId)
               }
@@ -436,6 +449,9 @@ export class IngressService implements IngressDurableAcceptor {
               if (outcome.state === 'reserved' && outcome.queued !== true && command === undefined
                 && !blocked.has(conversation)) {
                 const groupAudience = isGroupDelivery ? await this.fetchGroupAudience(activeGroupForRecord) : undefined
+                const requesterDmChatId = isGroupDelivery
+                  ? this.activeRequesterDmChatFor(parsedIdentity, record.targetTenantId)
+                  : undefined
                 const pinnedRoute = this.deploymentRouteStore?.getTenantState(record.targetTenantId) !== undefined
                   ? await this.deploymentRouteStore.trackInFlightDelivery(record.targetTenantId, record.deliveryKey)
                   : undefined
@@ -445,6 +461,7 @@ export class IngressService implements IngressDurableAcceptor {
                   ...this.quoteFields(record),
                   ...(groupAudience !== undefined ? { groupAudience } : {}),
                   ...(pinnedRoute !== undefined ? { deploymentGeneration: pinnedRoute.generation } : {}),
+                  ...(requesterDmChatId !== undefined ? { requesterDmChatId } : {}),
                 })
                 await this.ingressStorage.updateDeliveryStatus(record.deliveryKey, 'in_flight', accepted.sessionId)
                 delivery = await client.getDelivery(record.deliveryKey)
@@ -465,7 +482,9 @@ export class IngressService implements IngressDurableAcceptor {
                 await this.ingressStorage.completeWithReply(
                   record.deliveryKey, outcome.sessionId, outcome.resultText, outcome.correlate === true,
                 )
-                await this.deploymentRouteStore?.settleInFlightDelivery(record.targetTenantId, record.deliveryKey)
+                if (outcome.resultText === null) {
+                  await this.deploymentRouteStore?.settleInFlightDelivery(record.targetTenantId, record.deliveryKey)
+                }
               } else if (outcome.state === 'failed' || outcome.state === 'cancelled') {
                 await this.ingressStorage.updateDeliveryStatus(record.deliveryKey, 'failed', outcome.sessionId)
                 await this.deploymentRouteStore?.settleInFlightDelivery(record.targetTenantId, record.deliveryKey)
@@ -522,6 +541,18 @@ export class IngressService implements IngressDurableAcceptor {
         const ready = this.ingressStorage.getDelivery(record.deliveryKey) ?? afterSettle
         if (ready.status === 'completed' && ready.outboxReplyText !== null && ready.outboxStatus === 'pending') {
           await this.sendReply(ready)
+        }
+        const settledRecord = this.ingressStorage.getDelivery(record.deliveryKey) ?? ready
+        if (
+          this.deploymentRouteStore !== undefined
+          && (settledRecord.status === 'failed'
+            || (settledRecord.status === 'completed'
+              && (settledRecord.outboxReplyText === null
+                || (settledRecord.outboxStatus !== 'pending' && settledRecord.outboxStatus !== 'in_flight'))
+              && (settledRecord.groupNotice === undefined
+                || (settledRecord.groupNotice.state !== 'pending' && settledRecord.groupNotice.state !== 'in_flight'))))
+        ) {
+          await this.deploymentRouteStore.settleInFlightDelivery(record.targetTenantId, record.deliveryKey)
         }
       } catch (error) {
         blocked.add(conversation)
@@ -689,10 +720,14 @@ export class IngressService implements IngressDurableAcceptor {
     const activeGroupForReply = this.resolveGroupRouteForIdentity(parsedIdentity, record.targetTenantId, record.deliveryKey)
     const isGroupDelivery = parsedIdentity.chatType === 'group' && activeGroupForReply !== undefined
     const groupAudience = isGroupDelivery ? await this.fetchGroupAudience(activeGroupForReply) : undefined
+    const requesterDmChatId = isGroupDelivery
+      ? this.activeRequesterDmChatFor(parsedIdentity, record.targetTenantId)
+      : undefined
     const decision = client.authorizeResult
       ? await client.authorizeResult({
         deliveryKey: record.deliveryKey, sessionId: record.sessionId,
         ...(groupAudience !== undefined ? { groupAudience } : {}),
+        ...(requesterDmChatId !== undefined ? { requesterDmChatId } : {}),
       })
       : { decision: 'allow' as const, reason: null }
     if (decision.decision === 'deny') {
@@ -1016,6 +1051,32 @@ export class IngressService implements IngressDurableAcceptor {
         continue
       }
       if (binding.senderFamily === family) return binding
+    }
+    return undefined
+  }
+
+  private activeRequesterDmChatFor(
+    identity: ReturnType<typeof parseIngressDeliveryKey>,
+    targetTenantId: string,
+  ): string | undefined {
+    if (identity.provider !== 'feishu') return undefined
+    for (const row of this.ingressStorage.listBindings()) {
+      if (
+        row.revokedAt !== null
+        || row.provider !== identity.provider
+        || row.appId !== identity.appId
+        || row.tenantId !== identity.tenantId
+        || row.targetTenantId !== targetTenantId
+        || row.verifiedChatType === 'group'
+        || row.chatId === identity.chatId
+        || row.chatId === this.projectGroup?.chatId
+        || this.deploymentRouteStore?.hasBoundGroupChat(identity.appId, row.chatId) === true
+        || this.ingressStorage.hasObservedGroupChat(identity.provider, identity.appId, identity.tenantId, row.chatId)
+      ) {
+        continue
+      }
+      if (!IngressStorage.senderMatches(row, identity)) continue
+      return row.chatId
     }
     return undefined
   }

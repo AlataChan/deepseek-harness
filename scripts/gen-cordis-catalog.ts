@@ -1306,6 +1306,7 @@ export const TYPE_LINK_EXEMPTIONS: Readonly<Record<string, string>> = {
   RegisteredGroupRoute: 'Registered Feishu group route metadata is owned by packages/experimental/im-feishu/src/group-mention.ts',
   SelfServicePairingService: 'First-DM self-service pairing service is owned by packages/experimental/im-feishu/src/first-dm-pairing.ts',
   CloudDeploymentStore: 'Tenant cloud deployment store is owned by packages/experimental/im-feishu/src/cloud-deployment-store.ts',
+  RuntimePublicationService: 'Tenant text publication runtime service is owned by packages/experimental/im-feishu/src/publication-runtime.ts',
   TeamSessionHooks: 'Standing-team seat session hooks are owned by packages/experimental/im-feishu/src/runtime-service.ts',
   PrivateDmBindingAuthority: 'Private DM binding authority is owned by packages/experimental/im-feishu/src/dm-binding-authority.ts',
   ActiveDeploymentState: 'Active deployment state record is owned by packages/experimental/im-feishu/src/cloud-deployment-store.ts',

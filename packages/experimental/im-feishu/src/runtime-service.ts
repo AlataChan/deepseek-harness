@@ -53,12 +53,13 @@ import {
 import type { PrivateDmBindingAuthority } from './dm-binding-authority.ts'
 import type { GroupDmRouter } from './group-dm-routing.ts'
 import type { SelfServicePairingService } from './first-dm-pairing.ts'
-import type {
-  ActiveDeploymentState,
-  CloudDeploymentStore,
-  DeploymentRevisionRecord,
-  FeishuGroupRecipientPolicy,
-  PinnedManifestExecution,
+import {
+  CloudDeploymentError,
+  type ActiveDeploymentState,
+  type CloudDeploymentStore,
+  type DeploymentRevisionRecord,
+  type FeishuGroupRecipientPolicy,
+  type PinnedManifestExecution,
 } from './cloud-deployment-store.ts'
 import type {
   ScheduledDispatchController,
@@ -260,7 +261,7 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
     private readonly routes?: PrivateRouteServices,
     private readonly teams?: TeamExecution,
     private readonly teamHooks?: TeamSessionHooks,
-    private readonly publication?: RuntimePublicationService,
+    private publication?: RuntimePublicationService,
     private readonly checklistFlow?: ChecklistFlowRuntimeHooks,
     private readonly groupDm?: GroupDmRouter,
   ) {
@@ -298,6 +299,25 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
    */
   getSelfServicePairing(): SelfServicePairingService | undefined {
     return this.selfServicePairingService
+  }
+
+  /**
+   * Attach or update the runtime publication service (used when cloud deployment publication
+   * is mounted alongside `adminTls`).
+   *
+   * @param publication - Durable manager-approved text publication service.
+   */
+  attachPublicationService(publication: RuntimePublicationService): void {
+    this.publication = publication
+  }
+
+  /**
+   * Read the active runtime publication service when configured.
+   *
+   * @returns Runtime publication service or undefined.
+   */
+  getPublicationService(): RuntimePublicationService | undefined {
+    return this.publication
   }
 
   /**
@@ -772,6 +792,9 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
         }
         throw new IpcAdmissionRejectedError(error.message)
       }
+      if (error instanceof CloudDeploymentError && error.code === 'UNKNOWN_GENERATION') {
+        throw new IpcAdmissionRejectedError(error.message)
+      }
       throw error
     }
   }
@@ -950,11 +973,15 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
     if (identity.chatType === 'group' && request.groupAudience !== undefined) {
       this.dynamicGroupAudiences.set(identity.chatId, request.groupAudience)
     }
-    const { audience, person, readableSnapshotFiles } = this.evaluatePublishedAudienceAdmission(
+    const { audience, person, readableSnapshotFiles, requesterDmChatId } = this.evaluatePublishedAudienceAdmission(
       identity,
       pinnedSpec,
       request.groupAudience,
+      request.requesterDmChatId,
     )
+    if (requesterDmChatId !== undefined) {
+      await this.cloudDeploymentStore.attachPinnedRequesterDmChat(request.deliveryKey, requesterDmChatId)
+    }
     if (this.activeAgents.size + this.reservedDeliveries.size >= this.config.maxActiveDeliveries) {
       throw new IpcNotAdmittedError('Runtime active delivery limit reached')
     }
@@ -1156,11 +1183,34 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
     return undefined
   }
 
-  private resolveVerifiedRequesterDmChat(person: VerifiedPerson | undefined): string | undefined {
+  private resolveVerifiedRequesterDmChat(
+    person: VerifiedPerson | undefined,
+    ingressDmChatId?: string,
+    originChatId?: string,
+    boundGroupChatId?: string | null,
+  ): string | undefined {
     if (person === undefined) return undefined
-    return this.tasks?.routeFor(person)?.chatId
+    const isGroupChat = (chatId: string): boolean => (
+      chatId === originChatId
+      || (boundGroupChatId !== undefined && boundGroupChatId !== null && chatId === boundGroupChatId)
+      || (this.cloudDeploymentStore?.listBoundGroupRoutes().some(route => route.chatId === chatId) ?? false)
+    )
+    const localDm = this.tasks?.routeFor(person)?.chatId
       ?? this.dmBindingAuthority?.activeDmChatFor(person)
       ?? this.groupDm?.bindingAuthority.activeDmChatFor(person)
+    if (localDm !== undefined) {
+      if (isGroupChat(localDm)) return undefined
+      if (ingressDmChatId !== undefined && ingressDmChatId !== localDm) return undefined
+      return localDm
+    }
+    if (ingressDmChatId !== undefined && ingressDmChatId.trim() !== '' && !isGroupChat(ingressDmChatId)) {
+      return ingressDmChatId
+    }
+    return undefined
+  }
+
+  private hasLocalDmAuthority(): boolean {
+    return this.tasks !== undefined || this.dmBindingAuthority !== undefined || this.groupDm !== undefined
   }
 
   private effectivePublishedGrantKeys(pinnedSpec: PinnedManifestExecution): readonly string[] {
@@ -1169,6 +1219,7 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
       const keys = new Set<string>()
       for (const person of publishedPeople) {
         if (this.tasks !== undefined && this.tasks.hasRevokedReader(pinnedSpec.projectCode, person)) continue
+        if (this.publication?.isPersonRevoked(personKey(person)) === true) continue
         keys.add(personKey(person))
       }
       return [...keys]
@@ -1180,12 +1231,17 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
     identity: IngressDeliveryIdentity,
     pinnedSpec: PinnedManifestExecution,
     requestAudience?: GroupMembershipObservation,
+    requestDmChatId?: string,
   ): {
     readonly audience: 'private' | 'group'
     readonly person: VerifiedPerson | undefined
     readonly readableSnapshotFiles: readonly string[]
+    readonly requesterDmChatId?: string | undefined
   } {
     const person = this.resolvePersonForPublishedDelivery(identity, pinnedSpec)
+    if (person !== undefined && this.publication?.isPersonRevoked(personKey(person)) === true) {
+      throw new TaskAdmissionError('revoked', 'Sender binding or grant was revoked')
+    }
     if (this.tasks !== undefined && pinnedSpec.projectCode === this.tasks.route.projectCode) {
       if (this.tasks.grantKeys().length === 0) {
         throw new TaskAdmissionError('revoked', 'Project has no active grants')
@@ -1238,6 +1294,12 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
       }
     }
     const observation = requestAudience ?? this.dynamicGroupAudiences.get(identity.chatId)
+    const requesterDmChatId = this.resolveVerifiedRequesterDmChat(
+      person,
+      requestDmChatId,
+      identity.chatId,
+      expectedGroupChatId,
+    )
     if (pinnedSpec.recipientPolicy === 'approved_snapshot_to_group') {
       if (pinnedSpec.approvers.length === 0) {
         throw new TaskAdmissionError('grant-mismatch', 'Approved group snapshot delivery requires at least one approver')
@@ -1254,11 +1316,17 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
       if (!access.ok) {
         throw new TaskAdmissionError('audience-unresolved', access.reason)
       }
+      if (requesterDmChatId === undefined) {
+        throw new TaskAdmissionError(
+          'grant-mismatch',
+          'No verified private DM binding is available for requester (approved_snapshot_to_group)',
+        )
+      }
     } else {
       if (observation !== undefined && !observation.complete) {
         throw new TaskAdmissionError('audience-unresolved', 'membership coverage is unresolved')
       }
-      if (this.resolveVerifiedRequesterDmChat(person) === undefined) {
+      if (requesterDmChatId === undefined) {
         throw new TaskAdmissionError(
           'grant-mismatch',
           `No verified private DM binding is available for requester (${pinnedSpec.recipientPolicy})`,
@@ -1269,6 +1337,7 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
       audience: 'group',
       person,
       readableSnapshotFiles: resolvePublishedReadableFiles(pinnedSpec, 'group'),
+      requesterDmChatId,
     }
   }
 
@@ -2700,6 +2769,8 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
     if (this.cloudDeploymentStore !== undefined) {
       const pinned = this.cloudDeploymentStore.getPinnedDelivery(request.deliveryKey)
       if (pinned !== undefined && this.cloudDeploymentStore.resolvePinnedExecution(pinned) !== undefined) {
+        const purpose = request.purpose === 'group_notice' ? 'group_notice' : 'result'
+        await this.cloudDeploymentStore.recordPinnedDeliveryOutcome(request.deliveryKey, purpose, request.outcome)
         return {
           id: request.id,
           type: 'settle_result_ack',
@@ -2732,7 +2803,10 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
   handleSyncGroupAudience(request: SyncGroupAudienceRequest): Promise<SyncGroupAudienceResponse> {
     const teamAccepted = this.teams?.recordIngressAudience(request.chatId, request.observation) ?? false
     const boundRoute = this.cloudDeploymentStore?.activeBoundGroupRoute()
-    const cloudAccepted = boundRoute !== undefined && boundRoute !== null && boundRoute.chatId === request.chatId
+    const cloudAccepted = (boundRoute !== undefined && boundRoute !== null && boundRoute.chatId === request.chatId)
+      || (this.cloudDeploymentStore?.listBoundGroupRoutes().some(
+        route => route.chatId === request.chatId && route.enabled && route.disabledAt === null,
+      ) ?? false)
     if (cloudAccepted) {
       this.dynamicGroupAudiences.set(request.chatId, request.observation)
     }
@@ -2807,6 +2881,54 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
   ): AuthorizeResultResponse {
     const identity = parseIngressDeliveryKey(request.deliveryKey)
     const person = this.resolvePersonForPublishedDelivery(identity, pinnedSpec)
+    if (request.purpose === 'group_notice') {
+      if (pinnedSpec.pin.groupNoticeStatus === 'unknown') {
+        return {
+          id: request.id,
+          type: 'authorize_result_ack',
+          deliveryKey: request.deliveryKey,
+          decision: 'uncertain',
+          reason: 'Previous group notice send confirmation was lost; refusing automatic replay',
+        }
+      }
+      if (pinnedSpec.pin.groupNoticeStatus === 'sent') {
+        return {
+          id: request.id,
+          type: 'authorize_result_ack',
+          deliveryKey: request.deliveryKey,
+          decision: 'deny',
+          reason: 'Group notice was already confirmed sent',
+        }
+      }
+    } else {
+      if (pinnedSpec.pin.resultDeliveryStatus === 'unknown') {
+        return {
+          id: request.id,
+          type: 'authorize_result_ack',
+          deliveryKey: request.deliveryKey,
+          decision: 'uncertain',
+          reason: 'Previous private result send confirmation was lost; refusing automatic replay',
+        }
+      }
+      if (pinnedSpec.pin.resultDeliveryStatus === 'sent') {
+        return {
+          id: request.id,
+          type: 'authorize_result_ack',
+          deliveryKey: request.deliveryKey,
+          decision: 'deny',
+          reason: 'Result was already confirmed sent',
+        }
+      }
+    }
+    if (person !== undefined && this.publication?.isPersonRevoked(personKey(person)) === true) {
+      return {
+        id: request.id,
+        type: 'authorize_result_ack',
+        deliveryKey: request.deliveryKey,
+        decision: 'deny',
+        reason: 'Sender binding or grant was revoked',
+      }
+    }
     if (this.tasks !== undefined && pinnedSpec.projectCode === this.tasks.route.projectCode) {
       if (this.tasks.grantKeys().length === 0) {
         return {
@@ -2898,7 +3020,33 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
     if (request.groupAudience !== undefined) {
       this.dynamicGroupAudiences.set(identity.chatId, request.groupAudience)
     }
+    const resolveRequesterDmForSend = (): string | undefined => {
+      if (this.hasLocalDmAuthority()) {
+        return this.resolveVerifiedRequesterDmChat(person, request.requesterDmChatId, identity.chatId, expectedGroupChatId)
+      }
+      // Without local DM authority, ingress must still report the active non-revoked DM binding
+      // matching any DM chat pinned at admission time.
+      if (request.requesterDmChatId === undefined) return undefined
+      if (
+        pinnedSpec.pin.requesterDmChatId !== undefined
+        && pinnedSpec.pin.requesterDmChatId !== null
+        && request.requesterDmChatId !== pinnedSpec.pin.requesterDmChatId
+      ) {
+        return undefined
+      }
+      return this.resolveVerifiedRequesterDmChat(person, request.requesterDmChatId, identity.chatId, expectedGroupChatId)
+    }
+
     if (pinnedSpec.recipientPolicy === 'approved_snapshot_to_group') {
+      if (request.purpose === 'group_notice') {
+        return {
+          id: request.id,
+          type: 'authorize_result_ack',
+          deliveryKey: request.deliveryKey,
+          decision: 'deny',
+          reason: "Pinned revision policy 'approved_snapshot_to_group' releases group content only after manager publication approval",
+        }
+      }
       if (pinnedSpec.approvers.length === 0) {
         return {
           id: request.id,
@@ -2917,30 +3065,16 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
           reason: 'Pinned revision does not allow group-readable snapshots',
         }
       }
-      const access = assessGroupAudience(
-        composeGroupAudience(observation, pinnedSpec.groupReadable),
-        this.effectivePublishedGrantKeys(pinnedSpec),
-        Date.now(),
-        this.audienceMaxAgeMs,
-      )
-      if (!access.ok) {
+      // Raw model output always goes exclusively to the requester's verified private DM.
+      // Group release requires a separate version/digest-specific manager publication decision.
+      const dmChatId = resolveRequesterDmForSend()
+      if (dmChatId === undefined) {
         return {
           id: request.id,
           type: 'authorize_result_ack',
           deliveryKey: request.deliveryKey,
           decision: 'deny',
-          reason: access.reason,
-        }
-      }
-      if (request.purpose === 'group_notice') {
-        return {
-          id: request.id,
-          type: 'authorize_result_ack',
-          deliveryKey: request.deliveryKey,
-          decision: 'allow',
-          reason: null,
-          destinationChatId: identity.chatId,
-          destinationKind: 'group_notice',
+          reason: 'No verified private DM binding is available for requester (approved_snapshot_to_group)',
         }
       }
       return {
@@ -2949,6 +3083,8 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
         deliveryKey: request.deliveryKey,
         decision: 'allow',
         reason: null,
+        destinationChatId: dmChatId,
+        destinationKind: 'requester_dm',
       }
     }
 
@@ -2971,7 +3107,7 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
           reason: "Pinned revision policy 'dm_only' forbids group notices",
         }
       }
-      const dmChatId = this.resolveVerifiedRequesterDmChat(person)
+      const dmChatId = resolveRequesterDmForSend()
       if (dmChatId === undefined) {
         return {
           id: request.id,
@@ -3005,7 +3141,7 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
         groupNoticeText: '结果已通过私聊发送给发起人。',
       }
     }
-    const dmChatId = this.resolveVerifiedRequesterDmChat(person)
+    const dmChatId = resolveRequesterDmForSend()
     if (dmChatId === undefined) {
       return {
         id: request.id,

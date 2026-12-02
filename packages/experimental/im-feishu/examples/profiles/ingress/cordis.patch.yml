@@ -20,6 +20,8 @@
             workspaceId: workspace-a
             defaultOperatorId: operator-feishu-a
             routeIpcSocketPath: !!js "process.env.DSH_IM_TENANT_A_ROUTE_IPC_SOCKET || undefined"
+            routeIpcSocketMode: !!js "process.env.DSH_IM_TENANT_A_ROUTE_IPC_SOCKET ? 432 : undefined"
+            routeIpcTrustedClientGid: !!js "process.env.DSH_IM_TENANT_A_ROUTE_IPC_SOCKET ? Number(process.env.DSH_IM_TENANT_A_ROUTE_IPC_GID ?? 22002) : undefined"
           tenant-b:
             socketPath: /run/dsh-im/b/rpc.sock
             systemdSocketRoot: /run/dsh-im
@@ -28,6 +30,8 @@
             workspaceId: workspace-b
             defaultOperatorId: operator-feishu-b
             routeIpcSocketPath: !!js "process.env.DSH_IM_TENANT_B_ROUTE_IPC_SOCKET || undefined"
+            routeIpcSocketMode: !!js "process.env.DSH_IM_TENANT_B_ROUTE_IPC_SOCKET ? 432 : undefined"
+            routeIpcTrustedClientGid: !!js "process.env.DSH_IM_TENANT_B_ROUTE_IPC_SOCKET ? Number(process.env.DSH_IM_TENANT_B_ROUTE_IPC_GID ?? 22003) : undefined"
         operatorBindings: !!js "process.env.DSH_IM_OPERATOR_BINDINGS ? JSON.parse(process.env.DSH_IM_OPERATOR_BINDINGS) : (process.env.DSH_IM_TENANT_A_ROUTE_IPC_SOCKET || process.env.DSH_IM_TENANT_B_ROUTE_IPC_SOCKET ? [] : JSON.parse(''))"
         channel:
           kind: feishu

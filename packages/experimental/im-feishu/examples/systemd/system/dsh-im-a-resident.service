@@ -1,13 +1,14 @@
 [Unit]
 Description=DeepSeek Harness IM resident tenant A runtime
 Requires=dsh-im-a-resident.socket
-After=dsh-im-a-resident.socket
+After=dsh-im-a-resident.socket systemd-tmpfiles-setup.service
 
 [Service]
 User=dsh-im-a
 Group=dsh-im-a
 WorkingDirectory=/var/lib/dsh-im/a/workspace
 Environment=DSH_HOME=/var/lib/dsh-im/a/home HOME=/var/lib/dsh-im/a/home TMPDIR=/var/lib/dsh-im/a/tmp DSH_TELEMETRY_DISABLED=1 PATH=/usr/local/bin:/usr/bin:/bin
+EnvironmentFile=-/etc/dsh-im/tenant-a-resident.env
 ExecStart=/usr/local/bin/dsh --profile tenant-a-resident
 Restart=no
 KillMode=control-group

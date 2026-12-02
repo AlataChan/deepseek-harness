@@ -69,6 +69,14 @@ export interface PublicationIngressBridgeDeps {
     readonly text: string
     readonly uuid?: string | undefined
   }) => Promise<{ readonly messageId: string }>
+  /** Optional additional target tenant IDs managed by the same ingress process (cloud deployments). */
+  readonly additionalTargetTenantIds?: readonly string[] | undefined
+  /** Optional dynamic Feishu org tenant resolver per target tenant when not pinned statically. */
+  readonly resolveExpectedTenantId?: ((targetTenantId: string) => string | undefined) | undefined
+  /** Optional group-chat predicate preventing bound or static group chats from passing as DM bindings. */
+  readonly isGroupChat?: ((appId: string, chatId: string) => boolean) | undefined
+  /** Optional predicate skipping idle unactivated tenants during periodic publication polling. */
+  readonly shouldPollTenant?: ((targetTenantId: string) => boolean) | undefined
 }
 
 const deniedToastCopy = {
@@ -88,13 +96,16 @@ const deniedToastCopy = {
  */
 export class PublicationIngressBridge {
   private readonly config: IngressPublicationConfig
-  private readonly targetTenantId: TargetTenantId
+  private readonly managedTenants: readonly TargetTenantId[]
   private readonly storage: IngressStorage
   private readonly getClient: PublicationIngressBridgeDeps['getClient']
   private readonly listChatMembers: PublicationIngressBridgeDeps['listChatMembers']
   private readonly sendInteractiveCard: PublicationIngressBridgeDeps['sendInteractiveCard']
   private readonly sendTextMessage: PublicationIngressBridgeDeps['sendTextMessage']
-  private startupReconciled = false
+  private readonly resolveExpectedTenantIdFn: PublicationIngressBridgeDeps['resolveExpectedTenantId']
+  private readonly isGroupChatFn: PublicationIngressBridgeDeps['isGroupChat']
+  private readonly shouldPollTenantFn: PublicationIngressBridgeDeps['shouldPollTenant']
+  private readonly startupReconciledTenants = new Set<string>()
   private pumping: Promise<void> | undefined
   private readonly callbacks = new Set<Promise<{ readonly success: boolean; readonly toast: string }>>()
   private closed = false
@@ -104,28 +115,37 @@ export class PublicationIngressBridge {
    */
   constructor(deps: PublicationIngressBridgeDeps) {
     this.config = ingressPublicationConfigSchema.parse(deps.config)
-    this.targetTenantId = parseTargetTenantId(this.config.targetTenantId)
+    const uniqueTenants = new Set<string>([this.config.targetTenantId, ...(deps.additionalTargetTenantIds ?? [])])
+    this.managedTenants = Array.from(uniqueTenants, id => parseTargetTenantId(id))
     this.storage = deps.storage
     this.getClient = deps.getClient
     this.listChatMembers = deps.listChatMembers
     this.sendInteractiveCard = deps.sendInteractiveCard
     this.sendTextMessage = deps.sendTextMessage
+    this.resolveExpectedTenantIdFn = deps.resolveExpectedTenantId
+    this.isGroupChatFn = deps.isGroupChat
+    this.shouldPollTenantFn = deps.shouldPollTenant
   }
 
   /**
    * Snapshot active, non-revoked Feishu private DM bindings for this deployment's app, tenant, and target.
    *
+   * @param targetTenantId - Optional target tenant filter (defaults to primary configured tenant).
    * @returns Active canonical `(personKey, chatId)` pairs.
    */
-  collectActiveDmBindings(): readonly ActiveDmBinding[] {
+  collectActiveDmBindings(targetTenantId: string = this.config.targetTenantId): readonly ActiveDmBinding[] {
+    const expectedFeishuTenantId = this.expectedFeishuTenantFor(targetTenantId)
     const result: ActiveDmBinding[] = []
     for (const binding of this.storage.listBindings()) {
       if (
         binding.provider !== 'feishu'
         || binding.revokedAt !== null
+        || binding.verifiedChatType === 'group'
         || binding.appId !== this.config.expectedAppId
-        || binding.tenantId !== this.config.expectedTenantId
-        || binding.targetTenantId !== this.config.targetTenantId
+        || binding.targetTenantId !== targetTenantId
+        || (expectedFeishuTenantId !== undefined && binding.tenantId !== expectedFeishuTenantId)
+        || this.isGroupChatFn?.(binding.appId, binding.chatId) === true
+        || this.storage.hasObservedGroupChat(binding.provider, binding.appId, binding.tenantId, binding.chatId)
       ) {
         continue
       }
@@ -155,10 +175,10 @@ export class PublicationIngressBridge {
     if (!command) {
       return { status: 'failed', replyText: '无法识别的 Stage 3 命令。' }
     }
-    const activeDmBindings = [...this.collectActiveDmBindings()]
+    const activeDmBindings = [...this.collectActiveDmBindings(record.targetTenantId)]
     if (command.kind === 'publish' || command.kind === 'publish_file') {
       const destinationAudience = command.kind === 'publish' && command.destinationChatId !== ''
-        ? await this.safeListChatMembers(command.destinationChatId)
+        ? await this.safeListChatMembers(command.destinationChatId, record.targetTenantId)
         : undefined
       const response = await client.publicationAction({
         op: 'request',
@@ -259,15 +279,18 @@ export class PublicationIngressBridge {
       this.closed
       || binding.provider !== 'feishu'
       || binding.appId !== this.config.expectedAppId
-      || binding.tenantId !== this.config.expectedTenantId
-      || binding.targetTenantId !== this.config.targetTenantId
+      || !this.managedTenants.includes(parseTargetTenantId(binding.targetTenantId))
     ) {
+      return
+    }
+    const expectedFeishuTenantId = this.expectedFeishuTenantFor(binding.targetTenantId)
+    if (expectedFeishuTenantId !== undefined && binding.tenantId !== expectedFeishuTenantId) {
       return
     }
     const family = binding.senderFamily ?? 'open_id'
     const key = JSON.stringify(['feishu', binding.appId, binding.tenantId, family, binding.senderId])
     try {
-      const client = await this.getClient(this.targetTenantId)
+      const client = await this.getClient(parseTargetTenantId(binding.targetTenantId))
       await client.publicationAction({
         op: 'suppress_for_revoked_person',
         personKey: key,
@@ -285,17 +308,37 @@ export class PublicationIngressBridge {
   }
 
   private async poll(): Promise<void> {
-    const client = await this.getClient(this.targetTenantId)
+    const errors: unknown[] = []
+    for (const targetTenant of this.managedTenants) {
+      if (this.closed) return
+      if (this.shouldPollTenantFn?.(targetTenant) === false) continue
+      try {
+        await this.pollTenant(targetTenant)
+      } catch (error) {
+        errors.push(error)
+      }
+    }
+    if (errors.length === 1) throw errors[0]
+    if (errors.length > 1) throw new AggregateError(errors, 'Publication polling failed across multiple tenants')
+  }
 
-    if (!this.startupReconciled) {
-      await client.publicationAction({ op: 'reconcile_startup' })
-      this.startupReconciled = true
+  private async pollTenant(targetTenant: TargetTenantId): Promise<void> {
+    const client = await this.getClient(targetTenant)
+
+    if (!this.startupReconciledTenants.has(targetTenant)) {
+      try {
+        await client.publicationAction({ op: 'reconcile_startup' })
+      } catch (error) {
+        if (error instanceof Error && error.message.includes('publication is not configured')) return
+        throw error
+      }
+      this.startupReconciledTenants.add(targetTenant)
     }
 
     // 1. Poll and dispatch pending approval prompt cards to verified manager private DMs.
     for (let count = 0; count < this.config.maxPromptsPerPoll; count += 1) {
       if (this.closed) return
-      const activeDmBindings = [...this.collectActiveDmBindings()]
+      const activeDmBindings = [...this.collectActiveDmBindings(targetTenant)]
       const claimedRes = await client.publicationAction({
         op: 'poll_and_claim_prompt',
         activeDmBindings,
@@ -339,8 +382,8 @@ export class PublicationIngressBridge {
     if (readyRes.op !== 'list_ready_dispatches') return
     for (const item of readyRes.items) {
       if (this.closed) return
-      const destinationAudience = await this.safeListChatMembers(item.destinationChatId)
-      const activeDmBindings = [...this.collectActiveDmBindings()]
+      const destinationAudience = await this.safeListChatMembers(item.destinationChatId, targetTenant)
+      const activeDmBindings = [...this.collectActiveDmBindings(targetTenant)]
       const claimRes = await client.publicationAction({
         op: 'claim_dispatch',
         publicationId: item.publicationId,
@@ -388,18 +431,32 @@ export class PublicationIngressBridge {
 
   private async processCardAction(rawEvent: unknown): Promise<{ readonly success: boolean; readonly toast: string }> {
     const labels = deniedToastCopy[this.config.locale]
-    const parsed = parseAuthenticatedPublicationCardEvent(rawEvent, {
-      expectedAppId: parseFeishuAppId(this.config.expectedAppId),
-      expectedTenantId: parseFeishuTenantId(this.config.expectedTenantId),
-    })
-    if (!parsed.ok) {
+    const tenantCandidates = this.managedTenants
+    let matchedTarget: TargetTenantId | undefined
+    let parsedEvent: Extract<ReturnType<typeof parseAuthenticatedPublicationCardEvent>, { readonly ok: true }>['event'] | undefined
+    let lastCode: string | undefined
+    for (const candidateTenant of tenantCandidates) {
+      const expectedFeishuTenantId = this.expectedFeishuTenantFor(candidateTenant)
+      if (expectedFeishuTenantId === undefined) continue
+      const parsed = parseAuthenticatedPublicationCardEvent(rawEvent, {
+        expectedAppId: parseFeishuAppId(this.config.expectedAppId),
+        expectedTenantId: parseFeishuTenantId(expectedFeishuTenantId),
+      })
+      if (parsed.ok) {
+        matchedTarget = candidateTenant
+        parsedEvent = parsed.event
+        break
+      }
+      lastCode = parsed.code
+    }
+    if (!parsedEvent || !matchedTarget) {
       return {
         success: false,
-        toast: parsed.code === 'not_publication_approval' ? labels.ignored : labels.denied,
+        toast: lastCode === 'not_publication_approval' ? labels.ignored : labels.denied,
       }
     }
 
-    const event = parsed.event
+    const event = parsedEvent
     const activeBinding = this.storage.findActiveBinding(
       'feishu',
       event.appId,
@@ -408,15 +465,18 @@ export class PublicationIngressBridge {
       event.senderId,
     )
     const bindingMatchesFamily = activeBinding !== undefined
-      && activeBinding.targetTenantId === this.config.targetTenantId
+      && activeBinding.targetTenantId === matchedTarget
+      && activeBinding.verifiedChatType !== 'group'
+      && this.isGroupChatFn?.(event.appId, event.chatId) !== true
+      && !this.storage.hasObservedGroupChat('feishu', event.appId, event.tenantId, event.chatId)
       && (activeBinding.senderFamily === undefined || activeBinding.senderFamily === event.senderFamily)
     const chatKind: 'dm' | 'group' = bindingMatchesFamily ? 'dm' : 'group'
     const destinationAudience = event.actionValue.decision === 'approve'
-      ? await this.safeListChatMembers(event.actionValue.destinationChatId)
+      ? await this.safeListChatMembers(event.actionValue.destinationChatId, matchedTarget)
       : undefined
-    const activeDmBindings = [...this.collectActiveDmBindings()]
+    const activeDmBindings = [...this.collectActiveDmBindings(matchedTarget)]
     try {
-      const client = await this.getClient(this.targetTenantId)
+      const client = await this.getClient(matchedTarget)
       const res = await client.publicationAction({
         op: 'card_decision',
         callbackEventId: event.callbackEventId,
@@ -438,12 +498,29 @@ export class PublicationIngressBridge {
     }
   }
 
-  private async safeListChatMembers(chatId: string): Promise<GroupMembershipObservation> {
+  private expectedFeishuTenantFor(targetTenantId: string): string | undefined {
+    const dynamic = this.resolveExpectedTenantIdFn?.(targetTenantId)
+    if (dynamic !== undefined && dynamic.trim() !== '') return dynamic
+    if (this.config.expectedTenantId !== '__dynamic__') return this.config.expectedTenantId
+    const binding = this.storage.listBindings().find(
+      row => row.provider === 'feishu' && row.appId === this.config.expectedAppId && row.targetTenantId === targetTenantId && row.revokedAt === null,
+    )
+    return binding?.tenantId
+  }
+
+  private async safeListChatMembers(
+    chatId: string,
+    targetTenantId: string = this.config.targetTenantId,
+  ): Promise<GroupMembershipObservation> {
+    const tenantId = this.expectedFeishuTenantFor(targetTenantId)
+    if (tenantId === undefined) {
+      return { complete: false, members: [], observedAt: new Date().toISOString() }
+    }
     try {
       return await this.listChatMembers({
         chatId,
         memberIdType: this.config.memberIdType,
-        tenantId: this.config.expectedTenantId,
+        tenantId,
       })
     } catch (error) {
       if (!(error instanceof Error)) throw error

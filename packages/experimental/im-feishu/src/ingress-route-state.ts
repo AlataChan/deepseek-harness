@@ -9,6 +9,7 @@
 import { createServer, createConnection, type Server, type Socket } from 'node:net'
 import { randomUUID } from 'node:crypto'
 import { promises as fs } from 'node:fs'
+import { dirname, isAbsolute, relative, resolve } from 'node:path'
 import { z } from 'zod'
 import { defineDomain, domainTable, type Domain, type KvTable } from '@deepseek-ai/dsh-storage-domain'
 import {
@@ -29,6 +30,16 @@ export const INGRESS_DEPLOYMENT_ROUTE_SCHEMA_VERSION = 1
 /** Wire protocol version for tenant-to-ingress route coordination IPC. */
 export const ROUTE_IPC_PROTOCOL_VERSION = 1
 
+const ingressGenerationSnapshotSchema = z.object({
+  generation: z.number().int().nonnegative(),
+  revisionId: z.string().min(1),
+  ingressEnabled: z.boolean(),
+  groupRoute: boundFeishuGroupRouteSchema.nullable(),
+}).strict()
+
+/** Exact durable ingress route snapshot retained for one active or in-flight deployment generation. */
+export type IngressGenerationSnapshot = z.infer<typeof ingressGenerationSnapshotSchema>
+
 const ingressTenantRouteStateSchema = z.object({
   tenantId: z.string().min(1),
   activeRevisionId: z.string().min(1),
@@ -38,12 +49,14 @@ const ingressTenantRouteStateSchema = z.object({
   previousRevisionId: z.string().min(1).nullable(),
   previousGeneration: z.number().int().nonnegative().nullable(),
   previousGroupRoute: boundFeishuGroupRouteSchema.nullable(),
+  /** Map of String(generation) -> exact route snapshot retained for active and all unsettled generations. */
+  retainedGenerations: z.record(z.string().min(1), ingressGenerationSnapshotSchema).default({}),
   /** Map of in-flight deliveryKey -> pinned generation retained until settled. */
   inFlightDeliveryGenerations: z.record(z.string().min(1), z.number().int().nonnegative()).default({}),
   updatedAt: z.iso.datetime(),
 }).strict()
 
-/** Durable ingress route state for one tenant, preserving previous generation mappings while in-flight work settles. */
+/** Durable ingress route state for one tenant, preserving all outstanding generation mappings while in-flight work settles. */
 export type IngressTenantRouteState = z.infer<typeof ingressTenantRouteStateSchema>
 
 const ingressPreparedRequestSchema = z.object({
@@ -109,6 +122,12 @@ export class IngressDeploymentRouteStore implements IngressRouteCoordinator {
     return this.mutate(async () => {
       const existing = this.activeRoutes.get(input.tenantId)
       if (existing) return existing
+      const initialSnapshot: IngressGenerationSnapshot = {
+        generation: 0,
+        revisionId: input.revisionId,
+        ingressEnabled: input.ingressEnabled,
+        groupRoute: input.groupRoute ?? null,
+      }
       const seeded: IngressTenantRouteState = {
         tenantId: input.tenantId,
         activeRevisionId: input.revisionId,
@@ -118,6 +137,7 @@ export class IngressDeploymentRouteStore implements IngressRouteCoordinator {
         previousRevisionId: null,
         previousGeneration: null,
         previousGroupRoute: null,
+        retainedGenerations: { '0': initialSnapshot },
         inFlightDeliveryGenerations: {},
         updatedAt: this.nowIso(),
       }
@@ -199,8 +219,22 @@ export class IngressDeploymentRouteStore implements IngressRouteCoordinator {
       }
 
       const previousInFlight = current?.inFlightDeliveryGenerations ?? {}
-      const hasPreviousInFlight = current !== undefined
-        && Object.values(previousInFlight).some(gen => gen === current.activeGeneration)
+      const retained = normalizeRetainedGenerations(current)
+      const activeSnapshot: IngressGenerationSnapshot = {
+        generation: command.generation,
+        revisionId: command.revisionId,
+        ingressEnabled: command.ingressEnabled,
+        groupRoute: command.groupRoute,
+      }
+      retained[String(command.generation)] = activeSnapshot
+      const neededGenerations = new Set<number>([command.generation, ...Object.values(previousInFlight)])
+      const nextRetained: Record<string, IngressGenerationSnapshot> = {}
+      for (const [key, snapshot] of Object.entries(retained)) {
+        if (neededGenerations.has(snapshot.generation)) {
+          nextRetained[key] = snapshot
+        }
+      }
+      const latestPrior = latestRetainedNonActiveSnapshot(nextRetained, command.generation)
 
       const nextState: IngressTenantRouteState = {
         tenantId: command.tenantId,
@@ -208,11 +242,10 @@ export class IngressDeploymentRouteStore implements IngressRouteCoordinator {
         activeGeneration: command.generation,
         activeIngressEnabled: command.ingressEnabled,
         activeGroupRoute: command.groupRoute,
-        previousRevisionId: current?.activeRevisionId ?? null,
-        previousGeneration: current !== undefined ? current.activeGeneration : command.previousGeneration,
-        previousGroupRoute: current === undefined
-          ? null
-          : (current.activeGroupRoute ?? (hasPreviousInFlight ? current.previousGroupRoute : null)),
+        previousRevisionId: latestPrior?.revisionId ?? null,
+        previousGeneration: latestPrior?.generation ?? null,
+        previousGroupRoute: latestPrior?.groupRoute ?? null,
+        retainedGenerations: nextRetained,
         inFlightDeliveryGenerations: { ...previousInFlight },
         updatedAt: nowIso,
       }
@@ -256,46 +289,60 @@ export class IngressDeploymentRouteStore implements IngressRouteCoordinator {
   }
 
   /**
-   * Pin an admitted delivery to the tenant's currently active generation so previous route mappings
-   * remain available until this delivery settles.
+   * Pin an admitted delivery to the tenant's currently active generation (or verify its already-pinned
+   * generation) so every outstanding generation's exact revision, enablement, and group route remain
+   * preserved until settlement. Never silently remaps a missing or unknown generation to active.
    *
    * @param tenantId - Target tenant ID.
    * @param deliveryKey - Canonical ingress delivery key.
-   * @returns Pinned generation, revision ID, and route active at admission time.
+   * @param expectedGeneration - Optional explicit generation that must already be retained.
+   * @returns Pinned generation, revision ID, ingress enablement, and route snapshot.
    */
-  trackInFlightDelivery(tenantId: string, deliveryKey: string): Promise<{
-    readonly generation: number
-    readonly revisionId: string
-    readonly ingressEnabled: boolean
-    readonly groupRoute: BoundFeishuGroupRoute | null
-  }> {
+  trackInFlightDelivery(
+    tenantId: string,
+    deliveryKey: string,
+    expectedGeneration?: number,
+  ): Promise<IngressGenerationSnapshot> {
     return this.mutate(async () => {
       const current = this.activeRoutes.get(tenantId)
       if (!current) throw new Error(`No ingress route state for tenant '${tenantId}'`)
+      const retained = normalizeRetainedGenerations(current)
       const existingGen = current.inFlightDeliveryGenerations[deliveryKey]
-      const pinnedGen = existingGen ?? current.activeGeneration
-      if (existingGen === undefined) {
+      if (expectedGeneration !== undefined && existingGen !== undefined && existingGen !== expectedGeneration) {
+        throw new Error(
+          `Delivery '${deliveryKey}' is already pinned to generation ${existingGen}; cannot remap to generation ${expectedGeneration}`,
+        )
+      }
+      const pinnedGen = existingGen ?? expectedGeneration ?? current.activeGeneration
+      const snapshot = retained[String(pinnedGen)]
+      if (snapshot === undefined) {
+        throw new Error(
+          `Unknown or retired ingress route generation ${pinnedGen} for tenant '${tenantId}' (active generation is ${current.activeGeneration})`,
+        )
+      }
+      if (existingGen === undefined || !Object.prototype.hasOwnProperty.call(current.retainedGenerations, String(pinnedGen))) {
+        const nextInFlight = {
+          ...current.inFlightDeliveryGenerations,
+          [deliveryKey]: pinnedGen,
+        }
+        const latestPrior = latestRetainedNonActiveSnapshot(retained, current.activeGeneration)
         await this.activeRoutes.put(tenantId, {
           ...current,
-          inFlightDeliveryGenerations: {
-            ...current.inFlightDeliveryGenerations,
-            [deliveryKey]: pinnedGen,
-          },
+          previousRevisionId: latestPrior?.revisionId ?? null,
+          previousGeneration: latestPrior?.generation ?? null,
+          previousGroupRoute: latestPrior?.groupRoute ?? null,
+          retainedGenerations: retained,
+          inFlightDeliveryGenerations: nextInFlight,
           updatedAt: this.nowIso(),
         })
       }
-      const isPrevious = pinnedGen === current.previousGeneration && pinnedGen !== current.activeGeneration
-      return {
-        generation: pinnedGen,
-        revisionId: isPrevious ? (current.previousRevisionId ?? current.activeRevisionId) : current.activeRevisionId,
-        ingressEnabled: current.activeIngressEnabled,
-        groupRoute: isPrevious ? current.previousGroupRoute : current.activeGroupRoute,
-      }
+      return snapshot
     })
   }
 
   /**
-   * Release an in-flight delivery pin and retire retained previous-generation mapping once drained.
+   * Release an in-flight delivery pin and retire any non-active generation snapshots
+   * once no unsettled deliveries remain on those generations.
    *
    * @param tenantId - Target tenant ID.
    * @param deliveryKey - Settled delivery key.
@@ -311,23 +358,41 @@ export class IngressDeploymentRouteStore implements IngressRouteCoordinator {
       const nextInFlight = Object.fromEntries(
         Object.entries(current.inFlightDeliveryGenerations).filter(([key]) => key !== deliveryKey),
       )
-      const stillNeedsPrevious = current.previousGeneration !== null
-        && Object.values(nextInFlight).some(gen => gen === current.previousGeneration)
+      const neededGenerations = new Set<number>([current.activeGeneration, ...Object.values(nextInFlight)])
+      const retained = normalizeRetainedGenerations(current)
+      const nextRetained: Record<string, IngressGenerationSnapshot> = {}
+      for (const [key, snapshot] of Object.entries(retained)) {
+        if (neededGenerations.has(snapshot.generation)) {
+          nextRetained[key] = snapshot
+        }
+      }
+      const latestPrior = latestRetainedNonActiveSnapshot(nextRetained, current.activeGeneration)
       const next: IngressTenantRouteState = {
         ...current,
         inFlightDeliveryGenerations: nextInFlight,
-        ...(stillNeedsPrevious
-          ? {}
-          : {
-            previousRevisionId: null,
-            previousGeneration: null,
-            previousGroupRoute: null,
-          }),
+        retainedGenerations: nextRetained,
+        previousRevisionId: latestPrior?.revisionId ?? null,
+        previousGeneration: latestPrior?.generation ?? null,
+        previousGroupRoute: latestPrior?.groupRoute ?? null,
         updatedAt: this.nowIso(),
       }
       await this.activeRoutes.put(tenantId, next)
       return next
     })
+  }
+
+  /**
+   * Look up a retained generation snapshot for `tenantId` synchronously without falling back to active.
+   *
+   * @param tenantId - Target tenant ID.
+   * @param generation - Deployment generation to inspect.
+   * @returns Exact retained generation snapshot, or undefined when unknown or already retired.
+   */
+  getRetainedGeneration(tenantId: string, generation: number): IngressGenerationSnapshot | undefined {
+    const state = this.activeRoutes.get(tenantId)
+    if (!state) return undefined
+    const retained = normalizeRetainedGenerations(state)
+    return retained[String(generation)]
   }
 
   /**
@@ -382,7 +447,8 @@ export class IngressDeploymentRouteStore implements IngressRouteCoordinator {
 
   /**
    * Resolve the group route applicable to one in-flight or active delivery on `tenantId`,
-   * preserving the retained previous-generation route while an earlier-generation delivery settles.
+   * preserving the exact retained generation route while an earlier-generation delivery settles
+   * and never remapping a tracked delivery to a later generation's route.
    *
    * @param tenantId - Target tenant ID.
    * @param deliveryKey - Canonical ingress delivery key.
@@ -392,8 +458,13 @@ export class IngressDeploymentRouteStore implements IngressRouteCoordinator {
     const state = this.activeRoutes.get(tenantId)
     if (!state) return undefined
     const pinnedGen = state.inFlightDeliveryGenerations[deliveryKey]
-    if (pinnedGen !== undefined && pinnedGen === state.previousGeneration && pinnedGen !== state.activeGeneration) {
-      return state.previousGroupRoute ?? undefined
+    if (pinnedGen !== undefined) {
+      const retained = normalizeRetainedGenerations(state)
+      const snapshot = retained[String(pinnedGen)]
+      if (!snapshot || !snapshot.ingressEnabled || !snapshot.groupRoute?.enabled || snapshot.groupRoute.disabledAt !== null) {
+        return undefined
+      }
+      return snapshot.groupRoute
     }
     if (!state.activeIngressEnabled || !state.activeGroupRoute?.enabled || state.activeGroupRoute.disabledAt !== null) {
       return undefined
@@ -402,7 +473,7 @@ export class IngressDeploymentRouteStore implements IngressRouteCoordinator {
   }
 
   /**
-   * Check whether a Feishu `(appId, chatId)` is any active or previously retained bound group route.
+   * Check whether a Feishu `(appId, chatId)` is any active or retained bound group route.
    *
    * @param appId - Feishu application ID.
    * @param chatId - Candidate chat ID.
@@ -412,6 +483,9 @@ export class IngressDeploymentRouteStore implements IngressRouteCoordinator {
     for (const state of this.listTenantStates()) {
       if (state.activeGroupRoute?.appId === appId && state.activeGroupRoute.chatId === chatId) return true
       if (state.previousGroupRoute?.appId === appId && state.previousGroupRoute.chatId === chatId) return true
+      for (const snapshot of Object.values(state.retainedGenerations)) {
+        if (snapshot.groupRoute?.appId === appId && snapshot.groupRoute.chatId === chatId) return true
+      }
     }
     return false
   }
@@ -514,6 +588,87 @@ export interface RouteIpcServerFaultHooks {
   readonly onAfterCommitBeforeAck?: ((command: IngressRouteCommitCommand) => Promise<void> | void) | undefined
 }
 
+/** Server-side Unix-socket permission and per-tenant group isolation policy for `IngressRouteIpcServer`. */
+export interface RouteIpcSocketServerPolicy {
+  /** POSIX socket mode (`0o600` same-user default; `0o660` for protected per-tenant group directories). */
+  readonly socketMode?: 0o600 | 0o660 | undefined
+  /** Required per-tenant GID on both the parent directory and bound socket when `socketMode === 0o660`. */
+  readonly expectedClientGid?: number | undefined
+}
+
+/** Client-side Unix-socket ownership and ancestor protection policy for `IngressRouteIpcClient`. */
+export interface RouteIpcSocketClientPolicy {
+  /** Canonical protected root containing per-tenant route socket directories (e.g. `/run/dsh-im-routes`). */
+  readonly root: string
+  /** Trusted ingress UID owning the per-tenant directory and route socket. */
+  readonly trustedIngressUid: number
+  /** Expected per-tenant GID granted group access (`0660`) to the route socket. */
+  readonly expectedClientGid: number
+}
+
+/**
+ * Verify that a cross-user ingress route IPC socket sits inside a protected canonical per-tenant
+ * directory owned by the trusted ingress UID and scoped exclusively to the tenant's GID.
+ *
+ * @param socketPath - Configured absolute route IPC socket path.
+ * @param policy - Administrator-configured root, trusted ingress UID, and expected tenant GID.
+ * @returns Completion only when every ancestor and the socket inode satisfy the isolation invariants.
+ */
+export async function verifyRouteIpcSocket(
+  socketPath: string,
+  policy: RouteIpcSocketClientPolicy,
+): Promise<void> {
+  const { root, trustedIngressUid, expectedClientGid } = policy
+  if (
+    !isAbsolute(root)
+    || resolve(root) !== root
+    || root === '/'
+    || !Number.isSafeInteger(trustedIngressUid)
+    || trustedIngressUid < 0
+    || !Number.isSafeInteger(expectedClientGid)
+    || expectedClientGid < 0
+  ) {
+    throw new Error('Route IPC socket verification requires a canonical root, trusted ingress UID, and tenant GID')
+  }
+  const rel = relative(root, socketPath)
+  if (!isAbsolute(socketPath) || resolve(socketPath) !== socketPath || rel === '' || rel.startsWith('..') || isAbsolute(rel)) {
+    throw new Error('Route IPC socket path is outside the protected route socket root')
+  }
+  if (await fs.realpath(socketPath) !== socketPath) {
+    throw new Error('Route IPC socket ancestors must not contain symlinks')
+  }
+  const leafDir = dirname(socketPath)
+  if (leafDir === root) {
+    throw new Error('Route IPC socket must reside inside a per-tenant subdirectory below the protected root')
+  }
+  const leafStat = await fs.lstat(leafDir)
+  if (
+    !leafStat.isDirectory()
+    || leafStat.isSymbolicLink()
+    || leafStat.uid !== trustedIngressUid
+    || leafStat.gid !== expectedClientGid
+    || (leafStat.mode & 0o777) !== 0o750
+  ) {
+    throw new Error('Per-tenant route IPC directory requires trusted ingress ownership, tenant GID, and mode 0750/2750')
+  }
+  for (let current = dirname(leafDir); ; current = dirname(current)) {
+    const dirStat = await fs.lstat(current)
+    if (!dirStat.isDirectory() || dirStat.isSymbolicLink() || dirStat.uid !== 0 || (dirStat.mode & 0o022) !== 0) {
+      throw new Error('Route IPC socket ancestor directories must be root-owned and protected against replacement')
+    }
+    if (current === '/') break
+  }
+  const sockStat = await fs.lstat(socketPath)
+  if (
+    !sockStat.isSocket()
+    || sockStat.uid !== trustedIngressUid
+    || sockStat.gid !== expectedClientGid
+    || (sockStat.mode & 0o777) !== 0o660
+  ) {
+    throw new Error('Route IPC socket requires trusted ingress ownership, tenant GID, and mode 0660')
+  }
+}
+
 /** Typed error distinguishing pre-send, server-refused, and uncertain post-send IPC failures. */
 export class IngressRouteIpcError extends Error {
   /**
@@ -544,42 +699,95 @@ export class IngressRouteIpcServer {
    * @param expectedTenantId - Authorized tenant ID accepted on handshake.
    * @param store - Sole-writer ingress route store.
    * @param faultHooks - Optional test hooks for simulating pre-ack or lost-ack crashes.
+   * @param socketPolicy - Optional POSIX mode and per-tenant GID isolation policy.
    */
   constructor(
     private readonly socketPath: string,
     private readonly expectedTenantId: string,
     private readonly store: IngressDeploymentRouteStore,
     private readonly faultHooks?: RouteIpcServerFaultHooks,
+    private readonly socketPolicy?: RouteIpcSocketServerPolicy,
   ) {}
 
   /**
-   * Bind the Unix domain socket with restrictive `0o600` permissions.
+   * Bind the Unix domain socket, enforce the configured POSIX mode (`0o600` or `0o660`),
+   * and fail closed if parent protection, `chmod`, or resulting socket ownership/mode checks fail.
    *
-   * @returns Completion once listening.
+   * @returns Completion once listening and verified on disk.
    */
   async listen(): Promise<void> {
     if (this.closed) throw new Error('Ingress route IPC server is closed')
     if (this.server) return
-    await fs.rm(this.socketPath, { force: true }).catch(() => undefined)
+    const mode = this.socketPolicy?.socketMode ?? (this.socketPolicy?.expectedClientGid !== undefined ? 0o660 : 0o600)
+    const expectedGid = this.socketPolicy?.expectedClientGid
+    const parentDir = dirname(this.socketPath)
+    const parentStat = await fs.lstat(parentDir)
+    if (!parentStat.isDirectory() || parentStat.isSymbolicLink()) {
+      throw new Error(`Ingress route IPC parent '${parentDir}' must be a real directory`)
+    }
+    if (mode === 0o660) {
+      if ((parentStat.mode & 0o027) !== 0) {
+        throw new Error(
+          `Ingress route IPC parent '${parentDir}' must not be group-writable or world-accessible for mode 0660 (got 0${(parentStat.mode & 0o777).toString(8)})`,
+        )
+      }
+      if (expectedGid !== undefined && parentStat.gid !== expectedGid) {
+        throw new Error(
+          `Ingress route IPC parent '${parentDir}' group mismatch (expected gid ${expectedGid}, got ${parentStat.gid})`,
+        )
+      }
+    }
+    try {
+      const existing = await fs.lstat(this.socketPath)
+      if (!existing.isSocket()) {
+        throw new Error(`Refusing to replace non-socket path '${this.socketPath}' for ingress route IPC`)
+      }
+      await fs.unlink(this.socketPath)
+    } catch (error) {
+      if (!isEnoentError(error)) throw error
+    }
     const server = createServer((socket) => {
       this.attachSocket(socket)
     })
-    await new Promise<void>((resolve, reject) => {
-      server.once('error', reject)
+    await new Promise<void>((resolveListen, rejectListen) => {
+      server.once('error', rejectListen)
       server.once('listening', () => {
-        server.removeListener('error', reject)
-        resolve()
+        server.removeListener('error', rejectListen)
+        resolveListen()
       })
       server.listen(this.socketPath)
     })
-    await fs.chmod(this.socketPath, 0o600).catch(() => undefined)
+    try {
+      await fs.chmod(this.socketPath, mode)
+      const sockStat = await fs.lstat(this.socketPath)
+      if (!sockStat.isSocket() || (sockStat.mode & 0o777) !== mode) {
+        throw new Error(
+          `Ingress route IPC socket mode verification failed (expected 0${mode.toString(8)}, got 0${(sockStat.mode & 0o777).toString(8)})`,
+        )
+      }
+      if (mode === 0o660 && expectedGid !== undefined && sockStat.gid !== expectedGid) {
+        throw new Error(
+          `Ingress route IPC socket group verification failed (expected gid ${expectedGid}, got ${sockStat.gid}); provision parent directory with setgid (2750)`,
+        )
+      }
+    } catch (error) {
+      await new Promise<void>((resolveClose) => {
+        server.close(() => { resolveClose() })
+      })
+      try {
+        await fs.unlink(this.socketPath)
+      } catch (_unlinkError) {
+        // Best-effort cleanup of partially initialized socket before rethrowing verification failure.
+      }
+      throw error
+    }
     this.server = server
   }
 
   /**
-   * Close the listening socket and destroy active connections.
+   * Close the listening socket, destroy active connections, and unlink the socket inode.
    *
-   * @returns Completion once torn down.
+   * @returns Completion once torn down and cleaned up.
    */
   async close(): Promise<void> {
     this.closed = true
@@ -590,11 +798,15 @@ export class IngressRouteIpcServer {
     const server = this.server
     this.server = undefined
     if (server) {
-      await new Promise<void>((resolve) => {
-        server.close(() => { resolve() })
+      await new Promise<void>((resolveClose) => {
+        server.close(() => { resolveClose() })
       })
     }
-    await fs.rm(this.socketPath, { force: true }).catch(() => undefined)
+    try {
+      await fs.unlink(this.socketPath)
+    } catch (error) {
+      if (!isEnoentError(error)) throw error
+    }
   }
 
   private attachSocket(socket: Socket): void {
@@ -727,11 +939,13 @@ export class IngressRouteIpcClient implements IngressRouteCoordinator {
    * @param socketPath - Permissioned ingress route IPC Unix socket path.
    * @param tenantId - Tenant identity authenticated during handshake.
    * @param timeoutMs - Per-command timeout in milliseconds.
+   * @param socketPolicy - Optional filesystem authentication policy verifying ingress ownership and tenant GID.
    */
   constructor(
     private readonly socketPath: string,
     private readonly tenantId: string,
     private readonly timeoutMs = 5_000,
+    private readonly socketPolicy?: RouteIpcSocketClientPolicy,
   ) {}
 
   /**
@@ -784,8 +998,18 @@ export class IngressRouteIpcClient implements IngressRouteCoordinator {
     }
   }
 
-  private roundTrip(request: z.infer<typeof routeIpcRequestSchema>): Promise<z.infer<typeof routeIpcResponseSchema>> {
-    return new Promise((resolve, reject) => {
+  private async roundTrip(request: z.infer<typeof routeIpcRequestSchema>): Promise<z.infer<typeof routeIpcResponseSchema>> {
+    if (this.socketPolicy !== undefined) {
+      try {
+        await verifyRouteIpcSocket(this.socketPath, this.socketPolicy)
+      } catch (error) {
+        throw new IngressRouteIpcError(
+          'before_send',
+          error instanceof Error ? error.message : 'Ingress route IPC socket verification failed',
+        )
+      }
+    }
+    return new Promise((resolvePromise, reject) => {
       let settled = false
       const socket = createConnection(this.socketPath)
       const buffer = new NdjsonLineBuffer(MAX_FRAME_BYTES)
@@ -799,7 +1023,7 @@ export class IngressRouteIpcClient implements IngressRouteCoordinator {
         clearTimeout(timer)
         socket.destroy()
         if (error) reject(error)
-        else if (response) resolve(response)
+        else if (response) resolvePromise(response)
       }
 
       const timer = setTimeout(() => {
@@ -876,4 +1100,53 @@ function writeFrame(socket: Socket, frame: unknown): void {
   if (!socket.destroyed && socket.writable) {
     socket.write(`${JSON.stringify(frame)}\n`)
   }
+}
+
+function isEnoentError(error: unknown): boolean {
+  return typeof error === 'object' && error !== null && 'code' in error && error.code === 'ENOENT'
+}
+
+function normalizeRetainedGenerations(
+  state: IngressTenantRouteState | undefined,
+): Record<string, IngressGenerationSnapshot> {
+  const result: Record<string, IngressGenerationSnapshot> = {}
+  if (!state) return result
+  for (const [key, snapshot] of Object.entries(state.retainedGenerations)) {
+    result[key] = snapshot
+  }
+  if (!Object.prototype.hasOwnProperty.call(result, String(state.activeGeneration))) {
+    result[String(state.activeGeneration)] = {
+      generation: state.activeGeneration,
+      revisionId: state.activeRevisionId,
+      ingressEnabled: state.activeIngressEnabled,
+      groupRoute: state.activeGroupRoute,
+    }
+  }
+  if (
+    state.previousGeneration !== null
+    && state.previousRevisionId !== null
+    && !Object.prototype.hasOwnProperty.call(result, String(state.previousGeneration))
+  ) {
+    result[String(state.previousGeneration)] = {
+      generation: state.previousGeneration,
+      revisionId: state.previousRevisionId,
+      ingressEnabled: state.activeIngressEnabled,
+      groupRoute: state.previousGroupRoute,
+    }
+  }
+  return result
+}
+
+function latestRetainedNonActiveSnapshot(
+  retained: Readonly<Record<string, IngressGenerationSnapshot>>,
+  activeGeneration: number,
+): IngressGenerationSnapshot | undefined {
+  let latest: IngressGenerationSnapshot | undefined
+  for (const snapshot of Object.values(retained)) {
+    if (snapshot.generation === activeGeneration) continue
+    if (latest === undefined || snapshot.generation > latest.generation) {
+      latest = snapshot
+    }
+  }
+  return latest
 }
