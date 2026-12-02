@@ -248,7 +248,7 @@ describe('Stage 0 artifact inspector', () => {
     expect(isDesktopOperationPlatform('darwin', 'arm64')).toBe(true)
     expect(isDesktopOperationPlatform('win32', 'x64')).toBe(false)
     expect(isDesktopOperationPlatform('darwin', 'x64')).toBe(false)
-    expect(DesktopOperationConfig({})).toEqual({
+    expect(DesktopOperationConfig()).toEqual({
       appDataDirectory: '',
       assetDirectory: '',
       statusTimeoutMs: 5000,

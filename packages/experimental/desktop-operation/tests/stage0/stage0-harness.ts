@@ -774,10 +774,10 @@ function collectAgentDesktopNodes(root: unknown, out: JsonObject[] = []): JsonOb
 interface CuaElementNode {
   readonly element_token: string
   readonly role: string
-  readonly label?: string
-  readonly title?: string
-  readonly description?: string
-  readonly identifier?: string
+  readonly label: string | undefined
+  readonly title: string | undefined
+  readonly description: string | undefined
+  readonly identifier: string | undefined
 }
 
 function parseCuaElements(structured: JsonObject | undefined): CuaElementNode[] {
