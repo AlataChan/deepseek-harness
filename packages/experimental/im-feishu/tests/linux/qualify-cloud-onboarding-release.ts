@@ -451,12 +451,12 @@ try {
     'sshd -t',
     'systemctl enable --now ssh || /usr/sbin/sshd',
   ].join('\n'))
-  await docker(['cp', join(temporary, 'deploy-expired.authorized_keys'), `${container}:/tmp/deploy-expired.authorized_keys`])
+  await docker(['cp', join(temporary, 'deploy-expired.authorized_keys'), `${container}:/var/tmp/it-intake/deploy-expired.authorized_keys`])
   await docker(['cp', join(temporary, 'verify.authorized_keys'), `${container}:/home/octopus-verify/.ssh/authorized_keys`])
   await inside('bash', '-c', [
     'set -euo pipefail',
-    'cat /tmp/deploy-expired.authorized_keys >> /home/octopus-deploy/.ssh/authorized_keys',
-    'rm -f /tmp/deploy-expired.authorized_keys',
+    'cat /var/tmp/it-intake/deploy-expired.authorized_keys >> /home/octopus-deploy/.ssh/authorized_keys',
+    'rm -f /var/tmp/it-intake/deploy-expired.authorized_keys',
     'chown "$(id -u octopus-deploy):$(id -g octopus-deploy)" /home/octopus-deploy/.ssh/authorized_keys',
     'chmod 0600 /home/octopus-deploy/.ssh/authorized_keys',
     'chown octopus-verify:dsh-im-admin /home/octopus-verify/.ssh/authorized_keys',
