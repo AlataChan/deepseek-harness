@@ -320,9 +320,15 @@ $fg.StartPosition = "Manual"
 $fg.Location = New-Object System.Drawing.Point(480, 80)
 $fg.TopMost = $true
 
+Add-Type 'using System; using System.Runtime.InteropServices; public static class FixtureWindow { [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hwnd, int command); [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hwnd); }'
 $bg.Show()
 $fg.Show()
+# A hidden PowerShell startup can suppress the first top-level ShowWindow.
+[void][FixtureWindow]::ShowWindow($bg.Handle, 4)
 $fg.Activate()
+if (-not [FixtureWindow]::IsWindowVisible($bg.Handle) -or -not [FixtureWindow]::IsWindowVisible($fg.Handle)) {
+  throw "Both WinForms fixture windows must be visible"
+}
 
 @{ pid = $PID; bgHandle = [int64]$bg.Handle; fgHandle = [int64]$fg.Handle } | ConvertTo-Json -Compress | Set-Content -Path ${JSON.stringify(readyFile)}
 
