@@ -1,304 +1,44 @@
-name: Desktop Windows EXE
-
-# Manual, release-adjacent packaging lane: builds the NSIS installer on a
-# GitHub-hosted Windows runner, installs it silently, runs the Windows
-# readiness gate against the INSTALLED tree, and uploads the artifact. It is
-# not part of the pull-request check panel. The crate cannot be cross-compiled
-# from macOS (MSVC/WebView2/NSIS), and PyInstaller cannot cross-compile the
-# ask-knowledge sidecar, so this runner is the only Windows build host.
-
+name: Verify Windows installer from run 47057662842
 on:
   push:
-    branches:
-      - 'ci/desktop-windows/**'
-  workflow_dispatch:
-    inputs:
-      build_mode:
-        description: Internal testing or signed public artifact
-        type: choice
-        options: [internal, public]
-        default: internal
-
+    branches: ['ci/desktop-windows/fixture-47057662842']
 permissions:
   contents: read
-
-concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
-
-env:
-  DSH_DESKTOP_BUILD_MODE: ${{ inputs.build_mode || 'internal' }}
-  DSH_BUILD_ARTIFACT_NAME: octopus_DSH_Setup-${{ github.run_id }}-${{ github.run_attempt }}
-  DSH_BUILD_WORKFLOW: .github/workflows/desktop-windows.yml
-  DSH_WINDOWS_CERTIFICATE_THUMBPRINT: ${{ secrets.DSH_WINDOWS_CERTIFICATE_THUMBPRINT }}
-  DSH_WINDOWS_PUBLISHER: ${{ vars.DSH_WINDOWS_PUBLISHER }}
-  PRIMARY_NODE_VERSION: '24'
-  NODE_OPTIONS: '--max-old-space-size=12288'
-  RAYON_NUM_THREADS: '2'
-  # CI runs must never report to the production telemetry endpoint baked into
-  # apps/cli/cordis.yml (AppCLIEntry disables the row when set).
-  DSH_TELEMETRY_DISABLED: '1'
-
 jobs:
-  build-exe:
+  verify-cached:
     runs-on: windows-2025
-    environment: ${{ inputs.build_mode == 'public' && 'desktop-signing' || 'desktop-internal' }}
-    # Cold builds plus full NSIS upgrade controls must reach installed qualification.
-    timeout-minutes: 90
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           persist-credentials: false
-      - name: Enable Developer Mode (symlink support)
-        shell: pwsh
-        run: >-
-          reg add "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\AppModelUnlock"
-          /t REG_DWORD /f /v "AllowDevelopmentWithoutDevLicense" /d "1"
-      - uses: pnpm/action-setup@f40ffcd9367d9f12939873eb1018b921a783ffaa # v4
-        with:
-          dest: ${{ runner.temp }}/setup-pnpm-js-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}
-      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
-        with:
-          node-version: ${{ env.PRIMARY_NODE_VERSION }}
-      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
-        with:
-          python-version: '3.12'
-          # The frozen sidecar's dependency pins live in that script.
-          cache: pip
-          cache-dependency-path: scripts/build-kb-sidecar.mjs
-      - name: Check native Windows knowledge migration durability
-        shell: pwsh
-        env:
-          PYTHONIOENCODING: cp1252
-        run: |
-          python packages/experimental/desktop-ask-knowledge/tests/source-migration-controls.py
-          if ($LASTEXITCODE -ne 0) { throw "Knowledge migration durability controls failed" }
-      - name: Verify Rust stable toolchain
-        shell: pwsh
-        run: |
-          rustc --version
-          cargo --version
-      - name: Configure pnpm store path
-        id: pnpm-store
-        shell: pwsh
-        run: |
-          $store = pnpm store path --silent
-          "path=$store" >> $env:GITHUB_OUTPUT
-      - name: Restore pnpm store
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
-        with:
-          path: ${{ steps.pnpm-store.outputs.path }}
-          key: ${{ runner.os }}-node-${{ env.PRIMARY_NODE_VERSION }}-pnpm-${{ hashFiles('pnpm-lock.yaml') }}
-          restore-keys: |
-            ${{ runner.os }}-node-${{ env.PRIMARY_NODE_VERSION }}-pnpm-
-      - name: Restore cargo registry caches
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-          key: desktop-windows-cargo-${{ hashFiles('apps/desktop/src-tauri/Cargo.lock') }}
-          restore-keys: |
-            desktop-windows-cargo-
-      # Restore/save split so a failed build still keeps the expensive target
-      # tree for the next iteration (a plain cache action saves only on success).
-      - name: Restore Tauri build cache
-        id: tauri-target
-        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
         with:
           path: apps/desktop/src-tauri/target
-          key: desktop-windows-target-production-${{ hashFiles('apps/desktop/src-tauri/Cargo.lock', 'apps/desktop/src-tauri/src/**', 'apps/desktop/src-tauri/build.rs', 'apps/desktop/src-tauri/tauri*.json') }}
-          restore-keys: |
-            desktop-windows-target-
-      - name: Restore Tauri toolchain cache (NSIS)
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+          key: desktop-windows-target-production-8b86f9b2e38104af5b5122813c8c3f23e361b12f8e6ec55164b5616bc19e2506
+          fail-on-cache-miss: true
+      - name: Install original NSIS exe and verify source identity
+        shell: pwsh
+        run: |
+          $files = @(Get-ChildItem apps/desktop/src-tauri/target/release/bundle/nsis -Filter '*-setup.exe')
+          if ($files.Count -ne 1) { throw 'Expected one original NSIS installer' }
+          New-Item -Type Directory diagnostics
+          Copy-Item $files[0].FullName diagnostics/octopus_DSH_Setup.exe
+          $p = Start-Process diagnostics/octopus_DSH_Setup.exe -ArgumentList '/S','/D=D:\octo-dsh' -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "Installer failed with $($p.ExitCode)" }
+          $info = Get-Content D:\octo-dsh\resources\build-info.json -Raw | ConvertFrom-Json
+          if ($info.release.commit -cne '51277f267e0d6bb8cfd83cd5ad548ca9a2abfeb7' -or $info.sourceState.modifiedAtBuild -ne $false -or $info.sourceState.modifiedAtPackaging -ne $false) { throw 'Unexpected installed identity' }
+          Copy-Item D:\octo-dsh\resources\build-info.json diagnostics/
+          $hash = (Get-FileHash diagnostics/octopus_DSH_Setup.exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  octopus_DSH_Setup.exe" | Set-Content -Encoding ascii diagnostics/octopus_DSH_Setup.exe.sha256
+      - name: Retain original internal build for failure diagnosis
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          path: ~/AppData/Local/tauri
-          key: desktop-windows-tauri-tools-2.11.4
-      - name: Install (immutable)
-        shell: pwsh
-        # See 2026-08-30-windows-refs-store-block-clone-install for the
-        # ReFS block-clone rationale; detect the workspace filesystem and
-        # pass --package-import-method=clone only on ReFS.
-        run: >-
-          $drive = (Split-Path -Qualifier $env:GITHUB_WORKSPACE).TrimEnd(':');
-          $fs = (Get-Volume -DriveLetter $drive).FileSystem;
-          if ($fs -eq 'ReFS') {
-            corepack pnpm install --frozen-lockfile --package-import-method=clone
-          } else {
-            pnpm install --frozen-lockfile
-          }
-      - name: Import public Windows signing certificate
-        if: inputs.build_mode == 'public'
-        shell: pwsh
-        env:
-          CERTIFICATE_BASE64: ${{ secrets.DSH_WINDOWS_CERTIFICATE_BASE64 }}
-          CERTIFICATE_PASSWORD: ${{ secrets.DSH_WINDOWS_CERTIFICATE_PASSWORD }}
-        run: |
-          if (-not $env:CERTIFICATE_BASE64 -or -not $env:CERTIFICATE_PASSWORD) { throw 'Missing Windows signing certificate credentials' }
-          $certificatePath = Join-Path $env:RUNNER_TEMP 'desktop-signing.pfx'
-          try {
-            [IO.File]::WriteAllBytes($certificatePath, [Convert]::FromBase64String($env:CERTIFICATE_BASE64))
-            $password = ConvertTo-SecureString $env:CERTIFICATE_PASSWORD -AsPlainText -Force
-            $certificates = @(Import-PfxCertificate -FilePath $certificatePath -CertStoreLocation Cert:\CurrentUser\My -Password $password)
-            $matching = @($certificates | Where-Object { $_.HasPrivateKey -and $_.Thumbprint -eq $env:DSH_WINDOWS_CERTIFICATE_THUMBPRINT })
-            if ($matching.Count -ne 1) { throw 'Imported certificate does not match the configured signing identity' }
-          } finally { Remove-Item $certificatePath -Force -ErrorAction SilentlyContinue }
-      - name: Check public signing prerequisites
-        shell: pwsh
-        run: node --import tsx/esm scripts/verify-desktop-release.ts preflight $env:DSH_DESKTOP_BUILD_MODE windows-x64
-      - name: Verify desktop release decisions and native unsigned refusal
-        shell: pwsh
-        run: |
-          pnpm exec vitest run scripts/desktop-release-manifest.spec.ts scripts/verify-desktop-release.spec.ts scripts/desktop-release-publish.spec.ts scripts/desktop-release-github.spec.ts --maxWorkers=2
-          if ($LASTEXITCODE -ne 0) { throw "Desktop release controls failed" }
-      - name: Build workspace libraries and clients
-        shell: pwsh
-        run: pnpm run build
-      - name: Build the Windows installer
-        shell: pwsh
-        run: node scripts/build-exe.mjs
-      - name: Test canonical Windows paths through the Rust launcher
-        shell: pwsh
-        run: |
-          cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml --lib runtime::tests::resolve_installed_runtime_passes_separated_argv
-          if ($LASTEXITCODE -ne 0) { throw "Rust runtime launch regression failed" }
-          cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml --lib carrier::tests::forwards_records_in_arrival_order_without_inspecting_fields
-          if ($LASTEXITCODE -ne 0) { throw "Rust companion launch regression failed" }
-          cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml --lib spec_tests::every_desktop_child_process_hides_its_console
-          if ($LASTEXITCODE -ne 0) { throw "Rust console-window regression failed" }
-          cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml --lib app::tests::
-          if ($LASTEXITCODE -ne 0) { throw "Rust payload seed regression failed" }
-          cargo build --manifest-path apps/desktop/src-tauri/Cargo.toml --features harness --bin carrier-harness
-          if ($LASTEXITCODE -ne 0) { throw "Rust carrier harness build failed" }
-      - name: Install the EXE silently
-        shell: pwsh
-        run: |
-          # NSIS is not long-path aware and the payload reaches deep into
-          # resources\harness\node_modules, so the install root stays short.
-          $install = 'D:\octo-dsh'
-          $setups = @(Get-ChildItem (Join-Path $env:GITHUB_WORKSPACE 'dist') -Filter '*.exe')
-          if ($setups.Count -ne 1) { throw 'Expected one installer artifact' }
-          $setup = $setups[0].FullName
-          Write-Output "Installing $setup into $install"
-          # `&` does not wait for a GUI-subsystem installer and leaves
-          # $LASTEXITCODE unset; Start-Process -Wait owns the exit code.
-          $proc = Start-Process -FilePath $setup -ArgumentList '/S', "/D=$install" -Wait -PassThru
-          Write-Output "Installer exit code: $($proc.ExitCode)"
-          if (-not (Test-Path (Join-Path $install 'resources'))) {
-            Write-Output '::group::Silent install diagnostics'
-            if (Test-Path $setup) {
-              Write-Output "Installer: $setup ($((Get-Item $setup).Length) bytes)"
-            } else {
-              Write-Output "Installer missing: $setup"
-            }
-            Write-Output "Install root exists: $(Test-Path $install)"
-            if (Test-Path $install) {
-              Get-ChildItem -Force $install | Out-String | Write-Output
-            } else {
-              Write-Output "Install root missing; listing its parent:"
-              Get-ChildItem -Force (Split-Path -Parent $install) | Out-String | Write-Output
-            }
-            Write-Output '::endgroup::'
-            throw "silent install produced no resources tree under $install (exit code $($proc.ExitCode))"
-          }
-          if ($proc.ExitCode -ne 0) {
-            throw "Installer returned unexpected exit $($proc.ExitCode); readiness cannot qualify a failed installation"
-          }
-      - name: Run the Windows readiness gate
-        shell: pwsh
-        run: node scripts/verify-desktop-exe.mjs D:\octo-dsh
-      - name: Verify native Win32 Job containment, Cua staging, and hygiene unit specs
-        shell: pwsh
-        run: |
-          pnpm exec vitest run packages/experimental/desktop-operation/tests/win32-containment.spec.ts scripts/stage-cua-driver-assets.spec.ts scripts/verify-desktop-cua-hygiene.spec.ts --maxWorkers=2
-          if ($LASTEXITCODE -ne 0) { throw "Win32 containment or Cua staging specs failed" }
-      - name: Verify readiness gate rejects banned cua-perception / AGPL-3.0 artifacts
-        shell: pwsh
-        run: |
-          $negRoot = 'D:\octo-neg'
-          Remove-Item $negRoot -Recurse -Force -ErrorAction SilentlyContinue
-          try {
-            Copy-Item 'D:\octo-dsh' $negRoot -Recurse
-            $badPkg = Join-Path $negRoot 'resources\profile-plugins\cua-perception'
-            New-Item -ItemType Directory -Force -Path $badPkg | Out-Null
-            Set-Content -Path (Join-Path $badPkg 'package.json') -Value '{"name":"cua-perception","version":"0.1.0","license":"AGPL-3.0-only"}'
-            node scripts/verify-desktop-exe.mjs $negRoot
-            $negExit = $LASTEXITCODE
-            if ($negExit -eq 0) { throw "verify-desktop-exe.mjs unexpectedly accepted cua-perception / AGPL-3.0-only" }
-            Write-Output "Verified: verify-desktop-exe.mjs rejected cua-perception / AGPL-3.0-only (exit $negExit)"
-          } finally {
-            Remove-Item $negRoot -Recurse -Force -ErrorAction SilentlyContinue
-          }
-          $global:LASTEXITCODE = 0
-          exit 0
-      - name: Verify installed Windows Cua desktop-operation workflows and UIPI containment
-        shell: pwsh
-        run: |
-          node scripts/verify-desktop-operation-windows.mjs D:\octo-dsh
-          if ($LASTEXITCODE -ne 0) { throw "Installed Windows Cua desktop-operation verification failed" }
-      - name: Verify installed IM settings without platform calls
-        shell: pwsh
-        run: node scripts/verify-desktop-im-installed-flows.mjs D:\octo-dsh
-
-      - name: Verify installed Ask Knowledge public flows with a legacy code page
-        shell: pwsh
-        env:
-          PYTHONIOENCODING: cp1252
-        run: |
-          & 'D:\octo-dsh\resources\node.exe' scripts/verify-ask-knowledge-installed-host.mjs 'D:\octo-dsh\resources'
-          if ($LASTEXITCODE -ne 0) { throw "Installed Ask Knowledge acceptance failed" }
-      - name: Verify native Windows installer upgrade recovery
-        shell: pwsh
-        run: ./scripts/tests/desktop-installer-upgrade.ps1 -NodePath apps/desktop/src-tauri/resources/node.exe
-      - name: Verify publication refuses unqualified candidates before execution
-        shell: pwsh
-        run: ./scripts/tests/desktop-publication-guard.ps1
-      - name: Upload the installer
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with:
-          name: ${{ env.DSH_BUILD_ARTIFACT_NAME }}
-          path: |
-            dist/*.exe
-            dist/*.exe.release.json
+          name: diagnostic-only-windows-51277f267e
+          path: diagnostics/*
+          retention-days: 2
           if-no-files-found: error
-      - name: Verify NSIS installer compressed Cua byte delta (<= 15 MB)
-        if: inputs.build_mode != 'public'
+      - name: Verify installed Cua
         shell: pwsh
         run: |
-          $candidateExe = (Get-Item 'dist\octopus_DSH_Setup.exe').FullName
-          $candidateBytes = (Get-Item $candidateExe).Length
-          $nativeDir = 'apps\desktop\src-tauri\resources\profile-plugins\@deepseek-ai\dsh-experimental-desktop-operation\native'
-          foreach ($entry in @('cua-driver.exe', 'desktop-operation-win32-launcher.exe', 'CUA_LICENSE', 'CUA_PIN.json', 'skills\cua-driver')) {
-            $p = Join-Path $nativeDir $entry
-            if (Test-Path $p) { Remove-Item $p -Recurse -Force }
-          }
-          $nsisDir = 'apps\desktop\src-tauri\target\release\bundle\nsis'
-          Remove-Item $nsisDir -Recurse -Force -ErrorAction SilentlyContinue
-          Push-Location 'apps\desktop\src-tauri'
-          try {
-            pnpm dlx @tauri-apps/cli@2.11.4 build --bundles nsis
-            if ($LASTEXITCODE -ne 0) { throw "Baseline NSIS repack failed" }
-          } finally {
-            Pop-Location
-          }
-          $baseSetup = @(Get-ChildItem $nsisDir -Filter '*-setup.exe')[0]
-          if (-not $baseSetup) { throw "Baseline NSIS setup exe missing" }
-          $baselineBytes = $baseSetup.Length
-          Write-Output "Windows NSIS baseline bytes: $baselineBytes, candidate bytes: $candidateBytes, delta: $($candidateBytes - $baselineBytes)"
-          node scripts/verify-desktop-cua-hygiene.mjs --installer $candidateExe --baseline-bytes $baselineBytes
-          if ($LASTEXITCODE -ne 0) { throw "Windows NSIS installer Cua size delta gate failed" }
-      - name: Save Tauri build cache
-        if: always() && steps.tauri-target.outputs.cache-hit != 'true'
-        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
-        with:
-          path: apps/desktop/src-tauri/target
-          key: ${{ steps.tauri-target.outputs.cache-primary-key }}
-      - name: Remove public Windows signing certificate
-        if: always() && inputs.build_mode == 'public'
-        shell: pwsh
-        run: |
-          if ($env:DSH_WINDOWS_CERTIFICATE_THUMBPRINT) {
-            $certificate = "Cert:\CurrentUser\My\$env:DSH_WINDOWS_CERTIFICATE_THUMBPRINT"
-            if (Test-Path $certificate) { Remove-Item $certificate -DeleteKey -Force }
-          }
+          & D:\octo-dsh\resources\node.exe scripts/verify-desktop-operation-windows.mjs D:\octo-dsh
+          exit $LASTEXITCODE
