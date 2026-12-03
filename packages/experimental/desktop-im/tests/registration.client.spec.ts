@@ -5,6 +5,7 @@ import { LocaleRuntime } from '@deepseek-ai/dsh-client-locale/client'
 import { resolveSlotLabel } from '@deepseek-ai/dsh-client-ui-slots'
 import { apply, inject } from '../src/client/index.ts'
 import type { CloudEntitySlotInjected } from '../src/client/CloudEntitySlotActions.tsx'
+import type { CloudPublishDraft } from '../src/cloud-publish-schema.ts'
 
 function isEntitySlotInjected(
   value: Record<string, unknown>,
@@ -147,22 +148,22 @@ it('wires employee and standing-team publish slots to typed desktopIm/getCloudOr
 
     for (const [entry, draft] of [
       [empEntry!, {
-        sourceKind: 'employee' as const,
+        sourceKind: 'employee',
         sourceId: 'emp-river',
         sourceName: '巡河专员',
         selectedRelativePaths: [],
-        audienceScope: 'narrow' as const,
+        audienceScope: 'narrow',
         savedAt: '2026-12-02T00:00:00.000Z',
       }],
       [teamEntry!, {
-        sourceKind: 'standing_team' as const,
+        sourceKind: 'standing_team',
         sourceId: 'team-doc',
         sourceName: '公文团队',
         selectedRelativePaths: [],
-        audienceScope: 'narrow' as const,
+        audienceScope: 'narrow',
         savedAt: '2026-12-02T00:00:00.000Z',
       }],
-    ] as const) {
+    ] satisfies Array<[typeof empEntry | typeof teamEntry, CloudPublishDraft]>) {
       const injected = entry.inject!()
       expect(isEntitySlotInjected(injected)).toBe(true)
       if (!isEntitySlotInjected(injected)) throw new Error('Missing entity slot operations')
