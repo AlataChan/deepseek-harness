@@ -84,6 +84,9 @@ export function apply(ctx: Context): void {
     try { const row = snapshotSchema.parse(await call(`desktopIm/${method}`, args)); notices.show(success); return row }
     catch (error) { notices.show('failed'); throw error }
   }
+  const getOrgStatus = async (signal?: AbortSignal) => cloudOrgConnectionSummarySchema.parse(
+    await call('desktopIm/getCloudOrgConnectionStatus', {}, signal),
+  )
   const cloudActions: ResidentCloudActions = {
     pickDirectory: async () => {
       try { return await ctx.uiWorkspace.pickDirectory() }
@@ -134,9 +137,7 @@ export function apply(ctx: Context): void {
     ),
     broker: createWindowNativeAdminBroker(),
     org: {
-      getOrgStatus: async signal => cloudOrgConnectionSummarySchema.parse(
-        await call('desktopIm/getCloudOrgConnectionStatus', {}, signal),
-      ),
+      getOrgStatus,
       inspectInvite: async input => cloudInviteInspectResultSchema.parse(
         await call('desktopIm/inspectCloudInvite', { input }),
       ),
@@ -220,9 +221,7 @@ export function apply(ctx: Context): void {
     cloud: cloudActions,
   }
   const entitySlotInjected: CloudEntitySlotInjected = {
-    getOrgStatus: async signal => cloudOrgConnectionSummarySchema.parse(
-      await call('desktopIm/getCloudOrgStatus', {}, signal),
-    ),
+    getOrgStatus,
     listRequests: async () => cloudPublicationInboxResultSchema.parse(
       await call('desktopIm/listCloudPublicationRequests', {}),
     ),

@@ -7,6 +7,7 @@
  * native broker confirmation binding, host-key mismatch stop, and fail-closed isolation.
  */
 
+import { useState } from 'react'
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { ResidentPublishPanel, type ResidentCloudActions } from '../src/client/ResidentPublishPanel.tsx'
@@ -823,5 +824,309 @@ describe('Desktop v2 Cloud Onboarding, Interactive File Picker, Audience Guard, 
     await waitFor(() => expect(savedDrafts.length).toBe(2))
     expect(savedDrafts[1]).toMatchObject({ sourceKind: 'standing_team', sourceId: 'team-doc', sourceName: '公文团队' })
     teamView.unmount()
+  })
+
+  it('opens Settings -> IM on the right tab across expanded en/zh sidebars for connected member/admin and disconnected flows', async () => {
+    function makeSlotShellActions(initialOrg: CloudOrgConnectionSummary) {
+      const { actions } = makeFixture({ isolated: true, withSession: true })
+      let liveOrg: CloudOrgConnectionSummary = { ...initialOrg }
+      const candidates: PublishCandidate[] = [
+        {
+          kind: 'employee',
+          id: 'emp-river',
+          name: 'River Steward',
+          description: 'River inspection profile',
+          revision: 1,
+          rosterTemplate: null,
+          rosterSupported: true,
+          seatCount: 1,
+          seats: [{
+            seatId: 'lead',
+            name: 'River Steward',
+            role: 'lead',
+            responsibility: 'Inspect river notes',
+            modelRoute: { provider: 'deepseek-official', model: 'deepseek-chat' },
+            hasLocalOnlyCapabilities: false,
+            localOnlyDependencies: [],
+          }],
+        },
+        {
+          kind: 'standing_team',
+          id: 'team-doc',
+          name: '公文团队',
+          description: '公文协作团队',
+          revision: 2,
+          rosterTemplate: 'document',
+          rosterSupported: true,
+          seatCount: 1,
+          seats: [{
+            seatId: 'lead',
+            name: '主笔',
+            role: 'lead',
+            responsibility: '起草公文',
+            modelRoute: { provider: 'deepseek-official', model: 'deepseek-chat' },
+            hasLocalOnlyCapabilities: false,
+            localOnlyDependencies: [],
+          }],
+        },
+      ]
+      const shellActions: ResidentCloudActions = {
+        ...actions,
+        listCandidates: vi.fn(async () => candidates),
+        org: {
+          ...actions.org!,
+          getOrgStatus: vi.fn(async () => liveOrg),
+        },
+      }
+      const saveDraft = vi.fn(async (draft: CloudOrgConnectionSummary['draft']) => {
+        liveOrg = { ...liveOrg, draft }
+        return liveOrg
+      })
+      return { shellActions, saveDraft }
+    }
+
+    function ExpandedSidebarShell({
+      locale,
+      settingsLabel,
+      generalLabel,
+      imNavLabel,
+      nativeDecoySpy,
+      shellActions,
+      t,
+      children,
+    }: {
+      locale: 'en' | 'zh'
+      settingsLabel: string
+      generalLabel: string
+      imNavLabel: string
+      nativeDecoySpy: () => void
+      shellActions: ResidentCloudActions
+      t: (key: ImLocaleKey) => string
+      children: React.ReactNode
+    }) {
+      const [settingsOpen, setSettingsOpen] = useState(false)
+      const [section, setSection] = useState<'general' | 'desktop-im'>('general')
+      return (
+        <div data-locale={locale}>
+          <button
+            type="button"
+            data-testid="desktop-settings-open"
+            className="dsh-settings-open"
+            onClick={nativeDecoySpy}
+          >
+            {settingsLabel}
+          </button>
+          <aside>
+            <button
+              type="button"
+              aria-label={settingsLabel}
+              aria-haspopup="dialog"
+              aria-expanded={settingsOpen}
+              onClick={() => setSettingsOpen(true)}
+            >
+              <span>{settingsLabel}</span>
+            </button>
+          </aside>
+          <div role="dialog" aria-label="Assistant Details">
+            {children}
+          </div>
+          {settingsOpen && (
+            <div data-shortcut-modal="settings" role="dialog" aria-modal="true">
+              <nav>
+                <button
+                  type="button"
+                  aria-current={section === 'general' ? 'true' : undefined}
+                  onClick={() => setSection('general')}
+                >
+                  {generalLabel}
+                </button>
+                <button
+                  type="button"
+                  aria-current={section === 'desktop-im' ? 'true' : undefined}
+                  onClick={() => setSection('desktop-im')}
+                >
+                  {imNavLabel}
+                </button>
+              </nav>
+              {section === 'desktop-im' && <ResidentPublishPanel actions={shellActions} t={t} />}
+            </div>
+          )}
+        </div>
+      )
+    }
+
+    const baseFixture = makeFixture({ isolated: true, withSession: true })
+    const sampleReq = (await baseFixture.actions.inbox!.listRequests()).requests[0]!
+    const baseOrg = await baseFixture.actions.org!.getOrgStatus()
+
+    // Case 1: Expanded English sidebar + connected member + pending request -> Review tab preselected on employee.
+    const tEn = (key: ImLocaleKey) => en[key]
+    const enDecoySpy = vi.fn()
+    const memberConnectedOrg: CloudOrgConnectionSummary = {
+      ...baseOrg,
+      connected: true,
+      organizationName: 'Green River NGO',
+      memberId: 'mem-bob',
+      displayName: 'Bob',
+      role: 'member',
+      authorizedProjects: ['proj-river'],
+      draft: null,
+    }
+    const { shellActions: memberActions, saveDraft: memberSaveDraft } = makeSlotShellActions(memberConnectedOrg)
+    const enView = render(
+      <ExpandedSidebarShell
+        locale="en"
+        settingsLabel="Settings"
+        generalLabel="General"
+        imNavLabel={en.nav}
+        nativeDecoySpy={enDecoySpy}
+        shellActions={memberActions}
+        t={tEn}
+      >
+        <EmployeeCloudPublishSlot
+          profileId="emp-river"
+          profileName="River Steward"
+          revision={1}
+          getOrgStatus={memberActions.org!.getOrgStatus}
+          listRequests={vi.fn(async () => ({
+            tenantId: 'tenant-eco',
+            organizationName: 'Green River NGO',
+            isHostAdmin: false,
+            pendingCount: 1,
+            totalCount: 1,
+            requests: [{ ...sampleReq, targetId: 'emp-river', status: 'pending' as const }],
+          }))}
+          saveDraft={memberSaveDraft}
+          t={tEn}
+        />
+      </ExpandedSidebarShell>,
+    )
+
+    await waitFor(() => expect(screen.getByTestId('cloud-slot-status-pending').textContent).toBe(en.cloudSlotBadgePending))
+    const empBtn = screen.getByTestId('cloud-slot-publish-employee-emp-river')
+    expect(empBtn.textContent).toBe(en.cloudSlotRequestPublish)
+    expect(empBtn.textContent).not.toBe(en.cloudSlotPublishToCloud)
+
+    fireEvent.click(empBtn)
+    await waitFor(() => {
+      const dialog = document.querySelector('[data-shortcut-modal="settings"]')
+      expect(dialog).toBeTruthy()
+      expect(dialog?.querySelector('nav button[aria-current="true"]')?.textContent).toBe(en.nav)
+      expect(screen.getByTestId('cloud-tab-review').getAttribute('aria-selected')).toBe('true')
+      expect(screen.getByTestId('cloud-release-review-form')).toBeTruthy()
+      expect((screen.getByTestId('review-candidate-select') as HTMLSelectElement).value).toBe('employee:emp-river')
+    })
+    expect(enDecoySpy).not.toHaveBeenCalled()
+    enView.unmount()
+
+    // Case 2: Expanded Chinese sidebar + connected admin + activated standing team -> Review tab preselected on team.
+    const tZh = (key: ImLocaleKey) => zh[key]
+    const zhAdminDecoySpy = vi.fn()
+    const adminConnectedOrg: CloudOrgConnectionSummary = {
+      ...baseOrg,
+      connected: true,
+      organizationName: '绿水公益基金会',
+      memberId: 'mem-admin',
+      displayName: '林青',
+      role: 'admin',
+      authorizedProjects: ['proj-river'],
+      draft: null,
+    }
+    const { shellActions: adminActions, saveDraft: adminSaveDraft } = makeSlotShellActions(adminConnectedOrg)
+    const zhAdminView = render(
+      <ExpandedSidebarShell
+        locale="zh"
+        settingsLabel="设置"
+        generalLabel="通用"
+        imNavLabel={zh.nav}
+        nativeDecoySpy={zhAdminDecoySpy}
+        shellActions={adminActions}
+        t={tZh}
+      >
+        <StandingTeamCloudPublishSlot
+          teamId="team-doc"
+          teamName="公文团队"
+          revision={2}
+          templateId="document"
+          getOrgStatus={adminActions.org!.getOrgStatus}
+          listRequests={vi.fn(async () => ({
+            tenantId: 'tenant-eco',
+            organizationName: '绿水公益基金会',
+            isHostAdmin: true,
+            pendingCount: 0,
+            totalCount: 1,
+            requests: [{ ...sampleReq, targetId: 'team-doc', sourceKind: 'standing_team' as const, status: 'activated' as const }],
+          }))}
+          saveDraft={adminSaveDraft}
+          t={tZh}
+        />
+      </ExpandedSidebarShell>,
+    )
+
+    await waitFor(() => expect(screen.getByTestId('cloud-slot-status-published').textContent).toBe(zh.cloudSlotBadgePublishedNoFeishu))
+    const teamBtn = screen.getByTestId('cloud-slot-publish-team-team-doc')
+    expect(teamBtn.textContent).toBe(zh.cloudSlotPublishToCloud)
+    expect(teamBtn.textContent).not.toBe(zh.cloudSlotRequestPublish)
+
+    fireEvent.click(teamBtn)
+    await waitFor(() => {
+      const dialog = document.querySelector('[data-shortcut-modal="settings"]')
+      expect(dialog).toBeTruthy()
+      expect(dialog?.querySelector('nav button[aria-current="true"]')?.textContent).toBe(zh.nav)
+      expect(screen.getByTestId('cloud-tab-review').getAttribute('aria-selected')).toBe('true')
+      expect(screen.getByTestId('cloud-release-review-form')).toBeTruthy()
+      expect((screen.getByTestId('review-candidate-select') as HTMLSelectElement).value).toBe('standing_team:team-doc')
+    })
+    expect(zhAdminDecoySpy).not.toHaveBeenCalled()
+    zhAdminView.unmount()
+
+    // Case 3: Expanded Chinese sidebar + disconnected org -> Connect tab selected with saved draft banner.
+    const zhOfflineDecoySpy = vi.fn()
+    const offlineOrg: CloudOrgConnectionSummary = {
+      ...baseOrg,
+      connected: false,
+      role: null,
+      draft: null,
+    }
+    const { shellActions: offlineActions, saveDraft: offlineSaveDraft } = makeSlotShellActions(offlineOrg)
+    const zhOfflineView = render(
+      <ExpandedSidebarShell
+        locale="zh"
+        settingsLabel="设置"
+        generalLabel="通用"
+        imNavLabel={zh.nav}
+        nativeDecoySpy={zhOfflineDecoySpy}
+        shellActions={offlineActions}
+        t={tZh}
+      >
+        <EmployeeCloudPublishSlot
+          profileId="emp-river"
+          profileName="巡河专员"
+          revision={1}
+          getOrgStatus={offlineActions.org!.getOrgStatus}
+          listRequests={vi.fn(async () => ({
+            tenantId: 'tenant-eco',
+            organizationName: '绿水公益基金会',
+            isHostAdmin: false,
+            pendingCount: 0,
+            totalCount: 0,
+            requests: [],
+          }))}
+          saveDraft={offlineSaveDraft}
+          t={tZh}
+        />
+      </ExpandedSidebarShell>,
+    )
+
+    fireEvent.click(screen.getByTestId('cloud-slot-publish-employee-emp-river'))
+    await waitFor(() => {
+      const dialog = document.querySelector('[data-shortcut-modal="settings"]')
+      expect(dialog).toBeTruthy()
+      expect(dialog?.querySelector('nav button[aria-current="true"]')?.textContent).toBe(zh.nav)
+      expect(screen.getByTestId('cloud-tab-connect').getAttribute('aria-selected')).toBe('true')
+      expect(screen.getByTestId('cloud-saved-draft-banner').textContent).toContain('巡河专员')
+    })
+    expect(zhOfflineDecoySpy).not.toHaveBeenCalled()
+    zhOfflineView.unmount()
   })
 })

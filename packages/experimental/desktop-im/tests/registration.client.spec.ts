@@ -4,6 +4,15 @@ import { SlotRegistry } from '@deepseek-ai/dsh-client-ui-renderer/client'
 import { LocaleRuntime } from '@deepseek-ai/dsh-client-locale/client'
 import { resolveSlotLabel } from '@deepseek-ai/dsh-client-ui-slots'
 import { apply, inject } from '../src/client/index.ts'
+import type { CloudEntitySlotInjected } from '../src/client/CloudEntitySlotActions.tsx'
+
+function isEntitySlotInjected(
+  value: Record<string, unknown>,
+): value is Record<string, unknown> & CloudEntitySlotInjected {
+  return typeof value.getOrgStatus === 'function'
+    && typeof value.listRequests === 'function'
+    && typeof value.saveDraft === 'function'
+}
 
 it('contributes the visible IM navigation entry and withdraws it with its toast on disposal', async () => {
   const ctx = new Context()
@@ -62,6 +71,117 @@ it('independently attaches and withdraws employee and standing-team cloud publis
     expect(slots.entries('assistants.detail.actions')).toHaveLength(0)
     expect(slots.entries('assistants.team.header.actions')).toHaveLength(0)
 
+    disposeAssistantsHost()
+  } finally { await ctx.fiber.dispose() }
+})
+
+it('wires employee and standing-team publish slots to typed desktopIm/getCloudOrgConnectionStatus remote', async () => {
+  const ctx = new Context()
+  try {
+    await ctx.plugin(SlotRegistry)
+    const slots = ctx.get('slots') as SlotRegistry
+    const locale = new LocaleRuntime(ctx)
+    locale.setLocale('zh')
+    ctx.provide('locale', locale)
+    ctx.provide('uiWorkspace', { pickDirectory: vi.fn() })
+    const orgSummary = {
+      configured: true,
+      connected: true,
+      endpointUrl: 'https://127.0.0.1:8444',
+      caCertPem: '-----BEGIN CERTIFICATE-----\nTEST\n-----END CERTIFICATE-----',
+      serverCertSha256: 'a'.repeat(64),
+      tenantId: 'tenant-eco',
+      organizationName: '绿水公益基金会',
+      memberId: 'mem-admin',
+      displayName: '林青',
+      role: 'admin' as const,
+      deviceId: '77777777-7777-4777-8777-777777777777',
+      deviceLabel: 'Admin Mac',
+      publicKeyFingerprint: 'b'.repeat(64),
+      authorizedProjects: ['proj-river'],
+      negotiatedProtocolVersion: 1,
+      capabilities: null,
+      pendingEnrollment: null,
+      draft: null,
+    }
+    const call = vi.fn(async (endpoint: string, method: string, payload: { args: Record<string, unknown> }) => {
+      expect(endpoint).toBe('/api')
+      if (method === 'desktopIm/getCloudOrgConnectionStatus') {
+        return { ok: true, value: orgSummary }
+      }
+      if (method === 'desktopIm/listCloudPublicationRequests') {
+        return {
+          ok: true,
+          value: {
+            tenantId: 'tenant-eco',
+            organizationName: '绿水公益基金会',
+            isHostAdmin: true,
+            pendingCount: 0,
+            totalCount: 0,
+            requests: [],
+          },
+        }
+      }
+      if (method === 'desktopIm/saveCloudPublishDraft') {
+        return { ok: true, value: { ...orgSummary, draft: payload.args.draft } }
+      }
+      throw new Error(`Unexpected RPC method: ${method}`)
+    })
+    ctx.provide('connection', { rpc: { call } })
+
+    const disposeAssistantsHost = slots.register({
+      name: 'root',
+      children: {
+        'assistants.detail.actions': { kind: 'list', scope: 'root' },
+        'assistants.team.header.actions': { kind: 'list', scope: 'root' },
+      },
+    } as never, () => null)
+
+    const imPlugin = ctx.plugin({ inject, apply })
+    await imPlugin
+
+    const empEntry = slots.entries('assistants.detail.actions')[0]
+    const teamEntry = slots.entries('assistants.team.header.actions')[0]
+    expect(empEntry?.inject).toBeTypeOf('function')
+    expect(teamEntry?.inject).toBeTypeOf('function')
+
+    for (const [entry, draft] of [
+      [empEntry!, {
+        sourceKind: 'employee' as const,
+        sourceId: 'emp-river',
+        sourceName: '巡河专员',
+        selectedRelativePaths: [],
+        audienceScope: 'narrow' as const,
+        savedAt: '2026-12-02T00:00:00.000Z',
+      }],
+      [teamEntry!, {
+        sourceKind: 'standing_team' as const,
+        sourceId: 'team-doc',
+        sourceName: '公文团队',
+        selectedRelativePaths: [],
+        audienceScope: 'narrow' as const,
+        savedAt: '2026-12-02T00:00:00.000Z',
+      }],
+    ] as const) {
+      const injected = entry.inject!()
+      expect(isEntitySlotInjected(injected)).toBe(true)
+      if (!isEntitySlotInjected(injected)) throw new Error('Missing entity slot operations')
+      const status = await injected.getOrgStatus()
+      expect(status.connected).toBe(true)
+      expect(status.role).toBe('admin')
+      const inbox = await injected.listRequests()
+      expect(inbox.tenantId).toBe('tenant-eco')
+      const saved = await injected.saveDraft(draft)
+      expect(saved.draft?.sourceId).toBe(draft.sourceId)
+    }
+
+    const calledMethods = call.mock.calls.map(args => args[1])
+    expect(calledMethods.filter(m => m === 'desktopIm/getCloudOrgConnectionStatus')).toHaveLength(2)
+    expect(calledMethods).not.toContain('desktopIm/getCloudOrgStatus')
+    expect(calledMethods.filter(m => m === 'desktopIm/listCloudPublicationRequests')).toHaveLength(2)
+    expect(calledMethods.filter(m => m === 'desktopIm/saveCloudPublishDraft')).toHaveLength(2)
+
+    await imPlugin.dispose()
     disposeAssistantsHost()
   } finally { await ctx.fiber.dispose() }
 })

@@ -71,6 +71,23 @@ export async function verifyDesktopImSection(page, remote) {
     await dialog.waitFor({ state: 'hidden', timeout: 10000 })
   }
 
+  const requireAutoOpenedImSettingsOnConnectTab = async (expectedImNavLabel, expectedDraftName) => {
+    const dialog = page.locator('[data-shortcut-modal="settings"]')
+    await dialog.waitFor({ state: 'visible', timeout: 10000 })
+    const activeNav = dialog.locator('nav button[aria-current="true"]')
+    await activeNav.waitFor({ state: 'visible', timeout: 10000 })
+    assert.equal((await activeNav.textContent())?.trim(), expectedImNavLabel,
+      `User publish click must open Settings directly on "${expectedImNavLabel}"`)
+    await dialog.getByTestId('cloud-v2-tabbar').waitFor({ state: 'visible', timeout: 10000 })
+    assert.equal(await dialog.getByTestId('cloud-tab-connect').getAttribute('aria-selected'), 'true',
+      'Disconnected cloud settings must open on the Connect tab')
+    const draftBanner = dialog.getByTestId('cloud-saved-draft-banner')
+    await draftBanner.waitFor({ state: 'visible', timeout: 10000 })
+    assert((await draftBanner.textContent())?.includes(expectedDraftName),
+      `Connect tab saved-draft banner must name "${expectedDraftName}"`)
+    return dialog
+  }
+
   const openAssistantsViaSidebar = async labelPattern => {
     const nav = page.getByRole('navigation')
     const directBtn = nav.getByRole('button', { name: labelPattern }).first()
@@ -133,13 +150,20 @@ export async function verifyDesktopImSection(page, remote) {
   assert.equal(team.templateOrigin, 'document')
 
   try {
-    // Entry point 1: Sidebar Assistants/AI员工 -> Employee card Details -> Assistant Details drawer -> publish slot.
-    const empNavLabel = await openAssistantsViaSidebar(/^(Assistants|AI员工)$/)
+    // Entry point 1: English expanded sidebar Assistants -> Employee card Details -> Assistant Details drawer -> publish slot.
+    await page.evaluate(() => {
+      window.__nativeModules.entries.loader.ctx.get('locale').setLocale('en')
+    })
+    await page.waitForFunction(() => window.__nativeModules.entries.loader.ctx.get('locale').getSnapshot().active === 'en')
+    await page.locator('button[aria-haspopup="dialog"]').filter({ hasText: /^Settings$/ }).first()
+      .waitFor({ state: 'visible', timeout: 10000 })
+    const empNavLabel = await openAssistantsViaSidebar(/^Assistants$/)
+    assert.equal(empNavLabel, 'Assistants')
     const empCard = page.locator('article').filter({ hasText: employee.name })
     await empCard.waitFor({ state: 'visible', timeout: 15000 })
-    await empCard.getByRole('button', { name: /^(Details|详情)$/ }).click()
+    await empCard.getByRole('button', { name: /^Details$/ }).click()
     const empDrawer = page.getByRole('dialog').filter({
-      has: page.getByRole('heading', { name: /^(Assistant Details|AI员工详情)$/ }),
+      has: page.getByRole('heading', { name: /^Assistant Details$/ }),
     })
     await empDrawer.waitFor({ state: 'visible', timeout: 10000 })
     await empDrawer.getByTestId('assistant-detail-actions-slot').waitFor({ state: 'visible', timeout: 10000 })
@@ -147,25 +171,23 @@ export async function verifyDesktopImSection(page, remote) {
     await empSlotBtn.waitFor({ state: 'visible', timeout: 10000 })
     await empSlotBtn.click()
     await empDrawer.getByTestId('cloud-slot-draft-saved').waitFor({ state: 'visible', timeout: 10000 })
+    const settingsAfterEmp = await requireAutoOpenedImSettingsOnConnectTab('IM integrations', employee.name)
     const orgAfterEmp = await remote('desktopIm/getCloudOrgConnectionStatus', {})
     assert.equal(orgAfterEmp.draft?.sourceKind, 'employee', 'Employee slot click must persist employee publish draft')
     assert.equal(orgAfterEmp.draft?.sourceId, employee.id)
     assert.equal(orgAfterEmp.draft?.sourceName, employee.name)
-    const settingsAfterEmp = page.getByRole('dialog').filter({
-      has: page.getByRole('button', { name: /^(IM 接入|IM integrations)$/ }),
-    })
-    if (await settingsAfterEmp.isVisible({ timeout: 500 }).catch(() => false)) {
-      await closeSettings(settingsAfterEmp)
-    }
-    await empDrawer.getByRole('button', { name: /^(Cancel|取消)$/ }).click()
+    await closeSettings(settingsAfterEmp)
+    await empDrawer.getByRole('button', { name: /^Cancel$/ }).click()
     await empDrawer.waitFor({ state: 'hidden', timeout: 10000 })
     await returnToHomeViaSidebar()
 
-    // Entry point 2: Chinese locale sidebar AI员工 -> Standing team card 详情 -> TeamView header -> publish slot.
+    // Entry point 2: Chinese expanded sidebar AI员工 -> Standing team card 详情 -> TeamView header -> publish slot.
     await page.evaluate(() => {
       window.__nativeModules.entries.loader.ctx.get('locale').setLocale('zh')
     })
     await page.waitForFunction(() => window.__nativeModules.entries.loader.ctx.get('locale').getSnapshot().active === 'zh')
+    await page.locator('button[aria-haspopup="dialog"]').filter({ hasText: /^设置$/ }).first()
+      .waitFor({ state: 'visible', timeout: 10000 })
     const teamNavLabel = await openAssistantsViaSidebar(/^AI员工$/)
     assert.equal(teamNavLabel, 'AI员工')
     const teamCard = page.locator('article').filter({ hasText: team.name })
@@ -178,21 +200,18 @@ export async function verifyDesktopImSection(page, remote) {
     await teamSlotBtn.waitFor({ state: 'visible', timeout: 10000 })
     await teamSlotBtn.click()
     await page.getByTestId('cloud-slot-draft-saved').waitFor({ state: 'visible', timeout: 10000 })
+    const settingsAfterTeam = await requireAutoOpenedImSettingsOnConnectTab('IM 接入', team.name)
     const orgAfterTeam = await remote('desktopIm/getCloudOrgConnectionStatus', {})
     assert.equal(orgAfterTeam.draft?.sourceKind, 'standing_team', 'Team slot click must persist standing team publish draft')
     assert.equal(orgAfterTeam.draft?.sourceId, team.id)
     assert.equal(orgAfterTeam.draft?.sourceName, team.name)
-    const settingsAfterTeam = page.getByRole('dialog').filter({
-      has: page.getByRole('button', { name: /^(IM 接入|IM integrations)$/ }),
-    })
-    if (await settingsAfterTeam.isVisible({ timeout: 500 }).catch(() => false)) {
-      await closeSettings(settingsAfterTeam)
-    }
+    await closeSettings(settingsAfterTeam)
     await page.getByRole('button', { name: /^取消$/ }).first().click()
     await page.getByTestId('team-name').waitFor({ state: 'hidden', timeout: 10000 })
     console.log(
       `READY: cloud publish UI entry points verified (employee slot via "${empNavLabel}" -> Assistant Details -> `
-      + `sourceId=${employee.id}; standing_team slot via "${teamNavLabel}" -> TeamView header -> sourceId=${team.id})`,
+      + `IM integrations -> sourceId=${employee.id}; standing_team slot via "${teamNavLabel}" -> TeamView header -> `
+      + `IM 接入 -> sourceId=${team.id})`,
     )
   } finally {
     await page.evaluate(loc => {

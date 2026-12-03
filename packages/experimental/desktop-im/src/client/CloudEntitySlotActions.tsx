@@ -54,25 +54,96 @@ export interface CloudEntitySlotInjected {
 
 const SUPPORTED_STANDING_TEMPLATES = new Set(['document', 'case', 'comms'])
 
-function openCloudSettingsBestEffort(): void {
+const SETTINGS_TRIGGER_RE = /^(Settings|设置)$/
+const ACCOUNT_MENU_TRIGGER_RE = /^(Account menu|账号菜单)$/
+const IM_SECTION_FALLBACK_RE = /^(IM 接入|IM integrations)$/
+
+function isImSectionButton(btn: HTMLButtonElement, imSectionLabel: string): boolean {
+  const aria = (btn.getAttribute('aria-label') ?? '').trim()
+  const text = (btn.textContent ?? '').trim()
+  return aria === imSectionLabel
+    || text === imSectionLabel
+    || IM_SECTION_FALLBACK_RE.test(aria)
+    || IM_SECTION_FALLBACK_RE.test(text)
+}
+
+function findSettingsDialog(imSectionLabel: string): Element | null {
+  const shortcutDialog = document.querySelector('[data-shortcut-modal="settings"]')
+  if (shortcutDialog) return shortcutDialog
+  const dialogs = Array.from(document.querySelectorAll('[role="dialog"]'))
+  return dialogs.find(dialog =>
+    Array.from(dialog.querySelectorAll<HTMLButtonElement>('button'))
+      .some(btn => isImSectionButton(btn, imSectionLabel)),
+  ) ?? null
+}
+
+function selectImSectionInDialog(imSectionLabel: string): boolean {
+  const dialog = findSettingsDialog(imSectionLabel)
+  if (!dialog) return false
+  const navButtons = Array.from(dialog.querySelectorAll<HTMLButtonElement>('button'))
+  const imNav = navButtons.find(btn => !btn.disabled && isImSectionButton(btn, imSectionLabel))
+  if (!imNav) return false
+  if (imNav.getAttribute('aria-current') !== 'true') {
+    imNav.click()
+  }
+  return true
+}
+
+function isOutsideOverlay(btn: HTMLButtonElement): boolean {
+  if (btn.disabled) return false
+  if (btn.dataset.testid === 'desktop-settings-open' || btn.classList.contains('dsh-settings-open')) return false
+  if (btn.closest('[data-testid="desktop-settings-layer"]') || btn.closest('[role="dialog"]')) return false
+  return true
+}
+
+function pollForImSection(imSectionLabel: string, clickMenuItemFirst: boolean): void {
+  let attempts = 0
+  let clickedMenuItem = !clickMenuItemFirst
+  const step = () => {
+    if (!clickedMenuItem) {
+      const items = Array.from(document.querySelectorAll<HTMLElement>('[role="menuitem"]'))
+      const settingsItem = items.find(el => SETTINGS_TRIGGER_RE.test((el.textContent ?? '').trim()))
+      if (settingsItem) {
+        settingsItem.click()
+        clickedMenuItem = true
+      }
+    }
+    if (selectImSectionInDialog(imSectionLabel)) return
+    attempts += 1
+    if (attempts < 25) {
+      setTimeout(step, 20)
+    }
+  }
+  setTimeout(step, 20)
+}
+
+function openCloudSettingsBestEffort(imSectionLabel: string): void {
   if (typeof document === 'undefined') return
-  const buttons = Array.from(document.querySelectorAll('button'))
-  const settingsBtn = buttons.find((btn) => {
-    if (btn.dataset.testid === 'desktop-settings-open' || btn.classList.contains('dsh-settings-open')) return false
-    if (btn.closest('[data-testid="desktop-settings-layer"]')) return false
-    const label = `${btn.getAttribute('aria-label') ?? ''} ${btn.textContent ?? ''}`.trim()
-    return /^(Settings|设置)$/.test(label)
+  if (selectImSectionInDialog(imSectionLabel)) return
+
+  const candidates = Array.from(document.querySelectorAll<HTMLButtonElement>('button')).filter((btn) => {
+    if (!isOutsideOverlay(btn)) return false
+    const aria = (btn.getAttribute('aria-label') ?? '').trim()
+    const text = (btn.textContent ?? '').trim()
+    return SETTINGS_TRIGGER_RE.test(aria) || SETTINGS_TRIGGER_RE.test(text)
   })
+  const settingsBtn = candidates.find(btn => btn.getAttribute('aria-haspopup') === 'dialog') ?? candidates[0]
   if (settingsBtn) {
     settingsBtn.click()
-    setTimeout(() => {
-      const navButtons = Array.from(document.querySelectorAll<HTMLButtonElement>('[role="dialog"] button'))
-      const imNav = navButtons.find((btn) => {
-        const text = (btn.textContent ?? '').trim()
-        return /^(IM 接入|IM integrations)$/.test(text)
-      })
-      imNav?.click()
-    }, 60)
+    if (!selectImSectionInDialog(imSectionLabel)) {
+      pollForImSection(imSectionLabel, false)
+    }
+    return
+  }
+
+  const accountMenuBtn = Array.from(document.querySelectorAll<HTMLButtonElement>('button')).find((btn) => {
+    if (!isOutsideOverlay(btn) || btn.getAttribute('aria-haspopup') !== 'menu') return false
+    const aria = (btn.getAttribute('aria-label') ?? '').trim()
+    return ACCOUNT_MENU_TRIGGER_RE.test(aria)
+  })
+  if (accountMenuBtn) {
+    accountMenuBtn.click()
+    pollForImSection(imSectionLabel, true)
   }
 }
 
@@ -148,7 +219,7 @@ function CloudPublishEntityEntry({
       setOrgStatus(updated)
       setDraftSavedNotice(true)
       onDraftSaved?.()
-      openCloudSettingsBestEffort()
+      openCloudSettingsBestEffort(t('nav'))
     } catch (error) {
       setErrorMsg(error instanceof Error ? error.message : t('cloudActionError'))
     } finally {
