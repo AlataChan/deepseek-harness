@@ -15,7 +15,7 @@ import type {
   TeamSeatId,
   UpdateAssistantProfileOptions,
 } from '@deepseek-ai/dsh-experimental-assistant-registry'
-import type { PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
+import type { PropsLocale, PropsRenderSlots, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
 import type { AssistantModelOption, LoadModelsOptions, ModelCatalogStatus } from './models.ts'
 import { NS } from './locales.ts'
 import { AssistantDetailDrawer } from './AssistantDetailDrawer.tsx'
@@ -70,6 +70,7 @@ const noTeamRequest = { subscribe: (_listener: () => void) => () => {}, getSnaps
 /** Component props for Assistant Directory. */
 export type AssistantDirectoryProps =
   PropsRuntime<'main'>
+  & Partial<PropsRenderSlots<'assistants.detail.actions' | 'assistants.team.header.actions'>>
   & AssistantDirectoryInjected
   & PropsLocale<typeof NS>
 
@@ -82,6 +83,7 @@ export type AssistantDirectoryProps =
  */
 export function AssistantDirectory({
   t,
+  renderSlot,
   teamRequest,
   loadProfiles,
   loadTeams,
@@ -551,6 +553,15 @@ export function AssistantDirectory({
             onArchiveMemory={onArchiveMemory}
             onUnarchiveMemory={onUnarchiveMemory}
             onPromoteMemory={onPromoteMemory ? id => onPromoteMemory(id, selectedTeam.coordinatorProfileId) : undefined}
+            renderHeaderActions={renderSlot
+              ? () => renderSlot('assistants.team.header.actions', {
+                teamId: selectedTeam.id,
+                teamName: selectedTeam.name,
+                revision: selectedTeam.revision,
+                templateId: selectedTeam.templateOrigin,
+                sharedWorkspaceId: selectedTeam.sharedWorkspaceId,
+              })
+              : undefined}
           />
         </div>
       )}
@@ -734,6 +745,13 @@ export function AssistantDirectory({
           onRemoveMemory={onRemoveMemory}
           onArchiveMemory={onArchiveMemory}
           onUnarchiveMemory={onUnarchiveMemory}
+          renderActions={renderSlot
+            ? () => renderSlot('assistants.detail.actions', {
+              profileId: detailProfile.id,
+              profileName: detailProfile.name,
+              revision: detailProfile.revision,
+            })
+            : undefined}
           t={t}
         />
       )}

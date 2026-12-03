@@ -1,8 +1,9 @@
 #!/bin/sh
 # Zero-Node POSIX bootstrapper for restricted SSH deployment (`octopus-ssh-deploy`).
-# On a clean Linux host without pre-installed Node, verifies the signed release manifest
-# (SHA-256 + Ed25519 via OpenSSL) and tarball SHA-256 BEFORE extracting the bundle's own
-# embedded Node 24 runtime and executing `octopus-ssh-deploy.mjs`.
+# Captures externally supplied bundle, manifest, and signature bytes into a private
+# root-owned 0700 custody directory BEFORE verification, validates the signed manifest
+# (SHA-256 + Ed25519 via OpenSSL against a separately provisioned trusted public key)
+# and tarball SHA-256 on those exact captured bytes, and executes ONLY the verified bytes.
 set -eu
 
 if [ -x /opt/octopus/current/bin/node ] && [ -f /opt/octopus/current/scripts/octopus-ssh-deploy.mjs ]; then
@@ -36,7 +37,7 @@ case "$MANIFEST_SHA" in
     fail_json "INVALID_ARGUMENT" "Invalid manifest SHA-256" ;;
 esac
 [ "${#MANIFEST_SHA}" -eq 64 ] || fail_json "INVALID_ARGUMENT" "Manifest SHA-256 must be 64 hex chars"
-[ -f "$PUBKEY_PATH" ] || fail_json "RELEASE_SIGNING_KEY_MISSING" "Release signing public key missing"
+[ -f "$PUBKEY_PATH" ] && [ ! -L "$PUBKEY_PATH" ] || fail_json "RELEASE_SIGNING_KEY_MISSING" "Release signing public key missing or symlinked"
 
 b64_std=$(printf '%s' "$BUNDLE_B64" | tr '_-' '/+')
 rem=$(( ${#b64_std} % 4 ))
@@ -58,31 +59,51 @@ esac
 case "$BUNDLE_PATH" in
   *..*) fail_json "INVALID_BUNDLE_SOURCE" "Bundle path must not contain traversal" ;;
 esac
-[ -f "$BUNDLE_PATH" ] || fail_json "BUNDLE_NOT_FOUND" "Release bundle tarball not found"
+
 MANIFEST_PATH="${BUNDLE_PATH}.manifest.json"
 SIG_PATH="${BUNDLE_PATH}.manifest.json.sig"
-[ -f "$MANIFEST_PATH" ] || fail_json "MANIFEST_NOT_FOUND" "Release manifest not found"
-[ -f "$SIG_PATH" ] || fail_json "MANIFEST_SIG_NOT_FOUND" "Release manifest signature not found"
+[ ! -L "$BUNDLE_PATH" ] && [ -f "$BUNDLE_PATH" ] || fail_json "BUNDLE_NOT_FOUND" "Release bundle tarball missing or symlinked"
+[ ! -L "$MANIFEST_PATH" ] && [ -f "$MANIFEST_PATH" ] || fail_json "MANIFEST_NOT_FOUND" "Release manifest missing or symlinked"
+[ ! -L "$SIG_PATH" ] && [ -f "$SIG_PATH" ] || fail_json "MANIFEST_SIG_NOT_FOUND" "Release manifest signature missing or symlinked"
 
-ACTUAL_MANIFEST_SHA=$(sha256sum "$MANIFEST_PATH" | awk '{print $1}')
-[ "$ACTUAL_MANIFEST_SHA" = "$MANIFEST_SHA" ] || fail_json "MANIFEST_DIGEST_MISMATCH" "Manifest SHA-256 mismatch"
-
+# Capture externally supplied inputs into a private root-owned 0700 custody directory
+# BEFORE any digest or signature verification so caller-writable paths cannot race TOCTOU.
 mkdir -p /opt/octopus
+chmod 0755 /opt/octopus
 STAGE=$(mktemp -d /opt/octopus/.bootstrap-XXXXXX)
 chmod 0700 "$STAGE"
+CUSTODY="$STAGE/custody"
+mkdir -p "$CUSTODY"
+chmod 0700 "$CUSTODY"
 trap 'rm -rf "$STAGE"' EXIT
 
-base64 -d "$SIG_PATH" > "$STAGE/manifest.sig.bin" 2>/dev/null || fail_json "MANIFEST_SIGNATURE_INVALID" "Malformed signature"
-openssl pkeyutl -verify -pubin -inkey "$PUBKEY_PATH" -rawin -in "$MANIFEST_PATH" -sigfile "$STAGE/manifest.sig.bin" >/dev/null 2>&1 \
+umask 077
+cp -P -- "$MANIFEST_PATH" "$CUSTODY/manifest.json" || fail_json "MANIFEST_CAPTURE_FAILED" "Failed to capture manifest"
+cp -P -- "$SIG_PATH" "$CUSTODY/manifest.json.sig" || fail_json "MANIFEST_SIG_CAPTURE_FAILED" "Failed to capture manifest signature"
+cp -P -- "$BUNDLE_PATH" "$CUSTODY/bundle.tar.gz" || fail_json "BUNDLE_CAPTURE_FAILED" "Failed to capture release bundle"
+[ ! -L "$CUSTODY/manifest.json" ] && [ -f "$CUSTODY/manifest.json" ] || fail_json "MANIFEST_CAPTURE_FAILED" "Captured manifest is not a regular file"
+[ ! -L "$CUSTODY/manifest.json.sig" ] && [ -f "$CUSTODY/manifest.json.sig" ] || fail_json "MANIFEST_SIG_CAPTURE_FAILED" "Captured signature is not a regular file"
+[ ! -L "$CUSTODY/bundle.tar.gz" ] && [ -f "$CUSTODY/bundle.tar.gz" ] || fail_json "BUNDLE_CAPTURE_FAILED" "Captured bundle is not a regular file"
+chmod 0600 "$CUSTODY/manifest.json" "$CUSTODY/manifest.json.sig" "$CUSTODY/bundle.tar.gz"
+
+ACTUAL_MANIFEST_SHA=$(sha256sum "$CUSTODY/manifest.json" | awk '{print $1}')
+[ "$ACTUAL_MANIFEST_SHA" = "$MANIFEST_SHA" ] || fail_json "MANIFEST_DIGEST_MISMATCH" "Manifest SHA-256 mismatch"
+
+base64 -d "$CUSTODY/manifest.json.sig" > "$STAGE/manifest.sig.bin" 2>/dev/null || fail_json "MANIFEST_SIGNATURE_INVALID" "Malformed signature"
+openssl pkeyutl -verify -pubin -inkey "$PUBKEY_PATH" -rawin -in "$CUSTODY/manifest.json" -sigfile "$STAGE/manifest.sig.bin" >/dev/null 2>&1 \
   || fail_json "MANIFEST_SIGNATURE_INVALID" "Ed25519 signature verification failed"
 
-EXPECTED_BUNDLE_SHA=$(sed -n 's/.*"bundleSha256"[[:space:]]*:[[:space:]]*"\([0-9a-f]\{64\}\)".*/\1/p' "$MANIFEST_PATH" | head -n 1)
+EXPECTED_BUNDLE_SHA=$(sed -n 's/.*"bundleSha256"[[:space:]]*:[[:space:]]*"\([0-9a-f]\{64\}\)".*/\1/p' "$CUSTODY/manifest.json" | head -n 1)
 [ "${#EXPECTED_BUNDLE_SHA}" -eq 64 ] || fail_json "MANIFEST_INVALID" "Missing bundleSha256 in manifest"
-ACTUAL_BUNDLE_SHA=$(sha256sum "$BUNDLE_PATH" | awk '{print $1}')
+ACTUAL_BUNDLE_SHA=$(sha256sum "$CUSTODY/bundle.tar.gz" | awk '{print $1}')
 [ "$ACTUAL_BUNDLE_SHA" = "$EXPECTED_BUNDLE_SHA" ] || fail_json "BUNDLE_DIGEST_MISMATCH" "Bundle tarball SHA-256 mismatch"
 
-tar -xzf "$BUNDLE_PATH" -C "$STAGE" release/bin/node release/scripts
+# Extract and execute ONLY from the exact verified custody bytes.
+tar -xzf "$CUSTODY/bundle.tar.gz" -C "$STAGE" release/bin/node release/scripts
 [ -x "$STAGE/release/bin/node" ] || fail_json "BUNDLE_INCOMPLETE" "Missing embedded Node binary"
 [ -f "$STAGE/release/scripts/octopus-ssh-deploy.mjs" ] || fail_json "BUNDLE_INCOMPLETE" "Missing deploy script"
 
-"$STAGE/release/bin/node" "$STAGE/release/scripts/octopus-ssh-deploy.mjs"
+"$STAGE/release/bin/node" "$STAGE/release/scripts/octopus-ssh-deploy.mjs" \
+  --captured-bundle "$CUSTODY/bundle.tar.gz" \
+  --captured-manifest "$CUSTODY/manifest.json" \
+  --captured-signature "$CUSTODY/manifest.json.sig"

@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /** Verify IM settings discovery and configuration against an explicit installed runtime, without platform calls. */
 import assert from 'node:assert/strict'
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { DatabaseSync } from 'node:sqlite'
 import { isAbsolute, join, resolve, win32 } from 'node:path'
 import { tmpdir } from 'node:os'
@@ -36,6 +36,14 @@ export async function verifyInstalledImSettings(target) {
   assert.equal(inventory.plugins[name].defaultEnabled, true, 'IM settings entry must be discoverable without enabling a channel')
   const client = readFileSync(join(source, 'lib', 'client.js'), 'utf8')
   assert(client.includes('settings.section') && client.includes('IM 接入'), 'Installed Client must contribute the IM settings entry')
+  assert(
+    client.includes('assistants.detail.actions') && client.includes('assistants.team.header.actions'),
+    'Installed Client must contribute decoupled employee and standing-team cloud publish slots',
+  )
+  assert(
+    client.includes('cloud-approval-inbox') && client.includes('review-file-picker'),
+    'Installed Client must include the server-backed approval inbox and interactive file picker',
+  )
   const root = mkdtempSync(join(tmpdir(), 'desktop-im-installed-'))
   const home = join(root, 'home'); const workspace = join(root, 'workspace')
   mkdirSync(home); mkdirSync(workspace)
@@ -94,6 +102,41 @@ export async function verifyInstalledImSettings(target) {
       'Blank stored secret must not be reused for a different App ID',
     )
     assert(!existsSync(join(profile, 'im', 'feishu')), 'Saving must not create a channel runtime')
+    // Exercise v2 cloud onboarding state, offline draft persistence, and workspace file picker safety (no platform calls).
+    const initialOrg = await call('getCloudOrgConnectionStatus')
+    assert.equal(initialOrg.connected, false, 'Fresh desktop must start disconnected from cloud org')
+    assert.equal(initialOrg.draft, null, 'Fresh desktop must have no pending publish draft')
+    writeFileSync(join(workspace, 'guidelines.md'), '# Policy\nKeep answers factual.\n')
+    writeFileSync(join(workspace, 'photo.bin'), Buffer.from([0x00, 0x01, 0x02, 0xff]))
+    try { symlinkSync('/etc/hosts', join(workspace, 'escape.md')) } catch { /* ignore on platforms denying symlink */ }
+    const scanned = await call('listWorkspaceReleaseFiles', { workspaceDir: workspace })
+    const guideEntry = scanned.files.find(file => file.relativePath === 'guidelines.md')
+    assert(guideEntry && guideEntry.selectable === true && typeof guideEntry.sha256 === 'string' && guideEntry.sha256.length === 64,
+      'Workspace file picker must expose selectable text files with SHA-256 digests')
+    const binEntry = scanned.files.find(file => file.relativePath === 'photo.bin')
+    assert(binEntry && binEntry.selectable === false && binEntry.reason === 'binary_file_not_supported',
+      'Workspace file picker must block binary files')
+    const symEntry = scanned.files.find(file => file.relativePath === 'escape.md')
+    if (symEntry) {
+      assert(symEntry.selectable === false && symEntry.reason === 'symlink_not_allowed',
+        'Workspace file picker must block symlinks')
+    }
+    const savedDraft = await call('saveCloudPublishDraft', {
+      draft: {
+        sourceKind: 'employee',
+        sourceId: 'emp-installed-smoke',
+        sourceName: 'Installed Smoke Assistant',
+        workspaceDir: workspace,
+        selectedRelativePaths: ['guidelines.md'],
+        audienceScope: 'narrow',
+        savedAt: '2026-12-02T00:00:00.000Z',
+      },
+    })
+    assert.equal(savedDraft.draft?.sourceId, 'emp-installed-smoke', 'Cloud publish draft must persist when disconnected')
+    await assert.rejects(
+      call('listCloudPublicationRequests', {}),
+      'Disconnected inbox query must fail closed',
+    )
     await runner.stop()
     // Simulate a lingering companion holding ownership.sqlite during cold restart,
     // verify structured desktopIm/ownership-busy refusal, then verify in-place recovery once released.
@@ -112,7 +155,11 @@ export async function verifyInstalledImSettings(target) {
     }
     const restarted = await call('list')
     assert(restarted.every(row => row.enabled === false && row.secretConfigured === true && row.config?.appId === 'synthetic-app'))
-    console.log('READY: installed IM settings discovery, redaction, saved OFF state, invalid-channel refusal, blocked-ownership recovery and cold restart passed')
+    const restartedOrg = await call('getCloudOrgConnectionStatus')
+    assert.equal(restartedOrg.draft?.sourceId, 'emp-installed-smoke', 'Saved cloud publish draft must survive cold restart')
+    const clearedDraft = await call('clearCloudPublishDraft')
+    assert.equal(clearedDraft.draft, null, 'Clearing cloud publish draft must remove persisted draft')
+    console.log('READY: installed IM settings discovery, cloud v2 file picker/draft persistence, redaction, saved OFF state, invalid-channel refusal, blocked-ownership recovery and cold restart passed')
   } finally {
     await runner?.stop()
     rmSync(root, { recursive: true, force: true })

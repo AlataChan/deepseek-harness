@@ -14,9 +14,9 @@
  *    running resident systemd services, and writes a durable outcome record.
  */
 import { execFileSync, spawn } from 'node:child_process'
-import { closeSync, existsSync, openSync, writeSync } from 'node:fs'
+import { closeSync, constants as fsConstants, existsSync, openSync, writeSync } from 'node:fs'
 import { promises as fs } from 'node:fs'
-import { isAbsolute, join, resolve } from 'node:path'
+import { dirname, isAbsolute, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import {
   assertSafeToken,
@@ -156,6 +156,73 @@ async function terminateProcessGroup(pgid) {
   }
 }
 
+/**
+ * Copy a regular file (rejecting symlinks via `O_NOFOLLOW`) into a private root-owned custody directory.
+ * @param {string} srcPath - External file path.
+ * @param {string} destPath - Destination path inside a private 0700 custody directory.
+ * @param {string} errorCode - Machine-readable code if the input is missing or not a regular file.
+ * @returns {Promise<void>} Completion once copied with mode 0600.
+ */
+async function captureRegularFileNoFollow(srcPath, destPath, errorCode) {
+  let srcHandle
+  try {
+    srcHandle = await fs.open(srcPath, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW)
+    const stat = await srcHandle.stat()
+    if (!stat.isFile()) {
+      throw createCodedError(errorCode, `Release input '${srcPath}' is not a regular file`)
+    }
+    const dstHandle = await fs.open(destPath, 'wx', 0o600)
+    try {
+      const buffer = Buffer.allocUnsafe(1024 * 1024)
+      let offset = 0
+      for (;;) {
+        const { bytesRead } = await srcHandle.read(buffer, 0, buffer.length, offset)
+        if (bytesRead === 0) break
+        await dstHandle.write(buffer, 0, bytesRead)
+        offset += bytesRead
+      }
+      await dstHandle.chmod(0o600)
+    } finally {
+      await dstHandle.close()
+    }
+  } catch (error) {
+    if (error && typeof error === 'object' && 'code' in error && typeof error.code === 'string' && error.code === errorCode) {
+      throw error
+    }
+    if (error && typeof error === 'object' && 'code' in error && error.code === 'ELOOP') {
+      throw createCodedError(errorCode, `Release input '${srcPath}' must not be a symlink`)
+    }
+    throw createCodedError(errorCode, `Failed to capture release input '${srcPath}'`)
+  } finally {
+    if (srcHandle) await srcHandle.close().catch(() => { /* ignore */ })
+  }
+}
+
+/**
+ * Verify a pre-captured custody file lives in a private directory owned by the current UID (mode 0700).
+ * @param {string} filePath - Pre-captured file path passed by `octopus-ssh-deploy-bootstrap.sh`.
+ * @param {string} errorCode - Machine-readable code on custody violation.
+ * @returns {Promise<string>} Verified resolved path.
+ */
+async function assertPrivateCustodyFile(filePath, errorCode) {
+  const resolved = resolve(filePath)
+  const parentStat = await fs.lstat(dirname(resolved))
+  const euid = typeof process.geteuid === 'function' ? process.geteuid() : 0
+  if (!parentStat.isDirectory() || parentStat.uid !== euid || (parentStat.mode & 0o077) !== 0) {
+    throw createCodedError(errorCode, `Pre-captured input '${resolved}' is not inside a private 0700 custody directory`)
+  }
+  const handle = await fs.open(resolved, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW)
+  try {
+    const stat = await handle.stat()
+    if (!stat.isFile() || stat.uid !== euid || (stat.mode & 0o077) !== 0) {
+      throw createCodedError(errorCode, `Pre-captured input '${resolved}' failed private regular-file custody check`)
+    }
+  } finally {
+    await handle.close()
+  }
+  return resolved
+}
+
 async function main() {
   const { flags } = parseCliFlags(process.argv.slice(2))
   const grantsDir = resolve(optionalStringFlag(flags, 'grants-dir') ?? '/etc/dsh-im/deploy-grants')
@@ -163,6 +230,9 @@ async function main() {
     optionalStringFlag(flags, 'release-signing-pubkey') ?? '/etc/dsh-im/release-signing-pub.pem',
   )
   const preUnpackedRelease = optionalStringFlag(flags, 'unpacked-release')
+  const capturedBundleArg = optionalStringFlag(flags, 'captured-bundle')
+  const capturedManifestArg = optionalStringFlag(flags, 'captured-manifest')
+  const capturedSigArg = optionalStringFlag(flags, 'captured-signature')
 
   const cmd = parseDeployCommand(process.env.SSH_ORIGINAL_COMMAND)
   const grantPath = join(grantsDir, `${cmd.grantId}.json`)
@@ -186,10 +256,6 @@ async function main() {
     throw createCodedError('FIRST_ADMIN_MISMATCH', 'Requested first-admin member ID does not match deployment grant')
   }
 
-  // Verify signed manifest & bundle SHA-256 BEFORE consuming or unpacking!
-  const tarballPath = resolveBundleTarballPath(cmd.bundleSource)
-  const manifestPath = `${tarballPath}.manifest.json`
-  const sigPath = `${tarballPath}.manifest.json.sig`
   const pubKeyPath = typeof grant.releaseSigningPubKeyPath === 'string' && grant.releaseSigningPubKeyPath.length > 0
     ? resolve(grant.releaseSigningPubKeyPath)
     : defaultPubKeyPath
@@ -197,51 +263,71 @@ async function main() {
   if (!existsSync(pubKeyPath)) {
     throw createCodedError('RELEASE_SIGNING_KEY_MISSING', `Trusted release signing public key missing at ${pubKeyPath}`)
   }
-  const manifestBytes = await fs.readFile(manifestPath)
-  const signatureBase64 = await fs.readFile(sigPath, 'utf8')
-  const publicKeyPem = await fs.readFile(pubKeyPath, 'utf8')
-  const { manifest } = verifySignedManifest({
-    manifestBytes,
-    signatureBase64,
-    publicKeyPem,
-    expectedManifestSha256: cmd.manifestSha256,
-  })
-  if (manifest.arch !== process.arch) {
-    throw createCodedError(
-      'ARCH_MISMATCH',
-      `Release bundle architecture '${String(manifest.arch)}' does not match host '${process.arch}'`,
-    )
-  }
-  const actualTarballSha = await sha256File(tarballPath)
-  if (actualTarballSha !== manifest.bundleSha256) {
-    throw createCodedError(
-      'BUNDLE_DIGEST_MISMATCH',
-      `Bundle SHA-256 mismatch (expected ${String(manifest.bundleSha256)}, got ${actualTarballSha})`,
-    )
-  }
 
-  // Atomically consume the one-time grant now (rejects reuse after success OR interruption).
-  consumeGrantAtomically(consumedPath, cmd.grantId)
-
-  const startedAt = new Date().toISOString()
-  let tempStage = null
-  let releaseDir = preUnpackedRelease ? resolve(preUnpackedRelease) : null
+  // Capture externally supplied files into a private root-owned 0700 custody directory
+  // BEFORE verification so untrusted/caller-writable paths can never race TOCTOU.
   const installRoot = '/opt/octopus'
-  const releaseVersion = typeof manifest.version === 'string' ? manifest.version : '0.0.0'
-  const releaseTag = `${releaseVersion}-${String(manifest.buildId ?? 'release')}`
-  const existingReleaseDir = join(installRoot, 'releases', releaseTag)
+  let ownCustodyDir = null
+  let custodyManifestPath
+  let custodySigPath
+  let custodyTarballPath
+  let tempStage = null
   try {
+    if (capturedBundleArg && capturedManifestArg && capturedSigArg) {
+      custodyTarballPath = await assertPrivateCustodyFile(capturedBundleArg, 'BUNDLE_CAPTURE_FAILED')
+      custodyManifestPath = await assertPrivateCustodyFile(capturedManifestArg, 'MANIFEST_CAPTURE_FAILED')
+      custodySigPath = await assertPrivateCustodyFile(capturedSigArg, 'MANIFEST_SIG_CAPTURE_FAILED')
+    } else {
+      const externalTarball = resolveBundleTarballPath(cmd.bundleSource)
+      const externalManifest = `${externalTarball}.manifest.json`
+      const externalSig = `${externalTarball}.manifest.json.sig`
+      await fs.mkdir(installRoot, { recursive: true, mode: 0o755 })
+      ownCustodyDir = await fs.mkdtemp(join(installRoot, '.custody-'))
+      await fs.chmod(ownCustodyDir, 0o700)
+      custodyManifestPath = join(ownCustodyDir, 'manifest.json')
+      custodySigPath = join(ownCustodyDir, 'manifest.json.sig')
+      custodyTarballPath = join(ownCustodyDir, 'bundle.tar.gz')
+      await captureRegularFileNoFollow(externalManifest, custodyManifestPath, 'MANIFEST_NOT_FOUND')
+      await captureRegularFileNoFollow(externalSig, custodySigPath, 'MANIFEST_SIG_NOT_FOUND')
+      await captureRegularFileNoFollow(externalTarball, custodyTarballPath, 'BUNDLE_NOT_FOUND')
+    }
+
+    // Verify signed manifest & bundle SHA-256 strictly on the captured custody bytes BEFORE consuming/unpacking.
+    const manifestBytes = await fs.readFile(custodyManifestPath)
+    const signatureBase64 = await fs.readFile(custodySigPath, 'utf8')
+    const publicKeyPem = await fs.readFile(pubKeyPath, 'utf8')
+    const { manifest } = verifySignedManifest({
+      manifestBytes,
+      signatureBase64,
+      publicKeyPem,
+      expectedManifestSha256: cmd.manifestSha256,
+    })
+    if (manifest.arch !== process.arch) {
+      throw createCodedError(
+        'ARCH_MISMATCH',
+        `Release bundle architecture '${String(manifest.arch)}' does not match host '${process.arch}'`,
+      )
+    }
+    const actualTarballSha = await sha256File(custodyTarballPath)
+    if (actualTarballSha !== manifest.bundleSha256) {
+      throw createCodedError(
+        'BUNDLE_DIGEST_MISMATCH',
+        `Bundle SHA-256 mismatch (expected ${String(manifest.bundleSha256)}, got ${actualTarballSha})`,
+      )
+    }
+
+    // Atomically consume the one-time grant now (rejects reuse after success OR interruption).
+    consumeGrantAtomically(consumedPath, cmd.grantId)
+
+    const startedAt = new Date().toISOString()
+    let releaseDir = preUnpackedRelease ? resolve(preUnpackedRelease) : null
     if (!releaseDir) {
-      if (existsSync(join(existingReleaseDir, 'bin/node')) && existsSync(join(existingReleaseDir, 'scripts/octopus-linux-install.mjs'))) {
-        releaseDir = existingReleaseDir
-      } else {
-        const releasesBase = join(installRoot, 'releases')
-        await fs.mkdir(releasesBase, { recursive: true, mode: 0o755 })
-        tempStage = await fs.mkdtemp(join(releasesBase, '.stage-'))
-        await fs.chmod(tempStage, 0o700)
-        execFileSync('tar', ['-xzf', tarballPath, '-C', tempStage], { stdio: 'pipe' })
-        releaseDir = join(tempStage, 'release')
-      }
+      const releasesBase = join(installRoot, 'releases')
+      await fs.mkdir(releasesBase, { recursive: true, mode: 0o755 })
+      tempStage = await fs.mkdtemp(join(releasesBase, '.stage-'))
+      await fs.chmod(tempStage, 0o700)
+      execFileSync('tar', ['-xzf', custodyTarballPath, '-C', tempStage], { stdio: 'pipe' })
+      releaseDir = join(tempStage, 'release')
     }
     const embeddedNode = join(releaseDir, 'bin/node')
     const installerScript = join(releaseDir, 'scripts/octopus-linux-install.mjs')
@@ -404,6 +490,9 @@ async function main() {
   } finally {
     if (tempStage) {
       await fs.rm(tempStage, { recursive: true, force: true }).catch(() => { /* best effort */ })
+    }
+    if (ownCustodyDir) {
+      await fs.rm(ownCustodyDir, { recursive: true, force: true }).catch(() => { /* best effort */ })
     }
   }
 }

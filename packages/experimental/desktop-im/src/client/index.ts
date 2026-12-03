@@ -33,6 +33,11 @@ import {
 import { DesktopImActionError, ImSettings, type ImSettingsActions } from './ImSettings.tsx'
 import type { ResidentCloudActions } from './ResidentPublishPanel.tsx'
 import { createWindowNativeAdminBroker } from './native-broker.ts'
+import {
+  EmployeeCloudPublishSlot,
+  StandingTeamCloudPublishSlot,
+  type CloudEntitySlotInjected,
+} from './CloudEntitySlotActions.tsx'
 import { ImNotices, ImToast } from './ImToast.tsx'
 import { NS, en, zh, type ImLocaleKey } from './locales.ts'
 
@@ -210,6 +215,18 @@ export function apply(ctx: Context): void {
       .parse(await call('desktopIm/getParticipantRoomStatus', {}, signal)),
     cloud: cloudActions,
   }
+  const entitySlotInjected: CloudEntitySlotInjected = {
+    getOrgStatus: async signal => cloudOrgConnectionSummarySchema.parse(
+      await call('desktopIm/getCloudOrgStatus', {}, signal),
+    ),
+    listRequests: async () => cloudPublicationInboxResultSchema.parse(
+      await call('desktopIm/listCloudPublicationRequests', {}),
+    ),
+    saveDraft: async draft => cloudOrgConnectionSummarySchema.parse(
+      await call('desktopIm/saveCloudPublishDraft', { draft }),
+    ),
+    onDraftSaved: () => { notices.show('cloudSlotDraftSaved') },
+  }
   ctx.slots.inject('settings.section', () => ctx.slots.register({
     name: 'settings.section', id: 'desktop-im', order: 12, label: () => t('nav'), locale: NS,
     inject: () => ({ actions }),
@@ -217,4 +234,18 @@ export function apply(ctx: Context): void {
   ctx.slots.inject('shell.overlay', () => ctx.slots.register({
     name: 'shell.overlay', id: 'desktop-im-notices', locale: NS, inject: () => ({ notices }),
   }, ImToast))
+  ctx.slots.inject('assistants.detail.actions', () => ctx.slots.register({
+    name: 'assistants.detail.actions',
+    id: 'desktop-im-cloud-publish-employee',
+    order: 20,
+    locale: NS,
+    inject: () => entitySlotInjected,
+  }, EmployeeCloudPublishSlot))
+  ctx.slots.inject('assistants.team.header.actions', () => ctx.slots.register({
+    name: 'assistants.team.header.actions',
+    id: 'desktop-im-cloud-publish-team',
+    order: 20,
+    locale: NS,
+    inject: () => entitySlotInjected,
+  }, StandingTeamCloudPublishSlot))
 }

@@ -248,6 +248,10 @@ try {
     join(repo, 'scripts/linux-release/octopus-ssh-deploy-bootstrap.sh'),
     join(temporary, 'octopus-ssh-deploy-bootstrap.sh'),
   )
+  await copyFile(
+    join(repo, 'scripts/linux-release/octopus-server-init.sh'),
+    join(temporary, 'octopus-server-init.sh'),
+  )
 
   // Launch disposable privileged systemd container exposing ONLY loopback 127.0.0.1 ephemeral ports.
   const id = await docker([
@@ -289,17 +293,60 @@ try {
     embeddedNodeVersion: manifestJson.nodeVersion,
   })
 
-  // Stage signed release bundle + zero-Node POSIX bootstrapper + restricted SSH config.
-  await inside('mkdir', '-p', '/var/tmp/release-staging', '/etc/dsh-im/deploy-grants', '/opt/octopus/bin', '/opt/qualification')
-  const remoteTarball = '/var/tmp/release-staging/octopus-linux-arm64.tar.gz'
-  await docker(['cp', tarballPath, `${container}:${remoteTarball}`])
-  await docker(['cp', manifestPath, `${container}:${remoteTarball}.manifest.json`])
-  await docker(['cp', sigPath, `${container}:${remoteTarball}.manifest.json.sig`])
-  await docker(['cp', pubKeyPath, `${container}:/etc/dsh-im/release-signing-pub.pem`])
-  await docker(['cp', join(temporary, 'octopus-ssh-deploy-bootstrap.sh'), `${container}:/opt/octopus/bin/octopus-ssh-deploy`])
+  // Stage IT-intake artifacts on the clean zero-Node Linux host and execute `octopus-server-init.sh`.
+  await inside('mkdir', '-p', '/var/tmp/it-intake', '/etc/dsh-im', '/opt/qualification')
+  const intakeTarball = '/var/tmp/it-intake/octopus-linux-arm64.tar.gz'
+  await docker(['cp', tarballPath, `${container}:${intakeTarball}`])
+  await docker(['cp', manifestPath, `${container}:${intakeTarball}.manifest.json`])
+  await docker(['cp', sigPath, `${container}:${intakeTarball}.manifest.json.sig`])
+  await docker(['cp', pubKeyPath, `${container}:/var/tmp/it-intake/trusted-release-signing.pub.pem`])
+  await docker(['cp', join(temporary, 'octopus-ssh-deploy-bootstrap.sh'), `${container}:/var/tmp/it-intake/octopus-ssh-deploy-bootstrap.sh`])
+  await docker(['cp', join(temporary, 'octopus-server-init.sh'), `${container}:/var/tmp/it-intake/octopus-server-init.sh`])
+  await docker(['cp', deployKey.pub, `${container}:/var/tmp/it-intake/deploy.pub`])
   await docker(['cp', join(temporary, 'tenant-a-resident.patch.yml'), `${container}:/etc/dsh-im/tenant-a-resident.patch.yml`])
   await docker(['cp', join(temporary, 'ingress.patch.yml'), `${container}:/etc/dsh-im/ingress.patch.yml`])
   await docker(['cp', join(temporary, 'cloud-onboarding-ingress-provider.mjs'), `${container}:/opt/qualification/cloud-onboarding-ingress-provider.mjs`])
+
+  // Run the executable zero-Node IT-first provisioning flow (`octopus-server-init.sh`).
+  const serverInitRaw = await inside(
+    'sh', '/var/tmp/it-intake/octopus-server-init.sh',
+    '--release-signing-pubkey', '/var/tmp/it-intake/trusted-release-signing.pub.pem',
+    '--bootstrap-script', '/var/tmp/it-intake/octopus-ssh-deploy-bootstrap.sh',
+    '--bundle', intakeTarball,
+    '--ssh-user', 'octopus-deploy',
+    '--ssh-pubkey-file', '/var/tmp/it-intake/deploy.pub',
+    '--grant-id', 'grant-initial-1',
+    '--tenant', 'tenant-a',
+    '--first-admin-member', 'member-alice',
+    '--first-admin-display-name', 'Alice Admin',
+    '--first-admin-principal', 'alice@corp',
+    '--authorized-projects', 'proj-alpha',
+    '--credential-refs', 'cred-deepseek',
+    '--admin-tls-host', '0.0.0.0',
+    '--admin-tls-port', '8444',
+    '--public-endpoint-url', publicEndpointUrl,
+    '--expires-in-seconds', '900',
+    '--deadline-seconds', '120',
+  )
+  const serverInit = JSON.parse(serverInitRaw) as {
+    ok: boolean
+    sshUser: string
+    grantId: string
+    serverBundlePath: string
+    manifestSha256: string
+    bundleSha256: string
+    releaseSigningPubKeyPath: string
+  }
+  requireCondition(serverInit.ok === true, `octopus-server-init.sh failed: ${serverInitRaw}`)
+  requireCondition(serverInit.manifestSha256 === manifestSha256, 'octopus-server-init.sh manifest SHA mismatch')
+  requireCondition(serverInit.bundleSha256 === manifestJson.bundleSha256, 'octopus-server-init.sh bundle SHA mismatch')
+  const remoteTarball = serverInit.serverBundlePath
+  recordCheck('stage3_it_server_init_zero_node', {
+    sshUser: serverInit.sshUser,
+    grantId: serverInit.grantId,
+    serverBundlePath: serverInit.serverBundlePath,
+    releaseSigningPubKeyPath: serverInit.releaseSigningPubKeyPath,
+  })
 
   // Seed ingress.env with synthetic Feishu secret (strictly 0600 root:root; tenant runtime has ZERO access!).
   const makeBinding = (chatId: string, senderId: string, operatorId: string) => ({
@@ -341,19 +388,16 @@ try {
     const p = (n: number) => String(n).padStart(2, '0')
     return `${date.getUTCFullYear()}${p(date.getUTCMonth() + 1)}${p(date.getUTCDate())}${p(date.getUTCHours())}${p(date.getUTCMinutes())}${p(date.getUTCSeconds())}`
   }
-  const futureExpiry = formatExpiry(new Date((nowSec + 3600) * 1000))
   const pastExpiry = formatExpiry(new Date((nowSec - 600) * 1000))
 
-  const deployAuthKeys = [
-    `restrict,expiry-time="${futureExpiry}",command="/usr/bin/sudo -n /opt/octopus/bin/octopus-ssh-deploy" ${deployKey.pubLine}`,
-    `restrict,expiry-time="${pastExpiry}",command="/usr/bin/sudo -n /opt/octopus/bin/octopus-ssh-deploy" ${expiredDeployKey.pubLine}`,
-  ].join('\n') + '\n'
+  const expiredDeployAuthLine =
+    `restrict,expiry-time="${pastExpiry}",command="/usr/bin/sudo -n /opt/octopus/bin/octopus-ssh-deploy" ${expiredDeployKey.pubLine}\n`
   const verifyAuthKeys = [
     `restrict,command="/opt/octopus/bin/octopus-ssh-admin-verify --principal alice@corp --key-kind admin_personal" ${aliceKey.pubLine}`,
     `restrict,command="/opt/octopus/bin/octopus-ssh-admin-verify --principal bob@corp --key-kind admin_personal" ${bobKey.pubLine}`,
     `restrict,command="/opt/octopus/bin/octopus-ssh-admin-verify --principal deploy@corp --key-kind deployment" ${deployKey.pubLine}`,
   ].join('\n') + '\n'
-  await writeFile(join(temporary, 'deploy.authorized_keys'), deployAuthKeys)
+  await writeFile(join(temporary, 'deploy-expired.authorized_keys'), expiredDeployAuthLine)
   await writeFile(join(temporary, 'verify.authorized_keys'), verifyAuthKeys)
 
   const writeGrantFile = async (grantId: string, overrides: Record<string, unknown>): Promise<void> => {
@@ -385,19 +429,11 @@ try {
 
   await inside('bash', '-c', [
     'set -euo pipefail',
-    'chmod 0755 /opt/octopus/bin/octopus-ssh-deploy',
-    'chmod 0644 /etc/dsh-im/release-signing-pub.pem /etc/dsh-im/tenant-a-resident.patch.yml /etc/dsh-im/ingress.patch.yml /opt/qualification/cloud-onboarding-ingress-provider.mjs',
+    'chmod 0644 /etc/dsh-im/tenant-a-resident.patch.yml /etc/dsh-im/ingress.patch.yml /opt/qualification/cloud-onboarding-ingress-provider.mjs',
     'chmod 0600 /etc/dsh-im/ingress.env',
     'groupadd --gid 22010 dsh-im-admin',
     'useradd --uid 22011 --gid dsh-im-admin --create-home --shell /bin/sh octopus-verify',
-    'useradd --uid 22012 --gid dsh-im-admin --create-home --shell /bin/sh octopus-deploy',
-    'install -d -m 0700 -o octopus-deploy -g dsh-im-admin /home/octopus-deploy/.ssh',
     'install -d -m 0700 -o octopus-verify -g dsh-im-admin /home/octopus-verify/.ssh',
-    'cat > /etc/sudoers.d/octopus-deploy <<EOF',
-    'Defaults:octopus-deploy env_keep+="SSH_ORIGINAL_COMMAND"',
-    'octopus-deploy ALL=(root) NOPASSWD: /opt/octopus/bin/octopus-ssh-deploy',
-    'EOF',
-    'chmod 0440 /etc/sudoers.d/octopus-deploy',
     'cat > /etc/ssh/sshd_config.d/90-octopus-restricted.conf <<EOF',
     'PermitRootLogin no',
     'PasswordAuthentication no',
@@ -415,11 +451,13 @@ try {
     'sshd -t',
     'systemctl enable --now ssh || /usr/sbin/sshd',
   ].join('\n'))
-  await docker(['cp', join(temporary, 'deploy.authorized_keys'), `${container}:/home/octopus-deploy/.ssh/authorized_keys`])
+  await docker(['cp', join(temporary, 'deploy-expired.authorized_keys'), `${container}:/tmp/deploy-expired.authorized_keys`])
   await docker(['cp', join(temporary, 'verify.authorized_keys'), `${container}:/home/octopus-verify/.ssh/authorized_keys`])
   await inside('bash', '-c', [
     'set -euo pipefail',
-    'chown octopus-deploy:dsh-im-admin /home/octopus-deploy/.ssh/authorized_keys',
+    'cat /tmp/deploy-expired.authorized_keys >> /home/octopus-deploy/.ssh/authorized_keys',
+    'rm -f /tmp/deploy-expired.authorized_keys',
+    'chown "$(id -u octopus-deploy):$(id -g octopus-deploy)" /home/octopus-deploy/.ssh/authorized_keys',
     'chmod 0600 /home/octopus-deploy/.ssh/authorized_keys',
     'chown octopus-verify:dsh-im-admin /home/octopus-verify/.ssh/authorized_keys',
     'chmod 0600 /home/octopus-verify/.ssh/authorized_keys',
@@ -540,8 +578,32 @@ try {
   )
   recordCheck('stage3_expired_deploy_key_and_grant_rejected')
 
-  // Clean-Linux FIRST INSTALL over real sshd + zero-Node bootstrapper + embedded Node 24!
-  await writeGrantFile('grant-initial-1', {})
+  // Symlinked release bundle path rejected by private-custody bootstrapper BEFORE unpack or grant consumption.
+  await inside('bash', '-c', [
+    'set -euo pipefail',
+    `ln -sf "${remoteTarball}" /var/tmp/it-intake/symlink-bundle.tar.gz`,
+    `cp "${remoteTarball}.manifest.json" /var/tmp/it-intake/symlink-bundle.tar.gz.manifest.json`,
+    `cp "${remoteTarball}.manifest.json.sig" /var/tmp/it-intake/symlink-bundle.tar.gz.manifest.json.sig`,
+  ].join('\n'))
+  await expectReject(
+    () => broker!.call('admin_broker_ssh_install', {
+      host: '127.0.0.1',
+      port: sshHostPort,
+      sshUser: 'octopus-deploy',
+      identityPath: deployKey.priv,
+      grantId: 'grant-initial-1',
+      bundleSource: '/var/tmp/it-intake/symlink-bundle.tar.gz',
+      manifestSha256,
+      organizationName: 'Acme Pilot Org',
+      firstAdminMemberId: 'member-alice',
+    }),
+    'BUNDLE_NOT_FOUND',
+    'Symlinked bundle rejected before custody verification or grant consumption',
+  )
+  recordCheck('stage3_symlink_bundle_rejected_before_unpack')
+
+  // Clean-Linux FIRST INSTALL over real sshd + zero-Node custody bootstrapper + embedded Node 24!
+  // Uses `grant-initial-1` and `remoteTarball` directly provisioned by `octopus-server-init.sh`.
   const install1 = await broker.call<{
     deploySummary: {
       endpointUrl: string

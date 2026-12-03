@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { type ReactNode, useCallback, useEffect, useRef, useState } from 'react'
 import type {
   AssistantProfile,
   AssistantProfileId,
@@ -47,6 +47,8 @@ export interface TeamViewProps extends PropsLocale<typeof NS> {
   onArchiveMemory?: ((id: MemoryEntryId, expectedRevision: number) => Promise<void>) | undefined
   onUnarchiveMemory?: ((id: MemoryEntryId, expectedRevision: number) => Promise<void>) | undefined
   onPromoteMemory?: ((id: MemoryEntryId) => Promise<void>) | undefined
+  /** Optional cross-plugin action slot content rendered in the standing team header. */
+  renderHeaderActions?: (() => ReactNode) | undefined
 }
 
 export function TeamView({
@@ -75,6 +77,7 @@ export function TeamView({
   onArchiveMemory,
   onUnarchiveMemory,
   onPromoteMemory,
+  renderHeaderActions,
 }: TeamViewProps) {
   const [internalTab, setInternalTab] = useState<TeamViewTab>('discussion')
   const [showEditor, setShowEditor] = useState(false)
@@ -131,6 +134,9 @@ export function TeamView({
         </div>
 
         <div className={css.headerActions}>
+          {renderHeaderActions && (
+            <div data-testid="team-header-actions-slot">{renderHeaderActions()}</div>
+          )}
           <button
             type="button"
             data-testid="open-dock-button"

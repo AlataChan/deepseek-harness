@@ -58,10 +58,28 @@ async function main() {
   const outDir = resolve(optionalStringFlag(flags, 'out-dir') ?? join(REPO_ROOT, 'dist/linux-release'))
   const signingKeyPath = optionalStringFlag(flags, 'signing-key')
   const writeSigningKeyPath = optionalStringFlag(flags, 'write-signing-key')
+  const ephemeralQaKey = flags['ephemeral-qa-key'] === true
+  const allowDirtyQa = flags['allow-dirty-qa'] === true
+
+  if (!signingKeyPath && !ephemeralQaKey) {
+    throw createCodedError(
+      'RELEASE_SIGNING_KEY_REQUIRED',
+      'Refusing to sign a release bundle without --signing-key <ed25519-pem>; pass --ephemeral-qa-key ONLY for disposable QA/qualification builds',
+    )
+  }
 
   const rootPkg = JSON.parse(await fs.readFile(join(REPO_ROOT, 'package.json'), 'utf8'))
   const version = typeof rootPkg.version === 'string' ? rootPkg.version : '0.0.0'
-  const gitSha = await run('git', ['rev-parse', '--short=10', 'HEAD'], 15_000).catch(() => 'unknown')
+  const gitCommit = await run('git', ['rev-parse', 'HEAD'], 15_000).catch(() => 'unknown')
+  const gitSha = gitCommit === 'unknown' ? 'unknown' : gitCommit.slice(0, 10)
+  const porcelain = await run('git', ['status', '--porcelain', '--untracked-files=no'], 15_000).catch(() => '')
+  const gitDirty = porcelain.length > 0
+  if (gitDirty && !allowDirtyQa) {
+    throw createCodedError(
+      'DIRTY_WORKTREE',
+      'Refusing to build a release bundle from uncommitted source changes; commit first or pass --allow-dirty-qa for QA-only artifacts',
+    )
+  }
 
   const requiredBuilt = [
     join(REPO_ROOT, 'packages/experimental/im-feishu/lib/index.js'),
@@ -173,6 +191,7 @@ async function main() {
       'octopus-ssh-deploy.mjs',
       'octopus-linux-install.mjs',
       'octopus-ssh-deploy-bootstrap.sh',
+      'octopus-server-init.sh',
     ]
     /** @type {Record<string, string>} */
     const scriptDigests = {}
@@ -214,11 +233,16 @@ async function main() {
     // 7. Sign canonical manifest JSON with Ed25519.
     let privateKeyPem
     let publicKeyPem
+    /** @type {'provisioned-release-key' | 'ephemeral-qualification-only'} */
+    let signerMode
     if (signingKeyPath) {
       privateKeyPem = await fs.readFile(resolve(signingKeyPath), 'utf8')
       const pubOut = await run('openssl', ['pkey', '-in', resolve(signingKeyPath), '-pubout'], 15_000)
       publicKeyPem = `${pubOut}\n`
+      signerMode = 'provisioned-release-key'
     } else {
+      signerMode = 'ephemeral-qualification-only'
+      process.stderr.write('[octopus-linux-release] WARNING: signing with an ephemeral QA-only Ed25519 key; do NOT ship as a production release\n')
       const pair = generateKeyPairSync('ed25519', {
         publicKeyEncoding: { type: 'spki', format: 'pem' },
         privateKeyEncoding: { type: 'pkcs8', format: 'pem' },
@@ -231,12 +255,17 @@ async function main() {
       }
     }
 
+    const qaOnly = signerMode !== 'provisioned-release-key' || gitDirty
     const manifestObj = {
       schemaVersion: 1,
       product: 'octopus-cloud-linux',
       version,
       arch,
       gitSha,
+      gitCommit,
+      gitDirty,
+      signerMode,
+      qaOnly,
       buildId,
       createdAt: new Date().toISOString(),
       nodeVersion,
@@ -266,6 +295,11 @@ async function main() {
       ok: true,
       arch,
       version,
+      gitSha,
+      gitCommit,
+      gitDirty,
+      signerMode,
+      qaOnly,
       nodeVersion,
       tarballPath,
       bundleBytes: tarballStat.size,

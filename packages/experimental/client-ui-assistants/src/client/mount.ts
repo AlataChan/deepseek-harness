@@ -65,6 +65,30 @@ declare module '@deepseek-ai/dsh-client-ui-slots' {
   interface LocaleNamespaceMap {
     assistants: AssistantLocaleKey
   }
+  interface SlotMap {
+    /** Cross-plugin action buttons/badges rendered inside an employee profile detail drawer. */
+    'assistants.detail.actions': {
+      kind: 'list'
+      scope: 'root'
+      owner: {
+        readonly profileId: string
+        readonly profileName: string
+        readonly revision: number
+      }
+    }
+    /** Cross-plugin action buttons/badges rendered in a standing team header. */
+    'assistants.team.header.actions': {
+      kind: 'list'
+      scope: 'root'
+      owner: {
+        readonly teamId: string
+        readonly teamName: string
+        readonly revision: number
+        readonly templateId?: string | undefined
+        readonly sharedWorkspaceId?: string | undefined
+      }
+    }
+  }
 }
 
 /** Panel identifier brand for the assistants directory. */
@@ -767,6 +791,10 @@ export function registerUi(ctx: ClientContext, ops?: AssistantClientOps): void {
         name: 'main',
         key: PANEL_ID,
         locale: NS,
+        children: {
+          'assistants.detail.actions': { kind: 'list', scope: 'root' },
+          'assistants.team.header.actions': { kind: 'list', scope: 'root' },
+        },
         inject: (): AssistantDirectoryInjected => ({
           loadProfiles,
           loadTeams,

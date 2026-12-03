@@ -1,5 +1,5 @@
 import { AvatarPicker, EntityAvatar, DEFAULT_AVATAR } from './EntityAvatar.tsx'
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { type ReactNode, useCallback, useEffect, useRef, useState } from 'react'
 import type { ModelSelection } from '@deepseek-ai/dsh-agent'
 import type {
   AssistantConversation,
@@ -36,6 +36,8 @@ export interface AssistantDetailDrawerProps {
   onRemoveMemory?: ((id: MemoryEntryId, expectedRevision: number) => Promise<void>) | undefined
   onArchiveMemory?: ((id: MemoryEntryId, expectedRevision: number) => Promise<void>) | undefined
   onUnarchiveMemory?: ((id: MemoryEntryId, expectedRevision: number) => Promise<void>) | undefined
+  /** Optional cross-plugin action slot content rendered for this employee profile. */
+  renderActions?: (() => ReactNode) | undefined
   t: (key: AssistantLocaleKey) => string
 }
 
@@ -68,6 +70,7 @@ function AssistantDetailDrawerContent({
   onRemoveMemory,
   onArchiveMemory,
   onUnarchiveMemory,
+  renderActions,
   t,
 }: AssistantDetailDrawerProps) {
   const [selectedModelKey, setSelectedModelKey] = useState(() => modelRouteValue(conversation?.modelOverride))
@@ -204,6 +207,12 @@ function AssistantDetailDrawerContent({
             <span className={css.label}>{t('name')}</span>
             <p className={css.text}>{profile.name}</p>
           </div>
+
+          {renderActions && (
+            <div className={css.section} data-testid="assistant-detail-actions-slot">
+              {renderActions()}
+            </div>
+          )}
 
           {profile.responsibility && (
             <div className={css.section}>

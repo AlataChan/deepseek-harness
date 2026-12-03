@@ -1,0 +1,16 @@
+# Bilingual-pair consistency record for guide.md (docs/i18n/README.md): per heading
+# section, a hash of its English and Chinese blocks outside code blocks and generated regions.
+# After editing either side, bring the other along and re-record with:
+#   pnpm run verify-translation-pairing --write docs/upgrade-guide/v0.2.1-alpha.1/im-feishu-disable-legacy-admin-tokens/guide.md
+/:
+  en: 009b181ae35d208d
+  zh: 3e395caefcc83e6d
+/legacy-bearer-admin-tokens-are-disabled-on-privileged-cloud-routes:
+  en: a5a0253f304c4451
+  zh: aee7b8f968dc1f60
+/legacy-bearer-admin-tokens-are-disabled-on-privileged-cloud-routes/change:
+  en: 33140856a56ce952
+  zh: a832b85bdeb49542
+/legacy-bearer-admin-tokens-are-disabled-on-privileged-cloud-routes/migration:
+  en: e88cde6e95cc2f59
+  zh: 1ff3eb8e7483b735

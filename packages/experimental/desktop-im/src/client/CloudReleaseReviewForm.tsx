@@ -8,7 +8,7 @@
  * @module @deepseek-ai/dsh-experimental-desktop-im/client/CloudReleaseReviewForm
  */
 
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import type {
   CloudAudienceScope,
   CloudOrgConnectionSummary,
@@ -77,9 +77,12 @@ export function CloudReleaseReviewForm({
   const initialDraftKey = orgStatus?.draft ? `${orgStatus.draft.sourceKind}:${orgStatus.draft.sourceId}` : ''
   const [selectedKey, setSelectedKey] = useState(initialDraftKey)
   const [workspaceDir, setWorkspaceDir] = useState(orgStatus?.draft?.workspaceDir ?? '')
+  const [scannedWorkspaceDir, setScannedWorkspaceDir] = useState<string | null>(null)
   const [scannedFiles, setScannedFiles] = useState<readonly WorkspaceReleaseFileCandidate[]>([])
-  const [selectedPaths, setSelectedPaths] = useState<readonly string[]>(orgStatus?.draft?.selectedRelativePaths ?? [])
+  const [selectedPaths, setSelectedPaths] = useState<readonly string[]>([])
   const [guidelinesFile, setGuidelinesFile] = useState('guidelines.md')
+  const scanGenRef = useRef(0)
+  const appliedDraftRef = useRef<string | null>(null)
 
   const projects = capabilities?.authorizedProjects ?? orgStatus?.authorizedProjects ?? []
   const modelRoutes = capabilities?.availableModelRoutes ?? []
@@ -100,6 +103,7 @@ export function CloudReleaseReviewForm({
   const [linuxValidation, setLinuxValidation] = useState<CloudValidationReportClient | null>(null)
   const [submittedResult, setSubmittedResult] = useState<CloudPublicationRequestSubmitResult | null>(null)
   const [busy, setBusy] = useState(false)
+  const [scanning, setScanning] = useState(false)
   const [errorMsg, setErrorMsg] = useState<string | null>(null)
 
   // Automatic single-choice inventory selection whenever Linux capabilities arrive or update.
@@ -117,13 +121,67 @@ export function CloudReleaseReviewForm({
     }
   }, [candidates, selectedKey])
 
+  // Apply persisted draft metadata when it arrives or changes, invalidating stale previews
+  // until the draft's exact workspace directory is freshly scanned and verified.
+  useEffect(() => {
+    const draft = orgStatus?.draft
+    if (!draft) return
+    const draftStamp = `${draft.sourceKind}:${draft.sourceId}:${draft.workspaceDir ?? ''}:${draft.savedAt}`
+    if (appliedDraftRef.current === draftStamp) return
+    appliedDraftRef.current = draftStamp
+    scanGenRef.current += 1
+    setSelectedKey(`${draft.sourceKind}:${draft.sourceId}`)
+    if (draft.audienceScope) {
+      setAudienceScope(draft.audienceScope)
+      if (draft.audienceScope !== 'organization_wide') setOrgWideConfirmed(false)
+    }
+    if (draft.workspaceDir) {
+      setWorkspaceDir(draft.workspaceDir)
+    }
+    setScannedWorkspaceDir(null)
+    setScannedFiles([])
+    setSelectedPaths([])
+    setPreflightResult(null)
+    setLinuxValidation(null)
+    setSubmittedResult(null)
+  }, [orgStatus?.draft])
+
   const selectedCandidate = candidates.find(item => `${item.kind}:${item.id}` === selectedKey) ?? candidates[0] ?? null
   const localOnlyDeps = selectedCandidate
     ? Array.from(new Set(selectedCandidate.seats.flatMap(seat => seat.localOnlyDependencies)))
     : []
 
-  const selectedFileRecords = scannedFiles.filter(f => f.selectable && selectedPaths.includes(f.relativePath))
+  const normalizedWorkspaceDir = workspaceDir.trim()
+  const scanMatchesWorkspace = Boolean(
+    normalizedWorkspaceDir && scannedWorkspaceDir && scannedWorkspaceDir === normalizedWorkspaceDir,
+  )
+  const selectedFileRecords = scanMatchesWorkspace
+    ? scannedFiles.filter(f => f.selectable && selectedPaths.includes(f.relativePath))
+    : []
   const totalSelectedBytes = selectedFileRecords.reduce((acc, f) => acc + f.bytes, 0)
+  const previewBound = Boolean(
+    scanMatchesWorkspace
+    && selectedPaths.length > 0
+    && selectedFileRecords.length === selectedPaths.length
+    && selectedFileRecords.every(f => f.selectable && typeof f.sha256 === 'string' && f.sha256.length === 64),
+  )
+
+  const invalidateReviewChecks = () => {
+    setPreflightResult(null)
+    setLinuxValidation(null)
+    setSubmittedResult(null)
+  }
+
+  const handleWorkspaceDirChange = (nextDir: string) => {
+    scanGenRef.current += 1
+    setScanning(false)
+    setWorkspaceDir(nextDir)
+    setScannedWorkspaceDir(null)
+    setScannedFiles([])
+    setSelectedPaths([])
+    invalidateReviewChecks()
+    setErrorMsg(null)
+  }
 
   const resolvedRoute = (() => {
     const [provider, model] = selectedModelKey.split('::')
@@ -143,22 +201,43 @@ export function CloudReleaseReviewForm({
     }
   }
 
-  const scanWorkspace = (dir: string) => run(async () => {
-    const res = await actions.listWorkspaceFiles(dir)
-    setWorkspaceDir(res.workspaceDir)
-    setScannedFiles(res.files)
-    const selectablePaths = res.files.filter(f => f.selectable).map(f => f.relativePath)
-    const nextSelected = selectablePaths.includes('guidelines.md')
-      ? ['guidelines.md']
-      : selectablePaths.slice(0, 1)
-    setSelectedPaths(nextSelected)
-    if (nextSelected[0]) setGuidelinesFile(nextSelected[0])
-    setPreflightResult(null)
-    setLinuxValidation(null)
-    setSubmittedResult(null)
-  })
+  const scanWorkspace = async (dir: string, preferredPaths?: readonly string[]) => {
+    const trimmed = dir.trim()
+    const myGen = ++scanGenRef.current
+    setScanning(true)
+    setErrorMsg(null)
+    setWorkspaceDir(trimmed)
+    setScannedWorkspaceDir(null)
+    setScannedFiles([])
+    setSelectedPaths([])
+    invalidateReviewChecks()
+    try {
+      const res = await actions.listWorkspaceFiles(trimmed)
+      if (scanGenRef.current !== myGen) return
+      const canonicalDir = res.workspaceDir.trim()
+      setWorkspaceDir(canonicalDir)
+      setScannedWorkspaceDir(canonicalDir)
+      setScannedFiles(res.files)
+      const selectablePaths = res.files.filter(f => f.selectable).map(f => f.relativePath)
+      const preferredValid = (preferredPaths ?? []).filter(p => selectablePaths.includes(p))
+      const nextSelected = preferredValid.length > 0
+        ? preferredValid
+        : selectablePaths.includes('guidelines.md')
+          ? ['guidelines.md']
+          : selectablePaths.slice(0, 1)
+      setSelectedPaths(nextSelected)
+      if (nextSelected[0]) setGuidelinesFile(nextSelected[0])
+      invalidateReviewChecks()
+    } catch (error) {
+      if (scanGenRef.current !== myGen) return
+      setErrorMsg(error instanceof Error ? error.message : t('cloudActionError'))
+    } finally {
+      if (scanGenRef.current === myGen) setScanning(false)
+    }
+  }
 
   const toggleFile = (relativePath: string) => {
+    if (!scanMatchesWorkspace) return
     setSelectedPaths((prev) => {
       const next = prev.includes(relativePath)
         ? prev.filter(p => p !== relativePath)
@@ -168,16 +247,16 @@ export function CloudReleaseReviewForm({
       }
       return next
     })
-    setPreflightResult(null)
-    setLinuxValidation(null)
+    invalidateReviewChecks()
   }
 
   const buildPreflightInput = (): CloudPreflightInput => {
     if (!selectedCandidate) throw new Error(t('cloudCandidateEmpty'))
+    if (!previewBound || !scannedWorkspaceDir) throw new Error(t('cloudReviewScanRequired'))
     return {
       sourceKind: selectedCandidate.kind,
       sourceId: selectedCandidate.id,
-      workspaceDir: workspaceDir.trim(),
+      workspaceDir: scannedWorkspaceDir,
       selectedRelativePaths: [...selectedPaths],
       ...(groupReadable ? { groupReadablePaths: [...selectedPaths] } : {}),
       guidelinesFile: guidelinesFile.trim() || selectedPaths[0] || 'guidelines.md',
@@ -193,12 +272,45 @@ export function CloudReleaseReviewForm({
     }
   }
 
+  const handleSubmit = () => run(async () => {
+    if (!previewBound || !scannedWorkspaceDir) {
+      throw new Error(t('cloudReviewScanRequired'))
+    }
+    const submitGen = scanGenRef.current
+    const reviewedDigests = new Map(selectedFileRecords.map(f => [f.relativePath, { bytes: f.bytes, sha256: f.sha256 }]))
+    const fresh = await actions.listWorkspaceFiles(scannedWorkspaceDir)
+    if (scanGenRef.current !== submitGen) return
+    const freshDir = fresh.workspaceDir.trim()
+    const freshByPath = new Map(fresh.files.map(f => [f.relativePath, f]))
+    const changed = freshDir !== scannedWorkspaceDir
+      || selectedPaths.some((relPath) => {
+        const expected = reviewedDigests.get(relPath)
+        const current = freshByPath.get(relPath)
+        return !expected || !current || !current.selectable || current.bytes !== expected.bytes || current.sha256 !== expected.sha256
+      })
+    if (changed) {
+      setWorkspaceDir(freshDir)
+      setScannedWorkspaceDir(freshDir)
+      setScannedFiles(fresh.files)
+      setSelectedPaths(prev => prev.filter(p => freshByPath.get(p)?.selectable === true))
+      invalidateReviewChecks()
+      throw new Error(t('cloudReviewFilesChangedRescan'))
+    }
+    const res = await actions.submitPublicationRequest({
+      ...buildPreflightInput(),
+      audienceScope,
+      organizationWideConfirmed: audienceScope === 'organization_wide' ? orgWideConfirmed : false,
+    })
+    if (scanGenRef.current !== submitGen) return
+    setSubmittedResult(res)
+    onSubmitted(res)
+  })
+
   const orgWideBlocked = audienceScope === 'organization_wide' && !orgWideConfirmed
   const canSubmit = Boolean(
     orgStatus?.connected
     && selectedCandidate
-    && workspaceDir.trim()
-    && selectedPaths.length > 0
+    && previewBound
     && projectCode.trim()
     && modelCredentialRef.trim()
     && !orgWideBlocked,
@@ -286,7 +398,7 @@ export function CloudReleaseReviewForm({
           <div className={css.actions}>
             <input
               value={workspaceDir}
-              onChange={e => setWorkspaceDir(e.target.value)}
+              onChange={e => handleWorkspaceDirChange(e.target.value)}
               disabled={busy}
               data-testid="review-workspace-input"
             />
@@ -303,7 +415,11 @@ export function CloudReleaseReviewForm({
             <button
               type="button"
               disabled={busy || !workspaceDir.trim()}
-              onClick={() => void scanWorkspace(workspaceDir.trim())}
+              data-testid="review-scan-files-btn"
+              onClick={() => void scanWorkspace(
+                workspaceDir.trim(),
+                orgStatus?.draft?.workspaceDir === workspaceDir.trim() ? orgStatus.draft.selectedRelativePaths : undefined,
+              )}
             >
               {t('cloudReviewScanFiles')}
             </button>
@@ -314,6 +430,11 @@ export function CloudReleaseReviewForm({
       {/* Real interactive workspace file picker + upload preview (replaces comma-separated raw text) */}
       <div className={css.field} data-testid="review-file-picker">
         <span>{t('cloudReviewFilePickerTitle')}</span>
+        {!scanMatchesWorkspace && normalizedWorkspaceDir && (
+          <div className={css.warningBox} role="note" data-testid="review-scan-required">
+            <span>{t('cloudReviewScanRequired')}</span>
+          </div>
+        )}
         {scannedFiles.length === 0
           ? <small className={css.hint}>{t('cloudReviewFilePickerEmpty')}</small>
           : (
@@ -420,9 +541,11 @@ export function CloudReleaseReviewForm({
       <div className={css.actions}>
         <button
           type="button"
-          disabled={busy || !selectedCandidate || !workspaceDir.trim() || selectedPaths.length === 0}
+          disabled={busy || scanning || !selectedCandidate || !previewBound}
           onClick={() => void run(async () => {
+            const gen = scanGenRef.current
             const res = await actions.preflight(buildPreflightInput())
+            if (scanGenRef.current !== gen) return
             setPreflightResult(res)
           })}
         >
@@ -430,9 +553,11 @@ export function CloudReleaseReviewForm({
         </button>
         <button
           type="button"
-          disabled={busy || !orgStatus?.connected || !selectedCandidate || !workspaceDir.trim() || selectedPaths.length === 0}
+          disabled={busy || scanning || !orgStatus?.connected || !selectedCandidate || !previewBound}
           onClick={() => void run(async () => {
+            const gen = scanGenRef.current
             const res = await actions.validateOnServer(buildPreflightInput())
+            if (scanGenRef.current !== gen) return
             setLinuxValidation(res.linuxValidation)
           })}
         >
@@ -440,17 +565,9 @@ export function CloudReleaseReviewForm({
         </button>
         <button
           type="button"
-          disabled={busy || !canSubmit}
+          disabled={busy || scanning || !canSubmit}
           data-testid="review-submit-request-btn"
-          onClick={() => void run(async () => {
-            const res = await actions.submitPublicationRequest({
-              ...buildPreflightInput(),
-              audienceScope,
-              organizationWideConfirmed: audienceScope === 'organization_wide' ? orgWideConfirmed : false,
-            })
-            setSubmittedResult(res)
-            onSubmitted(res)
-          })}
+          onClick={() => void handleSubmit()}
         >
           {t('cloudReviewSubmitRequest')}
         </button>

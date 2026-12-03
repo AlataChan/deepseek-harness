@@ -10,6 +10,9 @@
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { ResidentPublishPanel, type ResidentCloudActions } from '../src/client/ResidentPublishPanel.tsx'
+import { CloudReleaseReviewForm } from '../src/client/CloudReleaseReviewForm.tsx'
+import { CloudApprovalInboxSection } from '../src/client/CloudApprovalInboxSection.tsx'
+import { EmployeeCloudPublishSlot, StandingTeamCloudPublishSlot } from '../src/client/CloudEntitySlotActions.tsx'
 import { zh, en, type ImLocaleKey } from '../src/client/locales.ts'
 import type { NativeAdminBrokerClient } from '../src/client/native-broker.ts'
 import type {
@@ -459,5 +462,326 @@ describe('Desktop v2 Cloud Onboarding, Interactive File Picker, Audience Guard, 
     await waitFor(() => expect(screen.getByTestId('ssh-install-isolation-unavailable')).toBeTruthy())
     expect(screen.getByTestId('ssh-install-isolation-unavailable').textContent).toContain(en.cloudSshFallbackGuidance)
     expect((screen.getByText(en.cloudSshRunInstall) as HTMLButtonElement).disabled).toBe(true)
+  })
+
+  it('invalidates file selection across Dir A vs Dir B with same filename, draft, superseded scans, and byte changes', async () => {
+    const t = (key: ImLocaleKey) => zh[key]
+    const SHA_DIR_A = '1'.repeat(64)
+    const SHA_DIR_B = '2'.repeat(64)
+    const SHA_DIR_B_MUTATED = '3'.repeat(64)
+    let dirBHash = SHA_DIR_B
+    let resolveSlowDirA: ((value: {
+      workspaceDir: string
+      truncated: boolean
+      files: { relativePath: string; bytes: number; sha256: string; selectable: boolean }[]
+    }) => void) | null = null
+    let slowNextDirA = false
+
+    const submitSpy = vi.fn(async () => {
+      throw new Error('should not upload stale bytes')
+    })
+    const listFilesSpy = vi.fn(async (dir: string) => {
+      if (dir === '/ws/dir-a') {
+        const result = {
+          workspaceDir: '/ws/dir-a',
+          truncated: false,
+          files: [{ relativePath: 'guidelines.md', bytes: 120, sha256: SHA_DIR_A, selectable: true }],
+        }
+        if (slowNextDirA) {
+          slowNextDirA = false
+          return await new Promise<typeof result>((resolve) => { resolveSlowDirA = resolve })
+        }
+        return result
+      }
+      return {
+        workspaceDir: '/ws/dir-b',
+        truncated: false,
+        files: [{ relativePath: 'guidelines.md', bytes: 240, sha256: dirBHash, selectable: true }],
+      }
+    })
+
+    const { actions } = makeFixture({ isolated: true, withSession: true })
+    const baseOrg = await actions.org?.getOrgStatus()
+    if (!baseOrg) throw new Error('missing base org')
+    const orgConnected: CloudOrgConnectionSummary = {
+      ...baseOrg,
+      connected: true,
+      organizationName: '绿水公益基金会',
+      memberId: 'mem-bob',
+      displayName: '王博',
+      role: 'member',
+      authorizedProjects: ['proj-river'],
+      draft: {
+        sourceKind: 'employee',
+        sourceId: 'emp-river',
+        sourceName: '巡河专员',
+        workspaceDir: '/ws/dir-a',
+        selectedRelativePaths: ['guidelines.md'],
+        audienceScope: 'narrow',
+        savedAt: '2026-12-02T00:00:00.000Z',
+      },
+    }
+    const candidates = await actions.listCandidates()
+    const status = await actions.getStatus()
+
+    render(
+      <CloudReleaseReviewForm
+        candidates={candidates}
+        capabilities={status.capabilities}
+        orgStatus={orgConnected}
+        actions={{
+          pickDirectory: vi.fn(async () => '/ws/dir-b'),
+          listWorkspaceFiles: listFilesSpy,
+          preflight: vi.fn(async () => { throw new Error('unused') }),
+          validateOnServer: vi.fn(async () => { throw new Error('unused') }),
+          submitPublicationRequest: submitSpy,
+        }}
+        onSubmitted={vi.fn()}
+        t={t}
+      />,
+    )
+
+    // 1. Persisted draft MUST start with Submit disabled until its exact workspace is freshly scanned!
+    const submitBtn = screen.getByTestId('review-submit-request-btn') as HTMLButtonElement
+    expect(submitBtn.disabled).toBe(true)
+    expect(screen.getByTestId('review-scan-required')).toBeTruthy()
+
+    // 2. Scan Dir A -> preview bound to Dir A (`111111111111`) and Submit enabled.
+    fireEvent.click(screen.getByTestId('review-scan-files-btn'))
+    await waitFor(() => expect(screen.getByTestId('review-upload-preview')).toBeTruthy())
+    expect(screen.getByTestId('review-file-picker').textContent).toContain('111111111111')
+    expect(submitBtn.disabled).toBe(false)
+
+    // 3. Change workspaceDir Dir A -> Dir B: immediately clears selection/preview & disables Submit!
+    fireEvent.change(screen.getByTestId('review-workspace-input'), { target: { value: '/ws/dir-b' } })
+    expect(submitBtn.disabled).toBe(true)
+    expect(screen.queryByTestId('review-upload-preview')).toBeNull()
+    expect(screen.getByTestId('review-scan-required')).toBeTruthy()
+
+    // 4. Out-of-order async scans: slow Dir A scan resolves AFTER Dir B scan -> stale Dir A discarded!
+    slowNextDirA = true
+    fireEvent.change(screen.getByTestId('review-workspace-input'), { target: { value: '/ws/dir-a' } })
+    fireEvent.click(screen.getByTestId('review-scan-files-btn'))
+    await waitFor(() => expect(resolveSlowDirA).not.toBeNull())
+
+    fireEvent.change(screen.getByTestId('review-workspace-input'), { target: { value: '/ws/dir-b' } })
+    fireEvent.click(screen.getByTestId('review-scan-files-btn'))
+    await waitFor(() => expect(screen.getByTestId('review-file-picker').textContent).toContain('222222222222'))
+
+    resolveSlowDirA?.({
+      workspaceDir: '/ws/dir-a',
+      truncated: false,
+      files: [{ relativePath: 'guidelines.md', bytes: 120, sha256: SHA_DIR_A, selectable: true }],
+    })
+    await new Promise(resolveWait => setTimeout(resolveWait, 20))
+    expect(screen.getByTestId('review-file-picker').textContent).toContain('222222222222')
+    expect(screen.getByTestId('review-file-picker').textContent).not.toContain('111111111111')
+
+    // 5. Mutate Dir B `guidelines.md` bytes BEFORE Submit -> refuses stale upload, refreshes preview!
+    dirBHash = SHA_DIR_B_MUTATED
+    fireEvent.click(submitBtn)
+    await waitFor(() => expect(screen.getByRole('alert').textContent).toContain(zh.cloudReviewFilesChangedRescan))
+    expect(submitSpy).not.toHaveBeenCalled()
+    expect(screen.getByTestId('review-file-picker').textContent).toContain('333333333333')
+  })
+
+  it('completes pending -> approve only -> approved -> activate lifecycle and handles revoked session', async () => {
+    const t = (key: ImLocaleKey) => zh[key]
+    const { actions } = makeFixture({ isolated: true, withSession: true })
+    const initialInbox = await actions.inbox?.listRequests()
+    let req = initialInbox?.requests[0]
+    expect(req).toBeTruthy()
+    if (!req) return
+
+    let failNextActivateWith403 = false
+    const invalidatedSpy = vi.fn()
+    const brokerPrivileged = vi.fn(async (args: { path: string; body: Record<string, unknown>; confirmation: unknown }) => {
+      if (args.path === '/v1/org/requests/decide') {
+        req = { ...req, status: 'approved' }
+        return { statusCode: 200, body: { alreadyDecided: false, request: req } }
+      }
+      if (args.path === '/v1/org/requests/activate') {
+        if (failNextActivateWith403) {
+          failNextActivateWith403 = false
+          return { statusCode: 403, body: { code: 'ADMIN_GRANT_REVOKED', message: 'revoked' } }
+        }
+        req = { ...req, status: 'activated' }
+        return { statusCode: 200, body: { idempotentReplay: false, request: req } }
+      }
+      throw new Error(`unexpected path ${args.path}`)
+    })
+
+    const baseBroker = actions.broker
+    const baseOrg = await actions.org?.getOrgStatus()
+    if (!baseBroker || !baseOrg) throw new Error('missing fixture broker/org')
+    const broker: NativeAdminBrokerClient = { ...baseBroker, privilegedRequest: brokerPrivileged }
+    const orgConnected: CloudOrgConnectionSummary = {
+      ...baseOrg,
+      connected: true,
+      organizationName: '绿水公益基金会',
+      memberId: 'admin-alice',
+      role: 'admin',
+      authorizedProjects: ['proj-river'],
+    }
+    const session = await broker.sessionStatus('tenant-eco')
+    const isolation = await broker.isolationStatus()
+
+    const inboxActions = {
+      listRequests: vi.fn(async () => ({
+        tenantId: 'tenant-eco',
+        organizationName: '绿水公益基金会',
+        isHostAdmin: true,
+        pendingCount: req.status === 'pending' ? 1 : 0,
+        totalCount: 1,
+        requests: [req],
+      })),
+      getRequest: vi.fn(async () => req),
+    }
+
+    render(
+      <CloudApprovalInboxSection
+        orgStatus={orgConnected}
+        broker={broker}
+        isolation={isolation}
+        adminSession={session}
+        actions={inboxActions}
+        onAdminSessionInvalidated={invalidatedSpy}
+        t={t}
+      />,
+    )
+
+    // 1. Approve only -> status transitions from `pending` to `approved`, showing Activate button!
+    await waitFor(() => expect(screen.getByTestId('cloud-inbox-approve-only-btn')).toBeTruthy())
+    fireEvent.click(screen.getByTestId('cloud-inbox-approve-only-btn'))
+    await waitFor(() => expect(screen.getByTestId('cloud-inbox-activate-approved-btn')).toBeTruthy())
+    expect(brokerPrivileged.mock.calls[0]?.[0]).toMatchObject({
+      path: '/v1/org/requests/decide',
+      body: { decision: 'approve', autoActivate: false },
+    })
+
+    // 2. Stale/revoked session on Activate -> calls onAdminSessionInvalidated, keeps request `approved`!
+    failNextActivateWith403 = true
+    fireEvent.click(screen.getByTestId('cloud-inbox-activate-approved-btn'))
+    await waitFor(() => expect(invalidatedSpy).toHaveBeenCalledTimes(1))
+    expect(screen.getByRole('alert').textContent).toContain(zh.cloudInboxSessionExpiredNote)
+
+    // 3. Re-verified Activate -> `/v1/org/requests/activate` with `activate_revision` confirmation -> `activated`!
+    fireEvent.click(screen.getByTestId('cloud-inbox-activate-approved-btn'))
+    await waitFor(() => expect(screen.getByTestId('cloud-inbox-rollback-btn')).toBeTruthy())
+    expect(brokerPrivileged.mock.calls[2]?.[0]).toMatchObject({
+      path: '/v1/org/requests/activate',
+      body: { requestId: REQ_ID },
+      confirmation: {
+        action: 'activate_revision',
+        organizationName: '绿水公益基金会',
+        requestId: REQ_ID,
+        candidateRevisionId: 'rev-1',
+        manifestDigest: SHA_A,
+      },
+    })
+    expect(screen.getByText(zh.cloudReviewPublishedNoFeishu)).toBeTruthy()
+  })
+
+  it('renders decoupled employee & standing-team publish slots, saves drafts offline, and hides unsupported teams', async () => {
+    const t = (key: ImLocaleKey) => zh[key]
+    const savedDrafts: unknown[] = []
+    const disconnectedOrg: CloudOrgConnectionSummary = {
+      configured: false,
+      connected: false,
+      endpointUrl: null,
+      caCertPem: null,
+      serverCertSha256: null,
+      tenantId: null,
+      organizationName: null,
+      memberId: null,
+      displayName: null,
+      role: null,
+      deviceId: null,
+      deviceLabel: null,
+      publicKeyFingerprint: null,
+      authorizedProjects: [],
+      negotiatedProtocolVersion: null,
+      capabilities: null,
+      pendingEnrollment: null,
+      draft: null,
+    }
+    const saveDraftSpy = vi.fn(async (draft: CloudOrgConnectionSummary['draft']) => {
+      savedDrafts.push(draft)
+      return { ...disconnectedOrg, draft }
+    })
+
+    // 1. Employee slot while disconnected -> saves employee draft cleanly!
+    const empView = render(
+      <EmployeeCloudPublishSlot
+        profileId="emp-river"
+        profileName="巡河专员"
+        revision={1}
+        getOrgStatus={vi.fn(async () => disconnectedOrg)}
+        listRequests={vi.fn(async () => ({
+          tenantId: 'tenant-eco',
+          organizationName: '绿水公益基金会',
+          isHostAdmin: false,
+          pendingCount: 0,
+          totalCount: 0,
+          requests: [],
+        }))}
+        saveDraft={saveDraftSpy}
+        t={t}
+      />,
+    )
+    fireEvent.click(screen.getByTestId('cloud-slot-publish-employee-emp-river'))
+    await waitFor(() => expect(screen.getByTestId('cloud-slot-draft-saved')).toBeTruthy())
+    expect(savedDrafts[0]).toMatchObject({ sourceKind: 'employee', sourceId: 'emp-river', sourceName: '巡河专员' })
+    empView.unmount()
+
+    // 2. Supported standing team (`document`) renders button & badge; unsupported template returns null!
+    const connectedOrg: CloudOrgConnectionSummary = { ...disconnectedOrg, connected: true, role: 'admin' }
+    const { actions } = makeFixture({ isolated: true, withSession: true })
+    const pendingReq = (await actions.inbox?.listRequests())?.requests[0]
+    const teamView = render(
+      <>
+        <StandingTeamCloudPublishSlot
+          teamId="team-doc"
+          teamName="公文团队"
+          revision={2}
+          templateId="document"
+          getOrgStatus={vi.fn(async () => connectedOrg)}
+          listRequests={vi.fn(async () => ({
+            tenantId: 'tenant-eco',
+            organizationName: '绿水公益基金会',
+            isHostAdmin: true,
+            pendingCount: 1,
+            totalCount: 1,
+            requests: pendingReq ? [{ ...pendingReq, targetId: 'team-doc', sourceKind: 'standing_team' as const }] : [],
+          }))}
+          saveDraft={saveDraftSpy}
+          t={t}
+        />
+        <StandingTeamCloudPublishSlot
+          teamId="team-custom-unsupported"
+          teamName="未支持模板"
+          revision={1}
+          templateId="unsupported-custom"
+          getOrgStatus={vi.fn(async () => connectedOrg)}
+          listRequests={vi.fn(async () => ({
+            tenantId: 'tenant-eco',
+            organizationName: '绿水公益基金会',
+            isHostAdmin: true,
+            pendingCount: 0,
+            totalCount: 0,
+            requests: [],
+          }))}
+          saveDraft={saveDraftSpy}
+          t={t}
+        />
+      </>,
+    )
+    await waitFor(() => expect(screen.getByTestId('cloud-slot-status-pending')).toBeTruthy())
+    expect(screen.getByTestId('cloud-slot-publish-team-team-doc').textContent).toContain(zh.cloudSlotPublishToCloud)
+    expect(screen.queryByTestId('cloud-slot-publish-team-team-custom-unsupported')).toBeNull()
+    fireEvent.click(screen.getByTestId('cloud-slot-publish-team-team-doc'))
+    await waitFor(() => expect(savedDrafts.length).toBe(2))
+    expect(savedDrafts[1]).toMatchObject({ sourceKind: 'standing_team', sourceId: 'team-doc', sourceName: '公文团队' })
+    teamView.unmount()
   })
 })

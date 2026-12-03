@@ -60,6 +60,7 @@ const env = {
   DSH_DESKTOP_HARNESS_HOME: home, DSH_DESKTOP_HARNESS_CONFIG: join(temp, 'config'),
   DSH_DESKTOP_HARNESS_CACHE: cache,
   DSH_DESKTOP_HARNESS_CLI: join(target.resources, 'installed-runtime-cli.js'),
+  DSH_DESKTOP_HARNESS_NODE: target.node,
   DSH_TELEMETRY_DISABLED: '1', DEEPSEEK_API_KEY: 'synthetic-loopback-only',
   TMPDIR: temp, TMP: temp, TEMP: temp,
 }
