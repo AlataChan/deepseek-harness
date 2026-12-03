@@ -31,6 +31,7 @@ import {
   workspaceReleaseFileListResultSchema,
 } from '../cloud-publish-schema.ts'
 import { DesktopImActionError, ImSettings, type ImSettingsActions } from './ImSettings.tsx'
+import { CloudReviewedFilesMismatchError } from './CloudReleaseReviewForm.tsx'
 import type { ResidentCloudActions } from './ResidentPublishPanel.tsx'
 import { createWindowNativeAdminBroker } from './native-broker.ts'
 import {
@@ -68,6 +69,9 @@ export function apply(ctx: Context): void {
       const code = result.error.code
       if (code === 'desktopIm/ownership-busy') throw new DesktopImActionError('ownership-busy')
       if (code === 'desktopIm/bootstrap-failed') throw new DesktopImActionError('bootstrap-failed')
+      if (code === 'desktopIm/cloud-reviewed-files-mismatch') {
+        throw new CloudReviewedFilesMismatchError(result.error.message || t('cloudReviewFilesChangedRescan'))
+      }
       if (code.startsWith('desktopIm/cloud-')) {
         throw new Error(result.error.message || t('cloudActionError'))
       }

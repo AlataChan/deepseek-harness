@@ -10,7 +10,7 @@
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { ResidentPublishPanel, type ResidentCloudActions } from '../src/client/ResidentPublishPanel.tsx'
-import { CloudReleaseReviewForm } from '../src/client/CloudReleaseReviewForm.tsx'
+import { CloudReleaseReviewForm, CloudReviewedFilesMismatchError } from '../src/client/CloudReleaseReviewForm.tsx'
 import { CloudApprovalInboxSection } from '../src/client/CloudApprovalInboxSection.tsx'
 import { EmployeeCloudPublishSlot, StandingTeamCloudPublishSlot } from '../src/client/CloudEntitySlotActions.tsx'
 import { zh, en, type ImLocaleKey } from '../src/client/locales.ts'
@@ -406,10 +406,15 @@ describe('Desktop v2 Cloud Onboarding, Interactive File Picker, Audience Guard, 
     fireEvent.click(screen.getByTestId('review-org-wide-confirm'))
     expect(submitBtn.disabled).toBe(false)
 
-    // Submit publication request -> displays request ID & increments inbox badge!
+    // Submit publication request -> sends exact reviewed file digests, displays request ID & increments inbox badge!
     fireEvent.click(submitBtn)
     await waitFor(() => expect(screen.getByTestId('review-submitted-result').textContent).toContain(REQ_ID))
     expect(submitSpy).toHaveBeenCalledTimes(1)
+    expect(submitSpy.mock.calls[0]?.[0]).toMatchObject({
+      workspaceDir: '/tmp/river-ws',
+      selectedRelativePaths: ['guidelines.md'],
+      reviewedFiles: [{ relativePath: 'guidelines.md', bytes: 64, sha256: SHA_B }],
+    })
 
     // 6. Switch to server-backed approval inbox (`待审批`) -> request-ID lookup + diff + native broker approval!
     fireEvent.click(screen.getByTestId('cloud-tab-inbox'))
@@ -477,6 +482,9 @@ describe('Desktop v2 Cloud Onboarding, Interactive File Picker, Audience Guard, 
     }) => void) | null = null
     let slowNextDirA = false
 
+    const validateOnServerSpy = vi.fn(async () => {
+      throw new Error('unused')
+    })
     const submitSpy = vi.fn(async () => {
       throw new Error('should not upload stale bytes')
     })
@@ -533,7 +541,7 @@ describe('Desktop v2 Cloud Onboarding, Interactive File Picker, Audience Guard, 
           pickDirectory: vi.fn(async () => '/ws/dir-b'),
           listWorkspaceFiles: listFilesSpy,
           preflight: vi.fn(async () => { throw new Error('unused') }),
-          validateOnServer: vi.fn(async () => { throw new Error('unused') }),
+          validateOnServer: validateOnServerSpy,
           submitPublicationRequest: submitSpy,
         }}
         onSubmitted={vi.fn()}
@@ -583,6 +591,38 @@ describe('Desktop v2 Cloud Onboarding, Interactive File Picker, Audience Guard, 
     await waitFor(() => expect(screen.getByRole('alert').textContent).toContain(zh.cloudReviewFilesChangedRescan))
     expect(submitSpy).not.toHaveBeenCalled()
     expect(screen.getByTestId('review-file-picker').textContent).toContain('333333333333')
+
+    // 6. Race-window mutation AFTER client pre-scan passes -> Host rejects with CloudReviewedFilesMismatchError -> UI refreshes preview!
+    const SHA_DIR_B_RACE = '4'.repeat(64)
+    submitSpy.mockImplementationOnce(async () => {
+      dirBHash = SHA_DIR_B_RACE
+      throw new CloudReviewedFilesMismatchError('Reviewed file guidelines.md changed since preview')
+    })
+    fireEvent.click(submitBtn)
+    await waitFor(() => { expect(submitSpy).toHaveBeenCalledTimes(1) })
+    expect(submitSpy.mock.calls[0]?.[0]).toMatchObject({
+      workspaceDir: '/ws/dir-b',
+      selectedRelativePaths: ['guidelines.md'],
+      reviewedFiles: [{ relativePath: 'guidelines.md', bytes: 240, sha256: SHA_DIR_B_MUTATED }],
+    })
+    await waitFor(() => { expect(screen.getByTestId('review-file-picker').textContent).toContain('444444444444') })
+    expect(screen.getByRole('alert').textContent).toContain(zh.cloudReviewFilesChangedRescan)
+
+    // 7. Server validation button also passes exact reviewedFiles and refreshes on Host mismatch!
+    const SHA_DIR_B_VALIDATE_RACE = '5'.repeat(64)
+    validateOnServerSpy.mockImplementationOnce(async () => {
+      dirBHash = SHA_DIR_B_VALIDATE_RACE
+      throw new CloudReviewedFilesMismatchError('Reviewed file guidelines.md changed since preview')
+    })
+    fireEvent.click(screen.getByText(zh.cloudValidateLinux))
+    await waitFor(() => { expect(validateOnServerSpy).toHaveBeenCalledTimes(1) })
+    expect(validateOnServerSpy.mock.calls[0]?.[0]).toMatchObject({
+      workspaceDir: '/ws/dir-b',
+      selectedRelativePaths: ['guidelines.md'],
+      reviewedFiles: [{ relativePath: 'guidelines.md', bytes: 240, sha256: SHA_DIR_B_RACE }],
+    })
+    await waitFor(() => { expect(screen.getByTestId('review-file-picker').textContent).toContain('555555555555') })
+    expect(screen.getByRole('alert').textContent).toContain(zh.cloudReviewFilesChangedRescan)
   })
 
   it('completes pending -> approve only -> approved -> activate lifecycle and handles revoked session', async () => {

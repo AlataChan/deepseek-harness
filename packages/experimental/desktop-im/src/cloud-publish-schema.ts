@@ -257,12 +257,23 @@ export const seatPublishOverrideInputSchema = z.object({
   requiredSkills: z.array(cloudSkillRequirementClientSchema).optional(),
 }).strict()
 
+/** Exact reviewed workspace file digest captured during upload preview before Host submission. */
+export const cloudReviewedFileEvidenceSchema = z.object({
+  relativePath: z.string().min(1).max(512),
+  bytes: z.number().int().nonnegative(),
+  sha256: z.string().regex(/^[0-9a-f]{64}$/),
+}).strict()
+
+/** Exact reviewed relative path, byte length, and SHA-256 digest captured during upload preview. */
+export type CloudReviewedFileEvidence = z.infer<typeof cloudReviewedFileEvidenceSchema>
+
 /** Input accepted by `DesktopIm.preflightCloudRelease`, `validateCloudReleaseOnServer`, and `stageCloudRelease`. */
 export const cloudPreflightInputSchema = z.object({
   sourceKind: z.enum(['employee', 'standing_team']),
   sourceId: z.string().trim().min(1).max(128),
   workspaceDir: z.string().min(1).max(4096),
   selectedRelativePaths: z.array(z.string().min(1).max(512)).max(256),
+  reviewedFiles: z.array(cloudReviewedFileEvidenceSchema).max(256).optional(),
   groupReadablePaths: z.array(z.string().min(1).max(512)).max(256).optional(),
   guidelinesFile: z.string().min(1).max(512),
   tenantId: z.string().trim().min(1).max(128).optional(),
@@ -816,6 +827,7 @@ export type WorkspaceReleaseFileListResult = z.infer<typeof workspaceReleaseFile
 
 /** Input for submitting an immutable member publication request into the Linux durable inbox. */
 export const cloudPublicationRequestSubmitInputSchema = cloudPreflightInputSchema.extend({
+  reviewedFiles: z.array(cloudReviewedFileEvidenceSchema).min(1).max(256),
   submissionRequestId: z.string().trim().min(1).max(128).optional(),
   audienceScope: cloudAudienceScopeSchema.default('narrow'),
   organizationWideConfirmed: z.boolean().default(false),

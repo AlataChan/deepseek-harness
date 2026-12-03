@@ -118,6 +118,7 @@ export type {
   CloudPublicationRequestSubmitResult,
   CloudPublishDraft,
   CloudReleaseOwnershipResult,
+  CloudReviewedFileEvidence,
   CloudRollbackInput,
   CloudSaveFirstAdminDeviceInput,
   CloudStageInput,
@@ -201,6 +202,8 @@ declare module '@deepseek-ai/dsh-typert-protocol' {
     'desktopIm/cloud-admin-rejected': { readonly code: string; readonly statusCode: number }
     /** Invalid local preflight or publishing input. */
     'desktopIm/cloud-invalid-input': Record<string, never>
+    /** Reviewed preview file digests did not match the derived release payload before upload. */
+    'desktopIm/cloud-reviewed-files-mismatch': Record<string, never>
     /** Selected locally authored employee or standing team is missing or archived. */
     'desktopIm/cloud-candidate-not-found': Record<string, never>
     /** Assistant registry service is unavailable in this composition. */

@@ -16,6 +16,7 @@ import type {
   CloudPreflightResult,
   CloudPublicationRequestSubmitInput,
   CloudPublicationRequestSubmitResult,
+  CloudReviewedFileEvidence,
   CloudValidationReportClient,
   LinuxCapabilitiesSnapshot,
   PublishCandidate,
@@ -26,6 +27,22 @@ import type { ImLocaleKey } from './locales.ts'
 import css from './ImSettings.module.css'
 
 type Translation = (key: ImLocaleKey) => string
+
+/** Typed client error raised when the Host rejects a review action because reviewed workspace files changed. */
+export class CloudReviewedFilesMismatchError extends Error {
+  /**
+   * @param message - Diagnostic summary returned by the Host.
+   */
+  constructor(message: string) {
+    super(message)
+    this.name = 'CloudReviewedFilesMismatchError'
+  }
+}
+
+function isReviewedFilesMismatchError(error: unknown): boolean {
+  if (error instanceof CloudReviewedFilesMismatchError) return true
+  return typeof error === 'object' && error !== null && 'code' in error && error.code === 'desktopIm/cloud-reviewed-files-mismatch'
+}
 
 /** Companion operations required by the release review and submission form. */
 export interface CloudReleaseReviewActions {
@@ -155,13 +172,15 @@ export function CloudReleaseReviewForm({
   const scanMatchesWorkspace = Boolean(
     normalizedWorkspaceDir && scannedWorkspaceDir && scannedWorkspaceDir === normalizedWorkspaceDir,
   )
+  const selectedPathSet = new Set(selectedPaths)
   const selectedFileRecords = scanMatchesWorkspace
-    ? scannedFiles.filter(f => f.selectable && selectedPaths.includes(f.relativePath))
+    ? scannedFiles.filter(f => f.selectable && selectedPathSet.has(f.relativePath))
     : []
   const totalSelectedBytes = selectedFileRecords.reduce((acc, f) => acc + f.bytes, 0)
   const previewBound = Boolean(
     scanMatchesWorkspace
     && selectedPaths.length > 0
+    && selectedPathSet.size === selectedPaths.length
     && selectedFileRecords.length === selectedPaths.length
     && selectedFileRecords.every(f => f.selectable && typeof f.sha256 === 'string' && f.sha256.length === 64),
   )
@@ -219,7 +238,7 @@ export function CloudReleaseReviewForm({
       setScannedWorkspaceDir(canonicalDir)
       setScannedFiles(res.files)
       const selectablePaths = res.files.filter(f => f.selectable).map(f => f.relativePath)
-      const preferredValid = (preferredPaths ?? []).filter(p => selectablePaths.includes(p))
+      const preferredValid = Array.from(new Set((preferredPaths ?? []).filter(p => selectablePaths.includes(p))))
       const nextSelected = preferredValid.length > 0
         ? preferredValid
         : selectablePaths.includes('guidelines.md')
@@ -250,14 +269,32 @@ export function CloudReleaseReviewForm({
     invalidateReviewChecks()
   }
 
-  const buildPreflightInput = (): CloudPreflightInput => {
+  const buildReviewedFiles = (): CloudReviewedFileEvidence[] => {
+    if (!previewBound || !scannedWorkspaceDir) throw new Error(t('cloudReviewScanRequired'))
+    const byPath = new Map(selectedFileRecords.map(f => [f.relativePath, f]))
+    return selectedPaths.map((relativePath) => {
+      const record = byPath.get(relativePath)
+      if (!record || !record.selectable || typeof record.sha256 !== 'string' || record.sha256.length !== 64) {
+        throw new Error(t('cloudReviewScanRequired'))
+      }
+      return {
+        relativePath: record.relativePath,
+        bytes: record.bytes,
+        sha256: record.sha256,
+      }
+    })
+  }
+
+  const buildPreflightInput = (): CloudPreflightInput & { reviewedFiles: CloudReviewedFileEvidence[] } => {
     if (!selectedCandidate) throw new Error(t('cloudCandidateEmpty'))
     if (!previewBound || !scannedWorkspaceDir) throw new Error(t('cloudReviewScanRequired'))
+    const reviewedFiles = buildReviewedFiles()
     return {
       sourceKind: selectedCandidate.kind,
       sourceId: selectedCandidate.id,
       workspaceDir: scannedWorkspaceDir,
       selectedRelativePaths: [...selectedPaths],
+      reviewedFiles,
       ...(groupReadable ? { groupReadablePaths: [...selectedPaths] } : {}),
       guidelinesFile: guidelinesFile.trim() || selectedPaths[0] || 'guidelines.md',
       projectCode: projectCode.trim(),
@@ -272,38 +309,67 @@ export function CloudReleaseReviewForm({
     }
   }
 
+  const applyRefreshedScan = (fresh: WorkspaceReleaseFileListResult) => {
+    const freshDir = fresh.workspaceDir.trim()
+    const freshByPath = new Map(fresh.files.map(f => [f.relativePath, f]))
+    const nextSelected = selectedPaths.filter(p => freshByPath.get(p)?.selectable === true)
+    setWorkspaceDir(freshDir)
+    setScannedWorkspaceDir(freshDir)
+    setScannedFiles(fresh.files)
+    setSelectedPaths(nextSelected)
+    if (!nextSelected.includes(guidelinesFile) && nextSelected[0]) {
+      setGuidelinesFile(nextSelected[0])
+    }
+    invalidateReviewChecks()
+  }
+
+  const refreshWorkspaceAfterMismatch = async (workspaceToRefresh: string, expectedGen: number): Promise<void> => {
+    try {
+      const fresh = await actions.listWorkspaceFiles(workspaceToRefresh)
+      if (scanGenRef.current !== expectedGen) return
+      applyRefreshedScan(fresh)
+    } catch {
+      // Preserve the mismatch rejection message even if refreshing the preview fails.
+    }
+  }
+
   const handleSubmit = () => run(async () => {
     if (!previewBound || !scannedWorkspaceDir) {
       throw new Error(t('cloudReviewScanRequired'))
     }
     const submitGen = scanGenRef.current
-    const reviewedDigests = new Map(selectedFileRecords.map(f => [f.relativePath, { bytes: f.bytes, sha256: f.sha256 }]))
-    const fresh = await actions.listWorkspaceFiles(scannedWorkspaceDir)
+    const reviewedInput = buildPreflightInput()
+    const reviewedByPath = new Map(reviewedInput.reviewedFiles.map(f => [f.relativePath, f]))
+    const fresh = await actions.listWorkspaceFiles(reviewedInput.workspaceDir)
     if (scanGenRef.current !== submitGen) return
     const freshDir = fresh.workspaceDir.trim()
     const freshByPath = new Map(fresh.files.map(f => [f.relativePath, f]))
-    const changed = freshDir !== scannedWorkspaceDir
-      || selectedPaths.some((relPath) => {
-        const expected = reviewedDigests.get(relPath)
+    const changed = freshDir !== reviewedInput.workspaceDir
+      || reviewedInput.selectedRelativePaths.some((relPath) => {
+        const expected = reviewedByPath.get(relPath)
         const current = freshByPath.get(relPath)
         return !expected || !current || !current.selectable || current.bytes !== expected.bytes || current.sha256 !== expected.sha256
       })
     if (changed) {
-      setWorkspaceDir(freshDir)
-      setScannedWorkspaceDir(freshDir)
-      setScannedFiles(fresh.files)
-      setSelectedPaths(prev => prev.filter(p => freshByPath.get(p)?.selectable === true))
-      invalidateReviewChecks()
+      applyRefreshedScan(fresh)
       throw new Error(t('cloudReviewFilesChangedRescan'))
     }
-    const res = await actions.submitPublicationRequest({
-      ...buildPreflightInput(),
-      audienceScope,
-      organizationWideConfirmed: audienceScope === 'organization_wide' ? orgWideConfirmed : false,
-    })
-    if (scanGenRef.current !== submitGen) return
-    setSubmittedResult(res)
-    onSubmitted(res)
+    try {
+      const res = await actions.submitPublicationRequest({
+        ...reviewedInput,
+        audienceScope,
+        organizationWideConfirmed: audienceScope === 'organization_wide' ? orgWideConfirmed : false,
+      })
+      if (scanGenRef.current !== submitGen) return
+      setSubmittedResult(res)
+      onSubmitted(res)
+    } catch (error) {
+      if (isReviewedFilesMismatchError(error)) {
+        await refreshWorkspaceAfterMismatch(reviewedInput.workspaceDir, submitGen)
+        throw new Error(t('cloudReviewFilesChangedRescan'))
+      }
+      throw error
+    }
   })
 
   const orgWideBlocked = audienceScope === 'organization_wide' && !orgWideConfirmed
@@ -544,9 +610,18 @@ export function CloudReleaseReviewForm({
           disabled={busy || scanning || !selectedCandidate || !previewBound}
           onClick={() => void run(async () => {
             const gen = scanGenRef.current
-            const res = await actions.preflight(buildPreflightInput())
-            if (scanGenRef.current !== gen) return
-            setPreflightResult(res)
+            const reviewedInput = buildPreflightInput()
+            try {
+              const res = await actions.preflight(reviewedInput)
+              if (scanGenRef.current !== gen) return
+              setPreflightResult(res)
+            } catch (error) {
+              if (isReviewedFilesMismatchError(error)) {
+                await refreshWorkspaceAfterMismatch(reviewedInput.workspaceDir, gen)
+                throw new Error(t('cloudReviewFilesChangedRescan'))
+              }
+              throw error
+            }
           })}
         >
           {t('cloudRunPreflight')}
@@ -556,9 +631,18 @@ export function CloudReleaseReviewForm({
           disabled={busy || scanning || !orgStatus?.connected || !selectedCandidate || !previewBound}
           onClick={() => void run(async () => {
             const gen = scanGenRef.current
-            const res = await actions.validateOnServer(buildPreflightInput())
-            if (scanGenRef.current !== gen) return
-            setLinuxValidation(res.linuxValidation)
+            const reviewedInput = buildPreflightInput()
+            try {
+              const res = await actions.validateOnServer(reviewedInput)
+              if (scanGenRef.current !== gen) return
+              setLinuxValidation(res.linuxValidation)
+            } catch (error) {
+              if (isReviewedFilesMismatchError(error)) {
+                await refreshWorkspaceAfterMismatch(reviewedInput.workspaceDir, gen)
+                throw new Error(t('cloudReviewFilesChangedRescan'))
+              }
+              throw error
+            }
           })}
         >
           {t('cloudValidateLinux')}

@@ -75,6 +75,7 @@ import {
   type CloudPublicationRequestSubmitResult,
   type CloudPublishDraft,
   type CloudReleaseOwnershipResult,
+  type CloudReviewedFileEvidence,
   type CloudRollbackInput,
   type CloudSaveFirstAdminDeviceInput,
   type CloudStageInput,
@@ -459,8 +460,14 @@ export class CloudPublishStore {
    */
   preflightRelease(rawInput: CloudPreflightInput): Promise<CloudPreflightResult> {
     return this.mutate(async () => {
-      const input = cloudPreflightInputSchema.parse(rawInput)
+      const input = parseReviewedInput(cloudPreflightInputSchema, rawInput)
+      if (input.reviewedFiles !== undefined) {
+        indexReviewedFileEvidence(input.selectedRelativePaths, input.reviewedFiles)
+      }
       const { derived, inventorySource } = await this.deriveFromLocalAuthoringLocked(input)
+      if (input.reviewedFiles !== undefined) {
+        verifyReviewedFilesAgainstDerivedPayload(input.selectedRelativePaths, input.reviewedFiles, derived)
+      }
       return {
         manifest: derived.manifest,
         validation: derived.validation,
@@ -483,8 +490,14 @@ export class CloudPublishStore {
     readonly linuxValidation: CloudReleaseValidationReport
   }> {
     return this.mutate(async () => {
-      const input = cloudPreflightInputSchema.parse(rawInput)
+      const input = parseReviewedInput(cloudPreflightInputSchema, rawInput)
+      if (input.reviewedFiles !== undefined) {
+        indexReviewedFileEvidence(input.selectedRelativePaths, input.reviewedFiles)
+      }
       const { derived } = await this.deriveFromLocalAuthoringLocked(input)
+      if (input.reviewedFiles !== undefined) {
+        verifyReviewedFilesAgainstDerivedPayload(input.selectedRelativePaths, input.reviewedFiles, derived)
+      }
       const deviceToken = await this.owner.getOrgDeviceToken?.()
       if (this.client && this.state.orgMember && deviceToken && deviceToken.trim() !== '') {
         const client = this.client
@@ -514,14 +527,20 @@ export class CloudPublishStore {
    */
   stageRelease(rawInput: CloudStageInput): Promise<CloudStageResult> {
     return this.mutate(async () => {
-      const input = cloudStageInputSchema.parse(rawInput)
+      const input = parseReviewedInput(cloudStageInputSchema, rawInput)
+      if (input.reviewedFiles !== undefined) {
+        indexReviewedFileEvidence(input.selectedRelativePaths, input.reviewedFiles)
+      }
       const { client, token } = await this.requireEnrolledClient()
       const { derived } = await this.deriveFromLocalAuthoringLocked(input)
+      const filesToUpload = input.reviewedFiles !== undefined
+        ? verifyReviewedFilesAgainstDerivedPayload(input.selectedRelativePaths, input.reviewedFiles, derived)
+        : derived.files
       const uploadRequestId = input.uploadRequestId ?? randomUUID()
       const staged = await this.callAdmin(() => client.stageRevision(token, {
         uploadRequestId,
         manifest: derived.manifest,
-        files: derived.files,
+        files: filesToUpload,
       }))
       return {
         uploadRequestId,
@@ -1666,7 +1685,7 @@ export class CloudPublishStore {
    */
   submitPublicationRequest(rawInput: CloudPublicationRequestSubmitInput): Promise<CloudPublicationRequestSubmitResult> {
     return this.mutate(async () => {
-      const input = cloudPublicationRequestSubmitInputSchema.parse(rawInput)
+      const input = parseReviewedInput(cloudPublicationRequestSubmitInputSchema, rawInput)
       if (input.audienceScope === 'organization_wide' && !input.organizationWideConfirmed) {
         throw new RemoteError(
           'desktopIm/cloud-invalid-input',
@@ -1674,8 +1693,14 @@ export class CloudPublishStore {
           {},
         )
       }
+      indexReviewedFileEvidence(input.selectedRelativePaths, input.reviewedFiles)
       const { client, deviceToken } = await this.requireEnrolledDeviceLocked()
       const { derived } = await this.deriveFromLocalAuthoringLocked(input)
+      const verifiedFiles = verifyReviewedFilesAgainstDerivedPayload(
+        input.selectedRelativePaths,
+        input.reviewedFiles,
+        derived,
+      )
       if (!derived.validation.ok) {
         throw new RemoteError(
           'desktopIm/cloud-invalid-input',
@@ -1687,7 +1712,7 @@ export class CloudPublishStore {
       const submitted = await this.callAdmin(() => client.submitPublicationRequest(deviceToken, {
         submissionRequestId,
         manifest: derived.manifest,
-        files: derived.files,
+        files: verifiedFiles,
         audienceScope: input.audienceScope,
         organizationWideConfirmed: input.organizationWideConfirmed,
         ...(input.baseActiveRevisionId !== undefined ? { baseActiveRevisionId: input.baseActiveRevisionId } : {}),
@@ -1953,6 +1978,142 @@ export class CloudPublishStore {
     this.tail = next.then(() => undefined, () => undefined)
     return next
   }
+}
+
+function parseReviewedInput<T extends z.ZodType>(schema: T, rawInput: unknown): z.output<T> {
+  const parsed = schema.safeParse(rawInput)
+  if (!parsed.success) {
+    const issue = parsed.error.issues[0]
+    const path = issue && issue.path.length > 0 ? `${issue.path.join('.')}: ` : ''
+    throw new RemoteError(
+      'desktopIm/cloud-invalid-input',
+      `Invalid cloud publish input (${path}${issue?.message ?? parsed.error.message})`,
+      {},
+    )
+  }
+  return parsed.data
+}
+
+function indexReviewedFileEvidence(
+  selectedRelativePaths: readonly string[],
+  reviewedFiles: readonly CloudReviewedFileEvidence[],
+): ReadonlyMap<string, CloudReviewedFileEvidence> {
+  const selectedSet = new Set<string>()
+  for (const relPath of selectedRelativePaths) {
+    if (selectedSet.has(relPath)) {
+      throw new RemoteError('desktopIm/cloud-invalid-input', `Duplicate selected file path '${relPath}'`, {})
+    }
+    selectedSet.add(relPath)
+  }
+
+  const reviewedByPath = new Map<string, CloudReviewedFileEvidence>()
+  for (const entry of reviewedFiles) {
+    if (!isSafeRelativeReleasePath(entry.relativePath)) {
+      throw new RemoteError(
+        'desktopIm/cloud-invalid-input',
+        `Reviewed file path '${entry.relativePath}' is not a safe portable relative path`,
+        {},
+      )
+    }
+    if (reviewedByPath.has(entry.relativePath)) {
+      throw new RemoteError(
+        'desktopIm/cloud-invalid-input',
+        `Duplicate reviewed file evidence for '${entry.relativePath}'`,
+        {},
+      )
+    }
+    reviewedByPath.set(entry.relativePath, entry)
+  }
+
+  for (const relPath of selectedSet) {
+    if (!reviewedByPath.has(relPath)) {
+      throw new RemoteError(
+        'desktopIm/cloud-invalid-input',
+        `Missing reviewed file evidence for selected file '${relPath}'`,
+        {},
+      )
+    }
+  }
+  for (const relPath of reviewedByPath.keys()) {
+    if (!selectedSet.has(relPath)) {
+      throw new RemoteError(
+        'desktopIm/cloud-invalid-input',
+        `Unexpected extra reviewed file evidence for unselected file '${relPath}'`,
+        {},
+      )
+    }
+  }
+  return reviewedByPath
+}
+
+function verifyReviewedFilesAgainstDerivedPayload(
+  selectedRelativePaths: readonly string[],
+  reviewedFiles: readonly CloudReviewedFileEvidence[],
+  derived: DerivedCloudRelease,
+): ReadonlyMap<string, Buffer> {
+  const reviewedByPath = indexReviewedFileEvidence(selectedRelativePaths, reviewedFiles)
+
+  for (const relPath of derived.files.keys()) {
+    if (!reviewedByPath.has(relPath)) {
+      throw new RemoteError(
+        'desktopIm/cloud-reviewed-files-mismatch',
+        `Derived upload payload contains unreviewed file '${relPath}'`,
+        {},
+      )
+    }
+  }
+
+  const manifestByPath = new Map<string, CloudReleaseManifest['files'][number]>()
+  for (const entry of derived.manifest.files) {
+    if (!reviewedByPath.has(entry.relativePath)) {
+      throw new RemoteError(
+        'desktopIm/cloud-reviewed-files-mismatch',
+        `Derived manifest contains unreviewed file '${entry.relativePath}'`,
+        {},
+      )
+    }
+    if (manifestByPath.has(entry.relativePath)) {
+      throw new RemoteError(
+        'desktopIm/cloud-reviewed-files-mismatch',
+        `Derived manifest contains duplicate file entry '${entry.relativePath}'`,
+        {},
+      )
+    }
+    manifestByPath.set(entry.relativePath, entry)
+  }
+
+  const immutableFiles = new Map<string, Buffer>()
+  for (const [relPath, expected] of reviewedByPath.entries()) {
+    const rawBuffer = derived.files.get(relPath)
+    if (rawBuffer === undefined) {
+      throw new RemoteError(
+        'desktopIm/cloud-reviewed-files-mismatch',
+        `Reviewed file '${relPath}' is missing or unreadable in the derived upload payload; rescan and review before submitting`,
+        {},
+      )
+    }
+    const immutableBuffer = Buffer.from(rawBuffer)
+    const actualBytes = immutableBuffer.byteLength
+    const actualSha256 = createHash('sha256').update(immutableBuffer).digest('hex')
+    if (actualBytes !== expected.bytes || actualSha256 !== expected.sha256) {
+      throw new RemoteError(
+        'desktopIm/cloud-reviewed-files-mismatch',
+        `Reviewed file '${relPath}' changed since preview (expected ${expected.bytes} bytes / ${expected.sha256.slice(0, 12)}, derived ${actualBytes} bytes / ${actualSha256.slice(0, 12)}); rescan and review before submitting`,
+        {},
+      )
+    }
+    const manifestEntry = manifestByPath.get(relPath)
+    if (manifestEntry === undefined || manifestEntry.bytes !== actualBytes || manifestEntry.sha256 !== actualSha256) {
+      throw new RemoteError(
+        'desktopIm/cloud-reviewed-files-mismatch',
+        `Derived manifest digest for '${relPath}' does not match verified upload bytes`,
+        {},
+      )
+    }
+    immutableFiles.set(relPath, immutableBuffer)
+  }
+
+  return immutableFiles
 }
 
 function collectLocalOnlyDeps(capabilities: AuthoredEmployeeProfileLike['capabilities']): string[] {
