@@ -74,10 +74,10 @@ export async function verifyDesktopImSection(page, remote) {
   const requireAutoOpenedImSettingsOnConnectTab = async (expectedImNavLabel, expectedDraftName) => {
     const dialog = page.locator('[data-shortcut-modal="settings"]')
     await dialog.waitFor({ state: 'visible', timeout: 10000 })
-    const activeNav = dialog.locator('nav button[aria-current="true"]')
+    const activeNav = dialog.locator('nav button[aria-current="true"]').and(
+      dialog.getByRole('button', { name: expectedImNavLabel, exact: true }),
+    )
     await activeNav.waitFor({ state: 'visible', timeout: 10000 })
-    assert.equal((await activeNav.textContent())?.trim(), expectedImNavLabel,
-      `User publish click must open Settings directly on "${expectedImNavLabel}"`)
     await dialog.getByTestId('cloud-v2-tabbar').waitFor({ state: 'visible', timeout: 10000 })
     assert.equal(await dialog.getByTestId('cloud-tab-connect').getAttribute('aria-selected'), 'true',
       'Disconnected cloud settings must open on the Connect tab')
