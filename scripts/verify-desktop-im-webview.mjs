@@ -63,85 +63,162 @@ export async function verifyDesktopImSection(page, remote) {
       'DingTalk manual fallback must expose senderCorpId and senderStaffId guardrails')
     await dialog.getByRole('combobox', { name: /模型服务商|Model provider/ }).first().selectOption('deepseek-official')
     await dialog.locator('datalist option').first().waitFor({ state: 'attached' })
+    return dialog
+  }
+
+  const closeSettings = async dialog => {
+    await dialog.getByRole('button', { name: /^(Close|关闭)$/ }).first().click()
+    await dialog.waitFor({ state: 'hidden', timeout: 10000 })
+  }
+
+  const openAssistantsViaSidebar = async labelPattern => {
+    const nav = page.getByRole('navigation')
+    const directBtn = nav.getByRole('button', { name: labelPattern }).first()
+    if (await directBtn.isVisible().catch(() => false)) {
+      await directBtn.waitFor({ state: 'visible', timeout: 15000 })
+      await directBtn.click()
+    } else {
+      await nav.getByRole('button', { name: /^(More panels|更多面板)$/ }).click()
+      await page.getByRole('menuitem', { name: labelPattern }).first().click()
+    }
+    const heading = page.getByRole('heading', { level: 1, name: labelPattern })
+    await heading.waitFor({ state: 'visible', timeout: 15000 })
+    return (await heading.textContent())?.trim() ?? ''
+  }
+
+  const returnToHomeViaSidebar = async () => {
+    await page.getByRole('button', { name: /^(New session|新建会话)$/ }).first().click()
+    await page.getByRole('heading', { level: 1, name: /^(Assistants|AI员工)$/ }).waitFor({ state: 'hidden', timeout: 10000 })
+    await page.locator('[data-assistant-selector]').waitFor({ state: 'visible', timeout: 10000 })
   }
 
   await waitForSlots(true)
-  const notice = page.getByRole('dialog').filter({ has: page.getByRole('heading', { name: /^(Preview Notice|预览.*)$/ }) })
+  const notice = page.getByRole('dialog').filter({
+    has: page.getByRole('heading', { name: /^(Preview Notice|预览版说明|预览.*)$/ }),
+  })
+  await notice.waitFor({ timeout: 3000 }).catch(() => {})
   if (await notice.isVisible().catch(() => false)) {
     await notice.getByRole('button', { name: /^(Continue|继续)$/ }).click()
     await notice.waitFor({ state: 'hidden' })
   }
-  await open()
+  const initialSettingsDialog = await open()
   assert((await remote('desktopIm/list')).every(row => row.enabled === false))
   await page.screenshot({ path: '/tmp/dsh-im-native-settings.png' })
-  await page.keyboard.press('Escape')
+  await closeSettings(initialSettingsDialog)
 
-  // Verify decoupled employee & standing-team cloud publish entry slots inside the Assistants view + draft persistence!
-  const assistantsNav = page.getByRole('button', { name: /^(Assistants|员工|数字员工)$/ }).first()
-  if (await assistantsNav.isVisible().catch(() => false)) {
-    const createdEmp = await remote('assistants/createProfile', {
-      options: {
-        name: 'WebView Cloud Slot Employee',
-        responsibility: 'Verify decoupled cloud publish slot',
-        instructions: 'Stay concise.',
-      },
+  // Verify decoupled employee & standing-team cloud publish entry slots via normal UI paths + persisted source IDs.
+  const initialLocale = await page.evaluate(() => window.__nativeModules.entries.loader.ctx.get('locale').getSnapshot().active)
+  await remote('desktopIm/clearCloudPublishDraft', {})
+  assert.equal((await remote('desktopIm/getCloudOrgConnectionStatus', {})).draft, null, 'Initial publish draft must be empty')
+
+  const { employee, team } = await page.evaluate(async () => {
+    const assistants = window.__nativeModules.entries.loader.ctx.remote.assistants
+    const empRes = await assistants.createProfile({
+      name: 'Synthetic Cloud Slot Employee',
+      responsibility: 'Synthetic verification profile',
+      instructions: 'Stay concise.',
     })
-    const createdTeam = await remote('assistants/createTeamFromTemplate', {
-      templateId: 'document',
-      options: {
-        coordinatorProfileId: createdEmp.id,
-        name: 'WebView Cloud Slot Team',
-      },
+    if (!empRes.ok) throw new Error(`assistants.createProfile failed: ${empRes.error.message}`)
+    const teamRes = await assistants.createTeamFromTemplate('document', {
+      coordinatorProfileId: empRes.value.id,
+      name: 'Synthetic Cloud Slot Team',
     })
-    const teamId = createdTeam.team?.id ?? createdTeam.id
-    await assistantsNav.click()
-    await page.getByText('WebView Cloud Slot Employee').first().waitFor({ timeout: 15000 })
-    // Open employee detail drawer -> click decoupled employee cloud publish slot -> draft persisted!
-    const empCard = page.locator('div, article, li').filter({ hasText: 'WebView Cloud Slot Employee' })
-      .filter({ has: page.getByRole('button', { name: /^(Details|详情)$/ }) }).last()
+    if (!teamRes.ok) throw new Error(`assistants.createTeamFromTemplate failed: ${teamRes.error.message}`)
+    return { employee: empRes.value, team: teamRes.value.team }
+  })
+  assert.equal(typeof employee.id, 'string')
+  assert(employee.id.length > 0, 'Synthetic employee must have a non-empty id')
+  assert.equal(typeof team.id, 'string')
+  assert(team.id.length > 0, 'Synthetic standing team must have a non-empty id')
+  assert.equal(team.templateOrigin, 'document')
+
+  try {
+    // Entry point 1: Sidebar Assistants/AI员工 -> Employee card Details -> Assistant Details drawer -> publish slot.
+    const empNavLabel = await openAssistantsViaSidebar(/^(Assistants|AI员工)$/)
+    const empCard = page.locator('article').filter({ hasText: employee.name })
+    await empCard.waitFor({ state: 'visible', timeout: 15000 })
     await empCard.getByRole('button', { name: /^(Details|详情)$/ }).click()
-    const empSlotBtn = page.getByTestId(`cloud-slot-publish-employee-${createdEmp.id}`)
-    await empSlotBtn.waitFor({ timeout: 10000 })
+    const empDrawer = page.getByRole('dialog').filter({
+      has: page.getByRole('heading', { name: /^(Assistant Details|AI员工详情)$/ }),
+    })
+    await empDrawer.waitFor({ state: 'visible', timeout: 10000 })
+    await empDrawer.getByTestId('assistant-detail-actions-slot').waitFor({ state: 'visible', timeout: 10000 })
+    const empSlotBtn = empDrawer.getByTestId(`cloud-slot-publish-employee-${employee.id}`)
+    await empSlotBtn.waitFor({ state: 'visible', timeout: 10000 })
     await empSlotBtn.click()
-    await page.getByTestId('cloud-slot-draft-saved').waitFor({ timeout: 10000 })
+    await empDrawer.getByTestId('cloud-slot-draft-saved').waitFor({ state: 'visible', timeout: 10000 })
     const orgAfterEmp = await remote('desktopIm/getCloudOrgConnectionStatus', {})
     assert.equal(orgAfterEmp.draft?.sourceKind, 'employee', 'Employee slot click must persist employee publish draft')
-    assert.equal(orgAfterEmp.draft?.sourceId, createdEmp.id)
-    // Clicking the slot opens Settings -> IM integrations best-effort; close Settings dialog and Assistant Details drawer cleanly.
-    const settingsAfterEmp = page.getByRole('dialog').filter({ has: page.getByRole('button', { name: /^(IM 接入|IM integrations)$/ }) })
-    if (await settingsAfterEmp.isVisible({ timeout: 2000 }).catch(() => false)) {
-      await settingsAfterEmp.getByRole('button', { name: /^(Close|关闭)$/ }).first().click()
-      await settingsAfterEmp.waitFor({ state: 'hidden', timeout: 5000 })
+    assert.equal(orgAfterEmp.draft?.sourceId, employee.id)
+    assert.equal(orgAfterEmp.draft?.sourceName, employee.name)
+    const settingsAfterEmp = page.getByRole('dialog').filter({
+      has: page.getByRole('button', { name: /^(IM 接入|IM integrations)$/ }),
+    })
+    if (await settingsAfterEmp.isVisible({ timeout: 500 }).catch(() => false)) {
+      await closeSettings(settingsAfterEmp)
     }
-    const drawerDialog = page.getByRole('dialog').filter({ hasText: 'WebView Cloud Slot Employee' }).first()
-    if (await drawerDialog.isVisible().catch(() => false)) {
-      await drawerDialog.getByRole('button', { name: /^(Cancel|取消|Close|关闭|✕)$/ }).first().click()
-      await drawerDialog.waitFor({ state: 'hidden', timeout: 5000 })
-    }
-    // Open supported standing team -> click decoupled standing-team cloud publish slot -> draft persisted!
-    const teamCard = page.locator('div, article, li').filter({ hasText: 'WebView Cloud Slot Team' })
-      .filter({ has: page.getByRole('button', { name: /^(Details|详情)$/ }) }).last()
-    await teamCard.getByRole('button', { name: /^(Details|详情)$/ }).click()
-    const teamSlotBtn = page.getByTestId(`cloud-slot-publish-team-${teamId}`)
-    await teamSlotBtn.waitFor({ timeout: 10000 })
+    await empDrawer.getByRole('button', { name: /^(Cancel|取消)$/ }).click()
+    await empDrawer.waitFor({ state: 'hidden', timeout: 10000 })
+    await returnToHomeViaSidebar()
+
+    // Entry point 2: Chinese locale sidebar AI员工 -> Standing team card 详情 -> TeamView header -> publish slot.
+    await page.evaluate(() => {
+      window.__nativeModules.entries.loader.ctx.get('locale').setLocale('zh')
+    })
+    await page.waitForFunction(() => window.__nativeModules.entries.loader.ctx.get('locale').getSnapshot().active === 'zh')
+    const teamNavLabel = await openAssistantsViaSidebar(/^AI员工$/)
+    assert.equal(teamNavLabel, 'AI员工')
+    const teamCard = page.locator('article').filter({ hasText: team.name })
+    await teamCard.waitFor({ state: 'visible', timeout: 15000 })
+    await teamCard.getByRole('button', { name: /^详情$/ }).click()
+    await page.getByTestId('team-name').waitFor({ state: 'visible', timeout: 10000 })
+    assert.equal((await page.getByTestId('team-name').textContent())?.trim(), team.name)
+    await page.getByTestId('team-header-actions-slot').waitFor({ state: 'visible', timeout: 10000 })
+    const teamSlotBtn = page.getByTestId(`cloud-slot-publish-team-${team.id}`)
+    await teamSlotBtn.waitFor({ state: 'visible', timeout: 10000 })
     await teamSlotBtn.click()
-    await page.getByTestId('cloud-slot-draft-saved').waitFor({ timeout: 10000 })
+    await page.getByTestId('cloud-slot-draft-saved').waitFor({ state: 'visible', timeout: 10000 })
     const orgAfterTeam = await remote('desktopIm/getCloudOrgConnectionStatus', {})
     assert.equal(orgAfterTeam.draft?.sourceKind, 'standing_team', 'Team slot click must persist standing team publish draft')
-    assert.equal(orgAfterTeam.draft?.sourceId, teamId)
-    const settingsAfterTeam = page.getByRole('dialog').filter({ has: page.getByRole('button', { name: /^(IM 接入|IM integrations)$/ }) })
-    if (await settingsAfterTeam.isVisible({ timeout: 2000 }).catch(() => false)) {
-      await settingsAfterTeam.getByRole('button', { name: /^(Close|关闭)$/ }).first().click()
-      await settingsAfterTeam.waitFor({ state: 'hidden', timeout: 5000 })
-    }
-    const cancelTeam = page.getByRole('button', { name: /^(Cancel|返回|取消)$/ }).first()
-    if (await cancelTeam.isVisible().catch(() => false)) {
-      await cancelTeam.click()
-    }
-    await page.evaluate(() => {
-      window.__nativeModules.entries.loader.ctx.get('layout').selectPanel(null)
+    assert.equal(orgAfterTeam.draft?.sourceId, team.id)
+    assert.equal(orgAfterTeam.draft?.sourceName, team.name)
+    const settingsAfterTeam = page.getByRole('dialog').filter({
+      has: page.getByRole('button', { name: /^(IM 接入|IM integrations)$/ }),
     })
-    await remote('desktopIm/clearCloudPublishDraft', {})
+    if (await settingsAfterTeam.isVisible({ timeout: 500 }).catch(() => false)) {
+      await closeSettings(settingsAfterTeam)
+    }
+    await page.getByRole('button', { name: /^取消$/ }).first().click()
+    await page.getByTestId('team-name').waitFor({ state: 'hidden', timeout: 10000 })
+    console.log(
+      `READY: cloud publish UI entry points verified (employee slot via "${empNavLabel}" -> Assistant Details -> `
+      + `sourceId=${employee.id}; standing_team slot via "${teamNavLabel}" -> TeamView header -> sourceId=${team.id})`,
+    )
+  } finally {
+    await page.evaluate(loc => {
+      window.__nativeModules.entries.loader.ctx.get('locale').setLocale(loc)
+    }, initialLocale)
+    await page.waitForFunction(loc => window.__nativeModules.entries.loader.ctx.get('locale').getSnapshot().active === loc, initialLocale)
+    await page.evaluate(async ({ teamId, empId }) => {
+      const assistants = window.__nativeModules.entries.loader.ctx.remote.assistants
+      const curTeam = await assistants.getTeam(teamId)
+      if (curTeam.ok && curTeam.value) {
+        const delTeam = await assistants.deleteTeam(teamId, curTeam.value.revision)
+        if (!delTeam.ok) throw new Error(`assistants.deleteTeam failed: ${delTeam.error.message}`)
+      }
+      const curEmp = await assistants.getProfile(empId)
+      if (curEmp.ok && curEmp.value) {
+        const delEmp = await assistants.deleteProfile(empId, curEmp.value.revision)
+        if (!delEmp.ok) throw new Error(`assistants.deleteProfile failed: ${delEmp.error.message}`)
+      }
+    }, { teamId: team.id, empId: employee.id })
+    const cleared = await remote('desktopIm/clearCloudPublishDraft', {})
+    assert.equal(cleared.draft, null)
+    if (await page.getByRole('heading', { level: 1, name: /^(Assistants|AI员工)$/ }).isVisible().catch(() => false)) {
+      await returnToHomeViaSidebar()
+    } else {
+      await page.locator('[data-assistant-selector]').waitFor({ state: 'visible', timeout: 10000 })
+    }
   }
 
   // Verify live plugin disposal removes settings + BOTH employee/team slots cleanly, and reload restores all three!
@@ -150,7 +227,7 @@ export async function verifyDesktopImSection(page, remote) {
   await waitForSlots(false)
   assert.equal((await remote('pluginManager/setBundleEnabled', { name, enabled: true })).application, 'applied')
   await waitForSlots(true)
-  await open()
-  await page.keyboard.press('Escape')
+  const reopenedSettingsDialog = await open()
+  await closeSettings(reopenedSettingsDialog)
   console.log('READY: installed IM settings, cloud v2 inbox/picker, decoupled employee/team publish slots, and live disposal/reload passed')
 }
