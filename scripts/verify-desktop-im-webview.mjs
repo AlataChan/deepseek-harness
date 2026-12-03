@@ -106,7 +106,7 @@ export async function verifyDesktopImSection(page, remote) {
   const returnToHomeViaSidebar = async () => {
     await page.getByRole('button', { name: /^(New session|新建会话)$/ }).first().click()
     await page.getByRole('heading', { level: 1, name: /^(Assistants|AI员工)$/ }).waitFor({ state: 'hidden', timeout: 10000 })
-    await page.locator('[data-assistant-selector]').waitFor({ state: 'visible', timeout: 10000 })
+    await page.locator('[data-capability-strip]').waitFor({ state: 'visible', timeout: 10000 })
   }
 
   await waitForSlots(true)
@@ -233,11 +233,9 @@ export async function verifyDesktopImSection(page, remote) {
     }, { teamId: team.id, empId: employee.id })
     const cleared = await remote('desktopIm/clearCloudPublishDraft', {})
     assert.equal(cleared.draft, null)
-    if (await page.getByRole('heading', { level: 1, name: /^(Assistants|AI员工)$/ }).isVisible().catch(() => false)) {
-      await returnToHomeViaSidebar()
-    } else {
-      await page.locator('[data-assistant-selector]').waitFor({ state: 'visible', timeout: 10000 })
-    }
+  }
+  if (await page.getByRole('heading', { level: 1, name: /^(Assistants|AI员工)$/ }).isVisible()) {
+    await returnToHomeViaSidebar()
   }
 
   // Verify live plugin disposal removes settings + BOTH employee/team slots cleanly, and reload restores all three!

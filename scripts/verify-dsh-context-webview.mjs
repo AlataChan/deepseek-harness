@@ -222,6 +222,9 @@ try {
     await page.waitForFunction(() => !window.__nativeModules.entries.loader.ctx.get('slots').entries('conversation.view').some(row => ['context', 'fleet'].includes(row.options.id)))
   }
   await verifyDesktopImSection(page, remote)
+  const uploadWorkspace = await remote('workspace/create', { request: { path: workspace } })
+  const uploadSession = await remote('session/create', { request: { workspaceId: uploadWorkspace.workspace.workspaceId } })
+  await page.evaluate(id => window.__nativeModules.entries.loader.ctx.get('uiWorkspace').openSession(id), uploadSession.sessionId)
   const squads = page.getByRole('region', { name: /^(Standing squads|机构常驻)$/ })
   await squads.waitFor()
   for (const name of [/^(Document squad|文书组)$/, /^(Case squad|案例组)$/, /^(Comms squad|传播部)$/]) {
@@ -253,8 +256,6 @@ try {
   const uploadCard = page.getByTitle(uploadName, { exact: true })
   await uploadCard.getByText(/^PDF\s/).waitFor()
   assert.equal(await uploadCard.getByRole('button', { name: /^Retry uploading/ }).count(), 0)
-  const uploadWorkspace = await remote('workspace/create', { request: { path: workspace } })
-  const uploadSession = await remote('session/create', { request: { workspaceId: uploadWorkspace.workspace.workspaceId } })
   const uploaded = await page.evaluate(async ({ sessionId, data, name }) => {
     const bytes = Uint8Array.from(atob(data), c => c.charCodeAt(0))
     return window.__nativeModules.entries.loader.ctx.get('fileUpload').upload(sessionId, bytes, name)
