@@ -1,0 +1,514 @@
+#!/usr/bin/env node
+/**
+ * Idempotent Octopus Linux installer (`octopus-linux-install`).
+ *
+ * Runs strictly under the release bundle's own embedded Node 24 binary (no pre-installed
+ * system Node, package manager, or C compiler required). Installs the versioned release tree
+ * under `/opt/octopus/releases/<version>`, swaps `/opt/octopus/current` atomically, sets up
+ * separate OS accounts (`dsh-im-ingress`, `dsh-im-a`, `dsh-im-admin`, `octopus-verify`,
+ * `octopus-deploy`), installs systemd units and tmpfiles, reconciles existing TLS certs,
+ * SQLite stores, and host administrator register without clobbering them, binds only private
+ * localhost/configured admin TLS (never opens public firewall ports), and verifies live health.
+ */
+import { execFile, execFileSync, spawn } from 'node:child_process'
+import { createHash, X509Certificate } from 'node:crypto'
+import { existsSync } from 'node:fs'
+import { promises as fs } from 'node:fs'
+import https from 'node:https'
+import { dirname, join, resolve } from 'node:path'
+import { promisify } from 'node:util'
+import {
+  assertSafeToken,
+  createCodedError,
+  failWithError,
+  loadImFeishuModule,
+  optionalStringFlag,
+  parseCliFlags,
+  requireStringFlag,
+  tenantSlugForId,
+} from './release-lib.mjs'
+
+const execFileAsync = promisify(execFile)
+
+/**
+ * Run a host command synchronously and ignore non-zero when allowed.
+ * @param {string} cmd - Executable path/name.
+ * @param {readonly string[]} args - Command arguments.
+ * @param {boolean} allowFail - Whether non-zero exit is ignored.
+ */
+function runCmd(cmd, args, allowFail = false) {
+  try {
+    execFileSync(cmd, [...args], { stdio: 'pipe' })
+  } catch (error) {
+    if (!allowFail) throw error
+  }
+}
+
+/**
+ * Ensure a Linux group exists with a deterministic GID when absent.
+ * @param {string} name - Group name.
+ * @param {number} gid - Preferred GID.
+ */
+function ensureGroup(name, gid) {
+  try {
+    execFileSync('getent', ['group', name], { stdio: 'pipe' })
+  } catch {
+    runCmd('groupadd', ['--gid', String(gid), name])
+  }
+}
+
+/**
+ * Ensure a Linux user exists idempotently.
+ * @param {{ name: string, uid: number, gidName: string, shell: string }} spec - User specification.
+ */
+function ensureUser(spec) {
+  try {
+    execFileSync('id', ['-u', spec.name], { stdio: 'pipe' })
+  } catch {
+    runCmd('useradd', [
+      '--uid', String(spec.uid),
+      '--gid', spec.gidName,
+      '--create-home',
+      '--shell', spec.shell,
+      spec.name,
+    ])
+  }
+}
+
+/**
+ * Format one systemd EnvironmentFile line safely.
+ * @param {string} key - Environment variable name.
+ * @param {string} value - Environment variable value.
+ * @returns {string} Quoted `KEY="VALUE"` line.
+ */
+function envLine(key, value) {
+  return `${key}=${JSON.stringify(value)}`
+}
+
+/**
+ * Write an executable POSIX shell wrapper pointing at the embedded Node 24 binary.
+ * @param {string} targetPath - Destination wrapper path.
+ * @param {string} targetScript - Target JS/MJS entrypoint under `/opt/octopus/current`.
+ * @param {string} installRoot - Base install root (default `/opt/octopus`).
+ */
+async function writeNodeWrapper(targetPath, targetScript, installRoot) {
+  await fs.mkdir(dirname(targetPath), { recursive: true })
+  const tmpPath = `${targetPath}.tmp-${process.pid}`
+  const body = `#!/bin/sh\nexec "${installRoot}/current/bin/node" "${targetScript}" "$@"\n`
+  await fs.writeFile(tmpPath, body, { mode: 0o755 })
+  await fs.chmod(tmpPath, 0o755)
+  await fs.rename(tmpPath, targetPath)
+}
+
+/**
+ * Atomically update a symlink (`ln -sfn` via temp symlink + rename).
+ * @param {string} target - Link destination path.
+ * @param {string} linkPath - Symlink path.
+ */
+async function atomicSymlink(target, linkPath) {
+  await fs.mkdir(dirname(linkPath), { recursive: true })
+  const tempLink = `${linkPath}.tmp-${process.pid}`
+  await fs.rm(tempLink, { force: true })
+  await fs.symlink(target, tempLink)
+  await fs.rename(tempLink, linkPath)
+}
+
+/**
+ * Probe TLS 1.3 leaf-pinned `/v1/admin/capabilities` until the resident service responds 200.
+ * @param {{ host: string, port: number, caCertPem: string, serverCertSha256: string, timeoutMs: number }} opts - Probe options.
+ * @returns {Promise<Record<string, unknown>>} Capabilities JSON response.
+ */
+async function waitForAdminTlsHealth(opts) {
+  const probeHost = opts.host === '0.0.0.0' ? '127.0.0.1' : opts.host
+  const deadline = Date.now() + opts.timeoutMs
+  let lastError = 'no response'
+  while (Date.now() < deadline) {
+    try {
+      const result = await new Promise((resolvePromise, rejectPromise) => {
+        const body = '{}'
+        const req = https.request({
+          host: probeHost,
+          port: opts.port,
+          path: '/v1/admin/capabilities',
+          method: 'POST',
+          minVersion: 'TLSv1.3',
+          maxVersion: 'TLSv1.3',
+          ca: opts.caCertPem,
+          rejectUnauthorized: true,
+          checkServerIdentity: (_hostname, cert) => {
+            const actual = createHash('sha256').update(cert.raw).digest('hex')
+            if (actual !== opts.serverCertSha256) {
+              return new Error(`Leaf certificate fingerprint mismatch: ${actual}`)
+            }
+            return undefined
+          },
+          headers: {
+            'content-type': 'application/json',
+            'content-length': Buffer.byteLength(body),
+          },
+          timeout: 3_000,
+        }, (res) => {
+          const chunks = []
+          res.on('data', chunk => { chunks.push(chunk) })
+          res.on('end', () => {
+            const raw = Buffer.concat(chunks).toString('utf8')
+            if (res.statusCode !== 200) {
+              rejectPromise(new Error(`HTTP ${String(res.statusCode)}: ${raw}`))
+              return
+            }
+            try {
+              resolvePromise(JSON.parse(raw))
+            } catch (err) {
+              rejectPromise(err)
+            }
+          })
+        })
+        req.on('error', rejectPromise)
+        req.on('timeout', () => { req.destroy(new Error('Health probe timeout')) })
+        req.end(body)
+      })
+      return result
+    } catch (error) {
+      lastError = error instanceof Error ? error.message : String(error)
+      await new Promise(resolveWait => setTimeout(resolveWait, 250))
+    }
+  }
+  throw createCodedError('SERVICE_HEALTH_FAILED', `Resident admin TLS health probe failed: ${lastError}`)
+}
+
+/**
+ * Wait until a filesystem path exists (e.g., admin control Unix socket).
+ * @param {string} targetPath - Path to poll.
+ * @param {number} timeoutMs - Maximum wait time.
+ */
+async function waitForPath(targetPath, timeoutMs) {
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    if (existsSync(targetPath)) return
+    await new Promise(resolveWait => setTimeout(resolveWait, 150))
+  }
+  throw createCodedError('CONTROL_SOCKET_TIMEOUT', `Timed out waiting for ${targetPath}`)
+}
+
+/**
+ * Optional deterministic hang used strictly by deadline-teardown qualification tests.
+ * Spawns a child process in the installer's process group so teardown verifies entire PGID cleanup.
+ * @param {number} seconds - Sleep duration.
+ */
+async function simulateInstallerHang(seconds) {
+  await new Promise((resolvePromise, rejectPromise) => {
+    const sleeper = spawn('/bin/sleep', [String(seconds)], { stdio: 'ignore' })
+    sleeper.once('error', rejectPromise)
+    sleeper.once('exit', () => { resolvePromise() })
+  })
+}
+
+async function main() {
+  const { flags } = parseCliFlags(process.argv.slice(2))
+  const releaseDir = resolve(requireStringFlag(flags, 'release-dir'))
+  const tenantId = assertSafeToken(optionalStringFlag(flags, 'tenant-id') ?? 'tenant-a', 'tenant-id')
+  const tenantSlug = optionalStringFlag(flags, 'tenant-slug') ?? tenantSlugForId(tenantId)
+  const organizationName = requireStringFlag(flags, 'org-name')
+  const firstAdminMemberId = assertSafeToken(requireStringFlag(flags, 'first-admin-member'), 'first-admin-member')
+  const firstAdminDisplayName = optionalStringFlag(flags, 'first-admin-display-name') ?? firstAdminMemberId
+  const firstAdminPrincipal = assertSafeToken(
+    optionalStringFlag(flags, 'first-admin-principal') ?? `${firstAdminMemberId}@host`,
+    'first-admin-principal',
+  )
+  const authorizedProjects = (optionalStringFlag(flags, 'authorized-projects') ?? 'proj-default')
+    .split(',').map(v => v.trim()).filter(Boolean)
+  const credentialRefs = (optionalStringFlag(flags, 'credential-refs') ?? 'cred-default')
+    .split(',').map(v => v.trim()).filter(Boolean)
+  const adminTlsHost = optionalStringFlag(flags, 'admin-tls-host') ?? '127.0.0.1'
+  const adminTlsPort = Number(optionalStringFlag(flags, 'admin-tls-port') ?? '8444')
+  const publicEndpointUrl = optionalStringFlag(flags, 'public-endpoint-url') ?? `https://${adminTlsHost}:${adminTlsPort}`
+  const installRoot = resolve(optionalStringFlag(flags, 'install-root') ?? '/opt/octopus')
+  const stateRoot = resolve(optionalStringFlag(flags, 'state-root') ?? '/var/lib/dsh-im')
+  const etcRoot = resolve(optionalStringFlag(flags, 'etc-root') ?? '/etc/dsh-im')
+  const dshBinPath = resolve(optionalStringFlag(flags, 'dsh-bin-path') ?? '/usr/local/bin/dsh')
+  const hostActor = optionalStringFlag(flags, 'actor') ?? 'octopus-ssh-deploy'
+  const simulateHangSeconds = optionalStringFlag(flags, 'simulate-hang-seconds')
+    ? Number(optionalStringFlag(flags, 'simulate-hang-seconds'))
+    : 0
+  const skipSystemd = flags['skip-systemd'] === true
+
+  if (Number.isFinite(simulateHangSeconds) && simulateHangSeconds > 0) {
+    await simulateInstallerHang(simulateHangSeconds)
+  }
+
+  const releaseMetaRaw = await fs.readFile(join(releaseDir, 'release-meta.json'), 'utf8')
+  const releaseMeta = JSON.parse(releaseMetaRaw)
+  const releaseVersion = typeof releaseMeta.version === 'string' ? releaseMeta.version : '0.0.0'
+  const releaseTag = `${releaseVersion}-${String(releaseMeta.buildId ?? Date.now())}`
+
+  // 1. Install immutable versioned release tree + atomic `current` symlink + wrappers.
+  const targetReleaseDir = join(installRoot, 'releases', releaseTag)
+  await fs.mkdir(join(installRoot, 'releases'), { recursive: true, mode: 0o755 })
+  if (resolve(releaseDir) !== resolve(targetReleaseDir) && !existsSync(targetReleaseDir)) {
+    if (flags['move-release-dir'] === true) {
+      try {
+        await fs.rename(releaseDir, targetReleaseDir)
+      } catch (err) {
+        if (err && typeof err === 'object' && 'code' in err && err.code === 'EXDEV') {
+          await fs.cp(releaseDir, targetReleaseDir, { recursive: true })
+        } else {
+          throw err
+        }
+      }
+    } else {
+      await fs.cp(releaseDir, targetReleaseDir, { recursive: true })
+    }
+  }
+  runCmd('chmod', ['-R', 'a+rX', targetReleaseDir])
+  await fs.chmod(join(targetReleaseDir, 'bin/node'), 0o755)
+  await atomicSymlink(targetReleaseDir, join(installRoot, 'current'))
+
+  await writeNodeWrapper(
+    dshBinPath,
+    `${installRoot}/current/node_modules/@deepseek-ai/dsh/lib/bin.js`,
+    installRoot,
+  )
+  await writeNodeWrapper(
+    join(installRoot, 'bin/octopus-admin-grant'),
+    `${installRoot}/current/scripts/octopus-admin-grant.mjs`,
+    installRoot,
+  )
+  await writeNodeWrapper(
+    join(installRoot, 'bin/octopus-ssh-admin-verify'),
+    `${installRoot}/current/scripts/octopus-ssh-admin-verify.mjs`,
+    installRoot,
+  )
+  await writeNodeWrapper(
+    join(installRoot, 'bin/octopus-ssh-deploy'),
+    `${installRoot}/current/scripts/octopus-ssh-deploy.mjs`,
+    installRoot,
+  )
+
+  // 2. Ensure dedicated Linux service accounts & admin control group exist idempotently.
+  const tenantUser = `dsh-im-${tenantSlug}`
+  if (!skipSystemd) {
+    ensureGroup('dsh-im-ingress', 22001)
+    ensureUser({ name: 'dsh-im-ingress', uid: 22001, gidName: 'dsh-im-ingress', shell: '/usr/sbin/nologin' })
+    ensureGroup('dsh-im-a', 22002)
+    ensureUser({ name: 'dsh-im-a', uid: 22002, gidName: 'dsh-im-a', shell: '/usr/sbin/nologin' })
+    ensureGroup('dsh-im-b', 22003)
+    ensureUser({ name: 'dsh-im-b', uid: 22003, gidName: 'dsh-im-b', shell: '/usr/sbin/nologin' })
+    ensureGroup('dsh-im-admin', 22010)
+    ensureUser({ name: 'octopus-verify', uid: 22011, gidName: 'dsh-im-admin', shell: '/bin/sh' })
+    ensureUser({ name: 'octopus-deploy', uid: 22012, gidName: 'dsh-im-admin', shell: '/bin/sh' })
+    runCmd('usermod', ['-aG', 'dsh-im-admin', tenantUser], true)
+  }
+
+  // 3. Install tmpfiles and create runtime/state directories.
+  const tmpfilesSrc = join(targetReleaseDir, 'examples/tmpfiles.d/dsh-im.conf')
+  const tmpfilesText = (await fs.readFile(tmpfilesSrc, 'utf8')).replaceAll('/var/lib/dsh-im', stateRoot)
+  if (!skipSystemd) {
+    await fs.writeFile('/etc/tmpfiles.d/dsh-im.conf', tmpfilesText, { mode: 0o644 })
+    const adminTmpfiles = [
+      '# Octopus per-tenant host administrator control directories',
+      'd /run/dsh-im-admin 0711 root root -',
+      `d /run/dsh-im-admin/${tenantSlug} 2750 ${tenantUser} dsh-im-admin -`,
+    ].join('\n') + '\n'
+    await fs.writeFile('/etc/tmpfiles.d/dsh-im-admin.conf', adminTmpfiles, { mode: 0o644 })
+    runCmd('systemd-tmpfiles', ['--create', '/etc/tmpfiles.d/dsh-im.conf', '/etc/tmpfiles.d/dsh-im-admin.conf'])
+    runCmd('chown', [`${tenantUser}:dsh-im-admin`, `/run/dsh-im-admin/${tenantSlug}`])
+    runCmd('chmod', ['2750', `/run/dsh-im-admin/${tenantSlug}`])
+  }
+
+  // 4. Install tenant & ingress profiles without overwriting user data or SQLite state.
+  const tenantBase = join(stateRoot, tenantSlug)
+  const ingressBase = join(stateRoot, 'ingress')
+  const tenantProfileDst = join(tenantBase, 'home/profiles/tenant-a-resident')
+  const ingressProfileDst = join(ingressBase, 'home/profiles/im-ingress')
+  await fs.mkdir(tenantProfileDst, { recursive: true, mode: 0o700 })
+  await fs.mkdir(ingressProfileDst, { recursive: true, mode: 0o700 })
+  await fs.mkdir(join(tenantBase, 'state'), { recursive: true, mode: 0o700 })
+  await fs.mkdir(join(tenantBase, 'workspace'), { recursive: true, mode: 0o700 })
+  await fs.mkdir(join(tenantBase, 'sessions'), { recursive: true, mode: 0o700 })
+  await fs.mkdir(join(tenantBase, 'tmp'), { recursive: true, mode: 0o700 })
+
+  const residentProfileSrc = join(targetReleaseDir, 'examples/profiles/tenant-a-resident')
+  await fs.copyFile(join(residentProfileSrc, 'package.json'), join(tenantProfileDst, 'package.json'))
+  const residentPatch = (await fs.readFile(join(residentProfileSrc, 'cordis.patch.yml'), 'utf8'))
+    .replaceAll('/var/lib/dsh-im/a', tenantBase)
+  await fs.writeFile(join(tenantProfileDst, 'cordis.patch.yml'), residentPatch, { mode: 0o600 })
+
+  const ingressProfileSrc = join(targetReleaseDir, 'examples/profiles/ingress')
+  await fs.copyFile(join(ingressProfileSrc, 'package.json'), join(ingressProfileDst, 'package.json'))
+  const ingressPatch = (await fs.readFile(join(ingressProfileSrc, 'cordis.patch.yml'), 'utf8'))
+    .replaceAll('/var/lib/dsh-im/ingress', ingressBase)
+  await fs.writeFile(join(ingressProfileDst, 'cordis.patch.yml'), ingressPatch, { mode: 0o600 })
+
+  // 5. Reconcile TLS certificate (never overwrite existing certificate/key on retry).
+  const certPath = join(tenantBase, 'state/admin-cert.pem')
+  const keyPath = join(tenantBase, 'state/admin-key.pem')
+  let reconciledExistingState = false
+  if (existsSync(certPath) && existsSync(keyPath)) {
+    reconciledExistingState = true
+  } else {
+    const sanEntries = ['IP:127.0.0.1', 'DNS:localhost']
+    if (adminTlsHost !== '127.0.0.1' && adminTlsHost !== '0.0.0.0' && adminTlsHost !== 'localhost') {
+      sanEntries.push(/^\d+\.\d+\.\d+\.\d+$/.test(adminTlsHost) ? `IP:${adminTlsHost}` : `DNS:${adminTlsHost}`)
+    }
+    await execFileAsync('openssl', [
+      'req', '-x509', '-newkey', 'rsa:2048',
+      '-keyout', keyPath, '-out', certPath,
+      '-days', '365', '-nodes',
+      '-subj', `/CN=${adminTlsHost === '0.0.0.0' ? '127.0.0.1' : adminTlsHost}`,
+      '-addext', `subjectAltName=${sanEntries.join(',')}`,
+    ])
+    await fs.chmod(certPath, 0o644)
+    await fs.chmod(keyPath, 0o600)
+  }
+  const caCertPem = await fs.readFile(certPath, 'utf8')
+  const serverCertSha256 = createHash('sha256').update(new X509Certificate(caCertPem).raw).digest('hex')
+
+  // 6. Reconcile host-owned per-tenant administrator register (never clobber existing register on retry).
+  const tenantsRootDir = join(etcRoot, 'tenants')
+  const tenantEtcDir = join(tenantsRootDir, tenantSlug)
+  const registerPath = join(tenantEtcDir, 'admin-register.json')
+  await fs.mkdir(etcRoot, { recursive: true, mode: 0o755 })
+  await fs.chmod(etcRoot, 0o755)
+  await fs.mkdir(tenantsRootDir, { recursive: true, mode: 0o755 })
+  await fs.chmod(tenantsRootDir, 0o755)
+  await fs.mkdir(tenantEtcDir, { recursive: true, mode: 0o750 })
+  const imFeishu = await loadImFeishuModule(targetReleaseDir)
+  let registerGeneration = 1
+  if (existsSync(registerPath)) {
+    const existingReg = await imFeishu.readTenantAdminRegister(registerPath, tenantId)
+    registerGeneration = existingReg.registerGeneration
+    reconciledExistingState = true
+  } else {
+    const createdReg = await imFeishu.initAdminRegister({
+      registerPath,
+      tenantId,
+      organizationName,
+      firstAdmin: {
+        memberId: firstAdminMemberId,
+        displayName: firstAdminDisplayName,
+        sshPrincipal: firstAdminPrincipal,
+        authorizedProjects,
+      },
+      hostActor,
+      mode: 0o640,
+    })
+    registerGeneration = createdReg.registerGeneration
+  }
+  if (!skipSystemd) {
+    runCmd('chown', ['root:dsh-im-admin', tenantEtcDir])
+    runCmd('chmod', ['0750', tenantEtcDir])
+    runCmd('chown', ['root:dsh-im-admin', registerPath])
+    runCmd('chmod', ['0640', registerPath])
+    runCmd('chown', ['-R', `${tenantUser}:${tenantUser}`, tenantBase])
+    runCmd('chown', ['-R', 'dsh-im-ingress:dsh-im-ingress', ingressBase])
+  }
+
+  // 7. Write tenant environment file and install systemd units + drop-in.
+  const controlSocketPath = `/run/dsh-im-admin/${tenantSlug}/control.sock`
+  const routeSocketPath = `/run/dsh-im-routes/${tenantSlug}/route.sock`
+  const tenantEnvPath = join(etcRoot, `tenant-${tenantSlug}-resident.env`)
+  const extraPatchPath = join(etcRoot, `tenant-${tenantSlug}-resident.patch.yml`)
+  const envLines = [
+    envLine('DSH_IM_ADMIN_TLS_HOST', adminTlsHost),
+    envLine('DSH_IM_ADMIN_TLS_PORT', String(adminTlsPort)),
+    envLine('DSH_IM_ADMIN_TLS_CERT', certPath),
+    envLine('DSH_IM_ADMIN_TLS_KEY', keyPath),
+    envLine('DSH_IM_ADMIN_REGISTER_PATH', registerPath),
+    envLine('DSH_IM_ENFORCE_REGISTER_PERMISSIONS', '1'),
+    envLine('DSH_IM_ADMIN_CONTROL_SOCKET', controlSocketPath),
+    envLine('DSH_IM_ORGANIZATION_NAME', organizationName),
+    envLine('DSH_IM_ADMIN_PROJECTS', authorizedProjects.join(',')),
+    envLine('DSH_IM_ADMIN_CREDENTIAL_REFS', credentialRefs.join(',')),
+    envLine('DSH_IM_ROUTE_IPC_SOCKET', routeSocketPath),
+  ]
+  if (optionalStringFlag(flags, 'admin-session-ttl-ms')) {
+    envLines.push(envLine('DSH_IM_ADMIN_SESSION_TTL_MS', requireStringFlag(flags, 'admin-session-ttl-ms')))
+  }
+  if (optionalStringFlag(flags, 'ssh-challenge-ttl-ms')) {
+    envLines.push(envLine('DSH_IM_SSH_CHALLENGE_TTL_MS', requireStringFlag(flags, 'ssh-challenge-ttl-ms')))
+  }
+  if (optionalStringFlag(flags, 'notification-poll-ms')) {
+    envLines.push(envLine('DSH_IM_NOTIFICATION_POLL_MS', requireStringFlag(flags, 'notification-poll-ms')))
+  }
+  await fs.mkdir(etcRoot, { recursive: true, mode: 0o755 })
+  await fs.writeFile(tenantEnvPath, `${envLines.join('\n')}\n`, { mode: 0o600 })
+
+  let serviceActive = false
+  let controlSocketReady = false
+  if (!skipSystemd) {
+    const unitSrc = join(targetReleaseDir, 'examples/systemd/system')
+    await fs.copyFile(
+      join(unitSrc, 'dsh-im-a-resident.socket'),
+      '/etc/systemd/system/dsh-im-a-resident.socket',
+    )
+    const residentUnit = (await fs.readFile(join(unitSrc, 'dsh-im-a-resident.service'), 'utf8'))
+      .replaceAll('/var/lib/dsh-im/a', tenantBase)
+      .replaceAll('/usr/local/bin/dsh', dshBinPath)
+    await fs.writeFile('/etc/systemd/system/dsh-im-a-resident.service', residentUnit, { mode: 0o644 })
+
+    const ingressUnit = (await fs.readFile(join(unitSrc, 'dsh-im-ingress.service'), 'utf8'))
+      .replaceAll('/var/lib/dsh-im/ingress', ingressBase)
+      .replaceAll('/usr/local/bin/dsh', dshBinPath)
+    await fs.writeFile('/etc/systemd/system/dsh-im-ingress.service', ingressUnit, { mode: 0o644 })
+
+    const dropInDir = '/etc/systemd/system/dsh-im-a-resident.service.d'
+    await fs.mkdir(dropInDir, { recursive: true, mode: 0o755 })
+    const dropInLines = ['[Service]', 'SupplementaryGroups=dsh-im-admin']
+    if (existsSync(extraPatchPath)) {
+      dropInLines.push('ExecStart=')
+      dropInLines.push(`ExecStart=${dshBinPath} --profile tenant-a-resident --patch ${extraPatchPath}`)
+    }
+    await fs.writeFile(join(dropInDir, '10-octopus.conf'), `${dropInLines.join('\n')}\n`, { mode: 0o644 })
+
+    const ingressExtraPatch = join(etcRoot, 'ingress.patch.yml')
+    if (existsSync(ingressExtraPatch)) {
+      const ingressDropInDir = '/etc/systemd/system/dsh-im-ingress.service.d'
+      await fs.mkdir(ingressDropInDir, { recursive: true, mode: 0o755 })
+      const ingressDropIn = [
+        '[Service]',
+        'ExecStart=',
+        `ExecStart=${dshBinPath} --profile im-ingress --patch ${ingressExtraPatch}`,
+      ].join('\n') + '\n'
+      await fs.writeFile(join(ingressDropInDir, '10-octopus.conf'), ingressDropIn, { mode: 0o644 })
+    }
+
+    runCmd('systemctl', ['daemon-reload'])
+    runCmd('systemctl', ['enable', '--now', 'dsh-im-a-resident.socket'])
+    runCmd('systemctl', ['enable', 'dsh-im-a-resident.service'])
+    runCmd('systemctl', ['restart', 'dsh-im-a-resident.service'])
+    if (existsSync(join(etcRoot, 'ingress.env'))) {
+      runCmd('systemctl', ['enable', 'dsh-im-ingress.service'])
+      runCmd('systemctl', ['restart', 'dsh-im-ingress.service'])
+    }
+
+    await waitForAdminTlsHealth({
+      host: adminTlsHost,
+      port: adminTlsPort,
+      caCertPem,
+      serverCertSha256,
+      timeoutMs: 30_000,
+    })
+    await waitForPath(controlSocketPath, 10_000)
+    serviceActive = true
+    controlSocketReady = true
+  }
+
+  process.stdout.write(`${JSON.stringify({
+    ok: true,
+    tenantId,
+    organizationName,
+    firstAdminMemberId,
+    endpointUrl: publicEndpointUrl,
+    caCertPem,
+    serverCertSha256,
+    releaseVersion,
+    registerGeneration,
+    reconciledExistingState,
+    serviceActive,
+    controlSocketReady,
+  })}\n`)
+}
+
+main().catch((error) => {
+  failWithError(error, 1)
+})

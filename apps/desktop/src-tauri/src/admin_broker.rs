@@ -976,7 +976,7 @@ impl AdminBroker {
                     ca_pem,
                     cert_pin,
                     None,
-                    &json!({ "clientProtocolVersions": [1] }),
+                    &json!({}),
                 )?;
                 if probe.status_code != 200 {
                     return Err(format!(

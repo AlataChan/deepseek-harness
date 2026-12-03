@@ -20,7 +20,7 @@ CPUQuotaPeriodSec=100ms
 NoNewPrivileges=yes
 PrivateTmp=yes
 ProtectSystem=strict
-ReadWritePaths=/var/lib/dsh-im/a
+ReadWritePaths=/var/lib/dsh-im/a -/run/dsh-im-admin/a
 
 [Install]
 WantedBy=multi-user.target
