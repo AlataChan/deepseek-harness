@@ -13,6 +13,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { ResidentPublishPanel, type ResidentCloudActions } from '../src/client/ResidentPublishPanel.tsx'
 import { CloudReleaseReviewForm, CloudReviewedFilesMismatchError } from '../src/client/CloudReleaseReviewForm.tsx'
 import { CloudApprovalInboxSection } from '../src/client/CloudApprovalInboxSection.tsx'
+import { SharedEmployeeDirectoryEntry, type SharedEmployeeActions } from '../src/client/SharedEmployeeDirectory.tsx'
 import { EmployeeCloudPublishSlot, StandingTeamCloudPublishSlot } from '../src/client/CloudEntitySlotActions.tsx'
 import { zh, en, type ImLocaleKey } from '../src/client/locales.ts'
 import type { NativeAdminBrokerClient } from '../src/client/native-broker.ts'
@@ -316,6 +317,7 @@ function makeFixture(options: { isolated?: boolean; withSession?: boolean } = {}
     broker,
     org: {
       getOrgStatus: vi.fn(async () => orgState),
+      probeMemberEndpoint: vi.fn(async () => true),
       inspectInvite: vi.fn(async () => ({
         inviteId: '55555555-5555-4555-8555-555555555555',
         tenantId: 'tenant-eco',
@@ -395,6 +397,103 @@ function makeFixture(options: { isolated?: boolean; withSession?: boolean } = {}
 }
 
 describe('Desktop v2 Cloud Onboarding, Interactive File Picker, Audience Guard, and Isolated Approval Inbox UI', () => {
+  it('publishes a member-owned employee directly from the detail drawer with only checked files', async () => {
+    const { actions, submitSpy } = makeFixture()
+    const org = { ...await actions.org!.getOrgStatus(), connected: true, role: 'member' as const, authorizedProjects: ['proj-river'] }
+    const employee = { employeeId: 's1', name: '巡河专员', ownerMemberId: 'bob', sourceRevision: 1, revisionId: 'r1', updatedAt: '2026-12-04T12:00:00Z' }
+    const publish = vi.fn(async () => ({ employee }))
+    const shared: SharedEmployeeActions = {
+      list: async () => ({ directPublishEnabled: true, employees: [] }), publish,
+      chats: vi.fn(), read: vi.fn(), send: vi.fn(),
+    }
+    render(<EmployeeCloudPublishSlot profileId="emp-river" profileName={employee.name} revision={1}
+      getOrgStatus={async () => org} listRequests={actions.inbox!.listRequests} saveDraft={vi.fn()}
+      direct={{ shared, candidates: actions.listCandidates, review: actions.review! }} t={key => zh[key]} />)
+    const button = await screen.findByText(zh.sharedPublish)
+    fireEvent.click(screen.getByText(zh.cloudStripLocalOnly))
+    expect(screen.queryByTestId('review-audience-select')).toBeNull()
+    expect(screen.queryByTestId('review-org-wide-confirm')).toBeNull()
+    fireEvent.click(button)
+    await screen.findByText(zh.sharedPublished)
+    expect(publish).toHaveBeenCalledWith(expect.objectContaining({
+      sourceId: 'emp-river', workspaceDir: '', selectedRelativePaths: [], reviewedFiles: [],
+      expectedManifestDigest: SHA_A, audienceScope: 'organization_wide', organizationWideConfirmed: true,
+    }))
+    expect(submitSpy).not.toHaveBeenCalled()
+    fireEvent.change(screen.getByTestId('review-workspace-input'), { target: { value: '/ws/river' } })
+    fireEvent.click(screen.getByTestId('review-scan-files-btn'))
+    const file = await screen.findByLabelText(/guidelines.md/)
+    fireEvent.click(file)
+    fireEvent.click(button)
+    await waitFor(() => expect(publish).toHaveBeenCalledTimes(2))
+    expect(publish).toHaveBeenLastCalledWith(expect.objectContaining({
+      selectedRelativePaths: ['guidelines.md'], reviewedFiles: [expect.objectContaining({ relativePath: 'guidelines.md' })],
+    }))
+  })
+
+  it('enables direct publishing once and withdraws only the administrator-confirmed employee revision', async () => {
+    const { actions } = makeFixture()
+    const broker = actions.broker!
+    const session = (await broker.sessionStatus('tenant-eco'))!
+    const org = { ...await actions.org!.getOrgStatus(), connected: true, role: 'admin' as const,
+      tenantId: session.tenantId, memberId: session.memberId, deviceId: session.deviceId }
+    const employee = { employeeId: 'emp-a', revisionId: 'rev1', name: '共享员工',
+      ownerMemberId: 'bob', sourceRevision: 1, updatedAt: '2026-12-04T12:00:00Z' }
+    const catalog = { directPublishEnabled: false, employees: [employee] }
+    const shared: SharedEmployeeActions = {
+      list: vi.fn(async () => ({ ...catalog })), publish: vi.fn(), chats: vi.fn(), read: vi.fn(), send: vi.fn(),
+    }
+    vi.mocked(broker.privilegedRequest).mockImplementation(async (input) => {
+      if (input.path.endsWith('/policy')) catalog.directPublishEnabled = true
+      else catalog.employees = []
+      return { statusCode: 200, body: {} }
+    })
+    render(<SharedEmployeeDirectoryEntry shared={shared} getOrgStatus={async () => org} broker={broker} t={key => zh[key]} />)
+    fireEvent.click(screen.getByText(zh.sharedDirectory))
+    fireEvent.click(await screen.findByText(zh.sharedPolicyOn))
+    await screen.findByText(zh.sharedPolicyOff)
+    expect(broker.privilegedRequest).toHaveBeenCalledWith(expect.objectContaining({
+      path: '/v1/org/employees/policy', body: { enabled: true },
+      confirmation: expect.objectContaining({ action: 'enable_direct_publish', organizationName: session.organizationName }),
+    }))
+    fireEvent.click(screen.getByText(zh.sharedUnpublish))
+    await screen.findByText(zh.sharedEmpty)
+    expect(broker.privilegedRequest).toHaveBeenLastCalledWith(expect.objectContaining({
+      path: '/v1/org/employees/unpublish', body: { employeeId: 'emp-a', revisionId: 'rev1' },
+      confirmation: expect.objectContaining({ action: 'unpublish_employee', requestId: 'emp-a', candidateRevisionId: 'rev1' }),
+    }))
+  })
+
+  it('opens a shared employee from the directory, recovers an uncertain turn with the same ID, and loads private history', async () => {
+    const { actions } = makeFixture()
+    const org = { ...await actions.org!.getOrgStatus(), connected: true, role: 'member' as const }
+    const employee = { employeeId: 's1', name: '机构共享测试员工', ownerMemberId: 'alice', sourceRevision: 1, revisionId: 'r1', updatedAt: '2026-12-04T12:00:00Z' }
+    const conversationId = '4a4138bc-6fac-4d0a-a9da-049c8c707469'
+    const transcript = { conversationId, employeeId: employee.employeeId, revisionId: 'r1',
+      messages: [{ role: 'user' as const, text: '你好' }, { role: 'assistant' as const, text: '云端回复' }] }
+    const send = vi.fn<SharedEmployeeActions['send']>().mockRejectedValueOnce(new Error('connection interrupted')).mockResolvedValue(transcript)
+    const shared: SharedEmployeeActions = {
+      list: async () => ({ directPublishEnabled: true, employees: [employee] }), publish: vi.fn(), send,
+      chats: async () => ({ conversations: [{ ...employee, conversationId, title: '你好' }] }), read: vi.fn(async () => transcript),
+    }
+    render(<SharedEmployeeDirectoryEntry shared={shared} getOrgStatus={async () => org} broker={actions.broker!} t={key => zh[key]} />)
+    fireEvent.click(screen.getByText(zh.sharedDirectory))
+    fireEvent.click(await screen.findByText(zh.sharedStart))
+    expect(screen.queryByText(zh.sharedUnpublish)).toBeNull()
+    fireEvent.change(screen.getByLabelText(zh.sharedQuestion), { target: { value: '你好' } })
+    fireEvent.click(screen.getByText(zh.sharedSend))
+    await screen.findByText('connection interrupted')
+    fireEvent.click(screen.getByText(zh.sharedSend))
+    await screen.findByText('云端回复')
+    expect(send.mock.calls[0]![0]).toEqual(send.mock.calls[1]![0])
+    expect(send.mock.calls[0]![0]).toMatchObject({ employeeId: 's1', text: '你好' })
+    fireEvent.change(screen.getByLabelText(zh.sharedChats), { target: { value: '' } })
+    await waitFor(() => expect(screen.queryByText('云端回复')).toBeNull())
+    fireEvent.change(screen.getByLabelText(zh.sharedChats), { target: { value: conversationId } })
+    await screen.findByText('云端回复')
+    expect(shared.read).toHaveBeenCalledWith({ employeeId: 's1', conversationId })
+  })
+
   it('verifies invite identity before joining, runs checkbox file picker & org-wide guard, and approves via native broker (zh)', async () => {
     const t = (key: ImLocaleKey) => zh[key]
     const { actions, submitSpy, privilegedSpy, probeHostSpy } = makeFixture({ isolated: true, withSession: true })
@@ -761,7 +860,7 @@ describe('Desktop v2 Cloud Onboarding, Interactive File Picker, Audience Guard, 
     expect(broker.enrollLinux).not.toHaveBeenCalled()
   })
 
-  it('offers an update for the discovered organization and preserves its identity on confirmation', async () => {
+  it.each(['legacy', 'installed'] as const)('updates a %s service while preserving the discovered organization', async (state) => {
     const { actions } = makeFixture()
     const broker = actions.broker!
     vi.mocked(broker.probeSshHostKey).mockResolvedValue({
@@ -769,7 +868,8 @@ describe('Desktop v2 Cloud Onboarding, Interactive File Picker, Audience Guard, 
       publicKeyLine: 'old.example ssh-ed25519 AAAA', fingerprintSha256: 'SHA256:fixture',
     })
     vi.mocked(broker.discoverLinux).mockResolvedValueOnce({
-      state: 'legacy', connectionId: 'old', organizationName: 'Existing org', firstAdminMemberId: 'existing-admin',
+      state, connectionId: 'old', organizationName: 'Existing org', firstAdminMemberId: 'existing-admin',
+      tenantId: 'tenant-original', enrolled: true, canResume: false, hardwareRequired: false,
     }).mockResolvedValue({
       state: 'installed', connectionId: 'updated', organizationName: 'Existing org', firstAdminMemberId: 'existing-admin',
       tenantId: 'tenant-original', enrolled: true, canResume: false, hardwareRequired: false,
@@ -815,6 +915,45 @@ describe('Desktop v2 Cloud Onboarding, Interactive File Picker, Audience Guard, 
     expect(broker.pickBootstrapIdentity).not.toHaveBeenCalled()
     fireEvent.click(screen.getByText(en.cloudOrgDisconnect))
     await waitFor(() => expect(broker.disconnectSavedLinux).toHaveBeenCalledExactlyOnceWith(connection))
+  })
+
+  it('generates a portable invitation only after checking the member endpoint and imports it on a second desktop', async () => {
+    const { actions } = makeFixture()
+    const org = actions.org!
+    const base = await org.getOrgStatus()
+    vi.mocked(org.getOrgStatus).mockResolvedValue({ ...base, connected: true, role: 'admin', nativeAdminDevice: true, draft: null })
+    vi.mocked(actions.broker!.adminApiRequest).mockResolvedValue({ statusCode: 200, body: { inviteCode: 'SAMPLE-INVITE' } })
+    vi.mocked(org.probeMemberEndpoint).mockResolvedValueOnce(false).mockResolvedValueOnce(true)
+    const author = render(<ResidentPublishPanel actions={actions} t={key => en[key]} />)
+    const controls = within(await screen.findByTestId('cloud-admin-invite-controls'))
+    fireEvent.change(controls.getByLabelText(en.cloudAdminInviteMemberId), { target: { value: 'reader' } })
+    fireEvent.change(controls.getByLabelText(en.cloudAdminInviteDisplayName), { target: { value: 'Reader' } })
+    fireEvent.change(controls.getByLabelText(en.cloudAdminInviteProjects), { target: { value: 'proj-river' } })
+    const create = controls.getByRole('button', { name: en.cloudAdminCreateInviteBtn })
+    expect(create).toHaveProperty('disabled', true)
+    const endpointUrl = 'https://members.example.org'
+    fireEvent.change(controls.getByLabelText(en.cloudMemberEndpointLabel), { target: { value: endpointUrl } })
+    fireEvent.click(create)
+    await controls.findByText(en.cloudMemberEndpointVerification)
+    expect(actions.broker!.adminApiRequest).not.toHaveBeenCalled()
+    fireEvent.click(create)
+    const exported = await controls.findByRole('textbox', { name: en.cloudAdminGeneratedInvite })
+    if (!(exported instanceof HTMLTextAreaElement)) throw new Error('Expected a copyable invitation')
+    const portable = exported.value
+    author.unmount()
+
+    const guest = makeFixture({ withSession: false }).actions
+    render(<ResidentPublishPanel actions={guest} t={key => en[key]} />)
+    const code = await screen.findByTestId('cloud-invite-code-input')
+    fireEvent.change(code, { target: { value: portable } })
+    expect(screen.getByText(en.cloudOrgClaimInvite)).toHaveProperty('disabled', true)
+    fireEvent.click(screen.getByText(en.cloudOrgInspectInvite))
+    await screen.findByTestId('cloud-verified-invite-card')
+    fireEvent.click(screen.getByText(en.cloudOrgClaimInvite))
+    await screen.findByTestId('cloud-pending-enrollment-box')
+    const details = { endpointUrl, serverCertSha256: SHA_A, caCertPem: base.caCertPem, inviteCode: 'SAMPLE-INVITE' }
+    expect(guest.org!.inspectInvite).toHaveBeenCalledWith(details)
+    expect(guest.org!.claimInvite).toHaveBeenCalledWith(details)
   })
 
   it('reports the Feishu test delivery separately from administrator sign-in and publication approval', async () => {

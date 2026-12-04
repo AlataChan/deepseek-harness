@@ -14,8 +14,10 @@ case "$1" in
         if [ -e "$existing" ] || [ -L "$existing" ]; then echo 'Existing Octopus installation found; reconnect to inspect it' >&2; exit 1; fi
       done
     fi ;;
-  legacy)
-    [ -d /opt/octopus/current ] && [ ! -e /opt/octopus/bin/octopus-first-admin ] || { echo 'Server state changed; reconnect to inspect it' >&2; exit 1; }
+  legacy|installed)
+    [ -d /opt/octopus/current ] && {
+      if [ "$1" = installed ]; then test -x /opt/octopus/bin/octopus-first-admin; else test ! -e /opt/octopus/bin/octopus-first-admin; fi
+    } || { echo 'Server state changed; reconnect to inspect it' >&2; exit 1; }
     python3 -I -S - "$5" "$6" <<'PYTHON'
 import base64, json, os, stat, sys
 org, tenant = (base64.b64decode(v,validate=True).decode() for v in sys.argv[1:])
@@ -74,7 +76,7 @@ fi
 tar -xzf bundle.tgz --no-same-owner --same-permissions
 org=$(printf '%s' "$5" | base64 -d)
 umask 022
-if [ "$1" = legacy ]; then
+if [ "$1" != new ]; then
   release/bin/node release/scripts/octopus-linux-install.mjs --release-dir "$stage/release" --upgrade-existing --move-release-dir
 else
   release/bin/node release/scripts/octopus-linux-install.mjs --release-dir "$stage/release" --org-name "$org" --first-admin-member first-admin --admin-tls-host 127.0.0.1 --move-release-dir

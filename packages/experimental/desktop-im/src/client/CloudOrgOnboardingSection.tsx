@@ -32,6 +32,7 @@ import type {
   RedactedAdminSessionClient,
   SshHostKeyProbeClient,
 } from './native-broker.ts'
+import { decodeMemberInvitation, encodeMemberInvitation, memberEndpointSchema, type MemberEndpoint } from '../member-invitation.ts'
 import type { ImLocaleKey } from './locales.ts'
 import css from './ImSettings.module.css'
 import { CloudModelSettings } from './CloudModelSettings.tsx'
@@ -41,6 +42,7 @@ type Translation = (key: ImLocaleKey) => string
 
 /** Companion-side organization onboarding operations (never hold AdminSession tokens). */
 export interface CloudOrgCompanionActions {
+  probeMemberEndpoint(this: void, input: MemberEndpoint): Promise<boolean>
   getOrgStatus(this: void, signal?: AbortSignal): Promise<CloudOrgConnectionSummary>
   inspectInvite(this: void, input: CloudInviteInspectInput): Promise<CloudInviteInspectResult>
   claimInvite(this: void, input: CloudInviteClaimInput): Promise<CloudInviteClaimResult>
@@ -123,6 +125,10 @@ export function CloudOrgOnboardingSection({
   const [installFirstAdmin, setInstallFirstAdmin] = useState('')
   const [installSummary, setInstallSummary] = useState<string | null>(null)
 
+  const [memberAddress, setMemberAddress] = useState('')
+  const [customTrust, setCustomTrust] = useState(false)
+  const [memberPin, setMemberPin] = useState('')
+  const [memberCa, setMemberCa] = useState('')
   const [inviteMemberId, setInviteMemberId] = useState('')
   const [inviteDisplayName, setInviteDisplayName] = useState('')
   const [inviteProject, setInviteProject] = useState(orgStatus?.capabilities?.authorizedProjects[0] ?? '')
@@ -146,6 +152,19 @@ export function CloudOrgOnboardingSection({
   const effectiveEndpoint = endpointUrl.trim() || orgStatus?.endpointUrl || ''
   const effectiveCaPem = caCertPem.trim() || orgStatus?.caCertPem || ''
   const effectiveCertPin = certPin.trim() || orgStatus?.serverCertSha256 || ''
+
+  const memberDestination = memberEndpointSchema.safeParse({
+    endpointUrl: memberAddress.trim() || adminSession?.endpointUrl || '',
+    serverCertSha256: customTrust ? memberPin : orgStatus?.serverCertSha256,
+    ...(customTrust ? (memberCa.trim() ? { caCertPem: memberCa.trim() } : {})
+      : orgStatus?.caCertPem ? { caCertPem: orgStatus.caCertPem } : {}),
+  })
+  const imported = decodeMemberInvitation(inviteCode)
+  const inviteInput = imported === 'invalid' ? null : imported ?? {
+    endpointUrl: effectiveEndpoint, inviteCode: inviteCode.trim(),
+    ...(effectiveCaPem ? { caCertPem: effectiveCaPem } : {}),
+    ...(effectiveCertPin ? { serverCertSha256: effectiveCertPin } : {}),
+  }
 
   const run = async (work: () => Promise<void>, area: typeof feedbackArea = 'panel') => {
     setFeedbackArea(area)
@@ -341,6 +360,19 @@ export function CloudOrgOnboardingSection({
       {adminSession && isolated && effectiveCaPem && effectiveCertPin && (
         <div className={css.manualSection} data-testid="cloud-admin-invite-controls">
           <h4>{t('cloudAdminCreateInviteTitle')}</h4>
+          <label><span>{t('cloudMemberEndpointLabel')}</span>
+            <input value={memberAddress} placeholder={adminSession.endpointUrl} disabled={busy}
+              onChange={(e) => { setMemberAddress(e.target.value); setGeneratedInvite(null) }} />
+          </label>
+          <label><input type="checkbox" disabled={busy} checked={customTrust}
+            onChange={(e) => { setCustomTrust(e.target.checked); setGeneratedInvite(null) }} /> {t('cloudMemberEndpointCustomTrust')}</label>
+          {customTrust && <div className={css.fields}>
+            <label><span>{t('cloudMemberEndpointPin')}</span><input value={memberPin} disabled={busy}
+              onChange={(e) => { setMemberPin(e.target.value); setGeneratedInvite(null) }} /></label>
+            <label><span>{t('cloudCaCertPem')}</span><textarea value={memberCa} disabled={busy}
+              onChange={(e) => { setMemberCa(e.target.value); setGeneratedInvite(null) }} /></label>
+          </div>}
+          {!memberDestination.success && <p className={css.hint}>{t('cloudMemberEndpointGuidance')}</p>}
           <div className={css.fields}>
             <label>
               <span>{t('cloudAdminInviteMemberId')}</span>
@@ -358,8 +390,12 @@ export function CloudOrgOnboardingSection({
           <div className={css.actions}>
             <button
               type="button"
-              disabled={busy || !inviteMemberId.trim() || !inviteDisplayName.trim() || !inviteProject.trim()}
+              disabled={busy || !memberDestination.success || !inviteMemberId.trim() || !inviteDisplayName.trim() || !inviteProject.trim()}
               onClick={() => void run(async () => {
+                setGeneratedInvite(null)
+                if (!memberDestination.success || !await actions.probeMemberEndpoint(memberDestination.data)) {
+                  throw new Error(t('cloudMemberEndpointVerification'))
+                }
                 const res = await broker.adminApiRequest({
                   tenantId: adminSession.tenantId,
                   endpointUrl: adminSession.endpointUrl,
@@ -374,7 +410,7 @@ export function CloudOrgOnboardingSection({
                 })
                 if (res.statusCode !== 200) throw adminResponseError(t('cloudInviteCreateFailed'), res.statusCode, res.body)
                 const parsed = createInviteResponseSchema.parse(res.body)
-                setGeneratedInvite(parsed.inviteCode)
+                setGeneratedInvite(encodeMemberInvitation({ ...memberDestination.data, inviteCode: parsed.inviteCode }))
                 setNotice(t('cloudActionSuccess'))
               }, 'invites')}
             >
@@ -406,7 +442,11 @@ export function CloudOrgOnboardingSection({
           {generatedInvite && (
             <div className={css.notice}>
               <span>{t('cloudAdminGeneratedInvite')}</span>
-              <code className={css.codeBox}>{generatedInvite}</code>
+              <textarea rows={2} readOnly aria-label={t('cloudAdminGeneratedInvite')} value={generatedInvite} onFocus={e => e.currentTarget.select()} />
+              <button type="button" onClick={() => void run(async () => {
+                await navigator.clipboard.writeText(generatedInvite)
+                setNotice(t('copiedCode'))
+              }, 'invites')}>{t('copyCode')}</button>
             </div>
           )}
 
@@ -521,24 +561,28 @@ export function CloudOrgOnboardingSection({
         </div>
       )}
 
+      {!imported && <details><summary>{t('cloudPortableInviteManual')}</summary>
+        <div className={css.fields}>
+          <label>
+            <span>{t('cloudEndpointUrl')}</span>
+            <input value={endpointUrl} onChange={(e) => { setEndpointUrl(e.target.value); setInspectedInvite(null) }} disabled={busy} />
+          </label>
+          <label>
+            <span>{t('cloudCertPin')}</span>
+            <input value={certPin} onChange={(e) => { setCertPin(e.target.value); setInspectedInvite(null) }} disabled={busy} />
+          </label>
+          <label className={css.full}>
+            <span>{t('cloudCaCertPem')}</span>
+            <textarea rows={2} value={caCertPem}
+              onChange={(e) => { setCaCertPem(e.target.value); setInspectedInvite(null) }} disabled={busy} />
+          </label>
+        </div></details>}
       <div className={css.fields}>
-        <label>
-          <span>{t('cloudEndpointUrl')}</span>
-          <input value={endpointUrl} onChange={e => setEndpointUrl(e.target.value)} disabled={busy} />
-        </label>
-        <label>
-          <span>{t('cloudCertPin')}</span>
-          <input value={certPin} onChange={e => setCertPin(e.target.value)} disabled={busy} />
-        </label>
-        <label className={css.full}>
-          <span>{t('cloudCaCertPem')}</span>
-          <textarea rows={2} value={caCertPem} onChange={e => setCaCertPem(e.target.value)} disabled={busy} />
-        </label>
         <label>
           <span>{t('cloudOrgInviteCode')}</span>
           <input
             value={inviteCode}
-            onChange={e => setInviteCode(e.target.value)}
+            onChange={(e) => { setInviteCode(e.target.value); setInspectedInvite(null) }}
             disabled={busy}
             data-testid="cloud-invite-code-input"
           />
@@ -552,14 +596,10 @@ export function CloudOrgOnboardingSection({
       <div className={css.actions}>
         <button
           type="button"
-          disabled={busy || !inviteCode.trim() || !effectiveEndpoint}
+          disabled={busy || !inviteInput?.inviteCode || !inviteInput.endpointUrl}
           onClick={() => void run(async () => {
-            const inspected = await actions.inspectInvite({
-              endpointUrl: effectiveEndpoint,
-              ...(effectiveCaPem ? { caCertPem: effectiveCaPem } : {}),
-              ...(effectiveCertPin ? { serverCertSha256: effectiveCertPin } : {}),
-              inviteCode: inviteCode.trim(),
-            })
+            if (!inviteInput) return
+            const inspected = await actions.inspectInvite(inviteInput)
             setInspectedInvite(inspected)
           })}
         >
@@ -567,13 +607,11 @@ export function CloudOrgOnboardingSection({
         </button>
         <button
           type="button"
-          disabled={busy || !inviteCode.trim() || !effectiveEndpoint || inspectedInvite?.status === 'expired' || inspectedInvite?.status === 'revoked'}
+          disabled={busy || !inviteInput?.inviteCode || !inviteInput.endpointUrl || inspectedInvite?.status !== 'pending' || orgStatus?.connected}
           onClick={() => void run(async () => {
+            if (!inviteInput) return
             const claimed = await actions.claimInvite({
-              endpointUrl: effectiveEndpoint,
-              ...(effectiveCaPem ? { caCertPem: effectiveCaPem } : {}),
-              ...(effectiveCertPin ? { serverCertSha256: effectiveCertPin } : {}),
-              inviteCode: inviteCode.trim(),
+              ...inviteInput,
               ...(deviceLabel.trim() ? { deviceLabel: deviceLabel.trim() } : {}),
             })
             onOrgStatusChange(claimed.status)
@@ -584,6 +622,7 @@ export function CloudOrgOnboardingSection({
         </button>
       </div>
 
+      {imported === 'invalid' && <div className={css.notice} role="alert">{t('cloudPortableInviteInvalid')}</div>}
       {inspectedInvite && (
         <div className={css.notice} data-testid="cloud-verified-invite-card">
           <strong>{t('cloudOrgVerifiedInviteTitle')}</strong>

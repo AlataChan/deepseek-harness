@@ -8,6 +8,8 @@
     "src/client",
     "src/schema.ts",
     "src/cloud-publish-schema.ts",
+    "src/shared-employee-schema.ts",
+    "src/member-invitation.ts",
     "src/css-modules.d.ts",
     "src/types.ts"
   ],

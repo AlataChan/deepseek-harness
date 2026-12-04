@@ -134,7 +134,7 @@ export function LinuxServerSetup({ broker, isolated, onEnrolled, onInvite, t }: 
           )}
         </div>
       )}
-      {server && server.state !== 'installed' && (
+      {server && (
         <div className={css.notice}>
           {server.state === 'legacy' && (
             <>
@@ -142,7 +142,7 @@ export function LinuxServerSetup({ broker, isolated, onEnrolled, onInvite, t }: 
               <span>{t('cloudLinuxFirstAdmin')} {server.firstAdminMemberId}</span>
             </>
           )}
-          <p>{t(server.state === 'new' ? 'cloudLinuxInstallPrompt' : 'cloudLinuxUpgradePrompt')}</p>
+          {server.state !== 'installed' && <p>{t(server.state === 'new' ? 'cloudLinuxInstallPrompt' : 'cloudLinuxUpgradePrompt')}</p>}
           {server.state === 'new' && <label>
             <span>{t('cloudSshOrgName')}</span>
             <input value={org} disabled={busy} readOnly={Boolean(server.organizationName)} onChange={e => setOrg(e.target.value)} />
@@ -150,7 +150,7 @@ export function LinuxServerSetup({ broker, isolated, onEnrolled, onInvite, t }: 
           <button type="button" disabled={busy || !isolated || (server.state === 'new' && !org.trim())}
             onClick={() => void run(async () => {
               await broker.installLinux({
-                connectionId: server.connectionId, organizationName: server.state === 'legacy' ? server.organizationName : org.trim(),
+                connectionId: server.connectionId, organizationName: server.state === 'new' ? org.trim() : server.organizationName,
               })
               setServer(null)
               await discover()

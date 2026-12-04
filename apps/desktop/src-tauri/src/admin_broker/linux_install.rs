@@ -10,7 +10,7 @@ impl AdminBroker {
     ) -> Result<(), String> {
         self.require_isolated()?;
         let target = self.bootstrap_target(connection_id)?;
-        if !matches!(target.state.as_str(), "new" | "legacy")
+        if !matches!(target.state.as_str(), "new" | "legacy" | "installed")
             || !matches!(target.arch.as_str(), "x64" | "arm64")
         {
             return Err("LINUX_INSTALL_STATE_CHANGED: reconnect to the server".into());
@@ -21,7 +21,7 @@ impl AdminBroker {
         }
         let path = linux_onboarding::pick_offline_linux_package()?;
         let offline_linux::OfflineRelease { manifest, signature, bundle } = offline_linux::open(&path, &target.arch)?;
-        let action = if target.state == "legacy" { "更新现有云服务以登记管理员设备" } else { "在新服务器上安装小绿鲸" };
+        let action = if target.state != "new" { "更新现有机构的云服务" } else { "在新服务器上安装小绿鲸" };
         if !self.confirmation.confirm(&AdminConfirmationSpec {
             action: action.into(), organization_name: org.into(),
             audience_summary: target.destination(), manifest_digest: Some(hex::encode(Sha256::digest(&manifest))),

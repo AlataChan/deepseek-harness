@@ -1,4 +1,5 @@
 /** Fork-owned desktop IM settings and single-user connection supervisor. */
+import type { MemberEndpoint } from './member-invitation.ts'
 import { mkdir, realpath, stat } from 'node:fs/promises'
 import { createHash } from 'node:crypto'
 import { isAbsolute, join } from 'node:path'
@@ -69,6 +70,7 @@ import type {
   ResidentAdminStatus,
   WorkspaceReleaseFileListResult,
 } from './cloud-publish-schema.ts'
+import type { ReadSharedEmployeeChat, SendSharedEmployeeMessage } from './shared-employee-schema.ts'
 import { ImConnectionController } from './controller.ts'
 import {
   channelSchema,
@@ -198,6 +200,7 @@ declare module '@deepseek-ai/dsh-typert-protocol' {
     'desktopIm/cloud-not-configured': Record<string, never>
     /** Desktop administrator credential is not yet enrolled. */
     'desktopIm/cloud-not-enrolled': Record<string, never>
+    'desktopIm/cloud-shared-unavailable': Record<string, never>
     /** Linux resident administration service rejected a request or failed TLS pinning/protocol negotiation. */
     'desktopIm/cloud-admin-rejected': { readonly code: string; readonly statusCode: number }
     /** Invalid local preflight or publishing input. */
@@ -592,6 +595,17 @@ export default class DesktopIm extends TypertRemoteService {
   }
 
   /**
+   * Verify a prospective member URL using the administrator's trusted TLS fingerprint.
+   * @param input - Reachable organization endpoint and its certificate details.
+   * @returns Whether the reachable service belongs to the enrolled tenant.
+   */
+  @Remote
+  async probeCloudMemberEndpoint(input: MemberEndpoint): Promise<boolean> {
+    await this.ensureReady()
+    return this.cloudPublishStore.probeMemberEndpoint(input)
+  }
+
+  /**
    * Configure the pinned TLS 1.3 endpoint for the Linux resident administration service.
    * @param input - Clean `https://` URL and optional CA PEM or leaf SHA-256 certificate pin.
    * @returns Updated non-secret resident administration status.
@@ -956,6 +970,60 @@ export default class DesktopIm extends TypertRemoteService {
   async submitCloudPublicationRequest(input: CloudPublicationRequestSubmitInput): Promise<CloudPublicationRequestSubmitResult> {
     await this.ensureReady()
     return this.cloudPublishStore.submitPublicationRequest(input)
+  }
+
+  /**
+   * List online employees and the organization publishing policy.
+   * @returns The tenant catalog.
+   */
+  @Remote
+  async listSharedEmployees() {
+    await this.ensureReady()
+    return this.cloudPublishStore.listSharedEmployees()
+  }
+
+  /**
+   * Publish a reviewed employee directly to the organization.
+   * @param input - Selected local revision, reviewed files and confirmed audience.
+   * @returns The active employee revision.
+   */
+  @Remote
+  async publishSharedEmployee(input: CloudPublicationRequestSubmitInput) {
+    await this.ensureReady()
+    return this.cloudPublishStore.publishSharedEmployee(input)
+  }
+
+  /**
+   * List private cloud conversations for this employee and member.
+   * @param employeeId - Published employee identifier.
+   * @returns Member-owned conversation titles.
+   */
+  @Remote
+  async listSharedEmployeeChats(employeeId: string) {
+    await this.ensureReady()
+    return this.cloudPublishStore.listSharedEmployeeChats(employeeId)
+  }
+
+  /**
+   * Read a private conversation from the organization runtime.
+   * @param input - Employee and conversation identifiers.
+   * @returns The conversation transcript.
+   */
+  @Remote
+  async readSharedEmployeeChat(input: ReadSharedEmployeeChat) {
+    await this.ensureReady()
+    return this.cloudPublishStore.readSharedEmployeeChat(input)
+  }
+
+  /**
+   * Send a turn to the employee on Linux.
+   * @param input - Message and stable turn identifier.
+   * @returns The updated transcript.
+   */
+  @Remote
+  async sendSharedEmployeeMessage(input: SendSharedEmployeeMessage) {
+    await this.ensureReady()
+    return this.cloudPublishStore.sendSharedEmployeeMessage(input)
   }
 
   /**

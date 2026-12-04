@@ -43,6 +43,7 @@ import {
   CloudDeploymentStore,
   cloudDeploymentDomainSpec,
 } from './cloud-deployment-store.ts'
+import { SharedEmployeeChat, sharedChatDomain, sharedChatLimitsSchema } from './shared-employee-chat.ts'
 import { AdminControlIpcServer } from './admin-register.ts'
 import {
   DEFAULT_ADMIN_SESSION_TTL_MS,
@@ -225,6 +226,7 @@ export const runtimePluginConfigSchema = z.object({
   scheduledDispatches: scheduledDispatchesConfigSchema.optional(),
   /** Opt-in separate tenant admin TLS 1.3 listener for cloud publishing, staged revisions, and guided group binding. */
   adminTls: residentAdminTlsConfigSchema.extend({
+    sharedChat: sharedChatLimitsSchema.prefault({}),
     bootstrapSecret: z.string().min(16).optional(),
     bootstrapExpiresAt: z.iso.datetime().optional(),
     authorizedProjects: z.array(z.string().min(1)).optional(),
@@ -1162,7 +1164,9 @@ export async function apply(ctx: Context, rawConfig: RuntimePluginRawConfig): Pr
         maxEnrollsPerWindow: adminConfig.maxEnrollsPerWindow,
         mutationRateLimitWindowMs: adminConfig.mutationRateLimitWindowMs,
         maxMutationsPerWindow: adminConfig.maxMutationsPerWindow,
-      }, deploymentStore)
+      }, deploymentStore, Date.now, new SharedEmployeeChat(
+        await facility.open(sharedChatDomain), deploymentStore, () => ctx.get('llm'), adminConfig.sharedChat, workerAbort.signal,
+      ))
       const adminAddress = await adminTlsServer.listen()
       ctx.provide('imCloudDeployment', deploymentStore)
       ctx.provide('imAdminTlsAddress', adminAddress)

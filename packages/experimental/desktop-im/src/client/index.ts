@@ -30,8 +30,8 @@ import {
   residentAdminStatusSchema,
   workspaceReleaseFileListResultSchema,
 } from '../cloud-publish-schema.ts'
-import { DesktopImActionError, type ImSettingsActions } from './ImSettings.tsx'
-import { ImDirectoryPicker, ImSettingsWithDirectoryPicker } from './ImDirectoryPicker.tsx'
+import { DesktopImActionError, ImSettings, type ImSettingsActions } from './ImSettings.tsx'
+import { ImDirectoryPicker, ImShellOverlay } from './ImDirectoryPicker.tsx'
 import { CloudReviewedFilesMismatchError } from './CloudReleaseReviewForm.tsx'
 import type { ResidentCloudActions } from './ResidentPublishPanel.tsx'
 import { createWindowNativeAdminBroker } from './native-broker.ts'
@@ -40,7 +40,11 @@ import {
   StandingTeamCloudPublishSlot,
   type CloudEntitySlotInjected,
 } from './CloudEntitySlotActions.tsx'
-import { ImNotices, ImToast } from './ImToast.tsx'
+import { SharedEmployeeActionError, SharedEmployeeDirectoryEntry, type SharedEmployeeActions } from './SharedEmployeeDirectory.tsx'
+import {
+  sharedEmployeeCatalogSchema, sharedEmployeePublishResultSchema, sharedEmployeeChatSchema, sharedEmployeeChatsSchema,
+} from '../shared-employee-schema.ts'
+import { ImNotices } from './ImToast.tsx'
 import { NS, en, zh, type ImLocaleKey } from './locales.ts'
 
 declare module '@deepseek-ai/dsh-client-ui-slots' {
@@ -73,6 +77,11 @@ export function apply(ctx: Context): void {
       if (code === 'desktopIm/cloud-reviewed-files-mismatch') {
         throw new CloudReviewedFilesMismatchError(result.error.message || t('cloudReviewFilesChangedRescan'))
       }
+      if (code === 'desktopIm/cloud-admin-rejected' && method.includes('SharedEmployee') && 'code' in result.error.details) {
+        const localized = SharedEmployeeActionError.from(result.error.details.code, t)
+        if (localized) throw localized
+      }
+      if (code === 'desktopIm/cloud-shared-unavailable') throw new Error(t('sharedUpgrade'))
       if (code.startsWith('desktopIm/cloud-')) {
         throw new Error(result.error.message || t('cloudActionError'))
       }
@@ -98,7 +107,16 @@ export function apply(ctx: Context): void {
     }
     return picker.pick()
   }
-  const cloudActions: ResidentCloudActions = {
+  const shared: SharedEmployeeActions = {
+    list: async signal => sharedEmployeeCatalogSchema.parse(await call('desktopIm/listSharedEmployees', {}, signal)),
+    publish: async input => sharedEmployeePublishResultSchema.parse(await call('desktopIm/publishSharedEmployee', { input })),
+    chats: async employeeId => sharedEmployeeChatsSchema.parse(await call('desktopIm/listSharedEmployeeChats', { employeeId })),
+    read: async input => sharedEmployeeChatSchema.parse(await call('desktopIm/readSharedEmployeeChat', { input })),
+    send: async input => sharedEmployeeChatSchema.parse(await call('desktopIm/sendSharedEmployeeMessage', { input })),
+  }
+  const broker = createWindowNativeAdminBroker()
+  const cloudActions: ResidentCloudActions & Required<Pick<ResidentCloudActions, 'review'>> = {
+    shared,
     pickDirectory,
     getStatus: async signal => residentAdminStatusSchema.parse(await call('desktopIm/getResidentAdminStatus', {}, signal)),
     configureEndpoint: async input => residentAdminStatusSchema.parse(await call('desktopIm/configureResidentAdmin', { input })),
@@ -149,9 +167,10 @@ export function apply(ctx: Context): void {
         await call('desktopIm/recordCloudFeishuReleaseVerified', { appId, releaseProof }),
       ),
     },
-    broker: createWindowNativeAdminBroker(),
+    broker,
     org: {
       getOrgStatus,
+      probeMemberEndpoint: async input => z.boolean().parse(await call('desktopIm/probeCloudMemberEndpoint', { input })),
       inspectInvite: async input => cloudInviteInspectResultSchema.parse(
         await call('desktopIm/inspectCloudInvite', { input }),
       ),
@@ -229,6 +248,7 @@ export function apply(ctx: Context): void {
     cloud: cloudActions,
   }
   const entitySlotInjected: CloudEntitySlotInjected = {
+    direct: { shared, candidates: cloudActions.listCandidates, review: cloudActions.review },
     getOrgStatus,
     listRequests: async () => cloudPublicationInboxResultSchema.parse(
       await call('desktopIm/listCloudPublicationRequests', {}),
@@ -240,12 +260,16 @@ export function apply(ctx: Context): void {
   }
   ctx.slots.inject('settings.section', () => ctx.slots.register({
     name: 'settings.section', id: 'desktop-im', order: 12, label: () => t('nav'), locale: NS,
-    children: { 'settings.workspace.directoryFlow': { kind: 'single', scope: 'root' } },
-    inject: () => ({ actions, picker }),
-  }, ImSettingsWithDirectoryPicker))
+    inject: () => ({ actions }),
+  }, ImSettings))
   ctx.slots.inject('shell.overlay', () => ctx.slots.register({
-    name: 'shell.overlay', id: 'desktop-im-notices', locale: NS, inject: () => ({ notices }),
-  }, ImToast))
+    name: 'shell.overlay', id: 'desktop-im-notices', locale: NS, inject: () => ({ notices, picker }),
+    children: { 'settings.workspace.directoryFlow': { kind: 'single', scope: 'root' } },
+  }, ImShellOverlay))
+  ctx.slots.inject('assistants.directory.actions', () => ctx.slots.register({
+    name: 'assistants.directory.actions', id: 'desktop-im-shared-employees', locale: NS,
+    inject: () => ({ shared, broker, getOrgStatus }),
+  }, SharedEmployeeDirectoryEntry))
   ctx.slots.inject('assistants.detail.actions', () => ctx.slots.register({
     name: 'assistants.detail.actions',
     id: 'desktop-im-cloud-publish-employee',

@@ -23,6 +23,7 @@ import {
   type CloudReleaseValidationReport,
   type LinuxCapabilityInventory,
 } from './cloud-release.ts'
+import { sharedEmployeeRecordSchema, type SharedEmployee } from './shared-employee-schema.ts'
 import { identifierFamilies, personKey, type VerifiedPerson } from './person-identity.ts'
 import { readSnapshotManifest, type SnapshotManifest } from './project-publication.ts'
 import {
@@ -81,7 +82,7 @@ import {
 } from './task-tool-gate.ts'
 
 /** Monotonic schema version for the tenant cloud deployment storage domain. */
-export const CLOUD_DEPLOYMENT_SCHEMA_VERSION = 2
+export const CLOUD_DEPLOYMENT_SCHEMA_VERSION = 3
 
 /** Storage domain name for tenant-owned deployment records and admin auth. */
 export const CLOUD_DEPLOYMENT_DOMAIN_NAME = 'im_cloud_deployment'
@@ -387,11 +388,11 @@ export const redactedGroupBindingChallengeSchema = z.object({
   createdAt: z.iso.datetime(),
 }).strict()
 
-/** Storage domain definition for tenant-owned deployment state (monotonically migrated from v1 to v2). */
+/** Storage domain for tenant deployments, organization membership, and the shared employee directory. */
 export const cloudDeploymentDomainSpec = defineDomain({
   name: CLOUD_DEPLOYMENT_DOMAIN_NAME,
   version: CLOUD_DEPLOYMENT_SCHEMA_VERSION,
-  compatibleVersions: [1],
+  compatibleVersions: [1, 2],
   tables: {
     admin_auth: domainTable<string, AdminAuthRecord>(adminAuthRecordSchema),
     admin_tokens: domainTable<string, AdminTokenRecord>(adminTokenRecordSchema),
@@ -409,6 +410,8 @@ export const cloudDeploymentDomainSpec = defineDomain({
     pending_enrollments: domainTable<string, PendingDeviceEnrollmentRecord>(pendingDeviceEnrollmentRecordSchema),
     ssh_challenges: domainTable<string, AdminSshChallengeRecord>(adminSshChallengeRecordSchema),
     admin_sessions: domainTable<string, AdminSessionRecord>(adminSessionRecordSchema),
+    shared_settings: domainTable<string, boolean>(z.boolean()),
+    shared_employees: domainTable<string, z.infer<typeof sharedEmployeeRecordSchema>>(sharedEmployeeRecordSchema),
     publication_requests: domainTable<string, PublicationRequestRecord>(publicationRequestRecordSchema),
   },
 })
@@ -466,6 +469,8 @@ export type CloudDeploymentErrorCode =
   | 'CHALLENGE_NOT_FOUND'
   | 'CHALLENGE_INVALID_STATE'
   | 'CHALLENGE_EXPIRED'
+  | 'DIRECT_PUBLISH_DISABLED'
+  | 'SHARED_EMPLOYEE_UNAVAILABLE'
   | 'APPROVER_REQUIRED'
   | 'GRANT_REVOKED'
 
@@ -782,6 +787,8 @@ export class CloudDeploymentStore implements AdminControlHandler {
   private readonly pendingEnrollments: KvTable<string, PendingDeviceEnrollmentRecord>
   private readonly sshChallenges: KvTable<string, AdminSshChallengeRecord>
   private readonly adminSessions: KvTable<string, AdminSessionRecord>
+  private readonly sharedSettings: KvTable<string, boolean>
+  private readonly sharedEmployees: KvTable<string, z.infer<typeof sharedEmployeeRecordSchema>>
   private readonly publicationRequests: KvTable<string, PublicationRequestRecord>
   private readonly stateDirectory: string
   private readonly publishRoot: string
@@ -835,6 +842,8 @@ export class CloudDeploymentStore implements AdminControlHandler {
     this.pendingEnrollments = options.domain.table('pending_enrollments')
     this.sshChallenges = options.domain.table('ssh_challenges')
     this.adminSessions = options.domain.table('admin_sessions')
+    this.sharedSettings = options.domain.table('shared_settings')
+    this.sharedEmployees = options.domain.table('shared_employees')
     this.publicationRequests = options.domain.table('publication_requests')
     this.stateDirectory = options.stateDirectory
     this.publishRoot = options.publishRoot
@@ -1631,7 +1640,7 @@ export class CloudDeploymentStore implements AdminControlHandler {
     return this.mutate(() => this.stageRevisionLocked(actor, input))
   }
 
-  private async stageRevisionLocked(actor: AuthenticatedAdmin, input: {
+  private async stageRevisionLocked(actor: Pick<AuthenticatedAdmin, 'tenantId' | 'authorizedProjects' | 'tokenId'>, input: {
     readonly uploadRequestId: string
     readonly manifest: CloudReleaseManifest
     readonly files: readonly StagedFileInput[]
@@ -3031,7 +3040,7 @@ export class CloudDeploymentStore implements AdminControlHandler {
     const nextMigration = existingOrg?.schemaMigration ?? (disabledIds.length > 0
       ? {
         fromVersion: 1,
-        toVersion: CLOUD_DEPLOYMENT_SCHEMA_VERSION,
+        toVersion: 2,
         migratedAt: nowIso,
         legacyTokensDisabledAt: nowIso,
         legacyTokenIdsDisabled: disabledIds,
@@ -5275,6 +5284,132 @@ export class CloudDeploymentStore implements AdminControlHandler {
   }
 
   /**
+   * Read the complete shared directory for a currently enrolled member device.
+   * @param device - Authenticated caller.
+   * @returns Direct publication policy and online employees.
+   */
+  listSharedEmployees(device: AuthenticatedOrgDevice): { directPublishEnabled: boolean; employees: SharedEmployee[] } {
+    this.requireSharedMember(device)
+    return {
+      directPublishEnabled: this.sharedSettings.get('direct_publish') === true,
+      employees: tableValues(this.sharedEmployees).filter(record => !record.withdrawn)
+        .map(record => record.employee).sort((a, b) => a.name.localeCompare(b.name) || a.employeeId.localeCompare(b.employeeId)),
+    }
+  }
+
+  /**
+   * Change whether active members may publish their own employees directly.
+   * @param actor - Live native administrator session.
+   * @param enabled - Allow new publications while true.
+   * @returns Persisted publishing policy.
+   */
+  setSharedPublishing(actor: AuthenticatedAdmin, enabled: boolean): Promise<{ directPublishEnabled: boolean }> {
+    return this.mutate(async () => {
+      await this.assertPrivilegedAdminLocked(actor)
+      await this.sharedSettings.put('direct_publish', enabled)
+      return { directPublishEnabled: enabled }
+    })
+  }
+
+  /**
+   * Publish an immutable employee snapshot with a member-owned directory pointer.
+   * @param device - Authenticated organization device.
+   * @param manifest - Selected local employee configuration.
+   * @param files - Reviewed file bytes referenced by the manifest.
+   * @returns Online employee entry.
+   */
+  publishSharedEmployee(
+    device: AuthenticatedOrgDevice, manifest: CloudReleaseManifest, files: readonly StagedFileInput[],
+  ): Promise<{ employee: SharedEmployee }> {
+    return this.mutate(async () => {
+      const member = this.requireSharedMember(device)
+      if (!this.sharedSettings.get('direct_publish')) {
+        throw new CloudDeploymentError('DIRECT_PUBLISH_DISABLED', 403, 'Organization direct publishing is disabled')
+      }
+      this.assertTenantAndProject(member, manifest.tenantId, manifest.projectCode)
+      if (manifest.sourceKind !== 'employee') {
+        throw new CloudDeploymentError('MANIFEST_VALIDATION_FAILED', 422, 'Only individual employees can be shared directly')
+      }
+      const employeeId = deterministicUuid(JSON.stringify([member.tenantId, member.memberId, manifest.target.id]))
+      const existing = this.sharedEmployees.get(employeeId)
+      const digest = computeCloudReleaseManifestDigest(manifest)
+      const current = existing && this.revisions.get(existing.employee.revisionId)
+      if (existing && (manifest.target.sourceRevision < existing.employee.sourceRevision
+        || (existing.withdrawn && manifest.target.sourceRevision <= existing.employee.sourceRevision))) {
+        throw new CloudDeploymentError('CAS_CONFLICT', 409, 'Publish a newer employee revision')
+      }
+      if (current?.manifestDigest === digest && existing) return { employee: existing.employee }
+      const uploadRequestId = 'shared:' + sha256Hex(JSON.stringify([employeeId, digest]))
+      const staged = await this.stageRevisionLocked({ ...member, tokenId: 'member:' + member.memberId }, { uploadRequestId, manifest, files })
+      if (!staged.validation.ok) {
+        throw new CloudDeploymentError('MANIFEST_VALIDATION_FAILED', 422, 'Linux rejected this revision', { validation: staged.validation })
+      }
+      if (existing?.publishedRevisionIds.includes(staged.revision.revisionId)) {
+        throw new CloudDeploymentError('CAS_CONFLICT', 409, 'This revision has already been superseded')
+      }
+      const employee = {
+        employeeId, ownerMemberId: member.memberId, name: manifest.target.name,
+        revisionId: staged.revision.revisionId, sourceRevision: manifest.target.sourceRevision, updatedAt: this.nowIso(),
+      }
+      const previousPins = existing && !existing.withdrawn ? existing.publishedRevisionIds : []
+      await this.sharedEmployees.put(employeeId, {
+        employee, withdrawn: false, publishedRevisionIds: [...previousPins, employee.revisionId],
+      })
+      return { employee }
+    })
+  }
+
+  /**
+   * Withdraw the reviewed version from discovery and future turns.
+   * @param actor - Live native administrator session.
+   * @param employeeId - Organization directory identity.
+   * @param revisionId - Expected online revision.
+   * @returns Acknowledged withdrawal.
+   */
+  unpublishSharedEmployee(actor: AuthenticatedAdmin, employeeId: string, revisionId: string): Promise<{ unpublished: true }> {
+    return this.mutate(async () => {
+      await this.assertPrivilegedAdminLocked(actor)
+      const entry = this.sharedEmployees.get(employeeId)
+      if (!entry) throw new CloudDeploymentError('SHARED_EMPLOYEE_UNAVAILABLE', 404, 'Unknown shared employee')
+      if (entry.employee.revisionId !== revisionId) throw new CloudDeploymentError('CAS_CONFLICT', 409, 'The online revision changed')
+      await this.sharedEmployees.put(employeeId, { ...entry, withdrawn: true })
+      return { unpublished: true }
+    })
+  }
+
+  /**
+   * Resolve an online employee and the immutable revision selected for a member's conversation.
+   * @param device - Authenticated caller, rechecked against live member and device state.
+   * @param employeeId - Organization directory identity.
+   * @param revisionId - Existing conversation's pinned revision, omitted when starting a conversation.
+   * @returns The selected Linux revision including its private snapshot location.
+   */
+  resolveSharedEmployee(device: AuthenticatedOrgDevice, employeeId: string, revisionId?: string): DeploymentRevisionRecord {
+    this.requireSharedMember(device)
+    const entry = this.sharedEmployees.get(employeeId)
+    if (!entry || entry.withdrawn || (revisionId && !entry.publishedRevisionIds.includes(revisionId))) {
+      throw new CloudDeploymentError('SHARED_EMPLOYEE_UNAVAILABLE', 404, 'The shared employee or revision is unavailable')
+    }
+    const revision = this.revisions.get(revisionId ?? entry.employee.revisionId)
+    if (!revision?.manifest || revision.tenantId !== device.tenantId) {
+      throw new CloudDeploymentError('SHARED_EMPLOYEE_UNAVAILABLE', 404, 'The shared employee revision is unavailable')
+    }
+    return revision
+  }
+
+  private requireSharedMember(device: AuthenticatedOrgDevice): OrgMemberRecord {
+    const member = this.orgMembers.get(device.memberId)
+    const stored = this.orgDevices.get(device.deviceId)
+    if (!member || member.status !== 'active' || member.tenantId !== this.getInventory().tenantId || member.tenantId !== device.tenantId) {
+      throw new CloudDeploymentError('MEMBER_REMOVED', 403, 'Active organization membership required')
+    }
+    if (!stored || stored.tenantId !== member.tenantId || stored.memberId !== member.memberId || stored.status !== 'active') {
+      throw new CloudDeploymentError('DEVICE_REVOKED', 401, 'Active enrolled device required')
+    }
+    return member
+  }
+
+  /**
    * Enforce approved revision audience rules symmetrically for both regular members and administrators
    * when reading task data or using a published employee.
    *
@@ -6238,7 +6373,7 @@ export class CloudDeploymentStore implements AdminControlHandler {
     return null
   }
 
-  private assertTenantAndProject(actor: AuthenticatedAdmin, tenantId: string, projectCode: string): void {
+  private assertTenantAndProject(actor: Pick<AuthenticatedAdmin, 'tenantId' | 'authorizedProjects'>, tenantId: string, projectCode: string): void {
     const expectedTenant = this.getInventory().tenantId
     if (tenantId !== expectedTenant || actor.tenantId !== expectedTenant) {
       throw new CloudDeploymentError('TENANT_MISMATCH', 403, `Tenant '${tenantId}' does not match authorized tenant '${expectedTenant}'`)

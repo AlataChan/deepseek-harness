@@ -37,7 +37,7 @@ export async function verifyInstalledImSettings(target) {
   const client = readFileSync(join(source, 'lib', 'client.js'), 'utf8')
   assert(client.includes('settings.section') && client.includes('IM 接入'), 'Installed Client must contribute the IM settings entry')
   assert(
-    client.includes('assistants.detail.actions') && client.includes('assistants.team.header.actions'),
+    client.includes('desktop-im-shared-employees') && client.includes('assistants.directory.actions') && client.includes('assistants.detail.actions') && client.includes('assistants.team.header.actions'),
     'Installed Client must contribute decoupled employee and standing-team cloud publish slots',
   )
   assert(
@@ -62,6 +62,7 @@ export async function verifyInstalledImSettings(target) {
     savedProfile.dsh.profile.bundles.push(name)
     writeFileSync(profilePath, JSON.stringify(savedProfile) + '\n')
     await runner.start({ offline: process.platform === 'darwin' })
+    await assert.rejects(call('listSharedEmployees'), /Configure the Linux resident service endpoint first|desktopIm\/cloud-not-configured/)
     const initial = await call('list')
     assert.deepEqual(initial.map(row => [row.channel, row.enabled, row.phase, row.secretConfigured]), [
       ['feishu', false, 'off', false], ['dingtalk', false, 'off', false],

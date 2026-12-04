@@ -41,6 +41,8 @@ use crate::hide_child_console;
 /// Privileged admin HTTPS paths that ALWAYS require native user-present confirmation.
 const CONFIRMATION_REQUIRED_PATHS: &[&str] = &[
     "/v1/org/requests/decide",
+    "/v1/org/employees/policy",
+    "/v1/org/employees/unpublish",
     "/v1/org/requests/activate",
     "/v1/admin/deployments/activate",
     "/v1/admin/deployments/rollback",
@@ -435,6 +437,9 @@ impl MacOsNativeConfirmationDriver {
     /// Render the exact human-readable confirmation prompt text bound to the revision and audience fields.
     pub fn format_prompt(spec: &AdminConfirmationSpec) -> String {
         let action_label = match spec.action.as_str() {
+            "enable_direct_publish" => "允许机构成员自行发布 AI 员工给全员",
+            "disable_direct_publish" => "关闭机构成员直接发布",
+            "unpublish_employee" => "从机构共享中下架员工",
             "approve_publication" => "批准上线并发布到云端",
             "reject_publication" => "驳回云端上线申请",
             "activate_revision" => "激活指定云端版本",
@@ -1167,6 +1172,9 @@ impl AdminBroker {
             bind_group_confirmation(&mut display, &args.body, &status.body["challenge"], &active.info.tenant_id)?;
         } else if args.path == "/v1/admin/feishu/release" {
             display.audience_summary = required_str(&args.body, "appId")?;
+        }
+        if matches!(args.path.as_str(), "/v1/org/employees/policy" | "/v1/org/employees/unpublish") {
+            display.audience_summary = "本机构所有已加入的成员".into();
         }
         let confirmed = self.confirmation.confirm(&display)?;
         if !confirmed {
@@ -2019,6 +2027,24 @@ pub fn validate_confirmation_binding(
         return Err("CONFIRMATION_BINDING_MISMATCH: organizationName and audienceSummary are required".into());
     }
     match path {
+        "/v1/org/employees/policy" => {
+            let action = match body["enabled"].as_bool() {
+                Some(true) => "enable_direct_publish",
+                Some(false) => "disable_direct_publish",
+                None => return Err("CONFIRMATION_BINDING_MISMATCH: enabled flag required".into()),
+            };
+            if spec.action != action {
+                return Err("CONFIRMATION_BINDING_MISMATCH: publishing policy mismatch".into());
+            }
+        }
+        "/v1/org/employees/unpublish" => {
+            if spec.action != "unpublish_employee"
+                || spec.request_id.as_deref() != Some(required_str(body, "employeeId")?.as_str())
+                || spec.candidate_revision_id.as_deref() != Some(required_str(body, "revisionId")?.as_str())
+            {
+                return Err("CONFIRMATION_BINDING_MISMATCH: shared employee or revision mismatch".into());
+            }
+        }
         "/v1/org/requests/decide" => {
             let decision = required_str(body, "decision")?;
             let expected_action = match decision.as_str() {
@@ -2449,6 +2475,27 @@ mod tests {
         format!(
             "-----BEGIN OPENSSH PRIVATE KEY-----\n{encoded}\n-----END OPENSSH PRIVATE KEY-----\n"
         )
+    }
+
+    #[test]
+    fn direct_publishing_confirmation_binds_policy_and_employee_revision() {
+        let mut spec = AdminConfirmationSpec {
+            action: "enable_direct_publish".into(), organization_name: "Fixture".into(),
+            audience_summary: "Organization".into(), request_id: None, candidate_revision_id: None,
+            manifest_digest: None, audience_scope: None,
+        };
+        let policy = "/v1/org/employees/policy";
+        let takedown = "/v1/org/employees/unpublish";
+        assert!(CONFIRMATION_REQUIRED_PATHS.contains(&policy));
+        assert!(CONFIRMATION_REQUIRED_PATHS.contains(&takedown));
+        validate_confirmation_binding(policy, &json!({"enabled":true}), &spec).unwrap();
+        assert!(validate_confirmation_binding(policy, &json!({"enabled":false}), &spec).is_err());
+        spec.action = "unpublish_employee".into();
+        spec.request_id = Some("employee".into());
+        spec.candidate_revision_id = Some("revision".into());
+        validate_confirmation_binding(takedown, &json!({"employeeId":"employee","revisionId":"revision"}), &spec).unwrap();
+        assert!(validate_confirmation_binding(takedown, &json!({"employeeId":"other","revisionId":"revision"}), &spec).is_err());
+        assert!(validate_confirmation_binding(takedown, &json!({"employeeId":"employee","revisionId":"other"}), &spec).is_err());
     }
 
     #[test]

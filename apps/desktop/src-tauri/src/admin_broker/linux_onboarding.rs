@@ -581,6 +581,8 @@ impl AdminBroker {
             let result = json!({"connectionId":id,"state":"installed","organizationName":service.organization_name,"tenantId":service.tenant_id,
                 "firstAdminMemberId":service.first_admin_member_id,"enrolled":service.first_admin_status=="claimed","hardwareRequired":service.first_admin_status=="hardware_required",
                 "canResume":can_resume});
+            target.install_organization = Some(service.organization_name.clone());
+            target.install_tenant = Some(service.tenant_id.clone());
             target.service = Some(service);
             target.state = "installed".into();
             result

@@ -5,7 +5,7 @@
  */
 
 import { execFileSync, spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
-import { createHash, X509Certificate } from 'node:crypto'
+import { createHash, randomUUID, X509Certificate } from 'node:crypto'
 import { existsSync } from 'node:fs'
 import { chmod, mkdtemp, mkdir, readFile, realpath, rm, symlink, unlink, writeFile } from 'node:fs/promises'
 import { createServer as createHttpsServer, request as httpsRequest } from 'node:https'
@@ -21,7 +21,7 @@ import CredentialsLocal from '@deepseek-ai/dsh-credentials-local'
 import Storage from '@deepseek-ai/dsh-storage'
 import * as StorageDomain from '@deepseek-ai/dsh-storage-domain'
 import * as StorageJson from '@deepseek-ai/dsh-storage-json'
-import { LlmAdapter, type StreamChunk } from '@deepseek-ai/dsh-llm'
+import { LlmAdapter, type GenerateOptions, type StreamChunk } from '@deepseek-ai/dsh-llm'
 import TypertRegistry from '@deepseek-ai/dsh-typert-registry'
 import { TypertGatewayService } from '@deepseek-ai/dsh-api-gateway'
 import { AssistantCatalog } from '@deepseek-ai/dsh-experimental-assistant-registry'
@@ -62,6 +62,18 @@ const CARRIER_HARNESS_BIN = join(REPO_ROOT, 'apps/desktop/src-tauri/target/debug
 class KeylessAdapter extends LlmAdapter {
   async *stream(): AsyncIterable<StreamChunk> {
     throw new Error('Cloud onboarding and approval tests must not call live models')
+  }
+}
+
+class SharedReplyAdapter extends LlmAdapter {
+  async *stream(options: GenerateOptions): AsyncIterable<StreamChunk> {
+    expect(options.system).toContain('整理巡河记录')
+    expect(JSON.stringify(options.messages)).toContain('Always cite site IDs.')
+    const text = 'Station IDs are required in the weekly report.'
+    yield { type: 'block-start', index: 0, blockType: 'text' }
+    yield { type: 'text-delta', index: 0, text }
+    yield { type: 'block-end', index: 0, block: { type: 'text', text } }
+    yield { type: 'finish', reason: { kind: 'stop' } }
   }
 }
 
@@ -226,7 +238,7 @@ describe('Desktop v2 organization onboarding, native Rust broker isolation, file
     // Boot real Linux im-runtime with TLS 1.3 + host register + AdminControlIpcServer.
     const rtCtx = new Context()
     await mountAgentLoopTestDependencies(rtCtx)
-    rtCtx.llm.registerAdapter(['deepseek-official'], new KeylessAdapter())
+    rtCtx.llm.registerAdapter(['deepseek-official'], new SharedReplyAdapter())
     await rtCtx.plugin(JsonlSessionPersistence, { root: join(root, 'rt-sessions'), compression: 'none' })
     await rtCtx.plugin(AgentLoop, { agents: [] })
     await rtCtx.plugin(Storage)
@@ -646,6 +658,34 @@ describe('Desktop v2 organization onboarding, native Rust broker isolation, file
     expect(nativeStatus).toMatchObject({ connected: true, nativeAdminDevice: true, memberId: firstBegin.memberId, role: 'admin', deviceId: firstBegin.deviceId })
     expect(await readFile(adminDesktop.credentialsPath, 'utf8')).not.toContain('PRIVATE KEY')
     await expect(adminDesktop.invoke('beginCloudAdminSessionChallenge')).rejects.toThrow('native administrator connection')
+
+    const nativeAdmin = { tenantId: firstBegin.tenantId, endpointUrl, caCertPem: cert.certPem, serverCertSha256: cert.sha256 }
+    const policyRequest = {
+      ...nativeAdmin, path: '/v1/org/employees/policy', body: { enabled: true },
+      confirmation: { action: 'enable_direct_publish', organizationName: 'Green River Ecology NGO', audienceSummary: 'Organization members' },
+    }
+    expect(await memberDesktop.invoke('listSharedEmployees')).toEqual({ directPublishEnabled: false, employees: [] })
+    await expect(brokerAllow.call('admin_broker_admin_api', policyRequest)).rejects.toThrow(/ADMIN_CONFIRMATION_REQUIRED/)
+    expect(await brokerAllow.call('admin_broker_privileged_request', policyRequest)).toMatchObject({ statusCode: 200, body: { directPublishEnabled: true } })
+    const sharedInput = {
+      sourceKind: 'employee', sourceId: employee.id, workspaceDir: wsDir,
+      selectedRelativePaths: ['guidelines.md', 'template.md'], reviewedFiles, guidelinesFile: 'guidelines.md',
+      projectCode: 'proj-water', defaultModelRoute: ROUTE, defaultModelCredentialRef: 'cred-deepseek-ngo',
+      stripLocalOnlyCapabilities: true, audienceScope: 'organization_wide', organizationWideConfirmed: true,
+      expectedManifestDigest: submitted.request.manifestDigest,
+    }
+    const published = await memberDesktop.invoke<{ employee: { employeeId: string; revisionId: string } }>(
+      'publishSharedEmployee', { input: sharedInput })
+    expect(await adminDesktop.invoke('listSharedEmployees')).toMatchObject({ employees: [published.employee] })
+    const employeeId = published.employee.employeeId
+    const turn = { employeeId, requestId: randomUUID(), text: 'What must the report cite?' }
+    const chat = await adminDesktop.invoke<{ conversationId: string; messages: { role: string; text: string }[] }>(
+      'sendSharedEmployeeMessage', { input: turn })
+    expect(chat.messages).toEqual([{ role: 'user', text: turn.text }, { role: 'assistant', text: 'Station IDs are required in the weekly report.' }])
+    expect(await adminDesktop.invoke('sendSharedEmployeeMessage', { input: turn })).toEqual(chat)
+    expect(await memberDesktop.invoke('listSharedEmployeeChats', { employeeId })).toEqual({ conversations: [] })
+    await expect(memberDesktop.invoke('readSharedEmployeeChat', { input: { employeeId, conversationId: chat.conversationId } })).rejects.toThrow()
+    expect(await adminDesktop.invoke('readSharedEmployeeChat', { input: { employeeId, conversationId: chat.conversationId } })).toEqual(chat)
 
     // 10. Live host SSH grant revocation immediately fences the active AdminSession inside the Rust broker!
     await revokeTenantAdmin({

@@ -12,14 +12,18 @@
 import { execFileSync } from 'node:child_process'
 import { createHash, generateKeyPairSync, randomBytes, randomUUID, sign, X509Certificate } from 'node:crypto'
 import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { request as httpsRequest } from 'node:https'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import Storage from '@deepseek-ai/dsh-storage'
+import LlmRuntime, { LlmAdapter, type GenerateOptions, type StreamChunk } from '@deepseek-ai/dsh-llm'
+import { SharedEmployeeChat, sharedChatDomain, sharedChatLimitsSchema } from '../src/shared-employee-chat.ts'
 import { defineDomain, DomainFacility, domainTable } from '@deepseek-ai/dsh-storage-domain'
 import { SqliteStorageBackend } from '@deepseek-ai/dsh-storage-sqlite'
 import { afterEach, describe, expect, it } from 'vitest'
 import { z } from 'zod'
+import { sharedEmployeeCatalogSchema, sharedEmployeeSchema } from '../src/shared-employee-schema.ts'
 import {
   AdminControlIpcClient,
   AdminControlIpcServer,
@@ -101,6 +105,7 @@ async function makeWorkspace(root: string, content = '# Org Guidelines\nConfiden
 async function createOrgFixture(options?: {
   readonly tenantId?: string
   readonly organizationName?: string
+  readonly modelAdapter?: LlmAdapter
   readonly adminSessionTtlMs?: number
   readonly now?: () => number
   readonly withIngressNotifications?: boolean
@@ -138,6 +143,10 @@ async function createOrgFixture(options?: {
 
   const ctx = new Context()
   await ctx.plugin(Storage)
+  if (options?.modelAdapter) {
+    await ctx.plugin(LlmRuntime)
+    ctx.llm.registerAdapter([ROUTE.provider], options.modelAdapter)
+  }
   const db = await createSqliteFacility(ctx, dbPath, `sqlite:${tenantId}`)
   const ingressDb = await createSqliteFacility(ctx, ingressDbPath, `sqlite:ingress:${tenantId}`)
 
@@ -178,7 +187,8 @@ async function createOrgFixture(options?: {
       port: 0,
       certPath: cert.certPath,
       keyPath: cert.keyPath,
-    }, store, options?.now)
+    }, store, options?.now, new SharedEmployeeChat(await db.facility.open(sharedChatDomain), store,
+      () => ctx.get('llm'), sharedChatLimitsSchema.parse({}), new AbortController().signal))
     const addr = await tlsServer.listen()
     const client = new RemoteResidentAdminClient({
       endpointUrl: `https://127.0.0.1:${addr.port}`,
@@ -251,6 +261,7 @@ async function createOrgFixture(options?: {
     ingressRouteStore,
     get store() { return live.store },
     get client() { return live.client },
+    get endpoint() { return live.tlsServer.address() },
     restartTenant,
     enrollFirstAdminViaSsh,
     closeAll,
@@ -841,6 +852,127 @@ describe('Octopus cloud onboarding, host grants, member publishing, approvals, a
     })).rejects.toMatchObject({ statusCode: 503, code: 'ADMIN_REGISTER_STALE' })
     // Verify register unavailability error class directly.
     await expect(readTenantAdminRegister('/nonexistent/register.json', fx.tenantId)).rejects.toBeInstanceOf(AdminRegisterError)
+  })
+
+  it('shares independent employee versions across enrolled devices and preserves policy, pins and withdrawals on restart', async () => {
+    const calls: GenerateOptions[] = []
+    let providerAvailable = true
+    class RecordedReply extends LlmAdapter {
+      async *stream(options: GenerateOptions): AsyncIterable<StreamChunk> {
+        if (!providerAvailable) throw new Error('Model credential unavailable')
+        calls.push(options)
+        yield { type: 'block-start', index: 0, blockType: 'text' }
+        yield { type: 'text-delta', index: 0, text: 'Cloud reply' }
+        yield { type: 'block-end', index: 0, block: { type: 'text', text: 'Cloud reply' } }
+        yield { type: 'finish', reason: { kind: 'stop' } }
+      }
+    }
+    const fx = await createOrgFixture({ modelAdapter: new RecordedReply() })
+    const { completed: alice } = await fx.enrollFirstAdminViaSsh()
+    const session = alice.adminSession.sessionToken
+    const invite = await fx.client.createInvitation(session, {
+      intendedMemberId: 'reader', intendedDisplayName: 'Reader', authorizedProjects: ['proj-beta'],
+    })
+    const keys = generateDeviceKeyPair()
+    const claim = await fx.client.claimInvitation({ inviteCode: invite.inviteCode, publicKeyPem: keys.publicKeyPem })
+    await fx.client.confirmMemberEnrollment(session, { enrollmentId: claim.enrollmentId, verificationCode: claim.verificationCode })
+    const reader = await fx.client.completeMemberEnrollment({
+      enrollmentId: claim.enrollmentId, signatureBase64: signDeviceProof(keys.privateKeyPem, claim.proofChallenge),
+    })
+    const adminCall = async (token: string, operation: string, body: object) => new Promise<number>((resolve, reject) => {
+      const req = httpsRequest({
+        host: '127.0.0.1', port: fx.endpoint.port, path: '/v1/org/employees/' + operation,
+        method: 'POST', ca: fx.cert.certPem, headers: { authorization: 'Bearer ' + token, 'content-type': 'application/json' },
+      }, (res) => { res.resume(); res.on('end', () => resolve(res.statusCode ?? 0)) })
+      req.on('error', reject)
+      req.end(JSON.stringify(body))
+    })
+    const directory = async (token: string) => sharedEmployeeCatalogSchema.parse(
+      await fx.client.sharedEmployeeRequest(token, 'employees/list', {}),
+    )
+    const workspaceDir = await makeWorkspace(fx.root)
+    const derive = (projectCode: string, revision: number, name: string) => deriveCloudReleaseFromLocalAuthoring({
+      source: { kind: 'employee', profile: { ...EMPLOYEE, revision, name } },
+      workspaceDir, selectedRelativePaths: ['guidelines.md'], guidelinesFile: 'guidelines.md',
+      tenantId: fx.tenantId, projectCode, defaultModelRoute: ROUTE,
+      defaultModelCredentialRef: 'cred-deepseek-prod', inventory: fx.inventory,
+    })
+    const publish = async (token: string, derived: Awaited<ReturnType<typeof derive>>) => {
+      const receipt = await fx.client.sharedEmployeeRequest(token, 'employees/publish', {
+        manifest: derived.manifest,
+        files: Array.from(derived.files, ([relativePath, file]) => ({ relativePath, contentBase64: file.toString('base64') })),
+      })
+      return z.object({ employee: sharedEmployeeSchema }).parse(receipt).employee
+    }
+    const one = await derive('proj-alpha', 1, 'Employee one')
+    expect(await directory(reader.deviceToken)).toEqual({ directPublishEnabled: false, employees: [] })
+    await expect(publish(alice.deviceToken, one)).rejects.toMatchObject({ code: 'DIRECT_PUBLISH_DISABLED' })
+    expect(await adminCall(reader.deviceToken, 'policy', { enabled: true })).not.toBe(200)
+    expect(await adminCall(session, 'policy', { enabled: true })).toBe(200)
+    await expect(publish(reader.deviceToken, one)).rejects.toMatchObject({ code: 'PROJECT_NOT_AUTHORIZED' })
+    await writeFile(join(workspaceDir, 'guidelines.md'), Buffer.from([0, 255]))
+    await expect(publish(alice.deviceToken, await derive('proj-alpha', 1, 'Invalid attachment')))
+      .rejects.toMatchObject({ code: 'CHAT_ATTACHMENT_INVALID' })
+    await writeFile(join(workspaceDir, 'guidelines.md'), '# Org Guidelines\nConfidential rule 1.\n')
+    const first = await publish(alice.deviceToken, one)
+    expect(await publish(alice.deviceToken, one)).toEqual(first)
+    const turn = { employeeId: first.employeeId, requestId: randomUUID(), text: 'Reader private question' }
+    const send = (token: string, body: typeof turn & { conversationId?: string }) =>
+      fx.client.sharedEmployeeRequest(token, 'shared/chat/send', body)
+    providerAvailable = false
+    await expect(send(reader.deviceToken, turn)).rejects.toMatchObject({ code: 'CHAT_MODEL_FAILED' })
+    providerAvailable = true
+    const receipt = z.object({ conversationId: z.uuid(), revisionId: z.string() }).parse(await send(reader.deviceToken, turn))
+    expect(receipt.revisionId).toBe(first.revisionId)
+    expect(calls).toHaveLength(1)
+    expect(calls[0]?.system).toContain(EMPLOYEE.instructions)
+    expect(JSON.stringify(calls[0]?.messages)).toContain('Confidential rule 1.')
+    expect(calls[0]?.tools ?? []).toEqual([])
+    const lookup = { employeeId: first.employeeId, conversationId: receipt.conversationId }
+    await expect(send(reader.deviceToken, turn)).resolves.toMatchObject({ messages: [
+      { role: 'user', text: turn.text }, { role: 'assistant', text: 'Cloud reply' },
+    ] })
+    expect(calls).toHaveLength(1)
+    await expect(fx.client.sharedEmployeeRequest(alice.deviceToken, 'shared/chat/read', lookup)).rejects.toMatchObject({ statusCode: 404 })
+    await expect(fx.client.sharedEmployeeRequest(alice.deviceToken, 'shared/chat/list', { employeeId: first.employeeId }))
+      .resolves.toEqual({ conversations: [] })
+    const second = await publish(reader.deviceToken, await derive('proj-beta', 1, 'Employee two'))
+    await send(alice.deviceToken, { employeeId: second.employeeId, requestId: randomUUID(), text: 'Other employee' })
+    expect(calls.at(-1)?.system).toContain('Employee two')
+    expect(JSON.stringify(calls.at(-1)?.messages)).not.toContain(turn.text)
+    expect(first.employeeId).not.toBe(second.employeeId)
+    const active = await publish(alice.deviceToken, await derive('proj-alpha', 2, 'Employee one updated'))
+    expect(active.employeeId).toBe(first.employeeId)
+    await fx.restartTenant()
+    await expect(fx.client.sharedEmployeeRequest(reader.deviceToken, 'shared/chat/list', { employeeId: first.employeeId }))
+      .resolves.toMatchObject({ conversations: [{ ...lookup, title: turn.text }] })
+    await expect(send(reader.deviceToken, { ...lookup, requestId: randomUUID(), text: 'Follow up' }))
+      .resolves.toMatchObject({ revisionId: first.revisionId })
+    expect(calls.at(-1)?.system).not.toContain('Employee one updated')
+    expect(JSON.stringify(calls.at(-1)?.messages)).toContain(turn.text)
+    await expect(send(reader.deviceToken, { ...turn, requestId: randomUUID() })).resolves.toMatchObject({ revisionId: active.revisionId })
+    expect(calls.at(-1)?.system).toContain('Employee one updated')
+    expect(await directory(reader.deviceToken)).toEqual({ directPublishEnabled: true, employees: [active, second] })
+    expect(await directory(alice.deviceToken)).toEqual(await directory(reader.deviceToken))
+    expect(fx.store.currentActiveRevision().revisionId).toBe('rev-0')
+    const member = fx.store.authenticateDeviceToken(reader.deviceToken)
+    expect(fx.store.resolveSharedEmployee(member, first.employeeId, first.revisionId).manifest).toEqual(one.manifest)
+    expect(() => fx.store.resolveSharedEmployee(member, first.employeeId, second.revisionId)).toThrow()
+    await expect(publish(alice.deviceToken, one)).rejects.toMatchObject({ code: 'CAS_CONFLICT' })
+    expect(await adminCall(session, 'unpublish', first)).toBe(400)
+    const remove = { employeeId: active.employeeId, revisionId: active.revisionId }
+    expect(await adminCall(reader.deviceToken, 'unpublish', remove)).not.toBe(200)
+    expect(await adminCall(session, 'unpublish', { ...remove, revisionId: first.revisionId })).toBe(409)
+    expect(await adminCall(session, 'unpublish', remove)).toBe(200)
+    await expect(send(reader.deviceToken, { ...lookup, requestId: randomUUID(), text: 'Unavailable' }))
+      .rejects.toMatchObject({ statusCode: 404 })
+    await expect(send(alice.deviceToken, { employeeId: second.employeeId, requestId: randomUUID(), text: 'Still online' }))
+      .resolves.toMatchObject({ revisionId: second.revisionId })
+    expect(await adminCall(session, 'policy', { enabled: false })).toBe(200)
+    await fx.restartTenant()
+    expect(await directory(reader.deviceToken)).toEqual({ directPublishEnabled: false, employees: [second] })
+    expect(() => fx.store.resolveSharedEmployee(member, first.employeeId, first.revisionId)).toThrow()
+    expect(fx.store.resolveSharedEmployee(member, second.employeeId).revisionId).toBe(second.revisionId)
   })
 
   it('covers Stage 2: submit, reject, revise, altered files & widened audience rejection, approve vs reject race, revocation queued ahead of approval/activation, allowed vs denied readers, and rollback attribution', async () => {

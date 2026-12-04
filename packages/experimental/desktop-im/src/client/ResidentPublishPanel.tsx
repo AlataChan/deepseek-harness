@@ -45,12 +45,14 @@ import {
   type NativeAdminBrokerClient,
   type RedactedAdminSessionClient,
 } from './native-broker.ts'
+import type { SharedEmployeeActions } from './SharedEmployeeDirectory.tsx'
 import { createNativeFeishuActions, type FeishuOwnershipActions } from './native-feishu.ts'
 import type { ImLocaleKey } from './locales.ts'
 import css from './ImSettings.module.css'
 
 /** Browser-safe remote operations for Linux resident administration and cloud publishing. */
 export interface ResidentCloudActions {
+  shared?: SharedEmployeeActions | undefined
   pickDirectory(this: void): Promise<string | null>
   getStatus(this: void, signal?: AbortSignal): Promise<ResidentAdminStatus>
   configureEndpoint(this: void, input: ResidentAdminEndpointInput): Promise<ResidentAdminStatus>
@@ -142,6 +144,16 @@ export function ResidentPublishPanel({ actions, t }: {
   const [isolation, setIsolation] = useState<AdminIsolationStatusClient | null>(null)
   const [cachedAdminSession, setAdminSession] = useState<RedactedAdminSessionClient | null>(null)
   const adminSession = cachedAdminSession && Date.parse(cachedAdminSession.expiresAt) > Date.now() ? cachedAdminSession : null
+  const [directTenant, setDirectTenant] = useState<string | null>(null)
+  useEffect(() => {
+    const controller = new AbortController()
+    const tenantId = orgStatus?.tenantId
+    setDirectTenant(null)
+    if (orgStatus?.connected && tenantId && actions.shared && activeTab === 'review') void actions.shared.list(controller.signal)
+      .then((catalog) => { if (!controller.signal.aborted && catalog.directPublishEnabled) setDirectTenant(tenantId) })
+      .catch(() => { /* Review submission remains available on legacy deployments. */ })
+    return () => controller.abort()
+  }, [actions.shared, orgStatus?.connected, orgStatus?.tenantId, activeTab])
   const [pendingCount, setPendingCount] = useState<number>(0)
   const broker = useMemo(() => actions.broker ?? createWindowNativeAdminBroker(), [actions.broker])
 
@@ -426,6 +438,7 @@ export function ResidentPublishPanel({ actions, t }: {
           capabilities={orgStatus?.capabilities ?? status?.capabilities ?? null}
           orgStatus={orgStatus}
           actions={actions.review}
+          publishDirect={directTenant && directTenant === orgStatus?.tenantId ? actions.shared?.publish : undefined}
           onConnect={() => { setActiveTab('connect') }}
           onSubmitted={(result) => {
             if (!result.idempotentReplay) setPendingCount(prev => prev + 1)

@@ -10,6 +10,7 @@
  * @module @deepseek-ai/dsh-experimental-desktop-im/cloud-publish-store
  */
 
+import { memberEndpointSchema, type MemberEndpoint } from './member-invitation.ts'
 import { createHash, randomUUID } from 'node:crypto'
 import { lstat, readdir, readFile, realpath, stat } from 'node:fs/promises'
 import { isAbsolute, join, relative, sep } from 'node:path'
@@ -87,6 +88,10 @@ import {
   type WorkspaceReleaseFileCandidate,
   type WorkspaceReleaseFileListResult,
 } from './cloud-publish-schema.ts'
+import {
+  sharedEmployeeCatalogSchema, sharedEmployeePublishResultSchema, sharedEmployeeChatSchema, sharedEmployeeChatsSchema,
+  readSharedEmployeeChatSchema, sendSharedEmployeeMessageSchema, type ReadSharedEmployeeChat, type SendSharedEmployeeMessage,
+} from './shared-employee-schema.ts'
 import type { ImSnapshot } from './schema.ts'
 
 /** Structural subset of `@deepseek-ai/dsh-experimental-assistant-registry` read on the Desktop Host. */
@@ -1221,6 +1226,27 @@ export class CloudPublishStore {
   }
 
   /**
+   * Verify the member-facing endpoint against the configured tenant before issuing an invitation.
+   * The transient request carries no enrollment, device or administrator credentials.
+   * @param rawInput - Administrator-supplied HTTPS URL and trusted certificate details.
+   * @returns Whether the pinned service identifies the enrolled organization.
+   */
+  probeMemberEndpoint(rawInput: MemberEndpoint): Promise<boolean> {
+    return this.mutate(async () => {
+      const input = memberEndpointSchema.parse(rawInput)
+      const { client } = await this.requireEnrolledDeviceLocked()
+      const candidate = this.buildTransientOrConfiguredClient(input)
+      const [known, probe] = await Promise.all([
+        this.callAdmin(() => client.probeCapabilities()),
+        this.callAdmin(() => candidate.probeCapabilities()),
+      ])
+      if (probe.capabilities.tenantId !== this.state.tenantId || probe.organizationName !== known.organizationName) return false
+      if (known.serviceInstanceId) return known.serviceInstanceId === probe.serviceInstanceId
+      return input.serverCertSha256 === this.state.serverCertSha256
+    })
+  }
+
+  /**
    * Inspect a trusted organization invitation over pinned TLS 1.3 BEFORE joining so Desktop displays
    * the verified organization name, intended member identity, and authorized projects.
    *
@@ -1736,24 +1762,8 @@ export class CloudPublishStore {
           {},
         )
       }
-      indexReviewedFileEvidence(input.selectedRelativePaths, input.reviewedFiles)
       const { client, deviceToken, member } = await this.requireEnrolledDeviceLocked()
-      const { derived } = await this.deriveFromLocalAuthoringLocked(input)
-      if (input.expectedManifestDigest !== undefined && input.expectedManifestDigest !== derived.validation.manifestDigest) {
-        throw new RemoteError('desktopIm/cloud-reviewed-files-mismatch', 'The release changed after review. Review the current release before submitting.', {})
-      }
-      const verifiedFiles = verifyReviewedFilesAgainstDerivedPayload(
-        input.selectedRelativePaths,
-        input.reviewedFiles,
-        derived,
-      )
-      if (!derived.validation.ok) {
-        throw new RemoteError(
-          'desktopIm/cloud-invalid-input',
-          `Desktop preflight found ${derived.validation.issues.filter(i => i.severity === 'error').length} blocking issue(s); resolve before submitting`,
-          {},
-        )
-      }
+      const { derived, verifiedFiles } = await this.reviewedRelease(input)
       let submissionRequestId = input.submissionRequestId
       if (input.reusePending) {
         const inbox = await this.callAdmin(() => client.listPublicationRequests(deviceToken, { status: 'pending' }))
@@ -1776,6 +1786,74 @@ export class CloudPublishStore {
       await this.persist()
       return submitted
     })
+  }
+
+  private async reviewedRelease(input: z.output<typeof cloudPublicationRequestSubmitInputSchema>) {
+    indexReviewedFileEvidence(input.selectedRelativePaths, input.reviewedFiles)
+    const { derived } = await this.deriveFromLocalAuthoringLocked(input)
+    if (input.expectedManifestDigest !== undefined && input.expectedManifestDigest !== derived.validation.manifestDigest) {
+      throw new RemoteError('desktopIm/cloud-reviewed-files-mismatch', 'The release changed after review. Review the current release before submitting.', {})
+    }
+    const verifiedFiles = verifyReviewedFilesAgainstDerivedPayload(
+      input.selectedRelativePaths,
+      input.reviewedFiles,
+      derived,
+    )
+    if (!derived.validation.ok) {
+      throw new RemoteError(
+        'desktopIm/cloud-invalid-input',
+        `Desktop preflight found ${derived.validation.issues.filter(i => i.severity === 'error').length} blocking issue(s); resolve before submitting`,
+        {},
+      )
+    }
+    return { derived, verifiedFiles }
+  }
+
+  /** Return the catalog visible to the connected member. */
+  async listSharedEmployees() {
+    const { client, deviceToken } = await this.requireEnrolledDeviceLocked()
+    return this.callAdmin(async () => sharedEmployeeCatalogSchema.parse(await client.sharedEmployeeRequest(deviceToken, 'employees/list', {})))
+  }
+
+  /** Publish only the locally reviewed employee revision to the whole organization. */
+  publishSharedEmployee(rawInput: CloudPublicationRequestSubmitInput) {
+    return this.mutate(async () => {
+      const input = parseReviewedInput(cloudPublicationRequestSubmitInputSchema, rawInput)
+      if (input.sourceKind !== 'employee' || input.audienceScope !== 'organization_wide'
+        || !input.organizationWideConfirmed || !input.expectedManifestDigest) {
+        throw new RemoteError('desktopIm/cloud-invalid-input', 'Confirm the reviewed employee release for the organization', {})
+      }
+      const { client, deviceToken } = await this.requireEnrolledDeviceLocked()
+      const { derived, verifiedFiles } = await this.reviewedRelease(input)
+      const files = Array.from(verifiedFiles, ([relativePath, buffer]) => ({ relativePath, contentBase64: buffer.toString('base64') }))
+      const published = await this.callAdmin(async () => sharedEmployeePublishResultSchema.parse(await client.sharedEmployeeRequest(
+        deviceToken, 'employees/publish', { manifest: derived.manifest, files },
+      )))
+      const { draft: _draft, ...rest } = this.state
+      this.state = rest
+      await this.persist()
+      return published
+    })
+  }
+
+  /** Load conversation titles for the enrolled member. */
+  async listSharedEmployeeChats(employeeId: string) {
+    const { client, deviceToken } = await this.requireEnrolledDeviceLocked()
+    return this.callAdmin(async () => sharedEmployeeChatsSchema.parse(await client.sharedEmployeeRequest(deviceToken, 'shared/chat/list', { employeeId })))
+  }
+
+  /** Read the selected private conversation from Linux. */
+  async readSharedEmployeeChat(rawInput: ReadSharedEmployeeChat) {
+    const input = readSharedEmployeeChatSchema.parse(rawInput)
+    const { client, deviceToken } = await this.requireEnrolledDeviceLocked()
+    return this.callAdmin(async () => sharedEmployeeChatSchema.parse(await client.sharedEmployeeRequest(deviceToken, 'shared/chat/read', input)))
+  }
+
+  /** Execute a member-authored turn on the connected Linux runtime. */
+  async sendSharedEmployeeMessage(rawInput: SendSharedEmployeeMessage) {
+    const input = sendSharedEmployeeMessageSchema.parse(rawInput)
+    const { client, deviceToken } = await this.requireEnrolledDeviceLocked()
+    return this.callAdmin(async () => sharedEmployeeChatSchema.parse(await client.sharedEmployeeRequest(deviceToken, 'shared/chat/send', input)))
   }
 
   /**
@@ -1972,6 +2050,7 @@ export class CloudPublishStore {
     } catch (error) {
       if (error instanceof RemoteError) throw error
       if (error instanceof ResidentAdminClientError) {
+        if (error.code === 'SHARED_EMPLOYEES_UNAVAILABLE') throw new RemoteError('desktopIm/cloud-shared-unavailable', error.message, {})
         throw new RemoteError('desktopIm/cloud-admin-rejected', `${error.code}: ${error.message}`, {
           code: error.code,
           statusCode: error.statusCode,

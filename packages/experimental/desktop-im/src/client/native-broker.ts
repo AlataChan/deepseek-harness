@@ -80,6 +80,9 @@ export type ExchangeAdminSessionClient = z.infer<typeof exchangeAdminSessionResu
 /** Exact confirmation binding validated by the native OS confirmation prompt. */
 export interface AdminConfirmationSpecClient {
   readonly action:
+    | 'enable_direct_publish'
+    | 'disable_direct_publish'
+    | 'unpublish_employee'
     | 'approve_publication'
     | 'reject_publication'
     | 'activate_revision'

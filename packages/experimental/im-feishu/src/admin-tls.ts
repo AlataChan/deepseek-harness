@@ -10,6 +10,7 @@
  * @module @deepseek-ai/dsh-experimental-im-feishu/admin-tls
  */
 
+import { randomUUID } from 'node:crypto'
 import { createServer, type Server as HttpsServer } from 'node:https'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { AddressInfo } from 'node:net'
@@ -29,6 +30,7 @@ import {
   type CloudDeploymentStore,
 } from './cloud-deployment-store.ts'
 import { publicationAudienceScopeSchema } from './cloud-org-schema.ts'
+import { sharedChatListInput, sharedChatReadInput, sharedChatSendInput, SharedChatError, type SharedEmployeeChat } from './shared-employee-chat.ts'
 import { identifierFamilies } from './person-identity.ts'
 
 /** Validated deployment configuration for the separate Linux tenant admin TLS 1.3 listener. */
@@ -237,6 +239,7 @@ const checkAccessBodySchema = z.object({
  * Sole-writer TLS 1.3 administration server running inside the Linux tenant runtime.
  */
 export class ResidentAdminTlsServer {
+  private readonly serviceInstanceId = randomUUID()
   private readonly config: ResidentAdminTlsConfig
   private server: HttpsServer | undefined
   private readonly activeRequests = new Set<Promise<void>>()
@@ -249,11 +252,13 @@ export class ResidentAdminTlsServer {
    * @param rawConfig - Validated TLS certificate paths, listen address, body limits, and rate limits.
    * @param store - Sole-writer tenant deployment store.
    * @param now - Optional deterministic clock for rate limits and tests.
+   * @param sharedChat - Resident member conversation service.
    */
   constructor(
     rawConfig: ResidentAdminTlsRawConfig,
     private readonly store: CloudDeploymentStore,
     private readonly now: () => number = Date.now,
+    private readonly sharedChat?: SharedEmployeeChat,
   ) {
     this.config = residentAdminTlsConfigSchema.parse(rawConfig)
   }
@@ -353,7 +358,7 @@ export class ResidentAdminTlsServer {
       return
     }
     const pathname = new URL(req.url ?? '/', 'https://resident-admin.invalid').pathname
-    const maxBytes = pathname === '/v1/admin/deployments/stage' || pathname === '/v1/org/requests/submit'
+    const maxBytes = pathname === '/v1/admin/deployments/stage' || pathname === '/v1/org/requests/submit' || pathname === '/v1/org/employees/publish'
       ? this.config.maxStageBodyBytes
       : this.config.maxControlBodyBytes
 
@@ -383,6 +388,8 @@ export class ResidentAdminTlsServer {
           return
         }
         sendJson(res, 200, {
+          sharedEmployees: true,
+          serviceInstanceId: this.serviceInstanceId,
           capabilities: this.store.capabilities(),
           organizationName: this.store.currentOrgState().organizationName,
         })
@@ -522,12 +529,17 @@ export class ResidentAdminTlsServer {
       // Enrolled organization member-device routes (`Bearer dsh-dev.<deviceId>.<secret>`).
       if (
         pathname === '/v1/org/status'
+        || pathname === '/v1/org/employees/list'
+        || pathname === '/v1/org/employees/publish'
         || pathname === '/v1/org/directory'
         || pathname === '/v1/org/devices/revoke-self'
         || pathname === '/v1/org/admin-session/begin'
         || pathname === '/v1/org/admin-session/exchange'
         || pathname === '/v1/org/validate'
         || pathname === '/v1/org/requests/submit'
+        || pathname === '/v1/org/shared/chat/list'
+        || pathname === '/v1/org/shared/chat/read'
+        || pathname === '/v1/org/shared/chat/send'
         || pathname === '/v1/org/requests/list'
         || pathname === '/v1/org/requests/get'
         || pathname === '/v1/org/deployments/check-access'
@@ -562,6 +574,29 @@ export class ResidentAdminTlsServer {
               activeIngressEnabled: activeRev.ingressEnabled,
               capabilities: this.store.capabilities(),
             })
+            return
+          }
+          case '/v1/org/employees/list': {
+            if (!emptyBodySchema.safeParse(parsedJson).success) {
+              sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'Employee catalog accepts an empty object' })
+              return
+            }
+            sendJson(res, 200, this.store.listSharedEmployees(device))
+            return
+          }
+          case '/v1/org/employees/publish': {
+            const parsed = stageBodySchema.omit({ uploadRequestId: true }).safeParse(parsedJson)
+            if (!parsed.success) {
+              sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'Expected an employee manifest and its selected files' })
+              return
+            }
+            const manifest = parseManifestOrRespond(parsed.data.manifest, res)
+            if (!manifest) return
+            const files = parsed.data.files.map(file => ({
+              relativePath: file.relativePath, content: Buffer.from(file.contentBase64, 'base64'),
+            }))
+            this.sharedChat?.validatePublication(manifest, files)
+            sendJson(res, 200, await this.store.publishSharedEmployee(device, manifest, files))
             return
           }
           case '/v1/org/directory': {
@@ -649,6 +684,35 @@ export class ResidentAdminTlsServer {
             sendJson(res, 200, submitted)
             return
           }
+          case '/v1/org/shared/chat/list':
+          case '/v1/org/shared/chat/read':
+          case '/v1/org/shared/chat/send': {
+            if (!this.sharedChat) {
+              sendJson(res, 503, { code: 'CHAT_UNAVAILABLE', message: 'Shared employee chat unavailable' })
+              return
+            }
+            if (pathname.endsWith('/send')) {
+              const input = sharedChatSendInput.safeParse(parsedJson)
+              if (input.success) {
+                sendJson(res, 200, await this.sharedChat.send(device, input.data))
+                return
+              }
+            } else if (pathname.endsWith('/read')) {
+              const input = sharedChatReadInput.safeParse(parsedJson)
+              if (input.success) {
+                sendJson(res, 200, this.sharedChat.read(device, input.data))
+                return
+              }
+            } else {
+              const input = sharedChatListInput.safeParse(parsedJson)
+              if (input.success) {
+                sendJson(res, 200, this.sharedChat.list(device, input.data.employeeId))
+                return
+              }
+            }
+            sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'Invalid shared conversation input' })
+            return
+          }
           case '/v1/org/requests/list': {
             const parsed = requestListBodySchema.safeParse(parsedJson)
             if (!parsed.success) {
@@ -693,6 +757,24 @@ export class ResidentAdminTlsServer {
       }
 
       switch (pathname) {
+        case '/v1/org/employees/policy': {
+          const parsed = z.object({ enabled: z.boolean() }).strict().safeParse(parsedJson)
+          if (!parsed.success) {
+            sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'Expected an enabled flag' })
+            return
+          }
+          sendJson(res, 200, await this.store.setSharedPublishing(actor, parsed.data.enabled))
+          return
+        }
+        case '/v1/org/employees/unpublish': {
+          const parsed = z.object({ employeeId: z.uuid(), revisionId: z.string().min(1).max(128) }).strict().safeParse(parsedJson)
+          if (!parsed.success) {
+            sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'Expected an employee and its online revision' })
+            return
+          }
+          sendJson(res, 200, await this.store.unpublishSharedEmployee(actor, parsed.data.employeeId, parsed.data.revisionId))
+          return
+        }
         case '/v1/org/invites/create': {
           const parsed = inviteCreateBodySchema.safeParse(parsedJson)
           if (!parsed.success) {
@@ -887,6 +969,10 @@ export class ResidentAdminTlsServer {
           sendJson(res, 404, { code: 'NOT_FOUND', message: 'Unknown administration operation' })
       }
     } catch (error) {
+      if (error instanceof SharedChatError) {
+        sendJson(res, error.status, { code: error.code, message: error.message })
+        return
+      }
       if (error instanceof CloudDeploymentError) {
         sendJson(res, error.statusCode, {
           code: error.code,

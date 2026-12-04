@@ -16,12 +16,16 @@ import type {
   CloudOrgConnectionSummary,
   CloudPublishDraft,
   CloudPublicationInboxResult,
+  PublishCandidate,
 } from '../cloud-publish-schema.ts'
+import { CloudReleaseReviewForm, type CloudReleaseReviewActions } from './CloudReleaseReviewForm.tsx'
+import type { SharedEmployeeActions } from './SharedEmployeeDirectory.tsx'
 import type { ImLocaleKey, NS } from './locales.ts'
 import css from './ImSettings.module.css'
 
 declare module '@deepseek-ai/dsh-client-ui-slots' {
   interface SlotMap {
+    'assistants.directory.actions': { kind: 'list'; scope: 'root'; owner: Record<never, never> }
     'assistants.detail.actions': {
       kind: 'list'
       scope: 'root'
@@ -47,6 +51,11 @@ declare module '@deepseek-ai/dsh-client-ui-slots' {
 
 /** Host operations injected into the cross-plugin cloud publish entry buttons. */
 export interface CloudEntitySlotInjected {
+  readonly direct?: {
+    shared: SharedEmployeeActions
+    candidates: (signal?: AbortSignal) => Promise<readonly PublishCandidate[]>
+    review: CloudReleaseReviewActions
+  } | undefined
   readonly getOrgStatus: (signal?: AbortSignal) => Promise<CloudOrgConnectionSummary>
   readonly listRequests: () => Promise<CloudPublicationInboxResult>
   readonly saveDraft: (draft: CloudPublishDraft) => Promise<CloudOrgConnectionSummary>
@@ -273,12 +282,35 @@ function CloudPublishEntityEntry({
 export function EmployeeCloudPublishSlot({
   profileId,
   profileName,
+  revision,
+  direct,
   getOrgStatus,
   listRequests,
   saveDraft,
   onDraftSaved,
   t,
 }: PropsRuntime<'assistants.detail.actions'> & PropsLocale<typeof NS> & CloudEntitySlotInjected) {
+  const [target, setTarget] = useState<{ org: CloudOrgConnectionSummary; candidate: PublishCandidate } | null>(null)
+  useEffect(() => {
+    const life = new AbortController()
+    setTarget(null)
+    if (direct) void (async () => {
+      const org = await getOrgStatus(life.signal)
+      if (!org.connected || life.signal.aborted) return
+      const catalog = await direct.shared.list(life.signal)
+      if (!catalog.directPublishEnabled || life.signal.aborted) return
+      const choices = await direct.candidates(life.signal)
+      const candidate = choices.find(row => row.kind === 'employee' && row.id === profileId && row.revision === revision)
+      if (candidate && !life.signal.aborted) setTarget({ org, candidate })
+    })().catch(() => { /* Offline or older servers retain the existing approval entry. */ })
+    return () => life.abort()
+  }, [profileId, revision, direct, getOrgStatus])
+  if (direct && target?.candidate.id === profileId && target.candidate.revision === revision) return <>
+    <div className={css.section}>
+      <CloudReleaseReviewForm key={profileId + ':' + revision} employeeDetail candidates={[target.candidate]} capabilities={target.org.capabilities}
+        orgStatus={target.org} actions={direct.review} publishDirect={direct.shared.publish} t={t} />
+    </div>
+  </>
   return (
     <CloudPublishEntityEntry
       sourceKind="employee"

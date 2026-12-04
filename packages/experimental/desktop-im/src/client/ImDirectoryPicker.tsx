@@ -1,9 +1,9 @@
 /** IM settings use the directory interaction selected by the current desktop or web profile. */
 import { useEffect, useSyncExternalStore } from 'react'
 import type { PropsLocale, PropsRenderSlots } from '@deepseek-ai/dsh-client-ui-slots'
-import { ImSettings, type ImSettingsInjected } from './ImSettings.tsx'
+import { ImToast, type ImNotices } from './ImToast.tsx'
 
-/** One active directory selection for the mounted settings section. */
+/** One active directory selection shared by the IM settings and employee publisher. */
 export class ImDirectoryPicker {
   private pending: ReturnType<typeof Promise.withResolvers<string | null>> | undefined
   private readonly listeners = new Set<() => void>()
@@ -48,15 +48,15 @@ export class ImDirectoryPicker {
 }
 
 /**
- * @param props - Settings actions and the profile's browse or native picker.
- * @returns IM settings with its directory dialog.
+ * @param props - Plugin notifications and the profile's browse or native picker.
+ * @returns The shell notification and active directory chooser.
  */
-export function ImSettingsWithDirectoryPicker({ picker, renderSlot, actions, t }: ImSettingsInjected
-  & PropsLocale<'desktop-im'> & PropsRenderSlots<'settings.workspace.directoryFlow'> & { picker: ImDirectoryPicker }) {
+export function ImShellOverlay({ picker, renderSlot, notices, t }: PropsLocale<'desktop-im'>
+  & PropsRenderSlots<'settings.workspace.directoryFlow'> & { picker: ImDirectoryPicker; notices: ImNotices }) {
   const pending = useSyncExternalStore(picker.subscribe, picker.snapshot, picker.snapshot)
   useEffect(() => () => { picker.finish(null) }, [picker])
   return <>
-    <ImSettings actions={actions} t={t} />
+    <ImToast notices={notices} t={t} />
     {pending && renderSlot('settings.workspace.directoryFlow', {
       open: true, busy: false, onPicked: picker.finish, onCancel: () => { picker.finish(null) }, onError: picker.fail,
     })}

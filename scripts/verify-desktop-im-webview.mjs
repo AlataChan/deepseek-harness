@@ -15,7 +15,8 @@ export async function verifyDesktopImSection(page, remote, workspace) {
     const hasSettings = slots.entries('settings.section').some(row => row.options.id === 'desktop-im')
     const hasEmployeeSlot = slots.entries('assistants.detail.actions').some(row => row.options.id === 'desktop-im-cloud-publish-employee')
     const hasTeamSlot = slots.entries('assistants.team.header.actions').some(row => row.options.id === 'desktop-im-cloud-publish-team')
-    return hasSettings === expected && hasEmployeeSlot === expected && hasTeamSlot === expected
+    const hasCatalog = slots.entries('assistants.directory.actions').some(row => row.options.id === 'desktop-im-shared-employees')
+    return hasCatalog === expected && hasSettings === expected && hasEmployeeSlot === expected && hasTeamSlot === expected
   }, present)
 
   const open = async (exercisePicker = false) => {
@@ -191,6 +192,11 @@ export async function verifyDesktopImSection(page, remote, workspace) {
       .waitFor({ state: 'visible', timeout: 10000 })
     const empNavLabel = await openAssistantsViaSidebar(/^Assistants$/)
     assert.equal(empNavLabel, 'Assistants')
+    await page.getByRole('button', { name: 'Organization employees', exact: true }).click()
+    const directory = page.getByRole('dialog', { name: 'Organization employees', exact: true })
+    await directory.getByText(/Join your organization in Settings/).waitFor()
+    await directory.getByRole('button', { name: 'Close', exact: true }).click()
+    await directory.waitFor({ state: 'hidden' })
     const empCard = page.locator('article').filter({ hasText: employee.name })
     await empCard.waitFor({ state: 'visible', timeout: 15000 })
     await empCard.getByRole('button', { name: /^Details$/ }).click()

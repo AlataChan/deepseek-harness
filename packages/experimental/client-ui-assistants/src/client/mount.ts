@@ -66,6 +66,7 @@ declare module '@deepseek-ai/dsh-client-ui-slots' {
     assistants: AssistantLocaleKey
   }
   interface SlotMap {
+    'assistants.directory.actions': { kind: 'list'; scope: 'root'; owner: Record<never, never> }
     /** Cross-plugin action buttons/badges rendered inside an employee profile detail drawer. */
     'assistants.detail.actions': {
       kind: 'list'
@@ -792,6 +793,7 @@ export function registerUi(ctx: ClientContext, ops?: AssistantClientOps): void {
         key: PANEL_ID,
         locale: NS,
         children: {
+          'assistants.directory.actions': { kind: 'list', scope: 'root' },
           'assistants.detail.actions': { kind: 'list', scope: 'root' },
           'assistants.team.header.actions': { kind: 'list', scope: 'root' },
         },

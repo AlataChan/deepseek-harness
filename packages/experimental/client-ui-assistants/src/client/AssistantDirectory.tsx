@@ -70,7 +70,7 @@ const noTeamRequest = { subscribe: (_listener: () => void) => () => {}, getSnaps
 /** Component props for Assistant Directory. */
 export type AssistantDirectoryProps =
   PropsRuntime<'main'>
-  & Partial<PropsRenderSlots<'assistants.detail.actions' | 'assistants.team.header.actions'>>
+  & Partial<PropsRenderSlots<'assistants.directory.actions' | 'assistants.detail.actions' | 'assistants.team.header.actions'>>
   & AssistantDirectoryInjected
   & PropsLocale<typeof NS>
 
@@ -361,6 +361,7 @@ export function AssistantDirectory({
           <p className={css.hint}>{t('panelHint')}</p>
         </div>
         <div style={{ display: 'flex', gap: '8px' }}>
+          {renderSlot?.('assistants.directory.actions', {})}
           {onCreateTeam && (
             <button
               type="button"

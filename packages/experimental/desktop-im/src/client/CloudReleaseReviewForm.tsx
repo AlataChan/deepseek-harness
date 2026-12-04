@@ -24,6 +24,7 @@ import type {
   WorkspaceReleaseFileCandidate,
   WorkspaceReleaseFileListResult,
 } from '../cloud-publish-schema.ts'
+import type { SharedEmployeeActions } from './SharedEmployeeDirectory.tsx'
 import type { ImLocaleKey } from './locales.ts'
 import css from './ImSettings.module.css'
 
@@ -83,6 +84,8 @@ export function CloudReleaseReviewForm({
   orgStatus,
   actions,
   onSubmitted,
+  publishDirect,
+  employeeDetail = false,
   onConnect,
   t,
 }: {
@@ -90,13 +93,16 @@ export function CloudReleaseReviewForm({
   capabilities: LinuxCapabilitiesSnapshot | null
   orgStatus: CloudOrgConnectionSummary | null
   actions: CloudReleaseReviewActions
-  onSubmitted: (result: CloudPublicationRequestSubmitResult) => void
+  onSubmitted?: (result: CloudPublicationRequestSubmitResult) => void
+  publishDirect?: SharedEmployeeActions['publish'] | undefined
+  employeeDetail?: boolean
   onConnect?: () => void
   t: Translation
 }) {
-  const initialDraftKey = orgStatus?.draft ? `${orgStatus.draft.sourceKind}:${orgStatus.draft.sourceId}` : ''
+  const draft = employeeDetail ? null : orgStatus?.draft
+  const initialDraftKey = draft ? `${draft.sourceKind}:${draft.sourceId}` : ''
   const [selectedKey, setSelectedKey] = useState(initialDraftKey)
-  const [workspaceDir, setWorkspaceDir] = useState(orgStatus?.draft?.workspaceDir ?? '')
+  const [workspaceDir, setWorkspaceDir] = useState(draft?.workspaceDir ?? '')
   const [scannedWorkspaceDir, setScannedWorkspaceDir] = useState<string | null>(null)
   const [scannedFiles, setScannedFiles] = useState<readonly WorkspaceReleaseFileCandidate[]>([])
   const [selectedPaths, setSelectedPaths] = useState<readonly string[]>([])
@@ -121,13 +127,14 @@ export function CloudReleaseReviewForm({
   const modelCredentialRef = credRefs.length === 1 ? (credRefs[0] ?? '') : credRefs.includes(chosenCredential) ? chosenCredential : ''
   const [approvedRemoval, setApprovedRemoval] = useState('')
   const retrySubmission = useRef<{ intent: string; id: string } | null>(null)
-  const [audienceScope, setAudienceScope] = useState<CloudAudienceScope>(orgStatus?.draft?.audienceScope ?? 'narrow')
+  const [audienceScope, setAudienceScope] = useState<CloudAudienceScope>(draft?.audienceScope ?? 'narrow')
   const [orgWideConfirmed, setOrgWideConfirmed] = useState(false)
   const [groupReadable, setGroupReadable] = useState(false)
 
   const [preflightResult, setPreflightResult] = useState<CloudPreflightResult | null>(null)
   const [linuxValidation, setLinuxValidation] = useState<CloudValidationReportClient | null>(null)
   const [submittedResult, setSubmittedResult] = useState<CloudPublicationRequestSubmitResult | null>(null)
+  const [published, setPublished] = useState(false)
   const [busy, setBusy] = useState(false)
   const [scanning, setScanning] = useState(false)
   const [errorMsg, setErrorMsg] = useState<string | null>(null)
@@ -141,7 +148,6 @@ export function CloudReleaseReviewForm({
   // Apply persisted draft metadata when it arrives or changes, invalidating stale previews
   // until the draft's exact workspace directory is freshly scanned and verified.
   useEffect(() => {
-    const draft = orgStatus?.draft
     if (!draft) return
     const draftStamp = `${draft.sourceKind}:${draft.sourceId}:${draft.workspaceDir ?? ''}:${draft.savedAt}`
     if (appliedDraftRef.current === draftStamp) return
@@ -161,7 +167,8 @@ export function CloudReleaseReviewForm({
     setPreflightResult(null)
     setLinuxValidation(null)
     setSubmittedResult(null)
-  }, [orgStatus?.draft])
+    setPublished(false)
+  }, [draft])
 
   const selectedCandidate = candidates.find(item => `${item.kind}:${item.id}` === selectedKey) ?? null
   const localOnlyDeps = selectedCandidate
@@ -190,6 +197,7 @@ export function CloudReleaseReviewForm({
     setPreflightResult(null)
     setLinuxValidation(null)
     setSubmittedResult(null)
+    setPublished(false)
   }
 
   const handleWorkspaceDirChange = (nextDir: string) => {
@@ -275,11 +283,11 @@ export function CloudReleaseReviewForm({
     })
   }
 
-  const buildPreflightInput = (): CloudPreflightInput & { reviewedFiles: CloudReviewedFileEvidence[] } => {
+  const buildPreflightInput = (direct: boolean): CloudPreflightInput & { reviewedFiles: CloudReviewedFileEvidence[] } => {
     if (!selectedCandidate) throw new Error(t('cloudCandidateEmpty'))
     if (!previewBound) throw new Error(t('cloudReviewScanRequired'))
     if (!resolvedRoute) throw new Error(t('cloudReviewMissingInventory'))
-    const shareFiles = selectedPaths.length > 0 && groupReadable
+    const shareFiles = !direct && selectedPaths.length > 0 && groupReadable
     const reviewedFiles = buildReviewedFiles()
     return {
       sourceKind: selectedCandidate.kind,
@@ -331,10 +339,10 @@ export function CloudReleaseReviewForm({
     }
   }
 
-  const handleSubmit = () => run(async () => {
+  const handleSubmit = (direct: boolean) => run(async () => {
     invalidateReviewChecks()
     const submitGen = scanGenRef.current
-    const reviewedInput = buildPreflightInput()
+    const reviewedInput = buildPreflightInput(direct)
     if (reviewedInput.reviewedFiles.length > 0) {
       const reviewedByPath = new Map(reviewedInput.reviewedFiles.map(f => [f.relativePath, f]))
       const fresh = await actions.listWorkspaceFiles(reviewedInput.workspaceDir)
@@ -366,6 +374,11 @@ export function CloudReleaseReviewForm({
       if (remote.desktopPreflight.manifestDigest !== digest || remote.linuxValidation.manifestDigest !== digest) {
         throw new Error(t('cloudReviewCandidateChanged'))
       }
+      if (direct && publishDirect) {
+        await publishDirect({ ...reviewedInput, expectedManifestDigest: digest, audienceScope: 'organization_wide', organizationWideConfirmed: true })
+        if (scanGenRef.current === submitGen) setPublished(true)
+        return
+      }
       const intent = JSON.stringify([orgStatus?.tenantId, orgStatus?.memberId, digest, audienceScope])
       if (retrySubmission.current?.intent !== intent) retrySubmission.current = { intent, id: randomUUID() }
       const res = await actions.submitPublicationRequest({
@@ -378,7 +391,7 @@ export function CloudReleaseReviewForm({
       })
       if (scanGenRef.current !== submitGen) return
       setSubmittedResult(res)
-      onSubmitted(res)
+      onSubmitted?.(res)
     } catch (error) {
       if (isReviewedFilesMismatchError(error)) {
         if (!reviewedInput.workspaceDir) throw new Error(t('cloudReviewCandidateChanged'))
@@ -396,20 +409,19 @@ export function CloudReleaseReviewForm({
     && previewBound
     && resolvedRoute && (localOnlyDeps.length === 0 || stripLocalOnly)
     && projectCode.trim()
-    && modelCredentialRef.trim()
-    && !orgWideBlocked,
+    && modelCredentialRef.trim(),
   )
 
   return (
     <div className={css.panel} data-testid="cloud-release-review-form" onChangeCapture={invalidateReviewChecks}>
-      <h4>{t('cloudReviewTitle')}</h4>
+      {!employeeDetail && <h4>{t('cloudReviewTitle')}</h4>}
       {!orgStatus?.connected && <div className={css.notice}>
         <span>{t('cloudReviewConnectFirst')}</span>
         {onConnect && <button type="button" onClick={onConnect}>{t('cloudTabConnectOrg')}</button>}
       </div>}
 
       <div className={css.fields}>
-        <label className={css.full}>
+        {!employeeDetail && <label className={css.full}>
           <span>{t('cloudCandidateLabel')}</span>
           <select
             value={selectedKey}
@@ -425,7 +437,7 @@ export function CloudReleaseReviewForm({
               </option>
             ))}
           </select>
-        </label>
+        </label>}
 
         {projects.length > 1 && (
           <label>
@@ -481,11 +493,12 @@ export function CloudReleaseReviewForm({
         )}
       </div>
 
-      {selectedPaths.length === 0 && <div className={css.hint}>
+      {publishDirect && selectedCandidate?.kind === 'employee' && <p className={css.hint}>{t('sharedTextOnly')}</p>}
+      {!employeeDetail && selectedPaths.length === 0 && <div className={css.hint}>
         <span>{t('cloudReviewNoLocalFiles')}</span>
         {inventory?.manifestVersions.includes(1) && !inventory.manifestVersions.includes(2) && <span> {t('cloudReviewPrivateInstructions')}</span>}
       </div>}
-      <details className={css.attachments} data-testid="review-attachments" open={orgStatus?.draft?.workspaceDir ? true : undefined}>
+      <details className={css.attachments} data-testid="review-attachments" open={draft?.workspaceDir ? true : undefined}>
         <summary>{t('cloudReviewAttachmentFolder')}</summary>
         <div className={css.fields}>
           <label className={css.full}>
@@ -514,7 +527,7 @@ export function CloudReleaseReviewForm({
                 data-testid="review-scan-files-btn"
                 onClick={() => void scanWorkspace(
                   workspaceDir.trim(),
-                  orgStatus?.draft?.workspaceDir === workspaceDir.trim() ? orgStatus.draft.selectedRelativePaths : undefined,
+                  draft?.workspaceDir === workspaceDir.trim() ? draft.selectedRelativePaths : undefined,
                 )}
               >
                 {t('cloudReviewScanFiles')}
@@ -589,7 +602,7 @@ export function CloudReleaseReviewForm({
         </div>
       )}
 
-      <div className={css.field} data-testid="review-audience-section">
+      {!employeeDetail && <div className={css.field} data-testid="review-audience-section">
         <label htmlFor="cloud-release-audience">{t('cloudReviewAudienceTitle')}</label>
         <select id="cloud-release-audience"
           value={audienceScope}
@@ -629,17 +642,22 @@ export function CloudReleaseReviewForm({
           />
           <span>{t('cloudGroupReadable')}</span>
         </label>
-      </div>
-
+      </div>}
+      {publishDirect && selectedCandidate?.kind === 'employee' && selectedPaths.length > 0 &&
+        <p className={css.hint}>{t('sharedFileNotice')}</p>}
       <div className={css.actions}>
-        <button
+        {publishDirect && selectedCandidate?.kind === 'employee' && <button type="button" data-testid="review-publish-everyone"
+          disabled={busy || scanning || !canSubmit || published} onClick={() => void handleSubmit(true)}>
+          {t('sharedPublish')}
+        </button>}
+        {!employeeDetail && <button
           type="button"
-          disabled={busy || scanning || !canSubmit || submittedResult !== null}
+          disabled={busy || scanning || !canSubmit || orgWideBlocked || submittedResult !== null}
           data-testid="review-submit-request-btn"
-          onClick={() => void handleSubmit()}
+          onClick={() => void handleSubmit(false)}
         >
           {t('cloudReviewSubmitRequest')}
-        </button>
+        </button>}
       </div>
 
       {preflightResult && !preflightResult.validation.ok && (
@@ -664,6 +682,7 @@ export function CloudReleaseReviewForm({
         </div>
       )}
 
+      {published && <div className={css.notice} role="status">{t('sharedPublished')}</div>}
       {submittedResult && (
         <div className={css.notice} role="status" data-testid="review-submitted-result">
           <strong>{`${t('cloudReviewPostSubmitStatus')} ${submittedResult.request.requestId}`}</strong>

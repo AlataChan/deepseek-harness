@@ -71,6 +71,7 @@ export const residentAdminRemoteConfigSchema = z.object({
   /** Optional mTLS client private key PEM. */
   clientKeyPem: z.string().min(1).optional(),
   timeoutMs: z.number().int().positive().max(60_000).default(15_000),
+  chatTimeoutMs: z.number().int().positive().max(600_000).default(180_000),
 }).strict().refine(
   config => (config.clientCertPem === undefined) === (config.clientKeyPem === undefined),
   'clientCertPem and clientKeyPem must be supplied together',
@@ -141,6 +142,7 @@ export class RemoteResidentAdminClient {
     readonly protocolVersion: number
     readonly capabilities: LinuxCapabilityInventory
     readonly organizationName: string
+    readonly serviceInstanceId?: string
   }> {
     const response = await this.postJson('/v1/admin/capabilities', {}, undefined)
     if (response.statusCode !== 200) {
@@ -157,7 +159,9 @@ export class RemoteResidentAdminClient {
         remediation: negotiated.remediation,
       })
     }
-    return { protocolVersion: negotiated.protocolVersion, capabilities, organizationName }
+    const instanceId = isRecord(response.body) ? z.uuid().safeParse(response.body.serviceInstanceId) : undefined
+    return { protocolVersion: negotiated.protocolVersion, capabilities, organizationName,
+      ...(instanceId?.success ? { serviceInstanceId: instanceId.data } : {}) }
   }
 
   /**
@@ -1164,6 +1168,31 @@ export class RemoteResidentAdminClient {
     }).strict().parse(response.body)
   }
 
+  /**
+   * Call a shared employee route using the ordinary enrolled device credential.
+   * @param deviceToken - Revocable member device credential.
+   * @param operation - Member-only action on the catalog or private conversations.
+   * @param payload - JSON fields for this action. The caller validates its response.
+   * @returns The server's JSON receipt.
+   */
+  async sharedEmployeeRequest(deviceToken: string,
+    operation: 'employees/list' | 'employees/publish' | 'shared/chat/list' | 'shared/chat/read' | 'shared/chat/send',
+    payload: Readonly<Record<string, unknown>>,
+  ): Promise<unknown> {
+    const response = await this.postJson(`/v1/org/${operation}`, payload, `Bearer ${deviceToken}`,
+      operation === 'shared/chat/send' ? this.config.chatTimeoutMs : this.config.timeoutMs)
+    if (response.statusCode !== 200) {
+      if (operation === 'employees/list' && [401, 403, 404].includes(response.statusCode)) {
+        const probe = await this.postJson('/v1/admin/capabilities', {}, undefined)
+        if (probe.statusCode === 200 && isRecord(probe.body) && probe.body.sharedEmployees !== true) {
+          throw new ResidentAdminClientError(426, 'SHARED_EMPLOYEES_UNAVAILABLE', 'Update this organization service to use shared employees')
+        }
+      }
+      throw this.toError(response.statusCode, response.body, 'Shared employee request failed')
+    }
+    return response.body
+  }
+
   private toError(statusCode: number, body: unknown, fallback: string): ResidentAdminClientError {
     if (isRecord(body)) {
       const code = typeof body.code === 'string' ? body.code : `HTTP_${statusCode}`
@@ -1177,6 +1206,7 @@ export class RemoteResidentAdminClient {
     path: string,
     payload: Readonly<Record<string, unknown>>,
     authorization: string | undefined,
+    timeoutMs = this.config.timeoutMs,
   ): Promise<{ readonly statusCode: number; readonly body: unknown }> {
     const url = new URL(path, this.baseUrl)
     const serialized = JSON.stringify(payload)
@@ -1260,8 +1290,8 @@ export class RemoteResidentAdminClient {
       })
 
       const timer = setTimeout(() => {
-        req.destroy(new ResidentAdminClientError(0, 'TIMEOUT', `Resident admin TLS request timed out after ${this.config.timeoutMs}ms`))
-      }, this.config.timeoutMs)
+        req.destroy(new ResidentAdminClientError(0, 'TIMEOUT', `Resident admin TLS request timed out after ${timeoutMs}ms`))
+      }, timeoutMs)
 
       req.once('error', (err) => {
         if (err instanceof ResidentAdminClientError) finish(err)

@@ -59,16 +59,19 @@ it('independently attaches and withdraws employee and standing-team cloud publis
     const disposeAssistantsHost = slots.register({
       name: 'root',
       children: {
+        'assistants.directory.actions': { kind: 'list', scope: 'root' },
         'assistants.detail.actions': { kind: 'list', scope: 'root' },
         'assistants.team.header.actions': { kind: 'list', scope: 'root' },
       },
     } as never, () => null)
 
+    expect(slots.entries('assistants.directory.actions').map(e => e.options.id)).toEqual(['desktop-im-shared-employees'])
     expect(slots.entries('assistants.detail.actions').map(e => e.options.id)).toEqual(['desktop-im-cloud-publish-employee'])
     expect(slots.entries('assistants.team.header.actions').map(e => e.options.id)).toEqual(['desktop-im-cloud-publish-team'])
 
     // 3. Disposing desktop-im cleanly withdraws BOTH slot contributions while assistants host remains live!
     await imPlugin.dispose()
+    expect(slots.entries('assistants.directory.actions')).toHaveLength(0)
     expect(slots.entries('assistants.detail.actions')).toHaveLength(0)
     expect(slots.entries('assistants.team.header.actions')).toHaveLength(0)
 
@@ -133,6 +136,7 @@ it('wires employee and standing-team publish slots to typed desktopIm/getCloudOr
     const disposeAssistantsHost = slots.register({
       name: 'root',
       children: {
+        'assistants.directory.actions': { kind: 'list', scope: 'root' },
         'assistants.detail.actions': { kind: 'list', scope: 'root' },
         'assistants.team.header.actions': { kind: 'list', scope: 'root' },
       },
