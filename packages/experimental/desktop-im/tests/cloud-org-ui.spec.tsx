@@ -860,7 +860,7 @@ describe('Desktop v2 Cloud Onboarding, Interactive File Picker, Audience Guard, 
     expect(broker.enrollLinux).not.toHaveBeenCalled()
   })
 
-  it.each(['legacy', 'installed'] as const)('updates a %s service while preserving the discovered organization', async (state) => {
+  it.each(['legacy', 'installed'] as const)('updates the %s service while preserving the discovered organization', async (state) => {
     const { actions } = makeFixture()
     const broker = actions.broker!
     vi.mocked(broker.probeSshHostKey).mockResolvedValue({
@@ -882,12 +882,12 @@ describe('Desktop v2 Cloud Onboarding, Interactive File Picker, Audience Guard, 
     fireEvent.click(screen.getByText(en.cloudLinuxChooseKey))
     await screen.findByText('organization.pem')
     fireEvent.click(screen.getByText(en.cloudLinuxCheck))
-    await screen.findByText('Existing org')
+    await screen.findByText(state === 'legacy' ? 'Existing org' : `Existing org · ${en.cloudLinuxHealthy}`)
     expect(broker.installLinux).not.toHaveBeenCalled()
     expect(screen.queryByText(en.cloudLinuxInstall)).toBeNull()
     fireEvent.click(screen.getByText(en.cloudLinuxUpgrade))
     await screen.findByText(en.cloudLinuxOtherDevice)
-    expect(broker.installLinux).toHaveBeenCalledExactlyOnceWith({ connectionId: 'old', organizationName: 'Existing org' })
+    await waitFor(() => expect(broker.installLinux).toHaveBeenCalledExactlyOnceWith({ connectionId: 'old', organizationName: 'Existing org' }))
     expect(screen.queryByText(en.cloudLinuxUnlock)).toBeNull()
     expect(broker.enrollLinux).not.toHaveBeenCalled()
   })
