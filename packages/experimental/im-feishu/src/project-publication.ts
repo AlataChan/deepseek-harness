@@ -40,10 +40,13 @@ const snapshotManifestSchema = z.object({
   version: z.string().min(1),
   projectCode: z.string().min(1),
   projectTitle: z.string().min(1).optional(),
-  guidelines: z.string().min(1),
+  guidelines: z.string(),
   groupReadable: z.boolean().default(false),
   groupReadableFiles: z.array(z.string().min(1)).optional(),
-}).strict()
+}).strict().refine(
+  manifest => manifest.guidelines !== '' || (!manifest.groupReadable && !manifest.groupReadableFiles?.length),
+  { message: 'A snapshot without guidelines cannot grant group file access.' },
+)
 
 /** One committed snapshot. */
 export interface PublishedVersion {
@@ -307,6 +310,20 @@ export async function readSnapshotManifest(snapshotPath: string): Promise<Snapsh
     if (!(error instanceof Error)) throw error
     return undefined
   }
+}
+
+/**
+ * Read the pinned guidelines for a task. Instruction-only snapshots have no guidelines to read.
+ * @param paths - Snapshot, draft and authorized files for this task.
+ * @param legacyFile - Guidelines used by snapshots that predate the manifest.
+ * @returns The authorized text, or an empty string for instruction-only releases.
+ */
+export async function readSnapshotGuidelines(paths: PinnedTaskPaths, legacyFile: string): Promise<string> {
+  const manifest = await readSnapshotManifest(paths.snapshotPath)
+  const file = manifest?.guidelines ?? legacyFile
+  if (file === '') return ''
+  const path = await confineTaskPath(paths, join(paths.snapshotPath, file), 'read')
+  return readFile(path, 'utf8')
 }
 
 /**

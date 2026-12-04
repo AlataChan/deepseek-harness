@@ -74,6 +74,7 @@ export function CloudApprovalInboxSection({
   actions,
   onAdminSessionInvalidated,
   onRequestUpdated,
+  onConnectFeishu,
   t,
 }: {
   orgStatus: CloudOrgConnectionSummary | null
@@ -83,6 +84,7 @@ export function CloudApprovalInboxSection({
   actions: CloudInboxCompanionActions
   onAdminSessionInvalidated: () => void
   onRequestUpdated?: (pendingCount: number) => void
+  onConnectFeishu?: () => void
   t: Translation
 }) {
   const [inbox, setInbox] = useState<CloudPublicationInboxResult | null>(null)
@@ -166,7 +168,6 @@ export function CloudApprovalInboxSection({
           expectedBaseActiveRevisionId: req.baseActiveRevisionId,
           ...(decisionReason.trim() ? { reason: decisionReason.trim() } : {}),
           autoActivate,
-          enableIngress: false,
         },
         confirmation: {
           action: decision === 'approve' ? 'approve_publication' : 'reject_publication',
@@ -221,7 +222,6 @@ export function CloudApprovalInboxSection({
         path: '/v1/org/requests/activate',
         body: {
           requestId: req.requestId,
-          enableIngress: false,
         },
         confirmation: {
           action: 'activate_revision',
@@ -509,6 +509,8 @@ export function CloudApprovalInboxSection({
       )}
 
       {notice && <div className={css.notice} role="status">{notice}</div>}
+      {selectedRequest?.status === 'activated' && onConnectFeishu &&
+        <button type="button" onClick={onConnectFeishu} data-testid="review-connect-feishu-btn">{t('cloudReviewConnectFeishu')}</button>}
       {errorMsg && <div className={css.notice} role="alert">{errorMsg}</div>}
     </div>
   )

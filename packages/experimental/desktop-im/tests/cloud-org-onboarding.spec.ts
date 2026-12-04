@@ -728,6 +728,7 @@ describe('Desktop v2 organization onboarding, native Rust broker isolation, file
     })
 
     const upstreamAddr = rtCtx.get('imAdminTlsAddress')!
+    let v1Server = false
     const observedRequests: Array<{ readonly method: string; readonly url: string; readonly bytes: number; readonly body: string }> = []
     const proxyServer = createHttpsServer(
       { key: keyPem, cert: cert.certPem, minVersion: 'TLSv1.3' },
@@ -742,6 +743,14 @@ describe('Desktop v2 organization onboarding, native Rust broker isolation, file
             bytes: rawBody.byteLength,
             body: rawBody.toString('utf8'),
           })
+          if (v1Server && req.url === '/v1/admin/capabilities') {
+            res.setHeader('content-type', 'application/json')
+            res.end(JSON.stringify({
+              capabilities: { ...rtCtx.get('imCloudDeployment')!.getInventory(), manifestVersions: [1] },
+              organizationName: 'Guard Org',
+            }))
+            return
+          }
           const upstreamReq = httpsRequest(
             {
               host: upstreamAddr.host,
@@ -905,10 +914,10 @@ describe('Desktop v2 organization onboarding, native Rust broker isolation, file
     })).rejects.toThrow(/reviewedFiles/i)
     expect(observedRequests).toHaveLength(0)
 
-    // 2. Empty reviewedFiles array -> rejected before any network call.
+    // 2. Empty evidence for selected files is rejected before any network call.
     await expect(memberDesktop.invoke('submitCloudPublicationRequest', {
       input: { ...baseInput, reviewedFiles: [], audienceScope: 'narrow' },
-    })).rejects.toThrow(/reviewedFiles/i)
+    })).rejects.toThrow(/missing reviewed file evidence/i)
     expect(observedRequests).toHaveLength(0)
 
     // 3. Missing evidence for one selected file -> rejected before any network call.
@@ -1062,5 +1071,40 @@ describe('Desktop v2 organization onboarding, native Rust broker isolation, file
     expect(Array.from(uploadedByPath.keys()).sort()).toEqual(['guidelines.md', 'template.md'])
     expect(uploadedByPath.get('guidelines.md')?.toString('utf8')).toBe(finalGuidelines)
     expect(uploadedByPath.get('template.md')?.toString('utf8')).toBe(finalTemplate)
+
+    const promptOnly = { ...baseInput, workspaceDir: '', selectedRelativePaths: [], reviewedFiles: [], guidelinesFile: '' }
+    const preview = await memberDesktop.invoke<CloudPreflightResult>('preflightCloudRelease', { input: promptOnly })
+    expect(preview.validation.ok).toBe(true)
+    expect(preview.manifest.files).toEqual([])
+    await expect(memberDesktop.invoke('submitCloudPublicationRequest', {
+      input: { ...promptOnly, expectedManifestDigest: 'f'.repeat(64) },
+    })).rejects.toThrow(/release changed/i)
+    expect(observedRequests).toHaveLength(2)
+    await memberDesktop.invoke('submitCloudPublicationRequest', {
+      input: { ...promptOnly, expectedManifestDigest: preview.validation.manifestDigest },
+    })
+    expect(JSON.parse(observedRequests[2]!.body)).toMatchObject({
+      files: [], manifest: { manifestVersion: 2, guidelinesFile: '', files: [] },
+    })
+
+    v1Server = true
+    await memberDesktop.invoke('probeResidentAdmin', {})
+    const legacyPreview = await memberDesktop.invoke<CloudPreflightResult>('preflightCloudRelease', { input: promptOnly })
+    expect(legacyPreview.validation.ok).toBe(true)
+    await memberDesktop.invoke('submitCloudPublicationRequest', {
+      input: { ...promptOnly, expectedManifestDigest: legacyPreview.validation.manifestDigest },
+    })
+    const legacyUpload = JSON.parse(observedRequests.at(-1)!.body) as {
+      manifest: { manifestVersion: number; guidelinesFile: string; files: { relativePath: string; groupReadable: boolean }[] }
+      files: { relativePath: string; contentBase64: string }[]
+    }
+    expect(legacyUpload.manifest.manifestVersion).toBe(1)
+    const path = legacyUpload.manifest.guidelinesFile
+    expect(legacyUpload.manifest.files).toEqual([expect.objectContaining({ relativePath: path, groupReadable: false })])
+    expect(legacyUpload.files.map(file => file.relativePath)).toEqual([path])
+    const instructionDocument = Buffer.from(legacyUpload.files[0]!.contentBase64, 'base64').toString('utf8')
+    expect(instructionDocument).toContain(employee.instructions)
+    expect(instructionDocument).not.toContain(finalGuidelines)
+    expect(instructionDocument).not.toContain(finalTemplate)
   }, 45_000)
 })

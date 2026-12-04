@@ -30,7 +30,8 @@ import {
   residentAdminStatusSchema,
   workspaceReleaseFileListResultSchema,
 } from '../cloud-publish-schema.ts'
-import { DesktopImActionError, ImSettings, type ImSettingsActions } from './ImSettings.tsx'
+import { DesktopImActionError, type ImSettingsActions } from './ImSettings.tsx'
+import { ImDirectoryPicker, ImSettingsWithDirectoryPicker } from './ImDirectoryPicker.tsx'
 import { CloudReviewedFilesMismatchError } from './CloudReleaseReviewForm.tsx'
 import type { ResidentCloudActions } from './ResidentPublishPanel.tsx'
 import { createWindowNativeAdminBroker } from './native-broker.ts'
@@ -87,11 +88,18 @@ export function apply(ctx: Context): void {
   const getOrgStatus = async (signal?: AbortSignal) => cloudOrgConnectionSummarySchema.parse(
     await call('desktopIm/getCloudOrgConnectionStatus', {}, signal),
   )
+  const picker = new ImDirectoryPicker()
+  ctx.effect(() => ctx.slots.subscribe('settings.workspace.directoryFlow', () => {
+    if (!ctx.slots.entries('settings.workspace.directoryFlow').length) picker.finish(null)
+  }), 'desktop-im: directory chooser disposal')
+  const pickDirectory = () => {
+    if (ctx.slots.entries('settings.workspace.directoryFlow').length === 0) {
+      return Promise.reject(new Error(t('cloudDirectoryPickerUnavailable')))
+    }
+    return picker.pick()
+  }
   const cloudActions: ResidentCloudActions = {
-    pickDirectory: async () => {
-      try { return await ctx.uiWorkspace.pickDirectory() }
-      catch (error) { notices.show('failed'); throw error }
-    },
+    pickDirectory,
     getStatus: async signal => residentAdminStatusSchema.parse(await call('desktopIm/getResidentAdminStatus', {}, signal)),
     configureEndpoint: async input => residentAdminStatusSchema.parse(await call('desktopIm/configureResidentAdmin', { input })),
     probeServer: async () => z.object({
@@ -135,6 +143,12 @@ export function apply(ctx: Context): void {
     cancelGroupBinding: async challengeId => cloudGroupChallengeClientSchema.parse(
       await call('desktopIm/cancelResidentGroupBinding', { challengeId }),
     ),
+    nativeFeishuOwnership: {
+      claim: async appId => residentAdminStatusSchema.parse(await call('desktopIm/prepareLocalFeishuForCloudClaim', { appId })),
+      recordRelease: async (appId, releaseProof) => residentAdminStatusSchema.parse(
+        await call('desktopIm/recordCloudFeishuReleaseVerified', { appId, releaseProof }),
+      ),
+    },
     broker: createWindowNativeAdminBroker(),
     org: {
       getOrgStatus,
@@ -167,10 +181,7 @@ export function apply(ctx: Context): void {
       ),
     },
     review: {
-      pickDirectory: async () => {
-        try { return await ctx.uiWorkspace.pickDirectory() }
-        catch (error) { notices.show('failed'); throw error }
-      },
+      pickDirectory,
       listWorkspaceFiles: async workspaceDir => workspaceReleaseFileListResultSchema.parse(
         await call('desktopIm/listWorkspaceReleaseFiles', { workspaceDir }),
       ),
@@ -195,10 +206,7 @@ export function apply(ctx: Context): void {
     },
   }
   const actions: ImSettingsActions = {
-    pickDirectory: async () => {
-      try { return await ctx.uiWorkspace.pickDirectory() }
-      catch (error) { notices.show('failed'); throw error }
-    },
+    pickDirectory,
     list: async signal => z.array(snapshotSchema).parse(await call('desktopIm/list', {}, signal)),
     providers: async signal => z.array(z.object({ id: z.string() })).parse(await call('llm/listProviders', {}, signal)).map(row => row.id),
     models: async (provider, signal) => {
@@ -232,8 +240,9 @@ export function apply(ctx: Context): void {
   }
   ctx.slots.inject('settings.section', () => ctx.slots.register({
     name: 'settings.section', id: 'desktop-im', order: 12, label: () => t('nav'), locale: NS,
-    inject: () => ({ actions }),
-  }, ImSettings))
+    children: { 'settings.workspace.directoryFlow': { kind: 'single', scope: 'root' } },
+    inject: () => ({ actions, picker }),
+  }, ImSettingsWithDirectoryPicker))
   ctx.slots.inject('shell.overlay', () => ctx.slots.register({
     name: 'shell.overlay', id: 'desktop-im-notices', locale: NS, inject: () => ({ notices }),
   }, ImToast))

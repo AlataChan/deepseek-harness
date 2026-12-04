@@ -8,6 +8,8 @@ The local main window can query administrator isolation and call the native brok
 
 In Settings → IM → Connect my Linux server, the macOS file picker selects the existing server login key. Desktop checks the SSH host key and discovers the organization. A server administrator can approve installing the signed Linux runtime on an empty host or updating a legacy service in place. The first device signs its enrollment challenge using a Mac Secure Enclave key after local user confirmation. Organizations can require the existing hardware SSH workflow.
 
+The registered macOS administrator can configure a shared DeepSeek API key under Settings → IM → Connect organization → Cloud model. The native secure field sends the key through the saved, pinned SSH connection. Linux tests the selected official model with a short billable Messages request, saves the key in a root-only systemd environment file, and restarts the resident to apply it. Test cloud connection sends the same request with the running service’s key. Custom provider endpoints and credential files require Linux-side configuration.
+
 The standard DMG contains the desktop app. To distribute a Linux server release offline, run `node scripts/linux-release/build-offline-kit.mjs SIGNED_RELEASE_DIR OUTPUT_DIR` and give the matching `*-offline.tar` to the administrator. Desktop verifies the selected package against the built-in publisher key and the discovered architecture before prompting to upload. Existing compatible services and member invitations require no server package.
 
 ## Desktop additions

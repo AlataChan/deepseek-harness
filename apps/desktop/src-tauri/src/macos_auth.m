@@ -79,3 +79,27 @@ char *dsh_choose_bootstrap_file(int offline_release) {
     else dispatch_sync(dispatch_get_main_queue(), present);
     return selected;
 }
+
+// Called after an OS-owned administrator confirmation. The key never enters the WebView.
+char *dsh_choose_cloud_model_key(const char *organization_utf8) {
+    __block char *key = NULL;
+    void (^present)(void) = ^{
+        NSAlert *alert = [[NSAlert alloc] init];
+        alert.messageText = @"配置云端 DeepSeek API Key";
+        NSString *organization = [NSString stringWithUTF8String:organization_utf8];
+        alert.informativeText = [NSString stringWithFormat:
+            @"密钥将通过已验证的 SSH 连接发送到「%@」。服务器先发送一次简短的模型请求，成功后保存密钥并重启常驻服务。", organization];
+        NSSecureTextField *field = [[NSSecureTextField alloc] initWithFrame:NSMakeRect(0, 0, 350, 26)];
+        alert.accessoryView = field;
+        [alert addButtonWithTitle:@"测试并保存"];
+        [alert addButtonWithTitle:@"取消"];
+        alert.window.initialFirstResponder = field;
+        if ([alert runModal] == NSAlertFirstButtonReturn && field.stringValue.length <= 512) {
+            key = strdup(field.stringValue.UTF8String);
+        }
+        field.stringValue = @"";
+    };
+    if ([NSThread isMainThread]) present();
+    else dispatch_sync(dispatch_get_main_queue(), present);
+    return key;
+}

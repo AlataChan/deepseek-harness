@@ -160,6 +160,13 @@ async fn admin_broker_discover_linux(args: crate::admin_broker::linux_onboarding
     tauri::async_runtime::spawn_blocking(move || broker.discover_linux(args)).await.map_err(map_err)?
 }
 
+/// Test and configure the resident model from the registered macOS administrator.
+#[tauri::command]
+async fn admin_broker_cloud_model(args: crate::admin_broker::linux_onboarding::cloud_model::CloudModelArgs, broker: State<'_, AdminBrokerState>) -> Result<serde_json::Value,String> {
+    let broker = Arc::clone(&broker.0);
+    tauri::async_runtime::spawn_blocking(move || broker.cloud_model(args)).await.map_err(map_err)?
+}
+
 /// Renew a registered native administrator session through its saved connection.
 #[tauri::command]
 async fn admin_broker_resume_saved_linux(args:crate::admin_broker::linux_onboarding::SavedLinuxArgs,broker: State<'_,AdminBrokerState>)->Result<serde_json::Value,String>{
@@ -1178,6 +1185,7 @@ pub fn run() {
             admin_broker_admin_api,
             admin_broker_pick_bootstrap_identity,
             admin_broker_discover_linux,
+            admin_broker_cloud_model,
             admin_broker_resume_saved_linux,
             admin_broker_disconnect_saved_linux,
             admin_broker_enroll_linux,

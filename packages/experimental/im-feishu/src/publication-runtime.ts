@@ -1623,9 +1623,7 @@ export class RuntimePublicationService {
         const manifest = await readSnapshotManifest(task.snapshotPath)
         const sourceRefs = task.readableSnapshotFiles !== undefined && task.readableSnapshotFiles.length > 0
           ? [...task.readableSnapshotFiles]
-          : manifest?.guidelines !== undefined
-            ? [manifest.guidelines]
-            : ['guidelines.md']
+          : manifest === undefined ? ['guidelines.md'] : manifest.guidelines ? [manifest.guidelines] : []
         const summarySha256 = hashSummaryText(sanitized)
         const resultVersion = parseResultVersion(`${task.snapshotVersion}:${summarySha256.slice(0, 12)}`)
         const publishable = task.audience === 'group' && manifest?.groupReadable === true
@@ -1674,9 +1672,7 @@ export class RuntimePublicationService {
     const manifest = await readSnapshotManifest(pinnedSpec.snapshotPath)
     const sourceRefs = pinnedSpec.groupReadableFiles.length > 0
       ? [...pinnedSpec.groupReadableFiles]
-      : manifest?.guidelines !== undefined
-        ? [manifest.guidelines]
-        : [pinnedSpec.manifest.guidelinesFile]
+      : [manifest?.guidelines ?? pinnedSpec.manifest.guidelinesFile].filter(Boolean)
     const summarySha256 = hashSummaryText(sanitized)
     const resultVersion = parseResultVersion(`${pinnedSpec.snapshotVersion}:${summarySha256.slice(0, 12)}`)
     const identity = parseIngressDeliveryKey(pin.deliveryKey)

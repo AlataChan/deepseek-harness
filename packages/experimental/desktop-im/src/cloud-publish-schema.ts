@@ -186,7 +186,7 @@ export const cloudReleaseManifestClientSchema = z.object({
   tenantId: z.string().min(1),
   projectCode: z.string().min(1),
   projectTitle: z.string().min(1).optional(),
-  guidelinesFile: z.string().min(1),
+  guidelinesFile: z.string(),
   sourceKind: z.enum(['employee', 'standing_team']),
   dispatchTarget: z.discriminatedUnion('kind', [
     z.object({ kind: z.literal('agent'), assistantId: z.string().min(1) }).strict(),
@@ -271,11 +271,11 @@ export type CloudReviewedFileEvidence = z.infer<typeof cloudReviewedFileEvidence
 export const cloudPreflightInputSchema = z.object({
   sourceKind: z.enum(['employee', 'standing_team']),
   sourceId: z.string().trim().min(1).max(128),
-  workspaceDir: z.string().min(1).max(4096),
+  workspaceDir: z.string().max(4096),
   selectedRelativePaths: z.array(z.string().min(1).max(512)).max(256),
   reviewedFiles: z.array(cloudReviewedFileEvidenceSchema).max(256).optional(),
   groupReadablePaths: z.array(z.string().min(1).max(512)).max(256).optional(),
-  guidelinesFile: z.string().min(1).max(512),
+  guidelinesFile: z.string().max(512),
   tenantId: z.string().trim().min(1).max(128).optional(),
   projectCode: z.string().trim().min(1).max(128),
   projectTitle: z.string().trim().min(1).max(256).optional(),
@@ -845,7 +845,8 @@ export type WorkspaceReleaseFileListResult = z.infer<typeof workspaceReleaseFile
 
 /** Input for submitting an immutable member publication request into the Linux durable inbox. */
 export const cloudPublicationRequestSubmitInputSchema = cloudPreflightInputSchema.extend({
-  reviewedFiles: z.array(cloudReviewedFileEvidenceSchema).min(1).max(256),
+  reviewedFiles: z.array(cloudReviewedFileEvidenceSchema).max(256),
+  expectedManifestDigest: z.string().regex(/^[a-f0-9]{64}$/).optional(),
   submissionRequestId: z.string().trim().min(1).max(128).optional(),
   audienceScope: cloudAudienceScopeSchema.default('narrow'),
   organizationWideConfirmed: z.boolean().default(false),

@@ -1,6 +1,8 @@
 //! First-device setup across a pinned SSH connection. Cloud SSH identity files
 //! authenticate transport only. Device proof requires a Secure Enclave signature.
 use super::*;
+#[path = "cloud_model.rs"]
+pub mod cloud_model;
 use std::net::{TcpListener, TcpStream};
 
 const REMOTE_STATUS: &str = r#"set -e

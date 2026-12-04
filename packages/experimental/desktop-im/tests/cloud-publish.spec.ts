@@ -37,7 +37,7 @@ import {
 } from '@deepseek-ai/dsh-experimental-im-feishu'
 import type { DesktopImTransportDependencies } from '@deepseek-ai/dsh-experimental-im-feishu/desktop'
 import { RemoteError } from '@deepseek-ai/dsh-typert-protocol'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import DesktopIm, { type ImSnapshot } from '../src/index.ts'
 import type {
   CloudActivateResult,
@@ -61,6 +61,18 @@ const OWNER: VerifiedPerson = {
 class KeylessFixtureAdapter extends LlmAdapter {
   async *stream(): AsyncIterable<StreamChunk> {
     throw new Error('Preflight and cloud publishing must not invoke local model streams')
+  }
+}
+
+class RecordingCloudAdapter extends LlmAdapter {
+  constructor(private readonly prompts: string[]) { super() }
+  async *stream(options: GenerateOptions): AsyncIterable<StreamChunk> {
+    const text = options.messages.flatMap(m => m.content.flatMap(b => (b.type === 'text' ? [b.text] : []))).join('\n')
+    this.prompts.push(text)
+    yield { type: 'block-start', index: 0, blockType: 'text' }
+    yield { type: 'text-delta', index: 0, text: 'CLOUD_E2E_GROUP_RESULT' }
+    yield { type: 'block-end', index: 0, block: { type: 'text', text: 'CLOUD_E2E_GROUP_RESULT' } }
+    yield { type: 'finish', reason: { kind: 'stop' } }
   }
 }
 
@@ -596,21 +608,12 @@ describe('DesktopIm end-to-end cloud publishing vertical slice (real AssistantCa
     })
 
     const cloudObservedPrompts: string[] = []
-    class CloudRuntimeAdapter extends LlmAdapter {
-      async *stream(options: GenerateOptions): AsyncIterable<StreamChunk> {
-        const text = options.messages.flatMap(m => m.content.flatMap(b => (b.type === 'text' ? [b.text] : []))).join('\n')
-        cloudObservedPrompts.push(text)
-        yield { type: 'block-start', index: 0, blockType: 'text' }
-        yield { type: 'text-delta', index: 0, text: 'CLOUD_E2E_GROUP_RESULT' }
-        yield { type: 'block-end', index: 0, block: { type: 'text', text: 'CLOUD_E2E_GROUP_RESULT' } }
-        yield { type: 'finish', reason: { kind: 'stop' } }
-      }
-    }
+
 
     // Boot real Linux im-runtime Cordis plugin with separate Admin TLS 1.3 listener and ingress route IPC coordinator.
     const linuxCtx = new Context()
     await mountAgentLoopTestDependencies(linuxCtx)
-    linuxCtx.llm.registerAdapter(['deepseek-official'], new CloudRuntimeAdapter())
+    linuxCtx.llm.registerAdapter(['deepseek-official'], new RecordingCloudAdapter(cloudObservedPrompts))
     await linuxCtx.plugin(JsonlSessionPersistence, { root: linuxSessionsDir, compression: 'none' })
     await linuxCtx.plugin(AgentLoop, { agents: [] })
     await linuxCtx.plugin(Storage)
@@ -1233,10 +1236,12 @@ describe('DesktopIm end-to-end cloud publishing vertical slice (real AssistantCa
       },
     })
 
+    const dmPrompts: string[] = []
     const dmRegisterPath = await initPublishRegister(root, 'tenant-dm-only', 'proj-dm-only')
     const bootLinuxRuntime = async (port = 0) => {
       const ctx = new Context()
       await mountAgentLoopTestDependencies(ctx)
+      ctx.llm.registerAdapter(['deepseek-official'], new RecordingCloudAdapter(dmPrompts))
       await ctx.plugin(JsonlSessionPersistence, { root: linuxSessionsDir, compression: 'none' })
       await ctx.plugin(AgentLoop, { agents: [] })
       await ctx.plugin(Storage)
@@ -1287,7 +1292,7 @@ describe('DesktopIm end-to-end cloud publishing vertical slice (real AssistantCa
     const emp = await desktop.catalog.createProfile({
       name: 'DM 专属助理',
       responsibility: '处理私聊问题',
-      instructions: '根据 guidelines.md 回答私聊提问。',
+      instructions: '简明回答私聊提问。',
       defaultModel: ROUTE,
       capabilities: { allowedTools: ['read'] },
     })
@@ -1299,9 +1304,10 @@ describe('DesktopIm end-to-end cloud publishing vertical slice (real AssistantCa
         uploadRequestId: 'dm-only-stage-1',
         sourceKind: 'employee',
         sourceId: emp.id,
-        workspaceDir,
-        selectedRelativePaths: ['guidelines.md'],
-        guidelinesFile: 'guidelines.md',
+        workspaceDir: '',
+        selectedRelativePaths: [],
+        reviewedFiles: [],
+        guidelinesFile: '',
         projectCode: 'proj-dm-only',
         defaultModelRoute: ROUTE,
         defaultModelCredentialRef: 'cred-dm-only',
@@ -1347,6 +1353,28 @@ describe('DesktopIm end-to-end cloud publishing vertical slice (real AssistantCa
       listenerState: 'active',
       ingressEnabled: true,
     })
+
+    await expect(cloudDispatcher.invoke({
+      schema: '2.0',
+      header: {
+        event_id: 'evt-prompt-only', event_type: 'im.message.receive_v1', create_time: String(Date.now()),
+        app_id: DM_OWNER.appId, tenant_key: DM_OWNER.tenantId,
+      },
+      event: {
+        sender: { sender_type: 'user', sender_id: { open_id: DM_OWNER.value } },
+        message: {
+          message_id: 'om_prompt_only', chat_id: DM_CHAT_ID, chat_type: 'p2p', message_type: 'text',
+          content: JSON.stringify({ text: '请简要归纳。' }),
+        },
+      },
+    })).resolves.toMatchObject({ code: 0, msg: 'admitted' })
+    await vi.waitFor(async () => {
+      await linuxIngressCtx.imIngress.dispatchPending()
+      expect(dmPrompts[0]).toContain('简明回答私聊提问。')
+    })
+    expect(dmPrompts[0]).toContain('请简要归纳。')
+    expect(dmPrompts[0]).toContain('readable-files:none')
+    expect(dmPrompts[0]).not.toContain('DM-only guidelines')
 
     // Local Desktop MUST stay blocked for BOTH setEnabled AND beginPairing despite empty routes/activeChallenges!
     await expect(invoke('setEnabled', { channel: 'feishu', enabled: true })).rejects.toMatchObject({

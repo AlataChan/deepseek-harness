@@ -1023,13 +1023,16 @@ export class CloudPublishStore {
     if (!registry) {
       throw new RemoteError('desktopIm/cloud-assistants-unavailable', 'Assistant registry service is unavailable on this Desktop Host', {})
     }
-    if (!isAbsolute(input.workspaceDir)) {
-      throw new RemoteError('desktopIm/cloud-invalid-input', 'Select an absolute local workspace folder', {})
-    }
-    const workspaceCanonical = await realpath(input.workspaceDir)
-    const info = await stat(workspaceCanonical)
-    if (!info.isDirectory() || (process.getuid && info.uid !== process.getuid())) {
-      throw new RemoteError('desktopIm/cloud-invalid-input', 'Select a local workspace folder owned by this desktop user', {})
+    let workspaceCanonical = ''
+    if (input.selectedRelativePaths.length > 0) {
+      if (!isAbsolute(input.workspaceDir)) {
+        throw new RemoteError('desktopIm/cloud-invalid-input', 'Select an absolute local workspace folder', {})
+      }
+      workspaceCanonical = await realpath(input.workspaceDir)
+      const info = await stat(workspaceCanonical)
+      if (!info.isDirectory() || (process.getuid && info.uid !== process.getuid())) {
+        throw new RemoteError('desktopIm/cloud-invalid-input', 'Select a local workspace folder owned by this desktop user', {})
+      }
     }
 
     const liveInventory = this.state.lastCapabilities
@@ -1736,6 +1739,9 @@ export class CloudPublishStore {
       indexReviewedFileEvidence(input.selectedRelativePaths, input.reviewedFiles)
       const { client, deviceToken } = await this.requireEnrolledDeviceLocked()
       const { derived } = await this.deriveFromLocalAuthoringLocked(input)
+      if (input.expectedManifestDigest !== undefined && input.expectedManifestDigest !== derived.validation.manifestDigest) {
+        throw new RemoteError('desktopIm/cloud-reviewed-files-mismatch', 'The release changed after review. Review the current release before submitting.', {})
+      }
       const verifiedFiles = verifyReviewedFilesAgainstDerivedPayload(
         input.selectedRelativePaths,
         input.reviewedFiles,
@@ -2092,7 +2098,11 @@ function verifyReviewedFilesAgainstDerivedPayload(
   reviewedFiles: readonly CloudReviewedFileEvidence[],
   derived: DerivedCloudRelease,
 ): ReadonlyMap<string, Buffer> {
-  const reviewedByPath = indexReviewedFileEvidence(selectedRelativePaths, reviewedFiles)
+  const reviewedByPath = new Map(indexReviewedFileEvidence(selectedRelativePaths, reviewedFiles))
+  if (selectedRelativePaths.length === 0 && derived.generatedInstructions !== undefined) {
+    const { relativePath, bytes, sha256 } = derived.generatedInstructions
+    reviewedByPath.set(relativePath, { relativePath, bytes, sha256 })
+  }
 
   for (const relPath of derived.files.keys()) {
     if (!reviewedByPath.has(relPath)) {

@@ -295,6 +295,9 @@ export const NEVER_MERGE: readonly NeverMergeEntry[] = [
 
 /** Upstream files the fork edits. Phase 3 works the `B` rows down to zero. */
 export const PATCHES: readonly PatchEntry[] = [
+  { path: 'packages/client/ui-workspace/src/client/contract/slots.ts', klass: 'A', reason: 'IM settings share the typed directory interaction used by the installed workspace picker.' },
+  { path: 'packages/client/ui-directory-picker-browse/src/client/index.ts', klass: 'A', reason: 'The browse profile opens its in-app directory chooser for IM settings and cloud attachments.' },
+  { path: 'packages/client/ui-directory-picker-native/src/client/index.ts', klass: 'A', reason: 'The native profile opens its OS directory chooser for IM settings and cloud attachments.' },
   { path: 'packages/experimental/agent-reach/tests/catalog-file.spec.ts', klass: 'A', reason: 'Qualified lazy Agent-Reach reader, dependency installation and artifact acceptance.' },
   { path: 'packages/experimental/agent-reach/tests/installer-protocol.spec.ts', klass: 'A', reason: 'Qualified lazy Agent-Reach reader, dependency installation and artifact acceptance.' },
   { path: 'packages/experimental/agent-reach/tests/runner-files.spec.ts', klass: 'A', reason: 'Qualified lazy Agent-Reach reader, dependency installation and artifact acceptance.' },

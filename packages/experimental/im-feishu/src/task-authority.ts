@@ -4,13 +4,13 @@
  * @module @deepseek-ai/dsh-experimental-im-feishu/task-authority
  */
 import { randomUUID } from 'node:crypto'
-import { mkdir, readFile, rm } from 'node:fs/promises'
+import { mkdir, rm } from 'node:fs/promises'
 import { join } from 'node:path'
 import { z } from 'zod'
 import { defineDomain, domainTable } from '@deepseek-ai/dsh-storage-domain'
 import type { Domain, KvTable } from '@deepseek-ai/dsh-storage-domain'
 import { authorizePrivateTask, parseVerifiedPerson, personKey, TaskAdmissionError, type BoundAssistantRoute, type VerifiedPerson } from './person-identity.ts'
-import { ProjectPublisher, ProjectPublishError, canonicalDraft, confineTaskPath, readSnapshotManifest, type ProjectShare, type PublishedVersion } from './project-publication.ts'
+import { ProjectPublisher, ProjectPublishError, canonicalDraft, readSnapshotGuidelines, type ProjectShare, type PublishedVersion } from './project-publication.ts'
 
 /** Task states. Uncertain means the outcome cannot be established. Interrupted means the task stopped. */
 export const taskStates = ['reserved', 'provisioned', 'running', 'waiting', 'completed', 'failed', 'cancelled', 'interrupted', 'uncertain'] as const
@@ -721,14 +721,7 @@ export class TaskAuthority {
    * @returns The user message body.
    */
   async modelInput(task: TaskRecord, prompt: string): Promise<string> {
-    const manifest = await readSnapshotManifest(task.snapshotPath)
-    const guidelinesFile = manifest?.guidelines ?? this.share.guidelinesFile
-    const guidelinesPath = await confineTaskPath(
-      { snapshotPath: task.snapshotPath, draftPath: task.draftPath },
-      join(task.snapshotPath, guidelinesFile),
-      'read',
-    )
-    const guidelines = await readFile(guidelinesPath, 'utf8')
+    const guidelines = await readSnapshotGuidelines(task, this.share.guidelinesFile)
     return `${prompt}\n\nProject snapshot ${task.snapshotVersion}\nSnapshot root: ${task.snapshotPath}\nPrivate draft: ${task.draftPath}\ntask-${task.taskId}\n${guidelines}`
   }
 

@@ -168,11 +168,19 @@ export interface SavedLinuxConnection {
   readonly serverCertSha256: string
 }
 
+/** Non-secret inputs for a model action on a registered administrator device. */
+export interface CloudModelAction {
+  readonly connection: SavedLinuxConnection
+  readonly action: 'configure' | 'test'
+  readonly model: string
+}
+
 /** Completed native enrollment and ordinary member credential for the companion. */
 export type LinuxEnrollment = z.infer<typeof nativeEnrollmentSchema>
 
 /** Browser-safe client interface to the OS-isolated native administrator broker. */
 export interface NativeAdminBrokerClient {
+  cloudModel(this: void, args: CloudModelAction): Promise<void>
   resumeSavedLinux(this: void, args: SavedLinuxConnection): Promise<LinuxEnrollment>
   disconnectSavedLinux(this: void, args: SavedLinuxConnection): Promise<void>
   pickBootstrapIdentity(this: void): Promise<LinuxBootstrapIdentity | null>
@@ -241,6 +249,7 @@ export interface NativeAdminBrokerClient {
 }
 
 interface RawWindowAdminBroker {
+  cloudModel(args: CloudModelAction): Promise<unknown>
   resumeSavedLinux(args: SavedLinuxConnection): Promise<unknown>
   disconnectSavedLinux(args: SavedLinuxConnection): Promise<unknown>
   pickBootstrapIdentity(): Promise<unknown>
@@ -285,6 +294,11 @@ function unavailableError(): Error {
  */
 export function createWindowNativeAdminBroker(): NativeAdminBrokerClient {
   return {
+    cloudModel: async (args) => {
+      const raw = getRawWindowBroker()
+      if (!raw) throw unavailableError()
+      z.object({ tested: z.literal(true), model: z.literal(args.model) }).parse(await raw.cloudModel(args))
+    },
     resumeSavedLinux: async (args) => {
       const raw = getRawWindowBroker()
       if (!raw) throw unavailableError()

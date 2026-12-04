@@ -34,6 +34,7 @@ import type {
 } from './native-broker.ts'
 import type { ImLocaleKey } from './locales.ts'
 import css from './ImSettings.module.css'
+import { CloudModelSettings } from './CloudModelSettings.tsx'
 import { LinuxServerSetup } from './LinuxServerSetup.tsx'
 
 type Translation = (key: ImLocaleKey) => string
@@ -323,6 +324,10 @@ export function CloudOrgOnboardingSection({
 
   return (
     <div className={css.panel} data-testid="cloud-org-onboarding-panel">
+      {adminSession && isolated && savedLinux && (
+        <CloudModelSettings connection={savedLinux} routes={orgStatus?.capabilities?.availableModelRoutes ?? []}
+          broker={broker} t={t} busy={busy} run={run} onSuccess={setNotice} />
+      )}
       {adminSession && isolated && effectiveCaPem && effectiveCertPin && (
         <div className={css.manualSection} data-testid="cloud-admin-invite-controls">
           <h4>{t('cloudAdminCreateInviteTitle')}</h4>

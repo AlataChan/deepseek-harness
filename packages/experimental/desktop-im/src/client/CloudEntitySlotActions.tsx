@@ -10,6 +10,7 @@
  */
 
 import { useEffect, useState } from 'react'
+import { Button } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
 import type {
   CloudOrgConnectionSummary,
@@ -245,14 +246,14 @@ function CloudPublishEntityEntry({
           {t('cloudSlotBadgePublishedNoFeishu')}
         </span>
       )}
-      <button
+      <Button variant="primary"
         type="button"
         disabled={saving}
         data-testid={testId}
         onClick={() => void handlePublishClick()}
       >
         {buttonLabel}
-      </button>
+      </Button>
       {draftSavedNotice && (
         <span className={css.hint} role="status" data-testid="cloud-slot-draft-saved">
           {t('cloudSlotDraftSaved')}

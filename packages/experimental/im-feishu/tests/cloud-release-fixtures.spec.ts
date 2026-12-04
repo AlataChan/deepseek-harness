@@ -21,6 +21,8 @@ import {
   type AuthoredStandingTeamLike,
   type AuthoredTeamSeatLike,
 } from '../src/cloud-release.ts'
+import { resolvePublishedSeatAllowedTools } from '../src/cloud-deployment-store.ts'
+import { PRIVATE_PILOT_TOOLS } from '../src/task-tool-gate.ts'
 import { STANDING_TEAM_DEFINITIONS, SUPPORTED_STANDING_TEAM_IDS } from '../src/dispatch-target.ts'
 
 const tempDirs: string[] = []
@@ -117,7 +119,7 @@ describe('Milestone A · paired Desktop-to-Linux release specification fixtures'
     const serialized = JSON.stringify(derived.manifest)
     expect(serialized).not.toContain(workspace)
     expect(detectForbiddenManifestFields(derived.manifest)).toEqual([])
-    expect(derived.manifest.manifestVersion).toBe(CLOUD_RELEASE_MANIFEST_VERSION)
+    expect(derived.manifest.manifestVersion).toBe(1)
     expect(derived.manifest.protocolVersion).toBe(CLOUD_PUBLISH_PROTOCOL_VERSION)
     expect(derived.manifest.dispatchTarget).toEqual({ kind: 'agent', assistantId: 'emp-analyst' })
     expect(derived.validation.ok).toBe(true)
@@ -135,6 +137,47 @@ describe('Milestone A · paired Desktop-to-Linux release specification fixtures'
     expect(linuxReport.checkedBy).toBe('linux-runtime')
     expect(linuxReport.manifestDigest).toBe(derived.validation.manifestDigest)
     expect(linuxReport.resolvedDispatchTarget).toEqual({ kind: 'agent', assistantId: 'emp-analyst' })
+  })
+
+  it('publishes instructions alone with v2 and supplies private derived instructions to v1 servers', async () => {
+    const inventory = makeInventory()
+    const profile = { ...VALID_EMPLOYEE, instructions: 'Answer the question concisely.' }
+    const input = {
+      source: { kind: 'employee' as const, profile },
+      tenantId: 'tenant-a', projectCode: 'proj-alpha',
+      workspaceDir: '/nonexistent/not-accessed', selectedRelativePaths: [], guidelinesFile: '',
+      defaultModelRoute: { provider: 'deepseek-official', model: 'deepseek-chat' },
+      defaultModelCredentialRef: 'cred-deepseek-prod', inventory,
+    }
+    const release = await deriveCloudReleaseFromLocalAuthoring(input)
+    expect(release.validation.ok).toBe(true)
+    expect(release.manifest).toMatchObject({ manifestVersion: CLOUD_RELEASE_MANIFEST_VERSION, files: [], guidelinesFile: '' })
+    expect(release.files.size).toBe(0)
+    const options = { checkedBy: 'linux-runtime' as const, inventory, stagedFiles: release.files }
+    expect(validateCloudReleaseManifest(release.manifest, options).ok).toBe(true)
+    for (const policy of [{ groupReadable: true }, { groupDeliveryPolicy: 'approved_snapshot_to_group' as const }]) {
+      const unsafe = { ...release.manifest, desiredAudience: { ...release.manifest.desiredAudience, ...policy } }
+      expect(validateCloudReleaseManifest(unsafe, options).issues).toContainEqual(expect.objectContaining({ code: 'GROUP_READABLE_GUIDELINES_REQUIRED' }))
+    }
+    expect(validateCloudReleaseManifest({ ...release.manifest, manifestVersion: 1 }, options).ok).toBe(false)
+    const oldInventory = { ...inventory, manifestVersions: [1] }
+    const compatible = await deriveCloudReleaseFromLocalAuthoring({ ...input, inventory: oldInventory })
+    expect(compatible.validation.ok).toBe(true)
+    expect(compatible.manifest.manifestVersion).toBe(1)
+    expect([...compatible.files.keys()]).toEqual([compatible.manifest.guidelinesFile])
+    expect(compatible.files.get(compatible.manifest.guidelinesFile)?.toString()).toContain(profile.instructions)
+    expect(compatible.manifest.files[0]?.groupReadable).toBe(false)
+    const oldLinux = validateCloudReleaseManifest(compatible.manifest, {
+      ...options, inventory: oldInventory, stagedFiles: compatible.files,
+    })
+    expect(oldLinux.ok).toBe(true)
+    const trimmed = await deriveCloudReleaseFromLocalAuthoring({
+      ...input, inventory: oldInventory, stripLocalOnlyCapabilities: true,
+      source: { kind: 'employee', profile: { ...profile, capabilities: { allowedTools: ['desktop-operation'] } } },
+    })
+    expect(trimmed.validation.ok).toBe(true)
+    expect(trimmed.manifest.seats[0]).toMatchObject({ requiredTools: [], disallowedTools: [...PRIVATE_PILOT_TOOLS] })
+    expect([...resolvePublishedSeatAllowedTools(trimmed.manifest.seats[0]!, 'private')]).toEqual([])
   })
 
   it('derives and validates every supported standing-team roster (document, case, comms) with exact seat mappings', async () => {

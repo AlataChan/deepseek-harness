@@ -75,7 +75,7 @@ import * as runtimePlugin from '@deepseek-ai/dsh-experimental-im-feishu/runtime'
 | [`src/group-dm-routing.ts`](src/group-dm-routing.ts) | 持久化 `im_group_dm_routing` 分发记录与已观测群列表，按 `im_private_dm_bindings` 发送前重验、有界群状态通知与不确定暂停 |
 | [`src/first-dm-pairing.ts`](src/first-dm-pairing.ts) | 经认证的首条私聊仅配对自助绑定与持久化项目管理员访问审批 |
 | [`src/approval-context.ts`](src/approval-context.ts) | 轮次作用域的原生与 PTC 工具审批上下文解析，遇畸变或已结算调用时安全失败 |
-| [`src/cloud-release.ts`](src/cloud-release.ts) | 版本化可移植发布清单推导、仅本机能力分类以及桌面端与 Linux 端独立校验 |
+| [`src/cloud-release.ts`](src/cloud-release.ts) | 版本化可移植发布清单推导、仅本机能力分类以及桌面端与 Linux 端独立校验。仅发布员工或团队指令时无需选择工作目录。v2 清单的文件列表为空。连接 v1 服务时，桌面端用已发布的席位指令生成一份私有规范文件。群内可读的版本需要用户批准资料，并允许群成员读取规范文件。 |
 | [`src/cloud-deployment-store.ts`](src/cloud-deployment-store.ts) | 单写者 `im_cloud_deployment` v2 SQLite 存储，负责 v1→v2 单调退役旧令牌、无飞书首台设备与成员邀请注册、SSH 验证 `AdminSession` 换取、持久化上线申请与提醒记录、CAS 激活回滚、投递版本固定与飞书群引导绑定挑战 |
 | [`src/admin-register.ts`](src/admin-register.ts) | 宿主独有的每租户管理员登记册（`/etc/dsh-im/tenants/<slug>/admin-register.json`），提供最后一名管理员保护、实时 SSH 授权判定与同步租户撤销围栏 |
 | [`src/admin-tls.ts`](src/admin-tls.ts) | 独立 TLS 1.3 常驻管理服务，强制实时宿主机管理员授权、短效 `AdminSession` 与跨 UID 入口专职飞书私信派发，拒绝旧版持有者令牌、成员凭证与浏览器 Cookie |

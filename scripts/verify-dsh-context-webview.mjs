@@ -221,7 +221,7 @@ try {
     assert.equal(off.application, 'applied')
     await page.waitForFunction(() => !window.__nativeModules.entries.loader.ctx.get('slots').entries('conversation.view').some(row => ['context', 'fleet'].includes(row.options.id)))
   }
-  await verifyDesktopImSection(page, remote)
+  await verifyDesktopImSection(page, remote, workspace)
   const uploadWorkspace = await remote('workspace/create', { request: { path: workspace } })
   const uploadSession = await remote('session/create', { request: { workspaceId: uploadWorkspace.workspace.workspaceId } })
   await page.evaluate(id => window.__nativeModules.entries.loader.ctx.get('uiWorkspace').openSession(id), uploadSession.sessionId)

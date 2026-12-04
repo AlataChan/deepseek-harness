@@ -121,6 +121,7 @@ export interface DesktopAdminBrokerBridge {
   /** Inspect a pinned Linux host and verify its organization service. */
   discoverLinux(args: Record<string, unknown>): Promise<unknown>
   /** Renew the saved organization's Secure Enclave device session. */
+  cloudModel(args: Record<string, unknown>): Promise<unknown>
   resumeSavedLinux(args: Record<string, unknown>): Promise<unknown>
   /** Stop automatic connection to an organization after leaving it. */
   disconnectSavedLinux(args: Record<string, unknown>): Promise<void>
@@ -530,6 +531,7 @@ async function finishDesktopClient(
     adminApiRequest: (args: Record<string, unknown>) => options.port.invoke('admin_broker_admin_api', { args }),
     pickBootstrapIdentity: () => options.port.invoke('admin_broker_pick_bootstrap_identity'),
     discoverLinux: (args: Record<string, unknown>) => options.port.invoke('admin_broker_discover_linux', { args }),
+    cloudModel: args => options.port.invoke('admin_broker_cloud_model', { args }),
     resumeSavedLinux: args => options.port.invoke('admin_broker_resume_saved_linux', { args }),
     disconnectSavedLinux: async (args) => { await options.port.invoke('admin_broker_disconnect_saved_linux', { args }) },
     enrollLinux: ({ connectionId }) => options.port.invoke('admin_broker_enroll_linux', { connectionId }),

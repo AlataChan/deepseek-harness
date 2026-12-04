@@ -18,6 +18,12 @@ import { zh, en, type ImLocaleKey } from '../src/client/locales.ts'
 import type { NativeAdminBrokerClient } from '../src/client/native-broker.ts'
 import type {
   CloudOrgConnectionSummary,
+  CloudInspectResult,
+  CloudGroupChallengeClient,
+  CloudPreflightInput,
+  CloudPublicationRequestSubmitInput,
+  CloudPreflightResult,
+  CloudValidationReportClient,
   CloudPublicationRequestClient,
   PublishCandidate,
   ResidentAdminStatus,
@@ -161,6 +167,7 @@ function makeFixture(options: { isolated?: boolean; withSession?: boolean } = {}
   }))
 
   const broker: NativeAdminBrokerClient = {
+    cloudModel: vi.fn(async () => {}),
     resumeSavedLinux: vi.fn(async () => { throw new Error('No saved connection') }),
     disconnectSavedLinux: vi.fn(async () => undefined),
     pickBootstrapIdentity: vi.fn(async () => ({ keyId: 'selected-key', name: 'organization.pem' })),
@@ -218,7 +225,36 @@ function makeFixture(options: { isolated?: boolean; withSession?: boolean } = {}
     }],
   }]
 
-  const submitSpy = vi.fn(async () => ({
+  const linuxValidation: CloudValidationReportClient = {
+    ok: true,
+    checkedBy: 'linux-runtime' as const,
+    protocolVersion: 1,
+    manifestDigest: SHA_A,
+    resolvedDispatchTarget: { kind: 'agent' as const, assistantId: 'emp-river' },
+    issues: [],
+    seatSummaries: [],
+    includedFiles: [{ relativePath: 'guidelines.md', bytes: 64, sha256: SHA_B, groupReadable: false }],
+    totalBytes: 64,
+  }
+  const desktopPreflight = { ...linuxValidation, checkedBy: 'desktop-preflight' as const }
+  const preflight = vi.fn(async (input: CloudPreflightInput): Promise<CloudPreflightResult> => ({
+    manifest: {
+      manifestVersion: 1, protocolVersion: 1, tenantId: capabilities.tenantId, projectCode: input.projectCode,
+      sourceKind: 'employee', guidelinesFile: input.guidelinesFile ?? '',
+      dispatchTarget: { kind: 'agent', assistantId: 'emp-river' },
+      target: { id: 'emp-river', name: '巡河专员', sourceRevision: 1 },
+      seats: [{
+        seatId: 'lead', sourceProfileId: 'emp-river', role: 'lead', name: '巡河专员', responsibility: '整理巡河记录',
+        prompt: '整理巡河记录', modelRoute: capabilities.availableModelRoutes[0], modelCredentialRef: 'cred-deepseek-eco',
+        requiredTools: [], requiredSkills: [],
+      }], files: [], desiredAudience: {
+        dmMode: 'verified_grant_only', groupReadable: false, groupDeliveryPolicy: 'dm_only', approvers: [], readers: [],
+      },
+    },
+    validation: desktopPreflight, remediatedItems: [], inventorySource: 'live-linux',
+  }))
+  const validateOnServer = vi.fn(async (_input: CloudPreflightInput) => ({ desktopPreflight, linuxValidation }))
+  const submitSpy = vi.fn(async (_input: CloudPublicationRequestSubmitInput) => ({
     request: currentReq,
     revision: {
       revisionId: 'rev-1',
@@ -239,17 +275,7 @@ function makeFixture(options: { isolated?: boolean; withSession?: boolean } = {}
       lastActivationRequestId: null,
       lastError: null,
     },
-    validation: {
-      ok: true,
-      checkedBy: 'linux-runtime' as const,
-      protocolVersion: 1,
-      manifestDigest: SHA_A,
-      resolvedDispatchTarget: { kind: 'agent' as const, assistantId: 'emp-river' },
-      issues: [],
-      seatSummaries: [],
-      includedFiles: [{ relativePath: 'guidelines.md', bytes: 64, sha256: SHA_B, groupReadable: false }],
-      totalBytes: 64,
-    },
+    validation: linuxValidation,
     idempotentReplay: false,
   }))
 
@@ -348,8 +374,8 @@ function makeFixture(options: { isolated?: boolean; withSession?: boolean } = {}
           { relativePath: 'photo.bin', bytes: 512, sha256: null, selectable: false, reason: 'binary_file_not_supported' },
         ],
       })),
-      preflight: vi.fn(async () => { throw new Error('unused') }),
-      validateOnServer: vi.fn(async () => { throw new Error('unused') }),
+      preflight,
+      validateOnServer,
       submitPublicationRequest: submitSpy,
     },
     inbox: {
@@ -365,7 +391,7 @@ function makeFixture(options: { isolated?: boolean; withSession?: boolean } = {}
     },
   }
 
-  return { actions, submitSpy, privilegedSpy, probeHostSpy }
+  return { actions, submitSpy, privilegedSpy, probeHostSpy, preflight, validateOnServer }
 }
 
 describe('Desktop v2 Cloud Onboarding, Interactive File Picker, Audience Guard, and Isolated Approval Inbox UI', () => {
@@ -394,12 +420,18 @@ describe('Desktop v2 Cloud Onboarding, Interactive File Picker, Audience Guard, 
     await waitFor(() => expect(screen.getByTestId('cloud-release-review-form')).toBeTruthy())
 
     // 3. Auto single-choice inventory dropdowns selected; local-only Cua capability warning shown!
-    expect((screen.getByTestId('review-project-select') as HTMLSelectElement).value).toBe('proj-river')
-    expect((screen.getByTestId('review-credential-select') as HTMLSelectElement).value).toBe('cred-deepseek-eco')
+    expect(screen.queryByTestId('review-project-select')).toBeNull()
+    expect(screen.queryByTestId('review-credential-select')).toBeNull()
+    expect(screen.queryByTestId('review-model-select')).toBeNull()
+    fireEvent.click(screen.getByText(zh.cloudStripLocalOnly))
     expect(screen.getByTestId('review-local-only-warning').textContent).toContain('desktop-operation')
 
     // 4. Interactive file picker scans workspace & flags symlinks/binary files!
-    fireEvent.click(screen.getByText(zh.browse))
+    fireEvent.click(screen.getByText(zh.cloudReviewAttachmentFolder))
+    fireEvent.click(screen.getByTestId('review-pick-folder'))
+    await screen.findByText('guidelines.md')
+    expect(screen.queryByTestId('review-upload-preview')).toBeNull()
+    fireEvent.click(screen.getByText('guidelines.md'))
     await waitFor(() => expect(screen.getByTestId('review-upload-preview')).toBeTruthy())
     expect(screen.getByTestId('review-file-picker').textContent).toContain(zh.cloudReviewFileReasonSymlink)
     expect(screen.getByTestId('review-file-picker').textContent).toContain(zh.cloudReviewFileReasonBinary)
@@ -447,6 +479,9 @@ describe('Desktop v2 Cloud Onboarding, Interactive File Picker, Audience Guard, 
     })
     await waitFor(() => expect(screen.getByText(zh.cloudReviewPublishedNoFeishu)).toBeTruthy())
 
+    fireEvent.click(screen.getByTestId('review-connect-feishu-btn'))
+    expect(screen.getByTestId('cloud-tab-feishu').getAttribute('aria-selected')).toBe('true')
+
     // 7. SSH install wizard stops hard on HOST_KEY_MISMATCH!
     fireEvent.click(screen.getByTestId('cloud-tab-install'))
     await waitFor(() => expect(screen.getByTestId('cloud-ssh-install-panel')).toBeTruthy())
@@ -456,6 +491,191 @@ describe('Desktop v2 Cloud Onboarding, Interactive File Picker, Audience Guard, 
     await waitFor(() => expect(probeHostSpy).toHaveBeenCalledWith('192.0.2.55', 22))
     await waitFor(() => expect(screen.getByTestId('ssh-host-key-status').textContent).toContain(zh.cloudAdminSshHostKeyMismatch))
     expect((screen.getByText(zh.cloudSshRunInstall) as HTMLButtonElement).disabled).toBe(true)
+  })
+
+  it('submits the reviewed employee without workspace files, confirms local-only removal and automatically checks both hosts', async () => {
+    const { actions, preflight, validateOnServer, submitSpy } = makeFixture()
+    const org = await actions.org!.getOrgStatus()
+    const review = actions.review!
+    render(<CloudReleaseReviewForm
+      candidates={await actions.listCandidates()} capabilities={org.capabilities}
+      orgStatus={{ ...org, connected: true, authorizedProjects: ['proj-river'] }}
+      actions={review} onSubmitted={vi.fn()} t={key => zh[key]}
+    />)
+
+    expect(screen.getByTestId('review-attachments').hasAttribute('open')).toBe(false)
+    expect(screen.getByRole('combobox', { name: zh.cloudCandidateLabel }).textContent).toContain('巡河专员')
+    expect(screen.getByText(zh.cloudReviewNoLocalFiles)).toBeTruthy()
+    expect(screen.getByRole('checkbox', { name: zh.cloudGroupReadable })).toHaveProperty('disabled', true)
+    const submit = screen.getByTestId('review-submit-request-btn')
+    expect(submit).toHaveProperty('disabled', true)
+    fireEvent.click(screen.getByText(zh.cloudStripLocalOnly))
+    fireEvent.click(submit)
+    await screen.findByTestId('review-submitted-result')
+    expect(review.listWorkspaceFiles).not.toHaveBeenCalled()
+    expect(preflight).toHaveBeenCalledTimes(1)
+    expect(validateOnServer).toHaveBeenCalledWith(preflight.mock.calls[0][0])
+    expect(submitSpy.mock.calls[0][0].submissionRequestId).toEqual(expect.any(String))
+    expect(submitSpy.mock.calls[0][0]).toMatchObject({
+      ...preflight.mock.calls[0][0], expectedManifestDigest: SHA_A, audienceScope: 'narrow',
+      organizationWideConfirmed: false,
+    })
+    expect(preflight.mock.calls[0][0]).toMatchObject({
+      sourceId: 'emp-river', sourceKind: 'employee', selectedRelativePaths: [], reviewedFiles: [],
+      workspaceDir: '', guidelinesFile: '', projectCode: 'proj-river', defaultModelCredentialRef: 'cred-deepseek-eco',
+      defaultModelRoute: { provider: 'deepseek-official', model: 'deepseek-chat' },
+      desiredAudience: { groupReadable: false, groupDeliveryPolicy: 'dm_only' }, stripLocalOnlyCapabilities: true,
+    })
+    expect(submit).toHaveProperty('disabled', true)
+  })
+
+  it('requires genuine inventory choices and stops before submission on local or Linux validation failures', async () => {
+    const { actions, preflight, validateOnServer, submitSpy } = makeFixture()
+    const org = await actions.org!.getOrgStatus()
+    const caps = org.capabilities!
+    const candidates = await actions.listCandidates()
+    const props = {
+      candidates, orgStatus: { ...org, connected: true, authorizedProjects: ['proj-river', 'proj-lake'] },
+      actions: actions.review!, onSubmitted: vi.fn(), t: (key: ImLocaleKey) => en[key],
+    }
+    const { rerender } = render(<CloudReleaseReviewForm {...props} capabilities={{
+      ...caps, authorizedProjects: ['proj-river', 'proj-lake', 'ungranted'], provisionedModelCredentialRefs: ['cred-a', 'cred-b'],
+      availableModelRoutes: [...caps.availableModelRoutes, { provider: 'example', model: 'model-b' }],
+    }} />)
+    fireEvent.click(screen.getByText(en.cloudStripLocalOnly))
+    const submit = screen.getByTestId('review-submit-request-btn')
+    expect(submit).toHaveProperty('disabled', true)
+    expect(screen.queryByRole('option', { name: 'ungranted' })).toBeNull()
+    fireEvent.change(screen.getByTestId('review-project-select'), { target: { value: 'proj-lake' } })
+    fireEvent.change(screen.getByTestId('review-model-select'), { target: { value: 'example::model-b' } })
+    fireEvent.change(screen.getByTestId('review-credential-select'), { target: { value: 'cred-b' } })
+    const issue = { severity: 'error' as const, code: 'invalid_target', message: 'Target unavailable', remediation: 'Refresh the target.' }
+    const localImpl = preflight.getMockImplementation()!
+    preflight.mockImplementationOnce(async (input) => {
+      const result = await localImpl(input)
+      return { ...result, validation: { ...result.validation, ok: false, issues: [issue] } }
+    })
+    fireEvent.click(submit)
+    await screen.findByText(/Refresh the target/)
+    expect(validateOnServer).not.toHaveBeenCalled()
+    expect(submitSpy).not.toHaveBeenCalled()
+    const linuxImpl = validateOnServer.getMockImplementation()!
+    validateOnServer.mockImplementationOnce(async (input) => {
+      const result = await linuxImpl(input)
+      return { ...result, linuxValidation: { ...result.linuxValidation, ok: false, issues: [issue] } }
+    })
+    fireEvent.click(submit)
+    await screen.findByText(en.cloudLinuxValidationFailed)
+    expect(validateOnServer).toHaveBeenCalledWith(expect.objectContaining({
+      projectCode: 'proj-lake', defaultModelRoute: { provider: 'example', model: 'model-b' }, defaultModelCredentialRef: 'cred-b',
+      seatOverrides: { lead: { modelRoute: { provider: 'example', model: 'model-b' } } },
+    }))
+    expect(submitSpy).not.toHaveBeenCalled()
+    rerender(<CloudReleaseReviewForm {...props} capabilities={{ ...caps, provisionedModelCredentialRefs: [] }} />)
+    expect(submit).toHaveProperty('disabled', true)
+    expect(screen.getByText(en.cloudReviewMissingInventory)).toBeTruthy()
+  })
+
+  it('keeps available team seat models and maps unavailable models to the chosen cloud route', async () => {
+    const { actions, preflight } = makeFixture()
+    const [employee] = await actions.listCandidates()
+    const org = await actions.org!.getOrgStatus()
+    const lead = employee.seats[0]
+    const authored = { provider: 'cloud', model: 'authored' }
+    const fallback = { provider: 'cloud', model: 'available' }
+    const team: PublishCandidate = {
+      ...employee, kind: 'standing_team', id: 'document-team', seatCount: 2,
+      seats: [{ ...lead, modelRoute: authored, localOnlyDependencies: [] },
+        { ...lead, seatId: 'writer', role: 'seat', modelRoute: { provider: 'offline', model: 'local' }, localOnlyDependencies: [] }],
+    }
+    render(<CloudReleaseReviewForm candidates={[team]}
+      capabilities={{ ...org.capabilities!, availableModelRoutes: [authored, fallback] }}
+      orgStatus={{ ...org, connected: true, draft: null, authorizedProjects: ['proj-river'] }}
+      actions={actions.review!} onSubmitted={vi.fn()} t={key => en[key]} />)
+    fireEvent.change(screen.getByLabelText(en.cloudReviewTeamFallback), { target: { value: 'cloud::available' } })
+    fireEvent.click(screen.getByTestId('review-submit-request-btn'))
+    await waitFor(() => { expect(preflight).toHaveBeenCalledTimes(1) })
+    expect(preflight.mock.calls[0][0]).toMatchObject({
+      sourceId: team.id, sourceKind: 'standing_team', seatOverrides: {
+        lead: { modelRoute: authored }, writer: { modelRoute: fallback },
+      },
+    })
+  })
+
+  it('uses the registered Mac to inspect and bind a configured bot with local ownership checks and native confirmation', async () => {
+    const { actions, submitSpy } = makeFixture()
+    const broker = actions.broker!
+    const session = (await broker.sessionStatus('tenant-eco'))!
+    const org = { ...(await actions.org!.getOrgStatus()), connected: true, role: 'admin' as const,
+      memberId: session.memberId, deviceId: session.deviceId, organizationName: session.organizationName, draft: null,
+      authorizedProjects: ['proj-river'] }
+    vi.mocked(actions.org!.getOrgStatus).mockResolvedValue(org)
+    const legacy = await actions.getStatus()
+    const { revision } = await submitSpy.getMockImplementation()!({
+      sourceKind: 'employee', sourceId: 'emp-river', workspaceDir: '', selectedRelativePaths: [], reviewedFiles: [],
+      projectCode: 'proj-river', guidelinesFile: '', defaultModelRoute: { provider: 'example', model: 'demo' }, defaultModelCredentialRef: 'cred-a',
+    })
+    const appId = 'cli_river'
+    const snapshot: CloudInspectResult = {
+      tenantId: session.tenantId, capabilities: org.capabilities!,
+      active: { id: 'current', tenantId: session.tenantId, activeRevisionId: revision.revisionId, generation: 1,
+        previousRevisionId: null, previousGeneration: null, pendingActivation: null, releasedFeishuApps: {},
+        updatedAt: revision.createdAt },
+      revisions: [{ ...revision, status: 'active', generation: 1 }], activeChallenges: [], routes: [], auditLog: [],
+      feishuListener: { verification: 'verified', configuredAppId: appId, listenerState: 'stopped', ingressEnabled: false, releasedApps: {} },
+    }
+    const challenge: CloudGroupChallengeClient = {
+      challengeId: 'ce88c843-1d11-499d-a43d-975eead2d134', tenantId: session.tenantId, appId,
+      projectCode: revision.projectCode, targetRevisionId: revision.revisionId, status: 'pending',
+      authorizedSender: { provider: 'feishu', appId, family: 'open_id', tenantId: 'org-a', value: 'ou-admin' },
+      expiresAt: '2099-12-01T00:00:00Z', createdAt: revision.createdAt, capturedChatId: null, capturedAt: null, confirmedAt: null,
+    }
+    const captured = { ...challenge, status: 'captured', capturedChatId: 'oc_group', capturedAt: revision.createdAt }
+    const claim = vi.fn(async () => legacy)
+    const recordRelease = vi.fn(async () => legacy)
+    actions.nativeFeishuOwnership = { claim, recordRelease }
+    vi.mocked(broker.adminApiRequest).mockImplementation(async ({ path }) => {
+      if (path === '/v1/admin/deployments/inspect') return { statusCode: 200, body: snapshot }
+      if (path.endsWith('/begin')) return { statusCode: 200, body: { challenge, code: 'GROUP-012345' } }
+      if (path.endsWith('/status')) return { statusCode: 200, body: { challenge: captured } }
+      throw new Error(path)
+    })
+    vi.mocked(broker.privilegedRequest).mockImplementation(async ({ path }) => {
+      if (path.endsWith('/release')) return { statusCode: 200, body: { appId, released: true, releasedAt: revision.createdAt, listenerStopped: true } }
+      if (path.endsWith('/confirm')) return {
+        statusCode: 200, body: { challenge: { ...captured, status: 'confirmed', confirmedAt: revision.createdAt },
+          route: { routeId: 'r1', tenantId: session.tenantId, appId, projectCode: revision.projectCode, revisionId: revision.revisionId,
+            generation: 1, chatId: captured.capturedChatId, botOpenId: 'ou-bot', recipientPolicy: 'group_notice_and_dm',
+            groupReadable: false, approvers: [], enabled: true, confirmedByTokenId: 'token-1', confirmedAt: revision.createdAt, disabledAt: null } },
+      }
+      throw new Error(path)
+    })
+    render(<ResidentPublishPanel actions={actions} t={key => en[key]} />)
+    await screen.findByTestId('cloud-org-connected-summary')
+    fireEvent.click(screen.getByTestId('cloud-tab-feishu'))
+    await waitFor(() => { expect(screen.getByLabelText(en.cloudBindingAppId)).toHaveProperty('value', appId) })
+    expect(screen.queryByText(en.cloudEndpointTitle)).toBeNull()
+    fireEvent.change(screen.getByLabelText(en.cloudBindingTenantId), { target: { value: 'org-a' } })
+    fireEvent.change(screen.getByLabelText(en.cloudBindingSenderId), { target: { value: 'ou-admin' } })
+    fireEvent.change(screen.getByLabelText(en.cloudBindingBotOpenId), { target: { value: 'ou-bot' } })
+    fireEvent.click(screen.getByText(en.cloudBeginGroupBinding))
+    await screen.findByText('GROUP-012345')
+    expect(claim).toHaveBeenCalledWith(appId)
+    expect(actions.beginGroupBinding).not.toHaveBeenCalled()
+    fireEvent.click(screen.getByText(en.cloudPollGroupBinding))
+    await screen.findByText(captured.capturedChatId)
+    fireEvent.click(screen.getByText(en.cloudConfirmGroupBinding))
+    await waitFor(() => { expect(claim).toHaveBeenCalledTimes(2) })
+    expect(vi.mocked(broker.privilegedRequest).mock.calls[0][0]).toMatchObject({
+      path: '/v1/admin/feishu/group-binding/confirm',
+      body: { challengeId: challenge.challengeId, botOpenId: 'ou-bot', recipientPolicy: 'group_notice_and_dm', groupReadable: false, approvers: [] },
+      confirmation: { action: 'confirm_group_binding', requestId: challenge.challengeId, candidateRevisionId: revision.revisionId },
+    })
+    await waitFor(() => { expect(screen.getByText(en.cloudReleaseOwnership)).toHaveProperty('disabled', false) })
+    fireEvent.click(screen.getByText(en.cloudReleaseOwnership))
+    await waitFor(() => { expect(recordRelease).toHaveBeenCalledWith(appId, {
+      released: true, releasedAt: revision.createdAt, listenerStopped: true,
+    }) })
   })
 
   it('uses the chosen SSH file, discovers the existing organization and opens real invite controls after enrollment', async () => {
@@ -597,6 +817,21 @@ describe('Desktop v2 Cloud Onboarding, Interactive File Picker, Audience Guard, 
     await waitFor(() => expect(broker.disconnectSavedLinux).toHaveBeenCalledExactlyOnceWith(connection))
   })
 
+  it('sends only the route and enrolled server to the native model prompt', async () => {
+    const { actions } = makeFixture()
+    const broker = actions.broker!
+    const base = await actions.org!.getOrgStatus()
+    vi.mocked(actions.org!.getOrgStatus).mockResolvedValue({ ...base, connected: true, role: 'admin', nativeAdminDevice: true, draft: null })
+    render(<ResidentPublishPanel actions={actions} t={key => en[key]} />)
+    fireEvent.click(await screen.findByRole('button', { name: en.cloudModelConfigure }))
+    await screen.findByText(en.cloudModelSaved)
+    const connection = { tenantId: base.tenantId, endpointUrl: base.endpointUrl, serverCertSha256: base.serverCertSha256 }
+    expect(broker.cloudModel).toHaveBeenCalledExactlyOnceWith({ action: 'configure', model: 'deepseek-chat', connection })
+    vi.mocked(broker.cloudModel).mockRejectedValueOnce(new Error('provider_401'))
+    fireEvent.click(screen.getByRole('button', { name: en.cloudModelTest }))
+    await screen.findByText(en.cloudModelInvalidKey)
+  })
+
   it('offers renewal as soon as an open administrator session expires and when returning to a suspended window', async () => {
     const { actions } = makeFixture()
     const broker = actions.broker!
@@ -674,10 +909,7 @@ describe('Desktop v2 Cloud Onboarding, Interactive File Picker, Audience Guard, 
     }) => void) | null = null
     let slowNextDirA = false
 
-    const validateOnServerSpy = vi.fn(async () => {
-      throw new Error('unused')
-    })
-    const submitSpy = vi.fn(async () => {
+    const submitSpy = vi.fn(async (_input: CloudPublicationRequestSubmitInput): Promise<never> => {
       throw new Error('should not upload stale bytes')
     })
     const listFilesSpy = vi.fn(async (dir: string) => {
@@ -700,7 +932,7 @@ describe('Desktop v2 Cloud Onboarding, Interactive File Picker, Audience Guard, 
       }
     })
 
-    const { actions } = makeFixture({ isolated: true, withSession: true })
+    const { actions, preflight, validateOnServer: validateOnServerSpy } = makeFixture({ isolated: true, withSession: true })
     const baseOrg = await actions.org?.getOrgStatus()
     if (!baseOrg) throw new Error('missing base org')
     const orgConnected: CloudOrgConnectionSummary = {
@@ -732,7 +964,7 @@ describe('Desktop v2 Cloud Onboarding, Interactive File Picker, Audience Guard, 
         actions={{
           pickDirectory: vi.fn(async () => '/ws/dir-b'),
           listWorkspaceFiles: listFilesSpy,
-          preflight: vi.fn(async () => { throw new Error('unused') }),
+          preflight,
           validateOnServer: validateOnServerSpy,
           submitPublicationRequest: submitSpy,
         }}
@@ -745,6 +977,8 @@ describe('Desktop v2 Cloud Onboarding, Interactive File Picker, Audience Guard, 
     const submitBtn = screen.getByTestId('review-submit-request-btn') as HTMLButtonElement
     expect(submitBtn.disabled).toBe(true)
     expect(screen.getByTestId('review-scan-required')).toBeTruthy()
+
+    fireEvent.click(screen.getByText(zh.cloudStripLocalOnly))
 
     // 2. Scan Dir A -> preview bound to Dir A (`111111111111`) and Submit enabled.
     fireEvent.click(screen.getByTestId('review-scan-files-btn'))
@@ -777,6 +1011,8 @@ describe('Desktop v2 Cloud Onboarding, Interactive File Picker, Audience Guard, 
     expect(screen.getByTestId('review-file-picker').textContent).toContain('222222222222')
     expect(screen.getByTestId('review-file-picker').textContent).not.toContain('111111111111')
 
+    fireEvent.click(screen.getByText('guidelines.md'))
+
     // 5. Mutate Dir B `guidelines.md` bytes BEFORE Submit -> refuses stale upload, refreshes preview!
     dirBHash = SHA_DIR_B_MUTATED
     fireEvent.click(submitBtn)
@@ -806,9 +1042,9 @@ describe('Desktop v2 Cloud Onboarding, Interactive File Picker, Audience Guard, 
       dirBHash = SHA_DIR_B_VALIDATE_RACE
       throw new CloudReviewedFilesMismatchError('Reviewed file guidelines.md changed since preview')
     })
-    fireEvent.click(screen.getByText(zh.cloudValidateLinux))
-    await waitFor(() => { expect(validateOnServerSpy).toHaveBeenCalledTimes(1) })
-    expect(validateOnServerSpy.mock.calls[0]?.[0]).toMatchObject({
+    fireEvent.click(submitBtn)
+    await waitFor(() => { expect(validateOnServerSpy).toHaveBeenCalledTimes(2) })
+    expect(validateOnServerSpy.mock.calls[1]?.[0]).toMatchObject({
       workspaceDir: '/ws/dir-b',
       selectedRelativePaths: ['guidelines.md'],
       reviewedFiles: [{ relativePath: 'guidelines.md', bytes: 240, sha256: SHA_DIR_B_RACE }],
@@ -901,6 +1137,7 @@ describe('Desktop v2 Cloud Onboarding, Interactive File Picker, Audience Guard, 
     await waitFor(() => expect(invalidatedSpy).toHaveBeenCalledTimes(1))
     expect(screen.getByRole('alert').textContent).toContain(zh.cloudInboxSessionExpiredNote)
 
+    expect(brokerPrivileged.mock.calls[0]?.[0].body).not.toHaveProperty('enableIngress')
     // 3. Re-verified Activate -> `/v1/org/requests/activate` with `activate_revision` confirmation -> `activated`!
     fireEvent.click(screen.getByTestId('cloud-inbox-activate-approved-btn'))
     await waitFor(() => expect(screen.getByTestId('cloud-inbox-rollback-btn')).toBeTruthy())
@@ -915,6 +1152,7 @@ describe('Desktop v2 Cloud Onboarding, Interactive File Picker, Audience Guard, 
         manifestDigest: SHA_A,
       },
     })
+    expect(brokerPrivileged.mock.calls[2]?.[0].body).not.toHaveProperty('enableIngress')
     expect(screen.getByText(zh.cloudReviewPublishedNoFeishu)).toBeTruthy()
   })
 

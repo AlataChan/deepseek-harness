@@ -8,6 +8,7 @@
  * @module @deepseek-ai/dsh-experimental-desktop-im/client/CloudReleaseReviewForm
  */
 
+import { randomUUID } from '@deepseek-ai/dsh-util-crypto'
 import { useEffect, useRef, useState } from 'react'
 import type {
   CloudAudienceScope,
@@ -82,6 +83,7 @@ export function CloudReleaseReviewForm({
   orgStatus,
   actions,
   onSubmitted,
+  onConnect,
   t,
 }: {
   candidates: readonly PublishCandidate[]
@@ -89,6 +91,7 @@ export function CloudReleaseReviewForm({
   orgStatus: CloudOrgConnectionSummary | null
   actions: CloudReleaseReviewActions
   onSubmitted: (result: CloudPublicationRequestSubmitResult) => void
+  onConnect?: () => void
   t: Translation
 }) {
   const initialDraftKey = orgStatus?.draft ? `${orgStatus.draft.sourceKind}:${orgStatus.draft.sourceId}` : ''
@@ -101,17 +104,23 @@ export function CloudReleaseReviewForm({
   const scanGenRef = useRef(0)
   const appliedDraftRef = useRef<string | null>(null)
 
-  const projects = capabilities?.authorizedProjects ?? orgStatus?.authorizedProjects ?? []
-  const modelRoutes = capabilities?.availableModelRoutes ?? []
-  const credRefs = capabilities?.provisionedModelCredentialRefs ?? []
-
-  const [projectCode, setProjectCode] = useState(projects.length === 1 ? (projects[0] ?? '') : '')
-  const [selectedModelKey, setSelectedModelKey] = useState(
-    modelRoutes.length === 1 && modelRoutes[0] ? `${modelRoutes[0].provider}::${modelRoutes[0].model}` : '',
+  const inventory = capabilities ?? orgStatus?.capabilities
+  const projects = (inventory?.authorizedProjects ?? []).filter(project =>
+    orgStatus?.authorizedProjects.includes(project),
   )
-  const [modelCredentialRef, setModelCredentialRef] = useState(credRefs.length === 1 ? (credRefs[0] ?? '') : '')
-
-  const [stripLocalOnly, setStripLocalOnly] = useState(true)
+  const modelRoutes = inventory?.availableModelRoutes ?? []
+  const credRefs = inventory?.provisionedModelCredentialRefs ?? []
+  const [chosenProject, setProjectCode] = useState('')
+  const [chosenModel, setSelectedModelKey] = useState('')
+  const [chosenCredential, setModelCredentialRef] = useState('')
+  const projectCode = projects.length === 1 ? (projects[0] ?? '') : projects.includes(chosenProject) ? chosenProject : ''
+  const resolvedRoute = modelRoutes.length === 1 ? modelRoutes[0] : modelRoutes.find(route =>
+    `${route.provider}::${route.model}` === chosenModel,
+  )
+  const selectedModelKey = resolvedRoute ? `${resolvedRoute.provider}::${resolvedRoute.model}` : ''
+  const modelCredentialRef = credRefs.length === 1 ? (credRefs[0] ?? '') : credRefs.includes(chosenCredential) ? chosenCredential : ''
+  const [approvedRemoval, setApprovedRemoval] = useState('')
+  const retrySubmission = useRef<{ intent: string; id: string } | null>(null)
   const [audienceScope, setAudienceScope] = useState<CloudAudienceScope>(orgStatus?.draft?.audienceScope ?? 'narrow')
   const [orgWideConfirmed, setOrgWideConfirmed] = useState(false)
   const [groupReadable, setGroupReadable] = useState(false)
@@ -122,15 +131,6 @@ export function CloudReleaseReviewForm({
   const [busy, setBusy] = useState(false)
   const [scanning, setScanning] = useState(false)
   const [errorMsg, setErrorMsg] = useState<string | null>(null)
-
-  // Automatic single-choice inventory selection whenever Linux capabilities arrive or update.
-  useEffect(() => {
-    if (projects.length === 1 && projects[0] && !projectCode) setProjectCode(projects[0])
-    if (modelRoutes.length === 1 && modelRoutes[0] && !selectedModelKey) {
-      setSelectedModelKey(`${modelRoutes[0].provider}::${modelRoutes[0].model}`)
-    }
-    if (credRefs.length === 1 && credRefs[0] && !modelCredentialRef) setModelCredentialRef(credRefs[0])
-  }, [projects, modelRoutes, credRefs, projectCode, selectedModelKey, modelCredentialRef])
 
   useEffect(() => {
     if (!selectedKey && candidates[0]) {
@@ -150,11 +150,11 @@ export function CloudReleaseReviewForm({
     setSelectedKey(`${draft.sourceKind}:${draft.sourceId}`)
     if (draft.audienceScope) {
       setAudienceScope(draft.audienceScope)
-      if (draft.audienceScope !== 'organization_wide') setOrgWideConfirmed(false)
     }
-    if (draft.workspaceDir) {
-      setWorkspaceDir(draft.workspaceDir)
-    }
+    setOrgWideConfirmed(false)
+    setApprovedRemoval('')
+    setGroupReadable(false)
+    setWorkspaceDir(draft.workspaceDir ?? '')
     setScannedWorkspaceDir(null)
     setScannedFiles([])
     setSelectedPaths([])
@@ -163,11 +163,13 @@ export function CloudReleaseReviewForm({
     setSubmittedResult(null)
   }, [orgStatus?.draft])
 
-  const selectedCandidate = candidates.find(item => `${item.kind}:${item.id}` === selectedKey) ?? candidates[0] ?? null
+  const selectedCandidate = candidates.find(item => `${item.kind}:${item.id}` === selectedKey) ?? null
   const localOnlyDeps = selectedCandidate
     ? Array.from(new Set(selectedCandidate.seats.flatMap(seat => seat.localOnlyDependencies)))
     : []
 
+  const removalKey = JSON.stringify([selectedKey, selectedCandidate?.revision, localOnlyDeps])
+  const stripLocalOnly = localOnlyDeps.length > 0 && approvedRemoval === removalKey
   const normalizedWorkspaceDir = workspaceDir.trim()
   const scanMatchesWorkspace = Boolean(
     normalizedWorkspaceDir && scannedWorkspaceDir && scannedWorkspaceDir === normalizedWorkspaceDir,
@@ -177,12 +179,11 @@ export function CloudReleaseReviewForm({
     ? scannedFiles.filter(f => f.selectable && selectedPathSet.has(f.relativePath))
     : []
   const totalSelectedBytes = selectedFileRecords.reduce((acc, f) => acc + f.bytes, 0)
-  const previewBound = Boolean(
+  const previewBound = !normalizedWorkspaceDir || (
     scanMatchesWorkspace
-    && selectedPaths.length > 0
     && selectedPathSet.size === selectedPaths.length
     && selectedFileRecords.length === selectedPaths.length
-    && selectedFileRecords.every(f => f.selectable && typeof f.sha256 === 'string' && f.sha256.length === 64),
+    && selectedFileRecords.every(f => f.selectable && typeof f.sha256 === 'string' && f.sha256.length === 64)
   )
 
   const invalidateReviewChecks = () => {
@@ -201,12 +202,6 @@ export function CloudReleaseReviewForm({
     invalidateReviewChecks()
     setErrorMsg(null)
   }
-
-  const resolvedRoute = (() => {
-    const [provider, model] = selectedModelKey.split('::')
-    if (provider && model) return { provider, model }
-    return modelRoutes[0] ?? { provider: 'deepseek-official', model: 'deepseek-chat' }
-  })()
 
   const run = async (work: () => Promise<void>) => {
     setBusy(true)
@@ -239,13 +234,8 @@ export function CloudReleaseReviewForm({
       setScannedFiles(res.files)
       const selectablePaths = res.files.filter(f => f.selectable).map(f => f.relativePath)
       const preferredValid = Array.from(new Set((preferredPaths ?? []).filter(p => selectablePaths.includes(p))))
-      const nextSelected = preferredValid.length > 0
-        ? preferredValid
-        : selectablePaths.includes('guidelines.md')
-          ? ['guidelines.md']
-          : selectablePaths.slice(0, 1)
-      setSelectedPaths(nextSelected)
-      if (nextSelected[0]) setGuidelinesFile(nextSelected[0])
+      setSelectedPaths(preferredValid)
+      if (preferredValid[0]) setGuidelinesFile(preferredValid[0])
       invalidateReviewChecks()
     } catch (error) {
       if (scanGenRef.current !== myGen) return
@@ -270,7 +260,7 @@ export function CloudReleaseReviewForm({
   }
 
   const buildReviewedFiles = (): CloudReviewedFileEvidence[] => {
-    if (!previewBound || !scannedWorkspaceDir) throw new Error(t('cloudReviewScanRequired'))
+    if (!previewBound) throw new Error(t('cloudReviewScanRequired'))
     const byPath = new Map(selectedFileRecords.map(f => [f.relativePath, f]))
     return selectedPaths.map((relativePath) => {
       const record = byPath.get(relativePath)
@@ -287,24 +277,32 @@ export function CloudReleaseReviewForm({
 
   const buildPreflightInput = (): CloudPreflightInput & { reviewedFiles: CloudReviewedFileEvidence[] } => {
     if (!selectedCandidate) throw new Error(t('cloudCandidateEmpty'))
-    if (!previewBound || !scannedWorkspaceDir) throw new Error(t('cloudReviewScanRequired'))
+    if (!previewBound) throw new Error(t('cloudReviewScanRequired'))
+    if (!resolvedRoute) throw new Error(t('cloudReviewMissingInventory'))
+    const shareFiles = selectedPaths.length > 0 && groupReadable
     const reviewedFiles = buildReviewedFiles()
     return {
       sourceKind: selectedCandidate.kind,
       sourceId: selectedCandidate.id,
-      workspaceDir: scannedWorkspaceDir,
+      workspaceDir: selectedPaths.length ? normalizedWorkspaceDir : '',
       selectedRelativePaths: [...selectedPaths],
       reviewedFiles,
-      ...(groupReadable ? { groupReadablePaths: [...selectedPaths] } : {}),
-      guidelinesFile: guidelinesFile.trim() || selectedPaths[0] || 'guidelines.md',
+      ...(shareFiles ? { groupReadablePaths: [...selectedPaths] } : {}),
+      guidelinesFile: selectedPaths.length ? guidelinesFile : '',
       projectCode: projectCode.trim(),
       defaultModelRoute: resolvedRoute,
+      seatOverrides: Object.fromEntries(selectedCandidate.seats.map((seat) => {
+        const authoredRoute = selectedCandidate.kind === 'standing_team' && modelRoutes.find(route =>
+          route.provider === seat.modelRoute?.provider && route.model === seat.modelRoute.model,
+        )
+        return [seat.seatId, { modelRoute: authoredRoute || resolvedRoute }]
+      })),
       defaultModelCredentialRef: modelCredentialRef.trim(),
       stripLocalOnlyCapabilities: stripLocalOnly,
       desiredAudience: {
         dmMode: 'verified_grant_only',
-        groupReadable,
-        groupDeliveryPolicy: groupReadable ? 'group_notice_and_dm' : 'dm_only',
+        groupReadable: shareFiles,
+        groupDeliveryPolicy: shareFiles ? 'group_notice_and_dm' : 'dm_only',
       },
     }
   }
@@ -334,29 +332,46 @@ export function CloudReleaseReviewForm({
   }
 
   const handleSubmit = () => run(async () => {
-    if (!previewBound || !scannedWorkspaceDir) {
-      throw new Error(t('cloudReviewScanRequired'))
-    }
+    invalidateReviewChecks()
     const submitGen = scanGenRef.current
     const reviewedInput = buildPreflightInput()
-    const reviewedByPath = new Map(reviewedInput.reviewedFiles.map(f => [f.relativePath, f]))
-    const fresh = await actions.listWorkspaceFiles(reviewedInput.workspaceDir)
-    if (scanGenRef.current !== submitGen) return
-    const freshDir = fresh.workspaceDir.trim()
-    const freshByPath = new Map(fresh.files.map(f => [f.relativePath, f]))
-    const changed = freshDir !== reviewedInput.workspaceDir
-      || reviewedInput.selectedRelativePaths.some((relPath) => {
-        const expected = reviewedByPath.get(relPath)
-        const current = freshByPath.get(relPath)
-        return !expected || !current || !current.selectable || current.bytes !== expected.bytes || current.sha256 !== expected.sha256
-      })
-    if (changed) {
-      applyRefreshedScan(fresh)
-      throw new Error(t('cloudReviewFilesChangedRescan'))
+    if (reviewedInput.reviewedFiles.length > 0) {
+      const reviewedByPath = new Map(reviewedInput.reviewedFiles.map(f => [f.relativePath, f]))
+      const fresh = await actions.listWorkspaceFiles(reviewedInput.workspaceDir)
+      if (scanGenRef.current !== submitGen) return
+      const freshDir = fresh.workspaceDir.trim()
+      const freshByPath = new Map(fresh.files.map(f => [f.relativePath, f]))
+      const changed = freshDir !== reviewedInput.workspaceDir
+        || reviewedInput.selectedRelativePaths.some((relPath) => {
+          const expected = reviewedByPath.get(relPath)
+          const current = freshByPath.get(relPath)
+          return !expected || !current || !current.selectable || current.bytes !== expected.bytes || current.sha256 !== expected.sha256
+        })
+      if (changed) {
+        applyRefreshedScan(fresh)
+        throw new Error(t('cloudReviewFilesChangedRescan'))
+      }
     }
     try {
+      const local = await actions.preflight(reviewedInput)
+      if (scanGenRef.current !== submitGen) return
+      setPreflightResult(local)
+      if (!local.validation.ok) return
+      if (local.manifest.target.sourceRevision !== selectedCandidate?.revision) throw new Error(t('cloudReviewCandidateChanged'))
+      const remote = await actions.validateOnServer(reviewedInput)
+      if (scanGenRef.current !== submitGen) return
+      setLinuxValidation(remote.desktopPreflight.ok ? remote.linuxValidation : remote.desktopPreflight)
+      if (!remote.desktopPreflight.ok || !remote.linuxValidation.ok) return
+      const digest = local.validation.manifestDigest
+      if (remote.desktopPreflight.manifestDigest !== digest || remote.linuxValidation.manifestDigest !== digest) {
+        throw new Error(t('cloudReviewCandidateChanged'))
+      }
+      const intent = JSON.stringify([orgStatus?.tenantId, orgStatus?.memberId, digest, audienceScope])
+      if (retrySubmission.current?.intent !== intent) retrySubmission.current = { intent, id: randomUUID() }
       const res = await actions.submitPublicationRequest({
         ...reviewedInput,
+        submissionRequestId: retrySubmission.current.id,
+        expectedManifestDigest: digest,
         audienceScope,
         organizationWideConfirmed: audienceScope === 'organization_wide' ? orgWideConfirmed : false,
       })
@@ -365,6 +380,7 @@ export function CloudReleaseReviewForm({
       onSubmitted(res)
     } catch (error) {
       if (isReviewedFilesMismatchError(error)) {
+        if (!reviewedInput.workspaceDir) throw new Error(t('cloudReviewCandidateChanged'))
         await refreshWorkspaceAfterMismatch(reviewedInput.workspaceDir, submitGen)
         throw new Error(t('cloudReviewFilesChangedRescan'))
       }
@@ -377,24 +393,30 @@ export function CloudReleaseReviewForm({
     orgStatus?.connected
     && selectedCandidate
     && previewBound
+    && resolvedRoute && (localOnlyDeps.length === 0 || stripLocalOnly)
     && projectCode.trim()
     && modelCredentialRef.trim()
     && !orgWideBlocked,
   )
 
   return (
-    <div className={css.panel} data-testid="cloud-release-review-form">
-      <h4>{t('cloudPreflightTitle')}</h4>
+    <div className={css.panel} data-testid="cloud-release-review-form" onChangeCapture={invalidateReviewChecks}>
+      <h4>{t('cloudReviewTitle')}</h4>
+      {!orgStatus?.connected && <div className={css.notice}>
+        <span>{t('cloudReviewConnectFirst')}</span>
+        {onConnect && <button type="button" onClick={onConnect}>{t('cloudTabConnectOrg')}</button>}
+      </div>}
 
       <div className={css.fields}>
         <label className={css.full}>
           <span>{t('cloudCandidateLabel')}</span>
           <select
             value={selectedKey}
-            onChange={(e) => { setSelectedKey(e.target.value); setPreflightResult(null); setLinuxValidation(null) }}
+            onChange={(e) => { setSelectedKey(e.target.value); setApprovedRemoval(''); setOrgWideConfirmed(false); invalidateReviewChecks() }}
             disabled={busy || candidates.length === 0}
             data-testid="review-candidate-select"
           >
+            {selectedKey && !selectedCandidate && candidates.length > 0 && <option value={selectedKey}>{t('cloudCandidateEmpty')}</option>}
             {candidates.length === 0 && <option value="">{t('cloudCandidateEmpty')}</option>}
             {candidates.map(item => (
               <option key={`${item.kind}:${item.id}`} value={`${item.kind}:${item.id}`}>
@@ -404,106 +426,110 @@ export function CloudReleaseReviewForm({
           </select>
         </label>
 
-        <label>
-          <span>{t('cloudProjectCode')}</span>
-          {projects.length > 0
-            ? (
-              <select
-                value={projectCode}
-                onChange={e => setProjectCode(e.target.value)}
-                disabled={busy}
-                data-testid="review-project-select"
-              >
-                {projects.length > 1 && <option value="">{t('choose')}</option>}
-                {projects.map(proj => <option key={proj} value={proj}>{proj}</option>)}
-              </select>
-            )
-            : <input value={projectCode} onChange={e => setProjectCode(e.target.value)} disabled={busy} />}
-        </label>
-
-        <label>
-          <span>{t('cloudModelId')}</span>
-          {modelRoutes.length > 0
-            ? (
-              <select
-                value={selectedModelKey}
-                onChange={e => setSelectedModelKey(e.target.value)}
-                disabled={busy}
-                data-testid="review-model-select"
-              >
-                {modelRoutes.length > 1 && <option value="">{t('choose')}</option>}
-                {modelRoutes.map(r => (
-                  <option key={`${r.provider}::${r.model}`} value={`${r.provider}::${r.model}`}>
-                    {`${r.provider} / ${r.model}`}
-                  </option>
-                ))}
-              </select>
-            )
-            : <input value={selectedModelKey} onChange={e => setSelectedModelKey(e.target.value)} disabled={busy} />}
-        </label>
-
-        <label>
-          <span>{t('cloudModelCredentialRef')}</span>
-          {credRefs.length > 0
-            ? (
-              <select
-                value={modelCredentialRef}
-                onChange={e => setModelCredentialRef(e.target.value)}
-                disabled={busy}
-                data-testid="review-credential-select"
-              >
-                {credRefs.length > 1 && <option value="">{t('choose')}</option>}
-                {credRefs.map(ref => <option key={ref} value={ref}>{ref}</option>)}
-              </select>
-            )
-            : <input value={modelCredentialRef} onChange={e => setModelCredentialRef(e.target.value)} disabled={busy} />}
-        </label>
-
-        <label className={css.full}>
-          <span>{t('cloudWorkspaceDir')}</span>
-          <div className={css.actions}>
-            <input
-              value={workspaceDir}
-              onChange={e => handleWorkspaceDirChange(e.target.value)}
+        {projects.length > 1 && (
+          <label>
+            <span>{t('cloudProjectCode')}</span>
+            <select
+              value={projectCode}
+              onChange={(e) => { setProjectCode(e.target.value) }}
               disabled={busy}
-              data-testid="review-workspace-input"
-            />
-            <button
-              type="button"
+              data-testid="review-project-select"
+            >
+              <option value="">{t('choose')}</option>
+              {projects.map(proj => <option key={proj} value={proj}>{proj}</option>)}
+            </select>
+          </label>
+        )}
+
+        {modelRoutes.length > 1 && (
+          <label>
+            <span>{t(selectedCandidate?.kind === 'standing_team' ? 'cloudReviewTeamFallback' : 'cloudModelId')}</span>
+            <select
+              value={selectedModelKey}
+              onChange={(e) => { setSelectedModelKey(e.target.value) }}
               disabled={busy}
-              onClick={() => void run(async () => {
-                const picked = await actions.pickDirectory()
-                if (picked) await scanWorkspace(picked)
-              })}
+              data-testid="review-model-select"
             >
-              {t('browse')}
-            </button>
-            <button
-              type="button"
-              disabled={busy || !workspaceDir.trim()}
-              data-testid="review-scan-files-btn"
-              onClick={() => void scanWorkspace(
-                workspaceDir.trim(),
-                orgStatus?.draft?.workspaceDir === workspaceDir.trim() ? orgStatus.draft.selectedRelativePaths : undefined,
-              )}
+              <option value="">{t('choose')}</option>
+              {modelRoutes.map(r => (
+                <option key={`${r.provider}::${r.model}`} value={`${r.provider}::${r.model}`}>
+                  {`${r.provider} / ${r.model}`}
+                </option>
+              ))}
+            </select>
+          </label>
+        )}
+
+        {credRefs.length > 1 && (
+          <label>
+            <span>{t('cloudModelCredentialRef')}</span>
+            <select
+              value={modelCredentialRef}
+              onChange={(e) => { setModelCredentialRef(e.target.value) }}
+              disabled={busy}
+              data-testid="review-credential-select"
             >
-              {t('cloudReviewScanFiles')}
-            </button>
-          </div>
-        </label>
+              <option value="">{t('choose')}</option>
+              {credRefs.map(ref => <option key={ref} value={ref}>{ref}</option>)}
+            </select>
+          </label>
+        )}
+
+        {orgStatus?.connected && (!projects.length || !modelRoutes.length || !credRefs.length) && (
+          <div className={css.warningBox} role="alert">{t('cloudReviewMissingInventory')}</div>
+        )}
       </div>
 
-      {/* Real interactive workspace file picker + upload preview (replaces comma-separated raw text) */}
-      <div className={css.field} data-testid="review-file-picker">
-        <span>{t('cloudReviewFilePickerTitle')}</span>
-        {!scanMatchesWorkspace && normalizedWorkspaceDir && (
-          <div className={css.warningBox} role="note" data-testid="review-scan-required">
-            <span>{t('cloudReviewScanRequired')}</span>
-          </div>
-        )}
-        {scannedFiles.length === 0
-          ? <small className={css.hint}>{t('cloudReviewFilePickerEmpty')}</small>
-          : (
+      {selectedPaths.length === 0 && <div className={css.hint}>
+        <span>{t('cloudReviewNoLocalFiles')}</span>
+        {inventory?.manifestVersions.includes(1) && !inventory.manifestVersions.includes(2) && <span> {t('cloudReviewPrivateInstructions')}</span>}
+      </div>}
+      <details className={css.attachments} data-testid="review-attachments" open={orgStatus?.draft?.workspaceDir ? true : undefined}>
+        <summary>{t('cloudReviewAttachmentFolder')}</summary>
+        <div className={css.fields}>
+          <label className={css.full}>
+            <span>{t('cloudWorkspaceDir')}</span>
+            <div className={css.actions}>
+              <input
+                value={workspaceDir}
+                onChange={(e) => { handleWorkspaceDirChange(e.target.value) }}
+                disabled={busy}
+                data-testid="review-workspace-input"
+              />
+              <button
+                type="button"
+                disabled={busy}
+                data-testid="review-pick-folder"
+                onClick={() => void run(async () => {
+                  const picked = await actions.pickDirectory()
+                  if (picked) await scanWorkspace(picked)
+                })}
+              >
+                {t('browse')}
+              </button>
+              <button
+                type="button"
+                disabled={busy || !workspaceDir.trim()}
+                data-testid="review-scan-files-btn"
+                onClick={() => void scanWorkspace(
+                  workspaceDir.trim(),
+                  orgStatus?.draft?.workspaceDir === workspaceDir.trim() ? orgStatus.draft.selectedRelativePaths : undefined,
+                )}
+              >
+                {t('cloudReviewScanFiles')}
+              </button>
+            </div>
+          </label>
+        </div>
+
+        <div className={css.field} data-testid="review-file-picker">
+          <span>{t('cloudReviewFilePickerTitle')}</span>
+          {!scanMatchesWorkspace && normalizedWorkspaceDir && (
+            <div className={css.warningBox} role="note" data-testid="review-scan-required">
+              <span>{t('cloudReviewScanRequired')}</span>
+            </div>
+          )}
+          {scannedFiles.length > 0 && (
             <div className={css.fileList}>
               {scannedFiles.map(file => (
                 <label
@@ -515,7 +541,7 @@ export function CloudReleaseReviewForm({
                       type="checkbox"
                       disabled={busy || !file.selectable}
                       checked={selectedPaths.includes(file.relativePath)}
-                      onChange={() => toggleFile(file.relativePath)}
+                      onChange={() => { toggleFile(file.relativePath) }}
                     />
                     <span>{file.relativePath}</span>
                   </span>
@@ -528,23 +554,24 @@ export function CloudReleaseReviewForm({
               ))}
             </div>
           )}
-      </div>
-
-      {selectedFileRecords.length > 0 && (
-        <div className={css.notice} data-testid="review-upload-preview">
-          <span>
-            {`${t('cloudReviewFilePreviewSummary')} ${selectedFileRecords.length} (${formatBytes(totalSelectedBytes)})`}
-          </span>
-          <label className={css.field}>
-            <span>{t('cloudGuidelinesFile')}</span>
-            <select value={guidelinesFile} onChange={e => setGuidelinesFile(e.target.value)} disabled={busy}>
-              {selectedPaths.map(path => <option key={path} value={path}>{path}</option>)}
-            </select>
-          </label>
         </div>
-      )}
 
-      {/* Explicit local-only capability warnings (e.g. Cua desktop-operation) */}
+        {selectedFileRecords.length > 0 && (
+          <div className={css.notice} data-testid="review-upload-preview">
+            <span>
+              {`${t('cloudReviewFilePreviewSummary')} ${selectedFileRecords.length} (${formatBytes(totalSelectedBytes)})`}
+            </span>
+            <label className={css.field}>
+              <span>{t('cloudGuidelinesFile')}</span>
+              <select value={guidelinesFile} onChange={(e) => { setGuidelinesFile(e.target.value) }} disabled={busy}>
+                {selectedPaths.map(path => <option key={path} value={path}>{path}</option>)}
+              </select>
+            </label>
+          </div>
+        )}
+
+      </details>
+
       {localOnlyDeps.length > 0 && (
         <div className={css.warningBox} role="note" data-testid="review-local-only-warning">
           <strong>{`${t('cloudReviewLocalOnlyTitle')}: ${localOnlyDeps.join(', ')}`}</strong>
@@ -553,7 +580,7 @@ export function CloudReleaseReviewForm({
             <input
               type="checkbox"
               checked={stripLocalOnly}
-              onChange={e => setStripLocalOnly(e.target.checked)}
+              onChange={(e) => { setApprovedRemoval(e.target.checked ? removalKey : '') }}
               disabled={busy}
             />
             <span>{t('cloudStripLocalOnly')}</span>
@@ -561,10 +588,9 @@ export function CloudReleaseReviewForm({
         </div>
       )}
 
-      {/* Narrowest default audience + explicit confirmation for organization_wide */}
       <div className={css.field} data-testid="review-audience-section">
-        <span>{t('cloudReviewAudienceTitle')}</span>
-        <select
+        <label htmlFor="cloud-release-audience">{t('cloudReviewAudienceTitle')}</label>
+        <select id="cloud-release-audience"
           value={audienceScope}
           onChange={(e) => {
             const next = e.target.value as CloudAudienceScope
@@ -585,7 +611,7 @@ export function CloudReleaseReviewForm({
               <input
                 type="checkbox"
                 checked={orgWideConfirmed}
-                onChange={e => setOrgWideConfirmed(e.target.checked)}
+                onChange={(e) => { setOrgWideConfirmed(e.target.checked) }}
                 disabled={busy}
                 data-testid="review-org-wide-confirm"
               />
@@ -596,9 +622,9 @@ export function CloudReleaseReviewForm({
         <label className={css.checkboxRow}>
           <input
             type="checkbox"
-            checked={groupReadable}
-            onChange={e => setGroupReadable(e.target.checked)}
-            disabled={busy}
+            checked={selectedPaths.length > 0 && groupReadable}
+            onChange={(e) => { setGroupReadable(e.target.checked) }}
+            disabled={busy || !selectedPaths.length}
           />
           <span>{t('cloudGroupReadable')}</span>
         </label>
@@ -607,93 +633,39 @@ export function CloudReleaseReviewForm({
       <div className={css.actions}>
         <button
           type="button"
-          disabled={busy || scanning || !selectedCandidate || !previewBound}
-          onClick={() => void run(async () => {
-            const gen = scanGenRef.current
-            const reviewedInput = buildPreflightInput()
-            try {
-              const res = await actions.preflight(reviewedInput)
-              if (scanGenRef.current !== gen) return
-              setPreflightResult(res)
-            } catch (error) {
-              if (isReviewedFilesMismatchError(error)) {
-                await refreshWorkspaceAfterMismatch(reviewedInput.workspaceDir, gen)
-                throw new Error(t('cloudReviewFilesChangedRescan'))
-              }
-              throw error
-            }
-          })}
-        >
-          {t('cloudRunPreflight')}
-        </button>
-        <button
-          type="button"
-          disabled={busy || scanning || !orgStatus?.connected || !selectedCandidate || !previewBound}
-          onClick={() => void run(async () => {
-            const gen = scanGenRef.current
-            const reviewedInput = buildPreflightInput()
-            try {
-              const res = await actions.validateOnServer(reviewedInput)
-              if (scanGenRef.current !== gen) return
-              setLinuxValidation(res.linuxValidation)
-            } catch (error) {
-              if (isReviewedFilesMismatchError(error)) {
-                await refreshWorkspaceAfterMismatch(reviewedInput.workspaceDir, gen)
-                throw new Error(t('cloudReviewFilesChangedRescan'))
-              }
-              throw error
-            }
-          })}
-        >
-          {t('cloudValidateLinux')}
-        </button>
-        <button
-          type="button"
-          disabled={busy || scanning || !canSubmit}
+          disabled={busy || scanning || !canSubmit || submittedResult !== null}
           data-testid="review-submit-request-btn"
           onClick={() => void handleSubmit()}
         >
           {t('cloudReviewSubmitRequest')}
         </button>
-        <button
-          type="button"
-          disabled={busy}
-          onClick={() => {
-            setSelectedPaths([])
-            setPreflightResult(null)
-            setLinuxValidation(null)
-            setSubmittedResult(null)
-            setErrorMsg(null)
-          }}
-        >
-          {t('cloudReviewResetSelection')}
-        </button>
       </div>
 
-      {preflightResult && (
+      {preflightResult && !preflightResult.validation.ok && (
         <div className={css.notice} data-testid="review-preflight-result">
-          <strong>{preflightResult.validation.ok ? t('cloudPreflightPassed') : t('cloudPreflightFailed')}</strong>
-          <span className={css.monoMeta}>{`${t('cloudManifestDigest')}: ${preflightResult.validation.manifestDigest.slice(0, 16)}…`}</span>
+          <strong>{t('cloudPreflightFailed')}</strong>
           {preflightResult.validation.issues.length > 0 && (
             <ul className={css.issueList}>
               {preflightResult.validation.issues.map((issue, idx) => (
-                <li key={`${issue.code}-${idx}`}>{`${issue.code}: ${issue.message}`}</li>
+                <li key={`${issue.code}-${idx}`}>{issue.message} {issue.remediation}</li>
               ))}
             </ul>
           )}
         </div>
       )}
 
-      {linuxValidation && (
+      {linuxValidation && !linuxValidation.ok && (
         <div className={css.notice}>
-          <strong>{linuxValidation.ok ? t('cloudLinuxValidationPassed') : t('cloudLinuxValidationFailed')}</strong>
+          <strong>{t('cloudLinuxValidationFailed')}</strong>
+          {linuxValidation.issues.length > 0 && <ul className={css.issueList}>
+            {linuxValidation.issues.map((issue, idx) => <li key={idx}>{issue.message} {issue.remediation}</li>)}
+          </ul>}
         </div>
       )}
 
       {submittedResult && (
         <div className={css.notice} role="status" data-testid="review-submitted-result">
           <strong>{`${t('cloudReviewPostSubmitStatus')} ${submittedResult.request.requestId}`}</strong>
-          <span className={css.monoMeta}>{`${submittedResult.request.candidateRevisionId} · ${submittedResult.request.manifestDigest.slice(0, 16)}…`}</span>
         </div>
       )}
 

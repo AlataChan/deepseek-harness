@@ -209,6 +209,7 @@ mod spec_tests {
             "admin_broker_admin_api",
             "admin_broker_pick_bootstrap_identity",
             "admin_broker_discover_linux",
+            "admin_broker_cloud_model",
             "admin_broker_resume_saved_linux",
             "admin_broker_disconnect_saved_linux",
             "admin_broker_enroll_linux",

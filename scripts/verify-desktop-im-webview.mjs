@@ -1,12 +1,15 @@
 /** Installed IM settings discovery, decoupled employee/team slots, cloud v2 inbox/picker, and Client disposal through the production desktop page. */
 import assert from 'node:assert/strict'
+import { mkdtemp, realpath, rm, writeFile } from 'node:fs/promises'
+import { join } from 'node:path'
 
 /** Exercise the installed settings section, cloud v2 inbox/picker, and decoupled employee/team publish slots without platform connections.
  * @param page - Production desktop page connected to the native carrier.
  * @param remote - Installed Host RPC invocation.
+ * @param workspace - Temporary workspace owned by the installed-carrier verifier.
  * @returns Completion after settings discovery, slot verification, and live reload.
  */
-export async function verifyDesktopImSection(page, remote) {
+export async function verifyDesktopImSection(page, remote, workspace) {
   const waitForSlots = async present => page.waitForFunction(expected => {
     const slots = window.__nativeModules.entries.loader.ctx.get('slots')
     const hasSettings = slots.entries('settings.section').some(row => row.options.id === 'desktop-im')
@@ -15,7 +18,7 @@ export async function verifyDesktopImSection(page, remote) {
     return hasSettings === expected && hasEmployeeSlot === expected && hasTeamSlot === expected
   }, present)
 
-  const open = async () => {
+  const open = async (exercisePicker = false) => {
     await page.getByRole('button', { name: /^(Settings|设置)$/ }).first().click()
     const dialog = page.getByRole('dialog').filter({ has: page.getByRole('button', { name: /^(IM 接入|IM integrations)$/ }) })
     await dialog.waitFor()
@@ -36,7 +39,36 @@ export async function verifyDesktopImSection(page, remote) {
 
     await dialog.getByTestId('cloud-tab-review').click()
     await dialog.getByTestId('cloud-release-review-form').waitFor()
-    await dialog.getByTestId('review-file-picker').waitFor()
+    const attachments = dialog.getByTestId('review-attachments')
+    assert.equal(await attachments.getAttribute('open'), null)
+    if (exercisePicker) {
+      const folder = await realpath(await mkdtemp(join(workspace, 'octopus-publish-')))
+      try {
+        await writeFile(join(folder, 'guidelines.md'), 'Synthetic project notes.')
+        await attachments.locator('summary').click()
+        const pick = attachments.getByTestId('review-pick-folder')
+        const chooser = page.getByRole('dialog', { name: /^(选择工作区目录|Select Workspace Directory)$/ })
+        await pick.click()
+        await chooser.getByRole('button', { name: /^(取消|Cancel)$/ }).click()
+        assert.equal(await attachments.getByTestId('review-workspace-input').inputValue(), '')
+        await pick.click()
+        const editPath = /^(编辑路径|Edit path)$/
+        await chooser.getByRole('button', { name: editPath }).click()
+        const pathInput = chooser.getByRole('textbox', { name: editPath })
+        await pathInput.fill(folder)
+        await pathInput.press('Enter')
+        await pathInput.waitFor({ state: 'hidden' })
+        await chooser.getByRole('button', { name: /^(打开|Open)$/ }).click()
+        const file = attachments.getByRole('checkbox', { name: /guidelines\.md/ })
+        await file.waitFor()
+        assert.equal(await attachments.getByTestId('review-workspace-input').inputValue(), folder)
+        assert.equal(await file.isChecked(), false)
+        await file.check()
+        assert.equal(await file.isChecked(), true)
+      } finally {
+        await rm(folder, { recursive: true, force: true })
+      }
+    }
     assert.equal(await dialog.getByTestId('review-audience-select').inputValue(), 'narrow')
 
     await dialog.getByTestId('cloud-tab-inbox').click()
@@ -118,7 +150,7 @@ export async function verifyDesktopImSection(page, remote) {
     await notice.getByRole('button', { name: /^(Continue|继续)$/ }).click()
     await notice.waitFor({ state: 'hidden' })
   }
-  const initialSettingsDialog = await open()
+  const initialSettingsDialog = await open(true)
   assert((await remote('desktopIm/list')).every(row => row.enabled === false))
   await page.screenshot({ path: '/tmp/dsh-im-native-settings.png' })
   await closeSettings(initialSettingsDialog)

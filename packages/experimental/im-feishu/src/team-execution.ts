@@ -4,7 +4,7 @@
  * @module @deepseek-ai/dsh-experimental-im-feishu/team-execution
  */
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
-import { mkdir, readFile } from 'node:fs/promises'
+import { mkdir } from 'node:fs/promises'
 import { join } from 'node:path'
 import { z } from 'zod'
 import { defineDomain, domainTable } from '@deepseek-ai/dsh-storage-domain'
@@ -18,7 +18,7 @@ import {
 } from './group-audience.ts'
 import {
   canonicalDraft,
-  confineTaskPath,
+  readSnapshotGuidelines,
   readSnapshotManifest,
   type ProjectShare,
 } from './project-publication.ts'
@@ -571,17 +571,11 @@ export class TeamExecution {
    * @returns The user message body.
    */
   async modelInput(task: TeamTaskRecord, prompt: string): Promise<string> {
-    const manifest = await readSnapshotManifest(task.snapshotPath)
-    const guidelinesFile = manifest?.guidelines ?? this.share.guidelinesFile
-    const guidelinesPath = await confineTaskPath(
-      {
-        snapshotPath: task.snapshotPath, draftPath: task.draftPath,
-        ...(task.audience === 'group' && task.readableSnapshotFiles !== undefined ? { readableSnapshotFiles: task.readableSnapshotFiles } : {}),
-      },
-      join(task.snapshotPath, guidelinesFile),
-      'read',
-    )
-    return this.modelText(task, prompt, await readFile(guidelinesPath, 'utf8'))
+    const guidelines = await readSnapshotGuidelines({
+      snapshotPath: task.snapshotPath, draftPath: task.draftPath,
+      ...(task.audience === 'group' && task.readableSnapshotFiles !== undefined ? { readableSnapshotFiles: task.readableSnapshotFiles } : {}),
+    }, this.share.guidelinesFile)
+    return this.modelText(task, prompt, guidelines)
   }
 
   /**

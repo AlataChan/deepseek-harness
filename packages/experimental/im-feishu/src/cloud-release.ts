@@ -32,13 +32,13 @@ import {
 export const CLOUD_PUBLISH_PROTOCOL_VERSION = 1
 
 /** Current release manifest format version. */
-export const CLOUD_RELEASE_MANIFEST_VERSION = 1
+export const CLOUD_RELEASE_MANIFEST_VERSION = 2
 
 /** Protocol versions supported by this build. */
 export const SUPPORTED_CLOUD_PUBLISH_PROTOCOL_VERSIONS = [CLOUD_PUBLISH_PROTOCOL_VERSION] as const
 
 /** Manifest versions supported by this build. */
-export const SUPPORTED_CLOUD_RELEASE_MANIFEST_VERSIONS = [CLOUD_RELEASE_MANIFEST_VERSION] as const
+export const SUPPORTED_CLOUD_RELEASE_MANIFEST_VERSIONS = [1, CLOUD_RELEASE_MANIFEST_VERSION] as const
 
 /** Default upload and prompt limits enforced across desktop preflight and Linux staging. */
 export const DEFAULT_CLOUD_RELEASE_LIMITS = {
@@ -201,7 +201,7 @@ export const cloudReleaseManifestSchema = z.object({
   tenantId: z.string().trim().min(1).max(128),
   projectCode: z.string().trim().min(1).max(128),
   projectTitle: z.string().trim().min(1).max(256).optional(),
-  guidelinesFile: z.string().min(1).max(512),
+  guidelinesFile: z.string().max(512),
   sourceKind: z.enum(['employee', 'standing_team']),
   dispatchTarget: cloudReleaseDispatchTargetSchema,
   target: z.object({
@@ -962,7 +962,18 @@ export function validateCloudReleaseManifest(
   }
 
   // 5. File manifest, limits, guidelines, audience, and staged payload digest checks.
-  if (!isSafeRelativeReleasePath(manifest.guidelinesFile)) {
+  const promptOnly = manifest.manifestVersion === 2 && manifest.files.length === 0 && manifest.guidelinesFile === ''
+  const { groupReadable, groupDeliveryPolicy } = manifest.desiredAudience
+  if ((promptOnly && groupReadable) || (!groupReadable && groupDeliveryPolicy === 'approved_snapshot_to_group')) {
+    addIssue({
+      severity: 'error',
+      code: 'GROUP_READABLE_GUIDELINES_REQUIRED',
+      field: 'desiredAudience.groupReadable',
+      message: 'Group snapshot publication requires an approved, group-readable guidelines file',
+      remediation: 'Select workspace materials for group reading or deliver the detailed response privately.',
+    })
+  }
+  if (!promptOnly && !isSafeRelativeReleasePath(manifest.guidelinesFile)) {
     addIssue({
       severity: 'error',
       code: 'FILE_PATH_INVALID',
@@ -1079,7 +1090,7 @@ export function validateCloudReleaseManifest(
     })
   }
 
-  if (guidelinesEntry === undefined) {
+  if (!promptOnly && guidelinesEntry === undefined) {
     addIssue({
       severity: 'error',
       code: 'GUIDELINES_FILE_MISSING',
@@ -1088,7 +1099,7 @@ export function validateCloudReleaseManifest(
       message: `Required guidelines file '${manifest.guidelinesFile}' is missing from approved release files`,
       remediation: `Include '${manifest.guidelinesFile}' in the selected workspace files before publishing.`,
     })
-  } else if (manifest.desiredAudience.groupReadable && !guidelinesEntry.groupReadable) {
+  } else if (guidelinesEntry !== undefined && groupReadable && !guidelinesEntry.groupReadable) {
     addIssue({
       severity: 'error',
       code: 'GROUP_READABLE_GUIDELINES_REQUIRED',
@@ -1234,6 +1245,8 @@ export interface DerivedCloudRelease {
   readonly manifest: CloudReleaseManifest
   readonly files: ReadonlyMap<string, Buffer>
   readonly validation: CloudReleaseValidationReport
+  /** In-memory v1 instruction document derived solely from the portable manifest's seats. */
+  readonly generatedInstructions?: CloudReleaseFileEntry
   readonly remediatedItems: readonly { readonly seatId: string; readonly removed: string }[]
 }
 
@@ -1257,7 +1270,7 @@ export async function deriveCloudReleaseFromLocalAuthoring(
   const groupReadableSet = new Set(input.groupReadablePaths ?? [])
 
   let canonicalWorkspace: string | undefined
-  if (!isAbsolute(input.workspaceDir)) {
+  if (input.selectedRelativePaths.length > 0 && !isAbsolute(input.workspaceDir)) {
     fileIssues.push({
       severity: 'error',
       code: 'LOCAL_PATH_REJECTED',
@@ -1265,7 +1278,7 @@ export async function deriveCloudReleaseFromLocalAuthoring(
       message: 'Selected local workspace directory must be an absolute path',
       remediation: 'Choose an existing local folder owned by this desktop user.',
     })
-  } else {
+  } else if (input.selectedRelativePaths.length > 0) {
     try {
       const workspaceStat = await lstat(input.workspaceDir)
       if (workspaceStat.isSymbolicLink() || !workspaceStat.isDirectory()) {
@@ -1368,9 +1381,10 @@ export async function deriveCloudReleaseFromLocalAuthoring(
       }
       if (!finalTools.includes(tool)) finalTools.push(tool)
     }
-    if (stripLocal && finalTools.length === 0) {
-      finalTools.push(...params.defaultTools)
-    }
+    // V1 interprets an empty required-tools array as the seat ceiling.
+    const disallowedTools = finalTools.length === 0 && rawTools.length > 0
+      ? params.defaultTools
+      : params.disallowedTools
 
     const finalSkills: CloudSkillRequirement[] = []
     for (const skill of rawSkills) {
@@ -1410,8 +1424,8 @@ export async function deriveCloudReleaseFromLocalAuthoring(
       modelCredentialRef: override?.modelCredentialRef ?? input.defaultModelCredentialRef,
       requiredTools: finalTools,
       requiredSkills: finalSkills,
-      ...(params.disallowedTools !== undefined && params.disallowedTools.length > 0
-        ? { disallowedTools: [...params.disallowedTools] }
+      ...(disallowedTools !== undefined && disallowedTools.length > 0
+        ? { disallowedTools: [...disallowedTools] }
         : {}),
       ...(allowTerminal !== undefined ? { allowTerminal } : {}),
       ...(declaredPaths !== undefined && declaredPaths.length > 0 ? { declaredPaths } : {}),
@@ -1533,13 +1547,33 @@ export async function deriveCloudReleaseFromLocalAuthoring(
     readers: input.desiredAudience?.readers ?? [],
   })
 
+  const promptOnly = input.selectedRelativePaths.length === 0 && input.guidelinesFile === ''
+  const supportsV2 = input.inventory.manifestVersions.includes(CLOUD_RELEASE_MANIFEST_VERSION)
+  const version = supportsV2 && (promptOnly || !input.inventory.manifestVersions.includes(1)) ? CLOUD_RELEASE_MANIFEST_VERSION : 1
+  let generatedInstructions: CloudReleaseFileEntry | undefined
+  if (promptOnly && version === 1) {
+    const relativePath = 'octopus-release-instructions.md'
+    const contents = Buffer.from([
+      `# ${targetMeta.name}`,
+      'These published instructions include no local workspace materials. This document is private.',
+      ...seats.map(seat => [seat.name, seat.responsibility, seat.prompt].join('\n')),
+    ].join('\n\n') + '\n', 'utf8')
+    generatedInstructions = {
+      relativePath,
+      bytes: contents.byteLength,
+      sha256: createHash('sha256').update(contents).digest('hex'),
+      groupReadable: false,
+    }
+    files.set(relativePath, contents)
+    fileEntries.push(generatedInstructions)
+  }
   const manifest: CloudReleaseManifest = cloudReleaseManifestSchema.parse({
-    manifestVersion: CLOUD_RELEASE_MANIFEST_VERSION,
+    manifestVersion: version,
     protocolVersion: CLOUD_PUBLISH_PROTOCOL_VERSION,
     tenantId: input.tenantId,
     projectCode: input.projectCode,
     ...(input.projectTitle !== undefined ? { projectTitle: input.projectTitle } : {}),
-    guidelinesFile: input.guidelinesFile,
+    guidelinesFile: generatedInstructions?.relativePath ?? input.guidelinesFile,
     sourceKind: input.source.kind,
     dispatchTarget,
     target: targetMeta,
@@ -1570,6 +1604,7 @@ export async function deriveCloudReleaseFromLocalAuthoring(
     manifest,
     files,
     validation,
+    ...(generatedInstructions !== undefined ? { generatedInstructions } : {}),
     remediatedItems,
   }
 }

@@ -1152,7 +1152,23 @@ impl AdminBroker {
             args.ca_cert_pem.as_deref(),
             args.server_cert_sha256.as_deref(),
         )?;
-        let confirmed = self.confirmation.confirm(spec)?;
+        let mut display = spec.clone();
+        display.organization_name = active.info.organization_name.clone();
+        if args.path == "/v1/admin/feishu/group-binding/confirm" {
+            let status = self.tls13_pinned_post(
+                &active.info.endpoint_url, "/v1/admin/feishu/group-binding/status",
+                &active.ca_cert_pem, &active.server_cert_sha256, Some(&format!("Bearer {}", active.session_token)),
+                &json!({ "challengeId": args.body["challengeId"] }),
+            )?;
+            self.evict_session_if_auth_failed(&args.tenant_id, &status);
+            if status.status_code != 200 {
+                return Err("GROUP_BINDING_CHALLENGE_UNAVAILABLE".into());
+            }
+            bind_group_confirmation(&mut display, &args.body, &status.body["challenge"], &active.info.tenant_id)?;
+        } else if args.path == "/v1/admin/feishu/release" {
+            display.audience_summary = required_str(&args.body, "appId")?;
+        }
+        let confirmed = self.confirmation.confirm(&display)?;
         if !confirmed {
             return Err("ADMIN_CONFIRMATION_CANCELLED: administrator cancelled the native confirmation prompt".into());
         }
@@ -2079,19 +2095,45 @@ pub fn validate_confirmation_binding(
             }
         }
         "/v1/admin/feishu/group-binding/confirm" => {
-            if spec.action != "confirm_group_binding" {
-                return Err("CONFIRMATION_BINDING_MISMATCH: expected confirm_group_binding action".into());
+            if spec.action != "confirm_group_binding" ||
+                spec.request_id.as_deref() != Some(required_str(body, "challengeId")?.as_str()) {
+                return Err("CONFIRMATION_BINDING_MISMATCH: Feishu challenge mismatch".into());
             }
         }
         "/v1/admin/feishu/release" => {
-            if spec.action != "release_feishu_app" {
-                return Err("CONFIRMATION_BINDING_MISMATCH: expected release_feishu_app action".into());
+            if spec.action != "release_feishu_app" ||
+                spec.request_id.as_deref() != Some(required_str(body, "appId")?.as_str()) ||
+                spec.candidate_revision_id.as_deref() != body.get("expectedActiveRevisionId").and_then(Value::as_str) {
+                return Err("CONFIRMATION_BINDING_MISMATCH: Feishu app or active revision mismatch".into());
             }
         }
         other => {
             return Err(format!("CONFIRMATION_BINDING_MISMATCH: unsupported path '{other}'"));
         }
     }
+    Ok(())
+}
+
+fn bind_group_confirmation(spec: &mut AdminConfirmationSpec, body: &Value, challenge: &Value, tenant_id: &str) -> Result<(), String> {
+    if challenge["tenantId"] != tenant_id || challenge["status"] != "captured" ||
+        challenge["challengeId"] != body["challengeId"] ||
+        spec.candidate_revision_id.as_deref() != Some(required_str(challenge, "targetRevisionId")?.as_str()) {
+        return Err("CONFIRMATION_BINDING_MISMATCH: Feishu challenge changed".into());
+    }
+    let app = required_str(challenge, "appId")?;
+    let chat = required_str(challenge, "capturedChatId")?;
+    let bot = required_str(body, "botOpenId")?;
+    let policy = match body["recipientPolicy"].as_str() {
+        Some("dm_only") => "仅私聊",
+        Some("group_notice_and_dm") => "群内状态通知，详情私聊",
+        Some("approved_snapshot_to_group") => "审批后在群内发布",
+        _ => return Err("Invalid Feishu recipient policy".into()),
+    };
+    let readable = body["groupReadable"].as_bool().ok_or("Missing group access policy")?;
+    let approvers = body["approvers"].as_array().ok_or("Missing group approvers")?
+        .iter().map(|p| required_str(p, "value")).collect::<Result<Vec<_>, _>>()?;
+    spec.audience_summary = format!("应用 {app} · 群 {chat} · 机器人 {bot} · {policy} · 群内读取资料 {} · 审批人 {}",
+        if readable { "允许" } else { "关闭" }, approvers.join(", "));
     Ok(())
 }
 
@@ -2407,6 +2449,32 @@ mod tests {
         format!(
             "-----BEGIN OPENSSH PRIVATE KEY-----\n{encoded}\n-----END OPENSSH PRIVATE KEY-----\n"
         )
+    }
+
+    #[test]
+    fn feishu_confirmation_binds_the_captured_chat_and_the_exact_released_application() {
+        let mut spec = AdminConfirmationSpec {
+            action:"confirm_group_binding".into(), organization_name:"Fixture".into(),
+            request_id:Some("challenge".into()), candidate_revision_id:Some("revision".into()),
+            manifest_digest:None, audience_scope:None, audience_summary:"untrusted description".into(),
+        };
+        let path = "/v1/admin/feishu/group-binding/confirm";
+        let request = json!({"challengeId":"challenge","groupReadable":false,"approvers":[],
+            "botOpenId":"bot","recipientPolicy":"dm_only"});
+        let captured = json!({"challengeId":"challenge","appId":"app","tenantId":"tenant",
+            "capturedChatId":"chat-123","targetRevisionId":"revision","status":"captured"});
+        assert!(validate_confirmation_binding(path, &json!({"challengeId":"other"}), &spec).is_err());
+        assert!(bind_group_confirmation(&mut spec, &request, &captured, "other").is_err());
+        bind_group_confirmation(&mut spec, &request, &captured, "tenant").unwrap();
+        assert!(spec.audience_summary.contains("chat-123"));
+        assert!(!spec.audience_summary.contains("untrusted"));
+        let release = json!({"appId":"app","expectedActiveRevisionId":"revision"});
+        spec.action = "release_feishu_app".into();
+        assert!(validate_confirmation_binding("/v1/admin/feishu/release",&release,&spec).is_err());
+        spec.request_id = Some("app".into());
+        validate_confirmation_binding("/v1/admin/feishu/release",&release,&spec).unwrap();
+        spec.candidate_revision_id = None;
+        assert!(validate_confirmation_binding("/v1/admin/feishu/release",&release,&spec).is_err());
     }
 
     #[test]

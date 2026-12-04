@@ -45,6 +45,7 @@ import {
   type NativeAdminBrokerClient,
   type RedactedAdminSessionClient,
 } from './native-broker.ts'
+import { createNativeFeishuActions, type FeishuOwnershipActions } from './native-feishu.ts'
 import type { ImLocaleKey } from './locales.ts'
 import css from './ImSettings.module.css'
 
@@ -72,6 +73,7 @@ export interface ResidentCloudActions {
   getGroupBindingStatus(this: void, challengeId: string): Promise<CloudGroupChallengeClient>
   confirmGroupBinding(this: void, input: CloudGroupBindingConfirmInput): Promise<CloudGroupBindingConfirmResult>
   cancelGroupBinding(this: void, challengeId: string): Promise<CloudGroupChallengeClient>
+  nativeFeishuOwnership?: FeishuOwnershipActions | undefined
   /** Optional v2 organization onboarding actions (no Feishu required). */
   org?: CloudOrgCompanionActions | undefined
   /** Optional v2 interactive file picker & member publication request actions. */
@@ -228,6 +230,30 @@ export function ResidentPublishPanel({ actions, t }: {
     }
   }, [cachedAdminSession])
 
+  const nativeFeishu = useMemo(() => orgStatus?.connected && orgStatus.role === 'admin' &&
+    isolation?.isolated && actions.nativeFeishuOwnership && adminSession &&
+    adminSession.tenantId === orgStatus.tenantId && adminSession.memberId === orgStatus.memberId &&
+    adminSession.deviceId === orgStatus.deviceId && adminSession.endpointUrl === orgStatus.endpointUrl
+    ? createNativeFeishuActions(broker, adminSession, orgStatus, actions.nativeFeishuOwnership)
+    : null, [orgStatus, isolation, actions.nativeFeishuOwnership, adminSession, broker])
+  const showLegacySetup = !nativeFeishu && (!orgStatus?.connected || status?.enrolled || !hasV2OrgFlow)
+  const feishu = nativeFeishu ?? actions
+  useEffect(() => {
+    if (!nativeFeishu || activeTab !== 'feishu') return
+    let active = true
+    setInspectData(null)
+    setActiveChallenge(null)
+    setChallengeCode(null)
+    setErrorMessage(null)
+    void nativeFeishu.inspect().then((snapshot) => {
+      if (!active) return
+      setInspectData(snapshot)
+      setBindingAppId(snapshot.feishuListener.configuredAppId ?? '')
+    }).catch((error: unknown) => {
+      if (active) setErrorMessage(error instanceof Error ? error.message : t('cloudActionError'))
+    })
+    return () => { active = false }
+  }, [nativeFeishu, activeTab])
   const selectedCandidate = candidates.find(item => `${item.kind}:${item.id}` === selectedKey) ?? candidates[0] ?? null
 
   const runAction = async (work: () => Promise<void>) => {
@@ -400,8 +426,9 @@ export function ResidentPublishPanel({ actions, t }: {
           capabilities={orgStatus?.capabilities ?? status?.capabilities ?? null}
           orgStatus={orgStatus}
           actions={actions.review}
-          onSubmitted={() => {
-            setPendingCount(prev => prev + 1)
+          onConnect={() => { setActiveTab('connect') }}
+          onSubmitted={(result) => {
+            if (!result.idempotentReplay) setPendingCount(prev => prev + 1)
           }}
           t={t}
         />
@@ -414,6 +441,7 @@ export function ResidentPublishPanel({ actions, t }: {
           isolation={isolation}
           adminSession={adminSession}
           actions={actions.inbox}
+          onConnectFeishu={() => { setActiveTab('feishu') }}
           onAdminSessionInvalidated={() => setAdminSession(null)}
           onRequestUpdated={setPendingCount}
           t={t}
@@ -423,7 +451,7 @@ export function ResidentPublishPanel({ actions, t }: {
       {(!hasV2OrgFlow || activeTab === 'feishu') && (
         <>
           {/* Step 1: Connect and enroll Linux resident service */}
-          <div className={css.panel}>
+          {showLegacySetup && <div className={css.panel}>
             <h4>{t('cloudEndpointTitle')}</h4>
             <div className={css.fields}>
               <div className={css.field}>
@@ -571,10 +599,10 @@ export function ResidentPublishPanel({ actions, t }: {
                 )}
               </dl>
             )}
-          </div>
+          </div>}
 
           {/* Step 2: Derive manifest, preflight locally, validate independently on Linux, stage & activate */}
-          <div className={css.panel}>
+          {showLegacySetup && <div className={css.panel}>
             <h4>{t('cloudPreflightTitle')}</h4>
             <div className={css.fields}>
               <div className={css.field}>
@@ -825,11 +853,27 @@ export function ResidentPublishPanel({ actions, t }: {
                 ))}
               </div>
             )}
-          </div>
+          </div>}
 
+          {hasV2OrgFlow && orgStatus?.connected && !nativeFeishu && !status?.enrolled && <div className={css.notice}>
+            <p>{t('cloudFeishuVerifyAdmin')}</p>
+            <button type="button" onClick={() => { setActiveTab('connect') }}>{t('cloudTabConnectOrg')}</button>
+          </div>}
           {/* Step 3: Guided Feishu group route binding */}
           <div className={css.panel}>
             <h4>{t('cloudBindingTitle')}</h4>
+            {nativeFeishu && (
+              <div className={css.notice}>
+                {(!inspectData?.feishuListener.configuredAppId || inspectData.feishuListener.verification !== 'verified') &&
+                  <p>{t('cloudFeishuNeedsBot')}</p>}
+                {inspectData && !activeRevisionRecord && <p>{t('cloudFeishuNeedsRelease')}</p>}
+                <button type="button" disabled={busy} onClick={() => void runAction(async () => {
+                  const snapshot = await nativeFeishu.inspect()
+                  setInspectData(snapshot)
+                  setBindingAppId(snapshot.feishuListener.configuredAppId ?? '')
+                })}>{t('cloudRefreshInspect')}</button>
+              </div>
+            )}
             {bindingAppId.trim() !== '' && (
               <p role="status">{t(localOwnsBindingApp ? 'cloudOwnershipLocalActive' : 'cloudOwnershipLocalStopped')}</p>
             )}
@@ -841,6 +885,7 @@ export function ResidentPublishPanel({ actions, t }: {
                 <label htmlFor={`${id}-bindAppId`}>{t('cloudBindingAppId')}</label>
                 <input
                   id={`${id}-bindAppId`}
+                  readOnly={Boolean(nativeFeishu)}
                   value={bindingAppId}
                   onChange={(event) => { setBindingAppId(event.target.value) }}
                 />
@@ -911,17 +956,17 @@ export function ResidentPublishPanel({ actions, t }: {
                     {t('cloudTransferOwnership')}
                   </button>
                 )}
-                {status?.enrolled && releaseTargetAppId !== '' && (
+                {(nativeFeishu || status?.enrolled) && releaseTargetAppId !== '' && (
                   <button
                     type="button"
                     disabled={busy}
                     onClick={() => {
                       void runAction(async () => {
-                        const released = await actions.releaseCloudOwnership(releaseTargetAppId)
+                        const released = await feishu.releaseCloudOwnership(releaseTargetAppId)
                         setStatus(released.status)
                         setActiveChallenge(null)
                         setChallengeCode(null)
-                        setInspectData(await actions.inspect())
+                        setInspectData(await feishu.inspect())
                         setNotice(t('cloudReleaseSuccess'))
                       })
                     }}
@@ -933,21 +978,22 @@ export function ResidentPublishPanel({ actions, t }: {
                   type="button"
                   disabled={
                     busy
-                || !status?.enrolled
+                || (!nativeFeishu && !status?.enrolled)
+                || (Boolean(nativeFeishu) && (!activeRevisionRecord || inspectData?.feishuListener.verification !== 'verified'))
                 || !activeRevisionId
                 || localOwnsBindingApp
                 || bindingAppId.trim() === ''
                 || bindingTenantId.trim() === ''
                 || bindingSenderId.trim() === ''
-                || projectCode.trim() === ''
+                || !(nativeFeishu ? activeRevisionRecord?.projectCode : projectCode.trim())
                   }
                   onClick={() => {
                     void runAction(async () => {
                       if (!activeRevisionId) return
                       try {
-                        const started = await actions.beginGroupBinding({
+                        const started = await feishu.beginGroupBinding({
                           appId: bindingAppId.trim(),
-                          projectCode: projectCode.trim(),
+                          projectCode: activeRevisionRecord?.projectCode ?? projectCode.trim(),
                           targetRevisionId: activeRevisionId,
                           authorizedSender: {
                             provider: 'feishu',
@@ -959,7 +1005,7 @@ export function ResidentPublishPanel({ actions, t }: {
                         })
                         setActiveChallenge(started.challenge)
                         setChallengeCode(started.code)
-                        setInspectData(await actions.inspect())
+                        setInspectData(await feishu.inspect())
                       } finally {
                         await actions.getStatus().then(setStatus).catch(() => undefined)
                       }
@@ -975,7 +1021,7 @@ export function ResidentPublishPanel({ actions, t }: {
                       disabled={busy}
                       onClick={() => {
                         void runAction(async () => {
-                          const updated = await actions.getGroupBindingStatus(activeChallenge.challengeId)
+                          const updated = await feishu.getGroupBindingStatus(activeChallenge.challengeId)
                           setActiveChallenge(updated)
                         })
                       }}
@@ -987,7 +1033,7 @@ export function ResidentPublishPanel({ actions, t }: {
                       disabled={busy}
                       onClick={() => {
                         void runAction(async () => {
-                          const cancelled = await actions.cancelGroupBinding(activeChallenge.challengeId)
+                          const cancelled = await feishu.cancelGroupBinding(activeChallenge.challengeId)
                           setActiveChallenge(cancelled)
                           setChallengeCode(null)
                         })
@@ -1028,7 +1074,7 @@ export function ResidentPublishPanel({ actions, t }: {
                             value: bindingApproverId.trim(),
                           }]
                         try {
-                          const confirmed = await actions.confirmGroupBinding({
+                          const confirmed = await feishu.confirmGroupBinding({
                             challengeId: activeChallenge.challengeId,
                             appId: bindingAppId.trim(),
                             botOpenId: bindingBotOpenId.trim(),
@@ -1038,7 +1084,7 @@ export function ResidentPublishPanel({ actions, t }: {
                           })
                           setActiveChallenge(confirmed.challenge)
                           setChallengeCode(null)
-                          setInspectData(await actions.inspect())
+                          setInspectData(await feishu.inspect())
                           setNotice(t('cloudActionSuccess'))
                         } finally {
                           await actions.getStatus().then(setStatus).catch(() => undefined)

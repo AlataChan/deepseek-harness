@@ -372,6 +372,7 @@ describe('bootDesktopClient', () => {
     await broker.installLinux({ connectionId: 'inspected', organizationName: 'Example' })
     await broker.enrollLinux({ connectionId: 'inspected' })
     await broker.resumeSavedLinux(session)
+    await broker.cloudModel({ connection: session, action: 'configure', model: 'deepseek-flash' })
     await broker.disconnectSavedLinux(session)
     expect(commands.filter(({ cmd }) => cmd.startsWith('admin_broker_'))).toEqual([
       { cmd: 'admin_broker_pick_bootstrap_identity' },
@@ -379,6 +380,7 @@ describe('bootDesktopClient', () => {
       { cmd: 'admin_broker_install_linux', args: { connectionId: 'inspected', organizationName: 'Example' } },
       { cmd: 'admin_broker_enroll_linux', args: { connectionId: 'inspected' } },
       { cmd: 'admin_broker_resume_saved_linux', args: { args: session } },
+      { cmd: 'admin_broker_cloud_model', args: { args: { connection: session, action: 'configure', model: 'deepseek-flash' } } },
       { cmd: 'admin_broker_disconnect_saved_linux', args: { args: session } },
     ])
   })
