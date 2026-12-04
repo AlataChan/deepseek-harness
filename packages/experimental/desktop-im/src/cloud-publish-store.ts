@@ -139,6 +139,7 @@ const storedTransferIntentSchema = z.object({
 }).strict()
 
 const storedOrgMemberSchema = z.object({
+  nativeAdminDevice: z.literal(true).optional(),
   memberId: z.string().min(1),
   displayName: z.string().min(1),
   role: z.enum(['member', 'admin']),
@@ -1442,6 +1443,42 @@ export class CloudPublishStore {
   saveEnrolledFirstAdminDevice(rawInput: CloudSaveFirstAdminDeviceInput): Promise<CloudOrgConnectionSummary> {
     return this.mutate(async () => {
       const input = cloudSaveFirstAdminDeviceInputSchema.parse(rawInput)
+      if ('source' in input) {
+        const endpoint = { endpointUrl: input.endpointUrl, serverCertSha256: input.serverCertSha256, caCertPem: input.caCertPem }
+        const client = this.buildTransientOrConfiguredClient(endpoint)
+        const status = await this.callAdmin(() => client.getOrgStatus(input.deviceToken))
+        if (!status.isHostAdmin || status.role !== 'admin' || status.tenantId !== input.tenantId
+          || status.deviceId !== input.deviceId || status.memberId !== input.memberId) {
+          throw new RemoteError('desktopIm/cloud-invalid-input', 'Server did not confirm the enrolled administrator device', {})
+        }
+        if (!this.owner.setOrgDeviceToken) {
+          throw new RemoteError('desktopIm/bootstrap-failed', 'Device credential storage is unavailable', {})
+        }
+        await this.applyEndpointChangeLocked(endpoint)
+        await this.owner.clearOrgDevicePrivateKey?.()
+        await this.clearPendingEnrollmentKeyLocked()
+        await this.owner.setOrgDeviceToken(input.deviceToken)
+        const { pendingEnrollment: _cleared, ...state } = this.state
+        this.state = {
+          ...state,
+          tenantId: status.tenantId,
+          organizationName: status.organizationName,
+          negotiatedProtocolVersion: 1,
+          lastCapabilities: status.capabilities,
+          orgMember: {
+            nativeAdminDevice: true,
+            memberId: status.memberId,
+            displayName: status.displayName,
+            role: status.role,
+            authorizedProjects: [...status.authorizedProjects],
+            deviceId: status.deviceId,
+            deviceLabel: status.deviceLabel,
+            publicKeyFingerprint: input.publicKeyFingerprint,
+          },
+        }
+        await this.persist()
+        return this.snapshotOrgConnectionLocked()
+      }
       const pending = this.state.pendingEnrollment
       const privateKeyPem = await this.getPendingEnrollmentKeyLocked()
       if (!pending || pending.enrollmentId !== input.enrollmentId || !privateKeyPem) {
@@ -1481,6 +1518,9 @@ export class CloudPublishStore {
   beginAdminSessionChallenge(): Promise<CloudAdminChallengeBeginResult> {
     return this.mutate(async () => {
       const { client, deviceToken, privateKeyPem, member } = await this.requireEnrolledDeviceLocked()
+      if (!privateKeyPem) {
+        throw new RemoteError('desktopIm/cloud-not-enrolled', 'Use the native administrator connection to unlock this device', {})
+      }
       const challenge = await this.callAdmin(() => client.beginAdminSessionChallenge(deviceToken))
       const signatureBase64 = signDeviceProof(privateKeyPem, challenge.proofChallenge)
       const endpointUrl = this.state.endpointUrl
@@ -1813,15 +1853,15 @@ export class CloudPublishStore {
 
   private async requireEnrolledDeviceLocked(): Promise<{
     readonly client: RemoteResidentAdminClient
+    readonly privateKeyPem: string | undefined
     readonly deviceToken: string
-    readonly privateKeyPem: string
     readonly member: NonNullable<StoredResidentAdmin['orgMember']>
   }> {
     const client = this.requireClient()
     const member = this.state.orgMember
     const deviceToken = await this.owner.getOrgDeviceToken?.()
-    const privateKeyPem = await this.owner.getOrgDevicePrivateKey?.()
-    if (!member || !deviceToken || deviceToken.trim() === '' || !privateKeyPem || privateKeyPem.trim() === '') {
+    const privateKeyPem = member?.nativeAdminDevice ? undefined : await this.owner.getOrgDevicePrivateKey?.()
+    if (!member || !deviceToken?.trim() || (!member.nativeAdminDevice && !privateKeyPem?.trim())) {
       throw new RemoteError('desktopIm/cloud-not-enrolled', 'Connect this device to an organization first', {})
     }
     return { client, deviceToken, privateKeyPem, member }
@@ -1863,6 +1903,7 @@ export class CloudPublishStore {
     const pending = this.state.pendingEnrollment
     const activeMember = connected ? member : undefined
     return {
+      ...(activeMember?.nativeAdminDevice ? { nativeAdminDevice: true } : {}),
       configured: this.client !== undefined,
       connected,
       endpointUrl: this.state.endpointUrl ?? null,

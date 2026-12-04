@@ -9,6 +9,10 @@
 //! in-memory `AdminSession`, connect to the signing proxy socket, or confirm an
 //! approval or rollback decision.
 
+mod linux_install;
+
+pub mod linux_onboarding;
+
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -513,6 +517,7 @@ pub struct AdminBroker {
     /// NEVER populated from `PATH` or WebView/user runtime configuration.
     node_path: Mutex<Option<PathBuf>>,
     sessions: Mutex<HashMap<String, ActiveAdminSession>>,
+    bootstrap: linux_onboarding::BootstrapState,
     confirmation: Arc<dyn ConfirmationDriver>,
     force_isolation_unavailable: AtomicBool,
     #[cfg(any(test, feature = "harness"))]
@@ -544,6 +549,7 @@ impl AdminBroker {
             broker_dir,
             node_path: Mutex::new(bundled_node_path),
             sessions: Mutex::new(HashMap::new()),
+            bootstrap: Default::default(),
             confirmation,
             force_isolation_unavailable: AtomicBool::new(false),
             #[cfg(any(test, feature = "harness"))]

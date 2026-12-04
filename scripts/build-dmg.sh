@@ -84,6 +84,11 @@ fi
 [[ -x "$MACOS_BIN" ]] || fail "Contents/MacOS/dsh-desktop is not executable after restore"
 
 mkdir -p "$RESOURCES"
+LINUX_RELEASE_DIR="${DSH_DESKTOP_LINUX_RELEASE_DIR:-$REPO_ROOT/dist/linux-release/desktop-onboarding}"
+rm -rf -- "$RESOURCES/linux-bootstrap"
+if [[ "$BUILD_MODE" == public || -n "${DSH_DESKTOP_LINUX_RELEASE_DIR:-}" || -d "$LINUX_RELEASE_DIR" ]]; then
+  node "$REPO_ROOT/scripts/linux-release/stage-desktop-linux.mjs" "$LINUX_RELEASE_DIR" "$RESOURCES/linux-bootstrap"
+fi
 
 # Runtime accepts nested or flat CLI; the readiness gate requires nested.
 CLI_NESTED="$RESOURCES/installed-runtime-cli.js"

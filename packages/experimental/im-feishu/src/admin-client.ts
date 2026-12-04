@@ -544,6 +544,7 @@ export class RemoteResidentAdminClient {
     readonly enrollmentId: string
     readonly challengeId: string
     readonly signatureBase64: string
+    readonly deviceSecret?: string | undefined
   }): Promise<{
     readonly tenantId: string
     readonly organizationName: string

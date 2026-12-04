@@ -186,6 +186,11 @@ mod spec_tests {
     fn registered_commands_match_shell_and_admin_broker_contract() {
         let app = include_str!("app.rs");
         let harness = include_str!("bin/carrier-harness.rs");
+        let mut context = crate::app::desktop_context();
+        let acl = context.runtime_authority_mut();
+        let remote = tauri::ipc::Origin::Remote {
+            url: "https://example.org".parse().unwrap(),
+        };
         for command in [
             "runtime_configure",
             "runtime_get_config",
@@ -202,14 +207,31 @@ mod spec_tests {
             "admin_broker_exchange_admin_session",
             "admin_broker_privileged_request",
             "admin_broker_admin_api",
+            "admin_broker_pick_bootstrap_identity",
+            "admin_broker_discover_linux",
+            "admin_broker_resume_saved_linux",
+            "admin_broker_disconnect_saved_linux",
+            "admin_broker_enroll_linux",
             "admin_broker_ssh_install",
         ] {
             assert!(app.contains(command), "{command} missing from app.rs");
+            assert!(
+                acl.resolve_access(command, "main", "main", &tauri::ipc::Origin::Local).is_some(),
+                "{command} unavailable to the local main window"
+            );
+            assert!(acl.resolve_access(command, "main", "main", &remote).is_none());
+            assert!(acl.resolve_access(command, "other", "other", &tauri::ipc::Origin::Local).is_none());
             assert!(
                 harness.contains(command),
                 "{command} missing from carrier-harness"
             );
         }
+        // The signed installer resolves its payload through Tauri application resources.
+        let installer = "admin_broker_install_linux";
+        assert!(app.contains(installer));
+        assert!(acl.resolve_access(installer, "main", "main", &tauri::ipc::Origin::Local).is_some());
+        assert!(acl.resolve_access(installer, "main", "main", &remote).is_none());
+        assert!(acl.resolve_access(installer, "other", "other", &tauri::ipc::Origin::Local).is_none());
         let needle = concat!("workspace", "_set");
         assert!(!app.contains(needle));
         assert!(!harness.contains(needle));

@@ -629,6 +629,19 @@ describe('Desktop v2 organization onboarding, native Rust broker isolation, file
     expect(approved.body.request.status).toBe('activated')
     expect(approved.body.request.activation?.activeRevisionId).toBe(submitted.request.candidateRevisionId)
 
+    const nativeReceipt = {
+      source: 'native_ssh_bootstrap', endpointUrl, caCertPem: cert.certPem, serverCertSha256: cert.sha256,
+      tenantId: firstBegin.tenantId, memberId: firstBegin.memberId, deviceId: firstBegin.deviceId,
+      publicKeyFingerprint: firstBegin.publicKeyFingerprint, deviceToken: exchanged.enrollment.deviceToken,
+    }
+    await expect(adminDesktop.invoke('saveEnrolledFirstAdminDevice', {
+      input: { ...nativeReceipt, memberId: 'unrelated-user' },
+    })).rejects.toThrow('Server did not confirm')
+    const nativeStatus = await adminDesktop.invoke<CloudOrgConnectionSummary>('saveEnrolledFirstAdminDevice', { input: nativeReceipt })
+    expect(nativeStatus).toMatchObject({ connected: true, nativeAdminDevice: true, memberId: firstBegin.memberId, role: 'admin', deviceId: firstBegin.deviceId })
+    expect(await readFile(adminDesktop.credentialsPath, 'utf8')).not.toContain('PRIVATE KEY')
+    await expect(adminDesktop.invoke('beginCloudAdminSessionChallenge')).rejects.toThrow('native administrator connection')
+
     // 10. Live host SSH grant revocation immediately fences the active AdminSession inside the Rust broker!
     await revokeTenantAdmin({
       registerPath,

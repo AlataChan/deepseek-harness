@@ -146,6 +146,41 @@ fn admin_broker_admin_api(
     broker.0.admin_api_request(&args)
 }
 
+/// Display the system file chooser without exposing a key path to JavaScript.
+#[tauri::command]
+async fn admin_broker_pick_bootstrap_identity(broker: State<'_, AdminBrokerState>) -> Result<serde_json::Value,String> {
+    let broker = Arc::clone(&broker.0);
+    tauri::async_runtime::spawn_blocking(move || broker.pick_bootstrap_identity()).await.map_err(map_err)?
+}
+
+/// Inspect Linux privilege, release state and TLS identity through the selected SSH account.
+#[tauri::command]
+async fn admin_broker_discover_linux(args: crate::admin_broker::linux_onboarding::DiscoverLinuxArgs, broker: State<'_, AdminBrokerState>) -> Result<serde_json::Value,String> {
+    let broker = Arc::clone(&broker.0);
+    tauri::async_runtime::spawn_blocking(move || broker.discover_linux(args)).await.map_err(map_err)?
+}
+
+/// Renew a registered native administrator session through its saved connection.
+#[tauri::command]
+async fn admin_broker_resume_saved_linux(args:crate::admin_broker::linux_onboarding::SavedLinuxArgs,broker: State<'_,AdminBrokerState>)->Result<serde_json::Value,String>{
+    let broker=Arc::clone(&broker.0);
+    tauri::async_runtime::spawn_blocking(move ||broker.resume_saved_linux(args)).await.map_err(map_err)?
+}
+
+/// Stop forwarding for an explicitly disconnected native organization.
+#[tauri::command]
+async fn admin_broker_disconnect_saved_linux(args:crate::admin_broker::linux_onboarding::SavedLinuxArgs,broker:State<'_,AdminBrokerState>)->Result<(),String>{
+    let broker=Arc::clone(&broker.0);
+    tauri::async_runtime::spawn_blocking(move ||broker.disconnect_saved_linux(args)).await.map_err(map_err)?
+}
+
+/// Bind this native device to an inspected and verified Linux service.
+#[tauri::command]
+async fn admin_broker_enroll_linux(connection_id: String, broker: State<'_, AdminBrokerState>) -> Result<serde_json::Value,String> {
+    let broker = Arc::clone(&broker.0);
+    tauri::async_runtime::spawn_blocking(move || broker.enroll_linux(&connection_id)).await.map_err(map_err)?
+}
+
 /// Execute restricted SSH deployment (`octopus-ssh-deploy`) and post-SSH TLS 1.3 verification.
 #[tauri::command]
 fn admin_broker_ssh_install(
@@ -153,6 +188,21 @@ fn admin_broker_ssh_install(
     broker: State<'_, AdminBrokerState>,
 ) -> Result<SshInstallResult, String> {
     broker.0.ssh_install(&args)
+}
+
+/// Install a signed Linux release or update an existing resident service on a discovered host.
+#[tauri::command]
+async fn admin_broker_install_linux(
+    connection_id: String,
+    organization_name: String,
+    app: AppHandle,
+    broker: State<'_, AdminBrokerState>,
+) -> Result<(), String> {
+    let broker = Arc::clone(&broker.0);
+    let resources = app.path().resource_dir().map_err(map_err)?.join("resources");
+    tauri::async_runtime::spawn_blocking(move || {
+        broker.install_discovered_linux(&connection_id, &organization_name, &resources)
+    }).await.map_err(map_err)?
 }
 
 /**
@@ -1070,6 +1120,10 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+pub(crate) fn desktop_context() -> tauri::Context<tauri::Wry> {
+    tauri::generate_context!()
+}
+
 /// Start the desktop window process.
 pub fn run() {
     tauri::Builder::default()
@@ -1099,7 +1153,10 @@ pub fn run() {
             );
             let admin_broker = AdminBroker::new(&config_dir, bundled.node.clone())
                 .map_err(|err| std::io::Error::new(std::io::ErrorKind::Other, err))?;
-            app.manage(AdminBrokerState(Arc::new(admin_broker)));
+            let admin_broker = Arc::new(admin_broker);
+            let restore = Arc::clone(&admin_broker);
+            std::thread::spawn(move || restore.restore_registered_connections());
+            app.manage(AdminBrokerState(admin_broker));
             app.manage(AppState(Arc::new(Mutex::new(DesktopShell::new(
                 config_dir, cache_root, cli_path, path_value, bundled,
             )))));
@@ -1121,9 +1178,15 @@ pub fn run() {
             admin_broker_exchange_admin_session,
             admin_broker_privileged_request,
             admin_broker_admin_api,
+            admin_broker_pick_bootstrap_identity,
+            admin_broker_discover_linux,
+            admin_broker_resume_saved_linux,
+            admin_broker_disconnect_saved_linux,
+            admin_broker_enroll_linux,
             admin_broker_ssh_install,
+            admin_broker_install_linux,
         ])
-        .run(tauri::generate_context!())
+        .run(desktop_context())
         .expect("error while running octopus_DSH desktop");
 }
 

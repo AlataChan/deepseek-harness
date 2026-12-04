@@ -144,6 +144,7 @@ const firstAdminBeginBodySchema = z.object({
 const firstAdminCompleteBodySchema = z.object({
   enrollmentId: z.uuid(),
   challengeId: z.uuid(),
+  deviceSecret: z.string().regex(/^[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$/).optional(),
   signatureBase64: z.string().min(16).max(512),
 }).strict()
 

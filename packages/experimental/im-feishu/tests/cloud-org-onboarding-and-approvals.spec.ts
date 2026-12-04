@@ -10,7 +10,7 @@
  */
 
 import { execFileSync } from 'node:child_process'
-import { createHash, randomUUID, X509Certificate } from 'node:crypto'
+import { createHash, generateKeyPairSync, randomBytes, randomUUID, sign, X509Certificate } from 'node:crypto'
 import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -258,6 +258,65 @@ async function createOrgFixture(options?: {
 }
 
 describe('Octopus cloud onboarding, host grants, member publishing, approvals, and durable inbox', () => {
+  it('consumes a root-bound bootstrap once across competing devices, renews by device proof and honors hardware-only policy', async () => {
+    const fx = await createOrgFixture()
+    const ipc = new AdminControlIpcClient(fx.controlSocketPath, fx.tenantId)
+    expect(await ipc.firstAdminStatus()).toMatchObject({ firstAdminStatus: 'unclaimed', firstAdminMemberId: 'alice' })
+    const begin = async () => {
+      const keys = generateKeyPairSync('ec', { namedCurve: 'prime256v1' })
+      const publicKeyPem = keys.publicKey.export({ type: 'spki', format: 'pem' }).toString()
+      const started = await fx.client.beginFirstAdminEnrollment({ memberId: 'alice', deviceLabel: 'Mac', publicKeyPem })
+      const proof = (c: string) => sign('sha256', Buffer.from(`octopus-device-proof-v1:${c}`), keys.privateKey).toString('base64')
+      const command = {
+        tenantId: fx.tenantId, challengeId: started.challengeId, nonce: started.nonce,
+        memberId: 'alice', deviceId: started.deviceId, publicKeyFingerprint: started.publicKeyFingerprint,
+        verifiedSshPrincipal: 'alice@org.internal', sshKeyKind: 'server_admin_bootstrap' as const,
+      }
+      await expect(ipc.verifySshChallenge(command)).rejects.toMatchObject({ code: 'ADMIN_REQUIRED' })
+      const digest = createHash('sha256').update(JSON.stringify([fx.tenantId, started.challengeId, started.nonce,
+        'alice', started.deviceId, started.publicKeyFingerprint, 1])).digest('hex')
+      await writeFile(join(fx.root, `bootstrap-${started.challengeId}.grant`), JSON.stringify(digest) + '\n', { mode: 0o644 })
+      await expect(ipc.verifySshChallenge(command)).resolves.toMatchObject({ verified: true })
+      await expect(ipc.verifySshChallenge(command)).rejects.toMatchObject({ code: 'CHALLENGE_REPLAYED' })
+      const deviceSecret = randomBytes(32).toString('base64url')
+      const finish = () => fx.client.completeFirstAdminEnrollment({ challengeId: started.challengeId, enrollmentId: started.enrollmentId,
+        deviceSecret, signatureBase64: proof(`${started.proofChallenge}:${deviceSecret}`) })
+      await expect(fx.client.completeFirstAdminEnrollment({ challengeId: started.challengeId, enrollmentId: started.enrollmentId,
+        deviceSecret: randomBytes(32).toString('base64url'), signatureBase64: proof(`${started.proofChallenge}:${deviceSecret}`) }))
+        .rejects.toMatchObject({ code: 'DEVICE_PROOF_INVALID' })
+      return { proof, finish, deviceToken: `dsh-dev.${started.deviceId}.${deviceSecret}` }
+    }
+
+    const one = await begin()
+    const two = await begin()
+    const racing = await Promise.allSettled([one.finish(), two.finish()])
+    expect(racing.map(result => result.status).sort()).toEqual(['fulfilled', 'rejected'])
+    const winner = racing.findIndex(result => result.status === 'fulfilled')
+    const result = racing[winner]
+    if (result?.status !== 'fulfilled') throw new Error('Missing enrolled device')
+    const keys = winner === 0 ? one : two
+    const { deviceToken } = keys
+    expect(result.value.deviceToken).toBe(deviceToken)
+    await fx.restartTenant()
+    expect(await ipc.firstAdminStatus()).toMatchObject({ firstAdminStatus: 'claimed' })
+    const challenge = await fx.client.beginAdminSessionChallenge(deviceToken)
+    const exchange = (signatureBase64: string) => fx.client.exchangeAdminSession(deviceToken, {
+      challengeId: challenge.challengeId, signatureBase64,
+    })
+    await expect(exchange(keys.proof('another challenge'))).rejects.toMatchObject({ code: 'DEVICE_PROOF_INVALID' })
+    const session = await exchange(keys.proof(challenge.proofChallenge))
+    await expect(exchange(keys.proof(challenge.proofChallenge))).rejects.toMatchObject({ code: 'CHALLENGE_REPLAYED' })
+    const invitation = { intendedMemberId: 'member', intendedDisplayName: 'Member', authorizedProjects: ['proj-alpha'] }
+    await expect(fx.client.createInvitation(session.sessionToken, invitation)).resolves.toHaveProperty('inviteCode')
+    const register = await readTenantAdminRegister(fx.registerPath, fx.tenantId)
+    await writeTenantAdminRegisterAtomic(fx.registerPath, { ...register, firstAdminBootstrapPolicy: 'hardware_required' })
+    expect(await ipc.firstAdminStatus()).toMatchObject({ firstAdminStatus: 'hardware_required' })
+    await expect(fx.client.createInvitation(session.sessionToken, invitation)).rejects.toMatchObject({ code: 'ADMIN_GRANT_REVOKED' })
+    const blocked = await fx.client.beginAdminSessionChallenge(deviceToken)
+    await expect(fx.client.exchangeAdminSession(deviceToken, { challengeId: blocked.challengeId,
+      signatureBase64: keys.proof(blocked.proofChallenge) })).rejects.toMatchObject({ code: 'ADMIN_SESSION_REQUIRED' })
+  })
+
   it('migrates v1 deployment storage monotonically to v2, retains historic legacy token IDs, and disables legacy bearer privileges across all old routes', async () => {
     const root = await mkdtemp(join(tmpdir(), 'dsh-cloud-migrate-'))
     const cert = await generateCert(root)

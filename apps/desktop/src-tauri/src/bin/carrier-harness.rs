@@ -211,6 +211,39 @@ fn dispatch(
                 Err(error) => reply_err(out, request.id, error),
             };
         }
+        "admin_broker_pick_bootstrap_identity" => {
+            return match broker.pick_bootstrap_identity() {
+                Ok(value) => reply_ok(out, request.id, value),
+                Err(error) => reply_err(out, request.id, error),
+            };
+        }
+        "admin_broker_discover_linux" => {
+            let args = serde_json::from_value(request.args).map_err(|e| e.to_string())?;
+            return match broker.discover_linux(args) {
+                Ok(value) => reply_ok(out, request.id, value),
+                Err(error) => reply_err(out, request.id, error),
+            };
+        }
+        "admin_broker_resume_saved_linux" => {
+            let args = serde_json::from_value(request.args).map_err(|e| e.to_string())?;
+            return match broker.resume_saved_linux(args) {
+                Ok(value) => reply_ok(out, request.id, value),
+                Err(error) => reply_err(out, request.id, error),
+            };
+        }
+        "admin_broker_disconnect_saved_linux" => {
+            let args = serde_json::from_value(request.args).map_err(|e| e.to_string())?;
+            return match broker.disconnect_saved_linux(args) {
+                Ok(()) => reply_ok(out, request.id, Value::Null),
+                Err(error) => reply_err(out, request.id, error),
+            };
+        }
+        "admin_broker_enroll_linux" => {
+            return match broker.enroll_linux(request.args["connectionId"].as_str().ok_or("connectionId required")?) {
+                Ok(value) => reply_ok(out, request.id, value),
+                Err(error) => reply_err(out, request.id, error),
+            };
+        }
         "admin_broker_ssh_install" => {
             let args: SshInstallArgs =
                 serde_json::from_value(request.args).map_err(|e| e.to_string())?;

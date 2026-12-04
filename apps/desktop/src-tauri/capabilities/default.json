@@ -9,6 +9,7 @@
     "allow-runtime-resolve",
     "allow-carrier-open",
     "allow-carrier-send",
-    "allow-cache-bundle"
+    "allow-cache-bundle",
+    "allow-desktop-admin-broker"
   ]
 }

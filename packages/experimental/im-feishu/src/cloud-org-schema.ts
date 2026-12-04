@@ -107,7 +107,8 @@ export const orgDeviceRecordSchema = z.object({
   publicKeyFingerprint: sha256HexSchema,
   tokenHash: sha256HexSchema,
   status: z.enum(['active', 'revoked']),
-  enrolledVia: z.enum(['first_admin_ssh', 'invite_admin_confirmed', 'invite_feishu_confirmed']),
+  bootstrapGrantGeneration: z.number().int().positive().optional(),
+  enrolledVia: z.enum(['server_admin_bootstrap', 'first_admin_ssh', 'invite_admin_confirmed', 'invite_feishu_confirmed']),
   createdAt: z.iso.datetime(),
   revokedAt: z.iso.datetime().nullable(),
   revokedByMemberId: z.string().min(1).nullable(),
@@ -191,6 +192,7 @@ export const adminSshChallengeRecordSchema = z.object({
   enrollmentId: z.uuid().nullable(),
   status: z.enum(['pending', 'verified', 'consumed', 'expired', 'rejected']),
   verifiedSshPrincipal: z.string().min(1).nullable(),
+  verifiedByServerAdmin: z.literal(true).optional(),
   verifiedGrantGeneration: z.number().int().positive().nullable(),
   verifiedRegisterGeneration: z.number().int().positive().nullable(),
   verifiedAt: z.iso.datetime().nullable(),
@@ -204,6 +206,7 @@ export type AdminSshChallengeRecord = z.infer<typeof adminSshChallengeRecordSche
 
 /** Short-lived, revocable HTTPS administrator session issued after SSH challenge verification. */
 export const adminSessionRecordSchema = z.object({
+  verifiedByServerAdmin: z.literal(true).optional(),
   sessionId: z.uuid(),
   sessionTokenHash: sha256HexSchema,
   tenantId: z.string().trim().min(1).max(128),
@@ -402,15 +405,15 @@ export function generateDeviceKeyPair(): {
 }
 
 /**
- * Validate an Ed25519 SPKI public key PEM and compute its deterministic SHA-256 hex fingerprint.
+ * Validate an Ed25519 or P-256 SPKI public key PEM and compute its deterministic SHA-256 hex fingerprint.
  *
- * @param publicKeyPem - PEM-encoded Ed25519 SPKI public key.
+ * @param publicKeyPem - PEM-encoded device SPKI public key.
  * @returns 64-character lowercase SHA-256 hex digest of the DER-encoded SPKI.
  */
 export function computePublicKeyFingerprint(publicKeyPem: string): string {
   const key = createPublicKey(publicKeyPem)
-  if (key.asymmetricKeyType !== 'ed25519') {
-    throw new Error(`Device public key must be Ed25519 (got '${String(key.asymmetricKeyType)}')`)
+  if (key.asymmetricKeyType !== 'ed25519' && !(key.asymmetricKeyType === 'ec' && key.asymmetricKeyDetails?.namedCurve === 'prime256v1')) {
+    throw new Error('Device public key must be Ed25519 or P-256')
   }
   const der = key.export({ type: 'spki', format: 'der' })
   return createHash('sha256').update(der).digest('hex')
@@ -433,11 +436,11 @@ export function signDeviceProof(privateKeyPem: string, challenge: string): strin
 }
 
 /**
- * Verify a desktop device's Ed25519 proof-of-possession signature against its registered public key.
+ * Verify a desktop device's Ed25519 or P-256 proof-of-possession signature against its registered public key.
  *
- * @param publicKeyPem - PEM-encoded Ed25519 SPKI public key.
+ * @param publicKeyPem - PEM-encoded device SPKI public key.
  * @param challenge - Server-issued opaque challenge string.
- * @param signatureBase64 - Base64-encoded Ed25519 signature.
+ * @param signatureBase64 - Base64-encoded Ed25519 or DER ECDSA signature.
  * @returns True only when the signature cryptographically proves possession of the private key.
  */
 export function verifyDeviceKeySignature(
@@ -447,11 +450,12 @@ export function verifyDeviceKeySignature(
 ): boolean {
   try {
     const key = createPublicKey(publicKeyPem)
-    if (key.asymmetricKeyType !== 'ed25519') return false
+    const p256 = key.asymmetricKeyType === 'ec' && key.asymmetricKeyDetails?.namedCurve === 'prime256v1'
+    if (!p256 && key.asymmetricKeyType !== 'ed25519') return false
     const sig = Buffer.from(signatureBase64, 'base64')
-    if (sig.length !== 64) return false
+    if (!p256 && sig.length !== 64) return false
     const payload = Buffer.from(`octopus-device-proof-v1:${challenge}`, 'utf8')
-    return cryptoVerify(null, payload, key, sig)
+    return cryptoVerify(p256 ? 'sha256' : null, payload, key, sig)
   } catch {
     return false
   }

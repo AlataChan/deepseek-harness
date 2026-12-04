@@ -74,6 +74,7 @@ export const tenantAdminRegisterSchema = z.object({
   organizationName: z.string().trim().min(1).max(128),
   registerGeneration: z.number().int().positive(),
   updatedAt: z.iso.datetime(),
+  firstAdminBootstrapPolicy: z.enum(['server_admin', 'hardware_required']).optional(),
   admins: z.array(adminRegisterEntrySchema),
   auditLog: z.array(adminRegisterAuditEntrySchema).default([]),
 }).strict()
@@ -256,6 +257,7 @@ export interface InitAdminRegisterInput {
   readonly registerPath: string
   readonly tenantId: string
   readonly organizationName: string
+  readonly firstAdminBootstrapPolicy?: TenantAdminRegister['firstAdminBootstrapPolicy']
   readonly firstAdmin: {
     readonly memberId: string
     readonly displayName: string
@@ -294,6 +296,7 @@ export async function initAdminRegister(input: InitAdminRegisterInput): Promise<
     organizationName: input.organizationName,
     registerGeneration: 1,
     updatedAt: nowIso,
+    ...(input.firstAdminBootstrapPolicy ? { firstAdminBootstrapPolicy: input.firstAdminBootstrapPolicy } : {}),
     admins: [entry],
     auditLog: [{
       seq: 1,
@@ -491,7 +494,7 @@ export async function revokeTenantAdmin(input: RevokeTenantAdminInput): Promise<
         revokedMemberId: revoked.memberId,
         revokedGrantGeneration: target.grantGeneration,
       })
-      if (!ack.fenced || ack.fencedRegisterGeneration < nextRegisterGeneration) {
+      if (ack.fencedRegisterGeneration < nextRegisterGeneration) {
         throw new AdminRegisterError(
           'FENCE_UNCONFIRMED',
           'Tenant runtime writer did not confirm fencing of the revoked administrator generation',
@@ -670,7 +673,7 @@ export async function recoverTenantAdmin(input: RecoverTenantAdminInput): Promis
       registerGeneration: nextRegisterGeneration,
       ...(revoked ? { revokedMemberId: revoked.memberId, revokedGrantGeneration: revokedPriorGeneration } : {}),
     })
-    if (!ack.fenced || ack.fencedRegisterGeneration < nextRegisterGeneration) {
+    if (ack.fencedRegisterGeneration < nextRegisterGeneration) {
       throw new AdminRegisterError('FENCE_UNCONFIRMED', 'Tenant runtime writer did not confirm recovery fencing')
     }
     return {
@@ -703,7 +706,7 @@ export const verifySshChallengeCommandSchema = z.object({
   deviceId: z.uuid(),
   publicKeyFingerprint: sha256HexSchema,
   verifiedSshPrincipal: z.string().trim().min(1).max(256),
-  sshKeyKind: z.enum(['admin_personal', 'deployment', 'shared']),
+  sshKeyKind: z.enum(['admin_personal', 'deployment', 'shared', 'server_admin_bootstrap']),
 }).strict()
 
 /** Validated SSH challenge verification payload sent from host SSH verifier to tenant runtime. */
@@ -720,7 +723,18 @@ export const fenceAdminRegisterCommandSchema = z.object({
 /** Validated administrator register fencing command. */
 export type FenceAdminRegisterCommand = z.infer<typeof fenceAdminRegisterCommandSchema>
 
+const firstAdminStatusSchema = z.object({
+  tenantId: z.string().min(1),
+  organizationName: z.string().min(1),
+  firstAdminMemberId: z.string(),
+  firstAdminStatus: z.enum(['unclaimed', 'claimed', 'hardware_required', 'unavailable']),
+}).strict()
+
+/** Host-authorized onboarding discovery returned by the tenant writer. */
+export type FirstAdminStatus = z.infer<typeof firstAdminStatusSchema>
+
 const adminControlRequestSchema = z.discriminatedUnion('type', [
+  z.object({ id: z.uuid(), type: z.literal('first_admin_status') }).strict(),
   z.object({
     id: z.string().min(1),
     type: z.literal('init'),
@@ -740,6 +754,7 @@ const adminControlRequestSchema = z.discriminatedUnion('type', [
 ])
 
 const adminControlResponseSchema = z.discriminatedUnion('type', [
+  z.object({ id: z.uuid(), type: z.literal('first_admin_status_ack'), status: firstAdminStatusSchema }).strict(),
   z.object({
     id: z.string().min(1),
     type: z.literal('init_ack'),
@@ -773,6 +788,8 @@ const adminControlResponseSchema = z.discriminatedUnion('type', [
 
 /** Tenant-runtime callback interface handling host-side SSH verification and revocation fencing. */
 export interface AdminControlHandler {
+  /** Discover the designated first administrator and whether first-device enrollment is available. */
+  firstAdminStatus(): Promise<FirstAdminStatus>
   /** Verify and consume an SSH challenge inside the tenant runtime's serialized writer. */
   verifySshChallenge(command: VerifySshChallengeCommand): Promise<{
     readonly verified: true
@@ -931,6 +948,10 @@ export class AdminControlIpcServer {
         socket.end()
         return
       }
+      if (frame.type === 'first_admin_status') {
+        writeControlFrame(socket, { id: frame.id, type: 'first_admin_status_ack', status: await this.handler.firstAdminStatus() })
+        return
+      }
       if (frame.type === 'verify_ssh_challenge') {
         if (frame.command.tenantId !== this.expectedTenantId) {
           writeControlFrame(socket, { id: frame.id, type: 'error', code: 'TENANT_MISMATCH', message: 'Tenant mismatch' })
@@ -987,6 +1008,15 @@ export class AdminControlIpcClient {
     private readonly tenantId: string,
     private readonly timeoutMs = 5_000,
   ) {}
+
+  /** Read the current first-device enrollment state from the live tenant writer.
+   * @returns Host-assigned first administrator identity and enrollment availability.
+   */
+  async firstAdminStatus(): Promise<FirstAdminStatus> {
+    const response = await this.roundTrip({ id: randomUUID(), type: 'first_admin_status' })
+    if (response.type !== 'first_admin_status_ack') throw new Error('Unexpected first administrator status response')
+    return response.status
+  }
 
   /**
    * Submit a host-verified SSH challenge attestation to the tenant runtime writer.

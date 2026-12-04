@@ -11,6 +11,7 @@ import type { ClientTransportHooks } from '@deepseek-ai/dsh-client-connection/cl
 import {
   bootDesktopClient,
   DEFAULT_HANDSHAKE_TIMEOUT_MS,
+  type DesktopAdminBrokerBridge,
   resetDesktopBootstrapForTests,
 } from '../src/bootstrap.ts'
 import type { DesktopDownlinkEvent, DesktopShellPort } from '../src/harness-port.ts'
@@ -110,6 +111,7 @@ function createMockPort(options: {
         }
       }
       if (cmd === 'carrier_send') return undefined
+      if (cmd.startsWith('admin_broker_')) return null
       throw new Error(`unexpected command ${cmd}`)
     },
     createChannel(listener) {
@@ -353,6 +355,32 @@ describe('bootDesktopClient', () => {
     expect(hooks?.ownsHost).toBe(true)
     expect(typeof hooks?.fetch).toBe('function')
     expect(typeof hooks?.openStream).toBe('function')
+  })
+
+  it('routes Linux onboarding to the native window commands with their registered argument names', async () => {
+    const { port, commands } = createMockPort({})
+    await bootDesktopClient({
+      port, root: document.createElement('div'), extensionVersion: 'test',
+      loadBundle: async () => {}, createAppEntry: () => ({ run: async () => {} }),
+    })
+    const broker = (globalThis as { __DSH_ADMIN_BROKER__?: DesktopAdminBrokerBridge }).__DSH_ADMIN_BROKER__
+    if (broker === undefined) throw new Error('native administration bridge missing after boot')
+    const connection = { host: 'example.org', sshUser: 'ubuntu', port: 22, keyId: 'picked-file' }
+    const session = { tenantId: 'demo', endpointUrl: 'https://127.0.0.1:8444', serverCertSha256: 'a'.repeat(64) }
+    await broker.pickBootstrapIdentity()
+    await broker.discoverLinux(connection)
+    await broker.installLinux({ connectionId: 'inspected', organizationName: 'Example' })
+    await broker.enrollLinux({ connectionId: 'inspected' })
+    await broker.resumeSavedLinux(session)
+    await broker.disconnectSavedLinux(session)
+    expect(commands.filter(({ cmd }) => cmd.startsWith('admin_broker_'))).toEqual([
+      { cmd: 'admin_broker_pick_bootstrap_identity' },
+      { cmd: 'admin_broker_discover_linux', args: { args: connection } },
+      { cmd: 'admin_broker_install_linux', args: { connectionId: 'inspected', organizationName: 'Example' } },
+      { cmd: 'admin_broker_enroll_linux', args: { connectionId: 'inspected' } },
+      { cmd: 'admin_broker_resume_saved_linux', args: { args: session } },
+      { cmd: 'admin_broker_disconnect_saved_linux', args: { args: session } },
+    ])
   })
 
   it('executes the module-system and runtime rows before constructing the app entry', async () => {

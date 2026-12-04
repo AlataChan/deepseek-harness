@@ -9,6 +9,7 @@
  */
 
 import { z } from 'zod'
+import { residentAdminEndpointUrlClientSchema, residentAdminSha256ClientSchema } from '../cloud-publish-schema.ts'
 
 /** Platform isolation capability status returned by the native Rust broker. */
 export const adminIsolationStatusSchema = z.object({
@@ -114,8 +115,70 @@ export const sshInstallResultSchema = z.object({
 /** Parsed guided SSH installation result. */
 export type SshInstallClient = z.infer<typeof sshInstallResultSchema>
 
+const bootstrapIdentitySchema = z.object({ keyId: z.string().min(1), name: z.string().min(1) }).strict()
+
+const discoveryBase = z.object({ connectionId: z.string().min(1) })
+const discoverySchema = z.discriminatedUnion('state', [
+  discoveryBase.extend({ state: z.literal('new'), organizationName: z.string().min(1).optional() }),
+  discoveryBase.extend({
+    state: z.literal('legacy'),
+    organizationName: z.string().min(1),
+    firstAdminMemberId: z.string().min(1),
+  }),
+  discoveryBase.extend({
+    state: z.literal('installed'),
+    tenantId: z.string().min(1),
+    organizationName: z.string().min(1),
+    firstAdminMemberId: z.string().min(1),
+    enrolled: z.boolean(),
+    canResume: z.boolean().optional(),
+    hardwareRequired: z.boolean(),
+  }),
+])
+
+const nativeEnrollmentSchema = z.object({
+  session: redactedAdminSessionSchema,
+  endpointUrl: residentAdminEndpointUrlClientSchema,
+  caCertPem: z.string().min(1),
+  serverCertSha256: residentAdminSha256ClientSchema,
+  enrollment: z.object({
+    device: z.object({ publicKeyFingerprint: residentAdminSha256ClientSchema }),
+    deviceToken: z.string().min(1),
+  }),
+})
+
+/** Result of a native file selection. The private key path remains with the native broker. */
+export type LinuxBootstrapIdentity = z.infer<typeof bootstrapIdentitySchema>
+
+/** Verified server installation and enrollment status. */
+export type LinuxDiscovery = z.infer<typeof discoverySchema>
+
+/** A pinned host and native SSH identity chosen for server setup. */
+export interface LinuxDiscoveryInput {
+  readonly host: string
+  readonly port: number
+  readonly sshUser: string
+  readonly keyId: string
+}
+
+/** Identifiers of a previously registered server on this desktop. */
+export interface SavedLinuxConnection {
+  readonly tenantId: string
+  readonly endpointUrl: string
+  readonly serverCertSha256: string
+}
+
+/** Completed native enrollment and ordinary member credential for the companion. */
+export type LinuxEnrollment = z.infer<typeof nativeEnrollmentSchema>
+
 /** Browser-safe client interface to the OS-isolated native administrator broker. */
 export interface NativeAdminBrokerClient {
+  resumeSavedLinux(this: void, args: SavedLinuxConnection): Promise<LinuxEnrollment>
+  disconnectSavedLinux(this: void, args: SavedLinuxConnection): Promise<void>
+  pickBootstrapIdentity(this: void): Promise<LinuxBootstrapIdentity | null>
+  discoverLinux(this: void, args: LinuxDiscoveryInput): Promise<LinuxDiscovery>
+  installLinux(this: void, args: { connectionId: string; organizationName: string }): Promise<void>
+  enrollLinux(this: void, args: { connectionId: string }): Promise<LinuxEnrollment>
   isolationStatus(this: void): Promise<AdminIsolationStatusClient>
   sessionStatus(this: void, tenantId: string): Promise<RedactedAdminSessionClient | null>
   clearSession(this: void, tenantId?: string): Promise<void>
@@ -178,6 +241,12 @@ export interface NativeAdminBrokerClient {
 }
 
 interface RawWindowAdminBroker {
+  resumeSavedLinux(args: SavedLinuxConnection): Promise<unknown>
+  disconnectSavedLinux(args: SavedLinuxConnection): Promise<unknown>
+  pickBootstrapIdentity(): Promise<unknown>
+  discoverLinux(args: LinuxDiscoveryInput): Promise<unknown>
+  installLinux(args: { connectionId: string; organizationName: string }): Promise<unknown>
+  enrollLinux(args: { connectionId: string }): Promise<unknown>
   isolationStatus(): Promise<unknown>
   sessionStatus(tenantId: string): Promise<unknown>
   clearSession(tenantId?: string): Promise<void>
@@ -216,6 +285,36 @@ function unavailableError(): Error {
  */
 export function createWindowNativeAdminBroker(): NativeAdminBrokerClient {
   return {
+    resumeSavedLinux: async (args) => {
+      const raw = getRawWindowBroker()
+      if (!raw) throw unavailableError()
+      return nativeEnrollmentSchema.parse(await raw.resumeSavedLinux(args))
+    },
+    disconnectSavedLinux: async (args) => {
+      const raw = getRawWindowBroker()
+      if (!raw) throw unavailableError()
+      await raw.disconnectSavedLinux(args)
+    },
+    pickBootstrapIdentity: async () => {
+      const raw = getRawWindowBroker()
+      if (!raw) throw unavailableError()
+      return bootstrapIdentitySchema.nullable().parse(await raw.pickBootstrapIdentity())
+    },
+    discoverLinux: async (args) => {
+      const raw = getRawWindowBroker()
+      if (!raw) throw unavailableError()
+      return discoverySchema.parse(await raw.discoverLinux(args))
+    },
+    installLinux: async (args) => {
+      const raw = getRawWindowBroker()
+      if (!raw) throw unavailableError()
+      await raw.installLinux(args)
+    },
+    enrollLinux: async (args) => {
+      const raw = getRawWindowBroker()
+      if (!raw) throw unavailableError()
+      return nativeEnrollmentSchema.parse(await raw.enrollLinux(args))
+    },
     isolationStatus: async () => {
       const raw = getRawWindowBroker()
       if (!raw) return FAIL_CLOSED_STATUS

@@ -4,7 +4,7 @@
  * on Linux, staging/activating/rolling back revisions, and binding Feishu group routes.
  */
 
-import { useEffect, useId, useState } from 'react'
+import { useEffect, useId, useMemo, useState } from 'react'
 import type {
   CloudActivateInput,
   CloudActivateResult,
@@ -140,20 +140,19 @@ export function ResidentPublishPanel({ actions, t }: {
   const [isolation, setIsolation] = useState<AdminIsolationStatusClient | null>(null)
   const [adminSession, setAdminSession] = useState<RedactedAdminSessionClient | null>(null)
   const [pendingCount, setPendingCount] = useState<number>(0)
-  const broker = actions.broker ?? createWindowNativeAdminBroker()
+  const broker = useMemo(() => actions.broker ?? createWindowNativeAdminBroker(), [actions.broker])
 
   useEffect(() => {
     if (!hasV2OrgFlow || !actions.org || !actions.inbox) return
     const lifetime = new AbortController()
     const orgActions = actions.org
     const inboxActions = actions.inbox
-    void Promise.all([
-      orgActions.getOrgStatus(lifetime.signal),
-      broker.isolationStatus(),
-    ]).then(async ([loadedOrg, loadedIsolation]) => {
+    void broker.isolationStatus().then((loadedIsolation) => {
+      if (!lifetime.signal.aborted) setIsolation(loadedIsolation)
+    })
+    void orgActions.getOrgStatus(lifetime.signal).then(async (loadedOrg) => {
       if (lifetime.signal.aborted) return
       setOrgStatus(loadedOrg)
-      setIsolation(loadedIsolation)
       if (loadedOrg.connected && loadedOrg.draft) {
         setActiveTab('review')
       }

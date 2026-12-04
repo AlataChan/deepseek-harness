@@ -626,7 +626,8 @@ export const cloudOrgDeviceClientSchema = z.object({
   publicKeyPem: z.string().min(1),
   publicKeyFingerprint: z.string().regex(/^[0-9a-f]{64}$/),
   status: z.enum(['active', 'revoked']),
-  enrolledVia: z.enum(['first_admin_ssh', 'invite_admin_confirmed', 'invite_feishu_confirmed']),
+  bootstrapGrantGeneration: z.number().int().positive().optional(),
+  enrolledVia: z.enum(['server_admin_bootstrap', 'first_admin_ssh', 'invite_admin_confirmed', 'invite_feishu_confirmed']),
   createdAt: z.string(),
   revokedAt: z.string().nullable(),
   revokedByMemberId: z.string().nullable(),
@@ -667,6 +668,7 @@ export type CloudPublishDraft = z.infer<typeof cloudPublishDraftSchema>
 
 /** Non-secret organization connection, device identity, and draft state returned to Desktop UI. */
 export const cloudOrgConnectionSummarySchema = z.object({
+  nativeAdminDevice: z.literal(true).optional(),
   configured: z.boolean(),
   connected: z.boolean(),
   endpointUrl: z.string().nullable(),
@@ -771,7 +773,7 @@ export const cloudFirstAdminBeginResultSchema = z.object({
 export type CloudFirstAdminBeginResult = z.infer<typeof cloudFirstAdminBeginResultSchema>
 
 /** Input to persist ONLY the member device credential after the native broker exchanged the AdminSession into Rust RAM. */
-export const cloudSaveFirstAdminDeviceInputSchema = z.object({
+const sshEnrollmentReceiptSchema = z.object({
   enrollmentId: z.uuid(),
   tenantId: z.string().min(1),
   organizationName: z.string().min(1),
@@ -780,6 +782,22 @@ export const cloudSaveFirstAdminDeviceInputSchema = z.object({
   deviceToken: z.string().min(1),
   capabilities: linuxCapabilitiesClientSchema,
 }).strict()
+
+/** Receipt used to verify a native device enrollment over pinned TLS before persisting ordinary member access. */
+export const cloudSaveFirstAdminDeviceInputSchema = z.union([
+  sshEnrollmentReceiptSchema,
+  z.object({
+    source: z.literal('native_ssh_bootstrap'),
+    endpointUrl: residentAdminEndpointUrlClientSchema,
+    caCertPem: z.string().min(1),
+    serverCertSha256: z.string().regex(/^[0-9a-f]{64}$/i),
+    tenantId: z.string().min(1),
+    memberId: z.string().min(1),
+    deviceId: z.uuid(),
+    publicKeyFingerprint: z.string().regex(/^[0-9a-f]{64}$/i),
+    deviceToken: z.string().min(1),
+  }).strict(),
+])
 
 /** Input accepted by `DesktopIm.saveEnrolledFirstAdminDevice`. */
 export type CloudSaveFirstAdminDeviceInput = z.input<typeof cloudSaveFirstAdminDeviceInputSchema>

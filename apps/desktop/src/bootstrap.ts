@@ -116,8 +116,19 @@ export interface DesktopAdminBrokerBridge {
   privilegedRequest(args: Record<string, unknown>): Promise<unknown>
   /** Execute a read-only or non-destructive administration API call through the in-memory session. */
   adminApiRequest(args: Record<string, unknown>): Promise<unknown>
+  /** Choose a local bootstrap login key in a native panel. */
+  pickBootstrapIdentity(): Promise<unknown>
+  /** Inspect a pinned Linux host and verify its organization service. */
+  discoverLinux(args: Record<string, unknown>): Promise<unknown>
+  /** Renew the saved organization's Secure Enclave device session. */
+  resumeSavedLinux(args: Record<string, unknown>): Promise<unknown>
+  /** Stop automatic connection to an organization after leaving it. */
+  disconnectSavedLinux(args: Record<string, unknown>): Promise<void>
+  /** Confirm enrollment or renew the inspected administrator device session. */
+  enrollLinux(args: { connectionId: string }): Promise<unknown>
   /** Execute restricted SSH deployment (`octopus-ssh-deploy`) and verify HTTPS after SSH closes. */
   sshInstall(args: Record<string, unknown>): Promise<unknown>
+  installLinux(args: Record<string, unknown>): Promise<void>
 }
 
 /**
@@ -517,7 +528,13 @@ async function finishDesktopClient(
     exchangeAdminSession: (args: Record<string, unknown>) => options.port.invoke('admin_broker_exchange_admin_session', { args }),
     privilegedRequest: (args: Record<string, unknown>) => options.port.invoke('admin_broker_privileged_request', { args }),
     adminApiRequest: (args: Record<string, unknown>) => options.port.invoke('admin_broker_admin_api', { args }),
+    pickBootstrapIdentity: () => options.port.invoke('admin_broker_pick_bootstrap_identity'),
+    discoverLinux: (args: Record<string, unknown>) => options.port.invoke('admin_broker_discover_linux', { args }),
+    resumeSavedLinux: args => options.port.invoke('admin_broker_resume_saved_linux', { args }),
+    disconnectSavedLinux: async (args) => { await options.port.invoke('admin_broker_disconnect_saved_linux', { args }) },
+    enrollLinux: ({ connectionId }) => options.port.invoke('admin_broker_enroll_linux', { connectionId }),
     sshInstall: (args: Record<string, unknown>) => options.port.invoke('admin_broker_ssh_install', { args }),
+    installLinux: async (args: Record<string, unknown>) => { await options.port.invoke('admin_broker_install_linux', args) },
   }
   ;(globalThis as { __DSH_ADMIN_BROKER__?: DesktopAdminBrokerBridge }).__DSH_ADMIN_BROKER__ = adminBroker
   const seams: BootSeams = { loadBundle }

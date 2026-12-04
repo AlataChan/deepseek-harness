@@ -27,3 +27,25 @@ commands.allow = ["carrier_send"]
 identifier = "allow-cache-bundle"
 description = "Hash-copy one announced Client bundle into the asset-protocol cache"
 commands.allow = ["cache_bundle"]
+
+[[permission]]
+identifier = "allow-desktop-admin-broker"
+description = "Use the native administrator broker from the local main window"
+commands.allow = [
+  "admin_broker_isolation_status",
+  "admin_broker_session_status",
+  "admin_broker_clear_session",
+  "admin_broker_ssh_host_key_probe",
+  "admin_broker_ssh_trust_host_key",
+  "admin_broker_ssh_verify_challenge",
+  "admin_broker_exchange_admin_session",
+  "admin_broker_privileged_request",
+  "admin_broker_admin_api",
+  "admin_broker_pick_bootstrap_identity",
+  "admin_broker_discover_linux",
+  "admin_broker_resume_saved_linux",
+  "admin_broker_disconnect_saved_linux",
+  "admin_broker_enroll_linux",
+  "admin_broker_ssh_install",
+  "admin_broker_install_linux",
+]

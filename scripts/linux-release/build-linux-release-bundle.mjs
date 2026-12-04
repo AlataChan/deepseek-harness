@@ -17,6 +17,7 @@ import { existsSync } from 'node:fs'
 import { promises as fs } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
+import { reuseSignedPlatform } from './reuse-signed-platform.mjs'
 import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
 import {
@@ -113,35 +114,43 @@ async function main() {
     ], 300_000)
 
     // 2. Compile matching Linux native binaries inside the pinned Linux image.
-    const nativePrepRaw = await run('pnpm', [
-      'exec', 'tsx',
-      join(REPO_ROOT, 'packages/experimental/im-feishu/tests/linux/prepare-runtime-artifact.ts'),
-      dockerContext,
-      dockerImage,
-      releaseDir,
-    ], 300_000)
-    const nativePrep = JSON.parse(nativePrepRaw.split('\n').filter(Boolean).at(-1) ?? '{}')
+    const priorBundle = optionalStringFlag(flags, 'reuse-signed-platform')
+    let nativePrep
+    let nodeVersion
+    if (priorBundle) {
+      nativePrep = await reuseSignedPlatform({bundle: resolve(priorBundle), signingKeyPath, releaseDir, repoRoot: REPO_ROOT})
+      nodeVersion = nativePrep.nodeVersion
+    } else {
+      const nativePrepRaw = await run('pnpm', [
+        'exec', 'tsx',
+        join(REPO_ROOT, 'packages/experimental/im-feishu/tests/linux/prepare-runtime-artifact.ts'),
+        dockerContext,
+        dockerImage,
+        releaseDir,
+      ], 300_000)
+      nativePrep = JSON.parse(nativePrepRaw.split('\n').filter(Boolean).at(-1) ?? '{}')
+      // 3. Extract matching Linux Node 24 binary from the pinned Linux image.
+      const containerName = `octopus-node-extract-${randomUUID().slice(0, 8)}`
+      nodeContainer = await run('docker', [
+        '--context', dockerContext,
+        'create', '--name', containerName,
+        dockerImage, '/bin/true',
+      ], 60_000)
+      await run('docker', [
+        '--context', dockerContext,
+        'cp', `${nodeContainer}:/usr/local/bin/node`, join(releaseDir, 'bin/node'),
+      ], 120_000)
+      await fs.chmod(join(releaseDir, 'bin/node'), 0o755)
+      nodeVersion = await run('docker', [
+        '--context', dockerContext,
+        'run', '--rm', dockerImage, '/usr/local/bin/node', '-v',
+      ], 30_000)
+    }
     const arch = typeof nativePrep.arch === 'string' ? nativePrep.arch : 'arm64'
     if (arch !== 'arm64' && arch !== 'x64') {
       throw createCodedError('UNSUPPORTED_ARCH', `Unexpected Linux architecture '${arch}'`)
     }
 
-    // 3. Extract matching Linux Node 24 binary from the pinned Linux image.
-    const containerName = `octopus-node-extract-${randomUUID().slice(0, 8)}`
-    nodeContainer = await run('docker', [
-      '--context', dockerContext,
-      'create', '--name', containerName,
-      dockerImage, '/bin/true',
-    ], 60_000)
-    await run('docker', [
-      '--context', dockerContext,
-      'cp', `${nodeContainer}:/usr/local/bin/node`, join(releaseDir, 'bin/node'),
-    ], 120_000)
-    await fs.chmod(join(releaseDir, 'bin/node'), 0o755)
-    const nodeVersion = await run('docker', [
-      '--context', dockerContext,
-      'run', '--rm', dockerImage, '/usr/local/bin/node', '-v',
-    ], 30_000)
     const nodeSha256 = await sha256File(join(releaseDir, 'bin/node'))
 
     // 3b. Prune non-Linux or wrong-architecture optional platform packages to keep the Linux bundle lean.
@@ -188,6 +197,7 @@ async function main() {
       'release-lib.mjs',
       'octopus-admin-grant.mjs',
       'octopus-ssh-admin-verify.mjs',
+      'octopus-first-admin.mjs',
       'octopus-ssh-deploy.mjs',
       'octopus-linux-install.mjs',
       'octopus-ssh-deploy-bootstrap.sh',

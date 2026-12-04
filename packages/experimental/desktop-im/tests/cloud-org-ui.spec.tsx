@@ -8,7 +8,7 @@
  */
 
 import { useState } from 'react'
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { ResidentPublishPanel, type ResidentCloudActions } from '../src/client/ResidentPublishPanel.tsx'
 import { CloudReleaseReviewForm, CloudReviewedFilesMismatchError } from '../src/client/CloudReleaseReviewForm.tsx'
@@ -161,6 +161,12 @@ function makeFixture(options: { isolated?: boolean; withSession?: boolean } = {}
   }))
 
   const broker: NativeAdminBrokerClient = {
+    resumeSavedLinux: vi.fn(async () => { throw new Error('No saved connection') }),
+    disconnectSavedLinux: vi.fn(async () => undefined),
+    pickBootstrapIdentity: vi.fn(async () => ({ keyId: 'selected-key', name: 'organization.pem' })),
+    discoverLinux: vi.fn(async () => { throw new Error('Discovery unavailable') }),
+    installLinux: vi.fn(async () => { throw new Error('Installation unavailable') }),
+    enrollLinux: vi.fn(async () => { throw new Error('Enrollment unavailable') }),
     isolationStatus: vi.fn(async () => ({
       isolated,
       platform: isolated ? 'macos' : 'web',
@@ -452,13 +458,147 @@ describe('Desktop v2 Cloud Onboarding, Interactive File Picker, Audience Guard, 
     expect((screen.getByText(zh.cloudSshRunInstall) as HTMLButtonElement).disabled).toBe(true)
   })
 
+  it('uses the chosen SSH file, discovers the existing organization and opens real invite controls after enrollment', async () => {
+    const { actions } = makeFixture()
+    const broker = actions.broker!
+    const matched = {
+      host: 'organization.example', port: 22, status: 'matched' as const, keyType: 'ssh-ed25519',
+      publicKeyLine: 'organization.example ssh-ed25519 AAAA', fingerprintSha256: 'SHA256:fixture',
+    }
+    const session = (await broker.sessionStatus('tenant-eco'))!
+    vi.mocked(broker.probeSshHostKey).mockResolvedValue({ ...matched, status: 'new_host' })
+    vi.mocked(broker.trustSshHostKey).mockResolvedValue(matched)
+    vi.mocked(broker.discoverLinux).mockResolvedValue({
+      state: 'installed', connectionId: 'connection', tenantId: session.tenantId, organizationName: session.organizationName,
+      firstAdminMemberId: session.memberId, enrolled: false, hardwareRequired: false,
+    })
+    vi.mocked(broker.enrollLinux).mockRejectedValueOnce(new Error('macOS confirmation cancelled')).mockResolvedValue({
+      session, endpointUrl: session.endpointUrl, caCertPem: 'CERT', serverCertSha256: SHA_A,
+      enrollment: { deviceToken: 'ordinary-device-token', device: { publicKeyFingerprint: SHA_B } },
+    })
+    render(<ResidentPublishPanel actions={actions} t={key => zh[key]} />)
+    fireEvent.click(screen.getByTestId('cloud-tab-install'))
+    fireEvent.change(screen.getByLabelText(zh.cloudLinuxAddress), { target: { value: 'ubuntu@organization.example' } })
+    await waitFor(() => expect(screen.getByRole('button', { name: zh.cloudLinuxChooseKey })).toHaveProperty('disabled', false))
+    fireEvent.click(screen.getByText(zh.cloudLinuxChooseKey))
+    await screen.findByText('organization.pem')
+    fireEvent.click(screen.getByText(zh.cloudLinuxCheck))
+    await screen.findByText(zh.cloudLinuxVerifyHost)
+    expect(broker.discoverLinux).not.toHaveBeenCalled()
+    fireEvent.click(screen.getByRole('button', { name: zh.cloudAdminSshTrustHost }))
+    await screen.findByText(session.organizationName + ' · ' + zh.cloudLinuxHealthy)
+    expect(broker.discoverLinux).toHaveBeenCalledWith({ host: matched.host, port: 22, sshUser: 'ubuntu', keyId: 'selected-key' })
+    expect(screen.queryByText(zh.cloudLinuxInstall)).toBeNull()
+    fireEvent.click(screen.getByText(zh.cloudLinuxEnroll))
+    await screen.findByText('macOS confirmation cancelled')
+    expect(screen.queryByText(zh.cloudLinuxAdminReady)).toBeNull()
+    fireEvent.click(screen.getByText(zh.cloudLinuxEnroll))
+    await screen.findByText(zh.cloudLinuxAdminReady)
+    expect(actions.org!.saveFirstAdminDevice).toHaveBeenCalledWith(expect.objectContaining({
+      source: 'native_ssh_bootstrap', deviceToken: 'ordinary-device-token', deviceId: session.deviceId,
+    }))
+    fireEvent.click(screen.getByRole('button', { name: zh.cloudAdminCreateInviteTitle }))
+    expect(await screen.findByTestId('cloud-admin-invite-controls')).toBeTruthy()
+    expect(broker.installLinux).not.toHaveBeenCalled()
+  })
+
+  it('only installs after confirmation on a new host and checks the service again', async () => {
+    const { actions } = makeFixture()
+    const broker = actions.broker!
+    vi.mocked(broker.probeSshHostKey).mockResolvedValue({
+      host: 'new.example', port: 22, status: 'matched', keyType: 'ssh-ed25519',
+      publicKeyLine: 'new.example ssh-ed25519 AAAA', fingerprintSha256: 'SHA256:fixture',
+    })
+    vi.mocked(broker.discoverLinux).mockResolvedValueOnce({ state: 'new', connectionId: 'fresh' })
+      .mockResolvedValue({ state: 'installed', connectionId: 'installed', organizationName: 'Test org', firstAdminMemberId: 'first-admin',
+        tenantId: 'tenant-a', enrolled: false, hardwareRequired: false })
+    vi.mocked(broker.installLinux).mockResolvedValue(undefined)
+    render(<ResidentPublishPanel actions={actions} t={key => en[key]} />)
+    fireEvent.click(screen.getByTestId('cloud-tab-install'))
+    fireEvent.change(screen.getByLabelText(en.cloudLinuxAddress), { target: { value: 'ubuntu@new.example' } })
+    await waitFor(() => expect(screen.getByText(en.cloudLinuxChooseKey)).toHaveProperty('disabled', false))
+    fireEvent.click(screen.getByText(en.cloudLinuxChooseKey))
+    await screen.findByText('organization.pem')
+    fireEvent.click(screen.getByText(en.cloudLinuxCheck))
+    const install = await screen.findByText(en.cloudLinuxInstall)
+    expect(install).toHaveProperty('disabled', true)
+    expect(broker.installLinux).not.toHaveBeenCalled()
+    fireEvent.change(within(screen.getByTestId('linux-server-setup')).getByRole('textbox', { name: en.cloudSshOrgName }), { target: { value: 'Test org' } })
+    fireEvent.click(install)
+    await screen.findByText(en.cloudLinuxEnroll)
+    expect(broker.installLinux).toHaveBeenCalledExactlyOnceWith({ connectionId: 'fresh', organizationName: 'Test org' })
+    expect(broker.discoverLinux).toHaveBeenCalledTimes(2)
+    expect(broker.enrollLinux).not.toHaveBeenCalled()
+  })
+
+  it('offers an update for the discovered organization and preserves its identity on confirmation', async () => {
+    const { actions } = makeFixture()
+    const broker = actions.broker!
+    vi.mocked(broker.probeSshHostKey).mockResolvedValue({
+      host: 'old.example', port: 22, status: 'matched', keyType: 'ssh-ed25519',
+      publicKeyLine: 'old.example ssh-ed25519 AAAA', fingerprintSha256: 'SHA256:fixture',
+    })
+    vi.mocked(broker.discoverLinux).mockResolvedValueOnce({
+      state: 'legacy', connectionId: 'old', organizationName: 'Existing org', firstAdminMemberId: 'existing-admin',
+    }).mockResolvedValue({
+      state: 'installed', connectionId: 'updated', organizationName: 'Existing org', firstAdminMemberId: 'existing-admin',
+      tenantId: 'tenant-original', enrolled: true, canResume: false, hardwareRequired: false,
+    })
+    vi.mocked(broker.installLinux).mockResolvedValue(undefined)
+    render(<ResidentPublishPanel actions={actions} t={key => en[key]} />)
+    fireEvent.click(screen.getByTestId('cloud-tab-install'))
+    fireEvent.change(screen.getByLabelText(en.cloudLinuxAddress), { target: { value: 'ubuntu@old.example' } })
+    await waitFor(() => expect(screen.getByText(en.cloudLinuxChooseKey)).toHaveProperty('disabled', false))
+    fireEvent.click(screen.getByText(en.cloudLinuxChooseKey))
+    await screen.findByText('organization.pem')
+    fireEvent.click(screen.getByText(en.cloudLinuxCheck))
+    await screen.findByText('Existing org')
+    expect(broker.installLinux).not.toHaveBeenCalled()
+    expect(screen.queryByText(en.cloudLinuxInstall)).toBeNull()
+    fireEvent.click(screen.getByText(en.cloudLinuxUpgrade))
+    await screen.findByText(en.cloudLinuxOtherDevice)
+    expect(broker.installLinux).toHaveBeenCalledExactlyOnceWith({ connectionId: 'old', organizationName: 'Existing org' })
+    expect(screen.queryByText(en.cloudLinuxUnlock)).toBeNull()
+    expect(broker.enrollLinux).not.toHaveBeenCalled()
+  })
+
+  it('unlocks a previously registered administrator without picking the server SSH key again', async () => {
+    const { actions } = makeFixture()
+    const broker = actions.broker!
+    const session = (await broker.sessionStatus('tenant-eco'))!
+    const base = await actions.org!.getOrgStatus()
+    const status = { ...base, connected: true, role: 'admin' as const, nativeAdminDevice: true as const,
+      organizationName: session.organizationName, memberId: session.memberId, deviceId: session.deviceId, draft: null }
+    vi.mocked(actions.org!.getOrgStatus).mockResolvedValue(status)
+    vi.mocked(actions.org!.saveFirstAdminDevice).mockResolvedValue(status)
+    vi.mocked(broker.sessionStatus).mockResolvedValue(null)
+    vi.mocked(broker.resumeSavedLinux).mockResolvedValue({
+      session, endpointUrl: session.endpointUrl, caCertPem: 'CERT', serverCertSha256: SHA_A,
+      enrollment: { deviceToken: 'ordinary-device-token', device: { publicKeyFingerprint: SHA_B } },
+    })
+    render(<ResidentPublishPanel actions={actions} t={key => en[key]} />)
+    const unlock = await screen.findByText(en.cloudLinuxUnlock)
+    fireEvent.click(unlock)
+    await screen.findByTestId('cloud-admin-invite-controls')
+    const connection = { tenantId: session.tenantId, endpointUrl: session.endpointUrl, serverCertSha256: SHA_A }
+    expect(broker.resumeSavedLinux).toHaveBeenCalledExactlyOnceWith(connection)
+    expect(broker.pickBootstrapIdentity).not.toHaveBeenCalled()
+    fireEvent.click(screen.getByText(en.cloudOrgDisconnect))
+    await waitFor(() => expect(broker.disconnectSavedLinux).toHaveBeenCalledExactlyOnceWith(connection))
+  })
+
   it('fails closed when OS-level isolation is unavailable while keeping invite connection available (en)', async () => {
     const t = (key: ImLocaleKey) => en[key]
     const { actions } = makeFixture({ isolated: false, withSession: false })
     render(<ResidentPublishPanel actions={actions} t={t} />)
 
-    await waitFor(() => expect(screen.getByTestId('cloud-isolation-banner')).toBeTruthy())
-    expect(screen.getByTestId('cloud-isolation-banner').textContent).toContain(en.cloudIsolationUnavailable)
+    await waitFor(() => expect(screen.getByTestId('cloud-isolation-banner').textContent).toContain(en.cloudIsolationUnavailable))
+    const keyPath = screen.getByLabelText(en.cloudAdminSshIdentityPath) as HTMLInputElement
+    expect(keyPath.disabled).toBe(false)
+    fireEvent.change(keyPath, { target: { value: '/Users/me/.ssh/id_ed25519_sk' } })
+    expect(keyPath.value).toBe('/Users/me/.ssh/id_ed25519_sk')
+    fireEvent.change(screen.getByLabelText(en.cloudAdminSshHost), { target: { value: 'example.test' } })
+    expect((screen.getByText(en.cloudAdminSshProbeHost) as HTMLButtonElement).disabled).toBe(true)
 
     // Invite inspection input stays enabled even without OS admin isolation!
     expect((screen.getByTestId('cloud-invite-code-input') as HTMLInputElement).disabled).toBe(false)
@@ -468,6 +608,15 @@ describe('Desktop v2 Cloud Onboarding, Interactive File Picker, Audience Guard, 
     await waitFor(() => expect(screen.getByTestId('ssh-install-isolation-unavailable')).toBeTruthy())
     expect(screen.getByTestId('ssh-install-isolation-unavailable').textContent).toContain(en.cloudSshFallbackGuidance)
     expect((screen.getByText(en.cloudSshRunInstall) as HTMLButtonElement).disabled).toBe(true)
+  })
+
+  it('uses the native isolation result when the organization status request fails', async () => {
+    const { actions } = makeFixture({ isolated: true, withSession: false })
+    vi.mocked(actions.org!.getOrgStatus).mockRejectedValue(new Error('organization unavailable'))
+    render(<ResidentPublishPanel actions={actions} t={key => en[key]} />)
+    await waitFor(() => expect(screen.getByTestId('cloud-isolation-banner').textContent).toContain(en.cloudIsolationOk))
+    fireEvent.change(screen.getByLabelText(en.cloudAdminSshHost), { target: { value: 'example.test' } })
+    expect((screen.getByText(en.cloudAdminSshProbeHost) as HTMLButtonElement).disabled).toBe(false)
   })
 
   it('invalidates file selection across Dir A vs Dir B with same filename, draft, superseded scans, and byte changes', async () => {
@@ -655,7 +804,11 @@ describe('Desktop v2 Cloud Onboarding, Interactive File Picker, Audience Guard, 
     const baseBroker = actions.broker
     const baseOrg = await actions.org?.getOrgStatus()
     if (!baseBroker || !baseOrg) throw new Error('missing fixture broker/org')
-    const broker: NativeAdminBrokerClient = { ...baseBroker, privilegedRequest: brokerPrivileged }
+    const broker: NativeAdminBrokerClient = {
+      pickBootstrapIdentity: vi.fn(async () => ({ keyId: 'selected-key', name: 'organization.pem' })),
+      discoverLinux: vi.fn(async () => { throw new Error('Discovery unavailable') }),
+      installLinux: vi.fn(async () => { throw new Error('Installation unavailable') }),
+      enrollLinux: vi.fn(async () => { throw new Error('Enrollment unavailable') }), ...baseBroker, privilegedRequest: brokerPrivileged }
     const orgConnected: CloudOrgConnectionSummary = {
       ...baseOrg,
       connected: true,

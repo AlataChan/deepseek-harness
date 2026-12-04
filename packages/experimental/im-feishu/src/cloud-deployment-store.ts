@@ -7,7 +7,7 @@
  */
 
 import { createHash, randomBytes, randomInt, randomUUID, timingSafeEqual } from 'node:crypto'
-import { mkdir, open, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises'
+import { lstat, mkdir, open, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { z } from 'zod'
 import { defineDomain, domainTable, type Domain, type KvTable } from '@deepseek-ai/dsh-storage-domain'
@@ -33,6 +33,7 @@ import {
   type AdminControlHandler,
   type AdminRegisterEntry,
   type FenceAdminRegisterCommand,
+  type FirstAdminStatus,
   type TenantAdminRegister,
   type VerifySshChallengeCommand,
 } from './admin-register.ts'
@@ -3150,6 +3151,7 @@ export class CloudDeploymentStore implements AdminControlHandler {
     const fencedMemberGen = org.revokedMemberGenerations[session.memberId]
     if (
       !entry
+      || (session.verifiedByServerAdmin && register.firstAdminBootstrapPolicy === 'hardware_required')
       || entry.sshPrincipal !== session.sshPrincipal
       || entry.grantGeneration !== session.grantGeneration
       || (fencedMemberGen !== undefined && session.grantGeneration <= fencedMemberGen)
@@ -3186,6 +3188,58 @@ export class CloudDeploymentStore implements AdminControlHandler {
     return invalidated
   }
 
+  private firstAdminStatusLocked(register: TenantAdminRegister): FirstAdminStatus {
+    const initial = register.auditLog.find(row => row.action === 'init')
+    const entry = initial && findActiveAdminByPrincipal(register, initial.memberId, initial.sshPrincipal)
+    let firstAdminStatus: FirstAdminStatus['firstAdminStatus'] = 'unavailable'
+    if (entry && initial.grantGeneration === entry.grantGeneration) {
+      firstAdminStatus = register.firstAdminBootstrapPolicy === 'hardware_required' ? 'hardware_required'
+        : this.hasFirstAdminDevice(entry.memberId) ? 'claimed' : 'unclaimed'
+    }
+    return {
+      organizationName: register.organizationName, tenantId: register.tenantId,
+      firstAdminMemberId: initial?.memberId ?? '', firstAdminStatus,
+    }
+  }
+
+  private hasFirstAdminDevice(memberId: string): boolean {
+    return tableValues(this.orgDevices).some(device => device.memberId === memberId
+      && (device.enrolledVia === 'first_admin_ssh' || device.enrolledVia === 'server_admin_bootstrap'))
+  }
+
+  /** Return first-device availability to the host's permissioned local control socket.
+   * @returns Tenant identity, initial administrator, and current enrollment state.
+   */
+  firstAdminStatus(): Promise<FirstAdminStatus> {
+    return this.mutate(async () => this.firstAdminStatusLocked(await this.loadAdminRegisterLocked()))
+  }
+
+  private async authorizeServerBootstrap(
+    command: VerifySshChallengeCommand, challenge: AdminSshChallengeRecord, register: TenantAdminRegister,
+  ): Promise<void> {
+    const status = this.firstAdminStatusLocked(register)
+    if (!this.adminRegisterPath || status.firstAdminStatus !== 'unclaimed'
+      || status.firstAdminMemberId !== command.memberId || challenge.purpose !== 'first_device_enroll') {
+      throw new CloudDeploymentError('ADMIN_REQUIRED', 403, 'Server administrator bootstrap is unavailable')
+    }
+    // The control socket is group-accessible. Only the register owner can put a grant in this directory.
+    const directory = dirname(this.adminRegisterPath)
+    const path = join(directory, `bootstrap-${challenge.challengeId}.grant`)
+    const expected = sha256Hex(JSON.stringify([command.tenantId, command.challengeId, command.nonce,
+      command.memberId, command.deviceId, command.publicKeyFingerprint, register.registerGeneration]))
+    try {
+      const parent = await lstat(directory)
+      const owner = (await lstat(this.adminRegisterPath)).uid
+      const file = await lstat(path)
+      if (!parent.isDirectory() || parent.uid !== owner || (parent.mode & 0o022) !== 0
+        || !file.isFile() || file.uid !== owner || (file.mode & 0o022) !== 0 || file.size !== 67
+        || (this.enforceRegisterPermissions && owner !== 0)
+        || await readFile(path, 'utf8') !== `${JSON.stringify(expected)}\n`) throw new Error('Grant mismatch')
+    } catch {
+      throw new CloudDeploymentError('ADMIN_REQUIRED', 403, 'A matching host-owned first-device grant is required')
+    }
+  }
+
   /**
    * Handle host-side restricted SSH challenge verification inside the sole writer.
    * Rejects deployment keys, shared logins, wrong principals, wrong members/devices,
@@ -3207,7 +3261,8 @@ export class CloudDeploymentStore implements AdminControlHandler {
       if (command.tenantId !== tenantId) {
         throw new CloudDeploymentError('TENANT_MISMATCH', 403, 'SSH challenge belongs to a different organization')
       }
-      if (command.sshKeyKind !== 'admin_personal') {
+      const serverBootstrap = command.sshKeyKind === 'server_admin_bootstrap'
+      if (!serverBootstrap && command.sshKeyKind !== 'admin_personal') {
         await this.appendAudit({
           actorTokenId: null,
           action: 'ssh_challenge_verify',
@@ -3286,9 +3341,11 @@ export class CloudDeploymentStore implements AdminControlHandler {
           'SSH challenge does not match the bound organization, member, device, key fingerprint, or nonce',
         )
       }
+      if (serverBootstrap) await this.authorizeServerBootstrap(command, challenge, register)
       const nowIso = this.nowIso()
       await this.sshChallenges.put(challenge.challengeId, {
         ...challenge,
+        ...(serverBootstrap ? { verifiedByServerAdmin: true } : {}),
         status: 'verified',
         verifiedSshPrincipal: entry.sshPrincipal,
         verifiedGrantGeneration: entry.grantGeneration,
@@ -3435,6 +3492,9 @@ export class CloudDeploymentStore implements AdminControlHandler {
           `Member '${input.memberId}' is not an active host-assigned administrator`,
         )
       }
+      if (this.hasFirstAdminDevice(entry.memberId)) {
+        throw new CloudDeploymentError('CHALLENGE_INVALID_STATE', 409, 'The first administrator device is already enrolled')
+      }
       let publicKeyFingerprint: string
       try {
         publicKeyFingerprint = computePublicKeyFingerprint(input.publicKeyPem)
@@ -3532,6 +3592,7 @@ export class CloudDeploymentStore implements AdminControlHandler {
     readonly enrollmentId: string
     readonly challengeId: string
     readonly signatureBase64: string
+    readonly deviceSecret?: string | undefined
   }): Promise<{
     readonly tenantId: string
     readonly organizationName: string
@@ -3577,8 +3638,18 @@ export class CloudDeploymentStore implements AdminControlHandler {
       if (!entry || entry.grantGeneration !== challenge.verifiedGrantGeneration) {
         throw new CloudDeploymentError('ADMIN_GRANT_REVOKED', 403, 'Host administrator grant changed or was revoked before completion')
       }
-      if (!verifyDeviceKeySignature(enrollment.publicKeyPem, enrollment.proofChallenge, input.signatureBase64)) {
-        throw new CloudDeploymentError('DEVICE_PROOF_INVALID', 403, 'Device Ed25519 proof-of-possession signature is invalid')
+      if (this.hasFirstAdminDevice(entry.memberId)) {
+        throw new CloudDeploymentError('CHALLENGE_INVALID_STATE', 409, 'The first administrator device is already enrolled')
+      }
+      if (challenge.verifiedByServerAdmin && this.firstAdminStatusLocked(register).firstAdminStatus !== 'unclaimed') {
+        throw new CloudDeploymentError('ADMIN_REQUIRED', 403, 'Server administrator bootstrap is unavailable')
+      }
+      if (input.deviceSecret !== undefined && !challenge.verifiedByServerAdmin) {
+        throw new CloudDeploymentError('DEVICE_PROOF_INVALID', 403, 'Only host-authorized native enrollment supports a precommitted device secret')
+      }
+      const proof = input.deviceSecret === undefined ? enrollment.proofChallenge : `${enrollment.proofChallenge}:${input.deviceSecret}`
+      if (!verifyDeviceKeySignature(enrollment.publicKeyPem, proof, input.signatureBase64)) {
+        throw new CloudDeploymentError('DEVICE_PROOF_INVALID', 403, 'Device key proof-of-possession signature is invalid')
       }
 
       const nowIso = this.nowIso()
@@ -3600,7 +3671,7 @@ export class CloudDeploymentStore implements AdminControlHandler {
         removedByMemberId: null,
         removedReason: null,
       }
-      const deviceSecret = randomBytes(32).toString('base64url')
+      const deviceSecret = input.deviceSecret ?? randomBytes(32).toString('base64url')
       const deviceToken = `dsh-dev.${enrollment.deviceId}.${deviceSecret}`
       const device: OrgDeviceRecord = {
         deviceId: enrollment.deviceId,
@@ -3611,7 +3682,8 @@ export class CloudDeploymentStore implements AdminControlHandler {
         publicKeyFingerprint: enrollment.publicKeyFingerprint,
         tokenHash: sha256Hex(deviceSecret),
         status: 'active',
-        enrolledVia: 'first_admin_ssh',
+        enrolledVia: challenge.verifiedByServerAdmin ? 'server_admin_bootstrap' : 'first_admin_ssh',
+        ...(challenge.verifiedByServerAdmin ? { bootstrapGrantGeneration: entry.grantGeneration } : {}),
         createdAt: nowIso,
         revokedAt: null,
         revokedByMemberId: null,
@@ -3622,6 +3694,7 @@ export class CloudDeploymentStore implements AdminControlHandler {
       const sessionToken = `dsh-admsess.${sessionId}.${sessionSecret}`
       const sessionExpiresAt = new Date(this.now() + this.adminSessionTtlMs).toISOString()
       const sessionRecord: AdminSessionRecord = {
+        ...(challenge.verifiedByServerAdmin ? { verifiedByServerAdmin: true } : {}),
         sessionId,
         sessionTokenHash: sha256Hex(sessionSecret),
         tenantId: register.tenantId,
@@ -3706,6 +3779,9 @@ export class CloudDeploymentStore implements AdminControlHandler {
       if (!storedDevice || storedDevice.status !== 'active') {
         throw new CloudDeploymentError('DEVICE_REVOKED', 401, 'Device credential has been revoked')
       }
+      const nativeDevice = storedDevice.enrolledVia === 'server_admin_bootstrap'
+        && storedDevice.bootstrapGrantGeneration === entry.grantGeneration
+        && register.firstAdminBootstrapPolicy !== 'hardware_required'
       const nowMs = this.now()
       const nowIso = new Date(nowMs).toISOString()
       const expiresAt = new Date(nowMs + this.sshChallengeTtlMs).toISOString()
@@ -3722,11 +3798,12 @@ export class CloudDeploymentStore implements AdminControlHandler {
         deviceId: device.deviceId,
         devicePublicKeyFingerprint: storedDevice.publicKeyFingerprint,
         enrollmentId: null,
-        status: 'pending',
-        verifiedSshPrincipal: null,
-        verifiedGrantGeneration: null,
-        verifiedRegisterGeneration: null,
-        verifiedAt: null,
+        status: nativeDevice ? 'verified' : 'pending',
+        verifiedSshPrincipal: nativeDevice ? entry.sshPrincipal : null,
+        verifiedGrantGeneration: nativeDevice ? entry.grantGeneration : null,
+        verifiedRegisterGeneration: nativeDevice ? register.registerGeneration : null,
+        ...(nativeDevice ? { verifiedByServerAdmin: true } : {}),
+        verifiedAt: nativeDevice ? nowIso : null,
         consumedAt: null,
         expiresAt,
         createdAt: nowIso,
@@ -3802,8 +3879,12 @@ export class CloudDeploymentStore implements AdminControlHandler {
       if (!entry || entry.grantGeneration !== challenge.verifiedGrantGeneration) {
         throw new CloudDeploymentError('ADMIN_GRANT_REVOKED', 403, 'Administrator SSH grant was revoked or superseded')
       }
+      if (challenge.verifiedByServerAdmin && (register.firstAdminBootstrapPolicy === 'hardware_required'
+        || storedDevice.bootstrapGrantGeneration !== entry.grantGeneration)) {
+        throw new CloudDeploymentError('ADMIN_REQUIRED', 403, 'Device authentication policy changed')
+      }
       if (!verifyDeviceKeySignature(storedDevice.publicKeyPem, challenge.proofChallenge, input.signatureBase64)) {
-        throw new CloudDeploymentError('DEVICE_PROOF_INVALID', 403, 'Device Ed25519 proof signature is invalid')
+        throw new CloudDeploymentError('DEVICE_PROOF_INVALID', 403, 'Device key proof signature is invalid')
       }
 
       const nowIso = this.nowIso()
@@ -3814,6 +3895,7 @@ export class CloudDeploymentStore implements AdminControlHandler {
 
       await this.sshChallenges.put(challenge.challengeId, { ...challenge, status: 'consumed', consumedAt: nowIso })
       await this.adminSessions.put(sessionId, {
+        ...(challenge.verifiedByServerAdmin ? { verifiedByServerAdmin: true } : {}),
         sessionId,
         sessionTokenHash: sha256Hex(sessionSecret),
         tenantId: register.tenantId,
@@ -4205,7 +4287,7 @@ export class CloudDeploymentStore implements AdminControlHandler {
         throw new CloudDeploymentError('INVITE_EXPIRED', 410, 'Invitation expired before enrollment completed')
       }
       if (!verifyDeviceKeySignature(enrollment.publicKeyPem, enrollment.proofChallenge, input.signatureBase64)) {
-        throw new CloudDeploymentError('DEVICE_PROOF_INVALID', 403, 'Device Ed25519 proof-of-possession signature is invalid')
+        throw new CloudDeploymentError('DEVICE_PROOF_INVALID', 403, 'Device key proof-of-possession signature is invalid')
       }
 
       const nowIso = this.nowIso()

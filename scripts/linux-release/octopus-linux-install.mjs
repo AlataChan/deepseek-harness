@@ -203,9 +203,97 @@ async function simulateInstallerHang(seconds) {
   })
 }
 
+/**
+ * Switch an existing pilot to the verified release while keeping its register, systemd settings,
+ * TLS keys, profiles and databases. Hold a kernel lock through readiness or rollback.
+ * @param {string} releaseDir - Directory extracted from the verified Linux archive.
+ */
+async function upgradeExisting(releaseDir) {
+  if (process.platform !== 'linux' || process.getuid?.() !== 0) {
+    throw createCodedError('ADMIN_REQUIRED', 'Existing installation upgrades require Linux server administrator permission')
+  }
+  const lock = await fs.open('/run/lock/octopus-first-admin-upgrade.lock', 'a', 0o600)
+  try {
+    execFileSync('/usr/bin/flock', ['--exclusive', '--nonblock', '3'], { stdio: ['ignore', 'inherit', 'inherit', lock.fd] })
+    await switchInstalledRelease(releaseDir)
+  } finally {
+    await lock.close()
+  }
+}
+
+async function installedResidentUnit() {
+  const tenantsRoot = '/etc/dsh-im/tenants'
+  const dirs = (await fs.readdir(tenantsRoot, { withFileTypes: true })).filter(entry => entry.isDirectory() || entry.isSymbolicLink())
+  if (dirs.length !== 1 || !dirs[0].isDirectory()) throw createCodedError('TENANT_AMBIGUOUS', 'Expected one protected tenant directory')
+  const dir = join(tenantsRoot, dirs[0].name)
+  const path = join(dir, 'admin-register.json')
+  for (const name of ['/etc/dsh-im', tenantsRoot, dir, path]) {
+    const st = await fs.lstat(name)
+    if (st.uid !== 0 || (st.mode & 0o022) !== 0 || st.isSymbolicLink()) throw createCodedError('ADMIN_REGISTER_INVALID', 'Insecure tenant register')
+  }
+  const tenantId = JSON.parse(await fs.readFile(path, 'utf8')).tenantId
+  if (tenantSlugForId(tenantId) !== dirs[0].name) throw createCodedError('TENANT_MISMATCH', 'Tenant directory and register disagree')
+  const envPath = `/etc/dsh-im/tenant-${dirs[0].name}-resident.env`
+  const list = execFileSync('systemctl', ['list-unit-files', '--type=service', '--no-legend', '--plain', '--no-pager', 'dsh-im-*-resident.service'], { encoding: 'utf8' })
+  const units = list.split('\n').map(line => line.trim().split(/\s+/)[0])
+    .filter(name => /^dsh-im-[a-z0-9_-]+-resident\.service$/.test(name))
+    .filter(name => execFileSync('systemctl', ['show', '--property=EnvironmentFiles', '--value', name],
+      { encoding: 'utf8' }).trim().split(/\s+/).includes(envPath))
+  if (units.length !== 1) throw createCodedError('RESIDENT_UNIT_AMBIGUOUS', 'Expected one resident unit configured for the installed tenant')
+  return units[0]
+}
+
+async function switchInstalledRelease(releaseDir) {
+  const installRoot = '/opt/octopus'
+  const unit = await installedResidentUnit()
+  const releases = join(installRoot, 'releases')
+  const current = join(installRoot, 'current')
+  const previous = await fs.realpath(current)
+  if (dirname(previous) !== releases) throw createCodedError('INSTALL_LAYOUT_INVALID', 'Unrecognized existing release directory')
+  const meta = JSON.parse(await fs.readFile(join(releaseDir, 'release-meta.json'), 'utf8'))
+  const tag = meta.buildId
+  if (typeof tag !== 'string' || !/^[a-zA-Z0-9_-]{1,96}$/.test(tag)) throw createCodedError('INVALID_RELEASE', 'Invalid release build identifier')
+  const stage = await fs.mkdtemp(join(releases, `upgrade-${tag}-`))
+  const helper = join(installRoot, 'bin/octopus-first-admin')
+  const hadHelper = existsSync(helper)
+  let switched = false
+  try {
+    await fs.cp(releaseDir, stage, { recursive: true, verbatimSymlinks: true })
+    await fs.chmod(stage, 0o755)
+    await fs.access(join(stage, 'scripts/octopus-first-admin.mjs'))
+    await atomicSymlink(stage, current)
+    switched = true
+    if (!hadHelper) await writeNodeWrapper(helper, join(current, 'scripts/octopus-first-admin.mjs'), installRoot)
+    runCmd('systemctl', ['restart', unit])
+    const deadline = Date.now() + 30_000
+    let status
+    while (!status) {
+      try {
+        status = JSON.parse((await execFileAsync(helper, ['status'], { timeout: 6000 })).stdout)
+      } catch (error) {
+        if (Date.now() >= deadline) throw error
+        await new Promise(done => setTimeout(done, 500))
+      }
+    }
+    const endpoint = new URL(status.endpointUrl)
+    await waitForAdminTlsHealth({ host: endpoint.hostname, port: Number(endpoint.port || 443),
+      caCertPem: status.caCertPem, serverCertSha256: status.serverCertSha256, timeoutMs: 15_000 })
+    process.stdout.write(JSON.stringify({ ok: true, upgraded: true, ...status }) + '\n')
+  } catch (error) {
+    if (switched) {
+      await atomicSymlink(previous, current)
+      if (!hadHelper) await fs.rm(helper, { force: true })
+      runCmd('systemctl', ['restart', unit])
+    }
+    await fs.rm(stage, { recursive: true, force: true })
+    throw error
+  }
+}
+
 async function main() {
   const { flags } = parseCliFlags(process.argv.slice(2))
   const releaseDir = resolve(requireStringFlag(flags, 'release-dir'))
+  if (flags['upgrade-existing'] === true) return upgradeExisting(releaseDir)
   const tenantId = assertSafeToken(optionalStringFlag(flags, 'tenant-id') ?? 'tenant-a', 'tenant-id')
   const tenantSlug = optionalStringFlag(flags, 'tenant-slug') ?? tenantSlugForId(tenantId)
   const organizationName = requireStringFlag(flags, 'org-name')
@@ -281,6 +369,12 @@ async function main() {
   await writeNodeWrapper(
     join(installRoot, 'bin/octopus-ssh-deploy'),
     `${installRoot}/current/scripts/octopus-ssh-deploy.mjs`,
+    installRoot,
+  )
+
+  await writeNodeWrapper(
+    join(installRoot, 'bin/octopus-first-admin'),
+    `${installRoot}/current/scripts/octopus-first-admin.mjs`,
     installRoot,
   )
 
@@ -383,6 +477,7 @@ async function main() {
       registerPath,
       tenantId,
       organizationName,
+      firstAdminBootstrapPolicy: optionalStringFlag(flags, 'first-admin-bootstrap-policy') ?? 'server_admin',
       firstAdmin: {
         memberId: firstAdminMemberId,
         displayName: firstAdminDisplayName,

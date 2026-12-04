@@ -27,12 +27,14 @@ import {
 } from '../cloud-publish-schema.ts'
 import type {
   AdminIsolationStatusClient,
+  LinuxEnrollment,
   NativeAdminBrokerClient,
   RedactedAdminSessionClient,
   SshHostKeyProbeClient,
 } from './native-broker.ts'
 import type { ImLocaleKey } from './locales.ts'
 import css from './ImSettings.module.css'
+import { LinuxServerSetup } from './LinuxServerSetup.tsx'
 
 type Translation = (key: ImLocaleKey) => string
 
@@ -128,6 +130,9 @@ export function CloudOrgOnboardingSection({
   const [errorMsg, setErrorMsg] = useState<string | null>(null)
 
   const isolated = isolation?.isolated === true
+  const isolationMessage = isolation === null
+    ? t('cloudIsolationChecking')
+    : t(isolated ? 'cloudIsolationOk' : 'cloudIsolationUnavailable')
   const effectiveEndpoint = endpointUrl.trim() || orgStatus?.endpointUrl || ''
   const effectiveCaPem = caCertPem.trim() || orgStatus?.caCertPem || ''
   const effectiveCertPin = certPin.trim() || orgStatus?.serverCertSha256 || ''
@@ -172,119 +177,144 @@ export function CloudOrgOnboardingSection({
     setNotice(`${t('cloudAdminSshHostKeyMatched')} ${res.fingerprintSha256}`)
   })
 
+  const savedLinux = orgStatus?.connected && orgStatus.nativeAdminDevice
+    && orgStatus.tenantId && orgStatus.endpointUrl && orgStatus.serverCertSha256
+    ? { tenantId: orgStatus.tenantId, endpointUrl: orgStatus.endpointUrl, serverCertSha256: orgStatus.serverCertSha256 }
+    : null
+  const acceptNativeEnrollment = async ({ session, enrollment, endpointUrl, caCertPem, serverCertSha256 }: LinuxEnrollment) => {
+    const saved = await actions.saveFirstAdminDevice({
+      source: 'native_ssh_bootstrap',
+      endpointUrl, caCertPem, serverCertSha256,
+      tenantId: session.tenantId, memberId: session.memberId, deviceId: session.deviceId,
+      publicKeyFingerprint: enrollment.device.publicKeyFingerprint, deviceToken: enrollment.deviceToken,
+    })
+    setEndpointUrl(endpointUrl)
+    setCaCertPem(caCertPem)
+    setCertPin(serverCertSha256)
+    setInviteProject(saved.authorizedProjects[0] ?? '')
+    onOrgStatusChange(saved)
+    onAdminSessionChange(session)
+  }
+
   if (mode === 'install') {
     const hostKeyBlocked = hostKeyProbe?.status === 'mismatch'
     return (
       <div className={css.panel} data-testid="cloud-ssh-install-panel">
-        <h4>{t('cloudSshInstallTitle')}</h4>
-        <p className={css.hint}>{t('cloudSshInstallIntro')}</p>
+        <LinuxServerSetup broker={broker} isolated={isolated} t={t} onInvite={onJumpToConnect}
+          onEnrolled={acceptNativeEnrollment}
+        />
 
         {!isolated && (
           <div className={css.warningBox} role="alert" data-testid="ssh-install-isolation-unavailable">
-            <strong>{t('cloudIsolationUnavailable')}</strong>
+            <strong>{isolationMessage}</strong>
+            {isolation?.reason && <span>{isolation.reason}</span>}
             <span>{t('cloudSshFallbackGuidance')}</span>
           </div>
         )}
 
-        <div className={css.fields}>
-          <label>
-            <span>{t('cloudAdminSshHost')}</span>
-            <input value={sshHost} onChange={e => setSshHost(e.target.value)} disabled={busy || !isolated} />
-          </label>
-          <label>
-            <span>{t('cloudAdminSshPort')}</span>
-            <input value={sshPort} onChange={e => setSshPort(e.target.value)} disabled={busy || !isolated} />
-          </label>
-          <label>
-            <span>{t('cloudAdminSshUser')}</span>
-            <input value={sshUser} onChange={e => setSshUser(e.target.value)} disabled={busy || !isolated} />
-          </label>
-          <label>
-            <span>{t('cloudAdminSshIdentityPath')}</span>
-            <input value={sshIdentityPath} onChange={e => setSshIdentityPath(e.target.value)} disabled={busy || !isolated} />
-          </label>
-          <label>
-            <span>{t('cloudSshGrantId')}</span>
-            <input value={grantId} onChange={e => setGrantId(e.target.value)} disabled={busy || !isolated} />
-          </label>
-          <label>
-            <span>{t('cloudSshBundleSource')}</span>
-            <input value={bundleSource} onChange={e => setBundleSource(e.target.value)} disabled={busy || !isolated} />
-          </label>
-          <label>
-            <span>{t('cloudSshManifestSha256')}</span>
-            <input value={manifestSha256} onChange={e => setManifestSha256(e.target.value)} disabled={busy || !isolated} />
-          </label>
-          <label>
-            <span>{t('cloudSshOrgName')}</span>
-            <input value={installOrgName} onChange={e => setInstallOrgName(e.target.value)} disabled={busy || !isolated} />
-          </label>
-          <label>
-            <span>{t('cloudSshFirstAdminId')}</span>
-            <input value={installFirstAdmin} onChange={e => setInstallFirstAdmin(e.target.value)} disabled={busy || !isolated} />
-          </label>
-        </div>
+        <details>
+          <summary>{t('cloudLinuxAdvanced')}</summary>
+          <p className={css.hint}>{t('cloudSshInstallIntro')}</p>
+          <div className={css.fields}>
+            <label>
+              <span>{t('cloudAdminSshHost')}</span>
+              <input value={sshHost} onChange={e => setSshHost(e.target.value)} disabled={busy} />
+            </label>
+            <label>
+              <span>{t('cloudAdminSshPort')}</span>
+              <input value={sshPort} onChange={e => setSshPort(e.target.value)} disabled={busy} />
+            </label>
+            <label>
+              <span>{t('cloudAdminSshUser')}</span>
+              <input value={sshUser} onChange={e => setSshUser(e.target.value)} disabled={busy} />
+            </label>
+            <label>
+              <span>{t('cloudAdminSshIdentityPath')}</span>
+              <input value={sshIdentityPath} onChange={e => setSshIdentityPath(e.target.value)} disabled={busy} />
+            </label>
+            <label>
+              <span>{t('cloudSshGrantId')}</span>
+              <input value={grantId} onChange={e => setGrantId(e.target.value)} disabled={busy || !isolated} />
+            </label>
+            <label>
+              <span>{t('cloudSshBundleSource')}</span>
+              <input value={bundleSource} onChange={e => setBundleSource(e.target.value)} disabled={busy || !isolated} />
+            </label>
+            <label>
+              <span>{t('cloudSshManifestSha256')}</span>
+              <input value={manifestSha256} onChange={e => setManifestSha256(e.target.value)} disabled={busy || !isolated} />
+            </label>
+            <label>
+              <span>{t('cloudSshOrgName')}</span>
+              <input value={installOrgName} onChange={e => setInstallOrgName(e.target.value)} disabled={busy || !isolated} />
+            </label>
+            <label>
+              <span>{t('cloudSshFirstAdminId')}</span>
+              <input value={installFirstAdmin} onChange={e => setInstallFirstAdmin(e.target.value)} disabled={busy || !isolated} />
+            </label>
+          </div>
 
-        <div className={css.actions}>
-          <button type="button" disabled={busy || !isolated || !sshHost.trim()} onClick={() => void probeHostKey()}>
-            {t('cloudAdminSshProbeHost')}
-          </button>
-          {hostKeyProbe?.status === 'new_host' && (
-            <button type="button" disabled={busy || !isolated} onClick={() => void trustHostKey()}>
-              {t('cloudAdminSshTrustHost')}
+          <div className={css.actions}>
+            <button type="button" disabled={busy || !isolated || !sshHost.trim()} onClick={() => void probeHostKey()}>
+              {t('cloudAdminSshProbeHost')}
             </button>
-          )}
-          <button
-            type="button"
-            disabled={
-              busy || !isolated || hostKeyBlocked || hostKeyProbe?.status !== 'matched'
+            {hostKeyProbe?.status === 'new_host' && (
+              <button type="button" disabled={busy || !isolated} onClick={() => void trustHostKey()}>
+                {t('cloudAdminSshTrustHost')}
+              </button>
+            )}
+            <button
+              type="button"
+              disabled={
+                busy || !isolated || hostKeyBlocked || hostKeyProbe?.status !== 'matched'
               || !sshUser.trim() || !grantId.trim() || !bundleSource.trim()
               || !manifestSha256.trim() || !installOrgName.trim() || !installFirstAdmin.trim()
-            }
-            onClick={() => void run(async () => {
-              const res = await broker.sshInstall({
-                host: sshHost.trim(),
-                port: parsedSshPort(),
-                sshUser: sshUser.trim(),
-                ...(sshIdentityPath.trim() ? { identityPath: sshIdentityPath.trim() } : {}),
-                grantId: grantId.trim(),
-                bundleSource: bundleSource.trim(),
-                manifestSha256: manifestSha256.trim(),
-                organizationName: installOrgName.trim(),
-                firstAdminMemberId: installFirstAdmin.trim(),
-                verifyHttpsAfterClose: true,
-              })
-              const summary = res.deploySummary
-              if (typeof summary.endpointUrl === 'string') setEndpointUrl(summary.endpointUrl)
-              if (typeof summary.caCertPem === 'string') setCaCertPem(summary.caCertPem)
-              if (typeof summary.serverCertSha256 === 'string') setCertPin(summary.serverCertSha256)
-              if (typeof summary.firstAdminMemberId === 'string') setSshMemberId(summary.firstAdminMemberId)
-              setInstallSummary(t('cloudSshInstallDone'))
-              setNotice(t('cloudSshInstallDone'))
-            })}
-          >
-            {t('cloudSshRunInstall')}
-          </button>
-        </div>
-
-        {hostKeyProbe && (
-          <div className={hostKeyProbe.status === 'mismatch' ? css.warningBox : css.notice} data-testid="ssh-host-key-status">
-            <span>
-              {hostKeyProbe.status === 'new_host' && `${t('cloudAdminSshHostKeyNew')} ${hostKeyProbe.fingerprintSha256}`}
-              {hostKeyProbe.status === 'matched' && `${t('cloudAdminSshHostKeyMatched')} ${hostKeyProbe.fingerprintSha256}`}
-              {hostKeyProbe.status === 'mismatch' && `${t('cloudAdminSshHostKeyMismatch')} (${hostKeyProbe.fingerprintSha256})`}
-            </span>
+              }
+              onClick={() => void run(async () => {
+                const res = await broker.sshInstall({
+                  host: sshHost.trim(),
+                  port: parsedSshPort(),
+                  sshUser: sshUser.trim(),
+                  ...(sshIdentityPath.trim() ? { identityPath: sshIdentityPath.trim() } : {}),
+                  grantId: grantId.trim(),
+                  bundleSource: bundleSource.trim(),
+                  manifestSha256: manifestSha256.trim(),
+                  organizationName: installOrgName.trim(),
+                  firstAdminMemberId: installFirstAdmin.trim(),
+                  verifyHttpsAfterClose: true,
+                })
+                const summary = res.deploySummary
+                if (typeof summary.endpointUrl === 'string') setEndpointUrl(summary.endpointUrl)
+                if (typeof summary.caCertPem === 'string') setCaCertPem(summary.caCertPem)
+                if (typeof summary.serverCertSha256 === 'string') setCertPin(summary.serverCertSha256)
+                if (typeof summary.firstAdminMemberId === 'string') setSshMemberId(summary.firstAdminMemberId)
+                setInstallSummary(t('cloudSshInstallDone'))
+                setNotice(t('cloudSshInstallDone'))
+              })}
+            >
+              {t('cloudSshRunInstall')}
+            </button>
           </div>
-        )}
 
-        {installSummary && (
-          <div className={css.notice}>
-            <span>{installSummary}</span>
-            <div className={css.actions}>
-              <button type="button" onClick={onJumpToConnect}>{t('cloudAdminFirstEnroll')}</button>
+          {hostKeyProbe && (
+            <div className={hostKeyProbe.status === 'mismatch' ? css.warningBox : css.notice} data-testid="ssh-host-key-status">
+              <span>
+                {hostKeyProbe.status === 'new_host' && `${t('cloudAdminSshHostKeyNew')} ${hostKeyProbe.fingerprintSha256}`}
+                {hostKeyProbe.status === 'matched' && `${t('cloudAdminSshHostKeyMatched')} ${hostKeyProbe.fingerprintSha256}`}
+                {hostKeyProbe.status === 'mismatch' && `${t('cloudAdminSshHostKeyMismatch')} (${hostKeyProbe.fingerprintSha256})`}
+              </span>
             </div>
-          </div>
-        )}
+          )}
+
+          {installSummary && (
+            <div className={css.notice}>
+              <span>{installSummary}</span>
+              <div className={css.actions}>
+                <button type="button" onClick={onJumpToConnect}>{t('cloudAdminFirstEnroll')}</button>
+              </div>
+            </div>
+          )}
+        </details>
         {notice && !installSummary && <div className={css.notice} role="status">{notice}</div>}
         {errorMsg && <div className={css.notice} role="alert">{errorMsg}</div>}
       </div>
@@ -293,11 +323,118 @@ export function CloudOrgOnboardingSection({
 
   return (
     <div className={css.panel} data-testid="cloud-org-onboarding-panel">
+      {adminSession && isolated && effectiveCaPem && effectiveCertPin && (
+        <div className={css.manualSection} data-testid="cloud-admin-invite-controls">
+          <h4>{t('cloudAdminCreateInviteTitle')}</h4>
+          <div className={css.fields}>
+            <label>
+              <span>{t('cloudAdminInviteMemberId')}</span>
+              <input value={inviteMemberId} onChange={e => setInviteMemberId(e.target.value)} disabled={busy} />
+            </label>
+            <label>
+              <span>{t('cloudAdminInviteDisplayName')}</span>
+              <input value={inviteDisplayName} onChange={e => setInviteDisplayName(e.target.value)} disabled={busy} />
+            </label>
+            <label>
+              <span>{t('cloudAdminInviteProjects')}</span>
+              <input value={inviteProject} onChange={e => setInviteProject(e.target.value)} disabled={busy} />
+            </label>
+          </div>
+          <div className={css.actions}>
+            <button
+              type="button"
+              disabled={busy || !inviteMemberId.trim() || !inviteDisplayName.trim() || !inviteProject.trim()}
+              onClick={() => void run(async () => {
+                const res = await broker.adminApiRequest({
+                  tenantId: adminSession.tenantId,
+                  endpointUrl: adminSession.endpointUrl,
+                  caCertPem: effectiveCaPem,
+                  serverCertSha256: effectiveCertPin,
+                  path: '/v1/org/invites/create',
+                  body: {
+                    intendedMemberId: inviteMemberId.trim(),
+                    intendedDisplayName: inviteDisplayName.trim(),
+                    authorizedProjects: [inviteProject.trim()],
+                  },
+                })
+                if (res.statusCode !== 200) throw new Error(JSON.stringify(res.body))
+                const parsed = createInviteResponseSchema.parse(res.body)
+                setGeneratedInvite(parsed.inviteCode)
+                setNotice(t('cloudActionSuccess'))
+              })}
+            >
+              {t('cloudAdminCreateInviteBtn')}
+            </button>
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => void run(async () => {
+                const res = await broker.adminApiRequest({
+                  tenantId: adminSession.tenantId,
+                  endpointUrl: adminSession.endpointUrl,
+                  caCertPem: effectiveCaPem,
+                  serverCertSha256: effectiveCertPin,
+                  path: '/v1/org/notifications/test-dm',
+                  body: {},
+                })
+                if (res.statusCode !== 200) throw new Error(JSON.stringify(res.body))
+                setNotice(t('cloudActionSuccess'))
+              })}
+            >
+              {t('cloudAdminSendTestDm')}
+            </button>
+          </div>
+          {generatedInvite && (
+            <div className={css.notice}>
+              <span>{t('cloudAdminGeneratedInvite')}</span>
+              <code className={css.codeBox}>{generatedInvite}</code>
+            </div>
+          )}
+
+          <h4>{t('cloudAdminConfirmMemberTitle')}</h4>
+          <div className={css.fields}>
+            <label>
+              <span>{t('cloudAdminConfirmEnrollmentId')}</span>
+              <input value={confirmEnrollId} onChange={e => setConfirmEnrollId(e.target.value)} disabled={busy} />
+            </label>
+            <label>
+              <span>{t('cloudAdminConfirmCode')}</span>
+              <input value={confirmCode} onChange={e => setConfirmCode(e.target.value)} disabled={busy} />
+            </label>
+          </div>
+          <div className={css.actions}>
+            <button
+              type="button"
+              disabled={busy || !confirmEnrollId.trim() || !confirmCode.trim()}
+              onClick={() => void run(async () => {
+                const res = await broker.adminApiRequest({
+                  tenantId: adminSession.tenantId,
+                  endpointUrl: adminSession.endpointUrl,
+                  caCertPem: effectiveCaPem,
+                  serverCertSha256: effectiveCertPin,
+                  path: '/v1/org/invites/confirm',
+                  body: {
+                    enrollmentId: confirmEnrollId.trim(),
+                    verificationCode: confirmCode.trim(),
+                  },
+                })
+                if (res.statusCode !== 200) throw new Error(JSON.stringify(res.body))
+                setConfirmEnrollId('')
+                setConfirmCode('')
+                setNotice(t('cloudActionSuccess'))
+              })}
+            >
+              {t('cloudAdminConfirmMemberBtn')}
+            </button>
+          </div>
+        </div>
+      )}
       <h4>{t('cloudOrgConnectTitle')}</h4>
       <p className={css.hint}>{t('cloudOrgConnectIntro')}</p>
 
       <div className={isolated ? css.notice : css.warningBox} data-testid="cloud-isolation-banner">
-        <span>{isolated ? t('cloudIsolationOk') : t('cloudIsolationUnavailable')}</span>
+        <span>{isolationMessage}</span>
+        {!isolated && isolation?.reason && <span>{isolation.reason}</span>}
       </div>
 
       {orgStatus?.draft && (
@@ -327,6 +464,12 @@ export function CloudOrgOnboardingSection({
             </span>
             <span>{orgStatus.displayName ?? orgStatus.memberId}</span>
           </div>
+          {savedLinux && !adminSession && (
+            <button type="button" disabled={busy || !isolated}
+              onClick={() => void run(async () => {
+                await acceptNativeEnrollment(await broker.resumeSavedLinux(savedLinux))
+              })}>{t('cloudLinuxUnlock')}</button>
+          )}
           {orgStatus.publicKeyFingerprint && (
             <span className={css.monoMeta}>
               {`${t('cloudOrgDeviceFingerprint')}: ${orgStatus.publicKeyFingerprint.slice(0, 16)}…`}
@@ -335,6 +478,7 @@ export function CloudOrgOnboardingSection({
           <div className={css.actions}>
             <button type="button" disabled={busy} onClick={() => void run(async () => {
               const next = await actions.revokeOwnDevice('user_revoked_from_desktop')
+              if (savedLinux) await broker.disconnectSavedLinux(savedLinux)
               await broker.clearSession(orgStatus.tenantId ?? undefined)
               onAdminSessionChange(null)
               onOrgStatusChange(next)
@@ -345,6 +489,7 @@ export function CloudOrgOnboardingSection({
             </button>
             <button type="button" disabled={busy} onClick={() => void run(async () => {
               const next = await actions.disconnectOrg()
+              if (savedLinux) await broker.disconnectSavedLinux(savedLinux)
               await broker.clearSession(orgStatus.tenantId ?? undefined)
               onAdminSessionChange(null)
               onOrgStatusChange(next)
@@ -458,30 +603,30 @@ export function CloudOrgOnboardingSection({
           <span>
             {adminSession
               ? `${t('cloudAdminSessionActive')} ${adminSession.expiresAt} (${adminSession.memberId})`
-              : t('cloudAdminSessionInactive')}
+              : isolated ? t('cloudAdminSessionInactive') : isolationMessage}
           </span>
         </div>
 
         <div className={css.fields}>
           <label>
             <span>{t('cloudAdminSshHost')}</span>
-            <input value={sshHost} onChange={e => setSshHost(e.target.value)} disabled={busy || !isolated} />
+            <input value={sshHost} onChange={e => setSshHost(e.target.value)} disabled={busy} />
           </label>
           <label>
             <span>{t('cloudAdminSshPort')}</span>
-            <input value={sshPort} onChange={e => setSshPort(e.target.value)} disabled={busy || !isolated} />
+            <input value={sshPort} onChange={e => setSshPort(e.target.value)} disabled={busy} />
           </label>
           <label>
             <span>{t('cloudAdminSshUser')}</span>
-            <input value={sshUser} onChange={e => setSshUser(e.target.value)} disabled={busy || !isolated} />
+            <input value={sshUser} onChange={e => setSshUser(e.target.value)} disabled={busy} />
           </label>
           <label>
             <span>{t('cloudAdminSshMemberId')}</span>
-            <input value={sshMemberId} onChange={e => setSshMemberId(e.target.value)} disabled={busy || !isolated} />
+            <input value={sshMemberId} onChange={e => setSshMemberId(e.target.value)} disabled={busy} />
           </label>
           <label>
             <span>{t('cloudAdminSshIdentityPath')}</span>
-            <input value={sshIdentityPath} onChange={e => setSshIdentityPath(e.target.value)} disabled={busy || !isolated} />
+            <input value={sshIdentityPath} onChange={e => setSshIdentityPath(e.target.value)} disabled={busy} />
           </label>
         </div>
 
@@ -599,112 +744,7 @@ export function CloudOrgOnboardingSection({
           )}
         </div>
 
-        {adminSession && isolated && effectiveCaPem && effectiveCertPin && (
-          <div className={css.manualSection} data-testid="cloud-admin-invite-controls">
-            <h4>{t('cloudAdminCreateInviteTitle')}</h4>
-            <div className={css.fields}>
-              <label>
-                <span>{t('cloudAdminInviteMemberId')}</span>
-                <input value={inviteMemberId} onChange={e => setInviteMemberId(e.target.value)} disabled={busy} />
-              </label>
-              <label>
-                <span>{t('cloudAdminInviteDisplayName')}</span>
-                <input value={inviteDisplayName} onChange={e => setInviteDisplayName(e.target.value)} disabled={busy} />
-              </label>
-              <label>
-                <span>{t('cloudAdminInviteProjects')}</span>
-                <input value={inviteProject} onChange={e => setInviteProject(e.target.value)} disabled={busy} />
-              </label>
-            </div>
-            <div className={css.actions}>
-              <button
-                type="button"
-                disabled={busy || !inviteMemberId.trim() || !inviteDisplayName.trim() || !inviteProject.trim()}
-                onClick={() => void run(async () => {
-                  const res = await broker.adminApiRequest({
-                    tenantId: adminSession.tenantId,
-                    endpointUrl: adminSession.endpointUrl,
-                    caCertPem: effectiveCaPem,
-                    serverCertSha256: effectiveCertPin,
-                    path: '/v1/org/invites/create',
-                    body: {
-                      intendedMemberId: inviteMemberId.trim(),
-                      intendedDisplayName: inviteDisplayName.trim(),
-                      authorizedProjects: [inviteProject.trim()],
-                    },
-                  })
-                  if (res.statusCode !== 200) throw new Error(JSON.stringify(res.body))
-                  const parsed = createInviteResponseSchema.parse(res.body)
-                  setGeneratedInvite(parsed.inviteCode)
-                  setNotice(t('cloudActionSuccess'))
-                })}
-              >
-                {t('cloudAdminCreateInviteBtn')}
-              </button>
-              <button
-                type="button"
-                disabled={busy}
-                onClick={() => void run(async () => {
-                  const res = await broker.adminApiRequest({
-                    tenantId: adminSession.tenantId,
-                    endpointUrl: adminSession.endpointUrl,
-                    caCertPem: effectiveCaPem,
-                    serverCertSha256: effectiveCertPin,
-                    path: '/v1/org/notifications/test-dm',
-                    body: {},
-                  })
-                  if (res.statusCode !== 200) throw new Error(JSON.stringify(res.body))
-                  setNotice(t('cloudActionSuccess'))
-                })}
-              >
-                {t('cloudAdminSendTestDm')}
-              </button>
-            </div>
-            {generatedInvite && (
-              <div className={css.notice}>
-                <span>{t('cloudAdminGeneratedInvite')}</span>
-                <code className={css.codeBox}>{generatedInvite}</code>
-              </div>
-            )}
 
-            <h4>{t('cloudAdminConfirmMemberTitle')}</h4>
-            <div className={css.fields}>
-              <label>
-                <span>{t('cloudAdminConfirmEnrollmentId')}</span>
-                <input value={confirmEnrollId} onChange={e => setConfirmEnrollId(e.target.value)} disabled={busy} />
-              </label>
-              <label>
-                <span>{t('cloudAdminConfirmCode')}</span>
-                <input value={confirmCode} onChange={e => setConfirmCode(e.target.value)} disabled={busy} />
-              </label>
-            </div>
-            <div className={css.actions}>
-              <button
-                type="button"
-                disabled={busy || !confirmEnrollId.trim() || !confirmCode.trim()}
-                onClick={() => void run(async () => {
-                  const res = await broker.adminApiRequest({
-                    tenantId: adminSession.tenantId,
-                    endpointUrl: adminSession.endpointUrl,
-                    caCertPem: effectiveCaPem,
-                    serverCertSha256: effectiveCertPin,
-                    path: '/v1/org/invites/confirm',
-                    body: {
-                      enrollmentId: confirmEnrollId.trim(),
-                      verificationCode: confirmCode.trim(),
-                    },
-                  })
-                  if (res.statusCode !== 200) throw new Error(JSON.stringify(res.body))
-                  setConfirmEnrollId('')
-                  setConfirmCode('')
-                  setNotice(t('cloudActionSuccess'))
-                })}
-              >
-                {t('cloudAdminConfirmMemberBtn')}
-              </button>
-            </div>
-          </div>
-        )}
       </div>
 
       {notice && <div className={css.notice} role="status">{notice}</div>}
