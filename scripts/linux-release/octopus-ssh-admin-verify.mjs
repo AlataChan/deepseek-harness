@@ -14,7 +14,7 @@ import {
   assertSha256Hex,
   createCodedError,
   failWithError,
-  loadImFeishuModule,
+  loadAdminRegisterModule,
   optionalStringFlag,
   parseCliFlags,
   requireStringFlag,
@@ -78,7 +78,7 @@ async function main() {
   const controlSocketPath = join(controlRoot, slug, 'control.sock')
   const enforcePermissions = flags['allow-relaxed-permissions'] !== true
 
-  const imFeishu = await loadImFeishuModule(optionalStringFlag(flags, 'release-root'))
+  const imFeishu = await loadAdminRegisterModule(optionalStringFlag(flags, 'release-root'))
   const register = await imFeishu.readTenantAdminRegister(registerPath, parsed.tenantId, {
     enforcePermissions,
   })

@@ -113,6 +113,8 @@ async function main() {
       join(releaseDir, 'node_modules'),
     ], 300_000)
 
+    await fs.access(join(releaseDir, 'node_modules/@deepseek-ai/dsh-experimental-im-feishu/lib/admin-register.js'))
+
     // 2. Compile matching Linux native binaries inside the pinned Linux image.
     const priorBundle = optionalStringFlag(flags, 'reuse-signed-platform')
     let nativePrep

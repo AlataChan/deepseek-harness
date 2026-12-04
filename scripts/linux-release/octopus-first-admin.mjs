@@ -1,12 +1,11 @@
 #!/usr/bin/env node
 /** Privileged local bootstrap for the first administrator of an installed Linux tenant. */
-import { createHash, X509Certificate } from 'node:crypto'
+import { createHash } from 'node:crypto'
 import { lstat, readFile, readdir, unlink } from 'node:fs/promises'
-import { isIP } from 'node:net'
 import { join } from 'node:path'
 import {
   assertSafeToken, assertSha256Hex, createCodedError, failWithError,
-  loadImFeishuModule, tenantSlugForId, writeJsonAtomic,
+  loadAdminRegisterModule, readResidentTls, tenantSlugForId, writeJsonAtomic,
 } from './release-lib.mjs'
 
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
@@ -32,25 +31,12 @@ async function main() {
   const tenantId = assertSafeToken(JSON.parse(await readFile(registerPath, 'utf8')).tenantId, 'tenantId')
   const slug = tenantSlugForId(tenantId)
   if (slug !== dirs[0].name) throw createCodedError('TENANT_MISMATCH', 'Register tenant and directory disagree')
-  const im = await loadImFeishuModule('/opt/octopus/current')
+  const im = await loadAdminRegisterModule('/opt/octopus/current')
   const register = await im.readTenantAdminRegister(registerPath, tenantId, { enforcePermissions: true })
   const client = new im.AdminControlIpcClient(`/run/dsh-im-admin/${slug}/control.sock`, tenantId, 5000)
   const state = await client.firstAdminStatus()
   if (action === 'status') {
-    const envText = await readFile(join(etc, `tenant-${slug}-resident.env`), 'utf8')
-    const settings = new Map(envText.split('\n').flatMap(line => {
-      const match = /^(DSH_IM_ADMIN_TLS_(?:HOST|PORT|CERT))=(.*)$/.exec(line)
-      return match ? [[match[1], JSON.parse(match[2])]] : []
-    }))
-    const host = settings.get('DSH_IM_ADMIN_TLS_HOST')
-    const port = Number(settings.get('DSH_IM_ADMIN_TLS_PORT'))
-    if (typeof host !== 'string' || !/^[a-zA-Z0-9.:-]+$/.test(host) || !Number.isInteger(port) || port < 1 || port > 65535) {
-      throw createCodedError('TLS_CONFIG_INVALID', 'Resident TLS host or port is invalid')
-    }
-    const cert = new X509Certificate(await readFile(settings.get('DSH_IM_ADMIN_TLS_CERT')))
-    const address = host === '0.0.0.0' || host === '::' ? '127.0.0.1' : host
-    return { ...state, endpointUrl: `https://${isIP(address) === 6 ? `[${address}]` : address}:${port}`,
-      caCertPem: cert.toString(), serverCertSha256: createHash('sha256').update(cert.raw).digest('hex') }
+    return { ...state, ...await readResidentTls(etc, slug) }
   }
   const [challengeId, nonce, deviceId, publicKeyFingerprint] = args
   if (!uuid.test(challengeId) || !uuid.test(deviceId) || !/^[a-zA-Z0-9_-]{16,256}$/.test(nonce)) {

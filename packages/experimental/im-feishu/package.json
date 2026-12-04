@@ -44,6 +44,7 @@
   },
   "files": [
     "lib/index.js",
+    "lib/admin-register.js",
     "lib/runtime-plugin.js",
     "lib/ingress-plugin.js",
     "lib/gateway-plugin.js",

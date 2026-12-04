@@ -21,7 +21,8 @@ import {
   assertSafeToken,
   createCodedError,
   failWithError,
-  loadImFeishuModule,
+  loadAdminRegisterModule,
+  readResidentTls,
   optionalStringFlag,
   parseCliFlags,
   requireStringFlag,
@@ -113,81 +114,69 @@ async function atomicSymlink(target, linkPath) {
   await fs.rename(tempLink, linkPath)
 }
 
-/**
- * Probe TLS 1.3 leaf-pinned `/v1/admin/capabilities` until the resident service responds 200.
- * @param {{ host: string, port: number, caCertPem: string, serverCertSha256: string, timeoutMs: number }} opts - Probe options.
- * @returns {Promise<Record<string, unknown>>} Capabilities JSON response.
- */
-async function waitForAdminTlsHealth(opts) {
-  const probeHost = opts.host === '0.0.0.0' ? '127.0.0.1' : opts.host
-  const deadline = Date.now() + opts.timeoutMs
-  let lastError = 'no response'
-  while (Date.now() < deadline) {
-    try {
-      const result = await new Promise((resolvePromise, rejectPromise) => {
-        const body = '{}'
-        const req = https.request({
-          host: probeHost,
-          port: opts.port,
-          path: '/v1/admin/capabilities',
-          method: 'POST',
-          minVersion: 'TLSv1.3',
-          maxVersion: 'TLSv1.3',
-          ca: opts.caCertPem,
-          rejectUnauthorized: true,
-          checkServerIdentity: (_hostname, cert) => {
-            const actual = createHash('sha256').update(cert.raw).digest('hex')
-            if (actual !== opts.serverCertSha256) {
-              return new Error(`Leaf certificate fingerprint mismatch: ${actual}`)
-            }
-            return undefined
-          },
-          headers: {
-            'content-type': 'application/json',
-            'content-length': Buffer.byteLength(body),
-          },
-          timeout: 3_000,
-        }, (res) => {
-          const chunks = []
-          res.on('data', chunk => { chunks.push(chunk) })
-          res.on('end', () => {
-            const raw = Buffer.concat(chunks).toString('utf8')
-            if (res.statusCode !== 200) {
-              rejectPromise(new Error(`HTTP ${String(res.statusCode)}: ${raw}`))
-              return
-            }
-            try {
-              resolvePromise(JSON.parse(raw))
-            } catch (err) {
-              rejectPromise(err)
-            }
-          })
-        })
-        req.on('error', rejectPromise)
-        req.on('timeout', () => { req.destroy(new Error('Health probe timeout')) })
-        req.end(body)
-      })
-      return result
-    } catch (error) {
-      lastError = error instanceof Error ? error.message : String(error)
-      await new Promise(resolveWait => setTimeout(resolveWait, 250))
-    }
-  }
-  throw createCodedError('SERVICE_HEALTH_FAILED', `Resident admin TLS health probe failed: ${lastError}`)
+/** Read TimeoutStartUSec in systemd's short human-readable time units. */
+function startupAllowance(unit) {
+  const raw = execFileSync('systemctl', ['show', '--property=TimeoutStartUSec', '--value', unit], { encoding: 'utf8' }).trim()
+  const ceiling = 600_000
+  if (raw === 'infinity') return ceiling
+  const scale = { us: 0.001, 'µs': 0.001, 'μs': 0.001, ms: 1, s: 1000, min: 60_000,
+    h: 3_600_000, d: 86_400_000, w: 604_800_000, month: 2_629_800_000, y: 31_557_600_000 }
+  const parts = raw.split(/\s+/).map(part => /^(\d+(?:\.\d+)?)(us|µs|μs|ms|s|min|h|d|w|month|y)$/.exec(part))
+  if (parts.some(match => !match)) throw createCodedError('SERVICE_TIMEOUT_INVALID', `Invalid ${unit} TimeoutStartUSec: ${raw}`)
+  return Math.min(ceiling, parts.reduce((total, match) => total + Number(match[1]) * scale[match[2]], 0))
 }
 
-/**
- * Wait until a filesystem path exists (e.g., admin control Unix socket).
- * @param {string} targetPath - Path to poll.
- * @param {number} timeoutMs - Maximum wait time.
- */
-async function waitForPath(targetPath, timeoutMs) {
-  const deadline = Date.now() + timeoutMs
-  while (Date.now() < deadline) {
-    if (existsSync(targetPath)) return
-    await new Promise(resolveWait => setTimeout(resolveWait, 150))
+async function probeCapabilities(tls, remainingMs) {
+  return new Promise((resolveProbe, rejectProbe) => {
+    const req = https.request(new URL('/v1/admin/capabilities', tls.endpointUrl), {
+      method: 'POST', minVersion: 'TLSv1.3', maxVersion: 'TLSv1.3', ca: tls.caCertPem, rejectUnauthorized: true,
+      checkServerIdentity: (_hostname, cert) => createHash('sha256').update(cert.raw).digest('hex') === tls.serverCertSha256
+        ? undefined : new Error('Resident TLS certificate fingerprint mismatch'),
+      headers: { 'content-type': 'application/json', 'content-length': 2 },
+      signal: AbortSignal.timeout(remainingMs),
+    }, res => {
+      const chunks = []
+      res.on('error', rejectProbe)
+      res.on('data', chunk => chunks.push(chunk))
+      res.on('end', () => {
+        try {
+          if (res.statusCode !== 200) throw new Error(`Capabilities returned HTTPS ${res.statusCode}`)
+          resolveProbe(JSON.parse(Buffer.concat(chunks).toString('utf8')))
+        } catch (error) { rejectProbe(error) }
+      })
+    })
+    req.on('error', rejectProbe)
+    req.end('{}')
+  })
+}
+
+/** Wait for a live tenant control-socket response and a pinned capabilities response from the same organization. */
+async function waitForResident(unit, etcRoot, tenantId, slug, releaseDir) {
+  const deadline = performance.now() + startupAllowance(unit)
+  const remaining = () => Math.max(1, Math.ceil(deadline - performance.now()))
+  const tls = await readResidentTls(etcRoot, slug)
+  const api = await loadAdminRegisterModule(releaseDir)
+  let lastError = 'resident process starting'
+  while (performance.now() < deadline) {
+    const state = execFileSync('systemctl', ['show', '--property=ActiveState', '--property=Result',
+      '--property=ExecMainStatus', unit], { encoding: 'utf8' }).trim()
+    if (!/^ActiveState=(active|activating|reloading)$/m.test(state)) {
+      throw createCodedError('SERVICE_START_FAILED', `${unit}: ${state.replaceAll('\n', ' ')}`)
+    }
+    try {
+      const capabilities = await probeCapabilities(tls, remaining())
+      const ipc = new api.AdminControlIpcClient(`/run/dsh-im-admin/${slug}/control.sock`, tenantId, remaining())
+      const status = await ipc.firstAdminStatus()
+      if (capabilities.capabilities?.tenantId !== tenantId || status.tenantId !== tenantId
+        || capabilities.organizationName !== status.organizationName) throw new Error('Resident organization mismatch')
+      return { ...status, ...tls }
+    } catch (error) {
+      if (!['ENOENT', 'ECONNREFUSED', 'ECONNRESET', 'EPIPE', 'ETIMEDOUT'].includes(error.code)) throw error
+      lastError = error.message
+      await new Promise(done => setTimeout(done, Math.min(750, remaining())))
+    }
   }
-  throw createCodedError('CONTROL_SOCKET_TIMEOUT', `Timed out waiting for ${targetPath}`)
+  throw createCodedError('SERVICE_HEALTH_FAILED', `${unit} did not become ready within its startup allowance: ${lastError}`)
 }
 
 /**
@@ -208,14 +197,14 @@ async function simulateInstallerHang(seconds) {
  * TLS keys, profiles and databases. Hold a kernel lock through readiness or rollback.
  * @param {string} releaseDir - Directory extracted from the verified Linux archive.
  */
-async function upgradeExisting(releaseDir) {
+async function upgradeExisting(releaseDir, moveRelease) {
   if (process.platform !== 'linux' || process.getuid?.() !== 0) {
     throw createCodedError('ADMIN_REQUIRED', 'Existing installation upgrades require Linux server administrator permission')
   }
   const lock = await fs.open('/run/lock/octopus-first-admin-upgrade.lock', 'a', 0o600)
   try {
     execFileSync('/usr/bin/flock', ['--exclusive', '--nonblock', '3'], { stdio: ['ignore', 'inherit', 'inherit', lock.fd] })
-    await switchInstalledRelease(releaseDir)
+    await switchInstalledRelease(releaseDir, moveRelease)
   } finally {
     await lock.close()
   }
@@ -240,12 +229,12 @@ async function installedResidentUnit() {
     .filter(name => execFileSync('systemctl', ['show', '--property=EnvironmentFiles', '--value', name],
       { encoding: 'utf8' }).trim().split(/\s+/).includes(envPath))
   if (units.length !== 1) throw createCodedError('RESIDENT_UNIT_AMBIGUOUS', 'Expected one resident unit configured for the installed tenant')
-  return units[0]
+  return { unit: units[0], tenantId, slug: dirs[0].name }
 }
 
-async function switchInstalledRelease(releaseDir) {
+async function switchInstalledRelease(releaseDir, moveRelease) {
   const installRoot = '/opt/octopus'
-  const unit = await installedResidentUnit()
+  const { unit, tenantId, slug } = await installedResidentUnit()
   const releases = join(installRoot, 'releases')
   const current = join(installRoot, 'current')
   const previous = await fs.realpath(current)
@@ -258,26 +247,23 @@ async function switchInstalledRelease(releaseDir) {
   const hadHelper = existsSync(helper)
   let switched = false
   try {
-    await fs.cp(releaseDir, stage, { recursive: true, verbatimSymlinks: true })
+    if (moveRelease) {
+      try {
+        await fs.rename(releaseDir, stage)
+      } catch (error) {
+        if (error.code !== 'EXDEV') throw error
+        await fs.cp(releaseDir, stage, { recursive: true, verbatimSymlinks: true })
+      }
+    } else {
+      await fs.cp(releaseDir, stage, { recursive: true, verbatimSymlinks: true })
+    }
     await fs.chmod(stage, 0o755)
     await fs.access(join(stage, 'scripts/octopus-first-admin.mjs'))
     await atomicSymlink(stage, current)
     switched = true
     if (!hadHelper) await writeNodeWrapper(helper, join(current, 'scripts/octopus-first-admin.mjs'), installRoot)
     runCmd('systemctl', ['restart', unit])
-    const deadline = Date.now() + 30_000
-    let status
-    while (!status) {
-      try {
-        status = JSON.parse((await execFileAsync(helper, ['status'], { timeout: 6000 })).stdout)
-      } catch (error) {
-        if (Date.now() >= deadline) throw error
-        await new Promise(done => setTimeout(done, 500))
-      }
-    }
-    const endpoint = new URL(status.endpointUrl)
-    await waitForAdminTlsHealth({ host: endpoint.hostname, port: Number(endpoint.port || 443),
-      caCertPem: status.caCertPem, serverCertSha256: status.serverCertSha256, timeoutMs: 15_000 })
+    const status = await waitForResident(unit, '/etc/dsh-im', tenantId, slug, stage)
     process.stdout.write(JSON.stringify({ ok: true, upgraded: true, ...status }) + '\n')
   } catch (error) {
     if (switched) {
@@ -293,7 +279,7 @@ async function switchInstalledRelease(releaseDir) {
 async function main() {
   const { flags } = parseCliFlags(process.argv.slice(2))
   const releaseDir = resolve(requireStringFlag(flags, 'release-dir'))
-  if (flags['upgrade-existing'] === true) return upgradeExisting(releaseDir)
+  if (flags['upgrade-existing'] === true) return upgradeExisting(releaseDir, flags['move-release-dir'] === true)
   const tenantId = assertSafeToken(optionalStringFlag(flags, 'tenant-id') ?? 'tenant-a', 'tenant-id')
   const tenantSlug = optionalStringFlag(flags, 'tenant-slug') ?? tenantSlugForId(tenantId)
   const organizationName = requireStringFlag(flags, 'org-name')
@@ -466,7 +452,7 @@ async function main() {
   await fs.mkdir(tenantsRootDir, { recursive: true, mode: 0o755 })
   await fs.chmod(tenantsRootDir, 0o755)
   await fs.mkdir(tenantEtcDir, { recursive: true, mode: 0o750 })
-  const imFeishu = await loadImFeishuModule(targetReleaseDir)
+  const imFeishu = await loadAdminRegisterModule(targetReleaseDir)
   let registerGeneration = 1
   if (existsSync(registerPath)) {
     const existingReg = await imFeishu.readTenantAdminRegister(registerPath, tenantId)
@@ -576,14 +562,7 @@ async function main() {
       runCmd('systemctl', ['restart', 'dsh-im-ingress.service'])
     }
 
-    await waitForAdminTlsHealth({
-      host: adminTlsHost,
-      port: adminTlsPort,
-      caCertPem,
-      serverCertSha256,
-      timeoutMs: 30_000,
-    })
-    await waitForPath(controlSocketPath, 10_000)
+    await waitForResident('dsh-im-a-resident.service', etcRoot, tenantId, tenantSlug, targetReleaseDir)
     serviceActive = true
     controlSocketReady = true
   }

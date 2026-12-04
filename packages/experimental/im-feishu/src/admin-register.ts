@@ -16,7 +16,7 @@ import { promises as fs } from 'node:fs'
 import { dirname, isAbsolute, resolve } from 'node:path'
 import { z } from 'zod'
 import { identifierFamilies } from './person-identity.ts'
-import { MAX_FRAME_BYTES, NdjsonLineBuffer } from './ipc.ts'
+import { MAX_FRAME_BYTES, NdjsonLineBuffer } from './ndjson-framing.ts'
 
 /** Current schema version for host-owned per-tenant administrator registers. */
 export const ADMIN_REGISTER_SCHEMA_VERSION = 1

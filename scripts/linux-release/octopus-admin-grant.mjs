@@ -15,7 +15,7 @@ import {
   createCodedError,
   failWithError,
   formatOpenSshExpiryTime,
-  loadImFeishuModule,
+  loadAdminRegisterModule,
   optionalStringFlag,
   parseCliFlags,
   requireStringFlag,
@@ -158,7 +158,7 @@ async function main() {
     return
   }
 
-  const imFeishu = await loadImFeishuModule(releaseRoot)
+  const imFeishu = await loadAdminRegisterModule(releaseRoot)
   const tenantId = assertSafeToken(requireStringFlag(flags, 'tenant'), 'tenant')
   const slug = tenantSlugForId(tenantId)
   const registerPath = resolve(

@@ -2,7 +2,8 @@
  * Shared helpers for Octopus Linux release packaging, host grant CLI,
  * restricted SSH operations, and idempotent embedded-Node installation.
  */
-import { createHash, randomUUID, sign, verify } from 'node:crypto'
+import { createHash, randomUUID, sign, verify, X509Certificate } from 'node:crypto'
+import { isIP } from 'node:net'
 import { existsSync } from 'node:fs'
 import { promises as fs } from 'node:fs'
 import { dirname, isAbsolute, join, resolve } from 'node:path'
@@ -188,19 +189,40 @@ export function verifySignedManifest(input) {
 }
 
 /**
+ * Read the public TLS trust material configured for the resident HTTPS service.
+ * @param {string} etc - Host configuration directory.
+ * @param {string} slug - Validated tenant directory slug.
+ * @returns {Promise<{endpointUrl:string,caCertPem:string,serverCertSha256:string}>} Certificate and endpoint.
+ */
+export async function readResidentTls(etc, slug) {
+  const text = await fs.readFile(join(etc, `tenant-${slug}-resident.env`), 'utf8')
+  const settings = new Map(text.split('\n').flatMap(line => {
+    const match = /^(DSH_IM_ADMIN_TLS_(?:HOST|PORT|CERT))=(.*)$/.exec(line)
+    return match ? [[match[1], JSON.parse(match[2])]] : []
+  }))
+  const host = settings.get('DSH_IM_ADMIN_TLS_HOST')
+  const port = Number(settings.get('DSH_IM_ADMIN_TLS_PORT'))
+  if (typeof host !== 'string' || !/^[a-zA-Z0-9.:-]+$/.test(host) || !Number.isInteger(port) || port < 1 || port > 65535) {
+    throw createCodedError('TLS_CONFIG_INVALID', 'Resident TLS host or port is invalid')
+  }
+  const cert = new X509Certificate(await fs.readFile(settings.get('DSH_IM_ADMIN_TLS_CERT')))
+  const address = host === '0.0.0.0' || host === '::' ? '127.0.0.1' : host
+  return { endpointUrl: `https://${isIP(address) === 6 ? `[${address}]` : address}:${port}`,
+    caCertPem: cert.toString(), serverCertSha256: createHash('sha256').update(cert.raw).digest('hex') }
+}
+
+/**
  * Dynamically load the built `@deepseek-ai/dsh-experimental-im-feishu` module
  * from an installed Linux release root or workspace checkout.
  * @param {string | undefined} releaseRoot - Optional explicit release root directory.
  * @returns {Promise<Record<string, any>>} Loaded module exports.
  */
-export async function loadImFeishuModule(releaseRoot) {
+export async function loadAdminRegisterModule(releaseRoot) {
+  if (releaseRoot) return import(pathToFileURL(join(resolve(releaseRoot), 'node_modules/@deepseek-ai/dsh-experimental-im-feishu/lib/admin-register.js')).href)
   const candidates = []
-  if (releaseRoot) {
-    candidates.push(join(resolve(releaseRoot), 'node_modules/@deepseek-ai/dsh-experimental-im-feishu/lib/index.js'))
-  }
-  candidates.push(join(HERE, '../node_modules/@deepseek-ai/dsh-experimental-im-feishu/lib/index.js'))
-  candidates.push('/opt/octopus/current/node_modules/@deepseek-ai/dsh-experimental-im-feishu/lib/index.js')
-  candidates.push(join(HERE, '../../packages/experimental/im-feishu/lib/index.js'))
+  candidates.push(join(HERE, '../node_modules/@deepseek-ai/dsh-experimental-im-feishu/lib/admin-register.js'))
+  candidates.push('/opt/octopus/current/node_modules/@deepseek-ai/dsh-experimental-im-feishu/lib/admin-register.js')
+  candidates.push(join(HERE, '../../packages/experimental/im-feishu/lib/admin-register.js'))
   for (const candidate of candidates) {
     if (existsSync(candidate)) {
       return import(pathToFileURL(candidate).href)
@@ -208,7 +230,7 @@ export async function loadImFeishuModule(releaseRoot) {
   }
   throw createCodedError(
     'IM_FEISHU_MODULE_MISSING',
-    'Could not locate built @deepseek-ai/dsh-experimental-im-feishu/lib/index.js',
+    'Could not locate built @deepseek-ai/dsh-experimental-im-feishu/lib/admin-register.js',
   )
 }
 
