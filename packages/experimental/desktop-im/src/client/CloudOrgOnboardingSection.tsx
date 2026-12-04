@@ -66,6 +66,11 @@ const createInviteResponseSchema = z.object({
   inviteCode: z.string().min(4),
 })
 
+function adminResponseError(message: string, status: number, body: unknown): Error {
+  const code = z.object({ code: z.string().regex(/^[A-Z0-9_]{1,64}$/) }).safeParse(body)
+  return new Error(code.success ? `${message} (HTTP ${status}, ${code.data.code})` : `${message} (HTTP ${status})`)
+}
+
 /**
  * Render the organization onboarding panel or the guided SSH Linux installer tab.
  *
@@ -130,6 +135,10 @@ export function CloudOrgOnboardingSection({
   const [notice, setNotice] = useState<string | null>(null)
   const [errorMsg, setErrorMsg] = useState<string | null>(null)
 
+  const [feedbackArea, setFeedbackArea] = useState<'panel' | 'invites'>('panel')
+  const feedback = errorMsg ? <div className={css.notice} role="alert">{errorMsg}</div>
+    : notice ? <div className={css.notice} role="status">{notice}</div> : null
+
   const isolated = isolation?.isolated === true
   const isolationMessage = isolation === null
     ? t('cloudIsolationChecking')
@@ -138,7 +147,8 @@ export function CloudOrgOnboardingSection({
   const effectiveCaPem = caCertPem.trim() || orgStatus?.caCertPem || ''
   const effectiveCertPin = certPin.trim() || orgStatus?.serverCertSha256 || ''
 
-  const run = async (work: () => Promise<void>) => {
+  const run = async (work: () => Promise<void>, area: typeof feedbackArea = 'panel') => {
+    setFeedbackArea(area)
     setBusy(true)
     setNotice(null)
     setErrorMsg(null)
@@ -362,11 +372,11 @@ export function CloudOrgOnboardingSection({
                     authorizedProjects: [inviteProject.trim()],
                   },
                 })
-                if (res.statusCode !== 200) throw new Error(JSON.stringify(res.body))
+                if (res.statusCode !== 200) throw adminResponseError(t('cloudInviteCreateFailed'), res.statusCode, res.body)
                 const parsed = createInviteResponseSchema.parse(res.body)
                 setGeneratedInvite(parsed.inviteCode)
                 setNotice(t('cloudActionSuccess'))
-              })}
+              }, 'invites')}
             >
               {t('cloudAdminCreateInviteBtn')}
             </button>
@@ -382,9 +392,13 @@ export function CloudOrgOnboardingSection({
                   path: '/v1/org/notifications/test-dm',
                   body: {},
                 })
-                if (res.statusCode !== 200) throw new Error(JSON.stringify(res.body))
-                setNotice(t('cloudActionSuccess'))
-              })}
+                if (res.statusCode !== 200) throw adminResponseError(t('cloudTestDmFailed'), res.statusCode, res.body)
+                const receipt = z.object({ status: z.enum(['sent', 'unbound', 'ineligible', 'uncertain', 'failed']) }).safeParse(res.body)
+                if (!receipt.success || receipt.data.status === 'failed') throw new Error(t('cloudTestDmFailed'))
+                if (receipt.data.status === 'uncertain') throw new Error(t('cloudTestDmUncertain'))
+                if (receipt.data.status !== 'sent') throw new Error(t('cloudTestDmUnbound'))
+                setNotice(t('cloudTestDmSent'))
+              }, 'invites')}
             >
               {t('cloudAdminSendTestDm')}
             </button>
@@ -423,15 +437,16 @@ export function CloudOrgOnboardingSection({
                     verificationCode: confirmCode.trim(),
                   },
                 })
-                if (res.statusCode !== 200) throw new Error(JSON.stringify(res.body))
+                if (res.statusCode !== 200) throw adminResponseError(t('cloudInviteConfirmFailed'), res.statusCode, res.body)
                 setConfirmEnrollId('')
                 setConfirmCode('')
                 setNotice(t('cloudActionSuccess'))
-              })}
+              }, 'invites')}
             >
               {t('cloudAdminConfirmMemberBtn')}
             </button>
           </div>
+          {feedbackArea === 'invites' && feedback}
         </div>
       )}
       <h4>{t('cloudOrgConnectTitle')}</h4>
@@ -752,8 +767,7 @@ export function CloudOrgOnboardingSection({
 
       </div>
 
-      {notice && <div className={css.notice} role="status">{notice}</div>}
-      {errorMsg && <div className={css.notice} role="alert">{errorMsg}</div>}
+      {feedbackArea === 'panel' && feedback}
     </div>
   )
 }

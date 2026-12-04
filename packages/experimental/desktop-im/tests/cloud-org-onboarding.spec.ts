@@ -39,6 +39,7 @@ import {
 } from '@deepseek-ai/dsh-experimental-im-feishu/desktop'
 import { afterEach, describe, expect, it } from 'vitest'
 import DesktopIm from '../src/index.ts'
+import { cloudDeploymentRevisionClientSchema, cloudPublicationRequestSubmitResultSchema } from '../src/cloud-publish-schema.ts'
 import type {
   CloudAdminChallengeBeginResult,
   CloudFirstAdminBeginResult,
@@ -492,6 +493,7 @@ describe('Desktop v2 organization onboarding, native Rust broker isolation, file
         audienceScope: 'narrow',
       },
     })
+    expect(cloudPublicationRequestSubmitResultSchema.parse(submitted).revision.requestedAt).toBe(submitted.request.createdAt)
     expect(submitted.request.status).toBe('pending')
     expect(submitted.request.audienceScope).toBe('narrow')
     expect(submitted.request.diffSummary.filesAdded).toEqual(expect.arrayContaining(['guidelines.md', 'template.md']))
@@ -628,6 +630,9 @@ describe('Desktop v2 organization onboarding, native Rust broker isolation, file
     expect(approved.statusCode).toBe(200)
     expect(approved.body.request.status).toBe('activated')
     expect(approved.body.request.activation?.activeRevisionId).toBe(submitted.request.candidateRevisionId)
+
+    const activatedRevision = rtCtx.get('imCloudDeployment')!.getRevision(submitted.request.candidateRevisionId)
+    expect(cloudDeploymentRevisionClientSchema.parse(activatedRevision).approvedAt).toEqual(expect.any(String))
 
     const nativeReceipt = {
       source: 'native_ssh_bootstrap', endpointUrl, caCertPem: cert.certPem, serverCertSha256: cert.sha256,
@@ -1106,5 +1111,16 @@ describe('Desktop v2 organization onboarding, native Rust broker isolation, file
     expect(instructionDocument).toContain(employee.instructions)
     expect(instructionDocument).not.toContain(finalGuidelines)
     expect(instructionDocument).not.toContain(finalTemplate)
+
+    const retried = await memberDesktop.invoke('submitCloudPublicationRequest', {
+      input: { ...promptOnly, reusePending: true, expectedManifestDigest: legacyPreview.validation.manifestDigest },
+    })
+    const receipt = cloudPublicationRequestSubmitResultSchema.parse(retried)
+    expect(receipt.idempotentReplay).toBe(true)
+    expect(receipt.revision.requestedAt).toEqual(expect.any(String))
+    const wider = await memberDesktop.invoke('submitCloudPublicationRequest', {
+      input: { ...promptOnly, reusePending: true, audienceScope: 'project_members' },
+    })
+    expect(cloudPublicationRequestSubmitResultSchema.parse(wider).request.requestId).not.toBe(receipt.request.requestId)
   }, 45_000)
 })

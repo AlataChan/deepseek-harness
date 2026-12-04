@@ -371,6 +371,7 @@ export function CloudReleaseReviewForm({
       const res = await actions.submitPublicationRequest({
         ...reviewedInput,
         submissionRequestId: retrySubmission.current.id,
+        reusePending: true,
         expectedManifestDigest: digest,
         audienceScope,
         organizationWideConfirmed: audienceScope === 'organization_wide' ? orgWideConfirmed : false,

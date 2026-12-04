@@ -1737,7 +1737,7 @@ export class CloudPublishStore {
         )
       }
       indexReviewedFileEvidence(input.selectedRelativePaths, input.reviewedFiles)
-      const { client, deviceToken } = await this.requireEnrolledDeviceLocked()
+      const { client, deviceToken, member } = await this.requireEnrolledDeviceLocked()
       const { derived } = await this.deriveFromLocalAuthoringLocked(input)
       if (input.expectedManifestDigest !== undefined && input.expectedManifestDigest !== derived.validation.manifestDigest) {
         throw new RemoteError('desktopIm/cloud-reviewed-files-mismatch', 'The release changed after review. Review the current release before submitting.', {})
@@ -1754,9 +1754,17 @@ export class CloudPublishStore {
           {},
         )
       }
-      const submissionRequestId = input.submissionRequestId ?? randomUUID()
+      let submissionRequestId = input.submissionRequestId
+      if (input.reusePending) {
+        const inbox = await this.callAdmin(() => client.listPublicationRequests(deviceToken, { status: 'pending' }))
+        const pending = inbox.requests.find(request =>
+          request.authorDeviceId === member.deviceId && request.authorMemberId === member.memberId
+          && request.manifestDigest === derived.validation.manifestDigest && request.audienceScope === input.audienceScope
+          && (!input.baseActiveRevisionId || request.baseActiveRevisionId === input.baseActiveRevisionId))
+        if (pending) submissionRequestId = pending.submissionRequestId
+      }
       const submitted = await this.callAdmin(() => client.submitPublicationRequest(deviceToken, {
-        submissionRequestId,
+        submissionRequestId: submissionRequestId ?? randomUUID(),
         manifest: derived.manifest,
         files: verifiedFiles,
         audienceScope: input.audienceScope,

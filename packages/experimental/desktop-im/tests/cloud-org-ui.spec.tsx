@@ -817,6 +817,26 @@ describe('Desktop v2 Cloud Onboarding, Interactive File Picker, Audience Guard, 
     await waitFor(() => expect(broker.disconnectSavedLinux).toHaveBeenCalledExactlyOnceWith(connection))
   })
 
+  it('reports the Feishu test delivery separately from administrator sign-in and publication approval', async () => {
+    const { actions } = makeFixture({ isolated: true, withSession: true })
+    const broker = actions.broker!
+    const base = await actions.org!.getOrgStatus()
+    vi.mocked(actions.org!.getOrgStatus).mockResolvedValue({ ...base, connected: true, role: 'admin', nativeAdminDevice: true, draft: null })
+    vi.mocked(broker.adminApiRequest)
+      .mockResolvedValueOnce({ statusCode: 500, body: { code: 'INTERNAL_ERROR' } })
+      .mockResolvedValueOnce({ statusCode: 200, body: { status: 'unbound' } })
+      .mockResolvedValueOnce({ statusCode: 200, body: { status: 'sent' } })
+    render(<ResidentPublishPanel actions={actions} t={key => en[key]} />)
+    const inviteControls = await screen.findByTestId('cloud-admin-invite-controls')
+    const send = within(inviteControls).getByRole('button', { name: en.cloudAdminSendTestDm })
+    fireEvent.click(send)
+    await within(inviteControls).findByText(en.cloudTestDmFailed, { exact: false })
+    fireEvent.click(send)
+    await screen.findByText(en.cloudTestDmUnbound)
+    fireEvent.click(send)
+    await screen.findByText(en.cloudTestDmSent)
+  })
+
   it('sends only the route and enrolled server to the native model prompt', async () => {
     const { actions } = makeFixture()
     const broker = actions.broker!

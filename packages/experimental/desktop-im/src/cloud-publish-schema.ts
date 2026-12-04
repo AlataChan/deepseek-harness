@@ -337,10 +337,13 @@ export const cloudDeploymentRevisionClientSchema = z.object({
   lastActivationRequestId: z.string().nullable(),
   lastError: z.string().nullable(),
   requestedByMemberId: z.string().nullable().optional(),
+  requestedAt: z.iso.datetime().nullable().optional(),
   approvedByMemberId: z.string().nullable().optional(),
+  approvedAt: z.iso.datetime().nullable().optional(),
   approvedBySessionId: z.string().nullable().optional(),
   activatedByMemberId: z.string().nullable().optional(),
   rolledBackByMemberId: z.string().nullable().optional(),
+  rolledBackAt: z.iso.datetime().nullable().optional(),
   sourceRequestId: z.string().nullable().optional(),
   audienceScope: z.enum(['narrow', 'project_members', 'organization_wide']).optional(),
 }).strict()
@@ -847,6 +850,7 @@ export type WorkspaceReleaseFileListResult = z.infer<typeof workspaceReleaseFile
 export const cloudPublicationRequestSubmitInputSchema = cloudPreflightInputSchema.extend({
   reviewedFiles: z.array(cloudReviewedFileEvidenceSchema).max(256),
   expectedManifestDigest: z.string().regex(/^[a-f0-9]{64}$/).optional(),
+  reusePending: z.boolean().optional(),
   submissionRequestId: z.string().trim().min(1).max(128).optional(),
   audienceScope: cloudAudienceScopeSchema.default('narrow'),
   organizationWideConfirmed: z.boolean().default(false),
