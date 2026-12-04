@@ -226,7 +226,7 @@ mod spec_tests {
                 "{command} missing from carrier-harness"
             );
         }
-        // The signed installer resolves its payload through Tauri application resources.
+        // The signed installer opens its native offline package picker.
         let installer = "admin_broker_install_linux";
         assert!(app.contains(installer));
         assert!(acl.resolve_access(installer, "main", "main", &tauri::ipc::Origin::Local).is_some());

@@ -10,6 +10,7 @@
 //! approval or rollback decision.
 
 mod linux_install;
+mod offline_linux;
 
 pub mod linux_onboarding;
 

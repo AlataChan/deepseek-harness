@@ -31,6 +31,9 @@ tauri-build = { version = "2", features = [] }
 [dependencies]
 base64 = "0.22"
 dunce = "1"
+ed25519-dalek = { version = "2", features = ["pem"] }
+tar = { version = "0.4", default-features = false }
+tempfile = "3"
 percent-encoding = "2"
 hex = "0.4"
 serde = { version = "1", features = ["derive"] }
@@ -43,6 +46,3 @@ uuid = { version = "1", features = ["v4"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
-
-[dev-dependencies]
-tempfile = "3"

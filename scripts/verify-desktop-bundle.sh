@@ -22,6 +22,10 @@ bad()  { printf '\033[1;31m  ✗ %s\033[0m\n' "$1"; FAIL=$((FAIL+1)); }
 head_() { printf '\033[1;34m▶ %s\033[0m\n' "$1"; }
 
 head_ "Checking $APP"
+if [[ -e "$RES/linux-bootstrap" || -L "$RES/linux-bootstrap" ]]; then
+  printf 'Linux server runtime found in the desktop distribution\n' >&2
+  exit 1
+fi
 
 # ── 1. Bundle skeleton ──────────────────────────────────────────────────────
 

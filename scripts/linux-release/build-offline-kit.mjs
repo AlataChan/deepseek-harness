@@ -1,11 +1,12 @@
-// Stage only signed, production Linux releases that implement first-admin onboarding.
+// Wrap each signed production Linux release for offline delivery to an administrator.
 import { execFileSync } from 'node:child_process'
 import { promises as fs } from 'node:fs'
-import { basename, join } from 'node:path'
+import { basename, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { sha256Buffer, sha256File, verifySignedManifest } from './release-lib.mjs'
 
 const [input, output] = process.argv.slice(2)
+if (!input || !output) throw new Error('Usage: node scripts/linux-release/build-offline-kit.mjs SIGNED_RELEASE_DIR OUTPUT_DIR')
 const anchorPath = fileURLToPath(new URL('./desktop-release.pub.pem', import.meta.url))
 const publicKeyPem = await fs.readFile(anchorPath, 'utf8')
 const files = (await fs.readdir(input)).filter(file => file.endsWith('.tar.gz.manifest.json'))
@@ -29,9 +30,20 @@ for (const filename of files) {
     if (sha256Buffer(script) !== manifest.scripts[name]) throw new Error('Linux onboarding script mismatch: ' + name)
   }
   archs.add(manifest.arch)
-  const dest = join(output, manifest.arch)
-  await fs.mkdir(dest, {recursive: true})
-  await fs.copyFile(join(input, bundle), join(dest, 'release.tar.gz'))
-  await fs.writeFile(join(dest, 'manifest.json'), manifestBytes)
-  await fs.writeFile(join(dest, 'manifest.sig'), signature)
+  await fs.mkdir(output, { recursive: true })
+  const staging = await fs.mkdtemp(join(output, '.offline-kit-'))
+  try {
+    await fs.copyFile(join(input, bundle), join(staging, 'release.tar.gz'))
+    await fs.writeFile(join(staging, 'manifest.json'), manifestBytes)
+    await fs.writeFile(join(staging, 'manifest.sig'), signature)
+    const file = bundle.slice(0, -'.tar.gz'.length) + '-offline.tar'
+    const candidate = resolve(staging, file)
+    execFileSync('tar', ['--format=ustar', '-cf', candidate, '-C', staging, 'manifest.json', 'manifest.sig', 'release.tar.gz'], {
+      env: { ...process.env, COPYFILE_DISABLE: '1' },
+    })
+    await fs.rename(candidate, join(output, file))
+    console.log(join(output, file))
+  } finally {
+    await fs.rm(staging, { recursive: true, force: true })
+  }
 }

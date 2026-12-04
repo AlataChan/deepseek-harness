@@ -8,7 +8,7 @@ The local main window can query administrator isolation and call the native brok
 
 In Settings → IM → Connect my Linux server, the macOS file picker selects the existing server login key. Desktop checks the SSH host key and discovers the organization. A server administrator can approve installing the signed Linux runtime on an empty host or updating a legacy service in place. The first device signs its enrollment challenge using a Mac Secure Enclave key after local user confirmation. Organizations can require the existing hardware SSH workflow.
 
-For a DMG with offline Linux deployment, place the production tarball, signed manifest and signature in `dist/linux-release/desktop-onboarding/` or set `DSH_DESKTOP_LINUX_RELEASE_DIR`. The packaging step verifies the release against the publisher key in `scripts/linux-release/desktop-release.pub.pem`. Public DMG builds require a signed Linux release. Each included server architecture adds the size of its compressed runtime to the DMG.
+The standard DMG contains the desktop app. To distribute a Linux server release offline, run `node scripts/linux-release/build-offline-kit.mjs SIGNED_RELEASE_DIR OUTPUT_DIR` and give the matching `*-offline.tar` to the administrator. Desktop verifies the selected package against the built-in publisher key and the discovered architecture before prompting to upload. Existing compatible services and member invitations require no server package.
 
 ## Desktop additions
 

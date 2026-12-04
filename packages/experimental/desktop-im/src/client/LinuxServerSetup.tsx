@@ -8,6 +8,8 @@ import css from './ImSettings.module.css'
 
 function setupError(error: unknown, t: (key: ImLocaleKey) => string): string {
   const message = error instanceof Error ? error.message : String(error)
+  if (message.includes('LINUX_PACKAGE_SELECTION_CANCELLED')) return ''
+  if (message.includes('OFFLINE_LINUX_PACKAGE_INVALID')) return t('cloudLinuxOfflineInvalid')
   if (/Permission denied \(publickey/.test(message)) return t('cloudLinuxLoginDenied')
   if (/sudo: .*password is required|not in the sudoers|not allowed to execute/i.test(message)) return t('cloudLinuxSudoDenied')
   if (message.includes('SSH_IDENTITY_PERMISSIONS')) return t('cloudLinuxKeyPermissions')

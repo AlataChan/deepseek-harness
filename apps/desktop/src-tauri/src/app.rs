@@ -195,13 +195,11 @@ fn admin_broker_ssh_install(
 async fn admin_broker_install_linux(
     connection_id: String,
     organization_name: String,
-    app: AppHandle,
     broker: State<'_, AdminBrokerState>,
 ) -> Result<(), String> {
     let broker = Arc::clone(&broker.0);
-    let resources = app.path().resource_dir().map_err(map_err)?.join("resources");
     tauri::async_runtime::spawn_blocking(move || {
-        broker.install_discovered_linux(&connection_id, &organization_name, &resources)
+        broker.install_discovered_linux(&connection_id, &organization_name)
     }).await.map_err(map_err)?
 }
 

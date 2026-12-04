@@ -135,7 +135,7 @@ fn ssh_token(value: &str) -> Result<&str, String> {
 
 #[cfg(target_os = "macos")]
 extern "C" {
-    fn dsh_choose_bootstrap_identity() -> *mut libc::c_char;
+    fn dsh_choose_bootstrap_file(offline_release: libc::c_int) -> *mut libc::c_char;
     fn dsh_device_identity(
         wrapped: *const libc::c_char,
         challenge: *const libc::c_char,
@@ -154,6 +154,16 @@ fn take_native_string(ptr: *mut libc::c_char) -> Option<String> {
         libc::free(ptr.cast());
         Some(result)
     }
+}
+
+pub(super) fn pick_offline_linux_package() -> Result<PathBuf, String> {
+    #[cfg(target_os = "macos")]
+    {
+        take_native_string(unsafe { dsh_choose_bootstrap_file(1) }).map(PathBuf::from)
+            .ok_or_else(|| "LINUX_PACKAGE_SELECTION_CANCELLED".into())
+    }
+    #[cfg(not(target_os = "macos"))]
+    Err("Native macOS file selection required".into())
 }
 
 fn ssh_nonce(value: &str) -> Result<&str, String> {
@@ -244,7 +254,7 @@ impl AdminBroker {
         self.require_isolated()?;
         #[cfg(target_os = "macos")]
         {
-            let Some(selected) = take_native_string(unsafe { dsh_choose_bootstrap_identity() })
+            let Some(selected) = take_native_string(unsafe { dsh_choose_bootstrap_file(0) })
             else {
                 return Ok(Value::Null);
             };

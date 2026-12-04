@@ -62,7 +62,7 @@ int dsh_macos_evaluate_device_owner_auth(const char *reason_utf8) {
 
 // Cocoa panels must run on the AppKit main thread. Only the native broker
 // receives the URL, while the renderer receives a randomly assigned handle.
-char *dsh_choose_bootstrap_identity(void) {
+char *dsh_choose_bootstrap_file(int offline_release) {
     __block char *selected = NULL;
     void (^present)(void) = ^{
         NSOpenPanel *panel = [NSOpenPanel openPanel];
@@ -70,7 +70,7 @@ char *dsh_choose_bootstrap_identity(void) {
         panel.canChooseDirectories = NO;
         panel.allowsMultipleSelection = NO;
         panel.showsHiddenFiles = YES;
-        panel.message = @"选择用于登录你自己的 Linux 服务器的 SSH 私钥文件";
+        panel.message = offline_release ? @"选择管理员提供的 Octopus Linux 离线安装包（.tar）" : @"选择用于登录你自己的 Linux 服务器的 SSH 私钥文件";
         if ([panel runModal] == NSModalResponseOK && panel.URL.isFileURL) {
             selected = strdup(panel.URL.fileSystemRepresentation);
         }
