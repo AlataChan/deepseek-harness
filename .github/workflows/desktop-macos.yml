@@ -9,10 +9,6 @@ on:
         type: choice
         options: [arm64, x64]
         default: arm64
-      linux_release_tag:
-        description: GitHub release tag containing the signed x64 Linux runtime for server onboarding
-        type: string
-        required: false
       build_mode:
         description: Public mode requires pre-provisioned Developer ID and notary credentials
         type: choice
@@ -92,18 +88,6 @@ jobs:
           cua_archive="$RUNNER_TEMP/cua-driver-rs-0.28.0-darwin-universal-binary.tar.gz"
           curl --fail --silent --show-error --location --retry 2 --max-time 300 "$cua_url" -o "$cua_archive"
           echo "CUA_DRIVER_ARCHIVE=$cua_archive" >> "$GITHUB_ENV"
-      - name: Fetch signed Linux runtime for administrator setup
-        if: inputs.linux_release_tag != '' || inputs.build_mode == 'public'
-        env:
-          GH_TOKEN: ${{ github.token }}
-          LINUX_RELEASE_TAG: ${{ inputs.linux_release_tag }}
-        run: |
-          set -euo pipefail
-          : "${LINUX_RELEASE_TAG:?Choose the signed Linux release for the public DMG}"
-          [[ "$LINUX_RELEASE_TAG" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]
-          gh release download "$LINUX_RELEASE_TAG" --dir dist/linux-release/desktop-onboarding \
-            --pattern 'octopus-linux-x64-*.tar.gz' --pattern 'octopus-linux-x64-*.tar.gz.manifest.json' \
-            --pattern 'octopus-linux-x64-*.tar.gz.manifest.json.sig'
       - name: Assemble and verify application before importing credentials
         run: bash scripts/build-dmg.sh --arch "$DSH_BUILD_ARCH" --prepare-only
       - name: Import public Developer ID and notary credentials
