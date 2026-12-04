@@ -115,7 +115,7 @@ export function apply(ctx: Context): void {
     send: async input => sharedEmployeeChatSchema.parse(await call('desktopIm/sendSharedEmployeeMessage', { input })),
   }
   const broker = createWindowNativeAdminBroker()
-  const cloudActions: ResidentCloudActions & Required<Pick<ResidentCloudActions, 'review'>> = {
+  const cloudActions = {
     shared,
     pickDirectory,
     getStatus: async signal => residentAdminStatusSchema.parse(await call('desktopIm/getResidentAdminStatus', {}, signal)),
@@ -223,7 +223,7 @@ export function apply(ctx: Context): void {
         await call('desktopIm/getCloudPublicationRequest', { requestId }),
       ),
     },
-  }
+  } satisfies ResidentCloudActions
   const actions: ImSettingsActions = {
     pickDirectory,
     list: async signal => z.array(snapshotSchema).parse(await call('desktopIm/list', {}, signal)),
