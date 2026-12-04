@@ -62,7 +62,8 @@ export async function verifyInstalledImSettings(target) {
     savedProfile.dsh.profile.bundles.push(name)
     writeFileSync(profilePath, JSON.stringify(savedProfile) + '\n')
     await runner.start({ offline: process.platform === 'darwin' })
-    await assert.rejects(call('listSharedEmployees'), /Configure the Linux resident service endpoint first|desktopIm\/cloud-not-configured/)
+    await assert.rejects(call('listSharedEmployees'), error => error?.code === 'desktopIm/cloud-not-configured',
+      'A fresh installation must require an organization connection to list shared employees')
     const initial = await call('list')
     assert.deepEqual(initial.map(row => [row.channel, row.enabled, row.phase, row.secretConfigured]), [
       ['feishu', false, 'off', false], ['dingtalk', false, 'off', false],
