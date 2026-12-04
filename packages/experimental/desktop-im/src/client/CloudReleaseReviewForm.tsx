@@ -130,6 +130,7 @@ export function CloudReleaseReviewForm({
   const [audienceScope, setAudienceScope] = useState<CloudAudienceScope>(draft?.audienceScope ?? 'narrow')
   const [orgWideConfirmed, setOrgWideConfirmed] = useState(false)
   const [groupReadable, setGroupReadable] = useState(false)
+  useEffect(() => { if (selectedPaths.length === 0) setGroupReadable(false) }, [selectedPaths.length])
 
   const [preflightResult, setPreflightResult] = useState<CloudPreflightResult | null>(null)
   const [linuxValidation, setLinuxValidation] = useState<CloudValidationReportClient | null>(null)
@@ -633,15 +634,13 @@ export function CloudReleaseReviewForm({
             </label>
           </div>
         )}
-        <label className={css.checkboxRow}>
-          <input
-            type="checkbox"
-            checked={selectedPaths.length > 0 && groupReadable}
-            onChange={(e) => { setGroupReadable(e.target.checked) }}
-            disabled={busy || !selectedPaths.length}
-          />
-          <span>{t('cloudGroupReadable')}</span>
-        </label>
+        {selectedPaths.length > 0 ? (
+          <label className={css.checkboxRow}>
+            <input type="checkbox" checked={groupReadable}
+              onChange={(e) => { setGroupReadable(e.target.checked) }} disabled={busy} />
+            <span>{t('cloudGroupReadable')}</span>
+          </label>
+        ) : <p className={css.hint}>{t('cloudGroupFilesHint')}</p>}
       </div>}
       {publishDirect && selectedCandidate?.kind === 'employee' && selectedPaths.length > 0 &&
         <p className={css.hint}>{t('sharedFileNotice')}</p>}

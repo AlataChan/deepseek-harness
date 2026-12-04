@@ -293,3 +293,39 @@ export function failWithError(error, fallbackExitCode = 1) {
   process.stderr.write(`${JSON.stringify({ ok: false, code, message })}\n`)
   process.exit(fallbackExitCode)
 }
+
+/**
+ * Reconcile the resident's installer-owned route setting with the configured Feishu service.
+ * @param {string} dropInDir - Resident systemd override directory.
+ * @param {string} etcRoot - IM service configuration directory.
+ * @param {string} slug - Validated tenant slug.
+ * @param {string} state - systemctl show properties for the ingress service.
+ * @returns {Promise<(() => Promise<void>) | undefined>} Undo an override change after a failed upgrade.
+ */
+export async function reconcileResidentRoute(dropInDir, etcRoot, slug, state) {
+  const dropIn = join(dropInDir, '30-octopus-standalone.conf')
+  const route = `/run/dsh-im-routes/${slug}/route.sock`
+  const contents = `[Service]\nUnsetEnvironment=DSH_IM_ROUTE_IPC_SOCKET=${route}\n`
+  const previous = await fs.readFile(dropIn, 'utf8').catch(error => {
+    if (error.code === 'ENOENT') return null
+    throw error
+  })
+  if (previous !== null && previous !== contents) {
+    throw createCodedError('CONFIG_CONFLICT', `Preserve custom resident configuration at ${dropIn}`)
+  }
+  const ingressConfigured = existsSync(join(etcRoot, 'ingress.env')) || existsSync(join(etcRoot, 'ingress.patch.yml'))
+  const standalone = !ingressConfigured && !existsSync(route) && /^ActiveState=inactive$/m.test(state)
+    && /^DropInPaths=$/m.test(state)
+    && (/^UnitFileState=disabled$/m.test(state) || /^LoadState=not-found$/m.test(state))
+  if (standalone === (previous !== null)) return
+  if (standalone) {
+    await fs.mkdir(dropInDir, { recursive: true, mode: 0o755 })
+    await fs.writeFile(dropIn, contents, { flag: 'wx', mode: 0o644 })
+  } else {
+    await fs.unlink(dropIn)
+  }
+  return async () => {
+    if (previous === null) await fs.unlink(dropIn)
+    else await fs.writeFile(dropIn, previous, { flag: 'wx', mode: 0o644 })
+  }
+}

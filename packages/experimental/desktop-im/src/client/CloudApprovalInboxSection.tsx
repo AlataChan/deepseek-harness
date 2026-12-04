@@ -139,6 +139,23 @@ export function CloudApprovalInboxSection({
     }
   }
 
+  const handleActivationError = async (body: unknown, req: CloudPublicationRequestClient) => {
+    if (typeof body !== 'object' || body === null || !('code' in body) || body.code !== 'INGRESS_PREPARE_FAILED') {
+      throw new Error(body && typeof body === 'object' ? JSON.stringify(body) : t('cloudActionError'))
+    }
+    // Approval can commit before activation fails. Re-read the request even if it left the pending list.
+    const [detail, list] = await Promise.allSettled([
+      actions.getRequest(req.requestId),
+      actions.listRequests(statusFilter === 'all' ? {} : { status: statusFilter }),
+    ])
+    if (detail.status === 'fulfilled') setSelectedRequest(detail.value)
+    if (list.status === 'fulfilled') {
+      setInbox(list.value)
+      onRequestUpdated?.(list.value.pendingCount)
+    }
+    setErrorMsg(t('cloudActivationIngressUnavailable'))
+  }
+
   const executeDecision = async (
     req: CloudPublicationRequestClient,
     decision: 'approve' | 'reject',
@@ -185,7 +202,8 @@ export function CloudApprovalInboxSection({
         return
       }
       if (res.statusCode !== 200) {
-        throw new Error(typeof res.body === 'object' && res.body !== null ? JSON.stringify(res.body) : t('cloudActionError'))
+        await handleActivationError(res.body, req)
+        return
       }
       const updated = typeof res.body === 'object' && res.body !== null && 'request' in res.body
         ? cloudPublicationRequestClientSchema.parse((res.body as { request: unknown }).request)
@@ -239,7 +257,8 @@ export function CloudApprovalInboxSection({
         return
       }
       if (res.statusCode !== 200) {
-        throw new Error(typeof res.body === 'object' && res.body !== null ? JSON.stringify(res.body) : t('cloudActionError'))
+        await handleActivationError(res.body, req)
+        return
       }
       const updated = typeof res.body === 'object' && res.body !== null && 'request' in res.body
         ? cloudPublicationRequestClientSchema.parse((res.body as { request: unknown }).request)

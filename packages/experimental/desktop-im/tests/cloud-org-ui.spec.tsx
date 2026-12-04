@@ -605,7 +605,8 @@ describe('Desktop v2 Cloud Onboarding, Interactive File Picker, Audience Guard, 
     expect(screen.getByTestId('review-attachments').hasAttribute('open')).toBe(false)
     expect(screen.getByRole('combobox', { name: zh.cloudCandidateLabel }).textContent).toContain('巡河专员')
     expect(screen.getByText(zh.cloudReviewNoLocalFiles)).toBeTruthy()
-    expect(screen.getByRole('checkbox', { name: zh.cloudGroupReadable })).toHaveProperty('disabled', true)
+    expect(screen.queryByRole('checkbox', { name: zh.cloudGroupReadable })).toBeNull()
+    expect(screen.getByText(zh.cloudGroupFilesHint)).toBeTruthy()
     const submit = screen.getByTestId('review-submit-request-btn')
     expect(submit).toHaveProperty('disabled', true)
     fireEvent.click(screen.getByText(zh.cloudStripLocalOnly))
@@ -1172,6 +1173,10 @@ describe('Desktop v2 Cloud Onboarding, Interactive File Picker, Audience Guard, 
 
     fireEvent.click(screen.getByText('guidelines.md'))
 
+    const shareFiles = screen.getByRole('checkbox', { name: zh.cloudGroupReadable })
+    fireEvent.click(shareFiles)
+    expect(shareFiles).toHaveProperty('checked', true)
+
     // 5. Mutate Dir B `guidelines.md` bytes BEFORE Submit -> refuses stale upload, refreshes preview!
     dirBHash = SHA_DIR_B_MUTATED
     fireEvent.click(submitBtn)
@@ -1190,6 +1195,7 @@ describe('Desktop v2 Cloud Onboarding, Interactive File Picker, Audience Guard, 
     expect(submitSpy.mock.calls[0]?.[0]).toMatchObject({
       workspaceDir: '/ws/dir-b',
       selectedRelativePaths: ['guidelines.md'],
+      groupReadablePaths: ['guidelines.md'],
       reviewedFiles: [{ relativePath: 'guidelines.md', bytes: 240, sha256: SHA_DIR_B_MUTATED }],
     })
     await waitFor(() => { expect(screen.getByTestId('review-file-picker').textContent).toContain('444444444444') })
@@ -1210,6 +1216,35 @@ describe('Desktop v2 Cloud Onboarding, Interactive File Picker, Audience Guard, 
     })
     await waitFor(() => { expect(screen.getByTestId('review-file-picker').textContent).toContain('555555555555') })
     expect(screen.getByRole('alert').textContent).toContain(zh.cloudReviewFilesChangedRescan)
+  })
+
+  it('shows the approved request after route preparation fails during approve and activate', async () => {
+    const { actions } = makeFixture({ isolated: true, withSession: true })
+    const { inbox, broker, org } = actions
+    if (!inbox || !broker || !org) throw new Error('missing approval fixture')
+    let request = await inbox.getRequest(REQ_ID)
+    const initial = await inbox.listRequests()
+    const listRequests = vi.fn(async () => request.status === 'pending'
+      ? initial : { ...initial, requests: [], pendingCount: 0, totalCount: 0 })
+    const privilegedRequest = vi.fn(async () => {
+      request = { ...request, status: 'approved' }
+      return { statusCode: 503, body: { code: 'INGRESS_PREPARE_FAILED' } }
+    })
+    render(<CloudApprovalInboxSection
+      orgStatus={{ ...await org.getOrgStatus(), connected: true }}
+      broker={{ ...broker, privilegedRequest }}
+      isolation={await broker.isolationStatus()}
+      adminSession={await broker.sessionStatus('tenant-eco')}
+      actions={{ listRequests, getRequest: async () => request }}
+      onAdminSessionInvalidated={() => {}}
+      t={key => zh[key]}
+    />)
+    fireEvent.click(await screen.findByTestId('cloud-inbox-approve-activate-btn'))
+    expect(await screen.findByText(zh.cloudActivationIngressUnavailable)).toBeTruthy()
+    expect(screen.getByTestId('cloud-inbox-activate-approved-btn')).toBeTruthy()
+    expect(screen.queryByTestId('cloud-inbox-approve-activate-btn')).toBeNull()
+    expect(screen.getByTestId('cloud-inbox-pending-count').textContent).toContain('0')
+    expect(privilegedRequest).toHaveBeenCalledTimes(1)
   })
 
   it('completes pending -> approve only -> approved -> activate lifecycle and handles revoked session', async () => {

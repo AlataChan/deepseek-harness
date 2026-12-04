@@ -27,6 +27,8 @@ socket 使用具体租户名称；service 模板实例标识连接，而非租�
 
 ## 连接与恢复行为
 
+飞书接入服务已禁用且未配置时，离线安装程序会让常驻服务独立激活版本。添加飞书接入配置后，重新执行签名安装包更新，再开启群访问。
+
 `Accept=yes` 为每条连接创建一个租户进程，`MaxConnections=1` 在旧实例排空前拒绝第二个 writer 连接。入口崩溃或重启会中断当前租户轮次。EOF 会取消持有的任务，并在退出前写入终态；重连通过 Session 日志对账 receipt，绝不自动重放不确定的投递。systemd 停止期限和 `KillMode=control-group` 处理无法正常退出的进程。
 
 可选常驻 unit [dsh-im-a-resident.socket](systemd/system/dsh-im-a-resident.socket)、[dsh-im-a-resident.service](systemd/system/dsh-im-a-resident.service) 和 [tenant-a-resident profile](profiles/tenant-a-resident/) 使用 `Accept=no`。一个租户进程在自身生命周期内持有 `root:dsh-im-ingress`、模式 `0660` 的套接字。对端关闭只释放该 writer，排空完成前拒绝第二个 writer。替换入口在握手前遇到该拒绝时，按现有分发间隔重试，且不重新提交、不重新发送。重连按原请求 ID 和会话 ID 报告已受理、已完成或未知的工作，且不重放未确认的效果。显式取消和运行时关闭仍会结束该轮次。只停止 service 会留下仍在监听的套接字，下一个连接会再启动一个进程；必须保持关闭时，要同时停止该 socket。`Accept=yes` 的行为保持不变。

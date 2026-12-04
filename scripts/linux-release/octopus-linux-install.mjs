@@ -23,6 +23,7 @@ import {
   failWithError,
   loadAdminRegisterModule,
   readResidentTls,
+  reconcileResidentRoute,
   optionalStringFlag,
   parseCliFlags,
   requireStringFlag,
@@ -232,6 +233,15 @@ async function installedResidentUnit() {
   return { unit: units[0], tenantId, slug: dirs[0].name }
 }
 
+// The release always provisions the resident, while Feishu ingress is optional.
+// Match only the installer-owned socket value. Custom coordinator endpoints retain their policy.
+async function reconcileStandaloneRoute(unit, etcRoot, slug) {
+  const dropInDir = `/etc/systemd/system/${unit}.d`
+  const state = execFileSync('systemctl', ['show', '--all', '-p', 'LoadState', '-p', 'ActiveState', '-p', 'UnitFileState', '-p', 'DropInPaths',
+    'dsh-im-ingress.service'], { encoding: 'utf8' })
+  return reconcileResidentRoute(dropInDir, etcRoot, slug, state)
+}
+
 async function switchInstalledRelease(releaseDir, moveRelease) {
   const installRoot = '/opt/octopus'
   const { unit, tenantId, slug } = await installedResidentUnit()
@@ -246,6 +256,7 @@ async function switchInstalledRelease(releaseDir, moveRelease) {
   const helper = join(installRoot, 'bin/octopus-first-admin')
   const hadHelper = existsSync(helper)
   let switched = false
+  let restoreRouteConfig
   try {
     if (moveRelease) {
       try {
@@ -262,11 +273,17 @@ async function switchInstalledRelease(releaseDir, moveRelease) {
     await atomicSymlink(stage, current)
     switched = true
     if (!hadHelper) await writeNodeWrapper(helper, join(current, 'scripts/octopus-first-admin.mjs'), installRoot)
+    restoreRouteConfig = await reconcileStandaloneRoute(unit, '/etc/dsh-im', slug)
+    if (restoreRouteConfig) runCmd('systemctl', ['daemon-reload'])
     runCmd('systemctl', ['restart', unit])
     const status = await waitForResident(unit, '/etc/dsh-im', tenantId, slug, stage)
     process.stdout.write(JSON.stringify({ ok: true, upgraded: true, ...status }) + '\n')
   } catch (error) {
     if (switched) {
+      if (restoreRouteConfig) {
+        await restoreRouteConfig()
+        runCmd('systemctl', ['daemon-reload'])
+      }
       await atomicSymlink(previous, current)
       if (!hadHelper) await fs.rm(helper, { force: true })
       runCmd('systemctl', ['restart', unit])
@@ -554,6 +571,7 @@ async function main() {
     }
 
     runCmd('systemctl', ['daemon-reload'])
+    if (await reconcileStandaloneRoute('dsh-im-a-resident.service', etcRoot, tenantSlug)) runCmd('systemctl', ['daemon-reload'])
     runCmd('systemctl', ['enable', '--now', 'dsh-im-a-resident.socket'])
     runCmd('systemctl', ['enable', 'dsh-im-a-resident.service'])
     runCmd('systemctl', ['restart', 'dsh-im-a-resident.service'])
