@@ -138,7 +138,8 @@ export function ResidentPublishPanel({ actions, t }: {
   )
   const [orgStatus, setOrgStatus] = useState<CloudOrgConnectionSummary | null>(null)
   const [isolation, setIsolation] = useState<AdminIsolationStatusClient | null>(null)
-  const [adminSession, setAdminSession] = useState<RedactedAdminSessionClient | null>(null)
+  const [cachedAdminSession, setAdminSession] = useState<RedactedAdminSessionClient | null>(null)
+  const adminSession = cachedAdminSession && Date.parse(cachedAdminSession.expiresAt) > Date.now() ? cachedAdminSession : null
   const [pendingCount, setPendingCount] = useState<number>(0)
   const broker = useMemo(() => actions.broker ?? createWindowNativeAdminBroker(), [actions.broker])
 
@@ -203,6 +204,29 @@ export function ResidentPublishPanel({ actions, t }: {
       .catch(() => { if (!cancelled) setAdminSession(null) })
     return () => { cancelled = true }
   }, [hasV2OrgFlow, orgStatus?.connected, orgStatus?.tenantId, broker])
+
+  useEffect(() => {
+    if (!cachedAdminSession) return
+    const expiresAt = Date.parse(cachedAdminSession.expiresAt)
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const checkExpiration = () => {
+      clearTimeout(timer)
+      const remaining = expiresAt - Date.now()
+      if (!(remaining > 0)) {
+        setAdminSession(current => current === cachedAdminSession ? null : current)
+      } else {
+        timer = setTimeout(checkExpiration, Math.min(remaining, 2_147_483_647))
+      }
+    }
+    checkExpiration()
+    window.addEventListener('focus', checkExpiration)
+    document.addEventListener('visibilitychange', checkExpiration)
+    return () => {
+      clearTimeout(timer)
+      window.removeEventListener('focus', checkExpiration)
+      document.removeEventListener('visibilitychange', checkExpiration)
+    }
+  }, [cachedAdminSession])
 
   const selectedCandidate = candidates.find(item => `${item.kind}:${item.id}` === selectedKey) ?? candidates[0] ?? null
 

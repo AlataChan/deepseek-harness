@@ -8,7 +8,7 @@
  */
 
 import { useState } from 'react'
-import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { ResidentPublishPanel, type ResidentCloudActions } from '../src/client/ResidentPublishPanel.tsx'
 import { CloudReleaseReviewForm, CloudReviewedFilesMismatchError } from '../src/client/CloudReleaseReviewForm.tsx'
@@ -585,6 +585,38 @@ describe('Desktop v2 Cloud Onboarding, Interactive File Picker, Audience Guard, 
     expect(broker.pickBootstrapIdentity).not.toHaveBeenCalled()
     fireEvent.click(screen.getByText(en.cloudOrgDisconnect))
     await waitFor(() => expect(broker.disconnectSavedLinux).toHaveBeenCalledExactlyOnceWith(connection))
+  })
+
+  it('offers renewal as soon as an open administrator session expires and when returning to a suspended window', async () => {
+    const { actions } = makeFixture()
+    const broker = actions.broker!
+    const session = (await broker.sessionStatus('tenant-eco'))!
+    const base = await actions.org!.getOrgStatus()
+    vi.mocked(actions.org!.getOrgStatus).mockResolvedValue({
+      ...base, connected: true, role: 'admin', nativeAdminDevice: true, tenantId: session.tenantId,
+      organizationName: session.organizationName, memberId: session.memberId, deviceId: session.deviceId, draft: null,
+    })
+    vi.useFakeTimers()
+    try {
+      const start = Date.now()
+      vi.mocked(broker.sessionStatus).mockResolvedValue({ ...session, expiresAt: new Date(start + 10_000).toISOString() })
+      await act(async () => { render(<ResidentPublishPanel actions={actions} t={key => en[key]} />) })
+      expect(screen.getByTestId('cloud-admin-invite-controls')).toBeTruthy()
+      await act(async () => { vi.advanceTimersByTime(10_000) })
+      expect(screen.queryByTestId('cloud-admin-invite-controls')).toBeNull()
+      expect(screen.getByText(en.cloudLinuxUnlock)).toBeTruthy()
+      cleanup()
+      vi.setSystemTime(start)
+      await act(async () => { render(<ResidentPublishPanel actions={actions} t={key => en[key]} />) })
+      expect(screen.getByTestId('cloud-admin-invite-controls')).toBeTruthy()
+      vi.setSystemTime(start + 20_000)
+      fireEvent.focus(window)
+      expect(screen.queryByTestId('cloud-admin-invite-controls')).toBeNull()
+      expect(screen.getByText(en.cloudLinuxUnlock)).toBeTruthy()
+    } finally {
+      cleanup()
+      vi.useRealTimers()
+    }
   })
 
   it('fails closed when OS-level isolation is unavailable while keeping invite connection available (en)', async () => {
