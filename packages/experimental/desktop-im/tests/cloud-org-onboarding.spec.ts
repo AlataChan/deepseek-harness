@@ -746,7 +746,7 @@ describe('Desktop v2 organization onboarding, native Rust broker isolation, file
           if (v1Server && req.url === '/v1/admin/capabilities') {
             res.setHeader('content-type', 'application/json')
             res.end(JSON.stringify({
-              capabilities: { ...rtCtx.get('imCloudDeployment')!.getInventory(), manifestVersions: [1] },
+              capabilities: { ...rtCtx.get('imCloudDeployment')!.capabilities(), manifestVersions: [1] },
               organizationName: 'Guard Org',
             }))
             return
