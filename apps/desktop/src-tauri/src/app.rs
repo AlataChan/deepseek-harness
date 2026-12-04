@@ -1159,8 +1159,7 @@ pub fn run() {
             let admin_broker = AdminBroker::new(&config_dir, bundled.node.clone())
                 .map_err(|err| std::io::Error::new(std::io::ErrorKind::Other, err))?;
             let admin_broker = Arc::new(admin_broker);
-            let restore = Arc::clone(&admin_broker);
-            std::thread::spawn(move || restore.restore_registered_connections());
+            AdminBroker::monitor_registered_connections(&admin_broker);
             app.manage(AdminBrokerState(admin_broker));
             app.manage(AppState(Arc::new(Mutex::new(DesktopShell::new(
                 config_dir, cache_root, cli_path, path_value, bundled,

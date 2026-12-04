@@ -1285,7 +1285,7 @@ export class RemoteResidentAdminClient {
           finish(null, { statusCode: res.statusCode ?? 0, body })
         })
         res.once('error', (err) => {
-          finish(new ResidentAdminClientError(0, classifyTransportError(err), err.message))
+          finish(new ResidentAdminClientError(0, classifyTransportError(err, url.hostname), err.message))
         })
       })
 
@@ -1295,14 +1295,15 @@ export class RemoteResidentAdminClient {
 
       req.once('error', (err) => {
         if (err instanceof ResidentAdminClientError) finish(err)
-        else finish(new ResidentAdminClientError(0, classifyTransportError(err), err.message))
+        else finish(new ResidentAdminClientError(0, classifyTransportError(err, url.hostname), err.message))
       })
       req.end(serialized)
     })
   }
 }
 
-function classifyTransportError(err: Error): string {
+function classifyTransportError(err: Error, host: string): string {
+  if ('code' in err && err.code === 'ECONNREFUSED' && ['127.0.0.1', 'localhost', '[::1]'].includes(host)) return 'LOOPBACK_CONNECTION_REFUSED'
   if (/fingerprint mismatch/i.test(err.message)) return 'TLS_PIN_MISMATCH'
   if (/cert|tls|ssl|self-signed|unable to verify/i.test(err.message)) return 'TLS_VERIFY_FAILED'
   if (/timed out/i.test(err.message)) return 'TIMEOUT'

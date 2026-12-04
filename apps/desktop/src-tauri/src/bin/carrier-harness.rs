@@ -388,6 +388,7 @@ fn main() {
     if std::env::var("DSH_HARNESS_ALLOW_SIMULATED_SIGNING_KEY").as_deref() == Ok("1") {
         broker.set_allow_simulated_signing_key_for_harness(true);
     }
+    broker.monitor_registered_connections();
     let shell = Arc::new(Mutex::new(DesktopShell::new(
         config_dir,
         cache_root,

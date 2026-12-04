@@ -441,46 +441,74 @@ impl AdminBroker {
         Ok(endpoint)
     }
 
-    /// Reopen a previously registered device's loopback forwarding on its saved port.
-    /// No sudo command or administrator token is used during application startup.
-    pub(crate) fn restore_registered_connections(&self) {
+    /// Keep saved SSH forwarding available across sleep, network changes and offline startup.
+    pub fn monitor_registered_connections(self: &Arc<Self>) {
+        let owner = Arc::downgrade(self);
+        thread::spawn(move || {
+            let interval = Duration::from_secs(10);
+            let mut delay = interval;
+            while let Some(broker) = owner.upgrade() {
+                let restored = broker.restore_registered_connections();
+                drop(broker);
+                thread::sleep(delay);
+                delay = if restored {
+                    interval
+                } else {
+                    (delay * 2).min(Duration::from_secs(60))
+                };
+            }
+        });
+    }
+
+    fn restore_registered_connections(&self) -> bool {
         let Ok(_restore_guard) = locked(&self.bootstrap.enrollment_lock) else {
-            return;
+            return false;
         };
         let Ok(entries) = fs::read_dir(&self.broker_dir) else {
-            return;
+            return false;
         };
+        let mut restored = true;
         for entry in entries.flatten() {
             let name = entry.file_name();
             let name = name.to_string_lossy();
             if !name.starts_with("device-") || !name.ends_with(".json") {
                 continue;
             }
-            let result = (|| -> Result<(), String> {
-                let saved = read_record(&entry.path())?;
-                if saved["disconnected"] == true {
-                    return Ok(());
-                }
-                let target: BootstrapTarget = serde_json::from_value(saved["connection"].clone())
-                    .map_err(|e| e.to_string())?;
-                let Some(remote_port) = target.remote_port else {
-                    return Ok(());
-                };
-                let service = target.service.as_ref().ok_or("Missing saved endpoint")?;
-                if self.record_path(service) != entry.path()
-                    || !target.identity.is_absolute()
-                    || !target.identity.is_file()
-                {
-                    return Err("Invalid saved connection".into());
-                }
-                self.assert_host_key_pinned_and_matching(&target.host, target.port)?;
-                self.local_endpoint(&target, remote_port, service, &saved)?;
-                Ok(())
-            })();
-            if let Err(error) = result {
+            if let Err(error) = self.restore_registered_connection(&entry.path()) {
+                restored = false;
                 eprintln!("Octopus Linux connection needs attention: {error}");
             }
         }
+        restored
+    }
+
+    fn restore_registered_connection(&self, path: &Path) -> Result<(), String> {
+        if let Some(tunnel) =
+            locked(&self.bootstrap.tunnels)?.get_mut(path.to_string_lossy().as_ref())
+        {
+            if tunnel.0.try_wait().map_err(|e| e.to_string())?.is_none() {
+                return Ok(());
+            }
+        }
+        let saved = read_record(path)?;
+        if saved["disconnected"] == true {
+            return Ok(());
+        }
+        let target: BootstrapTarget =
+            serde_json::from_value(saved["connection"].clone()).map_err(|e| e.to_string())?;
+        let Some(remote_port) = target.remote_port else {
+            return Ok(());
+        };
+        let service = target.service.as_ref().ok_or("Missing saved endpoint")?;
+        if self.record_path(service) != path
+            || !target.identity.is_absolute()
+            || !target.identity.is_file()
+        {
+            return Err("Invalid saved connection".into());
+        }
+        self.assert_host_key_pinned_and_matching(&target.host, target.port)?;
+        self.local_endpoint(&target, remote_port, service, &saved)?;
+        Ok(())
     }
 
     /// Inspect service and Linux privilege with the selected connection, and verify HTTPS.
@@ -882,6 +910,17 @@ impl AdminBroker {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn unresolved_connection_is_retried_but_explicit_disconnect_is_respected() {
+        let root = tempfile::tempdir().unwrap();
+        let broker = AdminBroker::new(root.path(), None).unwrap();
+        let record = broker.broker_dir.join("device-test.json");
+        write_record(&record, &json!({"disconnected": false})).unwrap();
+        assert!(!broker.restore_registered_connections());
+        write_record(&record, &json!({"disconnected": true})).unwrap();
+        assert!(broker.restore_registered_connections());
+    }
+
     #[test]
     fn ssh_args_reject_remote_shell_syntax() {
         for value in ["alice;env", "-root", "bob\n", "a b", "$(id)", "x/../y"] {

@@ -77,6 +77,9 @@ export function apply(ctx: Context): void {
       if (code === 'desktopIm/cloud-reviewed-files-mismatch') {
         throw new CloudReviewedFilesMismatchError(result.error.message || t('cloudReviewFilesChangedRescan'))
       }
+      if (code === 'desktopIm/cloud-admin-rejected' && 'code' in result.error.details && result.error.details.code === 'LOOPBACK_CONNECTION_REFUSED') {
+        throw new Error(t('cloudLoopbackUnavailable'))
+      }
       if (code === 'desktopIm/cloud-admin-rejected' && method.includes('SharedEmployee') && 'code' in result.error.details) {
         const localized = SharedEmployeeActionError.from(result.error.details.code, t)
         if (localized) throw localized

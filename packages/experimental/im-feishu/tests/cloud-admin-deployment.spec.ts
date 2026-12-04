@@ -7,6 +7,7 @@
 import { execFileSync } from 'node:child_process'
 import { createHash, randomUUID, X509Certificate } from 'node:crypto'
 import { chmod, lstat, mkdtemp, mkdir, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises'
+import { createServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
@@ -233,6 +234,18 @@ async function enrollSshAdminSessionDirect(
 }
 
 describe('Milestone B · Linux admin TLS 1.3, staged revisions, IPC crash recovery, and guided Feishu group binding', () => {
+  it('reports an unavailable local forward before HTTPS negotiation', async () => {
+    const listener = createServer()
+    await new Promise<void>(resolve => listener.listen(0, '127.0.0.1', resolve))
+    const address = listener.address()
+    if (!address || typeof address === 'string') throw new Error('TCP listener required')
+    await new Promise<void>((resolve, reject) => listener.close(err => err ? reject(err) : resolve()))
+    const client = new RemoteResidentAdminClient({ endpointUrl: `https://127.0.0.1:${address.port}`, serverCertSha256: '0'.repeat(64) })
+    await expect(client.enroll({ bootstrapSecret: 'unused-secret' })).rejects.toMatchObject({
+      statusCode: 0, code: 'LOOPBACK_CONNECTION_REFUSED',
+    })
+  })
+
   it('enforces TLS pin, protocol negotiation, single-use bootstrap expiry/replay, credential isolation between admin and participant room, tenant/project isolation, rotation, and redacted audit', async () => {
     const root = await mkdtemp(join(tmpdir(), 'dsh-admin-tls-'))
     const stateDir = join(root, 'tenant-state')
