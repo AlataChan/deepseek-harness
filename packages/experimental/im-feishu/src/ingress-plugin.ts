@@ -9,7 +9,7 @@ import { DomainFacility } from '@deepseek-ai/dsh-storage-domain'
 import { SqliteStorageBackend } from '@deepseek-ai/dsh-storage-sqlite'
 import { dingTalkTransportConfigSchema,
   type DingTalkTransport, type DingTalkTransportDependencies } from '@deepseek-ai/dsh-experimental-im-dingtalk'
-import { operatorBindingSchema } from './storage.ts'
+import { encodeOperatorBindingKey, operatorBindingSchema } from './storage.ts'
 import {
   IngressService,
   type TenantIpcClientProvider,
@@ -34,7 +34,7 @@ import type { DurableHeadlessCardChannel } from './headless-card-channel.ts'
 import { isPublicationApprovalCardAction } from './publication-card.ts'
 import { PublicationIngressBridge, ingressPublicationConfigSchema } from './publication-ingress.ts'
 import { classifyGroupMention } from './group-mention.ts'
-import { extractGroupChallengeCode } from './cloud-deployment-store.ts'
+import { extractGroupChallengeCode, extractParticipantChallengeCode } from './cloud-deployment-store.ts'
 import {
   IngressDeploymentRouteStore,
   IngressRouteIpcServer,
@@ -448,7 +448,9 @@ export async function apply(ctx: Context, rawConfig: IngressPluginRawConfig,
     const configuredFeishuAppId = config.channel?.kind === 'feishu' ? config.channel.appId : null
     deploymentRouteStore.setFeishuListenerHooks({
       configuredAppId: configuredFeishuAppId,
+      botOpenId: botOpenId ?? null,
       getListenerState: () => (feishuChannel ? feishuChannel.getListenerState() : 'not_configured'),
+      getWebSocketState: () => (feishuChannel ? feishuChannel.getWebSocketState() : 'not_configured'),
       suspendFeishuApp: async (appId) => {
         if (configuredFeishuAppId !== appId || !feishuChannel) return
         await feishuChannel.suspendListener()
@@ -572,6 +574,49 @@ export async function apply(ctx: Context, rawConfig: IngressPluginRawConfig,
       maxOutboxAttempts: config.maxOutboxAttempts,
     }, storage, provider, sender, projectGroup, audienceLookup, publicationBridge, privateDmVerifier)
     ingress.attachDeploymentRouteStore(deploymentRouteStore, defaultOperators)
+    const boundIngress = ingress
+    deploymentRouteStore.setDmBindingHooks({
+      activateParticipantDmBinding: async (command) => {
+        if (
+          isCloudGroupChat(command.appId, command.dmChatId)
+          || storage.hasObservedGroupChat('feishu', command.appId, command.feishuTenantId, command.dmChatId)
+        ) {
+          throw new Error('Refused participant private DM binding on a group chat')
+        }
+        const bindingKey = encodeOperatorBindingKey(
+          'feishu',
+          command.appId,
+          command.feishuTenantId,
+          command.dmChatId,
+          command.senderId,
+        )
+        const status = await boundIngress.activatePairedBinding({
+          bindingKey,
+          operatorId: command.operatorId,
+          targetTenantId: command.tenantId,
+          provider: 'feishu',
+          appId: command.appId,
+          tenantId: command.feishuTenantId,
+          chatId: command.dmChatId,
+          senderId: command.senderId,
+          senderFamily: command.senderFamily,
+          verifiedChatType: 'p2p',
+          authorizedAt: command.authorizedAt,
+          revokedAt: null,
+        })
+        return { status, bindingKey }
+      },
+      revokeParticipantDmBinding: async ({ tenantId, bindingKey }) => {
+        const existing = storage.getBinding(bindingKey)
+        if (!existing) return { revoked: true }
+        if (existing.targetTenantId !== tenantId) {
+          throw new Error('Binding belongs to a different tenant')
+        }
+        if (existing.revokedAt !== null) return { revoked: true }
+        await boundIngress.revokeBinding(bindingKey)
+        return { revoked: true }
+      },
+    })
     if (config.channel?.kind === 'feishu' && routeCoordinatedTenants.length > 0) {
       ingress.attachGroupBindingChallengeIntake({
         handleGroupBindingChallenge: async (event) => {
@@ -600,6 +645,59 @@ export async function apply(ctx: Context, rawConfig: IngressPluginRawConfig,
             })
             if (result.matched && result.challengeId !== undefined) {
               return { handled: true, requestId: `group-bind:${result.challengeId}`, duplicate: false }
+            }
+          }
+          return { handled: false }
+        },
+      })
+      ingress.attachParticipantVerificationChallengeIntake({
+        handleParticipantVerificationChallenge: async (event) => {
+          if (event.chatType !== 'p2p') return { handled: false }
+          if (extractParticipantChallengeCode(event.text) === undefined) return { handled: false }
+          if (
+            isCloudGroupChat(event.appId, event.chatId)
+            || storage.hasObservedGroupChat(event.provider, event.appId, event.tenantId, event.chatId)
+          ) {
+            return { handled: false }
+          }
+          const preferredFamily = event.senderIds?.open_id ? 'open_id' as const : (event.senderFamily ?? ('open_id' as const))
+          const preferredId = event.senderIds?.open_id ?? event.senderId
+          if (privateDmVerifier) {
+            const verified = await privateDmVerifier.verifyPrivateDmChat({
+              chatId: event.chatId,
+              tenantId: event.tenantId,
+              memberIdType: preferredFamily,
+              expectedMemberId: preferredId,
+            })
+            if (!verified.verified) return { handled: false }
+          }
+          const sender = {
+            provider: 'feishu' as const,
+            appId: event.appId,
+            tenantId: event.tenantId,
+            family: preferredFamily,
+            value: preferredId,
+          }
+          for (const tenantId of routeCoordinatedTenants) {
+            const client = await provider.getClient(parseTargetTenantId(tenantId))
+            const result = await client.consumeParticipantVerificationChallenge({
+              appId: event.appId,
+              tenantId: event.tenantId,
+              chatId: event.chatId,
+              chatType: event.chatType,
+              sender,
+              ...(event.senderIds !== undefined ? { senderIds: event.senderIds } : {}),
+              text: event.text,
+              eventId: event.eventId,
+            })
+            if (result.matched && result.challengeId !== undefined) {
+              if (feishuChannel) {
+                await feishuChannel.sendTextMessage({
+                  chatId: event.chatId,
+                  text: '已收到私聊身份验证口令，请等待管理员在桌面端确认授权。',
+                }).catch(() => undefined)
+              }
+              return { handled: true, requestId: `participant-verify:${result.challengeId}`, duplicate: false }
             }
           }
           return { handled: false }

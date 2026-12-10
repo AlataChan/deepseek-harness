@@ -82,12 +82,13 @@ import {
 } from './task-tool-gate.ts'
 
 /** Monotonic schema version for the tenant cloud deployment storage domain. */
-export const CLOUD_DEPLOYMENT_SCHEMA_VERSION = 3
+export const CLOUD_DEPLOYMENT_SCHEMA_VERSION = 4
 
 /** Storage domain name for tenant-owned deployment records and admin auth. */
 export const CLOUD_DEPLOYMENT_DOMAIN_NAME = 'im_cloud_deployment'
 
 const GROUP_CHALLENGE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'
+const PARTICIPANT_CHALLENGE_PATTERN = /^OCTOPUS-DM(?:-[ABCDEFGHJKLMNPQRSTUVWXYZ23456789]{6}){4}$/
 const GROUP_CHALLENGE_PATTERN = /^OCTOPUS-GRP(?:-[ABCDEFGHJKLMNPQRSTUVWXYZ23456789]{6}){4}$/
 
 const sha256HexSchema = z.string().regex(/^[0-9a-f]{64}$/)
@@ -225,7 +226,9 @@ export type ReleasedFeishuAppRecord = z.infer<typeof releasedFeishuAppRecordSche
 export const cloudFeishuListenerSnapshotSchema = z.object({
   verification: z.enum(['verified', 'unreachable']),
   configuredAppId: z.string().min(1).nullable(),
+  botOpenId: z.string().min(1).nullable().optional(),
   listenerState: z.enum(['active', 'stopped', 'not_configured', 'unknown']),
+  websocketState: z.enum(['connected', 'connecting', 'disconnected', 'stopped', 'not_configured', 'unknown']).optional(),
   ingressEnabled: z.boolean().nullable(),
   releasedApps: z.record(z.string().min(1), releasedFeishuAppRecordSchema),
 }).strict()
@@ -388,11 +391,75 @@ export const redactedGroupBindingChallengeSchema = z.object({
   createdAt: z.iso.datetime(),
 }).strict()
 
+const participantVerificationChallengeRecordSchema = z.object({
+  challengeId: z.uuid(),
+  tenantId: z.string().min(1),
+  appId: z.string().min(1),
+  projectCode: z.string().min(1),
+  label: z.string().min(1).max(128),
+  memberId: z.string().min(1).nullable(),
+  codeHash: sha256HexSchema,
+  status: groupBindingChallengeStatusSchema,
+  expiresAt: z.iso.datetime(),
+  capturedChatId: z.string().min(1).nullable(),
+  capturedPerson: verifiedPersonStoredSchema.nullable(),
+  capturedAt: z.iso.datetime().nullable(),
+  capturedByEventId: z.string().min(1).nullable(),
+  confirmedAt: z.iso.datetime().nullable(),
+  createdByTokenId: z.string().min(1),
+  createdAt: z.iso.datetime(),
+}).strict()
+
+/** Durable single-use Feishu private-DM participant verification challenge (hash only). */
+export type ParticipantVerificationChallengeRecord = z.infer<typeof participantVerificationChallengeRecordSchema>
+
+/** Redacted public view schema for a participant private-DM verification challenge. */
+export const redactedParticipantChallengeSchema = z.object({
+  challengeId: z.uuid(),
+  tenantId: z.string().min(1),
+  appId: z.string().min(1),
+  projectCode: z.string().min(1),
+  label: z.string().min(1),
+  memberId: z.string().min(1).nullable(),
+  status: groupBindingChallengeStatusSchema,
+  expiresAt: z.iso.datetime(),
+  capturedChatId: z.string().min(1).nullable(),
+  capturedPerson: verifiedPersonStoredSchema.nullable(),
+  capturedAt: z.iso.datetime().nullable(),
+  confirmedAt: z.iso.datetime().nullable(),
+  createdAt: z.iso.datetime(),
+}).strict()
+
+/** Redacted public view of a participant private-DM verification challenge. */
+export type RedactedParticipantChallenge = z.infer<typeof redactedParticipantChallengeSchema>
+
+/** Durable per-user Feishu access grant bound to a verified 1:1 private DM chat. */
+export const feishuParticipantGrantRecordSchema = z.object({
+  grantId: z.uuid(),
+  tenantId: z.string().min(1),
+  appId: z.string().min(1),
+  projectCode: z.string().min(1),
+  label: z.string().min(1).max(128),
+  memberId: z.string().min(1).nullable(),
+  person: verifiedPersonStoredSchema,
+  dmChatId: z.string().min(1),
+  bindingKey: z.string().min(1),
+  status: z.enum(['active', 'revoked']),
+  grantedByTokenId: z.string().min(1),
+  grantedAt: z.iso.datetime(),
+  revokedAt: z.iso.datetime().nullable(),
+  revokedByTokenId: z.string().min(1).nullable(),
+  revokedReason: z.string().max(256).nullable(),
+}).strict()
+
+/** Durable per-user Feishu access grant bound to a verified 1:1 private DM chat. */
+export type FeishuParticipantGrantRecord = z.infer<typeof feishuParticipantGrantRecordSchema>
+
 /** Storage domain for tenant deployments, organization membership, and the shared employee directory. */
 export const cloudDeploymentDomainSpec = defineDomain({
   name: CLOUD_DEPLOYMENT_DOMAIN_NAME,
   version: CLOUD_DEPLOYMENT_SCHEMA_VERSION,
-  compatibleVersions: [1, 2],
+  compatibleVersions: [1, 2, 3],
   tables: {
     admin_auth: domainTable<string, AdminAuthRecord>(adminAuthRecordSchema),
     admin_tokens: domainTable<string, AdminTokenRecord>(adminTokenRecordSchema),
@@ -413,6 +480,8 @@ export const cloudDeploymentDomainSpec = defineDomain({
     shared_settings: domainTable<string, boolean>(z.boolean()),
     shared_employees: domainTable<string, z.infer<typeof sharedEmployeeRecordSchema>>(sharedEmployeeRecordSchema),
     publication_requests: domainTable<string, PublicationRequestRecord>(publicationRequestRecordSchema),
+    participant_challenges: domainTable<string, ParticipantVerificationChallengeRecord>(participantVerificationChallengeRecordSchema),
+    feishu_participants: domainTable<string, FeishuParticipantGrantRecord>(feishuParticipantGrantRecordSchema),
   },
 })
 
@@ -473,6 +542,9 @@ export type CloudDeploymentErrorCode =
   | 'SHARED_EMPLOYEE_UNAVAILABLE'
   | 'APPROVER_REQUIRED'
   | 'GRANT_REVOKED'
+  | 'PARTICIPANT_GRANT_NOT_FOUND'
+  | 'PARTICIPANT_BINDING_CONFLICT'
+  | 'PARTICIPANT_BINDING_REVOKED'
 
 /** Typed operational error carrying a closed code, HTTP status, and optional validation report. */
 export class CloudDeploymentError extends Error {
@@ -526,10 +598,24 @@ export interface IngressRouteCommitCommand {
 /** Live ingress Feishu listener status reported over route coordination IPC. */
 export interface IngressFeishuListenerStatus {
   readonly configuredAppId: string | null
+  readonly botOpenId?: string | null | undefined
   readonly listenerState: 'active' | 'stopped' | 'not_configured'
+  readonly websocketState?: 'connected' | 'connecting' | 'disconnected' | 'stopped' | 'not_configured' | undefined
   readonly activeIngressEnabled: boolean
   readonly activeGroupRouteChatId: string | null
   readonly releasedApps: Readonly<Record<string, { readonly releasedAt: string; readonly releaseRequestId: string }>>
+}
+
+/** Command sent from the tenant runtime to ingress to activate a verified 1:1 participant DM binding. */
+export interface IngressParticipantDmBindingCommand {
+  readonly tenantId: string
+  readonly operatorId: string
+  readonly appId: string
+  readonly feishuTenantId: string
+  readonly dmChatId: string
+  readonly senderId: string
+  readonly senderFamily: VerifiedPerson['family']
+  readonly authorizedAt: string
 }
 
 /** Authenticated tenant-to-ingress private notification dispatch command. */
@@ -594,6 +680,16 @@ export interface IngressRouteCoordinator {
     readonly eventId: string
     readonly providerIdempotencyKey: string
   }): Promise<IngressNotificationReconcileResult>
+  /** Persist a verified 1:1 private DM operator binding on ingress for an approved participant. */
+  activateParticipantDmBinding?(command: IngressParticipantDmBindingCommand): Promise<{
+    readonly status: 'activated' | 'revoked' | 'conflict'
+    readonly bindingKey: string
+  }>
+  /** Revoke a previously granted participant private DM operator binding on ingress. */
+  revokeParticipantDmBinding?(command: {
+    readonly tenantId: string
+    readonly bindingKey: string
+  }): Promise<{ readonly revoked: true }>
 }
 
 /** Redacted public view of a group binding challenge (never includes secret code or hash). */
@@ -790,6 +886,8 @@ export class CloudDeploymentStore implements AdminControlHandler {
   private readonly sharedSettings: KvTable<string, boolean>
   private readonly sharedEmployees: KvTable<string, z.infer<typeof sharedEmployeeRecordSchema>>
   private readonly publicationRequests: KvTable<string, PublicationRequestRecord>
+  private readonly participantChallenges: KvTable<string, ParticipantVerificationChallengeRecord>
+  private readonly feishuParticipants: KvTable<string, FeishuParticipantGrantRecord>
   private readonly stateDirectory: string
   private readonly publishRoot: string
   private readonly defaultOperatorId: string | undefined
@@ -845,6 +943,8 @@ export class CloudDeploymentStore implements AdminControlHandler {
     this.sharedSettings = options.domain.table('shared_settings')
     this.sharedEmployees = options.domain.table('shared_employees')
     this.publicationRequests = options.domain.table('publication_requests')
+    this.participantChallenges = options.domain.table('participant_challenges')
+    this.feishuParticipants = options.domain.table('feishu_participants')
     this.stateDirectory = options.stateDirectory
     this.publishRoot = options.publishRoot
     this.defaultOperatorId = options.defaultOperatorId
@@ -2806,6 +2906,540 @@ export class CloudDeploymentStore implements AdminControlHandler {
   }
 
   /**
+   * Start a single-use expiring private-DM verification challenge so a pilot Feishu user
+   * proves ownership of their 1:1 DM with the bot before the administrator grants access.
+   *
+   * @param actor - Authenticated tenant admin.
+   * @param input - Feishu App ID, project code, display label, optional org member ID, and TTL.
+   * @returns Redacted challenge metadata and the single-use code to send in a 1:1 bot DM.
+   */
+  beginParticipantVerification(actor: AuthenticatedAdmin, input: {
+    readonly appId: string
+    readonly projectCode: string
+    readonly label: string
+    readonly memberId?: string | undefined
+    readonly ttlMs?: number | undefined
+  }): Promise<{
+    readonly challenge: RedactedParticipantChallenge
+    readonly code: string
+  }> {
+    return this.mutate(async () => {
+      await this.assertPrivilegedAdminLocked(actor)
+      await this.expireStaleChallengesLocked()
+      this.assertTenantAndProject(actor, actor.tenantId, input.projectCode)
+      const active = this.currentActiveState()
+      if (active.releasedFeishuApps[input.appId] !== undefined) {
+        if (this.ingressCoordinator?.resumeFeishuApp === undefined) {
+          throw new CloudDeploymentError(
+            'INGRESS_PREPARE_FAILED',
+            503,
+            `Cannot resume Feishu App ID '${input.appId}' without an active ingress route coordinator`,
+          )
+        }
+        try {
+          await this.ingressCoordinator.resumeFeishuApp(actor.tenantId, input.appId)
+        } catch (error) {
+          throw new CloudDeploymentError(
+            'INGRESS_PREPARE_FAILED',
+            503,
+            error instanceof Error ? error.message : `Failed to resume Feishu listener for '${input.appId}' on ingress`,
+          )
+        }
+        const remainingReleased = omitRecordKey(active.releasedFeishuApps, input.appId)
+        await this.activeState.put('current', {
+          ...active,
+          releasedFeishuApps: remainingReleased,
+          updatedAt: this.nowIso(),
+        })
+      }
+      const memberId = input.memberId?.trim() || null
+      if (memberId !== null) {
+        const existingMember = this.orgMembers.get(memberId)
+        if (!existingMember || existingMember.status !== 'active' || existingMember.tenantId !== actor.tenantId) {
+          throw new CloudDeploymentError('MEMBER_NOT_FOUND', 404, `Organization member '${memberId}' is not active`)
+        }
+      }
+      const ttlMs = Math.min(Math.max(input.ttlMs ?? 900_000, 1_000), 900_000)
+      const nowMs = this.now()
+      const nowIso = new Date(nowMs).toISOString()
+      const expiresAt = new Date(nowMs + ttlMs).toISOString()
+      const challengeId = randomUUID()
+      const code = generateParticipantChallengeCode()
+      const record: ParticipantVerificationChallengeRecord = {
+        challengeId,
+        tenantId: actor.tenantId,
+        appId: input.appId.trim(),
+        projectCode: input.projectCode.trim(),
+        label: input.label.trim(),
+        memberId,
+        codeHash: sha256Hex(code),
+        status: 'pending',
+        expiresAt,
+        capturedChatId: null,
+        capturedPerson: null,
+        capturedAt: null,
+        capturedByEventId: null,
+        confirmedAt: null,
+        createdByTokenId: actor.tokenId,
+        createdAt: nowIso,
+      }
+      await this.participantChallenges.put(challengeId, record)
+      await this.appendAudit({
+        actorTokenId: actor.tokenId,
+        action: 'feishu_participant_verify_begin',
+        tenantId: actor.tenantId,
+        projectCode: record.projectCode,
+        revisionId: active.activeRevisionId,
+        outcome: 'ok',
+        detail: `Started single-use private DM verification challenge ${challengeId} for '${record.label}' (${record.appId})`,
+      })
+      return { challenge: redactParticipantChallenge(record), code }
+    })
+  }
+
+  /**
+   * Read the redacted status of one participant private-DM verification challenge.
+   *
+   * @param actor - Authenticated tenant admin.
+   * @param challengeId - Challenge UUID.
+   * @returns Redacted participant verification challenge.
+   */
+  getParticipantVerificationStatus(actor: AuthenticatedAdmin, challengeId: string): Promise<RedactedParticipantChallenge> {
+    return this.mutate(async () => {
+      await this.expireStaleChallengesLocked()
+      const record = this.participantChallenges.get(challengeId)
+      if (!record) {
+        throw new CloudDeploymentError('CHALLENGE_NOT_FOUND', 404, `Participant verification challenge '${challengeId}' not found`)
+      }
+      this.assertTenantAndProject(actor, record.tenantId, record.projectCode)
+      return redactParticipantChallenge(record)
+    })
+  }
+
+  /**
+   * Cancel a pending or captured participant private-DM verification challenge.
+   *
+   * @param actor - Authenticated tenant admin.
+   * @param challengeId - Challenge UUID.
+   * @returns Updated redacted challenge.
+   */
+  cancelParticipantVerification(actor: AuthenticatedAdmin, challengeId: string): Promise<RedactedParticipantChallenge> {
+    return this.mutate(async () => {
+      await this.assertPrivilegedAdminLocked(actor)
+      await this.expireStaleChallengesLocked()
+      const record = this.participantChallenges.get(challengeId)
+      if (!record) {
+        throw new CloudDeploymentError('CHALLENGE_NOT_FOUND', 404, `Participant verification challenge '${challengeId}' not found`)
+      }
+      this.assertTenantAndProject(actor, record.tenantId, record.projectCode)
+      if (record.status === 'confirmed' || record.status === 'cancelled' || record.status === 'expired') {
+        return redactParticipantChallenge(record)
+      }
+      const updated: ParticipantVerificationChallengeRecord = { ...record, status: 'cancelled' }
+      await this.participantChallenges.put(challengeId, updated)
+      await this.appendAudit({
+        actorTokenId: actor.tokenId,
+        action: 'feishu_participant_verify_cancel',
+        tenantId: record.tenantId,
+        projectCode: record.projectCode,
+        revisionId: this.currentActiveState().activeRevisionId,
+        outcome: 'ok',
+        detail: `Cancelled participant verification challenge ${challengeId}`,
+      })
+      return redactParticipantChallenge(updated)
+    })
+  }
+
+  /**
+   * Consume a verified 1:1 Feishu `p2p` message carrying a single-use participant verification code.
+   * Captures the sender's verified Feishu identity and DM chat without granting access until the
+   * administrator explicitly confirms the grant in Desktop.
+   *
+   * @param event - Authenticated 1:1 Feishu private DM event forwarded from ingress.
+   * @returns Capture result identifying the matched challenge, or denial reason.
+   */
+  consumeParticipantVerificationChallenge(event: {
+    readonly appId: string
+    readonly tenantId: string
+    readonly chatId: string
+    readonly chatType: 'p2p' | 'group'
+    readonly sender: VerifiedPerson
+    readonly senderIds?: {
+      readonly open_id?: string | undefined
+      readonly user_id?: string | undefined
+      readonly union_id?: string | undefined
+    } | undefined
+    readonly text: string
+    readonly eventId: string
+  }): Promise<
+    | { readonly matched: true; readonly challenge: RedactedParticipantChallenge }
+    | { readonly matched: false; readonly reason: string }
+  > {
+    return this.mutate(async () => {
+      await this.expireStaleChallengesLocked()
+      if (event.chatType !== 'p2p') {
+        return { matched: false, reason: 'Participant verification requires a 1:1 private DM with the bot, not a group chat' }
+      }
+      if (Array.from(tableValues(this.feishuRoutes)).some(route => route.chatId === event.chatId)) {
+        return { matched: false, reason: 'Refused participant verification from a bound group chat' }
+      }
+      const extracted = extractParticipantChallengeCode(event.text)
+      if (extracted === undefined) {
+        return { matched: false, reason: 'Message does not contain a valid single-use participant verification code' }
+      }
+      const candidateHash = sha256Hex(extracted)
+      const nowMs = this.now()
+      const preferredOpenId = event.senderIds?.open_id?.trim()
+      const capturedPerson: VerifiedPerson = preferredOpenId
+        ? {
+          provider: 'feishu',
+          appId: event.appId,
+          tenantId: event.tenantId,
+          family: 'open_id',
+          value: preferredOpenId,
+        }
+        : {
+          provider: 'feishu',
+          appId: event.appId,
+          tenantId: event.tenantId,
+          family: event.sender.family,
+          value: event.sender.value,
+        }
+      for (const record of tableValues(this.participantChallenges)) {
+        if (!constantTimeHexEqual(record.codeHash, candidateHash)) continue
+        if (record.status !== 'pending') {
+          return { matched: false, reason: `Participant verification challenge '${record.challengeId}' is already '${record.status}'` }
+        }
+        if (Date.parse(record.expiresAt) <= nowMs) {
+          await this.participantChallenges.put(record.challengeId, { ...record, status: 'expired' })
+          return { matched: false, reason: `Participant verification challenge '${record.challengeId}' has expired` }
+        }
+        if (record.appId !== event.appId) {
+          return { matched: false, reason: 'Participant verification challenge belongs to a different Feishu app' }
+        }
+        const updated: ParticipantVerificationChallengeRecord = {
+          ...record,
+          status: 'captured',
+          capturedChatId: event.chatId,
+          capturedPerson,
+          capturedAt: new Date(nowMs).toISOString(),
+          capturedByEventId: event.eventId,
+        }
+        await this.participantChallenges.put(record.challengeId, updated)
+        await this.appendAudit({
+          actorTokenId: null,
+          action: 'feishu_participant_verify_capture',
+          tenantId: record.tenantId,
+          projectCode: record.projectCode,
+          revisionId: this.currentActiveState().activeRevisionId,
+          outcome: 'ok',
+          detail: `Captured verified 1:1 DM for challenge ${record.challengeId} (${capturedPerson.family}:${capturedPerson.value})`,
+        })
+        return { matched: true, challenge: redactParticipantChallenge(updated) }
+      }
+      return { matched: false, reason: 'No matching pending participant verification challenge found' }
+    })
+  }
+
+  /**
+   * Confirm a captured participant verification challenge, activating their verified 1:1 DM
+   * operator binding on ingress and persisting an explicit per-user Feishu access grant.
+   *
+   * @param actor - Authenticated tenant administrator with active SSH-verified session.
+   * @param input - Captured challenge UUID.
+   * @returns Persisted active participant grant and confirmed challenge.
+   */
+  confirmParticipantGrant(actor: AuthenticatedAdmin, input: {
+    readonly challengeId: string
+  }): Promise<{
+    readonly participant: FeishuParticipantGrantRecord
+    readonly challenge: RedactedParticipantChallenge
+  }> {
+    return this.mutate(async () => {
+      await this.assertPrivilegedAdminLocked(actor)
+      await this.expireStaleChallengesLocked()
+      const record = this.participantChallenges.get(input.challengeId)
+      if (!record) {
+        throw new CloudDeploymentError('CHALLENGE_NOT_FOUND', 404, `Participant verification challenge '${input.challengeId}' not found`)
+      }
+      this.assertTenantAndProject(actor, record.tenantId, record.projectCode)
+      if (record.status === 'expired') {
+        throw new CloudDeploymentError('CHALLENGE_EXPIRED', 410, 'Participant verification challenge expired before confirmation')
+      }
+      if (record.status !== 'captured' || record.capturedChatId === null || record.capturedPerson === null) {
+        throw new CloudDeploymentError(
+          'CHALLENGE_INVALID_STATE',
+          409,
+          `Participant verification challenge '${record.challengeId}' is '${record.status}' and has not captured a verified private DM`,
+        )
+      }
+      if (this.ingressCoordinator?.activateParticipantDmBinding === undefined) {
+        throw new CloudDeploymentError(
+          'INGRESS_PREPARE_FAILED',
+          503,
+          'Cannot activate participant private DM binding without an active ingress route coordinator',
+        )
+      }
+      const capturedPerson = record.capturedPerson
+      const capturedChatId = record.capturedChatId
+      const targetKey = personKey(capturedPerson)
+      const existingRows = tableValues(this.feishuParticipants).filter(row => (
+        row.tenantId === record.tenantId
+        && row.projectCode === record.projectCode
+        && personKey(row.person) === targetKey
+      ))
+      if (existingRows.some(row => row.status === 'revoked')) {
+        throw new CloudDeploymentError(
+          'PARTICIPANT_BINDING_REVOKED',
+          409,
+          'Participant Feishu access was previously revoked and cannot be reactivated automatically',
+        )
+      }
+      const operatorId = this.defaultOperatorId ?? 'operator-feishu-a'
+      const nowIso = this.nowIso()
+      let activated: { readonly status: 'activated' | 'revoked' | 'conflict'; readonly bindingKey: string }
+      try {
+        activated = await this.ingressCoordinator.activateParticipantDmBinding({
+          tenantId: record.tenantId,
+          operatorId,
+          appId: capturedPerson.appId,
+          feishuTenantId: capturedPerson.tenantId,
+          dmChatId: capturedChatId,
+          senderId: capturedPerson.value,
+          senderFamily: capturedPerson.family,
+          authorizedAt: nowIso,
+        })
+      } catch (error) {
+        throw new CloudDeploymentError(
+          'INGRESS_PREPARE_FAILED',
+          503,
+          error instanceof Error ? error.message : 'Failed to activate participant private DM binding on ingress',
+        )
+      }
+      if (activated.status === 'revoked') {
+        throw new CloudDeploymentError(
+          'PARTICIPANT_BINDING_REVOKED',
+          409,
+          'Participant private DM binding is revoked on ingress',
+        )
+      }
+      if (activated.status === 'conflict') {
+        throw new CloudDeploymentError(
+          'PARTICIPANT_BINDING_CONFLICT',
+          409,
+          'Participant already holds an active private DM binding on another chat',
+        )
+      }
+      const activeExisting = existingRows.find(row => row.status === 'active')
+      const grant: FeishuParticipantGrantRecord = activeExisting !== undefined
+        ? {
+          ...activeExisting,
+          label: record.label,
+          memberId: record.memberId ?? activeExisting.memberId,
+          dmChatId: capturedChatId,
+          bindingKey: activated.bindingKey,
+          grantedByTokenId: actor.tokenId,
+          grantedAt: nowIso,
+        }
+        : {
+          grantId: randomUUID(),
+          tenantId: record.tenantId,
+          appId: capturedPerson.appId,
+          projectCode: record.projectCode,
+          label: record.label,
+          memberId: record.memberId,
+          person: capturedPerson,
+          dmChatId: capturedChatId,
+          bindingKey: activated.bindingKey,
+          status: 'active',
+          grantedByTokenId: actor.tokenId,
+          grantedAt: nowIso,
+          revokedAt: null,
+          revokedByTokenId: null,
+          revokedReason: null,
+        }
+      const confirmedChallenge: ParticipantVerificationChallengeRecord = {
+        ...record,
+        status: 'confirmed',
+        confirmedAt: nowIso,
+      }
+      await this.feishuParticipants.put(grant.grantId, grant)
+      await this.participantChallenges.put(record.challengeId, confirmedChallenge)
+      if (record.memberId !== null) {
+        const member = this.orgMembers.get(record.memberId)
+        if (member && member.status === 'active' && member.tenantId === record.tenantId) {
+          await this.orgMembers.put(member.memberId, {
+            ...member,
+            feishuPerson: capturedPerson,
+            updatedAt: nowIso,
+          })
+        }
+      }
+      await this.appendAudit({
+        actorTokenId: actor.tokenId,
+        action: 'feishu_participant_grant_confirm',
+        tenantId: record.tenantId,
+        projectCode: record.projectCode,
+        revisionId: this.currentActiveState().activeRevisionId,
+        outcome: 'ok',
+        detail: `Granted Feishu participant access ${grant.grantId} to '${grant.label}' (${capturedPerson.family}:${capturedPerson.value})`,
+      })
+      return { participant: grant, challenge: redactParticipantChallenge(confirmedChallenge) }
+    })
+  }
+
+  /**
+   * Revoke an active per-user Feishu access grant and its verified private DM binding on ingress.
+   *
+   * @param actor - Authenticated tenant administrator with active SSH-verified session.
+   * @param input - Grant UUID and optional audit reason.
+   * @returns Revoked participant grant record.
+   */
+  revokeParticipantGrant(actor: AuthenticatedAdmin, input: {
+    readonly grantId: string
+    readonly reason?: string | undefined
+  }): Promise<{ readonly participant: FeishuParticipantGrantRecord }> {
+    return this.mutate(async () => {
+      await this.assertPrivilegedAdminLocked(actor)
+      const existing = this.feishuParticipants.get(input.grantId)
+      if (!existing) {
+        throw new CloudDeploymentError('PARTICIPANT_GRANT_NOT_FOUND', 404, `Feishu participant grant '${input.grantId}' not found`)
+      }
+      this.assertTenantAndProject(actor, existing.tenantId, existing.projectCode)
+      if (this.ingressCoordinator?.revokeParticipantDmBinding !== undefined) {
+        try {
+          await this.ingressCoordinator.revokeParticipantDmBinding({
+            tenantId: existing.tenantId,
+            bindingKey: existing.bindingKey,
+          })
+        } catch (error) {
+          throw new CloudDeploymentError(
+            'INGRESS_PREPARE_FAILED',
+            503,
+            error instanceof Error ? error.message : 'Failed to revoke participant private DM binding on ingress',
+          )
+        }
+      }
+      const nowIso = this.nowIso()
+      const revoked: FeishuParticipantGrantRecord = existing.status === 'revoked'
+        ? existing
+        : {
+          ...existing,
+          status: 'revoked',
+          revokedAt: nowIso,
+          revokedByTokenId: actor.tokenId,
+          revokedReason: input.reason?.trim() || 'revoked_by_admin',
+        }
+      await this.feishuParticipants.put(revoked.grantId, revoked)
+      await this.appendAudit({
+        actorTokenId: actor.tokenId,
+        action: 'feishu_participant_grant_revoke',
+        tenantId: existing.tenantId,
+        projectCode: existing.projectCode,
+        revisionId: this.currentActiveState().activeRevisionId,
+        outcome: 'ok',
+        detail: `Revoked Feishu participant access ${revoked.grantId} (${revoked.person.family}:${revoked.person.value})`,
+      })
+      return { participant: revoked }
+    })
+  }
+
+  /**
+   * Find an active per-user Feishu access grant matching an inbound delivery identity.
+   *
+   * @param projectCode - Target project code of the active revision.
+   * @param identity - Verified inbound Feishu identity.
+   * @returns Active participant grant record, or undefined if not granted.
+   */
+  findActiveParticipantGrant(
+    projectCode: string,
+    identity: {
+      readonly provider: string
+      readonly appId: string
+      readonly tenantId: string
+      readonly senderId: string
+      readonly senderFamily?: VerifiedPerson['family'] | undefined
+      readonly senderIds?: {
+        readonly open_id?: string | undefined
+        readonly user_id?: string | undefined
+        readonly union_id?: string | undefined
+      } | undefined
+    },
+  ): FeishuParticipantGrantRecord | undefined {
+    if (identity.provider !== 'feishu') return undefined
+    for (const row of tableValues(this.feishuParticipants)) {
+      if (row.status !== 'active' || row.revokedAt !== null) continue
+      if (row.projectCode !== projectCode) continue
+      if (matchesParticipantIdentity(identity, row.person)) return row
+    }
+    return undefined
+  }
+
+  /**
+   * Check whether an inbound Feishu sender holds a revoked participant grant on `projectCode`.
+   *
+   * @param projectCode - Target project code.
+   * @param identity - Verified inbound Feishu identity.
+   * @returns True when a matching revoked grant exists.
+   */
+  hasRevokedParticipantGrant(
+    projectCode: string,
+    identity: {
+      readonly provider: string
+      readonly appId: string
+      readonly tenantId: string
+      readonly senderId: string
+      readonly senderFamily?: VerifiedPerson['family'] | undefined
+      readonly senderIds?: {
+        readonly open_id?: string | undefined
+        readonly user_id?: string | undefined
+        readonly union_id?: string | undefined
+      } | undefined
+    },
+  ): boolean {
+    if (identity.provider !== 'feishu') return false
+    for (const row of tableValues(this.feishuParticipants)) {
+      if (row.status !== 'revoked') continue
+      if (row.projectCode !== projectCode) continue
+      if (matchesParticipantIdentity(identity, row.person)) return true
+    }
+    return false
+  }
+
+  /**
+   * Look up the verified 1:1 private DM chat ID for an actively granted participant.
+   *
+   * @param projectCode - Target project code.
+   * @param person - Verified Feishu person.
+   * @returns Verified 1:1 DM chat ID, or undefined when absent or revoked.
+   */
+  activeParticipantDmChatFor(projectCode: string, person: VerifiedPerson): string | undefined {
+    const target = personKey(person)
+    for (const row of tableValues(this.feishuParticipants)) {
+      if (row.status === 'active' && row.revokedAt === null && row.projectCode === projectCode && personKey(row.person) === target) {
+        return row.dmChatId
+      }
+    }
+    return undefined
+  }
+
+  /**
+   * List canonical person keys for all actively granted Feishu participants on `projectCode`.
+   *
+   * @param projectCode - Target project code.
+   * @returns Active participant person keys.
+   */
+  activeParticipantPersonKeys(projectCode: string): readonly string[] {
+    const keys = new Set<string>()
+    for (const row of tableValues(this.feishuParticipants)) {
+      if (row.status === 'active' && row.revokedAt === null && row.projectCode === projectCode) {
+        keys.add(personKey(row.person))
+      }
+    }
+    return [...keys]
+  }
+
+  /**
    * Inspect active deployment state, revision history, bound Feishu routes, active challenges,
    * live-verified Feishu listener ownership, and recent redacted audit log entries for an authenticated tenant admin.
    *
@@ -2820,6 +3454,8 @@ export class CloudDeploymentStore implements AdminControlHandler {
     readonly routes: readonly BoundFeishuGroupRoute[]
     readonly activeChallenges: readonly RedactedGroupBindingChallenge[]
     readonly feishuListener: CloudFeishuListenerSnapshot
+    readonly participants: readonly FeishuParticipantGrantRecord[]
+    readonly participantChallenges: readonly RedactedParticipantChallenge[]
     readonly auditLog: readonly CloudAuditLogEntry[]
   }> {
     return this.mutate(async () => {
@@ -2833,13 +3469,22 @@ export class CloudDeploymentStore implements AdminControlHandler {
       const activeChallenges = Array.from(tableValues(this.groupChallenges))
         .filter(c => c.tenantId === actor.tenantId && (c.status === 'pending' || c.status === 'captured'))
         .map(redactChallenge)
+      const participants = Array.from(tableValues(this.feishuParticipants))
+        .filter(p => p.tenantId === actor.tenantId && actor.authorizedProjects.includes(p.projectCode))
+        .sort((left, right) => right.grantedAt.localeCompare(left.grantedAt))
+      const participantChallenges = Array.from(tableValues(this.participantChallenges))
+        .filter(c => c.tenantId === actor.tenantId && actor.authorizedProjects.includes(c.projectCode)
+          && (c.status === 'pending' || c.status === 'captured'))
+        .map(redactParticipantChallenge)
       const auditLog = Array.from(tableValues(this.auditLog))
         .sort((left, right) => right.seq - left.seq)
         .slice(0, 50)
       let feishuListener: CloudFeishuListenerSnapshot = {
         verification: 'unreachable',
         configuredAppId: null,
+        botOpenId: null,
         listenerState: 'unknown',
+        websocketState: 'unknown',
         ingressEnabled: null,
         releasedApps: { ...active.releasedFeishuApps },
       }
@@ -2855,7 +3500,9 @@ export class CloudDeploymentStore implements AdminControlHandler {
           feishuListener = {
             verification: 'verified',
             configuredAppId: live.configuredAppId,
+            ...(live.botOpenId !== undefined ? { botOpenId: live.botOpenId } : {}),
             listenerState: live.listenerState,
+            ...(live.websocketState !== undefined ? { websocketState: live.websocketState } : {}),
             ingressEnabled: live.activeIngressEnabled,
             releasedApps: verifiedReleasedApps,
           }
@@ -2871,6 +3518,8 @@ export class CloudDeploymentStore implements AdminControlHandler {
         routes,
         activeChallenges,
         feishuListener,
+        participants,
+        participantChallenges,
         auditLog,
       }
     })
@@ -6426,6 +7075,11 @@ export class CloudDeploymentStore implements AdminControlHandler {
         await this.groupChallenges.put(record.challengeId, { ...record, status: 'expired' })
       }
     }
+    for (const record of tableValues(this.participantChallenges)) {
+      if ((record.status === 'pending' || record.status === 'captured') && Date.parse(record.expiresAt) <= nowMs) {
+        await this.participantChallenges.put(record.challengeId, { ...record, status: 'expired' })
+      }
+    }
   }
 
   private async appendAudit(entry: Omit<CloudAuditLogEntry, 'seq' | 'at'>): Promise<void> {
@@ -6548,6 +7202,44 @@ function generateGroupChallengeCode(): string {
   return `OCTOPUS-GRP-${groups.join('-')}`
 }
 
+function generateParticipantChallengeCode(): string {
+  const groups: string[] = []
+  for (let group = 0; group < 4; group++) {
+    let part = ''
+    for (let i = 0; i < 6; i++) {
+      part += GROUP_CHALLENGE_ALPHABET.charAt(randomInt(0, GROUP_CHALLENGE_ALPHABET.length))
+    }
+    groups.push(part)
+  }
+  return `OCTOPUS-DM-${groups.join('-')}`
+}
+
+function matchesParticipantIdentity(
+  identity: {
+    readonly provider: string
+    readonly appId: string
+    readonly tenantId: string
+    readonly senderId: string
+    readonly senderFamily?: VerifiedPerson['family'] | undefined
+    readonly senderIds?: {
+      readonly open_id?: string | undefined
+      readonly user_id?: string | undefined
+      readonly union_id?: string | undefined
+    } | undefined
+  },
+  person: VerifiedPerson,
+): boolean {
+  if (identity.provider !== person.provider || identity.appId !== person.appId || identity.tenantId !== person.tenantId) {
+    return false
+  }
+  if (identity.senderIds !== undefined) {
+    const byFamily = identity.senderIds[person.family]
+    if (byFamily !== undefined && byFamily === person.value) return true
+  }
+  const family = identity.senderFamily ?? 'open_id'
+  return family === person.family && identity.senderId === person.value
+}
+
 function generateShortVerificationCode(): string {
   const pick = (count: number) => {
     let out = ''
@@ -6570,6 +7262,37 @@ export function extractGroupChallengeCode(text: string): string | undefined {
   if (GROUP_CHALLENGE_PATTERN.test(trimmed)) return trimmed
   const match = /OCTOPUS-GRP(?:-[ABCDEFGHJKLMNPQRSTUVWXYZ23456789]{6}){4}/.exec(trimmed)
   return match?.[0]
+}
+
+/**
+ * Extract an exact single-use guided Feishu participant private-DM verification code from text.
+ *
+ * @param text - Normalized inbound Feishu 1:1 DM message text.
+ * @returns Exact challenge code string, or undefined when none is present.
+ */
+export function extractParticipantChallengeCode(text: string): string | undefined {
+  const trimmed = text.trim()
+  if (PARTICIPANT_CHALLENGE_PATTERN.test(trimmed)) return trimmed
+  const match = /OCTOPUS-DM(?:-[ABCDEFGHJKLMNPQRSTUVWXYZ23456789]{6}){4}/.exec(trimmed)
+  return match?.[0]
+}
+
+function redactParticipantChallenge(record: ParticipantVerificationChallengeRecord): RedactedParticipantChallenge {
+  return {
+    challengeId: record.challengeId,
+    tenantId: record.tenantId,
+    appId: record.appId,
+    projectCode: record.projectCode,
+    label: record.label,
+    memberId: record.memberId,
+    status: record.status,
+    expiresAt: record.expiresAt,
+    capturedChatId: record.capturedChatId,
+    capturedPerson: record.capturedPerson,
+    capturedAt: record.capturedAt,
+    confirmedAt: record.confirmedAt,
+    createdAt: record.createdAt,
+  }
 }
 
 function redactChallenge(record: GroupBindingChallengeRecord): RedactedGroupBindingChallenge {

@@ -8,7 +8,8 @@ import type { TenantRuntimeIpcHandler, SubmitDeliveryRequest, GetDeliveryRequest
   RouteCommandRequest, RouteCommandResponse, AuthorizeResultRequest, AuthorizeResultResponse,
   SyncGroupAudienceRequest, SyncGroupAudienceResponse,
   SettleResultRequest, SettleResultResponse,
-  GroupBindingChallengeRequest, GroupBindingChallengeResponse } from './ipc.ts'
+  GroupBindingChallengeRequest, GroupBindingChallengeResponse,
+  ParticipantVerificationChallengeRequest, ParticipantVerificationChallengeResponse } from './ipc.ts'
 import type { ListInteractionsRequest, ListInteractionsResponse, AnswerInteractionRequest, AnswerInteractionResponse } from './interaction-protocol.ts'
 import type { PublicationActionRequest, PublicationActionResponse } from './publication-protocol.ts'
 
@@ -46,6 +47,11 @@ export class TenantInteractionHandler implements TenantRuntimeIpcHandler {
   }
   handleGroupBindingChallenge(request: GroupBindingChallengeRequest): Promise<GroupBindingChallengeResponse> {
     return this.runtime.handleGroupBindingChallenge(request)
+  }
+  handleParticipantVerificationChallenge(
+    request: ParticipantVerificationChallengeRequest,
+  ): Promise<ParticipantVerificationChallengeResponse> {
+    return this.runtime.handleParticipantVerificationChallenge(request)
   }
   handleClientDisconnected() { return this.runtime.handleClientDisconnected() }
 

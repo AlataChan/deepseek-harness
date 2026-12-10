@@ -136,6 +136,23 @@ const groupBindingConfirmBodySchema = z.object({
   approvers: z.array(cloudAudiencePersonSchema).max(64),
 }).strict()
 
+const participantVerifyBeginBodySchema = z.object({
+  appId: z.string().trim().min(1).max(256),
+  projectCode: z.string().trim().min(1).max(128),
+  label: z.string().trim().min(1).max(128),
+  memberId: z.string().trim().min(1).max(128).optional(),
+  ttlMs: z.number().int().positive().max(900_000).optional(),
+}).strict()
+
+const participantVerifyIdBodySchema = z.object({
+  challengeId: z.uuid(),
+}).strict()
+
+const participantRevokeBodySchema = z.object({
+  grantId: z.uuid(),
+  reason: z.string().trim().min(1).max(256).optional(),
+}).strict()
+
 const firstAdminBeginBodySchema = z.object({
   memberId: z.string().trim().min(1).max(128),
   deviceLabel: z.string().trim().min(1).max(128).default('Octopus Desktop'),
@@ -963,6 +980,56 @@ export class ResidentAdminTlsServer {
           }
           const released = await this.store.releaseFeishuApp(actor, parsed.data)
           sendJson(res, 200, released)
+          return
+        }
+        case '/v1/admin/feishu/participants/begin': {
+          const parsed = participantVerifyBeginBodySchema.safeParse(parsedJson)
+          if (!parsed.success) {
+            sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'Invalid participant verification request' })
+            return
+          }
+          const started = await this.store.beginParticipantVerification(actor, parsed.data)
+          sendJson(res, 200, started)
+          return
+        }
+        case '/v1/admin/feishu/participants/status': {
+          const parsed = participantVerifyIdBodySchema.safeParse(parsedJson)
+          if (!parsed.success) {
+            sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'Valid challengeId is required' })
+            return
+          }
+          const challenge = await this.store.getParticipantVerificationStatus(actor, parsed.data.challengeId)
+          sendJson(res, 200, { challenge })
+          return
+        }
+        case '/v1/admin/feishu/participants/cancel': {
+          const parsed = participantVerifyIdBodySchema.safeParse(parsedJson)
+          if (!parsed.success) {
+            sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'Valid challengeId is required' })
+            return
+          }
+          const challenge = await this.store.cancelParticipantVerification(actor, parsed.data.challengeId)
+          sendJson(res, 200, { challenge })
+          return
+        }
+        case '/v1/admin/feishu/participants/confirm': {
+          const parsed = participantVerifyIdBodySchema.safeParse(parsedJson)
+          if (!parsed.success) {
+            sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'Valid challengeId is required' })
+            return
+          }
+          const confirmed = await this.store.confirmParticipantGrant(actor, parsed.data)
+          sendJson(res, 200, confirmed)
+          return
+        }
+        case '/v1/admin/feishu/participants/revoke': {
+          const parsed = participantRevokeBodySchema.safeParse(parsedJson)
+          if (!parsed.success) {
+            sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'Valid grantId is required' })
+            return
+          }
+          const revoked = await this.store.revokeParticipantGrant(actor, parsed.data)
+          sendJson(res, 200, revoked)
           return
         }
         default:

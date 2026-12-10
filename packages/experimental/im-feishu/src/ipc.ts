@@ -303,6 +303,34 @@ export const groupBindingChallengeRequestSchema = z.object({
 export type GroupBindingChallengeRequest = z.infer<typeof groupBindingChallengeRequestSchema>
 
 /**
+ * Authenticated Feishu 1:1 private-DM participant verification challenge forwarded from ingress.
+ */
+export const participantVerificationChallengeRequestSchema = z.object({
+  id: z.string().min(1),
+  type: z.literal('participant_verification_challenge'),
+  appId: z.string().min(1),
+  tenantId: z.string().min(1),
+  chatId: z.string().min(1),
+  chatType: z.enum(['p2p', 'group']),
+  sender: z.object({
+    provider: z.literal('feishu'),
+    appId: z.string().min(1),
+    tenantId: z.string().min(1),
+    family: z.enum(identifierFamilies),
+    value: z.string().min(1),
+  }).strict(),
+  senderIds: z.object({
+    open_id: z.string().min(1).optional(),
+    user_id: z.string().min(1).optional(),
+    union_id: z.string().min(1).optional(),
+  }).strict().optional(),
+  text: z.string(),
+  eventId: z.string().min(1),
+}).strict()
+/** Participant verification challenge consumption request sent over tenant IPC. */
+export type ParticipantVerificationChallengeRequest = z.infer<typeof participantVerificationChallengeRequestSchema>
+
+/**
  * Discriminated union schema validating any incoming client request message.
  */
 export const ipcClientMessageSchema = z.discriminatedUnion('type', [
@@ -320,6 +348,7 @@ export const ipcClientMessageSchema = z.discriminatedUnion('type', [
   answerInteractionRequestSchema,
   publicationActionRequestSchema,
   groupBindingChallengeRequestSchema,
+  participantVerificationChallengeRequestSchema,
 ])
 /** Accepted client protocol messages. */
 export type IpcClientMessage = z.infer<typeof ipcClientMessageSchema>
@@ -544,6 +573,17 @@ export const groupBindingChallengeResponseSchema = z.object({
 /** Acknowledgement of a group binding challenge attempt. */
 export type GroupBindingChallengeResponse = z.infer<typeof groupBindingChallengeResponseSchema>
 
+/** Result of matching an inbound Feishu 1:1 participant verification challenge on the tenant runtime. */
+export const participantVerificationChallengeResponseSchema = z.object({
+  id: z.string().min(1),
+  type: z.literal('participant_verification_challenge_ack'),
+  matched: z.boolean(),
+  challengeId: z.string().min(1).optional(),
+  reason: z.string().optional(),
+}).strict()
+/** Acknowledgement of a participant verification challenge attempt. */
+export type ParticipantVerificationChallengeResponse = z.infer<typeof participantVerificationChallengeResponseSchema>
+
 /**
  * Discriminated union schema validating any incoming server response message.
  */
@@ -563,6 +603,7 @@ export const ipcServerMessageSchema = z.discriminatedUnion('type', [
   answerInteractionResponseSchema,
   publicationActionResponseSchema,
   groupBindingChallengeResponseSchema,
+  participantVerificationChallengeResponseSchema,
 ])
 /** Accepted server protocol messages. */
 export type IpcServerMessage = z.infer<typeof ipcServerMessageSchema>
@@ -861,6 +902,10 @@ export interface TenantRuntimeIpcHandler {
   handlePublicationAction?(request: PublicationActionRequest): Promise<PublicationActionResponse>
   /** Consume an authenticated Feishu group binding challenge when cloud deployment is enabled. */
   handleGroupBindingChallenge?(request: GroupBindingChallengeRequest): Promise<GroupBindingChallengeResponse>
+  /** Consume an authenticated Feishu 1:1 participant verification challenge when cloud deployment is enabled. */
+  handleParticipantVerificationChallenge?(
+    request: ParticipantVerificationChallengeRequest,
+  ): Promise<ParticipantVerificationChallengeResponse>
 
 }
 
@@ -1243,6 +1288,18 @@ export class TenantIpcSession {
               break
             }
             reply = await withTimeout(this.handler.handleGroupBindingChallenge(msg), this.operationTimeoutMs, timeoutErr)
+            break
+          case 'participant_verification_challenge':
+            if (!this.handler.handleParticipantVerificationChallenge) {
+              reply = {
+                id: msg.id,
+                type: 'participant_verification_challenge_ack',
+                matched: false,
+                reason: 'Participant verification challenge handler is unavailable',
+              }
+              break
+            }
+            reply = await withTimeout(this.handler.handleParticipantVerificationChallenge(msg), this.operationTimeoutMs, timeoutErr)
             break
           case 'get_approval_context': {
             const rawReply = await withTimeout(this.handler.handleGetApprovalContext(msg), this.operationTimeoutMs, timeoutErr)
@@ -1995,6 +2052,37 @@ export class TenantIpcClient {
       eventId: params.eventId,
     }
     return this.sendRequest<GroupBindingChallengeResponse>(req, 'group_binding_challenge_ack')
+  }
+
+  /**
+   * Forward an authenticated Feishu 1:1 private-DM participant verification challenge to the tenant runtime.
+   *
+   * @param params - Normalized Feishu 1:1 private DM fields carrying a single-use code.
+   * @returns Whether the challenge matched a pending participant verification request.
+   */
+  consumeParticipantVerificationChallenge(params: {
+    readonly appId: string
+    readonly tenantId: string
+    readonly chatId: string
+    readonly chatType: 'p2p' | 'group'
+    readonly sender: ParticipantVerificationChallengeRequest['sender']
+    readonly senderIds?: ParticipantVerificationChallengeRequest['senderIds']
+    readonly text: string
+    readonly eventId: string
+  }): Promise<ParticipantVerificationChallengeResponse> {
+    const req: ParticipantVerificationChallengeRequest = {
+      id: randomUUID(),
+      type: 'participant_verification_challenge',
+      appId: params.appId,
+      tenantId: params.tenantId,
+      chatId: params.chatId,
+      chatType: params.chatType,
+      sender: params.sender,
+      ...(params.senderIds !== undefined ? { senderIds: params.senderIds } : {}),
+      text: params.text,
+      eventId: params.eventId,
+    }
+    return this.sendRequest<ParticipantVerificationChallengeResponse>(req, 'participant_verification_challenge_ack')
   }
 
   /**

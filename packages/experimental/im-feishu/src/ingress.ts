@@ -125,6 +125,24 @@ export interface GroupBindingChallengeIntake {
   >
 }
 
+/** Optional pairing-only intake hook consuming authenticated Feishu 1:1 DM participant verification challenges. */
+export interface ParticipantVerificationChallengeIntake {
+  /**
+   * Inspect an authenticated inbound Feishu 1:1 private DM for a single-use participant verification code.
+   * Returning `handled: true` settles the challenge without queueing a model delivery.
+   * @param event - Normalized inbound Feishu 1:1 private DM message.
+   * @param deliveryKey - Canonical ingress delivery key.
+   * @returns Whether the message matched a pending single-use participant verification challenge.
+   */
+  handleParticipantVerificationChallenge(
+    event: IncomingImMessage,
+    deliveryKey: string,
+  ): Promise<
+    | { readonly handled: false }
+    | { readonly handled: true; readonly requestId: string; readonly duplicate: boolean }
+  >
+}
+
 /** Tenant client lookup must validate deployed socket ownership before connecting. */
 export interface TenantIpcClientProvider {
   /**
@@ -167,6 +185,7 @@ export class IngressService implements IngressDurableAcceptor {
   private pendingBindingOperations = 0
   private readonly config: IngressConfig
   private groupBindingChallengeIntake: GroupBindingChallengeIntake | undefined
+  private participantVerificationChallengeIntake: ParticipantVerificationChallengeIntake | undefined
   private deploymentRouteStore: IngressDeploymentRouteStore | undefined
   private tenantDefaultOperators: Readonly<Record<string, string>> = {}
 
@@ -198,6 +217,15 @@ export class IngressService implements IngressDurableAcceptor {
    */
   attachGroupBindingChallengeIntake(intake: GroupBindingChallengeIntake | undefined): void {
     this.groupBindingChallengeIntake = intake
+  }
+
+  /**
+   * Attach a pairing-only participant verification intake consumer so cloud ingress can capture
+   * authenticated 1:1 private DM verification codes before granting per-user access.
+   * @param intake - Participant verification challenge consumer.
+   */
+  attachParticipantVerificationChallengeIntake(intake: ParticipantVerificationChallengeIntake | undefined): void {
+    this.participantVerificationChallengeIntake = intake
   }
 
   /**
@@ -306,6 +334,12 @@ export class IngressService implements IngressDurableAcceptor {
             && stored.tenantId === event.tenantId && stored.chatId === event.chatId) {
             await this.ingressStorage.recordVerifiedChatType(stored.bindingKey, 'group')
           }
+        }
+      }
+      if (event.chatType === 'p2p' && event.provider === 'feishu' && this.participantVerificationChallengeIntake !== undefined) {
+        const captured = await this.participantVerificationChallengeIntake.handleParticipantVerificationChallenge(event, key)
+        if (captured.handled) {
+          return { deliveryKey: key, requestId: captured.requestId, duplicate: captured.duplicate }
         }
       }
       const binding = this.bindingFor(key)

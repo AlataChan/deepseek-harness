@@ -37,5 +37,6 @@
           kind: feishu
           appId: !!js process.env.FEISHU_APP_ID
           appSecret: !!js process.env.FEISHU_APP_SECRET
+          domain: !!js "process.env.FEISHU_DOMAIN || undefined"
           botOpenId: !!js "process.env.FEISHU_BOT_OPEN_ID || undefined"
           pingTimeoutSeconds: 15

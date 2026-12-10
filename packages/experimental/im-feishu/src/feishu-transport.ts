@@ -255,6 +255,20 @@ export class FeishuTransport {
   }
 
   /**
+   * Read the live Feishu WebSocket connection phase independently of listener ownership.
+   *
+   * @returns `'connected'`, `'connecting'`, `'disconnected'`, or `'stopped'`.
+   */
+  getWebSocketState(): 'connected' | 'connecting' | 'disconnected' | 'stopped' {
+    if (this.isClosed || this.isFailed || this.isSuspended) return 'stopped'
+    if (this.isConnected()) return 'connected'
+    if (this.startPromise !== null || [...this.ownedClients].some(client => client.getConnectionStatus().state === 'connecting')) {
+      return 'connecting'
+    }
+    return this.isStarted ? 'disconnected' : 'stopped'
+  }
+
+  /**
    * Mark the listener suspended before any WebSocket startup occurs (for example, on restart while
    * this Feishu App ID has been durably released back to Desktop).
    */

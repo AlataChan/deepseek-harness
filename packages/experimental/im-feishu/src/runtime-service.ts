@@ -41,6 +41,7 @@ import type {
   SyncGroupAudienceRequest, SyncGroupAudienceResponse,
   SettleResultRequest, SettleResultResponse,
   GroupBindingChallengeRequest, GroupBindingChallengeResponse,
+  ParticipantVerificationChallengeRequest, ParticipantVerificationChallengeResponse,
 } from './ipc.ts'
 import type { PublicationActionRequest, PublicationActionResponse } from './publication-protocol.ts'
 import type { RuntimePublicationService } from './publication-runtime.ts'
@@ -1193,6 +1194,7 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
     ingressDmChatId?: string,
     originChatId?: string,
     boundGroupChatId?: string | null,
+    projectCode?: string,
   ): string | undefined {
     if (person === undefined) return undefined
     const isGroupChat = (chatId: string): boolean => (
@@ -1203,6 +1205,7 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
     const localDm = this.tasks?.routeFor(person)?.chatId
       ?? this.dmBindingAuthority?.activeDmChatFor(person)
       ?? this.groupDm?.bindingAuthority.activeDmChatFor(person)
+      ?? (projectCode !== undefined ? this.cloudDeploymentStore?.activeParticipantDmChatFor(projectCode, person) : undefined)
     if (localDm !== undefined) {
       if (isGroupChat(localDm)) return undefined
       if (ingressDmChatId !== undefined && ingressDmChatId !== localDm) return undefined
@@ -1220,12 +1223,24 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
 
   private effectivePublishedGrantKeys(pinnedSpec: PinnedManifestExecution): readonly string[] {
     const publishedPeople = [...pinnedSpec.readers, ...pinnedSpec.approvers]
-    if (publishedPeople.length > 0) {
+    const participantKeys = this.cloudDeploymentStore?.activeParticipantPersonKeys(pinnedSpec.projectCode) ?? []
+    if (publishedPeople.length > 0 || participantKeys.length > 0) {
       const keys = new Set<string>()
       for (const person of publishedPeople) {
         if (this.tasks !== undefined && this.tasks.hasRevokedReader(pinnedSpec.projectCode, person)) continue
         if (this.publication?.isPersonRevoked(personKey(person)) === true) continue
+        if (this.cloudDeploymentStore?.hasRevokedParticipantGrant(pinnedSpec.projectCode, {
+          provider: person.provider,
+          appId: person.appId,
+          tenantId: person.tenantId,
+          senderId: person.value,
+          senderFamily: person.family,
+        }) === true) continue
         keys.add(personKey(person))
+      }
+      for (const key of participantKeys) {
+        if (this.publication?.isPersonRevoked(key) === true) continue
+        keys.add(key)
       }
       return [...keys]
     }
@@ -1247,6 +1262,10 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
     if (person !== undefined && this.publication?.isPersonRevoked(personKey(person)) === true) {
       throw new TaskAdmissionError('revoked', 'Sender binding or grant was revoked')
     }
+    if (this.cloudDeploymentStore?.hasRevokedParticipantGrant(pinnedSpec.projectCode, identity) === true) {
+      throw new TaskAdmissionError('revoked', 'Participant Feishu access grant was revoked')
+    }
+    const activeParticipantGrant = this.cloudDeploymentStore?.findActiveParticipantGrant(pinnedSpec.projectCode, identity)
     if (this.tasks !== undefined && pinnedSpec.projectCode === this.tasks.route.projectCode) {
       if (this.tasks.grantKeys().length === 0) {
         throw new TaskAdmissionError('revoked', 'Project has no active grants')
@@ -1268,17 +1287,17 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
         throw new TaskAdmissionError('grant-mismatch', `Published revision '${pinnedSpec.revisionId}' disables direct messages`)
       }
       if (publishedAllowlist.length > 0) {
-        if (!publishedAllowlist.some(candidate => matchesVerifiedPerson(identity, candidate))) {
+        if (!publishedAllowlist.some(candidate => matchesVerifiedPerson(identity, candidate)) && activeParticipantGrant === undefined) {
           throw new TaskAdmissionError('grant-mismatch', `Sender is not in published revision '${pinnedSpec.revisionId}' audience`)
         }
       } else if (this.tasks !== undefined && pinnedSpec.projectCode === this.tasks.route.projectCode) {
-        if (person === undefined || this.tasks.roleInProject(person) === 'absent') {
+        if ((person === undefined || this.tasks.roleInProject(person) === 'absent') && activeParticipantGrant === undefined) {
           throw new TaskAdmissionError('grant-mismatch', 'Sender has no active project grant')
         }
       }
       return {
         audience: 'private',
-        person,
+        person: activeParticipantGrant?.person ?? person,
         readableSnapshotFiles: resolvePublishedReadableFiles(pinnedSpec, 'private'),
       }
     }
@@ -1290,20 +1309,24 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
       )
     }
     if (publishedAllowlist.length > 0) {
-      if (!publishedAllowlist.some(candidate => matchesVerifiedPerson(identity, candidate))) {
+      if (!publishedAllowlist.some(candidate => matchesVerifiedPerson(identity, candidate)) && activeParticipantGrant === undefined) {
         throw new TaskAdmissionError('grant-mismatch', `Group sender is not in published revision '${pinnedSpec.revisionId}' audience`)
       }
     } else if (this.tasks !== undefined && pinnedSpec.projectCode === this.tasks.route.projectCode) {
-      if (person === undefined || this.tasks.roleInProject(person) === 'absent') {
+      if ((person === undefined || this.tasks.roleInProject(person) === 'absent') && activeParticipantGrant === undefined) {
         throw new TaskAdmissionError('grant-mismatch', 'Group sender has no active project grant')
       }
+    } else if (activeParticipantGrant === undefined) {
+      throw new TaskAdmissionError('grant-mismatch', 'Group sender has no active Feishu participant access grant')
     }
+    const resolvedPerson = activeParticipantGrant?.person ?? person
     const observation = requestAudience ?? this.dynamicGroupAudiences.get(identity.chatId)
     const requesterDmChatId = this.resolveVerifiedRequesterDmChat(
-      person,
+      resolvedPerson,
       requestDmChatId,
       identity.chatId,
       expectedGroupChatId,
+      pinnedSpec.projectCode,
     )
     if (pinnedSpec.recipientPolicy === 'approved_snapshot_to_group') {
       if (pinnedSpec.approvers.length === 0) {
@@ -1340,7 +1363,7 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
     }
     return {
       audience: 'group',
-      person,
+      person: resolvedPerson,
       readableSnapshotFiles: resolvePublishedReadableFiles(pinnedSpec, 'group'),
       requesterDmChatId,
     }
@@ -2880,6 +2903,57 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
     }
   }
 
+  /**
+   * Consume a single-use Feishu 1:1 private-DM participant verification challenge forwarded from ingress.
+   *
+   * @param request - Normalized 1:1 DM challenge payload.
+   * @returns Whether an active challenge matched and captured the verified participant identity.
+   */
+  async handleParticipantVerificationChallenge(
+    request: ParticipantVerificationChallengeRequest,
+  ): Promise<ParticipantVerificationChallengeResponse> {
+    if (this.cloudDeploymentStore === undefined) {
+      return {
+        id: request.id,
+        type: 'participant_verification_challenge_ack',
+        matched: false,
+        reason: 'Cloud deployment store is not configured on this runtime',
+      }
+    }
+    if (request.chatType !== 'p2p') {
+      return {
+        id: request.id,
+        type: 'participant_verification_challenge_ack',
+        matched: false,
+        reason: 'Participant verification must arrive from a 1:1 private DM',
+      }
+    }
+    const result = await this.cloudDeploymentStore.consumeParticipantVerificationChallenge({
+      appId: request.appId,
+      tenantId: request.tenantId,
+      chatId: request.chatId,
+      chatType: request.chatType,
+      sender: request.sender,
+      ...(request.senderIds !== undefined ? { senderIds: request.senderIds } : {}),
+      eventId: request.eventId,
+      text: request.text,
+    })
+    if (result.matched) {
+      return {
+        id: request.id,
+        type: 'participant_verification_challenge_ack',
+        matched: true,
+        challengeId: result.challenge.challengeId,
+      }
+    }
+    return {
+      id: request.id,
+      type: 'participant_verification_challenge_ack',
+      matched: false,
+      reason: result.reason,
+    }
+  }
+
   private authorizePublishedResult(
     request: AuthorizeResultRequest,
     pinnedSpec: PinnedManifestExecution,
@@ -2954,6 +3028,17 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
         }
       }
     }
+    if (this.cloudDeploymentStore?.hasRevokedParticipantGrant(pinnedSpec.projectCode, identity) === true) {
+      return {
+        id: request.id,
+        type: 'authorize_result_ack',
+        deliveryKey: request.deliveryKey,
+        decision: 'deny',
+        reason: 'Participant Feishu access grant was revoked',
+      }
+    }
+    const activeParticipantGrant = this.cloudDeploymentStore?.findActiveParticipantGrant(pinnedSpec.projectCode, identity)
+    const effectivePerson = activeParticipantGrant?.person ?? person
     const publishedAllowlist = [...pinnedSpec.readers, ...pinnedSpec.approvers]
     const boundGroupChatId = pinnedSpec.pin.boundGroupChatId ?? pinnedSpec.boundRoute?.chatId ?? null
     if (identity.chatType === undefined && boundGroupChatId !== null && identity.chatId === boundGroupChatId) {
@@ -2984,13 +3069,25 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
           reason: `Published revision '${pinnedSpec.revisionId}' disables direct messages`,
         }
       }
-      if (publishedAllowlist.length > 0 && !publishedAllowlist.some(candidate => matchesVerifiedPerson(identity, candidate))) {
-        return {
-          id: request.id,
-          type: 'authorize_result_ack',
-          deliveryKey: request.deliveryKey,
-          decision: 'deny',
-          reason: `Sender is not authorized by pinned revision '${pinnedSpec.revisionId}'`,
+      if (publishedAllowlist.length > 0) {
+        if (!publishedAllowlist.some(candidate => matchesVerifiedPerson(identity, candidate)) && activeParticipantGrant === undefined) {
+          return {
+            id: request.id,
+            type: 'authorize_result_ack',
+            deliveryKey: request.deliveryKey,
+            decision: 'deny',
+            reason: `Sender is not authorized by pinned revision '${pinnedSpec.revisionId}'`,
+          }
+        }
+      } else if (this.tasks !== undefined && pinnedSpec.projectCode === this.tasks.route.projectCode) {
+        if ((effectivePerson === undefined || this.tasks.roleInProject(effectivePerson) === 'absent') && activeParticipantGrant === undefined) {
+          return {
+            id: request.id,
+            type: 'authorize_result_ack',
+            deliveryKey: request.deliveryKey,
+            decision: 'deny',
+            reason: 'Sender has no active project grant',
+          }
         }
       }
       return {
@@ -3012,13 +3109,33 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
         reason: 'Group chat does not match pinned route',
       }
     }
-    if (publishedAllowlist.length > 0 && !publishedAllowlist.some(candidate => matchesVerifiedPerson(identity, candidate))) {
+    if (publishedAllowlist.length > 0) {
+      if (!publishedAllowlist.some(candidate => matchesVerifiedPerson(identity, candidate)) && activeParticipantGrant === undefined) {
+        return {
+          id: request.id,
+          type: 'authorize_result_ack',
+          deliveryKey: request.deliveryKey,
+          decision: 'deny',
+          reason: `Group sender is not authorized by pinned revision '${pinnedSpec.revisionId}'`,
+        }
+      }
+    } else if (this.tasks !== undefined && pinnedSpec.projectCode === this.tasks.route.projectCode) {
+      if ((effectivePerson === undefined || this.tasks.roleInProject(effectivePerson) === 'absent') && activeParticipantGrant === undefined) {
+        return {
+          id: request.id,
+          type: 'authorize_result_ack',
+          deliveryKey: request.deliveryKey,
+          decision: 'deny',
+          reason: 'Group sender has no active project grant',
+        }
+      }
+    } else if (activeParticipantGrant === undefined) {
       return {
         id: request.id,
         type: 'authorize_result_ack',
         deliveryKey: request.deliveryKey,
         decision: 'deny',
-        reason: `Group sender is not authorized by pinned revision '${pinnedSpec.revisionId}'`,
+        reason: 'Group sender has no active Feishu participant access grant',
       }
     }
     const observation = request.groupAudience ?? this.dynamicGroupAudiences.get(identity.chatId)
@@ -3027,7 +3144,13 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
     }
     const resolveRequesterDmForSend = (): string | undefined => {
       if (this.hasLocalDmAuthority()) {
-        return this.resolveVerifiedRequesterDmChat(person, request.requesterDmChatId, identity.chatId, expectedGroupChatId)
+        return this.resolveVerifiedRequesterDmChat(
+          effectivePerson,
+          request.requesterDmChatId,
+          identity.chatId,
+          expectedGroupChatId,
+          pinnedSpec.projectCode,
+        )
       }
       // Without local DM authority, ingress must still report the active non-revoked DM binding
       // matching any DM chat pinned at admission time.
@@ -3039,7 +3162,13 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
       ) {
         return undefined
       }
-      return this.resolveVerifiedRequesterDmChat(person, request.requesterDmChatId, identity.chatId, expectedGroupChatId)
+      return this.resolveVerifiedRequesterDmChat(
+        effectivePerson,
+        request.requesterDmChatId,
+        identity.chatId,
+        expectedGroupChatId,
+        pinnedSpec.projectCode,
+      )
     }
 
     if (pinnedSpec.recipientPolicy === 'approved_snapshot_to_group') {

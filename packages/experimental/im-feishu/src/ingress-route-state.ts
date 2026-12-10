@@ -19,6 +19,7 @@ import {
   type IngressNotificationDeliveryCommand,
   type IngressNotificationDeliveryResult,
   type IngressNotificationReconcileResult,
+  type IngressParticipantDmBindingCommand,
   type IngressRouteCommitCommand,
   type IngressRouteCoordinator,
   type IngressRoutePrepareCommand,
@@ -121,12 +122,30 @@ export const ingressDeploymentRouteDomainSpec = defineDomain({
 export interface IngressFeishuListenerHooks {
   /** Feishu App ID configured on this ingress process, or null when no Feishu channel is configured. */
   readonly configuredAppId: string | null
+  /** Resolved Feishu bot `open_id` configured on this ingress process, or null when absent. */
+  readonly botOpenId?: string | null | undefined
   /** Read current live listener state (`'active'`, `'stopped'`, or `'not_configured'`). */
   readonly getListenerState: () => 'active' | 'stopped' | 'not_configured'
+  /** Read current live WebSocket connection phase independently of listener ownership. */
+  readonly getWebSocketState?: (() => 'connected' | 'connecting' | 'disconnected' | 'stopped' | 'not_configured') | undefined
   /** Stop and drain the live Feishu WebSocket listener if it owns `appId`. */
   readonly suspendFeishuApp: (appId: string) => Promise<void>
   /** Resume a previously suspended Feishu WebSocket listener if it owns `appId`. */
   readonly resumeFeishuApp: (appId: string) => Promise<void>
+}
+
+/** Ingress-owned verified private DM operator binding hooks invoked over tenant route IPC. */
+export interface IngressDmBindingHooks {
+  /** Persist a verified active 1:1 private DM operator binding in ingress storage. */
+  readonly activateParticipantDmBinding: (command: IngressParticipantDmBindingCommand) => Promise<{
+    readonly status: 'activated' | 'revoked' | 'conflict'
+    readonly bindingKey: string
+  }>
+  /** Revoke an active participant private DM operator binding and suppress pending outbox work. */
+  readonly revokeParticipantDmBinding: (command: {
+    readonly tenantId: string
+    readonly bindingKey: string
+  }) => Promise<{ readonly revoked: true }>
 }
 
 /**
@@ -177,6 +196,7 @@ export class IngressDeploymentRouteStore implements IngressRouteCoordinator {
   private readonly now: () => number
   private listenerHooks: IngressFeishuListenerHooks | undefined
   private notificationHooks: IngressNotificationDeliveryHooks | undefined
+  private dmBindingHooks: IngressDmBindingHooks | undefined
   private chain: Promise<unknown> = Promise.resolve()
 
   /**
@@ -210,6 +230,51 @@ export class IngressDeploymentRouteStore implements IngressRouteCoordinator {
    */
   setNotificationDeliveryHooks(hooks: IngressNotificationDeliveryHooks | undefined): void {
     this.notificationHooks = hooks
+  }
+
+  /**
+   * Attach ingress-owned verified private DM binding management hooks for guided pilot participant grants.
+   *
+   * @param hooks - Activate and revoke hooks backed by `IngressService`.
+   */
+  setDmBindingHooks(hooks: IngressDmBindingHooks | undefined): void {
+    this.dmBindingHooks = hooks
+  }
+
+  /**
+   * Persist a verified 1:1 private DM operator binding for an approved tenant participant on ingress.
+   *
+   * @param command - Verified participant identity and private DM chat metadata.
+   * @returns Activation status (`activated`, `revoked`, or `conflict`) and canonical binding key.
+   */
+  activateParticipantDmBinding(command: IngressParticipantDmBindingCommand): Promise<{
+    readonly status: 'activated' | 'revoked' | 'conflict'
+    readonly bindingKey: string
+  }> {
+    return this.mutate(async () => {
+      if (!this.dmBindingHooks) {
+        throw new Error('Ingress participant DM binding hooks are not configured')
+      }
+      return this.dmBindingHooks.activateParticipantDmBinding(command)
+    })
+  }
+
+  /**
+   * Revoke a participant's private DM operator binding on ingress.
+   *
+   * @param command - Target tenant ID and canonical binding key.
+   * @returns Revocation confirmation.
+   */
+  revokeParticipantDmBinding(command: {
+    readonly tenantId: string
+    readonly bindingKey: string
+  }): Promise<{ readonly revoked: true }> {
+    return this.mutate(async () => {
+      if (!this.dmBindingHooks) {
+        throw new Error('Ingress participant DM binding hooks are not configured')
+      }
+      return this.dmBindingHooks.revokeParticipantDmBinding(command)
+    })
   }
 
   /**
@@ -611,10 +676,15 @@ export class IngressDeploymentRouteStore implements IngressRouteCoordinator {
     return this.mutate(() => {
       const state = this.activeRoutes.get(tenantId)
       const configuredAppId = this.listenerHooks?.configuredAppId ?? null
+      const botOpenId = this.listenerHooks?.botOpenId ?? null
       const listenerState = this.listenerHooks?.getListenerState() ?? 'not_configured'
+      const websocketState = this.listenerHooks?.getWebSocketState?.()
+        ?? (listenerState === 'not_configured' ? 'not_configured' : listenerState === 'stopped' ? 'stopped' : 'connected')
       return Promise.resolve({
         configuredAppId,
+        botOpenId,
         listenerState,
+        websocketState,
         activeIngressEnabled: state?.activeIngressEnabled ?? false,
         activeGroupRouteChatId: state?.activeGroupRoute?.enabled && state.activeGroupRoute.disabledAt === null
           ? state.activeGroupRoute.chatId
@@ -1009,6 +1079,26 @@ const routeIpcRequestSchema = z.discriminatedUnion('type', [
     eventId: z.string().min(1),
     providerIdempotencyKey: z.uuid(),
   }).strict(),
+  z.object({
+    id: z.string().min(1),
+    type: z.literal('activate_dm_binding'),
+    command: z.object({
+      tenantId: z.string().min(1),
+      operatorId: z.string().min(1),
+      appId: z.string().min(1),
+      feishuTenantId: z.string().min(1),
+      dmChatId: z.string().min(1),
+      senderId: z.string().min(1),
+      senderFamily: z.enum(identifierFamilies),
+      authorizedAt: z.iso.datetime(),
+    }).strict(),
+  }).strict(),
+  z.object({
+    id: z.string().min(1),
+    type: z.literal('revoke_dm_binding'),
+    tenantId: z.string().min(1),
+    bindingKey: z.string().min(1),
+  }).strict(),
 ])
 
 const routeIpcResponseSchema = z.discriminatedUnion('type', [
@@ -1042,7 +1132,9 @@ const routeIpcResponseSchema = z.discriminatedUnion('type', [
     id: z.string().min(1),
     type: z.literal('inspect_listener_ack'),
     configuredAppId: z.string().min(1).nullable(),
+    botOpenId: z.string().min(1).nullable().optional(),
     listenerState: z.enum(['active', 'stopped', 'not_configured']),
+    websocketState: z.enum(['connected', 'connecting', 'disconnected', 'stopped', 'not_configured']).optional(),
     activeIngressEnabled: z.boolean(),
     activeGroupRouteChatId: z.string().min(1).nullable(),
     releasedApps: z.record(z.string().min(1), ingressReleasedAppRecordSchema),
@@ -1069,6 +1161,17 @@ const routeIpcResponseSchema = z.discriminatedUnion('type', [
     status: z.enum(['sent', 'uncertain', 'not_found']),
     providerMessageId: z.string().min(1).nullable().optional(),
     resolvedChatId: z.string().min(1).nullable().optional(),
+  }).strict(),
+  z.object({
+    id: z.string().min(1),
+    type: z.literal('activate_dm_binding_ack'),
+    status: z.enum(['activated', 'revoked', 'conflict']),
+    bindingKey: z.string().min(1),
+  }).strict(),
+  z.object({
+    id: z.string().min(1),
+    type: z.literal('revoke_dm_binding_ack'),
+    revoked: z.literal(true),
   }).strict(),
   z.object({
     id: z.string().min(1),
@@ -1422,7 +1525,9 @@ export class IngressRouteIpcServer {
           id: frame.id,
           type: 'inspect_listener_ack',
           configuredAppId: status.configuredAppId,
+          ...(status.botOpenId !== undefined ? { botOpenId: status.botOpenId } : {}),
           listenerState: status.listenerState,
+          ...(status.websocketState !== undefined ? { websocketState: status.websocketState } : {}),
           activeIngressEnabled: status.activeIngressEnabled,
           activeGroupRouteChatId: status.activeGroupRouteChatId,
           releasedApps: status.releasedApps,
@@ -1473,6 +1578,36 @@ export class IngressRouteIpcServer {
           status: reconciled.status,
           ...(reconciled.providerMessageId !== undefined ? { providerMessageId: reconciled.providerMessageId } : {}),
           ...(reconciled.resolvedChatId !== undefined ? { resolvedChatId: reconciled.resolvedChatId } : {}),
+        })
+        return
+      }
+      if (frame.type === 'activate_dm_binding') {
+        if (frame.command.tenantId !== this.expectedTenantId) {
+          writeFrame(socket, { id: frame.id, type: 'error', message: 'Tenant mismatch on activate_dm_binding' })
+          return
+        }
+        const activated = await this.store.activateParticipantDmBinding(frame.command)
+        writeFrame(socket, {
+          id: frame.id,
+          type: 'activate_dm_binding_ack',
+          status: activated.status,
+          bindingKey: activated.bindingKey,
+        })
+        return
+      }
+      if (frame.type === 'revoke_dm_binding') {
+        if (frame.tenantId !== this.expectedTenantId) {
+          writeFrame(socket, { id: frame.id, type: 'error', message: 'Tenant mismatch on revoke_dm_binding' })
+          return
+        }
+        await this.store.revokeParticipantDmBinding({
+          tenantId: frame.tenantId,
+          bindingKey: frame.bindingKey,
+        })
+        writeFrame(socket, {
+          id: frame.id,
+          type: 'revoke_dm_binding_ack',
+          revoked: true,
         })
         return
       }
@@ -1585,7 +1720,9 @@ export class IngressRouteIpcClient implements IngressRouteCoordinator {
     }
     return {
       configuredAppId: res.configuredAppId,
+      ...(res.botOpenId !== undefined ? { botOpenId: res.botOpenId } : {}),
       listenerState: res.listenerState,
+      ...(res.websocketState !== undefined ? { websocketState: res.websocketState } : {}),
       activeIngressEnabled: res.activeIngressEnabled,
       activeGroupRouteChatId: res.activeGroupRouteChatId,
       releasedApps: res.releasedApps,
@@ -1655,6 +1792,45 @@ export class IngressRouteIpcClient implements IngressRouteCoordinator {
       ...(res.providerMessageId !== undefined ? { providerMessageId: res.providerMessageId } : {}),
       ...(res.resolvedChatId !== undefined ? { resolvedChatId: res.resolvedChatId } : {}),
     }
+  }
+
+  /**
+   * Persist a verified 1:1 private DM operator binding on ingress for an approved tenant participant.
+   *
+   * @param command - Verified participant identity and private DM chat metadata.
+   * @returns Activation status (`activated`, `revoked`, or `conflict`) and canonical binding key.
+   */
+  async activateParticipantDmBinding(command: IngressParticipantDmBindingCommand): Promise<{
+    readonly status: 'activated' | 'revoked' | 'conflict'
+    readonly bindingKey: string
+  }> {
+    const res = await this.roundTrip({ id: randomUUID(), type: 'activate_dm_binding', command })
+    if (res.type !== 'activate_dm_binding_ack') {
+      throw new IngressRouteIpcError('server_error', res.type === 'error' ? res.message : 'Unexpected activate_dm_binding response')
+    }
+    return { status: res.status, bindingKey: res.bindingKey }
+  }
+
+  /**
+   * Revoke a participant's verified private DM operator binding on ingress.
+   *
+   * @param command - Target tenant ID and canonical binding key.
+   * @returns Revocation confirmation.
+   */
+  async revokeParticipantDmBinding(command: {
+    readonly tenantId: string
+    readonly bindingKey: string
+  }): Promise<{ readonly revoked: true }> {
+    const res = await this.roundTrip({
+      id: randomUUID(),
+      type: 'revoke_dm_binding',
+      tenantId: command.tenantId,
+      bindingKey: command.bindingKey,
+    })
+    if (res.type !== 'revoke_dm_binding_ack') {
+      throw new IngressRouteIpcError('server_error', res.type === 'error' ? res.message : 'Unexpected revoke_dm_binding response')
+    }
+    return { revoked: true }
   }
 
   private async roundTrip(request: z.infer<typeof routeIpcRequestSchema>): Promise<z.infer<typeof routeIpcResponseSchema>> {

@@ -28,14 +28,18 @@ import {
   cloudAuditLogEntrySchema,
   cloudFeishuListenerSnapshotSchema,
   deploymentRevisionRecordSchema,
+  feishuParticipantGrantRecordSchema,
   redactedGroupBindingChallengeSchema,
+  redactedParticipantChallengeSchema,
   type ActiveDeploymentState,
   type BoundFeishuGroupRoute,
   type CloudAuditLogEntry,
   type CloudFeishuListenerSnapshot,
   type DeploymentRevisionRecord,
+  type FeishuParticipantGrantRecord,
   type IngressNotificationDeliveryResult,
   type RedactedGroupBindingChallenge,
+  type RedactedParticipantChallenge,
 } from './cloud-deployment-store.ts'
 import {
   orgMemberRecordSchema,
@@ -111,6 +115,8 @@ export interface ResidentAdminInspectSnapshot {
   readonly routes: readonly BoundFeishuGroupRoute[]
   readonly activeChallenges: readonly RedactedGroupBindingChallenge[]
   readonly feishuListener: CloudFeishuListenerSnapshot
+  readonly participants?: readonly FeishuParticipantGrantRecord[] | undefined
+  readonly participantChallenges?: readonly RedactedParticipantChallenge[] | undefined
   readonly auditLog: readonly CloudAuditLogEntry[]
 }
 
@@ -361,6 +367,8 @@ export class RemoteResidentAdminClient {
       routes: z.array(boundFeishuGroupRouteSchema),
       activeChallenges: z.array(redactedGroupBindingChallengeSchema),
       feishuListener: cloudFeishuListenerSnapshotSchema,
+      participants: z.array(feishuParticipantGrantRecordSchema).optional(),
+      participantChallenges: z.array(redactedParticipantChallengeSchema).optional(),
       auditLog: z.array(cloudAuditLogEntrySchema),
     }).strict().parse(response.body)
   }
@@ -445,6 +453,110 @@ export class RemoteResidentAdminClient {
     return z.object({
       challenge: redactedGroupBindingChallengeSchema,
     }).strict().parse(response.body).challenge
+  }
+
+  /**
+   * Begin a single-use guided private-DM participant verification challenge.
+   *
+   * @param adminToken - Active tenant admin bearer token.
+   * @param input - Feishu App ID, project code, participant label, optional member ID, and optional TTL.
+   * @returns Redacted challenge record and single-use `OCTOPUS-DM-...` code.
+   */
+  async beginParticipantVerification(adminToken: string, input: {
+    readonly appId: string
+    readonly projectCode: string
+    readonly label: string
+    readonly memberId?: string | undefined
+    readonly ttlMs?: number | undefined
+  }): Promise<{ readonly challenge: RedactedParticipantChallenge; readonly code: string }> {
+    const response = await this.postJson('/v1/admin/feishu/participants/begin', input, `Bearer ${adminToken}`)
+    if (response.statusCode !== 200) {
+      throw this.toError(response.statusCode, response.body, 'Beginning Feishu participant verification failed')
+    }
+    return z.object({
+      challenge: redactedParticipantChallengeSchema,
+      code: z.string().min(1),
+    }).strict().parse(response.body)
+  }
+
+  /**
+   * Read the current status of a Feishu participant verification challenge.
+   *
+   * @param adminToken - Active tenant admin bearer token.
+   * @param challengeId - Challenge UUID.
+   * @returns Redacted challenge status payload.
+   */
+  async getParticipantVerificationStatus(
+    adminToken: string,
+    challengeId: string,
+  ): Promise<{ readonly challenge: RedactedParticipantChallenge }> {
+    const response = await this.postJson('/v1/admin/feishu/participants/status', { challengeId }, `Bearer ${adminToken}`)
+    if (response.statusCode !== 200) {
+      throw this.toError(response.statusCode, response.body, 'Fetching Feishu participant verification status failed')
+    }
+    return z.object({
+      challenge: redactedParticipantChallengeSchema,
+    }).strict().parse(response.body)
+  }
+
+  /**
+   * Cancel a pending or captured Feishu participant verification challenge.
+   *
+   * @param adminToken - Active tenant admin bearer token.
+   * @param challengeId - Challenge UUID.
+   * @returns Cancelled challenge record.
+   */
+  async cancelParticipantVerification(
+    adminToken: string,
+    challengeId: string,
+  ): Promise<RedactedParticipantChallenge> {
+    const response = await this.postJson('/v1/admin/feishu/participants/cancel', { challengeId }, `Bearer ${adminToken}`)
+    if (response.statusCode !== 200) {
+      throw this.toError(response.statusCode, response.body, 'Cancelling Feishu participant verification failed')
+    }
+    return z.object({
+      challenge: redactedParticipantChallengeSchema,
+    }).strict().parse(response.body).challenge
+  }
+
+  /**
+   * Confirm a captured participant verification challenge and activate their private-DM binding and per-user grant.
+   *
+   * @param adminToken - Active tenant admin bearer token.
+   * @param input - Captured challenge UUID.
+   * @returns Confirmed participant grant and updated challenge record.
+   */
+  async confirmParticipantGrant(adminToken: string, input: {
+    readonly challengeId: string
+  }): Promise<{ readonly participant: FeishuParticipantGrantRecord; readonly challenge: RedactedParticipantChallenge }> {
+    const response = await this.postJson('/v1/admin/feishu/participants/confirm', input, `Bearer ${adminToken}`)
+    if (response.statusCode !== 200) {
+      throw this.toError(response.statusCode, response.body, 'Confirming Feishu participant access grant failed')
+    }
+    return z.object({
+      participant: feishuParticipantGrantRecordSchema,
+      challenge: redactedParticipantChallengeSchema,
+    }).strict().parse(response.body)
+  }
+
+  /**
+   * Revoke an active Feishu participant access grant and remove their ingress private-DM binding.
+   *
+   * @param adminToken - Active tenant admin bearer token.
+   * @param input - Grant UUID and optional revocation reason.
+   * @returns Revoked participant grant record.
+   */
+  async revokeParticipantGrant(adminToken: string, input: {
+    readonly grantId: string
+    readonly reason?: string | undefined
+  }): Promise<{ readonly participant: FeishuParticipantGrantRecord }> {
+    const response = await this.postJson('/v1/admin/feishu/participants/revoke', input, `Bearer ${adminToken}`)
+    if (response.statusCode !== 200) {
+      throw this.toError(response.statusCode, response.body, 'Revoking Feishu participant access grant failed')
+    }
+    return z.object({
+      participant: feishuParticipantGrantRecordSchema,
+    }).strict().parse(response.body)
   }
 
   /**
