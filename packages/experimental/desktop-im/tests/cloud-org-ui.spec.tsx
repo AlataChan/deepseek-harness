@@ -169,6 +169,23 @@ function makeFixture(options: { isolated?: boolean; withSession?: boolean } = {}
 
   const broker: NativeAdminBrokerClient = {
     cloudModel: vi.fn(async () => {}),
+    cloudFeishu: vi.fn(async () => ({
+      ok: true as const,
+      action: 'test' as const,
+      appId: 'cli_cloud_app_1',
+      domain: 'https://open.feishu.cn',
+      botOpenId: 'ou_bot_cloud_1',
+      botName: 'Eco Bot',
+      credentials: 'configured' as const,
+      platformConnectivity: 'verified' as const,
+      websocket: 'connected' as const,
+      routeReadiness: 'ready' as const,
+      listenerState: 'active' as const,
+    })),
+    savedLinuxStatus: vi.fn(async () => null),
+    reconnectSavedLinux: vi.fn(async () => { throw new Error('No saved connection') }),
+    updateSavedLinuxKey: vi.fn(async () => { throw new Error('No saved connection') }),
+    installSavedLinux: vi.fn(async () => undefined),
     resumeSavedLinux: vi.fn(async () => { throw new Error('No saved connection') }),
     disconnectSavedLinux: vi.fn(async () => undefined),
     pickBootstrapIdentity: vi.fn(async () => ({ keyId: 'selected-key', name: 'organization.pem' })),

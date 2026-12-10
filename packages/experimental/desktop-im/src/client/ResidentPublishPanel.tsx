@@ -4,10 +4,11 @@
  * on Linux, staging/activating/rolling back revisions, and binding Feishu group routes.
  */
 
-import { useEffect, useId, useMemo, useState } from 'react'
+import { useCallback, useEffect, useId, useMemo, useState } from 'react'
 import type {
   CloudActivateInput,
   CloudActivateResult,
+  CloudFeishuParticipantClient,
   CloudGroupBindingBeginInput,
   CloudGroupBindingBeginResult,
   CloudGroupBindingConfirmInput,
@@ -32,6 +33,10 @@ import {
   type CloudOrgCompanionActions,
 } from './CloudOrgOnboardingSection.tsx'
 import {
+  CloudFeishuParticipantsSection,
+  CloudFeishuSettings,
+} from './CloudFeishuSettings.tsx'
+import {
   CloudReleaseReviewForm,
   type CloudReleaseReviewActions,
 } from './CloudReleaseReviewForm.tsx'
@@ -42,8 +47,11 @@ import {
 import {
   createWindowNativeAdminBroker,
   type AdminIsolationStatusClient,
+  type CloudFeishuStatusClient,
   type NativeAdminBrokerClient,
   type RedactedAdminSessionClient,
+  type SavedLinuxConnectionStateClient,
+  type SavedLinuxConnectionStatusClient,
 } from './native-broker.ts'
 import type { SharedEmployeeActions } from './SharedEmployeeDirectory.tsx'
 import { createNativeFeishuActions, type FeishuOwnershipActions } from './native-feishu.ts'
@@ -141,21 +149,78 @@ export function ResidentPublishPanel({ actions, t }: {
     hasV2OrgFlow ? 'connect' : 'feishu',
   )
   const [orgStatus, setOrgStatus] = useState<CloudOrgConnectionSummary | null>(null)
+  const [savedConnection, setSavedConnection] = useState<SavedLinuxConnectionStatusClient | null>(null)
+  const [savedConnectionLoaded, setSavedConnectionLoaded] = useState(false)
   const [isolation, setIsolation] = useState<AdminIsolationStatusClient | null>(null)
   const [cachedAdminSession, setAdminSession] = useState<RedactedAdminSessionClient | null>(null)
   const adminSession = cachedAdminSession && Date.parse(cachedAdminSession.expiresAt) > Date.now() ? cachedAdminSession : null
   const [directTenant, setDirectTenant] = useState<string | null>(null)
+  const savedLinuxRef = useMemo(() => {
+    if (orgStatus?.nativeAdminDevice && orgStatus.tenantId && orgStatus.endpointUrl && orgStatus.serverCertSha256) {
+      return {
+        tenantId: orgStatus.tenantId,
+        endpointUrl: orgStatus.endpointUrl,
+        serverCertSha256: orgStatus.serverCertSha256,
+      }
+    }
+    if (savedConnection) {
+      return {
+        tenantId: savedConnection.tenantId,
+        endpointUrl: savedConnection.endpointUrl,
+        serverCertSha256: savedConnection.serverCertSha256,
+      }
+    }
+    return null
+  }, [orgStatus, savedConnection])
+  const orgReachable = Boolean(
+    orgStatus?.connected
+    && (!orgStatus.nativeAdminDevice || (savedConnectionLoaded && (savedConnection === null || savedConnection.state === 'connected'))),
+  )
   useEffect(() => {
     const controller = new AbortController()
     const tenantId = orgStatus?.tenantId
     setDirectTenant(null)
-    if (orgStatus?.connected && tenantId && actions.shared && activeTab === 'review') void actions.shared.list(controller.signal)
+    if (orgReachable && tenantId && actions.shared && activeTab === 'review') void actions.shared.list(controller.signal)
       .then((catalog) => { if (!controller.signal.aborted && catalog.directPublishEnabled) setDirectTenant(tenantId) })
       .catch(() => { /* Review submission remains available on legacy deployments. */ })
     return () => controller.abort()
-  }, [actions.shared, orgStatus?.connected, orgStatus?.tenantId, activeTab])
+  }, [actions.shared, orgReachable, orgStatus?.tenantId, activeTab])
   const [pendingCount, setPendingCount] = useState<number>(0)
   const broker = useMemo(() => actions.broker ?? createWindowNativeAdminBroker(), [actions.broker])
+
+  const ensureAdminSession = useCallback(async (): Promise<RedactedAdminSessionClient | null> => {
+    if (
+      adminSession
+      && orgStatus?.tenantId === adminSession.tenantId
+      && (orgStatus.memberId === null || orgStatus.memberId === adminSession.memberId)
+      && (orgStatus.deviceId === null || orgStatus.deviceId === adminSession.deviceId)
+      && orgStatus.endpointUrl === adminSession.endpointUrl
+    ) {
+      return adminSession
+    }
+    if (!isolation?.isolated || !orgStatus?.nativeAdminDevice || !savedLinuxRef || !orgReachable) {
+      return null
+    }
+    const resumed = await broker.resumeSavedLinux(savedLinuxRef)
+    if (actions.org) {
+      const persisted = await actions.org.saveFirstAdminDevice({
+        source: 'native_ssh_bootstrap',
+        endpointUrl: resumed.endpointUrl,
+        caCertPem: resumed.caCertPem,
+        serverCertSha256: resumed.serverCertSha256,
+        tenantId: resumed.session.tenantId,
+        memberId: resumed.session.memberId,
+        deviceId: resumed.session.deviceId,
+        publicKeyFingerprint: resumed.enrollment.device.publicKeyFingerprint,
+        deviceToken: resumed.enrollment.deviceToken,
+      })
+      setOrgStatus(persisted)
+    }
+    setAdminSession(resumed.session)
+    const refreshed = await broker.savedLinuxStatus({ connection: savedLinuxRef, reconnect: false }).catch(() => null)
+    if (refreshed) setSavedConnection(refreshed)
+    return resumed.session
+  }, [adminSession, orgStatus, isolation, savedLinuxRef, orgReachable, broker, actions.org])
 
   useEffect(() => {
     if (!hasV2OrgFlow || !actions.org || !actions.inbox) return
@@ -168,18 +233,76 @@ export function ResidentPublishPanel({ actions, t }: {
     void orgActions.getOrgStatus(lifetime.signal).then(async (loadedOrg) => {
       if (lifetime.signal.aborted) return
       setOrgStatus(loadedOrg)
-      if (loadedOrg.connected && loadedOrg.draft) {
+      const savedQuery = loadedOrg.nativeAdminDevice
+        && loadedOrg.tenantId
+        && loadedOrg.endpointUrl
+        && loadedOrg.serverCertSha256
+        ? {
+          connection: {
+            tenantId: loadedOrg.tenantId,
+            endpointUrl: loadedOrg.endpointUrl,
+            serverCertSha256: loadedOrg.serverCertSha256,
+          },
+          reconnect: false,
+        }
+        : { reconnect: false }
+      const liveSaved = await broker.savedLinuxStatus(savedQuery).catch(() => null)
+      if (lifetime.signal.aborted) return
+      setSavedConnection(liveSaved)
+      setSavedConnectionLoaded(true)
+      const reachableNow = Boolean(
+        loadedOrg.connected
+        && (!loadedOrg.nativeAdminDevice || liveSaved === null || liveSaved.state === 'connected'),
+      )
+      if (reachableNow && loadedOrg.draft) {
         setActiveTab('review')
       }
-      if (loadedOrg.connected && loadedOrg.tenantId) {
+      if (reachableNow && loadedOrg.tenantId) {
         const sess = await broker.sessionStatus(loadedOrg.tenantId).catch(() => null)
         if (!lifetime.signal.aborted) setAdminSession(sess)
         const inboxRes = await inboxActions.listRequests({ status: 'pending' }).catch(() => null)
         if (!lifetime.signal.aborted && inboxRes) setPendingCount(inboxRes.pendingCount)
       }
-    }).catch(() => undefined)
+    }).catch(() => {
+      if (!lifetime.signal.aborted) setSavedConnectionLoaded(true)
+    })
     return () => { lifetime.abort() }
   }, [actions, broker, hasV2OrgFlow])
+
+  useEffect(() => {
+    if (!hasV2OrgFlow || !savedConnectionLoaded) return
+    const queryConn = savedLinuxRef ?? undefined
+    let active = true
+    const pollSaved = (forceReconnect: boolean) => {
+      void broker.savedLinuxStatus({ ...(queryConn ? { connection: queryConn } : {}), reconnect: forceReconnect })
+        .then((next) => {
+          if (!active) return
+          if (next) setSavedConnection(next)
+        })
+        .catch(() => undefined)
+    }
+    const onWake = () => {
+      if (document.visibilityState === 'hidden') return
+      const shouldReconnect = savedConnection?.state === 'reconnecting'
+        || savedConnection?.state === 'service_unavailable'
+      pollSaved(shouldReconnect)
+    }
+    window.addEventListener('online', onWake)
+    window.addEventListener('focus', onWake)
+    document.addEventListener('visibilitychange', onWake)
+    let timer: ReturnType<typeof setTimeout> | undefined
+    if (savedConnection?.state === 'reconnecting' || savedConnection?.state === 'service_unavailable') {
+      const waitMs = Math.max(2000, Math.min(savedConnection.nextRetryInMs ?? 5000, 30_000))
+      timer = setTimeout(() => pollSaved(false), waitMs)
+    }
+    return () => {
+      active = false
+      if (timer !== undefined) clearTimeout(timer)
+      window.removeEventListener('online', onWake)
+      window.removeEventListener('focus', onWake)
+      document.removeEventListener('visibilitychange', onWake)
+    }
+  }, [hasV2OrgFlow, savedConnectionLoaded, savedLinuxRef, savedConnection?.state, savedConnection?.nextRetryInMs, broker])
 
   useEffect(() => {
     const lifetime = new AbortController()
@@ -242,13 +365,14 @@ export function ResidentPublishPanel({ actions, t }: {
     }
   }, [cachedAdminSession])
 
-  const nativeFeishu = useMemo(() => orgStatus?.connected && orgStatus.role === 'admin' &&
+  const nativeFeishu = useMemo(() => orgReachable && orgStatus?.role === 'admin' &&
     isolation?.isolated && actions.nativeFeishuOwnership && adminSession &&
     adminSession.tenantId === orgStatus.tenantId && adminSession.memberId === orgStatus.memberId &&
     adminSession.deviceId === orgStatus.deviceId && adminSession.endpointUrl === orgStatus.endpointUrl
     ? createNativeFeishuActions(broker, adminSession, orgStatus, actions.nativeFeishuOwnership)
-    : null, [orgStatus, isolation, actions.nativeFeishuOwnership, adminSession, broker])
-  const showLegacySetup = !nativeFeishu && (!orgStatus?.connected || status?.enrolled || !hasV2OrgFlow)
+    : null, [orgReachable, orgStatus, isolation, actions.nativeFeishuOwnership, adminSession, broker])
+  const isNativeOrgDevice = Boolean(orgStatus?.nativeAdminDevice || savedConnection)
+  const showLegacySetup = !nativeFeishu && !isNativeOrgDevice && (!orgStatus?.connected || status?.enrolled || !hasV2OrgFlow)
   const feishu = nativeFeishu ?? actions
   useEffect(() => {
     if (!nativeFeishu || activeTab !== 'feishu') return
@@ -261,6 +385,9 @@ export function ResidentPublishPanel({ actions, t }: {
       if (!active) return
       setInspectData(snapshot)
       setBindingAppId(snapshot.feishuListener.configuredAppId ?? '')
+      if (snapshot.feishuListener.botOpenId) {
+        setBindingBotOpenId(snapshot.feishuListener.botOpenId)
+      }
     }).catch((error: unknown) => {
       if (active) setErrorMessage(error instanceof Error ? error.message : t('cloudActionError'))
     })
@@ -342,13 +469,30 @@ export function ResidentPublishPanel({ actions, t }: {
     rev => rev.revisionId !== activeRevisionId && (rev.status === 'superseded' || rev.status === 'staged'),
   )
 
-  const statusBadgeKey: ImLocaleKey = orgStatus?.connected
-    ? 'cloudOrgConnectedBadge'
-    : status?.enrolled
-      ? 'cloudStatusConnected'
-      : status?.configured
-        ? 'cloudStatusConfigured'
-        : 'cloudStatusUnconfigured'
+  const savedConnectionBadgeKey = (state: SavedLinuxConnectionStateClient): ImLocaleKey => {
+    switch (state) {
+      case 'connected': return 'cloudOrgConnectedBadge'
+      case 'reconnecting': return 'cloudConnStateReconnecting'
+      case 'service_unavailable': return 'cloudConnStateServiceUnavailable'
+      case 'disconnected': return 'cloudConnStateDisconnected'
+      case 'device_revoked': return 'cloudConnStateDeviceRevoked'
+      case 'trust_changed': return 'cloudConnStateTrustChanged'
+      case 'key_unavailable': return 'cloudConnStateKeyUnavailable'
+    }
+  }
+  const statusBadgeKey: ImLocaleKey = savedConnection
+    ? (savedConnection.state === 'connected' && !orgStatus?.connected
+      ? 'cloudConnStateDisconnected'
+      : savedConnectionBadgeKey(savedConnection.state))
+    : orgStatus?.connected && orgStatus.nativeAdminDevice && !savedConnectionLoaded
+      ? 'cloudConnStateReconnecting'
+      : orgReachable
+        ? 'cloudOrgConnectedBadge'
+        : status?.enrolled
+          ? 'cloudStatusConnected'
+          : status?.configured
+            ? 'cloudStatusConfigured'
+            : 'cloudStatusUnconfigured'
 
   return (
     <article className={css.card} aria-label={t('cloudSectionTitle')}>
@@ -423,11 +567,15 @@ export function ResidentPublishPanel({ actions, t }: {
           broker={broker}
           isolation={isolation}
           orgStatus={orgStatus}
+          savedConnection={savedConnection}
           adminSession={adminSession}
+          ensureAdminSession={ensureAdminSession}
           onOrgStatusChange={setOrgStatus}
+          onSavedConnectionChange={setSavedConnection}
           onAdminSessionChange={setAdminSession}
           onResumeDraft={() => setActiveTab('review')}
           onJumpToConnect={() => setActiveTab('connect')}
+          onOpenInstallTab={() => setActiveTab('install')}
           t={t}
         />
       )}
@@ -450,9 +598,11 @@ export function ResidentPublishPanel({ actions, t }: {
       {hasV2OrgFlow && actions.inbox && activeTab === 'inbox' && (
         <CloudApprovalInboxSection
           orgStatus={orgStatus}
+          savedConnection={savedConnection}
           broker={broker}
           isolation={isolation}
           adminSession={adminSession}
+          ensureAdminSession={ensureAdminSession}
           actions={actions.inbox}
           onConnectFeishu={() => { setActiveTab('feishu') }}
           onAdminSessionInvalidated={() => setAdminSession(null)}
@@ -868,10 +1018,83 @@ export function ResidentPublishPanel({ actions, t }: {
             )}
           </div>}
 
-          {hasV2OrgFlow && orgStatus?.connected && !nativeFeishu && !status?.enrolled && <div className={css.notice}>
-            <p>{t('cloudFeishuVerifyAdmin')}</p>
-            <button type="button" onClick={() => { setActiveTab('connect') }}>{t('cloudTabConnectOrg')}</button>
-          </div>}
+          {hasV2OrgFlow && orgStatus?.connected && orgStatus.role === 'admin' && orgStatus.nativeAdminDevice && savedLinuxRef && actions.nativeFeishuOwnership && orgReachable && (
+            <>
+              <CloudFeishuSettings
+                connection={savedLinuxRef}
+                orgStatus={orgStatus}
+                inspectData={inspectData}
+                localStatus={status}
+                broker={broker}
+                isolated={isolation?.isolated === true}
+                busy={busy}
+                ensureAdminSession={ensureAdminSession}
+                ownership={actions.nativeFeishuOwnership}
+                onTransferLocalOwnership={async (targetAppId: string) => {
+                  const updated = await actions.transferLocalOwnership(targetAppId)
+                  setStatus(updated)
+                }}
+                onCompleted={async (result: CloudFeishuStatusClient, verifiedSession: RedactedAdminSessionClient) => {
+                  setBindingAppId(result.appId)
+                  if (result.botOpenId) setBindingBotOpenId(result.botOpenId)
+                  const ownership = actions.nativeFeishuOwnership
+                  if (ownership) {
+                    const refreshedActions = createNativeFeishuActions(broker, verifiedSession, orgStatus, ownership)
+                    const snapshot = await refreshedActions.inspect().catch(() => null)
+                    if (snapshot) {
+                      setInspectData(snapshot)
+                      if (snapshot.feishuListener.configuredAppId) setBindingAppId(snapshot.feishuListener.configuredAppId)
+                      if (snapshot.feishuListener.botOpenId) setBindingBotOpenId(snapshot.feishuListener.botOpenId)
+                    }
+                  }
+                  await actions.getStatus().then(setStatus).catch(() => undefined)
+                }}
+                onOpenServerUpdate={() => { setActiveTab('install') }}
+                t={t}
+              />
+              <CloudFeishuParticipantsSection
+                orgStatus={orgStatus}
+                inspectData={inspectData}
+                projectCode={activeRevisionRecord?.projectCode ?? orgStatus.authorizedProjects[0] ?? projectCode}
+                appId={bindingAppId}
+                broker={broker}
+                isolated={isolation?.isolated === true}
+                busy={busy}
+                ensureAdminSession={ensureAdminSession}
+                ownership={actions.nativeFeishuOwnership}
+                onInspectUpdated={(snapshot) => { setInspectData(snapshot) }}
+                onSelectForGroupBinding={(participant: CloudFeishuParticipantClient) => {
+                  setBindingAppId(participant.appId)
+                  setBindingTenantId(participant.person.tenantId)
+                  setBindingSenderId(participant.person.value)
+                  if (inspectData?.feishuListener.botOpenId) {
+                    setBindingBotOpenId(inspectData.feishuListener.botOpenId)
+                  }
+                }}
+                t={t}
+              />
+            </>
+          )}
+          {hasV2OrgFlow && orgStatus?.connected && !nativeFeishu && !status?.enrolled && (
+            <div className={css.notice}>
+              <p>{t('cloudFeishuVerifyAdmin')}</p>
+              <div className={css.actions}>
+                {orgStatus.nativeAdminDevice && savedLinuxRef && orgReachable && isolation?.isolated && (
+                  <button
+                    type="button"
+                    disabled={busy}
+                    data-testid="cloud-feishu-verify-in-context-btn"
+                    onClick={() => void runAction(async () => {
+                      await ensureAdminSession()
+                    })}
+                  >
+                    {t('cloudConnVerifyInContextBtn')}
+                  </button>
+                )}
+                <button type="button" onClick={() => { setActiveTab('connect') }}>{t('cloudTabConnectOrg')}</button>
+              </div>
+            </div>
+          )}
           {/* Step 3: Guided Feishu group route binding */}
           <div className={css.panel}>
             <h4>{t('cloudBindingTitle')}</h4>
@@ -884,6 +1107,9 @@ export function ResidentPublishPanel({ actions, t }: {
                   const snapshot = await nativeFeishu.inspect()
                   setInspectData(snapshot)
                   setBindingAppId(snapshot.feishuListener.configuredAppId ?? '')
+                  if (snapshot.feishuListener.botOpenId) {
+                    setBindingBotOpenId(snapshot.feishuListener.botOpenId)
+                  }
                 })}>{t('cloudRefreshInspect')}</button>
               </div>
             )}

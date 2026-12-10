@@ -192,24 +192,55 @@ function Directory({ getOrgStatus, shared, broker, t }: DirectoryProps) {
     setBusy(true)
     setError('')
     try {
-      const session = await broker.sessionStatus(org.tenantId)
-      if (!session || Date.parse(session.expiresAt) <= Date.now() || session.memberId !== org.memberId ||
-          session.deviceId !== org.deviceId || session.tenantId !== org.tenantId || session.endpointUrl !== org.endpointUrl) {
-        throw new Error(t('sharedAdminVerify'))
+      let session = await broker.sessionStatus(org.tenantId)
+      const sessionValid = session !== null
+        && Date.parse(session.expiresAt) > Date.now()
+        && session.memberId === org.memberId
+        && session.deviceId === org.deviceId
+        && session.tenantId === org.tenantId
+        && session.endpointUrl === org.endpointUrl
+      if (!sessionValid) {
+        if (org.nativeAdminDevice && org.serverCertSha256) {
+          const resumed = await broker.resumeSavedLinux({
+            tenantId: org.tenantId,
+            endpointUrl: org.endpointUrl,
+            serverCertSha256: org.serverCertSha256,
+          })
+          session = resumed.session
+        } else {
+          throw new Error(t('sharedAdminVerify'))
+        }
       }
+      if (!session) throw new Error(t('sharedAdminVerify'))
       const enabled = !catalog.directPublishEnabled
-      const result = await broker.privilegedRequest({
-        tenantId: session.tenantId, endpointUrl: session.endpointUrl,
-        caCertPem: org.caCertPem ?? undefined, serverCertSha256: org.serverCertSha256 ?? undefined,
-        path: employee ? '/v1/org/employees/unpublish' : '/v1/org/employees/policy',
-        body: employee ? { employeeId: employee.employeeId, revisionId: employee.revisionId } : { enabled },
-        confirmation: {
-          action: employee ? 'unpublish_employee' : enabled ? 'enable_direct_publish' : 'disable_direct_publish',
-          organizationName: session.organizationName,
-          audienceSummary: employee ? employee.name : t(enabled ? 'sharedPolicyEnabled' : 'sharedPolicyDisabled'),
-          ...(employee ? { requestId: employee.employeeId, candidateRevisionId: employee.revisionId } : {}),
-        },
-      })
+      let result: Awaited<ReturnType<NativeAdminBrokerClient['privilegedRequest']>>
+      try {
+        result = await broker.privilegedRequest({
+          tenantId: session.tenantId, endpointUrl: session.endpointUrl,
+          caCertPem: org.caCertPem ?? undefined, serverCertSha256: org.serverCertSha256 ?? undefined,
+          path: employee ? '/v1/org/employees/unpublish' : '/v1/org/employees/policy',
+          body: employee ? { employeeId: employee.employeeId, revisionId: employee.revisionId } : { enabled },
+          confirmation: {
+            action: employee ? 'unpublish_employee' : enabled ? 'enable_direct_publish' : 'disable_direct_publish',
+            organizationName: session.organizationName,
+            audienceSummary: employee ? employee.name : t(enabled ? 'sharedPolicyEnabled' : 'sharedPolicyDisabled'),
+            ...(employee ? { requestId: employee.employeeId, candidateRevisionId: employee.revisionId } : {}),
+          },
+        })
+      } catch (transportErr) {
+        const msg = transportErr instanceof Error ? transportErr.message : String(transportErr)
+        if (msg.includes('ADMIN_CONFIRMATION_CANCELLED') || msg.includes('ADMIN_SESSION_REQUIRED')) {
+          throw transportErr
+        }
+        // Reconcile server state before allowing retry on unknown write outcome.
+        const reconciled = await shared.list().catch(() => null)
+        if (reconciled) {
+          setCatalog(reconciled)
+          setError(t('cloudWriteUncertainReconciled'))
+          return
+        }
+        throw transportErr
+      }
       if (result.statusCode === 401 || result.statusCode === 403) throw new Error(t('sharedAdminVerify'))
       if (result.statusCode !== 200) throw new Error(t('cloudActionError'))
       setReload(n => n + 1)

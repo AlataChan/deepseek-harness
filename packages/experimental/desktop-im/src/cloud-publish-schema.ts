@@ -380,6 +380,8 @@ export const cloudReleasedFeishuAppClientSchema = z.object({
 export const cloudFeishuListenerClientSchema = z.object({
   verification: z.enum(['verified', 'unreachable']),
   configuredAppId: z.string().min(1).nullable(),
+  botOpenId: z.string().min(1).nullable().optional(),
+  websocketState: z.enum(['connected', 'connecting', 'disconnected', 'stopped', 'not_configured', 'unknown']).optional(),
   listenerState: z.enum(['active', 'stopped', 'not_configured', 'unknown']),
   ingressEnabled: z.boolean().nullable(),
   releasedApps: z.record(z.string().min(1), cloudReleasedFeishuAppClientSchema),
@@ -442,6 +444,65 @@ export const cloudGroupChallengeClientSchema = z.object({
 
 /** Redacted group binding challenge summary. */
 export type CloudGroupChallengeClient = z.infer<typeof cloudGroupChallengeClientSchema>
+
+/** Redacted guided private-DM participant verification challenge returned to the Desktop UI. */
+export const cloudParticipantChallengeClientSchema = z.object({
+  challengeId: z.uuid(),
+  tenantId: z.string().min(1),
+  appId: z.string().min(1),
+  projectCode: z.string().min(1),
+  label: z.string().min(1),
+  memberId: z.string().min(1).nullable(),
+  status: z.enum(['pending', 'captured', 'confirmed', 'cancelled', 'expired']),
+  expiresAt: z.string(),
+  capturedChatId: z.string().nullable(),
+  capturedPerson: cloudFeishuPersonClientSchema.nullable(),
+  capturedAt: z.string().nullable(),
+  confirmedAt: z.string().nullable(),
+  createdAt: z.string(),
+}).strict()
+
+/** Redacted participant verification challenge summary. */
+export type CloudParticipantChallengeClient = z.infer<typeof cloudParticipantChallengeClientSchema>
+
+/** Active or revoked Feishu participant access grant bound to a verified private DM chat. */
+export const cloudFeishuParticipantClientSchema = z.object({
+  grantId: z.uuid(),
+  tenantId: z.string().min(1),
+  appId: z.string().min(1),
+  projectCode: z.string().min(1),
+  label: z.string().min(1),
+  memberId: z.string().min(1).nullable(),
+  person: cloudFeishuPersonClientSchema,
+  dmChatId: z.string().min(1),
+  bindingKey: z.string().min(1),
+  status: z.enum(['active', 'revoked']),
+  grantedByTokenId: z.string().min(1),
+  grantedAt: z.string(),
+  revokedAt: z.string().nullable(),
+  revokedByTokenId: z.string().nullable(),
+  revokedReason: z.string().nullable(),
+}).strict()
+
+/** Feishu participant access grant summary. */
+export type CloudFeishuParticipantClient = z.infer<typeof cloudFeishuParticipantClientSchema>
+
+/** Result of starting a guided participant DM verification challenge. */
+export const cloudParticipantVerificationBeginResultSchema = z.object({
+  challenge: cloudParticipantChallengeClientSchema,
+  code: z.string().min(1),
+}).strict()
+
+/** Result of confirming a guided participant DM verification challenge. */
+export const cloudParticipantGrantConfirmResultSchema = z.object({
+  participant: cloudFeishuParticipantClientSchema,
+  challenge: cloudParticipantChallengeClientSchema,
+}).strict()
+
+/** Result of revoking a Feishu participant access grant. */
+export const cloudParticipantGrantRevokeResultSchema = z.object({
+  participant: cloudFeishuParticipantClientSchema,
+}).strict()
 
 /** Redacted audit log entry returned by `inspectResidentService`. */
 export const cloudAuditEntryClientSchema = z.object({
@@ -508,6 +569,8 @@ export const cloudInspectResultSchema = z.object({
   routes: z.array(cloudBoundRouteClientSchema),
   activeChallenges: z.array(cloudGroupChallengeClientSchema),
   feishuListener: cloudFeishuListenerClientSchema,
+  participants: z.array(cloudFeishuParticipantClientSchema).optional(),
+  participantChallenges: z.array(cloudParticipantChallengeClientSchema).optional(),
   auditLog: z.array(cloudAuditEntryClientSchema),
 }).strict()
 

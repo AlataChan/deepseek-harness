@@ -1,14 +1,20 @@
-/** Native macOS setup of an existing or new Linux organization from a selected SSH identity. */
+/** Native macOS setup and saved-server recovery for an existing or new Linux organization. */
 import { useState } from 'react'
 import type { ImLocaleKey } from './locales.ts'
 import type {
-  LinuxBootstrapIdentity, LinuxDiscovery, LinuxEnrollment, NativeAdminBrokerClient, SshHostKeyProbeClient,
+  LinuxBootstrapIdentity,
+  LinuxDiscovery,
+  LinuxEnrollment,
+  NativeAdminBrokerClient,
+  SavedLinuxConnectionStateClient,
+  SavedLinuxConnectionStatusClient,
+  SshHostKeyProbeClient,
 } from './native-broker.ts'
 import css from './ImSettings.module.css'
 
 function setupError(error: unknown, t: (key: ImLocaleKey) => string): string {
   const message = error instanceof Error ? error.message : String(error)
-  if (message.includes('LINUX_PACKAGE_SELECTION_CANCELLED')) return ''
+  if (message.includes('LINUX_PACKAGE_SELECTION_CANCELLED') || message.includes('SSH_KEY_SELECTION_CANCELLED')) return ''
   if (message.includes('OFFLINE_LINUX_PACKAGE_INVALID')) return t('cloudLinuxOfflineInvalid')
   if (/Permission denied \(publickey/.test(message)) return t('cloudLinuxLoginDenied')
   if (/sudo: .*password is required|not in the sudoers|not allowed to execute/i.test(message)) return t('cloudLinuxSudoDenied')
@@ -18,14 +24,52 @@ function setupError(error: unknown, t: (key: ImLocaleKey) => string): string {
   return message
 }
 
+function savedStateLabel(state: SavedLinuxConnectionStateClient, t: (key: ImLocaleKey) => string): string {
+  switch (state) {
+    case 'connected': return t('cloudConnStateConnected')
+    case 'reconnecting': return t('cloudConnStateReconnecting')
+    case 'service_unavailable': return t('cloudConnStateServiceUnavailable')
+    case 'disconnected': return t('cloudConnStateDisconnected')
+    case 'device_revoked': return t('cloudConnStateDeviceRevoked')
+    case 'trust_changed': return t('cloudConnStateTrustChanged')
+    case 'key_unavailable': return t('cloudConnStateKeyUnavailable')
+  }
+}
+
+function savedStateHint(state: SavedLinuxConnectionStateClient, t: (key: ImLocaleKey) => string): string | null {
+  switch (state) {
+    case 'connected': return null
+    case 'reconnecting': return t('cloudConnReconnectingHint')
+    case 'service_unavailable': return t('cloudConnServiceUnavailableHint')
+    case 'disconnected': return t('cloudConnDisconnectedHint')
+    case 'device_revoked': return t('cloudConnDeviceRevokedHint')
+    case 'trust_changed': return t('cloudConnTrustChangedHint')
+    case 'key_unavailable': return t('cloudConnKeyUnavailableHint')
+  }
+}
+
 /**
- * Check the selected machine before presenting the action supported by its installation.
- * @param props - Native broker, administrator isolation status, completed-enrollment handler and locale.
- * @returns Server selection, host confirmation, discovery and administrator actions.
+ * Display the saved Linux server with targeted recovery and offline update controls,
+ * or inspect a new Linux machine before presenting supported administrator actions.
+ *
+ * @param props - Native broker, isolation status, optional saved connection, recovery callbacks, and locale.
+ * @returns Saved server management card and collapsible server discovery/setup workflow.
  */
-export function LinuxServerSetup({ broker, isolated, onEnrolled, onInvite, t }: {
+export function LinuxServerSetup({
+  broker,
+  isolated,
+  savedConnection,
+  onSavedConnectionChange,
+  onReconnectSaved,
+  onEnrolled,
+  onInvite,
+  t,
+}: {
   broker: NativeAdminBrokerClient
   isolated: boolean
+  savedConnection?: SavedLinuxConnectionStatusClient | null | undefined
+  onSavedConnectionChange?: ((status: SavedLinuxConnectionStatusClient | null) => void) | undefined
+  onReconnectSaved?: (() => Promise<void>) | undefined
   onEnrolled: (result: LinuxEnrollment) => Promise<void>
   onInvite: () => void
   t: (key: ImLocaleKey) => string
@@ -38,7 +82,10 @@ export function LinuxServerSetup({ broker, isolated, onEnrolled, onInvite, t }: 
   const [org, setOrg] = useState('')
   const [completed, setCompleted] = useState(false)
   const [busy, setBusy] = useState(false)
+  const [notice, setNotice] = useState('')
   const [error, setError] = useState('')
+  const [manualOpen, setManualOpen] = useState(false)
+
   const addressMatch = /^([A-Za-z0-9_][A-Za-z0-9_.-]*)@([A-Za-z0-9][A-Za-z0-9.-]*|\[[a-fA-F0-9:]+\])$/.exec(address.trim())
   const sshUser = addressMatch?.[1] ?? ''
   const host = (addressMatch?.[2] ?? '').replace(/^\[|\]$/g, '')
@@ -49,11 +96,13 @@ export function LinuxServerSetup({ broker, isolated, onEnrolled, onInvite, t }: 
     setServer(null)
     setOrg('')
     setCompleted(false)
+    setNotice('')
     setError('')
   }
   const run = async (perform: () => Promise<void>) => {
     setBusy(true)
     setError('')
+    setNotice('')
     try {
       await perform()
     } catch (err) {
@@ -74,9 +123,25 @@ export function LinuxServerSetup({ broker, isolated, onEnrolled, onInvite, t }: 
     setProbe(result)
     if (result.status === 'matched') await discover()
   })
-  return (
-    <section className={css.panel} data-testid="linux-server-setup">
-      <h4>{t('cloudLinuxTitle')}</h4>
+
+  const openManualWithSavedHost = () => {
+    if (savedConnection) {
+      setAddress(`${savedConnection.sshUser}@${savedConnection.host}`)
+      setPortText(String(savedConnection.port))
+    }
+    setManualOpen(true)
+  }
+
+  const savedRef = savedConnection
+    ? {
+      tenantId: savedConnection.tenantId,
+      endpointUrl: savedConnection.endpointUrl,
+      serverCertSha256: savedConnection.serverCertSha256,
+    }
+    : null
+
+  const discoveryForm = (
+    <>
       <p className={css.hint}>{t('cloudLinuxIntro')}</p>
       <div className={css.fields}>
         <label>
@@ -145,7 +210,7 @@ export function LinuxServerSetup({ broker, isolated, onEnrolled, onInvite, t }: 
           {server.state !== 'installed' && <p>{t(server.state === 'new' ? 'cloudLinuxInstallPrompt' : 'cloudLinuxUpgradePrompt')}</p>}
           {server.state === 'new' && <label>
             <span>{t('cloudSshOrgName')}</span>
-            <input value={org} disabled={busy} readOnly={Boolean(server.organizationName)} onChange={e => setOrg(e.target.value)} />
+            <input value={org} disabled={busy} readOnly={Boolean(server.organizationName)} onChange={(e) => { setOrg(e.target.value) }} />
           </label>}
           <button type="button" disabled={busy || !isolated || (server.state === 'new' && !org.trim())}
             onClick={() => void run(async () => {
@@ -157,7 +222,124 @@ export function LinuxServerSetup({ broker, isolated, onEnrolled, onInvite, t }: 
             })}>{t(server.state === 'new' ? 'cloudLinuxInstall' : 'cloudLinuxUpgrade')}</button>
         </div>
       )}
+    </>
+  )
+
+  return (
+    <section className={css.panel} data-testid="linux-server-setup">
+      <h4>{t('cloudLinuxTitle')}</h4>
+
+      {savedConnection && savedRef && (
+        <div className={css.notice} data-testid="saved-linux-server-card">
+          <div className={css.metaRow}>
+            <strong>{`${t('cloudConnSavedServerHeading')} · ${savedConnection.organizationName}`}</strong>
+            <span className={css.badge} data-testid="saved-linux-server-state">
+              {savedStateLabel(savedConnection.state, t)}
+            </span>
+          </div>
+          <span className={css.monoMeta}>
+            {`${savedConnection.sshUser}@${savedConnection.host}:${savedConnection.port}${savedConnection.keyName ? ` · ${savedConnection.keyName}` : ''}`}
+          </span>
+          <span className={css.hint} data-testid="saved-linux-admin-session-state">
+            {t(savedConnection.adminSessionActive ? 'cloudConnAdminActive' : 'cloudConnAdminExpired')}
+          </span>
+          {savedStateHint(savedConnection.state, t) && (
+            <p className={css.hint}>{savedStateHint(savedConnection.state, t)}</p>
+          )}
+          <div className={css.actions}>
+            {(savedConnection.state === 'disconnected'
+              || savedConnection.state === 'reconnecting'
+              || savedConnection.state === 'service_unavailable') && (
+              <button
+                type="button"
+                disabled={busy}
+                data-testid="saved-linux-reconnect-btn"
+                onClick={() => void run(async () => {
+                  if (onReconnectSaved) {
+                    await onReconnectSaved()
+                  } else {
+                    const updated = await broker.reconnectSavedLinux(savedRef)
+                    onSavedConnectionChange?.(updated)
+                  }
+                })}
+              >
+                {t('cloudConnReconnectBtn')}
+              </button>
+            )}
+            {savedConnection.state === 'key_unavailable' && (
+              <button
+                type="button"
+                disabled={busy || !isolated}
+                data-testid="saved-linux-update-key-btn"
+                onClick={() => void run(async () => {
+                  const updated = await broker.updateSavedLinuxKey(savedRef)
+                  onSavedConnectionChange?.(updated)
+                })}
+              >
+                {t('cloudConnUpdateKeyBtn')}
+              </button>
+            )}
+            {savedConnection.state === 'trust_changed' && (
+              <button
+                type="button"
+                disabled={busy || !isolated}
+                data-testid="saved-linux-reverify-trust-btn"
+                onClick={openManualWithSavedHost}
+              >
+                {t('cloudConnReverifyTrustBtn')}
+              </button>
+            )}
+            {savedConnection.state === 'device_revoked' && (
+              <button
+                type="button"
+                disabled={busy || !isolated}
+                data-testid="saved-linux-reenroll-btn"
+                onClick={openManualWithSavedHost}
+              >
+                {t('cloudConnReenrollBtn')}
+              </button>
+            )}
+            {savedConnection.state === 'connected' && (
+              <>
+                <button
+                  type="button"
+                  disabled={busy || !isolated}
+                  data-testid="saved-linux-upgrade-btn"
+                  onClick={() => void run(async () => {
+                    await broker.installSavedLinux(savedRef)
+                    const updated = await broker.savedLinuxStatus({ connection: savedRef, reconnect: true })
+                    onSavedConnectionChange?.(updated)
+                    setNotice(t('cloudActionSuccess'))
+                  })}
+                >
+                  {t('cloudConnUpdateServerBtn')}
+                </button>
+                <button
+                  type="button"
+                  disabled={busy}
+                  data-testid="saved-linux-recheck-btn"
+                  onClick={() => void run(async () => {
+                    const updated = await broker.savedLinuxStatus({ connection: savedRef, reconnect: true })
+                    onSavedConnectionChange?.(updated)
+                  })}
+                >
+                  {t('cloudConnRetryCheckBtn')}
+                </button>
+              </>
+            )}
+          </div>
+        </div>
+      )}
+
+      {savedConnection ? (
+        <details open={manualOpen} onToggle={(event) => { setManualOpen(event.currentTarget.open) }}>
+          <summary>{t('cloudConnNewServerSummary')}</summary>
+          {discoveryForm}
+        </details>
+      ) : discoveryForm}
+
       {busy && <span role="status">{t('cloudLinuxWorking')}</span>}
+      {notice && <div role="status" className={css.notice}>{notice}</div>}
       {error && <div role="alert" className={css.warningBox}>{error}</div>}
     </section>
   )

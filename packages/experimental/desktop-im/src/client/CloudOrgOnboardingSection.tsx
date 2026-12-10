@@ -30,6 +30,8 @@ import type {
   LinuxEnrollment,
   NativeAdminBrokerClient,
   RedactedAdminSessionClient,
+  SavedLinuxConnectionStateClient,
+  SavedLinuxConnectionStatusClient,
   SshHostKeyProbeClient,
 } from './native-broker.ts'
 import { decodeMemberInvitation, encodeMemberInvitation, memberEndpointSchema, type MemberEndpoint } from '../member-invitation.ts'
@@ -85,11 +87,15 @@ export function CloudOrgOnboardingSection({
   broker,
   isolation,
   orgStatus,
+  savedConnection,
   adminSession,
+  ensureAdminSession,
   onOrgStatusChange,
+  onSavedConnectionChange,
   onAdminSessionChange,
   onResumeDraft,
   onJumpToConnect,
+  onOpenInstallTab,
   t,
 }: {
   mode: 'connect' | 'install'
@@ -97,11 +103,15 @@ export function CloudOrgOnboardingSection({
   broker: NativeAdminBrokerClient
   isolation: AdminIsolationStatusClient | null
   orgStatus: CloudOrgConnectionSummary | null
+  savedConnection?: SavedLinuxConnectionStatusClient | null | undefined
   adminSession: RedactedAdminSessionClient | null
+  ensureAdminSession?: (() => Promise<RedactedAdminSessionClient | null>) | undefined
   onOrgStatusChange: (next: CloudOrgConnectionSummary) => void
+  onSavedConnectionChange?: ((next: SavedLinuxConnectionStatusClient | null) => void) | undefined
   onAdminSessionChange: (next: RedactedAdminSessionClient | null) => void
   onResumeDraft: () => void
   onJumpToConnect: () => void
+  onOpenInstallTab?: (() => void) | undefined
   t: Translation
 }) {
   const [endpointUrl, setEndpointUrl] = useState(orgStatus?.endpointUrl ?? '')
@@ -207,10 +217,37 @@ export function CloudOrgOnboardingSection({
     setNotice(`${t('cloudAdminSshHostKeyMatched')} ${res.fingerprintSha256}`)
   })
 
-  const savedLinux = orgStatus?.connected && orgStatus.nativeAdminDevice
-    && orgStatus.tenantId && orgStatus.endpointUrl && orgStatus.serverCertSha256
+  const savedLinux = orgStatus?.nativeAdminDevice && orgStatus.tenantId && orgStatus.endpointUrl && orgStatus.serverCertSha256
     ? { tenantId: orgStatus.tenantId, endpointUrl: orgStatus.endpointUrl, serverCertSha256: orgStatus.serverCertSha256 }
-    : null
+    : savedConnection
+      ? { tenantId: savedConnection.tenantId, endpointUrl: savedConnection.endpointUrl, serverCertSha256: savedConnection.serverCertSha256 }
+      : null
+  const orgReachable = Boolean(
+    orgStatus?.connected
+    && (!orgStatus.nativeAdminDevice || !savedConnection || savedConnection.state === 'connected'),
+  )
+  const savedStateBadge = (state: SavedLinuxConnectionStateClient): ImLocaleKey => {
+    switch (state) {
+      case 'connected': return 'cloudConnStateConnected'
+      case 'reconnecting': return 'cloudConnStateReconnecting'
+      case 'service_unavailable': return 'cloudConnStateServiceUnavailable'
+      case 'disconnected': return 'cloudConnStateDisconnected'
+      case 'device_revoked': return 'cloudConnStateDeviceRevoked'
+      case 'trust_changed': return 'cloudConnStateTrustChanged'
+      case 'key_unavailable': return 'cloudConnStateKeyUnavailable'
+    }
+  }
+  const savedStateDetail = (state: SavedLinuxConnectionStateClient): ImLocaleKey | null => {
+    switch (state) {
+      case 'connected': return null
+      case 'reconnecting': return 'cloudConnReconnectingHint'
+      case 'service_unavailable': return 'cloudConnServiceUnavailableHint'
+      case 'disconnected': return 'cloudConnDisconnectedHint'
+      case 'device_revoked': return 'cloudConnDeviceRevokedHint'
+      case 'trust_changed': return 'cloudConnTrustChangedHint'
+      case 'key_unavailable': return 'cloudConnKeyUnavailableHint'
+    }
+  }
   const acceptNativeEnrollment = async ({ session, enrollment, endpointUrl, caCertPem, serverCertSha256 }: LinuxEnrollment) => {
     const saved = await actions.saveFirstAdminDevice({
       source: 'native_ssh_bootstrap',
@@ -224,13 +261,41 @@ export function CloudOrgOnboardingSection({
     setInviteProject(saved.authorizedProjects[0] ?? '')
     onOrgStatusChange(saved)
     onAdminSessionChange(session)
+    const refreshed = await broker.savedLinuxStatus({
+      connection: { tenantId: session.tenantId, endpointUrl, serverCertSha256 },
+      reconnect: false,
+    }).catch(() => null)
+    if (refreshed) onSavedConnectionChange?.(refreshed)
+  }
+  const reconnectSavedConnection = async () => {
+    if (!savedLinux) return
+    const updated = await broker.reconnectSavedLinux(savedLinux)
+    onSavedConnectionChange?.(updated)
+    if (updated.state === 'connected' && !orgStatus?.connected) {
+      await acceptNativeEnrollment(await broker.resumeSavedLinux(savedLinux))
+    }
+  }
+  const resolveSessionForAdminAction = async (): Promise<RedactedAdminSessionClient> => {
+    if (adminSession) return adminSession
+    if (ensureAdminSession) {
+      const resumed = await ensureAdminSession()
+      if (resumed) return resumed
+    }
+    throw new Error(t('cloudInboxSessionExpiredNote'))
   }
 
   if (mode === 'install') {
     const hostKeyBlocked = hostKeyProbe?.status === 'mismatch'
     return (
       <div className={css.panel} data-testid="cloud-ssh-install-panel">
-        <LinuxServerSetup broker={broker} isolated={isolated} t={t} onInvite={onJumpToConnect}
+        <LinuxServerSetup
+          broker={broker}
+          isolated={isolated}
+          savedConnection={savedConnection}
+          onSavedConnectionChange={onSavedConnectionChange}
+          onReconnectSaved={reconnectSavedConnection}
+          t={t}
+          onInvite={onJumpToConnect}
           onEnrolled={acceptNativeEnrollment}
         />
 
@@ -353,15 +418,95 @@ export function CloudOrgOnboardingSection({
 
   return (
     <div className={css.panel} data-testid="cloud-org-onboarding-panel">
-      {adminSession && isolated && savedLinux && (
-        <CloudModelSettings connection={savedLinux} routes={orgStatus?.capabilities?.availableModelRoutes ?? []}
-          broker={broker} t={t} busy={busy} run={run} onSuccess={setNotice} />
+      {savedConnection && savedLinux && (
+        <div
+          className={savedConnection.state === 'connected' ? css.notice : css.warningBox}
+          data-testid="cloud-saved-connection-banner"
+        >
+          <div className={css.metaRow}>
+            <strong>{`${t('cloudConnStatusHeading')} · ${savedConnection.organizationName}`}</strong>
+            <span className={css.badge} data-testid="cloud-transport-health-badge">
+              {t(savedStateBadge(savedConnection.state))}
+            </span>
+          </div>
+          <span className={css.monoMeta}>
+            {`${savedConnection.sshUser}@${savedConnection.host}:${savedConnection.port}${savedConnection.keyName ? ` · ${savedConnection.keyName}` : ''}`}
+          </span>
+          <span className={css.hint} data-testid="cloud-admin-auth-status">
+            {t(adminSession || savedConnection.adminSessionActive ? 'cloudConnAdminActive' : 'cloudConnAdminExpired')}
+          </span>
+          {(() => {
+            const detailKey = savedStateDetail(savedConnection.state)
+            return detailKey ? <p className={css.hint}>{t(detailKey)}</p> : null
+          })()}
+          <div className={css.actions}>
+            {(savedConnection.state === 'disconnected'
+              || savedConnection.state === 'reconnecting'
+              || savedConnection.state === 'service_unavailable') && (
+              <button
+                type="button"
+                disabled={busy}
+                data-testid="cloud-saved-reconnect-btn"
+                onClick={() => void run(reconnectSavedConnection)}
+              >
+                {t('cloudConnReconnectBtn')}
+              </button>
+            )}
+            {savedConnection.state === 'key_unavailable' && (
+              <button
+                type="button"
+                disabled={busy || !isolated}
+                data-testid="cloud-saved-update-key-btn"
+                onClick={() => void run(async () => {
+                  const updated = await broker.updateSavedLinuxKey(savedLinux)
+                  onSavedConnectionChange?.(updated)
+                })}
+              >
+                {t('cloudConnUpdateKeyBtn')}
+              </button>
+            )}
+            {(savedConnection.state === 'trust_changed' || savedConnection.state === 'device_revoked') && onOpenInstallTab && (
+              <button
+                type="button"
+                disabled={busy}
+                data-testid="cloud-saved-open-recovery-btn"
+                onClick={onOpenInstallTab}
+              >
+                {t(savedConnection.state === 'trust_changed' ? 'cloudConnReverifyTrustBtn' : 'cloudConnReenrollBtn')}
+              </button>
+            )}
+            {savedConnection.state === 'connected' && !adminSession && isolated && (
+              <button
+                type="button"
+                disabled={busy}
+                data-testid="cloud-saved-verify-admin-btn"
+                onClick={() => void run(async () => {
+                  await acceptNativeEnrollment(await broker.resumeSavedLinux(savedLinux))
+                })}
+              >
+                {t('cloudLinuxUnlock')}
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+      {isolated && savedLinux && (adminSession || (orgReachable && Boolean(ensureAdminSession))) && (
+        <CloudModelSettings
+          connection={savedLinux}
+          routes={orgStatus?.capabilities?.availableModelRoutes ?? []}
+          broker={broker}
+          ensureAdminSession={ensureAdminSession}
+          t={t}
+          busy={busy}
+          run={run}
+          onSuccess={setNotice}
+        />
       )}
       {adminSession && isolated && effectiveCaPem && effectiveCertPin && (
         <div className={css.manualSection} data-testid="cloud-admin-invite-controls">
           <h4>{t('cloudAdminCreateInviteTitle')}</h4>
           <label><span>{t('cloudMemberEndpointLabel')}</span>
-            <input value={memberAddress} placeholder={adminSession.endpointUrl} disabled={busy}
+            <input value={memberAddress} placeholder={adminSession?.endpointUrl ?? effectiveEndpoint} disabled={busy}
               onChange={(e) => { setMemberAddress(e.target.value); setGeneratedInvite(null) }} />
           </label>
           <label><input type="checkbox" disabled={busy} checked={customTrust}
@@ -393,12 +538,13 @@ export function CloudOrgOnboardingSection({
               disabled={busy || !memberDestination.success || !inviteMemberId.trim() || !inviteDisplayName.trim() || !inviteProject.trim()}
               onClick={() => void run(async () => {
                 setGeneratedInvite(null)
+                const active = await resolveSessionForAdminAction()
                 if (!memberDestination.success || !await actions.probeMemberEndpoint(memberDestination.data)) {
                   throw new Error(t('cloudMemberEndpointVerification'))
                 }
                 const res = await broker.adminApiRequest({
-                  tenantId: adminSession.tenantId,
-                  endpointUrl: adminSession.endpointUrl,
+                  tenantId: active.tenantId,
+                  endpointUrl: active.endpointUrl,
                   caCertPem: effectiveCaPem,
                   serverCertSha256: effectiveCertPin,
                   path: '/v1/org/invites/create',
@@ -420,9 +566,10 @@ export function CloudOrgOnboardingSection({
               type="button"
               disabled={busy}
               onClick={() => void run(async () => {
+                const active = await resolveSessionForAdminAction()
                 const res = await broker.adminApiRequest({
-                  tenantId: adminSession.tenantId,
-                  endpointUrl: adminSession.endpointUrl,
+                  tenantId: active.tenantId,
+                  endpointUrl: active.endpointUrl,
                   caCertPem: effectiveCaPem,
                   serverCertSha256: effectiveCertPin,
                   path: '/v1/org/notifications/test-dm',
@@ -466,9 +613,10 @@ export function CloudOrgOnboardingSection({
               type="button"
               disabled={busy || !confirmEnrollId.trim() || !confirmCode.trim()}
               onClick={() => void run(async () => {
+                const active = await resolveSessionForAdminAction()
                 const res = await broker.adminApiRequest({
-                  tenantId: adminSession.tenantId,
-                  endpointUrl: adminSession.endpointUrl,
+                  tenantId: active.tenantId,
+                  endpointUrl: active.endpointUrl,
                   caCertPem: effectiveCaPem,
                   serverCertSha256: effectiveCertPin,
                   path: '/v1/org/invites/confirm',
@@ -517,14 +665,20 @@ export function CloudOrgOnboardingSection({
       {orgStatus?.connected && (
         <div className={css.notice} data-testid="cloud-org-connected-summary">
           <div className={css.metaRow}>
-            <strong>{t('cloudOrgConnectedBadge')}</strong>
+            <strong>
+              {orgReachable
+                ? t('cloudOrgConnectedBadge')
+                : savedConnection
+                  ? t(savedStateBadge(savedConnection.state))
+                  : t('cloudConnStateReconnecting')}
+            </strong>
             <span>{orgStatus.organizationName ?? orgStatus.tenantId}</span>
             <span className={css.badge}>
               {orgStatus.role === 'admin' ? t('cloudOrgRoleAdmin') : t('cloudOrgRoleMember')}
             </span>
             <span>{orgStatus.displayName ?? orgStatus.memberId}</span>
           </div>
-          {savedLinux && !adminSession && (
+          {savedLinux && !adminSession && !savedConnection && (
             <button type="button" disabled={busy || !isolated}
               onClick={() => void run(async () => {
                 await acceptNativeEnrollment(await broker.resumeSavedLinux(savedLinux))
@@ -542,6 +696,10 @@ export function CloudOrgOnboardingSection({
               await broker.clearSession(orgStatus.tenantId ?? undefined)
               onAdminSessionChange(null)
               onOrgStatusChange(next)
+              if (savedLinux) {
+                const updated = await broker.savedLinuxStatus({ connection: savedLinux, reconnect: false }).catch(() => null)
+                onSavedConnectionChange?.(updated)
+              }
               setNotice(t('cloudActionSuccess'))
             })}
             >
@@ -553,6 +711,10 @@ export function CloudOrgOnboardingSection({
               await broker.clearSession(orgStatus.tenantId ?? undefined)
               onAdminSessionChange(null)
               onOrgStatusChange(next)
+              if (savedLinux) {
+                const updated = await broker.savedLinuxStatus({ connection: savedLinux, reconnect: false }).catch(() => null)
+                onSavedConnectionChange?.(updated)
+              }
             })}
             >
               {t('cloudOrgDisconnect')}

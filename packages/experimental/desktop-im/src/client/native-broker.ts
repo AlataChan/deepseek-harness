@@ -91,6 +91,8 @@ export interface AdminConfirmationSpecClient {
     | 'revoke_device'
     | 'confirm_group_binding'
     | 'release_feishu_app'
+    | 'grant_feishu_participant'
+    | 'revoke_feishu_participant'
   readonly organizationName: string
   readonly requestId?: string | undefined
   readonly candidateRevisionId?: string | undefined
@@ -178,12 +180,92 @@ export interface CloudModelAction {
   readonly model: string
 }
 
+/** Explicit transport and trust state of a saved Linux connection. */
+export const savedLinuxConnectionStateSchema = z.enum([
+  'connected',
+  'reconnecting',
+  'service_unavailable',
+  'disconnected',
+  'device_revoked',
+  'trust_changed',
+  'key_unavailable',
+])
+
+/** Saved Linux connection state tag. */
+export type SavedLinuxConnectionStateClient = z.infer<typeof savedLinuxConnectionStateSchema>
+
+/** Redacted live transport health and independent admin session state for a saved Linux server. */
+export const savedLinuxConnectionStatusSchema = z.object({
+  tenantId: z.string().min(1),
+  organizationName: z.string().min(1),
+  endpointUrl: residentAdminEndpointUrlClientSchema,
+  serverCertSha256: residentAdminSha256ClientSchema,
+  firstAdminMemberId: z.string().min(1),
+  host: z.string().min(1),
+  port: z.number().int().positive(),
+  sshUser: z.string().min(1),
+  keyName: z.string(),
+  state: savedLinuxConnectionStateSchema,
+  reasonCode: z.string().nullable().optional(),
+  recoveryAction: z.string().nullable().optional(),
+  disconnected: z.boolean(),
+  tunnelAlive: z.boolean(),
+  serviceReachable: z.boolean(),
+  adminSessionActive: z.boolean(),
+  adminSessionExpiresAt: z.string().nullable().optional(),
+  inFlight: z.boolean(),
+  nextRetryInMs: z.number().int().nonnegative().nullable().optional(),
+  lastCheckedAtMs: z.number().int().nonnegative().nullable().optional(),
+}).strict()
+
+/** Redacted saved Linux connection status snapshot. */
+export type SavedLinuxConnectionStatusClient = z.infer<typeof savedLinuxConnectionStatusSchema>
+
+/** Request options for querying or forcing reconnection of a saved Linux server. */
+export interface SavedLinuxStatusInput {
+  readonly connection?: SavedLinuxConnection | undefined
+  readonly reconnect?: boolean | undefined
+}
+
+/** Non-secret inputs for testing, configuring, or rotating cloud Feishu ingress on Linux. */
+export interface CloudFeishuAction {
+  readonly connection: SavedLinuxConnection
+  readonly action: 'test' | 'configure' | 'rotate'
+  readonly appId?: string | undefined
+  readonly domain?: 'https://open.feishu.cn' | 'https://open.larksuite.com' | undefined
+}
+
+/** Typed redacted status returned after testing, configuring, or rotating cloud Feishu ingress. */
+export const cloudFeishuStatusResultSchema = z.object({
+  ok: z.literal(true),
+  action: z.enum(['test', 'configure', 'rotate']),
+  appId: z.string().min(1),
+  domain: z.string().min(1),
+  botOpenId: z.string().min(1).nullable().optional(),
+  botName: z.string().nullable().optional(),
+  credentials: z.enum(['configured', 'missing']),
+  platformConnectivity: z.enum(['verified', 'failed']),
+  websocket: z.enum(['connected', 'connecting', 'disconnected', 'stopped', 'unknown']),
+  routeReadiness: z.enum(['ready', 'not_ready']),
+  listenerState: z.enum(['active', 'stopped', 'not_configured', 'unknown']),
+  standaloneConverted: z.boolean().optional(),
+  residentRestarted: z.boolean().optional(),
+}).strict()
+
+/** Parsed redacted result of a cloud Feishu ingress administration action. */
+export type CloudFeishuStatusClient = z.infer<typeof cloudFeishuStatusResultSchema>
+
 /** Completed native enrollment and ordinary member credential for the companion. */
 export type LinuxEnrollment = z.infer<typeof nativeEnrollmentSchema>
 
 /** Browser-safe client interface to the OS-isolated native administrator broker. */
 export interface NativeAdminBrokerClient {
   cloudModel(this: void, args: CloudModelAction): Promise<void>
+  cloudFeishu(this: void, args: CloudFeishuAction): Promise<CloudFeishuStatusClient>
+  savedLinuxStatus(this: void, args?: SavedLinuxStatusInput): Promise<SavedLinuxConnectionStatusClient | null>
+  reconnectSavedLinux(this: void, args: SavedLinuxConnection): Promise<SavedLinuxConnectionStatusClient>
+  updateSavedLinuxKey(this: void, args: SavedLinuxConnection): Promise<SavedLinuxConnectionStatusClient>
+  installSavedLinux(this: void, args: SavedLinuxConnection): Promise<void>
   resumeSavedLinux(this: void, args: SavedLinuxConnection): Promise<LinuxEnrollment>
   disconnectSavedLinux(this: void, args: SavedLinuxConnection): Promise<void>
   pickBootstrapIdentity(this: void): Promise<LinuxBootstrapIdentity | null>
@@ -253,6 +335,11 @@ export interface NativeAdminBrokerClient {
 
 interface RawWindowAdminBroker {
   cloudModel(args: CloudModelAction): Promise<unknown>
+  cloudFeishu(args: CloudFeishuAction): Promise<unknown>
+  savedLinuxStatus(args: Record<string, unknown>): Promise<unknown>
+  reconnectSavedLinux(args: SavedLinuxConnection): Promise<unknown>
+  updateSavedLinuxKey(args: SavedLinuxConnection): Promise<unknown>
+  installSavedLinux(args: SavedLinuxConnection): Promise<unknown>
   resumeSavedLinux(args: SavedLinuxConnection): Promise<unknown>
   disconnectSavedLinux(args: SavedLinuxConnection): Promise<unknown>
   pickBootstrapIdentity(): Promise<unknown>
@@ -301,6 +388,35 @@ export function createWindowNativeAdminBroker(): NativeAdminBrokerClient {
       const raw = getRawWindowBroker()
       if (!raw) throw unavailableError()
       z.object({ tested: z.literal(true), model: z.literal(args.model) }).parse(await raw.cloudModel(args))
+    },
+    cloudFeishu: async (args) => {
+      const raw = getRawWindowBroker()
+      if (!raw) throw unavailableError()
+      return cloudFeishuStatusResultSchema.parse(await raw.cloudFeishu(args))
+    },
+    savedLinuxStatus: async (args = {}) => {
+      const raw = getRawWindowBroker()
+      if (!raw) return null
+      const payload: Record<string, unknown> = {}
+      if (args.connection !== undefined) payload.connection = args.connection
+      if (args.reconnect !== undefined) payload.reconnect = args.reconnect
+      const value = await raw.savedLinuxStatus(payload)
+      return value === null || value === undefined ? null : savedLinuxConnectionStatusSchema.parse(value)
+    },
+    reconnectSavedLinux: async (args) => {
+      const raw = getRawWindowBroker()
+      if (!raw) throw unavailableError()
+      return savedLinuxConnectionStatusSchema.parse(await raw.reconnectSavedLinux(args))
+    },
+    updateSavedLinuxKey: async (args) => {
+      const raw = getRawWindowBroker()
+      if (!raw) throw unavailableError()
+      return savedLinuxConnectionStatusSchema.parse(await raw.updateSavedLinuxKey(args))
+    },
+    installSavedLinux: async (args) => {
+      const raw = getRawWindowBroker()
+      if (!raw) throw unavailableError()
+      await raw.installSavedLinux(args)
     },
     resumeSavedLinux: async (args) => {
       const raw = getRawWindowBroker()

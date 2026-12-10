@@ -20,6 +20,7 @@ import type {
   AdminIsolationStatusClient,
   NativeAdminBrokerClient,
   RedactedAdminSessionClient,
+  SavedLinuxConnectionStatusClient,
 } from './native-broker.ts'
 import type { ImLocaleKey } from './locales.ts'
 import css from './ImSettings.module.css'
@@ -68,9 +69,11 @@ function notifStatusLabel(
  */
 export function CloudApprovalInboxSection({
   orgStatus,
+  savedConnection,
   broker,
   isolation,
   adminSession,
+  ensureAdminSession,
   actions,
   onAdminSessionInvalidated,
   onRequestUpdated,
@@ -78,9 +81,11 @@ export function CloudApprovalInboxSection({
   t,
 }: {
   orgStatus: CloudOrgConnectionSummary | null
+  savedConnection?: SavedLinuxConnectionStatusClient | null | undefined
   broker: NativeAdminBrokerClient
   isolation: AdminIsolationStatusClient | null
   adminSession: RedactedAdminSessionClient | null
+  ensureAdminSession?: (() => Promise<RedactedAdminSessionClient | null>) | undefined
   actions: CloudInboxCompanionActions
   onAdminSessionInvalidated: () => void
   onRequestUpdated?: (pendingCount: number) => void
@@ -97,9 +102,49 @@ export function CloudApprovalInboxSection({
   const [errorMsg, setErrorMsg] = useState<string | null>(null)
 
   const isolated = isolation?.isolated === true
+  const orgReachable = Boolean(
+    orgStatus?.connected
+    && (!orgStatus.nativeAdminDevice || !savedConnection || savedConnection.state === 'connected'),
+  )
+  const canVerifyInContext = Boolean(
+    isolated
+    && ensureAdminSession
+    && orgStatus?.nativeAdminDevice
+    && orgReachable,
+  )
+  const canActAsAdmin = isolated && (Boolean(adminSession) || canVerifyInContext)
+
+  const reconcileAfterUncertainWrite = async (req: CloudPublicationRequestClient, error: unknown): Promise<boolean> => {
+    const msg = error instanceof Error ? error.message : String(error)
+    if (msg.includes('ADMIN_CONFIRMATION_CANCELLED') || msg.includes('ADMIN_SESSION_REQUIRED')) {
+      return false
+    }
+    const [detail, list] = await Promise.allSettled([
+      actions.getRequest(req.requestId),
+      actions.listRequests(statusFilter === 'all' ? {} : { status: statusFilter }),
+    ])
+    if (detail.status === 'fulfilled') setSelectedRequest(detail.value)
+    if (list.status === 'fulfilled') {
+      setInbox(list.value)
+      onRequestUpdated?.(list.value.pendingCount)
+    }
+    if (detail.status === 'fulfilled' || list.status === 'fulfilled') {
+      setErrorMsg(t('cloudWriteUncertainReconciled'))
+      return true
+    }
+    return false
+  }
+
+  const resolveAdminSession = async (): Promise<RedactedAdminSessionClient | null> => {
+    if (adminSession) return adminSession
+    if (canVerifyInContext && ensureAdminSession) {
+      return ensureAdminSession()
+    }
+    return null
+  }
 
   const refresh = async (nextFilter = statusFilter) => {
-    if (!orgStatus?.connected) return
+    if (!orgReachable) return
     setBusy(true)
     setErrorMsg(null)
     try {
@@ -120,8 +165,8 @@ export function CloudApprovalInboxSection({
   }
 
   useEffect(() => {
-    if (orgStatus?.connected) void refresh(statusFilter)
-  }, [orgStatus?.connected, statusFilter])
+    if (orgReachable) void refresh(statusFilter)
+  }, [orgReachable, statusFilter])
 
   const lookupById = async () => {
     const trimmed = lookupId.trim()
@@ -161,17 +206,18 @@ export function CloudApprovalInboxSection({
     decision: 'approve' | 'reject',
     autoActivate: boolean,
   ) => {
-    if (!adminSession) {
-      setErrorMsg(t('cloudInboxSessionExpiredNote'))
-      return
-    }
     setBusy(true)
     setErrorMsg(null)
     setNotice(null)
     try {
+      const activeSession = await resolveAdminSession()
+      if (!activeSession) {
+        setErrorMsg(t('cloudInboxSessionExpiredNote'))
+        return
+      }
       const res = await broker.privilegedRequest({
-        tenantId: adminSession.tenantId,
-        endpointUrl: adminSession.endpointUrl,
+        tenantId: activeSession.tenantId,
+        endpointUrl: activeSession.endpointUrl,
         ...(orgStatus?.caCertPem ? { caCertPem: orgStatus.caCertPem } : {}),
         ...(orgStatus?.serverCertSha256 ? { serverCertSha256: orgStatus.serverCertSha256 } : {}),
         path: '/v1/org/requests/decide',
@@ -198,7 +244,7 @@ export function CloudApprovalInboxSection({
       })
       if (res.statusCode === 401 || res.statusCode === 403) {
         onAdminSessionInvalidated()
-        setErrorMsg(t('cloudInboxSessionExpiredNote'))
+        setErrorMsg(t(canVerifyInContext ? 'cloudInboxVerifyInContextHint' : 'cloudInboxSessionExpiredNote'))
         return
       }
       if (res.statusCode !== 200) {
@@ -217,24 +263,27 @@ export function CloudApprovalInboxSection({
       )
       await refresh(statusFilter)
     } catch (error) {
-      setErrorMsg(error instanceof Error ? error.message : t('cloudActionError'))
+      if (!await reconcileAfterUncertainWrite(req, error)) {
+        setErrorMsg(error instanceof Error ? error.message : t('cloudActionError'))
+      }
     } finally {
       setBusy(false)
     }
   }
 
   const executeActivateApproved = async (req: CloudPublicationRequestClient) => {
-    if (!adminSession) {
-      setErrorMsg(t('cloudInboxSessionExpiredNote'))
-      return
-    }
     setBusy(true)
     setErrorMsg(null)
     setNotice(null)
     try {
+      const activeSession = await resolveAdminSession()
+      if (!activeSession) {
+        setErrorMsg(t('cloudInboxSessionExpiredNote'))
+        return
+      }
       const res = await broker.privilegedRequest({
-        tenantId: adminSession.tenantId,
-        endpointUrl: adminSession.endpointUrl,
+        tenantId: activeSession.tenantId,
+        endpointUrl: activeSession.endpointUrl,
         ...(orgStatus?.caCertPem ? { caCertPem: orgStatus.caCertPem } : {}),
         ...(orgStatus?.serverCertSha256 ? { serverCertSha256: orgStatus.serverCertSha256 } : {}),
         path: '/v1/org/requests/activate',
@@ -253,7 +302,7 @@ export function CloudApprovalInboxSection({
       })
       if (res.statusCode === 401 || res.statusCode === 403) {
         onAdminSessionInvalidated()
-        setErrorMsg(t('cloudInboxSessionExpiredNote'))
+        setErrorMsg(t(canVerifyInContext ? 'cloudInboxVerifyInContextHint' : 'cloudInboxSessionExpiredNote'))
         return
       }
       if (res.statusCode !== 200) {
@@ -271,24 +320,27 @@ export function CloudApprovalInboxSection({
       )
       await refresh(statusFilter)
     } catch (error) {
-      setErrorMsg(error instanceof Error ? error.message : t('cloudActionError'))
+      if (!await reconcileAfterUncertainWrite(req, error)) {
+        setErrorMsg(error instanceof Error ? error.message : t('cloudActionError'))
+      }
     } finally {
       setBusy(false)
     }
   }
 
   const executeRollback = async (req: CloudPublicationRequestClient) => {
-    if (!adminSession) {
-      setErrorMsg(t('cloudInboxSessionExpiredNote'))
-      return
-    }
     setBusy(true)
     setErrorMsg(null)
     setNotice(null)
     try {
+      const activeSession = await resolveAdminSession()
+      if (!activeSession) {
+        setErrorMsg(t('cloudInboxSessionExpiredNote'))
+        return
+      }
       const res = await broker.privilegedRequest({
-        tenantId: adminSession.tenantId,
-        endpointUrl: adminSession.endpointUrl,
+        tenantId: activeSession.tenantId,
+        endpointUrl: activeSession.endpointUrl,
         ...(orgStatus?.caCertPem ? { caCertPem: orgStatus.caCertPem } : {}),
         ...(orgStatus?.serverCertSha256 ? { serverCertSha256: orgStatus.serverCertSha256 } : {}),
         path: '/v1/admin/deployments/rollback',
@@ -308,7 +360,7 @@ export function CloudApprovalInboxSection({
       })
       if (res.statusCode === 401 || res.statusCode === 403) {
         onAdminSessionInvalidated()
-        setErrorMsg(t('cloudInboxSessionExpiredNote'))
+        setErrorMsg(t(canVerifyInContext ? 'cloudInboxVerifyInContextHint' : 'cloudInboxSessionExpiredNote'))
         return
       }
       if (res.statusCode !== 200) {
@@ -317,7 +369,9 @@ export function CloudApprovalInboxSection({
       setNotice(t('cloudActionSuccess'))
       await refresh(statusFilter)
     } catch (error) {
-      setErrorMsg(error instanceof Error ? error.message : t('cloudActionError'))
+      if (!await reconcileAfterUncertainWrite(req, error)) {
+        setErrorMsg(error instanceof Error ? error.message : t('cloudActionError'))
+      }
     } finally {
       setBusy(false)
     }
@@ -451,8 +505,17 @@ export function CloudApprovalInboxSection({
           {selectedRequest.status === 'pending' && (
             <div className={css.manualSection}>
               {(!isolated || !adminSession) && (
-                <div className={css.warningBox} data-testid="cloud-inbox-session-warning">
-                  <span>{!isolated ? t('cloudIsolationUnavailable') : t('cloudInboxSessionExpiredNote')}</span>
+                <div
+                  className={canVerifyInContext ? css.notice : css.warningBox}
+                  data-testid="cloud-inbox-session-warning"
+                >
+                  <span>
+                    {!isolated
+                      ? t('cloudIsolationUnavailable')
+                      : canVerifyInContext
+                        ? t('cloudInboxVerifyInContextHint')
+                        : t('cloudInboxSessionExpiredNote')}
+                  </span>
                 </div>
               )}
               <label className={css.field}>
@@ -460,13 +523,13 @@ export function CloudApprovalInboxSection({
                 <input
                   value={decisionReason}
                   onChange={e => setDecisionReason(e.target.value)}
-                  disabled={busy || !isolated || !adminSession}
+                  disabled={busy || !canActAsAdmin}
                 />
               </label>
               <div className={css.actions}>
                 <button
                   type="button"
-                  disabled={busy || !isolated || !adminSession}
+                  disabled={busy || !canActAsAdmin}
                   data-testid="cloud-inbox-approve-activate-btn"
                   onClick={() => void executeDecision(selectedRequest, 'approve', true)}
                 >
@@ -474,7 +537,7 @@ export function CloudApprovalInboxSection({
                 </button>
                 <button
                   type="button"
-                  disabled={busy || !isolated || !adminSession}
+                  disabled={busy || !canActAsAdmin}
                   data-testid="cloud-inbox-approve-only-btn"
                   onClick={() => void executeDecision(selectedRequest, 'approve', false)}
                 >
@@ -482,7 +545,7 @@ export function CloudApprovalInboxSection({
                 </button>
                 <button
                   type="button"
-                  disabled={busy || !isolated || !adminSession}
+                  disabled={busy || !canActAsAdmin}
                   data-testid="cloud-inbox-reject-btn"
                   onClick={() => void executeDecision(selectedRequest, 'reject', false)}
                 >
@@ -495,14 +558,23 @@ export function CloudApprovalInboxSection({
           {(selectedRequest.status === 'approved' || selectedRequest.status === 'activation_failed') && (
             <div className={css.manualSection}>
               {(!isolated || !adminSession) && (
-                <div className={css.warningBox} data-testid="cloud-inbox-session-warning">
-                  <span>{!isolated ? t('cloudIsolationUnavailable') : t('cloudInboxSessionExpiredNote')}</span>
+                <div
+                  className={canVerifyInContext ? css.notice : css.warningBox}
+                  data-testid="cloud-inbox-session-warning"
+                >
+                  <span>
+                    {!isolated
+                      ? t('cloudIsolationUnavailable')
+                      : canVerifyInContext
+                        ? t('cloudInboxVerifyInContextHint')
+                        : t('cloudInboxSessionExpiredNote')}
+                  </span>
                 </div>
               )}
               <div className={css.actions}>
                 <button
                   type="button"
-                  disabled={busy || !isolated || !adminSession}
+                  disabled={busy || !canActAsAdmin}
                   data-testid="cloud-inbox-activate-approved-btn"
                   onClick={() => void executeActivateApproved(selectedRequest)}
                 >
@@ -516,7 +588,7 @@ export function CloudApprovalInboxSection({
             <div className={css.actions}>
               <button
                 type="button"
-                disabled={busy || !isolated || !adminSession}
+                disabled={busy || !canActAsAdmin}
                 data-testid="cloud-inbox-rollback-btn"
                 onClick={() => void executeRollback(selectedRequest)}
               >

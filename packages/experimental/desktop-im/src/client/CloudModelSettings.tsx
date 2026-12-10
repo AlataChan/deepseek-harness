@@ -1,7 +1,7 @@
 /** Registered administrator controls for the resident's official DeepSeek model. */
 import { useState } from 'react'
 import type { ImLocaleKey } from './locales.ts'
-import type { NativeAdminBrokerClient, SavedLinuxConnection } from './native-broker.ts'
+import type { NativeAdminBrokerClient, RedactedAdminSessionClient, SavedLinuxConnection } from './native-broker.ts'
 import css from './ImSettings.module.css'
 
 type Translate = (key: ImLocaleKey) => string
@@ -24,10 +24,11 @@ function failureText(error: unknown, t: Translate): string {
  * @param props - Authenticated organization, advertised model routes and native broker.
  * @returns Administrator model configuration controls.
  */
-export function CloudModelSettings({ connection, routes, broker, t, busy, run, onSuccess }: {
+export function CloudModelSettings({ connection, routes, broker, ensureAdminSession, t, busy, run, onSuccess }: {
   connection: SavedLinuxConnection
   routes: readonly { provider: string; model: string }[]
   broker: NativeAdminBrokerClient
+  ensureAdminSession?: (() => Promise<RedactedAdminSessionClient | null>) | undefined
   t: Translate
   busy: boolean
   run: (work: () => Promise<void>) => Promise<void>
@@ -38,6 +39,10 @@ export function CloudModelSettings({ connection, routes, broker, t, busy, run, o
   const model = models.includes(selected) ? selected : models[0]
   const execute = (action: 'configure' | 'test') => run(async () => {
     if (!model) throw new Error(t('cloudModelUnsupported'))
+    if (ensureAdminSession) {
+      const session = await ensureAdminSession()
+      if (!session) throw new Error(t('cloudModelSignIn'))
+    }
     try {
       await broker.cloudModel({ action, model, connection })
     } catch (error) {
