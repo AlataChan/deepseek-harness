@@ -1,9 +1,12 @@
-//! First-device setup across a pinned SSH connection. Cloud SSH identity files
-//! authenticate transport only. Device proof requires a Secure Enclave signature.
+//! First-device setup and resilient saved-connection recovery across a pinned SSH transport.
+//! Cloud SSH identity files authenticate transport only. Device proof requires a Secure Enclave signature.
 use super::*;
+#[path = "cloud_feishu.rs"]
+pub mod cloud_feishu;
 #[path = "cloud_model.rs"]
 pub mod cloud_model;
 use std::net::{TcpListener, TcpStream};
+use std::time::Instant;
 
 const REMOTE_STATUS: &str = r#"set -e
 test "$(/usr/bin/uname -s)" = Linux
@@ -46,13 +49,65 @@ else
   echo new
 fi"#;
 
+/// Bounded exponential retry backoff schedule in seconds for transient connection failures.
+const RECONNECT_BACKOFF_SECS: &[u64] = &[2, 4, 8, 16, 30, 60];
+
 /// Select an existing local organization by its transport trust settings.
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SavedLinuxArgs {
-    tenant_id: String,
-    endpoint_url: String,
-    server_cert_sha256: String,
+    pub tenant_id: String,
+    pub endpoint_url: String,
+    pub server_cert_sha256: String,
+}
+
+/// Request live or cached saved-Linux connection status, optionally triggering an immediate reconnect.
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SavedLinuxStatusArgs {
+    #[serde(default)]
+    pub connection: Option<SavedLinuxArgs>,
+    #[serde(default)]
+    pub reconnect: Option<bool>,
+}
+
+/// Explicit, redacted transport and trust state of a saved Linux connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SavedLinuxConnectionState {
+    Connected,
+    Reconnecting,
+    ServiceUnavailable,
+    Disconnected,
+    DeviceRevoked,
+    TrustChanged,
+    KeyUnavailable,
+}
+
+/// Redacted live status of a saved Linux connection, keeping transport health and admin session independent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SavedLinuxConnectionStatus {
+    pub tenant_id: String,
+    pub organization_name: String,
+    pub endpoint_url: String,
+    pub server_cert_sha256: String,
+    pub first_admin_member_id: String,
+    pub host: String,
+    pub port: u16,
+    pub ssh_user: String,
+    pub key_name: String,
+    pub state: SavedLinuxConnectionState,
+    pub reason_code: Option<String>,
+    pub recovery_action: Option<String>,
+    pub disconnected: bool,
+    pub tunnel_alive: bool,
+    pub service_reachable: bool,
+    pub admin_session_active: bool,
+    pub admin_session_expires_at: Option<String>,
+    pub in_flight: bool,
+    pub next_retry_in_ms: Option<u64>,
+    pub last_checked_at_ms: Option<u64>,
 }
 
 /// A connection uses the identity returned by the native file chooser.
@@ -86,6 +141,14 @@ impl BootstrapTarget {
     pub(crate) fn destination(&self) -> String {
         format!("{}@{}", self.ssh_user, self.host)
     }
+
+    fn key_name(&self) -> String {
+        self.identity
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned()
+    }
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -109,17 +172,208 @@ impl Drop for Tunnel {
 }
 
 #[derive(Default)]
+struct SlotRuntime {
+    in_flight: bool,
+    disconnect_gen: u64,
+    consecutive_failures: u32,
+    next_retry_at: Option<Instant>,
+    last_status: Option<SavedLinuxConnectionStatus>,
+}
+
+#[derive(Default)]
+struct ConnectionSlot {
+    runtime: Mutex<SlotRuntime>,
+    done: Condvar,
+}
+
+trait SavedConnectionDriver: Send + Sync {
+    fn validate_identity(&self, path: &Path) -> Result<(), String>;
+    fn verify_host_key(&self, broker: &AdminBroker, host: &str, port: u16) -> Result<(), String>;
+    fn tunnel_is_alive(&self, broker: &AdminBroker, key: &str) -> Result<bool, String>;
+    fn open_tunnel(
+        &self,
+        broker: &AdminBroker,
+        key: &str,
+        target: &BootstrapTarget,
+        remote_port: u16,
+        saved: &Value,
+    ) -> Result<String, String>;
+    fn drop_tunnel(&self, broker: &AdminBroker, key: &str);
+    fn pinned_post(
+        &self,
+        broker: &AdminBroker,
+        endpoint_url: &str,
+        path: &str,
+        ca_cert_pem: &str,
+        server_cert_sha256: &str,
+        authorization: Option<&str>,
+        body: &Value,
+    ) -> Result<AdminBrokerApiResponse, String>;
+}
+
+struct SystemSavedConnectionDriver;
+
+impl SavedConnectionDriver for SystemSavedConnectionDriver {
+    fn validate_identity(&self, path: &Path) -> Result<(), String> {
+        validate_identity_file(path)
+    }
+
+    fn verify_host_key(&self, broker: &AdminBroker, host: &str, port: u16) -> Result<(), String> {
+        broker.assert_host_key_pinned_and_matching(host, port)
+    }
+
+    fn tunnel_is_alive(&self, broker: &AdminBroker, key: &str) -> Result<bool, String> {
+        let mut tunnels = locked(&broker.bootstrap.tunnels)?;
+        let alive = match tunnels.get_mut(key) {
+            Some(tunnel) => match tunnel.0.try_wait() {
+                Ok(None) => true,
+                Ok(Some(_)) | Err(_) => false,
+            },
+            None => false,
+        };
+        if !alive {
+            tunnels.remove(key);
+        }
+        Ok(alive)
+    }
+
+    fn open_tunnel(
+        &self,
+        broker: &AdminBroker,
+        key: &str,
+        target: &BootstrapTarget,
+        remote_port: u16,
+        saved: &Value,
+    ) -> Result<String, String> {
+        let port = saved["connection"]["service"]["endpointUrl"]
+            .as_str()
+            .and_then(|value| tauri::Url::parse(value).ok())
+            .and_then(|url| url.port())
+            .unwrap_or(0);
+        let child = broker.bootstrap_tunnel(target, remote_port, port)?;
+        let endpoint = child.1.clone();
+        locked(&broker.bootstrap.tunnels)?.insert(key.to_owned(), child);
+        Ok(endpoint)
+    }
+
+    fn drop_tunnel(&self, broker: &AdminBroker, key: &str) {
+        if let Ok(mut tunnels) = broker.bootstrap.tunnels.lock() {
+            tunnels.remove(key);
+        }
+    }
+
+    fn pinned_post(
+        &self,
+        broker: &AdminBroker,
+        endpoint_url: &str,
+        path: &str,
+        ca_cert_pem: &str,
+        server_cert_sha256: &str,
+        authorization: Option<&str>,
+        body: &Value,
+    ) -> Result<AdminBrokerApiResponse, String> {
+        broker.tls13_pinned_post(
+            endpoint_url,
+            path,
+            ca_cert_pem,
+            server_cert_sha256,
+            authorization,
+            body,
+        )
+    }
+}
+
 pub(super) struct BootstrapState {
     keys: Mutex<HashMap<String, PathBuf>>,
     targets: Mutex<HashMap<String, BootstrapTarget>>,
     tunnels: Mutex<HashMap<String, Tunnel>>,
     enrollment_lock: Mutex<()>,
+    slots: Mutex<HashMap<String, Arc<ConnectionSlot>>>,
+    monitor_wake: Arc<(Mutex<u64>, Condvar)>,
+    driver: Mutex<Arc<dyn SavedConnectionDriver>>,
+}
+
+impl Default for BootstrapState {
+    fn default() -> Self {
+        Self {
+            keys: Mutex::new(HashMap::new()),
+            targets: Mutex::new(HashMap::new()),
+            tunnels: Mutex::new(HashMap::new()),
+            enrollment_lock: Mutex::new(()),
+            slots: Mutex::new(HashMap::new()),
+            monitor_wake: Arc::new((Mutex::new(0), Condvar::new())),
+            driver: Mutex::new(Arc::new(SystemSavedConnectionDriver)),
+        }
+    }
 }
 
 fn locked<T>(value: &Mutex<T>) -> Result<std::sync::MutexGuard<'_, T>, String> {
     value
         .lock()
         .map_err(|_| "Native onboarding state unavailable".into())
+}
+
+fn backoff_for_failures(failures: u32) -> Duration {
+    if failures == 0 {
+        return Duration::from_secs(0);
+    }
+    let index = (failures.saturating_sub(1) as usize).min(RECONNECT_BACKOFF_SECS.len() - 1);
+    Duration::from_secs(RECONNECT_BACKOFF_SECS[index])
+}
+
+fn validate_identity_file(path: &Path) -> Result<(), String> {
+    if !path.is_absolute() {
+        return Err("SSH_IDENTITY_MISSING: saved SSH key path is invalid".into());
+    }
+    let info = fs::metadata(path).map_err(|err| {
+        if err.kind() == std::io::ErrorKind::NotFound {
+            "SSH_IDENTITY_MISSING: saved SSH key file was not found".to_owned()
+        } else {
+            format!("SSH_IDENTITY_UNREADABLE: {err}")
+        }
+    })?;
+    if !info.is_file() {
+        return Err("SSH_IDENTITY_MISSING: saved SSH key path is not a regular file".into());
+    }
+    #[cfg(unix)]
+    if info.permissions().mode() & 0o077 != 0 {
+        return Err(
+            "SSH_IDENTITY_PERMISSIONS: choose a private SSH identity readable only by your account (0600)"
+                .into(),
+        );
+    }
+    fs::File::open(path).map_err(|err| format!("SSH_IDENTITY_UNREADABLE: {err}"))?;
+    Ok(())
+}
+
+fn is_trust_error(error: &str) -> bool {
+    error.contains("TLS_PIN_MISMATCH")
+        || error.contains("HOST_KEY_MISMATCH")
+        || error.contains("HOST_KEY_UNTRUSTED")
+        || error.contains("HTTPS_ORGANIZATION_MISMATCH")
+        || error.contains("UNABLE_TO_VERIFY")
+        || error.contains("DEPTH_ZERO_SELF_SIGNED_CERT")
+        || error.contains("SELF_SIGNED_CERT")
+        || error.contains("CERT_HAS_EXPIRED")
+        || error.contains("ERR_TLS_CERT_ALTNAME_INVALID")
+}
+
+fn is_timeout_error(error: &str) -> bool {
+    error.contains("TLS_TIMEOUT") || error.contains("SSH_TUNNEL_TIMEOUT") || error.contains("timed out")
+}
+
+fn extract_error_code(error: &str, fallback: &str) -> String {
+    let head = error.split(':').next().unwrap_or(error).trim();
+    if !head.is_empty()
+        && head.len() <= 64
+        && head
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+    {
+        head.to_owned()
+    } else {
+        fallback.to_owned()
+    }
 }
 
 fn ssh_token(value: &str) -> Result<&str, String> {
@@ -161,7 +415,8 @@ fn take_native_string(ptr: *mut libc::c_char) -> Option<String> {
 pub(super) fn pick_offline_linux_package() -> Result<PathBuf, String> {
     #[cfg(target_os = "macos")]
     {
-        take_native_string(unsafe { dsh_choose_bootstrap_file(1) }).map(PathBuf::from)
+        take_native_string(unsafe { dsh_choose_bootstrap_file(1) })
+            .map(PathBuf::from)
             .ok_or_else(|| "LINUX_PACKAGE_SELECTION_CANCELLED".into())
     }
     #[cfg(not(target_os = "macos"))]
@@ -250,7 +505,100 @@ fn write_record(path: &Path, value: &Value) -> Result<(), String> {
     out.map_err(|e| format!("DEVICE_STORAGE_ERROR: {e}"))
 }
 
+struct ProbeOutcome {
+    status: SavedLinuxConnectionStatus,
+    retryable: bool,
+}
+
 impl AdminBroker {
+    fn connection_driver(&self) -> Arc<dyn SavedConnectionDriver> {
+        self.bootstrap
+            .driver
+            .lock()
+            .map(|guard| Arc::clone(&*guard))
+            .unwrap_or_else(|_| Arc::new(SystemSavedConnectionDriver))
+    }
+
+    #[cfg(test)]
+    fn set_saved_connection_driver(&self, driver: Arc<dyn SavedConnectionDriver>) {
+        if let Ok(mut guard) = self.bootstrap.driver.lock() {
+            *guard = driver;
+        }
+    }
+
+    fn connection_slot(&self, key: &str) -> Result<Arc<ConnectionSlot>, String> {
+        let mut slots = locked(&self.bootstrap.slots)?;
+        Ok(Arc::clone(
+            slots
+                .entry(key.to_owned())
+                .or_insert_with(|| Arc::new(ConnectionSlot::default())),
+        ))
+    }
+
+    fn wake_connection_monitor(&self) {
+        let (lock, cvar) = &*self.bootstrap.monitor_wake;
+        if let Ok(mut seq) = lock.lock() {
+            *seq = seq.wrapping_add(1);
+            cvar.notify_all();
+        }
+    }
+
+    fn build_saved_status(
+        &self,
+        target: &BootstrapTarget,
+        service: &Service,
+        state: SavedLinuxConnectionState,
+        reason_code: Option<String>,
+        recovery_action: Option<String>,
+        disconnected: bool,
+        tunnel_alive: bool,
+        service_reachable: bool,
+        in_flight: bool,
+        next_retry_in_ms: Option<u64>,
+    ) -> SavedLinuxConnectionStatus {
+        let session = self.session_status(&service.tenant_id);
+        SavedLinuxConnectionStatus {
+            tenant_id: service.tenant_id.clone(),
+            organization_name: service.organization_name.clone(),
+            endpoint_url: service.endpoint_url.clone(),
+            server_cert_sha256: service.server_cert_sha256.clone(),
+            first_admin_member_id: service.first_admin_member_id.clone(),
+            host: target.host.clone(),
+            port: target.port,
+            ssh_user: target.ssh_user.clone(),
+            key_name: target.key_name(),
+            state,
+            reason_code,
+            recovery_action,
+            disconnected,
+            tunnel_alive,
+            service_reachable,
+            admin_session_active: session.is_some(),
+            admin_session_expires_at: session.map(|s| s.expires_at),
+            in_flight,
+            next_retry_in_ms,
+            last_checked_at_ms: Some(now_unix_ms()),
+        }
+    }
+
+    fn refresh_status_overlay(
+        &self,
+        mut status: SavedLinuxConnectionStatus,
+        in_flight: bool,
+        next_retry_at: Option<Instant>,
+    ) -> SavedLinuxConnectionStatus {
+        let session = self.session_status(&status.tenant_id);
+        status.admin_session_active = session.is_some();
+        status.admin_session_expires_at = session.map(|s| s.expires_at);
+        status.in_flight = in_flight;
+        status.next_retry_in_ms = next_retry_at.map(|instant| {
+            instant
+                .saturating_duration_since(Instant::now())
+                .as_millis() as u64
+        });
+        status
+    }
+
     /// Choose the transport key in a native dialog. The WebView receives an opaque reference.
     pub fn pick_bootstrap_identity(&self) -> Result<Value, String> {
         self.require_isolated()?;
@@ -261,10 +609,7 @@ impl AdminBroker {
                 return Ok(Value::Null);
             };
             let path = fs::canonicalize(selected).map_err(|e| e.to_string())?;
-            let info = path.metadata().map_err(|e| e.to_string())?;
-            if !info.is_file() || info.permissions().mode() & 0o077 != 0 {
-                return Err("SSH_IDENTITY_PERMISSIONS: choose a private SSH identity readable only by your account (0600)".into());
-            }
+            validate_identity_file(&path)?;
             let key_id = Uuid::new_v4().to_string();
             let name = path
                 .file_name()
@@ -325,7 +670,7 @@ impl AdminBroker {
                 "-o",
                 "ConnectTimeout=10",
                 "-o",
-                "ServerAliveInterval=15",
+                "ServerAliveInterval=10",
                 "-o",
                 "ServerAliveCountMax=2",
             ])
@@ -385,7 +730,7 @@ impl AdminBroker {
             .spawn()
             .map_err(|e| e.to_string())?;
         let mut tunnel = Tunnel(child, format!("https://{addr}"));
-        let start = std::time::Instant::now();
+        let start = Instant::now();
         loop {
             if tunnel.0.try_wait().map_err(|e| e.to_string())?.is_some() {
                 return Err(
@@ -441,74 +786,804 @@ impl AdminBroker {
         Ok(endpoint)
     }
 
-    /// Keep saved SSH forwarding available across sleep, network changes and offline startup.
+    fn probe_saved_connection_unlocked(
+        &self,
+        path: &Path,
+        key: &str,
+    ) -> Result<ProbeOutcome, String> {
+        let driver = self.connection_driver();
+        let saved = read_record(path)?;
+        let target: BootstrapTarget =
+            serde_json::from_value(saved["connection"].clone()).map_err(|e| e.to_string())?;
+        let service = target
+            .service
+            .as_ref()
+            .ok_or_else(|| "Missing saved endpoint".to_owned())?;
+        if self.record_path(service) != path {
+            return Err("Invalid saved connection".into());
+        }
+
+        if saved["disconnected"] == true {
+            driver.drop_tunnel(self, key);
+            self.clear_session(Some(&service.tenant_id));
+            return Ok(ProbeOutcome {
+                status: self.build_saved_status(
+                    &target,
+                    service,
+                    SavedLinuxConnectionState::Disconnected,
+                    Some("SAVED_CONNECTION_DISCONNECTED".into()),
+                    Some("reconnect".into()),
+                    true,
+                    false,
+                    false,
+                    false,
+                    None,
+                ),
+                retryable: false,
+            });
+        }
+
+        let uses_ssh = target.remote_port.is_some();
+        if uses_ssh {
+            if let Err(err) = driver.validate_identity(&target.identity) {
+                if !driver.tunnel_is_alive(self, key).unwrap_or(false) {
+                    driver.drop_tunnel(self, key);
+                }
+                return Ok(ProbeOutcome {
+                    status: self.build_saved_status(
+                        &target,
+                        service,
+                        SavedLinuxConnectionState::KeyUnavailable,
+                        Some(extract_error_code(&err, "SSH_IDENTITY_UNAVAILABLE")),
+                        Some("update_key".into()),
+                        false,
+                        false,
+                        false,
+                        false,
+                        None,
+                    ),
+                    retryable: false,
+                });
+            }
+        }
+
+        let mut tunnel_alive = if uses_ssh {
+            driver.tunnel_is_alive(self, key).unwrap_or(false)
+        } else {
+            false
+        };
+
+        if let Some(remote_port) = target.remote_port {
+            if !tunnel_alive {
+                if let Err(err) = driver.verify_host_key(self, &target.host, target.port) {
+                    driver.drop_tunnel(self, key);
+                    if is_trust_error(&err) {
+                        self.clear_session(Some(&service.tenant_id));
+                        return Ok(ProbeOutcome {
+                            status: self.build_saved_status(
+                                &target,
+                                service,
+                                SavedLinuxConnectionState::TrustChanged,
+                                Some(extract_error_code(&err, "HOST_KEY_MISMATCH")),
+                                Some("reverify_trust".into()),
+                                false,
+                                false,
+                                false,
+                                false,
+                                None,
+                            ),
+                            retryable: false,
+                        });
+                    }
+                    return Ok(ProbeOutcome {
+                        status: self.build_saved_status(
+                            &target,
+                            service,
+                            SavedLinuxConnectionState::Reconnecting,
+                            Some(extract_error_code(&err, "SSH_HOST_PROBE_FAILED")),
+                            Some("reconnect".into()),
+                            false,
+                            false,
+                            false,
+                            false,
+                            None,
+                        ),
+                        retryable: true,
+                    });
+                }
+
+                if let Err(err) = driver.open_tunnel(self, key, &target, remote_port, &saved) {
+                    driver.drop_tunnel(self, key);
+                    if is_trust_error(&err) {
+                        self.clear_session(Some(&service.tenant_id));
+                        return Ok(ProbeOutcome {
+                            status: self.build_saved_status(
+                                &target,
+                                service,
+                                SavedLinuxConnectionState::TrustChanged,
+                                Some(extract_error_code(&err, "HOST_KEY_MISMATCH")),
+                                Some("reverify_trust".into()),
+                                false,
+                                false,
+                                false,
+                                false,
+                                None,
+                            ),
+                            retryable: false,
+                        });
+                    }
+                    let err_lower = err.to_ascii_lowercase();
+                    if err.contains("SSH_IDENTITY") || err_lower.contains("permission denied (publickey") {
+                        return Ok(ProbeOutcome {
+                            status: self.build_saved_status(
+                                &target,
+                                service,
+                                SavedLinuxConnectionState::KeyUnavailable,
+                                Some(extract_error_code(&err, "SSH_IDENTITY_UNAVAILABLE")),
+                                Some("update_key".into()),
+                                false,
+                                false,
+                                false,
+                                false,
+                                None,
+                            ),
+                            retryable: false,
+                        });
+                    }
+                    return Ok(ProbeOutcome {
+                        status: self.build_saved_status(
+                            &target,
+                            service,
+                            SavedLinuxConnectionState::Reconnecting,
+                            Some(extract_error_code(&err, "SSH_TUNNEL_FAILED")),
+                            Some("reconnect".into()),
+                            false,
+                            false,
+                            false,
+                            false,
+                            None,
+                        ),
+                        retryable: true,
+                    });
+                }
+                tunnel_alive = true;
+            }
+        }
+
+        let classify_transport_failure = |err: &str| -> ProbeOutcome {
+            if is_trust_error(err) {
+                driver.drop_tunnel(self, key);
+                self.clear_session(Some(&service.tenant_id));
+                return ProbeOutcome {
+                    status: self.build_saved_status(
+                        &target,
+                        service,
+                        SavedLinuxConnectionState::TrustChanged,
+                        Some(extract_error_code(err, "TLS_PIN_MISMATCH")),
+                        Some("reverify_trust".into()),
+                        false,
+                        false,
+                        false,
+                        false,
+                        None,
+                    ),
+                    retryable: false,
+                };
+            }
+            if uses_ssh && is_timeout_error(err) {
+                // Drop stalled half-open SSH tunnels (e.g. after macOS sleep/network switch).
+                driver.drop_tunnel(self, key);
+                return ProbeOutcome {
+                    status: self.build_saved_status(
+                        &target,
+                        service,
+                        SavedLinuxConnectionState::Reconnecting,
+                        Some("SSH_TUNNEL_STALLED".into()),
+                        Some("reconnect".into()),
+                        false,
+                        false,
+                        false,
+                        false,
+                        None,
+                    ),
+                    retryable: true,
+                };
+            }
+            let still_alive = if uses_ssh {
+                driver.tunnel_is_alive(self, key).unwrap_or(false)
+            } else {
+                false
+            };
+            if uses_ssh && !still_alive {
+                driver.drop_tunnel(self, key);
+                return ProbeOutcome {
+                    status: self.build_saved_status(
+                        &target,
+                        service,
+                        SavedLinuxConnectionState::Reconnecting,
+                        Some("SSH_TUNNEL_DROPPED".into()),
+                        Some("reconnect".into()),
+                        false,
+                        false,
+                        false,
+                        false,
+                        None,
+                    ),
+                    retryable: true,
+                };
+            }
+            ProbeOutcome {
+                status: self.build_saved_status(
+                    &target,
+                    service,
+                    SavedLinuxConnectionState::ServiceUnavailable,
+                    Some("SERVICE_UNAVAILABLE".into()),
+                    Some("check_service".into()),
+                    false,
+                    still_alive,
+                    false,
+                    false,
+                    None,
+                ),
+                retryable: true,
+            }
+        };
+
+        let cap = match driver.pinned_post(
+            self,
+            &service.endpoint_url,
+            "/v1/admin/capabilities",
+            &service.ca_cert_pem,
+            &service.server_cert_sha256,
+            None,
+            &json!({}),
+        ) {
+            Ok(resp) => resp,
+            Err(err) => return Ok(classify_transport_failure(&err)),
+        };
+
+        if matches!(cap.status_code, 502 | 503 | 504) {
+            let still_alive = if uses_ssh {
+                driver.tunnel_is_alive(self, key).unwrap_or(tunnel_alive)
+            } else {
+                false
+            };
+            return Ok(ProbeOutcome {
+                status: self.build_saved_status(
+                    &target,
+                    service,
+                    SavedLinuxConnectionState::ServiceUnavailable,
+                    Some("SERVICE_UNAVAILABLE".into()),
+                    Some("check_service".into()),
+                    false,
+                    still_alive,
+                    false,
+                    false,
+                    None,
+                ),
+                retryable: true,
+            });
+        }
+        if cap.status_code != 200
+            || cap.body["capabilities"]["tenantId"] != service.tenant_id
+            || cap.body["organizationName"] != service.organization_name
+        {
+            driver.drop_tunnel(self, key);
+            self.clear_session(Some(&service.tenant_id));
+            return Ok(ProbeOutcome {
+                status: self.build_saved_status(
+                    &target,
+                    service,
+                    SavedLinuxConnectionState::TrustChanged,
+                    Some("HTTPS_ORGANIZATION_MISMATCH".into()),
+                    Some("reverify_trust".into()),
+                    false,
+                    false,
+                    false,
+                    false,
+                    None,
+                ),
+                retryable: false,
+            });
+        }
+
+        let token = saved["enrollment"]["deviceToken"]
+            .as_str()
+            .or(saved["pending"]["deviceToken"].as_str());
+        let Some(token) = token else {
+            self.clear_session(Some(&service.tenant_id));
+            return Ok(ProbeOutcome {
+                status: self.build_saved_status(
+                    &target,
+                    service,
+                    SavedLinuxConnectionState::DeviceRevoked,
+                    Some("DEVICE_NOT_ENROLLED".into()),
+                    Some("reenroll".into()),
+                    false,
+                    tunnel_alive,
+                    true,
+                    false,
+                    None,
+                ),
+                retryable: false,
+            });
+        };
+
+        let org_status = match driver.pinned_post(
+            self,
+            &service.endpoint_url,
+            "/v1/org/status",
+            &service.ca_cert_pem,
+            &service.server_cert_sha256,
+            Some(&format!("Bearer {token}")),
+            &json!({}),
+        ) {
+            Ok(resp) => resp,
+            Err(err) => return Ok(classify_transport_failure(&err)),
+        };
+
+        if org_status.status_code >= 500 {
+            let still_alive = if uses_ssh {
+                driver.tunnel_is_alive(self, key).unwrap_or(tunnel_alive)
+            } else {
+                false
+            };
+            return Ok(ProbeOutcome {
+                status: self.build_saved_status(
+                    &target,
+                    service,
+                    SavedLinuxConnectionState::ServiceUnavailable,
+                    Some("SERVICE_UNAVAILABLE".into()),
+                    Some("check_service".into()),
+                    false,
+                    still_alive,
+                    false,
+                    false,
+                    None,
+                ),
+                retryable: true,
+            });
+        }
+
+        let expected_device = org_status.body["deviceId"] == saved["enrollment"]["device"]["deviceId"]
+            || org_status.body["deviceId"] == saved["pending"]["deviceId"];
+        let active_device = org_status.status_code == 200
+            && org_status.body["memberId"] == service.first_admin_member_id
+            && org_status.body["tenantId"] == service.tenant_id
+            && org_status.body["isHostAdmin"] == true
+            && expected_device;
+
+        if !active_device {
+            self.clear_session(Some(&service.tenant_id));
+            let reason = org_status
+                .body
+                .get("code")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("DEVICE_REVOKED")
+                .to_owned();
+            return Ok(ProbeOutcome {
+                status: self.build_saved_status(
+                    &target,
+                    service,
+                    SavedLinuxConnectionState::DeviceRevoked,
+                    Some(reason),
+                    Some("reenroll".into()),
+                    false,
+                    tunnel_alive,
+                    true,
+                    false,
+                    None,
+                ),
+                retryable: false,
+            });
+        }
+
+        Ok(ProbeOutcome {
+            status: self.build_saved_status(
+                &target,
+                service,
+                SavedLinuxConnectionState::Connected,
+                None,
+                None,
+                false,
+                tunnel_alive,
+                true,
+                false,
+                None,
+            ),
+            retryable: false,
+        })
+    }
+
+    /// Run at most one in-flight restore/health check per saved connection path.
+    fn restore_saved_connection_single_flight(
+        &self,
+        path: &Path,
+        force_now: bool,
+    ) -> Result<SavedLinuxConnectionStatus, String> {
+        let key = path.to_string_lossy().into_owned();
+        let slot = self.connection_slot(&key)?;
+
+        let start_gen = {
+            let mut rt = locked(&slot.runtime)?;
+            while rt.in_flight {
+                rt = slot
+                    .done
+                    .wait(rt)
+                    .map_err(|_| "Native onboarding state unavailable".to_owned())?;
+                if let Some(status) = rt.last_status.clone() {
+                    return Ok(self.refresh_status_overlay(status, false, rt.next_retry_at));
+                }
+            }
+            if !force_now {
+                if let Some(last) = rt.last_status.as_ref() {
+                    match last.state {
+                        SavedLinuxConnectionState::Disconnected
+                        | SavedLinuxConnectionState::DeviceRevoked
+                        | SavedLinuxConnectionState::TrustChanged
+                        | SavedLinuxConnectionState::KeyUnavailable => {
+                            return Ok(self.refresh_status_overlay(
+                                last.clone(),
+                                false,
+                                rt.next_retry_at,
+                            ));
+                        }
+                        SavedLinuxConnectionState::Reconnecting
+                        | SavedLinuxConnectionState::ServiceUnavailable => {
+                            if let Some(next_at) = rt.next_retry_at {
+                                if Instant::now() < next_at {
+                                    return Ok(self.refresh_status_overlay(
+                                        last.clone(),
+                                        false,
+                                        Some(next_at),
+                                    ));
+                                }
+                            }
+                        }
+                        SavedLinuxConnectionState::Connected => {}
+                    }
+                }
+            }
+            rt.in_flight = true;
+            rt.disconnect_gen
+        };
+
+        struct InFlightReset<'a> {
+            slot: &'a ConnectionSlot,
+            armed: bool,
+        }
+        impl Drop for InFlightReset<'_> {
+            fn drop(&mut self) {
+                if self.armed {
+                    if let Ok(mut rt) = self.slot.runtime.lock() {
+                        rt.in_flight = false;
+                        self.slot.done.notify_all();
+                    }
+                }
+            }
+        }
+        let mut reset_guard = InFlightReset {
+            slot: &slot,
+            armed: true,
+        };
+
+        let result = self.probe_saved_connection_unlocked(path, &key);
+
+        let mut rt = locked(&slot.runtime)?;
+        rt.in_flight = false;
+        reset_guard.armed = false;
+
+        match result {
+            Ok(outcome) => {
+                // Guard against a manual disconnect racing with an in-flight restore.
+                let raced_disconnect = rt.disconnect_gen != start_gen
+                    || read_record(path).is_ok_and(|rec| rec["disconnected"] == true);
+                if raced_disconnect && outcome.status.state != SavedLinuxConnectionState::Disconnected {
+                    self.connection_driver().drop_tunnel(self, &key);
+                    self.clear_session(Some(&outcome.status.tenant_id));
+                    let mut disconnected_status = outcome.status;
+                    disconnected_status.state = SavedLinuxConnectionState::Disconnected;
+                    disconnected_status.reason_code = Some("SAVED_CONNECTION_DISCONNECTED".into());
+                    disconnected_status.recovery_action = Some("reconnect".into());
+                    disconnected_status.disconnected = true;
+                    disconnected_status.tunnel_alive = false;
+                    disconnected_status.service_reachable = false;
+                    disconnected_status.admin_session_active = false;
+                    disconnected_status.admin_session_expires_at = None;
+                    disconnected_status.next_retry_in_ms = None;
+                    rt.consecutive_failures = 0;
+                    rt.next_retry_at = None;
+                    rt.last_status = Some(disconnected_status.clone());
+                    slot.done.notify_all();
+                    return Ok(disconnected_status);
+                }
+
+                if outcome.retryable {
+                    rt.consecutive_failures = rt.consecutive_failures.saturating_add(1);
+                    let delay = backoff_for_failures(rt.consecutive_failures);
+                    let next_at = Instant::now() + delay;
+                    rt.next_retry_at = Some(next_at);
+                    let mut status = outcome.status;
+                    status.next_retry_in_ms = Some(delay.as_millis() as u64);
+                    rt.last_status = Some(status.clone());
+                    slot.done.notify_all();
+                    Ok(status)
+                } else {
+                    rt.consecutive_failures = 0;
+                    rt.next_retry_at = None;
+                    let status = outcome.status;
+                    rt.last_status = Some(status.clone());
+                    slot.done.notify_all();
+                    Ok(status)
+                }
+            }
+            Err(err) => {
+                slot.done.notify_all();
+                Err(err)
+            }
+        }
+    }
+
+    fn next_monitor_wait_duration(&self) -> Duration {
+        let default_wait = Duration::from_secs(10);
+        let Ok(slots) = self.bootstrap.slots.lock() else {
+            return default_wait;
+        };
+        let now = Instant::now();
+        let mut earliest = default_wait;
+        for slot in slots.values() {
+            if let Ok(rt) = slot.runtime.lock() {
+                if let Some(next_at) = rt.next_retry_at {
+                    let remaining = next_at.saturating_duration_since(now);
+                    if remaining < earliest {
+                        earliest = remaining.max(Duration::from_millis(250));
+                    }
+                }
+            }
+        }
+        earliest
+    }
+
+    /// Keep saved SSH forwarding and reachability monitored across sleep, network changes, and offline startup.
     pub fn monitor_registered_connections(self: &Arc<Self>) {
         let owner = Arc::downgrade(self);
         thread::spawn(move || {
-            let interval = Duration::from_secs(10);
-            let mut delay = interval;
+            let mut last_seq = 0u64;
             while let Some(broker) = owner.upgrade() {
-                let restored = broker.restore_registered_connections();
+                let _ = broker.restore_registered_connections();
+                let wait = broker.next_monitor_wait_duration();
+                let wake = Arc::clone(&broker.bootstrap.monitor_wake);
                 drop(broker);
-                thread::sleep(delay);
-                delay = if restored {
-                    interval
-                } else {
-                    (delay * 2).min(Duration::from_secs(60))
+                let (lock, cvar) = &*wake;
+                if let Ok(guard) = lock.lock() {
+                    if *guard == last_seq {
+                        let (guard, _) = cvar
+                            .wait_timeout(guard, wait)
+                            .unwrap_or_else(|e| e.into_inner());
+                        last_seq = *guard;
+                    } else {
+                        last_seq = *guard;
+                    }
                 };
             }
         });
     }
 
     fn restore_registered_connections(&self) -> bool {
-        let Ok(_restore_guard) = locked(&self.bootstrap.enrollment_lock) else {
-            return false;
-        };
         let Ok(entries) = fs::read_dir(&self.broker_dir) else {
             return false;
         };
-        let mut restored = true;
+        let mut all_healthy = true;
         for entry in entries.flatten() {
             let name = entry.file_name();
             let name = name.to_string_lossy();
             if !name.starts_with("device-") || !name.ends_with(".json") {
                 continue;
             }
-            if let Err(error) = self.restore_registered_connection(&entry.path()) {
-                restored = false;
-                eprintln!("Octopus Linux connection needs attention: {error}");
+            match self.restore_saved_connection_single_flight(&entry.path(), false) {
+                Ok(status) => {
+                    if matches!(
+                        status.state,
+                        SavedLinuxConnectionState::Reconnecting
+                            | SavedLinuxConnectionState::ServiceUnavailable
+                    ) {
+                        all_healthy = false;
+                    }
+                }
+                Err(error) => {
+                    all_healthy = false;
+                    eprintln!("Octopus Linux connection needs attention: {error}");
+                }
             }
         }
-        restored
+        all_healthy
     }
 
-    fn restore_registered_connection(&self, path: &Path) -> Result<(), String> {
-        if let Some(tunnel) =
-            locked(&self.bootstrap.tunnels)?.get_mut(path.to_string_lossy().as_ref())
-        {
-            if tunnel.0.try_wait().map_err(|e| e.to_string())?.is_none() {
-                return Ok(());
+    fn primary_saved_linux_record(&self) -> Result<Option<(PathBuf, Value, BootstrapTarget)>, String> {
+        let mut fallback: Option<(PathBuf, Value, BootstrapTarget)> = None;
+        for entry in fs::read_dir(&self.broker_dir).map_err(|e| e.to_string())? {
+            let entry = entry.map_err(|e| e.to_string())?;
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if !name.starts_with("device-") || !name.ends_with(".json") {
+                continue;
+            }
+            let Ok(record) = read_record(&entry.path()) else {
+                continue;
+            };
+            let Some(settings) = record.get("connection") else {
+                continue;
+            };
+            let Ok(target) = serde_json::from_value::<BootstrapTarget>(settings.clone()) else {
+                continue;
+            };
+            let Some(service) = target.service.as_ref() else {
+                continue;
+            };
+            if self.record_path(service) != entry.path() {
+                continue;
+            }
+            if record["disconnected"] != true && record["enrollment"].is_object() {
+                return Ok(Some((entry.path(), record, target)));
+            }
+            if fallback.is_none() {
+                fallback = Some((entry.path(), record, target));
             }
         }
-        let saved = read_record(path)?;
-        if saved["disconnected"] == true {
-            return Ok(());
-        }
-        let target: BootstrapTarget =
-            serde_json::from_value(saved["connection"].clone()).map_err(|e| e.to_string())?;
-        let Some(remote_port) = target.remote_port else {
-            return Ok(());
+        Ok(fallback)
+    }
+
+    /// Return redacted live status for a saved Linux connection, optionally forcing an immediate reconnect.
+    pub fn saved_linux_status(
+        &self,
+        args: SavedLinuxStatusArgs,
+    ) -> Result<Option<SavedLinuxConnectionStatus>, String> {
+        let found = match args.connection {
+            Some(conn) => match self.saved_linux_record(&conn) {
+                Ok(item) => Some(item),
+                Err(err) if err == "SAVED_ADMIN_DEVICE_NOT_FOUND" => None,
+                Err(err) => return Err(err),
+            },
+            None => self.primary_saved_linux_record()?,
         };
-        let service = target.service.as_ref().ok_or("Missing saved endpoint")?;
-        if self.record_path(service) != path
-            || !target.identity.is_absolute()
-            || !target.identity.is_file()
-        {
-            return Err("Invalid saved connection".into());
+        let Some((path, record, target)) = found else {
+            return Ok(None);
+        };
+        let Some(service) = target.service.as_ref() else {
+            return Ok(None);
+        };
+        let key = path.to_string_lossy().into_owned();
+        if args.reconnect == Some(true) {
+            return self
+                .restore_saved_connection_single_flight(&path, true)
+                .map(Some);
         }
+
+        let slot = self.connection_slot(&key)?;
+        {
+            let rt = locked(&slot.runtime)?;
+            if rt.in_flight {
+                let status = rt.last_status.clone().unwrap_or_else(|| {
+                    self.build_saved_status(
+                        &target,
+                        service,
+                        SavedLinuxConnectionState::Reconnecting,
+                        Some("RECONNECTING".into()),
+                        Some("reconnect".into()),
+                        record["disconnected"] == true,
+                        false,
+                        false,
+                        true,
+                        None,
+                    )
+                });
+                return Ok(Some(self.refresh_status_overlay(status, true, rt.next_retry_at)));
+            }
+            if let Some(status) = rt.last_status.clone() {
+                let due = rt
+                    .next_retry_at
+                    .is_some_and(|instant| Instant::now() >= instant);
+                let next_at = rt.next_retry_at;
+                drop(rt);
+                if due {
+                    self.wake_connection_monitor();
+                }
+                return Ok(Some(self.refresh_status_overlay(status, false, next_at)));
+            }
+        }
+
+        // First status read on cold start before background monitor finishes: evaluate single-flight.
+        self.restore_saved_connection_single_flight(&path, false)
+            .map(Some)
+    }
+
+    /// Explicitly reconnect a saved Linux connection (clearing any prior manual disconnect and backoff).
+    pub fn reconnect_saved_linux(
+        &self,
+        args: SavedLinuxArgs,
+    ) -> Result<SavedLinuxConnectionStatus, String> {
+        let (path, mut record, _) = self.saved_linux_record(&args)?;
+        if record["disconnected"] == true {
+            record["disconnected"] = json!(false);
+            write_record(&path, &record)?;
+        }
+        let key = path.to_string_lossy().into_owned();
+        let slot = self.connection_slot(&key)?;
+        {
+            let mut rt = locked(&slot.runtime)?;
+            rt.consecutive_failures = 0;
+            rt.next_retry_at = None;
+        }
+        self.wake_connection_monitor();
+        self.restore_saved_connection_single_flight(&path, true)
+    }
+
+    /// Replace an inaccessible or insecure SSH identity file on a saved Linux connection via native file selection.
+    pub fn update_saved_linux_key(
+        &self,
+        args: SavedLinuxArgs,
+    ) -> Result<SavedLinuxConnectionStatus, String> {
+        self.require_isolated()?;
+        let (path, mut record, mut target) = self.saved_linux_record(&args)?;
+        #[cfg(target_os = "macos")]
+        let selected = take_native_string(unsafe { dsh_choose_bootstrap_file(0) })
+            .ok_or_else(|| "SSH_KEY_SELECTION_CANCELLED".to_owned())?;
+        #[cfg(not(target_os = "macos"))]
+        let selected: String = return Err("Native macOS file selection required".into());
+
+        let new_identity = fs::canonicalize(selected).map_err(|e| e.to_string())?;
+        validate_identity_file(&new_identity)?;
+        target.identity = new_identity;
+        record["connection"] = serde_json::to_value(&target).map_err(|e| e.to_string())?;
+        record["disconnected"] = json!(false);
+        write_record(&path, &record)?;
+
+        let key = path.to_string_lossy().into_owned();
+        self.connection_driver().drop_tunnel(self, &key);
+        let slot = self.connection_slot(&key)?;
+        {
+            let mut rt = locked(&slot.runtime)?;
+            rt.consecutive_failures = 0;
+            rt.next_retry_at = None;
+            rt.last_status = None;
+        }
+        self.wake_connection_monitor();
+        self.restore_saved_connection_single_flight(&path, true)
+    }
+
+    /// Upgrade an existing saved Linux server using the signed offline Linux package flow without re-entering host/key.
+    pub fn install_saved_linux(&self, args: SavedLinuxArgs) -> Result<(), String> {
+        self.require_isolated()?;
+        let _guard = locked(&self.bootstrap.enrollment_lock)?;
+        let (path, record, mut target) = self.saved_linux_record(&args)?;
+        if record["disconnected"] == true {
+            return Err("SAVED_CONNECTION_DISCONNECTED".into());
+        }
+        validate_identity_file(&target.identity)?;
         self.assert_host_key_pinned_and_matching(&target.host, target.port)?;
-        self.local_endpoint(&target, remote_port, service, &saved)?;
-        Ok(())
+        let service = target
+            .service
+            .clone()
+            .ok_or_else(|| "SAVED_ADMIN_DEVICE_NOT_FOUND".to_owned())?;
+        target.state = "installed".into();
+        target.install_organization = Some(service.organization_name.clone());
+        target.install_tenant = Some(service.tenant_id.clone());
+        let id = Uuid::new_v4().to_string();
+        locked(&self.bootstrap.targets)?.insert(id.clone(), target);
+        let result = self.install_discovered_linux(&id, &service.organization_name);
+        locked(&self.bootstrap.targets)?.remove(&id);
+        if result.is_ok() {
+            let key = path.to_string_lossy().into_owned();
+            if let Ok(slot) = self.connection_slot(&key) {
+                if let Ok(mut rt) = slot.runtime.lock() {
+                    rt.consecutive_failures = 0;
+                    rt.next_retry_at = None;
+                }
+            }
+            self.wake_connection_monitor();
+        }
+        result
     }
 
     /// Inspect service and Linux privilege with the selected connection, and verify HTTPS.
@@ -524,6 +1599,7 @@ impl AdminBroker {
             .get(&args.key_id)
             .cloned()
             .ok_or("Select the SSH key file again")?;
+        validate_identity_file(&identity)?;
         let id = Uuid::new_v4().to_string();
         let mut target = BootstrapTarget {
             host: args.host,
@@ -671,7 +1747,9 @@ impl AdminBroker {
             if let Some(service) = target.service.as_ref() {
                 if service.tenant_id == args.tenant_id
                     && service.endpoint_url == args.endpoint_url
-                    && service.server_cert_sha256 == args.server_cert_sha256
+                    && service
+                        .server_cert_sha256
+                        .eq_ignore_ascii_case(&args.server_cert_sha256)
                     && self.record_path(service) == entry.path()
                 {
                     return Ok((entry.path(), record, target));
@@ -684,17 +1762,44 @@ impl AdminBroker {
     /// Resume an enrolled device using its saved transport and a fresh native signing challenge.
     pub fn resume_saved_linux(&self, args: SavedLinuxArgs) -> Result<Value, String> {
         self.require_isolated()?;
-        let (_, record, mut target) = self.saved_linux_record(&args)?;
+        let (path, record, mut target) = self.saved_linux_record(&args)?;
         if record["disconnected"] == true {
             return Err("SAVED_CONNECTION_DISCONNECTED".into());
+        }
+        let status = self.restore_saved_connection_single_flight(&path, true)?;
+        match status.state {
+            SavedLinuxConnectionState::Connected => {}
+            SavedLinuxConnectionState::Disconnected => {
+                return Err("SAVED_CONNECTION_DISCONNECTED".into());
+            }
+            SavedLinuxConnectionState::KeyUnavailable => {
+                return Err(status
+                    .reason_code
+                    .unwrap_or_else(|| "SSH_IDENTITY_UNAVAILABLE".into()));
+            }
+            SavedLinuxConnectionState::TrustChanged => {
+                return Err(status
+                    .reason_code
+                    .unwrap_or_else(|| "TRUST_CHANGED".into()));
+            }
+            SavedLinuxConnectionState::DeviceRevoked => {
+                return Err(status
+                    .reason_code
+                    .unwrap_or_else(|| "DEVICE_REVOKED".into()));
+            }
+            SavedLinuxConnectionState::ServiceUnavailable => {
+                return Err("SERVICE_UNAVAILABLE".into());
+            }
+            SavedLinuxConnectionState::Reconnecting => {
+                return Err(status
+                    .reason_code
+                    .unwrap_or_else(|| "TRANSPORT_UNAVAILABLE".into()));
+            }
         }
         let service = target
             .service
             .as_ref()
             .ok_or("Missing saved organization")?;
-        if let Some(port) = target.remote_port {
-            self.local_endpoint(&target, port, service, &record)?;
-        }
         if !self.registered_device_matches(service, &record)? {
             return Err("DEVICE_REVOKED_OR_UNAVAILABLE".into());
         }
@@ -709,11 +1814,36 @@ impl AdminBroker {
     /// Remove transport forwarding and suspend automatic reconnect for a disconnected organization.
     pub fn disconnect_saved_linux(&self, args: SavedLinuxArgs) -> Result<(), String> {
         let _guard = locked(&self.bootstrap.enrollment_lock)?;
-        let (path, mut record, _) = self.saved_linux_record(&args)?;
+        let (path, mut record, target) = self.saved_linux_record(&args)?;
         record["disconnected"] = json!(true);
         write_record(&path, &record)?;
-        locked(&self.bootstrap.tunnels)?.remove(path.to_string_lossy().as_ref());
+
+        let key = path.to_string_lossy().into_owned();
+        self.connection_driver().drop_tunnel(self, &key);
         self.clear_session(Some(&args.tenant_id));
+
+        let slot = self.connection_slot(&key)?;
+        {
+            let mut rt = locked(&slot.runtime)?;
+            rt.disconnect_gen = rt.disconnect_gen.wrapping_add(1);
+            rt.consecutive_failures = 0;
+            rt.next_retry_at = None;
+            if let Some(service) = target.service.as_ref() {
+                rt.last_status = Some(self.build_saved_status(
+                    &target,
+                    service,
+                    SavedLinuxConnectionState::Disconnected,
+                    Some("SAVED_CONNECTION_DISCONNECTED".into()),
+                    Some("reconnect".into()),
+                    true,
+                    false,
+                    false,
+                    false,
+                    None,
+                ));
+            }
+        }
+        self.wake_connection_monitor();
         Ok(())
     }
 
@@ -901,6 +2031,26 @@ impl AdminBroker {
             self.clear_session(Some(&service.tenant_id));
             return Err(error);
         }
+        let key = record_path.to_string_lossy().into_owned();
+        if let Ok(slot) = self.connection_slot(&key) {
+            if let Ok(mut rt) = slot.runtime.lock() {
+                rt.consecutive_failures = 0;
+                rt.next_retry_at = None;
+                rt.last_status = Some(self.build_saved_status(
+                    &target,
+                    service,
+                    SavedLinuxConnectionState::Connected,
+                    None,
+                    None,
+                    false,
+                    target.remote_port.is_some(),
+                    true,
+                    false,
+                    None,
+                ));
+            }
+        }
+        self.wake_connection_monitor();
         Ok(
             json!({"session":result.session,"endpointUrl":service.endpoint_url,"caCertPem":service.ca_cert_pem,"serverCertSha256":service.server_cert_sha256,"enrollment":record["enrollment"]}),
         )
@@ -910,6 +2060,452 @@ impl AdminBroker {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Barrier;
+
+    struct FakeSavedDriver {
+        identity_result: Mutex<Result<(), String>>,
+        host_key_result: Mutex<Result<(), String>>,
+        tunnel_alive: Mutex<bool>,
+        open_tunnel_result: Mutex<Result<String, String>>,
+        capabilities_result: Mutex<Result<AdminBrokerApiResponse, String>>,
+        org_status_result: Mutex<Result<AdminBrokerApiResponse, String>>,
+        open_tunnel_calls: AtomicUsize,
+        host_key_calls: AtomicUsize,
+        drop_tunnel_calls: AtomicUsize,
+        probe_delay_ms: AtomicUsize,
+    }
+
+    impl FakeSavedDriver {
+        fn healthy() -> Self {
+            Self {
+                identity_result: Mutex::new(Ok(())),
+                host_key_result: Mutex::new(Ok(())),
+                tunnel_alive: Mutex::new(false),
+                open_tunnel_result: Mutex::new(Ok("https://127.0.0.1:49443".into())),
+                capabilities_result: Mutex::new(Ok(AdminBrokerApiResponse {
+                    status_code: 200,
+                    body: json!({
+                        "organizationName": "Green Eco NGO",
+                        "capabilities": { "tenantId": "tenant-a" }
+                    }),
+                })),
+                org_status_result: Mutex::new(Ok(AdminBrokerApiResponse {
+                    status_code: 200,
+                    body: json!({
+                        "tenantId": "tenant-a",
+                        "memberId": "host-admin",
+                        "deviceId": "dev-mac-1",
+                        "isHostAdmin": true
+                    }),
+                })),
+                open_tunnel_calls: AtomicUsize::new(0),
+                host_key_calls: AtomicUsize::new(0),
+                drop_tunnel_calls: AtomicUsize::new(0),
+                probe_delay_ms: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    impl SavedConnectionDriver for FakeSavedDriver {
+        fn validate_identity(&self, _path: &Path) -> Result<(), String> {
+            self.identity_result.lock().unwrap().clone()
+        }
+
+        fn verify_host_key(&self, _broker: &AdminBroker, _host: &str, _port: u16) -> Result<(), String> {
+            self.host_key_calls.fetch_add(1, Ordering::SeqCst);
+            let delay = self.probe_delay_ms.load(Ordering::SeqCst);
+            if delay > 0 {
+                thread::sleep(Duration::from_millis(delay as u64));
+            }
+            self.host_key_result.lock().unwrap().clone()
+        }
+
+        fn tunnel_is_alive(&self, _broker: &AdminBroker, _key: &str) -> Result<bool, String> {
+            Ok(*self.tunnel_alive.lock().unwrap())
+        }
+
+        fn open_tunnel(
+            &self,
+            _broker: &AdminBroker,
+            _key: &str,
+            _target: &BootstrapTarget,
+            _remote_port: u16,
+            _saved: &Value,
+        ) -> Result<String, String> {
+            self.open_tunnel_calls.fetch_add(1, Ordering::SeqCst);
+            let res = self.open_tunnel_result.lock().unwrap().clone();
+            if res.is_ok() {
+                *self.tunnel_alive.lock().unwrap() = true;
+            }
+            res
+        }
+
+        fn drop_tunnel(&self, _broker: &AdminBroker, _key: &str) {
+            self.drop_tunnel_calls.fetch_add(1, Ordering::SeqCst);
+            *self.tunnel_alive.lock().unwrap() = false;
+        }
+
+        fn pinned_post(
+            &self,
+            _broker: &AdminBroker,
+            _endpoint_url: &str,
+            path: &str,
+            _ca_cert_pem: &str,
+            _server_cert_sha256: &str,
+            _authorization: Option<&str>,
+            _body: &Value,
+        ) -> Result<AdminBrokerApiResponse, String> {
+            match path {
+                "/v1/admin/capabilities" => self.capabilities_result.lock().unwrap().clone(),
+                "/v1/org/status" => self.org_status_result.lock().unwrap().clone(),
+                other => Err(format!("UNEXPECTED_PATH: {other}")),
+            }
+        }
+    }
+
+    fn seed_saved_enrollment(broker: &AdminBroker, root: &Path, disconnected: bool) -> (PathBuf, SavedLinuxArgs) {
+        let key_path = root.join("id_ed25519");
+        fs::write(&key_path, "test-key").unwrap();
+        #[cfg(unix)]
+        fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600)).unwrap();
+        let pin = "a".repeat(64);
+        let service = Service {
+            organization_name: "Green Eco NGO".into(),
+            tenant_id: "tenant-a".into(),
+            first_admin_member_id: "host-admin".into(),
+            first_admin_status: "claimed".into(),
+            endpoint_url: "https://127.0.0.1:49443".into(),
+            ca_cert_pem: "-----BEGIN CERTIFICATE-----\nTEST\n-----END CERTIFICATE-----".into(),
+            server_cert_sha256: pin.clone(),
+        };
+        let target = BootstrapTarget {
+            host: "cloud.example.org".into(),
+            port: 22,
+            ssh_user: "octopus".into(),
+            identity: key_path,
+            state: "installed".into(),
+            arch: "x64".into(),
+            service: Some(service.clone()),
+            install_organization: Some("Green Eco NGO".into()),
+            install_tenant: Some("tenant-a".into()),
+            remote_port: Some(8444),
+        };
+        let record_path = broker.record_path(&service);
+        write_record(
+            &record_path,
+            &json!({
+                "disconnected": disconnected,
+                "wrapped": "dGVzdC13cmFwcGVk",
+                "publicKeyFingerprint": "b".repeat(64),
+                "connection": target,
+                "enrollment": {
+                    "tenantId": "tenant-a",
+                    "organizationName": "Green Eco NGO",
+                    "deviceToken": "dsh-dev.dev-mac-1.secret",
+                    "device": { "deviceId": "dev-mac-1" }
+                }
+            }),
+        )
+        .unwrap();
+        let args = SavedLinuxArgs {
+            tenant_id: "tenant-a".into(),
+            endpoint_url: "https://127.0.0.1:49443".into(),
+            server_cert_sha256: pin,
+        };
+        (record_path, args)
+    }
+
+    #[test]
+    fn cold_start_with_saved_enrollment_restores_transport_without_setup_prompts() {
+        let root = tempfile::tempdir().unwrap();
+        let broker = AdminBroker::new(root.path(), None).unwrap();
+        let driver = Arc::new(FakeSavedDriver::healthy());
+        broker.set_saved_connection_driver(driver.clone());
+        let (_path, args) = seed_saved_enrollment(&broker, root.path(), false);
+
+        let status = broker
+            .saved_linux_status(SavedLinuxStatusArgs {
+                connection: Some(args),
+                reconnect: None,
+            })
+            .unwrap()
+            .expect("saved status");
+        assert_eq!(status.state, SavedLinuxConnectionState::Connected);
+        assert!(status.tunnel_alive);
+        assert!(status.service_reachable);
+        assert!(!status.admin_session_active);
+        assert_eq!(status.key_name, "id_ed25519");
+        assert_eq!(driver.open_tunnel_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn offline_launch_uses_single_flight_bounded_backoff_and_recovers() {
+        let root = tempfile::tempdir().unwrap();
+        let broker = Arc::new(AdminBroker::new(root.path(), None).unwrap());
+        let driver = Arc::new(FakeSavedDriver::healthy());
+        *driver.host_key_result.lock().unwrap() = Err("SSH_HOST_PROBE_FAILED: network unreachable".into());
+        driver.probe_delay_ms.store(60, Ordering::SeqCst);
+        broker.set_saved_connection_driver(driver.clone());
+        let (record_path, args) = seed_saved_enrollment(&broker, root.path(), false);
+
+        // Concurrent reconnect calls MUST coalesce into one single-flight attempt.
+        let barrier = Arc::new(Barrier::new(3));
+        let mut handles = Vec::new();
+        for _ in 0..3 {
+            let b = Arc::clone(&broker);
+            let p = record_path.clone();
+            let bar = Arc::clone(&barrier);
+            handles.push(thread::spawn(move || {
+                bar.wait();
+                b.restore_saved_connection_single_flight(&p, true).unwrap()
+            }));
+        }
+        let results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        assert_eq!(driver.host_key_calls.load(Ordering::SeqCst), 1);
+        for st in &results {
+            assert_eq!(st.state, SavedLinuxConnectionState::Reconnecting);
+            assert!(!st.service_reachable);
+            assert!(
+                matches!(st.next_retry_in_ms, Some(ms) if (1000..=2000).contains(&ms)),
+                "expected bounded initial retry delay ~2000ms, got {:?}",
+                st.next_retry_in_ms
+            );
+        }
+
+        // Verify bounded exponential retry cap reaches 60s and never grows unboundedly.
+        assert_eq!(backoff_for_failures(1), Duration::from_secs(2));
+        assert_eq!(backoff_for_failures(2), Duration::from_secs(4));
+        assert_eq!(backoff_for_failures(5), Duration::from_secs(30));
+        assert_eq!(backoff_for_failures(99), Duration::from_secs(60));
+
+        // Network recovers -> reconnect succeeds and clears backoff.
+        driver.probe_delay_ms.store(0, Ordering::SeqCst);
+        *driver.host_key_result.lock().unwrap() = Ok(());
+        let recovered = broker.reconnect_saved_linux(args).unwrap();
+        assert_eq!(recovered.state, SavedLinuxConnectionState::Connected);
+        assert!(recovered.tunnel_alive);
+        assert!(recovered.service_reachable);
+        assert_eq!(recovered.next_retry_in_ms, None);
+    }
+
+    #[test]
+    fn live_ssh_forward_with_service_unavailable_keeps_tunnel_and_never_claims_connected() {
+        let root = tempfile::tempdir().unwrap();
+        let broker = AdminBroker::new(root.path(), None).unwrap();
+        let driver = Arc::new(FakeSavedDriver::healthy());
+        *driver.capabilities_result.lock().unwrap() =
+            Err("TLS_TRANSPORT_ERROR: connect ECONNREFUSED 127.0.0.1:49443".into());
+        broker.set_saved_connection_driver(driver.clone());
+        let (_path, args) = seed_saved_enrollment(&broker, root.path(), false);
+
+        let status = broker
+            .saved_linux_status(SavedLinuxStatusArgs {
+                connection: Some(args.clone()),
+                reconnect: Some(true),
+            })
+            .unwrap()
+            .expect("status");
+        assert_eq!(status.state, SavedLinuxConnectionState::ServiceUnavailable);
+        assert!(status.tunnel_alive, "healthy SSH forward must stay alive during service restart");
+        assert!(!status.service_reachable);
+        assert_eq!(status.recovery_action.as_deref(), Some("check_service"));
+        assert_eq!(driver.drop_tunnel_calls.load(Ordering::SeqCst), 0);
+
+        // Once the Linux resident service finishes restarting, the existing tunnel transitions to Connected.
+        *driver.capabilities_result.lock().unwrap() = Ok(AdminBrokerApiResponse {
+            status_code: 200,
+            body: json!({
+                "organizationName": "Green Eco NGO",
+                "capabilities": { "tenantId": "tenant-a" }
+            }),
+        });
+        let recovered = broker
+            .saved_linux_status(SavedLinuxStatusArgs {
+                connection: Some(args),
+                reconnect: Some(true),
+            })
+            .unwrap()
+            .expect("recovered");
+        assert_eq!(recovered.state, SavedLinuxConnectionState::Connected);
+        assert_eq!(driver.open_tunnel_calls.load(Ordering::SeqCst), 1, "reuses existing live SSH tunnel");
+    }
+
+    #[test]
+    fn explicit_disconnect_persists_across_relaunch_until_explicit_reconnect() {
+        let root = tempfile::tempdir().unwrap();
+        let broker1 = AdminBroker::new(root.path(), None).unwrap();
+        let driver1 = Arc::new(FakeSavedDriver::healthy());
+        broker1.set_saved_connection_driver(driver1.clone());
+        let (_path, args) = seed_saved_enrollment(&broker1, root.path(), false);
+
+        let initial = broker1
+            .saved_linux_status(SavedLinuxStatusArgs {
+                connection: Some(args.clone()),
+                reconnect: Some(true),
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(initial.state, SavedLinuxConnectionState::Connected);
+
+        broker1.disconnect_saved_linux(args.clone()).unwrap();
+        assert_eq!(driver1.drop_tunnel_calls.load(Ordering::SeqCst), 1);
+
+        // Simulated Desktop relaunch with a brand new broker instance pointing to the same data dir.
+        let broker2 = AdminBroker::new(root.path(), None).unwrap();
+        let driver2 = Arc::new(FakeSavedDriver::healthy());
+        broker2.set_saved_connection_driver(driver2.clone());
+        assert!(broker2.restore_registered_connections());
+        assert_eq!(driver2.open_tunnel_calls.load(Ordering::SeqCst), 0);
+
+        let after_relaunch = broker2
+            .saved_linux_status(SavedLinuxStatusArgs {
+                connection: None,
+                reconnect: None,
+            })
+            .unwrap()
+            .expect("disconnected record still discoverable for one-click reconnect");
+        assert_eq!(after_relaunch.state, SavedLinuxConnectionState::Disconnected);
+        assert!(after_relaunch.disconnected);
+        assert_eq!(after_relaunch.recovery_action.as_deref(), Some("reconnect"));
+
+        // Explicit user reconnect clears disconnected flag and restores saved connection.
+        let reconnected = broker2.reconnect_saved_linux(args).unwrap();
+        assert_eq!(reconnected.state, SavedLinuxConnectionState::Connected);
+        assert!(!reconnected.disconnected);
+        assert_eq!(driver2.open_tunnel_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn revoked_device_stops_auto_retry_and_clears_admin_session() {
+        let root = tempfile::tempdir().unwrap();
+        let broker = AdminBroker::new(root.path(), None).unwrap();
+        let driver = Arc::new(FakeSavedDriver::healthy());
+        *driver.org_status_result.lock().unwrap() = Ok(AdminBrokerApiResponse {
+            status_code: 401,
+            body: json!({ "code": "DEVICE_REVOKED", "message": "revoked" }),
+        });
+        broker.set_saved_connection_driver(driver.clone());
+        let (_path, args) = seed_saved_enrollment(&broker, root.path(), false);
+
+        let status = broker
+            .saved_linux_status(SavedLinuxStatusArgs {
+                connection: Some(args),
+                reconnect: Some(true),
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(status.state, SavedLinuxConnectionState::DeviceRevoked);
+        assert_eq!(status.reason_code.as_deref(), Some("DEVICE_REVOKED"));
+        assert_eq!(status.recovery_action.as_deref(), Some("reenroll"));
+        assert_eq!(status.next_retry_in_ms, None);
+        // Background monitor must NOT auto-retry a revoked device.
+        assert!(broker.restore_registered_connections());
+    }
+
+    #[test]
+    fn host_key_or_tls_pin_mismatch_transitions_to_trust_changed_and_stops_auto_retry() {
+        let root = tempfile::tempdir().unwrap();
+        let broker = AdminBroker::new(root.path(), None).unwrap();
+        let driver = Arc::new(FakeSavedDriver::healthy());
+        *driver.host_key_result.lock().unwrap() = Err("HOST_KEY_MISMATCH: changed".into());
+        broker.set_saved_connection_driver(driver.clone());
+        let (_path, args) = seed_saved_enrollment(&broker, root.path(), false);
+
+        let host_mismatch = broker
+            .saved_linux_status(SavedLinuxStatusArgs {
+                connection: Some(args.clone()),
+                reconnect: Some(true),
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(host_mismatch.state, SavedLinuxConnectionState::TrustChanged);
+        assert_eq!(host_mismatch.reason_code.as_deref(), Some("HOST_KEY_MISMATCH"));
+        assert_eq!(host_mismatch.recovery_action.as_deref(), Some("reverify_trust"));
+        assert_eq!(host_mismatch.next_retry_in_ms, None);
+
+        // Now test TLS leaf pin mismatch after SSH succeeds.
+        *driver.host_key_result.lock().unwrap() = Ok(());
+        *driver.capabilities_result.lock().unwrap() = Err("TLS_PIN_MISMATCH: expected aaa got bbb".into());
+        let tls_mismatch = broker
+            .saved_linux_status(SavedLinuxStatusArgs {
+                connection: Some(args),
+                reconnect: Some(true),
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(tls_mismatch.state, SavedLinuxConnectionState::TrustChanged);
+        assert_eq!(tls_mismatch.reason_code.as_deref(), Some("TLS_PIN_MISMATCH"));
+        assert_eq!(tls_mismatch.recovery_action.as_deref(), Some("reverify_trust"));
+        assert!(!tls_mismatch.tunnel_alive);
+    }
+
+    #[test]
+    fn inaccessible_ssh_key_reports_key_unavailable_without_looping() {
+        let root = tempfile::tempdir().unwrap();
+        let broker = AdminBroker::new(root.path(), None).unwrap();
+        let driver = Arc::new(FakeSavedDriver::healthy());
+        *driver.identity_result.lock().unwrap() = Err("SSH_IDENTITY_PERMISSIONS: 0644".into());
+        broker.set_saved_connection_driver(driver.clone());
+        let (_path, args) = seed_saved_enrollment(&broker, root.path(), false);
+
+        let status = broker
+            .saved_linux_status(SavedLinuxStatusArgs {
+                connection: Some(args),
+                reconnect: Some(true),
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(status.state, SavedLinuxConnectionState::KeyUnavailable);
+        assert_eq!(status.reason_code.as_deref(), Some("SSH_IDENTITY_PERMISSIONS"));
+        assert_eq!(status.recovery_action.as_deref(), Some("update_key"));
+        assert_eq!(driver.open_tunnel_calls.load(Ordering::SeqCst), 0);
+        assert!(broker.restore_registered_connections());
+    }
+
+    #[test]
+    fn expired_admin_session_keeps_healthy_saved_connection_connected() {
+        let root = tempfile::tempdir().unwrap();
+        let broker = AdminBroker::new(root.path(), None).unwrap();
+        let driver = Arc::new(FakeSavedDriver::healthy());
+        broker.set_saved_connection_driver(driver);
+        let (_path, args) = seed_saved_enrollment(&broker, root.path(), false);
+
+        {
+            let mut guard = broker.sessions.lock().unwrap();
+            guard.insert(
+                "tenant-a".into(),
+                ActiveAdminSession {
+                    info: RedactedAdminSessionInfo {
+                        session_id: "sess-old".into(),
+                        tenant_id: "tenant-a".into(),
+                        organization_name: "Green Eco NGO".into(),
+                        member_id: "host-admin".into(),
+                        device_id: "dev-mac-1".into(),
+                        endpoint_url: "https://127.0.0.1:49443".into(),
+                        expires_at: "2020-01-01T00:00:00.000Z".into(),
+                        grant_generation: 1,
+                        register_generation: 1,
+                    },
+                    ca_cert_pem: "-----BEGIN CERTIFICATE-----\nTEST\n-----END CERTIFICATE-----".into(),
+                    server_cert_sha256: "a".repeat(64),
+                    session_token: "dsh-admsess.old.secret".into(),
+                },
+            );
+        }
+
+        let status = broker
+            .saved_linux_status(SavedLinuxStatusArgs {
+                connection: Some(args),
+                reconnect: Some(true),
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(status.state, SavedLinuxConnectionState::Connected);
+        assert!(status.service_reachable);
+        assert!(!status.admin_session_active, "expired admin session must not mark transport disconnected");
+        assert!(status.admin_session_expires_at.is_none());
+    }
+
     #[test]
     fn unresolved_connection_is_retried_but_explicit_disconnect_is_respected() {
         let root = tempfile::tempdir().unwrap();
@@ -917,7 +2513,10 @@ mod tests {
         let record = broker.broker_dir.join("device-test.json");
         write_record(&record, &json!({"disconnected": false})).unwrap();
         assert!(!broker.restore_registered_connections());
-        write_record(&record, &json!({"disconnected": true})).unwrap();
+        let driver = Arc::new(FakeSavedDriver::healthy());
+        broker.set_saved_connection_driver(driver);
+        let _ = fs::remove_file(&record);
+        let (_path, _args) = seed_saved_enrollment(&broker, root.path(), true);
         assert!(broker.restore_registered_connections());
     }
 

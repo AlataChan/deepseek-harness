@@ -50,6 +50,8 @@ const CONFIRMATION_REQUIRED_PATHS: &[&str] = &[
     "/v1/org/devices/revoke",
     "/v1/admin/feishu/group-binding/confirm",
     "/v1/admin/feishu/release",
+    "/v1/admin/feishu/participants/confirm",
+    "/v1/admin/feishu/participants/revoke",
 ];
 
 /// Non-destructive admin HTTPS paths permitted through the unconfirmed admin API helper.
@@ -65,6 +67,9 @@ const ADMIN_READ_OR_SETUP_PATHS: &[&str] = &[
     "/v1/admin/feishu/group-binding/begin",
     "/v1/admin/feishu/group-binding/status",
     "/v1/admin/feishu/group-binding/cancel",
+    "/v1/admin/feishu/participants/begin",
+    "/v1/admin/feishu/participants/status",
+    "/v1/admin/feishu/participants/cancel",
     "/v1/org/notifications/test-dm",
 ];
 
@@ -689,7 +694,14 @@ impl AdminBroker {
 
     /// Return redacted metadata for an active in-memory `AdminSession`, if present and unexpired.
     pub fn session_status(&self, tenant_id: &str) -> Option<RedactedAdminSessionInfo> {
-        let guard = self.sessions.lock().ok()?;
+        let mut guard = self.sessions.lock().ok()?;
+        let expired = guard
+            .get(tenant_id)
+            .is_some_and(|entry| is_rfc3339_expired(&entry.info.expires_at));
+        if expired {
+            guard.remove(tenant_id);
+            return None;
+        }
         guard.get(tenant_id).map(|entry| entry.info.clone())
     }
 
@@ -1172,6 +1184,19 @@ impl AdminBroker {
             bind_group_confirmation(&mut display, &args.body, &status.body["challenge"], &active.info.tenant_id)?;
         } else if args.path == "/v1/admin/feishu/release" {
             display.audience_summary = required_str(&args.body, "appId")?;
+        } else if args.path == "/v1/admin/feishu/participants/confirm" {
+            let status = self.tls13_pinned_post(
+                &active.info.endpoint_url, "/v1/admin/feishu/participants/status",
+                &active.ca_cert_pem, &active.server_cert_sha256, Some(&format!("Bearer {}", active.session_token)),
+                &json!({ "challengeId": args.body["challengeId"] }),
+            )?;
+            self.evict_session_if_auth_failed(&args.tenant_id, &status);
+            if status.status_code != 200 {
+                return Err("PARTICIPANT_CHALLENGE_UNAVAILABLE".into());
+            }
+            bind_participant_confirmation(&mut display, &args.body, &status.body["challenge"], &active.info.tenant_id)?;
+        } else if args.path == "/v1/admin/feishu/participants/revoke" {
+            display.audience_summary = format!("吊销飞书访问授权 {}", required_str(&args.body, "grantId")?);
         }
         if matches!(args.path.as_str(), "/v1/org/employees/policy" | "/v1/org/employees/unpublish") {
             display.audience_summary = "本机构所有已加入的成员".into();
@@ -1237,10 +1262,20 @@ impl AdminBroker {
         supplied_ca_pem: Option<&str>,
         supplied_cert_pin: Option<&str>,
     ) -> Result<ActiveAdminSession, String> {
-        let guard = self
+        let mut guard = self
             .sessions
             .lock()
             .map_err(|err| format!("session lock poisoned: {err}"))?;
+        if guard
+            .get(tenant_id)
+            .is_some_and(|entry| is_rfc3339_expired(&entry.info.expires_at))
+        {
+            guard.remove(tenant_id);
+            return Err(
+                "ADMIN_SESSION_REQUIRED: administrator session expired; verify this device again"
+                    .into(),
+            );
+        }
         let active = guard.get(tenant_id).cloned().ok_or_else(|| {
             "ADMIN_SESSION_REQUIRED: no active SSH-verified administrator session in native broker"
                 .to_string()
@@ -2133,6 +2168,20 @@ pub fn validate_confirmation_binding(
                 return Err("CONFIRMATION_BINDING_MISMATCH: Feishu app or active revision mismatch".into());
             }
         }
+        "/v1/admin/feishu/participants/confirm" => {
+            if spec.action != "grant_feishu_participant"
+                || spec.request_id.as_deref() != Some(required_str(body, "challengeId")?.as_str())
+            {
+                return Err("CONFIRMATION_BINDING_MISMATCH: Feishu participant challenge mismatch".into());
+            }
+        }
+        "/v1/admin/feishu/participants/revoke" => {
+            if spec.action != "revoke_feishu_participant"
+                || spec.request_id.as_deref() != Some(required_str(body, "grantId")?.as_str())
+            {
+                return Err("CONFIRMATION_BINDING_MISMATCH: Feishu participant grant mismatch".into());
+            }
+        }
         other => {
             return Err(format!("CONFIRMATION_BINDING_MISMATCH: unsupported path '{other}'"));
         }
@@ -2160,6 +2209,25 @@ fn bind_group_confirmation(spec: &mut AdminConfirmationSpec, body: &Value, chall
         .iter().map(|p| required_str(p, "value")).collect::<Result<Vec<_>, _>>()?;
     spec.audience_summary = format!("应用 {app} · 群 {chat} · 机器人 {bot} · {policy} · 群内读取资料 {} · 审批人 {}",
         if readable { "允许" } else { "关闭" }, approvers.join(", "));
+    Ok(())
+}
+
+fn bind_participant_confirmation(spec: &mut AdminConfirmationSpec, body: &Value, challenge: &Value, tenant_id: &str) -> Result<(), String> {
+    if challenge["tenantId"] != tenant_id
+        || challenge["status"] != "captured"
+        || challenge["challengeId"] != body["challengeId"]
+    {
+        return Err("CONFIRMATION_BINDING_MISMATCH: Feishu participant challenge changed".into());
+    }
+    let app = required_str(challenge, "appId")?;
+    let label = required_str(challenge, "label")?;
+    let project = required_str(challenge, "projectCode")?;
+    let chat = required_str(challenge, "capturedChatId")?;
+    let person = challenge
+        .get("capturedPerson")
+        .ok_or("CONFIRMATION_BINDING_MISMATCH: missing verified Feishu identity")?;
+    let sender_id = required_str(person, "value")?;
+    spec.audience_summary = format!("应用 {app} · 成员 {label} ({sender_id}) · 项目 {project} · 私聊 {chat}");
     Ok(())
 }
 
@@ -2880,4 +2948,187 @@ sock.on("error", () => { console.log("BYTES=0"); process.exit(0); });
         assert!(prompt_text.contains("rev-2"));
         assert!(prompt_text.contains("窄范围可见"));
     }
+
+    #[test]
+    fn expired_admin_session_is_evicted_from_status_and_privileged_requests() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let broker = AdminBroker::new(dir.path(), None).expect("broker");
+        {
+            let mut guard = broker.sessions.lock().expect("lock");
+            guard.insert(
+                "tenant-a".into(),
+                ActiveAdminSession {
+                    info: RedactedAdminSessionInfo {
+                        session_id: "sess-expired".into(),
+                        tenant_id: "tenant-a".into(),
+                        organization_name: "Green Eco NGO".into(),
+                        member_id: "host-admin".into(),
+                        device_id: "dev-1".into(),
+                        endpoint_url: "https://127.0.0.1:8444".into(),
+                        expires_at: "2020-01-01T00:00:00.000Z".into(),
+                        grant_generation: 1,
+                        register_generation: 1,
+                    },
+                    ca_cert_pem: "-----BEGIN CERTIFICATE-----\nTEST\n-----END CERTIFICATE-----".into(),
+                    server_cert_sha256: "a".repeat(64),
+                    session_token: "dsh-admsess.expired.secret".into(),
+                },
+            );
+        }
+        assert!(
+            broker.session_status("tenant-a").is_none(),
+            "expired session must be evicted from session_status"
+        );
+        let err = broker
+            .get_bound_session("tenant-a", "https://127.0.0.1:8444", None, None)
+            .expect_err("expired session must be rejected");
+        assert!(err.contains("ADMIN_SESSION_REQUIRED"), "got: {err}");
+    }
+
+    #[test]
+    fn feishu_participant_grant_and_revoke_require_native_confirmation() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let fake_node = dir.path().join("fake-node");
+        fs::write(&fake_node, "#!/bin/sh\nexit 0\n").expect("write fake node");
+        #[cfg(unix)]
+        fs::set_permissions(&fake_node, fs::Permissions::from_mode(0o700)).expect("chmod fake node");
+        let cancel_driver = Arc::new(ScriptedConfirmationDriver {
+            allow: false,
+            calls: AtomicUsize::new(0),
+            last_spec: Mutex::new(None),
+        });
+        let broker = AdminBroker::with_confirmation_driver(dir.path(), Some(fake_node), cancel_driver.clone())
+            .expect("broker");
+        let bound_pin = "a".repeat(64);
+        let bound_ca = "-----BEGIN CERTIFICATE-----\nTEST\n-----END CERTIFICATE-----";
+        {
+            let mut guard = broker.sessions.lock().expect("lock");
+            guard.insert(
+                "tenant-a".into(),
+                ActiveAdminSession {
+                    info: RedactedAdminSessionInfo {
+                        session_id: "sess-1".into(),
+                        tenant_id: "tenant-a".into(),
+                        organization_name: "Green Eco NGO".into(),
+                        member_id: "host-admin".into(),
+                        device_id: "dev-1".into(),
+                        endpoint_url: "https://127.0.0.1:8444".into(),
+                        expires_at: "2099-01-01T00:00:00.000Z".into(),
+                        grant_generation: 1,
+                        register_generation: 1,
+                    },
+                    ca_cert_pem: bound_ca.into(),
+                    server_cert_sha256: bound_pin.clone(),
+                    session_token: "dsh-admsess.test.secret".into(),
+                },
+            );
+        }
+        let unconfirmed_grant = broker
+            .privileged_request(&AdminBrokerApiRequestArgs {
+                tenant_id: "tenant-a".into(),
+                endpoint_url: "https://127.0.0.1:8444".into(),
+                ca_cert_pem: Some(bound_ca.into()),
+                server_cert_sha256: Some(bound_pin.clone()),
+                path: "/v1/admin/feishu/participants/confirm".into(),
+                body: json!({ "challengeId": "pch-1" }),
+                confirmation: None,
+            })
+            .expect_err("participant confirm must require native confirmation");
+        assert!(unconfirmed_grant.contains("ADMIN_CONFIRMATION_REQUIRED"), "got: {unconfirmed_grant}");
+
+        let unconfirmed_revoke = broker
+            .privileged_request(&AdminBrokerApiRequestArgs {
+                tenant_id: "tenant-a".into(),
+                endpoint_url: "https://127.0.0.1:8444".into(),
+                ca_cert_pem: Some(bound_ca.into()),
+                server_cert_sha256: Some(bound_pin.clone()),
+                path: "/v1/admin/feishu/participants/revoke".into(),
+                body: json!({ "grantId": "pgr-1" }),
+                confirmation: None,
+            })
+            .expect_err("participant revoke must require native confirmation");
+        assert!(unconfirmed_revoke.contains("ADMIN_CONFIRMATION_REQUIRED"), "got: {unconfirmed_revoke}");
+
+        let cancel_revoke = broker
+            .privileged_request(&AdminBrokerApiRequestArgs {
+                tenant_id: "tenant-a".into(),
+                endpoint_url: "https://127.0.0.1:8444".into(),
+                ca_cert_pem: Some(bound_ca.into()),
+                server_cert_sha256: Some(bound_pin),
+                path: "/v1/admin/feishu/participants/revoke".into(),
+                body: json!({ "grantId": "pgr-1" }),
+                confirmation: Some(AdminConfirmationSpec {
+                    action: "revoke_feishu_participant".into(),
+                    organization_name: "Green Eco NGO".into(),
+                    request_id: Some("pgr-1".into()),
+                    candidate_revision_id: None,
+                    manifest_digest: None,
+                    audience_scope: None,
+                    audience_summary: "Pilot User A".into(),
+                }),
+            })
+            .expect_err("cancel must abort revoke");
+        assert!(cancel_revoke.contains("ADMIN_CONFIRMATION_CANCELLED"), "got: {cancel_revoke}");
+        assert_eq!(cancel_driver.calls.load(Ordering::SeqCst), 1);
+    }
+}
+
+fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn parse_rfc3339_utc_ms(iso: &str) -> Option<u64> {
+    let trimmed = iso.trim();
+    let without_z = trimmed.strip_suffix('Z').or_else(|| trimmed.strip_suffix('z'))?;
+    let (date_part, time_part) = without_z.split_once('T')?;
+    let mut date_it = date_part.split('-');
+    let year: i64 = date_it.next()?.parse().ok()?;
+    let month: u32 = date_it.next()?.parse().ok()?;
+    let day: u32 = date_it.next()?.parse().ok()?;
+    if date_it.next().is_some() || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    let (hms, frac) = match time_part.split_once('.') {
+        Some((h, f)) => (h, Some(f)),
+        None => (time_part, None),
+    };
+    let mut time_it = hms.split(':');
+    let hour: u64 = time_it.next()?.parse().ok()?;
+    let min: u64 = time_it.next()?.parse().ok()?;
+    let sec: u64 = time_it.next()?.parse().ok()?;
+    if time_it.next().is_some() || hour > 23 || min > 59 || sec > 60 {
+        return None;
+    }
+    let millis: u64 = match frac {
+        Some(f) if !f.is_empty() && f.bytes().all(|b| b.is_ascii_digit()) => {
+            let mut padded = f.chars().take(3).collect::<String>();
+            while padded.len() < 3 {
+                padded.push('0');
+            }
+            padded.parse().ok()?
+        }
+        None => 0,
+        _ => return None,
+    };
+    // Howard Hinnant days-from-civil algorithm (UTC proleptic Gregorian calendar).
+    let y = year - if month <= 2 { 1 } else { 0 };
+    let era = y.div_euclid(400);
+    let yoe = (y - era * 400) as u64;
+    let m = month as u64;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + (day as u64) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146097 + (doe as i64) - 719468;
+    if days < 0 {
+        return None;
+    }
+    let secs = (days as u64).checked_mul(86400)?
+        .checked_add(hour * 3600 + min * 60 + sec)?;
+    secs.checked_mul(1000)?.checked_add(millis)
+}
+
+fn is_rfc3339_expired(iso: &str) -> bool {
+    parse_rfc3339_utc_ms(iso).is_some_and(|exp_ms| exp_ms <= now_unix_ms())
 }

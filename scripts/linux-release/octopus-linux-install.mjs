@@ -255,6 +255,12 @@ async function switchInstalledRelease(releaseDir, moveRelease) {
   const stage = await fs.mkdtemp(join(releases, `upgrade-${tag}-`))
   const helper = join(installRoot, 'bin/octopus-first-admin')
   const hadHelper = existsSync(helper)
+  const ingressEnvPath = '/etc/dsh-im/ingress.env'
+  const ingressProfileDir = '/var/lib/dsh-im/ingress/home/profiles/im-ingress'
+  const hasIngressEnv = existsSync(ingressEnvPath)
+  let previousIngressPkg = null
+  let previousIngressPatch = null
+  let ingressProfileUpdated = false
   let switched = false
   let restoreRouteConfig
   try {
@@ -270,12 +276,26 @@ async function switchInstalledRelease(releaseDir, moveRelease) {
     }
     await fs.chmod(stage, 0o755)
     await fs.access(join(stage, 'scripts/octopus-first-admin.mjs'))
+    if (hasIngressEnv && existsSync(ingressProfileDir)) {
+      previousIngressPkg = await fs.readFile(join(ingressProfileDir, 'package.json'), 'utf8').catch(() => null)
+      previousIngressPatch = await fs.readFile(join(ingressProfileDir, 'cordis.patch.yml'), 'utf8').catch(() => null)
+      const ingressProfileSrc = join(stage, 'examples/profiles/ingress')
+      await fs.copyFile(join(ingressProfileSrc, 'package.json'), join(ingressProfileDir, 'package.json'))
+      const ingressPatch = (await fs.readFile(join(ingressProfileSrc, 'cordis.patch.yml'), 'utf8'))
+        .replaceAll('/var/lib/dsh-im/ingress', '/var/lib/dsh-im/ingress')
+      await fs.writeFile(join(ingressProfileDir, 'cordis.patch.yml'), ingressPatch, { mode: 0o600 })
+      runCmd('chown', ['dsh-im-ingress:dsh-im-ingress', join(ingressProfileDir, 'package.json'), join(ingressProfileDir, 'cordis.patch.yml')])
+      ingressProfileUpdated = true
+    }
     await atomicSymlink(stage, current)
     switched = true
     if (!hadHelper) await writeNodeWrapper(helper, join(current, 'scripts/octopus-first-admin.mjs'), installRoot)
     restoreRouteConfig = await reconcileStandaloneRoute(unit, '/etc/dsh-im', slug)
     if (restoreRouteConfig) runCmd('systemctl', ['daemon-reload'])
     runCmd('systemctl', ['restart', unit])
+    if (hasIngressEnv) {
+      runCmd('systemctl', ['restart', 'dsh-im-ingress.service'])
+    }
     const status = await waitForResident(unit, '/etc/dsh-im', tenantId, slug, stage)
     process.stdout.write(JSON.stringify({ ok: true, upgraded: true, ...status }) + '\n')
   } catch (error) {
@@ -284,9 +304,17 @@ async function switchInstalledRelease(releaseDir, moveRelease) {
         await restoreRouteConfig()
         runCmd('systemctl', ['daemon-reload'])
       }
+      if (ingressProfileUpdated) {
+        if (previousIngressPkg !== null) await fs.writeFile(join(ingressProfileDir, 'package.json'), previousIngressPkg, { mode: 0o600 })
+        if (previousIngressPatch !== null) await fs.writeFile(join(ingressProfileDir, 'cordis.patch.yml'), previousIngressPatch, { mode: 0o600 })
+        runCmd('chown', ['dsh-im-ingress:dsh-im-ingress', join(ingressProfileDir, 'package.json'), join(ingressProfileDir, 'cordis.patch.yml')], true)
+      }
       await atomicSymlink(previous, current)
       if (!hadHelper) await fs.rm(helper, { force: true })
       runCmd('systemctl', ['restart', unit])
+      if (hasIngressEnv) {
+        runCmd('systemctl', ['restart', 'dsh-im-ingress.service'], true)
+      }
     }
     await fs.rm(stage, { recursive: true, force: true })
     throw error
@@ -419,6 +447,7 @@ async function main() {
   const ingressProfileDst = join(ingressBase, 'home/profiles/im-ingress')
   await fs.mkdir(tenantProfileDst, { recursive: true, mode: 0o700 })
   await fs.mkdir(ingressProfileDst, { recursive: true, mode: 0o700 })
+  await fs.mkdir(join(ingressBase, 'tmp'), { recursive: true, mode: 0o700 })
   await fs.mkdir(join(tenantBase, 'state'), { recursive: true, mode: 0o700 })
   await fs.mkdir(join(tenantBase, 'workspace'), { recursive: true, mode: 0o700 })
   await fs.mkdir(join(tenantBase, 'sessions'), { recursive: true, mode: 0o700 })

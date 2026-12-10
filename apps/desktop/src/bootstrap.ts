@@ -120,8 +120,19 @@ export interface DesktopAdminBrokerBridge {
   pickBootstrapIdentity(): Promise<unknown>
   /** Inspect a pinned Linux host and verify its organization service. */
   discoverLinux(args: Record<string, unknown>): Promise<unknown>
-  /** Renew the saved organization's Secure Enclave device session. */
+  /** Test or configure the cloud resident LLM model via native secure input. */
   cloudModel(args: Record<string, unknown>): Promise<unknown>
+  /** Test, configure, or rotate the cloud Feishu ingress service via native secure input. */
+  cloudFeishu(args: Record<string, unknown>): Promise<unknown>
+  /** Read redacted live transport and authorization health for a saved Linux connection. */
+  savedLinuxStatus(args: Record<string, unknown>): Promise<unknown>
+  /** Explicitly reconnect a saved Linux connection, clearing any prior manual disconnect. */
+  reconnectSavedLinux(args: Record<string, unknown>): Promise<unknown>
+  /** Replace an unavailable SSH key on a saved Linux connection via native file selection. */
+  updateSavedLinuxKey(args: Record<string, unknown>): Promise<unknown>
+  /** Upgrade an installed saved Linux server using the signed offline Linux package flow. */
+  installSavedLinux(args: Record<string, unknown>): Promise<void>
+  /** Renew the saved organization's Secure Enclave device session. */
   resumeSavedLinux(args: Record<string, unknown>): Promise<unknown>
   /** Stop automatic connection to an organization after leaving it. */
   disconnectSavedLinux(args: Record<string, unknown>): Promise<void>
@@ -532,6 +543,11 @@ async function finishDesktopClient(
     pickBootstrapIdentity: () => options.port.invoke('admin_broker_pick_bootstrap_identity'),
     discoverLinux: (args: Record<string, unknown>) => options.port.invoke('admin_broker_discover_linux', { args }),
     cloudModel: args => options.port.invoke('admin_broker_cloud_model', { args }),
+    cloudFeishu: args => options.port.invoke('admin_broker_cloud_feishu', { args }),
+    savedLinuxStatus: args => options.port.invoke('admin_broker_saved_linux_status', { args }),
+    reconnectSavedLinux: args => options.port.invoke('admin_broker_reconnect_saved_linux', { args }),
+    updateSavedLinuxKey: args => options.port.invoke('admin_broker_update_saved_linux_key', { args }),
+    installSavedLinux: async (args) => { await options.port.invoke('admin_broker_install_saved_linux', { args }) },
     resumeSavedLinux: args => options.port.invoke('admin_broker_resume_saved_linux', { args }),
     disconnectSavedLinux: async (args) => { await options.port.invoke('admin_broker_disconnect_saved_linux', { args }) },
     enrollLinux: ({ connectionId }) => options.port.invoke('admin_broker_enroll_linux', { connectionId }),

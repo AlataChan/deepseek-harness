@@ -167,6 +167,41 @@ async fn admin_broker_cloud_model(args: crate::admin_broker::linux_onboarding::c
     tauri::async_runtime::spawn_blocking(move || broker.cloud_model(args)).await.map_err(map_err)?
 }
 
+/// Test, configure, or rotate the Linux Feishu ingress service from the registered macOS administrator.
+#[tauri::command]
+async fn admin_broker_cloud_feishu(args: crate::admin_broker::linux_onboarding::cloud_feishu::CloudFeishuArgs, broker: State<'_, AdminBrokerState>) -> Result<serde_json::Value, String> {
+    let broker = Arc::clone(&broker.0);
+    tauri::async_runtime::spawn_blocking(move || broker.cloud_feishu(args)).await.map_err(map_err)?
+}
+
+/// Return redacted live health and recovery state for a saved Linux connection.
+#[tauri::command]
+async fn admin_broker_saved_linux_status(args: crate::admin_broker::linux_onboarding::SavedLinuxStatusArgs, broker: State<'_, AdminBrokerState>) -> Result<Option<crate::admin_broker::linux_onboarding::SavedLinuxConnectionStatus>, String> {
+    let broker = Arc::clone(&broker.0);
+    tauri::async_runtime::spawn_blocking(move || broker.saved_linux_status(args)).await.map_err(map_err)?
+}
+
+/// Explicitly reconnect a saved Linux connection, clearing any prior manual disconnect.
+#[tauri::command]
+async fn admin_broker_reconnect_saved_linux(args: crate::admin_broker::linux_onboarding::SavedLinuxArgs, broker: State<'_, AdminBrokerState>) -> Result<crate::admin_broker::linux_onboarding::SavedLinuxConnectionStatus, String> {
+    let broker = Arc::clone(&broker.0);
+    tauri::async_runtime::spawn_blocking(move || broker.reconnect_saved_linux(args)).await.map_err(map_err)?
+}
+
+/// Replace an unavailable SSH identity file on a saved Linux connection through a native file picker.
+#[tauri::command]
+async fn admin_broker_update_saved_linux_key(args: crate::admin_broker::linux_onboarding::SavedLinuxArgs, broker: State<'_, AdminBrokerState>) -> Result<crate::admin_broker::linux_onboarding::SavedLinuxConnectionStatus, String> {
+    let broker = Arc::clone(&broker.0);
+    tauri::async_runtime::spawn_blocking(move || broker.update_saved_linux_key(args)).await.map_err(map_err)?
+}
+
+/// Upgrade an installed saved Linux server using the signed offline Linux package flow.
+#[tauri::command]
+async fn admin_broker_install_saved_linux(args: crate::admin_broker::linux_onboarding::SavedLinuxArgs, broker: State<'_, AdminBrokerState>) -> Result<(), String> {
+    let broker = Arc::clone(&broker.0);
+    tauri::async_runtime::spawn_blocking(move || broker.install_saved_linux(args)).await.map_err(map_err)?
+}
+
 /// Renew a registered native administrator session through its saved connection.
 #[tauri::command]
 async fn admin_broker_resume_saved_linux(args:crate::admin_broker::linux_onboarding::SavedLinuxArgs,broker: State<'_,AdminBrokerState>)->Result<serde_json::Value,String>{
@@ -1185,6 +1220,11 @@ pub fn run() {
             admin_broker_pick_bootstrap_identity,
             admin_broker_discover_linux,
             admin_broker_cloud_model,
+            admin_broker_cloud_feishu,
+            admin_broker_saved_linux_status,
+            admin_broker_reconnect_saved_linux,
+            admin_broker_update_saved_linux_key,
+            admin_broker_install_saved_linux,
             admin_broker_resume_saved_linux,
             admin_broker_disconnect_saved_linux,
             admin_broker_enroll_linux,

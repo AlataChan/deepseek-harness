@@ -373,6 +373,11 @@ describe('bootDesktopClient', () => {
     await broker.enrollLinux({ connectionId: 'inspected' })
     await broker.resumeSavedLinux(session)
     await broker.cloudModel({ connection: session, action: 'configure', model: 'deepseek-flash' })
+    await broker.cloudFeishu({ connection: session, action: 'configure', appId: 'cli_test_001' })
+    await broker.savedLinuxStatus({ connection: session, reconnect: false })
+    await broker.reconnectSavedLinux(session)
+    await broker.updateSavedLinuxKey(session)
+    await broker.installSavedLinux(session)
     await broker.disconnectSavedLinux(session)
     expect(commands.filter(({ cmd }) => cmd.startsWith('admin_broker_'))).toEqual([
       { cmd: 'admin_broker_pick_bootstrap_identity' },
@@ -381,6 +386,11 @@ describe('bootDesktopClient', () => {
       { cmd: 'admin_broker_enroll_linux', args: { connectionId: 'inspected' } },
       { cmd: 'admin_broker_resume_saved_linux', args: { args: session } },
       { cmd: 'admin_broker_cloud_model', args: { args: { connection: session, action: 'configure', model: 'deepseek-flash' } } },
+      { cmd: 'admin_broker_cloud_feishu', args: { args: { connection: session, action: 'configure', appId: 'cli_test_001' } } },
+      { cmd: 'admin_broker_saved_linux_status', args: { args: { connection: session, reconnect: false } } },
+      { cmd: 'admin_broker_reconnect_saved_linux', args: { args: session } },
+      { cmd: 'admin_broker_update_saved_linux_key', args: { args: session } },
+      { cmd: 'admin_broker_install_saved_linux', args: { args: session } },
       { cmd: 'admin_broker_disconnect_saved_linux', args: { args: session } },
     ])
   })

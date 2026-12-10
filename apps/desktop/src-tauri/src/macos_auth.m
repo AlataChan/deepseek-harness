@@ -103,3 +103,28 @@ char *dsh_choose_cloud_model_key(const char *organization_utf8) {
     else dispatch_sync(dispatch_get_main_queue(), present);
     return key;
 }
+
+// Called after an OS-owned administrator confirmation. The Feishu App Secret never enters the WebView.
+char *dsh_choose_cloud_feishu_secret(const char *organization_utf8, const char *app_id_utf8) {
+    __block char *secret = NULL;
+    void (^present)(void) = ^{
+        NSAlert *alert = [[NSAlert alloc] init];
+        alert.messageText = @"配置云端飞书 App Secret";
+        NSString *organization = [NSString stringWithUTF8String:organization_utf8];
+        NSString *appId = [NSString stringWithUTF8String:app_id_utf8];
+        alert.informativeText = [NSString stringWithFormat:
+            @"App Secret 仅通过已验证的 SSH 连接写入「%@」的飞书接入服务（App ID: %@），不会进入浏览器或租户进程环境。", organization, appId];
+        NSSecureTextField *field = [[NSSecureTextField alloc] initWithFrame:NSMakeRect(0, 0, 350, 26)];
+        alert.accessoryView = field;
+        [alert addButtonWithTitle:@"验证并启用"];
+        [alert addButtonWithTitle:@"取消"];
+        alert.window.initialFirstResponder = field;
+        if ([alert runModal] == NSAlertFirstButtonReturn && field.stringValue.length <= 512) {
+            secret = strdup(field.stringValue.UTF8String);
+        }
+        field.stringValue = @"";
+    };
+    if ([NSThread isMainThread]) present();
+    else dispatch_sync(dispatch_get_main_queue(), present);
+    return secret;
+}
