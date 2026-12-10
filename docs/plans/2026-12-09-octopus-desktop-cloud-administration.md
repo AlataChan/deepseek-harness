@@ -1,0 +1,32 @@
+# Octopus Desktop cloud administration implementation plan
+
+English | [中文](2026-12-09-octopus-desktop-cloud-administration.zh.md)
+
+## Outcome and scope
+
+An administrator imports the server address and SSH login credential during initial setup. Routine Octopus configuration then starts in Desktop and takes effect on Linux. Deliver saved Linux connection recovery and guided Feishu ingress configuration in one release. The Feishu Open Platform owns app creation, permissions and publishing the app version. This plan extends [organization onboarding and employee publishing](2026-12-02-octopus-cloud-onboarding-and-member-publishing.md).
+
+## 1. Restore saved Linux connections
+
+- Trace the saved record, SSH forwarding, pinned HTTPS health and short-lived administrator session from Desktop launch to the organization and server panels. Reproduce repeated setup or verification through the installed path and identify whether each prompt came from transport, device authorization or an action confirmation. Start with the [native connection broker](../../apps/desktop/src-tauri/src/admin_broker/linux_onboarding.rs), [organization panel](../../packages/experimental/desktop-im/src/client/CloudOrgOnboardingSection.tsx) and [server setup](../../packages/experimental/desktop-im/src/client/LinuxServerSetup.tsx).
+- Reuse the saved host, key reference, verified host identity and certificate pin. Recover automatically after relaunch, sleep, network changes, SSH loss or server restart. Let the server recover without repeating setup. Show connected only when the saved organization is reachable. Keep a single in-flight reconnect per saved connection and use bounded retry delay. A manual disconnect persists across relaunch. A revoked device, changed trust information or inaccessible key prompts targeted recovery in Desktop.
+- Present transport health and administrator authorization independently. If a protected operation needs fresh authorization, verify the existing device in context and resume the intended action. Keep native user confirmation and the existing time limits. Reconcile any write with an unknown outcome before retrying it.
+- Add focused Rust and mounted Desktop regressions for cold start with saved enrollment, offline launch followed by recovery, a live SSH forward with the service temporarily unavailable, explicit disconnect, revoked device, loss of trust and an expired administrator session on a healthy connection.
+
+## 2. Configure cloud Feishu from Desktop
+
+- Add an administrator entry under **Feishu & advanced** in the [publish panel](../../packages/experimental/desktop-im/src/client/ResidentPublishPanel.tsx). Show the selected organization and cloud listener status. Collect the App ID and use native secure input for the App Secret. Use existing administrator verification and operation confirmation. Let the administrator test and enable ingress, repair or rotate credentials, and continue directly to the existing group binding flow. Reuse [cloud model settings](../../packages/experimental/desktop-im/src/client/CloudModelSettings.tsx) and the [native Feishu client](../../packages/experimental/desktop-im/src/client/native-feishu.ts) where their contracts fit.
+- Add a narrow Linux administrator operation for the verified host and tenant. Resolve the bot identity from Feishu, save the App Secret only in the ingress-owned configuration path with protected file permissions, and limit the secret to the ingress process. Keep it out of renderer state, arguments, logs, receipts and the tenant environment. Use typed, redacted results for credentials, platform connectivity, live WebSocket and route readiness. Preserve the existing one-listener ownership and transfer checks.
+- Reconcile the resident-only configuration using the [Linux release installer](../../scripts/linux-release/octopus-linux-install.mjs) and [route reconciliation](../../scripts/linux-release/release-lib.mjs) as the reference. Make configuration changes atomic, serialized and safe to retry. Restore the previous working configuration after a failed cutover. Preserve the registered organization, authorized devices, active revisions and existing routes. Provide actionable Desktop feedback for invalid credentials, Feishu event permissions, unavailable SSH privilege, version mismatch and uncertain apply. Route supported Linux updates through the existing Desktop workflow.
+- After activation, reuse the group challenge and verified private recipient policy. Expose any required participant verification and grants in the guided workflow so two or three pilot users can finish without hand-editing Linux files. Use the existing supported identity and grant paths, with per-user routing and no implicit grant from group membership.
+- Cover unauthorized requests, secret redaction, repeated attempts, rollback, listener ownership conflict, successful activation from an existing standalone deployment, and same-group requests from two different verified users. Check the installed Linux service and Desktop action path as well as source behavior.
+
+## 3. Qualify the combined release
+
+| Check | Required evidence |
+| --- | --- |
+| Automated regressions | Targeted source tests, mounted localized Desktop behavior, native broker and Linux installer or service tests. Record commands, counts, skips and failures. |
+| Installed release | Verify the macOS DMG and signed Linux package in disposable environments. Preserve an existing enrolled device and online revision through the update. Show automatic recovery after app relaunch, network loss and Linux restart. Show a clean failure or rollback for rejected Feishu configuration. |
+| Live pilot | Start from the installed app and authorized cloud host. Publish and activate one employee, configure Feishu and bind a group from Desktop, then quit Desktop. Each of two or three approved Feishu accounts receives its own private result from the active revision. An ungranted account receives no task result. Confirm actual recipient receipt and the matching cloud revision. |
+
+Run the complete installed and live sequence when the required release artifacts, approved test host and Feishu identities are available. Report each layer independently. Production configuration, service restarts, deployment and live messages require authorization for the named environment. Return the implementation commits, artifact paths, commands, results and any unverified acceptance steps.

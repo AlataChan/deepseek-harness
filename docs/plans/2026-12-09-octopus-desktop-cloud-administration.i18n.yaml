@@ -1,0 +1,19 @@
+# Bilingual-pair consistency record for 2026-12-09-octopus-desktop-cloud-administration.md (docs/i18n/README.md): per heading
+# section, a hash of its English and Chinese blocks outside code blocks and generated regions.
+# After editing either side, bring the other along and re-record with:
+#   pnpm run verify-translation-pairing --write docs/plans/2026-12-09-octopus-desktop-cloud-administration.md
+/octopus-desktop-cloud-administration-implementation-plan:
+  en: a58ce12fdaabe317
+  zh: f7bf25619ac5c2bb
+/octopus-desktop-cloud-administration-implementation-plan/outcome-and-scope:
+  en: ada9b766e261cc66
+  zh: 001bf26f61477006
+/octopus-desktop-cloud-administration-implementation-plan/1-restore-saved-linux-connections:
+  en: ab5f5418bbbaf5ec
+  zh: 9ce3fc770d9ca29f
+/octopus-desktop-cloud-administration-implementation-plan/2-configure-cloud-feishu-from-desktop:
+  en: 513028fdf75ebf11
+  zh: c7d08ff7860d9c9a
+/octopus-desktop-cloud-administration-implementation-plan/3-qualify-the-combined-release:
+  en: 5d95ddceb58de2d0
+  zh: 36799ea6fd2e6f22
