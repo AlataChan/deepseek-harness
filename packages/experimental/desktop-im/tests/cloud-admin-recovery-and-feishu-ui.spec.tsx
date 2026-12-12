@@ -9,6 +9,7 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-li
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { ResidentPublishPanel, type ResidentCloudActions } from '../src/client/ResidentPublishPanel.tsx'
 import { SharedEmployeeDirectoryEntry, type SharedEmployeeActions } from '../src/client/SharedEmployeeDirectory.tsx'
+import { createWindowNativeAdminBroker } from '../src/client/native-broker.ts'
 import type {
   CloudFeishuParticipantClient,
   CloudInspectResult,
@@ -25,7 +26,10 @@ import type {
 } from '../src/client/native-broker.ts'
 import { en, zh, type ImLocaleKey } from '../src/client/locales.ts'
 
-afterEach(cleanup)
+afterEach(() => {
+  cleanup()
+  vi.unstubAllGlobals()
+})
 
 const CERT_PIN = 'a'.repeat(64)
 const MANIFEST_DIGEST = 'b'.repeat(64)
@@ -34,6 +38,21 @@ const BASE_CONNECTION = {
   endpointUrl: 'https://127.0.0.1:8444',
   serverCertSha256: CERT_PIN,
 } as const
+
+const linuxFeishuReady = {
+  ok: true as const,
+  configured: true,
+  appId: 'cli_pilot_999',
+  botOpenId: 'ou_bot_cloud_01',
+  botName: '小绿鲸助手',
+  credentials: 'verified' as const,
+  platformConnectivity: 'verified' as const,
+  websocket: 'connected' as const,
+  routeReadiness: 'ready' as const,
+  listenerState: 'active' as const,
+  standaloneReconciled: true,
+  rolledBack: false as const,
+}
 
 function makeSavedStatus(overrides: Partial<SavedLinuxConnectionStatusClient> = {}): SavedLinuxConnectionStatusClient {
   return {
@@ -257,19 +276,8 @@ function createFixture(options?: {
   const broker: NativeAdminBrokerClient = {
     cloudModel: vi.fn(async () => {}),
     cloudFeishu: vi.fn(async (args: CloudFeishuAction) => ({
-      ok: true as const,
-      action: args.action,
+      ...linuxFeishuReady,
       appId: args.appId ?? 'cli_cloud_pilot',
-      domain: args.domain ?? 'https://open.feishu.cn',
-      botOpenId: 'ou_bot_cloud_01',
-      botName: '小绿鲸助手',
-      credentials: 'configured' as const,
-      platformConnectivity: 'verified' as const,
-      websocket: 'connected' as const,
-      routeReadiness: 'ready' as const,
-      listenerState: 'active' as const,
-      standaloneConverted: args.action === 'configure',
-      residentRestarted: args.action === 'configure',
     })),
     savedLinuxStatus: vi.fn(async () => savedState),
     reconnectSavedLinux: vi.fn(async () => {
@@ -682,7 +690,10 @@ describe('Lane 2: cloud Feishu administration, error routing, and guided pilot p
       expect(screen.getByTestId<HTMLButtonElement>('cloud-feishu-configure-btn').disabled).toBe(false)
     })
 
-    // Configure & enable -> automatically verifies expired admin session in context, claims ownership, calls cloudFeishu!
+    vi.stubGlobal('__DSH_ADMIN_BROKER__', { cloudFeishu: async () => linuxFeishuReady })
+    vi.mocked(fixture.broker.cloudFeishu).mockImplementation(createWindowNativeAdminBroker().cloudFeishu)
+
+    // Exercise the native client's parser against the Linux helper's success response.
     fixture.setInspect(makeInspect({
       feishuListener: {
         verification: 'verified',
@@ -731,6 +742,62 @@ describe('Lane 2: cloud Feishu administration, error routing, and guided pilot p
     fireEvent.click(upgradeBtn)
     await waitFor(() => {
       expect(fixture.broker.installSavedLinux).toHaveBeenCalledExactlyOnceWith(BASE_CONNECTION)
+    })
+  })
+
+  it('reports an unconfigured Linux listener and keeps the App ID draft when testing', async () => {
+    const fixture = createFixture({
+      inspect: makeInspect({
+        feishuListener: {
+          verification: 'unreachable',
+          configuredAppId: null,
+          botOpenId: null,
+          websocketState: 'stopped',
+          listenerState: 'not_configured',
+          ingressEnabled: false,
+          releasedApps: {},
+        },
+      }),
+    })
+    vi.stubGlobal('__DSH_ADMIN_BROKER__', {
+      cloudFeishu: async () => ({
+        ok: true,
+        configured: false,
+        appId: null,
+        botOpenId: null,
+        botName: null,
+        credentials: 'missing',
+        platformConnectivity: 'not_checked',
+        websocket: 'not_configured',
+        routeReadiness: 'standalone',
+        listenerState: 'not_configured',
+        standaloneReconciled: false,
+        rolledBack: false,
+      }),
+    })
+    vi.mocked(fixture.broker.cloudFeishu).mockImplementation(createWindowNativeAdminBroker().cloudFeishu)
+
+    render(<ResidentPublishPanel actions={fixture.actions} t={key => zh[key]} />)
+    await screen.findByTestId('cloud-saved-connection-banner')
+    fireEvent.click(screen.getByTestId('cloud-tab-feishu'))
+    const appIdField = await screen.findByTestId<HTMLInputElement>('cloud-feishu-app-id-input')
+    fireEvent.change(appIdField, { target: { value: 'cli_draft' } })
+    fireEvent.click(screen.getByTestId('cloud-feishu-test-btn'))
+
+    expect((await screen.findByTestId('cloud-feishu-admin-notice')).textContent).toBe(zh.cloudFeishuErrNotConfigured)
+    expect(appIdField.value).toBe('cli_draft')
+    expect(screen.queryByTestId('cloud-feishu-admin-error')).toBeNull()
+
+    vi.stubGlobal('__DSH_ADMIN_BROKER__', {
+      cloudFeishu: async () => ({
+        ...linuxFeishuReady,
+        websocket: 'connecting',
+        routeReadiness: 'needs_reconcile',
+      }),
+    })
+    fireEvent.click(screen.getByTestId('cloud-feishu-test-btn'))
+    await waitFor(() => {
+      expect(screen.getByTestId('cloud-feishu-admin-notice').textContent).toBe(zh.cloudFeishuTestNotReady)
     })
   })
 

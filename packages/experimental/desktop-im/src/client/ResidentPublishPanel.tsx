@@ -1035,8 +1035,8 @@ export function ResidentPublishPanel({ actions, t }: {
                   setStatus(updated)
                 }}
                 onCompleted={async (result: CloudFeishuStatusClient, verifiedSession: RedactedAdminSessionClient) => {
-                  setBindingAppId(result.appId)
-                  if (result.botOpenId) setBindingBotOpenId(result.botOpenId)
+                  setBindingAppId(result.appId ?? '')
+                  setBindingBotOpenId(result.botOpenId ?? '')
                   const ownership = actions.nativeFeishuOwnership
                   if (ownership) {
                     const refreshedActions = createNativeFeishuActions(broker, verifiedSession, orgStatus, ownership)

@@ -141,15 +141,15 @@ export function CloudFeishuSettings({
   const localOwnsApp = effectiveAppId !== ''
     && localStatus?.localFeishuAppId === effectiveAppId
     && (localStatus.localFeishuEnabled || localStatus.localFeishuPairingActive)
-  const hasConfiguredIngress = Boolean(configuredAppId || lastResult?.credentials === 'configured')
+  const hasConfiguredIngress = lastResult?.configured ?? Boolean(configuredAppId)
 
   const displayedCreds = lastResult
-    ? (lastResult.credentials === 'configured' ? t('cloudFeishuStateOk') : t('cloudFeishuStateMissing'))
+    ? (lastResult.credentials === 'verified' ? t('cloudFeishuStateOk') : t('cloudFeishuStateMissing'))
     : configuredAppId
       ? t('cloudFeishuStateOk')
       : t('cloudFeishuStateMissing')
   const displayedPlatform = lastResult
-    ? (lastResult.platformConnectivity === 'verified' ? t('cloudFeishuStateOk') : t('cloudFeishuStateFailed'))
+    ? (lastResult.platformConnectivity === 'verified' ? t('cloudFeishuStateOk') : t('cloudFeishuStateMissing'))
     : inspectData?.feishuListener.verification === 'verified' && inspectData.feishuListener.listenerState === 'active'
       ? t('cloudFeishuStateOk')
       : t('cloudFeishuStateMissing')
@@ -161,7 +161,9 @@ export function CloudFeishuSettings({
         ? t('cloudFeishuStateOk')
         : t('cloudFeishuStateMissing')
   const displayedRoute = lastResult
-    ? (lastResult.routeReadiness === 'ready' ? t('cloudFeishuStateOk') : t('cloudFeishuStateFailed'))
+    ? (lastResult.configured
+      ? t(lastResult.routeReadiness === 'ready' ? 'cloudFeishuStateOk' : 'cloudFeishuStateFailed')
+      : t('cloudFeishuStateMissing'))
     : inspectData?.feishuListener.verification === 'verified'
       ? t('cloudFeishuStateOk')
       : t('cloudFeishuStateFailed')
@@ -185,8 +187,16 @@ export function CloudFeishuSettings({
         domain,
       })
       setLastResult(result)
-      setAppId(result.appId)
+      if (result.appId !== null) setAppId(result.appId)
       await onCompleted(result, session)
+      if (!result.configured) {
+        setNotice(t('cloudFeishuErrNotConfigured'))
+        return
+      }
+      if (action === 'test' && (result.websocket !== 'connected' || result.routeReadiness !== 'ready')) {
+        setNotice(t('cloudFeishuTestNotReady'))
+        return
+      }
       setNotice(t(
         action === 'configure'
           ? 'cloudFeishuConfiguredNotice'

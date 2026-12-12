@@ -235,21 +235,20 @@ export interface CloudFeishuAction {
   readonly domain?: 'https://open.feishu.cn' | 'https://open.larksuite.com' | undefined
 }
 
-/** Typed redacted status returned after testing, configuring, or rotating cloud Feishu ingress. */
+/** Redacted Linux helper receipt. Testing an unconfigured listener returns a successful receipt without an App ID. */
 export const cloudFeishuStatusResultSchema = z.object({
   ok: z.literal(true),
-  action: z.enum(['test', 'configure', 'rotate']),
-  appId: z.string().min(1),
-  domain: z.string().min(1),
-  botOpenId: z.string().min(1).nullable().optional(),
-  botName: z.string().nullable().optional(),
-  credentials: z.enum(['configured', 'missing']),
-  platformConnectivity: z.enum(['verified', 'failed']),
-  websocket: z.enum(['connected', 'connecting', 'disconnected', 'stopped', 'unknown']),
-  routeReadiness: z.enum(['ready', 'not_ready']),
+  configured: z.boolean(),
+  appId: z.string().min(1).nullable(),
+  botOpenId: z.string().min(1).nullable(),
+  botName: z.string().nullable(),
+  credentials: z.enum(['verified', 'missing']),
+  platformConnectivity: z.enum(['verified', 'not_checked']),
+  websocket: z.enum(['connected', 'connecting', 'disconnected', 'stopped', 'not_configured', 'unknown']),
+  routeReadiness: z.enum(['ready', 'not_ready', 'needs_reconcile', 'unreachable', 'standalone', 'not_configured']),
   listenerState: z.enum(['active', 'stopped', 'not_configured', 'unknown']),
-  standaloneConverted: z.boolean().optional(),
-  residentRestarted: z.boolean().optional(),
+  standaloneReconciled: z.boolean(),
+  rolledBack: z.literal(false),
 }).strict()
 
 /** Parsed redacted result of a cloud Feishu ingress administration action. */
