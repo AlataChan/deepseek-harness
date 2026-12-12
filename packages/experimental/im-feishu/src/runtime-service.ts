@@ -1320,6 +1320,21 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
       throw new TaskAdmissionError('grant-mismatch', 'Group sender has no active Feishu participant access grant')
     }
     const resolvedPerson = activeParticipantGrant?.person ?? person
+    if (pinnedSpec.recipientPolicy === 'group_reply') {
+      const access = assessGroupAudience(
+        composeGroupAudience(requestAudience, true),
+        this.effectivePublishedGrantKeys(pinnedSpec),
+        Date.now(),
+        this.audienceMaxAgeMs,
+      )
+      if (!access.ok) throw new TaskAdmissionError('audience-unresolved', access.reason)
+      return {
+        audience: 'group',
+        person: resolvedPerson,
+        readableSnapshotFiles: resolvePublishedReadableFiles(pinnedSpec, 'group'),
+        requesterDmChatId: undefined,
+      }
+    }
     const observation = requestAudience ?? this.dynamicGroupAudiences.get(identity.chatId)
     const requesterDmChatId = this.resolveVerifiedRequesterDmChat(
       resolvedPerson,
@@ -2986,7 +3001,7 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
           type: 'authorize_result_ack',
           deliveryKey: request.deliveryKey,
           decision: 'uncertain',
-          reason: 'Previous private result send confirmation was lost; refusing automatic replay',
+          reason: 'Previous result send confirmation was lost; refusing automatic replay',
         }
       }
       if (pinnedSpec.pin.resultDeliveryStatus === 'sent') {
@@ -3136,6 +3151,39 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
         deliveryKey: request.deliveryKey,
         decision: 'deny',
         reason: 'Group sender has no active Feishu participant access grant',
+      }
+    }
+    if (pinnedSpec.recipientPolicy === 'group_reply') {
+      const route = this.cloudDeploymentStore?.listBoundGroupRoutes().find(candidate => (
+        candidate.appId === identity.appId && candidate.chatId === identity.chatId
+      ))
+      const access = assessGroupAudience(
+        composeGroupAudience(request.groupAudience, true),
+        this.effectivePublishedGrantKeys(pinnedSpec),
+        Date.now(),
+        this.audienceMaxAgeMs,
+      )
+      const currentGroupReplyEnabled = route?.recipientPolicy === 'group_reply'
+        && route.enabled
+        && route.disabledAt === null
+        && (!pinnedSpec.groupReadable || route.groupReadable)
+      if (request.purpose === 'group_notice' || !currentGroupReplyEnabled || !access.ok) {
+        return {
+          id: request.id,
+          type: 'authorize_result_ack',
+          deliveryKey: request.deliveryKey,
+          decision: 'deny',
+          reason: !access.ok ? access.reason : 'Direct group result delivery is not enabled for this send',
+        }
+      }
+      return {
+        id: request.id,
+        type: 'authorize_result_ack',
+        deliveryKey: request.deliveryKey,
+        decision: 'allow',
+        reason: null,
+        destinationChatId: identity.chatId,
+        destinationKind: 'group_reply',
       }
     }
     const observation = request.groupAudience ?? this.dynamicGroupAudiences.get(identity.chatId)
@@ -3692,7 +3740,7 @@ function resolvePublishedReadableFiles(
   audience: 'private' | 'group',
 ): readonly string[] {
   if (audience === 'private') return pinnedSpec.allowedFiles
-  if (pinnedSpec.recipientPolicy === 'approved_snapshot_to_group') {
+  if (pinnedSpec.recipientPolicy === 'approved_snapshot_to_group' || pinnedSpec.recipientPolicy === 'group_reply') {
     return pinnedSpec.groupReadable ? pinnedSpec.groupReadableFiles : []
   }
   return pinnedSpec.allowedFiles

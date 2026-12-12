@@ -182,6 +182,7 @@ export const feishuGroupRecipientPolicySchema = z.enum([
   'dm_only',
   'group_notice_and_dm',
   'approved_snapshot_to_group',
+  'group_reply',
 ])
 /** Confirmed recipient delivery policy for a bound Feishu group route. */
 export type FeishuGroupRecipientPolicy = z.infer<typeof feishuGroupRecipientPolicySchema>
@@ -345,7 +346,7 @@ export const pinnedDeliveryRecordSchema = z.object({
   boundRoute: boundFeishuGroupRouteSchema.nullable().optional(),
   /** Verified requester private DM chat ID pinned for group-originated private result delivery. */
   requesterDmChatId: z.string().min(1).nullable().optional(),
-  /** Durable send settlement status for the private result delivery (prevents uncertain auto-replay). */
+  /** Durable send settlement status for the result delivery, including direct group replies. */
   resultDeliveryStatus: z.enum(['pending', 'sent', 'unknown']).optional(),
   /** Durable send settlement status for any bounded group status notice. */
   groupNoticeStatus: z.enum(['pending', 'sent', 'unknown']).optional(),
@@ -2569,6 +2570,9 @@ export class CloudDeploymentStore implements AdminControlHandler {
       const effectiveApprovers = revision.manifest !== null
         ? [...revision.manifest.desiredAudience.approvers]
         : [...input.approvers]
+      if (input.recipientPolicy === 'group_reply' && revision.manifest === null) {
+        throw new CloudDeploymentError('REVISION_NOT_ACTIVE', 409, 'Direct group replies require a published AI employee or standing team')
+      }
       if (input.recipientPolicy === 'approved_snapshot_to_group' && effectiveApprovers.length === 0) {
         throw new CloudDeploymentError(
           'APPROVER_REQUIRED',

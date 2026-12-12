@@ -2201,6 +2201,7 @@ fn bind_group_confirmation(spec: &mut AdminConfirmationSpec, body: &Value, chall
     let policy = match body["recipientPolicy"].as_str() {
         Some("dm_only") => "仅私聊",
         Some("group_notice_and_dm") => "群内状态通知，详情私聊",
+        Some("group_reply") => "在原群回复正文，群成员可见",
         Some("approved_snapshot_to_group") => "审批后在群内发布",
         _ => return Err("Invalid Feishu recipient policy".into()),
     };
@@ -2583,6 +2584,10 @@ mod tests {
         bind_group_confirmation(&mut spec, &request, &captured, "tenant").unwrap();
         assert!(spec.audience_summary.contains("chat-123"));
         assert!(!spec.audience_summary.contains("untrusted"));
+        let mut group_reply = request.clone();
+        group_reply["recipientPolicy"] = json!("group_reply");
+        bind_group_confirmation(&mut spec, &group_reply, &captured, "tenant").unwrap();
+        assert!(spec.audience_summary.contains("在原群回复正文，群成员可见"));
         let release = json!({"appId":"app","expectedActiveRevisionId":"revision"});
         spec.action = "release_feishu_app".into();
         assert!(validate_confirmation_binding("/v1/admin/feishu/release",&release,&spec).is_err());

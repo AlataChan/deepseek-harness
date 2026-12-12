@@ -2604,9 +2604,9 @@ describe('Milestone B · Linux admin TLS 1.3, staged revisions, IPC crash recove
         profile: { ...EMPLOYEE, instructions: 'PROMPT_NO_DM', defaultModel: MODEL_V2, capabilities: { allowedTools: ['read'] } },
       },
       tenantId: 'tenant-b3', projectCode: 'proj-b3', workspaceDir: ws2,
-      selectedRelativePaths: ['guidelines-v2.md'], guidelinesFile: 'guidelines-v2.md',
+      selectedRelativePaths: ['guidelines-v2.md', 'only-v2.md'], guidelinesFile: 'guidelines-v2.md',
       defaultModelRoute: MODEL_V2, defaultModelCredentialRef: 'cred-b3', inventory: enrolled.capabilities,
-      desiredAudience: { dmMode: 'disabled', groupReadable: false, groupDeliveryPolicy: 'dm_only', readers: [ALICE] },
+      desiredAudience: { dmMode: 'disabled', groupReadable: false, groupDeliveryPolicy: 'dm_only', readers: [ALICE, BOB] },
     })
     await admin.stageRevision(enrolled.adminToken, { uploadRequestId: 'b3-s-nodm', manifest: relNoDm.manifest, files: relNoDm.files })
     await admin.activateRevision(enrolled.adminToken, {
@@ -2653,6 +2653,81 @@ describe('Milestone B · Linux admin TLS 1.3, staged revisions, IPC crash recove
       deliveryKey: grpDeliveryDmOnly, sessionId: grpDmOnlyAck.sessionId, purpose: 'group_notice',
     })
     expect(grpNoticeDenied.decision).toBe('deny')
+
+    const groupReplyChallenge = await admin.beginGroupBinding(enrolled.adminToken, {
+      appId: ALICE.appId, projectCode: 'proj-b3', targetRevisionId: 'rev-3', authorizedSender: ALICE, ttlMs: 60_000,
+    })
+    await ipc.consumeGroupBindingChallenge({
+      appId: ALICE.appId, tenantId: ALICE.tenantId, chatId: 'oc_b3_group', chatType: 'group',
+      sender: ALICE, botMentioned: true, text: `@_bot ${groupReplyChallenge.code}`, eventId: 'evt-b3-group-reply-capture',
+    })
+    const groupReplyBinding = await admin.confirmGroupBinding(enrolled.adminToken, {
+      challengeId: groupReplyChallenge.challenge.challengeId, botOpenId: 'ou_b3_bot',
+      recipientPolicy: 'group_reply', groupReadable: false, approvers: [],
+    })
+    expect(groupReplyBinding.route).toMatchObject({ chatId: 'oc_b3_group', recipientPolicy: 'group_reply' })
+    const groupReplyDeliveryKey = encodeIngressDeliveryKey({
+      provider: 'feishu', appId: ALICE.appId, tenantId: ALICE.tenantId, chatId: 'oc_b3_group',
+      senderId: ALICE.value, eventId: 'evt-b3-group-reply', senderFamily: 'open_id', chatType: 'group',
+    })
+    const groupAudience = { complete: true, members: [personKey(ALICE), personKey(BOB)], observedAt: new Date().toISOString() }
+    const groupReply = await ipc.submitDelivery({
+      deliveryKey: groupReplyDeliveryKey, requestId: randomUUID(), operatorId: 'op-b3',
+      prompt: 'TAG:EMP_GRP_REPLY', sessionId: null, groupAudience,
+    })
+    await waitDeliveryDone(groupReplyDeliveryKey)
+    expect(runsByTag.get('EMP_GRP_REPLY')?.toolResults.read_v2).not.toContain('READ_OK')
+    expect(runsByTag.get('EMP_GRP_REPLY')?.initialPrompt.match(/^(audience|recipient-policy|readable-files):.+$/gm)).toMatchInlineSnapshot(`
+      [
+        "audience:group",
+        "recipient-policy:group_reply",
+        "readable-files:none",
+      ]
+    `)
+    const groupResult = { deliveryKey: groupReplyDeliveryKey, sessionId: groupReply.sessionId }
+    await expect(ipc.authorizeResult(groupResult)).resolves.toMatchObject({ decision: 'deny' })
+    await expect(ipc.authorizeResult({
+      ...groupResult,
+      groupAudience: { ...groupAudience, members: [...groupAudience.members, 'ungranted-member'] },
+    })).resolves.toMatchObject({ decision: 'deny', reason: 'a group member has no current grant' })
+    await expect(ipc.authorizeResult({
+      ...groupResult, groupAudience: { ...groupAudience, observedAt: new Date().toISOString() },
+    })).resolves.toMatchObject({
+      decision: 'allow', destinationKind: 'group_reply', destinationChatId: 'oc_b3_group',
+    })
+
+    const groupIngressStorage = new IngressStorage(await ingressDb.facility.open(ingressDomainSpec))
+    const deliveredGroupReplies: Array<{ chatId: string | null | undefined; text: string | null }> = []
+    const groupIngress = new IngressService(
+      {
+        maxStoredDeliveries: 100, maxPendingAdmissions: 16, maxPromptBytes: 8192, maxReplyBytes: 8192,
+        maxEventAgeMs: 600_000, maxFutureSkewMs: 60_000, maxOutboxAttempts: 3,
+      },
+      groupIngressStorage,
+      { getClient: () => Promise.resolve(ipc) },
+      { sendReply: async (record) => {
+        deliveredGroupReplies.push({ chatId: record.outboxDestinationChatId, text: record.outboxReplyText })
+        return { messageId: 'om-b3-group-reply' }
+      } },
+      undefined,
+      { fetchGroupMembers: () => Promise.resolve({ ...groupAudience, observedAt: new Date().toISOString() }) },
+    )
+    groupIngress.attachDeploymentRouteStore(ingressRouteStore, { 'tenant-b3': 'op-b3' })
+    cleanups.push(() => groupIngress.close())
+    const groupEvent = {
+      provider: 'feishu' as const, chatType: 'group' as const, senderFamily: 'open_id' as const,
+      appId: BOB.appId, tenantId: BOB.tenantId, chatId: 'oc_b3_group', senderId: BOB.value,
+      eventId: 'evt-b3-origin-reply', messageId: 'om-b3-origin', createTime: Date.now(),
+      text: '@_bot TAG:GRP_INGRESS', mentions: [{ key: '@_bot', openId: 'ou_b3_bot' }],
+    }
+    const delivery = await groupIngress.handleIncomingMessage(groupEvent)
+    await expect.poll(async () => {
+      await groupIngress.dispatchPending()
+      return groupIngressStorage.getDelivery(delivery.deliveryKey)
+    }).toMatchObject({ status: 'completed', outboxStatus: 'sent' })
+    expect(await groupIngress.handleIncomingMessage(groupEvent)).toMatchObject({ duplicate: true })
+    await groupIngress.dispatchPending()
+    expect(deliveredGroupReplies).toEqual([{ chatId: 'oc_b3_group', text: 'DONE:GRP_INGRESS:published-model-v2' }])
 
     // Part B: Standing Team published revision consumes Lead + all 4 spawned seat models,
     // prompts, and per-seat tool limits (NEVER static-forbidden-lead/seat)!

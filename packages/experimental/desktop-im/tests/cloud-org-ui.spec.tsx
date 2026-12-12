@@ -762,7 +762,7 @@ describe('Desktop v2 Cloud Onboarding, Interactive File Picker, Audience Guard, 
       if (path.endsWith('/confirm')) return {
         statusCode: 200, body: { challenge: { ...captured, status: 'confirmed', confirmedAt: revision.createdAt },
           route: { routeId: 'r1', tenantId: session.tenantId, appId, projectCode: revision.projectCode, revisionId: revision.revisionId,
-            generation: 1, chatId: captured.capturedChatId, botOpenId: 'ou-bot', recipientPolicy: 'group_notice_and_dm',
+            generation: 1, chatId: captured.capturedChatId, botOpenId: 'ou-bot', recipientPolicy: 'group_reply',
             groupReadable: false, approvers: [], enabled: true, confirmedByTokenId: 'token-1', confirmedAt: revision.createdAt, disabledAt: null } },
       }
       throw new Error(path)
@@ -775,6 +775,8 @@ describe('Desktop v2 Cloud Onboarding, Interactive File Picker, Audience Guard, 
     fireEvent.change(screen.getByLabelText(en.cloudBindingTenantId), { target: { value: 'org-a' } })
     fireEvent.change(screen.getByLabelText(en.cloudBindingSenderId), { target: { value: 'ou-admin' } })
     fireEvent.change(screen.getByLabelText(en.cloudBindingBotOpenId), { target: { value: 'ou-bot' } })
+    fireEvent.change(screen.getByLabelText(en.cloudBindingPolicy), { target: { value: 'group_reply' } })
+    expect(screen.getByLabelText(en.cloudBindingPolicy)).toHaveProperty('value', 'group_reply')
     fireEvent.click(screen.getByText(en.cloudBeginGroupBinding))
     await screen.findByText('GROUP-012345')
     expect(claim).toHaveBeenCalledWith(appId)
@@ -785,7 +787,7 @@ describe('Desktop v2 Cloud Onboarding, Interactive File Picker, Audience Guard, 
     await waitFor(() => { expect(claim).toHaveBeenCalledTimes(2) })
     expect(vi.mocked(broker.privilegedRequest).mock.calls[0][0]).toMatchObject({
       path: '/v1/admin/feishu/group-binding/confirm',
-      body: { challengeId: challenge.challengeId, botOpenId: 'ou-bot', recipientPolicy: 'group_notice_and_dm', groupReadable: false, approvers: [] },
+      body: { challengeId: challenge.challengeId, botOpenId: 'ou-bot', recipientPolicy: 'group_reply', groupReadable: false, approvers: [] },
       confirmation: { action: 'confirm_group_binding', requestId: challenge.challengeId, candidateRevisionId: revision.revisionId },
     })
     await waitFor(() => { expect(screen.getByText(en.cloudReleaseOwnership)).toHaveProperty('disabled', false) })

@@ -25,6 +25,7 @@ import {
 import {
   activeDeploymentStateSchema,
   boundFeishuGroupRouteSchema,
+  type FeishuGroupRecipientPolicy,
   cloudAuditLogEntrySchema,
   cloudFeishuListenerSnapshotSchema,
   deploymentRevisionRecordSchema,
@@ -424,7 +425,7 @@ export class RemoteResidentAdminClient {
   async confirmGroupBinding(adminToken: string, input: {
     readonly challengeId: string
     readonly botOpenId: string
-    readonly recipientPolicy: 'dm_only' | 'group_notice_and_dm' | 'approved_snapshot_to_group'
+    readonly recipientPolicy: FeishuGroupRecipientPolicy
     readonly groupReadable: boolean
     readonly approvers: readonly CloudAudiencePerson[]
   }): Promise<{ readonly route: BoundFeishuGroupRoute; readonly challenge: RedactedGroupBindingChallenge }> {

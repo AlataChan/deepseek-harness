@@ -510,10 +510,10 @@ export const authorizeResultResponseSchema = z.object({
   deliveryKey: z.string().min(1),
   decision: z.enum(['allow', 'deny', 'uncertain']),
   reason: z.string().nullable(),
-  /** Optional runtime-authorized destination chat ID when group-to-DM routing redirects a result. */
+  /** Chat ID explicitly authorized by the runtime for a group-origin delivery. */
   destinationChatId: z.string().min(1).optional(),
-  /** Optional destination classification for opt-in group-to-DM result or bounded group notice delivery. */
-  destinationKind: z.enum(['origin', 'requester_dm', 'group_notice']).optional(),
+  /** Distinguishes direct group replies, private results, bounded notices, and default origin delivery. */
+  destinationKind: z.enum(['origin', 'requester_dm', 'group_notice', 'group_reply']).optional(),
   /** Optional typed dispatch target pinned for this delivery. */
   dispatchTarget: dispatchTargetSchema.optional(),
   /** Optional bounded group-safe status notice text to send only after requester DM delivery confirms. */

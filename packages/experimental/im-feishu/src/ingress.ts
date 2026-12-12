@@ -828,9 +828,9 @@ export class IngressService implements IngressDurableAcceptor {
         throw new Error('Group status notice exceeds configured byte limit')
       }
       resolvedDestinationChatId = decisionDestinationChatId
-    } else if (destinationKind === 'group_notice') {
+    } else if (destinationKind === 'group_notice' || destinationKind === 'group_reply') {
       if (parsedIdentity.provider !== 'feishu' || parsedIdentity.chatType !== 'group' || decisionDestinationChatId !== parsedIdentity.chatId) {
-        await this.ingressStorage.closeOutbox(record.deliveryKey, 'Invalid group notice destination', false)
+        await this.ingressStorage.closeOutbox(record.deliveryKey, 'Invalid Feishu group destination', false)
         return
       }
       resolvedDestinationChatId = parsedIdentity.chatId
@@ -844,6 +844,13 @@ export class IngressService implements IngressDurableAcceptor {
         if (!active || active.operatorId !== current.operatorId || active.targetTenantId !== current.targetTenantId) {
           await this.ingressStorage.closeOutbox(record.deliveryKey, 'Operator binding revoked', false)
           return undefined
+        }
+        if (destinationKind === 'group_reply') {
+          const route = this.deploymentRouteStore?.findActiveGroupRoute(parsedIdentity.appId, parsedIdentity.chatId)
+          if (route?.recipientPolicy !== 'group_reply' || route.tenantId !== current.targetTenantId) {
+            await this.ingressStorage.closeOutbox(record.deliveryKey, 'Direct group reply policy is no longer active', false)
+            return undefined
+          }
         }
         if (destinationKind === 'requester_dm') {
           const dmBinding = resolvedDestinationChatId !== undefined

@@ -135,7 +135,7 @@ export function ResidentPublishPanel({ actions, t }: {
   const [bindingTenantId, setBindingTenantId] = useState('')
   const [bindingSenderId, setBindingSenderId] = useState('')
   const [bindingBotOpenId, setBindingBotOpenId] = useState('')
-  const [bindingPolicy, setBindingPolicy] = useState<'dm_only' | 'group_notice_and_dm' | 'approved_snapshot_to_group'>('group_notice_and_dm')
+  const [bindingPolicy, setBindingPolicy] = useState<CloudGroupBindingConfirmInput['recipientPolicy']>('group_notice_and_dm')
   const [bindingApproverId, setBindingApproverId] = useState('')
   const [activeChallenge, setActiveChallenge] = useState<CloudGroupChallengeClient | null>(null)
   const [challengeCode, setChallengeCode] = useState<string | null>(null)
@@ -429,7 +429,7 @@ export function ResidentPublishPanel({ actions, t }: {
       desiredAudience: {
         dmMode: 'verified_grant_only',
         groupReadable,
-        groupDeliveryPolicy: bindingPolicy,
+        groupDeliveryPolicy: bindingPolicy === 'group_reply' ? 'group_notice_and_dm' : bindingPolicy,
         ...(bindingApproverId.trim() !== '' && bindingAppId.trim() !== '' && bindingTenantId.trim() !== ''
           ? {
             approvers: [{
@@ -1160,16 +1160,18 @@ export function ResidentPublishPanel({ actions, t }: {
                   value={bindingPolicy}
                   onChange={(event) => {
                     const value = event.target.value
-                    if (value === 'dm_only' || value === 'group_notice_and_dm' || value === 'approved_snapshot_to_group') {
+                    if (value === 'dm_only' || value === 'group_notice_and_dm' || value === 'approved_snapshot_to_group' || value === 'group_reply') {
                       setBindingPolicy(value)
                     }
                   }}
                 >
                   <option value="group_notice_and_dm">{t('cloudPolicyGroupNoticeAndDm')}</option>
+                  <option value="group_reply">{t('cloudPolicyGroupReply')}</option>
                   <option value="dm_only">{t('cloudPolicyDmOnly')}</option>
                   <option value="approved_snapshot_to_group">{t('cloudPolicyApprovedGroup')}</option>
                 </select>
               </div>
+              {bindingPolicy === 'group_reply' && <small className={css.hint}>{t('cloudPolicyGroupReplyHint')}</small>}
               <div className={css.field}>
                 <label htmlFor={`${id}-bindApprover`}>{t('cloudBindingApproverId')}</label>
                 <input
@@ -1343,7 +1345,7 @@ export function ResidentPublishPanel({ actions, t }: {
                 <ul className={css.issueList}>
                   {inspectData.routes.map(route => (
                     <li key={route.routeId}>
-                      {`${route.appId} / ${route.chatId} → ${route.revisionId} (${route.recipientPolicy}${route.enabled && route.disabledAt === null ? '' : `, ${t('cloudRouteDisabled')}`})`}
+                      {`${route.appId} / ${route.chatId} → ${route.revisionId} (${route.recipientPolicy === 'group_reply' ? t('cloudPolicyGroupReply') : route.recipientPolicy}${route.enabled && route.disabledAt === null ? '' : `, ${t('cloudRouteDisabled')}`})`}
                     </li>
                   ))}
                 </ul>

@@ -348,6 +348,8 @@ export const cloudDeploymentRevisionClientSchema = z.object({
   audienceScope: z.enum(['narrow', 'project_members', 'organization_wide']).optional(),
 }).strict()
 
+const cloudGroupRecipientPolicySchema = z.enum(['dm_only', 'group_notice_and_dm', 'approved_snapshot_to_group', 'group_reply'])
+
 /** Confirmed Feishu group route record returned to the Desktop UI. */
 export const cloudBoundRouteClientSchema = z.object({
   routeId: z.string().min(1),
@@ -360,7 +362,7 @@ export const cloudBoundRouteClientSchema = z.object({
   generation: z.number().int().nonnegative(),
   chatId: z.string().min(1),
   botOpenId: z.string().min(1),
-  recipientPolicy: z.enum(['dm_only', 'group_notice_and_dm', 'approved_snapshot_to_group']),
+  recipientPolicy: cloudGroupRecipientPolicySchema,
   groupReadable: z.boolean(),
   approvers: z.array(cloudFeishuPersonClientSchema),
   enabled: z.boolean(),
@@ -616,7 +618,7 @@ export const cloudGroupBindingConfirmInputSchema = z.object({
   challengeId: z.uuid(),
   appId: z.string().trim().min(1).max(256),
   botOpenId: z.string().trim().min(1).max(256),
-  recipientPolicy: z.enum(['dm_only', 'group_notice_and_dm', 'approved_snapshot_to_group']),
+  recipientPolicy: cloudGroupRecipientPolicySchema,
   groupReadable: z.boolean(),
   approvers: z.array(cloudFeishuPersonClientSchema).max(64),
 }).strict()
