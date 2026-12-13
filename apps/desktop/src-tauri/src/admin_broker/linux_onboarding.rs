@@ -1,6 +1,8 @@
 //! First-device setup and resilient saved-connection recovery across a pinned SSH transport.
 //! Cloud SSH identity files authenticate transport only. Device proof requires a Secure Enclave signature.
 use super::*;
+#[path = "cloud_dingtalk.rs"]
+pub mod cloud_dingtalk;
 #[path = "cloud_feishu.rs"]
 pub mod cloud_feishu;
 #[path = "cloud_model.rs"]
@@ -51,6 +53,36 @@ fi"#;
 
 /// Bounded exponential retry backoff schedule in seconds for transient connection failures.
 const RECONNECT_BACKOFF_SECS: &[u64] = &[2, 4, 8, 16, 30, 60];
+
+#[cfg(target_os = "macos")]
+fn prompt_cloud_ingress_secret(org: &str, app_id: &str, dingtalk: bool) -> Result<String, String> {
+    use std::ffi::{CStr, CString};
+    extern "C" {
+        fn dsh_choose_cloud_ingress_secret(
+            org: *const libc::c_char,
+            app_id: *const libc::c_char,
+            dingtalk: libc::c_int,
+        ) -> *mut libc::c_char;
+    }
+    let name = CString::new(org).map_err(|_| "Invalid organization")?;
+    let app = CString::new(app_id).map_err(|_| "Invalid application identifier")?;
+    unsafe {
+        let ptr = dsh_choose_cloud_ingress_secret(name.as_ptr(), app.as_ptr(), i32::from(dingtalk));
+        if ptr.is_null() {
+            return Err("ADMIN_CONFIRMATION_CANCELLED".into());
+        }
+        let input = CStr::from_ptr(ptr).to_bytes();
+        let secret = String::from_utf8(input.to_vec());
+        libc::memset(ptr.cast(), 0, input.len());
+        libc::free(ptr.cast());
+        secret.map_err(|_| "invalid_credentials".to_owned())
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn prompt_cloud_ingress_secret(_: &str, _: &str, _: bool) -> Result<String, String> {
+    Err("Native macOS required".into())
+}
 
 /// Select an existing local organization by its transport trust settings.
 #[derive(Clone, Deserialize)]
@@ -1757,6 +1789,80 @@ impl AdminBroker {
             }
         }
         Err("SAVED_ADMIN_DEVICE_NOT_FOUND".into())
+    }
+
+    fn verify_cloud_ingress_admin(&self, record: &Value, service: &Service) -> Result<Value, String> {
+        let active = self.get_bound_session(
+            &service.tenant_id,
+            &service.endpoint_url,
+            Some(&service.ca_cert_pem),
+            Some(&service.server_cert_sha256),
+        )?;
+        if record["disconnected"] == true
+            || record["enrollment"]["device"]["deviceId"] != active.info.device_id
+            || active.info.member_id != service.first_admin_member_id
+        {
+            return Err("SAVED_ADMIN_DEVICE_NOT_FOUND".into());
+        }
+        let result = self.tls13_pinned_post(
+            &service.endpoint_url,
+            "/v1/admin/deployments/inspect",
+            &service.ca_cert_pem,
+            &service.server_cert_sha256,
+            Some(&format!("Bearer {}", active.session_token)),
+            &json!({}),
+        )?;
+        self.evict_session_if_auth_failed(&service.tenant_id, &result);
+        if result.status_code != 200 {
+            return Err("ADMIN_SESSION_REQUIRED".into());
+        }
+        Ok(result.body)
+    }
+
+    fn run_cloud_ingress_helper(
+        &self,
+        target: &BootstrapTarget,
+        command: String,
+        request: Value,
+        writes_settings: bool,
+        map_error: impl FnOnce(&str, bool) -> String,
+    ) -> Result<Value, String> {
+        self.assert_host_key_pinned_and_matching(&target.host, target.port)?;
+        let mut child = self
+            .bootstrap_ssh_command(target)?
+            .arg("--")
+            .arg(target.destination())
+            .arg(command)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|_| "connection_or_service_error")?;
+        let sent = serde_json::to_writer(child.stdin.take().ok_or("SSH_STDIN_UNAVAILABLE")?, &request);
+        drop(request);
+        let (output, stderr, status) = wait_child_with_timeout_draining(child, Duration::from_secs(120))
+            .map_err(|_| "uncertain_apply")?;
+        if sent.is_err() {
+            return Err("connection_or_service_error".into());
+        }
+        if let Ok(parsed) = serde_json::from_str::<Value>(output.trim()) {
+            if status == 0 && parsed.get("ok") == Some(&Value::Bool(true)) {
+                return Ok(parsed);
+            }
+            if let Some(code) = parsed.get("code").and_then(Value::as_str) {
+                let rolled_back = parsed.get("rolledBack").and_then(Value::as_bool).unwrap_or(false);
+                return Err(map_error(code, rolled_back));
+            }
+        }
+        let err_lower = stderr.to_ascii_lowercase();
+        if err_lower.contains("password is required")
+            || err_lower.contains("not in the sudoers")
+            || err_lower.contains("not allowed to execute")
+            || err_lower.contains("permission denied (publickey")
+        {
+            return Err("ssh_privilege_unavailable".into());
+        }
+        Err(if writes_settings { "uncertain_apply" } else { "connection_or_service_error" }.into())
     }
 
     /// Resume an enrolled device using its saved transport and a fresh native signing challenge.

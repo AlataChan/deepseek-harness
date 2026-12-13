@@ -11,6 +11,7 @@ import { createServer, createConnection } from 'node:net'
 import type { Server, Socket } from 'node:net'
 import { randomUUID } from 'node:crypto'
 import { MAX_FRAME_BYTES, NdjsonLineBuffer } from './ndjson-framing.ts'
+import { publishedConversationTurnSchema, type PublishedConversationTurn } from './published-conversation.ts'
 export { MAX_FRAME_BYTES, NdjsonLineBuffer } from './ndjson-framing.ts'
 import type { Readable, Writable } from 'node:stream'
 import { fstatSync } from 'node:fs'
@@ -167,6 +168,8 @@ export const submitDeliveryRequestSchema = z.object({
   deploymentGeneration: z.number().int().nonnegative().optional(),
   /** Optional verified active private DM chat ID observed by ingress for the requester. */
   requesterDmChatId: z.string().min(1).optional(),
+  /** Earlier public replies in the same group thread or verified replies to the same DM. */
+  conversationHistory: z.array(publishedConversationTurnSchema).readonly().optional(),
 }).strict()
 /** Validated durable delivery admission request. */
 export type SubmitDeliveryRequest = z.infer<typeof submitDeliveryRequestSchema>
@@ -1963,6 +1966,7 @@ export class TenantIpcClient {
       readonly groupAudience?: GroupMembershipObservation | undefined
       readonly deploymentGeneration?: number | undefined
       readonly requesterDmChatId?: string | undefined
+      readonly conversationHistory?: readonly PublishedConversationTurn[] | undefined
     },
     timeoutMs?: number,
   ): Promise<SubmitDeliveryResponse> {
@@ -1980,6 +1984,7 @@ export class TenantIpcClient {
       ...(params.groupAudience !== undefined ? { groupAudience: params.groupAudience } : {}),
       ...(params.deploymentGeneration !== undefined ? { deploymentGeneration: params.deploymentGeneration } : {}),
       ...(params.requesterDmChatId !== undefined ? { requesterDmChatId: params.requesterDmChatId } : {}),
+      ...(params.conversationHistory !== undefined ? { conversationHistory: params.conversationHistory } : {}),
     }
     return this.sendRequest<SubmitDeliveryResponse>(req, 'submit_delivery_ack', timeoutMs)
   }

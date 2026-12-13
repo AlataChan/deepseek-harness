@@ -124,6 +124,8 @@ export interface DesktopAdminBrokerBridge {
   cloudModel(args: Record<string, unknown>): Promise<unknown>
   /** Test, configure, or rotate the cloud Feishu ingress service via native secure input. */
   cloudFeishu(args: Record<string, unknown>): Promise<unknown>
+  /** Test or configure the Linux DingTalk Stream listener via native secure input. */
+  cloudDingTalk(args: Record<string, unknown>): Promise<unknown>
   /** Read redacted live transport and authorization health for a saved Linux connection. */
   savedLinuxStatus(args: Record<string, unknown>): Promise<unknown>
   /** Explicitly reconnect a saved Linux connection, clearing any prior manual disconnect. */
@@ -544,6 +546,7 @@ async function finishDesktopClient(
     discoverLinux: (args: Record<string, unknown>) => options.port.invoke('admin_broker_discover_linux', { args }),
     cloudModel: args => options.port.invoke('admin_broker_cloud_model', { args }),
     cloudFeishu: args => options.port.invoke('admin_broker_cloud_feishu', { args }),
+    cloudDingTalk: args => options.port.invoke('admin_broker_cloud_dingtalk', { args }),
     savedLinuxStatus: args => options.port.invoke('admin_broker_saved_linux_status', { args }),
     reconnectSavedLinux: args => options.port.invoke('admin_broker_reconnect_saved_linux', { args }),
     updateSavedLinuxKey: args => options.port.invoke('admin_broker_update_saved_linux_key', { args }),

@@ -4,10 +4,11 @@
  * @module @deepseek-ai/dsh-experimental-im-feishu/ingress
  */
 import { z } from 'zod'
+import { createHash } from 'node:crypto'
 import { parseTargetTenantId, type IncomingImMessage, type IngressAcceptResult, type IngressDurableAcceptor } from './types.ts'
 import type { TargetTenantId } from './types.ts'
 import { encodeOperatorBindingKey, IngressStorage, type IngressDeliveryRecord, type OperatorBindingRecord } from './storage.ts'
-import { isAdmissionRejected, isNotAdmitted, isSecondWriterRefused } from './ipc.ts'
+import { isAdmissionRejected, isNotAdmitted, isSecondWriterRefused, MAX_FRAME_BYTES } from './ipc.ts'
 import type { TenantIpcClient } from './ipc.ts'
 import { encodeIngressDeliveryKey, parseIngressDeliveryKey } from './delivery-identity.ts'
 import { groupIntakeDecision, stripBoundBotMention, type RegisteredGroupRoute } from './group-mention.ts'
@@ -15,8 +16,10 @@ import type { GroupMembershipObservation } from './group-audience.ts'
 import type { IdentifierFamily } from './person-identity.ts'
 import { parseStage3Command } from './publication-protocol.ts'
 import type { PublicationIngressBridge } from './publication-ingress.ts'
-import type { IngressDeploymentRouteStore } from './ingress-route-state.ts'
+import type { IngressDeploymentRouteStore, IngressGenerationSnapshot } from './ingress-route-state.ts'
 import type { BoundFeishuGroupRoute } from './cloud-deployment-store.ts'
+import { isFeishuTopicReset, samePublishedFeishuConversation, type PublishedConversationTurn } from './published-conversation.ts'
+import { sanitizeOutboundText } from './feishu-normalizer.ts'
 
 /** Expected denial when a callback no longer has an active authorization binding. */
 export class OperatorBindingUnavailableError extends Error {}
@@ -188,6 +191,7 @@ export class IngressService implements IngressDurableAcceptor {
   private participantVerificationChallengeIntake: ParticipantVerificationChallengeIntake | undefined
   private deploymentRouteStore: IngressDeploymentRouteStore | undefined
   private tenantDefaultOperators: Readonly<Record<string, string>> = {}
+  private managedDingTalkBinding: OperatorBindingRecord | undefined
 
   /**
    * @param config - Validated deployment limits.
@@ -245,6 +249,14 @@ export class IngressService implements IngressDurableAcceptor {
   }
 
   /**
+   * Select the exact authenticated private operator binding for a desktop-managed DingTalk stream.
+   * @param binding - Validated binding for this process configuration. It is replaced on restart.
+   */
+  attachManagedDingTalkBinding(binding: OperatorBindingRecord): void {
+    this.managedDingTalkBinding = binding
+  }
+
+  /**
    * Whether at least one static or dynamically committed bound Feishu group route is currently active.
    *
    * @returns True when periodic group membership refresh should run.
@@ -265,13 +277,26 @@ export class IngressService implements IngressDurableAcceptor {
     readonly tenantId: string
     readonly chatId: string
     readonly chatType: 'p2p' | 'group'
+    readonly replyToMessageId?: string | undefined
   }): RegisteredGroupRoute | undefined {
     if (message.provider !== 'feishu' || message.chatType !== 'group') return undefined
     const dynamic = this.deploymentRouteStore?.findActiveGroupRoute(message.appId, message.chatId)
     if (dynamic !== undefined) {
       const converted = this.toRegisteredGroupRoute(dynamic)
-      if (converted && converted.tenantId === message.tenantId) return converted
-      return undefined
+      if (!converted || converted.tenantId !== message.tenantId) return undefined
+      const quoted = message.replyToMessageId
+      const reply = quoted !== undefined && dynamic.recipientPolicy === 'group_reply'
+        ? this.ingressStorage.deliveryForOutboxMessage(quoted)
+        : undefined
+      if (reply?.outboxDestinationChatId === message.chatId && reply.targetTenantId === converted.targetTenantId
+        && reply.operatorId === converted.operatorId) {
+        const source = parseIngressDeliveryKey(reply.deliveryKey)
+        if (source.provider === 'feishu' && source.chatType === 'group' && source.appId === message.appId
+          && source.tenantId === message.tenantId && source.chatId === message.chatId) {
+          return { ...converted, verifiedBotReplyId: quoted }
+        }
+      }
+      return converted
     }
     if (
       this.projectGroup !== undefined
@@ -453,10 +478,12 @@ export class IngressService implements IngressDurableAcceptor {
           const client = await this.clientProvider.getClient(parseTargetTenantId(record.targetTenantId))
           try {
             if (record.status === 'received') {
-              await this.ingressStorage.updateDeliveryStatus(record.deliveryKey, 'in_flight')
               const command = routeCommandOf(record.prompt)
-              if (command) await this.issueOwnerCommand(record, client, command)
-              else if (this.publication && parseStage3Command(record.prompt) !== undefined) {
+              if (command) {
+                await this.ingressStorage.updateDeliveryStatus(record.deliveryKey, 'in_flight')
+                await this.issueOwnerCommand(record, client, command)
+              } else if (this.publication && parseStage3Command(record.prompt) !== undefined) {
+                await this.ingressStorage.updateDeliveryStatus(record.deliveryKey, 'in_flight')
                 await this.issueStage3Command(record, client)
               } else {
                 const groupAudience = isGroupDelivery ? await this.fetchGroupAudience(activeGroupForRecord) : undefined
@@ -466,10 +493,13 @@ export class IngressService implements IngressDurableAcceptor {
                 const pinnedRoute = this.deploymentRouteStore?.getTenantState(record.targetTenantId) !== undefined
                   ? await this.deploymentRouteStore.trackInFlightDelivery(record.targetTenantId, record.deliveryKey)
                   : undefined
+                const conversation = await this.publishedConversationFields(record, pinnedRoute, groupAudience)
+                await this.ingressStorage.updateDeliveryStatus(record.deliveryKey, 'in_flight')
                 const accepted = await client.submitDelivery({
                   deliveryKey: record.deliveryKey, requestId: record.requestId, operatorId: record.operatorId,
                   prompt: record.prompt, sessionId: record.sessionId,
                   ...this.quoteFields(record),
+                  ...conversation,
                   ...(groupAudience !== undefined ? { groupAudience } : {}),
                   ...(pinnedRoute !== undefined ? { deploymentGeneration: pinnedRoute.generation } : {}),
                   ...(requesterDmChatId !== undefined ? { requesterDmChatId } : {}),
@@ -482,8 +512,10 @@ export class IngressService implements IngressDurableAcceptor {
               let delivery = await client.getDelivery(record.deliveryKey)
               let outcome = delivery.reconciliation
               const command = routeCommandOf(currentRecord.prompt)
-              // A non-queued reservation without a receipt is the one case the same delivery is submitted again.
-              if (outcome.state === 'reserved' && outcome.queued !== true && command === undefined
+              // Prepared Feishu context can survive a restart before the tenant receives its first request.
+              const maySubmit = outcome.state === 'reserved' && outcome.queued !== true
+                || outcome.state === 'not_found' && currentRecord.sessionId === null && currentRecord.publishedConversation !== undefined
+              if (maySubmit && command === undefined
                 && !blocked.has(conversation)) {
                 const groupAudience = isGroupDelivery ? await this.fetchGroupAudience(activeGroupForRecord) : undefined
                 const requesterDmChatId = isGroupDelivery
@@ -496,6 +528,7 @@ export class IngressService implements IngressDurableAcceptor {
                   deliveryKey: record.deliveryKey, requestId: record.requestId, operatorId: record.operatorId,
                   prompt: record.prompt, sessionId: record.sessionId,
                   ...this.quoteFields(record),
+                  ...await this.publishedConversationFields(currentRecord, pinnedRoute, groupAudience),
                   ...(groupAudience !== undefined ? { groupAudience } : {}),
                   ...(pinnedRoute !== undefined ? { deploymentGeneration: pinnedRoute.generation } : {}),
                   ...(requesterDmChatId !== undefined ? { requesterDmChatId } : {}),
@@ -757,6 +790,11 @@ export class IngressService implements IngressDurableAcceptor {
     const activeGroupForReply = this.resolveGroupRouteForIdentity(parsedIdentity, record.targetTenantId, record.deliveryKey)
     const isGroupDelivery = parsedIdentity.chatType === 'group' && activeGroupForReply !== undefined
     const groupAudience = isGroupDelivery ? await this.fetchGroupAudience(activeGroupForReply) : undefined
+    const conversation = record.publishedConversation
+    if (conversation?.groupAudienceDigest !== undefined && groupAudienceDigest(groupAudience) !== conversation.groupAudienceDigest) {
+      await this.ingressStorage.closeOutbox(record.deliveryKey, 'Group membership changed during the conversation turn', false)
+      return
+    }
     const requesterDmChatId = isGroupDelivery
       ? this.activeRequesterDmChatFor(parsedIdentity, record.targetTenantId)
       : undefined
@@ -1041,6 +1079,83 @@ export class IngressService implements IngressDurableAcceptor {
     return sameConversation ? { quotedMessageId, quotedDeliveryKey: quoted.deliveryKey } : { quotedMessageId }
   }
 
+  private async publishedConversationFields(
+    record: IngressDeliveryRecord,
+    route: IngressGenerationSnapshot | undefined,
+    groupAudience: GroupMembershipObservation | undefined,
+  ): Promise<{ conversationHistory?: PublishedConversationTurn[] }> {
+    if (route === undefined) return {}
+    const current = parseIngressDeliveryKey(record.deliveryKey)
+    if (current.provider !== 'feishu'
+      || (current.chatType !== 'p2p' && (current.chatType !== 'group'
+        || route.groupRoute?.chatId !== current.chatId || route.groupRoute.recipientPolicy !== 'group_reply'))) return {}
+
+    const digest = groupAudienceDigest(groupAudience)
+    const sameAudience = (prior: IngressDeliveryRecord): boolean => prior.deliveryKey !== record.deliveryKey
+      && prior.targetTenantId === record.targetTenantId && prior.operatorId === record.operatorId
+      && prior.publishedConversation?.generation === route.generation
+      && (current.chatType === 'p2p' || (digest !== undefined && prior.publishedConversation.groupAudienceDigest === digest))
+      && samePublishedFeishuConversation(current, parseIngressDeliveryKey(prior.deliveryKey))
+    const turnFor = (prior: IngressDeliveryRecord): PublishedConversationTurn | undefined => {
+      if (!sameAudience(prior) || prior.status !== 'completed' || prior.outboxStatus !== 'sent' || prior.outboxMessageId === null
+        || prior.outboxReplyText === null
+        || (current.chatType === 'group' && prior.outboxDestinationChatId !== current.chatId)
+        || (current.chatType === 'p2p' && prior.outboxDestinationChatId != null && prior.outboxDestinationChatId !== current.chatId)) return undefined
+      return { deliveryKey: prior.deliveryKey, question: prior.prompt, reply: sanitizeOutboundText(prior.outboxReplyText) }
+    }
+    const stored = this.ingressStorage.getDelivery(record.deliveryKey)?.publishedConversation
+    if (stored !== undefined) {
+      if (stored.generation !== route.generation || stored.groupAudienceDigest !== digest) return {}
+      const turns = stored.history.flatMap((key) => {
+        const prior = this.ingressStorage.getDelivery(key)
+        const turn = prior === undefined ? undefined : turnFor(prior)
+        return turn === undefined ? [] : [turn]
+      })
+      return turns.length > 0 ? { conversationHistory: turns } : {}
+    }
+
+    const recentFirst = []
+    if (!isFeishuTopicReset(record.prompt)) {
+      if (current.chatType === 'p2p') {
+        const candidates = this.ingressStorage.listDeliveries()
+          .filter(prior => prior.receivedAt <= record.receivedAt && sameAudience(prior))
+          .sort((left, right) => right.receivedAt.localeCompare(left.receivedAt))
+        for (const prior of candidates) {
+          if (isFeishuTopicReset(prior.prompt)) break
+          const turn = turnFor(prior)
+          if (turn !== undefined) recentFirst.push(turn)
+        }
+      } else if (record.replyToMessageId !== undefined) {
+        const parent = this.ingressStorage.deliveryForOutboxMessage(record.replyToMessageId)
+        const turn = parent === undefined ? undefined : turnFor(parent)
+        if (parent !== undefined && turn !== undefined) {
+          recentFirst.push(turn)
+          for (const key of [...(parent.publishedConversation?.history ?? [])].reverse()) {
+            const ancestor = this.ingressStorage.getDelivery(key)
+            const earlier = ancestor === undefined ? undefined : turnFor(ancestor)
+            if (earlier === undefined) break
+            recentFirst.push(earlier)
+          }
+        }
+      }
+    }
+    const history: PublishedConversationTurn[] = []
+    const budget = Math.min(this.config.maxPromptBytes, Math.floor(MAX_FRAME_BYTES / 8))
+    let bytes = 2
+    for (const turn of recentFirst) {
+      if (isFeishuTopicReset(turn.question)) break
+      bytes += Buffer.byteLength(JSON.stringify(turn), 'utf8') + 1
+      if (bytes > budget) break
+      history.unshift(turn)
+    }
+    await this.ingressStorage.pinPublishedConversation(record.deliveryKey, {
+      generation: route.generation,
+      history: history.map(turn => turn.deliveryKey),
+      ...(digest !== undefined ? { groupAudienceDigest: digest } : {}),
+    })
+    return history.length > 0 ? { conversationHistory: history } : {}
+  }
+
   private async issueOwnerCommand(
     record: IngressDeliveryRecord, client: TenantDeliveryClient, command: 'refresh',
   ): Promise<void> {
@@ -1076,6 +1191,13 @@ export class IngressService implements IngressDurableAcceptor {
 
   private bindingFor(key: string, targetTenantId?: string): OperatorBindingRecord | undefined {
     const identity = parseIngressDeliveryKey(key)
+    if (identity.provider === 'dingtalk' && this.managedDingTalkBinding) {
+      const binding = this.managedDingTalkBinding
+      return binding.appId === identity.appId && binding.tenantId === identity.tenantId
+        && binding.chatId === identity.chatId && binding.senderId === identity.senderId
+        && (targetTenantId === undefined || binding.targetTenantId === targetTenantId)
+        ? binding : undefined
+    }
     const group = this.groupBinding(identity, targetTenantId, key)
     if (group) return group
     const lookup = (senderId: string) => this.ingressStorage.findActiveBinding(
@@ -1340,6 +1462,11 @@ export class IngressService implements IngressDurableAcceptor {
     await this.bindingTail
     await this.pumping
   }
+}
+
+function groupAudienceDigest(audience: GroupMembershipObservation | undefined): string | undefined {
+  if (!audience?.complete || audience.members.length === 0) return undefined
+  return createHash('sha256').update(JSON.stringify([...new Set(audience.members)].sort())).digest('hex')
 }
 
 function routeCommandOf(prompt: string): 'refresh' | undefined {

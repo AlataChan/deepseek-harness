@@ -211,6 +211,7 @@ mod spec_tests {
             "admin_broker_discover_linux",
             "admin_broker_cloud_model",
             "admin_broker_cloud_feishu",
+            "admin_broker_cloud_dingtalk",
             "admin_broker_saved_linux_status",
             "admin_broker_reconnect_saved_linux",
             "admin_broker_update_saved_linux_key",

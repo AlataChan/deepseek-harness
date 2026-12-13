@@ -20,35 +20,6 @@ enum FeishuAction {
     Rotate,
 }
 
-#[cfg(target_os = "macos")]
-fn prompt_feishu_secret(org: &str, app_id: &str) -> Result<String, String> {
-    use std::ffi::{CStr, CString};
-    extern "C" {
-        fn dsh_choose_cloud_feishu_secret(
-            org: *const libc::c_char,
-            app_id: *const libc::c_char,
-        ) -> *mut libc::c_char;
-    }
-    let name = CString::new(org).map_err(|_| "Invalid organization")?;
-    let app = CString::new(app_id).map_err(|_| "Invalid Feishu App ID")?;
-    unsafe {
-        let ptr = dsh_choose_cloud_feishu_secret(name.as_ptr(), app.as_ptr());
-        if ptr.is_null() {
-            return Err("ADMIN_CONFIRMATION_CANCELLED".into());
-        }
-        let input = CStr::from_ptr(ptr).to_bytes();
-        let secret = String::from_utf8(input.to_vec());
-        libc::memset(ptr.cast(), 0, input.len());
-        libc::free(ptr.cast());
-        secret.map_err(|_| "invalid_credentials".to_owned())
-    }
-}
-
-#[cfg(not(target_os = "macos"))]
-fn prompt_feishu_secret(_: &str, _: &str) -> Result<String, String> {
-    Err("Native macOS required".into())
-}
-
 fn validate_feishu_app_id(value: &str) -> Result<String, String> {
     let trimmed = value.trim();
     if !(4..=128).contains(&trimmed.len())
@@ -109,35 +80,7 @@ impl AdminBroker {
             .as_ref()
             .ok_or("SAVED_ADMIN_DEVICE_NOT_FOUND")?;
 
-        let verify_admin = || -> Result<Value, String> {
-            let active = self.get_bound_session(
-                &service.tenant_id,
-                &service.endpoint_url,
-                Some(&service.ca_cert_pem),
-                Some(&service.server_cert_sha256),
-            )?;
-            if record["disconnected"] == true
-                || record["enrollment"]["device"]["deviceId"] != active.info.device_id
-                || active.info.member_id != service.first_admin_member_id
-            {
-                return Err("SAVED_ADMIN_DEVICE_NOT_FOUND".into());
-            }
-            let result = self.tls13_pinned_post(
-                &service.endpoint_url,
-                "/v1/admin/deployments/inspect",
-                &service.ca_cert_pem,
-                &service.server_cert_sha256,
-                Some(&format!("Bearer {}", active.session_token)),
-                &json!({}),
-            )?;
-            self.evict_session_if_auth_failed(&service.tenant_id, &result);
-            if result.status_code != 200 {
-                return Err("ADMIN_SESSION_REQUIRED".into());
-            }
-            Ok(result.body)
-        };
-
-        let inspected = verify_admin()?;
+        let inspected = self.verify_cloud_ingress_admin(&record, service)?;
         let domain = validate_feishu_domain(args.domain.as_deref())?;
         let app_id = match args.action {
             FeishuAction::Configure => {
@@ -198,63 +141,19 @@ impl AdminBroker {
         if let Some(ref id) = app_id {
             req["appId"] = Value::String(id.clone());
         }
-        if matches!(args.action, FeishuAction::Configure | FeishuAction::Rotate) {
+        let writes_settings = matches!(args.action, FeishuAction::Configure | FeishuAction::Rotate);
+        if writes_settings {
             let prompt_id = app_id.as_deref().unwrap_or("");
-            req["appSecret"] = Value::String(prompt_feishu_secret(&service.organization_name, prompt_id)?);
+            req["appSecret"] = Value::String(prompt_cloud_ingress_secret(&service.organization_name, prompt_id, false)?);
         }
 
-        verify_admin()?;
-        self.assert_host_key_pinned_and_matching(&target.host, target.port)?;
-
+        self.verify_cloud_ingress_admin(&record, service)?;
         let encoded =
             base64::engine::general_purpose::STANDARD.encode(include_bytes!("cloud_feishu.py"));
         let command = format!(
             "exec /usr/bin/sudo -n -- /usr/bin/python3 -I -S -c 'import base64;exec(compile(base64.b64decode(\"{encoded}\"),\"<octopus-feishu>\",\"exec\"))'"
         );
-        let mut child = self
-            .bootstrap_ssh_command(&target)?
-            .arg("--")
-            .arg(target.destination())
-            .arg(command)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|_| "connection_or_service_error")?;
-        let sent = serde_json::to_writer(child.stdin.take().ok_or("SSH_STDIN_UNAVAILABLE")?, &req);
-        drop(req);
-        let wait_result = wait_child_with_timeout_draining(child, Duration::from_secs(120));
-        let (output, stderr, status) = match wait_result {
-            Ok(res) => res,
-            Err(_) => return Err("uncertain_apply".into()),
-        };
-        if sent.is_err() {
-            return Err("connection_or_service_error".into());
-        }
-        if let Ok(parsed) = serde_json::from_str::<Value>(output.trim()) {
-            if status == 0 && parsed.get("ok") == Some(&Value::Bool(true)) {
-                return Ok(parsed);
-            }
-            if let Some(code) = parsed.get("code").and_then(Value::as_str) {
-                let rolled_back = parsed
-                    .get("rolledBack")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
-                return Err(map_feishu_error(code, rolled_back));
-            }
-        }
-        let err_lower = stderr.to_ascii_lowercase();
-        if err_lower.contains("password is required")
-            || err_lower.contains("not in the sudoers")
-            || err_lower.contains("not allowed to execute")
-            || err_lower.contains("permission denied (publickey")
-        {
-            return Err("ssh_privilege_unavailable".into());
-        }
-        if matches!(args.action, FeishuAction::Configure | FeishuAction::Rotate) {
-            return Err("uncertain_apply".into());
-        }
-        Err("connection_or_service_error".into())
+        self.run_cloud_ingress_helper(&target, command, req, writes_settings, map_feishu_error)
     }
 }
 

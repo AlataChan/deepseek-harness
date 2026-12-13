@@ -24,6 +24,8 @@ export interface RegisteredGroupRoute {
   readonly botOpenId: string
   readonly operatorId: string
   readonly targetTenantId: string
+  /** For one inbound event, the quoted reply that ingress verified as sent to this group. */
+  readonly verifiedBotReplyId?: string | undefined
   /** Identifier family requested from Feishu group membership lookup. Defaults to `open_id`. */
   readonly memberIdType?: IdentifierFamily | undefined
 }
@@ -44,18 +46,28 @@ export function classifyGroupMention(mentions: readonly MentionRef[], botOpenId:
 
 /**
  * Decide whether this message may enter the durable inbox as work.
- * A private message stays on the Stage 1 path. A group message is admitted only for the registered chat and the bound bot.
+ * A group delivery requires a bound bot mention or an exact quote of its confirmed public reply.
  * @param message - Normalized chat, identifiers, and mentions.
  * @param route - The one project group, or absent when this deployment has no group.
  * @returns `private` for a DM, `admit` for the bound mention, or `ignore`.
  */
 export function groupIntakeDecision(
-  message: { readonly chatType: 'p2p' | 'group'; readonly chatId: string; readonly appId: string; readonly tenantId: string; readonly mentions?: readonly MentionRef[] },
+  message: {
+    readonly chatType: 'p2p' | 'group'
+    readonly chatId: string
+    readonly appId: string
+    readonly tenantId: string
+    readonly mentions?: readonly MentionRef[]
+    readonly replyToMessageId?: string | undefined
+  },
   route: RegisteredGroupRoute | undefined,
 ): 'private' | 'admit' | 'ignore' {
   if (message.chatType === 'p2p') return 'private'
   if (!route || message.chatId !== route.chatId || message.appId !== route.appId || message.tenantId !== route.tenantId) return 'ignore'
-  return classifyGroupMention(message.mentions ?? [], route.botOpenId) === 'bound-bot' ? 'admit' : 'ignore'
+  const mention = classifyGroupMention(message.mentions ?? [], route.botOpenId)
+  if (mention === 'bound-bot') return 'admit'
+  if (mention === 'chatter' && message.replyToMessageId !== undefined && message.replyToMessageId === route.verifiedBotReplyId) return 'admit'
+  return 'ignore'
 }
 
 /**

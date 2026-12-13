@@ -374,6 +374,8 @@ describe('bootDesktopClient', () => {
     await broker.resumeSavedLinux(session)
     await broker.cloudModel({ connection: session, action: 'configure', model: 'deepseek-flash' })
     await broker.cloudFeishu({ connection: session, action: 'configure', appId: 'cli_test_001' })
+    const dingTalk = { connection: session, action: 'configure', clientId: 'ding-app', corpId: 'ding-corp', senderId: 'sender-1', conversationId: 'cid-test' }
+    await broker.cloudDingTalk(dingTalk)
     await broker.savedLinuxStatus({ connection: session, reconnect: false })
     await broker.reconnectSavedLinux(session)
     await broker.updateSavedLinuxKey(session)
@@ -387,6 +389,7 @@ describe('bootDesktopClient', () => {
       { cmd: 'admin_broker_resume_saved_linux', args: { args: session } },
       { cmd: 'admin_broker_cloud_model', args: { args: { connection: session, action: 'configure', model: 'deepseek-flash' } } },
       { cmd: 'admin_broker_cloud_feishu', args: { args: { connection: session, action: 'configure', appId: 'cli_test_001' } } },
+      { cmd: 'admin_broker_cloud_dingtalk', args: { args: dingTalk } },
       { cmd: 'admin_broker_saved_linux_status', args: { args: { connection: session, reconnect: false } } },
       { cmd: 'admin_broker_reconnect_saved_linux', args: { args: session } },
       { cmd: 'admin_broker_update_saved_linux_key', args: { args: session } },

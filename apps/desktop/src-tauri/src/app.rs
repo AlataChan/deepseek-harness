@@ -174,6 +174,13 @@ async fn admin_broker_cloud_feishu(args: crate::admin_broker::linux_onboarding::
     tauri::async_runtime::spawn_blocking(move || broker.cloud_feishu(args)).await.map_err(map_err)?
 }
 
+/// Test or configure the Linux DingTalk private-chat binding using the saved administrator connection.
+#[tauri::command]
+async fn admin_broker_cloud_dingtalk(args: crate::admin_broker::linux_onboarding::cloud_dingtalk::CloudDingTalkArgs, broker: State<'_, AdminBrokerState>) -> Result<serde_json::Value, String> {
+    let broker = Arc::clone(&broker.0);
+    tauri::async_runtime::spawn_blocking(move || broker.cloud_dingtalk(args)).await.map_err(map_err)?
+}
+
 /// Return redacted live health and recovery state for a saved Linux connection.
 #[tauri::command]
 async fn admin_broker_saved_linux_status(args: crate::admin_broker::linux_onboarding::SavedLinuxStatusArgs, broker: State<'_, AdminBrokerState>) -> Result<Option<crate::admin_broker::linux_onboarding::SavedLinuxConnectionStatus>, String> {
@@ -1221,6 +1228,7 @@ pub fn run() {
             admin_broker_discover_linux,
             admin_broker_cloud_model,
             admin_broker_cloud_feishu,
+            admin_broker_cloud_dingtalk,
             admin_broker_saved_linux_status,
             admin_broker_reconnect_saved_linux,
             admin_broker_update_saved_linux_key,

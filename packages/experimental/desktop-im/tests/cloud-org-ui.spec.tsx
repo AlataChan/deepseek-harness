@@ -169,6 +169,7 @@ function makeFixture(options: { isolated?: boolean; withSession?: boolean } = {}
 
   const broker: NativeAdminBrokerClient = {
     cloudModel: vi.fn(async () => {}),
+    cloudDingTalk: vi.fn(async () => { throw new Error('DingTalk stub unavailable') }),
     cloudFeishu: vi.fn(async () => ({
       ok: true as const,
       action: 'test' as const,

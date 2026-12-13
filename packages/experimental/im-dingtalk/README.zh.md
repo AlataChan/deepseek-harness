@@ -27,6 +27,8 @@ kind: "package-library"
 
 ### 入口
 
+管理员可在 Octopus 桌面端为已启用云端入口的 Linux 试点服务器配置钉钉 Stream。入口与飞书共用同一个服务，精确绑定一个钉钉应用、企业、发送者和私聊会话。当前云端发布版本必须允许该操作者私聊。原生代理独立写入钉钉环境文件，确认 Stream 连通后返回成功。操作步骤见[桌面 IM](../desktop-im/README.zh.md#use-this-package)。
+
 [模块导出](src/index.ts)提供 `DingTalkTransport`、配置 schema、规范化器和出站客户端。`start()` 检查 SDK 已连接标志；SDK 连接 Promise 成功本身不代表就绪。`close()` 停止准入，并在配置期限内等待自有操作完成。
 
 <a id="understand-the-implementation"></a>

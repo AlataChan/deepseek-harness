@@ -254,6 +254,34 @@ export const cloudFeishuStatusResultSchema = z.object({
 /** Parsed redacted result of a cloud Feishu ingress administration action. */
 export type CloudFeishuStatusClient = z.infer<typeof cloudFeishuStatusResultSchema>
 
+/** Non-secret inputs for the saved Linux server's DingTalk private-text integration. */
+export type CloudDingTalkAction =
+  | { readonly connection: SavedLinuxConnection; readonly action: 'test' }
+  | {
+    readonly connection: SavedLinuxConnection
+    readonly action: 'configure'
+    readonly clientId: string
+    readonly corpId: string
+    readonly senderId: string
+    readonly conversationId: string
+  }
+
+/** Reject unexpected fields so the native receipt carries no application secret. */
+const cloudDingTalkStatusResultSchema = z.object({
+  ok: z.literal(true),
+  configured: z.boolean(),
+  clientId: z.string().min(1).nullable(),
+  corpId: z.string().min(1).nullable(),
+  senderId: z.string().min(1).nullable(),
+  conversationId: z.string().min(1).nullable(),
+  credentials: z.enum(['verified', 'missing']),
+  listenerState: z.enum(['active', 'stopped', 'not_configured']),
+  rolledBack: z.literal(false),
+}).strict()
+
+/** Redacted configuration and listener state for the saved Linux server. */
+export type CloudDingTalkStatusClient = z.infer<typeof cloudDingTalkStatusResultSchema>
+
 /** Completed native enrollment and ordinary member credential for the companion. */
 export type LinuxEnrollment = z.infer<typeof nativeEnrollmentSchema>
 
@@ -261,6 +289,7 @@ export type LinuxEnrollment = z.infer<typeof nativeEnrollmentSchema>
 export interface NativeAdminBrokerClient {
   cloudModel(this: void, args: CloudModelAction): Promise<void>
   cloudFeishu(this: void, args: CloudFeishuAction): Promise<CloudFeishuStatusClient>
+  cloudDingTalk(this: void, args: CloudDingTalkAction): Promise<CloudDingTalkStatusClient>
   savedLinuxStatus(this: void, args?: SavedLinuxStatusInput): Promise<SavedLinuxConnectionStatusClient | null>
   reconnectSavedLinux(this: void, args: SavedLinuxConnection): Promise<SavedLinuxConnectionStatusClient>
   updateSavedLinuxKey(this: void, args: SavedLinuxConnection): Promise<SavedLinuxConnectionStatusClient>
@@ -335,6 +364,7 @@ export interface NativeAdminBrokerClient {
 interface RawWindowAdminBroker {
   cloudModel(args: CloudModelAction): Promise<unknown>
   cloudFeishu(args: CloudFeishuAction): Promise<unknown>
+  cloudDingTalk(args: CloudDingTalkAction): Promise<unknown>
   savedLinuxStatus(args: Record<string, unknown>): Promise<unknown>
   reconnectSavedLinux(args: SavedLinuxConnection): Promise<unknown>
   updateSavedLinuxKey(args: SavedLinuxConnection): Promise<unknown>
@@ -392,6 +422,11 @@ export function createWindowNativeAdminBroker(): NativeAdminBrokerClient {
       const raw = getRawWindowBroker()
       if (!raw) throw unavailableError()
       return cloudFeishuStatusResultSchema.parse(await raw.cloudFeishu(args))
+    },
+    cloudDingTalk: async (args) => {
+      const raw = getRawWindowBroker()
+      if (!raw) throw unavailableError()
+      return cloudDingTalkStatusResultSchema.parse(await raw.cloudDingTalk(args))
     },
     savedLinuxStatus: async (args = {}) => {
       const raw = getRawWindowBroker()

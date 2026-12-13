@@ -195,6 +195,7 @@ export class IngressDeploymentRouteStore implements IngressRouteCoordinator {
   private readonly notificationDeliveries: KvTable<string, IngressNotificationDeliveryRecord>
   private readonly now: () => number
   private listenerHooks: IngressFeishuListenerHooks | undefined
+  private dingTalkStatus: ((tenantId: string) => IngressFeishuListenerStatus['dingTalk']) | undefined
   private notificationHooks: IngressNotificationDeliveryHooks | undefined
   private dmBindingHooks: IngressDmBindingHooks | undefined
   private chain: Promise<unknown> = Promise.resolve()
@@ -221,6 +222,14 @@ export class IngressDeploymentRouteStore implements IngressRouteCoordinator {
    */
   setFeishuListenerHooks(hooks: IngressFeishuListenerHooks | undefined): void {
     this.listenerHooks = hooks
+  }
+
+  /**
+   * Report the live DingTalk stream owned by the configured tenant alongside Feishu status.
+   * @param status - Reads the current authenticated stream state for the given tenant.
+   */
+  setDingTalkListenerStatus(status: (tenantId: string) => IngressFeishuListenerStatus['dingTalk']): void {
+    this.dingTalkStatus = status
   }
 
   /**
@@ -685,6 +694,7 @@ export class IngressDeploymentRouteStore implements IngressRouteCoordinator {
         botOpenId,
         listenerState,
         websocketState,
+        dingTalk: this.dingTalkStatus?.(tenantId),
         activeIngressEnabled: state?.activeIngressEnabled ?? false,
         activeGroupRouteChatId: state?.activeGroupRoute?.enabled && state.activeGroupRoute.disabledAt === null
           ? state.activeGroupRoute.chatId
@@ -1135,6 +1145,7 @@ const routeIpcResponseSchema = z.discriminatedUnion('type', [
     botOpenId: z.string().min(1).nullable().optional(),
     listenerState: z.enum(['active', 'stopped', 'not_configured']),
     websocketState: z.enum(['connected', 'connecting', 'disconnected', 'stopped', 'not_configured']).optional(),
+    dingTalk: z.object({ clientId: z.string().min(1), connected: z.boolean() }).strict().optional(),
     activeIngressEnabled: z.boolean(),
     activeGroupRouteChatId: z.string().min(1).nullable(),
     releasedApps: z.record(z.string().min(1), ingressReleasedAppRecordSchema),
@@ -1528,6 +1539,7 @@ export class IngressRouteIpcServer {
           ...(status.botOpenId !== undefined ? { botOpenId: status.botOpenId } : {}),
           listenerState: status.listenerState,
           ...(status.websocketState !== undefined ? { websocketState: status.websocketState } : {}),
+          ...(status.dingTalk !== undefined ? { dingTalk: status.dingTalk } : {}),
           activeIngressEnabled: status.activeIngressEnabled,
           activeGroupRouteChatId: status.activeGroupRouteChatId,
           releasedApps: status.releasedApps,
@@ -1723,6 +1735,7 @@ export class IngressRouteIpcClient implements IngressRouteCoordinator {
       ...(res.botOpenId !== undefined ? { botOpenId: res.botOpenId } : {}),
       listenerState: res.listenerState,
       ...(res.websocketState !== undefined ? { websocketState: res.websocketState } : {}),
+      ...(res.dingTalk !== undefined ? { dingTalk: res.dingTalk } : {}),
       activeIngressEnabled: res.activeIngressEnabled,
       activeGroupRouteChatId: res.activeGroupRouteChatId,
       releasedApps: res.releasedApps,

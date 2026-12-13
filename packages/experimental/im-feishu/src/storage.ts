@@ -74,6 +74,12 @@ export const ingressDeliverySchema = z.object({
   replyRoute: imReplyRouteSchema.nullable().default(null),
   /** Platform message this delivery quotes. Omitted on rows written before quote replies were stored. */
   replyToMessageId: z.string().min(1).optional(),
+  /** Delivery keys chosen on first dispatch for deterministic retry and recovery. */
+  publishedConversation: z.object({
+    generation: z.number().int().nonnegative(),
+    history: z.array(z.string().min(1)),
+    groupAudienceDigest: z.string().min(1).optional(),
+  }).strict().optional(),
   status: z.enum(['received', 'in_flight', 'completed', 'failed', 'unknown']),
   receivedAt: z.string().min(1),
   updatedAt: z.string().min(1),
@@ -652,6 +658,23 @@ export class IngressStorage {
       if (record.outboxStatus === 'sent' && record.outboxMessageId === messageId) return record
     }
     return undefined
+  }
+
+  /**
+   * Persist the first set of prior replies chosen for a published conversation turn.
+   * @param deliveryKey - Delivery whose context is being prepared.
+   * @param conversation - Active deployment generation and prior delivery keys, oldest first.
+   * @returns The immutable selection, including an empty history when this is a new topic.
+   */
+  async pinPublishedConversation(
+    deliveryKey: string,
+    conversation: NonNullable<IngressDeliveryRecord['publishedConversation']>,
+  ): Promise<NonNullable<IngressDeliveryRecord['publishedConversation']>> {
+    const record = await this.deliveriesTable.update(deliveryKey, current => ({
+      ...current,
+      publishedConversation: current.publishedConversation ?? conversation,
+    }))
+    return record.publishedConversation ?? conversation
   }
 
   /**

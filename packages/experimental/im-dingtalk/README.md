@@ -27,6 +27,8 @@ Use the transport from an explicitly configured IM ingress profile. Its acceptor
 
 ### Entry point
 
+Octopus administrators can configure the Linux pilot's DingTalk Stream from the desktop on a server with cloud ingress already enabled. The profile accepts one exact application, enterprise, sender, and private conversation binding alongside Feishu. The active cloud release must permit direct messages for that operator. The native broker writes the DingTalk environment separately and waits for the live Stream before reporting success. See [Desktop IM](../desktop-im/README.md#use-this-package) for the setup flow.
+
 The [module exports](src/index.ts) provide `DingTalkTransport`, its configuration schema, normalizer and outbound client. `start()` verifies the SDK connected flag; a resolved SDK connection promise alone does not establish readiness. `close()` blocks admission and awaits owned work within its configured deadline.
 
 <a id="understand-the-implementation"></a>

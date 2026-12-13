@@ -104,16 +104,19 @@ char *dsh_choose_cloud_model_key(const char *organization_utf8) {
     return key;
 }
 
-// Called after an OS-owned administrator confirmation. The Feishu App Secret never enters the WebView.
-char *dsh_choose_cloud_feishu_secret(const char *organization_utf8, const char *app_id_utf8) {
+// Called after an OS-owned administrator confirmation. The platform secret stays outside the WebView.
+char *dsh_choose_cloud_ingress_secret(const char *organization_utf8, const char *app_id_utf8, int dingtalk) {
     __block char *secret = NULL;
     void (^present)(void) = ^{
         NSAlert *alert = [[NSAlert alloc] init];
-        alert.messageText = @"配置云端飞书 App Secret";
+        NSString *platform = dingtalk ? @"钉钉" : @"飞书";
+        NSString *secretName = dingtalk ? @"AppSecret" : @"App Secret";
+        NSString *idName = dingtalk ? @"Client ID" : @"App ID";
+        alert.messageText = [NSString stringWithFormat:@"配置云端%@ %@", platform, secretName];
         NSString *organization = [NSString stringWithUTF8String:organization_utf8];
         NSString *appId = [NSString stringWithUTF8String:app_id_utf8];
         alert.informativeText = [NSString stringWithFormat:
-            @"App Secret 仅通过已验证的 SSH 连接写入「%@」的飞书接入服务（App ID: %@），不会进入浏览器或租户进程环境。", organization, appId];
+            @"%@ 通过已验证的 SSH 连接写入「%@」的%@接入服务（%@ %@）。", secretName, organization, platform, idName, appId];
         NSSecureTextField *field = [[NSSecureTextField alloc] initWithFrame:NSMakeRect(0, 0, 350, 26)];
         alert.accessoryView = field;
         [alert addButtonWithTitle:@"验证并启用"];

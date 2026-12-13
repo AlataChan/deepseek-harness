@@ -24,6 +24,7 @@ import type {
   RedactedAdminSessionClient,
   SavedLinuxConnectionStatusClient,
 } from '../src/client/native-broker.ts'
+import type { ImSnapshot } from '../src/types.ts'
 import { en, zh, type ImLocaleKey } from '../src/client/locales.ts'
 
 afterEach(() => {
@@ -275,6 +276,7 @@ function createFixture(options?: {
 
   const broker: NativeAdminBrokerClient = {
     cloudModel: vi.fn(async () => {}),
+    cloudDingTalk: vi.fn(async () => { throw new Error('DingTalk stub unavailable') }),
     cloudFeishu: vi.fn(async (args: CloudFeishuAction) => ({
       ...linuxFeishuReady,
       appId: args.appId ?? 'cli_cloud_pilot',
@@ -646,6 +648,67 @@ describe('Lane 1: saved Linux connection recovery, targeted recovery, and in-con
 })
 
 describe('Lane 2: cloud Feishu administration, error routing, and guided pilot participant grants', () => {
+  it('tests and configures cloud DingTalk from a registered Mac without exposing its secret in the renderer', async () => {
+    const fixture = createFixture({
+      saved: makeSavedStatus({ state: 'connected', adminSessionActive: false, adminSessionExpiresAt: null }),
+      session: null,
+    })
+    const credentials = { clientId: 'ding-app', corpId: 'ding-corp', senderId: 'sender-1', conversationId: 'cid-test' }
+    const cloudDingTalk = vi.fn()
+      .mockResolvedValueOnce({ ok: true, configured: false, clientId: null, corpId: null, senderId: null, conversationId: null,
+        credentials: 'missing', listenerState: 'not_configured', rolledBack: false })
+      .mockResolvedValueOnce({ ok: true, configured: true, ...credentials,
+        credentials: 'verified', listenerState: 'active', rolledBack: false })
+    vi.stubGlobal('__DSH_ADMIN_BROKER__', { cloudDingTalk })
+    vi.mocked(fixture.broker.cloudDingTalk).mockImplementation(createWindowNativeAdminBroker().cloudDingTalk)
+    render(<ResidentPublishPanel actions={fixture.actions} t={key => zh[key]} />)
+
+    fireEvent.click(await screen.findByTestId('cloud-tab-dingtalk'))
+    const settings = await screen.findByTestId('cloud-dingtalk-admin-section')
+    const configure = within(settings).getByRole('button', { name: zh.cloudDingTalkConfigure })
+    expect(configure).toHaveProperty('disabled', true)
+    expect(settings.querySelector('input[type="password"]')).toBeNull()
+    fireEvent.click(within(settings).getByRole('button', { name: zh.cloudDingTalkTest }))
+
+    await within(settings).findByText(zh.cloudDingTalkNotConfigured)
+    expect(fixture.broker.resumeSavedLinux).toHaveBeenCalledExactlyOnceWith(BASE_CONNECTION)
+    expect(cloudDingTalk).toHaveBeenNthCalledWith(1, { connection: BASE_CONNECTION, action: 'test' })
+
+    fireEvent.change(within(settings).getByLabelText(zh.cloudDingTalkClientId), { target: { value: credentials.clientId } })
+    fireEvent.change(within(settings).getByLabelText(zh.cloudDingTalkCorpId), { target: { value: credentials.corpId } })
+    fireEvent.change(within(settings).getByLabelText(zh.cloudDingTalkSenderId), { target: { value: credentials.senderId } })
+    fireEvent.change(within(settings).getByLabelText(zh.cloudDingTalkConversationId), { target: { value: credentials.conversationId } })
+    fireEvent.click(configure)
+    await within(settings).findByText(zh.cloudDingTalkReady)
+    expect(cloudDingTalk).toHaveBeenNthCalledWith(2, { connection: BASE_CONNECTION, action: 'configure', ...credentials })
+    expect(fixture.broker.cloudFeishu).not.toHaveBeenCalled()
+  })
+
+  it('reuses local DingTalk verified IDs and prevents a second listener for that application', async () => {
+    const fixture = createFixture()
+    const localDingTalk: ImSnapshot = {
+      channel: 'dingtalk', enabled: true, secretConfigured: true, phase: 'connected', error: null,
+      config: {
+        appId: 'ding-app', tenantId: 'ding-corp', senderId: '$:sender-1', chatId: 'cid+same/==',
+        cwd: '/workspace', provider: 'deepseek-official', model: 'deepseek-chat',
+      },
+    }
+    const t = (key: ImLocaleKey) => zh[key]
+    const { rerender } = render(<ResidentPublishPanel actions={fixture.actions} localDingTalk={localDingTalk} t={t} />)
+    fireEvent.click(await screen.findByTestId('cloud-tab-dingtalk'))
+    const settings = await screen.findByTestId('cloud-dingtalk-admin-section')
+    fireEvent.click(within(settings).getByRole('button', { name: zh.cloudDingTalkCopyLocal }))
+    expect(within(settings).getByLabelText(zh.cloudDingTalkConversationId)).toHaveProperty('value', 'cid+same/==')
+    expect(within(settings).getByText(zh.cloudDingTalkLocalConflict)).toBeTruthy()
+    const configure = within(settings).getByRole('button', { name: zh.cloudDingTalkConfigure })
+    expect(configure).toHaveProperty('disabled', true)
+
+    rerender(<ResidentPublishPanel actions={fixture.actions} localDingTalk={{
+      ...localDingTalk, enabled: false, phase: 'off',
+    }} t={t} />)
+    expect(configure).toHaveProperty('disabled', false)
+  })
+
   it('never leaks legacy Bootstrap Secret UI for native devices, blocks local listener conflict, configures/rotates Feishu without secret inputs, and maps version_mismatch to Linux update', async () => {
     const t = (key: ImLocaleKey) => zh[key]
     const fixture = createFixture({

@@ -36,6 +36,8 @@ import {
   CloudFeishuParticipantsSection,
   CloudFeishuSettings,
 } from './CloudFeishuSettings.tsx'
+import { CloudDingTalkSettings } from './CloudDingTalkSettings.tsx'
+import type { ImSnapshot } from '../types.ts'
 import {
   CloudReleaseReviewForm,
   type CloudReleaseReviewActions,
@@ -102,8 +104,9 @@ type Translation = (key: ImLocaleKey) => string
  * @param props - Injected cloud actions and localized dictionary function.
  * @returns Accessible section covering enrollment, preflight, Linux validation, activation, and Feishu group binding.
  */
-export function ResidentPublishPanel({ actions, t }: {
+export function ResidentPublishPanel({ actions, localDingTalk, t }: {
   actions: ResidentCloudActions
+  localDingTalk?: ImSnapshot | undefined
   t: Translation
 }) {
   const id = useId()
@@ -145,7 +148,7 @@ export function ResidentPublishPanel({ actions, t }: {
   const [errorMessage, setErrorMessage] = useState<string | null>(null)
 
   const hasV2OrgFlow = Boolean(actions.org && actions.review && actions.inbox)
-  const [activeTab, setActiveTab] = useState<'connect' | 'install' | 'review' | 'inbox' | 'feishu'>(
+  const [activeTab, setActiveTab] = useState<'connect' | 'install' | 'review' | 'inbox' | 'feishu' | 'dingtalk'>(
     hasV2OrgFlow ? 'connect' : 'feishu',
   )
   const [orgStatus, setOrgStatus] = useState<CloudOrgConnectionSummary | null>(null)
@@ -557,7 +560,32 @@ export function ResidentPublishPanel({ actions, t }: {
           >
             {t('cloudTabFeishuAdvanced')}
           </button>
+          {orgStatus?.role === 'admin' && orgStatus.nativeAdminDevice && (
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === 'dingtalk'}
+              className={`${css.tabBtn} ${activeTab === 'dingtalk' ? css.tabActive : ''}`}
+              onClick={() => setActiveTab('dingtalk')}
+              data-testid="cloud-tab-dingtalk"
+            >
+              {t('cloudTabDingTalk')}
+            </button>
+          )}
         </div>
+      )}
+
+      {activeTab === 'dingtalk' && orgStatus?.role === 'admin' && orgStatus.nativeAdminDevice && savedLinuxRef && (
+        <CloudDingTalkSettings
+          connection={savedLinuxRef}
+          broker={broker}
+          busy={busy}
+          available={orgReachable && isolation?.isolated === true}
+          localDingTalk={localDingTalk}
+          ensureAdminSession={ensureAdminSession}
+          onOpenServerUpdate={() => { setActiveTab('install') }}
+          t={t}
+        />
       )}
 
       {hasV2OrgFlow && actions.org && (activeTab === 'connect' || activeTab === 'install') && (

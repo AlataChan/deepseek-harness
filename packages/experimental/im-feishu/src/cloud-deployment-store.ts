@@ -602,6 +602,7 @@ export interface IngressFeishuListenerStatus {
   readonly botOpenId?: string | null | undefined
   readonly listenerState: 'active' | 'stopped' | 'not_configured'
   readonly websocketState?: 'connected' | 'connecting' | 'disconnected' | 'stopped' | 'not_configured' | undefined
+  readonly dingTalk?: { readonly clientId: string; readonly connected: boolean } | undefined
   readonly activeIngressEnabled: boolean
   readonly activeGroupRouteChatId: string | null
   readonly releasedApps: Readonly<Record<string, { readonly releasedAt: string; readonly releaseRequestId: string }>>

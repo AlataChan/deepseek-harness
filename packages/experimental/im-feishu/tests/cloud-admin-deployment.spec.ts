@@ -31,7 +31,7 @@ import * as ToolAskUser from '@deepseek-ai/dsh-tool-ask-user'
 import TeamService from '@deepseek-ai/dsh-experimental-agent-team'
 import * as ToolAgentTeam from '@deepseek-ai/dsh-experimental-tool-agent-team'
 import { TestSessionQuery } from '../../agent-team/tests/test-session-query.ts'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import * as runtimePlugin from '../src/runtime-plugin.ts'
 import * as ingressPlugin from '../src/ingress-plugin.ts'
 import * as gatewayPlugin from '../src/gateway-plugin.ts'
@@ -2192,7 +2192,7 @@ describe('Milestone B · Linux admin TLS 1.3, staged revisions, IPC crash recove
           return
         }
 
-        const tagMatch = /TAG:([A-Z0-9_-]+)/.exec(allUserTexts)
+        const tagMatch = /TAG:([A-Z0-9_-]+)/.exec(allUserTexts.split('user-request:\n').at(-1) ?? '')
         const tag = tagMatch?.[1] ?? 'UNKNOWN'
         const snapMatch = /snapshot:(\S+)/.exec(allUserTexts)
         const snapVer = snapMatch?.[1] ?? ''
@@ -2698,6 +2698,7 @@ describe('Milestone B · Linux admin TLS 1.3, staged revisions, IPC crash recove
 
     const groupIngressStorage = new IngressStorage(await ingressDb.facility.open(ingressDomainSpec))
     const deliveredGroupReplies: Array<{ chatId: string | null | undefined; text: string | null }> = []
+    let groupMembers = groupAudience.members
     const groupIngress = new IngressService(
       {
         maxStoredDeliveries: 100, maxPendingAdmissions: 16, maxPromptBytes: 8192, maxReplyBytes: 8192,
@@ -2706,11 +2707,12 @@ describe('Milestone B · Linux admin TLS 1.3, staged revisions, IPC crash recove
       groupIngressStorage,
       { getClient: () => Promise.resolve(ipc) },
       { sendReply: async (record) => {
+        if (record.prompt === '开启新话题') throw new Error('Reset confirmation send was unconfirmed')
         deliveredGroupReplies.push({ chatId: record.outboxDestinationChatId, text: record.outboxReplyText })
-        return { messageId: 'om-b3-group-reply' }
+        return { messageId: `om-b3-reply-${deliveredGroupReplies.length}` }
       } },
       undefined,
-      { fetchGroupMembers: () => Promise.resolve({ ...groupAudience, observedAt: new Date().toISOString() }) },
+      { fetchGroupMembers: () => Promise.resolve({ ...groupAudience, members: groupMembers, observedAt: new Date().toISOString() }) },
     )
     groupIngress.attachDeploymentRouteStore(ingressRouteStore, { 'tenant-b3': 'op-b3' })
     cleanups.push(() => groupIngress.close())
@@ -2728,6 +2730,49 @@ describe('Milestone B · Linux admin TLS 1.3, staged revisions, IPC crash recove
     expect(await groupIngress.handleIncomingMessage(groupEvent)).toMatchObject({ duplicate: true })
     await groupIngress.dispatchPending()
     expect(deliveredGroupReplies).toEqual([{ chatId: 'oc_b3_group', text: 'DONE:GRP_INGRESS:published-model-v2' }])
+
+    const quotedFollowup = await groupIngress.handleIncomingMessage({
+      ...groupEvent, eventId: 'evt-b3-quoted-followup', messageId: 'om-b3-quoted-followup',
+      senderId: ALICE.value, text: 'TAG:GRP_FOLLOWUP', mentions: [], replyToMessageId: 'om-b3-reply-1',
+    })
+    const submit = vi.spyOn(ipc, 'submitDelivery').mockRejectedValueOnce(new Error('Connection lost before submit'))
+    await expect(groupIngress.dispatchPending()).rejects.toThrow()
+    expect(groupIngressStorage.getDelivery(quotedFollowup.deliveryKey)?.publishedConversation?.history).toEqual([delivery.deliveryKey])
+    submit.mockRestore()
+    await expect.poll(async () => {
+      await groupIngress.dispatchPending()
+      return groupIngressStorage.getDelivery(quotedFollowup.deliveryKey)?.outboxStatus
+    }).toBe('sent')
+    expect(runsByTag.get('GRP_FOLLOWUP')?.initialPrompt.match(/Earlier messages[^\n]*\n(.*)/)?.[1]).toMatchInlineSnapshot('"[{"question":"TAG:GRP_INGRESS","reply":"DONE:GRP_INGRESS:published-model-v2"}]"')
+    expect(deliveredGroupReplies.at(-1)).toEqual({ chatId: 'oc_b3_group', text: 'DONE:GRP_FOLLOWUP:published-model-v2' })
+
+    groupMembers = [personKey(ALICE)]
+    const rosterChanged = await groupIngress.handleIncomingMessage({
+      ...groupEvent, eventId: 'evt-b3-new-roster', messageId: 'om-b3-new-roster',
+      senderId: ALICE.value, text: 'TAG:GRP_ROSTER_CHANGED', mentions: [], replyToMessageId: 'om-b3-reply-2',
+    })
+    await expect.poll(async () => {
+      await groupIngress.dispatchPending()
+      return groupIngressStorage.getDelivery(rosterChanged.deliveryKey)?.outboxStatus
+    }).toBe('sent')
+    expect(runsByTag.get('GRP_ROSTER_CHANGED')?.initialPrompt).not.toContain('DONE:GRP_FOLLOWUP')
+    groupMembers = groupAudience.members
+
+    const unknownQuote = await groupIngress.handleIncomingMessage({
+      ...groupEvent, eventId: 'evt-b3-unknown-quote', messageId: 'om-b3-unknown-quote',
+      text: 'TAG:GRP_UNKNOWN_QUOTE', mentions: [], replyToMessageId: 'om-b3-unrelated-message',
+    })
+    expect(groupIngressStorage.getDelivery(unknownQuote.deliveryKey)?.status).toBe('failed')
+    expect(runsByTag.has('GRP_UNKNOWN_QUOTE')).toBe(false)
+
+    const newGroupTopic = await groupIngress.handleIncomingMessage({
+      ...groupEvent, eventId: 'evt-b3-new-topic', messageId: 'om-b3-new-topic', text: '@_bot TAG:GRP_NEW_TOPIC',
+    })
+    await expect.poll(async () => {
+      await groupIngress.dispatchPending()
+      return groupIngressStorage.getDelivery(newGroupTopic.deliveryKey)?.outboxStatus
+    }).toBe('sent')
+    expect(runsByTag.get('GRP_NEW_TOPIC')?.initialPrompt).not.toContain('DONE:GRP_INGRESS:published-model-v2')
 
     // Part B: Standing Team published revision consumes Lead + all 4 spawned seat models,
     // prompts, and per-seat tool limits (NEVER static-forbidden-lead/seat)!
@@ -2800,7 +2845,7 @@ describe('Milestone B · Linux admin TLS 1.3, staged revisions, IPC crash recove
       tenantId: 'tenant-b3', projectCode: 'proj-b3', workspaceDir: ws1,
       selectedRelativePaths: ['guidelines-v1.md'], guidelinesFile: 'guidelines-v1.md',
       defaultModelRoute: TEAM_LEAD_V1, defaultModelCredentialRef: 'cred-b3', inventory: enrolled.capabilities,
-      desiredAudience: { dmMode: 'verified_grant_only', groupReadable: false, groupDeliveryPolicy: 'group_notice_and_dm', readers: [ALICE] },
+      desiredAudience: { dmMode: 'verified_grant_only', groupReadable: false, groupDeliveryPolicy: 'group_notice_and_dm', readers: [ALICE, BOB] },
     })
     const teamRel2 = await deriveCloudReleaseFromLocalAuthoring({
       source: makeStandingTeamSource(TEAM_LEAD_V2, TEAM_SEAT_V2, 'V2'),
@@ -2835,6 +2880,35 @@ describe('Milestone B · Linux admin TLS 1.3, staged revisions, IPC crash recove
     const drafterV1Seat = seatSpawnsObserved.find(s => s.prompt.includes('SEAT_PROMPT_V1_DRAFTER'))
     expect(drafterV1Seat).toBeDefined()
     expect(drafterV1Seat!.advertisedTools).toContain('write')
+
+    const submitPrivate = async (person: VerifiedPerson, chatId: string, eventId: string, text: string, deliveryState = 'sent') => {
+      await groupIngressStorage.putBinding({
+        bindingKey: encodeOperatorBindingKey('feishu', person.appId, person.tenantId, chatId, person.value),
+        provider: 'feishu', appId: person.appId, tenantId: person.tenantId, chatId,
+        senderId: person.value, senderFamily: 'open_id', verifiedChatType: 'p2p',
+        targetTenantId: 'tenant-b3', operatorId: 'op-b3', authorizedAt: new Date().toISOString(), revokedAt: null,
+      })
+      const event = await groupIngress.handleIncomingMessage({
+        provider: 'feishu', appId: person.appId, tenantId: person.tenantId,
+        chatId, senderId: person.value, senderFamily: 'open_id', chatType: 'p2p',
+        eventId, messageId: `om-${eventId}`, createTime: Date.now(), text,
+      })
+      await expect.poll(async () => {
+        await groupIngress.dispatchPending()
+        return groupIngressStorage.getDelivery(event.deliveryKey)?.outboxStatus
+      }).toBe(deliveryState)
+    }
+    const aliceDm = 'oc_dm_alice'
+    await submitPrivate(ALICE, aliceDm, 'dm-context-start', 'TAG:DM_CONTEXT_START')
+    await submitPrivate(ALICE, aliceDm, 'dm-context-followup', 'TAG:DM_CONTEXT_FOLLOWUP')
+    expect(runsByTag.get('DM_CONTEXT_FOLLOWUP')?.initialPrompt).toContain('DONE:DM_CONTEXT_START:team-lead-v1')
+    expect(runsByTag.get('DM_CONTEXT_FOLLOWUP')?.initialPrompt).not.toContain('DONE:GRP_INGRESS')
+    await submitPrivate(BOB, 'oc_dm_bob', 'dm-bob-first', 'TAG:DM_BOB_FIRST')
+    expect(runsByTag.get('DM_BOB_FIRST')?.initialPrompt).not.toContain('DONE:DM_CONTEXT_START')
+    await submitPrivate(ALICE, aliceDm, 'dm-context-reset', '开启新话题', 'unknown')
+    await submitPrivate(ALICE, aliceDm, 'dm-context-after-reset', 'TAG:DM_CONTEXT_AFTER_RESET')
+    expect(runsByTag.get('DM_CONTEXT_AFTER_RESET')?.initialPrompt).not.toContain('DONE:DM_CONTEXT_START')
+    expect(runsByTag.get('DM_CONTEXT_AFTER_RESET')?.initialPrompt).not.toContain('DONE:DM_CONTEXT_FOLLOWUP')
 
     // Activate standing team V2 -> Lead & all 4 seats switch to V2 models & prompts!
     const stTeam2 = await admin.stageRevision(enrolled.adminToken, { uploadRequestId: 'b3-team-s2', manifest: teamRel2.manifest, files: teamRel2.files })

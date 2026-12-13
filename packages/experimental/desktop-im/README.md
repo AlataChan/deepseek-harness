@@ -34,6 +34,8 @@ An administrator can enable direct publishing in **AI employees → Organization
 
 In **Feishu & advanced**, select **Reply in the original group** under the group delivery policy and confirm that group’s binding. To change an existing group, run the same verification in that group and confirm the new policy. Give each group member Feishu access before testing. The full reply is visible to everyone in the group.
 
+In **Settings → IM integrations → DingTalk**, a registered Mac administrator can configure a published internal Stream bot for one authorized private text chat on the saved Linux server. The Linux resident needs an active release that permits verified private messages for this binding. Use the local pairing to fill Client ID, organization, sender, and private chat, or take `senderCorpId`, `senderId`, and `conversationId` from the same bot DM event. Disable the local listener before enabling the same Client ID on Linux. **Configure & enable cloud DingTalk** collects AppSecret in the macOS secure prompt. **Test cloud DingTalk** checks the cloud connection, then a message from the authorized private chat verifies the model reply.
+
 <a id="understand-the-implementation"></a>
 ## Understand the implementation
 

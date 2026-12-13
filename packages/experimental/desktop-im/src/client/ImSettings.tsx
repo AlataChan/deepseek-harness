@@ -134,7 +134,7 @@ export function ImSettings({ actions, t }: ImSettingsInjected & PropsLocale<'des
       onChange={(updated) => {
         setRows(previous => previous?.map(item => item.channel === updated.channel ? updated : item))
       }} />)}
-    {rows && actions.cloud && <ResidentPublishPanel actions={actions.cloud} t={t} />}
+    {rows && actions.cloud && <ResidentPublishPanel actions={actions.cloud} localDingTalk={rows.find(row => row.channel === 'dingtalk')} t={t} />}
   </section>
 }
 

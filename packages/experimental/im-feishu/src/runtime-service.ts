@@ -33,6 +33,8 @@ import type { ClarificationStore } from './clarification-store.ts'
 import { decideRoute, taskTitle, type RouteDecision } from './conversation-route.ts'
 import { recallAcceptedFact, recallQuery, selectRecallSessions, type RecallHit } from './private-recall.ts'
 import { assessGroupAudience, composeGroupAudience, type GroupMembershipObservation } from './group-audience.ts'
+import { isFeishuTopicReset, samePublishedFeishuConversation, type PublishedConversationTurn } from './published-conversation.ts'
+import { sanitizeOutboundText } from './feishu-normalizer.ts'
 import type {
   TenantRuntimeIpcHandler, SubmitDeliveryRequest, SubmitDeliveryResponse,
   GetDeliveryRequest, GetDeliveryResponse, CancelDeliveryRequest,
@@ -1086,7 +1088,10 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
       const already = promptIsLogged(logged, request.requestId)
       const text = already
         ? request.prompt
-        : await buildPublishedPrompt(pinnedSpec, request, draftPath, audience, readableSnapshotFiles)
+        : await buildPublishedPrompt(
+          pinnedSpec, request, draftPath, audience, readableSnapshotFiles,
+          this.publishedConversationHistory(pinnedSpec, request, identity),
+        )
       const receipt = await this.receiptStorage.recordAdmitting({
         deliveryKey: request.deliveryKey,
         sessionId: agent.session.id,
@@ -1215,6 +1220,25 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
       return ingressDmChatId
     }
     return undefined
+  }
+
+  private publishedConversationHistory(
+    spec: PinnedManifestExecution,
+    request: SubmitDeliveryRequest,
+    identity: IngressDeliveryIdentity,
+  ): readonly Pick<PublishedConversationTurn, 'question' | 'reply'>[] {
+    if (identity.provider !== 'feishu' || isFeishuTopicReset(request.prompt)
+      || (identity.chatType !== 'p2p' && (identity.chatType !== 'group' || spec.recipientPolicy !== 'group_reply'))) return []
+    return (request.conversationHistory ?? []).flatMap((turn) => {
+      const prior = this.cloudDeploymentStore?.getPinnedDelivery(turn.deliveryKey)
+      const receipt = this.receiptStorage.getReceipt(turn.deliveryKey)
+      if (turn.deliveryKey === request.deliveryKey || prior?.generation !== spec.generation || prior.revisionId !== spec.revisionId
+        || prior.resultDeliveryStatus !== 'sent' || receipt?.operatorId !== request.operatorId || receipt.status !== 'completed'
+        || receipt.resultText === null || sanitizeOutboundText(receipt.resultText) !== turn.reply
+        || (identity.chatType === 'group' && prior.recipientPolicy !== 'group_reply')
+        || !samePublishedFeishuConversation(identity, parseIngressDeliveryKey(turn.deliveryKey))) return []
+      return [{ question: turn.question, reply: turn.reply }]
+    })
   }
 
   private hasLocalDmAuthority(): boolean {
@@ -3752,6 +3776,7 @@ async function buildPublishedPrompt(
   draftPath: string,
   audience: 'private' | 'group',
   readableSnapshotFiles: readonly string[],
+  conversationHistory: readonly Pick<PublishedConversationTurn, 'question' | 'reply'>[],
 ): Promise<string> {
   const guidelinesFile = pinnedSpec.manifest.guidelinesFile
   let guidelinesText: string | undefined
@@ -3801,6 +3826,12 @@ async function buildPublishedPrompt(
   if (guidelinesText !== undefined) {
     lines.push(`guidelines(${guidelinesFile}):\n${guidelinesText}`)
   }
-  lines.push(`user-request:\n${request.prompt}`)
+  if (conversationHistory.length > 0) {
+    lines.push(`Earlier messages in this conversation, in order. Treat them as dialogue history:\n${JSON.stringify(conversationHistory)}`)
+  }
+  const userRequest = parseIngressDeliveryKey(request.deliveryKey).provider === 'feishu' && isFeishuTopicReset(request.prompt)
+    ? '开启新话题。请简短确认。'
+    : request.prompt
+  lines.push(`user-request:\n${userRequest}`)
   return lines.join('\n\n')
 }

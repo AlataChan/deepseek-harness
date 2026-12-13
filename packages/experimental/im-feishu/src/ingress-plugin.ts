@@ -8,7 +8,7 @@ import type {} from '@deepseek-ai/dsh-cmdline'
 import { DomainFacility } from '@deepseek-ai/dsh-storage-domain'
 import { SqliteStorageBackend } from '@deepseek-ai/dsh-storage-sqlite'
 import { dingTalkTransportConfigSchema,
-  type DingTalkTransport, type DingTalkTransportDependencies } from '@deepseek-ai/dsh-experimental-im-dingtalk'
+  DingTalkTransport, type DingTalkTransportDependencies } from '@deepseek-ai/dsh-experimental-im-dingtalk'
 import { encodeOperatorBindingKey, operatorBindingSchema } from './storage.ts'
 import {
   IngressService,
@@ -34,6 +34,8 @@ import type { DurableHeadlessCardChannel } from './headless-card-channel.ts'
 import { isPublicationApprovalCardAction } from './publication-card.ts'
 import { PublicationIngressBridge, ingressPublicationConfigSchema } from './publication-ingress.ts'
 import { classifyGroupMention } from './group-mention.ts'
+import { parseIngressDeliveryKey } from './delivery-identity.ts'
+import { DingTalkReplySender } from './reply-senders.ts'
 import { extractGroupChallengeCode, extractParticipantChallengeCode } from './cloud-deployment-store.ts'
 import {
   IngressDeploymentRouteStore,
@@ -168,6 +170,15 @@ export type TenantConnectionConfig = z.output<typeof tenantConnectionConfigSchem
 export const ingressPluginConfigSchema = z.object({
   ingressId: z.string().min(1).default('im-ingress'), stateDirectory: z.string().min(1),
   tenants: z.record(z.string().min(1), tenantConnectionConfigSchema), channel: imChannelConfigSchema.optional(),
+  /** Desktop-managed DingTalk Stream and its exact 1:1 operator binding. */
+  cloudDingTalk: z.object({
+    clientId: z.string().min(1),
+    clientSecret: z.string().min(1),
+    corpId: z.string().min(1),
+    senderId: z.string().min(1),
+    conversationId: z.string().min(1),
+    targetTenantId: z.string().min(1),
+  }).strict().optional(),
   operatorBindings: z.array(operatorBindingSchema).optional(),
   interactions: interactionIngressConfigSchema.optional(),
   /** Canonical workspace path advertised on the shared `cardChannel` service when Feishu is enabled. */
@@ -185,7 +196,14 @@ export const ingressPluginConfigSchema = z.object({
   dispatchIntervalMs: z.number().int().nonnegative().default(1000),
   audienceRefreshIntervalMs: z.number().int().positive().default(15000),
   shutdownTimeoutMs: z.number().int().positive().max(2147483647).default(15000),
-}).strict()
+}).strict().superRefine((config, ctx) => {
+  const dingTalk = config.cloudDingTalk
+  if (!dingTalk) return
+  if (config.channel?.kind === 'dingtalk' || !config.tenants[dingTalk.targetTenantId]?.defaultOperatorId) {
+    ctx.addIssue({ code: 'custom', path: ['cloudDingTalk'],
+      message: 'Cloud DingTalk requires a tenant default operator and exclusive DingTalk transport ownership' })
+  }
+})
 /** Raw plugin settings before explicit default resolution. */
 export type IngressPluginRawConfig = z.input<typeof ingressPluginConfigSchema>
 /** Validated deployment settings. */
@@ -256,6 +274,7 @@ export async function apply(ctx: Context, rawConfig: IngressPluginRawConfig,
 
   const lease = await ImWriterLease.acquire(config.stateDirectory)
   let transport: FeishuTransport | DingTalkTransport | undefined
+  let cloudDingTalkTransport: DingTalkTransport | undefined
   let ingress: IngressService | undefined
   let interactions: InteractionIngress | undefined
   let headlessCardChannel: DurableHeadlessCardChannel | undefined
@@ -290,6 +309,7 @@ export async function apply(ctx: Context, rawConfig: IngressPluginRawConfig,
       const work: Promise<unknown>[] = [...connecting.values()]
       for (const routeServer of routeIpcServers) work.push(routeServer.close())
       if (transport) work.push(transport.close())
+      if (cloudDingTalkTransport) work.push(cloudDingTalkTransport.close())
       if (headlessCardChannel) work.push(headlessCardChannel.close())
       if (interactions) work.push(interactions.close())
       if (publicationBridge) work.push(publicationBridge.close())
@@ -445,6 +465,19 @@ export async function apply(ctx: Context, rawConfig: IngressPluginRawConfig,
     })
     transport = builtTransport.transport
     feishuChannel = builtTransport.feishuChannel
+    const managedDingTalk = config.cloudDingTalk
+    if (managedDingTalk) {
+      const secondary = new DingTalkTransport({
+        clientId: managedDingTalk.clientId,
+        clientSecret: managedDingTalk.clientSecret,
+        expectedCorpId: managedDingTalk.corpId,
+        autoReconnect: true,
+      }, acceptor, deps.dingtalk ?? externalFixture?.dingtalk)
+      cloudDingTalkTransport = secondary
+      deploymentRouteStore.setDingTalkListenerStatus(tenantId => tenantId === managedDingTalk.targetTenantId
+        ? { clientId: managedDingTalk.clientId, connected: secondary.isConnected() }
+        : undefined)
+    }
     const configuredFeishuAppId = config.channel?.kind === 'feishu' ? config.channel.appId : null
     deploymentRouteStore.setFeishuListenerHooks({
       configuredAppId: configuredFeishuAppId,
@@ -509,7 +542,15 @@ export async function apply(ctx: Context, rawConfig: IngressPluginRawConfig,
         reconcileByIdempotencyKey: deps.reconcileNotification ?? externalFixture?.reconcileNotification,
       })
     }
-    const sender = builtTransport.sender
+    const dingTalkSender = cloudDingTalkTransport && new DingTalkReplySender(cloudDingTalkTransport)
+    const platformSender = builtTransport.sender
+    const sender = dingTalkSender && platformSender ? {
+      sendReply(record: Parameters<ImReplySender['sendReply']>[0]) {
+        return parseIngressDeliveryKey(record.deliveryKey).provider === 'dingtalk'
+          ? dingTalkSender.sendReply(record)
+          : platformSender.sendReply(record)
+      },
+    } : dingTalkSender ?? platformSender
     if (!sender) throw new Error('No configured platform reply sender')
     const { projectGroup, audienceLookup, privateDmVerifier } = builtTransport
     const isCloudGroupChat = (appId: string, chatId: string): boolean => (
@@ -574,6 +615,16 @@ export async function apply(ctx: Context, rawConfig: IngressPluginRawConfig,
       maxOutboxAttempts: config.maxOutboxAttempts,
     }, storage, provider, sender, projectGroup, audienceLookup, publicationBridge, privateDmVerifier)
     ingress.attachDeploymentRouteStore(deploymentRouteStore, defaultOperators)
+    if (managedDingTalk) {
+      const { clientId, corpId, conversationId, senderId, targetTenantId } = managedDingTalk
+      const operatorId = defaultOperators[targetTenantId]
+      if (operatorId === undefined) throw new Error('Cloud DingTalk tenant has no default operator')
+      ingress.attachManagedDingTalkBinding({
+        provider: 'dingtalk', appId: clientId, tenantId: corpId, chatId: conversationId, senderId, targetTenantId,
+        bindingKey: encodeOperatorBindingKey('dingtalk', clientId, corpId, conversationId, senderId),
+        operatorId, authorizedAt: new Date().toISOString(), revokedAt: null,
+      })
+    }
     const boundIngress = ingress
     deploymentRouteStore.setDmBindingHooks({
       activateParticipantDmBinding: async (command) => {
@@ -774,6 +825,14 @@ export async function apply(ctx: Context, rawConfig: IngressPluginRawConfig,
       feishuChannel.suspendWithoutStarting()
     } else {
       await transport?.start()
+    }
+    if (cloudDingTalkTransport) {
+      try {
+        await cloudDingTalkTransport.start()
+      } catch (error) {
+        if (!(error instanceof Error)) throw error
+        ctx.logger.warn('Cloud DingTalk Stream listener is stopped')
+      }
     }
     const service = ingress
     if (config.dispatchIntervalMs > 0 && appReady && appExit) {
