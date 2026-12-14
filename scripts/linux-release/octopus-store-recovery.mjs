@@ -7,6 +7,8 @@
  * bundle's embedded Node 24 binary so upgrades and binary rollbacks share one verified
  * code path, enforce non-symlink file checks, verify stopped systemd units when requested,
  * reconcile ingress route storage and legacy host profiles/v5-only systemd drop-ins coherently,
+ * support both cross-schema (`--target-schema-version 4`) and same-schema point-release
+ * (`--target-schema-version 5`) first-run rollbacks plus verified idempotent retries,
  * and restore tenant-owned permissions (`0600`) after root-run maintenance.
  */
 import { execFileSync } from 'node:child_process'
@@ -530,7 +532,7 @@ async function main() {
       domainName,
       ...(targetSchemaVersion !== undefined ? { targetSchemaVersion } : {}),
     })
-    await restoreStorePermissions(sqlitePath, owner)
+    await restoreStorePermissions(sqlitePath, owner, [join(dirname(sqlitePath), 'revocations-carryforward.json')])
     process.stdout.write(`${JSON.stringify({ ok: true, action, skipped: false, backupDir, ...result })}\n`)
     return
   }

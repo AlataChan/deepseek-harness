@@ -779,10 +779,34 @@ systemctl daemon-reload`)
   const v5VersionsOnDisk = (await inside('ls', '/var/lib/dsh-im/a/state/deployments/snapshots/versions')).split(/\s+/).filter(Boolean).sort()
   requireCondition(v5VersionsOnDisk.includes('v2'), `Expected v5 candidate staging to create versions/v2, got ${JSON.stringify(v5VersionsOnDisk)}`)
 
+  // Step 4 rolled back a corrupted candidate upgrade and automatically re-upgraded v4 -> v5 via
+  // ensureCloudDeploymentStoreUpgraded, retiring Step 3's v4BackupDir and recording the active
+  // current-cycle backup in /var/lib/dsh-im/a/state/backups/. Resolve that verified current backup.
+  const activeV4BackupDir = await inside(
+    '/opt/octopus/current/bin/node', '--input-type=module', '-e',
+    `import { readdirSync, readFileSync } from 'node:fs';
+     import { join } from 'node:path';
+     const ledger = JSON.parse(readFileSync('/var/lib/dsh-im/a/state/revocations-carryforward.json', 'utf8'));
+     const root = '/var/lib/dsh-im/a/state/backups';
+     for (const entry of readdirSync(root).sort()) {
+       const dir = join(root, entry);
+       const manifest = JSON.parse(readFileSync(join(dir, 'backup-manifest.json'), 'utf8'));
+       if (manifest.sha256 === ledger.verifiedBackupSha256) {
+         process.stdout.write(dir);
+         process.exit(0);
+       }
+     }
+     throw new Error('Could not locate active pre-upgrade backup matching ledger verifiedBackupSha256');`,
+  )
+  requireCondition(
+    activeV4BackupDir.startsWith('/var/lib/dsh-im/a/state/backups/pre-upgrade-v4-to-v5-'),
+    `Expected active post-Step-4 pre-upgrade backup dir, got ${activeV4BackupDir}`,
+  )
+
   // (a) Active service guard MUST refuse recovery while resident unit is running!
   const activeGuard = await insideExit([
     '/opt/octopus/bin/octopus-store-recovery', 'recover-rollback',
-    '--backup-dir', v4BackupDir,
+    '--backup-dir', activeV4BackupDir,
     '--newer-sqlite', '/var/lib/dsh-im/a/state/tenant-runtime.sqlite',
     '--output-sqlite', '/var/lib/dsh-im/a/state/tenant-runtime.sqlite',
     '--target-schema-version', '4',
@@ -826,33 +850,54 @@ systemctl daemon-reload`)
   const v4FailClosedParsed = JSON.parse(oldV4FailClosed.stdout) as { readonly schemaVersion: number; readonly code: string }
   requireCondition(v4FailClosedParsed.schemaVersion === 4 && v4FailClosedParsed.code === 'version-mismatch', `Legacy v4 open must fail closed with version-mismatch at schemaVersion=4, got ${oldV4FailClosed.stdout}`)
 
+  // (e0) Retired prior-cycle backup check: passing Step 3's retired v4BackupDir after Step 4's
+  //      automatic rollback & re-upgrade MUST fail closed (`ROLLBACK_PROJECTION_UNSAFE`) with ZERO mutations!
   // (e1) Ordering check: omitting `--target-release-dir` while `/opt/octopus/current` still points to v5
   //      MUST fail closed (`TARGET_RELEASE_INCOMPATIBLE`) with ZERO mutations to storage, profiles, drop-in, or symlink!
-  await inside('rm', '-f', '/var/lib/dsh-im/a/state/revocations-carryforward.json')
-  const preRefusalSnapshot = JSON.parse(await inside(
+  const snapshotHostRollbackSurface = async () => JSON.parse(await inside(
     '/opt/octopus/current/bin/node', '--input-type=module', '-e',
     `import { createHash } from 'node:crypto';
      import { existsSync, readFileSync, realpathSync } from 'node:fs';
-     const h = p => createHash('sha256').update(readFileSync(p)).digest('hex');
+     const h = p => existsSync(p) ? createHash('sha256').update(readFileSync(p)).digest('hex') : null;
      console.log(JSON.stringify({
        currentTarget: realpathSync('/opt/octopus/current'),
        sqliteSha: h('/var/lib/dsh-im/a/state/tenant-runtime.sqlite'),
        ingressSha: h('/var/lib/dsh-im/ingress/state/ingress-routes.sqlite'),
        patchSha: h('/var/lib/dsh-im/a/home/profiles/tenant-a-resident/cordis.patch.yml'),
        dropInExists: existsSync('/etc/systemd/system/dsh-im-a-resident.service.d/85-octopus-web-search.conf'),
-       ledgerExists: existsSync('/var/lib/dsh-im/a/state/revocations-carryforward.json'),
+       ledgerSha: h('/var/lib/dsh-im/a/state/revocations-carryforward.json'),
      }));`,
   )) as {
     readonly currentTarget: string
-    readonly sqliteSha: string
-    readonly ingressSha: string
-    readonly patchSha: string
+    readonly sqliteSha: string | null
+    readonly ingressSha: string | null
+    readonly patchSha: string | null
     readonly dropInExists: boolean
-    readonly ledgerExists: boolean
+    readonly ledgerSha: string | null
   }
-  const incompatibleTargetRefusal = await insideExit([
+  const preRefusalSnapshot = await snapshotHostRollbackSurface()
+  const staleStep3Refusal = await insideExit([
     '/opt/octopus/bin/octopus-store-recovery', 'recover-rollback',
     '--backup-dir', v4BackupDir,
+    '--newer-sqlite', '/var/lib/dsh-im/a/state/tenant-runtime.sqlite',
+    '--output-sqlite', '/var/lib/dsh-im/a/state/tenant-runtime.sqlite',
+    '--target-schema-version', '4',
+    '--target-release-dir', legacyV4Dir,
+    '--owner', 'dsh-im-a:dsh-im-a',
+    '--require-stopped-unit', 'dsh-im-a-resident.service',
+  ])
+  requireCondition(
+    staleStep3Refusal.code !== 0 && staleStep3Refusal.stderr.includes('ROLLBACK_PROJECTION_UNSAFE'),
+    `Expected ROLLBACK_PROJECTION_UNSAFE when passing retired Step-3 backup dir, got: ${staleStep3Refusal.stderr}`,
+  )
+  const postStaleRefusalSnapshot = await snapshotHostRollbackSurface()
+  requireCondition(
+    JSON.stringify(postStaleRefusalSnapshot) === JSON.stringify(preRefusalSnapshot),
+    `Retired backup refusal must perform zero mutations: before=${JSON.stringify(preRefusalSnapshot)} after=${JSON.stringify(postStaleRefusalSnapshot)}`,
+  )
+  const incompatibleTargetRefusal = await insideExit([
+    '/opt/octopus/bin/octopus-store-recovery', 'recover-rollback',
+    '--backup-dir', activeV4BackupDir,
     '--newer-sqlite', '/var/lib/dsh-im/a/state/tenant-runtime.sqlite',
     '--output-sqlite', '/var/lib/dsh-im/a/state/tenant-runtime.sqlite',
     '--target-schema-version', '4',
@@ -863,20 +908,7 @@ systemctl daemon-reload`)
     incompatibleTargetRefusal.code !== 0 && incompatibleTargetRefusal.stderr.includes('TARGET_RELEASE_INCOMPATIBLE'),
     `Expected TARGET_RELEASE_INCOMPATIBLE when current points to v5 without --target-release-dir, got: ${incompatibleTargetRefusal.stderr}`,
   )
-  const postRefusalSnapshot = JSON.parse(await inside(
-    '/opt/octopus/current/bin/node', '--input-type=module', '-e',
-    `import { createHash } from 'node:crypto';
-     import { existsSync, readFileSync, realpathSync } from 'node:fs';
-     const h = p => createHash('sha256').update(readFileSync(p)).digest('hex');
-     console.log(JSON.stringify({
-       currentTarget: realpathSync('/opt/octopus/current'),
-       sqliteSha: h('/var/lib/dsh-im/a/state/tenant-runtime.sqlite'),
-       ingressSha: h('/var/lib/dsh-im/ingress/state/ingress-routes.sqlite'),
-       patchSha: h('/var/lib/dsh-im/a/home/profiles/tenant-a-resident/cordis.patch.yml'),
-       dropInExists: existsSync('/etc/systemd/system/dsh-im-a-resident.service.d/85-octopus-web-search.conf'),
-       ledgerExists: existsSync('/var/lib/dsh-im/a/state/revocations-carryforward.json'),
-     }));`,
-  )) as typeof preRefusalSnapshot
+  const postRefusalSnapshot = await snapshotHostRollbackSurface()
   requireCondition(
     JSON.stringify(postRefusalSnapshot) === JSON.stringify(preRefusalSnapshot),
     `TARGET_RELEASE_INCOMPATIBLE must perform zero mutations: before=${JSON.stringify(preRefusalSnapshot)} after=${JSON.stringify(postRefusalSnapshot)}`,
@@ -889,7 +921,7 @@ systemctl daemon-reload`)
   // (e2) Ordering 1: retry with `--target-release-dir /opt/octopus/releases/0.2.0-v4-baseline` while `current -> v5`!
   const recoveryOrdering1 = await insideExit([
     '/opt/octopus/bin/octopus-store-recovery', 'recover-rollback',
-    '--backup-dir', v4BackupDir,
+    '--backup-dir', activeV4BackupDir,
     '--newer-sqlite', '/var/lib/dsh-im/a/state/tenant-runtime.sqlite',
     '--output-sqlite', '/var/lib/dsh-im/a/state/tenant-runtime.sqlite',
     '--target-schema-version', '4',
@@ -962,7 +994,7 @@ systemctl daemon-reload`)
   //      record, and reservation without manufacturing new revocations or resurrecting rev-preexisting!
   const recoveryOrdering2 = await insideExit([
     '/opt/octopus/bin/octopus-store-recovery', 'recover-rollback',
-    '--backup-dir', v4BackupDir,
+    '--backup-dir', activeV4BackupDir,
     '--newer-sqlite', '/var/lib/dsh-im/a/state/tenant-runtime.sqlite',
     '--output-sqlite', '/var/lib/dsh-im/a/state/tenant-runtime.sqlite',
     '--target-schema-version', '4',
@@ -1003,7 +1035,7 @@ systemctl daemon-reload`)
   requireCondition(recoveredOwner === 'dsh-im-a:dsh-im-a:600', `Recovered SQLite owner/mode mismatch: ${recoveredOwner}`)
   const ingressOwner = await inside('stat', '-c', '%U:%G:%a', '/var/lib/dsh-im/ingress/state/ingress-routes.sqlite')
   requireCondition(ingressOwner === 'dsh-im-ingress:dsh-im-ingress:600', `Reconciled ingress SQLite owner/mode mismatch: ${ingressOwner}`)
-  const quarantinedDropInExists = await insideExit(['test', '-f', `${v4BackupDir}/quarantined-systemd/85-octopus-web-search.conf`])
+  const quarantinedDropInExists = await insideExit(['test', '-f', `${activeV4BackupDir}/quarantined-systemd/85-octopus-web-search.conf`])
   requireCondition(quarantinedDropInExists.code === 0, 'Quarantined copy of 85-octopus-web-search.conf must be preserved inside backupDir')
 
   await inside('mv', '/etc/dsh-im/tenant-a-resident.patch.yml', '/var/tmp/llm-override.patch.yml')
@@ -1173,7 +1205,7 @@ systemctl daemon-reload`)
   const postV4UpdateShaBefore = (await inside('sha256sum', '/var/lib/dsh-im/a/state/tenant-runtime.sqlite')).split(/\s+/)[0]
   const retryAfterV4Updates = await insideExit([
     '/opt/octopus/bin/octopus-store-recovery', 'recover-rollback',
-    '--backup-dir', v4BackupDir,
+    '--backup-dir', activeV4BackupDir,
     '--newer-sqlite', '/var/lib/dsh-im/a/state/tenant-runtime.sqlite',
     '--output-sqlite', '/var/lib/dsh-im/a/state/tenant-runtime.sqlite',
     '--target-schema-version', '4',
@@ -1470,6 +1502,147 @@ systemctl daemon-reload`)
     interveningRetryRefusedNoMutation: true,
     reupgraded2Capabilities: reupgraded2Ready,
     cycle2FinalState,
+  })
+
+  // (i) Same-schema v5 -> v5 point upgrade, first-run rollback + retry (`--target-schema-version 5`),
+  //     and retired Cycle-2 backup refusal on the post-reupgrade v5 store!
+  const v5BeforePointDir = await inside('readlink', '-f', '/opt/octopus/current')
+  await inside('systemctl', 'stop', 'dsh-im-a-resident.service')
+  const staleC2BeforeSnap = await snapshotHostRollbackSurface()
+  const staleC2Refusal = await insideExit([
+    '/opt/octopus/bin/octopus-store-recovery', 'recover-rollback',
+    '--backup-dir', cycle2BackupDir,
+    '--newer-sqlite', '/var/lib/dsh-im/a/state/tenant-runtime.sqlite',
+    '--output-sqlite', '/var/lib/dsh-im/a/state/tenant-runtime.sqlite',
+    '--target-schema-version', '4',
+    '--target-release-dir', legacyV4Dir,
+    '--owner', 'dsh-im-a:dsh-im-a',
+    '--require-stopped-unit', 'dsh-im-a-resident.service',
+  ])
+  requireCondition(
+    staleC2Refusal.code !== 0 && staleC2Refusal.stderr.includes('ROLLBACK_PROJECTION_UNSAFE'),
+    `Expected ROLLBACK_PROJECTION_UNSAFE when passing retired Cycle-2 backup on Cycle-3 v5, got: ${staleC2Refusal.stderr}`,
+  )
+  const staleC2AfterSnap = await snapshotHostRollbackSurface()
+  requireCondition(
+    JSON.stringify(staleC2AfterSnap) === JSON.stringify(staleC2BeforeSnap),
+    'Retired Cycle-2 backup refusal must perform zero mutations',
+  )
+  await inside('systemctl', 'start', 'dsh-im-a-resident.service')
+  await waitForResidentTlsReady(5)
+
+  await unpackReleaseVariant('/var/tmp/unpack-v5-point', '-v5p1')
+  const v5PointRes = await insideExit([
+    '/var/tmp/unpack-v5-point/release/bin/node',
+    '/var/tmp/unpack-v5-point/release/scripts/octopus-linux-install.mjs',
+    '--release-dir', '/var/tmp/unpack-v5-point/release',
+    '--upgrade-existing',
+  ])
+  requireCondition(v5PointRes.code === 0, `Same-schema v5 -> v5 point upgrade failed: ${v5PointRes.stderr}`)
+  const v5PointParsed = JSON.parse(v5PointRes.stdout) as {
+    readonly ok: boolean
+    readonly sqliteUpgrade: { readonly backupDir: string; readonly previousSchemaVersion: number; readonly newSchemaVersion: number }
+  }
+  requireCondition(
+    v5PointParsed.sqliteUpgrade.previousSchemaVersion === 5 && v5PointParsed.sqliteUpgrade.newSchemaVersion === 5,
+    `Expected v5->v5 point upgrade, got ${JSON.stringify(v5PointParsed.sqliteUpgrade)}`,
+  )
+  const v5PointBackupDir = v5PointParsed.sqliteUpgrade.backupDir
+  await waitForResidentTlsReady(5)
+
+  const v5PointDisable = JSON.parse(await inside(
+    '/opt/octopus/current/bin/node', '--input-type=module', '-e',
+    `import https from 'node:https';
+     import { readFileSync } from 'node:fs';
+     const ca = readFileSync('/var/lib/dsh-im/a/state/admin-cert.pem');
+     const body = JSON.stringify({
+       employeeId: 'emp-qa',
+       capability: 'web_search',
+       audience: 'group',
+       expectedAuthorizationSeq: ${cycle2FinalState.authorizationSeq},
+       operationId: 'op-qa-v5-point-group-stop',
+       reason: 'qa same-schema v5 rollback stop',
+     });
+     const res = await new Promise((resolve, reject) => {
+       const req = https.request('https://127.0.0.1:8444/v1/admin/deployments/capabilities/disable', {
+         method: 'POST', ca, minVersion: 'TLSv1.3',
+         headers: {
+           'content-type': 'application/json',
+           'content-length': Buffer.byteLength(body),
+           authorization: 'Bearer ' + ${JSON.stringify(liveV4PostRollbackPub.sessionToken)},
+         },
+       }, r => {
+         const chunks = [];
+         r.on('data', c => chunks.push(c));
+         r.on('end', () => resolve({ status: r.statusCode, body: JSON.parse(Buffer.concat(chunks).toString('utf8')) }));
+       });
+       req.on('error', reject);
+       req.end(body);
+     });
+     console.log(JSON.stringify({ status: res.status, authorizationSeq: res.body?.authorizationSeq ?? null }));`,
+  )) as { readonly status: number; readonly authorizationSeq: number | null }
+  requireCondition(
+    v5PointDisable.status === 200 && v5PointDisable.authorizationSeq !== null && v5PointDisable.authorizationSeq >= 7,
+    `Expected v5.1 group web_search disable to advance authorizationSeq >= 7, got ${JSON.stringify(v5PointDisable)}`,
+  )
+
+  await inside('systemctl', 'stop', 'dsh-im-a-resident.service')
+  const v5RollbackRun1 = await insideExit([
+    '/opt/octopus/bin/octopus-store-recovery', 'recover-rollback',
+    '--backup-dir', v5PointBackupDir,
+    '--newer-sqlite', '/var/lib/dsh-im/a/state/tenant-runtime.sqlite',
+    '--output-sqlite', '/var/lib/dsh-im/a/state/tenant-runtime.sqlite',
+    '--target-schema-version', '5',
+    '--target-release-dir', v5BeforePointDir,
+    '--owner', 'dsh-im-a:dsh-im-a',
+    '--require-stopped-unit', 'dsh-im-a-resident.service',
+  ])
+  requireCondition(v5RollbackRun1.code === 0, `Same-schema v5 rollback Run #1 failed: ${v5RollbackRun1.stderr}`)
+  const v5RollbackRun2 = await insideExit([
+    '/opt/octopus/bin/octopus-store-recovery', 'recover-rollback',
+    '--backup-dir', v5PointBackupDir,
+    '--newer-sqlite', '/var/lib/dsh-im/a/state/tenant-runtime.sqlite',
+    '--output-sqlite', '/var/lib/dsh-im/a/state/tenant-runtime.sqlite',
+    '--target-schema-version', '5',
+    '--owner', 'dsh-im-a:dsh-im-a',
+    '--require-stopped-unit', 'dsh-im-a-resident.service',
+  ])
+  requireCondition(v5RollbackRun2.code === 0, `Same-schema v5 rollback retry Run #2 failed: ${v5RollbackRun2.stderr}`)
+  const v5RollbackTargetAfter = await inside('readlink', '-f', '/opt/octopus/current')
+  requireCondition(v5RollbackTargetAfter === v5BeforePointDir, `Expected current to switch back to ${v5BeforePointDir}, got ${v5RollbackTargetAfter}`)
+
+  await inside('systemctl', 'start', 'dsh-im-a-resident.service')
+  await waitForResidentTlsReady(5)
+  const v5AfterSameRollback = JSON.parse(await inside(
+    '/opt/octopus/current/bin/node', '--input-type=module', '-e',
+    `import { DatabaseSync } from 'node:sqlite';
+     const db = new DatabaseSync('/var/lib/dsh-im/a/state/tenant-runtime.sqlite', { readOnly: true });
+     const authRow = JSON.parse(db.prepare('SELECT value FROM "u_im_cloud_deployment_capability_auth_state" WHERE key = ?').get('current').value);
+     const disables = db.prepare('SELECT key FROM "u_im_cloud_deployment_capability_disables"').all().map(r => r.key).sort();
+     const invRow = db.prepare('SELECT key FROM "u_im_cloud_deployment_org_invitations" WHERE key = ?').get(${JSON.stringify(c2V4Invite.inviteId)});
+     db.close();
+     console.log(JSON.stringify({
+       authorizationSeq: authRow.authorizationSeq,
+       disables,
+       invitePreserved: invRow !== undefined,
+     }));`,
+  )) as {
+    readonly authorizationSeq: number
+    readonly disables: readonly string[]
+    readonly invitePreserved: boolean
+  }
+  requireCondition(v5AfterSameRollback.authorizationSeq >= 7, `Same-schema v5 rollback must preserve authorizationSeq >= 7, got ${v5AfterSameRollback.authorizationSeq}`)
+  requireCondition(
+    JSON.stringify(v5AfterSameRollback.disables) === '["emp-qa:web_fetch:private","emp-qa:web_search:group","emp-qa:web_search:private"]',
+    `Same-schema v5 rollback must preserve all three disables, got ${JSON.stringify(v5AfterSameRollback.disables)}`,
+  )
+  requireCondition(v5AfterSameRollback.invitePreserved, 'Live v4 invitation must survive same-schema v5 rollback')
+
+  recordCheck('same_schema_v5_rollback_and_retired_backup_refusal', {
+    staleCycle2RefusedNoMutation: true,
+    v5PointBackupDir,
+    v5RollbackRun1AndRun2Ok: true,
+    v5AfterSameRollback,
   })
 
   console.log(JSON.stringify({ ok: true, passedChecks: checks.length, checks, report }, null, 2))

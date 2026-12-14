@@ -904,6 +904,7 @@ export {
   recoverStoreForBinaryRollback,
   type EnsureStoreUpgradeResult,
   type StoreBackupManifest,
+  type WithdrawnSharedEmployeeRecord,
   type PreservedRevocationsSummary,
   type RollbackReconciliationReport,
   type IngressRollbackReconciliationSummary,
