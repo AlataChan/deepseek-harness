@@ -44,6 +44,7 @@ commands.allow = [
   "admin_broker_pick_bootstrap_identity",
   "admin_broker_discover_linux",
   "admin_broker_cloud_model",
+  "admin_broker_cloud_web_search",
   "admin_broker_cloud_feishu",
   "admin_broker_cloud_dingtalk",
   "admin_broker_saved_linux_status",

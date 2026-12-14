@@ -12,10 +12,12 @@
 import { useEffect, useState } from 'react'
 import {
   cloudPublicationRequestClientSchema,
+  type CloudCapabilityStatusClient,
   type CloudOrgConnectionSummary,
   type CloudPublicationInboxResult,
   type CloudPublicationRequestClient,
 } from '../cloud-publish-schema.ts'
+import { CloudActiveCapabilitiesSection } from './CloudActiveCapabilitiesSection.tsx'
 import type {
   AdminIsolationStatusClient,
   NativeAdminBrokerClient,
@@ -70,6 +72,8 @@ function notifStatusLabel(
 export function CloudApprovalInboxSection({
   orgStatus,
   savedConnection,
+  capabilityStatus,
+  onRefreshCapabilityStatus,
   broker,
   isolation,
   adminSession,
@@ -82,6 +86,8 @@ export function CloudApprovalInboxSection({
 }: {
   orgStatus: CloudOrgConnectionSummary | null
   savedConnection?: SavedLinuxConnectionStatusClient | null | undefined
+  capabilityStatus?: CloudCapabilityStatusClient | null | undefined
+  onRefreshCapabilityStatus?: (() => Promise<void>) | undefined
   broker: NativeAdminBrokerClient
   isolation: AdminIsolationStatusClient | null
   adminSession: RedactedAdminSessionClient | null
@@ -231,6 +237,7 @@ export function CloudApprovalInboxSection({
           expectedBaseActiveRevisionId: req.baseActiveRevisionId,
           ...(decisionReason.trim() ? { reason: decisionReason.trim() } : {}),
           autoActivate,
+          ...(orgStatus?.capabilities?.manifestVersions.includes(3) ? { includeCapabilityDetails: true } : {}),
         },
         confirmation: {
           action: decision === 'approve' ? 'approve_publication' : 'reject_publication',
@@ -262,6 +269,7 @@ export function CloudApprovalInboxSection({
           : t('cloudActionSuccess'),
       )
       await refresh(statusFilter)
+      await onRefreshCapabilityStatus?.()
     } catch (error) {
       if (!await reconcileAfterUncertainWrite(req, error)) {
         setErrorMsg(error instanceof Error ? error.message : t('cloudActionError'))
@@ -289,6 +297,7 @@ export function CloudApprovalInboxSection({
         path: '/v1/org/requests/activate',
         body: {
           requestId: req.requestId,
+          ...(orgStatus?.capabilities?.manifestVersions.includes(3) ? { includeCapabilityDetails: true } : {}),
         },
         confirmation: {
           action: 'activate_revision',
@@ -319,6 +328,7 @@ export function CloudApprovalInboxSection({
           : t('cloudActionSuccess'),
       )
       await refresh(statusFilter)
+      await onRefreshCapabilityStatus?.()
     } catch (error) {
       if (!await reconcileAfterUncertainWrite(req, error)) {
         setErrorMsg(error instanceof Error ? error.message : t('cloudActionError'))
@@ -368,6 +378,7 @@ export function CloudApprovalInboxSection({
       }
       setNotice(t('cloudActionSuccess'))
       await refresh(statusFilter)
+      await onRefreshCapabilityStatus?.()
     } catch (error) {
       if (!await reconcileAfterUncertainWrite(req, error)) {
         setErrorMsg(error instanceof Error ? error.message : t('cloudActionError'))
@@ -489,6 +500,54 @@ export function CloudApprovalInboxSection({
             </div>
           </dl>
 
+          {selectedRequest.diffSummary.capabilityDiffs && (
+            <div className={css.field} data-testid="cloud-inbox-capability-diffs">
+              <h5>{t('cloudInboxCapabilityDiffTitle')}</h5>
+              {([
+                ['private', selectedRequest.diffSummary.capabilityDiffs.private],
+                ['group', selectedRequest.diffSummary.capabilityDiffs.group],
+              ] as const).map(([aud, diff]) => {
+                const fmt = (list: readonly string[]) => (list.length > 0 ? list.join(', ') : t('cloudInboxCapabilityNone'))
+                return (
+                  <dl key={aud} className={css.bindingList} data-testid={`cloud-inbox-capability-diff-${aud}`}>
+                    <div>
+                      <dt>{t(aud === 'private' ? 'cloudInboxAudiencePrivate' : 'cloudInboxAudienceGroup')}</dt>
+                      <dd>{`${t('cloudInboxCapabilityEffective')}: ${fmt(diff.previousEffective)} → ${fmt(diff.effective)}`}</dd>
+                    </div>
+                    <div>
+                      <dt>{t('cloudInboxCapabilityRequested')}</dt>
+                      <dd>{fmt(diff.requested)}</dd>
+                    </div>
+                    {diff.added.length > 0 && (
+                      <div>
+                        <dt>{t('cloudInboxCapabilityAdded')}</dt>
+                        <dd>{fmt(diff.added)}</dd>
+                      </div>
+                    )}
+                    {diff.removed.length > 0 && (
+                      <div>
+                        <dt>{t('cloudInboxCapabilityRemoved')}</dt>
+                        <dd>{fmt(diff.removed)}</dd>
+                      </div>
+                    )}
+                    {diff.masked.length > 0 && (
+                      <div>
+                        <dt>{t('cloudInboxCapabilityMasked')}</dt>
+                        <dd>{fmt(diff.masked)}</dd>
+                      </div>
+                    )}
+                    {diff.restoreRequested.length > 0 && (
+                      <div>
+                        <dt>{t('cloudInboxCapabilityRestore')}</dt>
+                        <dd>{fmt(diff.restoreRequested)}</dd>
+                      </div>
+                    )}
+                  </dl>
+                )
+              })}
+            </div>
+          )}
+
           {selectedRequest.notifications.length > 0 && (
             <div className={css.field}>
               <span>{t('cloudInboxNotificationsTitle')}</span>
@@ -597,6 +656,20 @@ export function CloudApprovalInboxSection({
             </div>
           )}
         </div>
+      )}
+
+      {capabilityStatus && (
+        <CloudActiveCapabilitiesSection
+          capabilityStatus={capabilityStatus}
+          orgStatus={orgStatus}
+          broker={broker}
+          isolation={isolation}
+          adminSession={adminSession}
+          ensureAdminSession={ensureAdminSession}
+          onAdminSessionInvalidated={onAdminSessionInvalidated}
+          onRefreshStatus={async () => { await onRefreshCapabilityStatus?.() }}
+          t={t}
+        />
       )}
 
       {notice && <div className={css.notice} role="status">{notice}</div>}

@@ -37,6 +37,7 @@ import type {
   CloudActivateInput,
   CloudActivateResult,
   CloudAdminChallengeBeginResult,
+  CloudCapabilityStatusClient,
   CloudFirstAdminBeginInput,
   CloudFirstAdminBeginResult,
   CloudGroupBindingBeginInput,
@@ -100,6 +101,7 @@ export type {
   CloudActivateInput,
   CloudActivateResult,
   CloudAdminChallengeBeginResult,
+  CloudCapabilityStatusClient,
   CloudFirstAdminBeginInput,
   CloudFirstAdminBeginResult,
   CloudGroupBindingBeginInput,
@@ -977,7 +979,7 @@ export default class DesktopIm extends TypertRemoteService {
    * @returns The tenant catalog.
    */
   @Remote
-  async listSharedEmployees() {
+  async listSharedEmployees(): Promise<ReturnType<CloudPublishStore['listSharedEmployees']> extends Promise<infer T> ? T : never> {
     await this.ensureReady()
     return this.cloudPublishStore.listSharedEmployees()
   }
@@ -988,7 +990,7 @@ export default class DesktopIm extends TypertRemoteService {
    * @returns The active employee revision.
    */
   @Remote
-  async publishSharedEmployee(input: CloudPublicationRequestSubmitInput) {
+  async publishSharedEmployee(input: CloudPublicationRequestSubmitInput): Promise<ReturnType<CloudPublishStore['publishSharedEmployee']> extends Promise<infer T> ? T : never> {
     await this.ensureReady()
     return this.cloudPublishStore.publishSharedEmployee(input)
   }
@@ -999,7 +1001,7 @@ export default class DesktopIm extends TypertRemoteService {
    * @returns Member-owned conversation titles.
    */
   @Remote
-  async listSharedEmployeeChats(employeeId: string) {
+  async listSharedEmployeeChats(employeeId: string): Promise<ReturnType<CloudPublishStore['listSharedEmployeeChats']> extends Promise<infer T> ? T : never> {
     await this.ensureReady()
     return this.cloudPublishStore.listSharedEmployeeChats(employeeId)
   }
@@ -1010,7 +1012,7 @@ export default class DesktopIm extends TypertRemoteService {
    * @returns The conversation transcript.
    */
   @Remote
-  async readSharedEmployeeChat(input: ReadSharedEmployeeChat) {
+  async readSharedEmployeeChat(input: ReadSharedEmployeeChat): Promise<ReturnType<CloudPublishStore['readSharedEmployeeChat']> extends Promise<infer T> ? T : never> {
     await this.ensureReady()
     return this.cloudPublishStore.readSharedEmployeeChat(input)
   }
@@ -1021,7 +1023,7 @@ export default class DesktopIm extends TypertRemoteService {
    * @returns The updated transcript.
    */
   @Remote
-  async sendSharedEmployeeMessage(input: SendSharedEmployeeMessage) {
+  async sendSharedEmployeeMessage(input: SendSharedEmployeeMessage): Promise<ReturnType<CloudPublishStore['sendSharedEmployeeMessage']> extends Promise<infer T> ? T : never> {
     await this.ensureReady()
     return this.cloudPublishStore.sendSharedEmployeeMessage(input)
   }
@@ -1049,6 +1051,17 @@ export default class DesktopIm extends TypertRemoteService {
   async getCloudPublicationRequest(requestId: string): Promise<CloudPublicationRequestClient> {
     await this.ensureReady()
     return this.cloudPublishStore.getPublicationRequest(requestId)
+  }
+
+  /**
+   * Query live web capability readiness, active employee effective grants, monotonic
+   * authorization sequence, and active disablements from Linux.
+   * @returns Authenticated capability status snapshot, or `null` when unsupported or disconnected.
+   */
+  @Remote
+  async getCloudCapabilityStatus(): Promise<CloudCapabilityStatusClient | null> {
+    await this.ensureReady()
+    return this.cloudPublishStore.getCapabilityStatus()
   }
 
   /** Register a generic card kind on the existing Feishu connection.

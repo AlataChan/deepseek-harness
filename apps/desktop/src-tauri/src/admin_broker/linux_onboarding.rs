@@ -7,6 +7,8 @@ pub mod cloud_dingtalk;
 pub mod cloud_feishu;
 #[path = "cloud_model.rs"]
 pub mod cloud_model;
+#[path = "cloud_web_search.rs"]
+pub mod cloud_web_search;
 use std::net::{TcpListener, TcpStream};
 use std::time::Instant;
 

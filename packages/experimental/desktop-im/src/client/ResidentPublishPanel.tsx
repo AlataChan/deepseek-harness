@@ -8,6 +8,7 @@ import { useCallback, useEffect, useId, useMemo, useState } from 'react'
 import type {
   CloudActivateInput,
   CloudActivateResult,
+  CloudCapabilityStatusClient,
   CloudFeishuParticipantClient,
   CloudGroupBindingBeginInput,
   CloudGroupBindingBeginResult,
@@ -64,6 +65,7 @@ import css from './ImSettings.module.css'
 export interface ResidentCloudActions {
   shared?: SharedEmployeeActions | undefined
   pickDirectory(this: void): Promise<string | null>
+  getCapabilityStatus?(this: void, signal?: AbortSignal): Promise<CloudCapabilityStatusClient | null>
   getStatus(this: void, signal?: AbortSignal): Promise<ResidentAdminStatus>
   configureEndpoint(this: void, input: ResidentAdminEndpointInput): Promise<ResidentAdminStatus>
   probeServer(this: void): Promise<{ readonly protocolVersion: number; readonly status: ResidentAdminStatus }>
@@ -111,6 +113,7 @@ export function ResidentPublishPanel({ actions, localDingTalk, t }: {
 }) {
   const id = useId()
   const [status, setStatus] = useState<ResidentAdminStatus | null>(null)
+  const [capabilityStatus, setCapabilityStatus] = useState<CloudCapabilityStatusClient | null>(null)
   const [candidates, setCandidates] = useState<readonly PublishCandidate[]>([])
   const [inspectData, setInspectData] = useState<CloudInspectResult | null>(null)
 
@@ -265,12 +268,22 @@ export function ResidentPublishPanel({ actions, localDingTalk, t }: {
         if (!lifetime.signal.aborted) setAdminSession(sess)
         const inboxRes = await inboxActions.listRequests({ status: 'pending' }).catch(() => null)
         if (!lifetime.signal.aborted && inboxRes) setPendingCount(inboxRes.pendingCount)
+        if (actions.getCapabilityStatus) {
+          const capRes = await actions.getCapabilityStatus(lifetime.signal).catch(() => null)
+          if (!lifetime.signal.aborted) setCapabilityStatus(capRes)
+        }
       }
     }).catch(() => {
       if (!lifetime.signal.aborted) setSavedConnectionLoaded(true)
     })
     return () => { lifetime.abort() }
   }, [actions, broker, hasV2OrgFlow])
+
+  const refreshCapabilityStatus = useCallback(async () => {
+    if (!actions.getCapabilityStatus) return
+    const next = await actions.getCapabilityStatus().catch(() => null)
+    setCapabilityStatus(next)
+  }, [actions])
 
   useEffect(() => {
     if (!hasV2OrgFlow || !savedConnectionLoaded) return
@@ -595,6 +608,8 @@ export function ResidentPublishPanel({ actions, localDingTalk, t }: {
           broker={broker}
           isolation={isolation}
           orgStatus={orgStatus}
+          capabilityStatus={capabilityStatus}
+          onRefreshCapabilityStatus={refreshCapabilityStatus}
           savedConnection={savedConnection}
           adminSession={adminSession}
           ensureAdminSession={ensureAdminSession}
@@ -613,6 +628,7 @@ export function ResidentPublishPanel({ actions, localDingTalk, t }: {
           candidates={candidates}
           capabilities={orgStatus?.capabilities ?? status?.capabilities ?? null}
           orgStatus={orgStatus}
+          capabilityStatus={capabilityStatus}
           actions={actions.review}
           publishDirect={directTenant && directTenant === orgStatus?.tenantId ? actions.shared?.publish : undefined}
           onConnect={() => { setActiveTab('connect') }}
@@ -627,6 +643,8 @@ export function ResidentPublishPanel({ actions, localDingTalk, t }: {
         <CloudApprovalInboxSection
           orgStatus={orgStatus}
           savedConnection={savedConnection}
+          capabilityStatus={capabilityStatus}
+          onRefreshCapabilityStatus={refreshCapabilityStatus}
           broker={broker}
           isolation={isolation}
           adminSession={adminSession}

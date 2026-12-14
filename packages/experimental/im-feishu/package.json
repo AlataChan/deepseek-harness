@@ -40,6 +40,10 @@
     "./card-channel": {
       "types": "./lib/types/card-channel.d.ts",
       "default": "./lib/card-channel.js"
+    },
+    "./cloud-cli": {
+      "types": "./lib/types/cloud-cli-plugin.d.ts",
+      "default": "./lib/cloud-cli-plugin.js"
     }
   },
   "files": [
@@ -51,6 +55,7 @@
     "lib/rollback-plugin.js",
     "lib/desktop.js",
     "lib/card-channel.js",
+    "lib/cloud-cli-plugin.js",
     "lib/types/**/*.d.ts"
   ],
   "license": "MIT",
@@ -77,7 +82,9 @@
     "@deepseek-ai/dsh-experimental-agent-flow": "workspace:*",
     "@deepseek-ai/dsh-experimental-im-dingtalk": "workspace:*",
     "@deepseek-ai/dsh-schedule": "workspace:*",
-    "@deepseek-ai/dsh-session-persistence": "workspace:*"
+    "@deepseek-ai/dsh-session-persistence": "workspace:*",
+    "@deepseek-ai/dsh-credentials": "workspace:*",
+    "@deepseek-ai/dsh-web": "workspace:*"
   },
   "devDependencies": {
     "@deepseek-ai/cordis": "workspace:~",
@@ -105,10 +112,14 @@
     "@deepseek-ai/dsh-session-turn-outline": "workspace:*",
     "@deepseek-ai/dsh-system-prompt": "workspace:*",
     "@deepseek-ai/dsh-time-context": "workspace:*",
+    "@deepseek-ai/dsh-tool-ask-user": "workspace:*",
     "@deepseek-ai/dsh-tool-goal": "workspace:*",
     "@deepseek-ai/dsh-tool-jobs": "workspace:*",
     "@deepseek-ai/dsh-tool-skill": "workspace:*",
+    "@deepseek-ai/dsh-tool-web": "workspace:*",
     "@deepseek-ai/dsh-tools": "workspace:*",
+    "@deepseek-ai/dsh-web-deepseek-api": "workspace:*",
+    "@deepseek-ai/dsh-web-fetch-http": "workspace:*",
     "@deepseek-ai/dsh-subprocess": "workspace:*",
     "typescript": "^6.0.3",
     "@deepseek-ai/dsh-llm-replay": "workspace:*"

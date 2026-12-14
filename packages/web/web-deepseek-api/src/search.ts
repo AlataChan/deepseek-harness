@@ -3,9 +3,9 @@
  * auxiliary model request.
  * @module @deepseek-ai/dsh-web-deepseek-api/search
  */
-import type { WebSearchProvider, WebSearchRequest, WebSearchResult } from '@deepseek-ai/dsh-web'
+import type { WebProviderReadinessCheck, WebSearchProvider, WebSearchRequest, WebSearchResult } from '@deepseek-ai/dsh-web'
 import {
-  dispatchDeepSeekWeb, hasDeepSeekWebCredential, invalidResponse, isRecord,
+  dispatchDeepSeekWeb, hasDeepSeekWebCredential, invalidResponse, isRecord, resolveDeepSeekWebCredentialPresent,
   type DeepSeekWebAuth, type DeepSeekWebGuidance,
 } from './transport.ts'
 
@@ -74,6 +74,23 @@ export class DeepSeekSearchApiProvider implements WebSearchProvider {
   available(): boolean {
     const options = this.resolveOptions()
     return hasDeepSeekWebCredential(options) && URL.canParse(options.baseURL) && isPositiveInteger(options.count)
+  }
+
+  async inspectReadiness(): Promise<WebProviderReadinessCheck> {
+    const options = this.resolveOptions()
+    const configured = options.accountRoute !== true && URL.canParse(options.baseURL) && isPositiveInteger(options.count)
+    const credentialPresent = configured ? await resolveDeepSeekWebCredentialPresent(options) : false
+    return {
+      configured,
+      credentialRequired: true,
+      credentialPresent,
+      credentialRef: options.apiKeyEnv ?? 'DEEPSEEK_API_KEY',
+      ...(!configured
+        ? { reason: 'DeepSeek Search API configuration is invalid or unsupported on this route' }
+        : !credentialPresent
+          ? { reason: `DeepSeek Search API credential "${options.apiKeyEnv ?? 'DEEPSEEK_API_KEY'}" is not present` }
+          : {}),
+    }
   }
 
   search(request: WebSearchRequest, signal?: AbortSignal): Promise<WebSearchResult> {

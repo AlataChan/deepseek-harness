@@ -373,6 +373,7 @@ describe('bootDesktopClient', () => {
     await broker.enrollLinux({ connectionId: 'inspected' })
     await broker.resumeSavedLinux(session)
     await broker.cloudModel({ connection: session, action: 'configure', model: 'deepseek-flash' })
+    await broker.cloudWebSearch({ connection: session, action: 'configure' })
     await broker.cloudFeishu({ connection: session, action: 'configure', appId: 'cli_test_001' })
     const dingTalk = { connection: session, action: 'configure', clientId: 'ding-app', corpId: 'ding-corp', senderId: 'sender-1', conversationId: 'cid-test' }
     await broker.cloudDingTalk(dingTalk)
@@ -388,6 +389,7 @@ describe('bootDesktopClient', () => {
       { cmd: 'admin_broker_enroll_linux', args: { connectionId: 'inspected' } },
       { cmd: 'admin_broker_resume_saved_linux', args: { args: session } },
       { cmd: 'admin_broker_cloud_model', args: { args: { connection: session, action: 'configure', model: 'deepseek-flash' } } },
+      { cmd: 'admin_broker_cloud_web_search', args: { args: { connection: session, action: 'configure' } } },
       { cmd: 'admin_broker_cloud_feishu', args: { args: { connection: session, action: 'configure', appId: 'cli_test_001' } } },
       { cmd: 'admin_broker_cloud_dingtalk', args: { args: dingTalk } },
       { cmd: 'admin_broker_saved_linux_status', args: { args: { connection: session, reconnect: false } } },

@@ -131,3 +131,27 @@ char *dsh_choose_cloud_ingress_secret(const char *organization_utf8, const char 
     else dispatch_sync(dispatch_get_main_queue(), present);
     return secret;
 }
+
+// Called after an OS-owned administrator confirmation. The search API key stays outside the WebView.
+char *dsh_choose_cloud_web_search_key(const char *organization_utf8, int rotate) {
+    __block char *key = NULL;
+    void (^present)(void) = ^{
+        NSAlert *alert = [[NSAlert alloc] init];
+        alert.messageText = rotate ? @"轮换云端公开网页搜索 API Key" : @"配置云端公开网页搜索 API Key";
+        NSString *organization = [NSString stringWithUTF8String:organization_utf8];
+        alert.informativeText = [NSString stringWithFormat:
+            @"密钥将通过已验证的 SSH 连接发送到「%@」。服务器先向 DeepSeek Search API 发送一次最小验证请求，成功后写入独立服务环境文件并重启常驻服务。", organization];
+        NSSecureTextField *field = [[NSSecureTextField alloc] initWithFrame:NSMakeRect(0, 0, 350, 26)];
+        alert.accessoryView = field;
+        [alert addButtonWithTitle:rotate ? @"验证并轮换" : @"验证并保存"];
+        [alert addButtonWithTitle:@"取消"];
+        alert.window.initialFirstResponder = field;
+        if ([alert runModal] == NSAlertFirstButtonReturn && field.stringValue.length <= 512) {
+            key = strdup(field.stringValue.UTF8String);
+        }
+        field.stringValue = @"";
+    };
+    if ([NSThread isMainThread]) present();
+    else dispatch_sync(dispatch_get_main_queue(), present);
+    return key;
+}

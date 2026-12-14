@@ -21,6 +21,7 @@ import Storage from '@deepseek-ai/dsh-storage'
 import * as StorageDomain from '@deepseek-ai/dsh-storage-domain'
 import * as StorageJson from '@deepseek-ai/dsh-storage-json'
 import { LlmAdapter, type GenerateOptions, type StreamChunk } from '@deepseek-ai/dsh-llm'
+import { defineTool } from '@deepseek-ai/dsh-tools'
 import TypertRegistry from '@deepseek-ai/dsh-typert-registry'
 import { TypertGatewayService } from '@deepseek-ai/dsh-api-gateway'
 import { AssistantCatalog } from '@deepseek-ai/dsh-experimental-assistant-registry'
@@ -135,6 +136,32 @@ const cleanups: Array<() => Promise<void>> = []
 afterEach(async () => {
   while (cleanups.length > 0) await cleanups.pop()?.()
 })
+
+function registerPilotStubTools(ctx: Context, includeStandingTeam = false): void {
+  const toolNames = includeStandingTeam
+    ? [
+      'ask_user_question', 'read', 'write', 'edit',
+      'send_message', 'list_agents', 'wait_agent', 'interrupt_agent',
+      'team_task_create', 'team_task_list', 'team_task_get', 'team_task_update',
+    ]
+    : ['ask_user_question', 'read', 'write', 'edit']
+  for (const name of toolNames) {
+    if (ctx.tools.get(name) === undefined) {
+      ctx.tools.register(defineTool({
+        name,
+        description: `Pilot test stub for ${name}`,
+        parameters: { file_path: { type: 'string' } },
+        output: { schema: { type: 'string' }, render: (_args, val) => [{ type: 'text', text: val }] },
+        execute: () => Promise.resolve(`${name.toUpperCase()}_OK`),
+      }))
+    }
+  }
+  if (includeStandingTeam) {
+    ctx.provide('agentTeams' as never, {
+      provisionReservedRoster: () => Promise.resolve({ teamName: 'document', seats: [] }),
+    } as never)
+  }
+}
 
 const V2_ADMIN_MEMBER_ID = 'mem-publish-admin'
 const V2_ADMIN_SSH_PRINCIPAL = 'publish-admin-ssh'
@@ -613,6 +640,7 @@ describe('DesktopIm end-to-end cloud publishing vertical slice (real AssistantCa
     // Boot real Linux im-runtime Cordis plugin with separate Admin TLS 1.3 listener and ingress route IPC coordinator.
     const linuxCtx = new Context()
     await mountAgentLoopTestDependencies(linuxCtx)
+    registerPilotStubTools(linuxCtx, true)
     linuxCtx.llm.registerAdapter(['deepseek-official'], new RecordingCloudAdapter(cloudObservedPrompts))
     await linuxCtx.plugin(JsonlSessionPersistence, { root: linuxSessionsDir, compression: 'none' })
     await linuxCtx.plugin(AgentLoop, { agents: [] })
@@ -1241,6 +1269,7 @@ describe('DesktopIm end-to-end cloud publishing vertical slice (real AssistantCa
     const bootLinuxRuntime = async (port = 0) => {
       const ctx = new Context()
       await mountAgentLoopTestDependencies(ctx)
+      registerPilotStubTools(ctx)
       ctx.llm.registerAdapter(['deepseek-official'], new RecordingCloudAdapter(dmPrompts))
       await ctx.plugin(JsonlSessionPersistence, { root: linuxSessionsDir, compression: 'none' })
       await ctx.plugin(AgentLoop, { agents: [] })
@@ -1311,7 +1340,12 @@ describe('DesktopIm end-to-end cloud publishing vertical slice (real AssistantCa
         projectCode: 'proj-dm-only',
         defaultModelRoute: ROUTE,
         defaultModelCredentialRef: 'cred-dm-only',
-        desiredAudience: { dmMode: 'verified_grant_only', groupReadable: false, groupDeliveryPolicy: 'dm_only' },
+        desiredAudience: {
+          dmMode: 'verified_grant_only',
+          groupReadable: false,
+          groupDeliveryPolicy: 'dm_only',
+          readers: [{ ...DM_OWNER, label: 'DM Owner' }],
+        },
       },
     })
 
@@ -1430,7 +1464,12 @@ describe('DesktopIm end-to-end cloud publishing vertical slice (real AssistantCa
         projectCode: 'proj-dm-only',
         defaultModelRoute: ROUTE,
         defaultModelCredentialRef: 'cred-dm-only',
-        desiredAudience: { dmMode: 'verified_grant_only', groupReadable: false, groupDeliveryPolicy: 'dm_only' },
+        desiredAudience: {
+          dmMode: 'verified_grant_only',
+          groupReadable: false,
+          groupDeliveryPolicy: 'dm_only',
+          readers: [{ ...DM_OWNER, label: 'DM Owner' }],
+        },
       },
     })
     await invoke<CloudActivateResult>('activateCloudRelease', {
@@ -1573,6 +1612,7 @@ describe('DesktopIm end-to-end cloud publishing vertical slice (real AssistantCa
 
     const linuxCtx = new Context()
     await mountAgentLoopTestDependencies(linuxCtx)
+    registerPilotStubTools(linuxCtx)
     await linuxCtx.plugin(JsonlSessionPersistence, { root: linuxSessionsDir, compression: 'none' })
     await linuxCtx.plugin(AgentLoop, { agents: [] })
     await linuxCtx.plugin(Storage)
@@ -1940,6 +1980,7 @@ describe('DesktopIm end-to-end cloud publishing vertical slice (real AssistantCa
 
     const linuxCtx = new Context()
     await mountAgentLoopTestDependencies(linuxCtx)
+    registerPilotStubTools(linuxCtx)
     await linuxCtx.plugin(JsonlSessionPersistence, { root: linuxSessionsDir, compression: 'none' })
     await linuxCtx.plugin(AgentLoop, { agents: [] })
     await linuxCtx.plugin(Storage)
@@ -2304,6 +2345,7 @@ describe('DesktopIm end-to-end cloud publishing vertical slice (real AssistantCa
 
     const linuxCtx = new Context()
     await mountAgentLoopTestDependencies(linuxCtx)
+    registerPilotStubTools(linuxCtx)
     await linuxCtx.plugin(JsonlSessionPersistence, { root: linuxSessionsDir, compression: 'none' })
     await linuxCtx.plugin(AgentLoop, { agents: [] })
     await linuxCtx.plugin(Storage)

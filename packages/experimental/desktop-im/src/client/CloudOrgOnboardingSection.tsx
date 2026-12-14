@@ -16,6 +16,7 @@ import {
   cloudOrgMemberClientSchema,
   linuxCapabilitiesClientSchema,
   type CloudAdminChallengeBeginResult,
+  type CloudCapabilityStatusClient,
   type CloudFirstAdminBeginInput,
   type CloudFirstAdminBeginResult,
   type CloudInviteClaimInput,
@@ -38,6 +39,7 @@ import { decodeMemberInvitation, encodeMemberInvitation, memberEndpointSchema, t
 import type { ImLocaleKey } from './locales.ts'
 import css from './ImSettings.module.css'
 import { CloudModelSettings } from './CloudModelSettings.tsx'
+import { CloudWebSearchSettings } from './CloudWebSearchSettings.tsx'
 import { LinuxServerSetup } from './LinuxServerSetup.tsx'
 
 type Translation = (key: ImLocaleKey) => string
@@ -87,6 +89,8 @@ export function CloudOrgOnboardingSection({
   broker,
   isolation,
   orgStatus,
+  capabilityStatus,
+  onRefreshCapabilityStatus,
   savedConnection,
   adminSession,
   ensureAdminSession,
@@ -103,6 +107,8 @@ export function CloudOrgOnboardingSection({
   broker: NativeAdminBrokerClient
   isolation: AdminIsolationStatusClient | null
   orgStatus: CloudOrgConnectionSummary | null
+  capabilityStatus?: CloudCapabilityStatusClient | null | undefined
+  onRefreshCapabilityStatus?: (() => Promise<void>) | undefined
   savedConnection?: SavedLinuxConnectionStatusClient | null | undefined
   adminSession: RedactedAdminSessionClient | null
   ensureAdminSession?: (() => Promise<RedactedAdminSessionClient | null>) | undefined
@@ -491,16 +497,29 @@ export function CloudOrgOnboardingSection({
         </div>
       )}
       {isolated && savedLinux && (adminSession || (orgReachable && Boolean(ensureAdminSession))) && (
-        <CloudModelSettings
-          connection={savedLinux}
-          routes={orgStatus?.capabilities?.availableModelRoutes ?? []}
-          broker={broker}
-          ensureAdminSession={ensureAdminSession}
-          t={t}
-          busy={busy}
-          run={run}
-          onSuccess={setNotice}
-        />
+        <>
+          <CloudModelSettings
+            connection={savedLinux}
+            routes={orgStatus?.capabilities?.availableModelRoutes ?? []}
+            broker={broker}
+            ensureAdminSession={ensureAdminSession}
+            t={t}
+            busy={busy}
+            run={run}
+            onSuccess={setNotice}
+          />
+          <CloudWebSearchSettings
+            connection={savedLinux}
+            webReadiness={capabilityStatus?.webReadiness ?? null}
+            broker={broker}
+            ensureAdminSession={ensureAdminSession}
+            onReadinessUpdated={onRefreshCapabilityStatus}
+            t={t}
+            busy={busy}
+            run={run}
+            onSuccess={setNotice}
+          />
+        </>
       )}
       {adminSession && isolated && effectiveCaPem && effectiveCertPin && (
         <div className={css.manualSection} data-testid="cloud-admin-invite-controls">

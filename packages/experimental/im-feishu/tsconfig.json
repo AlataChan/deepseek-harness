@@ -70,6 +70,12 @@
     },
     {
       "path": "../../session/session-persistence"
+    },
+    {
+      "path": "../../credentials/credentials"
+    },
+    {
+      "path": "../../web/web"
     }
   ]
 }

@@ -12,12 +12,14 @@ import { randomUUID } from '@deepseek-ai/dsh-util-crypto'
 import { useEffect, useRef, useState } from 'react'
 import type {
   CloudAudienceScope,
+  CloudCapabilityStatusClient,
   CloudOrgConnectionSummary,
   CloudPreflightInput,
   CloudPreflightResult,
   CloudPublicationRequestSubmitInput,
   CloudPublicationRequestSubmitResult,
   CloudReviewedFileEvidence,
+  CloudSeatWebGrantsClient,
   CloudValidationReportClient,
   LinuxCapabilitiesSnapshot,
   PublishCandidate,
@@ -49,6 +51,7 @@ function isReviewedFilesMismatchError(error: unknown): boolean {
 /** Companion operations required by the release review and submission form. */
 export interface CloudReleaseReviewActions {
   pickDirectory(this: void): Promise<string | null>
+  getCapabilityStatus?(this: void, signal?: AbortSignal): Promise<CloudCapabilityStatusClient | null>
   listWorkspaceFiles(this: void, workspaceDir: string): Promise<WorkspaceReleaseFileListResult>
   preflight(this: void, input: CloudPreflightInput): Promise<CloudPreflightResult>
   validateOnServer(this: void, input: CloudPreflightInput): Promise<{
@@ -82,6 +85,7 @@ export function CloudReleaseReviewForm({
   candidates,
   capabilities,
   orgStatus,
+  capabilityStatus: injectedCapabilityStatus,
   actions,
   onSubmitted,
   publishDirect,
@@ -92,6 +96,7 @@ export function CloudReleaseReviewForm({
   candidates: readonly PublishCandidate[]
   capabilities: LinuxCapabilitiesSnapshot | null
   orgStatus: CloudOrgConnectionSummary | null
+  capabilityStatus?: CloudCapabilityStatusClient | null | undefined
   actions: CloudReleaseReviewActions
   onSubmitted?: (result: CloudPublicationRequestSubmitResult) => void
   publishDirect?: SharedEmployeeActions['publish'] | undefined
@@ -130,7 +135,25 @@ export function CloudReleaseReviewForm({
   const [audienceScope, setAudienceScope] = useState<CloudAudienceScope>(draft?.audienceScope ?? 'narrow')
   const [orgWideConfirmed, setOrgWideConfirmed] = useState(false)
   const [groupReadable, setGroupReadable] = useState(false)
+  const [privateWebSearch, setPrivateWebSearch] = useState(false)
+  const [privateWebFetch, setPrivateWebFetch] = useState(false)
+  const [groupWebSearch, setGroupWebSearch] = useState(false)
+  const [groupWebFetch, setGroupWebFetch] = useState(false)
+  const [restorePrivateSearch, setRestorePrivateSearch] = useState(false)
+  const [restorePrivateFetch, setRestorePrivateFetch] = useState(false)
+  const [restoreGroupSearch, setRestoreGroupSearch] = useState(false)
+  const [restoreGroupFetch, setRestoreGroupFetch] = useState(false)
+  const [fetchedCapabilityStatus, setFetchedCapabilityStatus] = useState<CloudCapabilityStatusClient | null>(null)
+  const liveCapabilityStatus = injectedCapabilityStatus !== undefined ? injectedCapabilityStatus : fetchedCapabilityStatus
   useEffect(() => { if (selectedPaths.length === 0) setGroupReadable(false) }, [selectedPaths.length])
+  useEffect(() => {
+    if (injectedCapabilityStatus !== undefined || !orgStatus?.connected || !actions.getCapabilityStatus) return
+    const controller = new AbortController()
+    void actions.getCapabilityStatus(controller.signal)
+      .then((next) => { if (!controller.signal.aborted) setFetchedCapabilityStatus(next) })
+      .catch(() => { if (!controller.signal.aborted) setFetchedCapabilityStatus(null) })
+    return () => { controller.abort() }
+  }, [actions, injectedCapabilityStatus, orgStatus?.connected, orgStatus?.tenantId])
 
   const [preflightResult, setPreflightResult] = useState<CloudPreflightResult | null>(null)
   const [linuxValidation, setLinuxValidation] = useState<CloudValidationReportClient | null>(null)
@@ -284,12 +307,59 @@ export function CloudReleaseReviewForm({
     })
   }
 
+  const resetWebGrantState = () => {
+    setPrivateWebSearch(false)
+    setPrivateWebFetch(false)
+    setGroupWebSearch(false)
+    setGroupWebFetch(false)
+    setRestorePrivateSearch(false)
+    setRestorePrivateFetch(false)
+    setRestoreGroupSearch(false)
+    setRestoreGroupFetch(false)
+  }
+
+  const supportsManifestV3 = Boolean(inventory?.manifestVersions.includes(3))
+  const webReadiness = liveCapabilityStatus?.webReadiness ?? null
+  const searchReady = supportsManifestV3 && Boolean(webReadiness?.search.ready)
+  const fetchReady = supportsManifestV3 && Boolean(webReadiness?.fetch.ready)
+  const groupWebSupported = supportsManifestV3 && Boolean(webReadiness?.groupWebGrantsSupported)
+  const isSingleEmployeeReview = !employeeDetail && selectedCandidate?.kind === 'employee'
+  const employeeDisables = !employeeDetail && selectedCandidate?.kind === 'employee'
+    ? (liveCapabilityStatus?.disabledCapabilities ?? []).filter(item => item.employeeId === selectedCandidate.id)
+    : []
+  const isDisabledFor = (cap: 'web_search' | 'web_fetch', aud: 'private' | 'group') =>
+    employeeDisables.some(item => item.capability === cap && item.audience === aud)
+  const hasAnyWebGrant = isSingleEmployeeReview && (privateWebSearch || privateWebFetch || groupWebSearch || groupWebFetch)
+
+  const buildWebGrantsPayload = (): CloudSeatWebGrantsClient | undefined => {
+    if (!hasAnyWebGrant) return undefined
+    const hasPrivateRestore = (privateWebSearch && restorePrivateSearch) || (privateWebFetch && restorePrivateFetch)
+    const hasGroupRestore = (groupWebSearch && restoreGroupSearch) || (groupWebFetch && restoreGroupFetch)
+    return {
+      private: { search: privateWebSearch, fetch: privateWebFetch },
+      group: { search: groupWebSearch, fetch: groupWebFetch },
+      ...(hasPrivateRestore || hasGroupRestore
+        ? {
+          restore: {
+            ...(hasPrivateRestore
+              ? { private: { search: privateWebSearch && restorePrivateSearch, fetch: privateWebFetch && restorePrivateFetch } }
+              : {}),
+            ...(hasGroupRestore
+              ? { group: { search: groupWebSearch && restoreGroupSearch, fetch: groupWebFetch && restoreGroupFetch } }
+              : {}),
+          },
+        }
+        : {}),
+    }
+  }
+
   const buildPreflightInput = (direct: boolean): CloudPreflightInput & { reviewedFiles: CloudReviewedFileEvidence[] } => {
     if (!selectedCandidate) throw new Error(t('cloudCandidateEmpty'))
     if (!previewBound) throw new Error(t('cloudReviewScanRequired'))
     if (!resolvedRoute) throw new Error(t('cloudReviewMissingInventory'))
     const shareFiles = !direct && selectedPaths.length > 0 && groupReadable
     const reviewedFiles = buildReviewedFiles()
+    const webGrants = direct ? undefined : buildWebGrantsPayload()
     return {
       sourceKind: selectedCandidate.kind,
       sourceId: selectedCandidate.id,
@@ -308,6 +378,7 @@ export function CloudReleaseReviewForm({
       })),
       defaultModelCredentialRef: modelCredentialRef.trim(),
       stripLocalOnlyCapabilities: stripLocalOnly,
+      ...(webGrants !== undefined ? { webGrants } : {}),
       desiredAudience: {
         dmMode: 'verified_grant_only',
         groupReadable: shareFiles,
@@ -426,7 +497,7 @@ export function CloudReleaseReviewForm({
           <span>{t('cloudCandidateLabel')}</span>
           <select
             value={selectedKey}
-            onChange={(e) => { setSelectedKey(e.target.value); setApprovedRemoval(''); setOrgWideConfirmed(false); invalidateReviewChecks() }}
+            onChange={(e) => { setSelectedKey(e.target.value); setApprovedRemoval(''); setOrgWideConfirmed(false); resetWebGrantState(); invalidateReviewChecks() }}
             disabled={busy || candidates.length === 0}
             data-testid="review-candidate-select"
           >
@@ -603,6 +674,131 @@ export function CloudReleaseReviewForm({
         </div>
       )}
 
+      {isSingleEmployeeReview && (
+        <div className={css.manualSection} data-testid="review-web-capabilities-section">
+          <h4>{t('cloudReviewWebSectionTitle')}</h4>
+          <p className={css.hint}>{t('cloudReviewWebSectionHint')}</p>
+          {!supportsManifestV3 && (
+            <div className={css.warningBox} role="note" data-testid="review-web-unsupported-server">
+              <span>{t('cloudReviewWebUnsupportedServer')}</span>
+            </div>
+          )}
+          <div className={css.fields}>
+            <label className={css.checkboxRow}>
+              <input
+                type="checkbox"
+                checked={privateWebSearch}
+                disabled={busy || !searchReady}
+                data-testid="review-web-private-search"
+                onChange={(e) => {
+                  setPrivateWebSearch(e.target.checked)
+                  if (!e.target.checked) setRestorePrivateSearch(false)
+                }}
+              />
+              <span>{t('cloudReviewWebPrivateSearch')}</span>
+            </label>
+            <label className={css.checkboxRow}>
+              <input
+                type="checkbox"
+                checked={privateWebFetch}
+                disabled={busy || !fetchReady}
+                data-testid="review-web-private-fetch"
+                onChange={(e) => {
+                  setPrivateWebFetch(e.target.checked)
+                  if (!e.target.checked) setRestorePrivateFetch(false)
+                }}
+              />
+              <span>{t('cloudReviewWebPrivateFetch')}</span>
+            </label>
+          </div>
+          {supportsManifestV3 && !searchReady && (
+            <p className={css.hint} data-testid="review-web-search-unavailable">{t('cloudReviewWebUnavailableSearch')}</p>
+          )}
+          {supportsManifestV3 && !fetchReady && (
+            <p className={css.hint} data-testid="review-web-fetch-unavailable">{t('cloudReviewWebUnavailableFetch')}</p>
+          )}
+          {privateWebSearch && isDisabledFor('web_search', 'private') && (
+            <label className={css.checkboxRow}>
+              <input
+                type="checkbox"
+                checked={restorePrivateSearch}
+                disabled={busy}
+                data-testid="review-web-restore-private-search"
+                onChange={(e) => { setRestorePrivateSearch(e.target.checked) }}
+              />
+              <span>{t('cloudReviewWebRestoreSearchPrivate')}</span>
+            </label>
+          )}
+          {privateWebFetch && isDisabledFor('web_fetch', 'private') && (
+            <label className={css.checkboxRow}>
+              <input
+                type="checkbox"
+                checked={restorePrivateFetch}
+                disabled={busy}
+                data-testid="review-web-restore-private-fetch"
+                onChange={(e) => { setRestorePrivateFetch(e.target.checked) }}
+              />
+              <span>{t('cloudReviewWebRestoreFetchPrivate')}</span>
+            </label>
+          )}
+          {groupWebSupported && (
+            <div className={css.field} data-testid="review-web-group-section">
+              <span>{t('cloudReviewWebGroupSection')}</span>
+              <label className={css.checkboxRow}>
+                <input
+                  type="checkbox"
+                  checked={groupWebSearch}
+                  disabled={busy || !searchReady}
+                  data-testid="review-web-group-search"
+                  onChange={(e) => {
+                    setGroupWebSearch(e.target.checked)
+                    if (!e.target.checked) setRestoreGroupSearch(false)
+                  }}
+                />
+                <span>{t('cloudReviewWebGroupSearch')}</span>
+              </label>
+              <label className={css.checkboxRow}>
+                <input
+                  type="checkbox"
+                  checked={groupWebFetch}
+                  disabled={busy || !fetchReady}
+                  data-testid="review-web-group-fetch"
+                  onChange={(e) => {
+                    setGroupWebFetch(e.target.checked)
+                    if (!e.target.checked) setRestoreGroupFetch(false)
+                  }}
+                />
+                <span>{t('cloudReviewWebGroupFetch')}</span>
+              </label>
+              {groupWebSearch && isDisabledFor('web_search', 'group') && (
+                <label className={css.checkboxRow}>
+                  <input
+                    type="checkbox"
+                    checked={restoreGroupSearch}
+                    disabled={busy}
+                    data-testid="review-web-restore-group-search"
+                    onChange={(e) => { setRestoreGroupSearch(e.target.checked) }}
+                  />
+                  <span>{t('cloudReviewWebRestoreSearchGroup')}</span>
+                </label>
+              )}
+              {groupWebFetch && isDisabledFor('web_fetch', 'group') && (
+                <label className={css.checkboxRow}>
+                  <input
+                    type="checkbox"
+                    checked={restoreGroupFetch}
+                    disabled={busy}
+                    data-testid="review-web-restore-group-fetch"
+                    onChange={(e) => { setRestoreGroupFetch(e.target.checked) }}
+                  />
+                  <span>{t('cloudReviewWebRestoreFetchGroup')}</span>
+                </label>
+              )}
+            </div>
+          )}
+        </div>
+      )}
+
       {!employeeDetail && <div className={css.field} data-testid="review-audience-section">
         <label htmlFor="cloud-release-audience">{t('cloudReviewAudienceTitle')}</label>
         <select id="cloud-release-audience"
@@ -644,9 +840,14 @@ export function CloudReleaseReviewForm({
       </div>}
       {publishDirect && selectedCandidate?.kind === 'employee' && selectedPaths.length > 0 &&
         <p className={css.hint}>{t('sharedFileNotice')}</p>}
+      {publishDirect && selectedCandidate?.kind === 'employee' && hasAnyWebGrant && (
+        <div className={css.warningBox} role="note" data-testid="review-web-direct-blocked">
+          <span>{t('cloudReviewWebDirectBlocked')}</span>
+        </div>
+      )}
       <div className={css.actions}>
         {publishDirect && selectedCandidate?.kind === 'employee' && <button type="button" data-testid="review-publish-everyone"
-          disabled={busy || scanning || !canSubmit || published} onClick={() => void handleSubmit(true)}>
+          disabled={busy || scanning || !canSubmit || published || hasAnyWebGrant} onClick={() => void handleSubmit(true)}>
           {t('sharedPublish')}
         </button>}
         {!employeeDetail && <button

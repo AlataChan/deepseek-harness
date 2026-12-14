@@ -12,16 +12,27 @@ import { dirname, join } from 'node:path'
 import { z } from 'zod'
 import { defineDomain, domainTable, type Domain, type KvTable } from '@deepseek-ai/dsh-storage-domain'
 import {
+  availableOptionalWebToolsFromReadiness,
+  capabilityAudienceSchema,
+  capabilityDisableStateSchema,
   cloudAudiencePersonSchema,
   cloudReleaseManifestSchema,
+  CLOUD_RELEASE_MANIFEST_V3,
   computeCloudReleaseManifestDigest,
   isSafeRelativeReleasePath,
+  manifestRequestsOptionalWebGrants,
+  optionalWebCapabilitySchema,
+  resolveEffectiveSeatCapabilities,
   validateCloudReleaseManifest,
+  type CapabilityAudience,
+  type CapabilityDisableState,
   type CloudAudiencePerson,
   type CloudReleaseManifest,
   type CloudReleaseSeat,
   type CloudReleaseValidationReport,
+  type CloudWebReadinessSnapshot,
   type LinuxCapabilityInventory,
+  type OptionalWebCapability,
 } from './cloud-release.ts'
 import { sharedEmployeeRecordSchema, type SharedEmployee } from './shared-employee-schema.ts'
 import { identifierFamilies, personKey, type VerifiedPerson } from './person-identity.ts'
@@ -75,14 +86,9 @@ import {
   type RequestNotificationEventKind,
   type RequestNotificationRecord,
 } from './cloud-org-schema.ts'
-import {
-  PRIVATE_PILOT_TOOLS,
-  TEAM_LEAD_PILOT_TOOLS,
-  TEAM_SEAT_PILOT_TOOLS,
-} from './task-tool-gate.ts'
 
 /** Monotonic schema version for the tenant cloud deployment storage domain. */
-export const CLOUD_DEPLOYMENT_SCHEMA_VERSION = 4
+export const CLOUD_DEPLOYMENT_SCHEMA_VERSION = 5
 
 /** Storage domain name for tenant-owned deployment records and admin auth. */
 export const CLOUD_DEPLOYMENT_DOMAIN_NAME = 'im_cloud_deployment'
@@ -168,6 +174,8 @@ export const deploymentRevisionRecordSchema = z.object({
   requestedAt: z.iso.datetime().nullable().optional(),
   approvedByMemberId: z.string().min(1).nullable().optional(),
   approvedAt: z.iso.datetime().nullable().optional(),
+  approvedAtSeq: z.number().int().positive().nullable().optional(),
+  revokedAt: z.iso.datetime().nullable().optional(),
   activatedByMemberId: z.string().min(1).nullable().optional(),
   rolledBackByMemberId: z.string().min(1).nullable().optional(),
   rolledBackAt: z.iso.datetime().nullable().optional(),
@@ -350,6 +358,14 @@ export const pinnedDeliveryRecordSchema = z.object({
   resultDeliveryStatus: z.enum(['pending', 'sent', 'unknown']).optional(),
   /** Durable send settlement status for any bounded group status notice. */
   groupNoticeStatus: z.enum(['pending', 'sent', 'unknown']).optional(),
+  /** Published audience scope pinned at admission for private/group authorization rechecks. */
+  audienceScope: publicationAudienceScopeSchema.optional(),
+  /** Provider message ID correlated when the outbound result settles. */
+  resultMessageId: z.string().min(1).nullable().optional(),
+  /** Non-secret destination identifier (chat ID) correlated with outbound delivery. */
+  resultDestination: z.string().min(1).nullable().optional(),
+  /** True when an in-flight web call's capability was revoked and result delivery must be suppressed. */
+  webCapabilityRevoked: z.boolean().optional(),
   pinnedAt: z.iso.datetime(),
 }).strict()
 
@@ -370,6 +386,7 @@ export const deploymentGenerationRecordSchema = z.object({
   recipientPolicy: feishuGroupRecipientPolicySchema.nullable(),
   groupReadable: z.boolean(),
   boundRoute: boundFeishuGroupRouteSchema.nullable(),
+  audienceScope: publicationAudienceScopeSchema.optional(),
   recordedAt: z.iso.datetime(),
 }).strict()
 
@@ -456,11 +473,71 @@ export const feishuParticipantGrantRecordSchema = z.object({
 /** Durable per-user Feishu access grant bound to a verified 1:1 private DM chat. */
 export type FeishuParticipantGrantRecord = z.infer<typeof feishuParticipantGrantRecordSchema>
 
+/** Durable monotonic capability authorization sequence singleton. */
+export const capabilityAuthStateRecordSchema = z.object({
+  id: z.literal('current'),
+  tenantId: z.string().min(1),
+  authorizationSeq: z.number().int().nonnegative(),
+  updatedAt: z.iso.datetime(),
+}).strict()
+
+/** Durable monotonic capability authorization sequence state. */
+export type CapabilityAuthStateRecord = z.infer<typeof capabilityAuthStateRecordSchema>
+
+/** Durable live disablement record for one `(employee, capability, audience)` tuple. */
+export const capabilityDisableRecordSchema = capabilityDisableStateSchema.extend({
+  key: z.string().min(1),
+  tenantId: z.string().min(1),
+  disabledByDeviceId: z.uuid().nullable(),
+  disabledBySessionId: z.uuid().nullable(),
+}).strict()
+
+/** Durable live capability disablement record. */
+export type CapabilityDisableRecord = z.infer<typeof capabilityDisableRecordSchema>
+
+/** Durable idempotency ledger entry for `/v1/admin/deployments/capabilities/disable`. */
+export const capabilityDisableOpRecordSchema = z.object({
+  operationId: z.string().min(1).max(128),
+  tenantId: z.string().min(1),
+  employeeId: z.string().min(1),
+  capability: optionalWebCapabilitySchema,
+  audience: capabilityAudienceSchema,
+  disabledAtSeq: z.number().int().positive(),
+  recordedAt: z.iso.datetime(),
+}).strict()
+
+/** Idempotency record for a capability disable operation. */
+export type CapabilityDisableOpRecord = z.infer<typeof capabilityDisableOpRecordSchema>
+
+/** Redacted administrative audit record for public web dispatch, denial, and delivery correlation (omits query/URL/prompt/body). */
+export const webDispatchAuditRecordSchema = z.object({
+  seq: z.number().int().positive(),
+  at: z.iso.datetime(),
+  tenantId: z.string().min(1),
+  employeeId: z.string().min(1),
+  revisionId: z.string().min(1),
+  generation: z.number().int().nonnegative(),
+  taskId: z.string().min(1),
+  deliveryKey: z.string().min(1),
+  actor: z.string().min(1),
+  audience: capabilityAudienceSchema,
+  capability: optionalWebCapabilitySchema,
+  authorizationSeq: z.number().int().nonnegative(),
+  outcome: z.enum(['reserved', 'dispatched', 'denied', 'suppressed_after_revocation', 'failed']),
+  reasonCode: z.string().min(1).max(128).nullable(),
+  destination: z.string().min(1).max(256).nullable(),
+  settlementStatus: z.enum(['pending', 'sent', 'unknown', 'suppressed']).nullable(),
+  providerMessageId: z.string().min(1).max(256).nullable(),
+}).strict()
+
+/** Redacted administrative web dispatch and delivery correlation record. */
+export type WebDispatchAuditRecord = z.infer<typeof webDispatchAuditRecordSchema>
+
 /** Storage domain for tenant deployments, organization membership, and the shared employee directory. */
 export const cloudDeploymentDomainSpec = defineDomain({
   name: CLOUD_DEPLOYMENT_DOMAIN_NAME,
   version: CLOUD_DEPLOYMENT_SCHEMA_VERSION,
-  compatibleVersions: [1, 2, 3],
+  compatibleVersions: [1, 2, 3, 4],
   tables: {
     admin_auth: domainTable<string, AdminAuthRecord>(adminAuthRecordSchema),
     admin_tokens: domainTable<string, AdminTokenRecord>(adminTokenRecordSchema),
@@ -483,6 +560,10 @@ export const cloudDeploymentDomainSpec = defineDomain({
     publication_requests: domainTable<string, PublicationRequestRecord>(publicationRequestRecordSchema),
     participant_challenges: domainTable<string, ParticipantVerificationChallengeRecord>(participantVerificationChallengeRecordSchema),
     feishu_participants: domainTable<string, FeishuParticipantGrantRecord>(feishuParticipantGrantRecordSchema),
+    capability_auth_state: domainTable<string, CapabilityAuthStateRecord>(capabilityAuthStateRecordSchema),
+    capability_disables: domainTable<string, CapabilityDisableRecord>(capabilityDisableRecordSchema),
+    capability_disable_ops: domainTable<string, CapabilityDisableOpRecord>(capabilityDisableOpRecordSchema),
+    web_dispatch_audit: domainTable<string, WebDispatchAuditRecord>(webDispatchAuditRecordSchema),
   },
 })
 
@@ -546,6 +627,9 @@ export type CloudDeploymentErrorCode =
   | 'PARTICIPANT_GRANT_NOT_FOUND'
   | 'PARTICIPANT_BINDING_CONFLICT'
   | 'PARTICIPANT_BINDING_REVOKED'
+  | 'OPTIONAL_CAPABILITY_REJECTED'
+  | 'OPERATION_CONFLICT'
+  | 'CAPABILITY_DISABLED'
 
 /** Typed operational error carrying a closed code, HTTP status, and optional validation report. */
 export class CloudDeploymentError extends Error {
@@ -563,6 +647,7 @@ export class CloudDeploymentError extends Error {
       readonly validation?: CloudReleaseValidationReport | undefined
       readonly currentActiveRevisionId?: string | undefined
       readonly currentGeneration?: number | undefined
+      readonly currentAuthorizationSeq?: number | undefined
     },
   ) {
     super(message)
@@ -729,6 +814,8 @@ export interface CloudDeploymentStoreOptions {
   readonly publishRoot: string
   /** Dynamic getter for live Linux capability inventory (installed tools/skills, model routes, credentials, grants). */
   readonly getInventory: () => LinuxCapabilityInventory
+  /** Optional dynamic non-network getter for live Linux web provider readiness. */
+  readonly getWebReadiness?: (() => Promise<CloudWebReadinessSnapshot> | CloudWebReadinessSnapshot) | undefined
   /** Initial expiring single-use bootstrap secret provisioned at install (optional if already enrolled). */
   readonly bootstrap?: {
     readonly secret: string
@@ -835,32 +922,44 @@ export interface PinnedManifestExecution {
   readonly groupReadableFiles: readonly string[]
   readonly dmMode: 'verified_grant_only' | 'disabled'
   readonly recipientPolicy: FeishuGroupRecipientPolicy
+  readonly audienceScope: PublicationAudienceScope
   readonly approvers: readonly CloudAudiencePerson[]
   readonly readers: readonly CloudAudiencePerson[]
 }
 
 /**
  * Compute the exact least-privilege tool allowlist for one published release seat,
- * intersecting its declared tools with the pilot ceiling and subtracting disallowed tools.
+ * delegating to the shared effective grant resolution algorithm.
  *
  * @param seat - Published seat specification from a verified release manifest.
  * @param role - Execution role (`private`, `team-lead`, or `team-seat`).
+ * @param options - Optional manifest version, source kind, audience, readiness, and disablement state.
  * @returns Effective tool allowlist for that seat.
  */
 export function resolvePublishedSeatAllowedTools(
   seat: CloudReleaseSeat,
   role: 'private' | 'team-lead' | 'team-seat',
+  options?: {
+    readonly manifestVersion?: number | undefined
+    readonly sourceKind?: 'employee' | 'standing_team' | undefined
+    readonly audience?: CapabilityAudience | undefined
+    readonly availableOptionalTools?: ReadonlySet<OptionalWebCapability> | undefined
+    readonly disabledCapabilities?: readonly CapabilityDisableState[] | undefined
+    readonly revisionApprovedAtSeq?: number | null | undefined
+    readonly groupWebGrantsSupported?: boolean | undefined
+  },
 ): ReadonlySet<string> {
-  const ceiling: readonly string[] = role === 'team-seat'
-    ? TEAM_SEAT_PILOT_TOOLS
-    : role === 'team-lead'
-      ? TEAM_LEAD_PILOT_TOOLS
-      : PRIVATE_PILOT_TOOLS
-  const disallowed = new Set(seat.disallowedTools ?? [])
-  const base = seat.requiredTools.length > 0
-    ? seat.requiredTools.filter(tool => ceiling.includes(tool))
-    : [...ceiling]
-  return new Set(base.filter(tool => !disallowed.has(tool)))
+  return resolveEffectiveSeatCapabilities({
+    manifestVersion: options?.manifestVersion ?? (seat.webGrants !== undefined ? CLOUD_RELEASE_MANIFEST_V3 : 2),
+    sourceKind: options?.sourceKind ?? (role === 'private' ? 'employee' : 'standing_team'),
+    seat,
+    role,
+    audience: options?.audience ?? 'private',
+    ...(options?.availableOptionalTools !== undefined ? { availableOptionalTools: options.availableOptionalTools } : {}),
+    ...(options?.disabledCapabilities !== undefined ? { disabledCapabilities: options.disabledCapabilities } : {}),
+    ...(options?.revisionApprovedAtSeq !== undefined ? { revisionApprovedAtSeq: options.revisionApprovedAtSeq } : {}),
+    ...(options?.groupWebGrantsSupported !== undefined ? { groupWebGrantsSupported: options.groupWebGrantsSupported } : {}),
+  }).effectiveTools
 }
 
 /**
@@ -890,6 +989,10 @@ export class CloudDeploymentStore implements AdminControlHandler {
   private readonly publicationRequests: KvTable<string, PublicationRequestRecord>
   private readonly participantChallenges: KvTable<string, ParticipantVerificationChallengeRecord>
   private readonly feishuParticipants: KvTable<string, FeishuParticipantGrantRecord>
+  private readonly capabilityAuthState: KvTable<string, CapabilityAuthStateRecord>
+  private readonly capabilityDisables: KvTable<string, CapabilityDisableRecord>
+  private readonly capabilityDisableOps: KvTable<string, CapabilityDisableOpRecord>
+  private readonly webDispatchAudit: KvTable<string, WebDispatchAuditRecord>
   private readonly stateDirectory: string
   private readonly publishRoot: string
   private readonly defaultOperatorId: string | undefined
@@ -901,6 +1004,7 @@ export class CloudDeploymentStore implements AdminControlHandler {
   private readonly notificationRetryDelaysMs: readonly number[]
   private readonly onPublicationNotificationPending: (() => void) | undefined
   private readonly getInventory: () => LinuxCapabilityInventory
+  private readonly getWebReadiness: (() => Promise<CloudWebReadinessSnapshot> | CloudWebReadinessSnapshot) | undefined
   private readonly now: () => number
   private readonly verifyActiveGrants: CloudDeploymentStoreOptions['verifyActiveGrants']
   private readonly onActiveRevisionChanged: CloudDeploymentStoreOptions['onActiveRevisionChanged']
@@ -947,6 +1051,10 @@ export class CloudDeploymentStore implements AdminControlHandler {
     this.publicationRequests = options.domain.table('publication_requests')
     this.participantChallenges = options.domain.table('participant_challenges')
     this.feishuParticipants = options.domain.table('feishu_participants')
+    this.capabilityAuthState = options.domain.table('capability_auth_state')
+    this.capabilityDisables = options.domain.table('capability_disables')
+    this.capabilityDisableOps = options.domain.table('capability_disable_ops')
+    this.webDispatchAudit = options.domain.table('web_dispatch_audit')
     this.stateDirectory = options.stateDirectory
     this.publishRoot = options.publishRoot
     this.defaultOperatorId = options.defaultOperatorId
@@ -958,6 +1066,7 @@ export class CloudDeploymentStore implements AdminControlHandler {
     this.notificationRetryDelaysMs = [...retryDelays]
     this.onPublicationNotificationPending = options.onPublicationNotificationPending
     this.getInventory = options.getInventory
+    this.getWebReadiness = options.getWebReadiness
     this.ingressCoordinator = options.ingressCoordinator
     this.verifyActiveGrants = options.verifyActiveGrants
     this.onActiveRevisionChanged = options.onActiveRevisionChanged
@@ -1135,6 +1244,12 @@ export class CloudDeploymentStore implements AdminControlHandler {
         ?? revision.manifest?.desiredAudience.groupDeliveryPolicy
         ?? null
       const groupReadable = targetSnapshot.groupReadable
+      const audienceScope: PublicationAudienceScope = targetSnapshot.audienceScope
+        ?? revision.audienceScope
+        ?? ((revision.manifest?.desiredAudience.readers.length ?? 0) > 0
+          || (revision.manifest?.desiredAudience.approvers.length ?? 0) > 0
+          ? 'narrow'
+          : 'project_members')
       const record: PinnedDeliveryRecord = {
         deliveryKey,
         taskId: deterministicPublishedTaskId(deliveryKey),
@@ -1152,6 +1267,10 @@ export class CloudDeploymentStore implements AdminControlHandler {
         requesterDmChatId: options?.requesterDmChatId ?? null,
         resultDeliveryStatus: 'pending',
         groupNoticeStatus: 'pending',
+        audienceScope,
+        resultMessageId: null,
+        resultDestination: null,
+        webCapabilityRevoked: false,
         pinnedAt: this.nowIso(),
       }
       await this.pinnedDeliveries.put(deliveryKey, record)
@@ -1218,12 +1337,14 @@ export class CloudDeploymentStore implements AdminControlHandler {
    * @param deliveryKey - Canonical ingress delivery key.
    * @param purpose - Whether settling the primary result delivery or a bounded group notice.
    * @param outcome - Confirmed platform delivery or lost/uncertain outcome.
+   * @param correlation - Optional Feishu provider message ID and destination recorded on receipt settlement.
    * @returns Updated pinned delivery record, or undefined when the delivery is not pinned.
    */
   recordPinnedDeliveryOutcome(
     deliveryKey: string,
     purpose: 'result' | 'group_notice',
     outcome: 'confirmed' | 'lost',
+    correlation?: { readonly messageId?: string | null | undefined; readonly destination?: string | null | undefined },
   ): Promise<PinnedDeliveryRecord | undefined> {
     return this.mutate(async () => {
       const existing = this.pinnedDeliveries.get(deliveryKey)
@@ -1231,8 +1352,29 @@ export class CloudDeploymentStore implements AdminControlHandler {
       const status = outcome === 'lost' ? 'unknown' : 'sent'
       const updated: PinnedDeliveryRecord = purpose === 'group_notice'
         ? { ...existing, groupNoticeStatus: status }
-        : { ...existing, resultDeliveryStatus: status }
+        : {
+          ...existing,
+          resultDeliveryStatus: status,
+          ...(correlation?.messageId !== undefined ? { resultMessageId: correlation.messageId } : {}),
+          ...(correlation?.destination !== undefined ? { resultDestination: correlation.destination } : {}),
+        }
       await this.pinnedDeliveries.put(deliveryKey, updated)
+      if (purpose === 'result') {
+        for (const [key, row] of this.webDispatchAudit.entries()) {
+          if (row.deliveryKey !== deliveryKey) continue
+          if (row.settlementStatus === 'suppressed') continue
+          await this.webDispatchAudit.put(key, {
+            ...row,
+            settlementStatus: status,
+            ...(correlation?.messageId !== undefined && correlation.messageId !== null
+              ? { providerMessageId: correlation.messageId }
+              : {}),
+            ...(correlation?.destination !== undefined && correlation.destination !== null
+              ? { destination: correlation.destination }
+              : {}),
+          })
+        }
+      }
       return updated
     })
   }
@@ -1243,9 +1385,16 @@ export class CloudDeploymentStore implements AdminControlHandler {
    * deliveries that have no published manifest.
    *
    * @param pin - Durable delivery pin created at admission time.
+   * @param options - Optional audience and live web readiness overrides for effective tool resolution.
    * @returns Resolved published execution policy, or undefined when the pinned revision has no manifest.
    */
-  resolvePinnedExecution(pin: PinnedDeliveryRecord): PinnedManifestExecution | undefined {
+  resolvePinnedExecution(
+    pin: PinnedDeliveryRecord,
+    options?: {
+      readonly audience?: CapabilityAudience | undefined
+      readonly webReadiness?: CloudWebReadinessSnapshot | undefined
+    },
+  ): PinnedManifestExecution | undefined {
     const revision = this.revisions.get(pin.revisionId)
     if (!revision || revision.manifest === null) return undefined
     if (revision.snapshotVersion === null || revision.snapshotPath === null) {
@@ -1257,15 +1406,34 @@ export class CloudDeploymentStore implements AdminControlHandler {
       throw new Error(`Published revision '${revision.revisionId}' contains no seats`)
     }
     const isTeam = manifest.dispatchTarget.kind === 'standing_team'
+    const audience: CapabilityAudience = options?.audience ?? 'private'
+    const availableOptionalTools = options?.webReadiness !== undefined
+      ? availableOptionalWebToolsFromReadiness(options.webReadiness)
+      : undefined
+    const disabledCapabilities = !isTeam
+      ? this.listDisabledCapabilities(manifest.target.id)
+      : []
     const seatMap = new Map<string, CloudReleaseSeat>()
     const seatAllowedTools = new Map<string, ReadonlySet<string>>()
     for (const seat of manifest.seats) {
       if (seat.role === 'seat') {
         seatMap.set(seat.seatId, seat)
-        seatAllowedTools.set(seat.seatId, resolvePublishedSeatAllowedTools(seat, 'team-seat'))
+        seatAllowedTools.set(seat.seatId, resolvePublishedSeatAllowedTools(seat, 'team-seat', {
+          manifestVersion: manifest.manifestVersion,
+          sourceKind: manifest.sourceKind,
+          audience,
+        }))
       }
     }
-    const leadAllowedTools = resolvePublishedSeatAllowedTools(leadSeat, isTeam ? 'team-lead' : 'private')
+    const leadAllowedTools = resolvePublishedSeatAllowedTools(leadSeat, isTeam ? 'team-lead' : 'private', {
+      manifestVersion: manifest.manifestVersion,
+      sourceKind: manifest.sourceKind,
+      audience,
+      ...(availableOptionalTools !== undefined ? { availableOptionalTools } : {}),
+      disabledCapabilities,
+      revisionApprovedAtSeq: revision.approvedAtSeq ?? null,
+      ...(options?.webReadiness !== undefined ? { groupWebGrantsSupported: options.webReadiness.groupWebGrantsSupported } : {}),
+    })
     const generationRecord = this.generations.get(String(pin.generation))
     const boundRoute = pin.boundRoute !== undefined
       ? pin.boundRoute
@@ -1273,6 +1441,12 @@ export class CloudDeploymentStore implements AdminControlHandler {
         ? generationRecord.boundRoute
         : (pin.routeId !== undefined && pin.routeId !== null ? this.feishuRoutes.get(pin.routeId) ?? null : null))
     const recipientPolicy = pin.recipientPolicy ?? boundRoute?.recipientPolicy ?? manifest.desiredAudience.groupDeliveryPolicy
+    const audienceScope: PublicationAudienceScope = pin.audienceScope
+      ?? generationRecord?.audienceScope
+      ?? revision.audienceScope
+      ?? (manifest.desiredAudience.readers.length > 0 || manifest.desiredAudience.approvers.length > 0
+        ? 'narrow'
+        : 'project_members')
     const groupReadable = pin.groupReadable
     const allowedFiles = manifest.files.map(file => file.relativePath)
     const groupReadableFiles = manifest.files.filter(file => file.groupReadable).map(file => file.relativePath)
@@ -1297,6 +1471,7 @@ export class CloudDeploymentStore implements AdminControlHandler {
       groupReadableFiles,
       dmMode: manifest.desiredAudience.dmMode,
       recipientPolicy,
+      audienceScope,
       approvers,
       readers: manifest.desiredAudience.readers,
     }
@@ -1697,9 +1872,11 @@ export class CloudDeploymentStore implements AdminControlHandler {
   validateManifest(actor: AuthenticatedAdmin, manifest: CloudReleaseManifest): Promise<CloudReleaseValidationReport> {
     return this.mutate(async () => {
       this.assertTenantAndProject(actor, manifest.tenantId, manifest.projectCode)
+      const webReadiness = await this.resolveWebReadiness()
       const report = validateCloudReleaseManifest(manifest, {
         checkedBy: 'linux-runtime',
         inventory: this.getInventory(),
+        ...(webReadiness !== undefined ? { webReadiness } : {}),
         enforceTenantMatch: true,
         enforceProjectGrant: true,
         enforceProvisionedCredentialRefs: true,
@@ -1739,7 +1916,16 @@ export class CloudDeploymentStore implements AdminControlHandler {
     readonly validation: CloudReleaseValidationReport
     readonly idempotentReplay: boolean
   }> {
-    return this.mutate(() => this.stageRevisionLocked(actor, input))
+    return this.mutate(async () => {
+      if (input.manifest.manifestVersion >= CLOUD_RELEASE_MANIFEST_V3 || manifestRequestsOptionalWebGrants(input.manifest)) {
+        throw new CloudDeploymentError(
+          'OPTIONAL_CAPABILITY_REJECTED',
+          422,
+          'Optional web capabilities require reviewed publication through an enrolled organization device (/v1/org/requests/submit)',
+        )
+      }
+      return this.stageRevisionLocked(actor, input)
+    })
   }
 
   private async stageRevisionLocked(actor: Pick<AuthenticatedAdmin, 'tenantId' | 'authorizedProjects' | 'tokenId'>, input: {
@@ -1773,9 +1959,11 @@ export class CloudDeploymentStore implements AdminControlHandler {
           `Upload request ID '${input.uploadRequestId}' was already used for a different manifest payload`,
         )
       }
+      const webReadiness = await this.resolveWebReadiness()
       const replayValidation = validateCloudReleaseManifest(input.manifest, {
         checkedBy: 'linux-runtime',
         inventory: this.getInventory(),
+        ...(webReadiness !== undefined ? { webReadiness } : {}),
         enforceTenantMatch: true,
         enforceProjectGrant: true,
         enforceProvisionedCredentialRefs: true,
@@ -1783,6 +1971,7 @@ export class CloudDeploymentStore implements AdminControlHandler {
       return { revision: existingByRequest, validation: replayValidation, idempotentReplay: true }
     }
 
+    const webReadiness = await this.resolveWebReadiness()
     // Build file buffer map and reject duplicate paths cleanly before touching disk.
     const stagedMap = new Map<string, Buffer>()
     for (const file of input.files) {
@@ -1790,6 +1979,7 @@ export class CloudDeploymentStore implements AdminControlHandler {
         const invalidReport = validateCloudReleaseManifest(input.manifest, {
           checkedBy: 'linux-runtime',
           inventory: this.getInventory(),
+          ...(webReadiness !== undefined ? { webReadiness } : {}),
           stagedFiles: stagedMap,
           enforceTenantMatch: true,
           enforceProjectGrant: true,
@@ -1808,6 +1998,7 @@ export class CloudDeploymentStore implements AdminControlHandler {
     const validation = validateCloudReleaseManifest(input.manifest, {
       checkedBy: 'linux-runtime',
       inventory: this.getInventory(),
+      ...(webReadiness !== undefined ? { webReadiness } : {}),
       stagedFiles: stagedMap,
       enforceTenantMatch: true,
       enforceProjectGrant: true,
@@ -5300,11 +5491,21 @@ export class CloudDeploymentStore implements AdminControlHandler {
       const active = this.currentActiveState()
       const baseActiveRevisionId = input.baseActiveRevisionId ?? active.activeRevisionId
       const baseRevision = this.revisions.get(baseActiveRevisionId) ?? null
+      const webReadiness = await this.resolveWebReadiness()
+      const disabledCapabilities = input.manifest.sourceKind === 'employee'
+        ? this.listDisabledCapabilities(input.manifest.target.id)
+        : []
       const diffSummary = computePublicationDiffSummary(
         baseRevision?.manifest ?? null,
         input.manifest,
         audienceScope,
         baseRevision?.audienceScope ?? 'narrow',
+        {
+          ...(webReadiness !== undefined ? { webReadiness } : {}),
+          disabledCapabilities,
+          baseApprovedAtSeq: baseRevision?.approvedAtSeq ?? null,
+          candidateProjectedApprovalSeq: this.currentAuthorizationSeq() + 1,
+        },
       )
 
       const fileDigests: Record<string, string> = {}
@@ -5631,9 +5832,11 @@ export class CloudDeploymentStore implements AdminControlHandler {
         throw new CloudDeploymentError('REVISION_NOT_FOUND', 404, `Candidate revision '${record.candidateRevisionId}' is missing`)
       }
       await this.verifyCandidateFilesUnmodifiedLocked(candidateRev.snapshotPath, record.fileDigests)
+      const webReadiness = await this.resolveWebReadiness()
       const recheck = validateCloudReleaseManifest(candidateRev.manifest, {
         checkedBy: 'linux-runtime',
         inventory: this.getInventory(),
+        ...(webReadiness !== undefined ? { webReadiness } : {}),
         enforceTenantMatch: true,
         enforceProjectGrant: true,
         enforceProvisionedCredentialRefs: true,
@@ -5647,6 +5850,7 @@ export class CloudDeploymentStore implements AdminControlHandler {
         )
       }
 
+      const approvedAtSeq = await this.bumpAuthorizationSeqLocked(record.tenantId)
       const activationRequestId = `act-${record.requestId}`
       const approveNotice: RequestNotificationRecord = {
         notificationId: `notif:${record.requestId}:${record.authorMemberId}:decision_approved`,
@@ -5679,6 +5883,7 @@ export class CloudDeploymentStore implements AdminControlHandler {
         ...candidateRev,
         approvedByMemberId: entry.memberId,
         approvedAt: nowIso,
+        approvedAtSeq,
       })
       const approvedRecord: PublicationRequestRecord = {
         ...record,
@@ -5695,6 +5900,7 @@ export class CloudDeploymentStore implements AdminControlHandler {
           boundManifestDigest: record.manifestDigest,
           boundAudienceDigest: record.requestedAudienceDigest,
           boundAudienceScope: record.audienceScope,
+          approvedAtSeq,
         },
         notifications: [...record.notifications, approveNotice],
         updatedAt: nowIso,
@@ -5984,6 +6190,13 @@ export class CloudDeploymentStore implements AdminControlHandler {
       if (manifest.sourceKind !== 'employee') {
         throw new CloudDeploymentError('MANIFEST_VALIDATION_FAILED', 422, 'Only individual employees can be shared directly')
       }
+      if (manifest.manifestVersion >= CLOUD_RELEASE_MANIFEST_V3 || manifestRequestsOptionalWebGrants(manifest)) {
+        throw new CloudDeploymentError(
+          'OPTIONAL_CAPABILITY_REJECTED',
+          422,
+          'Direct publishing stays tool-free and rejects optional web grants; submit this employee through reviewed publication instead',
+        )
+      }
       const employeeId = deterministicUuid(JSON.stringify([member.tenantId, member.memberId, manifest.target.id]))
       const existing = this.sharedEmployees.get(employeeId)
       const digest = computeCloudReleaseManifestDigest(manifest)
@@ -6049,6 +6262,905 @@ export class CloudDeploymentStore implements AdminControlHandler {
       throw new CloudDeploymentError('SHARED_EMPLOYEE_UNAVAILABLE', 404, 'The shared employee revision is unavailable')
     }
     return revision
+  }
+
+  /**
+   * Read the current monotonic capability authorization sequence synchronously.
+   *
+   * @returns Current non-negative authorization sequence number.
+   */
+  currentAuthorizationSeq(): number {
+    return this.capabilityAuthState.get('current')?.authorizationSeq ?? 0
+  }
+
+  private async bumpAuthorizationSeqLocked(tenantId: string): Promise<number> {
+    const nextSeq = this.currentAuthorizationSeq() + 1
+    await this.capabilityAuthState.put('current', {
+      id: 'current',
+      tenantId,
+      authorizationSeq: nextSeq,
+      updatedAt: this.nowIso(),
+    })
+    return nextSeq
+  }
+
+  /**
+   * Resolve the live non-network Linux web provider readiness snapshot when configured,
+   * or return undefined when no web readiness probe was wired (legacy test harnesses).
+   *
+   * @returns Non-secret web readiness snapshot or undefined.
+   */
+  async resolveWebReadiness(): Promise<CloudWebReadinessSnapshot | undefined> {
+    if (this.getWebReadiness === undefined) return undefined
+    return await this.getWebReadiness()
+  }
+
+  /**
+   * List durable live capability disablement records for this tenant, optionally filtered to one employee.
+   *
+   * @param employeeId - Optional employee target ID filter.
+   * @returns Stored capability disablement states sorted by `disabledAtSeq`.
+   */
+  listDisabledCapabilities(employeeId?: string): readonly CapabilityDisableState[] {
+    return tableValues(this.capabilityDisables)
+      .filter(record => employeeId === undefined || record.employeeId === employeeId)
+      .sort((a, b) => a.disabledAtSeq - b.disabledAtSeq)
+      .map(record => ({
+        employeeId: record.employeeId,
+        capability: record.capability,
+        audience: record.audience,
+        disabledAtSeq: record.disabledAtSeq,
+        operationId: record.operationId,
+        disabledByMemberId: record.disabledByMemberId,
+        disabledAt: record.disabledAt,
+        reason: record.reason,
+      }))
+  }
+
+  /**
+   * Return all redacted web dispatch and delivery correlation audit entries sorted by sequence.
+   * Never contains query strings, URLs, prompts, or response bodies.
+   *
+   * @returns Redacted web dispatch audit records.
+   */
+  listWebDispatchAudit(): readonly WebDispatchAuditRecord[] {
+    return tableValues(this.webDispatchAudit).sort((a, b) => a.seq - b.seq)
+  }
+
+  /**
+   * Return non-secret public web provider readiness for `/v1/admin/capabilities/readiness`
+   * without exposing tenant operational records, employee IDs, or credentials.
+   *
+   * @returns Versioned non-secret web provider readiness response.
+   */
+  async getPublicWebReadiness(): Promise<{
+    readonly version: 1
+    readonly tenantId: string
+    readonly webReadiness: CloudWebReadinessSnapshot
+  }> {
+    const inventory = this.getInventory()
+    const webReadiness = (await this.resolveWebReadiness()) ?? buildFallbackWebReadiness(inventory)
+    return {
+      version: 1,
+      tenantId: inventory.tenantId,
+      webReadiness,
+    }
+  }
+
+  /**
+   * Return authenticated live capability readiness, active employee effective grants per audience,
+   * current monotonic authorization sequence, and active capability disablements.
+   *
+   * @returns Versioned authenticated capability status payload.
+   */
+  async getCapabilityStatus(): Promise<{
+    readonly version: 1
+    readonly tenantId: string
+    readonly authorizationSeq: number
+    readonly webReadiness: CloudWebReadinessSnapshot
+    readonly activeRevision: {
+      readonly revisionId: string
+      readonly generation: number
+      readonly sourceKind: 'employee' | 'standing_team' | null
+      readonly targetId: string | null
+      readonly targetName: string | null
+      readonly approvedAtSeq: number | null
+      readonly audienceScope: PublicationAudienceScope | null
+      readonly effectiveCapabilities: {
+        readonly private: {
+          readonly requested: readonly OptionalWebCapability[]
+          readonly effective: readonly OptionalWebCapability[]
+          readonly masked: readonly OptionalWebCapability[]
+          readonly unavailable: readonly OptionalWebCapability[]
+          readonly restoreRequested: readonly OptionalWebCapability[]
+        }
+        readonly group: {
+          readonly requested: readonly OptionalWebCapability[]
+          readonly effective: readonly OptionalWebCapability[]
+          readonly masked: readonly OptionalWebCapability[]
+          readonly unavailable: readonly OptionalWebCapability[]
+          readonly restoreRequested: readonly OptionalWebCapability[]
+        }
+      }
+    }
+    readonly disabledCapabilities: readonly CapabilityDisableState[]
+  }> {
+    const inventory = this.getInventory()
+    const webReadiness = (await this.resolveWebReadiness()) ?? buildFallbackWebReadiness(inventory)
+    const activeState = this.currentActiveState()
+    const activeRev = this.currentActiveRevision()
+    const disabledAll = this.listDisabledCapabilities()
+    const manifest = activeRev.manifest
+    const leadSeat = manifest?.seats.find(s => s.role === 'lead') ?? manifest?.seats[0]
+    const availableOptionalTools = availableOptionalWebToolsFromReadiness(webReadiness)
+    const emptyAudience = {
+      requested: [] as readonly OptionalWebCapability[],
+      effective: [] as readonly OptionalWebCapability[],
+      masked: [] as readonly OptionalWebCapability[],
+      unavailable: [] as readonly OptionalWebCapability[],
+      restoreRequested: [] as readonly OptionalWebCapability[],
+    }
+    const resolveFor = (audience: CapabilityAudience) => {
+      if (!manifest || !leadSeat || manifest.sourceKind !== 'employee') return emptyAudience
+      const res = resolveEffectiveSeatCapabilities({
+        manifestVersion: manifest.manifestVersion,
+        sourceKind: manifest.sourceKind,
+        seat: leadSeat,
+        role: 'private',
+        audience,
+        availableOptionalTools,
+        disabledCapabilities: this.listDisabledCapabilities(manifest.target.id),
+        revisionApprovedAtSeq: activeRev.approvedAtSeq ?? null,
+        groupWebGrantsSupported: webReadiness.groupWebGrantsSupported,
+      })
+      return {
+        requested: res.requestedWebCapabilities,
+        effective: res.effectiveWebCapabilities,
+        masked: res.maskedWebCapabilities,
+        unavailable: res.unavailableWebCapabilities,
+        restoreRequested: res.restoreRequestedCapabilities,
+      }
+    }
+    return {
+      version: 1,
+      tenantId: inventory.tenantId,
+      authorizationSeq: this.currentAuthorizationSeq(),
+      webReadiness,
+      activeRevision: {
+        revisionId: activeState.activeRevisionId,
+        generation: activeState.generation,
+        sourceKind: manifest?.sourceKind ?? null,
+        targetId: manifest?.target.id ?? null,
+        targetName: manifest?.target.name ?? null,
+        approvedAtSeq: activeRev.approvedAtSeq ?? null,
+        audienceScope: activeRev.audienceScope ?? null,
+        effectiveCapabilities: {
+          private: resolveFor('private'),
+          group: resolveFor('group'),
+        },
+      },
+      disabledCapabilities: disabledAll,
+    }
+  }
+
+  /**
+   * Immediately disable one optional public web capability for a specific employee and audience.
+   * Requires an active SSH-verified administrator session, binds to the observed monotonic
+   * authorization sequence and idempotent `operationId`, and masks existing tasks and all
+   * revisions approved at or before the resulting sequence (including rollback).
+   *
+   * @param actor - Active SSH-verified administrator.
+   * @param input - Employee ID, capability, audience, observed sequence, idempotent operation ID, and optional reason.
+   * @returns Durable disablement record, idempotency flag, and resulting monotonic sequence.
+   */
+  disableEmployeeCapability(actor: AuthenticatedAdmin, input: {
+    readonly employeeId: string
+    readonly capability: OptionalWebCapability
+    readonly audience: CapabilityAudience
+    readonly expectedAuthorizationSeq: number
+    readonly operationId: string
+    readonly reason?: string | undefined
+  }): Promise<{
+    readonly alreadyApplied: boolean
+    readonly idempotentReplay: boolean
+    readonly authorizationSeq: number
+    readonly record: CapabilityDisableState
+  }> {
+    return this.mutate(async () => {
+      const { entry, session } = await this.assertPrivilegedAdminLocked(actor)
+      const tenantId = this.getInventory().tenantId
+      if (actor.tenantId !== tenantId) {
+        throw new CloudDeploymentError('TENANT_MISMATCH', 403, 'Administrator belongs to a different tenant')
+      }
+      const existingOp = this.capabilityDisableOps.get(input.operationId)
+      if (existingOp !== undefined) {
+        if (
+          existingOp.tenantId !== tenantId
+          || existingOp.employeeId !== input.employeeId
+          || existingOp.capability !== input.capability
+          || existingOp.audience !== input.audience
+        ) {
+          throw new CloudDeploymentError(
+            'OPERATION_CONFLICT',
+            409,
+            `Disable operationId '${input.operationId}' was already used with different parameters`,
+          )
+        }
+        const key = `${input.employeeId}:${input.capability}:${input.audience}`
+        const existingRecord = this.capabilityDisables.get(key)
+        const seq = this.currentAuthorizationSeq()
+        return {
+          alreadyApplied: true,
+          idempotentReplay: true,
+          authorizationSeq: seq,
+          record: existingRecord
+            ? {
+              employeeId: existingRecord.employeeId,
+              capability: existingRecord.capability,
+              audience: existingRecord.audience,
+              disabledAtSeq: existingRecord.disabledAtSeq,
+              operationId: existingRecord.operationId,
+              disabledByMemberId: existingRecord.disabledByMemberId,
+              disabledAt: existingRecord.disabledAt,
+              reason: existingRecord.reason,
+            }
+            : {
+              employeeId: existingOp.employeeId,
+              capability: existingOp.capability,
+              audience: existingOp.audience,
+              disabledAtSeq: existingOp.disabledAtSeq,
+              operationId: existingOp.operationId,
+              disabledByMemberId: entry.memberId,
+              disabledAt: existingOp.recordedAt,
+              reason: null,
+            },
+        }
+      }
+
+      const currentSeq = this.currentAuthorizationSeq()
+      if (input.expectedAuthorizationSeq !== currentSeq) {
+        throw new CloudDeploymentError(
+          'CAS_CONFLICT',
+          409,
+          `Authorization sequence changed (expected ${input.expectedAuthorizationSeq}, current ${currentSeq}); refresh status before disabling`,
+          { currentAuthorizationSeq: currentSeq },
+        )
+      }
+
+      const nextSeq = await this.bumpAuthorizationSeqLocked(tenantId)
+      const nowIso = this.nowIso()
+      const key = `${input.employeeId}:${input.capability}:${input.audience}`
+      const reason = input.reason?.trim() ? input.reason.trim().slice(0, 512) : null
+      const record: CapabilityDisableRecord = {
+        key,
+        tenantId,
+        employeeId: input.employeeId,
+        capability: input.capability,
+        audience: input.audience,
+        disabledAtSeq: nextSeq,
+        operationId: input.operationId,
+        disabledByMemberId: entry.memberId,
+        disabledByDeviceId: session.deviceId,
+        disabledBySessionId: session.sessionId,
+        reason,
+        disabledAt: nowIso,
+      }
+      await this.capabilityDisables.put(key, record)
+      await this.capabilityDisableOps.put(input.operationId, {
+        operationId: input.operationId,
+        tenantId,
+        employeeId: input.employeeId,
+        capability: input.capability,
+        audience: input.audience,
+        disabledAtSeq: nextSeq,
+        recordedAt: nowIso,
+      })
+      await this.appendAudit({
+        actorTokenId: actor.tokenId,
+        action: 'capability_disable',
+        tenantId,
+        projectCode: this.currentActiveRevision().projectCode,
+        revisionId: this.currentActiveState().activeRevisionId,
+        outcome: 'ok',
+        detail: `Disabled ${input.capability} (${input.audience}) on employee ${input.employeeId} at seq ${nextSeq} (op ${input.operationId})`,
+      })
+      return {
+        alreadyApplied: false,
+        idempotentReplay: false,
+        authorizationSeq: nextSeq,
+        record: {
+          employeeId: record.employeeId,
+          capability: record.capability,
+          audience: record.audience,
+          disabledAtSeq: record.disabledAtSeq,
+          operationId: record.operationId,
+          disabledByMemberId: record.disabledByMemberId,
+          disabledAt: record.disabledAt,
+          reason: record.reason,
+        },
+      }
+    })
+  }
+
+  /**
+   * Explicitly revoke a revision (distinct from routine superseding). Blocks subsequent
+   * admission, tool execution, and delivery for tasks pinned to that revision.
+   *
+   * @param actor - Active SSH-verified administrator.
+   * @param revisionId - Revision identifier to revoke.
+   * @param reason - Optional non-secret reason.
+   * @returns Updated revision record.
+   */
+  revokeRevision(actor: AuthenticatedAdmin, revisionId: string, reason?: string): Promise<DeploymentRevisionRecord> {
+    return this.mutate(async () => {
+      await this.assertPrivilegedAdminLocked(actor)
+      const rev = this.revisions.get(revisionId)
+      if (!rev) throw new CloudDeploymentError('REVISION_NOT_FOUND', 404, `Revision '${revisionId}' does not exist`)
+      this.assertTenantAndProject(actor, rev.tenantId, rev.projectCode)
+      if (rev.revokedAt !== undefined && rev.revokedAt !== null) return rev
+      const nowIso = this.nowIso()
+      const updated: DeploymentRevisionRecord = { ...rev, revokedAt: nowIso }
+      await this.revisions.put(revisionId, updated)
+      await this.bumpAuthorizationSeqLocked(rev.tenantId)
+      await this.appendAudit({
+        actorTokenId: actor.tokenId,
+        action: 'revision_revoke',
+        tenantId: rev.tenantId,
+        projectCode: rev.projectCode,
+        revisionId,
+        outcome: 'ok',
+        detail: `Explicitly revoked revision ${revisionId}${reason ? `: ${reason.slice(0, 120)}` : ''}`,
+      })
+      return updated
+    })
+  }
+
+  /**
+   * Evaluate live participant, member, device, route, revision, and `audienceScope` authorization
+   * for private and group published deliveries even when static `TaskAuthority` is absent.
+   * An ingress binding alone never authorizes an employee.
+   *
+   * @param input - Pinned revision, audience scope, inbound Feishu identity, audience kind, and optional static authority grant flag.
+   * @returns Allow with optional matched participant grant, or structured denial code and reason.
+   */
+  evaluateLivePublishedParticipantAuthorization(input: {
+    readonly revisionId: string
+    readonly projectCode: string
+    readonly audienceScope: PublicationAudienceScope
+    readonly audience: CapabilityAudience
+    readonly publishedAllowlist: readonly CloudAudiencePerson[]
+    readonly boundGroupChatId: string | null
+    readonly boundRouteId?: string | null | undefined
+    readonly identity: {
+      readonly provider: string
+      readonly appId: string
+      readonly tenantId: string
+      readonly chatId: string
+      readonly chatType?: 'p2p' | 'group' | undefined
+      readonly senderId: string
+      readonly senderFamily?: VerifiedPerson['family'] | undefined
+      readonly senderIds?: {
+        readonly open_id?: string | undefined
+        readonly user_id?: string | undefined
+        readonly union_id?: string | undefined
+      } | undefined
+    }
+    /** True when static `TaskAuthority` exists for this project and grants this sender. */
+    readonly hasStaticTaskAuthorityGrant?: boolean | undefined
+  }): {
+    readonly allowed: true
+    readonly participantGrant?: FeishuParticipantGrantRecord | undefined
+  } | {
+    readonly allowed: false
+    readonly kind: 'revoked' | 'grant-mismatch'
+    readonly reason: string
+  } {
+    const rev = this.revisions.get(input.revisionId)
+    if (!rev) {
+      return { allowed: false, kind: 'revoked', reason: `Pinned revision '${input.revisionId}' is no longer present` }
+    }
+    if (rev.revokedAt !== undefined && rev.revokedAt !== null) {
+      return { allowed: false, kind: 'revoked', reason: `Revision '${input.revisionId}' was explicitly revoked` }
+    }
+
+    if (input.audience === 'group') {
+      if (input.boundGroupChatId === null || input.boundGroupChatId !== input.identity.chatId) {
+        return {
+          allowed: false,
+          kind: 'grant-mismatch',
+          reason: `Group '${input.identity.chatId}' is not bound to published revision '${input.revisionId}'`,
+        }
+      }
+      if (input.boundRouteId !== undefined && input.boundRouteId !== null) {
+        const liveRoute = this.feishuRoutes.get(input.boundRouteId)
+        if (liveRoute !== undefined && (!liveRoute.enabled || liveRoute.disabledAt !== null)) {
+          return { allowed: false, kind: 'revoked', reason: `Bound group route '${input.boundRouteId}' is disabled` }
+        }
+      }
+    }
+
+    if (this.hasRevokedParticipantGrant(input.projectCode, input.identity)) {
+      return { allowed: false, kind: 'revoked', reason: 'Participant Feishu access grant was revoked' }
+    }
+
+    const activeGrant = this.findActiveParticipantGrant(input.projectCode, input.identity)
+    const matchedMember = this.findOrgMemberByFeishuIdentity(input.identity, activeGrant?.memberId ?? null)
+    if (matchedMember !== undefined) {
+      if (matchedMember.status !== 'active' || matchedMember.removedAt !== null) {
+        return { allowed: false, kind: 'revoked', reason: `Organization member '${matchedMember.memberId}' was removed` }
+      }
+      const memberDevices = tableValues(this.orgDevices).filter(d => d.memberId === matchedMember.memberId)
+      if (memberDevices.length > 0 && !memberDevices.some(d => d.status === 'active' && d.revokedAt === null)) {
+        return { allowed: false, kind: 'revoked', reason: `All enrolled devices for member '${matchedMember.memberId}' were revoked` }
+      }
+    }
+
+    const inAllowlist = input.publishedAllowlist.some(candidate => matchesParticipantIdentity(input.identity, candidate))
+    const hasActiveOrgProjectMembership = matchedMember !== undefined
+      && matchedMember.status === 'active'
+      && matchedMember.authorizedProjects.includes(input.projectCode)
+    const hasActiveOrgMembership = matchedMember !== undefined && matchedMember.status === 'active'
+    const hasStaticGrant = input.hasStaticTaskAuthorityGrant === true
+
+    if (input.audienceScope === 'narrow') {
+      if (input.publishedAllowlist.length > 0) {
+        if (!inAllowlist) {
+          return {
+            allowed: false,
+            kind: 'grant-mismatch',
+            reason: `Sender is not in published revision '${input.revisionId}' narrow allowlist`,
+          }
+        }
+        return { allowed: true, ...(activeGrant !== undefined ? { participantGrant: activeGrant } : {}) }
+      }
+      if (activeGrant !== undefined || hasStaticGrant) {
+        return { allowed: true, ...(activeGrant !== undefined ? { participantGrant: activeGrant } : {}) }
+      }
+      return {
+        allowed: false,
+        kind: 'grant-mismatch',
+        reason: `Sender has no project-specific participant grant for narrow scope on '${input.projectCode}'`,
+      }
+    }
+
+    if (input.audienceScope === 'project_members') {
+      if (activeGrant !== undefined || hasActiveOrgProjectMembership || hasStaticGrant || inAllowlist) {
+        return { allowed: true, ...(activeGrant !== undefined ? { participantGrant: activeGrant } : {}) }
+      }
+      return {
+        allowed: false,
+        kind: 'grant-mismatch',
+        reason: `Sender is not an authorized project member for '${input.projectCode}'`,
+      }
+    }
+
+    // organization_wide
+    const hasAnyActiveTenantGrant = activeGrant !== undefined
+      || tableValues(this.feishuParticipants).some(
+        row => row.status === 'active' && row.revokedAt === null && matchesParticipantIdentity(input.identity, row.person),
+      )
+    if (hasAnyActiveTenantGrant || hasActiveOrgMembership || hasStaticGrant || inAllowlist) {
+      return { allowed: true, ...(activeGrant !== undefined ? { participantGrant: activeGrant } : {}) }
+    }
+    return {
+      allowed: false,
+      kind: 'grant-mismatch',
+      reason: 'Sender is not an active organization participant',
+    }
+  }
+
+  private findOrgMemberByFeishuIdentity(
+    identity: {
+      readonly provider: string
+      readonly appId: string
+      readonly tenantId: string
+      readonly senderId: string
+      readonly senderFamily?: VerifiedPerson['family'] | undefined
+      readonly senderIds?: {
+        readonly open_id?: string | undefined
+        readonly user_id?: string | undefined
+        readonly union_id?: string | undefined
+      } | undefined
+    },
+    linkedMemberId: string | null,
+  ): OrgMemberRecord | undefined {
+    if (linkedMemberId !== null) {
+      const byId = this.orgMembers.get(linkedMemberId)
+      if (byId !== undefined) return byId
+    }
+    if (identity.provider !== 'feishu') return undefined
+    for (const member of tableValues(this.orgMembers)) {
+      if (member.feishuPerson !== undefined && member.feishuPerson !== null
+        && matchesParticipantIdentity(identity, member.feishuPerson)) {
+        return member
+      }
+    }
+    return undefined
+  }
+
+  private async appendWebDispatchAuditLocked(
+    entry: Omit<WebDispatchAuditRecord, 'seq' | 'at'>,
+  ): Promise<WebDispatchAuditRecord> {
+    let maxSeq = 0
+    for (const item of tableValues(this.webDispatchAudit)) {
+      if (item.seq > maxSeq) maxSeq = item.seq
+    }
+    const seq = maxSeq + 1
+    const record: WebDispatchAuditRecord = {
+      seq,
+      at: this.nowIso(),
+      ...entry,
+    }
+    await this.webDispatchAudit.put(String(seq).padStart(12, '0'), record)
+    return record
+  }
+
+  private async evaluateWebCapabilityLocked(input: {
+    readonly revisionId: string
+    readonly projectCode: string
+    readonly employeeId: string
+    readonly audience: CapabilityAudience
+    readonly capability: OptionalWebCapability
+    readonly audienceScope: PublicationAudienceScope
+    readonly boundGroupChatId: string | null
+    readonly boundRouteId?: string | null | undefined
+    readonly identity: {
+      readonly provider: string
+      readonly appId: string
+      readonly tenantId: string
+      readonly chatId: string
+      readonly chatType?: 'p2p' | 'group' | undefined
+      readonly senderId: string
+      readonly senderFamily?: VerifiedPerson['family'] | undefined
+      readonly senderIds?: {
+        readonly open_id?: string | undefined
+        readonly user_id?: string | undefined
+        readonly union_id?: string | undefined
+      } | undefined
+    }
+    readonly hasStaticTaskAuthorityGrant?: boolean | undefined
+  }): Promise<
+    | { readonly allowed: true }
+    | { readonly allowed: false; readonly code: string; readonly reason: string }
+  > {
+    const rev = this.revisions.get(input.revisionId)
+    if (!rev || rev.manifest === null) {
+      return { allowed: false, code: 'REVISION_NOT_FOUND', reason: `Revision '${input.revisionId}' is missing` }
+    }
+    const participantCheck = this.evaluateLivePublishedParticipantAuthorization({
+      revisionId: input.revisionId,
+      projectCode: input.projectCode,
+      audienceScope: input.audienceScope,
+      audience: input.audience,
+      publishedAllowlist: [...rev.manifest.desiredAudience.readers, ...rev.manifest.desiredAudience.approvers],
+      boundGroupChatId: input.boundGroupChatId,
+      boundRouteId: input.boundRouteId,
+      identity: input.identity,
+      hasStaticTaskAuthorityGrant: input.hasStaticTaskAuthorityGrant,
+    })
+    if (!participantCheck.allowed) {
+      return { allowed: false, code: participantCheck.kind === 'revoked' ? 'GRANT_REVOKED' : 'AUDIENCE_DENIED', reason: participantCheck.reason }
+    }
+    const leadSeat = rev.manifest.seats.find(s => s.role === 'lead') ?? rev.manifest.seats[0]
+    if (!leadSeat) {
+      return { allowed: false, code: 'CAPABILITY_DISABLED', reason: 'Published revision has no lead seat' }
+    }
+    const webReadiness = await this.resolveWebReadiness()
+    const availableOptionalTools = webReadiness !== undefined
+      ? availableOptionalWebToolsFromReadiness(webReadiness)
+      : undefined
+    const resolved = resolveEffectiveSeatCapabilities({
+      manifestVersion: rev.manifest.manifestVersion,
+      sourceKind: rev.manifest.sourceKind,
+      seat: leadSeat,
+      role: rev.manifest.sourceKind === 'standing_team' ? 'team-lead' : 'private',
+      audience: input.audience,
+      ...(availableOptionalTools !== undefined ? { availableOptionalTools } : {}),
+      disabledCapabilities: this.listDisabledCapabilities(input.employeeId),
+      revisionApprovedAtSeq: rev.approvedAtSeq ?? null,
+      ...(webReadiness !== undefined ? { groupWebGrantsSupported: webReadiness.groupWebGrantsSupported } : {}),
+    })
+    if (!resolved.effectiveWebCapabilities.includes(input.capability)) {
+      const masked = resolved.maskedWebCapabilities.includes(input.capability)
+      return {
+        allowed: false,
+        code: masked ? 'CAPABILITY_DISABLED' : 'CAPABILITY_NOT_GRANTED',
+        reason: masked
+          ? `Capability '${input.capability}' (${input.audience}) is disabled for employee '${input.employeeId}'`
+          : `Capability '${input.capability}' (${input.audience}) is not effectively granted on revision '${input.revisionId}'`,
+      }
+    }
+    return { allowed: true }
+  }
+
+  /**
+   * Reserve one public web provider dispatch inside the same durable serialized authorization
+   * order as live capability disablement and publication approvals.
+   *
+   * @param input - Delivery, revision, employee, actor, audience, capability, and live identity facts.
+   * @returns Reservation with durable sequence and redacted audit seq, or structured denial.
+   */
+  reserveWebDispatch(input: {
+    readonly deliveryKey: string
+    readonly taskId: string
+    readonly revisionId: string
+    readonly generation: number
+    readonly projectCode: string
+    readonly employeeId: string
+    readonly actor: string
+    readonly audience: CapabilityAudience
+    readonly capability: OptionalWebCapability
+    readonly audienceScope: PublicationAudienceScope
+    readonly destination: string | null
+    readonly boundGroupChatId: string | null
+    readonly boundRouteId?: string | null | undefined
+    readonly identity: {
+      readonly provider: string
+      readonly appId: string
+      readonly tenantId: string
+      readonly chatId: string
+      readonly chatType?: 'p2p' | 'group' | undefined
+      readonly senderId: string
+      readonly senderFamily?: VerifiedPerson['family'] | undefined
+      readonly senderIds?: {
+        readonly open_id?: string | undefined
+        readonly user_id?: string | undefined
+        readonly union_id?: string | undefined
+      } | undefined
+    }
+    readonly hasStaticTaskAuthorityGrant?: boolean | undefined
+  }): Promise<
+    | { readonly allowed: true; readonly authorizationSeq: number; readonly auditSeq: number }
+    | { readonly allowed: false; readonly code: string; readonly reason: string; readonly authorizationSeq: number }
+  > {
+    return this.mutate(async () => {
+      const tenantId = this.getInventory().tenantId
+      const check = await this.evaluateWebCapabilityLocked(input)
+      if (!check.allowed) {
+        const seq = this.currentAuthorizationSeq()
+        await this.appendWebDispatchAuditLocked({
+          tenantId,
+          employeeId: input.employeeId,
+          revisionId: input.revisionId,
+          generation: input.generation,
+          taskId: input.taskId,
+          deliveryKey: input.deliveryKey,
+          actor: input.actor,
+          audience: input.audience,
+          capability: input.capability,
+          authorizationSeq: seq,
+          outcome: 'denied',
+          reasonCode: check.code,
+          destination: input.destination,
+          settlementStatus: null,
+          providerMessageId: null,
+        })
+        return { allowed: false, code: check.code, reason: check.reason, authorizationSeq: seq }
+      }
+      const currentSeq = this.currentAuthorizationSeq()
+      const audit = await this.appendWebDispatchAuditLocked({
+        tenantId,
+        employeeId: input.employeeId,
+        revisionId: input.revisionId,
+        generation: input.generation,
+        taskId: input.taskId,
+        deliveryKey: input.deliveryKey,
+        actor: input.actor,
+        audience: input.audience,
+        capability: input.capability,
+        authorizationSeq: currentSeq,
+        outcome: 'reserved',
+        reasonCode: null,
+        destination: input.destination,
+        settlementStatus: 'pending',
+        providerMessageId: null,
+      })
+      return { allowed: true, authorizationSeq: currentSeq, auditSeq: audit.seq }
+    })
+  }
+
+  /**
+   * Recheck authorization immediately before sending or retrying a previously reserved web call.
+   *
+   * @param input - Same authorization tuple plus the reservation's `auditSeq`.
+   * @returns Allow if still authorized, otherwise records redacted denial and returns deny.
+   */
+  recheckWebDispatch(input: {
+    readonly deliveryKey: string
+    readonly taskId: string
+    readonly revisionId: string
+    readonly generation: number
+    readonly projectCode: string
+    readonly employeeId: string
+    readonly actor: string
+    readonly audience: CapabilityAudience
+    readonly capability: OptionalWebCapability
+    readonly audienceScope: PublicationAudienceScope
+    readonly destination: string | null
+    readonly boundGroupChatId: string | null
+    readonly boundRouteId?: string | null | undefined
+    readonly identity: {
+      readonly provider: string
+      readonly appId: string
+      readonly tenantId: string
+      readonly chatId: string
+      readonly chatType?: 'p2p' | 'group' | undefined
+      readonly senderId: string
+      readonly senderFamily?: VerifiedPerson['family'] | undefined
+      readonly senderIds?: {
+        readonly open_id?: string | undefined
+        readonly user_id?: string | undefined
+        readonly union_id?: string | undefined
+      } | undefined
+    }
+    readonly hasStaticTaskAuthorityGrant?: boolean | undefined
+  }): Promise<{ readonly allowed: true } | { readonly allowed: false; readonly code: string; readonly reason: string }> {
+    return this.mutate(async () => {
+      const check = await this.evaluateWebCapabilityLocked(input)
+      if (!check.allowed) {
+        await this.appendWebDispatchAuditLocked({
+          tenantId: this.getInventory().tenantId,
+          employeeId: input.employeeId,
+          revisionId: input.revisionId,
+          generation: input.generation,
+          taskId: input.taskId,
+          deliveryKey: input.deliveryKey,
+          actor: input.actor,
+          audience: input.audience,
+          capability: input.capability,
+          authorizationSeq: this.currentAuthorizationSeq(),
+          outcome: 'denied',
+          reasonCode: check.code,
+          destination: input.destination,
+          settlementStatus: null,
+          providerMessageId: null,
+        })
+      }
+      return check
+    })
+  }
+
+  /**
+   * Recheck authorization after an in-flight provider call settles. If revoked while in flight,
+   * marks the pinned delivery and redacted audit record suppressed so results cannot be reused or delivered.
+   *
+   * @param input - Same authorization tuple plus the reserved `auditSeq`.
+   * @returns Whether the provider result may be returned to the model and reused.
+   */
+  completeWebDispatch(input: {
+    readonly auditSeq: number
+    readonly deliveryKey: string
+    readonly taskId: string
+    readonly revisionId: string
+    readonly generation: number
+    readonly projectCode: string
+    readonly employeeId: string
+    readonly actor: string
+    readonly audience: CapabilityAudience
+    readonly capability: OptionalWebCapability
+    readonly audienceScope: PublicationAudienceScope
+    readonly destination: string | null
+    readonly boundGroupChatId: string | null
+    readonly boundRouteId?: string | null | undefined
+    readonly identity: {
+      readonly provider: string
+      readonly appId: string
+      readonly tenantId: string
+      readonly chatId: string
+      readonly chatType?: 'p2p' | 'group' | undefined
+      readonly senderId: string
+      readonly senderFamily?: VerifiedPerson['family'] | undefined
+      readonly senderIds?: {
+        readonly open_id?: string | undefined
+        readonly user_id?: string | undefined
+        readonly union_id?: string | undefined
+      } | undefined
+    }
+    readonly hasStaticTaskAuthorityGrant?: boolean | undefined
+  }): Promise<
+    | { readonly allowed: true }
+    | { readonly allowed: false; readonly suppressed: true; readonly code: string; readonly reason: string }
+  > {
+    return this.mutate(async () => {
+      const auditKey = String(input.auditSeq).padStart(12, '0')
+      const existingAudit = this.webDispatchAudit.get(auditKey)
+      const check = await this.evaluateWebCapabilityLocked(input)
+      if (!check.allowed) {
+        if (existingAudit !== undefined) {
+          await this.webDispatchAudit.put(auditKey, {
+            ...existingAudit,
+            outcome: 'suppressed_after_revocation',
+            reasonCode: check.code,
+            settlementStatus: 'suppressed',
+          })
+        } else {
+          await this.appendWebDispatchAuditLocked({
+            tenantId: this.getInventory().tenantId,
+            employeeId: input.employeeId,
+            revisionId: input.revisionId,
+            generation: input.generation,
+            taskId: input.taskId,
+            deliveryKey: input.deliveryKey,
+            actor: input.actor,
+            audience: input.audience,
+            capability: input.capability,
+            authorizationSeq: this.currentAuthorizationSeq(),
+            outcome: 'suppressed_after_revocation',
+            reasonCode: check.code,
+            destination: input.destination,
+            settlementStatus: 'suppressed',
+            providerMessageId: null,
+          })
+        }
+        const pin = this.pinnedDeliveries.get(input.deliveryKey)
+        if (pin !== undefined) {
+          await this.pinnedDeliveries.put(input.deliveryKey, { ...pin, webCapabilityRevoked: true })
+        }
+        return { allowed: false, suppressed: true, code: check.code, reason: check.reason }
+      }
+      if (existingAudit !== undefined) {
+        await this.webDispatchAudit.put(auditKey, {
+          ...existingAudit,
+          outcome: 'dispatched',
+          settlementStatus: existingAudit.settlementStatus ?? 'pending',
+        })
+      }
+      return { allowed: true }
+    })
+  }
+
+  /**
+   * Record a redacted provider failure or pre-dispatch denial in `web_dispatch_audit`
+   * without storing any query, URL, prompt, or response body.
+   *
+   * @param input - Redacted dispatch correlation fields and closed reason code.
+   */
+  recordWebDispatchOutcome(input: {
+    readonly auditSeq?: number | undefined
+    readonly deliveryKey: string
+    readonly taskId: string
+    readonly revisionId: string
+    readonly generation: number
+    readonly employeeId: string
+    readonly actor: string
+    readonly audience: CapabilityAudience
+    readonly capability: OptionalWebCapability
+    readonly outcome: 'denied' | 'failed'
+    readonly reasonCode: string
+    readonly destination: string | null
+  }): Promise<void> {
+    return this.mutate(async () => {
+      if (input.auditSeq !== undefined) {
+        const key = String(input.auditSeq).padStart(12, '0')
+        const existing = this.webDispatchAudit.get(key)
+        if (existing !== undefined) {
+          await this.webDispatchAudit.put(key, {
+            ...existing,
+            outcome: input.outcome,
+            reasonCode: input.reasonCode.slice(0, 128),
+            settlementStatus: null,
+          })
+          return
+        }
+      }
+      await this.appendWebDispatchAuditLocked({
+        tenantId: this.getInventory().tenantId,
+        employeeId: input.employeeId,
+        revisionId: input.revisionId,
+        generation: input.generation,
+        taskId: input.taskId,
+        deliveryKey: input.deliveryKey,
+        actor: input.actor,
+        audience: input.audience,
+        capability: input.capability,
+        authorizationSeq: this.currentAuthorizationSeq(),
+        outcome: input.outcome,
+        reasonCode: input.reasonCode.slice(0, 128),
+        destination: input.destination,
+        settlementStatus: null,
+        providerMessageId: null,
+      })
+    })
   }
 
   private requireSharedMember(device: AuthenticatedOrgDevice): OrgMemberRecord {
@@ -6546,9 +7658,11 @@ export class CloudDeploymentStore implements AdminControlHandler {
   }> {
     // Re-validate manifest & snapshot on disk before promotion.
     if (target.manifest !== null) {
+      const webReadiness = await this.resolveWebReadiness()
       const recheck = validateCloudReleaseManifest(target.manifest, {
         checkedBy: 'linux-runtime',
         inventory: this.getInventory(),
+        ...(webReadiness !== undefined ? { webReadiness } : {}),
         enforceTenantMatch: true,
         enforceProjectGrant: true,
         enforceProvisionedCredentialRefs: true,
@@ -7179,6 +8293,7 @@ function buildGenerationRecord(
     recipientPolicy,
     groupReadable,
     boundRoute,
+    ...(revision.audienceScope !== undefined ? { audienceScope: revision.audienceScope } : {}),
     recordedAt,
   }
 }
@@ -7193,6 +8308,44 @@ function constantTimeHexEqual(left: string, right: string): boolean {
 function revisionOrder(revisionId: string): number {
   const match = /^rev-(\d+)$/.exec(revisionId)
   return match?.[1] ? Number(match[1]) : 0
+}
+
+function buildFallbackWebReadiness(inventory: LinuxCapabilityInventory): CloudWebReadinessSnapshot {
+  const searchRegistered = inventory.installedTools.includes('web_search')
+  const fetchRegistered = inventory.installedTools.includes('web_fetch')
+  return {
+    search: {
+      capability: 'search',
+      toolRegistered: searchRegistered,
+      ready: false,
+      providerId: null,
+      configuredProviderId: null,
+      registered: false,
+      configured: false,
+      credentialRequired: true,
+      credentialPresent: false,
+      credentialRef: null,
+      code: 'WEB_PROVIDER_UNAVAILABLE',
+      reason: 'Web search runtime readiness probe is not configured',
+      lastProbe: null,
+    },
+    fetch: {
+      capability: 'fetch',
+      toolRegistered: fetchRegistered,
+      ready: false,
+      providerId: null,
+      configuredProviderId: null,
+      registered: false,
+      configured: false,
+      credentialRequired: false,
+      credentialPresent: false,
+      credentialRef: null,
+      code: 'WEB_PROVIDER_UNAVAILABLE',
+      reason: 'Web fetch runtime readiness probe is not configured',
+      lastProbe: null,
+    },
+    groupWebGrantsSupported: true,
+  }
 }
 
 function generateGroupChallengeCode(): string {

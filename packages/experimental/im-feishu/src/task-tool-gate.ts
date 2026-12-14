@@ -21,6 +21,8 @@ const PATH_LISTS = ['paths', 'files'] as const
 
 /** Exact least-privilege tool allowlist for Stage 1 private assistant sessions. */
 export const PRIVATE_PILOT_TOOLS = ['ask_user_question', 'read', 'write', 'edit'] as const
+/** Optional public web tools that require explicit manifest v3 grants and never belong to default ceilings. */
+export const OPTIONAL_WEB_TOOLS = ['web_search', 'web_fetch'] as const
 /** Exact least-privilege tool allowlist for Stage 2 standing-team Lead sessions. */
 export const TEAM_LEAD_PILOT_TOOLS = [
   'ask_user_question', 'read', 'write', 'edit',
@@ -79,6 +81,7 @@ function requestedPaths(args: unknown): string[] {
  * @param name - Tool name.
  * @param args - Parsed tool arguments.
  * @param role - Session role; defaults to `private`.
+ * @param allowedOptionalTools - Explicit effective optional tools granted for this pinned task (e.g. `web_search`, `web_fetch`).
  * @returns Allow when the tool is permitted and every resolved path stays inside the pin or draft. Otherwise deny.
  */
 export async function decideTaskTool(
@@ -86,10 +89,16 @@ export async function decideTaskTool(
   name: string,
   args: unknown,
   role: TaskToolRole = 'private',
+  allowedOptionalTools?: ReadonlySet<string>,
 ): Promise<TaskToolDecision> {
   try {
     // Only private assistant and team Lead sessions may ask the authorized requester a clarifying question.
     if (name === 'ask_user_question' && role !== 'team-seat') return { kind: 'allow' }
+    if (role === 'private' && (name === 'web_search' || name === 'web_fetch')) {
+      return allowedOptionalTools?.has(name) === true
+        ? { kind: 'allow' }
+        : { kind: 'deny', reason: PILOT_DENIAL }
+    }
     if (role === 'team-lead' && TEAM_LEAD_COORDINATION_TOOLS.has(name)) return { kind: 'allow' }
     if (role === 'team-seat' && TEAM_SEAT_COORDINATION_TOOLS.has(name)) return { kind: 'allow' }
     if (!FILE_TOOLS.has(name)) return { kind: 'deny', reason: PILOT_DENIAL }

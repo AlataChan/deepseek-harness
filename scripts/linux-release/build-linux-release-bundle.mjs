@@ -193,6 +193,11 @@ async function main() {
       join(releaseDir, 'examples/profiles/tenant-a-resident'),
       { recursive: true },
     )
+    await fs.cp(
+      join(imExamples, 'profiles/octopus-cloud-cli'),
+      join(releaseDir, 'examples/profiles/octopus-cloud-cli'),
+      { recursive: true },
+    )
 
     // 5. Copy Linux host scripts into release/scripts.
     const scriptNames = [

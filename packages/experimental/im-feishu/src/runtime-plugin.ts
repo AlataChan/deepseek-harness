@@ -26,7 +26,18 @@ import { SessionId } from '@deepseek-ai/dsh-session'
 import { identifierFamilies, personKey, TaskAdmissionError } from './person-identity.ts'
 import { ClarificationStore, clarificationDomainSpec } from './clarification-store.ts'
 import { linesFromEvents, recallExcerpt } from './private-recall.ts'
-import { decideTaskTool, PRIVATE_PILOT_TOOLS, TEAM_LEAD_PILOT_TOOLS, TEAM_SEAT_PILOT_TOOLS } from './task-tool-gate.ts'
+import {
+  decideTaskTool,
+  OPTIONAL_WEB_TOOLS,
+  PRIVATE_PILOT_TOOLS,
+  TEAM_LEAD_PILOT_TOOLS,
+  TEAM_SEAT_PILOT_TOOLS,
+} from './task-tool-gate.ts'
+import {
+  installResidentWebAdapter,
+  inspectResidentWebReadiness,
+} from './resident-web-adapter.ts'
+import { verifyWebDispatchAgainstPermit } from './web-command-permit.ts'
 import { bindFactQuestions } from './fact-question.ts'
 import { TaskAuthority, taskDomainSpec } from './task-authority.ts'
 import { readAudienceFile } from './group-audience.ts'
@@ -35,9 +46,12 @@ import { TeamExecution, teamDomainSpec, type TeamRoomProjection, type TeamRoster
 import { openParticipantRoom } from './participant-room-gateway.ts'
 import { ParticipantRoomTlsServer, participantRoomTlsConfigSchema } from './participant-room-tls.ts'
 import {
+  availableOptionalWebToolsFromReadiness,
   cloudModelRouteSchema,
   cloudSkillRequirementSchema,
   createLinuxCapabilityInventory,
+  resolveEffectiveSeatCapabilities,
+  type OptionalWebCapability,
 } from './cloud-release.ts'
 import {
   CloudDeploymentStore,
@@ -258,6 +272,8 @@ export const runtimePluginConfigSchema = z.object({
     notificationRetryDelaysMs: z.array(z.number().int().min(0).max(3_600_000)).max(16).default([...DEFAULT_NOTIFICATION_RETRY_DELAYS_MS]),
     /** Polling interval in milliseconds for resuming pending/retrying publication notifications. */
     notificationPollIntervalMs: z.number().int().min(100).max(60_000).default(2_000),
+    /** Optional path to a non-secret JSON file recording the last authenticated web search probe. */
+    webSearchProbeStatusPath: z.string().min(1).optional(),
   }).strict().superRefine((admin, ctx) => {
     const policyFields = [
       admin.ingressRouteSocketRoot,
@@ -672,6 +688,7 @@ export async function apply(ctx: Context, rawConfig: RuntimePluginRawConfig): Pr
       }), 'IM team and published revision tool ceiling')
     }
     let flowStore: AgentFlowStore | undefined
+    let liveDeploymentStore: CloudDeploymentStore | undefined
     if (tasks !== undefined || config.adminTls !== undefined) {
       const authority = tasks
       const boundTeams = teamExecution
@@ -688,8 +705,158 @@ export async function apply(ctx: Context, rawConfig: RuntimePluginRawConfig): Pr
               return { kind: 'deny', reason: 'Project grant was revoked' }
             }
           }
+          if (liveDeploymentStore !== undefined) {
+            const hasStaticGrant = authority !== undefined
+              && pinned.projectCode === authority.route.projectCode
+              && pinned.person !== undefined
+              && authority.roleInProject(pinned.person) !== 'absent'
+            const liveAuth = liveDeploymentStore.evaluateLivePublishedParticipantAuthorization({
+              revisionId: pinned.revisionId,
+              projectCode: pinned.projectCode,
+              audienceScope: pinned.audienceScope,
+              audience: pinned.audience,
+              publishedAllowlist: [...pinned.readers, ...pinned.approvers],
+              boundGroupChatId: pinned.boundGroupChatId,
+              boundRouteId: pinned.boundRouteId,
+              identity: pinned.identity,
+              hasStaticTaskAuthorityGrant: hasStaticGrant,
+            })
+            if (!liveAuth.allowed) {
+              return { kind: 'deny', reason: liveAuth.reason }
+            }
+          }
           if (!pinned.allowedTools.has(exec.name)) {
             return { kind: 'deny', reason: `Tool '${exec.name}' is not allowed by pinned revision '${pinned.revisionId}'` }
+          }
+          if (exec.name === 'web_search' || exec.name === 'web_fetch') {
+            const capability: OptionalWebCapability = exec.name
+            if (pinned.role !== 'private') {
+              return { kind: 'deny', reason: `Tool '${exec.name}' is not permitted on standing team revisions` }
+            }
+            if (liveDeploymentStore !== undefined) {
+              const rev = liveDeploymentStore.getRevision(pinned.revisionId)
+              const leadSeat = rev?.manifest?.seats.find(s => s.role === 'lead') ?? rev?.manifest?.seats[0]
+              const webReadiness = await liveDeploymentStore.resolveWebReadiness()
+              if (!rev?.manifest || !leadSeat) {
+                return { kind: 'deny', reason: `Pinned revision '${pinned.revisionId}' is no longer available` }
+              }
+              const liveEffective = resolveEffectiveSeatCapabilities({
+                manifestVersion: rev.manifest.manifestVersion,
+                sourceKind: rev.manifest.sourceKind,
+                seat: leadSeat,
+                role: 'private',
+                audience: pinned.audience,
+                ...(webReadiness !== undefined ? { availableOptionalTools: availableOptionalWebToolsFromReadiness(webReadiness) } : {}),
+                disabledCapabilities: liveDeploymentStore.listDisabledCapabilities(pinned.employeeId),
+                revisionApprovedAtSeq: rev.approvedAtSeq ?? null,
+                ...(webReadiness !== undefined ? { groupWebGrantsSupported: webReadiness.groupWebGrantsSupported } : {}),
+              })
+              if (!liveEffective.effectiveWebCapabilities.includes(capability)) {
+                await liveDeploymentStore.recordWebDispatchOutcome({
+                  deliveryKey: pinned.deliveryKey,
+                  taskId: pinned.taskId,
+                  revisionId: pinned.revisionId,
+                  generation: pinned.generation,
+                  employeeId: pinned.employeeId,
+                  actor: pinned.actorId,
+                  audience: pinned.audience,
+                  capability,
+                  outcome: 'denied',
+                  reasonCode: liveEffective.maskedWebCapabilities.includes(capability)
+                    ? 'CAPABILITY_DISABLED'
+                    : 'CAPABILITY_NOT_GRANTED',
+                  destination: pinned.destination,
+                })
+                return {
+                  kind: 'deny',
+                  reason: `Tool '${exec.name}' is no longer authorized for employee '${pinned.employeeId}' (${pinned.audience})`,
+                }
+              }
+            }
+            const rawArgs = typeof exec.arguments === 'object' && exec.arguments !== null
+              ? exec.arguments as Record<string, unknown>
+              : {}
+            if (capability === 'web_search') {
+              const queries = rawArgs.queries
+              if (!Array.isArray(queries) || queries.length !== 1 || typeof queries[0] !== 'string') {
+                await liveDeploymentStore?.recordWebDispatchOutcome({
+                  deliveryKey: pinned.deliveryKey,
+                  taskId: pinned.taskId,
+                  revisionId: pinned.revisionId,
+                  generation: pinned.generation,
+                  employeeId: pinned.employeeId,
+                  actor: pinned.actorId,
+                  audience: pinned.audience,
+                  capability,
+                  outcome: 'denied',
+                  reasonCode: 'MULTI_QUERY_FORBIDDEN',
+                  destination: pinned.destination,
+                })
+                return { kind: 'deny', reason: 'web_search requires exactly one literal query matching the explicit user command' }
+              }
+              const permitCheck = verifyWebDispatchAgainstPermit(
+                pinned.webPermit,
+                'web_search',
+                queries[0],
+                false,
+              )
+              if (!permitCheck.allowed) {
+                await liveDeploymentStore?.recordWebDispatchOutcome({
+                  deliveryKey: pinned.deliveryKey,
+                  taskId: pinned.taskId,
+                  revisionId: pinned.revisionId,
+                  generation: pinned.generation,
+                  employeeId: pinned.employeeId,
+                  actor: pinned.actorId,
+                  audience: pinned.audience,
+                  capability,
+                  outcome: 'denied',
+                  reasonCode: permitCheck.code,
+                  destination: pinned.destination,
+                })
+                return { kind: 'deny', reason: permitCheck.reason }
+              }
+            } else {
+              const rawUrl = rawArgs.url
+              if (typeof rawUrl !== 'string') {
+                await liveDeploymentStore?.recordWebDispatchOutcome({
+                  deliveryKey: pinned.deliveryKey,
+                  taskId: pinned.taskId,
+                  revisionId: pinned.revisionId,
+                  generation: pinned.generation,
+                  employeeId: pinned.employeeId,
+                  actor: pinned.actorId,
+                  audience: pinned.audience,
+                  capability,
+                  outcome: 'denied',
+                  reasonCode: 'INVALID_URL_ARGUMENT',
+                  destination: pinned.destination,
+                })
+                return { kind: 'deny', reason: 'web_fetch requires one literal URL matching the explicit user command or authorized search results' }
+              }
+              const permitCheck = verifyWebDispatchAgainstPermit(
+                pinned.webPermit,
+                'web_fetch',
+                rawUrl,
+                pinned.allowedTools.has('web_fetch'),
+              )
+              if (!permitCheck.allowed) {
+                await liveDeploymentStore?.recordWebDispatchOutcome({
+                  deliveryKey: pinned.deliveryKey,
+                  taskId: pinned.taskId,
+                  revisionId: pinned.revisionId,
+                  generation: pinned.generation,
+                  employeeId: pinned.employeeId,
+                  actor: pinned.actorId,
+                  audience: pinned.audience,
+                  capability,
+                  outcome: 'denied',
+                  reasonCode: permitCheck.code,
+                  destination: pinned.destination,
+                })
+                return { kind: 'deny', reason: permitCheck.reason }
+              }
+            }
           }
           const decision = await decideTaskTool(
             {
@@ -701,6 +868,7 @@ export async function apply(ctx: Context, rawConfig: RuntimePluginRawConfig): Pr
             exec.name,
             exec.arguments,
             pinned.role,
+            pinned.allowedTools,
           )
           if (decision.kind === 'deny') return { kind: 'deny', reason: decision.reason }
           return next()
@@ -1035,17 +1203,31 @@ export async function apply(ctx: Context, rawConfig: RuntimePluginRawConfig): Pr
         )
         : undefined
       let wakeNotificationWorker = (): void => {}
+      let latestWebReadiness = await inspectResidentWebReadiness(ctx, {
+        webSearchProbeStatusPath: adminConfig.webSearchProbeStatusPath,
+      })
       deploymentStore = await CloudDeploymentStore.open({
         domain: await facility.open(cloudDeploymentDomainSpec),
         stateDirectory: config.stateDirectory,
         publishRoot,
-        getInventory: () => createLinuxCapabilityInventory({
-          tenantId: config.tenantId,
-          authorizedProjects,
-          availableModelRoutes: uniqueRoutes,
-          provisionedModelCredentialRefs: adminConfig.provisionedModelCredentialRefs ?? [],
-          ...(adminConfig.installedSkills !== undefined ? { installedSkills: adminConfig.installedSkills } : {}),
-        }),
+        getInventory: () => {
+          const { installedTools, supportedStandingTeams } = resolveRegisteredCloudInventory(ctx, latestWebReadiness)
+          return createLinuxCapabilityInventory({
+            tenantId: config.tenantId,
+            authorizedProjects,
+            availableModelRoutes: uniqueRoutes,
+            provisionedModelCredentialRefs: adminConfig.provisionedModelCredentialRefs ?? [],
+            installedTools,
+            supportedStandingTeams,
+            ...(adminConfig.installedSkills !== undefined ? { installedSkills: adminConfig.installedSkills } : {}),
+          })
+        },
+        getWebReadiness: async () => {
+          latestWebReadiness = await inspectResidentWebReadiness(ctx, {
+            webSearchProbeStatusPath: adminConfig.webSearchProbeStatusPath,
+          })
+          return latestWebReadiness
+        },
         ...(adminConfig.bootstrapSecret !== undefined && adminConfig.bootstrapExpiresAt !== undefined
           ? {
             bootstrap: {
@@ -1091,7 +1273,17 @@ export async function apply(ctx: Context, rawConfig: RuntimePluginRawConfig): Pr
           }
           : {}),
       })
+      liveDeploymentStore = deploymentStore
       service.attachCloudDeploymentStore(deploymentStore)
+      const boundDeploymentStore = deploymentStore
+      ctx.effect(() => installResidentWebAdapter(ctx, service, boundDeploymentStore, {
+        hasStaticTaskAuthorityGrant: pinned => (
+          tasks !== undefined
+          && pinned.projectCode === tasks.route.projectCode
+          && pinned.person !== undefined
+          && tasks.roleInProject(pinned.person) !== 'absent'
+        ),
+      }), 'IM resident public web provider authorization adapter')
       await deploymentStore.reconcilePendingActivation()
       service.applyActiveDeploymentRevision(
         deploymentStore.currentActiveState(),
@@ -1252,7 +1444,9 @@ function applyPinnedToolRestrictions(
 ): void {
   const globalCeiling: readonly string[] = pinned.role === 'team-seat'
     ? ['read', 'write', 'edit']
-    : PRIVATE_PILOT_TOOLS
+    : pinned.role === 'team-lead'
+      ? PRIVATE_PILOT_TOOLS
+      : [...PRIVATE_PILOT_TOOLS, ...OPTIONAL_WEB_TOOLS]
   const globalAllowed = [...pinned.allowedTools].filter(
     name => globalCeiling.includes(name) && rootTools.get(name) !== undefined,
   )
@@ -1264,6 +1458,47 @@ function applyPinnedToolRestrictions(
       ? undefined
       : `Tool ${call.name} is not allowed by pinned revision '${pinned.revisionId}'`
   ))
+}
+
+function hasTeamToolSuite(ctx: Context): boolean {
+  if (TEAM_LEAD_PILOT_TOOLS.every(toolName => ctx.tools.get(toolName) !== undefined)) return true
+  for (const runtime of ctx.registry.values()) {
+    if (runtime.name === 'tool-agent-team' && runtime.fibers.length > 0) return true
+  }
+  return false
+}
+
+function resolveRegisteredCloudInventory(
+  ctx: Context,
+  webReadiness: Awaited<ReturnType<typeof inspectResidentWebReadiness>>,
+): {
+  readonly installedTools: readonly string[]
+  readonly supportedStandingTeams: readonly SupportedStandingTeamId[]
+} {
+  const installed = new Set<string>()
+  for (const toolName of PRIVATE_PILOT_TOOLS) {
+    if (ctx.tools.get(toolName) !== undefined) installed.add(toolName)
+  }
+  if (ctx.tools.get('web_search') !== undefined && webReadiness.search.ready) {
+    installed.add('web_search')
+  }
+  if (ctx.tools.get('web_fetch') !== undefined && webReadiness.fetch.ready) {
+    installed.add('web_fetch')
+  }
+  const hasFileBasics = installed.has('read') && installed.has('write') && installed.has('edit')
+  const teamQualified = isReservedProvisioner(ctx.get('agentTeams')) && hasFileBasics && hasTeamToolSuite(ctx)
+  if (teamQualified) {
+    for (const toolName of TEAM_LEAD_PILOT_TOOLS) installed.add(toolName)
+    for (const toolName of TEAM_SEAT_PILOT_TOOLS) installed.add(toolName)
+  } else {
+    for (const toolName of [...TEAM_LEAD_PILOT_TOOLS, ...TEAM_SEAT_PILOT_TOOLS]) {
+      if (ctx.tools.get(toolName) !== undefined) installed.add(toolName)
+    }
+  }
+  return {
+    installedTools: [...installed],
+    supportedStandingTeams: teamQualified ? [...SUPPORTED_STANDING_TEAM_IDS] : [],
+  }
 }
 
 interface ReservedProvisioner {

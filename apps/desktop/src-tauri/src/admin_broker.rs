@@ -46,6 +46,7 @@ const CONFIRMATION_REQUIRED_PATHS: &[&str] = &[
     "/v1/org/requests/activate",
     "/v1/admin/deployments/activate",
     "/v1/admin/deployments/rollback",
+    "/v1/admin/deployments/capabilities/disable",
     "/v1/org/members/remove",
     "/v1/org/devices/revoke",
     "/v1/admin/feishu/group-binding/confirm",
@@ -57,6 +58,9 @@ const CONFIRMATION_REQUIRED_PATHS: &[&str] = &[
 /// Non-destructive admin HTTPS paths permitted through the unconfirmed admin API helper.
 const ADMIN_READ_OR_SETUP_PATHS: &[&str] = &[
     "/v1/admin/deployments/inspect",
+    "/v1/admin/capabilities/status",
+    "/v1/admin/capabilities/readiness",
+    "/v1/org/capabilities/status",
     "/v1/admin/validate",
     "/v1/admin/deployments/stage",
     "/v1/org/requests/list",
@@ -449,6 +453,7 @@ impl MacOsNativeConfirmationDriver {
             "reject_publication" => "驳回云端上线申请",
             "activate_revision" => "激活指定云端版本",
             "rollback_revision" => "回滚云端版本",
+            "disable_employee_capability" => "立即停用云端员工公开网页能力",
             "revoke_member" => "移出组织成员并撤销其访问权限",
             "revoke_device" => "撤销设备访问权限",
             "confirm_group_binding" => "确认绑定飞书群聊",
@@ -2145,6 +2150,37 @@ pub fn validate_confirmation_binding(
                 return Err("CONFIRMATION_BINDING_MISMATCH: targetRevisionId mismatch".into());
             }
         }
+        "/v1/admin/deployments/capabilities/disable" => {
+            if spec.action != "disable_employee_capability" {
+                return Err("CONFIRMATION_BINDING_MISMATCH: expected disable_employee_capability action".into());
+            }
+            let employee_id = required_str(body, "employeeId")?;
+            let capability = required_str(body, "capability")?;
+            if capability != "web_search" && capability != "web_fetch" {
+                return Err(format!("CONFIRMATION_BINDING_MISMATCH: unsupported capability '{capability}'"));
+            }
+            let audience = required_str(body, "audience")?;
+            if audience != "private" && audience != "group" {
+                return Err(format!("CONFIRMATION_BINDING_MISMATCH: unsupported audience '{audience}'"));
+            }
+            let operation_id = required_str(body, "operationId")?;
+            if body.get("expectedAuthorizationSeq").and_then(Value::as_u64).is_none() {
+                return Err("CONFIRMATION_BINDING_MISMATCH: expectedAuthorizationSeq must be a non-negative integer".into());
+            }
+            if spec.request_id.as_deref() != Some(operation_id.as_str()) {
+                return Err("CONFIRMATION_BINDING_MISMATCH: operationId mismatch".into());
+            }
+            let expected_binding = format!("{employee_id}:{capability}:{audience}");
+            if spec.candidate_revision_id.as_deref() != Some(expected_binding.as_str()) {
+                return Err("CONFIRMATION_BINDING_MISMATCH: employee, capability, or audience binding mismatch".into());
+            }
+            if !spec.audience_summary.contains(employee_id.as_str())
+                || !spec.audience_summary.contains(capability.as_str())
+                || !spec.audience_summary.contains(audience.as_str())
+            {
+                return Err("CONFIRMATION_BINDING_MISMATCH: audienceSummary must name employeeId, capability, and audience".into());
+            }
+        }
         "/v1/org/members/remove" => {
             if spec.action != "revoke_member" {
                 return Err("CONFIRMATION_BINDING_MISMATCH: expected revoke_member action".into());
@@ -2595,6 +2631,57 @@ mod tests {
         validate_confirmation_binding("/v1/admin/feishu/release",&release,&spec).unwrap();
         spec.candidate_revision_id = None;
         assert!(validate_confirmation_binding("/v1/admin/feishu/release",&release,&spec).is_err());
+    }
+
+    #[test]
+    fn capability_disable_requires_native_confirmation_and_exact_binding() {
+        let path = "/v1/admin/deployments/capabilities/disable";
+        assert!(CONFIRMATION_REQUIRED_PATHS.contains(&path));
+        assert!(!ADMIN_READ_OR_SETUP_PATHS.contains(&path));
+        assert!(ADMIN_READ_OR_SETUP_PATHS.contains(&"/v1/admin/capabilities/status"));
+        assert!(ADMIN_READ_OR_SETUP_PATHS.contains(&"/v1/admin/capabilities/readiness"));
+        assert!(ADMIN_READ_OR_SETUP_PATHS.contains(&"/v1/org/capabilities/status"));
+        let body = json!({
+            "employeeId": "emp-1",
+            "capability": "web_search",
+            "audience": "private",
+            "expectedAuthorizationSeq": 4,
+            "operationId": "op-disable-1",
+            "reason": "operator stop"
+        });
+        let valid_spec = AdminConfirmationSpec {
+            action: "disable_employee_capability".into(),
+            organization_name: "Fixture Org".into(),
+            request_id: Some("op-disable-1".into()),
+            candidate_revision_id: Some("emp-1:web_search:private".into()),
+            manifest_digest: None,
+            audience_scope: None,
+            audience_summary: "员工 emp-1 · 能力 web_search · 范围 private".into(),
+        };
+        validate_confirmation_binding(path, &body, &valid_spec).unwrap();
+        let prompt = MacOsNativeConfirmationDriver::format_prompt(&valid_spec);
+        assert!(prompt.contains("立即停用云端员工公开网页能力"));
+        assert!(prompt.contains("emp-1"));
+
+        let mut wrong_op = valid_spec.clone();
+        wrong_op.request_id = Some("op-other".into());
+        assert!(validate_confirmation_binding(path, &body, &wrong_op).is_err());
+
+        let mut wrong_binding = valid_spec.clone();
+        wrong_binding.candidate_revision_id = Some("emp-1:web_fetch:private".into());
+        assert!(validate_confirmation_binding(path, &body, &wrong_binding).is_err());
+
+        let mut wrong_summary = valid_spec.clone();
+        wrong_summary.audience_summary = "停用能力".into();
+        assert!(validate_confirmation_binding(path, &body, &wrong_summary).is_err());
+
+        let mut bad_seq = body.clone();
+        bad_seq["expectedAuthorizationSeq"] = json!(-1);
+        assert!(validate_confirmation_binding(path, &bad_seq, &valid_spec).is_err());
+
+        let mut bad_cap = body.clone();
+        bad_cap["capability"] = json!("bash");
+        assert!(validate_confirmation_binding(path, &bad_cap, &valid_spec).is_err());
     }
 
     #[test]

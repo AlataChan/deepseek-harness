@@ -1,0 +1,1733 @@
+/**
+ * Comprehensive Phase A tests for Octopus cloud employee public web capabilities:
+ * - Non-network readiness inspection & honest runtime inventory (tools + standing teams)
+ * - Manifest v3 negotiation, legacy v1/v2 preservation, old-server/old-Desktop compatibility
+ * - Direct-publish & standing-team rejection of optional grants
+ * - Scoped Feishu explicit commands, host-derived task permits, provider-call spies, SSRF/bounds
+ * - Desktop immediate disable, monotonic authorization precedence, concurrency & restart
+ * - Live `audienceScope` enforcement without static `TaskAuthority` & same-person two-group isolation
+ * - Redacted `web_dispatch_audit` & delivery/receipt correlation
+ * - Execution model route/credential ref check & `reasoningEffort` forwarding
+ * - Enrolled-device CLI (`dsh --profile octopus-cloud-cli`) & role separation
+ * - Disposable v4 -> v5 upgrade, fail-closed binary rollback, and explicit operator recovery
+ */
+
+import { createHash, randomUUID } from 'node:crypto'
+import { execFile as execFileCb } from 'node:child_process'
+import { createServer as createHttpServer } from 'node:http'
+import { chmod, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { promisify } from 'node:util'
+import { DatabaseSync } from 'node:sqlite'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { credentialRef } from '@deepseek-ai/dsh-credentials'
+import { Context } from '@deepseek-ai/cordis'
+import { AgentLoop } from '@deepseek-ai/dsh-agent-loop'
+import { mountAgentLoopTestDependencies } from '@deepseek-ai/dsh-agent-loop-testkit'
+import {
+  LlmAdapter,
+  ReasoningEffortId,
+  ToolCallId,
+  type GenerateOptions,
+  type LlmResolvedModelInfo,
+  type StreamChunk,
+} from '@deepseek-ai/dsh-llm'
+import JsonlSessionPersistence from '@deepseek-ai/dsh-session-persistence-jsonl'
+import { Storage } from '@deepseek-ai/dsh-storage'
+import { DomainFacility, defineDomain, domainTable } from '@deepseek-ai/dsh-storage-domain'
+import { SqliteStorageBackend } from '@deepseek-ai/dsh-storage-sqlite'
+import { defineTool } from '@deepseek-ai/dsh-tools'
+import { WebRuntime, type WebFetchProvider, type WebSearchProvider } from '@deepseek-ai/dsh-web'
+import * as toolWeb from '@deepseek-ai/dsh-tool-web'
+import { HttpFetchProvider } from '@deepseek-ai/dsh-web-fetch-http'
+import { DeepSeekSearchApiProvider } from '@deepseek-ai/dsh-web-deepseek-api'
+import { z } from 'zod'
+import {
+  CLOUD_DEPLOYMENT_DOMAIN_NAME,
+  CLOUD_RELEASE_MANIFEST_V3,
+  CLOUD_RELEASE_MANIFEST_VERSION,
+  CloudDeploymentStore,
+  IngressDeploymentRouteStore,
+  IngressRouteIpcServer,
+  RemoteResidentAdminClient,
+  ResidentAdminTlsServer,
+  TenantIpcClient,
+  cloudDeploymentDomainSpec,
+  createLinuxCapabilityInventory,
+  createVerifiedStoreBackup,
+  deriveCloudReleaseFromLocalAuthoring,
+  encodeIngressDeliveryKey,
+  generateDeviceKeyPair,
+  ingressDeploymentRouteDomainSpec,
+  initAdminRegister,
+  inspectResidentWebReadiness,
+  parseFeishuPublicWebCommand,
+  personKey,
+  recoverStoreForBinaryRollback,
+  resolveEffectiveSeatCapabilities,
+  signDeviceProof,
+  upgradeStoreWithVerifiedBackup,
+  validateCloudReleaseManifest,
+  type CloudWebReadinessSnapshot,
+  type VerifiedPerson,
+} from '../src/index.ts'
+import * as runtimePlugin from '../src/runtime-plugin.ts'
+import { runCloudCliCommand, cloudCliPluginConfigSchema } from '../src/cloud-cli-plugin.ts'
+import { SharedEmployeeChat, sharedChatDomain, sharedChatLimitsSchema } from '../src/shared-employee-chat.ts'
+
+const execFile = promisify(execFileCb)
+
+const ROUTE = { provider: 'deepseek-official', model: 'deepseek-flash' } as const
+const ROUTE_WITH_REASONING = { provider: 'deepseek-official', model: 'deepseek-reasoner', reasoningEffort: 'high' } as const
+
+const ALICE: VerifiedPerson = {
+  provider: 'feishu',
+  appId: 'cli_phase_a',
+  tenantId: 'org_phase_a',
+  family: 'open_id',
+  value: 'ou_alice',
+}
+
+const BOB: VerifiedPerson = {
+  provider: 'feishu',
+  appId: 'cli_phase_a',
+  tenantId: 'org_phase_a',
+  family: 'open_id',
+  value: 'ou_bob',
+}
+
+const OUTSIDER: VerifiedPerson = {
+  provider: 'feishu',
+  appId: 'cli_phase_a',
+  tenantId: 'org_phase_a',
+  family: 'open_id',
+  value: 'ou_outsider',
+}
+
+const EMPLOYEE_PROFILE = {
+  id: 'emp-web-researcher',
+  name: 'Public Web Researcher',
+  responsibility: 'Answer public-web queries under explicit Feishu command rules.',
+  description: 'Single cloud employee for Phase A web capability verification',
+  revision: 1,
+  instructions: 'Answer clearly and follow public web command rules.',
+}
+
+const STANDING_TEAM_PROFILE = {
+  id: 'team-doc-1',
+  name: 'Document Squad',
+  description: 'Standing team',
+  revision: 1,
+  rosterTemplate: 'document',
+}
+
+const READY_WEB_READINESS: CloudWebReadinessSnapshot = {
+  search: {
+    capability: 'search',
+    toolRegistered: true,
+    ready: true,
+    providerId: 'deepseek-search-api',
+    configuredProviderId: 'deepseek-search-api',
+    registered: true,
+    configured: true,
+    credentialRequired: true,
+    credentialPresent: true,
+    credentialRef: 'DEEPSEEK_WEB_SEARCH_API_KEY',
+    code: null,
+    reason: null,
+    lastProbe: {
+      ok: true,
+      checkedAt: '2026-12-13T00:00:00Z',
+      providerId: 'deepseek-search-api',
+      code: 'OK',
+    },
+  },
+  fetch: {
+    capability: 'fetch',
+    toolRegistered: true,
+    ready: true,
+    providerId: 'http',
+    configuredProviderId: 'http',
+    registered: true,
+    configured: true,
+    credentialRequired: false,
+    credentialPresent: true,
+    credentialRef: null,
+    code: null,
+    reason: null,
+    lastProbe: null,
+  },
+  groupWebGrantsSupported: true,
+}
+
+const cleanups: Array<() => Promise<void>> = []
+
+afterEach(async () => {
+  while (cleanups.length > 0) {
+    const fn = cleanups.pop()
+    await fn?.().catch(() => undefined)
+  }
+})
+
+async function makeTempDir(prefix: string): Promise<string> {
+  const dir = await realpath(await mkdtemp(join(tmpdir(), prefix)))
+  cleanups.push(() => rm(dir, { recursive: true, force: true }))
+  return dir
+}
+
+async function generateSelfSignedCert(dir: string): Promise<{
+  readonly certPath: string
+  readonly keyPath: string
+  readonly certPem: string
+  readonly sha256: string
+}> {
+  const certPath = join(dir, 'server.crt')
+  const keyPath = join(dir, 'server.key')
+  await execFile('openssl', [
+    'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '2',
+    '-subj', '/CN=127.0.0.1',
+    '-addext', 'subjectAltName=IP:127.0.0.1,DNS:localhost',
+    '-keyout', keyPath, '-out', certPath,
+  ])
+  const certPem = await readFile(certPath, 'utf8')
+  const { stdout } = await execFile('openssl', ['x509', '-in', certPath, '-noout', '-fingerprint', '-sha256'])
+  const sha256 = stdout.replace(/^.*=/, '').replaceAll(':', '').trim().toLowerCase()
+  return { certPath, keyPath, certPem, sha256 }
+}
+
+function registerPilotTools(ctx: Context): void {
+  for (const name of ['ask_user_question', 'read', 'write', 'edit'] as const) {
+    if (ctx.tools.get(name) === undefined) {
+      ctx.tools.register(defineTool({
+        name,
+        description: `test stub for ${name}`,
+        parameters: {
+          path: { type: 'string', description: 'path' },
+        },
+        output: { schema: { type: 'string' }, render: (_args, val) => [{ type: 'text', text: val }] },
+        execute: () => Promise.resolve('OK'),
+      }))
+    }
+  }
+}
+
+async function setupAdminAndMember(
+  store: CloudDeploymentStore,
+  adminClient: RemoteResidentAdminClient,
+  registerPath: string,
+  tenantId: string,
+) {
+  const adminKeys = generateDeviceKeyPair()
+  const begin = await adminClient.beginFirstAdminEnrollment({
+    memberId: 'admin-1',
+    deviceLabel: 'Desktop Admin',
+    publicKeyPem: adminKeys.publicKeyPem,
+  })
+  const verified = await store.verifySshChallenge({
+    tenantId,
+    challengeId: begin.challengeId,
+    nonce: begin.nonce,
+    memberId: 'admin-1',
+    deviceId: begin.deviceId,
+    publicKeyFingerprint: adminKeys.publicKeyFingerprint,
+    verifiedSshPrincipal: 'admin-1@host',
+    sshKeyKind: 'admin_personal',
+  })
+  expect(verified.verified).toBe(true)
+  const adminSig = signDeviceProof(adminKeys.privateKeyPem, begin.proofChallenge)
+  const firstAdmin = await adminClient.completeFirstAdminEnrollment({
+    enrollmentId: begin.enrollmentId,
+    challengeId: begin.challengeId,
+    signatureBase64: adminSig,
+  })
+  const invite = await adminClient.createInvitation(firstAdmin.adminSession.sessionToken, {
+    intendedMemberId: 'member-1',
+    intendedDisplayName: 'Alice Member',
+    authorizedProjects: ['proj-a'],
+    intendedFeishuPerson: ALICE,
+  })
+  const memberKeys = generateDeviceKeyPair()
+  const claimed = await adminClient.claimInvitation({
+    inviteCode: invite.inviteCode,
+    deviceLabel: 'Alice Desktop',
+    publicKeyPem: memberKeys.publicKeyPem,
+  })
+  await adminClient.confirmMemberEnrollment(firstAdmin.adminSession.sessionToken, {
+    enrollmentId: claimed.enrollmentId,
+    verificationCode: claimed.verificationCode,
+  })
+  const memberSig = signDeviceProof(memberKeys.privateKeyPem, claimed.proofChallenge)
+  const memberDone = await adminClient.completeMemberEnrollment({
+    enrollmentId: claimed.enrollmentId,
+    signatureBase64: memberSig,
+  })
+  return {
+    registerPath,
+    adminSessionToken: firstAdmin.adminSession.sessionToken,
+    adminDeviceToken: firstAdmin.deviceToken,
+    memberDeviceToken: memberDone.deviceToken,
+    memberDeviceId: memberDone.device.deviceId,
+    memberId: memberDone.member.memberId,
+  }
+}
+
+async function openStandaloneStore(options: {
+  readonly root: string
+  readonly tenantId?: string
+  readonly webReadiness?: CloudWebReadinessSnapshot
+  readonly installedTools?: readonly string[]
+  readonly manifestVersions?: readonly number[]
+  readonly supportedStandingTeams?: readonly ('document' | 'case' | 'comms')[]
+}) {
+  const tenantId = options.tenantId ?? 'tenant-phase-a'
+  const stateDir = join(options.root, 'state')
+  const publishRoot = join(options.root, 'publish')
+  await mkdir(stateDir, { recursive: true, mode: 0o700 })
+  await mkdir(publishRoot, { recursive: true, mode: 0o700 })
+  const registerPath = join(options.root, 'admin-register.json')
+  await initAdminRegister({
+    registerPath,
+    tenantId,
+    organizationName: 'Phase A Org',
+    firstAdmin: {
+      memberId: 'admin-1',
+      displayName: 'Host Admin',
+      sshPrincipal: 'admin-1@host',
+      authorizedProjects: ['proj-a'],
+    },
+    hostActor: 'it-root',
+  })
+  const ctx = new Context()
+  await ctx.plugin(Storage)
+  const sqlitePath = join(stateDir, 'store.sqlite')
+  const sqlite = new SqliteStorageBackend({ path: sqlitePath, journalMode: 'wal' })
+  const unregister = ctx.storage.backend.register('sqlite:phase-a', sqlite)
+  const facility = new DomainFacility(ctx, { backend: 'sqlite:phase-a', routes: {} })
+  const domain = await facility.open(cloudDeploymentDomainSpec)
+  const cert = await generateSelfSignedCert(options.root)
+
+  let currentReadiness = options.webReadiness ?? READY_WEB_READINESS
+  const store = await CloudDeploymentStore.open({
+    domain,
+    stateDirectory: stateDir,
+    publishRoot,
+    adminRegisterPath: registerPath,
+    organizationName: 'Phase A Org',
+    getInventory: () => {
+      const base = createLinuxCapabilityInventory({
+        tenantId,
+        authorizedProjects: ['proj-a'],
+        availableModelRoutes: [ROUTE, ROUTE_WITH_REASONING],
+        provisionedModelCredentialRefs: ['cred-deepseek-prod'],
+        installedTools: options.installedTools ?? ['ask_user_question', 'read', 'write', 'edit', 'web_search', 'web_fetch'],
+        supportedStandingTeams: options.supportedStandingTeams ?? [],
+      })
+      return options.manifestVersions !== undefined
+        ? { ...base, manifestVersions: [...options.manifestVersions] }
+        : base
+    },
+    getWebReadiness: () => Promise.resolve(currentReadiness),
+    initialSeed: { projectCode: 'proj-a', ingressEnabled: false },
+  })
+  const sharedChat = new SharedEmployeeChat(
+    await facility.open(sharedChatDomain),
+    store,
+    () => undefined,
+    sharedChatLimitsSchema.parse({}),
+    new AbortController().signal,
+  )
+  const tlsServer = new ResidentAdminTlsServer({
+    host: '127.0.0.1',
+    port: 0,
+    certPath: cert.certPath,
+    keyPath: cert.keyPath,
+  }, store, Date.now, sharedChat)
+  const addr = await tlsServer.listen()
+  const adminClient = new RemoteResidentAdminClient({
+    endpointUrl: `https://${addr.host}:${addr.port}`,
+    caCertPem: cert.certPem,
+    serverCertSha256: cert.sha256,
+  })
+  const close = async () => {
+    await tlsServer.close()
+    await facility.closeAll()
+    await sqlite.close()
+    unregister()
+    await ctx.fiber.dispose()
+  }
+  cleanups.push(close)
+  return {
+    ctx,
+    store,
+    tlsServer,
+    adminClient,
+    sharedChat,
+    sqlitePath,
+    stateDir,
+    publishRoot,
+    registerPath,
+    cert,
+    endpointUrl: `https://${addr.host}:${addr.port}`,
+    setWebReadiness: (next: CloudWebReadinessSnapshot) => { currentReadiness = next },
+    close,
+  }
+}
+
+describe('Phase A: Feishu command parser, readiness inspection, manifest v3 & compatibility', () => {
+  it('parses explicit ASCII and full-width Feishu public web commands and rejects malformed or multiline inputs', () => {
+    const s1 = parseFeishuPublicWebCommand('搜索公开网页：  气候变化   政策 2026  ')
+    expect(s1).toEqual({ kind: 'search', query: '气候变化 政策 2026' })
+
+    const s2 = parseFeishuPublicWebCommand('搜索公开网页: deepseek api docs')
+    expect(s2).toEqual({ kind: 'search', query: 'deepseek api docs' })
+
+    const f1 = parseFeishuPublicWebCommand('读取公开网页：https://EXAMPLE.ORG:443/report/index.html#section')
+    expect(f1).toEqual({ kind: 'fetch', url: 'https://example.org/report/index.html' })
+
+    const f2 = parseFeishuPublicWebCommand('读取公开网页: http://example.org:80/brief?x=1')
+    expect(f2).toEqual({ kind: 'fetch', url: 'http://example.org/brief?x=1' })
+
+    // Ordinary natural-language prompt -> no web permit minted.
+    expect(parseFeishuPublicWebCommand('请帮我搜索一下最新的气候变化新闻')).toEqual({ kind: 'none' })
+
+    // Multiline, empty, undisclosed args, non-HTTP schemes, or embedded credentials -> rejected cleanly.
+    expect(parseFeishuPublicWebCommand('搜索公开网页：气候变化\n请顺便读取另一个网址')).toMatchObject({
+      kind: 'invalid',
+      code: 'MULTILINE_COMMAND',
+    })
+    expect(parseFeishuPublicWebCommand('搜索公开网页：   ')).toMatchObject({
+      kind: 'invalid',
+      code: 'EMPTY_QUERY',
+    })
+    expect(parseFeishuPublicWebCommand('读取公开网页：https://example.org/a https://example.org/b')).toMatchObject({
+      kind: 'invalid',
+      code: 'UNDISCLOSED_ARGUMENTS',
+    })
+    expect(parseFeishuPublicWebCommand('读取公开网页：file:///etc/passwd')).toMatchObject({
+      kind: 'invalid',
+      code: 'INVALID_URL',
+    })
+    expect(parseFeishuPublicWebCommand('读取公开网页：https://user:pass@example.org/a')).toMatchObject({
+      kind: 'invalid',
+      code: 'INVALID_URL',
+    })
+  })
+
+  it('reports non-network web readiness separately from lastProbe and refuses mounted-tool-without-credential', async () => {
+    const root = await makeTempDir('dsh-phase-a-readiness-')
+    const probePath = join(root, 'probe.json')
+    await writeFile(probePath, JSON.stringify({
+      ok: false,
+      checkedAt: '2026-12-13T01:02:03Z',
+      providerId: 'deepseek-search-api',
+      code: 'provider_401',
+    }), { mode: 0o644 })
+
+    const ctx = new Context()
+    await mountAgentLoopTestDependencies(ctx)
+    await ctx.plugin(WebRuntime, { searchProvider: 'deepseek-search-api', fetchProvider: 'http' })
+    await ctx.plugin(toolWeb, { search: true, fetch: true, searchMaxQueries: 1 })
+    const apiKeyState: { value: string | undefined } = { value: undefined }
+    ctx.web.registerSearchProvider(new DeepSeekSearchApiProvider(() => ({
+      ...(apiKeyState.value !== undefined ? { apiKey: apiKeyState.value } : {}),
+      apiKeyEnv: credentialRef('DEEPSEEK_WEB_SEARCH_API_KEY'),
+      baseURL: 'https://api.deepseek.com/v1/tools',
+      count: 10,
+    })))
+    ctx.web.registerFetchProvider(new HttpFetchProvider({
+      maxResponseBytes: 1_048_576,
+      maxBodyChars: 100_000,
+      timeoutMs: 10_000,
+      maxRedirects: 3,
+      userAgent: 'dsh-phase-a-test/1.0',
+    }))
+    cleanups.push(() => ctx.fiber.dispose())
+
+    // Tool mounted, credential missing -> NOT ready even though toolRegistered === true!
+    const missingCred = await inspectResidentWebReadiness(ctx, { webSearchProbeStatusPath: probePath })
+    expect(missingCred.search.toolRegistered).toBe(true)
+    expect(missingCred.search.credentialPresent).toBe(false)
+    expect(missingCred.search.ready).toBe(false)
+    expect(missingCred.search.code).toBe('WEB_PROVIDER_CREDENTIAL_MISSING')
+    expect(missingCred.search.lastProbe).toMatchObject({ ok: false, code: 'provider_401' })
+    expect(missingCred.fetch.toolRegistered).toBe(true)
+    expect(missingCred.fetch.ready).toBe(true)
+    expect(missingCred.fetch.credentialRequired).toBe(false)
+
+    // Credential becomes present -> ready without network call, while lastProbe remains separate!
+    apiKeyState.value = 'sk-test-search-credential'
+    const presentCred = await inspectResidentWebReadiness(ctx, { webSearchProbeStatusPath: probePath })
+    expect(presentCred.search.credentialPresent).toBe(true)
+    expect(presentCred.search.ready).toBe(true)
+    expect(presentCred.search.lastProbe).toMatchObject({ ok: false, code: 'provider_401' })
+  })
+
+  it('negotiates manifest v3, preserves legacy v1/v2, rejects old-server silent drop, standing-team grants, and direct publish', async () => {
+    const root = await makeTempDir('dsh-phase-a-compat-')
+    const ws = join(root, 'ws')
+    await mkdir(ws, { recursive: true })
+    await writeFile(join(ws, 'guidelines.md'), '# Guidelines\n')
+
+    const v3Inventory = createLinuxCapabilityInventory({
+      tenantId: 'tenant-a',
+      authorizedProjects: ['proj-a'],
+      availableModelRoutes: [ROUTE],
+      provisionedModelCredentialRefs: ['cred-deepseek-prod'],
+      installedTools: ['ask_user_question', 'read', 'write', 'edit', 'web_search', 'web_fetch'],
+    })
+
+    // 1. Web-disabled candidate stays on manifest v2 (prompt-only and file-backed).
+    const plainDerived = await deriveCloudReleaseFromLocalAuthoring({
+      source: { kind: 'employee', profile: EMPLOYEE_PROFILE },
+      tenantId: 'tenant-a',
+      projectCode: 'proj-a',
+      workspaceDir: '',
+      selectedRelativePaths: [],
+      guidelinesFile: '',
+      defaultModelRoute: ROUTE,
+      defaultModelCredentialRef: 'cred-deepseek-prod',
+      inventory: v3Inventory,
+      webReadiness: READY_WEB_READINESS,
+    })
+    expect(plainDerived.manifest.manifestVersion).toBe(CLOUD_RELEASE_MANIFEST_VERSION)
+    expect(plainDerived.validation.ok).toBe(true)
+
+    // 2. Search-only, fetch-only, and both emit manifest v3 with independent validation.
+    const searchOnly = await deriveCloudReleaseFromLocalAuthoring({
+      source: { kind: 'employee', profile: EMPLOYEE_PROFILE },
+      tenantId: 'tenant-a',
+      projectCode: 'proj-a',
+      workspaceDir: ws,
+      selectedRelativePaths: ['guidelines.md'],
+      groupReadablePaths: ['guidelines.md'],
+      guidelinesFile: 'guidelines.md',
+      defaultModelRoute: ROUTE,
+      defaultModelCredentialRef: 'cred-deepseek-prod',
+      inventory: v3Inventory,
+      webReadiness: READY_WEB_READINESS,
+      webGrants: { private: { search: true, fetch: false }, group: { search: false, fetch: false } },
+    })
+    expect(searchOnly.manifest.manifestVersion).toBe(CLOUD_RELEASE_MANIFEST_V3)
+    expect(searchOnly.validation.ok).toBe(true)
+
+    // Missing search provider rejects search-only while STILL allowing fetch-only!
+    const noSearchReadiness: CloudWebReadinessSnapshot = {
+      ...READY_WEB_READINESS,
+      search: { ...READY_WEB_READINESS.search, ready: false, credentialPresent: false, code: 'WEB_CREDENTIAL_MISSING' },
+    }
+    const searchBlocked = validateCloudReleaseManifest(searchOnly.manifest, {
+      inventory: v3Inventory,
+      checkedBy: 'linux-runtime',
+      webReadiness: noSearchReadiness,
+    })
+    expect(searchBlocked.ok).toBe(false)
+    expect(searchBlocked.issues.some(i => i.code === 'WEB_CAPABILITY_NOT_READY')).toBe(true)
+
+    const fetchOnly = await deriveCloudReleaseFromLocalAuthoring({
+      source: { kind: 'employee', profile: EMPLOYEE_PROFILE },
+      tenantId: 'tenant-a',
+      projectCode: 'proj-a',
+      workspaceDir: ws,
+      selectedRelativePaths: ['guidelines.md'],
+      groupReadablePaths: ['guidelines.md'],
+      guidelinesFile: 'guidelines.md',
+      defaultModelRoute: ROUTE,
+      defaultModelCredentialRef: 'cred-deepseek-prod',
+      inventory: v3Inventory,
+      webReadiness: noSearchReadiness,
+      webGrants: { private: { search: false, fetch: true }, group: { search: false, fetch: false } },
+    })
+    expect(fetchOnly.manifest.manifestVersion).toBe(CLOUD_RELEASE_MANIFEST_V3)
+    expect(fetchOnly.validation.ok).toBe(true)
+
+    // 3. Old server advertising only manifestVersions [1, 2] MUST report incompatible before submission (never silently drop grants!).
+    const oldServerInventory = { ...v3Inventory, manifestVersions: [1, 2] }
+    const againstOldServer = await deriveCloudReleaseFromLocalAuthoring({
+      source: { kind: 'employee', profile: EMPLOYEE_PROFILE },
+      tenantId: 'tenant-a',
+      projectCode: 'proj-a',
+      workspaceDir: ws,
+      selectedRelativePaths: ['guidelines.md'],
+      groupReadablePaths: ['guidelines.md'],
+      guidelinesFile: 'guidelines.md',
+      defaultModelRoute: ROUTE,
+      defaultModelCredentialRef: 'cred-deepseek-prod',
+      inventory: oldServerInventory,
+      webGrants: { private: { search: true, fetch: false }, group: { search: false, fetch: false } },
+    })
+    expect(againstOldServer.manifest.manifestVersion).toBe(CLOUD_RELEASE_MANIFEST_V3)
+    expect(againstOldServer.validation.ok).toBe(false)
+    expect(againstOldServer.validation.issues.some(i => i.code === 'UNSUPPORTED_MANIFEST_VERSION')).toBe(true)
+
+    // 4. Standing team cannot carry optional web grants.
+    const teamWithWeb = validateCloudReleaseManifest({
+      ...searchOnly.manifest,
+      sourceKind: 'standing_team',
+      dispatchTarget: { kind: 'standing_team', teamId: 'document', workspaceId: 'ws-doc' },
+      target: { id: STANDING_TEAM_PROFILE.id, name: STANDING_TEAM_PROFILE.name, sourceRevision: 1, rosterTemplate: 'document' },
+    }, { inventory: v3Inventory, checkedBy: 'linux-runtime', webReadiness: READY_WEB_READINESS })
+    expect(teamWithWeb.ok).toBe(false)
+    expect(teamWithWeb.issues.some(i => i.code === 'OPTIONAL_CAPABILITY_UNSUPPORTED')).toBe(true)
+
+    // 5. Legacy empty requiredTools ceiling stays unchanged (zero optional tools unless explicitly granted in v3).
+    const legacyEmptyRes = resolveEffectiveSeatCapabilities({
+      manifestVersion: 2,
+      sourceKind: 'employee',
+      seat: { ...plainDerived.manifest.seats[0]!, requiredTools: [] },
+      role: 'private',
+      audience: 'private',
+    })
+    expect([...legacyEmptyRes.effectiveTools].sort()).toEqual(['ask_user_question', 'edit', 'read', 'write'])
+
+    // 6. Direct publish & legacy admin stage reject v3 / optional web grants BEFORE staging!
+    const env = await openStandaloneStore({ root: join(root, 'srv') })
+    const auth = await setupAdminAndMember(env.store, env.adminClient, env.registerPath, 'tenant-phase-a')
+    await env.store.setSharedPublishing(
+      env.store.authenticateAdminSessionToken(auth.adminSessionToken),
+      true,
+    )
+    const v3ForTenant = await deriveCloudReleaseFromLocalAuthoring({
+      source: { kind: 'employee', profile: EMPLOYEE_PROFILE },
+      tenantId: 'tenant-phase-a',
+      projectCode: 'proj-a',
+      workspaceDir: ws,
+      selectedRelativePaths: ['guidelines.md'],
+      groupReadablePaths: ['guidelines.md'],
+      guidelinesFile: 'guidelines.md',
+      defaultModelRoute: ROUTE,
+      defaultModelCredentialRef: 'cred-deepseek-prod',
+      inventory: env.store.capabilities(),
+      webReadiness: READY_WEB_READINESS,
+      webGrants: { private: { search: true, fetch: false }, group: { search: false, fetch: false } },
+    })
+    await expect(env.adminClient.sharedEmployeeRequest(auth.memberDeviceToken, 'employees/publish', {
+      manifest: v3ForTenant.manifest,
+      files: Array.from(v3ForTenant.files, ([relativePath, buf]) => ({ relativePath, contentBase64: buf.toString('base64') })),
+    })).rejects.toMatchObject({ code: 'OPTIONAL_CAPABILITY_REJECTED' })
+    await expect(env.adminClient.stageRevision(auth.adminSessionToken, {
+      uploadRequestId: 'legacy-stage-v3',
+      manifest: v3ForTenant.manifest,
+      files: v3ForTenant.files,
+    })).rejects.toMatchObject({ code: 'OPTIONAL_CAPABILITY_REJECTED' })
+
+    // 7. Old Desktop strict schema compatibility: without `includeCapabilityDetails: true`, responses omit new optional fields!
+    const submittedOldWire = await env.adminClient.submitPublicationRequest(auth.memberDeviceToken, {
+      submissionRequestId: 'sub-old-wire',
+      manifest: v3ForTenant.manifest,
+      files: v3ForTenant.files,
+      audienceScope: 'narrow',
+    })
+    expect('capabilityDiffs' in submittedOldWire.request.diffSummary).toBe(false)
+    expect('approvedAtSeq' in submittedOldWire.revision).toBe(false)
+
+    // With `includeCapabilityDetails: true`, per-audience capabilityDiffs are returned!
+    const detailed = await env.adminClient.getPublicationRequest(auth.memberDeviceToken, submittedOldWire.request.requestId, {
+      includeCapabilityDetails: true,
+    })
+    expect(detailed.diffSummary.capabilityDiffs?.private.effective).toEqual(['web_search'])
+    expect(detailed.diffSummary.capabilityDiffs?.group.effective).toEqual([])
+  })
+})
+
+describe('Phase A: Immediate disable, restoration precedence, CLI role separation, & rollback recovery', () => {
+  it('enforces auth, CAS sequence, idempotent operationId, restart persistence, rollback immunity, stale approval masking, and fresh explicit restoration', async () => {
+    const root = await makeTempDir('dsh-phase-a-disable-')
+    const ws = join(root, 'ws')
+    await mkdir(ws, { recursive: true })
+    await writeFile(join(ws, 'guidelines.md'), '# Guidelines\n')
+
+    const env = await openStandaloneStore({ root: join(root, 'srv') })
+    const auth = await setupAdminAndMember(env.store, env.adminClient, env.registerPath, 'tenant-phase-a')
+
+    const deriveFor = (revNum: number, webGrants: {
+      readonly private: { readonly search: boolean; readonly fetch: boolean }
+      readonly group: { readonly search: boolean; readonly fetch: boolean }
+      readonly restore?: {
+        readonly private?: { readonly search: boolean; readonly fetch: boolean }
+        readonly group?: { readonly search: boolean; readonly fetch: boolean }
+      }
+    }) => deriveCloudReleaseFromLocalAuthoring({
+      source: { kind: 'employee', profile: { ...EMPLOYEE_PROFILE, revision: revNum } },
+      tenantId: 'tenant-phase-a',
+      projectCode: 'proj-a',
+      workspaceDir: ws,
+      selectedRelativePaths: ['guidelines.md'],
+      groupReadablePaths: ['guidelines.md'],
+      guidelinesFile: 'guidelines.md',
+      defaultModelRoute: ROUTE,
+      defaultModelCredentialRef: 'cred-deepseek-prod',
+      inventory: env.store.capabilities(),
+      webReadiness: READY_WEB_READINESS,
+      webGrants,
+    })
+
+    // 1. Submit, approve, and activate rev-1 with private web_search + web_fetch.
+    const d1 = await deriveFor(1, { private: { search: true, fetch: true }, group: { search: false, fetch: false } })
+    const sub1 = await env.adminClient.submitPublicationRequest(auth.memberDeviceToken, {
+      submissionRequestId: 'sub-rev1',
+      manifest: d1.manifest,
+      files: d1.files,
+      audienceScope: 'narrow',
+      includeCapabilityDetails: true,
+    })
+    await env.adminClient.decidePublicationRequest(auth.adminSessionToken, {
+      requestId: sub1.request.requestId,
+      decision: 'approve',
+      expectedCandidateRevisionId: sub1.request.candidateRevisionId,
+      expectedManifestDigest: sub1.request.manifestDigest,
+      expectedAudienceDigest: sub1.request.requestedAudienceDigest,
+      expectedAudienceScope: sub1.request.audienceScope,
+      autoActivate: true,
+      includeCapabilityDetails: true,
+    })
+
+    // Also approve a second revision rev-2 BEFORE disablement (stale approval test!).
+    const d2 = await deriveFor(2, { private: { search: true, fetch: false }, group: { search: false, fetch: false } })
+    const sub2 = await env.adminClient.submitPublicationRequest(auth.memberDeviceToken, {
+      submissionRequestId: 'sub-rev2',
+      manifest: d2.manifest,
+      files: d2.files,
+      audienceScope: 'narrow',
+      includeCapabilityDetails: true,
+    })
+    await env.adminClient.decidePublicationRequest(auth.adminSessionToken, {
+      requestId: sub2.request.requestId,
+      decision: 'approve',
+      expectedCandidateRevisionId: sub2.request.candidateRevisionId,
+      expectedManifestDigest: sub2.request.manifestDigest,
+      expectedAudienceDigest: sub2.request.requestedAudienceDigest,
+      expectedAudienceScope: sub2.request.audienceScope,
+      autoActivate: false,
+      includeCapabilityDetails: true,
+    })
+
+    const beforeStatus = await env.adminClient.getCapabilityStatus(auth.memberDeviceToken)
+    expect(beforeStatus?.activeRevision.effectiveCapabilities.private.effective).toEqual(['web_search', 'web_fetch'])
+    const observedSeq = beforeStatus!.authorizationSeq
+
+    // 2. Unauthorized member device token CANNOT call disable endpoint.
+    await expect(env.adminClient.disableEmployeeCapability(auth.memberDeviceToken, {
+      employeeId: EMPLOYEE_PROFILE.id,
+      capability: 'web_search',
+      audience: 'private',
+      expectedAuthorizationSeq: observedSeq,
+      operationId: 'op-unauth',
+    })).rejects.toMatchObject({ statusCode: 403 })
+
+    // 3. Stale expectedAuthorizationSeq fails with 409 CAS_CONFLICT.
+    await expect(env.adminClient.disableEmployeeCapability(auth.adminSessionToken, {
+      employeeId: EMPLOYEE_PROFILE.id,
+      capability: 'web_search',
+      audience: 'private',
+      expectedAuthorizationSeq: observedSeq + 99,
+      operationId: 'op-stale-seq',
+    })).rejects.toMatchObject({ statusCode: 409, code: 'CAS_CONFLICT' })
+
+    // 4. Valid SSH-verified disable succeeds, records monotonic seq, and masks web_search while keeping web_fetch.
+    const disabled1 = await env.adminClient.disableEmployeeCapability(auth.adminSessionToken, {
+      employeeId: EMPLOYEE_PROFILE.id,
+      capability: 'web_search',
+      audience: 'private',
+      expectedAuthorizationSeq: observedSeq,
+      operationId: 'op-disable-search-1',
+      reason: 'incident stop',
+    })
+    expect(disabled1.idempotentReplay).toBe(false)
+    expect(disabled1.authorizationSeq).toBe(observedSeq + 1)
+
+    // Duplicate operationId is idempotent; conflicting params with same operationId returns 409 OPERATION_CONFLICT.
+    const replay = await env.adminClient.disableEmployeeCapability(auth.adminSessionToken, {
+      employeeId: EMPLOYEE_PROFILE.id,
+      capability: 'web_search',
+      audience: 'private',
+      expectedAuthorizationSeq: observedSeq,
+      operationId: 'op-disable-search-1',
+    })
+    expect(replay.idempotentReplay).toBe(true)
+    expect(replay.alreadyApplied).toBe(true)
+    await expect(env.adminClient.disableEmployeeCapability(auth.adminSessionToken, {
+      employeeId: EMPLOYEE_PROFILE.id,
+      capability: 'web_fetch',
+      audience: 'private',
+      expectedAuthorizationSeq: disabled1.authorizationSeq,
+      operationId: 'op-disable-search-1',
+    })).rejects.toMatchObject({ statusCode: 409, code: 'OPERATION_CONFLICT' })
+
+    const afterDisable = await env.adminClient.getCapabilityStatus(auth.memberDeviceToken)
+    expect(afterDisable?.activeRevision.effectiveCapabilities.private.effective).toEqual(['web_fetch'])
+    expect(afterDisable?.activeRevision.effectiveCapabilities.private.masked).toEqual(['web_search'])
+
+    // 5. Activating stale pre-disable approval (rev-2) MUST stay masked!
+    await env.adminClient.activateApprovedRequest(auth.adminSessionToken, {
+      requestId: sub2.request.requestId,
+      includeCapabilityDetails: true,
+    })
+    const afterStaleAct = await env.adminClient.getCapabilityStatus(auth.memberDeviceToken)
+    expect(afterStaleAct?.activeRevision.revisionId).toBe(sub2.revision.revisionId)
+    expect(afterStaleAct?.activeRevision.effectiveCapabilities.private.effective).toEqual([])
+    expect(afterStaleAct?.activeRevision.effectiveCapabilities.private.masked).toEqual(['web_search'])
+
+    // 6. Rolling back to rev-1 MUST NOT unmask web_search!
+    await env.adminClient.rollbackRevision(auth.adminSessionToken, {
+      rollbackRequestId: 'rb-1',
+      targetRevisionId: sub1.revision.revisionId,
+      expectedActiveRevisionId: sub2.revision.revisionId,
+    })
+    const afterRollback = await env.adminClient.getCapabilityStatus(auth.memberDeviceToken)
+    expect(afterRollback?.activeRevision.effectiveCapabilities.private.effective).toEqual(['web_fetch'])
+    expect(afterRollback?.activeRevision.effectiveCapabilities.private.masked).toEqual(['web_search'])
+
+    // 7. Routine activation of a freshly approved revision WITHOUT explicit restore MUST stay masked!
+    const d3 = await deriveFor(3, { private: { search: true, fetch: true }, group: { search: false, fetch: false } })
+    const sub3 = await env.adminClient.submitPublicationRequest(auth.memberDeviceToken, {
+      submissionRequestId: 'sub-rev3-no-restore',
+      manifest: d3.manifest,
+      files: d3.files,
+      audienceScope: 'narrow',
+      includeCapabilityDetails: true,
+    })
+    expect(sub3.request.diffSummary.capabilityDiffs?.private.masked).toEqual(['web_search'])
+    await env.adminClient.decidePublicationRequest(auth.adminSessionToken, {
+      requestId: sub3.request.requestId,
+      decision: 'approve',
+      expectedCandidateRevisionId: sub3.request.candidateRevisionId,
+      expectedManifestDigest: sub3.request.manifestDigest,
+      expectedAudienceDigest: sub3.request.requestedAudienceDigest,
+      expectedAudienceScope: sub3.request.audienceScope,
+      autoActivate: true,
+      includeCapabilityDetails: true,
+    })
+    const afterRoutine = await env.adminClient.getCapabilityStatus(auth.memberDeviceToken)
+    expect(afterRoutine?.activeRevision.effectiveCapabilities.private.effective).toEqual(['web_fetch'])
+    expect(afterRoutine?.activeRevision.effectiveCapabilities.private.masked).toEqual(['web_search'])
+
+    // 8. Fresh revision WITH explicit restore approved strictly AFTER disabledAtSeq and activated restores web_search!
+    const d4 = await deriveFor(4, {
+      private: { search: true, fetch: true },
+      group: { search: false, fetch: false },
+      restore: { private: { search: true, fetch: false } },
+    })
+    const sub4 = await env.adminClient.submitPublicationRequest(auth.memberDeviceToken, {
+      submissionRequestId: 'sub-rev4-restore',
+      manifest: d4.manifest,
+      files: d4.files,
+      audienceScope: 'narrow',
+      includeCapabilityDetails: true,
+    })
+    expect(sub4.request.diffSummary.capabilityDiffs?.private.restoreRequested).toEqual(['web_search'])
+    await env.adminClient.decidePublicationRequest(auth.adminSessionToken, {
+      requestId: sub4.request.requestId,
+      decision: 'approve',
+      expectedCandidateRevisionId: sub4.request.candidateRevisionId,
+      expectedManifestDigest: sub4.request.manifestDigest,
+      expectedAudienceDigest: sub4.request.requestedAudienceDigest,
+      expectedAudienceScope: sub4.request.audienceScope,
+      autoActivate: true,
+      includeCapabilityDetails: true,
+    })
+    const afterRestore = await env.adminClient.getCapabilityStatus(auth.memberDeviceToken)
+    expect(afterRestore?.activeRevision.effectiveCapabilities.private.effective).toEqual(['web_search', 'web_fetch'])
+    expect(afterRestore?.activeRevision.effectiveCapabilities.private.masked).toEqual([])
+
+    // Verify old revision (rev-1) remains masked while new restored revision (rev-4) is unmasked!
+    const rev1Record = env.store.getRevision(sub1.revision.revisionId)!
+    const rev1Res = resolveEffectiveSeatCapabilities({
+      manifestVersion: rev1Record.manifest!.manifestVersion,
+      sourceKind: 'employee',
+      seat: rev1Record.manifest!.seats[0]!,
+      role: 'private',
+      audience: 'private',
+      disabledCapabilities: env.store.listDisabledCapabilities(EMPLOYEE_PROFILE.id),
+      revisionApprovedAtSeq: rev1Record.approvedAtSeq ?? null,
+    })
+    expect(rev1Res.effectiveWebCapabilities).toEqual(['web_fetch'])
+    expect(rev1Res.maskedWebCapabilities).toEqual(['web_search'])
+
+    // 9. Disablement persists across SQLite restart!
+    const sqlitePath = env.sqlitePath
+    const stateDir = env.stateDir
+    const publishRoot = env.publishRoot
+    const registerPath = env.registerPath
+    await env.close()
+
+    const ctx2 = new Context()
+    await ctx2.plugin(Storage)
+    const sqlite2 = new SqliteStorageBackend({ path: sqlitePath, journalMode: 'wal' })
+    const unreg2 = ctx2.storage.backend.register('sqlite:restart', sqlite2)
+    const facility2 = new DomainFacility(ctx2, { backend: 'sqlite:restart', routes: {} })
+    const restartedStore = await CloudDeploymentStore.open({
+      domain: await facility2.open(cloudDeploymentDomainSpec),
+      stateDirectory: stateDir,
+      publishRoot,
+      adminRegisterPath: registerPath,
+      organizationName: 'Phase A Org',
+      getInventory: () => createLinuxCapabilityInventory({
+        tenantId: 'tenant-phase-a',
+        authorizedProjects: ['proj-a'],
+        availableModelRoutes: [ROUTE],
+        provisionedModelCredentialRefs: ['cred-deepseek-prod'],
+        installedTools: ['ask_user_question', 'read', 'write', 'edit', 'web_search', 'web_fetch'],
+      }),
+      getWebReadiness: () => Promise.resolve(READY_WEB_READINESS),
+      initialSeed: { projectCode: 'proj-a', ingressEnabled: true },
+    })
+    cleanups.push(async () => {
+      await facility2.closeAll()
+      await sqlite2.close()
+      unreg2()
+      await ctx2.fiber.dispose()
+    })
+    expect(restartedStore.listDisabledCapabilities(EMPLOYEE_PROFILE.id)).toHaveLength(1)
+    expect(restartedStore.currentAuthorizationSeq()).toBeGreaterThanOrEqual(disabled1.authorizationSeq)
+  })
+
+  it('exercises enrolled-device CLI enrollment, inspect, validate, submit, status, and strict CLI role separation', async () => {
+    const root = await makeTempDir('dsh-phase-a-cli-')
+    const env = await openStandaloneStore({ root: join(root, 'srv') })
+    const auth = await setupAdminAndMember(env.store, env.adminClient, env.registerPath, 'tenant-phase-a')
+
+    // Create a separate invitation for the standalone CLI Ed25519 device.
+    const cliInvite = await env.adminClient.createInvitation(auth.adminSessionToken, {
+      intendedMemberId: 'cli-bot-1',
+      intendedDisplayName: 'Automation Bot',
+      authorizedProjects: ['proj-a'],
+    })
+    const cliStateDir = join(root, 'cli-state')
+    const cliCtx = new Context()
+    const cliConfig = cloudCliPluginConfigSchema.parse({ stateDir: cliStateDir })
+
+    // 1. Privileged verbs are rejected locally with exitCode 3 and CLI_ROLE_RESTRICTED.
+    for (const verb of ['approve', 'reject', 'activate', 'rollback', 'disable']) {
+      await expect(runCloudCliCommand(cliCtx, cliConfig, [verb])).rejects.toMatchObject({
+        exitCode: 3,
+        code: 'CLI_ROLE_RESTRICTED',
+      })
+    }
+
+    // 2. Enroll standalone Ed25519 device via invite-inspect -> enroll-claim -> Desktop admin confirm -> enroll-complete.
+    const inspectInviteRes = await runCloudCliCommand(cliCtx, cliConfig, [
+      'enroll-inspect',
+      '--endpoint', env.endpointUrl,
+      '--ca-file', env.cert.certPath,
+      '--cert-sha256', env.cert.sha256,
+      '--invite-code', cliInvite.inviteCode,
+    ])
+    expect(inspectInviteRes.exitCode).toBe(0)
+
+    const claimRes = await runCloudCliCommand(cliCtx, cliConfig, [
+      'enroll-claim',
+      '--endpoint', env.endpointUrl,
+      '--ca-file', env.cert.certPath,
+      '--cert-sha256', env.cert.sha256,
+      '--invite-code', cliInvite.inviteCode,
+      '--device-label', 'CI Runner CLI',
+    ])
+    expect(claimRes.exitCode).toBe(0)
+    const claimOut = claimRes.output as Record<string, string>
+    expect(JSON.stringify(claimOut)).not.toContain('BEGIN PRIVATE KEY')
+
+    await env.adminClient.confirmMemberEnrollment(auth.adminSessionToken, {
+      enrollmentId: claimOut.enrollmentId!,
+      verificationCode: claimOut.verificationCode!,
+    })
+
+    const completeRes = await runCloudCliCommand(cliCtx, cliConfig, ['enroll-complete'])
+    expect(completeRes.exitCode).toBe(0)
+    expect(JSON.stringify(completeRes.output)).not.toContain('dsh-dev.')
+
+    // 3. CLI inspect, validate, submit, and status succeed with member device token.
+    const cliInspect = await runCloudCliCommand(cliCtx, cliConfig, ['inspect'])
+    expect(cliInspect.exitCode).toBe(0)
+    expect((cliInspect.output as { capabilityStatus?: { version: number } }).capabilityStatus?.version).toBe(1)
+
+    const ws = join(root, 'cli-ws')
+    await mkdir(ws, { recursive: true })
+    await writeFile(join(ws, 'guidelines.md'), '# CLI Guidelines\n')
+    const derived = await deriveCloudReleaseFromLocalAuthoring({
+      source: { kind: 'employee', profile: EMPLOYEE_PROFILE },
+      tenantId: 'tenant-phase-a',
+      projectCode: 'proj-a',
+      workspaceDir: ws,
+      selectedRelativePaths: ['guidelines.md'],
+      groupReadablePaths: ['guidelines.md'],
+      guidelinesFile: 'guidelines.md',
+      defaultModelRoute: ROUTE,
+      defaultModelCredentialRef: 'cred-deepseek-prod',
+      inventory: env.store.capabilities(),
+      webReadiness: READY_WEB_READINESS,
+      webGrants: { private: { search: true, fetch: false }, group: { search: false, fetch: false } },
+    })
+    const manifestPath = join(root, 'candidate.json')
+    await writeFile(manifestPath, JSON.stringify(derived.manifest, null, 2))
+
+    const valRes = await runCloudCliCommand(cliCtx, cliConfig, ['validate', '--manifest', manifestPath])
+    expect(valRes.exitCode).toBe(0)
+
+    const subRes = await runCloudCliCommand(cliCtx, cliConfig, [
+      'submit',
+      '--manifest', manifestPath,
+      '--files-dir', ws,
+      '--audience-scope', 'narrow',
+      '--submission-id', 'cli-sub-1',
+    ])
+    expect(subRes.exitCode).toBe(0)
+    const subOut = subRes.output as { requestId: string; status: string }
+    expect(subOut.status).toBe('pending')
+
+    const statusRes = await runCloudCliCommand(cliCtx, cliConfig, ['status', '--request-id', subOut.requestId])
+    expect(statusRes.exitCode).toBe(0)
+    expect((statusRes.output as { request: { requestId: string; status: string } }).request.status).toBe('pending')
+
+    // 4. Desktop SSH-verified admin approves & activates the CLI-submitted draft!
+    const reqRecord = await env.adminClient.getPublicationRequest(auth.adminDeviceToken, subOut.requestId, {
+      includeCapabilityDetails: true,
+    })
+    await env.adminClient.decidePublicationRequest(auth.adminSessionToken, {
+      requestId: reqRecord.requestId,
+      decision: 'approve',
+      expectedCandidateRevisionId: reqRecord.candidateRevisionId,
+      expectedManifestDigest: reqRecord.manifestDigest,
+      expectedAudienceDigest: reqRecord.requestedAudienceDigest,
+      expectedAudienceScope: reqRecord.audienceScope,
+      autoActivate: true,
+      includeCapabilityDetails: true,
+    })
+    const afterStatus = await runCloudCliCommand(cliCtx, cliConfig, ['status', '--request-id', subOut.requestId])
+    expect((afterStatus.output as { request: { status: string } }).request.status).toBe('activated')
+  })
+
+  it('handles disposable v4 -> v5 upgrade, old-v4 fail-closed binary rollback, and explicit operator recovery preserving revocations', async () => {
+    const root = await makeTempDir('dsh-phase-a-rollback-')
+    const sqlitePath = join(root, 'tenant.sqlite')
+    const backupDir = join(root, 'backup-v4')
+    const restoredPath = join(root, 'restored-v4.sqlite')
+
+    // 1. Seed a real v4 SQLite store (units.version = 4).
+    const v4Spec = defineDomain({
+      name: CLOUD_DEPLOYMENT_DOMAIN_NAME,
+      version: 4,
+      compatibleVersions: [1, 2, 3],
+      tables: {
+        revisions: domainTable<string, Record<string, unknown>>(z.record(z.string(), z.unknown())),
+        org_devices: domainTable<string, Record<string, unknown>>(z.record(z.string(), z.unknown())),
+        org_members: domainTable<string, Record<string, unknown>>(z.record(z.string(), z.unknown())),
+        feishu_participants: domainTable<string, Record<string, unknown>>(z.record(z.string(), z.unknown())),
+        publication_requests: domainTable<string, Record<string, unknown>>(z.record(z.string(), z.unknown())),
+        pinned_deliveries: domainTable<string, Record<string, unknown>>(z.record(z.string(), z.unknown())),
+      },
+    })
+    const ctxV4 = new Context()
+    await ctxV4.plugin(Storage)
+    const dbV4 = new SqliteStorageBackend({ path: sqlitePath, journalMode: 'wal' })
+    const unregV4 = ctxV4.storage.backend.register('sqlite:v4', dbV4)
+    const facV4 = new DomainFacility(ctxV4, { backend: 'sqlite:v4', routes: {} })
+    const domV4 = await facV4.open(v4Spec)
+    await domV4.table('revisions').put('rev-0', { revisionId: 'rev-0', status: 'active' })
+    await domV4.table('org_devices').put('dev-1', { deviceId: 'dev-1', status: 'active', revokedAt: null })
+    await domV4.table('org_members').put('mem-1', { memberId: 'mem-1', status: 'active', removedAt: null })
+    await domV4.table('feishu_participants').put('grant-1', { grantId: 'grant-1', status: 'active', revokedAt: null })
+    await facV4.closeAll()
+    await dbV4.close()
+    unregV4()
+    await ctxV4.fiber.dispose()
+
+    // 2. Upgrade store to v5 WITH verified pre-upgrade backup.
+    const upgraded = await upgradeStoreWithVerifiedBackup({ sqlitePath, backupDir })
+    expect(upgraded.previousSchemaVersion).toBe(4)
+    expect(upgraded.newSchemaVersion).toBe(5)
+
+    // 3. Populate v5-specific tables and acknowledged revocations directly in the v5 store.
+    const rawV5 = new DatabaseSync(sqlitePath)
+    rawV5.exec(`
+      CREATE TABLE IF NOT EXISTS "u_${CLOUD_DEPLOYMENT_DOMAIN_NAME}_capability_disables" (key TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT;
+      CREATE TABLE IF NOT EXISTS "u_${CLOUD_DEPLOYMENT_DOMAIN_NAME}_capability_auth_state" (key TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT;
+      CREATE TABLE IF NOT EXISTS "u_${CLOUD_DEPLOYMENT_DOMAIN_NAME}_web_dispatch_audit" (key TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT;
+    `)
+    rawV5.prepare(`INSERT INTO "u_${CLOUD_DEPLOYMENT_DOMAIN_NAME}_capability_auth_state" (key, value) VALUES (?, ?)`).run(
+      'current',
+      JSON.stringify({ id: 'current', tenantId: 'tenant-a', authorizationSeq: 7, updatedAt: '2026-12-13T10:00:00Z' }),
+    )
+    rawV5.prepare(`INSERT INTO "u_${CLOUD_DEPLOYMENT_DOMAIN_NAME}_capability_disables" (key, value) VALUES (?, ?)`).run(
+      'emp-1:web_search:private',
+      JSON.stringify({
+        employeeId: 'emp-1',
+        capability: 'web_search',
+        audience: 'private',
+        disabledAtSeq: 7,
+        operationId: 'op-v5-disable',
+        disabledByMemberId: 'admin-1',
+        disabledAt: '2026-12-13T10:00:00Z',
+        reason: 'security stop',
+      }),
+    )
+    rawV5.prepare(`INSERT INTO "u_${CLOUD_DEPLOYMENT_DOMAIN_NAME}_revisions" (key, value) VALUES (?, ?)`).run(
+      'rev-1',
+      JSON.stringify({ revisionId: 'rev-1', status: 'active', revokedAt: '2026-12-13T10:01:00Z' }),
+    )
+    rawV5.prepare(`INSERT OR REPLACE INTO "u_${CLOUD_DEPLOYMENT_DOMAIN_NAME}_org_devices" (key, value) VALUES (?, ?)`).run(
+      'dev-1',
+      JSON.stringify({ deviceId: 'dev-1', status: 'revoked', revokedAt: '2026-12-13T10:02:00Z' }),
+    )
+    rawV5.prepare(`INSERT OR REPLACE INTO "u_${CLOUD_DEPLOYMENT_DOMAIN_NAME}_feishu_participants" (key, value) VALUES (?, ?)`).run(
+      'grant-1',
+      JSON.stringify({ grantId: 'grant-1', status: 'revoked', revokedAt: '2026-12-13T10:03:00Z' }),
+    )
+    rawV5.prepare(`INSERT INTO "u_${CLOUD_DEPLOYMENT_DOMAIN_NAME}_publication_requests" (key, value) VALUES (?, ?)`).run(
+      'req-v5-1',
+      JSON.stringify({ requestId: 'req-v5-1', status: 'activated' }),
+    )
+    rawV5.prepare(`INSERT INTO "u_${CLOUD_DEPLOYMENT_DOMAIN_NAME}_pinned_deliveries" (key, value) VALUES (?, ?)`).run(
+      'deliv-v5-1',
+      JSON.stringify({ deliveryKey: 'deliv-v5-1', revisionId: 'rev-1' }),
+    )
+    rawV5.prepare(`INSERT INTO "u_${CLOUD_DEPLOYMENT_DOMAIN_NAME}_web_dispatch_audit" (key, value) VALUES (?, ?)`).run(
+      '000000000001',
+      JSON.stringify({ seq: 1, employeeId: 'emp-1', capability: 'web_search', outcome: 'dispatched' }),
+    )
+    rawV5.close()
+
+    // 4. Old v4 binary MUST fail closed with `version-mismatch` on the v5 store!
+    const ctxOld = new Context()
+    await ctxOld.plugin(Storage)
+    const dbOld = new SqliteStorageBackend({ path: sqlitePath, journalMode: 'wal' })
+    const unregOld = ctxOld.storage.backend.register('sqlite:old-v4', dbOld)
+    const facOld = new DomainFacility(ctxOld, { backend: 'sqlite:old-v4', routes: {} })
+    await expect(facOld.open(v4Spec)).rejects.toMatchObject({ code: 'version-mismatch' })
+    await facOld.closeAll()
+    await dbOld.close()
+    unregOld()
+    await ctxOld.fiber.dispose()
+
+    // 5. Tampered backup fails closed with BACKUP_INTEGRITY_FAILED.
+    const badBackupDir = join(root, 'bad-backup')
+    await createVerifiedStoreBackup({ sqlitePath: join(backupDir, 'store-backup.sqlite'), backupDir: badBackupDir })
+    await writeFile(join(badBackupDir, 'store-backup.sqlite'), 'tampered')
+    await expect(recoverStoreForBinaryRollback({
+      backupDir: badBackupDir,
+      newerSqlitePath: sqlitePath,
+      outputSqlitePath: join(root, 'should-not-exist.sqlite'),
+      targetSchemaVersion: 4,
+    })).rejects.toMatchObject({ code: 'BACKUP_INTEGRITY_FAILED' })
+
+    // 6. Explicit operator recovery restores verified v4 backup, preserves ALL revocations, and reports newer records!
+    const recovered = await recoverStoreForBinaryRollback({
+      backupDir,
+      newerSqlitePath: sqlitePath,
+      outputSqlitePath: restoredPath,
+      targetSchemaVersion: 4,
+    })
+    expect(recovered.restoredSchemaVersion).toBe(4)
+    expect(recovered.preservedRevocations.highestAuthorizationSeq).toBe(7)
+    expect(recovered.preservedRevocations.capabilityDisables).toHaveLength(1)
+    expect(recovered.preservedRevocations.revokedRevisionIds).toEqual(['rev-1'])
+    expect(recovered.preservedRevocations.revokedDeviceIds).toEqual(['dev-1'])
+    expect(recovered.preservedRevocations.revokedParticipantGrantIds).toEqual(['grant-1'])
+    expect(recovered.reconciliation.newerRevisionIds).toEqual(['rev-1'])
+    expect(recovered.reconciliation.newerPublicationRequestIds).toEqual(['req-v5-1'])
+    expect(recovered.reconciliation.newerPinnedDeliveryKeys).toEqual(['deliv-v5-1'])
+    expect(recovered.reconciliation.newerWebDispatchAuditCount).toBe(1)
+
+    // Verify restored SQLite opens cleanly under old v4 binary AND preserves device & participant revocations!
+    const ctxRestored = new Context()
+    await ctxRestored.plugin(Storage)
+    const dbRestored = new SqliteStorageBackend({ path: restoredPath, journalMode: 'wal' })
+    const unregRestored = ctxRestored.storage.backend.register('sqlite:restored', dbRestored)
+    const facRestored = new DomainFacility(ctxRestored, { backend: 'sqlite:restored', routes: {} })
+    const domRestored = await facRestored.open(v4Spec)
+    expect(domRestored.table('org_devices').get('dev-1')?.status).toBe('revoked')
+    expect(domRestored.table('feishu_participants').get('grant-1')?.status).toBe('revoked')
+    await facRestored.closeAll()
+    await dbRestored.close()
+    unregRestored()
+    await ctxRestored.fiber.dispose()
+
+    // Verify carry-forward ledger digest is authentic on disk.
+    const ledgerText = await readFile(recovered.carryForwardLedgerPath, 'utf8')
+    expect(createHash('sha256').update(ledgerText, 'utf8').digest('hex')).toBe(recovered.carryForwardLedgerSha256)
+    expect(ledgerText).toContain('op-v5-disable')
+  })
+})
+
+describe('Phase A: Live runtime web adapter, provider spies, audience isolation, audit redaction, & reasoningEffort', () => {
+  it('enforces honest runtime inventory, explicit commands, provider spies, concurrent revocation, audienceScope, two-group isolation, redacted audit, and reasoningEffort', async () => {
+    const root = await makeTempDir('dsh-phase-a-runtime-')
+    const stateDir = join(root, 'state')
+    const sessionsDir = join(root, 'sessions')
+    const cwdDir = join(root, 'cwd')
+    const ws = join(root, 'ws')
+    const socketPath = join(root, 'tenant.sock')
+    await Promise.all([
+      mkdir(stateDir, { recursive: true, mode: 0o700 }),
+      mkdir(sessionsDir, { recursive: true }),
+      mkdir(cwdDir, { recursive: true, mode: 0o700 }),
+      mkdir(ws, { recursive: true }),
+    ])
+    await chmod(stateDir, 0o700)
+    await chmod(cwdDir, 0o700)
+    await writeFile(join(ws, 'guidelines.md'), '# Policy\nNo internal secrets in web queries.\n')
+
+    const cert = await generateSelfSignedCert(root)
+    const registerPath = join(root, 'admin-register.json')
+    await initAdminRegister({
+      registerPath,
+      tenantId: 'tenant-rt',
+      organizationName: 'Runtime Org',
+      firstAdmin: {
+        memberId: 'admin-1',
+        displayName: 'Host Admin',
+        sshPrincipal: 'admin-1@host',
+        authorizedProjects: ['proj-a'],
+      },
+      hostActor: 'it-root',
+    })
+
+    // Local HTTP fixture server for SSRF test (127.0.0.1 is non-public and MUST be blocked by HttpFetchProvider!).
+    const localHttp = createHttpServer((_req, res) => {
+      res.writeHead(200, { 'content-type': 'text/plain' })
+      res.end('INTERNAL_LOOPBACK_SECRET')
+    })
+    await new Promise<void>(resolve => localHttp.listen(0, '127.0.0.1', resolve))
+    const localAddr = localHttp.address() as { port: number }
+    cleanups.push(() => new Promise<void>((resolve) => { localHttp.close(() => { resolve() }) }))
+
+    // Scripted LLM adapter capturing observed tools, reasoningEffort, and executing scripted tool calls!
+    const observedCalls: Array<{
+      readonly prompt: string
+      readonly tools: readonly string[]
+      readonly reasoningEffort: string | undefined
+    }> = []
+    let nextScript: (turn: number, lastToolResults: readonly string[]) => Array<
+      | { readonly kind: 'text'; readonly text: string }
+      | { readonly kind: 'tool'; readonly id: string; readonly name: string; readonly args: Record<string, unknown> }
+    > = () => [{ kind: 'text', text: 'OK' }]
+
+    class ScriptedPhaseAAdapter extends LlmAdapter {
+      override resolveModel(provider: string, model: string): Promise<LlmResolvedModelInfo> {
+        if (model === 'deepseek-reasoner') {
+          return Promise.resolve({
+            provider,
+            id: model,
+            name: 'DeepSeek Reasoner',
+            reasoning: {
+              efforts: [
+                { id: ReasoningEffortId('low'), name: 'Low' },
+                { id: ReasoningEffortId('high'), name: 'High' },
+              ],
+              defaultEffort: ReasoningEffortId('low'),
+            },
+          })
+        }
+        return Promise.resolve({ provider, id: model, name: 'DeepSeek Flash' })
+      }
+
+      async *stream(config: GenerateOptions): AsyncIterable<StreamChunk> {
+        const userText = config.messages
+          .filter(m => m.role === 'user')
+          .flatMap(m => m.content.filter(b => b.type === 'text').map(b => b.text))
+          .join('\n')
+        const toolResults = config.messages
+          .filter(m => m.role === 'tool')
+          .flatMap(m => m.content.filter(b => b.type === 'text').map(b => b.text))
+        const turnIndex = config.messages.filter(m => m.role === 'assistant').length
+        observedCalls.push({
+          prompt: userText,
+          tools: (config.tools ?? []).map(t => t.name).sort(),
+          reasoningEffort: config.reasoningEffort,
+        })
+        const actions = nextScript(turnIndex, toolResults)
+        let idx = 0
+        let hadTool = false
+        for (const action of actions) {
+          if (action.kind === 'tool') {
+            hadTool = true
+            const callId = ToolCallId(action.id)
+            const argJson = JSON.stringify(action.args)
+            yield { type: 'block-start', index: idx, blockType: 'tool-call' }
+            yield { type: 'tool-call-delta', index: idx, id: callId, name: action.name, argumentsDelta: argJson }
+            yield { type: 'block-end', index: idx, block: { type: 'tool-call', id: callId, name: action.name, arguments: argJson } }
+          } else {
+            yield { type: 'block-start', index: idx, blockType: 'text' }
+            yield { type: 'text-delta', index: idx, text: action.text }
+            yield { type: 'block-end', index: idx, block: { type: 'text', text: action.text } }
+          }
+          idx += 1
+        }
+        yield { type: 'finish', reason: { kind: hadTool ? 'tool-calls' : 'stop' } }
+      }
+    }
+
+    const searchSpy = vi.fn(async (req: { readonly query: string; readonly originalQuestion?: string }) => ({
+      sources: [
+        { url: 'https://example.org/climate-2026', title: 'Climate 2026', snippet: 'Verified public summary.' },
+      ],
+      truncated: false,
+      queryEcho: req.query,
+    }))
+    const realHttpFetch = new HttpFetchProvider({
+      maxResponseBytes: 1_048_576,
+      maxBodyChars: 100_000,
+      timeoutMs: 10_000,
+      maxRedirects: 3,
+      userAgent: 'dsh-phase-a-test/1.0',
+    })
+    const fetchSpy = vi.fn(async (req: { readonly url: string }) => {
+      // Delegate loopback URLs to real HttpFetchProvider to prove SSRF denial!
+      if (req.url.startsWith('http://127.0.0.1:')) {
+        return realHttpFetch.fetch(req)
+      }
+      return {
+        url: req.url,
+        finalUrl: req.url,
+        statusCode: 200,
+        contentType: 'text/plain',
+        body: { kind: 'text' as const, content: 'PUBLIC_PAGE_CONTENT_OK' },
+        truncated: false,
+      }
+    })
+
+    const spySearchProvider: WebSearchProvider = {
+      id: 'deepseek-search-api',
+      available: () => true,
+      inspectReadiness: () => ({
+        configured: true,
+        credentialRequired: true,
+        credentialPresent: true,
+        credentialRef: 'DEEPSEEK_WEB_SEARCH_API_KEY',
+      }),
+      search: async (req) => {
+        const res = await searchSpy(req)
+        return { sources: res.sources, truncated: res.truncated }
+      },
+    }
+    const spyFetchProvider: WebFetchProvider = {
+      id: 'http',
+      available: () => true,
+      inspectReadiness: () => ({
+        configured: true,
+        credentialRequired: false,
+        credentialPresent: true,
+      }),
+      fetch: req => fetchSpy(req),
+    }
+
+    const ctx = new Context()
+    await mountAgentLoopTestDependencies(ctx)
+    registerPilotTools(ctx)
+    ctx.llm.registerAdapter(['deepseek-official'], new ScriptedPhaseAAdapter())
+    await ctx.plugin(JsonlSessionPersistence, { root: sessionsDir, compression: 'none' })
+    await ctx.plugin(AgentLoop, { agents: [] })
+    await ctx.plugin(Storage)
+    const routeSocketPath = join(root, 'ingress-route.sock')
+    const routeSqlite = new SqliteStorageBackend({ path: join(root, 'ingress-routes.sqlite'), journalMode: 'wal' })
+    const unregRoute = ctx.storage.backend.register('sqlite:rt-route', routeSqlite)
+    const routeFacility = new DomainFacility(ctx, { backend: 'sqlite:rt-route', routes: {} })
+    const routeStore = new IngressDeploymentRouteStore(await routeFacility.open(ingressDeploymentRouteDomainSpec))
+    await routeStore.ensureTenantSeed({ tenantId: 'tenant-rt', revisionId: 'rev-0', ingressEnabled: false })
+    const routeServer = new IngressRouteIpcServer(routeSocketPath, 'tenant-rt', routeStore)
+    await routeServer.listen()
+    cleanups.push(async () => {
+      await routeServer.close().catch(() => undefined)
+      await routeFacility.closeAll().catch(() => undefined)
+      await routeSqlite.close().catch(() => undefined)
+      unregRoute()
+    })
+    await ctx.plugin(WebRuntime, { searchProvider: 'deepseek-search-api', fetchProvider: 'http' })
+    await ctx.plugin(toolWeb, { search: true, fetch: true, searchMaxQueries: 1 })
+    ctx.web.registerSearchProvider(spySearchProvider)
+    ctx.web.registerFetchProvider(spyFetchProvider)
+    await ctx.plugin(runtimePlugin, {
+      tenantId: 'tenant-rt',
+      operatorIds: ['op-1'],
+      stateDirectory: stateDir,
+      cwd: cwdDir,
+      socketPath,
+      resident: true,
+      maxActiveDeliveries: 2,
+      modelSelection: ROUTE,
+      adminTls: {
+        host: '127.0.0.1',
+        port: 0,
+        certPath: cert.certPath,
+        keyPath: cert.keyPath,
+        adminRegisterPath: registerPath,
+        organizationName: 'Runtime Org',
+        authorizedProjects: ['proj-a'],
+        availableModelRoutes: [ROUTE, ROUTE_WITH_REASONING],
+        provisionedModelCredentialRefs: ['cred-deepseek-prod'],
+        ingressRouteSocketPath: routeSocketPath,
+      },
+    })
+    const addr = ctx.get('imAdminTlsAddress')!
+    const store = ctx.get('imCloudDeployment')!
+    const adminClient = new RemoteResidentAdminClient({
+      endpointUrl: `https://${addr.host}:${addr.port}`,
+      caCertPem: cert.certPem,
+      serverCertSha256: cert.sha256,
+    })
+    const ipc = new TenantIpcClient({
+      socketPath,
+      ingressId: 'test-ingress',
+      targetTenantId: 'tenant-rt',
+      workspaceId: cwdDir,
+    })
+    await ipc.connect()
+    cleanups.push(async () => {
+      await ipc.close().catch(() => undefined)
+      await ctx.fiber.dispose().catch(() => undefined)
+    })
+
+    // 1. Honest runtime inventory: pilot + ready web tools advertised; standing teams empty (no provisioner!).
+    const probed = await adminClient.probeCapabilities()
+    expect(probed.capabilities.installedTools).toEqual(expect.arrayContaining(['ask_user_question', 'read', 'write', 'edit', 'web_search', 'web_fetch']))
+    expect(probed.capabilities.supportedStandingTeams).toEqual([])
+
+    const auth = await setupAdminAndMember(store, adminClient, registerPath, 'tenant-rt')
+
+    // 2. Direct agentless web call MUST be denied by resident adapter with 0 provider calls!
+    await expect(ctx.web.search({ query: 'agentless leak' })).rejects.toMatchObject({ code: 'WEB_AUTHORIZATION_DENIED' })
+    await expect(ctx.web.fetch({ url: 'https://example.org' })).rejects.toMatchObject({ code: 'WEB_AUTHORIZATION_DENIED' })
+    expect(searchSpy).not.toHaveBeenCalled()
+    expect(fetchSpy).not.toHaveBeenCalled()
+
+    // 3. Publish and activate rev-1 (narrow scope with ALICE; private search+fetch, group OFF; model with reasoningEffort).
+    const derived = await deriveCloudReleaseFromLocalAuthoring({
+      source: { kind: 'employee', profile: EMPLOYEE_PROFILE },
+      tenantId: 'tenant-rt',
+      projectCode: 'proj-a',
+      workspaceDir: ws,
+      selectedRelativePaths: ['guidelines.md'],
+      groupReadablePaths: ['guidelines.md'],
+      guidelinesFile: 'guidelines.md',
+      defaultModelRoute: ROUTE_WITH_REASONING,
+      defaultModelCredentialRef: 'cred-deepseek-prod',
+      inventory: probed.capabilities,
+      webReadiness: (await adminClient.probeWebReadiness())!.webReadiness,
+      webGrants: { private: { search: true, fetch: true }, group: { search: false, fetch: false } },
+      desiredAudience: { dmMode: 'verified_grant_only', readers: [ALICE], approvers: [ALICE] },
+    })
+    const sub = await adminClient.submitPublicationRequest(auth.memberDeviceToken, {
+      submissionRequestId: 'sub-rt-1',
+      manifest: derived.manifest,
+      files: derived.files,
+      audienceScope: 'narrow',
+      includeCapabilityDetails: true,
+    })
+    await adminClient.decidePublicationRequest(auth.adminSessionToken, {
+      requestId: sub.request.requestId,
+      decision: 'approve',
+      expectedCandidateRevisionId: sub.request.candidateRevisionId,
+      expectedManifestDigest: sub.request.manifestDigest,
+      expectedAudienceDigest: sub.request.requestedAudienceDigest,
+      expectedAudienceScope: sub.request.audienceScope,
+      autoActivate: true,
+      enableIngress: true,
+      includeCapabilityDetails: true,
+    })
+    const activeGen = store.currentActiveState().generation
+
+    const waitDelivery = async (deliveryKey: string) => {
+      for (let i = 0; i < 80; i++) {
+        const res = await ipc.getDelivery(deliveryKey)
+        if (res.reconciliation.state !== 'admitted') return res.reconciliation
+        await new Promise(resolve => setTimeout(resolve, 25))
+      }
+      throw new Error(`Timed out waiting for ${deliveryKey}`)
+    }
+
+    // 4. Unauthorized sender (OUTSIDER, ingress binding alone, NO static TaskAuthority) MUST be rejected!
+    const outsiderKey = encodeIngressDeliveryKey({
+      provider: 'feishu', appId: ALICE.appId, tenantId: ALICE.tenantId, chatId: 'dm_outsider',
+      chatType: 'p2p', senderId: OUTSIDER.value, eventId: 'evt-outsider-1',
+    })
+    await expect(ipc.submitDelivery({
+      deliveryKey: outsiderKey,
+      requestId: randomUUID(),
+      operatorId: 'op-1',
+      prompt: '搜索公开网页：公开信息',
+      sessionId: null,
+      deploymentGeneration: activeGen,
+    })).rejects.toThrow()
+    expect(searchSpy).not.toHaveBeenCalled()
+
+    // 5. Unstructured prompt from ALICE: model tries web_search -> DENIED (0 provider calls),
+    //    prompt carries guidance, and reasoningEffort='high' is forwarded.
+    observedCalls.length = 0
+    nextScript = turn => (turn === 0
+      ? [{ kind: 'tool', id: 'call_unstruct', name: 'web_search', args: { queries: ['今日新闻'] } }]
+      : [{ kind: 'text', text: '请使用显式指令：搜索公开网页：<关键词>' }])
+    const unstructKey = encodeIngressDeliveryKey({
+      provider: 'feishu', appId: ALICE.appId, tenantId: ALICE.tenantId, chatId: 'dm_alice',
+      chatType: 'p2p', senderId: ALICE.value, eventId: 'evt-unstruct-1',
+    })
+    await ipc.submitDelivery({
+      deliveryKey: unstructKey,
+      requestId: randomUUID(),
+      operatorId: 'op-1',
+      prompt: '帮我查一下今天的新闻',
+      sessionId: null,
+      deploymentGeneration: activeGen,
+    })
+    const unstructDone = await waitDelivery(unstructKey)
+    expect(unstructDone.state).toBe('completed')
+    expect(searchSpy).not.toHaveBeenCalled()
+    expect(observedCalls[0]?.tools).toEqual(expect.arrayContaining(['web_search', 'web_fetch']))
+    expect(observedCalls[0]?.reasoningEffort).toBe('high')
+    expect(observedCalls[0]?.prompt).toContain('搜索公开网页：')
+
+    // 6. Permitted explicit search command + same-task search-result URL fetch succeeds, while changed query & unreturned URL are DENIED!
+    nextScript = (turn) => {
+      if (turn === 0) {
+        return [
+          { kind: 'tool', id: 'c_bad_query', name: 'web_search', args: { queries: ['篡改后的关键词'] } },
+          { kind: 'tool', id: 'c_ok_search', name: 'web_search', args: { queries: ['气候 2026'] } },
+        ]
+      }
+      if (turn === 1) {
+        return [
+          { kind: 'tool', id: 'c_bad_url', name: 'web_fetch', args: { url: 'https://evil.example/other' } },
+          { kind: 'tool', id: 'c_ok_url', name: 'web_fetch', args: { url: 'https://example.org/climate-2026' } },
+        ]
+      }
+      return [{ kind: 'text', text: '结论见 [Climate 2026](https://example.org/climate-2026)' }]
+    }
+    const searchKey = encodeIngressDeliveryKey({
+      provider: 'feishu', appId: ALICE.appId, tenantId: ALICE.tenantId, chatId: 'dm_alice',
+      chatType: 'p2p', senderId: ALICE.value, eventId: 'evt-search-ok-1',
+    })
+    await ipc.submitDelivery({
+      deliveryKey: searchKey,
+      requestId: randomUUID(),
+      operatorId: 'op-1',
+      prompt: '搜索公开网页：  气候   2026 ',
+      sessionId: null,
+      deploymentGeneration: activeGen,
+    })
+    const searchDone = await waitDelivery(searchKey)
+    expect(searchDone.state).toBe('completed')
+    expect(searchSpy).toHaveBeenCalledTimes(1)
+    expect(searchSpy).toHaveBeenCalledWith(expect.objectContaining({ query: '气候 2026' }))
+    expect(searchSpy.mock.calls[0]?.[0]?.originalQuestion).toBeUndefined()
+    expect(fetchSpy).toHaveBeenCalledTimes(1)
+    expect(fetchSpy).toHaveBeenCalledWith(expect.objectContaining({ url: 'https://example.org/climate-2026' }))
+
+    // Settle result with Feishu provider message ID and verify redacted web_dispatch_audit correlation!
+    await ipc.settleResult({
+      deliveryKey: searchKey,
+      outcome: 'confirmed',
+      messageId: 'om_feishu_receipt_123',
+      purpose: 'result',
+    })
+    const auditRows = store.listWebDispatchAudit()
+    expect(auditRows.length).toBeGreaterThanOrEqual(2)
+    const dispatchedSearch = auditRows.find(r => r.deliveryKey === searchKey && r.capability === 'web_search' && r.outcome === 'dispatched')
+    expect(dispatchedSearch).toBeDefined()
+    expect(dispatchedSearch?.employeeId).toBe(EMPLOYEE_PROFILE.id)
+    expect(dispatchedSearch?.revisionId).toBe(sub.revision.revisionId)
+    expect(dispatchedSearch?.destination).toBe('dm_alice')
+    expect(dispatchedSearch?.settlementStatus).toBe('sent')
+    expect(dispatchedSearch?.providerMessageId).toBe('om_feishu_receipt_123')
+    // Zero query, URL, prompt, or body leakage in audit records!
+    const serializedAudit = JSON.stringify(auditRows)
+    expect(serializedAudit).not.toContain('气候')
+    expect(serializedAudit).not.toContain('example.org')
+    expect(serializedAudit).not.toContain('PUBLIC_PAGE_CONTENT_OK')
+    expect(serializedAudit).not.toContain('篡改后的关键词')
+
+    // 7. Cross-task permit reuse attempt: Task 2 has no command permit and tries to fetch Task 1's returned URL -> DENIED (0 fetch calls)!
+    fetchSpy.mockClear()
+    nextScript = turn => (turn === 0
+      ? [{ kind: 'tool', id: 'c_reuse', name: 'web_fetch', args: { url: 'https://example.org/climate-2026' } }]
+      : [{ kind: 'text', text: '无法复用上一任务的网页许可' }])
+    const reuseKey = encodeIngressDeliveryKey({
+      provider: 'feishu', appId: ALICE.appId, tenantId: ALICE.tenantId, chatId: 'dm_alice',
+      chatType: 'p2p', senderId: ALICE.value, eventId: 'evt-reuse-deny',
+    })
+    await ipc.submitDelivery({
+      deliveryKey: reuseKey,
+      requestId: randomUUID(),
+      operatorId: 'op-1',
+      prompt: '把刚才那个网页再读一遍',
+      sessionId: null,
+      deploymentGeneration: activeGen,
+    })
+    await waitDelivery(reuseKey)
+    expect(fetchSpy).not.toHaveBeenCalled()
+
+    // 8. SSRF non-public loopback URL denied by real HttpFetchProvider!
+    nextScript = turn => (turn === 0
+      ? [{ kind: 'tool', id: 'c_ssrf', name: 'web_fetch', args: { url: `http://127.0.0.1:${localAddr.port}/secret` } }]
+      : [{ kind: 'text', text: '非公开地址已被拦截' }])
+    const ssrfKey = encodeIngressDeliveryKey({
+      provider: 'feishu', appId: ALICE.appId, tenantId: ALICE.tenantId, chatId: 'dm_alice',
+      chatType: 'p2p', senderId: ALICE.value, eventId: 'evt-ssrf',
+    })
+    await ipc.submitDelivery({
+      deliveryKey: ssrfKey,
+      requestId: randomUUID(),
+      operatorId: 'op-1',
+      prompt: `读取公开网页：http://127.0.0.1:${localAddr.port}/secret`,
+      sessionId: null,
+      deploymentGeneration: activeGen,
+    })
+    const ssrfDone = await waitDelivery(ssrfKey)
+    expect(ssrfDone.state).toBe('completed')
+    expect(ssrfDone.state === 'completed' ? ssrfDone.resultText : '').not.toContain('INTERNAL_LOOPBACK_SECRET')
+
+    // 9. Mid-flight revocation during provider call suppresses result reuse and final delivery!
+    let triggerDisableInFlight = true
+    searchSpy.mockImplementationOnce(async (req) => {
+      if (triggerDisableInFlight) {
+        triggerDisableInFlight = false
+        await adminClient.disableEmployeeCapability(auth.adminSessionToken, {
+          employeeId: EMPLOYEE_PROFILE.id,
+          capability: 'web_search',
+          audience: 'private',
+          expectedAuthorizationSeq: store.currentAuthorizationSeq(),
+          operationId: 'op-inflight-revoke',
+          reason: 'mid-flight revoke',
+        })
+      }
+      return {
+        sources: [{ url: 'https://example.org/revoked-result', title: 'Revoked', snippet: 'Should be suppressed' }],
+        truncated: false,
+        queryEcho: req.query,
+      }
+    })
+    nextScript = turn => (turn === 0
+      ? [{ kind: 'tool', id: 'c_inflight', name: 'web_search', args: { queries: ['实时中断测试'] } }]
+      : [{ kind: 'text', text: '不应该被投递的回复' }])
+    const inflightKey = encodeIngressDeliveryKey({
+      provider: 'feishu', appId: ALICE.appId, tenantId: ALICE.tenantId, chatId: 'dm_alice',
+      chatType: 'p2p', senderId: ALICE.value, eventId: 'evt-inflight-revoke',
+    })
+    await ipc.submitDelivery({
+      deliveryKey: inflightKey,
+      requestId: randomUUID(),
+      operatorId: 'op-1',
+      prompt: '搜索公开网页：实时中断测试',
+      sessionId: null,
+      deploymentGeneration: activeGen,
+    })
+    const inflightDone = await waitDelivery(inflightKey)
+    expect(inflightDone.state).toBe('failed')
+    expect(store.listWebDispatchAudit().some(r => r.deliveryKey === inflightKey && r.outcome === 'suppressed_after_revocation')).toBe(true)
+    const authRes = await ipc.authorizeResult({ deliveryKey: inflightKey, sessionId: null })
+    expect(authRes.decision).toBe('deny')
+
+    // 10. Same-person two-group isolation check: ALICE in Group G1 vs Group G2 (with group web_fetch granted on rev-2).
+    const derivedGroup = await deriveCloudReleaseFromLocalAuthoring({
+      source: { kind: 'employee', profile: { ...EMPLOYEE_PROFILE, revision: 2 } },
+      tenantId: 'tenant-rt',
+      projectCode: 'proj-a',
+      workspaceDir: ws,
+      selectedRelativePaths: ['guidelines.md'],
+      groupReadablePaths: ['guidelines.md'],
+      guidelinesFile: 'guidelines.md',
+      defaultModelRoute: ROUTE,
+      defaultModelCredentialRef: 'cred-deepseek-prod',
+      inventory: probed.capabilities,
+      webReadiness: (await adminClient.probeWebReadiness())!.webReadiness,
+      webGrants: { private: { search: false, fetch: true }, group: { search: false, fetch: true } },
+      desiredAudience: {
+        dmMode: 'verified_grant_only',
+        groupReadable: true,
+        groupDeliveryPolicy: 'dm_only',
+        readers: [ALICE, BOB],
+        approvers: [ALICE],
+      },
+    })
+    const subGroup = await adminClient.submitPublicationRequest(auth.memberDeviceToken, {
+      submissionRequestId: 'sub-rt-group',
+      manifest: derivedGroup.manifest,
+      files: derivedGroup.files,
+      audienceScope: 'narrow',
+      includeCapabilityDetails: true,
+    })
+    await adminClient.decidePublicationRequest(auth.adminSessionToken, {
+      requestId: subGroup.request.requestId,
+      decision: 'approve',
+      expectedCandidateRevisionId: subGroup.request.candidateRevisionId,
+      expectedManifestDigest: subGroup.request.manifestDigest,
+      expectedAudienceDigest: subGroup.request.requestedAudienceDigest,
+      expectedAudienceScope: subGroup.request.audienceScope,
+      autoActivate: true,
+      enableIngress: true,
+      includeCapabilityDetails: true,
+    })
+    const groupGen = store.currentActiveState().generation
+    // Bind Group G1 ONLY (Group G2 is NOT bound!).
+    const beginBind = await adminClient.beginGroupBinding(auth.adminSessionToken, {
+      appId: ALICE.appId,
+      projectCode: 'proj-a',
+      targetRevisionId: subGroup.revision.revisionId,
+      authorizedSender: ALICE,
+    })
+    const captured = await store.consumeGroupBindingChallenge({
+      appId: ALICE.appId,
+      tenantId: ALICE.tenantId,
+      chatId: 'oc_group_1',
+      chatType: 'group',
+      sender: ALICE,
+      botMentioned: true,
+      text: beginBind.code,
+      eventId: 'evt-bind-g1',
+    })
+    expect(captured.matched).toBe(true)
+    await adminClient.confirmGroupBinding(auth.adminSessionToken, {
+      challengeId: beginBind.challenge.challengeId,
+      botOpenId: 'ou_bot_1',
+      recipientPolicy: 'group_reply',
+      groupReadable: true,
+      approvers: [ALICE],
+    })
+    const boundGen = store.currentActiveState().generation
+    expect(boundGen).toBeGreaterThan(groupGen)
+
+    // Same person ALICE in bound Group G1 succeeds; ALICE in unbound Group G2 is REJECTED (zero cross-group bleed!).
+    fetchSpy.mockClear()
+    nextScript = turn => (turn === 0
+      ? [{ kind: 'tool', id: 'c_grp_fetch', name: 'web_fetch', args: { url: 'https://example.org/group-brief' } }]
+      : [{ kind: 'text', text: '群内公开简报已完成' }])
+    const g1Key = encodeIngressDeliveryKey({
+      provider: 'feishu', appId: ALICE.appId, tenantId: ALICE.tenantId, chatId: 'oc_group_1',
+      chatType: 'group', senderFamily: ALICE.family, senderId: ALICE.value, eventId: 'evt-g1-1',
+    })
+    await ipc.submitDelivery({
+      deliveryKey: g1Key,
+      requestId: randomUUID(),
+      operatorId: 'op-1',
+      prompt: '读取公开网页：https://example.org/group-brief',
+      sessionId: null,
+      deploymentGeneration: boundGen,
+      groupAudience: {
+        observedAt: new Date().toISOString(),
+        complete: true,
+        members: [personKey(ALICE)],
+      },
+    })
+    const g1Done = await waitDelivery(g1Key)
+    expect(g1Done.state).toBe('completed')
+    expect(fetchSpy).toHaveBeenCalledTimes(1)
+
+    const g2Key = encodeIngressDeliveryKey({
+      provider: 'feishu', appId: ALICE.appId, tenantId: ALICE.tenantId, chatId: 'oc_group_2',
+      chatType: 'group', senderFamily: ALICE.family, senderId: ALICE.value, eventId: 'evt-g2-1',
+    })
+    await expect(ipc.submitDelivery({
+      deliveryKey: g2Key,
+      requestId: randomUUID(),
+      operatorId: 'op-1',
+      prompt: '读取公开网页：https://example.org/group-brief',
+      sessionId: null,
+      deploymentGeneration: boundGen,
+      conversationHistory: [{ deliveryKey: g1Key, question: 'g1', reply: '群内公开简报已完成' }],
+      groupAudience: {
+        observedAt: new Date().toISOString(),
+        complete: true,
+        members: [personKey(ALICE)],
+      },
+    })).rejects.toThrow()
+    expect(fetchSpy).toHaveBeenCalledTimes(1)
+  }, 60_000)
+})

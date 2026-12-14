@@ -12,6 +12,168 @@ import { z } from 'zod'
 /** Supported Feishu identifier families for verified platform persons. */
 export const cloudIdentifierFamilySchema = z.enum(['open_id', 'user_id', 'union_id'])
 
+/** Closed optional public web capability identifiers in Phase A. */
+export const optionalWebCapabilityClientSchema = z.enum(['web_search', 'web_fetch'])
+
+/** Optional public web capability name. */
+export type OptionalWebCapabilityClient = z.infer<typeof optionalWebCapabilityClientSchema>
+
+/** Closed audience scope for per-audience web grants and disablement. */
+export const capabilityAudienceClientSchema = z.enum(['private', 'group'])
+
+/** Delivery audience targeted by web grants or immediate disablement. */
+export type CapabilityAudienceClient = z.infer<typeof capabilityAudienceClientSchema>
+
+/** Independent web search and fetch toggles for one delivery audience. */
+export const cloudWebAudienceGrantsClientSchema = z.object({
+  search: z.boolean(),
+  fetch: z.boolean(),
+}).strict()
+
+/** Per-audience web grant toggles. */
+export type CloudWebAudienceGrantsClient = z.infer<typeof cloudWebAudienceGrantsClientSchema>
+
+/** Explicit restoration flags for previously disabled capabilities on a freshly submitted revision. */
+export const cloudSeatWebRestoreClientSchema = z.object({
+  private: cloudWebAudienceGrantsClientSchema.optional(),
+  group: cloudWebAudienceGrantsClientSchema.optional(),
+}).strict()
+
+/** Explicit manifest v3 per-seat optional web grants with independent private and group switches. */
+export const cloudSeatWebGrantsClientSchema = z.object({
+  private: cloudWebAudienceGrantsClientSchema,
+  group: cloudWebAudienceGrantsClientSchema,
+  restore: cloudSeatWebRestoreClientSchema.optional(),
+}).strict()
+
+/** Per-seat optional web grant declaration. */
+export type CloudSeatWebGrantsClient = z.infer<typeof cloudSeatWebGrantsClientSchema>
+
+/** Non-secret record of the last live authenticated web provider probe. */
+export const cloudWebProviderProbeClientSchema = z.object({
+  ok: z.boolean(),
+  checkedAt: z.string().min(1),
+  providerId: z.string().min(1),
+  code: z.string().min(1).nullable(),
+}).strict()
+
+/** Last recorded live probe status (kept separate from local credential presence). */
+export type CloudWebProviderProbeClient = z.infer<typeof cloudWebProviderProbeClientSchema>
+
+/** Non-secret runtime readiness state for one optional web capability. */
+export const cloudWebCapabilityReadinessClientSchema = z.object({
+  capability: z.enum(['search', 'fetch']),
+  toolRegistered: z.boolean(),
+  ready: z.boolean(),
+  providerId: z.string().min(1).nullable(),
+  configuredProviderId: z.string().min(1).nullable(),
+  registered: z.boolean(),
+  configured: z.boolean(),
+  credentialRequired: z.boolean(),
+  credentialPresent: z.boolean(),
+  credentialRef: z.string().min(1).nullable(),
+  code: z.string().min(1).nullable(),
+  reason: z.string().nullable(),
+  lastProbe: cloudWebProviderProbeClientSchema.nullable(),
+}).strict()
+
+/** Non-secret readiness status for search or fetch on the Linux resident. */
+export type CloudWebCapabilityReadinessClient = z.infer<typeof cloudWebCapabilityReadinessClientSchema>
+
+/** Combined non-secret search and fetch readiness reported by the Linux resident. */
+export const cloudWebReadinessSnapshotClientSchema = z.object({
+  search: cloudWebCapabilityReadinessClientSchema,
+  fetch: cloudWebCapabilityReadinessClientSchema,
+  groupWebGrantsSupported: z.boolean(),
+}).strict()
+
+/** Browser-safe snapshot of Linux public web runtime readiness. */
+export type CloudWebReadinessSnapshotClient = z.infer<typeof cloudWebReadinessSnapshotClientSchema>
+
+/** Durable immediate capability disablement record for one employee, capability, and audience. */
+export const capabilityDisableStateClientSchema = z.object({
+  employeeId: z.string().min(1),
+  capability: optionalWebCapabilityClientSchema,
+  audience: capabilityAudienceClientSchema,
+  disabledAtSeq: z.number().int().nonnegative(),
+  operationId: z.string().min(1),
+  disabledByMemberId: z.string().min(1),
+  disabledAt: z.string().min(1),
+  reason: z.string().nullable(),
+}).strict()
+
+/** Active capability disablement entry returned by Linux. */
+export type CapabilityDisableStateClient = z.infer<typeof capabilityDisableStateClientSchema>
+
+const cloudAudienceEffectiveCapabilitiesClientSchema = z.object({
+  requested: z.array(optionalWebCapabilityClientSchema),
+  effective: z.array(optionalWebCapabilityClientSchema),
+  masked: z.array(optionalWebCapabilityClientSchema),
+  unavailable: z.array(optionalWebCapabilityClientSchema),
+  restoreRequested: z.array(optionalWebCapabilityClientSchema),
+}).strict()
+
+/** Authenticated live web readiness, active revision effective capabilities, and disablements. */
+export const cloudCapabilityStatusClientSchema = z.object({
+  version: z.literal(1),
+  tenantId: z.string().min(1),
+  authorizationSeq: z.number().int().nonnegative(),
+  webReadiness: cloudWebReadinessSnapshotClientSchema,
+  activeRevision: z.object({
+    revisionId: z.string().min(1),
+    generation: z.number().int().nonnegative(),
+    sourceKind: z.enum(['employee', 'standing_team']).nullable(),
+    targetId: z.string().min(1).nullable(),
+    targetName: z.string().min(1).nullable(),
+    approvedAtSeq: z.number().int().nonnegative().nullable(),
+    audienceScope: z.enum(['narrow', 'project_members', 'organization_wide']).nullable(),
+    effectiveCapabilities: z.object({
+      private: cloudAudienceEffectiveCapabilitiesClientSchema,
+      group: cloudAudienceEffectiveCapabilitiesClientSchema,
+    }).strict(),
+  }).strict(),
+  disabledCapabilities: z.array(capabilityDisableStateClientSchema),
+}).strict()
+
+/** Browser-safe live capability status snapshot from `/v1/org/capabilities/status`. */
+export type CloudCapabilityStatusClient = z.infer<typeof cloudCapabilityStatusClientSchema>
+
+/** Recorded result of `POST /v1/admin/deployments/capabilities/disable`. */
+export const disableEmployeeCapabilityResultClientSchema = z.object({
+  alreadyApplied: z.boolean(),
+  idempotentReplay: z.boolean(),
+  authorizationSeq: z.number().int().nonnegative(),
+  record: capabilityDisableStateClientSchema,
+}).strict()
+
+/** Parsed immediate capability disablement outcome. */
+export type DisableEmployeeCapabilityResultClient = z.infer<typeof disableEmployeeCapabilityResultClientSchema>
+
+/** Per-audience effective capability diff shown in the Desktop approval inbox. */
+export const cloudAudienceCapabilityDiffClientSchema = z.object({
+  audience: capabilityAudienceClientSchema,
+  previousEffective: z.array(optionalWebCapabilityClientSchema),
+  requested: z.array(optionalWebCapabilityClientSchema),
+  available: z.array(optionalWebCapabilityClientSchema),
+  effective: z.array(optionalWebCapabilityClientSchema),
+  added: z.array(optionalWebCapabilityClientSchema),
+  removed: z.array(optionalWebCapabilityClientSchema),
+  masked: z.array(optionalWebCapabilityClientSchema),
+  restoreRequested: z.array(optionalWebCapabilityClientSchema),
+}).strict()
+
+/** Per-audience effective capability diff. */
+export type CloudAudienceCapabilityDiffClient = z.infer<typeof cloudAudienceCapabilityDiffClientSchema>
+
+/** Private and group effective capability diffs attached to reviewed publication requests. */
+export const cloudPublicationCapabilityDiffsClientSchema = z.object({
+  private: cloudAudienceCapabilityDiffClientSchema,
+  group: cloudAudienceCapabilityDiffClientSchema,
+}).strict()
+
+/** Private and group capability diff pair. */
+export type CloudPublicationCapabilityDiffsClient = z.infer<typeof cloudPublicationCapabilityDiffsClientSchema>
+
 /** Portable model route reference selected on a seat or advertised by Linux. */
 export const cloudModelRouteClientSchema = z.object({
   provider: z.string().trim().min(1).max(128),
@@ -211,6 +373,7 @@ export const cloudReleaseManifestClientSchema = z.object({
     modelCredentialRef: z.string(),
     requiredTools: z.array(z.string()),
     requiredSkills: z.array(cloudSkillRequirementClientSchema),
+    webGrants: cloudSeatWebGrantsClientSchema.optional(),
     disallowedTools: z.array(z.string()).optional(),
     allowTerminal: z.boolean().optional(),
     declaredPaths: z.array(z.string()).optional(),
@@ -284,6 +447,7 @@ export const cloudPreflightInputSchema = z.object({
   defaultModelCredentialRef: z.string().max(512),
   extraRequiredSkills: z.array(cloudSkillRequirementClientSchema).max(64).optional(),
   stripLocalOnlyCapabilities: z.boolean().optional(),
+  webGrants: cloudSeatWebGrantsClientSchema.optional(),
   seatOverrides: z.record(z.string().min(1), seatPublishOverrideInputSchema).optional(),
   desiredAudience: z.object({
     dmMode: z.enum(['verified_grant_only', 'disabled']).optional(),
@@ -346,6 +510,8 @@ export const cloudDeploymentRevisionClientSchema = z.object({
   rolledBackAt: z.iso.datetime().nullable().optional(),
   sourceRequestId: z.string().nullable().optional(),
   audienceScope: z.enum(['narrow', 'project_members', 'organization_wide']).optional(),
+  approvedAtSeq: z.number().int().nonnegative().nullable().optional(),
+  revokedAt: z.iso.datetime().nullable().optional(),
 }).strict()
 
 const cloudGroupRecipientPolicySchema = z.enum(['dm_only', 'group_notice_and_dm', 'approved_snapshot_to_group', 'group_reply'])
@@ -977,6 +1143,7 @@ export const cloudPublicationDiffSummaryClientSchema = z.object({
   audienceChanged: z.boolean(),
   previousAudienceSummary: z.string(),
   requestedAudienceSummary: z.string(),
+  capabilityDiffs: cloudPublicationCapabilityDiffsClientSchema.optional(),
 }).strict()
 
 /** Server-backed publication request record displayed in Desktop inbox and lookup views. */
@@ -1021,6 +1188,7 @@ export const cloudPublicationRequestClientSchema = z.object({
     boundManifestDigest: z.string().regex(/^[0-9a-f]{64}$/),
     boundAudienceDigest: z.string().regex(/^[0-9a-f]{64}$/),
     boundAudienceScope: cloudAudienceScopeSchema,
+    approvedAtSeq: z.number().int().nonnegative().nullable().optional(),
   }).strict().nullable(),
   activation: z.object({
     activationRequestId: z.string().min(1),

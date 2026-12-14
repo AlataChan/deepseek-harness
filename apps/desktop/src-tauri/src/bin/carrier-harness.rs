@@ -231,6 +231,13 @@ fn dispatch(
                 Err(error) => reply_err(out, request.id, error),
             };
         }
+        "admin_broker_cloud_web_search" => {
+            let args = serde_json::from_value(request.args).map_err(|e| e.to_string())?;
+            return match broker.cloud_web_search(args) {
+                Ok(value) => reply_ok(out, request.id, value),
+                Err(error) => reply_err(out, request.id, error),
+            };
+        }
         "admin_broker_cloud_feishu" => {
             let args = serde_json::from_value(request.args).map_err(|e| e.to_string())?;
             return match broker.cloud_feishu(args) {

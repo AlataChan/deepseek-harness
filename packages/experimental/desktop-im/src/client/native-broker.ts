@@ -9,7 +9,11 @@
  */
 
 import { z } from 'zod'
-import { residentAdminEndpointUrlClientSchema, residentAdminSha256ClientSchema } from '../cloud-publish-schema.ts'
+import {
+  cloudWebProviderProbeClientSchema,
+  residentAdminEndpointUrlClientSchema,
+  residentAdminSha256ClientSchema,
+} from '../cloud-publish-schema.ts'
 
 /** Platform isolation capability status returned by the native Rust broker. */
 export const adminIsolationStatusSchema = z.object({
@@ -87,6 +91,7 @@ export interface AdminConfirmationSpecClient {
     | 'reject_publication'
     | 'activate_revision'
     | 'rollback_revision'
+    | 'disable_employee_capability'
     | 'revoke_member'
     | 'revoke_device'
     | 'confirm_group_binding'
@@ -179,6 +184,23 @@ export interface CloudModelAction {
   readonly action: 'configure' | 'test'
   readonly model: string
 }
+
+/** Non-secret inputs for inspecting, testing, configuring, or rotating the Linux web search key. */
+export interface CloudWebSearchAction {
+  readonly connection: SavedLinuxConnection
+  readonly action: 'status' | 'test' | 'configure' | 'rotate'
+}
+
+/** Redacted receipt returned by the native broker for Linux web search credential actions. */
+export const cloudWebSearchStatusResultSchema = z.object({
+  providerId: z.literal('deepseek-search-api'),
+  credentialPresent: z.boolean(),
+  tested: z.boolean(),
+  lastProbe: cloudWebProviderProbeClientSchema.nullable(),
+}).strict()
+
+/** Parsed redacted web search credential status from the native broker. */
+export type CloudWebSearchStatusClient = z.infer<typeof cloudWebSearchStatusResultSchema>
 
 /** Explicit transport and trust state of a saved Linux connection. */
 export const savedLinuxConnectionStateSchema = z.enum([
@@ -288,6 +310,7 @@ export type LinuxEnrollment = z.infer<typeof nativeEnrollmentSchema>
 /** Browser-safe client interface to the OS-isolated native administrator broker. */
 export interface NativeAdminBrokerClient {
   cloudModel(this: void, args: CloudModelAction): Promise<void>
+  cloudWebSearch(this: void, args: CloudWebSearchAction): Promise<CloudWebSearchStatusClient>
   cloudFeishu(this: void, args: CloudFeishuAction): Promise<CloudFeishuStatusClient>
   cloudDingTalk(this: void, args: CloudDingTalkAction): Promise<CloudDingTalkStatusClient>
   savedLinuxStatus(this: void, args?: SavedLinuxStatusInput): Promise<SavedLinuxConnectionStatusClient | null>
@@ -363,6 +386,7 @@ export interface NativeAdminBrokerClient {
 
 interface RawWindowAdminBroker {
   cloudModel(args: CloudModelAction): Promise<unknown>
+  cloudWebSearch(args: CloudWebSearchAction): Promise<unknown>
   cloudFeishu(args: CloudFeishuAction): Promise<unknown>
   cloudDingTalk(args: CloudDingTalkAction): Promise<unknown>
   savedLinuxStatus(args: Record<string, unknown>): Promise<unknown>
@@ -417,6 +441,11 @@ export function createWindowNativeAdminBroker(): NativeAdminBrokerClient {
       const raw = getRawWindowBroker()
       if (!raw) throw unavailableError()
       z.object({ tested: z.literal(true), model: z.literal(args.model) }).parse(await raw.cloudModel(args))
+    },
+    cloudWebSearch: async (args) => {
+      const raw = getRawWindowBroker()
+      if (!raw) throw unavailableError()
+      return cloudWebSearchStatusResultSchema.parse(await raw.cloudWebSearch(args))
     },
     cloudFeishu: async (args) => {
       const raw = getRawWindowBroker()

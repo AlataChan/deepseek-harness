@@ -78,4 +78,25 @@ describe('DeepSeek Fetch API', () => {
       await expect(ctx.web.search({ query: 'q' })).rejects.toMatchObject({ code: 'WEB_PROVIDER_CONFIGURED_MISSING' })
     } finally { await ctx.fiber.dispose() }
   })
+  it('inspects non-network fetch readiness without calling fetch', async () => {
+    const fetchMock = vi.fn()
+    vi.stubGlobal('fetch', fetchMock)
+    expect(await fetchProvider({ ...options, apiKey: 'ds-key' }).inspectReadiness()).toMatchObject({
+      configured: true,
+      credentialRequired: true,
+      credentialPresent: true,
+      credentialRef: 'DEEPSEEK_API_KEY',
+    })
+    expect(await fetchProvider({ baseURL: options.baseURL, resolveApiKey: async () => undefined }).inspectReadiness()).toMatchObject({
+      configured: true,
+      credentialRequired: true,
+      credentialPresent: false,
+    })
+    expect(await fetchProvider({ ...options, baseURL: 'bad-url' }).inspectReadiness()).toMatchObject({
+      configured: false,
+      credentialRequired: true,
+      credentialPresent: false,
+    })
+    expect(fetchMock).not.toHaveBeenCalled()
+  })
 })

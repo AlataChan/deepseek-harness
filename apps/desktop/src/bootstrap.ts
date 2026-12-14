@@ -122,6 +122,8 @@ export interface DesktopAdminBrokerBridge {
   discoverLinux(args: Record<string, unknown>): Promise<unknown>
   /** Test or configure the cloud resident LLM model via native secure input. */
   cloudModel(args: Record<string, unknown>): Promise<unknown>
+  /** Inspect, test, configure, or rotate the cloud resident web search credential via native secure input. */
+  cloudWebSearch(args: Record<string, unknown>): Promise<unknown>
   /** Test, configure, or rotate the cloud Feishu ingress service via native secure input. */
   cloudFeishu(args: Record<string, unknown>): Promise<unknown>
   /** Test or configure the Linux DingTalk Stream listener via native secure input. */
@@ -545,6 +547,7 @@ async function finishDesktopClient(
     pickBootstrapIdentity: () => options.port.invoke('admin_broker_pick_bootstrap_identity'),
     discoverLinux: (args: Record<string, unknown>) => options.port.invoke('admin_broker_discover_linux', { args }),
     cloudModel: args => options.port.invoke('admin_broker_cloud_model', { args }),
+    cloudWebSearch: args => options.port.invoke('admin_broker_cloud_web_search', { args }),
     cloudFeishu: args => options.port.invoke('admin_broker_cloud_feishu', { args }),
     cloudDingTalk: args => options.port.invoke('admin_broker_cloud_dingtalk', { args }),
     savedLinuxStatus: args => options.port.invoke('admin_broker_saved_linux_status', { args }),

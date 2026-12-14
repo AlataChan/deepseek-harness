@@ -31,14 +31,117 @@ import {
 /** Current wire protocol version for desktop-to-Linux cloud publishing. */
 export const CLOUD_PUBLISH_PROTOCOL_VERSION = 1
 
-/** Current release manifest format version. */
+/** Current release manifest format version for v1/v2 prompt-only releases. */
 export const CLOUD_RELEASE_MANIFEST_VERSION = 2
+
+/** Negotiated manifest successor version carrying explicit per-seat optional web grants. */
+export const CLOUD_RELEASE_MANIFEST_V3 = 3
 
 /** Protocol versions supported by this build. */
 export const SUPPORTED_CLOUD_PUBLISH_PROTOCOL_VERSIONS = [CLOUD_PUBLISH_PROTOCOL_VERSION] as const
 
 /** Manifest versions supported by this build. */
-export const SUPPORTED_CLOUD_RELEASE_MANIFEST_VERSIONS = [1, CLOUD_RELEASE_MANIFEST_VERSION] as const
+export const SUPPORTED_CLOUD_RELEASE_MANIFEST_VERSIONS = [
+  1,
+  CLOUD_RELEASE_MANIFEST_VERSION,
+  CLOUD_RELEASE_MANIFEST_V3,
+] as const
+
+/** Closed set of Phase A optional public web tool identifiers. */
+export const OPTIONAL_WEB_CAPABILITIES = ['web_search', 'web_fetch'] as const
+
+/** One Phase A optional public web capability tool name. */
+export const optionalWebCapabilitySchema = z.enum(OPTIONAL_WEB_CAPABILITIES)
+
+/** One Phase A optional public web capability tool name. */
+export type OptionalWebCapability = z.infer<typeof optionalWebCapabilitySchema>
+
+/** Closed audience scope for per-audience capability grants and live disablement. */
+export const capabilityAudienceSchema = z.enum(['private', 'group'])
+
+/** Audience dimension for per-audience capability grants and live disablement. */
+export type CapabilityAudience = z.infer<typeof capabilityAudienceSchema>
+
+/** Explicit per-audience public web grants; missing or omitted flags mean zero additional tools. */
+export const cloudWebAudienceGrantsSchema = z.object({
+  search: z.boolean().default(false),
+  fetch: z.boolean().default(false),
+}).strict()
+
+/** Per-audience public web grant flags. */
+export type CloudWebAudienceGrants = z.infer<typeof cloudWebAudienceGrantsSchema>
+
+/** Explicit restoration flags for previously disabled capabilities on a freshly submitted revision. */
+export const cloudSeatWebRestoreSchema = z.object({
+  private: cloudWebAudienceGrantsSchema.optional(),
+  group: cloudWebAudienceGrantsSchema.optional(),
+}).strict()
+
+/** Explicit per-seat optional web grants with independent private and group values (manifest v3 only). */
+export const cloudSeatWebGrantsSchema = z.object({
+  private: cloudWebAudienceGrantsSchema.default({ search: false, fetch: false }),
+  group: cloudWebAudienceGrantsSchema.default({ search: false, fetch: false }),
+  restore: cloudSeatWebRestoreSchema.optional(),
+}).strict()
+
+/** Explicit per-seat optional web grants carried on manifest v3. */
+export type CloudSeatWebGrants = z.infer<typeof cloudSeatWebGrantsSchema>
+
+/** Non-secret last authenticated search-provider probe status stored separately from credential presence. */
+export const cloudWebProviderProbeSchema = z.object({
+  ok: z.boolean(),
+  checkedAt: z.iso.datetime(),
+  providerId: z.string().min(1).max(128),
+  code: z.string().min(1).max(128).nullable(),
+}).strict()
+
+/** Redacted last authenticated probe receipt. */
+export type CloudWebProviderProbe = z.infer<typeof cloudWebProviderProbeSchema>
+
+/** Non-network readiness state for one web capability (`search` or `fetch`) on Linux. */
+export const cloudWebCapabilityReadinessSchema = z.object({
+  capability: z.enum(['search', 'fetch']),
+  toolRegistered: z.boolean(),
+  ready: z.boolean(),
+  providerId: z.string().min(1).max(128).nullable(),
+  configuredProviderId: z.string().min(1).max(128).nullable(),
+  registered: z.boolean(),
+  configured: z.boolean(),
+  credentialRequired: z.boolean(),
+  credentialPresent: z.boolean(),
+  credentialRef: z.string().min(1).max(128).nullable(),
+  code: z.string().min(1).max(128).nullable(),
+  reason: z.string().min(1).max(512).nullable(),
+  lastProbe: cloudWebProviderProbeSchema.nullable().default(null),
+}).strict()
+
+/** Non-network readiness state for one web capability. */
+export type CloudWebCapabilityReadiness = z.infer<typeof cloudWebCapabilityReadinessSchema>
+
+/** Combined Linux readiness snapshot for public web search and public HTTP fetch. */
+export const cloudWebReadinessSnapshotSchema = z.object({
+  search: cloudWebCapabilityReadinessSchema,
+  fetch: cloudWebCapabilityReadinessSchema,
+  groupWebGrantsSupported: z.boolean().default(true),
+}).strict()
+
+/** Combined Linux web readiness snapshot. */
+export type CloudWebReadinessSnapshot = z.infer<typeof cloudWebReadinessSnapshotSchema>
+
+/** Durable live capability disablement state for one `(employee, capability, audience)` tuple. */
+export const capabilityDisableStateSchema = z.object({
+  employeeId: z.string().min(1).max(128),
+  capability: optionalWebCapabilitySchema,
+  audience: capabilityAudienceSchema,
+  disabledAtSeq: z.number().int().positive(),
+  operationId: z.string().min(1).max(128),
+  disabledByMemberId: z.string().min(1).max(128),
+  disabledAt: z.iso.datetime(),
+  reason: z.string().max(512).nullable(),
+}).strict()
+
+/** Live capability disablement state used by shared effective grant resolution. */
+export type CapabilityDisableState = z.infer<typeof capabilityDisableStateSchema>
 
 /** Default upload and prompt limits enforced across desktop preflight and Linux staging. */
 export const DEFAULT_CLOUD_RELEASE_LIMITS = {
@@ -82,6 +185,8 @@ export const cloudReleaseIssueCodeSchema = z.enum([
   'GROUP_READABLE_GUIDELINES_REQUIRED',
   'APPROVER_REQUIRED_FOR_GROUP_PUBLISH',
   'PROMPT_TOO_LARGE',
+  'OPTIONAL_CAPABILITY_UNSUPPORTED',
+  'WEB_CAPABILITY_NOT_READY',
 ])
 
 /** One closed validation issue code. */
@@ -160,6 +265,7 @@ export const cloudReleaseSeatSchema = z.object({
   disallowedTools: z.array(z.string().trim().min(1).max(128)).max(128).optional(),
   allowTerminal: z.boolean().optional(),
   declaredPaths: z.array(z.string().min(1).max(512)).max(64).optional(),
+  webGrants: cloudSeatWebGrantsSchema.optional(),
 }).strict()
 
 /** Portable seat specification. */
@@ -631,6 +737,194 @@ export function createLinuxCapabilityInventory(options: {
   })
 }
 
+/**
+ * Check whether a live disablement record masks a capability on a revision.
+ * Routine activation, stale approvals (approved at or before the disable sequence),
+ * rollback, and restart all remain masked. Only an explicit restoration request
+ * approved strictly after `disabledAtSeq` unmasks the grant.
+ *
+ * @param params - Disable record, revision approval sequence, and explicit restoration flag.
+ * @returns True when the live disablement record masks this capability.
+ */
+export function isCapabilityMaskedByDisable(params: {
+  readonly disableRecord: Pick<CapabilityDisableState, 'disabledAtSeq'> | undefined
+  readonly revisionApprovedAtSeq: number | null | undefined
+  readonly explicitRestoreRequested: boolean
+}): boolean {
+  const { disableRecord, revisionApprovedAtSeq, explicitRestoreRequested } = params
+  if (disableRecord === undefined) return false
+  if (!explicitRestoreRequested) return true
+  if (typeof revisionApprovedAtSeq !== 'number') return true
+  return revisionApprovedAtSeq <= disableRecord.disabledAtSeq
+}
+
+/**
+ * Determine whether a seat explicitly requests any optional public web grant or restoration.
+ *
+ * @param seat - Release seat specification.
+ * @returns True when any private/group web grant or restore flag is true.
+ */
+export function seatRequestsOptionalWebGrants(seat: Pick<CloudReleaseSeat, 'webGrants'>): boolean {
+  const grants = seat.webGrants
+  if (grants === undefined) return false
+  return grants.private.search
+    || grants.private.fetch
+    || grants.group.search
+    || grants.group.fetch
+    || grants.restore?.private?.search === true
+    || grants.restore?.private?.fetch === true
+    || grants.restore?.group?.search === true
+    || grants.restore?.group?.fetch === true
+}
+
+/**
+ * Determine whether a release manifest explicitly requests any optional public web grant.
+ *
+ * @param manifest - Portable release manifest.
+ * @returns True when any seat declares optional web grants or restores, or uses manifest v3 with web grants.
+ */
+export function manifestRequestsOptionalWebGrants(manifest: Pick<CloudReleaseManifest, 'seats'>): boolean {
+  return manifest.seats.some(seat => seatRequestsOptionalWebGrants(seat))
+}
+
+/**
+ * Derive the set of ready optional web capabilities from a Linux readiness snapshot.
+ * A mounted tool alone does not establish readiness: both tool registration and
+ * non-network provider readiness (including resolved credential presence) must hold.
+ *
+ * @param readiness - Linux web readiness snapshot.
+ * @returns Set of currently ready optional web capability tool names.
+ */
+export function availableOptionalWebToolsFromReadiness(
+  readiness: CloudWebReadinessSnapshot | undefined,
+): ReadonlySet<OptionalWebCapability> {
+  const ready = new Set<OptionalWebCapability>()
+  if (readiness === undefined) return ready
+  if (readiness.search.toolRegistered && readiness.search.ready) ready.add('web_search')
+  if (readiness.fetch.toolRegistered && readiness.fetch.ready) ready.add('web_fetch')
+  return ready
+}
+
+/** Inputs to the shared effective grant resolution algorithm used across diff, validation, tool listing, and execution. */
+export interface EffectiveSeatCapabilityInput {
+  readonly manifestVersion: number
+  readonly sourceKind: 'employee' | 'standing_team'
+  readonly seat: CloudReleaseSeat
+  readonly role: 'private' | 'team-lead' | 'team-seat'
+  readonly audience: CapabilityAudience
+  /** Optional ready optional web tools; when provided, narrows effective web grants to ready providers. */
+  readonly availableOptionalTools?: ReadonlySet<OptionalWebCapability> | undefined
+  /** Optional live disablement records for this employee. */
+  readonly disabledCapabilities?: readonly CapabilityDisableState[] | undefined
+  /** Monotonic approval sequence of the revision (absent on v1/v2 or unapproved/routine activations). */
+  readonly revisionApprovedAtSeq?: number | null | undefined
+  /** Whether group optional web grants are supported on this runtime. Defaults to true. */
+  readonly groupWebGrantsSupported?: boolean | undefined
+}
+
+/** Deterministic effective tool and optional web capability resolution for one seat and audience. */
+export interface EffectiveSeatCapabilityResolution {
+  /** Base pilot tools after intersecting legacy requiredTools/empty-ceiling with role ceiling minus disallowedTools. */
+  readonly baseTools: readonly string[]
+  /** Optional web capabilities explicitly requested in manifest v3 for this audience. */
+  readonly requestedWebCapabilities: readonly OptionalWebCapability[]
+  /** Optional web capabilities explicitly requesting restoration after a prior disablement. */
+  readonly restoreRequestedCapabilities: readonly OptionalWebCapability[]
+  /** Optional web capabilities masked by a live disablement record. */
+  readonly maskedWebCapabilities: readonly OptionalWebCapability[]
+  /** Optional web capabilities blocked by missing readiness, disallowlist, or unsupported audience/kind. */
+  readonly unavailableWebCapabilities: readonly OptionalWebCapability[]
+  /** Final effective optional web capabilities for this audience. */
+  readonly effectiveWebCapabilities: readonly OptionalWebCapability[]
+  /** Complete effective tool allowlist (`baseTools` ∪ `effectiveWebCapabilities`). */
+  readonly effectiveTools: ReadonlySet<string>
+}
+
+/**
+ * Shared effective grant resolution algorithm used consistently across publication diffs,
+ * Linux validation, model tool listing, and runtime/provider execution.
+ *
+ * Keeps legacy empty-`requiredTools` ceilings unchanged (never implicitly adding optional tools),
+ * requires manifest v3 single-employee explicit grants for optional web tools, intersects with
+ * provider readiness when provided, and applies live monotonic disable/restoration precedence.
+ *
+ * @param input - Seat, manifest version, role, audience, optional readiness, and live disablement state.
+ * @returns Effective base tools, per-status optional web capabilities, and final tool allowlist.
+ */
+export function resolveEffectiveSeatCapabilities(
+  input: EffectiveSeatCapabilityInput,
+): EffectiveSeatCapabilityResolution {
+  const ceiling: readonly string[] = input.role === 'team-seat'
+    ? TEAM_SEAT_PILOT_TOOLS
+    : input.role === 'team-lead'
+      ? TEAM_LEAD_PILOT_TOOLS
+      : PRIVATE_PILOT_TOOLS
+  const disallowed = new Set(input.seat.disallowedTools ?? [])
+  const base = input.seat.requiredTools.length > 0
+    ? input.seat.requiredTools.filter(tool => ceiling.includes(tool))
+    : [...ceiling]
+  const baseTools = base.filter(tool => !disallowed.has(tool))
+
+  const requestedWebCapabilities: OptionalWebCapability[] = []
+  const restoreRequestedCapabilities: OptionalWebCapability[] = []
+  const maskedWebCapabilities: OptionalWebCapability[] = []
+  const unavailableWebCapabilities: OptionalWebCapability[] = []
+  const effectiveWebCapabilities: OptionalWebCapability[] = []
+
+  if (
+    input.manifestVersion === CLOUD_RELEASE_MANIFEST_V3
+    && input.sourceKind === 'employee'
+    && input.role === 'private'
+    && input.seat.webGrants !== undefined
+  ) {
+    const audienceGrants = input.seat.webGrants[input.audience]
+    const restoreGrants = input.seat.webGrants.restore?.[input.audience]
+    const candidates: readonly { readonly capability: OptionalWebCapability; readonly enabled: boolean; readonly restore: boolean }[] = [
+      { capability: 'web_search', enabled: audienceGrants.search, restore: restoreGrants?.search === true },
+      { capability: 'web_fetch', enabled: audienceGrants.fetch, restore: restoreGrants?.fetch === true },
+    ]
+    for (const candidate of candidates) {
+      if (!candidate.enabled) continue
+      requestedWebCapabilities.push(candidate.capability)
+      if (candidate.restore) restoreRequestedCapabilities.push(candidate.capability)
+      if (disallowed.has(candidate.capability)) {
+        unavailableWebCapabilities.push(candidate.capability)
+        continue
+      }
+      if (input.audience === 'group' && input.groupWebGrantsSupported === false) {
+        unavailableWebCapabilities.push(candidate.capability)
+        continue
+      }
+      if (input.availableOptionalTools !== undefined && !input.availableOptionalTools.has(candidate.capability)) {
+        unavailableWebCapabilities.push(candidate.capability)
+        continue
+      }
+      const disableRecord = input.disabledCapabilities?.find(
+        record => record.capability === candidate.capability && record.audience === input.audience,
+      )
+      if (isCapabilityMaskedByDisable({
+        disableRecord,
+        revisionApprovedAtSeq: input.revisionApprovedAtSeq,
+        explicitRestoreRequested: candidate.restore,
+      })) {
+        maskedWebCapabilities.push(candidate.capability)
+        continue
+      }
+      effectiveWebCapabilities.push(candidate.capability)
+    }
+  }
+
+  return {
+    baseTools,
+    requestedWebCapabilities,
+    restoreRequestedCapabilities,
+    maskedWebCapabilities,
+    unavailableWebCapabilities,
+    effectiveWebCapabilities,
+    effectiveTools: new Set([...baseTools, ...effectiveWebCapabilities]),
+  }
+}
+
 /** Options controlling independent validation on Desktop preflight vs Linux runtime. */
 export interface ValidateCloudReleaseOptions {
   /** Whether validation is executing in Desktop preflight or independently on Linux. */
@@ -639,6 +933,8 @@ export interface ValidateCloudReleaseOptions {
   readonly inventory: LinuxCapabilityInventory
   /** Optional staged file byte payloads to verify byte lengths and SHA-256 digests against manifest entries. */
   readonly stagedFiles?: ReadonlyMap<string, Buffer> | undefined
+  /** Optional non-network Linux web provider readiness snapshot for validating optional web grants. */
+  readonly webReadiness?: CloudWebReadinessSnapshot | undefined
   /** Enforce that `manifest.tenantId === inventory.tenantId`. Defaults to true. */
   readonly enforceTenantMatch?: boolean | undefined
   /** Enforce that `manifest.projectCode` is authorized in `inventory.authorizedProjects`. Defaults to true. */
@@ -664,6 +960,7 @@ export function validateCloudReleaseManifest(
     checkedBy,
     inventory,
     stagedFiles,
+    webReadiness,
     enforceTenantMatch = true,
     enforceProjectGrant = true,
     enforceProvisionedCredentialRefs = true,
@@ -959,10 +1256,130 @@ export function validateCloudReleaseManifest(
         remediation: `Select a supported replacement model route (${inventory.availableModelRoutes.map(r => `${r.provider}/${r.model}`).join(', ') || 'none configured'}).`,
       })
     }
+
+    if (seat.webGrants !== undefined) {
+      if (manifest.manifestVersion < CLOUD_RELEASE_MANIFEST_V3) {
+        addIssue({
+          severity: 'error',
+          code: 'UNSUPPORTED_MANIFEST_VERSION',
+          seatId: seat.seatId,
+          field: 'webGrants',
+          message: `Seat '${seat.seatId}' declares explicit webGrants, which require manifestVersion ${CLOUD_RELEASE_MANIFEST_V3}`,
+          remediation: 'Upgrade both Desktop and Linux to support manifest v3 or disable optional web capabilities.',
+        })
+      } else if (manifest.sourceKind !== 'employee' || seat.role !== 'lead') {
+        if (seatRequestsOptionalWebGrants(seat)) {
+          addIssue({
+            severity: 'error',
+            code: 'OPTIONAL_CAPABILITY_UNSUPPORTED',
+            seatId: seat.seatId,
+            field: 'webGrants',
+            message: `Seat '${seat.seatId}' requests optional web capabilities, which Phase A restricts to single-employee releases`,
+            remediation: 'Remove optional web grants from standing-team candidates or publish a single employee instead.',
+          })
+        }
+      } else {
+        const availableWebTools = webReadiness !== undefined
+          ? availableOptionalWebToolsFromReadiness(webReadiness)
+          : new Set<OptionalWebCapability>(
+            OPTIONAL_WEB_CAPABILITIES.filter(cap => installedTools.has(cap)),
+          )
+        const groupSupported = webReadiness?.groupWebGrantsSupported ?? true
+        for (const audience of ['private', 'group'] as const) {
+          const grants = seat.webGrants[audience]
+          const restore = seat.webGrants.restore?.[audience]
+          if (restore?.search === true && !grants.search) {
+            addIssue({
+              severity: 'error',
+              code: 'OPTIONAL_CAPABILITY_UNSUPPORTED',
+              seatId: seat.seatId,
+              field: `webGrants.restore.${audience}.search`,
+              dependency: 'web_search',
+              message: `Seat '${seat.seatId}' requests restoration of ${audience} web_search without enabling webGrants.${audience}.search`,
+              remediation: `Enable webGrants.${audience}.search when requesting restoration or remove the restore flag.`,
+            })
+          }
+          if (restore?.fetch === true && !grants.fetch) {
+            addIssue({
+              severity: 'error',
+              code: 'OPTIONAL_CAPABILITY_UNSUPPORTED',
+              seatId: seat.seatId,
+              field: `webGrants.restore.${audience}.fetch`,
+              dependency: 'web_fetch',
+              message: `Seat '${seat.seatId}' requests restoration of ${audience} web_fetch without enabling webGrants.${audience}.fetch`,
+              remediation: `Enable webGrants.${audience}.fetch when requesting restoration or remove the restore flag.`,
+            })
+          }
+          const resolved = resolveEffectiveSeatCapabilities({
+            manifestVersion: manifest.manifestVersion,
+            sourceKind: manifest.sourceKind,
+            seat,
+            role: 'private',
+            audience,
+            availableOptionalTools: availableWebTools,
+            groupWebGrantsSupported: groupSupported,
+          })
+          for (const cap of resolved.requestedWebCapabilities) {
+            if (seat.disallowedTools?.includes(cap)) {
+              addIssue({
+                severity: 'error',
+                code: 'DISALLOWED_TOOL',
+                seatId: seat.seatId,
+                field: `webGrants.${audience}`,
+                dependency: cap,
+                message: `Seat '${seat.seatId}' both requests optional capability '${cap}' and lists it in disallowedTools`,
+                remediation: `Remove '${cap}' from disallowedTools or disable the optional web grant.`,
+              })
+              continue
+            }
+            if (audience === 'group' && !groupSupported) {
+              addIssue({
+                severity: 'error',
+                code: 'OPTIONAL_CAPABILITY_UNSUPPORTED',
+                seatId: seat.seatId,
+                field: 'webGrants.group',
+                dependency: cap,
+                message: `Group optional capability '${cap}' is not enabled on this Linux runtime`,
+                remediation: 'Keep group web grants disabled until the Linux runtime advertises group web support.',
+              })
+              continue
+            }
+            if (!installedTools.has(cap)) {
+              addIssue({
+                severity: 'error',
+                code: 'WEB_CAPABILITY_NOT_READY',
+                seatId: seat.seatId,
+                field: `webGrants.${audience}`,
+                dependency: cap,
+                message: `Optional capability '${cap}' is not registered on the Linux runtime`,
+                remediation: `Install and mount '${cap}' in the Linux resident profile before requesting it.`,
+              })
+              continue
+            }
+            if (webReadiness !== undefined) {
+              const detail = cap === 'web_search' ? webReadiness.search : webReadiness.fetch
+              if (!detail.toolRegistered || !detail.ready) {
+                addIssue({
+                  severity: 'error',
+                  code: 'WEB_CAPABILITY_NOT_READY',
+                  seatId: seat.seatId,
+                  field: `webGrants.${audience}`,
+                  dependency: cap,
+                  message: `Optional capability '${cap}' is not ready on Linux (${detail.code ?? 'NOT_READY'}: ${detail.reason ?? 'provider unavailable'})`,
+                  remediation: cap === 'web_search'
+                    ? 'Provision and verify the Linux web search provider credential in Desktop before enabling public web search.'
+                    : 'Ensure the anonymous HTTP fetch provider is registered and configured on Linux before enabling public link reading.',
+                })
+              }
+            }
+          }
+        }
+      }
+    }
   }
 
   // 5. File manifest, limits, guidelines, audience, and staged payload digest checks.
-  const promptOnly = manifest.manifestVersion === 2 && manifest.files.length === 0 && manifest.guidelinesFile === ''
+  const promptOnly = manifest.manifestVersion >= CLOUD_RELEASE_MANIFEST_VERSION && manifest.files.length === 0 && manifest.guidelinesFile === ''
   const { groupReadable, groupDeliveryPolicy } = manifest.desiredAudience
   if ((promptOnly && groupReadable) || (!groupReadable && groupDeliveryPolicy === 'approved_snapshot_to_group')) {
     addIssue({
@@ -1236,6 +1653,10 @@ export interface DeriveCloudReleaseInput {
   readonly stripLocalOnlyCapabilities?: boolean | undefined
   readonly seatOverrides?: Readonly<Record<string, SeatPublishOverride>> | undefined
   readonly desiredAudience?: Partial<CloudDesiredAudience> | undefined
+  /** Explicit optional public web grants for single-employee releases (emits manifest v3 when any grant is enabled). */
+  readonly webGrants?: CloudSeatWebGrants | undefined
+  /** Optional live Linux web provider readiness snapshot used during preflight validation. */
+  readonly webReadiness?: CloudWebReadinessSnapshot | undefined
   readonly inventory: LinuxCapabilityInventory
   readonly enforceProvisionedCredentialRefs?: boolean | undefined
 }
@@ -1435,10 +1856,15 @@ export async function deriveCloudReleaseFromLocalAuthoring(
   let dispatchTarget: CloudReleaseDispatchTarget
   let targetMeta: CloudReleaseManifest['target']
 
+  const requestedWebGrants = input.webGrants !== undefined
+    ? cloudSeatWebGrantsSchema.parse(input.webGrants)
+    : undefined
+  const wantsOptionalWebGrants = requestedWebGrants !== undefined && seatRequestsOptionalWebGrants({ webGrants: requestedWebGrants })
+
   if (input.source.kind === 'employee') {
     const { profile } = input.source
     const authoredTools = profile.capabilities?.allowedTools
-    seats.push(buildSeat({
+    const leadSeat = buildSeat({
       seatId: 'lead',
       sourceProfileId: profile.id,
       role: 'lead',
@@ -1451,7 +1877,8 @@ export async function deriveCloudReleaseFromLocalAuthoring(
       allowTerminal: profile.capabilities?.allowTerminal,
       declaredPaths: profile.capabilities?.allowedPaths,
       modelRoute: profile.defaultModel ?? input.defaultModelRoute,
-    }))
+    })
+    seats.push(wantsOptionalWebGrants ? { ...leadSeat, webGrants: requestedWebGrants } : leadSeat)
     dispatchTarget = { kind: 'agent', assistantId: profile.id }
     targetMeta = {
       id: profile.id,
@@ -1479,7 +1906,7 @@ export async function deriveCloudReleaseFromLocalAuthoring(
       policies.some(policy => policy?.allowTerminal === true) ? true : undefined
     )
 
-    seats.push(buildSeat({
+    const coordBuiltSeat = buildSeat({
       seatId: 'lead',
       ...(coordSeat !== undefined ? { sourceSeatId: coordSeat.id } : {}),
       sourceProfileId: team.coordinatorProfileId,
@@ -1493,7 +1920,9 @@ export async function deriveCloudReleaseFromLocalAuthoring(
       allowTerminal: mergeTerminal(team.capabilities, coordSeat?.capabilities, coordProfile?.capabilities),
       declaredPaths: mergePaths(team.capabilities, coordSeat?.capabilities, coordProfile?.capabilities),
       modelRoute: coordModelRoute,
-    }))
+    })
+    // Never silently drop requested optional grants on standing teams; let validation fail loud.
+    seats.push(wantsOptionalWebGrants ? { ...coordBuiltSeat, webGrants: requestedWebGrants } : coordBuiltSeat)
 
     for (const seat of activeSeats) {
       if (seat.role === 'coordinator') continue
@@ -1549,7 +1978,13 @@ export async function deriveCloudReleaseFromLocalAuthoring(
 
   const promptOnly = input.selectedRelativePaths.length === 0 && input.guidelinesFile === ''
   const supportsV2 = input.inventory.manifestVersions.includes(CLOUD_RELEASE_MANIFEST_VERSION)
-  const version = supportsV2 && (promptOnly || !input.inventory.manifestVersions.includes(1)) ? CLOUD_RELEASE_MANIFEST_VERSION : 1
+  // Web-disabled candidates keep the v1/v2 manifest path; requested web grants ALWAYS emit v3
+  // and never silently drop grants to reach an older server (validation fails loud if v3 is unsupported).
+  const version = wantsOptionalWebGrants
+    ? CLOUD_RELEASE_MANIFEST_V3
+    : supportsV2 && (promptOnly || !input.inventory.manifestVersions.includes(1))
+      ? CLOUD_RELEASE_MANIFEST_VERSION
+      : 1
   let generatedInstructions: CloudReleaseFileEntry | undefined
   if (promptOnly && version === 1) {
     const relativePath = 'octopus-release-instructions.md'
@@ -1586,6 +2021,7 @@ export async function deriveCloudReleaseFromLocalAuthoring(
     checkedBy: 'desktop-preflight',
     inventory: input.inventory,
     stagedFiles: files,
+    ...(input.webReadiness !== undefined ? { webReadiness: input.webReadiness } : {}),
     enforceTenantMatch: true,
     enforceProjectGrant: true,
     enforceProvisionedCredentialRefs: input.enforceProvisionedCredentialRefs ?? true,

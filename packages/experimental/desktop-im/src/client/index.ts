@@ -11,6 +11,7 @@ import { snapshotSchema } from '../schema.ts'
 import {
   cloudActivateResultSchema,
   cloudAdminChallengeBeginResultSchema,
+  cloudCapabilityStatusClientSchema,
   cloudFirstAdminBeginResultSchema,
   cloudGroupBindingBeginResultSchema,
   cloudGroupBindingConfirmResultSchema,
@@ -118,9 +119,14 @@ export function apply(ctx: Context): void {
     send: async input => sharedEmployeeChatSchema.parse(await call('desktopIm/sendSharedEmployeeMessage', { input })),
   }
   const broker = createWindowNativeAdminBroker()
+  const getCapabilityStatus = async (signal?: AbortSignal) => {
+    const value = await call('desktopIm/getCloudCapabilityStatus', {}, signal)
+    return value === null || value === undefined ? null : cloudCapabilityStatusClientSchema.parse(value)
+  }
   const cloudActions = {
     shared,
     pickDirectory,
+    getCapabilityStatus,
     getStatus: async signal => residentAdminStatusSchema.parse(await call('desktopIm/getResidentAdminStatus', {}, signal)),
     configureEndpoint: async input => residentAdminStatusSchema.parse(await call('desktopIm/configureResidentAdmin', { input })),
     probeServer: async () => z.object({
@@ -204,6 +210,7 @@ export function apply(ctx: Context): void {
     },
     review: {
       pickDirectory,
+      getCapabilityStatus,
       listWorkspaceFiles: async workspaceDir => workspaceReleaseFileListResultSchema.parse(
         await call('desktopIm/listWorkspaceReleaseFiles', { workspaceDir }),
       ),

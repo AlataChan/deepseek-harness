@@ -57,6 +57,17 @@ import type { PrivateDmBindingAuthority } from './dm-binding-authority.ts'
 import type { GroupDmRouter } from './group-dm-routing.ts'
 import type { SelfServicePairingService } from './first-dm-pairing.ts'
 import {
+  availableOptionalWebToolsFromReadiness,
+  resolveEffectiveSeatCapabilities,
+  type OptionalWebCapability,
+} from './cloud-release.ts'
+import type { PublicationAudienceScope } from './cloud-org-schema.ts'
+import {
+  formatPublicWebCommandGuidance,
+  parseFeishuPublicWebCommand,
+  type PublishedWebTaskPermit,
+} from './web-command-permit.ts'
+import {
   CloudDeploymentError,
   type ActiveDeploymentState,
   type CloudDeploymentStore,
@@ -85,7 +96,11 @@ export interface AgentSessionProvider {
   getOrCreateAgent(
     conversationKey: string, operatorId: OperatorId, signal: AbortSignal,
     reservedSessionId?: SessionId, executionCwd?: string,
-    modelOverride?: { readonly provider: string; readonly model: string },
+    modelOverride?: {
+      readonly provider: string
+      readonly model: string
+      readonly reasoningEffort?: string | undefined
+    },
   ): Promise<Agent>
   /**
    * Rotate one conversational DM mapping to a fresh SessionId without disturbing detached task runs.
@@ -158,24 +173,36 @@ type PreparedAdmission =
 /** Immutable published-revision execution context pinned to one admitted session or spawned seat. */
 export interface PinnedSessionExecution {
   readonly deliveryKey: string
+  readonly taskId: string
+  readonly employeeId: string
+  readonly actorId: string
   readonly revisionId: string
   readonly generation: number
   readonly projectCode: string
   readonly role: 'private' | 'team-lead' | 'team-seat'
   readonly seatId: string
-  readonly modelRoute: { readonly provider: string; readonly model: string }
+  readonly modelRoute: {
+    readonly provider: string
+    readonly model: string
+    readonly reasoningEffort?: string | undefined
+  }
   readonly allowedTools: ReadonlySet<string>
   readonly snapshotVersion: string
   readonly snapshotPath: string
   readonly draftPath: string
   readonly readableSnapshotFiles: readonly string[]
   readonly audience: 'private' | 'group'
+  readonly audienceScope: PublicationAudienceScope
   readonly recipientPolicy: FeishuGroupRecipientPolicy
   readonly dmMode: 'verified_grant_only' | 'disabled'
   readonly boundGroupChatId: string | null
+  readonly boundRouteId: string | null
+  readonly destination: string | null
+  readonly identity: IngressDeliveryIdentity
   readonly approvers: readonly VerifiedPerson[]
   readonly readers: readonly VerifiedPerson[]
   readonly person?: VerifiedPerson | undefined
+  readonly webPermit?: PublishedWebTaskPermit | undefined
 }
 
 /** Seat creation for a reserved Lead. The standing-team service owns the child sessions. */
@@ -451,8 +478,10 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
       modelRoute: {
         provider: seat.modelRoute.provider,
         model: seat.modelRoute.model,
+        ...(seat.modelRoute.reasoningEffort !== undefined ? { reasoningEffort: seat.modelRoute.reasoningEffort } : {}),
       },
       allowedTools: seatTools,
+      webPermit: undefined,
     })
   }
 
@@ -484,8 +513,10 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
               modelRoute: {
                 provider: seat.modelRoute.provider,
                 model: seat.modelRoute.model,
+                ...(seat.modelRoute.reasoningEffort !== undefined ? { reasoningEffort: seat.modelRoute.reasoningEffort } : {}),
               },
               allowedTools: seatTools,
+              webPermit: undefined,
             }
           }
         }
@@ -494,6 +525,7 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
           role: 'team-seat',
           seatId: 'unresolved-seat',
           allowedTools: new Set<string>(),
+          webPermit: undefined,
         }
       }
     }
@@ -514,8 +546,20 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
     )
     const isTeam = spec.manifest.dispatchTarget.kind === 'standing_team'
     const person = this.resolvePersonForPublishedDelivery(identity, spec)
+    const effectiveTools = resolveEffectiveSeatCapabilities({
+      manifestVersion: spec.manifest.manifestVersion,
+      sourceKind: spec.manifest.sourceKind,
+      seat: spec.leadSeat,
+      role: isTeam ? 'team-lead' : 'private',
+      audience,
+      disabledCapabilities: this.cloudDeploymentStore.listDisabledCapabilities(spec.manifest.target.id),
+      revisionApprovedAtSeq: spec.revision.approvedAtSeq ?? null,
+    }).effectiveTools
     const restored: PinnedSessionExecution = {
       deliveryKey: receipt.deliveryKey,
+      taskId: pin.taskId ?? receipt.deliveryKey,
+      employeeId: spec.manifest.target.id,
+      actorId: person !== undefined ? personKey(person) : `${identity.provider}:${identity.senderId}`,
       revisionId: spec.revisionId,
       generation: spec.generation,
       projectCode: spec.projectCode,
@@ -524,16 +568,23 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
       modelRoute: {
         provider: spec.leadSeat.modelRoute.provider,
         model: spec.leadSeat.modelRoute.model,
+        ...(spec.leadSeat.modelRoute.reasoningEffort !== undefined ? { reasoningEffort: spec.leadSeat.modelRoute.reasoningEffort } : {}),
       },
-      allowedTools: spec.leadAllowedTools,
+      allowedTools: effectiveTools,
       snapshotVersion: spec.snapshotVersion,
       snapshotPath: spec.snapshotPath,
       draftPath,
       readableSnapshotFiles,
       audience,
+      audienceScope: spec.audienceScope,
       recipientPolicy: spec.recipientPolicy,
       dmMode: spec.dmMode,
       boundGroupChatId: spec.pin.boundGroupChatId ?? spec.boundRoute?.chatId ?? null,
+      boundRouteId: spec.boundRoute?.routeId ?? null,
+      destination: audience === 'group' && spec.recipientPolicy !== 'group_reply'
+        ? (spec.pin.requesterDmChatId ?? null)
+        : identity.chatId,
+      identity,
       approvers: spec.approvers,
       readers: spec.readers,
       ...(person !== undefined ? { person } : {}),
@@ -987,6 +1038,91 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
       request.groupAudience,
       request.requesterDmChatId,
     )
+    const inventory = this.cloudDeploymentStore.capabilities()
+    if (
+      inventory.availableModelRoutes.length > 0
+      && !inventory.availableModelRoutes.some(
+        route => route.provider === pinnedSpec.leadSeat.modelRoute.provider && route.model === pinnedSpec.leadSeat.modelRoute.model,
+      )
+    ) {
+      throw new TaskAdmissionError(
+        'grant-mismatch',
+        `Approved model route '${pinnedSpec.leadSeat.modelRoute.provider}/${pinnedSpec.leadSeat.modelRoute.model}' is not available on this Linux host`,
+      )
+    }
+    if (
+      inventory.provisionedModelCredentialRefs.length > 0
+      && !inventory.provisionedModelCredentialRefs.includes(pinnedSpec.leadSeat.modelCredentialRef)
+    ) {
+      throw new TaskAdmissionError(
+        'grant-mismatch',
+        `Approved model credential reference '${pinnedSpec.leadSeat.modelCredentialRef}' is not provisioned on this Linux host`,
+      )
+    }
+    const isTeam = pinnedSpec.manifest.dispatchTarget.kind === 'standing_team'
+    const webReadiness = await this.cloudDeploymentStore.resolveWebReadiness()
+    const effectiveResolution = resolveEffectiveSeatCapabilities({
+      manifestVersion: pinnedSpec.manifest.manifestVersion,
+      sourceKind: pinnedSpec.manifest.sourceKind,
+      seat: pinnedSpec.leadSeat,
+      role: isTeam ? 'team-lead' : 'private',
+      audience,
+      ...(webReadiness !== undefined ? { availableOptionalTools: availableOptionalWebToolsFromReadiness(webReadiness) } : {}),
+      disabledCapabilities: this.cloudDeploymentStore.listDisabledCapabilities(pinnedSpec.manifest.target.id),
+      revisionApprovedAtSeq: pinnedSpec.revision.approvedAtSeq ?? null,
+      ...(webReadiness !== undefined ? { groupWebGrantsSupported: webReadiness.groupWebGrantsSupported } : {}),
+    })
+    const effectiveAllowedTools = effectiveResolution.effectiveTools
+    const actorId = person !== undefined ? personKey(person) : `${identity.provider}:${identity.senderId}`
+    const parsedWebCommand = parseFeishuPublicWebCommand(request.prompt)
+    const pinnedTaskId = pinnedSpec.pin.taskId ?? request.deliveryKey
+    const reservedSessionId = request.sessionId !== null
+      ? SessionId(request.sessionId)
+      : deterministicPublishedSessionId(pinnedSpec.revisionId, request.deliveryKey)
+    let webPermit: PublishedWebTaskPermit | undefined
+    if (parsedWebCommand.kind === 'invalid') {
+      const guidance = effectiveResolution.effectiveWebCapabilities.length > 0
+        ? ` ${formatPublicWebCommandGuidance(effectiveResolution.effectiveWebCapabilities)}`
+        : ''
+      throw new TaskAdmissionError('grant-mismatch', `${parsedWebCommand.reason}${guidance}`)
+    }
+    if (parsedWebCommand.kind === 'search' && effectiveResolution.effectiveWebCapabilities.includes('web_search')) {
+      webPermit = {
+        taskId: pinnedTaskId,
+        deliveryKey: request.deliveryKey,
+        sessionId: reservedSessionId,
+        tenantId: pinnedSpec.revision.tenantId,
+        projectCode: pinnedSpec.projectCode,
+        employeeId: pinnedSpec.manifest.target.id,
+        revisionId: pinnedSpec.revisionId,
+        generation: pinnedSpec.generation,
+        audience,
+        participantKey: actorId,
+        commandKind: 'search',
+        allowedQuery: parsedWebCommand.query,
+        fetchAllowedFromSearchResults: effectiveResolution.effectiveWebCapabilities.includes('web_fetch'),
+        authorizedSearchResultUrls: new Set<string>(),
+        revokedDuringExecution: false,
+      }
+    } else if (parsedWebCommand.kind === 'fetch' && effectiveResolution.effectiveWebCapabilities.includes('web_fetch')) {
+      webPermit = {
+        taskId: pinnedTaskId,
+        deliveryKey: request.deliveryKey,
+        sessionId: reservedSessionId,
+        tenantId: pinnedSpec.revision.tenantId,
+        projectCode: pinnedSpec.projectCode,
+        employeeId: pinnedSpec.manifest.target.id,
+        revisionId: pinnedSpec.revisionId,
+        generation: pinnedSpec.generation,
+        audience,
+        participantKey: actorId,
+        commandKind: 'fetch',
+        allowedUrl: parsedWebCommand.url,
+        fetchAllowedFromSearchResults: false,
+        authorizedSearchResultUrls: new Set<string>(),
+        revokedDuringExecution: false,
+      }
+    }
     if (requesterDmChatId !== undefined) {
       await this.cloudDeploymentStore.attachPinnedRequesterDmChat(request.deliveryKey, requesterDmChatId)
     }
@@ -1002,13 +1138,15 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
       )
       await mkdir(rawDraftPath, { recursive: true, mode: 0o700 })
       const draftPath = await realpath(rawDraftPath)
-      const isTeam = pinnedSpec.manifest.dispatchTarget.kind === 'standing_team'
-      const reservedSessionId = request.sessionId !== null
-        ? SessionId(request.sessionId)
-        : deterministicPublishedSessionId(pinnedSpec.revisionId, request.deliveryKey)
       const publishedConversationKey = `cloud:${pinnedSpec.revisionId}:${request.deliveryKey}`
+      const destination = audience === 'group' && pinnedSpec.recipientPolicy !== 'group_reply'
+        ? (requesterDmChatId ?? pinnedSpec.pin.requesterDmChatId ?? null)
+        : identity.chatId
       const leadExec: PinnedSessionExecution = {
         deliveryKey: request.deliveryKey,
+        taskId: pinnedTaskId,
+        employeeId: pinnedSpec.manifest.target.id,
+        actorId,
         revisionId: pinnedSpec.revisionId,
         generation: pinnedSpec.generation,
         projectCode: pinnedSpec.projectCode,
@@ -1017,19 +1155,27 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
         modelRoute: {
           provider: pinnedSpec.leadSeat.modelRoute.provider,
           model: pinnedSpec.leadSeat.modelRoute.model,
+          ...(pinnedSpec.leadSeat.modelRoute.reasoningEffort !== undefined
+            ? { reasoningEffort: pinnedSpec.leadSeat.modelRoute.reasoningEffort }
+            : {}),
         },
-        allowedTools: pinnedSpec.leadAllowedTools,
+        allowedTools: effectiveAllowedTools,
         snapshotVersion: pinnedSpec.snapshotVersion,
         snapshotPath: pinnedSpec.snapshotPath,
         draftPath,
         readableSnapshotFiles,
         audience,
+        audienceScope: pinnedSpec.audienceScope,
         recipientPolicy: pinnedSpec.recipientPolicy,
         dmMode: pinnedSpec.dmMode,
         boundGroupChatId: pinnedSpec.pin.boundGroupChatId ?? pinnedSpec.boundRoute?.chatId ?? null,
+        boundRouteId: pinnedSpec.boundRoute?.routeId ?? null,
+        destination,
+        identity,
         approvers: pinnedSpec.approvers,
         readers: pinnedSpec.readers,
         ...(person !== undefined ? { person } : {}),
+        ...(webPermit !== undefined ? { webPermit } : {}),
       }
       // Register BEFORE getOrCreateAgent so agent/created and limitAssistantTools enforce pinned tools immediately.
       this.pinnedSessions.set(reservedSessionId, leadExec)
@@ -1091,6 +1237,9 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
         : await buildPublishedPrompt(
           pinnedSpec, request, draftPath, audience, readableSnapshotFiles,
           this.publishedConversationHistory(pinnedSpec, request, identity),
+          effectiveAllowedTools,
+          effectiveResolution.effectiveWebCapabilities,
+          webPermit !== undefined,
         )
       const receipt = await this.receiptStorage.recordAdmitting({
         deliveryKey: request.deliveryKey,
@@ -1248,26 +1397,27 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
   private effectivePublishedGrantKeys(pinnedSpec: PinnedManifestExecution): readonly string[] {
     const publishedPeople = [...pinnedSpec.readers, ...pinnedSpec.approvers]
     const participantKeys = this.cloudDeploymentStore?.activeParticipantPersonKeys(pinnedSpec.projectCode) ?? []
-    if (publishedPeople.length > 0 || participantKeys.length > 0) {
-      const keys = new Set<string>()
-      for (const person of publishedPeople) {
-        if (this.tasks !== undefined && this.tasks.hasRevokedReader(pinnedSpec.projectCode, person)) continue
-        if (this.publication?.isPersonRevoked(personKey(person)) === true) continue
-        if (this.cloudDeploymentStore?.hasRevokedParticipantGrant(pinnedSpec.projectCode, {
-          provider: person.provider,
-          appId: person.appId,
-          tenantId: person.tenantId,
-          senderId: person.value,
-          senderFamily: person.family,
-        }) === true) continue
-        keys.add(personKey(person))
-      }
-      for (const key of participantKeys) {
-        if (this.publication?.isPersonRevoked(key) === true) continue
-        keys.add(key)
-      }
+    const keys = new Set<string>()
+    for (const person of publishedPeople) {
+      if (this.tasks !== undefined && this.tasks.hasRevokedReader(pinnedSpec.projectCode, person)) continue
+      if (this.publication?.isPersonRevoked(personKey(person)) === true) continue
+      if (this.cloudDeploymentStore?.hasRevokedParticipantGrant(pinnedSpec.projectCode, {
+        provider: person.provider,
+        appId: person.appId,
+        tenantId: person.tenantId,
+        senderId: person.value,
+        senderFamily: person.family,
+      }) === true) continue
+      keys.add(personKey(person))
+    }
+    if (pinnedSpec.audienceScope === 'narrow' && publishedPeople.length > 0) {
       return [...keys]
     }
+    for (const key of participantKeys) {
+      if (this.publication?.isPersonRevoked(key) === true) continue
+      keys.add(key)
+    }
+    if (keys.size > 0) return [...keys]
     return this.tasks?.grantKeys() ?? []
   }
 
@@ -1286,10 +1436,6 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
     if (person !== undefined && this.publication?.isPersonRevoked(personKey(person)) === true) {
       throw new TaskAdmissionError('revoked', 'Sender binding or grant was revoked')
     }
-    if (this.cloudDeploymentStore?.hasRevokedParticipantGrant(pinnedSpec.projectCode, identity) === true) {
-      throw new TaskAdmissionError('revoked', 'Participant Feishu access grant was revoked')
-    }
-    const activeParticipantGrant = this.cloudDeploymentStore?.findActiveParticipantGrant(pinnedSpec.projectCode, identity)
     if (this.tasks !== undefined && pinnedSpec.projectCode === this.tasks.route.projectCode) {
       if (this.tasks.grantKeys().length === 0) {
         throw new TaskAdmissionError('revoked', 'Project has no active grants')
@@ -1303,47 +1449,44 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
     }
     const publishedAllowlist = [...pinnedSpec.readers, ...pinnedSpec.approvers]
     const boundGroupChatId = pinnedSpec.pin.boundGroupChatId ?? pinnedSpec.boundRoute?.chatId ?? null
+    const boundRouteId = pinnedSpec.boundRoute?.routeId ?? null
     if (identity.chatType === undefined && boundGroupChatId !== null && identity.chatId === boundGroupChatId) {
       throw new TaskAdmissionError('insufficient-identity', 'Group delivery requires explicit chatType')
     }
-    if (identity.chatType !== 'group') {
-      if (pinnedSpec.dmMode === 'disabled') {
-        throw new TaskAdmissionError('grant-mismatch', `Published revision '${pinnedSpec.revisionId}' disables direct messages`)
-      }
-      if (publishedAllowlist.length > 0) {
-        if (!publishedAllowlist.some(candidate => matchesVerifiedPerson(identity, candidate)) && activeParticipantGrant === undefined) {
-          throw new TaskAdmissionError('grant-mismatch', `Sender is not in published revision '${pinnedSpec.revisionId}' audience`)
-        }
-      } else if (this.tasks !== undefined && pinnedSpec.projectCode === this.tasks.route.projectCode) {
-        if ((person === undefined || this.tasks.roleInProject(person) === 'absent') && activeParticipantGrant === undefined) {
-          throw new TaskAdmissionError('grant-mismatch', 'Sender has no active project grant')
-        }
-      }
+    const audience: 'private' | 'group' = identity.chatType === 'group' ? 'group' : 'private'
+    if (audience === 'private' && pinnedSpec.dmMode === 'disabled') {
+      throw new TaskAdmissionError('grant-mismatch', `Published revision '${pinnedSpec.revisionId}' disables direct messages`)
+    }
+    const hasStaticTaskAuthorityGrant = this.tasks !== undefined
+      && pinnedSpec.projectCode === this.tasks.route.projectCode
+      && person !== undefined
+      && this.tasks.roleInProject(person) !== 'absent'
+    if (this.cloudDeploymentStore === undefined) {
+      throw new TaskAdmissionError('revoked', 'Cloud deployment store is not configured')
+    }
+    const liveAuth = this.cloudDeploymentStore.evaluateLivePublishedParticipantAuthorization({
+      revisionId: pinnedSpec.revisionId,
+      projectCode: pinnedSpec.projectCode,
+      audienceScope: pinnedSpec.audienceScope,
+      audience,
+      publishedAllowlist,
+      boundGroupChatId,
+      boundRouteId,
+      identity,
+      hasStaticTaskAuthorityGrant,
+    })
+    if (!liveAuth.allowed) {
+      throw new TaskAdmissionError(liveAuth.kind, liveAuth.reason)
+    }
+    const resolvedPerson = liveAuth.participantGrant?.person ?? person
+    if (audience === 'private') {
       return {
         audience: 'private',
-        person: activeParticipantGrant?.person ?? person,
+        person: resolvedPerson,
         readableSnapshotFiles: resolvePublishedReadableFiles(pinnedSpec, 'private'),
       }
     }
-    const expectedGroupChatId = pinnedSpec.pin.boundGroupChatId ?? pinnedSpec.boundRoute?.chatId ?? null
-    if (expectedGroupChatId === null || expectedGroupChatId !== identity.chatId) {
-      throw new TaskAdmissionError(
-        'grant-mismatch',
-        `Group '${identity.chatId}' is not bound to published revision '${pinnedSpec.revisionId}'`,
-      )
-    }
-    if (publishedAllowlist.length > 0) {
-      if (!publishedAllowlist.some(candidate => matchesVerifiedPerson(identity, candidate)) && activeParticipantGrant === undefined) {
-        throw new TaskAdmissionError('grant-mismatch', `Group sender is not in published revision '${pinnedSpec.revisionId}' audience`)
-      }
-    } else if (this.tasks !== undefined && pinnedSpec.projectCode === this.tasks.route.projectCode) {
-      if ((person === undefined || this.tasks.roleInProject(person) === 'absent') && activeParticipantGrant === undefined) {
-        throw new TaskAdmissionError('grant-mismatch', 'Group sender has no active project grant')
-      }
-    } else if (activeParticipantGrant === undefined) {
-      throw new TaskAdmissionError('grant-mismatch', 'Group sender has no active Feishu participant access grant')
-    }
-    const resolvedPerson = activeParticipantGrant?.person ?? person
+    const expectedGroupChatId = boundGroupChatId
     if (pinnedSpec.recipientPolicy === 'group_reply') {
       const access = assessGroupAudience(
         composeGroupAudience(requestAudience, true),
@@ -2589,6 +2732,49 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
 
   private presentReply(deliveryKey: string, reconciliation: DeliveryReconciliationResult): DeliveryReconciliationResult {
     if (reconciliation.state !== 'completed') return reconciliation
+    if (this.cloudDeploymentStore !== undefined) {
+      const pin = this.cloudDeploymentStore.getPinnedDelivery(deliveryKey)
+      const pinnedSession = this.pinnedSessions.get(reconciliation.sessionId)
+      if (pin?.webCapabilityRevoked === true || pinnedSession?.webPermit?.revokedDuringExecution === true) {
+        return {
+          state: 'failed',
+          requestId: reconciliation.requestId,
+          sessionId: reconciliation.sessionId,
+          error: 'Web capability was revoked before result delivery',
+        }
+      }
+      if (pin !== undefined) {
+        const spec = this.cloudDeploymentStore.resolvePinnedExecution(pin)
+        if (spec !== undefined) {
+          const identity = parseIngressDeliveryKey(deliveryKey)
+          const person = this.resolvePersonForPublishedDelivery(identity, spec)
+          const audience: 'private' | 'group' = identity.chatType === 'group' ? 'group' : 'private'
+          const hasStaticTaskAuthorityGrant = this.tasks !== undefined
+            && spec.projectCode === this.tasks.route.projectCode
+            && person !== undefined
+            && this.tasks.roleInProject(person) !== 'absent'
+          const liveAuth = this.cloudDeploymentStore.evaluateLivePublishedParticipantAuthorization({
+            revisionId: spec.revisionId,
+            projectCode: spec.projectCode,
+            audienceScope: spec.audienceScope,
+            audience,
+            publishedAllowlist: [...spec.readers, ...spec.approvers],
+            boundGroupChatId: spec.pin.boundGroupChatId ?? spec.boundRoute?.chatId ?? null,
+            boundRouteId: spec.boundRoute?.routeId ?? null,
+            identity,
+            hasStaticTaskAuthorityGrant,
+          })
+          if (!liveAuth.allowed) {
+            return {
+              state: 'failed',
+              requestId: reconciliation.requestId,
+              sessionId: reconciliation.sessionId,
+              error: liveAuth.reason,
+            }
+          }
+        }
+      }
+    }
     const question = this.routes?.clarifications.questionForDelivery(deliveryKey)
     if (question?.questionText) return { ...reconciliation, resultText: question.questionText, correlate: true }
     const exchange = this.routes?.clarifications.exchangeFor(deliveryKey)
@@ -2837,7 +3023,16 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
       const pinned = this.cloudDeploymentStore.getPinnedDelivery(request.deliveryKey)
       if (pinned !== undefined && this.cloudDeploymentStore.resolvePinnedExecution(pinned) !== undefined) {
         const purpose = request.purpose === 'group_notice' ? 'group_notice' : 'result'
-        await this.cloudDeploymentStore.recordPinnedDeliveryOutcome(request.deliveryKey, purpose, request.outcome)
+        const identity = parseIngressDeliveryKey(request.deliveryKey)
+        const destination = identity.chatType === 'group' && pinned.recipientPolicy !== 'group_reply'
+          ? (pinned.requesterDmChatId ?? identity.chatId)
+          : identity.chatId
+        await this.cloudDeploymentStore.recordPinnedDeliveryOutcome(
+          request.deliveryKey,
+          purpose,
+          request.outcome,
+          { messageId: request.messageId, destination },
+        )
         return {
           id: request.id,
           type: 'settle_result_ack',
@@ -3067,19 +3262,18 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
         }
       }
     }
-    if (this.cloudDeploymentStore?.hasRevokedParticipantGrant(pinnedSpec.projectCode, identity) === true) {
+    if (pinnedSpec.pin.webCapabilityRevoked === true) {
       return {
         id: request.id,
         type: 'authorize_result_ack',
         deliveryKey: request.deliveryKey,
         decision: 'deny',
-        reason: 'Participant Feishu access grant was revoked',
+        reason: 'Web capability was revoked before result delivery',
       }
     }
-    const activeParticipantGrant = this.cloudDeploymentStore?.findActiveParticipantGrant(pinnedSpec.projectCode, identity)
-    const effectivePerson = activeParticipantGrant?.person ?? person
     const publishedAllowlist = [...pinnedSpec.readers, ...pinnedSpec.approvers]
     const boundGroupChatId = pinnedSpec.pin.boundGroupChatId ?? pinnedSpec.boundRoute?.chatId ?? null
+    const boundRouteId = pinnedSpec.boundRoute?.routeId ?? null
     if (identity.chatType === undefined && boundGroupChatId !== null && identity.chatId === boundGroupChatId) {
       return {
         id: request.id,
@@ -3089,7 +3283,42 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
         reason: 'Group delivery requires explicit chatType',
       }
     }
-    if (identity.chatType !== 'group') {
+    const audience: 'private' | 'group' = identity.chatType === 'group' ? 'group' : 'private'
+    const hasStaticTaskAuthorityGrant = this.tasks !== undefined
+      && pinnedSpec.projectCode === this.tasks.route.projectCode
+      && person !== undefined
+      && this.tasks.roleInProject(person) !== 'absent'
+    if (this.cloudDeploymentStore === undefined) {
+      return {
+        id: request.id,
+        type: 'authorize_result_ack',
+        deliveryKey: request.deliveryKey,
+        decision: 'deny',
+        reason: 'Cloud deployment store is not configured',
+      }
+    }
+    const liveAuth = this.cloudDeploymentStore.evaluateLivePublishedParticipantAuthorization({
+      revisionId: pinnedSpec.revisionId,
+      projectCode: pinnedSpec.projectCode,
+      audienceScope: pinnedSpec.audienceScope,
+      audience,
+      publishedAllowlist,
+      boundGroupChatId,
+      boundRouteId,
+      identity,
+      hasStaticTaskAuthorityGrant,
+    })
+    if (!liveAuth.allowed) {
+      return {
+        id: request.id,
+        type: 'authorize_result_ack',
+        deliveryKey: request.deliveryKey,
+        decision: 'deny',
+        reason: liveAuth.reason,
+      }
+    }
+    const effectivePerson = liveAuth.participantGrant?.person ?? person
+    if (audience !== 'group') {
       if (request.purpose === 'group_notice') {
         return {
           id: request.id,
@@ -3108,27 +3337,6 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
           reason: `Published revision '${pinnedSpec.revisionId}' disables direct messages`,
         }
       }
-      if (publishedAllowlist.length > 0) {
-        if (!publishedAllowlist.some(candidate => matchesVerifiedPerson(identity, candidate)) && activeParticipantGrant === undefined) {
-          return {
-            id: request.id,
-            type: 'authorize_result_ack',
-            deliveryKey: request.deliveryKey,
-            decision: 'deny',
-            reason: `Sender is not authorized by pinned revision '${pinnedSpec.revisionId}'`,
-          }
-        }
-      } else if (this.tasks !== undefined && pinnedSpec.projectCode === this.tasks.route.projectCode) {
-        if ((effectivePerson === undefined || this.tasks.roleInProject(effectivePerson) === 'absent') && activeParticipantGrant === undefined) {
-          return {
-            id: request.id,
-            type: 'authorize_result_ack',
-            deliveryKey: request.deliveryKey,
-            decision: 'deny',
-            reason: 'Sender has no active project grant',
-          }
-        }
-      }
       return {
         id: request.id,
         type: 'authorize_result_ack',
@@ -3138,7 +3346,7 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
       }
     }
 
-    const expectedGroupChatId = pinnedSpec.pin.boundGroupChatId ?? pinnedSpec.boundRoute?.chatId ?? null
+    const expectedGroupChatId = boundGroupChatId
     if (expectedGroupChatId === null || expectedGroupChatId !== identity.chatId) {
       return {
         id: request.id,
@@ -3148,37 +3356,8 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
         reason: 'Group chat does not match pinned route',
       }
     }
-    if (publishedAllowlist.length > 0) {
-      if (!publishedAllowlist.some(candidate => matchesVerifiedPerson(identity, candidate)) && activeParticipantGrant === undefined) {
-        return {
-          id: request.id,
-          type: 'authorize_result_ack',
-          deliveryKey: request.deliveryKey,
-          decision: 'deny',
-          reason: `Group sender is not authorized by pinned revision '${pinnedSpec.revisionId}'`,
-        }
-      }
-    } else if (this.tasks !== undefined && pinnedSpec.projectCode === this.tasks.route.projectCode) {
-      if ((effectivePerson === undefined || this.tasks.roleInProject(effectivePerson) === 'absent') && activeParticipantGrant === undefined) {
-        return {
-          id: request.id,
-          type: 'authorize_result_ack',
-          deliveryKey: request.deliveryKey,
-          decision: 'deny',
-          reason: 'Group sender has no active project grant',
-        }
-      }
-    } else if (activeParticipantGrant === undefined) {
-      return {
-        id: request.id,
-        type: 'authorize_result_ack',
-        deliveryKey: request.deliveryKey,
-        decision: 'deny',
-        reason: 'Group sender has no active Feishu participant access grant',
-      }
-    }
     if (pinnedSpec.recipientPolicy === 'group_reply') {
-      const route = this.cloudDeploymentStore?.listBoundGroupRoutes().find(candidate => (
+      const route = this.cloudDeploymentStore.listBoundGroupRoutes().find(candidate => (
         candidate.appId === identity.appId && candidate.chatId === identity.chatId
       ))
       const access = assessGroupAudience(
@@ -3777,6 +3956,9 @@ async function buildPublishedPrompt(
   audience: 'private' | 'group',
   readableSnapshotFiles: readonly string[],
   conversationHistory: readonly Pick<PublishedConversationTurn, 'question' | 'reply'>[],
+  effectiveAllowedTools: ReadonlySet<string>,
+  effectiveWebCapabilities: readonly OptionalWebCapability[],
+  hasWebPermit: boolean,
 ): Promise<string> {
   const guidelinesFile = pinnedSpec.manifest.guidelinesFile
   let guidelinesText: string | undefined
@@ -3807,9 +3989,14 @@ async function buildPublishedPrompt(
     `model:${pinnedSpec.leadSeat.modelRoute.provider}/${pinnedSpec.leadSeat.modelRoute.model}`,
     `audience:${audience}`,
     `recipient-policy:${pinnedSpec.recipientPolicy}`,
-    `allowed-tools:${[...pinnedSpec.leadAllowedTools].join(',') || 'none'}`,
+    `allowed-tools:${[...effectiveAllowedTools].join(',') || 'none'}`,
     `readable-files:${readableSnapshotFiles.join(',') || 'none'}`,
   ]
+  if (effectiveWebCapabilities.length > 0 && !hasWebPermit) {
+    lines.push(
+      `web-command-policy:当前消息未附带公开网页访问指令许可，禁止调用 web_search 或 web_fetch。如用户需要公开网页检索或读取，请引导用户发送显式指令：${formatPublicWebCommandGuidance(effectiveWebCapabilities)}`,
+    )
+  }
   if (pinnedSpec.leadSeat.responsibility.trim() !== '') {
     lines.push(`lead-responsibility:${pinnedSpec.leadSeat.responsibility.trim()}`)
   }

@@ -185,6 +185,20 @@ describe('Search API triggering question', () => {
   it('omits ori_question by default', async () => {
     expect(await searchFromPrompt()).not.toHaveProperty('ori_question')
   })
+
+  it('omits ori_question when sendOriginalQuestion is enabled without a human prompt', async () => {
+    const fetchMock = vi.fn(async (_input: RequestInfo | URL, _init?: RequestInit) => jsonResponse(searchResponse()))
+    vi.stubGlobal('fetch', fetchMock)
+    const ctx = new Context()
+    try {
+      await ctx.plugin(WebRuntime, { searchProvider: 'deepseek-search-api' })
+      await ctx.plugin(webApiPlugin, { apiKey: 'ds-key', sendOriginalQuestion: true })
+      await ctx.web.search({ query: 'DeepSeek V4' })
+      const body = fetchMock.mock.calls[0]?.[1]?.body
+      if (typeof body !== 'string') throw new Error('expected JSON request body')
+      expect(JSON.parse(body)).not.toHaveProperty('ori_question')
+    } finally { await ctx.fiber.dispose() }
+  })
 })
 
 describe('Search API configuration and failures', () => {
@@ -257,5 +271,72 @@ describe('Search API account route', () => {
       expect(fallbackSearch).toHaveBeenCalledOnce()
       expect(fetchMock).not.toHaveBeenCalled()
     } finally { await ctx.fiber.dispose() }
+  })
+
+  it('inspects non-network readiness including resolved credential presence without making network calls', async () => {
+    const fetchMock = vi.fn()
+    vi.stubGlobal('fetch', fetchMock)
+    expect(await searchProvider({ ...options, apiKey: 'ds-key' }).inspectReadiness()).toMatchObject({
+      configured: true,
+      credentialRequired: true,
+      credentialPresent: true,
+      credentialRef: 'DEEPSEEK_API_KEY',
+    })
+    expect(await searchProvider({
+      baseURL: options.baseURL,
+      count: options.count,
+      resolveApiKey: async () => 'resolved-key',
+    }).inspectReadiness()).toMatchObject({
+      configured: true,
+      credentialRequired: true,
+      credentialPresent: true,
+    })
+    expect(await searchProvider({
+      baseURL: options.baseURL,
+      count: options.count,
+      resolveApiKey: async () => '',
+    }).inspectReadiness()).toMatchObject({
+      configured: true,
+      credentialRequired: true,
+      credentialPresent: false,
+    })
+    expect(await searchProvider({
+      baseURL: options.baseURL,
+      count: options.count,
+      resolveApiKey: async () => undefined,
+    }).inspectReadiness()).toMatchObject({
+      configured: true,
+      credentialRequired: true,
+      credentialPresent: false,
+      credentialRef: 'DEEPSEEK_API_KEY',
+    })
+    expect(await searchProvider({
+      baseURL: options.baseURL,
+      count: options.count,
+      resolveApiKey: async () => { throw new Error('store unavailable') },
+    }).inspectReadiness()).toMatchObject({
+      configured: true,
+      credentialRequired: true,
+      credentialPresent: false,
+    })
+    expect(await searchProvider({
+      baseURL: options.baseURL,
+      count: options.count,
+    }).inspectReadiness()).toMatchObject({
+      configured: true,
+      credentialRequired: true,
+      credentialPresent: false,
+    })
+    expect(await searchProvider({ ...options, accountRoute: true }).inspectReadiness()).toMatchObject({
+      configured: false,
+      credentialRequired: true,
+      credentialPresent: false,
+    })
+    expect(await searchProvider({ ...options, baseURL: 'not-a-url' }).inspectReadiness()).toMatchObject({
+      configured: false,
+      credentialRequired: true,
+      credentialPresent: false,
+    })
+    expect(fetchMock).not.toHaveBeenCalled()
   })
 })

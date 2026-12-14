@@ -543,6 +543,8 @@ export const PATCHES: readonly PatchEntry[] = [
   { path: 'packages/web/tool-web/src/search.ts', klass: 'A', reason: 'Fork web search behaviour.' },
   { path: 'packages/web/tool-web/src/fetch.ts', klass: 'A', reason: 'Fork web fetch behaviour.' },
   { path: 'packages/web/tool-web/src/trust.ts', klass: 'A', reason: 'Fork web trust policy.' },
+  { path: 'packages/web/web/src/types.ts', klass: 'A', reason: 'Non-network provider readiness inspection and web/search & web/fetch dispatch waterfall event types for Octopus cloud employee capability authorization.' },
+  { path: 'packages/web/web-fetch-http/src/provider.ts', klass: 'A', reason: 'Non-network readiness inspection on HttpFetchProvider for Octopus cloud employee public web fetch preflight.' },
   { path: 'packages/subagent/subagent/src/child-agent.ts', klass: 'A', reason: 'Fork child agent adjustment.' },
   { path: 'packages/session-query/tool-session-query/src/workspace-access.ts', klass: 'A', reason: "Fork scope authority: an assistant- or team-bound caller authorizes session-history targets through the assistant registry's binding scope instead of equal-cwd workspace membership; unbound callers keep the upstream cwd rule." },
   { path: 'packages/test-support/session-snapshot/src/identity.ts', klass: 'A', reason: 'Fork identity redaction: prefixed opaque ids generated inside tool-result text (for example an assistant profile id) must be claimable by shape so a fork scenario fixture stays a normalization fixed point.' },

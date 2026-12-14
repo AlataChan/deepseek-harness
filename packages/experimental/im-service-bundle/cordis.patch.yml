@@ -5,7 +5,31 @@
 - id: hmr
   disabled: true
 
+- id: web
+  config:
+    searchProvider: deepseek-search-api
+    fetchProvider: http
+
+- id: web-search-deepseek
+  disabled: true
+
+- id: web-deepseek-api
+  config:
+    apiKeyEnv: !!js "process.env.DSH_WEB_SEARCH_API_KEY_ENV ?? 'DEEPSEEK_WEB_SEARCH_API_KEY'"
+    baseURL: !!js "process.env.DEEPSEEK_SEARCH_API_BASE_URL ?? 'https://api.deepseek.com/v1/tools'"
+    sendOriginalQuestion: false
+
+- id: tool-web
+  config:
+    search: true
+    fetch: true
+    searchMaxQueries: 1
+    searchTimeoutMs: 60000
+
 - insert:
+    - id: tool-ask-user
+      name: '@deepseek-ai/dsh-tool-ask-user'
+
     - id: im-runtime
       name: '@deepseek-ai/dsh-experimental-im-feishu/runtime'
       inject: [agents, sessions, sessionPersistence, storage]
@@ -20,4 +44,4 @@
         systemdListenFd: !!js "process.env.DSH_IM_SYSTEMD_LISTEN === '1'"
         shutdownTimeoutMs: !!js "Number(process.env.DSH_IM_SHUTDOWN_TIMEOUT_MS ?? 10000)"
         maxActiveDeliveries: !!js "Number(process.env.DSH_IM_MAX_ACTIVE_DELIVERIES ?? 1)"
-        adminTls: !!js "process.env.DSH_IM_ADMIN_TLS_CERT && process.env.DSH_IM_ADMIN_TLS_KEY ? { host: process.env.DSH_IM_ADMIN_TLS_HOST ?? '127.0.0.1', port: Number(process.env.DSH_IM_ADMIN_TLS_PORT ?? 8444), certPath: process.env.DSH_IM_ADMIN_TLS_CERT, keyPath: process.env.DSH_IM_ADMIN_TLS_KEY, ...(process.env.DSH_IM_ADMIN_TLS_CA ? { caPath: process.env.DSH_IM_ADMIN_TLS_CA } : {}), ...(process.env.DSH_IM_ADMIN_BOOTSTRAP_SECRET ? { bootstrapSecret: process.env.DSH_IM_ADMIN_BOOTSTRAP_SECRET } : {}), ...(process.env.DSH_IM_ADMIN_BOOTSTRAP_EXPIRES_AT ? { bootstrapExpiresAt: process.env.DSH_IM_ADMIN_BOOTSTRAP_EXPIRES_AT } : {}), ...(process.env.DSH_IM_ADMIN_PROJECTS ? { authorizedProjects: process.env.DSH_IM_ADMIN_PROJECTS.split(',') } : {}), ...(process.env.DSH_IM_ADMIN_CREDENTIAL_REFS ? { provisionedModelCredentialRefs: process.env.DSH_IM_ADMIN_CREDENTIAL_REFS.split(',') } : {}), ...(process.env.DSH_IM_ROUTE_IPC_SOCKET ? { ingressRouteSocketPath: process.env.DSH_IM_ROUTE_IPC_SOCKET, ...(process.env.DSH_IM_ROUTE_IPC_ROOT && process.env.DSH_IM_ROUTE_IPC_TRUSTED_UID && process.env.DSH_IM_ROUTE_IPC_TRUSTED_GID ? { ingressRouteSocketRoot: process.env.DSH_IM_ROUTE_IPC_ROOT, ingressRouteTrustedUid: Number(process.env.DSH_IM_ROUTE_IPC_TRUSTED_UID), ingressRouteTrustedGid: Number(process.env.DSH_IM_ROUTE_IPC_TRUSTED_GID) } : {}) } : {}) } : undefined"
+        adminTls: !!js "process.env.DSH_IM_ADMIN_TLS_CERT && process.env.DSH_IM_ADMIN_TLS_KEY ? { host: process.env.DSH_IM_ADMIN_TLS_HOST ?? '127.0.0.1', port: Number(process.env.DSH_IM_ADMIN_TLS_PORT ?? 8444), certPath: process.env.DSH_IM_ADMIN_TLS_CERT, keyPath: process.env.DSH_IM_ADMIN_TLS_KEY, ...(process.env.DSH_IM_ADMIN_TLS_CA ? { caPath: process.env.DSH_IM_ADMIN_TLS_CA } : {}), ...(process.env.DSH_IM_ADMIN_BOOTSTRAP_SECRET ? { bootstrapSecret: process.env.DSH_IM_ADMIN_BOOTSTRAP_SECRET } : {}), ...(process.env.DSH_IM_ADMIN_BOOTSTRAP_EXPIRES_AT ? { bootstrapExpiresAt: process.env.DSH_IM_ADMIN_BOOTSTRAP_EXPIRES_AT } : {}), ...(process.env.DSH_IM_ADMIN_PROJECTS ? { authorizedProjects: process.env.DSH_IM_ADMIN_PROJECTS.split(',') } : {}), ...(process.env.DSH_IM_ADMIN_CREDENTIAL_REFS ? { provisionedModelCredentialRefs: process.env.DSH_IM_ADMIN_CREDENTIAL_REFS.split(',') } : {}), ...(process.env.DSH_WEB_SEARCH_PROBE_STATUS_PATH ? { webSearchProbeStatusPath: process.env.DSH_WEB_SEARCH_PROBE_STATUS_PATH } : {}), ...(process.env.DSH_IM_ROUTE_IPC_SOCKET ? { ingressRouteSocketPath: process.env.DSH_IM_ROUTE_IPC_SOCKET, ...(process.env.DSH_IM_ROUTE_IPC_ROOT && process.env.DSH_IM_ROUTE_IPC_TRUSTED_UID && process.env.DSH_IM_ROUTE_IPC_TRUSTED_GID ? { ingressRouteSocketRoot: process.env.DSH_IM_ROUTE_IPC_ROOT, ingressRouteTrustedUid: Number(process.env.DSH_IM_ROUTE_IPC_TRUSTED_UID), ingressRouteTrustedGid: Number(process.env.DSH_IM_ROUTE_IPC_TRUSTED_GID) } : {}) } : {}) } : undefined"

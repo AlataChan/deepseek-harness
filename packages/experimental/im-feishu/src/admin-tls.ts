@@ -17,10 +17,12 @@ import type { AddressInfo } from 'node:net'
 import { readFile } from 'node:fs/promises'
 import { z } from 'zod'
 import {
+  capabilityAudienceSchema,
   cloudAudiencePersonSchema,
   cloudReleaseManifestSchema,
   detectForbiddenManifestFields,
   negotiateCloudPublishProtocol,
+  optionalWebCapabilitySchema,
 } from './cloud-release.ts'
 import {
   CloudDeploymentError,
@@ -28,8 +30,9 @@ import {
   type AuthenticatedAdmin,
   type AuthenticatedOrgDevice,
   type CloudDeploymentStore,
+  type DeploymentRevisionRecord,
 } from './cloud-deployment-store.ts'
-import { publicationAudienceScopeSchema } from './cloud-org-schema.ts'
+import { publicationAudienceScopeSchema, type PublicationRequestRecord } from './cloud-org-schema.ts'
 import { sharedChatListInput, sharedChatReadInput, sharedChatSendInput, SharedChatError, type SharedEmployeeChat } from './shared-employee-chat.ts'
 import { identifierFamilies } from './person-identity.ts'
 
@@ -218,15 +221,31 @@ const requestSubmitBodySchema = z.object({
   audienceScope: publicationAudienceScopeSchema.optional(),
   organizationWideConfirmed: z.boolean().optional(),
   baseActiveRevisionId: z.string().trim().min(1).max(128).optional(),
+  includeCapabilityDetails: z.boolean().optional(),
 }).strict()
 
 const requestListBodySchema = z.object({
   status: z.enum(['pending', 'approved', 'rejected', 'activated', 'activation_failed']).optional(),
   query: z.string().max(128).optional(),
+  includeCapabilityDetails: z.boolean().optional(),
 }).strict()
 
 const requestGetBodySchema = z.object({
   requestId: z.string().trim().min(1).max(128),
+  includeCapabilityDetails: z.boolean().optional(),
+}).strict()
+
+const inspectBodySchema = z.object({
+  includeCapabilityDetails: z.boolean().optional(),
+}).strict()
+
+const capabilityDisableBodySchema = z.object({
+  employeeId: z.string().trim().min(1).max(128),
+  capability: optionalWebCapabilitySchema,
+  audience: capabilityAudienceSchema,
+  expectedAuthorizationSeq: z.number().int().nonnegative(),
+  operationId: z.string().trim().min(1).max(128),
+  reason: z.string().max(512).optional(),
 }).strict()
 
 const requestDecideBodySchema = z.object({
@@ -240,11 +259,13 @@ const requestDecideBodySchema = z.object({
   reason: z.string().max(512).optional(),
   enableIngress: z.boolean().optional(),
   autoActivate: z.boolean().optional(),
+  includeCapabilityDetails: z.boolean().optional(),
 }).strict()
 
 const requestActivateBodySchema = z.object({
   requestId: z.string().trim().min(1).max(128),
   enableIngress: z.boolean().optional(),
+  includeCapabilityDetails: z.boolean().optional(),
 }).strict()
 
 const checkAccessBodySchema = z.object({
@@ -413,6 +434,15 @@ export class ResidentAdminTlsServer {
         return
       }
 
+      if (pathname === '/v1/admin/capabilities/readiness') {
+        if (!emptyBodySchema.safeParse(parsedJson).success) {
+          sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'Capability readiness endpoint accepts an empty object' })
+          return
+        }
+        sendJson(res, 200, await this.store.getPublicWebReadiness())
+        return
+      }
+
       if (pathname === '/v1/org/enroll/first-admin/begin') {
         if (!this.consumeQuota(this.enrollTimestamps, this.config.enrollRateLimitWindowMs, this.config.maxEnrollsPerWindow)) {
           sendJson(res, 429, { code: 'RATE_LIMITED', message: 'Too many enrollment attempts; retry later' })
@@ -560,6 +590,7 @@ export class ResidentAdminTlsServer {
         || pathname === '/v1/org/requests/list'
         || pathname === '/v1/org/requests/get'
         || pathname === '/v1/org/deployments/check-access'
+        || pathname === '/v1/org/capabilities/status'
       ) {
         const device = this.authenticateDeviceRequest(req)
         if (!this.consumeQuota(this.mutationTimestamps, this.config.mutationRateLimitWindowMs, this.config.maxMutationsPerWindow)) {
@@ -698,7 +729,12 @@ export class ResidentAdminTlsServer {
                 ? { baseActiveRevisionId: parsed.data.baseActiveRevisionId }
                 : {}),
             })
-            sendJson(res, 200, submitted)
+            const includeDetails = parsed.data.includeCapabilityDetails === true
+            sendJson(res, 200, {
+              ...submitted,
+              request: projectPublicationRequestForWire(submitted.request, includeDetails),
+              revision: projectRevisionForWire(submitted.revision, includeDetails),
+            })
             return
           }
           case '/v1/org/shared/chat/list':
@@ -736,7 +772,12 @@ export class ResidentAdminTlsServer {
               sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'Invalid request list filter' })
               return
             }
-            sendJson(res, 200, await this.store.listPublicationRequests(device, parsed.data))
+            const listed = await this.store.listPublicationRequests(device, parsed.data)
+            const includeDetails = parsed.data.includeCapabilityDetails === true
+            sendJson(res, 200, {
+              ...listed,
+              requests: listed.requests.map(reqItem => projectPublicationRequestForWire(reqItem, includeDetails)),
+            })
             return
           }
           case '/v1/org/requests/get': {
@@ -746,7 +787,17 @@ export class ResidentAdminTlsServer {
               return
             }
             const requestRecord = await this.store.getPublicationRequest(device, parsed.data.requestId)
-            sendJson(res, 200, { request: requestRecord })
+            sendJson(res, 200, {
+              request: projectPublicationRequestForWire(requestRecord, parsed.data.includeCapabilityDetails === true),
+            })
+            return
+          }
+          case '/v1/org/capabilities/status': {
+            if (!emptyBodySchema.safeParse(parsedJson).success) {
+              sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'Capability status endpoint accepts an empty object' })
+              return
+            }
+            sendJson(res, 200, await this.store.getCapabilityStatus())
             return
           }
           case '/v1/org/deployments/check-access': {
@@ -836,7 +887,13 @@ export class ResidentAdminTlsServer {
             sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'Invalid publication decision fields' })
             return
           }
-          sendJson(res, 200, await this.store.decidePublicationRequest(actor, parsed.data))
+          const decided = await this.store.decidePublicationRequest(actor, parsed.data)
+          const includeDetails = parsed.data.includeCapabilityDetails === true
+          sendJson(res, 200, {
+            ...decided,
+            request: projectPublicationRequestForWire(decided.request, includeDetails),
+            ...(decided.revision !== undefined ? { revision: projectRevisionForWire(decided.revision, includeDetails) } : {}),
+          })
           return
         }
         case '/v1/org/requests/activate': {
@@ -845,9 +902,15 @@ export class ResidentAdminTlsServer {
             sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'requestId is required' })
             return
           }
-          sendJson(res, 200, await this.store.activateApprovedRequest(actor, parsed.data.requestId, {
+          const activated = await this.store.activateApprovedRequest(actor, parsed.data.requestId, {
             enableIngress: parsed.data.enableIngress,
-          }))
+          })
+          const includeDetails = parsed.data.includeCapabilityDetails === true
+          sendJson(res, 200, {
+            ...activated,
+            request: projectPublicationRequestForWire(activated.request, includeDetails),
+            ...(activated.revision !== undefined ? { revision: projectRevisionForWire(activated.revision, includeDetails) } : {}),
+          })
           return
         }
         case '/v1/org/notifications/test-dm': {
@@ -921,12 +984,38 @@ export class ResidentAdminTlsServer {
           return
         }
         case '/v1/admin/deployments/inspect': {
-          if (!emptyBodySchema.safeParse(parsedJson).success) {
-            sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'Inspect endpoint accepts an empty object' })
+          const parsed = inspectBodySchema.safeParse(parsedJson)
+          if (!parsed.success) {
+            sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'Invalid inspect fields' })
             return
           }
           const snapshot = await this.store.inspect(actor)
-          sendJson(res, 200, snapshot)
+          const includeDetails = parsed.data.includeCapabilityDetails === true
+          sendJson(res, 200, {
+            ...snapshot,
+            revisions: snapshot.revisions.map(rev => projectRevisionForWire(rev, includeDetails)),
+          })
+          return
+        }
+        case '/v1/admin/capabilities/status': {
+          if (!emptyBodySchema.safeParse(parsedJson).success) {
+            sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'Capability status endpoint accepts an empty object' })
+            return
+          }
+          sendJson(res, 200, await this.store.getCapabilityStatus())
+          return
+        }
+        case '/v1/admin/deployments/capabilities/disable': {
+          const parsed = capabilityDisableBodySchema.safeParse(parsedJson)
+          if (!parsed.success) {
+            sendJson(res, 400, {
+              code: 'INVALID_REQUEST',
+              message: 'Disable capability requires employeeId, capability, audience, expectedAuthorizationSeq, and operationId',
+            })
+            return
+          }
+          const disabled = await this.store.disableEmployeeCapability(actor, parsed.data)
+          sendJson(res, 200, disabled)
           return
         }
         case '/v1/admin/feishu/group-binding/begin': {
@@ -1051,6 +1140,9 @@ export class ResidentAdminTlsServer {
           ...(error.details?.currentGeneration !== undefined
             ? { currentGeneration: error.details.currentGeneration }
             : {}),
+          ...(error.details?.currentAuthorizationSeq !== undefined
+            ? { currentAuthorizationSeq: error.details.currentAuthorizationSeq }
+            : {}),
         })
         return
       }
@@ -1094,6 +1186,34 @@ export class ResidentAdminTlsServer {
     if (timestamps.length >= limit) return false
     timestamps.push(now)
     return true
+  }
+}
+
+function projectRevisionForWire(
+  revision: DeploymentRevisionRecord,
+  includeCapabilityDetails: boolean,
+): DeploymentRevisionRecord {
+  if (includeCapabilityDetails) return revision
+  const { approvedAtSeq: _approvedAtSeq, revokedAt: _revokedAt, ...legacy } = revision
+  return legacy
+}
+
+function projectPublicationRequestForWire(
+  record: PublicationRequestRecord,
+  includeCapabilityDetails: boolean,
+): PublicationRequestRecord {
+  if (includeCapabilityDetails) return record
+  const { capabilityDiffs: _capabilityDiffs, ...legacyDiff } = record.diffSummary
+  const decision = record.decision === null
+    ? null
+    : (() => {
+      const { approvedAtSeq: _approvedAtSeq, ...legacyDecision } = record.decision
+      return legacyDecision
+    })()
+  return {
+    ...record,
+    diffSummary: legacyDiff,
+    decision,
   }
 }
 

@@ -276,6 +276,25 @@ async function switchInstalledRelease(releaseDir, moveRelease) {
     }
     await fs.chmod(stage, 0o755)
     await fs.access(join(stage, 'scripts/octopus-first-admin.mjs'))
+    // Take a verified pre-upgrade backup of the resident SQLite store before switching releases.
+    const residentSqlite = `/var/lib/dsh-im/${slug}/state/tenant-runtime.sqlite`
+    if (existsSync(residentSqlite)) {
+      const backupDir = `/var/lib/dsh-im/${slug}/backups/pre-upgrade-${tag}-${Date.now()}`
+      await fs.mkdir(backupDir, { recursive: true, mode: 0o700 })
+      const backupSqlite = join(backupDir, 'store-backup.sqlite')
+      runCmd(join(previous, 'node/bin/node'), [
+        '--input-type=module',
+        '-e',
+        `import { DatabaseSync } from 'node:sqlite'; import { createHash } from 'node:crypto'; import { readFileSync, writeFileSync } from 'node:fs';`
+        + ` const db = new DatabaseSync(${JSON.stringify(residentSqlite)}, { readOnly: true });`
+        + ` const row = db.prepare('SELECT version FROM units WHERE name = ?').get('im_cloud_deployment');`
+        + ` db.exec("VACUUM INTO '" + ${JSON.stringify(backupSqlite)}.replaceAll("'", "''") + "'");`
+        + ` db.close();`
+        + ` const buf = readFileSync(${JSON.stringify(backupSqlite)});`
+        + ` const sha256 = createHash('sha256').update(buf).digest('hex');`
+        + ` writeFileSync(${JSON.stringify(join(backupDir, 'backup-manifest.json'))}, JSON.stringify({ version: 1, domain: 'im_cloud_deployment', schemaVersion: row?.version ?? 0, sourcePath: ${JSON.stringify(residentSqlite)}, backupFileName: 'store-backup.sqlite', sha256, bytes: buf.byteLength, createdAt: new Date().toISOString() }, null, 2) + '\\n', { mode: 0o600 });`,
+      ])
+    }
     if (hasIngressEnv && existsSync(ingressProfileDir)) {
       previousIngressPkg = await fs.readFile(join(ingressProfileDir, 'package.json'), 'utf8').catch(() => null)
       previousIngressPatch = await fs.readFile(join(ingressProfileDir, 'cordis.patch.yml'), 'utf8').catch(() => null)

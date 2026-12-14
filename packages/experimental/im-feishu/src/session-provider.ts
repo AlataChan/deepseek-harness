@@ -17,6 +17,8 @@ import { lstatSync, realpathSync } from 'node:fs'
 import { isAbsolute, resolve } from 'node:path'
 import { z } from 'zod'
 import type { Context } from '@deepseek-ai/cordis'
+import { LlmError } from '@deepseek-ai/dsh-llm'
+import { ReasoningEffortId } from '@deepseek-ai/dsh-llm/brand'
 import { SessionHandleClosedError } from '@deepseek-ai/dsh-session-persistence'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import type { Agent, AgentHandle } from '@deepseek-ai/dsh-agent'
@@ -122,6 +124,7 @@ export interface TenantAgentSessionProviderConfig {
   readonly modelSelection?: {
     readonly provider: string
     readonly model: string
+    readonly reasoningEffort?: string | undefined
   } | undefined
   /** Maximum allowed reconciliation event rows read from storage. */
   readonly maxReconciliationEvents: number
@@ -224,6 +227,7 @@ export class TenantAgentSessionProvider implements AgentSessionProvider {
   private readonly maxReconciliationEvents: number
   private readonly sessions: Context['sessions']
   private readonly agents: Context['agents']
+  private readonly llm: Context['llm'] | undefined
   private readonly persistence: Context['sessionPersistence']
   private readonly presets: OptionalAgentPresetRegistry | undefined
   private readonly disposePresetGuard: (() => void) | undefined
@@ -252,6 +256,7 @@ export class TenantAgentSessionProvider implements AgentSessionProvider {
     this.maxReconciliationEvents = config.maxReconciliationEvents
     this.sessions = ctx.sessions
     this.agents = ctx.agents
+    this.llm = ctx.get('llm')
     this.persistence = ctx.sessionPersistence
     this.presets = resolveAgentPresetRegistry(ctx)
     this.cwd = validateCwd(config.cwd)
@@ -313,7 +318,11 @@ export class TenantAgentSessionProvider implements AgentSessionProvider {
     signal: AbortSignal,
     reservedSessionId?: SessionId,
     executionCwd?: string,
-    modelOverride?: { readonly provider: string; readonly model: string },
+    modelOverride?: {
+      readonly provider: string
+      readonly model: string
+      readonly reasoningEffort?: string | undefined
+    },
   ): Promise<Agent> {
     signal.throwIfAborted()
 
@@ -377,10 +386,33 @@ export class TenantAgentSessionProvider implements AgentSessionProvider {
     this.ownedSessions.add(sessionId)
 
     const effectiveModel = modelOverride ?? this.config.modelSelection
+    let resolvedReasoningEffort: ReasoningEffortId | undefined
+    if (effectiveModel?.reasoningEffort !== undefined && effectiveModel.reasoningEffort.trim() !== '') {
+      const candidate = ReasoningEffortId(effectiveModel.reasoningEffort.trim())
+      const llm = this.llm
+      const providerRegistered = llm?.listProviders().some(item => item.id === effectiveModel.provider) ?? false
+      if (llm !== undefined && providerRegistered) {
+        try {
+          await llm.resolveCallConfig({
+            provider: effectiveModel.provider,
+            model: effectiveModel.model,
+            reasoningEffort: candidate,
+          }, signal)
+          resolvedReasoningEffort = candidate
+        } catch (error) {
+          if (!(error instanceof LlmError && error.code === 'UNSUPPORTED_REASONING_EFFORT')) {
+            throw error
+          }
+        }
+      } else {
+        resolvedReasoningEffort = candidate
+      }
+    }
     const agentOptions = effectiveModel
       ? {
         provider: effectiveModel.provider,
         model: effectiveModel.model,
+        ...(resolvedReasoningEffort !== undefined ? { reasoningEffort: resolvedReasoningEffort } : {}),
       }
       : undefined
 

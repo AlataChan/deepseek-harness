@@ -27,12 +27,15 @@ import {
   linuxCapabilityInventorySchema,
   RemoteResidentAdminClient,
   ResidentAdminClientError,
+  seatRequestsOptionalWebGrants,
   signDeviceProof,
   type AuthoredEmployeeProfileLike,
   type AuthoredStandingTeamLike,
   type AuthoredTeamSeatLike,
+  type CapabilityDisableState,
   type CloudReleaseManifest,
   type CloudReleaseValidationReport,
+  type CloudWebReadinessSnapshot,
   type DerivedCloudRelease,
   type LinuxCapabilityInventory,
 } from '@deepseek-ai/dsh-experimental-im-feishu/desktop'
@@ -56,6 +59,7 @@ import {
   type CloudActivateInput,
   type CloudActivateResult,
   type CloudAdminChallengeBeginResult,
+  type CloudCapabilityStatusClient,
   type CloudFirstAdminBeginInput,
   type CloudFirstAdminBeginResult,
   type CloudGroupBindingBeginInput,
@@ -1042,6 +1046,25 @@ export class CloudPublishStore {
 
     const liveInventory = this.state.lastCapabilities
     const effectiveTenantId = input.tenantId ?? liveInventory?.tenantId ?? this.state.tenantId ?? 'local-preflight'
+    if (input.sourceKind !== 'employee' && input.webGrants !== undefined && seatRequestsOptionalWebGrants({ webGrants: input.webGrants })) {
+      throw new RemoteError(
+        'desktopIm/cloud-invalid-input',
+        'Optional public web capabilities are only supported on reviewed single-employee publications',
+        {},
+      )
+    }
+    let liveWebReadiness: CloudWebReadinessSnapshot | undefined
+    let liveDisabledCapabilities: readonly CapabilityDisableState[] = []
+    if (this.state.endpointUrl !== undefined) {
+      const capabilityStatus = await this.fetchLiveCapabilityStatusLocked().catch(() => null)
+      if (capabilityStatus !== null) {
+        liveWebReadiness = capabilityStatus.webReadiness
+        liveDisabledCapabilities = capabilityStatus.disabledCapabilities
+      } else {
+        const publicReadiness = await this.requireClient().probeWebReadiness().catch(() => null)
+        if (publicReadiness !== null) liveWebReadiness = publicReadiness.webReadiness
+      }
+    }
     const inventory: LinuxCapabilityInventory = liveInventory ?? createLinuxCapabilityInventory({
       tenantId: effectiveTenantId,
       authorizedProjects: [input.projectCode],
@@ -1089,6 +1112,9 @@ export class CloudPublishStore {
         defaultModelCredentialRef: input.defaultModelCredentialRef,
         ...(input.extraRequiredSkills !== undefined ? { extraRequiredSkills: input.extraRequiredSkills } : {}),
         ...(input.stripLocalOnlyCapabilities !== undefined ? { stripLocalOnlyCapabilities: input.stripLocalOnlyCapabilities } : {}),
+        ...(input.webGrants !== undefined ? { webGrants: input.webGrants } : {}),
+        ...(liveWebReadiness !== undefined ? { webReadiness: liveWebReadiness } : {}),
+        ...(liveDisabledCapabilities.length > 0 ? { disabledCapabilities: liveDisabledCapabilities } : {}),
         ...(input.seatOverrides !== undefined ? { seatOverrides: input.seatOverrides } : {}),
         ...(normalizedAudience !== undefined ? { desiredAudience: normalizedAudience } : {}),
         inventory,
@@ -1764,9 +1790,13 @@ export class CloudPublishStore {
       }
       const { client, deviceToken, member } = await this.requireEnrolledDeviceLocked()
       const { derived, verifiedFiles } = await this.reviewedRelease(input)
+      const includeCapabilityDetails = this.supportsManifestV3()
       let submissionRequestId = input.submissionRequestId
       if (input.reusePending) {
-        const inbox = await this.callAdmin(() => client.listPublicationRequests(deviceToken, { status: 'pending' }))
+        const inbox = await this.callAdmin(() => client.listPublicationRequests(deviceToken, {
+          status: 'pending',
+          ...(includeCapabilityDetails ? { includeCapabilityDetails: true } : {}),
+        }))
         const pending = inbox.requests.find(request =>
           request.authorDeviceId === member.deviceId && request.authorMemberId === member.memberId
           && request.manifestDigest === derived.validation.manifestDigest && request.audienceScope === input.audienceScope
@@ -1780,6 +1810,7 @@ export class CloudPublishStore {
         audienceScope: input.audienceScope,
         organizationWideConfirmed: input.organizationWideConfirmed,
         ...(input.baseActiveRevisionId !== undefined ? { baseActiveRevisionId: input.baseActiveRevisionId } : {}),
+        ...(includeCapabilityDetails ? { includeCapabilityDetails: true } : {}),
       }))
       const { draft: _d, ...rest } = this.state
       this.state = { ...rest, schemaVersion: 2 }
@@ -1809,16 +1840,32 @@ export class CloudPublishStore {
     return { derived, verifiedFiles }
   }
 
-  /** Return the catalog visible to the connected member. */
-  async listSharedEmployees() {
+  /**
+   * Return the shared-employee catalog visible to the connected member.
+   *
+   * @returns Tenant shared-employee catalog and direct-publishing flag.
+   */
+  async listSharedEmployees(): Promise<z.output<typeof sharedEmployeeCatalogSchema>> {
     const { client, deviceToken } = await this.requireEnrolledDeviceLocked()
     return this.callAdmin(async () => sharedEmployeeCatalogSchema.parse(await client.sharedEmployeeRequest(deviceToken, 'employees/list', {})))
   }
 
-  /** Publish only the locally reviewed employee revision to the whole organization. */
-  publishSharedEmployee(rawInput: CloudPublicationRequestSubmitInput) {
+  /**
+   * Publish only the locally reviewed employee revision to the whole organization.
+   *
+   * @param rawInput - Selected local employee revision, reviewed files, and confirmed audience.
+   * @returns Active published shared-employee revision metadata.
+   */
+  publishSharedEmployee(rawInput: CloudPublicationRequestSubmitInput): Promise<z.output<typeof sharedEmployeePublishResultSchema>> {
     return this.mutate(async () => {
       const input = parseReviewedInput(cloudPublicationRequestSubmitInputSchema, rawInput)
+      if (input.webGrants !== undefined && seatRequestsOptionalWebGrants({ webGrants: input.webGrants })) {
+        throw new RemoteError(
+          'desktopIm/cloud-invalid-input',
+          'Optional public web capabilities require reviewed publication and administrator approval; member direct publishing stays tool-free',
+          {},
+        )
+      }
       if (input.sourceKind !== 'employee' || input.audienceScope !== 'organization_wide'
         || !input.organizationWideConfirmed || !input.expectedManifestDigest) {
         throw new RemoteError('desktopIm/cloud-invalid-input', 'Confirm the reviewed employee release for the organization', {})
@@ -1836,21 +1883,36 @@ export class CloudPublishStore {
     })
   }
 
-  /** Load conversation titles for the enrolled member. */
-  async listSharedEmployeeChats(employeeId: string) {
+  /**
+   * Load conversation titles for the enrolled member.
+   *
+   * @param employeeId - Shared employee identifier.
+   * @returns Member-owned conversation summaries.
+   */
+  async listSharedEmployeeChats(employeeId: string): Promise<z.output<typeof sharedEmployeeChatsSchema>> {
     const { client, deviceToken } = await this.requireEnrolledDeviceLocked()
     return this.callAdmin(async () => sharedEmployeeChatsSchema.parse(await client.sharedEmployeeRequest(deviceToken, 'shared/chat/list', { employeeId })))
   }
 
-  /** Read the selected private conversation from Linux. */
-  async readSharedEmployeeChat(rawInput: ReadSharedEmployeeChat) {
+  /**
+   * Read the selected private conversation from Linux.
+   *
+   * @param rawInput - Employee and conversation identifiers.
+   * @returns Completed turns from the member's private conversation.
+   */
+  async readSharedEmployeeChat(rawInput: ReadSharedEmployeeChat): Promise<z.output<typeof sharedEmployeeChatSchema>> {
     const input = readSharedEmployeeChatSchema.parse(rawInput)
     const { client, deviceToken } = await this.requireEnrolledDeviceLocked()
     return this.callAdmin(async () => sharedEmployeeChatSchema.parse(await client.sharedEmployeeRequest(deviceToken, 'shared/chat/read', input)))
   }
 
-  /** Execute a member-authored turn on the connected Linux runtime. */
-  async sendSharedEmployeeMessage(rawInput: SendSharedEmployeeMessage) {
+  /**
+   * Execute a member-authored turn on the connected Linux runtime.
+   *
+   * @param rawInput - Conversation target, message text, and idempotent request ID.
+   * @returns Updated private conversation transcript.
+   */
+  async sendSharedEmployeeMessage(rawInput: SendSharedEmployeeMessage): Promise<z.output<typeof sharedEmployeeChatSchema>> {
     const input = sendSharedEmployeeMessageSchema.parse(rawInput)
     const { client, deviceToken } = await this.requireEnrolledDeviceLocked()
     return this.callAdmin(async () => sharedEmployeeChatSchema.parse(await client.sharedEmployeeRequest(deviceToken, 'shared/chat/send', input)))
@@ -1869,7 +1931,11 @@ export class CloudPublishStore {
   }): Promise<CloudPublicationInboxResult> {
     return this.mutate(async () => {
       const { client, deviceToken } = await this.requireEnrolledDeviceLocked()
-      const listed = await this.callAdmin(() => client.listPublicationRequests(deviceToken, filter))
+      const includeCapabilityDetails = this.supportsManifestV3()
+      const listed = await this.callAdmin(() => client.listPublicationRequests(deviceToken, {
+        ...(filter ?? {}),
+        ...(includeCapabilityDetails ? { includeCapabilityDetails: true } : {}),
+      }))
       return {
         tenantId: this.state.tenantId ?? listed.requests[0]?.tenantId ?? 'unknown',
         organizationName: this.state.organizationName ?? null,
@@ -1891,8 +1957,44 @@ export class CloudPublishStore {
   getPublicationRequest(requestId: string): Promise<CloudPublicationRequestClient> {
     return this.mutate(async () => {
       const { client, deviceToken } = await this.requireEnrolledDeviceLocked()
-      return this.callAdmin(() => client.getPublicationRequest(deviceToken, requestId))
+      const includeCapabilityDetails = this.supportsManifestV3()
+      return this.callAdmin(() => client.getPublicationRequest(
+        deviceToken,
+        requestId,
+        includeCapabilityDetails ? { includeCapabilityDetails: true } : undefined,
+      ))
     })
+  }
+
+  /**
+   * Query live public web readiness, active employee effective grants, monotonic authorization
+   * sequence, and active capability disablements from Linux. Returns `null` when disconnected
+   * or when speaking to an older Linux resident service without the capability status endpoint.
+   *
+   * @returns Authenticated capability status snapshot, or `null` when unsupported or disconnected.
+   */
+  getCapabilityStatus(): Promise<CloudCapabilityStatusClient | null> {
+    return this.mutate(() => this.fetchLiveCapabilityStatusLocked())
+  }
+
+  private supportsManifestV3(): boolean {
+    return this.state.lastCapabilities?.manifestVersions.includes(3) === true
+  }
+
+  private async fetchLiveCapabilityStatusLocked(): Promise<CloudCapabilityStatusClient | null> {
+    if (this.state.endpointUrl === undefined) return null
+    const client = this.requireClient()
+    if (this.state.orgMember !== undefined) {
+      const deviceToken = await this.owner.getOrgDeviceToken?.()
+      if (deviceToken !== undefined && deviceToken !== '') {
+        return this.callAdmin(() => client.getCapabilityStatus(deviceToken))
+      }
+    }
+    const adminToken = await this.owner.getAdminToken()
+    if (adminToken !== undefined && adminToken !== '') {
+      return this.callAdmin(() => client.getAdminCapabilityStatus(adminToken))
+    }
+    return null
   }
 
   private buildTransientOrConfiguredClient(input: {
