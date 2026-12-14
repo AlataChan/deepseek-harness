@@ -7,16 +7,18 @@
  * bundle's embedded Node 24 binary so upgrades and binary rollbacks share one verified
  * code path, enforce non-symlink file checks, verify stopped systemd units when requested,
  * reconcile ingress route storage and legacy host profiles/v5-only systemd drop-ins coherently
- * for in-place installed rollbacks, keep out-of-place `--output-sqlite` staging strictly isolated
- * (source read-only, requiring `--skip-host-reconcile`, refusing conflicting live host targets),
- * support both cross-schema (`--target-schema-version 4`) and same-schema point-release
- * (`--target-schema-version 5`) first-run rollbacks plus verified idempotent retries,
- * and restore tenant-owned permissions (`0600`) after root-run maintenance.
+ * for in-place installed rollbacks, enforce canonical offline and out-of-place `--output-sqlite`
+ * isolation (source, `--backup-dir`, and live Linux service roots strictly read-only; requires
+ * `--skip-host-reconcile`; rejects ambiguous symlink aliases, same-directory siblings, backup-dir
+ * outputs, and live-service destinations before mutation; places isolated ingress/pointer backup
+ * artifacts next to the isolated output), support both cross-schema (`--target-schema-version 4`)
+ * and same-schema point-release (`--target-schema-version 5`) first-run rollbacks plus verified
+ * idempotent retries, and restore tenant-owned permissions (`0600`) after root-run maintenance.
  */
 import { execFileSync } from 'node:child_process'
 import { constants as fsConstants, existsSync } from 'node:fs'
 import { promises as fs } from 'node:fs'
-import { basename, dirname, join, resolve } from 'node:path'
+import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { pathToFileURL } from 'node:url'
 import {
@@ -137,15 +139,62 @@ async function writeProfileFileAtomic(profileDir, fileName, contents, mode, owne
 }
 
 /**
- * Canonicalize a target file path by resolving its parent directory via `realpath` when present,
- * falling back to `path.resolve`, so symlinked prefixes like `/tmp` vs `/private/tmp` compare cleanly.
+ * Canonicalize a target file or directory path by walking upward to the deepest existing ancestor,
+ * resolving it with `fs.realpath`, and rejoining any non-existent trailing segments. Detects
+ * symlinked directories and nested non-existent targets uniformly across Linux and macOS.
  * @param {string} targetPath - Absolute or relative path.
- * @returns {Promise<string>} Canonical path for equality checks.
+ * @returns {Promise<string>} Canonical path for identity and containment checks.
  */
 async function canonicalTargetPath(targetPath) {
   const abs = resolve(targetPath)
-  const parentReal = await fs.realpath(dirname(abs)).catch(() => dirname(abs))
-  return join(parentReal, basename(abs))
+  const trailing = []
+  let probe = abs
+  while (true) {
+    try {
+      const resolved = await fs.realpath(probe)
+      return trailing.length === 0 ? resolved : join(resolved, ...trailing.reverse())
+    } catch (error) {
+      if (!(error && typeof error === 'object' && 'code' in error && error.code === 'ENOENT')) {
+        return trailing.length === 0 ? probe : join(probe, ...trailing.reverse())
+      }
+      const parent = dirname(probe)
+      if (parent === probe) return abs
+      trailing.push(basename(probe))
+      probe = parent
+    }
+  }
+}
+
+/**
+ * Return true when canonical `candidate` equals or resides inside canonical `root`.
+ * @param {string} candidate - Canonical path to test.
+ * @param {string} root - Canonical ancestor directory path.
+ * @returns {boolean} True when `candidate` is equal to or nested beneath `root`.
+ */
+function isSameOrWithinPath(candidate, root) {
+  const rel = relative(root, candidate)
+  return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel))
+}
+
+/**
+ * Reject an existing symlink or non-regular file target before mutating any state.
+ * @param {string} targetPath - Target file path to inspect.
+ * @param {string} label - Flag label for diagnostics.
+ */
+async function assertOutputNotSymlinkIfPresent(targetPath, label) {
+  let st
+  try {
+    st = await fs.lstat(targetPath)
+  } catch (error) {
+    if (error && typeof error === 'object' && 'code' in error && error.code === 'ENOENT') return
+    throw error
+  }
+  if (st.isSymbolicLink() || !st.isFile()) {
+    throw createCodedError(
+      'INVALID_ARGUMENT',
+      `Flag ${label} '${targetPath}' must be a regular file, not a symlink or directory. No files were modified.`,
+    )
+  }
 }
 
 /**
@@ -703,23 +752,72 @@ async function main() {
     const explicitPublishRootRaw = optionalStringFlag(flags, 'publish-root')
     const publishRoot = explicitPublishRootRaw !== undefined ? resolve(explicitPublishRootRaw) : undefined
 
-    const outputSlug = process.platform === 'linux' ? LINUX_TENANT_SQLITE_RE.exec(outputSqlitePath)?.[1] : undefined
-    const newerSlug = process.platform === 'linux' ? LINUX_TENANT_SQLITE_RE.exec(newerSqlitePath)?.[1] : undefined
+    await assertOutputNotSymlinkIfPresent(outputSqlitePath, '--output-sqlite')
+    const canonicalNewer = await canonicalTargetPath(newerSqlitePath)
+    const canonicalOutput = await canonicalTargetPath(outputSqlitePath)
+    const canonicalBackupDir = await canonicalTargetPath(backupDir)
+    const canonicalNewerDir = dirname(canonicalNewer)
+    const canonicalOutputDir = dirname(canonicalOutput)
+    const canonicalIngress = explicitIngressSqlite !== undefined
+      ? await canonicalTargetPath(explicitIngressSqlite)
+      : undefined
+    const canonicalPublishRoot = publishRoot !== undefined
+      ? await canonicalTargetPath(publishRoot)
+      : undefined
+    const canonicalDefaultIngress = await canonicalTargetPath(DEFAULT_INGRESS_SQLITE)
+
+    if (newerSqlitePath !== outputSqlitePath && canonicalNewer === canonicalOutput) {
+      throw createCodedError(
+        'INVALID_ARGUMENT',
+        `Flags --newer-sqlite '${newerSqlitePath}' and --output-sqlite '${outputSqlitePath}' resolve to the same canonical file '${canonicalNewer}' through different paths; refusing ambiguous symlink alias. No files were modified.`,
+      )
+    }
+
+    const outputSlug = process.platform === 'linux' ? LINUX_TENANT_SQLITE_RE.exec(canonicalOutput)?.[1] : undefined
+    const newerSlug = process.platform === 'linux' ? LINUX_TENANT_SQLITE_RE.exec(canonicalNewer)?.[1] : undefined
     if (outputSlug !== undefined && newerSlug !== undefined && outputSlug !== newerSlug) {
       throw createCodedError(
         'TENANT_IDENTITY_MISMATCH',
         `Flag --newer-sqlite tenant slug '${newerSlug}' contradicts --output-sqlite tenant slug '${outputSlug}'. No files were modified.`,
       )
     }
-    const canonicalNewer = await canonicalTargetPath(newerSqlitePath)
-    const canonicalOutput = await canonicalTargetPath(outputSqlitePath)
     const isInPlace = canonicalNewer === canonicalOutput
     const isOutOfPlace = !isInPlace
     const identitySlug = outputSlug ?? newerSlug
     const isInstalledInPlace = outputSlug !== undefined && isInPlace
 
-    // Enforce strict out-of-place isolation BEFORE resolving live host targets or mutating any file:
-    // out-of-place staging keeps the live source read-only and refuses conflicting live host options.
+    const protectedLiveRoots = process.platform === 'linux'
+      ? await Promise.all([
+          canonicalTargetPath('/var/lib/dsh-im'),
+          canonicalTargetPath('/etc/dsh-im'),
+          canonicalTargetPath('/etc/systemd/system'),
+          canonicalTargetPath(installRoot),
+        ])
+      : []
+    const matchingProtectedRoot = (candidate) => protectedLiveRoots.find(root => isSameOrWithinPath(candidate, root))
+
+    if (isSameOrWithinPath(canonicalOutput, canonicalBackupDir)) {
+      throw createCodedError(
+        'INVALID_ARGUMENT',
+        `Flag --output-sqlite '${outputSqlitePath}' cannot reside inside --backup-dir '${backupDir}'. No files were modified.`,
+      )
+    }
+    if (canonicalIngress !== undefined && isSameOrWithinPath(canonicalIngress, canonicalBackupDir)) {
+      throw createCodedError(
+        'INVALID_ARGUMENT',
+        `Flag --ingress-sqlite '${explicitIngressSqlite}' cannot reside inside --backup-dir '${backupDir}'. No files were modified.`,
+      )
+    }
+    if (canonicalPublishRoot !== undefined && isSameOrWithinPath(canonicalPublishRoot, canonicalBackupDir)) {
+      throw createCodedError(
+        'INVALID_ARGUMENT',
+        `Flag --publish-root '${publishRoot}' cannot reside inside --backup-dir '${backupDir}'. No files were modified.`,
+      )
+    }
+
+    // Enforce canonical offline and out-of-place isolation BEFORE resolving live host targets or
+    // mutating any file: out-of-place runs keep source, backup-dir, and all live host service
+    // paths read-only and refuse conflicting or ambiguous targets fail-closed.
     if (isOutOfPlace) {
       if (explicitTargetReleaseRaw !== undefined) {
         throw createCodedError(
@@ -727,37 +825,84 @@ async function main() {
           'Flag --target-release-dir cannot be combined with out-of-place --output-sqlite staging; set --output-sqlite equal to --newer-sqlite for an in-place host rollback. No files were modified.',
         )
       }
-      if (!skipHostReconcile && (newerSlug !== undefined || outputSlug !== undefined)) {
+      if (!skipHostReconcile) {
         throw createCodedError(
           'INVALID_ARGUMENT',
-          'Out-of-place --output-sqlite cannot reconcile installed host profiles, systemd drop-ins, or /opt/octopus/current while live --newer-sqlite remains in place; pass --skip-host-reconcile for isolated staging or set --output-sqlite equal to --newer-sqlite for in-place rollback. No files were modified.',
+          'Out-of-place --output-sqlite cannot reconcile installed host profiles, systemd drop-ins, or /opt/octopus/current while --newer-sqlite remains in place; pass --skip-host-reconcile for isolated staging or set --output-sqlite equal to --newer-sqlite for in-place rollback. No files were modified.',
         )
       }
-      if (newerSlug !== undefined && dirname(canonicalOutput) === dirname(canonicalNewer)) {
+      if (canonicalOutputDir === canonicalNewerDir) {
         throw createCodedError(
           'INVALID_ARGUMENT',
-          `Out-of-place --output-sqlite '${outputSqlitePath}' must use an isolated directory separate from live store '${newerSqlitePath}' so live revocations-carryforward.json is not overwritten. No files were modified.`,
+          `Out-of-place --output-sqlite '${outputSqlitePath}' must use an isolated directory separate from source store '${newerSqlitePath}' so source revocations-carryforward.json is not overwritten. No files were modified.`,
         )
       }
-      if (explicitIngressSqlite !== undefined) {
-        const canonicalIngress = await canonicalTargetPath(explicitIngressSqlite)
-        const canonicalDefaultIngress = await canonicalTargetPath(DEFAULT_INGRESS_SQLITE)
-        if (canonicalIngress === canonicalDefaultIngress) {
+      if (isSameOrWithinPath(canonicalOutput, join(canonicalNewerDir, 'deployments'))) {
+        throw createCodedError(
+          'INVALID_ARGUMENT',
+          `Out-of-place --output-sqlite '${outputSqlitePath}' cannot reside under source deployments directory '${join(canonicalNewerDir, 'deployments')}'. No files were modified.`,
+        )
+      }
+      if (
+        isSameOrWithinPath(join(canonicalOutputDir, 'ingress-pre-rollback'), canonicalBackupDir)
+        || isSameOrWithinPath(canonicalBackupDir, join(canonicalOutputDir, 'ingress-pre-rollback'))
+      ) {
+        throw createCodedError(
+          'INVALID_ARGUMENT',
+          `Out-of-place output directory '${canonicalOutputDir}' collides with --backup-dir '${backupDir}'. No files were modified.`,
+        )
+      }
+      const outputProtectedRoot = matchingProtectedRoot(canonicalOutput)
+      if (outputProtectedRoot !== undefined) {
+        throw createCodedError(
+          'INVALID_ARGUMENT',
+          `Out-of-place --output-sqlite '${outputSqlitePath}' cannot target live host service path '${outputProtectedRoot}'; stage into an isolated directory outside live service roots or run in-place against the live tenant store. No files were modified.`,
+        )
+      }
+      if (canonicalIngress !== undefined) {
+        const ingressProtectedRoot = matchingProtectedRoot(canonicalIngress)
+        if (ingressProtectedRoot !== undefined || canonicalIngress === canonicalDefaultIngress) {
           throw createCodedError(
             'INVALID_ARGUMENT',
-            `Out-of-place --output-sqlite cannot mutate live installed ingress store '${DEFAULT_INGRESS_SQLITE}'; omit --ingress-sqlite or pass an isolated copy. No files were modified.`,
+            `Out-of-place --output-sqlite cannot mutate live host ingress store '${explicitIngressSqlite}'; omit --ingress-sqlite or pass an isolated copy. No files were modified.`,
+          )
+        }
+        if (
+          canonicalIngress === canonicalNewer
+          || canonicalIngress === canonicalOutput
+          || dirname(canonicalIngress) === canonicalNewerDir
+        ) {
+          throw createCodedError(
+            'INVALID_ARGUMENT',
+            `Out-of-place --ingress-sqlite '${explicitIngressSqlite}' must be an isolated copy outside source directory '${canonicalNewerDir}'. No files were modified.`,
           )
         }
       }
-      if (publishRoot !== undefined && newerSlug !== undefined) {
-        const livePublishRoot = await canonicalTargetPath(`/var/lib/dsh-im/${newerSlug}/state/deployments/snapshots`)
-        const canonicalPublishRoot = await canonicalTargetPath(publishRoot)
-        if (canonicalPublishRoot === livePublishRoot) {
+      if (canonicalPublishRoot !== undefined) {
+        const publishProtectedRoot = matchingProtectedRoot(canonicalPublishRoot)
+        if (publishProtectedRoot !== undefined) {
           throw createCodedError(
             'INVALID_ARGUMENT',
-            `Out-of-place --output-sqlite cannot mutate live snapshot publish root '${publishRoot}'; omit --publish-root or pass an isolated copy. No files were modified.`,
+            `Out-of-place --output-sqlite cannot mutate live snapshot publish root '${publishRoot}' under '${publishProtectedRoot}'; omit --publish-root or pass an isolated copy. No files were modified.`,
           )
         }
+        if (
+          canonicalPublishRoot === canonicalNewerDir
+          || isSameOrWithinPath(canonicalPublishRoot, join(canonicalNewerDir, 'deployments'))
+        ) {
+          throw createCodedError(
+            'INVALID_ARGUMENT',
+            `Out-of-place --publish-root '${publishRoot}' must be isolated from source directory '${canonicalNewerDir}'. No files were modified.`,
+          )
+        }
+      }
+    } else if (process.platform === 'linux') {
+      const outputProtectedRoot = matchingProtectedRoot(canonicalOutput)
+      if (outputProtectedRoot !== undefined && outputSlug === undefined) {
+        throw createCodedError(
+          'INVALID_ARGUMENT',
+          `In-place recovery under live host path '${outputProtectedRoot}' is permitted only for canonical '/var/lib/dsh-im/<slug>/state/tenant-runtime.sqlite', got '${outputSqlitePath}'. No files were modified.`,
+        )
       }
     }
 
@@ -771,10 +916,12 @@ async function main() {
     const ingressSqlitePath = explicitIngressSqlite !== undefined
       ? resolve(explicitIngressSqlite)
       : (isInstalledInPlace && existsSync(DEFAULT_INGRESS_SQLITE) ? DEFAULT_INGRESS_SQLITE : undefined)
+    const usesDefaultIngress = ingressSqlitePath !== undefined
+      && (await canonicalTargetPath(ingressSqlitePath)) === canonicalDefaultIngress
     const ingressOwner = explicitIngressOwner
-      ?? (ingressSqlitePath === DEFAULT_INGRESS_SQLITE ? DEFAULT_INGRESS_OWNER : undefined)
+      ?? (usesDefaultIngress ? DEFAULT_INGRESS_OWNER : undefined)
     const effectiveIngressUnit = explicitIngressUnit
-      ?? (requireStoppedUnit !== undefined && ingressSqlitePath === DEFAULT_INGRESS_SQLITE
+      ?? (requireStoppedUnit !== undefined && usesDefaultIngress
         ? DEFAULT_INGRESS_UNIT
         : undefined)
 

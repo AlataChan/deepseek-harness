@@ -1847,11 +1847,104 @@ systemctl daemon-reload`)
     `Out-of-place inside live tenant state dir must refuse with INVALID_ARGUMENT, got: ${oopSameLiveDirRefusal.stderr}`,
   )
 
+  // Finding 1.1r packaged offline/live isolation vectors:
+  // offline source -> live `/var/lib/dsh-im/...` (staged or live filename, with or without `--skip-host-reconcile`),
+  // offline same-dir sibling, live `--publish-root` (same or sibling slug), backup-dir output, and symlink alias!
+  await inside('bash', '-lc', 'mkdir -p /tmp/qa-oop-offline-src && cp /var/lib/dsh-im/a/state/tenant-runtime.sqlite /tmp/qa-oop-offline-src/tenant-runtime.sqlite && ln -sfn /var/lib/dsh-im/a/state /tmp/qa-oop-alias')
+  const oopOfflineToLiveStagedNoSkip = await insideExit([
+    '/opt/octopus/bin/octopus-store-recovery', 'recover-rollback',
+    '--backup-dir', manualV5BkpDir,
+    '--newer-sqlite', '/tmp/qa-oop-offline-src/tenant-runtime.sqlite',
+    '--output-sqlite', '/var/lib/dsh-im/a/state/staged-from-offline.sqlite',
+    '--target-schema-version', '5',
+  ])
+  requireCondition(
+    oopOfflineToLiveStagedNoSkip.code !== 0 && oopOfflineToLiveStagedNoSkip.stderr.includes('INVALID_ARGUMENT'),
+    `Offline-to-live staged output without --skip-host-reconcile must refuse with INVALID_ARGUMENT, got: ${oopOfflineToLiveStagedNoSkip.stderr}`,
+  )
+  const oopOfflineToLiveStagedWithSkip = await insideExit([
+    '/opt/octopus/bin/octopus-store-recovery', 'recover-rollback',
+    '--backup-dir', manualV5BkpDir,
+    '--newer-sqlite', '/tmp/qa-oop-offline-src/tenant-runtime.sqlite',
+    '--output-sqlite', '/var/lib/dsh-im/a/state/staged-from-offline.sqlite',
+    '--target-schema-version', '5',
+    '--skip-host-reconcile',
+  ])
+  requireCondition(
+    oopOfflineToLiveStagedWithSkip.code !== 0 && oopOfflineToLiveStagedWithSkip.stderr.includes('INVALID_ARGUMENT'),
+    `Offline-to-live staged output with --skip-host-reconcile must refuse with INVALID_ARGUMENT, got: ${oopOfflineToLiveStagedWithSkip.stderr}`,
+  )
+  const oopOfflineToLiveSqliteRefusal = await insideExit([
+    '/opt/octopus/bin/octopus-store-recovery', 'recover-rollback',
+    '--backup-dir', manualV5BkpDir,
+    '--newer-sqlite', '/tmp/qa-oop-offline-src/tenant-runtime.sqlite',
+    '--output-sqlite', '/var/lib/dsh-im/a/state/tenant-runtime.sqlite',
+    '--target-schema-version', '5',
+    '--skip-host-reconcile',
+  ])
+  requireCondition(
+    oopOfflineToLiveSqliteRefusal.code !== 0 && oopOfflineToLiveSqliteRefusal.stderr.includes('INVALID_ARGUMENT'),
+    `Offline-to-live tenant-runtime.sqlite must refuse with INVALID_ARGUMENT, got: ${oopOfflineToLiveSqliteRefusal.stderr}`,
+  )
+  const oopOfflineSameDirRefusal = await insideExit([
+    '/opt/octopus/bin/octopus-store-recovery', 'recover-rollback',
+    '--backup-dir', manualV5BkpDir,
+    '--newer-sqlite', '/tmp/qa-oop-offline-src/tenant-runtime.sqlite',
+    '--output-sqlite', '/tmp/qa-oop-offline-src/staged-sibling.sqlite',
+    '--target-schema-version', '5',
+    '--skip-host-reconcile',
+  ])
+  requireCondition(
+    oopOfflineSameDirRefusal.code !== 0 && oopOfflineSameDirRefusal.stderr.includes('INVALID_ARGUMENT'),
+    `Offline same-directory sibling must refuse with INVALID_ARGUMENT, got: ${oopOfflineSameDirRefusal.stderr}`,
+  )
+  const oopLivePublishRootRefusal = await insideExit([
+    '/opt/octopus/bin/octopus-store-recovery', 'recover-rollback',
+    '--backup-dir', manualV5BkpDir,
+    '--newer-sqlite', '/tmp/qa-oop-offline-src/tenant-runtime.sqlite',
+    '--output-sqlite', '/tmp/qa-oop-refuse/staged.sqlite',
+    '--publish-root', '/var/lib/dsh-im/a/state/deployments/snapshots',
+    '--target-schema-version', '5',
+    '--skip-host-reconcile',
+  ])
+  requireCondition(
+    oopLivePublishRootRefusal.code !== 0 && oopLivePublishRootRefusal.stderr.includes('INVALID_ARGUMENT'),
+    `Out-of-place with live publish root must refuse with INVALID_ARGUMENT, got: ${oopLivePublishRootRefusal.stderr}`,
+  )
+  const oopBackupDirOutputRefusal = await insideExit([
+    '/opt/octopus/bin/octopus-store-recovery', 'recover-rollback',
+    '--backup-dir', manualV5BkpDir,
+    '--newer-sqlite', '/var/lib/dsh-im/a/state/tenant-runtime.sqlite',
+    '--output-sqlite', `${manualV5BkpDir}/staged-in-backup.sqlite`,
+    '--target-schema-version', '5',
+    '--skip-host-reconcile',
+  ])
+  requireCondition(
+    oopBackupDirOutputRefusal.code !== 0 && oopBackupDirOutputRefusal.stderr.includes('INVALID_ARGUMENT'),
+    `Output inside --backup-dir must refuse with INVALID_ARGUMENT, got: ${oopBackupDirOutputRefusal.stderr}`,
+  )
+  const oopSymlinkAliasRefusal = await insideExit([
+    '/opt/octopus/bin/octopus-store-recovery', 'recover-rollback',
+    '--backup-dir', manualV5BkpDir,
+    '--newer-sqlite', '/var/lib/dsh-im/a/state/tenant-runtime.sqlite',
+    '--output-sqlite', '/tmp/qa-oop-alias/tenant-runtime.sqlite',
+    '--target-schema-version', '5',
+    '--skip-host-reconcile',
+  ])
+  requireCondition(
+    oopSymlinkAliasRefusal.code !== 0 && oopSymlinkAliasRefusal.stderr.includes('INVALID_ARGUMENT'),
+    `Ambiguous in-place symlink alias must refuse with INVALID_ARGUMENT, got: ${oopSymlinkAliasRefusal.stderr}`,
+  )
+
+  // Permitted isolated out-of-place control WITH isolated ingress copy: stages ingress-pre-rollback
+  // under /tmp/qa-oop-ok/ and leaves manualV5BkpDir plus all live host surfaces byte-identical!
+  await inside('bash', '-lc', 'mkdir -p /tmp/qa-oop-ok && cp /var/lib/dsh-im/ingress/state/ingress-routes.sqlite /tmp/qa-oop-ok/ingress-copy.sqlite')
   const oopIsolatedOk = await insideExit([
     '/opt/octopus/bin/octopus-store-recovery', 'recover-rollback',
     '--backup-dir', manualV5BkpDir,
     '--newer-sqlite', '/var/lib/dsh-im/a/state/tenant-runtime.sqlite',
     '--output-sqlite', '/tmp/qa-oop-ok/staged.sqlite',
+    '--ingress-sqlite', '/tmp/qa-oop-ok/ingress-copy.sqlite',
     '--target-schema-version', '5',
     '--skip-host-reconcile',
   ])
@@ -1862,18 +1955,20 @@ systemctl daemon-reload`)
      console.log(JSON.stringify({
        stagedSqlite: existsSync('/tmp/qa-oop-ok/staged.sqlite'),
        stagedLedger: existsSync('/tmp/qa-oop-ok/revocations-carryforward.json'),
+       isolatedIngressBackup: existsSync('/tmp/qa-oop-ok/ingress-pre-rollback/backup-manifest.json'),
+       backupDirUntouched: !existsSync(${JSON.stringify(manualV5BkpDir)} + '/ingress-pre-rollback'),
      }));`,
   )
   requireCondition(
-    oopOutputsPresent === '{"stagedSqlite":true,"stagedLedger":true}',
-    `Expected isolated out-of-place outputs under /tmp/qa-oop-ok, got ${oopOutputsPresent}`,
+    oopOutputsPresent === '{"stagedSqlite":true,"stagedLedger":true,"isolatedIngressBackup":true,"backupDirUntouched":true}',
+    `Expected isolated out-of-place outputs without mutating backupDir, got ${oopOutputsPresent}`,
   )
   const postOopSurface = await snapshotExtendedHostSurface()
   requireCondition(
     JSON.stringify(postOopSurface) === JSON.stringify(preOopSurface),
     `Out-of-place staging and refusals must leave all live host files byte-identical: before=${JSON.stringify(preOopSurface)} after=${JSON.stringify(postOopSurface)}`,
   )
-  await inside('rm', '-rf', '/tmp/qa-oop-refuse', '/tmp/qa-oop-ok')
+  await inside('rm', '-rf', '/tmp/qa-oop-refuse', '/tmp/qa-oop-ok', '/tmp/qa-oop-offline-src', '/tmp/qa-oop-alias')
 
   const manualRbRun1 = await insideExit([
     '/opt/octopus/bin/octopus-store-recovery', 'recover-rollback',
@@ -1939,8 +2034,13 @@ systemctl daemon-reload`)
     oopWithTargetReleaseRefused: true,
     oopLiveIngressRefused: true,
     oopSameLiveDirRefused: true,
-    oopIsolatedOk: true,
-    oopOutputsVerified: true,
+    oopOfflineToLiveRefused: true,
+    oopOfflineSameDirRefused: true,
+    oopLivePublishRootRefused: true,
+    oopBackupDirOutputRefused: true,
+    oopSymlinkAliasRefused: true,
+    oopIsolatedWithIngressOk: true,
+    oopBackupDirUntouched: true,
     liveHostSurfaceByteIdentical: true,
   })
 

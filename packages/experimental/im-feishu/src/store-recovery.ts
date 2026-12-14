@@ -11,13 +11,19 @@
  *   retaining same-cycle lower-schema backups across same-schema point upgrades.
  * - First-run rollback validates backup SHA-256 attribution against the current epoch's active
  *   backups before mutating any file, projects acknowledged revocations (including pre-backup
- *   shared-employee revisions withdrawn and replaced before rollback, scoped strictly by immutable
- *   `revisionId`/`manifestDigest`), carries forward settled/suppressed pre-backup and post-backup
- *   deliveries plus same-schema `web_dispatch_audit` / `capability_disable_ops`, and transitions
- *   the store to `phase: 'rolled_back'` with cryptographic state digests.
- * - Out-of-place recovery (`outputSqlitePath !== newerSqlitePath`) leaves the source database
- *   read-only and never auto-infers or mutates live snapshot `current` pointers outside an
- *   isolated output directory.
+ *   and post-backup shared-employee revisions withdrawn and replaced before rollback, scoped
+ *   strictly by immutable `revisionId`/`manifestDigest`), carries forward settled/suppressed
+ *   pre-backup and post-backup deliveries plus same-schema `web_dispatch_audit` /
+ *   `capability_disable_ops`, and transitions the store to `phase: 'rolled_back'` with
+ *   cryptographic state digests.
+ * - `upgradeStoreWithVerifiedBackup` reapplies any active rollback carry-forward ledger on
+ *   both cross-schema (`v4 -> v5`) and same-schema (`v5 -> v5`) upgrades before marking the
+ *   ledger `consumed_by_upgrade`, without overwriting newer authorized public identities.
+ * - Out-of-place recovery (`canonicalOutput !== canonicalNewer`) leaves the source database,
+ *   source directory, input `--backup-dir`, and live Linux `/var/lib/dsh-im` service paths
+ *   strictly read-only; rejects ambiguous symlink aliases, same-directory siblings, backup-dir
+ *   outputs, and live-service destinations before any mutation; and routes isolated ingress/
+ *   pointer backup artifacts under `dirname(outputSqlitePath)`.
  * - In-place retries against an active rollback succeed idempotently only when both tenant and
  *   previously verified ingress stores remain logically unchanged (including when ingress is
  *   omitted on retry, which verifies and preserves the prior ingress state identity).
@@ -26,8 +32,8 @@
  */
 
 import { createHash, randomUUID } from 'node:crypto'
-import { copyFile, lstat, mkdir, open, readdir, readFile, rename, stat, unlink } from 'node:fs/promises'
-import { basename, dirname, join, resolve } from 'node:path'
+import { copyFile, lstat, mkdir, open, readdir, readFile, realpath, rename, stat, unlink } from 'node:fs/promises'
+import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { z } from 'zod'
 import {
@@ -37,6 +43,7 @@ import {
   type BoundFeishuGroupRoute,
   type CapabilityDisableOpRecord,
 } from './cloud-deployment-store.ts'
+import { deterministicUuid } from './cloud-org-schema.ts'
 import {
   capabilityDisableStateSchema,
   type CapabilityDisableState,
@@ -1580,6 +1587,13 @@ export async function createVerifiedStoreBackup(options: {
     const writeDb = new DatabaseSync(options.sqlitePath)
     try {
       writeDb.exec('PRAGMA busy_timeout = 5000')
+      if (
+        schemaVersion >= CLOUD_DEPLOYMENT_SCHEMA_VERSION
+        && existingLedgerEntry !== undefined
+        && (existingLedgerEntry.ledger.lifecycleState ?? 'active_rollback') === 'active_rollback'
+      ) {
+        reapplyCarryForwardLedgerOnUpgrade(writeDb, existingLedgerEntry.ledger, domainName, nowIso)
+      }
       writeRecoveryLineageToDb(writeDb, domainName, nextLineage)
       checkpointWalBestEffort(writeDb)
     } finally {
@@ -1745,9 +1759,16 @@ export async function upgradeStoreWithVerifiedBackup(options: {
     }
     if (current < targetSchemaVersion) {
       db.prepare('UPDATE units SET version = ? WHERE name = ?').run(targetSchemaVersion, domainName)
-      if (targetSchemaVersion >= CLOUD_DEPLOYMENT_SCHEMA_VERSION && existingLedgerEntry !== undefined) {
-        reapplyCarryForwardLedgerOnUpgrade(db, existingLedgerEntry.ledger, domainName, nowIso)
-      }
+    }
+    if (
+      targetSchemaVersion >= CLOUD_DEPLOYMENT_SCHEMA_VERSION
+      && existingLedgerEntry !== undefined
+      && (
+        current < targetSchemaVersion
+        || (existingLedgerEntry.ledger.lifecycleState ?? 'active_rollback') === 'active_rollback'
+      )
+    ) {
+      reapplyCarryForwardLedgerOnUpgrade(db, existingLedgerEntry.ledger, domainName, nowIso)
     }
     writeRecoveryLineageToDb(db, domainName, nextLineage)
     checkpointWalBestEffort(db)
@@ -1922,21 +1943,84 @@ function formatErrorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
 }
 
+const LINUX_LIVE_STATE_ROOT = '/var/lib/dsh-im'
+
+async function canonicalizeTargetPath(targetPath: string): Promise<string> {
+  const abs = resolve(targetPath)
+  const trailing: string[] = []
+  let probe = abs
+  while (true) {
+    try {
+      const resolved = await realpath(probe)
+      return trailing.length === 0 ? resolved : join(resolved, ...trailing.reverse())
+    } catch (error) {
+      if (!isErrnoCode(error, 'ENOENT')) {
+        return trailing.length === 0 ? probe : join(probe, ...trailing.reverse())
+      }
+      const parent = dirname(probe)
+      if (parent === probe) return abs
+      trailing.push(basename(probe))
+      probe = parent
+    }
+  }
+}
+
+function isSameOrWithinPath(candidate: string, root: string): boolean {
+  const rel = relative(root, candidate)
+  return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel))
+}
+
+interface VerifiedSharedRevisionRecord {
+  readonly employeeId: string
+  readonly revisionId: string
+  readonly manifestDigest: string
+  readonly sourceRevision: number
+}
+
+function extractVerifiedSharedRevisionRecord(
+  revId: string,
+  rev: Record<string, unknown>,
+): VerifiedSharedRevisionRecord | null {
+  if (isRollbackTombstoneRevision(rev) || rev.status === 'failed') return null
+  if (typeof rev.uploadRequestId !== 'string' || !rev.uploadRequestId.startsWith('shared:')) return null
+  if (typeof rev.tenantId !== 'string' || rev.tenantId.length === 0) return null
+  if (typeof rev.createdByTokenId !== 'string' || !rev.createdByTokenId.startsWith('member:')) return null
+  const memberId = rev.createdByTokenId.slice('member:'.length)
+  if (memberId.length === 0) return null
+  if (typeof rev.manifestDigest !== 'string' || !SHA256_HEX_RE.test(rev.manifestDigest)) return null
+  const manifest = rev.manifest
+  if (typeof manifest !== 'object' || manifest === null || Array.isArray(manifest)) return null
+  const manifestRec = manifest as Record<string, unknown>
+  if (manifestRec.sourceKind !== 'employee') return null
+  const target = manifestRec.target
+  if (typeof target !== 'object' || target === null || Array.isArray(target)) return null
+  const targetRec = target as Record<string, unknown>
+  if (typeof targetRec.id !== 'string' || targetRec.id.length === 0) return null
+  const sourceRevision = typeof targetRec.sourceRevision === 'number'
+    && Number.isInteger(targetRec.sourceRevision)
+    && targetRec.sourceRevision >= 0
+    ? targetRec.sourceRevision
+    : 0
+  const employeeId = deterministicUuid(JSON.stringify([rev.tenantId, memberId, targetRec.id]))
+  const expectedUploadRequestId = `shared:${createHash('sha256').update(JSON.stringify([employeeId, rev.manifestDigest])).digest('hex')}`
+  if (rev.uploadRequestId !== expectedUploadRequestId) return null
+  return { employeeId, revisionId: revId, manifestDigest: rev.manifestDigest, sourceRevision }
+}
+
 async function resolveRollbackPublishRoot(
   explicitPublishRoot: string | undefined,
   outputSqlitePath: string,
-  newerSqlitePath: string,
+  canonicalOutput: string,
+  canonicalNewer: string,
   backupRevisions: Map<string, Record<string, unknown>>,
   newerRevisions: Map<string, Record<string, unknown>>,
 ): Promise<string | null> {
   if (explicitPublishRoot !== undefined) return explicitPublishRoot
-  const resolvedOutput = resolve(outputSqlitePath)
-  const resolvedNewer = resolve(newerSqlitePath)
-  const isInPlace = resolvedOutput === resolvedNewer
-  const sameDirectoryAsSource = dirname(resolvedOutput) === dirname(resolvedNewer)
+  const isInPlace = canonicalOutput === canonicalNewer
+  const sameDirectoryAsSource = dirname(canonicalOutput) === dirname(canonicalNewer)
 
   // Only inspect `<dirname(output)>/deployments/snapshots` when operating in-place OR when
-  // the out-of-place output lives in its own isolated directory separate from the live source.
+  // the out-of-place output lives in its own isolated directory separate from the source.
   if (isInPlace || !sameDirectoryAsSource) {
     const defaultRoot = join(dirname(outputSqlitePath), 'deployments', 'snapshots')
     const defaultStat = await lstat(defaultRoot).catch((error: unknown) => {
@@ -2085,6 +2169,125 @@ export async function recoverStoreForBinaryRollback(options: {
     throw new StoreRecoveryError('BACKUP_INTEGRITY_FAILED', 'Pre-upgrade backup SHA-256 digest or size mismatch')
   }
 
+  try {
+    const outStat = await lstat(options.outputSqlitePath)
+    if (outStat.isSymbolicLink() || !outStat.isFile()) {
+      throw new StoreRecoveryError('STORE_INVALID', `Output SQLite path '${options.outputSqlitePath}' must be a regular file`)
+    }
+  } catch (error) {
+    if (error instanceof StoreRecoveryError) throw error
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+  }
+
+  const canonicalNewer = await canonicalizeTargetPath(options.newerSqlitePath)
+  const canonicalOutput = await canonicalizeTargetPath(options.outputSqlitePath)
+  const canonicalBackupDir = await canonicalizeTargetPath(options.backupDir)
+  const canonicalNewerDir = dirname(canonicalNewer)
+  const canonicalOutputDir = dirname(canonicalOutput)
+  const canonicalIngress = options.ingressSqlitePath !== undefined
+    ? await canonicalizeTargetPath(options.ingressSqlitePath)
+    : undefined
+  const canonicalPublishRoot = options.publishRoot !== undefined
+    ? await canonicalizeTargetPath(options.publishRoot)
+    : undefined
+
+  if (resolve(options.newerSqlitePath) !== resolve(options.outputSqlitePath) && canonicalNewer === canonicalOutput) {
+    throw new StoreRecoveryError(
+      'ROLLBACK_PROJECTION_UNSAFE',
+      `Input store '${options.newerSqlitePath}' and output '${options.outputSqlitePath}' resolve to the same canonical file '${canonicalNewer}' through different paths; refusing ambiguous symlink alias. No files were modified.`,
+    )
+  }
+  const isInPlace = canonicalNewer === canonicalOutput
+  const isOutOfPlace = !isInPlace
+
+  if (isSameOrWithinPath(canonicalOutput, canonicalBackupDir)) {
+    throw new StoreRecoveryError(
+      'ROLLBACK_PROJECTION_UNSAFE',
+      `Output SQLite path '${options.outputSqlitePath}' cannot reside inside backup directory '${options.backupDir}'. No files were modified.`,
+    )
+  }
+  if (canonicalIngress !== undefined && isSameOrWithinPath(canonicalIngress, canonicalBackupDir)) {
+    throw new StoreRecoveryError(
+      'ROLLBACK_PROJECTION_UNSAFE',
+      `Ingress SQLite path '${options.ingressSqlitePath}' cannot reside inside backup directory '${options.backupDir}'. No files were modified.`,
+    )
+  }
+  if (canonicalPublishRoot !== undefined && isSameOrWithinPath(canonicalPublishRoot, canonicalBackupDir)) {
+    throw new StoreRecoveryError(
+      'ROLLBACK_PROJECTION_UNSAFE',
+      `Snapshot publish root '${options.publishRoot}' cannot reside inside backup directory '${options.backupDir}'. No files were modified.`,
+    )
+  }
+  if (isOutOfPlace) {
+    if (canonicalOutputDir === canonicalNewerDir) {
+      throw new StoreRecoveryError(
+        'ROLLBACK_PROJECTION_UNSAFE',
+        `Out-of-place output '${options.outputSqlitePath}' must use an isolated directory separate from source store '${options.newerSqlitePath}' so source revocations-carryforward.json is not overwritten. No files were modified.`,
+      )
+    }
+    if (isSameOrWithinPath(canonicalOutput, join(canonicalNewerDir, 'deployments'))) {
+      throw new StoreRecoveryError(
+        'ROLLBACK_PROJECTION_UNSAFE',
+        `Out-of-place output '${options.outputSqlitePath}' cannot reside under source deployments directory '${join(canonicalNewerDir, 'deployments')}'. No files were modified.`,
+      )
+    }
+    if (
+      isSameOrWithinPath(join(canonicalOutputDir, 'ingress-pre-rollback'), canonicalBackupDir)
+      || isSameOrWithinPath(canonicalBackupDir, join(canonicalOutputDir, 'ingress-pre-rollback'))
+    ) {
+      throw new StoreRecoveryError(
+        'ROLLBACK_PROJECTION_UNSAFE',
+        `Out-of-place output directory '${canonicalOutputDir}' collides with backup directory '${options.backupDir}'. No files were modified.`,
+      )
+    }
+    if (
+      canonicalIngress !== undefined
+      && (
+        canonicalIngress === canonicalNewer
+        || canonicalIngress === canonicalOutput
+        || dirname(canonicalIngress) === canonicalNewerDir
+      )
+    ) {
+      throw new StoreRecoveryError(
+        'ROLLBACK_PROJECTION_UNSAFE',
+        `Out-of-place ingress SQLite '${options.ingressSqlitePath}' must be an isolated copy outside source directory '${canonicalNewerDir}'. No files were modified.`,
+      )
+    }
+    if (
+      canonicalPublishRoot !== undefined
+      && (
+        canonicalPublishRoot === canonicalNewerDir
+        || isSameOrWithinPath(canonicalPublishRoot, join(canonicalNewerDir, 'deployments'))
+      )
+    ) {
+      throw new StoreRecoveryError(
+        'ROLLBACK_PROJECTION_UNSAFE',
+        `Out-of-place snapshot publish root '${options.publishRoot}' must be isolated from source directory '${canonicalNewerDir}'. No files were modified.`,
+      )
+    }
+    if (process.platform === 'linux') {
+      const canonicalLiveRoot = await canonicalizeTargetPath(LINUX_LIVE_STATE_ROOT)
+      if (isSameOrWithinPath(canonicalOutput, canonicalLiveRoot)) {
+        throw new StoreRecoveryError(
+          'ROLLBACK_PROJECTION_UNSAFE',
+          `Out-of-place output '${options.outputSqlitePath}' cannot target live host state root '${LINUX_LIVE_STATE_ROOT}'. No files were modified.`,
+        )
+      }
+      if (canonicalIngress !== undefined && isSameOrWithinPath(canonicalIngress, canonicalLiveRoot)) {
+        throw new StoreRecoveryError(
+          'ROLLBACK_PROJECTION_UNSAFE',
+          `Out-of-place ingress SQLite '${options.ingressSqlitePath}' cannot target live host state root '${LINUX_LIVE_STATE_ROOT}'. No files were modified.`,
+        )
+      }
+      if (canonicalPublishRoot !== undefined && isSameOrWithinPath(canonicalPublishRoot, canonicalLiveRoot)) {
+        throw new StoreRecoveryError(
+          'ROLLBACK_PROJECTION_UNSAFE',
+          `Out-of-place snapshot publish root '${options.publishRoot}' cannot target live host state root '${LINUX_LIVE_STATE_ROOT}'. No files were modified.`,
+        )
+      }
+    }
+  }
+
   const outputLedgerPath = join(dirname(options.outputSqlitePath), 'revocations-carryforward.json')
   const newerLedgerPath = join(dirname(options.newerSqlitePath), 'revocations-carryforward.json')
   const existingLedgerRecords: Array<{ readonly path: string; readonly ledger: RollbackCarryForwardLedger }> = []
@@ -2099,7 +2302,10 @@ export async function recoverStoreForBinaryRollback(options: {
     }
   }
 
-  const ingressBackupDir = join(options.backupDir, 'ingress-pre-rollback')
+  // Keep `--backup-dir` strictly read-only during out-of-place recovery by staging any auxiliary
+  // ingress/pointer pre-rollback archives alongside the isolated output instead of inside backupDir.
+  const recoveryArtifactDir = isOutOfPlace ? dirname(options.outputSqlitePath) : options.backupDir
+  const ingressBackupDir = join(recoveryArtifactDir, 'ingress-pre-rollback')
   const existingIngressBackup = options.ingressSqlitePath !== undefined
     ? await verifyExistingStoreBackupIfPresent(ingressBackupDir, INGRESS_DEPLOYMENT_ROUTE_DOMAIN_NAME)
     : undefined
@@ -2916,21 +3122,11 @@ export async function recoverStoreForBinaryRollback(options: {
     }
   }
 
-  // Validate output target path and snapshot publish root before creating staged temp outputs.
-  try {
-    const outStat = await lstat(options.outputSqlitePath)
-    if (outStat.isSymbolicLink() || !outStat.isFile()) {
-      throw new StoreRecoveryError('STORE_INVALID', `Output SQLite path '${options.outputSqlitePath}' must be a regular file`)
-    }
-  } catch (error) {
-    if (error instanceof StoreRecoveryError) throw error
-    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
-  }
-
   const publishRoot = await resolveRollbackPublishRoot(
     options.publishRoot,
     options.outputSqlitePath,
-    options.newerSqlitePath,
+    canonicalOutput,
+    canonicalNewer,
     backupRevisions,
     newerRevisions,
   )
@@ -3258,21 +3454,42 @@ export async function recoverStoreForBinaryRollback(options: {
       }
       // `publishSharedEmployee` appends to `publishedRevisionIds` monotonically unless an admin
       // withdrew the entry (`withdrawn: true`), which resets `publishedRevisionIds` to `[newRevId]`.
-      // Any pre-backup revision missing from `newerEntry.publishedRevisionIds` was therefore
-      // withdrawn before replacement and must remain withdrawn after rollback and re-upgrade.
+      // Scan both verified `shared:` revision history in `newerRevisions` (capturing pre-backup and
+      // post-backup revisions withdrawn and later replaced before rollback) and `backupSharedEmployees`
+      // so every withdrawn exact publication remains withdrawn across rollback and re-upgrade without
+      // affecting unrelated entries or newer authorized replacements.
       if (!isAlreadyRecoveredInput) {
+        const activePinsByEmployee = new Map<string, Set<string>>()
+        for (const [empId, newerEntry] of newerSharedEmployees) {
+          if (newerEntry.withdrawn === true) continue
+          const newerMeta = extractSharedEmployeeRevisionMeta(newerEntry)
+          const pinSet = new Set<string>(newerMeta.publishedRevisionIds)
+          if (newerMeta.revisionId !== null) pinSet.add(newerMeta.revisionId)
+          activePinsByEmployee.set(empId, pinSet)
+        }
+        for (const [revId, rev] of newerRevisions) {
+          const verified = extractVerifiedSharedRevisionRecord(revId, rev)
+          if (verified === null) continue
+          const activePins = activePinsByEmployee.get(verified.employeeId)
+          if (activePins !== undefined && activePins.has(verified.revisionId)) continue
+          mergeScopedWithdrawalRecord(
+            finalScopedWithdrawals,
+            verified.employeeId,
+            verified.sourceRevision,
+            [verified.revisionId],
+            [verified.manifestDigest],
+          )
+        }
         for (const [empId, backupEntry] of backupSharedEmployees) {
           const newerEntry = newerSharedEmployees.get(empId)
           if (newerEntry === undefined || newerEntry.withdrawn === true) continue
           const backupMeta = extractSharedEmployeeRevisionMeta(backupEntry)
-          const newerMeta = extractSharedEmployeeRevisionMeta(newerEntry)
-          const newerPinSet = new Set<string>(newerMeta.publishedRevisionIds)
-          if (newerMeta.revisionId !== null) newerPinSet.add(newerMeta.revisionId)
+          const activePins = activePinsByEmployee.get(empId) ?? new Set<string>()
           const backupCandidateRevs = new Set<string>(backupMeta.publishedRevisionIds)
           if (backupMeta.revisionId !== null) backupCandidateRevs.add(backupMeta.revisionId)
           const strippedRevs: string[] = []
           for (const revId of backupCandidateRevs) {
-            if (!newerPinSet.has(revId)) {
+            if (!activePins.has(revId)) {
               strippedRevs.push(revId)
             }
           }
@@ -4062,7 +4279,7 @@ export async function recoverStoreForBinaryRollback(options: {
       && previousCurrentPointer !== reconciledCurrentPointer
     if (needsCurrentPointerChange && publishRoot !== null) {
       if (previousCurrentPointer !== null) {
-        currentPointerBackupPath = join(options.backupDir, 'publish-current-pre-rollback.txt')
+        currentPointerBackupPath = join(recoveryArtifactDir, 'publish-current-pre-rollback.txt')
         const existingPtrBackupStat = await lstat(currentPointerBackupPath).catch((error: unknown) => {
           if (isErrnoCode(error, 'ENOENT')) return null
           throw new StoreRecoveryError(

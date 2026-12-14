@@ -3017,7 +3017,11 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
           }
         }
         const pinnedRev = this.cloudDeploymentStore.getRevision(pinnedDelivery.revisionId)
-        if (pinnedRev === undefined || pinnedRev.status === 'failed' || pinnedRev.revokedAt !== undefined) {
+        if (
+          pinnedRev === undefined
+          || pinnedRev.status === 'failed'
+          || (pinnedRev.revokedAt !== undefined && pinnedRev.revokedAt !== null)
+        ) {
           return {
             id: request.id,
             type: 'authorize_result_ack',
@@ -3121,23 +3125,38 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
     if (request.messageId !== null) await this.routes?.clarifications.noteReply(request.deliveryKey, request.messageId)
     if (this.cloudDeploymentStore !== undefined) {
       const pinned = this.cloudDeploymentStore.getPinnedDelivery(request.deliveryKey)
-      if (pinned !== undefined && this.cloudDeploymentStore.resolvePinnedExecution(pinned) !== undefined) {
+      const isCloudOnlyResident = !this.tasks && !this.teams && !this.groupDm
+      const ownsPinnedDelivery = pinned !== undefined
+        && (
+          this.cloudDeploymentStore.resolvePinnedExecution(pinned) !== undefined
+          || isCloudOnlyResident
+          || (
+            pinned.revisionId !== 'rev-0'
+            && !this.groupDm?.getDispatch(request.deliveryKey)
+            && !this.teams?.byDelivery(request.deliveryKey)
+            && !this.tasks?.get(request.deliveryKey)
+          )
+        )
+      if (ownsPinnedDelivery) {
         const purpose = request.purpose === 'group_notice' ? 'group_notice' : 'result'
         const identity = parseIngressDeliveryKey(request.deliveryKey)
         const destination = identity.chatType === 'group' && pinned.recipientPolicy !== 'group_reply'
           ? (pinned.requesterDmChatId ?? identity.chatId)
           : identity.chatId
-        await this.cloudDeploymentStore.recordPinnedDeliveryOutcome(
+        const updated = await this.cloudDeploymentStore.recordPinnedDeliveryOutcome(
           request.deliveryKey,
           purpose,
           request.outcome,
           { messageId: request.messageId, destination },
         )
+        const status = purpose === 'result' && (updated?.webCapabilityRevoked === true || pinned.webCapabilityRevoked === true)
+          ? 'suppressed'
+          : (request.outcome === 'lost' ? 'unknown' : 'sent')
         return {
           id: request.id,
           type: 'settle_result_ack',
           deliveryKey: request.deliveryKey,
-          status: request.outcome === 'lost' ? 'unknown' : 'sent',
+          status,
         }
       }
     }
