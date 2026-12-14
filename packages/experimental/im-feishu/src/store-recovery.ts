@@ -28,7 +28,9 @@ import { z } from 'zod'
 import {
   CLOUD_DEPLOYMENT_DOMAIN_NAME,
   CLOUD_DEPLOYMENT_SCHEMA_VERSION,
+  capabilityDisableOpRecordSchema,
   type BoundFeishuGroupRoute,
+  type CapabilityDisableOpRecord,
 } from './cloud-deployment-store.ts'
 import {
   capabilityDisableStateSchema,
@@ -58,11 +60,13 @@ const ACTIVE_REVOKED_DEMOTION_LAST_ERROR = 'Active revision revoked before binar
 const RECOVERY_LINEAGE_TABLE = 'octopus_store_recovery_lineage'
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/
 
-/** Validated manifest written beside each verified pre-upgrade SQLite backup. */
+/** Validated manifest written beside each verified pre-upgrade or manual SQLite backup. */
 export const storeBackupManifestSchema = z.object({
   version: z.literal(1),
   domain: z.string().min(1),
   schemaVersion: z.number().int().nonnegative(),
+  tenantId: z.string().min(1).optional(),
+  storeInstanceId: z.string().min(1).optional(),
   sourcePath: z.string().min(1),
   backupFileName: z.string().min(1),
   sha256: z.string().regex(SHA256_HEX_RE),
@@ -95,11 +99,12 @@ export class StoreRecoveryError extends Error {
   }
 }
 
-/** Scoped withdrawal identity for one shared employee so newer authorized source revisions survive across cycles. */
+/** Scoped withdrawal identity for one shared employee bound to immutable publication revisions and manifest digests. */
 export interface WithdrawnSharedEmployeeRecord {
   readonly employeeId: string
   readonly maxWithdrawnSourceRevision: number
   readonly withdrawnRevisionIds: readonly string[]
+  readonly withdrawnManifestDigests?: readonly string[] | undefined
 }
 
 /** Acknowledged revocations extracted from a newer successor-format store during binary rollback. */
@@ -369,6 +374,7 @@ const withdrawnSharedEmployeeRecordSchema = z.object({
   employeeId: z.string().min(1),
   maxWithdrawnSourceRevision: z.number().int().nonnegative(),
   withdrawnRevisionIds: z.array(z.string().min(1)),
+  withdrawnManifestDigests: z.array(z.string().regex(SHA256_HEX_RE)).optional(),
 }).strict()
 
 const verifiedUpgradeBackupRecordSchema = z.object({
@@ -382,6 +388,8 @@ const verifiedUpgradeBackupRecordSchema = z.object({
 const upgradeLineageSchema = z.object({
   currentEpoch: z.number().int().positive(),
   phase: z.enum(['upgraded', 'rolled_back']),
+  tenantId: z.string().min(1).optional(),
+  storeInstanceId: z.string().min(1).optional(),
   activeRollbackBackupSha256: z.string().regex(SHA256_HEX_RE).optional(),
   activeRollbackSchemaVersion: z.number().int().nonnegative().optional(),
   activeBackupsBySchemaVersion: z.record(z.string().regex(/^\d+$/), verifiedUpgradeBackupRecordSchema),
@@ -395,9 +403,20 @@ const carriedSettledDeliverySchema = z.object({
   deliveryKey: z.string().min(1),
   resultDeliveryStatus: z.enum(['pending', 'sent', 'unknown']),
   groupNoticeStatus: z.enum(['pending', 'sent', 'unknown']),
+  webCapabilityRevoked: z.boolean().optional(),
+  resultMessageId: z.string().min(1).nullable().optional(),
+  resultDestination: z.string().min(1).nullable().optional(),
+  carriedReceipt: z.record(z.string(), z.unknown()).nullable().optional(),
 }).strict()
 
 type CarriedSettledDeliveryRecord = z.infer<typeof carriedSettledDeliverySchema>
+
+const carriedWebDispatchAuditEntrySchema = z.object({
+  key: z.string().min(1),
+  record: z.record(z.string(), z.unknown()),
+}).strict()
+
+type CarriedWebDispatchAuditEntry = z.infer<typeof carriedWebDispatchAuditEntrySchema>
 
 const rollbackPreservedRevocationsSchema = z.object({
   highestAuthorizationSeq: z.number().int().nonnegative(),
@@ -447,6 +466,8 @@ const rollbackCarryForwardLedgerSchema = z.object({
   restoredStateSha256: z.string().regex(SHA256_HEX_RE).optional(),
   ingressRestoredStateSha256: z.string().regex(SHA256_HEX_RE).optional(),
   carriedSettledDeliveries: z.array(carriedSettledDeliverySchema).optional(),
+  carriedWebDispatchAuditEntries: z.array(carriedWebDispatchAuditEntrySchema).optional(),
+  preservedCapabilityDisableOps: z.array(capabilityDisableOpRecordSchema).optional(),
   upgradeLineage: upgradeLineageSchema.optional(),
   recordedAt: z.iso.datetime(),
   preservedRevocations: rollbackPreservedRevocationsSchema,
@@ -535,6 +556,57 @@ function writeRecoveryLineageToDb(db: DatabaseSync, domainName: string, lineage:
     .run(domainName, JSON.stringify(lineage))
 }
 
+interface StoreOwnershipIdentity {
+  readonly tenantId: string | null
+  readonly organizationId: string | null
+  readonly storeInstanceId: string | null
+}
+
+function extractStoreOwnershipIdentity(
+  db: DatabaseSync,
+  domainName: string,
+  label: string,
+  lineage?: UpgradeLineage,
+): StoreOwnershipIdentity {
+  const tenantIds = new Set<string>()
+  const addTenant = (candidate: unknown): void => {
+    if (typeof candidate === 'string' && candidate.length > 0 && candidate !== REVOKED_TOMBSTONE_TENANT_ID) {
+      tenantIds.add(candidate)
+    }
+  }
+  const activeState = readTableEntries(db, domainName, 'active_state')
+  addTenant(activeState.get('current')?.tenantId)
+  const orgState = readTableEntries(db, domainName, 'org_state')
+  const orgCurrent = orgState.get('current')
+  addTenant(orgCurrent?.tenantId)
+  const organizationId = typeof orgCurrent?.organizationId === 'string' && orgCurrent.organizationId.length > 0
+    ? orgCurrent.organizationId
+    : null
+  const revisions = readTableEntries(db, domainName, 'revisions')
+  for (const rev of revisions.values()) {
+    addTenant(rev.tenantId)
+  }
+  addTenant(lineage?.tenantId)
+  if (tenantIds.size > 1) {
+    throw new StoreRecoveryError(
+      'ROLLBACK_PROJECTION_UNSAFE',
+      `${label} contains conflicting tenant identities (${[...tenantIds].sort().join(', ')}). No files were modified.`,
+    )
+  }
+  const [tenantId] = tenantIds
+  return {
+    tenantId: tenantId ?? null,
+    organizationId,
+    storeInstanceId: lineage?.storeInstanceId ?? null,
+  }
+}
+
+interface MutableScopedWithdrawal {
+  maxWithdrawnSourceRevision: number
+  withdrawnRevisionIds: Set<string>
+  withdrawnManifestDigests: Set<string>
+}
+
 function extractSharedEmployeeRevisionMeta(entry: Record<string, unknown>): {
   readonly revisionId: string | null
   readonly sourceRevision: number | null
@@ -555,15 +627,33 @@ function extractSharedEmployeeRevisionMeta(entry: Record<string, unknown>): {
   return { revisionId, sourceRevision, publishedRevisionIds }
 }
 
+function readValidManifestDigestForRevision(
+  revisions: ReadonlyMap<string, Record<string, unknown>>,
+  revisionId: string | null,
+): string | null {
+  if (revisionId === null) return null
+  const rev = revisions.get(revisionId)
+  if (rev === undefined) return null
+  if (typeof rev.manifestDigest === 'string' && SHA256_HEX_RE.test(rev.manifestDigest) && rev.manifestDigest !== '0'.repeat(64)) {
+    return rev.manifestDigest
+  }
+  return null
+}
+
 function mergeScopedWithdrawalRecord(
-  target: Map<string, { maxWithdrawnSourceRevision: number; withdrawnRevisionIds: Set<string> }>,
+  target: Map<string, MutableScopedWithdrawal>,
   employeeId: string,
   maxWithdrawnSourceRevision: number,
   revisionIds: Iterable<string>,
+  manifestDigests: Iterable<string> = [],
 ): void {
   let existing = target.get(employeeId)
   if (existing === undefined) {
-    existing = { maxWithdrawnSourceRevision, withdrawnRevisionIds: new Set<string>() }
+    existing = {
+      maxWithdrawnSourceRevision,
+      withdrawnRevisionIds: new Set<string>(),
+      withdrawnManifestDigests: new Set<string>(),
+    }
     target.set(employeeId, existing)
   } else if (maxWithdrawnSourceRevision > existing.maxWithdrawnSourceRevision) {
     existing.maxWithdrawnSourceRevision = maxWithdrawnSourceRevision
@@ -571,35 +661,51 @@ function mergeScopedWithdrawalRecord(
   for (const revId of revisionIds) {
     if (revId.length > 0) existing.withdrawnRevisionIds.add(revId)
   }
+  for (const digest of manifestDigests) {
+    if (SHA256_HEX_RE.test(digest) && digest !== '0'.repeat(64)) {
+      existing.withdrawnManifestDigests.add(digest)
+    }
+  }
 }
 
 function isSharedEmployeeEntryWithdrawnByPolicy(
   entry: Record<string, unknown>,
-  scoped: { readonly maxWithdrawnSourceRevision: number; readonly withdrawnRevisionIds: ReadonlySet<string> } | undefined,
+  entryManifestDigest: string | null,
+  scoped: {
+    readonly maxWithdrawnSourceRevision: number
+    readonly withdrawnRevisionIds: ReadonlySet<string>
+    readonly withdrawnManifestDigests: ReadonlySet<string>
+  } | undefined,
   legacyUnscopedWithdrawn: boolean,
   revokedRevisionSet: ReadonlySet<string>,
 ): boolean {
   if (entry.withdrawn === true) return true
   if (legacyUnscopedWithdrawn) return true
-  const { revisionId, sourceRevision } = extractSharedEmployeeRevisionMeta(entry)
+  const { revisionId } = extractSharedEmployeeRevisionMeta(entry)
   if (revisionId !== null && revokedRevisionSet.has(revisionId)) return true
   if (scoped === undefined) return false
   if (revisionId !== null && scoped.withdrawnRevisionIds.has(revisionId)) return true
-  if (sourceRevision !== null) return sourceRevision <= scoped.maxWithdrawnSourceRevision
-  return revisionId === null
+  if (entryManifestDigest !== null && scoped.withdrawnManifestDigests.has(entryManifestDigest)) return true
+  return revisionId === null && entryManifestDigest === null
 }
 
 function buildScopedWithdrawalRecordsFromLedger(
   preserved: RollbackCarryForwardLedger['preservedRevocations'],
 ): {
-  readonly scopedMap: Map<string, { maxWithdrawnSourceRevision: number; withdrawnRevisionIds: Set<string> }>
+  readonly scopedMap: Map<string, MutableScopedWithdrawal>
   readonly legacyUnscopedIds: Set<string>
 } {
-  const scopedMap = new Map<string, { maxWithdrawnSourceRevision: number; withdrawnRevisionIds: Set<string> }>()
+  const scopedMap = new Map<string, MutableScopedWithdrawal>()
   const legacyUnscopedIds = new Set<string>()
   if (preserved.withdrawnSharedEmployees !== undefined) {
     for (const rec of preserved.withdrawnSharedEmployees) {
-      mergeScopedWithdrawalRecord(scopedMap, rec.employeeId, rec.maxWithdrawnSourceRevision, rec.withdrawnRevisionIds)
+      mergeScopedWithdrawalRecord(
+        scopedMap,
+        rec.employeeId,
+        rec.maxWithdrawnSourceRevision,
+        rec.withdrawnRevisionIds,
+        rec.withdrawnManifestDigests ?? [],
+      )
     }
   } else {
     for (const empId of preserved.withdrawnSharedEmployeeIds ?? []) {
@@ -611,6 +717,106 @@ function buildScopedWithdrawalRecordsFromLedger(
 
 function isSettledDeliveryStatus(value: unknown): value is 'sent' | 'unknown' {
   return value === 'sent' || value === 'unknown'
+}
+
+interface TenantScopedIngressTableRows {
+  readonly rows: readonly string[]
+}
+
+function readTenantScopedIngressState(
+  db: DatabaseSync,
+  tenantId: string,
+): {
+  readonly unitVersion: number
+  readonly tables: Map<string, TenantScopedIngressTableRows>
+} {
+  const unitVersion = readUnitVersion(db, INGRESS_DEPLOYMENT_ROUTE_DOMAIN_NAME)
+  const prefix = `u_${INGRESS_DEPLOYMENT_ROUTE_DOMAIN_NAME}_`
+  const activeRoutesPhysical = `${prefix}active_routes`
+  const tableNames = (db.prepare(
+    "SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE ? ORDER BY name ASC",
+  ).all(`${prefix}%`) as Array<{ readonly name: string }>).map(row => row.name)
+  const tables = new Map<string, TenantScopedIngressTableRows>()
+  for (const name of tableNames) {
+    const escaped = name.replaceAll('"', '""')
+    const rawRows = db.prepare(`SELECT key, value FROM "${escaped}"`).all() as Array<{
+      readonly key: string
+      readonly value: string
+    }>
+    const matchedRows: string[] = []
+    for (const row of rawRows) {
+      let parsedTenantId: string | null = null
+      try {
+        const parsed: unknown = JSON.parse(row.value)
+        if (typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)) {
+          const maybeTenant = (parsed as Record<string, unknown>).tenantId
+          if (typeof maybeTenant === 'string' && maybeTenant.length > 0) {
+            parsedTenantId = maybeTenant
+          }
+        }
+      } catch {
+        // Non-JSON cell falls back to key-based matching below.
+      }
+      const belongsToTenant = name === activeRoutesPhysical
+        ? (row.key === tenantId || parsedTenantId === tenantId)
+        : (parsedTenantId !== null
+          ? parsedTenantId === tenantId
+          : (row.key === tenantId || row.key.startsWith(`${tenantId}:`)))
+      if (!belongsToTenant) continue
+      matchedRows.push(JSON.stringify([row.key, canonicalizeSqliteCell(row.value)]))
+    }
+    if (matchedRows.length === 0) continue
+    matchedRows.sort()
+    tables.set(name, { rows: matchedRows })
+  }
+  return { unitVersion, tables }
+}
+
+function computeTenantScopedIngressStateDigest(db: DatabaseSync, tenantId: string): string {
+  const state = readTenantScopedIngressState(db, tenantId)
+  const hash = createHash('sha256')
+  hash.update(`TENANT_INGRESS_SCOPE:v1:${JSON.stringify(tenantId)}:${state.unitVersion}\n`)
+  for (const name of [...state.tables.keys()].sort()) {
+    const table = state.tables.get(name)
+    if (table === undefined) continue
+    hash.update(`TABLE:${JSON.stringify(name)}\n`)
+    for (const row of table.rows) {
+      hash.update(`ROW:${row}\n`)
+    }
+  }
+  return hash.digest('hex')
+}
+
+function findFirstTenantScopedIngressDiff(
+  expectedDb: DatabaseSync,
+  actualDb: DatabaseSync,
+  tenantId: string,
+): string | null {
+  const expectedState = readTenantScopedIngressState(expectedDb, tenantId)
+  const actualState = readTenantScopedIngressState(actualDb, tenantId)
+  if (expectedState.unitVersion !== actualState.unitVersion) {
+    return `units '${INGRESS_DEPLOYMENT_ROUTE_DOMAIN_NAME}' version (${actualState.unitVersion} vs expected ${expectedState.unitVersion})`
+  }
+  const allNames = [...new Set([...expectedState.tables.keys(), ...actualState.tables.keys()])].sort()
+  for (const name of allNames) {
+    const expected = expectedState.tables.get(name)
+    const actual = actualState.tables.get(name)
+    if (expected === undefined) {
+      return `table '${name}' for tenant '${tenantId}' (extra rows in current ingress store)`
+    }
+    if (actual === undefined) {
+      return `table '${name}' for tenant '${tenantId}' (missing rows in current ingress store)`
+    }
+    if (expected.rows.length !== actual.rows.length) {
+      return `table '${name}' for tenant '${tenantId}' (row count ${actual.rows.length} differs from expected ${expected.rows.length})`
+    }
+    for (let i = 0; i < expected.rows.length; i += 1) {
+      if (expected.rows[i] !== actual.rows[i]) {
+        return `table '${name}' for tenant '${tenantId}' (row content mismatch)`
+      }
+    }
+  }
+  return null
 }
 
 function canonicalizeJsonValue(value: unknown): unknown {
@@ -861,6 +1067,7 @@ function applyCapabilityAuthorizationsToDb(
   domainName: string,
   highestAuthorizationSeq: number,
   capabilityDisables: readonly CapabilityDisableState[],
+  capabilityDisableOps: readonly CapabilityDisableOpRecord[],
   timestampIso: string,
 ): void {
   const activeEntries = readTableEntries(db, domainName, 'active_state')
@@ -894,6 +1101,13 @@ function applyCapabilityAuthorizationsToDb(
         }))
     }
   }
+  const opsById = new Map<string, CapabilityDisableOpRecord>()
+  for (const op of capabilityDisableOps) {
+    const existing = opsById.get(op.operationId)
+    if (existing === undefined || op.disabledAtSeq > existing.disabledAtSeq) {
+      opsById.set(op.operationId, op)
+    }
+  }
   if (capabilityDisables.length > 0) {
     const disablesPhysical = ensureDomainTable(db, domainName, 'capability_disables')
     for (const disable of capabilityDisables) {
@@ -920,6 +1134,40 @@ function applyCapabilityAuthorizationsToDb(
             disabledBySessionId: null,
           }))
       }
+      if (!opsById.has(disable.operationId) && disable.disabledAtSeq > 0) {
+        opsById.set(disable.operationId, {
+          operationId: disable.operationId,
+          tenantId: defaultTenantId,
+          employeeId: disable.employeeId,
+          capability: disable.capability,
+          audience: disable.audience,
+          disabledAtSeq: disable.disabledAtSeq,
+          recordedAt: disable.disabledAt,
+        })
+      }
+    }
+  }
+  if (opsById.size > 0) {
+    const opsPhysical = ensureDomainTable(db, domainName, 'capability_disable_ops')
+    for (const opId of [...opsById.keys()].sort()) {
+      const op = opsById.get(opId)
+      if (op === undefined) continue
+      const existingRow = db.prepare(`SELECT value FROM "${opsPhysical}" WHERE key = ?`).get(opId) as
+        | { readonly value: string }
+        | undefined
+      let existingSeq = 0
+      if (existingRow !== undefined) {
+        try {
+          const obj = JSON.parse(existingRow.value) as Record<string, unknown>
+          if (typeof obj.disabledAtSeq === 'number') existingSeq = obj.disabledAtSeq
+        } catch {
+          // Overwrite malformed row.
+        }
+      }
+      if (existingRow === undefined || op.disabledAtSeq > existingSeq) {
+        db.prepare(`INSERT INTO "${opsPhysical}" (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`)
+          .run(opId, JSON.stringify(op))
+      }
     }
   }
 }
@@ -935,10 +1183,17 @@ function reapplyCarryForwardLedgerOnUpgrade(
     capabilityDisables,
     revokedRevisionIds,
   } = ledger.preservedRevocations
-  applyCapabilityAuthorizationsToDb(db, domainName, highestAuthorizationSeq, capabilityDisables, nowIso)
+  applyCapabilityAuthorizationsToDb(
+    db,
+    domainName,
+    highestAuthorizationSeq,
+    capabilityDisables,
+    ledger.preservedCapabilityDisableOps ?? [],
+    nowIso,
+  )
   const revokedRevisionSet = new Set(revokedRevisionIds)
+  const existingRevs = readTableEntries(db, domainName, 'revisions')
   if (revokedRevisionIds.length > 0) {
-    const existingRevs = readTableEntries(db, domainName, 'revisions')
     for (const revId of revokedRevisionIds) {
       const existing = existingRevs.get(revId)
       if (existing !== undefined && (existing.revokedAt === undefined || existing.revokedAt === null)) {
@@ -954,16 +1209,20 @@ function reapplyCarryForwardLedgerOnUpgrade(
     const existingShared = readTableEntries(db, domainName, 'shared_employees')
     for (const [empId, existing] of existingShared) {
       const scoped = scopedMap.get(empId)
+      const { revisionId, publishedRevisionIds } = extractSharedEmployeeRevisionMeta(existing)
+      const entryDigest = readValidManifestDigestForRevision(existingRevs, revisionId)
       const shouldWithdraw = isSharedEmployeeEntryWithdrawnByPolicy(
         existing,
+        entryDigest,
         scoped,
         legacyUnscopedIds.has(empId),
         revokedRevisionSet,
       )
-      const { publishedRevisionIds } = extractSharedEmployeeRevisionMeta(existing)
-      const filteredPins = publishedRevisionIds.filter(
-        id => !revokedRevisionSet.has(id) && !(scoped?.withdrawnRevisionIds.has(id) ?? false),
-      )
+      const filteredPins = publishedRevisionIds.filter((id) => {
+        if (revokedRevisionSet.has(id) || (scoped?.withdrawnRevisionIds.has(id) ?? false)) return false
+        const pinDigest = readValidManifestDigestForRevision(existingRevs, id)
+        return pinDigest === null || !(scoped?.withdrawnManifestDigests.has(pinDigest) ?? false)
+      })
       const pinsChanged = filteredPins.length !== publishedRevisionIds.length
       const nextWithdrawn = existing.withdrawn === true || shouldWithdraw
       if (nextWithdrawn !== (existing.withdrawn === true) || pinsChanged) {
@@ -1092,15 +1351,94 @@ function deleteTableRowIfExists(
 }
 
 /**
- * Create a consistent, SHA-256 verified pre-upgrade backup of the Linux cloud deployment SQLite store.
+ * Ensure a fresh or existing cloud deployment SQLite store carries durable tenant and store-instance
+ * recovery lineage (`octopus_store_recovery_lineage`) so cross-tenant or unattributed backups are
+ * rejected fail-closed even before any schema upgrade occurs. Read-only no-op once initialized.
  *
- * @param options - Source SQLite path, destination backup directory, and optional domain name.
+ * @param options - SQLite path, expected tenant ID, and optional domain name.
+ */
+export async function ensureStoreRecoveryLineageInitialized(options: {
+  readonly sqlitePath: string
+  readonly tenantId?: string | undefined
+  readonly domainName?: string | undefined
+}): Promise<void> {
+  const domainName = options.domainName ?? CLOUD_DEPLOYMENT_DOMAIN_NAME
+  await assertRegularNonSymlinkFile(options.sqlitePath, 'STORE_MISSING')
+  const probeDb = new DatabaseSync(options.sqlitePath, { readOnly: true })
+  let existingLineage: UpgradeLineage | undefined
+  let identity: StoreOwnershipIdentity
+  try {
+    readUnitVersion(probeDb, domainName)
+    existingLineage = readRecoveryLineageFromDb(probeDb, domainName, `SQLite store '${options.sqlitePath}'`)
+    identity = extractStoreOwnershipIdentity(probeDb, domainName, `SQLite store '${options.sqlitePath}'`, existingLineage)
+  } finally {
+    probeDb.close()
+  }
+  if (options.tenantId !== undefined && identity.tenantId !== null && identity.tenantId !== options.tenantId) {
+    throw new StoreRecoveryError(
+      'ROLLBACK_PROJECTION_UNSAFE',
+      `SQLite store '${options.sqlitePath}' belongs to tenant '${identity.tenantId}', contradicting expected tenant '${options.tenantId}'. No files were modified.`,
+    )
+  }
+  const effectiveTenantId = options.tenantId ?? identity.tenantId ?? undefined
+  if (existingLineage !== undefined) {
+    if (existingLineage.phase === 'rolled_back') return
+    const hasTenant = existingLineage.tenantId !== undefined || effectiveTenantId === undefined
+    const hasInstance = existingLineage.storeInstanceId !== undefined
+    if (hasTenant && hasInstance) return
+  }
+  const ledgerPath = join(dirname(options.sqlitePath), 'revocations-carryforward.json')
+  const existingLedgerEntry = existingLineage !== undefined
+    ? await readExistingCarryForwardLedgerStrict(ledgerPath, domainName)
+    : undefined
+  const nextLineage: UpgradeLineage = existingLineage !== undefined
+    ? {
+      ...existingLineage,
+      ...(existingLineage.tenantId === undefined && effectiveTenantId !== undefined ? { tenantId: effectiveTenantId } : {}),
+      ...(existingLineage.storeInstanceId === undefined ? { storeInstanceId: randomUUID() } : {}),
+    }
+    : {
+      currentEpoch: 1,
+      phase: 'upgraded',
+      ...(effectiveTenantId !== undefined ? { tenantId: effectiveTenantId } : {}),
+      storeInstanceId: randomUUID(),
+      activeBackupsBySchemaVersion: {},
+      retiredBackupSha256s: [],
+    }
+  const db = new DatabaseSync(options.sqlitePath)
+  try {
+    db.exec('PRAGMA busy_timeout = 5000')
+    writeRecoveryLineageToDb(db, domainName, nextLineage)
+  } finally {
+    db.close()
+  }
+  if (
+    existingLedgerEntry !== undefined
+    && existingLineage !== undefined
+    && existingLedgerEntry.ledger.upgradeLineage !== undefined
+    && upgradeLineageEquals(existingLedgerEntry.ledger.upgradeLineage, existingLineage)
+  ) {
+    await writeAtomicJson(ledgerPath, {
+      ...existingLedgerEntry.ledger,
+      upgradeLineage: nextLineage,
+    }, 0o600)
+  }
+}
+
+/**
+ * Create a consistent, SHA-256 verified backup of a SQLite store, optionally recording it as the
+ * active rollback target in `octopus_store_recovery_lineage` (and syncing any existing carry-forward
+ * ledger) for explicit operator `octopus-store-recovery backup` workflows.
+ *
+ * @param options - Source SQLite path, destination backup directory, optional domain/tenant checks, and lineage flag.
  * @returns Written backup manifest and concrete backup file paths.
  */
 export async function createVerifiedStoreBackup(options: {
   readonly sqlitePath: string
   readonly backupDir: string
   readonly domainName?: string | undefined
+  readonly expectedTenantId?: string | undefined
+  readonly recordInLineage?: boolean | undefined
   readonly now?: (() => Date) | undefined
 }): Promise<{
   readonly manifest: StoreBackupManifest
@@ -1109,34 +1447,147 @@ export async function createVerifiedStoreBackup(options: {
 }> {
   const domainName = options.domainName ?? CLOUD_DEPLOYMENT_DOMAIN_NAME
   await assertRegularNonSymlinkFile(options.sqlitePath, 'STORE_MISSING')
-  await mkdir(options.backupDir, { recursive: true, mode: 0o700 })
+  const ledgerPath = join(dirname(options.sqlitePath), 'revocations-carryforward.json')
+  const existingLedgerEntry = options.recordInLineage === true
+    ? await readExistingCarryForwardLedgerStrict(ledgerPath, domainName)
+    : undefined
   const backupFileName = 'store-backup.sqlite'
   const sqliteBackupPath = join(options.backupDir, backupFileName)
   const tempBackup = join(options.backupDir, `.store-backup-${randomUUID()}.sqlite`)
   let schemaVersion: number
+  let sqliteLineage: UpgradeLineage | undefined
+  let identity: StoreOwnershipIdentity | undefined
   const sourceDb = new DatabaseSync(options.sqlitePath, { readOnly: true })
   try {
     schemaVersion = readUnitVersion(sourceDb, domainName)
+    if (domainName === CLOUD_DEPLOYMENT_DOMAIN_NAME) {
+      sqliteLineage = readRecoveryLineageFromDb(sourceDb, domainName, `SQLite store '${options.sqlitePath}'`)
+      identity = extractStoreOwnershipIdentity(sourceDb, domainName, `SQLite store '${options.sqlitePath}'`, sqliteLineage)
+      if (options.expectedTenantId !== undefined) {
+        if (identity.tenantId === null || identity.tenantId !== options.expectedTenantId) {
+          throw new StoreRecoveryError(
+            'ROLLBACK_PROJECTION_UNSAFE',
+            `SQLite store '${options.sqlitePath}' tenant identity '${identity.tenantId ?? 'unknown'}' does not match expected tenant '${options.expectedTenantId}'. No files were modified.`,
+          )
+        }
+      }
+      if (
+        options.recordInLineage === true
+        && sqliteLineage !== undefined
+        && existingLedgerEntry?.ledger.upgradeLineage !== undefined
+        && !upgradeLineageEquals(sqliteLineage, existingLedgerEntry.ledger.upgradeLineage)
+      ) {
+        throw new StoreRecoveryError(
+          'ROLLBACK_PROJECTION_UNSAFE',
+          `Carry-forward ledger '${ledgerPath}' recovery lineage contradicts SQLite store '${options.sqlitePath}'. No files were modified.`,
+        )
+      }
+    }
+    await mkdir(options.backupDir, { recursive: true, mode: 0o700 })
     // VACUUM INTO creates a clean, self-contained transactional snapshot even under WAL mode.
     const escapedTarget = tempBackup.replaceAll("'", "''")
-    sourceDb.exec(`VACUUM INTO '${escapedTarget}'`)
+    try {
+      sourceDb.exec(`VACUUM INTO '${escapedTarget}'`)
+    } catch (error) {
+      await unlink(tempBackup).catch(() => { /* best effort temp cleanup */ })
+      throw error
+    }
   } finally {
     sourceDb.close()
   }
   await rename(tempBackup, sqliteBackupPath)
   const { sha256, bytes } = await sha256File(sqliteBackupPath)
+  const nowIso = (options.now?.() ?? new Date()).toISOString()
+  const prevLineage = sqliteLineage ?? existingLedgerEntry?.ledger.upgradeLineage
+  // On a rolled-back legacy (< v5) store, keep the active_rollback carry-forward ledger and SQLite untouched
+  // so v5-only capability disables are not lost before the next v4 -> v5 upgrade consumes them. On a v5+
+  // store, all revocations already reside in SQLite, so a manual backup cleanly starts a new rollback checkpoint.
+  const isActiveLegacyRollbackPhase = schemaVersion < CLOUD_DEPLOYMENT_SCHEMA_VERSION
+    && (
+      prevLineage?.phase === 'rolled_back'
+      || (existingLedgerEntry !== undefined && (existingLedgerEntry.ledger.lifecycleState ?? 'active_rollback') === 'active_rollback')
+    )
+  const effectiveTenantId = options.expectedTenantId ?? identity?.tenantId ?? prevLineage?.tenantId ?? undefined
+  const mintStoreInstanceId = options.recordInLineage === true && !isActiveLegacyRollbackPhase
+  const effectiveStoreInstanceId = domainName === CLOUD_DEPLOYMENT_DOMAIN_NAME
+    ? (identity?.storeInstanceId ?? prevLineage?.storeInstanceId ?? (mintStoreInstanceId ? randomUUID() : undefined))
+    : undefined
   const manifest: StoreBackupManifest = {
     version: 1,
     domain: domainName,
     schemaVersion,
+    ...(effectiveTenantId !== undefined ? { tenantId: effectiveTenantId } : {}),
+    ...(effectiveStoreInstanceId !== undefined ? { storeInstanceId: effectiveStoreInstanceId } : {}),
     sourcePath: options.sqlitePath,
     backupFileName,
     sha256,
     bytes,
-    createdAt: (options.now?.() ?? new Date()).toISOString(),
+    createdAt: nowIso,
   }
   const manifestPath = join(options.backupDir, 'backup-manifest.json')
   await writeAtomicJson(manifestPath, manifest, 0o600)
+
+  if (options.recordInLineage === true && domainName === CLOUD_DEPLOYMENT_DOMAIN_NAME && !isActiveLegacyRollbackPhase) {
+    const nextEpoch = (prevLineage?.currentEpoch ?? 0) + 1
+    const retiredSet = new Set<string>(prevLineage?.retiredBackupSha256s ?? [])
+    const nextActiveBackups: Record<string, VerifiedUpgradeBackupRecord> = {}
+    for (const [verKey, rec] of Object.entries(prevLineage?.activeBackupsBySchemaVersion ?? {})) {
+      if (Number(verKey) < schemaVersion) {
+        nextActiveBackups[verKey] = rec
+      } else {
+        retiredSet.add(rec.backupSha256)
+      }
+    }
+    if (
+      prevLineage?.activeRollbackBackupSha256 !== undefined
+      && (prevLineage.activeRollbackSchemaVersion ?? schemaVersion) >= schemaVersion
+    ) {
+      retiredSet.add(prevLineage.activeRollbackBackupSha256)
+    }
+    nextActiveBackups[String(schemaVersion)] = {
+      epoch: nextEpoch,
+      backupSha256: manifest.sha256,
+      previousSchemaVersion: schemaVersion,
+      targetSchemaVersion: schemaVersion,
+      recordedAt: nowIso,
+    }
+    for (const rec of Object.values(nextActiveBackups)) {
+      retiredSet.delete(rec.backupSha256)
+    }
+    const nextLineage: UpgradeLineage = {
+      currentEpoch: nextEpoch,
+      phase: 'upgraded',
+      ...(effectiveTenantId !== undefined ? { tenantId: effectiveTenantId } : {}),
+      ...(effectiveStoreInstanceId !== undefined ? { storeInstanceId: effectiveStoreInstanceId } : {}),
+      activeBackupsBySchemaVersion: nextActiveBackups,
+      retiredBackupSha256s: [...retiredSet].sort(),
+    }
+    const writeDb = new DatabaseSync(options.sqlitePath)
+    try {
+      writeDb.exec('PRAGMA busy_timeout = 5000')
+      writeRecoveryLineageToDb(writeDb, domainName, nextLineage)
+      checkpointWalBestEffort(writeDb)
+    } finally {
+      writeDb.close()
+    }
+    if (existingLedgerEntry !== undefined) {
+      await writeAtomicJson(ledgerPath, {
+        version: 1,
+        domain: domainName,
+        lifecycleState: 'consumed_by_upgrade',
+        consumedAt: nowIso,
+        restoredSchemaVersion: existingLedgerEntry.ledger.restoredSchemaVersion,
+        verifiedBackupSha256: manifest.sha256,
+        ...(existingLedgerEntry.ledger.preservedCapabilityDisableOps !== undefined
+          ? { preservedCapabilityDisableOps: existingLedgerEntry.ledger.preservedCapabilityDisableOps }
+          : {}),
+        upgradeLineage: nextLineage,
+        recordedAt: nowIso,
+        preservedRevocations: existingLedgerEntry.ledger.preservedRevocations,
+        reconciliation: existingLedgerEntry.ledger.reconciliation,
+      }, 0o600)
+    }
+  }
   return { manifest, manifestPath, sqliteBackupPath }
 }
 
@@ -1145,7 +1596,7 @@ export async function createVerifiedStoreBackup(options: {
  * (`CLOUD_DEPLOYMENT_SCHEMA_VERSION`) ONLY after verifying or creating a pre-upgrade backup,
  * ensuring an older binary cannot silently open a successor-format store.
  *
- * @param options - SQLite path, pre-upgrade backup directory, and optional target schema version.
+ * @param options - SQLite path, pre-upgrade backup directory, and optional target schema version / expected tenant ID.
  * @returns Previous schema version, new schema version, and backup manifest.
  */
 export async function upgradeStoreWithVerifiedBackup(options: {
@@ -1153,6 +1604,7 @@ export async function upgradeStoreWithVerifiedBackup(options: {
   readonly backupDir: string
   readonly targetSchemaVersion?: number | undefined
   readonly domainName?: string | undefined
+  readonly expectedTenantId?: string | undefined
 }): Promise<{
   readonly previousSchemaVersion: number
   readonly newSchemaVersion: number
@@ -1166,9 +1618,11 @@ export async function upgradeStoreWithVerifiedBackup(options: {
   const probeDb = new DatabaseSync(options.sqlitePath, { readOnly: true })
   let observedVersion: number
   let sqliteLineage: UpgradeLineage | undefined
+  let storeIdentity: StoreOwnershipIdentity
   try {
     observedVersion = readUnitVersion(probeDb, domainName)
     sqliteLineage = readRecoveryLineageFromDb(probeDb, domainName, `SQLite store '${options.sqlitePath}'`)
+    storeIdentity = extractStoreOwnershipIdentity(probeDb, domainName, `SQLite store '${options.sqlitePath}'`, sqliteLineage)
   } finally {
     probeDb.close()
   }
@@ -1177,6 +1631,14 @@ export async function upgradeStoreWithVerifiedBackup(options: {
       'STORE_VERSION_NEWER',
       `SQLite unit '${domainName}' is stamped version ${observedVersion}, newer than binary schema version ${targetSchemaVersion}; run explicit operator rollback recovery instead`,
     )
+  }
+  if (options.expectedTenantId !== undefined) {
+    if (storeIdentity.tenantId === null || storeIdentity.tenantId !== options.expectedTenantId) {
+      throw new StoreRecoveryError(
+        'ROLLBACK_PROJECTION_UNSAFE',
+        `SQLite store '${options.sqlitePath}' tenant identity '${storeIdentity.tenantId ?? 'unknown'}' does not match expected tenant '${options.expectedTenantId}'. No files were modified.`,
+      )
+    }
   }
   if (
     sqliteLineage !== undefined
@@ -1188,13 +1650,24 @@ export async function upgradeStoreWithVerifiedBackup(options: {
       `Carry-forward ledger '${ledgerPath}' recovery lineage contradicts SQLite store '${options.sqlitePath}'. No files were modified.`,
     )
   }
-  const { manifest } = await createVerifiedStoreBackup({
+  const prevLineage = sqliteLineage ?? existingLedgerEntry?.ledger.upgradeLineage
+  const effectiveTenantId = options.expectedTenantId ?? storeIdentity.tenantId ?? prevLineage?.tenantId ?? undefined
+  const effectiveStoreInstanceId = storeIdentity.storeInstanceId ?? prevLineage?.storeInstanceId ?? randomUUID()
+  const { manifest: rawManifest, manifestPath } = await createVerifiedStoreBackup({
     sqlitePath: options.sqlitePath,
     backupDir: options.backupDir,
     domainName,
+    ...(options.expectedTenantId !== undefined ? { expectedTenantId: options.expectedTenantId } : {}),
   })
+  const manifest: StoreBackupManifest = {
+    ...rawManifest,
+    ...(effectiveTenantId !== undefined ? { tenantId: effectiveTenantId } : {}),
+    storeInstanceId: effectiveStoreInstanceId,
+  }
+  if (rawManifest.storeInstanceId !== manifest.storeInstanceId || rawManifest.tenantId !== manifest.tenantId) {
+    await writeAtomicJson(manifestPath, manifest, 0o600)
+  }
   const nowIso = new Date().toISOString()
-  const prevLineage = sqliteLineage ?? existingLedgerEntry?.ledger.upgradeLineage
   const nextEpoch = (prevLineage?.currentEpoch ?? 0) + 1
   const db = new DatabaseSync(options.sqlitePath)
   let previousSchemaVersion: number
@@ -1250,6 +1723,8 @@ export async function upgradeStoreWithVerifiedBackup(options: {
     nextLineage = {
       currentEpoch: nextEpoch,
       phase: 'upgraded',
+      ...(effectiveTenantId !== undefined ? { tenantId: effectiveTenantId } : {}),
+      storeInstanceId: effectiveStoreInstanceId,
       activeBackupsBySchemaVersion: nextActiveBackups,
       retiredBackupSha256s: [...retiredSet].sort(),
     }
@@ -1272,6 +1747,9 @@ export async function upgradeStoreWithVerifiedBackup(options: {
       consumedAt: nowIso,
       restoredSchemaVersion: existingLedgerEntry.ledger.restoredSchemaVersion,
       verifiedBackupSha256: manifest.sha256,
+      ...(existingLedgerEntry.ledger.preservedCapabilityDisableOps !== undefined
+        ? { preservedCapabilityDisableOps: existingLedgerEntry.ledger.preservedCapabilityDisableOps }
+        : {}),
       upgradeLineage: nextLineage,
       recordedAt: nowIso,
       preservedRevocations: existingLedgerEntry.ledger.preservedRevocations,
@@ -1310,6 +1788,7 @@ export async function ensureCloudDeploymentStoreUpgraded(options: {
   readonly backupParentDir: string
   readonly targetSchemaVersion?: number | undefined
   readonly domainName?: string | undefined
+  readonly expectedTenantId?: string | undefined
 }): Promise<EnsureStoreUpgradeResult> {
   const domainName = options.domainName ?? CLOUD_DEPLOYMENT_DOMAIN_NAME
   const targetSchemaVersion = options.targetSchemaVersion ?? CLOUD_DEPLOYMENT_SCHEMA_VERSION
@@ -1347,6 +1826,7 @@ export async function ensureCloudDeploymentStoreUpgraded(options: {
     backupDir,
     targetSchemaVersion,
     domainName,
+    ...(options.expectedTenantId !== undefined ? { expectedTenantId: options.expectedTenantId } : {}),
   })
   return {
     migrated: true,
@@ -1529,6 +2009,7 @@ export async function recoverStoreForBinaryRollback(options: {
   readonly outputSqlitePath: string
   readonly targetSchemaVersion: number
   readonly domainName?: string | undefined
+  readonly expectedTenantId?: string | undefined
   readonly ingressSqlitePath?: string | undefined
   readonly publishRoot?: string | undefined
 }): Promise<BinaryRollbackRecoveryResult> {
@@ -1602,6 +2083,8 @@ export async function recoverStoreForBinaryRollback(options: {
   let observedNewerStateSha256: string
   let backupLineage: UpgradeLineage | undefined
   let sqliteLineage: UpgradeLineage | undefined
+  let backupIdentity: StoreOwnershipIdentity
+  let newerIdentity: StoreOwnershipIdentity
   let backupRevisions: Map<string, Record<string, unknown>>
   let backupRequests: Map<string, Record<string, unknown>>
   let backupDeliveries: Map<string, Record<string, unknown>>
@@ -1617,6 +2100,7 @@ export async function recoverStoreForBinaryRollback(options: {
   let newerActiveState: Map<string, Record<string, unknown>>
   let newerGenerations: Map<string, Record<string, unknown>>
   let newerDisables: Map<string, Record<string, unknown>>
+  let newerDisableOps: Map<string, Record<string, unknown>>
   let newerAuthState: Map<string, Record<string, unknown>>
   let newerDevices: Map<string, Record<string, unknown>>
   let newerMembers: Map<string, Record<string, unknown>>
@@ -1636,6 +2120,8 @@ export async function recoverStoreForBinaryRollback(options: {
     observedNewerStateSha256 = computeSqliteLogicalStateDigest(newerDb)
     backupLineage = readRecoveryLineageFromDb(backupDb, domainName, `Backup '${options.backupDir}'`)
     sqliteLineage = readRecoveryLineageFromDb(newerDb, domainName, `Store '${options.newerSqlitePath}'`)
+    backupIdentity = extractStoreOwnershipIdentity(backupDb, domainName, `Backup '${options.backupDir}'`, backupLineage)
+    newerIdentity = extractStoreOwnershipIdentity(newerDb, domainName, `Store '${options.newerSqlitePath}'`, sqliteLineage)
     backupRevisions = readTableEntriesStrict(backupDb, domainName, 'revisions', 'Backup')
     backupRequests = readTableEntriesStrict(backupDb, domainName, 'publication_requests', 'Backup')
     backupDeliveries = readTableEntriesStrict(backupDb, domainName, 'pinned_deliveries', 'Backup')
@@ -1652,6 +2138,7 @@ export async function recoverStoreForBinaryRollback(options: {
     newerActiveState = readTableEntriesStrict(newerDb, domainName, 'active_state', 'Newer store')
     newerGenerations = readTableEntriesStrict(newerDb, domainName, 'generations', 'Newer store')
     newerDisables = readTableEntries(newerDb, domainName, 'capability_disables')
+    newerDisableOps = readTableEntries(newerDb, domainName, 'capability_disable_ops')
     newerAuthState = readTableEntries(newerDb, domainName, 'capability_auth_state')
     newerDevices = readTableEntriesStrict(newerDb, domainName, 'org_devices', 'Newer store')
     newerMembers = readTableEntriesStrict(newerDb, domainName, 'org_members', 'Newer store')
@@ -1727,6 +2214,104 @@ export async function recoverStoreForBinaryRollback(options: {
       `Backup '${options.backupDir}' carries upgrade epoch ${backupLineage.currentEpoch}, newer than store '${options.newerSqlitePath}' epoch ${activeLineage.currentEpoch}. No files were modified.`,
     )
   }
+
+  // Enforce strict tenant, organization, and store-instance ownership BEFORE any mutation,
+  // including on fresh v5 stores that have never undergone an upgrade and on manual backups.
+  if (manifest.tenantId !== undefined) {
+    if (backupIdentity.tenantId !== null && manifest.tenantId !== backupIdentity.tenantId) {
+      throw new StoreRecoveryError(
+        'BACKUP_INTEGRITY_FAILED',
+        `Backup manifest tenant '${manifest.tenantId}' disagrees with backup SQLite tenant '${backupIdentity.tenantId}'. No files were modified.`,
+      )
+    }
+    if (newerIdentity.tenantId !== null && manifest.tenantId !== newerIdentity.tenantId) {
+      throw new StoreRecoveryError(
+        'ROLLBACK_PROJECTION_UNSAFE',
+        `Backup '${options.backupDir}' belongs to tenant '${manifest.tenantId}', contradicting target store tenant '${newerIdentity.tenantId}'. No files were modified.`,
+      )
+    }
+    if (options.expectedTenantId !== undefined && manifest.tenantId !== options.expectedTenantId) {
+      throw new StoreRecoveryError(
+        'ROLLBACK_PROJECTION_UNSAFE',
+        `Backup '${options.backupDir}' belongs to tenant '${manifest.tenantId}', contradicting expected tenant '${options.expectedTenantId}'. No files were modified.`,
+      )
+    }
+  }
+  if (manifest.storeInstanceId !== undefined) {
+    if (backupIdentity.storeInstanceId !== null && manifest.storeInstanceId !== backupIdentity.storeInstanceId) {
+      throw new StoreRecoveryError(
+        'BACKUP_INTEGRITY_FAILED',
+        `Backup manifest storeInstanceId '${manifest.storeInstanceId}' disagrees with backup SQLite storeInstanceId '${backupIdentity.storeInstanceId}'. No files were modified.`,
+      )
+    }
+    if (newerIdentity.storeInstanceId !== null && manifest.storeInstanceId !== newerIdentity.storeInstanceId) {
+      throw new StoreRecoveryError(
+        'ROLLBACK_PROJECTION_UNSAFE',
+        `Backup '${options.backupDir}' storeInstanceId '${manifest.storeInstanceId}' does not match target store storeInstanceId '${newerIdentity.storeInstanceId}'. No files were modified.`,
+      )
+    }
+  }
+  const effectiveBackupTenantId = backupIdentity.tenantId ?? manifest.tenantId ?? null
+  const effectiveNewerTenantId = newerIdentity.tenantId ?? activeLineage?.tenantId ?? null
+  if (options.expectedTenantId !== undefined) {
+    if (effectiveBackupTenantId === null || effectiveBackupTenantId !== options.expectedTenantId) {
+      throw new StoreRecoveryError(
+        'ROLLBACK_PROJECTION_UNSAFE',
+        `Backup '${options.backupDir}' tenant identity '${effectiveBackupTenantId ?? 'unknown'}' does not match expected tenant '${options.expectedTenantId}'. No files were modified.`,
+      )
+    }
+    if (effectiveNewerTenantId === null || effectiveNewerTenantId !== options.expectedTenantId) {
+      throw new StoreRecoveryError(
+        'ROLLBACK_PROJECTION_UNSAFE',
+        `Target store '${options.newerSqlitePath}' tenant identity '${effectiveNewerTenantId ?? 'unknown'}' does not match expected tenant '${options.expectedTenantId}'. No files were modified.`,
+      )
+    }
+  }
+  if (effectiveBackupTenantId !== null && effectiveNewerTenantId !== null && effectiveBackupTenantId !== effectiveNewerTenantId) {
+    throw new StoreRecoveryError(
+      'ROLLBACK_PROJECTION_UNSAFE',
+      `Backup '${options.backupDir}' belongs to tenant '${effectiveBackupTenantId}', contradicting target store '${options.newerSqlitePath}' tenant '${effectiveNewerTenantId}'. No files were modified.`,
+    )
+  }
+  if ((effectiveBackupTenantId === null) !== (effectiveNewerTenantId === null)) {
+    throw new StoreRecoveryError(
+      'ROLLBACK_PROJECTION_UNSAFE',
+      `Cannot verify tenant ownership across backup '${options.backupDir}' ('${effectiveBackupTenantId ?? 'unknown'}') and target store '${options.newerSqlitePath}' ('${effectiveNewerTenantId ?? 'unknown'}'). No files were modified.`,
+    )
+  }
+  if (
+    effectiveBackupTenantId === null
+    && effectiveNewerTenantId === null
+    && (options.ingressSqlitePath !== undefined || activeLineage === undefined)
+  ) {
+    throw new StoreRecoveryError(
+      'ROLLBACK_PROJECTION_UNSAFE',
+      `Cannot verify tenant ownership for backup '${options.backupDir}' and target store '${options.newerSqlitePath}' (unknown tenant identity). No files were modified.`,
+    )
+  }
+  if (
+    backupIdentity.organizationId !== null
+    && newerIdentity.organizationId !== null
+    && backupIdentity.organizationId !== newerIdentity.organizationId
+  ) {
+    throw new StoreRecoveryError(
+      'ROLLBACK_PROJECTION_UNSAFE',
+      `Backup '${options.backupDir}' organization '${backupIdentity.organizationId}' does not match target store organization '${newerIdentity.organizationId}'. No files were modified.`,
+    )
+  }
+  const effectiveBackupStoreInstanceId = backupIdentity.storeInstanceId ?? manifest.storeInstanceId ?? null
+  const effectiveNewerStoreInstanceId = newerIdentity.storeInstanceId ?? activeLineage?.storeInstanceId ?? null
+  if (
+    effectiveBackupStoreInstanceId !== null
+    && effectiveNewerStoreInstanceId !== null
+    && effectiveBackupStoreInstanceId !== effectiveNewerStoreInstanceId
+  ) {
+    throw new StoreRecoveryError(
+      'ROLLBACK_PROJECTION_UNSAFE',
+      `Backup '${options.backupDir}' belongs to store instance '${effectiveBackupStoreInstanceId}', contradicting target store instance '${effectiveNewerStoreInstanceId}'. No files were modified.`,
+    )
+  }
+  const tenantId: string | null = options.expectedTenantId ?? effectiveNewerTenantId ?? effectiveBackupTenantId ?? null
 
   const hasRollbackMarkersInNewerDb = [...newerRevisions.values()].some(isRollbackTombstoneRevision)
     || newerRevisions.get('rev-0')?.lastError === ACTIVE_REVOKED_DEMOTION_LAST_ERROR
@@ -1828,6 +2413,20 @@ export async function recoverStoreForBinaryRollback(options: {
     }
   }
 
+  const capabilityDisableOpsById = new Map<string, CapabilityDisableOpRecord>()
+  const mergeCapabilityDisableOp = (op: CapabilityDisableOpRecord): void => {
+    const existing = capabilityDisableOpsById.get(op.operationId)
+    if (existing === undefined || op.disabledAtSeq > existing.disabledAtSeq) {
+      capabilityDisableOpsById.set(op.operationId, op)
+    }
+  }
+  for (const rawOp of newerDisableOps.values()) {
+    const parsedOp = capabilityDisableOpRecordSchema.safeParse(rawOp)
+    if (parsedOp.success) {
+      mergeCapabilityDisableOp(parsedOp.data)
+    }
+  }
+
   const revokedRevisionSet = new Set<string>()
   const revokedRevisionTimestamps = new Map<string, string>()
   const newerDbRevokedSet = new Set<string>()
@@ -1850,7 +2449,7 @@ export async function recoverStoreForBinaryRollback(options: {
     }
   }
 
-  const carriedScopedWithdrawals = new Map<string, { maxWithdrawnSourceRevision: number; withdrawnRevisionIds: Set<string> }>()
+  const carriedScopedWithdrawals = new Map<string, MutableScopedWithdrawal>()
   const carriedLegacyUnscopedWithdrawals = new Set<string>()
   const sameBackupActiveRollbackLedgers = existingLedgerRecords.filter(
     entry => (entry.ledger.lifecycleState ?? 'active_rollback') === 'active_rollback'
@@ -1863,6 +2462,9 @@ export async function recoverStoreForBinaryRollback(options: {
     for (const disable of ledger.preservedRevocations.capabilityDisables) {
       mergeCapabilityDisable(disable)
     }
+    for (const op of ledger.preservedCapabilityDisableOps ?? []) {
+      mergeCapabilityDisableOp(op)
+    }
     for (const revId of ledger.preservedRevocations.revokedRevisionIds) {
       revokedRevisionSet.add(revId)
       if (!revokedRevisionTimestamps.has(revId)) {
@@ -1871,13 +2473,34 @@ export async function recoverStoreForBinaryRollback(options: {
     }
     const { scopedMap, legacyUnscopedIds } = buildScopedWithdrawalRecordsFromLedger(ledger.preservedRevocations)
     for (const [empId, rec] of scopedMap) {
-      mergeScopedWithdrawalRecord(carriedScopedWithdrawals, empId, rec.maxWithdrawnSourceRevision, rec.withdrawnRevisionIds)
+      mergeScopedWithdrawalRecord(
+        carriedScopedWithdrawals,
+        empId,
+        rec.maxWithdrawnSourceRevision,
+        rec.withdrawnRevisionIds,
+        rec.withdrawnManifestDigests,
+      )
     }
     for (const empId of legacyUnscopedIds) {
       carriedLegacyUnscopedWithdrawals.add(empId)
     }
   }
   const capabilityDisables = [...capabilityDisablesByKey.values()]
+  for (const disable of capabilityDisables) {
+    if (!capabilityDisableOpsById.has(disable.operationId) && disable.disabledAtSeq > 0 && tenantId !== null) {
+      capabilityDisableOpsById.set(disable.operationId, {
+        operationId: disable.operationId,
+        tenantId,
+        employeeId: disable.employeeId,
+        capability: disable.capability,
+        audience: disable.audience,
+        disabledAtSeq: disable.disabledAtSeq,
+        recordedAt: disable.disabledAt,
+      })
+    }
+  }
+  const preservedCapabilityDisableOps = [...capabilityDisableOpsById.values()]
+    .sort((a, b) => a.operationId.localeCompare(b.operationId))
   const revokedRevisionIds = [...revokedRevisionSet]
 
   // When re-running recovery against an already-recovered target-version store, verify that the
@@ -1910,8 +2533,11 @@ export async function recoverStoreForBinaryRollback(options: {
       )
       if (ledgerScopedMap.size > 0 || ledgerLegacyIds.size > 0) {
         for (const [empId, newerEmp] of newerSharedEmployees) {
+          const { revisionId: newerEmpRevId } = extractSharedEmployeeRevisionMeta(newerEmp)
+          const newerEmpDigest = readValidManifestDigestForRevision(newerRevisions, newerEmpRevId)
           const expectedWithdrawn = isSharedEmployeeEntryWithdrawnByPolicy(
             { ...newerEmp, withdrawn: false },
+            newerEmpDigest,
             ledgerScopedMap.get(empId),
             ledgerLegacyIds.has(empId),
             ledgerRevokedSet,
@@ -2067,25 +2693,20 @@ export async function recoverStoreForBinaryRollback(options: {
     }
   }
 
-  // Pre-flight inspect and validate ingress-routes.sqlite when provided so any error fails closed cleanly.
-  let tenantId: string | null = typeof backupActiveCurrent?.tenantId === 'string' && backupActiveCurrent.tenantId.length > 0
-    ? backupActiveCurrent.tenantId
-    : null
-  if (tenantId === null) {
-    for (const rev of backupRevisions.values()) {
-      if (typeof rev.tenantId === 'string' && rev.tenantId.length > 0 && rev.tenantId !== REVOKED_TOMBSTONE_TENANT_ID) {
-        tenantId = rev.tenantId
-        break
-      }
-    }
-  }
-
+  // Pre-flight inspect and validate shared ingress-routes.sqlite scoped strictly to target tenantId
+  // so sibling tenants' mutations neither get clobbered nor falsely block safe retries.
   let existingIngressRoute: IngressTenantRouteState | undefined
   let observedIngressStateSha256: string | undefined
   let preservedPriorIngressStateSha256: string | undefined
   let preservedPriorIngressReconciliation: IngressRollbackReconciliationSummary | undefined
   const existingIngressPrepared = new Map<string, z.infer<typeof ingressPreparedRequestSchema>>()
   if (options.ingressSqlitePath !== undefined) {
+    if (tenantId === null) {
+      throw new StoreRecoveryError(
+        'ROLLBACK_PROJECTION_UNSAFE',
+        `Cannot reconcile shared ingress store '${options.ingressSqlitePath}' without a verified tenant identity. No files were modified.`,
+      )
+    }
     const ingressProbe = new DatabaseSync(options.ingressSqlitePath, { readOnly: true })
     try {
       const ingressVersion = readUnitVersion(ingressProbe, INGRESS_DEPLOYMENT_ROUTE_DOMAIN_NAME)
@@ -2095,24 +2716,22 @@ export async function recoverStoreForBinaryRollback(options: {
           `Ingress route SQLite unit '${INGRESS_DEPLOYMENT_ROUTE_DOMAIN_NAME}' is version ${ingressVersion}, newer than supported version ${INGRESS_DEPLOYMENT_ROUTE_SCHEMA_VERSION}`,
         )
       }
-      observedIngressStateSha256 = computeSqliteLogicalStateDigest(ingressProbe)
+      observedIngressStateSha256 = computeTenantScopedIngressStateDigest(ingressProbe, tenantId)
       const rawRoutes = readTableEntriesStrict(ingressProbe, INGRESS_DEPLOYMENT_ROUTE_DOMAIN_NAME, 'active_routes', 'Ingress store')
-      if (tenantId !== null) {
-        const rawTenantRoute = rawRoutes.get(tenantId)
-        if (rawTenantRoute !== undefined) {
-          const parsedRoute = ingressTenantRouteStateSchema.safeParse(rawTenantRoute)
-          if (!parsedRoute.success) {
-            throw new StoreRecoveryError(
-              'ROLLBACK_PROJECTION_UNSAFE',
-              `Ingress active_routes entry for tenant '${tenantId}' failed schema validation and cannot be safely projected`,
-            )
-          }
-          existingIngressRoute = parsedRoute.data
+      const rawTenantRoute = rawRoutes.get(tenantId)
+      if (rawTenantRoute !== undefined) {
+        const parsedRoute = ingressTenantRouteStateSchema.safeParse(rawTenantRoute)
+        if (!parsedRoute.success) {
+          throw new StoreRecoveryError(
+            'ROLLBACK_PROJECTION_UNSAFE',
+            `Ingress active_routes entry for tenant '${tenantId}' failed schema validation and cannot be safely projected`,
+          )
         }
+        existingIngressRoute = parsedRoute.data
       }
       const rawPrepared = readTableEntriesStrict(ingressProbe, INGRESS_DEPLOYMENT_ROUTE_DOMAIN_NAME, 'prepared_requests', 'Ingress store')
       for (const [reqId, rawReq] of rawPrepared) {
-        if (tenantId !== null && rawReq.tenantId !== tenantId) continue
+        if (rawReq.tenantId !== tenantId) continue
         const parsedReq = ingressPreparedRequestSchema.safeParse(rawReq)
         if (!parsedReq.success) {
           throw new StoreRecoveryError(
@@ -2142,14 +2761,14 @@ export async function recoverStoreForBinaryRollback(options: {
         ) {
           throw new StoreRecoveryError(
             'ROLLBACK_PROJECTION_UNSAFE',
-            `Ingress SQLite store '${options.ingressSqlitePath}' diverged from verified prior rollback state in '${ledgerPath}' (ingressRestoredStateSha256 mismatch); refusing to clobber live updates from an older backup. No files were modified.`,
+            `Ingress SQLite store '${options.ingressSqlitePath}' diverged for tenant '${tenantId}' from verified prior rollback state in '${ledgerPath}' (ingressRestoredStateSha256 mismatch); refusing to clobber live updates from an older backup. No files were modified.`,
           )
         }
       }
     }
   } else if (isAlreadyRecoveredInput) {
     // When retrying an active rollback with ingressSqlitePath omitted, still verify and preserve
-    // any previously recorded ingress state identity before any mutation.
+    // any previously recorded tenant-scoped ingress state identity before any mutation.
     for (const { path: ledgerPath, ledger } of sameBackupActiveRollbackLedgers) {
       if (ledger.ingressRestoredStateSha256 === undefined && ledger.ingressReconciliation === undefined) {
         continue
@@ -2164,6 +2783,13 @@ export async function recoverStoreForBinaryRollback(options: {
         throw new StoreRecoveryError(
           'ROLLBACK_PROJECTION_UNSAFE',
           `Existing carry-forward ledger '${ledgerPath}' reconciled ingress store '${ledger.ingressReconciliation.ingressSqlitePath}' without ingressRestoredStateSha256; pass --ingress-sqlite '${ledger.ingressReconciliation.ingressSqlitePath}' explicitly to verify ingress state on retry. No files were modified.`,
+        )
+      }
+      const priorIngressTenantId = ledger.ingressReconciliation.tenantId ?? tenantId
+      if (priorIngressTenantId === null || (tenantId !== null && priorIngressTenantId !== tenantId)) {
+        throw new StoreRecoveryError(
+          'ROLLBACK_PROJECTION_UNSAFE',
+          `Existing carry-forward ledger '${ledgerPath}' ingress tenant '${priorIngressTenantId ?? 'unknown'}' contradicts target tenant '${tenantId ?? 'unknown'}'. No files were modified.`,
         )
       }
       const priorIngressPath = ledger.ingressReconciliation.ingressSqlitePath
@@ -2189,14 +2815,14 @@ export async function recoverStoreForBinaryRollback(options: {
             `Earlier verified ingress store '${priorIngressPath}' has unsupported version ${ingressVersion}. No files were modified.`,
           )
         }
-        currentPriorIngressSha = computeSqliteLogicalStateDigest(priorIngressProbe)
+        currentPriorIngressSha = computeTenantScopedIngressStateDigest(priorIngressProbe, priorIngressTenantId)
       } finally {
         priorIngressProbe.close()
       }
       if (currentPriorIngressSha !== ledger.ingressRestoredStateSha256) {
         throw new StoreRecoveryError(
           'ROLLBACK_PROJECTION_UNSAFE',
-          `Earlier verified ingress store '${priorIngressPath}' diverged from verified prior rollback state in '${ledgerPath}' (ingressRestoredStateSha256 mismatch) while retrying with ingress omitted. No files were modified.`,
+          `Earlier verified ingress store '${priorIngressPath}' diverged for tenant '${priorIngressTenantId}' from verified prior rollback state in '${ledgerPath}' (ingressRestoredStateSha256 mismatch) while retrying with ingress omitted. No files were modified.`,
         )
       }
       if (
@@ -2405,21 +3031,32 @@ export async function recoverStoreForBinaryRollback(options: {
     ? sameBackupRecordedAt
     : new Date().toISOString()
   const priorCarriedSettledByKey = new Map<string, CarriedSettledDeliveryRecord>()
+  const priorCarriedAuditByKey = new Map<string, Record<string, unknown>>()
   if (isAlreadyRecoveredInput) {
     for (const { ledger } of sameBackupActiveRollbackLedgers) {
       for (const item of ledger.carriedSettledDeliveries ?? []) {
         priorCarriedSettledByKey.set(item.deliveryKey, item)
       }
+      for (const item of ledger.carriedWebDispatchAuditEntries ?? []) {
+        priorCarriedAuditByKey.set(item.key, item.record)
+      }
     }
   }
   const carriedSettledDeliveries: CarriedSettledDeliveryRecord[] = []
+  const carriedWebDispatchAuditEntries: CarriedWebDispatchAuditEntry[] = []
   let restoredStateSha256: string
   let ingressRestoredStateSha256: string | undefined
   const appliedRevokedRevisionIds: string[] = []
   const withdrawnSharedEmployeeIds: string[] = []
-  const finalScopedWithdrawals = new Map<string, { maxWithdrawnSourceRevision: number; withdrawnRevisionIds: Set<string> }>()
+  const finalScopedWithdrawals = new Map<string, MutableScopedWithdrawal>()
   for (const [empId, rec] of carriedScopedWithdrawals) {
-    mergeScopedWithdrawalRecord(finalScopedWithdrawals, empId, rec.maxWithdrawnSourceRevision, rec.withdrawnRevisionIds)
+    mergeScopedWithdrawalRecord(
+      finalScopedWithdrawals,
+      empId,
+      rec.maxWithdrawnSourceRevision,
+      rec.withdrawnRevisionIds,
+      rec.withdrawnManifestDigests,
+    )
   }
   const suppressedPinnedDeliveryKeys: string[] = []
   const purgedGenerationNumbers: number[] = []
@@ -2446,9 +3083,16 @@ export async function recoverStoreForBinaryRollback(options: {
     for (const rec of Object.values(keptActiveBackups)) {
       retiredSet.delete(rec.backupSha256)
     }
+    const lineageTenantId = activeLineage.tenantId ?? tenantId ?? undefined
+    const lineageStoreInstanceId = activeLineage.storeInstanceId
+      ?? effectiveNewerStoreInstanceId
+      ?? effectiveBackupStoreInstanceId
+      ?? undefined
     nextRollbackLineage = {
       currentEpoch: activeLineage.currentEpoch,
       phase: 'rolled_back',
+      ...(lineageTenantId !== undefined ? { tenantId: lineageTenantId } : {}),
+      ...(lineageStoreInstanceId !== undefined ? { storeInstanceId: lineageStoreInstanceId } : {}),
       activeRollbackBackupSha256: manifest.sha256,
       activeRollbackSchemaVersion: manifest.schemaVersion,
       activeBackupsBySchemaVersion: keptActiveBackups,
@@ -2458,6 +3102,7 @@ export async function recoverStoreForBinaryRollback(options: {
 
   const tempOutput = `${options.outputSqlitePath}.recover-${randomUUID()}`
   let tempIngressOutput: string | undefined
+  let skipIngressCommit = false
   let ingressReconciliation: IngressRollbackReconciliationSummary | undefined
 
   try {
@@ -2540,34 +3185,70 @@ export async function recoverStoreForBinaryRollback(options: {
         }
       }
 
-      // Withdraw shared employees scoped to the withdrawn sourceRevision / revisionId (plus any
-      // revoked revisions) so newer authorized re-publications survive across rollback cycles,
-      // while stripping withdrawn and revoked revision IDs from publishedRevisionIds pins.
+      // Withdraw shared employees scoped strictly to immutable publication identity (revisionId and
+      // manifestDigest, plus any revoked revisions) so newer authorized replacements on v4 survive
+      // re-upgrade even if sourceRevision restarts or collides, while withdrawn publications never revive.
+      const collectRevisionDigests = (
+        revisionsMap: ReadonlyMap<string, Record<string, unknown>>,
+        revIds: Iterable<string>,
+      ): string[] => {
+        const digests: string[] = []
+        for (const revId of revIds) {
+          const digest = readValidManifestDigestForRevision(revisionsMap, revId)
+          if (digest !== null) digests.push(digest)
+        }
+        return digests
+      }
       for (const [empId, newerEntry] of newerSharedEmployees) {
         if (newerEntry.withdrawn === true) {
           const { revisionId, sourceRevision, publishedRevisionIds } = extractSharedEmployeeRevisionMeta(newerEntry)
           const withdrawnRevs = [...publishedRevisionIds]
           if (revisionId !== null) withdrawnRevs.push(revisionId)
-          mergeScopedWithdrawalRecord(finalScopedWithdrawals, empId, sourceRevision ?? 0, withdrawnRevs)
+          const withdrawnDigests = collectRevisionDigests(newerRevisions, withdrawnRevs)
+          let maxSrcRev = sourceRevision ?? 0
+          if (!isAlreadyRecoveredInput) {
+            const backupEntry = backupSharedEmployees.get(empId)
+            if (backupEntry !== undefined) {
+              const backupMeta = extractSharedEmployeeRevisionMeta(backupEntry)
+              const backupRevs = [...backupMeta.publishedRevisionIds]
+              if (backupMeta.revisionId !== null) backupRevs.push(backupMeta.revisionId)
+              withdrawnRevs.push(...backupRevs)
+              withdrawnDigests.push(...collectRevisionDigests(backupRevisions, backupRevs))
+              if ((backupMeta.sourceRevision ?? 0) > maxSrcRev) {
+                maxSrcRev = backupMeta.sourceRevision ?? 0
+              }
+            }
+          }
+          mergeScopedWithdrawalRecord(finalScopedWithdrawals, empId, maxSrcRev, withdrawnRevs, withdrawnDigests)
         }
       }
       for (const [empId, backupEntry] of backupSharedEmployees) {
         const { revisionId, sourceRevision, publishedRevisionIds } = extractSharedEmployeeRevisionMeta(backupEntry)
+        const entryDigest = readValidManifestDigestForRevision(backupRevisions, revisionId)
         const currentRevRevoked = revisionId !== null && revokedRevisionSet.has(revisionId)
         if (currentRevRevoked) {
-          mergeScopedWithdrawalRecord(finalScopedWithdrawals, empId, sourceRevision ?? 0, [revisionId])
+          mergeScopedWithdrawalRecord(
+            finalScopedWithdrawals,
+            empId,
+            sourceRevision ?? 0,
+            [revisionId],
+            entryDigest !== null ? [entryDigest] : [],
+          )
         }
         const scoped = finalScopedWithdrawals.get(empId)
         const legacyUnscoped = carriedLegacyUnscopedWithdrawals.has(empId) && scoped === undefined
         const shouldWithdraw = isSharedEmployeeEntryWithdrawnByPolicy(
           backupEntry,
+          entryDigest,
           scoped,
           legacyUnscoped,
           revokedRevisionSet,
         )
-        const filteredPins = publishedRevisionIds.filter(
-          id => !revokedRevisionSet.has(id) && !(scoped?.withdrawnRevisionIds.has(id) ?? false),
-        )
+        const filteredPins = publishedRevisionIds.filter((id) => {
+          if (revokedRevisionSet.has(id) || (scoped?.withdrawnRevisionIds.has(id) ?? false)) return false
+          const pinDigest = readValidManifestDigestForRevision(backupRevisions, id)
+          return pinDigest === null || !(scoped?.withdrawnManifestDigests.has(pinDigest) ?? false)
+        })
         const pinsChanged = filteredPins.length !== publishedRevisionIds.length
         const nextWithdrawn = backupEntry.withdrawn === true || shouldWithdraw
         if (nextWithdrawn !== (backupEntry.withdrawn === true) || pinsChanged) {
@@ -2651,8 +3332,18 @@ export async function recoverStoreForBinaryRollback(options: {
 
       // Suppress pre-upgrade queued/outbox pinned deliveries belonging to revoked revisions so
       // authorizePublishedResult returns decision='deny' for both private DM and group paths, and
-      // carry forward monotonic settled ('sent'/'unknown') delivery outcomes for unrevoked revisions
-      // so rollback never re-arms an already settled outbound delivery.
+      // carry forward monotonic settled ('sent'/'unknown') delivery outcomes plus same-schema web
+      // capability suppression & audit settlement so rollback never re-arms outbound delivery or
+      // loses acknowledged post-backup web-capability suppression.
+      const suppressedAuditDeliveryKeys = new Set<string>()
+      for (const auditRow of newerWebAudit.values()) {
+        if (
+          typeof auditRow.deliveryKey === 'string'
+          && (auditRow.outcome === 'suppressed_after_revocation' || auditRow.settlementStatus === 'suppressed')
+        ) {
+          suppressedAuditDeliveryKeys.add(auditRow.deliveryKey)
+        }
+      }
       for (const [deliveryKey, pin] of backupDeliveries) {
         if (typeof pin.revisionId === 'string' && revokedRevisionSet.has(pin.revisionId)) {
           const updatedPin: Record<string, unknown> = {
@@ -2686,8 +3377,13 @@ export async function recoverStoreForBinaryRollback(options: {
 
         const backupResultStatus = pin.resultDeliveryStatus
         const backupGroupStatus = pin.groupNoticeStatus
+        const backupWebRevoked = pin.webCapabilityRevoked === true
         let nextResultStatus = backupResultStatus
         let nextGroupStatus = backupGroupStatus
+        let nextWebRevoked = backupWebRevoked
+        let nextResultMessageId: string | null | undefined
+        let nextResultDestination: string | null | undefined
+        let nextReceiptOverride: Record<string, unknown> | null | undefined
         const newerPin = newerDeliveries.get(deliveryKey)
         if (!isAlreadyRecoveredInput) {
           if (backupResultStatus === 'pending' && isSettledDeliveryStatus(newerPin?.resultDeliveryStatus)) {
@@ -2696,24 +3392,66 @@ export async function recoverStoreForBinaryRollback(options: {
           if (backupGroupStatus === 'pending' && isSettledDeliveryStatus(newerPin?.groupNoticeStatus)) {
             nextGroupStatus = newerPin.groupNoticeStatus
           }
+          if (
+            options.targetSchemaVersion >= CLOUD_DEPLOYMENT_SCHEMA_VERSION
+            && !backupWebRevoked
+            && (newerPin?.webCapabilityRevoked === true || suppressedAuditDeliveryKeys.has(deliveryKey))
+          ) {
+            nextWebRevoked = true
+          }
+          if (options.targetSchemaVersion >= CLOUD_DEPLOYMENT_SCHEMA_VERSION && newerPin !== undefined) {
+            if (typeof newerPin.resultMessageId === 'string' || newerPin.resultMessageId === null) {
+              nextResultMessageId = newerPin.resultMessageId
+            }
+            if (typeof newerPin.resultDestination === 'string' || newerPin.resultDestination === null) {
+              nextResultDestination = newerPin.resultDestination
+            }
+          }
+          const newerReceipt = newerReceipts.get(deliveryKey)
+          const deliveryChanged = nextResultStatus !== backupResultStatus
+            || nextGroupStatus !== backupGroupStatus
+            || nextWebRevoked !== backupWebRevoked
+          if (newerReceipt !== undefined && deliveryChanged) {
+            if (nextWebRevoked && nextResultStatus !== 'sent') {
+              if (newerReceipt.status === 'failed') {
+                nextReceiptOverride = newerReceipt
+              }
+            } else {
+              nextReceiptOverride = newerReceipt
+            }
+          }
         } else {
           const priorCarried = priorCarriedSettledByKey.get(deliveryKey)
           if (priorCarried !== undefined) {
             nextResultStatus = priorCarried.resultDeliveryStatus
             nextGroupStatus = priorCarried.groupNoticeStatus
+            if (options.targetSchemaVersion >= CLOUD_DEPLOYMENT_SCHEMA_VERSION && priorCarried.webCapabilityRevoked === true) {
+              nextWebRevoked = true
+            }
+            nextResultMessageId = priorCarried.resultMessageId
+            nextResultDestination = priorCarried.resultDestination
+            nextReceiptOverride = priorCarried.carriedReceipt
           }
         }
-        if (nextResultStatus !== backupResultStatus || nextGroupStatus !== backupGroupStatus) {
+        if (
+          nextResultStatus !== backupResultStatus
+          || nextGroupStatus !== backupGroupStatus
+          || nextWebRevoked !== backupWebRevoked
+        ) {
           const settledPin: Record<string, unknown> = {
             ...pin,
             resultDeliveryStatus: nextResultStatus,
             groupNoticeStatus: nextGroupStatus,
           }
-          if (options.targetSchemaVersion >= CLOUD_DEPLOYMENT_SCHEMA_VERSION && newerPin !== undefined) {
-            if (newerPin.resultMessageId !== undefined) settledPin.resultMessageId = newerPin.resultMessageId
-            if (newerPin.resultDestination !== undefined) settledPin.resultDestination = newerPin.resultDestination
+          if (options.targetSchemaVersion >= CLOUD_DEPLOYMENT_SCHEMA_VERSION) {
+            if (nextWebRevoked) settledPin.webCapabilityRevoked = true
+            if (nextResultMessageId !== undefined) settledPin.resultMessageId = nextResultMessageId
+            if (nextResultDestination !== undefined) settledPin.resultDestination = nextResultDestination
           }
           upsertTableRowIfExists(restoredDb, domainName, 'pinned_deliveries', deliveryKey, settledPin)
+          if (nextWebRevoked && !suppressedPinnedDeliveryKeys.includes(deliveryKey)) {
+            suppressedPinnedDeliveryKeys.push(deliveryKey)
+          }
           if (
             (nextResultStatus === 'pending' || nextResultStatus === 'sent' || nextResultStatus === 'unknown')
             && (nextGroupStatus === 'pending' || nextGroupStatus === 'sent' || nextGroupStatus === 'unknown')
@@ -2722,25 +3460,55 @@ export async function recoverStoreForBinaryRollback(options: {
               deliveryKey,
               resultDeliveryStatus: nextResultStatus,
               groupNoticeStatus: nextGroupStatus,
+              ...(nextWebRevoked ? { webCapabilityRevoked: true } : {}),
+              ...(nextResultMessageId !== undefined ? { resultMessageId: nextResultMessageId } : {}),
+              ...(nextResultDestination !== undefined ? { resultDestination: nextResultDestination } : {}),
+              ...(nextReceiptOverride !== undefined ? { carriedReceipt: nextReceiptOverride } : {}),
             })
           }
-          const newerReceipt = newerReceipts.get(deliveryKey)
-          if (newerReceipt !== undefined && tableExists(restoredDb, TENANT_RECEIPT_DOMAIN_NAME, 'receipts')) {
-            upsertTableRowIfExists(restoredDb, TENANT_RECEIPT_DOMAIN_NAME, 'receipts', deliveryKey, newerReceipt)
+          if (tableExists(restoredDb, TENANT_RECEIPT_DOMAIN_NAME, 'receipts')) {
+            if (nextReceiptOverride === null) {
+              deleteTableRowIfExists(restoredDb, TENANT_RECEIPT_DOMAIN_NAME, 'receipts', deliveryKey)
+            } else if (nextReceiptOverride !== undefined) {
+              upsertTableRowIfExists(restoredDb, TENANT_RECEIPT_DOMAIN_NAME, 'receipts', deliveryKey, nextReceiptOverride)
+            }
           }
         }
       }
 
-      // On same-schema v5+ binary rollback, project acknowledged capability disables and monotonic
-      // authorizationSeq directly into the restored v5 database so disabled capabilities remain enforced.
+      // On same-schema v5+ binary rollback, project acknowledged capability disables, disable-op
+      // idempotency keys, monotonic authorizationSeq, and web_dispatch_audit rows for touched
+      // pre-backup deliveries directly into the restored v5 database.
       if (options.targetSchemaVersion >= CLOUD_DEPLOYMENT_SCHEMA_VERSION) {
         applyCapabilityAuthorizationsToDb(
           restoredDb,
           domainName,
           highestAuthorizationSeq,
           capabilityDisables,
+          preservedCapabilityDisableOps,
           nowIso,
         )
+        const auditToCarry = new Map<string, Record<string, unknown>>()
+        if (!isAlreadyRecoveredInput) {
+          for (const [auditKey, auditRow] of newerWebAudit) {
+            if (typeof auditRow.deliveryKey === 'string' && backupDeliveries.has(auditRow.deliveryKey)) {
+              auditToCarry.set(auditKey, auditRow)
+            }
+          }
+        } else {
+          for (const [auditKey, auditRow] of priorCarriedAuditByKey) {
+            auditToCarry.set(auditKey, auditRow)
+          }
+        }
+        if (auditToCarry.size > 0) {
+          ensureDomainTable(restoredDb, domainName, 'web_dispatch_audit')
+          for (const auditKey of [...auditToCarry.keys()].sort()) {
+            const auditRow = auditToCarry.get(auditKey)
+            if (auditRow === undefined) continue
+            upsertTableRowIfExists(restoredDb, domainName, 'web_dispatch_audit', auditKey, auditRow)
+            carriedWebDispatchAuditEntries.push({ key: auditKey, record: auditRow })
+          }
+        }
       }
 
       // Reconcile active_state: clear revoked pendingActivation / previousRevisionId, and if activeRevisionId
@@ -2982,14 +3750,22 @@ export async function recoverStoreForBinaryRollback(options: {
     }
 
     // Reconcile ingress-routes.sqlite into a staged temp file before committing either output atomically.
-    if (options.ingressSqlitePath !== undefined) {
+    // Staging via VACUUM INTO preserves sibling tenants' WAL-committed rows; idempotent retries verify
+    // target-tenant state without replacing the shared file.
+    if (options.ingressSqlitePath !== undefined && tenantId !== null) {
       const ingressBackup = existingIngressBackup ?? await createVerifiedStoreBackup({
         sqlitePath: options.ingressSqlitePath,
         backupDir: ingressBackupDir,
         domainName: INGRESS_DEPLOYMENT_ROUTE_DOMAIN_NAME,
       })
       tempIngressOutput = `${options.ingressSqlitePath}.recover-${randomUUID()}`
-      await copyFile(options.ingressSqlitePath, tempIngressOutput)
+      const ingressStageSource = new DatabaseSync(options.ingressSqlitePath, { readOnly: true })
+      try {
+        const escapedIngressTemp = tempIngressOutput.replaceAll("'", "''")
+        ingressStageSource.exec(`VACUUM INTO '${escapedIngressTemp}'`)
+      } finally {
+        ingressStageSource.close()
+      }
       const ingressDb = new DatabaseSync(tempIngressOutput)
       const purgedIngressGens: number[] = []
       const purgedInFlight: string[] = []
@@ -3000,7 +3776,7 @@ export async function recoverStoreForBinaryRollback(options: {
       let finalIngressEnabled: boolean | null = existingIngressRoute?.activeIngressEnabled ?? null
 
       try {
-        if (tenantId !== null && existingIngressRoute !== undefined && restoredActiveRevId !== null && restoredActiveGen !== null) {
+        if (existingIngressRoute !== undefined && restoredActiveRevId !== null && restoredActiveGen !== null) {
           const suppressedSet = new Set(suppressedPinnedDeliveryKeys)
           const nextRetained: Record<string, IngressGenerationSnapshot> = {}
           for (const [genKey, snap] of Object.entries(existingIngressRoute.retainedGenerations)) {
@@ -3062,23 +3838,24 @@ export async function recoverStoreForBinaryRollback(options: {
           }
         }
         checkpointWalBestEffort(ingressDb)
-        ingressRestoredStateSha256 = computeSqliteLogicalStateDigest(ingressDb)
+        ingressRestoredStateSha256 = computeTenantScopedIngressStateDigest(ingressDb, tenantId)
         if (
           isAlreadyRecoveredInput
           && sameBackupActiveRollbackLedgers.some(entry => entry.ledger.ingressReconciliation !== undefined)
         ) {
           const ingressVerifyDb = new DatabaseSync(options.ingressSqlitePath, { readOnly: true })
           try {
-            const ingressDiff = findFirstSqliteLogicalDiff(ingressDb, ingressVerifyDb)
+            const ingressDiff = findFirstTenantScopedIngressDiff(ingressDb, ingressVerifyDb, tenantId)
             if (ingressDiff !== null) {
               throw new StoreRecoveryError(
                 'ROLLBACK_PROJECTION_UNSAFE',
-                `Ingress SQLite store '${options.ingressSqlitePath}' differs from deterministic rollback output at ${ingressDiff}; refusing to clobber live updates from an older backup. No files were modified.`,
+                `Ingress SQLite store '${options.ingressSqlitePath}' differs for tenant '${tenantId}' from deterministic rollback output at ${ingressDiff}; refusing to clobber live updates from an older backup. No files were modified.`,
               )
             }
           } finally {
             ingressVerifyDb.close()
           }
+          skipIngressCommit = true
         }
       } finally {
         ingressDb.close()
@@ -3168,8 +3945,12 @@ export async function recoverStoreForBinaryRollback(options: {
     await rename(tempOutput, options.outputSqlitePath)
     await removeWalSidecars(options.outputSqlitePath)
     if (tempIngressOutput !== undefined && options.ingressSqlitePath !== undefined) {
-      await rename(tempIngressOutput, options.ingressSqlitePath)
-      await removeWalSidecars(options.ingressSqlitePath)
+      if (skipIngressCommit) {
+        await unlink(tempIngressOutput).catch(() => { /* best effort temp cleanup */ })
+      } else {
+        await rename(tempIngressOutput, options.ingressSqlitePath)
+        await removeWalSidecars(options.ingressSqlitePath)
+      }
     }
     if (needsCurrentPointerChange) {
       if (stagedCurrentPointerPath !== undefined) {
@@ -3239,6 +4020,7 @@ export async function recoverStoreForBinaryRollback(options: {
       employeeId,
       maxWithdrawnSourceRevision: rec.maxWithdrawnSourceRevision,
       withdrawnRevisionIds: [...rec.withdrawnRevisionIds].sort(),
+      withdrawnManifestDigests: [...rec.withdrawnManifestDigests].sort(),
     }))
   const preservedRevocations: PreservedRevocationsSummary = {
     highestAuthorizationSeq,
@@ -3265,6 +4047,7 @@ export async function recoverStoreForBinaryRollback(options: {
   const effectiveLedgerIngressSha256 = ingressRestoredStateSha256 ?? preservedPriorIngressStateSha256
   const effectiveLedgerIngressReconciliation = ingressReconciliation ?? preservedPriorIngressReconciliation
   const sortedCarriedSettledDeliveries = [...carriedSettledDeliveries].sort((a, b) => a.deliveryKey.localeCompare(b.deliveryKey))
+  const sortedCarriedWebAudit = [...carriedWebDispatchAuditEntries].sort((a, b) => a.key.localeCompare(b.key))
   const carryForwardLedgerPath = outputLedgerPath
   const carryForwardLedgerSha256 = await writeAtomicJson(carryForwardLedgerPath, {
     version: 1,
@@ -3275,6 +4058,8 @@ export async function recoverStoreForBinaryRollback(options: {
     restoredStateSha256,
     ...(effectiveLedgerIngressSha256 !== undefined ? { ingressRestoredStateSha256: effectiveLedgerIngressSha256 } : {}),
     ...(sortedCarriedSettledDeliveries.length > 0 ? { carriedSettledDeliveries: sortedCarriedSettledDeliveries } : {}),
+    ...(sortedCarriedWebAudit.length > 0 ? { carriedWebDispatchAuditEntries: sortedCarriedWebAudit } : {}),
+    ...(preservedCapabilityDisableOps.length > 0 ? { preservedCapabilityDisableOps } : {}),
     ...(nextRollbackLineage !== undefined ? { upgradeLineage: nextRollbackLineage } : {}),
     recordedAt: nowIso,
     preservedRevocations,

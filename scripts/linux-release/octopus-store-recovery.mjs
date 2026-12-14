@@ -18,12 +18,14 @@ import { dirname, join, resolve } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { pathToFileURL } from 'node:url'
 import {
+  assertSafeToken,
   createCodedError,
   failWithError,
   loadStoreRecoveryModule,
   optionalStringFlag,
   parseCliFlags,
   requireStringFlag,
+  tenantSlugForId,
 } from './release-lib.mjs'
 
 const UNIT_NAME_RE = /^[a-zA-Z0-9_.@-]+\.service$/
@@ -133,13 +135,116 @@ async function writeProfileFileAtomic(profileDir, fileName, contents, mode, owne
 }
 
 /**
+ * Capture the existing POSIX numeric owner (`uid`, `gid`) of a regular file so root-run
+ * maintenance preserves ownership when `--owner` is not explicitly supplied.
+ * @param {string} filePath - Absolute path to inspect.
+ * @returns {Promise<{ uid: number, gid: number } | undefined>} Owner identity or undefined when absent.
+ */
+async function captureFileOwner(filePath) {
+  if (process.platform !== 'linux') return undefined
+  const st = await fs.lstat(filePath).catch(() => null)
+  if (st === null || st.isSymbolicLink() || !st.isFile()) return undefined
+  return { uid: st.uid, gid: st.gid }
+}
+
+/**
+ * Resolve trusted Linux tenant identity from root-owned `/etc/dsh-im/tenants/<slug>/admin-register.json`.
+ * Rejects symlinks, non-root or group/world-writable registration files, and slug mismatches before
+ * any storage, ingress, profile, or release mutation.
+ * @param {string | undefined} detectedSlug - Tenant slug parsed from `/var/lib/dsh-im/<slug>/state/tenant-runtime.sqlite`.
+ * @param {boolean} requireRegister - Whether an absent registration file must fail closed.
+ * @returns {Promise<string | undefined>} Verified tenant identifier or undefined when not applicable.
+ */
+async function resolveTrustedLinuxTenantId(detectedSlug, requireRegister) {
+  if (process.platform !== 'linux' || detectedSlug === undefined) return undefined
+  const etcRoot = '/etc/dsh-im'
+  const tenantsRoot = join(etcRoot, 'tenants')
+  const tenantEtcDir = join(tenantsRoot, detectedSlug)
+  const registerPath = join(tenantEtcDir, 'admin-register.json')
+  await assertNoSymlinks([etcRoot, tenantsRoot, tenantEtcDir, registerPath])
+  let st
+  try {
+    st = await fs.lstat(registerPath)
+  } catch (error) {
+    if (error && typeof error === 'object' && 'code' in error && error.code === 'ENOENT') {
+      if (requireRegister) {
+        throw createCodedError(
+          'TENANT_IDENTITY_MISSING',
+          `Trusted tenant registration '${registerPath}' is missing for installed tenant slug '${detectedSlug}'. No files were modified.`,
+        )
+      }
+      return undefined
+    }
+    throw error
+  }
+  if (st.isSymbolicLink() || !st.isFile() || st.uid !== 0 || (st.mode & 0o022) !== 0) {
+    throw createCodedError(
+      'UNSAFE_PATH',
+      `Refusing untrusted tenant registration '${registerPath}' (must be a root-owned non-writable regular file). No files were modified.`,
+    )
+  }
+  let parsed
+  try {
+    parsed = JSON.parse(await fs.readFile(registerPath, 'utf8'))
+  } catch {
+    throw createCodedError(
+      'TENANT_IDENTITY_INVALID',
+      `Trusted tenant registration '${registerPath}' is not valid JSON. No files were modified.`,
+    )
+  }
+  if (!parsed || typeof parsed !== 'object' || typeof parsed.tenantId !== 'string' || parsed.tenantId.trim().length === 0) {
+    throw createCodedError(
+      'TENANT_IDENTITY_INVALID',
+      `Trusted tenant registration '${registerPath}' does not contain a valid tenantId. No files were modified.`,
+    )
+  }
+  const tenantId = assertSafeToken(parsed.tenantId.trim(), 'tenantId')
+  if (tenantSlugForId(tenantId) !== detectedSlug) {
+    throw createCodedError(
+      'TENANT_IDENTITY_MISMATCH',
+      `Trusted tenant registration '${registerPath}' declares tenant '${tenantId}' (slug '${tenantSlugForId(tenantId)}'), contradicting directory slug '${detectedSlug}'. No files were modified.`,
+    )
+  }
+  return tenantId
+}
+
+/**
+ * Cross-check optional `--expected-tenant-id` against trusted Linux host tenant registration
+ * and installed tenant directory slug before mutating any state.
+ * @param {string | undefined} detectedSlug - Tenant slug parsed from the SQLite path.
+ * @param {string | undefined} explicitExpectedTenantId - Optional `--expected-tenant-id` CLI flag.
+ * @param {boolean} requireRegister - Whether an installed Linux slug requires `admin-register.json`.
+ * @returns {Promise<string | undefined>} Verified expected tenant identifier or undefined.
+ */
+async function resolveEffectiveExpectedTenantId(detectedSlug, explicitExpectedTenantId, requireRegister) {
+  const validatedExplicit = explicitExpectedTenantId !== undefined
+    ? assertSafeToken(explicitExpectedTenantId, 'expected-tenant-id')
+    : undefined
+  if (validatedExplicit !== undefined && detectedSlug !== undefined && tenantSlugForId(validatedExplicit) !== detectedSlug) {
+    throw createCodedError(
+      'TENANT_IDENTITY_MISMATCH',
+      `Flag --expected-tenant-id '${validatedExplicit}' (slug '${tenantSlugForId(validatedExplicit)}') contradicts installed tenant directory slug '${detectedSlug}'. No files were modified.`,
+    )
+  }
+  const trustedTenantId = await resolveTrustedLinuxTenantId(detectedSlug, requireRegister)
+  if (trustedTenantId !== undefined && validatedExplicit !== undefined && trustedTenantId !== validatedExplicit) {
+    throw createCodedError(
+      'TENANT_IDENTITY_MISMATCH',
+      `Flag --expected-tenant-id '${validatedExplicit}' contradicts trusted host registration tenant '${trustedTenantId}'. No files were modified.`,
+    )
+  }
+  return trustedTenantId ?? validatedExplicit
+}
+
+/**
  * Ensure `sqlitePath` (and any existing `-wal`/`-shm` sidecars) carry restricted mode `0600`
  * and the requested POSIX ownership after root-run maintenance.
  * @param {string} sqlitePath - Absolute SQLite database path.
  * @param {string | undefined} owner - Optional `user:group` owner spec.
  * @param {readonly string[]} extraPaths - Optional sibling files (e.g. carry-forward ledger).
+ * @param {{ uid: number, gid: number } | undefined} fallbackOwner - Prior numeric owner preserved when `--owner` is omitted.
  */
-async function restoreStorePermissions(sqlitePath, owner, extraPaths = []) {
+async function restoreStorePermissions(sqlitePath, owner, extraPaths = [], fallbackOwner = undefined) {
   if (owner !== undefined && !OWNER_SPEC_RE.test(owner)) {
     throw createCodedError('INVALID_ARGUMENT', `Invalid --owner specification '${owner}'`)
   }
@@ -153,6 +258,8 @@ async function restoreStorePermissions(sqlitePath, owner, extraPaths = []) {
     await fs.chmod(target, 0o600)
     if (owner !== undefined) {
       execFileSync('chown', [owner, target], { stdio: 'pipe' })
+    } else if (fallbackOwner !== undefined && process.platform === 'linux') {
+      await fs.chown(target, fallbackOwner.uid, fallbackOwner.gid)
     }
   }
 }
@@ -500,12 +607,34 @@ async function main() {
   const domainName = optionalStringFlag(flags, 'domain') ?? 'im_cloud_deployment'
   const owner = optionalStringFlag(flags, 'owner')
   const requireStoppedUnit = optionalStringFlag(flags, 'require-stopped-unit')
+  const explicitExpectedTenantId = optionalStringFlag(flags, 'expected-tenant-id')
   const recovery = await loadStoreRecoveryModule(releaseDir)
 
   if (action === 'backup') {
     const sqlitePath = resolve(requireStringFlag(flags, 'sqlite'))
     const backupDir = resolve(requireStringFlag(flags, 'backup-dir'))
-    const result = await recovery.createVerifiedStoreBackup({ sqlitePath, backupDir, domainName })
+    if (owner !== undefined && !OWNER_SPEC_RE.test(owner)) {
+      throw createCodedError('INVALID_ARGUMENT', `Invalid --owner specification '${owner}'`)
+    }
+    assertUnitStoppedIfRequested(requireStoppedUnit)
+    const detectedSlug = process.platform === 'linux' ? LINUX_TENANT_SQLITE_RE.exec(sqlitePath)?.[1] : undefined
+    const expectedTenantId = await resolveEffectiveExpectedTenantId(detectedSlug, explicitExpectedTenantId, false)
+    const priorOwner = await captureFileOwner(sqlitePath)
+    const result = await recovery.createVerifiedStoreBackup({
+      sqlitePath,
+      backupDir,
+      domainName,
+      ...(domainName === 'im_cloud_deployment' ? { recordInLineage: true } : {}),
+      ...(expectedTenantId !== undefined ? { expectedTenantId } : {}),
+    })
+    if (domainName === 'im_cloud_deployment') {
+      await restoreStorePermissions(
+        sqlitePath,
+        owner,
+        [join(dirname(sqlitePath), 'revocations-carryforward.json')],
+        priorOwner,
+      )
+    }
     process.stdout.write(`${JSON.stringify({ ok: true, action, ...result })}\n`)
     return
   }
@@ -526,13 +655,22 @@ async function main() {
       process.stdout.write(`${JSON.stringify({ ok: true, action, skipped: true, reason: 'unit_absent' })}\n`)
       return
     }
+    const detectedSlug = process.platform === 'linux' ? LINUX_TENANT_SQLITE_RE.exec(sqlitePath)?.[1] : undefined
+    const expectedTenantId = await resolveEffectiveExpectedTenantId(detectedSlug, explicitExpectedTenantId, false)
+    const priorOwner = await captureFileOwner(sqlitePath)
     const result = await recovery.upgradeStoreWithVerifiedBackup({
       sqlitePath,
       backupDir,
       domainName,
+      ...(expectedTenantId !== undefined ? { expectedTenantId } : {}),
       ...(targetSchemaVersion !== undefined ? { targetSchemaVersion } : {}),
     })
-    await restoreStorePermissions(sqlitePath, owner, [join(dirname(sqlitePath), 'revocations-carryforward.json')])
+    await restoreStorePermissions(
+      sqlitePath,
+      owner,
+      [join(dirname(sqlitePath), 'revocations-carryforward.json')],
+      priorOwner,
+    )
     process.stdout.write(`${JSON.stringify({ ok: true, action, skipped: false, backupDir, ...result })}\n`)
     return
   }
@@ -551,8 +689,20 @@ async function main() {
     const explicitPublishRootRaw = optionalStringFlag(flags, 'publish-root')
     const publishRoot = explicitPublishRootRaw !== undefined ? resolve(explicitPublishRootRaw) : undefined
 
-    const tenantMatch = process.platform === 'linux' ? LINUX_TENANT_SQLITE_RE.exec(outputSqlitePath) : null
-    const detectedSlug = tenantMatch?.[1]
+    const outputSlug = process.platform === 'linux' ? LINUX_TENANT_SQLITE_RE.exec(outputSqlitePath)?.[1] : undefined
+    const newerSlug = process.platform === 'linux' ? LINUX_TENANT_SQLITE_RE.exec(newerSqlitePath)?.[1] : undefined
+    if (outputSlug !== undefined && newerSlug !== undefined && outputSlug !== newerSlug) {
+      throw createCodedError(
+        'TENANT_IDENTITY_MISMATCH',
+        `Flag --newer-sqlite tenant slug '${newerSlug}' contradicts --output-sqlite tenant slug '${outputSlug}'. No files were modified.`,
+      )
+    }
+    const detectedSlug = outputSlug ?? newerSlug
+    const expectedTenantId = await resolveEffectiveExpectedTenantId(
+      detectedSlug,
+      explicitExpectedTenantId,
+      !skipHostReconcile && detectedSlug !== undefined,
+    )
 
     const ingressSqlitePath = explicitIngressSqlite !== undefined
       ? resolve(explicitIngressSqlite)
@@ -585,12 +735,14 @@ async function main() {
       backupDir,
     })
 
+    const priorOwner = await captureFileOwner(outputSqlitePath)
     const result = await recovery.recoverStoreForBinaryRollback({
       backupDir,
       newerSqlitePath,
       outputSqlitePath,
       targetSchemaVersion,
       domainName,
+      ...(expectedTenantId !== undefined ? { expectedTenantId } : {}),
       ...(ingressSqlitePath !== undefined ? { ingressSqlitePath } : {}),
       ...(publishRoot !== undefined ? { publishRoot } : {}),
     })
@@ -598,7 +750,7 @@ async function main() {
     if (result.snapshotReconciliation?.currentPointerUpdated && result.snapshotReconciliation.currentPointerPath) {
       extraTenantFiles.push(result.snapshotReconciliation.currentPointerPath)
     }
-    await restoreStorePermissions(outputSqlitePath, owner, extraTenantFiles)
+    await restoreStorePermissions(outputSqlitePath, owner, extraTenantFiles, priorOwner)
     if (ingressSqlitePath !== undefined) {
       await restoreStorePermissions(ingressSqlitePath, ingressOwner)
     }

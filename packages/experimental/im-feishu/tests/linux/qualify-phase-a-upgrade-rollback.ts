@@ -1645,6 +1645,192 @@ systemctl daemon-reload`)
     v5AfterSameRollback,
   })
 
+  // (j) Findings 1.1i, 1.1k, 1.1l packaged operator verification:
+  //     (1) Same-schema rollback preserved capability_disable_ops idempotency over live HTTPS.
+  //     (2) Cross-tenant backup refusal fails closed with zero store/ingress/host mutation.
+  //     (3) Manual `octopus-store-recovery backup` records lineage, preserves 0600 tenant ownership,
+  //         and supports same-schema v5 rollback + retry after sibling tenant-b ingress mutation!
+  const v5IdempReplay = JSON.parse(await inside(
+    '/opt/octopus/current/bin/node', '--input-type=module', '-e',
+    `import https from 'node:https';
+     import { readFileSync } from 'node:fs';
+     const ca = readFileSync('/var/lib/dsh-im/a/state/admin-cert.pem');
+     const body = JSON.stringify({
+       employeeId: 'emp-qa',
+       capability: 'web_search',
+       audience: 'group',
+       expectedAuthorizationSeq: ${cycle2FinalState.authorizationSeq},
+       operationId: 'op-qa-v5-point-group-stop',
+       reason: 'qa same-schema v5 rollback stop',
+     });
+     const res = await new Promise((resolve, reject) => {
+       const req = https.request('https://127.0.0.1:8444/v1/admin/deployments/capabilities/disable', {
+         method: 'POST', ca, minVersion: 'TLSv1.3',
+         headers: {
+           'content-type': 'application/json',
+           'content-length': Buffer.byteLength(body),
+           authorization: 'Bearer ' + ${JSON.stringify(liveV4PostRollbackPub.sessionToken)},
+         },
+       }, r => {
+         const chunks = [];
+         r.on('data', c => chunks.push(c));
+         r.on('end', () => resolve({ status: r.statusCode, body: JSON.parse(Buffer.concat(chunks).toString('utf8')) }));
+       });
+       req.on('error', reject);
+       req.end(body);
+     });
+     console.log(JSON.stringify({ status: res.status, idempotentReplay: res.body?.idempotentReplay ?? false }));`,
+  )) as { readonly status: number; readonly idempotentReplay: boolean }
+  requireCondition(
+    v5IdempReplay.status === 200 && v5IdempReplay.idempotentReplay,
+    `Expected idempotentReplay=true after same-schema v5 rollback, got ${JSON.stringify(v5IdempReplay)}`,
+  )
+
+  // Seed sibling tenant-b store + shared ingress route and create a verified tenant-b backup.
+  await inside(
+    '/opt/octopus/current/bin/node', '--input-type=module', '-e',
+    `import { mkdirSync } from 'node:fs';
+     import { DatabaseSync } from 'node:sqlite';
+     mkdirSync('/var/lib/dsh-im/b/state', { recursive: true, mode: 0o700 });
+     const bdb = new DatabaseSync('/var/lib/dsh-im/b/state/tenant-runtime.sqlite');
+     bdb.exec('CREATE TABLE IF NOT EXISTS units (name TEXT PRIMARY KEY, version INTEGER NOT NULL) STRICT');
+     bdb.prepare('INSERT OR REPLACE INTO units (name, version) VALUES (?, 5)').run('im_cloud_deployment');
+     for (const tbl of ['revisions','publication_requests','pinned_deliveries','active_state','generations','feishu_routes','shared_employees','org_devices','org_members','feishu_participants','admin_tokens']) {
+       bdb.exec(\`CREATE TABLE IF NOT EXISTS "u_im_cloud_deployment_\${tbl}" (key TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT\`);
+     }
+     const now = '2026-12-14T12:00:00.000Z';
+     bdb.prepare('INSERT OR REPLACE INTO "u_im_cloud_deployment_revisions" (key, value) VALUES (?, ?)').run('rev-0', JSON.stringify({
+       revisionId: 'rev-0', tenantId: 'tenant-b', projectCode: 'proj-b', uploadRequestId: 'seed',
+       manifestDigest: '0'.repeat(64), manifest: null, snapshotVersion: null, snapshotPath: null,
+       status: 'active', generation: 0, ingressEnabled: true, createdAt: now, activatedAt: now,
+       supersededAt: null, createdByTokenId: 'system', lastActivationRequestId: null, lastError: null,
+     }));
+     bdb.prepare('INSERT OR REPLACE INTO "u_im_cloud_deployment_active_state" (key, value) VALUES (?, ?)').run('current', JSON.stringify({
+       id: 'current', tenantId: 'tenant-b', activeRevisionId: 'rev-0', generation: 0,
+       previousRevisionId: null, previousGeneration: null, pendingActivation: null, releasedFeishuApps: {}, updatedAt: now,
+     }));
+     bdb.close();
+     const idb = new DatabaseSync('/var/lib/dsh-im/ingress/state/ingress-routes.sqlite');
+     idb.prepare('INSERT OR REPLACE INTO "u_im_ingress_deployment_routes_active_routes" (key, value) VALUES (?, ?)').run('tenant-b', JSON.stringify({
+       tenantId: 'tenant-b', activeRevisionId: 'rev-0', activeGeneration: 0, activeIngressEnabled: true, activeGroupRoute: null,
+       previousRevisionId: null, previousGeneration: null, previousGroupRoute: null,
+       retainedGenerations: { '0': { generation: 0, revisionId: 'rev-0', ingressEnabled: true, groupRoute: null } },
+       inFlightDeliveryGenerations: {}, releasedFeishuApps: {}, updatedAt: now,
+     }));
+     idb.close();`,
+  )
+  await inside('chown', 'dsh-im-ingress:dsh-im-ingress', '/var/lib/dsh-im/ingress/state/ingress-routes.sqlite')
+  const tenantBBkpDir = '/var/lib/dsh-im/backups/b/manual-tenant-b-qa'
+  const tenantBBkpRes = await insideExit([
+    '/opt/octopus/bin/octopus-store-recovery', 'backup',
+    '--sqlite', '/var/lib/dsh-im/b/state/tenant-runtime.sqlite',
+    '--backup-dir', tenantBBkpDir,
+  ])
+  requireCondition(tenantBBkpRes.code === 0, `Sibling tenant-b backup failed: ${tenantBBkpRes.stderr}`)
+
+  await inside('systemctl', 'stop', 'dsh-im-a-resident.service')
+  const preCrossTenantSnap = await snapshotHostRollbackSurface()
+  const crossTenantRefusal = await insideExit([
+    '/opt/octopus/bin/octopus-store-recovery', 'recover-rollback',
+    '--backup-dir', tenantBBkpDir,
+    '--newer-sqlite', '/var/lib/dsh-im/a/state/tenant-runtime.sqlite',
+    '--output-sqlite', '/var/lib/dsh-im/a/state/tenant-runtime.sqlite',
+    '--target-schema-version', '5',
+    '--owner', 'dsh-im-a:dsh-im-a',
+    '--require-stopped-unit', 'dsh-im-a-resident.service',
+  ])
+  requireCondition(
+    crossTenantRefusal.code !== 0 && crossTenantRefusal.stderr.includes('ROLLBACK_PROJECTION_UNSAFE'),
+    `Expected ROLLBACK_PROJECTION_UNSAFE for cross-tenant backup, got: ${crossTenantRefusal.stderr}`,
+  )
+  const postCrossTenantSnap = await snapshotHostRollbackSurface()
+  requireCondition(
+    JSON.stringify(postCrossTenantSnap) === JSON.stringify(preCrossTenantSnap),
+    'Cross-tenant backup refusal must perform zero mutations to tenant-a store, ingress, or host surface',
+  )
+
+  // Manual `octopus-store-recovery backup` on upgraded tenant-a v5 -> rollback Run #1 -> sibling tenant-b ingress mutation -> retry Run #2!
+  const manualV5BkpDir = '/var/lib/dsh-im/backups/a/manual-v5-qa'
+  const manualV5BkpRes = await insideExit([
+    '/opt/octopus/bin/octopus-store-recovery', 'backup',
+    '--sqlite', '/var/lib/dsh-im/a/state/tenant-runtime.sqlite',
+    '--backup-dir', manualV5BkpDir,
+    '--require-stopped-unit', 'dsh-im-a-resident.service',
+  ])
+  requireCondition(manualV5BkpRes.code === 0, `Manual v5 backup failed: ${manualV5BkpRes.stderr}`)
+  const manualBkpParsed = JSON.parse(manualV5BkpRes.stdout) as {
+    readonly ok: boolean
+    readonly manifest: { readonly tenantId?: string; readonly storeInstanceId?: string }
+  }
+  requireCondition(
+    manualBkpParsed.ok && manualBkpParsed.manifest.tenantId === 'tenant-a' && typeof manualBkpParsed.manifest.storeInstanceId === 'string',
+    `Expected manual backup manifest with tenantId='tenant-a' and storeInstanceId, got ${manualV5BkpRes.stdout}`,
+  )
+  const manualBkpOwnerCheck = await inside('stat', '-c', '%U:%G %a', '/var/lib/dsh-im/a/state/tenant-runtime.sqlite')
+  requireCondition(
+    manualBkpOwnerCheck === 'dsh-im-a:dsh-im-a 600',
+    `Manual backup must preserve dsh-im-a:dsh-im-a 600 on tenant-runtime.sqlite, got ${manualBkpOwnerCheck}`,
+  )
+
+  const manualRbRun1 = await insideExit([
+    '/opt/octopus/bin/octopus-store-recovery', 'recover-rollback',
+    '--backup-dir', manualV5BkpDir,
+    '--newer-sqlite', '/var/lib/dsh-im/a/state/tenant-runtime.sqlite',
+    '--output-sqlite', '/var/lib/dsh-im/a/state/tenant-runtime.sqlite',
+    '--target-schema-version', '5',
+    '--owner', 'dsh-im-a:dsh-im-a',
+    '--require-stopped-unit', 'dsh-im-a-resident.service',
+  ])
+  requireCondition(manualRbRun1.code === 0, `Rollback from manual v5 backup Run #1 failed: ${manualRbRun1.stderr}`)
+
+  // Mutate sibling tenant-b ONLY in shared ingress-routes.sqlite; tenant-a retry MUST succeed and leave tenant-b untouched!
+  await inside(
+    '/opt/octopus/current/bin/node', '--input-type=module', '-e',
+    `import { DatabaseSync } from 'node:sqlite';
+     const idb = new DatabaseSync('/var/lib/dsh-im/ingress/state/ingress-routes.sqlite');
+     const row = JSON.parse(idb.prepare('SELECT value FROM "u_im_ingress_deployment_routes_active_routes" WHERE key = ?').get('tenant-b').value);
+     row.inFlightDeliveryGenerations = { 'deliv-sibling-b-qa': 0 };
+     idb.prepare('UPDATE "u_im_ingress_deployment_routes_active_routes" SET value = ? WHERE key = ?').run(JSON.stringify(row), 'tenant-b');
+     idb.close();`,
+  )
+  await inside('chown', 'dsh-im-ingress:dsh-im-ingress', '/var/lib/dsh-im/ingress/state/ingress-routes.sqlite')
+  const manualRbRun2AfterSibling = await insideExit([
+    '/opt/octopus/bin/octopus-store-recovery', 'recover-rollback',
+    '--backup-dir', manualV5BkpDir,
+    '--newer-sqlite', '/var/lib/dsh-im/a/state/tenant-runtime.sqlite',
+    '--output-sqlite', '/var/lib/dsh-im/a/state/tenant-runtime.sqlite',
+    '--target-schema-version', '5',
+    '--owner', 'dsh-im-a:dsh-im-a',
+    '--require-stopped-unit', 'dsh-im-a-resident.service',
+  ])
+  requireCondition(
+    manualRbRun2AfterSibling.code === 0,
+    `Tenant-a rollback retry after sibling tenant-b ingress mutation failed: ${manualRbRun2AfterSibling.stderr}`,
+  )
+  const siblingAfterRetry = JSON.parse(await inside(
+    '/opt/octopus/current/bin/node', '--input-type=module', '-e',
+    `import { DatabaseSync } from 'node:sqlite';
+     const idb = new DatabaseSync('/var/lib/dsh-im/ingress/state/ingress-routes.sqlite', { readOnly: true });
+     const row = JSON.parse(idb.prepare('SELECT value FROM "u_im_ingress_deployment_routes_active_routes" WHERE key = ?').get('tenant-b').value);
+     idb.close();
+     console.log(JSON.stringify({ inFlight: row.inFlightDeliveryGenerations }));`,
+  )) as { readonly inFlight: Record<string, number> }
+  requireCondition(
+    siblingAfterRetry.inFlight['deliv-sibling-b-qa'] === 0,
+    `Sibling tenant-b ingress mutation must survive tenant-a retry untouched, got ${JSON.stringify(siblingAfterRetry)}`,
+  )
+  await inside('systemctl', 'start', 'dsh-im-a-resident.service')
+  await waitForResidentTlsReady(5)
+
+  recordCheck('tenant_ownership_manual_backup_and_sibling_ingress_isolation', {
+    v5IdempReplay,
+    crossTenantRefusedNoMutation: true,
+    manualV5BkpManifest: manualBkpParsed.manifest,
+    manualBkpOwnerCheck,
+    manualRbRun1AndRun2AfterSiblingOk: true,
+    siblingAfterRetry,
+  })
+
   console.log(JSON.stringify({ ok: true, passedChecks: checks.length, checks, report }, null, 2))
 }
 

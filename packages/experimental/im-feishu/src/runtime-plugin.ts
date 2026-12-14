@@ -57,7 +57,10 @@ import {
   CloudDeploymentStore,
   cloudDeploymentDomainSpec,
 } from './cloud-deployment-store.ts'
-import { ensureCloudDeploymentStoreUpgraded } from './store-recovery.ts'
+import {
+  ensureCloudDeploymentStoreUpgraded,
+  ensureStoreRecoveryLineageInitialized,
+} from './store-recovery.ts'
 import { SharedEmployeeChat, sharedChatDomain, sharedChatLimitsSchema } from './shared-employee-chat.ts'
 import { AdminControlIpcServer } from './admin-register.ts'
 import {
@@ -484,6 +487,7 @@ export async function apply(ctx: Context, rawConfig: RuntimePluginRawConfig): Pr
       await ensureCloudDeploymentStoreUpgraded({
         sqlitePath,
         backupParentDir: join(config.stateDirectory, 'backups'),
+        expectedTenantId: config.tenantId,
       })
     }
     sqlite = new SqliteStorageBackend({ path: sqlitePath, journalMode: 'wal' })
@@ -1294,6 +1298,10 @@ export async function apply(ctx: Context, rawConfig: RuntimePluginRawConfig): Pr
           : {}),
       })
       liveDeploymentStore = deploymentStore
+      await ensureStoreRecoveryLineageInitialized({
+        sqlitePath,
+        tenantId: config.tenantId,
+      })
       service.attachCloudDeploymentStore(deploymentStore)
       const boundDeploymentStore = deploymentStore
       ctx.effect(() => installResidentWebAdapter(ctx, service, boundDeploymentStore, {

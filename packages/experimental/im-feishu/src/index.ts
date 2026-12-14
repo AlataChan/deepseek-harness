@@ -898,6 +898,7 @@ export {
 export {
   storeBackupManifestSchema,
   StoreRecoveryError,
+  ensureStoreRecoveryLineageInitialized,
   createVerifiedStoreBackup,
   upgradeStoreWithVerifiedBackup,
   ensureCloudDeploymentStoreUpgraded,
