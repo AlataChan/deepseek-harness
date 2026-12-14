@@ -3590,5 +3590,479 @@ describe('Phase A: Real legacy v4 binary-rollback enforcement, ingress route rec
       targetSchemaVersion: 4,
     })).rejects.toMatchObject({ code: 'ROLLBACK_PROJECTION_UNSAFE' })
     expect(await readFile(out3, 'utf8')).toBe('SENTINEL_OUT3')
+
+    // Case 4: Symlink in publishRoot/versions or publishRoot/current, or missing referenced backup snapshot fails closed!
+    const sqlite4 = join(root, 's4.sqlite')
+    const backup4 = join(root, 'b4')
+    const outDir4 = join(root, 'st4')
+    const out4 = join(outDir4, 'tenant-runtime.sqlite')
+    const pub4 = join(outDir4, 'deployments', 'snapshots')
+    await mkdir(join(pub4, 'versions', 'v1'), { recursive: true, mode: 0o700 })
+    await writeFile(join(pub4, 'versions', 'v1', 'guidelines.md'), '# Keep v1\n')
+    await writeFile(join(pub4, 'current'), 'v1\n')
+    await writeFile(join(root, 'evil-target.txt'), 'evil\n')
+    {
+      const db = new DatabaseSync(sqlite4)
+      db.exec('CREATE TABLE units (name TEXT PRIMARY KEY, version INTEGER NOT NULL) STRICT')
+      db.exec(`CREATE TABLE "u_${CLOUD_DEPLOYMENT_DOMAIN_NAME}_revisions" (key TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT`)
+      db.exec(`CREATE TABLE "u_${CLOUD_DEPLOYMENT_DOMAIN_NAME}_active_state" (key TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT`)
+      db.prepare('INSERT INTO units (name, version) VALUES (?, ?)').run(CLOUD_DEPLOYMENT_DOMAIN_NAME, 4)
+      db.prepare(`INSERT INTO "u_${CLOUD_DEPLOYMENT_DOMAIN_NAME}_revisions" (key, value) VALUES (?, ?)`).run(
+        'rev-1',
+        JSON.stringify({
+          revisionId: 'rev-1', tenantId: 'tenant-u', projectCode: 'proj-a', uploadRequestId: 'req-1',
+          manifestDigest: zero, manifest: null, snapshotVersion: 'v1', snapshotPath: join(pub4, 'versions', 'v1'),
+          status: 'active', generation: 1, ingressEnabled: false, createdAt: now, activatedAt: now,
+          supersededAt: null, createdByTokenId: 'admin', lastActivationRequestId: null, lastError: null,
+        }),
+      )
+      db.prepare(`INSERT INTO "u_${CLOUD_DEPLOYMENT_DOMAIN_NAME}_active_state" (key, value) VALUES (?, ?)`).run(
+        'current',
+        JSON.stringify({
+          id: 'current', tenantId: 'tenant-u', activeRevisionId: 'rev-1', generation: 1,
+          previousRevisionId: null, previousGeneration: null, pendingActivation: null, releasedFeishuApps: {}, updatedAt: now,
+        }),
+      )
+      db.close()
+    }
+    await upgradeStoreWithVerifiedBackup({ sqlitePath: sqlite4, backupDir: backup4 })
+    await writeFile(out4, 'SENTINEL_OUT4')
+    await symlink(join(root, 'evil-target.txt'), join(pub4, 'versions', 'v2'))
+    await expect(recoverStoreForBinaryRollback({
+      backupDir: backup4,
+      newerSqlitePath: sqlite4,
+      outputSqlitePath: out4,
+      targetSchemaVersion: 4,
+    })).rejects.toMatchObject({ code: 'ROLLBACK_PROJECTION_UNSAFE' })
+    expect(await readFile(out4, 'utf8')).toBe('SENTINEL_OUT4')
+
+    // Removing the symlink and replacing `current` with a symlink also fails closed without mutating out4!
+    await rm(join(pub4, 'versions', 'v2'), { force: true })
+    await rm(join(pub4, 'current'), { force: true })
+    await symlink(join(root, 'evil-target.txt'), join(pub4, 'current'))
+    await expect(recoverStoreForBinaryRollback({
+      backupDir: backup4,
+      newerSqlitePath: sqlite4,
+      outputSqlitePath: out4,
+      targetSchemaVersion: 4,
+    })).rejects.toMatchObject({ code: 'ROLLBACK_PROJECTION_UNSAFE' })
+    expect(await readFile(out4, 'utf8')).toBe('SENTINEL_OUT4')
+
+    // Missing still-referenced unrevoked backup snapshot directory v1 also fails closed!
+    await rm(join(pub4, 'current'), { force: true })
+    await writeFile(join(pub4, 'current'), 'v1\n')
+    await rm(join(pub4, 'versions', 'v1'), { recursive: true, force: true })
+    await expect(recoverStoreForBinaryRollback({
+      backupDir: backup4,
+      newerSqlitePath: sqlite4,
+      outputSqlitePath: out4,
+      targetSchemaVersion: 4,
+    })).rejects.toMatchObject({ code: 'ROLLBACK_PROJECTION_UNSAFE' })
+    expect(await readFile(out4, 'utf8')).toBe('SENTINEL_OUT4')
   })
+
+  it('reconciles v5 staged/activated/orphan snapshot versions so real legacy v4 publishes cleanly after rollback and follows through re-upgrade', async () => {
+    const root = await makeTempDir('pa-v4-snap-')
+    const { mod: v4Mod, runtimePlugin: v4RuntimePlugin } = await loadLegacyV4ImFeishu(root)
+
+    const stateDir = join(root, 'st')
+    const sessionsDir = join(root, 'ss')
+    const wsDir = join(root, 'ws')
+    const empWs = join(root, 'ew')
+    await Promise.all([
+      mkdir(stateDir, { recursive: true, mode: 0o700 }),
+      mkdir(sessionsDir, { recursive: true, mode: 0o700 }),
+      mkdir(wsDir, { recursive: true, mode: 0o700 }),
+      mkdir(empWs, { recursive: true, mode: 0o700 }),
+    ])
+    await chmod(stateDir, 0o700)
+    await chmod(wsDir, 0o700)
+    await writeFile(join(empWs, 'guidelines.md'), '# Guidelines v1\nFollow verified rules.\n')
+
+    const cert = await generateSelfSignedCert(root)
+    const registerPath = join(root, 'admin-register.json')
+    await initAdminRegister({
+      registerPath,
+      tenantId: 'tenant-sn',
+      organizationName: 'Snapshot Rollback Org',
+      firstAdmin: {
+        memberId: 'admin-1',
+        displayName: 'Admin One',
+        sshPrincipal: 'admin-1@host',
+        authorizedProjects: ['proj-a'],
+      },
+      hostActor: 'it-root',
+    })
+    const sqlitePath = join(stateDir, 'tenant-runtime.sqlite')
+    const publishRoot = join(stateDir, 'deployments', 'snapshots')
+    const alice: VerifiedPerson = {
+      provider: 'feishu', appId: 'cli_sn', tenantId: 'org_sn', family: 'open_id', value: 'ou_alice_sn',
+    }
+    const route = { provider: 'deepseek-official', model: 'deepseek-chat' } as const
+
+    class LocalReplyAdapter extends LlmAdapter {
+      async *stream(): AsyncIterable<StreamChunk> {
+        yield { type: 'block-start', index: 0, blockType: 'text' }
+        yield { type: 'text-delta', index: 0, text: 'ok' }
+        yield { type: 'block-end', index: 0, block: { type: 'text', text: 'ok' } }
+        yield { type: 'finish', reason: { kind: 'stop' } }
+      }
+    }
+
+    const bootResident = async (plugin: typeof runtimePlugin, sockName: string) => {
+      const ctx = new Context()
+      await mountAgentLoopTestDependencies(ctx)
+      for (const name of ['ask_user_question', 'read', 'write', 'edit'] as const) {
+        if (ctx.tools.get(name) === undefined) {
+          ctx.tools.register(defineTool({
+            name,
+            description: `stub ${name}`,
+            parameters: { file_path: { type: 'string' } },
+            output: { schema: { type: 'string' }, render: (_args, val) => [{ type: 'text', text: val }] },
+            execute: () => Promise.resolve('OK'),
+          }))
+        }
+      }
+      ctx.llm.registerAdapter(['deepseek-official'], new LocalReplyAdapter())
+      await ctx.plugin(JsonlSessionPersistence, { root: sessionsDir, compression: 'none' })
+      await ctx.plugin(AgentLoop, { agents: [] })
+      await ctx.plugin(Storage)
+      const sock = join(root, sockName)
+      await ctx.plugin(plugin, {
+        tenantId: 'tenant-sn',
+        operatorIds: ['op-1'],
+        stateDirectory: stateDir,
+        cwd: wsDir,
+        socketPath: sock,
+        resident: true,
+        modelSelection: route,
+        adminTls: {
+          host: '127.0.0.1',
+          port: 0,
+          certPath: cert.certPath,
+          keyPath: cert.keyPath,
+          adminRegisterPath: registerPath,
+          authorizedProjects: ['proj-a'],
+          availableModelRoutes: [route],
+          provisionedModelCredentialRefs: ['cred-deepseek-prod'],
+        },
+      })
+      const addr = ctx.get('imAdminTlsAddress')!
+      const store = ctx.get('imCloudDeployment')!
+      let disposed = false
+      return {
+        addr,
+        store,
+        dispose: async () => {
+          if (disposed) return
+          disposed = true
+          await ctx.fiber.dispose().catch(() => undefined)
+        },
+      }
+    }
+
+    // 1. On REAL legacy v4: enroll admin, activate rev-1 (v1), and publish an unrevoked shared employee rev-2 (v2)!
+    const v4Init = await bootResident(v4RuntimePlugin, 'v4i.sock')
+    cleanups.push(() => v4Init.dispose())
+    const v4Client1 = new v4Mod.RemoteResidentAdminClient({
+      endpointUrl: `https://127.0.0.1:${v4Init.addr.port}`,
+      caCertPem: cert.certPem,
+      serverCertSha256: cert.sha256,
+    })
+    const adminKeys = v4Mod.generateDeviceKeyPair()
+    const begun = await v4Client1.beginFirstAdminEnrollment({
+      memberId: 'admin-1',
+      deviceLabel: 'Admin Mac',
+      publicKeyPem: adminKeys.publicKeyPem,
+    })
+    await v4Init.store.verifySshChallenge({
+      tenantId: 'tenant-sn',
+      challengeId: begun.challengeId,
+      nonce: begun.nonce,
+      memberId: 'admin-1',
+      deviceId: begun.deviceId,
+      publicKeyFingerprint: adminKeys.publicKeyFingerprint,
+      verifiedSshPrincipal: 'admin-1@host',
+      sshKeyKind: 'admin_personal',
+    })
+    const enrolled = await v4Client1.completeFirstAdminEnrollment({
+      enrollmentId: begun.enrollmentId,
+      challengeId: begun.challengeId,
+      signatureBase64: v4Mod.signDeviceProof(adminKeys.privateKeyPem, begun.proofChallenge),
+    })
+    const v4Caps = await v4Client1.probeCapabilities()
+    const derivedRev1 = await v4Mod.deriveCloudReleaseFromLocalAuthoring({
+      source: { kind: 'employee', profile: { id: 'emp-v4-1', name: 'Emp V4 1', responsibility: 'r', instructions: 'i', revision: 1 } },
+      tenantId: 'tenant-sn',
+      projectCode: 'proj-a',
+      workspaceDir: empWs,
+      selectedRelativePaths: ['guidelines.md'],
+      guidelinesFile: 'guidelines.md',
+      defaultModelRoute: route,
+      defaultModelCredentialRef: 'cred-deepseek-prod',
+      inventory: v4Caps.capabilities,
+      desiredAudience: { dmMode: 'verified_grant_only', readers: [alice], approvers: [alice] },
+    })
+    const sub1 = await v4Client1.submitPublicationRequest(enrolled.deviceToken, {
+      submissionRequestId: 'sub-sn-v4-1',
+      manifest: derivedRev1.manifest,
+      files: derivedRev1.files,
+      audienceScope: 'narrow',
+    })
+    await v4Client1.decidePublicationRequest(enrolled.adminSession.sessionToken, {
+      requestId: sub1.request.requestId,
+      decision: 'approve',
+      expectedCandidateRevisionId: sub1.request.candidateRevisionId,
+      expectedManifestDigest: sub1.request.manifestDigest,
+      expectedAudienceDigest: sub1.request.requestedAudienceDigest,
+      expectedAudienceScope: sub1.request.audienceScope,
+      autoActivate: true,
+      enableIngress: false,
+    })
+    const derivedSharedKeep = await v4Mod.deriveCloudReleaseFromLocalAuthoring({
+      source: { kind: 'employee', profile: { id: 'emp-keep-v2', name: 'Keep Shared', responsibility: 'keep', instructions: 'keep', revision: 1 } },
+      tenantId: 'tenant-sn',
+      projectCode: 'proj-a',
+      workspaceDir: empWs,
+      selectedRelativePaths: ['guidelines.md'],
+      guidelinesFile: 'guidelines.md',
+      defaultModelRoute: route,
+      defaultModelCredentialRef: 'cred-deepseek-prod',
+      inventory: v4Caps.capabilities,
+      desiredAudience: { dmMode: 'verified_grant_only', readers: [alice], approvers: [alice] },
+    })
+    const adminActor = v4Init.store.authenticateAdminSessionToken(enrolled.adminSession.sessionToken)
+    await v4Init.store.setSharedPublishing(adminActor, true)
+    const devActor = v4Init.store.authenticateDeviceToken(enrolled.deviceToken)
+    const sharedKeep = await v4Init.store.publishSharedEmployee(
+      devActor,
+      derivedSharedKeep.manifest,
+      Array.from(derivedSharedKeep.files.entries(), ([relativePath, content]) => ({ relativePath, content })),
+    )
+    expect(sharedKeep.employee.revisionId).toBe('rev-2')
+    await v4Init.dispose()
+
+    // 2. Upgrade v4 -> v5 with verified pre-upgrade backup.
+    const backupDir = join(root, 'backup-v4')
+    await upgradeStoreWithVerifiedBackup({ sqlitePath, backupDir })
+
+    // 3. On v5: stage a pending Phase A candidate (rev-3 -> versions/v3), stage+activate rev-4 (versions/v4,
+    //    advancing publishRoot/current -> v4!), revoke rev-1 and rev-3, and create an orphan versions/v5 directory!
+    const v5Boot = await bootResident(runtimePlugin, 'v5a.sock')
+    cleanups.push(() => v5Boot.dispose())
+    const v5Client = new RemoteResidentAdminClient({
+      endpointUrl: `https://127.0.0.1:${v5Boot.addr.port}`,
+      caCertPem: cert.certPem,
+      serverCertSha256: cert.sha256,
+    })
+    const v5Caps = await v5Client.probeCapabilities()
+    const derivedV5Draft = await deriveCloudReleaseFromLocalAuthoring({
+      source: { kind: 'employee', profile: { id: 'emp-v5-draft', name: 'V5 Draft', responsibility: 'd', instructions: 'd', revision: 1 } },
+      tenantId: 'tenant-sn',
+      projectCode: 'proj-a',
+      workspaceDir: empWs,
+      selectedRelativePaths: ['guidelines.md'],
+      guidelinesFile: 'guidelines.md',
+      defaultModelRoute: route,
+      defaultModelCredentialRef: 'cred-deepseek-prod',
+      inventory: v5Caps.capabilities,
+      desiredAudience: { dmMode: 'verified_grant_only', readers: [alice], approvers: [alice] },
+    })
+    const subV5Pending = await v5Client.submitPublicationRequest(enrolled.deviceToken, {
+      submissionRequestId: 'sub-sn-v5-draft-3',
+      manifest: derivedV5Draft.manifest,
+      files: derivedV5Draft.files,
+      audienceScope: 'narrow',
+    })
+    expect(subV5Pending.request.candidateRevisionId).toBe('rev-3')
+
+    const derivedV5Active = await deriveCloudReleaseFromLocalAuthoring({
+      source: { kind: 'employee', profile: { id: 'emp-v5-active', name: 'V5 Active', responsibility: 'a', instructions: 'a', revision: 1 } },
+      tenantId: 'tenant-sn',
+      projectCode: 'proj-a',
+      workspaceDir: empWs,
+      selectedRelativePaths: ['guidelines.md'],
+      guidelinesFile: 'guidelines.md',
+      defaultModelRoute: route,
+      defaultModelCredentialRef: 'cred-deepseek-prod',
+      inventory: v5Caps.capabilities,
+      desiredAudience: { dmMode: 'verified_grant_only', readers: [alice], approvers: [alice] },
+    })
+    const subV5Active = await v5Client.submitPublicationRequest(enrolled.deviceToken, {
+      submissionRequestId: 'sub-sn-v5-active-4',
+      manifest: derivedV5Active.manifest,
+      files: derivedV5Active.files,
+      audienceScope: 'narrow',
+    })
+    await v5Client.decidePublicationRequest(enrolled.adminSession.sessionToken, {
+      requestId: subV5Active.request.requestId,
+      decision: 'approve',
+      expectedCandidateRevisionId: subV5Active.request.candidateRevisionId,
+      expectedManifestDigest: subV5Active.request.manifestDigest,
+      expectedAudienceDigest: subV5Active.request.requestedAudienceDigest,
+      expectedAudienceScope: subV5Active.request.audienceScope,
+      autoActivate: true,
+      enableIngress: false,
+    })
+    expect((await readFile(join(publishRoot, 'current'), 'utf8')).trim()).toBe('v4')
+
+    const v5Admin = v5Boot.store.authenticateAdminSessionToken(enrolled.adminSession.sessionToken)
+    await v5Boot.store.revokeRevision(v5Admin, 'rev-1', 'revoke active pre-upgrade rev-1')
+    await v5Boot.store.revokeRevision(v5Admin, 'rev-3', 'revoke v5 pending rev-3')
+    await v5Boot.store.disableEmployeeCapability(v5Admin, {
+      employeeId: 'emp-v5-active',
+      capability: 'web_search',
+      audience: 'private',
+      expectedAuthorizationSeq: v5Boot.store.currentAuthorizationSeq(),
+      operationId: 'op-sn-disable-search',
+      reason: 'security disable',
+    })
+    await v5Boot.dispose()
+
+    // Simulate a crashed v5 staging rename that left an orphan versions/v5 directory on disk!
+    await mkdir(join(publishRoot, 'versions', 'v5'), { recursive: true, mode: 0o700 })
+    await writeFile(join(publishRoot, 'versions', 'v5', 'guidelines.md'), '# Orphan v5 draft\n', { mode: 0o444 })
+
+    // 4. Roll back via recoverStoreForBinaryRollback!
+    const rec = await recoverStoreForBinaryRollback({
+      backupDir,
+      newerSqlitePath: sqlitePath,
+      outputSqlitePath: sqlitePath,
+      targetSchemaVersion: 4,
+    })
+    expect(rec.snapshotReconciliation.onDiskSnapshotVersions).toEqual(['v1', 'v2', 'v3', 'v4', 'v5'])
+    expect(rec.snapshotReconciliation.preservedReferencedSnapshotVersions).toEqual(['v2'])
+    expect(rec.snapshotReconciliation.reservedRevisionIds).toEqual(['rev-3', 'rev-4', 'rev-5'])
+    expect(rec.snapshotReconciliation.reservedSnapshotVersions).toEqual(['v3', 'v4', 'v5'])
+    expect(rec.snapshotReconciliation.nextAllocatedRevisionId).toBe('rev-6')
+    expect(rec.snapshotReconciliation.nextAllocatedSnapshotVersion).toBe('v6')
+    expect(rec.snapshotReconciliation.previousCurrentPointer).toBe('v4')
+    expect(rec.snapshotReconciliation.reconciledCurrentPointer).toBeNull()
+    expect(rec.snapshotReconciliation.currentPointerUpdated).toBe(true)
+    expect(rec.snapshotReconciliation.currentPointerBackupPath).not.toBeNull()
+    expect((await readFile(rec.snapshotReconciliation.currentPointerBackupPath!, 'utf8')).trim()).toBe('v4')
+    // No directories blindly deleted; still-referenced v2 intact!
+    expect((await readdir(join(publishRoot, 'versions'))).sort()).toEqual(['v1', 'v2', 'v3', 'v4', 'v5'])
+    expect(await readFile(join(publishRoot, 'versions', 'v2', 'guidelines.md'), 'utf8')).toBe('# Guidelines v1\nFollow verified rules.\n')
+
+    // 5. Boot REAL legacy v4 and verify normal stage/submission/publication + unrevoked controls + revoked denial!
+    const v4Back = await bootResident(v4RuntimePlugin, 'v4b.sock')
+    cleanups.push(() => v4Back.dispose())
+    const v4Client2 = new v4Mod.RemoteResidentAdminClient({
+      endpointUrl: `https://127.0.0.1:${v4Back.addr.port}`,
+      caCertPem: cert.certPem,
+      serverCertSha256: cert.sha256,
+    })
+    // Revoked rev-1 and reserved rev-3/rev-4 cannot be reactivated!
+    await expect(v4Client2.activateRevision(enrolled.adminSession.sessionToken, {
+      activationRequestId: 'act-sn-deny-1',
+      revisionId: 'rev-1',
+      expectedActiveRevisionId: 'rev-0',
+      enableIngress: false,
+    })).rejects.toMatchObject({ code: 'TENANT_MISMATCH' })
+    await expect(v4Client2.activateRevision(enrolled.adminSession.sessionToken, {
+      activationRequestId: 'act-sn-deny-3',
+      revisionId: 'rev-3',
+      expectedActiveRevisionId: 'rev-0',
+      enableIngress: false,
+    })).rejects.toMatchObject({ code: 'TENANT_MISMATCH' })
+
+    // Still-referenced unrevoked shared employee rev-2 (v2) remains available on real v4!
+    const v4DevActor = v4Back.store.authenticateDeviceToken(enrolled.deviceToken)
+    expect(v4Back.store.listSharedEmployees(v4DevActor).employees.map(e => e.employeeId)).toEqual([
+      sharedKeep.employee.employeeId,
+    ])
+
+    // Normal replacement submitPublicationRequest + approval + activation on REAL legacy v4 succeeds (allocates rev-6 / v6)!
+    await writeFile(join(empWs, 'guidelines.md'), '# Replacement v6 on legacy v4\n')
+    const v4Caps2 = await v4Client2.probeCapabilities()
+    const derivedV4Rep = await v4Mod.deriveCloudReleaseFromLocalAuthoring({
+      source: { kind: 'employee', profile: { id: 'emp-v4-rep', name: 'Replacement V4', responsibility: 'rep', instructions: 'rep', revision: 2 } },
+      tenantId: 'tenant-sn',
+      projectCode: 'proj-a',
+      workspaceDir: empWs,
+      selectedRelativePaths: ['guidelines.md'],
+      guidelinesFile: 'guidelines.md',
+      defaultModelRoute: route,
+      defaultModelCredentialRef: 'cred-deepseek-prod',
+      inventory: v4Caps2.capabilities,
+      desiredAudience: { dmMode: 'verified_grant_only', readers: [alice], approvers: [alice] },
+    })
+    const subRep = await v4Client2.submitPublicationRequest(enrolled.deviceToken, {
+      submissionRequestId: 'sub-sn-v4-rep-6',
+      manifest: derivedV4Rep.manifest,
+      files: derivedV4Rep.files,
+      audienceScope: 'narrow',
+    })
+    expect(subRep.request.candidateRevisionId).toBe('rev-6')
+    const decRep = await v4Client2.decidePublicationRequest(enrolled.adminSession.sessionToken, {
+      requestId: subRep.request.requestId,
+      decision: 'approve',
+      expectedCandidateRevisionId: subRep.request.candidateRevisionId,
+      expectedManifestDigest: subRep.request.manifestDigest,
+      expectedAudienceDigest: subRep.request.requestedAudienceDigest,
+      expectedAudienceScope: subRep.request.audienceScope,
+      autoActivate: true,
+      enableIngress: false,
+    })
+    expect(decRep.request.status).toBe('activated')
+    expect((await readFile(join(publishRoot, 'current'), 'utf8')).trim()).toBe('v6')
+
+    // Normal stageRevision on REAL legacy v4 also succeeds cleanly (allocates rev-7 / v7)!
+    const stagedV4 = await v4Client2.stageRevision(enrolled.adminSession.sessionToken, {
+      uploadRequestId: 'stage-sn-v4-7',
+      manifest: derivedV4Rep.manifest,
+      files: derivedV4Rep.files,
+    })
+    expect(stagedV4.revision.revisionId).toBe('rev-7')
+    expect(stagedV4.revision.snapshotVersion).toBe('v7')
+    await v4Back.dispose()
+
+    // 6. Re-upgrade v4 -> v5 and verify revocations, active replacement, preserved artifacts, and next allocation (rev-8 / v8)!
+    const reupBackupDir = join(root, 'backup-reup')
+    await upgradeStoreWithVerifiedBackup({ sqlitePath, backupDir: reupBackupDir })
+    const v5Reup = await bootResident(runtimePlugin, 'v5b.sock')
+    cleanups.push(() => v5Reup.dispose())
+    expect(v5Reup.store.currentActiveState().activeRevisionId).toBe('rev-6')
+    expect(v5Reup.store.currentAuthorizationSeq()).toBeGreaterThanOrEqual(1)
+    expect(v5Reup.store.listDisabledCapabilities('emp-v5-active').some(d => d.employeeId === 'emp-v5-active' && d.capability === 'web_search')).toBe(true)
+    const inspectDb = new DatabaseSync(sqlitePath, { readOnly: true })
+    try {
+      const r1 = JSON.parse((inspectDb.prepare(`SELECT value FROM "u_${CLOUD_DEPLOYMENT_DOMAIN_NAME}_revisions" WHERE key = 'rev-1'`).get() as { value: string }).value) as Record<string, unknown>
+      const r3 = JSON.parse((inspectDb.prepare(`SELECT value FROM "u_${CLOUD_DEPLOYMENT_DOMAIN_NAME}_revisions" WHERE key = 'rev-3'`).get() as { value: string }).value) as Record<string, unknown>
+      const r6 = JSON.parse((inspectDb.prepare(`SELECT value FROM "u_${CLOUD_DEPLOYMENT_DOMAIN_NAME}_revisions" WHERE key = 'rev-6'`).get() as { value: string }).value) as Record<string, unknown>
+      expect(typeof r1.revokedAt).toBe('string')
+      expect(typeof r3.revokedAt).toBe('string')
+      expect(r6.revokedAt).toBeUndefined()
+    } finally {
+      inspectDb.close()
+    }
+    const v5Client2 = new RemoteResidentAdminClient({
+      endpointUrl: `https://127.0.0.1:${v5Reup.addr.port}`,
+      caCertPem: cert.certPem,
+      serverCertSha256: cert.sha256,
+    })
+    const v5Caps2 = await v5Client2.probeCapabilities()
+    const derivedV5Next = await deriveCloudReleaseFromLocalAuthoring({
+      source: { kind: 'employee', profile: { id: 'emp-v5-next', name: 'V5 Next', responsibility: 'n', instructions: 'n', revision: 1 } },
+      tenantId: 'tenant-sn',
+      projectCode: 'proj-a',
+      workspaceDir: empWs,
+      selectedRelativePaths: ['guidelines.md'],
+      guidelinesFile: 'guidelines.md',
+      defaultModelRoute: route,
+      defaultModelCredentialRef: 'cred-deepseek-prod',
+      inventory: v5Caps2.capabilities,
+      desiredAudience: { dmMode: 'verified_grant_only', readers: [alice], approvers: [alice] },
+    })
+    const subV5Next = await v5Client2.submitPublicationRequest(enrolled.deviceToken, {
+      submissionRequestId: 'sub-sn-v5-next-8',
+      manifest: derivedV5Next.manifest,
+      files: derivedV5Next.files,
+      audienceScope: 'narrow',
+    })
+    expect(subV5Next.request.candidateRevisionId).toBe('rev-8')
+    expect((await readdir(join(publishRoot, 'versions'))).sort()).toEqual(['v1', 'v2', 'v3', 'v4', 'v5', 'v6', 'v7', 'v8'])
+    await v5Reup.dispose()
+  }, 90_000)
 })

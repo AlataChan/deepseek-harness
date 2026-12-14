@@ -387,7 +387,7 @@ async function main(): Promise<void> {
     '--release-dir', '/var/tmp/unpack-fresh/release',
     '--org-name', 'Phase A Systemd Upgrade QA',
     '--first-admin-member', 'admin-1',
-  )) as { readonly ok: boolean; readonly tenantId: string }
+  )) as { readonly ok: boolean; readonly tenantId: string; readonly serverCertSha256: string }
   requireCondition(freshInstall.ok, 'Fresh install must succeed')
   const hasRecoveryBin = await insideExit(['test', '-x', '/opt/octopus/bin/octopus-store-recovery'])
   requireCondition(hasRecoveryBin.code === 0, 'Fresh install must install /opt/octopus/bin/octopus-store-recovery')
@@ -476,11 +476,14 @@ async function main(): Promise<void> {
     'Legacy v4 cordis.patch.yml must omit DSH_WEB_SEARCH_PROBE_STATUS_PATH',
   )
   await inside('/opt/octopus/current/bin/node', '--input-type=module', '-e', `
-    import { writeFileSync, chmodSync } from 'node:fs';
+    import { writeFileSync, chmodSync, mkdirSync } from 'node:fs';
     import { DatabaseSync } from 'node:sqlite';
     const patchPath = '/var/lib/dsh-im/a/home/profiles/tenant-a-resident/cordis.patch.yml';
     writeFileSync(patchPath, ${JSON.stringify(prePhaseAPatch)}, { mode: 0o600 });
     chmodSync(patchPath, 0o600);
+    mkdirSync('/var/lib/dsh-im/a/state/deployments/snapshots/versions/v1', { recursive: true, mode: 0o700 });
+    writeFileSync('/var/lib/dsh-im/a/state/deployments/snapshots/versions/v1/guidelines.md', '# Pre-existing v1\\n', { mode: 0o444 });
+    writeFileSync('/var/lib/dsh-im/a/state/deployments/snapshots/current', 'v1\\n', { mode: 0o600 });
     const db = new DatabaseSync('/var/lib/dsh-im/a/state/tenant-runtime.sqlite');
     db.prepare('UPDATE units SET version = 4 WHERE name = ?').run('im_cloud_deployment');
     const now = '2026-12-12T10:00:00.000Z';
@@ -489,7 +492,8 @@ async function main(): Promise<void> {
       'rev-preexisting',
       JSON.stringify({
         revisionId: 'rev-preexisting', tenantId: 'tenant-a', projectCode: 'proj-default', uploadRequestId: 'req-pre-1',
-        manifestDigest: zero, manifest: null, snapshotVersion: null, snapshotPath: null,
+        manifestDigest: zero, manifest: null,
+        snapshotVersion: 'v1', snapshotPath: '/var/lib/dsh-im/a/state/deployments/snapshots/versions/v1',
         status: 'active', generation: 1, ingressEnabled: true, createdAt: now,
         activatedAt: now, supersededAt: null, createdByTokenId: 'admin-1',
         lastActivationRequestId: 'act-pre-1', lastError: null,
@@ -524,7 +528,7 @@ async function main(): Promise<void> {
     db.exec('PRAGMA wal_checkpoint(TRUNCATE)');
     db.close();
   `)
-  await inside('chown', 'dsh-im-a:dsh-im-a', '/var/lib/dsh-im/a/home/profiles/tenant-a-resident/cordis.patch.yml', '/var/lib/dsh-im/a/state/tenant-runtime.sqlite')
+  await inside('chown', '-R', 'dsh-im-a:dsh-im-a', '/var/lib/dsh-im/a/home/profiles/tenant-a-resident/cordis.patch.yml', '/var/lib/dsh-im/a/state/tenant-runtime.sqlite', '/var/lib/dsh-im/a/state/deployments')
 
   await inside('mv', '/etc/dsh-im/tenant-a-resident.patch.yml', '/var/tmp/llm-override.patch.yml')
   const staleProfileBefore = await runStandardProfileCheck(join(repo, 'apps/desktop/src-tauri/src/admin_broker/cloud_web_search.py'))
@@ -692,6 +696,85 @@ systemctl daemon-reload`)
   // Wait explicitly for TLS readiness + v5 unit stamp after Type=simple start!
   await waitForResidentTlsReady(5)
 
+  // Enroll first admin on live v5 systemd and submit a Phase A v3 candidate revision (creating versions/v2 on disk!)
+  // so binary rollback MUST reconcile v5 snapshot artifacts for legacy v4 to publish cleanly afterwards.
+  const _enrolledV5 = JSON.parse(await inside(
+    '/opt/octopus/current/bin/node', '--input-type=module', '-e',
+    `import { readFileSync, mkdirSync, writeFileSync } from 'node:fs';
+     import {
+       AdminControlIpcClient,
+       RemoteResidentAdminClient,
+       deriveCloudReleaseFromLocalAuthoring,
+       generateDeviceKeyPair,
+       signDeviceProof,
+     } from '/opt/octopus/current/node_modules/@deepseek-ai/dsh-experimental-im-feishu/lib/index.js';
+     const ca = readFileSync('/var/lib/dsh-im/a/state/admin-cert.pem', 'utf8');
+     const client = new RemoteResidentAdminClient({
+       endpointUrl: 'https://127.0.0.1:8444',
+       caCertPem: ca,
+       serverCertSha256: ${JSON.stringify(freshInstall.serverCertSha256)},
+     });
+     const keys = generateDeviceKeyPair();
+     const begun = await client.beginFirstAdminEnrollment({
+       memberId: 'admin-1',
+       deviceLabel: 'Linux QA Mac',
+       publicKeyPem: keys.publicKeyPem,
+     });
+     const ctrl = new AdminControlIpcClient('/run/dsh-im-admin/a/control.sock', 'tenant-a', 10000);
+     await ctrl.verifySshChallenge({
+       tenantId: 'tenant-a',
+       challengeId: begun.challengeId,
+       nonce: begun.nonce,
+       memberId: 'admin-1',
+       deviceId: begun.deviceId,
+       publicKeyFingerprint: keys.publicKeyFingerprint,
+       verifiedSshPrincipal: 'admin-1@host',
+       sshKeyKind: 'admin_personal',
+     });
+     const enrolled = await client.completeFirstAdminEnrollment({
+       enrollmentId: begun.enrollmentId,
+       challengeId: begun.challengeId,
+       signatureBase64: signDeviceProof(keys.privateKeyPem, begun.proofChallenge),
+     });
+     mkdirSync('/var/tmp/qa-emp-ws', { recursive: true });
+     writeFileSync('/var/tmp/qa-emp-ws/guidelines.md', '# QA Guidelines\\nAnswer clearly.\\n');
+     const caps = await client.probeCapabilities();
+     const readiness = (await client.probeWebReadiness()).webReadiness;
+     const alice = { provider: 'feishu', appId: 'cli_a', tenantId: 'org_a', family: 'open_id', value: 'ou_alice_a' };
+     const derived = await deriveCloudReleaseFromLocalAuthoring({
+       source: { kind: 'employee', profile: { id: 'emp-v5-web-qa', name: 'V5 Web Fetch QA', responsibility: 'fetch', instructions: 'fetch', revision: 1 } },
+       tenantId: 'tenant-a',
+       projectCode: 'proj-default',
+       workspaceDir: '/var/tmp/qa-emp-ws',
+       selectedRelativePaths: ['guidelines.md'],
+       guidelinesFile: 'guidelines.md',
+       defaultModelRoute: caps.capabilities.availableModelRoutes[0],
+       defaultModelCredentialRef: 'cred-default',
+       inventory: caps.capabilities,
+       webReadiness: readiness,
+       webGrants: { private: { search: false, fetch: true }, group: { search: false, fetch: false } },
+       desiredAudience: { dmMode: 'verified_grant_only', readers: [alice], approvers: [alice] },
+     });
+     const sub = await client.submitPublicationRequest(enrolled.deviceToken, {
+       submissionRequestId: 'sub-qa-v5-draft-v2',
+       manifest: derived.manifest,
+       files: derived.files,
+       audienceScope: 'narrow',
+       includeCapabilityDetails: true,
+     });
+     console.log(JSON.stringify({
+       deviceToken: enrolled.deviceToken,
+       sessionToken: enrolled.adminSession.sessionToken,
+       v5CandidateRevId: sub.request.candidateRevisionId,
+     }));`,
+  )) as {
+    readonly deviceToken: string
+    readonly sessionToken: string
+    readonly v5CandidateRevId: string
+  }
+  const v5VersionsOnDisk = (await inside('ls', '/var/lib/dsh-im/a/state/deployments/snapshots/versions')).split(/\s+/).filter(Boolean).sort()
+  requireCondition(v5VersionsOnDisk.includes('v2'), `Expected v5 candidate staging to create versions/v2, got ${JSON.stringify(v5VersionsOnDisk)}`)
+
   // (a) Active service guard MUST refuse recovery while resident unit is running!
   const activeGuard = await insideExit([
     '/opt/octopus/bin/octopus-store-recovery', 'recover-rollback',
@@ -716,16 +799,15 @@ systemctl daemon-reload`)
   ])
   requireCondition(downgradeRefused.code !== 0 && downgradeRefused.stderr.includes('STORE_VERSION_NEWER'), `Expected STORE_VERSION_NEWER, got: ${downgradeRefused.stderr}`)
 
-  // (c) Stage ACTUAL legacy v4 release and switch `/opt/octopus/current` to v4!
+  // (c) Stage ACTUAL legacy v4 release while `/opt/octopus/current` STILL points to v5!
   const legacyV4Dir = '/opt/octopus/releases/0.2.0-v4-baseline'
   await stageActualLegacyV4Release(legacyV4Dir)
-  await inside('ln', '-sfn', legacyV4Dir, '/opt/octopus/current')
 
   // (d) Actual legacy v4 binary MUST fail closed with `version-mismatch` on the v5 store BEFORE recovery!
   const oldV4FailClosed = await insideExit([
-    '/opt/octopus/current/bin/node', '--input-type=module', '-e',
-    `import { SqliteStorageBackend } from '/opt/octopus/current/node_modules/@deepseek-ai/dsh-storage-sqlite/lib/index.js';
-     import { CLOUD_DEPLOYMENT_SCHEMA_VERSION } from '/opt/octopus/current/node_modules/@deepseek-ai/dsh-experimental-im-feishu/lib/index.js';
+    `${legacyV4Dir}/bin/node`, '--input-type=module', '-e',
+    `import { SqliteStorageBackend } from '${legacyV4Dir}/node_modules/@deepseek-ai/dsh-storage-sqlite/lib/index.js';
+     import { CLOUD_DEPLOYMENT_SCHEMA_VERSION } from '${legacyV4Dir}/node_modules/@deepseek-ai/dsh-experimental-im-feishu/lib/index.js';
      const backend = new SqliteStorageBackend({ path: '/var/lib/dsh-im/a/state/tenant-runtime.sqlite', journalMode: 'wal' });
      try {
        await backend.kv.open({ name: 'im_cloud_deployment', version: CLOUD_DEPLOYMENT_SCHEMA_VERSION, compatibleVersions: [1, 2, 3], tables: ['revisions'], hasGlobal: false });
@@ -740,8 +822,31 @@ systemctl daemon-reload`)
   const v4FailClosedParsed = JSON.parse(oldV4FailClosed.stdout) as { readonly schemaVersion: number; readonly code: string }
   requireCondition(v4FailClosedParsed.schemaVersion === 4 && v4FailClosedParsed.code === 'version-mismatch', `Legacy v4 open must fail closed with version-mismatch at schemaVersion=4, got ${oldV4FailClosed.stdout}`)
 
-  // (e) Run installed `/opt/octopus/bin/octopus-store-recovery recover-rollback` AFTER `/opt/octopus/current` points to v4!
-  const recoveryRun = await insideExit([
+  // (e1) Ordering check: omitting `--target-release-dir` while `/opt/octopus/current` still points to v5
+  //      MUST fail closed (`TARGET_RELEASE_INCOMPATIBLE`) with ZERO mutations to storage, profiles, drop-in, or symlink!
+  await inside('rm', '-f', '/var/lib/dsh-im/a/state/revocations-carryforward.json')
+  const preRefusalSnapshot = JSON.parse(await inside(
+    '/opt/octopus/current/bin/node', '--input-type=module', '-e',
+    `import { createHash } from 'node:crypto';
+     import { existsSync, readFileSync, realpathSync } from 'node:fs';
+     const h = p => createHash('sha256').update(readFileSync(p)).digest('hex');
+     console.log(JSON.stringify({
+       currentTarget: realpathSync('/opt/octopus/current'),
+       sqliteSha: h('/var/lib/dsh-im/a/state/tenant-runtime.sqlite'),
+       ingressSha: h('/var/lib/dsh-im/ingress/state/ingress-routes.sqlite'),
+       patchSha: h('/var/lib/dsh-im/a/home/profiles/tenant-a-resident/cordis.patch.yml'),
+       dropInExists: existsSync('/etc/systemd/system/dsh-im-a-resident.service.d/85-octopus-web-search.conf'),
+       ledgerExists: existsSync('/var/lib/dsh-im/a/state/revocations-carryforward.json'),
+     }));`,
+  )) as {
+    readonly currentTarget: string
+    readonly sqliteSha: string
+    readonly ingressSha: string
+    readonly patchSha: string
+    readonly dropInExists: boolean
+    readonly ledgerExists: boolean
+  }
+  const incompatibleTargetRefusal = await insideExit([
     '/opt/octopus/bin/octopus-store-recovery', 'recover-rollback',
     '--backup-dir', v4BackupDir,
     '--newer-sqlite', '/var/lib/dsh-im/a/state/tenant-runtime.sqlite',
@@ -750,8 +855,47 @@ systemctl daemon-reload`)
     '--owner', 'dsh-im-a:dsh-im-a',
     '--require-stopped-unit', 'dsh-im-a-resident.service',
   ])
-  requireCondition(recoveryRun.code === 0, `Operator recover-rollback after switching current->v4 failed: ${recoveryRun.stderr}`)
-  const recoveryReceipt = JSON.parse(recoveryRun.stdout) as {
+  requireCondition(
+    incompatibleTargetRefusal.code !== 0 && incompatibleTargetRefusal.stderr.includes('TARGET_RELEASE_INCOMPATIBLE'),
+    `Expected TARGET_RELEASE_INCOMPATIBLE when current points to v5 without --target-release-dir, got: ${incompatibleTargetRefusal.stderr}`,
+  )
+  const postRefusalSnapshot = JSON.parse(await inside(
+    '/opt/octopus/current/bin/node', '--input-type=module', '-e',
+    `import { createHash } from 'node:crypto';
+     import { existsSync, readFileSync, realpathSync } from 'node:fs';
+     const h = p => createHash('sha256').update(readFileSync(p)).digest('hex');
+     console.log(JSON.stringify({
+       currentTarget: realpathSync('/opt/octopus/current'),
+       sqliteSha: h('/var/lib/dsh-im/a/state/tenant-runtime.sqlite'),
+       ingressSha: h('/var/lib/dsh-im/ingress/state/ingress-routes.sqlite'),
+       patchSha: h('/var/lib/dsh-im/a/home/profiles/tenant-a-resident/cordis.patch.yml'),
+       dropInExists: existsSync('/etc/systemd/system/dsh-im-a-resident.service.d/85-octopus-web-search.conf'),
+       ledgerExists: existsSync('/var/lib/dsh-im/a/state/revocations-carryforward.json'),
+     }));`,
+  )) as typeof preRefusalSnapshot
+  requireCondition(
+    JSON.stringify(postRefusalSnapshot) === JSON.stringify(preRefusalSnapshot),
+    `TARGET_RELEASE_INCOMPATIBLE must perform zero mutations: before=${JSON.stringify(preRefusalSnapshot)} after=${JSON.stringify(postRefusalSnapshot)}`,
+  )
+
+  // Save a read-only copy of the v5 SQLite so we can verify BOTH operator orderings cleanly:
+  // Ordering 1: recover-rollback with `--target-release-dir` while `current` still points to v5.
+  // Ordering 2: retry recover-rollback WITHOUT `--target-release-dir` after `current` points to v4 (via pinned wrapper).
+  await inside('cp', '/var/lib/dsh-im/a/state/tenant-runtime.sqlite', '/var/tmp/v5-newer-copy.sqlite')
+
+  // (e2) Ordering 1: retry with `--target-release-dir /opt/octopus/releases/0.2.0-v4-baseline` while `current -> v5`!
+  const recoveryOrdering1 = await insideExit([
+    '/opt/octopus/bin/octopus-store-recovery', 'recover-rollback',
+    '--backup-dir', v4BackupDir,
+    '--newer-sqlite', '/var/lib/dsh-im/a/state/tenant-runtime.sqlite',
+    '--output-sqlite', '/var/lib/dsh-im/a/state/tenant-runtime.sqlite',
+    '--target-schema-version', '4',
+    '--target-release-dir', legacyV4Dir,
+    '--owner', 'dsh-im-a:dsh-im-a',
+    '--require-stopped-unit', 'dsh-im-a-resident.service',
+  ])
+  requireCondition(recoveryOrdering1.code === 0, `Ordering 1 recover-rollback with --target-release-dir failed: ${recoveryOrdering1.stderr}`)
+  const recoveryReceipt = JSON.parse(recoveryOrdering1.stdout) as {
     readonly ok: boolean
     readonly restoredSchemaVersion: number
     readonly preservedRevocations: {
@@ -767,7 +911,16 @@ systemctl daemon-reload`)
       readonly activeIngressEnabled: boolean | null
       readonly purgedGenerations: readonly number[]
     }
+    readonly snapshotReconciliation: {
+      readonly onDiskSnapshotVersions: readonly string[]
+      readonly reservedSnapshotVersions: readonly string[]
+      readonly nextAllocatedSnapshotVersion: string
+      readonly reconciledCurrentPointer: string | null
+    }
     readonly hostRollback?: {
+      readonly targetReleaseDir: string | null
+      readonly targetReleaseSchemaVersion: number | null
+      readonly switchedCurrentSymlink: boolean
       readonly residentProfileRestored: boolean
       readonly removedSystemdDropIns: readonly string[]
       readonly systemdReloaded: boolean
@@ -780,12 +933,43 @@ systemctl daemon-reload`)
   requireCondition(recoveryReceipt.ingressReconciliation?.activeRevisionId === 'rev-0', 'Ingress routes must demote off revoked rev-preexisting onto rev-0')
   requireCondition(recoveryReceipt.ingressReconciliation?.activeIngressEnabled === false, 'Ingress routes must disable ingress on demoted rev-0')
   requireCondition(recoveryReceipt.ingressReconciliation?.purgedGenerations.includes(1), 'Ingress routes must purge revoked generation 1')
+  requireCondition(recoveryReceipt.snapshotReconciliation.reservedSnapshotVersions.includes('v2'), 'Recovery must reserve v5 staged snapshot v2')
+  requireCondition(recoveryReceipt.snapshotReconciliation.nextAllocatedSnapshotVersion === 'v3', `Expected nextAllocatedSnapshotVersion v3, got ${recoveryReceipt.snapshotReconciliation.nextAllocatedSnapshotVersion}`)
+  requireCondition(recoveryReceipt.hostRollback?.switchedCurrentSymlink === true, 'Ordering 1 with --target-release-dir must switch /opt/octopus/current to v4')
+  requireCondition(recoveryReceipt.hostRollback?.targetReleaseSchemaVersion === 4, 'Validated targetReleaseSchemaVersion must be 4')
   requireCondition(recoveryReceipt.hostRollback?.residentProfileRestored, 'Rollback must restore legacy v4 resident profile')
   requireCondition(
     recoveryReceipt.hostRollback?.removedSystemdDropIns.includes('/etc/systemd/system/dsh-im-a-resident.service.d/85-octopus-web-search.conf'),
     'Rollback must quarantine and remove v5-only 85-octopus-web-search.conf drop-in',
   )
   requireCondition(recoveryReceipt.hostRollback?.systemdReloaded, 'Rollback must reload systemd after drop-in cleanup')
+
+  // (e3) Ordering 2: now that `/opt/octopus/current` points to v4 (lacking octopus-store-recovery.mjs),
+  //      verify `/opt/octopus/bin/octopus-store-recovery recover-rollback` WITHOUT `--target-release-dir`
+  //      runs cleanly via pinned fallback and keeps profile/storage coherent!
+  const recoveryOrdering2 = await insideExit([
+    '/opt/octopus/bin/octopus-store-recovery', 'recover-rollback',
+    '--backup-dir', v4BackupDir,
+    '--newer-sqlite', '/var/tmp/v5-newer-copy.sqlite',
+    '--output-sqlite', '/var/lib/dsh-im/a/state/tenant-runtime.sqlite',
+    '--target-schema-version', '4',
+    '--owner', 'dsh-im-a:dsh-im-a',
+    '--require-stopped-unit', 'dsh-im-a-resident.service',
+  ])
+  requireCondition(recoveryOrdering2.code === 0, `Ordering 2 recover-rollback after current->v4 failed: ${recoveryOrdering2.stderr}`)
+  const ordering2Parsed = JSON.parse(recoveryOrdering2.stdout) as {
+    readonly hostRollback?: {
+      readonly switchedCurrentSymlink: boolean
+      readonly targetReleaseSchemaVersion: number | null
+      readonly residentProfileRestored: boolean
+    }
+  }
+  requireCondition(ordering2Parsed.hostRollback?.switchedCurrentSymlink === false, 'Ordering 2 must not needlessly rewrite current symlink')
+  requireCondition(
+    ordering2Parsed.hostRollback?.targetReleaseSchemaVersion === 4 && ordering2Parsed.hostRollback.residentProfileRestored,
+    'Ordering 2 must validate v4 current and restore profile',
+  )
+  await inside('rm', '-f', '/var/tmp/v5-newer-copy.sqlite')
 
   const recoveredOwner = await inside('stat', '-c', '%U:%G:%a', '/var/lib/dsh-im/a/state/tenant-runtime.sqlite')
   requireCondition(recoveredOwner === 'dsh-im-a:dsh-im-a:600', `Recovered SQLite owner/mode mismatch: ${recoveredOwner}`)
@@ -841,27 +1025,142 @@ systemctl daemon-reload`)
   requireCondition(!restoredInspection.routeEnabled, 'Bound route for revoked revision must be disabled')
   requireCondition(!restoredInspection.gen1Exists, 'Revoked generation 1 must be purged from restored v4 DB')
 
-  // (f) Boot the ACTUAL rolled-back legacy v4 resident under systemd and verify live TLS capabilities!
+  // (f) Boot the ACTUAL rolled-back legacy v4 resident under systemd, verify live TLS capabilities,
+  //     confirm revoked rev-preexisting reactivation is denied, and publish+activate a replacement
+  //     revision over HTTPS TLS 1.3 AFTER v5 had created versions/v2!
   await inside('systemctl', 'start', 'dsh-im-a-resident.service')
   const liveV4Ready = await waitForResidentTlsReady(4)
   requireCondition(
     JSON.stringify(liveV4Ready.manifestVersions) === '[1,2]',
     `Rolled-back systemd resident must advertise legacy v4 manifestVersions [1,2], got ${JSON.stringify(liveV4Ready.manifestVersions)}`,
   )
+  const liveV4PostRollbackPub = JSON.parse(await inside(
+    '/opt/octopus/current/bin/node', '--input-type=module', '-e',
+    `import { readFileSync, readdirSync } from 'node:fs';
+     import {
+       AdminControlIpcClient,
+       RemoteResidentAdminClient,
+       deriveCloudReleaseFromLocalAuthoring,
+       generateDeviceKeyPair,
+       signDeviceProof,
+     } from '/opt/octopus/current/node_modules/@deepseek-ai/dsh-experimental-im-feishu/lib/index.js';
+     const ca = readFileSync('/var/lib/dsh-im/a/state/admin-cert.pem', 'utf8');
+     const client = new RemoteResidentAdminClient({
+       endpointUrl: 'https://127.0.0.1:8444',
+       caCertPem: ca,
+       serverCertSha256: ${JSON.stringify(freshInstall.serverCertSha256)},
+     });
+     // Re-enroll admin on restored v4 store (enrollment in Step 5 happened after the v4 backup)
+     const keys = generateDeviceKeyPair();
+     const begun = await client.beginFirstAdminEnrollment({
+       memberId: 'admin-1',
+       deviceLabel: 'V4 Recovery Mac',
+       publicKeyPem: keys.publicKeyPem,
+     });
+     const ctrl = new AdminControlIpcClient('/run/dsh-im-admin/a/control.sock', 'tenant-a', 10000);
+     await ctrl.verifySshChallenge({
+       tenantId: 'tenant-a',
+       challengeId: begun.challengeId,
+       nonce: begun.nonce,
+       memberId: 'admin-1',
+       deviceId: begun.deviceId,
+       publicKeyFingerprint: keys.publicKeyFingerprint,
+       verifiedSshPrincipal: 'admin-1@host',
+       sshKeyKind: 'admin_personal',
+     });
+     const enrolled = await client.completeFirstAdminEnrollment({
+       enrollmentId: begun.enrollmentId,
+       challengeId: begun.challengeId,
+       signatureBase64: signDeviceProof(keys.privateKeyPem, begun.proofChallenge),
+     });
+     let reactivateDenied = false;
+     try {
+       await client.activateRevision(enrolled.adminSession.sessionToken, {
+         activationRequestId: 'act-qa-deny-rev-pre',
+         revisionId: 'rev-preexisting',
+         expectedActiveRevisionId: 'rev-0',
+         enableIngress: false,
+       });
+     } catch {
+       reactivateDenied = true;
+     }
+     const caps = await client.probeCapabilities();
+     const alice = { provider: 'feishu', appId: 'cli_a', tenantId: 'org_a', family: 'open_id', value: 'ou_alice_a' };
+     const derived = await deriveCloudReleaseFromLocalAuthoring({
+       source: { kind: 'employee', profile: { id: 'emp-v4-replacement', name: 'V4 Replacement', responsibility: 'help', instructions: 'help', revision: 2 } },
+       tenantId: 'tenant-a',
+       projectCode: 'proj-default',
+       workspaceDir: '/var/tmp/qa-emp-ws',
+       selectedRelativePaths: ['guidelines.md'],
+       guidelinesFile: 'guidelines.md',
+       defaultModelRoute: caps.capabilities.availableModelRoutes[0],
+       defaultModelCredentialRef: 'cred-default',
+       inventory: caps.capabilities,
+       desiredAudience: { dmMode: 'verified_grant_only', readers: [alice], approvers: [alice] },
+     });
+     const sub = await client.submitPublicationRequest(enrolled.deviceToken, {
+       submissionRequestId: 'sub-qa-v4-replacement-1',
+       manifest: derived.manifest,
+       files: derived.files,
+       audienceScope: 'narrow',
+     });
+     const dec = await client.decidePublicationRequest(enrolled.adminSession.sessionToken, {
+       requestId: sub.request.requestId,
+       decision: 'approve',
+       expectedCandidateRevisionId: sub.request.candidateRevisionId,
+       expectedManifestDigest: sub.request.manifestDigest,
+       expectedAudienceDigest: sub.request.requestedAudienceDigest,
+       expectedAudienceScope: sub.request.audienceScope,
+       autoActivate: true,
+       enableIngress: false,
+     });
+     const versions = readdirSync('/var/lib/dsh-im/a/state/deployments/snapshots/versions').sort();
+     const currentPtr = readFileSync('/var/lib/dsh-im/a/state/deployments/snapshots/current', 'utf8').trim();
+     console.log(JSON.stringify({
+       reactivateDenied,
+       deviceToken: enrolled.deviceToken,
+       replacementRevisionId: sub.request.candidateRevisionId,
+       decisionStatus: dec.request.status,
+       versions,
+       currentPtr,
+     }));`,
+  )) as {
+    readonly reactivateDenied: boolean
+    readonly deviceToken: string
+    readonly replacementRevisionId: string
+    readonly decisionStatus: string
+    readonly versions: readonly string[]
+    readonly currentPtr: string
+  }
+  requireCondition(liveV4PostRollbackPub.reactivateDenied, 'Revoked rev-preexisting must be denied reactivation on live v4')
+  requireCondition(liveV4PostRollbackPub.decisionStatus === 'activated', `Expected replacement v4 publication activated, got ${JSON.stringify(liveV4PostRollbackPub)}`)
+  requireCondition(liveV4PostRollbackPub.currentPtr === 'v3', `Expected rolled-back v4 replacement snapshot v3, got ${liveV4PostRollbackPub.currentPtr}`)
+  requireCondition(JSON.stringify(liveV4PostRollbackPub.versions) === '["v1","v2","v3"]', `Expected preserved v1,v2 and new v3, got ${JSON.stringify(liveV4PostRollbackPub.versions)}`)
+
   recordCheck('packaged_v4_binary_rollback_and_real_v4_startup', {
     activeServiceGuardRefused: true,
     downgradeRefused: true,
     oldV4OpenResult: v4FailClosedParsed,
-    wrapperWorkedAfterCurrentSwitchedToV4: true,
+    incompatibleTargetRefusedNoMutation: true,
+    ordering1TargetReleaseDirSwitchedCurrent: true,
+    ordering2WrapperWorkedAfterCurrentSwitchedToV4: true,
     cloudModelProfileOnV4,
     recoveredOwner,
     ingressOwner,
     removedSystemdDropIns: recoveryReceipt.hostRollback?.removedSystemdDropIns,
     restoredInspection,
     liveV4Capabilities: liveV4Ready,
+    liveV4PostRollbackPublication: {
+      reactivateDenied: liveV4PostRollbackPub.reactivateDenied,
+      replacementRevisionId: liveV4PostRollbackPub.replacementRevisionId,
+      decisionStatus: liveV4PostRollbackPub.decisionStatus,
+      currentPtr: liveV4PostRollbackPub.currentPtr,
+      versions: liveV4PostRollbackPub.versions,
+    },
   })
 
-  // (g) Re-upgrade from running legacy v4 back to v5 via `--upgrade-existing` and verify carry-forward!
+  // (g) Re-upgrade from running legacy v4 back to v5 via `--upgrade-existing`, verify carry-forward,
+  //     replacement revision preservation, and next snapshot allocation (v4) on re-upgraded v5!
   await unpackReleaseVariant('/var/tmp/unpack-reupg-v5', '-reupgv5')
   const reupgradeRes = await insideExit([
     '/var/tmp/unpack-reupg-v5/release/bin/node',
@@ -875,6 +1174,44 @@ systemctl daemon-reload`)
     JSON.stringify(reupgradedReady.manifestVersions) === '[1,2,3]',
     `Re-upgraded resident must advertise v5 manifestVersions [1,2,3], got ${JSON.stringify(reupgradedReady.manifestVersions)}`,
   )
+  const reupgradeNextSub = JSON.parse(await inside(
+    '/opt/octopus/current/bin/node', '--input-type=module', '-e',
+    `import { readFileSync, readdirSync } from 'node:fs';
+     import {
+       RemoteResidentAdminClient,
+       deriveCloudReleaseFromLocalAuthoring,
+     } from '/opt/octopus/current/node_modules/@deepseek-ai/dsh-experimental-im-feishu/lib/index.js';
+     const ca = readFileSync('/var/lib/dsh-im/a/state/admin-cert.pem', 'utf8');
+     const client = new RemoteResidentAdminClient({
+       endpointUrl: 'https://127.0.0.1:8444',
+       caCertPem: ca,
+       serverCertSha256: ${JSON.stringify(freshInstall.serverCertSha256)},
+     });
+     const caps = await client.probeCapabilities();
+     const alice = { provider: 'feishu', appId: 'cli_a', tenantId: 'org_a', family: 'open_id', value: 'ou_alice_a' };
+     const derived = await deriveCloudReleaseFromLocalAuthoring({
+       source: { kind: 'employee', profile: { id: 'emp-v5-after-reup', name: 'V5 After Reup', responsibility: 'next', instructions: 'next', revision: 1 } },
+       tenantId: 'tenant-a',
+       projectCode: 'proj-default',
+       workspaceDir: '/var/tmp/qa-emp-ws',
+       selectedRelativePaths: ['guidelines.md'],
+       guidelinesFile: 'guidelines.md',
+       defaultModelRoute: caps.capabilities.availableModelRoutes[0],
+       defaultModelCredentialRef: 'cred-default',
+       inventory: caps.capabilities,
+       desiredAudience: { dmMode: 'verified_grant_only', readers: [alice], approvers: [alice] },
+     });
+     const sub = await client.submitPublicationRequest(${JSON.stringify(liveV4PostRollbackPub.deviceToken)}, {
+       submissionRequestId: 'sub-qa-v5-after-reup-1',
+       manifest: derived.manifest,
+       files: derived.files,
+       audienceScope: 'narrow',
+     });
+     const versions = readdirSync('/var/lib/dsh-im/a/state/deployments/snapshots/versions').sort();
+     console.log(JSON.stringify({ nextV5RevisionId: sub.request.candidateRevisionId, versions }));`,
+  )) as { readonly nextV5RevisionId: string; readonly versions: readonly string[] }
+  requireCondition(JSON.stringify(reupgradeNextSub.versions) === '["v1","v2","v3","v4"]', `Expected preserved v1..v3 and next allocation v4 on re-upgraded v5, got ${JSON.stringify(reupgradeNextSub.versions)}`)
+
   const carryForwardVerification = JSON.parse(await inside(
     '/opt/octopus/current/bin/node', '--input-type=module', '-e',
     `import { DatabaseSync } from 'node:sqlite';
@@ -882,6 +1219,7 @@ systemctl daemon-reload`)
      const authRow = JSON.parse(db.prepare('SELECT value FROM "u_im_cloud_deployment_capability_auth_state" WHERE key = ?').get('current').value);
      const disableRow = JSON.parse(db.prepare('SELECT value FROM "u_im_cloud_deployment_capability_disables" WHERE key = ?').get('emp-qa:web_search:private').value);
      const revRow = JSON.parse(db.prepare('SELECT value FROM "u_im_cloud_deployment_revisions" WHERE key = ?').get('rev-preexisting').value);
+     const activeRow = JSON.parse(db.prepare('SELECT value FROM "u_im_cloud_deployment_active_state" WHERE key = ?').get('current').value);
      db.close();
      console.log(JSON.stringify({
        authorizationSeq: authRow.authorizationSeq,
@@ -889,6 +1227,7 @@ systemctl daemon-reload`)
        disabledCapability: disableRow.capability,
        disabledAtSeq: disableRow.disabledAtSeq,
        revHasRevokedAt: typeof revRow.revokedAt === 'string' && revRow.revokedAt.length > 0,
+       activeRevisionId: activeRow.activeRevisionId,
      }));`,
   )) as {
     readonly authorizationSeq: number
@@ -896,13 +1235,16 @@ systemctl daemon-reload`)
     readonly disabledCapability: string
     readonly disabledAtSeq: number
     readonly revHasRevokedAt: boolean
+    readonly activeRevisionId: string
   }
   requireCondition(carryForwardVerification.authorizationSeq >= 5, 'Carry-forward authorizationSeq must be >= 5 on re-upgrade')
   requireCondition(carryForwardVerification.disabledEmployeeId === 'emp-qa' && carryForwardVerification.disabledCapability === 'web_search', 'Carry-forward capability disable must survive v4 -> v5 re-upgrade')
   requireCondition(carryForwardVerification.revHasRevokedAt, 'Carry-forward revokedAt must be stamped onto rev-preexisting on re-upgrade')
+  requireCondition(carryForwardVerification.activeRevisionId === liveV4PostRollbackPub.replacementRevisionId, `Expected replacement revision ${liveV4PostRollbackPub.replacementRevisionId} to remain active after re-upgrade, got ${carryForwardVerification.activeRevisionId}`)
   recordCheck('reupgrade_v4_to_v5_carry_forward', {
     reupgradedCapabilities: reupgradedReady,
     carryForwardVerification,
+    reupgradeNextPublication: reupgradeNextSub,
   })
 
   console.log(JSON.stringify({ ok: true, passedChecks: checks.length, checks, report }, null, 2))

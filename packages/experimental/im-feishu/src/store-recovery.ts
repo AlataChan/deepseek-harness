@@ -7,8 +7,8 @@
  */
 
 import { createHash, randomUUID } from 'node:crypto'
-import { copyFile, lstat, mkdir, open, readFile, rename, stat, unlink } from 'node:fs/promises'
-import { dirname, join } from 'node:path'
+import { copyFile, lstat, mkdir, open, readdir, readFile, rename, stat, unlink } from 'node:fs/promises'
+import { basename, dirname, join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { z } from 'zod'
 import {
@@ -116,6 +116,22 @@ export interface IngressRollbackReconciliationSummary {
   readonly removedPreparedRequestIds: readonly string[]
 }
 
+/** Summary of snapshot version allocation and on-disk pointer reconciliation during binary rollback. */
+export interface SnapshotRollbackReconciliationSummary {
+  readonly publishRoot: string | null
+  readonly onDiskSnapshotVersions: readonly string[]
+  readonly preservedReferencedSnapshotVersions: readonly string[]
+  readonly reservedRevisionIds: readonly string[]
+  readonly reservedSnapshotVersions: readonly string[]
+  readonly nextAllocatedRevisionId: string
+  readonly nextAllocatedSnapshotVersion: string
+  readonly previousCurrentPointer: string | null
+  readonly reconciledCurrentPointer: string | null
+  readonly currentPointerUpdated: boolean
+  readonly currentPointerPath: string | null
+  readonly currentPointerBackupPath: string | null
+}
+
 /** Complete receipt returned by {@link recoverStoreForBinaryRollback}. */
 export interface BinaryRollbackRecoveryResult {
   readonly restoredSqlitePath: string
@@ -126,6 +142,7 @@ export interface BinaryRollbackRecoveryResult {
   readonly preservedRevocations: PreservedRevocationsSummary
   readonly reconciliation: RollbackReconciliationReport
   readonly ingressReconciliation?: IngressRollbackReconciliationSummary | undefined
+  readonly snapshotReconciliation: SnapshotRollbackReconciliationSummary
 }
 
 async function sha256File(path: string): Promise<{ readonly sha256: string; readonly bytes: number }> {
@@ -789,16 +806,130 @@ function latestRetainedNonActive(
   return latest
 }
 
+const SNAPSHOT_VERSION_RE = /^v([1-9]\d*)$/
+const REVISION_ID_RE = /^rev-(\d+)$/
+
+function parseSnapshotVersionNumber(value: unknown): number | null {
+  if (typeof value !== 'string') return null
+  const match = SNAPSHOT_VERSION_RE.exec(value)
+  if (match === null) return null
+  const parsed = Number(match[1])
+  return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : null
+}
+
+function parseRevisionNumber(revisionId: string): number | null {
+  const match = REVISION_ID_RE.exec(revisionId)
+  if (match === null) return null
+  const parsed = Number(match[1])
+  return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : null
+}
+
+function sortSnapshotVersions(versions: Iterable<string>): string[] {
+  return [...new Set(versions)].sort((a, b) => (parseSnapshotVersionNumber(a) ?? 0) - (parseSnapshotVersionNumber(b) ?? 0))
+}
+
+function isErrnoCode(error: unknown, code: string): boolean {
+  return typeof error === 'object' && error !== null && 'code' in error && (error as { code?: unknown }).code === code
+}
+
+function formatErrorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error)
+}
+
+async function resolveRollbackPublishRoot(
+  explicitPublishRoot: string | undefined,
+  outputSqlitePath: string,
+  backupRevisions: Map<string, Record<string, unknown>>,
+  newerRevisions: Map<string, Record<string, unknown>>,
+): Promise<string | null> {
+  if (explicitPublishRoot !== undefined) return explicitPublishRoot
+  const defaultRoot = join(dirname(outputSqlitePath), 'deployments', 'snapshots')
+  const defaultStat = await lstat(defaultRoot).catch((error: unknown) => {
+    if (isErrnoCode(error, 'ENOENT')) return null
+    throw new StoreRecoveryError(
+      'ROLLBACK_PROJECTION_UNSAFE',
+      `Snapshot publish root '${defaultRoot}' could not be inspected: ${formatErrorMessage(error)}`,
+    )
+  })
+  if (defaultStat !== null) return defaultRoot
+
+  const inferredCandidates = new Set<string>()
+  for (const rev of [...backupRevisions.values(), ...newerRevisions.values()]) {
+    if (rev.tenantId === REVOKED_TOMBSTONE_TENANT_ID) continue
+    if (typeof rev.snapshotPath !== 'string' || rev.snapshotPath.length === 0) continue
+    const leaf = basename(rev.snapshotPath)
+    const parent = dirname(rev.snapshotPath)
+    if (SNAPSHOT_VERSION_RE.test(leaf) && basename(parent) === 'versions') {
+      inferredCandidates.add(dirname(parent))
+    }
+  }
+  if (inferredCandidates.size === 1) {
+    const [candidate] = inferredCandidates
+    if (candidate !== undefined) {
+      const candidateStat = await lstat(candidate).catch(() => null)
+      if (candidateStat !== null) return candidate
+    }
+  }
+  return null
+}
+
+async function writeAtomicTextFile(path: string, text: string, mode = 0o600): Promise<void> {
+  await mkdir(dirname(path), { recursive: true, mode: 0o700 })
+  const tempPath = `${path}.tmp-${randomUUID()}`
+  const handle = await open(tempPath, 'w', mode)
+  try {
+    await handle.writeFile(text, 'utf8')
+    await handle.sync()
+  } finally {
+    await handle.close()
+  }
+  await rename(tempPath, path)
+}
+
+function buildReservationTombstoneRevision(params: {
+  readonly revisionId: string
+  readonly snapshotVersion: string
+  readonly manifestDigest: string
+  readonly createdAt: string
+  readonly uploadRequestId: string
+  readonly lastError: string
+  readonly targetSchemaVersion: number
+  readonly revokedAt?: string | undefined
+}): Record<string, unknown> {
+  return {
+    revisionId: params.revisionId,
+    tenantId: REVOKED_TOMBSTONE_TENANT_ID,
+    projectCode: REVOKED_TOMBSTONE_PROJECT_CODE,
+    uploadRequestId: params.uploadRequestId,
+    manifestDigest: params.manifestDigest,
+    manifest: buildFailClosedV4Manifest(REVOKED_TOMBSTONE_TENANT_ID, REVOKED_TOMBSTONE_PROJECT_CODE),
+    snapshotVersion: params.snapshotVersion,
+    snapshotPath: REVOKED_TOMBSTONE_SNAPSHOT_PATH,
+    status: 'failed',
+    generation: 0,
+    ingressEnabled: false,
+    createdAt: params.createdAt,
+    activatedAt: null,
+    supersededAt: null,
+    createdByTokenId: 'system-rollback-recovery',
+    lastActivationRequestId: null,
+    lastError: params.lastError.slice(0, 512),
+    ...(params.targetSchemaVersion >= CLOUD_DEPLOYMENT_SCHEMA_VERSION && params.revokedAt !== undefined
+      ? { revokedAt: params.revokedAt }
+      : {}),
+  }
+}
+
 /**
  * Explicit operator binary-rollback recovery. Verifies the pre-upgrade SQLite backup's
  * SHA-256 digest and schema compatibility, extracts ALL acknowledged revocations and newer
  * records from the successor-format store (read-only), enforces legacy-readable fail-closed
  * state over tenant revisions, generations, active pointer, bound routes, pinned outbox
- * deliveries, shared employees, publication requests, and optional ingress route storage,
- * fails closed without mutating outputs if any state cannot be safely projected, and writes
- * a digest-verified carry-forward ledger for subsequent re-upgrades.
+ * deliveries, shared employees, publication requests, snapshot allocation/current pointer,
+ * and optional ingress route storage, fails closed without mutating outputs if any state
+ * cannot be safely projected, and writes a digest-verified carry-forward ledger for re-upgrades.
  *
- * @param options - Backup directory, successor-format SQLite path, output path, target schema version, and optional ingress path.
+ * @param options - Backup directory, successor-format SQLite path, output path, target schema version, and optional ingress/publish paths.
  * @returns Complete verified recovery and reconciliation receipt.
  */
 export async function recoverStoreForBinaryRollback(options: {
@@ -808,6 +939,7 @@ export async function recoverStoreForBinaryRollback(options: {
   readonly targetSchemaVersion: number
   readonly domainName?: string | undefined
   readonly ingressSqlitePath?: string | undefined
+  readonly publishRoot?: string | undefined
 }): Promise<BinaryRollbackRecoveryResult> {
   const domainName = options.domainName ?? CLOUD_DEPLOYMENT_DOMAIN_NAME
   const manifestPath = join(options.backupDir, 'backup-manifest.json')
@@ -962,7 +1094,7 @@ export async function recoverStoreForBinaryRollback(options: {
       )
     }
     for (const [revId, backupRev] of backupRevisions) {
-      if (revokedRevisionSet.has(revId)) continue
+      if (revokedRevisionSet.has(revId) || backupRev.tenantId === REVOKED_TOMBSTONE_TENANT_ID) continue
       const { employeeId, grantedWebTools } = extractManifestWebToolsAndEmployeeId(backupRev)
       if (employeeId === null || grantedWebTools.length === 0) continue
       for (const disable of capabilityDisables) {
@@ -1101,7 +1233,7 @@ export async function recoverStoreForBinaryRollback(options: {
     }
   }
 
-  // Validate output target path before creating staged temp outputs.
+  // Validate output target path and snapshot publish root before creating staged temp outputs.
   try {
     const outStat = await lstat(options.outputSqlitePath)
     if (outStat.isSymbolicLink() || !outStat.isFile()) {
@@ -1111,6 +1243,132 @@ export async function recoverStoreForBinaryRollback(options: {
     if (error instanceof StoreRecoveryError) throw error
     if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
   }
+
+  const publishRoot = await resolveRollbackPublishRoot(
+    options.publishRoot,
+    options.outputSqlitePath,
+    backupRevisions,
+    newerRevisions,
+  )
+  const onDiskSnapshotVersions: string[] = []
+  let previousCurrentPointer: string | null = null
+  let publishRootExists = false
+  let versionsRootExists = false
+  const preservedReferencedSnapshotSet = new Set<string>()
+  const referencedSnapshotPaths = new Map<string, string>()
+
+  for (const [revId, backupRev] of backupRevisions) {
+    if (revokedRevisionSet.has(revId) || backupRev.tenantId === REVOKED_TOMBSTONE_TENANT_ID) continue
+    const snapNum = parseSnapshotVersionNumber(backupRev.snapshotVersion)
+    if (snapNum !== null) {
+      const snapVer = `v${snapNum}`
+      preservedReferencedSnapshotSet.add(snapVer)
+      if (typeof backupRev.snapshotPath === 'string' && backupRev.snapshotPath.length > 0) {
+        referencedSnapshotPaths.set(snapVer, backupRev.snapshotPath)
+      }
+    }
+  }
+
+  if (publishRoot !== null) {
+    const rootStat = await lstat(publishRoot).catch((error: unknown) => {
+      if (isErrnoCode(error, 'ENOENT')) return null
+      throw new StoreRecoveryError(
+        'ROLLBACK_PROJECTION_UNSAFE',
+        `Snapshot publish root '${publishRoot}' could not be read: ${formatErrorMessage(error)}`,
+      )
+    })
+    if (rootStat !== null) {
+      if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
+        throw new StoreRecoveryError(
+          'ROLLBACK_PROJECTION_UNSAFE',
+          `Snapshot publish root '${publishRoot}' must be a real directory, not a symlink or file`,
+        )
+      }
+      publishRootExists = true
+      const versionsRoot = join(publishRoot, 'versions')
+      const versionsStat = await lstat(versionsRoot).catch((error: unknown) => {
+        if (isErrnoCode(error, 'ENOENT')) return null
+        throw new StoreRecoveryError(
+          'ROLLBACK_PROJECTION_UNSAFE',
+          `Snapshot versions directory '${versionsRoot}' could not be read: ${formatErrorMessage(error)}`,
+        )
+      })
+      if (versionsStat !== null) {
+        if (versionsStat.isSymbolicLink() || !versionsStat.isDirectory()) {
+          throw new StoreRecoveryError(
+            'ROLLBACK_PROJECTION_UNSAFE',
+            `Snapshot versions path '${versionsRoot}' must be a real directory, not a symlink or file`,
+          )
+        }
+        versionsRootExists = true
+        let versionEntries: string[]
+        try {
+          versionEntries = await readdir(versionsRoot)
+        } catch (error) {
+          throw new StoreRecoveryError(
+            'ROLLBACK_PROJECTION_UNSAFE',
+            `Unable to enumerate snapshot versions under '${versionsRoot}': ${formatErrorMessage(error)}`,
+          )
+        }
+        for (const entry of versionEntries) {
+          if (!SNAPSHOT_VERSION_RE.test(entry)) continue
+          const entryPath = join(versionsRoot, entry)
+          const entryStat = await lstat(entryPath).catch((error: unknown) => {
+            throw new StoreRecoveryError(
+              'ROLLBACK_PROJECTION_UNSAFE',
+              `Snapshot version entry '${entryPath}' could not be inspected: ${formatErrorMessage(error)}`,
+            )
+          })
+          if (entryStat.isSymbolicLink() || !entryStat.isDirectory()) {
+            throw new StoreRecoveryError(
+              'ROLLBACK_PROJECTION_UNSAFE',
+              `Snapshot version entry '${entryPath}' must be a real directory, not a symlink or file`,
+            )
+          }
+          onDiskSnapshotVersions.push(entry)
+        }
+      }
+      const currentPointerFile = join(publishRoot, 'current')
+      const currentStat = await lstat(currentPointerFile).catch((error: unknown) => {
+        if (isErrnoCode(error, 'ENOENT')) return null
+        throw new StoreRecoveryError(
+          'ROLLBACK_PROJECTION_UNSAFE',
+          `Snapshot current pointer '${currentPointerFile}' could not be inspected: ${formatErrorMessage(error)}`,
+        )
+      })
+      if (currentStat !== null) {
+        if (currentStat.isSymbolicLink() || !currentStat.isFile()) {
+          throw new StoreRecoveryError(
+            'ROLLBACK_PROJECTION_UNSAFE',
+            `Snapshot current pointer '${currentPointerFile}' must be a regular file, not a symlink or directory`,
+          )
+        }
+        try {
+          const trimmed = (await readFile(currentPointerFile, 'utf8')).trim()
+          previousCurrentPointer = trimmed.length > 0 ? trimmed : null
+        } catch (error) {
+          throw new StoreRecoveryError(
+            'ROLLBACK_PROJECTION_UNSAFE',
+            `Snapshot current pointer '${currentPointerFile}' could not be read: ${error instanceof Error ? error.message : String(error)}`,
+          )
+        }
+      }
+      if (versionsRootExists) {
+        const onDiskSet = new Set(onDiskSnapshotVersions)
+        for (const [snapVer, snapPath] of referencedSnapshotPaths) {
+          if (dirname(snapPath) === versionsRoot && !onDiskSet.has(snapVer)) {
+            throw new StoreRecoveryError(
+              'ROLLBACK_PROJECTION_UNSAFE',
+              `Still-referenced backup snapshot '${snapVer}' is missing from '${versionsRoot}'`,
+            )
+          }
+        }
+      }
+    }
+  }
+  const sortedOnDiskSnapshotVersions = sortSnapshotVersions(onDiskSnapshotVersions)
+  const preservedReferencedSnapshotVersions = sortSnapshotVersions(preservedReferencedSnapshotSet)
+
   await mkdir(dirname(options.outputSqlitePath), { recursive: true, mode: 0o700 })
 
   const nowIso = new Date().toISOString()
@@ -1118,6 +1376,14 @@ export async function recoverStoreForBinaryRollback(options: {
   const withdrawnSharedEmployeeIds: string[] = []
   const suppressedPinnedDeliveryKeys: string[] = []
   const purgedGenerationNumbers: number[] = []
+  const reservedRevisionIds: string[] = []
+  const reservedSnapshotVersions: string[] = []
+  let maxAllocatedRevisionNumber = 0
+  let maxAllocatedSnapshotNumber = 0
+  let reconciledCurrentPointer: string | null = null
+  let currentPointerBackupPath: string | null = null
+  let currentPointerUpdated = false
+  let stagedCurrentPointerPath: string | undefined
 
   const tempOutput = `${options.outputSqlitePath}.recover-${randomUUID()}`
   let tempIngressOutput: string | undefined
@@ -1135,7 +1401,11 @@ export async function recoverStoreForBinaryRollback(options: {
     let restoredActiveIngressEnabled = false
     let restoredActiveGroupRoute: BoundFeishuGroupRoute | null = null
     const remainingTenantGenerations = new Set<number>()
-    const remainingTenantRevisionIds = new Set<string>(backupRevisions.keys())
+    const remainingTenantRevisionIds = new Set<string>(
+      [...backupRevisions.entries()]
+        .filter(([, rev]) => rev.tenantId !== REVOKED_TOMBSTONE_TENANT_ID)
+        .map(([key]) => key),
+    )
 
     try {
       for (const [key, dev] of revokedDevices) {
@@ -1425,6 +1695,92 @@ export async function recoverStoreForBinaryRollback(options: {
         }
       }
 
+      // Compute high-water marks across restored revisions, post-backup revisions, and on-disk snapshot
+      // versions, writing fail-closed reservation tombstones so legacy v4 nextRevisionNumber() and
+      // nextSnapshotVersion() never collide with preserved on-disk directories or v5-revoked IDs.
+      const currentRestoredRevisions = readTableEntries(restoredDb, domainName, 'revisions')
+      for (const [revId, rev] of currentRestoredRevisions) {
+        const revNum = parseRevisionNumber(revId)
+        if (revNum !== null && revNum > maxAllocatedRevisionNumber) maxAllocatedRevisionNumber = revNum
+        const snapNum = parseSnapshotVersionNumber(rev.snapshotVersion)
+        if (snapNum !== null && snapNum > maxAllocatedSnapshotNumber) maxAllocatedSnapshotNumber = snapNum
+      }
+
+      for (const [key, newerRev] of newerRevisions) {
+        if (backupRevisions.has(key)) continue
+        const rawDigest = typeof newerRev.manifestDigest === 'string' && SHA256_HEX_RE.test(newerRev.manifestDigest)
+          ? newerRev.manifestDigest
+          : '0'.repeat(64)
+        const createdAt = typeof newerRev.createdAt === 'string' ? newerRev.createdAt : nowIso
+        const snapNum = parseSnapshotVersionNumber(newerRev.snapshotVersion)
+        const reservedSnapVer = snapNum !== null
+          ? `v${snapNum}`
+          : (typeof newerRev.snapshotVersion === 'string' && newerRev.snapshotVersion.length > 0
+            ? newerRev.snapshotVersion
+            : REVOKED_TOMBSTONE_SNAPSHOT_VERSION)
+        const wasRevoked = revokedRevisionSet.has(key)
+        const revokedAt = wasRevoked ? (revokedRevisionTimestamps.get(key) ?? nowIso) : undefined
+        const tombstone = buildReservationTombstoneRevision({
+          revisionId: key,
+          snapshotVersion: reservedSnapVer,
+          manifestDigest: rawDigest,
+          createdAt,
+          uploadRequestId: `reserved-before-binary-rollback:${key}`,
+          lastError: wasRevoked
+            ? `Revoked before binary rollback (revokedAt: ${revokedAt})`
+            : 'Created on newer release before binary rollback; reserved to prevent revision and snapshot reuse',
+          targetSchemaVersion: options.targetSchemaVersion,
+          revokedAt,
+        })
+        if (upsertTableRowIfExists(restoredDb, domainName, 'revisions', key, tombstone)) {
+          reservedRevisionIds.push(key)
+          if (snapNum !== null) {
+            reservedSnapshotVersions.push(`v${snapNum}`)
+            if (snapNum > maxAllocatedSnapshotNumber) maxAllocatedSnapshotNumber = snapNum
+          }
+          const revNum = parseRevisionNumber(key)
+          if (revNum !== null && revNum > maxAllocatedRevisionNumber) maxAllocatedRevisionNumber = revNum
+        }
+      }
+
+      let maxObservedDiskSnapshot = 0
+      for (const diskVer of sortedOnDiskSnapshotVersions) {
+        const n = parseSnapshotVersionNumber(diskVer)
+        if (n !== null && n > maxObservedDiskSnapshot) maxObservedDiskSnapshot = n
+      }
+      const prevPtrNum = parseSnapshotVersionNumber(previousCurrentPointer)
+      if (prevPtrNum !== null && prevPtrNum > maxObservedDiskSnapshot) {
+        maxObservedDiskSnapshot = prevPtrNum
+      }
+      if (maxObservedDiskSnapshot > maxAllocatedSnapshotNumber) {
+        const orphanRevNum = maxAllocatedRevisionNumber + 1
+        const orphanRevId = `rev-${orphanRevNum}`
+        const orphanSnapVer = `v${maxObservedDiskSnapshot}`
+        const tombstone = buildReservationTombstoneRevision({
+          revisionId: orphanRevId,
+          snapshotVersion: orphanSnapVer,
+          manifestDigest: '0'.repeat(64),
+          createdAt: nowIso,
+          uploadRequestId: `reserved-disk-snapshot:${orphanSnapVer}`,
+          lastError: `Reserved on-disk snapshot high-water '${orphanSnapVer}' before binary rollback`,
+          targetSchemaVersion: options.targetSchemaVersion,
+        })
+        if (upsertTableRowIfExists(restoredDb, domainName, 'revisions', orphanRevId, tombstone)) {
+          reservedRevisionIds.push(orphanRevId)
+          reservedSnapshotVersions.push(orphanSnapVer)
+          maxAllocatedRevisionNumber = orphanRevNum
+          maxAllocatedSnapshotNumber = maxObservedDiskSnapshot
+        }
+      }
+
+      if (restoredActiveRevId !== null && restoredActiveRevId !== 'rev-0') {
+        const restoredActiveRev = readTableEntries(restoredDb, domainName, 'revisions').get(restoredActiveRevId)
+        const activeSnapNum = parseSnapshotVersionNumber(restoredActiveRev?.snapshotVersion)
+        reconciledCurrentPointer = activeSnapNum !== null ? `v${activeSnapNum}` : null
+      } else {
+        reconciledCurrentPointer = null
+      }
+
       checkpointWalBestEffort(restoredDb)
     } finally {
       restoredDb.close()
@@ -1531,19 +1887,98 @@ export async function recoverStoreForBinaryRollback(options: {
       }
     }
 
-    // Commit staged SQLite files atomically after every check and projection has succeeded.
+    // Stage publishRoot/current reconciliation before committing SQLite outputs so write failures abort cleanly.
+    const currentPointerFile = publishRoot !== null ? join(publishRoot, 'current') : null
+    const needsCurrentPointerChange = publishRootExists
+      && currentPointerFile !== null
+      && previousCurrentPointer !== reconciledCurrentPointer
+    if (needsCurrentPointerChange && publishRoot !== null) {
+      if (previousCurrentPointer !== null) {
+        currentPointerBackupPath = join(options.backupDir, 'publish-current-pre-rollback.txt')
+        try {
+          await writeAtomicTextFile(currentPointerBackupPath, `${previousCurrentPointer}\n`, 0o600)
+        } catch (error) {
+          throw new StoreRecoveryError(
+            'ROLLBACK_PROJECTION_UNSAFE',
+            `Unable to back up snapshot current pointer to '${currentPointerBackupPath}': ${error instanceof Error ? error.message : String(error)}`,
+          )
+        }
+      }
+      if (reconciledCurrentPointer !== null) {
+        stagedCurrentPointerPath = join(publishRoot, `.current-recover-${randomUUID()}`)
+        try {
+          const handle = await open(stagedCurrentPointerPath, 'w', 0o600)
+          try {
+            await handle.writeFile(`${reconciledCurrentPointer}\n`, 'utf8')
+            await handle.sync()
+          } finally {
+            await handle.close()
+          }
+        } catch (error) {
+          throw new StoreRecoveryError(
+            'ROLLBACK_PROJECTION_UNSAFE',
+            `Unable to stage reconciled snapshot current pointer in '${publishRoot}': ${error instanceof Error ? error.message : String(error)}`,
+          )
+        }
+      } else if (previousCurrentPointer !== null) {
+        const probePath = join(publishRoot, `.current-probe-${randomUUID()}`)
+        try {
+          const handle = await open(probePath, 'w', 0o600)
+          await handle.close()
+          await unlink(probePath)
+        } catch (error) {
+          await unlink(probePath).catch(() => { /* best effort probe cleanup */ })
+          throw new StoreRecoveryError(
+            'ROLLBACK_PROJECTION_UNSAFE',
+            `Snapshot publish root '${publishRoot}' is not writable to clear stale current pointer '${previousCurrentPointer}': ${error instanceof Error ? error.message : String(error)}`,
+          )
+        }
+      }
+    }
+
+    // Commit staged SQLite files and snapshot current pointer atomically after every check has succeeded.
     await rename(tempOutput, options.outputSqlitePath)
     await removeWalSidecars(options.outputSqlitePath)
     if (tempIngressOutput !== undefined && options.ingressSqlitePath !== undefined) {
       await rename(tempIngressOutput, options.ingressSqlitePath)
       await removeWalSidecars(options.ingressSqlitePath)
     }
+    if (needsCurrentPointerChange) {
+      if (stagedCurrentPointerPath !== undefined) {
+        await rename(stagedCurrentPointerPath, currentPointerFile)
+        stagedCurrentPointerPath = undefined
+        currentPointerUpdated = true
+      } else if (previousCurrentPointer !== null) {
+        await unlink(currentPointerFile).catch((error: unknown) => {
+          if (!isErrnoCode(error, 'ENOENT')) throw error
+        })
+        currentPointerUpdated = true
+      }
+    }
   } catch (error) {
     await unlink(tempOutput).catch(() => { /* best effort temp cleanup */ })
     if (tempIngressOutput !== undefined) {
       await unlink(tempIngressOutput).catch(() => { /* best effort temp cleanup */ })
     }
+    if (stagedCurrentPointerPath !== undefined) {
+      await unlink(stagedCurrentPointerPath).catch(() => { /* best effort staged pointer cleanup */ })
+    }
     throw error
+  }
+
+  const snapshotReconciliation: SnapshotRollbackReconciliationSummary = {
+    publishRoot: publishRootExists ? publishRoot : null,
+    onDiskSnapshotVersions: sortedOnDiskSnapshotVersions,
+    preservedReferencedSnapshotVersions,
+    reservedRevisionIds: reservedRevisionIds.sort(),
+    reservedSnapshotVersions: sortSnapshotVersions(reservedSnapshotVersions),
+    nextAllocatedRevisionId: `rev-${maxAllocatedRevisionNumber + 1}`,
+    nextAllocatedSnapshotVersion: `v${maxAllocatedSnapshotNumber + 1}`,
+    previousCurrentPointer,
+    reconciledCurrentPointer,
+    currentPointerUpdated,
+    currentPointerPath: publishRootExists && publishRoot !== null ? join(publishRoot, 'current') : null,
+    currentPointerBackupPath,
   }
 
   const preservedRevocations: PreservedRevocationsSummary = {
@@ -1588,5 +2023,6 @@ export async function recoverStoreForBinaryRollback(options: {
     preservedRevocations,
     reconciliation,
     ...(ingressReconciliation !== undefined ? { ingressReconciliation } : {}),
+    snapshotReconciliation,
   }
 }

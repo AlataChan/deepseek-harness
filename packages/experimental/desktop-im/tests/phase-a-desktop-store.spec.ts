@@ -10,7 +10,9 @@
 
 import { execFileSync } from 'node:child_process'
 import { createHash, X509Certificate } from 'node:crypto'
-import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, realpath, rm, symlink, unlink, writeFile } from 'node:fs/promises'
+import { createServer as createHttpsServer, request as httpsRequest } from 'node:https'
+import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -109,7 +111,13 @@ async function generateCert(dir: string) {
   return { certPath, keyPath, certPem, sha256 }
 }
 
-async function createDesktopStoreFixture(manifestVersions?: readonly number[]) {
+async function createDesktopStoreFixture(
+  manifestVersions?: readonly number[],
+  options?: {
+    readonly onWebReadinessProbe?: (() => Promise<void> | void) | undefined
+    readonly observeProxyRequests?: boolean | undefined
+  },
+) {
   const root = await realpath(await mkdtemp(join(tmpdir(), 'dsh-phase-a-desktop-store-')))
   const stateDir = join(root, 'state')
   const publishRoot = join(root, 'publish')
@@ -160,7 +168,10 @@ async function createDesktopStoreFixture(manifestVersions?: readonly number[]) {
       })
       return manifestVersions !== undefined ? { ...base, manifestVersions: [...manifestVersions] } : base
     },
-    getWebReadiness: () => Promise.resolve(READY_READINESS),
+    getWebReadiness: async () => {
+      await options?.onWebReadinessProbe?.()
+      return READY_READINESS
+    },
     initialSeed: { projectCode: 'proj-desk', ingressEnabled: false },
   })
   const tlsServer = new ResidentAdminTlsServer({
@@ -170,7 +181,48 @@ async function createDesktopStoreFixture(manifestVersions?: readonly number[]) {
     keyPath: cert.keyPath,
   }, deploymentStore)
   const addr = await tlsServer.listen()
-  const endpointUrl = `https://${addr.host}:${addr.port}`
+  let endpointUrl = `https://${addr.host}:${addr.port}`
+  const observedRequests: Array<{ readonly url: string; readonly body: string }> = []
+  let proxyServer: ReturnType<typeof createHttpsServer> | undefined
+  if (options?.observeProxyRequests) {
+    proxyServer = createHttpsServer({
+      cert: await readFile(cert.certPath),
+      key: await readFile(cert.keyPath),
+      minVersion: 'TLSv1.3',
+    }, (req, res) => {
+      const chunks: Buffer[] = []
+      req.on('data', (chunk: Buffer | string) => {
+        chunks.push(typeof chunk === 'string' ? Buffer.from(chunk, 'utf8') : chunk)
+      })
+      req.on('end', () => {
+        const bodyBuf = Buffer.concat(chunks)
+        observedRequests.push({ url: req.url ?? '/', body: bodyBuf.toString('utf8') })
+        const upstream = httpsRequest({
+          host: addr.host,
+          port: addr.port,
+          method: req.method,
+          path: req.url,
+          headers: req.headers,
+          ca: cert.certPem,
+          minVersion: 'TLSv1.3',
+        }, (upRes) => {
+          res.writeHead(upRes.statusCode ?? 502, upRes.headers)
+          upRes.pipe(res)
+        })
+        upstream.on('error', () => {
+          res.writeHead(502)
+          res.end()
+        })
+        upstream.end(bodyBuf)
+      })
+    })
+    const activeProxy = proxyServer
+    await new Promise<void>((resolveListen) => {
+      activeProxy.listen(0, '127.0.0.1', () => { resolveListen() })
+    })
+    const proxyAddr = activeProxy.address() as AddressInfo
+    endpointUrl = `https://127.0.0.1:${proxyAddr.port}`
+  }
 
   const rawClient = new RemoteResidentAdminClient({
     endpointUrl,
@@ -241,6 +293,12 @@ async function createDesktopStoreFixture(manifestVersions?: readonly number[]) {
 
   cleanups.push(async () => {
     await desktopStore.close().catch(() => undefined)
+    if (proxyServer !== undefined) {
+      const closingProxy = proxyServer
+      await new Promise<void>((resolveClose) => {
+        closingProxy.close(() => { resolveClose() })
+      })
+    }
     await tlsServer.close().catch(() => undefined)
     await facility.closeAll().catch(() => undefined)
     await sqlite.close().catch(() => undefined)
@@ -249,7 +307,15 @@ async function createDesktopStoreFixture(manifestVersions?: readonly number[]) {
     await rm(root, { recursive: true, force: true }).catch(() => undefined)
   })
 
-  return { desktopStore, deploymentStore, rawClient, wsDir, adminSessionToken: completed.adminSession.sessionToken }
+  return {
+    root,
+    desktopStore,
+    deploymentStore,
+    rawClient,
+    wsDir,
+    adminSessionToken: completed.adminSession.sessionToken,
+    observedRequests,
+  }
 }
 
 describe('Phase A Desktop Host CloudPublishStore', () => {
@@ -359,5 +425,72 @@ describe('Phase A Desktop Host CloudPublishStore', () => {
     })
     expect(plain.request.status).toBe('pending')
     expect(plain.request.diffSummary.capabilityDiffs).toBeUndefined()
+  })
+
+  it('enforces zero outbound bytes before readiness checks on post-preview file mutations and pins submission to pre-verified bytes across async lookups', async () => {
+    let mutateDuringReadinessProbe = false
+    const midFlightSentinel = 'MID_FLIGHT_MUTATION_SECRET_DO_NOT_UPLOAD_7777'
+    let fixtureWsDir = ''
+    const fx = await createDesktopStoreFixture([1, 2, 3], {
+      observeProxyRequests: true,
+      onWebReadinessProbe: async () => {
+        if (mutateDuringReadinessProbe) {
+          mutateDuringReadinessProbe = false
+          await writeFile(join(fixtureWsDir, 'guidelines.md'), `# MUTATED MID-FLIGHT\n${midFlightSentinel}\n`)
+        }
+      },
+    })
+    fixtureWsDir = fx.wsDir
+    const initialGuidelines = '# Desktop Store Guidelines\n'
+    const scan = await fx.desktopStore.listWorkspaceReleaseFiles(fx.wsDir)
+    const reviewed = scan.files.flatMap(f => (
+      f.sha256 === null ? [] : [{ relativePath: f.relativePath, bytes: f.bytes, sha256: f.sha256 }]
+    ))
+    const webInput = {
+      sourceKind: 'employee' as const,
+      sourceId: EMPLOYEE.id,
+      projectCode: 'proj-desk',
+      workspaceDir: fx.wsDir,
+      selectedRelativePaths: ['guidelines.md'],
+      reviewedFiles: reviewed,
+      guidelinesFile: 'guidelines.md',
+      defaultModelRoute: ROUTE,
+      defaultModelCredentialRef: 'cred-deepseek-prod',
+      webGrants: { private: { search: true, fetch: false }, group: { search: false, fetch: false } },
+    }
+    fx.observedRequests.length = 0
+
+    // 1. Pre-call file mutation with optional webGrants enabled -> ZERO outbound HTTPS requests
+    //    (not even /v1/org/capabilities/status or /v1/admin/capabilities/readiness)!
+    await writeFile(join(fx.wsDir, 'guidelines.md'), '# MUTATED BEFORE CALL\nPRE_CALL_SECRET_8888\n')
+    await expect(fx.desktopStore.preflightRelease(webInput)).rejects.toThrow(/changed since preview/i)
+    await expect(fx.desktopStore.validateReleaseOnServer(webInput)).rejects.toThrow(/changed since preview/i)
+    await expect(fx.desktopStore.submitPublicationRequest({ ...webInput, audienceScope: 'narrow' }))
+      .rejects.toThrow(/changed since preview/i)
+    expect(fx.observedRequests).toHaveLength(0)
+
+    // 2. File replaced with symlink before call -> ZERO outbound HTTPS requests!
+    await writeFile(join(fx.root, 'outside.txt'), 'OUTSIDE_SECRET_9999\n')
+    await unlink(join(fx.wsDir, 'guidelines.md'))
+    await symlink(join(fx.root, 'outside.txt'), join(fx.wsDir, 'guidelines.md'))
+    await expect(fx.desktopStore.submitPublicationRequest({ ...webInput, audienceScope: 'narrow' }))
+      .rejects.toThrow(/missing or unreadable/i)
+    expect(fx.observedRequests).toHaveLength(0)
+
+    // 3. Restore exact reviewed bytes, then mutate disk MID-FLIGHT while /v1/org/capabilities/status is awaiting!
+    //    Submission must remain pinned to the exact pre-verified bytes and never upload the mid-flight mutation.
+    await unlink(join(fx.wsDir, 'guidelines.md'))
+    await writeFile(join(fx.wsDir, 'guidelines.md'), initialGuidelines)
+    mutateDuringReadinessProbe = true
+    const submitted = await fx.desktopStore.submitPublicationRequest({ ...webInput, audienceScope: 'narrow' })
+    expect(submitted.request.status).toBe('pending')
+    expect(submitted.request.fileDigests['guidelines.md']).toBe(reviewed[0]!.sha256)
+    expect(fx.observedRequests.some(req => req.url === '/v1/org/capabilities/status')).toBe(true)
+    const submitReq = fx.observedRequests.find(req => req.url === '/v1/org/requests/submit')
+    expect(submitReq).toBeDefined()
+    expect(submitReq!.body).not.toContain(midFlightSentinel)
+    const parsedSubmit = JSON.parse(submitReq!.body) as { files: Array<{ relativePath: string; contentBase64: string }> }
+    const uploadedText = Buffer.from(parsedSubmit.files[0]!.contentBase64, 'base64').toString('utf8')
+    expect(uploadedText).toBe(initialGuidelines)
   })
 })

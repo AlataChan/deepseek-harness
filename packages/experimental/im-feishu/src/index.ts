@@ -907,5 +907,6 @@ export {
   type PreservedRevocationsSummary,
   type RollbackReconciliationReport,
   type IngressRollbackReconciliationSummary,
+  type SnapshotRollbackReconciliationSummary,
   type BinaryRollbackRecoveryResult,
 } from './store-recovery.ts'

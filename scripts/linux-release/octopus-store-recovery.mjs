@@ -10,10 +10,11 @@
  * and restore tenant-owned permissions (`0600`) after root-run maintenance.
  */
 import { execFileSync } from 'node:child_process'
-import { existsSync } from 'node:fs'
+import { constants as fsConstants, existsSync } from 'node:fs'
 import { promises as fs } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
+import { pathToFileURL } from 'node:url'
 import {
   createCodedError,
   failWithError,
@@ -172,42 +173,219 @@ function hasUnitRow(sqlitePath, domainName) {
   }
 }
 
+const V5_ONLY_PROFILE_RE = /\b(?:DSH_WEB_SEARCH_PROBE_STATUS_PATH|webSearchProbeStatusPath)\b/
+
 /**
- * Validate a candidate target release directory before switching `/opt/octopus/current` or restoring profiles.
- * @param {string} candidateDir - Candidate release tree path.
- * @returns {Promise<string>} Canonical resolved release directory.
+ * Inspect the exact `CLOUD_DEPLOYMENT_SCHEMA_VERSION` exported by a candidate release directory
+ * using that release's own embedded Node binary.
+ * @param {string} resolvedDir - Canonical release directory path.
+ * @returns {Promise<number>} Exported schema version integer.
  */
-async function validateTargetReleaseDir(candidateDir) {
-  const resolvedDir = await fs.realpath(resolve(candidateDir)).catch(() => null)
-  if (resolvedDir === null) {
-    throw createCodedError('INVALID_RELEASE', `Target release directory '${candidateDir}' does not exist`)
+async function inspectReleaseSchemaVersion(resolvedDir) {
+  const binNode = join(resolvedDir, 'bin/node')
+  const imFeishuIndex = join(resolvedDir, 'node_modules/@deepseek-ai/dsh-experimental-im-feishu/lib/index.js')
+  try {
+    await fs.access(binNode, fsConstants.X_OK)
+  } catch {
+    throw createCodedError('INVALID_RELEASE', `Target release binary '${binNode}' is missing or not executable`)
   }
-  const st = await fs.lstat(resolvedDir)
-  if (!st.isDirectory()) {
-    throw createCodedError('INVALID_RELEASE', `Target release path '${resolvedDir}' must be a directory`)
+  const indexStat = await fs.lstat(imFeishuIndex).catch(() => null)
+  if (indexStat === null || indexStat.isSymbolicLink() || !indexStat.isFile()) {
+    throw createCodedError('INVALID_RELEASE', `Target release runtime module '${imFeishuIndex}' is missing or invalid`)
   }
-  const requiredFiles = [
-    join(resolvedDir, 'bin/node'),
-    join(resolvedDir, 'examples/profiles/tenant-a-resident/package.json'),
-    join(resolvedDir, 'examples/profiles/tenant-a-resident/cordis.patch.yml'),
-  ]
-  for (const filePath of requiredFiles) {
-    if (!existsSync(filePath)) {
-      throw createCodedError('INVALID_RELEASE', `Target release directory '${resolvedDir}' is missing '${filePath}'`)
-    }
+  let rawOut
+  try {
+    rawOut = execFileSync(
+      binNode,
+      [
+        '--input-type=module',
+        '-e',
+        'const mod = await import(process.argv[1]); process.stdout.write(JSON.stringify({ schemaVersion: mod.CLOUD_DEPLOYMENT_SCHEMA_VERSION }));',
+        pathToFileURL(imFeishuIndex).href,
+      ],
+      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 30_000 },
+    ).trim()
+  } catch (error) {
+    const detail = error && typeof error === 'object' && 'stderr' in error ? String(error.stderr ?? '').trim() : ''
+    throw createCodedError(
+      'INVALID_RELEASE',
+      `Unable to inspect schema version of target release '${resolvedDir}'${detail ? `: ${detail.split('\n')[0]}` : ''}`,
+    )
   }
-  return resolvedDir
+  let parsed
+  try {
+    parsed = JSON.parse(rawOut)
+  } catch {
+    throw createCodedError('INVALID_RELEASE', `Target release '${resolvedDir}' returned invalid schema version probe output`)
+  }
+  if (!parsed || typeof parsed.schemaVersion !== 'number' || !Number.isInteger(parsed.schemaVersion) || parsed.schemaVersion < 1) {
+    throw createCodedError('INVALID_RELEASE', `Target release '${resolvedDir}' does not export a valid CLOUD_DEPLOYMENT_SCHEMA_VERSION`)
+  }
+  return parsed.schemaVersion
 }
 
 /**
- * Coherently reconcile Linux host rollback state after SQLite restoration:
- * optionally switch `/opt/octopus/current`, restore legacy resident/ingress profiles from the
- * target release tree without clobbering user data, quarantine & remove v5-only systemd
- * drop-ins (`85-octopus-web-search.conf`) incompatible with v4, and reload systemd.
+ * Validate a candidate target release directory and verify its exact schema version and profile
+ * compatibility BEFORE making any storage, profile, systemd drop-in, or symlink change.
+ * @param {string} candidateDir - Candidate release tree path.
+ * @param {number} targetSchemaVersion - Requested rollback target schema version.
+ * @param {string} sourceLabel - Human-readable label for diagnostics.
+ * @returns {Promise<{ resolvedDir: string, schemaVersion: number }>} Validated canonical release identity.
+ */
+async function validateTargetReleaseDir(candidateDir, targetSchemaVersion, sourceLabel) {
+  const resolvedDir = await fs.realpath(resolve(candidateDir)).catch(() => null)
+  if (resolvedDir === null) {
+    throw createCodedError(
+      'INVALID_RELEASE',
+      `${sourceLabel} '${candidateDir}' does not exist. No storage, profile, systemd, or symlink changes were made.`,
+    )
+  }
+  const st = await fs.lstat(resolvedDir)
+  if (!st.isDirectory()) {
+    throw createCodedError(
+      'INVALID_RELEASE',
+      `${sourceLabel} '${resolvedDir}' must be a directory. No storage, profile, systemd, or symlink changes were made.`,
+    )
+  }
+  const pkgPath = join(resolvedDir, 'examples/profiles/tenant-a-resident/package.json')
+  const patchPath = join(resolvedDir, 'examples/profiles/tenant-a-resident/cordis.patch.yml')
+  const requiredRegularFiles = [pkgPath, patchPath]
+  for (const filePath of requiredRegularFiles) {
+    const fileStat = await fs.lstat(filePath).catch(() => null)
+    if (fileStat === null || fileStat.isSymbolicLink() || !fileStat.isFile()) {
+      throw createCodedError(
+        'INVALID_RELEASE',
+        `${sourceLabel} '${resolvedDir}' is missing a regular file at '${filePath}'. No storage, profile, systemd, or symlink changes were made.`,
+      )
+    }
+  }
+  const observedSchemaVersion = await inspectReleaseSchemaVersion(resolvedDir)
+  if (observedSchemaVersion !== targetSchemaVersion) {
+    throw createCodedError(
+      'TARGET_RELEASE_INCOMPATIBLE',
+      `${sourceLabel} '${resolvedDir}' implements cloud deployment schema v${observedSchemaVersion}, incompatible with --target-schema-version ${targetSchemaVersion}. No storage, profile, systemd, or symlink changes were made. Pass --target-release-dir /opt/octopus/releases/<matching-v${targetSchemaVersion}-release> or switch /opt/octopus/current to the target v${targetSchemaVersion} release first, then retry.`,
+    )
+  }
+  if (targetSchemaVersion < 5) {
+    const patchText = await fs.readFile(patchPath, 'utf8')
+    if (V5_ONLY_PROFILE_RE.test(patchText)) {
+      throw createCodedError(
+        'TARGET_RELEASE_INCOMPATIBLE',
+        `${sourceLabel} '${resolvedDir}' contains a v5-only resident profile (DSH_WEB_SEARCH_PROBE_STATUS_PATH / webSearchProbeStatusPath), incompatible with --target-schema-version ${targetSchemaVersion}. No storage, profile, systemd, or symlink changes were made.`,
+      )
+    }
+  }
+  return { resolvedDir, schemaVersion: observedSchemaVersion }
+}
+
+/**
+ * Pre-flight validate the exact rollback target release identity and Linux host target paths
+ * BEFORE performing any SQLite, ingress, snapshot, profile, drop-in, or symlink mutation.
  * @param {{
  *   installRoot: string
  *   detectedSlug: string | undefined
- *   explicitTargetReleaseDir: string | undefined
+ *   explicitTargetReleaseRaw: string | undefined
+ *   targetSchemaVersion: number
+ *   skipHostReconcile: boolean
+ *   requireStoppedUnit: string | undefined
+ * }} input - Pre-flight validation parameters.
+ * @returns {Promise<{ targetReleaseDir: string, observedSchemaVersion: number, switchCurrentSymlink: boolean } | undefined>}
+ */
+async function preflightHostRollbackPlan(input) {
+  if (input.skipHostReconcile) {
+    if (input.explicitTargetReleaseRaw !== undefined) {
+      await validateTargetReleaseDir(input.explicitTargetReleaseRaw, input.targetSchemaVersion, 'Explicit --target-release-dir')
+    }
+    return undefined
+  }
+
+  let validated
+  let switchCurrentSymlink = false
+  if (input.explicitTargetReleaseRaw !== undefined) {
+    validated = await validateTargetReleaseDir(
+      input.explicitTargetReleaseRaw,
+      input.targetSchemaVersion,
+      'Explicit --target-release-dir',
+    )
+    switchCurrentSymlink = true
+  } else if (process.platform === 'linux' && input.detectedSlug !== undefined) {
+    const currentPath = join(input.installRoot, 'current')
+    if (!existsSync(currentPath)) {
+      throw createCodedError(
+        'TARGET_RELEASE_INCOMPATIBLE',
+        `Active release link '${currentPath}' does not exist and --target-release-dir was omitted. No storage, profile, systemd, or symlink changes were made. Pass --target-release-dir /opt/octopus/releases/<matching-v${input.targetSchemaVersion}-release> or switch '${currentPath}' to the target v${input.targetSchemaVersion} release first, then retry.`,
+      )
+    }
+    validated = await validateTargetReleaseDir(
+      currentPath,
+      input.targetSchemaVersion,
+      `Active release link '${currentPath}'`,
+    )
+  }
+
+  if (process.platform === 'linux') {
+    if (input.detectedSlug !== undefined && validated !== undefined) {
+      const tenantBase = `/var/lib/dsh-im/${input.detectedSlug}`
+      const tenantProfileDir = join(tenantBase, 'home/profiles/tenant-a-resident')
+      if (existsSync(tenantProfileDir)) {
+        await assertNoSymlinks([
+          tenantBase,
+          join(tenantBase, 'home'),
+          join(tenantBase, 'home/profiles'),
+          tenantProfileDir,
+          join(tenantProfileDir, 'package.json'),
+          join(tenantProfileDir, 'cordis.patch.yml'),
+        ])
+      }
+      const ingressProfileDir = '/var/lib/dsh-im/ingress/home/profiles/im-ingress'
+      const ingressSrcDir = join(validated.resolvedDir, 'examples/profiles/ingress')
+      if (existsSync(ingressProfileDir) && existsSync(join(ingressSrcDir, 'cordis.patch.yml'))) {
+        await assertNoSymlinks([
+          '/var/lib/dsh-im/ingress',
+          '/var/lib/dsh-im/ingress/home',
+          '/var/lib/dsh-im/ingress/home/profiles',
+          ingressProfileDir,
+          join(ingressProfileDir, 'package.json'),
+          join(ingressProfileDir, 'cordis.patch.yml'),
+        ])
+      }
+    }
+    if (input.targetSchemaVersion < 5) {
+      const unitName = input.requireStoppedUnit
+        ?? (input.detectedSlug !== undefined ? `dsh-im-${input.detectedSlug}-resident.service` : undefined)
+      if (unitName !== undefined && UNIT_NAME_RE.test(unitName)) {
+        const dropInPath = `/etc/systemd/system/${unitName}.d/${WEB_SEARCH_DROPIN_NAME}`
+        if (existsSync(dropInPath)) {
+          const st = await fs.lstat(dropInPath)
+          if (st.isSymbolicLink() || !st.isFile() || st.uid !== 0 || (st.mode & 0o022) !== 0) {
+            throw createCodedError(
+              'UNSAFE_PATH',
+              `Refusing to quarantine untrusted systemd drop-in '${dropInPath}'. No storage, profile, systemd, or symlink changes were made.`,
+            )
+          }
+        }
+      }
+    }
+  }
+
+  return validated !== undefined
+    ? {
+        targetReleaseDir: validated.resolvedDir,
+        observedSchemaVersion: validated.schemaVersion,
+        switchCurrentSymlink,
+      }
+    : undefined
+}
+
+/**
+ * Coherently reconcile Linux host rollback state after SQLite restoration using the pre-validated
+ * target release identity: restore legacy resident/ingress profiles without clobbering user data,
+ * quarantine & remove v5-only systemd drop-ins (`85-octopus-web-search.conf`), reload systemd,
+ * and atomically update `/opt/octopus/current` when `--target-release-dir` was supplied.
+ * @param {{
+ *   installRoot: string
+ *   detectedSlug: string | undefined
+ *   plan: { targetReleaseDir: string, observedSchemaVersion: number, switchCurrentSymlink: boolean } | undefined
  *   targetSchemaVersion: number
  *   backupDir: string
  *   owner: string | undefined
@@ -217,19 +395,8 @@ async function validateTargetReleaseDir(candidateDir) {
  */
 async function reconcileHostRollbackState(input) {
   if (process.platform !== 'linux') return undefined
-  let profileSourceReleaseDir = input.explicitTargetReleaseDir
+  const profileSourceReleaseDir = input.plan?.targetReleaseDir
   let switchedCurrentSymlink = false
-
-  if (profileSourceReleaseDir !== undefined) {
-    await atomicSymlink(profileSourceReleaseDir, join(input.installRoot, 'current'))
-    switchedCurrentSymlink = true
-  } else {
-    const currentPath = join(input.installRoot, 'current')
-    if (existsSync(join(currentPath, 'examples/profiles/tenant-a-resident/cordis.patch.yml'))) {
-      profileSourceReleaseDir = await fs.realpath(currentPath)
-    }
-  }
-
   let residentProfileRestored = false
   let ingressProfileRestored = false
   const removedSystemdDropIns = []
@@ -301,8 +468,14 @@ async function reconcileHostRollbackState(input) {
     }
   }
 
+  if (input.plan?.switchCurrentSymlink === true && profileSourceReleaseDir !== undefined) {
+    await atomicSymlink(profileSourceReleaseDir, join(input.installRoot, 'current'))
+    switchedCurrentSymlink = true
+  }
+
   return {
     targetReleaseDir: profileSourceReleaseDir ?? null,
+    targetReleaseSchemaVersion: input.plan?.observedSchemaVersion ?? null,
     switchedCurrentSymlink,
     residentProfileRestored,
     ingressProfileRestored,
@@ -369,6 +542,8 @@ async function main() {
     const explicitIngressOwner = optionalStringFlag(flags, 'ingress-owner')
     const explicitIngressUnit = optionalStringFlag(flags, 'require-stopped-ingress-unit')
     const explicitTargetReleaseRaw = optionalStringFlag(flags, 'target-release-dir')
+    const explicitPublishRootRaw = optionalStringFlag(flags, 'publish-root')
+    const publishRoot = explicitPublishRootRaw !== undefined ? resolve(explicitPublishRootRaw) : undefined
 
     const tenantMatch = process.platform === 'linux' ? LINUX_TENANT_SQLITE_RE.exec(outputSqlitePath) : null
     const detectedSlug = tenantMatch?.[1]
@@ -393,9 +568,15 @@ async function main() {
     assertUnitStoppedIfRequested(requireStoppedUnit)
     assertUnitStoppedIfRequested(effectiveIngressUnit)
 
-    const validatedTargetReleaseDir = explicitTargetReleaseRaw !== undefined
-      ? await validateTargetReleaseDir(explicitTargetReleaseRaw)
-      : undefined
+    // Validate the exact legacy target release identity and host paths BEFORE any mutation.
+    const hostRollbackPlan = await preflightHostRollbackPlan({
+      installRoot,
+      detectedSlug,
+      explicitTargetReleaseRaw,
+      targetSchemaVersion,
+      skipHostReconcile,
+      requireStoppedUnit,
+    })
 
     const result = await recovery.recoverStoreForBinaryRollback({
       backupDir,
@@ -404,8 +585,13 @@ async function main() {
       targetSchemaVersion,
       domainName,
       ...(ingressSqlitePath !== undefined ? { ingressSqlitePath } : {}),
+      ...(publishRoot !== undefined ? { publishRoot } : {}),
     })
-    await restoreStorePermissions(outputSqlitePath, owner, [result.carryForwardLedgerPath])
+    const extraTenantFiles = [result.carryForwardLedgerPath]
+    if (result.snapshotReconciliation?.currentPointerUpdated && result.snapshotReconciliation.currentPointerPath) {
+      extraTenantFiles.push(result.snapshotReconciliation.currentPointerPath)
+    }
+    await restoreStorePermissions(outputSqlitePath, owner, extraTenantFiles)
     if (ingressSqlitePath !== undefined) {
       await restoreStorePermissions(ingressSqlitePath, ingressOwner)
     }
@@ -415,7 +601,7 @@ async function main() {
       : await reconcileHostRollbackState({
           installRoot,
           detectedSlug,
-          explicitTargetReleaseDir: validatedTargetReleaseDir,
+          plan: hostRollbackPlan,
           targetSchemaVersion,
           backupDir,
           owner,

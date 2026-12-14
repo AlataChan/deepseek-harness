@@ -1657,6 +1657,8 @@ export interface DeriveCloudReleaseInput {
   readonly webGrants?: CloudSeatWebGrants | undefined
   /** Optional live Linux web provider readiness snapshot used during preflight validation. */
   readonly webReadiness?: CloudWebReadinessSnapshot | undefined
+  /** Optional pre-verified immutable file payloads read prior to async network lookups. */
+  readonly preVerifiedFiles?: ReadonlyMap<string, Buffer> | undefined
   readonly inventory: LinuxCapabilityInventory
   readonly enforceProvisionedCredentialRefs?: boolean | undefined
 }
@@ -1749,6 +1751,40 @@ export async function deriveCloudReleaseFromLocalAuthoring(
       continue
     }
     seenSelected.add(relPath)
+    if (input.preVerifiedFiles !== undefined) {
+      const preVerified = input.preVerifiedFiles.get(relPath)
+      if (preVerified === undefined) {
+        fileIssues.push({
+          severity: 'error',
+          code: 'FILE_UNREADABLE',
+          field: 'files',
+          dependency: relPath,
+          message: `Selected file '${relPath}' is missing from pre-verified upload bytes`,
+          remediation: 'Rescan and review the selected workspace files before submitting.',
+        })
+        continue
+      }
+      const immutableBuffer = Buffer.from(preVerified)
+      if (immutableBuffer.byteLength > input.inventory.limits.maxFileBytes) {
+        fileIssues.push({
+          severity: 'error',
+          code: 'FILE_SIZE_EXCEEDED',
+          field: 'files',
+          dependency: relPath,
+          message: `Selected file '${relPath}' (${immutableBuffer.byteLength} bytes) exceeds limit (${input.inventory.limits.maxFileBytes} bytes)`,
+          remediation: 'Trim or exclude oversized files before publishing.',
+        })
+        continue
+      }
+      files.set(relPath, immutableBuffer)
+      fileEntries.push({
+        relativePath: relPath,
+        bytes: immutableBuffer.byteLength,
+        sha256: createHash('sha256').update(immutableBuffer).digest('hex'),
+        groupReadable: groupReadableSet.has(relPath),
+      })
+      continue
+    }
     if (canonicalWorkspace === undefined) continue
 
     const readResult = await readSafeWorkspaceFile(canonicalWorkspace, relPath, input.inventory.limits.maxFileBytes)

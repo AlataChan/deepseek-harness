@@ -7,7 +7,7 @@
  */
 
 import { createHash, randomBytes, randomInt, randomUUID, timingSafeEqual } from 'node:crypto'
-import { lstat, mkdir, open, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises'
+import { lstat, mkdir, open, readdir, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { z } from 'zod'
 import { defineDomain, domainTable, type Domain, type KvTable } from '@deepseek-ai/dsh-storage-domain'
@@ -8410,6 +8410,17 @@ export class CloudDeploymentStore implements AdminControlHandler {
       }
     } catch {
       // No existing current pointer yet; start at v1.
+    }
+    try {
+      const entries = await readdir(join(this.publishRoot, 'versions'))
+      for (const entry of entries) {
+        if (/^v[1-9]\d*$/.test(entry)) {
+          const n = Number(entry.slice(1))
+          if (n > max) max = n
+        }
+      }
+    } catch {
+      // Versions directory does not exist yet; start from revision/current state.
     }
     return `v${max + 1}`
   }

@@ -1046,16 +1046,30 @@ export class CloudPublishStore {
 
     const liveInventory = this.state.lastCapabilities
     const effectiveTenantId = input.tenantId ?? liveInventory?.tenantId ?? this.state.tenantId ?? 'local-preflight'
-    if (input.sourceKind !== 'employee' && input.webGrants !== undefined && seatRequestsOptionalWebGrants({ webGrants: input.webGrants })) {
+    const requestsOptionalWebGrants = input.webGrants !== undefined
+      && seatRequestsOptionalWebGrants({ webGrants: input.webGrants })
+    if (input.sourceKind !== 'employee' && requestsOptionalWebGrants) {
       throw new RemoteError(
         'desktopIm/cloud-invalid-input',
         'Optional public web capabilities are only supported on reviewed single-employee publications',
         {},
       )
     }
+
+    // Read and verify reviewedFiles against on-disk regular-file bytes & SHA-256 digests BEFORE
+    // issuing any outbound HTTPS capability-status or readiness request, and freeze the verified
+    // buffers so subsequent async network round-trips cannot expose a post-review disk mutation.
+    const preVerifiedFiles = input.reviewedFiles !== undefined
+      ? await readAndVerifyReviewedFilesOnDisk(
+        workspaceCanonical,
+        input.selectedRelativePaths,
+        input.reviewedFiles,
+      )
+      : undefined
+
     let liveWebReadiness: CloudWebReadinessSnapshot | undefined
     let liveDisabledCapabilities: readonly CapabilityDisableState[] = []
-    if (this.state.endpointUrl !== undefined) {
+    if (requestsOptionalWebGrants && this.state.endpointUrl !== undefined) {
       const capabilityStatus = await this.fetchLiveCapabilityStatusLocked().catch(() => null)
       if (capabilityStatus !== null) {
         liveWebReadiness = capabilityStatus.webReadiness
@@ -1115,6 +1129,7 @@ export class CloudPublishStore {
         ...(input.webGrants !== undefined ? { webGrants: input.webGrants } : {}),
         ...(liveWebReadiness !== undefined ? { webReadiness: liveWebReadiness } : {}),
         ...(liveDisabledCapabilities.length > 0 ? { disabledCapabilities: liveDisabledCapabilities } : {}),
+        ...(preVerifiedFiles !== undefined ? { preVerifiedFiles } : {}),
         ...(input.seatOverrides !== undefined ? { seatOverrides: input.seatOverrides } : {}),
         ...(normalizedAudience !== undefined ? { desiredAudience: normalizedAudience } : {}),
         inventory,
@@ -1145,6 +1160,7 @@ export class CloudPublishStore {
       defaultModelCredentialRef: input.defaultModelCredentialRef,
       ...(input.extraRequiredSkills !== undefined ? { extraRequiredSkills: input.extraRequiredSkills } : {}),
       ...(input.stripLocalOnlyCapabilities !== undefined ? { stripLocalOnlyCapabilities: input.stripLocalOnlyCapabilities } : {}),
+      ...(preVerifiedFiles !== undefined ? { preVerifiedFiles } : {}),
       ...(input.seatOverrides !== undefined ? { seatOverrides: input.seatOverrides } : {}),
       ...(normalizedAudience !== undefined ? { desiredAudience: normalizedAudience } : {}),
       inventory,
@@ -2280,6 +2296,81 @@ function indexReviewedFileEvidence(
     }
   }
   return reviewedByPath
+}
+
+async function readAndVerifyReviewedFilesOnDisk(
+  workspaceCanonical: string,
+  selectedRelativePaths: readonly string[],
+  reviewedFiles: readonly CloudReviewedFileEvidence[],
+): Promise<ReadonlyMap<string, Buffer>> {
+  const reviewedByPath = indexReviewedFileEvidence(selectedRelativePaths, reviewedFiles)
+  const verified = new Map<string, Buffer>()
+  for (const [relPath, expected] of reviewedByPath.entries()) {
+    const segments = relPath.split('/')
+    let cursor = workspaceCanonical
+    for (let i = 0; i < segments.length; i += 1) {
+      const segment = segments[i]
+      if (segment === undefined) continue
+      cursor = join(cursor, segment)
+      let info
+      try {
+        info = await lstat(cursor)
+      } catch {
+        throw new RemoteError(
+          'desktopIm/cloud-reviewed-files-mismatch',
+          `Reviewed file '${relPath}' is missing or unreadable in the workspace; rescan and review before submitting`,
+          {},
+        )
+      }
+      if (info.isSymbolicLink() || (i === segments.length - 1 && !info.isFile())) {
+        throw new RemoteError(
+          'desktopIm/cloud-reviewed-files-mismatch',
+          `Reviewed file '${relPath}' is missing or unreadable in the workspace; rescan and review before submitting`,
+          {},
+        )
+      }
+    }
+    let resolvedFile: string
+    try {
+      resolvedFile = await realpath(cursor)
+    } catch {
+      throw new RemoteError(
+        'desktopIm/cloud-reviewed-files-mismatch',
+        `Reviewed file '${relPath}' is missing or unreadable in the workspace; rescan and review before submitting`,
+        {},
+      )
+    }
+    const rel = relative(workspaceCanonical, resolvedFile)
+    if (rel === '' || rel.startsWith(`..${sep}`) || rel === '..' || isAbsolute(rel)) {
+      throw new RemoteError(
+        'desktopIm/cloud-reviewed-files-mismatch',
+        `Reviewed file '${relPath}' is missing or unreadable in the workspace; rescan and review before submitting`,
+        {},
+      )
+    }
+    let rawBuffer: Buffer
+    try {
+      rawBuffer = await readFile(resolvedFile)
+    } catch {
+      throw new RemoteError(
+        'desktopIm/cloud-reviewed-files-mismatch',
+        `Reviewed file '${relPath}' is missing or unreadable in the workspace; rescan and review before submitting`,
+        {},
+      )
+    }
+    const immutableBuffer = Buffer.from(rawBuffer)
+    const actualBytes = immutableBuffer.byteLength
+    const actualSha256 = createHash('sha256').update(immutableBuffer).digest('hex')
+    if (actualBytes !== expected.bytes || actualSha256 !== expected.sha256) {
+      throw new RemoteError(
+        'desktopIm/cloud-reviewed-files-mismatch',
+        `Reviewed file '${relPath}' changed since preview (expected ${expected.bytes} bytes / ${expected.sha256.slice(0, 12)}, current ${actualBytes} bytes / ${actualSha256.slice(0, 12)}); rescan and review before submitting`,
+        {},
+      )
+    }
+    verified.set(relPath, immutableBuffer)
+  }
+  return verified
 }
 
 function verifyReviewedFilesAgainstDerivedPayload(
