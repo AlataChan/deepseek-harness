@@ -57,6 +57,7 @@ import {
   CloudDeploymentStore,
   cloudDeploymentDomainSpec,
 } from './cloud-deployment-store.ts'
+import { ensureCloudDeploymentStoreUpgraded } from './store-recovery.ts'
 import { SharedEmployeeChat, sharedChatDomain, sharedChatLimitsSchema } from './shared-employee-chat.ts'
 import { AdminControlIpcServer } from './admin-register.ts'
 import {
@@ -478,7 +479,14 @@ export async function apply(ctx: Context, rawConfig: RuntimePluginRawConfig): Pr
   ctx.effect(() => cleanup, 'IM tenant ownership')
 
   try {
-    sqlite = new SqliteStorageBackend({ path: join(config.stateDirectory, 'tenant-runtime.sqlite'), journalMode: 'wal' })
+    const sqlitePath = join(config.stateDirectory, 'tenant-runtime.sqlite')
+    if (config.adminTls !== undefined) {
+      await ensureCloudDeploymentStoreUpgraded({
+        sqlitePath,
+        backupParentDir: join(config.stateDirectory, 'backups'),
+      })
+    }
+    sqlite = new SqliteStorageBackend({ path: sqlitePath, journalMode: 'wal' })
     const backendKey = `sqlite:im-tenant:${config.tenantId}`
     unregisterBackend = ctx.storage.backend.register(backendKey, sqlite)
     const facility = new DomainFacility(ctx, { backend: backendKey, routes: {} })
@@ -752,6 +760,7 @@ export async function apply(ctx: Context, rawConfig: RuntimePluginRawConfig): Pr
                 ...(webReadiness !== undefined ? { groupWebGrantsSupported: webReadiness.groupWebGrantsSupported } : {}),
               })
               if (!liveEffective.effectiveWebCapabilities.includes(capability)) {
+                const masked = liveEffective.maskedWebCapabilities.includes(capability)
                 await liveDeploymentStore.recordWebDispatchOutcome({
                   deliveryKey: pinned.deliveryKey,
                   taskId: pinned.taskId,
@@ -762,11 +771,22 @@ export async function apply(ctx: Context, rawConfig: RuntimePluginRawConfig): Pr
                   audience: pinned.audience,
                   capability,
                   outcome: 'denied',
-                  reasonCode: liveEffective.maskedWebCapabilities.includes(capability)
+                  reasonCode: masked
                     ? 'CAPABILITY_DISABLED'
                     : 'CAPABILITY_NOT_GRANTED',
                   destination: pinned.destination,
                 })
+                if (masked) {
+                  const contributedCheck = await liveDeploymentStore.recheckContributedWebCapabilitiesForDelivery({
+                    deliveryKey: pinned.deliveryKey,
+                    revisionId: pinned.revisionId,
+                    employeeId: pinned.employeeId,
+                    audience: pinned.audience,
+                  })
+                  if (!contributedCheck.allowed && pinned.webPermit !== undefined) {
+                    pinned.webPermit.revokedDuringExecution = true
+                  }
+                }
                 return {
                   kind: 'deny',
                   reason: `Tool '${exec.name}' is no longer authorized for employee '${pinned.employeeId}' (${pinned.audience})`,

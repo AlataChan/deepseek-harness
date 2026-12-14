@@ -114,6 +114,7 @@ async function main() {
     ], 300_000)
 
     await fs.access(join(releaseDir, 'node_modules/@deepseek-ai/dsh-experimental-im-feishu/lib/admin-register.js'))
+    await fs.access(join(releaseDir, 'node_modules/@deepseek-ai/dsh-experimental-im-feishu/lib/store-recovery.js'))
 
     // 2. Compile matching Linux native binaries inside the pinned Linux image.
     const priorBundle = optionalStringFlag(flags, 'reuse-signed-platform')
@@ -207,6 +208,7 @@ async function main() {
       'octopus-first-admin.mjs',
       'octopus-ssh-deploy.mjs',
       'octopus-linux-install.mjs',
+      'octopus-store-recovery.mjs',
       'octopus-ssh-deploy-bootstrap.sh',
       'octopus-server-init.sh',
     ]

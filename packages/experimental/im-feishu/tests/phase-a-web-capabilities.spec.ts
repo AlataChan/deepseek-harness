@@ -15,7 +15,7 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { execFile as execFileCb } from 'node:child_process'
 import { createServer as createHttpServer } from 'node:http'
-import { chmod, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises'
+import { chmod, mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
@@ -58,6 +58,7 @@ import {
   createVerifiedStoreBackup,
   deriveCloudReleaseFromLocalAuthoring,
   encodeIngressDeliveryKey,
+  ensureCloudDeploymentStoreUpgraded,
   generateDeviceKeyPair,
   ingressDeploymentRouteDomainSpec,
   initAdminRegister,
@@ -1729,5 +1730,794 @@ describe('Phase A: Live runtime web adapter, provider spies, audience isolation,
       },
     })).rejects.toThrow()
     expect(fetchSpy).toHaveBeenCalledTimes(1)
+  }, 60_000)
+})
+
+describe('Phase A: Post-provider-completion capability recheck across reply-ready, queued/outbox, restart, allowed, and uncoupled controls', () => {
+  it('suppresses revoked deliveries in reply-ready and queued/outbox windows across restart while preserving allowed and uncoupled controls', async () => {
+    const root = await makeTempDir('pa-pd-')
+    const stateDir = join(root, 'state')
+    const sessionsDir = join(root, 'sessions')
+    const cwdDir = join(root, 'cwd')
+    const empWs = join(root, 'emp-ws')
+    const socketPath = join(root, 't.sock')
+    const routeSocketPath = join(root, 'r.sock')
+    const registerPath = join(root, 'admin-register.json')
+    await Promise.all([
+      mkdir(stateDir, { recursive: true, mode: 0o700 }),
+      mkdir(sessionsDir, { recursive: true, mode: 0o700 }),
+      mkdir(cwdDir, { recursive: true, mode: 0o700 }),
+      mkdir(empWs, { recursive: true, mode: 0o700 }),
+    ])
+    await chmod(stateDir, 0o700)
+    await chmod(cwdDir, 0o700)
+    await writeFile(join(empWs, 'guidelines.md'), '# Guidelines\nCite verified public sources.\n')
+    const cert = await generateSelfSignedCert(root)
+    await initAdminRegister({
+      registerPath,
+      tenantId: 'tenant-post',
+      organizationName: 'Post Recheck Org',
+      firstAdmin: {
+        memberId: 'admin-1',
+        displayName: 'Admin One',
+        sshPrincipal: 'admin-1@host',
+        authorizedProjects: ['proj-a'],
+      },
+      hostActor: 'root',
+    })
+
+    // Shared durable ingress route coordinator across resident restarts.
+    const routeCtx = new Context()
+    await routeCtx.plugin(Storage)
+    const routeSqlite = new SqliteStorageBackend({ path: join(root, 'ingress-routes.sqlite'), journalMode: 'wal' })
+    const unregRoute = routeCtx.storage.backend.register('sqlite:post-route', routeSqlite)
+    const routeFacility = new DomainFacility(routeCtx, { backend: 'sqlite:post-route', routes: {} })
+    const routeStore = new IngressDeploymentRouteStore(await routeFacility.open(ingressDeploymentRouteDomainSpec))
+    await routeStore.ensureTenantSeed({ tenantId: 'tenant-post', revisionId: 'rev-0', ingressEnabled: false })
+    const routeServer = new IngressRouteIpcServer(routeSocketPath, 'tenant-post', routeStore)
+    await routeServer.listen()
+    cleanups.push(async () => {
+      await routeServer.close().catch(() => undefined)
+      await routeFacility.closeAll().catch(() => undefined)
+      await routeSqlite.close().catch(() => undefined)
+      unregRoute()
+      await routeCtx.fiber.dispose().catch(() => undefined)
+    })
+
+    type TurnPlan = (
+      turn: number,
+    ) => Promise<
+      | { readonly kind: 'tool'; readonly id: string; readonly name: string; readonly args: Record<string, unknown> }
+      | { readonly kind: 'text'; readonly text: string }
+    >
+    let activePlan: TurnPlan = async () => ({ kind: 'text', text: 'ok' })
+
+    class PostRecheckLlmAdapter extends LlmAdapter {
+      override async *stream(config: GenerateOptions): AsyncIterable<StreamChunk> {
+        const turn = config.messages.filter(m => m.role === 'assistant').length
+        const step = await activePlan(turn)
+        if (step.kind === 'tool') {
+          const id = ToolCallId(step.id)
+          const argJson = JSON.stringify(step.args)
+          yield { type: 'block-start', index: 0, blockType: 'tool-call' }
+          yield { type: 'tool-call-delta', index: 0, id, name: step.name, argumentsDelta: argJson }
+          yield { type: 'block-end', index: 0, block: { type: 'tool-call', id, name: step.name, arguments: argJson } }
+          yield { type: 'finish', reason: { kind: 'tool-calls' } }
+          return
+        }
+        yield { type: 'block-start', index: 0, blockType: 'text' }
+        yield { type: 'text-delta', index: 0, text: step.text }
+        yield { type: 'block-end', index: 0, block: { type: 'text', text: step.text } }
+        yield { type: 'finish', reason: { kind: 'stop' } }
+      }
+    }
+
+    const searchSpy = vi.fn(async (req: { readonly query: string }) => ({
+      sources: [{ url: 'https://example.org/synthetic-source', title: `Hit: ${req.query}`, snippet: 'Synthetic snippet' }],
+      truncated: false,
+    }))
+    const fetchSpy = vi.fn(async (req: { readonly url: string }) => ({
+      url: req.url,
+      statusCode: 200,
+      body: { kind: 'text' as const, content: 'Synthetic page text' },
+      truncated: false,
+    }))
+
+    interface BootedResident {
+      readonly ctx: Context
+      readonly store: CloudDeploymentStore
+      readonly client: RemoteResidentAdminClient
+      readonly ipc: TenantIpcClient
+      readonly dispose: () => Promise<void>
+    }
+
+    const bootResident = async (): Promise<BootedResident> => {
+      const ctx = new Context()
+      await mountAgentLoopTestDependencies(ctx)
+      for (const toolName of ['ask_user_question', 'read', 'write', 'edit'] as const) {
+        if (ctx.tools.get(toolName) === undefined) {
+          ctx.tools.register(defineTool({
+            name: toolName,
+            description: `stub ${toolName}`,
+            parameters: { path: { type: 'string', description: 'path' } },
+            output: { schema: { type: 'string' }, render: (_args, val) => [{ type: 'text', text: val }] },
+            execute: () => Promise.resolve('OK'),
+          }))
+        }
+      }
+      ctx.llm.registerAdapter(['deepseek-official'], new PostRecheckLlmAdapter())
+      await ctx.plugin(JsonlSessionPersistence, { root: sessionsDir, compression: 'none' })
+      await ctx.plugin(AgentLoop, { agents: [] })
+      await ctx.plugin(Storage)
+      await ctx.plugin(WebRuntime, { searchProvider: 'deepseek-search-api', fetchProvider: 'http' })
+      await ctx.plugin(toolWeb, { search: true, fetch: true, searchMaxQueries: 1 })
+      ctx.web.registerSearchProvider({
+        id: 'deepseek-search-api',
+        available: () => true,
+        inspectReadiness: () => ({
+          configured: true,
+          credentialRequired: true,
+          credentialPresent: true,
+          credentialRef: 'DEEPSEEK_WEB_SEARCH_API_KEY',
+        }),
+        search: searchSpy,
+      })
+      ctx.web.registerFetchProvider({
+        id: 'http',
+        available: () => true,
+        inspectReadiness: () => ({ configured: true, credentialRequired: false, credentialPresent: true }),
+        fetch: fetchSpy,
+      })
+      await ctx.plugin(runtimePlugin, {
+        tenantId: 'tenant-post',
+        workspaceId: 'ws-a',
+        operatorIds: ['op-1'],
+        stateDirectory: stateDir,
+        cwd: cwdDir,
+        useSystemdStdio: false,
+        socketPath,
+        resident: true,
+        modelSelection: ROUTE,
+        adminTls: {
+          host: '127.0.0.1',
+          port: 0,
+          certPath: cert.certPath,
+          keyPath: cert.keyPath,
+          adminRegisterPath: registerPath,
+          enforceRegisterPermissions: false,
+          organizationName: 'Post Recheck Org',
+          authorizedProjects: ['proj-a'],
+          provisionedModelCredentialRefs: ['cred-1'],
+          ingressRouteSocketPath: routeSocketPath,
+        },
+      })
+      const store = ctx.get('imCloudDeployment') as CloudDeploymentStore
+      const addr = ctx.get('imAdminTlsAddress') as { readonly host: string; readonly port: number }
+      const client = new RemoteResidentAdminClient({
+        endpointUrl: `https://127.0.0.1:${addr.port}`,
+        caCertPem: cert.certPem,
+        serverCertSha256: cert.sha256,
+      })
+      const ipc = new TenantIpcClient({
+        ingressId: 'ingress-post',
+        socketPath,
+        targetTenantId: 'tenant-post',
+        workspaceId: 'ws-a',
+      })
+      await ipc.connect()
+      const dispose = async () => {
+        await ipc.close().catch(() => undefined)
+        await ctx.fiber.dispose().catch(() => undefined)
+      }
+      return { ctx, store, client, ipc, dispose }
+    }
+
+    let resident = await bootResident()
+    cleanups.push(() => resident.dispose())
+
+    // Enroll first admin & approve/activate an employee with both search + fetch enabled for private audience.
+    const adminKeys = generateDeviceKeyPair()
+    const begun = await resident.client.beginFirstAdminEnrollment({
+      memberId: 'admin-1',
+      deviceLabel: 'Admin Mac',
+      publicKeyPem: adminKeys.publicKeyPem,
+    })
+    await resident.store.verifySshChallenge({
+      tenantId: 'tenant-post',
+      challengeId: begun.challengeId,
+      nonce: begun.nonce,
+      memberId: 'admin-1',
+      deviceId: begun.deviceId,
+      publicKeyFingerprint: adminKeys.publicKeyFingerprint,
+      verifiedSshPrincipal: 'admin-1@host',
+      sshKeyKind: 'admin_personal',
+    })
+    const firstAdmin = await resident.client.completeFirstAdminEnrollment({
+      enrollmentId: begun.enrollmentId,
+      challengeId: begun.challengeId,
+      signatureBase64: signDeviceProof(adminKeys.privateKeyPem, begun.proofChallenge),
+    })
+    const deviceToken = firstAdmin.deviceToken
+    const adminSessionToken = firstAdmin.adminSession.sessionToken
+
+    const publishRevision = async (
+      submissionId: string,
+      revNum: number,
+      webGrants: {
+        readonly private: { readonly search: boolean; readonly fetch: boolean }
+        readonly group: { readonly search: boolean; readonly fetch: boolean }
+        readonly restore?: {
+          readonly private?: { readonly search: boolean; readonly fetch: boolean }
+          readonly group?: { readonly search: boolean; readonly fetch: boolean }
+        }
+      },
+    ): Promise<number> => {
+      const probed = await resident.client.probeCapabilities()
+      const webReadiness = (await resident.client.probeWebReadiness())!.webReadiness
+      const derived = await deriveCloudReleaseFromLocalAuthoring({
+        source: {
+          kind: 'employee',
+          profile: {
+            id: 'emp-post',
+            name: 'Post Recheck Employee',
+            responsibility: 'Synthetic public research',
+            instructions: 'Use public web tools when explicitly commanded.',
+            revision: revNum,
+          },
+        },
+        tenantId: 'tenant-post',
+        projectCode: 'proj-a',
+        workspaceDir: empWs,
+        selectedRelativePaths: ['guidelines.md'],
+        guidelinesFile: 'guidelines.md',
+        defaultModelRoute: ROUTE,
+        defaultModelCredentialRef: 'cred-1',
+        inventory: probed.capabilities,
+        webReadiness,
+        webGrants,
+        desiredAudience: { dmMode: 'verified_grant_only', readers: [ALICE], approvers: [ALICE] },
+      })
+      const sub = await resident.client.submitPublicationRequest(deviceToken, {
+        submissionRequestId: submissionId,
+        manifest: derived.manifest,
+        files: derived.files,
+        audienceScope: 'narrow',
+        includeCapabilityDetails: true,
+      })
+      await resident.client.decidePublicationRequest(adminSessionToken, {
+        requestId: sub.request.requestId,
+        decision: 'approve',
+        expectedCandidateRevisionId: sub.request.candidateRevisionId,
+        expectedManifestDigest: sub.request.manifestDigest,
+        expectedAudienceDigest: sub.request.requestedAudienceDigest,
+        expectedAudienceScope: sub.request.audienceScope,
+        autoActivate: true,
+        enableIngress: true,
+        includeCapabilityDetails: true,
+      })
+      return resident.store.currentActiveState().generation
+    }
+
+    const waitDeliverySettled = async (deliveryKey: string) => {
+      for (let i = 0; i < 80; i += 1) {
+        const res = await resident.ipc.getDelivery(deliveryKey)
+        if (res.reconciliation.state !== 'admitted') return res.reconciliation
+        await new Promise(resolveWait => setTimeout(resolveWait, 25))
+      }
+      throw new Error(`Timed out waiting for ${deliveryKey}`)
+    }
+
+    const gen1 = await publishRevision('sub-post-1', 1, {
+      private: { search: true, fetch: true },
+      group: { search: false, fetch: false },
+    })
+
+    // 1. ALLOWED CONTROL: search completes, no disablement -> reply presented, send authorized, settled as 'sent'.
+    activePlan = async turn => (turn === 0
+      ? { kind: 'tool', id: 'c_allow_1', name: 'web_search', args: { queries: ['放行对照'] } }
+      : { kind: 'text', text: '正常放行结果：https://example.org/synthetic-source' })
+    const allowKey = encodeIngressDeliveryKey({
+      provider: 'feishu', appId: ALICE.appId, tenantId: ALICE.tenantId, chatId: 'dm_alice_post',
+      chatType: 'p2p', senderFamily: ALICE.family, senderId: ALICE.value, eventId: 'evt-allow-1',
+    })
+    await resident.ipc.submitDelivery({
+      deliveryKey: allowKey,
+      requestId: randomUUID(),
+      operatorId: 'op-1',
+      prompt: '搜索公开网页：放行对照',
+      sessionId: null,
+      deploymentGeneration: gen1,
+    })
+    const allowDelivery = await waitDeliverySettled(allowKey)
+    expect(allowDelivery.state).toBe('completed')
+    const allowAuth = await resident.ipc.authorizeResult({ deliveryKey: allowKey, sessionId: null })
+    expect(allowAuth.decision).toBe('allow')
+    await resident.ipc.settleResult({ deliveryKey: allowKey, outcome: 'confirmed', messageId: 'om_allow_1', purpose: 'result' })
+    const allowAudit = resident.store.listWebDispatchAudit().find(r => r.deliveryKey === allowKey)
+    expect(allowAudit).toMatchObject({
+      outcome: 'dispatched',
+      settlementStatus: 'sent',
+      providerMessageId: 'om_allow_1',
+    })
+
+    // 2. UNCOUPLED-CAPABILITY CONTROL (across restart):
+    //    Task runs ONLY web_search; admin disables ONLY web_fetch before reply presentation & before send.
+    //    Also covers a second turn attempting web_fetch (denied at tools/pre-execute) without suppressing web_search!
+    let disabledUncoupled = false
+    activePlan = async (turn) => {
+      if (turn === 0) {
+        return { kind: 'tool', id: 'c_uncoupled_s', name: 'web_search', args: { queries: ['无关能力对照'] } }
+      }
+      if (turn === 1) {
+        if (!disabledUncoupled) {
+          disabledUncoupled = true
+          await resident.client.disableEmployeeCapability(adminSessionToken, {
+            employeeId: 'emp-post',
+            capability: 'web_fetch',
+            audience: 'private',
+            expectedAuthorizationSeq: resident.store.currentAuthorizationSeq(),
+            operationId: 'op-disable-uncoupled-fetch',
+            reason: 'disable fetch only',
+          })
+        }
+        // Model attempts now-disabled web_fetch; denied at tools/pre-execute without ever calling provider.
+        return { kind: 'tool', id: 'c_uncoupled_f', name: 'web_fetch', args: { url: 'https://example.org/synthetic-source' } }
+      }
+      return { kind: 'text', text: '仅依赖已授权搜索的结果：https://example.org/synthetic-source' }
+    }
+    fetchSpy.mockClear()
+    const uncoupledKey = encodeIngressDeliveryKey({
+      provider: 'feishu', appId: ALICE.appId, tenantId: ALICE.tenantId, chatId: 'dm_alice_post',
+      chatType: 'p2p', senderFamily: ALICE.family, senderId: ALICE.value, eventId: 'evt-uncoupled-1',
+    })
+    await resident.ipc.submitDelivery({
+      deliveryKey: uncoupledKey,
+      requestId: randomUUID(),
+      operatorId: 'op-1',
+      prompt: '搜索公开网页：无关能力对照',
+      sessionId: null,
+      deploymentGeneration: gen1,
+    })
+    const uncoupledDelivery = await waitDeliverySettled(uncoupledKey)
+    expect(uncoupledDelivery.state).toBe('completed')
+    expect(fetchSpy).toHaveBeenCalledTimes(0)
+    // Restart resident before authorizeResult to confirm durable recheck allows uncoupled web_search delivery.
+    await resident.dispose()
+    resident = await bootResident()
+    const uncoupledAuth = await resident.ipc.authorizeResult({ deliveryKey: uncoupledKey, sessionId: null })
+    expect(uncoupledAuth.decision).toBe('allow')
+    await resident.ipc.settleResult({ deliveryKey: uncoupledKey, outcome: 'confirmed', messageId: 'om_uncoupled_1', purpose: 'result' })
+    const uncoupledSearchAudit = resident.store.listWebDispatchAudit().find(
+      r => r.deliveryKey === uncoupledKey && r.capability === 'web_search',
+    )
+    expect(uncoupledSearchAudit).toMatchObject({
+      outcome: 'dispatched',
+      settlementStatus: 'sent',
+      providerMessageId: 'om_uncoupled_1',
+    })
+
+    // 3. REPLY-READY DISABLE WINDOW (post-provider-completion, before reply presentation, plus restart):
+    //    Turn 0 runs web_search (completeWebDispatch -> dispatched/pending).
+    //    Before turn 1 completes, admin disables web_search; model also tries a second web_search (denied at pre-execute)
+    //    then produces final text reusing turn 0's result. Both presentReply and authorizeResult MUST suppress!
+    let disabledReplyReady = false
+    activePlan = async (turn) => {
+      if (turn === 0) {
+        return { kind: 'tool', id: 'c_rr_1', name: 'web_search', args: { queries: ['回复前禁用窗口'] } }
+      }
+      if (turn === 1) {
+        if (!disabledReplyReady) {
+          disabledReplyReady = true
+          await resident.client.disableEmployeeCapability(adminSessionToken, {
+            employeeId: 'emp-post',
+            capability: 'web_search',
+            audience: 'private',
+            expectedAuthorizationSeq: resident.store.currentAuthorizationSeq(),
+            operationId: 'op-disable-reply-ready',
+            reason: 'disable before reply presentation',
+          })
+        }
+        return { kind: 'tool', id: 'c_rr_2', name: 'web_search', args: { queries: ['回复前禁用窗口'] } }
+      }
+      return { kind: 'text', text: '绝不能发送的已撤销搜索内容：https://example.org/synthetic-source' }
+    }
+    const replyReadyKey = encodeIngressDeliveryKey({
+      provider: 'feishu', appId: ALICE.appId, tenantId: ALICE.tenantId, chatId: 'dm_alice_post',
+      chatType: 'p2p', senderFamily: ALICE.family, senderId: ALICE.value, eventId: 'evt-reply-ready-1',
+    })
+    await resident.ipc.submitDelivery({
+      deliveryKey: replyReadyKey,
+      requestId: randomUUID(),
+      operatorId: 'op-1',
+      prompt: '搜索公开网页：回复前禁用窗口',
+      sessionId: null,
+      deploymentGeneration: gen1,
+    })
+    const rrDelivery = await waitDeliverySettled(replyReadyKey)
+    expect(rrDelivery.state).toBe('failed')
+    expect(rrDelivery.state === 'failed' ? rrDelivery.error : '').toContain('revoked')
+
+    // Restart resident to verify suppression survives restart with zero in-memory pinnedSessions.
+    await resident.dispose()
+    resident = await bootResident()
+    const rrAfterRestart = await resident.ipc.getDelivery(replyReadyKey)
+    expect(rrAfterRestart.reconciliation.state).toBe('failed')
+    const rrAuth = await resident.ipc.authorizeResult({ deliveryKey: replyReadyKey, sessionId: null })
+    expect(rrAuth.decision).toBe('deny')
+    // Even if a stale caller attempts settleResult, audit MUST remain suppressed and never record 'sent'.
+    await resident.ipc.settleResult({ deliveryKey: replyReadyKey, outcome: 'confirmed', messageId: 'om_never_sent', purpose: 'result' })
+    const rrSearchRow = resident.store.listWebDispatchAudit().find(
+      r => r.deliveryKey === replyReadyKey && r.capability === 'web_search' && r.outcome === 'suppressed_after_revocation',
+    )
+    expect(rrSearchRow).toMatchObject({
+      outcome: 'suppressed_after_revocation',
+      reasonCode: 'CAPABILITY_DISABLED',
+      settlementStatus: 'suppressed',
+      providerMessageId: null,
+    })
+    expect(resident.store.listWebDispatchAudit().some(
+      r => r.deliveryKey === replyReadyKey && r.settlementStatus === 'sent',
+    )).toBe(false)
+
+    // 4. QUEUED/OUTBOX DISABLE WINDOW (post-getDelivery, across resident restart, immediately before authorizeResult):
+    //    Restore web_search via fresh approved revision, finish a search delivery into outbox, restart resident,
+    //    commit disableEmployeeCapability while reply sits queued in outbox, then call authorizeResult.
+    const gen2 = await publishRevision(
+      'sub-post-2',
+      2,
+      {
+        private: { search: true, fetch: false },
+        group: { search: false, fetch: false },
+        restore: { private: { search: true, fetch: false }, group: { search: false, fetch: false } },
+      },
+    )
+    activePlan = async turn => (turn === 0
+      ? { kind: 'tool', id: 'c_outbox_1', name: 'web_search', args: { queries: ['出箱排队禁用窗口'] } }
+      : { kind: 'text', text: '排队待发的搜索回复：https://example.org/synthetic-source' })
+    const outboxKey = encodeIngressDeliveryKey({
+      provider: 'feishu', appId: ALICE.appId, tenantId: ALICE.tenantId, chatId: 'dm_alice_post',
+      chatType: 'p2p', senderFamily: ALICE.family, senderId: ALICE.value, eventId: 'evt-outbox-1',
+    })
+    await resident.ipc.submitDelivery({
+      deliveryKey: outboxKey,
+      requestId: randomUUID(),
+      operatorId: 'op-1',
+      prompt: '搜索公开网页：出箱排队禁用窗口',
+      sessionId: null,
+      deploymentGeneration: gen2,
+    })
+    // Reply is presented & queued in ingress outbox BEFORE disablement.
+    const outboxQueued = await waitDeliverySettled(outboxKey)
+    expect(outboxQueued.state).toBe('completed')
+    const beforeDisableAudit = resident.store.listWebDispatchAudit().find(r => r.deliveryKey === outboxKey)
+    expect(beforeDisableAudit).toMatchObject({ outcome: 'dispatched', settlementStatus: 'pending', providerMessageId: null })
+
+    // Full resident restart while reply sits queued in outbox (wipes in-memory pinnedSessions).
+    await resident.dispose()
+    resident = await bootResident()
+
+    // Operator disables web_search BEFORE ingress calls authorizeResult.
+    await resident.client.disableEmployeeCapability(adminSessionToken, {
+      employeeId: 'emp-post',
+      capability: 'web_search',
+      audience: 'private',
+      expectedAuthorizationSeq: resident.store.currentAuthorizationSeq(),
+      operationId: 'op-disable-outbox-window',
+      reason: 'disable while reply queued in outbox',
+    })
+
+    // Immediate pre-send authorization recheck MUST deny and record durable suppression (never sent!).
+    const outboxAuth = await resident.ipc.authorizeResult({ deliveryKey: outboxKey, sessionId: null })
+    expect(outboxAuth.decision).toBe('deny')
+    expect(resident.store.getPinnedDelivery(outboxKey)?.webCapabilityRevoked).toBe(true)
+    const outboxAfterAudit = resident.store.listWebDispatchAudit().find(r => r.deliveryKey === outboxKey)
+    expect(outboxAfterAudit).toMatchObject({
+      outcome: 'suppressed_after_revocation',
+      reasonCode: 'CAPABILITY_DISABLED',
+      settlementStatus: 'suppressed',
+      providerMessageId: null,
+    })
+    // Subsequent getDelivery also reflects suppression, and earlier already-sent delivery (allowKey) remains intact!
+    const outboxReget = await resident.ipc.getDelivery(outboxKey)
+    expect(outboxReget.reconciliation.state).toBe('failed')
+    expect(resident.store.listWebDispatchAudit().find(r => r.deliveryKey === allowKey)).toMatchObject({
+      outcome: 'dispatched',
+      settlementStatus: 'sent',
+      providerMessageId: 'om_allow_1',
+    })
+  }, 90_000)
+})
+
+describe('Phase A: Installed runtime v4 -> v5 SQLite stamping, fail-closed rollback, effective pre-upgrade revision revocation, and fresh controls', () => {
+  it('auto-backs-up and stamps v4 -> v5 on runtime-plugin startup, fails closed on v4 rollback, carries pre-upgrade revision revocation into strict-v4 state, and preserves fresh/idempotent controls', async () => {
+    const root = await makeTempDir('pa-ru-')
+    const freshState = join(root, 'fresh-state')
+    const freshSessions = join(root, 'fresh-sessions')
+    const freshCwd = join(root, 'fresh-cwd')
+    const popState = join(root, 'pop-state')
+    const popSessions = join(root, 'pop-sessions')
+    const popCwd = join(root, 'pop-cwd')
+    const registerPath = join(root, 'admin-register.json')
+    await Promise.all([
+      mkdir(freshState, { recursive: true, mode: 0o700 }),
+      mkdir(freshSessions, { recursive: true, mode: 0o700 }),
+      mkdir(freshCwd, { recursive: true, mode: 0o700 }),
+      mkdir(popState, { recursive: true, mode: 0o700 }),
+      mkdir(popSessions, { recursive: true, mode: 0o700 }),
+      mkdir(popCwd, { recursive: true, mode: 0o700 }),
+    ])
+    const cert = await generateSelfSignedCert(root)
+    await initAdminRegister({
+      registerPath,
+      tenantId: 'tenant-upg',
+      organizationName: 'Upgrade Org',
+      firstAdmin: {
+        memberId: 'admin-1',
+        displayName: 'Admin One',
+        sshPrincipal: 'admin-1@host',
+        authorizedProjects: ['proj-a'],
+      },
+      hostActor: 'root',
+    })
+
+    const bootMinimalRuntime = async (stateDirectory: string, sessionsDir: string, cwd: string, sockName: string) => {
+      const ctx = new Context()
+      await mountAgentLoopTestDependencies(ctx)
+      await ctx.plugin(JsonlSessionPersistence, { root: sessionsDir, compression: 'none' })
+      await ctx.plugin(AgentLoop, { agents: [] })
+      await ctx.plugin(Storage)
+      await ctx.plugin(runtimePlugin, {
+        tenantId: 'tenant-upg',
+        workspaceId: 'ws-a',
+        operatorIds: ['op-1'],
+        stateDirectory,
+        cwd,
+        useSystemdStdio: false,
+        socketPath: join(root, sockName),
+        resident: true,
+        modelSelection: ROUTE,
+        adminTls: {
+          host: '127.0.0.1',
+          port: 0,
+          certPath: cert.certPath,
+          keyPath: cert.keyPath,
+          adminRegisterPath: registerPath,
+          enforceRegisterPermissions: false,
+          organizationName: 'Upgrade Org',
+          authorizedProjects: ['proj-a'],
+          provisionedModelCredentialRefs: ['cred-1'],
+        },
+      })
+      return {
+        ctx,
+        store: ctx.get('imCloudDeployment') as CloudDeploymentStore,
+        dispose: () => ctx.fiber.dispose(),
+      }
+    }
+
+    // 1. POSITIVE FRESH INSTALL + IDEMPOTENT REOPEN CONTROL:
+    const fresh1 = await bootMinimalRuntime(freshState, freshSessions, freshCwd, 'fresh1.sock')
+    await fresh1.dispose()
+    const freshSqlite = join(freshState, 'tenant-runtime.sqlite')
+    {
+      const db = new DatabaseSync(freshSqlite, { readOnly: true })
+      const row = db.prepare('SELECT version FROM units WHERE name = ?').get(CLOUD_DEPLOYMENT_DOMAIN_NAME) as { version: number }
+      db.close()
+      expect(row.version).toBe(5)
+    }
+    const idempotentCheck = await ensureCloudDeploymentStoreUpgraded({
+      sqlitePath: freshSqlite,
+      backupParentDir: join(freshState, 'backups'),
+    })
+    expect(idempotentCheck).toEqual({ migrated: false, reason: 'already_current', schemaVersion: 5 })
+
+    // 2. POSITIVE POPULATED PRE-PHASE-A (v4) -> v5 UPGRADE AT REAL RUNTIME ENTRY POINT:
+    const popSqlite = join(popState, 'tenant-runtime.sqlite')
+    const strictV4RevisionSchema = z.object({
+      revisionId: z.string().min(1),
+      tenantId: z.string().min(1),
+      projectCode: z.string().min(1),
+      uploadRequestId: z.string().min(1),
+      manifestDigest: z.string().regex(/^[0-9a-f]{64}$/),
+      manifest: z.null(),
+      snapshotVersion: z.string().min(1).nullable(),
+      snapshotPath: z.string().min(1).nullable(),
+      status: z.enum(['staged', 'preparing_ingress', 'ingress_prepared', 'active', 'superseded', 'failed']),
+      generation: z.number().int().nonnegative(),
+      ingressEnabled: z.boolean(),
+      createdAt: z.iso.datetime(),
+      activatedAt: z.iso.datetime().nullable(),
+      supersededAt: z.iso.datetime().nullable(),
+      createdByTokenId: z.string().min(1),
+      lastActivationRequestId: z.string().min(1).nullable(),
+      lastError: z.string().max(512).nullable(),
+    }).strict()
+
+    const strictV4Spec = defineDomain({
+      name: CLOUD_DEPLOYMENT_DOMAIN_NAME,
+      version: 4,
+      compatibleVersions: [1, 2, 3],
+      tables: {
+        revisions: domainTable(strictV4RevisionSchema),
+        active_state: domainTable<string, Record<string, unknown>>(z.record(z.string(), z.unknown())),
+        generations: domainTable<string, Record<string, unknown>>(z.record(z.string(), z.unknown())),
+        feishu_routes: domainTable<string, Record<string, unknown>>(z.record(z.string(), z.unknown())),
+        org_devices: domainTable<string, Record<string, unknown>>(z.record(z.string(), z.unknown())),
+        org_members: domainTable<string, Record<string, unknown>>(z.record(z.string(), z.unknown())),
+        feishu_participants: domainTable<string, Record<string, unknown>>(z.record(z.string(), z.unknown())),
+      },
+    })
+
+    const digestZero = '0'.repeat(64)
+    const seededAt = '2026-12-12T10:00:00.000Z'
+    {
+      const ctxV4 = new Context()
+      await ctxV4.plugin(Storage)
+      const dbV4 = new SqliteStorageBackend({ path: popSqlite, journalMode: 'wal' })
+      const unregV4 = ctxV4.storage.backend.register('sqlite:seed-v4', dbV4)
+      const facV4 = new DomainFacility(ctxV4, { backend: 'sqlite:seed-v4', routes: {} })
+      const domV4 = await facV4.open(strictV4Spec)
+      await domV4.table('revisions').put('rev-0', {
+        revisionId: 'rev-0', tenantId: 'tenant-upg', projectCode: 'proj-a', uploadRequestId: 'seed',
+        manifestDigest: digestZero, manifest: null, snapshotVersion: null, snapshotPath: null,
+        status: 'superseded', generation: 0, ingressEnabled: false, createdAt: seededAt,
+        activatedAt: seededAt, supersededAt: seededAt, createdByTokenId: 'system',
+        lastActivationRequestId: null, lastError: null,
+      })
+      await domV4.table('revisions').put('rev-preexisting', {
+        revisionId: 'rev-preexisting', tenantId: 'tenant-upg', projectCode: 'proj-a', uploadRequestId: 'req-pre',
+        manifestDigest: digestZero, manifest: null, snapshotVersion: null, snapshotPath: null,
+        status: 'active', generation: 1, ingressEnabled: true, createdAt: seededAt,
+        activatedAt: seededAt, supersededAt: null, createdByTokenId: 'admin-1',
+        lastActivationRequestId: 'act-1', lastError: null,
+      })
+      await domV4.table('active_state').put('current', {
+        id: 'current', tenantId: 'tenant-upg', activeRevisionId: 'rev-preexisting', generation: 1,
+        previousRevisionId: 'rev-0', previousGeneration: 0, pendingActivation: null,
+        releasedFeishuApps: {}, updatedAt: seededAt,
+      })
+      await domV4.table('generations').put('1', {
+        generation: 1, tenantId: 'tenant-upg', projectCode: 'proj-a', revisionId: 'rev-preexisting',
+        snapshotVersion: null, snapshotPath: null, ingressEnabled: true, routeId: 'route-1',
+        boundGroupChatId: 'oc_grp_pre', recipientPolicy: 'group_reply', groupReadable: true,
+        boundRoute: null, recordedAt: seededAt,
+      })
+      await domV4.table('feishu_routes').put('route-1', {
+        routeId: 'route-1', tenantId: 'tenant-upg', appId: 'cli_pre', projectCode: 'proj-a',
+        revisionId: 'rev-preexisting', generation: 1, chatId: 'oc_grp_pre', botOpenId: 'ou_bot_pre',
+        recipientPolicy: 'group_reply', groupReadable: true, approvers: [], enabled: true,
+        confirmedByTokenId: 'admin-1', confirmedAt: seededAt, disabledAt: null,
+      })
+      await facV4.closeAll()
+      await dbV4.close()
+      unregV4()
+      await ctxV4.fiber.dispose()
+    }
+
+    // Boot real runtime-plugin v5 on the populated v4 SQLite store!
+    const popRuntime = await bootMinimalRuntime(popState, popSessions, popCwd, 'pop-v5.sock')
+    cleanups.push(() => popRuntime.dispose())
+
+    // Confirm units.version is stamped 5 on disk AND a verified v4 backup was written!
+    {
+      const db = new DatabaseSync(popSqlite, { readOnly: true })
+      const row = db.prepare('SELECT version FROM units WHERE name = ?').get(CLOUD_DEPLOYMENT_DOMAIN_NAME) as { version: number }
+      db.close()
+      expect(row.version).toBe(5)
+    }
+    const backupEntries = await readdir(join(popState, 'backups'))
+    expect(backupEntries.length).toBe(1)
+    const v4BackupDir = join(popState, 'backups', backupEntries[0]!)
+
+    // Commit revocations on v5: revoke pre-existing revision AND disable a capability.
+    const adminKeys = generateDeviceKeyPair()
+    const begun = await popRuntime.store.beginFirstAdminEnrollment({
+      memberId: 'admin-1',
+      deviceLabel: 'Admin',
+      publicKeyPem: adminKeys.publicKeyPem,
+    })
+    await popRuntime.store.verifySshChallenge({
+      tenantId: 'tenant-upg',
+      challengeId: begun.challengeId,
+      nonce: begun.nonce,
+      memberId: 'admin-1',
+      deviceId: begun.deviceId,
+      publicKeyFingerprint: adminKeys.publicKeyFingerprint,
+      verifiedSshPrincipal: 'admin-1@host',
+      sshKeyKind: 'admin_personal',
+    })
+    const enrolled = await popRuntime.store.completeFirstAdminEnrollment({
+      enrollmentId: begun.enrollmentId,
+      challengeId: begun.challengeId,
+      signatureBase64: signDeviceProof(adminKeys.privateKeyPem, begun.proofChallenge),
+    })
+    const adminPrincipal = popRuntime.store.authenticateAdminSessionToken(enrolled.adminSession.sessionToken)
+    await popRuntime.store.revokeRevision(adminPrincipal, 'rev-preexisting', 'compromised after upgrade')
+    await popRuntime.store.disableEmployeeCapability(adminPrincipal, {
+      employeeId: 'emp-upg',
+      capability: 'web_search',
+      audience: 'private',
+      expectedAuthorizationSeq: popRuntime.store.currentAuthorizationSeq(),
+      operationId: 'op-v5-disable-before-rollback',
+      reason: 'emergency stop',
+    })
+    // Revoked revision MUST be rejected on both activateRevision and rollbackRevision in v5.
+    await expect(popRuntime.store.activateRevision(adminPrincipal, {
+      activationRequestId: 'act-revoked-1',
+      revisionId: 'rev-preexisting',
+      expectedActiveRevisionId: 'rev-preexisting',
+    })).rejects.toMatchObject({ code: 'GRANT_REVOKED' })
+    await popRuntime.dispose()
+
+    // 3. FAIL-CLOSED ROLLBACK CONTROLS:
+    //    (a) Old v4 binary MUST fail closed with version-mismatch on the v5 store!
+    {
+      const ctxOld = new Context()
+      await ctxOld.plugin(Storage)
+      const dbOld = new SqliteStorageBackend({ path: popSqlite, journalMode: 'wal' })
+      const unregOld = ctxOld.storage.backend.register('sqlite:old-v4-check', dbOld)
+      const facOld = new DomainFacility(ctxOld, { backend: 'sqlite:old-v4-check', routes: {} })
+      await expect(facOld.open(strictV4Spec)).rejects.toMatchObject({ code: 'version-mismatch' })
+      await facOld.closeAll()
+      await dbOld.close()
+      unregOld()
+      await ctxOld.fiber.dispose()
+    }
+    //    (b) Running upgradeStoreWithVerifiedBackup with older targetSchemaVersion MUST fail closed!
+    await expect(upgradeStoreWithVerifiedBackup({
+      sqlitePath: popSqlite,
+      backupDir: join(root, 'should-not-downgrade'),
+      targetSchemaVersion: 4,
+    })).rejects.toMatchObject({ code: 'STORE_VERSION_NEWER' })
+
+    // 4. EXPLICIT OPERATOR ROLLBACK RECOVERY CARRYING PRE-UPGRADE REVISION REVOCATION INTO STRICT-v4 STATE:
+    const recoveredSqlite = join(root, 'recovered-state', 'tenant-runtime.sqlite')
+    const recovery = await recoverStoreForBinaryRollback({
+      backupDir: v4BackupDir,
+      newerSqlitePath: popSqlite,
+      outputSqlitePath: recoveredSqlite,
+      targetSchemaVersion: 4,
+    })
+    expect(recovery.restoredSchemaVersion).toBe(4)
+    expect(recovery.preservedRevocations.revokedRevisionIds).toEqual(['rev-preexisting'])
+    expect(recovery.preservedRevocations.appliedRevokedRevisionIds).toEqual(['rev-preexisting'])
+    expect(recovery.preservedRevocations.capabilityDisables).toHaveLength(1)
+
+    // Open restored SQLite under STRICT v4 Zod schema (zero unrecognized keys like `revokedAt`!).
+    {
+      const ctxRestored = new Context()
+      await ctxRestored.plugin(Storage)
+      const dbRestored = new SqliteStorageBackend({ path: recoveredSqlite, journalMode: 'wal' })
+      const unregRestored = ctxRestored.storage.backend.register('sqlite:strict-v4-restored', dbRestored)
+      const facRestored = new DomainFacility(ctxRestored, { backend: 'sqlite:strict-v4-restored', routes: {} })
+      const domRestored = await facRestored.open(strictV4Spec)
+      const preRev = domRestored.table('revisions').get('rev-preexisting')
+      expect(preRev?.status).toBe('failed')
+      expect(preRev?.ingressEnabled).toBe(false)
+      expect(preRev?.lastError).toContain('Revoked before binary rollback')
+      expect(domRestored.table('active_state').get('current')?.activeRevisionId).toBe('rev-0')
+      expect(domRestored.table('feishu_routes').get('route-1')?.enabled).toBe(false)
+      expect(domRestored.table('generations').get('1')?.ingressEnabled).toBe(false)
+      await facRestored.closeAll()
+      await dbRestored.close()
+      unregRestored()
+      await ctxRestored.fiber.dispose()
+    }
+
+    // 5. RE-UPGRADE FROM RECOVERED v4 -> v5 AUTOMATICALLY RE-APPLIES CARRY-FORWARD REVOCATIONS & DISABLES:
+    const reupSessions = join(root, 'reup-sessions')
+    const reupCwd = join(root, 'reup-cwd')
+    await Promise.all([
+      mkdir(reupSessions, { recursive: true, mode: 0o700 }),
+      mkdir(reupCwd, { recursive: true, mode: 0o700 }),
+    ])
+    const reupRuntime = await bootMinimalRuntime(join(root, 'recovered-state'), reupSessions, reupCwd, 'reup-v5.sock')
+    cleanups.push(() => reupRuntime.dispose())
+    expect(reupRuntime.store.currentAuthorizationSeq()).toBeGreaterThanOrEqual(2)
+    expect(reupRuntime.store.listDisabledCapabilities('emp-upg')).toMatchObject([
+      { employeeId: 'emp-upg', capability: 'web_search', audience: 'private' },
+    ])
+    expect(reupRuntime.store.getRevision('rev-preexisting')?.revokedAt).not.toBeNull()
+    await reupRuntime.dispose()
   }, 60_000)
 })

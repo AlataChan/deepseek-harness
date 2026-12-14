@@ -7,7 +7,7 @@
  */
 
 import { createHash, randomUUID } from 'node:crypto'
-import { copyFile, mkdir, open, readFile, rename, stat } from 'node:fs/promises'
+import { copyFile, lstat, mkdir, open, readFile, rename, stat, unlink } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { z } from 'zod'
@@ -44,7 +44,8 @@ export class StoreRecoveryError extends Error {
       | 'BACKUP_INTEGRITY_FAILED'
       | 'BACKUP_VERSION_INCOMPATIBLE'
       | 'STORE_MISSING'
-      | 'STORE_INVALID',
+      | 'STORE_INVALID'
+      | 'STORE_VERSION_NEWER',
     message: string,
   ) {
     super(message)
@@ -57,6 +58,7 @@ export interface PreservedRevocationsSummary {
   readonly highestAuthorizationSeq: number
   readonly capabilityDisables: readonly CapabilityDisableState[]
   readonly revokedRevisionIds: readonly string[]
+  readonly appliedRevokedRevisionIds: readonly string[]
   readonly revokedDeviceIds: readonly string[]
   readonly removedMemberIds: readonly string[]
   readonly revokedParticipantGrantIds: readonly string[]
@@ -108,13 +110,178 @@ async function writeAtomicJson(path: string, value: unknown, mode = 0o600): Prom
 }
 
 function readUnitVersion(db: DatabaseSync, domainName: string): number {
+  const row = readOptionalUnitVersion(db, domainName)
+  if (row === undefined) {
+    throw new StoreRecoveryError('STORE_INVALID', `SQLite store has no valid unit version row for '${domainName}'`)
+  }
+  return row
+}
+
+function readOptionalUnitVersion(db: DatabaseSync, domainName: string): number | undefined {
+  const unitsTable = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'units'").get() as
+    | { readonly name: string }
+    | undefined
+  if (unitsTable === undefined) return undefined
   const row = db.prepare('SELECT version FROM units WHERE name = ?').get(domainName) as
     | { readonly version: number }
     | undefined
-  if (row === undefined || !Number.isInteger(row.version) || row.version < 0) {
-    throw new StoreRecoveryError('STORE_INVALID', `SQLite store has no valid unit version row for '${domainName}'`)
+  if (row === undefined) return undefined
+  if (!Number.isInteger(row.version) || row.version < 0) {
+    throw new StoreRecoveryError('STORE_INVALID', `SQLite store has an invalid unit version for '${domainName}'`)
   }
   return row.version
+}
+
+async function assertRegularNonSymlinkFile(path: string, missingCode: 'STORE_MISSING' | 'BACKUP_MISSING'): Promise<void> {
+  let info
+  try {
+    info = await lstat(path)
+  } catch {
+    throw new StoreRecoveryError(missingCode, `SQLite file '${path}' does not exist`)
+  }
+  if (info.isSymbolicLink() || !info.isFile()) {
+    throw new StoreRecoveryError(
+      missingCode === 'BACKUP_MISSING' ? 'BACKUP_INTEGRITY_FAILED' : 'STORE_INVALID',
+      `SQLite path '${path}' must be a regular file, not a symlink or directory`,
+    )
+  }
+}
+
+async function removeWalSidecars(sqlitePath: string): Promise<void> {
+  for (const suffix of ['-wal', '-shm']) {
+    try {
+      await unlink(`${sqlitePath}${suffix}`)
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+    }
+  }
+}
+
+function checkpointWalBestEffort(db: DatabaseSync): void {
+  try {
+    const modeRow = db.prepare('PRAGMA journal_mode').get() as { readonly journal_mode?: string } | undefined
+    if (modeRow?.journal_mode?.toLowerCase() === 'wal') {
+      db.exec('PRAGMA wal_checkpoint(TRUNCATE)')
+    }
+  } catch {
+    // Non-WAL or read-only handles do not require WAL checkpointing.
+  }
+}
+
+function ensureDomainTable(db: DatabaseSync, domainName: string, table: string): string {
+  const physical = `u_${domainName}_${table}`
+  db.exec(`CREATE TABLE IF NOT EXISTS "${physical}" (key TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT`)
+  return physical
+}
+
+const carryForwardLedgerSchema = z.object({
+  version: z.literal(1),
+  domain: z.string().min(1),
+  preservedRevocations: z.object({
+    highestAuthorizationSeq: z.number().int().nonnegative(),
+    capabilityDisables: z.array(capabilityDisableStateSchema),
+    revokedRevisionIds: z.array(z.string().min(1)),
+  }),
+})
+
+async function reapplyCarryForwardLedgerOnUpgrade(
+  db: DatabaseSync,
+  sqlitePath: string,
+  domainName: string,
+): Promise<void> {
+  const ledgerPath = join(dirname(sqlitePath), 'revocations-carryforward.json')
+  let info
+  try {
+    info = await lstat(ledgerPath)
+  } catch {
+    return
+  }
+  if (info.isSymbolicLink() || !info.isFile()) return
+  let parsed
+  try {
+    parsed = carryForwardLedgerSchema.safeParse(JSON.parse(await readFile(ledgerPath, 'utf8')))
+  } catch {
+    return
+  }
+  if (!parsed.success || parsed.data.domain !== domainName) return
+  const { highestAuthorizationSeq, capabilityDisables, revokedRevisionIds } = parsed.data.preservedRevocations
+  if (highestAuthorizationSeq > 0) {
+    const authPhysical = ensureDomainTable(db, domainName, 'capability_auth_state')
+    const existingRow = db.prepare(`SELECT value FROM "${authPhysical}" WHERE key = 'current'`).get() as
+      | { readonly value: string }
+      | undefined
+    let currentSeq = 0
+    let tenantId = 'tenant-a'
+    if (existingRow !== undefined) {
+      try {
+        const obj = JSON.parse(existingRow.value) as Record<string, unknown>
+        if (typeof obj.authorizationSeq === 'number') currentSeq = obj.authorizationSeq
+        if (typeof obj.tenantId === 'string' && obj.tenantId.length > 0) tenantId = obj.tenantId
+      } catch {
+        // Replace malformed singleton below.
+      }
+    } else {
+      const activeEntries = readTableEntries(db, domainName, 'active_state')
+      const activeCurrent = activeEntries.get('current')
+      if (typeof activeCurrent?.tenantId === 'string' && activeCurrent.tenantId.length > 0) {
+        tenantId = activeCurrent.tenantId
+      }
+    }
+    if (highestAuthorizationSeq > currentSeq) {
+      db.prepare(`INSERT INTO "${authPhysical}" (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`)
+        .run('current', JSON.stringify({
+          id: 'current',
+          tenantId,
+          authorizationSeq: highestAuthorizationSeq,
+          updatedAt: new Date().toISOString(),
+        }))
+    }
+  }
+  if (capabilityDisables.length > 0) {
+    const disablesPhysical = ensureDomainTable(db, domainName, 'capability_disables')
+    const activeEntries = readTableEntries(db, domainName, 'active_state')
+    const tenantId = typeof activeEntries.get('current')?.tenantId === 'string'
+      ? String(activeEntries.get('current')?.tenantId)
+      : 'tenant-a'
+    for (const disable of capabilityDisables) {
+      const key = `${disable.employeeId}:${disable.capability}:${disable.audience}`
+      const existingRow = db.prepare(`SELECT value FROM "${disablesPhysical}" WHERE key = ?`).get(key) as
+        | { readonly value: string }
+        | undefined
+      let existingSeq = 0
+      if (existingRow !== undefined) {
+        try {
+          const obj = JSON.parse(existingRow.value) as Record<string, unknown>
+          if (typeof obj.disabledAtSeq === 'number') existingSeq = obj.disabledAtSeq
+        } catch {
+          // Overwrite malformed row.
+        }
+      }
+      if (disable.disabledAtSeq > existingSeq) {
+        db.prepare(`INSERT INTO "${disablesPhysical}" (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`)
+          .run(key, JSON.stringify({
+            ...disable,
+            key,
+            tenantId,
+            disabledByDeviceId: null,
+            disabledBySessionId: null,
+          }))
+      }
+    }
+  }
+  if (revokedRevisionIds.length > 0) {
+    const existingRevs = readTableEntries(db, domainName, 'revisions')
+    const nowIso = new Date().toISOString()
+    for (const revId of revokedRevisionIds) {
+      const existing = existingRevs.get(revId)
+      if (existing !== undefined && (existing.revokedAt === undefined || existing.revokedAt === null)) {
+        upsertTableRowIfExists(db, domainName, 'revisions', revId, {
+          ...existing,
+          revokedAt: nowIso,
+        })
+      }
+    }
+  }
 }
 
 function readTableEntries(db: DatabaseSync, domainName: string, table: string): Map<string, Record<string, unknown>> {
@@ -175,11 +342,7 @@ export async function createVerifiedStoreBackup(options: {
   readonly sqliteBackupPath: string
 }> {
   const domainName = options.domainName ?? CLOUD_DEPLOYMENT_DOMAIN_NAME
-  try {
-    await stat(options.sqlitePath)
-  } catch {
-    throw new StoreRecoveryError('STORE_MISSING', `SQLite store '${options.sqlitePath}' does not exist`)
-  }
+  await assertRegularNonSymlinkFile(options.sqlitePath, 'STORE_MISSING')
   await mkdir(options.backupDir, { recursive: true, mode: 0o700 })
   const backupFileName = 'store-backup.sqlite'
   const sqliteBackupPath = join(options.backupDir, backupFileName)
@@ -231,6 +394,20 @@ export async function upgradeStoreWithVerifiedBackup(options: {
 }> {
   const domainName = options.domainName ?? CLOUD_DEPLOYMENT_DOMAIN_NAME
   const targetSchemaVersion = options.targetSchemaVersion ?? CLOUD_DEPLOYMENT_SCHEMA_VERSION
+  await assertRegularNonSymlinkFile(options.sqlitePath, 'STORE_MISSING')
+  const probeDb = new DatabaseSync(options.sqlitePath, { readOnly: true })
+  let observedVersion: number
+  try {
+    observedVersion = readUnitVersion(probeDb, domainName)
+  } finally {
+    probeDb.close()
+  }
+  if (observedVersion > targetSchemaVersion) {
+    throw new StoreRecoveryError(
+      'STORE_VERSION_NEWER',
+      `SQLite unit '${domainName}' is stamped version ${observedVersion}, newer than binary schema version ${targetSchemaVersion}; run explicit operator rollback recovery instead`,
+    )
+  }
   const { manifest } = await createVerifiedStoreBackup({
     sqlitePath: options.sqlitePath,
     backupDir: options.backupDir,
@@ -239,9 +416,19 @@ export async function upgradeStoreWithVerifiedBackup(options: {
   const db = new DatabaseSync(options.sqlitePath)
   try {
     const current = readUnitVersion(db, domainName)
+    if (current > targetSchemaVersion) {
+      throw new StoreRecoveryError(
+        'STORE_VERSION_NEWER',
+        `SQLite unit '${domainName}' advanced to version ${current}, newer than binary schema version ${targetSchemaVersion}`,
+      )
+    }
     if (current < targetSchemaVersion) {
       db.prepare('UPDATE units SET version = ? WHERE name = ?').run(targetSchemaVersion, domainName)
+      if (targetSchemaVersion >= CLOUD_DEPLOYMENT_SCHEMA_VERSION) {
+        await reapplyCarryForwardLedgerOnUpgrade(db, options.sqlitePath, domainName)
+      }
     }
+    checkpointWalBestEffort(db)
     return {
       previousSchemaVersion: current,
       newSchemaVersion: Math.max(current, targetSchemaVersion),
@@ -249,6 +436,78 @@ export async function upgradeStoreWithVerifiedBackup(options: {
     }
   } finally {
     db.close()
+  }
+}
+
+/** Result returned by {@link ensureCloudDeploymentStoreUpgraded} before opening the runtime SQLite backend. */
+export type EnsureStoreUpgradeResult =
+  | { readonly migrated: false; readonly reason: 'store_absent' | 'unit_absent' }
+  | { readonly migrated: false; readonly reason: 'already_current'; readonly schemaVersion: number }
+  | {
+    readonly migrated: true
+    readonly previousSchemaVersion: number
+    readonly newSchemaVersion: number
+    readonly backupDir: string
+    readonly backup: StoreBackupManifest
+  }
+
+/**
+ * Inspect an existing tenant SQLite store before runtime startup and, when its `im_cloud_deployment`
+ * unit is stamped below the current schema version, take a verified pre-upgrade backup and stamp the
+ * unit monotonically. Fails closed if the store is stamped newer than this binary.
+ *
+ * @param options - Tenant SQLite path, parent directory for verified backups, and optional version/domain overrides.
+ * @returns Whether a verified backup and schema-version upgrade occurred.
+ */
+export async function ensureCloudDeploymentStoreUpgraded(options: {
+  readonly sqlitePath: string
+  readonly backupParentDir: string
+  readonly targetSchemaVersion?: number | undefined
+  readonly domainName?: string | undefined
+}): Promise<EnsureStoreUpgradeResult> {
+  const domainName = options.domainName ?? CLOUD_DEPLOYMENT_DOMAIN_NAME
+  const targetSchemaVersion = options.targetSchemaVersion ?? CLOUD_DEPLOYMENT_SCHEMA_VERSION
+  try {
+    await stat(options.sqlitePath)
+  } catch {
+    return { migrated: false, reason: 'store_absent' }
+  }
+  await assertRegularNonSymlinkFile(options.sqlitePath, 'STORE_MISSING')
+  const probeDb = new DatabaseSync(options.sqlitePath, { readOnly: true })
+  let current: number | undefined
+  try {
+    current = readOptionalUnitVersion(probeDb, domainName)
+  } finally {
+    probeDb.close()
+  }
+  if (current === undefined) {
+    return { migrated: false, reason: 'unit_absent' }
+  }
+  if (current === targetSchemaVersion) {
+    return { migrated: false, reason: 'already_current', schemaVersion: current }
+  }
+  if (current > targetSchemaVersion) {
+    throw new StoreRecoveryError(
+      'STORE_VERSION_NEWER',
+      `SQLite unit '${domainName}' is stamped version ${current}, newer than binary schema version ${targetSchemaVersion}; fail closed and run explicit operator rollback recovery`,
+    )
+  }
+  const backupDir = join(
+    options.backupParentDir,
+    `pre-upgrade-v${current}-to-v${targetSchemaVersion}-${Date.now()}-${randomUUID().slice(0, 8)}`,
+  )
+  const upgraded = await upgradeStoreWithVerifiedBackup({
+    sqlitePath: options.sqlitePath,
+    backupDir,
+    targetSchemaVersion,
+    domainName,
+  })
+  return {
+    migrated: true,
+    previousSchemaVersion: upgraded.previousSchemaVersion,
+    newSchemaVersion: upgraded.newSchemaVersion,
+    backupDir,
+    backup: upgraded.backup,
   }
 }
 
@@ -292,6 +551,8 @@ export async function recoverStoreForBinaryRollback(options: {
     )
   }
   const sqliteBackupPath = join(options.backupDir, manifest.backupFileName)
+  await assertRegularNonSymlinkFile(sqliteBackupPath, 'BACKUP_MISSING')
+  await assertRegularNonSymlinkFile(options.newerSqlitePath, 'STORE_MISSING')
   let actualHash: { readonly sha256: string; readonly bytes: number }
   try {
     actualHash = await sha256File(sqliteBackupPath)
@@ -308,6 +569,9 @@ export async function recoverStoreForBinaryRollback(options: {
   let backupRevisions: Map<string, Record<string, unknown>>
   let backupRequests: Map<string, Record<string, unknown>>
   let backupDeliveries: Map<string, Record<string, unknown>>
+  let backupActiveState: Map<string, Record<string, unknown>>
+  let backupGenerations: Map<string, Record<string, unknown>>
+  let backupRoutes: Map<string, Record<string, unknown>>
   let newerRevisions: Map<string, Record<string, unknown>>
   let newerRequests: Map<string, Record<string, unknown>>
   let newerDeliveries: Map<string, Record<string, unknown>>
@@ -327,6 +591,9 @@ export async function recoverStoreForBinaryRollback(options: {
     backupRevisions = readTableEntries(backupDb, domainName, 'revisions')
     backupRequests = readTableEntries(backupDb, domainName, 'publication_requests')
     backupDeliveries = readTableEntries(backupDb, domainName, 'pinned_deliveries')
+    backupActiveState = readTableEntries(backupDb, domainName, 'active_state')
+    backupGenerations = readTableEntries(backupDb, domainName, 'generations')
+    backupRoutes = readTableEntries(backupDb, domainName, 'feishu_routes')
 
     newerRevisions = readTableEntries(newerDb, domainName, 'revisions')
     newerRequests = readTableEntries(newerDb, domainName, 'publication_requests')
@@ -371,10 +638,13 @@ export async function recoverStoreForBinaryRollback(options: {
   }
 
   const revokedRevisionIds: string[] = []
+  const revokedRevisionTimestamps = new Map<string, string>()
+  const appliedRevokedRevisionIds: string[] = []
   const newerRevisionIds: string[] = []
   for (const [key, rev] of newerRevisions) {
     if (rev.revokedAt !== undefined && rev.revokedAt !== null) {
       revokedRevisionIds.push(key)
+      revokedRevisionTimestamps.set(key, typeof rev.revokedAt === 'string' ? rev.revokedAt : new Date().toISOString())
     }
     if (!backupRevisions.has(key)) {
       newerRevisionIds.push(key)
@@ -431,11 +701,21 @@ export async function recoverStoreForBinaryRollback(options: {
   }
 
   // Atomically restore the verified backup and re-apply all schema-compatible revocations.
+  try {
+    const outStat = await lstat(options.outputSqlitePath)
+    if (outStat.isSymbolicLink() || !outStat.isFile()) {
+      throw new StoreRecoveryError('STORE_INVALID', `Output SQLite path '${options.outputSqlitePath}' must be a regular file`)
+    }
+  } catch (error) {
+    if (error instanceof StoreRecoveryError) throw error
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+  }
   await mkdir(dirname(options.outputSqlitePath), { recursive: true, mode: 0o700 })
   const tempOutput = `${options.outputSqlitePath}.recover-${randomUUID()}`
   await copyFile(sqliteBackupPath, tempOutput)
   const restoredDb = new DatabaseSync(tempOutput)
   try {
+    const revokedRevisionSet = new Set(revokedRevisionIds)
     for (const [key, dev] of revokedDevices) {
       upsertTableRowIfExists(restoredDb, domainName, 'org_devices', key, dev)
     }
@@ -451,15 +731,109 @@ export async function recoverStoreForBinaryRollback(options: {
     for (const [key, route] of disabledRoutes) {
       upsertTableRowIfExists(restoredDb, domainName, 'feishu_routes', key, route)
     }
+    // Carry explicit revocations of pre-upgrade revisions into effective restored state
+    // while strictly honoring the target schema version's accepted fields (v4 rejects `revokedAt`).
+    for (const [key, backupRev] of backupRevisions) {
+      if (!revokedRevisionSet.has(key)) continue
+      const revokedAt = revokedRevisionTimestamps.get(key) ?? new Date().toISOString()
+      const updatedRev: Record<string, unknown> = {
+        ...backupRev,
+        status: 'failed',
+        ...(Object.prototype.hasOwnProperty.call(backupRev, 'ingressEnabled') ? { ingressEnabled: false } : {}),
+        ...(Object.prototype.hasOwnProperty.call(backupRev, 'lastError')
+          ? { lastError: `Revoked before binary rollback (revokedAt: ${revokedAt})`.slice(0, 512) }
+          : {}),
+        ...(options.targetSchemaVersion >= CLOUD_DEPLOYMENT_SCHEMA_VERSION ? { revokedAt } : {}),
+      }
+      if (upsertTableRowIfExists(restoredDb, domainName, 'revisions', key, updatedRev)) {
+        appliedRevokedRevisionIds.push(key)
+      }
+    }
+    if (appliedRevokedRevisionIds.length > 0) {
+      for (const [routeKey, route] of backupRoutes) {
+        if (typeof route.revisionId === 'string' && revokedRevisionSet.has(route.revisionId)) {
+          const revokedAt = revokedRevisionTimestamps.get(route.revisionId) ?? new Date().toISOString()
+          upsertTableRowIfExists(restoredDb, domainName, 'feishu_routes', routeKey, {
+            ...route,
+            enabled: false,
+            disabledAt: route.disabledAt ?? revokedAt,
+          })
+        }
+      }
+      for (const [genKey, gen] of backupGenerations) {
+        if (typeof gen.revisionId === 'string' && revokedRevisionSet.has(gen.revisionId)) {
+          upsertTableRowIfExists(restoredDb, domainName, 'generations', genKey, {
+            ...gen,
+            ingressEnabled: false,
+            boundRoute: null,
+          })
+        }
+      }
+      const activeCurrent = backupActiveState.get('current')
+      if (activeCurrent !== undefined) {
+        const activeRevId = typeof activeCurrent.activeRevisionId === 'string' ? activeCurrent.activeRevisionId : null
+        const prevRevId = typeof activeCurrent.previousRevisionId === 'string' ? activeCurrent.previousRevisionId : null
+        const activeRevoked = activeRevId !== null && revokedRevisionSet.has(activeRevId)
+        const prevRevoked = prevRevId !== null && revokedRevisionSet.has(prevRevId)
+        if (activeRevoked || prevRevoked) {
+          const nowIso = new Date().toISOString()
+          const updatedActive: Record<string, unknown> = {
+            ...activeCurrent,
+            ...(prevRevoked ? { previousRevisionId: null, previousGeneration: null } : {}),
+            updatedAt: nowIso,
+          }
+          if (activeRevoked) {
+            const seedRev = backupRevisions.get('rev-0')
+            updatedActive.pendingActivation = null
+            if (seedRev !== undefined && !revokedRevisionSet.has('rev-0')) {
+              const currentGen = typeof activeCurrent.generation === 'number' ? activeCurrent.generation : 0
+              const nextGen = currentGen + 1
+              updatedActive.activeRevisionId = 'rev-0'
+              updatedActive.generation = nextGen
+              upsertTableRowIfExists(restoredDb, domainName, 'revisions', 'rev-0', {
+                ...seedRev,
+                status: 'active',
+                ...(Object.prototype.hasOwnProperty.call(seedRev, 'ingressEnabled') ? { ingressEnabled: false } : {}),
+                ...(Object.prototype.hasOwnProperty.call(seedRev, 'generation') ? { generation: nextGen } : {}),
+                ...(Object.prototype.hasOwnProperty.call(seedRev, 'supersededAt') ? { supersededAt: null } : {}),
+              })
+              const tenantId = typeof seedRev.tenantId === 'string'
+                ? seedRev.tenantId
+                : (typeof activeCurrent.tenantId === 'string' ? activeCurrent.tenantId : 'tenant-a')
+              const projectCode = typeof seedRev.projectCode === 'string' ? seedRev.projectCode : 'default'
+              upsertTableRowIfExists(restoredDb, domainName, 'generations', String(nextGen), {
+                generation: nextGen,
+                tenantId,
+                projectCode,
+                revisionId: 'rev-0',
+                snapshotVersion: seedRev.snapshotVersion ?? null,
+                snapshotPath: seedRev.snapshotPath ?? null,
+                ingressEnabled: false,
+                routeId: null,
+                boundGroupChatId: null,
+                recipientPolicy: null,
+                groupReadable: false,
+                boundRoute: null,
+                recordedAt: nowIso,
+              })
+            }
+          }
+          upsertTableRowIfExists(restoredDb, domainName, 'active_state', 'current', updatedActive)
+        }
+      }
+    }
+    checkpointWalBestEffort(restoredDb)
   } finally {
     restoredDb.close()
   }
   await rename(tempOutput, options.outputSqlitePath)
+  await removeWalSidecars(options.outputSqlitePath)
 
   const preservedRevocations: PreservedRevocationsSummary = {
     highestAuthorizationSeq,
     capabilityDisables: capabilityDisables.sort((a, b) => a.disabledAtSeq - b.disabledAtSeq),
     revokedRevisionIds: revokedRevisionIds.sort(),
+    appliedRevokedRevisionIds: appliedRevokedRevisionIds.sort(),
     revokedDeviceIds: revokedDevices.map(([k]) => k).sort(),
     removedMemberIds: removedMembers.map(([k]) => k).sort(),
     revokedParticipantGrantIds: revokedParticipants.map(([k]) => k).sort(),

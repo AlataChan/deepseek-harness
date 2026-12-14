@@ -77,6 +77,12 @@ Each call resolves its provider at execution time, and registration or load orde
 
 A provider's availability is a cheap local check — for example whether its API key is present — and never makes network calls, so selection stays fast and deterministic.
 
+### Readiness inspection and dispatch events
+
+Call `ctx.web.inspectSearchReadiness()` or `ctx.web.inspectFetchReadiness()` to check the selected provider's registration, local configuration, and resolved credential presence without making network calls. The returned `WebCapabilityReadiness` object reports `ready: true` only when one provider is unambiguously selected, configured, and has any required credential, and otherwise returns a closed `WebReadinessIssueCode` (including `WEB_PROVIDER_CREDENTIAL_MISSING`).
+
+Before a selected provider runs, `search()` dispatches the `'web/search'` Cordis waterfall event and `fetch()` dispatches `'web/fetch'`. Listeners receive the resolved provider id, request, and optional `AbortSignal`, and must call `next()` to execute the provider or throw/return to gate or replace execution.
+
 ### Failures and recovery
 
 Failures throw `WebError` with a stable, machine-routable code; the message adds detail such as the missing provider id or the ambiguous candidate set. Callers route on the code and decide how to degrade. To change which backend a call uses, reconfigure the pinned id, mount or unmount providers, or fix the provider's configuration so its availability check passes.
@@ -103,8 +109,8 @@ The package is built on one deliberate separation:
 
 | File | Role |
 |---|---|
-| [`src/index.ts`](src/index.ts) | Plugin entry: the `WebRuntime` service, both provider registries, and execution-time selection |
-| [`src/types.ts`](src/types.ts) | Vocabulary: request/result types, the closed `WebFetchBody` union, and the `WebError` taxonomy |
+| [`src/index.ts`](src/index.ts) | Plugin entry: the `WebRuntime` service, provider registries, readiness inspection, execution-time selection, and `web/search` / `web/fetch` waterfall dispatch |
+| [`src/types.ts`](src/types.ts) | Request/result types, readiness and dispatch-context types, the closed `WebFetchBody` union, and the `WebError` taxonomy |
 
 ### Data model
 
@@ -148,7 +154,7 @@ No direct invalidation; the named consumer owns any request-prefix changes.
 
 These limits define when the service is incomplete on its own. They are current package constraints.
 
-- **No observation surface** — there is no provider-change event and no capability-status query; availability is observable only by running a search or fetch and routing the thrown code, and the no-provider failure is the generic `WEB_PROVIDER_UNAVAILABLE` with no per-provider reason enumeration ([Agent Note](../../../.agents/notes/archived/simplification/2026-07-04-drop-unconsumed-web-observation-surface.md)).
+- **No provider-change event** — `inspectSearchReadiness()` and `inspectFetchReadiness()` query the selected provider's non-network readiness on demand, but there is no push event when providers mount or unmount, and an unconfigured empty selection reports `WEB_PROVIDER_UNAVAILABLE` without per-provider reason enumeration ([Agent Note](../../../.agents/notes/archived/simplification/2026-07-04-drop-unconsumed-web-observation-surface.md)).
 - **Search requests carry only `query` and `maxResults`** — provider-neutral controls (recency, domain filters, regional hints, search depth) are deferred until the backends can honor them ([seam Agent Note](../../../.agents/notes/implemented/architecture/2026-06-24-web-capability-seam.md)).
 - **`WebFetchBody` has no `pdf` arm** — text-extractable PDF support is named deferred work; the closed union makes adding it a compile-enforced change across the web packages.
 - **Provider-backed page extraction is out of scope of `fetch()`** — a Firecrawl/Tavily-style `web_extract` capability is deferred rather than widening the fetch operation.
@@ -163,7 +169,7 @@ This Dev Note is working context for maintainers: open questions and undecided d
 
 #### Future: observing provider state
 
-No provider-change event or capability-status query exists; consumers observe availability only by executing a call and routing the thrown code. Restoring a small observation surface is possible if a consumer needs per-provider reasons, but the archived simplification note records why the earlier one was dropped.
+`inspectSearchReadiness()` and `inspectFetchReadiness()` cover pull-based non-network readiness for the selected provider. Push notifications for provider registration changes and per-provider reasons across multiple candidates remain deferred; the archived simplification note records why an earlier broader observer was dropped.
 
 </details>
 

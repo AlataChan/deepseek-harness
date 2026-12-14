@@ -2598,7 +2598,10 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
     if (!log) throw new Error('Owned Session log is unavailable after durability barrier')
     const result = reconcileDelivery(receipt, log)
     if (result.state === 'completed' || result.state === 'failed' || result.state === 'cancelled') {
-      await this.storeTerminal(deliveryKey, receipt, result)
+      const presented = await this.presentReply(deliveryKey, result)
+      if (presented.state === 'completed' || presented.state === 'failed' || presented.state === 'cancelled') {
+        await this.storeTerminal(deliveryKey, receipt, presented)
+      }
       return
     }
     throw new Error(`Delivery '${deliveryKey}' has no durable terminal outcome`)
@@ -2725,17 +2728,20 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
       return { id: request.id, type: 'get_delivery_ack', deliveryKey: request.deliveryKey,
         reconciliation: { state: 'admitted', requestId: receipt.requestId, sessionId: receipt.sessionId }, ...notice }
     }
-    const presented = this.presentReply(request.deliveryKey, reconciliation)
+    const presented = await this.presentReply(request.deliveryKey, reconciliation)
     await this.persistObservedSettlement(request.deliveryKey, receipt, presented)
     return { id: request.id, type: 'get_delivery_ack', deliveryKey: request.deliveryKey, reconciliation: presented, ...notice }
   }
 
-  private presentReply(deliveryKey: string, reconciliation: DeliveryReconciliationResult): DeliveryReconciliationResult {
+  private async presentReply(deliveryKey: string, reconciliation: DeliveryReconciliationResult): Promise<DeliveryReconciliationResult> {
     if (reconciliation.state !== 'completed') return reconciliation
     if (this.cloudDeploymentStore !== undefined) {
       const pin = this.cloudDeploymentStore.getPinnedDelivery(deliveryKey)
       const pinnedSession = this.pinnedSessions.get(reconciliation.sessionId)
       if (pin?.webCapabilityRevoked === true || pinnedSession?.webPermit?.revokedDuringExecution === true) {
+        if (pin !== undefined) {
+          await this.cloudDeploymentStore.suppressPinnedDeliveryAfterWebRevocation(deliveryKey)
+        }
         return {
           state: 'failed',
           requestId: reconciliation.requestId,
@@ -2770,6 +2776,23 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
               requestId: reconciliation.requestId,
               sessionId: reconciliation.sessionId,
               error: liveAuth.reason,
+            }
+          }
+          const webCapCheck = await this.cloudDeploymentStore.recheckContributedWebCapabilitiesForDelivery({
+            deliveryKey,
+            revisionId: spec.revisionId,
+            employeeId: spec.manifest.target.id,
+            audience,
+          })
+          if (!webCapCheck.allowed) {
+            if (pinnedSession?.webPermit !== undefined) {
+              pinnedSession.webPermit.revokedDuringExecution = true
+            }
+            return {
+              state: 'failed',
+              requestId: reconciliation.requestId,
+              sessionId: reconciliation.sessionId,
+              error: webCapCheck.reason,
             }
           }
         }
@@ -2822,7 +2845,8 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
         if (!log) throw new Error('Owned Session log is unavailable after durability barrier')
         const result = reconcileDelivery(receipt, log)
         if (result.state === 'completed' || result.state === 'failed' || result.state === 'cancelled') {
-          await this.persistObservedSettlement(receipt.deliveryKey, receipt, result)
+          const presented = await this.presentReply(receipt.deliveryKey, result)
+          await this.persistObservedSettlement(receipt.deliveryKey, receipt, presented)
           continue
         }
         throw new Error(`Delivery '${receipt.deliveryKey}' has no durable terminal outcome`)
@@ -3188,10 +3212,10 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
     }
   }
 
-  private authorizePublishedResult(
+  private async authorizePublishedResult(
     request: AuthorizeResultRequest,
     pinnedSpec: PinnedManifestExecution,
-  ): AuthorizeResultResponse {
+  ): Promise<AuthorizeResultResponse> {
     const identity = parseIngressDeliveryKey(request.deliveryKey)
     const person = this.resolvePersonForPublishedDelivery(identity, pinnedSpec)
     if (request.purpose === 'group_notice') {
@@ -3263,6 +3287,7 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
       }
     }
     if (pinnedSpec.pin.webCapabilityRevoked === true) {
+      await this.cloudDeploymentStore?.suppressPinnedDeliveryAfterWebRevocation(request.deliveryKey)
       return {
         id: request.id,
         type: 'authorize_result_ack',
@@ -3315,6 +3340,21 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
         deliveryKey: request.deliveryKey,
         decision: 'deny',
         reason: liveAuth.reason,
+      }
+    }
+    const webCapCheck = await this.cloudDeploymentStore.recheckContributedWebCapabilitiesForDelivery({
+      deliveryKey: request.deliveryKey,
+      revisionId: pinnedSpec.revisionId,
+      employeeId: pinnedSpec.manifest.target.id,
+      audience,
+    })
+    if (!webCapCheck.allowed) {
+      return {
+        id: request.id,
+        type: 'authorize_result_ack',
+        deliveryKey: request.deliveryKey,
+        decision: 'deny',
+        reason: webCapCheck.reason,
       }
     }
     const effectivePerson = liveAuth.participantGrant?.person ?? person

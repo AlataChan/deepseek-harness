@@ -12,7 +12,7 @@
  */
 import { execFile, execFileSync, spawn } from 'node:child_process'
 import { createHash, X509Certificate } from 'node:crypto'
-import { existsSync } from 'node:fs'
+import { constants as fsConstants, existsSync } from 'node:fs'
 import { promises as fs } from 'node:fs'
 import https from 'node:https'
 import { dirname, join, resolve } from 'node:path'
@@ -242,6 +242,183 @@ async function reconcileStandaloneRoute(unit, etcRoot, slug) {
   return reconcileResidentRoute(dropInDir, etcRoot, slug, state)
 }
 
+/**
+ * Verify that none of the existing paths in `paths` is a symbolic link before root-run I/O.
+ * @param {readonly string[]} paths - Absolute filesystem paths to inspect.
+ */
+async function assertNoSymlinks(paths) {
+  for (const target of paths) {
+    let st
+    try {
+      st = await fs.lstat(target)
+    } catch (error) {
+      if (error && typeof error === 'object' && 'code' in error && error.code === 'ENOENT') continue
+      throw error
+    }
+    if (st.isSymbolicLink()) {
+      throw createCodedError('UNSAFE_PATH', `Refusing to follow symlink at '${target}'`)
+    }
+  }
+}
+
+/**
+ * Ensure the root-owned pre-upgrade backup directory for `slug` exists with strict mode `0700`.
+ * Placed directly under `/var/lib/dsh-im/backups/<slug>` so tenant service accounts cannot alter backups.
+ * @param {string} slug - Validated tenant slug.
+ * @returns {Promise<string>} Verified root-owned backup root directory.
+ */
+async function ensureRootOnlyBackupRoot(slug) {
+  const stateRoot = '/var/lib/dsh-im'
+  const rootStat = await fs.lstat(stateRoot)
+  if (rootStat.isSymbolicLink() || !rootStat.isDirectory() || rootStat.uid !== 0 || (rootStat.mode & 0o022) !== 0) {
+    throw createCodedError('UNSAFE_PATH', `Expected root-owned directory at '${stateRoot}'`)
+  }
+  const backupsParent = join(stateRoot, 'backups')
+  const tenantBackups = join(backupsParent, slug)
+  for (const dir of [backupsParent, tenantBackups]) {
+    if (!existsSync(dir)) {
+      await fs.mkdir(dir, { mode: 0o700 })
+      await fs.chmod(dir, 0o700)
+    }
+    const st = await fs.lstat(dir)
+    if (st.isSymbolicLink() || !st.isDirectory() || st.uid !== 0 || (st.mode & 0o077) !== 0) {
+      throw createCodedError('UNSAFE_PATH', `Backup directory '${dir}' must be root-owned with mode 0700`)
+    }
+  }
+  return tenantBackups
+}
+
+/**
+ * Capture existing regular profile files before reconciliation so failed cutover restores them verbatim.
+ * @param {string} profileDir - Installed profile directory.
+ * @returns {Promise<{ existed: boolean, pkg: Buffer | null, pkgMode: number, patch: Buffer | null, patchMode: number }>} Snapshot.
+ */
+async function readProfileSnapshot(profileDir) {
+  const pkgPath = join(profileDir, 'package.json')
+  const patchPath = join(profileDir, 'cordis.patch.yml')
+  await assertNoSymlinks([profileDir, pkgPath, patchPath])
+  if (!existsSync(profileDir)) {
+    return { existed: false, pkg: null, pkgMode: 0o644, patch: null, patchMode: 0o600 }
+  }
+  const readRegular = async (filePath, defaultMode) => {
+    try {
+      const st = await fs.lstat(filePath)
+      if (st.isSymbolicLink() || !st.isFile()) {
+        throw createCodedError('UNSAFE_PATH', `Profile file '${filePath}' must be a regular file`)
+      }
+      return { data: await fs.readFile(filePath), mode: st.mode & 0o777 }
+    } catch (error) {
+      if (error && typeof error === 'object' && 'code' in error && error.code === 'ENOENT') {
+        return { data: null, mode: defaultMode }
+      }
+      throw error
+    }
+  }
+  const pkg = await readRegular(pkgPath, 0o644)
+  const patch = await readRegular(patchPath, 0o600)
+  return { existed: true, pkg: pkg.data, pkgMode: pkg.mode, patch: patch.data, patchMode: patch.mode }
+}
+
+/**
+ * Atomically replace one regular profile file without following symlinks and set its owner/mode.
+ * @param {string} profileDir - Profile directory.
+ * @param {string} fileName - Basename (`package.json` or `cordis.patch.yml`).
+ * @param {Buffer | string} contents - File contents.
+ * @param {number} mode - POSIX mode.
+ * @param {string} owner - `user:group` owner specification.
+ */
+async function writeProfileFileAtomic(profileDir, fileName, contents, mode, owner) {
+  const destPath = join(profileDir, fileName)
+  await assertNoSymlinks([profileDir, destPath])
+  const tmpPath = join(profileDir, `.upgrade-${fileName}-${process.pid}-${Date.now()}`)
+  const handle = await fs.open(tmpPath, 'wx', mode)
+  try {
+    await handle.writeFile(contents)
+    await handle.chmod(mode)
+    await handle.sync()
+  } catch (error) {
+    await handle.close().catch(() => { /* ignore */ })
+    await fs.unlink(tmpPath).catch(() => { /* ignore */ })
+    throw error
+  }
+  await handle.close()
+  runCmd('chown', [owner, tmpPath])
+  await fs.rename(tmpPath, destPath)
+}
+
+/**
+ * Restore a previously captured profile snapshot after a failed cutover.
+ * @param {string} profileDir - Installed profile directory.
+ * @param {{ existed: boolean, pkg: Buffer | null, pkgMode: number, patch: Buffer | null, patchMode: number }} snapshot - Prior files.
+ * @param {string} owner - `user:group` owner specification.
+ */
+async function restoreProfileSnapshot(profileDir, snapshot, owner) {
+  const pkgPath = join(profileDir, 'package.json')
+  const patchPath = join(profileDir, 'cordis.patch.yml')
+  if (snapshot.pkg !== null) {
+    await writeProfileFileAtomic(profileDir, 'package.json', snapshot.pkg, snapshot.pkgMode, owner)
+  } else {
+    await fs.rm(pkgPath, { force: true })
+  }
+  if (snapshot.patch !== null) {
+    await writeProfileFileAtomic(profileDir, 'cordis.patch.yml', snapshot.patch, snapshot.patchMode, owner)
+  } else {
+    await fs.rm(patchPath, { force: true })
+  }
+}
+
+/**
+ * Return whether a systemd unit is currently active/activating/reloading.
+ * @param {string} unitName - Systemd unit name.
+ * @returns {boolean} True when active.
+ */
+function unitIsActive(unitName) {
+  try {
+    const state = execFileSync('systemctl', ['show', '--property=ActiveState', '--value', unitName], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+    }).trim()
+    return state === 'active' || state === 'activating' || state === 'reloading'
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Run the shipped `octopus-store-recovery.mjs` helper using the release bundle's embedded Node binary
+ * and return its parsed JSON stdout, preserving structured error codes on failure.
+ * @param {string} nodeBin - Embedded Node binary (`<release>/bin/node`).
+ * @param {string} scriptPath - Embedded recovery script (`<release>/scripts/octopus-store-recovery.mjs`).
+ * @param {readonly string[]} args - CLI arguments for the recovery script.
+ * @returns {Record<string, any>} Parsed JSON response.
+ */
+function runStoreRecoveryJson(nodeBin, scriptPath, args) {
+  try {
+    const stdout = execFileSync(nodeBin, [scriptPath, ...args], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+    }).trim()
+    return JSON.parse(stdout)
+  } catch (error) {
+    const stderr = error && typeof error === 'object' && 'stderr' in error
+      ? String(error.stderr ?? '').trim()
+      : ''
+    if (stderr) {
+      try {
+        const parsed = JSON.parse(stderr.split('\n').at(-1) ?? '')
+        if (parsed && typeof parsed.code === 'string' && typeof parsed.message === 'string') {
+          throw createCodedError(parsed.code, parsed.message)
+        }
+      } catch (inner) {
+        if (inner && typeof inner === 'object' && 'code' in inner && typeof inner.code === 'string' && inner.code !== 'ERR_INVALID_ARG_TYPE' && !(inner instanceof SyntaxError)) {
+          throw inner
+        }
+      }
+    }
+    throw error
+  }
+}
+
 async function switchInstalledRelease(releaseDir, moveRelease) {
   const installRoot = '/opt/octopus'
   const { unit, tenantId, slug } = await installedResidentUnit()
@@ -254,15 +431,31 @@ async function switchInstalledRelease(releaseDir, moveRelease) {
   if (typeof tag !== 'string' || !/^[a-zA-Z0-9_-]{1,96}$/.test(tag)) throw createCodedError('INVALID_RELEASE', 'Invalid release build identifier')
   const stage = await fs.mkdtemp(join(releases, `upgrade-${tag}-`))
   const helper = join(installRoot, 'bin/octopus-first-admin')
+  const recoveryHelper = join(installRoot, 'bin/octopus-store-recovery')
   const hadHelper = existsSync(helper)
+  const hadRecoveryHelper = existsSync(recoveryHelper)
+  const tenantUser = `dsh-im-${slug}`
+  const tenantOwner = `${tenantUser}:${tenantUser}`
+  const tenantBase = `/var/lib/dsh-im/${slug}`
+  const tenantProfileDir = join(tenantBase, 'home/profiles/tenant-a-resident')
+  const residentSqlite = join(tenantBase, 'state/tenant-runtime.sqlite')
   const ingressEnvPath = '/etc/dsh-im/ingress.env'
   const ingressProfileDir = '/var/lib/dsh-im/ingress/home/profiles/im-ingress'
   const hasIngressEnv = existsSync(ingressEnvPath)
-  let previousIngressPkg = null
-  let previousIngressPatch = null
+  const wasIngressActive = hasIngressEnv && unitIsActive('dsh-im-ingress.service')
+  let previousResidentProfile = null
+  let residentProfileUpdated = false
+  let previousIngressProfile = null
   let ingressProfileUpdated = false
+  let servicesStopped = false
+  let sqliteBackupDir = null
+  let sqlitePreviousVersion = null
+  let sqliteVersionChanged = false
+  let sqliteUpgrade = null
   let switched = false
   let restoreRouteConfig
+  const stageNode = join(stage, 'bin/node')
+  const stageRecoveryScript = join(stage, 'scripts/octopus-store-recovery.mjs')
   try {
     if (moveRelease) {
       try {
@@ -274,41 +467,90 @@ async function switchInstalledRelease(releaseDir, moveRelease) {
     } else {
       await fs.cp(releaseDir, stage, { recursive: true, verbatimSymlinks: true })
     }
+    runCmd('chmod', ['-R', 'a+rX', stage])
     await fs.chmod(stage, 0o755)
+    await fs.chmod(stageNode, 0o755)
+    await fs.access(stageNode, fsConstants.X_OK)
     await fs.access(join(stage, 'scripts/octopus-first-admin.mjs'))
-    // Take a verified pre-upgrade backup of the resident SQLite store before switching releases.
-    const residentSqlite = `/var/lib/dsh-im/${slug}/state/tenant-runtime.sqlite`
-    if (existsSync(residentSqlite)) {
-      const backupDir = `/var/lib/dsh-im/${slug}/backups/pre-upgrade-${tag}-${Date.now()}`
-      await fs.mkdir(backupDir, { recursive: true, mode: 0o700 })
-      const backupSqlite = join(backupDir, 'store-backup.sqlite')
-      runCmd(join(previous, 'node/bin/node'), [
-        '--input-type=module',
-        '-e',
-        `import { DatabaseSync } from 'node:sqlite'; import { createHash } from 'node:crypto'; import { readFileSync, writeFileSync } from 'node:fs';`
-        + ` const db = new DatabaseSync(${JSON.stringify(residentSqlite)}, { readOnly: true });`
-        + ` const row = db.prepare('SELECT version FROM units WHERE name = ?').get('im_cloud_deployment');`
-        + ` db.exec("VACUUM INTO '" + ${JSON.stringify(backupSqlite)}.replaceAll("'", "''") + "'");`
-        + ` db.close();`
-        + ` const buf = readFileSync(${JSON.stringify(backupSqlite)});`
-        + ` const sha256 = createHash('sha256').update(buf).digest('hex');`
-        + ` writeFileSync(${JSON.stringify(join(backupDir, 'backup-manifest.json'))}, JSON.stringify({ version: 1, domain: 'im_cloud_deployment', schemaVersion: row?.version ?? 0, sourcePath: ${JSON.stringify(residentSqlite)}, backupFileName: 'store-backup.sqlite', sha256, bytes: buf.byteLength, createdAt: new Date().toISOString() }, null, 2) + '\\n', { mode: 0o600 });`,
+    await fs.access(stageRecoveryScript)
+
+    await assertNoSymlinks([
+      tenantBase,
+      join(tenantBase, 'home'),
+      join(tenantBase, 'home/profiles'),
+      tenantProfileDir,
+      join(tenantProfileDir, 'package.json'),
+      join(tenantProfileDir, 'cordis.patch.yml'),
+      join(tenantBase, 'state'),
+      residentSqlite,
+    ])
+    if (hasIngressEnv) {
+      await assertNoSymlinks([
+        '/var/lib/dsh-im/ingress',
+        '/var/lib/dsh-im/ingress/home',
+        '/var/lib/dsh-im/ingress/home/profiles',
+        ingressProfileDir,
+        join(ingressProfileDir, 'package.json'),
+        join(ingressProfileDir, 'cordis.patch.yml'),
       ])
     }
+
+    // Stop active services before taking the verified pre-upgrade backup and stamping SQLite.
+    if (wasIngressActive) {
+      runCmd('systemctl', ['stop', 'dsh-im-ingress.service'], true)
+    }
+    runCmd('systemctl', ['stop', unit])
+    servicesStopped = true
+
+    // Take a root-owned SHA-256 verified pre-upgrade backup and stamp v4 -> v5 using embedded Node.
+    if (existsSync(residentSqlite)) {
+      const backupRoot = await ensureRootOnlyBackupRoot(slug)
+      sqliteBackupDir = join(backupRoot, `pre-upgrade-${tag}-${Date.now()}`)
+      sqliteUpgrade = runStoreRecoveryJson(stageNode, stageRecoveryScript, [
+        'upgrade',
+        '--sqlite', residentSqlite,
+        '--backup-dir', sqliteBackupDir,
+        '--owner', tenantOwner,
+        '--require-stopped-unit', unit,
+        '--release-dir', stage,
+      ])
+      if (!sqliteUpgrade.skipped) {
+        sqlitePreviousVersion = sqliteUpgrade.previousSchemaVersion
+        sqliteVersionChanged = typeof sqliteUpgrade.previousSchemaVersion === 'number'
+          && typeof sqliteUpgrade.newSchemaVersion === 'number'
+          && sqliteUpgrade.previousSchemaVersion < sqliteUpgrade.newSchemaVersion
+      }
+    }
+
+    // Reconcile the installed resident profile with the new release and snapshot for cutover rollback.
+    previousResidentProfile = await readProfileSnapshot(tenantProfileDir)
+    if (!previousResidentProfile.existed) {
+      await fs.mkdir(tenantProfileDir, { recursive: true, mode: 0o700 })
+      runCmd('chown', [tenantOwner, tenantProfileDir])
+    }
+    const residentProfileSrc = join(stage, 'examples/profiles/tenant-a-resident')
+    const newResidentPkg = await fs.readFile(join(residentProfileSrc, 'package.json'))
+    const newResidentPatch = (await fs.readFile(join(residentProfileSrc, 'cordis.patch.yml'), 'utf8'))
+      .replaceAll('/var/lib/dsh-im/a', tenantBase)
+    await writeProfileFileAtomic(tenantProfileDir, 'package.json', newResidentPkg, 0o644, tenantOwner)
+    await writeProfileFileAtomic(tenantProfileDir, 'cordis.patch.yml', newResidentPatch, 0o600, tenantOwner)
+    residentProfileUpdated = true
+
     if (hasIngressEnv && existsSync(ingressProfileDir)) {
-      previousIngressPkg = await fs.readFile(join(ingressProfileDir, 'package.json'), 'utf8').catch(() => null)
-      previousIngressPatch = await fs.readFile(join(ingressProfileDir, 'cordis.patch.yml'), 'utf8').catch(() => null)
+      previousIngressProfile = await readProfileSnapshot(ingressProfileDir)
       const ingressProfileSrc = join(stage, 'examples/profiles/ingress')
-      await fs.copyFile(join(ingressProfileSrc, 'package.json'), join(ingressProfileDir, 'package.json'))
-      const ingressPatch = (await fs.readFile(join(ingressProfileSrc, 'cordis.patch.yml'), 'utf8'))
+      const newIngressPkg = await fs.readFile(join(ingressProfileSrc, 'package.json'))
+      const newIngressPatch = (await fs.readFile(join(ingressProfileSrc, 'cordis.patch.yml'), 'utf8'))
         .replaceAll('/var/lib/dsh-im/ingress', '/var/lib/dsh-im/ingress')
-      await fs.writeFile(join(ingressProfileDir, 'cordis.patch.yml'), ingressPatch, { mode: 0o600 })
-      runCmd('chown', ['dsh-im-ingress:dsh-im-ingress', join(ingressProfileDir, 'package.json'), join(ingressProfileDir, 'cordis.patch.yml')])
+      await writeProfileFileAtomic(ingressProfileDir, 'package.json', newIngressPkg, 0o644, 'dsh-im-ingress:dsh-im-ingress')
+      await writeProfileFileAtomic(ingressProfileDir, 'cordis.patch.yml', newIngressPatch, 0o600, 'dsh-im-ingress:dsh-im-ingress')
       ingressProfileUpdated = true
     }
+
     await atomicSymlink(stage, current)
     switched = true
     if (!hadHelper) await writeNodeWrapper(helper, join(current, 'scripts/octopus-first-admin.mjs'), installRoot)
+    if (!hadRecoveryHelper) await writeNodeWrapper(recoveryHelper, join(current, 'scripts/octopus-store-recovery.mjs'), installRoot)
     restoreRouteConfig = await reconcileStandaloneRoute(unit, '/etc/dsh-im', slug)
     if (restoreRouteConfig) runCmd('systemctl', ['daemon-reload'])
     runCmd('systemctl', ['restart', unit])
@@ -316,26 +558,60 @@ async function switchInstalledRelease(releaseDir, moveRelease) {
       runCmd('systemctl', ['restart', 'dsh-im-ingress.service'])
     }
     const status = await waitForResident(unit, '/etc/dsh-im', tenantId, slug, stage)
-    process.stdout.write(JSON.stringify({ ok: true, upgraded: true, ...status }) + '\n')
+    process.stdout.write(JSON.stringify({
+      ok: true,
+      upgraded: true,
+      ...status,
+      ...(sqliteUpgrade ? { sqliteUpgrade } : {}),
+    }) + '\n')
   } catch (error) {
-    if (switched) {
+    try {
+      if (hasIngressEnv || wasIngressActive) {
+        runCmd('systemctl', ['stop', 'dsh-im-ingress.service'], true)
+      }
+      runCmd('systemctl', ['stop', unit], true)
       if (restoreRouteConfig) {
-        await restoreRouteConfig()
-        runCmd('systemctl', ['daemon-reload'])
+        await restoreRouteConfig().catch(() => { /* best effort rollback */ })
+        runCmd('systemctl', ['daemon-reload'], true)
       }
-      if (ingressProfileUpdated) {
-        if (previousIngressPkg !== null) await fs.writeFile(join(ingressProfileDir, 'package.json'), previousIngressPkg, { mode: 0o600 })
-        if (previousIngressPatch !== null) await fs.writeFile(join(ingressProfileDir, 'cordis.patch.yml'), previousIngressPatch, { mode: 0o600 })
-        runCmd('chown', ['dsh-im-ingress:dsh-im-ingress', join(ingressProfileDir, 'package.json'), join(ingressProfileDir, 'cordis.patch.yml')], true)
+      if (residentProfileUpdated && previousResidentProfile !== null) {
+        await restoreProfileSnapshot(tenantProfileDir, previousResidentProfile, tenantOwner)
+          .catch(() => { /* best effort rollback */ })
       }
-      await atomicSymlink(previous, current)
-      if (!hadHelper) await fs.rm(helper, { force: true })
-      runCmd('systemctl', ['restart', unit])
-      if (hasIngressEnv) {
-        runCmd('systemctl', ['restart', 'dsh-im-ingress.service'], true)
+      if (ingressProfileUpdated && previousIngressProfile !== null) {
+        await restoreProfileSnapshot(ingressProfileDir, previousIngressProfile, 'dsh-im-ingress:dsh-im-ingress')
+          .catch(() => { /* best effort rollback */ })
       }
+      if (sqliteVersionChanged && sqliteBackupDir !== null && sqlitePreviousVersion !== null && existsSync(stageNode) && existsSync(stageRecoveryScript)) {
+        try {
+          runStoreRecoveryJson(stageNode, stageRecoveryScript, [
+            'recover-rollback',
+            '--backup-dir', sqliteBackupDir,
+            '--newer-sqlite', residentSqlite,
+            '--output-sqlite', residentSqlite,
+            '--target-schema-version', String(sqlitePreviousVersion),
+            '--owner', tenantOwner,
+            '--require-stopped-unit', unit,
+            '--release-dir', stage,
+          ])
+        } catch {
+          // Leave verified backup intact on disk for explicit operator recovery if rollback restore fails.
+        }
+      }
+      if (switched) {
+        await atomicSymlink(previous, current)
+        if (!hadHelper) await fs.rm(helper, { force: true })
+        if (!hadRecoveryHelper) await fs.rm(recoveryHelper, { force: true })
+      }
+      if (servicesStopped || switched) {
+        runCmd('systemctl', ['restart', unit], true)
+        if (hasIngressEnv || wasIngressActive) {
+          runCmd('systemctl', ['restart', 'dsh-im-ingress.service'], true)
+        }
+      }
+    } finally {
+      await fs.rm(stage, { recursive: true, force: true }).catch(() => { /* ignore */ })
     }
-    await fs.rm(stage, { recursive: true, force: true })
     throw error
   }
 }
@@ -425,6 +701,11 @@ async function main() {
   await writeNodeWrapper(
     join(installRoot, 'bin/octopus-first-admin'),
     `${installRoot}/current/scripts/octopus-first-admin.mjs`,
+    installRoot,
+  )
+  await writeNodeWrapper(
+    join(installRoot, 'bin/octopus-store-recovery'),
+    `${installRoot}/current/scripts/octopus-store-recovery.mjs`,
     installRoot,
   )
 

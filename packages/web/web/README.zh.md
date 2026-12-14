@@ -77,6 +77,12 @@ const page = await ctx.web.fetch({ url: 'https://example.com' })
 
 提供方的可用性是一项廉价的局部检查——例如其 API 密钥是否存在——并且从不发起网络调用，因此选择保持快速且确定。
 
+### 就绪度检查与分发事件
+
+调用 `ctx.web.inspectSearchReadiness()` 或 `ctx.web.inspectFetchReadiness()` 可在不发起网络请求的情况下检查所选提供方的注册状态、本地配置与已解析凭证是否存在。返回的 `WebCapabilityReadiness` 对象仅在恰好唯一选中一个提供方、配置有效且所需凭证就绪时报告 `ready: true`，否则返回封闭的 `WebReadinessIssueCode`（包括 `WEB_PROVIDER_CREDENTIAL_MISSING`）。
+
+在所选提供方运行前，`search()` 会分发 `'web/search'` Cordis waterfall 事件，`fetch()` 会分发 `'web/fetch'`。监听器收到已解析的提供方 id、请求和可选 `AbortSignal`，必须调用 `next()` 以执行提供方，或通过抛出错误／直接返回来拦截或替换执行。
+
 ### 失败与恢复
 
 失败抛出 `WebError`，携带稳定、可按机器路由的 code；消息补充细节，例如缺失的提供方 id 或歧义候选集合。调用方按 code 路由并决定如何降级。要改变一次调用使用的后端，请重新配置固定的 id、挂载或卸载提供方，或修正提供方配置使其可用性检查通过。
@@ -103,8 +109,8 @@ const page = await ctx.web.fetch({ url: 'https://example.com' })
 
 | 文件 | 职责 |
 |---|---|
-| [`src/index.ts`](src/index.ts) | 插件入口：`WebRuntime` 服务、两个提供方注册表与执行时选择 |
-| [`src/types.ts`](src/types.ts) | 词汇：请求／结果类型、封闭的 `WebFetchBody` 联合与 `WebError` 分类体系 |
+| [`src/index.ts`](src/index.ts) | 插件入口：`WebRuntime` 服务、提供方注册表、就绪度检查、执行时选择与 `web/search`／`web/fetch` waterfall 分发 |
+| [`src/types.ts`](src/types.ts) | 请求／结果类型、就绪度与分发上下文类型、封闭的 `WebFetchBody` 联合与 `WebError` 分类体系 |
 
 ### 数据模型
 
@@ -148,7 +154,7 @@ const page = await ctx.web.fetch({ url: 'https://example.com' })
 
 这些限制说明本服务单独使用时在哪些方面不完整。它们是当前包约束。
 
-- **没有观测接口**：没有提供方变更事件或能力状态查询；可用性只能通过执行搜索或抓取并按抛出的 code 路由来观测，无提供方失败是通用的 `WEB_PROVIDER_UNAVAILABLE`，不枚举逐提供方原因（见 [Agent Note](../../../.agents/notes/archived/simplification/2026-07-04-drop-unconsumed-web-observation-surface.md)）。
+- **没有提供方变更事件**：`inspectSearchReadiness()` 与 `inspectFetchReadiness()` 可按需执行无网络的所选提供方就绪度查询，但提供方挂载或卸载时仍无推送事件，且未配置提供方 id 且无可用提供方时仍返回通用的 `WEB_PROVIDER_UNAVAILABLE`，不枚举逐提供方原因（见 [Agent Note](../../../.agents/notes/archived/simplification/2026-07-04-drop-unconsumed-web-observation-surface.md)）。
 - **搜索请求只携带 `query` 与 `maxResults`**：提供方无关的控制项（新近程度、域名过滤条件、区域提示、搜索深度）暂缓至后端都能诚实支持时（见 [seam Agent Note](../../../.agents/notes/implemented/architecture/2026-06-24-web-capability-seam.zh.md)）。
 - **`WebFetchBody` 没有 `pdf` 分支**：可提取文本的 PDF 支持属于明确的延期工作；封闭联合会使新增该分支成为跨 web 包、由编译强制执行的变更。
 - **提供方支持的页面提取不属于 `fetch()` 范围**：Firecrawl/Tavily 风格的 `web_extract` 能力延期，而不会扩展抓取操作。
@@ -163,7 +169,7 @@ const page = await ctx.web.fetch({ url: 'https://example.com' })
 
 #### 未来：观测提供方状态
 
-没有提供方变更事件或能力状态查询；消费方只能通过执行调用并按抛出的 code 路由来观测可用性。如果消费方需要逐提供方原因，恢复一个小的观测接口是可行的，但已归档的简化笔记记录了为何放弃此前的那个接口。
+`inspectSearchReadiness()` 与 `inspectFetchReadiness()` 已覆盖针对所选提供方的拉取式无网络就绪度查询。提供方注册变更推送通知以及跨多候选提供方的逐项诊断原因仍保持延期；已归档的简化笔记记录了为何放弃此前更宽泛的观测器。
 
 </details>
 

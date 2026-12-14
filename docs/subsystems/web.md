@@ -124,6 +124,90 @@ A provider's `available(): boolean` is a cheap LOCAL check (credential presence,
 
 Selection never depends on registration, config, or HMR order: a capability has an explicit provider id (config `searchProvider`/`fetchProvider`, or the matching env var feeding the same field), or auto-selects when exactly one usable provider is registered; multiple usable providers with no configured id is `WEB_PROVIDER_AMBIGUOUS`, not first-wins. Each operation reads the configured id when it runs, so a saved settings change applies to the next search or fetch without remounting `ctx.web`.
 
+`inspectSearchReadiness()` and `inspectFetchReadiness()` apply the same non-network selection rules on demand and consult the selected provider's optional `inspectReadiness()` hook. When a configured provider is registered and locally configured but lacks a required credential, readiness reports `WEB_PROVIDER_CREDENTIAL_MISSING` alongside an opaque `credentialRef` without revealing secret material.
+
+```ts type-equiv
+/** Non-network readiness failure codes reported by {@link WebRuntime} inspection. */
+type WebReadinessIssueCode =
+  | 'WEB_PROVIDER_UNAVAILABLE'
+  | 'WEB_PROVIDER_CONFIGURED_MISSING'
+  | 'WEB_PROVIDER_CONFIGURED_UNAVAILABLE'
+  | 'WEB_PROVIDER_AMBIGUOUS'
+  | 'WEB_PROVIDER_CREDENTIAL_MISSING'
+```
+
+```ts type-equiv
+/** Non-network readiness facts reported by one registered web provider. */
+interface WebProviderReadinessCheck {
+  /** Whether the provider's local configuration is valid for dispatch. */
+  readonly configured: boolean
+  /** Whether this provider requires a credential before dispatching. */
+  readonly credentialRequired: boolean
+  /** Whether a required credential currently resolves locally without network I/O. */
+  readonly credentialPresent: boolean
+  /** Optional opaque credential reference name (never a secret value). */
+  readonly credentialRef?: string | undefined
+  /** Optional diagnostic detail when not ready. */
+  readonly reason?: string | undefined
+}
+```
+
+```ts type-equiv
+/** Non-network readiness snapshot for one web capability (`search` or `fetch`). */
+interface WebCapabilityReadiness {
+  /** Capability inspected. */
+  readonly capability: 'search' | 'fetch'
+  /** True only when a provider is unambiguously selected, configured, and has any required credential. */
+  readonly ready: boolean
+  /** Resolved provider id when selection identified one registered provider. */
+  readonly providerId: string | null
+  /** Explicitly configured provider id, when set. */
+  readonly configuredProviderId: string | null
+  /** Whether at least one matching provider is registered. */
+  readonly registered: boolean
+  /** Whether the selected provider's local configuration is valid. */
+  readonly configured: boolean
+  /** Whether the selected provider requires a credential. */
+  readonly credentialRequired: boolean
+  /** Whether a required credential resolves locally (never reveals the secret). */
+  readonly credentialPresent: boolean
+  /** Opaque credential reference configured on the selected provider, when any. */
+  readonly credentialRef: string | null
+  /** Closed readiness failure code when `ready` is false. */
+  readonly code: WebReadinessIssueCode | null
+  /** Human-readable non-secret explanation when `ready` is false. */
+  readonly reason: string | null
+}
+```
+
+## Dispatch interception
+
+After provider selection succeeds, `search()` dispatches the `'web/search'` waterfall event and `fetch()` dispatches `'web/fetch'` before invoking the selected provider. Listeners receive the resolved `providerId`, normalized request, and optional `AbortSignal`, and must call `next()` to run the provider or throw or return to gate or replace execution.
+
+```ts type-equiv
+/** Search dispatch payload observed by `web/search` waterfall listeners. */
+interface WebSearchDispatchContext {
+  /** Selected registered provider id that will execute when `next()` runs. */
+  readonly providerId: string
+  /** Normalized search request. */
+  readonly request: WebSearchRequest
+  /** Optional caller cancellation signal. */
+  readonly signal?: AbortSignal | undefined
+}
+```
+
+```ts type-equiv
+/** Fetch dispatch payload observed by `web/fetch` waterfall listeners. */
+interface WebFetchDispatchContext {
+  /** Selected registered provider id that will execute when `next()` runs. */
+  readonly providerId: string
+  /** Normalized fetch request. */
+  readonly request: WebFetchRequest
+  /** Optional caller cancellation signal. */
+  readonly signal?: AbortSignal | undefined
+}
+```
+
 ## Fetch network policy
 
 The shipped Cordis, Code, and Standard presets expose `web_fetch` in every sandbox and approval mode without per-call confirmation. File sandbox presets do not govern Web network access. A deployment that needs confirmation must add a `tools/pre-execute` policy or disable fetch.
@@ -136,7 +220,7 @@ The HTTP provider resolves each actual request, rejects non-public answers inclu
 
 ## The service
 
-`WebRuntime` registers search and fetch providers, rejects duplicate ids with `WEB_DUPLICATE_PROVIDER`, and resolves providers at execution time with structured selection errors. The local fetch backend accepts only HTTP(S), rejects credentials, resolves each hostname once, rejects any answer set containing a non-public IPv4 or IPv6 destination or an active-prefix NAT64 translation to non-public IPv4, pins the request connection to the validated addresses, repeats those checks for every same-origin redirect hop, caps redirects, bytes, characters, and time, and decodes the body; the tool owns presentation.
+`WebRuntime` registers search and fetch providers, rejects duplicate ids with `WEB_DUPLICATE_PROVIDER`, inspects non-network provider readiness, resolves providers at execution time with structured selection errors, and dispatches `web/search` and `web/fetch` waterfall events around provider execution. The local fetch backend accepts only HTTP(S), rejects credentials, resolves each hostname once, rejects any answer set containing a non-public IPv4 or IPv6 destination or an active-prefix NAT64 translation to non-public IPv4, pins the request connection to the validated addresses, repeats those checks for every same-origin redirect hop, caps redirects, bytes, characters, and time, and decodes the body; the tool owns presentation.
 
 <!-- BEGIN GENERATED cordis-surface (gen-cordis-catalog.ts) — do not edit between markers -->
 
@@ -181,6 +265,20 @@ registerSearchProvider(provider: WebSearchProvider): () => void
 registerFetchProvider(provider: WebFetchProvider): () => void
 
 /**
+ * Inspect non-network readiness for the selected search provider, checking
+ * registration, local configuration, and resolved credential presence.
+ * @returns Non-secret readiness status for web search.
+ */
+inspectSearchReadiness(): Promise<WebCapabilityReadiness>
+
+/**
+ * Inspect non-network readiness for the selected fetch provider, checking
+ * registration, local configuration, and resolved credential presence.
+ * @returns Non-secret readiness status for web fetch.
+ */
+inspectFetchReadiness(): Promise<WebCapabilityReadiness>
+
+/**
  * Run one search through the selected provider. Resolves the provider at call
  * time with the selection rules above; throws {@link WebError} when the
  * capability cannot run. The seam enforces `request.maxResults` on the result:
@@ -200,6 +298,46 @@ async search(request: WebSearchRequest, signal?: AbortSignal): Promise<WebSearch
  * @returns the retrieval outcome; non-2xx responses resolve descriptively.
  */
 async fetch(request: WebFetchRequest, signal?: AbortSignal): Promise<WebFetchResult>
+```
+
+Source: [`packages/web/web/src/index.ts`](../../packages/web/web/src/index.ts)
+
+<a id="web-events"></a>
+
+### `web/*` events
+
+<a id="webfetch--waterfall"></a>
+
+#### `web/fetch` — waterfall
+
+Intercept one resolved web fetch dispatch before it reaches the selected provider. Call `next()` to run the provider, or throw/return to gate or replace execution.
+
+```ts cordis-catalog
+/**
+ * Intercept one resolved web fetch dispatch before it reaches the selected provider.
+ * Call `next()` to run the provider, or throw/return to gate or replace execution.
+ * @param dispatch - resolved provider id, fetch request, and cancellation signal.
+ * @mode waterfall
+ */
+'web/fetch'(this: WebRuntime, dispatch: WebFetchDispatchContext, next: () => Promise<WebFetchResult>): Promise<WebFetchResult>
+```
+
+Source: [`packages/web/web/src/index.ts`](../../packages/web/web/src/index.ts)
+
+<a id="websearch--waterfall"></a>
+
+#### `web/search` — waterfall
+
+Intercept one resolved web search dispatch before it reaches the selected provider. Call `next()` to run the provider, or throw/return to gate or replace execution.
+
+```ts cordis-catalog
+/**
+ * Intercept one resolved web search dispatch before it reaches the selected provider.
+ * Call `next()` to run the provider, or throw/return to gate or replace execution.
+ * @param dispatch - resolved provider id, search request, and cancellation signal.
+ * @mode waterfall
+ */
+'web/search'(this: WebRuntime, dispatch: WebSearchDispatchContext, next: () => Promise<WebSearchResult>): Promise<WebSearchResult>
 ```
 
 Source: [`packages/web/web/src/index.ts`](../../packages/web/web/src/index.ts)

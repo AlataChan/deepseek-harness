@@ -124,6 +124,90 @@ type WebFetchBody =
 
 选择从不依赖注册顺序、配置顺序或 HMR（热模块替换）顺序：一项能力要么有显式的提供方 id（配置 `searchProvider`／`fetchProvider`，或填充同一字段的对应环境变量），要么在恰好只有一个可用提供方注册时自动选择；如果存在多个可用提供方却未配置 id，则抛出 `WEB_PROVIDER_AMBIGUOUS`，而不会选用最先注册的提供方。每次操作在执行时读取配置的 id，因此保存的设置变更无需重新挂载 `ctx.web` 即对下一次搜索或抓取生效。
 
+`inspectSearchReadiness()` 与 `inspectFetchReadiness()` 按需应用相同的无网络选择规则，并查询所选提供方可选的 `inspectReadiness()` 钩子。当已配置的提供方已注册且本地配置有效、但缺少必需凭证时，就绪度会返回 `WEB_PROVIDER_CREDENTIAL_MISSING` 与不透明的 `credentialRef`，而不泄露秘密内容。
+
+```ts type-equiv
+/** Non-network readiness failure codes reported by {@link WebRuntime} inspection. */
+type WebReadinessIssueCode =
+  | 'WEB_PROVIDER_UNAVAILABLE'
+  | 'WEB_PROVIDER_CONFIGURED_MISSING'
+  | 'WEB_PROVIDER_CONFIGURED_UNAVAILABLE'
+  | 'WEB_PROVIDER_AMBIGUOUS'
+  | 'WEB_PROVIDER_CREDENTIAL_MISSING'
+```
+
+```ts type-equiv
+/** Non-network readiness facts reported by one registered web provider. */
+interface WebProviderReadinessCheck {
+  /** Whether the provider's local configuration is valid for dispatch. */
+  readonly configured: boolean
+  /** Whether this provider requires a credential before dispatching. */
+  readonly credentialRequired: boolean
+  /** Whether a required credential currently resolves locally without network I/O. */
+  readonly credentialPresent: boolean
+  /** Optional opaque credential reference name (never a secret value). */
+  readonly credentialRef?: string | undefined
+  /** Optional diagnostic detail when not ready. */
+  readonly reason?: string | undefined
+}
+```
+
+```ts type-equiv
+/** Non-network readiness snapshot for one web capability (`search` or `fetch`). */
+interface WebCapabilityReadiness {
+  /** Capability inspected. */
+  readonly capability: 'search' | 'fetch'
+  /** True only when a provider is unambiguously selected, configured, and has any required credential. */
+  readonly ready: boolean
+  /** Resolved provider id when selection identified one registered provider. */
+  readonly providerId: string | null
+  /** Explicitly configured provider id, when set. */
+  readonly configuredProviderId: string | null
+  /** Whether at least one matching provider is registered. */
+  readonly registered: boolean
+  /** Whether the selected provider's local configuration is valid. */
+  readonly configured: boolean
+  /** Whether the selected provider requires a credential. */
+  readonly credentialRequired: boolean
+  /** Whether a required credential resolves locally (never reveals the secret). */
+  readonly credentialPresent: boolean
+  /** Opaque credential reference configured on the selected provider, when any. */
+  readonly credentialRef: string | null
+  /** Closed readiness failure code when `ready` is false. */
+  readonly code: WebReadinessIssueCode | null
+  /** Human-readable non-secret explanation when `ready` is false. */
+  readonly reason: string | null
+}
+```
+
+## 分发拦截
+
+提供方选择成功后，在调用所选提供方之前，`search()` 会分发 `'web/search'` waterfall 事件，`fetch()` 会分发 `'web/fetch'`。监听器收到已解析的 `providerId`、规范化请求和可选 `AbortSignal`，必须调用 `next()` 以运行提供方，或通过抛出错误／直接返回来拦截或替换执行。
+
+```ts type-equiv
+/** Search dispatch payload observed by `web/search` waterfall listeners. */
+interface WebSearchDispatchContext {
+  /** Selected registered provider id that will execute when `next()` runs. */
+  readonly providerId: string
+  /** Normalized search request. */
+  readonly request: WebSearchRequest
+  /** Optional caller cancellation signal. */
+  readonly signal?: AbortSignal | undefined
+}
+```
+
+```ts type-equiv
+/** Fetch dispatch payload observed by `web/fetch` waterfall listeners. */
+interface WebFetchDispatchContext {
+  /** Selected registered provider id that will execute when `next()` runs. */
+  readonly providerId: string
+  /** Normalized fetch request. */
+  readonly request: WebFetchRequest
+  /** Optional caller cancellation signal. */
+  readonly signal?: AbortSignal | undefined
+}
+```
+
 ## 抓取网络策略
 
 已交付的 Cordis、Code 与 Standard preset 会在所有 sandbox 和审批模式下暴露 `web_fetch`，无需逐次确认。文件 sandbox preset 不管辖 Web 网络访问。需要确认步骤的部署必须添加 `tools/pre-execute` 策略或禁用抓取。
@@ -136,7 +220,7 @@ HTTP 提供方会解析每个实际请求，拒绝包括通过当前 DNS64 前�
 
 ## 服务
 
-`WebRuntime` 注册搜索与抓取提供方，以 `WEB_DUPLICATE_PROVIDER` 拒绝重复 id，并在执行时以结构化的选择错误解析提供方。本地抓取后端仅接受 HTTP(S)、拒绝凭证、对每个 hostname 只解析一次、拒绝包含任一非公开 IPv4／IPv6 目的地址或经当前前缀转换到非公开 IPv4 的 NAT64 地址的解析结果、把请求连接固定到已验证地址、对每一次同源重定向跳转重复这些校验、限制重定向次数、字节数、字符数和时间，并解码正文；展示由工具负责。
+`WebRuntime` 注册搜索与抓取提供方，以 `WEB_DUPLICATE_PROVIDER` 拒绝重复 id，支持无网络提供方就绪度检查，在执行时以结构化的选择错误解析提供方，并在提供方执行前后分发 `web/search` 与 `web/fetch` waterfall 事件。本地抓取后端仅接受 HTTP(S)、拒绝凭证、对每个 hostname 只解析一次、拒绝包含任一非公开 IPv4／IPv6 目的地址或经当前前缀转换到非公开 IPv4 的 NAT64 地址的解析结果、把请求连接固定到已验证地址、对每一次同源重定向跳转重复这些校验、限制重定向次数、字节数、字符数和时间，并解码正文；展示由工具负责。
 
 <!-- BEGIN GENERATED cordis-surface (gen-cordis-catalog.ts) — do not edit between markers -->
 
@@ -181,6 +265,20 @@ registerSearchProvider(provider: WebSearchProvider): () => void
 registerFetchProvider(provider: WebFetchProvider): () => void
 
 /**
+ * Inspect non-network readiness for the selected search provider, checking
+ * registration, local configuration, and resolved credential presence.
+ * @returns Non-secret readiness status for web search.
+ */
+inspectSearchReadiness(): Promise<WebCapabilityReadiness>
+
+/**
+ * Inspect non-network readiness for the selected fetch provider, checking
+ * registration, local configuration, and resolved credential presence.
+ * @returns Non-secret readiness status for web fetch.
+ */
+inspectFetchReadiness(): Promise<WebCapabilityReadiness>
+
+/**
  * Run one search through the selected provider. Resolves the provider at call
  * time with the selection rules above; throws {@link WebError} when the
  * capability cannot run. The seam enforces `request.maxResults` on the result:
@@ -200,6 +298,46 @@ async search(request: WebSearchRequest, signal?: AbortSignal): Promise<WebSearch
  * @returns the retrieval outcome; non-2xx responses resolve descriptively.
  */
 async fetch(request: WebFetchRequest, signal?: AbortSignal): Promise<WebFetchResult>
+```
+
+Source: [`packages/web/web/src/index.ts`](../../packages/web/web/src/index.ts)
+
+<a id="web-events"></a>
+
+### `web/*` events
+
+<a id="webfetch--waterfall"></a>
+
+#### `web/fetch` — waterfall
+
+Intercept one resolved web fetch dispatch before it reaches the selected provider. Call `next()` to run the provider, or throw/return to gate or replace execution.
+
+```ts cordis-catalog
+/**
+ * Intercept one resolved web fetch dispatch before it reaches the selected provider.
+ * Call `next()` to run the provider, or throw/return to gate or replace execution.
+ * @param dispatch - resolved provider id, fetch request, and cancellation signal.
+ * @mode waterfall
+ */
+'web/fetch'(this: WebRuntime, dispatch: WebFetchDispatchContext, next: () => Promise<WebFetchResult>): Promise<WebFetchResult>
+```
+
+Source: [`packages/web/web/src/index.ts`](../../packages/web/web/src/index.ts)
+
+<a id="websearch--waterfall"></a>
+
+#### `web/search` — waterfall
+
+Intercept one resolved web search dispatch before it reaches the selected provider. Call `next()` to run the provider, or throw/return to gate or replace execution.
+
+```ts cordis-catalog
+/**
+ * Intercept one resolved web search dispatch before it reaches the selected provider.
+ * Call `next()` to run the provider, or throw/return to gate or replace execution.
+ * @param dispatch - resolved provider id, search request, and cancellation signal.
+ * @mode waterfall
+ */
+'web/search'(this: WebRuntime, dispatch: WebSearchDispatchContext, next: () => Promise<WebSearchResult>): Promise<WebSearchResult>
 ```
 
 Source: [`packages/web/web/src/index.ts`](../../packages/web/web/src/index.ts)

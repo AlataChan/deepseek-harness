@@ -15,8 +15,11 @@
   en: b96bcdf42ced9eab
   zh: aa927e2450238557
 /web-access/provider-availability:
-  en: da78eb96d684ad47
-  zh: 4b726cc04c92ef13
+  en: d45a002b9d9e1580
+  zh: 4b302dcad73ad4fc
+/web-access/dispatch-interception:
+  en: 491f75e0e2c12883
+  zh: e16ae53d49edcfd5
 /web-access/fetch-network-policy:
   en: 261fce9249be8b2b
   zh: bf6abf77679aca6d
@@ -24,5 +27,5 @@
   en: b07c04f462b4a0d9
   zh: de5f09cd2fb0324c
 /web-access/the-service:
-  en: c81fdcdfd6e22861
-  zh: ac906c9148942041
+  en: b9a5d8dd78913065
+  zh: a853701e6c3e2b2d

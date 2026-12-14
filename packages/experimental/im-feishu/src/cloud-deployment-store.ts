@@ -1349,6 +1349,22 @@ export class CloudDeploymentStore implements AdminControlHandler {
     return this.mutate(async () => {
       const existing = this.pinnedDeliveries.get(deliveryKey)
       if (!existing) return undefined
+      if (purpose === 'result' && existing.webCapabilityRevoked === true) {
+        for (const [key, row] of this.webDispatchAudit.entries()) {
+          if (row.deliveryKey !== deliveryKey) continue
+          if (row.settlementStatus === 'sent' || row.settlementStatus === 'suppressed') continue
+          if (row.outcome === 'dispatched' || row.outcome === 'reserved') {
+            await this.webDispatchAudit.put(key, {
+              ...row,
+              outcome: 'suppressed_after_revocation',
+              reasonCode: row.reasonCode ?? 'CAPABILITY_DISABLED',
+              settlementStatus: 'suppressed',
+              providerMessageId: null,
+            })
+          }
+        }
+        return existing
+      }
       const status = outcome === 'lost' ? 'unknown' : 'sent'
       const updated: PinnedDeliveryRecord = purpose === 'group_notice'
         ? { ...existing, groupNoticeStatus: status }
@@ -2131,6 +2147,12 @@ export class CloudDeploymentStore implements AdminControlHandler {
       if (!target) {
         throw new CloudDeploymentError('REVISION_NOT_FOUND', 404, `Revision '${input.revisionId}' does not exist`)
       }
+      if (
+        (target.revokedAt !== undefined && target.revokedAt !== null)
+        || (target.status === 'failed' && target.lastError?.startsWith('Revoked before binary rollback') === true)
+      ) {
+        throw new CloudDeploymentError('GRANT_REVOKED', 403, `Revision '${target.revisionId}' was explicitly revoked and cannot be activated`)
+      }
       this.assertTenantAndProject(actor, target.tenantId, target.projectCode)
 
       const active = this.currentActiveState()
@@ -2223,6 +2245,9 @@ export class CloudDeploymentStore implements AdminControlHandler {
       const target = this.revisions.get(input.targetRevisionId)
       if (!target) {
         throw new CloudDeploymentError('REVISION_NOT_FOUND', 404, `Revision '${input.targetRevisionId}' does not exist`)
+      }
+      if (target.revokedAt !== undefined && target.revokedAt !== null) {
+        throw new CloudDeploymentError('GRANT_REVOKED', 403, `Revision '${target.revisionId}' was explicitly revoked and cannot be rolled back to`)
       }
       this.assertTenantAndProject(actor, target.tenantId, target.projectCode)
 
@@ -6659,7 +6684,10 @@ export class CloudDeploymentStore implements AdminControlHandler {
     if (!rev) {
       return { allowed: false, kind: 'revoked', reason: `Pinned revision '${input.revisionId}' is no longer present` }
     }
-    if (rev.revokedAt !== undefined && rev.revokedAt !== null) {
+    if (
+      (rev.revokedAt !== undefined && rev.revokedAt !== null)
+      || (rev.status === 'failed' && rev.lastError?.startsWith('Revoked before binary rollback') === true)
+    ) {
       return { allowed: false, kind: 'revoked', reason: `Revision '${input.revisionId}' was explicitly revoked` }
     }
 
@@ -7160,6 +7188,205 @@ export class CloudDeploymentStore implements AdminControlHandler {
         settlementStatus: null,
         providerMessageId: null,
       })
+    })
+  }
+
+  /**
+   * Durably mark a pinned delivery as web-revoked and flip any unsettled contributed web dispatch
+   * audit rows to `suppressed_after_revocation` / `suppressed` without touching already-sent rows.
+   *
+   * @param deliveryKey - Canonical ingress delivery key.
+   * @param reasonCode - Closed denial/suppression reason code.
+   */
+  suppressPinnedDeliveryAfterWebRevocation(deliveryKey: string, reasonCode = 'CAPABILITY_DISABLED'): Promise<void> {
+    return this.mutate(async () => {
+      const pin = this.pinnedDeliveries.get(deliveryKey)
+      if (pin !== undefined && pin.webCapabilityRevoked !== true) {
+        await this.pinnedDeliveries.put(deliveryKey, { ...pin, webCapabilityRevoked: true })
+      }
+      for (const [key, row] of this.webDispatchAudit.entries()) {
+        if (row.deliveryKey !== deliveryKey) continue
+        if (row.settlementStatus === 'sent' || row.settlementStatus === 'suppressed') continue
+        if (row.outcome === 'dispatched' || row.outcome === 'reserved') {
+          await this.webDispatchAudit.put(key, {
+            ...row,
+            outcome: 'suppressed_after_revocation',
+            reasonCode: row.reasonCode ?? reasonCode,
+            settlementStatus: 'suppressed',
+            providerMessageId: null,
+          })
+        }
+      }
+    })
+  }
+
+  /**
+   * Recheck every web capability that durably contributed to `deliveryKey` (via `web_dispatch_audit`
+   * across process restarts) inside the sole-writer authorization order immediately before reply
+   * presentation or authorized outbound send. If any contributed capability was disabled or revoked
+   * after provider completion, marks the pinned delivery revoked and suppresses its audit rows.
+   *
+   * @param input - Delivery key, pinned revision, employee, and delivery audience.
+   * @returns Allow with checked capabilities, or deny with the revoked capabilities and reason.
+   */
+  recheckContributedWebCapabilitiesForDelivery(input: {
+    readonly deliveryKey: string
+    readonly revisionId: string
+    readonly employeeId: string
+    readonly audience: CapabilityAudience
+  }): Promise<
+    | { readonly allowed: true; readonly checkedCapabilities: readonly OptionalWebCapability[] }
+    | { readonly allowed: false; readonly revokedCapabilities: readonly OptionalWebCapability[]; readonly reason: string }
+  > {
+    return this.mutate(async () => {
+      const pin = this.pinnedDeliveries.get(input.deliveryKey)
+      const deliveryRows: Array<readonly [string, WebDispatchAuditRecord]> = []
+      const contributedRows: Array<readonly [string, WebDispatchAuditRecord]> = []
+      let alreadySuppressed = pin?.webCapabilityRevoked === true
+      for (const [key, row] of this.webDispatchAudit.entries()) {
+        if (row.deliveryKey !== input.deliveryKey) continue
+        deliveryRows.push([key, row])
+        if (row.outcome === 'suppressed_after_revocation' || row.settlementStatus === 'suppressed') {
+          alreadySuppressed = true
+        }
+        if ((row.outcome === 'dispatched' || row.outcome === 'reserved') && row.settlementStatus !== 'sent') {
+          contributedRows.push([key, row])
+        }
+      }
+
+      if (alreadySuppressed) {
+        if (pin !== undefined && pin.webCapabilityRevoked !== true) {
+          await this.pinnedDeliveries.put(input.deliveryKey, { ...pin, webCapabilityRevoked: true })
+        }
+        const revokedSet = new Set<OptionalWebCapability>()
+        for (const [key, row] of contributedRows) {
+          revokedSet.add(row.capability)
+          if (row.settlementStatus !== 'suppressed' || row.outcome !== 'suppressed_after_revocation') {
+            await this.webDispatchAudit.put(key, {
+              ...row,
+              outcome: 'suppressed_after_revocation',
+              reasonCode: row.reasonCode ?? 'CAPABILITY_DISABLED',
+              settlementStatus: 'suppressed',
+              providerMessageId: null,
+            })
+          }
+        }
+        for (const [, row] of deliveryRows) {
+          if (row.outcome === 'suppressed_after_revocation' || row.settlementStatus === 'suppressed') {
+            revokedSet.add(row.capability)
+          }
+        }
+        return {
+          allowed: false,
+          revokedCapabilities: [...revokedSet],
+          reason: 'Web capability was revoked before result delivery',
+        }
+      }
+
+      if (contributedRows.length === 0) {
+        return { allowed: true, checkedCapabilities: [] }
+      }
+
+      const rev = this.revisions.get(input.revisionId)
+      const leadSeat = rev?.manifest
+        ? (rev.manifest.seats.find(s => s.role === 'lead') ?? rev.manifest.seats[0])
+        : undefined
+      const revRevoked = rev !== undefined && (
+        (rev.revokedAt !== undefined && rev.revokedAt !== null)
+        || (rev.status === 'failed' && rev.lastError?.startsWith('Revoked before binary rollback') === true)
+      )
+      if (!rev || rev.manifest === null || !leadSeat || revRevoked) {
+        const reasonCode = revRevoked ? 'REVISION_REVOKED' : 'REVISION_NOT_FOUND'
+        const revokedSet = new Set<OptionalWebCapability>()
+        for (const [key, row] of contributedRows) {
+          revokedSet.add(row.capability)
+          await this.webDispatchAudit.put(key, {
+            ...row,
+            outcome: 'suppressed_after_revocation',
+            reasonCode,
+            settlementStatus: 'suppressed',
+            providerMessageId: null,
+          })
+        }
+        if (pin !== undefined && pin.webCapabilityRevoked !== true) {
+          await this.pinnedDeliveries.put(input.deliveryKey, { ...pin, webCapabilityRevoked: true })
+        }
+        return {
+          allowed: false,
+          revokedCapabilities: [...revokedSet],
+          reason: revRevoked
+            ? `Revision '${input.revisionId}' was explicitly revoked before result delivery`
+            : `Pinned revision '${input.revisionId}' is no longer available`,
+        }
+      }
+
+      const webReadiness = await this.resolveWebReadiness()
+      const availableOptionalTools = webReadiness !== undefined
+        ? availableOptionalWebToolsFromReadiness(webReadiness)
+        : undefined
+      const resolutionCache = new Map<string, ReturnType<typeof resolveEffectiveSeatCapabilities>>()
+      const revokedRowReasons = new Map<string, string>()
+      const revokedCaps = new Set<OptionalWebCapability>()
+      const checkedCaps = new Set<OptionalWebCapability>()
+
+      for (const [key, row] of contributedRows) {
+        checkedCaps.add(row.capability)
+        const targetEmployeeId = row.employeeId || input.employeeId
+        const targetAudience = row.audience
+        const cacheKey = `${targetEmployeeId}:${targetAudience}`
+        let resolved = resolutionCache.get(cacheKey)
+        if (resolved === undefined) {
+          resolved = resolveEffectiveSeatCapabilities({
+            manifestVersion: rev.manifest.manifestVersion,
+            sourceKind: rev.manifest.sourceKind,
+            seat: leadSeat,
+            role: rev.manifest.sourceKind === 'standing_team' ? 'team-lead' : 'private',
+            audience: targetAudience,
+            ...(availableOptionalTools !== undefined ? { availableOptionalTools } : {}),
+            disabledCapabilities: this.listDisabledCapabilities(targetEmployeeId),
+            revisionApprovedAtSeq: rev.approvedAtSeq ?? null,
+            ...(webReadiness !== undefined ? { groupWebGrantsSupported: webReadiness.groupWebGrantsSupported } : {}),
+          })
+          resolutionCache.set(cacheKey, resolved)
+        }
+        if (!resolved.effectiveWebCapabilities.includes(row.capability)) {
+          revokedCaps.add(row.capability)
+          const masked = resolved.maskedWebCapabilities.includes(row.capability)
+          revokedRowReasons.set(key, masked ? 'CAPABILITY_DISABLED' : 'CAPABILITY_NOT_GRANTED')
+        }
+      }
+
+      if (revokedCaps.size > 0) {
+        for (const [key, row] of contributedRows) {
+          const revokedCode = revokedRowReasons.get(key)
+          if (revokedCode !== undefined) {
+            await this.webDispatchAudit.put(key, {
+              ...row,
+              outcome: 'suppressed_after_revocation',
+              reasonCode: revokedCode,
+              settlementStatus: 'suppressed',
+              providerMessageId: null,
+            })
+          } else {
+            await this.webDispatchAudit.put(key, {
+              ...row,
+              reasonCode: row.reasonCode ?? 'DELIVERY_SUPPRESSED_AFTER_REVOCATION',
+              settlementStatus: 'suppressed',
+              providerMessageId: null,
+            })
+          }
+        }
+        if (pin !== undefined && pin.webCapabilityRevoked !== true) {
+          await this.pinnedDeliveries.put(input.deliveryKey, { ...pin, webCapabilityRevoked: true })
+        }
+        return {
+          allowed: false,
+          revokedCapabilities: [...revokedCaps],
+          reason: `Web capability (${[...revokedCaps].join(', ')}) was revoked before result delivery`,
+        }
+      }
+
+      return { allowed: true, checkedCapabilities: [...checkedCaps] }
     })
   }
 
