@@ -1147,6 +1147,7 @@ systemctl daemon-reload`)
      console.log(JSON.stringify({
        reactivateDenied,
        deviceToken: enrolled.deviceToken,
+       sessionToken: enrolled.adminSession.sessionToken,
        replacementRevisionId: sub.request.candidateRevisionId,
        decisionStatus: dec.request.status,
        versions,
@@ -1155,6 +1156,7 @@ systemctl daemon-reload`)
   )) as {
     readonly reactivateDenied: boolean
     readonly deviceToken: string
+    readonly sessionToken: string
     readonly replacementRevisionId: string
     readonly decisionStatus: string
     readonly versions: readonly string[]
@@ -1221,6 +1223,12 @@ systemctl daemon-reload`)
     '--upgrade-existing',
   ])
   requireCondition(reupgradeRes.code === 0, `Re-upgrade from rolled-back v4 to v5 failed: ${reupgradeRes.stderr}`)
+  const reupgradeParsed = JSON.parse(reupgradeRes.stdout) as {
+    readonly ok: boolean
+    readonly sqliteUpgrade: { readonly backupDir: string }
+  }
+  const cycle2BackupDir = reupgradeParsed.sqliteUpgrade.backupDir
+  requireCondition(cycle2BackupDir.startsWith('/var/lib/dsh-im/backups/a/'), `Expected Cycle-2 backupDir, got ${cycle2BackupDir}`)
   const reupgradedReady = await waitForResidentTlsReady(5)
   requireCondition(
     JSON.stringify(reupgradedReady.manifestVersions) === '[1,2,3]',
@@ -1297,6 +1305,171 @@ systemctl daemon-reload`)
     reupgradedCapabilities: reupgradedReady,
     carryForwardVerification,
     reupgradeNextPublication: reupgradeNextSub,
+  })
+
+  // (h) Cycle 2 complete rollback -> immediate in-place retry (with Cycle-1 reservation tombstone in Cycle-2 backup!)
+  //     -> live v4 controls + intervening invitation refusal -> Cycle 2 v4 -> v5 re-upgrade!
+  const cycle2DisableStatus = JSON.parse(await inside(
+    '/opt/octopus/current/bin/node', '--input-type=module', '-e',
+    `import https from 'node:https';
+     import { readFileSync } from 'node:fs';
+     const ca = readFileSync('/var/lib/dsh-im/a/state/admin-cert.pem');
+     const body = JSON.stringify({
+       employeeId: 'emp-qa',
+       capability: 'web_fetch',
+       audience: 'private',
+       expectedAuthorizationSeq: ${carryForwardVerification.authorizationSeq},
+       operationId: 'op-qa-c2-stop-fetch',
+       reason: 'qa cycle 2 fetch stop',
+     });
+     const res = await new Promise((resolve, reject) => {
+       const req = https.request('https://127.0.0.1:8444/v1/admin/deployments/capabilities/disable', {
+         method: 'POST', ca, minVersion: 'TLSv1.3',
+         headers: {
+           'content-type': 'application/json',
+           'content-length': Buffer.byteLength(body),
+           authorization: 'Bearer ' + ${JSON.stringify(liveV4PostRollbackPub.sessionToken)},
+         },
+       }, r => {
+         const chunks = [];
+         r.on('data', c => chunks.push(c));
+         r.on('end', () => resolve({ status: r.statusCode, body: JSON.parse(Buffer.concat(chunks).toString('utf8')) }));
+       });
+       req.on('error', reject);
+       req.end(body);
+     });
+     console.log(JSON.stringify({ status: res.status, authorizationSeq: res.body?.authorizationSeq ?? null }));`,
+  )) as { readonly status: number; readonly authorizationSeq: number | null }
+  requireCondition(
+    cycle2DisableStatus.status === 200 && cycle2DisableStatus.authorizationSeq !== null && cycle2DisableStatus.authorizationSeq >= 6,
+    `Expected Cycle-2 web_fetch disable to advance authorizationSeq >= 6, got ${JSON.stringify(cycle2DisableStatus)}`,
+  )
+
+  await inside('systemctl', 'stop', 'dsh-im-a-resident.service')
+  const c2RollbackRun1 = await insideExit([
+    '/opt/octopus/bin/octopus-store-recovery', 'recover-rollback',
+    '--backup-dir', cycle2BackupDir,
+    '--newer-sqlite', '/var/lib/dsh-im/a/state/tenant-runtime.sqlite',
+    '--output-sqlite', '/var/lib/dsh-im/a/state/tenant-runtime.sqlite',
+    '--target-schema-version', '4',
+    '--target-release-dir', legacyV4Dir,
+    '--owner', 'dsh-im-a:dsh-im-a',
+    '--require-stopped-unit', 'dsh-im-a-resident.service',
+  ])
+  requireCondition(c2RollbackRun1.code === 0, `Cycle 2 rollback Run #1 failed: ${c2RollbackRun1.stderr}`)
+  const c2Run1Json = JSON.parse(c2RollbackRun1.stdout) as typeof recoveryReceipt
+
+  const c2RollbackRun2 = await insideExit([
+    '/opt/octopus/bin/octopus-store-recovery', 'recover-rollback',
+    '--backup-dir', cycle2BackupDir,
+    '--newer-sqlite', '/var/lib/dsh-im/a/state/tenant-runtime.sqlite',
+    '--output-sqlite', '/var/lib/dsh-im/a/state/tenant-runtime.sqlite',
+    '--target-schema-version', '4',
+    '--owner', 'dsh-im-a:dsh-im-a',
+    '--require-stopped-unit', 'dsh-im-a-resident.service',
+  ])
+  requireCondition(c2RollbackRun2.code === 0, `Cycle 2 in-place retry Run #2 failed: ${c2RollbackRun2.stderr}`)
+  const c2Run2Json = JSON.parse(c2RollbackRun2.stdout) as typeof recoveryReceipt
+  for (const c2Receipt of [c2Run1Json, c2Run2Json]) {
+    requireCondition(c2Receipt.preservedRevocations.highestAuthorizationSeq >= 6, `Cycle 2 rollback must preserve authorizationSeq >= 6, got ${c2Receipt.preservedRevocations.highestAuthorizationSeq}`)
+    requireCondition(c2Receipt.preservedRevocations.capabilityDisables.length === 2, `Cycle 2 rollback must preserve both capability disables, got ${JSON.stringify(c2Receipt.preservedRevocations.capabilityDisables)}`)
+    requireCondition(JSON.stringify(c2Receipt.preservedRevocations.revokedRevisionIds) === '["rev-preexisting"]', `Cycle 2 rollback must keep exact revokedRevisionIds without manufacturing revocations, got ${JSON.stringify(c2Receipt.preservedRevocations.revokedRevisionIds)}`)
+    requireCondition(c2Receipt.reconciliation.newerRevisionIds.includes(reupgradeNextSub.nextV5RevisionId), `Cycle 2 rollback must preserve reconciliation for ${reupgradeNextSub.nextV5RevisionId}`)
+    requireCondition(c2Receipt.snapshotReconciliation.nextAllocatedSnapshotVersion === 'v5', `Expected Cycle 2 nextAllocatedSnapshotVersion v5, got ${c2Receipt.snapshotReconciliation.nextAllocatedSnapshotVersion}`)
+  }
+
+  // Boot real legacy v4 after Cycle 2 double rollback, create a live v4 org invitation, and prove retry refuses without clobbering it!
+  await inside('systemctl', 'start', 'dsh-im-a-resident.service')
+  await waitForResidentTlsReady(4)
+  const c2V4Invite = JSON.parse(await inside(
+    '/opt/octopus/current/bin/node', '--input-type=module', '-e',
+    `import { readFileSync } from 'node:fs';
+     import { RemoteResidentAdminClient } from '/opt/octopus/current/node_modules/@deepseek-ai/dsh-experimental-im-feishu/lib/index.js';
+     const ca = readFileSync('/var/lib/dsh-im/a/state/admin-cert.pem', 'utf8');
+     const client = new RemoteResidentAdminClient({
+       endpointUrl: 'https://127.0.0.1:8444',
+       caCertPem: ca,
+       serverCertSha256: ${JSON.stringify(freshInstall.serverCertSha256)},
+     });
+     const inv = await client.createInvitation(${JSON.stringify(liveV4PostRollbackPub.sessionToken)}, {
+       intendedMemberId: 'member-qa-c2-v4',
+       intendedDisplayName: 'QA C2 V4 Member',
+       authorizedProjects: ['proj-default'],
+     });
+     console.log(JSON.stringify({ inviteId: inv.invitation.inviteId }));`,
+  )) as { readonly inviteId: string }
+
+  await inside('systemctl', 'stop', 'dsh-im-a-resident.service')
+  const c2ShaBefore = (await inside('sha256sum', '/var/lib/dsh-im/a/state/tenant-runtime.sqlite')).split(/\s+/)[0]
+  const c2InterveningRetry = await insideExit([
+    '/opt/octopus/bin/octopus-store-recovery', 'recover-rollback',
+    '--backup-dir', cycle2BackupDir,
+    '--newer-sqlite', '/var/lib/dsh-im/a/state/tenant-runtime.sqlite',
+    '--output-sqlite', '/var/lib/dsh-im/a/state/tenant-runtime.sqlite',
+    '--target-schema-version', '4',
+    '--owner', 'dsh-im-a:dsh-im-a',
+    '--require-stopped-unit', 'dsh-im-a-resident.service',
+  ])
+  requireCondition(
+    c2InterveningRetry.code !== 0 && c2InterveningRetry.stderr.includes('ROLLBACK_PROJECTION_UNSAFE'),
+    `Expected ROLLBACK_PROJECTION_UNSAFE after live v4 invitation, got: ${c2InterveningRetry.stderr}`,
+  )
+  const c2ShaAfter = (await inside('sha256sum', '/var/lib/dsh-im/a/state/tenant-runtime.sqlite')).split(/\s+/)[0]
+  requireCondition(c2ShaBefore === c2ShaAfter, 'Failed Cycle-2 retry after live v4 invitation must leave tenant-runtime.sqlite unchanged')
+
+  // Restart v4 and complete Cycle 2 v4 -> v5 re-upgrade, verifying BOTH disables + rev-preexisting + live v4 invitation survive!
+  await inside('systemctl', 'start', 'dsh-im-a-resident.service')
+  await waitForResidentTlsReady(4)
+  await unpackReleaseVariant('/var/tmp/unpack-reupg2-v5', '-reupg2v5')
+  const reupgrade2Res = await insideExit([
+    '/var/tmp/unpack-reupg2-v5/release/bin/node',
+    '/var/tmp/unpack-reupg2-v5/release/scripts/octopus-linux-install.mjs',
+    '--release-dir', '/var/tmp/unpack-reupg2-v5/release',
+    '--upgrade-existing',
+  ])
+  requireCondition(reupgrade2Res.code === 0, `Cycle 2 re-upgrade from rolled-back v4 to v5 failed: ${reupgrade2Res.stderr}`)
+  const reupgraded2Ready = await waitForResidentTlsReady(5)
+  const cycle2FinalState = JSON.parse(await inside(
+    '/opt/octopus/current/bin/node', '--input-type=module', '-e',
+    `import { DatabaseSync } from 'node:sqlite';
+     const db = new DatabaseSync('/var/lib/dsh-im/a/state/tenant-runtime.sqlite', { readOnly: true });
+     const authRow = JSON.parse(db.prepare('SELECT value FROM "u_im_cloud_deployment_capability_auth_state" WHERE key = ?').get('current').value);
+     const disables = db.prepare('SELECT key FROM "u_im_cloud_deployment_capability_disables"').all().map(r => r.key).sort();
+     const revRow = JSON.parse(db.prepare('SELECT value FROM "u_im_cloud_deployment_revisions" WHERE key = ?').get('rev-preexisting').value);
+     const activeRow = JSON.parse(db.prepare('SELECT value FROM "u_im_cloud_deployment_active_state" WHERE key = ?').get('current').value);
+     const invRow = db.prepare('SELECT key FROM "u_im_cloud_deployment_org_invitations" WHERE key = ?').get(${JSON.stringify(c2V4Invite.inviteId)});
+     db.close();
+     console.log(JSON.stringify({
+       authorizationSeq: authRow.authorizationSeq,
+       disables,
+       revHasRevokedAt: typeof revRow.revokedAt === 'string' && revRow.revokedAt.length > 0,
+       activeRevisionId: activeRow.activeRevisionId,
+       invitePreserved: invRow !== undefined,
+     }));`,
+  )) as {
+    readonly authorizationSeq: number
+    readonly disables: readonly string[]
+    readonly revHasRevokedAt: boolean
+    readonly activeRevisionId: string
+    readonly invitePreserved: boolean
+  }
+  requireCondition(cycle2FinalState.authorizationSeq >= 6, `Expected Cycle 2 re-upgrade authorizationSeq >= 6, got ${cycle2FinalState.authorizationSeq}`)
+  requireCondition(
+    JSON.stringify(cycle2FinalState.disables) === '["emp-qa:web_fetch:private","emp-qa:web_search:private"]',
+    `Expected both disables after Cycle 2 re-upgrade, got ${JSON.stringify(cycle2FinalState.disables)}`,
+  )
+  requireCondition(cycle2FinalState.revHasRevokedAt, 'rev-preexisting revokedAt must survive Cycle 2 re-upgrade')
+  requireCondition(cycle2FinalState.activeRevisionId === liveV4PostRollbackPub.replacementRevisionId, 'Active replacement revision must survive Cycle 2 re-upgrade')
+  requireCondition(cycle2FinalState.invitePreserved, 'Live v4 invitation must survive Cycle 2 failed retry and re-upgrade')
+
+  recordCheck('cycle2_repeated_rollback_and_reupgrade', {
+    cycle2BackupDir,
+    cycle2DisableStatus,
+    cycle2Run1AndRun2Ok: true,
+    interveningInviteId: c2V4Invite.inviteId,
+    interveningRetryRefusedNoMutation: true,
+    reupgraded2Capabilities: reupgraded2Ready,
+    cycle2FinalState,
   })
 
   console.log(JSON.stringify({ ok: true, passedChecks: checks.length, checks, report }, null, 2))

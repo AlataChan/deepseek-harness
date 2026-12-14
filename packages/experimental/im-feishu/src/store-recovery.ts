@@ -395,6 +395,8 @@ const rollbackCarryForwardLedgerSchema = z.object({
   domain: z.string().min(1),
   restoredSchemaVersion: z.number().int().nonnegative(),
   verifiedBackupSha256: z.string().regex(SHA256_HEX_RE),
+  restoredStateSha256: z.string().regex(SHA256_HEX_RE).optional(),
+  ingressRestoredStateSha256: z.string().regex(SHA256_HEX_RE).optional(),
   recordedAt: z.iso.datetime(),
   preservedRevocations: rollbackPreservedRevocationsSchema,
   reconciliation: rollbackReconciliationReportSchema,
@@ -402,6 +404,102 @@ const rollbackCarryForwardLedgerSchema = z.object({
 }).strict()
 
 type RollbackCarryForwardLedger = z.infer<typeof rollbackCarryForwardLedgerSchema>
+
+function canonicalizeJsonValue(value: unknown): unknown {
+  if (Array.isArray(value)) {
+    return value.map(canonicalizeJsonValue)
+  }
+  if (typeof value === 'object' && value !== null) {
+    const record = value as Record<string, unknown>
+    const out: Record<string, unknown> = {}
+    for (const key of Object.keys(record).sort()) {
+      out[key] = canonicalizeJsonValue(record[key])
+    }
+    return out
+  }
+  return value
+}
+
+function canonicalizeSqliteCell(value: unknown): string {
+  if (value === null) return 'null'
+  if (value instanceof Uint8Array) return `blob:${Buffer.from(value).toString('hex')}`
+  if (typeof value === 'bigint') return `bigint:${value.toString()}`
+  if (typeof value === 'string') {
+    try {
+      const parsed: unknown = JSON.parse(value)
+      return `json:${JSON.stringify(canonicalizeJsonValue(parsed))}`
+    } catch {
+      return `str:${JSON.stringify(value)}`
+    }
+  }
+  return `val:${JSON.stringify(value)}`
+}
+
+function readSqliteLogicalTables(db: DatabaseSync): Map<string, {
+  readonly columns: readonly string[]
+  readonly rows: readonly string[]
+}> {
+  const out = new Map<string, { readonly columns: readonly string[]; readonly rows: readonly string[] }>()
+  const tables = db.prepare(
+    "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name ASC",
+  ).all() as Array<{ readonly name: string }>
+  for (const { name } of tables) {
+    const escaped = name.replaceAll('"', '""')
+    const columns = (db.prepare(`PRAGMA table_info("${escaped}")`).all() as Array<{
+      readonly cid: number
+      readonly name: string
+    }>).sort((a, b) => a.cid - b.cid).map(col => col.name)
+    const rawRows = db.prepare(`SELECT * FROM "${escaped}"`).all() as Array<Record<string, unknown>>
+    if (rawRows.length === 0) continue
+    const rows = rawRows
+      .map(row => JSON.stringify(columns.map(col => canonicalizeSqliteCell(row[col]))))
+      .sort()
+    out.set(name, { columns, rows })
+  }
+  return out
+}
+
+function computeSqliteLogicalStateDigest(db: DatabaseSync): string {
+  const hash = createHash('sha256')
+  const tables = readSqliteLogicalTables(db)
+  for (const name of [...tables.keys()].sort()) {
+    const table = tables.get(name)
+    if (table === undefined) continue
+    hash.update(`TABLE:${JSON.stringify(name)}:${JSON.stringify(table.columns)}\n`)
+    for (const row of table.rows) {
+      hash.update(`ROW:${row}\n`)
+    }
+  }
+  return hash.digest('hex')
+}
+
+function findFirstSqliteLogicalDiff(expectedDb: DatabaseSync, actualDb: DatabaseSync): string | null {
+  const expectedTables = readSqliteLogicalTables(expectedDb)
+  const actualTables = readSqliteLogicalTables(actualDb)
+  const allNames = [...new Set([...expectedTables.keys(), ...actualTables.keys()])].sort()
+  for (const name of allNames) {
+    const expected = expectedTables.get(name)
+    const actual = actualTables.get(name)
+    if (expected === undefined) {
+      return `table '${name}' (extra non-empty table in current store)`
+    }
+    if (actual === undefined) {
+      return `table '${name}' (missing rows in current store)`
+    }
+    if (JSON.stringify(expected.columns) !== JSON.stringify(actual.columns)) {
+      return `table '${name}' (column schema mismatch)`
+    }
+    if (expected.rows.length !== actual.rows.length) {
+      return `table '${name}' (row count ${actual.rows.length} differs from expected ${expected.rows.length})`
+    }
+    for (let i = 0; i < expected.rows.length; i += 1) {
+      if (expected.rows[i] !== actual.rows[i]) {
+        return `table '${name}' (row content mismatch)`
+      }
+    }
+  }
+  return null
+}
 
 function isRollbackTombstoneRevision(rev: Record<string, unknown>): boolean {
   return rev.tenantId === REVOKED_TOMBSTONE_TENANT_ID
@@ -1206,15 +1304,12 @@ export async function recoverStoreForBinaryRollback(options: {
   const backupDb = new DatabaseSync(sqliteBackupPath, { readOnly: true })
   const newerDb = new DatabaseSync(options.newerSqlitePath, { readOnly: true })
   let newerUnitVersion: number
+  let observedNewerStateSha256: string
   let backupRevisions: Map<string, Record<string, unknown>>
   let backupRequests: Map<string, Record<string, unknown>>
   let backupDeliveries: Map<string, Record<string, unknown>>
   let backupActiveState: Map<string, Record<string, unknown>>
   let backupGenerations: Map<string, Record<string, unknown>>
-  let backupDevices: Map<string, Record<string, unknown>>
-  let backupMembers: Map<string, Record<string, unknown>>
-  let backupParticipants: Map<string, Record<string, unknown>>
-  let backupAdminTokens: Map<string, Record<string, unknown>>
   let backupRoutes: Map<string, Record<string, unknown>>
   let backupSharedEmployees: Map<string, Record<string, unknown>>
   let backupSharedSettings: Map<string, unknown>
@@ -1240,15 +1335,12 @@ export async function recoverStoreForBinaryRollback(options: {
       throw new StoreRecoveryError('BACKUP_INTEGRITY_FAILED', 'Backup SQLite unit version disagrees with manifest')
     }
     newerUnitVersion = readUnitVersion(newerDb, domainName)
+    observedNewerStateSha256 = computeSqliteLogicalStateDigest(newerDb)
     backupRevisions = readTableEntriesStrict(backupDb, domainName, 'revisions', 'Backup')
     backupRequests = readTableEntriesStrict(backupDb, domainName, 'publication_requests', 'Backup')
     backupDeliveries = readTableEntriesStrict(backupDb, domainName, 'pinned_deliveries', 'Backup')
     backupActiveState = readTableEntriesStrict(backupDb, domainName, 'active_state', 'Backup')
     backupGenerations = readTableEntriesStrict(backupDb, domainName, 'generations', 'Backup')
-    backupDevices = readTableEntriesStrict(backupDb, domainName, 'org_devices', 'Backup')
-    backupMembers = readTableEntriesStrict(backupDb, domainName, 'org_members', 'Backup')
-    backupParticipants = readTableEntriesStrict(backupDb, domainName, 'feishu_participants', 'Backup')
-    backupAdminTokens = readTableEntriesStrict(backupDb, domainName, 'admin_tokens', 'Backup')
     backupRoutes = readTableEntriesStrict(backupDb, domainName, 'feishu_routes', 'Backup')
     backupSharedEmployees = readTableEntriesStrict(backupDb, domainName, 'shared_employees', 'Backup')
     backupSharedSettings = readTableRawJson(backupDb, domainName, 'shared_settings')
@@ -1379,8 +1471,8 @@ export async function recoverStoreForBinaryRollback(options: {
   const revokedRevisionIds = [...revokedRevisionSet]
 
   // When re-running recovery against an already-recovered target-version store, verify that the
-  // SQLite state agrees with the carry-forward ledger and contains no live post-rollback updates
-  // that restoring from the pre-upgrade backup would clobber.
+  // SQLite state agrees with the carry-forward ledger's cryptographic state identity and contains
+  // no live post-rollback updates that restoring from the pre-upgrade backup would clobber.
   const backupActiveCurrent = backupActiveState.get('current')
   const newerActiveCurrent = newerActiveState.get('current')
   if (isAlreadyRecoveredInput) {
@@ -1469,6 +1561,12 @@ export async function recoverStoreForBinaryRollback(options: {
           )
         }
       }
+      if (ledger.restoredStateSha256 !== undefined && observedNewerStateSha256 !== ledger.restoredStateSha256) {
+        throw new StoreRecoveryError(
+          'ROLLBACK_PROJECTION_UNSAFE',
+          `Input schema v${newerUnitVersion} store '${options.newerSqlitePath}' diverged from verified prior rollback state in '${ledgerPath}' (restoredStateSha256 mismatch); refusing to clobber live v${newerUnitVersion} updates or inconsistent state from an older backup. No files were modified.`,
+        )
+      }
     }
 
     for (const revId of backupRevisions.keys()) {
@@ -1494,7 +1592,9 @@ export async function recoverStoreForBinaryRollback(options: {
       if (
         backupRev !== undefined
         && (
-          isRollbackTombstoneRevision(newerRev)
+          isRollbackTombstoneRevision(newerRev) !== isRollbackTombstoneRevision(backupRev)
+          || newerRev.uploadRequestId !== backupRev.uploadRequestId
+          || newerRev.snapshotVersion !== backupRev.snapshotVersion
           || newerRev.status !== backupRev.status
           || newerRev.generation !== backupRev.generation
           || newerRev.activatedAt !== backupRev.activatedAt
@@ -1505,121 +1605,6 @@ export async function recoverStoreForBinaryRollback(options: {
         throw new StoreRecoveryError(
           'ROLLBACK_PROJECTION_UNSAFE',
           `Input schema v${newerUnitVersion} store contains post-rollback changes to revision '${revId}'; refusing to clobber live v${newerUnitVersion} updates from an older backup. No files were modified.`,
-        )
-      }
-    }
-    const backupActiveRevId = typeof backupActiveCurrent?.activeRevisionId === 'string' ? backupActiveCurrent.activeRevisionId : null
-    const expectedActiveRevId = backupActiveRevId !== null && revokedRevisionSet.has(backupActiveRevId) ? 'rev-0' : backupActiveRevId
-    if (newerActiveCurrent !== undefined) {
-      const observedActiveRevId = typeof newerActiveCurrent.activeRevisionId === 'string' ? newerActiveCurrent.activeRevisionId : null
-      if (observedActiveRevId !== expectedActiveRevId) {
-        throw new StoreRecoveryError(
-          'ROLLBACK_PROJECTION_UNSAFE',
-          `Input schema v${newerUnitVersion} store active revision '${observedActiveRevId}' differs from expected recovered active revision '${expectedActiveRevId}'; refusing to clobber live v${newerUnitVersion} updates from an older backup. No files were modified.`,
-        )
-      }
-      if (
-        newerActiveCurrent.pendingActivation !== null
-        && newerActiveCurrent.pendingActivation !== undefined
-        && JSON.stringify(newerActiveCurrent.pendingActivation) !== JSON.stringify(backupActiveCurrent?.pendingActivation ?? null)
-      ) {
-        throw new StoreRecoveryError(
-          'ROLLBACK_PROJECTION_UNSAFE',
-          `Input schema v${newerUnitVersion} store has a post-rollback pendingActivation; refusing to clobber live v${newerUnitVersion} updates from an older backup. No files were modified.`,
-        )
-      }
-    }
-    for (const [reqKey, newerReq] of newerRequests) {
-      const backupReq = backupRequests.get(reqKey)
-      if (backupReq === undefined) {
-        throw new StoreRecoveryError(
-          'ROLLBACK_PROJECTION_UNSAFE',
-          `Input schema v${newerUnitVersion} store contains post-rollback publication request '${reqKey}'; refusing to clobber live v${newerUnitVersion} updates from an older backup. No files were modified.`,
-        )
-      }
-      if (newerReq.status !== backupReq.status) {
-        const activationObj = typeof newerReq.activation === 'object' && newerReq.activation !== null && !Array.isArray(newerReq.activation)
-          ? newerReq.activation as Record<string, unknown>
-          : null
-        const isRecoveryFail = newerReq.status === 'activation_failed' && activationObj?.activatedByMemberId === 'system-rollback-recovery'
-        const isCarriedReject = backupReq.status === 'pending' && newerReq.status === 'rejected'
-        if (!isRecoveryFail && !isCarriedReject) {
-          throw new StoreRecoveryError(
-            'ROLLBACK_PROJECTION_UNSAFE',
-            `Input schema v${newerUnitVersion} store contains post-rollback transition on publication request '${reqKey}'; refusing to clobber live v${newerUnitVersion} updates from an older backup. No files were modified.`,
-          )
-        }
-      }
-    }
-    for (const [empId, newerEmp] of newerSharedEmployees) {
-      const backupEmp = backupSharedEmployees.get(empId)
-      if (backupEmp === undefined) {
-        throw new StoreRecoveryError(
-          'ROLLBACK_PROJECTION_UNSAFE',
-          `Input schema v${newerUnitVersion} store contains post-rollback shared employee '${empId}'; refusing to clobber live v${newerUnitVersion} updates from an older backup. No files were modified.`,
-        )
-      }
-      if (
-        JSON.stringify(newerEmp.employee) !== JSON.stringify(backupEmp.employee)
-        || (backupEmp.withdrawn === true && newerEmp.withdrawn !== true)
-      ) {
-        throw new StoreRecoveryError(
-          'ROLLBACK_PROJECTION_UNSAFE',
-          `Input schema v${newerUnitVersion} store contains post-rollback changes to shared employee '${empId}'; refusing to clobber live v${newerUnitVersion} updates from an older backup. No files were modified.`,
-        )
-      }
-    }
-    if (backupSharedSettings.get('direct_publish') === false && newerSharedSettings.get('direct_publish') === true) {
-      throw new StoreRecoveryError(
-        'ROLLBACK_PROJECTION_UNSAFE',
-        `Input schema v${newerUnitVersion} store contains post-rollback shared_settings change; refusing to clobber live v${newerUnitVersion} updates from an older backup. No files were modified.`,
-      )
-    }
-    for (const [key, dev] of newerDevices) {
-      if (!backupDevices.has(key) && dev.status !== 'revoked' && (dev.revokedAt === undefined || dev.revokedAt === null)) {
-        throw new StoreRecoveryError(
-          'ROLLBACK_PROJECTION_UNSAFE',
-          `Input schema v${newerUnitVersion} store contains post-rollback enrolled device '${key}'; refusing to clobber live v${newerUnitVersion} updates from an older backup. No files were modified.`,
-        )
-      }
-    }
-    for (const [key, member] of newerMembers) {
-      if (!backupMembers.has(key) && member.status === 'active' && (member.removedAt === undefined || member.removedAt === null)) {
-        throw new StoreRecoveryError(
-          'ROLLBACK_PROJECTION_UNSAFE',
-          `Input schema v${newerUnitVersion} store contains post-rollback active member '${key}'; refusing to clobber live v${newerUnitVersion} updates from an older backup. No files were modified.`,
-        )
-      }
-    }
-    for (const [key, grant] of newerParticipants) {
-      if (!backupParticipants.has(key) && grant.status !== 'revoked' && (grant.revokedAt === undefined || grant.revokedAt === null)) {
-        throw new StoreRecoveryError(
-          'ROLLBACK_PROJECTION_UNSAFE',
-          `Input schema v${newerUnitVersion} store contains post-rollback participant grant '${key}'; refusing to clobber live v${newerUnitVersion} updates from an older backup. No files were modified.`,
-        )
-      }
-    }
-    for (const [key, token] of newerAdminTokens) {
-      if (!backupAdminTokens.has(key) && (token.revokedAt === undefined || token.revokedAt === null)) {
-        throw new StoreRecoveryError(
-          'ROLLBACK_PROJECTION_UNSAFE',
-          `Input schema v${newerUnitVersion} store contains post-rollback admin token '${key}'; refusing to clobber live v${newerUnitVersion} updates from an older backup. No files were modified.`,
-        )
-      }
-    }
-    for (const [key, route] of newerRoutes) {
-      if (!backupRoutes.has(key) && route.enabled !== false && (route.disabledAt === undefined || route.disabledAt === null)) {
-        throw new StoreRecoveryError(
-          'ROLLBACK_PROJECTION_UNSAFE',
-          `Input schema v${newerUnitVersion} store contains post-rollback active Feishu route '${key}'; refusing to clobber live v${newerUnitVersion} updates from an older backup. No files were modified.`,
-        )
-      }
-    }
-    for (const deliveryKey of newerDeliveries.keys()) {
-      if (!backupDeliveries.has(deliveryKey)) {
-        throw new StoreRecoveryError(
-          'ROLLBACK_PROJECTION_UNSAFE',
-          `Input schema v${newerUnitVersion} store contains post-rollback delivery '${deliveryKey}'; refusing to clobber live v${newerUnitVersion} updates from an older backup. No files were modified.`,
         )
       }
     }
@@ -1681,6 +1666,7 @@ export async function recoverStoreForBinaryRollback(options: {
   }
 
   let existingIngressRoute: IngressTenantRouteState | undefined
+  let observedIngressStateSha256: string | undefined
   const existingIngressPrepared = new Map<string, z.infer<typeof ingressPreparedRequestSchema>>()
   if (options.ingressSqlitePath !== undefined) {
     const ingressProbe = new DatabaseSync(options.ingressSqlitePath, { readOnly: true })
@@ -1692,6 +1678,7 @@ export async function recoverStoreForBinaryRollback(options: {
           `Ingress route SQLite unit '${INGRESS_DEPLOYMENT_ROUTE_DOMAIN_NAME}' is version ${ingressVersion}, newer than supported version ${INGRESS_DEPLOYMENT_ROUTE_SCHEMA_VERSION}`,
         )
       }
+      observedIngressStateSha256 = computeSqliteLogicalStateDigest(ingressProbe)
       const rawRoutes = readTableEntriesStrict(ingressProbe, INGRESS_DEPLOYMENT_ROUTE_DOMAIN_NAME, 'active_routes', 'Ingress store')
       if (tenantId !== null) {
         const rawTenantRoute = rawRoutes.get(tenantId)
@@ -1720,6 +1707,19 @@ export async function recoverStoreForBinaryRollback(options: {
       }
     } finally {
       ingressProbe.close()
+    }
+    if (isAlreadyRecoveredInput) {
+      for (const { path: ledgerPath, ledger } of existingLedgerRecords) {
+        if (
+          ledger.ingressRestoredStateSha256 !== undefined
+          && observedIngressStateSha256 !== ledger.ingressRestoredStateSha256
+        ) {
+          throw new StoreRecoveryError(
+            'ROLLBACK_PROJECTION_UNSAFE',
+            `Ingress SQLite store '${options.ingressSqlitePath}' diverged from verified prior rollback state in '${ledgerPath}' (ingressRestoredStateSha256 mismatch); refusing to clobber live updates from an older backup. No files were modified.`,
+          )
+        }
+      }
     }
   }
 
@@ -1910,7 +1910,12 @@ export async function recoverStoreForBinaryRollback(options: {
 
   await mkdir(dirname(options.outputSqlitePath), { recursive: true, mode: 0o700 })
 
-  const nowIso = new Date().toISOString()
+  const sameBackupRecordedAt = sameBackupLedgers[0]?.ledger.recordedAt
+  const nowIso = isAlreadyRecoveredInput && sameBackupRecordedAt !== undefined
+    ? sameBackupRecordedAt
+    : new Date().toISOString()
+  let restoredStateSha256: string
+  let ingressRestoredStateSha256: string | undefined
   const appliedRevokedRevisionIds: string[] = []
   const withdrawnSharedEmployeeIds: string[] = []
   const suppressedPinnedDeliveryKeys: string[] = []
@@ -2354,6 +2359,21 @@ export async function recoverStoreForBinaryRollback(options: {
       }
 
       checkpointWalBestEffort(restoredDb)
+      restoredStateSha256 = computeSqliteLogicalStateDigest(restoredDb)
+      if (isAlreadyRecoveredInput) {
+        const newerVerifyDb = new DatabaseSync(options.newerSqlitePath, { readOnly: true })
+        try {
+          const logicalDiff = findFirstSqliteLogicalDiff(restoredDb, newerVerifyDb)
+          if (logicalDiff !== null) {
+            throw new StoreRecoveryError(
+              'ROLLBACK_PROJECTION_UNSAFE',
+              `Input schema v${newerUnitVersion} store '${options.newerSqlitePath}' differs from deterministic rollback output at ${logicalDiff}; refusing to clobber live v${newerUnitVersion} updates or inconsistent state from an older backup. No files were modified.`,
+            )
+          }
+        } finally {
+          newerVerifyDb.close()
+        }
+      }
     } finally {
       restoredDb.close()
     }
@@ -2439,6 +2459,21 @@ export async function recoverStoreForBinaryRollback(options: {
           }
         }
         checkpointWalBestEffort(ingressDb)
+        ingressRestoredStateSha256 = computeSqliteLogicalStateDigest(ingressDb)
+        if (isAlreadyRecoveredInput && sameBackupLedgers.some(entry => entry.ledger.ingressReconciliation !== undefined)) {
+          const ingressVerifyDb = new DatabaseSync(options.ingressSqlitePath, { readOnly: true })
+          try {
+            const ingressDiff = findFirstSqliteLogicalDiff(ingressDb, ingressVerifyDb)
+            if (ingressDiff !== null) {
+              throw new StoreRecoveryError(
+                'ROLLBACK_PROJECTION_UNSAFE',
+                `Ingress SQLite store '${options.ingressSqlitePath}' differs from deterministic rollback output at ${ingressDiff}; refusing to clobber live updates from an older backup. No files were modified.`,
+              )
+            }
+          } finally {
+            ingressVerifyDb.close()
+          }
+        }
       } finally {
         ingressDb.close()
       }
@@ -2619,6 +2654,8 @@ export async function recoverStoreForBinaryRollback(options: {
     domain: domainName,
     restoredSchemaVersion: manifest.schemaVersion,
     verifiedBackupSha256: manifest.sha256,
+    restoredStateSha256,
+    ...(ingressRestoredStateSha256 !== undefined ? { ingressRestoredStateSha256 } : {}),
     recordedAt: nowIso,
     preservedRevocations,
     reconciliation,
