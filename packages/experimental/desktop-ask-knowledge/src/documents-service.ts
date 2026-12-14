@@ -11,7 +11,7 @@ import type { AskKnowledgeHomeConfig } from './knowledge-home.ts'
 import { resolveKnowledgeHome } from './knowledge-home.ts'
 import { withLibraryLock } from './library-lock.ts'
 import { runSidecar } from './sidecar.ts'
-import { readSourceOriginal, storeSourceOriginal, verifySourceRevision } from './source-store.ts'
+import { readSourceOriginal, removeDocumentViewFiles, storeSourceOriginal, verifySourceRevision } from './source-store.ts'
 
 declare module '@deepseek-ai/cordis' {
   interface Context {
@@ -61,12 +61,28 @@ export interface AskKnowledgeDocumentsService {
     libraryId: AskKnowledgeLibraryId,
     signal?: AbortSignal,
   ): Promise<{ ok: boolean; cancelledCount: number }>
+
+  deleteDocument(
+    libraryId: AskKnowledgeLibraryId,
+    documentId: DocumentId,
+    signal?: AbortSignal,
+  ): Promise<{ ok: boolean; impactedWikiPages: readonly string[] }>
+}
+
+/** Optional hooks coordinating document mutations with active host background runs. */
+export interface DocumentsServiceHooks {
+  readonly deleteDocument?: (
+    libraryId: AskKnowledgeLibraryId,
+    documentId: DocumentId,
+    signal?: AbortSignal,
+  ) => Promise<{ ok: boolean; impactedWikiPages: readonly string[] }>
 }
 
 /** Implementation of the documents service. */
 export class DocumentsServiceImpl implements AskKnowledgeDocumentsService {
   constructor(
     private readonly config: AskKnowledgeHomeConfig,
+    private readonly hooks?: DocumentsServiceHooks,
   ) {}
 
   private home(): string {
@@ -172,18 +188,51 @@ export class DocumentsServiceImpl implements AskKnowledgeDocumentsService {
       }
     })
   }
+
+  async deleteDocument(
+    libraryId: AskKnowledgeLibraryId,
+    documentId: DocumentId,
+    signal?: AbortSignal,
+  ): Promise<{ ok: boolean; impactedWikiPages: readonly string[] }> {
+    if (this.hooks?.deleteDocument !== undefined) {
+      return await this.hooks.deleteDocument(libraryId, documentId, signal)
+    }
+    return await withLibraryLock(libraryId, async () => {
+      signal?.throwIfAborted()
+      const row = await requireLibrary(this.home(), libraryId)
+      const vault = await assertVaultDir(this.home(), row)
+      const res = await runSidecar(this.config, {
+        command: 'delete-document',
+        vault,
+        libraryId,
+        documentId,
+      }, { signal })
+      const deletedFilenames = Array.isArray(res.deletedFilenames)
+        ? res.deletedFilenames.filter((name): name is string => typeof name === 'string')
+        : []
+      await removeDocumentViewFiles(vault, documentId, deletedFilenames)
+      return {
+        ok: res.ok,
+        impactedWikiPages: Array.isArray(res.impactedWikiPages)
+          ? res.impactedWikiPages.filter((page): page is string => typeof page === 'string')
+          : [],
+      }
+    })
+  }
 }
 
 /**
  * Register the documents service on the cordis context.
  * @param ctx - host context.
  * @param config - home configuration.
+ * @param hooks - optional host lifecycle hooks for coordinated deletion fencing.
  * @returns disposer.
  */
 export function registerDocumentsService(
   ctx: Context,
   config: AskKnowledgeHomeConfig,
+  hooks?: DocumentsServiceHooks,
 ): () => void {
-  const service = new DocumentsServiceImpl(config)
+  const service = new DocumentsServiceImpl(config, hooks)
   return ctx.provide('askKnowledgeDocuments', service)
 }

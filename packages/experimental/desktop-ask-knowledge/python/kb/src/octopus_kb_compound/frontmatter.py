@@ -125,8 +125,11 @@ def _parse_frontmatter_lines(lines: list[str]) -> dict:
             current_key = None
 
         if current_list is not None:
-            if line.startswith("  - "):
-                current_list.append(_strip_value(line[4:]))
+            lstripped = line.lstrip(" \t")
+            if lstripped == "" or lstripped.startswith("#"):
+                continue
+            if lstripped.startswith("- "):
+                current_list.append(_strip_value(_strip_yaml_comment(lstripped[2:])))
                 continue
             data[current_key or ""] = current_list
             current_key = None
@@ -137,8 +140,8 @@ def _parse_frontmatter_lines(lines: list[str]) -> dict:
 
         key, value = line.split(":", 1)
         key = key.strip()
-        value = value.strip()
-        if value == "|":
+        value = _strip_yaml_comment(value)
+        if value in {"|", ">", "|-", ">-", "|+", ">+"}:
             current_key = key
             in_block = True
             continue
@@ -150,6 +153,10 @@ def _parse_frontmatter_lines(lines: list[str]) -> dict:
             data[key] = []
             current_key = None
             continue
+        if value.startswith("[") and value.endswith("]"):
+            data[key] = _parse_inline_yaml_list(value[1:-1])
+            current_key = None
+            continue
         data[key] = _strip_value(value)
 
     if current_list is not None and current_key is not None:
@@ -157,6 +164,63 @@ def _parse_frontmatter_lines(lines: list[str]) -> dict:
     if in_block and current_key is not None:
         data[current_key] = "\n".join(block_lines).strip()
     return data
+
+
+def _strip_yaml_comment(value: str) -> str:
+    quote: str | None = None
+    escaped = False
+    for idx, ch in enumerate(value):
+        if escaped:
+            escaped = False
+            continue
+        if quote is not None:
+            if ch == "\\" and quote == '"':
+                escaped = True
+            elif ch == quote:
+                quote = None
+            continue
+        if ch in {'"', "'"}:
+            quote = ch
+            continue
+        if ch == "#" and (idx == 0 or value[idx - 1].isspace()):
+            return value[:idx].strip()
+    return value.strip()
+
+
+def _parse_inline_yaml_list(inner: str) -> list[str]:
+    items: list[str] = []
+    buf: list[str] = []
+    quote: str | None = None
+    escaped = False
+    for ch in inner:
+        if escaped:
+            buf.append(ch)
+            escaped = False
+            continue
+        if quote is not None:
+            if ch == "\\" and quote == '"':
+                escaped = True
+                buf.append(ch)
+                continue
+            if ch == quote:
+                quote = None
+            buf.append(ch)
+            continue
+        if ch in {'"', "'"}:
+            quote = ch
+            buf.append(ch)
+            continue
+        if ch == ",":
+            token = "".join(buf).strip()
+            if token:
+                items.append(_strip_value(token))
+            buf = []
+            continue
+        buf.append(ch)
+    tail = "".join(buf).strip()
+    if tail:
+        items.append(_strip_value(tail))
+    return items
 
 
 def _strip_value(value: str) -> str:

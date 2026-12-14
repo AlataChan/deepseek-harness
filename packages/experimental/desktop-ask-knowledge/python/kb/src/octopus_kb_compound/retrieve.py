@@ -38,9 +38,11 @@ class RetrievalBundle:
     entity_items: list[dict[str, str]] = field(default_factory=list)
     raw_source_items: list[dict[str, str]] = field(default_factory=list)
     next: list[str] = field(default_factory=list)
+    terms: list[str] | None = None
+    match: str | None = None
 
     def to_dict(self) -> dict:
-        return {
+        result = {
             "query": self.query,
             "bundle": {
                 "schema": [self.schema] if self.schema else [],
@@ -53,13 +55,26 @@ class RetrievalBundle:
             "token_estimate": self.token_estimate,
             "next": self.next,
         }
+        if self.terms is not None:
+            result.update(terms=list(self.terms), match=self.match)
+        return result
 
 
 def build_retrieval_bundle(
-    vault: str | Path, query: str, *, max_tokens: int = 0
+    vault: str | Path,
+    query: str | None = None,
+    *,
+    terms: list[str] | None = None,
+    match: str | None = None,
+    max_tokens: int = 0,
+    store: ObsidianStore | None = None,
 ) -> RetrievalBundle:
+    terms, match = _validate_query(query, terms, match)
+    if terms is not None:
+        query = " ".join(terms)
+    assert query is not None
     root = Path(vault)
-    store = ObsidianStore(root)
+    store = store or ObsidianStore(root)
     pages = store.list_page_records()
     alias_index = build_alias_index(pages)
     by_title = {page.title: page for page in pages}
@@ -76,19 +91,35 @@ def build_retrieval_bundle(
             }
         )
 
-    concepts = _matching_concepts(pages, query)
+    concepts = (
+        _matching_terms(pages, terms, match or "all", role="concept")
+        if terms is not None
+        else _matching_concepts(pages, query)
+    )
     entity_matches = _related_entities(concepts, alias_index, by_title)
     entities = [page for page, _reason in entity_matches]
-    raw_sources = _raw_sources(pages, query, concepts)
-    concept_items = [_page_item(page, _concept_reason(page, query)) for page in concepts]
+    raw_sources = (
+        _matching_terms(pages, terms, match or "all", role="raw_source")
+        if terms is not None
+        else _raw_sources(pages, query, concepts)
+    )
+    concept_items = [
+        _page_item(page, "term_match" if terms is not None else _concept_reason(page, query))
+        for page in concepts
+    ]
     entity_items = [_page_item(page, reason) for page, reason in entity_matches]
     raw_source_items = [
-        _page_item(page, "backlink" if concepts else "title_match")
+        _page_item(
+            page,
+            "term_match" if terms is not None else ("backlink" if concepts else "title_match"),
+        )
         for page in raw_sources
     ]
     ordered = _dedupe([schema, index] + [p.path for p in concepts] + [p.path for p in entities] + [p.path for p in raw_sources])
     bundle = RetrievalBundle(
         query=query,
+        terms=terms,
+        match=match,
         schema=schema,
         index=index,
         concepts=[page.path for page in concepts],
@@ -108,6 +139,64 @@ def build_retrieval_bundle(
     if max_tokens > 0:
         _trim_bundle(bundle, markdown_by_path, max_tokens)
     return bundle
+
+
+def _validate_query(
+    query: str | None, terms: list[str] | None, match: str | None
+) -> tuple[list[str] | None, str | None]:
+    if terms is None:
+        if query is None:
+            raise ValueError("Provide a query or at least one --term.")
+        if not isinstance(query, str):
+            raise ValueError("query must be a string.")
+        if match is not None:
+            raise ValueError("--match requires --term; it cannot be used with a query.")
+        return None, None
+    if query is not None:
+        raise ValueError("query and --term are mutually exclusive.")
+    if not isinstance(terms, list) or not terms:
+        raise ValueError("terms must be a non-empty list of strings.")
+    cleaned: list[str] = []
+    for term in terms:
+        if not isinstance(term, str) or not _name_key(term):
+            raise ValueError("Each --term must contain letters or numbers, not just whitespace or punctuation.")
+        stripped = term.strip()
+        if stripped not in cleaned:
+            cleaned.append(stripped)
+    if match is not None and match not in ("all", "any"):
+        raise ValueError("--match must be all or any.")
+    return cleaned, match or "all"
+
+
+def _concept_matches(page: PageRecord, query: str) -> bool:
+    query_key = _name_key(query)
+    return (
+        query_key == _name_key(page.title)
+        or query_key in _name_key(page.title)
+        or query_key in {_name_key(alias) for alias in frontmatter_aliases(page)}
+        or _contains_term(page.body, query)
+        or _contains_term(page.title, query)
+    )
+
+
+def _matching_terms(
+    pages: list[PageRecord], terms: list[str], match: str, *, role: str
+) -> list[PageRecord]:
+    matches: list[tuple[PageRecord, int]] = []
+    for page in pages:
+        if page.frontmatter.get("role") != role:
+            continue
+        count = sum(
+            _concept_matches(page, term)
+            if role == "concept"
+            else (_contains_term(page.body, term) or _contains_term(page.title, term))
+            for term in terms
+        )
+        accepted = count == len(terms) if match == "all" else count > 0
+        if accepted:
+            matches.append((page, count))
+    matches.sort(key=lambda item: (-item[1] if match == "any" else 0, item[0].path))
+    return [page for page, _count in matches]
 
 
 def _touch_marker(vault: Path) -> None:
@@ -236,9 +325,12 @@ def _page_item(page: PageRecord, reason: str) -> dict[str, str]:
 def _markdown_by_path(root: Path, pages: list[PageRecord]) -> dict[str, str]:
     result: dict[str, str] = {}
     for page in pages:
-        result[page.path] = (root / page.path).read_text(
-            encoding="utf-8", errors="replace"
-        )
+        try:
+            result[page.path] = (root / page.path).read_text(
+                encoding="utf-8", errors="replace"
+            )
+        except FileNotFoundError:
+            continue
     return result
 
 

@@ -59,6 +59,7 @@ export interface LibrarySettingsRemotes {
   resumeExtraction?: (item: DocumentStatusItem) => Promise<void>
   cancelProcessing?: (item: DocumentStatusItem) => Promise<void>
   approveBudget?: (item: DocumentStatusItem) => Promise<void>
+  deleteDocument?: (item: DocumentStatusItem) => Promise<void>
 }
 
 type DocumentLoadState =
@@ -96,6 +97,7 @@ export function LibrarySettingsSection({
   resumeExtraction,
   cancelProcessing,
   approveBudget,
+  deleteDocument,
   t,
 }: LibrarySettingsSectionProps) {
   const [rows, setRows] = useState<readonly SettingsLibrary[]>([])
@@ -312,6 +314,22 @@ export function LibrarySettingsSection({
         }
       }
       if (mounted.current && item.libraryId) await refreshDocuments(item.libraryId)
+    }
+
+  const handleDeleteDocument = deleteDocument === undefined
+    ? undefined
+    : async (item: DocumentStatusItem): Promise<void> => {
+      const isMounted = (): boolean => mounted.current
+      const targetLibraryId = item.libraryId ?? selectedRow?.id
+      if (targetLibraryId === undefined) return
+      setError(undefined)
+      await deleteDocument({ ...item, libraryId: targetLibraryId })
+      if (!isMounted()) return
+      await refreshDocuments(targetLibraryId)
+      const libraries = await listLibraries()
+      if (isMounted() && libraries.ok && libraries.value !== undefined) {
+        setRows(libraries.value)
+      }
     }
 
   const handleCreate = async (): Promise<void> => {
@@ -787,6 +805,7 @@ export function LibrarySettingsSection({
                         onResume={operate(resumeExtraction, 'paid')}
                         onCancel={operate(cancelProcessing, 'cancel')}
                         onApproveBudget={operate(approveBudget, 'paid')}
+                        onDelete={handleDeleteDocument}
                       />
                     ) : selectedDocs?.state !== 'failed' ? (
                       <p className={css.loadingText} role="status">{t('docs.loading')}</p>

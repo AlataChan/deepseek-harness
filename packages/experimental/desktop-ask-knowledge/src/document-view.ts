@@ -45,7 +45,7 @@ export interface DocumentListView {
 export interface DocumentActionRequest {
   readonly libraryId: DocumentLibraryId
   readonly documentId: DocumentId
-  readonly action: 'original' | 'text' | 'sources' | 'retry' | 'resume' | 'cancel' | 'approve'
+  readonly action: 'original' | 'text' | 'sources' | 'retry' | 'resume' | 'cancel' | 'approve' | 'delete'
   readonly planHash?: string
   readonly approvedTokens?: number
   /** Explicit consent to a new paid attempt after an uncertain provider outcome. */

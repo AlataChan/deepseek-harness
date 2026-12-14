@@ -394,3 +394,42 @@ export async function createDocumentViewFile(
   } finally { await rm(temporary, { force: true }) }
   return target
 }
+
+/**
+ * Remove hashed desktop preview directories created for one deleted document.
+ * Validates containment and rejects symlinks in every component before removal.
+ * @param vault - validated library directory.
+ * @param documentId - verified document identifier already deleted from this library.
+ * @param filenames - document display filenames associated with the deleted document.
+ */
+export async function removeDocumentViewFiles(
+  vault: string,
+  documentId: DocumentId,
+  filenames: readonly string[],
+): Promise<void> {
+  if (filenames.length === 0) return
+  const views = join(vault, '.octopus-kb', 'document-views')
+  try {
+    await assertSourcePath(vault, views)
+  } catch (error) {
+    if (error instanceof Error && 'code' in error && error.code === 'ENOENT') return
+    throw error
+  }
+  const candidates = new Set<string>()
+  for (const name of filenames) {
+    if (!name) continue
+    candidates.add(name)
+    candidates.add(`${name}-sources.txt`)
+    candidates.add(`${name}-text.txt`)
+  }
+  for (const name of candidates) {
+    const hashDir = join(views, createHash('sha256').update(`${documentId}:${name}`).digest('hex'))
+    try {
+      await assertSourcePath(vault, hashDir)
+    } catch (error) {
+      if (error instanceof Error && 'code' in error && error.code === 'ENOENT') continue
+      throw error
+    }
+    await rm(hashDir, { recursive: true, force: true })
+  }
+}

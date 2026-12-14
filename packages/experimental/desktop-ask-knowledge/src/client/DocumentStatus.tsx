@@ -49,6 +49,7 @@ export interface DocumentStatusProps {
   readonly onResume?: ((item: DocumentStatusItem) => void | Promise<void>) | undefined
   readonly onCancel?: ((item: DocumentStatusItem) => void | Promise<void>) | undefined
   readonly onApproveBudget?: ((item: DocumentStatusItem) => void | Promise<void>) | undefined
+  readonly onDelete?: ((item: DocumentStatusItem) => void | Promise<void>) | undefined
 }
 
 /**
@@ -79,11 +80,13 @@ export function DocumentStatus({
   onResume,
   onCancel,
   onApproveBudget,
+  onDelete,
 }: DocumentStatusProps) {
   const pending = useRef(new Set<string>())
   const [pendingActions, setPendingActions] = useState<ReadonlySet<string>>(new Set())
   const [actionError, setActionError] = useState<string>()
-  const paidBusy = ['approve', 'resume', 'retry', 'cancel'].some(action => pendingActions.has(action))
+  const [confirmingDelete, setConfirmingDelete] = useState(false)
+  const paidBusy = ['approve', 'resume', 'retry', 'cancel', 'delete'].some(action => pendingActions.has(action))
   const runAction = (
     kind: string,
     action: ((target: DocumentStatusItem) => void | Promise<void>) | undefined,
@@ -323,6 +326,46 @@ export function DocumentStatus({
             {t('docs.approveBudget')}
           </button>
         )}
+
+        {onDelete !== undefined && (confirmingDelete
+          ? (
+            <>
+              <button
+                type="button"
+                className={css.buttonDanger}
+                disabled={pendingActions.has('delete')}
+                onClick={() => {
+                  runAction('delete', async (target) => {
+                    try {
+                      await onDelete(target)
+                    } finally {
+                      setConfirmingDelete(false)
+                    }
+                  })
+                }}
+              >
+                {t('docs.confirmDeleteDocument')}
+              </button>
+              <button
+                type="button"
+                className={css.button}
+                disabled={pendingActions.has('delete')}
+                onClick={() => { setConfirmingDelete(false) }}
+              >
+                {t('docs.cancelDeleteDocument')}
+              </button>
+            </>
+          )
+          : (
+            <button
+              type="button"
+              className={css.buttonDanger}
+              disabled={pendingActions.has('delete')}
+              onClick={() => { setConfirmingDelete(true) }}
+            >
+              {t('docs.deleteDocument')}
+            </button>
+          ))}
       </div>
     </div>
   )

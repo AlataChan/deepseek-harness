@@ -8,8 +8,16 @@ import { randomUUID } from 'node:crypto'
 import { z } from 'zod'
 import { knowledgeResultBytes, resolveResultBounds } from './result-bounds.ts'
 import type { Session } from '@deepseek-ai/dsh-session'
-import type { PassageSearchItem, PassageSearchRequest, PassageSearchResult, PassageReadRequest, WikiLookupRequest,
-  WikiLookupResult } from './document-retrieve.ts'
+import type {
+  AskKnowledgeNavigation,
+  AskKnowledgeNeighbors,
+  PassageReadRequest,
+  PassageSearchItem,
+  PassageSearchRequest,
+  PassageSearchResult,
+  WikiLookupRequest,
+  WikiLookupResult,
+} from './document-retrieve.ts'
 import type { Context } from '@deepseek-ai/cordis'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import {
@@ -207,14 +215,109 @@ export function registerAskKnowledgeTools(
     if (knowledgeResultBytes(value) > maxSerializedBytes) throw new AskKnowledgeError('ingest-failed', 'Tool result metadata exceeds its serialized allowance')
     return text
   }
+  const dropOptionalToFit = <T extends Record<string, unknown>>(payload: T, optionalKeys: readonly (keyof T)[]): T => {
+    if (knowledgeResultBytes(payload) <= maxSerializedBytes) return payload
+    const omitted = new Set<string>()
+    let candidate = payload
+    for (const key of optionalKeys) {
+      const name = String(key)
+      if (candidate[key] !== undefined) {
+        omitted.add(name)
+        candidate = Object.fromEntries(
+          Object.entries(payload).filter(([entryKey]) => !omitted.has(entryKey)),
+        ) as T
+        if (knowledgeResultBytes(candidate) <= maxSerializedBytes) return candidate
+      }
+    }
+    return candidate
+  }
+  const cloneNavigation = (nav: AskKnowledgeNavigation) => ({
+    ...nav.indexEntries ? { indexEntries: [...nav.indexEntries] } : {},
+    ...nav.wikiPages ? {
+      wikiPages: nav.wikiPages.map(page => ({
+        path: page.path,
+        title: page.title,
+        ...page.aliases ? { aliases: [...page.aliases] } : {},
+        ...page.coverageStatus === undefined ? {} : { coverageStatus: page.coverageStatus },
+      })),
+    } : {},
+    ...nav.documents ? {
+      documents: nav.documents.map(doc => ({
+        path: doc.path,
+        title: doc.title,
+        headings: doc.headings.map(h => ({ title: h.title, passageId: h.passageId, startOffset: h.startOffset })),
+      })),
+    } : {},
+  })
+  const cloneNeighbors = (nb: AskKnowledgeNeighbors) => ({
+    inbound: [...nb.inbound],
+    outbound: [...nb.outbound],
+  })
+  const navigationSchema = {
+    type: 'object',
+    additionalProperties: false,
+    properties: {
+      indexEntries: { type: 'array', items: { type: 'string' } },
+      wikiPages: {
+        type: 'array',
+        items: {
+          type: 'object',
+          additionalProperties: false,
+          properties: {
+            path: { type: 'string', required: true },
+            title: { type: 'string', required: true },
+            aliases: { type: 'array', items: { type: 'string' } },
+            coverageStatus: { type: 'string' },
+          },
+        },
+      },
+      documents: {
+        type: 'array',
+        items: {
+          type: 'object',
+          additionalProperties: false,
+          properties: {
+            path: { type: 'string', required: true },
+            title: { type: 'string', required: true },
+            headings: {
+              type: 'array',
+              required: true,
+              items: {
+                type: 'object',
+                additionalProperties: false,
+                properties: {
+                  title: { type: 'string', required: true },
+                  passageId: { type: 'string', required: true },
+                  startOffset: { type: 'integer', required: true },
+                },
+              },
+            },
+          },
+        },
+      },
+    },
+  } as const
+  const neighborsSchema = {
+    type: 'object',
+    additionalProperties: false,
+    properties: {
+      inbound: { type: 'array', required: true, items: { type: 'string' } },
+      outbound: { type: 'array', required: true, items: { type: 'string' } },
+    },
+  } as const
 
   const retrieve = tools.register(defineTool({
     name: 'ask_knowledge_retrieve',
     description:
       'Search the hung knowledge library. Pass 1 to 6 names in terms, not a sentence. Searches Wiki first; source fallback requires a same-turn wiki attempt.',
     parameters: {
-      cursor: { type: 'string', description: 'Opaque continuation returned by this search; keep terms and documentFilter unchanged.' },
-      documentFilter: { type: 'string', description: 'Optional raw path from an earlier result.' },
+      cursor: { type: 'string', description: 'Opaque continuation returned by this search; keep terms, match, and documentFilter unchanged.' },
+      documentFilter: { type: 'string', description: 'Optional raw path from an earlier result or navigation outline.' },
+      match: {
+        type: 'string',
+        enum: ['all', 'any'],
+        description: 'Optional multi-term matching mode: "any" (default, ranks passages matching more terms first) or "all" (every term must match in the same passage; never falls back to any).',
+      },
       mode: {
         type: 'string',
         enum: ['wiki', 'source'],
@@ -243,6 +346,8 @@ export function registerAskKnowledgeTools(
           cursor: { type: 'string' },
           totalMatches: { type: 'integer' },
           generationId: { type: 'string' },
+          match: { type: 'string' },
+          navigation: navigationSchema,
           wikiAttemptId: { type: 'string' },
           wikiAttempt: { type: 'object', additionalProperties: false, properties: {
             attemptId: { type: 'string', required: true }, libraryId: { type: 'string', required: true },
@@ -300,6 +405,7 @@ export function registerAskKnowledgeTools(
       const currentTurn = currentTurnOf(ctx, exec.agent?.session)
       const rawArgs = (typeof args === 'object') ? (args as Record<string, unknown>) : {}
       const mode = rawArgs.mode === 'source' ? 'source' : 'wiki'
+      const match: 'all' | 'any' = rawArgs.match === 'all' ? 'all' : 'any'
 
       if (passages !== undefined) {
         if (mode === 'source') {
@@ -310,10 +416,11 @@ export function registerAskKnowledgeTools(
             libraryId,
             queries: terms,
             layer: 'raw',
+            match,
             ...typeof rawArgs.cursor === 'string' ? { cursor: rawArgs.cursor } : {},
             ...typeof rawArgs.documentFilter === 'string' ? { documentFilter: rawArgs.documentFilter } : {},
           }, exec.signal)
-          return {
+          return dropOptionalToFit({
             items: result.items.map(item => ({
               path: item.path,
               title: item.title,
@@ -329,9 +436,11 @@ export function registerAskKnowledgeTools(
             tokenEstimate: result.tokenEstimate,
             totalMatches: result.totalMatches,
             generationId: result.generationId,
+            match: result.match ?? match,
+            ...result.navigation === undefined ? {} : { navigation: cloneNavigation(result.navigation) },
             ...result.cursor === null ? {} : { cursor: result.cursor },
             ...typeof rawArgs.fallbackReason === 'string' ? { fallbackReason: rawArgs.fallbackReason } : {},
-          }
+          }, ['navigation'])
         }
 
         // mode === 'wiki'
@@ -339,6 +448,7 @@ export function registerAskKnowledgeTools(
           libraryId,
           queries: terms,
           layer: 'wiki',
+          match,
           ...typeof rawArgs.cursor === 'string' ? { cursor: rawArgs.cursor } : {},
           ...typeof rawArgs.documentFilter === 'string' ? { documentFilter: rawArgs.documentFilter } : {},
         }, exec.signal)
@@ -357,7 +467,7 @@ export function registerAskKnowledgeTools(
         })
 
 
-        return {
+        return dropOptionalToFit({
           wikiAttemptId: attemptId,
           wikiAttempt: { attemptId, libraryId, sessionId, turn: currentTurn, status: receiptStatus },
           items: result.items.map(item => ({
@@ -377,27 +487,48 @@ export function registerAskKnowledgeTools(
           tokenEstimate: result.tokenEstimate,
           totalMatches: result.totalMatches,
           generationId: result.generationId,
+          match: result.match ?? match,
+          ...result.navigation === undefined ? {} : { navigation: cloneNavigation(result.navigation) },
           ...result.cursor === null ? {} : { cursor: result.cursor },
-        }
+        }, ['navigation'])
       }
 
-      const bundle = await capability.retrieveBundle({ libraryId, terms }, exec.signal)
+      const bundleRequest: { libraryId: AskKnowledgeLibraryId; terms: string[]; match?: 'all' | 'any' } = {
+        libraryId,
+        terms,
+        ...match === 'all' ? { match } : {},
+      }
+      const bundle = await capability.retrieveBundle(bundleRequest, exec.signal)
+      let items = [...bundle.items]
+      if (match === 'all' && terms.length > 1) {
+        const foldFallback = (value: string): string => value.normalize('NFKC').toLowerCase().replace(/ß/g, 'ss')
+        const foldedTerms = terms.map(foldFallback)
+        items = items.filter((item) => {
+          if (item.reason === 'term_match' || item.reason === 'passage_match') return true
+          const haystack = foldFallback(`${item.title}\n${item.text}\n${item.path}`)
+          return foldedTerms.every(term => haystack.includes(term))
+        })
+        if (items.length === 0) {
+          throw new AskKnowledgeError('no-hit', 'ask-knowledge/no-hit')
+        }
+      }
       return {
-        items: [...bundle.items],
+        items,
         warnings: [...bundle.warnings],
         tokenEstimate: bundle.tokenEstimate,
+        match,
       }
     },
   }))
 
   const lookup = tools.register(defineTool({
     name: 'ask_knowledge_lookup',
-    description: 'Look up one name or wiki page in the hung knowledge library and return its page body with continuation.',
+    description: 'Look up one name, wiki page, or "INDEX" directory in the hung knowledge library and return its page body, neighbors, and continuation.',
     parameters: {
       term: {
         type: 'string',
         required: true,
-        description: 'One name or page title. No sentence punctuation.',
+        description: 'One name, wiki page title, or "INDEX" for the library directory and document outlines. No sentence punctuation.',
       },
       cursor: {
         type: 'string',
@@ -416,6 +547,8 @@ export function registerAskKnowledgeTools(
           citations: { type: 'array', items: { type: 'string' } },
           relatedLinks: { type: 'array', items: { type: 'string' } },
           coverageStatus: { type: 'string' },
+          neighbors: neighborsSchema,
+          navigation: navigationSchema,
           warnings: {
             type: 'array',
             required: true,
@@ -449,7 +582,7 @@ export function registerAskKnowledgeTools(
         }, exec.signal)
         if (result.canonicalPath && !result.canonicalPath.startsWith('wiki/')) throw new AskKnowledgeError('no-hit',
           'Lookup opens wiki pages only; use wiki retrieval followed by source mode for original text.')
-        return {
+        return dropOptionalToFit({
           term: result.term,
           ...result.canonicalPath === undefined ? {} : { canonicalPath: result.canonicalPath },
           ...result.text === undefined ? {} : { text: result.text },
@@ -457,8 +590,10 @@ export function registerAskKnowledgeTools(
           ...result.citations ? { citations: [...result.citations] } : {},
           ...result.relatedLinks ? { relatedLinks: [...result.relatedLinks] } : {},
           ...result.coverageStatus ? { coverageStatus: result.coverageStatus } : {},
+          ...result.neighbors ? { neighbors: cloneNeighbors(result.neighbors) } : {},
+          ...result.navigation ? { navigation: cloneNavigation(result.navigation) } : {},
           warnings: [...result.warnings],
-        }
+        }, ['navigation', 'neighbors'])
       }
 
       const capability = requireCapability(ctx)
@@ -471,10 +606,12 @@ export function registerAskKnowledgeTools(
         citations?: readonly string[]
         relatedLinks?: readonly string[]
         coverageStatus?: string
+        neighbors?: AskKnowledgeNeighbors
+        navigation?: AskKnowledgeNavigation
       }
       if (result.canonicalPath && !result.canonicalPath.startsWith('wiki/')) throw new AskKnowledgeError('no-hit',
         'Lookup opens wiki pages only; use wiki retrieval followed by source mode for original text.')
-      return {
+      return dropOptionalToFit({
         term: result.term,
         ...result.canonicalPath === undefined ? {} : { canonicalPath: result.canonicalPath },
         ...result.text === undefined ? {} : { text: result.text },
@@ -482,8 +619,10 @@ export function registerAskKnowledgeTools(
         ...result.citations ? { citations: [...result.citations] } : {},
         ...result.relatedLinks ? { relatedLinks: [...result.relatedLinks] } : {},
         ...result.coverageStatus ? { coverageStatus: result.coverageStatus } : {},
+        ...result.neighbors ? { neighbors: cloneNeighbors(result.neighbors) } : {},
+        ...result.navigation ? { navigation: cloneNavigation(result.navigation) } : {},
         warnings: [...result.warnings],
-      }
+      }, ['navigation', 'neighbors'])
     },
   }))
 

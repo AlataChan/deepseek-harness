@@ -13,6 +13,7 @@ from __future__ import annotations
 
 from contextlib import closing
 import base64
+import errno
 import hashlib
 import hmac
 import json
@@ -25,7 +26,14 @@ import sqlite3
 import time
 import unicodedata
 
-from .schema import ensure_schema, open_db, SCHEMA_VERSION
+from .schema import (
+    check_schema_version_readonly,
+    ensure_schema,
+    open_db,
+    open_inmemory_db,
+    open_readonly_db,
+    SCHEMA_VERSION,
+)
 
 def cursor_key(vault: str) -> bytes:
     """Persist a private per-vault signing key; never use a public fallback."""
@@ -154,6 +162,66 @@ def decode_cursor(
         raise ValueError(f"invalid continuation cursor: {exc}") from exc
 
 
+def _parse_inline_yaml_list(inner: str) -> list[str]:
+    items: list[str] = []
+    buf: list[str] = []
+    quote: str | None = None
+    escaped = False
+    for ch in inner:
+        if escaped:
+            buf.append(ch)
+            escaped = False
+            continue
+        if quote is not None:
+            if ch == "\\" and quote == '"':
+                escaped = True
+                continue
+            if ch == quote:
+                quote = None
+                continue
+            buf.append(ch)
+            continue
+        if ch in {'"', "'"}:
+            quote = ch
+            continue
+        if ch == ",":
+            token = "".join(buf).strip()
+            if token:
+                items.append(token)
+            buf = []
+            continue
+        buf.append(ch)
+    tail = "".join(buf).strip()
+    if tail:
+        items.append(tail)
+    return items
+
+
+def _strip_yaml_comment(value: str) -> str:
+    quote: str | None = None
+    escaped = False
+    for idx, ch in enumerate(value):
+        if escaped:
+            escaped = False
+            continue
+        if quote is not None:
+            if ch == "\\" and quote == '"':
+                escaped = True
+            elif ch == quote:
+                quote = None
+            continue
+        if ch in {'"', "'"}:
+            quote = ch
+            continue
+        if ch == "#" and (idx == 0 or value[idx - 1].isspace()):
+            return value[:idx].strip()
+    return value.strip()
+
+
+def _is_operational_wiki_name(name: str) -> bool:
+    return name.upper() in {"INDEX.MD", "LOG.MD"}
+
+
 def extract_wiki_frontmatter(text: str) -> dict:
     if not text.startswith("---"):
         return {}
@@ -162,15 +230,60 @@ def extract_wiki_frontmatter(text: str) -> dict:
         return {}
     raw_yaml = parts[1]
     res: dict[str, Any] = {}
+    current_key: str | None = None
+    current_list: list[str] | None = None
+    in_block = False
+    block_lines: list[str] = []
+
     for line in raw_yaml.splitlines():
-        if ":" in line:
-            k, v = line.split(":", 1)
-            k = k.strip()
-            v = v.strip().strip("'\"")
-            if v.startswith("[") and v.endswith("]"):
-                res[k] = [x.strip().strip("'\"") for x in v[1:-1].split(",") if x.strip()]
-            else:
-                res[k] = v
+        if in_block:
+            if line.startswith("  "):
+                block_lines.append(line[2:])
+                continue
+            res[current_key or "summary"] = "\n".join(block_lines).strip()
+            in_block = False
+            block_lines = []
+            current_key = None
+
+        if current_list is not None:
+            stripped_list = line.lstrip()
+            if stripped_list == "" or stripped_list.startswith("#"):
+                continue
+            if stripped_list.startswith("- "):
+                item_val = _strip_yaml_comment(stripped_list[2:]).strip("'\"")
+                if item_val:
+                    current_list.append(item_val)
+                continue
+            res[current_key or ""] = current_list
+            current_key = None
+            current_list = None
+
+        if ":" not in line:
+            continue
+        k, v = line.split(":", 1)
+        k = k.strip()
+        v = _strip_yaml_comment(v)
+        if v in {"|", ">", "|-", ">-", "|+", ">+"}:
+            current_key = k
+            in_block = True
+            block_lines = []
+            continue
+        if v == "":
+            current_key = k
+            current_list = []
+            continue
+        if v == "[]":
+            res[k] = []
+            continue
+        if v.startswith("[") and v.endswith("]"):
+            res[k] = _parse_inline_yaml_list(v[1:-1])
+        else:
+            res[k] = v.strip("'\"")
+
+    if current_list is not None and current_key is not None:
+        res[current_key] = current_list
+    if in_block and current_key is not None:
+        res[current_key] = "\n".join(block_lines).strip()
     return res
 
 
@@ -263,152 +376,223 @@ def split_into_passages(text: str, rel_path: str) -> list[dict]:
     return passages
 
 
+def path_set_contains(
+    vault: Path,
+    candidate_path: Path,
+    rel_posix: str,
+    rel_set: set[str],
+    folded_index: dict[str, list[str]],
+) -> bool:
+    """Match a vault-relative path against a set while respecting volume case-sensitivity."""
+    if rel_posix in rel_set:
+        return True
+    matches = folded_index.get(rel_posix.casefold())
+    if not matches:
+        return False
+    for target_rel in matches:
+        target_path = vault / target_rel
+        # On a case-insensitive volume, if one spelling exists then its case variant exists too.
+        # One existing and the other missing proves a case-sensitive volume with distinct paths.
+        if candidate_path.exists() and target_path.exists():
+            try:
+                if os.path.samefile(candidate_path, target_path):
+                    return True
+                continue
+            except OSError:
+                return True
+    return False
+
+
 def library_text_files(vault: Path) -> list[Path]:
     """Search retained raw text and handwritten wiki entries, excluding operational indexes."""
     result = []
     db = vault / '.octopus-kb' / 'documents.sqlite'
-    unpublished = set()
+    unpublished: set[str] = set()
+    unpublished_folded: dict[str, list[str]] = {}
     if db.is_file():
-        with closing(ensure_schema(db)) as con:
-            revisions = con.execute('SELECT document_id, revision_id FROM source_revisions').fetchall()
-        for document_id, revision_id in revisions:
+        with closing(open_readonly_db(db)) as con:
+            check_schema_version_readonly(con)
+            try:
+                revisions = con.execute(
+                    'SELECT r.document_id, r.revision_id, r.object_path, d.status '
+                    'FROM source_revisions r LEFT JOIN documents d ON d.document_id = r.document_id'
+                ).fetchall()
+            except sqlite3.OperationalError:
+                revisions = []
+        published_raw_paths: set[str] = set()
+        candidate_unpublished: set[str] = set()
+        for document_id, revision_id, object_path, doc_status in revisions:
             raw_path = f'raw/{document_id}-{revision_id}.md'
             plan_file = vault / '.octopus-kb' / 'document-plans' / (hashlib.sha256(document_id.encode()).hexdigest() + '.json')
-            plan = json.loads(plan_file.read_text(encoding='utf-8')) if plan_file.is_file() else None
-            if not plan or plan.get('rawPath') != raw_path:
-                unpublished.add(raw_path)
+            plan = None
+            if plan_file.is_file() and not plan_file.is_symlink():
+                try:
+                    plan = json.loads(plan_file.read_text(encoding='utf-8'))
+                except (OSError, json.JSONDecodeError):
+                    plan = None
+            plan_raw = plan.get('rawPath') if isinstance(plan, dict) and isinstance(plan.get('rawPath'), str) else None
+            is_deleting = (doc_status in {'deleted', 'deleting'}) or (isinstance(plan, dict) and plan.get('status') in {'deleted', 'deleting'})
+            if not is_deleting:
+                if plan_raw and plan_raw.startswith('raw/'):
+                    published_raw_paths.add(plan_raw)
+                elif not plan and isinstance(object_path, str) and object_path.startswith('raw/'):
+                    published_raw_paths.add(object_path)
+            if not plan or is_deleting or plan_raw != raw_path:
+                candidate_unpublished.add(raw_path)
+            if is_deleting:
+                if isinstance(object_path, str) and object_path.startswith('raw/'):
+                    candidate_unpublished.add(object_path)
+                if plan_raw and plan_raw.startswith('raw/'):
+                    candidate_unpublished.add(plan_raw)
+        published_folded: dict[str, list[str]] = {}
+        for pub_rel in published_raw_paths:
+            published_folded.setdefault(pub_rel.casefold(), []).append(pub_rel)
+        unpublished = {
+            cand for cand in candidate_unpublished
+            if not path_set_contains(vault, vault / cand, cand, published_raw_paths, published_folded)
+        }
+        for unpub_rel in unpublished:
+            unpublished_folded.setdefault(unpub_rel.casefold(), []).append(unpub_rel)
     for directory in (vault / 'raw', vault / 'wiki'):
         if directory.is_symlink():
             raise ValueError(f'Linked document directory refused: {directory}')
         if not directory.exists():
             continue
         for path in sorted(directory.glob('**/*.md')):
-            if directory.name == 'wiki' and path.name in {'INDEX.md', 'LOG.md'}:
+            if directory.name == 'wiki' and _is_operational_wiki_name(path.name):
                 continue
-            if path.relative_to(vault).as_posix() not in unpublished:
+            rel_posix = path.relative_to(vault).as_posix()
+            if not path_set_contains(vault, path, rel_posix, unpublished, unpublished_folded):
                 result.append(path)
     return result
 
 
-def index_raw_vault(vault: Path) -> dict:
-    """Build or rebuild a versioned passage index from all readable pages in vault/raw/."""
-    db_path = vault / ".octopus-kb" / "documents.sqlite"
-    with closing(ensure_schema(db_path)) as con:
-        cur = con.cursor()
+def _index_vault_into_connection(vault: Path, con: sqlite3.Connection) -> dict:
+    """Populate a schema-initialized SQLite connection from live readable vault markdown."""
+    cur = con.cursor()
 
-        raw_dir = vault / "raw"
-        if raw_dir.is_symlink():
-            raise ValueError("Linked raw directory refused")
-        md_files = library_text_files(vault)
-        cur.execute("SELECT rel_path, content_hash, mtime FROM raw_documents")
-        existing_docs = {row[0]: (row[1], row[2]) for row in cur.fetchall()}
-        generation = cur.execute("SELECT generation_id FROM index_meta WHERE status='active'").fetchone()
-        rebuild_spans = not generation or not generation[0].startswith('gen-source-spans-v2-')
+    raw_dir = vault / "raw"
+    if raw_dir.is_symlink():
+        raise ValueError("Linked raw directory refused")
+    md_files = library_text_files(vault)
+    cur.execute("SELECT rel_path, content_hash, mtime FROM raw_documents")
+    existing_docs = {row[0]: (row[1], row[2]) for row in cur.fetchall()}
+    generation = cur.execute("SELECT generation_id FROM index_meta WHERE status='active'").fetchone()
+    rebuild_spans = not generation or not generation[0].startswith('gen-source-spans-v2-')
 
-        active_rel_paths: set[str] = set()
-        newly_indexed = 0
+    active_rel_paths: set[str] = set()
+    newly_indexed = 0
 
-        vault_resolved = vault.resolve()
-        for file_path in md_files:
-            if file_path.is_symlink():
-                try:
-                    resolved = file_path.resolve()
-                    if not resolved.is_relative_to(vault_resolved):
-                                    raise ValueError(f"Symlink outside vault refused: {file_path} -> {resolved}")
-                except ValueError:
-                    raise
-                except Exception as exc:
-                            raise ValueError(f"Symlink outside vault refused: {file_path}") from exc
+    vault_resolved = vault.resolve()
+    for file_path in md_files:
+        if file_path.is_symlink():
+            try:
+                resolved = file_path.resolve()
+                if not resolved.is_relative_to(vault_resolved):
+                    raise ValueError(f"Symlink outside vault refused: {file_path} -> {resolved}")
+            except ValueError:
+                raise
+            except Exception as exc:
+                raise ValueError(f"Symlink outside vault refused: {file_path}") from exc
 
-            rel = file_path.relative_to(vault).as_posix()
-            active_rel_paths.add(rel)
-
+        rel = file_path.relative_to(vault).as_posix()
+        try:
             stat = file_path.stat()
-            mtime = stat.st_mtime
             content_bytes = safe_read(vault, file_path)
-            content_hash = hashlib.sha256(content_bytes).hexdigest()
+        except FileNotFoundError:
+            continue
+        active_rel_paths.add(rel)
+        mtime = stat.st_mtime
+        content_hash = hashlib.sha256(content_bytes).hexdigest()
 
-            if rel in existing_docs and not rebuild_spans:
-                old_hash, old_mtime = existing_docs[rel]
-                if old_hash == content_hash and abs(old_mtime - mtime) < 0.001:
-                    continue
+        if rel in existing_docs and not rebuild_spans:
+            old_hash, old_mtime = existing_docs[rel]
+            if old_hash == content_hash and abs(old_mtime - mtime) < 0.001:
+                continue
 
-            text = content_bytes.decode("utf-8", errors="replace")
-            passages = split_into_passages(text, rel)
+        text = content_bytes.decode("utf-8", errors="replace")
+        passages = split_into_passages(text, rel)
 
-            # Atomically remove old passages
-            cur.execute("DELETE FROM raw_passages WHERE rel_path = ?", (rel,))
-            cur.execute("DELETE FROM raw_passages_fts WHERE rel_path = ?", (rel,))
-            cur.execute("DELETE FROM raw_documents WHERE rel_path = ?", (rel,))
+        # Atomically remove old passages
+        cur.execute("DELETE FROM raw_passages WHERE rel_path = ?", (rel,))
+        cur.execute("DELETE FROM raw_passages_fts WHERE rel_path = ?", (rel,))
+        cur.execute("DELETE FROM raw_documents WHERE rel_path = ?", (rel,))
 
-            # Insert document record
-            cur.execute(
-                """
-                INSERT INTO raw_documents (rel_path, content_hash, byte_length, mtime, indexed_at)
-                VALUES (?, ?, ?, ?, ?)
-                """,
-                (rel, content_hash, len(content_bytes), mtime, time.time()),
-            )
-
-            # Insert passages
-            for p in passages:
-                cur.execute(
-                    """
-                    INSERT INTO raw_passages (passage_id, rel_path, section_title, start_offset, end_offset, text, folded_text)
-                    VALUES (?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        p["passage_id"],
-                        p["rel_path"],
-                        p["section_title"],
-                        p["start_offset"],
-                        p["end_offset"],
-                        p["text"],
-                        p["folded_text"],
-                    ),
-                )
-                cur.execute(
-                    """
-                    INSERT INTO raw_passages_fts (passage_id, rel_path, section_title, text, folded_text)
-                    VALUES (?, ?, ?, ?, ?)
-                    """,
-                    (
-                        p["passage_id"],
-                        p["rel_path"],
-                        p["section_title"],
-                        p["text"],
-                        p["folded_text"],
-                    ),
-                )
-            newly_indexed += 1
-
-        # Cleanup deleted files
-        deleted_paths = set(existing_docs.keys()) - active_rel_paths
-        for d_rel in deleted_paths:
-            cur.execute("DELETE FROM raw_passages WHERE rel_path = ?", (d_rel,))
-            cur.execute("DELETE FROM raw_passages_fts WHERE rel_path = ?", (d_rel,))
-            cur.execute("DELETE FROM raw_documents WHERE rel_path = ?", (d_rel,))
-
-        cur.execute("SELECT count(*) FROM raw_passages")
-        total_passages = cur.fetchone()[0]
-
-        gen_id = f"gen-source-spans-v2-{uuid.uuid4().hex}"
-        cur.execute("DELETE FROM index_meta")
+        # Insert document record
         cur.execute(
             """
-            INSERT OR REPLACE INTO index_meta (generation_id, activated_at, passage_count, status)
-            VALUES (?, ?, ?, 'active')
+            INSERT INTO raw_documents (rel_path, content_hash, byte_length, mtime, indexed_at)
+            VALUES (?, ?, ?, ?, ?)
             """,
-            (gen_id, time.time(), total_passages),
+            (rel, content_hash, len(content_bytes), mtime, time.time()),
         )
 
-        con.commit()
-        return {
-            "ok": True,
-            "indexed_files": newly_indexed,
-            "total_passages": total_passages,
-            "generation_id": gen_id,
-        }
+        # Insert passages
+        for p in passages:
+            cur.execute(
+                """
+                INSERT INTO raw_passages (passage_id, rel_path, section_title, start_offset, end_offset, text, folded_text)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    p["passage_id"],
+                    p["rel_path"],
+                    p["section_title"],
+                    p["start_offset"],
+                    p["end_offset"],
+                    p["text"],
+                    p["folded_text"],
+                ),
+            )
+            cur.execute(
+                """
+                INSERT INTO raw_passages_fts (passage_id, rel_path, section_title, text, folded_text)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (
+                    p["passage_id"],
+                    p["rel_path"],
+                    p["section_title"],
+                    p["text"],
+                    p["folded_text"],
+                ),
+            )
+        newly_indexed += 1
+
+    # Cleanup deleted files
+    deleted_paths = set(existing_docs.keys()) - active_rel_paths
+    for d_rel in deleted_paths:
+        cur.execute("DELETE FROM raw_passages WHERE rel_path = ?", (d_rel,))
+        cur.execute("DELETE FROM raw_passages_fts WHERE rel_path = ?", (d_rel,))
+        cur.execute("DELETE FROM raw_documents WHERE rel_path = ?", (d_rel,))
+
+    cur.execute("SELECT count(*) FROM raw_passages")
+    total_passages = cur.fetchone()[0]
+
+    gen_id = f"gen-source-spans-v2-{uuid.uuid4().hex}"
+    cur.execute("DELETE FROM index_meta")
+    cur.execute(
+        """
+        INSERT OR REPLACE INTO index_meta (generation_id, activated_at, passage_count, status)
+        VALUES (?, ?, ?, 'active')
+        """,
+        (gen_id, time.time(), total_passages),
+    )
+
+    con.commit()
+    return {
+        "ok": True,
+        "indexed_files": newly_indexed,
+        "total_passages": total_passages,
+        "generation_id": gen_id,
+    }
+
+
+def index_raw_vault(vault: Path, timeout: float = 30.0) -> dict:
+    """Build or rebuild a versioned passage index from all readable pages in vault/raw/."""
+    db_path = vault / ".octopus-kb" / "documents.sqlite"
+    with closing(ensure_schema(db_path, timeout=timeout)) as con:
+        return _index_vault_into_connection(vault, con)
 
 
 def is_index_stale(vault: Path, db_path: Path) -> bool:
@@ -419,8 +603,9 @@ def is_index_stale(vault: Path, db_path: Path) -> bool:
     if raw_dir.is_symlink():
         raise ValueError("Linked raw directory refused")
     try:
-        con = open_db(db_path)
+        con = open_readonly_db(db_path)
         try:
+            check_schema_version_readonly(con)
             cur = con.cursor()
             cur.execute("SELECT count(*) FROM index_meta WHERE status = 'active'")
             meta_count = cur.fetchone()[0]
@@ -463,6 +648,222 @@ def is_index_stale(vault: Path, db_path: Path) -> bool:
     return False
 
 
+def _document_display_names(vault: Path, db_path: Path) -> dict[str, str]:
+    """Map published raw paths to registered display filenames when available."""
+    names: dict[str, str] = {}
+    if not db_path.is_file():
+        return names
+    con = open_readonly_db(db_path)
+    try:
+        rows = con.execute(
+            "SELECT d.document_id, d.display_filename, r.revision_id, r.object_path "
+            "FROM documents d LEFT JOIN source_revisions r ON d.document_id = r.document_id"
+        ).fetchall()
+    except sqlite3.OperationalError:
+        return names
+    finally:
+        con.close()
+    for doc_id, filename, rev_id, object_path in rows:
+        if not filename:
+            continue
+        if rev_id:
+            names[f"raw/{doc_id}-{rev_id}.md"] = filename
+        if isinstance(object_path, str) and object_path.startswith("raw/"):
+            names[object_path] = filename
+        plan_file = vault / ".octopus-kb" / "document-plans" / (hashlib.sha256(str(doc_id).encode()).hexdigest() + ".json")
+        if plan_file.is_file() and not plan_file.is_symlink():
+            try:
+                plan = json.loads(safe_read(vault, plan_file).decode("utf-8"))
+                raw_path = plan.get("rawPath")
+                if isinstance(raw_path, str):
+                    names[raw_path] = filename
+            except Exception:
+                pass
+    return names
+
+
+def _first_heading(text: str, fallback: str) -> str:
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("#"):
+            title = stripped.lstrip("#").strip()
+            if title:
+                return title
+    return fallback
+
+
+def build_library_navigation(
+    vault: Path,
+    document_filter: str | None = None,
+    max_bytes: int = 1600,
+) -> dict:
+    """Build a bounded, symlink-safe catalog of wiki pages, index entries, and raw document outlines."""
+    if max_bytes < 64:
+        return {}
+    db_path = vault / ".octopus-kb" / "documents.sqlite"
+    if is_index_stale(vault, db_path):
+        from .commit_lock import CommitLockBusy, commit_lock
+
+        try:
+            with commit_lock(vault, blocking=False):
+                if is_index_stale(vault, db_path):
+                    index_raw_vault(vault, timeout=0.25)
+        except (CommitLockBusy, sqlite3.OperationalError):
+            pass
+
+    files = library_text_files(vault)
+    display_names = _document_display_names(vault, db_path)
+
+    index_entries: list[str] = []
+    index_file = vault / "wiki" / "INDEX.md"
+    if index_file.is_file() and not index_file.is_symlink():
+        try:
+            index_text = safe_read(vault, index_file).decode("utf-8", errors="replace")
+            for link in extract_wikilinks(index_text):
+                if link and link not in index_entries:
+                    index_entries.append(link[:64])
+                if len(index_entries) >= 16:
+                    break
+        except (ValueError, OSError):
+            pass
+
+    wiki_paths_all: list[Path] = []
+    raw_paths_all: list[str] = []
+    for path in files:
+        rel = path.relative_to(vault).as_posix()
+        if rel.startswith("wiki/"):
+            if not _is_operational_wiki_name(path.name):
+                wiki_paths_all.append(path)
+        elif rel.startswith("raw/"):
+            raw_paths_all.append(rel)
+
+    if document_filter and document_filter in raw_paths_all:
+        raw_paths_all = [document_filter] + [p for p in raw_paths_all if p != document_filter]
+
+    # Bound disk reads and SQL queries independently of total library size.
+    wiki_pages: list[dict] = []
+    for path in wiki_paths_all[:32]:
+        rel = path.relative_to(vault).as_posix()
+        try:
+            content = safe_read(vault, path).decode("utf-8", errors="replace")
+        except (ValueError, OSError):
+            continue
+        meta = extract_wiki_frontmatter(content)
+        title = str(meta.get("title") or _first_heading(content, path.stem))[:64]
+        entry: dict[str, Any] = {"path": rel, "title": title}
+        aliases = meta.get("aliases", [])
+        if isinstance(aliases, str):
+            aliases = [aliases]
+        if aliases:
+            entry["aliases"] = [str(a)[:32] for a in aliases[:4]]
+        coverage_status = meta.get("coverage_status")
+        if isinstance(coverage_status, str) and coverage_status:
+            entry["coverageStatus"] = coverage_status
+        wiki_pages.append(entry)
+
+    raw_paths = raw_paths_all[:24]
+    passages_by_doc: dict[str, list[dict]] = {}
+    if db_path.is_file() and raw_paths:
+        con = open_readonly_db(db_path)
+        try:
+            placeholders = ",".join("?" for _ in raw_paths)
+            try:
+                rows = con.execute(
+                    f"SELECT rel_path, section_title, passage_id, start_offset "
+                    f"FROM raw_passages WHERE rel_path IN ({placeholders}) ORDER BY rel_path, start_offset ASC",
+                    tuple(raw_paths),
+                ).fetchall()
+            except sqlite3.OperationalError:
+                rows = []
+            for rel, sec, pid, start_off in rows:
+                bucket = passages_by_doc.setdefault(rel, [])
+                cap = 16 if (document_filter and rel == document_filter) else 6
+                if len(bucket) >= cap:
+                    continue
+                title = str(sec or rel)[:64]
+                if bucket and bucket[-1]["title"] == title:
+                    continue
+                bucket.append({"title": title, "passageId": pid, "startOffset": int(start_off)})
+        finally:
+            con.close()
+
+    documents: list[dict] = []
+    for rel in raw_paths:
+        heading_cap = 16 if (document_filter and rel == document_filter) else 6
+        headings = passages_by_doc.get(rel, [])[:heading_cap]
+        doc_entry: dict[str, Any] = {
+            "path": rel,
+            "title": (display_names.get(rel) or Path(rel).name)[:80],
+            "headings": headings,
+        }
+        documents.append(doc_entry)
+
+    nav: dict[str, Any] = {}
+    if index_entries:
+        nav["indexEntries"] = index_entries
+    if wiki_pages:
+        nav["wikiPages"] = wiki_pages
+    if documents:
+        nav["documents"] = documents
+
+    def nav_size(candidate: dict) -> int:
+        return len(json.dumps(candidate, ensure_ascii=False).encode("utf-8"))
+
+    while nav and nav_size(nav) > max_bytes:
+        trimmed = False
+        if "documents" in nav:
+            for doc in reversed(nav["documents"]):
+                if len(doc.get("headings", [])) > 1:
+                    doc["headings"].pop()
+                    trimmed = True
+                    break
+            if not trimmed and len(nav["documents"]) > 1:
+                nav["documents"].pop()
+                trimmed = True
+            elif not trimmed and nav["documents"] and nav["documents"][0].get("headings"):
+                nav["documents"][0]["headings"].pop()
+                trimmed = True
+        if not trimmed and "wikiPages" in nav and len(nav["wikiPages"]) > 1:
+            nav["wikiPages"].pop()
+            trimmed = True
+        if not trimmed and "indexEntries" in nav and nav["indexEntries"]:
+            nav["indexEntries"].pop()
+            if not nav["indexEntries"]:
+                del nav["indexEntries"]
+            trimmed = True
+        if not trimmed and "documents" in nav:
+            del nav["documents"]
+            trimmed = True
+        if not trimmed and "wikiPages" in nav:
+            del nav["wikiPages"]
+            trimmed = True
+        if not trimmed:
+            break
+
+    return nav if nav and nav_size(nav) <= max_bytes else {}
+
+
+def _attach_zero_hit_navigation(
+    result: dict,
+    vault: Path,
+    document_filter: str | None,
+    byte_budget: int,
+) -> None:
+    base_bytes = len(json.dumps(result, ensure_ascii=False).encode("utf-8"))
+    remaining = min(1600, byte_budget - base_bytes - 48)
+    if remaining < 128:
+        return
+    try:
+        nav = build_library_navigation(vault, document_filter=document_filter, max_bytes=remaining)
+    except (ValueError, OSError):
+        return
+    if not nav:
+        return
+    candidate = {**result, "navigation": nav}
+    if len(json.dumps(candidate, ensure_ascii=False).encode("utf-8")) <= byte_budget:
+        result["navigation"] = nav
+
+
 def search_passages(
     vault: Path,
     queries: list[str],
@@ -472,36 +873,71 @@ def search_passages(
     max_chars: int = 24000,
     max_bytes: int = 5000,
     layer: str = "auto",
+    match: str = "any",
+    skip_rebuild_if_busy: bool = False,
+    include_cursor: bool = True,
 ) -> dict:
     """Execute ranked passage search with folded text, excerpts, and continuation."""
     if not 1024 <= max_bytes <= 64000 or not 1 <= max_chars <= 100000 or not 1 <= limit <= 10000:
         raise ValueError("Invalid search allowance")
+    if match not in {"all", "any"}:
+        raise ValueError("match must be all or any")
     db_path = vault / ".octopus-kb" / "documents.sqlite"
+    use_inmemory = False
     if is_index_stale(vault, db_path):
-        index_raw_vault(vault)
+        if skip_rebuild_if_busy:
+            from .commit_lock import CommitLockBusy, commit_lock
 
-    con = open_db(db_path)
+            try:
+                with commit_lock(vault, blocking=False):
+                    if is_index_stale(vault, db_path):
+                        index_raw_vault(vault, timeout=0.25)
+            except (CommitLockBusy, sqlite3.OperationalError):
+                use_inmemory = True
+            except OSError as exc:
+                if exc.errno in (errno.EACCES, errno.EPERM, errno.EROFS):
+                    use_inmemory = True
+                else:
+                    raise
+        else:
+            index_raw_vault(vault)
+
+    if use_inmemory or (skip_rebuild_if_busy and not db_path.is_file()):
+        con = open_inmemory_db()
+        _index_vault_into_connection(vault, con)
+    else:
+        con = open_readonly_db(db_path)
     try:
+        con.execute("BEGIN")
         cur = con.cursor()
 
         cur.execute("SELECT generation_id FROM index_meta ORDER BY activated_at DESC LIMIT 1")
         gen_row = cur.fetchone()
         generation_id = gen_row[0] if gen_row else "gen-0"
 
-        norm_queries = [unicodedata.normalize("NFKC", q).strip() for q in queries if q.strip()]
+        norm_queries = list(dict.fromkeys(unicodedata.normalize("NFKC", q).strip() for q in queries if q.strip()))
         if not norm_queries:
+            if cursor is not None and cursor != "":
+                empty_q_hash = hashlib.sha256(
+                    json.dumps({"m": match, "q": []}, ensure_ascii=False, sort_keys=True).encode()
+                ).hexdigest()[:16]
+                empty_layer = layer if layer in {"wiki", "raw"} else None
+                empty_offset, _ = decode_cursor(cursor, str(vault), generation_id, empty_q_hash, document_filter, layer=empty_layer)
+                if empty_offset > 0:
+                    raise ValueError("cursor offset outside results")
             return {
                 "ok": True,
                 "items": [],
                 "cursor": None,
                 "total_matches": 0,
                 "generation_id": generation_id,
+                "match": match,
                 "warnings": [],
             }
 
         wiki_dir = vault / "wiki"
         wiki_files_exist = wiki_dir.is_dir() and any(
-            f.suffix == ".md" and f.name not in {"LOG.md", "INDEX.md"} for f in wiki_dir.iterdir()
+            f.suffix.lower() == ".md" and not _is_operational_wiki_name(f.name) for f in wiki_dir.iterdir()
         ) if wiki_dir.exists() else False
 
         warnings: list[dict[str, str]] = []
@@ -526,24 +962,32 @@ def search_passages(
         else:
             effective_layer = "all"
 
+        q_hash = hashlib.sha256(
+            json.dumps({"m": match, "q": sorted(norm_queries)}, ensure_ascii=False, sort_keys=True).encode()
+        ).hexdigest()[:16]
+        offset, text_offset = 0, 0
+        if cursor is not None and cursor != "":
+            offset, text_offset = decode_cursor(cursor, str(vault), generation_id, q_hash, document_filter, layer=effective_layer)
+
         if effective_layer == "wiki" and not wiki_files_exist:
+            if offset > 0:
+                raise ValueError("cursor offset outside results")
             warnings.append({
                 "code": "no_absence_claim",
                 "message": "Keyword misses and bounded searches do not prove that the whole library lacks a fact.",
             })
-            return {
+            empty_result = {
                 "ok": True,
                 "items": [],
                 "cursor": None,
                 "total_matches": 0,
                 "generation_id": generation_id,
+                "match": match,
                 "warnings": warnings,
             }
-
-        q_hash = hashlib.sha256(json.dumps(sorted(norm_queries), ensure_ascii=False).encode()).hexdigest()[:16]
-        offset, text_offset = 0, 0
-        if cursor is not None and cursor != "":
-            offset, text_offset = decode_cursor(cursor, str(vault), generation_id, q_hash, document_filter, layer=effective_layer)
+            byte_budget = min(max_bytes, max(4096, max_chars * 4))
+            _attach_zero_hit_navigation(empty_result, vault, document_filter, byte_budget)
+            return empty_result
 
         scored_passages: dict[str, dict] = {}
 
@@ -583,6 +1027,8 @@ def search_passages(
                             continue
                         if effective_layer == "raw" and not rel.startswith("raw/"):
                             continue
+                        if q_fold not in f_text and (sec == rel or match == "all"):
+                            continue
                         if pid not in scored_passages:
                             scored_passages[pid] = {
                                 "passage_id": pid,
@@ -596,7 +1042,7 @@ def search_passages(
                         score = float(-rank)
                         if rel == "wiki/INDEX.md":
                             score += 60.0
-                        if q_fold in unicodedata.normalize("NFKC", sec).casefold():
+                        if sec != rel and q_fold in unicodedata.normalize("NFKC", sec).casefold():
                             score += 50.0
                         scored_passages[pid]["score"] += score
                         scored_passages[pid]["matched_terms"].add(query)
@@ -647,7 +1093,7 @@ def search_passages(
                 score = 10.0
                 if rel == "wiki/INDEX.md":
                     score += 60.0
-                if q_fold in unicodedata.normalize("NFKC", sec).casefold():
+                if sec != rel and q_fold in unicodedata.normalize("NFKC", sec).casefold():
                     score += 50.0
                 count = f_text.count(q_fold)
                 score += min(count * 5.0, 30.0)
@@ -658,34 +1104,45 @@ def search_passages(
     finally:
         con.close()
 
-    # Sort deterministically
+    if match == "all":
+        scored_passages = {
+            pid: item
+            for pid, item in scored_passages.items()
+            if len(item["matched_terms"]) == len(norm_queries)
+        }
+
+    # Sort deterministically: term-coverage count first, then relevance score.
     ranked = sorted(
         scored_passages.values(),
-        key=lambda item: (-item["score"], item["rel_path"], item["passage_id"]),
+        key=lambda item: (-len(item["matched_terms"]), -item["score"], item["rel_path"], item["passage_id"]),
     )
 
-    # Deduplicate near-identical excerpts and retain document diversity
+    # Deduplicate near-identical excerpts and retain document diversity WITHIN each
+    # term-coverage tier so higher term-coverage hits are never demoted below lower tiers.
     diverse_ranked: list[dict] = []
     seen_texts: set[str] = set()
-    doc_counts: dict[str, int] = {}
-    deferred: list[dict] = []
-
+    tiers: dict[int, list[dict]] = {}
     for item in ranked:
-        norm_snippet = item["folded_text"][:100]
-        if norm_snippet in seen_texts:
-            continue
-        seen_texts.add(norm_snippet)
+        tiers.setdefault(len(item["matched_terms"]), []).append(item)
 
-        doc = item["rel_path"]
-        count = doc_counts.get(doc, 0)
-        if count < 3:
-            doc_counts[doc] = count + 1
-            diverse_ranked.append(item)
-        else:
-            deferred.append(item)
+    for coverage in sorted(tiers.keys(), reverse=True):
+        doc_counts: dict[str, int] = {}
+        deferred: list[dict] = []
+        for item in tiers[coverage]:
+            norm_snippet = item["folded_text"][:100]
+            if norm_snippet in seen_texts:
+                continue
+            seen_texts.add(norm_snippet)
 
-    diverse_ranked.extend(deferred)
-    ranked = diverse_ranked
+            doc = item["rel_path"]
+            count = doc_counts.get(doc, 0)
+            if count < 3:
+                doc_counts[doc] = count + 1
+                diverse_ranked.append(item)
+            else:
+                deferred.append(item)
+        diverse_ranked.extend(deferred)
+    ranked = [item for item in diverse_ranked if (vault / item["rel_path"]).is_file()]
 
     total_matches = len(ranked)
     if total_matches >= 10001:
@@ -697,8 +1154,11 @@ def search_passages(
     if offset > total_matches:
         raise ValueError("cursor offset outside results")
     result = {"ok": True, "items": [], "cursor": None, "total_matches": total_matches,
-              "generation_id": generation_id, "warnings": warnings}
+              "generation_id": generation_id, "match": match, "warnings": warnings}
     byte_budget = min(max_bytes, max(4096, max_chars * 4))
+    if total_matches == 0:
+        _attach_zero_hit_navigation(result, vault, document_filter, byte_budget)
+        return result
     used_chars = 0
     for index in range(offset, min(total_matches, offset + min(100, max(1, limit)))):
         item = ranked[index]
@@ -708,7 +1168,8 @@ def search_passages(
             raise ValueError("cursor text offset outside passage")
         available = max_chars - used_chars
         if available <= 0:
-            result["cursor"] = make_cursor(str(vault), generation_id, q_hash, index, document_filter, start, layer=effective_layer)
+            if include_cursor:
+                result["cursor"] = make_cursor(str(vault), generation_id, q_hash, index, document_filter, start, layer=effective_layer)
             break
         if start == 0:
             folded, mapping = fold_with_mapping(text)
@@ -741,7 +1202,16 @@ def search_passages(
             entry.update(sourceRevision='sha256:' + source_hashes[item['rel_path']], sourceStart=source_offsets[item['passage_id']] + start, sourceEnd=source_offsets[item['passage_id']] + end)
         if is_wiki:
             wiki_file = vault / item["rel_path"]
-            whole_wiki = wiki_file.read_text(encoding="utf-8", errors="replace") if wiki_file.is_file() else text
+            if not wiki_file.is_file():
+                continue
+            try:
+                wiki_bytes = safe_read(vault, wiki_file)
+            except FileNotFoundError:
+                continue
+            expected_hash = source_hashes.get(item["rel_path"])
+            if expected_hash is not None and hashlib.sha256(wiki_bytes).hexdigest() != expected_hash:
+                continue
+            whole_wiki = wiki_bytes.decode("utf-8", errors="replace")
             meta = extract_wiki_frontmatter(whole_wiki)
             citations = meta.get("citations", [])
             if isinstance(citations, str):
@@ -756,10 +1226,13 @@ def search_passages(
                 entry["relatedLinks"] = wikilinks
         result["items"].append(entry)
         while end > start:
-            result["cursor"] = (make_cursor(str(vault), generation_id, q_hash, index, document_filter, end, layer=effective_layer)
-                                if end < len(text) else
-                                make_cursor(str(vault), generation_id, q_hash, index + 1, document_filter, layer=effective_layer)
-                                if index + 1 < total_matches else None)
+            if include_cursor:
+                result["cursor"] = (make_cursor(str(vault), generation_id, q_hash, index, document_filter, end, layer=effective_layer)
+                                    if end < len(text) else
+                                    make_cursor(str(vault), generation_id, q_hash, index + 1, document_filter, layer=effective_layer)
+                                    if index + 1 < total_matches else None)
+            else:
+                result["cursor"] = None
             entry["text"], entry["endOffset"] = text[start:end], end
             if not is_wiki:
                 entry["sourceEnd"] = source_offsets[item["passage_id"]] + end
@@ -770,7 +1243,11 @@ def search_passages(
             result["items"].pop()
             if not result["items"]:
                 raise ValueError("Passage metadata exceeds search allowance")
-            result["cursor"] = make_cursor(str(vault), generation_id, q_hash, index, document_filter, start, layer=effective_layer)
+            result["cursor"] = (
+                make_cursor(str(vault), generation_id, q_hash, index, document_filter, start, layer=effective_layer)
+                if include_cursor
+                else None
+            )
             break
         used_chars += end - start
         if end < len(text):
@@ -785,8 +1262,9 @@ def read_passage(vault: Path, passage_id: str, cursor: str | None = None, max_ch
     db = vault / '.octopus-kb' / 'documents.sqlite'
     if is_index_stale(vault, db):
         index_raw_vault(vault)
-    con = open_db(db)
+    con = open_readonly_db(db)
     try:
+        con.execute("BEGIN")
         row = con.execute('SELECT p.rel_path, p.text, d.content_hash, p.start_offset FROM raw_passages p JOIN raw_documents d ON p.rel_path=d.rel_path WHERE p.passage_id=?', (passage_id,)).fetchone()
         generation = con.execute('SELECT generation_id FROM index_meta ORDER BY activated_at DESC LIMIT 1').fetchone()[0]
     finally:

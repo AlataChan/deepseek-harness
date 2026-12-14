@@ -52,7 +52,7 @@ import { bindTypertRemote, Remote } from '@deepseek-ai/dsh-typert-protocol'
 import { createReadStream } from 'node:fs'
 import { randomUUID } from 'node:crypto'
 import type { DocumentView, DocumentListView, DocumentActionRequest, DocumentLibraryId, DocumentIngestHandle } from './document-view.ts'
-import { RevisionId } from './document-types.ts'
+import { type DocumentId, RevisionId } from './document-types.ts'
 import { resolveProposeEnv } from './credentials-bridge.ts'
 import { canOpenNativePath, openNativeAssociatedPath, openNativeTextFile } from '@deepseek-ai/dsh-native-command'
 import { searchLibraryPassages, readLibraryPassage } from './document-retrieve.ts'
@@ -66,7 +66,7 @@ import {
 } from './documents-service.ts'
 import {
   readSourceOriginal,
-  createDocumentViewFile,
+  createDocumentViewFile, removeDocumentViewFiles,
   recoverSourceRegistrations,
   storeSourceOriginal,
   verifySourceRevision,
@@ -148,6 +148,16 @@ export interface Config extends AskKnowledgeHomeConfig {
   readonly maxResultTokens?: number
 }
 
+export {
+  parseLibraryNavigation,
+  parseLibraryNeighbors,
+  type AskKnowledgeNavWikiPage,
+  type AskKnowledgeNavHeading,
+  type AskKnowledgeNavDocument,
+  type AskKnowledgeNavigation,
+  type AskKnowledgeNeighbors,
+} from './document-retrieve.ts'
+
 /** The `ctx.askKnowledge` desktop implementation. */
 export default class DesktopAskKnowledge extends AskKnowledge {
   static inject = ['sessionProjections', 'systemPrompt']
@@ -178,6 +188,7 @@ export default class DesktopAskKnowledge extends AskKnowledge {
   private readonly lifetime = new AbortController()
   private readonly documentMigrations = new Map<string, Promise<string | undefined>>()
   private readonly documentRuns = new Map<string, { controller: AbortController; done: Promise<unknown> }>()
+  private readonly deletingDocuments = new Set<string>()
   private readonly config: Config
   private readonly projectionReady: Promise<void>
   private askKnowledgeBinding: ProjectionHandle<AskKnowledgeBinding | null> | undefined
@@ -225,7 +236,9 @@ export default class DesktopAskKnowledge extends AskKnowledge {
       }, undefined, this.config), 'desktop-ask-knowledge.tools')
     }
     ctx.effect(
-      () => registerDocumentsService(ctx, this.config),
+      () => registerDocumentsService(ctx, this.config, {
+        deleteDocument: (libraryId, documentId, signal) => this.deleteDocumentFenced(libraryId, documentId, signal),
+      }),
       'desktop-ask-knowledge.documents-service',
     )
     this.ready = this.projectionReady.then(() => this.initialize())
@@ -599,6 +612,7 @@ export default class DesktopAskKnowledge extends AskKnowledge {
       const conversionSignal = AbortSignal.any([operationSignal, controller.signal])
       const completion = Promise.withResolvers<undefined>()
       const key = `${upload.libraryId}:${stored.document.id}`
+      if (this.deletingDocuments.has(key)) throw new AskKnowledgeError('ingest-failed', 'Document is being deleted')
       this.documentRuns.set(key, { controller, done: completion.promise })
       conversionRun = { key, settle: () => { completion.resolve(undefined) } }
       let converted: ConversionResult
@@ -614,17 +628,20 @@ export default class DesktopAskKnowledge extends AskKnowledge {
       } catch (error) {
         const isCancelled = uploadCancelled() || upload.controller.signal.aborted || this.cancelledHandles.has(request.handle) ||
           controller.signal.aborted
-        await runSidecar(this.config, { command: 'record-conversion', vault, libraryId: upload.libraryId,
-          documentId: stored.document.id, jobId: job.jobId, conversionStatus: isCancelled ? 'cancelled' : 'failed',
-          error: error instanceof Error ? error.message : String(error) }, { signal: this.lifetime.signal })
+        if (!this.deletingDocuments.has(key)) {
+          await runSidecar(this.config, { command: 'record-conversion', vault, libraryId: upload.libraryId,
+            documentId: stored.document.id, jobId: job.jobId, conversionStatus: isCancelled ? 'cancelled' : 'failed',
+            error: error instanceof Error ? error.message : String(error) }, { signal: this.lifetime.signal })
+        }
         throw error
       }
       if (!converted.markdown) {
         assertNotCancelled()
+        conversionSignal.throwIfAborted()
         await runSidecar(this.config, { command: 'record-conversion', vault, libraryId: upload.libraryId,
           documentId: stored.document.id, jobId: job.jobId, revisionId: stored.revision.revisionId,
           conversion: converted.diagnostics, conversionStatus: converted.status,
-          error: converted.error ?? converted.status }, { signal: operationSignal })
+          error: converted.error ?? converted.status }, { signal: conversionSignal })
         return { status: 'failed', retryable: true, error: converted.error ?? converted.status }
       }
       try {
@@ -632,30 +649,36 @@ export default class DesktopAskKnowledge extends AskKnowledge {
         await withLibraryLock(upload.libraryId, async () => {
           assertNotCancelled()
           conversionSignal.throwIfAborted()
+          if (this.deletingDocuments.has(key)) throw new AskKnowledgeError('ingest-failed', 'Document is being deleted')
           await requireLibrary(this.home(), upload.libraryId)
           assertNotCancelled()
           conversionSignal.throwIfAborted()
           await publishRawText(vault, rawRelPath, converted.markdown, conversionSignal)
         })
         assertNotCancelled()
-        await indexLibraryVault(this.config, this.home(), upload.libraryId, operationSignal)
+        conversionSignal.throwIfAborted()
+        await indexLibraryVault(this.config, this.home(), upload.libraryId, conversionSignal)
         assertNotCancelled()
+        conversionSignal.throwIfAborted()
         await runSidecar(this.config, { command: 'plan-document', vault, libraryId: upload.libraryId,
           documentId: stored.document.id, revisionId: stored.revision.revisionId, jobId: job.jobId, rawPath: rawRelPath,
           conversion: converted.diagnostics, conversionStatus: converted.status,
           chunkChars: this.config.extractionChunkChars ?? 6000,
           contextChars: this.config.extractionContextChars ?? 2000,
-          outputReserve: this.config.extractionOutputTokens ?? 4096 }, { signal: operationSignal })
+          outputReserve: this.config.extractionOutputTokens ?? 4096 }, { signal: conversionSignal })
         assertNotCancelled()
+        conversionSignal.throwIfAborted()
         await indexLibraryVault(this.config, this.home(), upload.libraryId, conversionSignal)
         assertNotCancelled()
         return { status: 'deferred', rawRelPath, deferredCount: 1 }
       } catch (error) {
-        await runSidecar(this.config, { command: 'record-conversion', vault, libraryId: upload.libraryId,
-          documentId: stored.document.id, jobId: job.jobId,
-          conversionStatus: conversionSignal.aborted || uploadCancelled() ? 'cancelled' : 'failed',
-          conversion: converted.diagnostics, error: error instanceof Error ? error.message : String(error) },
-        { signal: this.lifetime.signal })
+        if (!this.deletingDocuments.has(key)) {
+          await runSidecar(this.config, { command: 'record-conversion', vault, libraryId: upload.libraryId,
+            documentId: stored.document.id, jobId: job.jobId,
+            conversionStatus: conversionSignal.aborted || uploadCancelled() ? 'cancelled' : 'failed',
+            conversion: converted.diagnostics, error: error instanceof Error ? error.message : String(error) },
+          { signal: this.lifetime.signal })
+        }
         throw error
       }
     } finally {
@@ -780,7 +803,7 @@ export default class DesktopAskKnowledge extends AskKnowledge {
    * @returns a bounded bundle.
    */
   override retrieveBundle(
-    request: { libraryId: AskKnowledgeLibraryId; terms: string[] },
+    request: { libraryId: AskKnowledgeLibraryId; terms: string[]; match?: 'all' | 'any' },
     signal?: AbortSignal,
   ): Promise<AskKnowledgeBundle> {
     this.requireSidecarHome()
@@ -791,6 +814,7 @@ export default class DesktopAskKnowledge extends AskKnowledge {
       request.terms,
       this.bounds,
       signal,
+      request.match,
     )
   }
 
@@ -936,11 +960,16 @@ export default class DesktopAskKnowledge extends AskKnowledge {
   private async performDocumentAction(request: DocumentActionRequest, accepted?: () => void): Promise<void> {
     await this.ready
     const { libraryId, documentId, action } = request
-    if (!['original', 'text', 'sources', 'retry', 'resume', 'cancel', 'approve'].includes(action)) {
+    if (!['original', 'text', 'sources', 'retry', 'resume', 'cancel', 'approve', 'delete'].includes(action)) {
       throw new Error('Unsupported document action')
     }
     const vault = await assertVaultDir(this.home(), await requireLibrary(this.home(), libraryId))
     const key = `${libraryId}:${documentId}`
+    if (action === 'delete') {
+      await this.deleteDocumentFenced(libraryId, documentId, this.lifetime.signal)
+      return
+    }
+    if (this.deletingDocuments.has(key)) throw new Error('Document is being deleted')
     if (action === 'cancel') {
       const run = this.documentRuns.get(key)
       run?.controller.abort()
@@ -977,7 +1006,17 @@ export default class DesktopAskKnowledge extends AskKnowledge {
           filename = document.filename + '-text.txt'
         }
       }
-      const path = await createDocumentViewFile(vault, documentId, filename, bytes, this.lifetime.signal)
+      const path = await withLibraryLock(libraryId, async () => {
+        if (this.deletingDocuments.has(key)) throw new Error('Document is being deleted')
+        const docRes = await runSidecar(
+          this.config,
+          { command: 'get-document', vault, documentId },
+          { signal: this.lifetime.signal },
+        )
+        const docRec = docRes.document as { libraryId?: string } | null
+        if (!docRec || docRec.libraryId !== libraryId) throw new Error('Document is not in this library')
+        return await createDocumentViewFile(vault, documentId, filename, bytes, this.lifetime.signal)
+      })
       await (action === 'original' ? openNativeAssociatedPath : openNativeTextFile)(path, this.lifetime.signal)
       return
     }
@@ -985,6 +1024,7 @@ export default class DesktopAskKnowledge extends AskKnowledge {
       const document = (await this.remoteDocuments(libraryId)).find(item => item.id === documentId)
       if (!document) throw new Error('Document is not in this library')
       if (document.stage === 'conversion') {
+        if (this.deletingDocuments.has(key)) throw new Error('Document is being deleted')
         if (this.documentRuns.has(key)) throw new Error('Document conversion is already running')
         if (document.status === 'cancelled') throw new Error('Cancelled conversion cannot be retried')
         const controller = new AbortController()
@@ -1053,6 +1093,7 @@ export default class DesktopAskKnowledge extends AskKnowledge {
       await runSidecar(this.config, { command: 'document-action', vault, libraryId, documentId, action }, { signal: this.lifetime.signal })
       return
     }
+    if (this.deletingDocuments.has(key)) throw new Error('Document is being deleted')
     if (this.documentRuns.has(key)) throw new Error('Document extraction is already running')
     if (!request.planHash || !Number.isSafeInteger(request.approvedTokens) || (request.approvedTokens ?? 0) < 1) {
       throw new Error('Review the complete document estimate and approve its budget first')
@@ -1096,6 +1137,55 @@ export default class DesktopAskKnowledge extends AskKnowledge {
     } finally {
       if (this.documentRuns.get(key)?.controller === controller) this.documentRuns.delete(key)
       completion.resolve(undefined)
+    }
+  }
+
+  private async deleteDocumentFenced(
+    libraryId: AskKnowledgeLibraryId,
+    documentId: DocumentId,
+    signal?: AbortSignal,
+  ): Promise<{ ok: boolean; impactedWikiPages: readonly string[] }> {
+    const key = `${libraryId}:${documentId}`
+    if (this.deletingDocuments.has(key)) throw new Error('Document deletion is already running')
+    this.deletingDocuments.add(key)
+    try {
+      for (;;) {
+        let activeRun = this.documentRuns.get(key)
+        while (activeRun !== undefined) {
+          const current = activeRun
+          current.controller.abort()
+          await current.done.catch((error: unknown) => { if (!current.controller.signal.aborted) throw error })
+          activeRun = this.documentRuns.get(key)
+        }
+        const completed = await withLibraryLock(libraryId, async () => {
+          signal?.throwIfAborted()
+          const racingRun = this.documentRuns.get(key)
+          if (racingRun !== undefined) {
+            // Release the library mutex before awaiting racingRun.done to avoid AB-BA deadlock.
+            racingRun.controller.abort()
+            return undefined
+          }
+          const vault = await assertVaultDir(this.home(), await requireLibrary(this.home(), libraryId))
+          const res = await runSidecar(
+            this.config,
+            { command: 'delete-document', vault, libraryId, documentId },
+            { signal: signal ?? this.lifetime.signal },
+          )
+          const deletedFilenames = Array.isArray(res.deletedFilenames)
+            ? res.deletedFilenames.filter((name): name is string => typeof name === 'string')
+            : []
+          await removeDocumentViewFiles(vault, documentId, deletedFilenames)
+          return {
+            ok: res.ok,
+            impactedWikiPages: Array.isArray(res.impactedWikiPages)
+              ? res.impactedWikiPages.filter((page): page is string => typeof page === 'string')
+              : [],
+          }
+        })
+        if (completed !== undefined) return completed
+      }
+    } finally {
+      this.deletingDocuments.delete(key)
     }
   }
 

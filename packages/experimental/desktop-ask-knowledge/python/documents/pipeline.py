@@ -9,7 +9,10 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
+import shutil
 import tempfile
+import time
 import uuid
 
 from .chunks import create_chunks_from_blocks, verify_chunk_coverage
@@ -113,9 +116,13 @@ def _route(vault):
 
 
 def _fence(vault, plan, attempt):
+    from .store import get_document
     db = vault / '.octopus-kb' / 'documents.sqlite'
     if not verify_startup_attempt(db, plan['libraryId'], attempt):
         raise RuntimeError('stale startup attempt fencing before wiki publication')
+    doc = get_document(db, plan['documentId'])
+    if not doc or doc.get('status') in {'deleted', 'deleting'}:
+        raise RuntimeError('Deleted document job')
     job = get_job(db, plan['jobId'])
     if not job or job['status'] in {'cancelled', 'failed'} or job['startupAttempt'] != attempt:
         raise RuntimeError('Cancelled, failed, or superseded document job')
@@ -986,16 +993,632 @@ def document_status(req):
                 row.update(status='cancelled' if (job and job['status'] == 'cancelled') or diagnostic['status'] == 'cancelled' else 'failed',
                            stage='conversion', error=diagnostic.get('error'))
                 row['needsOcrPage'] = diagnostic.get('conversion', {}).get('needsOcrPage') or next(iter(diagnostic.get('conversion', {}).get('needsOcrPages', [])), None)
-        row['status'] = {'awaiting_approval': 'paused', 'uncertain': 'paused', 'running': 'active'}.get(row['status'], row['status'])
+        if doc.get('status') in {'deleted', 'deleting'} or row.get('status') in {'deleted', 'deleting'}:
+            row['status'] = 'failed'
+            row['stage'] = 'failed'
+            row['error'] = 'Document deletion was interrupted; retry Delete to finish.'
+        row['status'] = {'awaiting_approval': 'paused', 'uncertain': 'paused', 'running': 'active', 'deleting': 'failed', 'deleted': 'failed'}.get(row['status'], row['status'])
         row = {key: value for key, value in row.items() if value is not None}
         rows.append(row)
     return {'ok': True, 'documents': rows}
 
 
+def _write_text_atomic(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    fd, name = tempfile.mkstemp(prefix='.wiki-', dir=path.parent)
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as out:
+            out.write(text)
+            out.flush()
+            os.fsync(out.fileno())
+        os.replace(name, path)
+        if os.name != 'nt':
+            directory = os.open(path.parent, os.O_RDONLY)
+            try:
+                os.fsync(directory)
+            finally:
+                os.close(directory)
+    finally:
+        if os.path.exists(name):
+            os.unlink(name)
+
+
+def _assert_safe_vault_target(vault: Path, target: Path, *, required_prefix: tuple[str, ...] | None = None) -> None:
+    root = vault.resolve(strict=True)
+    rel = target.absolute().relative_to(vault.absolute())
+    if '..' in rel.parts or not rel.parts:
+        raise ValueError(f'Path escapes library vault: {target}')
+    if required_prefix is not None and rel.parts[:len(required_prefix)] != required_prefix:
+        raise ValueError(f'Path outside allowed vault directory: {target}')
+    current = vault
+    for part in rel.parts:
+        current = current / part
+        if current.is_symlink():
+            raise ValueError(f'Symbolic link refused inside library vault: {current}')
+    if target.exists():
+        if not target.resolve(strict=True).is_relative_to(root):
+            raise ValueError(f'Resolved path escapes library vault: {target}')
+
+
+def _is_operational_wiki_name(name: str) -> bool:
+    return name.upper() in {'INDEX.MD', 'LOG.MD'}
+
+
+def _yaml_quote(value: str) -> str:
+    escaped = value.replace('\\', '\\\\').replace('"', '\\"')
+    return f'"{escaped}"'
+
+
+def _strip_yaml_comment(value: str) -> str:
+    quote: str | None = None
+    escaped = False
+    for idx, ch in enumerate(value):
+        if escaped:
+            escaped = False
+            continue
+        if quote is not None:
+            if ch == '\\' and quote == '"':
+                escaped = True
+            elif ch == quote:
+                quote = None
+            continue
+        if ch in {'"', "'"}:
+            quote = ch
+            continue
+        if ch == '#' and (idx == 0 or value[idx - 1].isspace()):
+            return value[:idx].strip()
+    return value.strip()
+
+
+def _render_marked_wiki_page(raw_text: str, removed_sources: list[str]) -> str:
+    """Surgically set coverage_status: source-removed and stale_sources without rewriting unrelated metadata or body."""
+    from .search import extract_wiki_frontmatter
+
+    existing_meta = extract_wiki_frontmatter(raw_text)
+    existing_stale = existing_meta.get('stale_sources', [])
+    stale_list: list[str] = [existing_stale] if isinstance(existing_stale, str) and existing_stale else (
+        [str(item) for item in existing_stale if item] if isinstance(existing_stale, list) else []
+    )
+    for src in removed_sources:
+        if src not in stale_list:
+            stale_list.append(src)
+
+    stale_lines = ['coverage_status: source-removed', 'stale_sources:'] + [
+        f'  - {_yaml_quote(src)}' for src in stale_list
+    ]
+
+    fm_match = re.match(r'^---\r?\n(.*?)\r?\n---(?=\r?\n|$)', raw_text, flags=re.DOTALL)
+    if fm_match:
+        nl = '\r\n' if raw_text.startswith('---\r\n') else '\n'
+        fm_raw = fm_match.group(1)
+        rest = raw_text[fm_match.end():]
+        kept_lines: list[str] = []
+        skip_stale_continuation = False
+        in_block_scalar = False
+        for line in fm_raw.splitlines():
+            if in_block_scalar:
+                if line == '' or line[:1] in {' ', '\t'}:
+                    kept_lines.append(line)
+                    continue
+                in_block_scalar = False
+            if skip_stale_continuation:
+                if line == '' or line[:1] in {' ', '\t'} or line.startswith('- ') or line.startswith('#'):
+                    continue
+                skip_stale_continuation = False
+            if line[:1] in {' ', '\t'}:
+                kept_lines.append(line)
+                continue
+            stripped = line.strip()
+            if stripped.startswith('coverage_status:') or stripped.startswith('stale_sources:'):
+                val_after = _strip_yaml_comment(stripped.split(':', 1)[1])
+                if val_after == '' or val_after in {'|', '>', '|-', '>-', '|+', '>+'}:
+                    skip_stale_continuation = True
+                continue
+            if ':' in line:
+                _k, val_part = line.split(':', 1)
+                if _strip_yaml_comment(val_part) in {'|', '>', '|-', '>-', '|+', '>+'}:
+                    in_block_scalar = True
+            kept_lines.append(line)
+        kept_lines.extend(stale_lines)
+        return f'---{nl}{nl.join(kept_lines)}{nl}---{rest}'
+
+    return '---\n' + '\n'.join(stale_lines) + '\n---\n' + raw_text
+
+
+def _collect_impacted_wiki_pages(
+    vault: Path,
+    deleted_raw_paths: set[str],
+    deleted_rev_ids: set[str],
+    plan_path: Path,
+    plan: dict | None,
+) -> tuple[list[str], list[str]]:
+    from .search import safe_read
+
+    direct_pages: set[str] = set()
+    if plan is not None and isinstance(plan.get('planHash'), str):
+        for checkpoint in plan_path.parent.glob(plan['planHash'] + '-*.json'):
+            if checkpoint.is_symlink() or not checkpoint.is_file():
+                continue
+            try:
+                data = json.loads(checkpoint.read_text(encoding='utf-8'))
+            except (OSError, json.JSONDecodeError):
+                continue
+            for page_rel in data.get('contentPages') or []:
+                if isinstance(page_rel, str) and page_rel.startswith('wiki/') and not _is_operational_wiki_name(Path(page_rel).name):
+                    direct_pages.add(page_rel)
+
+    proposals_dir = vault / '.octopus-kb' / 'proposals'
+    if proposals_dir.is_symlink():
+        raise ValueError('Linked proposals directory refused')
+    if proposals_dir.is_dir():
+        for prop_file in proposals_dir.glob('*.json'):
+            _assert_safe_vault_target(vault, prop_file, required_prefix=('.octopus-kb', 'proposals'))
+            if not prop_file.is_file():
+                continue
+            try:
+                prop = json.loads(prop_file.read_text(encoding='utf-8'))
+            except (OSError, json.JSONDecodeError):
+                continue
+            source = prop.get('source') or {}
+            source_path = source.get('path')
+            if source_path not in deleted_raw_paths:
+                continue
+            for op in prop.get('operations') or []:
+                if not isinstance(op, dict):
+                    continue
+                candidate = op.get('path') or op.get('target_page')
+                if isinstance(candidate, str) and candidate.startswith('wiki/') and not _is_operational_wiki_name(Path(candidate).name):
+                    direct_pages.add(candidate)
+
+    wiki_dir = vault / 'wiki'
+    if wiki_dir.is_symlink():
+        raise ValueError('Linked wiki directory refused')
+    if wiki_dir.is_dir():
+        needles = {p for p in deleted_raw_paths if p} | {r for r in deleted_rev_ids if r}
+        for wiki_file in sorted(wiki_dir.glob('**/*.md')):
+            if _is_operational_wiki_name(wiki_file.name):
+                continue
+            _assert_safe_vault_target(vault, wiki_file, required_prefix=('wiki',))
+            rel = wiki_file.relative_to(vault).as_posix()
+            text = safe_read(vault, wiki_file).decode('utf-8', errors='replace')
+            if any(needle in text for needle in needles):
+                direct_pages.add(rel)
+
+    # Validate every candidate direct page (including checkpoint/proposal-derived paths) before filesystem reads or impact scans.
+    existing_direct: list[str] = []
+    for candidate_rel in sorted(direct_pages):
+        candidate_target = vault / candidate_rel
+        _assert_safe_vault_target(vault, candidate_target, required_prefix=('wiki',))
+        if candidate_target.is_file():
+            existing_direct.append(candidate_rel)
+
+    neighbors: set[str] = set()
+    try:
+        from octopus_kb_compound.impact import find_impacted_pages
+
+        for rel in existing_direct:
+            try:
+                for impacted in find_impacted_pages(rel, vault):
+                    if impacted not in existing_direct and impacted.startswith('wiki/') and not _is_operational_wiki_name(Path(impacted).name):
+                        _assert_safe_vault_target(vault, vault / impacted, required_prefix=('wiki',))
+                        neighbors.add(impacted)
+            except ValueError:
+                raise
+            except Exception:
+                continue
+    except ImportError:
+        pass
+    return existing_direct, sorted(neighbors)
+
+
+def delete_document(req: dict) -> dict:
+    """Delete one document, its revisions/plans/raw text, and mark citing wiki pages stale."""
+    from .search import index_raw_vault, safe_read
+    from .store import get_document
+
+    vault = Path(req['vault'])
+    library_id = req['libraryId']
+    document_id = req['documentId']
+    db = vault / '.octopus-kb' / 'documents.sqlite'
+
+    # Validate vault metadata and DB paths BEFORE acquiring commit_lock or opening SQLite.
+    if vault.is_symlink():
+        raise ValueError(f'Linked library vault refused: {vault}')
+    _assert_safe_vault_target(vault, vault / '.octopus-kb', required_prefix=('.octopus-kb',))
+    _assert_safe_vault_target(vault, db, required_prefix=('.octopus-kb',))
+
+    with commit_lock(vault):
+        doc = get_document(db, document_id)
+        if not doc:
+            raise ValueError(f'Document not found in library: {document_id}')
+        if doc['libraryId'] != library_id:
+            raise ValueError('Cross-library document action rejected')
+
+        con = open_db(db)
+        try:
+            rev_rows = con.execute(
+                'SELECT revision_id, object_path, original_filename FROM source_revisions WHERE document_id = ? AND library_id = ?',
+                (document_id, library_id),
+            ).fetchall()
+            other_revs = con.execute(
+                'SELECT document_id, revision_id, object_path FROM source_revisions WHERE document_id != ?',
+                (document_id,),
+            ).fetchall()
+        finally:
+            con.close()
+
+        deleted_filenames: set[str] = set()
+        for key_name in ('displayFilename', 'filename'):
+            val = doc.get(key_name)
+            if isinstance(val, str) and val:
+                deleted_filenames.add(val)
+        for _rev_id, _obj_path, rev_filename in rev_rows:
+            if isinstance(rev_filename, str) and rev_filename:
+                deleted_filenames.add(rev_filename)
+
+        other_obj_paths: set[str] = {
+            row[2] for row in other_revs if isinstance(row[2], str) and row[2]
+        }
+        other_source_dirs: set[Path] = {
+            (vault / p).parent for p in other_obj_paths if p.startswith('.octopus-kb/sources/')
+        }
+        other_raw_paths: set[str] = {
+            f'raw/{row[0]}-{row[1]}.md'
+            for row in other_revs
+            if isinstance(row[0], str) and isinstance(row[1], str)
+        } | {p for p in other_obj_paths if p.startswith('raw/')}
+
+        plan_path = _plan_path(vault, document_id)
+        plans_dir = plan_path.parent
+        if plans_dir.exists() or plans_dir.is_symlink():
+            _assert_safe_vault_target(vault, plans_dir, required_prefix=('.octopus-kb', 'document-plans'))
+        if plans_dir.is_dir():
+            for other_plan_file in plans_dir.glob('*.json'):
+                if other_plan_file == plan_path or other_plan_file.is_symlink() or not other_plan_file.is_file():
+                    continue
+                try:
+                    other_plan = json.loads(other_plan_file.read_text(encoding='utf-8'))
+                except (OSError, json.JSONDecodeError):
+                    continue
+                if isinstance(other_plan, dict) and other_plan.get('documentId') != document_id:
+                    other_raw = other_plan.get('rawPath')
+                    if isinstance(other_raw, str) and other_raw.startswith('raw/'):
+                        other_raw_paths.add(other_raw)
+
+        plan = None
+        if plan_path.exists() or plan_path.is_symlink():
+            _assert_safe_vault_target(vault, plan_path, required_prefix=('.octopus-kb', 'document-plans'))
+            if plan_path.is_file():
+                plan = json.loads(plan_path.read_text(encoding='utf-8'))
+
+        plan_hash: str | None = None
+        if plan is not None and 'planHash' in plan and plan['planHash'] is not None:
+            raw_plan_hash = plan['planHash']
+            if not isinstance(raw_plan_hash, str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,128}', raw_plan_hash):
+                raise ValueError('Invalid planHash in document plan')
+            plan_hash = raw_plan_hash
+
+        deleted_rev_ids = {row[0] for row in rev_rows if isinstance(row[0], str)}
+
+        def _same_or_aliased_file(cand_rel: str, other_rel: str) -> bool:
+            if cand_rel == other_rel:
+                return True
+            if cand_rel.casefold() != other_rel.casefold():
+                return False
+            cand_path = vault / cand_rel
+            other_path = vault / other_rel
+            if cand_path.exists() and other_path.exists():
+                try:
+                    return os.path.samefile(cand_path, other_path)
+                except OSError:
+                    return True
+            return False
+
+        def _is_shared_raw(rel_candidate: str) -> bool:
+            return any(_same_or_aliased_file(rel_candidate, other) for other in other_raw_paths)
+
+        def _other_in_source_dir(src_dir: Path, other_rel: str) -> bool:
+            rel_dir_parts = src_dir.relative_to(vault).parts
+            other_parts = Path(other_rel).parts
+            if other_parts[:len(rel_dir_parts)] == rel_dir_parts:
+                return True
+            if src_dir.exists():
+                other_file = vault / other_rel
+                rel_dir_folded = tuple(p.casefold() for p in rel_dir_parts)
+                for anc in [other_file, *other_file.parents]:
+                    if anc == vault:
+                        break
+                    if anc.exists():
+                        try:
+                            if os.path.samefile(anc, src_dir):
+                                return True
+                        except OSError:
+                            try:
+                                if tuple(p.casefold() for p in anc.relative_to(vault).parts) == rel_dir_folded:
+                                    return True
+                            except ValueError:
+                                pass
+            return False
+
+        owned_raw_paths: set[str] = set()
+        if plan and isinstance(plan.get('rawPath'), str) and plan['rawPath'].startswith('raw/'):
+            if not _is_shared_raw(plan['rawPath']):
+                owned_raw_paths.add(plan['rawPath'])
+        for rev_id, obj_path, _rev_filename in rev_rows:
+            if isinstance(rev_id, str):
+                candidate = f'raw/{document_id}-{rev_id}.md'
+                if not _is_shared_raw(candidate):
+                    owned_raw_paths.add(candidate)
+            if isinstance(obj_path, str) and obj_path.startswith('raw/') and obj_path not in other_obj_paths and not _is_shared_raw(obj_path):
+                owned_raw_paths.add(obj_path)
+        raw_dir = vault / 'raw'
+        if raw_dir.is_symlink():
+            raise ValueError('Linked raw directory refused')
+        if raw_dir.is_dir():
+            prefix = f'{document_id}-'
+            for entry in raw_dir.iterdir():
+                if entry.name.startswith(prefix) and entry.name.endswith('.md'):
+                    rel_raw = f'raw/{entry.name}'
+                    if not _is_shared_raw(rel_raw):
+                        owned_raw_paths.add(rel_raw)
+
+        # Preflight: validate ALL filesystem targets before mutating SQLite or disk.
+        for raw_rel in sorted(owned_raw_paths):
+            _assert_safe_vault_target(vault, vault / raw_rel, required_prefix=('raw',))
+
+        source_files_to_unlink: list[Path] = []
+        source_dirs_to_rmtree: list[Path] = []
+        other_source_rels = [
+            other for other in other_obj_paths
+            if Path(other).parts[:1] == ('.octopus-kb',) or other.casefold().startswith('.octopus-kb/')
+        ]
+        for _rev_id, obj_path, _rev_filename in rev_rows:
+            if isinstance(obj_path, str) and obj_path.startswith('.octopus-kb/sources/') and obj_path not in other_obj_paths:
+                obj_file = vault / obj_path
+                source_dir = obj_file.parent
+                _assert_safe_vault_target(vault, source_dir, required_prefix=('.octopus-kb', 'sources'))
+                _assert_safe_vault_target(vault, obj_file, required_prefix=('.octopus-kb', 'sources'))
+                if any(_same_or_aliased_file(obj_path, other) for other in other_source_rels):
+                    continue
+                if any(_other_in_source_dir(source_dir, other) for other in other_source_rels):
+                    if obj_file not in source_files_to_unlink:
+                        source_files_to_unlink.append(obj_file)
+                else:
+                    if source_dir not in source_dirs_to_rmtree:
+                        source_dirs_to_rmtree.append(source_dir)
+
+        view_dirs_to_rmtree: list[Path] = []
+        views_dir = vault / '.octopus-kb' / 'document-views'
+        if views_dir.exists() or views_dir.is_symlink():
+            _assert_safe_vault_target(vault, views_dir, required_prefix=('.octopus-kb', 'document-views'))
+            if views_dir.is_dir():
+                preview_names: set[str] = set()
+                for fn in sorted(deleted_filenames):
+                    preview_names.add(fn)
+                    preview_names.add(f'{fn}-sources.txt')
+                    preview_names.add(f'{fn}-text.txt')
+                for pname in sorted(preview_names):
+                    view_hash = hashlib.sha256(f'{document_id}:{pname}'.encode('utf-8')).hexdigest()
+                    view_dir = views_dir / view_hash
+                    if view_dir.exists() or view_dir.is_symlink():
+                        _assert_safe_vault_target(vault, view_dir, required_prefix=('.octopus-kb', 'document-views'))
+                        if view_dir.is_dir():
+                            for child in view_dir.rglob('*'):
+                                _assert_safe_vault_target(vault, child, required_prefix=('.octopus-kb', 'document-views'))
+                            view_dirs_to_rmtree.append(view_dir)
+
+        checkpoint_files_to_unlink: list[Path] = []
+        plan_files_to_unlink: list[Path] = []
+        if plan_hash is not None:
+            for subdir_name in ('approvals', 'manifests', 'attempts'):
+                subdir = plans_dir / subdir_name
+                if subdir.exists() or subdir.is_symlink():
+                    _assert_safe_vault_target(vault, subdir, required_prefix=('.octopus-kb', 'document-plans'))
+            for checkpoint in sorted(plans_dir.glob(plan_hash + '-*.json')):
+                _assert_safe_vault_target(vault, checkpoint, required_prefix=('.octopus-kb', 'document-plans'))
+                if checkpoint.is_file():
+                    checkpoint_files_to_unlink.append(checkpoint)
+            for named_target in (
+                plans_dir / 'approvals' / f'{plan_hash}.json',
+                plans_dir / 'manifests' / f'{plan_hash}.json',
+            ):
+                if named_target.exists() or named_target.is_symlink():
+                    _assert_safe_vault_target(vault, named_target, required_prefix=('.octopus-kb', 'document-plans'))
+                    if named_target.is_file():
+                        plan_files_to_unlink.append(named_target)
+            attempts_dir = plans_dir / 'attempts'
+            if attempts_dir.is_dir():
+                for attempt_file in sorted(attempts_dir.glob(f'att-{plan_hash[:12]}-*.json')):
+                    _assert_safe_vault_target(vault, attempt_file, required_prefix=('.octopus-kb', 'document-plans'))
+                    if attempt_file.is_file():
+                        plan_files_to_unlink.append(attempt_file)
+
+        conv_path = _conversion_path(vault, document_id)
+        if conv_path.exists() or conv_path.is_symlink():
+            _assert_safe_vault_target(vault, conv_path, required_prefix=('.octopus-kb', 'conversion-status'))
+
+        # Collect proposals & rejections tied to the deleted document so healer cannot resurrect them.
+        stale_proposal_files: list[Path] = []
+        stale_proposal_ids: set[str] = set()
+        proposals_dir = vault / '.octopus-kb' / 'proposals'
+        if proposals_dir.is_symlink():
+            raise ValueError('Linked proposals directory refused')
+        if proposals_dir.is_dir():
+            prop_prefix = f'prop-{plan_hash[:20]}-' if plan_hash is not None else None
+            for prop_file in sorted(proposals_dir.glob('*.json')):
+                _assert_safe_vault_target(vault, prop_file, required_prefix=('.octopus-kb', 'proposals'))
+                if not prop_file.is_file():
+                    continue
+                try:
+                    prop_data = json.loads(prop_file.read_text(encoding='utf-8'))
+                except (OSError, json.JSONDecodeError):
+                    continue
+                prop_source = (prop_data.get('source') or {}).get('path') if isinstance(prop_data, dict) else None
+                prop_id = str(prop_data.get('id') or prop_file.stem) if isinstance(prop_data, dict) else prop_file.stem
+                prop_prompt_ver = ((prop_data.get('produced_by') or {}).get('prompt_version') if isinstance(prop_data, dict) else None)
+                prop_rev = prop_prompt_ver.split(':')[1] if isinstance(prop_prompt_ver, str) and ':' in prop_prompt_ver else None
+                if (
+                    (prop_source in owned_raw_paths)
+                    or (prop_prefix is not None and (prop_id.startswith(prop_prefix) or prop_file.stem.startswith(prop_prefix)))
+                    or (prop_rev is not None and prop_rev in deleted_rev_ids)
+                ):
+                    stale_proposal_files.append(prop_file)
+                    stale_proposal_ids.add(prop_id)
+                    stale_proposal_ids.add(prop_file.stem)
+
+        rejections_dir = vault / '.octopus-kb' / 'rejections'
+        if rejections_dir.is_symlink():
+            raise ValueError('Linked rejections directory refused')
+        if rejections_dir.is_dir():
+            prop_prefix = f'prop-{plan_hash[:20]}-' if plan_hash is not None else None
+            for rej_file in sorted(rejections_dir.glob('*.json')):
+                _assert_safe_vault_target(vault, rej_file, required_prefix=('.octopus-kb', 'rejections'))
+                if not rej_file.is_file():
+                    continue
+                try:
+                    rej_data = json.loads(rej_file.read_text(encoding='utf-8'))
+                except (OSError, json.JSONDecodeError):
+                    continue
+                rej_source = (rej_data.get('source') or {}).get('path') if isinstance(rej_data, dict) else None
+                rej_id = str(rej_data.get('id') or rej_file.stem) if isinstance(rej_data, dict) else rej_file.stem
+                rej_prompt_ver = ((rej_data.get('produced_by') or {}).get('prompt_version') if isinstance(rej_data, dict) else None)
+                rej_rev = rej_prompt_ver.split(':')[1] if isinstance(rej_prompt_ver, str) and ':' in rej_prompt_ver else None
+                if (
+                    rej_source in owned_raw_paths
+                    or rej_id in stale_proposal_ids
+                    or rej_file.stem in stale_proposal_ids
+                    or (prop_prefix is not None and (rej_id.startswith(prop_prefix) or rej_file.stem.startswith(prop_prefix)))
+                    or (rej_rev is not None and rej_rev in deleted_rev_ids)
+                ):
+                    stale_proposal_files.append(rej_file)
+
+        direct_wiki_pages, impacted_neighbors = _collect_impacted_wiki_pages(
+            vault, owned_raw_paths, deleted_rev_ids, plan_path, plan
+        )
+        removed_sources = sorted(owned_raw_paths) if owned_raw_paths else [document_id]
+        wiki_updates: list[tuple[Path, str, str]] = []
+        for wiki_rel in direct_wiki_pages:
+            target = vault / wiki_rel
+            _assert_safe_vault_target(vault, target, required_prefix=('wiki',))
+            if target.is_file():
+                old_text = safe_read(vault, target).decode('utf-8', errors='replace')
+                new_text = _render_marked_wiki_page(old_text, removed_sources)
+                wiki_updates.append((target, old_text, new_text))
+
+        # Phase 1: Fence active jobs, purge deleted passages, rotate generation, and tombstone plan
+        # as 'deleting' (treated as unpublished by library_text_files) while keeping documents,
+        # source_revisions, plan_path, and checkpoints intact so retries preserve full wiki impact.
+        con = open_db(db)
+        try:
+            con.execute('BEGIN IMMEDIATE')
+            con.execute(
+                "UPDATE documents SET status = 'deleted' WHERE document_id = ? AND library_id = ?",
+                (document_id, library_id),
+            )
+            con.execute(
+                "UPDATE document_jobs SET status = 'cancelled' WHERE document_id = ? AND library_id = ? AND status NOT IN ('cancelled', 'completed')",
+                (document_id, library_id),
+            )
+            for raw_rel in owned_raw_paths:
+                con.execute('DELETE FROM raw_passages_fts WHERE rel_path = ?', (raw_rel,))
+                con.execute('DELETE FROM raw_passages WHERE rel_path = ?', (raw_rel,))
+                con.execute('DELETE FROM raw_documents WHERE rel_path = ?', (raw_rel,))
+            rotated_gen = f'gen-source-spans-v2-{uuid.uuid4().hex[:12]}'
+            con.execute("UPDATE index_meta SET status = 'retired' WHERE status = 'active'")
+            con.execute(
+                "INSERT INTO index_meta (generation_id, activated_at, passage_count, status) VALUES (?, ?, 0, 'active')",
+                (rotated_gen, time.time()),
+            )
+            con.commit()
+        except Exception:
+            con.rollback()
+            raise
+        finally:
+            con.close()
+        if plan is not None and plan_path.is_file():
+            _write(plan_path, {**plan, 'status': 'deleting'})
+
+        # Phase 2: Unlink non-checkpoint plan artifacts, conversion status, raw files, sources, and views.
+        # Keep plan_path, checkpoints, and proposals/rejections on disk until Phase 3 wiki rewrites succeed.
+        for artifact in plan_files_to_unlink:
+            if artifact.is_file():
+                artifact.unlink()
+        if conv_path.is_file():
+            conv_path.unlink()
+        for raw_rel in sorted(owned_raw_paths):
+            target = vault / raw_rel
+            if target.is_file():
+                target.unlink()
+        for obj_file in source_files_to_unlink:
+            if obj_file.is_file():
+                obj_file.unlink()
+        for source_dir in source_dirs_to_rmtree:
+            if source_dir.is_dir():
+                shutil.rmtree(source_dir)
+        for view_dir in view_dirs_to_rmtree:
+            if view_dir.is_dir():
+                shutil.rmtree(view_dir)
+
+        # Phase 3: Atomically mark citing wiki pages source-removed; roll back on partial failure
+        # (including failures raised after os.replace such as directory fsync).
+        applied_wiki: list[tuple[Path, str]] = []
+        try:
+            for target, old_text, new_text in wiki_updates:
+                applied_wiki.append((target, old_text))
+                _write_text_atomic(target, new_text)
+        except Exception:
+            for prev_target, prev_old in reversed(applied_wiki):
+                try:
+                    _write_text_atomic(prev_target, prev_old)
+                except OSError:
+                    pass
+            raise
+
+        # Phase 4: Wiki rewrites succeeded; remove proposals/rejections, checkpoints, and plan_path now.
+        for stale_file in stale_proposal_files:
+            if stale_file.is_file():
+                stale_file.unlink()
+        for checkpoint in checkpoint_files_to_unlink:
+            if checkpoint.is_file():
+                checkpoint.unlink()
+        if plan_path.is_file():
+            plan_path.unlink()
+
+        # Phase 5: Re-index updated wiki metadata BEFORE removing SQLite document rows
+        # so an indexing error still allows retry.
+        index_result = index_raw_vault(vault)
+
+        # Phase 6: Commit final SQLite deletion only after all disk, wiki, and index work succeeded.
+        con = open_db(db)
+        try:
+            con.execute('BEGIN IMMEDIATE')
+            con.execute('DELETE FROM document_jobs WHERE document_id = ? AND library_id = ?', (document_id, library_id))
+            con.execute('DELETE FROM source_revisions WHERE document_id = ? AND library_id = ?', (document_id, library_id))
+            con.execute('DELETE FROM documents WHERE document_id = ? AND library_id = ?', (document_id, library_id))
+            con.commit()
+        except Exception:
+            con.rollback()
+            raise
+        finally:
+            con.close()
+
+    return {
+        'ok': True,
+        'documentId': document_id,
+        'status': 'deleted',
+        'deletedFilenames': sorted(deleted_filenames),
+        'impactedWikiPages': direct_wiki_pages,
+        'impactedNeighbors': impacted_neighbors,
+        'generationId': index_result.get('generation_id', rotated_gen),
+    }
+
+
 def document_action(req):
-    """Cancel durably or resume an explicitly approved, unambiguous saved plan."""
+    """Cancel durably, delete cleanly, or resume an explicitly approved, unambiguous saved plan."""
     vault = Path(req['vault'])
     path = _plan_path(vault, req['documentId'])
+    if req['action'] == 'delete':
+        return delete_document(req)
     if req['action'] in {'resume', 'approve'}:
         return execute_document({**req, 'requireExistingApproval': req['action'] == 'resume'})
     with commit_lock(vault):

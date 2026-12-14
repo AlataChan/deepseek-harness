@@ -73,7 +73,13 @@ class ObsidianStore:
         return (self.root / locator).read_text(encoding="utf-8", errors="replace")
 
     def markdown_by_path(self, pages: list[PageRecord]) -> dict[str, str]:
-        return {page.path: self.read_markdown(page.path) for page in pages}
+        result: dict[str, str] = {}
+        for page in pages:
+            try:
+                result[page.path] = self.read_markdown(page.path)
+            except FileNotFoundError:
+                continue
+        return result
 
     def _vault_spelling(self, rel_path: str) -> str:
         """The vault's own spelling of a path it already holds under another case.

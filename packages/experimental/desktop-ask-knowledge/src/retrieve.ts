@@ -9,6 +9,12 @@ import type {
 } from '@deepseek-ai/dsh-host-ask-knowledge'
 import { parseAskKnowledgeLookupTerm, parseAskKnowledgeTerms } from '@deepseek-ai/dsh-host-ask-knowledge'
 import { assertVaultDir, requireLibrary } from './catalog.ts'
+import {
+  parseLibraryNavigation,
+  parseLibraryNeighbors,
+  type AskKnowledgeNavigation,
+  type AskKnowledgeNeighbors,
+} from './document-retrieve.ts'
 import type { AskKnowledgeHomeConfig } from './knowledge-home.ts'
 import { withLibraryLock } from './library-lock.ts'
 import { boundRetrieveResult, resolveResultBounds, tokenEstimate, type ResultBounds } from './result-bounds.ts'
@@ -22,6 +28,7 @@ import { runSidecar } from './sidecar.ts'
  * @param terms - validated terms.
  * @param bounds - effective payload caps.
  * @param signal - caller lifetime.
+ * @param match - multi-term matching mode (`'any'` or `'all'`).
  * @returns bounded bundle.
  */
 export async function retrieveLibraryBundle(
@@ -31,6 +38,7 @@ export async function retrieveLibraryBundle(
   terms: string[],
   bounds: ResultBounds,
   signal?: AbortSignal,
+  match: 'all' | 'any' = 'any',
 ): Promise<AskKnowledgeBundle> {
   const parsed = parseAskKnowledgeTerms({ terms })
   return await withLibraryLock(libraryId, async () => {
@@ -39,40 +47,41 @@ export async function retrieveLibraryBundle(
     const items: AskKnowledgeBundleItem[] = []
     const seen = new Set<string>()
     const warnings: { ruleId: string; message: string }[] = []
-    for (const term of parsed) {
-      const response = await runSidecar(config, {
-        command: 'retrieve-bundle',
-        vault,
-        query: term,
-      }, { signal })
-      const rawItems = Array.isArray(response.items) ? response.items : []
-      for (const raw of rawItems) {
-        if (typeof raw !== 'object' || raw === null) continue
-        const item = raw as { path?: unknown; title?: unknown; reason?: unknown; text?: unknown; kind?: unknown; passageId?: unknown }
-        if (typeof item.path !== 'string') continue
-        const pId = typeof item.passageId === 'string' ? item.passageId : undefined
-        const itemKey = pId ? `${item.path}#${pId}` : item.path
-        if (seen.has(itemKey)) continue
-        seen.add(itemKey)
-        const kind = item.kind === 'concept' || item.kind === 'entity' || item.kind === 'raw'
-          ? item.kind
-          : 'raw'
-        items.push({
-          path: item.path,
-          title: typeof item.title === 'string' ? item.title : item.path,
-          reason: typeof item.reason === 'string' ? item.reason : '',
-          text: typeof item.text === 'string' ? item.text : '',
-          kind,
-        })
-      }
-      if (Array.isArray(response.warnings)) {
-        for (const warning of response.warnings) {
-          if (typeof warning === 'object' && warning !== null && 'code' in warning) {
-            warnings.push({
-              ruleId: String((warning as { code: unknown }).code),
-              message: String((warning as { message?: unknown }).message ?? ''),
-            })
-          }
+    const response = await runSidecar(config, {
+      command: 'retrieve-bundle',
+      vault,
+      ...parsed.length === 1 && match === 'any'
+        ? { query: parsed[0] }
+        : { terms: parsed, match },
+    }, { signal })
+    const rawItems = Array.isArray(response.items) ? response.items : []
+    for (const raw of rawItems) {
+      if (typeof raw !== 'object' || raw === null) continue
+      const item = raw as { path?: unknown; title?: unknown; reason?: unknown; text?: unknown; kind?: unknown; passageId?: unknown }
+      if (typeof item.path !== 'string') continue
+      const pId = typeof item.passageId === 'string' ? item.passageId : undefined
+      const itemKey = pId ? `${item.path}#${pId}` : item.path
+      if (seen.has(itemKey)) continue
+      seen.add(itemKey)
+      const kind = item.kind === 'concept' || item.kind === 'entity' || item.kind === 'raw'
+        ? item.kind
+        : 'raw'
+      items.push({
+        path: item.path,
+        title: typeof item.title === 'string' ? item.title : item.path,
+        reason: typeof item.reason === 'string' ? item.reason : '',
+        text: typeof item.text === 'string' ? item.text : '',
+        kind,
+      })
+    }
+    if (Array.isArray(response.warnings)) {
+      for (const warning of response.warnings) {
+        if (typeof warning === 'object' && warning !== null && 'code' in warning) {
+          const record = warning as { code: unknown; message?: unknown }
+          warnings.push({
+            ruleId: typeof record.code === 'string' || typeof record.code === 'number' ? String(record.code) : '',
+            message: typeof record.message === 'string' ? record.message : '',
+          })
         }
       }
     }
@@ -107,6 +116,8 @@ export async function lookupLibraryTerm(
   citations?: readonly string[]
   relatedLinks?: readonly string[]
   coverageStatus?: string
+  neighbors?: AskKnowledgeNeighbors
+  navigation?: AskKnowledgeNavigation
 }> {
   const parsed = parseAskKnowledgeLookupTerm({ term })
   return await withLibraryLock(libraryId, async () => {
@@ -125,11 +136,15 @@ export async function lookupLibraryTerm(
     if (path === undefined && text === '') {
       throw new AskKnowledgeError('no-hit', 'ask-knowledge/no-hit')
     }
+    const neighbors = parseLibraryNeighbors(response.neighbors)
+    const navigation = parseLibraryNavigation(response.navigation)
     const result: AskKnowledgeLookup & {
       cursor?: string | null
       citations?: readonly string[]
       relatedLinks?: readonly string[]
       coverageStatus?: string
+      neighbors?: AskKnowledgeNeighbors
+      navigation?: AskKnowledgeNavigation
     } = {
       term: parsed,
       ...path === undefined ? {} : { canonicalPath: path },
@@ -138,6 +153,8 @@ export async function lookupLibraryTerm(
       ...Array.isArray(response.citations) ? { citations: response.citations.map(String) } : {},
       ...Array.isArray(response.relatedLinks) ? { relatedLinks: response.relatedLinks.map(String) } : {},
       ...typeof response.coverageStatus === 'string' ? { coverageStatus: response.coverageStatus } : {},
+      ...neighbors === undefined ? {} : { neighbors },
+      ...navigation === undefined ? {} : { navigation },
       warnings: [],
     }
     if (tokenEstimate(JSON.stringify(result)) > bounds.maxTokens) {

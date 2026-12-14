@@ -80,6 +80,9 @@ export type AskKnowledgeKey =
   | 'docs.replayUncertain'
   | 'docs.resumeExtraction'
   | 'docs.cancelProcessing'
+  | 'docs.deleteDocument'
+  | 'docs.confirmDeleteDocument'
+  | 'docs.cancelDeleteDocument'
   | 'docs.approvedEstimate'
   | 'docs.estimateLabel'
   | 'docs.approveBudget'
@@ -228,6 +231,9 @@ const zh = {
   'docs.replayUncertain': '确认重新调用模型（使用额度）',
   'docs.resumeExtraction': '继续提取',
   'docs.cancelProcessing': '取消处理',
+  'docs.deleteDocument': '删除文档',
+  'docs.confirmDeleteDocument': '确认删除',
+  'docs.cancelDeleteDocument': '取消',
   'docs.estimateLabel': '预计消耗: ~{tokens} 词元',
   'docs.approveBudget': '批准预算',
   'docs.budgetApproved': '已批准',
@@ -376,6 +382,9 @@ const en = {
   'docs.replayUncertain': 'Confirm another model call (uses quota)',
   'docs.resumeExtraction': 'Resume extraction',
   'docs.cancelProcessing': 'Cancel processing',
+  'docs.deleteDocument': 'Delete document',
+  'docs.confirmDeleteDocument': 'Confirm delete',
+  'docs.cancelDeleteDocument': 'Cancel',
   'docs.estimateLabel': 'Estimated usage: ~{tokens} tokens',
   'docs.approveBudget': 'Approve budget',
   'docs.budgetApproved': 'Approved',

@@ -39,13 +39,13 @@
     },
     {
       "name": "ask_knowledge_lookup",
-      "description": "Look up one name or wiki page in the hung knowledge library and return its page body with continuation.",
+      "description": "Look up one name, wiki page, or \"INDEX\" directory in the hung knowledge library and return its page body, neighbors, and continuation.",
       "parameters": {
         "type": "object",
         "properties": {
           "term": {
             "type": "string",
-            "description": "One name or page title. No sentence punctuation."
+            "description": "One name, wiki page title, or \"INDEX\" for the library directory and document outlines. No sentence punctuation."
           },
           "cursor": {
             "type": "string",
@@ -93,11 +93,19 @@
         "properties": {
           "cursor": {
             "type": "string",
-            "description": "Opaque continuation returned by this search; keep terms and documentFilter unchanged."
+            "description": "Opaque continuation returned by this search; keep terms, match, and documentFilter unchanged."
           },
           "documentFilter": {
             "type": "string",
-            "description": "Optional raw path from an earlier result."
+            "description": "Optional raw path from an earlier result or navigation outline."
+          },
+          "match": {
+            "type": "string",
+            "description": "Optional multi-term matching mode: \"any\" (default, ranks passages matching more terms first) or \"all\" (every term must match in the same passage; never falls back to any).",
+            "enum": [
+              "all",
+              "any"
+            ]
           },
           "mode": {
             "type": "string",

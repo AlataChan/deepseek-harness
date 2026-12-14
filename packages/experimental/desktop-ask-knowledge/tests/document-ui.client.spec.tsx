@@ -680,3 +680,50 @@ it('prevents duplicate upload gestures while an addition is still pending', asyn
   await act(async () => { wait.resolve(undefined); await wait.promise })
   await waitFor(() => { expect(input.hasAttribute('disabled')).toBe(false) })
 })
+
+it('requires two-step confirmation before deleting a document, keeps card on failure, and refreshes on success', async () => {
+  const deleteDocument = vi.fn()
+    .mockRejectedValueOnce(new Error('DELETE_FAILED_4471'))
+    .mockResolvedValueOnce(undefined)
+  const docItem = {
+    id: 'doc-del-1',
+    libraryId: 'lib-del',
+    filename: 'wrong-upload.pdf',
+    originalAvailable: true,
+    searchable: true,
+    status: 'completed' as const,
+  }
+  const listLibraries = vi.fn()
+    .mockResolvedValueOnce({ ok: true, value: [{ id: 'lib-del', displayName: 'Policy', documentCount: 1 }] })
+    .mockResolvedValueOnce({ ok: true, value: [{ id: 'lib-del', displayName: 'Policy', documentCount: 0 }] })
+  const listDocuments = vi.fn()
+    .mockResolvedValueOnce({ ok: true, value: [docItem] })
+    .mockResolvedValueOnce({ ok: true, value: [] })
+  const view = render(
+    <LibrarySettingsSection
+      t={t}
+      listLibraries={listLibraries}
+      listDocuments={listDocuments}
+      removeLibrary={vi.fn()}
+      deleteDocument={deleteDocument}
+    />,
+  )
+  await view.findByTestId('doc-doc-del-1')
+  // Step 1: click delete -> opens confirm/cancel, does not call deleteDocument yet
+  fireEvent.click(view.getByRole('button', { name: zh['docs.deleteDocument'] }))
+  expect(deleteDocument).not.toHaveBeenCalled()
+  // Cancel restores initial button
+  fireEvent.click(view.getByRole('button', { name: zh['docs.cancelDeleteDocument'] }))
+  expect(view.getByRole('button', { name: zh['docs.deleteDocument'] })).toBeTruthy()
+  // Step 2: confirm delete fails -> card stays visible and alert renders
+  fireEvent.click(view.getByRole('button', { name: zh['docs.deleteDocument'] }))
+  fireEvent.click(view.getByRole('button', { name: zh['docs.confirmDeleteDocument'] }))
+  expect((await view.findByRole('alert')).textContent).toBe('DELETE_FAILED_4471')
+  expect(view.getByTestId('doc-doc-del-1')).toBeTruthy()
+  // Step 3: retry confirm delete succeeds -> refreshes documents & library counts
+  fireEvent.click(view.getByRole('button', { name: zh['docs.deleteDocument'] }))
+  fireEvent.click(view.getByRole('button', { name: zh['docs.confirmDeleteDocument'] }))
+  await waitFor(() => { expect(deleteDocument).toHaveBeenCalledTimes(2) })
+  await waitFor(() => { expect(view.queryByTestId('doc-doc-del-1')).toBeNull() })
+  expect(listLibraries).toHaveBeenCalledTimes(2)
+})

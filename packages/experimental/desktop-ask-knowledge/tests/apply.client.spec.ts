@@ -503,6 +503,40 @@ it.each([
   } finally { view.unmount(); await b.dispose(); await b.ctx.fiber.dispose() }
 })
 
+it('routes the mounted two-step delete button through the real Cordis document namespace', async () => {
+  const b = await bench({ namespacedRemote: true, libraries: [{ id: 'del-lib', displayName: '删除验收库' }] })
+  let currentDocs = [{ id: 'doc-del', libraryId: 'del-lib', filename: '待删文档.md', originalAvailable: true,
+    textAvailable: true, searchable: true, status: 'completed' as const }]
+  const documents = vi.fn(async () => ({ ok: true as const, value: { documents: [...currentDocs] } }))
+  const documentAction = vi.fn(async (req: { action: string; documentId: string }) => {
+    if (req.action === 'delete') currentDocs = currentDocs.filter(doc => doc.id !== req.documentId)
+    return { ok: true as const, value: undefined }
+  })
+  const startDocumentAction = vi.fn(async () => ({ ok: true as const, value: undefined }))
+  await b.ctx.plugin({ name: 'delete-remote-provider', apply: (scope: Context) => {
+    scope.provide('remote.askKnowledge', { documentList: documents, documentAction, startDocumentAction } as never)
+  } }).await()
+  const settings = injectedOf<LibrarySettingsRemotes>(b.slots.entries('settings.section')[0])
+  const view = render(createElement(LibrarySettingsSection, { ...settings, t: key => zh[key] }))
+  try {
+    fireEvent.click(await view.findByRole('button', { name: /删除验收库/ }))
+    expect(await view.findByText('待删文档.md')).toBeTruthy()
+    fireEvent.click(await view.findByRole('button', { name: zh['docs.deleteDocument'] }))
+    expect(documentAction).not.toHaveBeenCalled()
+    fireEvent.click(await view.findByRole('button', { name: zh['docs.confirmDeleteDocument'] }))
+    await waitFor(() => {
+      expect(documentAction).toHaveBeenCalledExactlyOnceWith({
+        libraryId: 'del-lib', documentId: 'doc-del', action: 'delete',
+      })
+    })
+    await waitFor(() => {
+      expect(view.queryByText('待删文档.md')).toBeNull()
+      expect(view.getByText('该知识库暂无文档')).toBeTruthy()
+    })
+    expect(startDocumentAction).not.toHaveBeenCalled()
+  } finally { view.unmount(); await b.dispose(); await b.ctx.fiber.dispose() }
+})
+
 it('routes settings uploads through the existing ingestion remotes without changing the session binding', async () => {
   const b = await bench({ namespacedRemote: true, libraries: [{ id: 'target', displayName: 'Training' }] })
   const settings = injectedOf<LibrarySettingsRemotes>(b.slots.entries('settings.section')[0])

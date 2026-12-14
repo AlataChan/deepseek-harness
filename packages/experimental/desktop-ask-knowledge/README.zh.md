@@ -37,7 +37,7 @@ kind: "package-bundle"
 
 空的 `knowledgeHome` 使用 `OCTOPUS_APP_DATA`。空的 `sidecarRuntimePath` 使用 `OCTOPUS_SIDECAR_HOME`。`cordis.patch.yml` 插入这一行 Host。Client 在注册界面前挂载生成的文档 Remote。可选文档方法通过 Cordis 命名空间服务查询访问。设置页区分文档加载中、加载失败与成功读取后的空库；刷新失败时保留已加载文档。每个库的 `.octopus-kb/config.toml` 统一配置整理模型；批准绑定该 profile、模型、端点、源文范围、提示版本和额度上限。每块执行时再选择 Wiki 上下文；路由、提示版本或更高额度需要重新估算和批准。缺失或结果不明的响应会暂停处理，不会自动重复付费推理。
 
-设置 → 我的知识库为每个知识库提供“添加文档”文件选择入口，与会话选择器复用顺序流式上传，保持所选知识库身份，刷新文档数量及处理卡片；批量导入逐个报告失败文件并继续处理后续文件，不自动批准付费知识整理。目前不支持单篇文档删除。
+设置 → 我的知识库为每个知识库提供“添加文档”文件选择入口，与会话选择器复用顺序流式上传，保持所选知识库身份，刷新文档数量及处理卡片；批量导入逐个报告失败文件并继续处理后续文件，不自动批准付费知识整理。单篇文档支持二次确认后删除；删除会中止在途任务，清理原件、提取计划、原文和全文索引切片，轮换索引代次，并纯本地把引用该文档的 Wiki 页面标为 `coverage_status: source-removed`，不调用模型。
 
 `ctx.askKnowledgeDocuments` 是由本 overlay 的 `DocumentsServiceImpl` 提供、以接口声明的 Host 服务，负责按文档库管理原件存储、完整性校验和文档记录。 文档处理使用独立的 `DocumentJobId`，任务标识符以字符串持久化。
 
@@ -65,11 +65,12 @@ kind: "package-bundle"
 ```markdown
 这个会话已经挂上知识库。用户问文档、政策或材料里的内容时，必须先调用 ask_knowledge_retrieve 进行检索。
 检索时使用 ask_knowledge_retrieve 的 terms 数组，填写 1 到 6 个专名，不要整句。每个专名去掉首尾空白后不超过 16 个字，且不得含 ?？。！! 或换行。
+多个专名默认按 match="any" 匹配并优先返回命中更多专名的片段；要求同一段落同时包含全部专名时显式传 match="all"（未命中不会自动降级）。
 检索默认优先查询 Wiki 词条、别名、主题索引与正文。返回的 Wiki 内容为未核实摘要（unverified-wiki-summary）。
 【原文核实规则】凡回答中包含数字、日期、义务要求、例外条款或直接引述作为已确认事实的，必须在同一轮中通过 ask_knowledge_read 或 mode="source" 读取原文片段并核实出处。仅凭 Wiki 引用不能断定事实已核实；未读原文时必须明确注明该结论来自未核实的 Wiki 摘要，不得冒充确认事实。
 需要核验引用、排查矛盾或 Wiki 未命中时，可使用同一轮获得的 wikiAttemptId 进行原文兜底（ask_knowledge_retrieve 的 mode="source" 或 ask_knowledge_read）。上一轮的凭据无效，换轮后必须重新发起 Wiki 尝试。
-关键词未命中或受限检索只表示这些专名未检索到，绝不能据此断言整库没有相关材料或材料不存在。
-仅当需要打开检索结果里已有命中页的正文或 wiki 词条页时，调用 ask_knowledge_lookup，可携带 cursor 继续翻页。
+关键词未命中或受限检索只表示这些专名未检索到，绝不能据此断言整库没有相关材料或材料不存在；未命中时可依据返回的 navigation 目录/章节标题换用库内术语或指定 documentFilter。
+仅当需要打开检索结果里已有命中页的正文、wiki 词条页（含 neighbors 关联）或查看知识库目录（term="INDEX"）时，调用 ask_knowledge_lookup，可携带 cursor 继续翻页。
 返回 cursor 表示还有未读内容；用相同 terms 继续检索或翻页。不要用工作区文件、bash 或问数据工具代替知识库检索。
 不要用 write、edit 或 bash 修改知识库目录或 .octopus-kb/。
 ```
@@ -86,7 +87,7 @@ kind: "package-bundle"
 
 #### 模型看见什么
 
-存在 `ctx.tools` 时，overlay 注册 `ask_knowledge_retrieve`、`ask_knowledge_read`、`ask_knowledge_lookup`、`ask_knowledge_session_document` 及其别名 `ask_knowledge_attachment_read`。响应额度包含完整文本内容包装、external-data 围栏及安全转义。模型可见 JSON 保留段落 ID、续读游标、转换诊断和核实标签。知识库原文操作要求同一会话、同一知识库、同一轮中已有成功落盘的 Wiki 工具结果；Wiki 不可用也必须先记录，再另行读取原文。凭据校验支持标准 external-data 安全围栏内的权威 JSON，同时保留会话、轮次、知识库和来源工具调用的校验。读取 Wiki 仍标为未核实摘要。原文结果包含索引源文版本和本次返回的段落偏移。查阅词条先分页再返回，不会再次裁掉已交付的范围。实验工具不进官方工具目录；`terms[]` 和 `term` 接受专名，不接受整句。
+存在 `ctx.tools` 时，overlay 注册 `ask_knowledge_retrieve`、`ask_knowledge_read`、`ask_knowledge_lookup`、`ask_knowledge_session_document` 及其别名 `ask_knowledge_attachment_read`。响应额度包含完整文本内容包装、external-data 围栏及安全转义。模型可见 JSON 保留段落 ID、续读游标、转换诊断和核实标签。`ask_knowledge_retrieve` 支持可选 `match`（默认 `"any"` 并按命中专名数量优先排序，`"all"` 要求同段命中全部专名且不静默降级），并在零命中时返回有界 `navigation` 目录大纲同时保持 `wiki/INDEX.md` 不进入检索 `items`。知识库原文操作要求同一会话、同一知识库、同一轮中已有成功落盘的 Wiki 工具结果；Wiki 不可用也必须先记录，再另行读取原文。凭据校验支持标准 external-data 安全围栏内的权威 JSON，同时保留会话、轮次、知识库和来源工具调用的校验。读取 Wiki 仍标为未核实摘要。原文结果包含索引源文版本和本次返回的段落偏移。查阅词条先分页再返回，不会再次裁掉已交付的范围，关联词条附带 `neighbors`，并支持 `term="INDEX"` 查看知识库目录与文档大纲。实验工具不进官方工具目录；`terms[]` 和 `term` 接受专名，不接受整句。
 
 #### Token 影响
 

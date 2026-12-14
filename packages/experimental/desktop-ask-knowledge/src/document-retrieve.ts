@@ -28,12 +28,127 @@ export interface PassageSearchItem {
   readonly verification?: string | undefined
 }
 
+/** One wiki page entry in a bounded library navigation catalog. */
+export interface AskKnowledgeNavWikiPage {
+  readonly path: string
+  readonly title: string
+  readonly aliases?: readonly string[] | undefined
+  readonly coverageStatus?: string | undefined
+}
+
+/** One heading entry in a published raw document outline. */
+export interface AskKnowledgeNavHeading {
+  readonly title: string
+  readonly passageId: string
+  readonly startOffset: number
+}
+
+/** One published raw document outline entry in a navigation catalog. */
+export interface AskKnowledgeNavDocument {
+  readonly path: string
+  readonly title: string
+  readonly headings: readonly AskKnowledgeNavHeading[]
+}
+
+/** Bounded catalog of wiki pages, index entries, and raw document outlines. */
+export interface AskKnowledgeNavigation {
+  readonly indexEntries?: readonly string[] | undefined
+  readonly wikiPages?: readonly AskKnowledgeNavWikiPage[] | undefined
+  readonly documents?: readonly AskKnowledgeNavDocument[] | undefined
+}
+
+/** Direct wikilink neighbors of a resolved wiki page. */
+export interface AskKnowledgeNeighbors {
+  readonly inbound: readonly string[]
+  readonly outbound: readonly string[]
+}
+
+/**
+ * Parse a sidecar navigation payload into a validated structure.
+ * @param raw - raw sidecar value.
+ * @returns parsed navigation catalog, or undefined when absent/empty.
+ */
+export function parseLibraryNavigation(raw: unknown): AskKnowledgeNavigation | undefined {
+  if (typeof raw !== 'object' || raw === null) return undefined
+  const record = raw as {
+    indexEntries?: unknown
+    wikiPages?: unknown
+    documents?: unknown
+  }
+  const indexEntries = Array.isArray(record.indexEntries)
+    ? record.indexEntries.filter((entry): entry is string => typeof entry === 'string')
+    : undefined
+  const wikiPages: AskKnowledgeNavWikiPage[] | undefined = Array.isArray(record.wikiPages)
+    ? record.wikiPages.flatMap((entry) => {
+      if (typeof entry !== 'object' || entry === null) return []
+      const page = entry as { path?: unknown; title?: unknown; aliases?: unknown; coverageStatus?: unknown }
+      if (typeof page.path !== 'string' || typeof page.title !== 'string') return []
+      const aliases = Array.isArray(page.aliases)
+        ? page.aliases.filter((alias): alias is string => typeof alias === 'string')
+        : undefined
+      return [{
+        path: page.path,
+        title: page.title,
+        ...aliases && aliases.length > 0 ? { aliases } : {},
+        ...typeof page.coverageStatus === 'string' ? { coverageStatus: page.coverageStatus } : {},
+      }]
+    })
+    : undefined
+  const documents: AskKnowledgeNavDocument[] | undefined = Array.isArray(record.documents)
+    ? record.documents.flatMap((entry) => {
+      if (typeof entry !== 'object' || entry === null) return []
+      const doc = entry as { path?: unknown; title?: unknown; headings?: unknown }
+      if (typeof doc.path !== 'string' || typeof doc.title !== 'string') return []
+      const headings: AskKnowledgeNavHeading[] = Array.isArray(doc.headings)
+        ? doc.headings.flatMap((heading) => {
+          if (typeof heading !== 'object' || heading === null) return []
+          const item = heading as { title?: unknown; passageId?: unknown; startOffset?: unknown }
+          if (typeof item.title !== 'string' || typeof item.passageId !== 'string' || typeof item.startOffset !== 'number') {
+            return []
+          }
+          return [{ title: item.title, passageId: item.passageId, startOffset: item.startOffset }]
+        })
+        : []
+      return [{ path: doc.path, title: doc.title, headings }]
+    })
+    : undefined
+  const hasContent = (indexEntries !== undefined && indexEntries.length > 0)
+    || (wikiPages !== undefined && wikiPages.length > 0)
+    || (documents !== undefined && documents.length > 0)
+  if (!hasContent) return undefined
+  return {
+    ...indexEntries && indexEntries.length > 0 ? { indexEntries } : {},
+    ...wikiPages && wikiPages.length > 0 ? { wikiPages } : {},
+    ...documents && documents.length > 0 ? { documents } : {},
+  }
+}
+
+/**
+ * Parse a sidecar wiki-neighbor payload into a validated structure.
+ * @param raw - raw sidecar value.
+ * @returns parsed inbound and outbound neighbor paths, or undefined when empty.
+ */
+export function parseLibraryNeighbors(raw: unknown): AskKnowledgeNeighbors | undefined {
+  if (typeof raw !== 'object' || raw === null) return undefined
+  const record = raw as { inbound?: unknown; outbound?: unknown }
+  const inbound = Array.isArray(record.inbound)
+    ? record.inbound.filter((item): item is string => typeof item === 'string')
+    : []
+  const outbound = Array.isArray(record.outbound)
+    ? record.outbound.filter((item): item is string => typeof item === 'string')
+    : []
+  if (inbound.length === 0 && outbound.length === 0) return undefined
+  return { inbound, outbound }
+}
+
 /** Result bundle from passage search. */
 export interface PassageSearchResult {
   readonly items: readonly PassageSearchItem[]
   readonly cursor: string | null
   readonly totalMatches: number
   readonly generationId: string
+  readonly match?: 'all' | 'any' | undefined
+  readonly navigation?: AskKnowledgeNavigation | undefined
   readonly warnings: readonly { readonly ruleId: string; readonly message: string }[]
   readonly tokenEstimate: number
 }
@@ -48,6 +163,7 @@ export interface PassageSearchRequest {
   readonly maxChars?: number | undefined
   readonly maxBytes?: number | undefined
   readonly layer?: 'wiki' | 'raw' | 'all' | 'auto' | undefined
+  readonly match?: 'all' | 'any' | undefined
 }
 
 /**
@@ -64,13 +180,14 @@ export async function searchLibraryPassages(
   request: PassageSearchRequest,
   signal?: AbortSignal,
 ): Promise<PassageSearchResult> {
-  const { libraryId, queries, limit = 12, cursor, documentFilter, maxChars = 24_000, layer = 'auto' } = request
+  const { libraryId, queries, limit = 12, cursor, documentFilter, maxChars = 24_000, layer = 'auto', match = 'any' } = request
   if (queries.length === 0) {
     return {
       items: [],
       cursor: null,
       totalMatches: 0,
       generationId: '',
+      match,
       warnings: [],
       tokenEstimate: 0,
     }
@@ -89,6 +206,7 @@ export async function searchLibraryPassages(
       maxChars,
       maxBytes: request.maxBytes ?? 5000,
       layer,
+      match,
     }, { signal })
 
     const rawItems = Array.isArray(response.items) ? response.items : []
@@ -143,11 +261,15 @@ export async function searchLibraryPassages(
       }
     }
 
+    const navigation = parseLibraryNavigation(response.navigation)
+    const resolvedMatch = response.match === 'all' || response.match === 'any' ? response.match : match
     return {
       items,
       cursor: typeof response.cursor === 'string' ? response.cursor : null,
       totalMatches: typeof response.total_matches === 'number' ? response.total_matches : items.length,
       generationId: typeof response.generation_id === 'string' ? response.generation_id : '',
+      match: resolvedMatch,
+      ...navigation === undefined ? {} : { navigation },
       warnings,
       tokenEstimate: Buffer.byteLength(JSON.stringify(response), 'utf8'),
     }
@@ -243,6 +365,8 @@ export interface WikiLookupResult {
   readonly citations?: readonly string[] | undefined
   readonly relatedLinks?: readonly string[] | undefined
   readonly coverageStatus?: string | undefined
+  readonly neighbors?: AskKnowledgeNeighbors | undefined
+  readonly navigation?: AskKnowledgeNavigation | undefined
   readonly warnings: readonly { readonly ruleId: string; readonly message: string }[]
 }
 
@@ -289,6 +413,8 @@ export async function lookupLibraryWiki(
         }
       }
     }
+    const neighbors = parseLibraryNeighbors(response.neighbors)
+    const navigation = parseLibraryNavigation(response.navigation)
     return {
       term: request.term,
       ...typeof response.canonicalPath === 'string' ? { canonicalPath: response.canonicalPath } : {},
@@ -297,6 +423,8 @@ export async function lookupLibraryWiki(
       ...Array.isArray(response.citations) ? { citations: response.citations.map(String) } : {},
       ...Array.isArray(response.relatedLinks) ? { relatedLinks: response.relatedLinks.map(String) } : {},
       ...typeof response.coverageStatus === 'string' ? { coverageStatus: response.coverageStatus } : {},
+      ...neighbors === undefined ? {} : { neighbors },
+      ...navigation === undefined ? {} : { navigation },
       warnings,
     }
   })

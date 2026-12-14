@@ -36,13 +36,20 @@ def _ensure_path() -> Path:
     return root
 
 
-def _read_page_text(vault: Path, rel_path: str, limit: int = 4000) -> str:
+def _read_page_text_optional(vault: Path, rel_path: str, limit: int = 4000) -> str | None:
     path = vault / rel_path
     if not path.is_file():
-        return ""
+        return None
     from documents.search import safe_read
-    text = safe_read(vault, path).decode("utf-8", errors="replace")
+    try:
+        text = safe_read(vault, path).decode("utf-8", errors="replace")
+    except FileNotFoundError:
+        return None
     return text if len(text) <= limit else text[:limit]
+
+
+def _read_page_text(vault: Path, rel_path: str, limit: int = 4000) -> str:
+    return _read_page_text_optional(vault, rel_path, limit=limit) or ""
 
 
 def _kind_for(path: str, bundle: dict) -> str:
@@ -401,11 +408,27 @@ def cmd_retrieve_bundle(req: dict) -> dict:
     from octopus_kb_compound.retrieve import build_retrieval_bundle
 
     vault = Path(req["vault"])
-    query = req["query"]
+    if "terms" in req and req["terms"] is None:
+        raise ValueError("terms must be a list of strings")
+    if "match" in req and req["match"] is None:
+        raise ValueError("match must be all or any")
+    terms = req.get("terms")
+    match = req.get("match")
+    query = req.get("query")
     from octopus_kb_compound.heal import heal_page_meta_rejections
 
     heal_page_meta_rejections(vault)
-    bundle = build_retrieval_bundle(vault, query)
+    if terms is not None:
+        if not isinstance(terms, list) or not all(isinstance(t, str) for t in terms):
+            raise ValueError("terms must be a list of strings")
+        term_list = list(terms)
+        bundle = build_retrieval_bundle(vault, query, terms=term_list, match=match)
+        passage_queries = term_list
+        passage_match = bundle.match or "all"
+    else:
+        bundle = build_retrieval_bundle(vault, query, match=match)
+        passage_queries = [bundle.query]
+        passage_match = "any"
     try:
         retrieve_mod._touch_marker(vault)
     except OSError:
@@ -414,82 +437,201 @@ def cmd_retrieve_bundle(req: dict) -> dict:
     inner = data.get("bundle", {})
     items = []
     seen: set[str] = set()
+    folded_required = (
+        [
+            folded
+            for t in passage_queries
+            if (folded := retrieve_mod.fold_query_text(t.strip()))
+        ]
+        if (terms is not None and passage_match == "all" and len(passage_queries) >= 1)
+        else []
+    )
+    from documents.search import extract_wiki_frontmatter, library_text_files
+
+    try:
+        allowed_raw = {
+            p.relative_to(vault).as_posix()
+            for p in library_text_files(vault)
+            if p.relative_to(vault).as_posix().startswith("raw/")
+        }
+    except Exception:
+        allowed_raw = set()
+
+    # Stay strictly under the Host's 2 MiB stdout pipe limit across all item groups combined.
+    max_response_bytes = 1_500_000
+    items_bytes = 0
+
+    def _try_append_item(entry: dict) -> int:
+        nonlocal items_bytes
+        if isinstance(entry.get("title"), str) and len(entry["title"]) > 256:
+            entry["title"] = entry["title"][:256]
+        if isinstance(entry.get("reason"), str) and len(entry["reason"]) > 64:
+            entry["reason"] = entry["reason"][:64]
+        if isinstance(entry.get("text"), str) and len(entry["text"]) > 4000:
+            entry["text"] = entry["text"][:4000]
+        entry_bytes = len(json.dumps(entry, ensure_ascii=False).encode("utf-8")) + 2
+        if items_bytes + entry_bytes > max_response_bytes:
+            return 0
+        items.append(entry)
+        items_bytes += entry_bytes
+        return entry_bytes
+
     for group, kind in (
         (inner.get("concepts", []), "concept"),
         (inner.get("entities", []), "entity"),
     ):
         for item in group:
             path = item.get("path")
-            if not path or path in seen:
+            if not path or path in seen or (path.startswith("raw/") and path not in allowed_raw):
                 continue
+            body_text = _read_page_text_optional(vault, path)
+            if body_text is None:
+                continue
+            title_text = item.get("title") or path
+            reason_text = item.get("reason") or ""
+            if folded_required and reason_text != "term_match":
+                meta = extract_wiki_frontmatter(body_text)
+                aliases_val = meta.get("aliases", [])
+                aliases_str = " ".join(aliases_val) if isinstance(aliases_val, list) else str(aliases_val or "")
+                folded_page = retrieve_mod.fold_query_text(f"{title_text}\n{aliases_str}\n{body_text}")
+                if not all(term in folded_page for term in folded_required):
+                    continue
+            entry = {
+                "path": path,
+                "title": title_text,
+                "reason": reason_text,
+                "kind": kind,
+                "text": body_text,
+            }
+            if not _try_append_item(entry):
+                break
             seen.add(path)
-            items.append(
-                {
-                    "path": path,
-                    "title": item.get("title") or path,
-                    "reason": item.get("reason") or "",
-                    "kind": kind,
-                    "text": _read_page_text(vault, path),
-                }
+
+    # Integrated full-text passage retrieval for raw and wiki pages
+    seen_paths: set[str] = {item["path"] for item in items if isinstance(item.get("path"), str)}
+
+    def _append_raw_sources_fallback(*, only_direct_matches: bool = False) -> None:
+        from documents.search import safe_read, split_into_passages
+
+        folded_queries = [
+            folded
+            for t in passage_queries
+            if (folded := retrieve_mod.fold_query_text(t.strip()))
+        ]
+
+        def _title_matches(entry_item: dict) -> bool:
+            folded_t = retrieve_mod.fold_query_text(str(entry_item.get("title") or ""))
+            return bool(folded_queries) and (
+                all(term in folded_t for term in folded_queries)
+                if passage_match == "all"
+                else any(term in folded_t for term in folded_queries)
             )
 
-    # Integrated full-text passage retrieval for raw pages
+        raw_candidates = list(inner.get("raw_sources", []))
+        raw_candidates.sort(
+            key=lambda it: 0 if (it.get("reason") != "backlink" or _title_matches(it)) else 1
+        )
+        added_fallback = 0
+        fallback_bytes = 0
+        for item in raw_candidates:
+            if added_fallback >= 12 or fallback_bytes >= 512_000:
+                break
+            path = item.get("path")
+            if not path or path in seen or path in seen_paths or (path.startswith("raw/") and path not in allowed_raw):
+                continue
+            folded_title = retrieve_mod.fold_query_text(str(item.get("title") or ""))
+            if only_direct_matches and item.get("reason") == "backlink" and not _title_matches(item):
+                continue
+            full_path = vault / path
+            if not full_path.is_file():
+                continue
+            try:
+                full_text = safe_read(vault, full_path).decode("utf-8", errors="replace")
+            except FileNotFoundError:
+                continue
+            if not full_text:
+                continue
+            if folded_required:
+                passages = split_into_passages(full_text, path)
+                matched_passage = next(
+                    (
+                        p for p in passages
+                        if all(term in p["folded_text"] for term in folded_required)
+                    ),
+                    None,
+                )
+                if matched_passage is not None:
+                    body_text = matched_passage["text"][:4000]
+                elif all(term in folded_title for term in folded_required):
+                    body_text = full_text[:4000]
+                else:
+                    continue
+            else:
+                body_text = full_text[:4000]
+            entry = {
+                "path": path,
+                "title": str(item.get("title") or path)[:256],
+                "reason": str(item.get("reason") or "")[:64],
+                "kind": "raw",
+                "text": body_text[:4000],
+            }
+            entry_bytes = len(json.dumps(entry, ensure_ascii=False).encode("utf-8")) + 2
+            if fallback_bytes + entry_bytes > 512_000:
+                break
+            if not _try_append_item(entry):
+                break
+            seen.add(path)
+            seen_paths.add(path)
+            added_fallback += 1
+            fallback_bytes += entry_bytes
+
     try:
         from documents.search import search_passages
-        passage_res = search_passages(vault, [query], limit=12)
+        passage_res = search_passages(
+            vault,
+            passage_queries,
+            limit=12,
+            layer="all",
+            match=passage_match,
+            skip_rebuild_if_busy=True,
+            include_cursor=False,
+        )
         p_items = passage_res.get("items", [])
-        if p_items:
-            for p in p_items:
-                p_key = p.get("passageId") or p.get("path")
-                if p_key in seen:
-                    continue
-                seen.add(p_key)
-                items.append({
-                    "path": p.get("path"),
-                    "title": p.get("title"),
-                    "reason": "passage_match",
-                    "kind": "raw",
-                    "text": p.get("text", ""),
-                    "passageId": p.get("passageId"),
-                })
-        else:
-            for item in inner.get("raw_sources", []):
-                path = item.get("path")
-                if not path or path in seen:
-                    continue
-                seen.add(path)
-                items.append(
-                    {
-                        "path": path,
-                        "title": item.get("title") or path,
-                        "reason": item.get("reason") or "",
-                        "kind": "raw",
-                        "text": _read_page_text(vault, path),
-                    }
-                )
-    except Exception:
-        for item in inner.get("raw_sources", []):
-            path = item.get("path")
-            if not path or path in seen:
+        for p in p_items:
+            p_path = p.get("path")
+            p_key = p.get("passageId") or p_path
+            if p_key in seen or (isinstance(p_path, str) and p_path.startswith("wiki/") and p_path in seen_paths):
                 continue
-            seen.add(path)
-            items.append(
-                {
-                    "path": path,
-                    "title": item.get("title") or path,
-                    "reason": item.get("reason") or "",
-                    "kind": "raw",
-                    "text": _read_page_text(vault, path),
-                }
-            )
+            entry = {
+                "path": p_path,
+                "title": p.get("title"),
+                "reason": "passage_match",
+                "kind": "concept" if isinstance(p_path, str) and p_path.startswith("wiki/") else "raw",
+                "text": p.get("text", ""),
+                "passageId": p.get("passageId"),
+            }
+            if not _try_append_item(entry):
+                break
+            seen.add(p_key)
+            if isinstance(p_path, str):
+                seen_paths.add(p_path)
+        _append_raw_sources_fallback(only_direct_matches=bool(p_items))
+    except Exception:
+        _append_raw_sources_fallback()
 
-    return {
+    response = {
         "ok": True,
-        "query": query,
+        "query": bundle.query,
         "items": items,
         "warnings": data.get("warnings", []),
         "token_estimate": data.get("token_estimate", 0),
     }
+    if bundle.terms is not None:
+        response["terms"] = list(bundle.terms)
+        response["match"] = bundle.match
+    while items and len(json.dumps(response, ensure_ascii=False).encode("utf-8")) > 1_800_000:
+        items.pop()
+    return response
 
 
 def cmd_passage_search(req: dict) -> dict:
@@ -497,12 +639,25 @@ def cmd_passage_search(req: dict) -> dict:
     from documents.search import search_passages
 
     vault = Path(req["vault"])
-    queries = req.get("queries") or ([req["query"]] if "query" in req else [])
+    if "queries" in req:
+        raw_queries = req["queries"]
+        if not isinstance(raw_queries, list) or not all(isinstance(q, str) for q in raw_queries):
+            raise ValueError("queries must be a list of strings")
+        queries = list(raw_queries)
+    elif "query" in req:
+        if not isinstance(req["query"], str):
+            raise ValueError("query must be a string")
+        queries = [req["query"]]
+    else:
+        queries = []
+    if "match" in req and req["match"] is None:
+        raise ValueError("match must be all or any")
     limit = int(req.get("limit", 12))
     cursor = req.get("cursor")
     doc_filter = req.get("documentFilter") or req.get("document_filter")
     max_chars = int(req.get("maxChars", 24000))
     layer = req.get("layer", "auto")
+    match = req.get("match", "any")
     return search_passages(
         vault,
         queries,
@@ -512,6 +667,7 @@ def cmd_passage_search(req: dict) -> dict:
         max_chars=max_chars,
         max_bytes=int(req.get("maxBytes", 5000)),
         layer=layer,
+        match=match,
     )
 
 
@@ -586,49 +742,172 @@ def cmd_verify_source_integrity(req: dict) -> dict:
     return verify_source_integrity(vault, req["revisionId"])
 
 
+def _render_navigation_markdown(nav: dict) -> str:
+    lines = ["# 知识库目录 / Library Directory", ""]
+    wiki_pages = nav.get("wikiPages") or []
+    if wiki_pages:
+        lines.append("## Wiki Pages")
+        for page in wiki_pages:
+            aliases = page.get("aliases")
+            alias_suffix = f" (aliases: {', '.join(aliases)})" if aliases else ""
+            status = page.get("coverageStatus")
+            status_suffix = f" [{status}]" if status and status != "wiki-ready" else ""
+            lines.append(f"- [[{page['title']}]] (`{page['path']}`){alias_suffix}{status_suffix}")
+        lines.append("")
+    documents = nav.get("documents") or []
+    if documents:
+        lines.append("## Documents")
+        for doc in documents:
+            lines.append(f"- {doc['title']} (`{doc['path']}`)")
+            for heading in doc.get("headings") or []:
+                lines.append(f"  - {heading['title']} (`{heading['passageId']}`)")
+        lines.append("")
+    return "\n".join(lines).strip() + "\n"
+
+
 def cmd_lookup(req: dict) -> dict:
     _ensure_path()
     from octopus_kb_compound.lookup import lookup_term
-    from documents.search import extract_wiki_frontmatter, extract_wikilinks, make_cursor, decode_cursor, safe_read
+    from octopus_kb_compound.neighbors import compute_neighbors
+    from documents.search import (
+        build_library_navigation,
+        decode_cursor,
+        extract_wiki_frontmatter,
+        extract_wikilinks,
+        make_cursor,
+        safe_read,
+    )
 
     vault = Path(req["vault"])
     term = req["term"]
     cursor = req.get("cursor")
     max_chars = int(req.get("maxChars", 24000))
+    max_bytes = int(req.get("maxBytes", 5000))
+    if not 1 <= max_chars <= 24000 or not 512 <= max_bytes <= 64000:
+        raise ValueError("Invalid wiki lookup allowance")
     from octopus_kb_compound.heal import heal_page_meta_rejections
 
     heal_page_meta_rejections(vault)
-    result = lookup_term(term, vault).to_dict()
-    canonical = result.get("canonical")
+
+    normalized_term = term.strip()
+    is_index_request = normalized_term.upper() == "INDEX" or normalized_term in {"目录", "INDEX.md", "wiki/INDEX.md"}
     text = ""
     path = None
     citations: list[str] = []
     related_links: list[str] = []
     coverage_status = "wiki-ready"
-    if isinstance(canonical, dict):
-        path = canonical.get("path")
-        if path:
-            full_file = vault / path
-            if full_file.is_file():
-                raw_text = safe_read(vault, full_file).decode("utf-8", errors="replace")
-                meta = extract_wiki_frontmatter(raw_text)
-                c_val = meta.get("citations", [])
-                citations = [c_val] if isinstance(c_val, str) else list(c_val)
-                coverage_status = meta.get("coverage_status", "wiki-ready")
-                related_links = extract_wikilinks(raw_text)
-                text = raw_text
-            else:
-                text = _read_page_text(vault, path)
+    neighbors: dict[str, list[str]] | None = None
+    navigation: dict | None = None
+    ambiguous = False
+    collisions: list = []
+
+    if is_index_request:
+        path = "wiki/INDEX.md"
+        index_file = vault / "wiki" / "INDEX.md"
+        index_text = ""
+        if index_file.is_file() and not index_file.is_symlink():
+            try:
+                index_text = safe_read(vault, index_file).decode("utf-8", errors="replace")
+            except FileNotFoundError:
+                index_text = ""
+            if index_text:
+                related_links = extract_wikilinks(index_text)[:32]
+        nav = build_library_navigation(vault, max_bytes=max(256, min(1600, max_bytes // 2)))
+        if nav:
+            navigation = nav
+        if index_text.strip():
+            text = index_text
+        elif nav:
+            text = _render_navigation_markdown(nav)
+        else:
+            text = "# 知识库目录\n\n当前知识库暂无已发布文档或 Wiki 词条。\n"
+    else:
+        from documents.search import library_text_files, path_set_contains
+
+        try:
+            allowed_paths = {p.relative_to(vault).as_posix() for p in library_text_files(vault)}
+        except Exception:
+            allowed_paths = set()
+        allowed_folded: dict[str, list[str]] = {}
+        for ap in allowed_paths:
+            allowed_folded.setdefault(ap.casefold(), []).append(ap)
+
+        def _is_allowed_lookup_path(cand: str) -> bool:
+            if not cand.startswith("raw/"):
+                return True
+            return path_set_contains(vault, vault / cand, cand, allowed_paths, allowed_folded)
+
+        def _collision_path(entry: object) -> str | None:
+            if isinstance(entry, str):
+                return entry
+            if isinstance(entry, dict) and isinstance(entry.get("path"), str):
+                return entry["path"]
+            return None
+
+        raw_result = lookup_term(term, vault).to_dict()
+        collisions = [
+            entry for entry in (raw_result.get("collisions") or [])
+            if _collision_path(entry) is None or _is_allowed_lookup_path(_collision_path(entry) or "")
+        ]
+        canonical = raw_result.get("canonical")
+        if isinstance(canonical, dict) and isinstance(canonical.get("path"), str):
+            if not _is_allowed_lookup_path(canonical["path"]):
+                canonical = None
+        if canonical is None and len(collisions) == 1:
+            sole_path = _collision_path(collisions[0])
+            if sole_path is not None:
+                canonical = {"path": sole_path}
+                collisions = []
+        if canonical is not None and len(collisions) <= 1:
+            collisions = []
+            ambiguous = False
+        else:
+            ambiguous = len(collisions) > 1 or (raw_result.get("ambiguous", False) and canonical is None and len(collisions) > 0)
+        if isinstance(canonical, dict):
+            path = canonical.get("path")
+            if path:
+                full_file = vault / path
+                if full_file.is_file():
+                    try:
+                        raw_text = safe_read(vault, full_file).decode("utf-8", errors="replace")
+                    except FileNotFoundError:
+                        raw_text = None
+                    if raw_text is None:
+                        path = None
+                        text = ""
+                    else:
+                        meta = extract_wiki_frontmatter(raw_text)
+                        c_val = meta.get("citations", [])
+                        citations = [c_val] if isinstance(c_val, str) else list(c_val)
+                        coverage_status = meta.get("coverage_status", "wiki-ready")
+                        related_links = extract_wikilinks(raw_text)[:64]
+                        text = raw_text
+                else:
+                    text = _read_page_text(vault, path)
+                if path and path.startswith("wiki/"):
+                    try:
+                        nb = compute_neighbors(path, vault)
+                        inbound = [
+                            str(item["path"])
+                            for item in nb.inbound[:12]
+                            if isinstance(item, dict) and isinstance(item.get("path"), str)
+                        ]
+                        outbound = [
+                            str(item["path"])
+                            for item in nb.outbound[:12]
+                            if isinstance(item, dict) and isinstance(item.get("path"), str)
+                        ]
+                        if inbound or outbound:
+                            neighbors = {"inbound": inbound, "outbound": outbound}
+                    except (ValueError, OSError):
+                        pass
 
     start = 0
     q_hash = hashlib.sha256(term.encode()).hexdigest()[:16]
     if cursor:
         _, start = decode_cursor(cursor, str(vault), hashlib.sha256(text.encode()).hexdigest(), q_hash)
-    max_bytes = int(req.get("maxBytes", 5000))
-    if not 1 <= max_chars <= 24000 or not 512 <= max_bytes <= 64000:
-        raise ValueError("Invalid wiki lookup allowance")
     end = min(len(text), start + max_chars)
-    result = {
+    result: dict = {
         "ok": True,
         "term": term,
         "canonicalPath": path,
@@ -637,19 +916,52 @@ def cmd_lookup(req: dict) -> dict:
         "citations": citations,
         "relatedLinks": related_links,
         "coverageStatus": coverage_status,
-        "ambiguous": result.get("ambiguous", False),
-        "collisions": result.get("collisions", []),
+        "ambiguous": ambiguous,
+        "collisions": collisions,
         "warnings": [],
     }
-    while end >= start:
-        result['text'] = text[start:end] or None
-        result['cursor'] = make_cursor(str(vault), hashlib.sha256(text.encode()).hexdigest(), q_hash, 0, text_offset=end) if end < len(text) else None
-        if len(json.dumps(result, ensure_ascii=False).encode('utf-8')) <= max_bytes:
-            return result
-        if end == start:
-            break
-        end -= max(1, (end - start) // 8)
-    raise ValueError('Wiki lookup metadata exceeds allowance')
+    if neighbors is not None:
+        result["neighbors"] = neighbors
+    if navigation is not None:
+        result["navigation"] = navigation
+
+    def fit_lookup(candidate_result: dict, *, require_progress: bool = True) -> dict | None:
+        min_end = start + 1 if (require_progress and start < len(text)) else start
+        local_end = end
+        while local_end >= min_end:
+            candidate_result["text"] = text[start:local_end] or None
+            candidate_result["cursor"] = (
+                make_cursor(str(vault), hashlib.sha256(text.encode()).hexdigest(), q_hash, 0, text_offset=local_end)
+                if local_end < len(text)
+                else None
+            )
+            if len(json.dumps(candidate_result, ensure_ascii=False).encode("utf-8")) <= max_bytes:
+                return candidate_result
+            if local_end == min_end:
+                break
+            step = max(1, (local_end - min_end) // 8)
+            local_end = max(min_end, local_end - step)
+        return None
+
+    fitted = fit_lookup(result)
+    if fitted is not None:
+        return fitted
+    # Under tight payload budgets, drop optional graph/navigation metadata first,
+    # then shrink relatedLinks/citations so non-empty text fits and cursors advance.
+    for optional_key in ("navigation", "neighbors"):
+        if optional_key in result:
+            result.pop(optional_key, None)
+            fitted = fit_lookup(result)
+            if fitted is not None:
+                return fitted
+    for list_key in ("relatedLinks", "citations"):
+        while result.get(list_key):
+            current = result[list_key]
+            result[list_key] = current[: len(current) // 2] if len(current) > 1 else []
+            fitted = fit_lookup(result)
+            if fitted is not None:
+                return fitted
+    raise ValueError("Wiki lookup metadata exceeds allowance")
 
 
 
@@ -917,6 +1229,12 @@ def cmd_document_action(req: dict) -> dict:
     return document_action(req)
 
 
+def cmd_delete_document(req: dict) -> dict:
+    _ensure_path()
+    from documents.pipeline import delete_document
+    return delete_document(req)
+
+
 COMMANDS = {
     "passage-read": cmd_passage_read,
     "record-conversion": cmd_record_conversion,
@@ -925,6 +1243,7 @@ COMMANDS = {
     "execute-document": cmd_execute_document,
     "document-status": cmd_document_status,
     "document-action": cmd_document_action,
+    "delete-document": cmd_delete_document,
     "self-test": cmd_self_test,
     "bootstrap": cmd_bootstrap,
     "recover": cmd_recover,

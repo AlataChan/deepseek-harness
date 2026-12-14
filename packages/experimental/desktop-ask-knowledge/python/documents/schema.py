@@ -13,16 +13,56 @@ import time
 SCHEMA_VERSION = 1
 
 
-def open_db(db_path: Path) -> sqlite3.Connection:
+def open_db(db_path: Path, timeout: float = 30.0) -> sqlite3.Connection:
     db_path.parent.mkdir(parents=True, exist_ok=True)
-    con = sqlite3.connect(str(db_path), timeout=30.0)
+    con = sqlite3.connect(str(db_path), timeout=timeout)
     con.execute("PRAGMA journal_mode = WAL")
     con.execute("PRAGMA foreign_keys = ON")
     return con
 
 
-def ensure_schema(db_path: Path) -> sqlite3.Connection:
-    con = open_db(db_path)
+def open_readonly_db(db_path: Path, timeout: float = 5.0) -> sqlite3.Connection:
+    """Open an existing SQLite database without writing or changing journal mode."""
+    con = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True, timeout=timeout)
+    con.execute("PRAGMA query_only = ON")
+    return con
+
+
+def check_schema_version_readonly(con: sqlite3.Connection) -> None:
+    """Reject corrupt or future schema versions using read-only queries only."""
+    cur = con.cursor()
+    cur.execute(
+        "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='schema_info'"
+    )
+    if cur.fetchone()[0] <= 0:
+        return
+    cur.execute("SELECT value FROM schema_info WHERE key='schema_version'")
+    row = cur.fetchone()
+    if not row:
+        return
+    try:
+        existing_version = int(row[0])
+    except ValueError:
+        raise RuntimeError(f"corrupt schema version: {row[0]}") from None
+    if existing_version > SCHEMA_VERSION:
+        raise RuntimeError(
+            f"unsupported future schema version {existing_version} (supported: {SCHEMA_VERSION})"
+        )
+
+
+def open_inmemory_db() -> sqlite3.Connection:
+    """Open an isolated in-memory SQLite database initialized with the current schema."""
+    con = sqlite3.connect(":memory:")
+    con.execute("PRAGMA foreign_keys = ON")
+    return _init_schema(con)
+
+
+def ensure_schema(db_path: Path, timeout: float = 30.0) -> sqlite3.Connection:
+    con = open_db(db_path, timeout=timeout)
+    return _init_schema(con)
+
+
+def _init_schema(con: sqlite3.Connection) -> sqlite3.Connection:
     cur = con.cursor()
 
     # Check for existing schema_info

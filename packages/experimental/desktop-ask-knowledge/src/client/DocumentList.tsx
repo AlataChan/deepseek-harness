@@ -18,6 +18,7 @@ export interface DocumentListProps {
   readonly onResume?: ((item: DocumentStatusItem) => void | Promise<void>) | undefined
   readonly onCancel?: ((item: DocumentStatusItem) => void | Promise<void>) | undefined
   readonly onApproveBudget?: ((item: DocumentStatusItem) => void | Promise<void>) | undefined
+  readonly onDelete?: ((item: DocumentStatusItem) => void | Promise<void>) | undefined
 }
 
 /**
@@ -35,6 +36,7 @@ export function DocumentList({
   onResume,
   onCancel,
   onApproveBudget,
+  onDelete,
 }: DocumentListProps) {
   return (
     <div className={css.container}>
@@ -62,6 +64,7 @@ export function DocumentList({
                 onResume={onResume}
                 onCancel={onCancel}
                 onApproveBudget={onApproveBudget}
+                onDelete={onDelete}
               />
             </li>
           ))}

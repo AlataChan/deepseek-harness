@@ -37,7 +37,7 @@ English | [中文](README.zh.md)
 
 Empty `knowledgeHome` uses `OCTOPUS_APP_DATA`. Empty `sidecarRuntimePath` uses `OCTOPUS_SIDECAR_HOME`. `cordis.patch.yml` inserts this one Host row. The Client mounts the generated document Remote contribution before registering its UI. Optional document methods resolve through the namespaced Cordis service lookup. Settings distinguish loading or failed document requests from a successfully empty library and retain loaded documents after refresh failures. The per-library `.octopus-kb/config.toml` owns the extraction route; approval binds its profile, model, endpoint, source ranges, prompt version and spending ceiling. Wiki context is resolved when each chunk executes; a route, prompt version or higher ceiling requires a new estimate and approval. Missing or ambiguous responses pause processing and never trigger automatic paid retries.
 
-Settings → My knowledge libraries offers an Add documents file picker on every library. It uses the same sequential streaming ingestion as the conversation picker, keeps the selected library identity, refreshes document counts and processing cards, and reports each failed filename while continuing the batch. It does not automatically approve paid wiki enrichment. Individual-document deletion is not currently available.
+Settings → My knowledge libraries offers an Add documents file picker on every library. It uses the same sequential streaming ingestion as the conversation picker, keeps the selected library identity, refreshes document counts and processing cards, and reports each failed filename while continuing the batch. It does not automatically approve paid wiki enrichment. Individual documents can be deleted after two-step confirmation; deletion aborts active jobs, removes the document's originals, plans, raw text, and FTS passages, rotates the index generation, and marks citing wiki pages `coverage_status: source-removed` locally without model calls.
 
 `ctx.askKnowledgeDocuments` is an interface-typed Host service provided by this overlay's `DocumentsServiceImpl`. It owns library-scoped original storage, integrity verification and document records. Document processing uses `DocumentJobId`; job identifiers are persisted as strings.
 
@@ -64,11 +64,12 @@ When the preset registry is available, prompt routing reads its retained `preset
 ```markdown
 这个会话已经挂上知识库。用户问文档、政策或材料里的内容时，必须先调用 ask_knowledge_retrieve 进行检索。
 检索时使用 ask_knowledge_retrieve 的 terms 数组，填写 1 到 6 个专名，不要整句。每个专名去掉首尾空白后不超过 16 个字，且不得含 ?？。！! 或换行。
+多个专名默认按 match="any" 匹配并优先返回命中更多专名的片段；要求同一段落同时包含全部专名时显式传 match="all"（未命中不会自动降级）。
 检索默认优先查询 Wiki 词条、别名、主题索引与正文。返回的 Wiki 内容为未核实摘要（unverified-wiki-summary）。
 【原文核实规则】凡回答中包含数字、日期、义务要求、例外条款或直接引述作为已确认事实的，必须在同一轮中通过 ask_knowledge_read 或 mode="source" 读取原文片段并核实出处。仅凭 Wiki 引用不能断定事实已核实；未读原文时必须明确注明该结论来自未核实的 Wiki 摘要，不得冒充确认事实。
 需要核验引用、排查矛盾或 Wiki 未命中时，可使用同一轮获得的 wikiAttemptId 进行原文兜底（ask_knowledge_retrieve 的 mode="source" 或 ask_knowledge_read）。上一轮的凭据无效，换轮后必须重新发起 Wiki 尝试。
-关键词未命中或受限检索只表示这些专名未检索到，绝不能据此断言整库没有相关材料或材料不存在。
-仅当需要打开检索结果里已有命中页的正文或 wiki 词条页时，调用 ask_knowledge_lookup，可携带 cursor 继续翻页。
+关键词未命中或受限检索只表示这些专名未检索到，绝不能据此断言整库没有相关材料或材料不存在；未命中时可依据返回的 navigation 目录/章节标题换用库内术语或指定 documentFilter。
+仅当需要打开检索结果里已有命中页的正文、wiki 词条页（含 neighbors 关联）或查看知识库目录（term="INDEX"）时，调用 ask_knowledge_lookup，可携带 cursor 继续翻页。
 返回 cursor 表示还有未读内容；用相同 terms 继续检索或翻页。不要用工作区文件、bash 或问数据工具代替知识库检索。
 不要用 write、edit 或 bash 修改知识库目录或 .octopus-kb/。
 ```
@@ -85,7 +86,7 @@ Prefix-stable for a bound session. Attach or detach may invalidate reuse from th
 
 #### What the model sees
 
-The overlay registers `ask_knowledge_retrieve`, `ask_knowledge_read`, `ask_knowledge_lookup`, `ask_knowledge_session_document` and its `ask_knowledge_attachment_read` alias when `ctx.tools` is present. Response allowances include the complete text content wrapper, external-data fence and safety escaping. Rendered JSON includes passage IDs, continuation cursors, conversion diagnostics and evidence labels. Library source operations require a successful earlier wiki tool result logged in the same session, library and turn; an unavailable wiki must be logged before the separate source call. Receipt validation accepts authoritative JSON inside the standard external-data safety fence while retaining session, turn, library and originating-call checks. Wiki reads remain unverified summaries. Source results identify the indexed source revision and the returned passage offsets. Lookup paginates before returning text and never clips a delivered range a second time. Experimental tools are omitted from the official tool catalog; `terms[]` and `term` accept names rather than sentences.
+The overlay registers `ask_knowledge_retrieve`, `ask_knowledge_read`, `ask_knowledge_lookup`, `ask_knowledge_session_document` and its `ask_knowledge_attachment_read` alias when `ctx.tools` is present. Response allowances include the complete text content wrapper, external-data fence and safety escaping. Rendered JSON includes passage IDs, continuation cursors, conversion diagnostics and evidence labels. `ask_knowledge_retrieve` accepts optional `match` (`"any"` default ranking higher term-coverage hits first, or `"all"` requiring every term in the same passage without silent fallback) and returns bounded `navigation` outlines on zero-hit queries while keeping `wiki/INDEX.md` out of passage `items`. Library source operations require a successful earlier wiki tool result logged in the same session, library and turn; an unavailable wiki must be logged before the separate source call. Receipt validation accepts authoritative JSON inside the standard external-data safety fence while retaining session, turn, library and originating-call checks. Wiki reads remain unverified summaries. Source results identify the indexed source revision and the returned passage offsets. Lookup paginates before returning text, never clips a delivered range a second time, returns `neighbors` on linked wiki pages, and accepts `term="INDEX"` to inspect the library directory and published outlines. Experimental tools are omitted from the official tool catalog; `terms[]` and `term` accept names rather than sentences.
 
 #### Token effect
 

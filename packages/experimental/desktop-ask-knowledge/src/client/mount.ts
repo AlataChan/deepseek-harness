@@ -264,6 +264,7 @@ function remotesOf(ctx: ClientContext): LibrarySettingsRemotes & LibraryPickerRe
     resumeExtraction: item => documentAction(ctx, item, 'resume'),
     cancelProcessing: item => documentAction(ctx, item, 'cancel'),
     approveBudget: item => documentAction(ctx, item, 'approve'),
+    deleteDocument: item => documentAction(ctx, item, 'delete'),
   }
   return remotes
 }

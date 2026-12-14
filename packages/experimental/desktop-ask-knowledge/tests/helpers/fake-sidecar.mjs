@@ -338,24 +338,53 @@ switch (request.command) {
     break
   }
   case 'retrieve-bundle': {
+    if ('query' in request && 'terms' in request) {
+      fail('pass either query or terms, not both')
+      break
+    }
+    if ('query' in request && 'match' in request) {
+      fail('match requires terms')
+      break
+    }
+    if ('query' in request) {
+      if (typeof request.query !== 'string' || request.query.trim() === '') {
+        fail('query must be a non-empty string')
+        break
+      }
+    }
+    if ('terms' in request) {
+      if (
+        !Array.isArray(request.terms)
+        || request.terms.length === 0
+        || !request.terms.every(t => typeof t === 'string' && t.trim() !== '')
+      ) {
+        fail('terms must be a non-empty list of non-empty strings')
+        break
+      }
+    }
+    if ('match' in request && request.match !== 'all' && request.match !== 'any') {
+      fail(`invalid match mode: ${String(request.match)}`)
+      break
+    }
     if (process.env.ASK_KNOWLEDGE_FAKE_RETRIEVE_JSON) {
       ok(JSON.parse(process.env.ASK_KNOWLEDGE_FAKE_RETRIEVE_JSON))
       break
     }
-    const query = String(request.query ?? '')
-    if (query.includes('报销') || query.includes('党的纪律处分条例')) {
-      ok({
-        items: [{
-          path: query.includes('党') ? 'wiki/党的纪律处分条例.md' : 'wiki/报销.md',
-          title: query.includes('党') ? '党的纪律处分条例' : '报销',
-          reason: 'title_match',
-          kind: 'raw',
-          text: query.includes('党') ? '党的纪律处分条例正文。' : '报销流程正文。',
-        }],
-      })
-      break
-    }
-    ok({ items: [] })
+    const termList = Array.isArray(request.terms)
+      ? request.terms
+      : (typeof request.query === 'string' ? [request.query] : [])
+    const matchMode = request.match ?? (Array.isArray(request.terms) ? 'all' : 'any')
+    const catalog = [
+      { path: 'wiki/报销.md', title: '报销', reason: 'title_match', kind: 'raw', text: '报销流程正文。' },
+      { path: 'wiki/党的纪律处分条例.md', title: '党的纪律处分条例', reason: 'title_match', kind: 'raw', text: '党的纪律处分条例正文。' },
+    ]
+    const matched = catalog.filter((entry) => {
+      const hay = `${entry.title}\n${entry.text}`
+      return matchMode === 'all'
+        ? termList.length > 0 && termList.every(term => hay.includes(term))
+        : termList.some(term => hay.includes(term))
+    })
+    ok({ items: matched })
     break
   }
   case 'lookup': {
@@ -375,7 +404,25 @@ switch (request.command) {
       ok(JSON.parse(process.env.ASK_KNOWLEDGE_FAKE_PASSAGE_SEARCH_JSON))
       break
     }
-    const queries = request.queries || (request.query ? [request.query] : [])
+    let queries = []
+    if ('queries' in request) {
+      if (!Array.isArray(request.queries) || !request.queries.every(q => typeof q === 'string')) {
+        fail('queries must be a list of strings')
+        break
+      }
+      queries = request.queries
+    } else if ('query' in request) {
+      if (typeof request.query !== 'string') {
+        fail('query must be a string')
+        break
+      }
+      queries = [request.query]
+    }
+    if ('match' in request && request.match !== 'all' && request.match !== 'any') {
+      fail(`invalid match mode: ${String(request.match)}`)
+      break
+    }
+    const match = request.match ?? 'any'
     const fold = value => value.normalize('NFKC').toLocaleLowerCase()
     const items = []
     for (const folder of ['raw', 'wiki']) {
@@ -383,20 +430,24 @@ switch (request.command) {
       let names = []
       try { names = readdirSync(dir) } catch {}
       for (const name of names.sort()) {
-        if (!name.endsWith('.md') || ['INDEX.md', 'LOG.md'].includes(name)) continue
+        if (!name.endsWith('.md') || ['INDEX.MD', 'LOG.MD'].includes(name.toUpperCase())) continue
         const file = join(dir, name)
         if (lstatSync(file).isSymbolicLink() || !lstatSync(file).isFile()) continue
         const text = readFileSync(file, 'utf8')
-        if (!queries.some(query => fold(text).includes(fold(query)))) continue
+        const folded = fold(text)
+        const hits = queries.filter(query => folded.includes(fold(query))).length
+        if (match === 'all' ? hits !== queries.length : hits === 0) continue
         const path = `${folder}/${name}`
         if (request.documentFilter && request.documentFilter !== path) continue
         items.push({ path, title: basename(name, '.md'),
           passageId: createHash('sha256').update(path).digest('hex'),
-          kind: folder === 'raw' ? 'raw_passage' : 'concept', text, score: 100 })
+          kind: folder === 'raw' ? 'raw_passage' : 'concept', text, score: 100 * hits, _hits: hits })
       }
     }
-    ok({ items: items.slice(0, request.limit ?? 12), cursor: null, total_matches: items.length,
-      generation_id: createHash('sha256').update(JSON.stringify(items)).digest('hex'), warnings: [] })
+    items.sort((a, b) => (b._hits - a._hits) || (b.score - a.score) || a.path.localeCompare(b.path) || a.passageId.localeCompare(b.passageId))
+    const cleaned = items.slice(0, request.limit ?? 12).map(({ _hits: _unused, ...rest }) => rest)
+    ok({ items: cleaned, cursor: null, total_matches: items.length,
+      generation_id: createHash('sha256').update(JSON.stringify(cleaned)).digest('hex'), match, warnings: [] })
     break
   }
   case 'index-vault':
@@ -567,6 +618,21 @@ switch (request.command) {
   case 'cancel-library-jobs':
     ok({ cancelledCount: 0 })
     break
+  case 'delete-document':
+  case 'document-action': {
+    if (request.command === 'delete-document' || request.action === 'delete') {
+      const docFile = join(request.vault, '.octopus-kb', 'fake-docs.json')
+      let store = { docs: [], revs: {} }
+      try { store = JSON.parse(readFileSync(docFile, 'utf8')) } catch {}
+      store.docs = store.docs.filter(d => d.id !== request.documentId)
+      await mkdir(join(request.vault, '.octopus-kb'), { recursive: true })
+      await writeFile(docFile, JSON.stringify(store), 'utf8')
+      ok({ documentId: request.documentId, status: 'deleted', impactedWikiPages: [] })
+      break
+    }
+    ok({ documentId: request.documentId, status: request.action ?? 'ok' })
+    break
+  }
   default:
     fail(`unknown command: ${request.command}`)
 }
