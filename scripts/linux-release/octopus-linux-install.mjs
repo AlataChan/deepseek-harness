@@ -88,6 +88,15 @@ function envLine(key, value) {
 }
 
 /**
+ * Escape a literal string for safe single-quoted POSIX shell interpolation.
+ * @param {string} value - Literal shell argument.
+ * @returns {string} Single-quoted POSIX shell literal.
+ */
+function shellQuote(value) {
+  return `'${value.replaceAll("'", "'\\''")}'`
+}
+
+/**
  * Write an executable POSIX shell wrapper pointing at the embedded Node 24 binary.
  * @param {string} targetPath - Destination wrapper path.
  * @param {string} targetScript - Target JS/MJS entrypoint under `/opt/octopus/current`.
@@ -97,6 +106,39 @@ async function writeNodeWrapper(targetPath, targetScript, installRoot) {
   await fs.mkdir(dirname(targetPath), { recursive: true })
   const tmpPath = `${targetPath}.tmp-${process.pid}`
   const body = `#!/bin/sh\nexec "${installRoot}/current/bin/node" "${targetScript}" "$@"\n`
+  await fs.writeFile(tmpPath, body, { mode: 0o755 })
+  await fs.chmod(tmpPath, 0o755)
+  await fs.rename(tmpPath, targetPath)
+}
+
+/**
+ * Write the `/opt/octopus/bin/octopus-store-recovery` wrapper so it uses `/opt/octopus/current`
+ * when current ships the recovery tool, and falls back to `pinnedReleaseDir` after an operator
+ * switches `/opt/octopus/current` back to a legacy v4 release that predates `octopus-store-recovery.mjs`.
+ * @param {string} targetPath - Destination wrapper path (`/opt/octopus/bin/octopus-store-recovery`).
+ * @param {string} installRoot - Base install root (default `/opt/octopus`).
+ * @param {string} pinnedReleaseDir - Immutable versioned release directory containing embedded Node and `octopus-store-recovery.mjs`.
+ */
+async function writeRecoveryWrapper(targetPath, installRoot, pinnedReleaseDir) {
+  await fs.mkdir(dirname(targetPath), { recursive: true })
+  const tmpPath = `${targetPath}.tmp-${process.pid}`
+  const curNode = shellQuote(`${installRoot}/current/bin/node`)
+  const curScript = shellQuote(`${installRoot}/current/scripts/octopus-store-recovery.mjs`)
+  const pinNode = shellQuote(`${pinnedReleaseDir}/bin/node`)
+  const pinScript = shellQuote(`${pinnedReleaseDir}/scripts/octopus-store-recovery.mjs`)
+  const body = [
+    '#!/bin/sh',
+    'set -eu',
+    `if [ -x ${curNode} ] && [ -f ${curScript} ]; then`,
+    `  exec ${curNode} ${curScript} "$@"`,
+    'fi',
+    `if [ -x ${pinNode} ] && [ -f ${pinScript} ]; then`,
+    `  exec ${pinNode} ${pinScript} "$@"`,
+    'fi',
+    `printf '%s\\n' '{"ok":false,"code":"RECOVERY_RUNTIME_MISSING","message":"Neither /opt/octopus/current nor the pinned recovery release contains octopus-store-recovery.mjs"}' >&2`,
+    'exit 1',
+    '',
+  ].join('\n')
   await fs.writeFile(tmpPath, body, { mode: 0o755 })
   await fs.chmod(tmpPath, 0o755)
   await fs.rename(tmpPath, targetPath)
@@ -434,11 +476,14 @@ async function switchInstalledRelease(releaseDir, moveRelease) {
   const recoveryHelper = join(installRoot, 'bin/octopus-store-recovery')
   const hadHelper = existsSync(helper)
   const hadRecoveryHelper = existsSync(recoveryHelper)
+  const previousRecoveryHelper = hadRecoveryHelper ? await fs.readFile(recoveryHelper) : null
+  let recoveryHelperUpdated = false
   const tenantUser = `dsh-im-${slug}`
   const tenantOwner = `${tenantUser}:${tenantUser}`
   const tenantBase = `/var/lib/dsh-im/${slug}`
   const tenantProfileDir = join(tenantBase, 'home/profiles/tenant-a-resident')
   const residentSqlite = join(tenantBase, 'state/tenant-runtime.sqlite')
+  const ingressSqlite = '/var/lib/dsh-im/ingress/state/ingress-routes.sqlite'
   const ingressEnvPath = '/etc/dsh-im/ingress.env'
   const ingressProfileDir = '/var/lib/dsh-im/ingress/home/profiles/im-ingress'
   const hasIngressEnv = existsSync(ingressEnvPath)
@@ -550,7 +595,8 @@ async function switchInstalledRelease(releaseDir, moveRelease) {
     await atomicSymlink(stage, current)
     switched = true
     if (!hadHelper) await writeNodeWrapper(helper, join(current, 'scripts/octopus-first-admin.mjs'), installRoot)
-    if (!hadRecoveryHelper) await writeNodeWrapper(recoveryHelper, join(current, 'scripts/octopus-store-recovery.mjs'), installRoot)
+    await writeRecoveryWrapper(recoveryHelper, installRoot, stage)
+    recoveryHelperUpdated = true
     restoreRouteConfig = await reconcileStandaloneRoute(unit, '/etc/dsh-im', slug)
     if (restoreRouteConfig) runCmd('systemctl', ['daemon-reload'])
     runCmd('systemctl', ['restart', unit])
@@ -584,7 +630,7 @@ async function switchInstalledRelease(releaseDir, moveRelease) {
       }
       if (sqliteVersionChanged && sqliteBackupDir !== null && sqlitePreviousVersion !== null && existsSync(stageNode) && existsSync(stageRecoveryScript)) {
         try {
-          runStoreRecoveryJson(stageNode, stageRecoveryScript, [
+          const rollbackArgs = [
             'recover-rollback',
             '--backup-dir', sqliteBackupDir,
             '--newer-sqlite', residentSqlite,
@@ -593,7 +639,12 @@ async function switchInstalledRelease(releaseDir, moveRelease) {
             '--owner', tenantOwner,
             '--require-stopped-unit', unit,
             '--release-dir', stage,
-          ])
+            '--skip-host-reconcile',
+          ]
+          if (existsSync(ingressSqlite)) {
+            rollbackArgs.push('--ingress-sqlite', ingressSqlite, '--ingress-owner', 'dsh-im-ingress:dsh-im-ingress')
+          }
+          runStoreRecoveryJson(stageNode, stageRecoveryScript, rollbackArgs)
         } catch {
           // Leave verified backup intact on disk for explicit operator recovery if rollback restore fails.
         }
@@ -601,12 +652,26 @@ async function switchInstalledRelease(releaseDir, moveRelease) {
       if (switched) {
         await atomicSymlink(previous, current)
         if (!hadHelper) await fs.rm(helper, { force: true })
-        if (!hadRecoveryHelper) await fs.rm(recoveryHelper, { force: true })
+      }
+      if (recoveryHelperUpdated) {
+        if (previousRecoveryHelper !== null) {
+          const tmpRestore = `${recoveryHelper}.restore-${process.pid}`
+          await fs.writeFile(tmpRestore, previousRecoveryHelper, { mode: 0o755 })
+          await fs.chmod(tmpRestore, 0o755)
+          await fs.rename(tmpRestore, recoveryHelper)
+        } else {
+          await fs.rm(recoveryHelper, { force: true })
+        }
       }
       if (servicesStopped || switched) {
         runCmd('systemctl', ['restart', unit], true)
         if (hasIngressEnv || wasIngressActive) {
           runCmd('systemctl', ['restart', 'dsh-im-ingress.service'], true)
+        }
+        try {
+          await waitForResident(unit, '/etc/dsh-im', tenantId, slug, previous)
+        } catch {
+          // Preserve the original cutover failure if the previous release also cannot reach readiness.
         }
       }
     } finally {
@@ -703,10 +768,10 @@ async function main() {
     `${installRoot}/current/scripts/octopus-first-admin.mjs`,
     installRoot,
   )
-  await writeNodeWrapper(
+  await writeRecoveryWrapper(
     join(installRoot, 'bin/octopus-store-recovery'),
-    `${installRoot}/current/scripts/octopus-store-recovery.mjs`,
     installRoot,
+    targetReleaseDir,
   )
 
   // 2. Ensure dedicated Linux service accounts & admin control group exist idempotently.

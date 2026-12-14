@@ -7198,7 +7198,7 @@ export class CloudDeploymentStore implements AdminControlHandler {
    * @param deliveryKey - Canonical ingress delivery key.
    * @param reasonCode - Closed denial/suppression reason code.
    */
-  suppressPinnedDeliveryAfterWebRevocation(deliveryKey: string, reasonCode = 'CAPABILITY_DISABLED'): Promise<void> {
+  suppressPinnedDeliveryAfterWebRevocation(deliveryKey: string, reasonCode: string = 'CAPABILITY_DISABLED'): Promise<void> {
     return this.mutate(async () => {
       const pin = this.pinnedDeliveries.get(deliveryKey)
       if (pin !== undefined && pin.webCapabilityRevoked !== true) {

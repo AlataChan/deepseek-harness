@@ -1,7 +1,7 @@
 /**
  * Verified pre-upgrade SQLite store backup, successor-format unit upgrade stamping,
  * and fail-closed explicit operator binary-rollback recovery preserving all acknowledged
- * revocations and reporting newer records requiring reconciliation.
+ * revocations and projecting legacy-enforced fail-closed state across tenant and ingress stores.
  *
  * @module @deepseek-ai/dsh-experimental-im-feishu/store-recovery
  */
@@ -14,8 +14,30 @@ import { z } from 'zod'
 import {
   CLOUD_DEPLOYMENT_DOMAIN_NAME,
   CLOUD_DEPLOYMENT_SCHEMA_VERSION,
+  type BoundFeishuGroupRoute,
 } from './cloud-deployment-store.ts'
-import { capabilityDisableStateSchema, type CapabilityDisableState } from './cloud-release.ts'
+import {
+  capabilityDisableStateSchema,
+  type CapabilityDisableState,
+  type CloudReleaseManifest,
+} from './cloud-release.ts'
+import {
+  INGRESS_DEPLOYMENT_ROUTE_DOMAIN_NAME,
+  INGRESS_DEPLOYMENT_ROUTE_SCHEMA_VERSION,
+  ingressPreparedRequestSchema,
+  ingressTenantRouteStateSchema,
+  type IngressGenerationSnapshot,
+  type IngressTenantRouteState,
+} from './ingress-route-state.ts'
+import { TENANT_RECEIPT_DOMAIN_NAME } from './storage.ts'
+
+const REVOKED_TOMBSTONE_TENANT_ID = '__revoked_before_binary_rollback__'
+const REVOKED_TOMBSTONE_PROJECT_CODE = '__revoked__'
+const REVOKED_TOMBSTONE_SNAPSHOT_VERSION = 'revoked-before-binary-rollback'
+const REVOKED_TOMBSTONE_SNAPSHOT_PATH = '/nonexistent/revoked-before-binary-rollback'
+const REVOKED_TOMBSTONE_MANIFEST_VERSION = 999_999
+const REVOKED_TOMBSTONE_PROTOCOL_VERSION = 999_999
+const SHA256_HEX_RE = /^[0-9a-f]{64}$/
 
 /** Validated manifest written beside each verified pre-upgrade SQLite backup. */
 export const storeBackupManifestSchema = z.object({
@@ -24,7 +46,7 @@ export const storeBackupManifestSchema = z.object({
   schemaVersion: z.number().int().nonnegative(),
   sourcePath: z.string().min(1),
   backupFileName: z.string().min(1),
-  sha256: z.string().regex(/^[0-9a-f]{64}$/),
+  sha256: z.string().regex(SHA256_HEX_RE),
   bytes: z.number().int().positive(),
   createdAt: z.iso.datetime(),
 }).strict()
@@ -45,7 +67,8 @@ export class StoreRecoveryError extends Error {
       | 'BACKUP_VERSION_INCOMPATIBLE'
       | 'STORE_MISSING'
       | 'STORE_INVALID'
-      | 'STORE_VERSION_NEWER',
+      | 'STORE_VERSION_NEWER'
+      | 'ROLLBACK_PROJECTION_UNSAFE',
     message: string,
   ) {
     super(message)
@@ -64,6 +87,9 @@ export interface PreservedRevocationsSummary {
   readonly revokedParticipantGrantIds: readonly string[]
   readonly revokedAdminTokenIds: readonly string[]
   readonly disabledRouteIds: readonly string[]
+  readonly withdrawnSharedEmployeeIds: readonly string[]
+  readonly suppressedPinnedDeliveryKeys: readonly string[]
+  readonly purgedGenerationNumbers: readonly number[]
 }
 
 /** Newer records created after the pre-upgrade backup that require explicit operator reconciliation. */
@@ -75,6 +101,21 @@ export interface RollbackReconciliationReport {
   readonly newerWebDispatchAuditCount: number
 }
 
+/** Summary of atomic ingress route store reconciliation performed during binary rollback. */
+export interface IngressRollbackReconciliationSummary {
+  readonly ingressSqlitePath: string
+  readonly backupDir: string
+  readonly backupSha256: string
+  readonly tenantId: string | null
+  readonly updated: boolean
+  readonly activeRevisionId: string | null
+  readonly activeGeneration: number | null
+  readonly activeIngressEnabled: boolean | null
+  readonly purgedGenerations: readonly number[]
+  readonly purgedInFlightDeliveryKeys: readonly string[]
+  readonly removedPreparedRequestIds: readonly string[]
+}
+
 /** Complete receipt returned by {@link recoverStoreForBinaryRollback}. */
 export interface BinaryRollbackRecoveryResult {
   readonly restoredSqlitePath: string
@@ -84,6 +125,7 @@ export interface BinaryRollbackRecoveryResult {
   readonly carryForwardLedgerSha256: string
   readonly preservedRevocations: PreservedRevocationsSummary
   readonly reconciliation: RollbackReconciliationReport
+  readonly ingressReconciliation?: IngressRollbackReconciliationSummary | undefined
 }
 
 async function sha256File(path: string): Promise<{ readonly sha256: string; readonly bytes: number }> {
@@ -174,6 +216,111 @@ function ensureDomainTable(db: DatabaseSync, domainName: string, table: string):
   return physical
 }
 
+function tableExists(db: DatabaseSync, domainName: string, table: string): boolean {
+  const physical = `u_${domainName}_${table}`
+  const exists = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?").get(physical) as
+    | { readonly name: string }
+    | undefined
+  return exists !== undefined
+}
+
+function buildFailClosedV4Manifest(tenantId: string, projectCode: string): CloudReleaseManifest {
+  return {
+    manifestVersion: REVOKED_TOMBSTONE_MANIFEST_VERSION,
+    protocolVersion: REVOKED_TOMBSTONE_PROTOCOL_VERSION,
+    tenantId,
+    projectCode,
+    guidelinesFile: '',
+    sourceKind: 'employee',
+    dispatchTarget: {
+      kind: 'agent',
+      assistantId: 'revoked-before-binary-rollback',
+    },
+    target: {
+      id: 'revoked-before-binary-rollback',
+      name: 'Revoked Before Binary Rollback',
+      sourceRevision: 1,
+    },
+    seats: [{
+      seatId: 'lead',
+      sourceProfileId: 'revoked-before-binary-rollback',
+      role: 'lead',
+      name: 'Revoked',
+      responsibility: 'Revoked before binary rollback',
+      prompt: '',
+      modelRoute: {
+        provider: 'revoked',
+        model: 'revoked',
+      },
+      modelCredentialRef: '',
+      requiredTools: [],
+      requiredSkills: [],
+    }],
+    files: [],
+    desiredAudience: {
+      dmMode: 'disabled',
+      groupReadable: false,
+      groupDeliveryPolicy: 'dm_only',
+      approvers: [],
+      readers: [],
+    },
+  }
+}
+
+function stripV5FieldsFromPublicationRequest(record: Record<string, unknown>): Record<string, unknown> {
+  const out: Record<string, unknown> = { ...record }
+  if (typeof out.diffSummary === 'object' && out.diffSummary !== null && !Array.isArray(out.diffSummary)) {
+    const diffCopy = { ...(out.diffSummary as Record<string, unknown>) }
+    delete diffCopy.capabilityDiffs
+    out.diffSummary = diffCopy
+  }
+  if (typeof out.decision === 'object' && out.decision !== null && !Array.isArray(out.decision)) {
+    const decCopy = { ...(out.decision as Record<string, unknown>) }
+    delete decCopy.approvedAtSeq
+    out.decision = decCopy
+  }
+  return out
+}
+
+function extractManifestWebToolsAndEmployeeId(rev: Record<string, unknown>): {
+  readonly employeeId: string | null
+  readonly grantedWebTools: readonly ('web_search' | 'web_fetch')[]
+} {
+  const manifest = rev.manifest
+  if (typeof manifest !== 'object' || manifest === null || Array.isArray(manifest)) {
+    return { employeeId: null, grantedWebTools: [] }
+  }
+  const m = manifest as Record<string, unknown>
+  const target = typeof m.target === 'object' && m.target !== null && !Array.isArray(m.target)
+    ? m.target as Record<string, unknown>
+    : null
+  const employeeId = typeof target?.id === 'string' && target.id.length > 0 ? target.id : null
+  const seats = Array.isArray(m.seats) ? m.seats : []
+  const tools = new Set<'web_search' | 'web_fetch'>()
+  for (const seat of seats) {
+    if (typeof seat !== 'object' || seat === null || Array.isArray(seat)) continue
+    const s = seat as Record<string, unknown>
+    if (Array.isArray(s.requiredTools)) {
+      const rawTools: readonly unknown[] = s.requiredTools
+      for (const tool of rawTools) {
+        if (tool === 'web_search' || tool === 'web_fetch') tools.add(tool)
+      }
+    }
+    if (typeof s.webGrants === 'object' && s.webGrants !== null && !Array.isArray(s.webGrants)) {
+      const grants = s.webGrants as Record<string, unknown>
+      for (const audienceKey of ['private', 'group'] as const) {
+        const aud = grants[audienceKey]
+        if (typeof aud === 'object' && aud !== null && !Array.isArray(aud)) {
+          const audObj = aud as Record<string, unknown>
+          if (audObj.search === true) tools.add('web_search')
+          if (audObj.fetch === true) tools.add('web_fetch')
+        }
+      }
+    }
+  }
+  return { employeeId, grantedWebTools: [...tools] }
+}
+
 const carryForwardLedgerSchema = z.object({
   version: z.literal(1),
   domain: z.string().min(1),
@@ -181,6 +328,7 @@ const carryForwardLedgerSchema = z.object({
     highestAuthorizationSeq: z.number().int().nonnegative(),
     capabilityDisables: z.array(capabilityDisableStateSchema),
     revokedRevisionIds: z.array(z.string().min(1)),
+    withdrawnSharedEmployeeIds: z.array(z.string().min(1)).optional(),
   }),
 })
 
@@ -204,7 +352,12 @@ async function reapplyCarryForwardLedgerOnUpgrade(
     return
   }
   if (!parsed.success || parsed.data.domain !== domainName) return
-  const { highestAuthorizationSeq, capabilityDisables, revokedRevisionIds } = parsed.data.preservedRevocations
+  const {
+    highestAuthorizationSeq,
+    capabilityDisables,
+    revokedRevisionIds,
+    withdrawnSharedEmployeeIds = [],
+  } = parsed.data.preservedRevocations
   if (highestAuthorizationSeq > 0) {
     const authPhysical = ensureDomainTable(db, domainName, 'capability_auth_state')
     const existingRow = db.prepare(`SELECT value FROM "${authPhysical}" WHERE key = 'current'`).get() as
@@ -282,6 +435,18 @@ async function reapplyCarryForwardLedgerOnUpgrade(
       }
     }
   }
+  if (withdrawnSharedEmployeeIds.length > 0) {
+    const existingShared = readTableEntries(db, domainName, 'shared_employees')
+    for (const empId of withdrawnSharedEmployeeIds) {
+      const existing = existingShared.get(empId)
+      if (existing !== undefined && existing.withdrawn !== true) {
+        upsertTableRowIfExists(db, domainName, 'shared_employees', empId, {
+          ...existing,
+          withdrawn: true,
+        })
+      }
+    }
+  }
 }
 
 function readTableEntries(db: DatabaseSync, domainName: string, table: string): Map<string, Record<string, unknown>> {
@@ -302,7 +467,65 @@ function readTableEntries(db: DatabaseSync, domainName: string, table: string): 
         out.set(row.key, parsed as Record<string, unknown>)
       }
     } catch {
-      // Skip unparseable rows during read-only inspection.
+      // Skip unparseable rows during non-strict inspection.
+    }
+  }
+  return out
+}
+
+function readTableEntriesStrict(
+  db: DatabaseSync,
+  domainName: string,
+  table: string,
+  label: string,
+): Map<string, Record<string, unknown>> {
+  const physical = `u_${domainName}_${table}`
+  const exists = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?").get(physical) as
+    | { readonly name: string }
+    | undefined
+  const out = new Map<string, Record<string, unknown>>()
+  if (exists === undefined) return out
+  const rows = db.prepare(`SELECT key, value FROM "${physical}"`).all() as Array<{
+    readonly key: string
+    readonly value: string
+  }>
+  for (const row of rows) {
+    let parsed: unknown
+    try {
+      parsed = JSON.parse(row.value)
+    } catch {
+      throw new StoreRecoveryError(
+        'STORE_INVALID',
+        `${label} table '${physical}' contains malformed JSON at key '${row.key}'`,
+      )
+    }
+    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+      throw new StoreRecoveryError(
+        'STORE_INVALID',
+        `${label} table '${physical}' expected a JSON object at key '${row.key}'`,
+      )
+    }
+    out.set(row.key, parsed as Record<string, unknown>)
+  }
+  return out
+}
+
+function readTableRawJson(db: DatabaseSync, domainName: string, table: string): Map<string, unknown> {
+  const physical = `u_${domainName}_${table}`
+  const exists = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?").get(physical) as
+    | { readonly name: string }
+    | undefined
+  const out = new Map<string, unknown>()
+  if (exists === undefined) return out
+  const rows = db.prepare(`SELECT key, value FROM "${physical}"`).all() as Array<{
+    readonly key: string
+    readonly value: string
+  }>
+  for (const row of rows) {
+    try {
+      out.set(row.key, JSON.parse(row.value))
+    } catch {
+      // Ignore corrupt primitive setting rows during best-effort lookup.
     }
   }
   return out
@@ -313,7 +536,7 @@ function upsertTableRowIfExists(
   domainName: string,
   table: string,
   key: string,
-  value: Record<string, unknown>,
+  value: unknown,
 ): boolean {
   const physical = `u_${domainName}_${table}`
   const exists = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?").get(physical) as
@@ -323,6 +546,21 @@ function upsertTableRowIfExists(
   db.prepare(`INSERT INTO "${physical}" (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`)
     .run(key, JSON.stringify(value))
   return true
+}
+
+function deleteTableRowIfExists(
+  db: DatabaseSync,
+  domainName: string,
+  table: string,
+  key: string,
+): boolean {
+  const physical = `u_${domainName}_${table}`
+  const exists = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?").get(physical) as
+    | { readonly name: string }
+    | undefined
+  if (exists === undefined) return false
+  const result = db.prepare(`DELETE FROM "${physical}" WHERE key = ?`).run(key)
+  return Number(result.changes) > 0
 }
 
 /**
@@ -511,14 +749,56 @@ export async function ensureCloudDeploymentStoreUpgraded(options: {
   }
 }
 
+function highestGenerationInState(
+  backupActive: Record<string, unknown> | undefined,
+  backupGens: Map<string, Record<string, unknown>>,
+  newerGens: Map<string, Record<string, unknown>>,
+  ingressRoute: IngressTenantRouteState | undefined,
+): number {
+  let maxGen = 0
+  const bump = (value: unknown): void => {
+    if (typeof value === 'number' && Number.isInteger(value) && value > maxGen) {
+      maxGen = value
+    }
+  }
+  bump(backupActive?.generation)
+  bump(backupActive?.previousGeneration)
+  for (const gen of backupGens.values()) bump(gen.generation)
+  for (const gen of newerGens.values()) bump(gen.generation)
+  if (ingressRoute !== undefined) {
+    bump(ingressRoute.activeGeneration)
+    bump(ingressRoute.previousGeneration)
+    for (const snap of Object.values(ingressRoute.retainedGenerations)) {
+      bump(snap.generation)
+    }
+  }
+  return maxGen
+}
+
+function latestRetainedNonActive(
+  retained: Readonly<Record<string, IngressGenerationSnapshot>>,
+  activeGeneration: number,
+): IngressGenerationSnapshot | null {
+  let latest: IngressGenerationSnapshot | null = null
+  for (const snap of Object.values(retained)) {
+    if (snap.generation === activeGeneration) continue
+    if (latest === null || snap.generation > latest.generation) {
+      latest = snap
+    }
+  }
+  return latest
+}
+
 /**
  * Explicit operator binary-rollback recovery. Verifies the pre-upgrade SQLite backup's
  * SHA-256 digest and schema compatibility, extracts ALL acknowledged revocations and newer
- * records from the successor-format store (read-only), restores the verified backup with
- * schema-compatible revocations re-applied, writes a digest-verified carry-forward ledger
- * for successor-only revocations, and reports all newer records requiring reconciliation.
+ * records from the successor-format store (read-only), enforces legacy-readable fail-closed
+ * state over tenant revisions, generations, active pointer, bound routes, pinned outbox
+ * deliveries, shared employees, publication requests, and optional ingress route storage,
+ * fails closed without mutating outputs if any state cannot be safely projected, and writes
+ * a digest-verified carry-forward ledger for subsequent re-upgrades.
  *
- * @param options - Backup directory, successor-format SQLite path, restored output path, and target binary schema version.
+ * @param options - Backup directory, successor-format SQLite path, output path, target schema version, and optional ingress path.
  * @returns Complete verified recovery and reconciliation receipt.
  */
 export async function recoverStoreForBinaryRollback(options: {
@@ -527,6 +807,7 @@ export async function recoverStoreForBinaryRollback(options: {
   readonly outputSqlitePath: string
   readonly targetSchemaVersion: number
   readonly domainName?: string | undefined
+  readonly ingressSqlitePath?: string | undefined
 }): Promise<BinaryRollbackRecoveryResult> {
   const domainName = options.domainName ?? CLOUD_DEPLOYMENT_DOMAIN_NAME
   const manifestPath = join(options.backupDir, 'backup-manifest.json')
@@ -536,7 +817,13 @@ export async function recoverStoreForBinaryRollback(options: {
   } catch {
     throw new StoreRecoveryError('BACKUP_MISSING', `Verified backup manifest not found at '${manifestPath}'`)
   }
-  const parsedManifest = storeBackupManifestSchema.safeParse(JSON.parse(manifestRaw))
+  let manifestJson: unknown
+  try {
+    manifestJson = JSON.parse(manifestRaw)
+  } catch {
+    throw new StoreRecoveryError('BACKUP_INTEGRITY_FAILED', 'Backup manifest is not valid JSON')
+  }
+  const parsedManifest = storeBackupManifestSchema.safeParse(manifestJson)
   if (!parsedManifest.success) {
     throw new StoreRecoveryError('BACKUP_INTEGRITY_FAILED', 'Backup manifest failed schema verification')
   }
@@ -553,6 +840,9 @@ export async function recoverStoreForBinaryRollback(options: {
   const sqliteBackupPath = join(options.backupDir, manifest.backupFileName)
   await assertRegularNonSymlinkFile(sqliteBackupPath, 'BACKUP_MISSING')
   await assertRegularNonSymlinkFile(options.newerSqlitePath, 'STORE_MISSING')
+  if (options.ingressSqlitePath !== undefined) {
+    await assertRegularNonSymlinkFile(options.ingressSqlitePath, 'STORE_MISSING')
+  }
   let actualHash: { readonly sha256: string; readonly bytes: number }
   try {
     actualHash = await sha256File(sqliteBackupPath)
@@ -563,7 +853,7 @@ export async function recoverStoreForBinaryRollback(options: {
     throw new StoreRecoveryError('BACKUP_INTEGRITY_FAILED', 'Pre-upgrade backup SHA-256 digest or size mismatch')
   }
 
-  // Inspect backup and newer successor-format store read-only.
+  // Inspect backup, newer successor-format store, and optional ingress route store read-only.
   const backupDb = new DatabaseSync(sqliteBackupPath, { readOnly: true })
   const newerDb = new DatabaseSync(options.newerSqlitePath, { readOnly: true })
   let backupRevisions: Map<string, Record<string, unknown>>
@@ -572,9 +862,13 @@ export async function recoverStoreForBinaryRollback(options: {
   let backupActiveState: Map<string, Record<string, unknown>>
   let backupGenerations: Map<string, Record<string, unknown>>
   let backupRoutes: Map<string, Record<string, unknown>>
+  let backupSharedEmployees: Map<string, Record<string, unknown>>
+  let backupSharedSettings: Map<string, unknown>
+  let backupReceipts: Map<string, Record<string, unknown>>
   let newerRevisions: Map<string, Record<string, unknown>>
   let newerRequests: Map<string, Record<string, unknown>>
   let newerDeliveries: Map<string, Record<string, unknown>>
+  let newerGenerations: Map<string, Record<string, unknown>>
   let newerDisables: Map<string, Record<string, unknown>>
   let newerAuthState: Map<string, Record<string, unknown>>
   let newerDevices: Map<string, Record<string, unknown>>
@@ -582,29 +876,37 @@ export async function recoverStoreForBinaryRollback(options: {
   let newerParticipants: Map<string, Record<string, unknown>>
   let newerAdminTokens: Map<string, Record<string, unknown>>
   let newerRoutes: Map<string, Record<string, unknown>>
+  let newerSharedEmployees: Map<string, Record<string, unknown>>
+  let newerSharedSettings: Map<string, unknown>
   let newerWebAudit: Map<string, Record<string, unknown>>
   try {
     const backupVersion = readUnitVersion(backupDb, domainName)
     if (backupVersion !== manifest.schemaVersion) {
       throw new StoreRecoveryError('BACKUP_INTEGRITY_FAILED', 'Backup SQLite unit version disagrees with manifest')
     }
-    backupRevisions = readTableEntries(backupDb, domainName, 'revisions')
-    backupRequests = readTableEntries(backupDb, domainName, 'publication_requests')
-    backupDeliveries = readTableEntries(backupDb, domainName, 'pinned_deliveries')
-    backupActiveState = readTableEntries(backupDb, domainName, 'active_state')
-    backupGenerations = readTableEntries(backupDb, domainName, 'generations')
-    backupRoutes = readTableEntries(backupDb, domainName, 'feishu_routes')
+    backupRevisions = readTableEntriesStrict(backupDb, domainName, 'revisions', 'Backup')
+    backupRequests = readTableEntriesStrict(backupDb, domainName, 'publication_requests', 'Backup')
+    backupDeliveries = readTableEntriesStrict(backupDb, domainName, 'pinned_deliveries', 'Backup')
+    backupActiveState = readTableEntriesStrict(backupDb, domainName, 'active_state', 'Backup')
+    backupGenerations = readTableEntriesStrict(backupDb, domainName, 'generations', 'Backup')
+    backupRoutes = readTableEntriesStrict(backupDb, domainName, 'feishu_routes', 'Backup')
+    backupSharedEmployees = readTableEntriesStrict(backupDb, domainName, 'shared_employees', 'Backup')
+    backupSharedSettings = readTableRawJson(backupDb, domainName, 'shared_settings')
+    backupReceipts = readTableEntries(backupDb, TENANT_RECEIPT_DOMAIN_NAME, 'receipts')
 
-    newerRevisions = readTableEntries(newerDb, domainName, 'revisions')
-    newerRequests = readTableEntries(newerDb, domainName, 'publication_requests')
-    newerDeliveries = readTableEntries(newerDb, domainName, 'pinned_deliveries')
+    newerRevisions = readTableEntriesStrict(newerDb, domainName, 'revisions', 'Newer store')
+    newerRequests = readTableEntriesStrict(newerDb, domainName, 'publication_requests', 'Newer store')
+    newerDeliveries = readTableEntriesStrict(newerDb, domainName, 'pinned_deliveries', 'Newer store')
+    newerGenerations = readTableEntriesStrict(newerDb, domainName, 'generations', 'Newer store')
     newerDisables = readTableEntries(newerDb, domainName, 'capability_disables')
     newerAuthState = readTableEntries(newerDb, domainName, 'capability_auth_state')
-    newerDevices = readTableEntries(newerDb, domainName, 'org_devices')
-    newerMembers = readTableEntries(newerDb, domainName, 'org_members')
-    newerParticipants = readTableEntries(newerDb, domainName, 'feishu_participants')
-    newerAdminTokens = readTableEntries(newerDb, domainName, 'admin_tokens')
-    newerRoutes = readTableEntries(newerDb, domainName, 'feishu_routes')
+    newerDevices = readTableEntriesStrict(newerDb, domainName, 'org_devices', 'Newer store')
+    newerMembers = readTableEntriesStrict(newerDb, domainName, 'org_members', 'Newer store')
+    newerParticipants = readTableEntriesStrict(newerDb, domainName, 'feishu_participants', 'Newer store')
+    newerAdminTokens = readTableEntriesStrict(newerDb, domainName, 'admin_tokens', 'Newer store')
+    newerRoutes = readTableEntriesStrict(newerDb, domainName, 'feishu_routes', 'Newer store')
+    newerSharedEmployees = readTableEntriesStrict(newerDb, domainName, 'shared_employees', 'Newer store')
+    newerSharedSettings = readTableRawJson(newerDb, domainName, 'shared_settings')
     newerWebAudit = readTableEntries(newerDb, domainName, 'web_dispatch_audit')
   } finally {
     backupDb.close()
@@ -639,7 +941,6 @@ export async function recoverStoreForBinaryRollback(options: {
 
   const revokedRevisionIds: string[] = []
   const revokedRevisionTimestamps = new Map<string, string>()
-  const appliedRevokedRevisionIds: string[] = []
   const newerRevisionIds: string[] = []
   for (const [key, rev] of newerRevisions) {
     if (rev.revokedAt !== undefined && rev.revokedAt !== null) {
@@ -648,6 +949,106 @@ export async function recoverStoreForBinaryRollback(options: {
     }
     if (!backupRevisions.has(key)) {
       newerRevisionIds.push(key)
+    }
+  }
+  const revokedRevisionSet = new Set(revokedRevisionIds)
+
+  // Fail closed before mutating any output if state cannot be safely projected to the target legacy version.
+  if (options.targetSchemaVersion < CLOUD_DEPLOYMENT_SCHEMA_VERSION) {
+    if (revokedRevisionSet.has('rev-0')) {
+      throw new StoreRecoveryError(
+        'ROLLBACK_PROJECTION_UNSAFE',
+        'Seed revision rev-0 is marked revoked and cannot be projected into legacy schema state; stay on v5 or re-initialize the tenant from a clean backup',
+      )
+    }
+    for (const [revId, backupRev] of backupRevisions) {
+      if (revokedRevisionSet.has(revId)) continue
+      const { employeeId, grantedWebTools } = extractManifestWebToolsAndEmployeeId(backupRev)
+      if (employeeId === null || grantedWebTools.length === 0) continue
+      for (const disable of capabilityDisables) {
+        if (disable.employeeId === employeeId && grantedWebTools.includes(disable.capability)) {
+          throw new StoreRecoveryError(
+            'ROLLBACK_PROJECTION_UNSAFE',
+            `Unrevoked backup revision '${revId}' grants '${disable.capability}' for employee '${employeeId}' which was disabled on v5 and cannot be enforced on schema v${options.targetSchemaVersion}; revoke '${revId}' on v5 before binary rollback or remain on v5`,
+          )
+        }
+      }
+    }
+    const backupActive = backupActiveState.get('current')
+    const hasPreUpgradeRevokedRevision = [...backupRevisions.keys()].some(key => revokedRevisionSet.has(key))
+    if (hasPreUpgradeRevokedRevision && backupActive === undefined) {
+      throw new StoreRecoveryError(
+        'ROLLBACK_PROJECTION_UNSAFE',
+        'Pre-upgrade backup is missing active_state while pre-upgrade revisions were revoked; inspect the verified backup before rolling back',
+      )
+    }
+    if (
+      backupActive !== undefined
+      && typeof backupActive.activeRevisionId === 'string'
+      && revokedRevisionSet.has(backupActive.activeRevisionId)
+      && !backupRevisions.has('rev-0')
+    ) {
+      throw new StoreRecoveryError(
+        'ROLLBACK_PROJECTION_UNSAFE',
+        `Active backup revision '${backupActive.activeRevisionId}' was revoked, but seed revision 'rev-0' is missing from the verified backup; stay on v5 or re-initialize before rolling back`,
+      )
+    }
+  }
+
+  // Pre-flight inspect and validate ingress-routes.sqlite when provided so any error fails closed cleanly.
+  const backupActiveCurrent = backupActiveState.get('current')
+  let tenantId: string | null = typeof backupActiveCurrent?.tenantId === 'string' && backupActiveCurrent.tenantId.length > 0
+    ? backupActiveCurrent.tenantId
+    : null
+  if (tenantId === null) {
+    for (const rev of backupRevisions.values()) {
+      if (typeof rev.tenantId === 'string' && rev.tenantId.length > 0 && rev.tenantId !== REVOKED_TOMBSTONE_TENANT_ID) {
+        tenantId = rev.tenantId
+        break
+      }
+    }
+  }
+
+  let existingIngressRoute: IngressTenantRouteState | undefined
+  const existingIngressPrepared = new Map<string, z.infer<typeof ingressPreparedRequestSchema>>()
+  if (options.ingressSqlitePath !== undefined) {
+    const ingressProbe = new DatabaseSync(options.ingressSqlitePath, { readOnly: true })
+    try {
+      const ingressVersion = readUnitVersion(ingressProbe, INGRESS_DEPLOYMENT_ROUTE_DOMAIN_NAME)
+      if (ingressVersion > INGRESS_DEPLOYMENT_ROUTE_SCHEMA_VERSION) {
+        throw new StoreRecoveryError(
+          'ROLLBACK_PROJECTION_UNSAFE',
+          `Ingress route SQLite unit '${INGRESS_DEPLOYMENT_ROUTE_DOMAIN_NAME}' is version ${ingressVersion}, newer than supported version ${INGRESS_DEPLOYMENT_ROUTE_SCHEMA_VERSION}`,
+        )
+      }
+      const rawRoutes = readTableEntriesStrict(ingressProbe, INGRESS_DEPLOYMENT_ROUTE_DOMAIN_NAME, 'active_routes', 'Ingress store')
+      if (tenantId !== null) {
+        const rawTenantRoute = rawRoutes.get(tenantId)
+        if (rawTenantRoute !== undefined) {
+          const parsedRoute = ingressTenantRouteStateSchema.safeParse(rawTenantRoute)
+          if (!parsedRoute.success) {
+            throw new StoreRecoveryError(
+              'ROLLBACK_PROJECTION_UNSAFE',
+              `Ingress active_routes entry for tenant '${tenantId}' failed schema validation and cannot be safely projected`,
+            )
+          }
+          existingIngressRoute = parsedRoute.data
+        }
+      }
+      const rawPrepared = readTableEntriesStrict(ingressProbe, INGRESS_DEPLOYMENT_ROUTE_DOMAIN_NAME, 'prepared_requests', 'Ingress store')
+      for (const [reqId, rawReq] of rawPrepared) {
+        if (tenantId !== null && rawReq.tenantId !== tenantId) continue
+        const parsedReq = ingressPreparedRequestSchema.safeParse(rawReq)
+        if (!parsedReq.success) {
+          throw new StoreRecoveryError(
+            'ROLLBACK_PROJECTION_UNSAFE',
+            `Ingress prepared_requests entry '${reqId}' failed schema validation and cannot be safely projected`,
+          )
+        }
+        existingIngressPrepared.set(reqId, parsedReq.data)
+      }
+    } finally {
+      ingressProbe.close()
     }
   }
 
@@ -700,7 +1101,7 @@ export async function recoverStoreForBinaryRollback(options: {
     }
   }
 
-  // Atomically restore the verified backup and re-apply all schema-compatible revocations.
+  // Validate output target path before creating staged temp outputs.
   try {
     const outStat = await lstat(options.outputSqlitePath)
     if (outStat.isSymbolicLink() || !outStat.isFile()) {
@@ -711,123 +1112,439 @@ export async function recoverStoreForBinaryRollback(options: {
     if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
   }
   await mkdir(dirname(options.outputSqlitePath), { recursive: true, mode: 0o700 })
+
+  const nowIso = new Date().toISOString()
+  const appliedRevokedRevisionIds: string[] = []
+  const withdrawnSharedEmployeeIds: string[] = []
+  const suppressedPinnedDeliveryKeys: string[] = []
+  const purgedGenerationNumbers: number[] = []
+
   const tempOutput = `${options.outputSqlitePath}.recover-${randomUUID()}`
-  await copyFile(sqliteBackupPath, tempOutput)
-  const restoredDb = new DatabaseSync(tempOutput)
+  let tempIngressOutput: string | undefined
+  let ingressReconciliation: IngressRollbackReconciliationSummary | undefined
+
   try {
-    const revokedRevisionSet = new Set(revokedRevisionIds)
-    for (const [key, dev] of revokedDevices) {
-      upsertTableRowIfExists(restoredDb, domainName, 'org_devices', key, dev)
-    }
-    for (const [key, member] of removedMembers) {
-      upsertTableRowIfExists(restoredDb, domainName, 'org_members', key, member)
-    }
-    for (const [key, grant] of revokedParticipants) {
-      upsertTableRowIfExists(restoredDb, domainName, 'feishu_participants', key, grant)
-    }
-    for (const [key, token] of revokedAdminTokens) {
-      upsertTableRowIfExists(restoredDb, domainName, 'admin_tokens', key, token)
-    }
-    for (const [key, route] of disabledRoutes) {
-      upsertTableRowIfExists(restoredDb, domainName, 'feishu_routes', key, route)
-    }
-    // Carry explicit revocations of pre-upgrade revisions into effective restored state
-    // while strictly honoring the target schema version's accepted fields (v4 rejects `revokedAt`).
-    for (const [key, backupRev] of backupRevisions) {
-      if (!revokedRevisionSet.has(key)) continue
-      const revokedAt = revokedRevisionTimestamps.get(key) ?? new Date().toISOString()
-      const updatedRev: Record<string, unknown> = {
-        ...backupRev,
-        status: 'failed',
-        ...(Object.prototype.hasOwnProperty.call(backupRev, 'ingressEnabled') ? { ingressEnabled: false } : {}),
-        ...(Object.prototype.hasOwnProperty.call(backupRev, 'lastError')
-          ? { lastError: `Revoked before binary rollback (revokedAt: ${revokedAt})`.slice(0, 512) }
-          : {}),
-        ...(options.targetSchemaVersion >= CLOUD_DEPLOYMENT_SCHEMA_VERSION ? { revokedAt } : {}),
+    await copyFile(sqliteBackupPath, tempOutput)
+    const restoredDb = new DatabaseSync(tempOutput)
+    let restoredActiveRevId: string | null = typeof backupActiveCurrent?.activeRevisionId === 'string'
+      ? backupActiveCurrent.activeRevisionId
+      : null
+    let restoredActiveGen: number | null = typeof backupActiveCurrent?.generation === 'number'
+      ? backupActiveCurrent.generation
+      : null
+    let restoredActiveIngressEnabled = false
+    let restoredActiveGroupRoute: BoundFeishuGroupRoute | null = null
+    const remainingTenantGenerations = new Set<number>()
+    const remainingTenantRevisionIds = new Set<string>(backupRevisions.keys())
+
+    try {
+      for (const [key, dev] of revokedDevices) {
+        upsertTableRowIfExists(restoredDb, domainName, 'org_devices', key, dev)
       }
-      if (upsertTableRowIfExists(restoredDb, domainName, 'revisions', key, updatedRev)) {
-        appliedRevokedRevisionIds.push(key)
+      for (const [key, member] of removedMembers) {
+        upsertTableRowIfExists(restoredDb, domainName, 'org_members', key, member)
       }
-    }
-    if (appliedRevokedRevisionIds.length > 0) {
-      for (const [routeKey, route] of backupRoutes) {
-        if (typeof route.revisionId === 'string' && revokedRevisionSet.has(route.revisionId)) {
-          const revokedAt = revokedRevisionTimestamps.get(route.revisionId) ?? new Date().toISOString()
-          upsertTableRowIfExists(restoredDb, domainName, 'feishu_routes', routeKey, {
-            ...route,
-            enabled: false,
-            disabledAt: route.disabledAt ?? revokedAt,
-          })
+      for (const [key, grant] of revokedParticipants) {
+        upsertTableRowIfExists(restoredDb, domainName, 'feishu_participants', key, grant)
+      }
+      for (const [key, token] of revokedAdminTokens) {
+        upsertTableRowIfExists(restoredDb, domainName, 'admin_tokens', key, token)
+      }
+      for (const [key, route] of disabledRoutes) {
+        upsertTableRowIfExists(restoredDb, domainName, 'feishu_routes', key, route)
+      }
+
+      // Carry explicit shared-employee publishing disablement from v5 into v4.
+      if (newerSharedSettings.get('direct_publish') === false && backupSharedSettings.get('direct_publish') === true) {
+        upsertTableRowIfExists(restoredDb, domainName, 'shared_settings', 'direct_publish', false)
+      }
+
+      // Project revoked pre-upgrade revisions into in-place v4-enforced fail-closed tombstones.
+      // Keeping the revision key prevents v4 nextRevisionNumber() from reusing a revoked ID while
+      // isolated tenantId/projectCode + disabled DM/group manifest + nonexistent snapshotPath force
+      // every v4 activation, rollback, access check, shared lookup, and outbox authorization to deny.
+      for (const [key, backupRev] of backupRevisions) {
+        if (!revokedRevisionSet.has(key)) continue
+        const revokedAt = revokedRevisionTimestamps.get(key) ?? nowIso
+        const rawDigest = typeof backupRev.manifestDigest === 'string' && SHA256_HEX_RE.test(backupRev.manifestDigest)
+          ? backupRev.manifestDigest
+          : '0'.repeat(64)
+        const createdAt = typeof backupRev.createdAt === 'string' ? backupRev.createdAt : nowIso
+        const preservedSnapshotVersion = typeof backupRev.snapshotVersion === 'string' && backupRev.snapshotVersion.length > 0
+          ? backupRev.snapshotVersion
+          : REVOKED_TOMBSTONE_SNAPSHOT_VERSION
+        const tombstoneRev: Record<string, unknown> = {
+          revisionId: key,
+          tenantId: REVOKED_TOMBSTONE_TENANT_ID,
+          projectCode: REVOKED_TOMBSTONE_PROJECT_CODE,
+          uploadRequestId: `revoked-before-binary-rollback:${key}`,
+          manifestDigest: rawDigest,
+          manifest: buildFailClosedV4Manifest(REVOKED_TOMBSTONE_TENANT_ID, REVOKED_TOMBSTONE_PROJECT_CODE),
+          snapshotVersion: preservedSnapshotVersion,
+          snapshotPath: REVOKED_TOMBSTONE_SNAPSHOT_PATH,
+          status: 'failed',
+          generation: 0,
+          ingressEnabled: false,
+          createdAt,
+          activatedAt: null,
+          supersededAt: null,
+          createdByTokenId: 'system-rollback-recovery',
+          lastActivationRequestId: null,
+          lastError: `Revoked before binary rollback (revokedAt: ${revokedAt})`.slice(0, 512),
+          ...(options.targetSchemaVersion >= CLOUD_DEPLOYMENT_SCHEMA_VERSION ? { revokedAt } : {}),
+        }
+        if (upsertTableRowIfExists(restoredDb, domainName, 'revisions', key, tombstoneRev)) {
+          appliedRevokedRevisionIds.push(key)
+          remainingTenantRevisionIds.delete(key)
         }
       }
-      for (const [genKey, gen] of backupGenerations) {
-        if (typeof gen.revisionId === 'string' && revokedRevisionSet.has(gen.revisionId)) {
-          upsertTableRowIfExists(restoredDb, domainName, 'generations', genKey, {
-            ...gen,
-            ingressEnabled: false,
-            boundRoute: null,
+
+      // Withdraw shared employees that point to a revoked revision or were withdrawn on v5,
+      // and strip revoked revision IDs from historical publishedRevisionIds pins.
+      for (const [empId, backupEntry] of backupSharedEmployees) {
+        const empObj = typeof backupEntry.employee === 'object' && backupEntry.employee !== null && !Array.isArray(backupEntry.employee)
+          ? backupEntry.employee as Record<string, unknown>
+          : null
+        const empRevId = typeof empObj?.revisionId === 'string' ? empObj.revisionId : null
+        const newerEntry = newerSharedEmployees.get(empId)
+        const withdrawnOnNewer = newerEntry?.withdrawn === true
+        const currentRevRevoked = empRevId !== null && revokedRevisionSet.has(empRevId)
+        const rawPins = Array.isArray(backupEntry.publishedRevisionIds)
+          ? backupEntry.publishedRevisionIds.filter((id): id is string => typeof id === 'string')
+          : []
+        const filteredPins = rawPins.filter(id => !revokedRevisionSet.has(id))
+        const pinsChanged = filteredPins.length !== rawPins.length
+        const nextWithdrawn = backupEntry.withdrawn === true || withdrawnOnNewer || currentRevRevoked
+        if (nextWithdrawn !== (backupEntry.withdrawn === true) || pinsChanged) {
+          upsertTableRowIfExists(restoredDb, domainName, 'shared_employees', empId, {
+            ...backupEntry,
+            withdrawn: nextWithdrawn,
+            publishedRevisionIds: filteredPins,
           })
         }
+        if (nextWithdrawn && (withdrawnOnNewer || currentRevRevoked)) {
+          withdrawnSharedEmployeeIds.push(empId)
+        }
       }
-      const activeCurrent = backupActiveState.get('current')
-      if (activeCurrent !== undefined) {
-        const activeRevId = typeof activeCurrent.activeRevisionId === 'string' ? activeCurrent.activeRevisionId : null
-        const prevRevId = typeof activeCurrent.previousRevisionId === 'string' ? activeCurrent.previousRevisionId : null
+
+      // Block pre-upgrade publication requests targeting revoked revisions or explicitly rejected on v5.
+      for (const [reqKey, backupReq] of backupRequests) {
+        const candidateRevId = typeof backupReq.candidateRevisionId === 'string' ? backupReq.candidateRevisionId : null
+        const status = typeof backupReq.status === 'string' ? backupReq.status : null
+        if (candidateRevId !== null && revokedRevisionSet.has(candidateRevId) && (status === 'pending' || status === 'approved')) {
+          const decisionObj = typeof backupReq.decision === 'object' && backupReq.decision !== null && !Array.isArray(backupReq.decision)
+            ? backupReq.decision as Record<string, unknown>
+            : null
+          const activationRequestId = typeof decisionObj?.activationRequestId === 'string' && decisionObj.activationRequestId.length > 0
+            ? decisionObj.activationRequestId
+            : `rollback-revoked-${reqKey}`
+          upsertTableRowIfExists(restoredDb, domainName, 'publication_requests', reqKey, {
+            ...backupReq,
+            status: 'activation_failed',
+            activation: {
+              activationRequestId,
+              activatedByMemberId: 'system-rollback-recovery',
+              activatedAt: nowIso,
+              outcome: 'failed',
+              error: 'Candidate revision revoked before binary rollback',
+              activeRevisionId: null,
+              generation: null,
+            },
+            updatedAt: nowIso,
+          })
+          continue
+        }
+        const newerReq = newerRequests.get(reqKey)
+        if (status === 'pending' && newerReq?.status === 'rejected') {
+          const projected = options.targetSchemaVersion < CLOUD_DEPLOYMENT_SCHEMA_VERSION
+            ? stripV5FieldsFromPublicationRequest(newerReq)
+            : newerReq
+          upsertTableRowIfExists(restoredDb, domainName, 'publication_requests', reqKey, projected)
+        }
+      }
+
+      // Disable bound routes and delete deployment generations belonging to revoked revisions.
+      if (appliedRevokedRevisionIds.length > 0) {
+        for (const [routeKey, route] of backupRoutes) {
+          if (typeof route.revisionId === 'string' && revokedRevisionSet.has(route.revisionId)) {
+            const revokedAt = revokedRevisionTimestamps.get(route.revisionId) ?? nowIso
+            upsertTableRowIfExists(restoredDb, domainName, 'feishu_routes', routeKey, {
+              ...route,
+              enabled: false,
+              disabledAt: route.disabledAt ?? revokedAt,
+            })
+          }
+        }
+        for (const [genKey, gen] of backupGenerations) {
+          const genNum = typeof gen.generation === 'number' ? gen.generation : Number(genKey)
+          if (typeof gen.revisionId === 'string' && revokedRevisionSet.has(gen.revisionId)) {
+            if (deleteTableRowIfExists(restoredDb, domainName, 'generations', genKey) && Number.isInteger(genNum)) {
+              purgedGenerationNumbers.push(genNum)
+            }
+          } else if (Number.isInteger(genNum)) {
+            remainingTenantGenerations.add(genNum)
+          }
+        }
+      } else {
+        for (const [genKey, gen] of backupGenerations) {
+          const genNum = typeof gen.generation === 'number' ? gen.generation : Number(genKey)
+          if (Number.isInteger(genNum)) remainingTenantGenerations.add(genNum)
+        }
+      }
+
+      // Suppress pre-upgrade queued/outbox pinned deliveries belonging to revoked revisions so v4
+      // authorizePublishedResult returns decision='deny' for both private DM and group paths, and
+      // mark unsettled execution receipts as failed so stale reply text is not re-served.
+      for (const [deliveryKey, pin] of backupDeliveries) {
+        if (typeof pin.revisionId !== 'string' || !revokedRevisionSet.has(pin.revisionId)) continue
+        const updatedPin: Record<string, unknown> = {
+          ...pin,
+          snapshotVersion: REVOKED_TOMBSTONE_SNAPSHOT_VERSION,
+          snapshotPath: REVOKED_TOMBSTONE_SNAPSHOT_PATH,
+          groupReadable: false,
+          routeId: null,
+          boundGroupChatId: null,
+          recipientPolicy: 'dm_only',
+          boundRoute: null,
+        }
+        if (options.targetSchemaVersion < CLOUD_DEPLOYMENT_SCHEMA_VERSION) {
+          delete updatedPin.audienceScope
+          delete updatedPin.webCapabilityRevoked
+        }
+        upsertTableRowIfExists(restoredDb, domainName, 'pinned_deliveries', deliveryKey, updatedPin)
+        suppressedPinnedDeliveryKeys.push(deliveryKey)
+
+        const receipt = backupReceipts.get(deliveryKey)
+        if (receipt !== undefined && pin.resultDeliveryStatus !== 'sent' && tableExists(restoredDb, TENANT_RECEIPT_DOMAIN_NAME, 'receipts')) {
+          // Removing the unsettled receipt prevents legacy v4 handleGetDelivery from re-reading
+          // and serving the pre-revocation JSONL session turn text while pinned_deliveries keeps
+          // both authorizeResult (deny) and submitDelivery (admission rejected) fail-closed.
+          deleteTableRowIfExists(restoredDb, TENANT_RECEIPT_DOMAIN_NAME, 'receipts', deliveryKey)
+        }
+      }
+
+      // Reconcile active_state: clear revoked pendingActivation / previousRevisionId, and if activeRevisionId
+      // was revoked, demote onto fail-closed rev-0 at a fresh monotonic generation with ingressEnabled=false.
+      if (backupActiveCurrent !== undefined) {
+        const activeRevId = typeof backupActiveCurrent.activeRevisionId === 'string' ? backupActiveCurrent.activeRevisionId : null
+        const prevRevId = typeof backupActiveCurrent.previousRevisionId === 'string' ? backupActiveCurrent.previousRevisionId : null
+        const pendingObj = typeof backupActiveCurrent.pendingActivation === 'object'
+          && backupActiveCurrent.pendingActivation !== null
+          && !Array.isArray(backupActiveCurrent.pendingActivation)
+          ? backupActiveCurrent.pendingActivation as Record<string, unknown>
+          : null
+        const pendingRevoked = pendingObj !== null && (
+          (typeof pendingObj.targetRevisionId === 'string' && revokedRevisionSet.has(pendingObj.targetRevisionId))
+          || (typeof pendingObj.expectedActiveRevisionId === 'string' && revokedRevisionSet.has(pendingObj.expectedActiveRevisionId))
+        )
         const activeRevoked = activeRevId !== null && revokedRevisionSet.has(activeRevId)
         const prevRevoked = prevRevId !== null && revokedRevisionSet.has(prevRevId)
-        if (activeRevoked || prevRevoked) {
-          const nowIso = new Date().toISOString()
+
+        if (activeRevoked || prevRevoked || pendingRevoked) {
           const updatedActive: Record<string, unknown> = {
-            ...activeCurrent,
+            ...backupActiveCurrent,
             ...(prevRevoked ? { previousRevisionId: null, previousGeneration: null } : {}),
+            ...(pendingRevoked ? { pendingActivation: null } : {}),
             updatedAt: nowIso,
           }
           if (activeRevoked) {
             const seedRev = backupRevisions.get('rev-0')
-            updatedActive.pendingActivation = null
-            if (seedRev !== undefined && !revokedRevisionSet.has('rev-0')) {
-              const currentGen = typeof activeCurrent.generation === 'number' ? activeCurrent.generation : 0
-              const nextGen = currentGen + 1
-              updatedActive.activeRevisionId = 'rev-0'
-              updatedActive.generation = nextGen
-              upsertTableRowIfExists(restoredDb, domainName, 'revisions', 'rev-0', {
-                ...seedRev,
-                status: 'active',
-                ...(Object.prototype.hasOwnProperty.call(seedRev, 'ingressEnabled') ? { ingressEnabled: false } : {}),
-                ...(Object.prototype.hasOwnProperty.call(seedRev, 'generation') ? { generation: nextGen } : {}),
-                ...(Object.prototype.hasOwnProperty.call(seedRev, 'supersededAt') ? { supersededAt: null } : {}),
-              })
-              const tenantId = typeof seedRev.tenantId === 'string'
-                ? seedRev.tenantId
-                : (typeof activeCurrent.tenantId === 'string' ? activeCurrent.tenantId : 'tenant-a')
-              const projectCode = typeof seedRev.projectCode === 'string' ? seedRev.projectCode : 'default'
-              upsertTableRowIfExists(restoredDb, domainName, 'generations', String(nextGen), {
-                generation: nextGen,
-                tenantId,
-                projectCode,
-                revisionId: 'rev-0',
-                snapshotVersion: seedRev.snapshotVersion ?? null,
-                snapshotPath: seedRev.snapshotPath ?? null,
-                ingressEnabled: false,
-                routeId: null,
-                boundGroupChatId: null,
-                recipientPolicy: null,
-                groupReadable: false,
-                boundRoute: null,
-                recordedAt: nowIso,
-              })
+            if (seedRev === undefined) {
+              throw new StoreRecoveryError(
+                'ROLLBACK_PROJECTION_UNSAFE',
+                'Cannot demote revoked active revision because seed revision rev-0 is missing',
+              )
             }
+            const nextGen = highestGenerationInState(
+              backupActiveCurrent,
+              backupGenerations,
+              newerGenerations,
+              existingIngressRoute,
+            ) + 1
+            const effectiveTenantId = typeof seedRev.tenantId === 'string' && seedRev.tenantId.length > 0
+              ? seedRev.tenantId
+              : (tenantId ?? 'tenant-a')
+            const effectiveProjectCode = typeof seedRev.projectCode === 'string' && seedRev.projectCode.length > 0
+              ? seedRev.projectCode
+              : 'proj-default'
+            updatedActive.activeRevisionId = 'rev-0'
+            updatedActive.generation = nextGen
+            updatedActive.pendingActivation = null
+            upsertTableRowIfExists(restoredDb, domainName, 'revisions', 'rev-0', {
+              ...seedRev,
+              status: 'active',
+              manifest: buildFailClosedV4Manifest(effectiveTenantId, effectiveProjectCode),
+              snapshotVersion: REVOKED_TOMBSTONE_SNAPSHOT_VERSION,
+              snapshotPath: REVOKED_TOMBSTONE_SNAPSHOT_PATH,
+              ingressEnabled: false,
+              generation: nextGen,
+              supersededAt: null,
+              lastError: 'Active revision revoked before binary rollback; publish and activate a replacement revision',
+            })
+            upsertTableRowIfExists(restoredDb, domainName, 'generations', String(nextGen), {
+              generation: nextGen,
+              tenantId: effectiveTenantId,
+              projectCode: effectiveProjectCode,
+              revisionId: 'rev-0',
+              snapshotVersion: REVOKED_TOMBSTONE_SNAPSHOT_VERSION,
+              snapshotPath: REVOKED_TOMBSTONE_SNAPSHOT_PATH,
+              ingressEnabled: false,
+              routeId: null,
+              boundGroupChatId: null,
+              recipientPolicy: 'dm_only',
+              groupReadable: false,
+              boundRoute: null,
+              recordedAt: nowIso,
+            })
+            remainingTenantGenerations.add(nextGen)
+            restoredActiveRevId = 'rev-0'
+            restoredActiveGen = nextGen
+            restoredActiveIngressEnabled = false
+            restoredActiveGroupRoute = null
           }
           upsertTableRowIfExists(restoredDb, domainName, 'active_state', 'current', updatedActive)
         }
+
+        // Compute effective restored active ingress/route state when activeRevisionId remained unrevoked.
+        if (!activeRevoked && restoredActiveRevId !== null) {
+          const restoredActiveRev = readTableEntries(restoredDb, domainName, 'revisions').get(restoredActiveRevId)
+          const restoredRoutes = readTableEntries(restoredDb, domainName, 'feishu_routes')
+          restoredActiveIngressEnabled = restoredActiveRev?.ingressEnabled === true
+          if (restoredActiveIngressEnabled && typeof restoredActiveRev?.projectCode === 'string') {
+            for (const route of restoredRoutes.values()) {
+              if (
+                route.projectCode === restoredActiveRev.projectCode
+                && route.enabled === true
+                && route.disabledAt === null
+              ) {
+                restoredActiveGroupRoute = route as BoundFeishuGroupRoute
+                break
+              }
+            }
+          }
+        }
+      }
+
+      checkpointWalBestEffort(restoredDb)
+    } finally {
+      restoredDb.close()
+    }
+
+    // Reconcile ingress-routes.sqlite into a staged temp file before committing either output atomically.
+    if (options.ingressSqlitePath !== undefined) {
+      const ingressBackupDir = join(options.backupDir, 'ingress-pre-rollback')
+      const ingressBackup = await createVerifiedStoreBackup({
+        sqlitePath: options.ingressSqlitePath,
+        backupDir: ingressBackupDir,
+        domainName: INGRESS_DEPLOYMENT_ROUTE_DOMAIN_NAME,
+      })
+      tempIngressOutput = `${options.ingressSqlitePath}.recover-${randomUUID()}`
+      await copyFile(options.ingressSqlitePath, tempIngressOutput)
+      const ingressDb = new DatabaseSync(tempIngressOutput)
+      const purgedIngressGens: number[] = []
+      const purgedInFlight: string[] = []
+      const removedPrepared: string[] = []
+      let ingressUpdated = false
+      let finalIngressActiveRevId: string | null = existingIngressRoute?.activeRevisionId ?? null
+      let finalIngressActiveGen: number | null = existingIngressRoute?.activeGeneration ?? null
+      let finalIngressEnabled: boolean | null = existingIngressRoute?.activeIngressEnabled ?? null
+
+      try {
+        if (tenantId !== null && existingIngressRoute !== undefined && restoredActiveRevId !== null && restoredActiveGen !== null) {
+          const suppressedSet = new Set(suppressedPinnedDeliveryKeys)
+          const nextRetained: Record<string, IngressGenerationSnapshot> = {}
+          for (const [genKey, snap] of Object.entries(existingIngressRoute.retainedGenerations)) {
+            const genRevoked = revokedRevisionSet.has(snap.revisionId) || !remainingTenantGenerations.has(snap.generation)
+            if (genRevoked) {
+              purgedIngressGens.push(snap.generation)
+              continue
+            }
+            nextRetained[genKey] = snap
+          }
+          nextRetained[String(restoredActiveGen)] = {
+            generation: restoredActiveGen,
+            revisionId: restoredActiveRevId,
+            ingressEnabled: restoredActiveIngressEnabled,
+            groupRoute: restoredActiveGroupRoute,
+          }
+          const nextInFlight: Record<string, number> = {}
+          for (const [deliveryKey, gen] of Object.entries(existingIngressRoute.inFlightDeliveryGenerations)) {
+            if (suppressedSet.has(deliveryKey) || !Object.prototype.hasOwnProperty.call(nextRetained, String(gen))) {
+              purgedInFlight.push(deliveryKey)
+              continue
+            }
+            nextInFlight[deliveryKey] = gen
+          }
+          const latestPrior = latestRetainedNonActive(nextRetained, restoredActiveGen)
+          const reconciledRoute: IngressTenantRouteState = {
+            ...existingIngressRoute,
+            activeRevisionId: restoredActiveRevId,
+            activeGeneration: restoredActiveGen,
+            activeIngressEnabled: restoredActiveIngressEnabled,
+            activeGroupRoute: restoredActiveGroupRoute,
+            previousRevisionId: latestPrior?.revisionId ?? null,
+            previousGeneration: latestPrior?.generation ?? null,
+            previousGroupRoute: latestPrior?.groupRoute ?? null,
+            retainedGenerations: nextRetained,
+            inFlightDeliveryGenerations: nextInFlight,
+            updatedAt: nowIso,
+          }
+          const validatedRoute = ingressTenantRouteStateSchema.safeParse(reconciledRoute)
+          if (!validatedRoute.success) {
+            throw new StoreRecoveryError(
+              'ROLLBACK_PROJECTION_UNSAFE',
+              `Reconciled ingress route state for tenant '${tenantId}' failed strict schema validation`,
+            )
+          }
+          upsertTableRowIfExists(ingressDb, INGRESS_DEPLOYMENT_ROUTE_DOMAIN_NAME, 'active_routes', tenantId, validatedRoute.data)
+          ingressUpdated = true
+          finalIngressActiveRevId = validatedRoute.data.activeRevisionId
+          finalIngressActiveGen = validatedRoute.data.activeGeneration
+          finalIngressEnabled = validatedRoute.data.activeIngressEnabled
+        }
+
+        for (const [reqId, req] of existingIngressPrepared) {
+          const shouldDelete = revokedRevisionSet.has(req.revisionId)
+            || (req.committedAt === null && !remainingTenantRevisionIds.has(req.revisionId))
+          if (shouldDelete && deleteTableRowIfExists(ingressDb, INGRESS_DEPLOYMENT_ROUTE_DOMAIN_NAME, 'prepared_requests', reqId)) {
+            removedPrepared.push(reqId)
+            ingressUpdated = true
+          }
+        }
+        checkpointWalBestEffort(ingressDb)
+      } finally {
+        ingressDb.close()
+      }
+
+      ingressReconciliation = {
+        ingressSqlitePath: options.ingressSqlitePath,
+        backupDir: ingressBackupDir,
+        backupSha256: ingressBackup.manifest.sha256,
+        tenantId,
+        updated: ingressUpdated,
+        activeRevisionId: finalIngressActiveRevId,
+        activeGeneration: finalIngressActiveGen,
+        activeIngressEnabled: finalIngressEnabled,
+        purgedGenerations: [...new Set(purgedIngressGens)].sort((a, b) => a - b),
+        purgedInFlightDeliveryKeys: purgedInFlight.sort(),
+        removedPreparedRequestIds: removedPrepared.sort(),
       }
     }
-    checkpointWalBestEffort(restoredDb)
-  } finally {
-    restoredDb.close()
+
+    // Commit staged SQLite files atomically after every check and projection has succeeded.
+    await rename(tempOutput, options.outputSqlitePath)
+    await removeWalSidecars(options.outputSqlitePath)
+    if (tempIngressOutput !== undefined && options.ingressSqlitePath !== undefined) {
+      await rename(tempIngressOutput, options.ingressSqlitePath)
+      await removeWalSidecars(options.ingressSqlitePath)
+    }
+  } catch (error) {
+    await unlink(tempOutput).catch(() => { /* best effort temp cleanup */ })
+    if (tempIngressOutput !== undefined) {
+      await unlink(tempIngressOutput).catch(() => { /* best effort temp cleanup */ })
+    }
+    throw error
   }
-  await rename(tempOutput, options.outputSqlitePath)
-  await removeWalSidecars(options.outputSqlitePath)
 
   const preservedRevocations: PreservedRevocationsSummary = {
     highestAuthorizationSeq,
@@ -839,6 +1556,9 @@ export async function recoverStoreForBinaryRollback(options: {
     revokedParticipantGrantIds: revokedParticipants.map(([k]) => k).sort(),
     revokedAdminTokenIds: revokedAdminTokens.map(([k]) => k).sort(),
     disabledRouteIds: disabledRoutes.map(([k]) => k).sort(),
+    withdrawnSharedEmployeeIds: withdrawnSharedEmployeeIds.sort(),
+    suppressedPinnedDeliveryKeys: suppressedPinnedDeliveryKeys.sort(),
+    purgedGenerationNumbers: purgedGenerationNumbers.sort((a, b) => a - b),
   }
   const reconciliation: RollbackReconciliationReport = {
     newerRevisionIds: newerRevisionIds.sort(),
@@ -853,9 +1573,10 @@ export async function recoverStoreForBinaryRollback(options: {
     domain: domainName,
     restoredSchemaVersion: manifest.schemaVersion,
     verifiedBackupSha256: manifest.sha256,
-    recordedAt: new Date().toISOString(),
+    recordedAt: nowIso,
     preservedRevocations,
     reconciliation,
+    ...(ingressReconciliation !== undefined ? { ingressReconciliation } : {}),
   }, 0o600)
 
   return {
@@ -866,5 +1587,6 @@ export async function recoverStoreForBinaryRollback(options: {
     carryForwardLedgerSha256,
     preservedRevocations,
     reconciliation,
+    ...(ingressReconciliation !== undefined ? { ingressReconciliation } : {}),
   }
 }

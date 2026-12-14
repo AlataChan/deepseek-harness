@@ -1,15 +1,17 @@
 /**
  * Disposable clean-Linux ARM64/x64 systemd qualification for Phase A `--upgrade-existing`,
  * resident profile reconciliation and failed-cutover rollback, verified SQLite backup and
- * v4-to-v5 unit stamping, permission preservation, fail-closed binary rollback, and the
- * installed `/opt/octopus/bin/octopus-store-recovery` recovery CLI.
+ * v4-to-v5 unit stamping, permission preservation, fail-closed binary rollback against the
+ * pre-Phase-A legacy v4 runtime with populated ingress routes and v5-only systemd
+ * drop-ins, runnable `/opt/octopus/bin/octopus-store-recovery` after `current -> v4`, and
+ * carry-forward on re-upgrade.
  *
  * Uses only ephemeral-QA-signed Linux release bundles and disposable containers; never touches
  * production hosts, production signing keys, or live external messaging APIs.
  */
 import { execFile } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { mkdir, mkdtemp, readFile, rm } from 'node:fs/promises'
+import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -18,12 +20,37 @@ import { z } from 'zod'
 import { scrubbedParentEnv } from '@deepseek-ai/dsh-subprocess'
 
 const execute = promisify(execFile)
+let cachedLegacyV4Ref: string | undefined
+
+async function resolveLegacyV4BaselineRef(): Promise<string> {
+  if (cachedLegacyV4Ref !== undefined) return cachedLegacyV4Ref
+  const explicit = process.env.DSH_LEGACY_V4_REF?.trim()
+  let candidate = explicit && explicit.length > 0 ? explicit : ''
+  if (candidate.length === 0) {
+    const logOut = (await execute('git', [
+      '-C', repo, 'log', '--reverse', '-S', 'CLOUD_DEPLOYMENT_SCHEMA_VERSION = 5',
+      '--format=%P', '--', 'packages/experimental/im-feishu/src/cloud-deployment-store.ts',
+    ])).stdout
+    candidate = logOut.trim().split(/\s+/)[0] ?? ''
+  }
+  requireCondition(candidate.length > 0, 'Unable to resolve pre-Phase-A legacy v4 baseline git ref')
+  const storeSource = (await execute('git', [
+    '-C', repo, 'show', `${candidate}:packages/experimental/im-feishu/src/cloud-deployment-store.ts`,
+  ])).stdout
+  requireCondition(
+    storeSource.includes('CLOUD_DEPLOYMENT_SCHEMA_VERSION = 4'),
+    `Resolved legacy baseline ref '${candidate}' does not declare CLOUD_DEPLOYMENT_SCHEMA_VERSION = 4`,
+  )
+  cachedLegacyV4Ref = candidate
+  return candidate
+}
 const context = z.string().min(1).parse(process.argv[2] ?? 'desktop-linux')
 const image = z.string().min(1).parse(process.argv[3] ?? 'dsh-im-linux-qualification-pinned:latest')
 const repo = fileURLToPath(new URL('../../../../../', import.meta.url))
 const tarballPath = resolve(
   process.argv[4] ?? join(repo, 'dist/linux-release/octopus-linux-arm64-0.2.1-alpha.1.tar.gz'),
 )
+const explicitLegacyV4Tarball = process.argv[5] ? resolve(process.argv[5]) : undefined
 const containerName = `dsh-phase-a-upg-${randomUUID().slice(0, 8)}`
 
 let container: string | undefined
@@ -73,6 +100,83 @@ async function insideExit(
   }
 }
 
+async function probeResidentCapabilitiesAndUnitVersion(): Promise<{
+  readonly ok: boolean
+  readonly status: number | null
+  readonly manifestVersions: readonly number[] | null
+  readonly unitVersion: number | null
+}> {
+  const probe = await insideExit([
+    '/opt/octopus/current/bin/node', '--input-type=module', '-e',
+    `import https from 'node:https';
+     import { readFileSync } from 'node:fs';
+     import { DatabaseSync } from 'node:sqlite';
+     const ca = readFileSync('/var/lib/dsh-im/a/state/admin-cert.pem');
+     const caps = await new Promise((resolveProbe, rejectProbe) => {
+       const req = https.request('https://127.0.0.1:8444/v1/admin/capabilities', {
+         method: 'POST', ca, minVersion: 'TLSv1.3', headers: { 'content-type': 'application/json', 'content-length': 2 }
+       }, res => {
+         const chunks = [];
+         res.on('data', c => chunks.push(c));
+         res.on('end', () => resolveProbe({ status: res.statusCode, body: JSON.parse(Buffer.concat(chunks).toString('utf8')) }));
+       });
+       req.on('error', rejectProbe);
+       req.end('{}');
+     });
+     const db = new DatabaseSync('/var/lib/dsh-im/a/state/tenant-runtime.sqlite', { readOnly: true });
+     const unitRow = db.prepare('SELECT version FROM units WHERE name = ?').get('im_cloud_deployment');
+     db.close();
+     console.log(JSON.stringify({
+       status: caps.status,
+       manifestVersions: caps.body?.capabilities?.manifestVersions ?? null,
+       unitVersion: unitRow?.version ?? null,
+     }));`,
+  ])
+  if (probe.code !== 0 || probe.stdout.length === 0) {
+    return { ok: false, status: null, manifestVersions: null, unitVersion: null }
+  }
+  const parsed = JSON.parse(probe.stdout) as {
+    readonly status: number
+    readonly manifestVersions: readonly number[] | null
+    readonly unitVersion: number | null
+  }
+  return {
+    ok: parsed.status === 200,
+    status: parsed.status,
+    manifestVersions: parsed.manifestVersions,
+    unitVersion: parsed.unitVersion,
+  }
+}
+
+async function waitForResidentTlsReady(
+  expectedUnitVersion?: number,
+  maxAttempts = 80,
+): Promise<{
+  readonly status: number
+  readonly manifestVersions: readonly number[]
+  readonly unitVersion: number
+}> {
+  for (let i = 0; i < maxAttempts; i += 1) {
+    const probed = await probeResidentCapabilitiesAndUnitVersion()
+    if (
+      probed.ok
+      && probed.status === 200
+      && probed.manifestVersions !== null
+      && probed.unitVersion !== null
+      && (expectedUnitVersion === undefined || probed.unitVersion === expectedUnitVersion)
+    ) {
+      return {
+        status: probed.status,
+        manifestVersions: probed.manifestVersions,
+        unitVersion: probed.unitVersion,
+      }
+    }
+    await new Promise(resolveWait => setTimeout(resolveWait, 250))
+  }
+  const journal = await insideExit(['journalctl', '-u', 'dsh-im-a-resident.service', '-n', '40', '--no-pager'])
+  throw new Error(`Resident did not reach TLS readiness (expected unitVersion=${String(expectedUnitVersion)}): ${journal.stdout || journal.stderr}`)
+}
+
 async function unpackReleaseVariant(dir: string, suffix: string): Promise<void> {
   await inside('bash', '-lc', `rm -rf ${dir} && mkdir -p ${dir} && tar -xzf /var/tmp/bundle/release.tar.gz -C ${dir}`)
   await inside('/opt/octopus/current/bin/node', '--input-type=module', '-e', `
@@ -82,6 +186,107 @@ async function unpackReleaseVariant(dir: string, suffix: string): Promise<void> 
     meta.buildId = String(meta.buildId) + ${JSON.stringify(suffix)};
     writeFileSync(p, JSON.stringify(meta, null, 2) + '\\n');
   `)
+}
+
+async function stageActualLegacyV4Release(targetReleaseDir: string): Promise<void> {
+  if (explicitLegacyV4Tarball !== undefined) {
+    await docker(['cp', explicitLegacyV4Tarball, `${container}:/var/tmp/bundle/legacy-v4.tar.gz`])
+    await inside(
+      'bash',
+      '-lc',
+      `rm -rf /var/tmp/unpack-legacy-v4 ${targetReleaseDir} && mkdir -p /var/tmp/unpack-legacy-v4 && tar -xzf /var/tmp/bundle/legacy-v4.tar.gz -C /var/tmp/unpack-legacy-v4 && mv /var/tmp/unpack-legacy-v4/release ${targetReleaseDir}`,
+    )
+    return
+  }
+
+  // Compile exact pre-Phase-A legacy v4 im-feishu lib/*.js and overlay legacy v4 files into a release tree.
+  const legacyV4Ref = await resolveLegacyV4BaselineRef()
+  const hostStage = await mkdtemp(join(tmpdir(), 'pa-v4-overlay-'))
+  try {
+    await execute('sh', [
+      '-c',
+      `git -C ${JSON.stringify(repo)} archive ${JSON.stringify(legacyV4Ref)} packages/experimental/im-feishu packages/experimental/im-service-bundle scripts/linux-release/octopus-linux-install.mjs | tar -x -C ${JSON.stringify(hostStage)}`,
+    ])
+    await symlink(join(repo, 'node_modules'), join(hostStage, 'node_modules'))
+    await symlink(
+      join(repo, 'packages/experimental/im-feishu/node_modules'),
+      join(hostStage, 'packages/experimental/im-feishu/node_modules'),
+    )
+    const v4PkgDir = join(hostStage, 'packages/experimental/im-feishu')
+    await writeFile(
+      join(v4PkgDir, 'tsconfig.json'),
+      JSON.stringify({ compilerOptions: { target: 'ES2024', module: 'ESNext', moduleResolution: 'Bundler', strict: true } }),
+    )
+    const v4TsdownCfg = join(v4PkgDir, 'tsdown.v4.mjs')
+    await writeFile(
+      v4TsdownCfg,
+      `export default ['index', 'admin-register', 'runtime-plugin', 'ingress-plugin', 'gateway-plugin', 'rollback-plugin', 'desktop', 'card-channel'].map(entry => ({
+  entry: { [entry]: \`src/\${entry}.ts\` },
+  outDir: 'lib',
+  format: ['esm'],
+  platform: 'node',
+  target: 'es2024',
+  fixedExtension: false,
+  outputOptions: { codeSplitting: false },
+  dts: false,
+  clean: false,
+}));\n`,
+    )
+    await execute(join(repo, 'node_modules/.bin/tsdown'), ['--config', v4TsdownCfg], {
+      cwd: v4PkgDir,
+      timeout: 120_000,
+    })
+
+    // Unpack base Linux runtime (embedded ARM64 Node + unchanged packages) then overlay legacy v4 runtime artifacts.
+    await inside(
+      'bash',
+      '-lc',
+      `rm -rf /var/tmp/unpack-legacy-v4 ${targetReleaseDir} && mkdir -p /var/tmp/unpack-legacy-v4 && tar -xzf /var/tmp/bundle/release.tar.gz -C /var/tmp/unpack-legacy-v4 && mv /var/tmp/unpack-legacy-v4/release ${targetReleaseDir}`,
+    )
+    await inside(
+      'bash',
+      '-lc',
+      `rm -rf ${targetReleaseDir}/scripts/octopus-store-recovery.mjs ${targetReleaseDir}/node_modules/@deepseek-ai/dsh-experimental-im-feishu/lib`,
+    )
+    await docker([
+      'cp',
+      join(v4PkgDir, 'lib'),
+      `${container}:${targetReleaseDir}/node_modules/@deepseek-ai/dsh-experimental-im-feishu/lib`,
+    ])
+    await docker([
+      'cp',
+      join(v4PkgDir, 'package.json'),
+      `${container}:${targetReleaseDir}/node_modules/@deepseek-ai/dsh-experimental-im-feishu/package.json`,
+    ])
+    await docker([
+      'cp',
+      join(v4PkgDir, 'examples/profiles/tenant-a-resident/cordis.patch.yml'),
+      `${container}:${targetReleaseDir}/examples/profiles/tenant-a-resident/cordis.patch.yml`,
+    ])
+    await docker([
+      'cp',
+      join(v4PkgDir, 'examples/profiles/tenant-a-resident/package.json'),
+      `${container}:${targetReleaseDir}/examples/profiles/tenant-a-resident/package.json`,
+    ])
+    await docker([
+      'cp',
+      join(hostStage, 'packages/experimental/im-service-bundle/cordis.patch.yml'),
+      `${container}:${targetReleaseDir}/node_modules/@deepseek-ai/dsh-experimental-im-service-bundle/cordis.patch.yml`,
+    ])
+    await docker([
+      'cp',
+      join(hostStage, 'packages/experimental/im-service-bundle/package.json'),
+      `${container}:${targetReleaseDir}/node_modules/@deepseek-ai/dsh-experimental-im-service-bundle/package.json`,
+    ])
+    await docker([
+      'cp',
+      join(hostStage, 'scripts/linux-release/octopus-linux-install.mjs'),
+      `${container}:${targetReleaseDir}/scripts/octopus-linux-install.mjs`,
+    ])
+    await inside('chmod', '-R', 'a+rX', targetReleaseDir)
+  } finally {
+    await rm(hostStage, { recursive: true, force: true }).catch(() => undefined)
+  }
 }
 
 async function runStandardProfileCheck(pyScriptPath: string): Promise<string> {
@@ -174,7 +379,7 @@ async function main(): Promise<void> {
   ], null, 2)
   await inside('bash', '-lc', `cat <<'EOF' > /etc/dsh-im/tenant-a-resident.patch.yml\n${disableExternalLlmPatch}\nEOF`)
 
-  // 1. POSITIVE FRESH INSTALL + LIVE TLS CAPABILITIES/READINESS + CLI ROLE CHECK.
+  // 1. POSITIVE FRESH INSTALL + LIVE TLS CAPABILITIES/READINESS.
   await inside('bash', '-lc', 'mkdir -p /var/tmp/unpack-fresh && tar -xzf /var/tmp/bundle/release.tar.gz -C /var/tmp/unpack-fresh')
   const freshInstall = JSON.parse(await inside(
     '/var/tmp/unpack-fresh/release/bin/node',
@@ -184,8 +389,6 @@ async function main(): Promise<void> {
     '--first-admin-member', 'admin-1',
   )) as { readonly ok: boolean; readonly tenantId: string }
   requireCondition(freshInstall.ok, 'Fresh install must succeed')
-  const freshState = await inside('systemctl', 'is-active', 'dsh-im-a-resident.service')
-  requireCondition(freshState === 'active', `Expected active resident after fresh install, got ${freshState}`)
   const hasRecoveryBin = await insideExit(['test', '-x', '/opt/octopus/bin/octopus-store-recovery'])
   requireCondition(hasRecoveryBin.code === 0, 'Fresh install must install /opt/octopus/bin/octopus-store-recovery')
 
@@ -221,12 +424,7 @@ async function main(): Promise<void> {
     }
     readonly readiness: {
       readonly status: number
-      readonly body: {
-        readonly webReadiness: {
-          readonly fetch: { readonly ready: boolean }
-          readonly search: { readonly code: string }
-        }
-      }
+      readonly body: { readonly webReadiness: { readonly fetch: { readonly ready: boolean } } }
     }
     readonly unitVersion: number
   }
@@ -235,7 +433,6 @@ async function main(): Promise<void> {
   requireCondition(freshProbe.readiness.body.webReadiness.fetch.ready, 'Fetch readiness must be true')
   requireCondition(freshProbe.unitVersion === 5, `Fresh install must stamp units.version=5, got ${freshProbe.unitVersion}`)
   recordCheck('fresh_install_v5_and_readiness', {
-    serviceActive: freshState,
     manifestVersions: freshProbe.caps.body.capabilities.manifestVersions,
     unitVersion: freshProbe.unitVersion,
   })
@@ -268,18 +465,15 @@ async function main(): Promise<void> {
     backupRootPerm,
   })
 
-  // 3. POSITIVE POPULATED PRE-PHASE-A (v4 + stale profile) -> PHASE-A (v5) UPGRADE + PYTHON BROKER PROFILE CHECKS.
+  // 3. POSITIVE POPULATED PRE-PHASE-A (v4 + stale legacy profile) -> PHASE-A (v5) UPGRADE + PYTHON BROKER PROFILE CHECKS.
   await inside('systemctl', 'stop', 'dsh-im-a-resident.service')
-  const prePhaseAPatch = (await readFile(
-    join(repo, 'packages/experimental/im-feishu/examples/profiles/tenant-a-resident/cordis.patch.yml'),
-    'utf8',
-  )).replace(
-    '...(process.env.DSH_WEB_SEARCH_PROBE_STATUS_PATH ? { webSearchProbeStatusPath: process.env.DSH_WEB_SEARCH_PROBE_STATUS_PATH } : {}), ',
-    '',
-  )
+  const legacyV4Ref = await resolveLegacyV4BaselineRef()
+  const prePhaseAPatch = (await execute('git', [
+    '-C', repo, 'show', `${legacyV4Ref}:packages/experimental/im-feishu/examples/profiles/tenant-a-resident/cordis.patch.yml`,
+  ])).stdout
   requireCondition(
     !prePhaseAPatch.includes('DSH_WEB_SEARCH_PROBE_STATUS_PATH'),
-    'Synthetic pre-Phase-A cordis.patch.yml must omit DSH_WEB_SEARCH_PROBE_STATUS_PATH',
+    'Legacy v4 cordis.patch.yml must omit DSH_WEB_SEARCH_PROBE_STATUS_PATH',
   )
   await inside('/opt/octopus/current/bin/node', '--input-type=module', '-e', `
     import { writeFileSync, chmodSync } from 'node:fs';
@@ -332,7 +526,6 @@ async function main(): Promise<void> {
   `)
   await inside('chown', 'dsh-im-a:dsh-im-a', '/var/lib/dsh-im/a/home/profiles/tenant-a-resident/cordis.patch.yml', '/var/lib/dsh-im/a/state/tenant-runtime.sqlite')
 
-  // Temporarily hide the QA-only LLM override patch while verifying Python standard_profile before vs after upgrade.
   await inside('mv', '/etc/dsh-im/tenant-a-resident.patch.yml', '/var/tmp/llm-override.patch.yml')
   const staleProfileBefore = await runStandardProfileCheck(join(repo, 'apps/desktop/src-tauri/src/admin_broker/cloud_web_search.py'))
   requireCondition(staleProfileBefore === 'REFUSED:unsupported_profile', `Expected stale profile refusal before upgrade, got ${staleProfileBefore}`)
@@ -363,31 +556,22 @@ async function main(): Promise<void> {
   requireCondition(cloudModelProfileAfter === 'OK', `cloud_model.py standard_profile failed after upgrade: ${cloudModelProfileAfter}`)
   const profileOwnerMode = await inside('stat', '-c', '%U:%G:%a', '/var/lib/dsh-im/a/home/profiles/tenant-a-resident/cordis.patch.yml')
   requireCondition(profileOwnerMode === 'dsh-im-a:dsh-im-a:600', `Reconciled profile owner/mode mismatch: ${profileOwnerMode}`)
-  const popSqliteVersion = JSON.parse(await inside(
-    '/opt/octopus/current/bin/node', '--input-type=module', '-e',
-    `import { DatabaseSync } from 'node:sqlite';
-     const db = new DatabaseSync('/var/lib/dsh-im/a/state/tenant-runtime.sqlite', { readOnly: true });
-     const row = db.prepare('SELECT version FROM units WHERE name = ?').get('im_cloud_deployment');
-     db.close();
-     console.log(JSON.stringify(row));`,
-  )) as { readonly version: number }
-  requireCondition(popSqliteVersion.version === 5, `Populated SQLite must be stamped v5, got ${popSqliteVersion.version}`)
+  const popReady = await probeResidentCapabilitiesAndUnitVersion()
+  requireCondition(popReady.ok && popReady.unitVersion === 5, `Populated upgrade must leave resident TLS-ready at v5, got ${JSON.stringify(popReady)}`)
   recordCheck('positive_populated_v4_to_v5_upgrade', {
     staleProfileBefore,
     webSearchProfileAfter,
     cloudModelProfileAfter,
     profileOwnerMode,
     v4BackupDir,
-    unitVersionAfter: popSqliteVersion.version,
+    unitVersionAfter: popReady.unitVersion,
   })
 
-  // 4. FAILED-UPGRADE CUTOVER & AUTOMATIC ROLLBACK CONTROL (restores symlink, resident profile, SQLite, and service!).
+  // 4. FAILED-UPGRADE CUTOVER & AUTOMATIC ROLLBACK CONTROL (no Type=simple race: installer awaits readiness!).
   const releaseBeforeFail = await inside('readlink', '-f', '/opt/octopus/current')
   const patchBeforeFail = await inside('cat', '/var/lib/dsh-im/a/home/profiles/tenant-a-resident/cordis.patch.yml')
   await unpackReleaseVariant('/var/tmp/unpack-bad-upg', '-badcutover')
-  // Corrupt the candidate release's resident profile patch so systemd startup fails during cutover!
   await inside('bash', '-lc', 'printf "not: [valid: yaml\\n" > /var/tmp/unpack-bad-upg/release/examples/profiles/tenant-a-resident/cordis.patch.yml')
-  // Also stamp v4 while stopped to prove cutover rollback restores both profile AND pre-upgrade SQLite stamp!
   await inside('systemctl', 'stop', 'dsh-im-a-resident.service')
   await inside('/opt/octopus/current/bin/node', '--input-type=module', '-e', `
     import { DatabaseSync } from 'node:sqlite';
@@ -406,28 +590,49 @@ async function main(): Promise<void> {
   requireCondition(failedUpgradeRes.code !== 0, 'Corrupted candidate --upgrade-existing MUST fail')
   const releaseAfterFail = await inside('readlink', '-f', '/opt/octopus/current')
   const patchAfterFail = await inside('cat', '/var/lib/dsh-im/a/home/profiles/tenant-a-resident/cordis.patch.yml')
-  const stateAfterFail = await inside('systemctl', 'is-active', 'dsh-im-a-resident.service')
   const restoredProfileOwner = await inside('stat', '-c', '%U:%G:%a', '/var/lib/dsh-im/a/home/profiles/tenant-a-resident/cordis.patch.yml')
   const carryForwardAfterFail = JSON.parse(await inside('cat', '/var/lib/dsh-im/a/state/revocations-carryforward.json')) as {
     readonly restoredSchemaVersion: number
   }
+  // Because switchInstalledRelease awaits waitForResident before returning, the restored v5 release must ALREADY
+  // be TLS-ready and have re-stamped units.version=5 on the very first probe without sleeping!
+  const immediateRollbackProbe = await probeResidentCapabilitiesAndUnitVersion()
   requireCondition(releaseAfterFail === releaseBeforeFail, `Current symlink not rolled back: ${releaseAfterFail} vs ${releaseBeforeFail}`)
   requireCondition(patchAfterFail === patchBeforeFail, 'Resident cordis.patch.yml was not restored verbatim on failed cutover')
   requireCondition(restoredProfileOwner === 'dsh-im-a:dsh-im-a:600', `Restored profile owner/mode mismatch: ${restoredProfileOwner}`)
   requireCondition(carryForwardAfterFail.restoredSchemaVersion === 4, 'Failed v4->v5 cutover must roll back SQLite to v4 backup before restarting previous release')
-  requireCondition(stateAfterFail === 'active', `Previous resident service must recover active after rollback, got ${stateAfterFail}`)
+  requireCondition(
+    immediateRollbackProbe.ok && immediateRollbackProbe.unitVersion === 5,
+    `Failed-cutover rollback returned before resident reached TLS readiness and v5 postcondition: ${JSON.stringify(immediateRollbackProbe)}`,
+  )
   recordCheck('failed_upgrade_automatic_rollback', {
     failedExitCode: failedUpgradeRes.code,
     currentRestored: releaseAfterFail === releaseBeforeFail,
     profileRestoredByteForByte: patchAfterFail === patchBeforeFail,
     restoredProfileOwner,
     restoredSchemaVersionDuringRollback: carryForwardAfterFail.restoredSchemaVersion,
-    serviceActiveAfterRollback: stateAfterFail,
+    immediateTlsReadyAfterRollback: immediateRollbackProbe.ok,
+    unitVersionAfterRollback: immediateRollbackProbe.unitVersion,
   })
 
-  // 5. FAIL-CLOSED BINARY ROLLBACK + OPERABLE `/opt/octopus/bin/octopus-store-recovery recover-rollback` CLI CONTROL.
-  //    Commit v5 capability disable + pre-existing revision revocation on the active v5 store.
+  // 5. PACKAGED BINARY ROLLBACK TO ACTUAL LEGACY v4 RELEASE + WEB-SEARCH DROP-IN + INGRESS ROUTES + RE-UPGRADE CARRY-FORWARD.
+  //    Provision v5-only 85-octopus-web-search.conf drop-in & populated ingress-routes.sqlite, commit v5 revocations,
+  //    switch /opt/octopus/current to actual legacy v4, run /opt/octopus/bin/octopus-store-recovery,
+  //    verify cloud_model.py profile check, boot actual v4 under systemd, then re-upgrade back to v5.
   await inside('systemctl', 'stop', 'dsh-im-a-resident.service')
+  await inside('bash', '-lc', `mkdir -p /etc/systemd/system/dsh-im-a-resident.service.d /var/lib/dsh-im/ingress/state
+cat <<'EOF' > /etc/dsh-im/tenant-a-octopus-web-search-probe.json
+{"ok":true,"checkedAt":"2026-12-13T18:00:00Z","providerId":"deepseek-search-api","code":"OK"}
+EOF
+chmod 644 /etc/dsh-im/tenant-a-octopus-web-search-probe.json
+cat <<'EOF' > /etc/systemd/system/dsh-im-a-resident.service.d/85-octopus-web-search.conf
+[Service]
+EnvironmentFile=-/etc/dsh-im/tenant-a-octopus-web-search.env
+Environment=DSH_WEB_SEARCH_PROBE_STATUS_PATH=/etc/dsh-im/tenant-a-octopus-web-search-probe.json
+EOF
+chmod 644 /etc/systemd/system/dsh-im-a-resident.service.d/85-octopus-web-search.conf
+systemctl daemon-reload`)
+
   await inside('/opt/octopus/current/bin/node', '--input-type=module', '-e', `
     import { DatabaseSync } from 'node:sqlite';
     const db = new DatabaseSync('/var/lib/dsh-im/a/state/tenant-runtime.sqlite');
@@ -452,9 +657,40 @@ async function main(): Promise<void> {
     db.prepare('UPDATE "u_im_cloud_deployment_revisions" SET value = ? WHERE key = ?').run(JSON.stringify(rev), 'rev-preexisting');
     db.exec('PRAGMA wal_checkpoint(TRUNCATE)');
     db.close();
+
+    const ingressDb = new DatabaseSync('/var/lib/dsh-im/ingress/state/ingress-routes.sqlite');
+    ingressDb.exec('CREATE TABLE IF NOT EXISTS units (name TEXT PRIMARY KEY, version INTEGER NOT NULL) STRICT');
+    ingressDb.exec('CREATE TABLE IF NOT EXISTS "u_im_ingress_deployment_routes_active_routes" (key TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT');
+    ingressDb.exec('CREATE TABLE IF NOT EXISTS "u_im_ingress_deployment_routes_prepared_requests" (key TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT');
+    ingressDb.prepare('INSERT OR REPLACE INTO units (name, version) VALUES (?, ?)').run('im_ingress_deployment_routes', 2);
+    ingressDb.prepare('INSERT OR REPLACE INTO "u_im_ingress_deployment_routes_active_routes" (key, value) VALUES (?, ?)').run(
+      'tenant-a',
+      JSON.stringify({
+        tenantId: 'tenant-a',
+        activeRevisionId: 'rev-preexisting',
+        activeGeneration: 1,
+        activeIngressEnabled: true,
+        activeGroupRoute: null,
+        previousRevisionId: 'rev-0',
+        previousGeneration: 0,
+        previousGroupRoute: null,
+        retainedGenerations: {
+          '0': { generation: 0, revisionId: 'rev-0', ingressEnabled: false, groupRoute: null },
+          '1': { generation: 1, revisionId: 'rev-preexisting', ingressEnabled: true, groupRoute: null },
+        },
+        inFlightDeliveryGenerations: { 'feishu:cli_pre:org_pre:dm_1:open_id:ou_1:evt_pre': 1 },
+        releasedFeishuApps: {},
+        updatedAt: '2026-12-13T18:00:00.000Z',
+      }),
+    );
+    ingressDb.close();
   `)
   await inside('chown', 'dsh-im-a:dsh-im-a', '/var/lib/dsh-im/a/state/tenant-runtime.sqlite')
+  await inside('chown', '-R', 'dsh-im-ingress:dsh-im-ingress', '/var/lib/dsh-im/ingress/state')
+  await inside('chmod', '600', '/var/lib/dsh-im/ingress/state/ingress-routes.sqlite')
   await inside('systemctl', 'start', 'dsh-im-a-resident.service')
+  // Wait explicitly for TLS readiness + v5 unit stamp after Type=simple start!
+  await waitForResidentTlsReady(5)
 
   // (a) Active service guard MUST refuse recovery while resident unit is running!
   const activeGuard = await insideExit([
@@ -480,23 +716,31 @@ async function main(): Promise<void> {
   ])
   requireCondition(downgradeRefused.code !== 0 && downgradeRefused.stderr.includes('STORE_VERSION_NEWER'), `Expected STORE_VERSION_NEWER, got: ${downgradeRefused.stderr}`)
 
-  // (c) Simulated old v4 binary MUST fail closed with `version-mismatch` on the v5 store!
+  // (c) Stage ACTUAL legacy v4 release and switch `/opt/octopus/current` to v4!
+  const legacyV4Dir = '/opt/octopus/releases/0.2.0-v4-baseline'
+  await stageActualLegacyV4Release(legacyV4Dir)
+  await inside('ln', '-sfn', legacyV4Dir, '/opt/octopus/current')
+
+  // (d) Actual legacy v4 binary MUST fail closed with `version-mismatch` on the v5 store BEFORE recovery!
   const oldV4FailClosed = await insideExit([
     '/opt/octopus/current/bin/node', '--input-type=module', '-e',
     `import { SqliteStorageBackend } from '/opt/octopus/current/node_modules/@deepseek-ai/dsh-storage-sqlite/lib/index.js';
+     import { CLOUD_DEPLOYMENT_SCHEMA_VERSION } from '/opt/octopus/current/node_modules/@deepseek-ai/dsh-experimental-im-feishu/lib/index.js';
      const backend = new SqliteStorageBackend({ path: '/var/lib/dsh-im/a/state/tenant-runtime.sqlite', journalMode: 'wal' });
      try {
-       await backend.kv.open({ name: 'im_cloud_deployment', version: 4, compatibleVersions: [1, 2, 3], tables: ['revisions'], hasGlobal: false });
+       await backend.kv.open({ name: 'im_cloud_deployment', version: CLOUD_DEPLOYMENT_SCHEMA_VERSION, compatibleVersions: [1, 2, 3], tables: ['revisions'], hasGlobal: false });
        process.exit(99);
      } catch (err) {
-       console.log(err?.code ?? 'UNKNOWN');
+       console.log(JSON.stringify({ schemaVersion: CLOUD_DEPLOYMENT_SCHEMA_VERSION, code: err?.code ?? 'UNKNOWN' }));
      } finally {
        await backend.close();
      }`,
   ])
-  requireCondition(oldV4FailClosed.code === 0 && oldV4FailClosed.stdout === 'version-mismatch', `Old v4 open must fail closed with version-mismatch, got: ${oldV4FailClosed.stdout} / ${oldV4FailClosed.stderr}`)
+  requireCondition(oldV4FailClosed.code === 0, `Legacy v4 probe failed: ${oldV4FailClosed.stderr}`)
+  const v4FailClosedParsed = JSON.parse(oldV4FailClosed.stdout) as { readonly schemaVersion: number; readonly code: string }
+  requireCondition(v4FailClosedParsed.schemaVersion === 4 && v4FailClosedParsed.code === 'version-mismatch', `Legacy v4 open must fail closed with version-mismatch at schemaVersion=4, got ${oldV4FailClosed.stdout}`)
 
-  // (d) Explicit operator recovery via `/opt/octopus/bin/octopus-store-recovery recover-rollback` restores v4 with effective revocations!
+  // (e) Run installed `/opt/octopus/bin/octopus-store-recovery recover-rollback` AFTER `/opt/octopus/current` points to v4!
   const recoveryRun = await insideExit([
     '/opt/octopus/bin/octopus-store-recovery', 'recover-rollback',
     '--backup-dir', v4BackupDir,
@@ -506,7 +750,7 @@ async function main(): Promise<void> {
     '--owner', 'dsh-im-a:dsh-im-a',
     '--require-stopped-unit', 'dsh-im-a-resident.service',
   ])
-  requireCondition(recoveryRun.code === 0, `Operator recover-rollback failed: ${recoveryRun.stderr}`)
+  requireCondition(recoveryRun.code === 0, `Operator recover-rollback after switching current->v4 failed: ${recoveryRun.stderr}`)
   const recoveryReceipt = JSON.parse(recoveryRun.stdout) as {
     readonly ok: boolean
     readonly restoredSchemaVersion: number
@@ -514,13 +758,46 @@ async function main(): Promise<void> {
       readonly highestAuthorizationSeq: number
       readonly revokedRevisionIds: readonly string[]
       readonly appliedRevokedRevisionIds: readonly string[]
+      readonly purgedGenerationNumbers: readonly number[]
       readonly capabilityDisables: readonly unknown[]
+    }
+    readonly ingressReconciliation?: {
+      readonly updated: boolean
+      readonly activeRevisionId: string | null
+      readonly activeIngressEnabled: boolean | null
+      readonly purgedGenerations: readonly number[]
+    }
+    readonly hostRollback?: {
+      readonly residentProfileRestored: boolean
+      readonly removedSystemdDropIns: readonly string[]
+      readonly systemdReloaded: boolean
     }
   }
   requireCondition(recoveryReceipt.ok && recoveryReceipt.restoredSchemaVersion === 4, 'Recovery must restore schema v4')
   requireCondition(JSON.stringify(recoveryReceipt.preservedRevocations.appliedRevokedRevisionIds) === '["rev-preexisting"]', 'Recovery must apply rev-preexisting revocation into restored SQLite')
+  requireCondition(recoveryReceipt.preservedRevocations.purgedGenerationNumbers.includes(1), 'Recovery must purge generation 1 belonging to revoked rev-preexisting')
+  requireCondition(recoveryReceipt.ingressReconciliation?.updated === true, 'Recovery must automatically reconcile ingress-routes.sqlite')
+  requireCondition(recoveryReceipt.ingressReconciliation?.activeRevisionId === 'rev-0', 'Ingress routes must demote off revoked rev-preexisting onto rev-0')
+  requireCondition(recoveryReceipt.ingressReconciliation?.activeIngressEnabled === false, 'Ingress routes must disable ingress on demoted rev-0')
+  requireCondition(recoveryReceipt.ingressReconciliation?.purgedGenerations.includes(1), 'Ingress routes must purge revoked generation 1')
+  requireCondition(recoveryReceipt.hostRollback?.residentProfileRestored, 'Rollback must restore legacy v4 resident profile')
+  requireCondition(
+    recoveryReceipt.hostRollback?.removedSystemdDropIns.includes('/etc/systemd/system/dsh-im-a-resident.service.d/85-octopus-web-search.conf'),
+    'Rollback must quarantine and remove v5-only 85-octopus-web-search.conf drop-in',
+  )
+  requireCondition(recoveryReceipt.hostRollback?.systemdReloaded, 'Rollback must reload systemd after drop-in cleanup')
+
   const recoveredOwner = await inside('stat', '-c', '%U:%G:%a', '/var/lib/dsh-im/a/state/tenant-runtime.sqlite')
   requireCondition(recoveredOwner === 'dsh-im-a:dsh-im-a:600', `Recovered SQLite owner/mode mismatch: ${recoveredOwner}`)
+  const ingressOwner = await inside('stat', '-c', '%U:%G:%a', '/var/lib/dsh-im/ingress/state/ingress-routes.sqlite')
+  requireCondition(ingressOwner === 'dsh-im-ingress:dsh-im-ingress:600', `Reconciled ingress SQLite owner/mode mismatch: ${ingressOwner}`)
+  const quarantinedDropInExists = await insideExit(['test', '-f', `${v4BackupDir}/quarantined-systemd/85-octopus-web-search.conf`])
+  requireCondition(quarantinedDropInExists.code === 0, 'Quarantined copy of 85-octopus-web-search.conf must be preserved inside backupDir')
+
+  await inside('mv', '/etc/dsh-im/tenant-a-resident.patch.yml', '/var/tmp/llm-override.patch.yml')
+  const cloudModelProfileOnV4 = await runStandardProfileCheck(join(repo, 'apps/desktop/src-tauri/src/admin_broker/cloud_model.py'))
+  await inside('mv', '/var/tmp/llm-override.patch.yml', '/etc/dsh-im/tenant-a-resident.patch.yml')
+  requireCondition(cloudModelProfileOnV4 === 'OK', `cloud_model.py standard_profile must succeed after v4 rollback, got ${cloudModelProfileOnV4}`)
 
   const restoredInspection = JSON.parse(await inside(
     '/opt/octopus/current/bin/node', '--input-type=module', '-e',
@@ -530,36 +807,102 @@ async function main(): Promise<void> {
      const revRow = JSON.parse(db.prepare('SELECT value FROM "u_im_cloud_deployment_revisions" WHERE key = ?').get('rev-preexisting').value);
      const activeRow = JSON.parse(db.prepare('SELECT value FROM "u_im_cloud_deployment_active_state" WHERE key = ?').get('current').value);
      const routeRow = JSON.parse(db.prepare('SELECT value FROM "u_im_cloud_deployment_feishu_routes" WHERE key = ?').get('route-pre-1').value);
+     const gen1Row = db.prepare('SELECT value FROM "u_im_cloud_deployment_generations" WHERE key = ?').get('1');
      db.close();
      console.log(JSON.stringify({
        unitVersion: unitRow.version,
+       revTenantId: revRow.tenantId,
        revStatus: revRow.status,
        revIngressEnabled: revRow.ingressEnabled,
        revHasRevokedAtKey: Object.prototype.hasOwnProperty.call(revRow, 'revokedAt'),
+       revDmMode: revRow.manifest?.desiredAudience?.dmMode ?? null,
        activeRevisionId: activeRow.activeRevisionId,
        routeEnabled: routeRow.enabled,
+       gen1Exists: gen1Row !== undefined,
      }));`,
   )) as {
     readonly unitVersion: number
+    readonly revTenantId: string
     readonly revStatus: string
     readonly revIngressEnabled: boolean
     readonly revHasRevokedAtKey: boolean
+    readonly revDmMode: string | null
     readonly activeRevisionId: string
     readonly routeEnabled: boolean
+    readonly gen1Exists: boolean
   }
   requireCondition(restoredInspection.unitVersion === 4, 'Restored DB must be v4')
+  requireCondition(restoredInspection.revTenantId === '__revoked_before_binary_rollback__', 'Revoked revision must carry isolated tombstone tenantId for v4 enforcement')
   requireCondition(restoredInspection.revStatus === 'failed', 'Revoked pre-existing revision must be status=failed in restored v4 DB')
   requireCondition(!restoredInspection.revIngressEnabled, 'Revoked pre-existing revision must disable ingress')
   requireCondition(!restoredInspection.revHasRevokedAtKey, 'Restored v4 revision must not inject unrecognized v5 revokedAt key')
+  requireCondition(restoredInspection.revDmMode === 'disabled', 'Revoked revision tombstone manifest must disable DM delivery')
   requireCondition(restoredInspection.activeRevisionId === 'rev-0', 'Active revision must demote off revoked rev-preexisting onto rev-0')
   requireCondition(!restoredInspection.routeEnabled, 'Bound route for revoked revision must be disabled')
-  recordCheck('fail_closed_binary_rollback_and_operator_recovery', {
+  requireCondition(!restoredInspection.gen1Exists, 'Revoked generation 1 must be purged from restored v4 DB')
+
+  // (f) Boot the ACTUAL rolled-back legacy v4 resident under systemd and verify live TLS capabilities!
+  await inside('systemctl', 'start', 'dsh-im-a-resident.service')
+  const liveV4Ready = await waitForResidentTlsReady(4)
+  requireCondition(
+    JSON.stringify(liveV4Ready.manifestVersions) === '[1,2]',
+    `Rolled-back systemd resident must advertise legacy v4 manifestVersions [1,2], got ${JSON.stringify(liveV4Ready.manifestVersions)}`,
+  )
+  recordCheck('packaged_v4_binary_rollback_and_real_v4_startup', {
     activeServiceGuardRefused: true,
     downgradeRefused: true,
-    oldV4OpenError: oldV4FailClosed.stdout,
+    oldV4OpenResult: v4FailClosedParsed,
+    wrapperWorkedAfterCurrentSwitchedToV4: true,
+    cloudModelProfileOnV4,
     recoveredOwner,
+    ingressOwner,
+    removedSystemdDropIns: recoveryReceipt.hostRollback?.removedSystemdDropIns,
     restoredInspection,
-    preservedCapabilityDisables: recoveryReceipt.preservedRevocations.capabilityDisables.length,
+    liveV4Capabilities: liveV4Ready,
+  })
+
+  // (g) Re-upgrade from running legacy v4 back to v5 via `--upgrade-existing` and verify carry-forward!
+  await unpackReleaseVariant('/var/tmp/unpack-reupg-v5', '-reupgv5')
+  const reupgradeRes = await insideExit([
+    '/var/tmp/unpack-reupg-v5/release/bin/node',
+    '/var/tmp/unpack-reupg-v5/release/scripts/octopus-linux-install.mjs',
+    '--release-dir', '/var/tmp/unpack-reupg-v5/release',
+    '--upgrade-existing',
+  ])
+  requireCondition(reupgradeRes.code === 0, `Re-upgrade from rolled-back v4 to v5 failed: ${reupgradeRes.stderr}`)
+  const reupgradedReady = await waitForResidentTlsReady(5)
+  requireCondition(
+    JSON.stringify(reupgradedReady.manifestVersions) === '[1,2,3]',
+    `Re-upgraded resident must advertise v5 manifestVersions [1,2,3], got ${JSON.stringify(reupgradedReady.manifestVersions)}`,
+  )
+  const carryForwardVerification = JSON.parse(await inside(
+    '/opt/octopus/current/bin/node', '--input-type=module', '-e',
+    `import { DatabaseSync } from 'node:sqlite';
+     const db = new DatabaseSync('/var/lib/dsh-im/a/state/tenant-runtime.sqlite', { readOnly: true });
+     const authRow = JSON.parse(db.prepare('SELECT value FROM "u_im_cloud_deployment_capability_auth_state" WHERE key = ?').get('current').value);
+     const disableRow = JSON.parse(db.prepare('SELECT value FROM "u_im_cloud_deployment_capability_disables" WHERE key = ?').get('emp-qa:web_search:private').value);
+     const revRow = JSON.parse(db.prepare('SELECT value FROM "u_im_cloud_deployment_revisions" WHERE key = ?').get('rev-preexisting').value);
+     db.close();
+     console.log(JSON.stringify({
+       authorizationSeq: authRow.authorizationSeq,
+       disabledEmployeeId: disableRow.employeeId,
+       disabledCapability: disableRow.capability,
+       disabledAtSeq: disableRow.disabledAtSeq,
+       revHasRevokedAt: typeof revRow.revokedAt === 'string' && revRow.revokedAt.length > 0,
+     }));`,
+  )) as {
+    readonly authorizationSeq: number
+    readonly disabledEmployeeId: string
+    readonly disabledCapability: string
+    readonly disabledAtSeq: number
+    readonly revHasRevokedAt: boolean
+  }
+  requireCondition(carryForwardVerification.authorizationSeq >= 5, 'Carry-forward authorizationSeq must be >= 5 on re-upgrade')
+  requireCondition(carryForwardVerification.disabledEmployeeId === 'emp-qa' && carryForwardVerification.disabledCapability === 'web_search', 'Carry-forward capability disable must survive v4 -> v5 re-upgrade')
+  requireCondition(carryForwardVerification.revHasRevokedAt, 'Carry-forward revokedAt must be stamped onto rev-preexisting on re-upgrade')
+  recordCheck('reupgrade_v4_to_v5_carry_forward', {
+    reupgradedCapabilities: reupgradedReady,
+    carryForwardVerification,
   })
 
   console.log(JSON.stringify({ ok: true, passedChecks: checks.length, checks, report }, null, 2))

@@ -52,7 +52,8 @@ const ingressReleasedAppRecordSchema = z.object({
   releaseRequestId: z.string().min(1),
 }).strict()
 
-const ingressTenantRouteStateSchema = z.object({
+/** Strict Zod schema for one tenant's durable ingress deployment route state. */
+export const ingressTenantRouteStateSchema = z.object({
   tenantId: z.string().min(1),
   activeRevisionId: z.string().min(1),
   activeGeneration: z.number().int().nonnegative(),
@@ -73,7 +74,8 @@ const ingressTenantRouteStateSchema = z.object({
 /** Durable ingress route state for one tenant, preserving all outstanding generation mappings while in-flight work settles. */
 export type IngressTenantRouteState = z.infer<typeof ingressTenantRouteStateSchema>
 
-const ingressPreparedRequestSchema = z.object({
+/** Strict Zod schema for one durable ingress route preparation record. */
+export const ingressPreparedRequestSchema = z.object({
   requestId: z.string().min(1),
   tenantId: z.string().min(1),
   revisionId: z.string().min(1),

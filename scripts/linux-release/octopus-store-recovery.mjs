@@ -6,12 +6,13 @@
  * Wraps `@deepseek-ai/dsh-experimental-im-feishu/lib/store-recovery.js` under the release
  * bundle's embedded Node 24 binary so upgrades and binary rollbacks share one verified
  * code path, enforce non-symlink file checks, verify stopped systemd units when requested,
- * and restore tenant-owned SQLite permissions (`0600`) after root-run maintenance.
+ * reconcile ingress route storage and legacy host profiles/v5-only systemd drop-ins coherently,
+ * and restore tenant-owned permissions (`0600`) after root-run maintenance.
  */
 import { execFileSync } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { promises as fs } from 'node:fs'
-import { resolve } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import {
   createCodedError,
@@ -24,6 +25,11 @@ import {
 
 const UNIT_NAME_RE = /^[a-zA-Z0-9_.@-]+\.service$/
 const OWNER_SPEC_RE = /^[a-z0-9_-]+:[a-z0-9_-]+$/
+const LINUX_TENANT_SQLITE_RE = /^\/var\/lib\/dsh-im\/([a-z0-9][a-z0-9_-]{0,63})\/state\/tenant-runtime\.sqlite$/
+const DEFAULT_INGRESS_SQLITE = '/var/lib/dsh-im/ingress/state/ingress-routes.sqlite'
+const DEFAULT_INGRESS_OWNER = 'dsh-im-ingress:dsh-im-ingress'
+const DEFAULT_INGRESS_UNIT = 'dsh-im-ingress.service'
+const WEB_SEARCH_DROPIN_NAME = '85-octopus-web-search.conf'
 
 /**
  * Parse an optional positive integer CLI flag.
@@ -60,6 +66,67 @@ function assertUnitStoppedIfRequested(unit) {
       `Refusing SQLite maintenance while '${unit}' is '${state}'; stop the service first`,
     )
   }
+}
+
+/**
+ * Verify that none of the existing paths in `paths` is a symbolic link before root-run writes.
+ * @param {readonly string[]} paths - Absolute paths to inspect.
+ */
+async function assertNoSymlinks(paths) {
+  for (const target of paths) {
+    let st
+    try {
+      st = await fs.lstat(target)
+    } catch (error) {
+      if (error && typeof error === 'object' && 'code' in error && error.code === 'ENOENT') continue
+      throw error
+    }
+    if (st.isSymbolicLink()) {
+      throw createCodedError('UNSAFE_PATH', `Refusing to follow symlink at '${target}'`)
+    }
+  }
+}
+
+/**
+ * Atomically replace a symlink via a sibling temporary link and rename.
+ * @param {string} target - Destination path.
+ * @param {string} linkPath - Symlink path to update.
+ */
+async function atomicSymlink(target, linkPath) {
+  await fs.mkdir(dirname(linkPath), { recursive: true })
+  const tempLink = `${linkPath}.tmp-${process.pid}-${Date.now()}`
+  await fs.rm(tempLink, { force: true })
+  await fs.symlink(target, tempLink)
+  await fs.rename(tempLink, linkPath)
+}
+
+/**
+ * Atomically write one profile file without following symlinks and set its owner/mode.
+ * @param {string} profileDir - Installed profile directory.
+ * @param {string} fileName - Basename (`package.json` or `cordis.patch.yml`).
+ * @param {Buffer | string} contents - Exact file contents.
+ * @param {number} mode - POSIX mode.
+ * @param {string | undefined} owner - Optional `user:group` owner spec.
+ */
+async function writeProfileFileAtomic(profileDir, fileName, contents, mode, owner) {
+  const destPath = join(profileDir, fileName)
+  await assertNoSymlinks([profileDir, destPath])
+  const tmpPath = join(profileDir, `.rollback-${fileName}-${process.pid}-${Date.now()}`)
+  const handle = await fs.open(tmpPath, 'wx', mode)
+  try {
+    await handle.writeFile(contents)
+    await handle.chmod(mode)
+    await handle.sync()
+  } catch (error) {
+    await handle.close().catch(() => { /* ignore */ })
+    await fs.unlink(tmpPath).catch(() => { /* ignore */ })
+    throw error
+  }
+  await handle.close()
+  if (owner !== undefined) {
+    execFileSync('chown', [owner, tmpPath], { stdio: 'pipe' })
+  }
+  await fs.rename(tmpPath, destPath)
 }
 
 /**
@@ -102,6 +169,145 @@ function hasUnitRow(sqlitePath, domainName) {
     return row !== undefined
   } finally {
     db.close()
+  }
+}
+
+/**
+ * Validate a candidate target release directory before switching `/opt/octopus/current` or restoring profiles.
+ * @param {string} candidateDir - Candidate release tree path.
+ * @returns {Promise<string>} Canonical resolved release directory.
+ */
+async function validateTargetReleaseDir(candidateDir) {
+  const resolvedDir = await fs.realpath(resolve(candidateDir)).catch(() => null)
+  if (resolvedDir === null) {
+    throw createCodedError('INVALID_RELEASE', `Target release directory '${candidateDir}' does not exist`)
+  }
+  const st = await fs.lstat(resolvedDir)
+  if (!st.isDirectory()) {
+    throw createCodedError('INVALID_RELEASE', `Target release path '${resolvedDir}' must be a directory`)
+  }
+  const requiredFiles = [
+    join(resolvedDir, 'bin/node'),
+    join(resolvedDir, 'examples/profiles/tenant-a-resident/package.json'),
+    join(resolvedDir, 'examples/profiles/tenant-a-resident/cordis.patch.yml'),
+  ]
+  for (const filePath of requiredFiles) {
+    if (!existsSync(filePath)) {
+      throw createCodedError('INVALID_RELEASE', `Target release directory '${resolvedDir}' is missing '${filePath}'`)
+    }
+  }
+  return resolvedDir
+}
+
+/**
+ * Coherently reconcile Linux host rollback state after SQLite restoration:
+ * optionally switch `/opt/octopus/current`, restore legacy resident/ingress profiles from the
+ * target release tree without clobbering user data, quarantine & remove v5-only systemd
+ * drop-ins (`85-octopus-web-search.conf`) incompatible with v4, and reload systemd.
+ * @param {{
+ *   installRoot: string
+ *   detectedSlug: string | undefined
+ *   explicitTargetReleaseDir: string | undefined
+ *   targetSchemaVersion: number
+ *   backupDir: string
+ *   owner: string | undefined
+ *   requireStoppedUnit: string | undefined
+ * }} input - Host rollback reconciliation parameters.
+ * @returns {Promise<Record<string, unknown> | undefined>} Reconciled host rollback summary.
+ */
+async function reconcileHostRollbackState(input) {
+  if (process.platform !== 'linux') return undefined
+  let profileSourceReleaseDir = input.explicitTargetReleaseDir
+  let switchedCurrentSymlink = false
+
+  if (profileSourceReleaseDir !== undefined) {
+    await atomicSymlink(profileSourceReleaseDir, join(input.installRoot, 'current'))
+    switchedCurrentSymlink = true
+  } else {
+    const currentPath = join(input.installRoot, 'current')
+    if (existsSync(join(currentPath, 'examples/profiles/tenant-a-resident/cordis.patch.yml'))) {
+      profileSourceReleaseDir = await fs.realpath(currentPath)
+    }
+  }
+
+  let residentProfileRestored = false
+  let ingressProfileRestored = false
+  const removedSystemdDropIns = []
+  let systemdReloaded = false
+
+  if (input.detectedSlug !== undefined && profileSourceReleaseDir !== undefined) {
+    const tenantBase = `/var/lib/dsh-im/${input.detectedSlug}`
+    const tenantProfileDir = join(tenantBase, 'home/profiles/tenant-a-resident')
+    const effectiveOwner = input.owner ?? `dsh-im-${input.detectedSlug}:dsh-im-${input.detectedSlug}`
+    if (existsSync(tenantProfileDir)) {
+      await assertNoSymlinks([
+        tenantBase,
+        join(tenantBase, 'home'),
+        join(tenantBase, 'home/profiles'),
+        tenantProfileDir,
+        join(tenantProfileDir, 'package.json'),
+        join(tenantProfileDir, 'cordis.patch.yml'),
+      ])
+      const srcDir = join(profileSourceReleaseDir, 'examples/profiles/tenant-a-resident')
+      const pkgBytes = await fs.readFile(join(srcDir, 'package.json'))
+      const patchText = (await fs.readFile(join(srcDir, 'cordis.patch.yml'), 'utf8'))
+        .replaceAll('/var/lib/dsh-im/a', tenantBase)
+      await writeProfileFileAtomic(tenantProfileDir, 'package.json', pkgBytes, 0o644, effectiveOwner)
+      await writeProfileFileAtomic(tenantProfileDir, 'cordis.patch.yml', patchText, 0o600, effectiveOwner)
+      residentProfileRestored = true
+    }
+
+    const ingressProfileDir = '/var/lib/dsh-im/ingress/home/profiles/im-ingress'
+    const ingressSrcDir = join(profileSourceReleaseDir, 'examples/profiles/ingress')
+    if (existsSync(ingressProfileDir) && existsSync(join(ingressSrcDir, 'cordis.patch.yml'))) {
+      await assertNoSymlinks([
+        '/var/lib/dsh-im/ingress',
+        '/var/lib/dsh-im/ingress/home',
+        '/var/lib/dsh-im/ingress/home/profiles',
+        ingressProfileDir,
+        join(ingressProfileDir, 'package.json'),
+        join(ingressProfileDir, 'cordis.patch.yml'),
+      ])
+      const ingressPkg = await fs.readFile(join(ingressSrcDir, 'package.json'))
+      const ingressPatch = await fs.readFile(join(ingressSrcDir, 'cordis.patch.yml'), 'utf8')
+      await writeProfileFileAtomic(ingressProfileDir, 'package.json', ingressPkg, 0o644, DEFAULT_INGRESS_OWNER)
+      await writeProfileFileAtomic(ingressProfileDir, 'cordis.patch.yml', ingressPatch, 0o600, DEFAULT_INGRESS_OWNER)
+      ingressProfileRestored = true
+    }
+  }
+
+  // Legacy v4 runtime-plugin rejects v5-only adminTls.webSearchProbeStatusPath set by 85-octopus-web-search.conf.
+  if (input.targetSchemaVersion < 5) {
+    const unitName = input.requireStoppedUnit
+      ?? (input.detectedSlug !== undefined ? `dsh-im-${input.detectedSlug}-resident.service` : undefined)
+    if (unitName !== undefined && UNIT_NAME_RE.test(unitName)) {
+      const dropInPath = `/etc/systemd/system/${unitName}.d/${WEB_SEARCH_DROPIN_NAME}`
+      if (existsSync(dropInPath)) {
+        const st = await fs.lstat(dropInPath)
+        if (st.isSymbolicLink() || !st.isFile() || st.uid !== 0 || (st.mode & 0o022) !== 0) {
+          throw createCodedError('UNSAFE_PATH', `Refusing to quarantine untrusted systemd drop-in '${dropInPath}'`)
+        }
+        const quarantineDir = join(input.backupDir, 'quarantined-systemd')
+        await fs.mkdir(quarantineDir, { recursive: true, mode: 0o700 })
+        await fs.chmod(quarantineDir, 0o700)
+        const quarantinedPath = join(quarantineDir, WEB_SEARCH_DROPIN_NAME)
+        await fs.writeFile(quarantinedPath, await fs.readFile(dropInPath), { mode: 0o600 })
+        await fs.chmod(quarantinedPath, 0o600)
+        await fs.unlink(dropInPath)
+        removedSystemdDropIns.push(dropInPath)
+        execFileSync('systemctl', ['daemon-reload'], { stdio: 'pipe' })
+        systemdReloaded = true
+      }
+    }
+  }
+
+  return {
+    targetReleaseDir: profileSourceReleaseDir ?? null,
+    switchedCurrentSymlink,
+    residentProfileRestored,
+    ingressProfileRestored,
+    removedSystemdDropIns,
+    systemdReloaded,
   }
 }
 
@@ -157,16 +363,71 @@ async function main() {
     const newerSqlitePath = resolve(requireStringFlag(flags, 'newer-sqlite'))
     const outputSqlitePath = resolve(requireStringFlag(flags, 'output-sqlite'))
     const targetSchemaVersion = parsePositiveIntFlag(flags, 'target-schema-version', true)
+    const installRoot = resolve(optionalStringFlag(flags, 'install-root') ?? '/opt/octopus')
+    const skipHostReconcile = flags['skip-host-reconcile'] === true
+    const explicitIngressSqlite = optionalStringFlag(flags, 'ingress-sqlite')
+    const explicitIngressOwner = optionalStringFlag(flags, 'ingress-owner')
+    const explicitIngressUnit = optionalStringFlag(flags, 'require-stopped-ingress-unit')
+    const explicitTargetReleaseRaw = optionalStringFlag(flags, 'target-release-dir')
+
+    const tenantMatch = process.platform === 'linux' ? LINUX_TENANT_SQLITE_RE.exec(outputSqlitePath) : null
+    const detectedSlug = tenantMatch?.[1]
+
+    const ingressSqlitePath = explicitIngressSqlite !== undefined
+      ? resolve(explicitIngressSqlite)
+      : (detectedSlug !== undefined && existsSync(DEFAULT_INGRESS_SQLITE) ? DEFAULT_INGRESS_SQLITE : undefined)
+    const ingressOwner = explicitIngressOwner
+      ?? (ingressSqlitePath === DEFAULT_INGRESS_SQLITE ? DEFAULT_INGRESS_OWNER : undefined)
+    const effectiveIngressUnit = explicitIngressUnit
+      ?? (requireStoppedUnit !== undefined && ingressSqlitePath === DEFAULT_INGRESS_SQLITE
+        ? DEFAULT_INGRESS_UNIT
+        : undefined)
+
+    if (owner !== undefined && !OWNER_SPEC_RE.test(owner)) {
+      throw createCodedError('INVALID_ARGUMENT', `Invalid --owner specification '${owner}'`)
+    }
+    if (ingressOwner !== undefined && !OWNER_SPEC_RE.test(ingressOwner)) {
+      throw createCodedError('INVALID_ARGUMENT', `Invalid --ingress-owner specification '${ingressOwner}'`)
+    }
+
     assertUnitStoppedIfRequested(requireStoppedUnit)
+    assertUnitStoppedIfRequested(effectiveIngressUnit)
+
+    const validatedTargetReleaseDir = explicitTargetReleaseRaw !== undefined
+      ? await validateTargetReleaseDir(explicitTargetReleaseRaw)
+      : undefined
+
     const result = await recovery.recoverStoreForBinaryRollback({
       backupDir,
       newerSqlitePath,
       outputSqlitePath,
       targetSchemaVersion,
       domainName,
+      ...(ingressSqlitePath !== undefined ? { ingressSqlitePath } : {}),
     })
     await restoreStorePermissions(outputSqlitePath, owner, [result.carryForwardLedgerPath])
-    process.stdout.write(`${JSON.stringify({ ok: true, action, ...result })}\n`)
+    if (ingressSqlitePath !== undefined) {
+      await restoreStorePermissions(ingressSqlitePath, ingressOwner)
+    }
+
+    const hostRollback = skipHostReconcile
+      ? undefined
+      : await reconcileHostRollbackState({
+          installRoot,
+          detectedSlug,
+          explicitTargetReleaseDir: validatedTargetReleaseDir,
+          targetSchemaVersion,
+          backupDir,
+          owner,
+          requireStoppedUnit,
+        })
+
+    process.stdout.write(`${JSON.stringify({
+      ok: true,
+      action,
+      ...result,
+      ...(hostRollback !== undefined ? { hostRollback } : {}),
+    })}\n`)
     return
   }
 
