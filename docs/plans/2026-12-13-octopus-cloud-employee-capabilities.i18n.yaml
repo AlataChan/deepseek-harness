@@ -1,0 +1,31 @@
+# Bilingual-pair consistency record for 2026-12-13-octopus-cloud-employee-capabilities.md (docs/i18n/README.md): per heading
+# section, a hash of its English and Chinese blocks outside code blocks and generated regions.
+# After editing either side, bring the other along and re-record with:
+#   pnpm run verify-translation-pairing --write docs/plans/2026-12-13-octopus-cloud-employee-capabilities.md
+/octopus-cloud-employee-capability-expansion-plan:
+  en: 4052f538019b7d73
+  zh: d0d49a5b28344978
+/octopus-cloud-employee-capability-expansion-plan/outcome-and-operating-model:
+  en: 429bf28167cd6a8c
+  zh: 5792f37772107d9a
+/octopus-cloud-employee-capability-expansion-plan/capability-inventory:
+  en: 39992188bc03459f
+  zh: ec515f0172dba58c
+/octopus-cloud-employee-capability-expansion-plan/shared-publication-and-authorization:
+  en: cb2c10a05ef14920
+  zh: bd5d2a63d37d71ed
+/octopus-cloud-employee-capability-expansion-plan/a-publish-the-two-public-web-tools:
+  en: 5331b576899468b5
+  zh: 44bf182721685502
+/octopus-cloud-employee-capability-expansion-plan/b-complete-the-project-material-to-deliverable-workflow:
+  en: 4acb5d428dbbc069
+  zh: ec1efc40b46b646e
+/octopus-cloud-employee-capability-expansion-plan/c-complete-ongoing-work-and-channel-parity:
+  en: 0b6abe5137f91821
+  zh: 287c2b27baddd03a
+/octopus-cloud-employee-capability-expansion-plan/d-add-institution-authorized-operations:
+  en: 22ca8be72a989690
+  zh: 7c3bcc9dfff494d5
+/octopus-cloud-employee-capability-expansion-plan/review-implementation-and-handoff:
+  en: 0362870b36c0bd2d
+  zh: d6df51ec877c52b8
