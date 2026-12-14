@@ -6,7 +6,9 @@
  * Wraps `@deepseek-ai/dsh-experimental-im-feishu/lib/store-recovery.js` under the release
  * bundle's embedded Node 24 binary so upgrades and binary rollbacks share one verified
  * code path, enforce non-symlink file checks, verify stopped systemd units when requested,
- * reconcile ingress route storage and legacy host profiles/v5-only systemd drop-ins coherently,
+ * reconcile ingress route storage and legacy host profiles/v5-only systemd drop-ins coherently
+ * for in-place installed rollbacks, keep out-of-place `--output-sqlite` staging strictly isolated
+ * (source read-only, requiring `--skip-host-reconcile`, refusing conflicting live host targets),
  * support both cross-schema (`--target-schema-version 4`) and same-schema point-release
  * (`--target-schema-version 5`) first-run rollbacks plus verified idempotent retries,
  * and restore tenant-owned permissions (`0600`) after root-run maintenance.
@@ -14,7 +16,7 @@
 import { execFileSync } from 'node:child_process'
 import { constants as fsConstants, existsSync } from 'node:fs'
 import { promises as fs } from 'node:fs'
-import { dirname, join, resolve } from 'node:path'
+import { basename, dirname, join, resolve } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { pathToFileURL } from 'node:url'
 import {
@@ -132,6 +134,18 @@ async function writeProfileFileAtomic(profileDir, fileName, contents, mode, owne
     execFileSync('chown', [owner, tmpPath], { stdio: 'pipe' })
   }
   await fs.rename(tmpPath, destPath)
+}
+
+/**
+ * Canonicalize a target file path by resolving its parent directory via `realpath` when present,
+ * falling back to `path.resolve`, so symlinked prefixes like `/tmp` vs `/private/tmp` compare cleanly.
+ * @param {string} targetPath - Absolute or relative path.
+ * @returns {Promise<string>} Canonical path for equality checks.
+ */
+async function canonicalTargetPath(targetPath) {
+  const abs = resolve(targetPath)
+  const parentReal = await fs.realpath(dirname(abs)).catch(() => dirname(abs))
+  return join(parentReal, basename(abs))
 }
 
 /**
@@ -697,16 +711,66 @@ async function main() {
         `Flag --newer-sqlite tenant slug '${newerSlug}' contradicts --output-sqlite tenant slug '${outputSlug}'. No files were modified.`,
       )
     }
-    const detectedSlug = outputSlug ?? newerSlug
+    const canonicalNewer = await canonicalTargetPath(newerSqlitePath)
+    const canonicalOutput = await canonicalTargetPath(outputSqlitePath)
+    const isInPlace = canonicalNewer === canonicalOutput
+    const isOutOfPlace = !isInPlace
+    const identitySlug = outputSlug ?? newerSlug
+    const isInstalledInPlace = outputSlug !== undefined && isInPlace
+
+    // Enforce strict out-of-place isolation BEFORE resolving live host targets or mutating any file:
+    // out-of-place staging keeps the live source read-only and refuses conflicting live host options.
+    if (isOutOfPlace) {
+      if (explicitTargetReleaseRaw !== undefined) {
+        throw createCodedError(
+          'INVALID_ARGUMENT',
+          'Flag --target-release-dir cannot be combined with out-of-place --output-sqlite staging; set --output-sqlite equal to --newer-sqlite for an in-place host rollback. No files were modified.',
+        )
+      }
+      if (!skipHostReconcile && (newerSlug !== undefined || outputSlug !== undefined)) {
+        throw createCodedError(
+          'INVALID_ARGUMENT',
+          'Out-of-place --output-sqlite cannot reconcile installed host profiles, systemd drop-ins, or /opt/octopus/current while live --newer-sqlite remains in place; pass --skip-host-reconcile for isolated staging or set --output-sqlite equal to --newer-sqlite for in-place rollback. No files were modified.',
+        )
+      }
+      if (newerSlug !== undefined && dirname(canonicalOutput) === dirname(canonicalNewer)) {
+        throw createCodedError(
+          'INVALID_ARGUMENT',
+          `Out-of-place --output-sqlite '${outputSqlitePath}' must use an isolated directory separate from live store '${newerSqlitePath}' so live revocations-carryforward.json is not overwritten. No files were modified.`,
+        )
+      }
+      if (explicitIngressSqlite !== undefined) {
+        const canonicalIngress = await canonicalTargetPath(explicitIngressSqlite)
+        const canonicalDefaultIngress = await canonicalTargetPath(DEFAULT_INGRESS_SQLITE)
+        if (canonicalIngress === canonicalDefaultIngress) {
+          throw createCodedError(
+            'INVALID_ARGUMENT',
+            `Out-of-place --output-sqlite cannot mutate live installed ingress store '${DEFAULT_INGRESS_SQLITE}'; omit --ingress-sqlite or pass an isolated copy. No files were modified.`,
+          )
+        }
+      }
+      if (publishRoot !== undefined && newerSlug !== undefined) {
+        const livePublishRoot = await canonicalTargetPath(`/var/lib/dsh-im/${newerSlug}/state/deployments/snapshots`)
+        const canonicalPublishRoot = await canonicalTargetPath(publishRoot)
+        if (canonicalPublishRoot === livePublishRoot) {
+          throw createCodedError(
+            'INVALID_ARGUMENT',
+            `Out-of-place --output-sqlite cannot mutate live snapshot publish root '${publishRoot}'; omit --publish-root or pass an isolated copy. No files were modified.`,
+          )
+        }
+      }
+    }
+
     const expectedTenantId = await resolveEffectiveExpectedTenantId(
-      detectedSlug,
+      identitySlug,
       explicitExpectedTenantId,
-      !skipHostReconcile && detectedSlug !== undefined,
+      isInstalledInPlace && !skipHostReconcile,
     )
 
+    const hostReconcileSlug = isInstalledInPlace ? outputSlug : undefined
     const ingressSqlitePath = explicitIngressSqlite !== undefined
       ? resolve(explicitIngressSqlite)
-      : (detectedSlug !== undefined && existsSync(DEFAULT_INGRESS_SQLITE) ? DEFAULT_INGRESS_SQLITE : undefined)
+      : (isInstalledInPlace && existsSync(DEFAULT_INGRESS_SQLITE) ? DEFAULT_INGRESS_SQLITE : undefined)
     const ingressOwner = explicitIngressOwner
       ?? (ingressSqlitePath === DEFAULT_INGRESS_SQLITE ? DEFAULT_INGRESS_OWNER : undefined)
     const effectiveIngressUnit = explicitIngressUnit
@@ -727,7 +791,7 @@ async function main() {
     // Validate the exact legacy target release identity and host paths BEFORE any mutation.
     const hostRollbackPlan = await preflightHostRollbackPlan({
       installRoot,
-      detectedSlug,
+      detectedSlug: hostReconcileSlug,
       explicitTargetReleaseRaw,
       targetSchemaVersion,
       skipHostReconcile,
@@ -755,11 +819,11 @@ async function main() {
       await restoreStorePermissions(ingressSqlitePath, ingressOwner)
     }
 
-    const hostRollback = skipHostReconcile
+    const hostRollback = skipHostReconcile || !isInstalledInPlace
       ? undefined
       : await reconcileHostRollbackState({
           installRoot,
-          detectedSlug,
+          detectedSlug: hostReconcileSlug,
           plan: hostRollbackPlan,
           targetSchemaVersion,
           backupDir,

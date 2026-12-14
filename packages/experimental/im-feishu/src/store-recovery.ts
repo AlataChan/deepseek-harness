@@ -10,9 +10,14 @@
  *   `revocations-carryforward.json`, retiring prior-cycle backups on schema advance while
  *   retaining same-cycle lower-schema backups across same-schema point upgrades.
  * - First-run rollback validates backup SHA-256 attribution against the current epoch's active
- *   backups before mutating any file, projects acknowledged revocations (scoped by
- *   `sourceRevision`/`revisionId` for shared employees) and monotonic settled delivery states,
- *   and transitions the store to `phase: 'rolled_back'` with cryptographic state digests.
+ *   backups before mutating any file, projects acknowledged revocations (including pre-backup
+ *   shared-employee revisions withdrawn and replaced before rollback, scoped strictly by immutable
+ *   `revisionId`/`manifestDigest`), carries forward settled/suppressed pre-backup and post-backup
+ *   deliveries plus same-schema `web_dispatch_audit` / `capability_disable_ops`, and transitions
+ *   the store to `phase: 'rolled_back'` with cryptographic state digests.
+ * - Out-of-place recovery (`outputSqlitePath !== newerSqlitePath`) leaves the source database
+ *   read-only and never auto-infers or mutates live snapshot `current` pointers outside an
+ *   isolated output directory.
  * - In-place retries against an active rollback succeed idempotently only when both tenant and
  *   previously verified ingress stores remain logically unchanged (including when ingress is
  *   omitted on retry, which verifies and preserves the prior ingress state identity).
@@ -22,7 +27,7 @@
 
 import { createHash, randomUUID } from 'node:crypto'
 import { copyFile, lstat, mkdir, open, readdir, readFile, rename, stat, unlink } from 'node:fs/promises'
-import { basename, dirname, join } from 'node:path'
+import { basename, dirname, join, resolve } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { z } from 'zod'
 import {
@@ -411,6 +416,15 @@ const carriedSettledDeliverySchema = z.object({
 
 type CarriedSettledDeliveryRecord = z.infer<typeof carriedSettledDeliverySchema>
 
+const carriedPostBackupDeliverySchema = z.object({
+  deliveryKey: z.string().min(1),
+  pin: z.record(z.string(), z.unknown()),
+  suppressed: z.boolean().optional(),
+  carriedReceipt: z.record(z.string(), z.unknown()).nullable().optional(),
+}).strict()
+
+type CarriedPostBackupDeliveryRecord = z.infer<typeof carriedPostBackupDeliverySchema>
+
 const carriedWebDispatchAuditEntrySchema = z.object({
   key: z.string().min(1),
   record: z.record(z.string(), z.unknown()),
@@ -466,6 +480,7 @@ const rollbackCarryForwardLedgerSchema = z.object({
   restoredStateSha256: z.string().regex(SHA256_HEX_RE).optional(),
   ingressRestoredStateSha256: z.string().regex(SHA256_HEX_RE).optional(),
   carriedSettledDeliveries: z.array(carriedSettledDeliverySchema).optional(),
+  carriedPostBackupDeliveries: z.array(carriedPostBackupDeliverySchema).optional(),
   carriedWebDispatchAuditEntries: z.array(carriedWebDispatchAuditEntrySchema).optional(),
   preservedCapabilityDisableOps: z.array(capabilityDisableOpRecordSchema).optional(),
   upgradeLineage: upgradeLineageSchema.optional(),
@@ -1910,19 +1925,32 @@ function formatErrorMessage(error: unknown): string {
 async function resolveRollbackPublishRoot(
   explicitPublishRoot: string | undefined,
   outputSqlitePath: string,
+  newerSqlitePath: string,
   backupRevisions: Map<string, Record<string, unknown>>,
   newerRevisions: Map<string, Record<string, unknown>>,
 ): Promise<string | null> {
   if (explicitPublishRoot !== undefined) return explicitPublishRoot
-  const defaultRoot = join(dirname(outputSqlitePath), 'deployments', 'snapshots')
-  const defaultStat = await lstat(defaultRoot).catch((error: unknown) => {
-    if (isErrnoCode(error, 'ENOENT')) return null
-    throw new StoreRecoveryError(
-      'ROLLBACK_PROJECTION_UNSAFE',
-      `Snapshot publish root '${defaultRoot}' could not be inspected: ${formatErrorMessage(error)}`,
-    )
-  })
-  if (defaultStat !== null) return defaultRoot
+  const resolvedOutput = resolve(outputSqlitePath)
+  const resolvedNewer = resolve(newerSqlitePath)
+  const isInPlace = resolvedOutput === resolvedNewer
+  const sameDirectoryAsSource = dirname(resolvedOutput) === dirname(resolvedNewer)
+
+  // Only inspect `<dirname(output)>/deployments/snapshots` when operating in-place OR when
+  // the out-of-place output lives in its own isolated directory separate from the live source.
+  if (isInPlace || !sameDirectoryAsSource) {
+    const defaultRoot = join(dirname(outputSqlitePath), 'deployments', 'snapshots')
+    const defaultStat = await lstat(defaultRoot).catch((error: unknown) => {
+      if (isErrnoCode(error, 'ENOENT')) return null
+      throw new StoreRecoveryError(
+        'ROLLBACK_PROJECTION_UNSAFE',
+        `Snapshot publish root '${defaultRoot}' could not be inspected: ${formatErrorMessage(error)}`,
+      )
+    })
+    if (defaultStat !== null) return defaultRoot
+  }
+
+  // Never infer a live snapshot directory from `rev.snapshotPath` during out-of-place recovery.
+  if (!isInPlace) return null
 
   const inferredCandidates = new Set<string>()
   for (const rev of [...backupRevisions.values(), ...newerRevisions.values()]) {
@@ -2902,6 +2930,7 @@ export async function recoverStoreForBinaryRollback(options: {
   const publishRoot = await resolveRollbackPublishRoot(
     options.publishRoot,
     options.outputSqlitePath,
+    options.newerSqlitePath,
     backupRevisions,
     newerRevisions,
   )
@@ -3031,11 +3060,15 @@ export async function recoverStoreForBinaryRollback(options: {
     ? sameBackupRecordedAt
     : new Date().toISOString()
   const priorCarriedSettledByKey = new Map<string, CarriedSettledDeliveryRecord>()
+  const priorCarriedPostBackupByKey = new Map<string, CarriedPostBackupDeliveryRecord>()
   const priorCarriedAuditByKey = new Map<string, Record<string, unknown>>()
   if (isAlreadyRecoveredInput) {
     for (const { ledger } of sameBackupActiveRollbackLedgers) {
       for (const item of ledger.carriedSettledDeliveries ?? []) {
         priorCarriedSettledByKey.set(item.deliveryKey, item)
+      }
+      for (const item of ledger.carriedPostBackupDeliveries ?? []) {
+        priorCarriedPostBackupByKey.set(item.deliveryKey, item)
       }
       for (const item of ledger.carriedWebDispatchAuditEntries ?? []) {
         priorCarriedAuditByKey.set(item.key, item.record)
@@ -3043,6 +3076,7 @@ export async function recoverStoreForBinaryRollback(options: {
     }
   }
   const carriedSettledDeliveries: CarriedSettledDeliveryRecord[] = []
+  const carriedPostBackupDeliveries: CarriedPostBackupDeliveryRecord[] = []
   const carriedWebDispatchAuditEntries: CarriedWebDispatchAuditEntry[] = []
   let restoredStateSha256: string
   let ingressRestoredStateSha256: string | undefined
@@ -3222,6 +3256,38 @@ export async function recoverStoreForBinaryRollback(options: {
           mergeScopedWithdrawalRecord(finalScopedWithdrawals, empId, maxSrcRev, withdrawnRevs, withdrawnDigests)
         }
       }
+      // `publishSharedEmployee` appends to `publishedRevisionIds` monotonically unless an admin
+      // withdrew the entry (`withdrawn: true`), which resets `publishedRevisionIds` to `[newRevId]`.
+      // Any pre-backup revision missing from `newerEntry.publishedRevisionIds` was therefore
+      // withdrawn before replacement and must remain withdrawn after rollback and re-upgrade.
+      if (!isAlreadyRecoveredInput) {
+        for (const [empId, backupEntry] of backupSharedEmployees) {
+          const newerEntry = newerSharedEmployees.get(empId)
+          if (newerEntry === undefined || newerEntry.withdrawn === true) continue
+          const backupMeta = extractSharedEmployeeRevisionMeta(backupEntry)
+          const newerMeta = extractSharedEmployeeRevisionMeta(newerEntry)
+          const newerPinSet = new Set<string>(newerMeta.publishedRevisionIds)
+          if (newerMeta.revisionId !== null) newerPinSet.add(newerMeta.revisionId)
+          const backupCandidateRevs = new Set<string>(backupMeta.publishedRevisionIds)
+          if (backupMeta.revisionId !== null) backupCandidateRevs.add(backupMeta.revisionId)
+          const strippedRevs: string[] = []
+          for (const revId of backupCandidateRevs) {
+            if (!newerPinSet.has(revId)) {
+              strippedRevs.push(revId)
+            }
+          }
+          if (strippedRevs.length > 0) {
+            const strippedDigests = collectRevisionDigests(backupRevisions, strippedRevs)
+            mergeScopedWithdrawalRecord(
+              finalScopedWithdrawals,
+              empId,
+              backupMeta.sourceRevision ?? 0,
+              strippedRevs,
+              strippedDigests,
+            )
+          }
+        }
+      }
       for (const [empId, backupEntry] of backupSharedEmployees) {
         const { revisionId, sourceRevision, publishedRevisionIds } = extractSharedEmployeeRevisionMeta(backupEntry)
         const entryDigest = readValidManifestDigestForRevision(backupRevisions, revisionId)
@@ -3331,17 +3397,18 @@ export async function recoverStoreForBinaryRollback(options: {
       }
 
       // Suppress pre-upgrade queued/outbox pinned deliveries belonging to revoked revisions so
-      // authorizePublishedResult returns decision='deny' for both private DM and group paths, and
+      // authorizePublishedResult returns decision='deny' for both private DM and group paths,
       // carry forward monotonic settled ('sent'/'unknown') delivery outcomes plus same-schema web
-      // capability suppression & audit settlement so rollback never re-arms outbound delivery or
-      // loses acknowledged post-backup web-capability suppression.
+      // capability suppression & audit settlement, and carry forward post-backup pinned deliveries
+      // so neither unmodified legacy v4 nor rolled-back v5 can fail open on stale outbox rows.
       const suppressedAuditDeliveryKeys = new Set<string>()
+      const allWebAuditDeliveryKeys = new Set<string>()
       for (const auditRow of newerWebAudit.values()) {
-        if (
-          typeof auditRow.deliveryKey === 'string'
-          && (auditRow.outcome === 'suppressed_after_revocation' || auditRow.settlementStatus === 'suppressed')
-        ) {
-          suppressedAuditDeliveryKeys.add(auditRow.deliveryKey)
+        if (typeof auditRow.deliveryKey === 'string') {
+          allWebAuditDeliveryKeys.add(auditRow.deliveryKey)
+          if (auditRow.outcome === 'suppressed_after_revocation' || auditRow.settlementStatus === 'suppressed') {
+            suppressedAuditDeliveryKeys.add(auditRow.deliveryKey)
+          }
         }
       }
       for (const [deliveryKey, pin] of backupDeliveries) {
@@ -3392,12 +3459,19 @@ export async function recoverStoreForBinaryRollback(options: {
           if (backupGroupStatus === 'pending' && isSettledDeliveryStatus(newerPin?.groupNoticeStatus)) {
             nextGroupStatus = newerPin.groupNoticeStatus
           }
+          const newerPinWebSuppressed = newerPin?.webCapabilityRevoked === true || suppressedAuditDeliveryKeys.has(deliveryKey)
           if (
             options.targetSchemaVersion >= CLOUD_DEPLOYMENT_SCHEMA_VERSION
             && !backupWebRevoked
-            && (newerPin?.webCapabilityRevoked === true || suppressedAuditDeliveryKeys.has(deliveryKey))
+            && newerPinWebSuppressed
           ) {
             nextWebRevoked = true
+          } else if (
+            options.targetSchemaVersion < CLOUD_DEPLOYMENT_SCHEMA_VERSION
+            && newerPinWebSuppressed
+          ) {
+            if (nextResultStatus !== 'sent') nextResultStatus = 'unknown'
+            if (nextGroupStatus !== 'sent') nextGroupStatus = 'unknown'
           }
           if (options.targetSchemaVersion >= CLOUD_DEPLOYMENT_SCHEMA_VERSION && newerPin !== undefined) {
             if (typeof newerPin.resultMessageId === 'string' || newerPin.resultMessageId === null) {
@@ -3476,9 +3550,93 @@ export async function recoverStoreForBinaryRollback(options: {
         }
       }
 
+      // Carry forward post-backup pinned_deliveries (admitted after the backup was taken) so
+      // rolled-back v5 and unmodified legacy v4 never drop durable denial/terminal outbox state
+      // and fall open to allow when ingress retries authorize_result.
+      const postBackupEntriesToApply = new Map<string, CarriedPostBackupDeliveryRecord>()
+      if (!isAlreadyRecoveredInput) {
+        for (const [deliveryKey, newerPin] of newerDeliveries) {
+          if (backupDeliveries.has(deliveryKey)) continue
+          const pinRevId = typeof newerPin.revisionId === 'string' ? newerPin.revisionId : null
+          const pinRevoked = pinRevId !== null && revokedRevisionSet.has(pinRevId)
+          const pinFromPostBackupRev = pinRevId !== null && !backupRevisions.has(pinRevId)
+          const pinWebRevoked = newerPin.webCapabilityRevoked === true || suppressedAuditDeliveryKeys.has(deliveryKey)
+          const pinHasWebAudit = allWebAuditDeliveryKeys.has(deliveryKey)
+          const pinResultSettled = isSettledDeliveryStatus(newerPin.resultDeliveryStatus)
+          const pinGroupSettled = isSettledDeliveryStatus(newerPin.groupNoticeStatus)
+          const newerReceipt = newerReceipts.get(deliveryKey)
+          const carriedPin: Record<string, unknown> = { ...newerPin }
+          let suppressed = false
+          let carriedReceipt: Record<string, unknown> | undefined
+          if (options.targetSchemaVersion >= CLOUD_DEPLOYMENT_SCHEMA_VERSION) {
+            if (pinWebRevoked) {
+              carriedPin.webCapabilityRevoked = true
+              suppressed = true
+            }
+            if (pinRevoked || pinFromPostBackupRev) {
+              carriedPin.snapshotVersion = REVOKED_TOMBSTONE_SNAPSHOT_VERSION
+              carriedPin.snapshotPath = REVOKED_TOMBSTONE_SNAPSHOT_PATH
+              carriedPin.groupReadable = false
+              carriedPin.routeId = null
+              carriedPin.boundGroupChatId = null
+              carriedPin.recipientPolicy = 'dm_only'
+              carriedPin.boundRoute = null
+              if (pinRevoked) suppressed = true
+            }
+            if (newerReceipt !== undefined && (newerReceipt.status === 'failed' || pinResultSettled || pinGroupSettled)) {
+              carriedReceipt = newerReceipt
+            }
+          } else {
+            delete carriedPin.audienceScope
+            delete carriedPin.resultMessageId
+            delete carriedPin.resultDestination
+            delete carriedPin.webCapabilityRevoked
+            const mustBlockOnV4 = pinRevoked || pinFromPostBackupRev || pinWebRevoked || pinHasWebAudit
+            if (mustBlockOnV4) {
+              carriedPin.snapshotVersion = REVOKED_TOMBSTONE_SNAPSHOT_VERSION
+              carriedPin.snapshotPath = REVOKED_TOMBSTONE_SNAPSHOT_PATH
+              carriedPin.groupReadable = false
+              carriedPin.routeId = null
+              carriedPin.boundGroupChatId = null
+              carriedPin.recipientPolicy = 'dm_only'
+              carriedPin.boundRoute = null
+              carriedPin.resultDeliveryStatus = carriedPin.resultDeliveryStatus === 'sent' ? 'sent' : 'unknown'
+              carriedPin.groupNoticeStatus = carriedPin.groupNoticeStatus === 'sent' ? 'sent' : 'unknown'
+              suppressed = true
+            }
+          }
+          postBackupEntriesToApply.set(deliveryKey, {
+            deliveryKey,
+            pin: carriedPin,
+            ...(suppressed ? { suppressed: true } : {}),
+            ...(carriedReceipt !== undefined ? { carriedReceipt } : {}),
+          })
+        }
+      } else {
+        for (const [deliveryKey, item] of priorCarriedPostBackupByKey) {
+          postBackupEntriesToApply.set(deliveryKey, item)
+        }
+      }
+      for (const deliveryKey of [...postBackupEntriesToApply.keys()].sort()) {
+        const entry = postBackupEntriesToApply.get(deliveryKey)
+        if (entry === undefined) continue
+        upsertTableRowIfExists(restoredDb, domainName, 'pinned_deliveries', deliveryKey, entry.pin)
+        if (entry.suppressed === true && !suppressedPinnedDeliveryKeys.includes(deliveryKey)) {
+          suppressedPinnedDeliveryKeys.push(deliveryKey)
+        }
+        if (entry.carriedReceipt !== undefined && tableExists(restoredDb, TENANT_RECEIPT_DOMAIN_NAME, 'receipts')) {
+          if (entry.carriedReceipt === null) {
+            deleteTableRowIfExists(restoredDb, TENANT_RECEIPT_DOMAIN_NAME, 'receipts', deliveryKey)
+          } else {
+            upsertTableRowIfExists(restoredDb, TENANT_RECEIPT_DOMAIN_NAME, 'receipts', deliveryKey, entry.carriedReceipt)
+          }
+        }
+        carriedPostBackupDeliveries.push(entry)
+      }
+
       // On same-schema v5+ binary rollback, project acknowledged capability disables, disable-op
-      // idempotency keys, monotonic authorizationSeq, and web_dispatch_audit rows for touched
-      // pre-backup deliveries directly into the restored v5 database.
+      // idempotency keys, monotonic authorizationSeq, and all web_dispatch_audit rows directly into
+      // the restored v5 database so both pre-backup and post-backup delivery audit state persists.
       if (options.targetSchemaVersion >= CLOUD_DEPLOYMENT_SCHEMA_VERSION) {
         applyCapabilityAuthorizationsToDb(
           restoredDb,
@@ -3491,9 +3649,7 @@ export async function recoverStoreForBinaryRollback(options: {
         const auditToCarry = new Map<string, Record<string, unknown>>()
         if (!isAlreadyRecoveredInput) {
           for (const [auditKey, auditRow] of newerWebAudit) {
-            if (typeof auditRow.deliveryKey === 'string' && backupDeliveries.has(auditRow.deliveryKey)) {
-              auditToCarry.set(auditKey, auditRow)
-            }
+            auditToCarry.set(auditKey, auditRow)
           }
         } else {
           for (const [auditKey, auditRow] of priorCarriedAuditByKey) {
@@ -3684,6 +3840,29 @@ export async function recoverStoreForBinaryRollback(options: {
             if (snapNum > maxAllocatedSnapshotNumber) maxAllocatedSnapshotNumber = snapNum
           }
           const revNum = parseRevisionNumber(key)
+          if (revNum !== null && revNum > maxAllocatedRevisionNumber) maxAllocatedRevisionNumber = revNum
+        }
+      }
+
+      const existingRestoredRevs = readTableEntries(restoredDb, domainName, 'revisions')
+      for (const entry of carriedPostBackupDeliveries) {
+        const pinRevId = typeof entry.pin.revisionId === 'string' && entry.pin.revisionId.length > 0
+          ? entry.pin.revisionId
+          : null
+        if (pinRevId === null || existingRestoredRevs.has(pinRevId)) continue
+        const tombstone = buildReservationTombstoneRevision({
+          revisionId: pinRevId,
+          snapshotVersion: REVOKED_TOMBSTONE_SNAPSHOT_VERSION,
+          manifestDigest: '0'.repeat(64),
+          createdAt: nowIso,
+          uploadRequestId: `reserved-post-backup-delivery:${pinRevId}`,
+          lastError: 'Pinned by post-backup delivery before binary rollback; fail closed',
+          targetSchemaVersion: options.targetSchemaVersion,
+        })
+        if (upsertTableRowIfExists(restoredDb, domainName, 'revisions', pinRevId, tombstone)) {
+          existingRestoredRevs.set(pinRevId, tombstone)
+          if (!reservedRevisionIds.includes(pinRevId)) reservedRevisionIds.push(pinRevId)
+          const revNum = parseRevisionNumber(pinRevId)
           if (revNum !== null && revNum > maxAllocatedRevisionNumber) maxAllocatedRevisionNumber = revNum
         }
       }
@@ -4047,6 +4226,7 @@ export async function recoverStoreForBinaryRollback(options: {
   const effectiveLedgerIngressSha256 = ingressRestoredStateSha256 ?? preservedPriorIngressStateSha256
   const effectiveLedgerIngressReconciliation = ingressReconciliation ?? preservedPriorIngressReconciliation
   const sortedCarriedSettledDeliveries = [...carriedSettledDeliveries].sort((a, b) => a.deliveryKey.localeCompare(b.deliveryKey))
+  const sortedCarriedPostBackupDeliveries = [...carriedPostBackupDeliveries].sort((a, b) => a.deliveryKey.localeCompare(b.deliveryKey))
   const sortedCarriedWebAudit = [...carriedWebDispatchAuditEntries].sort((a, b) => a.key.localeCompare(b.key))
   const carryForwardLedgerPath = outputLedgerPath
   const carryForwardLedgerSha256 = await writeAtomicJson(carryForwardLedgerPath, {
@@ -4058,6 +4238,7 @@ export async function recoverStoreForBinaryRollback(options: {
     restoredStateSha256,
     ...(effectiveLedgerIngressSha256 !== undefined ? { ingressRestoredStateSha256: effectiveLedgerIngressSha256 } : {}),
     ...(sortedCarriedSettledDeliveries.length > 0 ? { carriedSettledDeliveries: sortedCarriedSettledDeliveries } : {}),
+    ...(sortedCarriedPostBackupDeliveries.length > 0 ? { carriedPostBackupDeliveries: sortedCarriedPostBackupDeliveries } : {}),
     ...(sortedCarriedWebAudit.length > 0 ? { carriedWebDispatchAuditEntries: sortedCarriedWebAudit } : {}),
     ...(preservedCapabilityDisableOps.length > 0 ? { preservedCapabilityDisableOps } : {}),
     ...(nextRollbackLineage !== undefined ? { upgradeLineage: nextRollbackLineage } : {}),

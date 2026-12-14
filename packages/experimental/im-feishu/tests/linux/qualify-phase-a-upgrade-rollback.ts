@@ -1772,6 +1772,109 @@ systemctl daemon-reload`)
     `Manual backup must preserve dsh-im-a:dsh-im-a 600 on tenant-runtime.sqlite, got ${manualBkpOwnerCheck}`,
   )
 
+  // (k) Finding 1.1o packaged out-of-place isolation & conflicting-option refusal checks BEFORE in-place rollback:
+  //     (1) Conflicting out-of-place host options (omitting `--skip-host-reconcile`, passing
+  //         `--target-release-dir`, passing live `--ingress-sqlite`, or writing into live tenant
+  //         state directory) refuse fail-closed (`INVALID_ARGUMENT`) with zero mutation.
+  //     (2) Out-of-place staging with `--skip-host-reconcile` writes ONLY isolated output & ledger
+  //         while leaving live tenant SQLite, shared ingress DB, live snapshots/current, profiles,
+  //         drop-ins, and `/opt/octopus/current` 100% byte-identical so the subsequent real
+  //         in-place rollback proceeds without side effects.
+  const snapshotExtendedHostSurface = async () => JSON.parse(await inside(
+    '/opt/octopus/current/bin/node', '--input-type=module', '-e',
+    `import { createHash } from 'node:crypto';
+     import { existsSync, readFileSync, realpathSync } from 'node:fs';
+     const h = p => existsSync(p) ? createHash('sha256').update(readFileSync(p)).digest('hex') : null;
+     console.log(JSON.stringify({
+       currentTarget: realpathSync('/opt/octopus/current'),
+       sqliteSha: h('/var/lib/dsh-im/a/state/tenant-runtime.sqlite'),
+       ingressSha: h('/var/lib/dsh-im/ingress/state/ingress-routes.sqlite'),
+       patchSha: h('/var/lib/dsh-im/a/home/profiles/tenant-a-resident/cordis.patch.yml'),
+       dropInExists: existsSync('/etc/systemd/system/dsh-im-a-resident.service.d/85-octopus-web-search.conf'),
+       ledgerSha: h('/var/lib/dsh-im/a/state/revocations-carryforward.json'),
+       snapshotCurrentSha: h('/var/lib/dsh-im/a/state/deployments/snapshots/current'),
+     }));`,
+  )) as Record<string, unknown>
+
+  const preOopSurface = await snapshotExtendedHostSurface()
+  const oopNoSkipRefusal = await insideExit([
+    '/opt/octopus/bin/octopus-store-recovery', 'recover-rollback',
+    '--backup-dir', manualV5BkpDir,
+    '--newer-sqlite', '/var/lib/dsh-im/a/state/tenant-runtime.sqlite',
+    '--output-sqlite', '/tmp/qa-oop-refuse/staged.sqlite',
+    '--target-schema-version', '5',
+  ])
+  requireCondition(
+    oopNoSkipRefusal.code !== 0 && oopNoSkipRefusal.stderr.includes('INVALID_ARGUMENT'),
+    `Out-of-place without --skip-host-reconcile must refuse with INVALID_ARGUMENT, got: ${oopNoSkipRefusal.stderr}`,
+  )
+  const oopWithTargetReleaseRefusal = await insideExit([
+    '/opt/octopus/bin/octopus-store-recovery', 'recover-rollback',
+    '--backup-dir', manualV5BkpDir,
+    '--newer-sqlite', '/var/lib/dsh-im/a/state/tenant-runtime.sqlite',
+    '--output-sqlite', '/tmp/qa-oop-refuse/staged.sqlite',
+    '--target-schema-version', '5',
+    '--target-release-dir', v5BeforePointDir,
+    '--skip-host-reconcile',
+  ])
+  requireCondition(
+    oopWithTargetReleaseRefusal.code !== 0 && oopWithTargetReleaseRefusal.stderr.includes('INVALID_ARGUMENT'),
+    `Out-of-place with --target-release-dir must refuse with INVALID_ARGUMENT, got: ${oopWithTargetReleaseRefusal.stderr}`,
+  )
+  const oopLiveIngressRefusal = await insideExit([
+    '/opt/octopus/bin/octopus-store-recovery', 'recover-rollback',
+    '--backup-dir', manualV5BkpDir,
+    '--newer-sqlite', '/var/lib/dsh-im/a/state/tenant-runtime.sqlite',
+    '--output-sqlite', '/tmp/qa-oop-refuse/staged.sqlite',
+    '--target-schema-version', '5',
+    '--ingress-sqlite', '/var/lib/dsh-im/ingress/state/ingress-routes.sqlite',
+    '--skip-host-reconcile',
+  ])
+  requireCondition(
+    oopLiveIngressRefusal.code !== 0 && oopLiveIngressRefusal.stderr.includes('INVALID_ARGUMENT'),
+    `Out-of-place with live ingress store must refuse with INVALID_ARGUMENT, got: ${oopLiveIngressRefusal.stderr}`,
+  )
+  const oopSameLiveDirRefusal = await insideExit([
+    '/opt/octopus/bin/octopus-store-recovery', 'recover-rollback',
+    '--backup-dir', manualV5BkpDir,
+    '--newer-sqlite', '/var/lib/dsh-im/a/state/tenant-runtime.sqlite',
+    '--output-sqlite', '/var/lib/dsh-im/a/state/staged-out.sqlite',
+    '--target-schema-version', '5',
+    '--skip-host-reconcile',
+  ])
+  requireCondition(
+    oopSameLiveDirRefusal.code !== 0 && oopSameLiveDirRefusal.stderr.includes('INVALID_ARGUMENT'),
+    `Out-of-place inside live tenant state dir must refuse with INVALID_ARGUMENT, got: ${oopSameLiveDirRefusal.stderr}`,
+  )
+
+  const oopIsolatedOk = await insideExit([
+    '/opt/octopus/bin/octopus-store-recovery', 'recover-rollback',
+    '--backup-dir', manualV5BkpDir,
+    '--newer-sqlite', '/var/lib/dsh-im/a/state/tenant-runtime.sqlite',
+    '--output-sqlite', '/tmp/qa-oop-ok/staged.sqlite',
+    '--target-schema-version', '5',
+    '--skip-host-reconcile',
+  ])
+  requireCondition(oopIsolatedOk.code === 0, `Isolated out-of-place staging failed: ${oopIsolatedOk.stderr}`)
+  const oopOutputsPresent = await inside(
+    '/opt/octopus/current/bin/node', '--input-type=module', '-e',
+    `import { existsSync } from 'node:fs';
+     console.log(JSON.stringify({
+       stagedSqlite: existsSync('/tmp/qa-oop-ok/staged.sqlite'),
+       stagedLedger: existsSync('/tmp/qa-oop-ok/revocations-carryforward.json'),
+     }));`,
+  )
+  requireCondition(
+    oopOutputsPresent === '{"stagedSqlite":true,"stagedLedger":true}',
+    `Expected isolated out-of-place outputs under /tmp/qa-oop-ok, got ${oopOutputsPresent}`,
+  )
+  const postOopSurface = await snapshotExtendedHostSurface()
+  requireCondition(
+    JSON.stringify(postOopSurface) === JSON.stringify(preOopSurface),
+    `Out-of-place staging and refusals must leave all live host files byte-identical: before=${JSON.stringify(preOopSurface)} after=${JSON.stringify(postOopSurface)}`,
+  )
+  await inside('rm', '-rf', '/tmp/qa-oop-refuse', '/tmp/qa-oop-ok')
+
   const manualRbRun1 = await insideExit([
     '/opt/octopus/bin/octopus-store-recovery', 'recover-rollback',
     '--backup-dir', manualV5BkpDir,
@@ -1829,6 +1932,16 @@ systemctl daemon-reload`)
     manualBkpOwnerCheck,
     manualRbRun1AndRun2AfterSiblingOk: true,
     siblingAfterRetry,
+  })
+
+  recordCheck('out_of_place_isolation_and_conflicting_option_refusals', {
+    oopNoSkipRefused: true,
+    oopWithTargetReleaseRefused: true,
+    oopLiveIngressRefused: true,
+    oopSameLiveDirRefused: true,
+    oopIsolatedOk: true,
+    oopOutputsVerified: true,
+    liveHostSurfaceByteIdentical: true,
   })
 
   console.log(JSON.stringify({ ok: true, passedChecks: checks.length, checks, report }, null, 2))

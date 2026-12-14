@@ -2962,11 +2962,70 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
     }
     if (this.cloudDeploymentStore !== undefined) {
       const pinnedDelivery = this.cloudDeploymentStore.getPinnedDelivery(request.deliveryKey)
-      const pinnedSpec = pinnedDelivery !== undefined
-        ? this.cloudDeploymentStore.resolvePinnedExecution(pinnedDelivery)
-        : undefined
-      if (pinnedSpec !== undefined) {
-        return this.authorizePublishedResult(request, pinnedSpec)
+      if (pinnedDelivery !== undefined) {
+        const pinnedSpec = this.cloudDeploymentStore.resolvePinnedExecution(pinnedDelivery)
+        if (pinnedSpec !== undefined) {
+          return this.authorizePublishedResult(request, pinnedSpec)
+        }
+        if (request.purpose === 'group_notice') {
+          if (pinnedDelivery.groupNoticeStatus === 'unknown') {
+            return {
+              id: request.id,
+              type: 'authorize_result_ack',
+              deliveryKey: request.deliveryKey,
+              decision: 'uncertain',
+              reason: 'Previous group notice send confirmation was lost; refusing automatic replay',
+            }
+          }
+          if (pinnedDelivery.groupNoticeStatus === 'sent') {
+            return {
+              id: request.id,
+              type: 'authorize_result_ack',
+              deliveryKey: request.deliveryKey,
+              decision: 'deny',
+              reason: 'Group notice was already confirmed sent',
+            }
+          }
+        } else {
+          if (pinnedDelivery.resultDeliveryStatus === 'unknown') {
+            return {
+              id: request.id,
+              type: 'authorize_result_ack',
+              deliveryKey: request.deliveryKey,
+              decision: 'uncertain',
+              reason: 'Previous result send confirmation was lost; refusing automatic replay',
+            }
+          }
+          if (pinnedDelivery.resultDeliveryStatus === 'sent') {
+            return {
+              id: request.id,
+              type: 'authorize_result_ack',
+              deliveryKey: request.deliveryKey,
+              decision: 'deny',
+              reason: 'Result was already confirmed sent',
+            }
+          }
+        }
+        if (pinnedDelivery.webCapabilityRevoked === true) {
+          await this.cloudDeploymentStore.suppressPinnedDeliveryAfterWebRevocation(request.deliveryKey)
+          return {
+            id: request.id,
+            type: 'authorize_result_ack',
+            deliveryKey: request.deliveryKey,
+            decision: 'deny',
+            reason: 'Web capability was revoked before result delivery',
+          }
+        }
+        const pinnedRev = this.cloudDeploymentStore.getRevision(pinnedDelivery.revisionId)
+        if (pinnedRev === undefined || pinnedRev.status === 'failed' || pinnedRev.revokedAt !== undefined) {
+          return {
+            id: request.id,
+            type: 'authorize_result_ack',
+            deliveryKey: request.deliveryKey,
+            decision: 'deny',
+            reason: `Pinned delivery revision '${pinnedDelivery.revisionId}' is revoked or unavailable`,
+          }
+        }
       }
     }
     if (this.groupDm?.getDispatch(request.deliveryKey)) return this.authorizeGroupDm(request)
@@ -2983,7 +3042,24 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
         }
       }
     }
-    if (!this.tasks) return { id: request.id, type: 'authorize_result_ack', deliveryKey: request.deliveryKey, decision: 'allow', reason: null }
+    if (!this.tasks) {
+      // Cloud-deployment residents authorize outbound results strictly from durable
+      // pinned_deliveries records (or authorized publication commands handled above); missing pins
+      // must fail closed instead of allowing stale outbox sends.
+      if (this.cloudDeploymentStore !== undefined && !this.teams && !this.groupDm) {
+        const pinnedDelivery = this.cloudDeploymentStore.getPinnedDelivery(request.deliveryKey)
+        if (pinnedDelivery === undefined) {
+          return {
+            id: request.id,
+            type: 'authorize_result_ack',
+            deliveryKey: request.deliveryKey,
+            decision: 'deny',
+            reason: 'No durable pinned delivery record authorizes this cloud result',
+          }
+        }
+      }
+      return { id: request.id, type: 'authorize_result_ack', deliveryKey: request.deliveryKey, decision: 'allow', reason: null }
+    }
     const publication = await this.tasks.readPublication(request.deliveryKey)
     if (publication.state === 'incomplete') {
       return { id: request.id, type: 'authorize_result_ack', deliveryKey: request.deliveryKey, decision: 'deny', reason: 'Refresh snapshot is not committed' }
