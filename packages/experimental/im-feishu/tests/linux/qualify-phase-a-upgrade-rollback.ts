@@ -698,7 +698,7 @@ systemctl daemon-reload`)
 
   // Enroll first admin on live v5 systemd and submit a Phase A v3 candidate revision (creating versions/v2 on disk!)
   // so binary rollback MUST reconcile v5 snapshot artifacts for legacy v4 to publish cleanly afterwards.
-  const _enrolledV5 = JSON.parse(await inside(
+  const enrolledV5 = JSON.parse(await inside(
     '/opt/octopus/current/bin/node', '--input-type=module', '-e',
     `import { readFileSync, mkdirSync, writeFileSync } from 'node:fs';
      import {
@@ -772,6 +772,10 @@ systemctl daemon-reload`)
     readonly sessionToken: string
     readonly v5CandidateRevId: string
   }
+  requireCondition(
+    enrolledV5.v5CandidateRevId.length > 0 && enrolledV5.deviceToken.length > 0 && enrolledV5.sessionToken.length > 0,
+    `Expected live v5 enrollment and candidate staging metadata, got ${JSON.stringify(enrolledV5)}`,
+  )
   const v5VersionsOnDisk = (await inside('ls', '/var/lib/dsh-im/a/state/deployments/snapshots/versions')).split(/\s+/).filter(Boolean).sort()
   requireCondition(v5VersionsOnDisk.includes('v2'), `Expected v5 candidate staging to create versions/v2, got ${JSON.stringify(v5VersionsOnDisk)}`)
 
@@ -878,10 +882,9 @@ systemctl daemon-reload`)
     `TARGET_RELEASE_INCOMPATIBLE must perform zero mutations: before=${JSON.stringify(preRefusalSnapshot)} after=${JSON.stringify(postRefusalSnapshot)}`,
   )
 
-  // Save a read-only copy of the v5 SQLite so we can verify BOTH operator orderings cleanly:
+  // Verify BOTH operator orderings cleanly with a genuine in-place double-run:
   // Ordering 1: recover-rollback with `--target-release-dir` while `current` still points to v5.
-  // Ordering 2: retry recover-rollback WITHOUT `--target-release-dir` after `current` points to v4 (via pinned wrapper).
-  await inside('cp', '/var/lib/dsh-im/a/state/tenant-runtime.sqlite', '/var/tmp/v5-newer-copy.sqlite')
+  // Ordering 2: in-place retry of recover-rollback WITHOUT `--target-release-dir` after `current` points to v4.
 
   // (e2) Ordering 1: retry with `--target-release-dir /opt/octopus/releases/0.2.0-v4-baseline` while `current -> v5`!
   const recoveryOrdering1 = await insideExit([
@@ -908,11 +911,20 @@ systemctl daemon-reload`)
     readonly ingressReconciliation?: {
       readonly updated: boolean
       readonly activeRevisionId: string | null
+      readonly activeGeneration: number | null
       readonly activeIngressEnabled: boolean | null
       readonly purgedGenerations: readonly number[]
     }
+    readonly reconciliation: {
+      readonly newerRevisionIds: readonly string[]
+      readonly newerPublicationRequestIds: readonly string[]
+      readonly changedPublicationRequestIds: readonly string[]
+      readonly newerPinnedDeliveryKeys: readonly string[]
+      readonly newerWebDispatchAuditCount: number
+    }
     readonly snapshotReconciliation: {
       readonly onDiskSnapshotVersions: readonly string[]
+      readonly reservedRevisionIds: readonly string[]
       readonly reservedSnapshotVersions: readonly string[]
       readonly nextAllocatedSnapshotVersion: string
       readonly reconciledCurrentPointer: string | null
@@ -944,32 +956,48 @@ systemctl daemon-reload`)
   )
   requireCondition(recoveryReceipt.hostRollback?.systemdReloaded, 'Rollback must reload systemd after drop-in cleanup')
 
-  // (e3) Ordering 2: now that `/opt/octopus/current` points to v4 (lacking octopus-store-recovery.mjs),
-  //      verify `/opt/octopus/bin/octopus-store-recovery recover-rollback` WITHOUT `--target-release-dir`
-  //      runs cleanly via pinned fallback and keeps profile/storage coherent!
+  // (e3) Ordering 2: genuine in-place double-run against the already-recovered v4 SQLite store
+  //      WITHOUT `--target-release-dir` after `/opt/octopus/current` points to v4 (via pinned wrapper).
+  //      Must preserve every revocation, capability disable, authorization sequence, reconciliation
+  //      record, and reservation without manufacturing new revocations or resurrecting rev-preexisting!
   const recoveryOrdering2 = await insideExit([
     '/opt/octopus/bin/octopus-store-recovery', 'recover-rollback',
     '--backup-dir', v4BackupDir,
-    '--newer-sqlite', '/var/tmp/v5-newer-copy.sqlite',
+    '--newer-sqlite', '/var/lib/dsh-im/a/state/tenant-runtime.sqlite',
     '--output-sqlite', '/var/lib/dsh-im/a/state/tenant-runtime.sqlite',
     '--target-schema-version', '4',
     '--owner', 'dsh-im-a:dsh-im-a',
     '--require-stopped-unit', 'dsh-im-a-resident.service',
   ])
-  requireCondition(recoveryOrdering2.code === 0, `Ordering 2 recover-rollback after current->v4 failed: ${recoveryOrdering2.stderr}`)
-  const ordering2Parsed = JSON.parse(recoveryOrdering2.stdout) as {
-    readonly hostRollback?: {
-      readonly switchedCurrentSymlink: boolean
-      readonly targetReleaseSchemaVersion: number | null
-      readonly residentProfileRestored: boolean
-    }
-  }
+  requireCondition(recoveryOrdering2.code === 0, `Ordering 2 in-place recover-rollback retry after current->v4 failed: ${recoveryOrdering2.stderr}`)
+  const ordering2Parsed = JSON.parse(recoveryOrdering2.stdout) as typeof recoveryReceipt
+  requireCondition(ordering2Parsed.ok && ordering2Parsed.restoredSchemaVersion === 4, 'In-place retry must remain on schema v4')
+  requireCondition(ordering2Parsed.preservedRevocations.highestAuthorizationSeq === 5, `In-place retry must preserve highestAuthorizationSeq=5, got ${ordering2Parsed.preservedRevocations.highestAuthorizationSeq}`)
+  requireCondition(ordering2Parsed.preservedRevocations.capabilityDisables.length === 1, `In-place retry must preserve capabilityDisables, got ${JSON.stringify(ordering2Parsed.preservedRevocations.capabilityDisables)}`)
+  requireCondition(JSON.stringify(ordering2Parsed.preservedRevocations.revokedRevisionIds) === '["rev-preexisting"]', `In-place retry must preserve exact revokedRevisionIds without manufacturing new revocations, got ${JSON.stringify(ordering2Parsed.preservedRevocations.revokedRevisionIds)}`)
+  requireCondition(JSON.stringify(ordering2Parsed.preservedRevocations.appliedRevokedRevisionIds) === '["rev-preexisting"]', 'In-place retry must keep rev-preexisting applied as revoked')
+  requireCondition(ordering2Parsed.preservedRevocations.purgedGenerationNumbers.includes(1), 'In-place retry must keep generation 1 purged')
+  requireCondition(
+    ordering2Parsed.ingressReconciliation?.activeRevisionId === 'rev-0'
+    && ordering2Parsed.ingressReconciliation?.activeGeneration === recoveryReceipt.ingressReconciliation?.activeGeneration
+    && ordering2Parsed.ingressReconciliation?.activeIngressEnabled === false,
+    `In-place retry must keep ingress demoted on rev-0 at idempotent generation, got ${JSON.stringify(ordering2Parsed.ingressReconciliation)}`,
+  )
+  requireCondition(
+    ordering2Parsed.snapshotReconciliation.reservedRevisionIds.includes(enrolledV5.v5CandidateRevId)
+    && ordering2Parsed.snapshotReconciliation.reservedSnapshotVersions.includes('v2')
+    && ordering2Parsed.snapshotReconciliation.nextAllocatedSnapshotVersion === 'v3',
+    `In-place retry must preserve v5 candidate reservation without revoking it, got ${JSON.stringify(ordering2Parsed.snapshotReconciliation)}`,
+  )
+  requireCondition(
+    ordering2Parsed.reconciliation.newerRevisionIds.includes(enrolledV5.v5CandidateRevId),
+    `In-place retry must preserve reconciliation evidence for ${enrolledV5.v5CandidateRevId}, got ${JSON.stringify(ordering2Parsed.reconciliation)}`,
+  )
   requireCondition(ordering2Parsed.hostRollback?.switchedCurrentSymlink === false, 'Ordering 2 must not needlessly rewrite current symlink')
   requireCondition(
     ordering2Parsed.hostRollback?.targetReleaseSchemaVersion === 4 && ordering2Parsed.hostRollback.residentProfileRestored,
     'Ordering 2 must validate v4 current and restore profile',
   )
-  await inside('rm', '-f', '/var/tmp/v5-newer-copy.sqlite')
 
   const recoveredOwner = await inside('stat', '-c', '%U:%G:%a', '/var/lib/dsh-im/a/state/tenant-runtime.sqlite')
   requireCondition(recoveredOwner === 'dsh-im-a:dsh-im-a:600', `Recovered SQLite owner/mode mismatch: ${recoveredOwner}`)
@@ -1137,13 +1165,37 @@ systemctl daemon-reload`)
   requireCondition(liveV4PostRollbackPub.currentPtr === 'v3', `Expected rolled-back v4 replacement snapshot v3, got ${liveV4PostRollbackPub.currentPtr}`)
   requireCondition(JSON.stringify(liveV4PostRollbackPub.versions) === '["v1","v2","v3"]', `Expected preserved v1,v2 and new v3, got ${JSON.stringify(liveV4PostRollbackPub.versions)}`)
 
+  // (f2) Accidentally re-running recover-rollback against the old backup AFTER live v4 updates (v3 published)
+  //      MUST fail closed (`ROLLBACK_PROJECTION_UNSAFE`) with ZERO mutations so live v4 updates are never clobbered!
+  await inside('systemctl', 'stop', 'dsh-im-a-resident.service')
+  const postV4UpdateShaBefore = (await inside('sha256sum', '/var/lib/dsh-im/a/state/tenant-runtime.sqlite')).split(/\s+/)[0]
+  const retryAfterV4Updates = await insideExit([
+    '/opt/octopus/bin/octopus-store-recovery', 'recover-rollback',
+    '--backup-dir', v4BackupDir,
+    '--newer-sqlite', '/var/lib/dsh-im/a/state/tenant-runtime.sqlite',
+    '--output-sqlite', '/var/lib/dsh-im/a/state/tenant-runtime.sqlite',
+    '--target-schema-version', '4',
+    '--owner', 'dsh-im-a:dsh-im-a',
+    '--require-stopped-unit', 'dsh-im-a-resident.service',
+  ])
+  requireCondition(
+    retryAfterV4Updates.code !== 0 && retryAfterV4Updates.stderr.includes('ROLLBACK_PROJECTION_UNSAFE'),
+    `Expected ROLLBACK_PROJECTION_UNSAFE when retrying rollback after live v4 publication, got: ${retryAfterV4Updates.stderr}`,
+  )
+  const postV4UpdateShaAfter = (await inside('sha256sum', '/var/lib/dsh-im/a/state/tenant-runtime.sqlite')).split(/\s+/)[0]
+  requireCondition(postV4UpdateShaBefore === postV4UpdateShaAfter, 'Failed retry after live v4 updates must leave tenant-runtime.sqlite unchanged')
+  await inside('systemctl', 'start', 'dsh-im-a-resident.service')
+  await waitForResidentTlsReady(4)
+
   recordCheck('packaged_v4_binary_rollback_and_real_v4_startup', {
+    v5CandidateRevId: enrolledV5.v5CandidateRevId,
     activeServiceGuardRefused: true,
     downgradeRefused: true,
     oldV4OpenResult: v4FailClosedParsed,
     incompatibleTargetRefusedNoMutation: true,
     ordering1TargetReleaseDirSwitchedCurrent: true,
-    ordering2WrapperWorkedAfterCurrentSwitchedToV4: true,
+    ordering2InPlaceDoubleRunPreservedRevocations: true,
+    retryAfterLiveV4UpdatesRefusedNoMutation: true,
     cloudModelProfileOnV4,
     recoveredOwner,
     ingressOwner,

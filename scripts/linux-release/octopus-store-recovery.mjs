@@ -288,6 +288,7 @@ async function validateTargetReleaseDir(candidateDir, targetSchemaVersion, sourc
  *   targetSchemaVersion: number
  *   skipHostReconcile: boolean
  *   requireStoppedUnit: string | undefined
+ *   backupDir: string
  * }} input - Pre-flight validation parameters.
  * @returns {Promise<{ targetReleaseDir: string, observedSchemaVersion: number, switchCurrentSymlink: boolean } | undefined>}
  */
@@ -363,6 +364,8 @@ async function preflightHostRollbackPlan(input) {
               `Refusing to quarantine untrusted systemd drop-in '${dropInPath}'. No storage, profile, systemd, or symlink changes were made.`,
             )
           }
+          const quarantineDir = join(input.backupDir, 'quarantined-systemd')
+          await assertNoSymlinks([quarantineDir, join(quarantineDir, WEB_SEARCH_DROPIN_NAME)])
         }
       }
     }
@@ -455,6 +458,7 @@ async function reconcileHostRollbackState(input) {
           throw createCodedError('UNSAFE_PATH', `Refusing to quarantine untrusted systemd drop-in '${dropInPath}'`)
         }
         const quarantineDir = join(input.backupDir, 'quarantined-systemd')
+        await assertNoSymlinks([quarantineDir, join(quarantineDir, WEB_SEARCH_DROPIN_NAME)])
         await fs.mkdir(quarantineDir, { recursive: true, mode: 0o700 })
         await fs.chmod(quarantineDir, 0o700)
         const quarantinedPath = join(quarantineDir, WEB_SEARCH_DROPIN_NAME)
@@ -576,6 +580,7 @@ async function main() {
       targetSchemaVersion,
       skipHostReconcile,
       requireStoppedUnit,
+      backupDir,
     })
 
     const result = await recovery.recoverStoreForBinaryRollback({

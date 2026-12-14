@@ -18,7 +18,7 @@ import { createServer as createHttpServer } from 'node:http'
 import { chmod, mkdir, mkdtemp, readdir, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import { promisify } from 'node:util'
 import { DatabaseSync } from 'node:sqlite'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -4065,4 +4065,715 @@ describe('Phase A: Real legacy v4 binary-rollback enforcement, ingress route rec
     expect((await readdir(join(publishRoot, 'versions'))).sort()).toEqual(['v1', 'v2', 'v3', 'v4', 'v5', 'v6', 'v7', 'v8'])
     await v5Reup.dispose()
   }, 90_000)
+
+  it('preserves revocations, withdrawn shared employees, capability disables, sequence, and reconciliation across duplicate in-place recover-rollback on real legacy v4 and refuses to clobber live v4 updates', async () => {
+    const root = await makeTempDir('pa-v4-idem-')
+    const { mod: v4Mod, runtimePlugin: v4RuntimePlugin } = await loadLegacyV4ImFeishu(root)
+
+    const stateDir = join(root, 'st')
+    const ingressDir = join(root, 'ing')
+    const sessionsDir = join(root, 'ss')
+    const wsDir = join(root, 'ws')
+    const empWs = join(root, 'ew')
+    await Promise.all([
+      mkdir(stateDir, { recursive: true, mode: 0o700 }),
+      mkdir(ingressDir, { recursive: true, mode: 0o700 }),
+      mkdir(sessionsDir, { recursive: true, mode: 0o700 }),
+      mkdir(wsDir, { recursive: true, mode: 0o700 }),
+      mkdir(empWs, { recursive: true, mode: 0o700 }),
+    ])
+    await chmod(stateDir, 0o700)
+    await chmod(wsDir, 0o700)
+    await writeFile(join(empWs, 'guidelines.md'), '# Guidelines Idem v1\nFollow verified rules.\n')
+
+    // Build a source-plane shim release dir so the real operator CLI script exercises src/store-recovery.ts even on a clean tree.
+    const shimReleaseDir = join(root, 'shim-rel')
+    const shimPkgDir = join(shimReleaseDir, 'node_modules', '@deepseek-ai', 'dsh-experimental-im-feishu')
+    const shimLibDir = join(shimPkgDir, 'lib')
+    await mkdir(shimLibDir, { recursive: true })
+    await writeFile(join(shimPkgDir, 'package.json'), '{"type":"module"}\n')
+    const storeRecoverySrcUrl = pathToFileURL(join(REPO_ROOT, 'packages/experimental/im-feishu/src/store-recovery.ts')).href
+    await writeFile(join(shimLibDir, 'store-recovery.js'), `export * from ${JSON.stringify(storeRecoverySrcUrl)}\n`)
+    const recoveryCliScript = join(REPO_ROOT, 'scripts/linux-release/octopus-store-recovery.mjs')
+    const tsxEsmImport = import.meta.resolve('tsx/esm')
+    const canRunRecoveryCliDirectly = process.platform !== 'linux' || process.getuid?.() === 0
+
+    const runRecoveryCli = async (args: readonly string[]): Promise<{
+      readonly ok: boolean
+      readonly code: number
+      readonly stdout: string
+      readonly stderr: string
+    }> => {
+      try {
+        const res = await execFile(process.execPath, [
+          '--import', tsxEsmImport,
+          recoveryCliScript,
+          ...args,
+          '--release-dir', shimReleaseDir,
+          '--skip-host-reconcile',
+        ], { env: { ...process.env } })
+        return { ok: true, code: 0, stdout: res.stdout, stderr: res.stderr }
+      } catch (error) {
+        const err = error as { readonly code?: number; readonly stdout?: string; readonly stderr?: string }
+        return {
+          ok: false,
+          code: typeof err.code === 'number' ? err.code : 1,
+          stdout: err.stdout ?? '',
+          stderr: err.stderr ?? '',
+        }
+      }
+    }
+
+    const cert = await generateSelfSignedCert(root)
+    const registerPath = join(root, 'admin-register.json')
+    await initAdminRegister({
+      registerPath,
+      tenantId: 'tenant-id',
+      organizationName: 'Idempotent Rollback Org',
+      firstAdmin: {
+        memberId: 'admin-1',
+        displayName: 'Admin One',
+        sshPrincipal: 'admin-1@host',
+        authorizedProjects: ['proj-a'],
+      },
+      hostActor: 'it-root',
+    })
+    const sqlitePath = join(stateDir, 'tenant-runtime.sqlite')
+    const ingressSqlitePath = join(ingressDir, 'ingress-routes.sqlite')
+    const publishRoot = join(stateDir, 'deployments', 'snapshots')
+    const alice: VerifiedPerson = {
+      provider: 'feishu', appId: 'cli_id', tenantId: 'org_id', family: 'open_id', value: 'ou_alice_id',
+    }
+    const route = { provider: 'deepseek-official', model: 'deepseek-chat' } as const
+
+    class IdemReplyAdapter extends LlmAdapter {
+      async *stream(): AsyncIterable<StreamChunk> {
+        yield { type: 'block-start', index: 0, blockType: 'text' }
+        yield { type: 'text-delta', index: 0, text: 'idem-ok' }
+        yield { type: 'block-end', index: 0, block: { type: 'text', text: 'idem-ok' } }
+        yield { type: 'finish', reason: { kind: 'stop' } }
+      }
+    }
+
+    const bootResident = async (plugin: typeof runtimePlugin, sockName: string) => {
+      const ctx = new Context()
+      await mountAgentLoopTestDependencies(ctx)
+      for (const name of ['ask_user_question', 'read', 'write', 'edit'] as const) {
+        if (ctx.tools.get(name) === undefined) {
+          ctx.tools.register(defineTool({
+            name,
+            description: `stub ${name}`,
+            parameters: { file_path: { type: 'string' } },
+            output: { schema: { type: 'string' }, render: (_args, val) => [{ type: 'text', text: val }] },
+            execute: () => Promise.resolve('OK'),
+          }))
+        }
+      }
+      ctx.llm.registerAdapter(['deepseek-official'], new IdemReplyAdapter())
+      await ctx.plugin(JsonlSessionPersistence, { root: sessionsDir, compression: 'none' })
+      await ctx.plugin(AgentLoop, { agents: [] })
+      await ctx.plugin(Storage)
+      await ctx.plugin(plugin, {
+        tenantId: 'tenant-id',
+        operatorIds: ['op-1'],
+        stateDirectory: stateDir,
+        cwd: wsDir,
+        socketPath: join(root, sockName),
+        resident: true,
+        modelSelection: route,
+        adminTls: {
+          host: '127.0.0.1',
+          port: 0,
+          certPath: cert.certPath,
+          keyPath: cert.keyPath,
+          adminRegisterPath: registerPath,
+          authorizedProjects: ['proj-a'],
+          availableModelRoutes: [route],
+          provisionedModelCredentialRefs: ['cred-deepseek-prod'],
+        },
+      })
+      const addr = ctx.get('imAdminTlsAddress')!
+      const store = ctx.get('imCloudDeployment')!
+      let disposed = false
+      return {
+        addr,
+        store,
+        dispose: async () => {
+          if (disposed) return
+          disposed = true
+          await ctx.fiber.dispose().catch(() => undefined)
+        },
+      }
+    }
+
+    // 1. On REAL legacy v4: enroll admin, activate rev-1 (v1), and publish TWO shared employees on unrevoked rev-2 (v2):
+    //    one unrevoked control (emp-keep) and one that will be withdrawn on v5 (emp-withdraw-v5).
+    const v4Init = await bootResident(v4RuntimePlugin, 'v4i.sock')
+    cleanups.push(() => v4Init.dispose())
+    const v4Client = new v4Mod.RemoteResidentAdminClient({
+      endpointUrl: `https://127.0.0.1:${v4Init.addr.port}`,
+      caCertPem: cert.certPem,
+      serverCertSha256: cert.sha256,
+    })
+    const keys = generateDeviceKeyPair()
+    const begun = await v4Client.beginFirstAdminEnrollment({
+      memberId: 'admin-1',
+      deviceLabel: 'Idem Admin Mac',
+      publicKeyPem: keys.publicKeyPem,
+    })
+    await v4Init.store.verifySshChallenge({
+      tenantId: 'tenant-id',
+      challengeId: begun.challengeId,
+      nonce: begun.nonce,
+      memberId: 'admin-1',
+      deviceId: begun.deviceId,
+      publicKeyFingerprint: keys.publicKeyFingerprint,
+      verifiedSshPrincipal: 'admin-1@host',
+      sshKeyKind: 'admin_personal',
+    })
+    const enrolled = await v4Client.completeFirstAdminEnrollment({
+      enrollmentId: begun.enrollmentId,
+      challengeId: begun.challengeId,
+      signatureBase64: signDeviceProof(keys.privateKeyPem, begun.proofChallenge),
+    })
+    const v4Caps = await v4Client.probeCapabilities()
+    const derivedRev1 = await v4Mod.deriveCloudReleaseFromLocalAuthoring({
+      source: { kind: 'employee', profile: { id: 'emp-active-rev1', name: 'Active Rev1', responsibility: 'help', instructions: 'help', revision: 1 } },
+      tenantId: 'tenant-id',
+      projectCode: 'proj-a',
+      workspaceDir: empWs,
+      selectedRelativePaths: ['guidelines.md'],
+      guidelinesFile: 'guidelines.md',
+      defaultModelRoute: route,
+      defaultModelCredentialRef: 'cred-deepseek-prod',
+      inventory: v4Caps.capabilities,
+      desiredAudience: { dmMode: 'verified_grant_only', readers: [alice], approvers: [alice] },
+    })
+    const sub1 = await v4Client.submitPublicationRequest(enrolled.deviceToken, {
+      submissionRequestId: 'sub-id-v4-1',
+      manifest: derivedRev1.manifest,
+      files: derivedRev1.files,
+      audienceScope: 'narrow',
+    })
+    await v4Client.decidePublicationRequest(enrolled.adminSession.sessionToken, {
+      requestId: sub1.request.requestId,
+      decision: 'approve',
+      expectedCandidateRevisionId: sub1.request.candidateRevisionId,
+      expectedManifestDigest: sub1.request.manifestDigest,
+      expectedAudienceDigest: sub1.request.requestedAudienceDigest,
+      expectedAudienceScope: sub1.request.audienceScope,
+      autoActivate: true,
+      enableIngress: false,
+    })
+    const derivedKeep = await v4Mod.deriveCloudReleaseFromLocalAuthoring({
+      source: { kind: 'employee', profile: { id: 'emp-keep', name: 'Keep Shared', responsibility: 'keep', instructions: 'keep', revision: 1 } },
+      tenantId: 'tenant-id',
+      projectCode: 'proj-a',
+      workspaceDir: empWs,
+      selectedRelativePaths: ['guidelines.md'],
+      guidelinesFile: 'guidelines.md',
+      defaultModelRoute: route,
+      defaultModelCredentialRef: 'cred-deepseek-prod',
+      inventory: v4Caps.capabilities,
+      desiredAudience: { dmMode: 'verified_grant_only', readers: [alice], approvers: [alice] },
+    })
+    const v4Admin = v4Init.store.authenticateAdminSessionToken(enrolled.adminSession.sessionToken)
+    await v4Init.store.setSharedPublishing(v4Admin, true)
+    const v4DevActor = v4Init.store.authenticateDeviceToken(enrolled.deviceToken)
+    const sharedKeep = await v4Init.store.publishSharedEmployee(
+      v4DevActor,
+      derivedKeep.manifest,
+      Array.from(derivedKeep.files.entries(), ([relativePath, content]) => ({ relativePath, content })),
+    )
+    const derivedWithdraw = await v4Mod.deriveCloudReleaseFromLocalAuthoring({
+      source: { kind: 'employee', profile: { id: 'emp-withdraw-v5', name: 'Withdraw On V5', responsibility: 'w', instructions: 'w', revision: 1 } },
+      tenantId: 'tenant-id',
+      projectCode: 'proj-a',
+      workspaceDir: empWs,
+      selectedRelativePaths: ['guidelines.md'],
+      guidelinesFile: 'guidelines.md',
+      defaultModelRoute: route,
+      defaultModelCredentialRef: 'cred-deepseek-prod',
+      inventory: v4Caps.capabilities,
+      desiredAudience: { dmMode: 'verified_grant_only', readers: [alice], approvers: [alice] },
+    })
+    const sharedWithdraw = await v4Init.store.publishSharedEmployee(
+      v4DevActor,
+      derivedWithdraw.manifest,
+      Array.from(derivedWithdraw.files.entries(), ([relativePath, content]) => ({ relativePath, content })),
+    )
+    await v4Init.dispose()
+
+    // Seed matching ingress-routes.sqlite pointing at rev-1 (generation 1).
+    {
+      const idb = new DatabaseSync(ingressSqlitePath)
+      idb.exec('CREATE TABLE units (name TEXT PRIMARY KEY, version INTEGER NOT NULL) STRICT')
+      idb.exec('CREATE TABLE "u_im_ingress_deployment_routes_active_routes" (key TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT')
+      idb.exec('CREATE TABLE "u_im_ingress_deployment_routes_prepared_requests" (key TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT')
+      idb.prepare('INSERT INTO units (name, version) VALUES (?, ?)').run('im_ingress_deployment_routes', 2)
+      idb.prepare('INSERT INTO "u_im_ingress_deployment_routes_active_routes" (key, value) VALUES (?, ?)').run(
+        'tenant-id',
+        JSON.stringify({
+          tenantId: 'tenant-id',
+          activeRevisionId: 'rev-1',
+          activeGeneration: 1,
+          activeIngressEnabled: true,
+          activeGroupRoute: null,
+          previousRevisionId: 'rev-0',
+          previousGeneration: 0,
+          previousGroupRoute: null,
+          retainedGenerations: {
+            '0': { generation: 0, revisionId: 'rev-0', ingressEnabled: false, groupRoute: null },
+            '1': { generation: 1, revisionId: 'rev-1', ingressEnabled: true, groupRoute: null },
+          },
+          inFlightDeliveryGenerations: {},
+          releasedFeishuApps: {},
+          updatedAt: new Date().toISOString(),
+        }),
+      )
+      idb.close()
+    }
+
+    // 2. Upgrade v4 -> v5 with verified backup.
+    const backupDir = join(root, 'backup-v4')
+    await upgradeStoreWithVerifiedBackup({ sqlitePath, backupDir })
+
+    // 3. On v5: revoke rev-1, withdraw emp-withdraw-v5, stage+revoke rev-4,
+    //    stage unrevoked rev-5, disable capability, and write 1 web audit row!
+    const v5Boot = await bootResident(runtimePlugin, 'v5a.sock')
+    cleanups.push(() => v5Boot.dispose())
+    const v5Client = new RemoteResidentAdminClient({
+      endpointUrl: `https://127.0.0.1:${v5Boot.addr.port}`,
+      caCertPem: cert.certPem,
+      serverCertSha256: cert.sha256,
+    })
+    const adminActor = v5Boot.store.authenticateAdminSessionToken(enrolled.adminSession.sessionToken)
+    await v5Boot.store.revokeRevision(adminActor, 'rev-1', 'revoke active v4 rev on v5')
+    await v5Boot.store.unpublishSharedEmployee(adminActor, sharedWithdraw.employee.employeeId, sharedWithdraw.employee.revisionId)
+    const v5Caps = await v5Client.probeCapabilities()
+    const derivedRev4 = await deriveCloudReleaseFromLocalAuthoring({
+      source: { kind: 'employee', profile: { id: 'emp-v5-revoked', name: 'V5 Revoked Draft', responsibility: 'r', instructions: 'r', revision: 1 } },
+      tenantId: 'tenant-id',
+      projectCode: 'proj-a',
+      workspaceDir: empWs,
+      selectedRelativePaths: ['guidelines.md'],
+      guidelinesFile: 'guidelines.md',
+      defaultModelRoute: route,
+      defaultModelCredentialRef: 'cred-deepseek-prod',
+      inventory: v5Caps.capabilities,
+      desiredAudience: { dmMode: 'verified_grant_only', readers: [alice], approvers: [alice] },
+    })
+    const subRev4 = await v5Client.submitPublicationRequest(enrolled.deviceToken, {
+      submissionRequestId: 'sub-id-v5-rev4',
+      manifest: derivedRev4.manifest,
+      files: derivedRev4.files,
+      audienceScope: 'narrow',
+    })
+    await v5Boot.store.revokeRevision(adminActor, subRev4.request.candidateRevisionId, 'revoke v5 candidate')
+    const derivedRev5Unrevoked = await deriveCloudReleaseFromLocalAuthoring({
+      source: { kind: 'employee', profile: { id: 'emp-v5-unrevoked-draft', name: 'V5 Unrevoked Draft', responsibility: 'd', instructions: 'd', revision: 1 } },
+      tenantId: 'tenant-id',
+      projectCode: 'proj-a',
+      workspaceDir: empWs,
+      selectedRelativePaths: ['guidelines.md'],
+      guidelinesFile: 'guidelines.md',
+      defaultModelRoute: route,
+      defaultModelCredentialRef: 'cred-deepseek-prod',
+      inventory: v5Caps.capabilities,
+      desiredAudience: { dmMode: 'verified_grant_only', readers: [alice], approvers: [alice] },
+    })
+    const subRev5Unrevoked = await v5Client.submitPublicationRequest(enrolled.deviceToken, {
+      submissionRequestId: 'sub-id-v5-unrevoked-draft',
+      manifest: derivedRev5Unrevoked.manifest,
+      files: derivedRev5Unrevoked.files,
+      audienceScope: 'narrow',
+    })
+    const disableRes = await v5Boot.store.disableEmployeeCapability(adminActor, {
+      employeeId: 'emp-v5-web-disabled',
+      capability: 'web_search',
+      audience: 'private',
+      expectedAuthorizationSeq: v5Boot.store.currentAuthorizationSeq(),
+      operationId: 'op-idem-disable-1',
+      reason: 'security disable before double rollback',
+    })
+    const expectedAuthSeq = disableRes.authorizationSeq
+    await v5Boot.dispose()
+    {
+      const db = new DatabaseSync(sqlitePath)
+      db.exec(`CREATE TABLE IF NOT EXISTS "u_${CLOUD_DEPLOYMENT_DOMAIN_NAME}_web_dispatch_audit" (key TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT`)
+      db.prepare(`INSERT OR REPLACE INTO "u_${CLOUD_DEPLOYMENT_DOMAIN_NAME}_web_dispatch_audit" (key, value) VALUES (?, ?)`)
+        .run('audit-idem-1', JSON.stringify({ auditId: 'audit-idem-1', outcome: 'allowed' }))
+      db.exec('PRAGMA wal_checkpoint(TRUNCATE)')
+      db.close()
+    }
+
+    // 4. Run #1 AND duplicate in-place Run #2 via the REAL operator CLI (where permitted) + Run #3 via unit API!
+    let run1: Awaited<ReturnType<typeof recoverStoreForBinaryRollback>>
+    let run2: Awaited<ReturnType<typeof recoverStoreForBinaryRollback>>
+    if (canRunRecoveryCliDirectly) {
+      const cliArgs = [
+        'recover-rollback',
+        '--backup-dir', backupDir,
+        '--newer-sqlite', sqlitePath,
+        '--output-sqlite', sqlitePath,
+        '--ingress-sqlite', ingressSqlitePath,
+        '--target-schema-version', '4',
+      ] as const
+      const cli1 = await runRecoveryCli(cliArgs)
+      expect(cli1.ok, `CLI Run #1 failed: ${cli1.stderr}`).toBe(true)
+      run1 = JSON.parse(cli1.stdout) as Awaited<ReturnType<typeof recoverStoreForBinaryRollback>>
+
+      const cli2 = await runRecoveryCli(cliArgs)
+      expect(cli2.ok, `CLI Run #2 (in-place retry) failed: ${cli2.stderr}`).toBe(true)
+      run2 = JSON.parse(cli2.stdout) as Awaited<ReturnType<typeof recoverStoreForBinaryRollback>>
+    } else {
+      const blocked = await runRecoveryCli([
+        'recover-rollback',
+        '--backup-dir', backupDir,
+        '--newer-sqlite', sqlitePath,
+        '--output-sqlite', sqlitePath,
+        '--target-schema-version', '4',
+      ])
+      expect(blocked.ok).toBe(false)
+      expect(blocked.stderr).toContain('ADMIN_REQUIRED')
+      run1 = await recoverStoreForBinaryRollback({
+        backupDir, newerSqlitePath: sqlitePath, outputSqlitePath: sqlitePath, ingressSqlitePath, targetSchemaVersion: 4,
+      })
+      run2 = await recoverStoreForBinaryRollback({
+        backupDir, newerSqlitePath: sqlitePath, outputSqlitePath: sqlitePath, ingressSqlitePath, targetSchemaVersion: 4,
+      })
+    }
+    const run3 = await recoverStoreForBinaryRollback({
+      backupDir, newerSqlitePath: sqlitePath, outputSqlitePath: sqlitePath, ingressSqlitePath, targetSchemaVersion: 4,
+    })
+
+    for (const receipt of [run1, run2, run3]) {
+      expect(receipt.restoredSchemaVersion).toBe(4)
+      expect(receipt.preservedRevocations.highestAuthorizationSeq).toBe(expectedAuthSeq)
+      expect(receipt.preservedRevocations.capabilityDisables).toHaveLength(1)
+      expect(receipt.preservedRevocations.capabilityDisables[0]?.operationId).toBe('op-idem-disable-1')
+      // Exact revoked set: rev-1 and revoked v5 candidate ONLY — unrevoked v5 draft must NOT be manufactured into revokedRevisionIds!
+      expect(receipt.preservedRevocations.revokedRevisionIds).toEqual(
+        ['rev-1', subRev4.request.candidateRevisionId].sort(),
+      )
+      expect(receipt.preservedRevocations.revokedRevisionIds).not.toContain(subRev5Unrevoked.request.candidateRevisionId)
+      expect(receipt.preservedRevocations.appliedRevokedRevisionIds).toEqual(['rev-1'])
+      expect(receipt.preservedRevocations.withdrawnSharedEmployeeIds).toContain(sharedWithdraw.employee.employeeId)
+      expect(receipt.preservedRevocations.withdrawnSharedEmployeeIds).not.toContain(sharedKeep.employee.employeeId)
+      expect(receipt.preservedRevocations.purgedGenerationNumbers).toEqual([1])
+      // Verified reconciliation evidence must never be overwritten with weaker/empty values!
+      expect(receipt.reconciliation.newerRevisionIds).toContain(subRev4.request.candidateRevisionId)
+      expect(receipt.reconciliation.newerRevisionIds).toContain(subRev5Unrevoked.request.candidateRevisionId)
+      expect(receipt.reconciliation.newerPublicationRequestIds).toContain(subRev4.request.requestId)
+      expect(receipt.reconciliation.newerPublicationRequestIds).toContain(subRev5Unrevoked.request.requestId)
+      expect(receipt.reconciliation.newerWebDispatchAuditCount).toBe(1)
+      // Ingress reconciliation stays demoted on rev-0 at an idempotent generation and preserves the original pre-rollback backup!
+      expect(receipt.ingressReconciliation?.activeRevisionId).toBe('rev-0')
+      expect(receipt.ingressReconciliation?.activeIngressEnabled).toBe(false)
+      expect(receipt.ingressReconciliation?.activeGeneration).toBe(run1.ingressReconciliation?.activeGeneration)
+      expect(receipt.ingressReconciliation?.backupSha256).toBe(run1.ingressReconciliation?.backupSha256)
+      expect(receipt.snapshotReconciliation.reservedRevisionIds).toContain(subRev5Unrevoked.request.candidateRevisionId)
+      expect(receipt.snapshotReconciliation.nextAllocatedSnapshotVersion).toBe('v6')
+    }
+
+    // 5. Boot REAL legacy v4 after triple in-place recovery: verify refusals, unrevoked control, AND replacement publication!
+    const v4Post = await bootResident(v4RuntimePlugin, 'v4p.sock')
+    cleanups.push(() => v4Post.dispose())
+    const v4Client2 = new v4Mod.RemoteResidentAdminClient({
+      endpointUrl: `https://127.0.0.1:${v4Post.addr.port}`,
+      caCertPem: cert.certPem,
+      serverCertSha256: cert.sha256,
+    })
+    expect(v4Post.store.currentActiveState().activeRevisionId).toBe('rev-0')
+    await expect(v4Client2.activateRevision(enrolled.adminSession.sessionToken, {
+      activationRequestId: 'act-id-deny-1',
+      revisionId: 'rev-1',
+      expectedActiveRevisionId: 'rev-0',
+      enableIngress: false,
+    })).rejects.toMatchObject({ code: 'TENANT_MISMATCH' })
+    await expect(v4Client2.activateRevision(enrolled.adminSession.sessionToken, {
+      activationRequestId: 'act-id-deny-4',
+      revisionId: subRev4.request.candidateRevisionId,
+      expectedActiveRevisionId: 'rev-0',
+      enableIngress: false,
+    })).rejects.toMatchObject({ code: 'TENANT_MISMATCH' })
+
+    const devActorV4 = v4Post.store.authenticateDeviceToken(enrolled.deviceToken)
+    const listedV4 = v4Post.store.listSharedEmployees(devActorV4).employees.map(e => e.employeeId)
+    expect(listedV4).toEqual([sharedKeep.employee.employeeId])
+    expect(listedV4).not.toContain(sharedWithdraw.employee.employeeId)
+
+    // Publish and activate replacement rev-6 (v6) on live v4!
+    await writeFile(join(empWs, 'guidelines.md'), '# Replacement v6 on live v4\n')
+    const v4Caps2 = await v4Client2.probeCapabilities()
+    const derivedRep = await v4Mod.deriveCloudReleaseFromLocalAuthoring({
+      source: { kind: 'employee', profile: { id: 'emp-v4-rep-6', name: 'V4 Rep 6', responsibility: 'rep', instructions: 'rep', revision: 2 } },
+      tenantId: 'tenant-id',
+      projectCode: 'proj-a',
+      workspaceDir: empWs,
+      selectedRelativePaths: ['guidelines.md'],
+      guidelinesFile: 'guidelines.md',
+      defaultModelRoute: route,
+      defaultModelCredentialRef: 'cred-deepseek-prod',
+      inventory: v4Caps2.capabilities,
+      desiredAudience: { dmMode: 'verified_grant_only', readers: [alice], approvers: [alice] },
+    })
+    const subRep = await v4Client2.submitPublicationRequest(enrolled.deviceToken, {
+      submissionRequestId: 'sub-id-v4-rep6',
+      manifest: derivedRep.manifest,
+      files: derivedRep.files,
+      audienceScope: 'narrow',
+    })
+    const decRep = await v4Client2.decidePublicationRequest(enrolled.adminSession.sessionToken, {
+      requestId: subRep.request.requestId,
+      decision: 'approve',
+      expectedCandidateRevisionId: subRep.request.candidateRevisionId,
+      expectedManifestDigest: subRep.request.manifestDigest,
+      expectedAudienceDigest: subRep.request.requestedAudienceDigest,
+      expectedAudienceScope: subRep.request.audienceScope,
+      autoActivate: true,
+      enableIngress: false,
+    })
+    expect(decRep.request.status).toBe('activated')
+    expect((await readFile(join(publishRoot, 'current'), 'utf8')).trim()).toBe('v6')
+    await v4Post.dispose()
+
+    // 6. Retrying recover-rollback against the old backup AFTER live v4 updates MUST fail closed with ZERO mutation!
+    const sqliteBeforeClobberAttempt = await readFile(sqlitePath)
+    const ingressBeforeClobberAttempt = await readFile(ingressSqlitePath)
+    const ledgerBeforeClobberAttempt = await readFile(run3.carryForwardLedgerPath)
+    await expect(recoverStoreForBinaryRollback({
+      backupDir,
+      newerSqlitePath: sqlitePath,
+      outputSqlitePath: sqlitePath,
+      ingressSqlitePath,
+      targetSchemaVersion: 4,
+    })).rejects.toMatchObject({ code: 'ROLLBACK_PROJECTION_UNSAFE' })
+    if (canRunRecoveryCliDirectly) {
+      const cliClobber = await runRecoveryCli([
+        'recover-rollback',
+        '--backup-dir', backupDir,
+        '--newer-sqlite', sqlitePath,
+        '--output-sqlite', sqlitePath,
+        '--ingress-sqlite', ingressSqlitePath,
+        '--target-schema-version', '4',
+      ])
+      expect(cliClobber.ok).toBe(false)
+      expect(cliClobber.stderr).toContain('ROLLBACK_PROJECTION_UNSAFE')
+    }
+    expect((await readFile(sqlitePath)).equals(sqliteBeforeClobberAttempt)).toBe(true)
+    expect((await readFile(ingressSqlitePath)).equals(ingressBeforeClobberAttempt)).toBe(true)
+    expect((await readFile(run3.carryForwardLedgerPath)).equals(ledgerBeforeClobberAttempt)).toBe(true)
+
+    // 7. Re-upgrade v4 -> v5 and verify ALL carried-forward revocations, disables, withdrawals, and active v4 replacement!
+    await upgradeStoreWithVerifiedBackup({ sqlitePath, backupDir: join(root, 'backup-reup') })
+    const v5Reup = await bootResident(runtimePlugin, 'v5r.sock')
+    cleanups.push(() => v5Reup.dispose())
+    expect(v5Reup.store.currentActiveState().activeRevisionId).toBe(subRep.request.candidateRevisionId)
+    expect(v5Reup.store.currentAuthorizationSeq()).toBeGreaterThanOrEqual(expectedAuthSeq)
+    expect(v5Reup.store.listDisabledCapabilities('emp-v5-web-disabled').some(
+      d => d.capability === 'web_search' && d.audience === 'private' && d.disabledAtSeq === expectedAuthSeq,
+    )).toBe(true)
+    const devActorV5 = v5Reup.store.authenticateDeviceToken(enrolled.deviceToken)
+    expect(v5Reup.store.listSharedEmployees(devActorV5).employees.map(e => e.employeeId)).toEqual([
+      sharedKeep.employee.employeeId,
+    ])
+    const inspectDb = new DatabaseSync(sqlitePath, { readOnly: true })
+    try {
+      const readRev = (id: string) => JSON.parse(
+        (inspectDb.prepare(`SELECT value FROM "u_${CLOUD_DEPLOYMENT_DOMAIN_NAME}_revisions" WHERE key = ?`).get(id) as { value: string }).value,
+      ) as Record<string, unknown>
+      expect(typeof readRev('rev-1').revokedAt).toBe('string')
+      expect(typeof readRev(subRev4.request.candidateRevisionId).revokedAt).toBe('string')
+      // Unrevoked v5 draft and live v4 replacement must NOT have manufactured revokedAt stamps!
+      expect(readRev(subRev5Unrevoked.request.candidateRevisionId).revokedAt).toBeUndefined()
+      expect(readRev(subRep.request.candidateRevisionId).revokedAt).toBeUndefined()
+    } finally {
+      inspectDb.close()
+    }
+    await v5Reup.dispose()
+  }, 90_000)
+
+  it('fails closed without mutating storage when retry encounters invalid, symlinked, missing, or contradictory recovery state', async () => {
+    const root = await makeTempDir('pa-idem-bad-')
+    const now = new Date().toISOString()
+    const zero = '0'.repeat(64)
+    const stateDir = join(root, 'st')
+    const backupDir = join(root, 'bkp')
+    const sqlitePath = join(stateDir, 'tenant-runtime.sqlite')
+    const ingressPath = join(stateDir, 'ingress-routes.sqlite')
+    await mkdir(stateDir, { recursive: true, mode: 0o700 })
+
+    // Seed minimal v4 tenant + ingress stores, upgrade to v5, revoke rev-1, disable capability, and run clean Run #1.
+    {
+      const db = new DatabaseSync(sqlitePath)
+      db.exec('CREATE TABLE units (name TEXT PRIMARY KEY, version INTEGER NOT NULL) STRICT')
+      for (const tbl of ['revisions', 'active_state', 'generations', 'shared_employees', 'publication_requests', 'pinned_deliveries', 'org_devices', 'org_members', 'feishu_participants', 'admin_tokens', 'feishu_routes']) {
+        db.exec(`CREATE TABLE "u_${CLOUD_DEPLOYMENT_DOMAIN_NAME}_${tbl}" (key TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT`)
+      }
+      db.prepare('INSERT INTO units (name, version) VALUES (?, ?)').run(CLOUD_DEPLOYMENT_DOMAIN_NAME, 4)
+      db.prepare(`INSERT INTO "u_${CLOUD_DEPLOYMENT_DOMAIN_NAME}_revisions" (key, value) VALUES (?, ?)`).run(
+        'rev-0',
+        JSON.stringify({
+          revisionId: 'rev-0', tenantId: 'tenant-c', projectCode: 'proj-c', uploadRequestId: 'seed-0',
+          manifestDigest: zero, manifest: null, snapshotVersion: null, snapshotPath: null,
+          status: 'superseded', generation: 0, ingressEnabled: false, createdAt: now, activatedAt: now,
+          supersededAt: now, createdByTokenId: 'system', lastActivationRequestId: null, lastError: null,
+        }),
+      )
+      db.prepare(`INSERT INTO "u_${CLOUD_DEPLOYMENT_DOMAIN_NAME}_revisions" (key, value) VALUES (?, ?)`).run(
+        'rev-1',
+        JSON.stringify({
+          revisionId: 'rev-1', tenantId: 'tenant-c', projectCode: 'proj-c', uploadRequestId: 'req-1',
+          manifestDigest: zero, manifest: null, snapshotVersion: 'v1', snapshotPath: '/tmp/v1',
+          status: 'active', generation: 1, ingressEnabled: true, createdAt: now, activatedAt: now,
+          supersededAt: null, createdByTokenId: 'admin', lastActivationRequestId: null, lastError: null,
+        }),
+      )
+      db.prepare(`INSERT INTO "u_${CLOUD_DEPLOYMENT_DOMAIN_NAME}_active_state" (key, value) VALUES (?, ?)`).run(
+        'current',
+        JSON.stringify({
+          id: 'current', tenantId: 'tenant-c', activeRevisionId: 'rev-1', generation: 1,
+          previousRevisionId: 'rev-0', previousGeneration: 0, pendingActivation: null, releasedFeishuApps: {}, updatedAt: now,
+        }),
+      )
+      db.prepare(`INSERT INTO "u_${CLOUD_DEPLOYMENT_DOMAIN_NAME}_generations" (key, value) VALUES (?, ?)`).run(
+        '1',
+        JSON.stringify({
+          generation: 1, tenantId: 'tenant-c', projectCode: 'proj-c', revisionId: 'rev-1',
+          snapshotVersion: 'v1', snapshotPath: '/tmp/v1', ingressEnabled: true,
+          routeId: null, boundGroupChatId: null, recipientPolicy: 'dm_only', groupReadable: false, boundRoute: null, recordedAt: now,
+        }),
+      )
+      db.close()
+
+      const idb = new DatabaseSync(ingressPath)
+      idb.exec('CREATE TABLE units (name TEXT PRIMARY KEY, version INTEGER NOT NULL) STRICT')
+      idb.exec('CREATE TABLE "u_im_ingress_deployment_routes_active_routes" (key TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT')
+      idb.exec('CREATE TABLE "u_im_ingress_deployment_routes_prepared_requests" (key TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT')
+      idb.prepare('INSERT INTO units (name, version) VALUES (?, ?)').run('im_ingress_deployment_routes', 2)
+      idb.prepare('INSERT INTO "u_im_ingress_deployment_routes_active_routes" (key, value) VALUES (?, ?)').run(
+        'tenant-c',
+        JSON.stringify({
+          tenantId: 'tenant-c', activeRevisionId: 'rev-1', activeGeneration: 1, activeIngressEnabled: true,
+          activeGroupRoute: null, previousRevisionId: 'rev-0', previousGeneration: 0, previousGroupRoute: null,
+          retainedGenerations: {
+            '0': { generation: 0, revisionId: 'rev-0', ingressEnabled: false, groupRoute: null },
+            '1': { generation: 1, revisionId: 'rev-1', ingressEnabled: true, groupRoute: null },
+          },
+          inFlightDeliveryGenerations: {}, releasedFeishuApps: {}, updatedAt: now,
+        }),
+      )
+      idb.close()
+    }
+
+    await upgradeStoreWithVerifiedBackup({ sqlitePath, backupDir })
+    {
+      const db = new DatabaseSync(sqlitePath)
+      db.exec(`CREATE TABLE IF NOT EXISTS "u_${CLOUD_DEPLOYMENT_DOMAIN_NAME}_capability_auth_state" (key TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT`)
+      db.exec(`CREATE TABLE IF NOT EXISTS "u_${CLOUD_DEPLOYMENT_DOMAIN_NAME}_capability_disables" (key TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT`)
+      db.prepare(`INSERT OR REPLACE INTO "u_${CLOUD_DEPLOYMENT_DOMAIN_NAME}_capability_auth_state" (key, value) VALUES (?, ?)`)
+        .run('current', JSON.stringify({ id: 'current', tenantId: 'tenant-c', authorizationSeq: 4, updatedAt: now }))
+      db.prepare(`INSERT OR REPLACE INTO "u_${CLOUD_DEPLOYMENT_DOMAIN_NAME}_capability_disables" (key, value) VALUES (?, ?)`)
+        .run('emp-c:web_search:private', JSON.stringify({
+          key: 'emp-c:web_search:private', tenantId: 'tenant-c', employeeId: 'emp-c',
+          capability: 'web_search', audience: 'private', disabledAtSeq: 4, operationId: 'op-c-4',
+          disabledByMemberId: 'admin-1', disabledByDeviceId: null, disabledBySessionId: null, disabledAt: now, reason: 'stop',
+        }))
+      const r1 = JSON.parse((db.prepare(`SELECT value FROM "u_${CLOUD_DEPLOYMENT_DOMAIN_NAME}_revisions" WHERE key = 'rev-1'`).get() as { value: string }).value) as Record<string, unknown>
+      r1.revokedAt = now
+      db.prepare(`UPDATE "u_${CLOUD_DEPLOYMENT_DOMAIN_NAME}_revisions" SET value = ? WHERE key = 'rev-1'`).run(JSON.stringify(r1))
+      db.close()
+    }
+
+    const cleanRun1 = await recoverStoreForBinaryRollback({
+      backupDir, newerSqlitePath: sqlitePath, outputSqlitePath: sqlitePath, ingressSqlitePath: ingressPath, targetSchemaVersion: 4,
+    })
+    const validLedgerText = await readFile(cleanRun1.carryForwardLedgerPath, 'utf8')
+    const validLedgerObj = JSON.parse(validLedgerText) as Record<string, unknown>
+    const validSqliteBytes = await readFile(sqlitePath)
+    const validIngressBytes = await readFile(ingressPath)
+
+    const assertNoMutationFailure = async (): Promise<void> => {
+      const dbBefore = await readFile(sqlitePath)
+      const ingBefore = await readFile(ingressPath)
+      await expect(recoverStoreForBinaryRollback({
+        backupDir, newerSqlitePath: sqlitePath, outputSqlitePath: sqlitePath, ingressSqlitePath: ingressPath, targetSchemaVersion: 4,
+      })).rejects.toMatchObject({ code: 'ROLLBACK_PROJECTION_UNSAFE' })
+      expect((await readFile(sqlitePath)).equals(dbBefore)).toBe(true)
+      expect((await readFile(ingressPath)).equals(ingBefore)).toBe(true)
+    }
+
+    // 1. Malformed JSON in revocations-carryforward.json
+    await writeFile(cleanRun1.carryForwardLedgerPath, '{broken json')
+    await assertNoMutationFailure()
+
+    // 2. Symlink at revocations-carryforward.json
+    const decoyLedger = join(root, 'decoy-ledger.json')
+    await writeFile(decoyLedger, validLedgerText)
+    await rm(cleanRun1.carryForwardLedgerPath, { force: true })
+    await symlink(decoyLedger, cleanRun1.carryForwardLedgerPath)
+    await assertNoMutationFailure()
+    await rm(cleanRun1.carryForwardLedgerPath, { force: true })
+
+    // 3. Missing revocations-carryforward.json on already-recovered tombstoned v4 store
+    await assertNoMutationFailure()
+
+    // 4. Contradictory verifiedBackupSha256
+    await writeFile(cleanRun1.carryForwardLedgerPath, JSON.stringify({ ...validLedgerObj, verifiedBackupSha256: 'f'.repeat(64) }))
+    await assertNoMutationFailure()
+
+    // 5. Contradictory disabledAtSeq > highestAuthorizationSeq
+    await writeFile(cleanRun1.carryForwardLedgerPath, JSON.stringify({
+      ...validLedgerObj,
+      preservedRevocations: {
+        ...(validLedgerObj.preservedRevocations as Record<string, unknown>),
+        highestAuthorizationSeq: 1,
+      },
+    }))
+    await assertNoMutationFailure()
+
+    // 6. Weakened ledger omitting tombstoned rev-1 from revokedRevisionIds
+    await writeFile(cleanRun1.carryForwardLedgerPath, JSON.stringify({
+      ...validLedgerObj,
+      preservedRevocations: {
+        ...(validLedgerObj.preservedRevocations as Record<string, unknown>),
+        revokedRevisionIds: [],
+      },
+    }))
+    await assertNoMutationFailure()
+
+    // 7. Contradictory SQLite state (rev-1 un-tombstoned while ledger marks rev-1 revoked)
+    await writeFile(cleanRun1.carryForwardLedgerPath, validLedgerText)
+    {
+      const db = new DatabaseSync(sqlitePath)
+      db.prepare(`UPDATE "u_${CLOUD_DEPLOYMENT_DOMAIN_NAME}_revisions" SET value = ? WHERE key = 'rev-1'`).run(
+        JSON.stringify({
+          revisionId: 'rev-1', tenantId: 'tenant-c', projectCode: 'proj-c', uploadRequestId: 'req-1',
+          manifestDigest: zero, manifest: null, snapshotVersion: 'v1', snapshotPath: '/tmp/v1',
+          status: 'active', generation: 1, ingressEnabled: true, createdAt: now, activatedAt: now,
+          supersededAt: null, createdByTokenId: 'admin', lastActivationRequestId: null, lastError: null,
+        }),
+      )
+      db.close()
+    }
+    await assertNoMutationFailure()
+    await writeFile(sqlitePath, validSqliteBytes)
+    await writeFile(ingressPath, validIngressBytes)
+
+    // 8. Tampered pre-rollback ingress backup fails closed with zero mutation
+    const ingressBackupFile = join(backupDir, 'ingress-pre-rollback', 'store-backup.sqlite')
+    const validIngressBackupBytes = await readFile(ingressBackupFile)
+    await writeFile(ingressBackupFile, 'tampered-ingress-backup')
+    await assertNoMutationFailure()
+    await writeFile(ingressBackupFile, validIngressBackupBytes)
+
+    // Restoring valid state confirms retry succeeds cleanly again!
+    const cleanRetry = await recoverStoreForBinaryRollback({
+      backupDir, newerSqlitePath: sqlitePath, outputSqlitePath: sqlitePath, ingressSqlitePath: ingressPath, targetSchemaVersion: 4,
+    })
+    expect(cleanRetry.preservedRevocations.highestAuthorizationSeq).toBe(4)
+    expect(cleanRetry.preservedRevocations.revokedRevisionIds).toEqual(['rev-1'])
+    expect(cleanRetry.preservedRevocations.capabilityDisables).toHaveLength(1)
+  })
 })
