@@ -2151,8 +2151,73 @@ systemctl daemon-reload`)
     JSON.stringify(postOopSurface) === JSON.stringify(preOopSurface),
     `Out-of-place staging and refusals must leave all live host files byte-identical: before=${JSON.stringify(preOopSurface)} after=${JSON.stringify(postOopSurface)}`,
   )
+
+  // (k2) Finding 1.1aa: offline in-place recovery targeting live host `--ingress-sqlite` or
+  //      sibling live `--publish-root` (even with `--skip-host-reconcile` and missing
+  //      admin-register.json), installed in-place targeting sibling `--publish-root`, and
+  //      offline `backup` targeting `/var/lib/dsh-im/backups/...` MUST all fail closed with
+  //      zero mutation to live ingress or sibling snapshot pointers.
+  await inside(
+    'bash', '-lc',
+    'mkdir -p /var/tmp/qa-11aa-off /var/lib/dsh-im/b/state/deployments/snapshots/versions/v9 '
+    + '&& cp /var/lib/dsh-im/a/state/tenant-runtime.sqlite /var/tmp/qa-11aa-off/tenant.sqlite '
+    + '&& printf "v9\\n" > /var/lib/dsh-im/b/state/deployments/snapshots/current',
+  )
+  await inside('mv', '/etc/dsh-im/tenants/a/admin-register.json', '/tmp/qa-11aa-reg-bak.json')
+  try {
+    const offInPlaceLiveTargets = await insideExit([
+      '/opt/octopus/bin/octopus-store-recovery', 'recover-rollback',
+      '--backup-dir', manualV5BkpDir,
+      '--newer-sqlite', '/var/tmp/qa-11aa-off/tenant.sqlite',
+      '--output-sqlite', '/var/tmp/qa-11aa-off/tenant.sqlite',
+      '--ingress-sqlite', '/var/lib/dsh-im/ingress/state/ingress-routes.sqlite',
+      '--publish-root', '/var/lib/dsh-im/b/state/deployments/snapshots',
+      '--target-schema-version', '5',
+      '--skip-host-reconcile',
+    ])
+    requireCondition(
+      offInPlaceLiveTargets.code !== 0,
+      'Offline in-place recovery targeting live ingress and live publish-root without admin-register must fail closed',
+    )
+    const offBackupIntoLiveBackups = await insideExit([
+      '/opt/octopus/bin/octopus-store-recovery', 'backup',
+      '--sqlite', '/var/tmp/qa-11aa-off/tenant.sqlite',
+      '--backup-dir', '/var/lib/dsh-im/backups/offline-should-not-exist',
+    ])
+    requireCondition(
+      offBackupIntoLiveBackups.code !== 0,
+      'Offline backup targeting /var/lib/dsh-im/backups must fail closed',
+    )
+  } finally {
+    await inside('mv', '/tmp/qa-11aa-reg-bak.json', '/etc/dsh-im/tenants/a/admin-register.json')
+  }
+  const liveInPlaceSiblingPub = await insideExit([
+    '/opt/octopus/bin/octopus-store-recovery', 'recover-rollback',
+    '--backup-dir', manualV5BkpDir,
+    '--newer-sqlite', '/var/lib/dsh-im/a/state/tenant-runtime.sqlite',
+    '--output-sqlite', '/var/lib/dsh-im/a/state/tenant-runtime.sqlite',
+    '--publish-root', '/var/lib/dsh-im/b/state/deployments/snapshots',
+    '--target-schema-version', '5',
+    '--owner', 'dsh-im-a:dsh-im-a',
+    '--require-stopped-unit', 'dsh-im-a-resident.service',
+  ])
+  requireCondition(
+    liveInPlaceSiblingPub.code !== 0,
+    'Installed tenant-a in-place recovery targeting sibling tenant-b --publish-root must fail closed',
+  )
+  const siblingCurrentAfter11aa = (await inside('cat', '/var/lib/dsh-im/b/state/deployments/snapshots/current')).trim()
+  requireCondition(
+    siblingCurrentAfter11aa === 'v9',
+    `Sibling tenant-b snapshot current pointer must stay untouched ('v9'), got '${siblingCurrentAfter11aa}'`,
+  )
+  const post11aaSurface = await snapshotExtendedHostSurface()
+  requireCondition(
+    JSON.stringify(post11aaSurface) === JSON.stringify(preOopSurface),
+    '1.1aa offline/cross-tenant refusals must leave live host surface byte-identical',
+  )
   await inside(
     'rm', '-rf',
+    '/var/tmp/qa-11aa-off', '/var/lib/dsh-im/b/state/deployments',
     '/tmp/qa-oop-refuse', '/tmp/qa-oop-ok', '/tmp/qa-oop-offline-src', '/tmp/qa-oop-alias',
     '/tmp/qa-oop-sym-live', '/tmp/qa-oop-sym-ing', '/tmp/qa-oop-broken',
     '/tmp/qa-bkp-alias-untrusted', '/tmp/qa-upg-alias-untrusted',
@@ -2435,8 +2500,20 @@ systemctl daemon-reload`)
        provider: 'feishu', appId: 'cli_a', tenantId: 'org_a', chatId: 'oc_dm_a',
        senderId: 'ou_alice_a', eventId, senderFamily: 'open_id', chatType: 'p2p',
      });
-     console.log(JSON.stringify({ kSent: mk('ev_qa_11w_sent'), kLost: mk('ev_qa_11w_lost'), kAllow: mk('ev_qa_11w_allow') }));`,
-  )) as { readonly kSent: string; readonly kLost: string; readonly kAllow: string }
+     console.log(JSON.stringify({
+       kSent: mk('ev_qa_11w_sent'),
+       kLost: mk('ev_qa_11w_lost'),
+       kAllow: mk('ev_qa_11w_allow'),
+       kTwoChanActive: mk('ev_qa_11z_twochan_active'),
+       kTwoChanDemoted: mk('ev_qa_11z_twochan_demoted'),
+     }));`,
+  )) as {
+    readonly kSent: string
+    readonly kLost: string
+    readonly kAllow: string
+    readonly kTwoChanActive: string
+    readonly kTwoChanDemoted: string
+  }
 
   const rev0SeedOnV5 = JSON.parse(await inside(
     '/opt/octopus/current/bin/node', '--input-type=module', '-e',
@@ -2464,26 +2541,37 @@ systemctl daemon-reload`)
      const db = new DatabaseSync('/var/lib/dsh-im/a/state/tenant-runtime.sqlite');
      const now = '2026-12-14T13:00:00.000Z';
      const replRevRow = JSON.parse(db.prepare('SELECT value FROM "u_im_cloud_deployment_revisions" WHERE key = ?').get(${JSON.stringify(liveV4PostRollbackPub.replacementRevisionId)}).value);
-     const putPin = (deliveryKey, revisionId, generation, snapshotVersion, snapshotPath, resultDeliveryStatus) => {
+     const putPin = (deliveryKey, revisionId, generation, snapshotVersion, snapshotPath, resultDeliveryStatus, groupNoticeStatus = 'pending') => {
        db.prepare('INSERT OR REPLACE INTO "u_im_cloud_deployment_pinned_deliveries" (key, value) VALUES (?, ?)').run(
          deliveryKey,
          JSON.stringify({
            deliveryKey, tenantId: 'tenant-a', projectCode: 'proj-default', revisionId,
            generation, snapshotVersion, snapshotPath, groupReadable: false,
            routeId: null, boundGroupChatId: null, recipientPolicy: 'dm_only', boundRoute: null,
-           requesterDmChatId: 'oc_dm_a', resultDeliveryStatus, groupNoticeStatus: 'pending',
+           requesterDmChatId: 'oc_dm_a', resultDeliveryStatus, groupNoticeStatus,
            pinnedAt: now,
          }),
        );
      };
-     putPin(${JSON.stringify(rev0SeedKeys.kSent)}, 'rev-0', 0, null, null, 'sent');
-     putPin(${JSON.stringify(rev0SeedKeys.kLost)}, 'rev-0', 0, null, null, 'unknown');
+     putPin(${JSON.stringify(rev0SeedKeys.kSent)}, 'rev-0', 0, null, null, 'sent', 'pending');
+     putPin(${JSON.stringify(rev0SeedKeys.kLost)}, 'rev-0', 0, null, null, 'unknown', 'pending');
+     putPin(${JSON.stringify(rev0SeedKeys.kTwoChanDemoted)}, 'rev-0', 0, null, null, 'pending', 'sent');
+     putPin(
+       ${JSON.stringify(rev0SeedKeys.kTwoChanActive)},
+       replRevRow.revisionId,
+       replRevRow.generation,
+       replRevRow.snapshotVersion,
+       replRevRow.snapshotPath,
+       'pending',
+       'sent',
+     );
      putPin(
        ${JSON.stringify(rev0SeedKeys.kAllow)},
        replRevRow.revisionId,
        replRevRow.generation,
        replRevRow.snapshotVersion,
        replRevRow.snapshotPath,
+       'pending',
        'pending',
      );
      db.close();`,
@@ -2530,6 +2618,20 @@ systemctl daemon-reload`)
   await inside('chown', '-R', 'dsh-im-a:dsh-im-a', '/var/lib/dsh-im/a/state')
   await inside('chmod', '0600', '/var/lib/dsh-im/a/state/tenant-runtime.sqlite', '/var/lib/dsh-im/a/state/revocations-carryforward.json')
 
+  // Run idempotent retry #1 against the legacy digest-omitted tombstone so retry upgrades
+  // `uploadRequestId` to `shared:<sha256>` for live v4 enforcement as well!
+  const rb11vwRetry1 = await insideExit([
+    '/opt/octopus/bin/octopus-store-recovery', 'recover-rollback',
+    '--backup-dir', cycle3V4BackupDir,
+    '--newer-sqlite', '/var/lib/dsh-im/a/state/tenant-runtime.sqlite',
+    '--output-sqlite', '/var/lib/dsh-im/a/state/tenant-runtime.sqlite',
+    '--target-schema-version', '4',
+    '--target-release-dir', legacyV4Dir,
+    '--owner', 'dsh-im-a:dsh-im-a',
+    '--require-stopped-unit', 'dsh-im-a-resident.service',
+  ])
+  requireCondition(rb11vwRetry1.code === 0, `Legacy digest-omitted rollback retry #1 failed: ${rb11vwRetry1.stderr}`)
+
   await inside('systemctl', 'start', 'dsh-im-a-resident.service')
   await waitForResidentTlsReady(4)
 
@@ -2541,20 +2643,41 @@ systemctl daemon-reload`)
      const aSent = await ipc.authorizeResult({ deliveryKey: ${JSON.stringify(rev0SeedKeys.kSent)}, sessionId: null });
      const aLost = await ipc.authorizeResult({ deliveryKey: ${JSON.stringify(rev0SeedKeys.kLost)}, sessionId: null });
      const aAllow = await ipc.authorizeResult({ deliveryKey: ${JSON.stringify(rev0SeedKeys.kAllow)}, sessionId: null });
+     const a2cActGn = await ipc.authorizeResult({ deliveryKey: ${JSON.stringify(rev0SeedKeys.kTwoChanActive)}, purpose: 'group_notice', sessionId: null });
+     const a2cActRes = await ipc.authorizeResult({ deliveryKey: ${JSON.stringify(rev0SeedKeys.kTwoChanActive)}, sessionId: null });
+     const a2cDemGn = await ipc.authorizeResult({ deliveryKey: ${JSON.stringify(rev0SeedKeys.kTwoChanDemoted)}, purpose: 'group_notice', sessionId: null });
+     const a2cDemRes = await ipc.authorizeResult({ deliveryKey: ${JSON.stringify(rev0SeedKeys.kTwoChanDemoted)}, sessionId: null });
      await ipc.close();
      console.log(JSON.stringify({
        sent: aSent.decision,
        sentReason: aSent.reason,
        lost: aLost.decision,
        allow: aAllow.decision,
+       twoChanActiveGn: a2cActGn.decision,
+       twoChanActiveResult: a2cActRes.decision,
+       twoChanDemotedGn: a2cDemGn.decision,
+       twoChanDemotedResult: a2cDemRes.decision,
      }));`,
-  )) as { readonly sent: string; readonly sentReason: string | null; readonly lost: string; readonly allow: string }
+  )) as {
+    readonly sent: string
+    readonly sentReason: string | null
+    readonly lost: string
+    readonly allow: string
+    readonly twoChanActiveGn: string
+    readonly twoChanActiveResult: string
+    readonly twoChanDemotedGn: string
+    readonly twoChanDemotedResult: string
+  }
   requireCondition(
     rev0OnLiveV4.sent === 'deny'
       && (rev0OnLiveV4.sentReason ?? '').includes('already confirmed sent')
       && rev0OnLiveV4.lost === 'uncertain'
-      && rev0OnLiveV4.allow === 'allow',
-    `Live packaged legacy v4 must enforce deny(already-sent)/uncertain/allow for settled/unsettled deliveries, got ${JSON.stringify(rev0OnLiveV4)}`,
+      && rev0OnLiveV4.allow === 'allow'
+      && rev0OnLiveV4.twoChanActiveGn === 'deny'
+      && rev0OnLiveV4.twoChanActiveResult === 'allow'
+      && rev0OnLiveV4.twoChanDemotedGn === 'deny'
+      && rev0OnLiveV4.twoChanDemotedResult === 'deny',
+    `Live packaged legacy v4 must enforce deny(already-sent)/uncertain/allow plus partial two-channel active(deny/allow) and demoted-rev0(deny/deny), got ${JSON.stringify(rev0OnLiveV4)}`,
   )
 
   // Remove synthetic sibling tenant-b register directory created during the cross-tenant test so
@@ -2610,19 +2733,28 @@ systemctl daemon-reload`)
      import { TenantIpcClient } from '/opt/octopus/current/node_modules/@deepseek-ai/dsh-experimental-im-feishu/lib/index.js';
      const db = new DatabaseSync('/var/lib/dsh-im/a/state/tenant-runtime.sqlite', { readOnly: true });
      const guardRow = db.prepare('SELECT key FROM "u_im_cloud_deployment_revisions" WHERE key = ?').get('rev-settled-v4-guard');
+     const partialGuardRow = db.prepare('SELECT key FROM "u_im_cloud_deployment_revisions" WHERE key = ?').get('rev-settled-v4-guard-partial');
      db.close();
      const ipc = new TenantIpcClient({ socketPath: '/run/dsh-im/a/rpc.sock', ingressId: 'qa-ingress', targetTenantId: 'tenant-a', trustedUid: 0 });
      await ipc.connect();
      const aSent = await ipc.authorizeResult({ deliveryKey: ${JSON.stringify(rev0SeedKeys.kSent)}, sessionId: null });
      const aLost = await ipc.authorizeResult({ deliveryKey: ${JSON.stringify(rev0SeedKeys.kLost)}, sessionId: null });
      const aAllow = await ipc.authorizeResult({ deliveryKey: ${JSON.stringify(rev0SeedKeys.kAllow)}, sessionId: null });
+     const a2cActGn = await ipc.authorizeResult({ deliveryKey: ${JSON.stringify(rev0SeedKeys.kTwoChanActive)}, purpose: 'group_notice', sessionId: null });
+     const a2cActRes = await ipc.authorizeResult({ deliveryKey: ${JSON.stringify(rev0SeedKeys.kTwoChanActive)}, sessionId: null });
+     const a2cDemGn = await ipc.authorizeResult({ deliveryKey: ${JSON.stringify(rev0SeedKeys.kTwoChanDemoted)}, purpose: 'group_notice', sessionId: null });
+     const a2cDemRes = await ipc.authorizeResult({ deliveryKey: ${JSON.stringify(rev0SeedKeys.kTwoChanDemoted)}, sessionId: null });
      await ipc.close();
      console.log(JSON.stringify({
-       guardRemoved: guardRow === undefined,
+       guardRemoved: guardRow === undefined && partialGuardRow === undefined,
        sent: aSent.decision,
        sentReason: aSent.reason,
        lost: aLost.decision,
        allow: aAllow.decision,
+       twoChanActiveGn: a2cActGn.decision,
+       twoChanActiveResult: a2cActRes.decision,
+       twoChanDemotedGn: a2cDemGn.decision,
+       twoChanDemotedResult: a2cDemRes.decision,
      }));`,
   )) as {
     readonly guardRemoved: boolean
@@ -2630,14 +2762,22 @@ systemctl daemon-reload`)
     readonly sentReason: string | null
     readonly lost: string
     readonly allow: string
+    readonly twoChanActiveGn: string
+    readonly twoChanActiveResult: string
+    readonly twoChanDemotedGn: string
+    readonly twoChanDemotedResult: string
   }
   requireCondition(
     rev0OnReupgradedV5.guardRemoved
       && rev0OnReupgradedV5.sent === 'deny'
       && (rev0OnReupgradedV5.sentReason ?? '').includes('already confirmed sent')
       && rev0OnReupgradedV5.lost === 'uncertain'
-      && rev0OnReupgradedV5.allow === 'allow',
-    `Re-upgraded v5 must unwrap rev-settled-v4-guard and preserve deny(already-sent)/uncertain/allow, got ${JSON.stringify(rev0OnReupgradedV5)}`,
+      && rev0OnReupgradedV5.allow === 'allow'
+      && rev0OnReupgradedV5.twoChanActiveGn === 'deny'
+      && rev0OnReupgradedV5.twoChanActiveResult === 'allow'
+      && rev0OnReupgradedV5.twoChanDemotedGn === 'deny'
+      && rev0OnReupgradedV5.twoChanDemotedResult === 'deny',
+    `Re-upgraded v5 must unwrap both v4 guard revisions and preserve deny(already-sent)/uncertain/allow plus partial two-channel active(deny/allow) and demoted-rev0(deny/deny), got ${JSON.stringify(rev0OnReupgradedV5)}`,
   )
 
   recordCheck('tenant_ownership_manual_backup_and_sibling_ingress_isolation', {
