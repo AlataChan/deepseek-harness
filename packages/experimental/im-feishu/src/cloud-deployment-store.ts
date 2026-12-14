@@ -533,6 +533,17 @@ export const webDispatchAuditRecordSchema = z.object({
 /** Redacted administrative web dispatch and delivery correlation record. */
 export type WebDispatchAuditRecord = z.infer<typeof webDispatchAuditRecordSchema>
 
+/** Durable record of withdrawn immutable shared-employee publications (keyed by `employeeId`). */
+export const withdrawnSharedPublicationRecordSchema = z.object({
+  employeeId: z.string().min(1),
+  withdrawnRevisionIds: z.array(z.string().min(1)).default([]),
+  withdrawnManifestDigests: z.array(sha256HexSchema).default([]),
+  updatedAt: z.iso.datetime(),
+}).strict()
+
+/** Durable withdrawn immutable shared-employee publication set for one directory identity. */
+export type WithdrawnSharedPublicationRecord = z.infer<typeof withdrawnSharedPublicationRecordSchema>
+
 /** Storage domain for tenant deployments, organization membership, and the shared employee directory. */
 export const cloudDeploymentDomainSpec = defineDomain({
   name: CLOUD_DEPLOYMENT_DOMAIN_NAME,
@@ -564,6 +575,7 @@ export const cloudDeploymentDomainSpec = defineDomain({
     capability_disables: domainTable<string, CapabilityDisableRecord>(capabilityDisableRecordSchema),
     capability_disable_ops: domainTable<string, CapabilityDisableOpRecord>(capabilityDisableOpRecordSchema),
     web_dispatch_audit: domainTable<string, WebDispatchAuditRecord>(webDispatchAuditRecordSchema),
+    withdrawn_shared_publications: domainTable<string, WithdrawnSharedPublicationRecord>(withdrawnSharedPublicationRecordSchema),
   },
 })
 
@@ -993,6 +1005,7 @@ export class CloudDeploymentStore implements AdminControlHandler {
   private readonly capabilityDisables: KvTable<string, CapabilityDisableRecord>
   private readonly capabilityDisableOps: KvTable<string, CapabilityDisableOpRecord>
   private readonly webDispatchAudit: KvTable<string, WebDispatchAuditRecord>
+  private readonly withdrawnSharedPublications: KvTable<string, WithdrawnSharedPublicationRecord>
   private readonly stateDirectory: string
   private readonly publishRoot: string
   private readonly defaultOperatorId: string | undefined
@@ -1055,6 +1068,7 @@ export class CloudDeploymentStore implements AdminControlHandler {
     this.capabilityDisables = options.domain.table('capability_disables')
     this.capabilityDisableOps = options.domain.table('capability_disable_ops')
     this.webDispatchAudit = options.domain.table('web_dispatch_audit')
+    this.withdrawnSharedPublications = options.domain.table('withdrawn_shared_publications')
     this.stateDirectory = options.stateDirectory
     this.publishRoot = options.publishRoot
     this.defaultOperatorId = options.defaultOperatorId
@@ -6225,6 +6239,14 @@ export class CloudDeploymentStore implements AdminControlHandler {
       const employeeId = deterministicUuid(JSON.stringify([member.tenantId, member.memberId, manifest.target.id]))
       const existing = this.sharedEmployees.get(employeeId)
       const digest = computeCloudReleaseManifestDigest(manifest)
+      const withdrawnRecord = this.withdrawnSharedPublications.get(employeeId)
+      if (withdrawnRecord?.withdrawnManifestDigests.includes(digest)) {
+        throw new CloudDeploymentError(
+          'CAS_CONFLICT',
+          409,
+          'This exact shared employee publication was withdrawn and cannot be republished; publish a newer revision',
+        )
+      }
       const current = existing && this.revisions.get(existing.employee.revisionId)
       if (existing && (manifest.target.sourceRevision < existing.employee.sourceRevision
         || (existing.withdrawn && manifest.target.sourceRevision <= existing.employee.sourceRevision))) {
@@ -6236,7 +6258,10 @@ export class CloudDeploymentStore implements AdminControlHandler {
       if (!staged.validation.ok) {
         throw new CloudDeploymentError('MANIFEST_VALIDATION_FAILED', 422, 'Linux rejected this revision', { validation: staged.validation })
       }
-      if (existing?.publishedRevisionIds.includes(staged.revision.revisionId)) {
+      if (
+        existing?.publishedRevisionIds.includes(staged.revision.revisionId)
+        || withdrawnRecord?.withdrawnRevisionIds.includes(staged.revision.revisionId)
+      ) {
         throw new CloudDeploymentError('CAS_CONFLICT', 409, 'This revision has already been superseded')
       }
       const employee = {
@@ -6264,6 +6289,20 @@ export class CloudDeploymentStore implements AdminControlHandler {
       const entry = this.sharedEmployees.get(employeeId)
       if (!entry) throw new CloudDeploymentError('SHARED_EMPLOYEE_UNAVAILABLE', 404, 'Unknown shared employee')
       if (entry.employee.revisionId !== revisionId) throw new CloudDeploymentError('CAS_CONFLICT', 409, 'The online revision changed')
+      const existingWithdrawn = this.withdrawnSharedPublications.get(employeeId)
+      const withdrawnRevIds = new Set<string>(existingWithdrawn?.withdrawnRevisionIds ?? [])
+      const withdrawnDigests = new Set<string>(existingWithdrawn?.withdrawnManifestDigests ?? [])
+      for (const revId of [...entry.publishedRevisionIds, entry.employee.revisionId]) {
+        withdrawnRevIds.add(revId)
+        const rev = this.revisions.get(revId)
+        if (rev !== undefined) withdrawnDigests.add(rev.manifestDigest)
+      }
+      await this.withdrawnSharedPublications.put(employeeId, {
+        employeeId,
+        withdrawnRevisionIds: [...withdrawnRevIds].sort(),
+        withdrawnManifestDigests: [...withdrawnDigests].sort(),
+        updatedAt: this.nowIso(),
+      })
       await this.sharedEmployees.put(employeeId, { ...entry, withdrawn: true })
       return { unpublished: true }
     })

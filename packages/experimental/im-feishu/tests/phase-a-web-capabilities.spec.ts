@@ -7735,15 +7735,24 @@ describe('Phase A: Real legacy v4 binary-rollback enforcement, ingress route rec
         })
         expect(rb2.preservedRevocations).toEqual(rb1.preservedRevocations)
 
-        // On rolled-back real legacy v4: stale client re-publishes withdrawn postBadV1 AND preUpdV2Bad,
-        // plus publishes an authorized clean replacement for a third employee!
+        // On rolled-back real legacy v4: stale client re-submitting withdrawn postBadV1 or preUpdV2Bad
+        // MUST fail closed via tombstone uploadRequestId conflict even on unmodified legacy v4,
+        // while genuinely new clean replacements (including for emp-post-rep!) succeed!
         r = await h.startRoute()
         b = await h.boot(v4RuntimePlugin, 'v4-2.sock')
         const dev4After = b.store.authenticateDeviceToken(enr.deviceToken)
         // Pre-backup withdrawn rev-1 of emp-pre-upd must already be withdrawn on v4; unrelated control survives!
         expect(b.store.listSharedEmployees(dev4After).employees.map(e => e.employeeId)).toEqual([unrelPub.employee.employeeId])
-        const repubPostBad = await b.store.publishSharedEmployee(dev4After, postBadV1.manifest, postBadV1.files)
-        const repubPreV2Bad = await b.store.publishSharedEmployee(dev4After, preUpdV2Bad.manifest, preUpdV2Bad.files)
+        await expect(
+          b.store.publishSharedEmployee(dev4After, postBadV1.manifest, postBadV1.files),
+        ).rejects.toMatchObject({ code: 'UPLOAD_REQUEST_CONFLICT' })
+        await expect(
+          b.store.publishSharedEmployee(dev4After, preUpdV2Bad.manifest, preUpdV2Bad.files),
+        ).rejects.toMatchObject({ code: 'UPLOAD_REQUEST_CONFLICT' })
+        const cleanPostRepV4 = await makeDirectEmp(
+          h.empWs, 'tenant-11p', 'emp-post-rep', 'Post Clean V4 Rep', 1, 'genuinely new v4 replacement', caps.capabilities,
+        )
+        const cleanPostRepPub = await b.store.publishSharedEmployee(dev4After, cleanPostRepV4.manifest, cleanPostRepV4.files)
         const authCleanRepV4 = await makeDirectEmp(
           h.empWs, 'tenant-11p', 'emp-auth-rep', 'Auth Clean Rep', 1, 'authorized replacement', caps.capabilities,
         )
@@ -7751,25 +7760,37 @@ describe('Phase A: Real legacy v4 binary-rollback enforcement, ingress route rec
         await b.dispose()
         await r.close()
 
-        // Cycle-2 v4 -> v5 re-upgrade: BOTH withdrawn post-backup manifests MUST be withdrawn & unresolvable,
-        // while unrelated control AND authorized replacement survive active!
+        // Cycle-2 v4 -> v5 re-upgrade: BOTH withdrawn post-backup manifests MUST stay rejected with CAS_CONFLICT
+        // on Cycle-2 v5 (and withdrawn preUpdV2Bad cannot overwrite cleanPostRepPub or revive withdrawn manifests),
+        // while unrelated control AND genuinely new clean replacements survive active!
         const bkpC2 = join(h.root, 'bkp-c2')
         await upgradeStoreWithVerifiedBackup({ sqlitePath: h.sqlitePath, backupDir: bkpC2, expectedTenantId: 'tenant-11p' })
         r = await h.startRoute()
         b = await h.boot(runtimePlugin, 'v5-2.sock', true)
         const dev5C2 = b.store.authenticateDeviceToken(enr.deviceToken)
         const listedC2 = b.store.listSharedEmployees(dev5C2).employees.map(e => e.employeeId).sort()
-        expect(listedC2).toEqual([authCleanPub.employee.employeeId, unrelPub.employee.employeeId].sort())
-        expect(() => b.store.resolveSharedEmployee(dev5C2, repubPostBad.employee.employeeId)).toThrow(/unavailable/i)
-        expect(() => b.store.resolveSharedEmployee(dev5C2, repubPreV2Bad.employee.employeeId)).toThrow(/unavailable/i)
+        expect(listedC2).toEqual([
+          authCleanPub.employee.employeeId,
+          cleanPostRepPub.employee.employeeId,
+          unrelPub.employee.employeeId,
+        ].sort())
+        await expect(
+          b.store.publishSharedEmployee(dev5C2, postBadV1.manifest, postBadV1.files),
+        ).rejects.toMatchObject({ code: 'CAS_CONFLICT' })
+        await expect(
+          b.store.publishSharedEmployee(dev5C2, preUpdV2Bad.manifest, preUpdV2Bad.files),
+        ).rejects.toMatchObject({ code: 'CAS_CONFLICT' })
+        expect(() => b.store.resolveSharedEmployee(dev5C2, preUpdPub1.employee.employeeId)).toThrow(/unavailable/i)
+        expect(b.store.resolveSharedEmployee(dev5C2, cleanPostRepPub.employee.employeeId).revisionId)
+          .toBe(cleanPostRepPub.employee.revisionId)
         expect(b.store.resolveSharedEmployee(dev5C2, unrelPub.employee.employeeId).revisionId).toBe(unrelPub.employee.revisionId)
         expect(b.store.resolveSharedEmployee(dev5C2, authCleanPub.employee.employeeId).revisionId).toBe(authCleanPub.employee.revisionId)
-        expect(preUpdPub1.employee.employeeId).toBe(repubPreV2Bad.employee.employeeId)
         await b.dispose()
         await r.close()
 
         // Same-schema 5 -> 5 point upgrade -> withdraw+replace post-backup -> same-schema rollback (v5.1 -> v5.0)
-        // -> re-publish withdrawn manifest + authorized clean replacement on v5.0 -> same-schema upgrade (v5.0 -> v5.2)!
+        // -> withdrawn post-backup manifest MUST be blocked immediately on v5.0 AND after 5 -> 5 re-upgrade,
+        //    while genuinely new approved replacements succeed!
         const bkpV5Point = join(h.root, 'bkp-v5-point')
         await upgradeStoreWithVerifiedBackup({
           sqlitePath: h.sqlitePath, backupDir: bkpV5Point, targetSchemaVersion: 5, expectedTenantId: 'tenant-11p',
@@ -7793,7 +7814,9 @@ describe('Phase A: Real legacy v4 binary-rollback enforcement, ingress route rec
         r = await h.startRoute()
         b = await h.boot(runtimePlugin, 'v5-point-0.sock', true)
         const dev50 = b.store.authenticateDeviceToken(enr.deviceToken)
-        const ssRepubBad = await b.store.publishSharedEmployee(dev50, ssBadV1.manifest, ssBadV1.files)
+        await expect(
+          b.store.publishSharedEmployee(dev50, ssBadV1.manifest, ssBadV1.files),
+        ).rejects.toMatchObject({ code: 'CAS_CONFLICT' })
         const ssCleanNew = await makeDirectEmp(
           h.empWs, 'tenant-11p', 'emp-ss-new-ok', 'SameSchema Auth New', 1, 'ss auth new', caps.capabilities,
         )
@@ -7812,7 +7835,16 @@ describe('Phase A: Real legacy v4 binary-rollback enforcement, ingress route rec
         r = await h.startRoute()
         b = await h.boot(runtimePlugin, 'v5-point-2.sock', true)
         const dev52 = b.store.authenticateDeviceToken(enr.deviceToken)
-        expect(() => b.store.resolveSharedEmployee(dev52, ssRepubBad.employee.employeeId)).toThrow(/unavailable/i)
+        await expect(
+          b.store.publishSharedEmployee(dev52, ssBadV1.manifest, ssBadV1.files),
+        ).rejects.toMatchObject({ code: 'CAS_CONFLICT' })
+        const ssNewReplacementForWithdrawn = await makeDirectEmp(
+          h.empWs, 'tenant-11p', 'emp-ss-bad', 'SameSchema Fresh v3', 3, 'ss genuinely new v3', caps.capabilities,
+        )
+        const ssFreshPub = await b.store.publishSharedEmployee(
+          dev52, ssNewReplacementForWithdrawn.manifest, ssNewReplacementForWithdrawn.files,
+        )
+        expect(b.store.resolveSharedEmployee(dev52, ssFreshPub.employee.employeeId).revisionId).toBe(ssFreshPub.employee.revisionId)
         expect(b.store.resolveSharedEmployee(dev52, ssCleanPub.employee.employeeId).revisionId).toBe(ssCleanPub.employee.revisionId)
         expect(b.store.resolveSharedEmployee(dev52, unrelPub.employee.employeeId).revisionId).toBe(unrelPub.employee.revisionId)
         await b.dispose()
@@ -7960,36 +7992,134 @@ describe('Phase A: Real legacy v4 binary-rollback enforcement, ingress route rec
         }
         await noCloudCtx.fiber.dispose()
 
-        // Control: hybrid resident with BOTH static TaskAuthority and rev-0 CloudDeploymentStore keeps static task ownership!
+        // Finding 1.1t: Hybrid resident with BOTH static TaskAuthority and rev-0 CloudDeploymentStore
+        // settles non-checklist conversational deliveries onto pinned_deliveries (confirmed -> deny, lost -> uncertain)
+        // AND mirrors static checklist task settlement onto pinned_deliveries so rollback/restart preserves 'unknown'/'sent' holds!
         const hyb = await setupTenant('hyb-ctrl', 'tenant-hyb', true)
-        const rHyb = await hyb.startRoute()
-        const bHyb = await hyb.boot(runtimePlugin, 'v5-hyb.sock', false)
-        const hybKey = encodeIngressDeliveryKey({
+        let rHyb = await hyb.startRoute()
+        let bHyb = await hyb.boot(runtimePlugin, 'v5-hyb-1.sock', true)
+        const hybConvConfKey = encodeIngressDeliveryKey({
           provider: 'feishu', appId: 'cli_hist', tenantId: 'org_hist', chatId: 'oc_dm_alice',
-          senderId: alice.value, eventId: 'msg_hyb_static', senderFamily: 'open_id', chatType: 'p2p',
+          senderId: alice.value, eventId: 'msg_hyb_conv_conf', senderFamily: 'open_id', chatType: 'p2p',
         })
+        const hybConvLostKey = encodeIngressDeliveryKey({
+          provider: 'feishu', appId: 'cli_hist', tenantId: 'org_hist', chatId: 'oc_dm_alice',
+          senderId: alice.value, eventId: 'msg_hyb_conv_lost', senderFamily: 'open_id', chatType: 'p2p',
+        })
+        const hybTaskLostKey = encodeIngressDeliveryKey({
+          provider: 'feishu', appId: 'cli_hist', tenantId: 'org_hist', chatId: 'oc_dm_alice',
+          senderId: alice.value, eventId: 'msg_hyb_task_lost', senderFamily: 'open_id', chatType: 'p2p',
+        })
+        const waitHybDone = async (svc: NonNullable<typeof bHyb.runtimeService>, deliveryKey: string, sessionId: string | null) => {
+          const deadline = Date.now() + 10_000
+          while (Date.now() < deadline) {
+            const st = await svc.handleGetDelivery({
+              id: 'hyb-get', type: 'get_delivery', deliveryKey, ...(sessionId !== null ? { sessionId } : {}),
+            })
+            if (st.reconciliation.state === 'completed' || st.reconciliation.state === 'failed') return
+            await new Promise(resolveWait => setTimeout(resolveWait, 20))
+          }
+        }
+        let hybTaskSessionId: string | null = null
+        let hybConvLostSessionId: string | null = null
         try {
           if (bHyb.runtimeService !== undefined) {
-            const sub = await bHyb.runtimeService.handleSubmitDelivery({
-              id: 'hyb-sub', type: 'submit_delivery', deliveryKey: hybKey, requestId: 'req-hyb-1',
-              operatorId: 'op-1', prompt: 'hello static task', sessionId: null, clientTimeZone: 'UTC',
+            // (a) Conversational confirmed delivery settles pinned_deliveries -> 'sent' and blocks duplicate replay
+            const subConf = await bHyb.runtimeService.handleSubmitDelivery({
+              id: 'hyb-sub-c', type: 'submit_delivery', deliveryKey: hybConvConfKey, requestId: randomUUID(),
+              operatorId: 'op-1', prompt: 'hello hybrid confirmed', sessionId: null, clientTimeZone: 'UTC',
             })
-            const deadline = Date.now() + 10_000
-            while (Date.now() < deadline) {
-              const st = await bHyb.runtimeService.handleGetDelivery({
-                id: 'hyb-get', type: 'get_delivery', deliveryKey: hybKey, sessionId: sub.sessionId,
-              })
-              if (st.reconciliation.state === 'completed' || st.reconciliation.state === 'failed') break
-              await new Promise(resolveWait => setTimeout(resolveWait, 20))
-            }
-            // Pin to rev-0 (cloud pin before static fallback) — hybrid static routing keeps ownership,
-            // never clobbering cloud pinned_deliveries for rev-0 static/conversational turns!
-            expect(bHyb.store.getPinnedDelivery(hybKey)?.revisionId).toBe('rev-0')
-            const hybSettle = await bHyb.runtimeService.handleSettleResult({
-              id: 'hyb-settle', type: 'settle_result', deliveryKey: hybKey, outcome: 'confirmed', messageId: 'om_hyb_1',
+            await waitHybDone(bHyb.runtimeService, hybConvConfKey, subConf.sessionId)
+            expect(bHyb.store.getPinnedDelivery(hybConvConfKey)?.revisionId).toBe('rev-0')
+            expect(await bHyb.runtimeService.handleAuthorizeResult({
+              id: 'hyb-ac0', type: 'authorize_result', deliveryKey: hybConvConfKey, sessionId: subConf.sessionId,
+            })).toMatchObject({ decision: 'allow' })
+            expect(await bHyb.runtimeService.handleSettleResult({
+              id: 'hyb-sc1', type: 'settle_result', deliveryKey: hybConvConfKey, outcome: 'confirmed', messageId: 'om_hyb_1',
+            })).toMatchObject({ status: 'sent' })
+            expect(bHyb.store.getPinnedDelivery(hybConvConfKey)?.resultDeliveryStatus).toBe('sent')
+            expect(await bHyb.runtimeService.handleAuthorizeResult({
+              id: 'hyb-ac1', type: 'authorize_result', deliveryKey: hybConvConfKey, sessionId: subConf.sessionId,
+            })).toMatchObject({ decision: 'deny' })
+
+            // (b) Conversational lost delivery settles pinned_deliveries -> 'unknown' and returns 'uncertain'
+            const subLost = await bHyb.runtimeService.handleSubmitDelivery({
+              id: 'hyb-sub-l', type: 'submit_delivery', deliveryKey: hybConvLostKey, requestId: randomUUID(),
+              operatorId: 'op-1', prompt: 'hello hybrid lost', sessionId: null, clientTimeZone: 'UTC',
             })
-            expect(['sent', 'none']).toContain(hybSettle.status)
-            expect(bHyb.store.getPinnedDelivery(hybKey)?.resultDeliveryStatus).toBe('pending')
+            hybConvLostSessionId = subLost.sessionId
+            await waitHybDone(bHyb.runtimeService, hybConvLostKey, subLost.sessionId)
+            expect(await bHyb.runtimeService.handleAuthorizeResult({
+              id: 'hyb-al0', type: 'authorize_result', deliveryKey: hybConvLostKey, sessionId: subLost.sessionId,
+            })).toMatchObject({ decision: 'allow' })
+            expect(await bHyb.runtimeService.handleSettleResult({
+              id: 'hyb-sl1', type: 'settle_result', deliveryKey: hybConvLostKey, outcome: 'lost', messageId: null,
+            })).toMatchObject({ status: 'unknown' })
+            expect(bHyb.store.getPinnedDelivery(hybConvLostKey)?.resultDeliveryStatus).toBe('unknown')
+            expect(await bHyb.runtimeService.handleAuthorizeResult({
+              id: 'hyb-al1', type: 'authorize_result', deliveryKey: hybConvLostKey, sessionId: subLost.sessionId,
+            })).toMatchObject({ decision: 'uncertain' })
+
+            // (c) Static checklist task admitted pre-backup, settled lost post-backup, preserved across rollback!
+            const refreshKey = encodeIngressDeliveryKey({
+              provider: 'feishu', appId: 'cli_hist', tenantId: 'org_hist', chatId: 'oc_dm_alice',
+              senderId: alice.value, eventId: 'msg_hyb_refresh', senderFamily: 'open_id', chatType: 'p2p',
+            })
+            const refRes = await bHyb.runtimeService.handleRouteCommand({
+              id: 'hyb-ref', type: 'route_command', deliveryKey: refreshKey, requestId: randomUUID(),
+              operatorId: 'op-1', command: 'refresh',
+            })
+            expect(refRes.status).toBe('completed')
+            const subTask = await bHyb.runtimeService.handleSubmitDelivery({
+              id: 'hyb-sub-t', type: 'submit_delivery', deliveryKey: hybTaskLostKey, requestId: randomUUID(),
+              operatorId: 'op-1', prompt: '帮我看看申报材料做个清单', sessionId: null, clientTimeZone: 'UTC',
+            })
+            hybTaskSessionId = subTask.sessionId
+            await waitHybDone(bHyb.runtimeService, hybTaskLostKey, subTask.sessionId)
+          }
+        } finally {
+          await bHyb.dispose()
+          await rHyb.close()
+        }
+
+        const bkpHyb = join(hyb.root, 'bkp-hyb')
+        await upgradeStoreWithVerifiedBackup({
+          sqlitePath: hyb.sqlitePath, backupDir: bkpHyb, targetSchemaVersion: 5, expectedTenantId: 'tenant-hyb',
+        })
+        rHyb = await hyb.startRoute()
+        bHyb = await hyb.boot(runtimePlugin, 'v5-hyb-2.sock', true)
+        try {
+          if (bHyb.runtimeService !== undefined) {
+            expect(await bHyb.runtimeService.handleSettleResult({
+              id: 'hyb-stl', type: 'settle_result', deliveryKey: hybTaskLostKey, outcome: 'lost', messageId: null,
+            })).toMatchObject({ status: 'unknown' })
+            expect(bHyb.store.getPinnedDelivery(hybTaskLostKey)?.resultDeliveryStatus).toBe('unknown')
+            expect(await bHyb.runtimeService.handleAuthorizeResult({
+              id: 'hyb-atl', type: 'authorize_result', deliveryKey: hybTaskLostKey, sessionId: hybTaskSessionId,
+            })).toMatchObject({ decision: 'uncertain' })
+          }
+        } finally {
+          await bHyb.dispose()
+          await rHyb.close()
+        }
+
+        await recoverStoreForBinaryRollback({
+          backupDir: bkpHyb, newerSqlitePath: hyb.sqlitePath, outputSqlitePath: hyb.sqlitePath,
+          ingressSqlitePath: hyb.ingressSqlitePath, targetSchemaVersion: 5, expectedTenantId: 'tenant-hyb',
+        })
+        rHyb = await hyb.startRoute()
+        bHyb = await hyb.boot(runtimePlugin, 'v5-hyb-3.sock', true)
+        try {
+          if (bHyb.runtimeService !== undefined) {
+            expect(await bHyb.runtimeService.handleAuthorizeResult({
+              id: 'hyb-rb-t', type: 'authorize_result', deliveryKey: hybTaskLostKey, sessionId: hybTaskSessionId,
+            })).toMatchObject({ decision: 'uncertain' })
+            expect(await bHyb.runtimeService.handleAuthorizeResult({
+              id: 'hyb-rb-cl', type: 'authorize_result', deliveryKey: hybConvLostKey, sessionId: hybConvLostSessionId,
+            })).toMatchObject({ decision: 'uncertain' })
+            expect(await bHyb.runtimeService.handleAuthorizeResult({
+              id: 'hyb-rb-cc', type: 'authorize_result', deliveryKey: hybConvConfKey, sessionId: null,
+            })).toMatchObject({ decision: 'deny' })
           }
         } finally {
           await bHyb.dispose()
@@ -8064,6 +8194,103 @@ describe('Phase A: Real legacy v4 binary-rollback enforcement, ingress route rec
           expectedTenantId: 'tenant-11r',
         })).rejects.toMatchObject({ code: 'ROLLBACK_PROJECTION_UNSAFE' })
 
+        // (d2) Finding 1.1u: Escaping/broken symlinks on inferred deployments, ingress-pre-rollback,
+        //      publish-current-pre-rollback.txt, parent-symlink ingress, and symlinked backupDir ALL refuse without mutation!
+        const srcSnapRoot = join(h.stateDir, 'deployments', 'snapshots')
+        await mkdir(join(srcSnapRoot, 'versions', 'v1'), { recursive: true })
+        await writeFile(join(srcSnapRoot, 'current'), 'v99\n')
+        const srcStateBeforeU = (await readdir(h.stateDir)).sort()
+        const srcIngressBeforeU = await readFile(h.ingressSqlitePath)
+
+        // (d2-i) Inferred <outputDir>/deployments symlink -> <sourceStateDir>/deployments
+        const symDeployDir = join(h.root, 'sym-deploy-out')
+        await mkdir(symDeployDir, { recursive: true })
+        await symlink(join(h.stateDir, 'deployments'), join(symDeployDir, 'deployments'))
+        await expect(recoverStoreForBinaryRollback({
+          backupDir: bkpR2,
+          newerSqlitePath: h.sqlitePath,
+          outputSqlitePath: join(symDeployDir, 'staged.sqlite'),
+          targetSchemaVersion: 4,
+          expectedTenantId: 'tenant-11r',
+        })).rejects.toMatchObject({ code: 'ROLLBACK_PROJECTION_UNSAFE' })
+        expect(await readFile(join(srcSnapRoot, 'current'), 'utf8')).toBe('v99\n')
+
+        // (d2-ii) <outputDir>/ingress-pre-rollback symlink -> bkpR2 AND -> sourceStateDir
+        const symIngBkpDir = join(h.root, 'sym-ing-bkp')
+        await mkdir(symIngBkpDir, { recursive: true })
+        const symIngBkpCopy = join(symIngBkpDir, 'ing.sqlite')
+        await copyFile(h.ingressSqlitePath, symIngBkpCopy)
+        await symlink(bkpR2, join(symIngBkpDir, 'ingress-pre-rollback'))
+        await expect(recoverStoreForBinaryRollback({
+          backupDir: bkpR2,
+          newerSqlitePath: h.sqlitePath,
+          outputSqlitePath: join(symIngBkpDir, 'staged.sqlite'),
+          ingressSqlitePath: symIngBkpCopy,
+          targetSchemaVersion: 4,
+          expectedTenantId: 'tenant-11r',
+        })).rejects.toMatchObject({ code: 'ROLLBACK_PROJECTION_UNSAFE' })
+        expect((await readdir(bkpR2)).sort()).toEqual(bkpFilesBefore)
+
+        const symIngSrcDir = join(h.root, 'sym-ing-src')
+        await mkdir(symIngSrcDir, { recursive: true })
+        const symIngSrcCopy = join(symIngSrcDir, 'ing.sqlite')
+        await copyFile(h.ingressSqlitePath, symIngSrcCopy)
+        await symlink(h.stateDir, join(symIngSrcDir, 'ingress-pre-rollback'))
+        await expect(recoverStoreForBinaryRollback({
+          backupDir: bkpR2,
+          newerSqlitePath: h.sqlitePath,
+          outputSqlitePath: join(symIngSrcDir, 'staged.sqlite'),
+          ingressSqlitePath: symIngSrcCopy,
+          targetSchemaVersion: 4,
+          expectedTenantId: 'tenant-11r',
+        })).rejects.toMatchObject({ code: 'ROLLBACK_PROJECTION_UNSAFE' })
+        expect((await readdir(h.stateDir)).sort()).toEqual(srcStateBeforeU)
+
+        // (d2-iii) Parent symlink ingress escaping outputDir to offline source root's ingress DB
+        const symParentIngDir = join(h.root, 'sym-parent-ing')
+        await mkdir(symParentIngDir, { recursive: true })
+        await symlink(h.root, join(symParentIngDir, 'src-root-link'))
+        await expect(recoverStoreForBinaryRollback({
+          backupDir: bkpR2,
+          newerSqlitePath: h.sqlitePath,
+          outputSqlitePath: join(symParentIngDir, 'staged.sqlite'),
+          ingressSqlitePath: join(symParentIngDir, 'src-root-link', 'ingress-routes.sqlite'),
+          targetSchemaVersion: 4,
+          expectedTenantId: 'tenant-11r',
+        })).rejects.toMatchObject({ code: 'ROLLBACK_PROJECTION_UNSAFE' })
+        expect((await readFile(h.ingressSqlitePath)).equals(srcIngressBeforeU)).toBe(true)
+
+        // (d2-iv) Broken symlinks on deployments, publish-current-pre-rollback.txt, and backupDir refused with zero mutation
+        const brokenDir = join(h.root, 'broken-sym-out')
+        await mkdir(brokenDir, { recursive: true })
+        await symlink(join(h.root, 'nonexistent-target'), join(brokenDir, 'deployments'))
+        await expect(recoverStoreForBinaryRollback({
+          backupDir: bkpR2,
+          newerSqlitePath: h.sqlitePath,
+          outputSqlitePath: join(brokenDir, 'staged.sqlite'),
+          targetSchemaVersion: 4,
+          expectedTenantId: 'tenant-11r',
+        })).rejects.toMatchObject({ code: 'ROLLBACK_PROJECTION_UNSAFE' })
+
+        const brokenPtrDir = join(h.root, 'broken-ptr-out')
+        await mkdir(brokenPtrDir, { recursive: true })
+        await symlink(join(h.root, 'nonexistent-ptr'), join(brokenPtrDir, 'publish-current-pre-rollback.txt'))
+        await expect(recoverStoreForBinaryRollback({
+          backupDir: bkpR2,
+          newerSqlitePath: h.sqlitePath,
+          outputSqlitePath: join(brokenPtrDir, 'staged.sqlite'),
+          targetSchemaVersion: 4,
+          expectedTenantId: 'tenant-11r',
+        })).rejects.toMatchObject({ code: 'ROLLBACK_PROJECTION_UNSAFE' })
+
+        const symBkpLink = join(h.root, 'sym-bkp-dir')
+        await symlink(h.stateDir, symBkpLink)
+        await expect(createVerifiedStoreBackup({
+          sqlitePath: h.sqlitePath,
+          backupDir: symBkpLink,
+          expectedTenantId: 'tenant-11r',
+        })).rejects.toMatchObject({ code: 'ROLLBACK_PROJECTION_UNSAFE' })
+
         // (e) Permitted isolated output with isolated ingress copy & isolated publish root succeeds
         //     and stores auxiliary backup artifacts inside isoOkDir (NEVER mutating bkpR2 or source)!
         const isoIngress = join(isoOkDir, 'ingress-copy.sqlite')
@@ -8073,7 +8300,7 @@ describe('Phase A: Real legacy v4 binary-rollback enforcement, ingress route rec
         await writeFile(join(isoPubRoot, 'current'), 'v99\n')
 
         if (canRunCli) {
-          // CLI refuses same-dir sibling AND omitted --skip-host-reconcile AND symlink alias!
+          // CLI refuses same-dir sibling, omitted --skip-host-reconcile, symlink alias, AND 1.1u escaping/broken symlinks!
           const cliNoSkip = await runCli([
             'recover-rollback', '--backup-dir', bkpR2,
             '--newer-sqlite', h.sqlitePath, '--output-sqlite', join(isoOkDir, 'staged.sqlite'),
@@ -8098,6 +8325,43 @@ describe('Phase A: Real legacy v4 binary-rollback enforcement, ingress route rec
           expect(cliAlias.code).not.toBe(0)
           expect(cliAlias.stderr).toContain('INVALID_ARGUMENT')
 
+          const cliSymDeploy = await runCli([
+            'recover-rollback', '--backup-dir', bkpR2,
+            '--newer-sqlite', h.sqlitePath, '--output-sqlite', join(symDeployDir, 'staged.sqlite'),
+            '--target-schema-version', '4', '--skip-host-reconcile',
+          ])
+          expect(cliSymDeploy.code).not.toBe(0)
+          expect(cliSymDeploy.stderr).toContain('INVALID_ARGUMENT')
+          expect(await readFile(join(srcSnapRoot, 'current'), 'utf8')).toBe('v99\n')
+
+          const cliSymIngSrc = await runCli([
+            'recover-rollback', '--backup-dir', bkpR2,
+            '--newer-sqlite', h.sqlitePath, '--output-sqlite', join(symIngSrcDir, 'staged.sqlite'),
+            '--ingress-sqlite', symIngSrcCopy,
+            '--target-schema-version', '4', '--skip-host-reconcile',
+          ])
+          expect(cliSymIngSrc.code).not.toBe(0)
+          expect(cliSymIngSrc.stderr).toContain('INVALID_ARGUMENT')
+          expect((await readdir(h.stateDir)).sort()).toEqual(srcStateBeforeU)
+
+          const cliSymParentIng = await runCli([
+            'recover-rollback', '--backup-dir', bkpR2,
+            '--newer-sqlite', h.sqlitePath, '--output-sqlite', join(symParentIngDir, 'staged.sqlite'),
+            '--ingress-sqlite', join(symParentIngDir, 'src-root-link', 'ingress-routes.sqlite'),
+            '--target-schema-version', '4', '--skip-host-reconcile',
+          ])
+          expect(cliSymParentIng.code).not.toBe(0)
+          expect(cliSymParentIng.stderr).toContain('INVALID_ARGUMENT')
+          expect((await readFile(h.ingressSqlitePath)).equals(srcIngressBeforeU)).toBe(true)
+
+          const cliBrokenSym = await runCli([
+            'recover-rollback', '--backup-dir', bkpR2,
+            '--newer-sqlite', h.sqlitePath, '--output-sqlite', join(brokenDir, 'staged.sqlite'),
+            '--target-schema-version', '4', '--skip-host-reconcile',
+          ])
+          expect(cliBrokenSym.code).not.toBe(0)
+          expect(cliBrokenSym.stderr).toContain('INVALID_ARGUMENT')
+
           const cliIsoOk = await runCli([
             'recover-rollback', '--backup-dir', bkpR2,
             '--newer-sqlite', h.sqlitePath, '--output-sqlite', join(isoOkDir, 'staged.sqlite'),
@@ -8117,9 +8381,11 @@ describe('Phase A: Real legacy v4 binary-rollback enforcement, ingress route rec
           })
         }
 
-        // Verify source SQLite, source ledger (`consumed_by_upgrade`), and input `bkpR2` are 100% UNTOUCHED,
-        // while isolated ingress & current pointer backups live inside `isoOkDir`!
+        // Verify source SQLite, source directory entries (no new -wal/-shm sidecars!), source ledger
+        // (`consumed_by_upgrade`), and input `bkpR2` are 100% UNTOUCHED, while isolated ingress &
+        // current pointer backups live inside `isoOkDir`!
         expect((await readFile(h.sqlitePath)).equals(srcSqliteBefore)).toBe(true)
+        expect((await readdir(h.stateDir)).sort()).toEqual(srcStateBeforeU)
         expect(await readFile(srcLedgerPath, 'utf8')).toBe(srcLedgerBefore)
         expect((await readdir(bkpR2)).sort()).toEqual(bkpFilesBefore)
         expect(await readdir(join(isoOkDir, 'ingress-pre-rollback'))).toContain('backup-manifest.json')

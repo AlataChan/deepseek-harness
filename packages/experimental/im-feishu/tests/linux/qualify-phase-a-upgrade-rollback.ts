@@ -1783,7 +1783,7 @@ systemctl daemon-reload`)
   const snapshotExtendedHostSurface = async () => JSON.parse(await inside(
     '/opt/octopus/current/bin/node', '--input-type=module', '-e',
     `import { createHash } from 'node:crypto';
-     import { existsSync, readFileSync, realpathSync } from 'node:fs';
+     import { existsSync, readdirSync, readFileSync, realpathSync } from 'node:fs';
      const h = p => existsSync(p) ? createHash('sha256').update(readFileSync(p)).digest('hex') : null;
      console.log(JSON.stringify({
        currentTarget: realpathSync('/opt/octopus/current'),
@@ -1793,6 +1793,7 @@ systemctl daemon-reload`)
        dropInExists: existsSync('/etc/systemd/system/dsh-im-a-resident.service.d/85-octopus-web-search.conf'),
        ledgerSha: h('/var/lib/dsh-im/a/state/revocations-carryforward.json'),
        snapshotCurrentSha: h('/var/lib/dsh-im/a/state/deployments/snapshots/current'),
+       liveStateEntries: readdirSync('/var/lib/dsh-im/a/state').sort(),
      }));`,
   )) as Record<string, unknown>
 
@@ -1936,6 +1937,78 @@ systemctl daemon-reload`)
     `Ambiguous in-place symlink alias must refuse with INVALID_ARGUMENT, got: ${oopSymlinkAliasRefusal.stderr}`,
   )
 
+  // Finding 1.1u packaged canonical symlink & alias isolation checks:
+  // (1) Omitted --publish-root with <outputDir>/deployments symlink -> live /var/lib/dsh-im/a/state/deployments
+  // (2) Isolated --ingress-sqlite with <outputDir>/ingress-pre-rollback symlink -> live /var/lib/dsh-im/a/state
+  // (3) Broken symlink at <outputDir>/deployments
+  // (4) `backup` and `upgrade` via symlink alias `/tmp/qa-oop-alias/tenant-runtime.sqlite` enforce
+  //     `/etc/dsh-im/tenants/a/admin-register.json` trust checks identically to literal live paths!
+  await inside(
+    'bash', '-lc',
+    'mkdir -p /tmp/qa-oop-sym-live /tmp/qa-oop-sym-ing /tmp/qa-oop-broken && '
+    + 'ln -sfn /var/lib/dsh-im/a/state/deployments /tmp/qa-oop-sym-live/deployments && '
+    + 'cp /var/lib/dsh-im/ingress/state/ingress-routes.sqlite /tmp/qa-oop-sym-ing/ingress-copy.sqlite && '
+    + 'ln -sfn /var/lib/dsh-im/a/state /tmp/qa-oop-sym-ing/ingress-pre-rollback && '
+    + 'ln -sfn /nonexistent/qa-broken-target /tmp/qa-oop-broken/deployments',
+  )
+  const oopSymDeploymentsRefusal = await insideExit([
+    '/opt/octopus/bin/octopus-store-recovery', 'recover-rollback',
+    '--backup-dir', manualV5BkpDir,
+    '--newer-sqlite', '/tmp/qa-oop-offline-src/tenant-runtime.sqlite',
+    '--output-sqlite', '/tmp/qa-oop-sym-live/staged.sqlite',
+    '--target-schema-version', '5',
+    '--skip-host-reconcile',
+  ])
+  requireCondition(
+    oopSymDeploymentsRefusal.code !== 0 && oopSymDeploymentsRefusal.stderr.includes('INVALID_ARGUMENT'),
+    `Out-of-place inferred deployments symlink to live state must refuse with INVALID_ARGUMENT, got: ${oopSymDeploymentsRefusal.stderr}`,
+  )
+  const oopSymIngPreRollbackRefusal = await insideExit([
+    '/opt/octopus/bin/octopus-store-recovery', 'recover-rollback',
+    '--backup-dir', manualV5BkpDir,
+    '--newer-sqlite', '/tmp/qa-oop-offline-src/tenant-runtime.sqlite',
+    '--output-sqlite', '/tmp/qa-oop-sym-ing/staged.sqlite',
+    '--ingress-sqlite', '/tmp/qa-oop-sym-ing/ingress-copy.sqlite',
+    '--target-schema-version', '5',
+    '--skip-host-reconcile',
+  ])
+  requireCondition(
+    oopSymIngPreRollbackRefusal.code !== 0 && oopSymIngPreRollbackRefusal.stderr.includes('INVALID_ARGUMENT'),
+    `Out-of-place ingress-pre-rollback symlink to live state must refuse with INVALID_ARGUMENT, got: ${oopSymIngPreRollbackRefusal.stderr}`,
+  )
+  const oopBrokenSymlinkRefusal = await insideExit([
+    '/opt/octopus/bin/octopus-store-recovery', 'recover-rollback',
+    '--backup-dir', manualV5BkpDir,
+    '--newer-sqlite', '/tmp/qa-oop-offline-src/tenant-runtime.sqlite',
+    '--output-sqlite', '/tmp/qa-oop-broken/staged.sqlite',
+    '--target-schema-version', '5',
+    '--skip-host-reconcile',
+  ])
+  requireCondition(
+    oopBrokenSymlinkRefusal.code !== 0 && oopBrokenSymlinkRefusal.stderr.includes('INVALID_ARGUMENT'),
+    `Out-of-place broken deployments symlink must refuse with INVALID_ARGUMENT, got: ${oopBrokenSymlinkRefusal.stderr}`,
+  )
+  await inside('chmod', '0666', '/etc/dsh-im/tenants/a/admin-register.json')
+  const aliasBackupUntrustedRefusal = await insideExit([
+    '/opt/octopus/bin/octopus-store-recovery', 'backup',
+    '--sqlite', '/tmp/qa-oop-alias/tenant-runtime.sqlite',
+    '--backup-dir', '/tmp/qa-bkp-alias-untrusted',
+  ])
+  const aliasUpgradeUntrustedRefusal = await insideExit([
+    '/opt/octopus/bin/octopus-store-recovery', 'upgrade',
+    '--sqlite', '/tmp/qa-oop-alias/tenant-runtime.sqlite',
+    '--backup-dir', '/tmp/qa-upg-alias-untrusted',
+  ])
+  await inside('chmod', '0640', '/etc/dsh-im/tenants/a/admin-register.json')
+  requireCondition(
+    aliasBackupUntrustedRefusal.code !== 0 && aliasBackupUntrustedRefusal.stderr.includes('UNSAFE_PATH'),
+    `backup via live symlink alias must enforce trusted admin-register check (UNSAFE_PATH), got: ${aliasBackupUntrustedRefusal.stderr}`,
+  )
+  requireCondition(
+    aliasUpgradeUntrustedRefusal.code !== 0 && aliasUpgradeUntrustedRefusal.stderr.includes('UNSAFE_PATH'),
+    `upgrade via live symlink alias must enforce trusted admin-register check (UNSAFE_PATH), got: ${aliasUpgradeUntrustedRefusal.stderr}`,
+  )
+
   // Permitted isolated out-of-place control WITH isolated ingress copy: stages ingress-pre-rollback
   // under /tmp/qa-oop-ok/ and leaves manualV5BkpDir plus all live host surfaces byte-identical!
   await inside('bash', '-lc', 'mkdir -p /tmp/qa-oop-ok && cp /var/lib/dsh-im/ingress/state/ingress-routes.sqlite /tmp/qa-oop-ok/ingress-copy.sqlite')
@@ -1968,7 +2041,12 @@ systemctl daemon-reload`)
     JSON.stringify(postOopSurface) === JSON.stringify(preOopSurface),
     `Out-of-place staging and refusals must leave all live host files byte-identical: before=${JSON.stringify(preOopSurface)} after=${JSON.stringify(postOopSurface)}`,
   )
-  await inside('rm', '-rf', '/tmp/qa-oop-refuse', '/tmp/qa-oop-ok', '/tmp/qa-oop-offline-src', '/tmp/qa-oop-alias')
+  await inside(
+    'rm', '-rf',
+    '/tmp/qa-oop-refuse', '/tmp/qa-oop-ok', '/tmp/qa-oop-offline-src', '/tmp/qa-oop-alias',
+    '/tmp/qa-oop-sym-live', '/tmp/qa-oop-sym-ing', '/tmp/qa-oop-broken',
+    '/tmp/qa-bkp-alias-untrusted', '/tmp/qa-upg-alias-untrusted',
+  )
 
   const manualRbRun1 = await insideExit([
     '/opt/octopus/bin/octopus-store-recovery', 'recover-rollback',
@@ -2020,6 +2098,216 @@ systemctl daemon-reload`)
   await inside('systemctl', 'start', 'dsh-im-a-resident.service')
   await waitForResidentTlsReady(5)
 
+  // (l) Finding 1.1s packaged durable immutable shared-employee withdrawal identity over live HTTPS:
+  //     enable direct publishing, take a verified v5 backup, publish a post-backup shared employee
+  //     -> withdraw -> replace with clean v2, roll back same-schema v5 -> verify exact withdrawn
+  //     replay returns HTTP 409 CAS_CONFLICT immediately on rolled-back v5 AND after 5 -> 5
+  //     re-upgrade while a genuinely new clean replacement succeeds!
+  const enableDirectPublishRes = JSON.parse(await inside(
+    '/opt/octopus/current/bin/node', '--input-type=module', '-e',
+    `import https from 'node:https';
+     import { readFileSync } from 'node:fs';
+     const ca = readFileSync('/var/lib/dsh-im/a/state/admin-cert.pem', 'utf8');
+     const body = JSON.stringify({ enabled: true });
+     const res = await new Promise((resolve, reject) => {
+       const req = https.request('https://127.0.0.1:8444/v1/org/employees/policy', {
+         method: 'POST', ca, minVersion: 'TLSv1.3',
+         headers: {
+           'content-type': 'application/json',
+           'content-length': Buffer.byteLength(body),
+           authorization: 'Bearer ' + ${JSON.stringify(liveV4PostRollbackPub.sessionToken)},
+         },
+       }, r => {
+         const chunks = [];
+         r.on('data', c => chunks.push(c));
+         r.on('end', () => resolve({ status: r.statusCode, body: JSON.parse(Buffer.concat(chunks).toString('utf8')) }));
+       });
+       req.on('error', reject);
+       req.end(body);
+     });
+     console.log(JSON.stringify(res));`,
+  )) as { readonly status: number }
+  requireCondition(enableDirectPublishRes.status === 200, `Enabling direct publishing failed: ${JSON.stringify(enableDirectPublishRes)}`)
+  await inside('systemctl', 'stop', 'dsh-im-a-resident.service')
+  const withdrawBkpDir = '/var/lib/dsh-im/backups/a/manual-v5-withdraw-11s'
+  const withdrawBkpRes = await insideExit([
+    '/opt/octopus/bin/octopus-store-recovery', 'backup',
+    '--sqlite', '/var/lib/dsh-im/a/state/tenant-runtime.sqlite',
+    '--backup-dir', withdrawBkpDir,
+    '--require-stopped-unit', 'dsh-im-a-resident.service',
+  ])
+  requireCondition(withdrawBkpRes.code === 0, `Pre-withdrawal v5 manual backup failed: ${withdrawBkpRes.stderr}`)
+  await inside('systemctl', 'start', 'dsh-im-a-resident.service')
+  await waitForResidentTlsReady(5)
+
+  const withdrawSeed = JSON.parse(await inside(
+    '/opt/octopus/current/bin/node', '--input-type=module', '-e',
+    `import https from 'node:https';
+     import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+     import {
+       RemoteResidentAdminClient,
+       deriveCloudReleaseFromLocalAuthoring,
+     } from '/opt/octopus/current/node_modules/@deepseek-ai/dsh-experimental-im-feishu/lib/index.js';
+     const ca = readFileSync('/var/lib/dsh-im/a/state/admin-cert.pem', 'utf8');
+     const client = new RemoteResidentAdminClient({
+       endpointUrl: 'https://127.0.0.1:8444',
+       caCertPem: ca,
+       serverCertSha256: ${JSON.stringify(freshInstall.serverCertSha256)},
+     });
+     const postJson = (path, token, payload) => new Promise((resolve, reject) => {
+       const body = JSON.stringify(payload);
+       const req = https.request('https://127.0.0.1:8444' + path, {
+         method: 'POST', ca, minVersion: 'TLSv1.3',
+         headers: { 'content-type': 'application/json', 'content-length': Buffer.byteLength(body), authorization: 'Bearer ' + token },
+       }, r => {
+         const chunks = [];
+         r.on('data', c => chunks.push(c));
+         r.on('end', () => resolve({ status: r.statusCode, body: JSON.parse(Buffer.concat(chunks).toString('utf8')) }));
+       });
+       req.on('error', reject);
+       req.end(body);
+     });
+     const caps = await client.probeCapabilities();
+     mkdirSync('/var/tmp/qa-11s-ws', { recursive: true });
+     const alice = { provider: 'feishu', appId: 'cli_a', tenantId: 'org_a', family: 'open_id', value: 'ou_alice_a' };
+     const mk = async (id, name, rev, text) => {
+       writeFileSync('/var/tmp/qa-11s-ws/guidelines.md', '# ' + name + '\\n' + text + '\\n');
+       const d = await deriveCloudReleaseFromLocalAuthoring({
+         source: { kind: 'employee', profile: { id, name, responsibility: text, instructions: text, revision: rev } },
+         tenantId: 'tenant-a', projectCode: 'proj-default', workspaceDir: '/var/tmp/qa-11s-ws',
+         selectedRelativePaths: ['guidelines.md'], guidelinesFile: 'guidelines.md',
+         defaultModelRoute: caps.capabilities.availableModelRoutes[0], defaultModelCredentialRef: 'cred-default',
+         inventory: caps.capabilities, desiredAudience: { dmMode: 'verified_grant_only', readers: [alice], approvers: [alice] },
+       });
+       return {
+         manifest: d.manifest,
+         files: Array.from(d.files.entries(), ([relativePath, content]) => ({ relativePath, contentBase64: Buffer.from(content).toString('base64') })),
+       };
+     };
+     const badV1 = await mk('emp-qa-11s', 'QA 11s Bad v1', 1, 'withdrawn bad payload');
+     const goodV2 = await mk('emp-qa-11s', 'QA 11s Clean v2', 2, 'clean v2 payload');
+     const freshV3 = await mk('emp-qa-11s', 'QA 11s Fresh v3', 3, 'genuinely new v3 payload');
+     const pBad = await postJson('/v1/org/employees/publish', ${JSON.stringify(liveV4PostRollbackPub.deviceToken)}, badV1);
+     const uBad = await postJson('/v1/org/employees/unpublish', ${JSON.stringify(liveV4PostRollbackPub.sessionToken)}, {
+       employeeId: pBad.body.employee.employeeId, revisionId: pBad.body.employee.revisionId,
+     });
+     const pGood = await postJson('/v1/org/employees/publish', ${JSON.stringify(liveV4PostRollbackPub.deviceToken)}, goodV2);
+     console.log(JSON.stringify({
+       pBadStatus: pBad.status, uBadStatus: uBad.status, pGoodStatus: pGood.status,
+       employeeId: pBad.body.employee.employeeId, badV1, freshV3,
+     }));`,
+  )) as {
+    readonly pBadStatus: number
+    readonly uBadStatus: number
+    readonly pGoodStatus: number
+    readonly employeeId: string
+    readonly badV1: unknown
+    readonly freshV3: unknown
+  }
+  requireCondition(
+    withdrawSeed.pBadStatus === 200 && withdrawSeed.uBadStatus === 200 && withdrawSeed.pGoodStatus === 200,
+    `Failed to seed post-backup publish->withdraw->replace sequence: ${JSON.stringify({ pBad: withdrawSeed.pBadStatus, uBad: withdrawSeed.uBadStatus, pGood: withdrawSeed.pGoodStatus })}`,
+  )
+
+  await inside('systemctl', 'stop', 'dsh-im-a-resident.service')
+  const withdrawRbRes = await insideExit([
+    '/opt/octopus/bin/octopus-store-recovery', 'recover-rollback',
+    '--backup-dir', withdrawBkpDir,
+    '--newer-sqlite', '/var/lib/dsh-im/a/state/tenant-runtime.sqlite',
+    '--output-sqlite', '/var/lib/dsh-im/a/state/tenant-runtime.sqlite',
+    '--target-schema-version', '5',
+    '--owner', 'dsh-im-a:dsh-im-a',
+    '--require-stopped-unit', 'dsh-im-a-resident.service',
+  ])
+  requireCondition(withdrawRbRes.code === 0, `Same-schema v5 withdrawal rollback failed: ${withdrawRbRes.stderr}`)
+  await inside('systemctl', 'start', 'dsh-im-a-resident.service')
+  await waitForResidentTlsReady(5)
+
+  const checkReplayHttps = async () => JSON.parse(await inside(
+    '/opt/octopus/current/bin/node', '--input-type=module', '-e',
+    `import https from 'node:https';
+     import { readFileSync } from 'node:fs';
+     const ca = readFileSync('/var/lib/dsh-im/a/state/admin-cert.pem');
+     const postJson = (path, token, payload) => new Promise((resolve, reject) => {
+       const body = JSON.stringify(payload);
+       const req = https.request('https://127.0.0.1:8444' + path, {
+         method: 'POST', ca, minVersion: 'TLSv1.3',
+         headers: { 'content-type': 'application/json', 'content-length': Buffer.byteLength(body), authorization: 'Bearer ' + token },
+       }, r => {
+         const chunks = [];
+         r.on('data', c => chunks.push(c));
+         r.on('end', () => resolve({ status: r.statusCode, body: JSON.parse(Buffer.concat(chunks).toString('utf8')) }));
+       });
+       req.on('error', reject);
+       req.end(body);
+     });
+     const replayBad = await postJson('/v1/org/employees/publish', ${JSON.stringify(liveV4PostRollbackPub.deviceToken)}, ${JSON.stringify(withdrawSeed.badV1)});
+     const listAfterBad = await postJson('/v1/org/employees/list', ${JSON.stringify(liveV4PostRollbackPub.deviceToken)}, {});
+     console.log(JSON.stringify({
+       replayStatus: replayBad.status,
+       replayCode: replayBad.body?.code ?? null,
+       listedIds: (listAfterBad.body?.employees ?? []).map(e => e.employeeId),
+     }));`,
+  )) as { readonly replayStatus: number; readonly replayCode: string | null; readonly listedIds: readonly string[] }
+
+  const replayOnRolledBackV5 = await checkReplayHttps()
+  requireCondition(
+    replayOnRolledBackV5.replayStatus === 409 && replayOnRolledBackV5.replayCode === 'CAS_CONFLICT'
+      && !replayOnRolledBackV5.listedIds.includes(withdrawSeed.employeeId),
+    `Withdrawn post-backup manifest must be rejected on rolled-back v5 with 409 CAS_CONFLICT, got ${JSON.stringify(replayOnRolledBackV5)}`,
+  )
+
+  // Re-upgrade same-schema 5 -> 5 and confirm exact withdrawn manifest is STILL blocked while fresh v3 succeeds!
+  await inside('systemctl', 'stop', 'dsh-im-a-resident.service')
+  const reup55BkpDir = '/var/lib/dsh-im/backups/a/upgrade-v5-reup-11s'
+  const reup55Res = await insideExit([
+    '/opt/octopus/bin/octopus-store-recovery', 'upgrade',
+    '--sqlite', '/var/lib/dsh-im/a/state/tenant-runtime.sqlite',
+    '--backup-dir', reup55BkpDir,
+    '--target-schema-version', '5',
+    '--owner', 'dsh-im-a:dsh-im-a',
+    '--require-stopped-unit', 'dsh-im-a-resident.service',
+  ])
+  requireCondition(reup55Res.code === 0, `Same-schema 5->5 re-upgrade after withdrawal rollback failed: ${reup55Res.stderr}`)
+  await inside('systemctl', 'start', 'dsh-im-a-resident.service')
+  await waitForResidentTlsReady(5)
+
+  const replayAfterReup = await checkReplayHttps()
+  requireCondition(
+    replayAfterReup.replayStatus === 409 && replayAfterReup.replayCode === 'CAS_CONFLICT'
+      && !replayAfterReup.listedIds.includes(withdrawSeed.employeeId),
+    `Withdrawn post-backup manifest must remain rejected after 5->5 re-upgrade, got ${JSON.stringify(replayAfterReup)}`,
+  )
+  const freshAfterReup = JSON.parse(await inside(
+    '/opt/octopus/current/bin/node', '--input-type=module', '-e',
+    `import https from 'node:https';
+     import { readFileSync } from 'node:fs';
+     const ca = readFileSync('/var/lib/dsh-im/a/state/admin-cert.pem');
+     const postJson = (path, token, payload) => new Promise((resolve, reject) => {
+       const body = JSON.stringify(payload);
+       const req = https.request('https://127.0.0.1:8444' + path, {
+         method: 'POST', ca, minVersion: 'TLSv1.3',
+         headers: { 'content-type': 'application/json', 'content-length': Buffer.byteLength(body), authorization: 'Bearer ' + token },
+       }, r => {
+         const chunks = [];
+         r.on('data', c => chunks.push(c));
+         r.on('end', () => resolve({ status: r.statusCode, body: JSON.parse(Buffer.concat(chunks).toString('utf8')) }));
+       });
+       req.on('error', reject);
+       req.end(body);
+     });
+     const pubFresh = await postJson('/v1/org/employees/publish', ${JSON.stringify(liveV4PostRollbackPub.deviceToken)}, ${JSON.stringify(withdrawSeed.freshV3)});
+     const listAfterFresh = await postJson('/v1/org/employees/list', ${JSON.stringify(liveV4PostRollbackPub.deviceToken)}, {});
+     console.log(JSON.stringify({
+       freshStatus: pubFresh.status,
+       listedIds: (listAfterFresh.body?.employees ?? []).map(e => e.employeeId),
+     }));`,
+  )) as { readonly freshStatus: number; readonly listedIds: readonly string[] }
+  requireCondition(
+    freshAfterReup.freshStatus === 200 && freshAfterReup.listedIds.includes(withdrawSeed.employeeId),
+    `Genuinely new clean replacement must publish after 5->5 re-upgrade, got ${JSON.stringify(freshAfterReup)}`,
+  )
+
   recordCheck('tenant_ownership_manual_backup_and_sibling_ingress_isolation', {
     v5IdempReplay,
     crossTenantRefusedNoMutation: true,
@@ -2039,9 +2327,19 @@ systemctl daemon-reload`)
     oopLivePublishRootRefused: true,
     oopBackupDirOutputRefused: true,
     oopSymlinkAliasRefused: true,
+    oopSymDeploymentsRefused: true,
+    oopSymIngPreRollbackRefused: true,
+    oopBrokenSymlinkRefused: true,
+    aliasBackupAndUpgradeEnforcedTrustedRegister: true,
     oopIsolatedWithIngressOk: true,
     oopBackupDirUntouched: true,
     liveHostSurfaceByteIdentical: true,
+  })
+
+  recordCheck('shared_employee_withdrawal_durability_across_rollback_and_reupgrade', {
+    replayOnRolledBackV5,
+    replayAfterReup,
+    freshAfterReup,
   })
 
   console.log(JSON.stringify({ ok: true, passedChecks: checks.length, checks, report }, null, 2))

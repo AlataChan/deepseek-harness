@@ -73,6 +73,7 @@ import {
   type CloudDeploymentStore,
   type DeploymentRevisionRecord,
   type FeishuGroupRecipientPolicy,
+  type PinnedDeliveryRecord,
   type PinnedManifestExecution,
 } from './cloud-deployment-store.ts'
 import type {
@@ -3123,35 +3124,36 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
    */
   async handleSettleResult(request: SettleResultRequest): Promise<SettleResultResponse> {
     if (request.messageId !== null) await this.routes?.clarifications.noteReply(request.deliveryKey, request.messageId)
-    if (this.cloudDeploymentStore !== undefined) {
-      const pinned = this.cloudDeploymentStore.getPinnedDelivery(request.deliveryKey)
-      const isCloudOnlyResident = !this.tasks && !this.teams && !this.groupDm
-      const ownsPinnedDelivery = pinned !== undefined
-        && (
-          this.cloudDeploymentStore.resolvePinnedExecution(pinned) !== undefined
-          || isCloudOnlyResident
-          || (
-            pinned.revisionId !== 'rev-0'
-            && !this.groupDm?.getDispatch(request.deliveryKey)
-            && !this.teams?.byDelivery(request.deliveryKey)
-            && !this.tasks?.get(request.deliveryKey)
-          )
-        )
-      if (ownsPinnedDelivery) {
-        const purpose = request.purpose === 'group_notice' ? 'group_notice' : 'result'
-        const identity = parseIngressDeliveryKey(request.deliveryKey)
-        const destination = identity.chatType === 'group' && pinned.recipientPolicy !== 'group_reply'
-          ? (pinned.requesterDmChatId ?? identity.chatId)
-          : identity.chatId
-        const updated = await this.cloudDeploymentStore.recordPinnedDeliveryOutcome(
-          request.deliveryKey,
-          purpose,
-          request.outcome,
-          { messageId: request.messageId, destination },
-        )
-        const status = purpose === 'result' && (updated?.webCapabilityRevoked === true || pinned.webCapabilityRevoked === true)
-          ? 'suppressed'
-          : (request.outcome === 'lost' ? 'unknown' : 'sent')
+    const cloudStore = this.cloudDeploymentStore
+    const pinned = cloudStore?.getPinnedDelivery(request.deliveryKey)
+    const recordPinnedOutcome = async (
+      store: CloudDeploymentStore,
+      pinnedRecord: PinnedDeliveryRecord,
+      outcome: 'confirmed' | 'lost',
+    ): Promise<SettleResultResponse['status']> => {
+      const purpose = request.purpose === 'group_notice' ? 'group_notice' : 'result'
+      const identity = parseIngressDeliveryKey(request.deliveryKey)
+      const destination = identity.chatType === 'group' && pinnedRecord.recipientPolicy !== 'group_reply'
+        ? (pinnedRecord.requesterDmChatId ?? identity.chatId)
+        : identity.chatId
+      const updated = await store.recordPinnedDeliveryOutcome(
+        request.deliveryKey,
+        purpose,
+        outcome,
+        { messageId: request.messageId, destination },
+      )
+      return purpose === 'result' && (updated?.webCapabilityRevoked === true || pinnedRecord.webCapabilityRevoked === true)
+        ? 'suppressed'
+        : (outcome === 'lost' ? 'unknown' : 'sent')
+    }
+    const hasStaticOwner = Boolean(
+      this.groupDm?.getDispatch(request.deliveryKey)
+      || this.teams?.byDelivery(request.deliveryKey)
+      || this.tasks?.get(request.deliveryKey),
+    )
+    if (cloudStore !== undefined && pinned !== undefined) {
+      if (cloudStore.resolvePinnedExecution(pinned) !== undefined || !hasStaticOwner) {
+        const status = await recordPinnedOutcome(cloudStore, pinned, request.outcome)
         return {
           id: request.id,
           type: 'settle_result_ack',
@@ -3160,20 +3162,30 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
         }
       }
     }
-    if (this.groupDm?.getDispatch(request.deliveryKey)) return this.settleGroupDm(request)
-    if (this.teams?.byDelivery(request.deliveryKey)) return this.settleTeam(request)
-    if (!this.tasks) return { id: request.id, type: 'settle_result_ack', deliveryKey: request.deliveryKey, status: 'none' }
-    const task = this.tasks.get(request.deliveryKey)
-    if (!task) return { id: request.id, type: 'settle_result_ack', deliveryKey: request.deliveryKey, status: 'none' }
-    const verified = this.requirePrivateIdentity(request.deliveryKey)
-    const result = await this.tasks.execute({
-      operation: 'send', deliveryKey: request.deliveryKey, requestId: request.deliveryKey, prompt: task.prompt,
-      person: verified.person,
-      assistantId: task.assistantId, projectCode: task.projectCode, audienceChatId: verified.identity.chatId,
-      taskId: task.taskId, confirmation: request.outcome === 'lost' ? 'lost' : 'confirmed',
-    })
-    const status = result.kind === 'send' && result.status !== 'pending' ? result.status : 'none'
-    return { id: request.id, type: 'settle_result_ack', deliveryKey: request.deliveryKey, status }
+    let ack: SettleResultResponse
+    if (this.groupDm?.getDispatch(request.deliveryKey)) {
+      ack = await this.settleGroupDm(request)
+    } else if (this.teams?.byDelivery(request.deliveryKey)) {
+      ack = await this.settleTeam(request)
+    } else if (!this.tasks) {
+      return { id: request.id, type: 'settle_result_ack', deliveryKey: request.deliveryKey, status: 'none' }
+    } else {
+      const task = this.tasks.get(request.deliveryKey)
+      if (!task) return { id: request.id, type: 'settle_result_ack', deliveryKey: request.deliveryKey, status: 'none' }
+      const verified = this.requirePrivateIdentity(request.deliveryKey)
+      const result = await this.tasks.execute({
+        operation: 'send', deliveryKey: request.deliveryKey, requestId: request.deliveryKey, prompt: task.prompt,
+        person: verified.person,
+        assistantId: task.assistantId, projectCode: task.projectCode, audienceChatId: verified.identity.chatId,
+        taskId: task.taskId, confirmation: request.outcome === 'lost' ? 'lost' : 'confirmed',
+      })
+      const status = result.kind === 'send' && result.status !== 'pending' ? result.status : 'none'
+      ack = { id: request.id, type: 'settle_result_ack', deliveryKey: request.deliveryKey, status }
+    }
+    if (cloudStore !== undefined && pinned !== undefined && (ack.status === 'sent' || ack.status === 'unknown')) {
+      await recordPinnedOutcome(cloudStore, pinned, ack.status === 'unknown' ? 'lost' : 'confirmed')
+    }
+    return ack
   }
 
   /**
