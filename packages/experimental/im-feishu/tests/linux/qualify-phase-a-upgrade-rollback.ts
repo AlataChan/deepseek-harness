@@ -1460,6 +1460,8 @@ systemctl daemon-reload`)
     '--upgrade-existing',
   ])
   requireCondition(reupgrade2Res.code === 0, `Cycle 2 re-upgrade from rolled-back v4 to v5 failed: ${reupgrade2Res.stderr}`)
+  const reupgrade2Parsed = JSON.parse(reupgrade2Res.stdout) as { readonly sqliteUpgrade: { readonly backupDir: string } }
+  const cycle3V4BackupDir = reupgrade2Parsed.sqliteUpgrade.backupDir
   const reupgraded2Ready = await waitForResidentTlsReady(5)
   const cycle2FinalState = JSON.parse(await inside(
     '/opt/octopus/current/bin/node', '--input-type=module', '-e',
@@ -1720,6 +1722,70 @@ systemctl daemon-reload`)
      idb.close();`,
   )
   await inside('chown', 'dsh-im-ingress:dsh-im-ingress', '/var/lib/dsh-im/ingress/state/ingress-routes.sqlite')
+  // Verify Finding 1.1x: live canonical paths (/var/lib/dsh-im/<slug>/state/tenant-runtime.sqlite)
+  // and symlink aliases to them MUST refuse backup, upgrade, and in-place recover-rollback (even with
+  // --skip-host-reconcile) when /etc/dsh-im/tenants/<slug>/admin-register.json is absent (ENOENT),
+  // without creating root-owned `-wal`/`-shm` sidecars!
+  await inside('bash', '-lc', 'ln -sfn /var/lib/dsh-im/b/state /tmp/qa-alias-b-state')
+  const tenantBStateBeforeMissingReg = (await inside('ls', '-A', '/var/lib/dsh-im/b/state')).split('\n').filter(Boolean).sort()
+  const missingRegBackupRefusal = await insideExit([
+    '/opt/octopus/bin/octopus-store-recovery', 'backup',
+    '--sqlite', '/var/lib/dsh-im/b/state/tenant-runtime.sqlite',
+    '--backup-dir', '/var/lib/dsh-im/backups/b/should-not-exist-missing-reg',
+  ])
+  const missingRegAliasBackupRefusal = await insideExit([
+    '/opt/octopus/bin/octopus-store-recovery', 'backup',
+    '--sqlite', '/tmp/qa-alias-b-state/tenant-runtime.sqlite',
+    '--backup-dir', '/var/lib/dsh-im/backups/b/should-not-exist-alias-missing-reg',
+  ])
+  const missingRegAliasUpgradeRefusal = await insideExit([
+    '/opt/octopus/bin/octopus-store-recovery', 'upgrade',
+    '--sqlite', '/tmp/qa-alias-b-state/tenant-runtime.sqlite',
+    '--backup-dir', '/var/lib/dsh-im/backups/b/should-not-exist-upg-missing-reg',
+  ])
+  const missingRegAliasSkipRecRefusal = await insideExit([
+    '/opt/octopus/bin/octopus-store-recovery', 'recover-rollback',
+    '--backup-dir', '/var/lib/dsh-im/backups/b/should-not-exist-missing-reg',
+    '--newer-sqlite', '/tmp/qa-alias-b-state/tenant-runtime.sqlite',
+    '--output-sqlite', '/tmp/qa-alias-b-state/tenant-runtime.sqlite',
+    '--target-schema-version', '5',
+    '--skip-host-reconcile',
+  ])
+  const tenantBStateAfterMissingReg = (await inside('ls', '-A', '/var/lib/dsh-im/b/state')).split('\n').filter(Boolean).sort()
+  requireCondition(
+    missingRegBackupRefusal.code !== 0 && missingRegAliasBackupRefusal.code !== 0
+      && missingRegAliasUpgradeRefusal.code !== 0 && missingRegAliasSkipRecRefusal.code !== 0,
+    `Missing admin-register.json must refuse backup/upgrade/recover-rollback on live & aliased tenant-b paths, got codes: ${JSON.stringify([
+      missingRegBackupRefusal.code,
+      missingRegAliasBackupRefusal.code,
+      missingRegAliasUpgradeRefusal.code,
+      missingRegAliasSkipRecRefusal.code,
+    ])}`,
+  )
+  requireCondition(
+    JSON.stringify(tenantBStateAfterMissingReg) === JSON.stringify(tenantBStateBeforeMissingReg),
+    `Failed pre-flight on missing admin-register.json must create zero sidecars, before=${JSON.stringify(tenantBStateBeforeMissingReg)} after=${JSON.stringify(tenantBStateAfterMissingReg)}`,
+  )
+  await inside('rm', '-f', '/tmp/qa-alias-b-state')
+  await inside(
+    '/opt/octopus/current/bin/node', '--input-type=module', '-e',
+    `import { chmodSync, mkdirSync } from 'node:fs';
+     import { initAdminRegister } from '/opt/octopus/current/node_modules/@deepseek-ai/dsh-experimental-im-feishu/lib/admin-register.js';
+     mkdirSync('/etc/dsh-im/tenants/b', { recursive: true, mode: 0o750 });
+     await initAdminRegister({
+       registerPath: '/etc/dsh-im/tenants/b/admin-register.json',
+       tenantId: 'tenant-b',
+       organizationName: 'Sibling Tenant B QA Org',
+       firstAdmin: {
+         memberId: 'admin-b',
+         displayName: 'Admin B',
+         sshPrincipal: 'admin-b@host',
+         authorizedProjects: ['proj-b'],
+       },
+       hostActor: 'root',
+     });
+     chmodSync('/etc/dsh-im/tenants/b/admin-register.json', 0o640);`,
+  )
   const tenantBBkpDir = '/var/lib/dsh-im/backups/b/manual-tenant-b-qa'
   const tenantBBkpRes = await insideExit([
     '/opt/octopus/bin/octopus-store-recovery', 'backup',
@@ -2008,6 +2074,50 @@ systemctl daemon-reload`)
     aliasUpgradeUntrustedRefusal.code !== 0 && aliasUpgradeUntrustedRefusal.stderr.includes('UNSAFE_PATH'),
     `upgrade via live symlink alias must enforce trusted admin-register check (UNSAFE_PATH), got: ${aliasUpgradeUntrustedRefusal.stderr}`,
   )
+
+  // Finding 1.1x: out-of-place subdirectory inside source store directory (`<sourceDir>/sub-oop/staged.sqlite`),
+  // zero root-owned `-wal`/`-shm` sidecars on failed pre-flight against live WAL store, and strictly
+  // read-only (0500/0400) source & backupDir out-of-place inspection!
+  const offSrcBeforeSubOop = (await inside('ls', '-A', '/tmp/qa-oop-offline-src')).split('\n').filter(Boolean).sort()
+  const oopSubdirInSourceRefusal = await insideExit([
+    '/opt/octopus/bin/octopus-store-recovery', 'recover-rollback',
+    '--backup-dir', manualV5BkpDir,
+    '--newer-sqlite', '/tmp/qa-oop-offline-src/tenant-runtime.sqlite',
+    '--output-sqlite', '/tmp/qa-oop-offline-src/sub-oop/staged.sqlite',
+    '--target-schema-version', '5',
+    '--skip-host-reconcile',
+  ])
+  const offSrcAfterSubOop = (await inside('ls', '-A', '/tmp/qa-oop-offline-src')).split('\n').filter(Boolean).sort()
+  requireCondition(
+    oopSubdirInSourceRefusal.code !== 0 && oopSubdirInSourceRefusal.stderr.includes('INVALID_ARGUMENT')
+      && JSON.stringify(offSrcAfterSubOop) === JSON.stringify(offSrcBeforeSubOop),
+    `Out-of-place output inside source store subtree must refuse without mutating source dir, code=${oopSubdirInSourceRefusal.code} stderr=${oopSubdirInSourceRefusal.stderr}`,
+  )
+
+  const liveSidecarsBeforeFail = (await inside('ls', '-A', '/var/lib/dsh-im/a/state')).split('\n').filter(n => n.startsWith('tenant-runtime.sqlite')).sort()
+  const failedBackupTenantMismatch = await insideExit([
+    '/opt/octopus/bin/octopus-store-recovery', 'backup',
+    '--sqlite', '/var/lib/dsh-im/a/state/tenant-runtime.sqlite',
+    '--backup-dir', '/var/lib/dsh-im/backups/a/should-not-exist-mismatch',
+    '--expected-tenant-id', 'tenant-wrong-qa',
+  ])
+  const liveSidecarsAfterFail = (await inside('ls', '-A', '/var/lib/dsh-im/a/state')).split('\n').filter(n => n.startsWith('tenant-runtime.sqlite')).sort()
+  requireCondition(
+    failedBackupTenantMismatch.code !== 0 && JSON.stringify(liveSidecarsAfterFail) === JSON.stringify(liveSidecarsBeforeFail),
+    `Failed live backup pre-flight must refuse and create zero -wal/-shm sidecars, before=${JSON.stringify(liveSidecarsBeforeFail)} after=${JSON.stringify(liveSidecarsAfterFail)}`,
+  )
+
+  await inside('bash', '-lc', `rm -rf /tmp/qa-ro-bkp /tmp/qa-ro-out && cp -a ${manualV5BkpDir} /tmp/qa-ro-bkp && chmod 0400 /tmp/qa-ro-bkp/store-backup.sqlite /tmp/qa-ro-bkp/backup-manifest.json && chmod 0500 /tmp/qa-ro-bkp`)
+  const roOopRes = await insideExit([
+    '/opt/octopus/bin/octopus-store-recovery', 'recover-rollback',
+    '--backup-dir', '/tmp/qa-ro-bkp',
+    '--newer-sqlite', '/tmp/qa-oop-offline-src/tenant-runtime.sqlite',
+    '--output-sqlite', '/tmp/qa-ro-out/staged.sqlite',
+    '--target-schema-version', '5',
+    '--skip-host-reconcile',
+  ])
+  await inside('bash', '-lc', 'chmod -R 0700 /tmp/qa-ro-bkp && rm -rf /tmp/qa-ro-bkp /tmp/qa-ro-out')
+  requireCondition(roOopRes.code === 0, `Out-of-place recovery from 0400/0500 read-only backup must succeed: ${roOopRes.stderr}`)
 
   // Permitted isolated out-of-place control WITH isolated ingress copy: stages ingress-pre-rollback
   // under /tmp/qa-oop-ok/ and leaves manualV5BkpDir plus all live host surfaces byte-identical!
@@ -2308,8 +2418,231 @@ systemctl daemon-reload`)
     `Genuinely new clean replacement must publish after 5->5 re-upgrade, got ${JSON.stringify(freshAfterReup)}`,
   )
 
+  // (m) Findings 1.1v + 1.1w packaged cross-schema systemd qualification:
+  //     (1) Settle rev-0 confirmed (`sent`) and lost (`unknown`) deliveries plus an unsettled
+  //         ordinary rev-0 allow control over live v5 IPC (`/run/dsh-im/a/rpc.sock`).
+  //     (2) Roll back v5 -> packaged legacy v4 (`cycle3V4BackupDir`), downgrade one withdrawn
+  //         shared-employee entry in `revocations-carryforward.json` to legacy digest-omitted
+  //         format + legacy tombstone `uploadRequestId`, start ACTUAL packaged legacy v4, and
+  //         verify live v4 IPC returns `deny` / `uncertain` / `allow`.
+  //     (3) Re-upgrade v4 -> v5 via `--upgrade-existing` and verify legacy digest-omitted
+  //         withdrawal replay returns `409 CAS_CONFLICT` AND rev-0 decisions stay `deny`/`uncertain`/`allow`
+  //         with the synthetic `rev-settled-v4-guard` unwrapped cleanly!
+  const rev0SeedKeys = JSON.parse(await inside(
+    '/opt/octopus/current/bin/node', '--input-type=module', '-e',
+    `import { encodeIngressDeliveryKey } from '/opt/octopus/current/node_modules/@deepseek-ai/dsh-experimental-im-feishu/lib/index.js';
+     const mk = (eventId) => encodeIngressDeliveryKey({
+       provider: 'feishu', appId: 'cli_a', tenantId: 'org_a', chatId: 'oc_dm_a',
+       senderId: 'ou_alice_a', eventId, senderFamily: 'open_id', chatType: 'p2p',
+     });
+     console.log(JSON.stringify({ kSent: mk('ev_qa_11w_sent'), kLost: mk('ev_qa_11w_lost'), kAllow: mk('ev_qa_11w_allow') }));`,
+  )) as { readonly kSent: string; readonly kLost: string; readonly kAllow: string }
+
+  const rev0SeedOnV5 = JSON.parse(await inside(
+    '/opt/octopus/current/bin/node', '--input-type=module', '-e',
+    `import { TenantIpcClient } from '/opt/octopus/current/node_modules/@deepseek-ai/dsh-experimental-im-feishu/lib/index.js';
+     const ipc = new TenantIpcClient({ socketPath: '/run/dsh-im/a/rpc.sock', ingressId: 'qa-ingress', targetTenantId: 'tenant-a', trustedUid: 0 });
+     await ipc.connect();
+     for (const [k, rid] of [[${JSON.stringify(rev0SeedKeys.kSent)}, 'req-11w-s'], [${JSON.stringify(rev0SeedKeys.kLost)}, 'req-11w-l'], [${JSON.stringify(rev0SeedKeys.kAllow)}, 'req-11w-a']]) {
+       try {
+         await ipc.submitDelivery({ deliveryKey: k, requestId: rid, operatorId: 'operator-feishu-a', prompt: 'qa 11w', sessionId: null, clientTimeZone: 'UTC' });
+       } catch {
+         // Active published revision may reject rev-0 admission; seed direct rev-0 pins below if needed.
+       }
+     }
+     await ipc.close();
+     console.log(JSON.stringify({ ok: true }));`,
+  )) as { readonly ok: boolean }
+  requireCondition(rev0SeedOnV5.ok, 'Failed to probe IPC before seeding rev-0 deliveries')
+
+  // Seed direct rev-0 pinned deliveries (confirmed, lost, and unsettled pending control) cleanly on
+  // stopped v5 so the test works deterministically even after a published revision became active!
+  await inside('systemctl', 'stop', 'dsh-im-a-resident.service')
+  await inside(
+    '/opt/octopus/current/bin/node', '--input-type=module', '-e',
+    `import { DatabaseSync } from 'node:sqlite';
+     const db = new DatabaseSync('/var/lib/dsh-im/a/state/tenant-runtime.sqlite');
+     const now = '2026-12-14T13:00:00.000Z';
+     const replRevRow = JSON.parse(db.prepare('SELECT value FROM "u_im_cloud_deployment_revisions" WHERE key = ?').get(${JSON.stringify(liveV4PostRollbackPub.replacementRevisionId)}).value);
+     const putPin = (deliveryKey, revisionId, generation, snapshotVersion, snapshotPath, resultDeliveryStatus) => {
+       db.prepare('INSERT OR REPLACE INTO "u_im_cloud_deployment_pinned_deliveries" (key, value) VALUES (?, ?)').run(
+         deliveryKey,
+         JSON.stringify({
+           deliveryKey, tenantId: 'tenant-a', projectCode: 'proj-default', revisionId,
+           generation, snapshotVersion, snapshotPath, groupReadable: false,
+           routeId: null, boundGroupChatId: null, recipientPolicy: 'dm_only', boundRoute: null,
+           requesterDmChatId: 'oc_dm_a', resultDeliveryStatus, groupNoticeStatus: 'pending',
+           pinnedAt: now,
+         }),
+       );
+     };
+     putPin(${JSON.stringify(rev0SeedKeys.kSent)}, 'rev-0', 0, null, null, 'sent');
+     putPin(${JSON.stringify(rev0SeedKeys.kLost)}, 'rev-0', 0, null, null, 'unknown');
+     putPin(
+       ${JSON.stringify(rev0SeedKeys.kAllow)},
+       replRevRow.revisionId,
+       replRevRow.generation,
+       replRevRow.snapshotVersion,
+       replRevRow.snapshotPath,
+       'pending',
+     );
+     db.close();`,
+  )
+  await inside('chown', 'dsh-im-a:dsh-im-a', '/var/lib/dsh-im/a/state/tenant-runtime.sqlite')
+
+  const rb11vwToV4 = await insideExit([
+    '/opt/octopus/bin/octopus-store-recovery', 'recover-rollback',
+    '--backup-dir', cycle3V4BackupDir,
+    '--newer-sqlite', '/var/lib/dsh-im/a/state/tenant-runtime.sqlite',
+    '--output-sqlite', '/var/lib/dsh-im/a/state/tenant-runtime.sqlite',
+    '--target-schema-version', '4',
+    '--target-release-dir', legacyV4Dir,
+    '--owner', 'dsh-im-a:dsh-im-a',
+    '--require-stopped-unit', 'dsh-im-a-resident.service',
+  ])
+  requireCondition(rb11vwToV4.code === 0, `Cross-schema v5->v4 rollback for 1.1v/1.1w failed: ${rb11vwToV4.stderr}`)
+
+  // Simulate legacy digest-omitted scoped withdrawal on the rolled-back v4 store for `withdrawSeed.employeeId`:
+  await inside(
+    '/opt/octopus/current/bin/node', '--input-type=module', '-e',
+    `import { readFileSync, writeFileSync } from 'node:fs';
+     import { DatabaseSync } from 'node:sqlite';
+     const lp = '/var/lib/dsh-im/a/state/revocations-carryforward.json';
+     const ledger = JSON.parse(readFileSync(lp, 'utf8'));
+     const db = new DatabaseSync('/var/lib/dsh-im/a/state/tenant-runtime.sqlite');
+     for (const rec of ledger.preservedRevocations.withdrawnSharedEmployees ?? []) {
+       if (rec.employeeId === ${JSON.stringify(withdrawSeed.employeeId)}) {
+         delete rec.withdrawnManifestDigests;
+         for (const revId of rec.withdrawnRevisionIds ?? []) {
+           const row = db.prepare('SELECT value FROM "u_im_cloud_deployment_revisions" WHERE key = ?').get(revId);
+           if (row) {
+             const parsed = JSON.parse(row.value);
+             parsed.uploadRequestId = 'reserved-before-binary-rollback:' + revId;
+             db.prepare('UPDATE "u_im_cloud_deployment_revisions" SET value = ? WHERE key = ?').run(JSON.stringify(parsed), revId);
+           }
+         }
+       }
+     }
+     delete ledger.restoredStateSha256;
+     db.close();
+     writeFileSync(lp, JSON.stringify(ledger, null, 2));`,
+  )
+  await inside('chown', '-R', 'dsh-im-a:dsh-im-a', '/var/lib/dsh-im/a/state')
+  await inside('chmod', '0600', '/var/lib/dsh-im/a/state/tenant-runtime.sqlite', '/var/lib/dsh-im/a/state/revocations-carryforward.json')
+
+  await inside('systemctl', 'start', 'dsh-im-a-resident.service')
+  await waitForResidentTlsReady(4)
+
+  const rev0OnLiveV4 = JSON.parse(await inside(
+    '/opt/octopus/current/bin/node', '--input-type=module', '-e',
+    `import { TenantIpcClient } from '/opt/octopus/current/node_modules/@deepseek-ai/dsh-experimental-im-feishu/lib/index.js';
+     const ipc = new TenantIpcClient({ socketPath: '/run/dsh-im/a/rpc.sock', ingressId: 'qa-ingress', targetTenantId: 'tenant-a', trustedUid: 0 });
+     await ipc.connect();
+     const aSent = await ipc.authorizeResult({ deliveryKey: ${JSON.stringify(rev0SeedKeys.kSent)}, sessionId: null });
+     const aLost = await ipc.authorizeResult({ deliveryKey: ${JSON.stringify(rev0SeedKeys.kLost)}, sessionId: null });
+     const aAllow = await ipc.authorizeResult({ deliveryKey: ${JSON.stringify(rev0SeedKeys.kAllow)}, sessionId: null });
+     await ipc.close();
+     console.log(JSON.stringify({
+       sent: aSent.decision,
+       sentReason: aSent.reason,
+       lost: aLost.decision,
+       allow: aAllow.decision,
+     }));`,
+  )) as { readonly sent: string; readonly sentReason: string | null; readonly lost: string; readonly allow: string }
+  requireCondition(
+    rev0OnLiveV4.sent === 'deny'
+      && (rev0OnLiveV4.sentReason ?? '').includes('already confirmed sent')
+      && rev0OnLiveV4.lost === 'uncertain'
+      && rev0OnLiveV4.allow === 'allow',
+    `Live packaged legacy v4 must enforce deny(already-sent)/uncertain/allow for settled/unsettled deliveries, got ${JSON.stringify(rev0OnLiveV4)}`,
+  )
+
+  // Remove synthetic sibling tenant-b register directory created during the cross-tenant test so
+  // single-tenant `--upgrade-existing` identifies tenant-a unambiguously.
+  await inside('rm', '-rf', '/etc/dsh-im/tenants/b')
+  // Re-upgrade v4 -> v5 via `--upgrade-existing` and verify both 1.1v digest backfill and 1.1w unwrap!
+  await unpackReleaseVariant('/var/tmp/unpack-reupg-11vw-v5', '-reupg11vw')
+  const reup11vwRes = await insideExit([
+    '/var/tmp/unpack-reupg-11vw-v5/release/bin/node',
+    '/var/tmp/unpack-reupg-11vw-v5/release/scripts/octopus-linux-install.mjs',
+    '--release-dir', '/var/tmp/unpack-reupg-11vw-v5/release',
+    '--upgrade-existing',
+  ])
+  requireCondition(reup11vwRes.code === 0, `v4->v5 re-upgrade for 1.1v/1.1w failed: ${reup11vwRes.stderr}`)
+  await waitForResidentTlsReady(5)
+
+  // Re-enable direct publishing (which was disabled in pre-section-(l) cycle3V4BackupDir) so the
+  // replay request reaches withdrawn_shared_publications enforcement and proves 409 CAS_CONFLICT.
+  const reenableDirectPublish = JSON.parse(await inside(
+    '/opt/octopus/current/bin/node', '--input-type=module', '-e',
+    `import https from 'node:https';
+     import { readFileSync } from 'node:fs';
+     const ca = readFileSync('/var/lib/dsh-im/a/state/admin-cert.pem', 'utf8');
+     const body = JSON.stringify({ enabled: true });
+     const res = await new Promise((resolve, reject) => {
+       const req = https.request('https://127.0.0.1:8444/v1/org/employees/policy', {
+         method: 'POST', ca, minVersion: 'TLSv1.3',
+         headers: {
+           'content-type': 'application/json',
+           'content-length': Buffer.byteLength(body),
+           authorization: 'Bearer ' + ${JSON.stringify(liveV4PostRollbackPub.sessionToken)},
+         },
+       }, r => {
+         const chunks = [];
+         r.on('data', c => chunks.push(c));
+         r.on('end', () => resolve({ status: r.statusCode }));
+       });
+       req.on('error', reject);
+       req.end(body);
+     });
+     console.log(JSON.stringify(res));`,
+  )) as { readonly status: number }
+  requireCondition(reenableDirectPublish.status === 200, `Re-enabling direct publish failed: ${JSON.stringify(reenableDirectPublish)}`)
+
+  const replayLegacyNoDigestOnV5 = await checkReplayHttps()
+  requireCondition(
+    replayLegacyNoDigestOnV5.replayStatus === 409 && replayLegacyNoDigestOnV5.replayCode === 'CAS_CONFLICT',
+    `Legacy digest-omitted withdrawal replay must be blocked with 409 CAS_CONFLICT after v4->v5 re-upgrade, got ${JSON.stringify(replayLegacyNoDigestOnV5)}`,
+  )
+  const rev0OnReupgradedV5 = JSON.parse(await inside(
+    '/opt/octopus/current/bin/node', '--input-type=module', '-e',
+    `import { DatabaseSync } from 'node:sqlite';
+     import { TenantIpcClient } from '/opt/octopus/current/node_modules/@deepseek-ai/dsh-experimental-im-feishu/lib/index.js';
+     const db = new DatabaseSync('/var/lib/dsh-im/a/state/tenant-runtime.sqlite', { readOnly: true });
+     const guardRow = db.prepare('SELECT key FROM "u_im_cloud_deployment_revisions" WHERE key = ?').get('rev-settled-v4-guard');
+     db.close();
+     const ipc = new TenantIpcClient({ socketPath: '/run/dsh-im/a/rpc.sock', ingressId: 'qa-ingress', targetTenantId: 'tenant-a', trustedUid: 0 });
+     await ipc.connect();
+     const aSent = await ipc.authorizeResult({ deliveryKey: ${JSON.stringify(rev0SeedKeys.kSent)}, sessionId: null });
+     const aLost = await ipc.authorizeResult({ deliveryKey: ${JSON.stringify(rev0SeedKeys.kLost)}, sessionId: null });
+     const aAllow = await ipc.authorizeResult({ deliveryKey: ${JSON.stringify(rev0SeedKeys.kAllow)}, sessionId: null });
+     await ipc.close();
+     console.log(JSON.stringify({
+       guardRemoved: guardRow === undefined,
+       sent: aSent.decision,
+       sentReason: aSent.reason,
+       lost: aLost.decision,
+       allow: aAllow.decision,
+     }));`,
+  )) as {
+    readonly guardRemoved: boolean
+    readonly sent: string
+    readonly sentReason: string | null
+    readonly lost: string
+    readonly allow: string
+  }
+  requireCondition(
+    rev0OnReupgradedV5.guardRemoved
+      && rev0OnReupgradedV5.sent === 'deny'
+      && (rev0OnReupgradedV5.sentReason ?? '').includes('already confirmed sent')
+      && rev0OnReupgradedV5.lost === 'uncertain'
+      && rev0OnReupgradedV5.allow === 'allow',
+    `Re-upgraded v5 must unwrap rev-settled-v4-guard and preserve deny(already-sent)/uncertain/allow, got ${JSON.stringify(rev0OnReupgradedV5)}`,
+  )
+
   recordCheck('tenant_ownership_manual_backup_and_sibling_ingress_isolation', {
     v5IdempReplay,
+    missingAdminRegisterRefusedNoSidecars: true,
     crossTenantRefusedNoMutation: true,
     manualV5BkpManifest: manualBkpParsed.manifest,
     manualBkpOwnerCheck,
@@ -2324,6 +2657,9 @@ systemctl daemon-reload`)
     oopSameLiveDirRefused: true,
     oopOfflineToLiveRefused: true,
     oopOfflineSameDirRefused: true,
+    oopSubdirInSourceRefused: true,
+    failedLiveBackupZeroSidecars: true,
+    roBackupOopOk: true,
     oopLivePublishRootRefused: true,
     oopBackupDirOutputRefused: true,
     oopSymlinkAliasRefused: true,
@@ -2340,6 +2676,9 @@ systemctl daemon-reload`)
     replayOnRolledBackV5,
     replayAfterReup,
     freshAfterReup,
+    replayLegacyNoDigestOnV5,
+    rev0OnLiveV4,
+    rev0OnReupgradedV5,
   })
 
   console.log(JSON.stringify({ ok: true, passedChecks: checks.length, checks, report }, null, 2))

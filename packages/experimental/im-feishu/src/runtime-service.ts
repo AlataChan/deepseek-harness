@@ -3105,6 +3105,9 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
       if (result.status === 'unknown') {
         return { id: request.id, type: 'authorize_result_ack', deliveryKey: request.deliveryKey, decision: 'uncertain', reason: result.reason }
       }
+      if (result.status === 'sent') {
+        return { id: request.id, type: 'authorize_result_ack', deliveryKey: request.deliveryKey, decision: 'deny', reason: 'Result was already confirmed sent' }
+      }
       if (result.status === 'suppressed') {
         return { id: request.id, type: 'authorize_result_ack', deliveryKey: request.deliveryKey, decision: 'deny', reason: result.reason }
       }
@@ -3771,6 +3774,12 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
             return {
               id: request.id, type: 'authorize_result_ack', deliveryKey: request.deliveryKey,
               decision: 'uncertain', reason: taskDecision.reason,
+            }
+          }
+          if (taskDecision.status === 'sent') {
+            return {
+              id: request.id, type: 'authorize_result_ack', deliveryKey: request.deliveryKey,
+              decision: 'deny', reason: 'Result was already confirmed sent',
             }
           }
           if (taskDecision.status === 'suppressed') {

@@ -15,7 +15,7 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { execFile as execFileCb } from 'node:child_process'
 import { createServer as createHttpServer } from 'node:http'
-import { chmod, copyFile, mkdir, mkdtemp, readdir, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises'
+import { chmod, copyFile, lstat, mkdir, mkdtemp, readdir, readFile, realpath, rm, symlink, unlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
@@ -75,6 +75,7 @@ import {
   type CloudWebReadinessSnapshot,
   type VerifiedPerson,
 } from '../src/index.ts'
+import type { TenantRuntimeService } from '../src/runtime-service.ts'
 import * as runtimePlugin from '../src/runtime-plugin.ts'
 import { runCloudCliCommand, cloudCliPluginConfigSchema } from '../src/cloud-cli-plugin.ts'
 import { SharedEmployeeChat, sharedChatDomain, sharedChatLimitsSchema } from '../src/shared-employee-chat.ts'
@@ -1002,7 +1003,9 @@ describe('Phase A: Immediate disable, restoration precedence, CLI role separatio
 
   it('handles disposable v4 -> v5 upgrade, old-v4 fail-closed binary rollback, and explicit operator recovery preserving revocations', async () => {
     const root = await makeTempDir('dsh-phase-a-rollback-')
-    const sqlitePath = join(root, 'tenant.sqlite')
+    const sourceDir = join(root, 'source')
+    await mkdir(sourceDir, { recursive: true })
+    const sqlitePath = join(sourceDir, 'tenant.sqlite')
     const backupDir = join(root, 'backup-v4')
     const restoredPath = join(root, 'restored', 'restored-v4.sqlite')
 
@@ -2554,6 +2557,7 @@ async function resolveLegacyV4BaselineRef(): Promise<string> {
 interface LegacyV4LoadedRuntime {
   readonly mod: typeof import('../src/index.ts')
   readonly runtimePlugin: typeof runtimePlugin
+  readonly jsonlSessionPersistence: typeof JsonlSessionPersistence
 }
 
 async function loadLegacyV4ImFeishu(tempRoot: string): Promise<LegacyV4LoadedRuntime> {
@@ -2576,7 +2580,18 @@ async function loadLegacyV4ImFeishu(tempRoot: string): Promise<LegacyV4LoadedRun
   )
   const mod = await import(join(v4Dir, 'packages/experimental/im-feishu/src/index.ts')) as typeof import('../src/index.ts')
   const v4Plugin = await import(join(v4Dir, 'packages/experimental/im-feishu/src/runtime-plugin.ts')) as typeof runtimePlugin
-  return { mod, runtimePlugin: v4Plugin }
+  let jsonlSessionPersistence = JsonlSessionPersistence
+  try {
+    const nativeJsonl = await import(
+      join(v4Dir, 'packages/experimental/im-feishu/node_modules/@deepseek-ai/dsh-session-persistence-jsonl/lib/index.js'),
+    ) as { readonly default?: typeof JsonlSessionPersistence }
+    if (nativeJsonl.default !== undefined) {
+      jsonlSessionPersistence = nativeJsonl.default
+    }
+  } catch {
+    // Fall back to workspace-resolved persistence when built lib artifacts are absent.
+  }
+  return { mod, runtimePlugin: v4Plugin, jsonlSessionPersistence }
 }
 
 describe('Phase A: Real legacy v4 binary-rollback enforcement, ingress route reconciliation, unrevoked controls, and fail-closed projection', () => {
@@ -7585,7 +7600,7 @@ describe('Phase A: Real legacy v4 binary-rollback enforcement, ingress route rec
               },
             } as never)
           }
-          await ctx.plugin(plugin, {
+          const fork = ctx.plugin(plugin, {
             tenantId,
             operatorIds: ['op-1'],
             stateDirectory: stateDir,
@@ -7622,6 +7637,7 @@ describe('Phase A: Real legacy v4 binary-rollback enforcement, ingress route rec
               ingressRouteSocketPath: routeSocketPath,
             },
           })
+          await fork
           const addr = ctx.get('imAdminTlsAddress')
           const store = ctx.get('imCloudDeployment')
           const runtimeService = ctx.get('imRuntime')
@@ -7634,6 +7650,7 @@ describe('Phase A: Real legacy v4 binary-rollback enforcement, ingress route rec
             dispose: async () => {
               if (disposed) return
               disposed = true
+              await fork.dispose().catch(() => undefined)
               await ctx.fiber.dispose().catch(() => undefined)
             },
           }
@@ -8397,6 +8414,821 @@ describe('Phase A: Real legacy v4 binary-rollback enforcement, ingress route rec
           sqlitePath: h.sqlitePath, backupDir: bkpAfterIso, targetSchemaVersion: 5, expectedTenantId: 'tenant-11r',
         })
         expect(upAfter.newSchemaVersion).toBe(5)
+      }
+    } finally {
+      await rm(workDir, { recursive: true, force: true })
+    }
+  }, 180_000)
+
+  it('consolidates legacy withdrawal identity, cross-schema rev-0 settlement, and read-only source-tree isolation across supported transitions', async () => {
+    const workDir = await realpath(await mkdtemp(join('/tmp', 'dsh-pa-contracts-')))
+    try {
+      const {
+        mod: v4Mod,
+        runtimePlugin: v4RuntimePlugin,
+        jsonlSessionPersistence: v4JsonlSessionPersistence,
+      } = await loadLegacyV4ImFeishu(workDir)
+      const route = { provider: 'deepseek-official', model: 'deepseek-chat' }
+      const alice: VerifiedPerson = {
+        provider: 'feishu',
+        appId: 'cli_c11',
+        tenantId: 'org_c11',
+        family: 'open_id',
+        value: 'ou_alice_c11',
+      }
+      class ContractReplyAdapter extends LlmAdapter {
+        async *stream(): AsyncIterable<StreamChunk> {
+          yield { type: 'block-start', index: 0, blockType: 'text' }
+          yield { type: 'text-delta', index: 0, text: 'CONTRACT_REPLY_OK' }
+          yield { type: 'block-end', index: 0, block: { type: 'text', text: 'CONTRACT_REPLY_OK' } }
+          yield { type: 'finish', reason: { kind: 'stop' } }
+        }
+      }
+
+      const shimReleaseDir = join(workDir, 'shim-rel-c11')
+      const shimPkgDir = join(shimReleaseDir, 'node_modules', '@deepseek-ai', 'dsh-experimental-im-feishu')
+      await mkdir(join(shimPkgDir, 'lib'), { recursive: true })
+      await writeFile(join(shimPkgDir, 'package.json'), '{"type":"module"}\n')
+      const storeRecoverySrcUrl = pathToFileURL(join(REPO_ROOT, 'packages/experimental/im-feishu/src/store-recovery.ts')).href
+      await writeFile(join(shimPkgDir, 'lib', 'store-recovery.js'), `export * from ${JSON.stringify(storeRecoverySrcUrl)}\n`)
+      const recoveryCliScript = join(REPO_ROOT, 'scripts/linux-release/octopus-store-recovery.mjs')
+      const tsxEsmImport = import.meta.resolve('tsx/esm')
+      const canRunCli = process.platform !== 'linux' || process.getuid?.() === 0
+      const invokeRecoveryCli = async (args: readonly string[], releaseDir = shimReleaseDir) => {
+        try {
+          const res = await execFile(process.execPath, [
+            '--import', tsxEsmImport,
+            recoveryCliScript,
+            ...args,
+            '--release-dir', releaseDir,
+          ], { env: { ...process.env } })
+          return { code: 0, stdout: res.stdout, stderr: res.stderr }
+        } catch (err) {
+          const e = err as { code?: number; stdout?: string; stderr?: string }
+          return { code: typeof e.code === 'number' ? e.code : 1, stdout: e.stdout ?? '', stderr: e.stderr ?? '' }
+        }
+      }
+
+      const buildDirectEmployeeBundle = async (params: {
+        readonly baseDir: string
+        readonly tenantId: string
+        readonly empId: string
+        readonly empName: string
+        readonly sourceRevision: number
+        readonly promptText: string
+        readonly inventory: Awaited<ReturnType<RemoteResidentAdminClient['probeCapabilities']>>['capabilities']
+      }) => {
+        const dir = join(params.baseDir, `${params.empId}-r${params.sourceRevision}-${randomUUID().slice(0, 6)}`)
+        await mkdir(dir, { recursive: true })
+        await writeFile(join(dir, 'guidelines.md'), `# ${params.empName}\n${params.promptText}\n`)
+        const draft = await v4Mod.deriveCloudReleaseFromLocalAuthoring({
+          source: {
+            kind: 'employee',
+            profile: {
+              id: params.empId,
+              name: params.empName,
+              responsibility: params.promptText,
+              instructions: params.promptText,
+              revision: params.sourceRevision,
+            },
+          },
+          tenantId: params.tenantId,
+          projectCode: 'proj-a',
+          workspaceDir: dir,
+          selectedRelativePaths: ['guidelines.md'],
+          guidelinesFile: 'guidelines.md',
+          defaultModelRoute: route,
+          defaultModelCredentialRef: 'cred-1',
+          inventory: params.inventory,
+          desiredAudience: { dmMode: 'verified_grant_only', readers: [alice], approvers: [alice] },
+        })
+        return {
+          manifest: draft.manifest,
+          files: Array.from(draft.files.entries(), ([relativePath, content]) => ({ relativePath, content })),
+        }
+      }
+
+      const setupTenant = async (label: string, tenantId: string, withStaticTask = false) => {
+        const root = join(workDir, label)
+        const stateDir = join(root, 'state')
+        const wsDir = join(root, 'ws')
+        const empWs = join(root, 'emp')
+        await mkdir(stateDir, { recursive: true, mode: 0o700 })
+        await mkdir(wsDir, { recursive: true, mode: 0o700 })
+        await mkdir(empWs, { recursive: true, mode: 0o700 })
+        await chmod(stateDir, 0o700)
+        await chmod(wsDir, 0o700)
+        await writeFile(join(wsDir, 'guidelines.md'), '# Project Guidelines\nFollow project checklist rules.\n')
+        const cert = await generateSelfSignedCert(root)
+        const registerPath = join(root, 'admin-register.json')
+        await initAdminRegister({
+          registerPath,
+          tenantId,
+          organizationName: `Org ${label}`,
+          firstAdmin: {
+            memberId: `admin-${label}`,
+            displayName: `Admin ${label}`,
+            sshPrincipal: `admin-${label}@host`,
+            authorizedProjects: ['proj-a'],
+          },
+          hostActor: 'it-root',
+        })
+        const ingressSqlitePath = join(root, 'ingress-routes.sqlite')
+        const sqlitePath = join(stateDir, 'tenant-runtime.sqlite')
+        const routeSocketPath = join(root, 'ingress-route.sock')
+
+        const startRoute = async () => {
+          const ctx = new Context()
+          await ctx.plugin(Storage)
+          const backend = new SqliteStorageBackend({ path: ingressSqlitePath, journalMode: 'wal' })
+          const key = `sqlite:c11-ir-${randomUUID().slice(0, 8)}`
+          const unreg = ctx.storage.backend.register(key, backend)
+          const facility = new DomainFacility(ctx, { backend: key, routes: {} })
+          const store = new IngressDeploymentRouteStore(await facility.open(ingressDeploymentRouteDomainSpec))
+          store.setDmBindingHooks({
+            activateParticipantDmBinding: () => Promise.resolve({ status: 'activated', bindingKey: `bind-${tenantId}` }),
+            revokeParticipantDmBinding: () => Promise.resolve({ revoked: true }),
+          })
+          await store.ensureTenantSeed({ tenantId, revisionId: 'rev-0', ingressEnabled: false })
+          const srv = new IngressRouteIpcServer(routeSocketPath, tenantId, store)
+          await srv.listen()
+          return {
+            close: async () => {
+              await srv.close().catch(() => undefined)
+              await facility.closeAll().catch(() => undefined)
+              await backend.close().catch(() => undefined)
+              unreg()
+              await ctx.fiber.dispose().catch(() => undefined)
+            },
+          }
+        }
+
+        const boot = async (plugin: typeof runtimePlugin, sockName: string, mountWeb = false) => {
+          const ctx = new Context()
+          await mountAgentLoopTestDependencies(ctx)
+          for (const toolName of ['ask_user_question', 'read', 'write', 'edit'] as const) {
+            if (ctx.tools.get(toolName) === undefined) {
+              ctx.tools.register(defineTool({
+                name: toolName,
+                description: toolName,
+                parameters: { path: { type: 'string', description: 'path' } },
+                output: { schema: { type: 'string' }, render: (_args, value) => [{ type: 'text', text: value }] },
+                execute: () => Promise.resolve('OK'),
+              }))
+            }
+          }
+          if (mountWeb) {
+            const stubSearch: WebSearchProvider = {
+              id: 'c11-stub-search',
+              available: () => true,
+              search: () => Promise.resolve({ sources: [], truncated: false }),
+            }
+            const stubFetch: WebFetchProvider = {
+              id: 'c11-stub-fetch',
+              available: () => true,
+              fetch: req => Promise.resolve({
+                url: req.url,
+                finalUrl: req.url,
+                statusCode: 200,
+                contentType: 'text/plain',
+                body: { kind: 'text', content: 'ok' },
+                truncated: false,
+              }),
+            }
+            await ctx.plugin(WebRuntime)
+            ctx.web.registerSearchProvider(stubSearch)
+            ctx.web.registerFetchProvider(stubFetch)
+            await ctx.plugin(toolWeb)
+          }
+          ctx.llm.registerAdapter(['deepseek-official'], new ContractReplyAdapter())
+          const sessDir = join(root, `sess-${sockName}`)
+          await mkdir(sessDir, { recursive: true, mode: 0o700 })
+          await ctx.plugin(plugin === v4RuntimePlugin ? v4JsonlSessionPersistence : JsonlSessionPersistence, {
+            root: sessDir,
+            compression: 'none',
+          })
+          await ctx.plugin(AgentLoop, { agents: [] })
+          await ctx.plugin(Storage)
+          if (withStaticTask) {
+            const convs = new Map<string, { readonly profileId: string }>()
+            ctx.provide('assistants' as never, {
+              getProfile: (id: string) => Promise.resolve(id === 'static-emp' ? {} : undefined),
+              getConversationBySession: (sessionId: string) => Promise.resolve(convs.get(sessionId)),
+              createConversation: (profileId: string, rootSessionId: string) => {
+                convs.set(rootSessionId, { profileId })
+                return Promise.resolve()
+              },
+            } as never)
+          }
+          const fork = ctx.plugin(plugin, {
+            tenantId,
+            operatorIds: ['op-1'],
+            stateDirectory: stateDir,
+            cwd: wsDir,
+            socketPath: join(root, sockName),
+            resident: true,
+            modelSelection: route,
+            ...(withStaticTask
+              ? {
+                assistant: {
+                  assistantId: 'static-emp',
+                  chatId: 'oc_dm_alice',
+                  projectCode: 'proj-a',
+                  person: alice,
+                },
+                project: {
+                  projectCode: 'proj-a',
+                  sourcePath: wsDir,
+                  publishRoot: join(root, 'static-publish'),
+                  owners: [alice],
+                  readers: [alice],
+                },
+              }
+              : {}),
+            adminTls: {
+              host: '127.0.0.1',
+              port: 0,
+              certPath: cert.certPath,
+              keyPath: cert.keyPath,
+              adminRegisterPath: registerPath,
+              authorizedProjects: ['proj-a'],
+              availableModelRoutes: [route],
+              provisionedModelCredentialRefs: ['cred-1'],
+              ingressRouteSocketPath: routeSocketPath,
+            },
+          })
+          await fork
+          const addr = ctx.get('imAdminTlsAddress')
+          const store = ctx.get('imCloudDeployment')
+          const runtimeService = ctx.get('imRuntime')
+          if (!addr || !store) throw new Error('missing imAdminTlsAddress / imCloudDeployment')
+          let disposed = false
+          return {
+            addr,
+            store,
+            runtimeService,
+            dispose: async () => {
+              if (disposed) return
+              disposed = true
+              await fork.dispose().catch(() => undefined)
+              await ctx.fiber.dispose().catch(() => undefined)
+            },
+          }
+        }
+
+        const enroll = async (port: number, store: CloudDeploymentStore, isLegacyV4: boolean) => {
+          const Ctor = isLegacyV4 ? v4Mod.RemoteResidentAdminClient : RemoteResidentAdminClient
+          const cli = new Ctor({
+            endpointUrl: `https://127.0.0.1:${port}`,
+            caCertPem: cert.certPem,
+            serverCertSha256: cert.sha256,
+          })
+          const kp = isLegacyV4 ? v4Mod.generateDeviceKeyPair() : generateDeviceKeyPair()
+          const beg = await cli.beginFirstAdminEnrollment({
+            memberId: `admin-${label}`,
+            deviceLabel: 'Device',
+            publicKeyPem: kp.publicKeyPem,
+          })
+          await store.verifySshChallenge({
+            tenantId,
+            challengeId: beg.challengeId,
+            nonce: beg.nonce,
+            memberId: `admin-${label}`,
+            deviceId: beg.deviceId,
+            publicKeyFingerprint: kp.publicKeyFingerprint,
+            verifiedSshPrincipal: `admin-${label}@host`,
+            sshKeyKind: 'admin_personal',
+          })
+          const sig = isLegacyV4
+            ? v4Mod.signDeviceProof(kp.privateKeyPem, beg.proofChallenge)
+            : signDeviceProof(kp.privateKeyPem, beg.proofChallenge)
+          const enr = await cli.completeFirstAdminEnrollment({
+            enrollmentId: beg.enrollmentId,
+            challengeId: beg.challengeId,
+            signatureBase64: sig,
+          })
+          const caps = await cli.probeCapabilities()
+          return { enr, caps }
+        }
+
+        return { root, stateDir, empWs, sqlitePath, ingressSqlitePath, startRoute, boot, enroll }
+      }
+
+      const waitDeliveryDone = async (svc: TenantRuntimeService, key: string, sid: string | null) => {
+        const deadline = Date.now() + 10_000
+        while (Date.now() < deadline) {
+          const st = await svc.handleGetDelivery({
+            id: 'g',
+            type: 'get_delivery',
+            deliveryKey: key,
+            ...(sid !== null ? { sessionId: sid } : {}),
+          })
+          if (st.reconciliation.state === 'completed' || st.reconciliation.state === 'failed') return
+          await new Promise(resolveDelay => setTimeout(resolveDelay, 20))
+        }
+      }
+
+      const mkKey = (ev: string) => encodeIngressDeliveryKey({
+        provider: 'feishu',
+        appId: 'cli_c11',
+        tenantId: 'org_c11',
+        chatId: 'oc_dm_alice',
+        senderId: alice.value,
+        eventId: ev,
+        senderFamily: 'open_id',
+        chatType: 'p2p',
+      })
+
+      // -----------------------------------------------------------------------
+      // Contract 1 (1.1v): Legacy unscoped (absent & empty withdrawnSharedEmployees),
+      // mixed unscoped+scoped, and legacy digest-omitted scoped records across
+      // rollback retries, v4 -> v5 upgrade, and same-schema v5 -> v5 rollback.
+      // -----------------------------------------------------------------------
+      {
+        const t1 = await setupTenant('c1-leg-unscoped', 'tenant-c1')
+        let r = await t1.startRoute()
+        let b = await t1.boot(v4RuntimePlugin, 'v4-1.sock')
+        const { enr, caps } = await t1.enroll(b.addr.port, b.store, true)
+        await b.store.setSharedPublishing(b.store.authenticateAdminSessionToken(enr.adminSession.sessionToken), true)
+        const dev4 = b.store.authenticateDeviceToken(enr.deviceToken)
+        const preEmp = await buildDirectEmployeeBundle({
+          baseDir: t1.empWs, tenantId: 'tenant-c1', empId: 'emp-c1-pre', empName: 'Pre v1', sourceRevision: 1, promptText: 'pre v1', inventory: caps.capabilities,
+        })
+        const prePub = await b.store.publishSharedEmployee(dev4, preEmp.manifest, preEmp.files)
+        const scopedPreEmp = await buildDirectEmployeeBundle({
+          baseDir: t1.empWs, tenantId: 'tenant-c1', empId: 'emp-c1-scoped', empName: 'Scoped v1', sourceRevision: 1, promptText: 'scoped v1', inventory: caps.capabilities,
+        })
+        const scopedPrePub = await b.store.publishSharedEmployee(dev4, scopedPreEmp.manifest, scopedPreEmp.files)
+        await b.dispose()
+        await r.close()
+
+        const bkpV4 = join(t1.root, 'bkp-v4')
+        await upgradeStoreWithVerifiedBackup({ sqlitePath: t1.sqlitePath, backupDir: bkpV4, expectedTenantId: 'tenant-c1' })
+
+        r = await t1.startRoute()
+        b = await t1.boot(runtimePlugin, 'v5-1.sock', true)
+        const dev5 = b.store.authenticateDeviceToken(enr.deviceToken)
+        const adm5 = b.store.authenticateAdminSessionToken(enr.adminSession.sessionToken)
+        await b.store.unpublishSharedEmployee(adm5, prePub.employee.employeeId, prePub.employee.revisionId)
+        await b.store.unpublishSharedEmployee(adm5, scopedPrePub.employee.employeeId, scopedPrePub.employee.revisionId)
+        const postEmp = await buildDirectEmployeeBundle({
+          baseDir: t1.empWs, tenantId: 'tenant-c1', empId: 'emp-c1-post', empName: 'Post v1', sourceRevision: 1, promptText: 'post v1', inventory: caps.capabilities,
+        })
+        const postPub = await b.store.publishSharedEmployee(dev5, postEmp.manifest, postEmp.files)
+        await b.store.unpublishSharedEmployee(adm5, postPub.employee.employeeId, postPub.employee.revisionId)
+        const noDigestEmp = await buildDirectEmployeeBundle({
+          baseDir: t1.empWs, tenantId: 'tenant-c1', empId: 'emp-c1-nodigest', empName: 'NoDigest v1', sourceRevision: 1, promptText: 'nodigest v1', inventory: caps.capabilities,
+        })
+        const noDigestPub = await b.store.publishSharedEmployee(dev5, noDigestEmp.manifest, noDigestEmp.files)
+        await b.store.unpublishSharedEmployee(adm5, noDigestPub.employee.employeeId, noDigestPub.employee.revisionId)
+        await b.dispose()
+        await r.close()
+
+        await recoverStoreForBinaryRollback({
+          backupDir: bkpV4,
+          newerSqlitePath: t1.sqlitePath,
+          outputSqlitePath: t1.sqlitePath,
+          ingressSqlitePath: t1.ingressSqlitePath,
+          targetSchemaVersion: 4,
+          expectedTenantId: 'tenant-c1',
+        })
+
+        // Rewrite rolled-back ledger into mixed legacy shape:
+        // - `emp-c1-pre` & `emp-c1-post` remain ONLY in `withdrawnSharedEmployeeIds` (unscoped legacy)
+        // - `emp-c1-scoped` keeps scoped record (replacement must survive v4 -> v5!)
+        // - `emp-c1-nodigest` keeps scoped record WITHOUT `withdrawnManifestDigests` + legacy tombstone uploadRequestId
+        const ledgerPath = join(t1.stateDir, 'revocations-carryforward.json')
+        const ledgerObj = JSON.parse(await readFile(ledgerPath, 'utf8')) as {
+          restoredStateSha256?: string
+          preservedRevocations: {
+            withdrawnSharedEmployeeIds?: string[]
+            withdrawnSharedEmployees?: Array<Record<string, unknown>>
+          }
+        }
+        ledgerObj.preservedRevocations.withdrawnSharedEmployees = (
+          ledgerObj.preservedRevocations.withdrawnSharedEmployees ?? []
+        ).filter(rec => rec.employeeId === scopedPrePub.employee.employeeId || rec.employeeId === noDigestPub.employee.employeeId)
+          .map((rec) => {
+            if (rec.employeeId === noDigestPub.employee.employeeId) {
+              const copy = { ...rec }
+              delete copy.withdrawnManifestDigests
+              return copy
+            }
+            return rec
+          })
+        delete ledgerObj.restoredStateSha256
+        {
+          const rawDb = new DatabaseSync(t1.sqlitePath)
+          for (const revId of [postPub.employee.revisionId, noDigestPub.employee.revisionId]) {
+            const row = rawDb.prepare('SELECT value FROM "u_im_cloud_deployment_revisions" WHERE key = ?').get(revId) as
+              | { readonly value: string }
+              | undefined
+            if (row !== undefined) {
+              const parsed = JSON.parse(row.value) as Record<string, unknown>
+              parsed.uploadRequestId = `reserved-before-binary-rollback:${revId}`
+              rawDb.prepare('UPDATE "u_im_cloud_deployment_revisions" SET value = ? WHERE key = ?')
+                .run(JSON.stringify(parsed), revId)
+            }
+          }
+          rawDb.close()
+        }
+        await writeFile(ledgerPath, JSON.stringify(ledgerObj, null, 2))
+
+        // Retry #1 and Retry #2 MUST both succeed and preserve ALL 4 withdrawn employees!
+        const retry1 = await recoverStoreForBinaryRollback({
+          backupDir: bkpV4,
+          newerSqlitePath: t1.sqlitePath,
+          outputSqlitePath: t1.sqlitePath,
+          ingressSqlitePath: t1.ingressSqlitePath,
+          targetSchemaVersion: 4,
+          expectedTenantId: 'tenant-c1',
+        })
+        expect(retry1.preservedRevocations.withdrawnSharedEmployeeIds).toEqual(
+          expect.arrayContaining([
+            prePub.employee.employeeId,
+            postPub.employee.employeeId,
+            scopedPrePub.employee.employeeId,
+            noDigestPub.employee.employeeId,
+          ]),
+        )
+        const retry2 = await recoverStoreForBinaryRollback({
+          backupDir: bkpV4,
+          newerSqlitePath: t1.sqlitePath,
+          outputSqlitePath: t1.sqlitePath,
+          ingressSqlitePath: t1.ingressSqlitePath,
+          targetSchemaVersion: 4,
+          expectedTenantId: 'tenant-c1',
+        })
+        expect(retry2.preservedRevocations.withdrawnSharedEmployeeIds).toEqual(retry1.preservedRevocations.withdrawnSharedEmployeeIds)
+
+        // Also verify empty-array `withdrawnSharedEmployees: []` still keeps legacy unscoped IDs across retry #3!
+        const afterRetry2Ledger = JSON.parse(await readFile(ledgerPath, 'utf8')) as typeof ledgerObj
+        const noDigestAfterRetry2 = afterRetry2Ledger.preservedRevocations.withdrawnSharedEmployees?.find(
+          rec => rec.employeeId === noDigestPub.employee.employeeId,
+        )
+        expect(Array.isArray(noDigestAfterRetry2?.withdrawnManifestDigests)).toBe(true)
+        expect((noDigestAfterRetry2?.withdrawnManifestDigests as string[]).length).toBeGreaterThan(0)
+
+        // On rolled-back v4: re-publish legacy-unscoped `postEmp` AND publish a clean v2 replacement for `emp-c1-scoped`!
+        const scopedCleanV2 = await buildDirectEmployeeBundle({
+          baseDir: t1.empWs, tenantId: 'tenant-c1', empId: 'emp-c1-scoped', empName: 'Scoped Clean v2', sourceRevision: 2, promptText: 'scoped clean v2', inventory: caps.capabilities,
+        })
+        r = await t1.startRoute()
+        b = await t1.boot(v4RuntimePlugin, 'v4-2.sock')
+        const dev4After = b.store.authenticateDeviceToken(enr.deviceToken)
+        await b.store.publishSharedEmployee(dev4After, postEmp.manifest, postEmp.files)
+        await b.store.publishSharedEmployee(dev4After, scopedCleanV2.manifest, scopedCleanV2.files)
+        await b.dispose()
+        await r.close()
+
+        // Re-upgrade v4 -> v5:
+        // - legacy unscoped `postEmp` MUST be withdrawn
+        // - scoped clean replacement `scopedCleanV2` MUST survive active
+        // - legacy digest-omitted `noDigestEmp` exact replay MUST fail with 409 CAS_CONFLICT!
+        const bkpC2 = join(t1.root, 'bkp-c2')
+        await upgradeStoreWithVerifiedBackup({ sqlitePath: t1.sqlitePath, backupDir: bkpC2, expectedTenantId: 'tenant-c1' })
+        r = await t1.startRoute()
+        b = await t1.boot(runtimePlugin, 'v5-2.sock', true)
+        const dev5C2 = b.store.authenticateDeviceToken(enr.deviceToken)
+        const activeIds = b.store.listSharedEmployees(dev5C2).employees.map(e => e.employeeId)
+        expect(activeIds).toContain(scopedPrePub.employee.employeeId)
+        expect(activeIds).not.toContain(postPub.employee.employeeId)
+        expect(activeIds).not.toContain(prePub.employee.employeeId)
+        await expect(b.store.publishSharedEmployee(dev5C2, noDigestEmp.manifest, noDigestEmp.files))
+          .rejects.toMatchObject({ statusCode: 409, code: 'CAS_CONFLICT' })
+        await b.dispose()
+        await r.close()
+      }
+
+      // -----------------------------------------------------------------------
+      // Contract 2 (1.1w): Cross-schema rev-0 settlement preservation across
+      // v4 -> v5 upgrade, v5 -> v4 binary rollback + retry (on actual legacy v4),
+      // v4 -> v5 re-upgrade, Cycle-2 v5 -> v4 rollback, v5 -> v5 rollback, and
+      // restart for hybrid conversational + checklist + cloud-only + unsettled allow control.
+      // -----------------------------------------------------------------------
+      {
+        const hyb = await setupTenant('c2-hyb', 'tenant-c2h', true)
+        let r = await hyb.startRoute()
+        let b = await hyb.boot(v4RuntimePlugin, 'v4-1.sock')
+        expect(b.runtimeService).toBeDefined()
+        await hyb.enroll(b.addr.port, b.store, true)
+        const refRes = await b.runtimeService!.handleRouteCommand({
+          id: 'ref-c2',
+          type: 'route_command',
+          deliveryKey: mkKey('ev_c2_ref'),
+          requestId: randomUUID(),
+          operatorId: 'op-1',
+          command: 'refresh',
+        })
+        expect(refRes.status).toBe('completed')
+
+        // Settled on v4 before upgrade (checklist confirmed + lost):
+        const v4TaskConfKey = mkKey('ev_c2_v4_tconf')
+        const v4TaskLostKey = mkKey('ev_c2_v4_tlost')
+        const subV4Conf = await b.runtimeService!.handleSubmitDelivery({
+          id: 's1', type: 'submit_delivery', deliveryKey: v4TaskConfKey, requestId: randomUUID(),
+          operatorId: 'op-1', prompt: '帮我看看申报材料做个清单 v4conf', sessionId: null, clientTimeZone: 'UTC',
+        })
+        await waitDeliveryDone(b.runtimeService!, v4TaskConfKey, subV4Conf.sessionId)
+        await b.runtimeService!.handleSettleResult({ id: 'st1', type: 'settle_result', deliveryKey: v4TaskConfKey, outcome: 'confirmed', messageId: 'om_v4_c' })
+        const subV4Lost = await b.runtimeService!.handleSubmitDelivery({
+          id: 's2', type: 'submit_delivery', deliveryKey: v4TaskLostKey, requestId: randomUUID(),
+          operatorId: 'op-1', prompt: '帮我看看申报材料做个清单 v4lost', sessionId: null, clientTimeZone: 'UTC',
+        })
+        await waitDeliveryDone(b.runtimeService!, v4TaskLostKey, subV4Lost.sessionId)
+        await b.runtimeService!.handleSettleResult({ id: 'st2', type: 'settle_result', deliveryKey: v4TaskLostKey, outcome: 'lost', messageId: null })
+
+        // Admitted on v4 pre-backup, left pending (to be settled on v5) + unsettled ordinary control:
+        const preConvConfKey = mkKey('ev_c2_pre_cconf')
+        const preConvLostKey = mkKey('ev_c2_pre_clost')
+        const preTaskConfKey = mkKey('ev_c2_pre_tconf')
+        const preTaskLostKey = mkKey('ev_c2_pre_tlost')
+        const unsettledAllowKey = mkKey('ev_c2_unsettled_allow')
+        const subPreCC = await b.runtimeService!.handleSubmitDelivery({
+          id: 's3', type: 'submit_delivery', deliveryKey: preConvConfKey, requestId: randomUUID(),
+          operatorId: 'op-1', prompt: 'hello pre conv conf', sessionId: null, clientTimeZone: 'UTC',
+        })
+        await waitDeliveryDone(b.runtimeService!, preConvConfKey, subPreCC.sessionId)
+        const subPreCL = await b.runtimeService!.handleSubmitDelivery({
+          id: 's4', type: 'submit_delivery', deliveryKey: preConvLostKey, requestId: randomUUID(),
+          operatorId: 'op-1', prompt: 'hello pre conv lost', sessionId: null, clientTimeZone: 'UTC',
+        })
+        await waitDeliveryDone(b.runtimeService!, preConvLostKey, subPreCL.sessionId)
+        const subPreTC = await b.runtimeService!.handleSubmitDelivery({
+          id: 's5', type: 'submit_delivery', deliveryKey: preTaskConfKey, requestId: randomUUID(),
+          operatorId: 'op-1', prompt: '帮我看看申报材料做个清单 preconf', sessionId: null, clientTimeZone: 'UTC',
+        })
+        await waitDeliveryDone(b.runtimeService!, preTaskConfKey, subPreTC.sessionId)
+        const subPreTL = await b.runtimeService!.handleSubmitDelivery({
+          id: 's6', type: 'submit_delivery', deliveryKey: preTaskLostKey, requestId: randomUUID(),
+          operatorId: 'op-1', prompt: '帮我看看申报材料做个清单 prelost', sessionId: null, clientTimeZone: 'UTC',
+        })
+        await waitDeliveryDone(b.runtimeService!, preTaskLostKey, subPreTL.sessionId)
+        const subAllow = await b.runtimeService!.handleSubmitDelivery({
+          id: 's7', type: 'submit_delivery', deliveryKey: unsettledAllowKey, requestId: randomUUID(),
+          operatorId: 'op-1', prompt: 'hello ordinary unsettled', sessionId: null, clientTimeZone: 'UTC',
+        })
+        await waitDeliveryDone(b.runtimeService!, unsettledAllowKey, subAllow.sessionId)
+        await b.dispose()
+        await r.close()
+
+        // Upgrade v4 -> v5: v4-settled checklist MUST immediately enforce deny/uncertain on v5!
+        const bkpHybV4 = join(hyb.root, 'bkp-hyb-v4')
+        await upgradeStoreWithVerifiedBackup({ sqlitePath: hyb.sqlitePath, backupDir: bkpHybV4, expectedTenantId: 'tenant-c2h' })
+        r = await hyb.startRoute()
+        b = await hyb.boot(runtimePlugin, 'v5-1.sock')
+        expect((await b.runtimeService!.handleAuthorizeResult({ id: 'a1', type: 'authorize_result', deliveryKey: v4TaskConfKey, sessionId: subV4Conf.sessionId })).decision).toBe('deny')
+        expect((await b.runtimeService!.handleAuthorizeResult({ id: 'a2', type: 'authorize_result', deliveryKey: v4TaskLostKey, sessionId: subV4Lost.sessionId })).decision).toBe('uncertain')
+        expect((await b.runtimeService!.handleAuthorizeResult({ id: 'a3', type: 'authorize_result', deliveryKey: unsettledAllowKey, sessionId: subAllow.sessionId })).decision).toBe('allow')
+
+        // Settle pre-backup + post-backup deliveries on v5:
+        await b.runtimeService!.handleSettleResult({ id: 'st3', type: 'settle_result', deliveryKey: preConvConfKey, outcome: 'confirmed', messageId: 'om_pcc' })
+        await b.runtimeService!.handleSettleResult({ id: 'st4', type: 'settle_result', deliveryKey: preConvLostKey, outcome: 'lost', messageId: null })
+        await b.runtimeService!.handleSettleResult({ id: 'st5', type: 'settle_result', deliveryKey: preTaskConfKey, outcome: 'confirmed', messageId: 'om_ptc' })
+        await b.runtimeService!.handleSettleResult({ id: 'st6', type: 'settle_result', deliveryKey: preTaskLostKey, outcome: 'lost', messageId: null })
+        const postConvLostKey = mkKey('ev_c2_post_clost')
+        const subPostCL = await b.runtimeService!.handleSubmitDelivery({
+          id: 's8', type: 'submit_delivery', deliveryKey: postConvLostKey, requestId: randomUUID(),
+          operatorId: 'op-1', prompt: 'hello post conv lost', sessionId: null, clientTimeZone: 'UTC',
+        })
+        await waitDeliveryDone(b.runtimeService!, postConvLostKey, subPostCL.sessionId)
+        await b.runtimeService!.handleSettleResult({ id: 'st7', type: 'settle_result', deliveryKey: postConvLostKey, outcome: 'lost', messageId: null })
+        await b.dispose()
+        await r.close()
+
+        // Binary rollback v5 -> v4 AND immediate retry:
+        await recoverStoreForBinaryRollback({
+          backupDir: bkpHybV4, newerSqlitePath: hyb.sqlitePath, outputSqlitePath: hyb.sqlitePath,
+          ingressSqlitePath: hyb.ingressSqlitePath, targetSchemaVersion: 4, expectedTenantId: 'tenant-c2h',
+        })
+        await recoverStoreForBinaryRollback({
+          backupDir: bkpHybV4, newerSqlitePath: hyb.sqlitePath, outputSqlitePath: hyb.sqlitePath,
+          ingressSqlitePath: hyb.ingressSqlitePath, targetSchemaVersion: 4, expectedTenantId: 'tenant-c2h',
+        })
+
+        // Boot ACTUAL legacy v4 runtime and verify every settled delivery + unsettled allow control!
+        r = await hyb.startRoute()
+        b = await hyb.boot(v4RuntimePlugin, 'v4-rb.sock')
+        expect((await b.runtimeService!.handleAuthorizeResult({ id: 'r1', type: 'authorize_result', deliveryKey: v4TaskConfKey, sessionId: subV4Conf.sessionId })).decision).toBe('deny')
+        expect((await b.runtimeService!.handleAuthorizeResult({ id: 'r2', type: 'authorize_result', deliveryKey: v4TaskLostKey, sessionId: subV4Lost.sessionId })).decision).toBe('uncertain')
+        expect((await b.runtimeService!.handleAuthorizeResult({ id: 'r3', type: 'authorize_result', deliveryKey: preConvConfKey, sessionId: subPreCC.sessionId })).decision).toBe('deny')
+        expect((await b.runtimeService!.handleAuthorizeResult({ id: 'r4', type: 'authorize_result', deliveryKey: preConvLostKey, sessionId: subPreCL.sessionId })).decision).toBe('uncertain')
+        expect((await b.runtimeService!.handleAuthorizeResult({ id: 'r5', type: 'authorize_result', deliveryKey: preTaskConfKey, sessionId: subPreTC.sessionId })).decision).toBe('deny')
+        expect((await b.runtimeService!.handleAuthorizeResult({ id: 'r6', type: 'authorize_result', deliveryKey: preTaskLostKey, sessionId: subPreTL.sessionId })).decision).toBe('uncertain')
+        expect((await b.runtimeService!.handleAuthorizeResult({ id: 'r7', type: 'authorize_result', deliveryKey: postConvLostKey, sessionId: subPostCL.sessionId })).decision).toBe('uncertain')
+        expect((await b.runtimeService!.handleAuthorizeResult({ id: 'r8', type: 'authorize_result', deliveryKey: unsettledAllowKey, sessionId: subAllow.sessionId })).decision).toBe('allow')
+        await b.dispose()
+        await r.close()
+
+        // Re-upgrade v4 -> v5: unwraps guard revision cleanly and preserves every decision across restart & Cycle-2 v5 -> v4 rollback!
+        const bkpHybC2 = join(hyb.root, 'bkp-hyb-c2')
+        await upgradeStoreWithVerifiedBackup({ sqlitePath: hyb.sqlitePath, backupDir: bkpHybC2, expectedTenantId: 'tenant-c2h' })
+        {
+          const checkDb = new DatabaseSync(hyb.sqlitePath, { readOnly: true })
+          const guardRow = checkDb.prepare('SELECT key FROM "u_im_cloud_deployment_revisions" WHERE key = ?').get('rev-settled-v4-guard')
+          checkDb.close()
+          expect(guardRow).toBeUndefined()
+        }
+        r = await hyb.startRoute()
+        b = await hyb.boot(runtimePlugin, 'v5-c2.sock')
+        expect((await b.runtimeService!.handleAuthorizeResult({ id: 'u1', type: 'authorize_result', deliveryKey: preConvConfKey, sessionId: subPreCC.sessionId })).decision).toBe('deny')
+        expect((await b.runtimeService!.handleAuthorizeResult({ id: 'u2', type: 'authorize_result', deliveryKey: preConvLostKey, sessionId: subPreCL.sessionId })).decision).toBe('uncertain')
+        expect((await b.runtimeService!.handleAuthorizeResult({ id: 'u3', type: 'authorize_result', deliveryKey: preTaskConfKey, sessionId: subPreTC.sessionId })).decision).toBe('deny')
+        expect((await b.runtimeService!.handleAuthorizeResult({ id: 'u4', type: 'authorize_result', deliveryKey: preTaskLostKey, sessionId: subPreTL.sessionId })).decision).toBe('uncertain')
+        expect((await b.runtimeService!.handleAuthorizeResult({ id: 'u5', type: 'authorize_result', deliveryKey: postConvLostKey, sessionId: subPostCL.sessionId })).decision).toBe('uncertain')
+        expect((await b.runtimeService!.handleAuthorizeResult({ id: 'u6', type: 'authorize_result', deliveryKey: unsettledAllowKey, sessionId: subAllow.sessionId })).decision).toBe('allow')
+        await b.dispose()
+        await r.close()
+
+        // Cycle-2 v5 -> v4 binary rollback (with Cycle-2 backup already containing guard tombstones) + retry MUST succeed cleanly!
+        await recoverStoreForBinaryRollback({
+          backupDir: bkpHybC2, newerSqlitePath: hyb.sqlitePath, outputSqlitePath: hyb.sqlitePath,
+          ingressSqlitePath: hyb.ingressSqlitePath, targetSchemaVersion: 4, expectedTenantId: 'tenant-c2h',
+        })
+        await recoverStoreForBinaryRollback({
+          backupDir: bkpHybC2, newerSqlitePath: hyb.sqlitePath, outputSqlitePath: hyb.sqlitePath,
+          ingressSqlitePath: hyb.ingressSqlitePath, targetSchemaVersion: 4, expectedTenantId: 'tenant-c2h',
+        })
+
+        // Cloud-only rev-0 flow (enableStaticTask=false) across v5 -> v4 rollback + restart + v4 -> v5 re-upgrade:
+        const co = await setupTenant('c2-co', 'tenant-c2c', false)
+        r = await co.startRoute()
+        b = await co.boot(v4RuntimePlugin, 'v4-co.sock')
+        await co.enroll(b.addr.port, b.store, true)
+        const coPreConfKey = mkKey('ev_c2_co_pconf')
+        const coPreLostKey = mkKey('ev_c2_co_plost')
+        const coAllowKey = mkKey('ev_c2_co_allow')
+        const subCoPC = await b.runtimeService!.handleSubmitDelivery({
+          id: 'cs1', type: 'submit_delivery', deliveryKey: coPreConfKey, requestId: randomUUID(),
+          operatorId: 'op-1', prompt: 'co pre conf', sessionId: null, clientTimeZone: 'UTC',
+        })
+        await waitDeliveryDone(b.runtimeService!, coPreConfKey, subCoPC.sessionId)
+        const subCoPL = await b.runtimeService!.handleSubmitDelivery({
+          id: 'cs2', type: 'submit_delivery', deliveryKey: coPreLostKey, requestId: randomUUID(),
+          operatorId: 'op-1', prompt: 'co pre lost', sessionId: null, clientTimeZone: 'UTC',
+        })
+        await waitDeliveryDone(b.runtimeService!, coPreLostKey, subCoPL.sessionId)
+        const subCoAllow = await b.runtimeService!.handleSubmitDelivery({
+          id: 'cs3', type: 'submit_delivery', deliveryKey: coAllowKey, requestId: randomUUID(),
+          operatorId: 'op-1', prompt: 'co allow', sessionId: null, clientTimeZone: 'UTC',
+        })
+        await waitDeliveryDone(b.runtimeService!, coAllowKey, subCoAllow.sessionId)
+        await b.dispose()
+        await r.close()
+
+        const bkpCoV4 = join(co.root, 'bkp-co-v4')
+        await upgradeStoreWithVerifiedBackup({ sqlitePath: co.sqlitePath, backupDir: bkpCoV4, expectedTenantId: 'tenant-c2c' })
+        r = await co.startRoute()
+        b = await co.boot(runtimePlugin, 'v5-co.sock')
+        await b.runtimeService!.handleSettleResult({ id: 'cst1', type: 'settle_result', deliveryKey: coPreConfKey, outcome: 'confirmed', messageId: 'om_co_1' })
+        await b.runtimeService!.handleSettleResult({ id: 'cst2', type: 'settle_result', deliveryKey: coPreLostKey, outcome: 'lost', messageId: null })
+        const coPostConfKey = mkKey('ev_c2_co_postc')
+        const subCoPostC = await b.runtimeService!.handleSubmitDelivery({
+          id: 'cs4', type: 'submit_delivery', deliveryKey: coPostConfKey, requestId: randomUUID(),
+          operatorId: 'op-1', prompt: 'co post conf', sessionId: null, clientTimeZone: 'UTC',
+        })
+        await waitDeliveryDone(b.runtimeService!, coPostConfKey, subCoPostC.sessionId)
+        await b.runtimeService!.handleSettleResult({ id: 'cst3', type: 'settle_result', deliveryKey: coPostConfKey, outcome: 'confirmed', messageId: 'om_co_2' })
+        await b.dispose()
+        await r.close()
+
+        await recoverStoreForBinaryRollback({
+          backupDir: bkpCoV4, newerSqlitePath: co.sqlitePath, outputSqlitePath: co.sqlitePath,
+          ingressSqlitePath: co.ingressSqlitePath, targetSchemaVersion: 4, expectedTenantId: 'tenant-c2c',
+        })
+        r = await co.startRoute()
+        b = await co.boot(v4RuntimePlugin, 'v4-co-rb.sock')
+        expect((await b.runtimeService!.handleAuthorizeResult({ id: 'cr1', type: 'authorize_result', deliveryKey: coPreConfKey, sessionId: subCoPC.sessionId })).decision).toBe('deny')
+        expect((await b.runtimeService!.handleAuthorizeResult({ id: 'cr2', type: 'authorize_result', deliveryKey: coPreLostKey, sessionId: subCoPL.sessionId })).decision).toBe('uncertain')
+        expect((await b.runtimeService!.handleAuthorizeResult({ id: 'cr3', type: 'authorize_result', deliveryKey: coPostConfKey, sessionId: subCoPostC.sessionId })).decision).toBe('deny')
+        expect((await b.runtimeService!.handleAuthorizeResult({ id: 'cr4', type: 'authorize_result', deliveryKey: coAllowKey, sessionId: subCoAllow.sessionId })).decision).toBe('allow')
+        await b.dispose()
+        await r.close()
+      }
+
+      // -----------------------------------------------------------------------
+      // Contract 3 (1.1x): Source-tree subdirectory refusal, zero WAL sidecars on
+      // failed pre-flight, symlinked `-wal` fail-closed refusal, and strictly
+      // read-only (0500/0400) source & backup out-of-place recovery.
+      // -----------------------------------------------------------------------
+      {
+        const iso = await setupTenant('c3-iso', 'tenant-c3')
+        let r = await iso.startRoute()
+        let b = await iso.boot(v4RuntimePlugin, 'v4-1.sock')
+        const { enr, caps } = await iso.enroll(b.addr.port, b.store, true)
+        await b.store.setSharedPublishing(b.store.authenticateAdminSessionToken(enr.adminSession.sessionToken), true)
+        const dev4 = b.store.authenticateDeviceToken(enr.deviceToken)
+        const walEmp = await buildDirectEmployeeBundle({
+          baseDir: iso.empWs, tenantId: 'tenant-c3', empId: 'emp-c3-wal', empName: 'Wal Emp', sourceRevision: 1, promptText: 'wal emp', inventory: caps.capabilities,
+        })
+        const walPub = await b.store.publishSharedEmployee(dev4, walEmp.manifest, walEmp.files)
+        await b.dispose()
+        await r.close()
+
+        const bkpIso = join(iso.root, 'bkp-v4')
+        await upgradeStoreWithVerifiedBackup({ sqlitePath: iso.sqlitePath, backupDir: bkpIso, expectedTenantId: 'tenant-c3' })
+
+        // (a) Out-of-place inside `<sourceDir>/sub-oop/staged.sqlite` (direct & external symlink) refused before mutation:
+        const entriesBefore = (await readdir(iso.stateDir)).sort()
+        await expect(recoverStoreForBinaryRollback({
+          backupDir: bkpIso,
+          newerSqlitePath: iso.sqlitePath,
+          outputSqlitePath: join(iso.stateDir, 'sub-oop', 'staged.sqlite'),
+          targetSchemaVersion: 4,
+          expectedTenantId: 'tenant-c3',
+        })).rejects.toMatchObject({ code: 'ROLLBACK_PROJECTION_UNSAFE' })
+        expect((await readdir(iso.stateDir)).sort()).toEqual(entriesBefore)
+        if (canRunCli) {
+          const subOopCli = await invokeRecoveryCli([
+            'recover-rollback', '--backup-dir', bkpIso,
+            '--newer-sqlite', iso.sqlitePath,
+            '--output-sqlite', join(iso.stateDir, 'sub-oop', 'staged.sqlite'),
+            '--target-schema-version', '4', '--skip-host-reconcile',
+          ])
+          expect(subOopCli.code).not.toBe(0)
+          expect((await readdir(iso.stateDir)).sort()).toEqual(entriesBefore)
+        }
+
+        // (b) Failed pre-flight `backup`, `upgrade`, and in-place `recover-rollback` create ZERO `-wal`/`-shm` sidecars:
+        await expect(createVerifiedStoreBackup({
+          sqlitePath: iso.sqlitePath,
+          backupDir: join(iso.root, 'bkp-fail'),
+          expectedTenantId: 'tenant-wrong',
+        })).rejects.toMatchObject({ code: 'ROLLBACK_PROJECTION_UNSAFE' })
+        expect((await readdir(iso.stateDir)).sort()).toEqual(entriesBefore)
+        await expect(upgradeStoreWithVerifiedBackup({
+          sqlitePath: iso.sqlitePath,
+          backupDir: join(iso.root, 'upg-fail'),
+          expectedTenantId: 'tenant-wrong',
+        })).rejects.toMatchObject({ code: 'ROLLBACK_PROJECTION_UNSAFE' })
+        expect((await readdir(iso.stateDir)).sort()).toEqual(entriesBefore)
+        await expect(recoverStoreForBinaryRollback({
+          backupDir: bkpIso,
+          newerSqlitePath: iso.sqlitePath,
+          outputSqlitePath: iso.sqlitePath,
+          targetSchemaVersion: 4,
+          expectedTenantId: 'tenant-wrong',
+        })).rejects.toMatchObject({ code: 'ROLLBACK_PROJECTION_UNSAFE' })
+        expect((await readdir(iso.stateDir)).sort()).toEqual(entriesBefore)
+
+        // (c) Strictly read-only (0500 dir / 0400 files) source & backup out-of-place succeeds cleanly:
+        const roOutDir = join(iso.root, 'ro-out')
+        await chmod(iso.sqlitePath, 0o400)
+        await chmod(iso.stateDir, 0o500)
+        await chmod(join(bkpIso, 'store-backup.sqlite'), 0o400)
+        await chmod(join(bkpIso, 'backup-manifest.json'), 0o400)
+        await chmod(bkpIso, 0o500)
+        try {
+          const roRes = await recoverStoreForBinaryRollback({
+            backupDir: bkpIso,
+            newerSqlitePath: iso.sqlitePath,
+            outputSqlitePath: join(roOutDir, 'staged.sqlite'),
+            targetSchemaVersion: 4,
+            expectedTenantId: 'tenant-c3',
+          })
+          expect(roRes.restoredSchemaVersion).toBe(4)
+          if (canRunCli) {
+            const roCli = await invokeRecoveryCli([
+              'recover-rollback', '--backup-dir', bkpIso,
+              '--newer-sqlite', iso.sqlitePath,
+              '--output-sqlite', join(iso.root, 'ro-out-cli', 'staged.sqlite'),
+              '--target-schema-version', '4', '--skip-host-reconcile',
+            ])
+            expect(roCli.code, `Read-only CLI failed: ${roCli.stderr}`).toBe(0)
+          }
+        } finally {
+          await chmod(iso.stateDir, 0o700).catch(() => undefined)
+          await chmod(iso.sqlitePath, 0o600).catch(() => undefined)
+          await chmod(bkpIso, 0o700).catch(() => undefined)
+          await chmod(join(bkpIso, 'store-backup.sqlite'), 0o600).catch(() => undefined)
+          await chmod(join(bkpIso, 'backup-manifest.json'), 0o600).catch(() => undefined)
+        }
+
+        // (d) Symlinked `-wal` sidecar holding an uncheckpointed withdrawal fails closed (never silently skipped):
+        r = await iso.startRoute()
+        b = await iso.boot(runtimePlugin, 'v5-wal.sock', true)
+        await b.store.unpublishSharedEmployee(
+          b.store.authenticateAdminSessionToken(enr.adminSession.sessionToken),
+          walPub.employee.employeeId,
+          walPub.employee.revisionId,
+        )
+        const walSnapDir = join(iso.root, 'wal-snap')
+        await mkdir(walSnapDir, { recursive: true })
+        await copyFile(iso.sqlitePath, join(walSnapDir, 'tenant-runtime.sqlite'))
+        const hasLiveWal = await lstat(`${iso.sqlitePath}-wal`).then(() => true).catch(() => false)
+        expect(hasLiveWal).toBe(true)
+        await copyFile(`${iso.sqlitePath}-wal`, join(iso.root, 'captured-wal'))
+        await symlink(join(iso.root, 'captured-wal'), join(walSnapDir, 'tenant-runtime.sqlite-wal'))
+        await b.dispose()
+        await r.close()
+        await expect(recoverStoreForBinaryRollback({
+          backupDir: bkpIso,
+          newerSqlitePath: join(walSnapDir, 'tenant-runtime.sqlite'),
+          outputSqlitePath: join(iso.root, 'wal-sym-out', 'staged.sqlite'),
+          targetSchemaVersion: 4,
+          expectedTenantId: 'tenant-c3',
+        })).rejects.toMatchObject({ code: 'STORE_INVALID' })
+        await unlink(join(walSnapDir, 'tenant-runtime.sqlite-wal')).catch(() => undefined)
       }
     } finally {
       await rm(workDir, { recursive: true, force: true })

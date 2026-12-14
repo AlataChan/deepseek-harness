@@ -19,7 +19,6 @@ import { execFileSync } from 'node:child_process'
 import { constants as fsConstants, existsSync } from 'node:fs'
 import { promises as fs } from 'node:fs'
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path'
-import { DatabaseSync } from 'node:sqlite'
 import { pathToFileURL } from 'node:url'
 import {
   assertSafeToken,
@@ -309,6 +308,30 @@ async function validateBackupDirDestination(backupDir, canonicalBackupDir, canon
 }
 
 /**
+ * Reject an existing symlink or non-regular `-wal`/`-shm` SQLite sidecar before inspection or mutation.
+ * @param {string} sqlitePath - Target SQLite file path.
+ * @param {string} label - Flag label for diagnostics.
+ */
+async function assertSqliteSidecarsNotSymlinks(sqlitePath, label) {
+  for (const suffix of ['-wal', '-shm']) {
+    const sidecarPath = `${sqlitePath}${suffix}`
+    let st
+    try {
+      st = await fs.lstat(sidecarPath)
+    } catch (error) {
+      if (error && typeof error === 'object' && 'code' in error && error.code === 'ENOENT') continue
+      throw error
+    }
+    if (st.isSymbolicLink() || !st.isFile()) {
+      throw createCodedError(
+        'STORE_INVALID',
+        `SQLite sidecar '${sidecarPath}' for ${label} must be a regular file, not a symlink or directory. No files were modified.`,
+      )
+    }
+  }
+}
+
+/**
  * Validate and classify canonical `--sqlite` for `backup` and `upgrade` actions so symlink aliases
  * to live tenant stores enforce the exact same trusted `/etc/dsh-im/tenants/<slug>/admin-register.json`
  * checks as literal `/var/lib/dsh-im/<slug>/state/tenant-runtime.sqlite` paths.
@@ -326,7 +349,11 @@ async function validateLiveAwareSqliteInput(sqlitePath, domainName, installRoot)
   if (st.isSymbolicLink() || !st.isFile()) {
     throw createCodedError('STORE_INVALID', `SQLite path '${sqlitePath}' must be a regular file`)
   }
+  await assertSqliteSidecarsNotSymlinks(sqlitePath, '--sqlite')
   const canonicalSqlite = await canonicalTargetPath(sqlitePath)
+  if (canonicalSqlite !== sqlitePath) {
+    await assertSqliteSidecarsNotSymlinks(canonicalSqlite, '--sqlite')
+  }
   const detectedSlug = process.platform === 'linux' ? LINUX_TENANT_SQLITE_RE.exec(canonicalSqlite)?.[1] : undefined
   if (process.platform === 'linux') {
     const protectedLiveRoots = await resolveProtectedLiveRoots(installRoot)
@@ -473,24 +500,6 @@ async function restoreStorePermissions(sqlitePath, owner, extraPaths = [], fallb
     } else if (fallbackOwner !== undefined && process.platform === 'linux') {
       await fs.chown(target, fallbackOwner.uid, fallbackOwner.gid)
     }
-  }
-}
-
-/**
- * Check whether an existing SQLite file already contains a `units` row for `domainName`.
- * @param {string} sqlitePath - Absolute SQLite database path.
- * @param {string} domainName - Storage domain name.
- * @returns {boolean} True when the unit row exists.
- */
-function hasUnitRow(sqlitePath, domainName) {
-  const db = new DatabaseSync(sqlitePath, { readOnly: true })
-  try {
-    const unitsTable = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'units'").get()
-    if (!unitsTable) return false
-    const row = db.prepare('SELECT version FROM units WHERE name = ?').get(domainName)
-    return row !== undefined
-  } finally {
-    db.close()
   }
 }
 
@@ -833,7 +842,11 @@ async function main() {
     const canonicalBackupDir = await canonicalTargetPath(backupDir)
     await validateBackupDirDestination(backupDir, canonicalBackupDir, dirname(canonicalSqlite), installRoot)
     assertUnitStoppedIfRequested(requireStoppedUnit)
-    const expectedTenantId = await resolveEffectiveExpectedTenantId(detectedSlug, explicitExpectedTenantId, false)
+    const expectedTenantId = await resolveEffectiveExpectedTenantId(
+      detectedSlug,
+      explicitExpectedTenantId,
+      detectedSlug !== undefined,
+    )
     const priorOwner = await captureFileOwner(canonicalSqlite)
     const result = await recovery.createVerifiedStoreBackup({
       sqlitePath: canonicalSqlite,
@@ -866,8 +879,12 @@ async function main() {
     const canonicalBackupDir = await canonicalTargetPath(backupDir)
     await validateBackupDirDestination(backupDir, canonicalBackupDir, dirname(canonicalSqlite), installRoot)
     assertUnitStoppedIfRequested(requireStoppedUnit)
-    const expectedTenantId = await resolveEffectiveExpectedTenantId(detectedSlug, explicitExpectedTenantId, false)
-    if (!hasUnitRow(canonicalSqlite, domainName)) {
+    const expectedTenantId = await resolveEffectiveExpectedTenantId(
+      detectedSlug,
+      explicitExpectedTenantId,
+      detectedSlug !== undefined,
+    )
+    if (!(await recovery.hasStoreUnitRow(canonicalSqlite, domainName))) {
       process.stdout.write(`${JSON.stringify({ ok: true, action, skipped: true, reason: 'unit_absent' })}\n`)
       return
     }
@@ -909,9 +926,12 @@ async function main() {
     await assertDirNotSymlinkIfPresent(backupDir, '--backup-dir')
     await assertOutputNotSymlinkIfPresent(newerSqlitePath, '--newer-sqlite')
     await assertOutputNotSymlinkIfPresent(outputSqlitePath, '--output-sqlite')
+    await assertSqliteSidecarsNotSymlinks(newerSqlitePath, '--newer-sqlite')
+    await assertSqliteSidecarsNotSymlinks(outputSqlitePath, '--output-sqlite')
     if (explicitIngressSqlite !== undefined) {
       await assertNoBrokenSymlinkAncestor(resolve(explicitIngressSqlite), '--ingress-sqlite')
       await assertOutputNotSymlinkIfPresent(resolve(explicitIngressSqlite), '--ingress-sqlite')
+      await assertSqliteSidecarsNotSymlinks(resolve(explicitIngressSqlite), '--ingress-sqlite')
     }
     if (publishRoot !== undefined) {
       await assertNoBrokenSymlinkAncestor(publishRoot, '--publish-root')
@@ -1005,16 +1025,13 @@ async function main() {
           'Out-of-place --output-sqlite cannot reconcile installed host profiles, systemd drop-ins, or /opt/octopus/current while --newer-sqlite remains in place; pass --skip-host-reconcile for isolated staging or set --output-sqlite equal to --newer-sqlite for in-place rollback. No files were modified.',
         )
       }
-      if (canonicalOutputDir === canonicalNewerDir || isSameOrWithinPath(canonicalNewer, canonicalOutputDir)) {
+      if (
+        isSameOrWithinPath(canonicalOutputDir, canonicalNewerDir)
+        || isSameOrWithinPath(canonicalNewer, canonicalOutputDir)
+      ) {
         throw createCodedError(
           'INVALID_ARGUMENT',
-          `Out-of-place --output-sqlite '${outputSqlitePath}' must use an isolated directory separate from source store '${newerSqlitePath}' so source revocations-carryforward.json and source files are not overwritten. No files were modified.`,
-        )
-      }
-      if (isSameOrWithinPath(canonicalOutput, join(canonicalNewerDir, 'deployments'))) {
-        throw createCodedError(
-          'INVALID_ARGUMENT',
-          `Out-of-place --output-sqlite '${outputSqlitePath}' cannot reside under source deployments directory '${join(canonicalNewerDir, 'deployments')}'. No files were modified.`,
+          `Out-of-place --output-sqlite '${outputSqlitePath}' must use an isolated directory outside source store directory '${canonicalNewerDir}' so source files and directories are not mutated. No files were modified.`,
         )
       }
       if (
@@ -1038,8 +1055,7 @@ async function main() {
       if (
         !isSameOrWithinPath(canonicalResolvedPublishRoot, canonicalOutputDir)
         || isSameOrWithinPath(canonicalResolvedPublishRoot, canonicalBackupDir)
-        || canonicalResolvedPublishRoot === canonicalNewerDir
-        || isSameOrWithinPath(canonicalResolvedPublishRoot, join(canonicalNewerDir, 'deployments'))
+        || isSameOrWithinPath(canonicalResolvedPublishRoot, canonicalNewerDir)
         || matchingProtectedRoot(canonicalResolvedPublishRoot) !== undefined
       ) {
         throw createCodedError(
@@ -1049,8 +1065,7 @@ async function main() {
       }
       if (
         !isSameOrWithinPath(canonicalIngressBackupDir, canonicalOutputDir)
-        || canonicalIngressBackupDir === canonicalNewerDir
-        || isSameOrWithinPath(canonicalIngressBackupDir, join(canonicalNewerDir, 'deployments'))
+        || isSameOrWithinPath(canonicalIngressBackupDir, canonicalNewerDir)
         || matchingProtectedRoot(canonicalIngressBackupDir) !== undefined
       ) {
         throw createCodedError(
@@ -1090,7 +1105,7 @@ async function main() {
     const expectedTenantId = await resolveEffectiveExpectedTenantId(
       identitySlug,
       explicitExpectedTenantId,
-      isInstalledInPlace && !skipHostReconcile,
+      identitySlug !== undefined,
     )
 
     const hostReconcileSlug = isInstalledInPlace ? outputSlug : undefined
@@ -1127,11 +1142,13 @@ async function main() {
       backupDir,
     })
 
-    const priorOwner = await captureFileOwner(outputSqlitePath)
+    const effectiveNewerSqlitePath = isInstalledInPlace ? canonicalNewer : newerSqlitePath
+    const effectiveOutputSqlitePath = isInstalledInPlace ? canonicalOutput : outputSqlitePath
+    const priorOwner = await captureFileOwner(effectiveOutputSqlitePath)
     const result = await recovery.recoverStoreForBinaryRollback({
       backupDir,
-      newerSqlitePath,
-      outputSqlitePath,
+      newerSqlitePath: effectiveNewerSqlitePath,
+      outputSqlitePath: effectiveOutputSqlitePath,
       targetSchemaVersion,
       domainName,
       ...(expectedTenantId !== undefined ? { expectedTenantId } : {}),
@@ -1142,7 +1159,7 @@ async function main() {
     if (result.snapshotReconciliation?.currentPointerUpdated && result.snapshotReconciliation.currentPointerPath) {
       extraTenantFiles.push(result.snapshotReconciliation.currentPointerPath)
     }
-    await restoreStorePermissions(outputSqlitePath, owner, extraTenantFiles, priorOwner)
+    await restoreStorePermissions(effectiveOutputSqlitePath, owner, extraTenantFiles, priorOwner)
     if (ingressSqlitePath !== undefined) {
       await restoreStorePermissions(ingressSqlitePath, ingressOwner)
     }

@@ -900,6 +900,7 @@ export {
 export {
   storeBackupManifestSchema,
   StoreRecoveryError,
+  hasStoreUnitRow,
   ensureStoreRecoveryLineageInitialized,
   createVerifiedStoreBackup,
   upgradeStoreWithVerifiedBackup,
