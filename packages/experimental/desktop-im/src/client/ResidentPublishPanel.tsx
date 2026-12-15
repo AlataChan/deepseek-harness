@@ -53,6 +53,7 @@ import {
 } from './CloudTasksArtifactsSection.tsx'
 import {
   CloudProjectPublicationInboxSection,
+  countPendingProjectPublications,
   type CloudProjectPublicationInboxActions,
 } from './CloudProjectPublicationInboxSection.tsx'
 import {
@@ -244,6 +245,7 @@ export function ResidentPublishPanel({ actions, localDingTalk, t }: {
   useEffect(() => {
     if (!hasV2OrgFlow || !actions.org || !actions.inbox) return
     const lifetime = new AbortController()
+    const isAborted = (): boolean => lifetime.signal.aborted
     const orgActions = actions.org
     const inboxActions = actions.inbox
     void broker.isolationStatus().then((loadedIsolation) => {
@@ -281,10 +283,18 @@ export function ResidentPublishPanel({ actions, localDingTalk, t }: {
         if (!lifetime.signal.aborted) setAdminSession(sess)
         const inboxRes = await inboxActions.listRequests({ status: 'pending' }).catch(() => null)
         if (!lifetime.signal.aborted && inboxRes) setPendingCount(inboxRes.pendingCount)
+        if (actions.projectPublications) {
+          const projectPubs = await actions.projectPublications.listPublications().catch(() => null)
+          if (!isAborted() && projectPubs) {
+            setProjectPubPendingCount(countPendingProjectPublications(projectPubs))
+          }
+        }
         if (actions.getCapabilityStatus) {
           const capRes = await actions.getCapabilityStatus(lifetime.signal).catch(() => null)
           if (!lifetime.signal.aborted) setCapabilityStatus(capRes)
         }
+      } else {
+        setProjectPubPendingCount(0)
       }
     }).catch(() => {
       if (!lifetime.signal.aborted) setSavedConnectionLoaded(true)

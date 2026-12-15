@@ -93,24 +93,33 @@ const publicationStateSchema = z.enum([
   'failed',
 ])
 
+const prepareBrokerInputSchema = z.object({
+  publicationId: z.string(),
+  action: z.enum(['approve', 'reject', 'reconcile']),
+  reconcileOutcome: z.enum(['confirmed_sent', 'confirmed_not_sent_retry', 'confirmed_not_sent_cancel']).optional(),
+  platformMessageId: z.string().optional(),
+})
+
+const listFilterSchema = z.object({
+  projectCode: z.string().optional(),
+  state: publicationStateSchema.optional(),
+})
+
 const rpcSchema = z.discriminatedUnion('op', [
   z.object({
+    op: z.literal('callApi'),
+    method: z.string(),
+    args: z.record(z.string(), z.unknown()).default({}),
+  }),
+  z.object({
     op: z.literal('listPublications'),
-    filter: z.object({
-      projectCode: z.string().optional(),
-      state: publicationStateSchema.optional(),
-    }).optional(),
+    filter: listFilterSchema.optional(),
   }),
   z.object({ op: z.literal('getPublication'), publicationId: z.string() }),
   z.object({ op: z.literal('dispatchPublication'), publicationId: z.string() }),
   z.object({
     op: z.literal('prepareBroker'),
-    input: z.object({
-      publicationId: z.string(),
-      action: z.enum(['approve', 'reject', 'reconcile']),
-      reconcileOutcome: z.enum(['confirmed_sent', 'confirmed_not_sent_retry', 'confirmed_not_sent_cancel']).optional(),
-      platformMessageId: z.string().optional(),
-    }),
+    input: prepareBrokerInputSchema,
   }),
   z.object({
     op: z.literal('brokerPost'),
@@ -425,6 +434,10 @@ async function main(): Promise<void> {
   const bobStore1 = await enrollDesktopDevice('bob-manager', 'Bob Manager', BOB_MANAGER, 'oc_dm_bob', 'bob-1', true)
   const bobStore2 = await enrollDesktopDevice('bob-manager', 'Bob Manager', BOB_MANAGER, 'oc_dm_bob', 'bob-2', false)
   await enrollDesktopDevice('dave-peer', 'Dave Peer', DAVE_PEER, 'oc_dm_dave', 'dave-1', true)
+  const unconfiguredDir = join(root, 'desk-unconfigured')
+  await mkdir(unconfiguredDir, { recursive: true, mode: 0o700 })
+  const unconfiguredStore = new CloudPublishStore(unconfiguredDir, makeOwner())
+  await unconfiguredStore.load()
 
   const derived = await deriveCloudReleaseFromLocalAuthoring({
     source: { kind: 'employee', profile: EMPLOYEE },
@@ -541,11 +554,93 @@ async function main(): Promise<void> {
     res.end(payload)
   }
 
+  const invokeDesktopApi = async (method: string, args: Record<string, unknown>): Promise<unknown> => {
+    switch (method) {
+      case 'desktopIm/list':
+        return []
+      case 'llm/listProviders':
+        return [{ id: 'deepseek-official' }]
+      case 'desktopIm/getParticipantRoomStatus':
+        return { configured: false }
+      case 'desktopIm/getResidentAdminStatus':
+        return bobStore1.getStatus()
+      case 'desktopIm/listPublishCandidates':
+        return bobStore1.listPublishCandidates()
+      case 'desktopIm/getCloudOrgConnectionStatus':
+        return bobStore1.getOrgConnectionStatus()
+      case 'desktopIm/listCloudPublicationRequests': {
+        const filter = z.object({
+          status: z.enum(['pending', 'approved', 'activated', 'rejected', 'activation_failed']).optional(),
+          query: z.string().optional(),
+        }).optional().parse(args.filter)
+        return bobStore1.listPublicationRequests(filter)
+      }
+      case 'desktopIm/getCloudCapabilityStatus':
+        return bobStore1.getCapabilityStatus()
+      case 'desktopIm/listCloudProjectPublications': {
+        const filter = listFilterSchema.optional().parse(args.filter)
+        return bobStore1.listCloudProjectPublications(filter)
+      }
+      case 'desktopIm/getCloudProjectPublication': {
+        const publicationId = z.string().parse(args.publicationId)
+        return bobStore1.getCloudProjectPublication(publicationId)
+      }
+      case 'desktopIm/dispatchCloudProjectPublication': {
+        const publicationId = z.string().parse(args.publicationId)
+        return bobStore1.dispatchCloudProjectPublication(publicationId)
+      }
+      case 'desktopIm/prepareCloudProjectPublicationBroker': {
+        const input = prepareBrokerInputSchema.parse(args.input)
+        return bobStore1.prepareCloudProjectPublicationBroker(input)
+      }
+      case 'desktopIm/prepareCloudProjectPublicationBrokerUnconfigured': {
+        const input = prepareBrokerInputSchema.parse(args.input)
+        return unconfiguredStore.prepareCloudProjectPublicationBroker(input)
+      }
+      default:
+        throw new RemoteError('desktopIm/cloud-invalid-input', `Unsupported desktopIm RPC method: ${method}`, {})
+    }
+  }
+
   httpServer = createServer((req, res) => {
     void (async () => {
       try {
         const parsed = rpcSchema.parse(await readJsonBody(req))
         switch (parsed.op) {
+          case 'callApi': {
+            try {
+              const value = await invokeDesktopApi(parsed.method, parsed.args)
+              sendJson(res, 200, { ok: true, result: { ok: true, value } })
+            } catch (apiError) {
+              if (apiError instanceof RemoteError) {
+                const parsedDetails = z.record(z.string(), z.unknown()).safeParse(apiError.details)
+                sendJson(res, 200, {
+                  ok: true,
+                  result: {
+                    ok: false,
+                    error: {
+                      code: typeof apiError.code === 'string' ? apiError.code : 'internal',
+                      message: apiError.message,
+                      details: parsedDetails.success ? parsedDetails.data : {},
+                    },
+                  },
+                })
+                return
+              }
+              sendJson(res, 200, {
+                ok: true,
+                result: {
+                  ok: false,
+                  error: {
+                    code: 'internal',
+                    message: apiError instanceof Error ? apiError.message : String(apiError),
+                    details: {},
+                  },
+                },
+              })
+            }
+            return
+          }
           case 'listPublications': {
             const result = await bobStore1.listCloudProjectPublications(parsed.filter)
             sendJson(res, 200, { ok: true, result })

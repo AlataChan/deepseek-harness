@@ -15,6 +15,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { CloudReleaseReviewForm, type CloudReleaseReviewActions } from '../src/client/CloudReleaseReviewForm.tsx'
 import { CloudTasksArtifactsSection, type CloudTasksArtifactsActions } from '../src/client/CloudTasksArtifactsSection.tsx'
 import { CloudProjectPublicationInboxSection, type CloudProjectPublicationInboxActions } from '../src/client/CloudProjectPublicationInboxSection.tsx'
+import { DesktopImActionError } from '../src/client/ImSettings.tsx'
 import { en, zh, type ImLocaleKey } from '../src/client/locales.ts'
 import type {
   CloudAuthorizedTaskClient,
@@ -859,7 +860,7 @@ describe('Phase B Desktop Client UI components', () => {
       })
 
     const confirmProjectPublication = vi.fn().mockRejectedValueOnce(
-      new Error('PROJECT_PUBLICATION_CONFIRMATION_CANCELLED: designated manager cancelled the native confirmation prompt'),
+      'PROJECT_PUBLICATION_CONFIRMATION_CANCELLED: designated manager cancelled the native confirmation prompt',
     )
     const dispatchPublication = vi.fn()
     const pendingCounts: number[] = []
@@ -941,5 +942,171 @@ describe('Phase B Desktop Client UI components', () => {
     })
     expect(pendingCounts.at(-1)).toBe(0)
     expect(confirmProjectPublication).toHaveBeenCalledTimes(1)
+  })
+
+  it('preserves Tauri string broker diagnostics, stage-aware timeout reload boundaries, and org-wide pending badge across filters', async () => {
+    const pendingPub: CloudProjectPublicationRecordClient = {
+      ...SAMPLE_PUBLICATION,
+      publicationId: 'pub-b123-pending',
+      state: 'pending_approval',
+      viewerRole: 'manager',
+    }
+    const approvedPub: CloudProjectPublicationRecordClient = {
+      ...SAMPLE_PUBLICATION,
+      publicationId: 'pub-b123-approved',
+      state: 'approved_queued',
+      decidedAt: '2026-12-14T10:02:00.000Z',
+      decidedByPersonKey: 'feishu:cli_desk_b:org_desk_b:open_id:ou_bob_mgr',
+      approval: {
+        decision: 'approve',
+        decidedAt: '2026-12-14T10:02:00.000Z',
+        decidedByPersonKey: 'feishu:cli_desk_b:org_desk_b:open_id:ou_bob_mgr',
+        decidedByMemberId: 'bob-manager',
+        decidedByDeviceId: '66666666-6666-4666-8666-666666666666',
+        channel: 'desktop_native',
+        reason: null,
+        approvedTaskId: SAMPLE_PUBLICATION.taskId,
+        approvedRevisionId: SAMPLE_PUBLICATION.revisionId,
+        approvedDestinationChatId: SAMPLE_PUBLICATION.destinationChatId,
+        approvedBindingDigest: SAMPLE_PUBLICATION.bindingDigest,
+        approvedAudience: ['feishu:cli_desk_b:org_desk_b:open_id:ou_alice'],
+        approvedAudienceSha256: 'c'.repeat(64),
+        approvedPayloadKind: 'text_summary',
+        approvedSummarySha256: SAMPLE_PUBLICATION.summarySha256,
+        approvedArtifactId: null,
+        approvedArtifactVersion: null,
+        approvedArtifactSha256: null,
+      },
+      viewerRole: 'manager',
+    }
+    const sentPub: CloudProjectPublicationRecordClient = {
+      ...SAMPLE_PUBLICATION,
+      publicationId: 'pub-b123-sent',
+      state: 'sent',
+      platformMessageId: 'om_sent_b123',
+      viewerRole: 'manager',
+    }
+    const uncertainPub: CloudProjectPublicationRecordClient = {
+      ...SAMPLE_PUBLICATION,
+      publicationId: 'pub-b123-uncertain',
+      state: 'uncertain',
+      viewerRole: 'manager',
+    }
+
+    let serverRecords: readonly CloudProjectPublicationRecordClient[] = [pendingPub, approvedPub, sentPub, uncertainPub]
+    const listPublications = vi.fn().mockImplementation(async (filter?: { readonly state?: string | undefined }) => {
+      if (filter?.state) return serverRecords.filter(r => r.state === filter.state)
+      return serverRecords
+    })
+    const actionProof = {
+      challengeId: '55555555-5555-4555-8555-555555555555',
+      deviceId: '66666666-6666-4666-8666-666666666666',
+      signatureBase64: 'AAAA',
+      expiresAt: '2026-12-14T10:12:00.000Z',
+    }
+    const prepareBroker = vi.fn()
+      // 1. DesktopImActionError('timeout') on prepareBroker -> pre-mutation, skips reload.
+      .mockRejectedValueOnce(new DesktopImActionError('timeout'))
+      // 2. Blank string broker rejection -> fallback copy AND reloads (unclassifiable).
+      .mockResolvedValueOnce({
+        record: pendingPub,
+        organizationName: 'Octopus Phase B NGO',
+        endpointUrl: MEMBER_ORG_STATUS.endpointUrl!,
+        caCertPem: MEMBER_ORG_STATUS.caCertPem,
+        serverCertSha256: MEMBER_ORG_STATUS.serverCertSha256,
+        actionProof,
+      })
+      // 3. Reconcile TLS_TIMEOUT bare string -> preserves string AND reloads!
+      .mockResolvedValueOnce({
+        record: uncertainPub,
+        organizationName: 'Octopus Phase B NGO',
+        endpointUrl: MEMBER_ORG_STATUS.endpointUrl!,
+        caCertPem: MEMBER_ORG_STATUS.caCertPem,
+        serverCertSha256: MEMBER_ORG_STATUS.serverCertSha256,
+        actionProof,
+      })
+    const confirmProjectPublication = vi.fn()
+      .mockRejectedValueOnce('   ')
+      .mockImplementationOnce(async () => {
+        serverRecords = [pendingPub, approvedPub, sentPub, { ...uncertainPub, state: 'suppressed' }]
+        return new Promise<never>((_resolve, reject) => {
+          // oxlint-disable-next-line typescript/prefer-promise-reject-errors -- Tauri 2 IPC rejects with a bare Rust String.
+          reject('TLS_TIMEOUT: request timed out')
+        })
+      })
+    const dispatchPublication = vi.fn().mockImplementationOnce(async () => {
+      serverRecords = [pendingPub, { ...approvedPub, state: 'sent', platformMessageId: 'om_late_1' }, sentPub, uncertainPub]
+      throw new DesktopImActionError('timeout')
+    })
+
+    const pendingCounts: number[] = []
+    const actions: CloudProjectPublicationInboxActions = {
+      listPublications,
+      getPublication: vi.fn().mockResolvedValue(pendingPub),
+      prepareBroker,
+      dispatchPublication,
+    }
+
+    render(
+      <CloudProjectPublicationInboxSection
+        orgStatus={MEMBER_ORG_STATUS}
+        isolation={{ isolated: true, hasActiveSession: false, session: null, brokerAvailable: true, nativeConfirmationAvailable: true }}
+        broker={makeMockBroker({ confirmProjectPublication })}
+        actions={actions}
+        onPendingCountChange={count => pendingCounts.push(count)}
+        t={tEn}
+      />,
+    )
+
+    await waitFor(() => {
+      expect(screen.getByTestId(`cloud-project-pub-approve-dispatch-${pendingPub.publicationId}`)).toBeTruthy()
+      expect(pendingCounts.at(-1)).toBe(2)
+    })
+
+    // 1. Pre-mutation DesktopImActionError('timeout') on prepareBroker skips redundant reload.
+    const callsAfterMount = listPublications.mock.calls.length
+    fireEvent.click(screen.getByTestId(`cloud-project-pub-approve-dispatch-${pendingPub.publicationId}`))
+    await waitFor(() => {
+      expect(screen.getByTestId('cloud-project-pub-error').textContent).toBe('Desktop IM operation failed')
+    })
+    expect(listPublications).toHaveBeenCalledTimes(callsAfterMount)
+
+    // 2. Blank Tauri string rejection uses localized fallback AND reloads inbox (unclassifiable).
+    fireEvent.click(screen.getByTestId(`cloud-project-pub-approve-dispatch-${pendingPub.publicationId}`))
+    await waitFor(() => {
+      expect(screen.getByTestId('cloud-project-pub-error').textContent).toBe(en.cloudActionError)
+      expect(listPublications).toHaveBeenCalledTimes(callsAfterMount + 1)
+    })
+
+    // 3. Mutation-stage DesktopImActionError('timeout') on dispatchExisting MUST reload inbox to Sent!
+    fireEvent.click(screen.getByTestId(`cloud-project-pub-dispatch-${approvedPub.publicationId}`))
+    await waitFor(() => {
+      expect(screen.getByTestId(`cloud-project-pub-card-${approvedPub.publicationId}`).textContent).toContain(
+        en.cloudProjPubStateSent,
+      )
+      expect(screen.queryByTestId(`cloud-project-pub-dispatch-${approvedPub.publicationId}`)).toBeNull()
+    })
+
+    // 4. Switching filter to 'sent' keeps org-wide pendingCount === 2 (pendingPub + uncertainPub)!
+    fireEvent.change(screen.getByTestId('cloud-project-pub-filter'), { target: { value: 'sent' } })
+    await waitFor(() => {
+      expect(screen.getByTestId(`cloud-project-pub-card-${sentPub.publicationId}`)).toBeTruthy()
+      expect(screen.queryByTestId(`cloud-project-pub-card-${pendingPub.publicationId}`)).toBeNull()
+      expect(pendingCounts.at(-1)).toBe(2)
+    })
+
+    // 5. Post-confirmation TLS_TIMEOUT bare string on reconcile preserves string AND reloads to Suppressed (pendingCount -> 1)!
+    fireEvent.change(screen.getByTestId('cloud-project-pub-filter'), { target: { value: '' } })
+    await waitFor(() => {
+      expect(screen.getByTestId(`cloud-project-pub-reconcile-retry-${uncertainPub.publicationId}`)).toBeTruthy()
+    })
+    fireEvent.click(screen.getByTestId(`cloud-project-pub-reconcile-retry-${uncertainPub.publicationId}`))
+    await waitFor(() => {
+      expect(screen.getByTestId('cloud-project-pub-error').textContent).toBe('TLS_TIMEOUT: request timed out')
+      expect(screen.getByTestId(`cloud-project-pub-card-${uncertainPub.publicationId}`).textContent).toContain(
+        en.cloudProjPubStateSuppressed,
+      )
+      expect(pendingCounts.at(-1)).toBe(1)
+    })
   })
 })

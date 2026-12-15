@@ -62,6 +62,18 @@ declare module '@deepseek-ai/dsh-client-ui-slots' {
 /** Browser services needed by the Settings contribution. */
 export const inject = ['slots', 'locale', 'connection', 'uiWorkspace']
 
+class CloudRpcActionError extends Error {
+  readonly code: string
+  readonly details: object
+
+  constructor(message: string, code: string, details: object) {
+    super(message)
+    this.name = 'CloudRpcActionError'
+    this.code = code
+    this.details = details
+  }
+}
+
 /** Register the settings section and shell notification host.
  * @param ctx - Client plugin lifetime; registration disappears on disposal.
  */
@@ -86,16 +98,22 @@ export function apply(ctx: Context): void {
       if (code === 'desktopIm/cloud-reviewed-files-mismatch') {
         throw new CloudReviewedFilesMismatchError(result.error.message || t('cloudReviewFilesChangedRescan'))
       }
-      if (code === 'desktopIm/cloud-admin-rejected' && 'code' in result.error.details && result.error.details.code === 'LOOPBACK_CONNECTION_REFUSED') {
-        throw new Error(t('cloudLoopbackUnavailable'))
+      if (
+        code === 'desktopIm/cloud-admin-rejected'
+        && 'code' in result.error.details
+        && result.error.details.code === 'LOOPBACK_CONNECTION_REFUSED'
+      ) {
+        throw new CloudRpcActionError(t('cloudLoopbackUnavailable'), code, result.error.details)
       }
       if (code === 'desktopIm/cloud-admin-rejected' && method.includes('SharedEmployee') && 'code' in result.error.details) {
         const localized = SharedEmployeeActionError.from(result.error.details.code, t)
         if (localized) throw localized
       }
-      if (code === 'desktopIm/cloud-shared-unavailable') throw new Error(t('sharedUpgrade'))
+      if (code === 'desktopIm/cloud-shared-unavailable') {
+        throw new CloudRpcActionError(t('sharedUpgrade'), code, result.error.details)
+      }
       if (code.startsWith('desktopIm/cloud-') || code.startsWith('workspace/') || code.startsWith('session/')) {
-        throw new Error(result.error.message || t('cloudActionError'))
+        throw new CloudRpcActionError(result.error.message || t('cloudActionError'), code, result.error.details)
       }
       throw new DesktopImActionError('failed')
     }

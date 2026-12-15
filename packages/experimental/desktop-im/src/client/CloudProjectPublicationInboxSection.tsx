@@ -9,7 +9,7 @@
  * @module @deepseek-ai/dsh-experimental-desktop-im/client/CloudProjectPublicationInboxSection
  */
 
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { z } from 'zod'
 import type {
   CloudOrgConnectionSummary,
@@ -67,7 +67,32 @@ function parseBrokerErrorBody(body: unknown): unknown {
   }
 }
 
-function parseBrokerError(fallback: string, status: number, body: unknown): Error {
+type InboxActionStage = 'prepare' | 'mutation' | 'post_commit'
+
+class BrokerHttpResponseError extends Error {
+  constructor(message: string) {
+    super(message)
+    this.name = 'BrokerHttpResponseError'
+  }
+}
+
+/**
+ * Count publications still requiring designated manager attention across the organization.
+ *
+ * @param records - Unfiltered project publication records visible to the current device.
+ * @returns Count of `pending_approval`, `approval_suspended`, and `uncertain` records.
+ */
+export function countPendingProjectPublications(
+  records: readonly CloudProjectPublicationRecordClient[],
+): number {
+  return records.filter(
+    item => item.state === 'pending_approval'
+      || item.state === 'approval_suspended'
+      || item.state === 'uncertain',
+  ).length
+}
+
+function parseBrokerError(fallback: string, status: number, body: unknown): BrokerHttpResponseError {
   const parsed = z.object({
     code: z.string().trim().min(1).optional(),
     message: z.string().optional(),
@@ -76,55 +101,111 @@ function parseBrokerError(fallback: string, status: number, body: unknown): Erro
   if (parsed.success) {
     const detail = parsed.data.message?.trim() || parsed.data.error?.trim() || ''
     if (parsed.data.code) {
-      return new Error(`${parsed.data.code}: ${detail || fallback} (HTTP ${status})`)
+      return new BrokerHttpResponseError(`${parsed.data.code}: ${detail || fallback} (HTTP ${status})`)
     }
     if (detail) {
-      return new Error(`${detail} (HTTP ${status})`)
+      return new BrokerHttpResponseError(`${detail} (HTTP ${status})`)
     }
   }
-  return new Error(`${fallback} (HTTP ${status})`)
+  return new BrokerHttpResponseError(`${fallback} (HTTP ${status})`)
 }
 
 const localActionErrorSchema = z.object({
   code: z.string().optional(),
+  reason: z.string().optional(),
   details: z.object({
     code: z.string().optional(),
     statusCode: z.number().optional(),
   }).optional(),
 })
 
-const NON_RELOAD_LOCAL_ERROR_RE = new RegExp(
+const LOCAL_COMPANION_PRECONDITION_CODES = new Set([
+  'desktopIm/cloud-not-configured',
+  'desktopIm/cloud-not-enrolled',
+  'desktopIm/cloud-invalid-input',
+])
+
+const PREPARE_TRANSPORT_DETAIL_CODES = new Set([
+  'TRANSPORT_ERROR',
+  'TIMEOUT',
+  'LOOPBACK_CONNECTION_REFUSED',
+  'TLS_PIN_MISMATCH',
+  'TLS_VERIFY_FAILED',
+])
+
+const PRE_NETWORK_BROKER_NO_WRITE_RE = new RegExp(
   `\\b(?:${[
     'PROJECT_PUBLICATION_CONFIRMATION_CANCELLED',
     'CONFIRMATION_CANCELLED',
+    'ADMIN_CONFIRMATION_CANCELLED',
+    'NATIVE_ADMIN_BROKER_UNAVAILABLE',
+    'ISOLATION_UNAVAILABLE',
+    'UNSUPPORTED_PROJECT_PUBLICATION_PATH',
+    'ACTION_PROOF_REQUIRED',
+    'BEARER_CREDENTIAL_REJECTED',
     'TLS_TRUST_REQUIRED',
     'TLS_PIN_INVALID',
-    'BEARER_CREDENTIAL_REJECTED',
     'CONFIRMATION_BINDING_MISMATCH',
-    'TRANSPORT_ERROR',
+    'ADMIN_CONFIRMATION_FAILED',
   ].join('|')})\\b`,
   'u',
 )
 
-function isLocalNonReloadError(error: unknown): boolean {
+const PREPARE_TRANSPORT_MESSAGE_RE = new RegExp(
+  `\\b(?:${[
+    'TRANSPORT_ERROR',
+    'LOOPBACK_CONNECTION_REFUSED',
+    'TLS_PIN_MISMATCH',
+    'TLS_VERIFY_FAILED',
+  ].join('|')})\\b`,
+  'u',
+)
+
+function extractActionErrorMessage(error: unknown, fallback: string): string {
+  if (error instanceof Error) {
+    const trimmed = error.message.trim()
+    return trimmed !== '' ? trimmed : fallback
+  }
+  if (typeof error === 'string') {
+    const trimmed = error.trim()
+    return trimmed !== '' ? trimmed : fallback
+  }
+  return fallback
+}
+
+function shouldReloadAfterActionError(stage: InboxActionStage, error: unknown): boolean {
+  if (stage === 'post_commit' || error instanceof BrokerHttpResponseError) {
+    return true
+  }
   const parsed = localActionErrorSchema.safeParse(error)
   if (parsed.success) {
-    if (
-      parsed.data.code === 'desktopIm/cloud-not-configured'
-      || parsed.data.code === 'desktopIm/cloud-not-enrolled'
-      || parsed.data.code === 'desktopIm/cloud-invalid-input'
-    ) {
-      return true
-    }
-    if (parsed.data.details?.code === 'TRANSPORT_ERROR' || parsed.data.details?.statusCode === 0) {
-      return true
-    }
-    if (typeof parsed.data.details?.statusCode === 'number' && parsed.data.details.statusCode > 0) {
+    if (parsed.data.code !== undefined && LOCAL_COMPANION_PRECONDITION_CODES.has(parsed.data.code)) {
       return false
+    }
+    const statusCode = parsed.data.details?.statusCode
+    if (typeof statusCode === 'number' && statusCode > 0) {
+      return true
+    }
+    if (stage === 'prepare') {
+      if (parsed.data.reason === 'timeout') {
+        return false
+      }
+      if (
+        parsed.data.details?.code !== undefined
+        && PREPARE_TRANSPORT_DETAIL_CODES.has(parsed.data.details.code)
+      ) {
+        return false
+      }
     }
   }
   const message = error instanceof Error ? error.message : typeof error === 'string' ? error : ''
-  return NON_RELOAD_LOCAL_ERROR_RE.test(message)
+  if (PRE_NETWORK_BROKER_NO_WRITE_RE.test(message)) {
+    return false
+  }
+  if (stage === 'prepare' && PREPARE_TRANSPORT_MESSAGE_RE.test(message)) {
+    return false
+  }
+  return true
 }
 
 function buildConfirmationSpec(
@@ -176,65 +257,111 @@ export function CloudProjectPublicationInboxSection({
   const [stateFilter, setStateFilter] = useState<'' | CloudProjectPublicationStateClient>('')
   const [reasonByPub, setReasonByPub] = useState<Record<string, string>>({})
   const [msgIdByPub, setMsgIdByPub] = useState<Record<string, string>>({})
-  const [busy, setBusy] = useState(false)
+  const [actionBusy, setActionBusy] = useState(false)
+  const [refreshBusy, setRefreshBusy] = useState(false)
   const [notice, setNotice] = useState<string | null>(null)
   const [errorMsg, setErrorMsg] = useState<string | null>(null)
 
-  const reloadRecords = useCallback(async () => {
-    const list = await actions.listPublications(stateFilter ? { state: stateFilter } : undefined)
-    setRecords(list)
-    onPendingCountChange?.(
-      list.filter(item => item.state === 'pending_approval' || item.state === 'approval_suspended' || item.state === 'uncertain').length,
-    )
-  }, [actions, onPendingCountChange, stateFilter])
+  const mountedRef = useRef(true)
+  const stateFilterRef = useRef<'' | CloudProjectPublicationStateClient>(stateFilter)
+  stateFilterRef.current = stateFilter
+  const onPendingCountChangeRef = useRef(onPendingCountChange)
+  onPendingCountChangeRef.current = onPendingCountChange
+  const actionInFlightRef = useRef(false)
+  const listRequestSeqRef = useRef(0)
 
-  const refresh = useCallback(async () => {
-    if (!orgStatus?.connected) return
-    setBusy(true)
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+      listRequestSeqRef.current += 1
+    }
+  }, [])
+
+  const busy = actionBusy || refreshBusy
+
+  const reloadRecords = useCallback(async (filterOverride?: '' | CloudProjectPublicationStateClient) => {
+    const filter = filterOverride ?? stateFilterRef.current
+    const seq = ++listRequestSeqRef.current
+    const badgePromise = filter && onPendingCountChangeRef.current
+      ? actions.listPublications(undefined).catch(() => null)
+      : null
+    const list = await actions.listPublications(filter ? { state: filter } : undefined)
+    const allList = badgePromise ? await badgePromise : list
+    if (!mountedRef.current || seq !== listRequestSeqRef.current) return
+    setRecords(list)
+    if (allList !== null) {
+      onPendingCountChangeRef.current?.(countPendingProjectPublications(allList))
+    }
+  }, [actions])
+
+  const refresh = useCallback(async (filterOverride?: '' | CloudProjectPublicationStateClient) => {
+    if (!orgStatus?.connected || actionInFlightRef.current) return
+    const seq = listRequestSeqRef.current + 1
+    setRefreshBusy(true)
     setErrorMsg(null)
     try {
-      await reloadRecords()
+      await reloadRecords(filterOverride)
     } catch (error) {
-      setErrorMsg(error instanceof Error ? error.message : t('cloudActionError'))
+      if (mountedRef.current && seq === listRequestSeqRef.current) {
+        setErrorMsg(extractActionErrorMessage(error, t('cloudActionError')))
+      }
     } finally {
-      setBusy(false)
+      if (mountedRef.current && seq === listRequestSeqRef.current) {
+        setRefreshBusy(false)
+      }
     }
   }, [orgStatus?.connected, reloadRecords, t])
 
   useEffect(() => {
     if (orgStatus?.connected) {
-      void refresh()
+      void refresh(stateFilter)
+      return
     }
-  }, [orgStatus?.connected, refresh])
+    listRequestSeqRef.current += 1
+    setRecords([])
+    setRefreshBusy(false)
+  }, [orgStatus?.connected, stateFilter, refresh])
 
-  const runInboxAction = async (work: () => Promise<void>) => {
-    setBusy(true)
+  const runInboxAction = async (
+    work: (setStage: (next: InboxActionStage) => void) => Promise<void>,
+  ) => {
+    if (actionInFlightRef.current) return
+    actionInFlightRef.current = true
+    listRequestSeqRef.current += 1
+    setRefreshBusy(false)
+    setActionBusy(true)
     setErrorMsg(null)
     setNotice(null)
+    let stage: InboxActionStage = 'prepare'
     let actionSucceeded = false
     try {
-      await work()
+      await work((next) => { stage = next })
       actionSucceeded = true
       await reloadRecords()
     } catch (error) {
-      const primaryMessage = error instanceof Error && error.message.trim() !== ''
-        ? error.message
-        : t('cloudActionError')
-      if (!actionSucceeded && !isLocalNonReloadError(error)) {
+      const primaryMessage = extractActionErrorMessage(error, t('cloudActionError'))
+      if (!actionSucceeded && shouldReloadAfterActionError(stage, error)) {
         try {
           await reloadRecords()
         } catch (_reloadError) {
           // Preserve the primary actionable error if the follow-up inbox refresh also fails.
         }
       }
-      setErrorMsg(primaryMessage)
+      if (mountedRef.current) {
+        setErrorMsg(primaryMessage)
+      }
     } finally {
-      setBusy(false)
+      actionInFlightRef.current = false
+      if (mountedRef.current) {
+        setActionBusy(false)
+      }
     }
   }
 
   const decideViaBroker = (publicationId: string, decision: 'approve' | 'reject', dispatchAfterApprove: boolean) =>
-    runInboxAction(async () => {
+    runInboxAction(async (setStage) => {
+      setStage('prepare')
       const ctx = await actions.prepareBroker({ publicationId, action: decision })
       const { record } = ctx
       const body: Record<string, unknown> = {
@@ -264,6 +391,7 @@ export function CloudProjectPublicationInboxSection({
           signatureBase64: ctx.actionProof.signatureBase64,
         },
       }
+      setStage('mutation')
       const res = await broker.confirmProjectPublication({
         endpointUrl: ctx.endpointUrl,
         caCertPem: ctx.caCertPem,
@@ -279,25 +407,32 @@ export function CloudProjectPublicationInboxSection({
       if (res.statusCode !== 200) {
         throw parseBrokerError(t('cloudActionError'), res.statusCode, res.body)
       }
+      setStage('post_commit')
       if (decision === 'approve' && dispatchAfterApprove) {
         const dispatched = await actions.dispatchPublication(publicationId)
-        setNotice(`${t('cloudProjPubDispatchResult')} ${t(stateLocaleKey(dispatched.record.state))}`)
-      } else {
+        if (mountedRef.current) {
+          setNotice(`${t('cloudProjPubDispatchResult')} ${t(stateLocaleKey(dispatched.record.state))}`)
+        }
+      } else if (mountedRef.current) {
         setNotice(decision === 'approve' ? t('cloudProjPubApprovedNotice') : t('cloudProjPubRejectedNotice'))
       }
     })
 
   const dispatchExisting = (publicationId: string) =>
-    runInboxAction(async () => {
+    runInboxAction(async (setStage) => {
+      setStage('mutation')
       const dispatched = await actions.dispatchPublication(publicationId)
-      setNotice(`${t('cloudProjPubDispatchResult')} ${t(stateLocaleKey(dispatched.record.state))}`)
+      if (mountedRef.current) {
+        setNotice(`${t('cloudProjPubDispatchResult')} ${t(stateLocaleKey(dispatched.record.state))}`)
+      }
     })
 
   const reconcileViaBroker = (
     publicationId: string,
     outcome: 'confirmed_sent' | 'confirmed_not_sent_retry' | 'confirmed_not_sent_cancel',
   ) =>
-    runInboxAction(async () => {
+    runInboxAction(async (setStage) => {
+      setStage('prepare')
       const reason = reasonByPub[publicationId]?.trim() || t('cloudProjPubReconcileDefaultReason')
       const platformMessageId = msgIdByPub[publicationId]?.trim()
       const ctx = await actions.prepareBroker({
@@ -322,6 +457,7 @@ export function CloudProjectPublicationInboxSection({
           signatureBase64: ctx.actionProof.signatureBase64,
         },
       }
+      setStage('mutation')
       const res = await broker.confirmProjectPublication({
         endpointUrl: ctx.endpointUrl,
         caCertPem: ctx.caCertPem,
@@ -334,7 +470,10 @@ export function CloudProjectPublicationInboxSection({
       if (res.statusCode !== 200) {
         throw parseBrokerError(t('cloudActionError'), res.statusCode, res.body)
       }
-      setNotice(t('cloudProjPubReconciledNotice'))
+      setStage('post_commit')
+      if (mountedRef.current) {
+        setNotice(t('cloudProjPubReconciledNotice'))
+      }
     })
 
   if (!orgStatus?.connected) {
@@ -376,7 +515,11 @@ export function CloudProjectPublicationInboxSection({
         <span>{t('cloudProjPubFilterLabel')}</span>
         <select
           value={stateFilter}
-          onChange={(e) => { setStateFilter(e.target.value as '' | CloudProjectPublicationStateClient) }}
+          disabled={actionBusy}
+          onChange={(e) => {
+            if (actionInFlightRef.current) return
+            setStateFilter(e.target.value as '' | CloudProjectPublicationStateClient)
+          }}
           data-testid="cloud-project-pub-filter"
         >
           <option value="">{t('cloudInboxFilterAll')}</option>
