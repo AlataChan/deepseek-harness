@@ -326,7 +326,8 @@ export async function apply(ctx: Context, rawConfig: IngressPluginRawConfig,
     closing = releaseAfterQuiescence(async () => {
       const registrationErrors: unknown[] = []
       try { cancelReady?.() } catch (error) { registrationErrors.push(error) }
-      const work: Promise<unknown>[] = [...connecting.values()]
+      const pendingConnects = [...connecting.values()]
+      const work: Promise<unknown>[] = []
       for (const routeServer of routeIpcServers) work.push(routeServer.close())
       if (transport) work.push(transport.close())
       if (cloudDingTalkTransport) work.push(cloudDingTalkTransport.close())
@@ -336,9 +337,16 @@ export async function apply(ctx: Context, rawConfig: IngressPluginRawConfig,
       if (ingress) work.push(ingress.close())
       if (pump) work.push(pump)
       if (noticePump) work.push(noticePump)
+      const connectResults = await Promise.allSettled(pendingConnects)
       const results = await Promise.allSettled(work)
       const clientResults = await Promise.allSettled(Array.from(clients, client => client.close()))
       const errors: unknown[] = [...registrationErrors]
+      for (const result of connectResults) {
+        if (result.status === 'rejected' && result.reason instanceof AggregateError
+          && result.reason.message === 'Tenant connection cleanup failed') {
+          errors.push(result.reason)
+        }
+      }
       for (const result of [...results, ...clientResults]) if (result.status === 'rejected') errors.push(result.reason)
       if (errors.length === 1) {
         const primary = errors[0]
