@@ -762,7 +762,46 @@ try {
   } catch (e) { daveManagerRejected = e?.code === 'NOT_DESIGNATED_MANAGER' && e?.statusCode === 403; }
   if (!daveManagerRejected) throw new Error('Live :8444 did not reject undesignated Feishu member Dave with NOT_DESIGNATED_MANAGER');
 
-  // Bob approves via proof-only Ed25519 signature (zero Authorization header!).
+  // Astra Blocker 1 live check: failed approval while Eve is in live group -> approval_suspended (NO approval committed,
+  // dispatch fails closed with 409 and 0 group sends)!
+  await writeFile(MEMBERS_PATH, JSON.stringify(['ou_inst_alice', 'ou_inst_bob', 'ou_inst_dave', 'ou_inst_eve']), 'utf8');
+  const bobFailChallenge = await client.issueProjectPublicationChallenge(bob.token, {
+    publicationId: pubArt.record.publicationId, action: 'approve',
+    expectedTaskId: pubArt.record.taskId, expectedRevisionId: pubArt.record.revisionId,
+    expectedDestinationChatId: GRP_CHAT, expectedBindingDigest: pubArt.record.bindingDigest,
+    expectedSummarySha256: pubArt.record.summarySha256,
+    expectedArtifactId: artV1.artifactId, expectedArtifactVersion: artV1.version, expectedArtifactSha256: artV1.sha256,
+  });
+  let failedApprovalSuspended = false;
+  try {
+    await client.decideProjectPublication(undefined, {
+      publicationId: pubArt.record.publicationId, decision: 'approve',
+      expectedTaskId: pubArt.record.taskId, expectedRevisionId: pubArt.record.revisionId,
+      expectedDestinationChatId: GRP_CHAT, expectedBindingDigest: pubArt.record.bindingDigest,
+      expectedArtifactId: artV1.artifactId, expectedArtifactVersion: artV1.version, expectedArtifactSha256: artV1.sha256,
+      actionProof: {
+        challengeId: bobFailChallenge.challengeId,
+        deviceId: bobFailChallenge.deviceId,
+        signatureBase64: signDeviceProof(bob.privateKeyPem, bobFailChallenge.proofPayload),
+      },
+    });
+  } catch (e) { failedApprovalSuspended = e?.statusCode === 403; }
+  if (!failedApprovalSuspended) throw new Error('Expected failed approval while Eve is in live group to reject with 403');
+  const pubAfterFailedApprove = await client.getProjectPublication(bob.token, pubArt.record.publicationId);
+  if (pubAfterFailedApprove.state !== 'approval_suspended' || pubAfterFailedApprove.decidedByPersonKey !== null || pubAfterFailedApprove.approval !== null) {
+    throw new Error('Failed approval did not remain unapproved approval_suspended: ' + JSON.stringify(pubAfterFailedApprove));
+  }
+  await writeFile(MEMBERS_PATH, JSON.stringify(['ou_inst_alice', 'ou_inst_bob', 'ou_inst_dave']), 'utf8');
+  let unapprovedDispatchBlocked = false;
+  try {
+    await client.dispatchProjectPublication(bob.token, pubArt.record.publicationId);
+  } catch (e) { unapprovedDispatchBlocked = e?.code === 'INVALID_STATE_TRANSITION' && e?.statusCode === 409; }
+  if (!unapprovedDispatchBlocked) throw new Error('Dispatch on unapproved approval_suspended record did not fail closed with 409');
+  if ((await readOutboundLog()).filter(m => m.chatId === GRP_CHAT).length !== 0) {
+    throw new Error('Outbound group message sent without durable manager approval!');
+  }
+
+  // Bob approves via proof-only Ed25519 signature (zero Authorization header!) once clean membership is restored.
   const bobChallenge = await client.issueProjectPublicationChallenge(bob.token, {
     publicationId: pubArt.record.publicationId, action: 'approve',
     expectedTaskId: pubArt.record.taskId, expectedRevisionId: pubArt.record.revisionId,
@@ -791,13 +830,55 @@ try {
     throw new Error('Outbound group message sent despite ungranted Eve in live group!');
   }
 
-  // Restore clean narrow group -> Desktop dispatch lands in local Feishu fixture log!
-  await writeFile(MEMBERS_PATH, JSON.stringify(['ou_inst_alice', 'ou_inst_bob', 'ou_inst_dave']), 'utf8');
+  // Astra Blocker 2 live check: removing individually authorized Dave from live group MUST suspend with AUDIENCE_CHANGED!
+  await writeFile(MEMBERS_PATH, JSON.stringify(['ou_inst_alice', 'ou_inst_bob']), 'utf8');
+  const suspendedRemovedDave = await client.dispatchProjectPublication(bob.token, pubArt.record.publicationId);
+  if (suspendedRemovedDave.record.state !== 'suspended' || suspendedRemovedDave.record.denialCode !== 'AUDIENCE_CHANGED') {
+    throw new Error('Expected suspended AUDIENCE_CHANGED when authorized Dave left: ' + JSON.stringify(suspendedRemovedDave.record));
+  }
+  if ((await readOutboundLog()).filter(m => m.chatId === GRP_CHAT).length !== 0) {
+    throw new Error('Outbound group message sent despite authorized member removal!');
+  }
+
+  // Restore exact approved member set in DIFFERENT ORDER -> Desktop dispatch lands in local Feishu fixture log!
+  await writeFile(MEMBERS_PATH, JSON.stringify(['ou_inst_dave', 'ou_inst_bob', 'ou_inst_alice']), 'utf8');
   const sentDesktop = await client.dispatchProjectPublication(bob.token, pubArt.record.publicationId);
   if (sentDesktop.record.state !== 'sent') throw new Error('Live Desktop dispatch failed: ' + sentDesktop.record.state);
   const groupMsgs1 = (await readOutboundLog()).filter(m => m.chatId === GRP_CHAT && m.msgType === 'text');
   if (groupMsgs1.length !== 1 || !groupMsgs1[0].text.includes('installed-river-brief.md')) {
     throw new Error('Expected published artifact text in local Feishu fixture log: ' + JSON.stringify(groupMsgs1));
+  }
+
+  // Astra Blocker 3 live check: Dave reads chunk 1 of approved artV1 -> immediately remove Dave from live group
+  // (inside 60s cache window!) -> chunk 2 MUST fail with 403 ACCESS_DENIED while Alice still reads cleanly!
+  const daveInstChunk1 = await client.readCloudArtifactChunk(dave.token, {
+    taskId: aliceTask.taskId, artifactId: artV1.artifactId, version: artV1.version, expectedSha256: artV1.sha256, offset: 0, length: 8,
+  });
+  if (Buffer.from(daveInstChunk1.dataBase64, 'base64').length !== 8) {
+    throw new Error('Expected 8 bytes on Dave installed chunk 1');
+  }
+  await writeFile(MEMBERS_PATH, JSON.stringify(['ou_inst_alice', 'ou_inst_bob']), 'utf8');
+  let removedDaveChunkDenied = false;
+  try {
+    await client.readCloudArtifactChunk(dave.token, {
+      taskId: aliceTask.taskId, artifactId: artV1.artifactId, version: artV1.version, expectedSha256: artV1.sha256, offset: 8, length: 8,
+    });
+  } catch (e) { removedDaveChunkDenied = e?.code === 'ACCESS_DENIED' && e?.statusCode === 403; }
+  if (!removedDaveChunkDenied) {
+    throw new Error('Removed group member Dave still downloaded chunk 2 within cache window on installed ARM64!');
+  }
+  const aliceOwnerChunk = await client.readCloudArtifactChunk(alice.token, {
+    taskId: aliceTask.taskId, artifactId: artV1.artifactId, version: artV1.version, expectedSha256: artV1.sha256, offset: 0, length: 8,
+  });
+  if (Buffer.from(aliceOwnerChunk.dataBase64, 'base64').length !== 8) {
+    throw new Error('Private owner Alice chunk download failed');
+  }
+  await writeFile(MEMBERS_PATH, JSON.stringify(['ou_inst_alice', 'ou_inst_bob', 'ou_inst_dave']), 'utf8');
+  const daveInstChunk2 = await client.readCloudArtifactChunk(dave.token, {
+    taskId: aliceTask.taskId, artifactId: artV1.artifactId, version: artV1.version, expectedSha256: artV1.sha256, offset: 8, length: 8,
+  });
+  if (Buffer.from(daveInstChunk2.dataBase64, 'base64').length !== 8) {
+    throw new Error('Restored group member Dave chunk 2 failed');
   }
 
   // 7. F1 Feishu Card confirmation path on LIVE installed systemd services!
@@ -872,6 +953,10 @@ try {
     carolRejected,
     daveManagerRejected,
     eveSuspended: suspendedEve.record.state === 'suspended',
+    failedApprovalSuspended,
+    unapprovedDispatchBlocked,
+    removedDaveSuspendedAudienceChanged: suspendedRemovedDave.record.state === 'suspended' && suspendedRemovedDave.record.denialCode === 'AUDIENCE_CHANGED',
+    removedDaveChunkDenied,
     daveProjectedClean: true,
     eveBlockedNarrow: true,
   }));

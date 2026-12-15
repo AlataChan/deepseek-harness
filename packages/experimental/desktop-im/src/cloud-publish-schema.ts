@@ -1415,6 +1415,7 @@ export type CloudArtifactImportResult = z.infer<typeof cloudArtifactImportResult
 /** Durable lifecycle state of a project-owner private-to-group publication request. */
 export const cloudProjectPublicationStateClientSchema = z.enum([
   'pending_approval',
+  'approval_suspended',
   'approved_queued',
   'rejected',
   'expired',
@@ -1437,6 +1438,27 @@ export const cloudProjectPublicationApproverClientSchema = z.object({
   family: z.enum(['open_id', 'user_id', 'union_id']),
   value: z.string().min(1),
   resolvedMemberId: z.string().min(1).nullable(),
+}).strict()
+
+/** Browser-safe durable affirmative manager approval metadata attached once approval succeeds. */
+export const cloudProjectPublicationApprovalClientSchema = z.object({
+  decision: z.literal('approve'),
+  bindingDigest: z.string().regex(/^[0-9a-f]{64}$/),
+  taskId: z.string().min(1),
+  revisionId: z.string().min(1),
+  destinationChatId: z.string().min(1),
+  destinationRouteId: z.string().min(1),
+  payloadKind: z.enum(['text_summary', 'artifact_version']),
+  summarySha256: z.string().regex(/^[0-9a-f]{64}$/),
+  artifactId: z.uuid().nullable(),
+  artifactVersion: z.number().int().positive().nullable(),
+  artifactSha256: z.string().regex(/^[0-9a-f]{64}$/).nullable(),
+  approvedByMemberId: z.string().min(1),
+  approvedByPersonKey: z.string().min(1),
+  surface: z.enum(['desktop_broker', 'feishu_card']),
+  approvedAt: z.string(),
+  approvedAudienceMemberKeys: z.array(z.string().min(1)).min(1),
+  approvedAudienceDigest: z.string().regex(/^[0-9a-f]{64}$/),
 }).strict()
 
 /** Browser-safe durable project-owner publication record displayed in the separate project publication inbox. */
@@ -1477,6 +1499,7 @@ export const cloudProjectPublicationRecordClientSchema = z.object({
   decidedByPersonKey: z.string().min(1).nullable(),
   decisionSurface: z.enum(['desktop_broker', 'feishu_card']).nullable(),
   decisionReason: z.string().nullable(),
+  approval: cloudProjectPublicationApprovalClientSchema.nullable().optional(),
   feishuCard: z.object({
     chatId: z.string().min(1),
     openMessageId: z.string().min(1),

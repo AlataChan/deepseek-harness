@@ -42,6 +42,7 @@ export interface CloudProjectPublicationInboxActions {
 function stateLocaleKey(state: CloudProjectPublicationStateClient): ImLocaleKey {
   switch (state) {
     case 'pending_approval': return 'cloudProjPubStatePending'
+    case 'approval_suspended': return 'cloudProjPubStateApprovalSuspended'
     case 'approved_queued': return 'cloudProjPubStateApproved'
     case 'rejected': return 'cloudProjPubStateRejected'
     case 'expired': return 'cloudProjPubStateExpired'
@@ -122,7 +123,9 @@ export function CloudProjectPublicationInboxSection({
     try {
       const list = await actions.listPublications(stateFilter ? { state: stateFilter } : undefined)
       setRecords(list)
-      onPendingCountChange?.(list.filter(item => item.state === 'pending_approval' || item.state === 'uncertain').length)
+      onPendingCountChange?.(
+        list.filter(item => item.state === 'pending_approval' || item.state === 'approval_suspended' || item.state === 'uncertain').length,
+      )
     } catch (error) {
       setErrorMsg(error instanceof Error ? error.message : t('cloudActionError'))
     } finally {
@@ -311,6 +314,7 @@ export function CloudProjectPublicationInboxSection({
         >
           <option value="">{t('cloudInboxFilterAll')}</option>
           <option value="pending_approval">{t('cloudProjPubStatePending')}</option>
+          <option value="approval_suspended">{t('cloudProjPubStateApprovalSuspended')}</option>
           <option value="approved_queued">{t('cloudProjPubStateApproved')}</option>
           <option value="sent">{t('cloudProjPubStateSent')}</option>
           <option value="uncertain">{t('cloudProjPubStateUncertain')}</option>
@@ -346,7 +350,7 @@ export function CloudProjectPublicationInboxSection({
                   </div>
                 )}
 
-                {canDecide && (rec.state === 'pending_approval' || rec.state === 'uncertain') && (
+                {canDecide && (rec.state === 'pending_approval' || rec.state === 'approval_suspended' || rec.state === 'uncertain') && (
                   <label className={css.field}>
                     <span>{t('cloudInboxDecisionReason')}</span>
                     <input
@@ -362,7 +366,7 @@ export function CloudProjectPublicationInboxSection({
                   </label>
                 )}
 
-                {canDecide && rec.state === 'pending_approval' && (
+                {canDecide && (rec.state === 'pending_approval' || rec.state === 'approval_suspended') && (
                   <div className={css.actions}>
                     <button
                       type="button"
@@ -394,7 +398,10 @@ export function CloudProjectPublicationInboxSection({
                   </div>
                 )}
 
-                {(rec.state === 'approved_queued' || rec.state === 'suspended') && (
+                {(rec.state === 'approved_queued' || rec.state === 'suspended')
+                  && rec.decidedAt !== null
+                  && rec.decidedByPersonKey !== null
+                  && rec.approval !== null && (
                   <div className={css.actions}>
                     <button
                       type="button"

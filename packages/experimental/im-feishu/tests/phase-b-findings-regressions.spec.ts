@@ -63,11 +63,14 @@ import {
   TenantReceiptStorage,
   TenantRuntimeService,
   buildAttachmentChunks,
+  canonicalizeGroupAudienceMembers,
   cloudArtifactsDomainSpec,
   cloudDeploymentDomainSpec,
   cloudProjectPublicationsDomainSpec,
+  computeApprovedAudienceDigest,
   createLinuxCapabilityInventory,
   deriveCloudReleaseFromLocalAuthoring,
+  downloadAndImportCloudArtifact,
   encodeIngressDeliveryKey,
   encodeOperatorBindingKey,
   generateDeviceKeyPair,
@@ -92,6 +95,7 @@ import {
   type VerifiedPerson,
 } from '../src/index.ts'
 import { IpcSecondWriterRefusedError } from '../src/ipc.ts'
+import { FeishuAmbiguousTimeoutError } from '../src/feishu-outbound.ts'
 import type { TenantDeliveryClient } from '../src/ingress.ts'
 import * as ingressPlugin from '../src/ingress-plugin.ts'
 import * as runtimePlugin from '../src/runtime-plugin.ts'
@@ -397,12 +401,18 @@ async function createDomainHarness(options?: { readonly audienceScope?: 'narrow'
   )
   const addr = await server.listen()
   const endpointUrl = `https://${addr.host}:${addr.port}`
+  let activeCtx = ctx
+  let activeSqlite = sqlite
+  let activeUnreg = unreg
+  let activeFacility = facility
+  let activeServer = server
+
   cleanups.push(async () => {
-    await server.close().catch(() => undefined)
-    await facility.closeAll().catch(() => undefined)
-    await sqlite.close().catch(() => undefined)
-    unreg()
-    await ctx.fiber.dispose().catch(() => undefined)
+    await activeServer.close().catch(() => undefined)
+    await activeFacility.closeAll().catch(() => undefined)
+    await activeSqlite.close().catch(() => undefined)
+    activeUnreg()
+    await activeCtx.fiber.dispose().catch(() => undefined)
   })
 
   const client = new RemoteResidentAdminClient({ endpointUrl, caCertPem: cert.certPem, serverCertSha256: cert.sha256 })
@@ -596,10 +606,95 @@ async function createDomainHarness(options?: { readonly audienceScope?: 'narrow'
     }
   }
 
+  const reopenFromDisk = async (reopenOpts?: {
+    readonly runStartupRecovery?: boolean | undefined
+    readonly senderOverride?: Parameters<CloudProjectPublicationService['attachOutboundSender']>[0]
+  }) => {
+    await activeServer.close()
+    await activeFacility.closeAll()
+    await activeSqlite.close()
+    activeUnreg()
+    await activeCtx.fiber.dispose()
+
+    const nextCtx = new Context()
+    await nextCtx.plugin(Storage)
+    const nextSqlite = new SqliteStorageBackend({ path: join(stateDir, 'findings.sqlite'), journalMode: 'wal' })
+    const nextUnreg = nextCtx.storage.backend.register('sqlite:findings', nextSqlite)
+    const nextFacility = new DomainFacility(nextCtx, { backend: 'sqlite:findings', routes: {} })
+    const nextDeployDomain = await nextFacility.open(cloudDeploymentDomainSpec)
+    const nextArtifactDomain = await nextFacility.open(cloudArtifactsDomainSpec)
+    const nextPubDomain = await nextFacility.open(cloudProjectPublicationsDomainSpec)
+    const nextStore = await CloudDeploymentStore.open({
+      domain: nextDeployDomain,
+      stateDirectory: stateDir,
+      publishRoot,
+      adminRegisterPath: registerPath,
+      organizationName: 'Phase B Findings Org',
+      getInventory: () => inventory,
+      initialSeed: { projectCode: 'proj-f', ingressEnabled: true },
+      now: () => now().getTime(),
+      ingressCoordinator: {
+        prepareRoute: async cmd => ({ prepared: true, generation: cmd.generation }),
+        commitRoute: async cmd => ({ committed: true, activeGeneration: cmd.generation }),
+        inspectRequest: async () => ({ prepared: false, committed: false }),
+        inspectListenerStatus: async () => ({
+          configuredAppId: APP_ID,
+          botOpenId: BOT_OPEN_ID,
+          websocketState: 'connected',
+          listenerState: 'active',
+          activeIngressEnabled: true,
+          activeGroupRouteChatId: null,
+          releasedApps: {},
+        }),
+        activateParticipantDmBinding: async cmd => ({ status: 'activated', bindingKey: `${cmd.appId}:${cmd.dmChatId}:${cmd.senderId}` }),
+        revokeParticipantDmBinding: async () => ({ revoked: true }),
+      },
+    })
+    const nextArtifactStore = new CloudArtifactStore(nextArtifactDomain, publishRoot, { now })
+    const nextPubService = new CloudProjectPublicationService(nextPubDomain, nextStore, nextArtifactStore, undefined, { now })
+    if (reopenOpts?.runStartupRecovery === true) {
+      await nextPubService.recoverInterruptedDispatches()
+    }
+    nextPubService.attachOutboundSender(reopenOpts?.senderOverride ?? {
+      sendApprovedPublication: async (params) => {
+        dispatchedSends.push({ chatId: params.destinationChatId, text: params.text, idempotencyKey: params.idempotencyKey })
+        return { kind: 'sent', platformMessageId: `om_pub_sent_${dispatchedSends.length}` }
+      },
+    })
+    const nextServer = new ResidentAdminTlsServer(
+      { host: '127.0.0.1', port: 0, certPath: cert.certPath, keyPath: cert.keyPath },
+      nextStore,
+      () => now().getTime(),
+      undefined,
+      nextPubService,
+    )
+    const nextAddr = await nextServer.listen()
+    const nextClient = new RemoteResidentAdminClient({
+      endpointUrl: `https://${nextAddr.host}:${nextAddr.port}`,
+      caCertPem: cert.certPem,
+      serverCertSha256: cert.sha256,
+    })
+
+    activeCtx = nextCtx
+    activeSqlite = nextSqlite
+    activeUnreg = nextUnreg
+    activeFacility = nextFacility
+    activeServer = nextServer
+
+    return {
+      store: nextStore,
+      artifactStore: nextArtifactStore,
+      pubDomain: nextPubDomain,
+      pubService: nextPubService,
+      client: nextClient,
+    }
+  }
+
   return {
     root,
     store,
     artifactStore,
+    pubDomain,
     pubService,
     client,
     adminSessionToken,
@@ -620,6 +715,7 @@ async function createDomainHarness(options?: { readonly audienceScope?: 'narrow'
     setClock: (next: Date) => { currentNow = next },
     setGroupMembers,
     signDecision,
+    reopenFromDisk,
   }
 }
 
@@ -3475,4 +3571,859 @@ describe('Phase B Findings F1-F7 Defensive Regressions', () => {
       await rm(root, { recursive: true, force: true })
     }
   }, 30_000)
+
+  it('A1: requires durable affirmative manager approval before dispatch, isolates pre-approval suspension across restart and legacy records, and preserves signed & Feishu card flows', async () => {
+    const h = await createDomainHarness({ audienceScope: 'narrow' })
+    const baseTime = new Date('2026-12-14T10:00:00.000Z')
+    const nowTime = baseTime
+    h.setClock(nowTime)
+
+    let liveAudience: { readonly complete: boolean; readonly members: readonly VerifiedPerson[] } = {
+      complete: true,
+      members: [ALICE, BOB_MANAGER, DAVE_PEER],
+    }
+    const attachRefresher = (svc: CloudProjectPublicationService) => {
+      svc.attachAudienceRefresher({
+        refreshGroupObservation: async () => ({
+          complete: liveAudience.complete,
+          members: liveAudience.members.map(personKey),
+          observedAt: nowTime.toISOString(),
+        }),
+      })
+    }
+    attachRefresher(h.pubService)
+
+    // Seed completed private task + immutable artifact v1.
+    const dk = 'dk-a1-task'
+    await seedSettledPrivateTask(h.artifactStore, {
+      taskId: 'task-a1',
+      deliveryKey: dk,
+      tenantId: 'tenant-f',
+      projectCode: 'proj-f',
+      employeeId: 'emp-findings-1',
+      revisionId: h.revisionId,
+      generation: 1,
+      snapshotVersion: 'v1',
+      title: 'Private A1 Task',
+      ownerPersonKey: personKey(ALICE),
+      ownerMemberId: h.alice.memberId,
+      deliveryMessageId: 'om_a1_dm',
+      deliveryDestination: 'oc_dm_alice',
+      resultText: 'Private A1 result.',
+      sourceRefs: ['guidelines.md'],
+    })
+    const art = await h.artifactStore.sealArtifactVersion({
+      tenantId: 'tenant-f',
+      projectCode: 'proj-f',
+      taskId: 'task-a1',
+      deliveryKey: dk,
+      employeeId: 'emp-findings-1',
+      revisionId: h.revisionId,
+      generation: 1,
+      snapshotVersion: 'v1',
+      kind: 'report',
+      title: 'A1 River Report',
+      fileName: 'a1-report.md',
+      mimeType: 'text/markdown',
+      content: Buffer.from('# A1 River Report\nApproved content.\n', 'utf8'),
+      ownerPersonKey: personKey(ALICE),
+      ownerMemberId: h.alice.memberId,
+      originAudience: 'private',
+      boundGroupChatId: null,
+      sourceRefs: ['guidelines.md'],
+    })
+
+    // 1. Pre-approval suspension on Desktop approval when audience is unresolved:
+    //    NEVER commits approval and NEVER allows retry dispatch until designated manager explicitly approves!
+    const pub1Req = await h.client.requestProjectPublication(h.alice.token, {
+      clientRequestId: 'a1-desktop-preapproval-suspend',
+      taskId: 'task-a1',
+      destinationChatId: GROUP_CHAT_ID,
+      payloadKind: 'artifact_version',
+      artifactId: art.artifactId,
+      artifactVersion: art.version,
+    })
+    expect(pub1Req.record.state).toBe('pending_approval')
+    expect(pub1Req.record.approval).toBeNull()
+
+    // Audience becomes unresolved during Bob's approval attempt.
+    liveAudience = { complete: false, members: [] }
+    const failedProof = await h.signDecision(h.bob, pub1Req.record, 'approve')
+    await expect(h.client.decideProjectPublication(undefined, {
+      publicationId: pub1Req.record.publicationId,
+      decision: 'approve',
+      expectedTaskId: pub1Req.record.taskId,
+      expectedRevisionId: pub1Req.record.revisionId,
+      expectedDestinationChatId: pub1Req.record.destinationChatId,
+      expectedBindingDigest: pub1Req.record.bindingDigest,
+      expectedArtifactId: art.artifactId,
+      expectedArtifactVersion: art.version,
+      expectedArtifactSha256: art.sha256,
+      actionProof: failedProof,
+    })).rejects.toMatchObject({ code: 'AUDIENCE_UNRESOLVED', statusCode: 403 })
+
+    const afterFailedApproval = await h.client.getProjectPublication(h.bob.token, pub1Req.record.publicationId)
+    expect(afterFailedApproval.state).toBe('approval_suspended')
+    expect(afterFailedApproval.decidedAt).toBeNull()
+    expect(afterFailedApproval.decidedByMemberId).toBeNull()
+    expect(afterFailedApproval.decidedByPersonKey).toBeNull()
+    expect(afterFailedApproval.decisionSurface).toBeNull()
+    expect(afterFailedApproval.approval).toBeNull()
+
+    // Membership recovers: calling dispatch MUST fail closed (409, 0 sends!) for BOTH Bob and Alice!
+    liveAudience = { complete: true, members: [ALICE, BOB_MANAGER, DAVE_PEER] }
+    await expect(h.client.dispatchProjectPublication(h.bob.token, pub1Req.record.publicationId))
+      .rejects.toMatchObject({ code: 'INVALID_STATE_TRANSITION', statusCode: 409 })
+    await expect(h.client.dispatchProjectPublication(h.alice.token, pub1Req.record.publicationId))
+      .rejects.toMatchObject({ code: 'INVALID_STATE_TRANSITION', statusCode: 409 })
+    expect(h.dispatchedSends).toHaveLength(0)
+
+    // Replaying the failed proof fails closed (PROOF_REPLAYED).
+    await expect(h.client.decideProjectPublication(undefined, {
+      publicationId: pub1Req.record.publicationId,
+      decision: 'approve',
+      expectedTaskId: pub1Req.record.taskId,
+      expectedRevisionId: pub1Req.record.revisionId,
+      expectedDestinationChatId: pub1Req.record.destinationChatId,
+      expectedBindingDigest: pub1Req.record.bindingDigest,
+      expectedArtifactId: art.artifactId,
+      expectedArtifactVersion: art.version,
+      expectedArtifactSha256: art.sha256,
+      actionProof: failedProof,
+    })).rejects.toMatchObject({ code: 'PROOF_REPLAYED', statusCode: 409 })
+
+    // 2. Feishu card pre-approval suspension: failed card click leaves approval_suspended + consumes callback ID;
+    //    subsequent fresh card click by same designated manager approves and dispatches cleanly!
+    const pubCardReq = await h.client.requestProjectPublication(h.alice.token, {
+      clientRequestId: 'a1-card-preapproval-suspend',
+      taskId: 'task-a1',
+      destinationChatId: GROUP_CHAT_ID,
+      payloadKind: 'text_summary',
+      summaryText: 'A1 Feishu card approved text summary citing guidelines.md.',
+    })
+    await h.pubService.bindFeishuApprovalCard({
+      publicationId: pubCardReq.record.publicationId,
+      chatId: 'oc_dm_bob',
+      openMessageId: 'om_a1_card_1',
+    })
+    liveAudience = { complete: false, members: [] }
+    await expect(h.pubService.decideByFeishuCard({
+      callbackEventId: 'cb_a1_fail_1',
+      publicationId: pubCardReq.record.publicationId,
+      actor: BOB_MANAGER,
+      chatId: 'oc_dm_bob',
+      chatKind: 'dm',
+      openMessageId: 'om_a1_card_1',
+      decision: 'approve',
+      expectedTaskId: pubCardReq.record.taskId,
+      expectedRevisionId: pubCardReq.record.revisionId,
+      expectedDestinationChatId: pubCardReq.record.destinationChatId,
+      expectedBindingDigest: pubCardReq.record.bindingDigest,
+    })).rejects.toMatchObject({ code: 'AUDIENCE_UNRESOLVED', statusCode: 403 })
+
+    liveAudience = { complete: true, members: [ALICE, BOB_MANAGER, DAVE_PEER] }
+    await expect(h.pubService.dispatchPublication(pubCardReq.record.publicationId))
+      .rejects.toMatchObject({ code: 'INVALID_STATE_TRANSITION', statusCode: 409 })
+    // Replaying failed card event ID is rejected even after audience recovers!
+    await expect(h.pubService.decideByFeishuCard({
+      callbackEventId: 'cb_a1_fail_1',
+      publicationId: pubCardReq.record.publicationId,
+      actor: BOB_MANAGER,
+      chatId: 'oc_dm_bob',
+      chatKind: 'dm',
+      openMessageId: 'om_a1_card_1',
+      decision: 'approve',
+      expectedTaskId: pubCardReq.record.taskId,
+      expectedRevisionId: pubCardReq.record.revisionId,
+      expectedDestinationChatId: pubCardReq.record.destinationChatId,
+      expectedBindingDigest: pubCardReq.record.bindingDigest,
+    })).rejects.toMatchObject({ code: 'CALLBACK_REPLAYED', statusCode: 409 })
+    expect(h.dispatchedSends).toHaveLength(0)
+
+    // Fresh same-identity card callback succeeds, persists durable approval, and dispatches once!
+    const cardOk = await h.pubService.decideByFeishuCard({
+      callbackEventId: 'cb_a1_ok_2',
+      publicationId: pubCardReq.record.publicationId,
+      actor: BOB_MANAGER,
+      chatId: 'oc_dm_bob',
+      chatKind: 'dm',
+      openMessageId: 'om_a1_card_1',
+      decision: 'approve',
+      expectedTaskId: pubCardReq.record.taskId,
+      expectedRevisionId: pubCardReq.record.revisionId,
+      expectedDestinationChatId: pubCardReq.record.destinationChatId,
+      expectedBindingDigest: pubCardReq.record.bindingDigest,
+      autoDispatch: true,
+    })
+    expect(cardOk.record.state).toBe('sent')
+    expect(cardOk.record.decisionSurface).toBe('feishu_card')
+    expect(cardOk.record.approval?.decision).toBe('approve')
+    expect(cardOk.record.approval?.approvedByPersonKey).toBe(personKey(BOB_MANAGER))
+    expect(cardOk.record.approval?.approvedAudienceMemberKeys).toEqual(
+      canonicalizeGroupAudienceMembers([ALICE, BOB_MANAGER, DAVE_PEER].map(personKey)),
+    )
+    expect(h.dispatchedSends).toHaveLength(1)
+
+    // 3. Seed an approved-but-suspended record (post-approval suspension) PLUS 4 synthetic legacy/corrupt stored records
+    //    in SQLite to test restart separation and legacy loading without inferring approval from status alone!
+    const pubApprovedSuspendedReq = await h.client.requestProjectPublication(h.alice.token, {
+      clientRequestId: 'a1-approved-then-suspended',
+      taskId: 'task-a1',
+      destinationChatId: GROUP_CHAT_ID,
+      payloadKind: 'text_summary',
+      summaryText: 'A1 approved-then-suspended text citing guidelines.md.',
+    })
+    const okProofForSuspend = await h.signDecision(h.bob, pubApprovedSuspendedReq.record, 'approve')
+    const approvedQueued = await h.client.decideProjectPublication(undefined, {
+      publicationId: pubApprovedSuspendedReq.record.publicationId,
+      decision: 'approve',
+      expectedTaskId: pubApprovedSuspendedReq.record.taskId,
+      expectedRevisionId: pubApprovedSuspendedReq.record.revisionId,
+      expectedDestinationChatId: pubApprovedSuspendedReq.record.destinationChatId,
+      expectedBindingDigest: pubApprovedSuspendedReq.record.bindingDigest,
+      expectedSummarySha256: pubApprovedSuspendedReq.record.summarySha256,
+      actionProof: okProofForSuspend,
+    })
+    expect(approvedQueued.record.state).toBe('approved_queued')
+    // Suspend after approval due to unresolved audience.
+    liveAudience = { complete: false, members: [] }
+    const postApprovalSuspended = await h.client.dispatchProjectPublication(h.bob.token, pubApprovedSuspendedReq.record.publicationId)
+    expect(postApprovalSuspended.record.state).toBe('suspended')
+    expect(postApprovalSuspended.record.approval?.decision).toBe('approve')
+
+    // Rejected record (will be mutated in SQLite to state:'approved_queued' without approval to prove status alone never authorizes!).
+    liveAudience = { complete: true, members: [ALICE, BOB_MANAGER, DAVE_PEER] }
+    const pubRejectedReq = await h.client.requestProjectPublication(h.alice.token, {
+      clientRequestId: 'a1-rejected-tampered',
+      taskId: 'task-a1',
+      destinationChatId: GROUP_CHAT_ID,
+      payloadKind: 'text_summary',
+      summaryText: 'A1 rejected summary that must never send.',
+    })
+    const rejectProof = await h.signDecision(h.bob, pubRejectedReq.record, 'reject')
+    const rejected = await h.client.decideProjectPublication(undefined, {
+      publicationId: pubRejectedReq.record.publicationId,
+      decision: 'reject',
+      expectedTaskId: pubRejectedReq.record.taskId,
+      expectedRevisionId: pubRejectedReq.record.revisionId,
+      expectedDestinationChatId: pubRejectedReq.record.destinationChatId,
+      expectedBindingDigest: pubRejectedReq.record.bindingDigest,
+      expectedSummarySha256: pubRejectedReq.record.summarySha256,
+      actionProof: rejectProof,
+    })
+    expect(rejected.record.state).toBe('rejected')
+    expect(rejected.record.approval).toBeNull()
+
+    // Legacy pre-approval suspended record (pre-fix SQLite row: state:'suspended', decidedByPersonKey:null, approval omitted).
+    const pubLegacyPreReq = await h.client.requestProjectPublication(h.alice.token, {
+      clientRequestId: 'a1-legacy-preapproval-suspended',
+      taskId: 'task-a1',
+      destinationChatId: GROUP_CHAT_ID,
+      payloadKind: 'text_summary',
+      summaryText: 'A1 legacy pre-approval suspended row from pre-fix store.',
+    })
+    // Legacy corrupt status-only approved_queued row (state:'approved_queued', decidedByPersonKey:null, approval omitted).
+    const pubCorruptQueuedReq = await h.client.requestProjectPublication(h.alice.token, {
+      clientRequestId: 'a1-corrupt-status-only-queued',
+      taskId: 'task-a1',
+      destinationChatId: GROUP_CHAT_ID,
+      payloadKind: 'text_summary',
+      summaryText: 'A1 corrupt status-only approved_queued row.',
+    })
+    // Genuine legacy v1 approved row (has matching approve audit log, approval omitted — lacks approvedAudienceMemberKeys!).
+    const pubLegacyV1ApprovedReq = await h.client.requestProjectPublication(h.alice.token, {
+      clientRequestId: 'a1-legacy-v1-approved-no-audience',
+      taskId: 'task-a1',
+      destinationChatId: GROUP_CHAT_ID,
+      payloadKind: 'text_summary',
+      summaryText: 'A1 legacy v1 approved row without stored canonical audience.',
+    })
+    const legacyV1Proof = await h.signDecision(h.bob, pubLegacyV1ApprovedReq.record, 'approve')
+    const legacyV1Approved = await h.client.decideProjectPublication(undefined, {
+      publicationId: pubLegacyV1ApprovedReq.record.publicationId,
+      decision: 'approve',
+      expectedTaskId: pubLegacyV1ApprovedReq.record.taskId,
+      expectedRevisionId: pubLegacyV1ApprovedReq.record.revisionId,
+      expectedDestinationChatId: pubLegacyV1ApprovedReq.record.destinationChatId,
+      expectedBindingDigest: pubLegacyV1ApprovedReq.record.bindingDigest,
+      expectedSummarySha256: pubLegacyV1ApprovedReq.record.summarySha256,
+      actionProof: legacyV1Proof,
+    })
+
+    // Write exact legacy/corrupt shapes into SQLite publications table before restarting.
+    const pubTable = h.pubDomain.table('publications')
+    const stripApproval = (rec: CloudProjectPublicationRecord): CloudProjectPublicationRecord => {
+      const { approval: _omitted, ...rest } = rec
+      return rest
+    }
+    await pubTable.put(pubLegacyPreReq.record.publicationId, {
+      ...stripApproval(pubLegacyPreReq.record),
+      state: 'suspended',
+      decidedAt: null,
+      decidedByMemberId: null,
+      decidedByPersonKey: null,
+      decisionSurface: null,
+      denialCode: 'AUDIENCE_UNRESOLVED',
+      lastError: 'Pre-fix failed approval stored as suspended',
+    })
+    await pubTable.put(pubCorruptQueuedReq.record.publicationId, {
+      ...stripApproval(pubCorruptQueuedReq.record),
+      state: 'approved_queued',
+      decidedAt: null,
+      decidedByMemberId: null,
+      decidedByPersonKey: null,
+      decisionSurface: null,
+    })
+    await pubTable.put(rejected.record.publicationId, {
+      ...stripApproval(rejected.record),
+      state: 'approved_queued',
+    })
+    await pubTable.put(legacyV1Approved.record.publicationId, {
+      ...stripApproval(legacyV1Approved.record),
+      state: 'suspended',
+    })
+
+    // 4. Restart #1 WITHOUT startup recovery — prove read/dispatch guards enforce separation immediately on load!
+    const reopened1 = await h.reopenFromDisk({ runStartupRecovery: false })
+    attachRefresher(reopened1.pubService)
+    liveAudience = { complete: true, members: [ALICE, BOB_MANAGER, DAVE_PEER] }
+
+    // Pre-approval suspended (new format) stays approval_suspended and refuses dispatch!
+    expect((await reopened1.client.getProjectPublication(h.bob.token, pub1Req.record.publicationId)).state).toBe('approval_suspended')
+    await expect(reopened1.client.dispatchProjectPublication(h.bob.token, pub1Req.record.publicationId))
+      .rejects.toMatchObject({ code: 'INVALID_STATE_TRANSITION', statusCode: 409 })
+
+    // Legacy pre-approval suspended row presents as approval_suspended and refuses dispatch!
+    expect((await reopened1.client.getProjectPublication(h.bob.token, pubLegacyPreReq.record.publicationId)).state).toBe('approval_suspended')
+    await expect(reopened1.client.dispatchProjectPublication(h.bob.token, pubLegacyPreReq.record.publicationId))
+      .rejects.toMatchObject({ code: 'INVALID_STATE_TRANSITION', statusCode: 409 })
+
+    // Corrupt status-only approved_queued row refuses dispatch!
+    await expect(reopened1.client.dispatchProjectPublication(h.bob.token, pubCorruptQueuedReq.record.publicationId))
+      .rejects.toMatchObject({ code: 'INVALID_STATE_TRANSITION', statusCode: 409 })
+
+    // Tampered rejected row (status mutated to approved_queued, non-null decidedByPersonKey, reject audit) refuses dispatch!
+    await expect(reopened1.client.dispatchProjectPublication(h.bob.token, rejected.record.publicationId))
+      .rejects.toMatchObject({ code: 'INVALID_STATE_TRANSITION', statusCode: 409 })
+
+    // Genuine legacy v1 approved row stays 'suspended' (NOT approval_suspended!) and suspends on missing approved audience!
+    const legacyApprovedView = await reopened1.client.getProjectPublication(h.bob.token, legacyV1Approved.record.publicationId)
+    expect(legacyApprovedView.state).toBe('suspended')
+    const legacyDispatchRes = await reopened1.client.dispatchProjectPublication(h.bob.token, legacyV1Approved.record.publicationId)
+    expect(legacyDispatchRes.record.state).toBe('suspended')
+    expect(legacyDispatchRes.record.denialCode).toBe('AUDIENCE_UNRESOLVED')
+    expect(h.dispatchedSends).toHaveLength(1)
+
+    // 5. Restart #2 WITH recoverInterruptedDispatches(): legacy pre-approval suspended durably normalized to approval_suspended;
+    //    approved-but-suspended remains 'suspended' and dispatches cleanly without re-approval once audience matches!
+    const reopened2 = await h.reopenFromDisk({ runStartupRecovery: true })
+    attachRefresher(reopened2.pubService)
+    expect(reopened2.pubDomain.table('publications').get(pubLegacyPreReq.record.publicationId)?.state).toBe('approval_suspended')
+    expect(reopened2.pubDomain.table('publications').get(pubApprovedSuspendedReq.record.publicationId)?.state).toBe('suspended')
+
+    // Approved-but-suspended cannot be re-decided (already approved), and dispatches once cleanly!
+    await expect(reopened2.client.issueProjectPublicationChallenge(h.bob.token, {
+      publicationId: pubApprovedSuspendedReq.record.publicationId,
+      action: 'approve',
+      expectedTaskId: pubApprovedSuspendedReq.record.taskId,
+      expectedRevisionId: pubApprovedSuspendedReq.record.revisionId,
+      expectedDestinationChatId: pubApprovedSuspendedReq.record.destinationChatId,
+      expectedBindingDigest: pubApprovedSuspendedReq.record.bindingDigest,
+      expectedSummarySha256: pubApprovedSuspendedReq.record.summarySha256,
+    })).rejects.toMatchObject({ code: 'INVALID_STATE_TRANSITION', statusCode: 409 })
+
+    const resumedSent = await reopened2.client.dispatchProjectPublication(h.bob.token, pubApprovedSuspendedReq.record.publicationId)
+    expect(resumedSent.record.state).toBe('sent')
+    expect(h.dispatchedSends).toHaveLength(2)
+
+    // Undesignated requester & host admin STILL cannot authorize pre-approval suspended pub1 after restart.
+    await expect(reopened2.client.issueProjectPublicationChallenge(h.alice.token, {
+      publicationId: pub1Req.record.publicationId,
+      action: 'approve',
+      expectedTaskId: pub1Req.record.taskId,
+      expectedRevisionId: pub1Req.record.revisionId,
+      expectedDestinationChatId: pub1Req.record.destinationChatId,
+      expectedBindingDigest: pub1Req.record.bindingDigest,
+      expectedSummarySha256: pub1Req.record.summarySha256,
+      expectedArtifactId: art.artifactId,
+      expectedArtifactVersion: art.version,
+      expectedArtifactSha256: art.sha256,
+    })).rejects.toMatchObject({ code: 'NOT_DESIGNATED_MANAGER', statusCode: 403 })
+    await expect(reopened2.client.issueProjectPublicationChallenge(h.carol.token, {
+      publicationId: pub1Req.record.publicationId,
+      action: 'approve',
+      expectedTaskId: pub1Req.record.taskId,
+      expectedRevisionId: pub1Req.record.revisionId,
+      expectedDestinationChatId: pub1Req.record.destinationChatId,
+      expectedBindingDigest: pub1Req.record.bindingDigest,
+      expectedSummarySha256: pub1Req.record.summarySha256,
+      expectedArtifactId: art.artifactId,
+      expectedArtifactVersion: art.version,
+      expectedArtifactSha256: art.sha256,
+    })).rejects.toMatchObject({ code: 'NOT_DESIGNATED_MANAGER', statusCode: 403 })
+
+    // Designated manager Bob explicitly approves BOTH pub1 and the legacy pre-approval suspended row -> both succeed!
+    const signOnClient = async (
+      c: RemoteResidentAdminClient,
+      pub: CloudProjectPublicationRecord,
+    ) => {
+      const ch = await c.issueProjectPublicationChallenge(h.bob.token, {
+        publicationId: pub.publicationId,
+        action: 'approve',
+        expectedTaskId: pub.taskId,
+        expectedRevisionId: pub.revisionId,
+        expectedDestinationChatId: pub.destinationChatId,
+        expectedBindingDigest: pub.bindingDigest,
+        expectedSummarySha256: pub.summarySha256,
+        ...(pub.artifactId !== null ? { expectedArtifactId: pub.artifactId } : {}),
+        ...(pub.artifactVersion !== null ? { expectedArtifactVersion: pub.artifactVersion } : {}),
+        ...(pub.artifactSha256 !== null ? { expectedArtifactSha256: pub.artifactSha256 } : {}),
+      })
+      return {
+        challengeId: ch.challengeId,
+        deviceId: ch.deviceId,
+        signatureBase64: signDeviceProof(h.bob.privateKeyPem, ch.proofPayload),
+      }
+    }
+
+    const freshProof1 = await signOnClient(reopened2.client, pub1Req.record)
+    const approved1 = await reopened2.client.decideProjectPublication(undefined, {
+      publicationId: pub1Req.record.publicationId,
+      decision: 'approve',
+      expectedTaskId: pub1Req.record.taskId,
+      expectedRevisionId: pub1Req.record.revisionId,
+      expectedDestinationChatId: pub1Req.record.destinationChatId,
+      expectedBindingDigest: pub1Req.record.bindingDigest,
+      expectedArtifactId: art.artifactId,
+      expectedArtifactVersion: art.version,
+      expectedArtifactSha256: art.sha256,
+      actionProof: freshProof1,
+      autoDispatch: true,
+    })
+    expect(approved1.record.state).toBe('sent')
+    expect(approved1.record.approval?.approvedByMemberId).toBe(h.bob.memberId)
+    expect(approved1.record.approval?.approvedByPersonKey).toBe(personKey(BOB_MANAGER))
+    expect(h.dispatchedSends).toHaveLength(3)
+
+    const freshProofLegacy = await signOnClient(reopened2.client, pubLegacyPreReq.record)
+    const approvedLegacy = await reopened2.client.decideProjectPublication(undefined, {
+      publicationId: pubLegacyPreReq.record.publicationId,
+      decision: 'approve',
+      expectedTaskId: pubLegacyPreReq.record.taskId,
+      expectedRevisionId: pubLegacyPreReq.record.revisionId,
+      expectedDestinationChatId: pubLegacyPreReq.record.destinationChatId,
+      expectedBindingDigest: pubLegacyPreReq.record.bindingDigest,
+      expectedSummarySha256: pubLegacyPreReq.record.summarySha256,
+      actionProof: freshProofLegacy,
+      autoDispatch: true,
+    })
+    expect(approvedLegacy.record.state).toBe('sent')
+    expect(h.dispatchedSends).toHaveLength(4)
+  })
+
+  it('A2: binds approval durably to canonical group audience and suspends on authorized addition, authorized removal, or unresolved audience while allowing same-membership reorder and preserving send idempotency', async () => {
+    // Use project_members scope so Eve IS individually authorized in proj-f (proving even authorized additions suspend!).
+    const h = await createDomainHarness({ audienceScope: 'project_members' })
+    const nowTime = new Date('2026-12-14T11:00:00.000Z')
+    h.setClock(nowTime)
+
+    let liveMode: 'ok' | 'throw' | 'incomplete' = 'ok'
+    let liveMembers: readonly VerifiedPerson[] = [ALICE, BOB_MANAGER, DAVE_PEER]
+    const attachRefresher = (svc: CloudProjectPublicationService) => {
+      svc.attachAudienceRefresher({
+        refreshGroupObservation: async () => {
+          if (liveMode === 'throw') throw new Error('Simulated ingress listChatMembers failure')
+          return {
+            complete: liveMode === 'ok',
+            members: liveMembers.map(personKey),
+            observedAt: nowTime.toISOString(),
+          }
+        },
+      })
+    }
+    attachRefresher(h.pubService)
+
+    const dk = 'dk-a2-task'
+    await seedSettledPrivateTask(h.artifactStore, {
+      taskId: 'task-a2',
+      deliveryKey: dk,
+      tenantId: 'tenant-f',
+      projectCode: 'proj-f',
+      employeeId: 'emp-findings-1',
+      revisionId: h.revisionId,
+      generation: 1,
+      snapshotVersion: 'v1',
+      title: 'Private A2 Task',
+      ownerPersonKey: personKey(ALICE),
+      ownerMemberId: h.alice.memberId,
+      deliveryMessageId: 'om_a2_dm',
+      deliveryDestination: 'oc_dm_alice',
+      resultText: 'Private A2 result.',
+      sourceRefs: ['guidelines.md'],
+    })
+
+    // 1. Approve with [ALICE, BOB_MANAGER, DAVE_PEER] -> canonical audience durably pinned.
+    const pub1Req = await h.client.requestProjectPublication(h.alice.token, {
+      clientRequestId: 'a2-roster-1',
+      taskId: 'task-a2',
+      destinationChatId: GROUP_CHAT_ID,
+      payloadKind: 'text_summary',
+      summaryText: 'A2 group metrics summary citing guidelines.md.',
+    })
+    const proof1 = await h.signDecision(h.bob, pub1Req.record, 'approve')
+    const approved1 = await h.client.decideProjectPublication(undefined, {
+      publicationId: pub1Req.record.publicationId,
+      decision: 'approve',
+      expectedTaskId: pub1Req.record.taskId,
+      expectedRevisionId: pub1Req.record.revisionId,
+      expectedDestinationChatId: pub1Req.record.destinationChatId,
+      expectedBindingDigest: pub1Req.record.bindingDigest,
+      expectedSummarySha256: pub1Req.record.summarySha256,
+      actionProof: proof1,
+    })
+    expect(approved1.record.state).toBe('approved_queued')
+    const expectedCanonical = canonicalizeGroupAudienceMembers([ALICE, BOB_MANAGER, DAVE_PEER].map(personKey))
+    expect(approved1.record.approval?.approvedAudienceMemberKeys).toEqual(expectedCanonical)
+    expect(approved1.record.approval?.approvedAudienceDigest).toBe(computeApprovedAudienceDigest(expectedCanonical))
+
+    // 2. Authorized addition (Eve is an active proj-f member!) MUST suspend with AUDIENCE_CHANGED and 0 sends!
+    liveMembers = [ALICE, BOB_MANAGER, DAVE_PEER, EVE_OUTSIDE_NARROW]
+    const suspAdd = await h.client.dispatchProjectPublication(h.bob.token, pub1Req.record.publicationId)
+    expect(suspAdd.record.state).toBe('suspended')
+    expect(suspAdd.record.denialCode).toBe('AUDIENCE_CHANGED')
+    expect(suspAdd.record.lastError).toMatch(/1 added/i)
+    expect(h.dispatchedSends).toHaveLength(0)
+
+    // 3. Authorized removal (Dave removed!) MUST suspend with AUDIENCE_CHANGED and 0 sends!
+    liveMembers = [ALICE, BOB_MANAGER]
+    const suspRemove = await h.client.dispatchProjectPublication(h.bob.token, pub1Req.record.publicationId)
+    expect(suspRemove.record.state).toBe('suspended')
+    expect(suspRemove.record.denialCode).toBe('AUDIENCE_CHANGED')
+    expect(suspRemove.record.lastError).toMatch(/1 removed/i)
+    expect(h.dispatchedSends).toHaveLength(0)
+
+    // 4. Member swap (same count 3, Dave replaced by authorized Eve!) MUST suspend with AUDIENCE_CHANGED!
+    liveMembers = [ALICE, BOB_MANAGER, EVE_OUTSIDE_NARROW]
+    const suspSwap = await h.client.dispatchProjectPublication(h.bob.token, pub1Req.record.publicationId)
+    expect(suspSwap.record.state).toBe('suspended')
+    expect(suspSwap.record.denialCode).toBe('AUDIENCE_CHANGED')
+    expect(suspSwap.record.lastError).toMatch(/1 added.*1 removed/i)
+    expect(h.dispatchedSends).toHaveLength(0)
+
+    // 5. Unresolved audience (refresher throws / incomplete) MUST suspend with AUDIENCE_UNRESOLVED!
+    liveMode = 'throw'
+    const suspThrow = await h.client.dispatchProjectPublication(h.bob.token, pub1Req.record.publicationId)
+    expect(suspThrow.record.state).toBe('suspended')
+    expect(suspThrow.record.denialCode).toBe('AUDIENCE_UNRESOLVED')
+    liveMode = 'incomplete'
+    liveMembers = [ALICE, BOB_MANAGER, DAVE_PEER]
+    const suspIncomp = await h.client.dispatchProjectPublication(h.bob.token, pub1Req.record.publicationId)
+    expect(suspIncomp.record.state).toBe('suspended')
+    expect(suspIncomp.record.denialCode).toBe('AUDIENCE_UNRESOLVED')
+    expect(h.dispatchedSends).toHaveLength(0)
+
+    // 6. Restart over SQLite, restore EXACT same approved set in DIFFERENT ORDER [DAVE, ALICE, BOB] -> sends ONCE,
+    //    and repeated dispatch preserves send idempotency!
+    const reopened = await h.reopenFromDisk({ runStartupRecovery: true })
+    attachRefresher(reopened.pubService)
+    liveMode = 'ok'
+    liveMembers = [DAVE_PEER, ALICE, BOB_MANAGER]
+    const sentReordered = await reopened.client.dispatchProjectPublication(h.bob.token, pub1Req.record.publicationId)
+    expect(sentReordered.record.state).toBe('sent')
+    expect(h.dispatchedSends).toHaveLength(1)
+    const idempReplay = await reopened.client.dispatchProjectPublication(h.bob.token, pub1Req.record.publicationId)
+    expect(idempReplay.record.state).toBe('sent')
+    expect(idempReplay.record.platformMessageId).toBe(sentReordered.record.platformMessageId)
+    expect(h.dispatchedSends).toHaveLength(1)
+
+    // 7. Uncertain reconciliation retry ALSO compares fresh audience against approved canonical member set!
+    let throwNext = true
+    reopened.pubService.attachOutboundSender({
+      sendApprovedPublication: async (params) => {
+        if (throwNext) {
+          throwNext = false
+          throw new FeishuAmbiguousTimeoutError('Simulated timeout after request left host')
+        }
+        h.dispatchedSends.push({ chatId: params.destinationChatId, text: params.text, idempotencyKey: params.idempotencyKey })
+        return { kind: 'sent', platformMessageId: `om_pub_sent_${h.dispatchedSends.length}` }
+      },
+    })
+    const pub2Req = await reopened.client.requestProjectPublication(h.alice.token, {
+      clientRequestId: 'a2-reconcile-roster-2',
+      taskId: 'task-a2',
+      destinationChatId: GROUP_CHAT_ID,
+      payloadKind: 'text_summary',
+      summaryText: 'A2 uncertain-then-reconcile summary citing guidelines.md.',
+    })
+    const ch2 = await reopened.client.issueProjectPublicationChallenge(h.bob.token, {
+      publicationId: pub2Req.record.publicationId,
+      action: 'approve',
+      expectedTaskId: pub2Req.record.taskId,
+      expectedRevisionId: pub2Req.record.revisionId,
+      expectedDestinationChatId: pub2Req.record.destinationChatId,
+      expectedBindingDigest: pub2Req.record.bindingDigest,
+      expectedSummarySha256: pub2Req.record.summarySha256,
+    })
+    await reopened.client.decideProjectPublication(undefined, {
+      publicationId: pub2Req.record.publicationId,
+      decision: 'approve',
+      expectedTaskId: pub2Req.record.taskId,
+      expectedRevisionId: pub2Req.record.revisionId,
+      expectedDestinationChatId: pub2Req.record.destinationChatId,
+      expectedBindingDigest: pub2Req.record.bindingDigest,
+      expectedSummarySha256: pub2Req.record.summarySha256,
+      actionProof: {
+        challengeId: ch2.challengeId,
+        deviceId: ch2.deviceId,
+        signatureBase64: signDeviceProof(h.bob.privateKeyPem, ch2.proofPayload),
+      },
+    })
+    const unc = await reopened.client.dispatchProjectPublication(h.bob.token, pub2Req.record.publicationId)
+    expect(unc.record.state).toBe('uncertain')
+    const recCh = await reopened.client.issueProjectPublicationChallenge(h.bob.token, {
+      publicationId: pub2Req.record.publicationId,
+      action: 'reconcile',
+      expectedTaskId: pub2Req.record.taskId,
+      expectedRevisionId: pub2Req.record.revisionId,
+      expectedDestinationChatId: pub2Req.record.destinationChatId,
+      expectedBindingDigest: pub2Req.record.bindingDigest,
+      expectedSummarySha256: pub2Req.record.summarySha256,
+      reconcileOutcome: 'confirmed_not_sent_retry',
+    })
+    await reopened.client.reconcileProjectPublication(undefined, {
+      publicationId: pub2Req.record.publicationId,
+      outcome: 'confirmed_not_sent_retry',
+      reason: 'Confirmed absent before retry',
+      expectedTaskId: pub2Req.record.taskId,
+      expectedRevisionId: pub2Req.record.revisionId,
+      expectedDestinationChatId: pub2Req.record.destinationChatId,
+      expectedBindingDigest: pub2Req.record.bindingDigest,
+      actionProof: {
+        challengeId: recCh.challengeId,
+        deviceId: recCh.deviceId,
+        signatureBase64: signDeviceProof(h.bob.privateKeyPem, recCh.proofPayload),
+      },
+    })
+    // Add authorized Eve before reconciled retry -> MUST suspend!
+    liveMembers = [ALICE, BOB_MANAGER, DAVE_PEER, EVE_OUTSIDE_NARROW]
+    const retrySusp = await reopened.client.dispatchProjectPublication(h.bob.token, pub2Req.record.publicationId)
+    expect(retrySusp.record.state).toBe('suspended')
+    expect(retrySusp.record.denialCode).toBe('AUDIENCE_CHANGED')
+    expect(h.dispatchedSends).toHaveLength(1)
+    // Restore exact approved set (reordered) -> retry dispatches once with exact stable idempotencyKey!
+    liveMembers = [BOB_MANAGER, DAVE_PEER, ALICE]
+    const retrySent = await reopened.client.dispatchProjectPublication(h.bob.token, pub2Req.record.publicationId)
+    expect(retrySent.record.state).toBe('sent')
+    expect(h.dispatchedSends).toHaveLength(2)
+    expect(h.dispatchedSends[1]?.idempotencyKey).toBe(pub2Req.record.idempotencyKey)
+  })
+
+  it('A3: refreshes live group audience on every group-exposed artifact chunk read within cache interval, fails closed on removal or lookup failure, and preserves unchanged reader & private owner download/import', async () => {
+    const h = await createDomainHarness({ audienceScope: 'project_members' })
+    let nowTime = new Date('2026-12-14T12:00:00.000Z')
+    h.setClock(nowTime)
+
+    let refreshCalls = 0
+    let liveMode: 'ok' | 'throw' | 'incomplete' = 'ok'
+    let liveMembers: readonly VerifiedPerson[] = [ALICE, BOB_MANAGER, DAVE_PEER]
+    h.pubService.attachAudienceRefresher({
+      refreshGroupObservation: async () => {
+        refreshCalls += 1
+        if (liveMode === 'throw') throw new Error('Simulated ingress refresh outage')
+        return {
+          complete: liveMode === 'ok',
+          members: liveMembers.map(personKey),
+          observedAt: nowTime.toISOString(),
+        }
+      },
+    })
+
+    const dk = 'dk-a3-task'
+    const fullContent = Buffer.from('0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz', 'utf8')
+    await seedSettledPrivateTask(h.artifactStore, {
+      taskId: 'task-a3',
+      deliveryKey: dk,
+      tenantId: 'tenant-f',
+      projectCode: 'proj-f',
+      employeeId: 'emp-findings-1',
+      revisionId: h.revisionId,
+      generation: 1,
+      snapshotVersion: 'v1',
+      title: 'Private A3 Multi-Chunk Artifact Task',
+      ownerPersonKey: personKey(ALICE),
+      ownerMemberId: h.alice.memberId,
+      deliveryMessageId: 'om_a3_dm',
+      deliveryDestination: 'oc_dm_alice',
+      resultText: 'Private A3 result.',
+      sourceRefs: ['guidelines.md'],
+    })
+    const art = await h.artifactStore.sealArtifactVersion({
+      tenantId: 'tenant-f',
+      projectCode: 'proj-f',
+      taskId: 'task-a3',
+      deliveryKey: dk,
+      employeeId: 'emp-findings-1',
+      revisionId: h.revisionId,
+      generation: 1,
+      snapshotVersion: 'v1',
+      kind: 'report',
+      title: 'A3 Chunked Report',
+      fileName: 'a3-chunked.txt',
+      mimeType: 'text/plain',
+      content: fullContent,
+      ownerPersonKey: personKey(ALICE),
+      ownerMemberId: h.alice.memberId,
+      originAudience: 'private',
+      boundGroupChatId: null,
+      sourceRefs: ['guidelines.md'],
+    })
+
+    // Approve & dispatch artifact to group [ALICE, BOB_MANAGER, DAVE_PEER].
+    const pubReq = await h.client.requestProjectPublication(h.alice.token, {
+      clientRequestId: 'a3-chunk-pub',
+      taskId: 'task-a3',
+      destinationChatId: GROUP_CHAT_ID,
+      payloadKind: 'artifact_version',
+      artifactId: art.artifactId,
+      artifactVersion: art.version,
+    })
+    const proof = await h.signDecision(h.bob, pubReq.record, 'approve')
+    const sent = await h.client.decideProjectPublication(undefined, {
+      publicationId: pubReq.record.publicationId,
+      decision: 'approve',
+      expectedTaskId: pubReq.record.taskId,
+      expectedRevisionId: pubReq.record.revisionId,
+      expectedDestinationChatId: pubReq.record.destinationChatId,
+      expectedBindingDigest: pubReq.record.bindingDigest,
+      expectedArtifactId: art.artifactId,
+      expectedArtifactVersion: art.version,
+      expectedArtifactSha256: art.sha256,
+      actionProof: proof,
+      autoDispatch: true,
+    })
+    expect(sent.record.state).toBe('sent')
+
+    // 1. At T+0s: Dave reads chunk 1 (offset 0, length 8) -> invokes refresher & succeeds!
+    const callsBeforeChunk1 = refreshCalls
+    const chunk1 = await h.client.readCloudArtifactChunk(h.dave.token, {
+      taskId: 'task-a3',
+      artifactId: art.artifactId,
+      version: art.version,
+      expectedSha256: art.sha256,
+      offset: 0,
+      length: 8,
+    })
+    expect(refreshCalls).toBe(callsBeforeChunk1 + 1)
+    expect(Buffer.from(chunk1.dataBase64, 'base64').toString('utf8')).toBe('01234567')
+
+    // 2. Ordinary control at T+1s (inside default 60s cache window!): Dave STILL in group ->
+    //    refresher IS invoked again and chunk 2 (offset 8, length 8) succeeds!
+    nowTime = new Date('2026-12-14T12:00:01.000Z')
+    h.setClock(nowTime)
+    const chunk2 = await h.client.readCloudArtifactChunk(h.dave.token, {
+      taskId: 'task-a3',
+      artifactId: art.artifactId,
+      version: art.version,
+      expectedSha256: art.sha256,
+      offset: 8,
+      length: 8,
+    })
+    expect(refreshCalls).toBe(callsBeforeChunk1 + 2)
+    expect(Buffer.from(chunk2.dataBase64, 'base64').toString('utf8')).toBe('89ABCDEF')
+
+    // 3. Remove Dave from live group at T+2s (WELL WITHIN 60s cache window!) while Dave retains project membership:
+    //    chunk 3 MUST refresh immediately and fail closed with 403 ACCESS_DENIED!
+    nowTime = new Date('2026-12-14T12:00:02.000Z')
+    h.setClock(nowTime)
+    liveMembers = [ALICE, BOB_MANAGER]
+    await expect(h.client.readCloudArtifactChunk(h.dave.token, {
+      taskId: 'task-a3',
+      artifactId: art.artifactId,
+      version: art.version,
+      expectedSha256: art.sha256,
+      offset: 16,
+      length: 8,
+    })).rejects.toMatchObject({ code: 'ACCESS_DENIED', statusCode: 403 })
+    expect(refreshCalls).toBe(callsBeforeChunk1 + 3)
+
+    // Task detail and listing also immediately deny/hide for removed Dave!
+    await expect(h.client.getCloudTask(h.dave.token, 'task-a3'))
+      .rejects.toMatchObject({ code: 'ACCESS_DENIED', statusCode: 403 })
+    expect(await h.client.listCloudTasks(h.dave.token, { projectCode: 'proj-f' })).toHaveLength(0)
+
+    // 4. Late-joining individually authorized Eve (who was NOT in approved audience!) is ALSO blocked even if in live group!
+    nowTime = new Date('2026-12-14T12:00:03.000Z')
+    h.setClock(nowTime)
+    liveMembers = [ALICE, BOB_MANAGER, EVE_OUTSIDE_NARROW]
+    await expect(h.client.readCloudArtifactChunk(h.eve.token, {
+      taskId: 'task-a3',
+      artifactId: art.artifactId,
+      version: art.version,
+      expectedSha256: art.sha256,
+      offset: 0,
+      length: 8,
+    })).rejects.toMatchObject({ code: 'ACCESS_DENIED', statusCode: 403 })
+
+    // 5. Unverifiable live audience (refresher throws OR returns complete: false) fails closed!
+    nowTime = new Date('2026-12-14T12:00:04.000Z')
+    h.setClock(nowTime)
+    liveMembers = [ALICE, BOB_MANAGER, DAVE_PEER]
+    liveMode = 'throw'
+    const callsBeforeThrow = refreshCalls
+    await expect(h.client.readCloudArtifactChunk(h.dave.token, {
+      taskId: 'task-a3',
+      artifactId: art.artifactId,
+      version: art.version,
+      expectedSha256: art.sha256,
+      offset: 16,
+      length: 8,
+    })).rejects.toMatchObject({ code: 'ACCESS_DENIED', statusCode: 403 })
+    expect(refreshCalls).toBe(callsBeforeThrow + 1)
+
+    liveMode = 'incomplete'
+    await expect(h.client.readCloudArtifactChunk(h.dave.token, {
+      taskId: 'task-a3',
+      artifactId: art.artifactId,
+      version: art.version,
+      expectedSha256: art.sha256,
+      offset: 16,
+      length: 8,
+    })).rejects.toMatchObject({ code: 'ACCESS_DENIED', statusCode: 403 })
+
+    // 6. Private owner Alice download & digest-verified import STILL SUCCEEDS even while group refresher is failing!
+    const callsBeforeOwner = refreshCalls
+    const ownerImportDir = join(h.root, 'owner-import-a3')
+    await mkdir(ownerImportDir, { recursive: true })
+    const ownerCont = await downloadAndImportCloudArtifact({
+      taskId: 'task-a3',
+      artifactId: art.artifactId,
+      version: art.version,
+      expectedSha256: art.sha256,
+      destinationDir: ownerImportDir,
+      collisionPolicy: 'fail',
+      chunkSizeBytes: 16,
+      fetchChunk: params => h.client.readCloudArtifactChunk(h.alice.token, params),
+    })
+    expect(refreshCalls).toBe(callsBeforeOwner)
+    expect(await readFile(ownerCont.importedPath, 'utf8')).toBe(fullContent.toString('utf8'))
+
+    // 7. Restore Dave & healthy refresher -> Dave completes full multi-chunk digest-verified import!
+    nowTime = new Date('2026-12-14T12:00:05.000Z')
+    h.setClock(nowTime)
+    liveMode = 'ok'
+    liveMembers = [ALICE, BOB_MANAGER, DAVE_PEER]
+    const daveImportDir = join(h.root, 'dave-import-a3')
+    await mkdir(daveImportDir, { recursive: true })
+    const daveCont = await downloadAndImportCloudArtifact({
+      taskId: 'task-a3',
+      artifactId: art.artifactId,
+      version: art.version,
+      expectedSha256: art.sha256,
+      destinationDir: daveImportDir,
+      collisionPolicy: 'fail',
+      chunkSizeBytes: 16,
+      fetchChunk: params => h.client.readCloudArtifactChunk(h.dave.token, params),
+    })
+    expect(await readFile(daveCont.importedPath, 'utf8')).toBe(fullContent.toString('utf8'))
+  })
 })

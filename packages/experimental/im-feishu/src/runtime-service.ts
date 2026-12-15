@@ -575,9 +575,11 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
             ? '已批准，等待群发送。'
             : state === 'uncertain'
               ? '已批准，但群发送结果不确定，请在桌面端核验。'
-              : state === 'suspended'
-                ? '目标群成员或权限已变化，发布已暂停。'
-                : '发布状态已更新。'
+              : state === 'approval_suspended'
+                ? '目标群成员或权限尚未核验通过，审批未提交，请核验后重新审批。'
+                : state === 'suspended'
+                  ? '目标群成员或权限已变化，发布已暂停。'
+                  : '发布状态已更新。'
       return {
         id: request.id,
         type: 'project_publication_card_decision_ack',

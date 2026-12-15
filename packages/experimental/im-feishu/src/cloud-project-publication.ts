@@ -63,6 +63,7 @@ export const DEFAULT_PROJECT_PUBLICATION_AUDIENCE_MAX_AGE_MS = 60_000
 /** Lifecycle states for one distinct project-owner publication request. */
 export const projectPublicationStateSchema = z.enum([
   'pending_approval',
+  'approval_suspended',
   'approved_queued',
   'sending',
   'sent',
@@ -95,6 +96,7 @@ export const projectPublicationDenialCodeSchema = z.enum([
   'MANAGER_REVOKED',
   'AUDIENCE_UNRESOLVED',
   'AUDIENCE_UNGRANTED_MEMBER',
+  'AUDIENCE_CHANGED',
   'SOURCE_EVIDENCE_MISSING',
   'SOURCE_UNREADABLE',
   'PUBLICATION_NOT_FOUND',
@@ -139,6 +141,30 @@ const settlementRecordSchema = z.object({
   platformMessageId: z.string().min(1).nullable(),
 }).strict()
 
+/** Durable affirmative manager approval record bound to immutable publication coordinates and canonical group audience. */
+export const projectPublicationApprovalSchema = z.object({
+  decision: z.literal('approve'),
+  bindingDigest: z.string().regex(SHA256_HEX_RE),
+  taskId: z.string().min(1),
+  revisionId: z.string().min(1),
+  destinationChatId: z.string().min(1),
+  destinationRouteId: z.string().min(1),
+  payloadKind: z.enum(['text_summary', 'artifact_version']),
+  summarySha256: z.string().regex(SHA256_HEX_RE),
+  artifactId: z.uuid().nullable(),
+  artifactVersion: z.number().int().positive().nullable(),
+  artifactSha256: z.string().regex(SHA256_HEX_RE).nullable(),
+  approvedByMemberId: z.string().min(1),
+  approvedByPersonKey: z.string().min(1),
+  surface: z.enum(['desktop_broker', 'feishu_card']),
+  approvedAt: z.iso.datetime(),
+  approvedAudienceMemberKeys: z.array(z.string().min(1)).min(1),
+  approvedAudienceDigest: z.string().regex(SHA256_HEX_RE),
+}).strict()
+
+/** Durable affirmative manager approval record attached when an approval succeeds. */
+export type ProjectPublicationApprovalRecord = z.infer<typeof projectPublicationApprovalSchema>
+
 /** Durable record for one private-to-group project publication request. */
 export const cloudProjectPublicationRecordSchema = z.object({
   publicationId: z.uuid(),
@@ -177,6 +203,7 @@ export const cloudProjectPublicationRecordSchema = z.object({
   decidedByPersonKey: z.string().min(1).nullable(),
   decisionSurface: z.enum(['desktop_broker', 'feishu_card']).nullable(),
   decisionReason: z.string().max(512).nullable(),
+  approval: projectPublicationApprovalSchema.nullable().optional(),
   feishuCard: feishuCardRefSchema.nullable(),
   sendAttempts: z.number().int().nonnegative(),
   lastAttemptAt: z.iso.datetime().nullable(),
@@ -651,6 +678,29 @@ function derivePublicationIdempotencyKey(bindingDigest: string): string {
   return `ppub-${bindingDigest.slice(0, 40)}`
 }
 
+/**
+ * Canonicalize an authoritative group membership list into a sorted, deduplicated
+ * array of non-empty member keys for order-independent comparison.
+ *
+ * @param members - Raw group member person keys.
+ * @returns Sorted unique non-empty member keys.
+ */
+export function canonicalizeGroupAudienceMembers(members: readonly string[]): readonly string[] {
+  return [...new Set(members.filter(member => member.trim().length > 0))].sort()
+}
+
+/**
+ * Derive the canonical SHA-256 digest over an already-canonicalized group audience member list.
+ *
+ * @param canonicalMembers - Sorted unique non-empty group member person keys.
+ * @returns 64-character lowercase SHA-256 hex digest.
+ */
+export function computeApprovedAudienceDigest(canonicalMembers: readonly string[]): string {
+  return createHash('sha256')
+    .update(JSON.stringify(['octopus-project-pub-audience-v1', ...canonicalMembers]), 'utf8')
+    .digest('hex')
+}
+
 function hashText(text: string): string {
   return createHash('sha256').update(text, 'utf8').digest('hex')
 }
@@ -1079,6 +1129,7 @@ export class CloudProjectPublicationService {
     readonly hasPrivateAttachments: boolean
     readonly deliveryKey?: string | undefined
     readonly forceRefreshAudience?: boolean | undefined
+    readonly requestAudienceCache?: Map<string, GroupMembershipObservation> | undefined
   }): Promise<
     | {
       readonly ok: true
@@ -1168,12 +1219,13 @@ export class CloudProjectPublicationService {
 
     // Complete fresh group membership check scoped strictly to (appId, feishuTenantId, chatId).
     const scopedFeishuTenantId = route.feishuTenantId ?? route.tenantId
-    let observation = this.getScopedObservation(route.appId, scopedFeishuTenantId, route.chatId)
+    const routeCacheKey = `${route.appId}\0${scopedFeishuTenantId}\0${route.chatId}`
     const nowMs = this.now().getTime()
-    const isStaleOrMissing = !observation
-      || !Number.isFinite(Date.parse(observation.observedAt))
-      || nowMs - Date.parse(observation.observedAt) > this.audienceMaxAgeMs
-    if (this.audienceRefresher !== undefined && (input.forceRefreshAudience === true || isStaleOrMissing)) {
+    let observation: GroupMembershipObservation | undefined
+    const cachedForRequest = input.requestAudienceCache?.get(routeCacheKey)
+    if (cachedForRequest !== undefined) {
+      observation = cachedForRequest
+    } else if (this.audienceRefresher !== undefined && input.forceRefreshAudience === true) {
       try {
         const refreshed = await this.audienceRefresher.refreshGroupObservation({
           appId: route.appId,
@@ -1195,6 +1247,39 @@ export class CloudProjectPublicationService {
           chatId: route.chatId,
           observation,
         })
+      }
+      input.requestAudienceCache?.set(routeCacheKey, observation)
+    } else {
+      observation = this.getScopedObservation(route.appId, scopedFeishuTenantId, route.chatId)
+      const isStaleOrMissing = !observation
+        || !Number.isFinite(Date.parse(observation.observedAt))
+        || nowMs - Date.parse(observation.observedAt) > this.audienceMaxAgeMs
+      if (this.audienceRefresher !== undefined && isStaleOrMissing) {
+        try {
+          const refreshed = await this.audienceRefresher.refreshGroupObservation({
+            appId: route.appId,
+            feishuTenantId: scopedFeishuTenantId,
+            chatId: route.chatId,
+          })
+          this.recordGroupObservation({
+            appId: route.appId,
+            feishuTenantId: scopedFeishuTenantId,
+            chatId: route.chatId,
+            observation: refreshed,
+          })
+          observation = refreshed
+        } catch {
+          observation = { complete: false, members: [], observedAt: new Date(nowMs).toISOString() }
+          this.recordGroupObservation({
+            appId: route.appId,
+            feishuTenantId: scopedFeishuTenantId,
+            chatId: route.chatId,
+            observation,
+          })
+        }
+      }
+      if (observation !== undefined) {
+        input.requestAudienceCache?.set(routeCacheKey, observation)
       }
     }
     if (!observation) {
@@ -1260,11 +1345,226 @@ export class CloudProjectPublicationService {
     return false
   }
 
+  private verifyImmutableBindingIntegrity(record: CloudProjectPublicationRecord): boolean {
+    if (hashText(record.summaryText) !== record.summarySha256) return false
+    const expectedBindingDigest = computeProjectPublicationBindingDigest({
+      tenantId: record.tenantId,
+      projectCode: record.projectCode,
+      taskId: record.taskId,
+      revisionId: record.revisionId,
+      sourceSnapshotVersion: record.sourceSnapshotVersion,
+      destinationChatId: record.destinationChatId,
+      payloadKind: record.payloadKind,
+      summarySha256: record.summarySha256,
+      artifactId: record.artifactId,
+      artifactVersion: record.artifactVersion,
+      artifactSha256: record.artifactSha256,
+      sourceRefs: record.sourceRefs,
+    })
+    return expectedBindingDigest === record.bindingDigest
+  }
+
+  private hasMatchingApproveAudit(record: CloudProjectPublicationRecord): boolean {
+    let sawApprove = false
+    for (const [, entry] of this.auditLogTable.entries()) {
+      if (entry.publicationId !== record.publicationId) continue
+      if (entry.action === 'reject' && entry.outcome === 'allowed') return false
+      if (
+        entry.action === 'approve'
+        && entry.outcome === 'allowed'
+        && entry.tenantId === record.tenantId
+        && entry.projectCode === record.projectCode
+        && entry.taskId === record.taskId
+        && entry.revisionId === record.revisionId
+        && entry.destinationChatId === record.destinationChatId
+        && entry.actorPersonKey !== null
+        && entry.actorPersonKey === record.decidedByPersonKey
+        && entry.actorMemberId !== null
+        && entry.actorMemberId === record.decidedByMemberId
+        && entry.surface === record.decisionSurface
+      ) {
+        sawApprove = true
+      }
+    }
+    return sawApprove
+  }
+
+  private verifyDurableApproval(record: CloudProjectPublicationRecord):
+    | {
+      readonly ok: true
+      readonly approvedByMemberId: string
+      readonly approvedByPersonKey: string
+      readonly surface: 'desktop_broker' | 'feishu_card'
+      readonly approvedAt: string
+      readonly approvedAudienceMemberKeys: readonly string[] | null
+      readonly legacyRecord: boolean
+    }
+    | {
+      readonly ok: false
+      readonly reason: string
+      readonly isUnapproved: boolean
+    } {
+    if (record.approval !== undefined && record.approval !== null) {
+      const a = record.approval
+      if (!this.verifyImmutableBindingIntegrity(record)) {
+        return {
+          ok: false,
+          reason: 'Stored publication content or binding digest failed integrity verification',
+          isUnapproved: false,
+        }
+      }
+      if (
+        a.bindingDigest !== record.bindingDigest
+        || a.taskId !== record.taskId
+        || a.revisionId !== record.revisionId
+        || a.destinationChatId !== record.destinationChatId
+        || a.destinationRouteId !== record.destinationRouteId
+        || a.payloadKind !== record.payloadKind
+        || a.summarySha256 !== record.summarySha256
+        || a.artifactId !== record.artifactId
+        || a.artifactVersion !== record.artifactVersion
+        || a.artifactSha256 !== record.artifactSha256
+      ) {
+        return {
+          ok: false,
+          reason: 'Recorded manager approval does not match the exact immutable publication binding',
+          isUnapproved: false,
+        }
+      }
+      if (
+        record.decidedAt !== a.approvedAt
+        || record.decidedByMemberId !== a.approvedByMemberId
+        || record.decidedByPersonKey !== a.approvedByPersonKey
+        || record.decisionSurface !== a.surface
+        || !Number.isFinite(Date.parse(a.approvedAt))
+      ) {
+        return {
+          ok: false,
+          reason: 'Recorded manager approval actor metadata is inconsistent',
+          isUnapproved: false,
+        }
+      }
+      if (!record.designatedApprovers.some(approver => approver.personKey === a.approvedByPersonKey)) {
+        return {
+          ok: false,
+          reason: 'Recorded approving actor is not a designated approver on this publication',
+          isUnapproved: false,
+        }
+      }
+      const canonical = canonicalizeGroupAudienceMembers(a.approvedAudienceMemberKeys)
+      if (
+        canonical.length === 0
+        || canonical.length !== a.approvedAudienceMemberKeys.length
+        || canonical.some((key, index) => key !== a.approvedAudienceMemberKeys[index])
+        || computeApprovedAudienceDigest(canonical) !== a.approvedAudienceDigest
+      ) {
+        return {
+          ok: false,
+          reason: 'Recorded approved group audience failed canonical digest verification',
+          isUnapproved: false,
+        }
+      }
+      return {
+        ok: true,
+        approvedByMemberId: a.approvedByMemberId,
+        approvedByPersonKey: a.approvedByPersonKey,
+        surface: a.surface,
+        approvedAt: a.approvedAt,
+        approvedAudienceMemberKeys: canonical,
+        legacyRecord: false,
+      }
+    }
+
+    if (record.approval === null) {
+      return {
+        ok: false,
+        reason: 'Publication has no recorded affirmative manager approval',
+        isUnapproved: true,
+      }
+    }
+
+    // Pre-existing v1 record (`approval === undefined`): never infer approval from `state` alone.
+    if (
+      record.decidedAt === null
+      || record.decidedByMemberId === null
+      || record.decidedByPersonKey === null
+      || record.decisionSurface === null
+      || !Number.isFinite(Date.parse(record.decidedAt))
+    ) {
+      return {
+        ok: false,
+        reason: 'Stored publication has no recorded approving manager',
+        isUnapproved: true,
+      }
+    }
+    if (!this.verifyImmutableBindingIntegrity(record)) {
+      return {
+        ok: false,
+        reason: 'Stored legacy publication content or binding digest failed integrity verification',
+        isUnapproved: false,
+      }
+    }
+    if (!record.designatedApprovers.some(approver => approver.personKey === record.decidedByPersonKey)) {
+      return {
+        ok: false,
+        reason: 'Stored deciding actor is not a designated approver on this publication',
+        isUnapproved: false,
+      }
+    }
+    if (!this.hasMatchingApproveAudit(record)) {
+      return {
+        ok: false,
+        reason: 'Stored legacy publication lacks durable affirmative approval audit evidence',
+        isUnapproved: true,
+      }
+    }
+    return {
+      ok: true,
+      approvedByMemberId: record.decidedByMemberId,
+      approvedByPersonKey: record.decidedByPersonKey,
+      surface: record.decisionSurface,
+      approvedAt: record.decidedAt,
+      approvedAudienceMemberKeys: null,
+      legacyRecord: true,
+    }
+  }
+
+  private isLegacyPreApprovalSuspended(record: CloudProjectPublicationRecord): boolean {
+    return record.state === 'suspended'
+      && (record.approval === undefined || record.approval === null)
+      && record.decidedAt === null
+      && record.decidedByMemberId === null
+      && record.decidedByPersonKey === null
+      && record.decisionSurface === null
+      && !this.hasMatchingApproveAudit(record)
+  }
+
+  private canAcceptManagerDecision(record: CloudProjectPublicationRecord): boolean {
+    return record.state === 'pending_approval'
+      || record.state === 'approval_suspended'
+      || this.isLegacyPreApprovalSuspended(record)
+  }
+
+  private presentRecord(raw: CloudProjectPublicationRecord, nowMs: number): CloudProjectPublicationRecord {
+    const baseState: ProjectPublicationState = this.isLegacyPreApprovalSuspended(raw)
+      ? 'approval_suspended'
+      : raw.state
+    const effectiveState: ProjectPublicationState = (baseState === 'pending_approval' || baseState === 'approval_suspended')
+      && Date.parse(raw.expiresAt) <= nowMs
+      ? 'expired'
+      : baseState
+    return effectiveState === raw.state ? raw : { ...raw, state: effectiveState }
+  }
+
   private async evaluateReadAccessDetailed(
     device: AuthenticatedOrgDevice,
     task: CloudTaskProgressRecord,
     artifact?: CloudArtifactVersionRecord,
-    options: { readonly requireConfirmedPrivateDelivery?: boolean | undefined } = {},
+    options: {
+      readonly requireConfirmedPrivateDelivery?: boolean | undefined
+      readonly forceRefreshAudience?: boolean | undefined
+      readonly requestAudienceCache?: Map<string, GroupMembershipObservation> | undefined
+    } = {},
   ): Promise<
     | {
       readonly allowed: true
@@ -1342,6 +1642,8 @@ export class CloudProjectPublicationService {
           sourceRefs: artifact.sourceRefs,
           hasPrivateAttachments: task.hasPrivateAttachments,
           deliveryKey: task.deliveryKey,
+          forceRefreshAudience: options.forceRefreshAudience,
+          requestAudienceCache: options.requestAudienceCache,
         })
         if (check.ok && check.observation.members.some(memberKey => callerKeys.has(memberKey))) {
           nativeGroupAuthorized = true
@@ -1359,6 +1661,14 @@ export class CloudProjectPublicationService {
         ) {
           continue
         }
+        const approvalCheck = this.verifyDurableApproval(pub)
+        if (!approvalCheck.ok) continue
+        if (
+          approvalCheck.approvedAudienceMemberKeys !== null
+          && !approvalCheck.approvedAudienceMemberKeys.some(memberKey => callerKeys.has(memberKey))
+        ) {
+          continue
+        }
         const check = await this.evaluateGroupExposureChecks({
           projectCode: task.projectCode,
           revisionId: task.revisionId,
@@ -1366,6 +1676,8 @@ export class CloudProjectPublicationService {
           sourceRefs: artifact.sourceRefs.length > 0 ? artifact.sourceRefs : pub.sourceRefs,
           hasPrivateAttachments: task.hasPrivateAttachments,
           deliveryKey: task.deliveryKey,
+          forceRefreshAudience: options.forceRefreshAudience,
+          requestAudienceCache: options.requestAudienceCache,
         })
         if (check.ok && check.observation.members.some(memberKey => callerKeys.has(memberKey))) {
           authorizedPublications.push(pub)
@@ -1385,6 +1697,8 @@ export class CloudProjectPublicationService {
           sourceRefs: task.sourceRefs,
           hasPrivateAttachments: task.hasPrivateAttachments,
           deliveryKey: task.deliveryKey,
+          forceRefreshAudience: options.forceRefreshAudience,
+          requestAudienceCache: options.requestAudienceCache,
         })
         if (check.ok && check.observation.members.some(memberKey => callerKeys.has(memberKey))) {
           nativeGroupAuthorized = true
@@ -1392,6 +1706,14 @@ export class CloudProjectPublicationService {
       }
       for (const [, pub] of this.publicationsTable.entries()) {
         if (pub.taskId !== task.taskId || pub.state !== 'sent') continue
+        const approvalCheck = this.verifyDurableApproval(pub)
+        if (!approvalCheck.ok) continue
+        if (
+          approvalCheck.approvedAudienceMemberKeys !== null
+          && !approvalCheck.approvedAudienceMemberKeys.some(memberKey => callerKeys.has(memberKey))
+        ) {
+          continue
+        }
         const check = await this.evaluateGroupExposureChecks({
           projectCode: task.projectCode,
           revisionId: task.revisionId,
@@ -1399,6 +1721,8 @@ export class CloudProjectPublicationService {
           sourceRefs: pub.sourceRefs,
           hasPrivateAttachments: task.hasPrivateAttachments,
           deliveryKey: task.deliveryKey,
+          forceRefreshAudience: options.forceRefreshAudience,
+          requestAudienceCache: options.requestAudienceCache,
         })
         if (check.ok && check.observation.members.some(memberKey => callerKeys.has(memberKey))) {
           authorizedPublications.push(pub)
@@ -1437,12 +1761,20 @@ export class CloudProjectPublicationService {
     device: AuthenticatedOrgDevice,
     task: CloudTaskProgressRecord,
     artifact?: CloudArtifactVersionRecord,
-    options: { readonly requireConfirmedPrivateDelivery?: boolean | undefined } = {},
+    options: {
+      readonly requireConfirmedPrivateDelivery?: boolean | undefined
+      readonly forceRefreshAudience?: boolean | undefined
+    } = {},
   ): Promise<
     | { readonly allowed: true; readonly accessMode: 'owner_private' | 'approved_group' }
     | { readonly allowed: false; readonly code: ProjectPublicationDenialCode; readonly reason: string }
   > {
-    const detailed = await this.evaluateReadAccessDetailed(device, task, artifact, options)
+    const requestAudienceCache = new Map<string, GroupMembershipObservation>()
+    const detailed = await this.evaluateReadAccessDetailed(device, task, artifact, {
+      requireConfirmedPrivateDelivery: options.requireConfirmedPrivateDelivery,
+      forceRefreshAudience: options.forceRefreshAudience ?? true,
+      requestAudienceCache,
+    })
     if (!detailed.allowed) return detailed
     return { allowed: true, accessMode: detailed.accessMode }
   }
@@ -1460,13 +1792,16 @@ export class CloudProjectPublicationService {
     filter: { readonly projectCode?: string | undefined } = {},
   ): Promise<readonly AuthorizedCloudTaskView[]> {
     const out: AuthorizedCloudTaskView[] = []
+    const requestAudienceCache = new Map<string, GroupMembershipObservation>()
     for (const task of this.artifactStore.listTasks()) {
       if (filter.projectCode && task.projectCode !== filter.projectCode) continue
       const auth = await this.evaluateReadAccessDetailed(device, task, undefined, {
         requireConfirmedPrivateDelivery: false,
+        forceRefreshAudience: true,
+        requestAudienceCache,
       })
       if (!auth.allowed) continue
-      const view = await this.buildAuthorizedTaskView(device, task, auth)
+      const view = await this.buildAuthorizedTaskView(device, task, auth, requestAudienceCache)
       out.push(view)
     }
     return out
@@ -1484,8 +1819,11 @@ export class CloudProjectPublicationService {
     if (!task) {
       throw new CloudProjectPublicationError('TASK_NOT_FOUND', 404, `Task '${taskId}' was not found`)
     }
+    const requestAudienceCache = new Map<string, GroupMembershipObservation>()
     const auth = await this.evaluateReadAccessDetailed(device, task, undefined, {
       requireConfirmedPrivateDelivery: false,
+      forceRefreshAudience: true,
+      requestAudienceCache,
     })
     await this.artifactStore.appendAudit({
       tenantId: task.tenantId,
@@ -1502,7 +1840,7 @@ export class CloudProjectPublicationService {
     if (!auth.allowed) {
       throw new CloudProjectPublicationError(auth.code, 403, auth.reason)
     }
-    return this.buildAuthorizedTaskView(device, task, auth)
+    return this.buildAuthorizedTaskView(device, task, auth, requestAudienceCache)
   }
 
   private async buildAuthorizedTaskView(
@@ -1516,11 +1854,14 @@ export class CloudProjectPublicationService {
         readonly nativeGroupAuthorized: boolean
         readonly authorizedPublications: readonly CloudProjectPublicationRecord[]
       },
+    requestAudienceCache?: Map<string, GroupMembershipObservation>,
   ): Promise<AuthorizedCloudTaskView> {
     const visibleArtifacts: PublicArtifactVersionView[] = []
     for (const artifact of this.artifactStore.listArtifactsForTask(task.taskId)) {
       const artAuth = await this.evaluateReadAccessDetailed(device, task, artifact, {
         requireConfirmedPrivateDelivery: true,
+        forceRefreshAudience: true,
+        requestAudienceCache,
       })
       if (artAuth.allowed) {
         visibleArtifacts.push(this.projectArtifactViewForAccess(artifact, artAuth))
@@ -1691,12 +2032,15 @@ export class CloudProjectPublicationService {
       ? this.artifactStore.listArtifactsForTask(filter.taskId)
       : this.artifactStore.listAllArtifacts()
     const visible: PublicArtifactVersionView[] = []
+    const requestAudienceCache = new Map<string, GroupMembershipObservation>()
     for (const artifact of candidates) {
       if (filter.projectCode && artifact.projectCode !== filter.projectCode) continue
       const task = this.artifactStore.getTask(artifact.taskId)
       if (!task) continue
       const auth = await this.evaluateReadAccessDetailed(device, task, artifact, {
         requireConfirmedPrivateDelivery: true,
+        forceRefreshAudience: true,
+        requestAudienceCache,
       })
       if (auth.allowed) {
         visible.push(this.projectArtifactViewForAccess(artifact, auth))
@@ -1707,7 +2051,7 @@ export class CloudProjectPublicationService {
 
   /**
    * Read one bounded, digest-verified chunk of an immutable artifact version after re-evaluating
-   * live device, member, project, ownership, and group-membership authorization on this exact read.
+   * live device, member, project, ownership, and fresh group-membership authorization on this exact read.
    *
    * @param device - Authenticated enrolled device.
    * @param input - Exact task, artifact version, expected SHA-256 digest, and chunk range.
@@ -1735,6 +2079,7 @@ export class CloudProjectPublicationService {
     }
     const auth = await this.evaluateEnrolledDeviceReadAccess(device, task, artifact, {
       requireConfirmedPrivateDelivery: true,
+      forceRefreshAudience: true,
     })
     await this.artifactStore.appendAudit({
       tenantId: task.tenantId,
@@ -1859,6 +2204,7 @@ export class CloudProjectPublicationService {
         sourceRefs,
         hasPrivateAttachments: task.hasPrivateAttachments,
         deliveryKey: task.deliveryKey,
+        forceRefreshAudience: true,
       })
       if (!exposure.ok) {
         throw new CloudProjectPublicationError(exposure.code, 403, exposure.reason)
@@ -1893,7 +2239,8 @@ export class CloudProjectPublicationService {
       const nowIso = new Date(nowMs).toISOString()
 
       // Idempotent deduplication by exact clientRequestId or active identical bindingDigest.
-      for (const [, existing] of this.publicationsTable.entries()) {
+      for (const [, existingRaw] of this.publicationsTable.entries()) {
+        const existing = this.presentRecord(existingRaw, nowMs)
         if (existing.clientRequestId === input.clientRequestId && existing.requesterPersonKey === task.ownerPersonKey) {
           if (existing.bindingDigest !== bindingDigest) {
             throw new CloudProjectPublicationError(
@@ -1908,7 +2255,11 @@ export class CloudProjectPublicationService {
         if (
           existing.bindingDigest === bindingDigest
           && existing.requesterPersonKey === task.ownerPersonKey
-          && (existing.state === 'pending_approval' || existing.state === 'approved_queued' || existing.state === 'sending' || existing.state === 'sent')
+          && (existing.state === 'pending_approval'
+            || existing.state === 'approval_suspended'
+            || existing.state === 'approved_queued'
+            || existing.state === 'sending'
+            || existing.state === 'sent')
           && Date.parse(existing.expiresAt) > nowMs
         ) {
           return { record: existing, deduplicated: true }
@@ -1959,6 +2310,7 @@ export class CloudProjectPublicationService {
         decidedByPersonKey: null,
         decisionSurface: null,
         decisionReason: null,
+        approval: null,
         feishuCard: null,
         sendAttempts: 0,
         lastAttemptAt: null,
@@ -2041,12 +2393,12 @@ export class CloudProjectPublicationService {
       if (!current) {
         throw new CloudProjectPublicationError('PUBLICATION_NOT_FOUND', 404, `Publication '${input.publicationId}' was not found`)
       }
-      if (current.state !== 'pending_approval') {
+      if (!this.canAcceptManagerDecision(current)) {
         throw new CloudProjectPublicationError(
           'INVALID_STATE_TRANSITION',
           409,
           `Cannot bind approval card when publication is in state '${current.state}'`,
-          current,
+          this.presentRecord(current, this.now().getTime()),
         )
       }
       const nowIso = this.now().toISOString()
@@ -2086,10 +2438,7 @@ export class CloudProjectPublicationService {
 
     for (const [, raw] of this.publicationsTable.entries()) {
       if (filter.projectCode && raw.projectCode !== filter.projectCode) continue
-      const effectiveState: ProjectPublicationState = raw.state === 'pending_approval' && Date.parse(raw.expiresAt) <= nowMs
-        ? 'expired'
-        : raw.state
-      const record: CloudProjectPublicationRecord = effectiveState === raw.state ? raw : { ...raw, state: 'expired' }
+      const record = this.presentRecord(raw, nowMs)
 
       const verifiedPersons = this.resolveVerifiedFeishuPersonsForMember(device, record.projectCode)
       if (verifiedPersons.length === 0) continue
@@ -2104,7 +2453,7 @@ export class CloudProjectPublicationService {
       const isManager = managerCheck.ok
 
       if (!isRequester && !isManager) continue
-      if (isManager && record.state === 'pending_approval') {
+      if (isManager && (record.state === 'pending_approval' || record.state === 'approval_suspended')) {
         pendingManagerCount += 1
       }
       if (filter.status && record.state !== filter.status) continue
@@ -2185,16 +2534,21 @@ export class CloudProjectPublicationService {
           throw new CloudProjectPublicationError('SUMMARY_INVALID', 400, 'reconcileOutcome is required for reconciliation challenges', current)
         }
       } else {
-        if (current.state !== 'pending_approval') {
+        if (!this.canAcceptManagerDecision(current)) {
           throw new CloudProjectPublicationError(
             'INVALID_STATE_TRANSITION',
             409,
             `Publication is already in state '${current.state}' and cannot be decided again`,
-            current,
+            this.presentRecord(current, this.now().getTime()),
           )
         }
         if (Date.parse(current.expiresAt) <= this.now().getTime()) {
-          throw new CloudProjectPublicationError('PUBLICATION_EXPIRED', 409, 'Publication approval request has expired', current)
+          throw new CloudProjectPublicationError(
+            'PUBLICATION_EXPIRED',
+            409,
+            'Publication approval request has expired',
+            this.presentRecord(current, this.now().getTime()),
+          )
         }
       }
       if (
@@ -2575,28 +2929,30 @@ export class CloudProjectPublicationService {
         )
       }
 
-      const result = await this.commitManagerDecisionLocked(current, {
-        decision: input.decision,
-        actorMemberId: matchedApprover.resolvedMemberId,
-        actorPersonKey: matchedApprover.personKey,
-        surface: 'feishu_card',
-        expectedTaskId: input.expectedTaskId,
-        expectedRevisionId: input.expectedRevisionId,
-        expectedDestinationChatId: input.expectedDestinationChatId,
-        expectedBindingDigest: input.expectedBindingDigest,
-        expectedSummarySha256: input.expectedSummarySha256,
-        expectedArtifactId: input.expectedArtifactId,
-        expectedArtifactVersion: input.expectedArtifactVersion,
-        expectedArtifactSha256: input.expectedArtifactSha256,
-        reason: input.reason,
-        autoDispatch: input.autoDispatch,
-      })
-      await this.consumedCallbacksTable.put(input.callbackEventId, {
-        callbackEventId: input.callbackEventId,
-        publicationId: current.publicationId,
-        consumedAt: this.now().toISOString(),
-      })
-      return result
+      try {
+        return await this.commitManagerDecisionLocked(current, {
+          decision: input.decision,
+          actorMemberId: matchedApprover.resolvedMemberId,
+          actorPersonKey: matchedApprover.personKey,
+          surface: 'feishu_card',
+          expectedTaskId: input.expectedTaskId,
+          expectedRevisionId: input.expectedRevisionId,
+          expectedDestinationChatId: input.expectedDestinationChatId,
+          expectedBindingDigest: input.expectedBindingDigest,
+          expectedSummarySha256: input.expectedSummarySha256,
+          expectedArtifactId: input.expectedArtifactId,
+          expectedArtifactVersion: input.expectedArtifactVersion,
+          expectedArtifactSha256: input.expectedArtifactSha256,
+          reason: input.reason,
+          autoDispatch: input.autoDispatch,
+        })
+      } finally {
+        await this.consumedCallbacksTable.put(input.callbackEventId, {
+          callbackEventId: input.callbackEventId,
+          publicationId: current.publicationId,
+          consumedAt: this.now().toISOString(),
+        })
+      }
     })
   }
 
@@ -2604,7 +2960,7 @@ export class CloudProjectPublicationService {
     current: CloudProjectPublicationRecord,
     input: {
       readonly decision: 'approve' | 'reject'
-      readonly actorMemberId: string | null
+      readonly actorMemberId: string
       readonly actorPersonKey: string
       readonly surface: 'desktop_broker' | 'feishu_card'
       readonly expectedTaskId: string
@@ -2622,18 +2978,19 @@ export class CloudProjectPublicationService {
     const nowMs = this.now().getTime()
     const nowIso = new Date(nowMs).toISOString()
 
-    if (current.state !== 'pending_approval') {
+    if (!this.canAcceptManagerDecision(current)) {
       throw new CloudProjectPublicationError(
         'INVALID_STATE_TRANSITION',
         409,
         `Publication is already in state '${current.state}' and cannot be decided again`,
-        current,
+        this.presentRecord(current, nowMs),
       )
     }
     if (Date.parse(current.expiresAt) <= nowMs) {
       const expired: CloudProjectPublicationRecord = {
         ...current,
         state: 'expired',
+        approval: null,
         denialCode: 'PUBLICATION_EXPIRED',
         lastError: 'Publication approval request expired before confirmation',
         updatedAt: nowIso,
@@ -2659,7 +3016,8 @@ export class CloudProjectPublicationService {
 
     // Strict pinning assertions against exact task, revision, destination, digest, and artifact version.
     if (
-      input.expectedTaskId !== current.taskId
+      !this.verifyImmutableBindingIntegrity(current)
+      || input.expectedTaskId !== current.taskId
       || input.expectedRevisionId !== current.revisionId
       || input.expectedDestinationChatId !== current.destinationChatId
       || input.expectedBindingDigest !== current.bindingDigest
@@ -2672,7 +3030,7 @@ export class CloudProjectPublicationService {
         'BINDING_MISMATCH',
         409,
         'Approval payload does not match the exact pinned task, revision, content digest, or destination',
-        current,
+        this.presentRecord(current, nowMs),
       )
     }
 
@@ -2685,6 +3043,7 @@ export class CloudProjectPublicationService {
         decidedByPersonKey: input.actorPersonKey,
         decisionSurface: input.surface,
         decisionReason: input.reason?.trim() || 'Rejected by designated project manager',
+        approval: null,
         updatedAt: nowIso,
       }
       await this.publicationsTable.put(rejected.publicationId, rejected)
@@ -2706,13 +3065,25 @@ export class CloudProjectPublicationService {
       return { record: rejected }
     }
 
-    // Re-verify live task integrity, requester grant, bound route, complete audience, and source readability!
-    const liveCheck = await this.verifyLiveDispatchEligibility(current, input.actorPersonKey)
+    // Re-verify live task integrity, requester grant, bound route, complete fresh audience, and source readability!
+    const liveCheck = await this.verifyLiveDispatchEligibility(current, {
+      decidingManagerPersonKey: input.actorPersonKey,
+      decidingManagerMemberId: input.actorMemberId,
+      requireApprovedAudienceMatch: false,
+      forceRefreshAudience: true,
+    })
     if (!liveCheck.ok) {
-      const suppressedState: ProjectPublicationState = liveCheck.suspend ? 'suspended' : 'suppressed'
+      // Pre-approval suspension stays strictly separate from post-approval `suspended` and commits NO manager approval!
+      const failedApprovalState: ProjectPublicationState = liveCheck.suspend ? 'approval_suspended' : 'suppressed'
       const updated: CloudProjectPublicationRecord = {
         ...current,
-        state: suppressedState,
+        state: failedApprovalState,
+        decidedAt: null,
+        decidedByMemberId: null,
+        decidedByPersonKey: null,
+        decisionSurface: null,
+        decisionReason: null,
+        approval: null,
         denialCode: liveCheck.code,
         lastError: liveCheck.reason,
         updatedAt: nowIso,
@@ -2736,6 +3107,44 @@ export class CloudProjectPublicationService {
       throw new CloudProjectPublicationError(liveCheck.code, 403, liveCheck.reason, updated)
     }
 
+    const approvedAudienceMemberKeys = canonicalizeGroupAudienceMembers(liveCheck.exposure.observation.members)
+    if (approvedAudienceMemberKeys.length === 0) {
+      const updated: CloudProjectPublicationRecord = {
+        ...current,
+        state: 'approval_suspended',
+        decidedAt: null,
+        decidedByMemberId: null,
+        decidedByPersonKey: null,
+        decisionSurface: null,
+        decisionReason: null,
+        approval: null,
+        denialCode: 'AUDIENCE_UNRESOLVED',
+        lastError: 'Approved group audience cannot be empty',
+        updatedAt: nowIso,
+      }
+      await this.publicationsTable.put(updated.publicationId, updated)
+      throw new CloudProjectPublicationError('AUDIENCE_UNRESOLVED', 403, 'Approved group audience cannot be empty', updated)
+    }
+    const approvedAudienceDigest = computeApprovedAudienceDigest(approvedAudienceMemberKeys)
+    const approval: ProjectPublicationApprovalRecord = {
+      decision: 'approve',
+      bindingDigest: current.bindingDigest,
+      taskId: current.taskId,
+      revisionId: current.revisionId,
+      destinationChatId: current.destinationChatId,
+      destinationRouteId: current.destinationRouteId,
+      payloadKind: current.payloadKind,
+      summarySha256: current.summarySha256,
+      artifactId: current.artifactId,
+      artifactVersion: current.artifactVersion,
+      artifactSha256: current.artifactSha256,
+      approvedByMemberId: input.actorMemberId,
+      approvedByPersonKey: input.actorPersonKey,
+      surface: input.surface,
+      approvedAt: nowIso,
+      approvedAudienceMemberKeys: [...approvedAudienceMemberKeys],
+      approvedAudienceDigest,
+    }
     const approved: CloudProjectPublicationRecord = {
       ...current,
       state: 'approved_queued',
@@ -2744,6 +3153,9 @@ export class CloudProjectPublicationService {
       decidedByPersonKey: input.actorPersonKey,
       decisionSurface: input.surface,
       decisionReason: input.reason?.trim() || null,
+      approval,
+      denialCode: null,
+      lastError: null,
       updatedAt: nowIso,
     }
     await this.publicationsTable.put(approved.publicationId, approved)
@@ -2771,9 +3183,11 @@ export class CloudProjectPublicationService {
   }
 
   /**
-   * Dispatch one approved project publication after re-evaluating ALL live authorization,
-   * group membership, and readable-source invariants immediately before send.
-   * Suspends if group membership changed and suppresses if grants or revision were revoked.
+   * Dispatch one approved project publication after verifying durable affirmative manager approval
+   * and re-evaluating ALL live authorization, canonical group membership, and readable-source
+   * invariants immediately before send.
+   * Refuses unapproved records, suspends if group membership changed or is unresolved, and
+   * suppresses if grants, route, source readability, or revision were revoked.
    *
    * @param publicationId - Durable project publication UUID.
    * @returns Updated durable publication record.
@@ -2784,14 +3198,32 @@ export class CloudProjectPublicationService {
 
   private async verifyLiveDispatchEligibility(
     record: CloudProjectPublicationRecord,
-    decidingManagerPersonKey: string | null,
-    forceRefreshAudience = false,
+    options: {
+      readonly decidingManagerPersonKey: string
+      readonly decidingManagerMemberId: string
+      readonly requireApprovedAudienceMatch: boolean
+      readonly approvedAudienceMemberKeys?: readonly string[] | null | undefined
+      readonly forceRefreshAudience: boolean
+    },
   ): Promise<
-    | { readonly ok: true }
+    | {
+      readonly ok: true
+      readonly exposure: {
+        readonly revision: DeploymentRevisionRecord
+        readonly route: BoundFeishuGroupRoute
+        readonly observation: GroupMembershipObservation
+        readonly grantKeys: readonly string[]
+      }
+    }
     | { readonly ok: false; readonly code: ProjectPublicationDenialCode; readonly reason: string; readonly suspend: boolean }
   > {
-    if (hashText(record.summaryText) !== record.summarySha256) {
-      return { ok: false, code: 'BINDING_MISMATCH', reason: 'Stored summary digest no longer matches summary text', suspend: false }
+    if (!this.verifyImmutableBindingIntegrity(record)) {
+      return {
+        ok: false,
+        code: 'BINDING_MISMATCH',
+        reason: 'Stored publication content or binding digest failed integrity verification',
+        suspend: false,
+      }
     }
     const task = this.artifactStore.getTask(record.taskId)
     if (!task || task.executionStatus !== 'completed') {
@@ -2821,23 +3253,20 @@ export class CloudProjectPublicationService {
         return { ok: false, code: 'REQUESTER_REVOKED', reason: 'Task owner organization membership was removed', suspend: false }
       }
     }
-    const managerKey = decidingManagerPersonKey ?? record.decidedByPersonKey
-    if (managerKey !== null) {
-      if (!this.verifyPersonNotRevoked(record.projectCode, managerKey)) {
-        return { ok: false, code: 'MANAGER_REVOKED', reason: 'Designated manager grant was revoked', suspend: false }
-      }
-      if (record.decidedByMemberId !== null) {
-        const mgrMember = this.deploymentStore.getOrgMember(record.decidedByMemberId)
-        if (
-          !mgrMember
-          || mgrMember.status !== 'active'
-          || mgrMember.removedAt !== null
-          || !mgrMember.authorizedProjects.includes(record.projectCode)
-          || this.deploymentStore.hasAllDevicesRevoked(mgrMember.memberId)
-        ) {
-          return { ok: false, code: 'MANAGER_REVOKED', reason: 'Designated manager membership was removed', suspend: false }
-        }
-      }
+
+    // Active designated manager identity and membership are mandatory on every approval and dispatch.
+    if (!this.verifyPersonNotRevoked(record.projectCode, options.decidingManagerPersonKey)) {
+      return { ok: false, code: 'MANAGER_REVOKED', reason: 'Designated manager grant was revoked', suspend: false }
+    }
+    const mgrMember = this.deploymentStore.getOrgMember(options.decidingManagerMemberId)
+    if (
+      !mgrMember
+      || mgrMember.status !== 'active'
+      || mgrMember.removedAt !== null
+      || !mgrMember.authorizedProjects.includes(record.projectCode)
+      || this.deploymentStore.hasAllDevicesRevoked(mgrMember.memberId)
+    ) {
+      return { ok: false, code: 'MANAGER_REVOKED', reason: 'Designated manager membership was removed', suspend: false }
     }
 
     const exposure = await this.evaluateGroupExposureChecks({
@@ -2847,24 +3276,51 @@ export class CloudProjectPublicationService {
       sourceRefs: record.sourceRefs,
       hasPrivateAttachments: task.hasPrivateAttachments,
       deliveryKey: record.deliveryKey,
-      forceRefreshAudience,
+      forceRefreshAudience: options.forceRefreshAudience,
     })
     if (!exposure.ok) {
       const suspend = exposure.code === 'AUDIENCE_UNRESOLVED' || exposure.code === 'AUDIENCE_UNGRANTED_MEMBER'
       return { ok: false, code: exposure.code, reason: exposure.reason, suspend }
     }
-    if (managerKey !== null) {
-      const approvers = this.resolveDesignatedApproversForRevision(exposure.revision, exposure.route)
-      if (!approvers.some(a => a.personKey === managerKey)) {
+    const approvers = this.resolveDesignatedApproversForRevision(exposure.revision, exposure.route)
+    if (!approvers.some(a => a.personKey === options.decidingManagerPersonKey)) {
+      return {
+        ok: false,
+        code: 'MANAGER_REVOKED',
+        reason: 'Deciding actor is no longer listed as a designated approver for this revision',
+        suspend: false,
+      }
+    }
+
+    if (options.requireApprovedAudienceMatch) {
+      const approvedMembers = options.approvedAudienceMemberKeys
+      if (approvedMembers === undefined || approvedMembers === null || approvedMembers.length === 0) {
         return {
           ok: false,
-          code: 'MANAGER_REVOKED',
-          reason: 'Deciding actor is no longer listed as a designated approver for this revision',
-          suspend: false,
+          code: 'AUDIENCE_UNRESOLVED',
+          reason: 'Approved group audience snapshot is unavailable; re-approval is required before dispatch',
+          suspend: true,
+        }
+      }
+      const liveCanonical = canonicalizeGroupAudienceMembers(exposure.observation.members)
+      const approvedSet = new Set(approvedMembers)
+      const liveSet = new Set(liveCanonical)
+      const added = liveCanonical.filter(member => !approvedSet.has(member))
+      const removed = approvedMembers.filter(member => !liveSet.has(member))
+      if (added.length > 0 || removed.length > 0) {
+        const changes: string[] = []
+        if (added.length > 0) changes.push(`${added.length} added`)
+        if (removed.length > 0) changes.push(`${removed.length} removed`)
+        return {
+          ok: false,
+          code: 'AUDIENCE_CHANGED',
+          reason: `Live group membership changed since manager approval (${changes.join(', ')}); dispatch suspended`,
+          suspend: true,
         }
       }
     }
-    return { ok: true }
+
+    return { ok: true, exposure }
   }
 
   private async dispatchLocked(publicationId: string): Promise<CloudProjectPublicationRecord> {
@@ -2881,6 +3337,15 @@ export class CloudProjectPublicationService {
         current,
       )
     }
+    const durableApproval = this.verifyDurableApproval(current)
+    if (!durableApproval.ok) {
+      throw new CloudProjectPublicationError(
+        durableApproval.isUnapproved ? 'INVALID_STATE_TRANSITION' : 'BINDING_MISMATCH',
+        409,
+        durableApproval.reason,
+        this.presentRecord(current, this.now().getTime()),
+      )
+    }
     if (current.state !== 'approved_queued' && current.state !== 'suspended') {
       throw new CloudProjectPublicationError(
         'INVALID_STATE_TRANSITION',
@@ -2891,7 +3356,13 @@ export class CloudProjectPublicationService {
     }
 
     const nowIso = this.now().toISOString()
-    const check = await this.verifyLiveDispatchEligibility(current, current.decidedByPersonKey, true)
+    const check = await this.verifyLiveDispatchEligibility(current, {
+      decidingManagerPersonKey: durableApproval.approvedByPersonKey,
+      decidingManagerMemberId: durableApproval.approvedByMemberId,
+      requireApprovedAudienceMatch: true,
+      approvedAudienceMemberKeys: durableApproval.approvedAudienceMemberKeys,
+      forceRefreshAudience: true,
+    })
     if (!check.ok) {
       const nextState: ProjectPublicationState = check.suspend ? 'suspended' : 'suppressed'
       const updated: CloudProjectPublicationRecord = {
@@ -3076,25 +3547,39 @@ export class CloudProjectPublicationService {
   }
 
   /**
-   * Recover an interrupted `sending` record after restart by marking it `uncertain` so no
-   * ambiguous send is ever replayed blindly.
+   * Recover interrupted `sending` records after restart by marking them `uncertain` so no
+   * ambiguous send is ever replayed blindly, and normalize any pre-existing unapproved legacy
+   * `suspended` records to `approval_suspended` (or `expired`) so they cannot be dispatched
+   * without explicit designated-manager authorization.
    *
    * @returns Number of in-flight `sending` records moved to `uncertain`.
    */
   recoverInterruptedDispatches(): Promise<number> {
     return this.serialized(async () => {
-      const nowIso = this.now().toISOString()
+      const nowMs = this.now().getTime()
+      const nowIso = new Date(nowMs).toISOString()
       let count = 0
       for (const [, record] of this.publicationsTable.entries()) {
-        if (record.state !== 'sending') continue
-        const uncertain: CloudProjectPublicationRecord = {
-          ...record,
-          state: 'uncertain',
-          lastError: 'Runtime restarted while outbound group publication was in flight; reconcile before retry',
-          updatedAt: nowIso,
+        if (record.state === 'sending') {
+          const uncertain: CloudProjectPublicationRecord = {
+            ...record,
+            state: 'uncertain',
+            lastError: 'Runtime restarted while outbound group publication was in flight; reconcile before retry',
+            updatedAt: nowIso,
+          }
+          await this.publicationsTable.put(uncertain.publicationId, uncertain)
+          count += 1
+          continue
         }
-        await this.publicationsTable.put(uncertain.publicationId, uncertain)
-        count += 1
+        if (this.isLegacyPreApprovalSuspended(record)) {
+          const normalized: CloudProjectPublicationRecord = {
+            ...record,
+            state: Date.parse(record.expiresAt) <= nowMs ? 'expired' : 'approval_suspended',
+            approval: null,
+            updatedAt: nowIso,
+          }
+          await this.publicationsTable.put(normalized.publicationId, normalized)
+        }
       }
       return count
     })
@@ -3158,6 +3643,17 @@ export class CloudProjectPublicationService {
           'Reconciliation payload does not match the exact pinned task, revision, content digest, or destination',
           current,
         )
+      }
+      if (input.outcome === 'confirmed_sent' || input.outcome === 'confirmed_not_sent_retry') {
+        const durableApproval = this.verifyDurableApproval(current)
+        if (!durableApproval.ok) {
+          throw new CloudProjectPublicationError(
+            durableApproval.isUnapproved ? 'INVALID_STATE_TRANSITION' : 'BINDING_MISMATCH',
+            409,
+            durableApproval.reason,
+            current,
+          )
+        }
       }
       const nowIso = this.now().toISOString()
       const settlement = {

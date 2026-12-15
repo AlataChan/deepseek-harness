@@ -136,6 +136,7 @@ export {
 export {
   cloudProjectPublicationRecordSchema,
   projectPublicationActionProofSchema,
+  projectPublicationApprovalSchema,
   projectPublicationStateSchema,
   projectPublicationDenialCodeSchema,
   type AuthorizedCloudTaskView,
@@ -144,6 +145,7 @@ export {
   type IssueProjectPublicationChallengeInput,
   type ProjectPublicationActionChallenge,
   type ProjectPublicationActionProof,
+  type ProjectPublicationApprovalRecord,
   type ProjectPublicationDenialCode,
   type ProjectPublicationState,
   type ReconcileProjectPublicationInput,

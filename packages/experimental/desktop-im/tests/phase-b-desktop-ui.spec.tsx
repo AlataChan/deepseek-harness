@@ -539,4 +539,77 @@ describe('Phase B Desktop Client UI components', () => {
       },
     })
   })
+
+  it('CloudProjectPublicationInboxSection separates approval_suspended from approved suspended records', async () => {
+    const preApprovalSuspended: CloudProjectPublicationRecordClient = {
+      ...SAMPLE_PUBLICATION,
+      publicationId: '77777777-7777-4777-8777-777777777777',
+      state: 'approval_suspended',
+      decidedAt: null,
+      decidedByMemberId: null,
+      decidedByPersonKey: null,
+      decisionSurface: null,
+      approval: null,
+      denialCode: 'AUDIENCE_UNRESOLVED',
+      lastError: 'membership coverage is unresolved',
+      viewerRole: 'manager',
+    }
+    const postApprovalSuspended: CloudProjectPublicationRecordClient = {
+      ...SAMPLE_PUBLICATION,
+      publicationId: '88888888-8888-4888-8888-888888888888',
+      state: 'suspended',
+      decidedAt: '2026-12-14T10:02:00.000Z',
+      decidedByMemberId: 'bob-manager',
+      decidedByPersonKey: 'feishu:cli_b:org_b:open_id:ou_bob',
+      decisionSurface: 'desktop_broker',
+      approval: {
+        decision: 'approve',
+        bindingDigest: SAMPLE_PUBLICATION.bindingDigest,
+        taskId: SAMPLE_PUBLICATION.taskId,
+        revisionId: SAMPLE_PUBLICATION.revisionId,
+        destinationChatId: SAMPLE_PUBLICATION.destinationChatId,
+        destinationRouteId: SAMPLE_PUBLICATION.destinationRouteId,
+        payloadKind: SAMPLE_PUBLICATION.payloadKind,
+        summarySha256: SAMPLE_PUBLICATION.summarySha256,
+        artifactId: SAMPLE_PUBLICATION.artifactId,
+        artifactVersion: SAMPLE_PUBLICATION.artifactVersion,
+        artifactSha256: SAMPLE_PUBLICATION.artifactSha256,
+        approvedByMemberId: 'bob-manager',
+        approvedByPersonKey: 'feishu:cli_b:org_b:open_id:ou_bob',
+        surface: 'desktop_broker',
+        approvedAt: '2026-12-14T10:02:00.000Z',
+        approvedAudienceMemberKeys: ['feishu:cli_b:org_b:open_id:ou_alice', 'feishu:cli_b:org_b:open_id:ou_bob'],
+        approvedAudienceDigest: 'a'.repeat(64),
+      },
+      denialCode: 'AUDIENCE_CHANGED',
+      lastError: 'Live group membership changed since manager approval (1 removed); dispatch suspended',
+      viewerRole: 'manager',
+    }
+    const pendingCounts: number[] = []
+    const actions: CloudProjectPublicationInboxActions = {
+      listPublications: vi.fn().mockResolvedValue([preApprovalSuspended, postApprovalSuspended]),
+      getPublication: vi.fn().mockResolvedValue(preApprovalSuspended),
+      prepareBroker: vi.fn(),
+      dispatchPublication: vi.fn(),
+    }
+
+    render(
+      <CloudProjectPublicationInboxSection
+        orgStatus={MEMBER_ORG_STATUS}
+        isolation={{ isolated: true, hasActiveSession: false, session: null, brokerAvailable: true, nativeConfirmationAvailable: true }}
+        broker={makeMockBroker()}
+        actions={actions}
+        onPendingCountChange={count => pendingCounts.push(count)}
+        t={tEn}
+      />,
+    )
+
+    await waitFor(() => {
+      expect(screen.getByTestId(`cloud-project-pub-approve-dispatch-${preApprovalSuspended.publicationId}`)).toBeTruthy()
+      expect(screen.getByTestId(`cloud-project-pub-dispatch-${postApprovalSuspended.publicationId}`)).toBeTruthy()
+    })
+    expect(screen.queryByTestId(`cloud-project-pub-dispatch-${preApprovalSuspended.publicationId}`)).toBeNull()
+    expect(screen.queryByTestId(`cloud-project-pub-approve-dispatch-${postApprovalSuspended.publicationId}`)).toBeNull()
+    expect(pendingCounts.at(-1)).toBe(1)
+  })
 })
