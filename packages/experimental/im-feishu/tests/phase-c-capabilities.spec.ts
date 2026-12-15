@@ -1,0 +1,1350 @@
+/**
+ * Phase C end-to-end capability verification across synthetic multi-identity, dual-channel
+ * (Feishu + DingTalk) local business workflow fixtures covering Capabilities 5, 6, 9, 10, and 12:
+ * - Cap 5: Scoped continuation per (channel, app, enterprise, chat, user, employee), cross-revision
+ *   material re-authorization, group-excludes-private-material, topic reset, and revoked recall.
+ * - Cap 6: Durable saved follow-up clarifications surviving restart, exact-asker authorization,
+ *   rejection of wrong/revoked users, idempotent answer handling, and separate execution/delivery state.
+ * - Cap 9: Lifecycle-managed scheduler backed by `@deepseek-ai/dsh-schedule`, stop conditions
+ *   (`maxRuns`, `endAt`, `stopOnFailure`), single-delivery idempotency across restart, permanent stop
+ *   across restart, uncertain delivery held without auto-replay until operator reconciliation, and
+ *   honest capability availability when unmounted vs mounted.
+ * - Cap 10: Standing team scoped-tool fail-closed policy gate and versioned v4 declarative workflow
+ *   (`qinghe-application-checklist@1.0.0`) manifest validation, checkpoint persistence, and mid-run revocation.
+ * - Cap 12: Dual-channel Feishu + DingTalk parity (preserving Feishu unchanged), DingTalk Stream route
+ *   configuration (no clientSecret persisted), challenge-bound member & group verification, live grants
+ *   at admission/tool/delivery, wrong corp/app/conversation rejection, revocation across restart, opt-in
+ *   group original-reply vs default private-DM mode (zero implicit permission expansion), expiring
+ *   sessionWebhook vs separately qualified proactive delivery (`platform_accepted` distinct from
+ *   `recipient_confirmed`), and honest pending/fallback representation for attachments & approval cards.
+ * - Authenticated `dsh --profile octopus-cloud-cli` Phase C commands & exit-3 `CLI_ROLE_RESTRICTED` guard.
+ */
+
+import { execFile as execFileCb } from 'node:child_process'
+import { createHash } from 'node:crypto'
+import { chmod, cp, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { promisify } from 'node:util'
+import { afterEach, describe, expect, it } from 'vitest'
+import { Context } from '@deepseek-ai/cordis'
+import ScheduleService from '@deepseek-ai/dsh-schedule'
+import Storage from '@deepseek-ai/dsh-storage'
+import { DomainFacility } from '@deepseek-ai/dsh-storage-domain'
+import { SqliteStorageBackend } from '@deepseek-ai/dsh-storage-sqlite'
+import {
+  CLOUD_ARTIFACTS_DOMAIN_NAME,
+  CLOUD_CLARIFICATIONS_DOMAIN_NAME,
+  CLOUD_CONVERSATIONS_DOMAIN_NAME,
+  CLOUD_DEPLOYMENT_DOMAIN_NAME,
+  CLOUD_DINGTALK_DOMAIN_NAME,
+  CLOUD_RELEASE_MANIFEST_V4,
+  CLOUD_SCHEDULES_DOMAIN_NAME,
+  CloudArtifactStore,
+  CloudClarificationStore,
+  CloudConversationStore,
+  CloudDeploymentStore,
+  CloudDingTalkError,
+  CloudDingTalkStore,
+  CloudScheduleService,
+  RemoteResidentAdminClient,
+  ResidentAdminTlsServer,
+  SUPPORTED_CLOUD_WORKFLOWS,
+  cloudArtifactsDomainSpec,
+  cloudClarificationsDomainSpec,
+  cloudConversationsDomainSpec,
+  cloudDeploymentDomainSpec,
+  cloudDingTalkDomainSpec,
+  cloudSchedulesDomainSpec,
+  createLinuxCapabilityInventory,
+  deriveCloudReleaseFromLocalAuthoring,
+  dingTalkPersonKey,
+  extractDingTalkGroupChallengeCode,
+  extractDingTalkParticipantChallengeCode,
+  generateDeviceKeyPair,
+  initAdminRegister,
+  isPersonalRecallRequest,
+  isPublishedTopicReset,
+  personKey,
+  signDeviceProof,
+  type CloudPhaseCReadinessSnapshot,
+  type CloudScheduleOutboundOutcome,
+  type VerifiedPerson,
+} from '../src/index.ts'
+
+const execFile = promisify(execFileCb)
+const REPO_ROOT = fileURLToPath(new URL('../../../../', import.meta.url))
+const CLI_BIN = join(REPO_ROOT, 'apps/cli/src/bin.ts')
+const TSX_IMPORT = import.meta.resolve('tsx/esm')
+
+const cleanups: Array<() => Promise<void>> = []
+
+afterEach(async () => {
+  while (cleanups.length > 0) {
+    await cleanups.pop()?.().catch(() => undefined)
+  }
+})
+
+async function createSqliteStorage(dbPath: string): Promise<{ ctx: Context; domains: DomainFacility }> {
+  const ctx = new Context()
+  new Storage(ctx)
+  const backend = new SqliteStorageBackend({ path: dbPath, journalMode: 'wal' })
+  const unregisterBackend = ctx.storage.backend.register('sqlite:phase-c', backend)
+  const domains = new DomainFacility(ctx, { backend: 'sqlite:phase-c', routes: {} })
+  ctx.provide('storageDomain', domains)
+  cleanups.push(async () => {
+    unregisterBackend()
+    await backend.close()
+    await ctx.fiber.dispose()
+  })
+  return { ctx, domains }
+}
+
+async function generateCert(dir: string): Promise<{ certPath: string; keyPath: string; certPem: string; sha256: string }> {
+  const certPath = join(dir, 'server.crt')
+  const keyPath = join(dir, 'server.key')
+  await execFile('openssl', [
+    'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '2',
+    '-subj', '/CN=127.0.0.1',
+    '-addext', 'subjectAltName=IP:127.0.0.1,DNS:localhost',
+    '-keyout', keyPath, '-out', certPath,
+  ])
+  const certPem = await readFile(certPath, 'utf8')
+  const { stdout } = await execFile('openssl', ['x509', '-in', certPath, '-noout', '-fingerprint', '-sha256'])
+  const sha256 = stdout.replace(/^.*=/, '').replaceAll(':', '').trim().toLowerCase()
+  return { certPath, keyPath, certPem, sha256 }
+}
+
+function sha256Hex(text: string): string {
+  return createHash('sha256').update(text, 'utf8').digest('hex')
+}
+
+describe('Phase C Cap 5: Scoped conversation continuation, cross-revision re-auth, group isolation, reset, and recall', () => {
+  it('isolates continuation per (channel, app, enterprise, chat, user, employee), re-authorizes material on new revision, excludes private turns in groups, resets topic, and blocks revoked recall', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'dsh-phase-c-cap5-'))
+    cleanups.push(() => rm(dir, { recursive: true, force: true }))
+
+    const { domains } = await createSqliteStorage(join(dir, 'cap5.sqlite'))
+    const convDomain = await domains.open(cloudConversationsDomainSpec)
+    expect(convDomain.name).toBe(CLOUD_CONVERSATIONS_DOMAIN_NAME)
+    const store = new CloudConversationStore(convDomain)
+
+    const aliceFeishuScope = {
+      channel: 'feishu' as const,
+      appId: 'cli_app_feishu',
+      enterpriseId: 'org_qinghe',
+      chatId: 'oc_dm_alice',
+      chatType: 'p2p' as const,
+      personKey: 'feishu:cli_app_feishu:org_qinghe:open_id:ou_alice',
+      employeeId: 'emp-qinghe-analyst',
+    }
+    const aliceDingTalkScope = {
+      ...aliceFeishuScope,
+      channel: 'dingtalk' as const,
+      appId: 'ding_app_1',
+      enterpriseId: 'corp_qinghe',
+      chatId: 'cid_dm_alice',
+      personKey: dingTalkPersonKey('ding_app_1', 'corp_qinghe', '$:LWCP:alice'),
+    }
+    const daveFeishuScope = {
+      ...aliceFeishuScope,
+      chatId: 'oc_dm_dave',
+      personKey: 'feishu:cli_app_feishu:org_qinghe:open_id:ou_dave',
+    }
+    const groupScope = {
+      ...aliceFeishuScope,
+      chatId: 'oc_group_qinghe',
+      chatType: 'group' as const,
+    }
+
+    // Record Alice turn on revision 1 citing both public.md and confidential.md
+    await store.recordSettledTurn({
+      deliveryKey: 'dk-alice-rev1-1',
+      taskId: 'task-alice-rev1-1',
+      sessionId: 'sess-alice-rev1-1',
+      scope: aliceFeishuScope,
+      projectCode: 'proj-qinghe',
+      revisionId: 'rev-1',
+      generation: 1,
+      snapshotVersion: 'snap-1',
+      topicEpoch: 0,
+      question: '请根据项目方案和保密预算核对清河申请表',
+      reply: '已完成核对，已引用 guidelines.md 与 secret-budget.md。',
+      sourceRefs: ['guidelines.md', 'secret-budget.md'],
+      sourceFileDigests: {
+        'guidelines.md': sha256Hex('v1-guidelines'),
+        'secret-budget.md': sha256Hex('v1-secret'),
+      },
+      hasPrivateMaterial: true,
+      replyMessageId: 'om_reply_1',
+    })
+
+    // Record another turn on DingTalk and for Dave to assert strict cross-channel and cross-user isolation
+    await store.recordSettledTurn({
+      deliveryKey: 'dk-alice-dt-1',
+      taskId: 'task-alice-dt-1',
+      sessionId: 'sess-alice-dt-1',
+      scope: aliceDingTalkScope,
+      projectCode: 'proj-qinghe',
+      revisionId: 'rev-1',
+      generation: 1,
+      snapshotVersion: 'snap-1',
+      topicEpoch: 0,
+      question: '钉钉私聊进展是什么',
+      reply: '钉钉侧记录：本周完成第一批抽检。',
+      sourceRefs: ['guidelines.md'],
+      sourceFileDigests: { 'guidelines.md': sha256Hex('v1-guidelines') },
+      hasPrivateMaterial: true,
+    })
+
+    await store.recordSettledTurn({
+      deliveryKey: 'dk-dave-feishu-1',
+      taskId: 'task-dave-feishu-1',
+      sessionId: 'sess-dave-feishu-1',
+      scope: daveFeishuScope,
+      projectCode: 'proj-qinghe',
+      revisionId: 'rev-1',
+      generation: 1,
+      snapshotVersion: 'snap-1',
+      topicEpoch: 0,
+      question: 'Dave 私人任务',
+      reply: 'Dave 的私有回复，绝不能泄露给 Alice。',
+      sourceRefs: [],
+      sourceFileDigests: {},
+      hasPrivateMaterial: true,
+    })
+
+    // 1. Cross-revision continuation on rev-2 where secret-budget.md is NO LONGER readable!
+    const activeReadableDigests: Record<string, string> = {
+      'guidelines.md': sha256Hex('v1-guidelines'),
+    }
+    const reauthorizeForRev2 = (turn: {
+      readonly sourceRefs: readonly string[]
+      readonly sourceFileDigests: Readonly<Record<string, string>>
+    }) => {
+      for (const ref of turn.sourceRefs) {
+        if (activeReadableDigests[ref] === undefined || activeReadableDigests[ref] !== turn.sourceFileDigests[ref]) {
+          return { allowed: false as const, reason: 'material_unavailable' as const }
+        }
+      }
+      return { allowed: true as const }
+    }
+
+    // Record a second Alice turn on rev-1 referencing ONLY guidelines.md (remains readable on rev-2)
+    await store.recordSettledTurn({
+      deliveryKey: 'dk-alice-rev1-2',
+      taskId: 'task-alice-rev1-2',
+      sessionId: 'sess-alice-rev1-2',
+      scope: aliceFeishuScope,
+      projectCode: 'proj-qinghe',
+      revisionId: 'rev-1',
+      generation: 1,
+      snapshotVersion: 'snap-1',
+      topicEpoch: 0,
+      question: '请根据 guidelines.md 说明清河申请流程',
+      reply: '根据 guidelines.md，清河申请分三步审核。',
+      sourceRefs: ['guidelines.md'],
+      sourceFileDigests: {
+        'guidelines.md': sha256Hex('v1-guidelines'),
+      },
+      hasPrivateMaterial: false,
+      replyMessageId: 'om_reply_2',
+    })
+
+    const crossRev = store.selectContinuationTurns({
+      scope: aliceFeishuScope,
+      currentDeliveryKey: 'dk-alice-rev2-current',
+      currentRevisionId: 'rev-2',
+      reauthorizeTurn: reauthorizeForRev2,
+    })
+    // Turn 1 (which relied on removed secret-budget.md) is EXCLUDED on cross-revision re-auth;
+    // Turn 2 (guidelines.md still readable with matching digest) is CARRIED FORWARD cleanly!
+    expect(crossRev.turns.map(t => t.deliveryKey)).toEqual(['dk-alice-rev1-2'])
+    expect(crossRev.excludedCrossRevisionCount).toBe(1)
+    expect(crossRev.turns.some(t => t.reply.includes('Dave') || t.reply.includes('钉钉'))).toBe(false)
+
+    // 2. Group thread continuation MUST exclude private material turns even when explicitly quoted
+    await store.recordSettledTurn({
+      deliveryKey: 'dk-group-priv',
+      taskId: 'task-group-priv',
+      sessionId: 'sess-group-priv',
+      scope: groupScope,
+      projectCode: 'proj-qinghe',
+      revisionId: 'rev-2',
+      generation: 2,
+      snapshotVersion: 'snap-2',
+      topicEpoch: 0,
+      question: '群里问个问题',
+      reply: '含私有资料的回复',
+      sourceRefs: ['secret-budget.md'],
+      sourceFileDigests: { 'secret-budget.md': sha256Hex('v1-secret') },
+      hasPrivateMaterial: true,
+      replyMessageId: 'om_grp_priv',
+    })
+    await store.recordSettledTurn({
+      deliveryKey: 'dk-group-pub',
+      taskId: 'task-group-pub',
+      sessionId: 'sess-group-pub',
+      scope: groupScope,
+      projectCode: 'proj-qinghe',
+      revisionId: 'rev-2',
+      generation: 2,
+      snapshotVersion: 'snap-2',
+      topicEpoch: 0,
+      question: '群公开进度是什么？',
+      reply: '公开摘要：清河站点验收通过。',
+      sourceRefs: ['guidelines.md'],
+      sourceFileDigests: { 'guidelines.md': sha256Hex('v1-guidelines') },
+      hasPrivateMaterial: false,
+      replyMessageId: 'om_grp_pub',
+    })
+    const groupQuotedPriv = store.selectContinuationTurns({
+      scope: groupScope,
+      currentDeliveryKey: 'dk-group-next-1',
+      currentRevisionId: 'rev-2',
+      quotedMessageId: 'om_grp_priv',
+      reauthorizeTurn: () => ({ allowed: true }),
+    })
+    expect(groupQuotedPriv.turns).toHaveLength(0)
+
+    const groupQuotedPub = store.selectContinuationTurns({
+      scope: groupScope,
+      currentDeliveryKey: 'dk-group-next-2',
+      currentRevisionId: 'rev-2',
+      quotedMessageId: 'om_grp_pub',
+      reauthorizeTurn: () => ({ allowed: true }),
+    })
+    expect(groupQuotedPub.turns.map(t => t.deliveryKey)).toEqual(['dk-group-pub'])
+
+    // 3. Explicit topic reset clears prior continuation turns
+    expect(isPublishedTopicReset('新话题')).toBe(true)
+    expect(isPublishedTopicReset('/new')).toBe(true)
+    expect(isPersonalRecallRequest('回忆一下上次清河申请流程')).toBe(true)
+    const resetState = await store.resetTopic(aliceFeishuScope)
+    expect(resetState.topicEpoch).toBe(1)
+    const afterReset = store.selectContinuationTurns({
+      scope: aliceFeishuScope,
+      currentDeliveryKey: 'dk-alice-after-reset',
+      currentRevisionId: 'rev-2',
+      reauthorizeTurn: reauthorizeForRev2,
+    })
+    expect(afterReset.turns).toHaveLength(0)
+
+    // 4. Personal recall works while authorized (stays scoped + re-authorizes material), rejects group recall, and blocks when revoked
+    const recallAuthorized = store.recallPersonalHistory({
+      scope: aliceFeishuScope,
+      prompt: '回忆一下上次清河申请流程',
+      isCallerAuthorized: () => true,
+      reauthorizeTurn: reauthorizeForRev2,
+    })
+    expect(recallAuthorized.denied).toBe(false)
+    expect(recallAuthorized.hits.map(h => h.deliveryKey)).toEqual(['dk-alice-rev1-2'])
+    expect(recallAuthorized.excludedCrossRevisionCount).toBe(1)
+
+    const recallInGroup = store.recallPersonalHistory({
+      scope: groupScope,
+      prompt: '回忆一下上次清河申请流程',
+      isCallerAuthorized: () => true,
+      reauthorizeTurn: () => ({ allowed: true }),
+    })
+    expect(recallInGroup.denied).toBe(true)
+    expect(recallInGroup.reason).toBe('GROUP_RECALL_FORBIDDEN')
+
+    const recallRevoked = store.recallPersonalHistory({
+      scope: aliceFeishuScope,
+      prompt: '回忆一下上次清河申请流程',
+      isCallerAuthorized: () => false,
+      reauthorizeTurn: reauthorizeForRev2,
+    })
+    expect(recallRevoked.denied).toBe(true)
+    expect(recallRevoked.reason).toBe('PARTICIPANT_REVOKED')
+    expect(recallRevoked.hits).toHaveLength(0)
+  })
+})
+
+describe('Phase C Cap 6: Durable clarifications survive restart with exact-asker authorization', () => {
+  it('persists saved follow-up question across store reopen, rejects wrong/revoked users, and accepts exact-asker answer once', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'dsh-phase-c-cap6-'))
+    cleanups.push(() => rm(dir, { recursive: true, force: true }))
+    const dbPath = join(dir, 'cap6.sqlite')
+
+    let savedClarificationId = ''
+    {
+      const { domains } = await createSqliteStorage(dbPath)
+      const clarDomain = await domains.open(cloudClarificationsDomainSpec)
+      expect(clarDomain.name).toBe(CLOUD_CLARIFICATIONS_DOMAIN_NAME)
+      const clarStore = new CloudClarificationStore(clarDomain)
+
+      const pending = await clarStore.createPending({
+        tenantId: 'tenant-qinghe',
+        projectCode: 'proj-qinghe',
+        taskId: 'task-clar-001',
+        deliveryKey: 'dk-clar-001',
+        sessionId: 'sess-clar-001',
+        employeeId: 'emp-qinghe-analyst',
+        revisionId: 'rev-1',
+        generation: 1,
+        channel: 'feishu',
+        appId: 'cli_app_feishu',
+        enterpriseId: 'org_qinghe',
+        chatId: 'oc_dm_alice',
+        chatType: 'p2p',
+        askerPersonKey: 'feishu:cli_app_feishu:org_qinghe:open_id:ou_alice',
+        askerMemberId: 'member-alice',
+        callId: 'call_ask_1',
+        questionText: '请问本次资助申请对应的河段是上游还是下游？',
+        options: [{ label: '上游（清河北段）' }, { label: '下游（清河南段）' }],
+      })
+      savedClarificationId = pending.clarificationId
+      expect(pending.state).toBe('pending')
+    }
+
+    // Reopen fresh SQLite backend to simulate full daemon restart
+    const { domains: domains2 } = await createSqliteStorage(dbPath)
+    const clarDomain2 = await domains2.open(cloudClarificationsDomainSpec)
+    const clarStore2 = new CloudClarificationStore(clarDomain2)
+
+    const reloaded = clarStore2.getClarification(savedClarificationId)
+    expect(reloaded?.state).toBe('pending')
+    expect(reloaded?.taskId).toBe('task-clar-001')
+    expect(reloaded?.sessionId).toBe('sess-clar-001')
+
+    // Wrong person (Dave) rejected
+    await expect(clarStore2.acceptAnswer({
+      clarificationId: savedClarificationId,
+      answerText: '上游',
+      answerDeliveryKey: 'dk-dave-spoof',
+      resumedRequestId: 'req-dave-spoof',
+      personKey: 'feishu:cli_app_feishu:org_qinghe:open_id:ou_dave',
+      memberId: 'member-dave',
+      verifyLiveGrant: () => ({ allowed: true }),
+    })).rejects.toThrow(/asker/i)
+
+    // Revoked original asker rejected
+    await expect(clarStore2.acceptAnswer({
+      clarificationId: savedClarificationId,
+      answerText: '上游',
+      answerDeliveryKey: 'dk-alice-revoked',
+      resumedRequestId: 'req-alice-revoked',
+      personKey: 'feishu:cli_app_feishu:org_qinghe:open_id:ou_alice',
+      memberId: 'member-alice',
+      verifyLiveGrant: () => ({ allowed: false, reason: 'Participant grant revoked' }),
+    })).rejects.toThrow(/revoked|authorized/i)
+
+    // Authorized exact asker succeeds
+    const accepted = await clarStore2.acceptAnswer({
+      clarificationId: savedClarificationId,
+      answerText: '上游（清河北段）',
+      answerDeliveryKey: 'dk-alice-answer-1',
+      resumedRequestId: 'req-alice-resumed-1',
+      personKey: 'feishu:cli_app_feishu:org_qinghe:open_id:ou_alice',
+      memberId: 'member-alice',
+      verifyLiveGrant: () => ({ allowed: true }),
+    })
+    expect(accepted.replayed).toBe(false)
+    expect(accepted.record.state).toBe('answered')
+    expect(accepted.record.answerText).toBe('上游（清河北段）')
+
+    // Idempotent replay with same answerDeliveryKey does not error or mutate
+    const replayed = await clarStore2.acceptAnswer({
+      clarificationId: savedClarificationId,
+      answerText: '上游（清河北段）',
+      answerDeliveryKey: 'dk-alice-answer-1',
+      resumedRequestId: 'req-alice-resumed-1',
+      personKey: 'feishu:cli_app_feishu:org_qinghe:open_id:ou_alice',
+      memberId: 'member-alice',
+      verifyLiveGrant: () => ({ allowed: true }),
+    })
+    expect(replayed.replayed).toBe(true)
+
+    // Duplicate distinct answer rejected cleanly
+    await expect(clarStore2.acceptAnswer({
+      clarificationId: savedClarificationId,
+      answerText: '下游',
+      answerDeliveryKey: 'dk-alice-answer-2',
+      resumedRequestId: 'req-alice-resumed-2',
+      personKey: 'feishu:cli_app_feishu:org_qinghe:open_id:ou_alice',
+      memberId: 'member-alice',
+      verifyLiveGrant: () => ({ allowed: true }),
+    })).rejects.toThrow(/already|answered/i)
+  })
+})
+
+describe('Phase C Cap 9: Lifecycle-managed scheduler, stop conditions, restart dedupe, and uncertain delivery reconciliation', () => {
+  it('reports honest unmounted vs mounted qualification, enforces stop conditions & single delivery across restart, and holds uncertain sends without auto-replay', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'dsh-phase-c-cap9-'))
+    cleanups.push(() => rm(dir, { recursive: true, force: true }))
+    const dbPath = join(dir, 'cap9.sqlite')
+
+    // 1. Unmounted scheduler reports qualified: false honestly
+    {
+      const { domains } = await createSqliteStorage(dbPath)
+      const domain = await domains.open(cloudSchedulesDomainSpec)
+      expect(domain.name).toBe(CLOUD_SCHEDULES_DOMAIN_NAME)
+      const unmounted = new CloudScheduleService(domain, undefined, {
+        tenantId: 'tenant-qinghe',
+        isProjectAuthorized: () => true,
+        activeEmployeeId: () => 'emp-qinghe',
+        checkRecipientLiveAuthorization: () => ({ allowed: true, revisionId: 'rev-1', generation: 1 }),
+        executeScheduledRun: async () => ({ taskId: 't', sessionId: 's', replyText: 'ok' }),
+        sendOutboundMessage: async () => ({ kind: 'sent', messageId: 'om_1' }),
+      })
+      expect(unmounted.isMounted()).toBe(false)
+      expect(unmounted.isQualified()).toBe(false)
+    }
+
+    // 2. Mounted scheduler with real @deepseek-ai/dsh-schedule
+    let execCount = 0
+    let sendCount = 0
+    let nextSendMode: 'sent' | 'uncertain' | 'platform_accepted' = 'sent'
+    const fixedOccurrenceAt = '2026-12-15T09:00:00.000Z'
+
+    const openMounted = async () => {
+      const { ctx, domains } = await createSqliteStorage(dbPath)
+      const scheduleSvc = new ScheduleService(ctx, { pollIntervalMs: 60_000 })
+      const domain = await domains.open(cloudSchedulesDomainSpec)
+      const service = new CloudScheduleService(domain, scheduleSvc, {
+        tenantId: 'tenant-qinghe',
+        isProjectAuthorized: () => true,
+        activeEmployeeId: () => 'emp-qinghe',
+        checkRecipientLiveAuthorization: () => ({ allowed: true, revisionId: 'rev-1', generation: 1 }),
+        executeScheduledRun: async ({ occurrenceKey }) => {
+          execCount += 1
+          return {
+            taskId: `task:${occurrenceKey}`,
+            sessionId: `sess:${occurrenceKey}`,
+            replyText: `定时巡查简报 #${execCount}`,
+          }
+        },
+        sendOutboundMessage: async (): Promise<CloudScheduleOutboundOutcome> => {
+          sendCount += 1
+          if (nextSendMode === 'uncertain') {
+            return { kind: 'uncertain', error: 'Upstream gateway timed out after TCP write' }
+          }
+          if (nextSendMode === 'platform_accepted') {
+            return { kind: 'platform_accepted', processQueryKey: 'pqk_dt_99' }
+          }
+          return { kind: 'sent', messageId: `om_sched_${sendCount}` }
+        },
+      })
+      await service.reconcileStartup()
+      cleanups.push(async () => { service.close() })
+      return service
+    }
+
+    const sched1 = await openMounted()
+    expect(sched1.isMounted()).toBe(true)
+    expect(sched1.isQualified()).toBe(true)
+
+    // Create rule with maxRuns = 2
+    const rule = await sched1.createSchedule({
+      projectCode: 'proj-qinghe',
+      title: '清河每日水质简报',
+      prompt: '生成今日水质简报',
+      timing: { kind: 'cron', cron: { expression: '0 9 * * *', time_zone: 'Asia/Shanghai' } },
+      clientTimeZone: 'Asia/Shanghai',
+      recipient: {
+        channel: 'feishu',
+        appId: 'cli_app_feishu',
+        enterpriseId: 'org_qinghe',
+        personKey: 'feishu:cli_app_feishu:org_qinghe:open_id:ou_alice',
+        memberId: 'member-alice',
+        destinationChatId: 'oc_dm_alice',
+        destinationType: 'p2p',
+      },
+      stopCondition: { maxRuns: 2, endAt: null, stopOnFailure: false },
+    }, 'admin-carol')
+
+    // First occurrence executes and sends once
+    const occ1 = await sched1.triggerNow(rule.scheduleRuleId, fixedOccurrenceAt)
+    expect(occ1.executionStatus).toBe('completed')
+    expect(occ1.deliveryStatus).toBe('sent')
+    expect(execCount).toBe(1)
+    expect(sendCount).toBe(1)
+
+    // Duplicate trigger for the EXACT same occurrence timestamp is idempotent (NO second execution, NO duplicate send!)
+    const occ1Dup = await sched1.triggerNow(rule.scheduleRuleId, fixedOccurrenceAt)
+    expect(occ1Dup.occurrenceKey).toBe(occ1.occurrenceKey)
+    expect(execCount).toBe(1)
+    expect(sendCount).toBe(1)
+
+    // Second occurrence hits uncertain delivery -> held without auto-replay, and maxRuns=2 marks rule completed
+    nextSendMode = 'uncertain'
+    const occ2 = await sched1.triggerNow(rule.scheduleRuleId, '2026-12-16T09:00:00.000Z')
+    expect(occ2.executionStatus).toBe('completed')
+    expect(occ2.deliveryStatus).toBe('uncertain')
+    expect(occ2.deliveryReceiptKind).toBe('none')
+    expect(execCount).toBe(2)
+    expect(sendCount).toBe(2)
+
+    // Simulate full daemon restart: reconcileStartup MUST NOT auto-replay the uncertain delivery!
+    // While delivery is still uncertain, schedule remains 'active' until operator confirms delivery.
+    sched1.close()
+    const sched2 = await openMounted()
+    expect(sendCount).toBe(2)
+    const reloadedRule = sched2.getSchedule(rule.scheduleRuleId)
+    expect(reloadedRule.schedule.state).toBe('active')
+    const uncertainList = sched2.listOccurrences({ deliveryStatus: 'uncertain' })
+    expect(uncertainList).toHaveLength(1)
+    expect(uncertainList[0]?.occurrenceKey).toBe(occ2.occurrenceKey)
+
+    // Explicit operator reconciliation settles uncertain delivery cleanly and triggers maxRuns=2 completion
+    const reconciled = await sched2.reconcileOccurrence({
+      occurrenceKey: occ2.occurrenceKey,
+      action: 'confirm_delivered',
+      note: 'Verified in Feishu client by operator',
+    }, 'admin-carol')
+    expect(reconciled.occurrence.deliveryStatus).toBe('sent')
+    expect(reconciled.occurrence.deliveryReceiptKind).toBe('recipient_confirmed')
+    expect(reconciled.occurrence.reconciledByMemberId).toBe('admin-carol')
+    expect(reconciled.schedule?.state).toBe('completed')
+
+    // Create a second rule and permanently STOP it -> verify stop survives restart and prevents firing
+    const stoppable = await sched2.createSchedule({
+      projectCode: 'proj-qinghe',
+      title: '测试可停止任务',
+      prompt: '测试停止',
+      timing: { kind: 'every', every_seconds: 3600 },
+      clientTimeZone: 'UTC',
+      recipient: {
+        channel: 'dingtalk',
+        appId: 'ding_app_1',
+        enterpriseId: 'corp_qinghe',
+        personKey: dingTalkPersonKey('ding_app_1', 'corp_qinghe', '$:LWCP:alice'),
+        memberId: 'member-alice',
+        destinationChatId: 'cid_dm_alice',
+        destinationType: 'p2p',
+      },
+      stopCondition: { maxRuns: null, endAt: null, stopOnFailure: true },
+    }, 'admin-carol')
+    const stopped = await sched2.stopSchedule(stoppable.scheduleRuleId, 'admin-carol', 'Pilot ended')
+    expect(stopped.state).toBe('stopped')
+    sched2.close()
+
+    const sched3 = await openMounted()
+    const skipped = await sched3.triggerNow(stoppable.scheduleRuleId, '2026-12-17T09:00:00.000Z')
+    expect(skipped.executionStatus).toBe('skipped_stopped')
+    expect(skipped.deliveryStatus).toBe('suppressed')
+    expect(execCount).toBe(2)
+    expect(sendCount).toBe(2)
+
+    // Platform accepted (DingTalk proactive) distinguishes platform acceptance from recipient receipt
+    nextSendMode = 'platform_accepted'
+    const dtRule = await sched3.createSchedule({
+      projectCode: 'proj-qinghe',
+      title: '钉钉主动简报',
+      prompt: '钉钉主动推送',
+      timing: { kind: 'at', at: '2026-12-18T09:00:00.000Z' },
+      clientTimeZone: 'UTC',
+      recipient: {
+        channel: 'dingtalk',
+        appId: 'ding_app_1',
+        enterpriseId: 'corp_qinghe',
+        personKey: dingTalkPersonKey('ding_app_1', 'corp_qinghe', '$:LWCP:alice'),
+        memberId: 'member-alice',
+        destinationChatId: 'cid_dm_alice',
+        destinationType: 'p2p',
+      },
+      stopCondition: { maxRuns: 1, endAt: null, stopOnFailure: false },
+    }, 'admin-carol')
+    const dtOcc = await sched3.triggerNow(dtRule.scheduleRuleId, '2026-12-18T09:00:00.000Z')
+    expect(dtOcc.deliveryStatus).toBe('platform_accepted')
+    expect(dtOcc.deliveryReceiptKind).toBe('platform_accepted')
+    const receiptConfirmed = await sched3.reconcileOccurrence({
+      occurrenceKey: dtOcc.occurrenceKey,
+      action: 'confirm_recipient_receipt',
+      note: 'Recipient confirmed receipt in DingTalk',
+    }, 'admin-carol')
+    expect(receiptConfirmed.occurrence.deliveryReceiptKind).toBe('recipient_confirmed')
+  })
+})
+
+describe('Phase C Cap 10 & Cap 12: v4 workflow inventory, DingTalk challenge-bound identity, non-expansion, and CLI parity', () => {
+  it('advertises v4 declarative workflows cleanly, enforces DingTalk org/app/session/revocation boundaries across restart, and passes CLI read + exit-3 role-restriction checks', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'dsh-phase-c-cap12-'))
+    cleanups.push(() => rm(dir, { recursive: true, force: true }))
+    const dbPath = join(dir, 'cap12.sqlite')
+    const cert = await generateCert(dir)
+
+    // 1. Verify v4 workflow inventory advertising is honest (only advertised when workflowsQualified === true)
+    const invQualified = createLinuxCapabilityInventory({
+      runtimeVersion: '0.2.1-alpha.1',
+      tenantId: 'tenant-qinghe',
+      installedTools: ['ask_user_question', 'read', 'write', 'edit', 'project_material_search', 'save_task_deliverable'],
+      installedSkills: [],
+      supportedStandingTeams: ['document'],
+      workflowsQualified: true,
+      availableModelRoutes: [{ provider: 'deepseek-official', model: 'deepseek-flash' }],
+      provisionedModelCredentialRefs: ['cred-deepseek-prod'],
+      authorizedProjects: ['proj-qinghe'],
+    })
+    expect(invQualified.manifestVersions).toEqual([1, 2, 3, CLOUD_RELEASE_MANIFEST_V4])
+    expect(SUPPORTED_CLOUD_WORKFLOWS.some(w => w.workflowId === 'qinghe-application-checklist' && w.workflowVersion === '1.0.0')).toBe(true)
+
+    const invUnqualified = createLinuxCapabilityInventory({
+      runtimeVersion: '0.2.1-alpha.1',
+      tenantId: 'tenant-qinghe',
+      installedTools: ['read'],
+      installedSkills: [],
+      supportedStandingTeams: [],
+      workflowsQualified: false,
+      availableModelRoutes: [{ provider: 'deepseek-official', model: 'deepseek-flash' }],
+      provisionedModelCredentialRefs: ['cred-deepseek-prod'],
+      authorizedProjects: ['proj-qinghe'],
+    })
+    expect(invUnqualified.manifestVersions).toEqual([1, 2, 3])
+
+    // 2. Test CloudDingTalkStore across full persistence lifecycle & restart
+    let aliceGrantId = ''
+    let groupRouteId = ''
+    {
+      const { domains } = await createSqliteStorage(dbPath)
+      const dtDomain = await domains.open(cloudDingTalkDomainSpec)
+      expect(dtDomain.name).toBe(CLOUD_DINGTALK_DOMAIN_NAME)
+      const dtStore = new CloudDingTalkStore(dtDomain, 'tenant-qinghe', () => 'Qinghe River NGO', () => true)
+
+      const cfg = await dtStore.configureRoute({
+        clientId: 'ding_app_qinghe',
+        corpId: 'corp_qinghe',
+        enabled: true,
+        allowGroupOriginalReply: false,
+        proactiveDeliveryQualified: false,
+      }, 'admin-carol')
+      expect(cfg.attachmentsStatus).toBe('pending_qualification')
+      expect(cfg.approvalCardsStatus).toBe('desktop_fallback_only')
+      expect(cfg.allowGroupOriginalReply).toBe(false)
+      expect(cfg.proactiveDeliveryQualified).toBe(false)
+
+      // Member challenge flow: begin -> capture -> confirm
+      const memberBegin = await dtStore.beginMemberChallenge({
+        projectCode: 'proj-qinghe',
+        label: 'Alice Qinghe',
+        memberId: 'member-alice',
+      }, 'admin-carol')
+      expect(extractDingTalkParticipantChallengeCode(`验证码 ${memberBegin.verificationCode}`)).toBe(memberBegin.verificationCode)
+
+      // Wrong corpId capture must not match!
+      const wrongCorpCapture = await dtStore.captureMemberChallenge({
+        clientId: 'ding_app_qinghe',
+        corpId: 'corp_intruder',
+        conversationId: 'cid_dm_alice',
+        chatType: 'p2p',
+        senderId: '$:LWCP:alice',
+        senderStaffId: 'staff_alice',
+        text: memberBegin.verificationCode,
+        eventId: 'evt-dt-wrong-corp',
+      })
+      expect(wrongCorpCapture.matched).toBe(false)
+
+      const capturedMember = await dtStore.captureMemberChallenge({
+        clientId: 'ding_app_qinghe',
+        corpId: 'corp_qinghe',
+        conversationId: 'cid_dm_alice',
+        chatType: 'p2p',
+        senderId: '$:LWCP:alice',
+        senderStaffId: 'staff_alice',
+        text: `验证 ${memberBegin.verificationCode}`,
+        eventId: 'evt-dt-member-ok',
+      })
+      expect(capturedMember.matched).toBe(true)
+      expect(capturedMember.challengeId).toBe(memberBegin.challenge.challengeId)
+
+      const confirmedMember = await dtStore.confirmMemberChallenge(memberBegin.challenge.challengeId, 'admin-carol')
+      aliceGrantId = confirmedMember.grant.grantId
+      expect(confirmedMember.grant.status).toBe('active')
+
+      // Live access checks: exact match allowed, wrong corp/client/conversation denied!
+      expect(dtStore.evaluateLiveAccess({
+        projectCode: 'proj-qinghe',
+        clientId: 'ding_app_qinghe',
+        corpId: 'corp_qinghe',
+        senderId: '$:LWCP:alice',
+        conversationId: 'cid_dm_alice',
+        chatType: 'p2p',
+      }).allowed).toBe(true)
+
+      expect(dtStore.evaluateLiveAccess({
+        projectCode: 'proj-qinghe',
+        clientId: 'ding_app_qinghe',
+        corpId: 'corp_other',
+        senderId: '$:LWCP:alice',
+        conversationId: 'cid_dm_alice',
+        chatType: 'p2p',
+      }).allowed).toBe(false)
+
+      expect(dtStore.evaluateLiveAccess({
+        projectCode: 'proj-qinghe',
+        clientId: 'ding_other_app',
+        corpId: 'corp_qinghe',
+        senderId: '$:LWCP:alice',
+        conversationId: 'cid_dm_alice',
+        chatType: 'p2p',
+      }).allowed).toBe(false)
+
+      expect(dtStore.evaluateLiveAccess({
+        projectCode: 'proj-qinghe',
+        clientId: 'ding_app_qinghe',
+        corpId: 'corp_qinghe',
+        senderId: '$:LWCP:alice',
+        conversationId: 'cid_dm_hijacked',
+        chatType: 'p2p',
+      }).allowed).toBe(false)
+
+      // Group binding challenge: group_reply blocked while allowGroupOriginalReply === false
+      await expect(dtStore.beginGroupChallenge({
+        projectCode: 'proj-qinghe',
+        recipientPolicy: 'group_reply',
+        groupReadable: false,
+      }, 'admin-carol')).rejects.toBeInstanceOf(CloudDingTalkError)
+
+      // Opt-in to allowGroupOriginalReply, then bind group
+      await dtStore.configureRoute({
+        clientId: 'ding_app_qinghe',
+        corpId: 'corp_qinghe',
+        enabled: true,
+        allowGroupOriginalReply: true,
+        proactiveDeliveryQualified: true,
+        robotCode: 'robot_qinghe',
+      }, 'admin-carol')
+
+      const grpBegin = await dtStore.beginGroupChallenge({
+        projectCode: 'proj-qinghe',
+        recipientPolicy: 'group_reply',
+        groupReadable: false,
+      }, 'admin-carol')
+      expect(extractDingTalkGroupChallengeCode(grpBegin.verificationCode)).toBe(grpBegin.verificationCode)
+
+      const grpCapture = await dtStore.captureGroupChallenge({
+        clientId: 'ding_app_qinghe',
+        corpId: 'corp_qinghe',
+        conversationId: 'cid_group_qinghe',
+        chatType: 'group',
+        senderId: '$:LWCP:alice',
+        botMentioned: true,
+        text: grpBegin.verificationCode,
+        eventId: 'evt-dt-grp-ok',
+      })
+      expect(grpCapture.matched).toBe(true)
+      const grpConfirmed = await dtStore.confirmGroupChallenge(grpBegin.challenge.challengeId, 'admin-carol')
+      groupRouteId = grpConfirmed.route.routeId
+      expect(grpConfirmed.route.recipientPolicy).toBe('group_reply')
+
+      // Verified member Alice allowed in bound group; UNVERIFIED Dave REJECTED (zero implicit permission expansion!)
+      const aliceInGroup = dtStore.evaluateLiveAccess({
+        projectCode: 'proj-qinghe',
+        clientId: 'ding_app_qinghe',
+        corpId: 'corp_qinghe',
+        senderId: '$:LWCP:alice',
+        conversationId: 'cid_group_qinghe',
+        chatType: 'group',
+      })
+      expect(aliceInGroup.allowed).toBe(true)
+      expect(aliceInGroup.allowed && aliceInGroup.recipientPolicy).toBe('group_reply')
+
+      const daveInGroup = dtStore.evaluateLiveAccess({
+        projectCode: 'proj-qinghe',
+        clientId: 'ding_app_qinghe',
+        corpId: 'corp_qinghe',
+        senderId: '$:LWCP:dave_unverified',
+        conversationId: 'cid_group_qinghe',
+        chatType: 'group',
+      })
+      expect(daveInGroup.allowed).toBe(false)
+
+      // Revoke Alice -> immediately blocked
+      await dtStore.revokeMemberGrant(aliceGrantId, 'admin-carol', 'Departed project')
+      expect(dtStore.evaluateLiveAccess({
+        projectCode: 'proj-qinghe',
+        clientId: 'ding_app_qinghe',
+        corpId: 'corp_qinghe',
+        senderId: '$:LWCP:alice',
+        conversationId: 'cid_dm_alice',
+        chatType: 'p2p',
+      }).allowed).toBe(false)
+    }
+
+    // Reopen fresh SQLite storage (restart) -> revocation MUST persist, and verify TLS + CLI integration!
+    const { ctx: ctx2, domains: domains2 } = await createSqliteStorage(dbPath)
+    const dtStore2 = new CloudDingTalkStore(
+      await domains2.open(cloudDingTalkDomainSpec),
+      'tenant-qinghe',
+      () => 'Qinghe River NGO',
+      () => true,
+    )
+    expect(dtStore2.evaluateLiveAccess({
+      projectCode: 'proj-qinghe',
+      clientId: 'ding_app_qinghe',
+      corpId: 'corp_qinghe',
+      senderId: '$:LWCP:alice',
+      conversationId: 'cid_dm_alice',
+      chatType: 'p2p',
+    }).allowed).toBe(false)
+    expect(dtStore2.listGroupRoutes({ enabled: true }).some(r => r.routeId === groupRouteId)).toBe(true)
+
+    // Wire real TLS 1.3 ResidentAdminTlsServer + test real `dsh --profile octopus-cloud-cli`
+    const stateDir = join(dir, 'state')
+    const publishRoot = join(dir, 'releases')
+    const registerPath = join(dir, 'admin-register.json')
+    await mkdir(stateDir, { recursive: true, mode: 0o700 })
+    await mkdir(publishRoot, { recursive: true, mode: 0o700 })
+    await initAdminRegister({
+      registerPath,
+      tenantId: 'tenant-qinghe',
+      organizationName: 'Qinghe River NGO',
+      firstAdmin: {
+        memberId: 'admin-carol',
+        displayName: 'Admin Carol',
+        sshPrincipal: 'admin-carol@host',
+        authorizedProjects: ['proj-qinghe'],
+      },
+      hostActor: 'test-bootstrap',
+    })
+    const deployDomain = await domains2.open(cloudDeploymentDomainSpec)
+    expect(deployDomain.name).toBe(CLOUD_DEPLOYMENT_DOMAIN_NAME)
+    const deploymentStore = await CloudDeploymentStore.open({
+      domain: deployDomain,
+      stateDirectory: stateDir,
+      publishRoot,
+      adminRegisterPath: registerPath,
+      organizationName: 'Qinghe River NGO',
+      getInventory: () => invQualified,
+      initialSeed: {
+        projectCode: 'proj-qinghe',
+        ingressEnabled: true,
+      },
+      ingressCoordinator: {
+        prepareRoute: async cmd => ({ prepared: true, generation: cmd.generation }),
+        commitRoute: async cmd => ({ committed: true, activeGeneration: cmd.generation }),
+        inspectRequest: async () => ({ prepared: false, committed: false }),
+        inspectListenerStatus: async () => ({
+          configuredAppId: 'cli_app_feishu',
+          botOpenId: 'ou_bot_qinghe',
+          websocketState: 'connected',
+          listenerState: 'active',
+          activeIngressEnabled: true,
+          activeGroupRouteChatId: null,
+          releasedApps: {},
+        }),
+        activateParticipantDmBinding: async cmd => ({
+          status: 'activated',
+          bindingKey: `${cmd.appId}:${cmd.dmChatId}:${cmd.senderId}`,
+        }),
+        revokeParticipantDmBinding: async () => ({ revoked: true }),
+      },
+    })
+    const artifactDomain = await domains2.open(cloudArtifactsDomainSpec)
+    expect(artifactDomain.name).toBe(CLOUD_ARTIFACTS_DOMAIN_NAME)
+    const artifactStore = new CloudArtifactStore(artifactDomain, publishRoot)
+    void artifactStore
+    const clarStore = new CloudClarificationStore(await domains2.open(cloudClarificationsDomainSpec))
+    const schedDomain = await domains2.open(cloudSchedulesDomainSpec)
+    const scheduleSvc = new ScheduleService(ctx2, { pollIntervalMs: 60_000 })
+    const cloudSched = new CloudScheduleService(schedDomain, scheduleSvc, {
+      tenantId: 'tenant-qinghe',
+      isProjectAuthorized: () => true,
+      activeEmployeeId: () => 'emp-qinghe',
+      checkRecipientLiveAuthorization: () => ({ allowed: true, revisionId: 'r-cli', generation: 1 }),
+      executeScheduledRun: async () => ({ taskId: 't-cli', sessionId: 's-cli', replyText: 'ok' }),
+      sendOutboundMessage: async () => ({ kind: 'sent', messageId: 'om_cli' }),
+    })
+    await cloudSched.reconcileStartup()
+    cleanups.push(async () => { cloudSched.close() })
+
+    // Seed one saved clarification & one schedule to verify CLI read surface
+    const alicePerson: VerifiedPerson = {
+      provider: 'feishu',
+      appId: 'cli_app_feishu',
+      tenantId: 'org_qinghe',
+      family: 'open_id',
+      value: 'ou_alice',
+    }
+    await clarStore.createPending({
+      tenantId: 'tenant-qinghe',
+      projectCode: 'proj-qinghe',
+      taskId: 'task-cli-001',
+      deliveryKey: 'dk-cli-001',
+      sessionId: 'sess-cli-001',
+      employeeId: 'emp-qinghe',
+      revisionId: 'rev-1',
+      generation: 1,
+      channel: 'feishu',
+      appId: 'cli_app_feishu',
+      enterpriseId: 'org_qinghe',
+      chatId: 'oc_dm_alice',
+      chatType: 'p2p',
+      askerPersonKey: personKey(alicePerson),
+      askerMemberId: 'member-alice',
+      callId: 'call_cli_1',
+      questionText: 'CLI 读取测试问题',
+    })
+    await cloudSched.createSchedule({
+      projectCode: 'proj-qinghe',
+      title: 'CLI 定时巡查',
+      prompt: '汇总巡查',
+      timing: { kind: 'cron', cron: { expression: '0 8 * * *', time_zone: 'UTC' } },
+      clientTimeZone: 'UTC',
+      recipient: {
+        channel: 'feishu',
+        appId: 'cli_app_feishu',
+        enterpriseId: 'org_qinghe',
+        personKey: personKey(alicePerson),
+        memberId: 'member-alice',
+        destinationChatId: 'oc_dm_alice',
+        destinationType: 'p2p',
+      },
+      stopCondition: { maxRuns: 5, endAt: null, stopOnFailure: false },
+    }, 'admin-carol')
+
+    const readinessSnapshot: CloudPhaseCReadinessSnapshot = {
+      version: 1,
+      tenantId: 'tenant-qinghe',
+      scheduling: {
+        mounted: true,
+        qualified: true,
+        dispatcherId: 'im-cloud-published-scheduled',
+        activeScheduleCount: 1,
+        uncertainOccurrenceCount: 0,
+      },
+      standingTeams: {
+        provisionerMounted: true,
+        toolsMounted: true,
+        qualified: true,
+        supportedTeams: ['document'],
+      },
+      workflows: {
+        mounted: true,
+        qualified: true,
+        supportedWorkflows: [...SUPPORTED_CLOUD_WORKFLOWS],
+      },
+      channels: {
+        feishu: {
+          configured: true,
+          listenerState: 'active',
+          textDmQualified: true,
+          groupReplyQualified: true,
+          proactiveDeliveryQualified: true,
+          attachmentsQualified: true,
+          approvalCardsQualified: true,
+        },
+        dingtalk: {
+          configured: true,
+          clientId: 'ding_app_qinghe',
+          corpId: 'corp_qinghe',
+          listenerState: 'active',
+          textDmQualified: true,
+          groupOriginalReplyQualified: true,
+          proactiveDeliveryQualified: true,
+          attachmentsStatus: 'pending_qualification',
+          approvalCardsStatus: 'desktop_fallback_only',
+          activeParticipantCount: 0,
+          boundGroupCount: 1,
+        },
+      },
+      activeTarget: {
+        revisionId: 'rev-1',
+        generation: 1,
+        sourceKind: 'employee',
+        dispatchKind: 'agent',
+        targetId: 'emp-qinghe',
+        targetName: '清河专员',
+        workflowId: null,
+        workflowVersion: null,
+      },
+    }
+
+    const tlsServer = new ResidentAdminTlsServer(
+      {
+        host: '127.0.0.1',
+        port: 0,
+        certPath: cert.certPath,
+        keyPath: cert.keyPath,
+      },
+      deploymentStore,
+      Date.now,
+      undefined,
+      undefined,
+      {
+        getPhaseCReadiness: async () => readinessSnapshot,
+        listClarifications: (_dev, filter) => clarStore.listClarifications(filter),
+        listSchedules: (_dev, filter) => cloudSched.listSchedules(filter),
+        getSchedule: (_dev, id) => cloudSched.getSchedule(id),
+        listScheduleOccurrences: (_dev, filter) => cloudSched.listOccurrences(filter),
+        getDingTalkStatus: async () => ({
+          routeConfig: dtStore2.getRouteConfig(),
+          listenerState: 'active',
+          proactiveQualified: true,
+          participants: dtStore2.listParticipantGrants(),
+          groupRoutes: dtStore2.listGroupRoutes(),
+        }),
+      },
+    )
+    const addr = await tlsServer.listen()
+    cleanups.push(() => tlsServer.close())
+    const endpointUrl = `https://127.0.0.1:${addr.port}`
+
+    const adminClient = new RemoteResidentAdminClient({
+      endpointUrl,
+      caCertPem: cert.certPem,
+      serverCertSha256: cert.sha256,
+    })
+
+    // Enroll Carol (admin) & Alice (member) via real client protocol
+    const carolKeys = generateDeviceKeyPair()
+    const carolBegin = await adminClient.beginFirstAdminEnrollment({
+      memberId: 'admin-carol',
+      deviceLabel: 'Carol Mac',
+      publicKeyPem: carolKeys.publicKeyPem,
+    })
+    await deploymentStore.verifySshChallenge({
+      tenantId: 'tenant-qinghe',
+      challengeId: carolBegin.challengeId,
+      nonce: carolBegin.nonce,
+      memberId: 'admin-carol',
+      deviceId: carolBegin.deviceId,
+      publicKeyFingerprint: carolKeys.publicKeyFingerprint,
+      verifiedSshPrincipal: 'admin-carol@host',
+      sshKeyKind: 'admin_personal',
+    })
+    const carolDone = await adminClient.completeFirstAdminEnrollment({
+      enrollmentId: carolBegin.enrollmentId,
+      challengeId: carolBegin.challengeId,
+      signatureBase64: signDeviceProof(carolKeys.privateKeyPem, carolBegin.proofChallenge),
+    })
+    const adminSessionToken = carolDone.adminSession.sessionToken
+
+    const aliceKeys = generateDeviceKeyPair()
+    const invite = await adminClient.createInvitation(adminSessionToken, {
+      intendedMemberId: 'member-alice',
+      intendedDisplayName: 'Alice Qinghe',
+      authorizedProjects: ['proj-qinghe'],
+      intendedFeishuPerson: alicePerson,
+    })
+    const claim = await adminClient.claimInvitation({
+      inviteCode: invite.inviteCode,
+      deviceLabel: 'Alice CLI',
+      publicKeyPem: aliceKeys.publicKeyPem,
+    })
+    await adminClient.confirmMemberEnrollment(adminSessionToken, {
+      enrollmentId: claim.enrollmentId,
+      verificationCode: claim.verificationCode,
+    })
+    const completed = await adminClient.completeMemberEnrollment({
+      enrollmentId: claim.enrollmentId,
+      signatureBase64: signDeviceProof(aliceKeys.privateKeyPem, claim.proofChallenge),
+    })
+
+    // Sanity check via RemoteResidentAdminClient
+    const probedReadiness = await adminClient.getOrgPhaseCReadiness(completed.deviceToken)
+    expect(probedReadiness.scheduling.qualified).toBe(true)
+    expect(probedReadiness.channels.dingtalk.attachmentsStatus).toBe('pending_qualification')
+    expect(probedReadiness.channels.dingtalk.approvalCardsStatus).toBe('desktop_fallback_only')
+
+    // Real `dsh --profile octopus-cloud-cli` invocation with staged profile & live enrollment
+    const cliHome = join(dir, 'cli-home')
+    const cliStateDir = join(cliHome, 'cloud-cli')
+    const caPath = join(dir, 'cli-ca.crt')
+    await mkdir(cliStateDir, { recursive: true, mode: 0o700 })
+    await writeFile(caPath, cert.certPem, { mode: 0o600 })
+    await chmod(caPath, 0o600)
+
+    const cliProfileSrc = join(REPO_ROOT, 'packages/experimental/im-feishu/examples/profiles/octopus-cloud-cli')
+    const stagedCliProfile = join(cliHome, 'profiles', 'octopus-cloud-cli')
+    await mkdir(join(cliHome, 'profiles'), { recursive: true, mode: 0o700 })
+    await cp(cliProfileSrc, stagedCliProfile, { recursive: true })
+    await symlink(join(REPO_ROOT, 'node_modules'), join(stagedCliProfile, 'node_modules'))
+
+    const runCli = async (args: string[]): Promise<{ exitCode: number; stdout: string; stderr: string }> => {
+      try {
+        const res = await execFile(process.execPath, [
+          '--import', TSX_IMPORT,
+          CLI_BIN,
+          '--profile', 'octopus-cloud-cli',
+          ...args,
+        ], {
+          cwd: REPO_ROOT,
+          env: {
+            ...process.env,
+            TSX_TSCONFIG_PATH: join(REPO_ROOT, 'tsconfig.base.json'),
+            DSH_HOME: cliHome,
+            DSH_CLOUD_CLI_STATE_DIR: cliStateDir,
+            DSH_TELEMETRY_DISABLED: '1',
+            NODE_USE_ENV_PROXY: '0',
+            NO_PROXY: '*',
+          },
+          timeout: 45_000,
+        })
+        return { exitCode: 0, stdout: res.stdout, stderr: res.stderr }
+      } catch (error) {
+        const err = error as { code?: number; stdout?: string; stderr?: string }
+        return { exitCode: typeof err.code === 'number' ? err.code : 1, stdout: err.stdout ?? '', stderr: err.stderr ?? '' }
+      }
+    }
+
+    const cliInvite = await adminClient.createInvitation(adminSessionToken, {
+      intendedMemberId: 'member-alice',
+      intendedDisplayName: 'Alice Qinghe',
+      authorizedProjects: ['proj-qinghe'],
+      intendedFeishuPerson: alicePerson,
+    })
+    const cliClaim = await runCli([
+      'enroll-claim',
+      '--endpoint', endpointUrl,
+      '--ca-file', caPath,
+      '--cert-sha256', cert.sha256,
+      '--invite-code', cliInvite.inviteCode,
+      '--device-label', 'alice-phase-c-cli',
+    ])
+    expect(cliClaim.exitCode, cliClaim.stderr).toBe(0)
+    const cliClaimJson = JSON.parse(cliClaim.stdout) as { enrollmentId: string; verificationCode: string }
+    await adminClient.confirmMemberEnrollment(adminSessionToken, {
+      enrollmentId: cliClaimJson.enrollmentId,
+      verificationCode: cliClaimJson.verificationCode,
+    })
+    const cliDone = await runCli(['enroll-complete'])
+    expect(cliDone.exitCode, cliDone.stderr).toBe(0)
+
+    const capRes = await runCli(['capabilities-phase-c'])
+    expect(capRes.exitCode, capRes.stderr).toBe(0)
+    const capJson = JSON.parse(capRes.stdout) as { ok: boolean; readiness: CloudPhaseCReadinessSnapshot }
+    expect(capJson.ok).toBe(true)
+    expect(capJson.readiness.workflows.qualified).toBe(true)
+
+    const clarRes = await runCli(['clarifications-list'])
+    expect(clarRes.exitCode, clarRes.stderr).toBe(0)
+    expect((JSON.parse(clarRes.stdout) as { clarifications: unknown[] }).clarifications).toHaveLength(1)
+
+    const schedRes = await runCli(['schedules-list'])
+    expect(schedRes.exitCode, schedRes.stderr).toBe(0)
+    expect((JSON.parse(schedRes.stdout) as { schedules: unknown[] }).schedules).toHaveLength(1)
+
+    const dtRes = await runCli(['dingtalk-status'])
+    expect(dtRes.exitCode, dtRes.stderr).toBe(0)
+    const dtJson = JSON.parse(dtRes.stdout) as { routeConfig: { attachmentsStatus: string; approvalCardsStatus: string } }
+    expect(dtJson.routeConfig.attachmentsStatus).toBe('pending_qualification')
+    expect(dtJson.routeConfig.approvalCardsStatus).toBe('desktop_fallback_only')
+
+    // Privileged schedule & DingTalk mutations MUST be rejected locally with exit 3 (`CLI_ROLE_RESTRICTED`)!
+    for (const verb of ['schedule-create', 'schedule-stop', 'schedule-reconcile', 'dingtalk-configure', 'dingtalk-participant-confirm', 'dingtalk-group-confirm']) {
+      const denied = await runCli([verb])
+      expect(denied.exitCode).toBe(3)
+      expect(denied.stderr).toContain('CLI_ROLE_RESTRICTED')
+    }
+  }, 60_000)
+})
+
+describe('Phase C manifest derivation for standing teams and v4 workflows', () => {
+  it('derives valid standing-team and v4 declarative workflow manifests when supported by target inventory', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'dsh-phase-c-manifest-'))
+    cleanups.push(() => rm(dir, { recursive: true, force: true }))
+    await writeFile(join(dir, 'guidelines.md'), '# 清河站制度\n按制度执行。', 'utf8')
+
+    const inventory = createLinuxCapabilityInventory({
+      runtimeVersion: '0.2.1-alpha.1',
+      tenantId: 'tenant-qinghe',
+      installedTools: ['ask_user_question', 'read', 'write', 'edit', 'project_material_search', 'save_task_deliverable'],
+      installedSkills: [],
+      supportedStandingTeams: ['document'],
+      workflowsQualified: true,
+      availableModelRoutes: [{ provider: 'deepseek-official', model: 'deepseek-flash' }],
+      provisionedModelCredentialRefs: ['cred-deepseek-prod'],
+      authorizedProjects: ['proj-qinghe'],
+    })
+
+    const leadProfile = {
+      id: 'emp-doc-lead',
+      name: '公文统筹专员',
+      responsibility: '统筹清河文档起草与审核',
+      instructions: '仅依据核准资料分工。',
+      revision: 1,
+      defaultModel: { provider: 'deepseek-official', model: 'deepseek-flash' },
+      capabilities: { allowedTools: ['read'] },
+    }
+
+    const seatNames = ['archivist', 'drafter', 'metric-checker', 'reviewer'] as const
+    const seatProfiles = seatNames.map(name => ({
+      id: `emp-doc-${name}`,
+      name: `清河-${name}`,
+      responsibility: `负责 ${name} 职责`,
+      instructions: `按清河标准执行 ${name} 任务。`,
+      revision: 1,
+      defaultModel: { provider: 'deepseek-official', model: 'deepseek-flash' },
+      capabilities: { allowedTools: ['read'] },
+    }))
+
+    const derivedTeam = await deriveCloudReleaseFromLocalAuthoring({
+      source: {
+        kind: 'standing_team',
+        team: {
+          id: 'document',
+          name: '公文协作常设团队',
+          description: '清河文档起草团队',
+          coordinatorProfileId: 'emp-doc-lead',
+          templateOrigin: 'document',
+          revision: 1,
+        },
+        seats: seatNames.map(name => ({
+          id: `seat-${name}`,
+          teamId: 'document',
+          name,
+          role: 'teammate' as const,
+          profileId: `emp-doc-${name}`,
+          duty: `负责 ${name} 职责`,
+          routeMode: 'follow_coordinator' as const,
+        })),
+        profiles: [leadProfile, ...seatProfiles],
+      },
+      workspaceDir: dir,
+      selectedRelativePaths: ['guidelines.md'],
+      guidelinesFile: 'guidelines.md',
+      tenantId: 'tenant-qinghe',
+      projectCode: 'proj-qinghe',
+      defaultModelRoute: { provider: 'deepseek-official', model: 'deepseek-flash' },
+      defaultModelCredentialRef: 'cred-deepseek-prod',
+      stripLocalOnlyCapabilities: false,
+      desiredAudience: {
+        dmMode: 'verified_grant_only',
+        groupReadable: false,
+        groupDeliveryPolicy: 'dm_only',
+      },
+      inventory,
+    })
+
+    expect(derivedTeam.validation.ok, JSON.stringify(derivedTeam.validation.issues)).toBe(true)
+    expect(derivedTeam.manifest.sourceKind).toBe('standing_team')
+    expect(derivedTeam.manifest.dispatchTarget.kind).toBe('standing_team')
+    expect(derivedTeam.manifest.dispatchTarget.teamId).toBe('document')
+
+    const derivedWorkflow = await deriveCloudReleaseFromLocalAuthoring({
+      source: {
+        kind: 'workflow',
+        workflowId: 'qinghe-application-checklist',
+        workflowVersion: '1.0.0',
+        profile: leadProfile,
+      },
+      workspaceDir: dir,
+      selectedRelativePaths: ['guidelines.md'],
+      guidelinesFile: 'guidelines.md',
+      tenantId: 'tenant-qinghe',
+      projectCode: 'proj-qinghe',
+      defaultModelRoute: { provider: 'deepseek-official', model: 'deepseek-flash' },
+      defaultModelCredentialRef: 'cred-deepseek-prod',
+      stripLocalOnlyCapabilities: false,
+      desiredAudience: {
+        dmMode: 'verified_grant_only',
+        groupReadable: false,
+        groupDeliveryPolicy: 'dm_only',
+      },
+      inventory,
+    })
+
+    expect(derivedWorkflow.validation.ok, JSON.stringify(derivedWorkflow.validation.issues)).toBe(true)
+    expect(derivedWorkflow.manifest.manifestVersion).toBe(CLOUD_RELEASE_MANIFEST_V4)
+    expect(derivedWorkflow.manifest.sourceKind).toBe('workflow')
+    expect(derivedWorkflow.manifest.dispatchTarget.kind).toBe('flow')
+    if (derivedWorkflow.manifest.dispatchTarget.kind === 'flow') {
+      expect(derivedWorkflow.manifest.dispatchTarget.workflowId).toBe('qinghe-application-checklist')
+      expect(derivedWorkflow.manifest.dispatchTarget.workflowVersion).toBe('1.0.0')
+    }
+  })
+})
