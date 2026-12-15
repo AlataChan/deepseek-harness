@@ -10,6 +10,7 @@
  */
 
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { RemoteError } from '@deepseek-ai/dsh-typert-protocol'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { CloudReleaseReviewForm, type CloudReleaseReviewActions } from '../src/client/CloudReleaseReviewForm.tsx'
 import { CloudTasksArtifactsSection, type CloudTasksArtifactsActions } from '../src/client/CloudTasksArtifactsSection.tsx'
@@ -763,5 +764,182 @@ describe('Phase B Desktop Client UI components', () => {
       expect(screen.queryByTestId('cloud-project-pub-error')).toBeNull()
       expect(screen.getByTestId(`cloud-project-pub-card-${pubId}`).textContent).toContain(en.cloudProjPubStateSent)
     })
+  })
+
+  it('CloudProjectPublicationInboxSection refreshes on prepareBroker server rejections, preserves primary error when reload fails, and skips redundant reload on local cancellation/config errors', async () => {
+    const pubId = SAMPLE_PUBLICATION.publicationId
+    const pendingRec: CloudProjectPublicationRecordClient = {
+      ...SAMPLE_PUBLICATION,
+      state: 'pending_approval',
+      decidedAt: null,
+      decidedByMemberId: null,
+      decidedByPersonKey: null,
+      decisionSurface: null,
+      approval: null,
+      denialCode: null,
+      lastError: null,
+      viewerRole: 'manager',
+    }
+    const expiredRec: CloudProjectPublicationRecordClient = {
+      ...pendingRec,
+      state: 'expired',
+      denialCode: 'PUBLICATION_EXPIRED',
+      lastError: 'Publication approval request expired before confirmation',
+    }
+    const uncertainRec: CloudProjectPublicationRecordClient = {
+      ...pendingRec,
+      state: 'uncertain',
+      decidedAt: '2026-12-14T10:02:00.000Z',
+      decidedByMemberId: 'bob-manager',
+      decidedByPersonKey: 'feishu:cli_b:org_b:open_id:ou_bob',
+      decisionSurface: 'desktop_broker',
+    }
+    const suppressedRec: CloudProjectPublicationRecordClient = {
+      ...uncertainRec,
+      state: 'suppressed',
+    }
+
+    let currentRecord: CloudProjectPublicationRecordClient = pendingRec
+    let failNextList = false
+    const listPublications = vi.fn().mockImplementation(async (filter?: { readonly state?: string | undefined }) => {
+      if (failNextList) {
+        failNextList = false
+        throw new Error('Transient list fetch outage')
+      }
+      if (filter?.state && filter.state !== currentRecord.state) return []
+      return [currentRecord]
+    })
+    const actionProof = {
+      challengeId: '55555555-5555-4555-8555-555555555555',
+      deviceId: '66666666-6666-4666-8666-666666666666',
+      signatureBase64: 'AAAA',
+      expiresAt: '2026-12-14T10:12:00.000Z',
+    }
+    const prepareBroker = vi.fn()
+      // 1. User cancellation test: prepare succeeds, then broker throws PROJECT_PUBLICATION_CONFIRMATION_CANCELLED.
+      .mockResolvedValueOnce({
+        record: pendingRec,
+        organizationName: 'Octopus Phase B NGO',
+        endpointUrl: MEMBER_ORG_STATUS.endpointUrl!,
+        caCertPem: MEMBER_ORG_STATUS.caCertPem,
+        serverCertSha256: MEMBER_ORG_STATUS.serverCertSha256,
+        actionProof,
+      })
+      // 2. Local config error (desktopIm/cloud-not-configured) skips redundant reload.
+      .mockRejectedValueOnce(new RemoteError('desktopIm/cloud-not-configured', 'Pinned Linux TLS trust anchor is required', {}))
+      // 3. Transport error (statusCode 0) skips redundant reload.
+      .mockRejectedValueOnce(new RemoteError('desktopIm/cloud-admin-rejected', 'connect ECONNREFUSED', {
+        code: 'TRANSPORT_ERROR',
+        statusCode: 0,
+      }))
+      // 4. Primary error preserved even when follow-up reload fails.
+      .mockImplementationOnce(async () => {
+        failNextList = true
+        throw new RemoteError('desktopIm/cloud-admin-rejected', 'PUBLICATION_EXPIRED: Publication approval request has expired', {
+          code: 'PUBLICATION_EXPIRED',
+          statusCode: 409,
+        })
+      })
+      // 5. Server expiry on prepareBroker reloads inbox -> card updates from Pending to Expired.
+      .mockImplementationOnce(async () => {
+        currentRecord = expiredRec
+        throw new RemoteError('desktopIm/cloud-admin-rejected', 'PUBLICATION_EXPIRED: Publication approval request has expired', {
+          code: 'PUBLICATION_EXPIRED',
+          statusCode: 409,
+        })
+      })
+      // 6. Concurrent reconciliation on prepareBroker under 'uncertain' filter removes stale card cleanly.
+      .mockImplementationOnce(async () => {
+        currentRecord = suppressedRec
+        throw new RemoteError(
+          'desktopIm/cloud-admin-rejected',
+          'INVALID_STATE_TRANSITION: Only \'uncertain\' publications can be reconciled; got \'suppressed\'',
+          { code: 'INVALID_STATE_TRANSITION', statusCode: 409 },
+        )
+      })
+
+    const confirmProjectPublication = vi.fn().mockRejectedValueOnce(
+      new Error('PROJECT_PUBLICATION_CONFIRMATION_CANCELLED: designated manager cancelled the native confirmation prompt'),
+    )
+    const dispatchPublication = vi.fn()
+    const pendingCounts: number[] = []
+    const actions: CloudProjectPublicationInboxActions = {
+      listPublications,
+      getPublication: vi.fn().mockImplementation(async () => currentRecord),
+      prepareBroker,
+      dispatchPublication,
+    }
+
+    render(
+      <CloudProjectPublicationInboxSection
+        orgStatus={MEMBER_ORG_STATUS}
+        isolation={{ isolated: true, hasActiveSession: false, session: null, brokerAvailable: true, nativeConfirmationAvailable: true }}
+        broker={makeMockBroker({ confirmProjectPublication })}
+        actions={actions}
+        onPendingCountChange={count => pendingCounts.push(count)}
+        t={tEn}
+      />,
+    )
+
+    await waitFor(() => {
+      expect(screen.getByTestId(`cloud-project-pub-approve-dispatch-${pubId}`)).toBeTruthy()
+    })
+    const callsAfterMount = listPublications.mock.calls.length
+
+    // 1. Native prompt cancellation preserves card and avoids redundant reload.
+    fireEvent.click(screen.getByTestId(`cloud-project-pub-approve-dispatch-${pubId}`))
+    await waitFor(() => {
+      expect(screen.getByTestId('cloud-project-pub-error').textContent).toContain('PROJECT_PUBLICATION_CONFIRMATION_CANCELLED')
+    })
+    expect(listPublications).toHaveBeenCalledTimes(callsAfterMount)
+    expect(screen.getByTestId(`cloud-project-pub-approve-dispatch-${pubId}`)).toBeTruthy()
+
+    // 2. Local config error avoids redundant reload.
+    fireEvent.click(screen.getByTestId(`cloud-project-pub-approve-dispatch-${pubId}`))
+    await waitFor(() => {
+      expect(screen.getByTestId('cloud-project-pub-error').textContent).toContain('Pinned Linux TLS trust anchor is required')
+    })
+    expect(listPublications).toHaveBeenCalledTimes(callsAfterMount)
+
+    // 3. Transport failure avoids redundant reload.
+    fireEvent.click(screen.getByTestId(`cloud-project-pub-approve-dispatch-${pubId}`))
+    await waitFor(() => {
+      expect(screen.getByTestId('cloud-project-pub-error').textContent).toContain('connect ECONNREFUSED')
+    })
+    expect(listPublications).toHaveBeenCalledTimes(callsAfterMount)
+
+    // 4. Server rejection on prepareBroker attempts reload and preserves original primary error if reload throws.
+    fireEvent.click(screen.getByTestId(`cloud-project-pub-approve-dispatch-${pubId}`))
+    await waitFor(() => {
+      expect(listPublications).toHaveBeenCalledTimes(callsAfterMount + 1)
+      expect(screen.getByTestId('cloud-project-pub-error').textContent).toBe(
+        'PUBLICATION_EXPIRED: Publication approval request has expired',
+      )
+    })
+
+    // 5. Server expiry on prepareBroker reloads inbox -> card transitions to Expired with no action buttons.
+    fireEvent.click(screen.getByTestId(`cloud-project-pub-approve-dispatch-${pubId}`))
+    await waitFor(() => {
+      expect(screen.getByTestId(`cloud-project-pub-card-${pubId}`).textContent).toContain(en.cloudProjPubStateExpired)
+      expect(screen.queryByTestId(`cloud-project-pub-approve-dispatch-${pubId}`)).toBeNull()
+      expect(screen.queryByTestId(`cloud-project-pub-dispatch-${pubId}`)).toBeNull()
+    })
+    expect(pendingCounts.at(-1)).toBe(0)
+    expect(dispatchPublication).not.toHaveBeenCalled()
+
+    // 6. Filtered 'uncertain' view: concurrent settlement before challenge reloads filtered list and clears stale card.
+    currentRecord = uncertainRec
+    fireEvent.change(screen.getByTestId('cloud-project-pub-filter'), { target: { value: 'uncertain' } })
+    await waitFor(() => {
+      expect(screen.getByTestId(`cloud-project-pub-reconcile-retry-${pubId}`)).toBeTruthy()
+    })
+    fireEvent.click(screen.getByTestId(`cloud-project-pub-reconcile-retry-${pubId}`))
+    await waitFor(() => {
+      expect(screen.getByTestId('cloud-project-pub-error').textContent).toContain('INVALID_STATE_TRANSITION')
+      expect(screen.getByTestId('cloud-project-pub-empty')).toBeTruthy()
+      expect(screen.queryByTestId(`cloud-project-pub-reconcile-retry-${pubId}`)).toBeNull()
+    })
+    expect(pendingCounts.at(-1)).toBe(0)
+    expect(confirmProjectPublication).toHaveBeenCalledTimes(1)
   })
 })

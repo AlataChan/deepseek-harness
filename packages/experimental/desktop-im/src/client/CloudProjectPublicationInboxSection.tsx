@@ -85,6 +85,48 @@ function parseBrokerError(fallback: string, status: number, body: unknown): Erro
   return new Error(`${fallback} (HTTP ${status})`)
 }
 
+const localActionErrorSchema = z.object({
+  code: z.string().optional(),
+  details: z.object({
+    code: z.string().optional(),
+    statusCode: z.number().optional(),
+  }).optional(),
+})
+
+const NON_RELOAD_LOCAL_ERROR_RE = new RegExp(
+  `\\b(?:${[
+    'PROJECT_PUBLICATION_CONFIRMATION_CANCELLED',
+    'CONFIRMATION_CANCELLED',
+    'TLS_TRUST_REQUIRED',
+    'TLS_PIN_INVALID',
+    'BEARER_CREDENTIAL_REJECTED',
+    'CONFIRMATION_BINDING_MISMATCH',
+    'TRANSPORT_ERROR',
+  ].join('|')})\\b`,
+  'u',
+)
+
+function isLocalNonReloadError(error: unknown): boolean {
+  const parsed = localActionErrorSchema.safeParse(error)
+  if (parsed.success) {
+    if (
+      parsed.data.code === 'desktopIm/cloud-not-configured'
+      || parsed.data.code === 'desktopIm/cloud-not-enrolled'
+      || parsed.data.code === 'desktopIm/cloud-invalid-input'
+    ) {
+      return true
+    }
+    if (parsed.data.details?.code === 'TRANSPORT_ERROR' || parsed.data.details?.statusCode === 0) {
+      return true
+    }
+    if (typeof parsed.data.details?.statusCode === 'number' && parsed.data.details.statusCode > 0) {
+      return false
+    }
+  }
+  const message = error instanceof Error ? error.message : typeof error === 'string' ? error : ''
+  return NON_RELOAD_LOCAL_ERROR_RE.test(message)
+}
+
 function buildConfirmationSpec(
   context: CloudProjectPublicationBrokerContext,
   action: ProjectPublicationConfirmationSpecClient['action'],
@@ -165,11 +207,34 @@ export function CloudProjectPublicationInboxSection({
     }
   }, [orgStatus?.connected, refresh])
 
-  const decideViaBroker = async (publicationId: string, decision: 'approve' | 'reject', dispatchAfterApprove: boolean) => {
+  const runInboxAction = async (work: () => Promise<void>) => {
     setBusy(true)
     setErrorMsg(null)
     setNotice(null)
+    let actionSucceeded = false
     try {
+      await work()
+      actionSucceeded = true
+      await reloadRecords()
+    } catch (error) {
+      const primaryMessage = error instanceof Error && error.message.trim() !== ''
+        ? error.message
+        : t('cloudActionError')
+      if (!actionSucceeded && !isLocalNonReloadError(error)) {
+        try {
+          await reloadRecords()
+        } catch (_reloadError) {
+          // Preserve the primary actionable error if the follow-up inbox refresh also fails.
+        }
+      }
+      setErrorMsg(primaryMessage)
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const decideViaBroker = (publicationId: string, decision: 'approve' | 'reject', dispatchAfterApprove: boolean) =>
+    runInboxAction(async () => {
       const ctx = await actions.prepareBroker({ publicationId, action: decision })
       const { record } = ctx
       const body: Record<string, unknown> = {
@@ -212,13 +277,7 @@ export function CloudProjectPublicationInboxSection({
         ),
       })
       if (res.statusCode !== 200) {
-        const brokerError = parseBrokerError(t('cloudActionError'), res.statusCode, res.body)
-        try {
-          await reloadRecords()
-        } catch (_reloadError) {
-          // Preserve the server decision error if the follow-up inbox refresh also fails.
-        }
-        throw brokerError
+        throw parseBrokerError(t('cloudActionError'), res.statusCode, res.body)
       }
       if (decision === 'approve' && dispatchAfterApprove) {
         const dispatched = await actions.dispatchPublication(publicationId)
@@ -226,37 +285,19 @@ export function CloudProjectPublicationInboxSection({
       } else {
         setNotice(decision === 'approve' ? t('cloudProjPubApprovedNotice') : t('cloudProjPubRejectedNotice'))
       }
-      await reloadRecords()
-    } catch (error) {
-      setErrorMsg(error instanceof Error ? error.message : t('cloudActionError'))
-    } finally {
-      setBusy(false)
-    }
-  }
+    })
 
-  const dispatchExisting = async (publicationId: string) => {
-    setBusy(true)
-    setErrorMsg(null)
-    setNotice(null)
-    try {
+  const dispatchExisting = (publicationId: string) =>
+    runInboxAction(async () => {
       const dispatched = await actions.dispatchPublication(publicationId)
       setNotice(`${t('cloudProjPubDispatchResult')} ${t(stateLocaleKey(dispatched.record.state))}`)
-      await reloadRecords()
-    } catch (error) {
-      setErrorMsg(error instanceof Error ? error.message : t('cloudActionError'))
-    } finally {
-      setBusy(false)
-    }
-  }
+    })
 
-  const reconcileViaBroker = async (
+  const reconcileViaBroker = (
     publicationId: string,
     outcome: 'confirmed_sent' | 'confirmed_not_sent_retry' | 'confirmed_not_sent_cancel',
-  ) => {
-    setBusy(true)
-    setErrorMsg(null)
-    setNotice(null)
-    try {
+  ) =>
+    runInboxAction(async () => {
       const reason = reasonByPub[publicationId]?.trim() || t('cloudProjPubReconcileDefaultReason')
       const platformMessageId = msgIdByPub[publicationId]?.trim()
       const ctx = await actions.prepareBroker({
@@ -291,22 +332,10 @@ export function CloudProjectPublicationInboxSection({
         confirmation: buildConfirmationSpec(ctx, 'reconcile_project_publication'),
       })
       if (res.statusCode !== 200) {
-        const brokerError = parseBrokerError(t('cloudActionError'), res.statusCode, res.body)
-        try {
-          await reloadRecords()
-        } catch (_reloadError) {
-          // Preserve the server reconciliation error if the follow-up inbox refresh also fails.
-        }
-        throw brokerError
+        throw parseBrokerError(t('cloudActionError'), res.statusCode, res.body)
       }
       setNotice(t('cloudProjPubReconciledNotice'))
-      await reloadRecords()
-    } catch (error) {
-      setErrorMsg(error instanceof Error ? error.message : t('cloudActionError'))
-    } finally {
-      setBusy(false)
-    }
-  }
+    })
 
   if (!orgStatus?.connected) {
     return (
@@ -359,6 +388,7 @@ export function CloudProjectPublicationInboxSection({
           <option value="suspended">{t('cloudProjPubStateSuspended')}</option>
           <option value="suppressed">{t('cloudProjPubStateSuppressed')}</option>
           <option value="rejected">{t('cloudProjPubStateRejected')}</option>
+          <option value="expired">{t('cloudProjPubStateExpired')}</option>
         </select>
       </label>
 
