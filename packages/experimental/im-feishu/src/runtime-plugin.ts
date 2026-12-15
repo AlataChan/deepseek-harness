@@ -714,6 +714,23 @@ export async function apply(ctx: Context, rawConfig: RuntimePluginRawConfig): Pr
     }
     if (teamExecution !== undefined || config.adminTls !== undefined) {
       const boundTeams = teamExecution
+      ctx.effect(() => ctx.on('agent-teams/scoped-tools-policy', (agent) => {
+        const pinned = runtime?.resolvePinnedSession(agent.session.id, agent.session.header.parentSession)
+        if (pinned !== undefined) {
+          if (pinned.role === 'team-lead' || pinned.role === 'team-seat') {
+            return { enabled: true, allowedTools: pinned.allowedTools }
+          }
+          return { enabled: false }
+        }
+        const resolved = boundTeams?.resolveSessionRole(agent.session.id, agent.session.header.parentSession)
+        if (resolved !== undefined) {
+          return {
+            enabled: true,
+            allowedTools: new Set<string>(resolved.role === 'team-seat' ? TEAM_SEAT_PILOT_TOOLS : TEAM_LEAD_PILOT_TOOLS),
+          }
+        }
+        return { enabled: false }
+      }), 'IM scoped team tool policy gate')
       ctx.effect(() => ctx.on('agent/created', ({ agent }) => {
         const tools = agent.ctx.get('tools')
         if (!tools) return
@@ -1861,6 +1878,19 @@ declare module '@deepseek-ai/cordis' {
   interface Context {
     /** Present when the assistant registry plugin is loaded. */
     assistants?: AssistantCatalog
+  }
+  interface Events {
+    /**
+     * Decide whether and which scoped Team tools may be installed on one Agent.
+     * @mode bail
+     * @param agent - Newly created Agent candidate.
+     */
+    'agent-teams/scoped-tools-policy'(agent: {
+      readonly session: { readonly id: string; readonly header: { readonly parentSession?: string } }
+    }): {
+      readonly enabled: boolean
+      readonly allowedTools?: ReadonlySet<string> | undefined
+    } | undefined
   }
 }
 

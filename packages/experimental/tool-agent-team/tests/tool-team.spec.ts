@@ -631,4 +631,35 @@ describe('dsh-tool-team', () => {
     await vi.waitFor(() => { expect(ctx.agents.get(childId)).toBeUndefined() }, { timeout: 5_000 })
     expect(ctx.agentTeams.listMembers(lead)[1]).toMatchObject({ provider: 'team-fresh' })
   })
+
+  it('enforces requirePolicyApproval and agent-teams/scoped-tools-policy allowlists', async () => {
+    const { ctx, fiber } = await setup([])
+    await fiber.dispose()
+    await ctx.plugin(toolTeam, { requirePolicyApproval: true })
+
+    // Without a policy listener approving, fail closed: zero team tools or team policy prompt.
+    const unapproved = await ctx.agentLoop.create(SessionId('unapproved-agent'), { provider: 'mock', model: 'mock' })
+    const unapprovedAssembly = await assembly(ctx, unapproved)
+    expect(unapprovedAssembly.tools.map(schema => schema.name).filter(name => TOOL_NAMES.includes(name))).toEqual([])
+    expect(renderPrompt(unapprovedAssembly)).not.toContain('Agent Teams is available in this session')
+
+    // Policy listener can explicitly deny or approve a restricted subset.
+    const disposePolicy = ctx.on('agent-teams/scoped-tools-policy', (agent) => {
+      if (agent.session.id === SessionId('denied-agent')) return { enabled: false }
+      if (agent.session.id === SessionId('restricted-lead')) {
+        return { enabled: true, allowedTools: new Set(['send_message', 'list_agents', 'team_task_list']) }
+      }
+      return undefined
+    })
+    onTestFinished(() => { disposePolicy() })
+
+    const denied = await ctx.agentLoop.create(SessionId('denied-agent'), { provider: 'mock', model: 'mock' })
+    expect((await assembly(ctx, denied)).tools.map(schema => schema.name).filter(name => TOOL_NAMES.includes(name))).toEqual([])
+
+    const restricted = await ctx.agentLoop.create(SessionId('restricted-lead'), { provider: 'mock', model: 'mock' })
+    const restrictedAssembly = await assembly(ctx, restricted)
+    expect(restrictedAssembly.tools.map(schema => schema.name).filter(name => TOOL_NAMES.includes(name)).sort())
+      .toEqual(['list_agents', 'send_message', 'team_task_list'])
+    expect(renderPrompt(restrictedAssembly)).toContain('Your Team role is lead')
+  })
 })

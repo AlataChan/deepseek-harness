@@ -5,6 +5,18 @@
 - id: hmr
   disabled: true
 
+- id: tool-subagent-control
+  disabled: true
+
+- id: tool-subagent-list-agents
+  disabled: true
+
+- id: tool-subagent
+  disabled: true
+
+- id: tool-subagent-fork
+  disabled: true
+
 - id: web
   config:
     searchProvider: deepseek-search-api
@@ -27,12 +39,31 @@
     searchTimeoutMs: 60000
 
 - insert:
+    - id: schedule
+      name: '@deepseek-ai/dsh-schedule'
+
+    - id: agent-team
+      name: '@deepseek-ai/dsh-experimental-agent-team'
+      config:
+        maxMembers: 8
+        maxTasks: 256
+        maxPendingMessagesPerMember: 64
+        maxMessageBytes: 65536
+        disposalTimeoutMs: 5000
+
+    - id: tool-agent-team
+      name: '@deepseek-ai/dsh-experimental-tool-agent-team'
+      config:
+        freshProvider: spawn
+        forkProvider: fork
+        requirePolicyApproval: true
+
     - id: tool-ask-user
       name: '@deepseek-ai/dsh-tool-ask-user'
 
     - id: im-runtime
       name: '@deepseek-ai/dsh-experimental-im-feishu/runtime'
-      inject: [agents, sessions, sessionPersistence, storage]
+      inject: [agents, sessions, sessionPersistence, storage, schedule, agentTeams]
       config:
         tenantId: !!js "process.env.DSH_IM_TENANT_ID"
         operatorIds: !!js "process.env.DSH_IM_OPERATOR_IDS ? process.env.DSH_IM_OPERATOR_IDS.split(',') : undefined"

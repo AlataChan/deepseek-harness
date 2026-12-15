@@ -24,18 +24,43 @@ export const name = 'tool-agent-team'
 /** Services required by the Team tool plugin. */
 export const inject = ['agents', 'agentTeams', 'tools', 'systemPrompt', 'sessionProjections', 'userQuestions']
 
+/** Scoped Team tool admission decision for one newly created Agent. */
+export interface TeamScopedToolsPolicy {
+  /** Whether Team policy prompt and Team tools are installed in this Agent scope. */
+  readonly enabled: boolean
+  /** Optional explicit allowlist restricting which Team tools are registered in this Agent scope. */
+  readonly allowedTools?: ReadonlySet<string> | undefined
+}
+
+declare module '@deepseek-ai/cordis' {
+  interface Events {
+    /**
+     * Decide whether and which scoped Team tools may be installed on one Agent.
+     * @mode bail
+     * @param agent - Newly created Agent candidate.
+     */
+    'agent-teams/scoped-tools-policy'(agent: Agent): TeamScopedToolsPolicy | undefined
+  }
+}
+
 /** Tool routing configuration. */
 export interface Config {
   /** Continuable-subagent provider used for fresh teammates. */
   readonly freshProvider?: string
   /** Continuable-subagent provider used for completed-prefix fork teammates. */
   readonly forkProvider?: string
+  /**
+   * When true, scoped Team tools and policy prompts are installed only when an
+   * `'agent-teams/scoped-tools-policy'` listener explicitly approves the Agent.
+   */
+  readonly requirePolicyApproval?: boolean
 }
 
 /** Loader schema for the opt-in Team tool plugin. */
 export const Config: z<Config> = z.object({
   freshProvider: z.string().default('spawn'),
   forkProvider: z.string().default('fork'),
+  requirePolicyApproval: z.boolean().default(false),
 })
 
 /** Model-facing collaboration guidance shared by Lead and teammates. */
@@ -277,10 +302,11 @@ function formatActionForReview(action: ProposedAction): string {
   }
 }
 
-/** Register the complete Team tool set in one exact Agent scope. */
+/** Register the admitted Team tool set in one exact Agent scope. */
 function install(
   agent: Agent, scoped: Context, teamCtx: Context, config: Required<Config>,
   policyReader: Parameters<typeof subagentModelSelectionPolicy>[0],
+  allowedTools?: ReadonlySet<string>,
 ): () => void {
   const disposers: Array<() => unknown> = []
   const interrupted = new Error('Team tool owner unloaded during scoped installation')
@@ -290,6 +316,7 @@ function install(
     // disposer is returned; retain that disposer before rolling the mount back.
     if (teamCtx.fiber.uid === null || teamCtx.fiber.state === FiberState.UNLOADING) throw interrupted
   }
+  const allow = (toolName: string): boolean => allowedTools === undefined || allowedTools.has(toolName)
   try {
     register(scoped.systemPrompt.section({
       name: `team:policy:${agent.id}`,
@@ -302,7 +329,7 @@ function install(
       },
     }))
 
-    register(scoped.tools.register(defineTool({
+    if (allow('spawn_teammate')) register(scoped.tools.register(defineTool({
       name: 'spawn_teammate',
       description: 'Create one named, durable teammate. Only the Team Lead may call this tool.',
       parameters: {
@@ -374,7 +401,7 @@ To message another teammate, use send_message({ target: "<teammate name>", messa
       },
     })))
 
-    register(scoped.tools.register(defineTool({
+    if (allow('send_message')) register(scoped.tools.register(defineTool({
       name: 'send_message',
       description: 'Send one durable message to another Team member. A running target receives it at the nearest step boundary; an idle target starts a turn; an inactive teammate cold-resumes.',
       parameters: {
@@ -398,7 +425,7 @@ To message another teammate, use send_message({ target: "<teammate name>", messa
       },
     })))
 
-    register(scoped.tools.register(defineTool({
+    if (allow('list_agents')) register(scoped.tools.register(defineTool({
       name: 'list_agents',
       description: 'List the Lead and every durable teammate with current runtime status.',
       parameters: {},
@@ -410,7 +437,7 @@ To message another teammate, use send_message({ target: "<teammate name>", messa
       },
     })))
 
-    register(scoped.tools.register(defineTool({
+    if (allow('wait_agent')) register(scoped.tools.register(defineTool({
       name: 'wait_agent',
       description: 'Wait for the next teammate status, mailbox, or shared-task change after this call starts. This never wakes inactive members and returns noProgress immediately when no other member is running or provisioning. Re-list after wakeup or timeout instead of polling.',
       parameters: {
@@ -449,7 +476,7 @@ To message another teammate, use send_message({ target: "<teammate name>", messa
       },
     })))
 
-    register(scoped.tools.register(defineTool({
+    if (allow('interrupt_agent')) register(scoped.tools.register(defineTool({
       name: 'interrupt_agent',
       description: 'Interrupt one teammate\'s current turn while preserving its pending inbox. Team Lead only.',
       parameters: {
@@ -464,7 +491,7 @@ To message another teammate, use send_message({ target: "<teammate name>", messa
       },
     })))
 
-    register(scoped.tools.register(defineTool({
+    if (allow('propose_action')) register(scoped.tools.register(defineTool({
       name: 'propose_action',
       description: 'Propose worker output for human approval before execution. Team Lead only. Use when a teammate produced a patch, command, or follow-up task that should be reviewed before applying.',
       parameters: {
@@ -490,7 +517,7 @@ To message another teammate, use send_message({ target: "<teammate name>", messa
       },
     })))
 
-    register(scoped.tools.register(defineTool({
+    if (allow('team_task_create')) register(scoped.tools.register(defineTool({
       name: 'team_task_create',
       description: 'Create one unowned pending task on the shared Team task board.',
       parameters: {
@@ -514,7 +541,7 @@ To message another teammate, use send_message({ target: "<teammate name>", messa
       },
     })))
 
-    register(scoped.tools.register(defineTool({
+    if (allow('team_task_list')) register(scoped.tools.register(defineTool({
       name: 'team_task_list',
       description: 'List shared tasks, including readiness, owner, revision, blockers, and write-scope warnings.',
       parameters: {
@@ -546,7 +573,7 @@ To message another teammate, use send_message({ target: "<teammate name>", messa
       },
     })))
 
-    register(scoped.tools.register(defineTool({
+    if (allow('team_task_get')) register(scoped.tools.register(defineTool({
       name: 'team_task_get',
       description: 'Read the complete latest value of one shared task before changing or executing it.',
       parameters: {
@@ -561,7 +588,7 @@ To message another teammate, use send_message({ target: "<teammate name>", messa
       },
     })))
 
-    register(scoped.tools.register(defineTool({
+    if (allow('team_task_update')) register(scoped.tools.register(defineTool({
       name: 'team_task_update',
       description: 'Compare-and-set a shared task action using the latest revision from team_task_get or team_task_list.',
       parameters: {
@@ -613,6 +640,7 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
   const resolved: Required<Config> = {
     freshProvider: config.freshProvider ?? 'spawn',
     forkProvider: config.forkProvider ?? 'fork',
+    requirePolicyApproval: config.requirePolicyApproval ?? false,
   }
   const policyReader = await ctx.sessionProjections.register(subagentModelSelectionProjectionDefinition)
   if (ctx.fiber.uid === null || ctx.fiber.state === FiberState.UNLOADING) return
@@ -629,9 +657,15 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
   const maybeInstall = (agent: Agent): void => {
     if (!canInstall() || installed.has(agent.id) || installing.has(agent.id)
       || ctx.agentTeams.tryMembership(agent) === undefined) return
+    const policy = ctx.bail('agent-teams/scoped-tools-policy', agent)
+    if (policy !== undefined) {
+      if (!policy.enabled) return
+    } else if (resolved.requirePolicyApproval) {
+      return
+    }
     installing.add(agent.id)
     try {
-      const dispose = install(agent, agent.ctx, ctx, resolved, policyReader)
+      const dispose = install(agent, agent.ctx, ctx, resolved, policyReader, policy?.allowedTools)
       if (canInstall()) installed.set(agent.id, dispose)
       else dispose()
     } finally {

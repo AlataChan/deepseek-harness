@@ -953,7 +953,7 @@ export function resolvePublishedSeatAllowedTools(
   role: 'private' | 'team-lead' | 'team-seat',
   options?: {
     readonly manifestVersion?: number | undefined
-    readonly sourceKind?: 'employee' | 'standing_team' | undefined
+    readonly sourceKind?: 'employee' | 'standing_team' | 'workflow' | undefined
     readonly audience?: CapabilityAudience | undefined
     readonly availableOptionalTools?: ReadonlySet<OptionalWebCapability> | undefined
     readonly disabledCapabilities?: readonly CapabilityDisableState[] | undefined
@@ -6637,7 +6637,9 @@ export class CloudDeploymentStore implements AdminControlHandler {
       activeRevision: {
         revisionId: activeState.activeRevisionId,
         generation: activeState.generation,
-        sourceKind: manifest?.sourceKind ?? null,
+        sourceKind: manifest?.sourceKind === 'employee' || manifest?.sourceKind === 'standing_team'
+          ? manifest.sourceKind
+          : null,
         targetId: manifest?.target.id ?? null,
         targetName: manifest?.target.name ?? null,
         approvedAtSeq: activeRev.approvedAtSeq ?? null,

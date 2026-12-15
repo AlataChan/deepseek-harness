@@ -10089,9 +10089,18 @@ importers:
       '@deepseek-ai/dsh-experimental-agent-flow':
         specifier: workspace:*
         version: link:../agent-flow
+      '@deepseek-ai/dsh-experimental-agent-team':
+        specifier: workspace:*
+        version: link:../agent-team
       '@deepseek-ai/dsh-experimental-im-feishu':
         specifier: workspace:*
         version: link:../im-feishu
+      '@deepseek-ai/dsh-experimental-tool-agent-team':
+        specifier: workspace:*
+        version: link:../tool-agent-team
+      '@deepseek-ai/dsh-schedule':
+        specifier: workspace:*
+        version: link:../../schedule/schedule
       '@deepseek-ai/dsh-tool-ask-user':
         specifier: workspace:*
         version: link:../../interaction/tool-ask-user

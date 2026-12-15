@@ -349,10 +349,11 @@ export const cloudReleaseManifestClientSchema = z.object({
   projectCode: z.string().min(1),
   projectTitle: z.string().min(1).optional(),
   guidelinesFile: z.string(),
-  sourceKind: z.enum(['employee', 'standing_team']),
+  sourceKind: z.enum(['employee', 'standing_team', 'workflow']),
   dispatchTarget: z.discriminatedUnion('kind', [
     z.object({ kind: z.literal('agent'), assistantId: z.string().min(1) }).strict(),
     z.object({ kind: z.literal('standing_team'), teamId: z.string().min(1), workspaceId: z.string().min(1) }).strict(),
+    z.object({ kind: z.literal('flow'), workflowId: z.string().min(1), workflowVersion: z.string().min(1) }).strict(),
   ]),
   target: z.object({
     id: z.string().min(1),
@@ -401,6 +402,7 @@ export const cloudValidationReportClientSchema = z.object({
   resolvedDispatchTarget: z.discriminatedUnion('kind', [
     z.object({ kind: z.literal('agent'), assistantId: z.string().min(1) }).strict(),
     z.object({ kind: z.literal('standing_team'), teamId: z.string().min(1), workspaceId: z.string().min(1) }).strict(),
+    z.object({ kind: z.literal('flow'), workflowId: z.string().min(1), workflowVersion: z.string().min(1) }).strict(),
   ]).nullable(),
   issues: z.array(cloudValidationIssueClientSchema),
   seatSummaries: z.array(cloudSeatValidationClientSchema),
@@ -1154,7 +1156,7 @@ export const cloudPublicationRequestClientSchema = z.object({
   tenantId: z.string().min(1),
   organizationName: z.string().min(1),
   projectCode: z.string().min(1),
-  sourceKind: z.enum(['employee', 'standing_team']),
+  sourceKind: z.enum(['employee', 'standing_team', 'workflow']),
   targetId: z.string().min(1),
   targetName: z.string().min(1),
   authorMemberId: z.string().min(1),

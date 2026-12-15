@@ -4,7 +4,12 @@
   "type": "module",
   "dependencies": {
     "@deepseek-ai/dsh": "workspace:*",
+    "@deepseek-ai/dsh-experimental-agent-flow": "workspace:*",
+    "@deepseek-ai/dsh-experimental-agent-team": "workspace:*",
+    "@deepseek-ai/dsh-experimental-im-dingtalk": "workspace:*",
     "@deepseek-ai/dsh-experimental-im-feishu": "workspace:*",
+    "@deepseek-ai/dsh-experimental-tool-agent-team": "workspace:*",
+    "@deepseek-ai/dsh-schedule": "workspace:*",
     "@deepseek-ai/dsh-subagent-acp": "workspace:*",
     "@deepseek-ai/dsh-ssh": "workspace:*",
     "@deepseek-ai/dsh-subprocess-ssh": "workspace:*",

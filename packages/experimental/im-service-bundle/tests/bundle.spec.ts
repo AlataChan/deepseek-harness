@@ -13,14 +13,23 @@ const patchSchema = z.array(z.object({ id: z.string().optional(), disabled: z.bo
   insert: z.array(z.object({ id: z.string(), name: z.string(), inject: z.array(z.string()).optional(),
     config: z.record(z.string(), z.unknown()).optional() })).optional() }))
 
-it('mounts only the explicit tenant runtime over the base bundle', () => {
+it('mounts the explicit Phase C tenant runtime, scheduler, standing team, and ask-user plugins over the base bundle', () => {
   const patch = patchSchema.parse(load(readFileSync(new URL(manifest.dsh.bundle.patch, root), 'utf8'), { schema: entryListSchema }))
   expect(patch.find(entry => entry.id === 'hmr')?.disabled).toBe(true)
+  for (const disabledId of ['tool-subagent-control', 'tool-subagent-list-agents', 'tool-subagent', 'tool-subagent-fork']) {
+    expect(patch.find(entry => entry.id === disabledId)?.disabled).toBe(true)
+  }
   const entries = patch.flatMap(entry => entry.insert ?? [])
-  expect(entries.map(entry => entry.id)).toEqual(['im-runtime'])
-  expect(entries[0]?.name).toBe('@deepseek-ai/dsh-experimental-im-feishu/runtime')
-  expect(entries[0]?.inject).toEqual(['agents', 'sessions', 'sessionPersistence', 'storage'])
+  expect(entries.map(entry => entry.id)).toEqual(['schedule', 'agent-team', 'tool-agent-team', 'tool-ask-user', 'im-runtime'])
+  const teamTools = entries.find(entry => entry.id === 'tool-agent-team')
+  expect(teamTools?.config).toMatchObject({ freshProvider: 'spawn', forkProvider: 'fork', requirePolicyApproval: true })
+  const runtimeEntry = entries.find(entry => entry.id === 'im-runtime')
+  expect(runtimeEntry?.name).toBe('@deepseek-ai/dsh-experimental-im-feishu/runtime')
+  expect(runtimeEntry?.inject).toEqual(['agents', 'sessions', 'sessionPersistence', 'storage', 'schedule', 'agentTeams'])
   expect(manifest.dependencies['@deepseek-ai/dsh-experimental-im-feishu']).toBe('workspace:*')
+  expect(manifest.dependencies['@deepseek-ai/dsh-schedule']).toBe('workspace:*')
+  expect(manifest.dependencies['@deepseek-ai/dsh-experimental-agent-team']).toBe('workspace:*')
+  expect(manifest.dependencies['@deepseek-ai/dsh-experimental-tool-agent-team']).toBe('workspace:*')
 })
 
 it.each(['tenant-a', 'tenant-b', 'tenant-a-resident', 'ingress'])('declares installed dependencies for the %s example profile', (name) => {

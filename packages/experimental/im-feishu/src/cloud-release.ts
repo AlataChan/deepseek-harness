@@ -14,6 +14,10 @@ import { lstat, readFile, realpath } from 'node:fs/promises'
 import { isAbsolute, join, relative, sep } from 'node:path'
 import { z } from 'zod'
 import {
+  QINGHE_CHECKLIST_WORKFLOW_ID,
+  QINGHE_CHECKLIST_WORKFLOW_VERSION,
+} from '@deepseek-ai/dsh-experimental-agent-flow'
+import {
   isSupportedStandingTeamId,
   standingTeamSeats,
   SUPPORTED_STANDING_TEAM_IDS,
@@ -38,15 +42,124 @@ export const CLOUD_RELEASE_MANIFEST_VERSION = 2
 /** Negotiated manifest successor version carrying explicit per-seat optional web grants. */
 export const CLOUD_RELEASE_MANIFEST_V3 = 3
 
+/** Negotiated manifest successor version adding versioned declarative workflow targets (`kind: 'flow'`). */
+export const CLOUD_RELEASE_MANIFEST_V4 = 4
+
 /** Protocol versions supported by this build. */
 export const SUPPORTED_CLOUD_PUBLISH_PROTOCOL_VERSIONS = [CLOUD_PUBLISH_PROTOCOL_VERSION] as const
 
-/** Manifest versions supported by this build. */
+/** Manifest versions supported by this build when workflow execution is qualified. */
 export const SUPPORTED_CLOUD_RELEASE_MANIFEST_VERSIONS = [
   1,
   CLOUD_RELEASE_MANIFEST_VERSION,
   CLOUD_RELEASE_MANIFEST_V3,
+  CLOUD_RELEASE_MANIFEST_V4,
 ] as const
+
+/** Baseline manifest versions supported when workflow execution is not qualified. */
+export const BASELINE_CLOUD_RELEASE_MANIFEST_VERSIONS = [
+  1,
+  CLOUD_RELEASE_MANIFEST_VERSION,
+  CLOUD_RELEASE_MANIFEST_V3,
+] as const
+
+/** Descriptor for one versioned declarative workflow supported by the Linux resident runtime. */
+export const cloudWorkflowDescriptorSchema = z.object({
+  workflowId: z.string().trim().min(1).max(128),
+  workflowVersion: z.string().trim().min(1).max(64),
+  title: z.string().trim().min(1).max(128),
+  titleEn: z.string().trim().min(1).max(128),
+}).strict()
+
+/** Descriptor for one versioned declarative workflow supported by the Linux resident runtime. */
+export type CloudWorkflowDescriptor = z.infer<typeof cloudWorkflowDescriptorSchema>
+
+/** Versioned declarative workflows supported by Phase C resident execution. */
+export const SUPPORTED_CLOUD_WORKFLOWS: readonly CloudWorkflowDescriptor[] = [
+  {
+    workflowId: QINGHE_CHECKLIST_WORKFLOW_ID,
+    workflowVersion: QINGHE_CHECKLIST_WORKFLOW_VERSION,
+    title: '申请材料清单核查流程',
+    titleEn: 'Application checklist workflow',
+  },
+] as const
+
+/**
+ * Check whether a `(workflowId, workflowVersion)` pin matches a supported versioned workflow.
+ *
+ * @param workflowId - Declared workflow identifier.
+ * @param workflowVersion - Declared semantic workflow version pin.
+ * @param supported - Optional supported workflow catalog (defaults to `SUPPORTED_CLOUD_WORKFLOWS`).
+ * @returns True when the exact workflow ID and version pair is supported.
+ */
+export function isSupportedCloudWorkflow(
+  workflowId: string,
+  workflowVersion: string,
+  supported: readonly CloudWorkflowDescriptor[] = SUPPORTED_CLOUD_WORKFLOWS,
+): boolean {
+  return supported.some(item => item.workflowId === workflowId && item.workflowVersion === workflowVersion)
+}
+
+/** Versioned Phase C capability readiness snapshot returned by `/v1/org/phase-c/capabilities`. */
+export const cloudPhaseCReadinessSchema = z.object({
+  version: z.literal(1),
+  tenantId: z.string().min(1),
+  scheduling: z.object({
+    mounted: z.boolean(),
+    qualified: z.boolean(),
+    dispatcherId: z.string().min(1).nullable(),
+    activeScheduleCount: z.number().int().nonnegative(),
+    uncertainOccurrenceCount: z.number().int().nonnegative(),
+  }).strict(),
+  standingTeams: z.object({
+    provisionerMounted: z.boolean(),
+    toolsMounted: z.boolean(),
+    qualified: z.boolean(),
+    supportedTeams: z.array(z.enum(SUPPORTED_STANDING_TEAM_IDS)),
+  }).strict(),
+  workflows: z.object({
+    mounted: z.boolean(),
+    qualified: z.boolean(),
+    supportedWorkflows: z.array(cloudWorkflowDescriptorSchema),
+  }).strict(),
+  channels: z.object({
+    feishu: z.object({
+      configured: z.boolean(),
+      listenerState: z.enum(['active', 'stopped', 'not_configured', 'unknown']),
+      textDmQualified: z.boolean(),
+      groupReplyQualified: z.boolean(),
+      proactiveDeliveryQualified: z.boolean(),
+      attachmentsQualified: z.boolean(),
+      approvalCardsQualified: z.boolean(),
+    }).strict(),
+    dingtalk: z.object({
+      configured: z.boolean(),
+      clientId: z.string().min(1).nullable(),
+      corpId: z.string().min(1).nullable(),
+      listenerState: z.enum(['active', 'stopped', 'not_configured', 'unknown']),
+      textDmQualified: z.boolean(),
+      groupOriginalReplyQualified: z.boolean(),
+      proactiveDeliveryQualified: z.boolean(),
+      attachmentsStatus: z.enum(['qualified', 'pending_qualification']),
+      approvalCardsStatus: z.enum(['qualified', 'desktop_fallback_only']),
+      activeParticipantCount: z.number().int().nonnegative(),
+      boundGroupCount: z.number().int().nonnegative(),
+    }).strict(),
+  }).strict(),
+  activeTarget: z.object({
+    revisionId: z.string().min(1),
+    generation: z.number().int().nonnegative(),
+    sourceKind: z.enum(['employee', 'standing_team', 'workflow']).nullable(),
+    dispatchKind: z.enum(['agent', 'standing_team', 'flow']).nullable(),
+    targetId: z.string().min(1).nullable(),
+    targetName: z.string().min(1).nullable(),
+    workflowId: z.string().min(1).nullable(),
+    workflowVersion: z.string().min(1).nullable(),
+  }).strict(),
+}).strict()
+
+/** Versioned Phase C capability readiness snapshot. */
+export type CloudPhaseCReadinessSnapshot = z.infer<typeof cloudPhaseCReadinessSchema>
 
 /** Closed set of Phase A optional public web tool identifiers. */
 export const OPTIONAL_WEB_CAPABILITIES = ['web_search', 'web_fetch'] as const
@@ -168,6 +281,7 @@ export const cloudReleaseIssueCodeSchema = z.enum([
   'UNRECOGNIZED_SKILL',
   'INCOMPATIBLE_SKILL_VERSION',
   'UNSUPPORTED_ROSTER',
+  'UNSUPPORTED_WORKFLOW',
   'SEAT_ROSTER_MISMATCH',
   'DUPLICATE_SEAT_ID',
   'MODEL_ROUTE_UNAVAILABLE',
@@ -296,6 +410,11 @@ export const cloudReleaseDispatchTargetSchema = z.discriminatedUnion('kind', [
     teamId: z.string().trim().min(1).max(128),
     workspaceId: z.string().trim().min(1).max(128),
   }).strict(),
+  z.object({
+    kind: z.literal('flow'),
+    workflowId: z.string().trim().min(1).max(128),
+    workflowVersion: z.string().trim().min(1).max(64),
+  }).strict(),
 ])
 
 /** Portable dispatch target mapping. */
@@ -309,7 +428,7 @@ export const cloudReleaseManifestSchema = z.object({
   projectCode: z.string().trim().min(1).max(128),
   projectTitle: z.string().trim().min(1).max(256).optional(),
   guidelinesFile: z.string().max(512),
-  sourceKind: z.enum(['employee', 'standing_team']),
+  sourceKind: z.enum(['employee', 'standing_team', 'workflow']),
   dispatchTarget: cloudReleaseDispatchTargetSchema,
   target: z.object({
     id: z.string().trim().min(1).max(128),
@@ -708,6 +827,8 @@ export function createLinuxCapabilityInventory(options: {
   readonly installedSkills?: readonly CloudSkillRequirement[] | undefined
   readonly installedTools?: readonly string[] | undefined
   readonly supportedStandingTeams?: readonly SupportedStandingTeamId[] | undefined
+  readonly manifestVersions?: readonly number[] | undefined
+  readonly workflowsQualified?: boolean | undefined
   readonly limits?: Partial<z.output<typeof cloudReleaseLimitsSchema>> | undefined
 }): LinuxCapabilityInventory {
   const defaultTools = Array.from(new Set<string>([
@@ -715,9 +836,14 @@ export function createLinuxCapabilityInventory(options: {
     ...TEAM_LEAD_PILOT_TOOLS,
     ...TEAM_SEAT_PILOT_TOOLS,
   ]))
+  const manifestVersions = options.manifestVersions !== undefined
+    ? [...options.manifestVersions]
+    : options.workflowsQualified === true
+      ? [...SUPPORTED_CLOUD_RELEASE_MANIFEST_VERSIONS]
+      : [...BASELINE_CLOUD_RELEASE_MANIFEST_VERSIONS]
   return linuxCapabilityInventorySchema.parse({
     protocolVersions: [...SUPPORTED_CLOUD_PUBLISH_PROTOCOL_VERSIONS],
-    manifestVersions: [...SUPPORTED_CLOUD_RELEASE_MANIFEST_VERSIONS],
+    manifestVersions,
     runtimeVersion: options.runtimeVersion ?? '0.2.1-alpha.1',
     tenantId: options.tenantId,
     platform: 'linux',
@@ -809,7 +935,7 @@ export function availableOptionalWebToolsFromReadiness(
 /** Inputs to the shared effective grant resolution algorithm used across diff, validation, tool listing, and execution. */
 export interface EffectiveSeatCapabilityInput {
   readonly manifestVersion: number
-  readonly sourceKind: 'employee' | 'standing_team'
+  readonly sourceKind: 'employee' | 'standing_team' | 'workflow'
   readonly seat: CloudReleaseSeat
   readonly role: 'private' | 'team-lead' | 'team-seat'
   readonly audience: CapabilityAudience
@@ -937,6 +1063,8 @@ export interface ValidateCloudReleaseOptions {
   readonly stagedFiles?: ReadonlyMap<string, Buffer> | undefined
   /** Optional non-network Linux web provider readiness snapshot for validating optional web grants. */
   readonly webReadiness?: CloudWebReadinessSnapshot | undefined
+  /** Optional qualified declarative workflows advertised by the Linux runtime. */
+  readonly supportedWorkflows?: readonly CloudWorkflowDescriptor[] | undefined
   /** Enforce that `manifest.tenantId === inventory.tenantId`. Defaults to true. */
   readonly enforceTenantMatch?: boolean | undefined
   /** Enforce that `manifest.projectCode` is authorized in `inventory.authorizedProjects`. Defaults to true. */
@@ -963,6 +1091,7 @@ export function validateCloudReleaseManifest(
     inventory,
     stagedFiles,
     webReadiness,
+    supportedWorkflows = SUPPORTED_CLOUD_WORKFLOWS,
     enforceTenantMatch = true,
     enforceProjectGrant = true,
     enforceProvisionedCredentialRefs = true,
@@ -1053,6 +1182,44 @@ export function validateCloudReleaseManifest(
         field: 'seats',
         message: 'Employee releases must declare exactly one lead seat and no teammate seats',
         remediation: 'Regenerate the manifest from a single authored employee.',
+      })
+    } else {
+      resolvedDispatchTarget = manifest.dispatchTarget
+    }
+  } else if (manifest.sourceKind === 'workflow') {
+    if (manifest.manifestVersion < CLOUD_RELEASE_MANIFEST_V4) {
+      addIssue({
+        severity: 'error',
+        code: 'UNSUPPORTED_MANIFEST_VERSION',
+        field: 'manifestVersion',
+        message: `Workflow releases require manifestVersion ${CLOUD_RELEASE_MANIFEST_V4} (received ${manifest.manifestVersion})`,
+        remediation: 'Upgrade Desktop and Linux to support manifest v4 before publishing versioned workflow targets.',
+      })
+    }
+    if (manifest.dispatchTarget.kind !== 'flow') {
+      addIssue({
+        severity: 'error',
+        code: 'UNSUPPORTED_WORKFLOW',
+        field: 'dispatchTarget',
+        message: 'Workflow releases must map to a flow dispatch target with pinned workflowId and workflowVersion',
+        remediation: 'Set dispatchTarget.kind to "flow" with an exact supported workflowId and workflowVersion.',
+      })
+    } else if (!isSupportedCloudWorkflow(manifest.dispatchTarget.workflowId, manifest.dispatchTarget.workflowVersion, supportedWorkflows)) {
+      addIssue({
+        severity: 'error',
+        code: 'UNSUPPORTED_WORKFLOW',
+        field: 'dispatchTarget',
+        dependency: `${manifest.dispatchTarget.workflowId}@${manifest.dispatchTarget.workflowVersion}`,
+        message: `Workflow '${manifest.dispatchTarget.workflowId}@${manifest.dispatchTarget.workflowVersion}' is not supported on Linux resident runtime (supported: ${supportedWorkflows.map(w => `${w.workflowId}@${w.workflowVersion}`).join(', ') || 'none'})`,
+        remediation: 'Select a qualified versioned workflow advertised by the Linux resident runtime.',
+      })
+    } else if (leadSeats.length !== 1 || nonLeadSeats.length !== 0) {
+      addIssue({
+        severity: 'error',
+        code: 'SEAT_ROSTER_MISMATCH',
+        field: 'seats',
+        message: 'Workflow releases must declare exactly one coordinator lead seat and no teammate seats',
+        remediation: 'Assign one lead seat for the declarative workflow target.',
       })
     } else {
       resolvedDispatchTarget = manifest.dispatchTarget
@@ -1153,7 +1320,7 @@ export function validateCloudReleaseManifest(
       }
     }
 
-    const roleCeiling: ReadonlySet<string> = manifest.sourceKind === 'employee'
+    const roleCeiling: ReadonlySet<string> = manifest.sourceKind === 'employee' || manifest.sourceKind === 'workflow'
       ? new Set<string>([...PRIVATE_PILOT_TOOLS, ...PROJECT_MATERIAL_TOOLS])
       : seat.role === 'lead'
         ? new Set<string>([...TEAM_LEAD_PILOT_TOOLS, ...PROJECT_MATERIAL_TOOLS])
@@ -1641,6 +1808,12 @@ export interface DeriveCloudReleaseInput {
       readonly seats: readonly AuthoredTeamSeatLike[]
       readonly profiles: readonly AuthoredEmployeeProfileLike[]
     }
+    | {
+      readonly kind: 'workflow'
+      readonly workflowId: string
+      readonly workflowVersion: string
+      readonly profile: AuthoredEmployeeProfileLike
+    }
   readonly tenantId: string
   readonly projectCode: string
   readonly projectTitle?: string | undefined
@@ -1931,6 +2104,31 @@ export async function deriveCloudReleaseFromLocalAuthoring(
       description: profile.responsibility,
       sourceRevision: profile.revision,
     }
+  } else if (input.source.kind === 'workflow') {
+    const { profile, workflowId, workflowVersion } = input.source
+    const authoredTools = profile.capabilities?.allowedTools
+    const leadSeat = buildSeat({
+      seatId: 'lead',
+      sourceProfileId: profile.id,
+      role: 'lead',
+      name: profile.name,
+      responsibility: profile.responsibility,
+      prompt: profile.instructions?.trim() || profile.responsibility,
+      defaultTools: PRIVATE_PILOT_TOOLS,
+      authoredTools,
+      disallowedTools: profile.capabilities?.disallowedTools,
+      allowTerminal: profile.capabilities?.allowTerminal,
+      declaredPaths: profile.capabilities?.allowedPaths,
+      modelRoute: profile.defaultModel ?? input.defaultModelRoute,
+    })
+    seats.push(leadSeat)
+    dispatchTarget = { kind: 'flow', workflowId, workflowVersion }
+    targetMeta = {
+      id: `${workflowId}@${workflowVersion}`,
+      name: profile.name,
+      description: profile.responsibility,
+      sourceRevision: profile.revision,
+    }
   } else {
     const { team, seats: authoredSeats, profiles } = input.source
     const profileMap = new Map(profiles.map(profile => [profile.id, profile]))
@@ -2023,13 +2221,15 @@ export async function deriveCloudReleaseFromLocalAuthoring(
 
   const promptOnly = input.selectedRelativePaths.length === 0 && input.guidelinesFile === ''
   const supportsV2 = input.inventory.manifestVersions.includes(CLOUD_RELEASE_MANIFEST_VERSION)
-  // Web-disabled candidates keep the v1/v2 manifest path; requested web grants ALWAYS emit v3
-  // and never silently drop grants to reach an older server (validation fails loud if v3 is unsupported).
-  const version = wantsOptionalWebGrants
-    ? CLOUD_RELEASE_MANIFEST_V3
-    : supportsV2 && (promptOnly || !input.inventory.manifestVersions.includes(1))
-      ? CLOUD_RELEASE_MANIFEST_VERSION
-      : 1
+  // Workflow candidates ALWAYS emit v4; web-enabled employee candidates emit v3;
+  // web-disabled employee & standing-team candidates keep v1/v2 (never silently dropping targets/grants).
+  const version = input.source.kind === 'workflow'
+    ? CLOUD_RELEASE_MANIFEST_V4
+    : wantsOptionalWebGrants
+      ? CLOUD_RELEASE_MANIFEST_V3
+      : supportsV2 && (promptOnly || !input.inventory.manifestVersions.includes(1))
+        ? CLOUD_RELEASE_MANIFEST_VERSION
+        : 1
   let generatedInstructions: CloudReleaseFileEntry | undefined
   if (promptOnly && version === 1) {
     const relativePath = 'octopus-release-instructions.md'
@@ -2215,9 +2415,14 @@ async function readSafeWorkspaceFile(
  * @returns Equivalent runtime `DispatchTarget`.
  */
 export function toRuntimeDispatchTarget(target: CloudReleaseDispatchTarget): DispatchTarget {
-  return target.kind === 'agent'
-    ? { kind: 'agent', assistantId: target.assistantId }
-    : { kind: 'standing_team', teamId: target.teamId, workspaceId: target.workspaceId }
+  switch (target.kind) {
+    case 'agent':
+      return { kind: 'agent', assistantId: target.assistantId }
+    case 'standing_team':
+      return { kind: 'standing_team', teamId: target.teamId, workspaceId: target.workspaceId }
+    case 'flow':
+      return { kind: 'flow', workflowId: target.workflowId, workflowVersion: target.workflowVersion }
+  }
 }
 
 /**

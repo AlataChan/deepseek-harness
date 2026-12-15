@@ -395,7 +395,7 @@ export const publicationRequestRecordSchema = z.object({
   tenantId: z.string().min(1),
   organizationName: z.string().min(1),
   projectCode: z.string().min(1),
-  sourceKind: z.enum(['employee', 'standing_team']),
+  sourceKind: z.enum(['employee', 'standing_team', 'workflow']),
   targetId: z.string().min(1),
   targetName: z.string().min(1),
   authorMemberId: z.string().min(1),

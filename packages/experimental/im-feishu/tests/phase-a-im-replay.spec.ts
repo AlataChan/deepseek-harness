@@ -116,6 +116,9 @@ describe('Phase A keyless IM replay over real dsh resident profile and octopus-c
       'dsh-experimental-im-service-bundle': 'packages/experimental/im-service-bundle',
       'dsh-experimental-im-feishu': 'packages/experimental/im-feishu',
       'dsh-experimental-agent-flow': 'packages/experimental/agent-flow',
+      'dsh-experimental-agent-team': 'packages/experimental/agent-team',
+      'dsh-experimental-tool-agent-team': 'packages/experimental/tool-agent-team',
+      'dsh-schedule': 'packages/schedule/schedule',
       'dsh-tool-ask-user': 'packages/interaction/tool-ask-user',
       'dsh-tool-web': 'packages/web/tool-web',
       'dsh-web': 'packages/web/web',
@@ -419,7 +422,7 @@ export function apply(ctx, config) {
     expect(probed.capabilities.installedTools).toEqual(
       expect.arrayContaining(['ask_user_question', 'read', 'write', 'edit', 'web_search', 'web_fetch']),
     )
-    expect(probed.capabilities.supportedStandingTeams).toEqual([])
+    expect(probed.capabilities.supportedStandingTeams).toEqual(['document', 'case', 'comms'])
     const readiness = await adminClient.probeWebReadiness()
     expect(readiness?.webReadiness.search.ready).toBe(true)
     expect(readiness?.webReadiness.fetch.ready).toBe(true)

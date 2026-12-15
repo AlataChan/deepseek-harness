@@ -4535,7 +4535,9 @@ async function buildPublishedPrompt(
   }
   const targetDesc = pinnedSpec.manifest.dispatchTarget.kind === 'standing_team'
     ? `standing_team:${pinnedSpec.manifest.dispatchTarget.teamId}`
-    : `agent:${pinnedSpec.manifest.dispatchTarget.assistantId}`
+    : pinnedSpec.manifest.dispatchTarget.kind === 'flow'
+      ? `flow:${pinnedSpec.manifest.dispatchTarget.workflowId}@${pinnedSpec.manifest.dispatchTarget.workflowVersion}`
+      : `agent:${pinnedSpec.manifest.dispatchTarget.assistantId}`
   const lines: string[] = [
     'route:published',
     `revision:${pinnedSpec.revisionId}`,
