@@ -315,7 +315,7 @@ class InstalledPhaseCMockAdapter extends LlmAdapter {
       .join('\\n');
     const turn = config.messages.filter(m => m.role === 'assistant').length;
 
-    if (turn === 0 && toolNames.includes('ask_user_question') && userText.includes('INST-CLAR-ASK') && !userText.includes('North Basin Answer')) {
+    if (turn === 0 && toolNames.includes('ask_user_question') && userText.includes('INST-CLAR-ASK') && !userText.includes('North Basin Answer') && !userText.includes('INST-POST-CLAR-FOLLOWUP')) {
       const id = ToolCallId('call_inst_c_ask');
       const args = JSON.stringify({
         questions: [{
@@ -334,7 +334,11 @@ class InstalledPhaseCMockAdapter extends LlmAdapter {
     }
 
     let reply = 'Default installed Phase C reply.';
-    if (userText.includes('North Basin Answer')) {
+    if (userText.includes('INST-POST-CLAR-FOLLOWUP')) {
+      reply = userText.includes('INST_CLAR_RESUMED_OK')
+        ? 'INST_POST_CLAR_CONT_OK: Carried resumed clarification.'
+        : 'INST_POST_CLAR_CONT_MISSING';
+    } else if (userText.includes('North Basin Answer')) {
       reply = 'INST_CLAR_RESUMED_OK: Completed for North Basin Answer.';
     } else if (turn > 0 && toolResults.length > 0 && userText.includes('INST-CLAR-ASK')) {
       reply = 'Saved follow-up question: Which basin section should be inspected?';
@@ -1058,7 +1062,7 @@ if (
 ) {
   throw new Error('F3 Installed CLI clarification-answer failed: ' + JSON.stringify(cliAns));
 }
-await waitFor(
+const resumedFeishuEntry = await waitFor(
   async () => (await readJsonl(FEISHU_LOG)).find(e => e.chatId === 'oc_dm_alice' && e.text.includes('INST_CLAR_RESUMED_OK')),
   'F3 resumed clarification Feishu DM delivery',
 );
@@ -1068,18 +1072,51 @@ if (
   || clarTask.deliveryStatus !== 'sent'
   || clarTask.deliveryReceiptKind !== 'platform_message_id'
   || clarTask.deliveryDestination !== 'oc_dm_alice'
+  || clarTask.deliveryMessageId !== resumedFeishuEntry.messageId
+  || clarTask.recipientConfirmedAt !== null
   || clarTask.clarificationStatus !== 'answered'
 ) {
-  throw new Error('F3 task execution/delivery settlement mismatch: ' + JSON.stringify(clarTask));
+  throw new Error('F3/F3-R2 task execution/delivery settlement mismatch: ' + JSON.stringify(clarTask));
 }
-const cliAnsReplay = await runInstalledCli(['clarification-answer', '--clarification-id', st.clarificationId, '--answer', 'North Basin Answer']);
+const cliAnsReplay = await runInstalledCli(['clarification-answer', '--clarification-id', st.clarificationId, '--answer', '  North Basin Answer  ']);
 if (!cliAnsReplay.ok || cliAnsReplay.replayed !== true || cliAnsReplay.executionStatus !== 'completed' || cliAnsReplay.deliveryStatus !== 'sent') {
-  throw new Error('F3 clarification-answer replay failed: ' + JSON.stringify(cliAnsReplay));
+  throw new Error('F3-R1 matching clarification-answer replay failed: ' + JSON.stringify(cliAnsReplay));
+}
+let cliConflictRejected = false;
+try {
+  await runInstalledCli(['clarification-answer', '--clarification-id', st.clarificationId, '--answer', 'South Basin Conflicting']);
+} catch (err) {
+  const e = err;
+  const parsedErr = e && e.stderr ? JSON.parse(String(e.stderr)) : null;
+  if (e && e.code === 2 && parsedErr && parsedErr.code === 'TASK_ADMISSION_DUPLICATE' && parsedErr.statusCode === 409) {
+    cliConflictRejected = true;
+  }
+}
+if (!cliConflictRejected) {
+  throw new Error('F3-R1 installed CLI did not reject conflicting repeat clarification answer with exit 2 / 409 TASK_ADMISSION_DUPLICATE');
 }
 const clarFeishuDeliveries = (await readJsonl(FEISHU_LOG)).filter(e => e.chatId === 'oc_dm_alice' && e.text.includes('INST_CLAR_RESUMED_OK')).length;
 if (clarFeishuDeliveries !== 1) {
-  throw new Error('F3 clarification replay duplicated Feishu DM delivery! count=' + clarFeishuDeliveries);
+  throw new Error('F3/F3-R1 clarification replay/conflict duplicated Feishu DM delivery! count=' + clarFeishuDeliveries);
 }
+// F3-R2: Post-clarification Feishu DM continuation MUST see the CLI-resumed turn cleanly!
+const postClarNow = String(Date.now());
+await injectEvent({
+  channel: 'feishu',
+  eventType: 'im.message.receive_v1',
+  payload: {
+    event_id: 'ev_inst_post_clar_cont_1', create_time: postClarNow, app_id: FEISHU_APP, tenant_key: FEISHU_TENANT,
+    sender: { sender_id: { open_id: ALICE.value }, sender_type: 'user', tenant_key: FEISHU_TENANT },
+    message: {
+      message_id: 'om_in_post_clar_cont_1', chat_id: 'oc_dm_alice', chat_type: 'p2p', message_type: 'text',
+      create_time: postClarNow, content: JSON.stringify({ text: 'INST-POST-CLAR-FOLLOWUP verify resumed clarification history' }),
+    },
+  },
+});
+await waitFor(
+  async () => (await readJsonl(FEISHU_LOG)).find(e => e.chatId === 'oc_dm_alice' && e.text.includes('INST_POST_CLAR_CONT_OK')),
+  'F3-R2 post-clarification DM continuation reply',
+);
 let cliRoleRestricted = false;
 try {
   await runInstalledCli(['schedule-stop', '--schedule-rule-id', st.stoppedScheduleRuleId]);
@@ -1170,6 +1207,8 @@ console.log(JSON.stringify({
   dingTalkRevocationPersisted: true,
   clarificationResumedViaCliAfterRestart: true,
   f3ClarificationDeliverySettledAndDeduplicated: true,
+  f3R1ConflictRejectedWith409AndExit2: true,
+  f3R2PostClarificationDmContinuationVerified: true,
   v4WorkflowVerified: true,
   f2NegotiatedV4StatusAndLegacyCompatVerified: true,
 }));

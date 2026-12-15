@@ -994,7 +994,7 @@ export async function apply(ctx: Context, rawConfig: IngressPluginRawConfig,
       maxEventAgeMs: config.maxEventAgeMs, maxFutureSkewMs: config.maxFutureSkewMs,
       maxOutboxAttempts: config.maxOutboxAttempts,
     }, storage, provider, sender, projectGroup, audienceLookup, publicationBridge, privateDmVerifier)
-    ingress.attachDeploymentRouteStore(deploymentRouteStore, defaultOperators)
+    ingress.attachDeploymentRouteStore(deploymentRouteStore, defaultOperators, scheduledDeliveryStore)
     if (feishuChannel) {
       ingress.attachAttachmentDownloader(
         feishuChannel,

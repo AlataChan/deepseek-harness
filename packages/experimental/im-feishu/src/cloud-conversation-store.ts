@@ -244,6 +244,18 @@ export class CloudConversationStore {
     readonly hasPrivateMaterial?: boolean | undefined
     readonly groupAudienceDigest?: string | null | undefined
   }): Promise<CloudConversationTurnRecord> {
+    const existing = this.turns.get(input.deliveryKey)
+    if (existing !== undefined) {
+      if (existing.replyMessageId === null && input.replyMessageId !== undefined && input.replyMessageId !== null) {
+        const updated: CloudConversationTurnRecord = {
+          ...existing,
+          replyMessageId: input.replyMessageId,
+        }
+        await this.turns.put(updated.deliveryKey, updated)
+        return updated
+      }
+      return existing
+    }
     const scopeKey = encodeCloudConversationScopeKey(input.scope)
     const record: CloudConversationTurnRecord = {
       deliveryKey: input.deliveryKey,

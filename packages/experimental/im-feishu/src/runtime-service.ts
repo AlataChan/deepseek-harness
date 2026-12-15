@@ -945,6 +945,7 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
         readonly destinationChatId: string
         readonly destinationType: 'p2p' | 'group'
       } | null
+      readonly requesterDmChatId: string | null
     }
     | { readonly allowed: false; readonly reason: string } {
     if (!this.cloudDeploymentStore) {
@@ -1000,7 +1001,13 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
           authorizedImDestination = { destinationChatId: verdict.requesterDmChatId, destinationType: 'p2p' }
         }
       }
-      return { allowed: true, pinnedSpec, identity, authorizedImDestination }
+      return {
+        allowed: true,
+        pinnedSpec,
+        identity,
+        authorizedImDestination,
+        requesterDmChatId: verdict.requesterDmChatId,
+      }
     }
 
     if (audience === 'private' && pinnedSpec.dmMode === 'disabled') {
@@ -1044,7 +1051,169 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
     } else if (liveAuth.participantGrant?.dmChatId) {
       authorizedImDestination = { destinationChatId: liveAuth.participantGrant.dmChatId, destinationType: 'p2p' }
     }
-    return { allowed: true, pinnedSpec, identity, authorizedImDestination }
+    return {
+      allowed: true,
+      pinnedSpec,
+      identity,
+      authorizedImDestination,
+      requesterDmChatId: liveAuth.participantGrant?.dmChatId ?? null,
+    }
+  }
+
+  private currentGroupAudienceDigestForChat(chatId: string): string | null {
+    const observation = this.dynamicGroupAudiences.get(chatId)
+    if (observation === undefined) return null
+    return createHash('sha256').update(JSON.stringify([...observation.members].sort())).digest('hex')
+  }
+
+  private buildClarificationTurnQuestion(
+    record: CloudClarificationRecord,
+    initialPrompt: string | undefined,
+    taskTitleText: string | undefined,
+  ): string {
+    const base = (initialPrompt ?? taskTitleText ?? record.questionText).trim()
+    const answer = (record.answerText ?? '').trim()
+    if (answer === '') return base
+    if (base === '' || base === answer) return answer
+    return `${base}\n${answer}`
+  }
+
+  private async recordPublishedSettledConversationTurn(params: {
+    readonly deliveryKey: string
+    readonly initialDeliveryKey?: string | undefined
+    readonly taskId: string
+    readonly sessionId: string
+    readonly scope: CloudConversationScope
+    readonly projectCode: string
+    readonly revisionId: string
+    readonly generation: number
+    readonly snapshotVersion: string
+    readonly topicEpoch: number
+    readonly question: string
+    readonly reply: string
+    readonly sourceRefs: readonly string[]
+    readonly sourceFileDigests: Readonly<Record<string, string>>
+    readonly replyMessageId: string | null
+    readonly parentDeliveryKey: string | null
+    readonly hasPrivateMaterial: boolean
+    readonly groupAudienceDigest: string | null
+  }): Promise<void> {
+    if (this.cloudConversationStore === undefined) return
+    if (isPublishedTopicReset(params.question)) return
+    await this.cloudConversationStore.recordSettledTurn({
+      deliveryKey: params.deliveryKey,
+      taskId: params.taskId,
+      sessionId: params.sessionId,
+      scope: params.scope,
+      projectCode: params.projectCode,
+      revisionId: params.revisionId,
+      generation: params.generation,
+      snapshotVersion: params.snapshotVersion,
+      topicEpoch: params.topicEpoch,
+      question: params.question,
+      reply: params.reply,
+      sourceRefs: params.sourceRefs,
+      sourceFileDigests: params.sourceFileDigests,
+      replyMessageId: params.replyMessageId,
+      parentDeliveryKey: params.parentDeliveryKey,
+      hasPrivateMaterial: params.hasPrivateMaterial,
+      groupAudienceDigest: params.groupAudienceDigest,
+    })
+    this.publishedTurnContextByDelivery.delete(params.deliveryKey)
+    if (params.initialDeliveryKey !== undefined && params.initialDeliveryKey !== params.deliveryKey) {
+      this.publishedTurnContextByDelivery.delete(params.initialDeliveryKey)
+    }
+  }
+
+  private async recordClarificationSettledTurn(params: {
+    readonly record: CloudClarificationRecord
+    readonly answerDeliveryKey: string
+    readonly resultText: string
+    readonly deliveryDestination: string | null
+    readonly destinationType: 'p2p' | 'group' | 'org'
+    readonly replyMessageId: string | null
+    readonly requesterDmChatId?: string | null | undefined
+  }): Promise<void> {
+    if (this.cloudConversationStore === undefined) return
+    const {
+      record,
+      answerDeliveryKey,
+      resultText,
+      deliveryDestination,
+      destinationType,
+      replyMessageId,
+      requesterDmChatId,
+    } = params
+    let scope: CloudConversationScope | null = null
+    if (destinationType === 'group' && deliveryDestination !== null) {
+      scope = {
+        channel: record.channel,
+        appId: record.appId,
+        enterpriseId: record.enterpriseId,
+        chatId: deliveryDestination,
+        chatType: 'group',
+        personKey: record.askerPersonKey,
+        employeeId: record.employeeId,
+      }
+    } else if (destinationType === 'p2p' && deliveryDestination !== null) {
+      scope = {
+        channel: record.channel,
+        appId: record.appId,
+        enterpriseId: record.enterpriseId,
+        chatId: deliveryDestination,
+        chatType: 'p2p',
+        personKey: record.askerPersonKey,
+        employeeId: record.employeeId,
+      }
+    } else if (destinationType === 'org') {
+      const privateChatId = record.chatType === 'p2p' ? record.chatId : (requesterDmChatId ?? null)
+      if (privateChatId !== null) {
+        scope = {
+          channel: record.channel,
+          appId: record.appId,
+          enterpriseId: record.enterpriseId,
+          chatId: privateChatId,
+          chatType: 'p2p',
+          personKey: record.askerPersonKey,
+          employeeId: record.employeeId,
+        }
+      }
+    }
+    if (scope === null) return
+    const initialTurnCtx = this.publishedTurnContextByDelivery.get(record.deliveryKey)
+    const taskRec = this.artifactStore?.getTask(record.taskId)
+    const pinned = this.cloudDeploymentStore?.getPinnedDelivery(record.deliveryKey)
+    const sameScopeAsInitial = initialTurnCtx !== undefined
+      && initialTurnCtx.scope.chatType === scope.chatType
+      && initialTurnCtx.scope.chatId === scope.chatId
+    const topicEpoch = sameScopeAsInitial
+      ? initialTurnCtx.topicEpoch
+      : this.cloudConversationStore.currentTopicEpoch(scope)
+    const parentDeliveryKey = sameScopeAsInitial ? initialTurnCtx.parentDeliveryKey : null
+    const groupAudienceDigest = scope.chatType === 'group'
+      ? (initialTurnCtx?.groupAudienceDigest ?? this.currentGroupAudienceDigestForChat(scope.chatId))
+      : null
+    const question = this.buildClarificationTurnQuestion(record, initialTurnCtx?.promptText, taskRec?.title)
+    await this.recordPublishedSettledConversationTurn({
+      deliveryKey: answerDeliveryKey,
+      initialDeliveryKey: record.deliveryKey,
+      taskId: record.taskId,
+      sessionId: record.sessionId,
+      scope,
+      projectCode: record.projectCode,
+      revisionId: record.revisionId,
+      generation: record.generation,
+      snapshotVersion: taskRec?.snapshotVersion ?? pinned?.snapshotVersion ?? 'prompt-only',
+      topicEpoch,
+      question,
+      reply: sanitizeOutboundText(resultText),
+      sourceRefs: taskRec?.sourceRefs ?? [],
+      sourceFileDigests: taskRec?.sourceFileDigests ?? {},
+      replyMessageId,
+      parentDeliveryKey,
+      hasPrivateMaterial: scope.chatType === 'p2p' || (taskRec?.hasPrivateAttachments ?? false),
+      groupAudienceDigest,
+    })
   }
 
   private async settleClarificationDelivery(params: {
@@ -1066,14 +1235,38 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
       if (this.artifactStore !== undefined) {
         await this.artifactStore.recordTaskDeliverySettlement(answerDeliveryKey, {
           deliveryStatus: 'suppressed',
-          deliveryDestination: record.chatId,
+          deliveryMessageId: null,
+          deliveryDestination: null,
           deliveryReceiptKind: 'none',
+          recipientConfirmedAt: null,
         })
       }
-      return { deliveryStatus: 'suppressed', deliveryReceiptKind: 'none', deliveryDestination: record.chatId }
+      return { deliveryStatus: 'suppressed', deliveryReceiptKind: 'none', deliveryDestination: null }
     }
 
     if (existingTask !== undefined && existingTask.deliveryStatus !== 'pending') {
+      if (
+        existingTask.deliveryStatus === 'sent'
+        && resultText !== null
+        && this.cloudConversationStore !== undefined
+        && this.cloudConversationStore.getTurn(answerDeliveryKey) === undefined
+      ) {
+        const destinationType: 'p2p' | 'group' | 'org' = existingTask.deliveryDestination === 'org:desktop-cli'
+          ? 'org'
+          : (existingTask.originAudience === 'group'
+            && existingTask.recipientPolicy === 'group_reply'
+            && existingTask.deliveryDestination === record.chatId
+            ? 'group'
+            : 'p2p')
+        await this.recordClarificationSettledTurn({
+          record,
+          answerDeliveryKey,
+          resultText,
+          deliveryDestination: existingTask.deliveryDestination,
+          destinationType,
+          replyMessageId: existingTask.deliveryMessageId,
+        })
+      }
       return {
         deliveryStatus: existingTask.deliveryStatus,
         deliveryReceiptKind: existingTask.deliveryReceiptKind,
@@ -1086,11 +1279,13 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
       if (this.artifactStore !== undefined) {
         await this.artifactStore.recordTaskDeliverySettlement(answerDeliveryKey, {
           deliveryStatus: 'suppressed',
-          deliveryDestination: record.chatId,
+          deliveryMessageId: null,
+          deliveryDestination: null,
           deliveryReceiptKind: 'none',
+          recipientConfirmedAt: null,
         })
       }
-      return { deliveryStatus: 'suppressed', deliveryReceiptKind: 'none', deliveryDestination: record.chatId }
+      return { deliveryStatus: 'suppressed', deliveryReceiptKind: 'none', deliveryDestination: null }
     }
 
     if (liveGrant.authorizedImDestination !== null && this.cloudClarificationDeliverySender !== undefined && resultText !== null) {
@@ -1110,8 +1305,18 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
             deliveryMessageId: out.messageId,
             deliveryDestination: dest.destinationChatId,
             deliveryReceiptKind: 'platform_message_id',
+            recipientConfirmedAt: null,
           })
         }
+        await this.recordClarificationSettledTurn({
+          record,
+          answerDeliveryKey,
+          resultText,
+          deliveryDestination: dest.destinationChatId,
+          destinationType: dest.destinationType,
+          replyMessageId: out.messageId,
+          requesterDmChatId: liveGrant.requesterDmChatId,
+        })
         return {
           deliveryStatus: 'sent',
           deliveryReceiptKind: 'platform_message_id',
@@ -1125,8 +1330,18 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
             deliveryMessageId: out.processQueryKey,
             deliveryDestination: dest.destinationChatId,
             deliveryReceiptKind: 'platform_accepted',
+            recipientConfirmedAt: null,
           })
         }
+        await this.recordClarificationSettledTurn({
+          record,
+          answerDeliveryKey,
+          resultText,
+          deliveryDestination: dest.destinationChatId,
+          destinationType: dest.destinationType,
+          replyMessageId: out.processQueryKey,
+          requesterDmChatId: liveGrant.requesterDmChatId,
+        })
         return {
           deliveryStatus: 'sent',
           deliveryReceiptKind: 'platform_accepted',
@@ -1137,8 +1352,10 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
         if (this.artifactStore !== undefined) {
           await this.artifactStore.recordTaskDeliverySettlement(answerDeliveryKey, {
             deliveryStatus: 'unknown',
+            deliveryMessageId: null,
             deliveryDestination: dest.destinationChatId,
             deliveryReceiptKind: 'none',
+            recipientConfirmedAt: null,
           })
         }
         return {
@@ -1160,6 +1377,17 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
           deliveryDestination: 'org:desktop-cli',
           deliveryReceiptKind: 'recipient_confirmed',
           recipientConfirmedAt: confirmedAt,
+        })
+      }
+      if (resultText !== null) {
+        await this.recordClarificationSettledTurn({
+          record,
+          answerDeliveryKey,
+          resultText,
+          deliveryDestination: 'org:desktop-cli',
+          destinationType: 'org',
+          replyMessageId: null,
+          requesterDmChatId: liveGrant.requesterDmChatId,
         })
       }
       return {
@@ -1452,7 +1680,20 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
       if (!answerDeliveryKey || !answerDeliveryKey.startsWith('org-clarify:') || !memberId) continue
       const receipt = this.receiptStorage.getReceipt(answerDeliveryKey)
       const task = this.artifactStore?.getTask(record.taskId)
-      if (receipt?.status === 'completed' && task !== undefined && task.executionStatus === 'completed' && task.deliveryStatus !== 'pending') {
+      if (
+        (receipt?.status === 'failed' || receipt?.status === 'cancelled')
+        && task !== undefined
+        && task.deliveryStatus === 'suppressed'
+      ) {
+        continue
+      }
+      if (
+        receipt?.status === 'completed'
+        && task !== undefined
+        && task.executionStatus === 'completed'
+        && task.deliveryStatus !== 'pending'
+        && (task.deliveryStatus !== 'sent' || this.cloudConversationStore?.getTurn(answerDeliveryKey) !== undefined)
+      ) {
         continue
       }
       const resumedRequestId = record.resumedRequestId ?? deterministicPublishedRequestUuid('cloud-clarify', record.clarificationId)
@@ -5302,8 +5543,9 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
       if (purpose === 'result' && this.artifactStore !== undefined) {
         await this.artifactStore.recordTaskDeliverySettlement(request.deliveryKey, {
           deliveryStatus: settledStatus,
-          deliveryMessageId: request.messageId,
+          deliveryMessageId: settledStatus === 'sent' ? request.messageId : null,
           deliveryDestination: destination,
+          ...(settledStatus !== 'sent' ? { deliveryReceiptKind: 'none', recipientConfirmedAt: null } : {}),
         })
       }
       if (purpose === 'result' && request.messageId !== null && this.cloudClarificationStore !== undefined) {
@@ -5316,33 +5558,70 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
           : undefined
         const turnCtx = this.publishedTurnContextByDelivery.get(request.deliveryKey)
         const taskRec = this.artifactStore?.findTaskByDeliveryKey(request.deliveryKey)
+        const answeredClar = this.cloudClarificationStore?.findAnsweredByDelivery(request.deliveryKey)
         if (
           pendingClarification === undefined
           && receipt?.status === 'completed'
           && receipt.resultText !== null
-          && turnCtx !== undefined
-          && !isPublishedTopicReset(turnCtx.promptText)
         ) {
-          await this.cloudConversationStore.recordSettledTurn({
-            deliveryKey: request.deliveryKey,
-            taskId: pinnedRecord.taskId ?? request.deliveryKey,
-            sessionId: receipt.sessionId,
-            scope: turnCtx.scope,
-            projectCode: pinnedRecord.projectCode,
-            revisionId: pinnedRecord.revisionId,
-            generation: pinnedRecord.generation,
-            snapshotVersion: pinnedRecord.snapshotVersion ?? 'prompt-only',
-            topicEpoch: turnCtx.topicEpoch,
-            question: turnCtx.promptText,
-            reply: sanitizeOutboundText(receipt.resultText),
-            sourceRefs: taskRec?.sourceRefs ?? [],
-            sourceFileDigests: taskRec?.sourceFileDigests ?? {},
-            replyMessageId: request.messageId,
-            parentDeliveryKey: turnCtx.parentDeliveryKey,
-            hasPrivateMaterial: turnCtx.scope.chatType === 'p2p' || (taskRec?.hasPrivateAttachments ?? false),
-            groupAudienceDigest: turnCtx.groupAudienceDigest,
-          })
-          this.publishedTurnContextByDelivery.delete(request.deliveryKey)
+          const routedToPrivateDm = identity.chatType === 'group' && pinnedRecord.recipientPolicy !== 'group_reply'
+          const employeeId = turnCtx?.scope.employeeId ?? taskRec?.employeeId ?? answeredClar?.employeeId
+          const scopePersonKey = turnCtx?.scope.personKey ?? taskRec?.ownerPersonKey ?? answeredClar?.askerPersonKey
+          if (employeeId !== undefined && scopePersonKey !== undefined) {
+            const settledScope: CloudConversationScope = routedToPrivateDm
+              ? {
+                channel: identity.provider,
+                appId: identity.appId,
+                enterpriseId: identity.tenantId,
+                chatId: destination,
+                chatType: 'p2p',
+                personKey: scopePersonKey,
+                employeeId,
+              }
+              : (turnCtx?.scope ?? {
+                channel: identity.provider,
+                appId: identity.appId,
+                enterpriseId: identity.tenantId,
+                chatId: identity.chatId,
+                chatType: identity.chatType === 'group' ? 'group' : 'p2p',
+                personKey: scopePersonKey,
+                employeeId,
+              })
+            const questionText = answeredClar !== undefined
+              ? this.buildClarificationTurnQuestion(
+                answeredClar,
+                this.publishedTurnContextByDelivery.get(answeredClar.deliveryKey)?.promptText ?? turnCtx?.promptText,
+                taskRec?.title,
+              )
+              : (turnCtx?.promptText ?? taskRec?.title ?? '')
+            if (questionText !== '' && !isPublishedTopicReset(questionText)) {
+              const sameScope = turnCtx !== undefined
+                && turnCtx.scope.chatType === settledScope.chatType
+                && turnCtx.scope.chatId === settledScope.chatId
+              await this.recordPublishedSettledConversationTurn({
+                deliveryKey: request.deliveryKey,
+                ...(answeredClar !== undefined ? { initialDeliveryKey: answeredClar.deliveryKey } : {}),
+                taskId: pinnedRecord.taskId ?? request.deliveryKey,
+                sessionId: receipt.sessionId,
+                scope: settledScope,
+                projectCode: pinnedRecord.projectCode,
+                revisionId: pinnedRecord.revisionId,
+                generation: pinnedRecord.generation,
+                snapshotVersion: pinnedRecord.snapshotVersion ?? 'prompt-only',
+                topicEpoch: sameScope ? turnCtx.topicEpoch : this.cloudConversationStore.currentTopicEpoch(settledScope),
+                question: questionText,
+                reply: sanitizeOutboundText(receipt.resultText),
+                sourceRefs: taskRec?.sourceRefs ?? [],
+                sourceFileDigests: taskRec?.sourceFileDigests ?? {},
+                replyMessageId: request.messageId,
+                parentDeliveryKey: sameScope ? turnCtx.parentDeliveryKey : null,
+                hasPrivateMaterial: settledScope.chatType === 'p2p' || (taskRec?.hasPrivateAttachments ?? false),
+                groupAudienceDigest: settledScope.chatType === 'group'
+                  ? (turnCtx?.groupAudienceDigest ?? this.currentGroupAudienceDigestForChat(settledScope.chatId))
+                  : null,
+              })
+            }
+          }
         }
       }
       return settledStatus

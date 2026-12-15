@@ -202,6 +202,36 @@ export class IngressScheduledDeliveryStore {
   }
 
   /**
+   * Check whether a settled outbound message with the given provider message ID was delivered
+   * to the exact tenant, channel, and chat via this scheduled/clarification outbound store.
+   *
+   * @param tenantId - Target tenant identifier.
+   * @param channel - Channel identifier (`feishu` or `dingtalk`).
+   * @param destinationChatId - Destination chat identifier.
+   * @param messageId - Provider reply message ID.
+   * @returns True when a settled outbound attempt matches all four fields.
+   */
+  hasSentMessageToChat(
+    tenantId: string,
+    channel: 'feishu' | 'dingtalk',
+    destinationChatId: string,
+    messageId: string,
+  ): boolean {
+    for (const [, attempt] of this.attempts.entries()) {
+      if (
+        attempt.tenantId === tenantId
+        && attempt.channel === channel
+        && attempt.destinationChatId === destinationChatId
+        && attempt.messageId === messageId
+        && (attempt.status === 'sent' || attempt.status === 'platform_accepted')
+      ) {
+        return true
+      }
+    }
+    return false
+  }
+
+  /**
    * Execute a scheduled provider send once per `(tenantId, idempotencyKey)` with durable pre-send persistence.
    * Already-started or ambiguous attempts never invoke `performSend` again and settle conservatively to `uncertain`.
    *

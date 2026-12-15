@@ -471,20 +471,26 @@ export class CloudArtifactStore {
   ): Promise<CloudTaskProgressRecord | undefined> {
     const existing = this.findTaskByDeliveryKey(deliveryKey)
     if (!existing) return undefined
-    const nextMessageId = settlement.deliveryMessageId !== undefined ? settlement.deliveryMessageId : existing.deliveryMessageId
-    const inferredReceiptKind: CloudTaskProgressRecord['deliveryReceiptKind'] = settlement.deliveryReceiptKind
-      ?? (settlement.recipientConfirmedAt
-        ? 'recipient_confirmed'
-        : settlement.deliveryStatus === 'sent'
-          ? (nextMessageId !== null ? 'platform_message_id' : 'platform_accepted')
-          : existing.deliveryReceiptKind)
+    const isNonSent = settlement.deliveryStatus !== 'sent'
+    const nextMessageId = isNonSent
+      ? null
+      : (settlement.deliveryMessageId !== undefined ? settlement.deliveryMessageId : existing.deliveryMessageId)
+    const inferredReceiptKind: CloudTaskProgressRecord['deliveryReceiptKind'] = isNonSent
+      ? 'none'
+      : (settlement.deliveryReceiptKind
+        ?? (settlement.recipientConfirmedAt
+          ? 'recipient_confirmed'
+          : (nextMessageId !== null ? 'platform_message_id' : 'platform_accepted')))
+    const nextRecipientConfirmedAt = isNonSent || inferredReceiptKind !== 'recipient_confirmed'
+      ? null
+      : (settlement.recipientConfirmedAt !== undefined ? settlement.recipientConfirmedAt : existing.recipientConfirmedAt)
     const updated: CloudTaskProgressRecord = {
       ...existing,
       deliveryStatus: settlement.deliveryStatus,
       deliveryMessageId: nextMessageId,
       deliveryDestination: settlement.deliveryDestination !== undefined ? settlement.deliveryDestination : existing.deliveryDestination,
       deliveryReceiptKind: inferredReceiptKind,
-      recipientConfirmedAt: settlement.recipientConfirmedAt !== undefined ? settlement.recipientConfirmedAt : existing.recipientConfirmedAt,
+      recipientConfirmedAt: nextRecipientConfirmedAt,
       updatedAt: this.now().toISOString(),
     }
     await this.taskRecordsTable.put(updated.taskId, updated)
@@ -510,11 +516,20 @@ export class CloudArtifactStore {
   ): Promise<CloudTaskProgressRecord | undefined> {
     const existing = this.taskRecordsTable.get(taskId)
     if (!existing) return undefined
+    const clearingDeliveryReceipt = update.deliveryStatus !== undefined && update.deliveryStatus !== 'sent'
     const updated: CloudTaskProgressRecord = {
       ...existing,
       ...(update.deliveryKey !== undefined ? { deliveryKey: update.deliveryKey } : {}),
       ...(update.executionStatus !== undefined ? { executionStatus: update.executionStatus } : {}),
       ...(update.deliveryStatus !== undefined ? { deliveryStatus: update.deliveryStatus } : {}),
+      ...(clearingDeliveryReceipt
+        ? {
+          deliveryMessageId: null,
+          deliveryDestination: null,
+          deliveryReceiptKind: 'none' as const,
+          recipientConfirmedAt: null,
+        }
+        : {}),
       clarificationStatus: update.clarificationStatus,
       pendingClarificationId: update.pendingClarificationId,
       updatedAt: this.now().toISOString(),

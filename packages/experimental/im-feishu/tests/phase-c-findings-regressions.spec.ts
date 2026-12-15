@@ -43,6 +43,7 @@ import {
   IngressRouteIpcClient,
   IngressScheduledDeliveryStore,
   RemoteResidentAdminClient,
+  ResidentAdminClientError,
   TenantIpcClient,
   cloudSchedulesDomainSpec,
   deriveCloudReleaseFromLocalAuthoring,
@@ -55,6 +56,7 @@ import {
   type AuthoredEmployeeProfileLike,
   type VerifiedPerson,
 } from '../src/index.ts'
+import * as cloudCliPlugin from '../src/cloud-cli-plugin.ts'
 import * as ingressPlugin from '../src/ingress-plugin.ts'
 import * as runtimePlugin from '../src/runtime-plugin.ts'
 
@@ -1336,6 +1338,10 @@ describe('Phase C F1: Scheduled outbound pre-send durability across runtime/ingr
     const task2AfterRestart = boot3.residentCtx.get('imCloudArtifacts')!.getTask(clar2.taskId)
     expect(task2AfterRestart?.executionStatus).toBe('cancelled')
     expect(task2AfterRestart?.deliveryStatus).toBe('suppressed')
+    expect(task2AfterRestart?.deliveryMessageId).toBeNull()
+    expect(task2AfterRestart?.deliveryDestination).toBeNull()
+    expect(task2AfterRestart?.deliveryReceiptKind).toBe('none')
+    expect(task2AfterRestart?.recipientConfirmedAt).toBeNull()
   }, 60_000)
 
   it('F3 (DingTalk): settles non-proactive org consumption path vs proactive platform_accepted, deduplicates replays, and enforces DingTalk participant revocation', async () => {
@@ -1597,7 +1603,7 @@ describe('Phase C F1: Scheduled outbound pre-send durability across runtime/ingr
         schedSqlite,
         unregSchedSqlite,
       })
-      return { adminClient, deploymentStore, stop }
+      return { adminClient, deploymentStore, residentCtx, stop }
     }
 
     const waitPendingClarification = async (
@@ -1733,7 +1739,9 @@ describe('Phase C F1: Scheduled outbound pre-send durability across runtime/ingr
     }
     const aliceDtGrant = await boot1.adminClient.confirmDingTalkParticipant(adminSession, dtBegin.challenge.challengeId)
 
-    // Case 1: DingTalk without proactive -> Desktop/CLI answer settles explicit 'org:desktop-cli' consumption path!
+    // Case 1: DingTalk without proactive -> post-accept crash + startup recovery leaves deliveryStatus='pending' with
+    // stale question receipt CLEARED (deliveryMessageId=null, deliveryReceiptKind='none'), and zero settled turns;
+    // matching replay from Alice then settles 'org:desktop-cli' ('recipient_confirmed') and records the DM turn ONCE!
     const sendDtDm = async (msgId: string, text: string) => {
       const ts = Date.now()
       await dtRobotHandler?.({
@@ -1758,7 +1766,30 @@ describe('Phase C F1: Scheduled outbound pre-send durability across runtime/ingr
     await sendDtDm('evt-f3-dt-1', 'CLARIFY-DT task 1')
     const clarDt1 = await waitPendingClarification(boot1.adminClient, aliceToken)
     await new Promise(r => setTimeout(r, 150))
-    const ansDt1 = await boot1.adminClient.answerCloudClarification(aliceToken, {
+    // Simulate post-accept crash on non-proactive DingTalk, then restart so startup recovery runs with orgApiCallerConsuming=false.
+    const dtAnsKey1 = `org-clarify:${clarDt1.clarificationId}:alice-dt`
+    await boot1.residentCtx.get('imCloudClarifications')!.acceptAnswer({
+      clarificationId: clarDt1.clarificationId,
+      answerText: 'East-1',
+      answerDeliveryKey: dtAnsKey1,
+      resumedRequestId: randomUUID(),
+      memberId: 'alice-dt',
+      verifyLiveGrant: () => ({ allowed: true }),
+    })
+    await boot1.stop()
+    const boot1b = await bootStack(false)
+    cleanups.push(() => boot1b.stop())
+
+    const pendingTaskDt1 = await boot1b.adminClient.getCloudTask(aliceToken, clarDt1.taskId)
+    expect(pendingTaskDt1.executionStatus).toBe('completed')
+    expect(pendingTaskDt1.deliveryStatus).toBe('pending')
+    expect(pendingTaskDt1.deliveryMessageId).toBeNull()
+    expect(pendingTaskDt1.deliveryDestination).toBeNull()
+    expect(pendingTaskDt1.deliveryReceiptKind).toBe('none')
+    expect(pendingTaskDt1.recipientConfirmedAt).toBeNull()
+    expect(boot1b.residentCtx.get('imCloudConversations')!.getTurn(dtAnsKey1)).toBeUndefined()
+
+    const ansDt1 = await boot1b.adminClient.answerCloudClarification(aliceToken, {
       clarificationId: clarDt1.clarificationId,
       answerText: 'East-1',
     })
@@ -1769,15 +1800,16 @@ describe('Phase C F1: Scheduled outbound pre-send durability across runtime/ingr
     expect(ansDt1.deliveryDestination).toBe('org:desktop-cli')
     expect(dtBatchPosts).toBe(0)
 
-    const taskDt1 = await boot1.adminClient.getCloudTask(aliceToken, clarDt1.taskId)
+    const taskDt1 = await boot1b.adminClient.getCloudTask(aliceToken, clarDt1.taskId)
     expect(taskDt1.executionStatus).toBe('completed')
     expect(taskDt1.deliveryStatus).toBe('sent')
+    expect(taskDt1.deliveryMessageId).toBeNull()
     expect(taskDt1.deliveryReceiptKind).toBe('recipient_confirmed')
     expect(taskDt1.deliveryDestination).toBe('org:desktop-cli')
 
     // Replay deduplicates without running a second model turn.
     const callsAfterDt1 = resumeLlmCalls
-    const replayDt1 = await boot1.adminClient.answerCloudClarification(aliceToken, {
+    const replayDt1 = await boot1b.adminClient.answerCloudClarification(aliceToken, {
       clarificationId: clarDt1.clarificationId,
       answerText: 'East-1',
     })
@@ -1785,7 +1817,7 @@ describe('Phase C F1: Scheduled outbound pre-send durability across runtime/ingr
     expect(resumeLlmCalls).toBe(callsAfterDt1)
 
     // Case 2: Enable DingTalk proactive qualification + restart -> dispatches ONCE as platform_accepted!
-    await boot1.adminClient.configureDingTalkRoute(adminSession, {
+    await boot1b.adminClient.configureDingTalkRoute(adminSession, {
       enabled: true,
       clientId: DT_CLIENT,
       corpId: DT_CORP,
@@ -1793,7 +1825,7 @@ describe('Phase C F1: Scheduled outbound pre-send durability across runtime/ingr
       allowGroupOriginalReply: false,
       proactiveDeliveryQualified: true,
     })
-    await boot1.stop()
+    await boot1b.stop()
     const boot2 = await bootStack(true)
     cleanups.push(() => boot2.stop())
 
@@ -1810,13 +1842,47 @@ describe('Phase C F1: Scheduled outbound pre-send durability across runtime/ingr
     expect(ansDt2.deliveryDestination).toBe('cid_alice_dt_f3')
     expect(dtBatchPosts).toBe(1)
 
-    // Replay MUST NOT trigger a second DingTalk proactive HTTP post!
+    const taskDt2 = await boot2.adminClient.getCloudTask(aliceToken, clarDt2.taskId)
+    expect(taskDt2.deliveryReceiptKind).toBe('platform_accepted')
+    expect(taskDt2.recipientConfirmedAt).toBeNull()
+    expect(taskDt2.deliveryMessageId).toBe('pqk_f3_1')
+
+    // F3-R1 (DingTalk): whitespace-normalized matching retry deduplicates; conflicting answer rejects with 409 TASK_ADMISSION_DUPLICATE!
     const replayDt2 = await boot2.adminClient.answerCloudClarification(aliceToken, {
       clarificationId: clarDt2.clarificationId,
-      answerText: 'East-Proactive',
+      answerText: '  East-Proactive  ',
     })
     expect(replayDt2.replayed).toBe(true)
     expect(dtBatchPosts).toBe(1)
+
+    let dtConflictErr: unknown
+    try {
+      await boot2.adminClient.answerCloudClarification(aliceToken, {
+        clarificationId: clarDt2.clarificationId,
+        answerText: 'West-Conflicting',
+      })
+    } catch (error) {
+      dtConflictErr = error
+    }
+    expect(dtConflictErr).toBeInstanceOf(ResidentAdminClientError)
+    expect((dtConflictErr as ResidentAdminClientError).statusCode).toBe(409)
+    expect((dtConflictErr as ResidentAdminClientError).code).toBe('TASK_ADMISSION_DUPLICATE')
+    expect(dtBatchPosts).toBe(1)
+    expect(boot2.residentCtx.get('imCloudClarifications')!.getClarification(clarDt2.clarificationId)?.answerText).toBe('East-Proactive')
+
+    // F3-R2 (DingTalk): Both non-proactive ('org:desktop-cli') and proactive ('platform_accepted') settled clarifications
+    // are recorded ONCE in CloudConversationStore under Alice's DingTalk private DM scope!
+    const dtConvStore = boot2.residentCtx.get('imCloudConversations')!
+    const dtTurn1 = dtConvStore.getTurn(ansDt1.resumedDeliveryKey)
+    const dtTurn2 = dtConvStore.getTurn(ansDt2.resumedDeliveryKey)
+    expect(dtTurn1?.chatType).toBe('p2p')
+    expect(dtTurn1?.chatId).toBe('cid_alice_dt_f3')
+    expect(dtTurn1?.replyMessageId).toBeNull()
+    expect(dtTurn1?.reply).toContain('F3_DT_RESUMED:East-1')
+    expect(dtTurn2?.chatType).toBe('p2p')
+    expect(dtTurn2?.chatId).toBe('cid_alice_dt_f3')
+    expect(dtTurn2?.replyMessageId).toBe('pqk_f3_1')
+    expect(dtTurn2?.reply).toContain('F3_DT_RESUMED:East-Proactive')
 
     // Case 3: Revoked DingTalk participant grant rejects clarification answer even while org member remains active!
     await sendDtDm('evt-f3-dt-3', 'CLARIFY-DT task 3')
@@ -1837,4 +1903,903 @@ describe('Phase C F1: Scheduled outbound pre-send durability across runtime/ingr
     })).rejects.toThrow(/No active DingTalk 1:1 participant grant|revoked/i)
     expect(dtBatchPosts).toBe(1)
   }, 60_000)
+
+  it('F3-R1 & F3-R2: enforces normalized repeat-answer conflict via enrolled CLI, records settled DM/group-quote turns once across restart, and clears stale question receipts on pending/uncertain/failed resumptions', async () => {
+    const root = await realpath(await mkdtemp(join(tmpdir(), 'dsh-f3-r1r2-')))
+    cleanups.push(() => rm(root, { recursive: true, force: true }))
+    const residentStateDir = join(root, 'resident-state')
+    const ingressStateDir = join(root, 'ingress-state')
+    const cwdDir = join(root, 'cwd')
+    const wsDir = join(root, 'workspace')
+    const socketsDir = join(root, 'sockets')
+    const cliStateDir = join(root, 'cli-state')
+    await Promise.all([
+      mkdir(residentStateDir, { recursive: true, mode: 0o700 }),
+      mkdir(ingressStateDir, { recursive: true, mode: 0o700 }),
+      mkdir(cwdDir, { recursive: true, mode: 0o700 }),
+      mkdir(wsDir, { recursive: true, mode: 0o700 }),
+      mkdir(socketsDir, { recursive: true, mode: 0o700 }),
+      mkdir(cliStateDir, { recursive: true, mode: 0o700 }),
+    ])
+    await writeFile(join(wsDir, 'guidelines.md'), '# F3-R1/R2 Qinghe Guidelines\n')
+    const cert = await generateSelfSignedCert(root)
+    const registerPath = join(root, 'admin-register.json')
+    await initAdminRegister({
+      registerPath,
+      tenantId: 'tenant-f3-r1r2',
+      organizationName: 'F3 R1R2 Org',
+      firstAdmin: {
+        memberId: 'admin-r2',
+        displayName: 'Admin R2',
+        sshPrincipal: 'admin-r2@host',
+        authorizedProjects: [PROJECT],
+      },
+      hostActor: 'it-root',
+    })
+
+    const rpcSocket = join(socketsDir, 'rpc.sock')
+    const routeSocket = join(socketsDir, 'route.sock')
+    const BOT_OPEN_ID = 'ou_bot_r2'
+    const ALICE_R2: VerifiedPerson = {
+      provider: 'feishu',
+      appId: FEISHU_APP,
+      tenantId: FEISHU_TENANT,
+      family: 'open_id',
+      value: 'ou_alice_r2',
+    }
+    const GROUP_CHAT = 'oc_grp_r2'
+    const DM_CHAT = 'oc_dm_alice_r2'
+
+    const feishuSent: Array<{ readonly messageId: string; readonly receiveId: string; readonly text: string }> = []
+    let failNextFeishuAsUncertain = false
+    let resumeLlmCalls = 0
+    let feishuEventHandler: ((payload: unknown) => Promise<unknown>) | undefined
+
+    const runEnrolledCli = async (args: readonly string[]): Promise<{
+      readonly exitCode: number
+      readonly stdout: string
+      readonly stderr: string
+    }> => {
+      const cliCtx = new Context()
+      let stdout = ''
+      let stderr = ''
+      let resolveExit: ((code: number) => void) | undefined
+      const exitPromise = new Promise<number>((resolve) => {
+        resolveExit = resolve
+      })
+      cliCtx.provide('cmdlineArgs', { get: () => args })
+      cliCtx.provide('appExit', (code: number) => {
+        resolveExit?.(code)
+      })
+      cliCtx.provide('appReady', {
+        onReady: (fn: () => void) => {
+          queueMicrotask(fn)
+          return () => {}
+        },
+      })
+      await cliCtx.plugin(
+        {
+          name: 'test-cloud-cli',
+          apply: (ctx) => {
+            cloudCliPlugin.apply(
+              ctx,
+              { stateDir: cliStateDir },
+              {
+                writeStdout: (chunk) => {
+                  stdout += chunk
+                  return Promise.resolve()
+                },
+                writeStderr: (chunk) => {
+                  stderr += chunk
+                  return Promise.resolve()
+                },
+              },
+            )
+          },
+        },
+      )
+      const exitCode = await exitPromise
+      await cliCtx.fiber.dispose()
+      return { exitCode, stdout, stderr }
+    }
+
+    const bootStack = async () => {
+      const ingressCtx = new Context()
+      await ingressCtx.plugin(Storage)
+      ingressCtx.provide('appExit', () => {})
+      ingressCtx.provide('appReady', { onReady: (fn: () => void) => { fn(); return () => {} } })
+
+      const residentCtx = new Context()
+      await mountAgentLoopTestDependencies(residentCtx)
+      await residentCtx.plugin(UserApproval)
+      await residentCtx.plugin(UserQuestion)
+      await residentCtx.plugin(ToolAskUser, { mode: 'timed', timeout: 1, useConfiguredTimeout: true })
+      registerPilotTools(residentCtx)
+      await residentCtx.plugin(JsonlSessionPersistence, { root: join(residentStateDir, 'sessions'), compression: 'none' })
+      await residentCtx.plugin(AgentLoop, { agents: [] })
+      await residentCtx.plugin(Storage)
+      const schedSqlite = new SqliteStorageBackend({ path: join(residentStateDir, 'dsh-schedule.sqlite'), journalMode: 'wal' })
+      const unregSchedSqlite = residentCtx.storage.backend.register('sqlite:sched', schedSqlite)
+      const schedFacility = new DomainFacility(residentCtx, { backend: 'sqlite:sched', routes: {} })
+      residentCtx.provide('storageDomain', schedFacility)
+      await residentCtx.plugin(ScheduleService, {})
+
+      class R1R2Adapter extends LlmAdapter {
+        override resolveModel(provider: string, model: string): Promise<{ provider: string; id: string; name: string }> {
+          return Promise.resolve({ provider, id: model, name: model })
+        }
+        override async *stream(options: GenerateOptions): AsyncGenerator<StreamChunk> {
+          const userText = options.messages
+            .filter(m => m.role === 'user')
+            .flatMap(m => m.content.filter(b => b.type === 'text').map(b => b.text))
+            .join('\n')
+          const toolResults = options.messages
+            .filter(m => m.role === 'tool')
+            .flatMap(m => m.content.filter(b => b.type === 'text').map(b => b.text))
+            .join('\n')
+          const turn = options.messages.filter(m => m.role === 'assistant').length
+
+          if (userText.includes('route:published-clarification-answer')) {
+            resumeLlmCalls += 1
+            const answerLine = userText.split('\n').find(l => l.startsWith('verified-answer:')) ?? 'verified-answer:none'
+            const answer = answerLine.slice('verified-answer:'.length)
+            if (answer === 'FAIL-RESUME-R2') {
+              throw new Error('Synthetic resumed model failure')
+            }
+            const text = `R2_RESUMED_OK:${answer}`
+            yield { type: 'block-start', index: 0, blockType: 'text' }
+            yield { type: 'text-delta', index: 0, text }
+            yield { type: 'block-end', index: 0, block: { type: 'text', text } }
+            yield { type: 'finish', reason: { kind: 'stop' } }
+            return
+          }
+          if (turn === 0 && (userText.includes('CLARIFY-UNCERTAIN-R2') || userText.includes('CLARIFY-FAIL-R2'))) {
+            const callId = ToolCallId(`call_r2_${randomUUID().slice(0, 8)}`)
+            const args = JSON.stringify({
+              questions: [{
+                id: 'q-r2-station-2',
+                question: 'Which station applies?',
+                header: 'Station',
+                multi_select: false,
+                options: [{ label: 'Station North 77', description: 'North station' }],
+              }],
+            })
+            yield { type: 'block-start', index: 0, blockType: 'tool-call' }
+            yield { type: 'tool-call-delta', index: 0, id: callId, name: 'ask_user_question', argumentsDelta: args }
+            yield { type: 'block-end', index: 0, block: { type: 'tool-call', id: callId, name: 'ask_user_question', arguments: args } }
+            yield { type: 'finish', reason: { kind: 'tool-calls' } }
+            return
+          }
+          if (userText.includes('FOLLOWUP-DM-R2')) {
+            const text = userText.includes('R2_RESUMED_OK:Station North 77')
+              ? 'DM_CONTINUATION_CONFIRMED:Station North 77'
+              : 'DM_CONTINUATION_MISSING'
+            yield { type: 'block-start', index: 0, blockType: 'text' }
+            yield { type: 'text-delta', index: 0, text }
+            yield { type: 'block-end', index: 0, block: { type: 'text', text } }
+            yield { type: 'finish', reason: { kind: 'stop' } }
+            return
+          }
+          if (userText.includes('QUOTE-CONT-GROUP-R2')) {
+            const text = userText.includes('R2_RESUMED_OK:Group Basin East 99')
+              ? 'GROUP_QUOTE_CONTINUATION_CONFIRMED:Group Basin East 99'
+              : 'GROUP_QUOTE_CONTINUATION_MISSING'
+            yield { type: 'block-start', index: 0, blockType: 'text' }
+            yield { type: 'text-delta', index: 0, text }
+            yield { type: 'block-end', index: 0, block: { type: 'text', text } }
+            yield { type: 'finish', reason: { kind: 'stop' } }
+            return
+          }
+          if (turn === 0 && (userText.includes('CLARIFY-DM-R2') || userText.includes('CLARIFY-GROUP-R2'))) {
+            const callId = ToolCallId(`call_r2_${randomUUID().slice(0, 8)}`)
+            const args = JSON.stringify({
+              questions: [{
+                id: 'q-r2-station',
+                question: 'Which station applies?',
+                header: 'Station',
+                multi_select: false,
+                options: [{ label: 'Station North 77', description: 'North station' }],
+              }],
+            })
+            yield { type: 'block-start', index: 0, blockType: 'tool-call' }
+            yield { type: 'tool-call-delta', index: 0, id: callId, name: 'ask_user_question', argumentsDelta: args }
+            yield { type: 'block-end', index: 0, block: { type: 'tool-call', id: callId, name: 'ask_user_question', arguments: args } }
+            yield { type: 'finish', reason: { kind: 'tool-calls' } }
+            return
+          }
+          const text = toolResults.length > 0 ? 'Question saved for requester.' : 'Ordinary reply.'
+          yield { type: 'block-start', index: 0, blockType: 'text' }
+          yield { type: 'text-delta', index: 0, text }
+          yield { type: 'block-end', index: 0, block: { type: 'text', text } }
+          yield { type: 'finish', reason: { kind: 'stop' } }
+        }
+      }
+      residentCtx.llm.registerAdapter(['deepseek-official'], new R1R2Adapter())
+
+      const ingressFiber = ingressCtx.plugin({
+        name: 'im-ingress-test-r1r2',
+        inject: ['storage'] as const,
+        apply: ctx => ingressPlugin.apply(
+          ctx,
+          {
+            ingressId: 'ingress-r1r2',
+            stateDirectory: ingressStateDir,
+            dispatchIntervalMs: 50,
+            shutdownTimeoutMs: 5_000,
+            tenants: {
+              'tenant-f3-r1r2': {
+                socketPath: rpcSocket,
+                workspaceId: cwdDir,
+                defaultOperatorId: 'op-r2',
+                routeIpcSocketPath: routeSocket,
+              },
+            },
+            channel: {
+              kind: 'feishu',
+              appId: FEISHU_APP,
+              appSecret: 'secret-r1r2',
+              botOpenId: BOT_OPEN_ID,
+            },
+          },
+          {
+            clientFactory: (targetTenantId, ep) => new TenantIpcClient({
+              socketPath: ep.socketPath,
+              ingressId: 'ingress-r1r2',
+              targetTenantId,
+              workspaceId: ep.workspaceId ?? cwdDir,
+            }),
+            feishu: {
+              fetchFn: (input: string | URL | Request, init?: RequestInit) => {
+                const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+                if (url.includes('/open-apis/auth/v3/tenant_access_token/internal')) {
+                  return Promise.resolve(Response.json({ code: 0, msg: 'ok', tenant_access_token: 'tok_r2', expire: 7200 }))
+                }
+                if (/\/open-apis\/im\/v1\/chats\/[^/]+\/members\/is_in_chat/.test(url)) {
+                  return Promise.resolve(Response.json({ code: 0, msg: 'ok', data: { is_in_chat: true } }))
+                }
+                if (/\/open-apis\/im\/v1\/chats\/[^/]+\/members/.test(url)) {
+                  return Promise.resolve(Response.json({
+                    code: 0,
+                    msg: 'ok',
+                    data: {
+                      has_more: false,
+                      member_total: 1,
+                      items: [{
+                        member_id_type: 'open_id',
+                        member_id: ALICE_R2.value,
+                        tenant_key: FEISHU_TENANT,
+                      }],
+                    },
+                  }))
+                }
+                if (/\/open-apis\/im\/v1\/chats\/[^/]+$/.test(url)) {
+                  const isGroup = url.includes(GROUP_CHAT)
+                  return Promise.resolve(Response.json({
+                    code: 0,
+                    msg: 'ok',
+                    data: isGroup
+                      ? { chat_mode: 'group', bot_count: '1', external: false, tenant_key: FEISHU_TENANT }
+                      : { chat_mode: 'p2p', external: false, tenant_key: FEISHU_TENANT },
+                  }))
+                }
+                if (failNextFeishuAsUncertain) {
+                  failNextFeishuAsUncertain = false
+                  const abortErr = new Error('Simulated ambiguous timeout during resumed delivery')
+                  abortErr.name = 'AbortError'
+                  return Promise.reject(abortErr)
+                }
+                const body = JSON.parse(typeof init?.body === 'string' ? init.body : '{}') as {
+                  receive_id?: string
+                  content?: string
+                }
+                const contentObj = JSON.parse(body.content ?? '{}') as { text?: string }
+                const messageId = `om_r2_${feishuSent.length + 1}`
+                feishuSent.push({
+                  messageId,
+                  receiveId: body.receive_id ?? '',
+                  text: contentObj.text ?? '',
+                })
+                return Promise.resolve(Response.json({
+                  code: 0,
+                  msg: 'ok',
+                  data: { message_id: messageId },
+                }))
+              },
+              clientFactory: {
+                createEventDispatcher: () => ({
+                  register(handlers: Record<string, (data: unknown) => Promise<unknown>>) {
+                    feishuEventHandler = handlers['im.message.receive_v1']
+                    return this
+                  },
+                  invoke: () => Promise.resolve({ code: 0 }),
+                }),
+                createWSClient: () => ({
+                  start: () => Promise.resolve(),
+                  close: () => {},
+                  getConnectionStatus: () => ({ state: 'connected' }),
+                }),
+              },
+            },
+          },
+        ),
+      })
+      await ingressFiber
+
+      const runtimeFiber = residentCtx.plugin(runtimePlugin, {
+        tenantId: 'tenant-f3-r1r2',
+        operatorIds: ['op-r2'],
+        stateDirectory: residentStateDir,
+        cwd: cwdDir,
+        socketPath: rpcSocket,
+        resident: true,
+        maxActiveDeliveries: 4,
+        shutdownTimeoutMs: 5_000,
+        modelSelection: ROUTE,
+        adminTls: {
+          host: '127.0.0.1',
+          port: 0,
+          certPath: cert.certPath,
+          keyPath: cert.keyPath,
+          adminRegisterPath: registerPath,
+          organizationName: 'F3 R1R2 Org',
+          authorizedProjects: [PROJECT],
+          availableModelRoutes: [ROUTE],
+          provisionedModelCredentialRefs: ['cred-deepseek-prod'],
+          ingressRouteSocketPath: routeSocket,
+        },
+      })
+      await runtimeFiber
+
+      const addr = residentCtx.get('imAdminTlsAddress')!
+      const endpointUrl = `https://${addr.host}:${addr.port}`
+      const adminClient = new RemoteResidentAdminClient({
+        endpointUrl,
+        caCertPem: cert.certPem,
+        serverCertSha256: cert.sha256,
+      })
+
+      const stop = createStackStopper({
+        ingressFiber,
+        ingressCtx,
+        runtimeFiber,
+        residentCtx,
+        schedFacility,
+        schedSqlite,
+        unregSchedSqlite,
+      })
+      return {
+        endpointUrl,
+        adminClient,
+        residentCtx,
+        clarStore: residentCtx.get('imCloudClarifications')!,
+        convStore: residentCtx.get('imCloudConversations')!,
+        deployStore: residentCtx.get('imCloudDeployment')!,
+        stop,
+      }
+    }
+
+    const waitPendingClar = async (
+      adminClient: RemoteResidentAdminClient,
+      token: string,
+      excludeIds: ReadonlySet<string> = new Set(),
+    ) => {
+      for (let i = 0; i < 80; i += 1) {
+        const list = await adminClient.listCloudClarifications(token, { state: 'pending' })
+        const found = list.find(c => !excludeIds.has(c.clarificationId))
+        if (found) return found
+        await new Promise(r => setTimeout(r, 40))
+      }
+      throw new Error('Timed out waiting for F3-R1/R2 pending clarification')
+    }
+
+    const waitSentMatching = async (predicate: (msg: { messageId: string; receiveId: string; text: string }) => boolean) => {
+      for (let i = 0; i < 100; i += 1) {
+        const found = feishuSent.find(predicate)
+        if (found) return found
+        await new Promise(r => setTimeout(r, 50))
+      }
+      throw new Error(`Timed out waiting for Feishu message; sent=${JSON.stringify(feishuSent)}`)
+    }
+
+    const boot1 = await bootStack()
+    cleanups.push(() => boot1.stop())
+
+    // Enroll admin, enroll Alice (both API token + real enrolled octopus-cloud-cli device), publish revision,
+    // verify Alice Feishu DM, and bind Feishu group_reply route.
+    const adminKp = generateDeviceKeyPair()
+    const adminBegin = await boot1.adminClient.beginFirstAdminEnrollment({
+      memberId: 'admin-r2',
+      deviceLabel: 'Admin R2',
+      publicKeyPem: adminKp.publicKeyPem,
+    })
+    await boot1.deployStore.verifySshChallenge({
+      tenantId: 'tenant-f3-r1r2',
+      challengeId: adminBegin.challengeId,
+      nonce: adminBegin.nonce,
+      memberId: 'admin-r2',
+      deviceId: adminBegin.deviceId,
+      publicKeyFingerprint: adminKp.publicKeyFingerprint,
+      verifiedSshPrincipal: 'admin-r2@host',
+      sshKeyKind: 'admin_personal',
+    })
+    const adminDone = await boot1.adminClient.completeFirstAdminEnrollment({
+      enrollmentId: adminBegin.enrollmentId,
+      challengeId: adminBegin.challengeId,
+      signatureBase64: signDeviceProof(adminKp.privateKeyPem, adminBegin.proofChallenge),
+    })
+    const adminSession = adminDone.adminSession.sessionToken
+
+    const aliceInv = await boot1.adminClient.createInvitation(adminSession, {
+      intendedMemberId: 'alice-r2',
+      intendedDisplayName: 'Alice R2',
+      authorizedProjects: [PROJECT],
+      intendedFeishuPerson: ALICE_R2,
+    })
+    const aliceKp = generateDeviceKeyPair()
+    const aliceClaim = await boot1.adminClient.claimInvitation({
+      inviteCode: aliceInv.inviteCode,
+      deviceLabel: 'Alice R2 Desktop',
+      publicKeyPem: aliceKp.publicKeyPem,
+    })
+    await boot1.adminClient.confirmMemberEnrollment(adminSession, {
+      enrollmentId: aliceClaim.enrollmentId,
+      verificationCode: aliceClaim.verificationCode,
+    })
+    const aliceToken = (await boot1.adminClient.completeMemberEnrollment({
+      enrollmentId: aliceClaim.enrollmentId,
+      signatureBase64: signDeviceProof(aliceKp.privateKeyPem, aliceClaim.proofChallenge),
+    })).deviceToken
+
+    // Also enroll real `octopus-cloud-cli` for Alice so CLI exit codes and JSON responses are exercised directly.
+    const cliInv = await boot1.adminClient.createInvitation(adminSession, {
+      intendedMemberId: 'alice-r2',
+      intendedDisplayName: 'Alice R2',
+      authorizedProjects: [PROJECT],
+      intendedFeishuPerson: ALICE_R2,
+    })
+    const cliClaimRes = await runEnrolledCli([
+      'enroll-claim',
+      '--endpoint', boot1.endpointUrl,
+      '--ca-file', cert.certPath,
+      '--cert-sha256', cert.sha256,
+      '--invite-code', cliInv.inviteCode,
+      '--device-label', 'Alice R2 CLI',
+    ])
+    expect(cliClaimRes.exitCode, cliClaimRes.stderr).toBe(0)
+    const cliClaimJson = JSON.parse(cliClaimRes.stdout) as { enrollmentId: string; verificationCode: string }
+    await boot1.adminClient.confirmMemberEnrollment(adminSession, {
+      enrollmentId: cliClaimJson.enrollmentId,
+      verificationCode: cliClaimJson.verificationCode,
+    })
+    const cliDoneRes = await runEnrolledCli(['enroll-complete'])
+    expect(cliDoneRes.exitCode, cliDoneRes.stderr).toBe(0)
+
+    const derived = await deriveCloudReleaseFromLocalAuthoring({
+      source: {
+        kind: 'employee',
+        profile: {
+          id: 'emp-r1r2',
+          name: 'R1R2 Employee',
+          responsibility: 'Verify F3-R1 and F3-R2',
+          instructions: 'Clarify and continue cleanly.',
+          revision: 1,
+        } satisfies AuthoredEmployeeProfileLike,
+      },
+      tenantId: 'tenant-f3-r1r2',
+      projectCode: PROJECT,
+      workspaceDir: wsDir,
+      selectedRelativePaths: ['guidelines.md'],
+      groupReadablePaths: ['guidelines.md'],
+      guidelinesFile: 'guidelines.md',
+      defaultModelRoute: ROUTE,
+      defaultModelCredentialRef: 'cred-deepseek-prod',
+      desiredAudience: {
+        dmMode: 'verified_grant_only',
+        groupReadable: true,
+        groupDeliveryPolicy: 'dm_only',
+        readers: [ALICE_R2],
+        approvers: [ALICE_R2],
+      },
+      inventory: (await boot1.adminClient.probeCapabilities()).capabilities,
+    })
+    const sub = await boot1.adminClient.submitPublicationRequest(aliceToken, {
+      submissionRequestId: 'sub-f3-r1r2-1',
+      manifest: derived.manifest,
+      files: derived.files,
+      audienceScope: 'narrow',
+      includeCapabilityDetails: true,
+    })
+    await boot1.adminClient.decidePublicationRequest(adminSession, {
+      requestId: sub.request.requestId,
+      decision: 'approve',
+      expectedCandidateRevisionId: sub.request.candidateRevisionId,
+      expectedManifestDigest: sub.request.manifestDigest,
+      expectedAudienceDigest: sub.request.requestedAudienceDigest,
+      expectedAudienceScope: sub.request.audienceScope,
+      autoActivate: true,
+      enableIngress: true,
+      includeCapabilityDetails: true,
+    })
+
+    // Verify Alice Feishu DM participant grant.
+    const fsBegin = await boot1.adminClient.beginParticipantVerification(adminSession, {
+      appId: FEISHU_APP,
+      projectCode: PROJECT,
+      label: 'Alice R2 DM',
+      memberId: 'alice-r2',
+    })
+    await feishuEventHandler?.({
+      event_id: 'evt-r2-verify-dm',
+      tenant_key: FEISHU_TENANT,
+      app_id: FEISHU_APP,
+      create_time: String(Date.now()),
+      sender: { sender_id: { open_id: ALICE_R2.value }, sender_type: 'user' },
+      message: {
+        message_id: 'om_r2_verify_dm',
+        chat_id: DM_CHAT,
+        chat_type: 'p2p',
+        message_type: 'text',
+        content: JSON.stringify({ text: fsBegin.code }),
+      },
+    })
+    for (let i = 0; i < 40; i += 1) {
+      const st = await boot1.adminClient.getParticipantVerificationStatus(adminSession, fsBegin.challenge.challengeId)
+      if (st.challenge.status === 'captured') break
+      await new Promise(r => setTimeout(r, 30))
+    }
+    await boot1.adminClient.confirmParticipantGrant(adminSession, { challengeId: fsBegin.challenge.challengeId })
+
+    // Bind Feishu group_reply route.
+    const grpBegin = await boot1.adminClient.beginGroupBinding(adminSession, {
+      appId: FEISHU_APP,
+      projectCode: PROJECT,
+      targetRevisionId: sub.revision.revisionId,
+      authorizedSender: ALICE_R2,
+    })
+    await feishuEventHandler?.({
+      event_id: 'evt-r2-verify-grp',
+      tenant_key: FEISHU_TENANT,
+      app_id: FEISHU_APP,
+      create_time: String(Date.now()),
+      sender: { sender_id: { open_id: ALICE_R2.value }, sender_type: 'user' },
+      message: {
+        message_id: 'om_r2_verify_grp',
+        chat_id: GROUP_CHAT,
+        chat_type: 'group',
+        message_type: 'text',
+        mentions: [{ key: '@_user_1', id: { open_id: BOT_OPEN_ID } }],
+        content: JSON.stringify({ text: `@_user_1 ${grpBegin.code}` }),
+      },
+    })
+    for (let i = 0; i < 40; i += 1) {
+      const st = await boot1.adminClient.getGroupBindingStatus(adminSession, grpBegin.challenge.challengeId)
+      if (st.status === 'captured') break
+      await new Promise(r => setTimeout(r, 30))
+    }
+    await boot1.adminClient.confirmGroupBinding(adminSession, {
+      challengeId: grpBegin.challenge.challengeId,
+      botOpenId: BOT_OPEN_ID,
+      recipientPolicy: 'group_reply',
+      groupReadable: true,
+      approvers: [ALICE_R2],
+    })
+
+    // === 1. DM clarification -> CLI answer -> F3-R1 conflict & retry -> F3-R2 DM continuation & recall across restart ===
+    await feishuEventHandler?.({
+      event_id: 'evt-r2-dm-1',
+      tenant_key: FEISHU_TENANT,
+      app_id: FEISHU_APP,
+      create_time: String(Date.now()),
+      sender: { sender_id: { open_id: ALICE_R2.value }, sender_type: 'user' },
+      message: {
+        message_id: 'om_r2_in_dm_1',
+        chat_id: DM_CHAT,
+        chat_type: 'p2p',
+        message_type: 'text',
+        content: JSON.stringify({ text: 'CLARIFY-DM-R2 inspect Qinghe upstream station' }),
+      },
+    })
+    const dmClar = await waitPendingClar(boot1.adminClient, aliceToken)
+    const dmQuestionMsg = await waitSentMatching(m => m.receiveId === DM_CHAT && m.text.includes('Which station applies?'))
+
+    // Verify initial question delivery stamped questionMsgId before answering.
+    let taskBeforeAns = await boot1.adminClient.getCloudTask(aliceToken, dmClar.taskId)
+    for (let i = 0; i < 30 && taskBeforeAns.deliveryMessageId !== dmQuestionMsg.messageId; i += 1) {
+      await new Promise(r => setTimeout(r, 40))
+      taskBeforeAns = await boot1.adminClient.getCloudTask(aliceToken, dmClar.taskId)
+    }
+    expect(taskBeforeAns.deliveryMessageId).toBe(dmQuestionMsg.messageId)
+
+    // Answer via enrolled CLI with surrounding whitespace (tests normalized persisted equality).
+    const cliAns1 = await runEnrolledCli([
+      'clarification-answer',
+      '--clarification-id', dmClar.clarificationId,
+      '--answer', '  Station North 77  ',
+    ])
+    expect(cliAns1.exitCode, cliAns1.stderr).toBe(0)
+    const cliAns1Json = JSON.parse(cliAns1.stdout) as {
+      ok: boolean
+      replayed: boolean
+      resumedDeliveryKey: string
+      executionStatus: string
+      deliveryStatus: string
+      deliveryReceiptKind: string
+      deliveryDestination: string
+      clarification: { answerText: string }
+    }
+    expect(cliAns1Json.ok).toBe(true)
+    expect(cliAns1Json.replayed).toBe(false)
+    expect(cliAns1Json.clarification.answerText).toBe('Station North 77')
+    expect(cliAns1Json.executionStatus).toBe('completed')
+    expect(cliAns1Json.deliveryStatus).toBe('sent')
+    expect(cliAns1Json.deliveryReceiptKind).toBe('platform_message_id')
+    expect(cliAns1Json.deliveryDestination).toBe(DM_CHAT)
+
+    const dmResumedMsg = await waitSentMatching(m => m.receiveId === DM_CHAT && m.text.includes('R2_RESUMED_OK:Station North 77'))
+    expect(dmResumedMsg.messageId).not.toBe(dmQuestionMsg.messageId)
+    const dmTaskAfter = await boot1.adminClient.getCloudTask(aliceToken, dmClar.taskId)
+    expect(dmTaskAfter.deliveryMessageId).toBe(dmResumedMsg.messageId)
+    expect(dmTaskAfter.deliveryReceiptKind).toBe('platform_message_id')
+    expect(dmTaskAfter.recipientConfirmedAt).toBeNull()
+
+    const turnBeforeReplay = boot1.convStore.getTurn(cliAns1Json.resumedDeliveryKey)
+    expect(turnBeforeReplay).toBeDefined()
+    expect(turnBeforeReplay?.replyMessageId).toBe(dmResumedMsg.messageId)
+    expect(turnBeforeReplay?.chatType).toBe('p2p')
+    expect(turnBeforeReplay?.chatId).toBe(DM_CHAT)
+    const settledAtInitial = turnBeforeReplay?.settledAt
+
+    // Matching CLI retry succeeds idempotently (exit 0, replayed: true, zero extra sends or turns, settledAt untouched).
+    const callsAfterDmAns = resumeLlmCalls
+    const sentCountAfterDmAns = feishuSent.length
+    const cliRetryMatch = await runEnrolledCli([
+      'clarification-answer',
+      '--clarification-id', dmClar.clarificationId,
+      '--answer', 'Station North 77',
+    ])
+    expect(cliRetryMatch.exitCode, cliRetryMatch.stderr).toBe(0)
+    expect((JSON.parse(cliRetryMatch.stdout) as { replayed: boolean }).replayed).toBe(true)
+    expect(resumeLlmCalls).toBe(callsAfterDmAns)
+    expect(feishuSent).toHaveLength(sentCountAfterDmAns)
+    expect(boot1.convStore.getTurn(cliAns1Json.resumedDeliveryKey)?.settledAt).toBe(settledAtInitial)
+
+    // F3-R1: Conflicting repeat answer via enrolled CLI MUST exit 2 with 409 TASK_ADMISSION_DUPLICATE and mutate nothing!
+    const cliConflict = await runEnrolledCli([
+      'clarification-answer',
+      '--clarification-id', dmClar.clarificationId,
+      '--answer', 'Station South Conflicting',
+    ])
+    expect(cliConflict.exitCode).toBe(2)
+    const cliConflictErr = JSON.parse(cliConflict.stderr) as { ok: boolean; code: string; statusCode: number }
+    expect(cliConflictErr.ok).toBe(false)
+    expect(cliConflictErr.code).toBe('TASK_ADMISSION_DUPLICATE')
+    expect(cliConflictErr.statusCode).toBe(409)
+    expect(resumeLlmCalls).toBe(callsAfterDmAns)
+    expect(feishuSent).toHaveLength(sentCountAfterDmAns)
+    expect(boot1.clarStore.getClarification(dmClar.clarificationId)?.answerText).toBe('Station North 77')
+
+    // === 2. Bound group_reply clarification -> Desktop/CLI answer -> recorded with group replyMessageId ===
+    await feishuEventHandler?.({
+      event_id: 'evt-r2-grp-1',
+      tenant_key: FEISHU_TENANT,
+      app_id: FEISHU_APP,
+      create_time: String(Date.now()),
+      sender: { sender_id: { open_id: ALICE_R2.value }, sender_type: 'user' },
+      message: {
+        message_id: 'om_r2_in_grp_1',
+        chat_id: GROUP_CHAT,
+        chat_type: 'group',
+        message_type: 'text',
+        mentions: [{ key: '@_user_1', id: { open_id: BOT_OPEN_ID } }],
+        content: JSON.stringify({ text: '@_user_1 CLARIFY-GROUP-R2 inspect group watershed' }),
+      },
+    })
+    const grpClar = await waitPendingClar(boot1.adminClient, aliceToken, new Set([dmClar.clarificationId]))
+    const grpQuestionMsg = await waitSentMatching(m => m.receiveId === GROUP_CHAT && m.text.includes('Which station applies?'))
+
+    const grpAns = await boot1.adminClient.answerCloudClarification(aliceToken, {
+      clarificationId: grpClar.clarificationId,
+      answerText: 'Group Basin East 99',
+    })
+    expect(grpAns.executionStatus).toBe('completed')
+    expect(grpAns.deliveryStatus).toBe('sent')
+    expect(grpAns.deliveryDestination).toBe(GROUP_CHAT)
+    const grpResumedMsg = await waitSentMatching(m => m.receiveId === GROUP_CHAT && m.text.includes('R2_RESUMED_OK:Group Basin East 99'))
+    expect(grpResumedMsg.messageId).not.toBe(grpQuestionMsg.messageId)
+    const grpTurn = boot1.convStore.findByReplyMessageId({
+      channel: 'feishu',
+      appId: FEISHU_APP,
+      enterpriseId: FEISHU_TENANT,
+      chatId: GROUP_CHAT,
+      replyMessageId: grpResumedMsg.messageId,
+    })
+    expect(grpTurn?.chatType).toBe('group')
+    expect(grpTurn?.hasPrivateMaterial).toBe(false)
+
+    // === 3. Restart resident + ingress -> verify F3-R1 across restart, DM continuation & recall, AND pure group quote continuation ===
+    await boot1.stop()
+    const boot2 = await bootStack()
+    cleanups.push(() => boot2.stop())
+
+    // Matching retry after restart succeeds; conflicting answer still returns 409 TASK_ADMISSION_DUPLICATE!
+    const retryAfterRestart = await boot2.adminClient.answerCloudClarification(aliceToken, {
+      clarificationId: dmClar.clarificationId,
+      answerText: 'Station North 77',
+    })
+    expect(retryAfterRestart.replayed).toBe(true)
+    expect(boot2.convStore.getTurn(cliAns1Json.resumedDeliveryKey)?.settledAt).toBe(settledAtInitial)
+    await expect(boot2.adminClient.answerCloudClarification(aliceToken, {
+      clarificationId: dmClar.clarificationId,
+      answerText: 'Post-Restart Conflicting Answer',
+    })).rejects.toMatchObject({ statusCode: 409, code: 'TASK_ADMISSION_DUPLICATE' })
+
+    // Post-clarification Feishu DM continuation after restart sees the resumed turn!
+    await feishuEventHandler?.({
+      event_id: 'evt-r2-dm-cont',
+      tenant_key: FEISHU_TENANT,
+      app_id: FEISHU_APP,
+      create_time: String(Date.now()),
+      sender: { sender_id: { open_id: ALICE_R2.value }, sender_type: 'user' },
+      message: {
+        message_id: 'om_r2_in_dm_cont',
+        chat_id: DM_CHAT,
+        chat_type: 'p2p',
+        message_type: 'text',
+        content: JSON.stringify({ text: 'FOLLOWUP-DM-R2 confirm prior station' }),
+      },
+    })
+    await waitSentMatching(m => m.receiveId === DM_CHAT && m.text.includes('DM_CONTINUATION_CONFIRMED:Station North 77'))
+
+    // Personal recall strictly finds the resumed DM turn for Alice and denies wrong/revoked callers.
+    const recallAlice = boot2.convStore.recallPersonalHistory({
+      scope: {
+        channel: 'feishu',
+        appId: FEISHU_APP,
+        enterpriseId: FEISHU_TENANT,
+        chatId: DM_CHAT,
+        chatType: 'p2p',
+        personKey: personKey(ALICE_R2),
+        employeeId: 'emp-r1r2',
+      },
+      prompt: '回忆一下 North',
+      isCallerAuthorized: () => true,
+      reauthorizeTurn: () => ({ allowed: true }),
+    })
+    expect(recallAlice.denied).toBe(false)
+    expect(recallAlice.hits.some(h => h.deliveryKey === cliAns1Json.resumedDeliveryKey)).toBe(true)
+
+    // Bound group quote continuation AFTER restart quoting the resumed reply (WITHOUT @bot mention!)
+    await feishuEventHandler?.({
+      event_id: 'evt-r2-grp-quote',
+      tenant_key: FEISHU_TENANT,
+      app_id: FEISHU_APP,
+      create_time: String(Date.now()),
+      sender: { sender_id: { open_id: ALICE_R2.value }, sender_type: 'user' },
+      message: {
+        message_id: 'om_r2_in_grp_quote',
+        chat_id: GROUP_CHAT,
+        chat_type: 'group',
+        message_type: 'text',
+        parent_id: grpResumedMsg.messageId,
+        content: JSON.stringify({ text: 'QUOTE-CONT-GROUP-R2 extend east basin note' }),
+      },
+    })
+    await waitSentMatching(m => m.receiveId === GROUP_CHAT && m.text.includes('GROUP_QUOTE_CONTINUATION_CONFIRMED:Group Basin East 99'))
+
+    // === 4. Stale initial-question receipt clearing on UNCERTAIN and FAILED resumptions ===
+    // 4a. Uncertain delivery clears initial question deliveryMessageId & deliveryReceiptKind and records 0 settled turns.
+    await feishuEventHandler?.({
+      event_id: 'evt-r2-dm-unc',
+      tenant_key: FEISHU_TENANT,
+      app_id: FEISHU_APP,
+      create_time: String(Date.now()),
+      sender: { sender_id: { open_id: ALICE_R2.value }, sender_type: 'user' },
+      message: {
+        message_id: 'om_r2_in_dm_unc',
+        chat_id: DM_CHAT,
+        chat_type: 'p2p',
+        message_type: 'text',
+        content: JSON.stringify({ text: 'CLARIFY-UNCERTAIN-R2 uncertain delivery check' }),
+      },
+    })
+    const uncClar = await waitPendingClar(boot2.adminClient, aliceToken, new Set([dmClar.clarificationId, grpClar.clarificationId]))
+    await waitSentMatching(m => m.receiveId === DM_CHAT && m.text.includes('Which station applies?') && m.messageId !== dmQuestionMsg.messageId)
+    await new Promise(r => setTimeout(r, 150))
+    failNextFeishuAsUncertain = true
+    const uncAns = await boot2.adminClient.answerCloudClarification(aliceToken, {
+      clarificationId: uncClar.clarificationId,
+      answerText: 'Uncertain Station',
+    })
+    expect(uncAns.executionStatus).toBe('completed')
+    expect(uncAns.deliveryStatus).toBe('unknown')
+    expect(uncAns.deliveryReceiptKind).toBe('none')
+    const uncTask = await boot2.adminClient.getCloudTask(aliceToken, uncClar.taskId)
+    expect(uncTask.executionStatus).toBe('completed')
+    expect(uncTask.deliveryStatus).toBe('unknown')
+    expect(uncTask.deliveryMessageId).toBeNull()
+    expect(uncTask.deliveryReceiptKind).toBe('none')
+    expect(uncTask.recipientConfirmedAt).toBeNull()
+    expect(boot2.convStore.getTurn(uncAns.resumedDeliveryKey)).toBeUndefined()
+
+    // 4b. Failed resumed execution clears initial question receipt, suppresses delivery, and stays terminal across restart!
+    await feishuEventHandler?.({
+      event_id: 'evt-r2-dm-fail',
+      tenant_key: FEISHU_TENANT,
+      app_id: FEISHU_APP,
+      create_time: String(Date.now()),
+      sender: { sender_id: { open_id: ALICE_R2.value }, sender_type: 'user' },
+      message: {
+        message_id: 'om_r2_in_dm_fail',
+        chat_id: DM_CHAT,
+        chat_type: 'p2p',
+        message_type: 'text',
+        content: JSON.stringify({ text: 'CLARIFY-FAIL-R2 failed resume check' }),
+      },
+    })
+    const failClar = await waitPendingClar(
+      boot2.adminClient,
+      aliceToken,
+      new Set([dmClar.clarificationId, grpClar.clarificationId, uncClar.clarificationId]),
+    )
+    await new Promise(r => setTimeout(r, 200))
+    const failAns = await boot2.adminClient.answerCloudClarification(aliceToken, {
+      clarificationId: failClar.clarificationId,
+      answerText: 'FAIL-RESUME-R2',
+    })
+    expect(failAns.executionStatus).toBe('failed')
+    expect(failAns.deliveryStatus).toBe('suppressed')
+    expect(failAns.deliveryReceiptKind).toBe('none')
+    const failTask = await boot2.adminClient.getCloudTask(aliceToken, failClar.taskId)
+    expect(failTask.executionStatus).toBe('failed')
+    expect(failTask.deliveryStatus).toBe('suppressed')
+    expect(failTask.deliveryMessageId).toBeNull()
+    expect(failTask.deliveryDestination).toBeNull()
+    expect(failTask.deliveryReceiptKind).toBe('none')
+    expect(failTask.recipientConfirmedAt).toBeNull()
+    expect(boot2.convStore.getTurn(failAns.resumedDeliveryKey)).toBeUndefined()
+
+    // Restart into boot3 -> failed resumed execution MUST NOT auto-re-execute on boot!
+    const callsBeforeBoot3 = resumeLlmCalls
+    await boot2.stop()
+    const boot3 = await bootStack()
+    cleanups.push(() => boot3.stop())
+    expect(resumeLlmCalls).toBe(callsBeforeBoot3)
+    const failTaskAfterRestart = await boot3.adminClient.getCloudTask(aliceToken, failClar.taskId)
+    expect(failTaskAfterRestart.executionStatus).toBe('failed')
+    expect(failTaskAfterRestart.deliveryStatus).toBe('suppressed')
+    expect(failTaskAfterRestart.deliveryMessageId).toBeNull()
+    expect(failTaskAfterRestart.deliveryReceiptKind).toBe('none')
+
+    // 4c. Idempotent settle_result callback on an IM turn MUST record the settled turn exactly once!
+    const runtimeSvc = boot3.residentCtx.get('imRuntime')!
+    const dmContTurn = boot3.convStore.findByReplyMessageId({
+      channel: 'feishu',
+      appId: FEISHU_APP,
+      enterpriseId: FEISHU_TENANT,
+      chatId: DM_CHAT,
+      replyMessageId: feishuSent.find(m => m.text.includes('DM_CONTINUATION_CONFIRMED:Station North 77'))!.messageId,
+    })
+    expect(dmContTurn).toBeDefined()
+    const dmContSettledAt = dmContTurn!.settledAt
+    const settleAck1 = await runtimeSvc.handleSettleResult({
+      id: 'settle-dup-1',
+      type: 'settle_result',
+      deliveryKey: dmContTurn!.deliveryKey,
+      purpose: 'result',
+      outcome: 'confirmed',
+      messageId: dmContTurn!.replyMessageId,
+    })
+    const settleAck2 = await runtimeSvc.handleSettleResult({
+      id: 'settle-dup-2',
+      type: 'settle_result',
+      deliveryKey: dmContTurn!.deliveryKey,
+      purpose: 'result',
+      outcome: 'confirmed',
+      messageId: dmContTurn!.replyMessageId,
+    })
+    expect(settleAck1.status).toBe('sent')
+    expect(settleAck2.status).toBe('sent')
+    expect(boot3.convStore.getTurn(dmContTurn!.deliveryKey)?.settledAt).toBe(dmContSettledAt)
+    expect(boot3.convStore.getTurn(cliAns1Json.resumedDeliveryKey)?.settledAt).toBe(settledAtInitial)
+  }, 90_000)
 })
