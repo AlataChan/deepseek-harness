@@ -35,7 +35,7 @@ import * as ToolAskUser from '@deepseek-ai/dsh-tool-ask-user'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import UserApproval from '@deepseek-ai/dsh-user-approval'
 import UserQuestion from '@deepseek-ai/dsh-user-questions'
-import { TOPIC_ROBOT, type DWClientLike, type DingTalkDownStream } from '@deepseek-ai/dsh-experimental-im-dingtalk'
+import { TOPIC_ROBOT, type DWClientLike, type DingTalkCallbackAck, type DingTalkDownStream } from '@deepseek-ai/dsh-experimental-im-dingtalk'
 import {
   CLOUD_SCHEDULES_DOMAIN_NAME,
   CloudScheduleService,
@@ -220,10 +220,10 @@ describe('Phase C F1: Scheduled outbound pre-send durability across runtime/ingr
 
     // Synthetic DingTalk Stream & OpenAPI proactive provider fixture.
     const dtBatchPosts: Array<{ readonly url: string; readonly body: string }> = []
-    let blockNextPostRelease: (() => void) | null = null
+    const blockedPostGate: { release: (() => void) | null } = { release: null }
     let onNextPostReceived: (() => void) | null = null
     let dtSeq = 0
-    const dtListeners = new Map<string, (msg: DingTalkDownStream) => Promise<void> | void>()
+    const dtListeners = new Map<string, (msg: DingTalkDownStream) => Promise<DingTalkCallbackAck>>()
     const dtFetchFn: typeof fetch = async (input, init) => {
       const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
       const parsed = new URL(url)
@@ -242,7 +242,7 @@ describe('Phase C F1: Scheduled outbound pre-send durability across runtime/ingr
           onNextPostReceived = null
           notify()
           await new Promise<void>((resolve) => {
-            blockNextPostRelease = resolve
+            blockedPostGate.release = resolve
           })
           // Simulate lost TCP response after provider already accepted POST #1 (e.g., process killed mid-flight).
           const abortErr = new Error('Simulated crash/EOF after DingTalk received POST')
@@ -254,19 +254,28 @@ describe('Phase C F1: Scheduled outbound pre-send durability across runtime/ingr
       return new Response(JSON.stringify({ error: `unexpected ${url}` }), { status: 404 })
     }
 
-    const createMockDwClient = (): DWClientLike => ({
-      connected: false,
-      registerCallbackListener(topic: string, listener: (res: DingTalkDownStream) => Promise<void> | void) {
-        dtListeners.set(topic, listener)
-      },
-      async connect() {
-        this.connected = true
-      },
-      async disconnect() {
-        this.connected = false
-      },
-      socketCallBackResponse() {},
-    })
+    const createMockDwClient = (): DWClientLike => {
+      let connected = false
+      const client: DWClientLike = {
+        get connected() {
+          return connected
+        },
+        registerCallbackListener(topic: string, listener: (res: DingTalkDownStream) => Promise<DingTalkCallbackAck>) {
+          dtListeners.set(topic, listener)
+          return client
+        },
+        connect() {
+          connected = true
+          return Promise.resolve()
+        },
+        disconnect() {
+          connected = false
+          return Promise.resolve()
+        },
+        socketCallBackResponse() {},
+      }
+      return client
+    }
 
     const bootStack = async () => {
       const ingressCtx = new Context()
@@ -561,8 +570,8 @@ describe('Phase C F1: Scheduled outbound pre-send durability across runtime/ingr
     expect(midFlightOcc?.sendStartedAt).not.toBeNull()
 
     // Simulate abrupt process crash/restart on BOTH resident and ingress right in the middle of the send!
-    const releaseBlockedPost = blockNextPostRelease
-    blockNextPostRelease = null
+    const releaseBlockedPost = blockedPostGate.release
+    blockedPostGate.release = null
     // Force resident SQLite snapshot with 'sending' preserved by closing without settling the blocked send:
     const residentSqlitePath = join(residentStateDir, 'tenant-runtime.sqlite')
     const ingressSqlitePath = join(ingressStateDir, 'ingress.sqlite')
@@ -855,7 +864,7 @@ describe('Phase C F1: Scheduled outbound pre-send durability across runtime/ingr
     const routeSocket = join(socketsDir, 'route.sock')
     const feishuSentMessages: Array<{ readonly receiveId: string; readonly text: string; readonly uuid?: string }> = []
     let resumeLlmCalls = 0
-    let feishuEventHandler: ((payload: Record<string, unknown>) => Promise<void>) | undefined
+    let feishuEventHandler: ((payload: unknown) => Promise<unknown>) | undefined
 
     const bootStack = async () => {
       const ingressCtx = new Context()
@@ -1000,7 +1009,7 @@ describe('Phase C F1: Scheduled outbound pre-send durability across runtime/ingr
               },
               clientFactory: {
                 createEventDispatcher: () => ({
-                  register(handlers: Record<string, (payload: Record<string, unknown>) => Promise<void>>) {
+                  register(handlers: Record<string, (data: unknown) => Promise<unknown>>) {
                     feishuEventHandler = handlers['im.message.receive_v1']
                     return this
                   },
@@ -1362,7 +1371,7 @@ describe('Phase C F1: Scheduled outbound pre-send durability across runtime/ingr
 
     const rpcSocket = join(socketsDir, 'rpc.sock')
     const routeSocket = join(socketsDir, 'route.sock')
-    let dtRobotHandler: ((res: DingTalkDownStream) => Promise<void> | void) | undefined
+    let dtRobotHandler: ((res: DingTalkDownStream) => Promise<DingTalkCallbackAck>) | undefined
     let dtBatchPosts = 0
     let resumeLlmCalls = 0
 
@@ -1381,19 +1390,28 @@ describe('Phase C F1: Scheduled outbound pre-send durability across runtime/ingr
       return Promise.resolve(new Response('not found', { status: 404 }))
     }
 
-    const createMockDwClient = (): DWClientLike => ({
-      connected: false,
-      registerCallbackListener(topic: string, cb: (res: DingTalkDownStream) => Promise<void> | void) {
-        if (topic === TOPIC_ROBOT) dtRobotHandler = cb
-      },
-      async connect() {
-        this.connected = true
-      },
-      async disconnect() {
-        this.connected = false
-      },
-      socketCallBackResponse() {},
-    })
+    const createMockDwClient = (): DWClientLike => {
+      let connected = false
+      const client: DWClientLike = {
+        get connected() {
+          return connected
+        },
+        registerCallbackListener(topic: string, cb: (res: DingTalkDownStream) => Promise<DingTalkCallbackAck>) {
+          if (topic === TOPIC_ROBOT) dtRobotHandler = cb
+          return client
+        },
+        connect() {
+          connected = true
+          return Promise.resolve()
+        },
+        disconnect() {
+          connected = false
+          return Promise.resolve()
+        },
+        socketCallBackResponse() {},
+      }
+      return client
+    }
 
     const bootStack = async (proactiveQualified: boolean) => {
       const ingressCtx = new Context()
