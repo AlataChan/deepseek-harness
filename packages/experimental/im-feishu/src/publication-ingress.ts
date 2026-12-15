@@ -109,6 +109,7 @@ export class PublicationIngressBridge {
   private pumping: Promise<void> | undefined
   private readonly callbacks = new Set<Promise<{ readonly success: boolean; readonly toast: string }>>()
   private closed = false
+  private closing: Promise<void> | undefined
 
   /**
    * @param deps - Validated config, ingress storage, IPC client provider, and Feishu HTTP methods.
@@ -301,10 +302,15 @@ export class PublicationIngressBridge {
     }
   }
 
-  /** Stop polling and drain active publication callbacks. */
-  async close(): Promise<void> {
+  /**
+   * Stop polling and wait for in-flight publication polling and card callbacks to settle.
+   * Settled task rejections belong to their callers and do not prevent shutdown storage close or lease release.
+   * @returns Completion after in-flight polling and callback work settles.
+   */
+  close(): Promise<void> {
     this.closed = true
-    await Promise.all([this.pumping, ...this.callbacks])
+    this.closing ??= Promise.allSettled([this.pumping, ...this.callbacks]).then(() => undefined)
+    return this.closing
   }
 
   private async poll(): Promise<void> {

@@ -202,6 +202,7 @@ export interface ImReplySender {
 /** Durable inbound admission and an explicitly owned dispatcher. */
 export class IngressService implements IngressDurableAcceptor {
   private closed = false
+  private closing: Promise<void> | undefined
   private pendingAdmissions = 0
   private pumping: Promise<void> | undefined
   private readonly admissions = new Map<string, Promise<IngressAcceptResult>>()
@@ -1701,15 +1702,20 @@ export class IngressService implements IngressDurableAcceptor {
   }
 
   /**
-   * Stop accepting messages and await the owned admission queue and dispatcher.
-   * @returns Completion after owned work stops; child deadlines belong to their providers.
+   * Stop accepting messages and wait for the owned admission queue, binding operations, and dispatcher to settle.
+   * Settled task rejections belong to their callers and do not prevent shutdown storage close or lease release.
+   * @returns Completion after owned work settles; child deadlines belong to their providers.
    */
-  async close(): Promise<void> {
+  close(): Promise<void> {
     this.closed = true
-    await this.admissionTail
-    await this.bindingTail
-    await this.pumping
-    this.stagedDeliveryAttachments.clear()
+    this.closing ??= Promise.allSettled([
+      this.admissionTail,
+      this.bindingTail,
+      this.pumping,
+    ]).then(() => {
+      this.stagedDeliveryAttachments.clear()
+    })
+    return this.closing
   }
 }
 

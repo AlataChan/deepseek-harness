@@ -1,17 +1,23 @@
+import { randomUUID } from 'node:crypto'
 import { describe, expect, it, vi } from 'vitest'
 import { chmod, mkdtemp, realpath, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { brandString } from '@deepseek-ai/dsh-brand'
 import { Context } from '@deepseek-ai/cordis'
 import Storage from '@deepseek-ai/dsh-storage'
 import { DomainFacility } from '@deepseek-ai/dsh-storage-domain'
 import { SqliteStorageBackend } from '@deepseek-ai/dsh-storage-sqlite'
+import type { ApprovalActionId } from '../src/approval-actions.ts'
 import { apply as applyIngressPlugin, runIngressDispatchPass } from '../src/ingress-plugin.ts'
 import { emitFatalDiagnostic, formatRedactedDiagnosticError, redactDiagnosticText } from '../src/fatal-diagnostics.ts'
-import { IpcNotAdmittedError, IpcSecondWriterRefusedError } from '../src/ipc.ts'
-import type { ImReplySender } from '../src/ingress.ts'
+import { IpcNotAdmittedError, IpcSecondWriterRefusedError, TenantIpcClient } from '../src/ipc.ts'
+import { IngressService, type ImReplySender } from '../src/ingress.ts'
+import { InteractionIngress, publishedInteractionDomain } from '../src/interaction-ingress.ts'
+import { PUBLICATION_APPROVAL_CARD_KIND } from '../src/publication-card.ts'
+import { ingressPublicationConfigSchema, PublicationIngressBridge } from '../src/publication-ingress.ts'
+import { ImWriterLease } from '../src/writer-lease.ts'
 import type { IncomingImMessage } from '../src/types.ts'
-import { TenantIpcClient } from '../src/ipc.ts'
 import { encodeIngressDeliveryKey } from '../src/delivery-identity.ts'
 import { encodeOperatorBindingKey, IngressStorage, ingressDomainSpec, type OperatorBindingRecord } from '../src/storage.ts'
 
@@ -334,6 +340,694 @@ describe('IngressPlugin (Tool-free ingress service)', () => {
     expect(() => {
       emitFatalDiagnostic('im-runtime', 'fatal', new Error('boom'), () => { throw new Error('EPIPE') })
     }).not.toThrow()
+  })
+
+  it('releases SQLite and ImWriterLease cleanly on healthy shutdown and on mid-connect shutdown when dispatchPending rejects', async () => {
+    const stateDir = await realpath(await mkdtemp(join(tmpdir(), 'dsh-ingress-midconnect-')))
+    await chmod(stateDir, 0o700)
+    const opBinding = binding({ chatId: 'chat_mc', senderId: 'ou_mc', operatorId: 'operator_mc' })
+    const makeGatedClientFactory = (
+      onConnectEntered: () => void,
+      connectGate: Promise<void>,
+      onClose: () => void,
+    ) => (targetTenantId: string, endpoint: { readonly socketPath: string }) => {
+      const client = new TenantIpcClient({
+        socketPath: endpoint.socketPath,
+        ingressId: 'ingress-midconnect',
+        targetTenantId,
+      })
+      let connected = false
+      vi.spyOn(client, 'isConnected').mockImplementation(() => connected)
+      vi.spyOn(client, 'connect').mockImplementation(async () => {
+        onConnectEntered()
+        await connectGate
+        connected = true
+        return {
+          id: 'init-mc',
+          type: 'init_ack' as const,
+          protocolVersion: 1,
+          tenantId: targetTenantId,
+          status: 'ready' as const,
+        }
+      })
+      vi.spyOn(client, 'close').mockImplementation(() => {
+        connected = false
+        onClose()
+        return Promise.resolve()
+      })
+      return client
+    }
+
+    try {
+      // 1. Healthy shutdown control: mount, admit a message, dispose cleanly, reacquire lease & verify SQLite quiescence.
+      const healthyCtx = new Context()
+      const healthyErrors: unknown[] = []
+      await healthyCtx.plugin(Storage)
+      vi.spyOn(healthyCtx.logger, 'error').mockImplementation((...args: unknown[]) => {
+        healthyErrors.push(args)
+      })
+      await applyIngressPlugin(healthyCtx, {
+        ingressId: 'ingress-midconnect',
+        stateDirectory: stateDir,
+        dispatchIntervalMs: 0,
+        tenants: { tenant_alpha: { socketPath: join(stateDir, 'tenant.sock') } },
+        operatorBindings: [opBinding],
+      }, {
+        replySender: { sendReply: () => Promise.resolve({ messageId: 'om_healthy' }) },
+        clientFactory: (targetTenantId, endpoint) => new TenantIpcClient({
+          socketPath: endpoint.socketPath,
+          ingressId: 'ingress-midconnect',
+          targetTenantId,
+        }),
+      })
+      const admittedControl = await healthyCtx.imIngress.handleIncomingMessage(message('ou_mc', 'chat_mc', 'evt-mc-control'))
+      await healthyCtx.fiber.dispose()
+      expect(healthyErrors).toHaveLength(0)
+      const controlLease = await ImWriterLease.acquire(stateDir)
+      await controlLease.release()
+      const controlView = await openStoredIngress(stateDir)
+      expect(controlView.storage.getDelivery(admittedControl.deliveryKey)?.status).toBe('received')
+      await controlView.close()
+
+      // 2. Mid-connect shutdown (both connect resolving cleanly -> assertAccepting() throws 'IM ingress is closed',
+      //    and connect rejecting with ECONNREFUSED -> client.close() succeeds): SQLite closes & lease releases cleanly.
+      for (const mode of ['resolve_after_close', 'reject_econnrefused'] as const) {
+        const connectEntered = Promise.withResolvers<undefined>()
+        const releaseConnect = Promise.withResolvers<undefined>()
+        const loggedErrors: unknown[] = []
+        const stderrLines: string[] = []
+        const exitCodes: number[] = []
+        let clientCloseCalls = 0
+        let onReadyCallback: (() => void) | undefined
+        const stderrSpy = vi.spyOn(process.stderr, 'write').mockImplementation((chunk: string | Uint8Array) => {
+          stderrLines.push(typeof chunk === 'string' ? chunk : Buffer.from(chunk).toString('utf8'))
+          return true
+        })
+        const ctx = new Context()
+        try {
+          await ctx.plugin(Storage)
+          vi.spyOn(ctx.logger, 'error').mockImplementation((...args: unknown[]) => {
+            loggedErrors.push(args)
+          })
+          ctx.provide('appExit' as never, ((code: number) => {
+            exitCodes.push(code)
+          }) as never)
+          ctx.provide('appReady' as never, {
+            onReady(cb: () => void) {
+              onReadyCallback = cb
+              return () => { onReadyCallback = undefined }
+            },
+          } as never)
+
+          await applyIngressPlugin(ctx, {
+            ingressId: 'ingress-midconnect',
+            stateDirectory: stateDir,
+            dispatchIntervalMs: 10,
+            shutdownTimeoutMs: 5_000,
+            tenants: { tenant_alpha: { socketPath: join(stateDir, 'tenant.sock') } },
+            operatorBindings: [opBinding],
+          }, {
+            replySender: { sendReply: () => Promise.resolve({ messageId: 'om_mc' }) },
+            clientFactory: makeGatedClientFactory(
+              () => { connectEntered.resolve(undefined) },
+              releaseConnect.promise,
+              () => { clientCloseCalls += 1 },
+            ),
+          })
+
+          const admitted = await ctx.imIngress.handleIncomingMessage(message('ou_mc', 'chat_mc', `evt-mc-${mode}`))
+          onReadyCallback?.()
+          await connectEntered.promise
+
+          const disposePromise = ctx.fiber.dispose()
+          // While connect() is genuinely still pending, ImWriterLease MUST stay held.
+          await expect(ImWriterLease.acquire(stateDir)).rejects.toThrow(/(EAGAIN|flock failed|Exclusive lease)/)
+
+          if (mode === 'resolve_after_close') {
+            releaseConnect.resolve(undefined)
+          } else {
+            releaseConnect.reject(Object.assign(new Error('connect ECONNREFUSED'), { code: 'ECONNREFUSED' }))
+          }
+          await disposePromise
+
+          expect(clientCloseCalls).toBeGreaterThanOrEqual(1)
+          expect(exitCodes).toEqual([])
+          expect(loggedErrors).toHaveLength(0)
+          expect(stderrLines.join('')).toBe('')
+
+          const reacquired = await ImWriterLease.acquire(stateDir)
+          await reacquired.release()
+
+          const reopened = await openStoredIngress(stateDir)
+          expect(reopened.storage.getDelivery(admitted.deliveryKey)?.status).toBe('received')
+          await reopened.close()
+        } finally {
+          stderrSpy.mockRestore()
+          releaseConnect.resolve(undefined)
+          await ctx.fiber.dispose().catch(() => undefined)
+        }
+      }
+
+      // 3. Re-mounting ingress on the same state directory after mid-connect shutdown succeeds cleanly.
+      const restarted = new Context()
+      await restarted.plugin(Storage)
+      await applyIngressPlugin(restarted, {
+        ingressId: 'ingress-midconnect',
+        stateDirectory: stateDir,
+        dispatchIntervalMs: 0,
+        tenants: { tenant_alpha: { socketPath: join(stateDir, 'tenant.sock') } },
+        operatorBindings: [opBinding],
+      }, {
+        replySender: { sendReply: () => Promise.resolve({ messageId: 'om_restart' }) },
+        clientFactory: (targetTenantId, endpoint) => new TenantIpcClient({
+          socketPath: endpoint.socketPath,
+          ingressId: 'ingress-midconnect',
+          targetTenantId,
+        }),
+      })
+      await restarted.fiber.dispose()
+      const finalLease = await ImWriterLease.acquire(stateDir)
+      await finalLease.release()
+    } finally {
+      await rm(stateDir, { recursive: true, force: true })
+    }
+  })
+
+  it('releases SQLite and ImWriterLease when interactions and publication poll passes reject during shutdown, and holds resources past deadline when work hangs', async () => {
+    const stateDir = await realpath(await mkdtemp(join(tmpdir(), 'dsh-ingress-poll-close-')))
+    await chmod(stateDir, 0o700)
+    const opBinding = binding({ chatId: 'chat_poll', senderId: 'ou_poll', operatorId: 'operator_poll' })
+    const deliveryKey = encodeIngressDeliveryKey({
+      provider: 'feishu',
+      appId: 'app_1',
+      tenantId: 'tenant_1',
+      chatId: 'chat_poll',
+      senderId: 'ou_poll',
+      eventId: 'evt_poll_inflight',
+    })
+    const interactionCfg = { locale: 'en' as const, maxRecords: 32, maxPendingCallbacks: 8, maxCardBytes: 16_384 }
+    const fakeFeishuDeps = {
+      fetchFn: () => Promise.resolve(Response.json({ code: 0, msg: 'ok', tenant_access_token: 'tok', expire: 7200 })),
+      clientFactory: {
+        createEventDispatcher: () => ({
+          register() { return this },
+          invoke: () => Promise.resolve({ code: 0 }),
+        }),
+        createWSClient: () => ({
+          start: () => Promise.resolve(),
+          close: () => {},
+          getConnectionStatus: () => ({ state: 'connected' as const }),
+        }),
+      },
+    }
+
+    try {
+      // Part A1: Shipped PublicationIngressBridge.pollPending() mid-connect shutdown (0 deliveries so dispatchPending
+      // does not connect; pollPending enters provider.getClient directly and rejects when dispose triggers assertAccepting).
+      const pubConnectEntered = Promise.withResolvers<undefined>()
+      const pubReleaseConnect = Promise.withResolvers<undefined>()
+      const pubLoggedErrors: unknown[] = []
+      const pubStderrLines: string[] = []
+      let pubOnReady: (() => void) | undefined
+      const pubStderrSpy = vi.spyOn(process.stderr, 'write').mockImplementation((chunk: string | Uint8Array) => {
+        pubStderrLines.push(typeof chunk === 'string' ? chunk : Buffer.from(chunk).toString('utf8'))
+        return true
+      })
+      const pubCtx = new Context()
+      try {
+        await pubCtx.plugin(Storage)
+        vi.spyOn(pubCtx.logger, 'error').mockImplementation((...args: unknown[]) => {
+          pubLoggedErrors.push(args)
+        })
+        pubCtx.provide('appExit' as never, (() => {}) as never)
+        pubCtx.provide('appReady' as never, {
+          onReady(cb: () => void) {
+            pubOnReady = cb
+            return () => { pubOnReady = undefined }
+          },
+        } as never)
+
+        await applyIngressPlugin(pubCtx, {
+          ingressId: 'ingress-poll-close',
+          stateDirectory: stateDir,
+          dispatchIntervalMs: 10,
+          shutdownTimeoutMs: 5_000,
+          tenants: { tenant_alpha: { socketPath: join(stateDir, 'tenant.sock') } },
+          operatorBindings: [opBinding],
+          channel: { kind: 'feishu', appId: 'app_1', appSecret: 'sec_poll' },
+          interactions: interactionCfg,
+          publication: { targetTenantId: 'tenant_alpha', expectedAppId: 'app_1', expectedTenantId: 'tenant_1', locale: 'en' },
+        }, {
+          feishu: fakeFeishuDeps,
+          clientFactory: (targetTenantId, endpoint) => {
+            const client = new TenantIpcClient({
+              socketPath: endpoint.socketPath,
+              ingressId: 'ingress-poll-close',
+              targetTenantId,
+            })
+            let connected = false
+            vi.spyOn(client, 'isConnected').mockImplementation(() => connected)
+            vi.spyOn(client, 'connect').mockImplementation(async () => {
+              pubConnectEntered.resolve(undefined)
+              await pubReleaseConnect.promise
+              connected = true
+              return {
+                id: 'init-pub-close',
+                type: 'init_ack' as const,
+                protocolVersion: 1,
+                tenantId: targetTenantId,
+                status: 'ready' as const,
+              }
+            })
+            vi.spyOn(client, 'close').mockImplementation(() => {
+              connected = false
+              return Promise.resolve()
+            })
+            return client
+          },
+        })
+
+        pubOnReady?.()
+        await pubConnectEntered.promise
+        const disposePromise = pubCtx.fiber.dispose()
+        pubReleaseConnect.resolve(undefined)
+        await disposePromise
+
+        expect(pubLoggedErrors).toHaveLength(0)
+        expect(pubStderrLines.join('')).toBe('')
+        const pubLease = await ImWriterLease.acquire(stateDir)
+        await pubLease.release()
+      } finally {
+        pubStderrSpy.mockRestore()
+        pubReleaseConnect.resolve(undefined)
+        await pubCtx.fiber.dispose().catch(() => undefined)
+      }
+
+      // Seed one in_flight Feishu delivery so InteractionIngress.pollPending() actively invokes client.listInteractions().
+      const stored = await openStoredIngress(stateDir)
+      await stored.storage.recordDeliveryReceived({
+        deliveryKey,
+        operatorId: opBinding.operatorId,
+        targetTenantId: opBinding.targetTenantId,
+        prompt: 'in flight interaction delivery',
+      })
+      await stored.storage.updateDeliveryStatus(deliveryKey, 'in_flight', 'session-poll-1')
+      await stored.close()
+
+      // Part A2: Shipped InteractionIngress.pollPending() mid-listInteractions rejection during shutdown.
+      const listEntered = Promise.withResolvers<undefined>()
+      const releaseList = Promise.withResolvers<never>()
+      const loggedErrors: unknown[] = []
+      const stderrLines: string[] = []
+      let onReadyCallback: (() => void) | undefined
+      const stderrSpy = vi.spyOn(process.stderr, 'write').mockImplementation((chunk: string | Uint8Array) => {
+        stderrLines.push(typeof chunk === 'string' ? chunk : Buffer.from(chunk).toString('utf8'))
+        return true
+      })
+      const ctx = new Context()
+      try {
+        await ctx.plugin(Storage)
+        vi.spyOn(ctx.logger, 'error').mockImplementation((...args: unknown[]) => {
+          loggedErrors.push(args)
+        })
+        ctx.provide('appExit' as never, (() => {}) as never)
+        ctx.provide('appReady' as never, {
+          onReady(cb: () => void) {
+            onReadyCallback = cb
+            return () => { onReadyCallback = undefined }
+          },
+        } as never)
+
+        await applyIngressPlugin(ctx, {
+          ingressId: 'ingress-poll-close',
+          stateDirectory: stateDir,
+          dispatchIntervalMs: 10,
+          shutdownTimeoutMs: 5_000,
+          tenants: { tenant_alpha: { socketPath: join(stateDir, 'tenant.sock') } },
+          operatorBindings: [opBinding],
+          channel: { kind: 'feishu', appId: 'app_1', appSecret: 'sec_poll' },
+          interactions: interactionCfg,
+          publication: { targetTenantId: 'tenant_alpha', expectedAppId: 'app_1', expectedTenantId: 'tenant_1', locale: 'en' },
+        }, {
+          feishu: fakeFeishuDeps,
+          clientFactory: (targetTenantId, endpoint) => {
+            const client = new TenantIpcClient({
+              socketPath: endpoint.socketPath,
+              ingressId: 'ingress-poll-close',
+              targetTenantId,
+            })
+            let connected = false
+            vi.spyOn(client, 'isConnected').mockImplementation(() => connected)
+            vi.spyOn(client, 'connect').mockImplementation(() => {
+              connected = true
+              return Promise.resolve({
+                id: 'init-int-close',
+                type: 'init_ack' as const,
+                protocolVersion: 1,
+                tenantId: targetTenantId,
+                status: 'ready' as const,
+              })
+            })
+            vi.spyOn(client, 'getDelivery').mockResolvedValue({
+              id: 'get-poll-1',
+              type: 'get_delivery_ack',
+              deliveryKey,
+              reconciliation: { state: 'admitted', requestId: 'req-poll-1', sessionId: 'session-poll-1' },
+            })
+            vi.spyOn(client, 'listInteractions').mockImplementation(() => {
+              listEntered.resolve(undefined)
+              return releaseList.promise
+            })
+            vi.spyOn(client, 'close').mockImplementation(() => {
+              connected = false
+              return Promise.resolve()
+            })
+            return client
+          },
+        })
+
+        onReadyCallback?.()
+        await listEntered.promise
+        const disposePromise = ctx.fiber.dispose()
+        // While InteractionIngress.pollPending() is still awaiting listInteractions(), ImWriterLease MUST stay held.
+        await expect(ImWriterLease.acquire(stateDir)).rejects.toThrow(/(EAGAIN|flock failed|Exclusive lease)/)
+        releaseList.reject(new Error('IPC closed while listing interactions'))
+        await disposePromise
+
+        expect(loggedErrors).toHaveLength(0)
+        expect(stderrLines.join('')).toBe('')
+        const lease = await ImWriterLease.acquire(stateDir)
+        await lease.release()
+        const reopened = await openStoredIngress(stateDir)
+        expect(reopened.storage.getDelivery(deliveryKey)?.status).toBe('in_flight')
+        await reopened.close()
+      } finally {
+        stderrSpy.mockRestore()
+        releaseList.reject(new Error('cleanup'))
+        void releaseList.promise.catch(() => undefined)
+        await ctx.fiber.dispose().catch(() => undefined)
+      }
+
+      // Part B: Genuinely hung connect exceeding shutdownTimeoutMs MUST report failure and keep ImWriterLease held.
+      const hungDir = await realpath(await mkdtemp(join(tmpdir(), 'dsh-ingress-hung-deadline-')))
+      await chmod(hungDir, 0o700)
+      const hungEntered = Promise.withResolvers<undefined>()
+      const releaseHung = Promise.withResolvers<undefined>()
+      const hungLogs: string[] = []
+      const hungStderr: string[] = []
+      let hungReady: (() => void) | undefined
+      const hungStderrSpy = vi.spyOn(process.stderr, 'write').mockImplementation((chunk: string | Uint8Array) => {
+        hungStderr.push(typeof chunk === 'string' ? chunk : Buffer.from(chunk).toString('utf8'))
+        return true
+      })
+      const hungCtx = new Context()
+      try {
+        await hungCtx.plugin(Storage)
+        vi.spyOn(hungCtx.logger, 'error').mockImplementation((...args: unknown[]) => {
+          hungLogs.push(args.map(arg => formatRedactedDiagnosticError(arg)).join(' '))
+        })
+        hungCtx.provide('appExit' as never, (() => {}) as never)
+        hungCtx.provide('appReady' as never, {
+          onReady(cb: () => void) {
+            hungReady = cb
+            return () => { hungReady = undefined }
+          },
+        } as never)
+
+        await applyIngressPlugin(hungCtx, {
+          ingressId: 'ingress-hung',
+          stateDirectory: hungDir,
+          dispatchIntervalMs: 10,
+          shutdownTimeoutMs: 80,
+          tenants: { tenant_alpha: { socketPath: join(hungDir, 'tenant.sock') } },
+          operatorBindings: [opBinding],
+        }, {
+          replySender: { sendReply: () => Promise.resolve({ messageId: 'om_hung' }) },
+          clientFactory: (targetTenantId, endpoint) => {
+            const client = new TenantIpcClient({
+              socketPath: endpoint.socketPath,
+              ingressId: 'ingress-hung',
+              targetTenantId,
+            })
+            vi.spyOn(client, 'isConnected').mockReturnValue(false)
+            vi.spyOn(client, 'connect').mockImplementation(async () => {
+              hungEntered.resolve(undefined)
+              await releaseHung.promise
+              return {
+                id: 'init-hung',
+                type: 'init_ack' as const,
+                protocolVersion: 1,
+                tenantId: targetTenantId,
+                status: 'ready' as const,
+              }
+            })
+            vi.spyOn(client, 'close').mockResolvedValue(undefined)
+            return client
+          },
+        })
+
+        await hungCtx.imIngress.handleIncomingMessage(message('ou_poll', 'chat_poll', 'evt-hung-1'))
+        hungReady?.()
+        await hungEntered.promise
+        await hungCtx.fiber.dispose()
+
+        expect(hungLogs.join('\n')).toContain('IM ingress shutdown deadline exceeded')
+        await expect(ImWriterLease.acquire(hungDir)).rejects.toThrow(/(EAGAIN|flock failed|Exclusive lease)/)
+      } finally {
+        releaseHung.resolve(undefined)
+        hungStderrSpy.mockRestore()
+        await rm(hungDir, { recursive: true, force: true })
+      }
+    } finally {
+      await rm(stateDir, { recursive: true, force: true })
+    }
+  })
+
+  it('keeps concurrent and repeated close() idempotent across IngressService, InteractionIngress, and PublicationIngressBridge while awaiting settled poll and callback rejections', async () => {
+    const stateDir = await realpath(await mkdtemp(join(tmpdir(), 'dsh-ingress-close-invariants-')))
+    await chmod(stateDir, 0o700)
+    const ctx = new Context()
+    await ctx.plugin(Storage)
+    const sqlite = new SqliteStorageBackend({ path: join(stateDir, 'unit-close.sqlite'), journalMode: 'wal' })
+    const unreg = ctx.storage.backend.register('sqlite:unit-close', sqlite)
+    const facility = new DomainFacility(ctx, { backend: 'sqlite:unit-close', routes: {} })
+    const ingressDomain = await facility.open(ingressDomainSpec)
+    const interactionDomain = await facility.open(publishedInteractionDomain)
+
+    const isPending = async (promise: Promise<unknown>): Promise<boolean> => {
+      const marker = Symbol('pending')
+      const raced = await Promise.race([promise, Promise.resolve(marker)])
+      return raced === marker
+    }
+
+    try {
+      const storage = new IngressStorage(ingressDomain)
+      const opBinding = binding({ chatId: 'chat_close', senderId: 'ou_close', operatorId: 'operator_close' })
+      await storage.putBinding(opBinding)
+      const deliveryKey = encodeIngressDeliveryKey({
+        provider: 'feishu',
+        appId: 'app_1',
+        tenantId: 'tenant_1',
+        chatId: 'chat_close',
+        senderId: 'ou_close',
+        eventId: 'evt_close_1',
+      })
+      await storage.recordDeliveryReceived({
+        deliveryKey,
+        operatorId: opBinding.operatorId,
+        targetTenantId: opBinding.targetTenantId,
+        prompt: 'close invariant check',
+      })
+
+      const unitIngressCfg = {
+        maxStoredDeliveries: 50,
+        maxPendingAdmissions: 10,
+        maxPromptBytes: 4096,
+        maxReplyBytes: 4096,
+        maxEventAgeMs: 60_000,
+        maxFutureSkewMs: 5_000,
+        maxOutboxAttempts: 3,
+      }
+
+      // 1. IngressService: concurrent/repeated close() waits for rejecting dispatchPending() and preserves caller rejection.
+      const ingressGate = Promise.withResolvers<never>()
+      const ingressClientEntered = Promise.withResolvers<undefined>()
+      const ingressSvc = new IngressService(
+        unitIngressCfg,
+        storage,
+        {
+          getClient: () => {
+            ingressClientEntered.resolve(undefined)
+            return ingressGate.promise
+          },
+        },
+        { sendReply: () => Promise.resolve({ messageId: 'om_close' }) },
+      )
+      const dispatchPromise = ingressSvc.dispatchPending()
+      await ingressClientEntered.promise
+      const ingClose1 = ingressSvc.close()
+      const ingClose2 = ingressSvc.close()
+      expect(await isPending(ingClose1)).toBe(true)
+      expect(await isPending(ingClose2)).toBe(true)
+      ingressGate.reject(new Error('tenant unreachable during close'))
+      await expect(dispatchPromise).rejects.toThrow(/One or more tenant deliveries could not be dispatched|tenant unreachable/)
+      await Promise.all([ingClose1, ingClose2])
+      await expect(ingressSvc.close()).resolves.toBeUndefined()
+
+      // 2. InteractionIngress: concurrent/repeated close() waits for rejecting pollPending() AND rejecting callback.
+      const interactionIngressSvc = new IngressService(
+        unitIngressCfg,
+        storage,
+        { getClient: () => Promise.reject(new Error('unused')) },
+        { sendReply: () => Promise.resolve({ messageId: 'om_close_2' }) },
+      )
+      await storage.updateDeliveryStatus(deliveryKey, 'in_flight', 'sess-int-close')
+      const actionId = brandString<ApprovalActionId>(randomUUID())
+      await interactionDomain.table('cards').put(actionId, {
+        actionId,
+        deliveryKey,
+        operatorId: opBinding.operatorId,
+        targetTenantId: opBinding.targetTenantId,
+        card: {
+          kind: 'approval',
+          actionId,
+          deliveryKey,
+          toolName: 'read',
+          summary: 'Read guidelines',
+          canAllow: true,
+          expiresAt: Date.now() + 60_000,
+        },
+        expiresAt: Date.now() + 60_000,
+        publication: 'sent',
+        messageId: 'om_card_close',
+        decision: 'pending',
+      })
+      const pollGate = Promise.withResolvers<never>()
+      const pollEntered = Promise.withResolvers<undefined>()
+      const cbGate = Promise.withResolvers<never>()
+      const cbEntered = Promise.withResolvers<undefined>()
+      let clientCallIndex = 0
+      const interactions = new InteractionIngress(
+        interactionDomain,
+        { locale: 'en', maxRecords: 32, maxPendingCallbacks: 8, maxCardBytes: 16_384 },
+        storage,
+        interactionIngressSvc,
+        () => {
+          clientCallIndex += 1
+          if (clientCallIndex === 1) {
+            pollEntered.resolve(undefined)
+            return pollGate.promise
+          }
+          return Promise.reject(new Error('unexpected'))
+        },
+        () => Promise.resolve({ messageId: 'om_pub' }),
+      )
+      // Inject a rejecting callback through handleCardAction by failing cards.update after entering the callback gate.
+      const origUpdate = interactionDomain.table('cards').update.bind(interactionDomain.table('cards'))
+      vi.spyOn(interactionDomain.table('cards'), 'update').mockImplementation(async (key, updater) => {
+        cbEntered.resolve(undefined)
+        await cbGate.promise
+        return origUpdate(key, updater)
+      })
+
+      const intPollPromise = interactions.pollPending()
+      await pollEntered.promise
+      const intCallbackPromise = interactions.handleCardAction({
+        provider: 'feishu',
+        appId: 'app_1',
+        tenantKey: 'tenant_1',
+        chatId: 'chat_close',
+        openMessageId: 'om_card_close',
+        operatorId: 'ou_close',
+        actionTag: 'button',
+        actionValue: { actionId, kind: 'approval', decision: 'allow' },
+      })
+      // Allow callback to enter cards.update after pollPending releases bindingOperation.
+      pollGate.reject(new Error('interaction poll failed during close'))
+      await expect(intPollPromise).rejects.toThrow('interaction poll failed during close')
+      await cbEntered.promise
+
+      const intClose1 = interactions.close()
+      const intClose2 = interactions.close()
+      expect(await isPending(intClose1)).toBe(true)
+      expect(await isPending(intClose2)).toBe(true)
+      cbGate.reject(new Error('callback storage failure during close'))
+      await expect(intCallbackPromise).rejects.toThrow('callback storage failure during close')
+      await Promise.all([intClose1, intClose2])
+      await expect(interactions.close()).resolves.toBeUndefined()
+      await interactionIngressSvc.close()
+
+      // 3. PublicationIngressBridge: concurrent/repeated close() waits for BOTH rejecting pollPending() AND in-flight card callback.
+      const pubPollGate = Promise.withResolvers<never>()
+      const pubPollEntered = Promise.withResolvers<undefined>()
+      const pubCbGate = Promise.withResolvers<never>()
+      const pubCbEntered = Promise.withResolvers<undefined>()
+      let pubClientCalls = 0
+      const pubBridge = new PublicationIngressBridge({
+        config: ingressPublicationConfigSchema.parse({
+          targetTenantId: 'tenant_alpha',
+          expectedAppId: 'app_1',
+          expectedTenantId: 'tenant_1',
+          locale: 'en',
+        }),
+        storage,
+        getClient: () => {
+          pubClientCalls += 1
+          if (pubClientCalls === 1) {
+            pubPollEntered.resolve(undefined)
+            return pubPollGate.promise
+          }
+          pubCbEntered.resolve(undefined)
+          return pubCbGate.promise
+        },
+        sendInteractiveCard: () => Promise.resolve({ messageId: 'om_pub_card' }),
+        sendTextMessage: () => Promise.resolve({ messageId: 'om_pub_text' }),
+        listChatMembers: () => Promise.resolve({ complete: true, members: [], observedAt: new Date().toISOString() }),
+      })
+
+      const pubPollPromise = pubBridge.pollPending()
+      await pubPollEntered.promise
+      const pubCbPromise = pubBridge.handleRawCardAction({
+        schema: '2.0',
+        header: { event_id: 'pub-cb-close-1', event_type: 'card.action.trigger', app_id: 'app_1', tenant_key: 'tenant_1' },
+        event: {
+          operator: { open_id: 'ou_close' },
+          context: { open_message_id: 'om_pub_msg', open_chat_id: 'chat_close' },
+          action: {
+            tag: 'button',
+            value: {
+              kind: PUBLICATION_APPROVAL_CARD_KIND,
+              approvalId: 'pub-apr-1',
+              decision: 'reject',
+              taskId: 'task-pub-1',
+              resultVersion: 'v1',
+              destinationChatId: 'oc_group_1',
+              destinationChatKind: 'group',
+              summarySha256: 'a'.repeat(64),
+              approvalBindingDigest: 'b'.repeat(64),
+            },
+          },
+        },
+      })
+      await pubCbEntered.promise
+
+      const pubClose1 = pubBridge.close()
+      const pubClose2 = pubBridge.close()
+      expect(await isPending(pubClose1)).toBe(true)
+      expect(await isPending(pubClose2)).toBe(true)
+      pubPollGate.reject(new Error('publication poll failed during close'))
+      pubCbGate.reject(new Error('publication callback client failed during close'))
+      await expect(pubPollPromise).rejects.toThrow('publication poll failed during close')
+      await expect(pubCbPromise).resolves.toMatchObject({ success: false })
+      await Promise.all([pubClose1, pubClose2])
+      await expect(pubBridge.close()).resolves.toBeUndefined()
+    } finally {
+      await facility.closeAll().catch(() => undefined)
+      await sqlite.close().catch(() => undefined)
+      unreg()
+      await ctx.fiber.dispose().catch(() => undefined)
+      await rm(stateDir, { recursive: true, force: true })
+    }
   })
 })
 
