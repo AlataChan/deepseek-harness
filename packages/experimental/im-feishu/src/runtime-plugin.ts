@@ -1680,6 +1680,11 @@ export async function apply(ctx: Context, rawConfig: RuntimePluginRawConfig): Pr
         clarificationStore: cloudClarificationStore,
       })
       service.attachCloudDingTalkStore(cloudDingTalkStore)
+      projectPublication.attachDingTalkOwnerResolver((memberId, projectCode) => (
+        cloudDingTalkStore.listParticipantGrants({ status: 'active' })
+          .filter(grant => grant.memberId === memberId && grant.projectCode === projectCode)
+          .map(grant => grant.personKey)
+      ))
       const mountedScheduleService = ctx.get('schedule')
       cloudScheduleService = new CloudScheduleService(
         await facility.open(cloudSchedulesDomainSpec),
@@ -1818,6 +1823,38 @@ export async function apply(ctx: Context, rawConfig: RuntimePluginRawConfig): Pr
         },
       )
       service.attachCloudScheduleService(cloudScheduleService)
+      service.attachCloudClarificationDeliverySender(async ({
+        clarification,
+        destinationChatId,
+        destinationType,
+        idempotencyKey,
+        text,
+      }) => {
+        if (ingressCoordinator !== undefined) {
+          try {
+            return await ingressCoordinator.dispatchScheduledDelivery({
+              tenantId: config.tenantId,
+              channel: clarification.channel,
+              appId: clarification.appId,
+              enterpriseId: clarification.enterpriseId,
+              destinationChatId,
+              destinationType,
+              recipientPersonKey: clarification.askerPersonKey,
+              idempotencyKey,
+              text,
+            })
+          } catch (error) {
+            if (error instanceof IngressRouteIpcError && error.phase === 'before_send') {
+              return { kind: 'definite_failure', error: error.message }
+            }
+            return {
+              kind: 'uncertain',
+              error: error instanceof Error ? error.message : 'Uncertain ingress clarification delivery IPC failure',
+            }
+          }
+        }
+        return { kind: 'definite_failure', error: 'No clarification outbound ingress route IPC is configured' }
+      })
       const boundCloudSchedules = cloudScheduleService
       const buildPhaseCReadiness = async (): Promise<CloudPhaseCReadinessSnapshot> => {
         const { supportedStandingTeams } = resolveRegisteredCloudInventory(ctx, latestWebReadiness)
@@ -1972,6 +2009,7 @@ export async function apply(ctx: Context, rawConfig: RuntimePluginRawConfig): Pr
       await service.resumePendingFlows()
       await service.settleDurableReceipts()
       await boundCloudSchedules.reconcileStartup()
+      await service.reconcileOrgClarificationsStartup()
       if (adminConfig.adminControlSocketPath !== undefined) {
         adminControlServer = new AdminControlIpcServer(
           adminConfig.adminControlSocketPath,

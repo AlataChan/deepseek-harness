@@ -1640,6 +1640,9 @@ export class RemoteResidentAdminClient {
     readonly sessionId: string
     readonly executionStatus: 'admitted' | 'completed' | 'failed' | 'cancelled'
     readonly resultText: string | null
+    readonly deliveryStatus?: 'pending' | 'sent' | 'unknown' | 'suppressed' | undefined
+    readonly deliveryReceiptKind?: 'none' | 'platform_message_id' | 'platform_accepted' | 'recipient_confirmed' | undefined
+    readonly deliveryDestination?: string | null | undefined
   }> {
     const response = await this.postJson('/v1/org/clarifications/answer', input, `Bearer ${deviceToken}`)
     if (response.statusCode !== 200) {
@@ -1653,6 +1656,9 @@ export class RemoteResidentAdminClient {
       sessionId: z.string().min(1),
       executionStatus: z.enum(['admitted', 'completed', 'failed', 'cancelled']),
       resultText: z.string().nullable(),
+      deliveryStatus: z.enum(['pending', 'sent', 'unknown', 'suppressed']).optional(),
+      deliveryReceiptKind: z.enum(['none', 'platform_message_id', 'platform_accepted', 'recipient_confirmed']).optional(),
+      deliveryDestination: z.string().min(1).nullable().optional(),
     }).strict().parse(response.body)
   }
 

@@ -791,6 +791,7 @@ export class CloudProjectPublicationService {
   private dmVerifier: ManagerPrivateDmVerifier | undefined
   private audienceRefresher: GroupAudienceRefresher | undefined
   private approvalCardSender: ProjectPublicationApprovalCardSender | undefined
+  private dingTalkOwnerResolver: ((memberId: string, projectCode: string) => readonly string[]) | undefined
   private serialTail: Promise<unknown> = Promise.resolve()
 
   /**
@@ -833,6 +834,19 @@ export class CloudProjectPublicationService {
    */
   attachManagerDmVerifier(verifier: ManagerPrivateDmVerifier | undefined): void {
     this.dmVerifier = verifier
+  }
+
+  /**
+   * Attach a live resolver returning active non-revoked DingTalk `personKey` values bound to an
+   * organization member on a project, enabling DingTalk-owned task owners to observe their own
+   * task execution/delivery state from Desktop and CLI without requiring a Feishu identity.
+   *
+   * @param resolver - Live DingTalk participant key resolver.
+   */
+  attachDingTalkOwnerResolver(
+    resolver: ((memberId: string, projectCode: string) => readonly string[]) | undefined,
+  ): void {
+    this.dingTalkOwnerResolver = resolver
   }
 
   /**
@@ -1586,6 +1600,40 @@ export class CloudProjectPublicationService {
     }
     | { readonly allowed: false; readonly code: ProjectPublicationDenialCode; readonly reason: string }
   > {
+    const revision = this.deploymentStore.getRevision(task.revisionId)
+    if (!revision || revision.projectCode !== task.projectCode || isRevisionRevokedOrUnavailable(revision)) {
+      return { allowed: false, code: 'REVISION_REVOKED', reason: 'Task revision is unavailable or revoked' }
+    }
+
+    if (this.dingTalkOwnerResolver !== undefined && task.ownerPersonKey.startsWith('dingtalk:')) {
+      const member = this.deploymentStore.listActiveOrgMembers().find(
+        m => m.memberId === device.memberId && m.authorizedProjects.includes(task.projectCode),
+      )
+      if (!member) {
+        return {
+          allowed: false,
+          code: 'ACCESS_DENIED',
+          reason: 'Caller lacks an active project membership',
+        }
+      }
+      const dtKeys = this.dingTalkOwnerResolver(device.memberId, task.projectCode)
+      if (!dtKeys.includes(task.ownerPersonKey)) {
+        return {
+          allowed: false,
+          code: 'REQUESTER_REVOKED',
+          reason: 'Caller lacks an active non-revoked DingTalk participant grant owning this task',
+        }
+      }
+      if (options.requireConfirmedPrivateDelivery === true && task.originAudience === 'private' && task.deliveryStatus !== 'sent') {
+        return {
+          allowed: false,
+          code: 'PRIVATE_DELIVERY_UNCONFIRMED',
+          reason: 'Private task detail or artifact download requires confirmed private delivery to the owner',
+        }
+      }
+      return { allowed: true, accessMode: 'owner_private' }
+    }
+
     const verifiedPersons = this.resolveVerifiedFeishuPersonsForMember(device, task.projectCode)
     if (verifiedPersons.length === 0) {
       return {
@@ -1595,10 +1643,6 @@ export class CloudProjectPublicationService {
       }
     }
     const callerKeys = new Set(verifiedPersons.map(p => personKey(p)))
-    const revision = this.deploymentStore.getRevision(task.revisionId)
-    if (!revision || revision.projectCode !== task.projectCode || isRevisionRevokedOrUnavailable(revision)) {
-      return { allowed: false, code: 'REVISION_REVOKED', reason: 'Task revision is unavailable or revoked' }
-    }
 
     // Enforce published audienceScope (including narrow allowlist) for every read/download caller.
     const scopeGrantKeys = new Set(this.effectiveGroupGrantKeys(revision, undefined, task.deliveryKey))

@@ -1647,6 +1647,9 @@ export const cloudClarificationAnswerResultClientSchema = z.object({
   sessionId: z.string().min(1),
   executionStatus: z.enum(['admitted', 'completed', 'failed', 'cancelled']),
   resultText: z.string().nullable(),
+  deliveryStatus: z.enum(['pending', 'sent', 'unknown', 'suppressed']).optional(),
+  deliveryReceiptKind: z.enum(['none', 'platform_message_id', 'platform_accepted', 'recipient_confirmed']).optional(),
+  deliveryDestination: z.string().min(1).nullable().optional(),
 }).strict()
 
 /** Result returned when answering a saved follow-up clarification. */

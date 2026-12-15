@@ -3,7 +3,7 @@
  * cause prompt replay, including the receipt-before-log crash window.
  * @module @deepseek-ai/dsh-experimental-im-feishu/runtime-service
  */
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { mkdir, readFile, realpath } from 'node:fs/promises'
 import { join } from 'node:path'
 import type { Agent } from '@deepseek-ai/dsh-agent'
@@ -50,6 +50,7 @@ import {
 } from './cloud-clarification-store.ts'
 import type {
   CloudScheduleOccurrenceRecord,
+  CloudScheduleOutboundOutcome,
   CloudScheduleRecord,
   CloudScheduleService,
 } from './cloud-schedule-service.ts'
@@ -277,6 +278,29 @@ export interface TeamSessionHooks {
   waitForRosterReady?(leadSessionId: string, signal?: AbortSignal): Promise<void>
 }
 
+/** Callback dispatching an authorized resumed clarification reply to its originating IM channel. */
+export type CloudClarificationDeliverySender = (input: {
+  readonly clarification: CloudClarificationRecord
+  readonly destinationChatId: string
+  readonly destinationType: 'p2p' | 'group'
+  readonly idempotencyKey: string
+  readonly text: string
+}) => Promise<CloudScheduleOutboundOutcome>
+
+/** Observable result of answering and resuming a saved clarification from Desktop or CLI. */
+export interface OrgClarificationAnswerOutcome {
+  readonly clarification: CloudClarificationRecord
+  readonly replayed: boolean
+  readonly resumedDeliveryKey: string
+  readonly taskId: string
+  readonly sessionId: string
+  readonly executionStatus: 'admitted' | 'completed' | 'failed' | 'cancelled'
+  readonly resultText: string | null
+  readonly deliveryStatus: 'pending' | 'sent' | 'unknown' | 'suppressed'
+  readonly deliveryReceiptKind: 'none' | 'platform_message_id' | 'platform_accepted' | 'recipient_confirmed'
+  readonly deliveryDestination: string | null
+}
+
 /** Optional linear Qinghe checklist Flow runtime hooks. Omitted keeps plain private task execution. */
 export interface ChecklistFlowRuntimeHooks {
   readonly store: AgentFlowStore
@@ -312,6 +336,8 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
   private attachmentLimits: InboundAttachmentLimitsInput | undefined
   private cloudConversationStore: CloudConversationStore | undefined
   private cloudClarificationStore: CloudClarificationStore | undefined
+  private cloudClarificationDeliverySender: CloudClarificationDeliverySender | undefined
+  private readonly clarificationResumptions = new Map<string, Promise<OrgClarificationAnswerOutcome>>()
   private cloudScheduleService: CloudScheduleService | undefined
   private cloudDingTalkStore: CloudDingTalkStore | undefined
   private readonly publishedTurnContextByDelivery = new Map<string, {
@@ -486,6 +512,16 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
    */
   getCloudConversationStore(): CloudConversationStore | undefined {
     return this.cloudConversationStore
+  }
+
+  /**
+   * Attach an outbound IM channel sender used after an authorized Desktop/CLI clarification
+   * resumption completes, so delivery settles independently of task execution.
+   *
+   * @param sender - Channel outbound dispatcher backed by ingress durable pre-send tracking.
+   */
+  attachCloudClarificationDeliverySender(sender: CloudClarificationDeliverySender | undefined): void {
+    this.cloudClarificationDeliverySender = sender
   }
 
   /**
@@ -894,26 +930,561 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
   }
 
   /**
+   * Re-evaluate live org membership, project authorization, revision non-revocation,
+   * and originating channel participant/route restrictions for a saved clarification.
+   */
+  private evaluateClarificationLiveGrant(
+    record: CloudClarificationRecord,
+    memberId: string,
+  ):
+    | {
+      readonly allowed: true
+      readonly pinnedSpec: NonNullable<ReturnType<CloudDeploymentStore['resolvePinnedExecution']>>
+      readonly identity: IngressDeliveryIdentity
+      readonly authorizedImDestination: {
+        readonly destinationChatId: string
+        readonly destinationType: 'p2p' | 'group'
+      } | null
+    }
+    | { readonly allowed: false; readonly reason: string } {
+    if (!this.cloudDeploymentStore) {
+      return { allowed: false, reason: 'Cloud deployment store is not configured' }
+    }
+    const member = this.cloudDeploymentStore.listActiveOrgMembers().find(m => m.memberId === memberId)
+    if (!member || !member.authorizedProjects.includes(record.projectCode)) {
+      return { allowed: false, reason: 'Member no longer has active authorization on this project' }
+    }
+    const revision = this.cloudDeploymentStore.getRevision(record.revisionId)
+    if (
+      !revision
+      || (revision.revokedAt !== undefined && revision.revokedAt !== null)
+      || (revision.status === 'failed' && revision.lastError?.startsWith('Revoked before binary rollback') === true)
+    ) {
+      return { allowed: false, reason: 'Pinned revision has been revoked' }
+    }
+    const originalPin = this.cloudDeploymentStore.getPinnedDelivery(record.deliveryKey)
+    const pinnedSpec = originalPin ? this.cloudDeploymentStore.resolvePinnedExecution(originalPin) : undefined
+    if (!pinnedSpec) {
+      return { allowed: false, reason: 'Original task revision is no longer available to resume' }
+    }
+    const identity = parseIngressDeliveryKey(record.deliveryKey)
+    const audience: 'private' | 'group' = record.chatType === 'group' ? 'group' : 'private'
+
+    if (record.channel === 'dingtalk') {
+      const dtStore = this.cloudDingTalkStore
+      const dtRoute = dtStore?.getRouteConfig() ?? null
+      if (!dtStore || !dtRoute || !dtRoute.enabled) {
+        return { allowed: false, reason: 'DingTalk channel route is disabled or no longer configured' }
+      }
+      const verdict = dtStore.evaluateLiveAccess({
+        projectCode: record.projectCode,
+        clientId: record.appId,
+        corpId: record.enterpriseId,
+        conversationId: record.chatId,
+        senderId: identity.senderId,
+        chatType: record.chatType,
+        isOrgMemberActive: (mId, pCode) => this.cloudDeploymentStore?.listActiveOrgMembers().some(
+          m => m.memberId === mId && m.authorizedProjects.includes(pCode),
+        ) ?? false,
+      })
+      if (!verdict.allowed) {
+        return { allowed: false, reason: verdict.reason }
+      }
+      let authorizedImDestination: { readonly destinationChatId: string; readonly destinationType: 'p2p' | 'group' } | null = null
+      if (dtRoute.proactiveDeliveryQualified) {
+        if (record.chatType === 'p2p') {
+          authorizedImDestination = { destinationChatId: record.chatId, destinationType: 'p2p' }
+        } else if (verdict.recipientPolicy === 'group_reply' && dtRoute.allowGroupOriginalReply) {
+          authorizedImDestination = { destinationChatId: record.chatId, destinationType: 'group' }
+        } else if (verdict.requesterDmChatId) {
+          authorizedImDestination = { destinationChatId: verdict.requesterDmChatId, destinationType: 'p2p' }
+        }
+      }
+      return { allowed: true, pinnedSpec, identity, authorizedImDestination }
+    }
+
+    if (audience === 'private' && pinnedSpec.dmMode === 'disabled') {
+      return { allowed: false, reason: 'Direct message delivery is disabled for this published revision' }
+    }
+    const publishedAllowlist = [...pinnedSpec.readers, ...pinnedSpec.approvers]
+    const hasStaticTaskAuthorityGrant = this.tasks !== undefined
+      && pinnedSpec.projectCode === this.tasks.route.projectCode
+      && this.tasks.grantKeys().includes(record.askerPersonKey)
+    const liveAuth = this.cloudDeploymentStore.evaluateLivePublishedParticipantAuthorization({
+      revisionId: pinnedSpec.revisionId,
+      projectCode: pinnedSpec.projectCode,
+      audienceScope: pinnedSpec.audienceScope,
+      audience,
+      publishedAllowlist,
+      boundGroupChatId: pinnedSpec.pin.boundGroupChatId ?? pinnedSpec.boundRoute?.chatId ?? null,
+      boundRouteId: pinnedSpec.boundRoute?.routeId ?? null,
+      identity,
+      hasStaticTaskAuthorityGrant,
+    })
+    if (!liveAuth.allowed) {
+      return { allowed: false, reason: liveAuth.reason }
+    }
+    if (audience === 'group') {
+      const activeGroup = this.cloudDeploymentStore.listBoundGroupRoutes().find(route => (
+        route.enabled
+        && route.disabledAt === null
+        && route.projectCode === record.projectCode
+        && route.appId === record.appId
+        && route.chatId === record.chatId
+      ))
+      if (!activeGroup) {
+        return { allowed: false, reason: `Bound Feishu group '${record.chatId}' is disabled or no longer active` }
+      }
+    }
+    let authorizedImDestination: { readonly destinationChatId: string; readonly destinationType: 'p2p' | 'group' } | null = null
+    if (record.chatType === 'p2p') {
+      authorizedImDestination = { destinationChatId: record.chatId, destinationType: 'p2p' }
+    } else if (pinnedSpec.recipientPolicy === 'group_reply') {
+      authorizedImDestination = { destinationChatId: record.chatId, destinationType: 'group' }
+    } else if (liveAuth.participantGrant?.dmChatId) {
+      authorizedImDestination = { destinationChatId: liveAuth.participantGrant.dmChatId, destinationType: 'p2p' }
+    }
+    return { allowed: true, pinnedSpec, identity, authorizedImDestination }
+  }
+
+  private async settleClarificationDelivery(params: {
+    readonly record: CloudClarificationRecord
+    readonly memberId: string
+    readonly answerDeliveryKey: string
+    readonly executionStatus: 'admitted' | 'completed' | 'failed' | 'cancelled'
+    readonly resultText: string | null
+    readonly orgApiCallerConsuming: boolean
+  }): Promise<{
+    readonly deliveryStatus: 'pending' | 'sent' | 'unknown' | 'suppressed'
+    readonly deliveryReceiptKind: 'none' | 'platform_message_id' | 'platform_accepted' | 'recipient_confirmed'
+    readonly deliveryDestination: string | null
+  }> {
+    const { record, memberId, answerDeliveryKey, executionStatus, resultText, orgApiCallerConsuming } = params
+    const existingTask = this.artifactStore?.getTask(record.taskId)
+
+    if (executionStatus !== 'completed') {
+      if (this.artifactStore !== undefined) {
+        await this.artifactStore.recordTaskDeliverySettlement(answerDeliveryKey, {
+          deliveryStatus: 'suppressed',
+          deliveryDestination: record.chatId,
+          deliveryReceiptKind: 'none',
+        })
+      }
+      return { deliveryStatus: 'suppressed', deliveryReceiptKind: 'none', deliveryDestination: record.chatId }
+    }
+
+    if (existingTask !== undefined && existingTask.deliveryStatus !== 'pending') {
+      return {
+        deliveryStatus: existingTask.deliveryStatus,
+        deliveryReceiptKind: existingTask.deliveryReceiptKind,
+        deliveryDestination: existingTask.deliveryDestination,
+      }
+    }
+
+    const liveGrant = this.evaluateClarificationLiveGrant(record, memberId)
+    if (!liveGrant.allowed) {
+      if (this.artifactStore !== undefined) {
+        await this.artifactStore.recordTaskDeliverySettlement(answerDeliveryKey, {
+          deliveryStatus: 'suppressed',
+          deliveryDestination: record.chatId,
+          deliveryReceiptKind: 'none',
+        })
+      }
+      return { deliveryStatus: 'suppressed', deliveryReceiptKind: 'none', deliveryDestination: record.chatId }
+    }
+
+    if (liveGrant.authorizedImDestination !== null && this.cloudClarificationDeliverySender !== undefined && resultText !== null) {
+      const dest = liveGrant.authorizedImDestination
+      const idempotencyKey = createHash('sha256').update(`org-clarify-deliver:${record.clarificationId}`).digest('hex')
+      const out = await this.cloudClarificationDeliverySender({
+        clarification: record,
+        destinationChatId: dest.destinationChatId,
+        destinationType: dest.destinationType,
+        idempotencyKey,
+        text: sanitizeOutboundText(resultText),
+      })
+      if (out.kind === 'sent') {
+        if (this.artifactStore !== undefined) {
+          await this.artifactStore.recordTaskDeliverySettlement(answerDeliveryKey, {
+            deliveryStatus: 'sent',
+            deliveryMessageId: out.messageId,
+            deliveryDestination: dest.destinationChatId,
+            deliveryReceiptKind: 'platform_message_id',
+          })
+        }
+        return {
+          deliveryStatus: 'sent',
+          deliveryReceiptKind: 'platform_message_id',
+          deliveryDestination: dest.destinationChatId,
+        }
+      }
+      if (out.kind === 'platform_accepted') {
+        if (this.artifactStore !== undefined) {
+          await this.artifactStore.recordTaskDeliverySettlement(answerDeliveryKey, {
+            deliveryStatus: 'sent',
+            deliveryMessageId: out.processQueryKey,
+            deliveryDestination: dest.destinationChatId,
+            deliveryReceiptKind: 'platform_accepted',
+          })
+        }
+        return {
+          deliveryStatus: 'sent',
+          deliveryReceiptKind: 'platform_accepted',
+          deliveryDestination: dest.destinationChatId,
+        }
+      }
+      if (out.kind === 'uncertain') {
+        if (this.artifactStore !== undefined) {
+          await this.artifactStore.recordTaskDeliverySettlement(answerDeliveryKey, {
+            deliveryStatus: 'unknown',
+            deliveryDestination: dest.destinationChatId,
+            deliveryReceiptKind: 'none',
+          })
+        }
+        return {
+          deliveryStatus: 'unknown',
+          deliveryReceiptKind: 'none',
+          deliveryDestination: dest.destinationChatId,
+        }
+      }
+      // definite_failure before send (e.g. ingress not running or no IM binding on ingress):
+      // fall through to the explicit organization consumption path when an authenticated caller is receiving the result.
+    }
+
+    if (orgApiCallerConsuming) {
+      const confirmedAt = new Date().toISOString()
+      if (this.artifactStore !== undefined) {
+        await this.artifactStore.recordTaskDeliverySettlement(answerDeliveryKey, {
+          deliveryStatus: 'sent',
+          deliveryMessageId: null,
+          deliveryDestination: 'org:desktop-cli',
+          deliveryReceiptKind: 'recipient_confirmed',
+          recipientConfirmedAt: confirmedAt,
+        })
+      }
+      return {
+        deliveryStatus: 'sent',
+        deliveryReceiptKind: 'recipient_confirmed',
+        deliveryDestination: 'org:desktop-cli',
+      }
+    }
+
+    return {
+      deliveryStatus: 'pending',
+      deliveryReceiptKind: 'none',
+      deliveryDestination: null,
+    }
+  }
+
+  private async executeResumedOrgClarification(params: {
+    readonly record: CloudClarificationRecord
+    readonly memberId: string
+    readonly answerDeliveryKey: string
+    readonly resumedRequestId: string
+    readonly orgApiCallerConsuming: boolean
+  }): Promise<OrgClarificationAnswerOutcome> {
+    const { record, memberId, answerDeliveryKey, resumedRequestId, orgApiCallerConsuming } = params
+    const inFlight = this.clarificationResumptions.get(record.clarificationId)
+    if (inFlight !== undefined) {
+      const outcome = await inFlight
+      if (orgApiCallerConsuming && outcome.executionStatus === 'completed' && outcome.deliveryStatus === 'pending') {
+        const settled = await this.settleClarificationDelivery({
+          record,
+          memberId,
+          answerDeliveryKey,
+          executionStatus: outcome.executionStatus,
+          resultText: outcome.resultText,
+          orgApiCallerConsuming: true,
+        })
+        return { ...outcome, ...settled, replayed: true }
+      }
+      return outcome
+    }
+
+    const work = (async (): Promise<OrgClarificationAnswerOutcome> => {
+      const priorReceipt = this.receiptStorage.getReceipt(answerDeliveryKey)
+      if (priorReceipt?.status === 'completed') {
+        if (this.artifactStore !== undefined) {
+          await this.artifactStore.recordTaskClarificationState(record.taskId, {
+            clarificationStatus: 'answered',
+            pendingClarificationId: null,
+            deliveryKey: answerDeliveryKey,
+          })
+          const task = this.artifactStore.getTask(record.taskId)
+          if (task === undefined || task.executionStatus !== 'completed') {
+            await this.artifactStore.recordTaskExecutionOutcome(answerDeliveryKey, {
+              executionStatus: 'completed',
+              resultText: priorReceipt.resultText,
+            })
+          }
+        }
+        const delivery = await this.settleClarificationDelivery({
+          record,
+          memberId,
+          answerDeliveryKey,
+          executionStatus: 'completed',
+          resultText: priorReceipt.resultText,
+          orgApiCallerConsuming,
+        })
+        return {
+          clarification: record,
+          replayed: true,
+          resumedDeliveryKey: answerDeliveryKey,
+          taskId: record.taskId,
+          sessionId: priorReceipt.sessionId,
+          executionStatus: 'completed',
+          resultText: priorReceipt.resultText,
+          ...delivery,
+        }
+      }
+
+      const liveGrant = this.evaluateClarificationLiveGrant(record, memberId)
+      if (!liveGrant.allowed) {
+        if (this.artifactStore !== undefined) {
+          await this.artifactStore.recordTaskClarificationState(record.taskId, {
+            clarificationStatus: 'answered',
+            pendingClarificationId: null,
+            deliveryKey: answerDeliveryKey,
+            executionStatus: 'cancelled',
+            deliveryStatus: 'suppressed',
+          })
+        }
+        throw new TaskAdmissionError('revoked', liveGrant.reason)
+      }
+
+      const { pinnedSpec, identity } = liveGrant
+      const deploymentStore = this.cloudDeploymentStore
+      if (!deploymentStore) {
+        throw new TaskAdmissionError('insufficient-identity', 'Cloud deployment store is not configured')
+      }
+      if (this.artifactStore !== undefined) {
+        await this.artifactStore.recordTaskClarificationState(record.taskId, {
+          clarificationStatus: 'answered',
+          pendingClarificationId: null,
+          deliveryKey: answerDeliveryKey,
+          executionStatus: 'admitted',
+          deliveryStatus: 'pending',
+        })
+      }
+
+      const operatorId = this.config.operatorIds[0]
+      if (operatorId === undefined) {
+        throw new Error('Runtime operator allowlist is empty')
+      }
+      const rawDraftPath = deterministicPublishedDraftPath(
+        deploymentStore.getPublishRoot(),
+        pinnedSpec.revisionId,
+        resumedRequestId,
+      )
+      await mkdir(rawDraftPath, { recursive: true, mode: 0o700 })
+      const draftPath = await realpath(rawDraftPath)
+      const audience: 'private' | 'group' = record.chatType === 'group' ? 'group' : 'private'
+      const readableSnapshotFiles = resolvePublishedReadableFiles(pinnedSpec, audience)
+      const isTeam = pinnedSpec.manifest.dispatchTarget.kind === 'standing_team'
+      const webReadiness = await deploymentStore.resolveWebReadiness()
+      const effectiveResolution = resolveEffectiveSeatCapabilities({
+        manifestVersion: pinnedSpec.manifest.manifestVersion,
+        sourceKind: pinnedSpec.manifest.sourceKind,
+        seat: pinnedSpec.leadSeat,
+        role: isTeam ? 'team-lead' : 'private',
+        audience,
+        ...(webReadiness !== undefined ? { availableOptionalTools: availableOptionalWebToolsFromReadiness(webReadiness) } : {}),
+        disabledCapabilities: deploymentStore.listDisabledCapabilities(pinnedSpec.manifest.target.id),
+        revisionApprovedAtSeq: pinnedSpec.revision.approvedAtSeq ?? null,
+        ...(webReadiness !== undefined ? { groupWebGrantsSupported: webReadiness.groupWebGrantsSupported } : {}),
+      })
+      const leadExec: PinnedSessionExecution = {
+        deliveryKey: answerDeliveryKey,
+        taskId: record.taskId,
+        employeeId: pinnedSpec.manifest.target.id,
+        actorId: record.askerPersonKey,
+        ownerMemberId: memberId,
+        revisionId: pinnedSpec.revisionId,
+        generation: pinnedSpec.generation,
+        projectCode: pinnedSpec.projectCode,
+        role: isTeam ? 'team-lead' : 'private',
+        seatId: pinnedSpec.leadSeat.seatId,
+        modelRoute: {
+          provider: pinnedSpec.leadSeat.modelRoute.provider,
+          model: pinnedSpec.leadSeat.modelRoute.model,
+          ...(pinnedSpec.leadSeat.modelRoute.reasoningEffort !== undefined
+            ? { reasoningEffort: pinnedSpec.leadSeat.modelRoute.reasoningEffort }
+            : {}),
+        },
+        allowedTools: effectiveResolution.effectiveTools,
+        snapshotVersion: pinnedSpec.snapshotVersion,
+        snapshotPath: pinnedSpec.snapshotPath,
+        draftPath,
+        readableSnapshotFiles,
+        audience,
+        audienceScope: pinnedSpec.audienceScope,
+        recipientPolicy: pinnedSpec.recipientPolicy,
+        dmMode: pinnedSpec.dmMode,
+        boundGroupChatId: pinnedSpec.pin.boundGroupChatId ?? pinnedSpec.boundRoute?.chatId ?? null,
+        boundRouteId: pinnedSpec.boundRoute?.routeId ?? null,
+        destination: record.chatId,
+        identity,
+        approvers: pinnedSpec.approvers,
+        readers: pinnedSpec.readers,
+      }
+      const targetSessionId = SessionId(record.sessionId)
+      this.pinnedSessions.set(targetSessionId, leadExec)
+      const agent = await this.agentProvider.getOrCreateAgent(
+        `cloud:${pinnedSpec.revisionId}:${record.deliveryKey}`,
+        operatorId,
+        this.lifetime.signal,
+        targetSessionId,
+        draftPath,
+        leadExec.modelRoute,
+      )
+      this.pinnedSessions.set(agent.session.id, leadExec)
+
+      let receipt: TenantReceiptRecord
+      if (priorReceipt !== undefined) {
+        const reAdmitted = await this.receiptStorage.reAdmitIncomplete({
+          deliveryKey: answerDeliveryKey,
+          sessionId: agent.session.id,
+          requestId: randomUUID(),
+          operatorId,
+        })
+        if (reAdmitted.alreadyCompleted) {
+          const delivery = await this.settleClarificationDelivery({
+            record,
+            memberId,
+            answerDeliveryKey,
+            executionStatus: 'completed',
+            resultText: reAdmitted.receipt.resultText,
+            orgApiCallerConsuming,
+          })
+          return {
+            clarification: record,
+            replayed: true,
+            resumedDeliveryKey: answerDeliveryKey,
+            taskId: record.taskId,
+            sessionId: agent.session.id,
+            executionStatus: 'completed',
+            resultText: reAdmitted.receipt.resultText,
+            ...delivery,
+          }
+        }
+        receipt = reAdmitted.receipt
+      } else {
+        receipt = await this.receiptStorage.recordAdmitting({
+          deliveryKey: answerDeliveryKey,
+          sessionId: agent.session.id,
+          requestId: resumedRequestId,
+          operatorId,
+        })
+      }
+
+      this.activeAgents.set(answerDeliveryKey, agent)
+      const resumedPrompt = [
+        'route:published-clarification-answer',
+        `task:${record.taskId}`,
+        `clarification:${record.clarificationId}`,
+        `question:${record.questionText}`,
+        `verified-answer:${record.answerText ?? ''}`,
+        'Continue and complete the paused task using the verified answer above.',
+      ].join('\n')
+      agent.followup(createUserMessage({
+        content: [{ type: 'text', text: resumedPrompt }],
+        source: createImPromptSource(brandString<SessionRequestId>(receipt.requestId)),
+      }))
+      const admitted = this.receiptStorage.markAdmitted(answerDeliveryKey)
+      const completion = this.finishDelivery(answerDeliveryKey, agent, admitted)
+      this.completions.set(answerDeliveryKey, completion)
+      await admitted
+      await completion
+      const finalReceipt = this.receiptStorage.getReceipt(answerDeliveryKey)
+      const executionStatus: 'admitted' | 'completed' | 'failed' | 'cancelled' = finalReceipt?.status === 'completed'
+        ? 'completed'
+        : finalReceipt?.status === 'failed'
+          ? 'failed'
+          : finalReceipt?.status === 'cancelled'
+            ? 'cancelled'
+            : 'admitted'
+      const resultText = finalReceipt?.resultText ?? null
+      const delivery = await this.settleClarificationDelivery({
+        record,
+        memberId,
+        answerDeliveryKey,
+        executionStatus,
+        resultText,
+        orgApiCallerConsuming,
+      })
+      return {
+        clarification: record,
+        replayed: false,
+        resumedDeliveryKey: answerDeliveryKey,
+        taskId: record.taskId,
+        sessionId: agent.session.id,
+        executionStatus,
+        resultText,
+        ...delivery,
+      }
+    })()
+
+    this.clarificationResumptions.set(record.clarificationId, work)
+    try {
+      return await work
+    } finally {
+      if (this.clarificationResumptions.get(record.clarificationId) === work) {
+        this.clarificationResumptions.delete(record.clarificationId)
+      }
+    }
+  }
+
+  /**
+   * Reconcile answered Desktop/CLI clarifications after a runtime restart:
+   * - If the resumed turn never completed before shutdown, re-verify live grants (including
+   *   channel participant and route status) and either resume execution once or suppress if revoked.
+   * - If the resumed turn already completed in durable receipts, never re-execute; only settle
+   *   any remaining pending authorized IM delivery.
+   *
+   * @returns Resolution once startup clarification recovery has settled.
+   */
+  async reconcileOrgClarificationsStartup(): Promise<void> {
+    if (!this.cloudClarificationStore || !this.cloudDeploymentStore) return
+    const answered = this.cloudClarificationStore.listClarifications({ state: 'answered' })
+    for (const record of answered) {
+      const answerDeliveryKey = record.answerDeliveryKey
+      const memberId = record.answeredByMemberId ?? record.askerMemberId
+      if (!answerDeliveryKey || !answerDeliveryKey.startsWith('org-clarify:') || !memberId) continue
+      const receipt = this.receiptStorage.getReceipt(answerDeliveryKey)
+      const task = this.artifactStore?.getTask(record.taskId)
+      if (receipt?.status === 'completed' && task !== undefined && task.executionStatus === 'completed' && task.deliveryStatus !== 'pending') {
+        continue
+      }
+      const resumedRequestId = record.resumedRequestId ?? deterministicPublishedRequestUuid('cloud-clarify', record.clarificationId)
+      try {
+        await this.executeResumedOrgClarification({
+          record,
+          memberId,
+          answerDeliveryKey,
+          resumedRequestId,
+          orgApiCallerConsuming: false,
+        })
+      } catch {
+        // Revoked grants already marked task execution cancelled and delivery suppressed; never block runtime startup.
+      }
+    }
+  }
+
+  /**
    * Answer a pending follow-up clarification from an authenticated Desktop or CLI org member,
-   * verifying live ownership and grants before durably saving the answer and resuming the exact same task/session.
+   * verifying live ownership and channel/route/revision/project grants before durably saving
+   * the answer, safely resuming the exact same task/session across restart or retry, and
+   * settling observable execution and delivery states separately.
    *
    * @param input - Clarification ID, answer text, authenticated member ID, and optional verified person keys.
-   * @returns Updated clarification record and resumed task execution status.
+   * @returns Updated clarification record, resumed task execution status, and settled delivery state.
    */
   async answerPublishedClarificationFromOrg(input: {
     readonly clarificationId: string
     readonly answerText: string
     readonly memberId: string
     readonly personKeys?: readonly string[] | undefined
-  }): Promise<{
-    readonly clarification: CloudClarificationRecord
-    readonly replayed: boolean
-    readonly resumedDeliveryKey: string
-    readonly taskId: string
-    readonly sessionId: string
-    readonly executionStatus: 'admitted' | 'completed' | 'failed' | 'cancelled'
-    readonly resultText: string | null
-  }> {
+  }): Promise<OrgClarificationAnswerOutcome> {
     if (!this.cloudClarificationStore || !this.cloudDeploymentStore) {
       throw new TaskAdmissionError('insufficient-identity', 'Published clarification service is not available')
     }
@@ -932,160 +1503,17 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
       memberId: input.memberId,
       ...(matchingPersonKey !== undefined ? { personKey: matchingPersonKey } : {}),
       verifyLiveGrant: (record) => {
-        const member = this.cloudDeploymentStore?.listActiveOrgMembers().find(m => m.memberId === input.memberId)
-        if (!member || !member.authorizedProjects.includes(record.projectCode)) {
-          return { allowed: false, reason: 'Member no longer has active authorization on this project' }
-        }
-        const revision = this.cloudDeploymentStore?.getRevision(record.revisionId)
-        if (!revision || (revision.revokedAt !== undefined && revision.revokedAt !== null)) {
-          return { allowed: false, reason: 'Pinned revision has been revoked' }
-        }
-        return { allowed: true }
+        const verdict = this.evaluateClarificationLiveGrant(record, input.memberId)
+        return verdict.allowed ? { allowed: true } : { allowed: false, reason: verdict.reason }
       },
     })
-    const originalPin = this.cloudDeploymentStore.getPinnedDelivery(existing.deliveryKey)
-    const pinnedSpec = originalPin ? this.cloudDeploymentStore.resolvePinnedExecution(originalPin) : undefined
-    if (!pinnedSpec) {
-      throw new TaskAdmissionError('revoked', 'Original task revision is no longer available to resume')
-    }
-    if (this.artifactStore !== undefined) {
-      await this.artifactStore.recordTaskClarificationState(existing.taskId, {
-        clarificationStatus: 'answered',
-        pendingClarificationId: null,
-        deliveryKey: answerDeliveryKey,
-        executionStatus: 'admitted',
-      })
-    }
-    if (accepted.replayed) {
-      const priorReceipt = this.receiptStorage.getReceipt(answerDeliveryKey)
-      return {
-        clarification: accepted.record,
-        replayed: true,
-        resumedDeliveryKey: answerDeliveryKey,
-        taskId: existing.taskId,
-        sessionId: existing.sessionId,
-        executionStatus: priorReceipt?.status === 'completed'
-          ? 'completed'
-          : priorReceipt?.status === 'failed'
-            ? 'failed'
-            : priorReceipt?.status === 'cancelled'
-              ? 'cancelled'
-              : 'admitted',
-        resultText: priorReceipt?.resultText ?? null,
-      }
-    }
-    const operatorId = this.config.operatorIds[0]
-    if (operatorId === undefined) {
-      throw new Error('Runtime operator allowlist is empty')
-    }
-    const rawDraftPath = deterministicPublishedDraftPath(
-      this.cloudDeploymentStore.getPublishRoot(),
-      pinnedSpec.revisionId,
-      resumedRequestId,
-    )
-    await mkdir(rawDraftPath, { recursive: true, mode: 0o700 })
-    const draftPath = await realpath(rawDraftPath)
-    const audience: 'private' | 'group' = existing.chatType === 'group' ? 'group' : 'private'
-    const readableSnapshotFiles = resolvePublishedReadableFiles(pinnedSpec, audience)
-    const isTeam = pinnedSpec.manifest.dispatchTarget.kind === 'standing_team'
-    const webReadiness = await this.cloudDeploymentStore.resolveWebReadiness()
-    const effectiveResolution = resolveEffectiveSeatCapabilities({
-      manifestVersion: pinnedSpec.manifest.manifestVersion,
-      sourceKind: pinnedSpec.manifest.sourceKind,
-      seat: pinnedSpec.leadSeat,
-      role: isTeam ? 'team-lead' : 'private',
-      audience,
-      ...(webReadiness !== undefined ? { availableOptionalTools: availableOptionalWebToolsFromReadiness(webReadiness) } : {}),
-      disabledCapabilities: this.cloudDeploymentStore.listDisabledCapabilities(pinnedSpec.manifest.target.id),
-      revisionApprovedAtSeq: pinnedSpec.revision.approvedAtSeq ?? null,
-      ...(webReadiness !== undefined ? { groupWebGrantsSupported: webReadiness.groupWebGrantsSupported } : {}),
+    return this.executeResumedOrgClarification({
+      record: accepted.record,
+      memberId: input.memberId,
+      answerDeliveryKey,
+      resumedRequestId: accepted.record.resumedRequestId ?? resumedRequestId,
+      orgApiCallerConsuming: true,
     })
-    const identity = parseIngressDeliveryKey(existing.deliveryKey)
-    const leadExec: PinnedSessionExecution = {
-      deliveryKey: answerDeliveryKey,
-      taskId: existing.taskId,
-      employeeId: pinnedSpec.manifest.target.id,
-      actorId: existing.askerPersonKey,
-      ownerMemberId: input.memberId,
-      revisionId: pinnedSpec.revisionId,
-      generation: pinnedSpec.generation,
-      projectCode: pinnedSpec.projectCode,
-      role: isTeam ? 'team-lead' : 'private',
-      seatId: pinnedSpec.leadSeat.seatId,
-      modelRoute: {
-        provider: pinnedSpec.leadSeat.modelRoute.provider,
-        model: pinnedSpec.leadSeat.modelRoute.model,
-        ...(pinnedSpec.leadSeat.modelRoute.reasoningEffort !== undefined
-          ? { reasoningEffort: pinnedSpec.leadSeat.modelRoute.reasoningEffort }
-          : {}),
-      },
-      allowedTools: effectiveResolution.effectiveTools,
-      snapshotVersion: pinnedSpec.snapshotVersion,
-      snapshotPath: pinnedSpec.snapshotPath,
-      draftPath,
-      readableSnapshotFiles,
-      audience,
-      audienceScope: pinnedSpec.audienceScope,
-      recipientPolicy: pinnedSpec.recipientPolicy,
-      dmMode: pinnedSpec.dmMode,
-      boundGroupChatId: pinnedSpec.pin.boundGroupChatId ?? pinnedSpec.boundRoute?.chatId ?? null,
-      boundRouteId: pinnedSpec.boundRoute?.routeId ?? null,
-      destination: existing.chatId,
-      identity,
-      approvers: pinnedSpec.approvers,
-      readers: pinnedSpec.readers,
-    }
-    const targetSessionId = SessionId(existing.sessionId)
-    this.pinnedSessions.set(targetSessionId, leadExec)
-    const agent = await this.agentProvider.getOrCreateAgent(
-      `cloud:${pinnedSpec.revisionId}:${existing.deliveryKey}`,
-      operatorId,
-      this.lifetime.signal,
-      targetSessionId,
-      draftPath,
-      leadExec.modelRoute,
-    )
-    this.pinnedSessions.set(agent.session.id, leadExec)
-    const receipt = await this.receiptStorage.recordAdmitting({
-      deliveryKey: answerDeliveryKey,
-      sessionId: agent.session.id,
-      requestId: resumedRequestId,
-      operatorId,
-    })
-    this.activeAgents.set(answerDeliveryKey, agent)
-    const resumedPrompt = [
-      'route:published-clarification-answer',
-      `task:${existing.taskId}`,
-      `clarification:${existing.clarificationId}`,
-      `question:${existing.questionText}`,
-      `verified-answer:${accepted.record.answerText ?? ''}`,
-      'Continue and complete the paused task using the verified answer above.',
-    ].join('\n')
-    agent.followup(createUserMessage({
-      content: [{ type: 'text', text: resumedPrompt }],
-      source: createImPromptSource(brandString<SessionRequestId>(receipt.requestId)),
-    }))
-    const admitted = this.receiptStorage.markAdmitted(answerDeliveryKey)
-    const completion = this.finishDelivery(answerDeliveryKey, agent, admitted)
-    this.completions.set(answerDeliveryKey, completion)
-    await admitted
-    await completion
-    const finalReceipt = this.receiptStorage.getReceipt(answerDeliveryKey)
-    return {
-      clarification: accepted.record,
-      replayed: false,
-      resumedDeliveryKey: answerDeliveryKey,
-      taskId: existing.taskId,
-      sessionId: agent.session.id,
-      executionStatus: finalReceipt?.status === 'completed'
-        ? 'completed'
-        : finalReceipt?.status === 'failed'
-          ? 'failed'
-          : finalReceipt?.status === 'cancelled'
-            ? 'cancelled'
-            : 'admitted',
-      resultText: finalReceipt?.resultText ?? null,
-    }
   }
 
   /**

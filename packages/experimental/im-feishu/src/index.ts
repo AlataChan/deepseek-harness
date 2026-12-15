@@ -109,6 +109,8 @@ export {
 export {
   TenantRuntimeService,
   type AgentSessionProvider,
+  type CloudClarificationDeliverySender,
+  type OrgClarificationAnswerOutcome,
   type TenantRuntimeConfig,
   type ChecklistFlowRuntimeHooks,
   type PinnedSessionExecution,

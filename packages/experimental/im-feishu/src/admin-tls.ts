@@ -496,6 +496,9 @@ export interface ResidentAdminPhaseCHandlers {
     readonly sessionId: string
     readonly executionStatus: 'admitted' | 'completed' | 'failed' | 'cancelled'
     readonly resultText: string | null
+    readonly deliveryStatus?: 'pending' | 'sent' | 'unknown' | 'suppressed' | undefined
+    readonly deliveryReceiptKind?: 'none' | 'platform_message_id' | 'platform_accepted' | 'recipient_confirmed' | undefined
+    readonly deliveryDestination?: string | null | undefined
   }>
   readonly listSchedules?: (
     device: AuthenticatedOrgDevice,

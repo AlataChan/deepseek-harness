@@ -1099,6 +1099,46 @@ export class TenantReceiptStorage {
   }
 
   /**
+   * Replace an incomplete (`admitting`, `admitted`, `failed`, or `cancelled`) receipt under
+   * the same canonical `deliveryKey` with a fresh `admitting` attempt request ID for safe
+   * post-crash resumption. Never overwrites an already-completed receipt.
+   *
+   * @param params - Canonical deliveryKey, sessionId, fresh attempt requestId, and operatorId.
+   * @returns Either the preserved completed receipt or the newly stored `admitting` receipt.
+   */
+  async reAdmitIncomplete(params: {
+    readonly deliveryKey: string
+    readonly sessionId: string
+    readonly requestId: string
+    readonly operatorId: string
+    readonly executionMode?: 'agent' | 'checklist_flow' | undefined
+  }): Promise<{ readonly receipt: TenantReceiptRecord; readonly alreadyCompleted: boolean }> {
+    const inFlight = this.inFlightReceipts.get(params.deliveryKey)
+    if (inFlight) {
+      await inFlight
+    }
+    const existing = this.receiptsTable.get(params.deliveryKey)
+    if (existing?.status === 'completed') {
+      return { receipt: existing, alreadyCompleted: true }
+    }
+    const now = new Date().toISOString()
+    const nextRecord: TenantReceiptRecord = {
+      deliveryKey: params.deliveryKey,
+      sessionId: params.sessionId,
+      requestId: params.requestId,
+      operatorId: params.operatorId,
+      ...(params.executionMode !== undefined ? { executionMode: params.executionMode } : {}),
+      status: 'admitting',
+      createdAt: existing?.createdAt ?? now,
+      updatedAt: now,
+      resultText: null,
+      error: null,
+    }
+    await this.receiptsTable.put(params.deliveryKey, nextRecord)
+    return { receipt: nextRecord, alreadyCompleted: false }
+  }
+
+  /**
    * Close the underlying domain handle.
    *
    * @returns Resolution when closed.
