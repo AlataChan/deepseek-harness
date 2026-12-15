@@ -147,8 +147,12 @@ export interface WebCapabilityReadiness {
 export interface WebSearchDispatchContext {
   /** Selected registered provider id that will execute when `next()` runs. */
   readonly providerId: string
-  /** Normalized search request. */
-  readonly request: WebSearchRequest
+  /**
+   * Search request passed to the selected provider when `next()` runs.
+   * Waterfall listeners may replace this reference with a canonicalized or
+   * narrowed copy before calling `next()`.
+   */
+  request: WebSearchRequest
   /** Optional caller cancellation signal. */
   readonly signal?: AbortSignal | undefined
 }
@@ -157,8 +161,12 @@ export interface WebSearchDispatchContext {
 export interface WebFetchDispatchContext {
   /** Selected registered provider id that will execute when `next()` runs. */
   readonly providerId: string
-  /** Normalized fetch request. */
-  readonly request: WebFetchRequest
+  /**
+   * Fetch request passed to the selected provider when `next()` runs.
+   * Waterfall listeners may replace this reference with a canonicalized or
+   * narrowed copy before calling `next()`.
+   */
+  request: WebFetchRequest
   /** Optional caller cancellation signal. */
   readonly signal?: AbortSignal | undefined
 }

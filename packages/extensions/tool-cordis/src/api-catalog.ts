@@ -12688,7 +12688,7 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   },
   {
     name: 'WebFetchDispatchContext',
-    declaration: 'export interface WebFetchDispatchContext {\n    readonly providerId: string;\n    readonly request: WebFetchRequest;\n    readonly signal?: AbortSignal | undefined;\n}',
+    declaration: 'export interface WebFetchDispatchContext {\n    readonly providerId: string;\n    request: WebFetchRequest;\n    readonly signal?: AbortSignal | undefined;\n}',
   },
   {
     name: 'WebFetchProvider',
@@ -12768,7 +12768,7 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   },
   {
     name: 'WebSearchDispatchContext',
-    declaration: 'export interface WebSearchDispatchContext {\n    readonly providerId: string;\n    readonly request: WebSearchRequest;\n    readonly signal?: AbortSignal | undefined;\n}',
+    declaration: 'export interface WebSearchDispatchContext {\n    readonly providerId: string;\n    request: WebSearchRequest;\n    readonly signal?: AbortSignal | undefined;\n}',
   },
   {
     name: 'WebSearchProvider',

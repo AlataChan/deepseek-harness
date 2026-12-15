@@ -81,7 +81,7 @@ const page = await ctx.web.fetch({ url: 'https://example.com' })
 
 调用 `ctx.web.inspectSearchReadiness()` 或 `ctx.web.inspectFetchReadiness()` 可在不发起网络请求的情况下检查所选提供方的注册状态、本地配置与已解析凭证是否存在。返回的 `WebCapabilityReadiness` 对象仅在恰好唯一选中一个提供方、配置有效且所需凭证就绪时报告 `ready: true`，否则返回封闭的 `WebReadinessIssueCode`（包括 `WEB_PROVIDER_CREDENTIAL_MISSING`）。
 
-在所选提供方运行前，`search()` 会分发 `'web/search'` Cordis waterfall 事件，`fetch()` 会分发 `'web/fetch'`。监听器收到已解析的提供方 id、请求和可选 `AbortSignal`，必须调用 `next()` 以执行提供方，或通过抛出错误／直接返回来拦截或替换执行。
+在所选提供方运行前，`search()` 会分发 `'web/search'` Cordis waterfall 事件，`fetch()` 会分发 `'web/fetch'`。监听器收到已解析的提供方 id、请求和可选 `AbortSignal`，可在调用 `next()` 前将 `dispatch.request` 替换为规范化或收窄后的副本，且必须调用 `next()` 以执行提供方，或通过抛出错误／直接返回来拦截或替换执行。
 
 ### 失败与恢复
 

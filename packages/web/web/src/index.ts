@@ -207,7 +207,7 @@ export class WebRuntime extends Service {
       dispatch,
       () => provider.search(dispatch.request, dispatch.signal),
     )
-    return capSources(result, request.maxResults)
+    return capSources(result, effectiveMaxResults(request.maxResults, dispatch.request.maxResults))
   }
 
   /**
@@ -394,6 +394,16 @@ function resolveProvider<P extends ResolvableProvider>(selection: Selection<P>):
     throw new WebError(`multiple usable web providers are registered (${ids}); configure one explicitly`, 'WEB_PROVIDER_AMBIGUOUS')
   }
   return single
+}
+
+/** Return the stricter defined source bound across the caller and dispatched requests. */
+function effectiveMaxResults(
+  requested: number | undefined,
+  dispatched: number | undefined,
+): number | undefined {
+  if (requested === undefined) return dispatched
+  if (dispatched === undefined) return requested
+  return Math.min(requested, dispatched)
 }
 
 /** Enforce `maxResults` on a search result: truncate `sources[]` and flag it. */

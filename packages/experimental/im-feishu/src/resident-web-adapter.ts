@@ -255,6 +255,10 @@ export function installResidentWebAdapter(
       })
       throw new WebError(permitCheck.reason, 'WEB_PERMIT_DENIED')
     }
+    dispatch.request = {
+      query: permitCheck.canonicalArgument,
+      ...(dispatch.request.maxResults !== undefined ? { maxResults: dispatch.request.maxResults } : {}),
+    }
     const authInput = buildAuthorizationInput(pinned, 'web_search', options.hasStaticTaskAuthorityGrant)
     const reservation = await store.reserveWebDispatch(authInput)
     if (!reservation.allowed) {
@@ -339,6 +343,9 @@ export function installResidentWebAdapter(
         destination: pinned.destination,
       })
       throw new WebError(permitCheck.reason, 'WEB_PERMIT_DENIED')
+    }
+    dispatch.request = {
+      url: permitCheck.canonicalArgument,
     }
     const authInput = buildAuthorizationInput(pinned, 'web_fetch', options.hasStaticTaskAuthorityGrant)
     const reservation = await store.reserveWebDispatch(authInput)

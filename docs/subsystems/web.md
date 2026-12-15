@@ -182,15 +182,19 @@ interface WebCapabilityReadiness {
 
 ## Dispatch interception
 
-After provider selection succeeds, `search()` dispatches the `'web/search'` waterfall event and `fetch()` dispatches `'web/fetch'` before invoking the selected provider. Listeners receive the resolved `providerId`, normalized request, and optional `AbortSignal`, and must call `next()` to run the provider or throw or return to gate or replace execution.
+After provider selection succeeds, `search()` dispatches the `'web/search'` waterfall event and `fetch()` dispatches `'web/fetch'` before invoking the selected provider. Listeners receive the resolved `providerId`, request, and optional `AbortSignal`, may replace `dispatch.request` with a canonicalized or narrowed copy before delegating, and must call `next()` to run the provider or throw or return to gate or replace execution.
 
 ```ts type-equiv
 /** Search dispatch payload observed by `web/search` waterfall listeners. */
 interface WebSearchDispatchContext {
   /** Selected registered provider id that will execute when `next()` runs. */
   readonly providerId: string
-  /** Normalized search request. */
-  readonly request: WebSearchRequest
+  /**
+   * Search request passed to the selected provider when `next()` runs.
+   * Waterfall listeners may replace this reference with a canonicalized or
+   * narrowed copy before calling `next()`.
+   */
+  request: WebSearchRequest
   /** Optional caller cancellation signal. */
   readonly signal?: AbortSignal | undefined
 }
@@ -201,8 +205,12 @@ interface WebSearchDispatchContext {
 interface WebFetchDispatchContext {
   /** Selected registered provider id that will execute when `next()` runs. */
   readonly providerId: string
-  /** Normalized fetch request. */
-  readonly request: WebFetchRequest
+  /**
+   * Fetch request passed to the selected provider when `next()` runs.
+   * Waterfall listeners may replace this reference with a canonicalized or
+   * narrowed copy before calling `next()`.
+   */
+  request: WebFetchRequest
   /** Optional caller cancellation signal. */
   readonly signal?: AbortSignal | undefined
 }

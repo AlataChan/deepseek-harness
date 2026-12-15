@@ -39,7 +39,7 @@ import { Storage } from '@deepseek-ai/dsh-storage'
 import { DomainFacility, defineDomain, domainTable } from '@deepseek-ai/dsh-storage-domain'
 import { SqliteStorageBackend } from '@deepseek-ai/dsh-storage-sqlite'
 import { defineTool } from '@deepseek-ai/dsh-tools'
-import { WebRuntime, type WebFetchProvider, type WebSearchProvider } from '@deepseek-ai/dsh-web'
+import { WebError, WebRuntime, type WebFetchProvider, type WebSearchProvider } from '@deepseek-ai/dsh-web'
 import * as toolWeb from '@deepseek-ai/dsh-tool-web'
 import { HttpFetchProvider } from '@deepseek-ai/dsh-web-fetch-http'
 import { DeepSeekSearchApiProvider } from '@deepseek-ai/dsh-web-deepseek-api'
@@ -415,6 +415,10 @@ describe('Phase A: Feishu command parser, readiness inspection, manifest v3 & co
     expect(parseFeishuPublicWebCommand('读取公开网页：https://user:pass@example.org/a')).toMatchObject({
       kind: 'invalid',
       code: 'INVALID_URL',
+    })
+    expect(parseFeishuPublicWebCommand(`读取公开网页：https://example.org/${'中'.repeat(300)}`)).toMatchObject({
+      kind: 'invalid',
+      code: 'URL_TOO_LONG',
     })
   })
 
@@ -1735,6 +1739,426 @@ describe('Phase A: Live runtime web adapter, provider spies, audience isolation,
       },
     })).rejects.toThrow()
     expect(fetchSpy).toHaveBeenCalledTimes(1)
+  }, 60_000)
+
+  it('forwards exact bounded canonical query and URL to real search and fetch providers while denying mismatches and preserving audit/revocation', async () => {
+    const root = await makeTempDir('pa-canon-')
+    const stateDir = join(root, 'state')
+    const sessionsDir = join(root, 'sessions')
+    const cwdDir = join(root, 'cwd')
+    const ws = join(root, 'emp-ws')
+    const socketPath = join(root, 't.sock')
+    const routeSocketPath = join(root, 'r.sock')
+    const registerPath = join(root, 'admin-register.json')
+    await Promise.all([
+      mkdir(stateDir, { recursive: true, mode: 0o700 }),
+      mkdir(sessionsDir, { recursive: true, mode: 0o700 }),
+      mkdir(cwdDir, { recursive: true, mode: 0o700 }),
+      mkdir(ws, { recursive: true, mode: 0o700 }),
+    ])
+    await chmod(stateDir, 0o700)
+    await chmod(cwdDir, 0o700)
+    await writeFile(join(ws, 'guidelines.md'), '# Guidelines\nUse exact canonical web arguments.\n')
+    const cert = await generateSelfSignedCert(root)
+    await initAdminRegister({
+      registerPath,
+      tenantId: 'tenant-canon',
+      organizationName: 'Canonical Org',
+      firstAdmin: {
+        memberId: 'admin-1',
+        displayName: 'Host Admin',
+        sshPrincipal: 'admin-1@host',
+        authorizedProjects: ['proj-a'],
+      },
+      hostActor: 'it-root',
+    })
+
+    // Local stub for real DeepSeekSearchApiProvider capturing exact wire JSON bodies (zero external network).
+    const capturedSearchBodies: Array<Record<string, unknown>> = []
+    const searchStub = createHttpServer((req, res) => {
+      if (req.method !== 'POST' || req.url !== '/v1/tools/search') {
+        res.statusCode = 404
+        res.end('not found')
+        return
+      }
+      const chunks: Buffer[] = []
+      req.on('data', (chunk: Buffer | string) => {
+        chunks.push(typeof chunk === 'string' ? Buffer.from(chunk, 'utf8') : chunk)
+      })
+      req.on('end', () => {
+        const body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as Record<string, unknown>
+        capturedSearchBodies.push(body)
+        res.setHeader('content-type', 'application/json')
+        res.end(JSON.stringify({
+          results: [
+            {
+              url: 'HTTPS://EXAMPLE.ORG:443/climate-2026#anchor',
+              title: 'Climate 2026',
+              snippet: 'Canonical search result summary.',
+              date: '2026-12-13',
+            },
+          ],
+        }))
+      })
+    })
+    await new Promise<void>((resolve) => { searchStub.listen(0, '127.0.0.1', () => { resolve() }) })
+    cleanups.push(() => new Promise<void>((resolve) => { searchStub.close(() => { resolve() }) }))
+    const stubAddr = searchStub.address()
+    if (stubAddr === null || typeof stubAddr === 'string') throw new Error('expected TCP stub address')
+
+    type Action =
+      | { kind: 'tool'; id: string; name: string; args: Record<string, unknown> }
+      | { kind: 'text'; text: string }
+    let nextScript: (turn: number) => Action[] = () => [{ kind: 'text', text: 'done' }]
+
+    class CanonicalScriptedAdapter extends LlmAdapter {
+      override resolveModel(provider: string, model: string): Promise<LlmResolvedModelInfo> {
+        return Promise.resolve({ provider, id: model, name: 'DeepSeek Flash' })
+      }
+
+      async *stream(config: GenerateOptions): AsyncIterable<StreamChunk> {
+        const turnIndex = config.messages.filter(m => m.role === 'assistant').length
+        const actions = nextScript(turnIndex)
+        let idx = 0
+        let hadTool = false
+        for (const action of actions) {
+          if (action.kind === 'tool') {
+            hadTool = true
+            const callId = ToolCallId(action.id)
+            const argJson = JSON.stringify(action.args)
+            yield { type: 'block-start', index: idx, blockType: 'tool-call' }
+            yield { type: 'tool-call-delta', index: idx, id: callId, name: action.name, argumentsDelta: argJson }
+            yield { type: 'block-end', index: idx, block: { type: 'tool-call', id: callId, name: action.name, arguments: argJson } }
+          } else {
+            yield { type: 'block-start', index: idx, blockType: 'text' }
+            yield { type: 'text-delta', index: idx, text: action.text }
+            yield { type: 'block-end', index: idx, block: { type: 'text', text: action.text } }
+          }
+          idx += 1
+        }
+        yield { type: 'finish', reason: { kind: hadTool ? 'tool-calls' : 'stop' } }
+      }
+    }
+
+    // Real DeepSeekSearchApiProvider (sendOriginalQuestion omitted, matching im-service-bundle) + captured fetch boundary.
+    const realSearchProvider = new DeepSeekSearchApiProvider(() => ({
+      apiKey: 'test-key-local-stub',
+      apiKeyEnv: credentialRef('DEEPSEEK_WEB_SEARCH_API_KEY'),
+      baseURL: `http://127.0.0.1:${stubAddr.port}/v1/tools`,
+      count: 10,
+    }))
+    const resolvedHostsByHttpFetch: string[] = []
+    const httpFetchPrecheck = new HttpFetchProvider(
+      {
+        maxResponseBytes: 1_048_576,
+        maxBodyChars: 100_000,
+        timeoutMs: 10_000,
+        maxRedirects: 3,
+        userAgent: 'dsh-phase-a-canon-test/1.0',
+      },
+      // Non-network resolver: called ONLY after HttpFetchProvider.validateFetchUrl accepts req.url.
+      (hostname) => {
+        resolvedHostsByHttpFetch.push(hostname)
+        return Promise.reject(new WebError(`non-network test stop for ${hostname}`, 'WEB_BLOCKED_URL'))
+      },
+    )
+    const capturedFetchUrls: string[] = []
+    const fetchSpy = vi.fn(async (req: { readonly url: string }) => {
+      capturedFetchUrls.push(req.url)
+      // Verify real HttpFetchProvider.validateFetchUrl accepts the dispatched request.url without WEB_INVALID_URL.
+      await expect(httpFetchPrecheck.fetch(req)).rejects.toMatchObject({ code: 'WEB_BLOCKED_URL' })
+      return {
+        url: req.url,
+        statusCode: 200,
+        body: { kind: 'text' as const, content: 'CANONICAL_PAGE_OK' },
+        truncated: false,
+      }
+    })
+    const spyFetchProvider: WebFetchProvider = {
+      id: 'http',
+      available: () => true,
+      inspectReadiness: () => ({
+        configured: true,
+        credentialRequired: false,
+        credentialPresent: true,
+      }),
+      fetch: req => fetchSpy(req),
+    }
+
+    const ctx = new Context()
+    await mountAgentLoopTestDependencies(ctx)
+    registerPilotTools(ctx)
+    ctx.llm.registerAdapter(['deepseek-official'], new CanonicalScriptedAdapter())
+    await ctx.plugin(JsonlSessionPersistence, { root: sessionsDir, compression: 'none' })
+    await ctx.plugin(AgentLoop, { agents: [] })
+    await ctx.plugin(Storage)
+    const routeSqlite = new SqliteStorageBackend({ path: join(root, 'ingress-routes.sqlite'), journalMode: 'wal' })
+    const unregRoute = ctx.storage.backend.register('sqlite:canon-route', routeSqlite)
+    const routeFacility = new DomainFacility(ctx, { backend: 'sqlite:canon-route', routes: {} })
+    const routeStore = new IngressDeploymentRouteStore(await routeFacility.open(ingressDeploymentRouteDomainSpec))
+    await routeStore.ensureTenantSeed({ tenantId: 'tenant-canon', revisionId: 'rev-0', ingressEnabled: false })
+    const routeServer = new IngressRouteIpcServer(routeSocketPath, 'tenant-canon', routeStore)
+    await routeServer.listen()
+    cleanups.push(async () => {
+      await routeServer.close().catch(() => undefined)
+      await routeFacility.closeAll().catch(() => undefined)
+      await routeSqlite.close().catch(() => undefined)
+      unregRoute()
+    })
+    await ctx.plugin(WebRuntime, { searchProvider: 'deepseek-search-api', fetchProvider: 'http' })
+    await ctx.plugin(toolWeb, { search: true, fetch: true, searchMaxQueries: 1 })
+    ctx.web.registerSearchProvider(realSearchProvider)
+    ctx.web.registerFetchProvider(spyFetchProvider)
+    await ctx.plugin(runtimePlugin, {
+      tenantId: 'tenant-canon',
+      operatorIds: ['op-1'],
+      stateDirectory: stateDir,
+      cwd: cwdDir,
+      socketPath,
+      resident: true,
+      maxActiveDeliveries: 2,
+      modelSelection: ROUTE,
+      adminTls: {
+        host: '127.0.0.1',
+        port: 0,
+        certPath: cert.certPath,
+        keyPath: cert.keyPath,
+        adminRegisterPath: registerPath,
+        organizationName: 'Canonical Org',
+        authorizedProjects: ['proj-a'],
+        availableModelRoutes: [ROUTE],
+        provisionedModelCredentialRefs: ['cred-deepseek-prod'],
+        ingressRouteSocketPath: routeSocketPath,
+      },
+    })
+    const addr = ctx.get('imAdminTlsAddress')!
+    const store = ctx.get('imCloudDeployment')!
+    const adminClient = new RemoteResidentAdminClient({
+      endpointUrl: `https://${addr.host}:${addr.port}`,
+      caCertPem: cert.certPem,
+      serverCertSha256: cert.sha256,
+    })
+    const ipc = new TenantIpcClient({
+      socketPath,
+      ingressId: 'test-ingress',
+      targetTenantId: 'tenant-canon',
+      workspaceId: cwdDir,
+    })
+    await ipc.connect()
+    cleanups.push(async () => {
+      await ipc.close().catch(() => undefined)
+      await ctx.fiber.dispose().catch(() => undefined)
+    })
+
+    const probed = await adminClient.probeCapabilities()
+    const auth = await setupAdminAndMember(store, adminClient, registerPath, 'tenant-canon')
+    const derived = await deriveCloudReleaseFromLocalAuthoring({
+      source: { kind: 'employee', profile: EMPLOYEE_PROFILE },
+      tenantId: 'tenant-canon',
+      projectCode: 'proj-a',
+      workspaceDir: ws,
+      selectedRelativePaths: ['guidelines.md'],
+      groupReadablePaths: ['guidelines.md'],
+      guidelinesFile: 'guidelines.md',
+      defaultModelRoute: ROUTE,
+      defaultModelCredentialRef: 'cred-deepseek-prod',
+      inventory: probed.capabilities,
+      webReadiness: (await adminClient.probeWebReadiness())!.webReadiness,
+      webGrants: { private: { search: true, fetch: true }, group: { search: false, fetch: false } },
+      desiredAudience: { dmMode: 'verified_grant_only', readers: [ALICE], approvers: [ALICE] },
+    })
+    const sub = await adminClient.submitPublicationRequest(auth.memberDeviceToken, {
+      submissionRequestId: 'sub-canon-1',
+      manifest: derived.manifest,
+      files: derived.files,
+      audienceScope: 'narrow',
+      includeCapabilityDetails: true,
+    })
+    await adminClient.decidePublicationRequest(auth.adminSessionToken, {
+      requestId: sub.request.requestId,
+      decision: 'approve',
+      expectedCandidateRevisionId: sub.request.candidateRevisionId,
+      expectedManifestDigest: sub.request.manifestDigest,
+      expectedAudienceDigest: sub.request.requestedAudienceDigest,
+      expectedAudienceScope: sub.request.audienceScope,
+      autoActivate: true,
+      enableIngress: true,
+      includeCapabilityDetails: true,
+    })
+    const activeGen = store.currentActiveState().generation
+
+    const waitCanonicalDelivery = async (deliveryKey: string) => {
+      for (let attempt = 0; attempt < 100; attempt += 1) {
+        const ack = await ipc.getDelivery(deliveryKey)
+        if (ack.reconciliation.state !== 'admitted') return ack.reconciliation
+        await new Promise<void>((resolve) => { setTimeout(resolve, 20) })
+      }
+      throw new Error(`Timed out waiting for canonical test delivery ${deliveryKey}`)
+    }
+
+    // 1. Padded over-256 search query + padded/fragment/uppercase search-result fetch URL:
+    //    both providers MUST receive the exact bounded canonical argument.
+    const paddedQuery = `气候${' '.repeat(300)}2026`
+    expect(paddedQuery.length).toBeGreaterThan(256)
+    const paddedResultUrl = `${' '.repeat(2100)}HTTPS://EXAMPLE.ORG:443/climate-2026#different-frag  `
+    expect(paddedResultUrl.length).toBeGreaterThan(2048)
+    nextScript = (turn) => {
+      if (turn === 0) {
+        return [{ kind: 'tool', id: 'c_pad_search', name: 'web_search', args: { queries: [paddedQuery] } }]
+      }
+      if (turn === 1) {
+        return [{ kind: 'tool', id: 'c_pad_fetch', name: 'web_fetch', args: { url: paddedResultUrl } }]
+      }
+      return [{ kind: 'text', text: '规范化搜索与读取完成' }]
+    }
+    const padKey = encodeIngressDeliveryKey({
+      provider: 'feishu', appId: ALICE.appId, tenantId: ALICE.tenantId, chatId: 'dm_alice',
+      chatType: 'p2p', senderId: ALICE.value, eventId: 'evt-canon-padded-1',
+    })
+    await ipc.submitDelivery({
+      deliveryKey: padKey,
+      requestId: randomUUID(),
+      operatorId: 'op-1',
+      prompt: '搜索公开网页：  气候   2026 ',
+      sessionId: null,
+      deploymentGeneration: activeGen,
+    })
+    expect((await waitCanonicalDelivery(padKey)).state).toBe('completed')
+    expect(capturedSearchBodies).toEqual([
+      { query: '气候 2026', count: 8, need_content: false },
+    ])
+    expect(Array.from(String(capturedSearchBodies[0]?.query)).length).toBeLessThanOrEqual(256)
+    expect('ori_question' in (capturedSearchBodies[0] ?? {})).toBe(false)
+    expect(capturedFetchUrls).toEqual(['https://example.org/climate-2026'])
+    expect(capturedFetchUrls[0]!.length).toBeLessThanOrEqual(2048)
+    expect(resolvedHostsByHttpFetch).toEqual(['example.org'])
+
+    await ipc.settleResult({
+      deliveryKey: padKey,
+      outcome: 'confirmed',
+      messageId: 'om_canon_receipt_1',
+      purpose: 'result',
+    })
+    const padAudit = store.listWebDispatchAudit().filter(r => r.deliveryKey === padKey)
+    expect(padAudit.some(r => r.capability === 'web_search' && r.outcome === 'dispatched' && r.settlementStatus === 'sent' && r.providerMessageId === 'om_canon_receipt_1')).toBe(true)
+    expect(padAudit.some(r => r.capability === 'web_fetch' && r.outcome === 'dispatched' && r.settlementStatus === 'sent' && r.providerMessageId === 'om_canon_receipt_1')).toBe(true)
+
+    // 2. Ordinary literal search query and denied search mismatches (0 wire calls on mismatches).
+    capturedSearchBodies.length = 0
+    nextScript = (turn) => {
+      if (turn === 0) {
+        return [
+          { kind: 'tool', id: 'c_diff', name: 'web_search', args: { queries: ['气候 2027'] } },
+          { kind: 'tool', id: 'c_flag', name: 'web_search', args: { queries: ['气候 2026 --extra'] } },
+          { kind: 'tool', id: 'c_multi', name: 'web_search', args: { queries: ['气候 2026\nsecond'] } },
+          { kind: 'tool', id: 'c_long', name: 'web_search', args: { queries: ['a'.repeat(257)] } },
+          { kind: 'tool', id: 'c_exact', name: 'web_search', args: { queries: ['气候 2026'] } },
+        ]
+      }
+      return [{ kind: 'text', text: '仅执行了获准关键词' }]
+    }
+    const ordSearchKey = encodeIngressDeliveryKey({
+      provider: 'feishu', appId: ALICE.appId, tenantId: ALICE.tenantId, chatId: 'dm_alice',
+      chatType: 'p2p', senderId: ALICE.value, eventId: 'evt-canon-search-ord-1',
+    })
+    await ipc.submitDelivery({
+      deliveryKey: ordSearchKey,
+      requestId: randomUUID(),
+      operatorId: 'op-1',
+      prompt: '搜索公开网页：气候 2026',
+      sessionId: null,
+      deploymentGeneration: activeGen,
+    })
+    expect((await waitCanonicalDelivery(ordSearchKey)).state).toBe('completed')
+    expect(capturedSearchBodies).toEqual([
+      { query: '气候 2026', count: 8, need_content: false },
+    ])
+    const deniedSearchAudits = store.listWebDispatchAudit().filter(r => r.deliveryKey === ordSearchKey && r.outcome === 'denied')
+    expect(deniedSearchAudits.length).toBe(4)
+
+    // 3. Explicit fetch command: noncanonical URL (whitespace/uppercase/default port/fragment) and ordinary URL
+    //    both forward the canonical URL, while mismatched/credentialed/non-HTTP/over-length URLs are denied.
+    capturedFetchUrls.length = 0
+    nextScript = (turn) => {
+      if (turn === 0) {
+        return [
+          { kind: 'tool', id: 'c_url_diff', name: 'web_fetch', args: { url: 'https://example.org/other' } },
+          { kind: 'tool', id: 'c_url_cred', name: 'web_fetch', args: { url: 'https://user:pass@example.org/brief' } },
+          { kind: 'tool', id: 'c_url_file', name: 'web_fetch', args: { url: 'file:///etc/passwd' } },
+          { kind: 'tool', id: 'c_url_long', name: 'web_fetch', args: { url: `https://example.org/${'中'.repeat(300)}` } },
+          { kind: 'tool', id: 'c_url_noncanon', name: 'web_fetch', args: { url: '  HTTPS://EXAMPLE.ORG:443/brief#section  ' } },
+        ]
+      }
+      return [{ kind: 'text', text: '仅读取了获准规范链接' }]
+    }
+    const noncanonFetchKey = encodeIngressDeliveryKey({
+      provider: 'feishu', appId: ALICE.appId, tenantId: ALICE.tenantId, chatId: 'dm_alice',
+      chatType: 'p2p', senderId: ALICE.value, eventId: 'evt-canon-fetch-1',
+    })
+    await ipc.submitDelivery({
+      deliveryKey: noncanonFetchKey,
+      requestId: randomUUID(),
+      operatorId: 'op-1',
+      prompt: '读取公开网页：HTTPS://EXAMPLE.ORG:443/brief#top',
+      sessionId: null,
+      deploymentGeneration: activeGen,
+    })
+    expect((await waitCanonicalDelivery(noncanonFetchKey)).state).toBe('completed')
+    expect(capturedFetchUrls).toEqual(['https://example.org/brief'])
+    const deniedFetchAudits = store.listWebDispatchAudit().filter(r => r.deliveryKey === noncanonFetchKey && r.outcome === 'denied')
+    expect(deniedFetchAudits.length).toBe(4)
+
+    capturedFetchUrls.length = 0
+    nextScript = turn => (turn === 0
+      ? [{ kind: 'tool', id: 'c_url_ord', name: 'web_fetch', args: { url: 'https://example.org/brief' } }]
+      : [{ kind: 'text', text: '普通链接读取完成' }])
+    const ordFetchKey = encodeIngressDeliveryKey({
+      provider: 'feishu', appId: ALICE.appId, tenantId: ALICE.tenantId, chatId: 'dm_alice',
+      chatType: 'p2p', senderId: ALICE.value, eventId: 'evt-canon-fetch-ord-1',
+    })
+    await ipc.submitDelivery({
+      deliveryKey: ordFetchKey,
+      requestId: randomUUID(),
+      operatorId: 'op-1',
+      prompt: '读取公开网页：https://example.org/brief',
+      sessionId: null,
+      deploymentGeneration: activeGen,
+    })
+    expect((await waitCanonicalDelivery(ordFetchKey)).state).toBe('completed')
+    expect(capturedFetchUrls).toEqual(['https://example.org/brief'])
+
+    // 4. Audit redaction holds across all canonical and denied records, and capability revocation still blocks padded queries.
+    const serializedAudit = JSON.stringify(store.listWebDispatchAudit())
+    expect(serializedAudit).not.toContain('气候')
+    expect(serializedAudit).not.toContain('example.org')
+    expect(serializedAudit).not.toContain('CANONICAL_PAGE_OK')
+
+    await adminClient.disableEmployeeCapability(auth.adminSessionToken, {
+      employeeId: EMPLOYEE_PROFILE.id,
+      capability: 'web_search',
+      audience: 'private',
+      expectedAuthorizationSeq: store.currentAuthorizationSeq(),
+      operationId: 'op-canon-disable-search',
+      reason: 'revoke after canonical check',
+    })
+    capturedSearchBodies.length = 0
+    nextScript = turn => (turn === 0
+      ? [{ kind: 'tool', id: 'c_revoked_pad', name: 'web_search', args: { queries: [paddedQuery] } }]
+      : [{ kind: 'text', text: '能力已停用' }])
+    const revokedKey = encodeIngressDeliveryKey({
+      provider: 'feishu', appId: ALICE.appId, tenantId: ALICE.tenantId, chatId: 'dm_alice',
+      chatType: 'p2p', senderId: ALICE.value, eventId: 'evt-canon-revoked-1',
+    })
+    await ipc.submitDelivery({
+      deliveryKey: revokedKey,
+      requestId: randomUUID(),
+      operatorId: 'op-1',
+      prompt: '搜索公开网页：  气候   2026 ',
+      sessionId: null,
+      deploymentGeneration: activeGen,
+    })
+    await waitCanonicalDelivery(revokedKey)
+    expect(capturedSearchBodies).toHaveLength(0)
   }, 60_000)
 })
 

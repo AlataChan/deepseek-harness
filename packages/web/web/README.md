@@ -81,7 +81,7 @@ A provider's availability is a cheap local check — for example whether its API
 
 Call `ctx.web.inspectSearchReadiness()` or `ctx.web.inspectFetchReadiness()` to check the selected provider's registration, local configuration, and resolved credential presence without making network calls. The returned `WebCapabilityReadiness` object reports `ready: true` only when one provider is unambiguously selected, configured, and has any required credential, and otherwise returns a closed `WebReadinessIssueCode` (including `WEB_PROVIDER_CREDENTIAL_MISSING`).
 
-Before a selected provider runs, `search()` dispatches the `'web/search'` Cordis waterfall event and `fetch()` dispatches `'web/fetch'`. Listeners receive the resolved provider id, request, and optional `AbortSignal`, and must call `next()` to execute the provider or throw/return to gate or replace execution.
+Before a selected provider runs, `search()` dispatches the `'web/search'` Cordis waterfall event and `fetch()` dispatches `'web/fetch'`. Listeners receive the resolved provider id, request, and optional `AbortSignal`, may replace `dispatch.request` with a canonicalized or narrowed copy before calling `next()`, and must call `next()` to execute the provider or throw/return to gate or replace execution.
 
 ### Failures and recovery
 

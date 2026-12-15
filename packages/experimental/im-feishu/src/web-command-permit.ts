@@ -131,6 +131,13 @@ export function canonicalizePublicWebUrl(
     return { ok: false, code: 'INVALID_URL', reason: 'Public web fetch URLs cannot contain embedded credentials' }
   }
   parsed.hash = ''
+  if (parsed.href.length > MAX_PUBLIC_WEB_URL_CHARS) {
+    return {
+      ok: false,
+      code: 'URL_TOO_LONG',
+      reason: `Public web fetch URL exceeds ${MAX_PUBLIC_WEB_URL_CHARS} characters`,
+    }
+  }
   return { ok: true, url: parsed.href }
 }
 

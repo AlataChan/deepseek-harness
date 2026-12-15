@@ -390,4 +390,86 @@ describe('non-network readiness inspection and dispatch waterfall', () => {
       'fetch:f1:https://example.org/blocked',
     ])
   })
+
+  it('forwards waterfall-replaced canonical requests without mutating caller inputs and keeps the stricter maxResults bound', async () => {
+    const { ctx, web } = await mountWeb({ searchProvider: 's1', fetchProvider: 'f1' })
+    const searchSpy = vi.fn(async (request: WebSearchRequest) => searchResult(request.query, {
+      sources: [
+        { url: 'https://example.org/1' },
+        { url: 'https://example.org/2' },
+        { url: 'https://example.org/3' },
+        { url: 'https://example.org/4' },
+      ],
+    }))
+    const fetchSpy = vi.fn(async (request: { readonly url: string }) => fetchResult(request.url))
+    web.registerSearchProvider(makeSearchProvider('s1', true, searchSpy))
+    web.registerFetchProvider({ id: 'f1', available: () => true, fetch: fetchSpy })
+
+    let overrideMaxResults: number | undefined | 'omit'
+    ctx.on('web/search', (dispatch, next) => {
+      const canonical = dispatch.request.query.replace(/\s+/g, ' ').trim()
+      dispatch.request = overrideMaxResults === 'omit'
+        ? { query: canonical }
+        : {
+          query: canonical,
+          ...(overrideMaxResults !== undefined
+            ? { maxResults: overrideMaxResults }
+            : dispatch.request.maxResults !== undefined
+              ? { maxResults: dispatch.request.maxResults }
+              : {}),
+        }
+      return next()
+    })
+    ctx.on('web/fetch', (dispatch, next) => {
+      const parsed = new URL(dispatch.request.url.trim())
+      parsed.hash = ''
+      dispatch.request = { url: parsed.href }
+      return next()
+    })
+
+    // 1. Frozen caller request with padded query and maxResults=3, listener preserves maxResults -> capped at 3.
+    const frozenSearch = Object.freeze({ query: '  climate   2026  ', maxResults: 3 })
+    const preserved = await web.search(frozenSearch)
+    expect(frozenSearch.query).toBe('  climate   2026  ')
+    expect(searchSpy).toHaveBeenLastCalledWith({ query: 'climate 2026', maxResults: 3 })
+    expect(preserved.sources).toHaveLength(3)
+    expect(preserved.truncated).toBe(true)
+
+    // 2. Listener narrows maxResults below caller bound -> stricter bound (2) wins.
+    overrideMaxResults = 2
+    const narrowed = await web.search({ query: '  narrow   bound ', maxResults: 4 })
+    expect(searchSpy).toHaveBeenLastCalledWith({ query: 'narrow bound', maxResults: 2 })
+    expect(narrowed.sources).toHaveLength(2)
+    expect(narrowed.truncated).toBe(true)
+
+    // 3. Listener attempts to widen or drop caller maxResults -> caller bound (2) still enforced.
+    overrideMaxResults = 10
+    const cannotWiden = await web.search({ query: '  keep   caller ', maxResults: 2 })
+    expect(cannotWiden.sources).toHaveLength(2)
+    expect(cannotWiden.truncated).toBe(true)
+
+    overrideMaxResults = 'omit'
+    const cannotDrop = await web.search({ query: '  keep   dropped ', maxResults: 2 })
+    expect(cannotDrop.sources).toHaveLength(2)
+    expect(cannotDrop.truncated).toBe(true)
+
+    // 4. Caller omits maxResults, listener sets maxResults=2 -> listener bound enforced.
+    overrideMaxResults = 2
+    const listenerBound = await web.search({ query: '  listener   cap ' })
+    expect(listenerBound.sources).toHaveLength(2)
+    expect(listenerBound.truncated).toBe(true)
+
+    // 5. Neither sets maxResults -> uncapped.
+    overrideMaxResults = undefined
+    const uncapped = await web.search({ query: '  no   cap ' })
+    expect(uncapped.sources).toHaveLength(4)
+    expect(uncapped.truncated).toBe(false)
+
+    // 6. Frozen caller fetch request with whitespace, uppercase host, default port, and fragment -> canonical URL forwarded.
+    const frozenFetch = Object.freeze({ url: '  HTTPS://EXAMPLE.ORG:443/report#frag  ' })
+    const fetched = await web.fetch(frozenFetch)
+    expect(frozenFetch.url).toBe('  HTTPS://EXAMPLE.ORG:443/report#frag  ')
+    expect(fetchSpy).toHaveBeenCalledWith({ url: 'https://example.org/report' }, undefined)
+    expect(fetched.body.content).toBe('https://example.org/report')
+  })
 })

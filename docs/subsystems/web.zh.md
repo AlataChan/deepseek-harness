@@ -182,15 +182,19 @@ interface WebCapabilityReadiness {
 
 ## 分发拦截
 
-提供方选择成功后，在调用所选提供方之前，`search()` 会分发 `'web/search'` waterfall 事件，`fetch()` 会分发 `'web/fetch'`。监听器收到已解析的 `providerId`、规范化请求和可选 `AbortSignal`，必须调用 `next()` 以运行提供方，或通过抛出错误／直接返回来拦截或替换执行。
+提供方选择成功后，在调用所选提供方之前，`search()` 会分发 `'web/search'` waterfall 事件，`fetch()` 会分发 `'web/fetch'`。监听器收到已解析的 `providerId`、请求和可选 `AbortSignal`，可在委托前将 `dispatch.request` 替换为规范化或收窄后的副本，且必须调用 `next()` 以运行提供方，或通过抛出错误／直接返回来拦截或替换执行。
 
 ```ts type-equiv
 /** Search dispatch payload observed by `web/search` waterfall listeners. */
 interface WebSearchDispatchContext {
   /** Selected registered provider id that will execute when `next()` runs. */
   readonly providerId: string
-  /** Normalized search request. */
-  readonly request: WebSearchRequest
+  /**
+   * Search request passed to the selected provider when `next()` runs.
+   * Waterfall listeners may replace this reference with a canonicalized or
+   * narrowed copy before calling `next()`.
+   */
+  request: WebSearchRequest
   /** Optional caller cancellation signal. */
   readonly signal?: AbortSignal | undefined
 }
@@ -201,8 +205,12 @@ interface WebSearchDispatchContext {
 interface WebFetchDispatchContext {
   /** Selected registered provider id that will execute when `next()` runs. */
   readonly providerId: string
-  /** Normalized fetch request. */
-  readonly request: WebFetchRequest
+  /**
+   * Fetch request passed to the selected provider when `next()` runs.
+   * Waterfall listeners may replace this reference with a canonicalized or
+   * narrowed copy before calling `next()`.
+   */
+  request: WebFetchRequest
   /** Optional caller cancellation signal. */
   readonly signal?: AbortSignal | undefined
 }
