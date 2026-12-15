@@ -700,6 +700,60 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
       )
       await hooks.waitForRosterReady?.(agent.session.id, this.lifetime.signal)
     }
+    if (pinnedSpec.manifest.dispatchTarget.kind === 'flow') {
+      if (!this.checklistFlow) {
+        throw new TaskAdmissionError(
+          'insufficient-identity',
+          'Declarative workflow runner is not available for scheduled flow revision',
+        )
+      }
+      const flowTarget = pinnedSpec.manifest.dispatchTarget
+      if (flowTarget.workflowId !== QINGHE_CHECKLIST_WORKFLOW_ID || flowTarget.workflowVersion !== QINGHE_CHECKLIST_WORKFLOW_VERSION) {
+        throw new TaskAdmissionError(
+          'grant-mismatch',
+          `Unsupported workflow target '${flowTarget.workflowId}@${flowTarget.workflowVersion}'`,
+        )
+      }
+      const runId = deterministicPublishedFlowRunId(input.occurrenceKey)
+      const runOutDir = join(draftPath, 'flow-runs', runId)
+      const receipt = await this.receiptStorage.recordAdmitting({
+        deliveryKey: input.deliveryKey,
+        sessionId: agent.session.id,
+        requestId: input.occurrenceKey,
+        operatorId,
+        executionMode: 'checklist_flow',
+      })
+      await this.receiptStorage.markAdmitted(input.deliveryKey)
+      await this.artifactStore?.recordTaskWorkflowState(input.occurrenceKey, {
+        workflowRunId: runId,
+        workflowStep: 'snapshot_inventory',
+        workflowState: 'running',
+      })
+      const outcome = await this.checklistFlow.runner.start({
+        runId,
+        deliveryKey: input.deliveryKey,
+        taskId: input.occurrenceKey,
+        projectCode: pinnedSpec.projectCode,
+        snapshotVersion: pinnedSpec.snapshotVersion,
+        snapshotPath: pinnedSpec.snapshotPath,
+        guidelinesFile: pinnedSpec.manifest.guidelinesFile,
+        runOutDir,
+        personKey: input.schedule.recipient.personKey,
+        prompt: input.schedule.prompt,
+        agent,
+        promptSource: createImPromptSource(brandString<SessionRequestId>(receipt.requestId)),
+        signal: this.lifetime.signal,
+      })
+      await this.settleFlowOutcome(input.deliveryKey, receipt, outcome)
+      if (outcome.status !== 'completed') {
+        throw new Error(outcome.reason)
+      }
+      return {
+        taskId: input.occurrenceKey,
+        sessionId: agent.session.id,
+        replyText: outcome.finalMarkdown,
+      }
+    }
     const syntheticRequest: SubmitDeliveryRequest = {
       id: input.occurrenceKey,
       type: 'submit_delivery',
@@ -2259,6 +2313,63 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
           })
         }
       }
+      if (pinnedSpec.manifest.dispatchTarget.kind === 'flow') {
+        if (!this.checklistFlow) {
+          throw new TaskAdmissionError(
+            'insufficient-identity',
+            'Declarative workflow runner is not available on this Linux runtime',
+          )
+        }
+        const flowTarget = pinnedSpec.manifest.dispatchTarget
+        if (
+          flowTarget.workflowId !== QINGHE_CHECKLIST_WORKFLOW_ID
+          || flowTarget.workflowVersion !== QINGHE_CHECKLIST_WORKFLOW_VERSION
+        ) {
+          throw new TaskAdmissionError(
+            'grant-mismatch',
+            `Unsupported workflow target '${flowTarget.workflowId}@${flowTarget.workflowVersion}'`,
+          )
+        }
+        const receipt = await this.receiptStorage.recordAdmitting({
+          deliveryKey: request.deliveryKey,
+          sessionId: agent.session.id,
+          requestId: request.requestId,
+          operatorId,
+          executionMode: 'checklist_flow',
+        })
+        this.lifetime.signal.throwIfAborted()
+        this.activeAgents.set(request.deliveryKey, agent)
+        const admitted = this.receiptStorage.markAdmitted(request.deliveryKey)
+        const flowRun = this.runPublishedChecklistFlow({
+          deliveryKey: request.deliveryKey,
+          taskId: pinnedTaskId,
+          agent,
+          pinnedSpec,
+          actorId,
+          draftPath,
+          prompt: request.prompt,
+          clientTimeZone: request.clientTimeZone,
+          receipt,
+          admitted,
+        })
+        this.activeFlows.set(request.deliveryKey, flowRun)
+        this.completions.set(request.deliveryKey, flowRun)
+        void flowRun.finally(() => {
+          if (this.activeFlows.get(request.deliveryKey) === flowRun) this.activeFlows.delete(request.deliveryKey)
+          if (this.completions.get(request.deliveryKey) === flowRun) this.completions.delete(request.deliveryKey)
+        }).catch((error: unknown) => {
+          this.backgroundFailure ??= error instanceof Error ? error : new Error('Published checklist flow failed', { cause: error })
+        })
+        await admitted
+        return {
+          id: request.id,
+          type: 'submit_delivery_ack',
+          deliveryKey: request.deliveryKey,
+          sessionId: agent.session.id,
+          requestId: receipt.requestId,
+          status: 'admitted',
+        }
+      }
       const text = already
         ? request.prompt
         : await buildPublishedPrompt(
@@ -3504,47 +3615,228 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
     }
   }
 
+  private async runPublishedChecklistFlow(input: {
+    readonly deliveryKey: string
+    readonly taskId: string
+    readonly agent: Agent
+    readonly pinnedSpec: PinnedManifestExecution
+    readonly actorId: string
+    readonly draftPath: string
+    readonly prompt: string
+    readonly clientTimeZone: string | undefined
+    readonly receipt: TenantReceiptRecord
+    readonly admitted: Promise<TenantReceiptRecord>
+  }): Promise<void> {
+    try {
+      await input.admitted
+      if (!this.checklistFlow) throw new Error('Checklist flow hooks are not configured')
+      await this.checklistFlow.crashObserver?.onAfterReceiptAdmittedBeforeRunPin?.({
+        deliveryKey: input.deliveryKey,
+        taskId: input.taskId,
+        sessionId: input.agent.session.id,
+      })
+      const runId = deterministicPublishedFlowRunId(input.taskId)
+      const runOutDir = join(input.draftPath, 'flow-runs', runId)
+      await this.artifactStore?.recordTaskWorkflowState(input.taskId, {
+        workflowRunId: runId,
+        workflowStep: 'snapshot_inventory',
+        workflowState: 'running',
+      })
+      const outcome = await this.checklistFlow.runner.start({
+        runId,
+        deliveryKey: input.deliveryKey,
+        taskId: input.taskId,
+        projectCode: input.pinnedSpec.projectCode,
+        snapshotVersion: input.pinnedSpec.snapshotVersion,
+        snapshotPath: input.pinnedSpec.snapshotPath,
+        guidelinesFile: input.pinnedSpec.manifest.guidelinesFile,
+        runOutDir,
+        personKey: input.actorId,
+        prompt: input.prompt,
+        agent: input.agent,
+        promptSource: createImPromptSource(brandString<SessionRequestId>(input.receipt.requestId), input.clientTimeZone),
+        signal: this.lifetime.signal,
+      })
+      await this.settleFlowOutcome(input.deliveryKey, input.receipt, outcome)
+    } catch (error) {
+      input.agent.cancel({ kind: 'user' })
+      await this.bounded(input.agent.whenIdle())
+      throw error
+    } finally {
+      if (input.agent.status === 'idle') this.activeAgents.delete(input.deliveryKey)
+      await this.attachmentStaging?.discardDelivery(input.deliveryKey).catch(() => undefined)
+    }
+  }
+
   /**
    * Resume all non-terminal `running` Qinghe checklist Flow runs persisted before a crash or restart,
-   * and recover any open M3 task receipts that crashed between receipt admission and Flow run pinning.
+   * and recover any open M3 or published v4 workflow receipts that crashed between receipt admission and Flow run pinning.
    * Must be invoked before `settleDurableReceipts()` so open Flow receipts never settle as plain agent work.
    * @returns Resolution after all resumable runs have been attached to live execution.
    */
   async resumePendingFlows(): Promise<void> {
-    if (!this.checklistFlow || !this.tasks) return
+    if (!this.checklistFlow) return
+    if (!this.tasks && !this.cloudDeploymentStore) return
     const resumable = await this.checklistFlow.store.reconcileAll()
     const resumedDeliveries = new Set<string>()
     for (const flowRun of resumable) {
       const receipt = this.receiptStorage.getReceipt(flowRun.deliveryKey)
       if (!receipt || this.receiptIsTerminal(receipt.status)) continue
-      const task = this.tasks.findTask(flowRun.taskId)
-      if (!task) {
-        const stopped = await this.checklistFlow.store.markRunStopped(
-          AgentFlowStore.brandedId(flowRun), 'failed', `Pinned task '${flowRun.taskId}' is no longer present`,
+      const staticTask = this.tasks?.findTask(flowRun.taskId)
+      if (staticTask) {
+        const agent = await this.agentProvider.getOrCreateAgent(
+          `task:${staticTask.taskId}`,
+          parseOperatorId(receipt.operatorId),
+          this.lifetime.signal,
+          SessionId(flowRun.sessionId),
+          staticTask.draftPath,
         )
-        await this.storeTerminal(flowRun.deliveryKey, receipt, {
-          state: 'failed', requestId: receipt.requestId, sessionId: receipt.sessionId,
-          error: stopped.run.failureReason ?? 'Pinned task is missing',
+        resumedDeliveries.add(flowRun.deliveryKey)
+        this.activeAgents.set(flowRun.deliveryKey, agent)
+        const resumed = this.resumeOneFlow(flowRun, agent, receipt)
+        this.activeFlows.set(flowRun.deliveryKey, resumed)
+        this.completions.set(flowRun.deliveryKey, resumed)
+        void resumed.finally(() => {
+          if (this.activeFlows.get(flowRun.deliveryKey) === resumed) this.activeFlows.delete(flowRun.deliveryKey)
+          if (this.completions.get(flowRun.deliveryKey) === resumed) this.completions.delete(flowRun.deliveryKey)
+        }).catch((error: unknown) => {
+          this.backgroundFailure ??= error instanceof Error ? error : new Error('Resumed checklist flow failed', { cause: error })
         })
         continue
       }
-      const agent = await this.agentProvider.getOrCreateAgent(
-        `task:${task.taskId}`,
-        parseOperatorId(receipt.operatorId),
-        this.lifetime.signal,
-        SessionId(flowRun.sessionId),
-        task.draftPath,
+      if (this.cloudDeploymentStore !== undefined) {
+        const pin = this.cloudDeploymentStore.getPinnedDelivery(flowRun.deliveryKey)
+        const pinnedSpec = pin ? this.cloudDeploymentStore.resolvePinnedExecution(pin) : undefined
+        if (!pin || !pinnedSpec) {
+          const stopped = await this.checklistFlow.store.markRunStopped(
+            AgentFlowStore.brandedId(flowRun), 'revoked', 'Published workflow revision is revoked or unavailable',
+          )
+          await this.artifactStore?.recordTaskWorkflowState(flowRun.taskId, {
+            workflowRunId: flowRun.runId,
+            workflowStep: stopped.step?.stepId ?? null,
+            workflowState: 'revoked',
+          })
+          await this.artifactStore?.recordTaskExecutionOutcome(flowRun.deliveryKey, { executionStatus: 'cancelled' })
+          await this.storeTerminal(flowRun.deliveryKey, receipt, {
+            state: 'cancelled', requestId: receipt.requestId, sessionId: receipt.sessionId,
+          })
+          continue
+        }
+        const identity = parseIngressDeliveryKey(flowRun.deliveryKey)
+        const boundGroupChatId = pin.boundGroupChatId ?? pinnedSpec.boundRoute?.chatId ?? null
+        const audience: 'private' | 'group' = boundGroupChatId !== null && identity.chatId === boundGroupChatId ? 'group' : 'private'
+        const hasStaticGrant = this.tasks !== undefined
+          && pinnedSpec.projectCode === this.tasks.route.projectCode
+          && this.tasks.grantKeys().includes(flowRun.personKey)
+        const liveAuth = this.cloudDeploymentStore.evaluateLivePublishedParticipantAuthorization({
+          revisionId: pinnedSpec.revisionId,
+          projectCode: pinnedSpec.projectCode,
+          audienceScope: pinnedSpec.audienceScope,
+          audience,
+          publishedAllowlist: [...pinnedSpec.readers, ...pinnedSpec.approvers],
+          boundGroupChatId,
+          boundRouteId: pinnedSpec.boundRoute?.routeId ?? null,
+          identity,
+          hasStaticTaskAuthorityGrant: hasStaticGrant,
+        })
+        if (!liveAuth.allowed) {
+          const stopped = await this.checklistFlow.store.markRunStopped(
+            AgentFlowStore.brandedId(flowRun), 'revoked', liveAuth.reason,
+          )
+          await this.artifactStore?.recordTaskWorkflowState(flowRun.taskId, {
+            workflowRunId: flowRun.runId,
+            workflowStep: stopped.step?.stepId ?? null,
+            workflowState: 'revoked',
+          })
+          await this.artifactStore?.recordTaskExecutionOutcome(flowRun.deliveryKey, { executionStatus: 'cancelled' })
+          await this.storeTerminal(flowRun.deliveryKey, receipt, {
+            state: 'cancelled', requestId: receipt.requestId, sessionId: receipt.sessionId,
+          })
+          continue
+        }
+        const rawDraftPath = deterministicPublishedDraftPath(
+          this.cloudDeploymentStore.getPublishRoot(),
+          pinnedSpec.revisionId,
+          receipt.requestId,
+        )
+        await mkdir(rawDraftPath, { recursive: true, mode: 0o700 })
+        const draftPath = await realpath(rawDraftPath)
+        const readableSnapshotFiles = resolvePublishedReadableFiles(pinnedSpec, audience)
+        const webReadiness = await this.cloudDeploymentStore.resolveWebReadiness()
+        const effectiveResolution = resolveEffectiveSeatCapabilities({
+          manifestVersion: pinnedSpec.manifest.manifestVersion,
+          sourceKind: pinnedSpec.manifest.sourceKind,
+          seat: pinnedSpec.leadSeat,
+          role: 'private',
+          audience,
+          ...(webReadiness !== undefined ? { availableOptionalTools: availableOptionalWebToolsFromReadiness(webReadiness) } : {}),
+          disabledCapabilities: this.cloudDeploymentStore.listDisabledCapabilities(pinnedSpec.manifest.target.id),
+          revisionApprovedAtSeq: pinnedSpec.revision.approvedAtSeq ?? null,
+          ...(webReadiness !== undefined ? { groupWebGrantsSupported: webReadiness.groupWebGrantsSupported } : {}),
+        })
+        const leadExec: PinnedSessionExecution = {
+          deliveryKey: flowRun.deliveryKey,
+          taskId: flowRun.taskId,
+          employeeId: pinnedSpec.manifest.target.id,
+          actorId: flowRun.personKey,
+          revisionId: pinnedSpec.revisionId,
+          generation: pinnedSpec.generation,
+          projectCode: pinnedSpec.projectCode,
+          role: 'private',
+          seatId: pinnedSpec.leadSeat.seatId,
+          modelRoute: {
+            provider: pinnedSpec.leadSeat.modelRoute.provider,
+            model: pinnedSpec.leadSeat.modelRoute.model,
+            ...(pinnedSpec.leadSeat.modelRoute.reasoningEffort !== undefined
+              ? { reasoningEffort: pinnedSpec.leadSeat.modelRoute.reasoningEffort }
+              : {}),
+          },
+          allowedTools: effectiveResolution.effectiveTools,
+          snapshotVersion: pinnedSpec.snapshotVersion,
+          snapshotPath: pinnedSpec.snapshotPath,
+          draftPath,
+          readableSnapshotFiles,
+          audience,
+          audienceScope: pinnedSpec.audienceScope,
+          recipientPolicy: pinnedSpec.recipientPolicy,
+          dmMode: pinnedSpec.dmMode,
+          boundGroupChatId,
+          boundRouteId: pinnedSpec.boundRoute?.routeId ?? null,
+          destination: identity.chatId,
+          identity,
+          approvers: pinnedSpec.approvers,
+          readers: pinnedSpec.readers,
+        }
+        const sessionId = SessionId(flowRun.sessionId)
+        this.pinnedSessions.set(sessionId, leadExec)
+        const agent = await this.agentProvider.getOrCreateAgent(
+          `cloud:${pinnedSpec.revisionId}:${flowRun.deliveryKey}`,
+          parseOperatorId(receipt.operatorId),
+          this.lifetime.signal,
+          sessionId,
+          draftPath,
+          leadExec.modelRoute,
+        )
+        this.pinnedSessions.set(agent.session.id, leadExec)
+        resumedDeliveries.add(flowRun.deliveryKey)
+        this.activeAgents.set(flowRun.deliveryKey, agent)
+        const resumed = this.resumeOneFlow(flowRun, agent, receipt)
+        this.activeFlows.set(flowRun.deliveryKey, resumed)
+        this.completions.set(flowRun.deliveryKey, resumed)
+        void resumed.finally(() => {
+          if (this.activeFlows.get(flowRun.deliveryKey) === resumed) this.activeFlows.delete(flowRun.deliveryKey)
+          if (this.completions.get(flowRun.deliveryKey) === resumed) this.completions.delete(flowRun.deliveryKey)
+        }).catch((error: unknown) => {
+          this.backgroundFailure ??= error instanceof Error ? error : new Error('Resumed published checklist flow failed', { cause: error })
+        })
+        continue
+      }
+      const stopped = await this.checklistFlow.store.markRunStopped(
+        AgentFlowStore.brandedId(flowRun), 'failed', `Pinned task '${flowRun.taskId}' is no longer present`,
       )
-      resumedDeliveries.add(flowRun.deliveryKey)
-      this.activeAgents.set(flowRun.deliveryKey, agent)
-      const resumed = this.resumeOneFlow(flowRun, agent, receipt)
-      this.activeFlows.set(flowRun.deliveryKey, resumed)
-      this.completions.set(flowRun.deliveryKey, resumed)
-      void resumed.finally(() => {
-        if (this.activeFlows.get(flowRun.deliveryKey) === resumed) this.activeFlows.delete(flowRun.deliveryKey)
-        if (this.completions.get(flowRun.deliveryKey) === resumed) this.completions.delete(flowRun.deliveryKey)
-      }).catch((error: unknown) => {
-        this.backgroundFailure ??= error instanceof Error ? error : new Error('Resumed checklist flow failed', { cause: error })
+      await this.storeTerminal(flowRun.deliveryKey, receipt, {
+        state: 'failed', requestId: receipt.requestId, sessionId: receipt.sessionId,
+        error: stopped.run.failureReason ?? 'Pinned task is missing',
       })
     }
 
@@ -3556,28 +3848,98 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
       if (receipt.executionMode !== 'checklist_flow') continue
       if (resumedDeliveries.has(receipt.deliveryKey)) continue
       if (this.checklistFlow.store.findByDeliveryKey(receipt.deliveryKey) !== undefined) continue
-      const task = this.tasks.get(receipt.deliveryKey)
-      if (!task || task.deliveryKey !== receipt.deliveryKey || task.sessionId !== receipt.sessionId) continue
-      const agent = await this.agentProvider.getOrCreateAgent(
-        `task:${task.taskId}`,
-        parseOperatorId(receipt.operatorId),
-        this.lifetime.signal,
-        SessionId(task.sessionId),
-        task.draftPath,
-      )
-      this.activeAgents.set(receipt.deliveryKey, agent)
-      const admitted = Promise.resolve(receipt)
-      const flowRun = this.runChecklistFlow(
-        receipt.deliveryKey, agent, task, task.prompt, undefined, receipt, admitted,
-      )
-      this.activeFlows.set(receipt.deliveryKey, flowRun)
-      this.completions.set(receipt.deliveryKey, flowRun)
-      void flowRun.finally(() => {
-        if (this.activeFlows.get(receipt.deliveryKey) === flowRun) this.activeFlows.delete(receipt.deliveryKey)
-        if (this.completions.get(receipt.deliveryKey) === flowRun) this.completions.delete(receipt.deliveryKey)
-      }).catch((error: unknown) => {
-        this.backgroundFailure ??= error instanceof Error ? error : new Error('Recovered unpinned checklist flow failed', { cause: error })
-      })
+      const task = this.tasks?.get(receipt.deliveryKey)
+      if (task && task.deliveryKey === receipt.deliveryKey && task.sessionId === receipt.sessionId) {
+        const agent = await this.agentProvider.getOrCreateAgent(
+          `task:${task.taskId}`,
+          parseOperatorId(receipt.operatorId),
+          this.lifetime.signal,
+          SessionId(task.sessionId),
+          task.draftPath,
+        )
+        this.activeAgents.set(receipt.deliveryKey, agent)
+        const admitted = Promise.resolve(receipt)
+        const flowRun = this.runChecklistFlow(
+          receipt.deliveryKey, agent, task, task.prompt, undefined, receipt, admitted,
+        )
+        this.activeFlows.set(receipt.deliveryKey, flowRun)
+        this.completions.set(receipt.deliveryKey, flowRun)
+        void flowRun.finally(() => {
+          if (this.activeFlows.get(receipt.deliveryKey) === flowRun) this.activeFlows.delete(receipt.deliveryKey)
+          if (this.completions.get(receipt.deliveryKey) === flowRun) this.completions.delete(receipt.deliveryKey)
+        }).catch((error: unknown) => {
+          this.backgroundFailure ??= error instanceof Error ? error : new Error('Recovered unpinned checklist flow failed', { cause: error })
+        })
+        continue
+      }
+      if (this.cloudDeploymentStore !== undefined) {
+        const pin = this.cloudDeploymentStore.getPinnedDelivery(receipt.deliveryKey)
+        const pinnedSpec = pin ? this.cloudDeploymentStore.resolvePinnedExecution(pin) : undefined
+        const artifactTask = this.artifactStore?.findTaskByDeliveryKey(receipt.deliveryKey)
+        if (!pin || !pinnedSpec || !artifactTask) {
+          await this.storeTerminal(receipt.deliveryKey, receipt, {
+            state: 'cancelled', requestId: receipt.requestId, sessionId: receipt.sessionId,
+          })
+          continue
+        }
+        const identity = parseIngressDeliveryKey(receipt.deliveryKey)
+        const boundGroupChatId = pin.boundGroupChatId ?? pinnedSpec.boundRoute?.chatId ?? null
+        const audience: 'private' | 'group' = boundGroupChatId !== null && identity.chatId === boundGroupChatId ? 'group' : 'private'
+        const liveAuth = this.cloudDeploymentStore.evaluateLivePublishedParticipantAuthorization({
+          revisionId: pinnedSpec.revisionId,
+          projectCode: pinnedSpec.projectCode,
+          audienceScope: pinnedSpec.audienceScope,
+          audience,
+          publishedAllowlist: [...pinnedSpec.readers, ...pinnedSpec.approvers],
+          boundGroupChatId,
+          boundRouteId: pinnedSpec.boundRoute?.routeId ?? null,
+          identity,
+          hasStaticTaskAuthorityGrant: false,
+        })
+        if (!liveAuth.allowed) {
+          await this.artifactStore?.recordTaskExecutionOutcome(receipt.deliveryKey, { executionStatus: 'cancelled' })
+          await this.storeTerminal(receipt.deliveryKey, receipt, {
+            state: 'cancelled', requestId: receipt.requestId, sessionId: receipt.sessionId,
+          })
+          continue
+        }
+        const rawDraftPath = deterministicPublishedDraftPath(
+          this.cloudDeploymentStore.getPublishRoot(),
+          pinnedSpec.revisionId,
+          receipt.requestId,
+        )
+        await mkdir(rawDraftPath, { recursive: true, mode: 0o700 })
+        const draftPath = await realpath(rawDraftPath)
+        const agent = await this.agentProvider.getOrCreateAgent(
+          `cloud:${pinnedSpec.revisionId}:${receipt.deliveryKey}`,
+          parseOperatorId(receipt.operatorId),
+          this.lifetime.signal,
+          SessionId(receipt.sessionId),
+          draftPath,
+          pinnedSpec.leadSeat.modelRoute,
+        )
+        this.activeAgents.set(receipt.deliveryKey, agent)
+        const flowRun = this.runPublishedChecklistFlow({
+          deliveryKey: receipt.deliveryKey,
+          taskId: artifactTask.taskId,
+          agent,
+          pinnedSpec,
+          actorId: artifactTask.ownerPersonKey,
+          draftPath,
+          prompt: artifactTask.title,
+          clientTimeZone: undefined,
+          receipt,
+          admitted: Promise.resolve(receipt),
+        })
+        this.activeFlows.set(receipt.deliveryKey, flowRun)
+        this.completions.set(receipt.deliveryKey, flowRun)
+        void flowRun.finally(() => {
+          if (this.activeFlows.get(receipt.deliveryKey) === flowRun) this.activeFlows.delete(receipt.deliveryKey)
+          if (this.completions.get(receipt.deliveryKey) === flowRun) this.completions.delete(receipt.deliveryKey)
+        }).catch((error: unknown) => {
+          this.backgroundFailure ??= error instanceof Error ? error : new Error('Recovered unpinned published flow failed', { cause: error })
+        })
+      }
     }
   }
 
@@ -3607,8 +3969,43 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
   ): Promise<void> {
     const current = this.receiptStorage.getReceipt(deliveryKey) ?? receipt
     if (this.receiptIsTerminal(current.status)) return
+    const lastStep = outcome.steps.findLast(step => step.state === 'completed' || step.state === 'running')?.stepId ?? null
+    await this.artifactStore?.recordTaskWorkflowState(outcome.run.taskId, {
+      workflowRunId: outcome.run.runId,
+      workflowStep: lastStep,
+      workflowState: outcome.status,
+    })
     if (outcome.status === 'completed') {
       this.completedFlowReplies.set(deliveryKey, outcome.finalMarkdown)
+      await this.artifactStore?.recordTaskExecutionOutcome(deliveryKey, {
+        executionStatus: 'completed',
+        resultText: outcome.finalMarkdown,
+      })
+      const turnCtx = this.publishedTurnContextByDelivery.get(deliveryKey)
+      if (turnCtx && this.cloudConversationStore) {
+        const pin = this.cloudDeploymentStore?.getPinnedDelivery(deliveryKey)
+        const sourceRefs = outcome.inventory.files.map(file => file.relativePath)
+        const sourceFileDigests = Object.fromEntries(outcome.inventory.files.map(file => [file.relativePath, file.sha256]))
+        await this.cloudConversationStore.recordSettledTurn({
+          deliveryKey,
+          taskId: outcome.run.taskId,
+          sessionId: current.sessionId,
+          projectCode: outcome.run.projectCode,
+          revisionId: pin?.revisionId ?? outcome.run.snapshotVersion,
+          generation: pin?.generation ?? 0,
+          snapshotVersion: outcome.run.snapshotVersion,
+          scope: turnCtx.scope,
+          topicEpoch: turnCtx.topicEpoch,
+          parentDeliveryKey: turnCtx.parentDeliveryKey,
+          question: turnCtx.promptText,
+          reply: outcome.finalMarkdown,
+          sourceRefs,
+          sourceFileDigests,
+          hasPrivateMaterial: turnCtx.scope.chatType === 'p2p',
+          groupAudienceDigest: turnCtx.groupAudienceDigest,
+        })
+        this.publishedTurnContextByDelivery.delete(deliveryKey)
+      }
       await this.storeTerminal(deliveryKey, current, {
         state: 'completed',
         requestId: current.requestId,
@@ -3618,6 +4015,7 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
       return
     }
     if (outcome.status === 'revoked') {
+      await this.artifactStore?.recordTaskExecutionOutcome(deliveryKey, { executionStatus: 'cancelled' })
       await this.storeTerminal(deliveryKey, current, {
         state: 'cancelled',
         requestId: current.requestId,
@@ -3626,6 +4024,7 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
       return
     }
     if (outcome.status === 'failed') {
+      await this.artifactStore?.recordTaskExecutionOutcome(deliveryKey, { executionStatus: 'failed' })
       await this.storeTerminal(deliveryKey, current, {
         state: 'failed',
         requestId: current.requestId,
@@ -5318,6 +5717,11 @@ function deterministicPublishedSessionId(revisionId: string, deliveryKey: string
     hex.slice(20, 32),
   ].join('-')
   return SessionId(formatted)
+}
+
+function deterministicPublishedFlowRunId(taskId: string) {
+  const hash = createHash('sha256').update(`cloud-flow\0${taskId}`).digest('hex').slice(0, 24)
+  return parseFlowRunId(`flow-${hash}`)
 }
 
 function matchesVerifiedPerson(identity: IngressDeliveryIdentity, person: VerifiedPerson): boolean {

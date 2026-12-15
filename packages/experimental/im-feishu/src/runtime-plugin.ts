@@ -99,6 +99,7 @@ import {
   CloudDeploymentStore,
   cloudDeploymentDomainSpec,
 } from './cloud-deployment-store.ts'
+import { parseIngressDeliveryKey } from './delivery-identity.ts'
 import {
   ensureCloudDeploymentStoreUpgraded,
   ensureStoreRecoveryLineageInitialized,
@@ -775,6 +776,7 @@ export async function apply(ctx: Context, rawConfig: RuntimePluginRawConfig): Pr
     }
     let flowStore: AgentFlowStore | undefined
     let liveDeploymentStore: CloudDeploymentStore | undefined
+    let liveArtifactStore: CloudArtifactStore | undefined
     if (tasks !== undefined || config.adminTls !== undefined) {
       const authority = tasks
       const boundTeams = teamExecution
@@ -813,6 +815,48 @@ export async function apply(ctx: Context, rawConfig: RuntimePluginRawConfig): Pr
           }
           if (!pinned.allowedTools.has(exec.name)) {
             return { kind: 'deny', reason: `Tool '${exec.name}' is not allowed by pinned revision '${pinned.revisionId}'` }
+          }
+          const activePublishedFlow = sessionId === undefined
+            ? undefined
+            : (flowStore?.findBySessionId(sessionId)
+              ?? (parentId === undefined ? undefined : flowStore?.findBySessionId(parentId)))
+          if (activePublishedFlow && exec.agent) {
+            const effectiveCwd = ctx.get('workingDirectory')?.get(exec.agent.session) ?? exec.agent.session.header.cwd
+            if (!effectiveCwd) return { kind: 'deny', reason: 'Effective tool working directory is unavailable for Flow session' }
+            if (exec.name !== 'read' && exec.name !== 'write' && exec.name !== 'edit') {
+              return { kind: 'deny', reason: `Flow run '${activePublishedFlow.runId}' denies tool '${exec.name}'` }
+            }
+            const rawArgs = typeof exec.arguments === 'object' && exec.arguments !== null
+              ? exec.arguments as Record<string, unknown>
+              : {}
+            const requested: string[] = []
+            for (const key of ['file_path', 'path', 'target_file'] as const) {
+              if (typeof rawArgs[key] === 'string') requested.push(rawArgs[key])
+            }
+            for (const key of ['paths', 'files'] as const) {
+              const list = rawArgs[key]
+              if (Array.isArray(list)) for (const item of list) if (typeof item === 'string') requested.push(item)
+            }
+            if (requested.length === 0) return { kind: 'deny', reason: 'Flow file tool requires an explicit path' }
+            const mode = exec.name === 'read' ? 'read' : 'write'
+            try {
+              for (const target of requested) {
+                await confineFlowPath(
+                  {
+                    snapshotPath: activePublishedFlow.snapshotPath,
+                    runOutDir: activePublishedFlow.runOutDir,
+                    cwd: effectiveCwd,
+                    protectReservedArtifacts: true,
+                  },
+                  target,
+                  mode,
+                )
+              }
+            } catch (error) {
+              if (error instanceof FlowPathDeniedError) return { kind: 'deny', reason: error.message }
+              throw error
+            }
+            return next()
           }
           if (exec.name === 'web_search' || exec.name === 'web_fetch') {
             const capability: OptionalWebCapability = exec.name
@@ -1197,26 +1241,82 @@ export async function apply(ctx: Context, rawConfig: RuntimePluginRawConfig): Pr
     })
     const teamHooks: TeamSessionHooks | undefined = teamExecution ? createTeamHooks() : undefined
     let checklistFlowHooks: ChecklistFlowRuntimeHooks | undefined
-    if (config.checklistFlow?.enabled && tasks && config.project) {
+    if ((config.checklistFlow?.enabled && tasks && config.project) || config.adminTls !== undefined) {
       const crashObserver = ctx.get('agentFlowCrashObserver')
       flowStore = new AgentFlowStore(await facility.open(agentFlowDomainSpec), undefined, crashObserver)
       const boundFlowStore = flowStore
-      const flowConfig = {
-        executor: config.checklistFlow.executor,
-        maxSnapshotFiles: config.checklistFlow.maxSnapshotFiles,
-        maxSnapshotFileBytes: config.checklistFlow.maxSnapshotFileBytes,
-        maxExcerptChars: config.checklistFlow.maxExcerptChars,
-      }
+      const flowConfig = config.checklistFlow?.enabled
+        ? {
+          executor: config.checklistFlow.executor,
+          maxSnapshotFiles: config.checklistFlow.maxSnapshotFiles,
+          maxSnapshotFileBytes: config.checklistFlow.maxSnapshotFileBytes,
+          maxExcerptChars: config.checklistFlow.maxExcerptChars,
+        }
+        : {
+          executor: 'agent' as const,
+          maxSnapshotFiles: 64,
+          maxSnapshotFileBytes: 256 * 1024,
+          maxExcerptChars: 2048,
+        }
       const boundTasks = tasks
       const flowAuthority: FlowAuthorityHooks = {
         checkGrant: (run) => {
-          const task = boundTasks.findTask(run.taskId)
-          if (!task) return { allowed: false, reason: `Pinned task '${run.taskId}' is no longer present` }
-          if (!boundTasks.accessAllowed(task)) return { allowed: false, reason: 'Project grant was revoked for this checklist run' }
-          if (task.projectCode !== run.projectCode || task.snapshotVersion !== run.snapshotVersion) {
-            return { allowed: false, reason: 'Task project or snapshot version no longer matches pinned Flow run' }
+          const staticTask = boundTasks?.findTask(run.taskId)
+          if (staticTask && boundTasks) {
+            if (!boundTasks.accessAllowed(staticTask)) {
+              return { allowed: false, reason: 'Project grant was revoked for this checklist run' }
+            }
+            if (staticTask.projectCode !== run.projectCode || staticTask.snapshotVersion !== run.snapshotVersion) {
+              return { allowed: false, reason: 'Task project or snapshot version no longer matches pinned Flow run' }
+            }
+            return { allowed: true }
           }
-          return { allowed: true }
+          if (liveDeploymentStore !== undefined) {
+            const pin = liveDeploymentStore.getPinnedDelivery(run.deliveryKey)
+            if (!pin) {
+              const scheduledTask = liveArtifactStore?.getTask(run.taskId)
+              if (scheduledTask) {
+                const rev = liveDeploymentStore.getRevision(scheduledTask.revisionId)
+                if (!rev || rev.revokedAt !== null) {
+                  return { allowed: false, reason: 'Published workflow revision has been revoked' }
+                }
+                if (rev.projectCode !== run.projectCode) {
+                  return { allowed: false, reason: 'Published workflow project no longer matches pinned Flow run' }
+                }
+                return { allowed: true }
+              }
+              return { allowed: false, reason: `Pinned delivery '${run.deliveryKey}' is no longer present` }
+            }
+            const pinnedSpec = liveDeploymentStore.resolvePinnedExecution(pin)
+            if (!pinnedSpec) {
+              return { allowed: false, reason: 'Published workflow revision is revoked or unavailable' }
+            }
+            if (pinnedSpec.projectCode !== run.projectCode) {
+              return { allowed: false, reason: 'Published workflow project no longer matches pinned Flow run' }
+            }
+            const identity = parseIngressDeliveryKey(run.deliveryKey)
+            const boundGroupId = pin.boundGroupChatId ?? pinnedSpec.boundRoute?.chatId ?? null
+            const audience: 'private' | 'group' = boundGroupId !== null && identity.chatId === boundGroupId ? 'group' : 'private'
+            const hasStaticGrant = boundTasks !== undefined
+              && pinnedSpec.projectCode === boundTasks.route.projectCode
+              && boundTasks.grantKeys().includes(run.personKey)
+            const liveAuth = liveDeploymentStore.evaluateLivePublishedParticipantAuthorization({
+              revisionId: pinnedSpec.revisionId,
+              projectCode: pinnedSpec.projectCode,
+              audienceScope: pinnedSpec.audienceScope,
+              audience,
+              publishedAllowlist: [...pinnedSpec.readers, ...pinnedSpec.approvers],
+              boundGroupChatId: boundGroupId,
+              boundRouteId: pinnedSpec.boundRoute?.routeId ?? null,
+              identity,
+              hasStaticTaskAuthorityGrant: hasStaticGrant,
+            })
+            if (!liveAuth.allowed) {
+              return { allowed: false, reason: liveAuth.reason }
+            }
+            return { allowed: true }
+          }
+          return { allowed: false, reason: `Pinned task '${run.taskId}' is no longer present` }
         },
       }
       const flowRunner = new QingheChecklistFlowRunner(
@@ -1236,7 +1336,7 @@ export async function apply(ctx: Context, rawConfig: RuntimePluginRawConfig): Pr
       checklistFlowHooks = {
         store: boundFlowStore,
         runner: flowRunner,
-        guidelinesFile: config.project.guidelinesFile,
+        guidelinesFile: config.project?.guidelinesFile ?? 'guidelines.md',
         ...(crashObserver !== undefined ? { crashObserver } : {}),
       }
     }
@@ -1264,10 +1364,12 @@ export async function apply(ctx: Context, rawConfig: RuntimePluginRawConfig): Pr
     if (teamExecution === undefined && config.adminTls !== undefined && isReservedProvisioner(ctx.get('agentTeams'))) {
       service.attachStandaloneTeamHooks(createTeamHooks())
     }
-    // Resume interrupted checklist Flow runs before receipt settlement so open Flow receipts continue from durable artifacts.
-    await service.resumePendingFlows()
-    // A stopped process can leave an admitted receipt after the session log already records the abort.
-    await service.settleDurableReceipts()
+    // For non-adminTls profiles, resume interrupted checklist Flows and settle open receipts immediately.
+    // When adminTls is configured, defer resume/settlement until CloudDeploymentStore and ArtifactStore are attached.
+    if (config.adminTls === undefined) {
+      await service.resumePendingFlows()
+      await service.settleDurableReceipts()
+    }
     if (config.groupToDm?.enabled && config.groupToDm.selfServicePairing && tasks && groupDmRouter) {
       const primaryOperatorId = config.operatorIds[0]
       if (primaryOperatorId === undefined) throw new Error('Self-service pairing requires at least one configured operatorId')
@@ -1365,6 +1467,7 @@ export async function apply(ctx: Context, rawConfig: RuntimePluginRawConfig): Pr
             provisionedModelCredentialRefs: adminConfig.provisionedModelCredentialRefs ?? [],
             installedTools,
             supportedStandingTeams,
+            workflowsQualified: flowStore !== undefined,
             ...(adminConfig.installedSkills !== undefined ? { installedSkills: adminConfig.installedSkills } : {}),
           })
         },
@@ -1430,6 +1533,7 @@ export async function apply(ctx: Context, rawConfig: RuntimePluginRawConfig): Pr
         await facility.open(cloudArtifactsDomainSpec),
         publishRoot,
       )
+      liveArtifactStore = artifactStore
       const projectPublication = new CloudProjectPublicationService(
         await facility.open(cloudProjectPublicationsDomainSpec),
         deploymentStore,
@@ -1647,7 +1751,6 @@ export async function apply(ctx: Context, rawConfig: RuntimePluginRawConfig): Pr
           onOccurrenceUpdated: occurrence => service.syncScheduledOccurrenceDeliveryToArtifact(occurrence),
         },
       )
-      await cloudScheduleService.reconcileStartup()
       service.attachCloudScheduleService(cloudScheduleService)
       const boundCloudSchedules = cloudScheduleService
       const buildPhaseCReadiness = async (): Promise<CloudPhaseCReadinessSnapshot> => {
@@ -1782,6 +1885,10 @@ export async function apply(ctx: Context, rawConfig: RuntimePluginRawConfig): Pr
         deploymentStore.currentActiveState(),
         deploymentStore.currentActiveRevision(),
       )
+      // Resume interrupted published & static checklist Flows before receipt settlement now that deployment grants are live.
+      await service.resumePendingFlows()
+      await service.settleDurableReceipts()
+      await boundCloudSchedules.reconcileStartup()
       if (adminConfig.adminControlSocketPath !== undefined) {
         adminControlServer = new AdminControlIpcServer(
           adminConfig.adminControlSocketPath,
