@@ -15,6 +15,7 @@
 import { execFileSync } from 'node:child_process'
 import { createHash, X509Certificate } from 'node:crypto'
 import { mkdir, mkdtemp, readdir, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises'
+import { request as httpsRequest } from 'node:https'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -610,5 +611,116 @@ describe('Phase B Desktop Host CloudPublishStore integration', () => {
     expect(dispatched.record.state).toBe('sent')
     expect(sentMessages).toHaveLength(1)
     expect(sentMessages[0]?.chatId).toBe(GROUP_CHAT_ID)
+
+    // 5. CloudPublishStore -> live ResidentAdminTlsServer strict status/project filtering (including approval_suspended):
+    //    unfiltered default, state-only, project+state, all lifecycle states, and strict server rejection of raw `{ state }`.
+    const unfiltered = await bob.store.listCloudProjectPublications()
+    expect(unfiltered.map(r => r.publicationId)).toEqual([submitted.record.publicationId])
+    expect((await bob.store.listCloudProjectPublications({ state: 'sent' })).map(r => r.publicationId)).toEqual([
+      submitted.record.publicationId,
+    ])
+    expect(await bob.store.listCloudProjectPublications({ state: 'pending_approval' })).toEqual([])
+    expect(
+      (await bob.store.listCloudProjectPublications({ projectCode: 'proj-desk-b', state: 'sent' })).map(r => r.publicationId),
+    ).toEqual([submitted.record.publicationId])
+    expect(await bob.store.listCloudProjectPublications({ projectCode: 'proj-other', state: 'sent' })).toEqual([])
+
+    const submitted2 = await alice.store.requestCloudProjectPublication({
+      clientRequestId: 'desk-pub-2-approval-suspended',
+      taskId,
+      destinationChatId: GROUP_CHAT_ID,
+      payloadKind: 'text_summary',
+      summaryText: 'Desktop Phase B summary testing approval_suspended filter.',
+    })
+    expect(submitted2.record.state).toBe('pending_approval')
+    expect((await bob.store.listCloudProjectPublications({ state: 'pending_approval' })).map(r => r.publicationId)).toEqual([
+      submitted2.record.publicationId,
+    ])
+
+    // Transition submitted2 to approval_suspended via live failed approval when audience is unresolved.
+    const brokerCtx2 = await bob.store.prepareCloudProjectPublicationBroker({
+      publicationId: submitted2.record.publicationId,
+      action: 'approve',
+    })
+    pubService.recordGroupObservation({
+      appId: APP_ID,
+      feishuTenantId: FEISHU_TENANT,
+      chatId: GROUP_CHAT_ID,
+      observation: { complete: false, members: [], observedAt: new Date().toISOString() },
+    })
+    await expect(rawClient.decideProjectPublication(undefined, {
+      publicationId: brokerCtx2.record.publicationId,
+      decision: 'approve',
+      expectedTaskId: brokerCtx2.record.taskId,
+      expectedRevisionId: brokerCtx2.record.revisionId,
+      expectedDestinationChatId: brokerCtx2.record.destinationChatId,
+      expectedBindingDigest: brokerCtx2.record.bindingDigest,
+      expectedSummarySha256: brokerCtx2.record.summarySha256,
+      actionProof: {
+        challengeId: brokerCtx2.actionProof.challengeId,
+        deviceId: brokerCtx2.actionProof.deviceId,
+        signatureBase64: brokerCtx2.actionProof.signatureBase64,
+      },
+    })).rejects.toMatchObject({ code: 'AUDIENCE_UNRESOLVED', statusCode: 403 })
+
+    const suspendedByState = await bob.store.listCloudProjectPublications({ state: 'approval_suspended' })
+    expect(suspendedByState).toHaveLength(1)
+    expect(suspendedByState[0]).toMatchObject({
+      publicationId: submitted2.record.publicationId,
+      state: 'approval_suspended',
+      decidedByPersonKey: null,
+      approval: null,
+      denialCode: 'AUDIENCE_UNRESOLVED',
+    })
+    expect(
+      (await bob.store.listCloudProjectPublications({ projectCode: 'proj-desk-b', state: 'approval_suspended' }))
+        .map(r => r.publicationId),
+    ).toEqual([submitted2.record.publicationId])
+    expect(
+      await bob.store.listCloudProjectPublications({ projectCode: 'proj-other', state: 'approval_suspended' }),
+    ).toEqual([])
+
+    // Verify all remaining lifecycle states pass strict `/v1/org/project-publications/list` validation via CloudPublishStore.
+    const remainingStates = [
+      'approved_queued',
+      'sending',
+      'uncertain',
+      'suspended',
+      'suppressed',
+      'rejected',
+      'expired',
+      'failed',
+    ] as const
+    for (const state of remainingStates) {
+      expect(await bob.store.listCloudProjectPublications({ state })).toEqual([])
+    }
+
+    // Confirm ResidentAdminTlsServer's strict schema still rejects raw `{ state }` directly on the wire.
+    const rawBadFilterRes = await new Promise<{ readonly statusCode: number; readonly body: unknown }>((resolveReq, rejectReq) => {
+      const payload = JSON.stringify({ state: 'approval_suspended' })
+      const req = httpsRequest(`${endpointUrl}/v1/org/project-publications/list`, {
+        method: 'POST',
+        ca: cert.certPem,
+        minVersion: 'TLSv1.3',
+        headers: {
+          'authorization': `Bearer ${carolDone.deviceToken}`,
+          'content-type': 'application/json',
+          'content-length': Buffer.byteLength(payload),
+        },
+      }, (res) => {
+        const chunks: Buffer[] = []
+        res.on('data', chunk => chunks.push(chunk as Buffer))
+        res.on('end', () => {
+          resolveReq({
+            statusCode: res.statusCode ?? 0,
+            body: JSON.parse(Buffer.concat(chunks).toString('utf8')),
+          })
+        })
+      })
+      req.on('error', rejectReq)
+      req.end(payload)
+    })
+    expect(rawBadFilterRes.statusCode).toBe(400)
+    expect(rawBadFilterRes.body).toMatchObject({ code: 'INVALID_REQUEST' })
   })
 })

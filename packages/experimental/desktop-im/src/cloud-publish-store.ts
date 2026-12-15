@@ -2309,7 +2309,11 @@ export class CloudPublishStore {
     readonly state?: CloudProjectPublicationStateClient | undefined
   }): Promise<readonly CloudProjectPublicationRecordClient[]> {
     const { client, deviceToken } = await this.requireEnrolledDeviceLocked()
-    const listed = await this.callAdmin(() => client.listProjectPublications(deviceToken, filter))
+    const requestFilter = {
+      ...(filter?.projectCode !== undefined ? { projectCode: filter.projectCode } : {}),
+      ...(filter?.state !== undefined ? { status: filter.state } : {}),
+    }
+    const listed = await this.callAdmin(() => client.listProjectPublications(deviceToken, requestFilter))
     return listed.requests
   }
 

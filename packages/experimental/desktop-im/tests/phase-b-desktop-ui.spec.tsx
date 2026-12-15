@@ -612,4 +612,156 @@ describe('Phase B Desktop Client UI components', () => {
     expect(screen.queryByTestId(`cloud-project-pub-approve-dispatch-${postApprovalSuspended.publicationId}`)).toBeNull()
     expect(pendingCounts.at(-1)).toBe(1)
   })
+
+  it('CloudProjectPublicationInboxSection refreshes to approval_suspended and displays actionable server message on non-200 decide, with filter, fallback, and recovery controls', async () => {
+    const pubId = SAMPLE_PUBLICATION.publicationId
+    const pendingRec: CloudProjectPublicationRecordClient = {
+      ...SAMPLE_PUBLICATION,
+      state: 'pending_approval',
+      decidedAt: null,
+      decidedByMemberId: null,
+      decidedByPersonKey: null,
+      decisionSurface: null,
+      approval: null,
+      denialCode: null,
+      lastError: null,
+      viewerRole: 'manager',
+    }
+    const suspendedRec: CloudProjectPublicationRecordClient = {
+      ...pendingRec,
+      state: 'approval_suspended',
+      denialCode: 'AUDIENCE_UNRESOLVED',
+      lastError: 'membership coverage is unresolved',
+    }
+    const sentRec: CloudProjectPublicationRecordClient = {
+      ...pendingRec,
+      state: 'sent',
+      decidedAt: '2026-12-14T10:05:00.000Z',
+      decidedByMemberId: 'bob-manager',
+      decidedByPersonKey: 'feishu:cli_b:org_b:open_id:ou_bob',
+      decisionSurface: 'desktop_broker',
+      platformMessageId: 'om_sent_recovered_1',
+    }
+
+    let currentRecord: CloudProjectPublicationRecordClient = pendingRec
+    const listPublications = vi.fn().mockImplementation(async (filter?: { readonly state?: string | undefined }) => {
+      if (filter?.state && filter.state !== currentRecord.state) return []
+      return [currentRecord]
+    })
+    const actionProof = {
+      challengeId: '55555555-5555-4555-8555-555555555555',
+      deviceId: '66666666-6666-4666-8666-666666666666',
+      signatureBase64: 'AAAA',
+      expiresAt: '2026-12-14T10:12:00.000Z',
+    }
+    const prepareBroker = vi.fn().mockImplementation(async () => ({
+      record: currentRecord,
+      organizationName: 'Octopus Phase B NGO',
+      endpointUrl: MEMBER_ORG_STATUS.endpointUrl!,
+      caCertPem: MEMBER_ORG_STATUS.caCertPem,
+      serverCertSha256: MEMBER_ORG_STATUS.serverCertSha256,
+      actionProof,
+    }))
+    const dispatchPublication = vi.fn().mockImplementation(async () => {
+      currentRecord = sentRec
+      return { record: sentRec }
+    })
+    const confirmProjectPublication = vi.fn()
+      // 1. Live server 403 AUDIENCE_UNRESOLVED with `{ code, message, record }` (exact ResidentAdminTlsServer payload).
+      .mockImplementationOnce(async () => {
+        currentRecord = suspendedRec
+        return {
+          statusCode: 403,
+          body: {
+            code: 'AUDIENCE_UNRESOLVED',
+            message: 'membership coverage is unresolved',
+            record: suspendedRec,
+          },
+        }
+      })
+      // 2. Blank server message falls back to localized cloudActionError while keeping code + HTTP status.
+      .mockResolvedValueOnce({
+        statusCode: 500,
+        body: { code: 'INTERNAL_FAILURE', message: '   ' },
+      })
+      // 3. Unstructured plain text falls back to localized cloudActionError + HTTP status.
+      .mockResolvedValueOnce({
+        statusCode: 502,
+        body: 'upstream gateway error',
+      })
+      // 4. Subsequent approval succeeds once audience recovers.
+      .mockImplementationOnce(async () => ({
+        statusCode: 200,
+        body: { record: { ...sentRec, state: 'approved_queued' } },
+      }))
+
+    const actions: CloudProjectPublicationInboxActions = {
+      listPublications,
+      getPublication: vi.fn().mockImplementation(async () => currentRecord),
+      prepareBroker,
+      dispatchPublication,
+    }
+    const broker = makeMockBroker({ confirmProjectPublication })
+
+    render(
+      <CloudProjectPublicationInboxSection
+        orgStatus={MEMBER_ORG_STATUS}
+        isolation={{ isolated: true, hasActiveSession: false, session: null, brokerAvailable: true, nativeConfirmationAvailable: true }}
+        broker={broker}
+        actions={actions}
+        t={tEn}
+      />,
+    )
+
+    await waitFor(() => {
+      expect(screen.getByTestId(`cloud-project-pub-card-${pubId}`).textContent).toContain(en.cloudProjPubStatePending)
+    })
+
+    // 1. Failed approval transitions card immediately to approval_suspended and displays server message.
+    fireEvent.click(screen.getByTestId(`cloud-project-pub-approve-dispatch-${pubId}`))
+    await waitFor(() => {
+      expect(screen.getByTestId('cloud-project-pub-error').textContent).toBe(
+        'AUDIENCE_UNRESOLVED: membership coverage is unresolved (HTTP 403)',
+      )
+      expect(screen.getByTestId(`cloud-project-pub-card-${pubId}`).textContent).toContain(en.cloudProjPubStateApprovalSuspended)
+      expect(screen.getByTestId(`cloud-project-pub-card-${pubId}`).textContent).toContain(
+        'AUDIENCE_UNRESOLVED: membership coverage is unresolved',
+      )
+    })
+    expect(dispatchPublication).not.toHaveBeenCalled()
+    expect(screen.getByTestId(`cloud-project-pub-approve-dispatch-${pubId}`)).toBeTruthy()
+    expect(screen.queryByTestId(`cloud-project-pub-dispatch-${pubId}`)).toBeNull()
+
+    // 2. Selecting approval_suspended in the filter dropdown requests `{ state: 'approval_suspended' }` and shows the card;
+    //    switching back to All sends `undefined`.
+    fireEvent.change(screen.getByTestId('cloud-project-pub-filter'), { target: { value: 'approval_suspended' } })
+    await waitFor(() => {
+      expect(listPublications).toHaveBeenLastCalledWith({ state: 'approval_suspended' })
+      expect(screen.getByTestId(`cloud-project-pub-card-${pubId}`).textContent).toContain(en.cloudProjPubStateApprovalSuspended)
+    })
+    fireEvent.change(screen.getByTestId('cloud-project-pub-filter'), { target: { value: '' } })
+    await waitFor(() => {
+      expect(listPublications).toHaveBeenLastCalledWith(undefined)
+    })
+
+    // 3. Blank server message and non-JSON body both preserve localized fallback copy.
+    fireEvent.click(screen.getByTestId(`cloud-project-pub-approve-only-${pubId}`))
+    await waitFor(() => {
+      expect(screen.getByTestId('cloud-project-pub-error').textContent).toBe(
+        `INTERNAL_FAILURE: ${en.cloudActionError} (HTTP 500)`,
+      )
+    })
+    fireEvent.click(screen.getByTestId(`cloud-project-pub-reject-${pubId}`))
+    await waitFor(() => {
+      expect(screen.getByTestId('cloud-project-pub-error').textContent).toBe(`${en.cloudActionError} (HTTP 502)`)
+    })
+
+    // 4. Ordinary success control clears error, dispatches, and refreshes card to Sent.
+    fireEvent.click(screen.getByTestId(`cloud-project-pub-approve-dispatch-${pubId}`))
+    await waitFor(() => {
+      expect(dispatchPublication).toHaveBeenCalledWith(pubId)
+      expect(screen.queryByTestId('cloud-project-pub-error')).toBeNull()
+      expect(screen.getByTestId(`cloud-project-pub-card-${pubId}`).textContent).toContain(en.cloudProjPubStateSent)
+    })
+  })
 })

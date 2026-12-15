@@ -55,10 +55,32 @@ function stateLocaleKey(state: CloudProjectPublicationStateClient): ImLocaleKey 
   }
 }
 
+function parseBrokerErrorBody(body: unknown): unknown {
+  if (typeof body !== 'string') return body
+  const trimmed = body.trim()
+  if (!trimmed.startsWith('{')) return body
+  try {
+    return JSON.parse(trimmed)
+  } catch (_parseError) {
+    // Non-JSON text bodies fall through to the localized fallback error message.
+    return body
+  }
+}
+
 function parseBrokerError(fallback: string, status: number, body: unknown): Error {
-  const parsed = z.object({ code: z.string().min(1), error: z.string().optional() }).safeParse(body)
+  const parsed = z.object({
+    code: z.string().trim().min(1).optional(),
+    message: z.string().optional(),
+    error: z.string().optional(),
+  }).safeParse(parseBrokerErrorBody(body))
   if (parsed.success) {
-    return new Error(`${parsed.data.code}: ${parsed.data.error ?? fallback} (HTTP ${status})`)
+    const detail = parsed.data.message?.trim() || parsed.data.error?.trim() || ''
+    if (parsed.data.code) {
+      return new Error(`${parsed.data.code}: ${detail || fallback} (HTTP ${status})`)
+    }
+    if (detail) {
+      return new Error(`${detail} (HTTP ${status})`)
+    }
   }
   return new Error(`${fallback} (HTTP ${status})`)
 }
@@ -116,22 +138,26 @@ export function CloudProjectPublicationInboxSection({
   const [notice, setNotice] = useState<string | null>(null)
   const [errorMsg, setErrorMsg] = useState<string | null>(null)
 
+  const reloadRecords = useCallback(async () => {
+    const list = await actions.listPublications(stateFilter ? { state: stateFilter } : undefined)
+    setRecords(list)
+    onPendingCountChange?.(
+      list.filter(item => item.state === 'pending_approval' || item.state === 'approval_suspended' || item.state === 'uncertain').length,
+    )
+  }, [actions, onPendingCountChange, stateFilter])
+
   const refresh = useCallback(async () => {
     if (!orgStatus?.connected) return
     setBusy(true)
     setErrorMsg(null)
     try {
-      const list = await actions.listPublications(stateFilter ? { state: stateFilter } : undefined)
-      setRecords(list)
-      onPendingCountChange?.(
-        list.filter(item => item.state === 'pending_approval' || item.state === 'approval_suspended' || item.state === 'uncertain').length,
-      )
+      await reloadRecords()
     } catch (error) {
       setErrorMsg(error instanceof Error ? error.message : t('cloudActionError'))
     } finally {
       setBusy(false)
     }
-  }, [actions, onPendingCountChange, orgStatus?.connected, stateFilter, t])
+  }, [orgStatus?.connected, reloadRecords, t])
 
   useEffect(() => {
     if (orgStatus?.connected) {
@@ -186,7 +212,13 @@ export function CloudProjectPublicationInboxSection({
         ),
       })
       if (res.statusCode !== 200) {
-        throw parseBrokerError(t('cloudActionError'), res.statusCode, res.body)
+        const brokerError = parseBrokerError(t('cloudActionError'), res.statusCode, res.body)
+        try {
+          await reloadRecords()
+        } catch (_reloadError) {
+          // Preserve the server decision error if the follow-up inbox refresh also fails.
+        }
+        throw brokerError
       }
       if (decision === 'approve' && dispatchAfterApprove) {
         const dispatched = await actions.dispatchPublication(publicationId)
@@ -194,7 +226,7 @@ export function CloudProjectPublicationInboxSection({
       } else {
         setNotice(decision === 'approve' ? t('cloudProjPubApprovedNotice') : t('cloudProjPubRejectedNotice'))
       }
-      await refresh()
+      await reloadRecords()
     } catch (error) {
       setErrorMsg(error instanceof Error ? error.message : t('cloudActionError'))
     } finally {
@@ -209,7 +241,7 @@ export function CloudProjectPublicationInboxSection({
     try {
       const dispatched = await actions.dispatchPublication(publicationId)
       setNotice(`${t('cloudProjPubDispatchResult')} ${t(stateLocaleKey(dispatched.record.state))}`)
-      await refresh()
+      await reloadRecords()
     } catch (error) {
       setErrorMsg(error instanceof Error ? error.message : t('cloudActionError'))
     } finally {
@@ -259,10 +291,16 @@ export function CloudProjectPublicationInboxSection({
         confirmation: buildConfirmationSpec(ctx, 'reconcile_project_publication'),
       })
       if (res.statusCode !== 200) {
-        throw parseBrokerError(t('cloudActionError'), res.statusCode, res.body)
+        const brokerError = parseBrokerError(t('cloudActionError'), res.statusCode, res.body)
+        try {
+          await reloadRecords()
+        } catch (_reloadError) {
+          // Preserve the server reconciliation error if the follow-up inbox refresh also fails.
+        }
+        throw brokerError
       }
       setNotice(t('cloudProjPubReconciledNotice'))
-      await refresh()
+      await reloadRecords()
     } catch (error) {
       setErrorMsg(error instanceof Error ? error.message : t('cloudActionError'))
     } finally {
