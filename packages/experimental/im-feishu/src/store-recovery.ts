@@ -52,6 +52,7 @@ import {
 } from './cloud-deployment-store.ts'
 import { deterministicUuid } from './cloud-org-schema.ts'
 import { parseIngressDeliveryKey } from './delivery-identity.ts'
+import { type VerifiedPerson } from './person-identity.ts'
 import {
   capabilityDisableStateSchema,
   type CapabilityDisableState,
@@ -79,6 +80,8 @@ const REV0_SETTLEMENT_GUARD_REV_ID = 'rev-settled-v4-guard'
 const REV0_SETTLEMENT_GUARD_UPLOAD_ID = 'rev0-settled-v4-guard'
 const REV0_PARTIAL_ALLOW_GUARD_REV_ID = 'rev-settled-v4-guard-partial'
 const REV0_PARTIAL_ALLOW_GUARD_UPLOAD_ID = 'rev0-settled-v4-guard-partial'
+const REV0_PARTIAL_GROUP_GUARD_REV_PREFIX = 'rev-settled-v4-guard-partial:'
+const REV0_PARTIAL_GROUP_GUARD_UPLOAD_PREFIX = 'rev0-settled-v4-guard-partial:'
 const TENANT_TASK_DOMAIN_NAME = 'im_tenant_task'
 const GROUP_DM_DOMAIN_NAME = 'im_group_dm_routing'
 const TEAM_EXECUTION_DOMAIN_NAME = 'im_team_execution'
@@ -326,6 +329,11 @@ function buildFailClosedV4Manifest(
   tenantId: string,
   projectCode: string,
   partialChannelAllow = false,
+  options?: {
+    readonly groupReadable?: boolean | undefined
+    readonly groupDeliveryPolicy?: CloudReleaseManifest['desiredAudience']['groupDeliveryPolicy'] | undefined
+    readonly readers?: readonly VerifiedPerson[] | undefined
+  },
 ): CloudReleaseManifest {
   return {
     manifestVersion: REVOKED_TOMBSTONE_MANIFEST_VERSION,
@@ -361,16 +369,96 @@ function buildFailClosedV4Manifest(
     files: [],
     desiredAudience: {
       dmMode: partialChannelAllow ? 'verified_grant_only' : 'disabled',
-      groupReadable: false,
-      groupDeliveryPolicy: partialChannelAllow ? 'group_notice_and_dm' : 'dm_only',
+      groupReadable: options?.groupReadable ?? false,
+      groupDeliveryPolicy: options?.groupDeliveryPolicy ?? (partialChannelAllow ? 'group_notice_and_dm' : 'dm_only'),
       approvers: [],
-      readers: [],
+      readers: options?.readers ? [...options.readers] : [],
     },
   }
 }
 
+function isRev0PartialGroupGuardRevisionId(revId: string): boolean {
+  return revId.startsWith(REV0_PARTIAL_GROUP_GUARD_REV_PREFIX)
+    && revId.length > REV0_PARTIAL_GROUP_GUARD_REV_PREFIX.length
+}
+
 function isRev0SettlementGuardRevisionId(revId: string): boolean {
-  return revId === REV0_SETTLEMENT_GUARD_REV_ID || revId === REV0_PARTIAL_ALLOW_GUARD_REV_ID
+  return revId === REV0_SETTLEMENT_GUARD_REV_ID
+    || revId === REV0_PARTIAL_ALLOW_GUARD_REV_ID
+    || isRev0PartialGroupGuardRevisionId(revId)
+}
+
+function buildRev0PartialGroupGuardRevisionId(deliveryKey: string): string {
+  const hash = createHash('sha256').update(deliveryKey).digest('hex').slice(0, 16)
+  return `${REV0_PARTIAL_GROUP_GUARD_REV_PREFIX}${hash}`
+}
+
+function extractFeishuGroupDeliveryBinding(
+  deliveryKey: string,
+): { readonly chatId: string; readonly person: VerifiedPerson } | null {
+  try {
+    const identity = parseIngressDeliveryKey(deliveryKey)
+    if (identity.provider !== 'feishu' || identity.chatType !== 'group') return null
+    const person: VerifiedPerson = identity.senderIds?.open_id !== undefined
+      ? { provider: 'feishu', appId: identity.appId, tenantId: identity.tenantId, family: 'open_id', value: identity.senderIds.open_id }
+      : identity.senderIds?.union_id !== undefined
+        ? { provider: 'feishu', appId: identity.appId, tenantId: identity.tenantId, family: 'union_id', value: identity.senderIds.union_id }
+        : identity.senderIds?.user_id !== undefined
+          ? { provider: 'feishu', appId: identity.appId, tenantId: identity.tenantId, family: 'user_id', value: identity.senderIds.user_id }
+          : {
+            provider: 'feishu',
+            appId: identity.appId,
+            tenantId: identity.tenantId,
+            family: identity.senderFamily ?? 'open_id',
+            value: identity.senderId,
+          }
+    return { chatId: identity.chatId, person }
+  } catch {
+    return null
+  }
+}
+
+interface Rev0PartialGroupGuardSpec {
+  readonly revisionId: string
+  readonly uploadRequestId: string
+  readonly tenantId: string
+  readonly projectCode: string
+  readonly groupReadable: boolean
+  readonly groupDeliveryPolicy: CloudReleaseManifest['desiredAudience']['groupDeliveryPolicy']
+  readonly reader: VerifiedPerson
+}
+
+function buildRev0PartialGroupGuardSpec(
+  deliveryKey: string,
+  pin: Record<string, unknown>,
+  revisionId: string,
+): Rev0PartialGroupGuardSpec | null {
+  const binding = extractFeishuGroupDeliveryBinding(deliveryKey)
+  if (binding === null) return null
+  const suffix = revisionId.startsWith(REV0_PARTIAL_GROUP_GUARD_REV_PREFIX)
+    ? revisionId.slice(REV0_PARTIAL_GROUP_GUARD_REV_PREFIX.length)
+    : createHash('sha256').update(deliveryKey).digest('hex').slice(0, 16)
+  const tenantId = typeof pin.tenantId === 'string' && pin.tenantId.length > 0
+    ? pin.tenantId
+    : REVOKED_TOMBSTONE_TENANT_ID
+  const projectCode = typeof pin.projectCode === 'string' && pin.projectCode.length > 0
+    ? pin.projectCode
+    : REVOKED_TOMBSTONE_PROJECT_CODE
+  const rawPolicy = pin.recipientPolicy
+  const groupDeliveryPolicy: CloudReleaseManifest['desiredAudience']['groupDeliveryPolicy'] = rawPolicy === 'dm_only'
+    || rawPolicy === 'approved_snapshot_to_group'
+    || rawPolicy === 'group_notice_and_dm'
+    ? rawPolicy
+    : 'group_notice_and_dm'
+  return {
+    revisionId,
+    uploadRequestId: `${REV0_PARTIAL_GROUP_GUARD_UPLOAD_PREFIX}${suffix}`,
+    tenantId,
+    projectCode,
+    groupReadable: pin.groupReadable === true,
+    groupDeliveryPolicy,
+    reader: binding.person,
+  }
 }
 
 function extractDeliveryKeyChatType(deliveryKey: string): string | null {
@@ -396,10 +484,13 @@ function selectV4Rev0GuardRevisionId(params: {
   const groupSettled = isSettledDeliveryStatus(params.groupNoticeStatus)
   if (!resultSettled && !groupSettled) return null
   if (resultSettled && groupSettled) return REV0_SETTLEMENT_GUARD_REV_ID
-  if (resultSettled && !groupSettled) {
-    return extractDeliveryKeyChatType(params.deliveryKey) === 'group'
-      ? REV0_PARTIAL_ALLOW_GUARD_REV_ID
+  if (extractDeliveryKeyChatType(params.deliveryKey) === 'group') {
+    return extractFeishuGroupDeliveryBinding(params.deliveryKey) !== null
+      ? buildRev0PartialGroupGuardRevisionId(params.deliveryKey)
       : REV0_SETTLEMENT_GUARD_REV_ID
+  }
+  if (resultSettled && !groupSettled) {
+    return REV0_SETTLEMENT_GUARD_REV_ID
   }
   return REV0_PARTIAL_ALLOW_GUARD_REV_ID
 }
@@ -521,6 +612,7 @@ const carriedTaskDeliverySendSchema = z.object({
   status: z.enum(['sent', 'unknown', 'suppressed']),
   reason: z.string().nullable(),
   updatedAt: z.string().min(1).optional(),
+  fullRecord: z.record(z.string(), z.unknown()).optional(),
 }).strict()
 
 type CarriedTaskDeliverySendRecord = z.infer<typeof carriedTaskDeliverySendSchema>
@@ -872,8 +964,10 @@ function enrichScopedWithdrawalsFromRevisions(
   },
 ): {
   readonly withdrawnLegacyActiveEmployeeIds: Set<string>
+  readonly uniqueTombstoneAttribution: Map<string, { readonly employeeId: string; readonly manifestDigest: string }>
 } {
   const withdrawnLegacyActiveEmployeeIds = new Set<string>()
+  const uniqueTombstoneAttribution = new Map<string, { readonly employeeId: string; readonly manifestDigest: string }>()
   const collectDigestsForRevIds = (revIds: Iterable<string>): string[] => {
     const out: string[] = []
     for (const revId of revIds) {
@@ -894,7 +988,7 @@ function enrichScopedWithdrawalsFromRevisions(
     }
   }
   if (durableLegacyTarget === undefined || legacyUnscopedIds.size === 0) {
-    return { withdrawnLegacyActiveEmployeeIds }
+    return { withdrawnLegacyActiveEmployeeIds, uniqueTombstoneAttribution }
   }
 
   const candidateEmpIds = new Set<string>([
@@ -920,6 +1014,10 @@ function enrichScopedWithdrawalsFromRevisions(
       const matched = matchSharedTombstoneEmployee(rev, candidateEmpIds)
       if (matched !== null) {
         attributedTombstoneRevIds.add(revId)
+        uniqueTombstoneAttribution.set(revId, {
+          employeeId: matched.employeeId,
+          manifestDigest: matched.manifestDigest,
+        })
         let list = matchedSharedTombstonesByEmp.get(matched.employeeId)
         if (list === undefined) {
           list = []
@@ -945,11 +1043,56 @@ function enrichScopedWithdrawalsFromRevisions(
     }
   }
 
+  const directAttributedEmpIds = new Set<string>(scopedMap.keys())
+  for (const empId of matchedSharedTombstonesByEmp.keys()) directAttributedEmpIds.add(empId)
+  for (const sharedMap of sharedEmployeeMaps) {
+    for (const empId of sharedMap.keys()) directAttributedEmpIds.add(empId)
+  }
+  for (const revMap of revisionMaps) {
+    for (const [revId, rev] of revMap) {
+      const verified = extractVerifiedSharedRevisionRecord(revId, rev)
+      if (verified !== null) directAttributedEmpIds.add(verified.employeeId)
+    }
+  }
+  const effectiveLegacyUnscopedIds = [...legacyUnscopedIds].filter(empId => !scopedMap.has(empId))
+  const unresolvedLegacyUnscopedIds = effectiveLegacyUnscopedIds.filter(empId => !directAttributedEmpIds.has(empId))
+  if (unattributedLegacyTombstones.length > 0) {
+    const soleEmpId = effectiveLegacyUnscopedIds.length === 1 ? effectiveLegacyUnscopedIds[0] : undefined
+    const soleUnresolvedEmpId = unresolvedLegacyUnscopedIds.length === 1 ? unresolvedLegacyUnscopedIds[0] : undefined
+    const soleTomb = unattributedLegacyTombstones.length === 1 ? unattributedLegacyTombstones[0] : undefined
+    if (soleEmpId !== undefined) {
+      for (const tomb of unattributedLegacyTombstones) {
+        uniqueTombstoneAttribution.set(tomb.revisionId, {
+          employeeId: soleEmpId,
+          manifestDigest: tomb.manifestDigest,
+        })
+      }
+    } else if (soleUnresolvedEmpId !== undefined && soleTomb !== undefined) {
+      uniqueTombstoneAttribution.set(soleTomb.revisionId, {
+        employeeId: soleUnresolvedEmpId,
+        manifestDigest: soleTomb.manifestDigest,
+      })
+    }
+  }
+
   const preserveReplacements = options?.preservePostRollbackReplacements === true
   const ledgerNewerRevSet = options?.ledgerNewerRevisionIds ?? new Set<string>()
   const revokedRevSet = options?.revokedRevisionSet ?? new Set<string>()
 
-  for (const empId of legacyUnscopedIds) {
+  const mergeApplicableLegacyTombstones = (
+    empId: string,
+    revIds: Set<string>,
+    digests: Set<string>,
+  ): void => {
+    for (const tomb of unattributedLegacyTombstones) {
+      const uniqueOwner = uniqueTombstoneAttribution.get(tomb.revisionId)
+      if (uniqueOwner !== undefined && uniqueOwner.employeeId !== empId) continue
+      revIds.add(tomb.revisionId)
+      digests.add(tomb.manifestDigest)
+    }
+  }
+
+  for (const empId of effectiveLegacyUnscopedIds) {
     const revIds = new Set<string>()
     const digests = new Set<string>()
     let maxSrcRev = 0
@@ -986,10 +1129,7 @@ function enrichScopedWithdrawalsFromRevisions(
         }
       }
       for (const d of collectDigestsForRevIds(revIds)) digests.add(d)
-      for (const tomb of unattributedLegacyTombstones) {
-        revIds.add(tomb.revisionId)
-        digests.add(tomb.manifestDigest)
-      }
+      mergeApplicableLegacyTombstones(empId, revIds, digests)
 
       if (isEntryActive && primaryMeta !== null) {
         const entryRevId = primaryMeta.revisionId
@@ -1035,13 +1175,14 @@ function enrichScopedWithdrawalsFromRevisions(
           }
         }
       }
+      mergeApplicableLegacyTombstones(empId, revIds, digests)
     }
 
     if (revIds.size > 0 || digests.size > 0) {
       mergeScopedWithdrawalRecord(durableLegacyTarget, empId, maxSrcRev, revIds, digests)
     }
   }
-  return { withdrawnLegacyActiveEmployeeIds }
+  return { withdrawnLegacyActiveEmployeeIds, uniqueTombstoneAttribution }
 }
 
 function isSettledDeliveryStatus(value: unknown): value is 'sent' | 'unknown' {
@@ -1250,15 +1391,64 @@ function computeSqliteLogicalStateDigest(db: DatabaseSync): string {
 function findFirstSqliteLogicalDiff(
   expectedDb: DatabaseSync,
   actualDb: DatabaseSync,
-  tombstoneUploadIdUpgrades?: {
-    readonly tableName: string
-    readonly fromToByKey: ReadonlyMap<string, { readonly from: string; readonly to: string }>
+  legacyBackfills?: {
+    readonly tombstoneUploadIds?: {
+      readonly tableName: string
+      readonly fromToByKey: ReadonlyMap<string, { readonly from: string; readonly to: string }>
+    } | undefined
+    readonly withdrawnPublications?: {
+      readonly tableName: string
+      readonly domainName: string
+      readonly allowedKeys: ReadonlySet<string>
+    } | undefined
   },
 ): string | null {
   const expectedTables = readSqliteLogicalTables(expectedDb)
-  const actualTables = readSqliteLogicalTables(actualDb, tombstoneUploadIdUpgrades)
+  const actualTables = readSqliteLogicalTables(actualDb, legacyBackfills?.tombstoneUploadIds)
   const allNames = [...new Set([...expectedTables.keys(), ...actualTables.keys()])].sort()
   for (const name of allNames) {
+    if (
+      legacyBackfills?.withdrawnPublications !== undefined
+      && name === legacyBackfills.withdrawnPublications.tableName
+    ) {
+      const domainName = legacyBackfills.withdrawnPublications.domainName
+      const allowedKeys = legacyBackfills.withdrawnPublications.allowedKeys
+      const expectedRows = readTableEntries(expectedDb, domainName, 'withdrawn_shared_publications')
+      const actualRows = readTableEntries(actualDb, domainName, 'withdrawn_shared_publications')
+      for (const key of actualRows.keys()) {
+        if (!expectedRows.has(key)) {
+          return `table '${name}' (extra withdrawn publication row '${key}' in current store)`
+        }
+      }
+      for (const [key, expRow] of expectedRows) {
+        const actRow = actualRows.get(key)
+        if (actRow !== undefined && canonicalizeSqliteCell(JSON.stringify(expRow)) === canonicalizeSqliteCell(JSON.stringify(actRow))) {
+          continue
+        }
+        if (!allowedKeys.has(key)) {
+          return actRow === undefined
+            ? `table '${name}' (missing withdrawn publication row '${key}' in current store)`
+            : `table '${name}' (row content mismatch for '${key}')`
+        }
+        if (actRow === undefined) continue
+        if (actRow.employeeId !== key) {
+          return `table '${name}' (invalid employeeId in current store row '${key}')`
+        }
+        const expRevs = new Set(Array.isArray(expRow.withdrawnRevisionIds) ? expRow.withdrawnRevisionIds : [])
+        const expDigests = new Set(Array.isArray(expRow.withdrawnManifestDigests) ? expRow.withdrawnManifestDigests : [])
+        const actRevs = Array.isArray(actRow.withdrawnRevisionIds) ? actRow.withdrawnRevisionIds : null
+        const actDigests = Array.isArray(actRow.withdrawnManifestDigests) ? actRow.withdrawnManifestDigests : null
+        if (
+          actRevs === null
+          || actDigests === null
+          || actRevs.some(id => !expRevs.has(id))
+          || actDigests.some(d => !expDigests.has(d))
+        ) {
+          return `table '${name}' (current store row '${key}' diverges from legacy backfill)`
+        }
+      }
+      continue
+    }
     const expected = expectedTables.get(name)
     const actual = actualTables.get(name)
     if (expected === undefined) {
@@ -1718,15 +1908,28 @@ function reconcileUpgradedV5DeliveryState(db: DatabaseSync, domainName: string):
   const pins = readTableEntries(db, domainName, 'pinned_deliveries')
   for (const [deliveryKey, pin] of pins) {
     if (typeof pin.revisionId !== 'string' || !isRev0SettlementGuardRevisionId(pin.revisionId)) continue
+    const binding = isRev0PartialGroupGuardRevisionId(pin.revisionId)
+      ? extractFeishuGroupDeliveryBinding(deliveryKey)
+      : null
+    const unwrapSyntheticGroupChat = binding !== null
+      && pin.generation === 0
+      && (pin.routeId === null || pin.routeId === undefined)
+      && (pin.boundRoute === null || pin.boundRoute === undefined)
+      && pin.boundGroupChatId === binding.chatId
     upsertTableRowIfExists(db, domainName, 'pinned_deliveries', deliveryKey, {
       ...pin,
       revisionId: 'rev-0',
       snapshotVersion: null,
       snapshotPath: null,
+      ...(unwrapSyntheticGroupChat ? { boundGroupChatId: null } : {}),
     })
   }
-  deleteTableRowIfExists(db, domainName, 'revisions', REV0_SETTLEMENT_GUARD_REV_ID)
-  deleteTableRowIfExists(db, domainName, 'revisions', REV0_PARTIAL_ALLOW_GUARD_REV_ID)
+  const existingRevs = readTableEntries(db, domainName, 'revisions')
+  for (const revId of existingRevs.keys()) {
+    if (isRev0SettlementGuardRevisionId(revId)) {
+      deleteTableRowIfExists(db, domainName, 'revisions', revId)
+    }
+  }
 
   // Mirror v4-settled static checklist tasks, standing-team tasks, two-channel group-to-DM dispatches,
   // and confirmed clarification replies onto `pinned_deliveries` so v5 and subsequent rollbacks stay aligned.
@@ -2777,6 +2980,7 @@ function buildReservationTombstoneRevision(params: {
   readonly targetSchemaVersion: number
   readonly revokedAt?: string | undefined
   readonly partialChannelAllow?: boolean | undefined
+  readonly manifestOverride?: CloudReleaseManifest | undefined
 }): Record<string, unknown> {
   return {
     revisionId: params.revisionId,
@@ -2784,7 +2988,7 @@ function buildReservationTombstoneRevision(params: {
     projectCode: REVOKED_TOMBSTONE_PROJECT_CODE,
     uploadRequestId: params.uploadRequestId,
     manifestDigest: params.manifestDigest,
-    manifest: buildFailClosedV4Manifest(
+    manifest: params.manifestOverride ?? buildFailClosedV4Manifest(
       REVOKED_TOMBSTONE_TENANT_ID,
       REVOKED_TOMBSTONE_PROJECT_CODE,
       params.partialChannelAllow === true,
@@ -4424,7 +4628,7 @@ export async function recoverStoreForBinaryRollback(options: {
         }
       }
       const v5WithdrawnTableTarget = new Map<string, MutableScopedWithdrawal>()
-      enrichScopedWithdrawalsFromRevisions(
+      const { uniqueTombstoneAttribution } = enrichScopedWithdrawalsFromRevisions(
         finalScopedWithdrawals,
         carriedLegacyUnscopedWithdrawals,
         [newerRevisions, backupRevisions],
@@ -4473,6 +4677,7 @@ export async function recoverStoreForBinaryRollback(options: {
         ...carriedLegacyUnscopedWithdrawals,
       ])
       withdrawnSharedEmployeeIds.push(...withdrawnSharedEmployeeIdSet)
+      const legacyBackfilledWithdrawnKeys = new Set<string>()
       if (options.targetSchemaVersion >= CLOUD_DEPLOYMENT_SCHEMA_VERSION) {
         for (const [empId, rec] of finalScopedWithdrawals) {
           mergeScopedWithdrawalRecord(
@@ -4482,6 +4687,29 @@ export async function recoverStoreForBinaryRollback(options: {
             rec.withdrawnRevisionIds,
             rec.withdrawnManifestDigests,
           )
+        }
+        if (isAlreadyRecoveredInput) {
+          const ledgerOmittedRestoredSha = sameBackupActiveRollbackLedgers.some(
+            ({ ledger }) => ledger.restoredStateSha256 === undefined,
+          )
+          const legacyDigestOmittedScopedEmpIds = new Set<string>()
+          for (const { ledger } of sameBackupActiveRollbackLedgers) {
+            for (const rec of ledger.preservedRevocations.withdrawnSharedEmployees ?? []) {
+              if (rec.withdrawnManifestDigests === undefined || rec.withdrawnManifestDigests.length === 0) {
+                legacyDigestOmittedScopedEmpIds.add(rec.employeeId)
+              }
+            }
+          }
+          for (const [empId, rec] of v5WithdrawnTableTarget) {
+            if (rec.withdrawnRevisionIds.size === 0 && rec.withdrawnManifestDigests.size === 0) continue
+            if (
+              ledgerOmittedRestoredSha
+              || carriedLegacyUnscopedWithdrawals.has(empId)
+              || legacyDigestOmittedScopedEmpIds.has(empId)
+            ) {
+              legacyBackfilledWithdrawnKeys.add(empId)
+            }
+          }
         }
         applyWithdrawnSharedPublicationsToDb(
           restoredDb,
@@ -4709,7 +4937,7 @@ export async function recoverStoreForBinaryRollback(options: {
           if (priorTeamSends !== undefined) {
             for (const dKey of [...priorTeamSends.keys()].sort()) {
               const item = priorTeamSends.get(dKey)
-              if (item === undefined) continue
+              if (item === undefined || item.fullRecord !== undefined) continue
               nextSends[dKey] = { status: item.status, reason: item.reason }
               restoredTeamDeliveryKeys.add(dKey)
               teamChanged = true
@@ -4733,6 +4961,85 @@ export async function recoverStoreForBinaryRollback(options: {
             ...(nextSendReason !== undefined ? { sendReason: nextSendReason } : {}),
             ...(nextUpdatedAt !== undefined ? { updatedAt: nextUpdatedAt } : {}),
           })
+        }
+      }
+      if (tableExists(restoredDb, TEAM_EXECUTION_DOMAIN_NAME, 'tasks')) {
+        const isTerminalTeamStatus = (value: unknown): value is 'sent' | 'unknown' | 'suppressed' => (
+          value === 'sent' || value === 'unknown' || value === 'suppressed'
+        )
+        if (!isAlreadyRecoveredInput) {
+          for (const [taskKey, newerTeamTask] of newerTeamTasks) {
+            if (backupTeamTasks.has(taskKey)) continue
+            const newerSends = readTaskDeliverySends(newerTeamTask)
+            let settledKey: string | null = null
+            let settledStatus: 'sent' | 'unknown' | 'suppressed' | null = null
+            let settledReason: string | null = null
+            for (const [dKey, rawSend] of Object.entries(newerSends)) {
+              if (typeof rawSend !== 'object' || rawSend === null || Array.isArray(rawSend)) continue
+              const sendObj = rawSend as Record<string, unknown>
+              if (isTerminalTeamStatus(sendObj.status)) {
+                settledKey = dKey
+                settledStatus = sendObj.status
+                settledReason = typeof sendObj.reason === 'string' ? sendObj.reason : null
+                if (isSettledDeliveryStatus(sendObj.status)) {
+                  settledTaskSendStatusByDeliveryKey.set(dKey, sendObj.status)
+                }
+              }
+            }
+            if (
+              settledStatus === null
+              && typeof newerTeamTask.deliveryKey === 'string'
+              && newerTeamTask.deliveryKey.length > 0
+              && isTerminalTeamStatus(newerTeamTask.sendStatus)
+            ) {
+              settledKey = newerTeamTask.deliveryKey
+              settledStatus = newerTeamTask.sendStatus
+              settledReason = typeof newerTeamTask.sendReason === 'string' ? newerTeamTask.sendReason : null
+              if (isSettledDeliveryStatus(newerTeamTask.sendStatus)) {
+                settledTaskSendStatusByDeliveryKey.set(newerTeamTask.deliveryKey, newerTeamTask.sendStatus)
+              }
+            }
+            if (settledKey === null || settledStatus === null) continue
+            upsertTableRowIfExists(restoredDb, TEAM_EXECUTION_DOMAIN_NAME, 'tasks', taskKey, newerTeamTask)
+            if (typeof newerTeamTask.deliveryKey === 'string' && newerTeamTask.deliveryKey.length > 0) {
+              restoredTeamDeliveryKeys.add(newerTeamTask.deliveryKey)
+            }
+            for (const dKey of Object.keys(newerSends)) restoredTeamDeliveryKeys.add(dKey)
+            restoredTeamDeliveryKeys.add(settledKey)
+            const newerUpdatedAt = typeof newerTeamTask.updatedAt === 'string' && newerTeamTask.updatedAt.length > 0
+              ? newerTeamTask.updatedAt
+              : undefined
+            carriedTeamDeliverySends.push({
+              taskKey,
+              deliveryKey: settledKey,
+              status: settledStatus,
+              reason: settledReason,
+              ...(newerUpdatedAt !== undefined ? { updatedAt: newerUpdatedAt } : {}),
+              fullRecord: newerTeamTask,
+            })
+          }
+        } else {
+          for (const taskKey of [...priorCarriedTeamSendsByTaskKey.keys()].sort()) {
+            if (backupTeamTasks.has(taskKey)) continue
+            const mapForTask = priorCarriedTeamSendsByTaskKey.get(taskKey)
+            if (mapForTask === undefined) continue
+            for (const dKey of [...mapForTask.keys()].sort()) {
+              const item = mapForTask.get(dKey)
+              if (item === undefined || item.fullRecord === undefined) continue
+              upsertTableRowIfExists(restoredDb, TEAM_EXECUTION_DOMAIN_NAME, 'tasks', taskKey, item.fullRecord)
+              if (typeof item.fullRecord.deliveryKey === 'string' && item.fullRecord.deliveryKey.length > 0) {
+                restoredTeamDeliveryKeys.add(item.fullRecord.deliveryKey)
+              }
+              for (const k of Object.keys(readTaskDeliverySends(item.fullRecord))) {
+                restoredTeamDeliveryKeys.add(k)
+              }
+              restoredTeamDeliveryKeys.add(item.deliveryKey)
+              if (isSettledDeliveryStatus(item.status)) {
+                settledTaskSendStatusByDeliveryKey.set(item.deliveryKey, item.status)
+              }
+              carriedTeamDeliverySends.push(item)
+            }
+          }
         }
       }
 
@@ -4872,6 +5179,7 @@ export async function recoverStoreForBinaryRollback(options: {
         || (backupRev0ForGuard !== undefined && backupRev0ForGuard.manifest !== null && backupRev0ForGuard.manifest !== undefined)
       let needsRev0SettlementGuard = false
       let needsRev0PartialAllowGuard = false
+      const neededRev0PartialGroupGuards = new Map<string, Rev0PartialGroupGuardSpec>()
       const suppressedAuditDeliveryKeys = new Set<string>()
       const allWebAuditDeliveryKeys = new Set<string>()
       for (const auditRow of newerWebAudit.values()) {
@@ -5016,6 +5324,22 @@ export async function recoverStoreForBinaryRollback(options: {
             settledPin.snapshotPath = REVOKED_TOMBSTONE_SNAPSHOT_PATH
             if (v4Rev0GuardId === REV0_PARTIAL_ALLOW_GUARD_REV_ID) {
               needsRev0PartialAllowGuard = true
+            } else if (isRev0PartialGroupGuardRevisionId(v4Rev0GuardId)) {
+              const binding = extractFeishuGroupDeliveryBinding(deliveryKey)
+              const spec = buildRev0PartialGroupGuardSpec(deliveryKey, settledPin, v4Rev0GuardId)
+              if (binding !== null && spec !== null) {
+                if (
+                  (settledPin.boundGroupChatId === null || settledPin.boundGroupChatId === undefined)
+                  && (settledPin.boundRoute === null || settledPin.boundRoute === undefined)
+                  && (settledPin.routeId === null || settledPin.routeId === undefined)
+                ) {
+                  settledPin.boundGroupChatId = binding.chatId
+                }
+                neededRev0PartialGroupGuards.set(spec.revisionId, spec)
+              } else {
+                settledPin.revisionId = REV0_SETTLEMENT_GUARD_REV_ID
+                needsRev0SettlementGuard = true
+              }
             } else {
               needsRev0SettlementGuard = true
             }
@@ -5125,6 +5449,19 @@ export async function recoverStoreForBinaryRollback(options: {
                 carriedPin.revisionId = postV4GuardId
                 carriedPin.snapshotVersion = REVOKED_TOMBSTONE_SNAPSHOT_VERSION
                 carriedPin.snapshotPath = REVOKED_TOMBSTONE_SNAPSHOT_PATH
+                if (isRev0PartialGroupGuardRevisionId(postV4GuardId)) {
+                  const binding = extractFeishuGroupDeliveryBinding(deliveryKey)
+                  if (
+                    binding !== null
+                    && (carriedPin.boundGroupChatId === null || carriedPin.boundGroupChatId === undefined)
+                    && (carriedPin.boundRoute === null || carriedPin.boundRoute === undefined)
+                    && (carriedPin.routeId === null || carriedPin.routeId === undefined)
+                  ) {
+                    carriedPin.boundGroupChatId = binding.chatId
+                  } else if (binding === null) {
+                    carriedPin.revisionId = REV0_SETTLEMENT_GUARD_REV_ID
+                  }
+                }
               }
             }
           }
@@ -5148,6 +5485,13 @@ export async function recoverStoreForBinaryRollback(options: {
             needsRev0SettlementGuard = true
           } else if (entry.pin.revisionId === REV0_PARTIAL_ALLOW_GUARD_REV_ID) {
             needsRev0PartialAllowGuard = true
+          } else if (typeof entry.pin.revisionId === 'string' && isRev0PartialGroupGuardRevisionId(entry.pin.revisionId)) {
+            const spec = buildRev0PartialGroupGuardSpec(deliveryKey, entry.pin, entry.pin.revisionId)
+            if (spec !== null) {
+              neededRev0PartialGroupGuards.set(spec.revisionId, spec)
+            } else {
+              needsRev0SettlementGuard = true
+            }
           }
         }
         upsertTableRowIfExists(restoredDb, domainName, 'pinned_deliveries', deliveryKey, entry.pin)
@@ -5340,20 +5684,25 @@ export async function recoverStoreForBinaryRollback(options: {
           }
         }
       }
+      const registerWithdrawnSharedUploadForRev = (revId: string, uploadId: string): void => {
+        withdrawnSharedUploadRequestIds.add(uploadId)
+        const existing = withdrawnSharedUploadIdByRevId.get(revId)
+        if (existing !== undefined && existing !== uploadId) {
+          ambiguousSharedRevIds.add(revId)
+          withdrawnSharedUploadIdByRevId.delete(revId)
+        } else if (!ambiguousSharedRevIds.has(revId)) {
+          withdrawnSharedUploadIdByRevId.set(revId, uploadId)
+        }
+      }
       for (const [empId, rec] of finalScopedWithdrawals) {
         for (const revId of rec.withdrawnRevisionIds) {
           const rawDigest = readValidManifestDigestForRevision(newerRevisions, revId)
           if (rawDigest === null) continue
-          const uploadId = computeSharedUploadRequestId(empId, rawDigest)
-          withdrawnSharedUploadRequestIds.add(uploadId)
-          const existing = withdrawnSharedUploadIdByRevId.get(revId)
-          if (existing !== undefined && existing !== uploadId) {
-            ambiguousSharedRevIds.add(revId)
-            withdrawnSharedUploadIdByRevId.delete(revId)
-          } else if (!ambiguousSharedRevIds.has(revId)) {
-            withdrawnSharedUploadIdByRevId.set(revId, uploadId)
-          }
+          registerWithdrawnSharedUploadForRev(revId, computeSharedUploadRequestId(empId, rawDigest))
         }
+      }
+      for (const [revId, attr] of uniqueTombstoneAttribution) {
+        registerWithdrawnSharedUploadForRev(revId, computeSharedUploadRequestId(attr.employeeId, attr.manifestDigest))
       }
       const upgradedLegacyTombstoneUploadIds = new Map<string, { readonly from: string; readonly to: string }>()
 
@@ -5452,6 +5801,29 @@ export async function recoverStoreForBinaryRollback(options: {
         })
         upsertTableRowIfExists(restoredDb, domainName, 'revisions', REV0_PARTIAL_ALLOW_GUARD_REV_ID, partialGuardTombstone)
       }
+      if (options.targetSchemaVersion < CLOUD_DEPLOYMENT_SCHEMA_VERSION && neededRev0PartialGroupGuards.size > 0) {
+        for (const guardRevId of [...neededRev0PartialGroupGuards.keys()].sort()) {
+          if (backupRevisions.has(guardRevId)) continue
+          const spec = neededRev0PartialGroupGuards.get(guardRevId)
+          if (spec === undefined) continue
+          const groupGuardTombstone = buildReservationTombstoneRevision({
+            revisionId: spec.revisionId,
+            snapshotVersion: REVOKED_TOMBSTONE_SNAPSHOT_VERSION,
+            manifestDigest: '0'.repeat(64),
+            createdAt: nowIso,
+            uploadRequestId: spec.uploadRequestId,
+            lastError: 'Channel-preserving v4 group settlement guard for partially settled rev-0 delivery across binary rollback',
+            targetSchemaVersion: options.targetSchemaVersion,
+            partialChannelAllow: true,
+            manifestOverride: buildFailClosedV4Manifest(spec.tenantId, spec.projectCode, true, {
+              groupReadable: spec.groupReadable,
+              groupDeliveryPolicy: spec.groupDeliveryPolicy,
+              readers: [spec.reader],
+            }),
+          })
+          upsertTableRowIfExists(restoredDb, domainName, 'revisions', spec.revisionId, groupGuardTombstone)
+        }
+      }
 
       const existingRestoredRevs = readTableEntries(restoredDb, domainName, 'revisions')
       for (const entry of carriedPostBackupDeliveries) {
@@ -5521,11 +5893,25 @@ export async function recoverStoreForBinaryRollback(options: {
       restoredStateSha256 = computeSqliteLogicalStateDigest(restoredDb)
       if (isAlreadyRecoveredInput) {
         await withReadOnlySqliteInspection(options.newerSqlitePath, (newerVerifyDb) => {
+          const hasLegacyBackfills = upgradedLegacyTombstoneUploadIds.size > 0 || legacyBackfilledWithdrawnKeys.size > 0
           const logicalDiff = findFirstSqliteLogicalDiff(
             restoredDb,
             newerVerifyDb,
-            upgradedLegacyTombstoneUploadIds.size > 0
-              ? { tableName: `u_${domainName}_revisions`, fromToByKey: upgradedLegacyTombstoneUploadIds }
+            hasLegacyBackfills
+              ? {
+                ...(upgradedLegacyTombstoneUploadIds.size > 0
+                  ? { tombstoneUploadIds: { tableName: `u_${domainName}_revisions`, fromToByKey: upgradedLegacyTombstoneUploadIds } }
+                  : {}),
+                ...(legacyBackfilledWithdrawnKeys.size > 0
+                  ? {
+                    withdrawnPublications: {
+                      tableName: `u_${domainName}_withdrawn_shared_publications`,
+                      domainName,
+                      allowedKeys: legacyBackfilledWithdrawnKeys,
+                    },
+                  }
+                  : {}),
+              }
               : undefined,
           )
           if (logicalDiff !== null) {

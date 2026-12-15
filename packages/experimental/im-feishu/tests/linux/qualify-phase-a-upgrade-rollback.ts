@@ -2369,13 +2369,14 @@ systemctl daemon-reload`)
      const pGood = await postJson('/v1/org/employees/publish', ${JSON.stringify(liveV4PostRollbackPub.deviceToken)}, goodV2);
      console.log(JSON.stringify({
        pBadStatus: pBad.status, uBadStatus: uBad.status, pGoodStatus: pGood.status,
-       employeeId: pBad.body.employee.employeeId, badV1, freshV3,
+       employeeId: pBad.body.employee.employeeId, badRevId: pBad.body.employee.revisionId, badV1, freshV3,
      }));`,
   )) as {
     readonly pBadStatus: number
     readonly uBadStatus: number
     readonly pGoodStatus: number
     readonly employeeId: string
+    readonly badRevId: string
     readonly badV1: unknown
     readonly freshV3: unknown
   }
@@ -2395,6 +2396,43 @@ systemctl daemon-reload`)
     '--require-stopped-unit', 'dsh-im-a-resident.service',
   ])
   requireCondition(withdrawRbRes.code === 0, `Same-schema v5 withdrawal rollback failed: ${withdrawRbRes.stderr}`)
+  // Finding 1.1ab: simulate legacy unscoped `5 -> 5` state (withdrawnSharedEmployees dropped,
+  // `withdrawn_shared_publications` row deleted, tombstone stripped to `reserved-before-binary-rollback:<revId>`,
+  // and `restoredStateSha256` cleared) and verify Retry #1 backfills durable v5 state and Retry #2 matches cleanly!
+  await inside(
+    '/opt/octopus/current/bin/node', '--input-type=module', '-e',
+    `import { readFileSync, writeFileSync } from 'node:fs';
+     import { DatabaseSync } from 'node:sqlite';
+     const lp = '/var/lib/dsh-im/a/state/revocations-carryforward.json';
+     const ledger = JSON.parse(readFileSync(lp, 'utf8'));
+     ledger.preservedRevocations.withdrawnSharedEmployees = (ledger.preservedRevocations.withdrawnSharedEmployees ?? [])
+       .filter(r => r.employeeId !== ${JSON.stringify(withdrawSeed.employeeId)});
+     delete ledger.restoredStateSha256;
+     writeFileSync(lp, JSON.stringify(ledger, null, 2));
+     const db = new DatabaseSync('/var/lib/dsh-im/a/state/tenant-runtime.sqlite');
+     db.prepare('DELETE FROM "u_im_cloud_deployment_withdrawn_shared_publications" WHERE key = ?').run(${JSON.stringify(withdrawSeed.employeeId)});
+     const revRow = db.prepare('SELECT value FROM "u_im_cloud_deployment_revisions" WHERE key = ?').get(${JSON.stringify(withdrawSeed.badRevId)});
+     if (revRow) {
+       const parsed = JSON.parse(revRow.value);
+       parsed.uploadRequestId = 'reserved-before-binary-rollback:' + ${JSON.stringify(withdrawSeed.badRevId)};
+       db.prepare('UPDATE "u_im_cloud_deployment_revisions" SET value = ? WHERE key = ?').run(JSON.stringify(parsed), ${JSON.stringify(withdrawSeed.badRevId)});
+     }
+     db.close();`,
+  )
+  await inside('chown', '-R', 'dsh-im-a:dsh-im-a', '/var/lib/dsh-im/a/state')
+  await inside('chmod', '0600', '/var/lib/dsh-im/a/state/tenant-runtime.sqlite', '/var/lib/dsh-im/a/state/revocations-carryforward.json')
+  for (const retryNum of [1, 2]) {
+    const withdrawRetry = await insideExit([
+      '/opt/octopus/bin/octopus-store-recovery', 'recover-rollback',
+      '--backup-dir', withdrawBkpDir,
+      '--newer-sqlite', '/var/lib/dsh-im/a/state/tenant-runtime.sqlite',
+      '--output-sqlite', '/var/lib/dsh-im/a/state/tenant-runtime.sqlite',
+      '--target-schema-version', '5',
+      '--owner', 'dsh-im-a:dsh-im-a',
+      '--require-stopped-unit', 'dsh-im-a-resident.service',
+    ])
+    requireCondition(withdrawRetry.code === 0, `Same-schema 5->5 legacy unscoped retry #${retryNum} failed: ${withdrawRetry.stderr}`)
+  }
   await inside('systemctl', 'start', 'dsh-im-a-resident.service')
   await waitForResidentTlsReady(5)
 
@@ -2631,6 +2669,17 @@ systemctl daemon-reload`)
     '--require-stopped-unit', 'dsh-im-a-resident.service',
   ])
   requireCondition(rb11vwRetry1.code === 0, `Legacy digest-omitted rollback retry #1 failed: ${rb11vwRetry1.stderr}`)
+  const rb11vwRetry2 = await insideExit([
+    '/opt/octopus/bin/octopus-store-recovery', 'recover-rollback',
+    '--backup-dir', cycle3V4BackupDir,
+    '--newer-sqlite', '/var/lib/dsh-im/a/state/tenant-runtime.sqlite',
+    '--output-sqlite', '/var/lib/dsh-im/a/state/tenant-runtime.sqlite',
+    '--target-schema-version', '4',
+    '--target-release-dir', legacyV4Dir,
+    '--owner', 'dsh-im-a:dsh-im-a',
+    '--require-stopped-unit', 'dsh-im-a-resident.service',
+  ])
+  requireCondition(rb11vwRetry2.code === 0, `Legacy digest-omitted rollback retry #2 failed: ${rb11vwRetry2.stderr}`)
 
   await inside('systemctl', 'start', 'dsh-im-a-resident.service')
   await waitForResidentTlsReady(4)

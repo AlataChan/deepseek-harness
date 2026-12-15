@@ -8869,14 +8869,16 @@ describe('Phase A: Real legacy v4 binary-rollback enforcement, ingress route rec
         expect(Array.isArray(noDigestAfterRetry2?.withdrawnManifestDigests)).toBe(true)
         expect((noDigestAfterRetry2?.withdrawnManifestDigests as string[]).length).toBeGreaterThan(0)
 
-        // On rolled-back v4: re-publish legacy-unscoped `postEmp` AND publish a clean v2 replacement for `emp-c1-scoped`!
+        // On rolled-back v4: uniquely 1-to-1 legacy-unscoped `postEmp` exact replay MUST already fail on live v4 (409),
+        // while a clean v2 replacement for `emp-c1-scoped` publishes cleanly!
         const scopedCleanV2 = await buildDirectEmployeeBundle({
           baseDir: t1.empWs, tenantId: 'tenant-c1', empId: 'emp-c1-scoped', empName: 'Scoped Clean v2', sourceRevision: 2, promptText: 'scoped clean v2', inventory: caps.capabilities,
         })
         r = await t1.startRoute()
         b = await t1.boot(v4RuntimePlugin, 'v4-2.sock')
         const dev4After = b.store.authenticateDeviceToken(enr.deviceToken)
-        await b.store.publishSharedEmployee(dev4After, postEmp.manifest, postEmp.files)
+        await expect(b.store.publishSharedEmployee(dev4After, postEmp.manifest, postEmp.files))
+          .rejects.toMatchObject({ statusCode: 409 })
         await b.store.publishSharedEmployee(dev4After, scopedCleanV2.manifest, scopedCleanV2.files)
         await b.dispose()
         await r.close()
@@ -10077,6 +10079,617 @@ describe('Phase A: Real legacy v4 binary-rollback enforcement, ingress route rec
             expect((await readFile(join(siblingPubRoot, 'current'), 'utf8')).trim()).toBe('v9')
           }
         }
+      }
+
+      // -----------------------------------------------------------------------
+      // Contract 4 (1.1ab): Legacy unscoped post-backup withdrawals with legacy
+      // tombstones across 5->5 retry, 1-to-1 v5->v4 retry, and N>=2 ambiguous
+      // limit vs v5 enforcement, preserving authorized Clean v2 replacements.
+      // -----------------------------------------------------------------------
+      {
+        // (4a) Same-schema 5->5 legacy unscoped retry #1 + #2 + live mutation refusal control:
+        const t55 = await setupTenant('c4-11ab-55', 'tenant-11ab-55')
+        let r = await t55.startRoute()
+        let b = await t55.boot(runtimePlugin, 'v5-init.sock')
+        const { enr: enr55, caps: caps55 } = await t55.enroll(b.addr.port, b.store, false)
+        const adm55Init = b.store.authenticateAdminSessionToken(enr55.adminSession.sessionToken)
+        await b.store.setSharedPublishing(adm55Init, true)
+        const dev55 = b.store.authenticateDeviceToken(enr55.deviceToken)
+        const pre55 = await buildDirectEmp({
+          baseDir: t55.empWs, tenantId: 'tenant-11ab-55', empId: 'emp-pre-55',
+          empName: 'Pre 55 v1', sourceRevision: 1, promptText: 'pre 55 v1', inventory: caps55.capabilities,
+        })
+        const pubPre55 = await b.store.publishSharedEmployee(dev55, pre55.manifest, pre55.files)
+        await b.dispose()
+        await r.close()
+
+        const bkp55 = join(t55.root, 'bkp-v5')
+        await createVerifiedStoreBackup({
+          sqlitePath: t55.sqlitePath, backupDir: bkp55, recordInLineage: true, expectedTenantId: 'tenant-11ab-55',
+        })
+        r = await t55.startRoute()
+        b = await t55.boot(runtimePlugin, 'v5-act.sock')
+        const adm55 = b.store.authenticateAdminSessionToken(enr55.adminSession.sessionToken)
+        const dev55b = b.store.authenticateDeviceToken(enr55.deviceToken)
+        await b.store.unpublishSharedEmployee(adm55, pubPre55.employee.employeeId, pubPre55.employee.revisionId)
+        const post55 = await buildDirectEmp({
+          baseDir: t55.empWs, tenantId: 'tenant-11ab-55', empId: 'emp-post-55',
+          empName: 'Post 55 v1', sourceRevision: 1, promptText: 'post 55 v1', inventory: caps55.capabilities,
+        })
+        const pubPost55 = await b.store.publishSharedEmployee(dev55b, post55.manifest, post55.files)
+        await b.store.unpublishSharedEmployee(adm55, pubPost55.employee.employeeId, pubPost55.employee.revisionId)
+        await b.dispose()
+        await r.close()
+
+        await recoverStoreForBinaryRollback({
+          backupDir: bkp55, newerSqlitePath: t55.sqlitePath, outputSqlitePath: t55.sqlitePath,
+          ingressSqlitePath: t55.ingressSqlitePath, targetSchemaVersion: 5, expectedTenantId: 'tenant-11ab-55',
+        })
+        const lp55 = join(t55.stateDir, 'revocations-carryforward.json')
+        const ledger55 = JSON.parse(await readFile(lp55, 'utf8')) as Record<string, unknown>
+        const pr55 = ledger55.preservedRevocations as Record<string, unknown>
+        delete pr55.withdrawnSharedEmployees
+        delete ledger55.restoredStateSha256
+        await writeFile(lp55, JSON.stringify(ledger55, null, 2))
+        {
+          const db55 = new DatabaseSync(t55.sqlitePath)
+          db55.exec('DELETE FROM "u_im_cloud_deployment_withdrawn_shared_publications"')
+          const revRow = db55.prepare('SELECT value FROM "u_im_cloud_deployment_revisions" WHERE key = ?')
+            .get(pubPost55.employee.revisionId) as { value: string }
+          const parsed = JSON.parse(revRow.value) as Record<string, unknown>
+          parsed.uploadRequestId = `reserved-before-binary-rollback:${pubPost55.employee.revisionId}`
+          db55.prepare('UPDATE "u_im_cloud_deployment_revisions" SET value = ? WHERE key = ?')
+            .run(JSON.stringify(parsed), pubPost55.employee.revisionId)
+          db55.close()
+        }
+
+        // Retry #1 backfills `withdrawn_shared_publications` and upgrades 1-to-1 tombstone; Retry #2 is byte-identical:
+        for (let i = 0; i < 2; i += 1) {
+          await recoverStoreForBinaryRollback({
+            backupDir: bkp55, newerSqlitePath: t55.sqlitePath, outputSqlitePath: t55.sqlitePath,
+            ingressSqlitePath: t55.ingressSqlitePath, targetSchemaVersion: 5, expectedTenantId: 'tenant-11ab-55',
+          })
+        }
+        r = await t55.startRoute()
+        b = await t55.boot(runtimePlugin, 'v5-rb.sock')
+        const dev55Rb = b.store.authenticateDeviceToken(enr55.deviceToken)
+        await expect(b.store.publishSharedEmployee(dev55Rb, post55.manifest, post55.files))
+          .rejects.toMatchObject({ code: 'CAS_CONFLICT', statusCode: 409 })
+        const post55CleanV2 = await buildDirectEmp({
+          baseDir: t55.empWs, tenantId: 'tenant-11ab-55', empId: 'emp-post-55',
+          empName: 'Post 55 Clean v2', sourceRevision: 2, promptText: 'post 55 clean v2', inventory: caps55.capabilities,
+        })
+        const pubClean55 = await b.store.publishSharedEmployee(dev55Rb, post55CleanV2.manifest, post55CleanV2.files)
+        expect(pubClean55.employee.employeeId).toBe(pubPost55.employee.employeeId)
+        await b.dispose()
+        await r.close()
+        // Retry after live post-rollback Clean v2 mutation MUST refuse fail-closed:
+        await expect(recoverStoreForBinaryRollback({
+          backupDir: bkp55, newerSqlitePath: t55.sqlitePath, outputSqlitePath: t55.sqlitePath,
+          ingressSqlitePath: t55.ingressSqlitePath, targetSchemaVersion: 5, expectedTenantId: 'tenant-11ab-55',
+        })).rejects.toMatchObject({ code: 'ROLLBACK_PROJECTION_UNSAFE' })
+
+        // (4b) Cross-schema v5->v4 1-to-1 legacy unscoped post-backup retry #1/#2 -> live v4 409 + Clean v2 -> v4->v5:
+        const t1to1 = await setupTenant('c4-11ab-v4-1to1', 'tenant-11ab-1to1')
+        r = await t1to1.startRoute()
+        b = await t1to1.boot(v4RuntimePlugin, 'v4-init.sock')
+        const { enr: enr1, caps: caps1 } = await t1to1.enroll(b.addr.port, b.store, true)
+        await b.store.setSharedPublishing(b.store.authenticateAdminSessionToken(enr1.adminSession.sessionToken), true)
+        const dev1Init = b.store.authenticateDeviceToken(enr1.deviceToken)
+        const pre1 = await buildDirectEmp({
+          baseDir: t1to1.empWs, tenantId: 'tenant-11ab-1to1', empId: 'emp-pre-1to1',
+          empName: 'Pre 1to1 v1', sourceRevision: 1, promptText: 'pre 1to1 v1', inventory: caps1.capabilities,
+        })
+        const pubPre1 = await b.store.publishSharedEmployee(dev1Init, pre1.manifest, pre1.files)
+        await b.dispose()
+        await r.close()
+
+        const bkp1 = join(t1to1.root, 'bkp-v4')
+        await upgradeStoreWithVerifiedBackup({ sqlitePath: t1to1.sqlitePath, backupDir: bkp1, expectedTenantId: 'tenant-11ab-1to1' })
+        r = await t1to1.startRoute()
+        b = await t1to1.boot(runtimePlugin, 'v5-c1.sock')
+        const adm1 = b.store.authenticateAdminSessionToken(enr1.adminSession.sessionToken)
+        const dev1V5 = b.store.authenticateDeviceToken(enr1.deviceToken)
+        await b.store.unpublishSharedEmployee(adm1, pubPre1.employee.employeeId, pubPre1.employee.revisionId)
+        const post1 = await buildDirectEmp({
+          baseDir: t1to1.empWs, tenantId: 'tenant-11ab-1to1', empId: 'emp-post-1to1',
+          empName: 'Post 1to1 v1', sourceRevision: 1, promptText: 'post 1to1 v1', inventory: caps1.capabilities,
+        })
+        const pubPost1 = await b.store.publishSharedEmployee(dev1V5, post1.manifest, post1.files)
+        await b.store.unpublishSharedEmployee(adm1, pubPost1.employee.employeeId, pubPost1.employee.revisionId)
+        const nd1 = await buildDirectEmp({
+          baseDir: t1to1.empWs, tenantId: 'tenant-11ab-1to1', empId: 'emp-nd-1to1',
+          empName: 'ND 1to1 v1', sourceRevision: 1, promptText: 'nd 1to1 v1', inventory: caps1.capabilities,
+        })
+        const pubNd1 = await b.store.publishSharedEmployee(dev1V5, nd1.manifest, nd1.files)
+        await b.store.unpublishSharedEmployee(adm1, pubNd1.employee.employeeId, pubNd1.employee.revisionId)
+        await b.dispose()
+        await r.close()
+
+        await recoverStoreForBinaryRollback({
+          backupDir: bkp1, newerSqlitePath: t1to1.sqlitePath, outputSqlitePath: t1to1.sqlitePath,
+          ingressSqlitePath: t1to1.ingressSqlitePath, targetSchemaVersion: 4, expectedTenantId: 'tenant-11ab-1to1',
+        })
+        const lp1 = join(t1to1.stateDir, 'revocations-carryforward.json')
+        const ledger1 = JSON.parse(await readFile(lp1, 'utf8')) as Record<string, unknown>
+        const pr1 = ledger1.preservedRevocations as Record<string, unknown>
+        pr1.withdrawnSharedEmployees = ((pr1.withdrawnSharedEmployees as Array<Record<string, unknown>> | undefined) ?? [])
+          .filter(rec => rec.employeeId === pubNd1.employee.employeeId)
+          .map((rec) => {
+            const copy = { ...rec }
+            delete copy.withdrawnManifestDigests
+            return copy
+          })
+        delete ledger1.restoredStateSha256
+        await writeFile(lp1, JSON.stringify(ledger1, null, 2))
+        {
+          const db1 = new DatabaseSync(t1to1.sqlitePath)
+          for (const revId of [pubPost1.employee.revisionId, pubNd1.employee.revisionId]) {
+            const row = db1.prepare('SELECT value FROM "u_im_cloud_deployment_revisions" WHERE key = ?').get(revId) as { value: string }
+            const parsed = JSON.parse(row.value) as Record<string, unknown>
+            parsed.uploadRequestId = `reserved-before-binary-rollback:${revId}`
+            db1.prepare('UPDATE "u_im_cloud_deployment_revisions" SET value = ? WHERE key = ?').run(JSON.stringify(parsed), revId)
+          }
+          db1.close()
+        }
+        for (let i = 0; i < 2; i += 1) {
+          await recoverStoreForBinaryRollback({
+            backupDir: bkp1, newerSqlitePath: t1to1.sqlitePath, outputSqlitePath: t1to1.sqlitePath,
+            ingressSqlitePath: t1to1.ingressSqlitePath, targetSchemaVersion: 4, expectedTenantId: 'tenant-11ab-1to1',
+          })
+        }
+        r = await t1to1.startRoute()
+        b = await t1to1.boot(v4RuntimePlugin, 'v4-rb.sock')
+        const dev1V4 = b.store.authenticateDeviceToken(enr1.deviceToken)
+        // Both uniquely 1-to-1 legacy unscoped AND digest-omitted post-backup withdrawals reject on live v4:
+        await expect(b.store.publishSharedEmployee(dev1V4, post1.manifest, post1.files))
+          .rejects.toMatchObject({ statusCode: 409 })
+        await expect(b.store.publishSharedEmployee(dev1V4, nd1.manifest, nd1.files))
+          .rejects.toMatchObject({ statusCode: 409 })
+        const pre1CleanV2 = await buildDirectEmp({
+          baseDir: t1to1.empWs, tenantId: 'tenant-11ab-1to1', empId: 'emp-pre-1to1',
+          empName: 'Pre 1to1 Clean v2', sourceRevision: 2, promptText: 'pre 1to1 clean v2', inventory: caps1.capabilities,
+        })
+        await b.store.publishSharedEmployee(dev1V4, pre1CleanV2.manifest, pre1CleanV2.files)
+        await b.dispose()
+        await r.close()
+
+        await upgradeStoreWithVerifiedBackup({
+          sqlitePath: t1to1.sqlitePath, backupDir: join(t1to1.root, 'bkp-c2'), expectedTenantId: 'tenant-11ab-1to1',
+        })
+        r = await t1to1.startRoute()
+        b = await t1to1.boot(runtimePlugin, 'v5-c2.sock')
+        const dev1V5C2 = b.store.authenticateDeviceToken(enr1.deviceToken)
+        expect(b.store.listSharedEmployees(dev1V5C2).employees.map(e => e.employeeId)).toEqual([pubPre1.employee.employeeId])
+        await expect(b.store.publishSharedEmployee(dev1V5C2, post1.manifest, post1.files))
+          .rejects.toMatchObject({ code: 'CAS_CONFLICT', statusCode: 409 })
+        await expect(b.store.publishSharedEmployee(dev1V5C2, nd1.manifest, nd1.files))
+          .rejects.toMatchObject({ code: 'CAS_CONFLICT', statusCode: 409 })
+        await b.dispose()
+        await r.close()
+
+        // (4c) N=2 ambiguous unresolved post-backup legacy unscoped employees stripped to legacy tombstones:
+        //      unmodified v4 cannot encode 2 candidate employee hashes in one `uploadRequestId` cell, so retry
+        //      does not guess; Clean v2 replacements survive v4->v5 while BOTH withdrawn v1s reject on v5 (409).
+        const tAmb = await setupTenant('c4-11ab-amb', 'tenant-11ab-amb')
+        r = await tAmb.startRoute()
+        b = await tAmb.boot(v4RuntimePlugin, 'v4-init.sock')
+        const { enr: enrA, caps: capsA } = await tAmb.enroll(b.addr.port, b.store, true)
+        await b.store.setSharedPublishing(b.store.authenticateAdminSessionToken(enrA.adminSession.sessionToken), true)
+        await b.dispose()
+        await r.close()
+        const bkpAmb = join(tAmb.root, 'bkp-v4')
+        await upgradeStoreWithVerifiedBackup({ sqlitePath: tAmb.sqlitePath, backupDir: bkpAmb, expectedTenantId: 'tenant-11ab-amb' })
+        r = await tAmb.startRoute()
+        b = await tAmb.boot(runtimePlugin, 'v5-c1.sock')
+        const admA = b.store.authenticateAdminSessionToken(enrA.adminSession.sessionToken)
+        const devA5 = b.store.authenticateDeviceToken(enrA.deviceToken)
+        const amb1 = await buildDirectEmp({
+          baseDir: tAmb.empWs, tenantId: 'tenant-11ab-amb', empId: 'emp-amb-1',
+          empName: 'Amb 1 v1', sourceRevision: 1, promptText: 'amb 1 v1', inventory: capsA.capabilities,
+        })
+        const pubAmb1 = await b.store.publishSharedEmployee(devA5, amb1.manifest, amb1.files)
+        await b.store.unpublishSharedEmployee(admA, pubAmb1.employee.employeeId, pubAmb1.employee.revisionId)
+        const amb2 = await buildDirectEmp({
+          baseDir: tAmb.empWs, tenantId: 'tenant-11ab-amb', empId: 'emp-amb-2',
+          empName: 'Amb 2 v1', sourceRevision: 1, promptText: 'amb 2 v1', inventory: capsA.capabilities,
+        })
+        const pubAmb2 = await b.store.publishSharedEmployee(devA5, amb2.manifest, amb2.files)
+        await b.store.unpublishSharedEmployee(admA, pubAmb2.employee.employeeId, pubAmb2.employee.revisionId)
+        await b.dispose()
+        await r.close()
+
+        await recoverStoreForBinaryRollback({
+          backupDir: bkpAmb, newerSqlitePath: tAmb.sqlitePath, outputSqlitePath: tAmb.sqlitePath,
+          ingressSqlitePath: tAmb.ingressSqlitePath, targetSchemaVersion: 4, expectedTenantId: 'tenant-11ab-amb',
+        })
+        const lpAmb = join(tAmb.stateDir, 'revocations-carryforward.json')
+        const ledgerAmb = JSON.parse(await readFile(lpAmb, 'utf8')) as Record<string, unknown>
+        delete (ledgerAmb.preservedRevocations as Record<string, unknown>).withdrawnSharedEmployees
+        delete ledgerAmb.restoredStateSha256
+        await writeFile(lpAmb, JSON.stringify(ledgerAmb, null, 2))
+        {
+          const dbAmb = new DatabaseSync(tAmb.sqlitePath)
+          for (const revId of [pubAmb1.employee.revisionId, pubAmb2.employee.revisionId]) {
+            const row = dbAmb.prepare('SELECT value FROM "u_im_cloud_deployment_revisions" WHERE key = ?').get(revId) as { value: string }
+            const parsed = JSON.parse(row.value) as Record<string, unknown>
+            parsed.uploadRequestId = `reserved-before-binary-rollback:${revId}`
+            dbAmb.prepare('UPDATE "u_im_cloud_deployment_revisions" SET value = ? WHERE key = ?').run(JSON.stringify(parsed), revId)
+          }
+          dbAmb.close()
+        }
+        await recoverStoreForBinaryRollback({
+          backupDir: bkpAmb, newerSqlitePath: tAmb.sqlitePath, outputSqlitePath: tAmb.sqlitePath,
+          ingressSqlitePath: tAmb.ingressSqlitePath, targetSchemaVersion: 4, expectedTenantId: 'tenant-11ab-amb',
+        })
+        {
+          const dbAmb = new DatabaseSync(tAmb.sqlitePath, { readOnly: true })
+          for (const revId of [pubAmb1.employee.revisionId, pubAmb2.employee.revisionId]) {
+            const parsed = JSON.parse(
+              (dbAmb.prepare('SELECT value FROM "u_im_cloud_deployment_revisions" WHERE key = ?').get(revId) as { value: string }).value,
+            ) as Record<string, unknown>
+            expect(parsed.uploadRequestId).toBe(`reserved-before-binary-rollback:${revId}`)
+          }
+          dbAmb.close()
+        }
+        r = await tAmb.startRoute()
+        b = await tAmb.boot(v4RuntimePlugin, 'v4-amb.sock')
+        const devA4 = b.store.authenticateDeviceToken(enrA.deviceToken)
+        const amb2Clean = await buildDirectEmp({
+          baseDir: tAmb.empWs, tenantId: 'tenant-11ab-amb', empId: 'emp-amb-2',
+          empName: 'Amb 2 Clean v2', sourceRevision: 1, promptText: 'amb 2 clean v2', inventory: capsA.capabilities,
+        })
+        await b.store.publishSharedEmployee(devA4, amb2Clean.manifest, amb2Clean.files)
+        await b.dispose()
+        await r.close()
+        await upgradeStoreWithVerifiedBackup({
+          sqlitePath: tAmb.sqlitePath, backupDir: join(tAmb.root, 'bkp-c2'), expectedTenantId: 'tenant-11ab-amb',
+        })
+        r = await tAmb.startRoute()
+        b = await tAmb.boot(runtimePlugin, 'v5-amb-c2.sock')
+        const devA5C2 = b.store.authenticateDeviceToken(enrA.deviceToken)
+        expect(b.store.listSharedEmployees(devA5C2).employees.map(e => e.employeeId)).toEqual([pubAmb2.employee.employeeId])
+        await expect(b.store.publishSharedEmployee(devA5C2, amb1.manifest, amb1.files))
+          .rejects.toMatchObject({ code: 'CAS_CONFLICT', statusCode: 409 })
+        await expect(b.store.publishSharedEmployee(devA5C2, amb2.manifest, amb2.files))
+          .rejects.toMatchObject({ code: 'CAS_CONFLICT', statusCode: 409 })
+        await b.dispose()
+        await r.close()
+      }
+
+      // -----------------------------------------------------------------------
+      // Contract 5 (1.1ac): Non-static group-chat (`chatType: 'group'`) rev-0
+      // partial two-channel settlement matrix on actual legacy v4 + re-upgrade,
+      // retaining group/sender/DM/audience/revocation controls and verifying
+      // hybrid DM authority and post-backup standing-team carry-forward.
+      // -----------------------------------------------------------------------
+      {
+        const tGrp = await setupTenant('c5-11ac-grp', 'tenant-11ac-grp')
+        let r = await tGrp.startRoute()
+        let b = await tGrp.boot(v4RuntimePlugin, 'v4-init.sock')
+        await tGrp.enroll(b.addr.port, b.store, true)
+        await b.dispose()
+        await r.close()
+
+        const nowIso = new Date().toISOString()
+        // Seed active `group_reply` route and empty `u_im_team_execution_tasks` on v4 BEFORE upgrade backup
+        // so both exist organically in the verified v4 backup without editing backup files!
+        {
+          const initDb = new DatabaseSync(tGrp.sqlitePath)
+          initDb.exec('CREATE TABLE IF NOT EXISTS "u_im_cloud_deployment_feishu_routes" (key TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT')
+          initDb.exec('CREATE TABLE IF NOT EXISTS "u_im_cloud_deployment_feishu_participants" (key TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT')
+          initDb.exec('CREATE TABLE IF NOT EXISTS "u_im_team_execution_tasks" (key TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT')
+          initDb.prepare('INSERT OR REPLACE INTO "u_im_cloud_deployment_feishu_routes" (key, value) VALUES (?, ?)').run(
+            'route-grp-reply-11ac',
+            JSON.stringify({
+              routeId: 'route-grp-reply-11ac',
+              tenantId: 'tenant-11ac-grp',
+              feishuTenantId: alice.tenantId,
+              appId: alice.appId,
+              projectCode: 'proj-a',
+              revisionId: 'rev-0',
+              generation: 0,
+              chatId: 'oc_reply_grp',
+              botOpenId: 'ou_bot_yzaa',
+              recipientPolicy: 'group_reply',
+              groupReadable: false,
+              approvers: [],
+              enabled: true,
+              confirmedByTokenId: 'admin-1',
+              confirmedAt: nowIso,
+              disabledAt: null,
+            }),
+          )
+          initDb.close()
+        }
+
+        const bkpGrp = join(tGrp.root, 'bkp-v4')
+        await upgradeStoreWithVerifiedBackup({
+          sqlitePath: tGrp.sqlitePath, backupDir: bkpGrp, expectedTenantId: 'tenant-11ac-grp',
+        })
+
+        const mkGrpKey = (eventId: string, chatId = 'oc_cloud_grp', senderId = alice.value) => encodeIngressDeliveryKey({
+          provider: 'feishu', appId: alice.appId, tenantId: alice.tenantId, chatId,
+          senderId, eventId, senderFamily: 'open_id', chatType: 'group',
+        })
+        const kResSent = mkGrpKey('ev_11ac_res_sent')
+        const kResLost = mkGrpKey('ev_11ac_res_lost')
+        const kGnSent = mkGrpKey('ev_11ac_gn_sent')
+        const kGnLost = mkGrpKey('ev_11ac_gn_lost')
+        const kWrongBoundGrp = mkGrpKey('ev_11ac_wrong_bound', 'oc_actual_grp')
+        const kRevokedSender = mkGrpKey('ev_11ac_revoked_sender', 'oc_cloud_grp', 'ou_revoked')
+        const kGroupReply = mkGrpKey('ev_11ac_grp_reply', 'oc_reply_grp')
+        const kTeamPost = mkGrpKey('ev_11ac_team_post', 'oc_team_grp')
+
+        // Seed rev-0 group-chat partial pins, revoked participant grant, and a post-backup settled
+        // standing-team task (`im_team_execution.tasks`) on v5:
+        {
+          const db = new DatabaseSync(tGrp.sqlitePath)
+          db.exec('CREATE TABLE IF NOT EXISTS "u_im_cloud_deployment_pinned_deliveries" (key TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT')
+          const putPin = (
+            deliveryKey: string,
+            resultDeliveryStatus: 'pending' | 'sent' | 'unknown',
+            groupNoticeStatus: 'pending' | 'sent' | 'unknown',
+            extra: Record<string, unknown> = {},
+          ) => {
+            db.prepare('INSERT OR REPLACE INTO "u_im_cloud_deployment_pinned_deliveries" (key, value) VALUES (?, ?)').run(
+              deliveryKey,
+              JSON.stringify({
+                deliveryKey, tenantId: 'tenant-11ac-grp', projectCode: 'proj-a', revisionId: 'rev-0',
+                generation: 0, snapshotVersion: null, snapshotPath: null, groupReadable: false,
+                routeId: null, boundGroupChatId: null, recipientPolicy: null, boundRoute: null,
+                requesterDmChatId: null, resultDeliveryStatus, groupNoticeStatus,
+                audienceScope: 'project_members', resultMessageId: null, resultDestination: null,
+                webCapabilityRevoked: false, pinnedAt: nowIso,
+                ...extra,
+              }),
+            )
+          }
+          putPin(kResSent, 'sent', 'pending')
+          putPin(kResLost, 'unknown', 'pending')
+          putPin(kGnSent, 'pending', 'sent', { requesterDmChatId: 'oc_dm_alice' })
+          putPin(kGnLost, 'pending', 'unknown', { requesterDmChatId: 'oc_dm_alice' })
+          putPin(kWrongBoundGrp, 'sent', 'pending', { boundGroupChatId: 'oc_other_pinned_grp' })
+          putPin(kRevokedSender, 'sent', 'pending')
+          putPin(kGroupReply, 'pending', 'sent', { recipientPolicy: 'group_reply', groupReadable: false })
+          const revokedGrantId = randomUUID()
+          db.prepare('INSERT OR REPLACE INTO "u_im_cloud_deployment_feishu_participants" (key, value) VALUES (?, ?)').run(
+            revokedGrantId,
+            JSON.stringify({
+              grantId: revokedGrantId,
+              tenantId: 'tenant-11ac-grp',
+              appId: alice.appId,
+              projectCode: 'proj-a',
+              label: 'Revoked Participant',
+              memberId: null,
+              person: { provider: 'feishu', appId: alice.appId, tenantId: alice.tenantId, family: 'open_id', value: 'ou_revoked' },
+              dmChatId: 'oc_dm_revoked',
+              bindingKey: JSON.stringify(['feishu', alice.appId, alice.tenantId, 'open_id', 'ou_revoked']),
+              status: 'revoked',
+              grantedByTokenId: 'admin-1',
+              grantedAt: nowIso,
+              revokedAt: nowIso,
+              revokedByTokenId: 'admin-1',
+              revokedReason: 'Revoked before rollback',
+            }),
+          )
+          db.prepare('INSERT OR REPLACE INTO "u_im_team_execution_tasks" (key, value) VALUES (?, ?)').run(
+            kTeamPost,
+            JSON.stringify({
+              taskId: 'team-post-11ac',
+              deliveryKey: kTeamPost,
+              audienceChatId: 'oc_team_grp',
+              sendStatus: 'sent',
+              sendReason: null,
+              deliverySends: { [kTeamPost]: { status: 'sent', reason: null } },
+              updatedAt: nowIso,
+            }),
+          )
+          db.close()
+        }
+
+        // Roll back v5 -> v4 twice (confirming idempotent retry with per-delivery partial group guards
+        // and carried post-backup standing-team task):
+        for (let i = 0; i < 2; i += 1) {
+          await recoverStoreForBinaryRollback({
+            backupDir: bkpGrp, newerSqlitePath: tGrp.sqlitePath, outputSqlitePath: tGrp.sqlitePath,
+            ingressSqlitePath: tGrp.ingressSqlitePath, targetSchemaVersion: 4, expectedTenantId: 'tenant-11ac-grp',
+          })
+        }
+        {
+          const teamCheckDb = new DatabaseSync(tGrp.sqlitePath, { readOnly: true })
+          const carriedTeamRow = teamCheckDb.prepare('SELECT value FROM "u_im_team_execution_tasks" WHERE key = ?')
+            .get(kTeamPost) as { value: string } | undefined
+          teamCheckDb.close()
+          expect(carriedTeamRow).toBeDefined()
+          if (carriedTeamRow !== undefined) {
+            expect((JSON.parse(carriedTeamRow.value) as Record<string, unknown>).sendStatus).toBe('sent')
+          }
+        }
+
+        // Boot ACTUAL legacy v4 (cloud-only) and verify every positive and negative authorization control:
+        r = await tGrp.startRoute()
+        b = await tGrp.boot(v4RuntimePlugin, 'v4-rb.sock')
+        // 1. result='sent' + group_notice='pending':
+        expect((await b.runtimeService.handleAuthorizeResult({
+          id: 'g1r', type: 'authorize_result', deliveryKey: kResSent, sessionId: null,
+        })).decision).toBe('deny')
+        const g1g = await b.runtimeService.handleAuthorizeResult({
+          id: 'g1g', type: 'authorize_result', deliveryKey: kResSent, purpose: 'group_notice', sessionId: null,
+        })
+        expect(g1g.decision).toBe('allow')
+        expect(g1g.destinationKind).toBe('group_notice')
+        expect(g1g.destinationChatId).toBe('oc_cloud_grp')
+
+        // 2. result='unknown' + group_notice='pending':
+        expect((await b.runtimeService.handleAuthorizeResult({
+          id: 'g2r', type: 'authorize_result', deliveryKey: kResLost, sessionId: null,
+        })).decision).toBe('uncertain')
+        expect((await b.runtimeService.handleAuthorizeResult({
+          id: 'g2g', type: 'authorize_result', deliveryKey: kResLost, purpose: 'group_notice', sessionId: null,
+        })).decision).toBe('allow')
+
+        // 3. group_notice='sent' + result='pending':
+        expect((await b.runtimeService.handleAuthorizeResult({
+          id: 'g3g', type: 'authorize_result', deliveryKey: kGnSent, purpose: 'group_notice', sessionId: null,
+        })).decision).toBe('deny')
+        const g3rOk = await b.runtimeService.handleAuthorizeResult({
+          id: 'g3r-ok', type: 'authorize_result', deliveryKey: kGnSent, sessionId: null,
+          requesterDmChatId: 'oc_dm_alice',
+        })
+        expect(g3rOk.decision).toBe('allow')
+        expect(g3rOk.destinationKind).toBe('requester_dm')
+        expect(g3rOk.destinationChatId).toBe('oc_dm_alice')
+        // Wrong DM chat (mismatching pinned requesterDmChatId), group-chat-as-DM, and omitted DM on cloud-only v4 ALL deny:
+        expect((await b.runtimeService.handleAuthorizeResult({
+          id: 'g3r-bad-dm', type: 'authorize_result', deliveryKey: kGnSent, sessionId: null,
+          requesterDmChatId: 'oc_dm_wrong',
+        })).decision).toBe('deny')
+        expect((await b.runtimeService.handleAuthorizeResult({
+          id: 'g3r-grp-dm', type: 'authorize_result', deliveryKey: kGnSent, sessionId: null,
+          requesterDmChatId: 'oc_cloud_grp',
+        })).decision).toBe('deny')
+        const g3rNoDm = await b.runtimeService.handleAuthorizeResult({
+          id: 'g3r-no-dm', type: 'authorize_result', deliveryKey: kGnSent, sessionId: null,
+        })
+        expect(g3rNoDm.decision).toBe('deny')
+        expect(g3rNoDm.reason).toContain('No verified private DM binding')
+
+        // 4. group_notice='unknown' + result='pending':
+        expect((await b.runtimeService.handleAuthorizeResult({
+          id: 'g4g', type: 'authorize_result', deliveryKey: kGnLost, purpose: 'group_notice', sessionId: null,
+        })).decision).toBe('uncertain')
+        expect((await b.runtimeService.handleAuthorizeResult({
+          id: 'g4r', type: 'authorize_result', deliveryKey: kGnLost, sessionId: null,
+          requesterDmChatId: 'oc_dm_alice',
+        })).decision).toBe('allow')
+
+        // 5. Original non-null boundGroupChatId mismatch MUST remain denied (never overwritten):
+        const gWrong = await b.runtimeService.handleAuthorizeResult({
+          id: 'g5g', type: 'authorize_result', deliveryKey: kWrongBoundGrp, purpose: 'group_notice', sessionId: null,
+        })
+        expect(gWrong.decision).toBe('deny')
+        expect(gWrong.reason).toContain('Group chat does not match pinned route')
+
+        // 6. Revoked participant grant MUST remain denied:
+        const gRev = await b.runtimeService.handleAuthorizeResult({
+          id: 'g6g', type: 'authorize_result', deliveryKey: kRevokedSender, purpose: 'group_notice', sessionId: null,
+        })
+        expect(gRev.decision).toBe('deny')
+        expect(gRev.reason).toContain('revoked')
+
+        // 7. group_reply policy retains fresh audience + grant checks:
+        expect((await b.runtimeService.handleAuthorizeResult({
+          id: 'g7-no-aud', type: 'authorize_result', deliveryKey: kGroupReply, sessionId: null,
+        })).decision).toBe('deny')
+        expect((await b.runtimeService.handleAuthorizeResult({
+          id: 'g7-intruder', type: 'authorize_result', deliveryKey: kGroupReply, sessionId: null,
+          groupAudience: {
+            complete: true,
+            members: [
+              JSON.stringify(['feishu', alice.appId, alice.tenantId, 'open_id', alice.value]),
+              JSON.stringify(['feishu', alice.appId, alice.tenantId, 'open_id', 'ou_intruder']),
+            ],
+            observedAt: new Date().toISOString(),
+          },
+        })).decision).toBe('deny')
+        const g7Ok = await b.runtimeService.handleAuthorizeResult({
+          id: 'g7-ok', type: 'authorize_result', deliveryKey: kGroupReply, sessionId: null,
+          groupAudience: {
+            complete: true,
+            members: [JSON.stringify(['feishu', alice.appId, alice.tenantId, 'open_id', alice.value])],
+            observedAt: new Date().toISOString(),
+          },
+        })
+        expect(g7Ok.decision).toBe('allow')
+        expect(g7Ok.destinationKind).toBe('group_reply')
+        await b.dispose()
+        await r.close()
+
+        // 8. Verify wrong-sender isolation on an isolated copy (a wrong sender pinned against kResSent's
+        //    guard revision MUST be denied because readers contains ONLY kResSent's exact sender):
+        {
+          const tIso = await setupTenant('c5-11ac-wrong-sender', 'tenant-11ac-grp')
+          await copyFile(tGrp.sqlitePath, tIso.sqlitePath)
+          await copyFile(tGrp.ingressSqlitePath, tIso.ingressSqlitePath)
+          const kWrongSender = mkGrpKey('ev_11ac_wrong_sender', 'oc_cloud_grp', 'ou_bob_unauthorized')
+          const isoDb = new DatabaseSync(tIso.sqlitePath)
+          const resSentPin = JSON.parse(
+            (isoDb.prepare('SELECT value FROM "u_im_cloud_deployment_pinned_deliveries" WHERE key = ?')
+              .get(kResSent) as { value: string }).value,
+          ) as Record<string, unknown>
+          isoDb.prepare('INSERT OR REPLACE INTO "u_im_cloud_deployment_pinned_deliveries" (key, value) VALUES (?, ?)').run(
+            kWrongSender,
+            JSON.stringify({ ...resSentPin, deliveryKey: kWrongSender }),
+          )
+          isoDb.close()
+          const rIso = await tIso.startRoute()
+          const bIso = await tIso.boot(v4RuntimePlugin, 'v4-ws.sock')
+          const wsDec = await bIso.runtimeService.handleAuthorizeResult({
+            id: 'ws-1', type: 'authorize_result', deliveryKey: kWrongSender, purpose: 'group_notice', sessionId: null,
+          })
+          expect(wsDec.decision).toBe('deny')
+          expect(wsDec.reason).toContain('not authorized by pinned revision')
+          await bIso.dispose()
+          await rIso.close()
+        }
+
+        // 9. Hybrid resident (`hasLocalDmAuthority() === true`, static assistant configured): even WITHOUT
+        //    passing `requesterDmChatId`, actual legacy v4 allows unsettled `result` on `kGnSent` via local DM authority!
+        r = await tGrp.startRoute()
+        b = await tGrp.boot(v4RuntimePlugin, 'v4-hyb.sock', { enableStaticTask: true })
+        const hybGn = await b.runtimeService.handleAuthorizeResult({
+          id: 'hyb-gn', type: 'authorize_result', deliveryKey: kGnSent, purpose: 'group_notice', sessionId: null,
+        })
+        expect(hybGn.decision).toBe('deny')
+        const hybRes = await b.runtimeService.handleAuthorizeResult({
+          id: 'hyb-res', type: 'authorize_result', deliveryKey: kGnSent, sessionId: null,
+        })
+        expect(hybRes.decision).toBe('allow')
+        expect(hybRes.destinationKind).toBe('requester_dm')
+        expect(hybRes.destinationChatId).toBe('oc_dm_alice')
+        await b.dispose()
+        await r.close()
+
+        // 10. Re-upgrade v4 -> v5 cleanly unwraps every per-delivery partial group guard revision & synthetic boundGroupChatId:
+        await upgradeStoreWithVerifiedBackup({
+          sqlitePath: tGrp.sqlitePath, backupDir: join(tGrp.root, 'bkp-c2'), expectedTenantId: 'tenant-11ac-grp',
+        })
+        {
+          const checkDb = new DatabaseSync(tGrp.sqlitePath, { readOnly: true })
+          const guardKeys = (checkDb.prepare(
+            'SELECT key FROM "u_im_cloud_deployment_revisions" WHERE key LIKE ?',
+          ).all('rev-settled-v4-guard%') as Array<{ key: string }>).map(row => row.key)
+          expect(guardKeys).toEqual([])
+          const pinResSent = JSON.parse(
+            (checkDb.prepare('SELECT value FROM "u_im_cloud_deployment_pinned_deliveries" WHERE key = ?')
+              .get(kResSent) as { value: string }).value,
+          ) as Record<string, unknown>
+          expect(pinResSent.revisionId).toBe('rev-0')
+          expect(pinResSent.boundGroupChatId).toBeNull()
+          const pinWrong = JSON.parse(
+            (checkDb.prepare('SELECT value FROM "u_im_cloud_deployment_pinned_deliveries" WHERE key = ?')
+              .get(kWrongBoundGrp) as { value: string }).value,
+          ) as Record<string, unknown>
+          expect(pinWrong.boundGroupChatId).toBe('oc_other_pinned_grp')
+          checkDb.close()
+        }
+        r = await tGrp.startRoute()
+        b = await tGrp.boot(runtimePlugin, 'v5-c2.sock')
+        expect((await b.runtimeService.handleAuthorizeResult({
+          id: 'v5g1r', type: 'authorize_result', deliveryKey: kResSent, sessionId: null,
+        })).decision).toBe('deny')
+        expect((await b.runtimeService.handleAuthorizeResult({
+          id: 'v5g1g', type: 'authorize_result', deliveryKey: kResSent, purpose: 'group_notice', sessionId: null,
+        })).decision).toBe('allow')
+        expect((await b.runtimeService.handleAuthorizeResult({
+          id: 'v5g3g', type: 'authorize_result', deliveryKey: kGnSent, purpose: 'group_notice', sessionId: null,
+        })).decision).toBe('deny')
+        expect((await b.runtimeService.handleAuthorizeResult({
+          id: 'v5g3r', type: 'authorize_result', deliveryKey: kGnSent, sessionId: null,
+        })).decision).toBe('allow')
+        await b.dispose()
+        await r.close()
       }
     } finally {
       await rm(workDir, { recursive: true, force: true })
