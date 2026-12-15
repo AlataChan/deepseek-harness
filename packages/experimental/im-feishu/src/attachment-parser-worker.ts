@@ -205,6 +205,9 @@ function parseZipEntries(buf: Buffer, maxEntries: number, maxTotalUncompressed: 
     if (name.startsWith('/') || name.includes('..') || name.includes('\\') || name.includes('\0')) {
       throw new Error(`Unsafe ZIP entry path '${name}'`)
     }
+    if (entries.has(name)) {
+      throw new Error(`Duplicate ZIP entry path '${name}'`)
+    }
     totalUncompressed += uncompressedSize
     if (totalUncompressed > maxTotalUncompressed) {
       throw new Error(`ZIP total uncompressed size exceeds limit ${maxTotalUncompressed}`)
@@ -215,7 +218,14 @@ function parseZipEntries(buf: Buffer, maxEntries: number, maxTotalUncompressed: 
   return entries
 }
 
-function readZipEntryBytes(buf: Buffer, entry: ZipEntry, maxOutputBytes: number): Buffer {
+interface ZipDecompressionBudget {
+  remainingBytes: number
+}
+
+function readZipEntryBytes(buf: Buffer, entry: ZipEntry, budget: ZipDecompressionBudget): Buffer {
+  if (budget.remainingBytes <= 0) {
+    throw new Error('ZIP aggregate uncompressed byte limit exceeded')
+  }
   const offset = entry.localHeaderOffset
   if (offset + 30 > buf.byteLength || buf.readUInt32LE(offset) !== 0x04034b50) {
     throw new Error(`Malformed ZIP local header for '${entry.name}'`)
@@ -224,18 +234,34 @@ function readZipEntryBytes(buf: Buffer, entry: ZipEntry, maxOutputBytes: number)
   const extraLen = buf.readUInt16LE(offset + 28)
   const dataStart = offset + 30 + nameLen + extraLen
   const dataEnd = dataStart + entry.compressedSize
-  if (dataEnd > buf.byteLength) {
+  if (dataEnd > buf.byteLength || dataEnd < dataStart) {
     throw new Error(`ZIP entry '${entry.name}' exceeds file bounds`)
   }
   const compressed = buf.subarray(dataStart, dataEnd)
+  let inflated: Buffer
   if (entry.compressionMethod === 0) {
-    if (compressed.byteLength > maxOutputBytes) throw new Error(`ZIP entry '${entry.name}' exceeds byte bound`)
-    return Buffer.from(compressed)
+    if (compressed.byteLength > budget.remainingBytes) {
+      throw new Error(`ZIP entry '${entry.name}' exceeds aggregate uncompressed byte bound`)
+    }
+    inflated = Buffer.from(compressed)
+  } else if (entry.compressionMethod === 8) {
+    try {
+      inflated = inflateRawSync(compressed, { maxOutputLength: budget.remainingBytes })
+    } catch (error) {
+      const code = typeof error === 'object' && error !== null && 'code' in error ? String(error.code) : ''
+      if (code === 'ERR_BUFFER_TOO_LARGE' || code === 'Z_BUF_ERROR') {
+        throw new Error(`ZIP entry '${entry.name}' exceeds aggregate uncompressed byte bound`)
+      }
+      throw error
+    }
+  } else {
+    throw new Error(`Unsupported ZIP compression method ${entry.compressionMethod} for '${entry.name}'`)
   }
-  if (entry.compressionMethod === 8) {
-    return inflateRawSync(compressed, { maxOutputLength: maxOutputBytes })
+  if (inflated.byteLength > budget.remainingBytes) {
+    throw new Error(`ZIP entry '${entry.name}' exceeds aggregate uncompressed byte bound`)
   }
-  throw new Error(`Unsupported ZIP compression method ${entry.compressionMethod} for '${entry.name}'`)
+  budget.remainingBytes -= inflated.byteLength
+  return inflated
 }
 
 function decodeXmlEntities(text: string): string {
@@ -255,7 +281,8 @@ function extractDocxText(buf: Buffer, maxEntries: number, maxUncompressed: numbe
   if (!docEntry) {
     throw new Error('DOCX archive missing word/document.xml')
   }
-  const xml = readZipEntryBytes(buf, docEntry, maxUncompressed).toString('utf8')
+  const budget: ZipDecompressionBudget = { remainingBytes: maxUncompressed }
+  const xml = readZipEntryBytes(buf, docEntry, budget).toString('utf8')
   const withBreaks = xml
     .replace(/<w:tab\s*\/>/g, '\t')
     .replace(/<w:br\s*\/>/g, '\n')
@@ -379,17 +406,20 @@ function extractXlsxTables(
   const entries = parseZipEntries(buf, maxEntries, maxUncompressed)
   const wbEntry = entries.get('xl/workbook.xml')
   if (!wbEntry) throw new Error('XLSX archive missing xl/workbook.xml')
-  const wbXml = readZipEntryBytes(buf, wbEntry, maxUncompressed).toString('utf8')
+  const budget: ZipDecompressionBudget = { remainingBytes: maxUncompressed }
+  const wbXml = readZipEntryBytes(buf, wbEntry, budget).toString('utf8')
   const sheetNames: string[] = []
   for (const match of wbXml.matchAll(/<sheet\b[^>]*\bname="([^"]+)"/g)) {
     if (match[1]) sheetNames.push(decodeXmlEntities(match[1]))
   }
 
   const sharedStrings: string[] = []
+  const maxSharedStrings = Math.max(maxRows * maxCols, 50_000)
   const sstEntry = entries.get('xl/sharedStrings.xml')
   if (sstEntry) {
-    const sstXml = readZipEntryBytes(buf, sstEntry, maxUncompressed).toString('utf8')
+    const sstXml = readZipEntryBytes(buf, sstEntry, budget).toString('utf8')
     for (const siMatch of sstXml.matchAll(/<si\b[^>]*>([\s\S]*?)<\/si>/g)) {
+      if (sharedStrings.length >= maxSharedStrings) break
       const inner = siMatch[1] ?? ''
       const parts = [...inner.matchAll(/<t(?:\s+[^>]*)?>([\s\S]*?)<\/t>/g)].map(m => decodeXmlEntities(m[1] ?? ''))
       sharedStrings.push(parts.join(''))
@@ -412,10 +442,14 @@ function extractXlsxTables(
     const sheetEntry = worksheetEntries[sIdx]
     if (!sheetEntry) continue
     const sheetTitle = sheetNames[sIdx] ?? `Sheet${sIdx + 1}`
-    const sheetXml = readZipEntryBytes(buf, sheetEntry, maxUncompressed).toString('utf8')
+    const sheetXml = readZipEntryBytes(buf, sheetEntry, budget).toString('utf8')
+    if (totalRows >= maxRows) {
+      truncated = true
+      continue
+    }
     const rows: string[][] = []
     for (const rowMatch of sheetXml.matchAll(/<row\b[^>]*>([\s\S]*?)<\/row>/g)) {
-      if (rows.length >= maxRows) {
+      if (totalRows + rows.length >= maxRows) {
         truncated = true
         break
       }
@@ -605,10 +639,16 @@ function extractPdfText(buf: Buffer, maxDecompressedBytes: number): string {
   const extracted: string[] = []
   let searchPos = 0
   let totalDecompressed = 0
+  let streamCount = 0
+  const maxPdfStreams = 256
 
   while (searchPos < latin1.length) {
     const streamIdx = latin1.indexOf('stream', searchPos)
     if (streamIdx < 0) break
+    streamCount += 1
+    if (streamCount > maxPdfStreams) {
+      throw new Error(`PDF stream count exceeds limit (${maxPdfStreams})`)
+    }
     // Look back up to 512 bytes for dictionary specifying FlateDecode
     const dictWindow = latin1.slice(Math.max(0, streamIdx - 512), streamIdx)
     const isFlate = /\/FlateDecode\b/.test(dictWindow)
@@ -625,21 +665,35 @@ function extractPdfText(buf: Buffer, maxDecompressedBytes: number): string {
     let streamText = ''
     if (isFlate) {
       const remaining = maxDecompressedBytes - totalDecompressed
-      if (remaining <= 0) break
+      if (remaining <= 0) {
+        throw new Error(`PDF aggregate decompressed size exceeds limit (${maxDecompressedBytes} bytes)`)
+      }
       try {
         const inflated = inflateSync(rawSlice, { maxOutputLength: remaining })
         totalDecompressed += inflated.byteLength
         streamText = inflated.toString('latin1')
-      } catch {
+      } catch (firstErr) {
+        const firstCode = typeof firstErr === 'object' && firstErr !== null && 'code' in firstErr ? String(firstErr.code) : ''
+        if (firstCode === 'ERR_BUFFER_TOO_LARGE' || firstCode === 'Z_BUF_ERROR') {
+          throw new Error(`PDF aggregate decompressed size exceeds limit (${maxDecompressedBytes} bytes)`)
+        }
         try {
           const inflated = inflateRawSync(rawSlice, { maxOutputLength: remaining })
           totalDecompressed += inflated.byteLength
           streamText = inflated.toString('latin1')
-        } catch {
+        } catch (secondErr) {
+          const secondCode = typeof secondErr === 'object' && secondErr !== null && 'code' in secondErr ? String(secondErr.code) : ''
+          if (secondCode === 'ERR_BUFFER_TOO_LARGE' || secondCode === 'Z_BUF_ERROR') {
+            throw new Error(`PDF aggregate decompressed size exceeds limit (${maxDecompressedBytes} bytes)`)
+          }
           // Non-text or unsupported filter stream; ignore safely.
         }
       }
     } else {
+      if (totalDecompressed + rawSlice.byteLength > maxDecompressedBytes) {
+        throw new Error(`PDF aggregate stream size exceeds limit (${maxDecompressedBytes} bytes)`)
+      }
+      totalDecompressed += rawSlice.byteLength
       streamText = rawSlice.toString('latin1')
     }
     if (streamText.includes('BT')) {

@@ -9,6 +9,7 @@ import { TypertRemoteService, Remote, RemoteError } from '@deepseek-ai/dsh-typer
 import { credentialRef, parseCredentialKey } from '@deepseek-ai/dsh-credentials'
 import { dshHomePath } from '@deepseek-ai/dsh-home-paths'
 import type {} from '@deepseek-ai/dsh-llm'
+import { SessionId } from '@deepseek-ai/dsh-session'
 import type {} from '@deepseek-ai/dsh-session-persistence'
 import {
   createDesktopImPairingTransport,
@@ -42,6 +43,8 @@ import type {
   CloudArtifactVersionClient,
   CloudAuthorizedTaskClient,
   CloudCapabilityStatusClient,
+  CloudContinuationLinkInput,
+  CloudContinuationRecordClient,
   CloudFirstAdminBeginInput,
   CloudFirstAdminBeginResult,
   CloudGroupBindingBeginInput,
@@ -59,6 +62,7 @@ import type {
   CloudPreflightResult,
   CloudProbeResult,
   CloudProjectPublicationBrokerContext,
+  CloudProjectPublicationBrokerPrepareInput,
   CloudProjectPublicationRecordClient,
   CloudProjectPublicationRequestInput,
   CloudProjectPublicationStateClient,
@@ -114,6 +118,8 @@ export type {
   CloudArtifactVersionClient,
   CloudAuthorizedTaskClient,
   CloudCapabilityStatusClient,
+  CloudContinuationLinkInput,
+  CloudContinuationRecordClient,
   CloudContinuationReferenceClient,
   CloudFirstAdminBeginInput,
   CloudFirstAdminBeginResult,
@@ -129,7 +135,9 @@ export type {
   CloudOrgConnectionSummary,
   CloudPreflightInput,
   CloudPreflightResult,
+  CloudProjectPublicationActionProofClient,
   CloudProjectPublicationBrokerContext,
+  CloudProjectPublicationBrokerPrepareInput,
   CloudProjectPublicationRecordClient,
   CloudProjectPublicationRequestInput,
   CloudProjectPublicationStateClient,
@@ -232,6 +240,12 @@ declare module '@deepseek-ai/dsh-typert-protocol' {
     'desktopIm/cloud-assistants-unavailable': Record<string, never>
     /** Local Feishu listener still owns the target App ID; transfer ownership before binding cloud admission. */
     'desktopIm/cloud-ownership-active': Record<string, never>
+    /** Requested durable local continuation record does not exist in Desktop state. */
+    'desktopIm/cloud-continuation-missing': Record<string, never>
+    /** Imported local continuation file is missing, symlinked, or failed digest verification. */
+    'desktopIm/cloud-continuation-corrupt': Record<string, never>
+    /** Linked local continuation Session does not exist on this Desktop host. */
+    'desktopIm/cloud-continuation-session-missing': Record<string, never>
   }
 }
 
@@ -354,6 +368,12 @@ export default class DesktopIm extends TypertRemoteService {
       getLocalFeishuSnapshot: () => this.controller('feishu').snapshot(),
       disableLocalFeishu: () => this.controller('feishu').setEnabled(false),
       cancelLocalFeishuPairing: () => this.controller('feishu').cancelPairing(),
+      verifyLocalSessionExists: async (rawSessionId) => {
+        const sid = SessionId(rawSessionId)
+        if (ctx.sessions.get(sid) !== undefined) return true
+        const snapshot = await ctx.sessionPersistence.stat(sid)
+        return snapshot !== undefined
+      },
     })
     this.cloudPublishStore = cloudPublishStore
     const resolveChannelSecret = async (selected: ImChannel, secretRef: string | null): Promise<string | undefined> => {
@@ -1130,6 +1150,44 @@ export default class DesktopIm extends TypertRemoteService {
   }
 
   /**
+   * List durably persisted local continuation records surviving UI unmount and Desktop reload.
+   * @param filter - Optional task ID or project code filter.
+   * @returns Persisted local continuation records annotated with file and session availability.
+   */
+  @Remote
+  async listCloudContinuations(filter?: {
+    readonly taskId?: string | undefined
+    readonly projectCode?: string | undefined
+  }): Promise<readonly CloudContinuationRecordClient[]> {
+    await this.ensureReady()
+    return this.cloudPublishStore.listCloudContinuations(filter)
+  }
+
+  /**
+   * Verify a persisted local continuation record's regular file and pre-link digest before
+   * creating or reopening its local Desktop Session.
+   * @param continuationId - Persisted continuation UUID.
+   * @returns Verified local continuation record.
+   */
+  @Remote
+  async verifyCloudContinuation(continuationId: string): Promise<CloudContinuationRecordClient> {
+    await this.ensureReady()
+    return this.cloudPublishStore.verifyCloudContinuation(continuationId)
+  }
+
+  /**
+   * Persist the verified link between a durable local continuation record and its local Desktop
+   * Workspace and Session so the continuation survives reload.
+   * @param input - Continuation UUID, local Workspace ID, local Session ID, and Session title.
+   * @returns Updated durable local continuation record.
+   */
+  @Remote
+  async linkCloudContinuationSession(input: CloudContinuationLinkInput): Promise<CloudContinuationRecordClient> {
+    await this.ensureReady()
+    return this.cloudPublishStore.linkCloudContinuationSession(input)
+  }
+
+  /**
    * Submit a project-owner private-to-group publication request pinned to exact task, revision,
    * material digest or immutable artifact version, and bound group destination.
    * @param input - Task ID, destination chat ID, payload kind, and text or artifact coordinates.
@@ -1181,15 +1239,18 @@ export default class DesktopIm extends TypertRemoteService {
   }
 
   /**
-   * Prepare pinned TLS and enrolled-device broker context for a designated non-host manager to
-   * confirm a project publication decision or uncertain-delivery reconciliation natively.
-   * @param publicationId - Project publication UUID.
-   * @returns Live publication record plus pinned TLS trust anchor and enrolled member device token.
+   * Prepare pinned TLS metadata and a single-use action-bound Ed25519 proof for a designated
+   * non-host manager to confirm a project publication decision or uncertain-delivery reconciliation
+   * natively without exposing the long-lived device bearer token or private key to the renderer.
+   * @param input - Publication UUID, exact intended action, and optional reconciliation coordinates.
+   * @returns Live publication record, pinned TLS trust anchor, and single-use `actionProof`.
    */
   @Remote
-  async prepareCloudProjectPublicationBroker(publicationId: string): Promise<CloudProjectPublicationBrokerContext> {
+  async prepareCloudProjectPublicationBroker(
+    input: CloudProjectPublicationBrokerPrepareInput,
+  ): Promise<CloudProjectPublicationBrokerContext> {
     await this.ensureReady()
-    return this.cloudPublishStore.prepareCloudProjectPublicationBroker(publicationId)
+    return this.cloudPublishStore.prepareCloudProjectPublicationBroker(input)
   }
 
   /** Register a generic card kind on the existing Feishu connection.

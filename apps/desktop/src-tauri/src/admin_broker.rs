@@ -389,8 +389,24 @@ pub struct ProjectPublicationConfirmationSpec {
     pub audience_summary: String,
 }
 
+/// Single-use, short-lived, action-bound cryptographic device proof for project publication confirmation.
+/// Never carries a long-lived `dsh-dev.*` bearer token or `dsh-admsess.*` host-admin session.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectPublicationActionProofArgs {
+    /// Enrolled member device UUID registered on the Linux service.
+    pub device_id: String,
+    /// Server-issued single-use confirmation challenge UUID.
+    pub challenge_id: String,
+    /// Base64-encoded Ed25519/P-256 signature over the server-issued canonical action challenge payload.
+    pub signature_base64: String,
+    /// RFC3339 UTC expiry timestamp of the single-use challenge.
+    pub expires_at: String,
+}
+
 /// Arguments for executing a confirmed non-host designated manager project-publication request.
-/// Strictly uses an enrolled member `deviceToken` (`dsh-dev.*`) and never touches SSH admin sessions.
+/// Strictly uses a short-lived action-bound `actionProof`, never accepts long-lived bearer tokens,
+/// and never touches SSH admin sessions.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProjectPublicationBrokerArgs {
@@ -400,8 +416,8 @@ pub struct ProjectPublicationBrokerArgs {
     pub ca_cert_pem: String,
     /// Exact 64-character lowercase SHA-256 leaf certificate pin.
     pub server_cert_sha256: String,
-    /// Enrolled member device token (`dsh-dev.<id>.<secret>`).
-    pub device_token: String,
+    /// Single-use server-verifiable action-bound device proof (zero `dsh-dev.*` or `dsh-admsess.*`).
+    pub action_proof: ProjectPublicationActionProofArgs,
     /// Must be `/v1/org/project-publications/decide` or `/v1/org/project-publications/reconcile`.
     pub path: String,
     /// Exact JSON request payload sent after native confirmation succeeds.
@@ -1293,8 +1309,9 @@ impl AdminBroker {
     /// reconciliation AFTER validating exact task/revision/material/destination bindings and obtaining
     /// OS-native user-present confirmation.
     ///
-    /// Strictly uses the enrolled member `deviceToken` (`dsh-dev.*`), NEVER reads or grants an SSH
-    /// `AdminSession`, and rejects every host-administration path.
+    /// Strictly submits a short-lived, single-use, exact-action-bound `actionProof`, NEVER accepts
+    /// raw bearer tokens (`dsh-dev.*` or `dsh-admsess.*`), NEVER reads or grants an SSH `AdminSession`,
+    /// and rejects every host-administration path.
     pub fn confirm_project_publication(
         &self,
         args: &ProjectPublicationBrokerArgs,
@@ -1306,10 +1323,31 @@ impl AdminBroker {
                 args.path
             ));
         }
-        let token = args.device_token.trim();
-        if !token.starts_with("dsh-dev.") || token.len() < 16 {
+        let device_id = args.action_proof.device_id.trim();
+        let challenge_id = args.action_proof.challenge_id.trim();
+        let signature_base64 = args.action_proof.signature_base64.trim();
+        let expires_at = args.action_proof.expires_at.trim();
+        if device_id.is_empty()
+            || challenge_id.is_empty()
+            || signature_base64.len() < 16
+            || expires_at.is_empty()
+        {
             return Err(
-                "NON_DEVICE_TOKEN_REJECTED: project publication confirmation requires an enrolled member device token (dsh-dev.*)"
+                "ACTION_PROOF_REQUIRED: project publication confirmation requires a valid action-bound device proof"
+                    .into(),
+            );
+        }
+        for field in [device_id, challenge_id, signature_base64] {
+            if field.starts_with("dsh-dev.") || field.starts_with("dsh-admsess.") {
+                return Err(
+                    "BEARER_CREDENTIAL_REJECTED: raw bearer tokens must never cross the WebView confirmation boundary"
+                        .into(),
+                );
+            }
+        }
+        if is_rfc3339_expired(expires_at) {
+            return Err(
+                "ACTION_PROOF_EXPIRED: project publication confirmation challenge has expired"
                     .into(),
             );
         }
@@ -1322,6 +1360,17 @@ impl AdminBroker {
             return Err("TLS_PIN_INVALID: serverCertSha256 must be a 64-character hex SHA-256 fingerprint".into());
         }
         validate_project_publication_confirmation_binding(&args.path, &args.body, &args.confirmation)?;
+        if let Some(body_proof) = args.body.get("actionProof") {
+            let body_device = required_str(body_proof, "deviceId")?;
+            let body_challenge = required_str(body_proof, "challengeId")?;
+            let body_sig = required_str(body_proof, "signatureBase64")?;
+            if body_device != device_id || body_challenge != challenge_id || body_sig != signature_base64 {
+                return Err(
+                    "CONFIRMATION_BINDING_MISMATCH: body.actionProof does not match args.actionProof"
+                        .into(),
+                );
+            }
+        }
 
         let payload_detail = if args.confirmation.payload_kind == "artifact_version" {
             let art_id = args.confirmation.artifact_id.as_deref().unwrap_or("unknown");
@@ -1371,13 +1420,25 @@ impl AdminBroker {
             );
         }
 
+        let mut wire_body = args.body.clone();
+        if let Some(obj) = wire_body.as_object_mut() {
+            obj.insert(
+                "actionProof".into(),
+                json!({
+                    "deviceId": device_id,
+                    "challengeId": challenge_id,
+                    "signatureBase64": signature_base64,
+                }),
+            );
+        }
+
         self.tls13_pinned_post(
             &args.endpoint_url,
             &args.path,
             ca_pem,
             &pin,
-            Some(&format!("Bearer {token}")),
-            &args.body,
+            None,
+            &wire_body,
         )
     }
 
@@ -3480,6 +3541,13 @@ sock.on("error", () => { console.log("BYTES=0"); process.exit(0); });
             audience_summary: "群 oc_group_alpha · 引用 guidelines.md".into(),
         };
 
+        let valid_proof = ProjectPublicationActionProofArgs {
+            device_id: "33333333-3333-4333-8333-333333333333".into(),
+            challenge_id: "44444444-4444-4444-8444-444444444444".into(),
+            signature_base64: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".into(),
+            expires_at: "2099-01-01T00:00:00.000Z".into(),
+        };
+
         let valid_body = json!({
             "publicationId": "11111111-1111-4111-8111-111111111111",
             "decision": "approve",
@@ -3490,15 +3558,20 @@ sock.on("error", () => { console.log("BYTES=0"); process.exit(0); });
             "expectedArtifactId": "22222222-2222-4222-8222-222222222222",
             "expectedArtifactVersion": 2,
             "expectedArtifactSha256": digest_b,
+            "actionProof": {
+                "deviceId": valid_proof.device_id,
+                "challengeId": valid_proof.challenge_id,
+                "signatureBase64": valid_proof.signature_base64,
+            },
         });
 
-        // 1. Host admin path MUST be rejected even with a valid device token.
+        // 1. Host admin path MUST be rejected even with a valid action proof.
         let admin_path_err = broker
             .confirm_project_publication(&ProjectPublicationBrokerArgs {
                 endpoint_url: "https://127.0.0.1:8444".into(),
                 ca_cert_pem: "-----BEGIN CERTIFICATE-----\nTEST\n-----END CERTIFICATE-----".into(),
                 server_cert_sha256: pin.clone(),
-                device_token: "dsh-dev.dev1.secret1234567890".into(),
+                action_proof: valid_proof.clone(),
                 path: "/v1/org/requests/decide".into(),
                 body: valid_body.clone(),
                 confirmation: valid_spec.clone(),
@@ -3506,19 +3579,39 @@ sock.on("error", () => { console.log("BYTES=0"); process.exit(0); });
             .expect_err("host admin path must be rejected");
         assert!(admin_path_err.contains("UNSUPPORTED_PROJECT_PUBLICATION_PATH"));
 
-        // 2. Host admin session token MUST be rejected.
-        let non_device_err = broker
+        // 2. Raw bearer credentials (`dsh-dev.*` / `dsh-admsess.*`) MUST be rejected.
+        let bearer_err = broker
             .confirm_project_publication(&ProjectPublicationBrokerArgs {
                 endpoint_url: "https://127.0.0.1:8444".into(),
                 ca_cert_pem: "-----BEGIN CERTIFICATE-----\nTEST\n-----END CERTIFICATE-----".into(),
                 server_cert_sha256: pin.clone(),
-                device_token: "dsh-admsess.s1.secret1234567890".into(),
+                action_proof: ProjectPublicationActionProofArgs {
+                    device_id: "dsh-dev.dev1.secret1234567890".into(),
+                    ..valid_proof.clone()
+                },
                 path: "/v1/org/project-publications/decide".into(),
                 body: valid_body.clone(),
                 confirmation: valid_spec.clone(),
             })
-            .expect_err("admin session token must be rejected");
-        assert!(non_device_err.contains("NON_DEVICE_TOKEN_REJECTED"));
+            .expect_err("raw bearer token must be rejected");
+        assert!(bearer_err.contains("BEARER_CREDENTIAL_REJECTED"));
+
+        // 2b. Expired single-use proof MUST be rejected before prompting the user.
+        let expired_err = broker
+            .confirm_project_publication(&ProjectPublicationBrokerArgs {
+                endpoint_url: "https://127.0.0.1:8444".into(),
+                ca_cert_pem: "-----BEGIN CERTIFICATE-----\nTEST\n-----END CERTIFICATE-----".into(),
+                server_cert_sha256: pin.clone(),
+                action_proof: ProjectPublicationActionProofArgs {
+                    expires_at: "2020-01-01T00:00:00.000Z".into(),
+                    ..valid_proof.clone()
+                },
+                path: "/v1/org/project-publications/decide".into(),
+                body: valid_body.clone(),
+                confirmation: valid_spec.clone(),
+            })
+            .expect_err("expired action proof must be rejected");
+        assert!(expired_err.contains("ACTION_PROOF_EXPIRED"));
 
         // 3. Tampered destination or artifact SHA-256 fails binding BEFORE prompting the user.
         let mut tampered_body = valid_body.clone();
@@ -3528,7 +3621,7 @@ sock.on("error", () => { console.log("BYTES=0"); process.exit(0); });
                 endpoint_url: "https://127.0.0.1:8444".into(),
                 ca_cert_pem: "-----BEGIN CERTIFICATE-----\nTEST\n-----END CERTIFICATE-----".into(),
                 server_cert_sha256: pin.clone(),
-                device_token: "dsh-dev.dev1.secret1234567890".into(),
+                action_proof: valid_proof.clone(),
                 path: "/v1/org/project-publications/decide".into(),
                 body: tampered_body,
                 confirmation: valid_spec.clone(),
@@ -3537,13 +3630,13 @@ sock.on("error", () => { console.log("BYTES=0"); process.exit(0); });
         assert!(mismatch_err.contains("CONFIRMATION_BINDING_MISMATCH"));
         assert_eq!(cancel_driver.calls.load(Ordering::SeqCst), 0);
 
-        // 4. Valid non-host manager confirmation prompts OS driver without SSH admin session; cancel aborts cleanly.
+        // 4. Valid non-host manager confirmation prompts OS driver without SSH admin session or bearer token; cancel aborts cleanly.
         let cancel_err = broker
             .confirm_project_publication(&ProjectPublicationBrokerArgs {
                 endpoint_url: "https://127.0.0.1:8444".into(),
                 ca_cert_pem: "-----BEGIN CERTIFICATE-----\nTEST\n-----END CERTIFICATE-----".into(),
                 server_cert_sha256: pin,
-                device_token: "dsh-dev.dev1.secret1234567890".into(),
+                action_proof: valid_proof,
                 path: "/v1/org/project-publications/decide".into(),
                 body: valid_body,
                 confirmation: valid_spec,

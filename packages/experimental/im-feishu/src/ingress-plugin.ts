@@ -27,10 +27,18 @@ import { isRecoverableDispatchBusy, isRecoverableWriterBusy, TenantIpcClient } f
 import { releaseAfterQuiescence } from './shutdown-barrier.ts'
 import { ImWriterLease } from './writer-lease.ts'
 import { feishuTransportConfigSchema, type FeishuTransport, type FeishuTransportDependencies } from './feishu-transport.ts'
-import { parseTargetTenantId, type IngressDurableAcceptor, type TargetTenantId } from './types.ts'
+import {
+  parseFeishuAppId,
+  parseFeishuTenantId,
+  parseTargetTenantId,
+  type IngressDurableAcceptor,
+  type TargetTenantId,
+} from './types.ts'
 import { InteractionIngress, interactionIngressConfigSchema, publishedInteractionDomain } from './interaction-ingress.ts'
 import { CardConsumers } from './card-channel.ts'
 import type { DurableHeadlessCardChannel } from './headless-card-channel.ts'
+import { isCloudProjectPublicationCardAction } from './cloud-project-publication.ts'
+import { parseAuthenticatedCloudProjectPubCardEvent } from './publication-card-adapter.ts'
 import { isPublicationApprovalCardAction } from './publication-card.ts'
 import { PublicationIngressBridge, ingressPublicationConfigSchema } from './publication-ingress.ts'
 import { classifyGroupMention } from './group-mention.ts'
@@ -443,6 +451,12 @@ export async function apply(ctx: Context, rawConfig: IngressPluginRawConfig,
         return ingress.handleIncomingMessage(message)
       },
     }
+    let handleCloudProjectPublicationCardAction: (
+      rawEvent: unknown,
+    ) => Promise<{ readonly success: boolean; readonly toast: string }> = () => Promise.resolve({
+      success: false,
+      toast: '该发布审批操作已失效、被篡改或无权限。',
+    })
     const builtTransport = buildPlatformTransport({
       channel: config.channel,
       acceptor,
@@ -452,11 +466,14 @@ export async function apply(ctx: Context, rawConfig: IngressPluginRawConfig,
       requireSoleAppBot: config.publication !== undefined,
       resolveGroupRoute: message => ingress?.resolveGroupRouteForMessage(message),
       allowGroupBindingChallenges: Boolean(botOpenId && routeCoordinatedTenants.length > 0),
-      handleFeishuCardAction: (action, rawEvent) => {
-        if (closed) return Promise.reject(new Error('IM interactions are not accepting callbacks'))
+      handleFeishuCardAction: async (action, rawEvent) => {
+        if (closed) throw new Error('IM interactions are not accepting callbacks')
+        if (isCloudProjectPublicationCardAction(action.actionValue)) {
+          return handleCloudProjectPublicationCardAction(rawEvent)
+        }
         if (isPublicationApprovalCardAction(action.actionValue)) {
           if (!publicationBridge) {
-            return Promise.resolve({ success: false, toast: 'Publication approval is disabled.' })
+            return { success: false, toast: 'Publication approval is disabled.' }
           }
           return publicationBridge.handleRawCardAction(rawEvent)
         }
@@ -572,6 +589,185 @@ export async function apply(ctx: Context, rawConfig: IngressPluginRawConfig,
         && !storage.hasObservedGroupChat(row.provider, row.appId, row.tenantId, row.chatId)
       ))
       return binding?.tenantId
+    }
+    handleCloudProjectPublicationCardAction = async (
+      rawEvent: unknown,
+    ): Promise<{ readonly success: boolean; readonly toast: string }> => {
+      const deniedToast = '该发布审批操作已失效、被篡改或无权限。'
+      if (configuredFeishuAppId === null) return { success: false, toast: deniedToast }
+      const candidateTenants = routeCoordinatedTenants.length > 0
+        ? routeCoordinatedTenants
+        : Object.keys(config.tenants)
+      let matchedTarget: TargetTenantId | undefined
+      let parsedEvent: Extract<ReturnType<typeof parseAuthenticatedCloudProjectPubCardEvent>, { readonly ok: true }>['event'] | undefined
+      for (const candidateTenant of candidateTenants) {
+        const expectedFeishuTenantId = resolveCloudExpectedTenantId(candidateTenant)
+        if (expectedFeishuTenantId === undefined) continue
+        const parsed = parseAuthenticatedCloudProjectPubCardEvent(rawEvent, {
+          expectedAppId: parseFeishuAppId(configuredFeishuAppId),
+          expectedTenantId: parseFeishuTenantId(expectedFeishuTenantId),
+        })
+        if (parsed.ok) {
+          matchedTarget = parseTargetTenantId(candidateTenant)
+          parsedEvent = parsed.event
+          break
+        }
+      }
+      if (!parsedEvent || !matchedTarget) {
+        return { success: false, toast: deniedToast }
+      }
+      const activeBinding = storage.findActiveBinding(
+        'feishu',
+        parsedEvent.appId,
+        parsedEvent.tenantId,
+        parsedEvent.chatId,
+        parsedEvent.senderId,
+      )
+      let verifiedDm = activeBinding !== undefined
+        && activeBinding.targetTenantId === matchedTarget
+        && activeBinding.verifiedChatType !== 'group'
+        && !isCloudGroupChat(parsedEvent.appId, parsedEvent.chatId)
+        && !storage.hasObservedGroupChat('feishu', parsedEvent.appId, parsedEvent.tenantId, parsedEvent.chatId)
+        && (activeBinding.senderFamily === undefined || activeBinding.senderFamily === parsedEvent.senderFamily)
+      if (verifiedDm && privateDmVerifier) {
+        try {
+          const check = await privateDmVerifier.verifyPrivateDmChat({
+            chatId: parsedEvent.chatId,
+            tenantId: parsedEvent.tenantId,
+            memberIdType: parsedEvent.senderFamily,
+            expectedMemberId: parsedEvent.senderId,
+          })
+          verifiedDm = check.verified
+        } catch {
+          verifiedDm = false
+        }
+      }
+      let destinationAudience: Awaited<ReturnType<FeishuTransport['listChatMembers']>> | undefined
+      if (parsedEvent.actionValue.decision === 'approve' && feishuChannel) {
+        try {
+          destinationAudience = await feishuChannel.listChatMembers({
+            chatId: parsedEvent.actionValue.destinationChatId,
+            memberIdType: 'open_id',
+            tenantId: parsedEvent.tenantId,
+            requireSoleAppBot: true,
+          })
+        } catch {
+          destinationAudience = { complete: false, members: [], observedAt: new Date().toISOString() }
+        }
+      }
+      try {
+        const client = await provider.getClient(matchedTarget)
+        const ack = await client.projectPublicationCardDecision({
+          callbackEventId: parsedEvent.callbackEventId,
+          appId: parsedEvent.appId,
+          tenantId: parsedEvent.tenantId,
+          chatId: parsedEvent.chatId,
+          chatKind: verifiedDm ? 'dm' : 'group',
+          openMessageId: parsedEvent.openMessageId,
+          senderFamily: parsedEvent.senderFamily,
+          senderId: parsedEvent.senderId,
+          actionValue: parsedEvent.actionValue,
+          ...(destinationAudience !== undefined ? { destinationAudience } : {}),
+        })
+        return { success: ack.ok, toast: ack.toast }
+      } catch {
+        return { success: false, toast: deniedToast }
+      }
+    }
+    if (notificationSender) {
+      deploymentRouteStore.setProjectPublicationHooks({
+        dispatchProjectPublication: async (command) => {
+          if (configuredFeishuAppId !== null && command.appId !== configuredFeishuAppId) {
+            return {
+              kind: 'definite_failure',
+              retryable: false,
+              error: `Feishu appId '${command.appId}' does not match configured ingress application`,
+            }
+          }
+          if (!isCloudGroupChat(command.appId, command.destinationChatId)) {
+            return {
+              kind: 'definite_failure',
+              retryable: false,
+              error: `Destination '${command.destinationChatId}' is not an active bound group route on ingress`,
+            }
+          }
+          try {
+            const sent = await notificationSender.sendTextMessage({
+              chatId: command.destinationChatId,
+              text: command.text,
+              uuid: command.idempotencyKey,
+            })
+            return { kind: 'sent', platformMessageId: sent.messageId }
+          } catch (error) {
+            if (error instanceof FeishuAmbiguousTimeoutError) {
+              return { kind: 'uncertain', error: error.message }
+            }
+            if (error instanceof FeishuOutboundError) {
+              const retryable = error.code === undefined || error.code >= 500 || error.code === 429
+              return {
+                kind: 'definite_failure',
+                retryable,
+                error: error.message,
+                ...(error.code !== undefined ? { code: error.code } : {}),
+              }
+            }
+            return {
+              kind: 'uncertain',
+              error: error instanceof Error ? error.message : 'Ambiguous Feishu group publication send failure',
+            }
+          }
+        },
+        fetchGroupAudience: async (query) => {
+          if (!feishuChannel || (configuredFeishuAppId !== null && query.appId !== configuredFeishuAppId)) {
+            return { complete: false, members: [], observedAt: new Date().toISOString() }
+          }
+          try {
+            return await feishuChannel.listChatMembers({
+              chatId: query.chatId,
+              memberIdType: 'open_id',
+              tenantId: query.feishuTenantId,
+              requireSoleAppBot: true,
+            })
+          } catch {
+            return { complete: false, members: [], observedAt: new Date().toISOString() }
+          }
+        },
+        sendProjectPublicationApprovalCard: async (command) => {
+          if (!feishuChannel || (configuredFeishuAppId !== null && command.appId !== configuredFeishuAppId)) {
+            return null
+          }
+          const matched = storage.listBindings().find(row => (
+            row.provider === 'feishu'
+            && row.revokedAt === null
+            && row.verifiedChatType !== 'group'
+            && row.targetTenantId === command.tenantId
+            && row.appId === command.appId
+            && row.tenantId === command.feishuTenantId
+            && row.senderId === command.approver.value
+            && (row.senderFamily === undefined || row.senderFamily === command.approver.family)
+            && !isCloudGroupChat(row.appId, row.chatId)
+            && !storage.hasObservedGroupChat(row.provider, row.appId, row.tenantId, row.chatId)
+          ))
+          if (!matched) return null
+          if (privateDmVerifier) {
+            try {
+              const check = await privateDmVerifier.verifyPrivateDmChat({
+                chatId: matched.chatId,
+                tenantId: command.feishuTenantId,
+                memberIdType: command.approver.family,
+                expectedMemberId: command.approver.value,
+              })
+              if (!check.verified) return null
+            } catch {
+              return null
+            }
+          }
+          const sent = await feishuChannel.sendInteractiveCard(matched.chatId, command.card, {
+            uuid: command.idempotencyKey,
+          })
+          return { chatId: matched.chatId, openMessageId: sent.messageId }
+        },
+      })
     }
     if (config.publication || (feishuChannel !== undefined && routeCoordinatedTenants.length > 0)) {
       if (!feishuChannel) throw new Error('Stage 3 publication requires the Feishu channel')

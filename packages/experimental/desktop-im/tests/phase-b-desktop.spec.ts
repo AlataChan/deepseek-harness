@@ -14,7 +14,7 @@
 
 import { execFileSync } from 'node:child_process'
 import { createHash, X509Certificate } from 'node:crypto'
-import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readdir, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -95,7 +95,11 @@ async function generateCert(dir: string) {
   return { certPath, keyPath, certPem, sha256 }
 }
 
-function makeOwner(initialToken?: string, initialKey?: string): CloudPublishStoreOwner {
+function makeOwner(
+  initialToken?: string,
+  initialKey?: string,
+  knownLocalSessions?: ReadonlySet<string>,
+): CloudPublishStoreOwner {
   let orgDeviceToken: string | undefined = initialToken
   let adminToken: string | undefined
   let deviceKey: string | undefined = initialKey
@@ -124,6 +128,9 @@ function makeOwner(initialToken?: string, initialKey?: string): CloudPublishStor
     getLocalFeishuSnapshot: () => Promise.resolve(EMPTY_IM_SNAPSHOT),
     disableLocalFeishu: () => Promise.resolve(EMPTY_IM_SNAPSHOT),
     cancelLocalFeishuPairing: () => Promise.resolve(EMPTY_IM_SNAPSHOT),
+    ...(knownLocalSessions !== undefined
+      ? { verifyLocalSessionExists: sessionId => Promise.resolve(knownLocalSessions.has(sessionId)) }
+      : {}),
   }
 }
 
@@ -265,7 +272,9 @@ describe('Phase B Desktop Host CloudPublishStore integration', () => {
       })
       const storeDir = join(root, `desk-${memberId}`)
       await mkdir(storeDir, { recursive: true, mode: 0o700 })
-      const deskStore = new CloudPublishStore(storeDir, makeOwner())
+      const knownLocalSessions = new Set<string>()
+      const owner = makeOwner(undefined, undefined, knownLocalSessions)
+      const deskStore = new CloudPublishStore(storeDir, owner)
       await deskStore.load()
       const claimed = await deskStore.claimCloudInvite({
         endpointUrl,
@@ -296,7 +305,7 @@ describe('Phase B Desktop Host CloudPublishStore integration', () => {
         eventId: `evt_verify_${memberId}`,
       })
       await deploymentStore.confirmParticipantGrant(adminActor, { challengeId: pBegin.challenge.challengeId })
-      return { store: deskStore }
+      return { store: deskStore, storeDir, owner, knownLocalSessions }
     }
 
     const carolDeskDir = join(root, 'desk-carol')
@@ -452,7 +461,8 @@ describe('Phase B Desktop Host CloudPublishStore integration', () => {
       targetDirectory: importDir,
     })).rejects.toThrow(/ACCESS_DENIED|neither the task owner/i)
 
-    // 2. Alice imports artifact to local folder with ZERO static Team Room config, verifies continuation reference & symlink rejection!
+    // 2. Alice imports artifact to local folder with ZERO static Team Room config, verifies durable
+    //    continuation persistence across store reload, local-session linking, and symlink rejection!
     const aliceTasks = await alice.store.listCloudTasks({ projectCode: 'proj-desk-b' })
     expect(aliceTasks).toHaveLength(1)
     const contRef = await alice.store.importCloudArtifact({
@@ -464,7 +474,59 @@ describe('Phase B Desktop Host CloudPublishStore integration', () => {
       collisionPolicy: 'fail',
     })
     expect(contRef.sha256).toBe(art.sha256)
+    expect(contRef.continuationId).toMatch(/^[0-9a-f-]{36}$/)
     expect(await readFile(contRef.importedPath)).toEqual(artBytes)
+    // User import folder remains clean (no sidecar metadata files written beside the artifact).
+    expect(await readdir(importDir)).toEqual(['desktop-river-brief.md'])
+
+    // Reload a fresh CloudPublishStore instance from disk: durable CloudContinuationReference survives!
+    const reloadedAlice = new CloudPublishStore(alice.storeDir, alice.owner)
+    await reloadedAlice.load()
+    const persistedBeforeLink = await reloadedAlice.listCloudContinuations({ taskId })
+    expect(persistedBeforeLink).toHaveLength(1)
+    expect(persistedBeforeLink[0]).toMatchObject({
+      continuationId: contRef.continuationId,
+      taskId,
+      artifactId: art.artifactId,
+      version: art.version,
+      sha256: art.sha256,
+      importedPath: contRef.importedPath,
+      localSessionId: null,
+      importedFileAvailable: true,
+    })
+
+    // Linking fails closed if local Session does not exist on the Host!
+    await expect(reloadedAlice.linkCloudContinuationSession({
+      continuationId: contRef.continuationId,
+      localWorkspaceId: 'ws-local-1',
+      localSessionId: 'session-nonexistent',
+      localSessionTitle: 'Desktop River Brief (v1)',
+    })).rejects.toThrow(/does not exist/i)
+
+    // Register real local Session -> verify & link -> persists across another full reload!
+    alice.knownLocalSessions.add('session-local-river-1')
+    const verifiedBeforeStart = await reloadedAlice.verifyCloudContinuation(contRef.continuationId)
+    expect(verifiedBeforeStart.importedFileAvailable).toBe(true)
+    const linked = await reloadedAlice.linkCloudContinuationSession({
+      continuationId: contRef.continuationId,
+      localWorkspaceId: 'ws-local-1',
+      localSessionId: 'session-local-river-1',
+      localSessionTitle: 'Desktop River Brief (v1) · task-desk-1',
+    })
+    expect(linked.localSessionId).toBe('session-local-river-1')
+    expect(linked.localWorkspaceId).toBe('ws-local-1')
+    expect(linked.localSessionAvailable).toBe(true)
+
+    const reloadedAfterLink = new CloudPublishStore(alice.storeDir, alice.owner)
+    await reloadedAfterLink.load()
+    const persistedAfterLink = await reloadedAfterLink.listCloudContinuations({ taskId })
+    expect(persistedAfterLink[0]).toMatchObject({
+      continuationId: contRef.continuationId,
+      localWorkspaceId: 'ws-local-1',
+      localSessionId: 'session-local-river-1',
+      localSessionAvailable: true,
+      importedFileAvailable: true,
+    })
 
     const symDir = join(root, 'sym-dest')
     await symlink(importDir, symDir)
@@ -487,17 +549,28 @@ describe('Phase B Desktop Host CloudPublishStore integration', () => {
     })
     expect(submitted.record.state).toBe('pending_approval')
 
-    await expect(carolDesk.prepareCloudProjectPublicationBroker(submitted.record.publicationId))
-      .rejects.toThrow(/NOT_DESIGNATED_MANAGER|designated project manager|ACCESS_DENIED|not authorized/i)
+    await expect(carolDesk.prepareCloudProjectPublicationBroker({
+      publicationId: submitted.record.publicationId,
+      action: 'approve',
+    })).rejects.toThrow(/NOT_DESIGNATED_MANAGER|designated project manager|ACCESS_DENIED|not authorized/i)
 
-    // 4. Designated non-host manager Bob prepares broker context with ONLY his member deviceToken (dsh-dev.*)!
-    const brokerCtx = await bob.store.prepareCloudProjectPublicationBroker(submitted.record.publicationId)
-    expect(brokerCtx.deviceToken.startsWith('dsh-dev.')).toBe(true)
+    // 4. Designated non-host manager Bob prepares broker context: Host keeps deviceToken & Ed25519
+    //    private key strictly out of the returned WebView context, returning only a single-use actionProof!
+    const brokerCtx = await bob.store.prepareCloudProjectPublicationBroker({
+      publicationId: submitted.record.publicationId,
+      action: 'approve',
+    })
+    expect('deviceToken' in brokerCtx).toBe(false)
+    const serializedBrokerCtx = JSON.stringify(brokerCtx)
+    expect(serializedBrokerCtx).not.toContain('dsh-dev.')
+    expect(serializedBrokerCtx).not.toContain('PRIVATE KEY')
+    expect(brokerCtx.actionProof.deviceId).toMatch(/^[0-9a-f-]{36}$/)
+    expect(brokerCtx.actionProof.challengeId).toMatch(/^[0-9a-f-]{36}$/)
     expect(brokerCtx.record.publicationId).toBe(submitted.record.publicationId)
     expect(brokerCtx.organizationName).toBe('Desktop Phase B Org')
 
-    // Approve using Bob's enrolled member token (same HTTP call Tauri native broker makes after OS confirmation) & dispatch!
-    const approved = await rawClient.decideProjectPublication(brokerCtx.deviceToken, {
+    // Approve using ONLY the signed actionProof (zero Bearer token header — exact wire call made by Tauri native broker)!
+    const approved = await rawClient.decideProjectPublication(undefined, {
       publicationId: brokerCtx.record.publicationId,
       decision: 'approve',
       expectedTaskId: brokerCtx.record.taskId,
@@ -507,8 +580,31 @@ describe('Phase B Desktop Host CloudPublishStore integration', () => {
       expectedArtifactId: art.artifactId,
       expectedArtifactVersion: art.version,
       expectedArtifactSha256: art.sha256,
+      actionProof: {
+        challengeId: brokerCtx.actionProof.challengeId,
+        deviceId: brokerCtx.actionProof.deviceId,
+        signatureBase64: brokerCtx.actionProof.signatureBase64,
+      },
     })
     expect(approved.record.state).toBe('approved_queued')
+
+    // Replaying the same actionProof fails closed.
+    await expect(rawClient.decideProjectPublication(undefined, {
+      publicationId: brokerCtx.record.publicationId,
+      decision: 'approve',
+      expectedTaskId: brokerCtx.record.taskId,
+      expectedRevisionId: brokerCtx.record.revisionId,
+      expectedDestinationChatId: brokerCtx.record.destinationChatId,
+      expectedBindingDigest: brokerCtx.record.bindingDigest,
+      expectedArtifactId: art.artifactId,
+      expectedArtifactVersion: art.version,
+      expectedArtifactSha256: art.sha256,
+      actionProof: {
+        challengeId: brokerCtx.actionProof.challengeId,
+        deviceId: brokerCtx.actionProof.deviceId,
+        signatureBase64: brokerCtx.actionProof.signatureBase64,
+      },
+    })).rejects.toMatchObject({ statusCode: 409 })
 
     const dispatched = await bob.store.dispatchCloudProjectPublication(submitted.record.publicationId)
     expect(dispatched.record.state).toBe('sent')

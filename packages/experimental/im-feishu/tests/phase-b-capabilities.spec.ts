@@ -272,6 +272,10 @@ interface PhaseBHarness {
   readonly bobToken: string
   readonly carolToken: string
   readonly daveToken: string
+  readonly alicePrivateKeyPem: string
+  readonly bobPrivateKeyPem: string
+  readonly carolPrivateKeyPem: string
+  readonly davePrivateKeyPem: string
   readonly aliceDevice: AuthenticatedOrgDevice
   readonly bobDevice: AuthenticatedOrgDevice
   readonly carolDevice: AuthenticatedOrgDevice
@@ -279,6 +283,7 @@ interface PhaseBHarness {
   readonly aliceGrantId: string
   readonly dispatchedSends: Array<{ readonly chatId: string; readonly text: string; readonly idempotencyKey: string }>
   revokeParticipant: (grantId: string, reason: string) => Promise<void>
+  revokeRevision: (revisionId: string, reason: string) => Promise<void>
   setClock: (next: Date) => void
   setNextSendBehavior: (behavior: 'ok' | 'throw_uncertain') => void
 }
@@ -520,6 +525,7 @@ async function createPhaseBHarness(): Promise<PhaseBHarness> {
     })
     return {
       token: done.deviceToken,
+      privateKeyPem: kp.privateKeyPem,
       device: store.authenticateDeviceToken(done.deviceToken),
       grantId: granted.participant.grantId,
     }
@@ -657,6 +663,10 @@ async function createPhaseBHarness(): Promise<PhaseBHarness> {
     bobToken: bob.token,
     carolToken,
     daveToken: dave.token,
+    alicePrivateKeyPem: alice.privateKeyPem,
+    bobPrivateKeyPem: bob.privateKeyPem,
+    carolPrivateKeyPem: carolKeys.privateKeyPem,
+    davePrivateKeyPem: dave.privateKeyPem,
     aliceDevice: alice.device,
     bobDevice: bob.device,
     carolDevice,
@@ -665,6 +675,9 @@ async function createPhaseBHarness(): Promise<PhaseBHarness> {
     dispatchedSends,
     revokeParticipant: async (grantId, reason) => {
       await store.revokeParticipantGrant(adminActor, { grantId, reason })
+    },
+    revokeRevision: async (revId, reason) => {
+      await store.revokeRevision(adminActor, revId, reason)
     },
     setClock: (next: Date) => { currentNow = next },
     setNextSendBehavior: (behavior) => { nextSendBehavior = behavior },
@@ -1307,8 +1320,36 @@ describe('Phase B capabilities (B.3, B.4, B.7, B.8, B.11)', () => {
     const pub = submitted.record
     expect(pub.state).toBe('pending_approval')
 
-    // 3. Undesignated host admin (Carol) is REJECTED on project publication decision!
-    await expect(h.client.decideProjectPublication(h.carolToken, {
+    const makeDecisionProof = async (
+      token: string,
+      privateKeyPem: string,
+      target: typeof pub,
+      decision: 'approve' | 'reject',
+    ) => {
+      const challenge = await h.client.issueProjectPublicationChallenge(token, {
+        publicationId: target.publicationId,
+        action: decision,
+        expectedTaskId: target.taskId,
+        expectedRevisionId: target.revisionId,
+        expectedDestinationChatId: target.destinationChatId,
+        expectedBindingDigest: target.bindingDigest,
+        expectedSummarySha256: target.summarySha256,
+        ...(target.artifactId !== null ? { expectedArtifactId: target.artifactId } : {}),
+        ...(target.artifactVersion !== null ? { expectedArtifactVersion: target.artifactVersion } : {}),
+        ...(target.artifactSha256 !== null ? { expectedArtifactSha256: target.artifactSha256 } : {}),
+      })
+      return {
+        challengeId: challenge.challengeId,
+        deviceId: challenge.deviceId,
+        signatureBase64: signDeviceProof(privateKeyPem, challenge.proofPayload),
+      }
+    }
+
+    // 3. Undesignated host admin (Carol) is REJECTED on challenge & decision, plain Bearer without proof is rejected (PROOF_REQUIRED),
+    //    and host-admin SSH session tokens are rejected (NON_DEVICE_TOKEN_REJECTED).
+    await expect(makeDecisionProof(h.carolToken, h.carolPrivateKeyPem, pub, 'approve'))
+      .rejects.toMatchObject({ code: 'NOT_DESIGNATED_MANAGER', statusCode: 403 })
+    await expect(h.client.decideProjectPublication(h.adminSessionToken, {
       publicationId: pub.publicationId,
       decision: 'approve',
       expectedTaskId: pub.taskId,
@@ -1318,11 +1359,7 @@ describe('Phase B capabilities (B.3, B.4, B.7, B.8, B.11)', () => {
       expectedArtifactId: artV1.artifactId,
       expectedArtifactVersion: artV1.version,
       expectedArtifactSha256: artV1.sha256,
-    })).rejects.toMatchObject({ code: 'NOT_DESIGNATED_MANAGER', statusCode: 403 })
-
-    // 4. Designated non-host manager (Bob) is REJECTED by host-admin endpoints (zero host admin privilege!),
-    //    and rejected when binding digest/sha256 is tampered!
-    await expect(h.client.inspect(h.bobToken)).rejects.toMatchObject({ statusCode: 403 })
+    })).rejects.toMatchObject({ code: 'NON_DEVICE_TOKEN_REJECTED', statusCode: 403 })
     await expect(h.client.decideProjectPublication(h.bobToken, {
       publicationId: pub.publicationId,
       decision: 'approve',
@@ -1332,11 +1369,29 @@ describe('Phase B capabilities (B.3, B.4, B.7, B.8, B.11)', () => {
       expectedBindingDigest: pub.bindingDigest,
       expectedArtifactId: artV1.artifactId,
       expectedArtifactVersion: artV1.version,
+      expectedArtifactSha256: artV1.sha256,
+    })).rejects.toMatchObject({ code: 'PROOF_REQUIRED', statusCode: 403 })
+
+    // 4. Designated non-host manager (Bob) is REJECTED by host-admin endpoints (zero host admin privilege!),
+    //    and rejected when binding digest/sha256 is tampered!
+    await expect(h.client.inspect(h.bobToken)).rejects.toMatchObject({ statusCode: 403 })
+    const tamperedProof = await makeDecisionProof(h.bobToken, h.bobPrivateKeyPem, pub, 'approve')
+    await expect(h.client.decideProjectPublication(undefined, {
+      publicationId: pub.publicationId,
+      decision: 'approve',
+      expectedTaskId: pub.taskId,
+      expectedRevisionId: pub.revisionId,
+      expectedDestinationChatId: pub.destinationChatId,
+      expectedBindingDigest: pub.bindingDigest,
+      expectedArtifactId: artV1.artifactId,
+      expectedArtifactVersion: artV1.version,
       expectedArtifactSha256: 'f'.repeat(64),
+      actionProof: tamperedProof,
     })).rejects.toMatchObject({ code: 'BINDING_MISMATCH', statusCode: 409 })
 
-    // 5. Bob approves exact artifact v1 (without host-admin SSH access!).
-    const decided = await h.client.decideProjectPublication(h.bobToken, {
+    // 5. Bob approves exact artifact v1 using ONLY server-verifiable Ed25519 actionProof (zero Bearer token / zero SSH access!).
+    const approveProof = await makeDecisionProof(h.bobToken, h.bobPrivateKeyPem, pub, 'approve')
+    const decided = await h.client.decideProjectPublication(undefined, {
       publicationId: pub.publicationId,
       decision: 'approve',
       expectedTaskId: pub.taskId,
@@ -1346,9 +1401,24 @@ describe('Phase B capabilities (B.3, B.4, B.7, B.8, B.11)', () => {
       expectedArtifactId: artV1.artifactId,
       expectedArtifactVersion: artV1.version,
       expectedArtifactSha256: artV1.sha256,
+      actionProof: approveProof,
     })
     expect(decided.record.state).toBe('approved_queued')
     expect(decided.record.decisionSurface).toBe('desktop_broker')
+
+    // Replaying Bob's consumed actionProof fails closed.
+    await expect(h.client.decideProjectPublication(undefined, {
+      publicationId: pub.publicationId,
+      decision: 'approve',
+      expectedTaskId: pub.taskId,
+      expectedRevisionId: pub.revisionId,
+      expectedDestinationChatId: pub.destinationChatId,
+      expectedBindingDigest: pub.bindingDigest,
+      expectedArtifactId: artV1.artifactId,
+      expectedArtifactVersion: artV1.version,
+      expectedArtifactSha256: artV1.sha256,
+      actionProof: approveProof,
+    })).rejects.toMatchObject({ statusCode: 409 })
 
     // 6. Pre-dispatch live re-evaluation: changed group membership (stranger added!) -> SUSPENDED, 0 sends!
     h.setClock(new Date('2026-12-14T10:01:00.000Z'))
@@ -1390,8 +1460,21 @@ describe('Phase B capabilities (B.3, B.4, B.7, B.8, B.11)', () => {
     expect(uncertain.record.state).toBe('uncertain')
     expect(h.dispatchedSends).toHaveLength(0)
 
-    // Reconcile uncertain delivery as confirmed_not_sent_retry -> re-dispatch succeeds!
-    const reconciled = await h.client.reconcileProjectPublication(h.bobToken, {
+    // Reconcile uncertain delivery as confirmed_not_sent_retry using signed actionProof -> re-dispatch succeeds!
+    const reconcileChallenge = await h.client.issueProjectPublicationChallenge(h.bobToken, {
+      publicationId: pub.publicationId,
+      action: 'reconcile',
+      expectedTaskId: pub.taskId,
+      expectedRevisionId: pub.revisionId,
+      expectedDestinationChatId: pub.destinationChatId,
+      expectedBindingDigest: pub.bindingDigest,
+      expectedSummarySha256: pub.summarySha256,
+      ...(pub.artifactId !== null ? { expectedArtifactId: pub.artifactId } : {}),
+      ...(pub.artifactVersion !== null ? { expectedArtifactVersion: pub.artifactVersion } : {}),
+      ...(pub.artifactSha256 !== null ? { expectedArtifactSha256: pub.artifactSha256 } : {}),
+      reconcileOutcome: 'confirmed_not_sent_retry',
+    })
+    const reconciled = await h.client.reconcileProjectPublication(undefined, {
       publicationId: pub.publicationId,
       outcome: 'confirmed_not_sent_retry',
       reason: 'Verified absent in Feishu group chat',
@@ -1399,6 +1482,11 @@ describe('Phase B capabilities (B.3, B.4, B.7, B.8, B.11)', () => {
       expectedRevisionId: pub.revisionId,
       expectedDestinationChatId: pub.destinationChatId,
       expectedBindingDigest: pub.bindingDigest,
+      actionProof: {
+        challengeId: reconcileChallenge.challengeId,
+        deviceId: reconcileChallenge.deviceId,
+        signatureBase64: signDeviceProof(h.bobPrivateKeyPem, reconcileChallenge.proofPayload),
+      },
     })
     expect(reconciled.record.state).toBe('approved_queued')
 
@@ -1472,17 +1560,10 @@ describe('Phase B capabilities (B.3, B.4, B.7, B.8, B.11)', () => {
     })).rejects.toBeInstanceOf(CloudProjectPublicationError)
 
     // Cross-surface Desktop decision after Feishu card decision fails closed.
-    await expect(h.client.decideProjectPublication(h.bobToken, {
-      publicationId: cardPub.publicationId,
-      decision: 'reject',
-      expectedTaskId: cardPub.taskId,
-      expectedRevisionId: cardPub.revisionId,
-      expectedDestinationChatId: cardPub.destinationChatId,
-      expectedBindingDigest: cardPub.bindingDigest,
-      expectedSummarySha256: cardPub.summarySha256,
-    })).rejects.toMatchObject({ statusCode: 409 })
+    await expect(makeDecisionProof(h.bobToken, h.bobPrivateKeyPem, cardPub, 'reject'))
+      .rejects.toMatchObject({ statusCode: 409 })
 
-    // 9. Expiry test: advance clock past TTL -> approval fails with PUBLICATION_EXPIRED.
+    // 9. Expiry test: advance clock past TTL -> challenge issuance / approval fails with PUBLICATION_EXPIRED.
     const expReq = await h.client.requestProjectPublication(h.aliceToken, {
       clientRequestId: 'req-will-expire',
       taskId: 'task-pub-good',
@@ -1491,15 +1572,8 @@ describe('Phase B capabilities (B.3, B.4, B.7, B.8, B.11)', () => {
       summaryText: 'Time-bounded summary',
     })
     h.setClock(new Date('2026-12-14T11:30:00.000Z'))
-    await expect(h.client.decideProjectPublication(h.bobToken, {
-      publicationId: expReq.record.publicationId,
-      decision: 'approve',
-      expectedTaskId: expReq.record.taskId,
-      expectedRevisionId: expReq.record.revisionId,
-      expectedDestinationChatId: expReq.record.destinationChatId,
-      expectedBindingDigest: expReq.record.bindingDigest,
-      expectedSummarySha256: expReq.record.summarySha256,
-    })).rejects.toMatchObject({ code: 'PUBLICATION_EXPIRED', statusCode: 409 })
+    await expect(makeDecisionProof(h.bobToken, h.bobPrivateKeyPem, expReq.record, 'approve'))
+      .rejects.toMatchObject({ code: 'PUBLICATION_EXPIRED', statusCode: 409 })
 
     // 10. Pre-dispatch suppression when requester's grant is revoked after approval!
     h.setClock(new Date('2026-12-14T10:03:00.000Z'))

@@ -28,6 +28,7 @@ import { ClarificationStore, clarificationDomainSpec } from './clarification-sto
 import { linesFromEvents, recallExcerpt } from './private-recall.ts'
 import {
   decideTaskTool,
+  requestedPaths,
   OPTIONAL_WEB_TOOLS,
   PRIVATE_PILOT_TOOLS,
   PROJECT_MATERIAL_TOOLS,
@@ -97,7 +98,7 @@ import {
   ResidentAdminTlsServer,
   residentAdminTlsConfigSchema,
 } from './admin-tls.ts'
-import { IngressRouteIpcClient } from './ingress-route-state.ts'
+import { IngressRouteIpcClient, IngressRouteIpcError } from './ingress-route-state.ts'
 import { TenantReceiptStorage, tenantReceiptDomainSpec } from './storage.ts'
 import {
   TenantRuntimeService,
@@ -927,48 +928,51 @@ export async function apply(ctx: Context, rawConfig: RuntimePluginRawConfig): Pr
             pinned.allowedTools,
           )
           if (decision.kind === 'deny') return { kind: 'deny', reason: decision.reason }
-          // Record snapshot-relative source citations whenever a pinned task reads an approved snapshot file.
+          // Record snapshot-relative source citations for every path argument when a pinned task reads approved snapshot files.
           const artifactStore = runtime?.getCloudArtifactStore()
-          if (exec.name === 'read' && artifactStore !== undefined && typeof exec.arguments === 'object' && exec.arguments !== null) {
-            const rawArgs = exec.arguments as Record<string, unknown>
-            const candidatePath = typeof rawArgs.file_path === 'string'
-              ? rawArgs.file_path
-              : typeof rawArgs.path === 'string'
-                ? rawArgs.path
-                : typeof rawArgs.target_file === 'string'
-                  ? rawArgs.target_file
-                  : undefined
-            if (candidatePath !== undefined) {
+          if (exec.name === 'read' && artifactStore !== undefined) {
+            const readCandidates = requestedPaths(exec.arguments)
+            if (readCandidates.length > 0) {
               const currentPinned = pinned
+              const citedPaths: string[] = []
+              const citedDigests: Record<string, string> = {}
               try {
-                const resolved = await confineTaskPath(
-                  {
-                    snapshotPath: currentPinned.snapshotPath,
-                    draftPath: currentPinned.draftPath,
-                    cwd: currentPinned.draftPath,
-                    readableSnapshotFiles: currentPinned.readableSnapshotFiles,
-                  },
-                  candidatePath,
-                  'read',
-                )
                 const canonicalSnap = await realpath(currentPinned.snapshotPath)
-                const rel = relative(canonicalSnap, resolved)
-                if (rel !== '' && !rel.startsWith(`..${sep}`) && rel !== '..' && !isAbsolute(rel)) {
-                  const cited = await hashPinnedSnapshotFile(
-                    {
-                      snapshotPath: currentPinned.snapshotPath,
-                      draftPath: currentPinned.draftPath,
-                      cwd: currentPinned.snapshotPath,
-                      readableSnapshotFiles: currentPinned.readableSnapshotFiles,
-                    },
-                    rel,
-                  )
-                  await artifactStore.recordTaskSourceCitations(currentPinned.taskId, [cited.relativePath], {
-                    [cited.relativePath]: cited.fileSha256,
-                  })
+                for (const candidatePath of readCandidates) {
+                  try {
+                    const resolved = await confineTaskPath(
+                      {
+                        snapshotPath: currentPinned.snapshotPath,
+                        draftPath: currentPinned.draftPath,
+                        cwd: currentPinned.draftPath,
+                        readableSnapshotFiles: currentPinned.readableSnapshotFiles,
+                      },
+                      candidatePath,
+                      'read',
+                    )
+                    const rel = relative(canonicalSnap, resolved)
+                    if (rel !== '' && !rel.startsWith(`..${sep}`) && rel !== '..' && !isAbsolute(rel)) {
+                      const cited = await hashPinnedSnapshotFile(
+                        {
+                          snapshotPath: currentPinned.snapshotPath,
+                          draftPath: currentPinned.draftPath,
+                          cwd: currentPinned.snapshotPath,
+                          readableSnapshotFiles: currentPinned.readableSnapshotFiles,
+                        },
+                        rel,
+                      )
+                      citedPaths.push(cited.relativePath)
+                      citedDigests[cited.relativePath] = cited.fileSha256
+                    }
+                  } catch {
+                    // Path confinement already passed above; ignore non-snapshot draft reads.
+                  }
+                }
+                if (citedPaths.length > 0) {
+                  await artifactStore.recordTaskSourceCitations(currentPinned.taskId, citedPaths, citedDigests)
                 }
               } catch {
-                // Path confinement already passed above; ignore non-snapshot draft reads.
+                // Ignore snapshot resolution error after path confinement already succeeded.
               }
             }
           }
@@ -1396,14 +1400,76 @@ export async function apply(ctx: Context, rawConfig: RuntimePluginRawConfig): Pr
         },
       )
       await projectPublication.recoverInterruptedDispatches()
+      projectPublication.attachManagerDmVerifier({
+        verifyPrivateDm: ({ person, chatId }) => {
+          if (boundDeploymentStore.listBoundGroupRoutes().some(route => route.chatId === chatId)) {
+            return false
+          }
+          const authorityDm = resolvedDmBindingAuthority?.activeDmChatFor(person)
+          if (authorityDm !== undefined && authorityDm === chatId) return true
+          for (const projectCode of authorizedProjects) {
+            const boundDm = boundDeploymentStore.activeParticipantDmChatFor(projectCode, person)
+            if (boundDm !== undefined && boundDm === chatId) return true
+          }
+          return false
+        },
+      })
       const injectedPubSender = ctx.get('imProjectPublicationSender')
       if (injectedPubSender !== undefined) {
         projectPublication.attachOutboundSender(injectedPubSender)
+      } else if (ingressCoordinator !== undefined) {
+        const routeIpc = ingressCoordinator
+        const tenantId = config.tenantId
+        projectPublication.attachOutboundSender({
+          sendApprovedPublication: async (input) => {
+            try {
+              return await routeIpc.dispatchProjectPublication({
+                tenantId,
+                publicationId: input.publicationId,
+                idempotencyKey: input.idempotencyKey,
+                appId: input.appId,
+                feishuTenantId: input.feishuTenantId,
+                destinationChatId: input.destinationChatId,
+                text: input.text,
+              })
+            } catch (error) {
+              if (error instanceof IngressRouteIpcError && error.phase === 'before_send') {
+                return { kind: 'definite_failure', retryable: true, error: error.message }
+              }
+              return {
+                kind: 'uncertain',
+                error: error instanceof Error ? error.message : 'Uncertain ingress project publication IPC failure',
+              }
+            }
+          },
+        })
+        projectPublication.attachAudienceRefresher({
+          refreshGroupObservation: ({ appId, feishuTenantId, chatId }) => routeIpc.fetchGroupAudience({
+            tenantId,
+            appId,
+            feishuTenantId,
+            chatId,
+          }),
+        })
+        projectPublication.attachApprovalCardSender({
+          sendApprovalCard: input => routeIpc.sendProjectPublicationApprovalCard({
+            tenantId,
+            publicationId: input.publicationId,
+            idempotencyKey: input.idempotencyKey,
+            appId: input.appId,
+            feishuTenantId: input.feishuTenantId,
+            approver: input.approver,
+            approverMemberId: input.approverMemberId,
+            card: input.card,
+          }),
+        })
       }
       const attachmentStaging = new TenantAttachmentStagingArea(
         join(config.stateDirectory, 'attachment-staging'),
         adminConfig.attachmentLimits,
+        { isDeliveryInFlight: dk => service.isDeliveryInFlight(dk) },
       )
+      await attachmentStaging.cleanupOrphanedFiles()
       const explicitImageRoutes = new Set(
         (adminConfig.qualifiedImageModelRoutes ?? []).map(route => `${route.provider}/${route.model}`),
       )

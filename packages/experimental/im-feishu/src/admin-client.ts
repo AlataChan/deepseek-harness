@@ -59,6 +59,8 @@ import {
   type AuthorizedCloudTaskView,
   type CloudProjectPublicationRecord,
   type DecideProjectPublicationInput,
+  type IssueProjectPublicationChallengeInput,
+  type ProjectPublicationActionChallenge,
   type ProjectPublicationState,
   type ReconcileProjectPublicationInput,
   type SubmitProjectPublicationInput,
@@ -1666,17 +1668,53 @@ export class RemoteResidentAdminClient {
   }
 
   /**
-   * Submit a designated manager's approval or rejection for a pending project publication.
+   * Request a single-use, short-lived confirmation challenge bound to the enrolled manager device,
+   * exact project publication, and exact decision or reconciliation action.
    *
    * @param deviceToken - Enrolled device credential of the designated project manager.
-   * @param input - Exact pinned task, revision, destination, and content digest assertions.
+   * @param input - Pinned publication coordinates and exact intended action.
+   * @returns Single-use challenge containing `proofPayload` to sign with the enrolled device key.
+   */
+  async issueProjectPublicationChallenge(
+    deviceToken: string,
+    input: IssueProjectPublicationChallengeInput,
+  ): Promise<ProjectPublicationActionChallenge> {
+    const response = await this.postJson(
+      '/v1/org/project-publications/challenge',
+      { ...input },
+      `Bearer ${deviceToken}`,
+    )
+    if (response.statusCode !== 200) {
+      throw this.toError(response.statusCode, response.body, 'Issuing project publication confirmation challenge failed')
+    }
+    return z.object({
+      challenge: z.object({
+        challengeId: z.uuid(),
+        deviceId: z.uuid(),
+        nonce: z.string().min(1),
+        expiresAt: z.iso.datetime(),
+        proofPayload: z.string().min(1),
+      }).strict(),
+    }).strict().parse(response.body).challenge
+  }
+
+  /**
+   * Submit a designated manager's approval or rejection for a pending project publication.
+   * Requires a server-verifiable action-bound `actionProof` in `input`.
+   *
+   * @param deviceToken - Optional enrolled device credential (must match `actionProof.deviceId` if supplied).
+   * @param input - Exact pinned task, revision, destination, digest assertions, and `actionProof`.
    * @returns Updated durable publication record.
    */
   async decideProjectPublication(
-    deviceToken: string,
+    deviceToken: string | undefined,
     input: DecideProjectPublicationInput,
   ): Promise<{ readonly record: CloudProjectPublicationRecord }> {
-    const response = await this.postJson('/v1/org/project-publications/decide', { ...input }, `Bearer ${deviceToken}`)
+    const response = await this.postJson(
+      '/v1/org/project-publications/decide',
+      { ...input },
+      deviceToken !== undefined && deviceToken.trim() !== '' ? `Bearer ${deviceToken}` : undefined,
+    )
     if (response.statusCode !== 200) {
       throw this.toError(response.statusCode, response.body, 'Project publication decision failed')
     }
@@ -1707,16 +1745,21 @@ export class RemoteResidentAdminClient {
 
   /**
    * Reconcile an uncertain project publication delivery as an active designated manager.
+   * Requires a server-verifiable action-bound `actionProof` in `input`.
    *
-   * @param deviceToken - Enrolled device credential of the designated project manager.
-   * @param input - Reconciliation outcome, reason, and optional confirmed `platformMessageId`.
+   * @param deviceToken - Optional enrolled device credential (must match `actionProof.deviceId` if supplied).
+   * @param input - Reconciliation outcome, reason, optional confirmed `platformMessageId`, and `actionProof`.
    * @returns Reconciled durable publication record.
    */
   async reconcileProjectPublication(
-    deviceToken: string,
+    deviceToken: string | undefined,
     input: ReconcileProjectPublicationInput,
   ): Promise<{ readonly record: CloudProjectPublicationRecord }> {
-    const response = await this.postJson('/v1/org/project-publications/reconcile', { ...input }, `Bearer ${deviceToken}`)
+    const response = await this.postJson(
+      '/v1/org/project-publications/reconcile',
+      { ...input },
+      deviceToken !== undefined && deviceToken.trim() !== '' ? `Bearer ${deviceToken}` : undefined,
+    )
     if (response.statusCode !== 200) {
       throw this.toError(response.statusCode, response.body, 'Reconciling project publication failed')
     }

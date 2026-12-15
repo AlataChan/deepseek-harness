@@ -13,7 +13,7 @@
 
 import { spawn } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
-import { chmod, copyFile, lstat, mkdir, mkdtemp, open, readFile, realpath, rename, rm } from 'node:fs/promises'
+import { chmod, copyFile, lstat, mkdir, mkdtemp, open, readdir, readFile, realpath, rename, rm } from 'node:fs/promises'
 import { basename, extname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { z } from 'zod'
@@ -39,6 +39,10 @@ export const inboundAttachmentLimitsSchema = z.object({
   maxTableRows: z.number().int().min(1).max(2000).default(200),
   maxTableCols: z.number().int().min(1).max(128).default(32),
   maxImagePixels: z.number().int().min(1).max(64_000_000).default(16_000_000),
+  maxZipEntries: z.number().int().min(1).max(1024).default(256),
+  maxZipUncompressedBytes: z.number().int().min(1024).max(32 * 1024 * 1024).default(16 * 1024 * 1024),
+  maxStagedEntries: z.number().int().min(1).max(512).default(64),
+  staleEntryTtlMs: z.number().int().min(1_000).max(3_600_000).default(5 * 60_000),
   workerTimeoutMs: z.number().int().min(500).max(60_000).default(15_000),
 }).strict()
 
@@ -327,7 +331,15 @@ interface PendingStagedAttachment {
   readonly totalChunks: number
   readonly chunks: Map<number, Buffer>
   receivedBytes: number
+  readonly createdAtMs: number
+  updatedAtMs: number
   completePath?: string | undefined
+}
+
+/** Optional lifecycle hooks for {@link TenantAttachmentStagingArea}. */
+export interface TenantAttachmentStagingOptions {
+  readonly now?: (() => number) | undefined
+  readonly isDeliveryInFlight?: ((deliveryKey: string) => boolean) | undefined
 }
 
 /**
@@ -337,17 +349,84 @@ interface PendingStagedAttachment {
  */
 export class TenantAttachmentStagingArea {
   private readonly limits: InboundAttachmentLimits
+  private readonly now: () => number
+  private readonly isDeliveryInFlight: ((deliveryKey: string) => boolean) | undefined
   private readonly entries = new Map<string, PendingStagedAttachment>()
 
   /**
    * @param stagingRoot - Private tenant directory where staged raw attachments are held until parsed.
    * @param rawLimits - Validated byte and count limits.
+   * @param options - Optional clock and in-flight delivery guard preventing premature pruning.
    */
   constructor(
     private readonly stagingRoot: string,
     rawLimits: InboundAttachmentLimitsInput = {},
+    options: TenantAttachmentStagingOptions = {},
   ) {
     this.limits = inboundAttachmentLimitsSchema.parse(rawLimits)
+    this.now = options.now ?? Date.now
+    this.isDeliveryInFlight = options.isDeliveryInFlight
+  }
+
+  /**
+   * Current number of in-memory pending or sealed staged attachment entries.
+   *
+   * @returns Count of tracked entries.
+   */
+  pendingEntryCount(): number {
+    return this.entries.size
+  }
+
+  /**
+   * Remove orphaned `.raw` and `.tmp` files left in the staging directory from a previous process
+   * before accepting new deliveries. Never deletes files owned by currently tracked entries.
+   *
+   * @returns Number of orphaned files removed.
+   */
+  async cleanupOrphanedFiles(): Promise<number> {
+    const trackedPaths = new Set<string>()
+    for (const entry of this.entries.values()) {
+      if (entry.completePath !== undefined) trackedPaths.add(resolve(entry.completePath))
+    }
+    let names: string[]
+    try {
+      names = await readdir(this.stagingRoot)
+    } catch {
+      return 0
+    }
+    let removed = 0
+    for (const name of names) {
+      if (!name.endsWith('.raw') && !name.endsWith('.tmp')) continue
+      const fullPath = resolve(join(this.stagingRoot, name))
+      if (trackedPaths.has(fullPath)) continue
+      await rm(fullPath, { force: true }).catch(() => undefined)
+      removed += 1
+    }
+    return removed
+  }
+
+  /**
+   * Evict stale incomplete or unconsumed entries older than `staleEntryTtlMs` while preserving
+   * any delivery currently reported as in-flight.
+   *
+   * @returns Number of expired entries removed.
+   */
+  async pruneStaleEntries(): Promise<number> {
+    const nowMs = this.now()
+    const removals: Promise<void>[] = []
+    let pruned = 0
+    for (const [k, entry] of this.entries) {
+      if (nowMs - entry.updatedAtMs <= this.limits.staleEntryTtlMs) continue
+      if (this.isDeliveryInFlight?.(entry.deliveryKey) === true) continue
+      this.entries.delete(k)
+      entry.chunks.clear()
+      pruned += 1
+      if (entry.completePath !== undefined) {
+        removals.push(rm(entry.completePath, { force: true }))
+      }
+    }
+    if (removals.length > 0) await Promise.allSettled(removals)
+    return pruned
   }
 
   private key(deliveryKey: string, attachmentId: string): string {
@@ -365,6 +444,7 @@ export class TenantAttachmentStagingArea {
     readonly receivedBytes: number
     readonly sha256: string
   }> {
+    await this.pruneStaleEntries()
     const input = stageAttachmentChunkInputSchema.parse(rawInput)
     if (input.totalBytes > this.limits.maxAttachmentBytes) {
       throw new Error(`Attachment exceeds maxAttachmentBytes (${this.limits.maxAttachmentBytes})`)
@@ -379,7 +459,11 @@ export class TenantAttachmentStagingArea {
     const deliveryEntries = [...this.entries.values()].filter(e => e.deliveryKey === input.deliveryKey)
     const compositeKey = this.key(input.deliveryKey, input.attachmentId)
     let entry = this.entries.get(compositeKey)
+    const nowMs = this.now()
     if (!entry) {
+      if (this.entries.size >= this.limits.maxStagedEntries) {
+        throw new Error(`Attachment staging area reached maxStagedEntries (${this.limits.maxStagedEntries})`)
+      }
       if (deliveryEntries.length >= this.limits.maxAttachmentsPerMessage) {
         throw new Error(`Delivery exceeds maxAttachmentsPerMessage (${this.limits.maxAttachmentsPerMessage})`)
       }
@@ -398,6 +482,8 @@ export class TenantAttachmentStagingArea {
         totalChunks: input.totalChunks,
         chunks: new Map(),
         receivedBytes: 0,
+        createdAtMs: nowMs,
+        updatedAtMs: nowMs,
       }
       this.entries.set(compositeKey, entry)
     } else {
@@ -409,6 +495,7 @@ export class TenantAttachmentStagingArea {
       ) {
         throw new Error('Conflicting attachment metadata across chunks')
       }
+      entry.updatedAtMs = nowMs
       if (entry.completePath !== undefined) {
         return { complete: true, receivedBytes: entry.totalBytes, sha256: entry.sha256 }
       }
@@ -416,10 +503,13 @@ export class TenantAttachmentStagingArea {
 
     if (!entry.chunks.has(input.chunkIndex)) {
       if (entry.receivedBytes + chunkBuf.byteLength > entry.totalBytes) {
+        this.entries.delete(compositeKey)
+        entry.chunks.clear()
         throw new Error('Cumulative staged attachment bytes exceed declared totalBytes')
       }
       entry.chunks.set(input.chunkIndex, chunkBuf)
       entry.receivedBytes += chunkBuf.byteLength
+      entry.updatedAtMs = nowMs
     }
 
     if (entry.chunks.size < entry.totalChunks) {
@@ -429,33 +519,47 @@ export class TenantAttachmentStagingArea {
     const ordered: Buffer[] = []
     for (let i = 0; i < entry.totalChunks; i++) {
       const part = entry.chunks.get(i)
-      if (!part) throw new Error(`Missing attachment chunk ${i}`)
+      if (!part) {
+        this.entries.delete(compositeKey)
+        entry.chunks.clear()
+        throw new Error(`Missing attachment chunk ${i}`)
+      }
       ordered.push(part)
     }
     const combined = Buffer.concat(ordered)
     if (combined.byteLength !== entry.totalBytes) {
       this.entries.delete(compositeKey)
+      entry.chunks.clear()
       throw new Error(`Staged attachment byte count ${combined.byteLength} does not match declared ${entry.totalBytes}`)
     }
     const actualSha = createHash('sha256').update(combined).digest('hex')
     if (actualSha !== entry.sha256) {
       this.entries.delete(compositeKey)
+      entry.chunks.clear()
       throw new Error('Staged attachment SHA-256 digest mismatch')
     }
 
     await mkdir(this.stagingRoot, { recursive: true, mode: 0o700 })
     const safeFile = join(this.stagingRoot, `${createHash('sha256').update(compositeKey).digest('hex')}.raw`)
     const tempFile = `${safeFile}.${randomUUID()}.tmp`
-    const handle = await open(tempFile, 'wx', 0o600)
     try {
-      await handle.writeFile(combined)
-      await handle.sync()
-    } finally {
-      await handle.close()
+      const handle = await open(tempFile, 'wx', 0o600)
+      try {
+        await handle.writeFile(combined)
+        await handle.sync()
+      } finally {
+        await handle.close()
+      }
+      await rename(tempFile, safeFile)
+    } catch (error) {
+      await rm(tempFile, { force: true }).catch(() => undefined)
+      this.entries.delete(compositeKey)
+      entry.chunks.clear()
+      throw error
     }
-    await rename(tempFile, safeFile)
     entry.chunks.clear()
     entry.completePath = safeFile
+    entry.updatedAtMs = this.now()
     return { complete: true, receivedBytes: entry.totalBytes, sha256: entry.sha256 }
   }
 
@@ -597,6 +701,8 @@ export async function parseAndConfineTaskAttachment(input: {
       maxTableRows: limits.maxTableRows,
       maxTableCols: limits.maxTableCols,
       maxImagePixels: limits.maxImagePixels,
+      maxZipEntries: limits.maxZipEntries,
+      maxZipUncompressedBytes: limits.maxZipUncompressedBytes,
     }
     const specHandle = await open(workerSpecPath, 'wx', 0o600)
     try {

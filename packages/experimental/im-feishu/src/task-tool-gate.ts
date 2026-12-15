@@ -59,7 +59,14 @@ function isToolArguments(value: unknown): value is ToolArguments {
   return typeof value === 'object' && value !== null
 }
 
-function requestedPaths(args: unknown): string[] {
+/**
+ * Extract all declared path arguments (`file_path`, `path`, `target_file`, `paths`, `files`)
+ * from a file tool invocation payload.
+ *
+ * @param args - Untrusted tool argument object.
+ * @returns Ordered list of string path values supplied by the caller.
+ */
+export function requestedPaths(args: unknown): string[] {
   if (!isToolArguments(args)) return []
   const paths: string[] = []
   for (const key of PATH_FIELDS) {

@@ -17,11 +17,10 @@ import { CloudProjectPublicationInboxSection, type CloudProjectPublicationInboxA
 import { en, zh, type ImLocaleKey } from '../src/client/locales.ts'
 import type {
   CloudAuthorizedTaskClient,
-  CloudContinuationReferenceClient,
+  CloudContinuationRecordClient,
   CloudOrgConnectionSummary,
+  CloudProjectPublicationBrokerContext,
   CloudProjectPublicationRecordClient,
-  LinuxCapabilitiesSnapshot,
-  ProjectPublicationBrokerContextClient,
   PublishCandidate,
 } from '../src/cloud-publish-schema.ts'
 import type { NativeAdminBrokerClient } from '../src/client/native-broker.ts'
@@ -315,35 +314,97 @@ describe('Phase B Desktop Client UI components', () => {
     expect(submittedArg.groupReadablePaths).toEqual(['guidelines.md'])
   })
 
-  it('CloudTasksArtifactsSection lists tasks/attachments, imports artifacts locally with continuation reference, and requests group publication', async () => {
+  it('CloudTasksArtifactsSection imports artifacts, starts usable local continuations surviving unmount/remount, suppresses success on continuation failure, and requests group publication', async () => {
     const firstArt = SAMPLE_TASK.artifacts[0]
     if (!firstArt) throw new Error('expected sample artifact')
-    const importedRef: CloudContinuationReferenceClient = {
+    const continuationId = '44444444-4444-4444-8444-444444444444'
+    const persistedStore: CloudContinuationRecordClient[] = []
+    const importedRecord: CloudContinuationRecordClient = {
+      schemaVersion: 1,
+      continuationId,
+      tenantId: 'tenant-b',
+      projectCode: 'proj-b',
       taskId: SAMPLE_TASK.taskId,
+      revisionId: 'rev-b-1',
+      generation: 1,
+      snapshotVersion: 'v1',
       artifactId: firstArt.artifactId,
       version: 1,
       versionLabel: 'v1',
-      projectCode: 'proj-b',
-      employeeId: 'emp-b-1',
-      revisionId: 'rev-b-1',
-      snapshotVersion: 'v1',
+      kind: 'report',
+      title: firstArt.title,
       fileName: 'river-report.md',
-      importedPath: '/tmp/local-project/river-report.md',
-      sha256: firstArt.sha256,
+      mimeType: 'text/markdown',
       bytes: 1024,
+      sha256: firstArt.sha256,
+      sourceRefs: ['guidelines.md'],
+      importedPath: '/tmp/local-project/river-report.md',
       importedAt: '2026-12-14T10:05:00.000Z',
+      localWorkspaceId: null,
+      localSessionId: null,
+      localSessionTitle: null,
+      localLinkedAt: null,
+      importedFileAvailable: true,
+      localSessionAvailable: false,
     }
-    const importArtifact = vi.fn().mockResolvedValue(importedRef)
-    const requestProjectPublication = vi.fn().mockResolvedValue({ record: SAMPLE_PUBLICATION, deduplicated: false })
-    const onPublicationRequested = vi.fn()
-    const actions: CloudTasksArtifactsActions = {
-      listTasks: vi.fn().mockResolvedValue([SAMPLE_TASK]),
-      importArtifact,
-      requestProjectPublication,
-      pickLocalDirectory: vi.fn().mockResolvedValue('/tmp/local-project'),
+    const linkedRecord: CloudContinuationRecordClient = {
+      ...importedRecord,
+      localWorkspaceId: 'ws-local-project',
+      localSessionId: 'session-local-cont-1',
+      localSessionTitle: `${firstArt.title} (v1) · ${SAMPLE_TASK.taskId}`,
+      localLinkedAt: '2026-12-14T10:05:01.000Z',
+      localSessionAvailable: true,
     }
 
-    render(
+    // 1. Fail-closed check: if startLocalContinuation fails, NO visible success card or notice appears!
+    const failActions: CloudTasksArtifactsActions = {
+      pickDirectory: vi.fn().mockResolvedValue('/tmp/local-project'),
+      listTasks: vi.fn().mockResolvedValue([SAMPLE_TASK]),
+      getTask: vi.fn().mockResolvedValue(SAMPLE_TASK),
+      listArtifacts: vi.fn().mockResolvedValue(SAMPLE_TASK.artifacts),
+      importArtifact: vi.fn().mockResolvedValue(importedRecord),
+      listContinuations: vi.fn().mockImplementation(async () => [...persistedStore]),
+      startLocalContinuation: vi.fn().mockRejectedValue(new Error('Workspace unavailable')),
+      requestProjectPublication: vi.fn().mockResolvedValue({ record: SAMPLE_PUBLICATION, idempotentReplay: false }),
+    }
+    const firstRender = render(
+      <CloudTasksArtifactsSection orgStatus={MEMBER_ORG_STATUS} actions={failActions} t={tZh} />,
+    )
+    await waitFor(() => {
+      expect(screen.getByTestId(`cloud-artifact-import-${firstArt.artifactId}`)).toBeTruthy()
+    })
+    fireEvent.change(screen.getByTestId('cloud-tasks-target-dir'), { target: { value: '/tmp/local-project' } })
+    fireEvent.click(screen.getByTestId(`cloud-artifact-import-${firstArt.artifactId}`))
+    await waitFor(() => {
+      expect(screen.getByTestId('cloud-tasks-error').textContent).toContain('Workspace unavailable')
+    })
+    expect(screen.queryByTestId('cloud-tasks-notice')).toBeNull()
+    expect(screen.queryByTestId('cloud-tasks-continuation-card')).toBeNull()
+    firstRender.unmount()
+
+    // 2. Normal usable flow: importArtifact + startLocalContinuation succeeds -> shows continuation card and persists across remount.
+    const importArtifact = vi.fn().mockImplementation(async () => {
+      persistedStore.splice(0, persistedStore.length, importedRecord)
+      return importedRecord
+    })
+    const startLocalContinuation = vi.fn().mockImplementation(async () => {
+      persistedStore.splice(0, persistedStore.length, linkedRecord)
+      return linkedRecord
+    })
+    const requestProjectPublication = vi.fn().mockResolvedValue({ record: SAMPLE_PUBLICATION, idempotentReplay: false })
+    const onPublicationRequested = vi.fn()
+    const actions: CloudTasksArtifactsActions = {
+      pickDirectory: vi.fn().mockResolvedValue('/tmp/local-project'),
+      listTasks: vi.fn().mockResolvedValue([SAMPLE_TASK]),
+      getTask: vi.fn().mockResolvedValue(SAMPLE_TASK),
+      listArtifacts: vi.fn().mockResolvedValue(SAMPLE_TASK.artifacts),
+      importArtifact,
+      listContinuations: vi.fn().mockImplementation(async () => [...persistedStore]),
+      startLocalContinuation,
+      requestProjectPublication,
+    }
+
+    const secondRender = render(
       <CloudTasksArtifactsSection
         orgStatus={MEMBER_ORG_STATUS}
         actions={actions}
@@ -358,7 +419,6 @@ describe('Phase B Desktop Client UI components', () => {
       expect(screen.getByText(/field-notes\.pdf/)).toBeTruthy()
     })
 
-    // Enter target local folder and pull artifact -> calls importArtifact & renders continuation reference!
     fireEvent.change(screen.getByTestId('cloud-tasks-target-dir'), { target: { value: '/tmp/local-project' } })
     fireEvent.click(screen.getByTestId(`cloud-artifact-import-${firstArt.artifactId}`))
     await waitFor(() => {
@@ -369,7 +429,9 @@ describe('Phase B Desktop Client UI components', () => {
         expectedSha256: firstArt.sha256,
         targetDirectory: '/tmp/local-project',
       }))
-      expect(screen.getByTestId('cloud-tasks-continuation-card')).toBeTruthy()
+      expect(startLocalContinuation).toHaveBeenCalledWith(continuationId)
+      expect(screen.getByTestId('cloud-tasks-continuation-card').textContent).toContain('session-local-cont-1')
+      expect(screen.getByTestId(`cloud-continuation-row-${continuationId}`)).toBeTruthy()
     })
 
     // Enter destination bound group chat ID and request artifact publication!
@@ -385,28 +447,47 @@ describe('Phase B Desktop Client UI components', () => {
       }))
       expect(onPublicationRequested).toHaveBeenCalledWith(SAMPLE_PUBLICATION)
     })
+
+    // Simulate unmount (closing Settings / reload) and remount: durable continuation survives and can be reopened!
+    secondRender.unmount()
+    render(<CloudTasksArtifactsSection orgStatus={MEMBER_ORG_STATUS} actions={actions} t={tZh} />)
+    await waitFor(() => {
+      expect(screen.getByTestId(`cloud-continuation-row-${continuationId}`).textContent).toContain('session-local-cont-1')
+    })
+    fireEvent.click(screen.getByTestId(`cloud-continuation-open-${continuationId}`))
+    await waitFor(() => {
+      expect(startLocalContinuation).toHaveBeenCalledTimes(2)
+    })
   })
 
-  it('CloudProjectPublicationInboxSection routes non-host manager approval and uncertain reconciliation exclusively through broker.confirmProjectPublication (never privilegedRequest)', async () => {
+  it('CloudProjectPublicationInboxSection routes non-host manager approval exclusively through broker.confirmProjectPublication with signed actionProof (zero deviceToken, never privilegedRequest)', async () => {
     const privilegedRequest = vi.fn().mockRejectedValue(new Error('Host admin broker must NEVER be used for project publications'))
     const confirmProjectPublication = vi.fn().mockResolvedValue({
       statusCode: 200,
       body: JSON.stringify({ record: { ...SAMPLE_PUBLICATION, state: 'approved_queued' } }),
     })
-    const brokerCtx: ProjectPublicationBrokerContextClient = {
+    const actionProof = {
+      challengeId: '55555555-5555-4555-8555-555555555555',
+      deviceId: '66666666-6666-4666-8666-666666666666',
+      signatureBase64: 'AAAA',
+      expiresAt: '2026-12-14T10:12:00.000Z',
+    }
+    const brokerCtx: CloudProjectPublicationBrokerContext = {
       record: SAMPLE_PUBLICATION,
       organizationName: 'Octopus Phase B NGO',
       endpointUrl: MEMBER_ORG_STATUS.endpointUrl!,
       caCertPem: MEMBER_ORG_STATUS.caCertPem,
       serverCertSha256: MEMBER_ORG_STATUS.serverCertSha256,
-      deviceToken: 'dsh-dev.bob-member-token',
+      actionProof,
     }
+    const prepareBroker = vi.fn().mockResolvedValue(brokerCtx)
     const dispatchPublication = vi.fn().mockResolvedValue({
       record: { ...SAMPLE_PUBLICATION, state: 'sent', platformMessageId: 'om_sent_1' },
     })
     const actions: CloudProjectPublicationInboxActions = {
       listPublications: vi.fn().mockResolvedValue([SAMPLE_PUBLICATION]),
-      prepareBroker: vi.fn().mockResolvedValue(brokerCtx),
+      getPublication: vi.fn().mockResolvedValue(SAMPLE_PUBLICATION),
+      prepareBroker,
       dispatchPublication,
     }
     const broker = makeMockBroker({ privilegedRequest, confirmProjectPublication })
@@ -425,19 +506,21 @@ describe('Phase B Desktop Client UI components', () => {
       expect(screen.getByTestId(`cloud-project-pub-approve-dispatch-${SAMPLE_PUBLICATION.publicationId}`)).toBeTruthy()
     })
 
-    // Note: hasActiveSession is FALSE (Bob is NOT a host admin!), yet approval succeeds via confirmProjectPublication!
+    // Note: hasActiveSession is FALSE (Bob is NOT a host admin!), yet approval succeeds via confirmProjectPublication with actionProof!
     fireEvent.click(screen.getByTestId(`cloud-project-pub-approve-dispatch-${SAMPLE_PUBLICATION.publicationId}`))
     await waitFor(() => {
+      expect(prepareBroker).toHaveBeenCalledWith({
+        publicationId: SAMPLE_PUBLICATION.publicationId,
+        action: 'approve',
+      })
       expect(confirmProjectPublication).toHaveBeenCalledTimes(1)
       expect(dispatchPublication).toHaveBeenCalledWith(SAMPLE_PUBLICATION.publicationId)
     })
     expect(privilegedRequest).not.toHaveBeenCalled()
-    const callArg = confirmProjectPublication.mock.calls[0]?.[0] as {
-      deviceToken: string
-      path: string
-      body: Record<string, unknown>
-    }
-    expect(callArg.deviceToken).toBe('dsh-dev.bob-member-token')
+    const callArg = confirmProjectPublication.mock.calls[0]?.[0] as Record<string, unknown>
+    expect('deviceToken' in callArg).toBe(false)
+    expect(JSON.stringify(callArg)).not.toContain('dsh-dev.')
+    expect(callArg.actionProof).toEqual(actionProof)
     expect(callArg.path).toBe('/v1/org/project-publications/decide')
     expect(callArg.body).toMatchObject({
       publicationId: SAMPLE_PUBLICATION.publicationId,
@@ -449,6 +532,11 @@ describe('Phase B Desktop Client UI components', () => {
       expectedArtifactId: SAMPLE_PUBLICATION.artifactId,
       expectedArtifactVersion: 1,
       expectedArtifactSha256: SAMPLE_PUBLICATION.artifactSha256,
+      actionProof: {
+        challengeId: actionProof.challengeId,
+        deviceId: actionProof.deviceId,
+        signatureBase64: actionProof.signatureBase64,
+      },
     })
   })
 })

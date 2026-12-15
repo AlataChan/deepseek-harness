@@ -44,6 +44,8 @@ import {
   cloudActivateInputSchema,
   cloudArtifactImportInputSchema,
   cloudAuthorizedTaskClientSchema,
+  cloudContinuationLinkInputSchema,
+  cloudContinuationRecordClientSchema,
   cloudContinuationReferenceClientSchema,
   cloudFirstAdminBeginInputSchema,
   cloudGroupBindingBeginInputSchema,
@@ -51,6 +53,7 @@ import {
   cloudInviteClaimInputSchema,
   cloudInviteInspectInputSchema,
   cloudPreflightInputSchema,
+  cloudProjectPublicationBrokerPrepareInputSchema,
   cloudProjectPublicationRequestInputSchema,
   cloudPublicationRequestSubmitInputSchema,
   cloudPublishDraftSchema,
@@ -69,6 +72,8 @@ import {
   type CloudArtifactVersionClient,
   type CloudAuthorizedTaskClient,
   type CloudCapabilityStatusClient,
+  type CloudContinuationLinkInput,
+  type CloudContinuationRecordClient,
   type CloudFirstAdminBeginInput,
   type CloudFirstAdminBeginResult,
   type CloudGroupBindingBeginInput,
@@ -84,6 +89,7 @@ import {
   type CloudPreflightInput,
   type CloudPreflightResult,
   type CloudProjectPublicationBrokerContext,
+  type CloudProjectPublicationBrokerPrepareInput,
   type CloudProjectPublicationRecordClient,
   type CloudProjectPublicationRequestInput,
   type CloudProjectPublicationStateClient,
@@ -153,6 +159,7 @@ export interface CloudPublishStoreOwner {
   getLocalFeishuSnapshot(this: void): Promise<ImSnapshot>
   disableLocalFeishu(this: void): Promise<ImSnapshot>
   cancelLocalFeishuPairing(this: void): Promise<ImSnapshot>
+  verifyLocalSessionExists?(this: void, sessionId: string): Promise<boolean>
 }
 
 const storedTransferIntentSchema = z.object({
@@ -186,6 +193,18 @@ const storedPendingEnrollmentSchema = z.object({
   expiresAt: z.string(),
 }).strict()
 
+const storedCloudContinuationSchema = cloudContinuationReferenceClientSchema.extend({
+  continuationId: z.uuid(),
+  localWorkspaceId: z.string().min(1).nullable().default(null),
+  localSessionId: z.string().min(1).nullable().default(null),
+  localSessionTitle: z.string().min(1).nullable().default(null),
+  localLinkedAt: z.string().nullable().default(null),
+}).strict()
+
+type StoredCloudContinuation = z.infer<typeof storedCloudContinuationSchema>
+
+const MAX_STORED_CLOUD_CONTINUATIONS = 100
+
 const storedResidentAdminSchema = z.object({
   schemaVersion: z.union([z.literal(1), z.literal(2)]),
   endpointUrl: residentAdminEndpointUrlClientSchema.optional(),
@@ -201,6 +220,7 @@ const storedResidentAdminSchema = z.object({
   pendingEnrollment: storedPendingEnrollmentSchema.optional(),
   draft: cloudPublishDraftSchema.optional(),
   transferredApps: z.record(z.string().min(1), storedTransferIntentSchema).default({}),
+  continuations: z.array(storedCloudContinuationSchema).default([]),
 }).strict()
 
 type StoredResidentAdmin = z.infer<typeof storedResidentAdminSchema>
@@ -210,7 +230,7 @@ type StoredResidentAdmin = z.infer<typeof storedResidentAdminSchema>
  * real authored entity preflight, and Feishu listener ownership transfer.
  */
 export class CloudPublishStore {
-  private state: StoredResidentAdmin = { schemaVersion: 1, transferredApps: {} }
+  private state: StoredResidentAdmin = { schemaVersion: 1, transferredApps: {}, continuations: [] }
   private client: RemoteResidentAdminClient | undefined
   private tail: Promise<unknown> = Promise.resolve()
   private disposed = false
@@ -288,6 +308,7 @@ export class CloudPublishStore {
         ...(!changed && this.state.pendingEnrollment !== undefined ? { pendingEnrollment: this.state.pendingEnrollment } : {}),
         ...(this.state.draft !== undefined ? { draft: this.state.draft } : {}),
         transferredApps: { ...this.state.transferredApps },
+        continuations: [...this.state.continuations],
       }
       this.rebuildClient()
       await this.persist()
@@ -2049,10 +2070,11 @@ export class CloudPublishStore {
 
   /**
    * Perform digest-verified chunked download and atomic local import of an authorized cloud
-   * artifact into a user-owned local folder for Desktop continuation (strictly local; never syncs edits back to Linux).
+   * artifact into a user-owned local folder for Desktop continuation (strictly local; never syncs
+   * edits back to Linux), and durably persist the immutable `CloudContinuationReference` in Desktop state.
    *
    * @param rawInput - Task ID, artifact UUID, version, expected SHA-256, destination directory, optional file name, and collision policy.
-   * @returns Verified local continuation reference including imported path and SHA-256 digest.
+   * @returns Persisted local continuation record including imported path, SHA-256 digest, and continuation UUID.
    */
   async importCloudArtifact(rawInput: CloudArtifactImportInput): Promise<CloudArtifactImportResult> {
     const input = cloudArtifactImportInputSchema.parse(rawInput)
@@ -2067,7 +2089,188 @@ export class CloudPublishStore {
       collisionPolicy: input.collisionPolicy,
       fetchChunk: params => client.readCloudArtifactChunk(deviceToken, params),
     }))
-    return cloudContinuationReferenceClientSchema.parse(reference)
+    const parsedRef = cloudContinuationReferenceClientSchema.parse(reference)
+    const record: StoredCloudContinuation = storedCloudContinuationSchema.parse({
+      ...parsedRef,
+      continuationId: randomUUID(),
+      localWorkspaceId: null,
+      localSessionId: null,
+      localSessionTitle: null,
+      localLinkedAt: null,
+    })
+    return this.mutate(async () => {
+      const next = [record, ...this.state.continuations].slice(0, MAX_STORED_CLOUD_CONTINUATIONS)
+      this.state = {
+        ...this.state,
+        schemaVersion: 2,
+        continuations: next,
+      }
+      await this.persist()
+      return cloudContinuationRecordClientSchema.parse({
+        ...record,
+        importedFileAvailable: true,
+        localSessionAvailable: false,
+      })
+    })
+  }
+
+  /**
+   * List durably persisted local continuation records surviving UI unmount and Desktop reload,
+   * annotating whether each imported local file and linked local Session are currently usable.
+   *
+   * @param filter - Optional taskId or projectCode filter.
+   * @returns Persisted local continuation records newest-first.
+   */
+  async listCloudContinuations(filter?: {
+    readonly taskId?: string | undefined
+    readonly projectCode?: string | undefined
+  }): Promise<readonly CloudContinuationRecordClient[]> {
+    const snapshot = await this.mutate(async () => [...this.state.continuations])
+    const filtered = snapshot.filter((entry) => {
+      if (filter?.taskId !== undefined && entry.taskId !== filter.taskId) return false
+      if (filter?.projectCode !== undefined && entry.projectCode !== filter.projectCode) return false
+      return true
+    })
+    return Promise.all(filtered.map(entry => this.describeContinuationAvailability(entry)))
+  }
+
+  /**
+   * Verify a persisted local continuation record before starting or reopening its local Desktop
+   * Session. Rejects missing records, missing or symlinked files, and digest drift before initial link.
+   *
+   * @param continuationId - Persisted continuation UUID.
+   * @returns Verified local continuation record with current file and session availability.
+   */
+  async verifyCloudContinuation(continuationId: string): Promise<CloudContinuationRecordClient> {
+    const id = z.uuid().parse(continuationId)
+    const stored = await this.mutate(async () => this.state.continuations.find(entry => entry.continuationId === id))
+    if (!stored) {
+      throw new RemoteError('desktopIm/cloud-continuation-missing', `Local continuation '${id}' not found`, {})
+    }
+    const regularFile = await this.isRegularNonSymlinkFile(stored.importedPath)
+    if (!regularFile) {
+      throw new RemoteError(
+        'desktopIm/cloud-continuation-corrupt',
+        `Imported artifact file is unavailable or not a regular file: ${stored.importedPath}`,
+        {},
+      )
+    }
+    if (stored.localSessionId === null) {
+      const bytes = await readFile(stored.importedPath)
+      const actualSha = createHash('sha256').update(bytes).digest('hex')
+      if (actualSha !== stored.sha256) {
+        throw new RemoteError(
+          'desktopIm/cloud-continuation-corrupt',
+          `Imported artifact digest mismatch before local continuation handoff (expected ${stored.sha256.slice(0, 12)}, got ${actualSha.slice(0, 12)})`,
+          {},
+        )
+      }
+    }
+    const localSessionAvailable = stored.localSessionId !== null
+      ? await this.checkLocalSessionAvailable(stored.localSessionId)
+      : false
+    return cloudContinuationRecordClientSchema.parse({
+      ...stored,
+      importedFileAvailable: true,
+      localSessionAvailable,
+    })
+  }
+
+  /**
+   * Durably link a verified persisted continuation record to its real local Desktop Workspace and
+   * Session so the mapping survives reload and reopening.
+   *
+   * @param rawInput - Continuation UUID, local Workspace ID, local Session ID, and Session title.
+   * @returns Updated persisted local continuation record.
+   */
+  linkCloudContinuationSession(rawInput: CloudContinuationLinkInput): Promise<CloudContinuationRecordClient> {
+    const input = cloudContinuationLinkInputSchema.parse(rawInput)
+    return this.mutate(async () => {
+      const idx = this.state.continuations.findIndex(entry => entry.continuationId === input.continuationId)
+      if (idx === -1) {
+        throw new RemoteError(
+          'desktopIm/cloud-continuation-missing',
+          `Local continuation '${input.continuationId}' not found`,
+          {},
+        )
+      }
+      const existing = this.state.continuations[idx]
+      if (!existing) {
+        throw new RemoteError(
+          'desktopIm/cloud-continuation-missing',
+          `Local continuation '${input.continuationId}' not found`,
+          {},
+        )
+      }
+      const regularFile = await this.isRegularNonSymlinkFile(existing.importedPath)
+      if (!regularFile) {
+        throw new RemoteError(
+          'desktopIm/cloud-continuation-corrupt',
+          `Imported artifact file is unavailable: ${existing.importedPath}`,
+          {},
+        )
+      }
+      const sessionExists = await this.checkLocalSessionAvailable(input.localSessionId)
+      if (!sessionExists) {
+        throw new RemoteError(
+          'desktopIm/cloud-continuation-session-missing',
+          `Local continuation Session '${input.localSessionId}' does not exist on this Desktop host`,
+          {},
+        )
+      }
+      const updated: StoredCloudContinuation = storedCloudContinuationSchema.parse({
+        ...existing,
+        localWorkspaceId: input.localWorkspaceId,
+        localSessionId: input.localSessionId,
+        localSessionTitle: input.localSessionTitle,
+        localLinkedAt: new Date().toISOString(),
+      })
+      const next = [...this.state.continuations]
+      next[idx] = updated
+      this.state = {
+        ...this.state,
+        schemaVersion: 2,
+        continuations: next,
+      }
+      await this.persist()
+      return cloudContinuationRecordClientSchema.parse({
+        ...updated,
+        importedFileAvailable: true,
+        localSessionAvailable: true,
+      })
+    })
+  }
+
+  private async isRegularNonSymlinkFile(filePath: string): Promise<boolean> {
+    try {
+      const info = await lstat(filePath)
+      return !info.isSymbolicLink() && info.isFile()
+    } catch (_error: unknown) {
+      return false
+    }
+  }
+
+  private async checkLocalSessionAvailable(sessionId: string): Promise<boolean> {
+    if (!this.owner.verifyLocalSessionExists) return true
+    try {
+      return await this.owner.verifyLocalSessionExists(sessionId)
+    } catch (_error: unknown) {
+      return false
+    }
+  }
+
+  private async describeContinuationAvailability(
+    entry: StoredCloudContinuation,
+  ): Promise<CloudContinuationRecordClient> {
+    const importedFileAvailable = await this.isRegularNonSymlinkFile(entry.importedPath)
+    const localSessionAvailable = entry.localSessionId !== null
+      ? await this.checkLocalSessionAvailable(entry.localSessionId)
+      : false
+    return cloudContinuationRecordClientSchema.parse({
+      ...entry,
+      importedFileAvailable,
+      localSessionAvailable,
+    })
   }
 
   /**
@@ -2137,16 +2340,19 @@ export class CloudPublishStore {
   }
 
   /**
-   * Prepare pinned TLS and enrolled-device context for the native Rust broker's non-host project
-   * publication confirmation prompt (`admin_broker_confirm_project_publication`).
-   * Never requires or uses an SSH host-admin session.
+   * Prepare pinned TLS metadata and a short-lived, single-use, exact-action-bound Ed25519 proof for
+   * the native Rust broker's non-host project publication confirmation prompt
+   * (`admin_broker_confirm_project_publication`).
+   * Keeps the enrolled member's long-lived `deviceToken` and Ed25519 private key strictly inside
+   * the Host credential boundary and never touches SSH host-admin sessions.
    *
-   * @param publicationId - Project publication UUID to approve, reject, or reconcile.
-   * @returns Live publication record plus pinned TLS trust anchor and enrolled member device token.
+   * @param rawInput - Publication UUID, exact intended action (`approve`/`reject`/`reconcile`), and optional reconcile coordinates.
+   * @returns Live publication record, pinned TLS trust anchor, and single-use action-bound `actionProof`.
    */
-  async prepareCloudProjectPublicationBroker(publicationId: string): Promise<CloudProjectPublicationBrokerContext> {
-    const trimmed = publicationId.trim()
-    if (!trimmed) throw new RemoteError('desktopIm/cloud-invalid-input', 'publicationId is required', {})
+  async prepareCloudProjectPublicationBroker(
+    rawInput: CloudProjectPublicationBrokerPrepareInput,
+  ): Promise<CloudProjectPublicationBrokerContext> {
+    const input = cloudProjectPublicationBrokerPrepareInputSchema.parse(rawInput)
     const { client, deviceToken } = await this.requireEnrolledDeviceLocked()
     const endpointUrl = this.state.endpointUrl
     const caCertPem = this.state.caCertPem
@@ -2154,20 +2360,48 @@ export class CloudPublishStore {
     if (!endpointUrl || !caCertPem || !serverCertSha256) {
       throw new RemoteError('desktopIm/cloud-not-configured', 'Pinned Linux TLS trust anchor is required for native confirmation', {})
     }
-    const record = await this.callAdmin(() => client.getProjectPublication(deviceToken, trimmed))
+    const record = await this.callAdmin(() => client.getProjectPublication(deviceToken, input.publicationId))
     if (record.viewerRole !== 'manager' && record.viewerRole !== 'both') {
       throw new RemoteError('desktopIm/cloud-admin-rejected', 'Only a designated project approver can decide or reconcile this project publication', {
         code: 'NOT_DESIGNATED_MANAGER',
         statusCode: 403,
       })
     }
+    const devicePrivateKey = await this.owner.getOrgDevicePrivateKey?.()
+    if (!devicePrivateKey) {
+      throw new RemoteError(
+        'desktopIm/cloud-not-enrolled',
+        'Enrolled device signing key is unavailable in Desktop credentials; re-enroll this device before confirming project publications',
+        {},
+      )
+    }
+    const challenge = await this.callAdmin(() => client.issueProjectPublicationChallenge(deviceToken, {
+      publicationId: record.publicationId,
+      action: input.action,
+      expectedTaskId: record.taskId,
+      expectedRevisionId: record.revisionId,
+      expectedDestinationChatId: record.destinationChatId,
+      expectedBindingDigest: record.bindingDigest,
+      expectedSummarySha256: record.summarySha256,
+      ...(record.artifactId !== null ? { expectedArtifactId: record.artifactId } : {}),
+      ...(record.artifactVersion !== null ? { expectedArtifactVersion: record.artifactVersion } : {}),
+      ...(record.artifactSha256 !== null ? { expectedArtifactSha256: record.artifactSha256 } : {}),
+      ...(input.reconcileOutcome !== undefined ? { reconcileOutcome: input.reconcileOutcome } : {}),
+      ...(input.platformMessageId !== undefined ? { platformMessageId: input.platformMessageId } : {}),
+    }))
+    const signatureBase64 = signDeviceProof(devicePrivateKey, challenge.proofPayload)
     return {
       record,
       organizationName: this.state.organizationName ?? this.state.tenantId ?? record.tenantId,
       endpointUrl,
       caCertPem,
       serverCertSha256,
-      deviceToken,
+      actionProof: {
+        deviceId: challenge.deviceId,
+        challengeId: challenge.challengeId,
+        signatureBase64,
+        expiresAt: challenge.expiresAt,
+      },
     }
   }
 
@@ -2234,6 +2468,7 @@ export class CloudPublishStore {
       ...(!changed && this.state.pendingEnrollment !== undefined ? { pendingEnrollment: this.state.pendingEnrollment } : {}),
       ...(this.state.draft !== undefined ? { draft: this.state.draft } : {}),
       transferredApps: { ...this.state.transferredApps },
+      continuations: [...this.state.continuations],
     }
     this.rebuildClient()
     await this.persist()

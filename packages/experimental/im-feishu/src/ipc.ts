@@ -33,6 +33,11 @@ import { groupMembershipObservationSchema, type GroupMembershipObservation } fro
 import { dispatchTargetSchema } from './dispatch-target.ts'
 import { identifierFamilies } from './person-identity.ts'
 import {
+  cloudProjectPublicationCardActionSchema,
+  projectPublicationStateSchema,
+  type CloudProjectPublicationCardActionValue,
+} from './cloud-project-publication.ts'
+import {
   stageAttachmentChunkInputSchema,
   stagedAttachmentRefSchema,
   type StageAttachmentChunkInput,
@@ -349,6 +354,24 @@ export const stageAttachmentChunkRequestSchema = stageAttachmentChunkInputSchema
 /** Bounded attachment chunk IPC request. */
 export type StageAttachmentChunkRequest = z.infer<typeof stageAttachmentChunkRequestSchema>
 
+/** Authenticated Feishu card approval decision forwarded from ingress to the tenant runtime. */
+export const projectPublicationCardDecisionRequestSchema = z.object({
+  id: z.string().min(1),
+  type: z.literal('project_publication_card_decision'),
+  callbackEventId: z.string().min(1),
+  appId: z.string().min(1),
+  tenantId: z.string().min(1),
+  chatId: z.string().min(1),
+  chatKind: z.enum(['dm', 'group']),
+  openMessageId: z.string().min(1),
+  senderFamily: z.enum(identifierFamilies),
+  senderId: z.string().min(1),
+  actionValue: cloudProjectPublicationCardActionSchema,
+  destinationAudience: groupMembershipObservationSchema.optional(),
+}).strict()
+/** Authenticated Feishu card approval decision IPC request. */
+export type ProjectPublicationCardDecisionRequest = z.infer<typeof projectPublicationCardDecisionRequestSchema>
+
 /**
  * Discriminated union schema validating any incoming client request message.
  */
@@ -356,6 +379,7 @@ export const ipcClientMessageSchema = z.discriminatedUnion('type', [
   initRequestSchema,
   submitDeliveryRequestSchema,
   stageAttachmentChunkRequestSchema,
+  projectPublicationCardDecisionRequestSchema,
   getDeliveryRequestSchema,
   cancelDeliveryRequestSchema,
   getApprovalContextRequestSchema,
@@ -616,6 +640,18 @@ export const stageAttachmentChunkResponseSchema = z.object({
 /** Acknowledgement of a staged attachment chunk. */
 export type StageAttachmentChunkResponse = z.infer<typeof stageAttachmentChunkResponseSchema>
 
+/** Acknowledgement for an authenticated Feishu card project-publication decision. */
+export const projectPublicationCardDecisionResponseSchema = z.object({
+  id: z.string().min(1),
+  type: z.literal('project_publication_card_decision_ack'),
+  ok: z.boolean(),
+  state: projectPublicationStateSchema.optional(),
+  code: z.string().min(1).optional(),
+  toast: z.string().min(1),
+}).strict()
+/** Acknowledgement of a Feishu card project-publication decision. */
+export type ProjectPublicationCardDecisionResponse = z.infer<typeof projectPublicationCardDecisionResponseSchema>
+
 /**
  * Discriminated union schema validating any incoming server response message.
  */
@@ -623,6 +659,7 @@ export const ipcServerMessageSchema = z.discriminatedUnion('type', [
   initResponseSchema,
   submitDeliveryResponseSchema,
   stageAttachmentChunkResponseSchema,
+  projectPublicationCardDecisionResponseSchema,
   getDeliveryResponseSchema,
   cancelDeliveryResponseSchema,
   getApprovalContextResponseSchema,
@@ -913,6 +950,9 @@ export interface TenantRuntimeIpcHandler {
   handleSubmitDelivery(request: SubmitDeliveryRequest): Promise<SubmitDeliveryResponse>
   /** Accept one bounded raw attachment chunk staged before `submit_delivery`. */
   handleStageAttachmentChunk?(request: StageAttachmentChunkRequest): Promise<StageAttachmentChunkResponse>
+  handleProjectPublicationCardDecision?(
+    request: ProjectPublicationCardDecisionRequest,
+  ): Promise<ProjectPublicationCardDecisionResponse>
   /** Run an owner refresh or revocation without opening a session. */
   handleRouteCommand(request: RouteCommandRequest): Promise<RouteCommandResponse>
   /** Revalidate the grant and audience before a result is sent. */
@@ -1283,6 +1323,19 @@ export class TenantIpcSession {
               throw new Error('Attachment staging is not configured on this tenant runtime')
             }
             reply = await withTimeout(this.handler.handleStageAttachmentChunk(msg), this.operationTimeoutMs, timeoutErr)
+            break
+          case 'project_publication_card_decision':
+            if (!this.handler.handleProjectPublicationCardDecision) {
+              reply = {
+                id: msg.id,
+                type: 'project_publication_card_decision_ack',
+                ok: false,
+                code: 'PHASE_B_UNAVAILABLE',
+                toast: '项目发布审批服务未启用。',
+              }
+              break
+            }
+            reply = await withTimeout(this.handler.handleProjectPublicationCardDecision(msg), this.operationTimeoutMs, timeoutErr)
             break
           case 'route_command':
             reply = await withTimeout(this.handler.handleRouteCommand(msg), this.operationTimeoutMs, timeoutErr)
@@ -2042,6 +2095,42 @@ export class TenantIpcClient {
       ...params,
     }
     return this.sendRequest<StageAttachmentChunkResponse>(req, 'stage_attachment_chunk_ack')
+  }
+
+  /**
+   * Forward an authenticated Feishu interactive card approval decision for a Phase B cloud
+   * project publication to the tenant runtime.
+   *
+   * @param params - Authenticated callback identity, chat metadata, action value, and optional live group observation.
+   * @returns Structured decision status and localized toast message.
+   */
+  projectPublicationCardDecision(params: {
+    readonly callbackEventId: string
+    readonly appId: string
+    readonly tenantId: string
+    readonly chatId: string
+    readonly chatKind: 'dm' | 'group'
+    readonly openMessageId: string
+    readonly senderFamily: (typeof identifierFamilies)[number]
+    readonly senderId: string
+    readonly actionValue: CloudProjectPublicationCardActionValue
+    readonly destinationAudience?: GroupMembershipObservation | undefined
+  }): Promise<ProjectPublicationCardDecisionResponse> {
+    const req: ProjectPublicationCardDecisionRequest = {
+      id: randomUUID(),
+      type: 'project_publication_card_decision',
+      callbackEventId: params.callbackEventId,
+      appId: params.appId,
+      tenantId: params.tenantId,
+      chatId: params.chatId,
+      chatKind: params.chatKind,
+      openMessageId: params.openMessageId,
+      senderFamily: params.senderFamily,
+      senderId: params.senderId,
+      actionValue: params.actionValue,
+      ...(params.destinationAudience !== undefined ? { destinationAudience: params.destinationAudience } : {}),
+    }
+    return this.sendRequest<ProjectPublicationCardDecisionResponse>(req, 'project_publication_card_decision_ack')
   }
 
   /**

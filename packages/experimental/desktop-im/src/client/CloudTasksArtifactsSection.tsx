@@ -14,6 +14,7 @@ import type {
   CloudArtifactImportResult,
   CloudArtifactVersionClient,
   CloudAuthorizedTaskClient,
+  CloudContinuationRecordClient,
   CloudOrgConnectionSummary,
   CloudProjectPublicationRecordClient,
   CloudProjectPublicationRequestInput,
@@ -23,7 +24,7 @@ import css from './ImSettings.module.css'
 
 type Translation = (key: ImLocaleKey) => string
 
-/** Companion operations required for authenticated cloud tasks, artifact downloads, and publication submission. */
+/** Companion operations required for authenticated cloud tasks, artifact downloads, local continuations, and publication submission. */
 export interface CloudTasksArtifactsActions {
   pickDirectory(this: void): Promise<string | null>
   listTasks(this: void, filter?: { readonly projectCode?: string | undefined }): Promise<readonly CloudAuthorizedTaskClient[]>
@@ -33,6 +34,11 @@ export interface CloudTasksArtifactsActions {
     readonly projectCode?: string | undefined
   }): Promise<readonly CloudArtifactVersionClient[]>
   importArtifact(this: void, input: CloudArtifactImportInput): Promise<CloudArtifactImportResult>
+  listContinuations(this: void, filter?: {
+    readonly taskId?: string | undefined
+    readonly projectCode?: string | undefined
+  }): Promise<readonly CloudContinuationRecordClient[]>
+  startLocalContinuation(this: void, continuationId: string): Promise<CloudContinuationRecordClient>
   requestProjectPublication(this: void, input: CloudProjectPublicationRequestInput): Promise<{
     readonly record: CloudProjectPublicationRecordClient
     readonly idempotentReplay: boolean
@@ -91,30 +97,50 @@ export function CloudTasksArtifactsSection({
   t: Translation
 }) {
   const [tasks, setTasks] = useState<readonly CloudAuthorizedTaskClient[]>([])
+  const [continuations, setContinuations] = useState<readonly CloudContinuationRecordClient[]>([])
   const [selectedTaskId, setSelectedTaskId] = useState<string>('')
   const [targetDirectory, setTargetDirectory] = useState<string>('')
   const [collisionPolicy, setCollisionPolicy] = useState<'rename' | 'fail' | 'overwrite'>('rename')
-  const [lastImport, setLastImport] = useState<CloudArtifactImportResult | null>(null)
+  const [lastImport, setLastImport] = useState<CloudContinuationRecordClient | null>(null)
   const [pubDestChatId, setPubDestChatId] = useState<string>('')
   const [pubSummaryText, setPubSummaryText] = useState<string>('')
   const [busy, setBusy] = useState(false)
   const [notice, setNotice] = useState<string | null>(null)
   const [errorMsg, setErrorMsg] = useState<string | null>(null)
 
+  const refreshContinuations = useCallback(async () => {
+    try {
+      const saved = await actions.listContinuations()
+      setContinuations(saved)
+    } catch (_listError: unknown) {
+      // Keep previously displayed local continuations if reload fails; errors are surfaced on explicit actions.
+    }
+  }, [actions])
+
   const refresh = useCallback(async () => {
-    if (!orgStatus?.connected) return
     setBusy(true)
     setErrorMsg(null)
     try {
-      const list = await actions.listTasks()
-      setTasks(list)
-      setSelectedTaskId(prev => (prev && list.some(item => item.taskId === prev) ? prev : (list[0]?.taskId ?? '')))
+      const savedPromise = actions.listContinuations().catch(() => null)
+      if (orgStatus?.connected) {
+        const [list, saved] = await Promise.all([actions.listTasks(), savedPromise])
+        setTasks(list)
+        if (saved !== null) setContinuations(saved)
+        setSelectedTaskId(prev => (prev && list.some(item => item.taskId === prev) ? prev : (list[0]?.taskId ?? '')))
+      } else {
+        const saved = await savedPromise
+        if (saved !== null) setContinuations(saved)
+      }
     } catch (error) {
       setErrorMsg(error instanceof Error ? error.message : t('cloudActionError'))
     } finally {
       setBusy(false)
     }
   }, [actions, orgStatus?.connected, t])
+
+  useEffect(() => {
+    void refreshContinuations()
+  }, [refreshContinuations])
 
   useEffect(() => {
     if (orgStatus?.connected) {
@@ -140,6 +166,10 @@ export function CloudTasksArtifactsSection({
     }
   }
 
+  const upsertContinuation = (record: CloudContinuationRecordClient) => {
+    setContinuations(prev => [record, ...prev.filter(item => item.continuationId !== record.continuationId)])
+  }
+
   const handleImport = async (artifact: CloudArtifactVersionClient) => {
     if (!targetDirectory.trim()) {
       setErrorMsg(t('cloudTasksSelectDirFirst'))
@@ -148,6 +178,7 @@ export function CloudTasksArtifactsSection({
     setBusy(true)
     setErrorMsg(null)
     setNotice(null)
+    setLastImport(null)
     try {
       const imported = await actions.importArtifact({
         taskId: artifact.taskId,
@@ -157,10 +188,38 @@ export function CloudTasksArtifactsSection({
         targetDirectory: targetDirectory.trim(),
         collisionPolicy,
       })
-      setLastImport(imported)
-      setNotice(`${t('cloudTasksImportDone')} ${imported.importedPath}`)
+      upsertContinuation(imported)
+      const started = await actions.startLocalContinuation(imported.continuationId)
+      if (!started.localSessionId || !started.localWorkspaceId) {
+        throw new Error(t('cloudTasksContinuationStartFailed'))
+      }
+      upsertContinuation(started)
+      setLastImport(started)
+      setNotice(`${t('cloudTasksImportDone')} ${started.importedPath} · ${started.localSessionId}`)
     } catch (error) {
-      setErrorMsg(error instanceof Error ? error.message : t('cloudActionError'))
+      setLastImport(null)
+      setNotice(null)
+      setErrorMsg(error instanceof Error ? error.message : t('cloudTasksContinuationStartFailed'))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const handleOpenContinuation = async (record: CloudContinuationRecordClient) => {
+    setBusy(true)
+    setErrorMsg(null)
+    setNotice(null)
+    try {
+      const started = await actions.startLocalContinuation(record.continuationId)
+      if (!started.localSessionId || !started.localWorkspaceId) {
+        throw new Error(t('cloudTasksContinuationStartFailed'))
+      }
+      upsertContinuation(started)
+      setLastImport(started)
+      setNotice(`${t('cloudTasksContinuationOpenedNotice')} ${started.localSessionId}`)
+    } catch (error) {
+      setNotice(null)
+      setErrorMsg(error instanceof Error ? error.message : t('cloudTasksContinuationStartFailed'))
     } finally {
       setBusy(false)
     }
@@ -206,11 +265,54 @@ export function CloudTasksArtifactsSection({
     }
   }
 
+  const renderSavedContinuations = () => (
+    continuations.length > 0 ? (
+      <div className={css.manualSection} data-testid="cloud-tasks-continuations-list">
+        <h5>{t('cloudTasksContinuationsHeading')}</h5>
+        <p className={css.hint}>{t('cloudTasksContinuationsHint')}</p>
+        {continuations.map(item => (
+          <div
+            key={item.continuationId}
+            className={css.fileRow}
+            data-testid={`cloud-continuation-row-${item.continuationId}`}
+          >
+            <div>
+              <strong>{`${item.title} (${item.versionLabel})`}</strong>
+              <div className={css.monoMeta}>
+                {`${item.importedPath} · ${formatBytes(item.bytes)} · ${item.sha256.slice(0, 16)} · ${item.taskId} · ${item.revisionId}`}
+              </div>
+              <div className={css.monoMeta}>
+                {item.localSessionId
+                  ? `${t('cloudTasksContinuationLinkedLabel')} ${item.localSessionId}`
+                  : t('cloudTasksContinuationUnlinkedBadge')}
+                {item.importedFileAvailable === false ? ` · ${t('cloudTasksContinuationFileMissingBadge')}` : ''}
+              </div>
+            </div>
+            <div className={css.actions}>
+              <button
+                type="button"
+                className={css.button}
+                disabled={busy || item.importedFileAvailable === false}
+                onClick={() => { void handleOpenContinuation(item) }}
+                data-testid={`cloud-continuation-open-${item.continuationId}`}
+              >
+                {item.localSessionId ? t('cloudTasksContinuationOpenBtn') : t('cloudTasksContinuationStartBtn')}
+              </button>
+            </div>
+          </div>
+        ))}
+      </div>
+    ) : null
+  )
+
   if (!orgStatus?.connected) {
     return (
       <div className={css.manualSection} data-testid="cloud-tasks-disconnected">
         <h4>{t('cloudTasksHeading')}</h4>
         <p className={css.hint}>{t('cloudTasksConnectFirst')}</p>
+        {errorMsg && <div className={css.notice} role="alert" data-testid="cloud-tasks-error">{errorMsg}</div>}
+        {notice && <div className={css.notice} role="status" data-testid="cloud-tasks-notice">{notice}</div>}
+        {renderSavedContinuations()}
       </div>
     )
   }
@@ -275,15 +377,17 @@ export function CloudTasksArtifactsSection({
         </label>
       </div>
 
-      {lastImport && (
+      {lastImport && lastImport.localSessionId && (
         <div className={css.notice} data-testid="cloud-tasks-continuation-card">
           <strong>{t('cloudTasksContinuationTitle')}</strong>
           <div className={css.monoMeta}>
-            {`${lastImport.importedPath} · ${formatBytes(lastImport.bytes)} · ${lastImport.sha256.slice(0, 16)} · ${lastImport.taskId} (${lastImport.versionLabel})`}
+            {`${lastImport.importedPath} · ${formatBytes(lastImport.bytes)} · ${lastImport.sha256.slice(0, 16)} · ${lastImport.taskId} (${lastImport.versionLabel}) · ${lastImport.localSessionId}`}
           </div>
           <p className={css.hint}>{t('cloudTasksContinuationLocalOnlyHint')}</p>
         </div>
       )}
+
+      {renderSavedContinuations()}
 
       {tasks.length === 0 ? (
         <p className={css.hint} data-testid="cloud-tasks-empty">{t('cloudTasksEmpty')}</p>

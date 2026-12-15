@@ -14,6 +14,7 @@ import { z } from 'zod'
 import type {
   CloudOrgConnectionSummary,
   CloudProjectPublicationBrokerContext,
+  CloudProjectPublicationBrokerPrepareInput,
   CloudProjectPublicationRecordClient,
   CloudProjectPublicationStateClient,
 } from '../cloud-publish-schema.ts'
@@ -35,7 +36,7 @@ export interface CloudProjectPublicationInboxActions {
   }): Promise<readonly CloudProjectPublicationRecordClient[]>
   getPublication(this: void, publicationId: string): Promise<CloudProjectPublicationRecordClient>
   dispatchPublication(this: void, publicationId: string): Promise<{ readonly record: CloudProjectPublicationRecordClient }>
-  prepareBroker(this: void, publicationId: string): Promise<CloudProjectPublicationBrokerContext>
+  prepareBroker(this: void, input: CloudProjectPublicationBrokerPrepareInput): Promise<CloudProjectPublicationBrokerContext>
 }
 
 function stateLocaleKey(state: CloudProjectPublicationStateClient): ImLocaleKey {
@@ -140,7 +141,7 @@ export function CloudProjectPublicationInboxSection({
     setErrorMsg(null)
     setNotice(null)
     try {
-      const ctx = await actions.prepareBroker(publicationId)
+      const ctx = await actions.prepareBroker({ publicationId, action: decision })
       const { record } = ctx
       const body: Record<string, unknown> = {
         publicationId: record.publicationId,
@@ -163,12 +164,17 @@ export function CloudProjectPublicationInboxSection({
           }
           : {}),
         ...(reasonByPub[publicationId]?.trim() ? { reason: reasonByPub[publicationId].trim() } : {}),
+        actionProof: {
+          deviceId: ctx.actionProof.deviceId,
+          challengeId: ctx.actionProof.challengeId,
+          signatureBase64: ctx.actionProof.signatureBase64,
+        },
       }
       const res = await broker.confirmProjectPublication({
         endpointUrl: ctx.endpointUrl,
         caCertPem: ctx.caCertPem,
         serverCertSha256: ctx.serverCertSha256,
-        deviceToken: ctx.deviceToken,
+        actionProof: ctx.actionProof,
         path: '/v1/org/project-publications/decide',
         body,
         confirmation: buildConfirmationSpec(
@@ -216,10 +222,15 @@ export function CloudProjectPublicationInboxSection({
     setErrorMsg(null)
     setNotice(null)
     try {
-      const ctx = await actions.prepareBroker(publicationId)
-      const { record } = ctx
       const reason = reasonByPub[publicationId]?.trim() || t('cloudProjPubReconcileDefaultReason')
       const platformMessageId = msgIdByPub[publicationId]?.trim()
+      const ctx = await actions.prepareBroker({
+        publicationId,
+        action: 'reconcile',
+        reconcileOutcome: outcome,
+        ...(outcome === 'confirmed_sent' && platformMessageId ? { platformMessageId } : {}),
+      })
+      const { record } = ctx
       const body: Record<string, unknown> = {
         publicationId: record.publicationId,
         outcome,
@@ -229,12 +240,17 @@ export function CloudProjectPublicationInboxSection({
         expectedDestinationChatId: record.destinationChatId,
         expectedBindingDigest: record.bindingDigest,
         ...(outcome === 'confirmed_sent' && platformMessageId ? { platformMessageId } : {}),
+        actionProof: {
+          deviceId: ctx.actionProof.deviceId,
+          challengeId: ctx.actionProof.challengeId,
+          signatureBase64: ctx.actionProof.signatureBase64,
+        },
       }
       const res = await broker.confirmProjectPublication({
         endpointUrl: ctx.endpointUrl,
         caCertPem: ctx.caCertPem,
         serverCertSha256: ctx.serverCertSha256,
-        deviceToken: ctx.deviceToken,
+        actionProof: ctx.actionProof,
         path: '/v1/org/project-publications/reconcile',
         body,
         confirmation: buildConfirmationSpec(ctx, 'reconcile_project_publication'),

@@ -41,6 +41,7 @@ import {
 } from './cloud-artifact-store.ts'
 import {
   CloudProjectPublicationError,
+  projectPublicationActionProofSchema,
   projectPublicationStateSchema,
   type CloudProjectPublicationService,
 } from './cloud-project-publication.ts'
@@ -114,6 +115,21 @@ const orgProjectPubGetBodySchema = z.object({
   publicationId: z.uuid(),
 }).strict()
 
+const orgProjectPubChallengeBodySchema = z.object({
+  publicationId: z.uuid(),
+  action: z.enum(['approve', 'reject', 'reconcile']),
+  expectedTaskId: z.string().trim().min(1).max(256),
+  expectedRevisionId: z.string().trim().min(1).max(128),
+  expectedDestinationChatId: z.string().trim().min(1).max(256),
+  expectedBindingDigest: z.string().regex(/^[0-9a-f]{64}$/),
+  expectedSummarySha256: z.string().regex(/^[0-9a-f]{64}$/).optional(),
+  expectedArtifactId: z.uuid().nullable().optional(),
+  expectedArtifactVersion: z.number().int().positive().nullable().optional(),
+  expectedArtifactSha256: z.string().regex(/^[0-9a-f]{64}$/).nullable().optional(),
+  reconcileOutcome: z.enum(['confirmed_sent', 'confirmed_not_sent_retry', 'confirmed_not_sent_cancel']).optional(),
+  platformMessageId: z.string().trim().min(1).max(256).nullable().optional(),
+}).strict()
+
 const orgProjectPubDecideBodySchema = z.object({
   publicationId: z.uuid(),
   decision: z.enum(['approve', 'reject']),
@@ -127,6 +143,7 @@ const orgProjectPubDecideBodySchema = z.object({
   expectedArtifactSha256: z.string().regex(/^[0-9a-f]{64}$/).nullable().optional(),
   reason: z.string().max(512).optional(),
   autoDispatch: z.boolean().optional(),
+  actionProof: projectPublicationActionProofSchema.optional(),
 }).strict()
 
 const orgProjectPubDispatchBodySchema = z.object({
@@ -146,6 +163,7 @@ const orgProjectPubReconcileBodySchema = z.object({
   expectedArtifactId: z.uuid().nullable().optional(),
   expectedArtifactVersion: z.number().int().positive().nullable().optional(),
   expectedArtifactSha256: z.string().regex(/^[0-9a-f]{64}$/).nullable().optional(),
+  actionProof: projectPublicationActionProofSchema.optional(),
 }).strict()
 
 const emptyBodySchema = z.object({}).strict()
@@ -660,6 +678,83 @@ export class ResidentAdminTlsServer {
         return
       }
 
+      // Action-proof-authenticated project publication decide & reconcile endpoints:
+      // NEVER accept host-admin `dsh-admsess.*` sessions and NEVER accept plain `Bearer dsh-dev.*`
+      // without a server-verifiable single-use Ed25519/P-256 `actionProof` bound to actor & exact action.
+      if (
+        pathname === '/v1/org/project-publications/decide'
+        || pathname === '/v1/org/project-publications/reconcile'
+      ) {
+        if (!this.projectPublication) {
+          sendJson(res, 503, { code: 'PHASE_B_UNAVAILABLE', message: 'Project publication service is unavailable' })
+          return
+        }
+        if (!this.consumeQuota(this.mutationTimestamps, this.config.mutationRateLimitWindowMs, this.config.maxMutationsPerWindow)) {
+          sendJson(res, 429, { code: 'RATE_LIMITED', message: 'Organization rate limit exceeded' })
+          return
+        }
+        const rawAuth = req.headers.authorization?.trim() ?? ''
+        let optionalBearerDevice: AuthenticatedOrgDevice | undefined
+        if (rawAuth.length > 0) {
+          if (rawAuth.startsWith('Bearer dsh-admsess.')) {
+            sendJson(res, 403, {
+              code: 'NON_DEVICE_TOKEN_REJECTED',
+              message: 'Host administrator sessions are not accepted on project publication confirmation endpoints',
+            })
+            return
+          }
+          optionalBearerDevice = this.authenticateDeviceRequest(req)
+        }
+        if (pathname === '/v1/org/project-publications/decide') {
+          const parsed = orgProjectPubDecideBodySchema.safeParse(parsedJson)
+          if (!parsed.success) {
+            sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'Invalid project publication decision payload' })
+            return
+          }
+          if (!parsed.data.actionProof) {
+            sendJson(res, 403, {
+              code: 'PROOF_REQUIRED',
+              message: 'Server-verifiable action-bound device proof is required to decide a project publication',
+            })
+            return
+          }
+          if (optionalBearerDevice !== undefined && optionalBearerDevice.deviceId !== parsed.data.actionProof.deviceId) {
+            sendJson(res, 403, {
+              code: 'PROOF_INVALID',
+              message: 'Authenticated device credential does not match actionProof.deviceId',
+            })
+            return
+          }
+          const { device } = this.store.authenticateActiveDeviceForProof(parsed.data.actionProof.deviceId)
+          const result = await this.projectPublication.decideByEnrolledManager(device, parsed.data)
+          sendJson(res, 200, result)
+          return
+        }
+        const parsed = orgProjectPubReconcileBodySchema.safeParse(parsedJson)
+        if (!parsed.success) {
+          sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'Invalid project publication reconcile payload' })
+          return
+        }
+        if (!parsed.data.actionProof) {
+          sendJson(res, 403, {
+            code: 'PROOF_REQUIRED',
+            message: 'Server-verifiable action-bound device proof is required to reconcile a project publication',
+          })
+          return
+        }
+        if (optionalBearerDevice !== undefined && optionalBearerDevice.deviceId !== parsed.data.actionProof.deviceId) {
+          sendJson(res, 403, {
+            code: 'PROOF_INVALID',
+            message: 'Authenticated device credential does not match actionProof.deviceId',
+          })
+          return
+        }
+        const { device } = this.store.authenticateActiveDeviceForProof(parsed.data.actionProof.deviceId)
+        const result = await this.projectPublication.reconcileUncertainPublication(device, parsed.data)
+        sendJson(res, 200, result)
+        return
+      }
+
       // Enrolled organization member-device routes (`Bearer dsh-dev.<deviceId>.<secret>`).
       if (
         pathname === '/v1/org/status'
@@ -685,9 +780,8 @@ export class ResidentAdminTlsServer {
         || pathname === '/v1/org/project-publications/request'
         || pathname === '/v1/org/project-publications/list'
         || pathname === '/v1/org/project-publications/get'
-        || pathname === '/v1/org/project-publications/decide'
+        || pathname === '/v1/org/project-publications/challenge'
         || pathname === '/v1/org/project-publications/dispatch'
-        || pathname === '/v1/org/project-publications/reconcile'
       ) {
         const device = this.authenticateDeviceRequest(req)
         if (!this.consumeQuota(this.mutationTimestamps, this.config.mutationRateLimitWindowMs, this.config.maxMutationsPerWindow)) {
@@ -1009,18 +1103,18 @@ export class ResidentAdminTlsServer {
             sendJson(res, 200, { record })
             return
           }
-          case '/v1/org/project-publications/decide': {
+          case '/v1/org/project-publications/challenge': {
             if (!this.projectPublication) {
               sendJson(res, 503, { code: 'PHASE_B_UNAVAILABLE', message: 'Project publication service is unavailable' })
               return
             }
-            const parsed = orgProjectPubDecideBodySchema.safeParse(parsedJson)
+            const parsed = orgProjectPubChallengeBodySchema.safeParse(parsedJson)
             if (!parsed.success) {
-              sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'Invalid project publication decision payload' })
+              sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'Invalid project publication challenge request' })
               return
             }
-            const result = await this.projectPublication.decideByEnrolledManager(device, parsed.data)
-            sendJson(res, 200, result)
+            const challenge = await this.projectPublication.issueActionChallenge(device, parsed.data)
+            sendJson(res, 200, { challenge })
             return
           }
           case '/v1/org/project-publications/dispatch': {
@@ -1037,20 +1131,6 @@ export class ResidentAdminTlsServer {
             this.projectPublication.getPublicationForDevice(device, parsed.data.publicationId)
             const record = await this.projectPublication.dispatchPublication(parsed.data.publicationId)
             sendJson(res, 200, { record })
-            return
-          }
-          case '/v1/org/project-publications/reconcile': {
-            if (!this.projectPublication) {
-              sendJson(res, 503, { code: 'PHASE_B_UNAVAILABLE', message: 'Project publication service is unavailable' })
-              return
-            }
-            const parsed = orgProjectPubReconcileBodySchema.safeParse(parsedJson)
-            if (!parsed.success) {
-              sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'Invalid project publication reconcile payload' })
-              return
-            }
-            const result = await this.projectPublication.reconcileUncertainPublication(device, parsed.data)
-            sendJson(res, 200, result)
             return
           }
         }

@@ -1191,6 +1191,17 @@ export class CloudDeploymentStore implements AdminControlHandler {
   }
 
   /**
+   * Check whether a registered organization member has enrolled devices that are all revoked.
+   *
+   * @param memberId - Registered organization member identifier.
+   * @returns True when at least one device was enrolled and none remain active.
+   */
+  hasAllDevicesRevoked(memberId: string): boolean {
+    const devices = tableValues(this.orgDevices).filter(device => device.memberId === memberId)
+    return devices.length > 0 && !devices.some(device => device.status === 'active' && device.revokedAt === null)
+  }
+
+  /**
    * List all active organization member records synchronously.
    *
    * @returns Active organization members.
@@ -1774,6 +1785,56 @@ export class CloudDeploymentStore implements AdminControlHandler {
       publicKeyFingerprint: device.publicKeyFingerprint,
       authorizedProjects: [...member.authorizedProjects],
       feishuPerson: member.feishuPerson ?? null,
+    }
+  }
+
+  /**
+   * Authenticate an active enrolled device by ID and return its registered public key for
+   * server-verifiable cryptographic action proofs (rejects removed members and revoked devices).
+   *
+   * @param deviceId - Enrolled device UUID.
+   * @returns Authenticated organization device identity and registered SPKI public key PEM.
+   */
+  authenticateActiveDeviceForProof(deviceId: string): {
+    readonly device: AuthenticatedOrgDevice
+    readonly publicKeyPem: string
+  } {
+    const trimmed = deviceId.trim()
+    if (!z.uuid().safeParse(trimmed).success) {
+      throw new CloudDeploymentError('INVALID_DEVICE_CREDENTIAL', 401, 'Valid enrolled device identifier is required')
+    }
+    const device = this.orgDevices.get(trimmed)
+    if (!device) {
+      throw new CloudDeploymentError('INVALID_DEVICE_CREDENTIAL', 401, 'Enrolled device is not recognized')
+    }
+    const expectedTenant = this.getInventory().tenantId
+    if (device.tenantId !== expectedTenant) {
+      throw new CloudDeploymentError('TENANT_MISMATCH', 403, 'Enrolled device belongs to a different organization')
+    }
+    const member = this.orgMembers.get(device.memberId)
+    if (!member || member.tenantId !== expectedTenant) {
+      throw new CloudDeploymentError('MEMBER_NOT_FOUND', 401, 'Member account for this device does not exist')
+    }
+    if (member.status !== 'active' || member.removedAt !== null) {
+      throw new CloudDeploymentError('MEMBER_REMOVED', 403, 'Member account has been removed from this organization')
+    }
+    if (device.status !== 'active' || device.revokedAt !== null) {
+      throw new CloudDeploymentError('DEVICE_REVOKED', 401, 'This device credential has been revoked')
+    }
+    return {
+      device: {
+        tenantId: member.tenantId,
+        organizationName: member.organizationName,
+        memberId: member.memberId,
+        displayName: member.displayName,
+        role: member.role,
+        deviceId: device.deviceId,
+        deviceLabel: device.label,
+        publicKeyFingerprint: device.publicKeyFingerprint,
+        authorizedProjects: [...member.authorizedProjects],
+        feishuPerson: member.feishuPerson ?? null,
+      },
+      publicKeyPem: device.publicKeyPem,
     }
   }
 

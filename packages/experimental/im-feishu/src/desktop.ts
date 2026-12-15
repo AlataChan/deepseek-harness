@@ -135,11 +135,15 @@ export {
 } from './cloud-artifact-store.ts'
 export {
   cloudProjectPublicationRecordSchema,
+  projectPublicationActionProofSchema,
   projectPublicationStateSchema,
   projectPublicationDenialCodeSchema,
   type AuthorizedCloudTaskView,
   type CloudProjectPublicationRecord,
   type DecideProjectPublicationInput,
+  type IssueProjectPublicationChallengeInput,
+  type ProjectPublicationActionChallenge,
+  type ProjectPublicationActionProof,
   type ProjectPublicationDenialCode,
   type ProjectPublicationState,
   type ReconcileProjectPublicationInput,

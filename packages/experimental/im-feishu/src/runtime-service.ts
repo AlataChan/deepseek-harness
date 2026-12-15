@@ -45,9 +45,10 @@ import type {
   GroupBindingChallengeRequest, GroupBindingChallengeResponse,
   ParticipantVerificationChallengeRequest, ParticipantVerificationChallengeResponse,
   StageAttachmentChunkRequest, StageAttachmentChunkResponse,
+  ProjectPublicationCardDecisionRequest, ProjectPublicationCardDecisionResponse,
 } from './ipc.ts'
 import type { CloudArtifactStore } from './cloud-artifact-store.ts'
-import type { CloudProjectPublicationService } from './cloud-project-publication.ts'
+import { CloudProjectPublicationError, type CloudProjectPublicationService } from './cloud-project-publication.ts'
 import {
   parseAndConfineTaskAttachment,
   type InboundAttachmentLimitsInput,
@@ -509,6 +510,99 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
       complete: result.complete,
       receivedBytes: result.receivedBytes,
       sha256: result.sha256,
+    }
+  }
+
+  /**
+   * Process an authenticated Feishu interactive card approval decision for a Phase B cloud
+   * project publication, applying identical live identity, private-DM, revision, audience,
+   * and readable-source checks before auto-dispatching approved publications.
+   *
+   * @param request - Authenticated Feishu card decision frame forwarded from ingress.
+   * @returns Structured decision status and localized toast message for FeishuTransport.
+   */
+  async handleProjectPublicationCardDecision(
+    request: ProjectPublicationCardDecisionRequest,
+  ): Promise<ProjectPublicationCardDecisionResponse> {
+    if (this.projectPublication === undefined) {
+      return {
+        id: request.id,
+        type: 'project_publication_card_decision_ack',
+        ok: false,
+        code: 'PHASE_B_UNAVAILABLE',
+        toast: '项目发布审批服务未启用。',
+      }
+    }
+    if (request.destinationAudience !== undefined) {
+      this.projectPublication.recordGroupObservation({
+        appId: request.appId,
+        feishuTenantId: request.tenantId,
+        chatId: request.actionValue.destinationChatId,
+        observation: request.destinationAudience,
+      })
+    }
+    try {
+      const result = await this.projectPublication.decideByFeishuCard({
+        callbackEventId: request.callbackEventId,
+        publicationId: request.actionValue.publicationId,
+        decision: request.actionValue.decision,
+        actor: {
+          provider: 'feishu',
+          appId: request.appId,
+          tenantId: request.tenantId,
+          family: request.senderFamily,
+          value: request.senderId,
+        },
+        chatId: request.chatId,
+        chatKind: request.chatKind,
+        openMessageId: request.openMessageId,
+        expectedTaskId: request.actionValue.taskId,
+        expectedRevisionId: request.actionValue.revisionId,
+        expectedDestinationChatId: request.actionValue.destinationChatId,
+        expectedBindingDigest: request.actionValue.bindingDigest,
+        ...(request.actionValue.summarySha256 !== undefined ? { expectedSummarySha256: request.actionValue.summarySha256 } : {}),
+        ...(request.actionValue.artifactId !== undefined ? { expectedArtifactId: request.actionValue.artifactId } : {}),
+        ...(request.actionValue.artifactVersion !== undefined ? { expectedArtifactVersion: request.actionValue.artifactVersion } : {}),
+        ...(request.actionValue.artifactSha256 !== undefined ? { expectedArtifactSha256: request.actionValue.artifactSha256 } : {}),
+        autoDispatch: true,
+      })
+      const state = result.record.state
+      const toast = state === 'sent'
+        ? '已批准并发送到目标群。'
+        : state === 'rejected'
+          ? '已拒绝该群发布请求。'
+          : state === 'approved_queued'
+            ? '已批准，等待群发送。'
+            : state === 'uncertain'
+              ? '已批准，但群发送结果不确定，请在桌面端核验。'
+              : state === 'suspended'
+                ? '目标群成员或权限已变化，发布已暂停。'
+                : '发布状态已更新。'
+      return {
+        id: request.id,
+        type: 'project_publication_card_decision_ack',
+        ok: true,
+        state,
+        toast,
+      }
+    } catch (error) {
+      if (error instanceof CloudProjectPublicationError) {
+        return {
+          id: request.id,
+          type: 'project_publication_card_decision_ack',
+          ok: false,
+          ...(error.record !== undefined ? { state: error.record.state } : {}),
+          code: error.code,
+          toast: '该发布审批操作已失效、未授权或核验未通过。',
+        }
+      }
+      return {
+        id: request.id,
+        type: 'project_publication_card_decision_ack',
+        ok: false,
+        code: 'APPROVAL_FAILED',
+        toast: '发布审批处理失败，请在桌面端查看详情。',
+      }
     }
   }
 
@@ -977,6 +1071,16 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
   }
 
   /**
+   * Check whether a delivery is currently reserved for admission or running an active Agent.
+   *
+   * @param deliveryKey - Canonical ingress delivery key.
+   * @returns True while the delivery has active in-flight work.
+   */
+  isDeliveryInFlight(deliveryKey: string): boolean {
+    return this.reservedDeliveries.has(deliveryKey) || this.activeAgents.has(deliveryKey)
+  }
+
+  /**
    * Admit a fresh delivery once. An existing receipt is never followed up again.
    * @param request - Validated IPC submission.
    * @returns Admission status correlated with the caller's frame ID.
@@ -985,6 +1089,13 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
     try {
       return await this.submitDelivery(request)
     } catch (error) {
+      if (
+        !(error instanceof IpcNotAdmittedError)
+        && !this.reservedDeliveries.has(request.deliveryKey)
+        && !this.activeAgents.has(request.deliveryKey)
+      ) {
+        await this.attachmentStaging?.discardDelivery(request.deliveryKey)
+      }
       if (error instanceof TaskAdmissionError) {
         const reservedTeam = this.teams?.byDelivery(request.deliveryKey)
         if (reservedTeam && this.teams && !this.receiptStorage.getReceipt(request.deliveryKey)
@@ -1026,6 +1137,7 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
   private async admit(request: SubmitDeliveryRequest, conversationKey: string, operatorId: OperatorId): Promise<SubmitDeliveryResponse> {
     const existing = this.receiptStorage.getReceipt(request.deliveryKey)
     if (existing) {
+      await this.attachmentStaging?.discardDelivery(request.deliveryKey)
       if (existing.requestId !== request.requestId || existing.operatorId !== operatorId
         || (request.sessionId !== null && existing.sessionId !== request.sessionId)) {
         throw new Error('Conflicting delivery receipt identity')
@@ -1045,6 +1157,7 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
     const prepared = this.tasks || this.teams ? await this.prepareAdmission(request) : undefined
     // Deterministic unpaired group-to-DM pairing guidance never opens an Agent/Session or invokes the LLM.
     if (prepared?.kind === 'group_notice') {
+      await this.attachmentStaging?.discardDelivery(request.deliveryKey)
       const noticeSessionId = `group-dm-notice:${request.requestId}`
       const receipt = await this.receiptStorage.recordAdmitting({
         deliveryKey: request.deliveryKey,
@@ -1156,6 +1269,7 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
         this.backgroundFailure ??= error instanceof Error ? error : new Error('Delivery settlement failed', { cause: error })
       })
       await admitted
+      await this.attachmentStaging?.discardDelivery(request.deliveryKey)
       return { id: request.id, type: 'submit_delivery_ack', deliveryKey: request.deliveryKey,
         sessionId: agent.session.id, requestId: receipt.requestId, status: 'admitted' }
     } finally {
@@ -1384,7 +1498,9 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
       const logged = await this.agentProvider.readSessionLog(agent.session.id)
       const already = promptIsLogged(logged, request.requestId)
       const parsedAttachments: TaskAttachmentIntakeOutcome[] = []
-      if (!already && request.attachments !== undefined && request.attachments.length > 0) {
+      if (already) {
+        await this.attachmentStaging?.discardDelivery(request.deliveryKey)
+      } else if (request.attachments !== undefined && request.attachments.length > 0) {
         if (this.attachmentStaging === undefined) {
           throw new TaskAdmissionError('grant-mismatch', 'Inbound attachment parsing is not configured on this tenant runtime')
         }
@@ -1406,6 +1522,9 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
           })
           parsedAttachments.push(outcome)
         }
+        await this.attachmentStaging.discardDelivery(request.deliveryKey)
+      } else {
+        await this.attachmentStaging?.discardDelivery(request.deliveryKey)
       }
       if (this.artifactStore !== undefined) {
         const ownerMember = person !== undefined
@@ -1502,6 +1621,11 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
         requestId: receipt.requestId,
         status: 'admitted',
       }
+    } catch (error) {
+      if (!(error instanceof IpcNotAdmittedError)) {
+        await this.attachmentStaging?.discardDelivery(request.deliveryKey)
+      }
+      throw error
     } finally {
       this.reservedDeliveries.delete(request.deliveryKey)
     }
@@ -2595,6 +2719,7 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
       throw error
     } finally {
       if (agent.status === 'idle') this.activeAgents.delete(deliveryKey)
+      await this.attachmentStaging?.discardDelivery(deliveryKey).catch(() => undefined)
     }
   }
 
@@ -2809,6 +2934,7 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
       throw error
     } finally {
       if (agent.status === 'idle') this.activeAgents.delete(deliveryKey)
+      await this.attachmentStaging?.discardDelivery(deliveryKey).catch(() => undefined)
     }
   }
 
@@ -3140,6 +3266,7 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
         await this.teams?.settle(reservedTeam.leadSessionId, 'cancelled')
       }
     }
+    await this.attachmentStaging?.discardDelivery(request.deliveryKey)
     const result = await this.handleGetDelivery({ id: request.id, type: 'get_delivery', deliveryKey: request.deliveryKey })
     const state = result.reconciliation.state
     return { id: request.id, type: 'cancel_delivery_ack', deliveryKey: request.deliveryKey,

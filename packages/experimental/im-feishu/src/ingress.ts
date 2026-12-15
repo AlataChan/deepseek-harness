@@ -1011,36 +1011,45 @@ export class IngressService implements IngressDurableAcceptor {
     }
     const refs: StagedAttachmentRef[] = []
     let cumulativeBytes = 0
-    for (const item of items) {
-      if (item.declaredBytes !== undefined && item.declaredBytes > this.attachmentLimits.maxAttachmentBytes) {
-        throw new Error(`Attachment '${item.fileName}' exceeds maxAttachmentBytes (${this.attachmentLimits.maxAttachmentBytes})`)
+    let stagedAnyChunk = false
+    try {
+      for (const item of items) {
+        if (item.declaredBytes !== undefined && item.declaredBytes > this.attachmentLimits.maxAttachmentBytes) {
+          throw new Error(`Attachment '${item.fileName}' exceeds maxAttachmentBytes (${this.attachmentLimits.maxAttachmentBytes})`)
+        }
+        const downloaded = await this.attachmentDownloader.downloadMessageResource({
+          messageId: item.messageId,
+          resourceKey: item.resourceKey,
+          resourceType: item.resourceType,
+          maxBytes: this.attachmentLimits.maxAttachmentBytes,
+        })
+        cumulativeBytes += downloaded.bytes.byteLength
+        if (cumulativeBytes > this.attachmentLimits.maxTotalAttachmentBytes) {
+          throw new Error(`Delivery attachments exceed maxTotalAttachmentBytes (${this.attachmentLimits.maxTotalAttachmentBytes})`)
+        }
+        const { ref, chunks } = buildAttachmentChunks({
+          deliveryKey: record.deliveryKey,
+          attachmentId: item.attachmentId,
+          fileName: item.fileName,
+          declaredKind: item.declaredKind,
+          declaredMimeType: item.declaredMimeType,
+          rawBytes: downloaded.bytes,
+          maxChunkBytes: this.attachmentLimits.maxChunkBytes,
+          maxAttachmentBytes: this.attachmentLimits.maxAttachmentBytes,
+        })
+        for (const chunk of chunks) {
+          stagedAnyChunk = true
+          await client.stageAttachmentChunk(chunk)
+        }
+        refs.push(ref)
       }
-      const downloaded = await this.attachmentDownloader.downloadMessageResource({
-        messageId: item.messageId,
-        resourceKey: item.resourceKey,
-        resourceType: item.resourceType,
-        maxBytes: this.attachmentLimits.maxAttachmentBytes,
-      })
-      cumulativeBytes += downloaded.bytes.byteLength
-      if (cumulativeBytes > this.attachmentLimits.maxTotalAttachmentBytes) {
-        throw new Error(`Delivery attachments exceed maxTotalAttachmentBytes (${this.attachmentLimits.maxTotalAttachmentBytes})`)
+      return refs
+    } catch (error) {
+      if (stagedAnyChunk) {
+        await client.cancelDelivery(record.deliveryKey).catch(() => undefined)
       }
-      const { ref, chunks } = buildAttachmentChunks({
-        deliveryKey: record.deliveryKey,
-        attachmentId: item.attachmentId,
-        fileName: item.fileName,
-        declaredKind: item.declaredKind,
-        declaredMimeType: item.declaredMimeType,
-        rawBytes: downloaded.bytes,
-        maxChunkBytes: this.attachmentLimits.maxChunkBytes,
-        maxAttachmentBytes: this.attachmentLimits.maxAttachmentBytes,
-      })
-      for (const chunk of chunks) {
-        await client.stageAttachmentChunk(chunk)
-      }
-      refs.push(ref)
+      throw error
     }
-    return refs
   }
 
   /**

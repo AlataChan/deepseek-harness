@@ -1381,8 +1381,33 @@ export const cloudContinuationReferenceClientSchema = z.object({
 /** Local continuation reference returned after verified cloud artifact import. */
 export type CloudContinuationReferenceClient = z.infer<typeof cloudContinuationReferenceClientSchema>
 
+/** Durable local continuation record persisted on Desktop linking an imported artifact and its local session. */
+export const cloudContinuationRecordClientSchema = cloudContinuationReferenceClientSchema.extend({
+  continuationId: z.uuid(),
+  localWorkspaceId: z.string().min(1).nullable().default(null),
+  localSessionId: z.string().min(1).nullable().default(null),
+  localSessionTitle: z.string().min(1).nullable().default(null),
+  localLinkedAt: z.string().nullable().default(null),
+  importedFileAvailable: z.boolean().optional(),
+  localSessionAvailable: z.boolean().optional(),
+}).strict()
+
+/** Persisted local continuation record returned to Desktop UI and surviving reload. */
+export type CloudContinuationRecordClient = z.infer<typeof cloudContinuationRecordClientSchema>
+
+/** Input for linking a verified local continuation record to its created or resumed Desktop Workspace and Session. */
+export const cloudContinuationLinkInputSchema = z.object({
+  continuationId: z.uuid(),
+  localWorkspaceId: z.string().trim().min(1).max(256),
+  localSessionId: z.string().trim().min(1).max(256),
+  localSessionTitle: z.string().trim().min(1).max(160),
+}).strict()
+
+/** Input accepted by `DesktopIm.linkCloudContinuationSession`. */
+export type CloudContinuationLinkInput = z.input<typeof cloudContinuationLinkInputSchema>
+
 /** Result of digest-verified atomic import of a cloud artifact into Desktop. */
-export const cloudArtifactImportResultSchema = cloudContinuationReferenceClientSchema
+export const cloudArtifactImportResultSchema = cloudContinuationRecordClientSchema
 
 /** Verified local import result returned to Desktop UI. */
 export type CloudArtifactImportResult = z.infer<typeof cloudArtifactImportResultSchema>
@@ -1493,14 +1518,36 @@ export const cloudProjectPublicationRequestInputSchema = z.object({
 /** Input accepted by `DesktopIm.requestCloudProjectPublication`. */
 export type CloudProjectPublicationRequestInput = z.input<typeof cloudProjectPublicationRequestInputSchema>
 
-/** Pinned enrolled-device broker context handed to `broker.confirmProjectPublication` (never uses SSH admin sessions). */
+/** Server-verifiable single-use Ed25519 action proof issued for one project publication confirmation (contains zero bearer tokens). */
+export const cloudProjectPublicationActionProofClientSchema = z.object({
+  deviceId: z.uuid(),
+  challengeId: z.uuid(),
+  signatureBase64: z.string().min(16).max(1024),
+  expiresAt: z.string().min(1),
+}).strict()
+
+/** Action-bound device proof passed to `broker.confirmProjectPublication`. */
+export type CloudProjectPublicationActionProofClient = z.infer<typeof cloudProjectPublicationActionProofClientSchema>
+
+/** Input for preparing native confirmation context and a single-use action-bound device proof on Host. */
+export const cloudProjectPublicationBrokerPrepareInputSchema = z.object({
+  publicationId: z.uuid(),
+  action: z.enum(['approve', 'reject', 'reconcile']),
+  reconcileOutcome: z.enum(['confirmed_sent', 'confirmed_not_sent_retry', 'confirmed_not_sent_cancel']).optional(),
+  platformMessageId: z.string().trim().min(1).max(256).nullable().optional(),
+}).strict()
+
+/** Input accepted by `DesktopIm.prepareCloudProjectPublicationBroker`. */
+export type CloudProjectPublicationBrokerPrepareInput = z.input<typeof cloudProjectPublicationBrokerPrepareInputSchema>
+
+/** Pinned broker context handed to `broker.confirmProjectPublication` (zero long-lived bearer token or private key). */
 export const cloudProjectPublicationBrokerContextSchema = z.object({
   record: cloudProjectPublicationRecordClientSchema,
   organizationName: z.string().min(1),
   endpointUrl: residentAdminEndpointUrlClientSchema,
   caCertPem: z.string().min(1),
   serverCertSha256: residentAdminSha256ClientSchema,
-  deviceToken: z.string().min(1),
+  actionProof: cloudProjectPublicationActionProofClientSchema,
 }).strict()
 
 /** Broker confirmation context returned by `DesktopIm.prepareCloudProjectPublicationBroker`. */

@@ -25,7 +25,9 @@ import {
   type IngressRoutePrepareCommand,
 } from './cloud-deployment-store.ts'
 import { requestNotificationEventKindSchema } from './cloud-org-schema.ts'
+import { groupMembershipObservationSchema, type GroupMembershipObservation } from './group-audience.ts'
 import { identifierFamilies, type VerifiedPerson } from './person-identity.ts'
+import type { TextPublicationSendOutcome } from './publication-types.ts'
 import { NdjsonLineBuffer, MAX_FRAME_BYTES } from './ipc.ts'
 
 /** Storage domain name for ingress-owned deployment route generations. */
@@ -186,6 +188,38 @@ export interface IngressNotificationDeliveryHooks {
   }) => Promise<{ readonly status: 'sent'; readonly providerMessageId: string } | { readonly status: 'uncertain' | 'not_found' }>) | undefined
 }
 
+/** Ingress-owned Phase B project-publication dispatch, live audience lookup, and manager DM card hooks. */
+export interface IngressProjectPublicationHooks {
+  /** Dispatch one approved private-to-group publication text to a bound Feishu group with stable idempotency key. */
+  readonly dispatchProjectPublication: (command: {
+    readonly tenantId: string
+    readonly publicationId: string
+    readonly idempotencyKey: string
+    readonly appId: string
+    readonly feishuTenantId: string
+    readonly destinationChatId: string
+    readonly text: string
+  }) => Promise<TextPublicationSendOutcome>
+  /** Fetch a fresh authoritative Feishu group membership observation scoped to `(appId, feishuTenantId, chatId)`. */
+  readonly fetchGroupAudience: (query: {
+    readonly tenantId: string
+    readonly appId: string
+    readonly feishuTenantId: string
+    readonly chatId: string
+  }) => Promise<GroupMembershipObservation>
+  /** Send an interactive Feishu approval card strictly to a designated manager's verified active private DM. */
+  readonly sendProjectPublicationApprovalCard: (command: {
+    readonly tenantId: string
+    readonly publicationId: string
+    readonly idempotencyKey: string
+    readonly appId: string
+    readonly feishuTenantId: string
+    readonly approver: VerifiedPerson
+    readonly approverMemberId: string
+    readonly card: Readonly<Record<string, unknown>>
+  }) => Promise<{ readonly chatId: string; readonly openMessageId: string } | null>
+}
+
 /**
  * Sole-writer ingress route store handling idempotent prepare/commit commands,
  * admission generation tagging, previous-generation retention for in-flight deliveries,
@@ -200,6 +234,7 @@ export class IngressDeploymentRouteStore implements IngressRouteCoordinator {
   private dingTalkStatus: ((tenantId: string) => IngressFeishuListenerStatus['dingTalk']) | undefined
   private notificationHooks: IngressNotificationDeliveryHooks | undefined
   private dmBindingHooks: IngressDmBindingHooks | undefined
+  private projectPublicationHooks: IngressProjectPublicationHooks | undefined
   private chain: Promise<unknown> = Promise.resolve()
 
   /**
@@ -250,6 +285,79 @@ export class IngressDeploymentRouteStore implements IngressRouteCoordinator {
    */
   setDmBindingHooks(hooks: IngressDmBindingHooks | undefined): void {
     this.dmBindingHooks = hooks
+  }
+
+  /**
+   * Attach ingress-owned Phase B project publication dispatch, live audience refresh, and manager
+   * DM approval card publishing hooks backed by `FeishuTransport`.
+   *
+   * @param hooks - Ingress Feishu project publication callbacks.
+   */
+  setProjectPublicationHooks(hooks: IngressProjectPublicationHooks | undefined): void {
+    this.projectPublicationHooks = hooks
+  }
+
+  /**
+   * Dispatch one approved project publication to its bound Feishu group via ingress-owned credentials.
+   *
+   * @param command - Tenant-scoped approved publication payload and stable Feishu `uuid` idempotency key.
+   * @returns Exact platform message ID, deterministic failure, or uncertain outcome.
+   */
+  async dispatchProjectPublication(command: {
+    readonly tenantId: string
+    readonly publicationId: string
+    readonly idempotencyKey: string
+    readonly appId: string
+    readonly feishuTenantId: string
+    readonly destinationChatId: string
+    readonly text: string
+  }): Promise<TextPublicationSendOutcome> {
+    if (!this.projectPublicationHooks) {
+      return {
+        kind: 'definite_failure',
+        retryable: true,
+        error: 'Ingress project publication outbound sender is not configured',
+      }
+    }
+    return this.projectPublicationHooks.dispatchProjectPublication(command)
+  }
+
+  /**
+   * Query live Feishu group membership via ingress-owned credentials for pre-send authorization checks.
+   *
+   * @param query - Tenant, app, Feishu tenant, and bound group chat ID.
+   * @returns Authoritative group membership observation (fails closed with `complete: false` if unavailable).
+   */
+  async fetchGroupAudience(query: {
+    readonly tenantId: string
+    readonly appId: string
+    readonly feishuTenantId: string
+    readonly chatId: string
+  }): Promise<GroupMembershipObservation> {
+    if (!this.projectPublicationHooks) {
+      return { complete: false, members: [], observedAt: this.nowIso() }
+    }
+    return this.projectPublicationHooks.fetchGroupAudience(query)
+  }
+
+  /**
+   * Send a best-effort Feishu interactive approval card to a designated manager's verified private DM.
+   *
+   * @param command - Tenant, publication, approver identity, and bounded Card 2.0 JSON payload.
+   * @returns Bound private DM `chatId` and `openMessageId`, or null when unavailable.
+   */
+  async sendProjectPublicationApprovalCard(command: {
+    readonly tenantId: string
+    readonly publicationId: string
+    readonly idempotencyKey: string
+    readonly appId: string
+    readonly feishuTenantId: string
+    readonly approver: VerifiedPerson
+    readonly approverMemberId: string
+    readonly card: Readonly<Record<string, unknown>>
+  }): Promise<{ readonly chatId: string; readonly openMessageId: string } | null> {
+    if (!this.projectPublicationHooks) return null
+    return this.projectPublicationHooks.sendProjectPublicationApprovalCard(command)
   }
 
   /**
@@ -1111,6 +1219,49 @@ const routeIpcRequestSchema = z.discriminatedUnion('type', [
     tenantId: z.string().min(1),
     bindingKey: z.string().min(1),
   }).strict(),
+  z.object({
+    id: z.string().min(1),
+    type: z.literal('dispatch_project_publication'),
+    command: z.object({
+      tenantId: z.string().min(1),
+      publicationId: z.uuid(),
+      idempotencyKey: z.string().min(1).max(50),
+      appId: z.string().min(1),
+      feishuTenantId: z.string().min(1),
+      destinationChatId: z.string().min(1),
+      text: z.string().min(1).max(16_384),
+    }).strict(),
+  }).strict(),
+  z.object({
+    id: z.string().min(1),
+    type: z.literal('fetch_group_audience'),
+    query: z.object({
+      tenantId: z.string().min(1),
+      appId: z.string().min(1),
+      feishuTenantId: z.string().min(1),
+      chatId: z.string().min(1),
+    }).strict(),
+  }).strict(),
+  z.object({
+    id: z.string().min(1),
+    type: z.literal('send_project_pub_card'),
+    command: z.object({
+      tenantId: z.string().min(1),
+      publicationId: z.uuid(),
+      idempotencyKey: z.string().min(1).max(50),
+      appId: z.string().min(1),
+      feishuTenantId: z.string().min(1),
+      approver: z.object({
+        provider: z.literal('feishu'),
+        appId: z.string().min(1),
+        tenantId: z.string().min(1),
+        family: z.enum(identifierFamilies),
+        value: z.string().min(1),
+      }).strict(),
+      approverMemberId: z.string().min(1),
+      card: z.record(z.string(), z.unknown()),
+    }).strict(),
+  }).strict(),
 ])
 
 const routeIpcResponseSchema = z.discriminatedUnion('type', [
@@ -1185,6 +1336,33 @@ const routeIpcResponseSchema = z.discriminatedUnion('type', [
     id: z.string().min(1),
     type: z.literal('revoke_dm_binding_ack'),
     revoked: z.literal(true),
+  }).strict(),
+  z.object({
+    id: z.string().min(1),
+    type: z.literal('dispatch_project_publication_ack'),
+    outcome: z.discriminatedUnion('kind', [
+      z.object({ kind: z.literal('sent'), platformMessageId: z.string().min(1) }).strict(),
+      z.object({ kind: z.literal('uncertain'), error: z.string() }).strict(),
+      z.object({
+        kind: z.literal('definite_failure'),
+        retryable: z.boolean(),
+        error: z.string(),
+        code: z.number().int().optional(),
+      }).strict(),
+    ]),
+  }).strict(),
+  z.object({
+    id: z.string().min(1),
+    type: z.literal('fetch_group_audience_ack'),
+    observation: groupMembershipObservationSchema,
+  }).strict(),
+  z.object({
+    id: z.string().min(1),
+    type: z.literal('send_project_pub_card_ack'),
+    sent: z.object({
+      chatId: z.string().min(1),
+      openMessageId: z.string().min(1),
+    }).strict().nullable(),
   }).strict(),
   z.object({
     id: z.string().min(1),
@@ -1625,6 +1803,45 @@ export class IngressRouteIpcServer {
         })
         return
       }
+      if (frame.type === 'dispatch_project_publication') {
+        if (frame.command.tenantId !== this.expectedTenantId) {
+          writeFrame(socket, { id: frame.id, type: 'error', message: 'Tenant mismatch on dispatch_project_publication' })
+          return
+        }
+        const outcome = await this.store.dispatchProjectPublication(frame.command)
+        writeFrame(socket, {
+          id: frame.id,
+          type: 'dispatch_project_publication_ack',
+          outcome,
+        })
+        return
+      }
+      if (frame.type === 'fetch_group_audience') {
+        if (frame.query.tenantId !== this.expectedTenantId) {
+          writeFrame(socket, { id: frame.id, type: 'error', message: 'Tenant mismatch on fetch_group_audience' })
+          return
+        }
+        const observation = await this.store.fetchGroupAudience(frame.query)
+        writeFrame(socket, {
+          id: frame.id,
+          type: 'fetch_group_audience_ack',
+          observation,
+        })
+        return
+      }
+      if (frame.type === 'send_project_pub_card') {
+        if (frame.command.tenantId !== this.expectedTenantId) {
+          writeFrame(socket, { id: frame.id, type: 'error', message: 'Tenant mismatch on send_project_pub_card' })
+          return
+        }
+        const sent = await this.store.sendProjectPublicationApprovalCard(frame.command)
+        writeFrame(socket, {
+          id: frame.id,
+          type: 'send_project_pub_card_ack',
+          sent,
+        })
+        return
+      }
       const inspected = await this.store.inspectRequest(frame.requestId)
       writeFrame(socket, {
         id: frame.id,
@@ -1846,6 +2063,70 @@ export class IngressRouteIpcClient implements IngressRouteCoordinator {
       throw new IngressRouteIpcError('server_error', res.type === 'error' ? res.message : 'Unexpected revoke_dm_binding response')
     }
     return { revoked: true }
+  }
+
+  /**
+   * Dispatch an approved project publication through ingress-owned Feishu credentials over route IPC.
+   *
+   * @param command - Tenant-scoped publication payload and stable Feishu `uuid` idempotency key.
+   * @returns Platform send outcome (`sent`, `uncertain`, or `definite_failure`).
+   */
+  async dispatchProjectPublication(command: {
+    readonly tenantId: string
+    readonly publicationId: string
+    readonly idempotencyKey: string
+    readonly appId: string
+    readonly feishuTenantId: string
+    readonly destinationChatId: string
+    readonly text: string
+  }): Promise<TextPublicationSendOutcome> {
+    const res = await this.roundTrip({ id: randomUUID(), type: 'dispatch_project_publication', command })
+    if (res.type !== 'dispatch_project_publication_ack') {
+      throw new IngressRouteIpcError('server_error', res.type === 'error' ? res.message : 'Unexpected dispatch_project_publication response')
+    }
+    return res.outcome
+  }
+
+  /**
+   * Request a fresh live Feishu group membership observation from ingress over route IPC.
+   *
+   * @param query - Tenant, app, Feishu tenant, and bound group chat ID.
+   * @returns Authoritative group membership observation from ingress.
+   */
+  async fetchGroupAudience(query: {
+    readonly tenantId: string
+    readonly appId: string
+    readonly feishuTenantId: string
+    readonly chatId: string
+  }): Promise<GroupMembershipObservation> {
+    const res = await this.roundTrip({ id: randomUUID(), type: 'fetch_group_audience', query })
+    if (res.type !== 'fetch_group_audience_ack') {
+      throw new IngressRouteIpcError('server_error', res.type === 'error' ? res.message : 'Unexpected fetch_group_audience response')
+    }
+    return res.observation
+  }
+
+  /**
+   * Send a best-effort Feishu interactive approval card to a designated manager's verified private DM via ingress.
+   *
+   * @param command - Tenant, publication, approver identity, and bounded Card 2.0 JSON payload.
+   * @returns Bound private DM chat ID and Feishu `open_message_id`, or null if unavailable.
+   */
+  async sendProjectPublicationApprovalCard(command: {
+    readonly tenantId: string
+    readonly publicationId: string
+    readonly idempotencyKey: string
+    readonly appId: string
+    readonly feishuTenantId: string
+    readonly approver: VerifiedPerson
+    readonly approverMemberId: string
+    readonly card: Readonly<Record<string, unknown>>
+  }): Promise<{ readonly chatId: string; readonly openMessageId: string } | null> {
+    const res = await this.roundTrip({ id: randomUUID(), type: 'send_project_pub_card', command })
+    if (res.type !== 'send_project_pub_card_ack') {
+      throw new IngressRouteIpcError('server_error', res.type === 'error' ? res.message : 'Unexpected send_project_pub_card response')
+    }
+    return res.sent
   }
 
   private async roundTrip(request: z.infer<typeof routeIpcRequestSchema>): Promise<z.infer<typeof routeIpcResponseSchema>> {

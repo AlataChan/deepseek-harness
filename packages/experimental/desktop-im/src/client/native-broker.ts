@@ -392,7 +392,12 @@ export interface NativeAdminBrokerClient {
     readonly endpointUrl: string
     readonly caCertPem: string
     readonly serverCertSha256: string
-    readonly deviceToken: string
+    readonly actionProof: {
+      readonly deviceId: string
+      readonly challengeId: string
+      readonly signatureBase64: string
+      readonly expiresAt: string
+    }
     readonly path: '/v1/org/project-publications/decide' | '/v1/org/project-publications/reconcile'
     readonly body: Record<string, unknown>
     readonly confirmation: ProjectPublicationConfirmationSpecClient

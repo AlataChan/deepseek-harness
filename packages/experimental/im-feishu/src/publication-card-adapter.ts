@@ -14,6 +14,11 @@ import { FeishuNormalizerError, normalizeFeishuCardAction } from './feishu-norma
 import { FeishuOutboundError } from './feishu-outbound.ts'
 import type { ImCardLocale } from './interaction-cards.ts'
 import {
+  cloudProjectPublicationCardActionSchema,
+  isCloudProjectPublicationCardAction,
+  type CloudProjectPublicationCardActionValue,
+} from './cloud-project-publication.ts'
+import {
   buildPublicationApprovalCard,
   FEISHU_CARD_ELEMENT_TEXT_CEILING,
   FEISHU_CARD_MAX_BYTES_CEILING,
@@ -377,6 +382,125 @@ export function parseAuthenticatedPublicationCardEvent(
       ok: false,
       code: 'malformed_action_value',
       reason: `Publication approval action value failed strict validation: ${actionParsed.error.message}`,
+    }
+  }
+
+  const rawEventId = envelope.header?.event_id ?? envelope.event_id ?? ''
+  const callbackEventId = rawEventId.trim()
+  if (callbackEventId === '') {
+    return {
+      ok: false,
+      code: 'missing_event_id',
+      reason: 'Authenticated card callback must include a non-empty event_id for replay protection',
+    }
+  }
+
+  const sender = extractAuthenticatedSender(envelope)
+  if (!sender || sender.senderId !== normalized.operatorId) {
+    return {
+      ok: false,
+      code: 'malformed_event',
+      reason: 'Could not unambiguously resolve authenticated operator sender family from card event',
+    }
+  }
+
+  return {
+    ok: true,
+    event: {
+      provider: 'feishu',
+      appId: parseFeishuAppId(normalized.appId),
+      tenantId: parseFeishuTenantId(normalized.tenantKey),
+      chatId: parseFeishuChatId(normalized.chatId),
+      senderFamily: sender.senderFamily,
+      senderId: parseFeishuSenderId(sender.senderId),
+      openMessageId: normalized.openMessageId,
+      callbackEventId,
+      actionValue: actionParsed.data,
+    },
+  }
+}
+
+/** Structured authenticated Feishu card callback parsed for a Phase B cloud project publication. */
+export interface AuthenticatedCloudProjectPubCardEvent {
+  readonly provider: 'feishu'
+  readonly appId: FeishuAppId
+  readonly tenantId: FeishuTenantId
+  readonly chatId: FeishuChatId
+  readonly senderFamily: SenderIdFamily
+  readonly senderId: FeishuSenderId
+  readonly openMessageId: string
+  readonly callbackEventId: string
+  readonly actionValue: CloudProjectPublicationCardActionValue
+}
+
+/**
+ * Parse and authenticate one raw Feishu `card.action.trigger` payload belonging to Phase B
+ * cloud project publications (`kind: 'cloud_project_publication_approval'`).
+ *
+ * @param rawEvent - Raw authenticated Feishu card callback payload.
+ * @param expected - Expected application and Feishu tenant identifiers for this deployment.
+ * @returns Authenticated cloud project publication card event, or a fail-closed parse error.
+ */
+export function parseAuthenticatedCloudProjectPubCardEvent(
+  rawEvent: unknown,
+  expected: {
+    readonly expectedAppId: FeishuAppId
+    readonly expectedTenantId: FeishuTenantId
+  },
+):
+  | { readonly ok: true; readonly event: AuthenticatedCloudProjectPubCardEvent }
+  | { readonly ok: false; readonly code: PublicationCardParseErrorCode; readonly reason: string } {
+  let normalized
+  try {
+    normalized = normalizeFeishuCardAction(rawEvent, { expectedAppId: expected.expectedAppId })
+  } catch (error) {
+    if (!(error instanceof FeishuNormalizerError)) throw error
+    return {
+      ok: false,
+      code: error.code === 'APP_ID_MISMATCH' ? 'tenant_or_app_mismatch' : 'malformed_event',
+      reason: error.message,
+    }
+  }
+
+  const envelopeParsed = authenticatedEnvelopeSchema.safeParse(rawEvent)
+  if (!envelopeParsed.success) {
+    return { ok: false, code: 'malformed_event', reason: envelopeParsed.error.message }
+  }
+  const envelope = envelopeParsed.data
+
+  if (
+    normalized.tenantKey !== expected.expectedTenantId
+    || hasConflictingAppOrTenant(envelope, expected.expectedAppId, expected.expectedTenantId)
+  ) {
+    return {
+      ok: false,
+      code: 'tenant_or_app_mismatch',
+      reason: 'Authenticated card callback app_id or tenant_key is missing or does not match deployment',
+    }
+  }
+
+  if (normalized.actionTag !== 'button') {
+    return {
+      ok: false,
+      code: 'malformed_event',
+      reason: `Project publication approval requires button actionTag; got '${normalized.actionTag}'`,
+    }
+  }
+
+  if (!isCloudProjectPublicationCardAction(normalized.actionValue)) {
+    return {
+      ok: false,
+      code: 'not_publication_approval',
+      reason: 'Card action kind does not belong to cloud project publication approval',
+    }
+  }
+
+  const actionParsed = cloudProjectPublicationCardActionSchema.safeParse(normalized.actionValue)
+  if (!actionParsed.success) {
+    return {
+      ok: false,
+      code: 'malformed_action_value',
+      reason: `Project publication approval action value failed strict validation: ${actionParsed.error.message}`,
     }
   }
 
