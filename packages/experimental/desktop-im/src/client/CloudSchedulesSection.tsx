@@ -59,6 +59,7 @@ function executionKey(status: CloudScheduleOccurrenceClient['executionStatus']):
 function deliveryKey(status: CloudScheduleOccurrenceClient['deliveryStatus']): ImLocaleKey {
   switch (status) {
     case 'pending': return 'cloudSchedulesDelivPending'
+    case 'sending': return 'cloudSchedulesDelivSending'
     case 'sent': return 'cloudSchedulesDelivSent'
     case 'platform_accepted': return 'cloudSchedulesDelivAccepted'
     case 'uncertain': return 'cloudSchedulesDelivUncertain'

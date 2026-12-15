@@ -546,7 +546,7 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
       ? 'sent'
       : occurrence.deliveryStatus === 'uncertain'
         ? 'unknown'
-        : occurrence.deliveryStatus === 'suppressed'
+        : occurrence.deliveryStatus === 'suppressed' || occurrence.deliveryStatus === 'failed'
           ? 'suppressed'
           : 'pending'
     await this.artifactStore.recordTaskDeliverySettlement(occurrence.deliveryKey, {

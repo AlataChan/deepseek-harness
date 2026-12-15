@@ -55,7 +55,9 @@ import { extractDingTalkGroupChallengeCode, extractDingTalkParticipantChallengeC
 import {
   IngressDeploymentRouteStore,
   IngressRouteIpcServer,
+  IngressScheduledDeliveryStore,
   ingressDeploymentRouteDomainSpec,
+  ingressScheduledDeliveryDomainSpec,
   type IngressNotificationDeliveryHooks,
 } from './ingress-route-state.ts'
 import { FeishuAmbiguousTimeoutError, FeishuOutboundError } from './feishu-outbound.ts'
@@ -380,6 +382,7 @@ export async function apply(ctx: Context, rawConfig: IngressPluginRawConfig,
     const facility = openedStorage.facility
     const storage = openedStorage.storage
     const deploymentRouteStore = new IngressDeploymentRouteStore(await facility.open(ingressDeploymentRouteDomainSpec))
+    const scheduledDeliveryStore = new IngressScheduledDeliveryStore(await facility.open(ingressScheduledDeliveryDomainSpec))
     const defaultOperators: Record<string, string> = {}
     const routeCoordinatedTenants: string[] = []
     for (const [tenantId, endpoint] of Object.entries(config.tenants)) {
@@ -838,79 +841,116 @@ export async function apply(ctx: Context, rawConfig: IngressPluginRawConfig,
               }
             }
           }
-          try {
-            const feishuUuid = createHash('sha256').update(command.idempotencyKey).digest('hex').slice(0, 36)
-            const sent = await notificationSender.sendTextMessage({
-              chatId: command.destinationChatId,
-              text: command.text,
-              uuid: feishuUuid,
-            })
-            return { kind: 'sent', messageId: sent.messageId }
-          } catch (error) {
-            if (error instanceof FeishuAmbiguousTimeoutError) {
-              return { kind: 'uncertain', error: error.message }
-            }
-            if (error instanceof FeishuOutboundError) {
-              return { kind: 'definite_failure', error: error.message }
-            }
-            return {
-              kind: 'uncertain',
-              error: error instanceof Error ? error.message : 'Ambiguous Feishu scheduled delivery failure',
-            }
-          }
-        }
-        if (command.channel === 'dingtalk') {
-          if (!activeDingTalkTransport || !activeDingTalkTransport.isProactiveQualified()) {
-            return {
-              kind: 'definite_failure',
-              error: 'DingTalk proactive delivery is not qualified or configured on ingress',
-            }
-          }
-          try {
-            if (command.destinationType === 'group') {
-              if (!deploymentRouteStore.hasBoundDingTalkGroupChat(command.appId, command.destinationChatId)) {
+          return scheduledDeliveryStore.runGuardedSend(
+            {
+              tenantId: command.tenantId,
+              channel: 'feishu',
+              idempotencyKey: command.idempotencyKey,
+              destinationChatId: command.destinationChatId,
+            },
+            async () => {
+              try {
+                const feishuUuid = createHash('sha256').update(command.idempotencyKey).digest('hex').slice(0, 36)
+                const sent = await notificationSender.sendTextMessage({
+                  chatId: command.destinationChatId,
+                  text: command.text,
+                  uuid: feishuUuid,
+                })
+                return { kind: 'sent', messageId: sent.messageId }
+              } catch (error) {
+                if (error instanceof FeishuAmbiguousTimeoutError) {
+                  return { kind: 'uncertain', error: error.message }
+                }
+                if (error instanceof FeishuOutboundError) {
+                  return { kind: 'definite_failure', error: error.message }
+                }
                 return {
-                  kind: 'definite_failure',
-                  error: `DingTalk group '${command.destinationChatId}' is not an active bound group route on ingress`,
+                  kind: 'uncertain',
+                  error: error instanceof Error ? error.message : 'Ambiguous Feishu scheduled delivery failure',
                 }
               }
-              const accepted = await activeDingTalkTransport.sendProactiveGroupMessage(command.destinationChatId, command.text)
-              return { kind: 'platform_accepted', processQueryKey: accepted.processQueryKey }
-            }
-            const matchedBinding = storage.listBindings().find(row => (
-              row.provider === 'dingtalk'
-              && row.revokedAt === null
-              && row.verifiedChatType !== 'group'
-              && row.targetTenantId === command.tenantId
-              && row.appId === command.appId
-              && row.tenantId === command.enterpriseId
-              && row.chatId === command.destinationChatId
-            ))
-            if (!matchedBinding) {
-              return {
-                kind: 'definite_failure',
-                error: `DingTalk private DM '${command.destinationChatId}' is not an active verified binding on ingress`,
-              }
-            }
-            const accepted = await activeDingTalkTransport.sendProactivePrivateMessage([matchedBinding.senderId], command.text)
-            return { kind: 'platform_accepted', processQueryKey: accepted.processQueryKey }
-          } catch (error) {
-            if (error instanceof DingTalkAmbiguousTimeoutError) {
-              return { kind: 'uncertain', error: error.message }
-            }
-            if (error instanceof DingTalkOutboundError) {
-              return { kind: 'definite_failure', error: error.message }
-            }
-            return {
-              kind: 'uncertain',
-              error: error instanceof Error ? error.message : 'Ambiguous DingTalk proactive delivery failure',
-            }
+            },
+          )
+        }
+        if (!activeDingTalkTransport || !activeDingTalkTransport.isProactiveQualified()) {
+          return {
+            kind: 'definite_failure',
+            error: 'DingTalk proactive delivery is not qualified or configured on ingress',
           }
         }
-        return {
-          kind: 'definite_failure',
-          error: 'Unsupported scheduled delivery channel',
+        if (command.destinationType === 'group') {
+          if (!deploymentRouteStore.hasBoundDingTalkGroupChat(command.appId, command.destinationChatId)) {
+            return {
+              kind: 'definite_failure',
+              error: `DingTalk group '${command.destinationChatId}' is not an active bound group route on ingress`,
+            }
+          }
+          return scheduledDeliveryStore.runGuardedSend(
+            {
+              tenantId: command.tenantId,
+              channel: 'dingtalk',
+              idempotencyKey: command.idempotencyKey,
+              destinationChatId: command.destinationChatId,
+            },
+            async () => {
+              try {
+                const accepted = await activeDingTalkTransport.sendProactiveGroupMessage(command.destinationChatId, command.text)
+                return { kind: 'platform_accepted', processQueryKey: accepted.processQueryKey }
+              } catch (error) {
+                if (error instanceof DingTalkAmbiguousTimeoutError) {
+                  return { kind: 'uncertain', error: error.message }
+                }
+                if (error instanceof DingTalkOutboundError) {
+                  return { kind: 'definite_failure', error: error.message }
+                }
+                return {
+                  kind: 'uncertain',
+                  error: error instanceof Error ? error.message : 'Ambiguous DingTalk proactive delivery failure',
+                }
+              }
+            },
+          )
         }
+        const matchedBinding = storage.listBindings().find(row => (
+          row.provider === 'dingtalk'
+          && row.revokedAt === null
+          && row.verifiedChatType !== 'group'
+          && row.targetTenantId === command.tenantId
+          && row.appId === command.appId
+          && row.tenantId === command.enterpriseId
+          && row.chatId === command.destinationChatId
+        ))
+        if (!matchedBinding) {
+          return {
+            kind: 'definite_failure',
+            error: `DingTalk private DM '${command.destinationChatId}' is not an active verified binding on ingress`,
+          }
+        }
+        return scheduledDeliveryStore.runGuardedSend(
+          {
+            tenantId: command.tenantId,
+            channel: 'dingtalk',
+            idempotencyKey: command.idempotencyKey,
+            destinationChatId: command.destinationChatId,
+          },
+          async () => {
+            try {
+              const accepted = await activeDingTalkTransport.sendProactivePrivateMessage([matchedBinding.senderId], command.text)
+              return { kind: 'platform_accepted', processQueryKey: accepted.processQueryKey }
+            } catch (error) {
+              if (error instanceof DingTalkAmbiguousTimeoutError) {
+                return { kind: 'uncertain', error: error.message }
+              }
+              if (error instanceof DingTalkOutboundError) {
+                return { kind: 'definite_failure', error: error.message }
+              }
+              return {
+                kind: 'uncertain',
+                error: error instanceof Error ? error.message : 'Ambiguous DingTalk proactive delivery failure',
+              }
+            }
+          },
+        )
       },
     })
     if (config.publication || (feishuChannel !== undefined && routeCoordinatedTenants.length > 0)) {

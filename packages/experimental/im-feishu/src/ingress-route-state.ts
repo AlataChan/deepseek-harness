@@ -36,6 +36,12 @@ export const INGRESS_DEPLOYMENT_ROUTE_DOMAIN_NAME = 'im_ingress_deployment_route
 /** Monotonic schema version for the ingress deployment route storage domain. */
 export const INGRESS_DEPLOYMENT_ROUTE_SCHEMA_VERSION = 2
 
+/** Storage domain name for durable ingress-side scheduled outbound dispatch attempts. */
+export const INGRESS_SCHEDULED_DELIVERY_DOMAIN_NAME = 'im_ingress_scheduled_deliveries'
+
+/** Monotonic schema version for the ingress scheduled outbound delivery domain. */
+export const INGRESS_SCHEDULED_DELIVERY_SCHEMA_VERSION = 1
+
 /** Wire protocol version for tenant-to-ingress route coordination IPC. */
 export const ROUTE_IPC_PROTOCOL_VERSION = 1
 
@@ -139,6 +145,188 @@ export const ingressDeploymentRouteDomainSpec = defineDomain({
     notification_deliveries: domainTable<string, IngressNotificationDeliveryRecord>(ingressNotificationDeliveryRecordSchema),
   },
 })
+
+const ingressScheduledDeliveryAttemptSchema = z.object({
+  key: z.string().min(1),
+  tenantId: z.string().min(1),
+  channel: z.enum(['feishu', 'dingtalk']),
+  idempotencyKey: z.string().min(1),
+  destinationChatId: z.string().min(1),
+  status: z.enum(['sending', 'sent', 'platform_accepted', 'uncertain', 'failed']),
+  messageId: z.string().min(1).nullable(),
+  error: z.string().max(1024).nullable(),
+  startedAt: z.iso.datetime(),
+  updatedAt: z.iso.datetime(),
+}).strict()
+
+/** Durable ingress-side record of one scheduled outbound provider dispatch keyed by tenant and idempotency key. */
+export type IngressScheduledDeliveryAttemptRecord = z.infer<typeof ingressScheduledDeliveryAttemptSchema>
+
+/** Storage domain spec for ingress-side scheduled outbound pre-send intent and outcome deduplication. */
+export const ingressScheduledDeliveryDomainSpec = defineDomain({
+  name: INGRESS_SCHEDULED_DELIVERY_DOMAIN_NAME,
+  version: INGRESS_SCHEDULED_DELIVERY_SCHEMA_VERSION,
+  tables: {
+    attempts: domainTable<string, IngressScheduledDeliveryAttemptRecord>(ingressScheduledDeliveryAttemptSchema),
+  },
+})
+
+/**
+ * Sole-writer ingress store persisting scheduled outbound send intent BEFORE invoking any provider API.
+ * Prevents duplicate sends across ingress or resident restarts on non-idempotent channels such as DingTalk OpenAPI.
+ */
+export class IngressScheduledDeliveryStore {
+  private readonly attempts: KvTable<string, IngressScheduledDeliveryAttemptRecord>
+  private readonly inFlight = new Map<string, Promise<IngressScheduledDeliveryOutcome>>()
+
+  /**
+   * @param domain - Open `im_ingress_scheduled_deliveries` domain owned by the ingress writer.
+   * @param now - Optional clock hook for deterministic testing.
+   */
+  constructor(
+    domain: Domain<typeof ingressScheduledDeliveryDomainSpec>,
+    private readonly now: () => Date = () => new Date(),
+  ) {
+    this.attempts = domain.table('attempts')
+  }
+
+  /**
+   * Read an existing scheduled delivery attempt record by tenant and idempotency key.
+   *
+   * @param tenantId - Target tenant identifier.
+   * @param idempotencyKey - Canonical scheduled delivery idempotency key.
+   * @returns Stored attempt record, or undefined if no send has started.
+   */
+  getAttempt(tenantId: string, idempotencyKey: string): IngressScheduledDeliveryAttemptRecord | undefined {
+    return this.attempts.get(`${tenantId}:${idempotencyKey}`)
+  }
+
+  /**
+   * Execute a scheduled provider send once per `(tenantId, idempotencyKey)` with durable pre-send persistence.
+   * Already-started or ambiguous attempts never invoke `performSend` again and settle conservatively to `uncertain`.
+   *
+   * @param input - Tenant, channel, destination, and idempotency key for this scheduled dispatch.
+   * @param performSend - Provider HTTP send invoked only when no prior durable send intent exists.
+   * @returns Settled or conservatively held outbound outcome.
+   */
+  async runGuardedSend(
+    input: {
+      readonly tenantId: string
+      readonly channel: 'feishu' | 'dingtalk'
+      readonly idempotencyKey: string
+      readonly destinationChatId: string
+    },
+    performSend: () => Promise<IngressScheduledDeliveryOutcome>,
+  ): Promise<IngressScheduledDeliveryOutcome> {
+    const key = `${input.tenantId}:${input.idempotencyKey}`
+    const running = this.inFlight.get(key)
+    if (running !== undefined) return running
+    const task = this.executeGuardedSend(key, input, performSend)
+    this.inFlight.set(key, task)
+    try {
+      return await task
+    } finally {
+      if (this.inFlight.get(key) === task) this.inFlight.delete(key)
+    }
+  }
+
+  private async executeGuardedSend(
+    key: string,
+    input: {
+      readonly tenantId: string
+      readonly channel: 'feishu' | 'dingtalk'
+      readonly idempotencyKey: string
+      readonly destinationChatId: string
+    },
+    performSend: () => Promise<IngressScheduledDeliveryOutcome>,
+  ): Promise<IngressScheduledDeliveryOutcome> {
+    const existing = this.attempts.get(key)
+    if (existing !== undefined) {
+      if (existing.status === 'sent' && existing.messageId !== null) {
+        return { kind: 'sent', messageId: existing.messageId }
+      }
+      if (existing.status === 'platform_accepted') {
+        return { kind: 'platform_accepted', processQueryKey: existing.messageId }
+      }
+      if (existing.status === 'failed') {
+        return { kind: 'definite_failure', error: existing.error ?? 'Prior scheduled send failed' }
+      }
+      if (existing.status === 'sending') {
+        const uncertain: IngressScheduledDeliveryAttemptRecord = {
+          ...existing,
+          status: 'uncertain',
+          error: 'Ingress restarted or retried while scheduled provider send was already in flight; refusing automatic replay',
+          updatedAt: this.now().toISOString(),
+        }
+        await this.attempts.put(key, uncertain)
+        return { kind: 'uncertain', error: uncertain.error ?? 'Scheduled send status is uncertain' }
+      }
+      return {
+        kind: 'uncertain',
+        error: existing.error ?? 'Scheduled provider send is in an uncertain state; refusing automatic replay',
+      }
+    }
+
+    const startedAt = this.now().toISOString()
+    const sendingRecord: IngressScheduledDeliveryAttemptRecord = {
+      key,
+      tenantId: input.tenantId,
+      channel: input.channel,
+      idempotencyKey: input.idempotencyKey,
+      destinationChatId: input.destinationChatId,
+      status: 'sending',
+      messageId: null,
+      error: null,
+      startedAt,
+      updatedAt: startedAt,
+    }
+    await this.attempts.put(key, sendingRecord)
+
+    let outcome: IngressScheduledDeliveryOutcome
+    try {
+      outcome = await performSend()
+    } catch (error) {
+      outcome = {
+        kind: 'uncertain',
+        error: error instanceof Error ? error.message : 'Uncertain scheduled provider dispatch failure',
+      }
+    }
+
+    const updatedAt = this.now().toISOString()
+    if (outcome.kind === 'sent') {
+      await this.attempts.put(key, {
+        ...sendingRecord,
+        status: 'sent',
+        messageId: outcome.messageId,
+        error: null,
+        updatedAt,
+      })
+    } else if (outcome.kind === 'platform_accepted') {
+      await this.attempts.put(key, {
+        ...sendingRecord,
+        status: 'platform_accepted',
+        messageId: outcome.processQueryKey,
+        error: null,
+        updatedAt,
+      })
+    } else if (outcome.kind === 'definite_failure') {
+      await this.attempts.put(key, {
+        ...sendingRecord,
+        status: 'failed',
+        error: outcome.error.slice(0, 1024),
+        updatedAt,
+      })
+    } else {
+      await this.attempts.put(key, {
+        ...sendingRecord,
+        status: 'uncertain',
+        error: outcome.error.slice(0, 1024),
+        updatedAt,
+      })
+    }
+    return outcome
+  }
+}
 
 /** Live Feishu WebSocket listener control hooks attached by `im-ingress` or `im-gateway`. */
 export interface IngressFeishuListenerHooks {

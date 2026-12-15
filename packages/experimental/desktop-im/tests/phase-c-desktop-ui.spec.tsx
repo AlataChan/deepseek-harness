@@ -322,6 +322,7 @@ describe('Phase C Desktop UI components', () => {
       deliveryChannel: 'dingtalk',
       deliveryReceiptKind: 'none',
       sentMessageId: null,
+      sendStartedAt: '2026-12-15T09:00:01.000Z',
       recipientConfirmedAt: null,
       resultText: '简报正文',
       reason: 'Timeout after TCP send',

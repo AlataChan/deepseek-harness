@@ -105,6 +105,7 @@ export const cloudScheduleExecutionStatusSchema = z.enum([
 /** Outbound delivery status of one scheduled occurrence. */
 export const cloudScheduleDeliveryStatusSchema = z.enum([
   'pending',
+  'sending',
   'sent',
   'platform_accepted',
   'uncertain',
@@ -139,6 +140,7 @@ export const cloudScheduleOccurrenceRecordSchema = z.object({
   deliveryChannel: cloudConversationChannelSchema,
   deliveryReceiptKind: cloudScheduleReceiptKindSchema,
   sentMessageId: z.string().min(1).nullable(),
+  sendStartedAt: z.iso.datetime().nullable().default(null),
   recipientConfirmedAt: z.iso.datetime().nullable(),
   resultText: z.string().nullable(),
   reason: z.string().max(1024).nullable(),
@@ -346,6 +348,24 @@ export class CloudScheduleService {
    * or auto-replaying uncertain sends.
    */
   async reconcileStartup(): Promise<void> {
+    // Always settle any in-flight 'sending' occurrences conservatively to 'uncertain' on startup
+    // (even if the scheduler is currently unmounted) so an interrupted non-idempotent send never replays.
+    for (const [, occurrence] of this.occurrences.entries()) {
+      if (
+        occurrence.deliveryStatus === 'sending'
+        || (occurrence.executionStatus === 'completed' && occurrence.deliveryStatus === 'pending' && occurrence.sendStartedAt !== null)
+      ) {
+        const uncertain: CloudScheduleOccurrenceRecord = {
+          ...occurrence,
+          deliveryStatus: 'uncertain',
+          reason: 'Process restarted while scheduled outbound delivery was in flight; manual reconciliation required',
+          updatedAt: this.now().toISOString(),
+        }
+        await this.occurrences.put(uncertain.occurrenceKey, uncertain)
+        await this.hooks.onOccurrenceUpdated?.(uncertain)
+      }
+    }
+
     if (this.scheduleService === undefined) return
     this.unregisterDispatcher?.()
     this.unregisterDispatcher = this.scheduleService.registerOccurrenceDispatcher(
@@ -406,10 +426,9 @@ export class CloudScheduleService {
       }
     }
 
-    // Recover occurrences that finished execution right before crash without starting outbound delivery.
-    // Uncertain deliveries are NEVER auto-replayed.
+    // Deliver only genuinely pre-send completed occurrences (sendStartedAt === null) after startup.
     for (const [, occurrence] of this.occurrences.entries()) {
-      if (occurrence.executionStatus === 'completed' && occurrence.deliveryStatus === 'pending') {
+      if (occurrence.executionStatus === 'completed' && occurrence.deliveryStatus === 'pending' && occurrence.sendStartedAt === null) {
         const schedule = this.schedules.get(occurrence.scheduleRuleId)
         if (!schedule) continue
         await this.deliverCompletedOccurrence(schedule, occurrence)
@@ -824,16 +843,32 @@ export class CloudScheduleService {
   ): Promise<ScheduleOccurrenceDispatchResult> {
     const existing = this.occurrences.get(occurrenceKey)
     if (existing !== undefined) {
-      if (
-        existing.deliveryStatus === 'sent'
-        || existing.deliveryStatus === 'platform_accepted'
-        || existing.deliveryStatus === 'suppressed'
-        || existing.deliveryStatus === 'uncertain'
-        || existing.deliveryStatus === 'failed'
-      ) {
+      if (existing.deliveryStatus === 'sending') {
+        const uncertain: CloudScheduleOccurrenceRecord = {
+          ...existing,
+          deliveryStatus: 'uncertain',
+          reason: 'Scheduled outbound delivery was already in flight before retry; manual reconciliation required',
+          updatedAt: this.now().toISOString(),
+        }
+        await this.occurrences.put(uncertain.occurrenceKey, uncertain)
+        await this.hooks.onOccurrenceUpdated?.(uncertain)
+        return toScheduleServiceOutcome(uncertain)
+      }
+      if (existing.deliveryStatus !== 'pending') {
         return toScheduleServiceOutcome(existing)
       }
-      if (existing.executionStatus === 'completed' && existing.deliveryStatus === 'pending') {
+      if (existing.sendStartedAt !== null) {
+        const uncertain: CloudScheduleOccurrenceRecord = {
+          ...existing,
+          deliveryStatus: 'uncertain',
+          reason: 'Scheduled outbound delivery had already started before retry; manual reconciliation required',
+          updatedAt: this.now().toISOString(),
+        }
+        await this.occurrences.put(uncertain.occurrenceKey, uncertain)
+        await this.hooks.onOccurrenceUpdated?.(uncertain)
+        return toScheduleServiceOutcome(uncertain)
+      }
+      if (existing.executionStatus === 'completed') {
         const delivered = await this.deliverCompletedOccurrence(schedule, existing)
         return toScheduleServiceOutcome(delivered)
       }
@@ -883,6 +918,7 @@ export class CloudScheduleService {
         deliveryChannel: liveSchedule.recipient.channel,
         deliveryReceiptKind: 'none',
         sentMessageId: null,
+        sendStartedAt: null,
         recipientConfirmedAt: null,
         resultText: null,
         reason: auth.reason,
@@ -915,6 +951,7 @@ export class CloudScheduleService {
       deliveryChannel: liveSchedule.recipient.channel,
       deliveryReceiptKind: 'none',
       sentMessageId: null,
+      sendStartedAt: null,
       recipientConfirmedAt: null,
       resultText: null,
       reason: null,
@@ -970,6 +1007,17 @@ export class CloudScheduleService {
   ): Promise<CloudScheduleOccurrenceRecord> {
     const liveSchedule = this.schedules.get(schedule.scheduleRuleId) ?? schedule
     const nowIso = this.now().toISOString()
+    if (occurrence.deliveryStatus === 'sending' || occurrence.sendStartedAt !== null) {
+      const uncertain: CloudScheduleOccurrenceRecord = {
+        ...occurrence,
+        deliveryStatus: 'uncertain',
+        reason: 'Scheduled outbound delivery had already started; refusing automatic replay',
+        updatedAt: nowIso,
+      }
+      await this.occurrences.put(uncertain.occurrenceKey, uncertain)
+      await this.hooks.onOccurrenceUpdated?.(uncertain)
+      return uncertain
+    }
     if (liveSchedule.state !== 'active') {
       const suppressed: CloudScheduleOccurrenceRecord = {
         ...occurrence,
@@ -995,11 +1043,23 @@ export class CloudScheduleService {
     }
 
     const body = formatCloudScheduledBody(liveSchedule, occurrence.occurrenceAt, occurrence.resultText ?? '')
+    // Persist durable pre-send intent BEFORE any network call so a mid-send crash or restart
+    // can never masquerade as "not yet sent" and auto-replay onto a non-idempotent provider.
+    const sending: CloudScheduleOccurrenceRecord = {
+      ...occurrence,
+      deliveryStatus: 'sending',
+      sendStartedAt: nowIso,
+      reason: null,
+      updatedAt: nowIso,
+    }
+    await this.occurrences.put(sending.occurrenceKey, sending)
+    await this.hooks.onOccurrenceUpdated?.(sending)
+
     let outcome: CloudScheduleOutboundOutcome
     try {
       outcome = await this.hooks.sendOutboundMessage({
         schedule: liveSchedule,
-        occurrence,
+        occurrence: sending,
         text: body,
       })
     } catch (error) {
@@ -1012,7 +1072,7 @@ export class CloudScheduleService {
     const settledAt = this.now().toISOString()
     if (outcome.kind === 'sent') {
       const sent: CloudScheduleOccurrenceRecord = {
-        ...occurrence,
+        ...sending,
         deliveryStatus: 'sent',
         deliveryReceiptKind: 'platform_message_id',
         sentMessageId: outcome.messageId,
@@ -1026,7 +1086,7 @@ export class CloudScheduleService {
     }
     if (outcome.kind === 'platform_accepted') {
       const accepted: CloudScheduleOccurrenceRecord = {
-        ...occurrence,
+        ...sending,
         deliveryStatus: 'platform_accepted',
         deliveryReceiptKind: 'platform_accepted',
         sentMessageId: outcome.processQueryKey,
@@ -1040,7 +1100,7 @@ export class CloudScheduleService {
     }
     if (outcome.kind === 'uncertain') {
       const uncertain: CloudScheduleOccurrenceRecord = {
-        ...occurrence,
+        ...sending,
         deliveryStatus: 'uncertain',
         reason: outcome.error,
         updatedAt: settledAt,
@@ -1050,7 +1110,7 @@ export class CloudScheduleService {
       return uncertain
     }
     const failed: CloudScheduleOccurrenceRecord = {
-      ...occurrence,
+      ...sending,
       deliveryStatus: 'failed',
       reason: outcome.error,
       updatedAt: settledAt,
@@ -1087,6 +1147,7 @@ export class CloudScheduleService {
       deliveryChannel: schedule.recipient.channel,
       deliveryReceiptKind: 'none',
       sentMessageId: null,
+      sendStartedAt: null,
       recipientConfirmedAt: null,
       resultText: null,
       reason,
