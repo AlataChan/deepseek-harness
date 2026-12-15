@@ -20,6 +20,13 @@ import type { IngressDeploymentRouteStore, IngressGenerationSnapshot } from './i
 import type { BoundFeishuGroupRoute } from './cloud-deployment-store.ts'
 import { isFeishuTopicReset, samePublishedFeishuConversation, type PublishedConversationTurn } from './published-conversation.ts'
 import { sanitizeOutboundText } from './feishu-normalizer.ts'
+import {
+  buildAttachmentChunks,
+  inboundAttachmentLimitsSchema,
+  type InboundAttachmentLimits,
+  type InboundAttachmentLimitsInput,
+  type StagedAttachmentRef,
+} from './inbound-attachments.ts'
 
 /** Expected denial when a callback no longer has an active authorization binding. */
 export class OperatorBindingUnavailableError extends Error {}
@@ -30,6 +37,7 @@ const MAX_CORRELATION_ATTEMPTS = 8
 /** IPC methods the ingress uses. Route and send checks are present on the production client. */
 export interface TenantDeliveryClient {
   submitDelivery: TenantIpcClient['submitDelivery']
+  stageAttachmentChunk?: TenantIpcClient['stageAttachmentChunk']
   getDelivery: TenantIpcClient['getDelivery']
   cancelDelivery: TenantIpcClient['cancelDelivery']
   routeCommand?: TenantIpcClient['routeCommand']
@@ -168,6 +176,16 @@ export const ingressConfigSchema = z.object({
 /** Deployment-resolved ingress limits. */
 export type IngressConfig = z.infer<typeof ingressConfigSchema>
 
+/** Bounded raw attachment downloader invoked by ingress before chunk transfer to tenant runtime. */
+export interface IngressAttachmentDownloader {
+  downloadMessageResource(request: {
+    readonly messageId: string
+    readonly resourceKey: string
+    readonly resourceType: 'file' | 'image'
+    readonly maxBytes: number
+  }): Promise<{ readonly bytes: Buffer; readonly contentType: string | null }>
+}
+
 /** Final public assistant text sender; implementations must not include raw tool or reasoning events. */
 export interface ImReplySender {
   /**
@@ -192,6 +210,8 @@ export class IngressService implements IngressDurableAcceptor {
   private deploymentRouteStore: IngressDeploymentRouteStore | undefined
   private tenantDefaultOperators: Readonly<Record<string, string>> = {}
   private managedDingTalkBinding: OperatorBindingRecord | undefined
+  private attachmentDownloader: IngressAttachmentDownloader | undefined
+  private attachmentLimits: InboundAttachmentLimits = inboundAttachmentLimitsSchema.parse({})
 
   /**
    * @param config - Validated deployment limits.
@@ -254,6 +274,22 @@ export class IngressService implements IngressDurableAcceptor {
    */
   attachManagedDingTalkBinding(binding: OperatorBindingRecord): void {
     this.managedDingTalkBinding = binding
+  }
+
+  /**
+   * Attach a bounded platform resource downloader for inbound attachments transferred over IPC chunks.
+   *
+   * @param downloader - Platform resource downloader (e.g., `FeishuTransport`).
+   * @param limits - Optional validated attachment size and chunk limits.
+   */
+  attachAttachmentDownloader(
+    downloader: IngressAttachmentDownloader | undefined,
+    limits?: InboundAttachmentLimitsInput,
+  ): void {
+    this.attachmentDownloader = downloader
+    if (limits !== undefined) {
+      this.attachmentLimits = inboundAttachmentLimitsSchema.parse(limits)
+    }
   }
 
   /**
@@ -404,6 +440,7 @@ export class IngressService implements IngressDurableAcceptor {
         deliveryKey: key, operatorId: binding.operatorId, targetTenantId: binding.targetTenantId, prompt,
         ...(event.replyRoute ? { replyRoute: event.replyRoute } : {}),
         ...(event.replyToMessageId !== undefined ? { replyToMessageId: event.replyToMessageId } : {}),
+        ...(event.attachments !== undefined && event.attachments.length > 0 ? { attachments: event.attachments } : {}),
       })
       if (event.chatType !== 'p2p' && groupDecision !== 'admit') {
         await this.ingressStorage.updateDeliveryStatus(key, 'failed')
@@ -494,6 +531,7 @@ export class IngressService implements IngressDurableAcceptor {
                   ? await this.deploymentRouteStore.trackInFlightDelivery(record.targetTenantId, record.deliveryKey)
                   : undefined
                 const conversation = await this.publishedConversationFields(record, pinnedRoute, groupAudience)
+                const stagedAttachments = await this.stageDeliveryAttachments(record, client)
                 await this.ingressStorage.updateDeliveryStatus(record.deliveryKey, 'in_flight')
                 const accepted = await client.submitDelivery({
                   deliveryKey: record.deliveryKey, requestId: record.requestId, operatorId: record.operatorId,
@@ -503,6 +541,7 @@ export class IngressService implements IngressDurableAcceptor {
                   ...(groupAudience !== undefined ? { groupAudience } : {}),
                   ...(pinnedRoute !== undefined ? { deploymentGeneration: pinnedRoute.generation } : {}),
                   ...(requesterDmChatId !== undefined ? { requesterDmChatId } : {}),
+                  ...(stagedAttachments !== undefined && stagedAttachments.length > 0 ? { attachments: stagedAttachments } : {}),
                 })
                 await this.ingressStorage.updateDeliveryStatus(record.deliveryKey, 'in_flight', accepted.sessionId)
               }
@@ -524,6 +563,7 @@ export class IngressService implements IngressDurableAcceptor {
                 const pinnedRoute = this.deploymentRouteStore?.getTenantState(record.targetTenantId) !== undefined
                   ? await this.deploymentRouteStore.trackInFlightDelivery(record.targetTenantId, record.deliveryKey)
                   : undefined
+                const stagedAttachments = await this.stageDeliveryAttachments(currentRecord, client)
                 const accepted = await client.submitDelivery({
                   deliveryKey: record.deliveryKey, requestId: record.requestId, operatorId: record.operatorId,
                   prompt: record.prompt, sessionId: record.sessionId,
@@ -532,6 +572,7 @@ export class IngressService implements IngressDurableAcceptor {
                   ...(groupAudience !== undefined ? { groupAudience } : {}),
                   ...(pinnedRoute !== undefined ? { deploymentGeneration: pinnedRoute.generation } : {}),
                   ...(requesterDmChatId !== undefined ? { requesterDmChatId } : {}),
+                  ...(stagedAttachments !== undefined && stagedAttachments.length > 0 ? { attachments: stagedAttachments } : {}),
                 })
                 await this.ingressStorage.updateDeliveryStatus(record.deliveryKey, 'in_flight', accepted.sessionId)
                 delivery = await client.getDelivery(record.deliveryKey)
@@ -954,6 +995,52 @@ export class IngressService implements IngressDurableAcceptor {
       const latest = this.ingressStorage.getDelivery(record.deliveryKey) ?? committed
       await this.sendGroupNotice(latest)
     }
+  }
+
+  private async stageDeliveryAttachments(
+    record: IngressDeliveryRecord,
+    client: TenantDeliveryClient,
+  ): Promise<readonly StagedAttachmentRef[] | undefined> {
+    const items = record.attachments
+    if (!items || items.length === 0) return undefined
+    if (!this.attachmentDownloader || !client.stageAttachmentChunk) {
+      throw new Error('Inbound attachments require a configured attachment downloader and tenant chunk staging support')
+    }
+    if (items.length > this.attachmentLimits.maxAttachmentsPerMessage) {
+      throw new Error(`Delivery exceeds maxAttachmentsPerMessage (${this.attachmentLimits.maxAttachmentsPerMessage})`)
+    }
+    const refs: StagedAttachmentRef[] = []
+    let cumulativeBytes = 0
+    for (const item of items) {
+      if (item.declaredBytes !== undefined && item.declaredBytes > this.attachmentLimits.maxAttachmentBytes) {
+        throw new Error(`Attachment '${item.fileName}' exceeds maxAttachmentBytes (${this.attachmentLimits.maxAttachmentBytes})`)
+      }
+      const downloaded = await this.attachmentDownloader.downloadMessageResource({
+        messageId: item.messageId,
+        resourceKey: item.resourceKey,
+        resourceType: item.resourceType,
+        maxBytes: this.attachmentLimits.maxAttachmentBytes,
+      })
+      cumulativeBytes += downloaded.bytes.byteLength
+      if (cumulativeBytes > this.attachmentLimits.maxTotalAttachmentBytes) {
+        throw new Error(`Delivery attachments exceed maxTotalAttachmentBytes (${this.attachmentLimits.maxTotalAttachmentBytes})`)
+      }
+      const { ref, chunks } = buildAttachmentChunks({
+        deliveryKey: record.deliveryKey,
+        attachmentId: item.attachmentId,
+        fileName: item.fileName,
+        declaredKind: item.declaredKind,
+        declaredMimeType: item.declaredMimeType,
+        rawBytes: downloaded.bytes,
+        maxChunkBytes: this.attachmentLimits.maxChunkBytes,
+        maxAttachmentBytes: this.attachmentLimits.maxAttachmentBytes,
+      })
+      for (const chunk of chunks) {
+        await client.stageAttachmentChunk(chunk)
+      }
+      refs.push(ref)
+    }
+    return refs
   }
 
   /**

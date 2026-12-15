@@ -7,6 +7,10 @@
 import { Buffer } from 'node:buffer'
 import { z } from 'zod'
 import {
+  classifyDeclaredAttachment,
+  type IncomingAttachmentMeta,
+} from './inbound-attachments.ts'
+import {
   parseFeishuAppId,
   parseFeishuTenantId,
   parseFeishuChatId,
@@ -54,6 +58,10 @@ export interface FeishuNormalizerOptions {
   readonly maxFutureSkewMs?: number | undefined
   /** Fixed timestamp reference for deterministic age calculation in tests. */
   readonly referenceTimeMs?: number | undefined
+  /** Allow bounded Feishu `file` and `image` messages after validating declared type at ingress. Defaults to false. */
+  readonly allowAttachments?: boolean | undefined
+  /** Maximum declared attachment size in bytes accepted at ingress when `allowAttachments` is true. */
+  readonly maxAttachmentBytes?: number | undefined
 }
 
 const rawFeishuSenderIdSchema = z.object({
@@ -81,7 +89,7 @@ const rawFeishuMessageSchema = z.object({
     key: z.string(),
     name: z.string().optional(),
     id: rawFeishuSenderIdSchema.optional(),
-  }).passthrough()).optional(),
+  }).loose()).optional(),
 })
 
 const rawFeishuHeaderSchema = z.object({
@@ -214,26 +222,80 @@ export function normalizeFeishuMessage(
   }
   const chatType: 'p2p' | 'group' = message.chat_type === 'group' ? 'group' : 'p2p'
 
-  // 5. Message type check (text only)
-  if (message.message_type !== 'text') {
+  // 5. Message type check (text by default; bounded file/image when allowAttachments is enabled)
+  let text = ''
+  let attachments: IncomingAttachmentMeta[] | undefined
+  if (message.message_type === 'text') {
+    try {
+      const parsedContent = JSON.parse(message.content) as Record<string, unknown>
+      if (typeof parsedContent.text !== 'string') {
+        throw new Error('Missing text property in content JSON')
+      }
+      text = parsedContent.text
+    } catch (err) {
+      throw new FeishuNormalizerError(
+        'MALFORMED_PAYLOAD',
+        `Failed to parse message text JSON: ${err instanceof Error ? err.message : String(err)}`,
+      )
+    }
+  } else if (options.allowAttachments === true && (message.message_type === 'file' || message.message_type === 'image')) {
+    let parsedContent: Record<string, unknown>
+    try {
+      const parsed: unknown = JSON.parse(message.content)
+      if (typeof parsed !== 'object' || parsed === null) throw new Error('Expected JSON object')
+      parsedContent = parsed as Record<string, unknown>
+    } catch (err) {
+      throw new FeishuNormalizerError(
+        'MALFORMED_PAYLOAD',
+        `Failed to parse ${message.message_type} content JSON: ${err instanceof Error ? err.message : String(err)}`,
+      )
+    }
+    const resourceType = message.message_type === 'image' ? 'image' : 'file'
+    const resourceKey = resourceType === 'image'
+      ? (typeof parsedContent.image_key === 'string' ? parsedContent.image_key.trim() : '')
+      : (typeof parsedContent.file_key === 'string' ? parsedContent.file_key.trim() : '')
+    if (!resourceKey) {
+      throw new FeishuNormalizerError('MALFORMED_PAYLOAD', `Missing ${resourceType}_key in Feishu attachment payload`)
+    }
+    const rawFileName = resourceType === 'image'
+      ? (typeof parsedContent.file_name === 'string' && parsedContent.file_name.trim() !== '' ? parsedContent.file_name : `${resourceKey}.png`)
+      : (typeof parsedContent.file_name === 'string' ? parsedContent.file_name : '')
+    const rawMimeType = typeof parsedContent.mime_type === 'string' ? parsedContent.mime_type : undefined
+    const declaredBytes = typeof parsedContent.file_size === 'number' && Number.isInteger(parsedContent.file_size) && parsedContent.file_size >= 0
+      ? parsedContent.file_size
+      : undefined
+    const maxAttachBytes = options.maxAttachmentBytes ?? 5 * 1024 * 1024
+    if (declaredBytes !== undefined && declaredBytes > maxAttachBytes) {
+      throw new FeishuNormalizerError(
+        'MESSAGE_OVERSIZED',
+        `Declared attachment size ${declaredBytes} exceeds limit ${maxAttachBytes} bytes`,
+      )
+    }
+    const classified = classifyDeclaredAttachment({
+      fileName: rawFileName,
+      ...(rawMimeType !== undefined ? { mimeType: rawMimeType } : {}),
+      resourceType,
+    })
+    if (!classified.ok) {
+      throw new FeishuNormalizerError('UNSUPPORTED_FORMAT', classified.reason)
+    }
+    attachments = [{
+      attachmentId: `${message.message_id}:${resourceKey}`,
+      resourceType,
+      resourceKey,
+      messageId: message.message_id,
+      fileName: classified.fileName,
+      declaredKind: classified.declaredKind,
+      declaredMimeType: classified.declaredMimeType,
+      ...(declaredBytes !== undefined ? { declaredBytes } : {}),
+    }]
+    text = typeof parsedContent.caption === 'string' && parsedContent.caption.trim() !== ''
+      ? parsedContent.caption.trim()
+      : `请分析我上传的附件：${classified.fileName}`
+  } else {
     throw new FeishuNormalizerError(
       'UNSUPPORTED_FORMAT',
       `Unsupported message format '${message.message_type}'`,
-    )
-  }
-
-  // 6. Content parsing
-  let text = ''
-  try {
-    const parsedContent = JSON.parse(message.content) as Record<string, unknown>
-    if (typeof parsedContent.text !== 'string') {
-      throw new Error('Missing text property in content JSON')
-    }
-    text = parsedContent.text
-  } catch (err) {
-    throw new FeishuNormalizerError(
-      'MALFORMED_PAYLOAD',
-      `Failed to parse message text JSON: ${err instanceof Error ? err.message : String(err)}`,
     )
   }
 
@@ -287,6 +349,7 @@ export function normalizeFeishuMessage(
     chatType,
     text,
     ...(typeof message.parent_id === 'string' && message.parent_id !== '' ? { replyToMessageId: message.parent_id } : {}),
+    ...(attachments !== undefined && attachments.length > 0 ? { attachments } : {}),
     ...(message.mentions !== undefined && message.mentions.length > 0 ? { mentions: message.mentions.flatMap((mention) => {
       const openId = mention.id?.open_id?.trim()
       return [{

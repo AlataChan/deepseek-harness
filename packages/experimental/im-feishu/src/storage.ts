@@ -13,6 +13,7 @@ import type { FeishuSenderIds } from './delivery-identity.ts'
 import { parseIngressDeliveryKey } from './delivery-identity.ts'
 import { identifierFamilies } from './person-identity.ts'
 import { mintImSessionRequestId } from './source.ts'
+import { incomingAttachmentMetaSchema, type IncomingAttachmentMeta } from './inbound-attachments.ts'
 
 /** Format schema version for Feishu IM ingress and tenant receipt storage domains. */
 export const IM_SCHEMA_VERSION = 1
@@ -74,6 +75,8 @@ export const ingressDeliverySchema = z.object({
   replyRoute: imReplyRouteSchema.nullable().default(null),
   /** Platform message this delivery quotes. Omitted on rows written before quote replies were stored. */
   replyToMessageId: z.string().min(1).optional(),
+  /** Optional bounded inbound attachment metadata declared on this message. */
+  attachments: z.array(incomingAttachmentMetaSchema).optional(),
   /** Delivery keys chosen on first dispatch for deterministic retry and recovery. */
   publishedConversation: z.object({
     generation: z.number().int().nonnegative(),
@@ -431,6 +434,7 @@ export class IngressStorage {
     readonly prompt: string
     readonly replyRoute?: z.infer<typeof imReplyRouteSchema>
     readonly replyToMessageId?: string
+    readonly attachments?: readonly IncomingAttachmentMeta[]
   }): Promise<IngressDeliveryRecord> {
     const inFlight = this.inFlightDeliveries.get(params.deliveryKey)
     if (inFlight) {
@@ -452,6 +456,7 @@ export class IngressStorage {
     readonly prompt: string
     readonly replyRoute?: z.infer<typeof imReplyRouteSchema>
     readonly replyToMessageId?: string
+    readonly attachments?: readonly IncomingAttachmentMeta[]
   }): Promise<IngressDeliveryRecord> {
     const existing = this.deliveriesTable.get(params.deliveryKey)
     const now = new Date().toISOString()
@@ -479,6 +484,7 @@ export class IngressStorage {
       prompt: params.prompt,
       replyRoute: params.replyRoute ?? null,
       ...(params.replyToMessageId !== undefined ? { replyToMessageId: params.replyToMessageId } : {}),
+      ...(params.attachments !== undefined && params.attachments.length > 0 ? { attachments: [...params.attachments] } : {}),
       status: 'received',
       receivedAt: now,
       updatedAt: now,

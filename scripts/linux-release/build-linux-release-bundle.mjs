@@ -86,6 +86,7 @@ async function main() {
     join(REPO_ROOT, 'packages/experimental/im-feishu/lib/index.js'),
     join(REPO_ROOT, 'packages/experimental/im-feishu/lib/runtime-plugin.js'),
     join(REPO_ROOT, 'packages/experimental/im-feishu/lib/ingress-plugin.js'),
+    join(REPO_ROOT, 'packages/experimental/im-feishu/lib/attachment-parser-worker.js'),
     join(REPO_ROOT, 'apps/cli/lib/bin.js'),
   ]
   const missingBuilt = requiredBuilt.filter(file => !existsSync(file))
@@ -115,6 +116,7 @@ async function main() {
 
     await fs.access(join(releaseDir, 'node_modules/@deepseek-ai/dsh-experimental-im-feishu/lib/admin-register.js'))
     await fs.access(join(releaseDir, 'node_modules/@deepseek-ai/dsh-experimental-im-feishu/lib/store-recovery.js'))
+    await fs.access(join(releaseDir, 'node_modules/@deepseek-ai/dsh-experimental-im-feishu/lib/attachment-parser-worker.js'))
 
     // 2. Compile matching Linux native binaries inside the pinned Linux image.
     const priorBundle = optionalStringFlag(flags, 'reuse-signed-platform')

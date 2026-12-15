@@ -67,6 +67,10 @@ The Participant Room Host uses the optional `ctx.imParticipantRoom` port when th
 | `CloudInspectResult` | Redacted Linux resident service snapshot with revisions, bound routes, challenges, and audit entries |
 | `CloudGroupBindingBeginResult` | Short-lived single-use guided Feishu group binding challenge and copyable code |
 | `CloudGroupBindingConfirmResult` | Confirmed Feishu group route record and settled challenge status |
+| `CloudAuthorizedTaskClient` | Authorized cloud task progress, parsed attachment statuses, source citations, and accessible immutable artifacts |
+| `CloudContinuationReferenceClient` | Digest-verified local import metadata tying a downloaded cloud artifact version back to its cloud task and revision |
+| `CloudProjectPublicationRecordClient` | Durable private-to-group publication request with exact payload binding digest, designated approvers, and reconciliation state |
+| `ProjectPublicationBrokerContextClient` | Enrolled-member endpoint trust and `dsh-dev.*` token bundle prepared for non-host native publication confirmation |
 
 <a id="model-experience"></a>
 ## Model Experience
@@ -83,6 +87,7 @@ None from settings operations; the IM delivery service and selected Agent preset
 
 - This is a single-user desktop connection, not the Linux systemd multi-tenant deployment. Guided pairing captures the exact platform IDs locally without guessing display names or requesting extra contact scopes, while manual setup remains available for managed or scripted setups. The first desktop integration supports one authorized private-chat/user tuple per channel. Local desktop settings cannot detect every external resident listener connected under the same App ID. The generic card registry uses the same Feishu connection; optional question features register their own consumers without changing free-text routing. Existing tool approval policy still applies. Real Feishu/DingTalk app permissions, subscriptions and end-to-end private-message round trips require an authorized live test application; keyless normalizer, transport, RPC, and WebKit fixture tests do not establish live platform qualification.
 - Managed organizations can require the hardware-backed SSH workflow in Advanced settings. Native administrator operations require an isolated macOS broker. An ordinary member device can join, submit and view authorized results without an administrator session.
+- Cloud release review supports per-file `groupReadablePaths` selection and opt-in `enableProjectMaterialTools`. Ordinary enrolled devices inspect authorized tasks, pull SHA-256-verified deliverables atomically into a local folder for continuation without static Team Room configuration, and submit private-to-group publication requests. Designated non-host project managers approve, reject, or reconcile uncertain publications through the separate Tauri `admin_broker_confirm_project_publication` native confirmation path using only their enrolled member device token (`dsh-dev.*`), never opening a host-admin SSH session.
 
 <a id="dev-note"></a>
 ### Dev Note

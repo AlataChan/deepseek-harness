@@ -5,6 +5,9 @@
  */
 import { confineTaskPath, type PinnedTaskPaths } from './project-publication.ts'
 import { TaskAdmissionError } from './person-identity.ts'
+import { PROJECT_MATERIAL_TOOLS } from './project-material.ts'
+
+export { PROJECT_MATERIAL_TOOLS } from './project-material.ts'
 
 const WRITE_TOOLS = new Set(['write', 'edit'])
 const FILE_TOOLS = new Set(['read', 'write', 'edit'])
@@ -95,6 +98,11 @@ export async function decideTaskTool(
     // Only private assistant and team Lead sessions may ask the authorized requester a clarifying question.
     if (name === 'ask_user_question' && role !== 'team-seat') return { kind: 'allow' }
     if (role === 'private' && (name === 'web_search' || name === 'web_fetch')) {
+      return allowedOptionalTools?.has(name) === true
+        ? { kind: 'allow' }
+        : { kind: 'deny', reason: PILOT_DENIAL }
+    }
+    if ((PROJECT_MATERIAL_TOOLS as readonly string[]).includes(name)) {
       return allowedOptionalTools?.has(name) === true
         ? { kind: 'allow' }
         : { kind: 'deny', reason: PILOT_DENIAL }

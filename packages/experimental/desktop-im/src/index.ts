@@ -37,6 +37,10 @@ import type {
   CloudActivateInput,
   CloudActivateResult,
   CloudAdminChallengeBeginResult,
+  CloudArtifactImportInput,
+  CloudArtifactImportResult,
+  CloudArtifactVersionClient,
+  CloudAuthorizedTaskClient,
   CloudCapabilityStatusClient,
   CloudFirstAdminBeginInput,
   CloudFirstAdminBeginResult,
@@ -54,6 +58,10 @@ import type {
   CloudPreflightInput,
   CloudPreflightResult,
   CloudProbeResult,
+  CloudProjectPublicationBrokerContext,
+  CloudProjectPublicationRecordClient,
+  CloudProjectPublicationRequestInput,
+  CloudProjectPublicationStateClient,
   CloudPublicationInboxResult,
   CloudPublicationRequestClient,
   CloudPublicationRequestSubmitInput,
@@ -101,7 +109,12 @@ export type {
   CloudActivateInput,
   CloudActivateResult,
   CloudAdminChallengeBeginResult,
+  CloudArtifactImportInput,
+  CloudArtifactImportResult,
+  CloudArtifactVersionClient,
+  CloudAuthorizedTaskClient,
   CloudCapabilityStatusClient,
+  CloudContinuationReferenceClient,
   CloudFirstAdminBeginInput,
   CloudFirstAdminBeginResult,
   CloudGroupBindingBeginInput,
@@ -116,6 +129,10 @@ export type {
   CloudOrgConnectionSummary,
   CloudPreflightInput,
   CloudPreflightResult,
+  CloudProjectPublicationBrokerContext,
+  CloudProjectPublicationRecordClient,
+  CloudProjectPublicationRequestInput,
+  CloudProjectPublicationStateClient,
   CloudPublicationInboxResult,
   CloudPublicationRequestClient,
   CloudPublicationRequestSubmitInput,
@@ -1062,6 +1079,117 @@ export default class DesktopIm extends TypertRemoteService {
   async getCloudCapabilityStatus(): Promise<CloudCapabilityStatusClient | null> {
     await this.ensureReady()
     return this.cloudPublishStore.getCapabilityStatus()
+  }
+
+  /**
+   * List authorized cloud tasks for the enrolled organization device.
+   * @param filter - Optional project code filter.
+   * @returns Authorized task progress, attachments, and deliverables.
+   */
+  @Remote
+  async listCloudTasks(filter?: { readonly projectCode?: string | undefined }): Promise<readonly CloudAuthorizedTaskClient[]> {
+    await this.ensureReady()
+    return this.cloudPublishStore.listCloudTasks(filter)
+  }
+
+  /**
+   * Fetch live progress, attachments, and deliverables for one authorized cloud task.
+   * @param taskId - Cloud task identifier.
+   * @returns Authorized task details.
+   */
+  @Remote
+  async getCloudTask(taskId: string): Promise<CloudAuthorizedTaskClient> {
+    await this.ensureReady()
+    return this.cloudPublishStore.getCloudTask(taskId)
+  }
+
+  /**
+   * List immutable versioned artifacts visible to the enrolled organization device.
+   * @param filter - Optional task or project code filter.
+   * @returns Authorized artifact versions.
+   */
+  @Remote
+  async listCloudArtifacts(filter?: {
+    readonly taskId?: string | undefined
+    readonly projectCode?: string | undefined
+  }): Promise<readonly CloudArtifactVersionClient[]> {
+    await this.ensureReady()
+    return this.cloudPublishStore.listCloudArtifacts(filter)
+  }
+
+  /**
+   * Download and atomically import a digest-verified cloud artifact into a user-owned local folder
+   * for local Desktop continuation (never pushes edits back to Linux).
+   * @param input - Artifact UUID, destination directory, optional filename, and collision policy.
+   * @returns Verified local path, digest, chunk count, and continuation reference.
+   */
+  @Remote
+  async importCloudArtifact(input: CloudArtifactImportInput): Promise<CloudArtifactImportResult> {
+    await this.ensureReady()
+    return this.cloudPublishStore.importCloudArtifact(input)
+  }
+
+  /**
+   * Submit a project-owner private-to-group publication request pinned to exact task, revision,
+   * material digest or immutable artifact version, and bound group destination.
+   * @param input - Task ID, destination chat ID, payload kind, and text or artifact coordinates.
+   * @returns Durable publication record and idempotency flag.
+   */
+  @Remote
+  async requestCloudProjectPublication(input: CloudProjectPublicationRequestInput): Promise<{
+    readonly record: CloudProjectPublicationRecordClient
+    readonly idempotentReplay: boolean
+  }> {
+    await this.ensureReady()
+    return this.cloudPublishStore.requestCloudProjectPublication(input)
+  }
+
+  /**
+   * List durable project-owner publication records visible to the enrolled member (separate from host-admin inbox).
+   * @param filter - Optional project code or lifecycle state filter.
+   * @returns Durable project publication records.
+   */
+  @Remote
+  async listCloudProjectPublications(filter?: {
+    readonly projectCode?: string | undefined
+    readonly state?: CloudProjectPublicationStateClient | undefined
+  }): Promise<readonly CloudProjectPublicationRecordClient[]> {
+    await this.ensureReady()
+    return this.cloudPublishStore.listCloudProjectPublications(filter)
+  }
+
+  /**
+   * Look up a single durable project-owner publication record by UUID.
+   * @param publicationId - Project publication UUID.
+   * @returns Durable publication record with viewer role.
+   */
+  @Remote
+  async getCloudProjectPublication(publicationId: string): Promise<CloudProjectPublicationRecordClient> {
+    await this.ensureReady()
+    return this.cloudPublishStore.getCloudProjectPublication(publicationId)
+  }
+
+  /**
+   * Dispatch an approved project-owner publication to its bound group after live pre-send checks.
+   * @param publicationId - Project publication UUID.
+   * @returns Updated durable publication record.
+   */
+  @Remote
+  async dispatchCloudProjectPublication(publicationId: string): Promise<{ readonly record: CloudProjectPublicationRecordClient }> {
+    await this.ensureReady()
+    return this.cloudPublishStore.dispatchCloudProjectPublication(publicationId)
+  }
+
+  /**
+   * Prepare pinned TLS and enrolled-device broker context for a designated non-host manager to
+   * confirm a project publication decision or uncertain-delivery reconciliation natively.
+   * @param publicationId - Project publication UUID.
+   * @returns Live publication record plus pinned TLS trust anchor and enrolled member device token.
+   */
+  @Remote
+  async prepareCloudProjectPublicationBroker(publicationId: string): Promise<CloudProjectPublicationBrokerContext> {
+    await this.ensureReady()
+    return this.cloudPublishStore.prepareCloudProjectPublicationBroker(publicationId)
   }
 
   /** Register a generic card kind on the existing Feishu connection.

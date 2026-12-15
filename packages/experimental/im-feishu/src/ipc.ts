@@ -32,6 +32,12 @@ import {
 import { groupMembershipObservationSchema, type GroupMembershipObservation } from './group-audience.ts'
 import { dispatchTargetSchema } from './dispatch-target.ts'
 import { identifierFamilies } from './person-identity.ts'
+import {
+  stageAttachmentChunkInputSchema,
+  stagedAttachmentRefSchema,
+  type StageAttachmentChunkInput,
+  type StagedAttachmentRef,
+} from './inbound-attachments.ts'
 
 
 /** Format protocol version for Unix domain socket IPC framing. */
@@ -170,6 +176,8 @@ export const submitDeliveryRequestSchema = z.object({
   requesterDmChatId: z.string().min(1).optional(),
   /** Earlier public replies in the same group thread or verified replies to the same DM. */
   conversationHistory: z.array(publishedConversationTurnSchema).readonly().optional(),
+  /** Bounded raw attachments already transferred via `stage_attachment_chunk` for this delivery. */
+  attachments: z.array(stagedAttachmentRefSchema).readonly().optional(),
 }).strict()
 /** Validated durable delivery admission request. */
 export type SubmitDeliveryRequest = z.infer<typeof submitDeliveryRequestSchema>
@@ -333,12 +341,21 @@ export const participantVerificationChallengeRequestSchema = z.object({
 /** Participant verification challenge consumption request sent over tenant IPC. */
 export type ParticipantVerificationChallengeRequest = z.infer<typeof participantVerificationChallengeRequestSchema>
 
+/** Bounded inbound attachment chunk transfer from ingress to the confined tenant runtime. */
+export const stageAttachmentChunkRequestSchema = stageAttachmentChunkInputSchema.extend({
+  id: z.string().min(1),
+  type: z.literal('stage_attachment_chunk'),
+}).strict()
+/** Bounded attachment chunk IPC request. */
+export type StageAttachmentChunkRequest = z.infer<typeof stageAttachmentChunkRequestSchema>
+
 /**
  * Discriminated union schema validating any incoming client request message.
  */
 export const ipcClientMessageSchema = z.discriminatedUnion('type', [
   initRequestSchema,
   submitDeliveryRequestSchema,
+  stageAttachmentChunkRequestSchema,
   getDeliveryRequestSchema,
   cancelDeliveryRequestSchema,
   getApprovalContextRequestSchema,
@@ -587,12 +604,25 @@ export const participantVerificationChallengeResponseSchema = z.object({
 /** Acknowledgement of a participant verification challenge attempt. */
 export type ParticipantVerificationChallengeResponse = z.infer<typeof participantVerificationChallengeResponseSchema>
 
+/** Acknowledgement for one bounded inbound attachment chunk staged in the tenant runtime. */
+export const stageAttachmentChunkResponseSchema = z.object({
+  id: z.string().min(1),
+  type: z.literal('stage_attachment_chunk_ack'),
+  attachmentId: z.string().min(1),
+  complete: z.boolean(),
+  receivedBytes: z.number().int().nonnegative(),
+  sha256: z.string().min(1),
+}).strict()
+/** Acknowledgement of a staged attachment chunk. */
+export type StageAttachmentChunkResponse = z.infer<typeof stageAttachmentChunkResponseSchema>
+
 /**
  * Discriminated union schema validating any incoming server response message.
  */
 export const ipcServerMessageSchema = z.discriminatedUnion('type', [
   initResponseSchema,
   submitDeliveryResponseSchema,
+  stageAttachmentChunkResponseSchema,
   getDeliveryResponseSchema,
   cancelDeliveryResponseSchema,
   getApprovalContextResponseSchema,
@@ -881,6 +911,8 @@ function ipcRequestError(code: string, message: string, requestType: string | un
 export interface TenantRuntimeIpcHandler {
   /** Handle an incoming prompt delivery. */
   handleSubmitDelivery(request: SubmitDeliveryRequest): Promise<SubmitDeliveryResponse>
+  /** Accept one bounded raw attachment chunk staged before `submit_delivery`. */
+  handleStageAttachmentChunk?(request: StageAttachmentChunkRequest): Promise<StageAttachmentChunkResponse>
   /** Run an owner refresh or revocation without opening a session. */
   handleRouteCommand(request: RouteCommandRequest): Promise<RouteCommandResponse>
   /** Revalidate the grant and audience before a result is sent. */
@@ -1245,6 +1277,12 @@ export class TenantIpcSession {
         switch (msg.type) {
           case 'submit_delivery':
             reply = await withTimeout(this.handler.handleSubmitDelivery(msg), this.operationTimeoutMs, timeoutErr)
+            break
+          case 'stage_attachment_chunk':
+            if (!this.handler.handleStageAttachmentChunk) {
+              throw new Error('Attachment staging is not configured on this tenant runtime')
+            }
+            reply = await withTimeout(this.handler.handleStageAttachmentChunk(msg), this.operationTimeoutMs, timeoutErr)
             break
           case 'route_command':
             reply = await withTimeout(this.handler.handleRouteCommand(msg), this.operationTimeoutMs, timeoutErr)
@@ -1967,6 +2005,7 @@ export class TenantIpcClient {
       readonly deploymentGeneration?: number | undefined
       readonly requesterDmChatId?: string | undefined
       readonly conversationHistory?: readonly PublishedConversationTurn[] | undefined
+      readonly attachments?: readonly StagedAttachmentRef[] | undefined
     },
     timeoutMs?: number,
   ): Promise<SubmitDeliveryResponse> {
@@ -1985,8 +2024,24 @@ export class TenantIpcClient {
       ...(params.deploymentGeneration !== undefined ? { deploymentGeneration: params.deploymentGeneration } : {}),
       ...(params.requesterDmChatId !== undefined ? { requesterDmChatId: params.requesterDmChatId } : {}),
       ...(params.conversationHistory !== undefined ? { conversationHistory: params.conversationHistory } : {}),
+      ...(params.attachments !== undefined ? { attachments: params.attachments } : {}),
     }
     return this.sendRequest<SubmitDeliveryResponse>(req, 'submit_delivery_ack', timeoutMs)
+  }
+
+  /**
+   * Transfer one bounded raw inbound attachment chunk to the tenant runtime before submitting the delivery.
+   *
+   * @param params - Validated chunk transfer fields.
+   * @returns Acknowledgement indicating whether the attachment is complete.
+   */
+  stageAttachmentChunk(params: StageAttachmentChunkInput): Promise<StageAttachmentChunkResponse> {
+    const req: StageAttachmentChunkRequest = {
+      id: randomUUID(),
+      type: 'stage_attachment_chunk',
+      ...params,
+    }
+    return this.sendRequest<StageAttachmentChunkResponse>(req, 'stage_attachment_chunk_ack')
   }
 
   /**

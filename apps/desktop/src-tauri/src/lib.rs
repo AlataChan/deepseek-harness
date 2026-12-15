@@ -12,8 +12,9 @@ pub mod shell;
 pub use admin_broker::{
     AdminBroker, AdminBrokerApiRequestArgs, AdminBrokerApiResponse, AdminConfirmationSpec,
     AdminIsolationStatus, ExchangeAdminSessionArgs, ExchangeAdminSessionResult,
-    RedactedAdminSessionInfo, SshHostKeyProbeResult, SshInstallArgs, SshInstallResult,
-    SshVerifyChallengeArgs, SshVerifyChallengeResult, TrustSshHostKeyArgs,
+    ProjectPublicationBrokerArgs, ProjectPublicationConfirmationSpec, RedactedAdminSessionInfo,
+    SshHostKeyProbeResult, SshInstallArgs, SshInstallResult, SshVerifyChallengeArgs,
+    SshVerifyChallengeResult, TrustSshHostKeyArgs,
 };
 pub use app::run;
 pub use bundle_cache::{asset_src, cache_bundle, BundleCacheRequest, CachedBundle};
@@ -207,6 +208,7 @@ mod spec_tests {
             "admin_broker_exchange_admin_session",
             "admin_broker_privileged_request",
             "admin_broker_admin_api",
+            "admin_broker_confirm_project_publication",
             "admin_broker_pick_bootstrap_identity",
             "admin_broker_discover_linux",
             "admin_broker_cloud_model",

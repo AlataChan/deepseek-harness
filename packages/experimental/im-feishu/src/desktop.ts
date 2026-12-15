@@ -116,6 +116,41 @@ export {
   type DisableEmployeeCapabilityResponse,
 } from './admin-client.ts'
 export {
+  artifactCollisionPolicySchema,
+  ArtifactImportError,
+  downloadAndImportCloudArtifact,
+  type ArtifactCollisionPolicy,
+  type CloudContinuationReference,
+  type ArtifactImportErrorCode,
+  type DownloadAndImportArtifactInput,
+} from './artifact-import.ts'
+export {
+  artifactKindSchema,
+  publicArtifactVersionViewSchema,
+  publicTaskAttachmentViewSchema,
+  type ArtifactKind,
+  type ArtifactDownloadChunkResult,
+  type PublicArtifactVersionView,
+  type PublicTaskAttachmentView,
+} from './cloud-artifact-store.ts'
+export {
+  cloudProjectPublicationRecordSchema,
+  projectPublicationStateSchema,
+  projectPublicationDenialCodeSchema,
+  type AuthorizedCloudTaskView,
+  type CloudProjectPublicationRecord,
+  type DecideProjectPublicationInput,
+  type ProjectPublicationDenialCode,
+  type ProjectPublicationState,
+  type ReconcileProjectPublicationInput,
+  type SubmitProjectPublicationInput,
+} from './cloud-project-publication.ts'
+export {
+  PROJECT_MATERIAL_SEARCH_TOOL,
+  SAVE_TASK_DELIVERABLE_TOOL,
+  PROJECT_MATERIAL_TOOLS,
+} from './project-material.ts'
+export {
   audienceCapabilityDiffSchema,
   publicationCapabilityDiffsSchema,
   computeAudienceDigest,

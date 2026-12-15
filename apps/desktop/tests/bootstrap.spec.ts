@@ -610,4 +610,41 @@ describe('bootDesktopClient', () => {
     await bootDesktopClient(options)
     await expect(bootDesktopClient(options)).rejects.toThrow(/one-shot/)
   })
+
+  it('installs confirmProjectPublication on __DSH_ADMIN_BROKER__ delegating to admin_broker_confirm_project_publication', async () => {
+    const { port, commands } = createMockPort({})
+    const root = document.createElement('div')
+    await bootDesktopClient({
+      port,
+      root,
+      extensionVersion: 'test',
+      loadBundle: async () => {},
+      createAppEntry: () => ({ run: async () => {} }),
+    })
+    const broker = (globalThis as Record<string, unknown>).__DSH_ADMIN_BROKER__ as {
+      confirmProjectPublication: (args: Record<string, unknown>) => Promise<unknown>
+    }
+    expect(typeof broker.confirmProjectPublication).toBe('function')
+    const req = {
+      endpointUrl: 'https://127.0.0.1:8444',
+      deviceToken: 'dsh-dev.bob',
+      path: '/v1/org/project-publications/decide',
+      body: { publicationId: '33333333-3333-4333-8333-333333333333', decision: 'approve' },
+      confirmation: {
+        action: 'approve_project_publication',
+        organizationName: 'Octopus NGO',
+        projectCode: 'proj-b',
+        publicationId: '33333333-3333-4333-8333-333333333333',
+        taskId: 'task-1',
+        revisionId: 'rev-1',
+        destinationChatId: 'oc_group_1',
+        payloadKind: 'text_summary',
+        bindingDigest: 'a'.repeat(64),
+        audienceSummary: 'Bound project group',
+      },
+    }
+    await broker.confirmProjectPublication(req)
+    const invoked = commands.find(c => c.cmd === 'admin_broker_confirm_project_publication')
+    expect(invoked?.args).toEqual({ args: req })
+  })
 })

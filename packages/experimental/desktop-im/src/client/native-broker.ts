@@ -106,6 +106,24 @@ export interface AdminConfirmationSpecClient {
   readonly audienceSummary: string
 }
 
+/** Exact confirmation binding for a designated non-host project manager deciding or reconciling a project publication. */
+export interface ProjectPublicationConfirmationSpecClient {
+  readonly action: 'approve_project_publication' | 'reject_project_publication' | 'reconcile_project_publication'
+  readonly organizationName: string
+  readonly projectCode: string
+  readonly publicationId: string
+  readonly taskId: string
+  readonly revisionId: string
+  readonly destinationChatId: string
+  readonly bindingDigest: string
+  readonly payloadKind: 'text_summary' | 'artifact_version'
+  readonly summarySha256?: string | undefined
+  readonly artifactId?: string | undefined
+  readonly artifactVersion?: number | undefined
+  readonly artifactSha256?: string | undefined
+  readonly audienceSummary: string
+}
+
 /** Structured response from a broker-executed HTTPS admin API request. */
 export const adminBrokerApiResponseSchema = z.object({
   statusCode: z.number().int().nonnegative(),
@@ -370,6 +388,15 @@ export interface NativeAdminBrokerClient {
     readonly path: string
     readonly body: Record<string, unknown>
   }): Promise<AdminBrokerApiResponseClient>
+  confirmProjectPublication(this: void, args: {
+    readonly endpointUrl: string
+    readonly caCertPem: string
+    readonly serverCertSha256: string
+    readonly deviceToken: string
+    readonly path: '/v1/org/project-publications/decide' | '/v1/org/project-publications/reconcile'
+    readonly body: Record<string, unknown>
+    readonly confirmation: ProjectPublicationConfirmationSpecClient
+  }): Promise<AdminBrokerApiResponseClient>
   sshInstall(this: void, args: {
     readonly host: string
     readonly port?: number | undefined
@@ -408,6 +435,7 @@ interface RawWindowAdminBroker {
   exchangeAdminSession(args: Record<string, unknown>): Promise<unknown>
   privilegedRequest(args: Record<string, unknown>): Promise<unknown>
   adminApiRequest(args: Record<string, unknown>): Promise<unknown>
+  confirmProjectPublication(args: Record<string, unknown>): Promise<unknown>
   sshInstall(args: Record<string, unknown>): Promise<unknown>
 }
 
@@ -560,6 +588,11 @@ export function createWindowNativeAdminBroker(): NativeAdminBrokerClient {
       const raw = getRawWindowBroker()
       if (!raw) throw unavailableError()
       return adminBrokerApiResponseSchema.parse(await raw.adminApiRequest(args))
+    },
+    confirmProjectPublication: async (args) => {
+      const raw = getRawWindowBroker()
+      if (!raw) throw unavailableError()
+      return adminBrokerApiResponseSchema.parse(await raw.confirmProjectPublication(args))
     },
     sshInstall: async (args) => {
       const raw = getRawWindowBroker()

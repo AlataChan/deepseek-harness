@@ -24,6 +24,7 @@ import {
 import { identifierFamilies, type VerifiedPerson } from './person-identity.ts'
 import {
   PRIVATE_PILOT_TOOLS,
+  PROJECT_MATERIAL_TOOLS,
   TEAM_LEAD_PILOT_TOOLS,
   TEAM_SEAT_PILOT_TOOLS,
 } from './task-tool-gate.ts'
@@ -859,9 +860,10 @@ export function resolveEffectiveSeatCapabilities(
     : input.role === 'team-lead'
       ? TEAM_LEAD_PILOT_TOOLS
       : PRIVATE_PILOT_TOOLS
+  const explicitAllowedCeiling: readonly string[] = [...ceiling, ...PROJECT_MATERIAL_TOOLS]
   const disallowed = new Set(input.seat.disallowedTools ?? [])
   const base = input.seat.requiredTools.length > 0
-    ? input.seat.requiredTools.filter(tool => ceiling.includes(tool))
+    ? input.seat.requiredTools.filter(tool => explicitAllowedCeiling.includes(tool))
     : [...ceiling]
   const baseTools = base.filter(tool => !disallowed.has(tool))
 
@@ -1152,10 +1154,10 @@ export function validateCloudReleaseManifest(
     }
 
     const roleCeiling: ReadonlySet<string> = manifest.sourceKind === 'employee'
-      ? new Set<string>(PRIVATE_PILOT_TOOLS)
+      ? new Set<string>([...PRIVATE_PILOT_TOOLS, ...PROJECT_MATERIAL_TOOLS])
       : seat.role === 'lead'
-        ? new Set<string>(TEAM_LEAD_PILOT_TOOLS)
-        : new Set<string>(TEAM_SEAT_PILOT_TOOLS)
+        ? new Set<string>([...TEAM_LEAD_PILOT_TOOLS, ...PROJECT_MATERIAL_TOOLS])
+        : new Set<string>([...TEAM_SEAT_PILOT_TOOLS, ...PROJECT_MATERIAL_TOOLS])
 
     for (const tool of seat.requiredTools) {
       const classified = classifyLocalOnlyCapability(tool)
@@ -1655,6 +1657,8 @@ export interface DeriveCloudReleaseInput {
   readonly desiredAudience?: Partial<CloudDesiredAudience> | undefined
   /** Explicit optional public web grants for single-employee releases (emits manifest v3 when any grant is enabled). */
   readonly webGrants?: CloudSeatWebGrants | undefined
+  /** Optional Phase B toggle granting bounded project-material search and deliverable saving tools to the lead seat. */
+  readonly enableProjectMaterialTools?: boolean | undefined
   /** Optional live Linux web provider readiness snapshot used during preflight validation. */
   readonly webReadiness?: CloudWebReadinessSnapshot | undefined
   /** Optional pre-verified immutable file payloads read prior to async network lookups. */
@@ -1837,6 +1841,11 @@ export async function deriveCloudReleaseFromLocalAuthoring(
         continue
       }
       if (!finalTools.includes(tool)) finalTools.push(tool)
+    }
+    if (input.enableProjectMaterialTools === true && params.role === 'lead') {
+      for (const tool of PROJECT_MATERIAL_TOOLS) {
+        if (!finalTools.includes(tool)) finalTools.push(tool)
+      }
     }
     // V1 interprets an empty required-tools array as the seat ceiling.
     const disallowedTools = finalTools.length === 0 && rawTools.length > 0

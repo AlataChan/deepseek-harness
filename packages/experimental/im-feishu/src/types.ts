@@ -9,6 +9,7 @@ import type { MentionRef } from './group-mention.ts'
 import type { Branded } from '@deepseek-ai/dsh-brand'
 import type { ToolCallId } from '@deepseek-ai/dsh-llm'
 import type { JsonValue } from '@deepseek-ai/dsh-util-values'
+import type { IncomingAttachmentMeta } from './inbound-attachments.ts'
 
 /** Branded identifier for a Feishu application ID. */
 export type FeishuAppId = Branded<'FeishuAppId'>
@@ -150,6 +151,8 @@ export interface IncomingImMessage {
   readonly replyToMessageId?: string
   /** Feishu mention metadata. Absent when the event names nobody. */
   readonly mentions?: readonly MentionRef[]
+  /** Optional bounded inbound attachment metadata declared by the messaging platform. */
+  readonly attachments?: readonly IncomingAttachmentMeta[]
 }
 
 /**

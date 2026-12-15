@@ -1,6 +1,6 @@
 /** Tenant process lifetime: durable sessions, receipt reconciliation and one explicit IPC transport. */
-import { mkdir } from 'node:fs/promises'
-import { join } from 'node:path'
+import { mkdir, realpath, writeFile } from 'node:fs/promises'
+import { isAbsolute, join, relative, sep } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { z } from 'zod'
 import type { Context } from '@deepseek-ai/cordis'
@@ -8,7 +8,7 @@ import { DomainFacility, type Domain } from '@deepseek-ai/dsh-storage-domain'
 import { SqliteStorageBackend } from '@deepseek-ai/dsh-storage-sqlite'
 import type {} from '@deepseek-ai/dsh-cmdline'
 import type {} from '@deepseek-ai/dsh-session-persistence'
-import type {} from '@deepseek-ai/dsh-tools'
+import { defineTool } from '@deepseek-ai/dsh-tools'
 import type {} from '@deepseek-ai/dsh-llm'
 import type {} from '@deepseek-ai/dsh-experimental-agent-flow/plugin'
 import {
@@ -30,9 +30,32 @@ import {
   decideTaskTool,
   OPTIONAL_WEB_TOOLS,
   PRIVATE_PILOT_TOOLS,
+  PROJECT_MATERIAL_TOOLS,
   TEAM_LEAD_PILOT_TOOLS,
   TEAM_SEAT_PILOT_TOOLS,
 } from './task-tool-gate.ts'
+import {
+  PROJECT_MATERIAL_SEARCH_TOOL,
+  SAVE_TASK_DELIVERABLE_TOOL,
+  hashPinnedSnapshotFile,
+  projectMaterialSearchArgsSchema,
+  searchPinnedProjectMaterial,
+} from './project-material.ts'
+import { confineTaskPath } from './project-publication.ts'
+import {
+  TenantAttachmentStagingArea,
+  inboundAttachmentLimitsSchema,
+} from './inbound-attachments.ts'
+import {
+  CloudArtifactStore,
+  artifactKindSchema,
+  cloudArtifactsDomainSpec,
+} from './cloud-artifact-store.ts'
+import {
+  CloudProjectPublicationService,
+  cloudProjectPublicationsDomainSpec,
+  type ProjectPublicationOutboundSender,
+} from './cloud-project-publication.ts'
 import {
   installResidentWebAdapter,
   inspectResidentWebReadiness,
@@ -150,6 +173,9 @@ declare module '@deepseek-ai/cordis' {
     imRuntime: TenantRuntimeService
     imRuntimeHandler?: TenantRuntimeIpcHandler
     imCloudDeployment?: CloudDeploymentStore
+    imCloudArtifacts?: CloudArtifactStore
+    imCloudProjectPublication?: CloudProjectPublicationService
+    imProjectPublicationSender?: ProjectPublicationOutboundSender
     imAdminTlsAddress?: { readonly host: string; readonly port: number }
   }
 }
@@ -278,6 +304,12 @@ export const runtimePluginConfigSchema = z.object({
     notificationPollIntervalMs: z.number().int().min(100).max(60_000).default(2_000),
     /** Optional path to a non-secret JSON file recording the last authenticated web search probe. */
     webSearchProbeStatusPath: z.string().min(1).optional(),
+    /** Optional explicit allowlist of model routes qualified to receive verified image attachments. */
+    qualifiedImageModelRoutes: z.array(cloudModelRouteSchema).optional(),
+    /** Optional validated byte, count, and timeout limits for Phase B inbound attachment parsing. */
+    attachmentLimits: inboundAttachmentLimitsSchema.optional(),
+    /** Optional approval lifetime in milliseconds for distinct Phase B project-owner publications. */
+    projectPublicationTtlMs: z.number().int().positive().max(86_400_000).optional(),
   }).strict().superRefine((admin, ctx) => {
     const policyFields = [
       admin.ingressRouteSocketRoot,
@@ -895,6 +927,51 @@ export async function apply(ctx: Context, rawConfig: RuntimePluginRawConfig): Pr
             pinned.allowedTools,
           )
           if (decision.kind === 'deny') return { kind: 'deny', reason: decision.reason }
+          // Record snapshot-relative source citations whenever a pinned task reads an approved snapshot file.
+          const artifactStore = runtime?.getCloudArtifactStore()
+          if (exec.name === 'read' && artifactStore !== undefined && typeof exec.arguments === 'object' && exec.arguments !== null) {
+            const rawArgs = exec.arguments as Record<string, unknown>
+            const candidatePath = typeof rawArgs.file_path === 'string'
+              ? rawArgs.file_path
+              : typeof rawArgs.path === 'string'
+                ? rawArgs.path
+                : typeof rawArgs.target_file === 'string'
+                  ? rawArgs.target_file
+                  : undefined
+            if (candidatePath !== undefined) {
+              const currentPinned = pinned
+              try {
+                const resolved = await confineTaskPath(
+                  {
+                    snapshotPath: currentPinned.snapshotPath,
+                    draftPath: currentPinned.draftPath,
+                    cwd: currentPinned.draftPath,
+                    readableSnapshotFiles: currentPinned.readableSnapshotFiles,
+                  },
+                  candidatePath,
+                  'read',
+                )
+                const canonicalSnap = await realpath(currentPinned.snapshotPath)
+                const rel = relative(canonicalSnap, resolved)
+                if (rel !== '' && !rel.startsWith(`..${sep}`) && rel !== '..' && !isAbsolute(rel)) {
+                  const cited = await hashPinnedSnapshotFile(
+                    {
+                      snapshotPath: currentPinned.snapshotPath,
+                      draftPath: currentPinned.draftPath,
+                      cwd: currentPinned.snapshotPath,
+                      readableSnapshotFiles: currentPinned.readableSnapshotFiles,
+                    },
+                    rel,
+                  )
+                  await artifactStore.recordTaskSourceCitations(currentPinned.taskId, [cited.relativePath], {
+                    [cited.relativePath]: cited.fileSha256,
+                  })
+                }
+              } catch {
+                // Path confinement already passed above; ignore non-snapshot draft reads.
+              }
+            }
+          }
           return next()
         }
         if (authority === undefined) return next()
@@ -1304,6 +1381,50 @@ export async function apply(ctx: Context, rawConfig: RuntimePluginRawConfig): Pr
       })
       service.attachCloudDeploymentStore(deploymentStore)
       const boundDeploymentStore = deploymentStore
+      const artifactStore = new CloudArtifactStore(
+        await facility.open(cloudArtifactsDomainSpec),
+        publishRoot,
+      )
+      const projectPublication = new CloudProjectPublicationService(
+        await facility.open(cloudProjectPublicationsDomainSpec),
+        deploymentStore,
+        artifactStore,
+        undefined,
+        {
+          ...(adminConfig.projectPublicationTtlMs !== undefined ? { approvalTtlMs: adminConfig.projectPublicationTtlMs } : {}),
+          ...(config.team?.audienceMaxAgeMs !== undefined ? { audienceMaxAgeMs: config.team.audienceMaxAgeMs } : {}),
+        },
+      )
+      await projectPublication.recoverInterruptedDispatches()
+      const injectedPubSender = ctx.get('imProjectPublicationSender')
+      if (injectedPubSender !== undefined) {
+        projectPublication.attachOutboundSender(injectedPubSender)
+      }
+      const attachmentStaging = new TenantAttachmentStagingArea(
+        join(config.stateDirectory, 'attachment-staging'),
+        adminConfig.attachmentLimits,
+      )
+      const explicitImageRoutes = new Set(
+        (adminConfig.qualifiedImageModelRoutes ?? []).map(route => `${route.provider}/${route.model}`),
+      )
+      service.attachPhaseBServices({
+        artifactStore,
+        projectPublication,
+        attachmentStaging,
+        attachmentLimits: adminConfig.attachmentLimits,
+        isModelRouteImageQualified: async (route) => {
+          if (explicitImageRoutes.has(`${route.provider}/${route.model}`)) return true
+          const llm = ctx.get('llm')
+          if (!llm) return false
+          try {
+            const models = await llm.listModels(route.provider)
+            return models.some(model => model.id === route.model && model.inputModalities?.includes('image') === true)
+          } catch {
+            return false
+          }
+        },
+      })
+      registerPhaseBResidentTools(ctx, service, boundDeploymentStore, artifactStore)
       ctx.effect(() => installResidentWebAdapter(ctx, service, boundDeploymentStore, {
         hasStaticTaskAuthorityGrant: pinned => (
           tasks !== undefined
@@ -1386,9 +1507,11 @@ export async function apply(ctx: Context, rawConfig: RuntimePluginRawConfig): Pr
         maxMutationsPerWindow: adminConfig.maxMutationsPerWindow,
       }, deploymentStore, Date.now, new SharedEmployeeChat(
         await facility.open(sharedChatDomain), deploymentStore, () => ctx.get('llm'), adminConfig.sharedChat, workerAbort.signal,
-      ))
+      ), projectPublication)
       const adminAddress = await adminTlsServer.listen()
       ctx.provide('imCloudDeployment', deploymentStore)
+      ctx.provide('imCloudArtifacts', artifactStore)
+      ctx.provide('imCloudProjectPublication', projectPublication)
       ctx.provide('imAdminTlsAddress', adminAddress)
     }
     if ((config.publication !== undefined && tasks !== undefined && teamExecution !== undefined) || deploymentStore !== undefined) {
@@ -1471,10 +1594,10 @@ function applyPinnedToolRestrictions(
   pinned: PinnedSessionExecution,
 ): void {
   const globalCeiling: readonly string[] = pinned.role === 'team-seat'
-    ? ['read', 'write', 'edit']
+    ? ['read', 'write', 'edit', ...PROJECT_MATERIAL_TOOLS]
     : pinned.role === 'team-lead'
-      ? PRIVATE_PILOT_TOOLS
-      : [...PRIVATE_PILOT_TOOLS, ...OPTIONAL_WEB_TOOLS]
+      ? [...PRIVATE_PILOT_TOOLS, ...PROJECT_MATERIAL_TOOLS]
+      : [...PRIVATE_PILOT_TOOLS, ...OPTIONAL_WEB_TOOLS, ...PROJECT_MATERIAL_TOOLS]
   const globalAllowed = [...pinned.allowedTools].filter(
     name => globalCeiling.includes(name) && rootTools.get(name) !== undefined,
   )
@@ -1505,6 +1628,9 @@ function resolveRegisteredCloudInventory(
 } {
   const installed = new Set<string>()
   for (const toolName of PRIVATE_PILOT_TOOLS) {
+    if (ctx.tools.get(toolName) !== undefined) installed.add(toolName)
+  }
+  for (const toolName of PROJECT_MATERIAL_TOOLS) {
     if (ctx.tools.get(toolName) !== undefined) installed.add(toolName)
   }
   if (ctx.tools.get('web_search') !== undefined && webReadiness.search.ready) {
@@ -1681,4 +1807,196 @@ function assistantCatalog(ctx: Context): AssistantCatalog | undefined {
 function isAssistantCatalog(value: unknown): value is AssistantCatalog {
   return typeof value === 'object' && value !== null
     && 'getProfile' in value && 'getConversationBySession' in value && 'createConversation' in value
+}
+
+const saveDeliverableArgsSchema = z.object({
+  kind: artifactKindSchema,
+  title: z.string().trim().min(1).max(256),
+  fileName: z.string().trim().min(1).max(200),
+  content: z.string(),
+  mimeType: z.string().trim().min(1).max(128).optional(),
+  sourceRefs: z.array(z.string().trim().min(1).max(512)).max(64).optional(),
+}).strict()
+
+function registerPhaseBResidentTools(
+  ctx: Context,
+  service: TenantRuntimeService,
+  deploymentStore: CloudDeploymentStore,
+  artifactStore: CloudArtifactStore,
+): void {
+  const resolvePinnedForExec = (
+    exec: {
+      readonly agent?: {
+        readonly session: { readonly id: string; readonly header: { readonly parentSession?: string } }
+      } | undefined
+    },
+  ): PinnedSessionExecution => {
+    const sessionId = exec.agent?.session.id
+    const parentId = exec.agent?.session.header.parentSession
+    const pinned = sessionId !== undefined ? service.resolvePinnedSession(sessionId, parentId) : undefined
+    if (!pinned) {
+      throw new TaskAdmissionError('insufficient-identity', 'No pinned published session found for this tool call')
+    }
+    return pinned
+  }
+
+  ctx.effect(() => ctx.tools.register(defineTool({
+    name: PROJECT_MATERIAL_SEARCH_TOOL,
+    description: 'Search only the approved, readable pinned project material for this task after verifying current grants. Returns file SHA-256 digests and exact line references.',
+    parameters: {
+      query: {
+        type: 'string',
+        required: true,
+        description: 'Search keywords or phrase to locate inside approved project material.',
+      },
+      maxResults: {
+        type: 'number',
+        description: 'Maximum matched excerpts to return (1-20).',
+      },
+    },
+    output: {
+      schema: { type: 'string' },
+      render: (_args, value) => [{ type: 'text', text: value }],
+    },
+    isConcurrencySafe: () => true,
+    async execute(args, exec) {
+      const pinned = resolvePinnedForExec(exec)
+      const parsed = projectMaterialSearchArgsSchema.parse(args)
+      const revision = deploymentStore.getRevision(pinned.revisionId)
+      const expectedDigests = new Map<string, string>(
+        (revision?.manifest?.files ?? []).map(file => [file.relativePath, file.sha256]),
+      )
+      const result = await searchPinnedProjectMaterial({
+        paths: {
+          snapshotPath: pinned.snapshotPath,
+          draftPath: pinned.draftPath,
+          cwd: pinned.snapshotPath,
+          readableSnapshotFiles: pinned.readableSnapshotFiles,
+        },
+        projectCode: pinned.projectCode,
+        snapshotVersion: pinned.snapshotVersion,
+        audience: pinned.audience,
+        query: parsed.query,
+        maxResults: parsed.maxResults,
+        expectedFileDigests: expectedDigests,
+        verifyLiveAccess: () => Promise.resolve(service.verifyLivePinnedTaskAccess(pinned)),
+      })
+      if (result.citedFiles.length > 0) {
+        const digestMap: Record<string, string> = {}
+        for (const cited of result.citedFiles) {
+          digestMap[cited.relativePath] = cited.fileSha256
+        }
+        await artifactStore.recordTaskSourceCitations(
+          pinned.taskId,
+          result.citedFiles.map(item => item.relativePath),
+          digestMap,
+        )
+      }
+      return JSON.stringify(result, null, 2)
+    },
+  })), 'IM resident project_material_search tool')
+
+  ctx.effect(() => ctx.tools.register(defineTool({
+    name: SAVE_TASK_DELIVERABLE_TOOL,
+    description: 'Create and seal an immutable versioned draft, report, checklist, or table deliverable attributed to this task and revision.',
+    parameters: {
+      kind: {
+        type: 'string',
+        required: true,
+        description: 'Deliverable kind: draft, report, checklist, or table.',
+      },
+      title: {
+        type: 'string',
+        required: true,
+        description: 'Human-readable deliverable title.',
+      },
+      fileName: {
+        type: 'string',
+        required: true,
+        description: 'Safe output filename inside the private task draft (e.g., report.md, checklist.md, summary.csv).',
+      },
+      content: {
+        type: 'string',
+        required: true,
+        description: 'UTF-8 deliverable body.',
+      },
+      mimeType: {
+        type: 'string',
+        description: 'Optional MIME type (defaults from file extension).',
+      },
+      sourceRefs: {
+        type: 'array',
+        items: { type: 'string' },
+        description: 'Optional snapshot-relative project files cited by this deliverable.',
+      },
+    },
+    output: {
+      schema: { type: 'string' },
+      render: (_args, value) => [{ type: 'text', text: value }],
+    },
+    isConcurrencySafe: () => false,
+    async execute(args, exec) {
+      const pinned = resolvePinnedForExec(exec)
+      const access = service.verifyLivePinnedTaskAccess(pinned)
+      if (!access.allowed) {
+        throw new TaskAdmissionError('revoked', access.reason)
+      }
+      const parsed = saveDeliverableArgsSchema.parse(args)
+      const confinedDest = await confineTaskPath(
+        {
+          snapshotPath: pinned.snapshotPath,
+          draftPath: pinned.draftPath,
+          cwd: pinned.draftPath,
+          readableSnapshotFiles: pinned.readableSnapshotFiles,
+        },
+        parsed.fileName,
+        'write',
+      )
+      const bytes = Buffer.from(parsed.content, 'utf8')
+      await writeFile(confinedDest, bytes, { mode: 0o600 })
+      const taskRecord = artifactStore.getTask(pinned.taskId)
+      const combinedSourceRefs = [...new Set([
+        ...(taskRecord?.sourceRefs ?? []),
+        ...(parsed.sourceRefs ?? []),
+      ])]
+      const mimeType = parsed.mimeType ?? (
+        parsed.fileName.toLowerCase().endsWith('.csv')
+          ? 'text/csv'
+          : parsed.fileName.toLowerCase().endsWith('.md')
+            ? 'text/markdown'
+            : 'text/plain'
+      )
+      const sealed = await artifactStore.sealArtifactVersion({
+        tenantId: deploymentStore.currentActiveState().tenantId,
+        projectCode: pinned.projectCode,
+        taskId: pinned.taskId,
+        deliveryKey: pinned.deliveryKey,
+        employeeId: pinned.employeeId,
+        revisionId: pinned.revisionId,
+        generation: pinned.generation,
+        snapshotVersion: pinned.snapshotVersion,
+        kind: parsed.kind,
+        title: parsed.title,
+        fileName: parsed.fileName,
+        mimeType,
+        content: bytes,
+        ownerPersonKey: pinned.actorId,
+        ownerMemberId: taskRecord?.ownerMemberId ?? null,
+        originAudience: pinned.audience,
+        boundGroupChatId: pinned.boundGroupChatId,
+        sourceRefs: combinedSourceRefs,
+      })
+      return JSON.stringify({
+        artifactId: sealed.artifactId,
+        version: sealed.version,
+        versionLabel: sealed.versionLabel,
+        kind: sealed.kind,
+        title: sealed.title,
+        fileName: sealed.fileName,
+        bytes: sealed.bytes,
+        sha256: sealed.sha256,
+        sourceRefs: sealed.sourceRefs,
+      }, null, 2)
+    },
+  })), 'IM resident save_task_deliverable tool')
 }

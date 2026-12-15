@@ -48,6 +48,14 @@ import {
   type CloudInboxCompanionActions,
 } from './CloudApprovalInboxSection.tsx'
 import {
+  CloudTasksArtifactsSection,
+  type CloudTasksArtifactsActions,
+} from './CloudTasksArtifactsSection.tsx'
+import {
+  CloudProjectPublicationInboxSection,
+  type CloudProjectPublicationInboxActions,
+} from './CloudProjectPublicationInboxSection.tsx'
+import {
   createWindowNativeAdminBroker,
   type AdminIsolationStatusClient,
   type CloudFeishuStatusClient,
@@ -94,6 +102,10 @@ export interface ResidentCloudActions {
   review?: CloudReleaseReviewActions | undefined
   /** Optional v2 server-backed approval inbox actions. */
   inbox?: CloudInboxCompanionActions | undefined
+  /** Optional Phase B enrolled-device cloud tasks, artifacts, and local continuation actions. */
+  tasks?: CloudTasksArtifactsActions | undefined
+  /** Optional Phase B separate non-host project-owner publication inbox actions. */
+  projectPublications?: CloudProjectPublicationInboxActions | undefined
   /** Optional injectable native administrator broker (defaults to Tauri `window.__DSH_ADMIN_BROKER__`). */
   broker?: NativeAdminBrokerClient | undefined
 }
@@ -151,9 +163,10 @@ export function ResidentPublishPanel({ actions, localDingTalk, t }: {
   const [errorMessage, setErrorMessage] = useState<string | null>(null)
 
   const hasV2OrgFlow = Boolean(actions.org && actions.review && actions.inbox)
-  const [activeTab, setActiveTab] = useState<'connect' | 'install' | 'review' | 'inbox' | 'feishu' | 'dingtalk'>(
+  const [activeTab, setActiveTab] = useState<'connect' | 'install' | 'review' | 'inbox' | 'tasks' | 'projectPub' | 'feishu' | 'dingtalk'>(
     hasV2OrgFlow ? 'connect' : 'feishu',
   )
+  const [projectPubPendingCount, setProjectPubPendingCount] = useState<number>(0)
   const [orgStatus, setOrgStatus] = useState<CloudOrgConnectionSummary | null>(null)
   const [savedConnection, setSavedConnection] = useState<SavedLinuxConnectionStatusClient | null>(null)
   const [savedConnectionLoaded, setSavedConnectionLoaded] = useState(false)
@@ -563,6 +576,33 @@ export function ResidentPublishPanel({ actions, localDingTalk, t }: {
               <span className={css.badge} data-testid="cloud-tab-pending-badge">{pendingCount}</span>
             )}
           </button>
+          {actions.tasks && (
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === 'tasks'}
+              className={`${css.tabBtn} ${activeTab === 'tasks' ? css.tabActive : ''}`}
+              onClick={() => setActiveTab('tasks')}
+              data-testid="cloud-tab-tasks"
+            >
+              {t('cloudTabTasksArtifacts')}
+            </button>
+          )}
+          {actions.projectPublications && (
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === 'projectPub'}
+              className={`${css.tabBtn} ${activeTab === 'projectPub' ? css.tabActive : ''}`}
+              onClick={() => setActiveTab('projectPub')}
+              data-testid="cloud-tab-project-pub"
+            >
+              <span>{t('cloudTabProjectPubInbox')}</span>
+              {projectPubPendingCount > 0 && (
+                <span className={css.badge} data-testid="cloud-tab-project-pub-badge">{projectPubPendingCount}</span>
+              )}
+            </button>
+          )}
           <button
             type="button"
             role="tab"
@@ -653,6 +693,26 @@ export function ResidentPublishPanel({ actions, localDingTalk, t }: {
           onConnectFeishu={() => { setActiveTab('feishu') }}
           onAdminSessionInvalidated={() => setAdminSession(null)}
           onRequestUpdated={setPendingCount}
+          t={t}
+        />
+      )}
+
+      {hasV2OrgFlow && actions.tasks && activeTab === 'tasks' && (
+        <CloudTasksArtifactsSection
+          orgStatus={orgStatus}
+          actions={actions.tasks}
+          onPublicationRequested={() => { setProjectPubPendingCount(prev => prev + 1) }}
+          t={t}
+        />
+      )}
+
+      {hasV2OrgFlow && actions.projectPublications && activeTab === 'projectPub' && (
+        <CloudProjectPublicationInboxSection
+          orgStatus={orgStatus}
+          isolation={isolation}
+          broker={broker}
+          actions={actions.projectPublications}
+          onPendingCountChange={setProjectPubPendingCount}
           t={t}
         />
       )}

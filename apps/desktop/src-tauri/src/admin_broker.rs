@@ -55,6 +55,13 @@ const CONFIRMATION_REQUIRED_PATHS: &[&str] = &[
     "/v1/admin/feishu/participants/revoke",
 ];
 
+/// Enrolled-device non-host project-owner publication confirmation paths.
+/// Strictly separate from host-admin paths: NEVER reads SSH `AdminSession` and grants zero host administration.
+const PROJECT_PUBLICATION_CONFIRMATION_PATHS: &[&str] = &[
+    "/v1/org/project-publications/decide",
+    "/v1/org/project-publications/reconcile",
+];
+
 /// Non-destructive admin HTTPS paths permitted through the unconfirmed admin API helper.
 const ADMIN_READ_OR_SETUP_PATHS: &[&str] = &[
     "/v1/admin/deployments/inspect",
@@ -347,6 +354,62 @@ pub struct AdminConfirmationSpec {
     pub audience_summary: String,
 }
 
+/// Native confirmation binding for a designated non-host project manager deciding or reconciling
+/// a project-owner private-to-group publication request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectPublicationConfirmationSpec {
+    /// Action tag: `approve_project_publication`, `reject_project_publication`, or `reconcile_project_publication`.
+    pub action: String,
+    /// Organization display name shown in the native confirmation prompt.
+    pub organization_name: String,
+    /// Project code owning the task and bound destination group.
+    pub project_code: String,
+    /// Exact project publication UUID.
+    pub publication_id: String,
+    /// Exact cloud task identifier pinned to this publication.
+    pub task_id: String,
+    /// Exact published employee revision identifier pinned to this publication.
+    pub revision_id: String,
+    /// Exact bound Feishu destination group chat ID.
+    pub destination_chat_id: String,
+    /// Exact server-computed SHA-256 binding digest covering payload, task, revision, and destination.
+    pub binding_digest: String,
+    /// `text_summary` or `artifact_version`.
+    pub payload_kind: String,
+    /// Exact SHA-256 of the approved text summary when `payload_kind == "text_summary"`.
+    pub summary_sha256: Option<String>,
+    /// Exact artifact UUID when `payload_kind == "artifact_version"`.
+    pub artifact_id: Option<String>,
+    /// Exact immutable artifact version number when `payload_kind == "artifact_version"`.
+    pub artifact_version: Option<u64>,
+    /// Exact immutable artifact SHA-256 when `payload_kind == "artifact_version"`.
+    pub artifact_sha256: Option<String>,
+    /// Human-readable destination and cited-source summary displayed in the native prompt.
+    pub audience_summary: String,
+}
+
+/// Arguments for executing a confirmed non-host designated manager project-publication request.
+/// Strictly uses an enrolled member `deviceToken` (`dsh-dev.*`) and never touches SSH admin sessions.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectPublicationBrokerArgs {
+    /// Target Linux resident HTTPS endpoint URL.
+    pub endpoint_url: String,
+    /// Verified CA certificate PEM trust anchor.
+    pub ca_cert_pem: String,
+    /// Exact 64-character lowercase SHA-256 leaf certificate pin.
+    pub server_cert_sha256: String,
+    /// Enrolled member device token (`dsh-dev.<id>.<secret>`).
+    pub device_token: String,
+    /// Must be `/v1/org/project-publications/decide` or `/v1/org/project-publications/reconcile`.
+    pub path: String,
+    /// Exact JSON request payload sent after native confirmation succeeds.
+    pub body: Value,
+    /// Native confirmation binding strictly validated against `body`.
+    pub confirmation: ProjectPublicationConfirmationSpec,
+}
+
 /// Arguments for an authenticated HTTPS administration call executed by the native broker.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -458,6 +521,9 @@ impl MacOsNativeConfirmationDriver {
             "revoke_device" => "撤销设备访问权限",
             "confirm_group_binding" => "确认绑定飞书群聊",
             "release_feishu_app" => "解绑并停止飞书监听",
+            "approve_project_publication" => "批准项目成果发布到已绑定群聊",
+            "reject_project_publication" => "驳回项目成果发布申请",
+            "reconcile_project_publication" => "核对并结清不确定状态的群聊发布",
             other => other,
         };
         let mut lines = vec![
@@ -1221,6 +1287,98 @@ impl AdminBroker {
         )?;
         self.evict_session_if_auth_failed(&args.tenant_id, &response);
         Ok(response)
+    }
+
+    /// Execute a designated non-host project manager publication decision or uncertain-delivery
+    /// reconciliation AFTER validating exact task/revision/material/destination bindings and obtaining
+    /// OS-native user-present confirmation.
+    ///
+    /// Strictly uses the enrolled member `deviceToken` (`dsh-dev.*`), NEVER reads or grants an SSH
+    /// `AdminSession`, and rejects every host-administration path.
+    pub fn confirm_project_publication(
+        &self,
+        args: &ProjectPublicationBrokerArgs,
+    ) -> Result<AdminBrokerApiResponse, String> {
+        self.require_isolated()?;
+        if !PROJECT_PUBLICATION_CONFIRMATION_PATHS.contains(&args.path.as_str()) {
+            return Err(format!(
+                "UNSUPPORTED_PROJECT_PUBLICATION_PATH: '{}' is not an allowed project publication confirmation path",
+                args.path
+            ));
+        }
+        let token = args.device_token.trim();
+        if !token.starts_with("dsh-dev.") || token.len() < 16 {
+            return Err(
+                "NON_DEVICE_TOKEN_REJECTED: project publication confirmation requires an enrolled member device token (dsh-dev.*)"
+                    .into(),
+            );
+        }
+        let ca_pem = args.ca_cert_pem.trim();
+        if ca_pem.is_empty() {
+            return Err("TLS_TRUST_REQUIRED: caCertPem is required for pinned project publication confirmation".into());
+        }
+        let pin = args.server_cert_sha256.trim().to_ascii_lowercase();
+        if pin.len() != 64 || !pin.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err("TLS_PIN_INVALID: serverCertSha256 must be a 64-character hex SHA-256 fingerprint".into());
+        }
+        validate_project_publication_confirmation_binding(&args.path, &args.body, &args.confirmation)?;
+
+        let payload_detail = if args.confirmation.payload_kind == "artifact_version" {
+            let art_id = args.confirmation.artifact_id.as_deref().unwrap_or("unknown");
+            let art_ver = args.confirmation.artifact_version.unwrap_or(0);
+            let art_sha = args.confirmation.artifact_sha256.as_deref().unwrap_or("");
+            let short_sha = if art_sha.len() > 16 {
+                format!("{}…{}", &art_sha[..8], &art_sha[art_sha.len() - 6..])
+            } else {
+                art_sha.to_string()
+            };
+            format!("交付物 {art_id}@v{art_ver} ({short_sha})")
+        } else {
+            let sum_sha = args.confirmation.summary_sha256.as_deref().unwrap_or("");
+            let short_sha = if sum_sha.len() > 16 {
+                format!("{}…{}", &sum_sha[..8], &sum_sha[sum_sha.len() - 6..])
+            } else {
+                sum_sha.to_string()
+            };
+            format!("文本摘要 ({short_sha})")
+        };
+
+        let display = AdminConfirmationSpec {
+            action: args.confirmation.action.clone(),
+            organization_name: args.confirmation.organization_name.clone(),
+            request_id: Some(args.confirmation.publication_id.clone()),
+            candidate_revision_id: Some(format!(
+                "任务 {} · 版本 {} · 群 {}",
+                args.confirmation.task_id,
+                args.confirmation.revision_id,
+                args.confirmation.destination_chat_id
+            )),
+            manifest_digest: Some(args.confirmation.binding_digest.clone()),
+            audience_scope: Some("project_members".into()),
+            audience_summary: format!(
+                "项目 {} · {} · {}",
+                args.confirmation.project_code,
+                payload_detail,
+                args.confirmation.audience_summary
+            ),
+        };
+
+        let confirmed = self.confirmation.confirm(&display)?;
+        if !confirmed {
+            return Err(
+                "PROJECT_PUBLICATION_CONFIRMATION_CANCELLED: designated manager cancelled the native confirmation prompt"
+                    .into(),
+            );
+        }
+
+        self.tls13_pinned_post(
+            &args.endpoint_url,
+            &args.path,
+            ca_pem,
+            &pin,
+            Some(&format!("Bearer {token}")),
+            &args.body,
+        )
     }
 
     /// Execute a read-only or non-destructive administration API request using the broker's in-memory session.
@@ -2268,6 +2426,129 @@ fn bind_participant_confirmation(spec: &mut AdminConfirmationSpec, body: &Value,
     Ok(())
 }
 
+fn is_sha256_hex(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Strictly validate that the native confirmation details shown to the designated project manager
+/// match the exact pinned task, revision, material digest, destination group, and action in `body`.
+pub fn validate_project_publication_confirmation_binding(
+    path: &str,
+    body: &Value,
+    spec: &ProjectPublicationConfirmationSpec,
+) -> Result<(), String> {
+    if spec.organization_name.trim().is_empty()
+        || spec.project_code.trim().is_empty()
+        || spec.audience_summary.trim().is_empty()
+    {
+        return Err(
+            "CONFIRMATION_BINDING_MISMATCH: organizationName, projectCode, and audienceSummary are required"
+                .into(),
+        );
+    }
+    if !is_sha256_hex(spec.binding_digest.trim()) {
+        return Err("CONFIRMATION_BINDING_MISMATCH: bindingDigest must be a 64-char lowercase SHA-256 hex digest".into());
+    }
+    let body_pub_id = required_str(body, "publicationId")?;
+    if spec.publication_id.trim() != body_pub_id {
+        return Err("CONFIRMATION_BINDING_MISMATCH: publicationId mismatch".into());
+    }
+    let body_task_id = required_str(body, "expectedTaskId")?;
+    if spec.task_id.trim() != body_task_id {
+        return Err("CONFIRMATION_BINDING_MISMATCH: expectedTaskId mismatch".into());
+    }
+    let body_rev_id = required_str(body, "expectedRevisionId")?;
+    if spec.revision_id.trim() != body_rev_id {
+        return Err("CONFIRMATION_BINDING_MISMATCH: expectedRevisionId mismatch".into());
+    }
+    let body_chat_id = required_str(body, "expectedDestinationChatId")?;
+    if spec.destination_chat_id.trim() != body_chat_id {
+        return Err("CONFIRMATION_BINDING_MISMATCH: expectedDestinationChatId mismatch".into());
+    }
+    let body_binding = required_str(body, "expectedBindingDigest")?;
+    if spec.binding_digest.trim() != body_binding {
+        return Err("CONFIRMATION_BINDING_MISMATCH: expectedBindingDigest mismatch".into());
+    }
+
+    match spec.payload_kind.as_str() {
+        "text_summary" => {
+            let sum_sha = spec.summary_sha256.as_deref().map(str::trim).unwrap_or("");
+            if !is_sha256_hex(sum_sha) {
+                return Err("CONFIRMATION_BINDING_MISMATCH: summarySha256 is required for text_summary".into());
+            }
+            if path == "/v1/org/project-publications/decide" {
+                let body_sum = required_str(body, "expectedSummarySha256")?;
+                if body_sum != sum_sha {
+                    return Err("CONFIRMATION_BINDING_MISMATCH: expectedSummarySha256 mismatch".into());
+                }
+            }
+        }
+        "artifact_version" => {
+            let art_id = spec.artifact_id.as_deref().map(str::trim).unwrap_or("");
+            let art_ver = spec.artifact_version.unwrap_or(0);
+            let art_sha = spec.artifact_sha256.as_deref().map(str::trim).unwrap_or("");
+            if art_id.is_empty() || art_ver == 0 || !is_sha256_hex(art_sha) {
+                return Err("CONFIRMATION_BINDING_MISMATCH: artifactId, artifactVersion, and artifactSha256 are required for artifact_version".into());
+            }
+            if path == "/v1/org/project-publications/decide" {
+                let body_art_id = required_str(body, "expectedArtifactId")?;
+                let body_art_ver = body.get("expectedArtifactVersion").and_then(Value::as_u64).unwrap_or(0);
+                let body_art_sha = required_str(body, "expectedArtifactSha256")?;
+                if body_art_id != art_id || body_art_ver != art_ver || body_art_sha != art_sha {
+                    return Err("CONFIRMATION_BINDING_MISMATCH: artifact binding fields mismatch".into());
+                }
+            }
+        }
+        other => {
+            return Err(format!(
+                "CONFIRMATION_BINDING_MISMATCH: unsupported payloadKind '{other}'"
+            ));
+        }
+    }
+
+    match path {
+        "/v1/org/project-publications/decide" => {
+            let decision = required_str(body, "decision")?;
+            let expected_action = match decision.as_str() {
+                "approve" => "approve_project_publication",
+                "reject" => "reject_project_publication",
+                other => {
+                    return Err(format!(
+                        "CONFIRMATION_BINDING_MISMATCH: unsupported project publication decision '{other}'"
+                    ))
+                }
+            };
+            if spec.action != expected_action {
+                return Err(format!(
+                    "CONFIRMATION_BINDING_MISMATCH: confirmation action '{}' does not match decision '{}'",
+                    spec.action, decision
+                ));
+            }
+        }
+        "/v1/org/project-publications/reconcile" => {
+            if spec.action != "reconcile_project_publication" {
+                return Err("CONFIRMATION_BINDING_MISMATCH: expected reconcile_project_publication action".into());
+            }
+            let outcome = required_str(body, "outcome")?;
+            if !matches!(
+                outcome.as_str(),
+                "confirmed_sent" | "confirmed_not_sent_retry" | "confirmed_not_sent_cancel"
+            ) {
+                return Err(format!(
+                    "CONFIRMATION_BINDING_MISMATCH: unsupported reconciliation outcome '{outcome}'"
+                ));
+            }
+            let _ = required_str(body, "reason")?;
+        }
+        other => {
+            return Err(format!(
+                "CONFIRMATION_BINDING_MISMATCH: unsupported project publication path '{other}'"
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn required_str(value: &Value, field: &str) -> Result<String, String> {
     value
         .get(field)
@@ -3161,6 +3442,114 @@ sock.on("error", () => { console.log("BYTES=0"); process.exit(0); });
             })
             .expect_err("cancel must abort revoke");
         assert!(cancel_revoke.contains("ADMIN_CONFIRMATION_CANCELLED"), "got: {cancel_revoke}");
+        assert_eq!(cancel_driver.calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn project_publication_confirmation_is_disjoint_from_admin_sessions_and_binds_exact_material() {
+        let dir = tempdir().expect("tempdir");
+        let fake_node = make_fake_bundled_node(dir.path());
+        let cancel_driver = Arc::new(ScriptedConfirmationDriver::new(false));
+        let broker = AdminBroker::with_confirmation_driver(
+            dir.path(),
+            Some(fake_node),
+            cancel_driver.clone(),
+        )
+        .expect("broker");
+        // Verify ZERO SSH admin session is required for designated non-host project managers.
+        assert!(broker.session_status("tenant-a").is_none());
+
+        let digest_a = "a".repeat(64);
+        let digest_b = "b".repeat(64);
+        let pin = "c".repeat(64);
+
+        let valid_spec = ProjectPublicationConfirmationSpec {
+            action: "approve_project_publication".into(),
+            organization_name: "Green Eco NGO".into(),
+            project_code: "proj-b".into(),
+            publication_id: "11111111-1111-4111-8111-111111111111".into(),
+            task_id: "task-001".into(),
+            revision_id: "rev-2".into(),
+            destination_chat_id: "oc_group_alpha".into(),
+            binding_digest: digest_a.clone(),
+            payload_kind: "artifact_version".into(),
+            summary_sha256: None,
+            artifact_id: Some("22222222-2222-4222-8222-222222222222".into()),
+            artifact_version: Some(2),
+            artifact_sha256: Some(digest_b.clone()),
+            audience_summary: "群 oc_group_alpha · 引用 guidelines.md".into(),
+        };
+
+        let valid_body = json!({
+            "publicationId": "11111111-1111-4111-8111-111111111111",
+            "decision": "approve",
+            "expectedTaskId": "task-001",
+            "expectedRevisionId": "rev-2",
+            "expectedDestinationChatId": "oc_group_alpha",
+            "expectedBindingDigest": digest_a,
+            "expectedArtifactId": "22222222-2222-4222-8222-222222222222",
+            "expectedArtifactVersion": 2,
+            "expectedArtifactSha256": digest_b,
+        });
+
+        // 1. Host admin path MUST be rejected even with a valid device token.
+        let admin_path_err = broker
+            .confirm_project_publication(&ProjectPublicationBrokerArgs {
+                endpoint_url: "https://127.0.0.1:8444".into(),
+                ca_cert_pem: "-----BEGIN CERTIFICATE-----\nTEST\n-----END CERTIFICATE-----".into(),
+                server_cert_sha256: pin.clone(),
+                device_token: "dsh-dev.dev1.secret1234567890".into(),
+                path: "/v1/org/requests/decide".into(),
+                body: valid_body.clone(),
+                confirmation: valid_spec.clone(),
+            })
+            .expect_err("host admin path must be rejected");
+        assert!(admin_path_err.contains("UNSUPPORTED_PROJECT_PUBLICATION_PATH"));
+
+        // 2. Host admin session token MUST be rejected.
+        let non_device_err = broker
+            .confirm_project_publication(&ProjectPublicationBrokerArgs {
+                endpoint_url: "https://127.0.0.1:8444".into(),
+                ca_cert_pem: "-----BEGIN CERTIFICATE-----\nTEST\n-----END CERTIFICATE-----".into(),
+                server_cert_sha256: pin.clone(),
+                device_token: "dsh-admsess.s1.secret1234567890".into(),
+                path: "/v1/org/project-publications/decide".into(),
+                body: valid_body.clone(),
+                confirmation: valid_spec.clone(),
+            })
+            .expect_err("admin session token must be rejected");
+        assert!(non_device_err.contains("NON_DEVICE_TOKEN_REJECTED"));
+
+        // 3. Tampered destination or artifact SHA-256 fails binding BEFORE prompting the user.
+        let mut tampered_body = valid_body.clone();
+        tampered_body["expectedDestinationChatId"] = json!("oc_group_evil");
+        let mismatch_err = broker
+            .confirm_project_publication(&ProjectPublicationBrokerArgs {
+                endpoint_url: "https://127.0.0.1:8444".into(),
+                ca_cert_pem: "-----BEGIN CERTIFICATE-----\nTEST\n-----END CERTIFICATE-----".into(),
+                server_cert_sha256: pin.clone(),
+                device_token: "dsh-dev.dev1.secret1234567890".into(),
+                path: "/v1/org/project-publications/decide".into(),
+                body: tampered_body,
+                confirmation: valid_spec.clone(),
+            })
+            .expect_err("destination mismatch must fail before confirmation");
+        assert!(mismatch_err.contains("CONFIRMATION_BINDING_MISMATCH"));
+        assert_eq!(cancel_driver.calls.load(Ordering::SeqCst), 0);
+
+        // 4. Valid non-host manager confirmation prompts OS driver without SSH admin session; cancel aborts cleanly.
+        let cancel_err = broker
+            .confirm_project_publication(&ProjectPublicationBrokerArgs {
+                endpoint_url: "https://127.0.0.1:8444".into(),
+                ca_cert_pem: "-----BEGIN CERTIFICATE-----\nTEST\n-----END CERTIFICATE-----".into(),
+                server_cert_sha256: pin,
+                device_token: "dsh-dev.dev1.secret1234567890".into(),
+                path: "/v1/org/project-publications/decide".into(),
+                body: valid_body,
+                confirmation: valid_spec,
+            })
+            .expect_err("cancel must abort without network request");
+        assert!(cancel_err.contains("PROJECT_PUBLICATION_CONFIRMATION_CANCELLED"));
         assert_eq!(cancel_driver.calls.load(Ordering::SeqCst), 1);
     }
 }

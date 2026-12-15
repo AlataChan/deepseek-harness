@@ -44,7 +44,16 @@ import type {
   SettleResultRequest, SettleResultResponse,
   GroupBindingChallengeRequest, GroupBindingChallengeResponse,
   ParticipantVerificationChallengeRequest, ParticipantVerificationChallengeResponse,
+  StageAttachmentChunkRequest, StageAttachmentChunkResponse,
 } from './ipc.ts'
+import type { CloudArtifactStore } from './cloud-artifact-store.ts'
+import type { CloudProjectPublicationService } from './cloud-project-publication.ts'
+import {
+  parseAndConfineTaskAttachment,
+  type InboundAttachmentLimitsInput,
+  type TaskAttachmentIntakeOutcome,
+  type TenantAttachmentStagingArea,
+} from './inbound-attachments.ts'
 import type { PublicationActionRequest, PublicationActionResponse } from './publication-protocol.ts'
 import type { RuntimePublicationService } from './publication-runtime.ts'
 import {
@@ -268,6 +277,13 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
   private activeDeploymentRevision: DeploymentRevisionRecord | undefined
   private standaloneTeamHooks: TeamSessionHooks | undefined
   private dmBindingAuthority: PrivateDmBindingAuthority | undefined
+  private artifactStore: CloudArtifactStore | undefined
+  private projectPublication: CloudProjectPublicationService | undefined
+  private attachmentStaging: TenantAttachmentStagingArea | undefined
+  private attachmentLimits: InboundAttachmentLimitsInput | undefined
+  private isModelRouteImageQualified:
+    | ((route: { readonly provider: string; readonly model: string }) => Promise<boolean> | boolean)
+    | undefined
   private audienceMaxAgeMs = 60_000
   private closing?: Promise<void>
   private backgroundFailure: Error | undefined
@@ -368,6 +384,132 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
    */
   getCloudDeploymentStore(): CloudDeploymentStore | undefined {
     return this.cloudDeploymentStore
+  }
+
+  /**
+   * Attach Phase B task artifact store, distinct project-publication service, bounded
+   * attachment staging area, and image-capable model route qualifier.
+   *
+   * @param services - Phase B tenant runtime services.
+   */
+  attachPhaseBServices(services: {
+    readonly artifactStore?: CloudArtifactStore | undefined
+    readonly projectPublication?: CloudProjectPublicationService | undefined
+    readonly attachmentStaging?: TenantAttachmentStagingArea | undefined
+    readonly attachmentLimits?: InboundAttachmentLimitsInput | undefined
+    readonly isModelRouteImageQualified?:
+      | ((route: { readonly provider: string; readonly model: string }) => Promise<boolean> | boolean)
+      | undefined
+  }): void {
+    this.artifactStore = services.artifactStore
+    this.projectPublication = services.projectPublication
+    this.attachmentStaging = services.attachmentStaging
+    this.attachmentLimits = services.attachmentLimits
+    this.isModelRouteImageQualified = services.isModelRouteImageQualified
+  }
+
+  /**
+   * Read the attached Phase B artifact store when enabled on this runtime.
+   *
+   * @returns Active cloud artifact store, or undefined.
+   */
+  getCloudArtifactStore(): CloudArtifactStore | undefined {
+    return this.artifactStore
+  }
+
+  /**
+   * Read the attached Phase B project publication service when enabled on this runtime.
+   *
+   * @returns Active project publication service, or undefined.
+   */
+  getCloudProjectPublicationService(): CloudProjectPublicationService | undefined {
+    return this.projectPublication
+  }
+
+  /**
+   * Re-evaluate live participant, member, revision, route, and group-audience authorization
+   * for an already-pinned published session before executing project material search or deliverable writes.
+   *
+   * @param pinned - Pinned published session execution context.
+   * @returns Allowed outcome or fail-closed denial reason.
+   */
+  verifyLivePinnedTaskAccess(
+    pinned: PinnedSessionExecution,
+  ): { readonly allowed: true } | { readonly allowed: false; readonly reason: string } {
+    if (this.cloudDeploymentStore === undefined) {
+      return { allowed: false, reason: 'Cloud deployment store is not configured' }
+    }
+    const publishedAllowlist = [...pinned.readers, ...pinned.approvers]
+    const hasStaticTaskAuthorityGrant = this.tasks !== undefined
+      && pinned.projectCode === this.tasks.route.projectCode
+      && pinned.person !== undefined
+      && this.tasks.roleInProject(pinned.person) !== 'absent'
+    const liveAuth = this.cloudDeploymentStore.evaluateLivePublishedParticipantAuthorization({
+      revisionId: pinned.revisionId,
+      projectCode: pinned.projectCode,
+      audienceScope: pinned.audienceScope,
+      audience: pinned.audience,
+      publishedAllowlist,
+      boundGroupChatId: pinned.boundGroupChatId,
+      boundRouteId: pinned.boundRouteId,
+      identity: pinned.identity,
+      hasStaticTaskAuthorityGrant,
+    })
+    if (!liveAuth.allowed) {
+      return { allowed: false, reason: liveAuth.reason }
+    }
+    if (pinned.audience === 'group' && (pinned.recipientPolicy === 'group_reply' || pinned.recipientPolicy === 'approved_snapshot_to_group')) {
+      const obs = pinned.boundGroupChatId !== null
+        ? this.dynamicGroupAudiences.get(pinned.boundGroupChatId)
+        : undefined
+      const pinnedRecord = this.cloudDeploymentStore.getPinnedDelivery(pinned.deliveryKey)
+      const pinnedSpec = pinnedRecord ? this.cloudDeploymentStore.resolvePinnedExecution(pinnedRecord) : undefined
+      if (!pinnedSpec) {
+        return { allowed: false, reason: 'Pinned execution specification is no longer available' }
+      }
+      const access = assessGroupAudience(
+        composeGroupAudience(obs, pinnedSpec.groupReadable),
+        this.effectivePublishedGrantKeys(pinnedSpec),
+        Date.now(),
+        this.audienceMaxAgeMs,
+      )
+      if (!access.ok) {
+        return { allowed: false, reason: access.reason }
+      }
+    }
+    return { allowed: true }
+  }
+
+  /**
+   * Accept one bounded inbound attachment chunk from ingress over tenant IPC.
+   *
+   * @param request - Validated chunk transfer frame.
+   * @returns Acknowledgement indicating received byte count and completion status.
+   */
+  async handleStageAttachmentChunk(request: StageAttachmentChunkRequest): Promise<StageAttachmentChunkResponse> {
+    if (this.attachmentStaging === undefined) {
+      throw new Error('Attachment staging is not enabled on this tenant runtime')
+    }
+    const result = await this.attachmentStaging.acceptChunk({
+      deliveryKey: request.deliveryKey,
+      attachmentId: request.attachmentId,
+      fileName: request.fileName,
+      declaredKind: request.declaredKind,
+      declaredMimeType: request.declaredMimeType,
+      totalBytes: request.totalBytes,
+      sha256: request.sha256,
+      chunkIndex: request.chunkIndex,
+      totalChunks: request.totalChunks,
+      dataBase64: request.dataBase64,
+    })
+    return {
+      id: request.id,
+      type: 'stage_attachment_chunk_ack',
+      attachmentId: request.attachmentId,
+      complete: result.complete,
+      receivedBytes: result.receivedBytes,
+      sha256: result.sha256,
+    }
   }
 
   /**
@@ -1032,6 +1174,14 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
     const identity = parseIngressDeliveryKey(request.deliveryKey)
     if (identity.chatType === 'group' && request.groupAudience !== undefined) {
       this.dynamicGroupAudiences.set(identity.chatId, request.groupAudience)
+      if (this.projectPublication !== undefined && pinnedSpec.boundRoute !== null) {
+        this.projectPublication.recordGroupObservation({
+          appId: pinnedSpec.boundRoute.appId,
+          feishuTenantId: pinnedSpec.boundRoute.feishuTenantId ?? pinnedSpec.boundRoute.tenantId,
+          chatId: pinnedSpec.boundRoute.chatId,
+          observation: request.groupAudience,
+        })
+      }
     }
     const { audience, person, readableSnapshotFiles, requesterDmChatId } = this.evaluatePublishedAudienceAdmission(
       identity,
@@ -1233,6 +1383,79 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
       }
       const logged = await this.agentProvider.readSessionLog(agent.session.id)
       const already = promptIsLogged(logged, request.requestId)
+      const parsedAttachments: TaskAttachmentIntakeOutcome[] = []
+      if (!already && request.attachments !== undefined && request.attachments.length > 0) {
+        if (this.attachmentStaging === undefined) {
+          throw new TaskAdmissionError('grant-mismatch', 'Inbound attachment parsing is not configured on this tenant runtime')
+        }
+        const imageQualified = (await this.isModelRouteImageQualified?.(leadExec.modelRoute)) === true
+        for (const ref of request.attachments) {
+          const stagedPath = this.attachmentStaging.consumeStagedFile(request.deliveryKey, ref)
+          if (!stagedPath) {
+            throw new TaskAdmissionError('grant-mismatch', `Staged attachment '${ref.attachmentId}' is missing or failed integrity verification`)
+          }
+          const outcome = await parseAndConfineTaskAttachment({
+            attachmentId: ref.attachmentId,
+            fileName: ref.fileName,
+            declaredKind: ref.declaredKind,
+            declaredMimeType: ref.declaredMimeType,
+            stagedRawPath: stagedPath,
+            draftPath,
+            imageModelQualified: imageQualified,
+            limits: this.attachmentLimits,
+          })
+          parsedAttachments.push(outcome)
+        }
+      }
+      if (this.artifactStore !== undefined) {
+        const ownerMember = person !== undefined
+          ? this.cloudDeploymentStore.listActiveOrgMembers().find(
+            m => m.authorizedProjects.includes(pinnedSpec.projectCode)
+              && m.feishuPerson !== null
+              && m.feishuPerson !== undefined
+              && personKey(m.feishuPerson) === actorId,
+          )?.memberId ?? null
+          : null
+        await this.artifactStore.recordTaskAdmitted({
+          taskId: pinnedTaskId,
+          deliveryKey: request.deliveryKey,
+          tenantId: pinnedSpec.revision.tenantId,
+          projectCode: pinnedSpec.projectCode,
+          employeeId: pinnedSpec.manifest.target.id,
+          revisionId: pinnedSpec.revisionId,
+          generation: pinnedSpec.generation,
+          snapshotVersion: pinnedSpec.snapshotVersion,
+          title: taskTitle(request.prompt),
+          ownerPersonKey: actorId,
+          ownerMemberId: ownerMember,
+          originAudience: audience,
+          boundGroupChatId: leadExec.boundGroupChatId,
+          recipientPolicy: pinnedSpec.recipientPolicy,
+          hasPrivateAttachments: audience === 'private' && parsedAttachments.some(item => item.status === 'parsed'),
+        })
+        for (const item of parsedAttachments) {
+          await this.artifactStore.recordTaskAttachment({
+            attachmentId: item.attachmentId,
+            taskId: pinnedTaskId,
+            deliveryKey: request.deliveryKey,
+            tenantId: pinnedSpec.revision.tenantId,
+            projectCode: pinnedSpec.projectCode,
+            ownerPersonKey: actorId,
+            audience,
+            boundGroupChatId: leadExec.boundGroupChatId,
+            fileName: item.fileName,
+            declaredKind: item.declaredKind,
+            verifiedKind: item.verifiedKind,
+            verifiedMimeType: item.verifiedMimeType,
+            rawSha256: item.rawSha256,
+            rawBytes: item.rawBytes,
+            parsedSha256: item.parsedSha256 ?? null,
+            status: item.status,
+            reason: item.reason ?? null,
+            ...(item.imageMeta !== undefined ? { imageWidth: item.imageMeta.width, imageHeight: item.imageMeta.height } : {}),
+          })
+        }
+      }
       const text = already
         ? request.prompt
         : await buildPublishedPrompt(
@@ -1241,6 +1464,7 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
           effectiveAllowedTools,
           effectiveResolution.effectiveWebCapabilities,
           webPermit !== undefined,
+          parsedAttachments,
         )
       const receipt = await this.receiptStorage.recordAdmitting({
         deliveryKey: request.deliveryKey,
@@ -2882,6 +3106,21 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
     }
     await this.tasks?.mirrorReceiptOutcome(receipt.sessionId, result.state)
     await this.teams?.settle(receipt.sessionId, result.state, result.state === 'completed' ? result.resultText ?? undefined : undefined, deliveryKey)
+    if (this.artifactStore !== undefined) {
+      const updatedTask = await this.artifactStore.recordTaskExecutionOutcome(deliveryKey, {
+        executionStatus: result.state,
+        resultText: result.state === 'completed' ? (result.resultText ?? null) : null,
+      })
+      if (result.state === 'completed' && updatedTask !== undefined) {
+        const pinned = this.pinnedSessions.get(receipt.sessionId)
+        if (pinned !== undefined) {
+          await this.artifactStore.sealDraftDirectoryDeliverables({
+            task: updatedTask,
+            draftPath: pinned.draftPath,
+          })
+        }
+      }
+    }
   }
 
   /**
@@ -3145,9 +3384,18 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
         outcome,
         { messageId: request.messageId, destination },
       )
-      return purpose === 'result' && (updated?.webCapabilityRevoked === true || pinnedRecord.webCapabilityRevoked === true)
+      const settledStatus: SettleResultResponse['status'] = purpose === 'result'
+        && (updated?.webCapabilityRevoked === true || pinnedRecord.webCapabilityRevoked === true)
         ? 'suppressed'
         : (outcome === 'lost' ? 'unknown' : 'sent')
+      if (purpose === 'result' && this.artifactStore !== undefined) {
+        await this.artifactStore.recordTaskDeliverySettlement(request.deliveryKey, {
+          deliveryStatus: settledStatus,
+          deliveryMessageId: request.messageId,
+          deliveryDestination: destination,
+        })
+      }
+      return settledStatus
     }
     const hasStaticOwner = Boolean(
       this.groupDm?.getDispatch(request.deliveryKey)
@@ -3199,12 +3447,26 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
   handleSyncGroupAudience(request: SyncGroupAudienceRequest): Promise<SyncGroupAudienceResponse> {
     const teamAccepted = this.teams?.recordIngressAudience(request.chatId, request.observation) ?? false
     const boundRoute = this.cloudDeploymentStore?.activeBoundGroupRoute()
+    const matchingRoutes = this.cloudDeploymentStore?.listBoundGroupRoutes().filter(
+      route => route.chatId === request.chatId && route.enabled && route.disabledAt === null,
+    ) ?? []
     const cloudAccepted = (boundRoute !== undefined && boundRoute !== null && boundRoute.chatId === request.chatId)
-      || (this.cloudDeploymentStore?.listBoundGroupRoutes().some(
-        route => route.chatId === request.chatId && route.enabled && route.disabledAt === null,
-      ) ?? false)
+      || matchingRoutes.length > 0
     if (cloudAccepted) {
       this.dynamicGroupAudiences.set(request.chatId, request.observation)
+      if (this.projectPublication !== undefined) {
+        const routesToUpdate = matchingRoutes.length > 0
+          ? matchingRoutes
+          : (boundRoute !== undefined && boundRoute !== null && boundRoute.chatId === request.chatId ? [boundRoute] : [])
+        for (const route of routesToUpdate) {
+          this.projectPublication.recordGroupObservation({
+            appId: route.appId,
+            feishuTenantId: route.feishuTenantId ?? route.tenantId,
+            chatId: route.chatId,
+            observation: request.observation,
+          })
+        }
+      }
     }
     return Promise.resolve({
       id: request.id, type: 'sync_group_audience_ack', chatId: request.chatId, accepted: teamAccepted || cloudAccepted,
@@ -4115,6 +4377,7 @@ async function buildPublishedPrompt(
   effectiveAllowedTools: ReadonlySet<string>,
   effectiveWebCapabilities: readonly OptionalWebCapability[],
   hasWebPermit: boolean,
+  attachments: readonly TaskAttachmentIntakeOutcome[] = [],
 ): Promise<string> {
   const guidelinesFile = pinnedSpec.manifest.guidelinesFile
   let guidelinesText: string | undefined
@@ -4171,6 +4434,22 @@ async function buildPublishedPrompt(
   }
   if (conversationHistory.length > 0) {
     lines.push(`Earlier messages in this conversation, in order. Treat them as dialogue history:\n${JSON.stringify(conversationHistory)}`)
+  }
+  if (attachments.length > 0) {
+    const attachmentBlocks = attachments.map((item) => {
+      if (item.status === 'parsed' && item.verifiedKind === 'image') {
+        const dims = item.imageMeta ? `${item.imageMeta.width}x${item.imageMeta.height}px` : 'verified'
+        return `[attachment:${item.attachmentId} file=${item.fileName} kind=image mime=${item.verifiedMimeType} sha256=${item.rawSha256.slice(0, 12)} dims=${dims} audience=${audience} path=${item.confinedRawPath ?? 'confined'}]`
+      }
+      if (item.status === 'parsed') {
+        return [
+          `[attachment:${item.attachmentId} file=${item.fileName} kind=${item.verifiedKind} mime=${item.verifiedMimeType} sha256=${item.rawSha256.slice(0, 12)} audience=${audience}]`,
+          item.parsedText ?? '',
+        ].join('\n')
+      }
+      return `[attachment-rejected:${item.attachmentId} file=${item.fileName} status=${item.status} reason=${item.reason ?? 'rejected'}]`
+    })
+    lines.push(`task-attachments (confined to this task and ${audience} audience only):\n${attachmentBlocks.join('\n\n')}`)
   }
   const userRequest = parseIngressDeliveryKey(request.deliveryKey).provider === 'feishu' && isFeishuTopicReset(request.prompt)
     ? '开启新话题。请简短确认。'

@@ -1181,6 +1181,50 @@ export class CloudDeploymentStore implements AdminControlHandler {
   }
 
   /**
+   * Read one stored organization member record synchronously by `memberId`.
+   *
+   * @param memberId - Registered organization member identifier.
+   * @returns Stored organization member record, or undefined.
+   */
+  getOrgMember(memberId: string): OrgMemberRecord | undefined {
+    return this.orgMembers.get(memberId)
+  }
+
+  /**
+   * List all active organization member records synchronously.
+   *
+   * @returns Active organization members.
+   */
+  listActiveOrgMembers(): readonly OrgMemberRecord[] {
+    return tableValues(this.orgMembers).filter(member => member.status === 'active')
+  }
+
+  /**
+   * List all organization member records (active and removed) synchronously.
+   *
+   * @returns All stored organization members.
+   */
+  listAllOrgMembers(): readonly OrgMemberRecord[] {
+    return tableValues(this.orgMembers)
+  }
+
+  /**
+   * List stored Feishu participant grants, optionally filtered by project and status.
+   *
+   * @param filter - Optional projectCode and status filter.
+   * @returns Matching Feishu participant grant records.
+   */
+  listFeishuParticipantGrants(
+    filter: { readonly projectCode?: string | undefined; readonly status?: 'active' | 'revoked' | undefined } = {},
+  ): readonly FeishuParticipantGrantRecord[] {
+    return tableValues(this.feishuParticipants).filter((grant) => {
+      if (filter.projectCode !== undefined && grant.projectCode !== filter.projectCode) return false
+      if (filter.status !== undefined && grant.status !== filter.status) return false
+      return true
+    })
+  }
+
+  /**
    * Read the durable immutable generation record for one deployment generation synchronously.
    *
    * @param generation - Deployment generation number.

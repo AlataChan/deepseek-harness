@@ -3,9 +3,9 @@
 use crate::{
     forward_carrier_events, AdminBroker, AdminBrokerApiRequestArgs, AdminBrokerApiResponse,
     AdminIsolationStatus, CacheBundleArgs, CacheBundleResult, DesktopShell, DownlinkEvent,
-    ExchangeAdminSessionArgs, ExchangeAdminSessionResult, RedactedAdminSessionInfo, RuntimeConfig,
-    SshHostKeyProbeResult, SshInstallArgs, SshInstallResult, SshVerifyChallengeArgs,
-    SshVerifyChallengeResult, TrustSshHostKeyArgs,
+    ExchangeAdminSessionArgs, ExchangeAdminSessionResult, ProjectPublicationBrokerArgs,
+    RedactedAdminSessionInfo, RuntimeConfig, SshHostKeyProbeResult, SshInstallArgs,
+    SshInstallResult, SshVerifyChallengeArgs, SshVerifyChallengeResult, TrustSshHostKeyArgs,
 };
 use std::fs::OpenOptions;
 use std::io::Write;
@@ -144,6 +144,16 @@ fn admin_broker_admin_api(
     broker: State<'_, AdminBrokerState>,
 ) -> Result<AdminBrokerApiResponse, String> {
     broker.0.admin_api_request(&args)
+}
+
+/// Execute a confirmed non-host designated manager project-publication decision or reconciliation
+/// using the enrolled member device token (never touches SSH host admin sessions).
+#[tauri::command]
+fn admin_broker_confirm_project_publication(
+    args: ProjectPublicationBrokerArgs,
+    broker: State<'_, AdminBrokerState>,
+) -> Result<AdminBrokerApiResponse, String> {
+    broker.0.confirm_project_publication(&args)
 }
 
 /// Display the system file chooser without exposing a key path to JavaScript.
@@ -1231,6 +1241,7 @@ pub fn run() {
             admin_broker_exchange_admin_session,
             admin_broker_privileged_request,
             admin_broker_admin_api,
+            admin_broker_confirm_project_publication,
             admin_broker_pick_bootstrap_identity,
             admin_broker_discover_linux,
             admin_broker_cloud_model,

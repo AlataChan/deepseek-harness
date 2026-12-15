@@ -57,6 +57,7 @@
     "lib/desktop.js",
     "lib/card-channel.js",
     "lib/cloud-cli-plugin.js",
+    "lib/attachment-parser-worker.js",
     "lib/types/**/*.d.ts"
   ],
   "license": "MIT",

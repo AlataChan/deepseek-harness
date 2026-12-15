@@ -135,6 +135,8 @@ export function CloudReleaseReviewForm({
   const [audienceScope, setAudienceScope] = useState<CloudAudienceScope>(draft?.audienceScope ?? 'narrow')
   const [orgWideConfirmed, setOrgWideConfirmed] = useState(false)
   const [groupReadable, setGroupReadable] = useState(false)
+  const [groupReadablePaths, setGroupReadablePaths] = useState<readonly string[]>([])
+  const [enableProjectMaterialTools, setEnableProjectMaterialTools] = useState(false)
   const [privateWebSearch, setPrivateWebSearch] = useState(false)
   const [privateWebFetch, setPrivateWebFetch] = useState(false)
   const [groupWebSearch, setGroupWebSearch] = useState(false)
@@ -145,7 +147,14 @@ export function CloudReleaseReviewForm({
   const [restoreGroupFetch, setRestoreGroupFetch] = useState(false)
   const [fetchedCapabilityStatus, setFetchedCapabilityStatus] = useState<CloudCapabilityStatusClient | null>(null)
   const liveCapabilityStatus = injectedCapabilityStatus !== undefined ? injectedCapabilityStatus : fetchedCapabilityStatus
-  useEffect(() => { if (selectedPaths.length === 0) setGroupReadable(false) }, [selectedPaths.length])
+  useEffect(() => {
+    if (selectedPaths.length === 0) {
+      setGroupReadable(false)
+      setGroupReadablePaths([])
+    } else {
+      setGroupReadablePaths(prev => prev.filter(p => selectedPaths.includes(p)))
+    }
+  }, [selectedPaths])
   useEffect(() => {
     if (injectedCapabilityStatus !== undefined || !orgStatus?.connected || !actions.getCapabilityStatus) return
     const controller = new AbortController()
@@ -358,15 +367,22 @@ export function CloudReleaseReviewForm({
     if (!previewBound) throw new Error(t('cloudReviewScanRequired'))
     if (!resolvedRoute) throw new Error(t('cloudReviewMissingInventory'))
     const shareFiles = !direct && selectedPaths.length > 0 && groupReadable
+    const effectiveGroupReadablePaths = shareFiles
+      ? (groupReadablePaths.length > 0 ? groupReadablePaths.filter(p => selectedPaths.includes(p)) : [...selectedPaths])
+      : []
     const reviewedFiles = buildReviewedFiles()
     const webGrants = direct ? undefined : buildWebGrantsPayload()
+    const supportsProjectMaterialTools = Boolean(
+      inventory?.installedTools.includes('project_material_search')
+      && inventory.installedTools.includes('save_task_deliverable'),
+    )
     return {
       sourceKind: selectedCandidate.kind,
       sourceId: selectedCandidate.id,
       workspaceDir: selectedPaths.length ? normalizedWorkspaceDir : '',
       selectedRelativePaths: [...selectedPaths],
       reviewedFiles,
-      ...(shareFiles ? { groupReadablePaths: [...selectedPaths] } : {}),
+      ...(shareFiles ? { groupReadablePaths: effectiveGroupReadablePaths } : {}),
       guidelinesFile: selectedPaths.length ? guidelinesFile : '',
       projectCode: projectCode.trim(),
       defaultModelRoute: resolvedRoute,
@@ -379,6 +395,7 @@ export function CloudReleaseReviewForm({
       defaultModelCredentialRef: modelCredentialRef.trim(),
       stripLocalOnlyCapabilities: stripLocalOnly,
       ...(webGrants !== undefined ? { webGrants } : {}),
+      ...(!direct && supportsProjectMaterialTools && enableProjectMaterialTools ? { enableProjectMaterialTools: true } : {}),
       desiredAudience: {
         dmMode: 'verified_grant_only',
         groupReadable: shareFiles,
@@ -831,12 +848,61 @@ export function CloudReleaseReviewForm({
           </div>
         )}
         {selectedPaths.length > 0 ? (
-          <label className={css.checkboxRow}>
-            <input type="checkbox" checked={groupReadable}
-              onChange={(e) => { setGroupReadable(e.target.checked) }} disabled={busy} />
-            <span>{t('cloudGroupReadable')}</span>
-          </label>
+          <>
+            <label className={css.checkboxRow}>
+              <input
+                type="checkbox"
+                checked={groupReadable}
+                data-testid="review-group-readable-toggle"
+                onChange={(e) => {
+                  const next = e.target.checked
+                  setGroupReadable(next)
+                  setGroupReadablePaths(next ? [...selectedPaths] : [])
+                }}
+                disabled={busy}
+              />
+              <span>{t('cloudGroupReadable')}</span>
+            </label>
+            {groupReadable && (
+              <div className={css.fields} data-testid="review-group-readable-files">
+                <p className={css.hint}>{t('cloudReviewGroupReadableFilesHint')}</p>
+                {selectedPaths.map(relPath => (
+                  <label key={relPath} className={css.checkboxRow}>
+                    <input
+                      type="checkbox"
+                      checked={groupReadablePaths.includes(relPath)}
+                      disabled={busy}
+                      data-testid={`review-group-readable-file-${relPath}`}
+                      onChange={(e) => {
+                        setGroupReadablePaths(prev => (
+                          e.target.checked
+                            ? Array.from(new Set([...prev, relPath]))
+                            : prev.filter(item => item !== relPath)
+                        ))
+                      }}
+                    />
+                    <span>{relPath}</span>
+                  </label>
+                ))}
+              </div>
+            )}
+          </>
         ) : <p className={css.hint}>{t('cloudGroupFilesHint')}</p>}
+        {Boolean(
+          inventory?.installedTools.includes('project_material_search')
+          && inventory.installedTools.includes('save_task_deliverable'),
+        ) && (
+          <label className={css.checkboxRow}>
+            <input
+              type="checkbox"
+              checked={enableProjectMaterialTools}
+              disabled={busy}
+              data-testid="review-project-material-tools-toggle"
+              onChange={(e) => { setEnableProjectMaterialTools(e.target.checked) }}
+            />
+            <span>{t('cloudReviewProjectMaterialTools')}</span>
+          </label>
+        )}
       </div>}
       {publishDirect && selectedCandidate?.kind === 'employee' && selectedPaths.length > 0 &&
         <p className={css.hint}>{t('sharedFileNotice')}</p>}

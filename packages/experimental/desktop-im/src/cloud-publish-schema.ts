@@ -448,6 +448,7 @@ export const cloudPreflightInputSchema = z.object({
   extraRequiredSkills: z.array(cloudSkillRequirementClientSchema).max(64).optional(),
   stripLocalOnlyCapabilities: z.boolean().optional(),
   webGrants: cloudSeatWebGrantsClientSchema.optional(),
+  enableProjectMaterialTools: z.boolean().optional(),
   seatOverrides: z.record(z.string().min(1), seatPublishOverrideInputSchema).optional(),
   desiredAudience: z.object({
     dmMode: z.enum(['verified_grant_only', 'disabled']).optional(),
@@ -1230,3 +1231,277 @@ export const cloudPublicationInboxResultSchema = z.object({
 
 /** Server-backed publication inbox result. */
 export type CloudPublicationInboxResult = z.infer<typeof cloudPublicationInboxResultSchema>
+
+// ---------------------------------------------------------------------------
+// Phase B: Authorized cloud tasks, bounded attachments, immutable artifacts,
+// local continuation import, and separate project-owner publication inbox
+// ---------------------------------------------------------------------------
+
+/** Deliverable kind for immutable versioned cloud artifacts. */
+export const cloudArtifactKindClientSchema = z.enum(['draft', 'report', 'checklist', 'table'])
+
+/** Deliverable kind tag. */
+export type CloudArtifactKindClient = z.infer<typeof cloudArtifactKindClientSchema>
+
+/** Browser-safe metadata for one bounded inbound task attachment. */
+export const cloudTaskAttachmentClientSchema = z.object({
+  attachmentId: z.string().min(1),
+  taskId: z.string().min(1),
+  deliveryKey: z.string().min(1),
+  tenantId: z.string().min(1),
+  projectCode: z.string().min(1),
+  ownerPersonKey: z.string().min(1),
+  audience: z.enum(['private', 'group']),
+  boundGroupChatId: z.string().min(1).nullable(),
+  fileName: z.string().min(1),
+  declaredKind: z.enum(['pdf', 'document', 'table', 'image']),
+  verifiedKind: z.enum(['pdf', 'document', 'table', 'image']).nullable(),
+  verifiedMimeType: z.string().min(1).nullable(),
+  rawSha256: z.string().regex(/^[0-9a-f]{64}$/),
+  rawBytes: z.number().int().nonnegative(),
+  parsedSha256: z.string().regex(/^[0-9a-f]{64}$/).nullable(),
+  status: z.enum([
+    'parsed',
+    'rejected_type_mismatch',
+    'rejected_oversized',
+    'rejected_unqualified_model',
+    'parse_failed',
+  ]),
+  reason: z.string().nullable(),
+  imageWidth: z.number().int().positive().nullable().optional(),
+  imageHeight: z.number().int().positive().nullable().optional(),
+  createdAt: z.string(),
+}).strict()
+
+/** Redacted inbound attachment status visible on an authorized cloud task. */
+export type CloudTaskAttachmentClient = z.infer<typeof cloudTaskAttachmentClientSchema>
+
+/** Browser-safe immutable versioned artifact metadata. */
+export const cloudArtifactVersionClientSchema = z.object({
+  artifactId: z.uuid(),
+  version: z.number().int().positive(),
+  versionLabel: z.string().min(1),
+  tenantId: z.string().min(1),
+  projectCode: z.string().min(1),
+  taskId: z.string().min(1),
+  deliveryKey: z.string().min(1),
+  employeeId: z.string().min(1),
+  revisionId: z.string().min(1),
+  generation: z.number().int().nonnegative(),
+  snapshotVersion: z.string().min(1),
+  kind: cloudArtifactKindClientSchema,
+  title: z.string().min(1),
+  fileName: z.string().min(1),
+  mimeType: z.string().min(1),
+  bytes: z.number().int().nonnegative(),
+  sha256: z.string().regex(/^[0-9a-f]{64}$/),
+  ownerPersonKey: z.string().min(1),
+  ownerMemberId: z.string().min(1).nullable(),
+  originAudience: z.enum(['private', 'group']),
+  boundGroupChatId: z.string().min(1).nullable(),
+  sourceRefs: z.array(z.string().min(1)),
+  approvedGroupChatIds: z.array(z.string().min(1)),
+  approvedPublicationIds: z.array(z.string().min(1)),
+  createdAt: z.string(),
+}).strict()
+
+/** Immutable cloud artifact metadata returned to Desktop UI. */
+export type CloudArtifactVersionClient = z.infer<typeof cloudArtifactVersionClientSchema>
+
+/** Browser-safe authorized cloud task progress, attachments, and deliverables view. */
+export const cloudAuthorizedTaskClientSchema = z.object({
+  taskId: z.string().min(1),
+  deliveryKey: z.string().min(1),
+  tenantId: z.string().min(1),
+  projectCode: z.string().min(1),
+  employeeId: z.string().min(1),
+  revisionId: z.string().min(1),
+  generation: z.number().int().nonnegative(),
+  snapshotVersion: z.string().min(1),
+  title: z.string().min(1),
+  originAudience: z.enum(['private', 'group']),
+  boundGroupChatId: z.string().min(1).nullable(),
+  recipientPolicy: z.enum(['dm_only', 'group_notice_and_dm', 'approved_snapshot_to_group', 'group_reply']),
+  executionStatus: z.enum(['admitted', 'completed', 'failed', 'cancelled']),
+  deliveryStatus: z.enum(['pending', 'sent', 'unknown', 'suppressed']),
+  deliveryMessageId: z.string().min(1).nullable(),
+  deliveryDestination: z.string().min(1).nullable(),
+  resultText: z.string().nullable(),
+  resultSha256: z.string().regex(/^[0-9a-f]{64}$/).nullable(),
+  sourceRefs: z.array(z.string().min(1)),
+  hasPrivateAttachments: z.boolean(),
+  accessMode: z.enum(['owner_private', 'approved_group']),
+  attachments: z.array(cloudTaskAttachmentClientSchema),
+  artifacts: z.array(cloudArtifactVersionClientSchema),
+  createdAt: z.string(),
+  updatedAt: z.string(),
+  completedAt: z.string().nullable(),
+}).strict()
+
+/** Authorized cloud task view returned to Desktop UI. */
+export type CloudAuthorizedTaskClient = z.infer<typeof cloudAuthorizedTaskClientSchema>
+
+/** Input for digest-verified atomic import of a cloud artifact into a user-owned local folder. */
+export const cloudArtifactImportInputSchema = z.object({
+  taskId: z.string().trim().min(1).max(128),
+  artifactId: z.uuid(),
+  version: z.number().int().positive(),
+  expectedSha256: z.string().regex(/^[0-9a-f]{64}$/),
+  targetDirectory: z.string().trim().min(1).max(4096),
+  fileName: z.string().trim().min(1).max(255).optional(),
+  collisionPolicy: z.enum(['fail', 'rename', 'overwrite']).default('rename'),
+}).strict()
+
+/** Input accepted by `DesktopIm.importCloudArtifact`. */
+export type CloudArtifactImportInput = z.input<typeof cloudArtifactImportInputSchema>
+
+/** Durable local continuation reference linking a downloaded cloud artifact without pushing edits back to Linux. */
+export const cloudContinuationReferenceClientSchema = z.object({
+  schemaVersion: z.literal(1),
+  tenantId: z.string().min(1),
+  projectCode: z.string().min(1),
+  taskId: z.string().min(1),
+  revisionId: z.string().min(1),
+  generation: z.number().int().nonnegative(),
+  snapshotVersion: z.string().min(1),
+  artifactId: z.uuid(),
+  version: z.number().int().positive(),
+  versionLabel: z.string().min(1),
+  kind: cloudArtifactKindClientSchema,
+  title: z.string().min(1),
+  fileName: z.string().min(1),
+  mimeType: z.string().min(1),
+  bytes: z.number().int().nonnegative(),
+  sha256: z.string().regex(/^[0-9a-f]{64}$/),
+  sourceRefs: z.array(z.string().min(1)),
+  importedPath: z.string().min(1),
+  importedAt: z.string(),
+}).strict()
+
+/** Local continuation reference returned after verified cloud artifact import. */
+export type CloudContinuationReferenceClient = z.infer<typeof cloudContinuationReferenceClientSchema>
+
+/** Result of digest-verified atomic import of a cloud artifact into Desktop. */
+export const cloudArtifactImportResultSchema = cloudContinuationReferenceClientSchema
+
+/** Verified local import result returned to Desktop UI. */
+export type CloudArtifactImportResult = z.infer<typeof cloudArtifactImportResultSchema>
+
+/** Durable lifecycle state of a project-owner private-to-group publication request. */
+export const cloudProjectPublicationStateClientSchema = z.enum([
+  'pending_approval',
+  'approved_queued',
+  'rejected',
+  'expired',
+  'sending',
+  'sent',
+  'uncertain',
+  'suspended',
+  'suppressed',
+  'failed',
+])
+
+/** Project-owner publication lifecycle state. */
+export type CloudProjectPublicationStateClient = z.infer<typeof cloudProjectPublicationStateClientSchema>
+
+/** Designated project approver entry recorded on a project publication request. */
+export const cloudProjectPublicationApproverClientSchema = z.object({
+  personKey: z.string().min(1),
+  appId: z.string().min(1),
+  tenantId: z.string().min(1),
+  family: z.enum(['open_id', 'user_id', 'union_id']),
+  value: z.string().min(1),
+  resolvedMemberId: z.string().min(1).nullable(),
+}).strict()
+
+/** Browser-safe durable project-owner publication record displayed in the separate project publication inbox. */
+export const cloudProjectPublicationRecordClientSchema = z.object({
+  publicationId: z.uuid(),
+  clientRequestId: z.string().min(1),
+  bindingDigest: z.string().regex(/^[0-9a-f]{64}$/),
+  idempotencyKey: z.string().min(1).max(50),
+  tenantId: z.string().min(1),
+  projectCode: z.string().min(1),
+  employeeId: z.string().min(1),
+  taskId: z.string().min(1),
+  deliveryKey: z.string().min(1),
+  revisionId: z.string().min(1),
+  generation: z.number().int().nonnegative(),
+  sourceSnapshotVersion: z.string().min(1),
+  payloadKind: z.enum(['text_summary', 'artifact_version']),
+  summaryText: z.string().min(1),
+  summarySha256: z.string().regex(/^[0-9a-f]{64}$/),
+  artifactId: z.uuid().nullable(),
+  artifactVersion: z.number().int().positive().nullable(),
+  artifactFileName: z.string().min(1).nullable(),
+  artifactSha256: z.string().regex(/^[0-9a-f]{64}$/).nullable(),
+  artifactBytes: z.number().int().nonnegative().nullable(),
+  artifactKind: cloudArtifactKindClientSchema.nullable(),
+  sourceRefs: z.array(z.string().min(1)),
+  destinationChatId: z.string().min(1),
+  destinationRouteId: z.string().min(1),
+  destinationAppId: z.string().min(1),
+  destinationFeishuTenantId: z.string().min(1),
+  requesterMemberId: z.string().min(1).nullable(),
+  requesterPersonKey: z.string().min(1),
+  designatedApprovers: z.array(cloudProjectPublicationApproverClientSchema),
+  state: cloudProjectPublicationStateClientSchema,
+  expiresAt: z.string(),
+  decidedAt: z.string().nullable(),
+  decidedByMemberId: z.string().min(1).nullable(),
+  decidedByPersonKey: z.string().min(1).nullable(),
+  decisionSurface: z.enum(['desktop_broker', 'feishu_card']).nullable(),
+  decisionReason: z.string().nullable(),
+  feishuCard: z.object({
+    chatId: z.string().min(1),
+    openMessageId: z.string().min(1),
+    publishedAt: z.string(),
+  }).strict().nullable(),
+  sendAttempts: z.number().int().nonnegative(),
+  lastAttemptAt: z.string().nullable(),
+  sentAt: z.string().nullable(),
+  platformMessageId: z.string().min(1).nullable(),
+  denialCode: z.string().min(1).nullable(),
+  lastError: z.string().nullable(),
+  settlement: z.object({
+    outcome: z.enum(['confirmed_sent', 'confirmed_not_sent_retry', 'confirmed_not_sent_cancel']),
+    settledByMemberId: z.string().min(1).nullable(),
+    settledByPersonKey: z.string().min(1),
+    settledAt: z.string(),
+    reason: z.string().min(1),
+    platformMessageId: z.string().min(1).nullable(),
+  }).strict().nullable(),
+  createdAt: z.string(),
+  updatedAt: z.string(),
+  viewerRole: z.enum(['manager', 'requester', 'both']).optional(),
+}).strict()
+
+/** Durable project-owner publication record returned to Desktop UI. */
+export type CloudProjectPublicationRecordClient = z.infer<typeof cloudProjectPublicationRecordClientSchema>
+
+/** Input for a task owner requesting private-to-group publication through the designated project approver. */
+export const cloudProjectPublicationRequestInputSchema = z.object({
+  clientRequestId: z.string().trim().min(1).max(128).optional(),
+  taskId: z.string().trim().min(1).max(128),
+  destinationChatId: z.string().trim().min(1).max(256),
+  payloadKind: z.enum(['text_summary', 'artifact_version']),
+  summaryText: z.string().min(1).max(32_768).optional(),
+  artifactId: z.uuid().optional(),
+  artifactVersion: z.number().int().positive().optional(),
+}).strict()
+
+/** Input accepted by `DesktopIm.requestCloudProjectPublication`. */
+export type CloudProjectPublicationRequestInput = z.input<typeof cloudProjectPublicationRequestInputSchema>
+
+/** Pinned enrolled-device broker context handed to `broker.confirmProjectPublication` (never uses SSH admin sessions). */
+export const cloudProjectPublicationBrokerContextSchema = z.object({
+  record: cloudProjectPublicationRecordClientSchema,
+  organizationName: z.string().min(1),
+  endpointUrl: residentAdminEndpointUrlClientSchema,
+  caCertPem: z.string().min(1),
+  serverCertSha256: residentAdminSha256ClientSchema,
+  deviceToken: z.string().min(1),
+}).strict()
+
+/** Broker confirmation context returned by `DesktopIm.prepareCloudProjectPublicationBroker`. */
+export type CloudProjectPublicationBrokerContext = z.infer<typeof cloudProjectPublicationBrokerContextSchema>

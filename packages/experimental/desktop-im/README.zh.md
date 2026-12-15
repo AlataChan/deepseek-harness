@@ -67,6 +67,10 @@ kind: "package-bundle"
 | `CloudInspectResult` | 脱敏的 Linux 常驻服务快照，含版本列表、已绑定路由、活动挑战与审计日志 |
 | `CloudGroupBindingBeginResult` | 限时一次性飞书群引导绑定挑战及可复制验证码 |
 | `CloudGroupBindingConfirmResult` | 已确认的飞书群路由记录与已结算的挑战状态 |
+| `CloudAuthorizedTaskClient` | 已授权云端任务进度、附件解析状态、来源引用及可访问的不可变交付物列表 |
+| `CloudContinuationReferenceClient` | 经 SHA-256 校验的本地拉取元信息，将已导入的云端交付物版本关联回源任务与发布版本 |
+| `CloudProjectPublicationRecordClient` | 持久化私聊转群发布申请记录，包含载荷绑定摘要、指定审批人清单与送达对账状态 |
+| `ProjectPublicationBrokerContextClient` | 为非宿主机原生项目发布确认准备的已注册成员端点信任与 `dsh-dev.*` 令牌上下文 |
 
 <a id="model-experience"></a>
 ## 模型体验
@@ -83,6 +87,7 @@ kind: "package-bundle"
 
 - 这是单用户桌面连接，不是 Linux systemd 多租户部署。引导配对在本机直接采集精确平台 ID，不猜测显示名也不申请额外通讯录权限，同时保留手动配置用于受管或脚本部署。首版每个渠道支持一个授权私聊及用户组合；本机桌面设置无法检测同一 App ID 下的所有外部常驻监听。通用卡片注册器复用同一个飞书连接；可选的问题功能自行注册回调，不改变普通文字的会话路由。现有工具审批策略继续生效。真实飞书和钉钉应用权限、订阅及端到端私聊往返需通过获授权的线上测试应用验证，无密钥归一化器、传输夹具、RPC 及 WebKit 夹具测试不能证明真实平台往返结果。
 - 机构可要求使用高级设置中的硬件 SSH 认证。管理员操作依赖 macOS 原生隔离代理。普通成员设备可加入机构、提交申请并查看已授权结果。
+- 云端发布审核支持按文件勾选 `groupReadablePaths` 及按需开启 `enableProjectMaterialTools`。普通已注册成员设备无需静态成员房间配置即可查看已授权任务进度、通过 SHA-256 校验将交付物原子拉取到本地文件夹继续处理，并提交私聊转群发布申请。被指定的非宿主机项目审批人通过独立的 Tauri `admin_broker_confirm_project_publication` 原生确认通道仅凭成员设备令牌（`dsh-dev.*`）审批、拒绝或对账不确定投递，全程不创建也不接触宿主机管理员 SSH 会话。
 
 <a id="dev-note"></a>
 ### 开发备注

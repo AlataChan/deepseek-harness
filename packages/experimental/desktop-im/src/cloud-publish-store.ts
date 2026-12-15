@@ -21,6 +21,7 @@ import {
   classifyLocalOnlyCapability,
   createLinuxCapabilityInventory,
   deriveCloudReleaseFromLocalAuthoring,
+  downloadAndImportCloudArtifact,
   generateDeviceKeyPair,
   isSafeRelativeReleasePath,
   isSupportedStandingTeamId,
@@ -41,12 +42,16 @@ import {
 } from '@deepseek-ai/dsh-experimental-im-feishu/desktop'
 import {
   cloudActivateInputSchema,
+  cloudArtifactImportInputSchema,
+  cloudAuthorizedTaskClientSchema,
+  cloudContinuationReferenceClientSchema,
   cloudFirstAdminBeginInputSchema,
   cloudGroupBindingBeginInputSchema,
   cloudGroupBindingConfirmInputSchema,
   cloudInviteClaimInputSchema,
   cloudInviteInspectInputSchema,
   cloudPreflightInputSchema,
+  cloudProjectPublicationRequestInputSchema,
   cloudPublicationRequestSubmitInputSchema,
   cloudPublishDraftSchema,
   cloudRollbackInputSchema,
@@ -59,6 +64,10 @@ import {
   type CloudActivateInput,
   type CloudActivateResult,
   type CloudAdminChallengeBeginResult,
+  type CloudArtifactImportInput,
+  type CloudArtifactImportResult,
+  type CloudArtifactVersionClient,
+  type CloudAuthorizedTaskClient,
   type CloudCapabilityStatusClient,
   type CloudFirstAdminBeginInput,
   type CloudFirstAdminBeginResult,
@@ -74,6 +83,10 @@ import {
   type CloudOrgConnectionSummary,
   type CloudPreflightInput,
   type CloudPreflightResult,
+  type CloudProjectPublicationBrokerContext,
+  type CloudProjectPublicationRecordClient,
+  type CloudProjectPublicationRequestInput,
+  type CloudProjectPublicationStateClient,
   type CloudPublicationInboxResult,
   type CloudPublicationRequestClient,
   type CloudPublicationRequestSubmitInput,
@@ -1127,6 +1140,7 @@ export class CloudPublishStore {
         ...(input.extraRequiredSkills !== undefined ? { extraRequiredSkills: input.extraRequiredSkills } : {}),
         ...(input.stripLocalOnlyCapabilities !== undefined ? { stripLocalOnlyCapabilities: input.stripLocalOnlyCapabilities } : {}),
         ...(input.webGrants !== undefined ? { webGrants: input.webGrants } : {}),
+        ...(input.enableProjectMaterialTools !== undefined ? { enableProjectMaterialTools: input.enableProjectMaterialTools } : {}),
         ...(liveWebReadiness !== undefined ? { webReadiness: liveWebReadiness } : {}),
         ...(liveDisabledCapabilities.length > 0 ? { disabledCapabilities: liveDisabledCapabilities } : {}),
         ...(preVerifiedFiles !== undefined ? { preVerifiedFiles } : {}),
@@ -1991,6 +2005,170 @@ export class CloudPublishStore {
    */
   getCapabilityStatus(): Promise<CloudCapabilityStatusClient | null> {
     return this.mutate(() => this.fetchLiveCapabilityStatusLocked())
+  }
+
+  /**
+   * List authorized cloud tasks visible to the enrolled organization device (independent of static Team Room config).
+   *
+   * @param filter - Optional project code filter.
+   * @returns Authorized task progress, attachments, and deliverables.
+   */
+  async listCloudTasks(filter?: { readonly projectCode?: string | undefined }): Promise<readonly CloudAuthorizedTaskClient[]> {
+    const { client, deviceToken } = await this.requireEnrolledDeviceLocked()
+    const tasks = await this.callAdmin(() => client.listCloudTasks(deviceToken, filter))
+    return z.array(cloudAuthorizedTaskClientSchema).parse(tasks)
+  }
+
+  /**
+   * Retrieve live progress, attachments, and deliverables for one authorized cloud task.
+   *
+   * @param taskId - Cloud task identifier.
+   * @returns Authorized cloud task view.
+   */
+  async getCloudTask(taskId: string): Promise<CloudAuthorizedTaskClient> {
+    const trimmed = taskId.trim()
+    if (!trimmed) throw new RemoteError('desktopIm/cloud-invalid-input', 'taskId is required', {})
+    const { client, deviceToken } = await this.requireEnrolledDeviceLocked()
+    const task = await this.callAdmin(() => client.getCloudTask(deviceToken, trimmed))
+    return cloudAuthorizedTaskClientSchema.parse(task)
+  }
+
+  /**
+   * List immutable versioned artifacts visible to the enrolled organization device.
+   *
+   * @param filter - Optional taskId or projectCode filter.
+   * @returns Authorized artifact versions.
+   */
+  async listCloudArtifacts(filter?: {
+    readonly taskId?: string | undefined
+    readonly projectCode?: string | undefined
+  }): Promise<readonly CloudArtifactVersionClient[]> {
+    const { client, deviceToken } = await this.requireEnrolledDeviceLocked()
+    return this.callAdmin(() => client.listCloudArtifacts(deviceToken, filter))
+  }
+
+  /**
+   * Perform digest-verified chunked download and atomic local import of an authorized cloud
+   * artifact into a user-owned local folder for Desktop continuation (strictly local; never syncs edits back to Linux).
+   *
+   * @param rawInput - Task ID, artifact UUID, version, expected SHA-256, destination directory, optional file name, and collision policy.
+   * @returns Verified local continuation reference including imported path and SHA-256 digest.
+   */
+  async importCloudArtifact(rawInput: CloudArtifactImportInput): Promise<CloudArtifactImportResult> {
+    const input = cloudArtifactImportInputSchema.parse(rawInput)
+    const { client, deviceToken } = await this.requireEnrolledDeviceLocked()
+    const reference = await this.callAdmin(() => downloadAndImportCloudArtifact({
+      taskId: input.taskId,
+      artifactId: input.artifactId,
+      version: input.version,
+      expectedSha256: input.expectedSha256,
+      destinationDir: input.targetDirectory,
+      ...(input.fileName !== undefined ? { targetFileName: input.fileName } : {}),
+      collisionPolicy: input.collisionPolicy,
+      fetchChunk: params => client.readCloudArtifactChunk(deviceToken, params),
+    }))
+    return cloudContinuationReferenceClientSchema.parse(reference)
+  }
+
+  /**
+   * Submit a project-owner private-to-group publication request pinned to exact task, revision,
+   * material digest or immutable artifact version, and bound group destination.
+   *
+   * @param rawInput - Task ID, destination group chat ID, payload kind, and text or artifact coordinates.
+   * @returns Created durable project publication record and idempotency flag.
+   */
+  async requestCloudProjectPublication(rawInput: CloudProjectPublicationRequestInput): Promise<{
+    readonly record: CloudProjectPublicationRecordClient
+    readonly idempotentReplay: boolean
+  }> {
+    const input = cloudProjectPublicationRequestInputSchema.parse(rawInput)
+    const { client, deviceToken } = await this.requireEnrolledDeviceLocked()
+    const res = await this.callAdmin(() => client.requestProjectPublication(deviceToken, {
+      clientRequestId: input.clientRequestId ?? randomUUID(),
+      taskId: input.taskId,
+      destinationChatId: input.destinationChatId,
+      payloadKind: input.payloadKind,
+      ...(input.summaryText !== undefined ? { summaryText: input.summaryText } : {}),
+      ...(input.artifactId !== undefined ? { artifactId: input.artifactId } : {}),
+      ...(input.artifactVersion !== undefined ? { artifactVersion: input.artifactVersion } : {}),
+    }))
+    return { record: res.record, idempotentReplay: res.deduplicated }
+  }
+
+  /**
+   * List durable project-owner publication records where the enrolled member is requester or designated manager.
+   *
+   * @param filter - Optional project code or lifecycle state filter.
+   * @returns Separate non-admin project publication inbox records.
+   */
+  async listCloudProjectPublications(filter?: {
+    readonly projectCode?: string | undefined
+    readonly state?: CloudProjectPublicationStateClient | undefined
+  }): Promise<readonly CloudProjectPublicationRecordClient[]> {
+    const { client, deviceToken } = await this.requireEnrolledDeviceLocked()
+    const listed = await this.callAdmin(() => client.listProjectPublications(deviceToken, filter))
+    return listed.requests
+  }
+
+  /**
+   * Look up a single durable project-owner publication record by UUID.
+   *
+   * @param publicationId - Project publication UUID.
+   * @returns Durable publication record with viewer role.
+   */
+  async getCloudProjectPublication(publicationId: string): Promise<CloudProjectPublicationRecordClient> {
+    const trimmed = publicationId.trim()
+    if (!trimmed) throw new RemoteError('desktopIm/cloud-invalid-input', 'publicationId is required', {})
+    const { client, deviceToken } = await this.requireEnrolledDeviceLocked()
+    return this.callAdmin(() => client.getProjectPublication(deviceToken, trimmed))
+  }
+
+  /**
+   * Dispatch an approved project-owner publication to its bound Feishu group after live pre-send checks.
+   *
+   * @param publicationId - Project publication UUID.
+   * @returns Updated durable publication record.
+   */
+  async dispatchCloudProjectPublication(publicationId: string): Promise<{ readonly record: CloudProjectPublicationRecordClient }> {
+    const trimmed = publicationId.trim()
+    if (!trimmed) throw new RemoteError('desktopIm/cloud-invalid-input', 'publicationId is required', {})
+    const { client, deviceToken } = await this.requireEnrolledDeviceLocked()
+    return this.callAdmin(() => client.dispatchProjectPublication(deviceToken, trimmed))
+  }
+
+  /**
+   * Prepare pinned TLS and enrolled-device context for the native Rust broker's non-host project
+   * publication confirmation prompt (`admin_broker_confirm_project_publication`).
+   * Never requires or uses an SSH host-admin session.
+   *
+   * @param publicationId - Project publication UUID to approve, reject, or reconcile.
+   * @returns Live publication record plus pinned TLS trust anchor and enrolled member device token.
+   */
+  async prepareCloudProjectPublicationBroker(publicationId: string): Promise<CloudProjectPublicationBrokerContext> {
+    const trimmed = publicationId.trim()
+    if (!trimmed) throw new RemoteError('desktopIm/cloud-invalid-input', 'publicationId is required', {})
+    const { client, deviceToken } = await this.requireEnrolledDeviceLocked()
+    const endpointUrl = this.state.endpointUrl
+    const caCertPem = this.state.caCertPem
+    const serverCertSha256 = this.state.serverCertSha256
+    if (!endpointUrl || !caCertPem || !serverCertSha256) {
+      throw new RemoteError('desktopIm/cloud-not-configured', 'Pinned Linux TLS trust anchor is required for native confirmation', {})
+    }
+    const record = await this.callAdmin(() => client.getProjectPublication(deviceToken, trimmed))
+    if (record.viewerRole !== 'manager' && record.viewerRole !== 'both') {
+      throw new RemoteError('desktopIm/cloud-admin-rejected', 'Only a designated project approver can decide or reconcile this project publication', {
+        code: 'NOT_DESIGNATED_MANAGER',
+        statusCode: 403,
+      })
+    }
+    return {
+      record,
+      organizationName: this.state.organizationName ?? this.state.tenantId ?? record.tenantId,
+      endpointUrl,
+      caCertPem,
+      serverCertSha256,
+      deviceToken,
+    }
   }
 
   private supportsManifestV3(): boolean {

@@ -35,6 +35,15 @@ import {
 import { publicationAudienceScopeSchema, type PublicationRequestRecord } from './cloud-org-schema.ts'
 import { sharedChatListInput, sharedChatReadInput, sharedChatSendInput, SharedChatError, type SharedEmployeeChat } from './shared-employee-chat.ts'
 import { identifierFamilies } from './person-identity.ts'
+import {
+  CloudArtifactError,
+  MAX_ARTIFACT_DOWNLOAD_CHUNK_BYTES,
+} from './cloud-artifact-store.ts'
+import {
+  CloudProjectPublicationError,
+  projectPublicationStateSchema,
+  type CloudProjectPublicationService,
+} from './cloud-project-publication.ts'
 
 /** Validated deployment configuration for the separate Linux tenant admin TLS 1.3 listener. */
 export const residentAdminTlsConfigSchema = z.object({
@@ -62,6 +71,82 @@ export type ResidentAdminTlsRawConfig = z.input<typeof residentAdminTlsConfigSch
 
 /** Validated configuration for `ResidentAdminTlsServer`. */
 export type ResidentAdminTlsConfig = z.output<typeof residentAdminTlsConfigSchema>
+
+const orgTasksListBodySchema = z.object({
+  projectCode: z.string().trim().min(1).max(128).optional(),
+}).strict()
+
+const orgTaskGetBodySchema = z.object({
+  taskId: z.string().trim().min(1).max(256),
+}).strict()
+
+const orgArtifactsListBodySchema = z.object({
+  taskId: z.string().trim().min(1).max(256).optional(),
+  projectCode: z.string().trim().min(1).max(128).optional(),
+}).strict()
+
+const orgArtifactChunkBodySchema = z.object({
+  taskId: z.string().trim().min(1).max(256),
+  artifactId: z.uuid(),
+  version: z.number().int().positive(),
+  expectedSha256: z.string().regex(/^[0-9a-f]{64}$/),
+  offset: z.number().int().nonnegative(),
+  length: z.number().int().positive().max(MAX_ARTIFACT_DOWNLOAD_CHUNK_BYTES).default(MAX_ARTIFACT_DOWNLOAD_CHUNK_BYTES),
+}).strict()
+
+const orgProjectPubRequestBodySchema = z.object({
+  clientRequestId: z.string().trim().min(1).max(128),
+  taskId: z.string().trim().min(1).max(256),
+  destinationChatId: z.string().trim().min(1).max(256),
+  payloadKind: z.enum(['text_summary', 'artifact_version']),
+  summaryText: z.string().max(16_384).optional(),
+  artifactId: z.uuid().optional(),
+  artifactVersion: z.number().int().positive().optional(),
+  surface: z.enum(['desktop_broker', 'cli_request']).optional(),
+}).strict()
+
+const orgProjectPubListBodySchema = z.object({
+  status: projectPublicationStateSchema.optional(),
+  projectCode: z.string().trim().min(1).max(128).optional(),
+}).strict()
+
+const orgProjectPubGetBodySchema = z.object({
+  publicationId: z.uuid(),
+}).strict()
+
+const orgProjectPubDecideBodySchema = z.object({
+  publicationId: z.uuid(),
+  decision: z.enum(['approve', 'reject']),
+  expectedTaskId: z.string().trim().min(1).max(256),
+  expectedRevisionId: z.string().trim().min(1).max(128),
+  expectedDestinationChatId: z.string().trim().min(1).max(256),
+  expectedBindingDigest: z.string().regex(/^[0-9a-f]{64}$/),
+  expectedSummarySha256: z.string().regex(/^[0-9a-f]{64}$/).optional(),
+  expectedArtifactId: z.uuid().nullable().optional(),
+  expectedArtifactVersion: z.number().int().positive().nullable().optional(),
+  expectedArtifactSha256: z.string().regex(/^[0-9a-f]{64}$/).nullable().optional(),
+  reason: z.string().max(512).optional(),
+  autoDispatch: z.boolean().optional(),
+}).strict()
+
+const orgProjectPubDispatchBodySchema = z.object({
+  publicationId: z.uuid(),
+}).strict()
+
+const orgProjectPubReconcileBodySchema = z.object({
+  publicationId: z.uuid(),
+  outcome: z.enum(['confirmed_sent', 'confirmed_not_sent_retry', 'confirmed_not_sent_cancel']),
+  reason: z.string().trim().min(1).max(512),
+  platformMessageId: z.string().trim().min(1).max(256).nullable().optional(),
+  expectedTaskId: z.string().trim().min(1).max(256).optional(),
+  expectedRevisionId: z.string().trim().min(1).max(128).optional(),
+  expectedDestinationChatId: z.string().trim().min(1).max(256).optional(),
+  expectedBindingDigest: z.string().regex(/^[0-9a-f]{64}$/).optional(),
+  expectedSummarySha256: z.string().regex(/^[0-9a-f]{64}$/).optional(),
+  expectedArtifactId: z.uuid().nullable().optional(),
+  expectedArtifactVersion: z.number().int().positive().nullable().optional(),
+  expectedArtifactSha256: z.string().regex(/^[0-9a-f]{64}$/).nullable().optional(),
+}).strict()
 
 const emptyBodySchema = z.object({}).strict()
 
@@ -291,12 +376,14 @@ export class ResidentAdminTlsServer {
    * @param store - Sole-writer tenant deployment store.
    * @param now - Optional deterministic clock for rate limits and tests.
    * @param sharedChat - Resident member conversation service.
+   * @param projectPublication - Optional Phase B project publication and task/artifact download service.
    */
   constructor(
     rawConfig: ResidentAdminTlsRawConfig,
     private readonly store: CloudDeploymentStore,
     private readonly now: () => number = Date.now,
     private readonly sharedChat?: SharedEmployeeChat,
+    private readonly projectPublication?: CloudProjectPublicationService,
   ) {
     this.config = residentAdminTlsConfigSchema.parse(rawConfig)
   }
@@ -591,6 +678,16 @@ export class ResidentAdminTlsServer {
         || pathname === '/v1/org/requests/get'
         || pathname === '/v1/org/deployments/check-access'
         || pathname === '/v1/org/capabilities/status'
+        || pathname === '/v1/org/tasks/list'
+        || pathname === '/v1/org/tasks/get'
+        || pathname === '/v1/org/artifacts/list'
+        || pathname === '/v1/org/artifacts/chunk'
+        || pathname === '/v1/org/project-publications/request'
+        || pathname === '/v1/org/project-publications/list'
+        || pathname === '/v1/org/project-publications/get'
+        || pathname === '/v1/org/project-publications/decide'
+        || pathname === '/v1/org/project-publications/dispatch'
+        || pathname === '/v1/org/project-publications/reconcile'
       ) {
         const device = this.authenticateDeviceRequest(req)
         if (!this.consumeQuota(this.mutationTimestamps, this.config.mutationRateLimitWindowMs, this.config.maxMutationsPerWindow)) {
@@ -812,6 +909,148 @@ export class ResidentAdminTlsServer {
               return
             }
             sendJson(res, 200, { access })
+            return
+          }
+          case '/v1/org/tasks/list': {
+            if (!this.projectPublication) {
+              sendJson(res, 503, { code: 'PHASE_B_UNAVAILABLE', message: 'Project task progress service is unavailable' })
+              return
+            }
+            const parsed = orgTasksListBodySchema.safeParse(parsedJson)
+            if (!parsed.success) {
+              sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'Invalid tasks list filter' })
+              return
+            }
+            const tasks = await this.projectPublication.listAuthorizedTasks(device, parsed.data)
+            sendJson(res, 200, { tasks })
+            return
+          }
+          case '/v1/org/tasks/get': {
+            if (!this.projectPublication) {
+              sendJson(res, 503, { code: 'PHASE_B_UNAVAILABLE', message: 'Project task progress service is unavailable' })
+              return
+            }
+            const parsed = orgTaskGetBodySchema.safeParse(parsedJson)
+            if (!parsed.success) {
+              sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'taskId is required' })
+              return
+            }
+            const task = await this.projectPublication.getAuthorizedTask(device, parsed.data.taskId)
+            sendJson(res, 200, { task })
+            return
+          }
+          case '/v1/org/artifacts/list': {
+            if (!this.projectPublication) {
+              sendJson(res, 503, { code: 'PHASE_B_UNAVAILABLE', message: 'Artifact store service is unavailable' })
+              return
+            }
+            const parsed = orgArtifactsListBodySchema.safeParse(parsedJson)
+            if (!parsed.success) {
+              sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'Invalid artifacts list filter' })
+              return
+            }
+            const artifacts = await this.projectPublication.listAuthorizedArtifacts(device, parsed.data)
+            sendJson(res, 200, { artifacts })
+            return
+          }
+          case '/v1/org/artifacts/chunk': {
+            if (!this.projectPublication) {
+              sendJson(res, 503, { code: 'PHASE_B_UNAVAILABLE', message: 'Artifact download service is unavailable' })
+              return
+            }
+            const parsed = orgArtifactChunkBodySchema.safeParse(parsedJson)
+            if (!parsed.success) {
+              sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'Invalid artifact chunk request fields' })
+              return
+            }
+            const chunk = await this.projectPublication.readAuthorizedArtifactChunk(device, parsed.data)
+            sendJson(res, 200, { chunk })
+            return
+          }
+          case '/v1/org/project-publications/request': {
+            if (!this.projectPublication) {
+              sendJson(res, 503, { code: 'PHASE_B_UNAVAILABLE', message: 'Project publication service is unavailable' })
+              return
+            }
+            const parsed = orgProjectPubRequestBodySchema.safeParse(parsedJson)
+            if (!parsed.success) {
+              sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'Invalid project publication request fields' })
+              return
+            }
+            const { surface, ...reqInput } = parsed.data
+            const result = await this.projectPublication.requestPublication(device, reqInput, surface ?? 'desktop_broker')
+            sendJson(res, 200, result)
+            return
+          }
+          case '/v1/org/project-publications/list': {
+            if (!this.projectPublication) {
+              sendJson(res, 503, { code: 'PHASE_B_UNAVAILABLE', message: 'Project publication service is unavailable' })
+              return
+            }
+            const parsed = orgProjectPubListBodySchema.safeParse(parsedJson)
+            if (!parsed.success) {
+              sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'Invalid project publication list filter' })
+              return
+            }
+            sendJson(res, 200, this.projectPublication.listPublicationsForDevice(device, parsed.data))
+            return
+          }
+          case '/v1/org/project-publications/get': {
+            if (!this.projectPublication) {
+              sendJson(res, 503, { code: 'PHASE_B_UNAVAILABLE', message: 'Project publication service is unavailable' })
+              return
+            }
+            const parsed = orgProjectPubGetBodySchema.safeParse(parsedJson)
+            if (!parsed.success) {
+              sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'publicationId is required' })
+              return
+            }
+            const record = this.projectPublication.getPublicationForDevice(device, parsed.data.publicationId)
+            sendJson(res, 200, { record })
+            return
+          }
+          case '/v1/org/project-publications/decide': {
+            if (!this.projectPublication) {
+              sendJson(res, 503, { code: 'PHASE_B_UNAVAILABLE', message: 'Project publication service is unavailable' })
+              return
+            }
+            const parsed = orgProjectPubDecideBodySchema.safeParse(parsedJson)
+            if (!parsed.success) {
+              sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'Invalid project publication decision payload' })
+              return
+            }
+            const result = await this.projectPublication.decideByEnrolledManager(device, parsed.data)
+            sendJson(res, 200, result)
+            return
+          }
+          case '/v1/org/project-publications/dispatch': {
+            if (!this.projectPublication) {
+              sendJson(res, 503, { code: 'PHASE_B_UNAVAILABLE', message: 'Project publication service is unavailable' })
+              return
+            }
+            const parsed = orgProjectPubDispatchBodySchema.safeParse(parsedJson)
+            if (!parsed.success) {
+              sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'publicationId is required' })
+              return
+            }
+            // Verify caller is either requester or designated manager before triggering dispatch.
+            this.projectPublication.getPublicationForDevice(device, parsed.data.publicationId)
+            const record = await this.projectPublication.dispatchPublication(parsed.data.publicationId)
+            sendJson(res, 200, { record })
+            return
+          }
+          case '/v1/org/project-publications/reconcile': {
+            if (!this.projectPublication) {
+              sendJson(res, 503, { code: 'PHASE_B_UNAVAILABLE', message: 'Project publication service is unavailable' })
+              return
+            }
+            const parsed = orgProjectPubReconcileBodySchema.safeParse(parsedJson)
+            if (!parsed.success) {
+              sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'Invalid project publication reconcile payload' })
+              return
+            }
+            const result = await this.projectPublication.reconcileUncertainPublication(device, parsed.data)
+            sendJson(res, 200, result)
             return
           }
         }
@@ -1127,6 +1366,23 @@ export class ResidentAdminTlsServer {
     } catch (error) {
       if (error instanceof SharedChatError) {
         sendJson(res, error.status, { code: error.code, message: error.message })
+        return
+      }
+      if (error instanceof CloudProjectPublicationError) {
+        sendJson(res, error.statusCode, {
+          code: error.code,
+          message: error.message,
+          ...(error.record !== undefined ? { record: error.record } : {}),
+        })
+        return
+      }
+      if (error instanceof CloudArtifactError) {
+        const status = error.code === 'ARTIFACT_NOT_FOUND' || error.code === 'TASK_NOT_FOUND'
+          ? 404
+          : error.code === 'ARTIFACT_DIGEST_MISMATCH'
+            ? 409
+            : 400
+        sendJson(res, status, { code: error.code, message: error.message })
         return
       }
       if (error instanceof CloudDeploymentError) {

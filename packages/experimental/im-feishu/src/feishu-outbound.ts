@@ -461,6 +461,94 @@ export class FeishuOutboundClient {
   }
 
   /**
+   * Download a bounded Feishu message file or image resource with strict Content-Length and streaming byte ceilings.
+   *
+   * @param request - Message ID, file/image resource key, resource type, and maximum allowed byte size.
+   * @returns Raw bounded bytes and observed Content-Type header.
+   */
+  async downloadMessageResource(request: {
+    readonly messageId: string
+    readonly resourceKey: string
+    readonly resourceType: 'file' | 'image'
+    readonly maxBytes: number
+  }): Promise<{ readonly bytes: Buffer; readonly contentType: string | null }> {
+    const token = await this.getTenantAccessToken()
+    const url = `${this.domain}/open-apis/im/v1/messages/${encodeURIComponent(request.messageId)}/resources/${encodeURIComponent(request.resourceKey)}?type=${encodeURIComponent(request.resourceType)}`
+    const controller = new AbortController()
+    const timer = setTimeout(() => { controller.abort() }, this.timeoutMs)
+    try {
+      const response = await this.fetch(url, {
+        method: 'GET',
+        headers: { Authorization: `Bearer ${token}` },
+        signal: controller.signal,
+        redirect: 'error',
+      })
+      if (response.status < 200 || response.status >= 300) {
+        throw new FeishuOutboundError(
+          `Failed to download Feishu message resource: HTTP ${response.status} ${response.statusText}`,
+          response.status,
+        )
+      }
+      const declaredLen = response.headers.get('content-length')
+      if (declaredLen !== null) {
+        const parsedLen = Number.parseInt(declaredLen, 10)
+        if (Number.isFinite(parsedLen) && parsedLen > request.maxBytes) {
+          throw new FeishuOutboundError(
+            `Feishu resource Content-Length ${parsedLen} exceeds maximum allowed ${request.maxBytes} bytes`,
+            413,
+          )
+        }
+      }
+      const chunks: Buffer[] = []
+      let total = 0
+      if (response.body) {
+        const reader = response.body.getReader()
+        try {
+          while (true) {
+            const { done, value } = await reader.read()
+            if (done) break
+            if (!value) continue
+            total += value.byteLength
+            if (total > request.maxBytes) {
+              await reader.cancel().catch(() => undefined)
+              throw new FeishuOutboundError(
+                `Feishu resource stream exceeded maximum allowed ${request.maxBytes} bytes`,
+                413,
+              )
+            }
+            chunks.push(Buffer.from(value))
+          }
+        } finally {
+          reader.releaseLock()
+        }
+      } else {
+        const arrayBuf = await response.arrayBuffer()
+        if (arrayBuf.byteLength > request.maxBytes) {
+          throw new FeishuOutboundError(
+            `Feishu resource size ${arrayBuf.byteLength} exceeds maximum allowed ${request.maxBytes} bytes`,
+            413,
+          )
+        }
+        chunks.push(Buffer.from(arrayBuf))
+      }
+      return {
+        bytes: Buffer.concat(chunks),
+        contentType: response.headers.get('content-type'),
+      }
+    } catch (error: unknown) {
+      if (error instanceof FeishuOutboundError) throw error
+      if (error instanceof Error && error.name === 'AbortError') {
+        throw new FeishuOutboundError(`Feishu resource download timed out after ${this.timeoutMs}ms`, 408)
+      }
+      throw new FeishuOutboundError(
+        `Feishu resource download failed: ${error instanceof Error ? error.message : String(error)}`,
+      )
+    } finally {
+      clearTimeout(timer)
+    }
+  }
+
+  /**
    * Execute an HTTP request where the timeout covers the ENTIRE round trip
    * (both header reception and response body consumption).
    *

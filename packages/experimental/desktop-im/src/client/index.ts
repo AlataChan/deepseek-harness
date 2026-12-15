@@ -11,6 +11,9 @@ import { snapshotSchema } from '../schema.ts'
 import {
   cloudActivateResultSchema,
   cloudAdminChallengeBeginResultSchema,
+  cloudArtifactImportResultSchema,
+  cloudArtifactVersionClientSchema,
+  cloudAuthorizedTaskClientSchema,
   cloudCapabilityStatusClientSchema,
   cloudFirstAdminBeginResultSchema,
   cloudGroupBindingBeginResultSchema,
@@ -21,6 +24,8 @@ import {
   cloudInviteInspectResultSchema,
   cloudOrgConnectionSummarySchema,
   cloudPreflightResultSchema,
+  cloudProjectPublicationBrokerContextSchema,
+  cloudProjectPublicationRecordClientSchema,
   cloudPublicationInboxResultSchema,
   cloudPublicationRequestClientSchema,
   cloudPublicationRequestSubmitResultSchema,
@@ -231,6 +236,43 @@ export function apply(ctx: Context): void {
       ),
       getRequest: async requestId => cloudPublicationRequestClientSchema.parse(
         await call('desktopIm/getCloudPublicationRequest', { requestId }),
+      ),
+    },
+    tasks: {
+      pickDirectory,
+      listTasks: async filter => z.array(cloudAuthorizedTaskClientSchema).parse(
+        await call('desktopIm/listCloudTasks', filter === undefined ? {} : { filter }),
+      ),
+      getTask: async taskId => cloudAuthorizedTaskClientSchema.parse(
+        await call('desktopIm/getCloudTask', { taskId }),
+      ),
+      listArtifacts: async filter => z.array(cloudArtifactVersionClientSchema).parse(
+        await call('desktopIm/listCloudArtifacts', filter === undefined ? {} : { filter }),
+      ),
+      importArtifact: async input => cloudArtifactImportResultSchema.parse(
+        await call('desktopIm/importCloudArtifact', { input }),
+      ),
+      requestProjectPublication: async input => z.object({
+        record: cloudProjectPublicationRecordClientSchema,
+        idempotentReplay: z.boolean(),
+      }).strict().parse(
+        await call('desktopIm/requestCloudProjectPublication', { input }),
+      ),
+    },
+    projectPublications: {
+      listPublications: async filter => z.array(cloudProjectPublicationRecordClientSchema).parse(
+        await call('desktopIm/listCloudProjectPublications', filter === undefined ? {} : { filter }),
+      ),
+      getPublication: async publicationId => cloudProjectPublicationRecordClientSchema.parse(
+        await call('desktopIm/getCloudProjectPublication', { publicationId }),
+      ),
+      dispatchPublication: async publicationId => z.object({
+        record: cloudProjectPublicationRecordClientSchema,
+      }).strict().parse(
+        await call('desktopIm/dispatchCloudProjectPublication', { publicationId }),
+      ),
+      prepareBroker: async publicationId => cloudProjectPublicationBrokerContextSchema.parse(
+        await call('desktopIm/prepareCloudProjectPublicationBroker', { publicationId }),
       ),
     },
   } satisfies ResidentCloudActions

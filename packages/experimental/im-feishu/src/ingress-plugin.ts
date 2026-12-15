@@ -615,6 +615,12 @@ export async function apply(ctx: Context, rawConfig: IngressPluginRawConfig,
       maxOutboxAttempts: config.maxOutboxAttempts,
     }, storage, provider, sender, projectGroup, audienceLookup, publicationBridge, privateDmVerifier)
     ingress.attachDeploymentRouteStore(deploymentRouteStore, defaultOperators)
+    if (feishuChannel) {
+      ingress.attachAttachmentDownloader(
+        feishuChannel,
+        config.channel?.kind === 'feishu' ? { maxAttachmentBytes: config.channel.maxAttachmentBytes } : undefined,
+      )
+    }
     if (managedDingTalk) {
       const { clientId, corpId, conversationId, senderId, targetTenantId } = managedDingTalk
       const operatorId = defaultOperators[targetTenantId]

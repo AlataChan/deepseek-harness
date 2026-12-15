@@ -1,0 +1,518 @@
+/**
+ * Host-side Phase B verification for Desktop `CloudPublishStore` against a real TLS 1.3
+ * `ResidentAdminTlsServer` with ZERO static Team Room config:
+ * - Authoring & reviewed publication preserves per-file `groupReadablePaths` and `enableProjectMaterialTools`.
+ * - Two-identity isolation across enrolled Desktop devices (Alice owner vs Dave peer).
+ * - Authenticated chunked digest-verified local import (`importCloudArtifact`) produces a
+ *   `CloudContinuationReference` and rejects symlink targets & path traversal cleanly.
+ * - Distinct project-owner publication workflow:
+ *   - Alice submits via `requestCloudProjectPublication`.
+ *   - Undesignated host admin Carol is REJECTED by `prepareCloudProjectPublicationBroker` (`NOT_DESIGNATED_MANAGER`).
+ *   - Designated non-host manager Bob succeeds on `prepareCloudProjectPublicationBroker` using ONLY his
+ *     enrolled member device token (`dsh-dev.*`), approves via the HTTPS endpoint, and dispatches to the bound group.
+ */
+
+import { execFileSync } from 'node:child_process'
+import { createHash, X509Certificate } from 'node:crypto'
+import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { afterEach, describe, expect, it } from 'vitest'
+import { Context } from '@deepseek-ai/cordis'
+import Storage from '@deepseek-ai/dsh-storage'
+import { DomainFacility } from '@deepseek-ai/dsh-storage-domain'
+import { SqliteStorageBackend } from '@deepseek-ai/dsh-storage-sqlite'
+import {
+  CloudArtifactStore,
+  CloudDeploymentStore,
+  CloudProjectPublicationService,
+  PROJECT_MATERIAL_TOOLS,
+  RemoteResidentAdminClient,
+  ResidentAdminTlsServer,
+  cloudArtifactsDomainSpec,
+  cloudDeploymentDomainSpec,
+  cloudProjectPublicationsDomainSpec,
+  createLinuxCapabilityInventory,
+  deriveCloudReleaseFromLocalAuthoring,
+  encodeIngressDeliveryKey,
+  generateDeviceKeyPair,
+  initAdminRegister,
+  personKey,
+  signDeviceProof,
+  type AuthoredEmployeeProfileLike,
+  type VerifiedPerson,
+} from '@deepseek-ai/dsh-experimental-im-feishu'
+import { CloudPublishStore, type CloudPublishStoreOwner } from '../src/cloud-publish-store.ts'
+import type { ImSnapshot } from '../src/schema.ts'
+
+const ROUTE = { provider: 'deepseek-official', model: 'deepseek-flash' } as const
+const APP_ID = 'cli_desk_phase_b'
+const FEISHU_TENANT = 'org_desk_phase_b'
+const GROUP_CHAT_ID = 'oc_desk_group_b'
+
+const ALICE: VerifiedPerson = { provider: 'feishu', appId: APP_ID, tenantId: FEISHU_TENANT, family: 'open_id', value: 'ou_desk_alice' }
+const BOB_MANAGER: VerifiedPerson = { provider: 'feishu', appId: APP_ID, tenantId: FEISHU_TENANT, family: 'open_id', value: 'ou_desk_bob_mgr' }
+const CAROL_ADMIN: VerifiedPerson = { provider: 'feishu', appId: APP_ID, tenantId: FEISHU_TENANT, family: 'open_id', value: 'ou_desk_carol_adm' }
+const DAVE_PEER: VerifiedPerson = { provider: 'feishu', appId: APP_ID, tenantId: FEISHU_TENANT, family: 'open_id', value: 'ou_desk_dave_peer' }
+
+const EMPLOYEE: AuthoredEmployeeProfileLike = {
+  id: 'emp-desk-phase-b',
+  name: 'Desktop Phase B Specialist',
+  responsibility: 'Search approved project files and prepare deliverables.',
+  instructions: 'Cite approved files only.',
+  revision: 1,
+  defaultModel: ROUTE,
+  capabilities: { allowedTools: ['read', 'write', 'edit', 'ask_user_question'] },
+}
+
+const EMPTY_IM_SNAPSHOT: ImSnapshot = {
+  channel: 'feishu',
+  enabled: false,
+  phase: 'off',
+  secretConfigured: false,
+  config: null,
+  error: null,
+}
+
+const cleanups: Array<() => Promise<void>> = []
+
+afterEach(async () => {
+  while (cleanups.length > 0) {
+    await cleanups.pop()?.().catch(() => undefined)
+  }
+})
+
+async function generateCert(dir: string) {
+  const certPath = join(dir, 'server.crt')
+  const keyPath = join(dir, 'server.key')
+  execFileSync('openssl', [
+    'req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:prime256v1',
+    '-keyout', keyPath, '-out', certPath, '-days', '1', '-nodes',
+    '-subj', '/CN=127.0.0.1', '-addext', 'subjectAltName=IP:127.0.0.1,DNS:localhost',
+  ], { stdio: 'pipe' })
+  const certPem = await readFile(certPath, 'utf8')
+  const sha256 = createHash('sha256').update(new X509Certificate(certPem).raw).digest('hex')
+  return { certPath, keyPath, certPem, sha256 }
+}
+
+function makeOwner(initialToken?: string, initialKey?: string): CloudPublishStoreOwner {
+  let orgDeviceToken: string | undefined = initialToken
+  let adminToken: string | undefined
+  let deviceKey: string | undefined = initialKey
+  let pendingKey: string | undefined
+  return {
+    getAdminToken: () => Promise.resolve(adminToken),
+    setAdminToken: (t) => { adminToken = t; return Promise.resolve() },
+    clearAdminToken: () => { adminToken = undefined; return Promise.resolve() },
+    getOrgDeviceToken: () => Promise.resolve(orgDeviceToken),
+    setOrgDeviceToken: (t) => { orgDeviceToken = t; return Promise.resolve() },
+    clearOrgDeviceToken: () => { orgDeviceToken = undefined; return Promise.resolve() },
+    getOrgDevicePrivateKey: () => Promise.resolve(deviceKey),
+    setOrgDevicePrivateKey: (k) => { deviceKey = k; return Promise.resolve() },
+    clearOrgDevicePrivateKey: () => { deviceKey = undefined; return Promise.resolve() },
+    getPendingEnrollmentPrivateKey: () => Promise.resolve(pendingKey),
+    setPendingEnrollmentPrivateKey: (k) => { pendingKey = k; return Promise.resolve() },
+    clearPendingEnrollmentPrivateKey: () => { pendingKey = undefined; return Promise.resolve() },
+    getAssistants: () => ({
+      listProfiles: () => Promise.resolve([EMPLOYEE]),
+      getProfile: id => Promise.resolve(id === EMPLOYEE.id ? EMPLOYEE : undefined),
+      listTeams: () => Promise.resolve([]),
+      getTeam: () => Promise.resolve(undefined),
+      listSeats: () => Promise.resolve([]),
+    }),
+    listLocalProviders: () => ['deepseek-official'],
+    getLocalFeishuSnapshot: () => Promise.resolve(EMPTY_IM_SNAPSHOT),
+    disableLocalFeishu: () => Promise.resolve(EMPTY_IM_SNAPSHOT),
+    cancelLocalFeishuPairing: () => Promise.resolve(EMPTY_IM_SNAPSHOT),
+  }
+}
+
+describe('Phase B Desktop Host CloudPublishStore integration', () => {
+  it('supports atomic local artifact import without Team Room config, two-identity isolation, and designated non-host manager broker preparation', async () => {
+    const root = await realpath(await mkdtemp(join(tmpdir(), 'dsh-phase-b-desk-host-')))
+    cleanups.push(() => rm(root, { recursive: true, force: true }))
+    const stateDir = join(root, 'state')
+    const publishRoot = join(root, 'publish')
+    const wsDir = join(root, 'ws')
+    const importDir = join(root, 'local-import')
+    await Promise.all([
+      mkdir(stateDir, { recursive: true, mode: 0o700 }),
+      mkdir(publishRoot, { recursive: true, mode: 0o700 }),
+      mkdir(wsDir, { recursive: true, mode: 0o700 }),
+      mkdir(importDir, { recursive: true, mode: 0o700 }),
+    ])
+    await writeFile(join(wsDir, 'guidelines.md'), '# Group Guidelines\nPublic water pH benchmark: 7.0-7.8.\n', 'utf8')
+    await writeFile(join(wsDir, 'private-donors.md'), '# Private Donors\nSecret budget code.\n', 'utf8')
+
+    const registerPath = join(root, 'admin-register.json')
+    await initAdminRegister({
+      registerPath,
+      tenantId: 'tenant-desk-b',
+      organizationName: 'Desktop Phase B Org',
+      firstAdmin: {
+        memberId: 'carol-admin',
+        displayName: 'Carol Host Admin',
+        sshPrincipal: 'carol-admin@host',
+        authorizedProjects: ['proj-desk-b'],
+        feishuPerson: CAROL_ADMIN,
+      },
+      hostActor: 'it-root',
+    })
+
+    const ctx = new Context()
+    await ctx.plugin(Storage)
+    const sqlite = new SqliteStorageBackend({ path: join(stateDir, 'desk-b.sqlite'), journalMode: 'wal' })
+    const unreg = ctx.storage.backend.register('sqlite:desk-b', sqlite)
+    const facility = new DomainFacility(ctx, { backend: 'sqlite:desk-b', routes: {} })
+    const deployDomain = await facility.open(cloudDeploymentDomainSpec)
+    const artifactDomain = await facility.open(cloudArtifactsDomainSpec)
+    const pubDomain = await facility.open(cloudProjectPublicationsDomainSpec)
+    const cert = await generateCert(root)
+
+    const inventory = createLinuxCapabilityInventory({
+      tenantId: 'tenant-desk-b',
+      authorizedProjects: ['proj-desk-b'],
+      availableModelRoutes: [ROUTE],
+      provisionedModelCredentialRefs: ['cred-deepseek-prod'],
+      installedTools: ['ask_user_question', 'read', 'write', 'edit', ...PROJECT_MATERIAL_TOOLS],
+    })
+
+    const deploymentStore = await CloudDeploymentStore.open({
+      domain: deployDomain,
+      stateDirectory: stateDir,
+      publishRoot,
+      adminRegisterPath: registerPath,
+      organizationName: 'Desktop Phase B Org',
+      getInventory: () => inventory,
+      initialSeed: { projectCode: 'proj-desk-b', ingressEnabled: true },
+      ingressCoordinator: {
+        prepareRoute: async cmd => ({ prepared: true, generation: cmd.generation }),
+        commitRoute: async cmd => ({ committed: true, activeGeneration: cmd.generation }),
+        inspectRequest: async () => ({ prepared: false, committed: false }),
+        inspectListenerStatus: async () => ({
+          configuredAppId: APP_ID,
+          botOpenId: 'ou_bot_desk_b',
+          websocketState: 'connected',
+          listenerState: 'active',
+          activeIngressEnabled: true,
+          activeGroupRouteChatId: null,
+          releasedApps: {},
+        }),
+        activateParticipantDmBinding: async cmd => ({ status: 'activated', bindingKey: `${cmd.appId}:${cmd.dmChatId}:${cmd.senderId}` }),
+        revokeParticipantDmBinding: async () => ({ revoked: true }),
+      },
+    })
+    const artifactStore = new CloudArtifactStore(artifactDomain, publishRoot)
+    const sentMessages: Array<{ chatId: string; text: string }> = []
+    const pubService = new CloudProjectPublicationService(pubDomain, deploymentStore, artifactStore)
+    pubService.attachOutboundSender({
+      sendApprovedPublication: async (params) => {
+        sentMessages.push({ chatId: params.destinationChatId, text: params.text })
+        return { kind: 'sent', platformMessageId: `om_desk_sent_${sentMessages.length}` }
+      },
+    })
+
+    const tlsServer = new ResidentAdminTlsServer(
+      { host: '127.0.0.1', port: 0, certPath: cert.certPath, keyPath: cert.keyPath },
+      deploymentStore,
+      Date.now,
+      undefined,
+      pubService,
+    )
+    const addr = await tlsServer.listen()
+    const endpointUrl = `https://${addr.host}:${addr.port}`
+    cleanups.push(async () => {
+      await tlsServer.close().catch(() => undefined)
+      await facility.closeAll().catch(() => undefined)
+      await sqlite.close().catch(() => undefined)
+      unreg()
+      await ctx.fiber.dispose().catch(() => undefined)
+    })
+
+    const rawClient = new RemoteResidentAdminClient({ endpointUrl, caCertPem: cert.certPem, serverCertSha256: cert.sha256 })
+
+    // Enroll Carol (host admin, NOT designated project manager).
+    const carolKeys = generateDeviceKeyPair()
+    const carolBegin = await rawClient.beginFirstAdminEnrollment({
+      memberId: 'carol-admin',
+      deviceLabel: 'Carol Admin Mac',
+      publicKeyPem: carolKeys.publicKeyPem,
+    })
+    await deploymentStore.verifySshChallenge({
+      tenantId: 'tenant-desk-b',
+      challengeId: carolBegin.challengeId,
+      nonce: carolBegin.nonce,
+      memberId: 'carol-admin',
+      deviceId: carolBegin.deviceId,
+      publicKeyFingerprint: carolKeys.publicKeyFingerprint,
+      verifiedSshPrincipal: 'carol-admin@host',
+      sshKeyKind: 'admin_personal',
+    })
+    const carolDone = await rawClient.completeFirstAdminEnrollment({
+      enrollmentId: carolBegin.enrollmentId,
+      challengeId: carolBegin.challengeId,
+      signatureBase64: signDeviceProof(carolKeys.privateKeyPem, carolBegin.proofChallenge),
+    })
+    const adminSessionToken = carolDone.adminSession.sessionToken
+    const adminActor = deploymentStore.authenticateAdminSessionToken(adminSessionToken)
+
+    const enrollDesktopMember = async (memberId: string, displayName: string, person: VerifiedPerson, dmChatId: string) => {
+      const invite = await rawClient.createInvitation(adminSessionToken, {
+        intendedMemberId: memberId,
+        intendedDisplayName: displayName,
+        authorizedProjects: ['proj-desk-b'],
+        intendedFeishuPerson: person,
+      })
+      const storeDir = join(root, `desk-${memberId}`)
+      await mkdir(storeDir, { recursive: true, mode: 0o700 })
+      const deskStore = new CloudPublishStore(storeDir, makeOwner())
+      await deskStore.load()
+      const claimed = await deskStore.claimCloudInvite({
+        endpointUrl,
+        caCertPem: cert.certPem,
+        serverCertSha256: cert.sha256,
+        inviteCode: invite.inviteCode,
+        deviceLabel: `${memberId}-desktop`,
+      })
+      await rawClient.confirmMemberEnrollment(adminSessionToken, {
+        enrollmentId: claimed.enrollment.enrollmentId,
+        verificationCode: claimed.enrollment.verificationCode,
+      })
+      await deskStore.completeCloudInvite(claimed.enrollment.enrollmentId)
+
+      const pBegin = await deploymentStore.beginParticipantVerification(adminActor, {
+        appId: APP_ID,
+        projectCode: 'proj-desk-b',
+        label: displayName,
+        memberId,
+      })
+      await deploymentStore.consumeParticipantVerificationChallenge({
+        appId: APP_ID,
+        tenantId: FEISHU_TENANT,
+        chatId: dmChatId,
+        chatType: 'p2p',
+        sender: person,
+        text: pBegin.code,
+        eventId: `evt_verify_${memberId}`,
+      })
+      await deploymentStore.confirmParticipantGrant(adminActor, { challengeId: pBegin.challenge.challengeId })
+      return { store: deskStore }
+    }
+
+    const carolDeskDir = join(root, 'desk-carol')
+    await mkdir(carolDeskDir, { recursive: true, mode: 0o700 })
+    const carolDesk = new CloudPublishStore(carolDeskDir, makeOwner(carolDone.deviceToken, carolKeys.privateKeyPem))
+    await carolDesk.load()
+    await carolDesk.saveEnrolledFirstAdminDevice({
+      source: 'native_ssh_bootstrap',
+      endpointUrl,
+      caCertPem: cert.certPem,
+      serverCertSha256: cert.sha256,
+      tenantId: 'tenant-desk-b',
+      memberId: 'carol-admin',
+      deviceId: carolDone.device.deviceId,
+      publicKeyFingerprint: carolKeys.publicKeyFingerprint,
+      deviceToken: carolDone.deviceToken,
+    })
+
+    const alice = await enrollDesktopMember('alice-owner', 'Alice Owner', ALICE, 'oc_dm_desk_alice')
+    const bob = await enrollDesktopMember('bob-manager', 'Bob Manager', BOB_MANAGER, 'oc_dm_desk_bob')
+    const dave = await enrollDesktopMember('dave-peer', 'Dave Peer', DAVE_PEER, 'oc_dm_desk_dave')
+
+    // Activate revision with guidelines.md group-readable, private-donors.md private-only, and ONLY Bob designated as approver.
+    const derived = await deriveCloudReleaseFromLocalAuthoring({
+      source: { kind: 'employee', profile: EMPLOYEE },
+      tenantId: 'tenant-desk-b',
+      projectCode: 'proj-desk-b',
+      workspaceDir: wsDir,
+      selectedRelativePaths: ['guidelines.md', 'private-donors.md'],
+      groupReadablePaths: ['guidelines.md'],
+      guidelinesFile: 'guidelines.md',
+      defaultModelRoute: ROUTE,
+      defaultModelCredentialRef: 'cred-deepseek-prod',
+      enableProjectMaterialTools: true,
+      desiredAudience: {
+        dmMode: 'verified_grant_only',
+        groupReadable: true,
+        groupDeliveryPolicy: 'approved_snapshot_to_group',
+        approvers: [BOB_MANAGER],
+        readers: [ALICE, BOB_MANAGER, DAVE_PEER],
+      },
+      inventory,
+    })
+    const staged = await rawClient.stageRevision(adminSessionToken, {
+      uploadRequestId: 'desk-b-stage-1',
+      manifest: derived.manifest,
+      files: derived.files,
+    })
+    const activated = await rawClient.activateRevision(adminSessionToken, {
+      activationRequestId: 'desk-b-act-1',
+      revisionId: staged.revision.revisionId,
+      expectedActiveRevisionId: deploymentStore.currentActiveState().activeRevisionId,
+      enableIngress: true,
+    })
+    const rev = activated.revision
+
+    // Bind Feishu group with ONLY Bob as designated approver + fresh observation.
+    const grpChallenge = await rawClient.beginGroupBinding(adminSessionToken, {
+      appId: APP_ID,
+      projectCode: 'proj-desk-b',
+      targetRevisionId: rev.revisionId,
+      authorizedSender: BOB_MANAGER,
+    })
+    await deploymentStore.consumeGroupBindingChallenge({
+      appId: APP_ID,
+      tenantId: FEISHU_TENANT,
+      chatId: GROUP_CHAT_ID,
+      chatType: 'group',
+      botMentioned: true,
+      eventId: 'evt_desk_grp_1',
+      sender: BOB_MANAGER,
+      text: grpChallenge.code,
+    })
+    await rawClient.confirmGroupBinding(adminSessionToken, {
+      challengeId: grpChallenge.challenge.challengeId,
+      botOpenId: 'ou_bot_desk_b',
+      recipientPolicy: 'approved_snapshot_to_group',
+      groupReadable: true,
+      approvers: [BOB_MANAGER],
+    })
+    pubService.recordGroupObservation({
+      appId: APP_ID,
+      feishuTenantId: FEISHU_TENANT,
+      chatId: GROUP_CHAT_ID,
+      observation: {
+        complete: true,
+        members: [personKey(ALICE), personKey(BOB_MANAGER), personKey(DAVE_PEER)],
+        observedAt: new Date().toISOString(),
+      },
+    })
+
+    // Seed one completed private task & immutable artifact v1 for Alice.
+    const deliveryKey = encodeIngressDeliveryKey({
+      provider: 'feishu', appId: APP_ID, tenantId: FEISHU_TENANT, chatId: 'oc_dm_desk_alice',
+      chatType: 'p2p', senderFamily: 'open_id', senderId: ALICE.value, eventId: 'evt_desk_task_1',
+    })
+    const taskId = 'task-desk-b-1'
+    await artifactStore.recordTaskAdmitted({
+      taskId,
+      deliveryKey,
+      tenantId: 'tenant-desk-b',
+      projectCode: 'proj-desk-b',
+      employeeId: EMPLOYEE.id,
+      revisionId: rev.revisionId,
+      generation: rev.generation,
+      snapshotVersion: rev.snapshotVersion!,
+      title: 'Desktop River Summary',
+      ownerPersonKey: personKey(ALICE),
+      ownerMemberId: 'alice-owner',
+      originAudience: 'private',
+      boundGroupChatId: null,
+      recipientPolicy: 'dm_only',
+    })
+    await artifactStore.recordTaskSourceCitations(taskId, ['guidelines.md'])
+    await artifactStore.recordTaskExecutionOutcome(deliveryKey, {
+      executionStatus: 'completed',
+      resultText: 'River pH benchmark verified from guidelines.md.',
+    })
+    await artifactStore.recordTaskDeliverySettlement(deliveryKey, {
+      deliveryStatus: 'sent',
+      deliveryMessageId: 'om_dm_desk_1',
+      deliveryDestination: 'oc_dm_desk_alice',
+    })
+    const artBytes = Buffer.from('# Desktop River Brief v1\nApproved pH 7.0-7.8.\n', 'utf8')
+    const art = await artifactStore.sealArtifactVersion({
+      tenantId: 'tenant-desk-b',
+      projectCode: 'proj-desk-b',
+      taskId,
+      deliveryKey,
+      employeeId: EMPLOYEE.id,
+      revisionId: rev.revisionId,
+      generation: rev.generation,
+      snapshotVersion: rev.snapshotVersion!,
+      kind: 'report',
+      title: 'Desktop River Brief',
+      fileName: 'desktop-river-brief.md',
+      mimeType: 'text/markdown',
+      content: artBytes,
+      ownerPersonKey: personKey(ALICE),
+      ownerMemberId: 'alice-owner',
+      originAudience: 'private',
+      boundGroupChatId: null,
+      sourceRefs: ['guidelines.md'],
+    })
+
+    // 1. Two-identity isolation on Desktop Host store: Dave sees 0 tasks and cannot import Alice's artifact!
+    expect(await dave.store.listCloudTasks({ projectCode: 'proj-desk-b' })).toHaveLength(0)
+    await expect(dave.store.importCloudArtifact({
+      taskId,
+      artifactId: art.artifactId,
+      version: art.version,
+      expectedSha256: art.sha256,
+      targetDirectory: importDir,
+    })).rejects.toThrow(/ACCESS_DENIED|neither the task owner/i)
+
+    // 2. Alice imports artifact to local folder with ZERO static Team Room config, verifies continuation reference & symlink rejection!
+    const aliceTasks = await alice.store.listCloudTasks({ projectCode: 'proj-desk-b' })
+    expect(aliceTasks).toHaveLength(1)
+    const contRef = await alice.store.importCloudArtifact({
+      taskId,
+      artifactId: art.artifactId,
+      version: art.version,
+      expectedSha256: art.sha256,
+      targetDirectory: importDir,
+      collisionPolicy: 'fail',
+    })
+    expect(contRef.sha256).toBe(art.sha256)
+    expect(await readFile(contRef.importedPath)).toEqual(artBytes)
+
+    const symDir = join(root, 'sym-dest')
+    await symlink(importDir, symDir)
+    await expect(alice.store.importCloudArtifact({
+      taskId,
+      artifactId: art.artifactId,
+      version: art.version,
+      expectedSha256: art.sha256,
+      targetDirectory: symDir,
+    })).rejects.toThrow(/symlink|SYMLINK_REJECTED/i)
+
+    // 3. Alice requests project publication; Carol (undesignated host admin) is REJECTED by prepareCloudProjectPublicationBroker!
+    const submitted = await alice.store.requestCloudProjectPublication({
+      clientRequestId: 'desk-pub-1',
+      taskId,
+      destinationChatId: GROUP_CHAT_ID,
+      payloadKind: 'artifact_version',
+      artifactId: art.artifactId,
+      artifactVersion: art.version,
+    })
+    expect(submitted.record.state).toBe('pending_approval')
+
+    await expect(carolDesk.prepareCloudProjectPublicationBroker(submitted.record.publicationId))
+      .rejects.toThrow(/NOT_DESIGNATED_MANAGER|designated project manager|ACCESS_DENIED|not authorized/i)
+
+    // 4. Designated non-host manager Bob prepares broker context with ONLY his member deviceToken (dsh-dev.*)!
+    const brokerCtx = await bob.store.prepareCloudProjectPublicationBroker(submitted.record.publicationId)
+    expect(brokerCtx.deviceToken.startsWith('dsh-dev.')).toBe(true)
+    expect(brokerCtx.record.publicationId).toBe(submitted.record.publicationId)
+    expect(brokerCtx.organizationName).toBe('Desktop Phase B Org')
+
+    // Approve using Bob's enrolled member token (same HTTP call Tauri native broker makes after OS confirmation) & dispatch!
+    const approved = await rawClient.decideProjectPublication(brokerCtx.deviceToken, {
+      publicationId: brokerCtx.record.publicationId,
+      decision: 'approve',
+      expectedTaskId: brokerCtx.record.taskId,
+      expectedRevisionId: brokerCtx.record.revisionId,
+      expectedDestinationChatId: brokerCtx.record.destinationChatId,
+      expectedBindingDigest: brokerCtx.record.bindingDigest,
+      expectedArtifactId: art.artifactId,
+      expectedArtifactVersion: art.version,
+      expectedArtifactSha256: art.sha256,
+    })
+    expect(approved.record.state).toBe('approved_queued')
+
+    const dispatched = await bob.store.dispatchCloudProjectPublication(submitted.record.publicationId)
+    expect(dispatched.record.state).toBe('sent')
+    expect(sentMessages).toHaveLength(1)
+    expect(sentMessages[0]?.chatId).toBe(GROUP_CHAT_ID)
+  })
+})

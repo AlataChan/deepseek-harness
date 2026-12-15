@@ -1,0 +1,454 @@
+// @vitest-environment jsdom
+/**
+ * Phase B Desktop Client UI verification:
+ * - `CloudReleaseReviewForm`: per-file `groupReadablePaths` checkboxes and `enableProjectMaterialTools` toggle.
+ * - `CloudTasksArtifactsSection`: task progress, attachment badges, digest-verified local folder import with
+ *   `CloudContinuationReference` notice, and private-to-group publication request submission.
+ * - `CloudProjectPublicationInboxSection`: designated non-host manager approval and uncertain reconciliation
+ *   routed EXCLUSIVELY through `broker.confirmProjectPublication` (never `broker.privilegedRequest`) without
+ *   requiring an SSH host-admin session!
+ */
+
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { CloudReleaseReviewForm, type CloudReleaseReviewActions } from '../src/client/CloudReleaseReviewForm.tsx'
+import { CloudTasksArtifactsSection, type CloudTasksArtifactsActions } from '../src/client/CloudTasksArtifactsSection.tsx'
+import { CloudProjectPublicationInboxSection, type CloudProjectPublicationInboxActions } from '../src/client/CloudProjectPublicationInboxSection.tsx'
+import { en, zh, type ImLocaleKey } from '../src/client/locales.ts'
+import type {
+  CloudAuthorizedTaskClient,
+  CloudContinuationReferenceClient,
+  CloudOrgConnectionSummary,
+  CloudProjectPublicationRecordClient,
+  LinuxCapabilitiesSnapshot,
+  ProjectPublicationBrokerContextClient,
+  PublishCandidate,
+} from '../src/cloud-publish-schema.ts'
+import type { NativeAdminBrokerClient } from '../src/client/native-broker.ts'
+
+afterEach(cleanup)
+
+const tZh = (key: ImLocaleKey) => zh[key]
+const tEn = (key: ImLocaleKey) => en[key]
+
+function makeMockBroker(overrides: Partial<NativeAdminBrokerClient> = {}): NativeAdminBrokerClient {
+  const unsupported = (): Promise<never> => Promise.reject(new Error('unexpected broker call in test'))
+  return {
+    cloudModel: unsupported,
+    cloudWebSearch: unsupported,
+    cloudFeishu: unsupported,
+    cloudDingTalk: unsupported,
+    savedLinuxStatus: unsupported,
+    reconnectSavedLinux: unsupported,
+    updateSavedLinuxKey: unsupported,
+    installSavedLinux: unsupported,
+    resumeSavedLinux: unsupported,
+    disconnectSavedLinux: unsupported,
+    pickBootstrapIdentity: unsupported,
+    discoverLinux: unsupported,
+    installLinux: unsupported,
+    enrollLinux: unsupported,
+    isolationStatus: unsupported,
+    sessionStatus: unsupported,
+    clearSession: unsupported,
+    probeSshHostKey: unsupported,
+    trustSshHostKey: unsupported,
+    sshVerifyChallenge: unsupported,
+    exchangeAdminSession: unsupported,
+    privilegedRequest: unsupported,
+    adminApiRequest: unsupported,
+    confirmProjectPublication: unsupported,
+    sshInstall: unsupported,
+    ...overrides,
+  }
+}
+
+const CAPABILITIES: LinuxCapabilitiesSnapshot = {
+  protocolVersions: [1],
+  manifestVersions: [1, 2, 3],
+  runtimeVersion: '0.2.1-alpha.1',
+  tenantId: 'tenant-b',
+  platform: 'linux',
+  installedTools: ['ask_user_question', 'read', 'write', 'edit', 'project_material_search', 'save_task_deliverable'],
+  installedSkills: [],
+  supportedStandingTeams: [],
+  availableModelRoutes: [{ provider: 'deepseek-official', model: 'deepseek-flash' }],
+  provisionedModelCredentialRefs: ['cred-deepseek-prod'],
+  authorizedProjects: ['proj-b'],
+  limits: { maxFiles: 64, maxFileBytes: 2_097_152, maxTotalBytes: 8_388_608, maxPromptChars: 32_768 },
+}
+
+const MEMBER_ORG_STATUS: CloudOrgConnectionSummary = {
+  configured: true,
+  connected: true,
+  endpointUrl: 'https://127.0.0.1:8444',
+  caCertPem: '-----BEGIN CERTIFICATE-----\nTEST\n-----END CERTIFICATE-----',
+  serverCertSha256: 'a'.repeat(64),
+  tenantId: 'tenant-b',
+  organizationName: 'Octopus Phase B NGO',
+  memberId: 'bob-manager',
+  displayName: 'Bob Manager',
+  role: 'member',
+  deviceId: '11111111-1111-4111-8111-111111111111',
+  deviceLabel: 'Bob Mac',
+  publicKeyFingerprint: 'b'.repeat(64),
+  authorizedProjects: ['proj-b'],
+  negotiatedProtocolVersion: 1,
+  capabilities: CAPABILITIES,
+  pendingEnrollment: null,
+  draft: null,
+}
+
+const EMPLOYEE_CANDIDATE: PublishCandidate = {
+  kind: 'employee',
+  id: 'emp-b-1',
+  name: 'River Phase B Assistant',
+  description: 'Search approved files and prepare deliverables.',
+  revision: 1,
+  rosterTemplate: null,
+  rosterSupported: true,
+  seatCount: 1,
+  seats: [{
+    seatId: 'emp-b-1',
+    name: 'River Phase B Assistant',
+    role: 'lead',
+    responsibility: 'Search approved files and prepare deliverables.',
+    modelRoute: { provider: 'deepseek-official', model: 'deepseek-flash' },
+    hasLocalOnlyCapabilities: false,
+    localOnlyDependencies: [],
+  }],
+}
+
+const SAMPLE_TASK: CloudAuthorizedTaskClient = {
+  taskId: 'task-ui-1',
+  deliveryKey: 'del-ui-1',
+  tenantId: 'tenant-b',
+  projectCode: 'proj-b',
+  employeeId: 'emp-b-1',
+  revisionId: 'rev-b-1',
+  generation: 1,
+  snapshotVersion: 'v1',
+  title: 'Prepare river water report',
+  originAudience: 'private',
+  boundGroupChatId: null,
+  recipientPolicy: 'dm_only',
+  executionStatus: 'completed',
+  deliveryStatus: 'sent',
+  deliveryMessageId: 'om_dm_1',
+  deliveryDestination: 'oc_dm_alice',
+  resultText: 'Completed report citing guidelines.md.',
+  resultSha256: 'c'.repeat(64),
+  sourceRefs: ['guidelines.md'],
+  hasPrivateAttachments: false,
+  accessMode: 'owner_private',
+  attachments: [
+    {
+      attachmentId: 'att-ui-1',
+      fileName: 'field-notes.pdf',
+      declaredKind: 'pdf',
+      verifiedKind: 'pdf',
+      rawBytes: 4096,
+      status: 'parsed',
+      reason: null,
+    },
+  ],
+  artifacts: [
+    {
+      artifactId: '22222222-2222-4222-8222-222222222222',
+      taskId: 'task-ui-1',
+      projectCode: 'proj-b',
+      employeeId: 'emp-b-1',
+      revisionId: 'rev-b-1',
+      snapshotVersion: 'v1',
+      version: 1,
+      versionLabel: 'v1',
+      kind: 'report',
+      title: 'Monthly River Report',
+      fileName: 'river-report.md',
+      mimeType: 'text/markdown',
+      bytes: 1024,
+      sha256: 'd'.repeat(64),
+      originAudience: 'private',
+      sourceRefs: ['guidelines.md'],
+      approvedGroupChatIds: [],
+      createdAt: '2026-12-14T10:00:00.000Z',
+    },
+  ],
+  createdAt: '2026-12-14T10:00:00.000Z',
+  updatedAt: '2026-12-14T10:01:00.000Z',
+  completedAt: '2026-12-14T10:01:00.000Z',
+}
+
+const SAMPLE_PUBLICATION: CloudProjectPublicationRecordClient = {
+  publicationId: '33333333-3333-4333-8333-333333333333',
+  clientRequestId: 'req-ui-1',
+  bindingDigest: 'e'.repeat(64),
+  idempotencyKey: 'ppub_1234567890',
+  tenantId: 'tenant-b',
+  projectCode: 'proj-b',
+  employeeId: 'emp-b-1',
+  taskId: 'task-ui-1',
+  deliveryKey: 'del-ui-1',
+  revisionId: 'rev-b-1',
+  generation: 1,
+  sourceSnapshotVersion: 'v1',
+  payloadKind: 'artifact_version',
+  summaryText: 'River water quality summary',
+  summarySha256: 'f'.repeat(64),
+  artifactId: '22222222-2222-4222-8222-222222222222',
+  artifactVersion: 1,
+  artifactFileName: 'river-report.md',
+  artifactSha256: 'd'.repeat(64),
+  artifactBytes: 1024,
+  artifactKind: 'report',
+  sourceRefs: ['guidelines.md'],
+  destinationChatId: 'oc_group_b',
+  destinationRouteId: 'route-b',
+  destinationAppId: 'cli_b',
+  destinationFeishuTenantId: 'org_b',
+  requesterMemberId: 'alice-owner',
+  requesterPersonKey: 'feishu:cli_b:org_b:open_id:ou_alice',
+  designatedApprovers: [
+    {
+      personKey: 'feishu:cli_b:org_b:open_id:ou_bob',
+      appId: 'cli_b',
+      tenantId: 'org_b',
+      family: 'open_id',
+      value: 'ou_bob',
+      resolvedMemberId: 'bob-manager',
+    },
+  ],
+  state: 'pending_approval',
+  expiresAt: '2026-12-14T11:00:00.000Z',
+  decidedAt: null,
+  decidedByMemberId: null,
+  decidedByPersonKey: null,
+  decisionSurface: null,
+  decisionReason: null,
+  feishuCard: null,
+  sendAttempts: 0,
+  lastAttemptAt: null,
+  sentAt: null,
+  platformMessageId: null,
+  denialCode: null,
+  lastError: null,
+  settlement: null,
+  createdAt: '2026-12-14T10:02:00.000Z',
+  updatedAt: '2026-12-14T10:02:00.000Z',
+  viewerRole: 'manager',
+}
+
+describe('Phase B Desktop Client UI components', () => {
+  it('CloudReleaseReviewForm forwards per-file groupReadablePaths and enableProjectMaterialTools on reviewed submission', async () => {
+    const submitPublicationRequest = vi.fn().mockResolvedValue({
+      request: {
+        requestId: 'req-1',
+        candidateRevisionId: 'rev-1',
+        manifestDigest: 'a'.repeat(64),
+        requestedAudienceDigest: 'b'.repeat(64),
+        audienceScope: 'narrow',
+        status: 'pending',
+      },
+      deduplicated: false,
+    })
+    const actions: CloudReleaseReviewActions = {
+      pickDirectory: vi.fn().mockResolvedValue('/tmp/ws-b'),
+      listWorkspaceFiles: vi.fn().mockResolvedValue({
+        workspaceDir: '/tmp/ws-b',
+        files: [
+          { relativePath: 'guidelines.md', bytes: 120, sha256: '1'.repeat(64), selectable: true },
+          { relativePath: 'private-donors.md', bytes: 80, sha256: '2'.repeat(64), selectable: true },
+        ],
+      }),
+      preflight: vi.fn().mockResolvedValue({
+        manifest: { target: { sourceRevision: 1 } },
+        validation: { ok: true, issues: [], manifestDigest: 'a'.repeat(64) },
+        localOnlyDependencies: [],
+      }),
+      validateOnServer: vi.fn().mockResolvedValue({
+        desktopPreflight: { ok: true, issues: [], manifestDigest: 'a'.repeat(64) },
+        linuxValidation: { ok: true, issues: [], manifestDigest: 'a'.repeat(64) },
+      }),
+      submitPublicationRequest,
+      getCapabilityStatus: vi.fn().mockResolvedValue(null),
+    }
+
+    render(
+      <CloudReleaseReviewForm
+        candidates={[EMPLOYEE_CANDIDATE]}
+        capabilities={CAPABILITIES}
+        orgStatus={MEMBER_ORG_STATUS}
+        actions={actions}
+        t={tEn}
+      />,
+    )
+
+    // Scan workspace, then select BOTH guidelines.md and private-donors.md in the scanned file list.
+    fireEvent.change(screen.getByTestId('review-workspace-input'), { target: { value: '/tmp/ws-b' } })
+    fireEvent.click(screen.getByTestId('review-scan-files-btn'))
+    await waitFor(() => {
+      expect(screen.getByText('guidelines.md')).toBeTruthy()
+      expect(screen.getByText('private-donors.md')).toBeTruthy()
+    })
+    fireEvent.click(screen.getByText('guidelines.md'))
+    fireEvent.click(screen.getByText('private-donors.md'))
+    await waitFor(() => {
+      expect(screen.getByTestId('review-group-readable-toggle')).toBeTruthy()
+    })
+
+    // Enable group-readable files, then UNCHECK private-donors.md so ONLY guidelines.md is group-readable!
+    fireEvent.click(screen.getByTestId('review-group-readable-toggle'))
+    await waitFor(() => {
+      expect(screen.getByTestId('review-group-readable-file-private-donors.md')).toBeTruthy()
+    })
+    fireEvent.click(screen.getByTestId('review-group-readable-file-private-donors.md'))
+
+    // Enable Phase B project material + deliverable tools.
+    fireEvent.click(screen.getByTestId('review-project-material-tools-toggle'))
+
+    fireEvent.click(screen.getByTestId('review-submit-request-btn'))
+    await waitFor(() => {
+      expect(submitPublicationRequest).toHaveBeenCalledTimes(1)
+    })
+    const submittedArg = submitPublicationRequest.mock.calls[0]?.[0] as Record<string, unknown>
+    expect(submittedArg.enableProjectMaterialTools).toBe(true)
+    expect(submittedArg.groupReadablePaths).toEqual(['guidelines.md'])
+  })
+
+  it('CloudTasksArtifactsSection lists tasks/attachments, imports artifacts locally with continuation reference, and requests group publication', async () => {
+    const firstArt = SAMPLE_TASK.artifacts[0]
+    if (!firstArt) throw new Error('expected sample artifact')
+    const importedRef: CloudContinuationReferenceClient = {
+      taskId: SAMPLE_TASK.taskId,
+      artifactId: firstArt.artifactId,
+      version: 1,
+      versionLabel: 'v1',
+      projectCode: 'proj-b',
+      employeeId: 'emp-b-1',
+      revisionId: 'rev-b-1',
+      snapshotVersion: 'v1',
+      fileName: 'river-report.md',
+      importedPath: '/tmp/local-project/river-report.md',
+      sha256: firstArt.sha256,
+      bytes: 1024,
+      importedAt: '2026-12-14T10:05:00.000Z',
+    }
+    const importArtifact = vi.fn().mockResolvedValue(importedRef)
+    const requestProjectPublication = vi.fn().mockResolvedValue({ record: SAMPLE_PUBLICATION, deduplicated: false })
+    const onPublicationRequested = vi.fn()
+    const actions: CloudTasksArtifactsActions = {
+      listTasks: vi.fn().mockResolvedValue([SAMPLE_TASK]),
+      importArtifact,
+      requestProjectPublication,
+      pickLocalDirectory: vi.fn().mockResolvedValue('/tmp/local-project'),
+    }
+
+    render(
+      <CloudTasksArtifactsSection
+        orgStatus={MEMBER_ORG_STATUS}
+        actions={actions}
+        onPublicationRequested={onPublicationRequested}
+        t={tZh}
+      />,
+    )
+
+    await waitFor(() => {
+      expect(screen.getByTestId(`cloud-task-card-${SAMPLE_TASK.taskId}`)).toBeTruthy()
+      expect(screen.getByText(/river-report\.md/)).toBeTruthy()
+      expect(screen.getByText(/field-notes\.pdf/)).toBeTruthy()
+    })
+
+    // Enter target local folder and pull artifact -> calls importArtifact & renders continuation reference!
+    fireEvent.change(screen.getByTestId('cloud-tasks-target-dir'), { target: { value: '/tmp/local-project' } })
+    fireEvent.click(screen.getByTestId(`cloud-artifact-import-${firstArt.artifactId}`))
+    await waitFor(() => {
+      expect(importArtifact).toHaveBeenCalledWith(expect.objectContaining({
+        taskId: 'task-ui-1',
+        artifactId: firstArt.artifactId,
+        version: 1,
+        expectedSha256: firstArt.sha256,
+        targetDirectory: '/tmp/local-project',
+      }))
+      expect(screen.getByTestId('cloud-tasks-continuation-card')).toBeTruthy()
+    })
+
+    // Enter destination bound group chat ID and request artifact publication!
+    fireEvent.change(screen.getByTestId('cloud-tasks-pub-dest-chat'), { target: { value: 'oc_group_b' } })
+    fireEvent.click(screen.getByTestId(`cloud-artifact-publish-${firstArt.artifactId}`))
+    await waitFor(() => {
+      expect(requestProjectPublication).toHaveBeenCalledWith(expect.objectContaining({
+        taskId: 'task-ui-1',
+        destinationChatId: 'oc_group_b',
+        payloadKind: 'artifact_version',
+        artifactId: firstArt.artifactId,
+        artifactVersion: 1,
+      }))
+      expect(onPublicationRequested).toHaveBeenCalledWith(SAMPLE_PUBLICATION)
+    })
+  })
+
+  it('CloudProjectPublicationInboxSection routes non-host manager approval and uncertain reconciliation exclusively through broker.confirmProjectPublication (never privilegedRequest)', async () => {
+    const privilegedRequest = vi.fn().mockRejectedValue(new Error('Host admin broker must NEVER be used for project publications'))
+    const confirmProjectPublication = vi.fn().mockResolvedValue({
+      statusCode: 200,
+      body: JSON.stringify({ record: { ...SAMPLE_PUBLICATION, state: 'approved_queued' } }),
+    })
+    const brokerCtx: ProjectPublicationBrokerContextClient = {
+      record: SAMPLE_PUBLICATION,
+      organizationName: 'Octopus Phase B NGO',
+      endpointUrl: MEMBER_ORG_STATUS.endpointUrl!,
+      caCertPem: MEMBER_ORG_STATUS.caCertPem,
+      serverCertSha256: MEMBER_ORG_STATUS.serverCertSha256,
+      deviceToken: 'dsh-dev.bob-member-token',
+    }
+    const dispatchPublication = vi.fn().mockResolvedValue({
+      record: { ...SAMPLE_PUBLICATION, state: 'sent', platformMessageId: 'om_sent_1' },
+    })
+    const actions: CloudProjectPublicationInboxActions = {
+      listPublications: vi.fn().mockResolvedValue([SAMPLE_PUBLICATION]),
+      prepareBroker: vi.fn().mockResolvedValue(brokerCtx),
+      dispatchPublication,
+    }
+    const broker = makeMockBroker({ privilegedRequest, confirmProjectPublication })
+
+    render(
+      <CloudProjectPublicationInboxSection
+        orgStatus={MEMBER_ORG_STATUS}
+        isolation={{ isolated: true, hasActiveSession: false, session: null, brokerAvailable: true, nativeConfirmationAvailable: true }}
+        broker={broker}
+        actions={actions}
+        t={tEn}
+      />,
+    )
+
+    await waitFor(() => {
+      expect(screen.getByTestId(`cloud-project-pub-approve-dispatch-${SAMPLE_PUBLICATION.publicationId}`)).toBeTruthy()
+    })
+
+    // Note: hasActiveSession is FALSE (Bob is NOT a host admin!), yet approval succeeds via confirmProjectPublication!
+    fireEvent.click(screen.getByTestId(`cloud-project-pub-approve-dispatch-${SAMPLE_PUBLICATION.publicationId}`))
+    await waitFor(() => {
+      expect(confirmProjectPublication).toHaveBeenCalledTimes(1)
+      expect(dispatchPublication).toHaveBeenCalledWith(SAMPLE_PUBLICATION.publicationId)
+    })
+    expect(privilegedRequest).not.toHaveBeenCalled()
+    const callArg = confirmProjectPublication.mock.calls[0]?.[0] as {
+      deviceToken: string
+      path: string
+      body: Record<string, unknown>
+    }
+    expect(callArg.deviceToken).toBe('dsh-dev.bob-member-token')
+    expect(callArg.path).toBe('/v1/org/project-publications/decide')
+    expect(callArg.body).toMatchObject({
+      publicationId: SAMPLE_PUBLICATION.publicationId,
+      decision: 'approve',
+      expectedTaskId: SAMPLE_PUBLICATION.taskId,
+      expectedRevisionId: SAMPLE_PUBLICATION.revisionId,
+      expectedDestinationChatId: SAMPLE_PUBLICATION.destinationChatId,
+      expectedBindingDigest: SAMPLE_PUBLICATION.bindingDigest,
+      expectedArtifactId: SAMPLE_PUBLICATION.artifactId,
+      expectedArtifactVersion: 1,
+      expectedArtifactSha256: SAMPLE_PUBLICATION.artifactSha256,
+    })
+  })
+})

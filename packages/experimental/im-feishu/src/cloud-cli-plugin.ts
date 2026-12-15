@@ -34,6 +34,12 @@ import {
   type PublicationAudienceScope,
 } from './cloud-org-schema.ts'
 import { RemoteResidentAdminClient, ResidentAdminClientError } from './admin-client.ts'
+import {
+  ArtifactImportError,
+  artifactCollisionPolicySchema,
+  downloadAndImportCloudArtifact,
+} from './artifact-import.ts'
+import { projectPublicationStateSchema } from './cloud-project-publication.ts'
 
 /** Cordis plugin name for the enrolled-device cloud automation CLI. */
 export const name = 'im-cloud-cli'
@@ -76,6 +82,10 @@ const PRIVILEGED_REJECTED_VERBS = new Set([
   'revoke-device',
   'remove-member',
   'unpublish',
+  'project-pub-approve',
+  'project-pub-reject',
+  'project-pub-decide',
+  'project-pub-reconcile',
 ])
 
 const cliStateSchema = z.object({
@@ -103,17 +113,24 @@ type CliState = z.infer<typeof cliStateSchema>
 const USAGE_TEXT = [
   'Usage: dsh --profile octopus-cloud-cli <command> [options]',
   '',
-  'Enrolled-device automation CLI for Octopus cloud employees (Phase A).',
-  'Privileged approval, activation, rollback, and disablement remain restricted to Octopus Desktop.',
+  'Enrolled-device automation CLI for Octopus cloud employees (Phase A & Phase B).',
+  'Privileged employee deployment and designated-manager project publication decisions remain restricted to Octopus Desktop with native confirmation.',
   '',
   'Commands:',
-  '  enroll-inspect --endpoint <https://...> --invite-code <code> [--ca-file <pem>] [--cert-sha256 <hex>]',
-  '  enroll-claim   --endpoint <https://...> --invite-code <code> [--ca-file <pem>] [--cert-sha256 <hex>] [--device-label <label>]',
-  '  enroll-complete [--enrollment-id <uuid>]',
+  '  enroll-inspect    --endpoint <https://...> --invite-code <code> [--ca-file <pem>] [--cert-sha256 <hex>]',
+  '  enroll-claim      --endpoint <https://...> --invite-code <code> [--ca-file <pem>] [--cert-sha256 <hex>] [--device-label <label>]',
+  '  enroll-complete   [--enrollment-id <uuid>]',
   '  inspect',
-  '  validate       --manifest <manifest.json>',
-  '  submit         --manifest <manifest.json> [--files-dir <dir>] [--audience-scope narrow|project_members|organization_wide] [--confirm-organization-wide] [--submission-id <id>]',
-  '  status         [--request-id <id>] [--status pending|approved|rejected|activated|activation_failed]',
+  '  validate          --manifest <manifest.json>',
+  '  submit            --manifest <manifest.json> [--files-dir <dir>] [--audience-scope narrow|project_members|organization_wide] [--confirm-organization-wide] [--submission-id <id>]',
+  '  status            [--request-id <id>] [--status pending|approved|rejected|activated|activation_failed]',
+  '  tasks-list        [--project <code>]',
+  '  task-get          --task-id <id>',
+  '  artifacts-list    [--task-id <id>] [--project <code>]',
+  '  artifact-download --task-id <id> --artifact-id <uuid> --version <n> --expected-sha256 <hex> --out <dir> [--file-name <name>] [--on-collision fail|rename|overwrite]',
+  '  project-pub-request --task-id <id> --destination-chat-id <chatId> [--artifact-id <uuid> --artifact-version <n>] [--summary-text <text>] [--client-request-id <id>]',
+  '  project-pub-list  [--status <state>] [--project <code>]',
+  '  project-pub-get   --publication-id <uuid>',
 ].join('\n')
 
 class CloudCliError extends Error {
@@ -323,6 +340,19 @@ export async function runCloudCliCommand(
       'submission-id': { type: 'string' },
       'request-id': { type: 'string' },
       status: { type: 'string' },
+      project: { type: 'string' },
+      'task-id': { type: 'string' },
+      'artifact-id': { type: 'string' },
+      version: { type: 'string' },
+      'artifact-version': { type: 'string' },
+      'expected-sha256': { type: 'string' },
+      out: { type: 'string' },
+      'file-name': { type: 'string' },
+      'on-collision': { type: 'string' },
+      'destination-chat-id': { type: 'string' },
+      'summary-text': { type: 'string' },
+      'client-request-id': { type: 'string' },
+      'publication-id': { type: 'string' },
     },
   })
 
@@ -445,7 +475,14 @@ export async function runCloudCliCommand(
     case 'inspect':
     case 'validate':
     case 'submit':
-    case 'status': {
+    case 'status':
+    case 'tasks-list':
+    case 'task-get':
+    case 'artifacts-list':
+    case 'artifact-download':
+    case 'project-pub-request':
+    case 'project-pub-list':
+    case 'project-pub-get': {
       if (!existingState) {
         throw new CloudCliError(2, 'CLI_NOT_ENROLLED', 'CLI device is not enrolled; run enroll-claim and enroll-complete first')
       }
@@ -545,6 +582,138 @@ export async function runCloudCliCommand(
         }
       }
 
+      if (command === 'tasks-list') {
+        const projectCode = typeof values.project === 'string' && values.project.trim() !== ''
+          ? values.project.trim()
+          : undefined
+        const tasks = await client.listCloudTasks(deviceToken, projectCode !== undefined ? { projectCode } : undefined)
+        return { exitCode: 0, output: { ok: true, command, tasks } }
+      }
+
+      if (command === 'task-get') {
+        const taskId = typeof values['task-id'] === 'string' ? values['task-id'].trim() : ''
+        if (!taskId) throw new CloudCliError(2, 'TASK_ID_REQUIRED', '--task-id is required')
+        const task = await client.getCloudTask(deviceToken, taskId)
+        return { exitCode: 0, output: { ok: true, command, task } }
+      }
+
+      if (command === 'artifacts-list') {
+        const taskId = typeof values['task-id'] === 'string' && values['task-id'].trim() !== ''
+          ? values['task-id'].trim()
+          : undefined
+        const projectCode = typeof values.project === 'string' && values.project.trim() !== ''
+          ? values.project.trim()
+          : undefined
+        const artifacts = await client.listCloudArtifacts(deviceToken, {
+          ...(taskId !== undefined ? { taskId } : {}),
+          ...(projectCode !== undefined ? { projectCode } : {}),
+        })
+        return { exitCode: 0, output: { ok: true, command, artifacts } }
+      }
+
+      if (command === 'artifact-download') {
+        const taskId = typeof values['task-id'] === 'string' ? values['task-id'].trim() : ''
+        const artifactId = typeof values['artifact-id'] === 'string' ? values['artifact-id'].trim() : ''
+        const rawVersion = typeof values.version === 'string'
+          ? values.version.trim()
+          : (typeof values['artifact-version'] === 'string' ? values['artifact-version'].trim() : '')
+        const version = Number.parseInt(rawVersion, 10)
+        const expectedSha256 = typeof values['expected-sha256'] === 'string'
+          ? values['expected-sha256'].trim().toLowerCase()
+          : ''
+        const outDir = typeof values.out === 'string' ? values.out.trim() : ''
+        if (!taskId || !artifactId || !Number.isInteger(version) || version <= 0 || !/^[0-9a-f]{64}$/.test(expectedSha256) || !outDir) {
+          throw new CloudCliError(
+            2,
+            'INVALID_DOWNLOAD_ARGS',
+            'artifact-download requires --task-id, --artifact-id, --version <n>, --expected-sha256 <64-hex>, and --out <dir>',
+          )
+        }
+        const rawCollision = typeof values['on-collision'] === 'string' ? values['on-collision'].trim() : 'fail'
+        const parsedCollision = artifactCollisionPolicySchema.safeParse(rawCollision)
+        if (!parsedCollision.success) {
+          throw new CloudCliError(2, 'INVALID_COLLISION_POLICY', `Invalid --on-collision '${rawCollision}'`)
+        }
+        const targetFileName = typeof values['file-name'] === 'string' && values['file-name'].trim() !== ''
+          ? values['file-name'].trim()
+          : undefined
+        const reference = await downloadAndImportCloudArtifact({
+          taskId,
+          artifactId,
+          version,
+          expectedSha256,
+          destinationDir: resolve(outDir),
+          ...(targetFileName !== undefined ? { targetFileName } : {}),
+          collisionPolicy: parsedCollision.data,
+          fetchChunk: params => client.readCloudArtifactChunk(deviceToken, params),
+        })
+        return { exitCode: 0, output: { ok: true, command, continuationReference: reference } }
+      }
+
+      if (command === 'project-pub-request') {
+        const taskId = typeof values['task-id'] === 'string' ? values['task-id'].trim() : ''
+        const destinationChatId = typeof values['destination-chat-id'] === 'string' ? values['destination-chat-id'].trim() : ''
+        if (!taskId || !destinationChatId) {
+          throw new CloudCliError(2, 'INVALID_PROJECT_PUB_ARGS', '--task-id and --destination-chat-id are required')
+        }
+        const artifactId = typeof values['artifact-id'] === 'string' && values['artifact-id'].trim() !== ''
+          ? values['artifact-id'].trim()
+          : undefined
+        const rawArtVer = typeof values['artifact-version'] === 'string'
+          ? values['artifact-version'].trim()
+          : (typeof values.version === 'string' ? values.version.trim() : '')
+        const artifactVersion = rawArtVer !== '' ? Number.parseInt(rawArtVer, 10) : undefined
+        const payloadKind: 'text_summary' | 'artifact_version' = artifactId !== undefined ? 'artifact_version' : 'text_summary'
+        if (payloadKind === 'artifact_version' && (!Number.isInteger(artifactVersion) || (artifactVersion ?? 0) <= 0)) {
+          throw new CloudCliError(2, 'INVALID_PROJECT_PUB_ARGS', '--artifact-version <n> is required with --artifact-id')
+        }
+        const summaryText = typeof values['summary-text'] === 'string' && values['summary-text'].trim() !== ''
+          ? values['summary-text']
+          : undefined
+        const clientRequestId = typeof values['client-request-id'] === 'string' && values['client-request-id'].trim() !== ''
+          ? values['client-request-id'].trim()
+          : `cli-ppub-${randomUUID()}`
+        const result = await client.requestProjectPublication(deviceToken, {
+          clientRequestId,
+          taskId,
+          destinationChatId,
+          payloadKind,
+          ...(summaryText !== undefined ? { summaryText } : {}),
+          ...(artifactId !== undefined ? { artifactId } : {}),
+          ...(artifactVersion !== undefined ? { artifactVersion } : {}),
+        }, 'cli_request')
+        return { exitCode: 0, output: { ok: true, command, ...result } }
+      }
+
+      if (command === 'project-pub-list') {
+        const projectCode = typeof values.project === 'string' && values.project.trim() !== ''
+          ? values.project.trim()
+          : undefined
+        const rawStatus = typeof values.status === 'string' && values.status.trim() !== ''
+          ? values.status.trim()
+          : undefined
+        let status: z.infer<typeof projectPublicationStateSchema> | undefined
+        if (rawStatus !== undefined) {
+          const parsedStatus = projectPublicationStateSchema.safeParse(rawStatus)
+          if (!parsedStatus.success) {
+            throw new CloudCliError(2, 'INVALID_STATUS_FILTER', `Invalid --status '${rawStatus}'`)
+          }
+          status = parsedStatus.data
+        }
+        const listed = await client.listProjectPublications(deviceToken, {
+          ...(status !== undefined ? { status } : {}),
+          ...(projectCode !== undefined ? { projectCode } : {}),
+        })
+        return { exitCode: 0, output: { ok: true, command, ...listed } }
+      }
+
+      if (command === 'project-pub-get') {
+        const publicationId = typeof values['publication-id'] === 'string' ? values['publication-id'].trim() : ''
+        if (!publicationId) throw new CloudCliError(2, 'PUBLICATION_ID_REQUIRED', '--publication-id is required')
+        const record = await client.getProjectPublication(deviceToken, publicationId)
+        return { exitCode: 0, output: { ok: true, command, record } }
+      }
+
       // status
       const requestId = typeof values['request-id'] === 'string' && values['request-id'].trim() !== ''
         ? values['request-id'].trim()
@@ -626,6 +795,11 @@ export function apply(
           if (error instanceof CloudCliError) {
             await writeStderr(`${JSON.stringify({ ok: false, code: error.code, message: error.message })}\n`)
             exitIfActive(error.exitCode)
+            return
+          }
+          if (error instanceof ArtifactImportError) {
+            await writeStderr(`${JSON.stringify({ ok: false, code: error.code, message: error.message })}\n`)
+            exitIfActive(2)
             return
           }
           if (error instanceof ResidentAdminClientError) {

@@ -53,6 +53,7 @@ function makeMockBroker(overrides: Partial<NativeAdminBrokerClient> = {}): Nativ
     exchangeAdminSession: unsupported,
     privilegedRequest: unsupported,
     adminApiRequest: unsupported,
+    confirmProjectPublication: unsupported,
     sshInstall: unsupported,
     ...overrides,
   }

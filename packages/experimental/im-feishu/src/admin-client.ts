@@ -48,6 +48,23 @@ import {
   type RedactedParticipantChallenge,
 } from './cloud-deployment-store.ts'
 import {
+  artifactKindSchema,
+  publicArtifactVersionViewSchema,
+  publicTaskAttachmentViewSchema,
+  type ArtifactDownloadChunkResult,
+  type PublicArtifactVersionView,
+} from './cloud-artifact-store.ts'
+import {
+  cloudProjectPublicationRecordSchema,
+  type AuthorizedCloudTaskView,
+  type CloudProjectPublicationRecord,
+  type DecideProjectPublicationInput,
+  type ProjectPublicationState,
+  type ReconcileProjectPublicationInput,
+  type SubmitProjectPublicationInput,
+} from './cloud-project-publication.ts'
+
+import {
   orgMemberRecordSchema,
   pendingDeviceEnrollmentRecordSchema,
   publicationAudienceScopeSchema,
@@ -66,6 +83,64 @@ import {
   participantRoomEndpointUrlSchema,
   sha256FingerprintSchema,
 } from './participant-room-client.ts'
+
+const authorizedCloudTaskViewSchema = z.object({
+  taskId: z.string().min(1),
+  deliveryKey: z.string().min(1),
+  tenantId: z.string().min(1),
+  projectCode: z.string().min(1),
+  employeeId: z.string().min(1),
+  revisionId: z.string().min(1),
+  generation: z.number().int().nonnegative(),
+  snapshotVersion: z.string().min(1),
+  title: z.string().min(1),
+  originAudience: z.enum(['private', 'group']),
+  boundGroupChatId: z.string().min(1).nullable(),
+  recipientPolicy: z.enum(['dm_only', 'group_notice_and_dm', 'approved_snapshot_to_group', 'group_reply']),
+  executionStatus: z.enum(['admitted', 'completed', 'failed', 'cancelled']),
+  deliveryStatus: z.enum(['pending', 'sent', 'unknown', 'suppressed']),
+  deliveryMessageId: z.string().min(1).nullable(),
+  deliveryDestination: z.string().min(1).nullable(),
+  resultText: z.string().nullable(),
+  resultSha256: z.string().regex(/^[0-9a-f]{64}$/).nullable(),
+  sourceRefs: z.array(z.string().min(1)),
+  hasPrivateAttachments: z.boolean(),
+  accessMode: z.enum(['owner_private', 'approved_group']),
+  attachments: z.array(publicTaskAttachmentViewSchema),
+  artifacts: z.array(publicArtifactVersionViewSchema),
+  createdAt: z.iso.datetime(),
+  updatedAt: z.iso.datetime(),
+  completedAt: z.iso.datetime().nullable(),
+}).strict()
+
+const artifactDownloadChunkSchema = z.object({
+  taskId: z.string().min(1),
+  artifactId: z.uuid(),
+  version: z.number().int().positive(),
+  versionLabel: z.string().min(1),
+  kind: artifactKindSchema,
+  title: z.string().min(1),
+  fileName: z.string().min(1),
+  mimeType: z.string().min(1),
+  totalBytes: z.number().int().nonnegative(),
+  sha256: z.string().regex(/^[0-9a-f]{64}$/),
+  offset: z.number().int().nonnegative(),
+  chunkBytes: z.number().int().nonnegative(),
+  nextOffset: z.number().int().nonnegative(),
+  done: z.boolean(),
+  chunkSha256: z.string().regex(/^[0-9a-f]{64}$/),
+  dataBase64: z.string(),
+  tenantId: z.string().min(1),
+  projectCode: z.string().min(1),
+  revisionId: z.string().min(1),
+  generation: z.number().int().nonnegative(),
+  snapshotVersion: z.string().min(1),
+  sourceRefs: z.array(z.string().min(1)),
+}).strict()
+
+const projectPublicationViewerSchema = cloudProjectPublicationRecordSchema.extend({
+  viewerRole: z.enum(['manager', 'requester', 'both']),
+}).strict()
 
 const MAX_ADMIN_RESPONSE_BYTES = 4 * 1024 * 1024
 
@@ -1435,6 +1510,217 @@ export class RemoteResidentAdminClient {
       resolvedChatId: z.string().min(1).nullable().optional(),
       error: z.string().nullable().optional(),
     }).strict().parse(response.body)
+  }
+
+  /**
+   * List cloud tasks authorized for this enrolled organization device.
+   *
+   * @param deviceToken - Revocable member device credential.
+   * @param filter - Optional projectCode filter.
+   * @returns Authorized task progress and artifact summaries.
+   */
+  async listCloudTasks(
+    deviceToken: string,
+    filter?: { readonly projectCode?: string | undefined },
+  ): Promise<readonly AuthorizedCloudTaskView[]> {
+    const response = await this.postJson('/v1/org/tasks/list', filter ?? {}, `Bearer ${deviceToken}`)
+    if (response.statusCode !== 200) {
+      throw this.toError(response.statusCode, response.body, 'Listing authorized cloud tasks failed')
+    }
+    return z.object({ tasks: z.array(authorizedCloudTaskViewSchema) }).strict().parse(response.body).tasks
+  }
+
+  /**
+   * Read progress, attachments metadata, and authorized artifacts for one cloud task.
+   *
+   * @param deviceToken - Revocable member device credential.
+   * @param taskId - Task identifier.
+   * @returns Authorized task progress view.
+   */
+  async getCloudTask(deviceToken: string, taskId: string): Promise<AuthorizedCloudTaskView> {
+    const response = await this.postJson('/v1/org/tasks/get', { taskId }, `Bearer ${deviceToken}`)
+    if (response.statusCode !== 200) {
+      throw this.toError(response.statusCode, response.body, 'Reading cloud task progress failed')
+    }
+    return z.object({ task: authorizedCloudTaskViewSchema }).strict().parse(response.body).task
+  }
+
+  /**
+   * List immutable artifact versions authorized for this enrolled organization device.
+   *
+   * @param deviceToken - Revocable member device credential.
+   * @param filter - Optional taskId or projectCode filter.
+   * @returns Authorized immutable artifact metadata views.
+   */
+  async listCloudArtifacts(
+    deviceToken: string,
+    filter?: { readonly taskId?: string | undefined; readonly projectCode?: string | undefined },
+  ): Promise<readonly PublicArtifactVersionView[]> {
+    const response = await this.postJson('/v1/org/artifacts/list', filter ?? {}, `Bearer ${deviceToken}`)
+    if (response.statusCode !== 200) {
+      throw this.toError(response.statusCode, response.body, 'Listing authorized artifacts failed')
+    }
+    return z.object({ artifacts: z.array(publicArtifactVersionViewSchema) }).strict().parse(response.body).artifacts
+  }
+
+  /**
+   * Download one bounded, digest-verified chunk of an immutable cloud artifact version.
+   *
+   * @param deviceToken - Revocable member device credential.
+   * @param input - Exact task, artifact version, expected SHA-256, and byte range.
+   * @returns Bounded base64 chunk with per-chunk and full-file digest metadata.
+   */
+  async readCloudArtifactChunk(
+    deviceToken: string,
+    input: {
+      readonly taskId: string
+      readonly artifactId: string
+      readonly version: number
+      readonly expectedSha256: string
+      readonly offset: number
+      readonly length: number
+    },
+  ): Promise<ArtifactDownloadChunkResult> {
+    const response = await this.postJson('/v1/org/artifacts/chunk', input, `Bearer ${deviceToken}`)
+    if (response.statusCode !== 200) {
+      throw this.toError(response.statusCode, response.body, 'Downloading artifact chunk failed')
+    }
+    return z.object({ chunk: artifactDownloadChunkSchema }).strict().parse(response.body).chunk
+  }
+
+  /**
+   * Request private-to-group publication of a completed task's summary text or immutable artifact version.
+   *
+   * @param deviceToken - Enrolled device credential of the task owner.
+   * @param input - Exact task, bound group destination, and text/artifact payload.
+   * @param surface - Requesting surface for audit logging.
+   * @returns Created or deduplicated durable project publication record.
+   */
+  async requestProjectPublication(
+    deviceToken: string,
+    input: SubmitProjectPublicationInput,
+    surface: 'desktop_broker' | 'cli_request' = 'desktop_broker',
+  ): Promise<{ readonly record: CloudProjectPublicationRecord; readonly deduplicated: boolean }> {
+    const response = await this.postJson(
+      '/v1/org/project-publications/request',
+      { ...input, surface },
+      `Bearer ${deviceToken}`,
+    )
+    if (response.statusCode !== 200) {
+      throw this.toError(response.statusCode, response.body, 'Submitting project publication request failed')
+    }
+    return z.object({
+      record: cloudProjectPublicationRecordSchema,
+      deduplicated: z.boolean(),
+    }).strict().parse(response.body)
+  }
+
+  /**
+   * List project publication requests visible to this enrolled member (as requester or designated manager).
+   *
+   * @param deviceToken - Enrolled member device credential.
+   * @param filter - Optional status or project filter.
+   * @returns Visible requests and pending manager count.
+   */
+  async listProjectPublications(
+    deviceToken: string,
+    filter?: { readonly status?: ProjectPublicationState | undefined; readonly projectCode?: string | undefined },
+  ): Promise<{
+    readonly requests: readonly (CloudProjectPublicationRecord & { readonly viewerRole: 'manager' | 'requester' | 'both' })[]
+    readonly pendingManagerCount: number
+  }> {
+    const response = await this.postJson(
+      '/v1/org/project-publications/list',
+      filter ?? {},
+      `Bearer ${deviceToken}`,
+    )
+    if (response.statusCode !== 200) {
+      throw this.toError(response.statusCode, response.body, 'Listing project publications failed')
+    }
+    return z.object({
+      requests: z.array(projectPublicationViewerSchema),
+      pendingManagerCount: z.number().int().nonnegative(),
+    }).strict().parse(response.body)
+  }
+
+  /**
+   * Read one project publication request for an enrolled requester or designated manager.
+   *
+   * @param deviceToken - Enrolled member device credential.
+   * @param publicationId - Project publication UUID.
+   * @returns Matching project publication record and viewer role.
+   */
+  async getProjectPublication(
+    deviceToken: string,
+    publicationId: string,
+  ): Promise<CloudProjectPublicationRecord & { readonly viewerRole: 'manager' | 'requester' | 'both' }> {
+    const response = await this.postJson(
+      '/v1/org/project-publications/get',
+      { publicationId },
+      `Bearer ${deviceToken}`,
+    )
+    if (response.statusCode !== 200) {
+      throw this.toError(response.statusCode, response.body, 'Reading project publication failed')
+    }
+    return z.object({ record: projectPublicationViewerSchema }).strict().parse(response.body).record
+  }
+
+  /**
+   * Submit a designated manager's approval or rejection for a pending project publication.
+   *
+   * @param deviceToken - Enrolled device credential of the designated project manager.
+   * @param input - Exact pinned task, revision, destination, and content digest assertions.
+   * @returns Updated durable publication record.
+   */
+  async decideProjectPublication(
+    deviceToken: string,
+    input: DecideProjectPublicationInput,
+  ): Promise<{ readonly record: CloudProjectPublicationRecord }> {
+    const response = await this.postJson('/v1/org/project-publications/decide', { ...input }, `Bearer ${deviceToken}`)
+    if (response.statusCode !== 200) {
+      throw this.toError(response.statusCode, response.body, 'Project publication decision failed')
+    }
+    return z.object({ record: cloudProjectPublicationRecordSchema }).strict().parse(response.body)
+  }
+
+  /**
+   * Trigger dispatch of an approved project publication after live pre-send checks.
+   *
+   * @param deviceToken - Enrolled device credential of requester or designated manager.
+   * @param publicationId - Project publication UUID.
+   * @returns Updated durable publication record.
+   */
+  async dispatchProjectPublication(
+    deviceToken: string,
+    publicationId: string,
+  ): Promise<{ readonly record: CloudProjectPublicationRecord }> {
+    const response = await this.postJson(
+      '/v1/org/project-publications/dispatch',
+      { publicationId },
+      `Bearer ${deviceToken}`,
+    )
+    if (response.statusCode !== 200) {
+      throw this.toError(response.statusCode, response.body, 'Dispatching project publication failed')
+    }
+    return z.object({ record: cloudProjectPublicationRecordSchema }).strict().parse(response.body)
+  }
+
+  /**
+   * Reconcile an uncertain project publication delivery as an active designated manager.
+   *
+   * @param deviceToken - Enrolled device credential of the designated project manager.
+   * @param input - Reconciliation outcome, reason, and optional confirmed `platformMessageId`.
+   * @returns Reconciled durable publication record.
+   */
+  async reconcileProjectPublication(
+    deviceToken: string,
+    input: ReconcileProjectPublicationInput,
+  ): Promise<{ readonly record: CloudProjectPublicationRecord }> {
+    const response = await this.postJson('/v1/org/project-publications/reconcile', { ...input }, `Bearer ${deviceToken}`)
+    if (response.statusCode !== 200) {
+      throw this.toError(response.statusCode, response.body, 'Reconciling project publication failed')
+    }
+    return z.object({ record: cloudProjectPublicationRecordSchema }).strict().parse(response.body)
   }
 
   /**
