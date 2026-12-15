@@ -60,6 +60,18 @@ import {
   type UpdateCloudScheduleInput,
 } from './cloud-schedule-service.ts'
 import {
+  CloudDingTalkError,
+  configureCloudDingTalkRouteInputSchema,
+  dingTalkGroupRecipientPolicySchema,
+  type BoundDingTalkGroupRoute,
+  type CloudDingTalkRouteConfig,
+  type ConfigureCloudDingTalkRouteInput,
+  type DingTalkGroupRecipientPolicy,
+  type DingTalkParticipantGrantRecord,
+  type RedactedDingTalkGroupChallenge,
+  type RedactedDingTalkParticipantChallenge,
+} from './cloud-dingtalk-store.ts'
+import {
   CloudProjectPublicationError,
   projectPublicationActionProofSchema,
   projectPublicationStateSchema,
@@ -432,6 +444,33 @@ const adminScheduleTriggerBodySchema = z.object({
   occurrenceAtOverride: z.iso.datetime().optional(),
 }).strict()
 
+const adminDingTalkParticipantBeginBodySchema = z.object({
+  projectCode: z.string().trim().min(1).max(128),
+  label: z.string().trim().min(1).max(128),
+  memberId: z.string().trim().min(1).max(128).optional(),
+  ttlMs: z.number().int().positive().max(900_000).optional(),
+}).strict()
+
+const adminDingTalkChallengeIdBodySchema = z.object({
+  challengeId: z.uuid(),
+}).strict()
+
+const adminDingTalkGrantRevokeBodySchema = z.object({
+  grantId: z.uuid(),
+  reason: z.string().trim().max(256).optional(),
+}).strict()
+
+const adminDingTalkGroupBeginBodySchema = z.object({
+  projectCode: z.string().trim().min(1).max(128),
+  recipientPolicy: dingTalkGroupRecipientPolicySchema.optional(),
+  groupReadable: z.boolean().optional(),
+  ttlMs: z.number().int().positive().max(900_000).optional(),
+}).strict()
+
+const adminDingTalkGroupRevokeBodySchema = z.object({
+  routeId: z.uuid(),
+}).strict()
+
 /** Optional Phase C server hooks wired into `ResidentAdminTlsServer`. */
 export interface ResidentAdminPhaseCHandlers {
   readonly getPhaseCReadiness?: () => Promise<CloudPhaseCReadinessSnapshot>
@@ -500,6 +539,83 @@ export interface ResidentAdminPhaseCHandlers {
     readonly occurrence: CloudScheduleOccurrenceRecord
     readonly schedule: CloudScheduleRecord | null
   }>
+  readonly getDingTalkStatus?: (
+    device: AuthenticatedOrgDevice,
+  ) => Promise<{
+    readonly routeConfig: CloudDingTalkRouteConfig | null
+    readonly listenerState: 'active' | 'stopped' | 'not_configured' | 'unknown'
+    readonly proactiveQualified: boolean
+    readonly participants: readonly DingTalkParticipantGrantRecord[]
+    readonly groupRoutes: readonly BoundDingTalkGroupRoute[]
+  }>
+  readonly configureDingTalkRoute?: (
+    actor: AuthenticatedAdmin,
+    input: ConfigureCloudDingTalkRouteInput,
+  ) => Promise<CloudDingTalkRouteConfig>
+  readonly beginDingTalkParticipant?: (
+    actor: AuthenticatedAdmin,
+    input: {
+      readonly projectCode: string
+      readonly label: string
+      readonly memberId?: string | undefined
+      readonly ttlMs?: number | undefined
+    },
+  ) => Promise<{
+    readonly challenge: RedactedDingTalkParticipantChallenge
+    readonly verificationCode: string
+    readonly instruction: string
+  }>
+  readonly getDingTalkParticipantStatus?: (
+    actor: AuthenticatedAdmin,
+    challengeId: string,
+  ) => Promise<RedactedDingTalkParticipantChallenge>
+  readonly cancelDingTalkParticipant?: (
+    actor: AuthenticatedAdmin,
+    challengeId: string,
+  ) => Promise<RedactedDingTalkParticipantChallenge>
+  readonly confirmDingTalkParticipant?: (
+    actor: AuthenticatedAdmin,
+    challengeId: string,
+  ) => Promise<{
+    readonly grant: DingTalkParticipantGrantRecord
+    readonly challenge: RedactedDingTalkParticipantChallenge
+  }>
+  readonly revokeDingTalkParticipant?: (
+    actor: AuthenticatedAdmin,
+    input: { readonly grantId: string; readonly reason?: string | undefined },
+  ) => Promise<DingTalkParticipantGrantRecord>
+  readonly beginDingTalkGroupBinding?: (
+    actor: AuthenticatedAdmin,
+    input: {
+      readonly projectCode: string
+      readonly recipientPolicy?: DingTalkGroupRecipientPolicy | undefined
+      readonly groupReadable?: boolean | undefined
+      readonly ttlMs?: number | undefined
+    },
+  ) => Promise<{
+    readonly challenge: RedactedDingTalkGroupChallenge
+    readonly verificationCode: string
+    readonly instruction: string
+  }>
+  readonly getDingTalkGroupBindingStatus?: (
+    actor: AuthenticatedAdmin,
+    challengeId: string,
+  ) => Promise<RedactedDingTalkGroupChallenge>
+  readonly cancelDingTalkGroupBinding?: (
+    actor: AuthenticatedAdmin,
+    challengeId: string,
+  ) => Promise<RedactedDingTalkGroupChallenge>
+  readonly confirmDingTalkGroupBinding?: (
+    actor: AuthenticatedAdmin,
+    challengeId: string,
+  ) => Promise<{
+    readonly route: BoundDingTalkGroupRoute
+    readonly challenge: RedactedDingTalkGroupChallenge
+  }>
+  readonly revokeDingTalkGroupRoute?: (
+    actor: AuthenticatedAdmin,
+    routeId: string,
+  ) => Promise<BoundDingTalkGroupRoute>
 }
 
 /**
@@ -915,6 +1031,7 @@ export class ResidentAdminTlsServer {
         || pathname === '/v1/org/schedules/get'
         || pathname === '/v1/org/schedules/occurrences/list'
         || pathname === '/v1/org/phase-c/capabilities'
+        || pathname === '/v1/org/dingtalk/status'
       ) {
         const device = this.authenticateDeviceRequest(req)
         if (!this.consumeQuota(this.mutationTimestamps, this.config.mutationRateLimitWindowMs, this.config.maxMutationsPerWindow)) {
@@ -1345,6 +1462,18 @@ export class ResidentAdminTlsServer {
             sendJson(res, 200, await this.phaseC.getPhaseCReadiness())
             return
           }
+          case '/v1/org/dingtalk/status': {
+            if (!emptyBodySchema.safeParse(parsedJson).success) {
+              sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'DingTalk status endpoint accepts an empty object' })
+              return
+            }
+            if (!this.phaseC?.getDingTalkStatus) {
+              sendJson(res, 503, { code: 'DINGTALK_UNAVAILABLE', message: 'DingTalk channel service is unavailable' })
+              return
+            }
+            sendJson(res, 200, await this.phaseC.getDingTalkStatus(device))
+            return
+          }
         }
       }
 
@@ -1734,6 +1863,150 @@ export class ResidentAdminTlsServer {
           sendJson(res, 200, result)
           return
         }
+        case '/v1/admin/dingtalk/route/configure': {
+          if (!this.phaseC?.configureDingTalkRoute) {
+            sendJson(res, 503, { code: 'DINGTALK_UNAVAILABLE', message: 'DingTalk channel service is unavailable' })
+            return
+          }
+          const parsed = configureCloudDingTalkRouteInputSchema.safeParse(parsedJson)
+          if (!parsed.success) {
+            sendJson(res, 400, { code: 'INVALID_REQUEST', message: parsed.error.issues[0]?.message ?? 'Invalid DingTalk route configuration' })
+            return
+          }
+          const routeConfig = await this.phaseC.configureDingTalkRoute(actor, parsed.data)
+          sendJson(res, 200, { routeConfig })
+          return
+        }
+        case '/v1/admin/dingtalk/participants/begin': {
+          if (!this.phaseC?.beginDingTalkParticipant) {
+            sendJson(res, 503, { code: 'DINGTALK_UNAVAILABLE', message: 'DingTalk channel service is unavailable' })
+            return
+          }
+          const parsed = adminDingTalkParticipantBeginBodySchema.safeParse(parsedJson)
+          if (!parsed.success) {
+            sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'Invalid DingTalk participant verification request' })
+            return
+          }
+          sendJson(res, 200, await this.phaseC.beginDingTalkParticipant(actor, parsed.data))
+          return
+        }
+        case '/v1/admin/dingtalk/participants/status': {
+          if (!this.phaseC?.getDingTalkParticipantStatus) {
+            sendJson(res, 503, { code: 'DINGTALK_UNAVAILABLE', message: 'DingTalk channel service is unavailable' })
+            return
+          }
+          const parsed = adminDingTalkChallengeIdBodySchema.safeParse(parsedJson)
+          if (!parsed.success) {
+            sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'Valid challengeId is required' })
+            return
+          }
+          sendJson(res, 200, { challenge: await this.phaseC.getDingTalkParticipantStatus(actor, parsed.data.challengeId) })
+          return
+        }
+        case '/v1/admin/dingtalk/participants/cancel': {
+          if (!this.phaseC?.cancelDingTalkParticipant) {
+            sendJson(res, 503, { code: 'DINGTALK_UNAVAILABLE', message: 'DingTalk channel service is unavailable' })
+            return
+          }
+          const parsed = adminDingTalkChallengeIdBodySchema.safeParse(parsedJson)
+          if (!parsed.success) {
+            sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'Valid challengeId is required' })
+            return
+          }
+          sendJson(res, 200, { challenge: await this.phaseC.cancelDingTalkParticipant(actor, parsed.data.challengeId) })
+          return
+        }
+        case '/v1/admin/dingtalk/participants/confirm': {
+          if (!this.phaseC?.confirmDingTalkParticipant) {
+            sendJson(res, 503, { code: 'DINGTALK_UNAVAILABLE', message: 'DingTalk channel service is unavailable' })
+            return
+          }
+          const parsed = adminDingTalkChallengeIdBodySchema.safeParse(parsedJson)
+          if (!parsed.success) {
+            sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'Valid challengeId is required' })
+            return
+          }
+          sendJson(res, 200, await this.phaseC.confirmDingTalkParticipant(actor, parsed.data.challengeId))
+          return
+        }
+        case '/v1/admin/dingtalk/participants/revoke': {
+          if (!this.phaseC?.revokeDingTalkParticipant) {
+            sendJson(res, 503, { code: 'DINGTALK_UNAVAILABLE', message: 'DingTalk channel service is unavailable' })
+            return
+          }
+          const parsed = adminDingTalkGrantRevokeBodySchema.safeParse(parsedJson)
+          if (!parsed.success) {
+            sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'Valid grantId is required' })
+            return
+          }
+          sendJson(res, 200, { grant: await this.phaseC.revokeDingTalkParticipant(actor, parsed.data) })
+          return
+        }
+        case '/v1/admin/dingtalk/group-binding/begin': {
+          if (!this.phaseC?.beginDingTalkGroupBinding) {
+            sendJson(res, 503, { code: 'DINGTALK_UNAVAILABLE', message: 'DingTalk channel service is unavailable' })
+            return
+          }
+          const parsed = adminDingTalkGroupBeginBodySchema.safeParse(parsedJson)
+          if (!parsed.success) {
+            sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'Invalid DingTalk group binding request' })
+            return
+          }
+          sendJson(res, 200, await this.phaseC.beginDingTalkGroupBinding(actor, parsed.data))
+          return
+        }
+        case '/v1/admin/dingtalk/group-binding/status': {
+          if (!this.phaseC?.getDingTalkGroupBindingStatus) {
+            sendJson(res, 503, { code: 'DINGTALK_UNAVAILABLE', message: 'DingTalk channel service is unavailable' })
+            return
+          }
+          const parsed = adminDingTalkChallengeIdBodySchema.safeParse(parsedJson)
+          if (!parsed.success) {
+            sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'Valid challengeId is required' })
+            return
+          }
+          sendJson(res, 200, { challenge: await this.phaseC.getDingTalkGroupBindingStatus(actor, parsed.data.challengeId) })
+          return
+        }
+        case '/v1/admin/dingtalk/group-binding/cancel': {
+          if (!this.phaseC?.cancelDingTalkGroupBinding) {
+            sendJson(res, 503, { code: 'DINGTALK_UNAVAILABLE', message: 'DingTalk channel service is unavailable' })
+            return
+          }
+          const parsed = adminDingTalkChallengeIdBodySchema.safeParse(parsedJson)
+          if (!parsed.success) {
+            sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'Valid challengeId is required' })
+            return
+          }
+          sendJson(res, 200, { challenge: await this.phaseC.cancelDingTalkGroupBinding(actor, parsed.data.challengeId) })
+          return
+        }
+        case '/v1/admin/dingtalk/group-binding/confirm': {
+          if (!this.phaseC?.confirmDingTalkGroupBinding) {
+            sendJson(res, 503, { code: 'DINGTALK_UNAVAILABLE', message: 'DingTalk channel service is unavailable' })
+            return
+          }
+          const parsed = adminDingTalkChallengeIdBodySchema.safeParse(parsedJson)
+          if (!parsed.success) {
+            sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'Valid challengeId is required' })
+            return
+          }
+          sendJson(res, 200, await this.phaseC.confirmDingTalkGroupBinding(actor, parsed.data.challengeId))
+          return
+        }
+        case '/v1/admin/dingtalk/group-binding/revoke': {
+          if (!this.phaseC?.revokeDingTalkGroupRoute) {
+            sendJson(res, 503, { code: 'DINGTALK_UNAVAILABLE', message: 'DingTalk channel service is unavailable' })
+            return
+          }
+          const parsed = adminDingTalkGroupRevokeBodySchema.safeParse(parsedJson)
+          if (!parsed.success) {
+            sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'Valid routeId is required' })
+            return
+          }
+          sendJson(res, 200, { route: await this.phaseC.revokeDingTalkGroupRoute(actor, parsed.data.routeId) })
+          return
+        }
         default:
           sendJson(res, 404, { code: 'NOT_FOUND', message: 'Unknown administration operation' })
       }
@@ -1751,6 +2024,10 @@ export class ResidentAdminTlsServer {
         return
       }
       if (error instanceof CloudScheduleError) {
+        sendJson(res, error.statusCode, { code: error.code, message: error.message })
+        return
+      }
+      if (error instanceof CloudDingTalkError) {
         sendJson(res, error.statusCode, { code: error.code, message: error.message })
         return
       }

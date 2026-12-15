@@ -53,6 +53,16 @@ const CONFIRMATION_REQUIRED_PATHS: &[&str] = &[
     "/v1/admin/feishu/release",
     "/v1/admin/feishu/participants/confirm",
     "/v1/admin/feishu/participants/revoke",
+    "/v1/admin/schedules/create",
+    "/v1/admin/schedules/update",
+    "/v1/admin/schedules/stop",
+    "/v1/admin/schedules/trigger",
+    "/v1/admin/schedules/reconcile",
+    "/v1/admin/dingtalk/route/configure",
+    "/v1/admin/dingtalk/participants/confirm",
+    "/v1/admin/dingtalk/participants/revoke",
+    "/v1/admin/dingtalk/group-binding/confirm",
+    "/v1/admin/dingtalk/group-binding/revoke",
 ];
 
 /// Enrolled-device non-host project-owner publication confirmation paths.
@@ -67,7 +77,14 @@ const ADMIN_READ_OR_SETUP_PATHS: &[&str] = &[
     "/v1/admin/deployments/inspect",
     "/v1/admin/capabilities/status",
     "/v1/admin/capabilities/readiness",
+    "/v1/admin/phase-c/capabilities",
     "/v1/org/capabilities/status",
+    "/v1/org/phase-c/capabilities",
+    "/v1/org/clarifications/list",
+    "/v1/org/schedules/list",
+    "/v1/org/schedules/get",
+    "/v1/org/schedules/occurrences/list",
+    "/v1/org/dingtalk/status",
     "/v1/admin/validate",
     "/v1/admin/deployments/stage",
     "/v1/org/requests/list",
@@ -81,6 +98,12 @@ const ADMIN_READ_OR_SETUP_PATHS: &[&str] = &[
     "/v1/admin/feishu/participants/begin",
     "/v1/admin/feishu/participants/status",
     "/v1/admin/feishu/participants/cancel",
+    "/v1/admin/dingtalk/participants/begin",
+    "/v1/admin/dingtalk/participants/status",
+    "/v1/admin/dingtalk/participants/cancel",
+    "/v1/admin/dingtalk/group-binding/begin",
+    "/v1/admin/dingtalk/group-binding/status",
+    "/v1/admin/dingtalk/group-binding/cancel",
     "/v1/org/notifications/test-dm",
 ];
 
@@ -1284,6 +1307,34 @@ impl AdminBroker {
             bind_participant_confirmation(&mut display, &args.body, &status.body["challenge"], &active.info.tenant_id)?;
         } else if args.path == "/v1/admin/feishu/participants/revoke" {
             display.audience_summary = format!("吊销飞书访问授权 {}", required_str(&args.body, "grantId")?);
+        } else if args.path == "/v1/admin/schedules/create" {
+            display.audience_summary = format!("创建云端定时任务 {}", required_str(&args.body, "title")?);
+        } else if args.path == "/v1/admin/schedules/update" {
+            display.audience_summary = format!("更新云端定时任务 {}", required_str(&args.body, "scheduleRuleId")?);
+        } else if args.path == "/v1/admin/schedules/stop" {
+            display.audience_summary = format!("停用云端定时任务 {}", required_str(&args.body, "scheduleRuleId")?);
+        } else if args.path == "/v1/admin/schedules/trigger" {
+            display.audience_summary = format!("手动触发云端定时任务 {}", required_str(&args.body, "scheduleRuleId")?);
+        } else if args.path == "/v1/admin/schedules/reconcile" {
+            display.audience_summary = format!(
+                "核销不确定定时投递 {} ({})",
+                required_str(&args.body, "occurrenceKey")?,
+                required_str(&args.body, "action")?,
+            );
+        } else if args.path == "/v1/admin/dingtalk/route/configure" {
+            display.audience_summary = format!(
+                "配置云端钉钉路由 · 应用 {} · 组织 {}",
+                required_str(&args.body, "clientId")?,
+                required_str(&args.body, "corpId")?,
+            );
+        } else if args.path == "/v1/admin/dingtalk/participants/confirm" {
+            display.audience_summary = format!("确认钉钉成员授权口令 {}", required_str(&args.body, "challengeId")?);
+        } else if args.path == "/v1/admin/dingtalk/participants/revoke" {
+            display.audience_summary = format!("吊销钉钉成员访问授权 {}", required_str(&args.body, "grantId")?);
+        } else if args.path == "/v1/admin/dingtalk/group-binding/confirm" {
+            display.audience_summary = format!("确认钉钉群绑定口令 {}", required_str(&args.body, "challengeId")?);
+        } else if args.path == "/v1/admin/dingtalk/group-binding/revoke" {
+            display.audience_summary = format!("停用钉钉群路由 {}", required_str(&args.body, "routeId")?);
         }
         if matches!(args.path.as_str(), "/v1/org/employees/policy" | "/v1/org/employees/unpublish") {
             display.audience_summary = "本机构所有已加入的成员".into();
@@ -2437,6 +2488,76 @@ pub fn validate_confirmation_binding(
                 return Err("CONFIRMATION_BINDING_MISMATCH: Feishu participant grant mismatch".into());
             }
         }
+        "/v1/admin/schedules/create" => {
+            if spec.action != "create_cloud_schedule"
+                || spec.request_id.as_deref() != Some(required_str(body, "projectCode")?.as_str())
+            {
+                return Err("CONFIRMATION_BINDING_MISMATCH: schedule create project mismatch".into());
+            }
+        }
+        "/v1/admin/schedules/update" => {
+            if spec.action != "update_cloud_schedule"
+                || spec.request_id.as_deref() != Some(required_str(body, "scheduleRuleId")?.as_str())
+            {
+                return Err("CONFIRMATION_BINDING_MISMATCH: schedule update ID mismatch".into());
+            }
+        }
+        "/v1/admin/schedules/stop" => {
+            if spec.action != "stop_cloud_schedule"
+                || spec.request_id.as_deref() != Some(required_str(body, "scheduleRuleId")?.as_str())
+            {
+                return Err("CONFIRMATION_BINDING_MISMATCH: schedule stop ID mismatch".into());
+            }
+        }
+        "/v1/admin/schedules/trigger" => {
+            if spec.action != "trigger_cloud_schedule"
+                || spec.request_id.as_deref() != Some(required_str(body, "scheduleRuleId")?.as_str())
+            {
+                return Err("CONFIRMATION_BINDING_MISMATCH: schedule trigger ID mismatch".into());
+            }
+        }
+        "/v1/admin/schedules/reconcile" => {
+            if spec.action != "reconcile_cloud_schedule"
+                || spec.request_id.as_deref() != Some(required_str(body, "occurrenceKey")?.as_str())
+            {
+                return Err("CONFIRMATION_BINDING_MISMATCH: schedule reconciliation key mismatch".into());
+            }
+        }
+        "/v1/admin/dingtalk/route/configure" => {
+            if spec.action != "configure_dingtalk_route"
+                || spec.request_id.as_deref() != Some(required_str(body, "clientId")?.as_str())
+            {
+                return Err("CONFIRMATION_BINDING_MISMATCH: DingTalk clientId mismatch".into());
+            }
+        }
+        "/v1/admin/dingtalk/participants/confirm" => {
+            if spec.action != "grant_dingtalk_participant"
+                || spec.request_id.as_deref() != Some(required_str(body, "challengeId")?.as_str())
+            {
+                return Err("CONFIRMATION_BINDING_MISMATCH: DingTalk participant challenge mismatch".into());
+            }
+        }
+        "/v1/admin/dingtalk/participants/revoke" => {
+            if spec.action != "revoke_dingtalk_participant"
+                || spec.request_id.as_deref() != Some(required_str(body, "grantId")?.as_str())
+            {
+                return Err("CONFIRMATION_BINDING_MISMATCH: DingTalk participant grant mismatch".into());
+            }
+        }
+        "/v1/admin/dingtalk/group-binding/confirm" => {
+            if spec.action != "confirm_dingtalk_group"
+                || spec.request_id.as_deref() != Some(required_str(body, "challengeId")?.as_str())
+            {
+                return Err("CONFIRMATION_BINDING_MISMATCH: DingTalk group challenge mismatch".into());
+            }
+        }
+        "/v1/admin/dingtalk/group-binding/revoke" => {
+            if spec.action != "revoke_dingtalk_group"
+                || spec.request_id.as_deref() != Some(required_str(body, "routeId")?.as_str())
+            {
+                return Err("CONFIRMATION_BINDING_MISMATCH: DingTalk group route mismatch".into());
+            }
+        }
         other => {
             return Err(format!("CONFIRMATION_BINDING_MISMATCH: unsupported path '{other}'"));
         }
@@ -3417,6 +3538,103 @@ sock.on("error", () => { console.log("BYTES=0"); process.exit(0); });
             .get_bound_session("tenant-a", "https://127.0.0.1:8444", None, None)
             .expect_err("expired session must be rejected");
         assert!(err.contains("ADMIN_SESSION_REQUIRED"), "got: {err}");
+    }
+
+    #[test]
+    fn phase_c_schedule_and_dingtalk_mutations_require_native_confirmation_and_exact_binding() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let fake_node = make_fake_bundled_node(dir.path());
+        let cancel_driver = Arc::new(ScriptedConfirmationDriver::new(false));
+        let broker = AdminBroker::with_confirmation_driver(dir.path(), Some(fake_node), cancel_driver.clone()).expect("broker");
+        let bound_pin = "b".repeat(64);
+        let bound_ca = "-----BEGIN CERTIFICATE-----\nPHASEC\n-----END CERTIFICATE-----";
+        {
+            let mut guard = broker.sessions.lock().expect("lock");
+            guard.insert(
+                "tenant-a".into(),
+                ActiveAdminSession {
+                    info: RedactedAdminSessionInfo {
+                        session_id: "sess-phase-c".into(),
+                        tenant_id: "tenant-a".into(),
+                        organization_name: "Green Eco NGO".into(),
+                        member_id: "host-admin".into(),
+                        device_id: "dev-1".into(),
+                        endpoint_url: "https://127.0.0.1:8444".into(),
+                        expires_at: "2099-01-01T00:00:00.000Z".into(),
+                        grant_generation: 1,
+                        register_generation: 1,
+                    },
+                    ca_cert_pem: bound_ca.into(),
+                    server_cert_sha256: bound_pin.clone(),
+                    session_token: "dsh-admsess.phasec.secret".into(),
+                },
+            );
+        }
+
+        for (path, body) in [
+            ("/v1/admin/schedules/create", json!({ "projectCode": "proj-a", "title": "Daily" })),
+            ("/v1/admin/schedules/stop", json!({ "scheduleRuleId": "rule-1" })),
+            ("/v1/admin/schedules/reconcile", json!({ "occurrenceKey": "occ-1", "action": "confirm_delivered" })),
+            ("/v1/admin/dingtalk/route/configure", json!({ "clientId": "ding-app", "corpId": "ding-corp" })),
+            ("/v1/admin/dingtalk/participants/confirm", json!({ "challengeId": "ch-1" })),
+            ("/v1/admin/dingtalk/group-binding/confirm", json!({ "challengeId": "grp-1" })),
+        ] {
+            let err = broker
+                .privileged_request(&AdminBrokerApiRequestArgs {
+                    tenant_id: "tenant-a".into(),
+                    endpoint_url: "https://127.0.0.1:8444".into(),
+                    ca_cert_pem: Some(bound_ca.into()),
+                    server_cert_sha256: Some(bound_pin.clone()),
+                    path: path.into(),
+                    body,
+                    confirmation: None,
+                })
+                .expect_err("Phase C mutation must require confirmation");
+            assert!(err.contains("ADMIN_CONFIRMATION_REQUIRED"), "{path}: {err}");
+        }
+
+        let mismatch = broker
+            .privileged_request(&AdminBrokerApiRequestArgs {
+                tenant_id: "tenant-a".into(),
+                endpoint_url: "https://127.0.0.1:8444".into(),
+                ca_cert_pem: Some(bound_ca.into()),
+                server_cert_sha256: Some(bound_pin.clone()),
+                path: "/v1/admin/dingtalk/participants/confirm".into(),
+                body: json!({ "challengeId": "ch-real" }),
+                confirmation: Some(AdminConfirmationSpec {
+                    action: "grant_dingtalk_participant".into(),
+                    organization_name: "Green Eco NGO".into(),
+                    request_id: Some("ch-other".into()),
+                    candidate_revision_id: None,
+                    manifest_digest: None,
+                    audience_scope: None,
+                    audience_summary: "Mismatch".into(),
+                }),
+            })
+            .expect_err("mismatched challengeId must fail binding validation");
+        assert!(mismatch.contains("CONFIRMATION_BINDING_MISMATCH"), "got: {mismatch}");
+
+        let cancelled = broker
+            .privileged_request(&AdminBrokerApiRequestArgs {
+                tenant_id: "tenant-a".into(),
+                endpoint_url: "https://127.0.0.1:8444".into(),
+                ca_cert_pem: Some(bound_ca.into()),
+                server_cert_sha256: Some(bound_pin),
+                path: "/v1/admin/schedules/reconcile".into(),
+                body: json!({ "occurrenceKey": "occ-1", "action": "confirm_delivered" }),
+                confirmation: Some(AdminConfirmationSpec {
+                    action: "reconcile_cloud_schedule".into(),
+                    organization_name: "Green Eco NGO".into(),
+                    request_id: Some("occ-1".into()),
+                    candidate_revision_id: None,
+                    manifest_digest: None,
+                    audience_scope: None,
+                    audience_summary: "Confirm".into(),
+                }),
+            })
+            .expect_err("cancel must abort reconcile");
+        assert!(cancelled.contains("ADMIN_CONFIRMATION_CANCELLED"), "got: {cancelled}");
+        assert_eq!(cancel_driver.calls.load(Ordering::SeqCst), 1);
     }
 
     #[test]

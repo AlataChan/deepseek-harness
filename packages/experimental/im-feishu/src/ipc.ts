@@ -295,12 +295,13 @@ export type SettleResultRequest = z.infer<typeof settleResultRequestSchema>
 export const groupBindingChallengeRequestSchema = z.object({
   id: z.string().min(1),
   type: z.literal('group_binding_challenge'),
+  provider: z.enum(['feishu', 'dingtalk']).optional(),
   appId: z.string().min(1),
   tenantId: z.string().min(1),
   chatId: z.string().min(1),
   chatType: z.enum(['p2p', 'group']),
   sender: z.object({
-    provider: z.literal('feishu'),
+    provider: z.enum(['feishu', 'dingtalk']),
     appId: z.string().min(1),
     tenantId: z.string().min(1),
     family: z.enum(identifierFamilies),
@@ -324,17 +325,19 @@ export type GroupBindingChallengeRequest = z.infer<typeof groupBindingChallengeR
 export const participantVerificationChallengeRequestSchema = z.object({
   id: z.string().min(1),
   type: z.literal('participant_verification_challenge'),
+  provider: z.enum(['feishu', 'dingtalk']).optional(),
   appId: z.string().min(1),
   tenantId: z.string().min(1),
   chatId: z.string().min(1),
   chatType: z.enum(['p2p', 'group']),
   sender: z.object({
-    provider: z.literal('feishu'),
+    provider: z.enum(['feishu', 'dingtalk']),
     appId: z.string().min(1),
     tenantId: z.string().min(1),
     family: z.enum(identifierFamilies),
     value: z.string().min(1),
   }).strict(),
+  senderStaffId: z.string().min(1).optional(),
   senderIds: z.object({
     open_id: z.string().min(1).optional(),
     user_id: z.string().min(1).optional(),
@@ -2177,6 +2180,7 @@ export class TenantIpcClient {
    * @returns Whether the challenge matched a pending single-use binding request.
    */
   consumeGroupBindingChallenge(params: {
+    readonly provider?: 'feishu' | 'dingtalk' | undefined
     readonly appId: string
     readonly tenantId: string
     readonly chatId: string
@@ -2190,6 +2194,7 @@ export class TenantIpcClient {
     const req: GroupBindingChallengeRequest = {
       id: randomUUID(),
       type: 'group_binding_challenge',
+      ...(params.provider !== undefined ? { provider: params.provider } : {}),
       appId: params.appId,
       tenantId: params.tenantId,
       chatId: params.chatId,
@@ -2210,11 +2215,13 @@ export class TenantIpcClient {
    * @returns Whether the challenge matched a pending participant verification request.
    */
   consumeParticipantVerificationChallenge(params: {
+    readonly provider?: 'feishu' | 'dingtalk' | undefined
     readonly appId: string
     readonly tenantId: string
     readonly chatId: string
     readonly chatType: 'p2p' | 'group'
     readonly sender: ParticipantVerificationChallengeRequest['sender']
+    readonly senderStaffId?: string | undefined
     readonly senderIds?: ParticipantVerificationChallengeRequest['senderIds']
     readonly text: string
     readonly eventId: string
@@ -2222,11 +2229,13 @@ export class TenantIpcClient {
     const req: ParticipantVerificationChallengeRequest = {
       id: randomUUID(),
       type: 'participant_verification_challenge',
+      ...(params.provider !== undefined ? { provider: params.provider } : {}),
       appId: params.appId,
       tenantId: params.tenantId,
       chatId: params.chatId,
       chatType: params.chatType,
       sender: params.sender,
+      ...(params.senderStaffId !== undefined ? { senderStaffId: params.senderStaffId } : {}),
       ...(params.senderIds !== undefined ? { senderIds: params.senderIds } : {}),
       text: params.text,
       eventId: params.eventId,

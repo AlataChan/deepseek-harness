@@ -16,6 +16,14 @@ export interface IncomingImMessage {
   readonly tenantId: string
   readonly chatId: string
   readonly senderId: string
+  /** Optional enterprise staff ID supplied by DingTalk for proactive delivery correlation. */
+  readonly senderStaffId?: string
+  /** Optional bot user ID supplied by DingTalk stream payloads. */
+  readonly chatbotUserId?: string
+  /** Whether the bot was explicitly @-mentioned on a DingTalk group message. */
+  readonly isInAtList?: boolean
+  /** Optional DingTalk @-mentioned user IDs carried on group messages. */
+  readonly atUserIds?: readonly string[]
   readonly eventId: string
   readonly messageId: string
   /** Private reply capability, stored only in the ingress database. */

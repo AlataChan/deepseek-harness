@@ -10,6 +10,9 @@ pub struct CloudDingTalkArgs {
     corp_id: Option<String>,
     sender_id: Option<String>,
     conversation_id: Option<String>,
+    allow_group_original_reply: Option<bool>,
+    proactive_delivery_enabled: Option<bool>,
+    robot_code: Option<String>,
 }
 
 #[derive(Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
@@ -43,6 +46,12 @@ struct DingTalkReceipt {
     corp_id: Option<String>,
     sender_id: Option<String>,
     conversation_id: Option<String>,
+    #[serde(default)]
+    allow_group_original_reply: bool,
+    #[serde(default)]
+    proactive_delivery_enabled: bool,
+    #[serde(default)]
+    robot_code: Option<String>,
     credentials: CredentialsState,
     listener_state: ListenerState,
     rolled_back: bool,
@@ -54,6 +63,20 @@ fn binding_id(input: Option<&str>) -> Result<&str, String> {
         return Err("invalid_credentials".into());
     }
     Ok(value)
+}
+
+fn optional_binding_id(input: Option<&str>) -> Result<Option<&str>, String> {
+    let Some(raw) = input else {
+        return Ok(None);
+    };
+    let value = raw.trim();
+    if value.is_empty() {
+        return Ok(None);
+    }
+    if value.len() > 512 || value.chars().any(char::is_control) {
+        return Err("invalid_credentials".into());
+    }
+    Ok(Some(value))
 }
 
 fn map_dingtalk_error(code: &str, rolled_back: bool) -> String {
@@ -104,12 +127,29 @@ impl AdminBroker {
         let spec = if writes_settings {
             let client_id = binding_id(args.client_id.as_deref())?;
             let corp_id = binding_id(args.corp_id.as_deref())?;
-            let sender_id = binding_id(args.sender_id.as_deref())?;
-            let conversation_id = binding_id(args.conversation_id.as_deref())?;
+            let sender_id = optional_binding_id(args.sender_id.as_deref())?;
+            let conversation_id = optional_binding_id(args.conversation_id.as_deref())?;
+            if sender_id.is_some() != conversation_id.is_some() {
+                return Err("invalid_credentials".into());
+            }
+            let allow_group = args.allow_group_original_reply.unwrap_or(false);
+            let proactive = args.proactive_delivery_enabled.unwrap_or(false);
+            let robot_code = optional_binding_id(args.robot_code.as_deref())?;
             request["clientId"] = json!(client_id);
             request["corpId"] = json!(corp_id);
-            request["senderId"] = json!(sender_id);
-            request["conversationId"] = json!(conversation_id);
+            if let (Some(sender), Some(conv)) = (sender_id, conversation_id) {
+                request["senderId"] = json!(sender);
+                request["conversationId"] = json!(conv);
+            }
+            request["allowGroupOriginalReply"] = json!(allow_group);
+            request["proactiveDeliveryEnabled"] = json!(proactive);
+            if let Some(code) = robot_code {
+                request["robotCode"] = json!(code);
+            }
+            let binding_summary = match (sender_id, conversation_id) {
+                (Some(sender), Some(conv)) => format!("私聊 {conv} · 授权发送人 {sender}"),
+                _ => "成员验证口令绑定模式".into(),
+            };
             AdminConfirmationSpec {
                 action: "配置并启用云端钉钉".into(),
                 organization_name: service.organization_name.clone(),
@@ -118,8 +158,13 @@ impl AdminBroker {
                 manifest_digest: None,
                 audience_scope: None,
                 audience_summary: format!(
-                    "{} · 应用 {} · 组织 {} · 私聊 {} · 授权发送人 {}",
-                    target.host, client_id, corp_id, conversation_id, sender_id,
+                    "{} · 应用 {} · 组织 {} · {} · 群内回复:{} · 主动投递:{}",
+                    target.host,
+                    client_id,
+                    corp_id,
+                    binding_summary,
+                    if allow_group { "开启" } else { "关闭" },
+                    if proactive { "已认证开启" } else { "关闭" },
                 ),
             }
         } else {
@@ -205,6 +250,22 @@ mod tests {
         assert!(serde_json::from_value::<DingTalkReceipt>(receipt.clone()).is_ok());
         receipt["clientSecret"] = json!("forbidden");
         assert!(serde_json::from_value::<DingTalkReceipt>(receipt).is_err());
+
+        let org_mode = json!({
+            "connection": { "tenantId": "tenant-a", "endpointUrl": "https://127.0.0.1:8444", "serverCertSha256": "a".repeat(64) },
+            "action": "configure",
+            "clientId": "dingtalk-org-app",
+            "corpId": "dingtalk-org-corp",
+            "allowGroupOriginalReply": true,
+            "proactiveDeliveryEnabled": false,
+            "robotCode": "ding-robot-01"
+        });
+        let parsed_org: CloudDingTalkArgs = serde_json::from_value(org_mode).unwrap();
+        assert!(parsed_org.sender_id.is_none());
+        assert!(parsed_org.conversation_id.is_none());
+        assert_eq!(parsed_org.allow_group_original_reply, Some(true));
+        assert_eq!(parsed_org.proactive_delivery_enabled, Some(false));
+        assert_eq!(parsed_org.robot_code.as_deref(), Some("ding-robot-01"));
     }
 
     #[test]

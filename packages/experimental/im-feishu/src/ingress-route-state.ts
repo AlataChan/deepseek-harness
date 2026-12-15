@@ -54,6 +54,22 @@ const ingressReleasedAppRecordSchema = z.object({
   releaseRequestId: z.string().min(1),
 }).strict()
 
+const ingressDingTalkGroupRouteSchema = z.object({
+  routeId: z.string().min(1),
+  tenantId: z.string().min(1),
+  projectCode: z.string().min(1),
+  clientId: z.string().min(1),
+  corpId: z.string().min(1),
+  conversationId: z.string().min(1),
+  recipientPolicy: z.enum(['dm_only', 'group_reply']),
+  groupReadable: z.boolean(),
+  enabled: z.boolean(),
+  updatedAt: z.iso.datetime(),
+}).strict()
+
+/** Ingress-side projection of a bound DingTalk group route. */
+export type IngressDingTalkGroupRoute = z.infer<typeof ingressDingTalkGroupRouteSchema>
+
 /** Strict Zod schema for one tenant's durable ingress deployment route state. */
 export const ingressTenantRouteStateSchema = z.object({
   tenantId: z.string().min(1),
@@ -70,6 +86,8 @@ export const ingressTenantRouteStateSchema = z.object({
   inFlightDeliveryGenerations: z.record(z.string().min(1), z.number().int().nonnegative()).default({}),
   /** Map of Feishu appId -> durable release record while this tenant's cloud Feishu listener is released. */
   releasedFeishuApps: z.record(z.string().min(1), ingressReleasedAppRecordSchema).default({}),
+  /** Map of DingTalk routeId -> active bound DingTalk group route (separate from Feishu). */
+  dingTalkGroupRoutes: z.record(z.string().min(1), ingressDingTalkGroupRouteSchema).default({}),
   updatedAt: z.iso.datetime(),
 }).strict()
 
@@ -347,6 +365,100 @@ export class IngressDeploymentRouteStore implements IngressRouteCoordinator {
       }
     }
     return this.scheduledDeliveryHooks.dispatchScheduledDelivery(command)
+  }
+
+  /**
+   * Persist or revoke a bound DingTalk group route on ingress without altering Feishu routes.
+   *
+   * @param command - Tenant-scoped DingTalk group route activation or revocation.
+   * @returns Confirmation once durably stored.
+   */
+  syncDingTalkGroupRoute(command: {
+    readonly tenantId: string
+    readonly action: 'activate' | 'revoke'
+    readonly routeId: string
+    readonly clientId: string
+    readonly corpId: string
+    readonly conversationId: string
+    readonly projectCode: string
+    readonly recipientPolicy: 'dm_only' | 'group_reply'
+    readonly groupReadable: boolean
+  }): Promise<{ readonly synced: true }> {
+    return this.mutate(async () => {
+      const nowIso = this.nowIso()
+      const existing = this.activeRoutes.get(command.tenantId)
+      const currentRoutes: Record<string, IngressDingTalkGroupRoute> = command.action === 'activate'
+        ? {
+          ...(existing?.dingTalkGroupRoutes ?? {}),
+          [command.routeId]: {
+            routeId: command.routeId,
+            tenantId: command.tenantId,
+            projectCode: command.projectCode,
+            clientId: command.clientId,
+            corpId: command.corpId,
+            conversationId: command.conversationId,
+            recipientPolicy: command.recipientPolicy,
+            groupReadable: command.groupReadable,
+            enabled: true,
+            updatedAt: nowIso,
+          },
+        }
+        : Object.fromEntries(
+          Object.entries(existing?.dingTalkGroupRoutes ?? {}).filter(([key]) => key !== command.routeId),
+        )
+      const nextState: IngressTenantRouteState = existing
+        ? {
+          ...existing,
+          dingTalkGroupRoutes: currentRoutes,
+          updatedAt: nowIso,
+        }
+        : {
+          tenantId: command.tenantId,
+          activeRevisionId: 'rev-0',
+          activeGeneration: 0,
+          activeIngressEnabled: true,
+          activeGroupRoute: null,
+          previousRevisionId: null,
+          previousGeneration: null,
+          previousGroupRoute: null,
+          retainedGenerations: {},
+          inFlightDeliveryGenerations: {},
+          releasedFeishuApps: {},
+          dingTalkGroupRoutes: currentRoutes,
+          updatedAt: nowIso,
+        }
+      await this.activeRoutes.put(command.tenantId, nextState)
+      return { synced: true }
+    })
+  }
+
+  /** Find an active bound DingTalk group route matching `(clientId, corpId, conversationId)`. */
+  findActiveDingTalkGroupRoute(
+    clientId: string,
+    corpId: string,
+    conversationId: string,
+  ): IngressDingTalkGroupRoute | undefined {
+    for (const [, state] of this.activeRoutes.entries()) {
+      if (!state.activeIngressEnabled) continue
+      for (const route of Object.values(state.dingTalkGroupRoutes)) {
+        if (route.enabled && route.clientId === clientId && route.corpId === corpId && route.conversationId === conversationId) {
+          return route
+        }
+      }
+    }
+    return undefined
+  }
+
+  /** Whether `(clientId, conversationId)` is currently bound as a DingTalk group chat on ingress. */
+  hasBoundDingTalkGroupChat(clientId: string, conversationId: string): boolean {
+    for (const [, state] of this.activeRoutes.entries()) {
+      for (const route of Object.values(state.dingTalkGroupRoutes)) {
+        if (route.enabled && route.clientId === clientId && route.conversationId === conversationId) {
+          return true
+        }
+      }
+    }
+    return false
   }
 
   /**
@@ -674,6 +786,7 @@ export class IngressDeploymentRouteStore implements IngressRouteCoordinator {
         retainedGenerations: { '0': initialSnapshot },
         inFlightDeliveryGenerations: {},
         releasedFeishuApps: {},
+        dingTalkGroupRoutes: {},
         updatedAt: this.nowIso(),
       }
       await this.activeRoutes.put(input.tenantId, seeded)
@@ -822,6 +935,7 @@ export class IngressDeploymentRouteStore implements IngressRouteCoordinator {
         retainedGenerations: nextRetained,
         inFlightDeliveryGenerations: { ...previousInFlight },
         releasedFeishuApps: nextReleasedApps,
+        dingTalkGroupRoutes: { ...(current?.dingTalkGroupRoutes ?? {}) },
         updatedAt: nowIso,
       }
       await this.activeRoutes.put(command.tenantId, nextState)
@@ -1257,6 +1371,7 @@ const routeIpcRequestSchema = z.discriminatedUnion('type', [
     command: z.object({
       tenantId: z.string().min(1),
       operatorId: z.string().min(1),
+      provider: z.enum(['feishu', 'dingtalk']).optional(),
       appId: z.string().min(1),
       feishuTenantId: z.string().min(1),
       dmChatId: z.string().min(1),
@@ -1329,6 +1444,21 @@ const routeIpcRequestSchema = z.discriminatedUnion('type', [
       text: z.string().min(1).max(16_384),
     }).strict(),
   }).strict(),
+  z.object({
+    id: z.string().min(1),
+    type: z.literal('sync_dingtalk_group_route'),
+    command: z.object({
+      tenantId: z.string().min(1),
+      action: z.enum(['activate', 'revoke']),
+      routeId: z.string().min(1),
+      clientId: z.string().min(1),
+      corpId: z.string().min(1),
+      conversationId: z.string().min(1),
+      projectCode: z.string().min(1),
+      recipientPolicy: z.enum(['dm_only', 'group_reply']),
+      groupReadable: z.boolean(),
+    }).strict(),
+  }).strict(),
 ])
 
 const routeIpcResponseSchema = z.discriminatedUnion('type', [
@@ -1365,7 +1495,13 @@ const routeIpcResponseSchema = z.discriminatedUnion('type', [
     botOpenId: z.string().min(1).nullable().optional(),
     listenerState: z.enum(['active', 'stopped', 'not_configured']),
     websocketState: z.enum(['connected', 'connecting', 'disconnected', 'stopped', 'not_configured']).optional(),
-    dingTalk: z.object({ clientId: z.string().min(1), connected: z.boolean() }).strict().optional(),
+    dingTalk: z.object({
+      clientId: z.string().min(1),
+      connected: z.boolean(),
+      corpId: z.string().min(1).optional(),
+      allowGroupChat: z.boolean().optional(),
+      proactiveQualified: z.boolean().optional(),
+    }).strict().optional(),
     activeIngressEnabled: z.boolean(),
     activeGroupRouteChatId: z.string().min(1).nullable(),
     releasedApps: z.record(z.string().min(1), ingressReleasedAppRecordSchema),
@@ -1440,6 +1576,11 @@ const routeIpcResponseSchema = z.discriminatedUnion('type', [
       z.object({ kind: z.literal('uncertain'), error: z.string() }).strict(),
       z.object({ kind: z.literal('definite_failure'), error: z.string() }).strict(),
     ]),
+  }).strict(),
+  z.object({
+    id: z.string().min(1),
+    type: z.literal('sync_dingtalk_group_route_ack'),
+    synced: z.literal(true),
   }).strict(),
   z.object({
     id: z.string().min(1),
@@ -1932,6 +2073,19 @@ export class IngressRouteIpcServer {
         })
         return
       }
+      if (frame.type === 'sync_dingtalk_group_route') {
+        if (frame.command.tenantId !== this.expectedTenantId) {
+          writeFrame(socket, { id: frame.id, type: 'error', message: 'Tenant mismatch on sync_dingtalk_group_route' })
+          return
+        }
+        const synced = await this.store.syncDingTalkGroupRoute(frame.command)
+        writeFrame(socket, {
+          id: frame.id,
+          type: 'sync_dingtalk_group_route_ack',
+          synced: synced.synced,
+        })
+        return
+      }
       const inspected = await this.store.inspectRequest(frame.requestId)
       writeFrame(socket, {
         id: frame.id,
@@ -2231,6 +2385,30 @@ export class IngressRouteIpcClient implements IngressRouteCoordinator {
       throw new IngressRouteIpcError('server_error', res.type === 'error' ? res.message : 'Unexpected dispatch_scheduled_delivery response')
     }
     return res.outcome
+  }
+
+  /**
+   * Synchronize a bound DingTalk group route activation or revocation onto ingress.
+   *
+   * @param command - DingTalk group route command.
+   * @returns Confirmation once durably stored on ingress.
+   */
+  async syncDingTalkGroupRoute(command: {
+    readonly tenantId: string
+    readonly action: 'activate' | 'revoke'
+    readonly routeId: string
+    readonly clientId: string
+    readonly corpId: string
+    readonly conversationId: string
+    readonly projectCode: string
+    readonly recipientPolicy: 'dm_only' | 'group_reply'
+    readonly groupReadable: boolean
+  }): Promise<{ readonly synced: true }> {
+    const res = await this.roundTrip({ id: randomUUID(), type: 'sync_dingtalk_group_route', command })
+    if (res.type !== 'sync_dingtalk_group_route_ack') {
+      throw new IngressRouteIpcError('server_error', res.type === 'error' ? res.message : 'Unexpected sync_dingtalk_group_route response')
+    }
+    return { synced: true }
   }
 
   private async roundTrip(request: z.infer<typeof routeIpcRequestSchema>): Promise<z.infer<typeof routeIpcResponseSchema>> {

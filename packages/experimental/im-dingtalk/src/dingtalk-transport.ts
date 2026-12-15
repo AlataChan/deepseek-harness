@@ -19,7 +19,10 @@ import {
 } from './dingtalk-normalizer.ts'
 import {
   DingTalkOutboundClient,
+  DingTalkOutboundError,
+  DingTalkProactiveClient,
   type DingTalkOutboundConfig,
+  type DingTalkProactiveSendResult,
   type HttpFetchFn,
 } from './dingtalk-outbound.ts'
 
@@ -39,6 +42,14 @@ export const dingTalkTransportConfigSchema = z.object({
   connectTimeoutMs: z.number().int().positive().default(15000),
   maxPendingMessages: z.number().int().positive().default(64),
   allowedWebhookHosts: z.array(z.string()).optional(),
+  /** Opt-in support for bound DingTalk group chats (conversationType === '2'). Default: false. */
+  allowGroupChat: z.boolean().default(false),
+  /** Require explicit bot @-mention on DingTalk group messages. Default: true. */
+  requireBotMentionInGroup: z.boolean().default(true),
+  /** Separate qualification gate enabling proactive OpenAPI delivery (never reuses sessionWebhook). */
+  proactiveDeliveryEnabled: z.boolean().default(false),
+  /** Optional explicit DingTalk robotCode for proactive OpenAPI delivery (defaults to clientId). */
+  robotCode: z.string().min(1).optional(),
 })
 
 /** Configuration options for DingTalkTransport. */
@@ -110,6 +121,7 @@ export class DingTalkTransport {
   private readonly config: z.output<typeof dingTalkTransportConfigSchema>
   private readonly inboundAcceptor: IngressDurableAcceptor
   private readonly outboundClient: DingTalkOutboundClient
+  private readonly proactiveClient: DingTalkProactiveClient | undefined
   private readonly clientFactory: DingTalkClientFactory | undefined
   private readonly referenceTimeMs: number | undefined
 
@@ -118,7 +130,7 @@ export class DingTalkTransport {
   private isClosed = false
   private startPromise: Promise<void> | null = null
   private closePromise: Promise<void> | null = null
-  private readonly inFlightSends = new Set<Promise<{ status: 'sent' }>>()
+  private readonly inFlightSends = new Set<Promise<unknown>>()
 
   /** Tracks in-flight incoming message processing to await during shutdown. */
   private readonly inFlightHandshakes = new Set<Promise<unknown>>()
@@ -146,6 +158,25 @@ export class DingTalkTransport {
         : {}),
     }
     this.outboundClient = new DingTalkOutboundClient(outboundConfig)
+    if (this.config.proactiveDeliveryEnabled) {
+      this.proactiveClient = new DingTalkProactiveClient({
+        clientId: this.config.clientId,
+        clientSecret: this.config.clientSecret,
+        robotCode: this.config.robotCode ?? this.config.clientId,
+        ...(this.config.sendTimeoutMs !== undefined ? { timeoutMs: this.config.sendTimeoutMs } : {}),
+        ...(deps.fetchFn !== undefined ? { fetchFn: deps.fetchFn } : {}),
+      })
+    }
+  }
+
+  /** Whether separately qualified DingTalk proactive OpenAPI delivery is enabled on this transport. */
+  isProactiveQualified(): boolean {
+    return this.proactiveClient !== undefined
+  }
+
+  /** Whether opt-in group chat normalization is enabled on this transport. */
+  allowsGroupChat(): boolean {
+    return this.config.allowGroupChat
   }
 
   /**
@@ -255,6 +286,8 @@ export class DingTalkTransport {
       ...(this.config.allowedWebhookHosts !== undefined
         ? { allowedWebhookHosts: this.config.allowedWebhookHosts }
         : {}),
+      allowGroupChat: this.config.allowGroupChat,
+      requireBotMentionInGroup: this.config.requireBotMentionInGroup,
     }
 
     let normalized: IncomingImMessage
@@ -265,6 +298,7 @@ export class DingTalkTransport {
         // Drop client-filtered events cleanly with SUCCESS so DingTalk does not retry
         if (
           err.code === 'NON_P2P_CHAT' ||
+          err.code === 'GROUP_NOT_MENTIONED' ||
           err.code === 'UNSUPPORTED_FORMAT' ||
           err.code === 'MESSAGE_EXPIRED' ||
           err.code === 'FUTURE_TIMESTAMP'
@@ -298,6 +332,44 @@ export class DingTalkTransport {
   sendSessionWebhookReply(webhookUrl: string, text: string): Promise<{ status: 'sent' }> {
     if (this.isClosed) return Promise.reject(new Error('DingTalk transport is closed'))
     const operation = this.outboundClient.sendSessionWebhookReply(webhookUrl, text)
+    this.inFlightSends.add(operation)
+    void operation.then(() => this.inFlightSends.delete(operation), () => this.inFlightSends.delete(operation))
+    return operation
+  }
+
+  /**
+   * Dispatch a proactive 1:1 DingTalk message via the separately qualified OpenAPI adapter.
+   * Never falls back to an expiring `sessionWebhook`.
+   *
+   * @param userIds - Authorized DingTalk recipient staff/user IDs.
+   * @param text - Sanitized message body.
+   * @returns Platform acceptance (`receiptConfirmed: false`).
+   */
+  sendProactivePrivateMessage(userIds: readonly string[], text: string): Promise<DingTalkProactiveSendResult> {
+    if (this.isClosed) return Promise.reject(new Error('DingTalk transport is closed'))
+    if (!this.proactiveClient) {
+      return Promise.reject(new DingTalkOutboundError('DingTalk proactive delivery is not qualified on this transport'))
+    }
+    const operation = this.proactiveClient.sendPrivateMessage({ userIds, text })
+    this.inFlightSends.add(operation)
+    void operation.then(() => this.inFlightSends.delete(operation), () => this.inFlightSends.delete(operation))
+    return operation
+  }
+
+  /**
+   * Dispatch a proactive group DingTalk message via the separately qualified OpenAPI adapter.
+   * Never falls back to an expiring `sessionWebhook`.
+   *
+   * @param openConversationId - Bound DingTalk group `openConversationId`.
+   * @param text - Sanitized message body.
+   * @returns Platform acceptance (`receiptConfirmed: false`).
+   */
+  sendProactiveGroupMessage(openConversationId: string, text: string): Promise<DingTalkProactiveSendResult> {
+    if (this.isClosed) return Promise.reject(new Error('DingTalk transport is closed'))
+    if (!this.proactiveClient) {
+      return Promise.reject(new DingTalkOutboundError('DingTalk proactive delivery is not qualified on this transport'))
+    }
+    const operation = this.proactiveClient.sendGroupMessage({ openConversationId, text })
     this.inFlightSends.add(operation)
     void operation.then(() => this.inFlightSends.delete(operation), () => this.inFlightSends.delete(operation))
     return operation

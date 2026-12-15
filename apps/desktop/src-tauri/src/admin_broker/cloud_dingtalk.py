@@ -4,13 +4,17 @@ The native broker loads cloud_feishu.py into the shared execution scope for
 root-owned file validation, verified tenant identity, and route IPC primitives.
 """
 
-DINGTALK_FIELDS = {
+DINGTALK_REQUIRED_FIELDS = {
     "clientId": "DSH_IM_DINGTALK_CLIENT_ID",
     "clientSecret": "DSH_IM_DINGTALK_CLIENT_SECRET",
     "corpId": "DSH_IM_DINGTALK_CORP_ID",
+}
+DINGTALK_OPTIONAL_FIELDS = {
     "senderId": "DSH_IM_DINGTALK_SENDER_ID",
     "conversationId": "DSH_IM_DINGTALK_CONVERSATION_ID",
+    "robotCode": "DSH_IM_DINGTALK_ROBOT_CODE",
 }
+DINGTALK_FIELDS = {**DINGTALK_REQUIRED_FIELDS, **DINGTALK_OPTIONAL_FIELDS}
 DINGTALK_DROPIN = b"[Service]\nEnvironmentFile=-/etc/dsh-im/dingtalk.env\n"
 
 
@@ -36,11 +40,24 @@ def check_dingtalk_credentials(client_id, client_secret):
 
 def ding_request_values(request):
     values = {}
-    for field, env in DINGTALK_FIELDS.items():
+    for field, env in DINGTALK_REQUIRED_FIELDS.items():
         value = request.get(field)
         require(isinstance(value, str) and re.fullmatch(r"[!-~]{1,512}", value) is not None,
                 "invalid_credentials")
         values[env] = value
+    for field, env in DINGTALK_OPTIONAL_FIELDS.items():
+        value = request.get(field)
+        if value is not None and value != "":
+            require(isinstance(value, str) and re.fullmatch(r"[!-~]{1,512}", value) is not None,
+                    "invalid_credentials")
+            values[env] = value
+    has_sender = "DSH_IM_DINGTALK_SENDER_ID" in values
+    has_conv = "DSH_IM_DINGTALK_CONVERSATION_ID" in values
+    require(has_sender == has_conv, "invalid_credentials")
+    if request.get("allowGroupOriginalReply") is True:
+        values["DSH_IM_DINGTALK_ALLOW_GROUP_CHAT"] = "true"
+    if request.get("proactiveDeliveryEnabled") is True:
+        values["DSH_IM_DINGTALK_PROACTIVE_ENABLED"] = "true"
     values["DSH_IM_DINGTALK_TARGET_TENANT_ID"] = request["tenantId"]
     return values
 
@@ -56,6 +73,8 @@ def ding_receipt(values, connected=False):
         "ok": True,
         "configured": configured,
         **{field: values.get(env) for field, env in DINGTALK_FIELDS.items() if field != "clientSecret"},
+        "allowGroupOriginalReply": values.get("DSH_IM_DINGTALK_ALLOW_GROUP_CHAT") == "true",
+        "proactiveDeliveryEnabled": values.get("DSH_IM_DINGTALK_PROACTIVE_ENABLED") == "true",
         "credentials": "verified" if configured else "missing",
         "listenerState": "active" if connected else ("stopped" if configured else "not_configured"),
         "rolledBack": False,
@@ -108,7 +127,7 @@ def execute_dingtalk(request):
     if action == "test":
         if not previous_values:
             return ding_receipt({})
-        require(all(previous_values.get(k) for k in DINGTALK_FIELDS.values()), "invalid_credentials")
+        require(all(previous_values.get(k) for k in DINGTALK_REQUIRED_FIELDS.values()), "invalid_credentials")
         client_id = previous_values[DINGTALK_FIELDS["clientId"]]
         check_dingtalk_credentials(client_id, previous_values[DINGTALK_FIELDS["clientSecret"]])
         try:

@@ -69,6 +69,11 @@ import {
   type CloudScheduleRuntimeHooks,
 } from './cloud-schedule-service.ts'
 import {
+  CloudDingTalkError,
+  CloudDingTalkStore,
+  cloudDingTalkDomainSpec,
+} from './cloud-dingtalk-store.ts'
+import {
   CloudProjectPublicationService,
   cloudProjectPublicationsDomainSpec,
   type ProjectPublicationOutboundSender,
@@ -198,6 +203,7 @@ declare module '@deepseek-ai/cordis' {
     imCloudConversations?: CloudConversationStore
     imCloudClarifications?: CloudClarificationStore
     imCloudSchedules?: CloudScheduleService
+    imCloudDingTalk?: CloudDingTalkStore
     imCloudScheduleSender?: CloudScheduleRuntimeHooks['sendOutboundMessage']
     imProjectPublicationSender?: ProjectPublicationOutboundSender
     imAdminTlsAddress?: { readonly host: string; readonly port: number }
@@ -777,6 +783,7 @@ export async function apply(ctx: Context, rawConfig: RuntimePluginRawConfig): Pr
     let flowStore: AgentFlowStore | undefined
     let liveDeploymentStore: CloudDeploymentStore | undefined
     let liveArtifactStore: CloudArtifactStore | undefined
+    let liveDingTalkStore: CloudDingTalkStore | undefined
     if (tasks !== undefined || config.adminTls !== undefined) {
       const authority = tasks
       const boundTeams = teamExecution
@@ -794,23 +801,30 @@ export async function apply(ctx: Context, rawConfig: RuntimePluginRawConfig): Pr
             }
           }
           if (liveDeploymentStore !== undefined) {
-            const hasStaticGrant = authority !== undefined
-              && pinned.projectCode === authority.route.projectCode
-              && pinned.person !== undefined
-              && authority.roleInProject(pinned.person) !== 'absent'
-            const liveAuth = liveDeploymentStore.evaluateLivePublishedParticipantAuthorization({
-              revisionId: pinned.revisionId,
-              projectCode: pinned.projectCode,
-              audienceScope: pinned.audienceScope,
-              audience: pinned.audience,
-              publishedAllowlist: [...pinned.readers, ...pinned.approvers],
-              boundGroupChatId: pinned.boundGroupChatId,
-              boundRouteId: pinned.boundRouteId,
-              identity: pinned.identity,
-              hasStaticTaskAuthorityGrant: hasStaticGrant,
-            })
-            if (!liveAuth.allowed) {
-              return { kind: 'deny', reason: liveAuth.reason }
+            if (pinned.identity.provider === 'dingtalk' && liveDingTalkStore?.getRouteConfig() !== null && liveDingTalkStore !== undefined) {
+              const dtAccess = runtime?.verifyLivePinnedTaskAccess(pinned)
+              if (dtAccess && !dtAccess.allowed) {
+                return { kind: 'deny', reason: dtAccess.reason }
+              }
+            } else {
+              const hasStaticGrant = authority !== undefined
+                && pinned.projectCode === authority.route.projectCode
+                && pinned.person !== undefined
+                && authority.roleInProject(pinned.person) !== 'absent'
+              const liveAuth = liveDeploymentStore.evaluateLivePublishedParticipantAuthorization({
+                revisionId: pinned.revisionId,
+                projectCode: pinned.projectCode,
+                audienceScope: pinned.audienceScope,
+                audience: pinned.audience,
+                publishedAllowlist: [...pinned.readers, ...pinned.approvers],
+                boundGroupChatId: pinned.boundGroupChatId,
+                boundRouteId: pinned.boundRouteId,
+                identity: pinned.identity,
+                hasStaticTaskAuthorityGrant: hasStaticGrant,
+              })
+              if (!liveAuth.allowed) {
+                return { kind: 'deny', reason: liveAuth.reason }
+              }
             }
           }
           if (!pinned.allowedTools.has(exec.name)) {
@@ -1295,6 +1309,21 @@ export async function apply(ctx: Context, rawConfig: RuntimePluginRawConfig): Pr
               return { allowed: false, reason: 'Published workflow project no longer matches pinned Flow run' }
             }
             const identity = parseIngressDeliveryKey(run.deliveryKey)
+            if (identity.provider === 'dingtalk' && liveDingTalkStore?.getRouteConfig() !== null && liveDingTalkStore !== undefined) {
+              const dtAuth = liveDingTalkStore.evaluateLiveAccess({
+                projectCode: pinnedSpec.projectCode,
+                clientId: identity.appId,
+                corpId: identity.tenantId,
+                conversationId: identity.chatId,
+                senderId: identity.senderId,
+                chatType: identity.chatType === 'group' ? 'group' : 'p2p',
+                isOrgMemberActive: (memberId, projectCode) => liveDeploymentStore?.listActiveOrgMembers().some(
+                  m => m.memberId === memberId && m.authorizedProjects.includes(projectCode),
+                ) ?? false,
+              })
+              if (!dtAuth.allowed) return { allowed: false, reason: dtAuth.reason }
+              return { allowed: true }
+            }
             const boundGroupId = pin.boundGroupChatId ?? pinnedSpec.boundRoute?.chatId ?? null
             const audience: 'private' | 'group' = boundGroupId !== null && identity.chatId === boundGroupId ? 'group' : 'private'
             const hasStaticGrant = boundTasks !== undefined
@@ -1638,10 +1667,18 @@ export async function apply(ctx: Context, rawConfig: RuntimePluginRawConfig): Pr
       registerPhaseBResidentTools(ctx, service, boundDeploymentStore, artifactStore)
       const cloudConversationStore = new CloudConversationStore(await facility.open(cloudConversationsDomainSpec))
       const cloudClarificationStore = new CloudClarificationStore(await facility.open(cloudClarificationsDomainSpec))
+      const cloudDingTalkStore = new CloudDingTalkStore(
+        await facility.open(cloudDingTalkDomainSpec),
+        config.tenantId,
+        () => boundDeploymentStore.currentOrgState().organizationName,
+        projectCode => authorizedProjects.includes(projectCode),
+      )
+      liveDingTalkStore = cloudDingTalkStore
       service.attachPhaseCConversationAndClarification({
         conversationStore: cloudConversationStore,
         clarificationStore: cloudClarificationStore,
       })
+      service.attachCloudDingTalkStore(cloudDingTalkStore)
       const mountedScheduleService = ctx.get('schedule')
       cloudScheduleService = new CloudScheduleService(
         await facility.open(cloudSchedulesDomainSpec),
@@ -1715,7 +1752,35 @@ export async function apply(ctx: Context, rawConfig: RuntimePluginRawConfig): Pr
               }
               return { allowed: true, revisionId: activeRev.revisionId, generation: activeState.generation }
             }
-            return { allowed: false, reason: 'DingTalk scheduled delivery requires an active verified DingTalk recipient grant' }
+            const dtRouteConfig = cloudDingTalkStore.getRouteConfig()
+            if (!dtRouteConfig || !dtRouteConfig.enabled || !dtRouteConfig.proactiveDeliveryQualified) {
+              return {
+                allowed: false,
+                reason: 'DingTalk scheduled delivery requires a separately qualified DingTalk proactive delivery route',
+              }
+            }
+            if (schedule.recipient.destinationType === 'group') {
+              const dtGroup = cloudDingTalkStore.findActiveGroupRoute({
+                projectCode: schedule.projectCode,
+                clientId: schedule.recipient.appId,
+                corpId: schedule.recipient.enterpriseId,
+                conversationId: schedule.recipient.destinationChatId,
+              })
+              if (!dtGroup) {
+                return { allowed: false, reason: `Bound DingTalk group '${schedule.recipient.destinationChatId}' is no longer active` }
+              }
+              return { allowed: true, revisionId: activeRev.revisionId, generation: activeState.generation }
+            }
+            const dtGrant = cloudDingTalkStore.findActiveGrantByPersonKey(schedule.projectCode, schedule.recipient.personKey)
+            if (
+              !dtGrant
+              || dtGrant.clientId !== schedule.recipient.appId
+              || dtGrant.corpId !== schedule.recipient.enterpriseId
+              || dtGrant.conversationId !== schedule.recipient.destinationChatId
+            ) {
+              return { allowed: false, reason: 'DingTalk scheduled recipient grant is missing or revoked' }
+            }
+            return { allowed: true, revisionId: activeRev.revisionId, generation: activeState.generation }
           },
           executeScheduledRun: input => service.executePublishedScheduledRun(input),
           sendOutboundMessage: async ({ schedule, occurrence, text }) => {
@@ -1771,6 +1836,23 @@ export async function apply(ctx: Context, rawConfig: RuntimePluginRawConfig): Pr
         const feishuConfigured = listenerStatus?.configuredAppId !== null && listenerStatus?.configuredAppId !== undefined
         const feishuState = listenerStatus?.listenerState ?? 'unknown'
         const dingTalkInfo = listenerStatus?.dingTalk
+        const dtRoute = cloudDingTalkStore.getRouteConfig()
+        const dtParticipants = cloudDingTalkStore.listParticipantGrants({ status: 'active' })
+        const dtGroups = cloudDingTalkStore.listGroupRoutes({ enabled: true })
+        const dtConfigured = dtRoute !== null || dingTalkInfo !== undefined
+        const dtListenerState: 'active' | 'stopped' | 'not_configured' | 'unknown' = dingTalkInfo !== undefined
+          ? (dingTalkInfo.connected ? 'active' : 'stopped')
+          : (dtRoute !== null ? (dtRoute.enabled ? 'unknown' : 'stopped') : 'not_configured')
+        const dtGroupQualified = Boolean(
+          dtRoute?.enabled
+          && dtRoute.allowGroupOriginalReply
+          && (dingTalkInfo === undefined || dingTalkInfo.allowGroupChat !== false),
+        )
+        const dtProactiveQualified = Boolean(
+          dtRoute?.enabled
+          && dtRoute.proactiveDeliveryQualified
+          && (dingTalkInfo === undefined || dingTalkInfo.proactiveQualified === true),
+        )
         return {
           version: 1,
           tenantId: config.tenantId,
@@ -1803,17 +1885,17 @@ export async function apply(ctx: Context, rawConfig: RuntimePluginRawConfig): Pr
               approvalCardsQualified: feishuConfigured && feishuState === 'active',
             },
             dingtalk: {
-              configured: dingTalkInfo !== undefined,
-              clientId: dingTalkInfo?.clientId ?? null,
-              corpId: null,
-              listenerState: dingTalkInfo === undefined ? 'not_configured' : (dingTalkInfo.connected ? 'active' : 'stopped'),
-              textDmQualified: dingTalkInfo?.connected === true,
-              groupOriginalReplyQualified: false,
-              proactiveDeliveryQualified: false,
-              attachmentsStatus: 'pending_qualification',
-              approvalCardsStatus: 'desktop_fallback_only',
-              activeParticipantCount: 0,
-              boundGroupCount: 0,
+              configured: dtConfigured,
+              clientId: dtRoute?.clientId ?? dingTalkInfo?.clientId ?? null,
+              corpId: dtRoute?.corpId ?? dingTalkInfo?.corpId ?? null,
+              listenerState: dtListenerState,
+              textDmQualified: Boolean(dtRoute?.enabled) || dingTalkInfo?.connected === true,
+              groupOriginalReplyQualified: dtGroupQualified,
+              proactiveDeliveryQualified: dtProactiveQualified,
+              attachmentsStatus: dtRoute?.attachmentsStatus ?? 'pending_qualification',
+              approvalCardsStatus: dtRoute?.approvalCardsStatus ?? 'desktop_fallback_only',
+              activeParticipantCount: dtParticipants.length,
+              boundGroupCount: dtGroups.length,
             },
           },
           activeTarget: {
@@ -1964,6 +2046,9 @@ export async function apply(ctx: Context, rawConfig: RuntimePluginRawConfig): Pr
           if (!member) return []
           const personKeys: string[] = []
           if (member.feishuPerson) personKeys.push(personKey(member.feishuPerson))
+          for (const dtGrant of cloudDingTalkStore.listParticipantGrants({ status: 'active' })) {
+            if (dtGrant.memberId === member.memberId) personKeys.push(dtGrant.personKey)
+          }
           return cloudClarificationStore.listClarifications({
             ...filter,
             allowedProjects: member.authorizedProjects,
@@ -1975,6 +2060,9 @@ export async function apply(ctx: Context, rawConfig: RuntimePluginRawConfig): Pr
           const member = boundDeploymentStore.listActiveOrgMembers().find(m => m.memberId === device.memberId)
           const personKeys: string[] = []
           if (member?.feishuPerson) personKeys.push(personKey(member.feishuPerson))
+          for (const dtGrant of cloudDingTalkStore.listParticipantGrants({ status: 'active' })) {
+            if (dtGrant.memberId === device.memberId) personKeys.push(dtGrant.personKey)
+          }
           return service.answerPublishedClarificationFromOrg({
             clarificationId: input.clarificationId,
             answerText: input.answerText,
@@ -2037,6 +2125,133 @@ export async function apply(ctx: Context, rawConfig: RuntimePluginRawConfig): Pr
           }
           return boundCloudSchedules.reconcileOccurrence(input, actor.memberId ?? actor.tokenId)
         },
+        getDingTalkStatus: async (device) => {
+          const member = boundDeploymentStore.listActiveOrgMembers().find(m => m.memberId === device.memberId)
+          const allowed = new Set(member?.authorizedProjects ?? [])
+          const readiness = await buildPhaseCReadiness()
+          return {
+            routeConfig: cloudDingTalkStore.getRouteConfig(),
+            listenerState: readiness.channels.dingtalk.listenerState,
+            proactiveQualified: readiness.channels.dingtalk.proactiveDeliveryQualified,
+            participants: cloudDingTalkStore.listParticipantGrants().filter(grant => allowed.has(grant.projectCode)),
+            groupRoutes: cloudDingTalkStore.listGroupRoutes().filter(route => allowed.has(route.projectCode)),
+          }
+        },
+        configureDingTalkRoute: (actor, input) => {
+          if (actor.authKind !== 'ssh_session') {
+            throw new CloudDingTalkError('PROJECT_NOT_AUTHORIZED', 403, 'Configuring DingTalk route requires an SSH-verified admin session')
+          }
+          return cloudDingTalkStore.configureRoute(input, actor.memberId ?? actor.tokenId)
+        },
+        beginDingTalkParticipant: (actor, input) => {
+          if (actor.authKind !== 'ssh_session') {
+            throw new CloudDingTalkError('PROJECT_NOT_AUTHORIZED', 403, 'DingTalk participant verification requires an SSH-verified admin session')
+          }
+          return cloudDingTalkStore.beginMemberChallenge(input, actor.memberId ?? actor.tokenId)
+        },
+        getDingTalkParticipantStatus: (actor, challengeId) => {
+          if (actor.authKind !== 'ssh_session') {
+            throw new CloudDingTalkError('PROJECT_NOT_AUTHORIZED', 403, 'DingTalk participant status requires an SSH-verified admin session')
+          }
+          return cloudDingTalkStore.getMemberChallengeStatus(challengeId)
+        },
+        cancelDingTalkParticipant: (actor, challengeId) => {
+          if (actor.authKind !== 'ssh_session') {
+            throw new CloudDingTalkError('PROJECT_NOT_AUTHORIZED', 403, 'Cancelling DingTalk challenge requires an SSH-verified admin session')
+          }
+          return cloudDingTalkStore.cancelMemberChallenge(challengeId)
+        },
+        confirmDingTalkParticipant: async (actor, challengeId) => {
+          if (actor.authKind !== 'ssh_session') {
+            throw new CloudDingTalkError('PROJECT_NOT_AUTHORIZED', 403, 'Confirming DingTalk participant requires an SSH-verified admin session')
+          }
+          const confirmed = await cloudDingTalkStore.confirmMemberChallenge(challengeId, actor.memberId ?? actor.tokenId)
+          if (ingressCoordinator !== undefined && config.operatorIds[0] !== undefined) {
+            await ingressCoordinator.activateParticipantDmBinding({
+              tenantId: config.tenantId,
+              operatorId: config.operatorIds[0],
+              provider: 'dingtalk',
+              appId: confirmed.grant.clientId,
+              feishuTenantId: confirmed.grant.corpId,
+              dmChatId: confirmed.grant.conversationId,
+              senderId: confirmed.grant.senderId,
+              senderFamily: 'user_id',
+              authorizedAt: confirmed.grant.confirmedAt,
+            })
+          }
+          return confirmed
+        },
+        revokeDingTalkParticipant: async (actor, input) => {
+          if (actor.authKind !== 'ssh_session') {
+            throw new CloudDingTalkError('PROJECT_NOT_AUTHORIZED', 403, 'Revoking DingTalk participant requires an SSH-verified admin session')
+          }
+          const revoked = await cloudDingTalkStore.revokeMemberGrant(input.grantId, actor.memberId ?? actor.tokenId, input.reason)
+          if (ingressCoordinator !== undefined) {
+            await ingressCoordinator.revokeParticipantDmBinding({
+              tenantId: config.tenantId,
+              bindingKey: revoked.bindingKey,
+            }).catch(() => undefined)
+          }
+          return revoked
+        },
+        beginDingTalkGroupBinding: (actor, input) => {
+          if (actor.authKind !== 'ssh_session') {
+            throw new CloudDingTalkError('PROJECT_NOT_AUTHORIZED', 403, 'DingTalk group binding requires an SSH-verified admin session')
+          }
+          return cloudDingTalkStore.beginGroupChallenge(input, actor.memberId ?? actor.tokenId)
+        },
+        getDingTalkGroupBindingStatus: (actor, challengeId) => {
+          if (actor.authKind !== 'ssh_session') {
+            throw new CloudDingTalkError('PROJECT_NOT_AUTHORIZED', 403, 'DingTalk group challenge status requires an SSH-verified admin session')
+          }
+          return cloudDingTalkStore.getGroupChallengeStatus(challengeId)
+        },
+        cancelDingTalkGroupBinding: (actor, challengeId) => {
+          if (actor.authKind !== 'ssh_session') {
+            throw new CloudDingTalkError('PROJECT_NOT_AUTHORIZED', 403, 'Cancelling DingTalk group challenge requires an SSH-verified admin session')
+          }
+          return cloudDingTalkStore.cancelGroupChallenge(challengeId)
+        },
+        confirmDingTalkGroupBinding: async (actor, challengeId) => {
+          if (actor.authKind !== 'ssh_session') {
+            throw new CloudDingTalkError('PROJECT_NOT_AUTHORIZED', 403, 'Confirming DingTalk group binding requires an SSH-verified admin session')
+          }
+          const confirmed = await cloudDingTalkStore.confirmGroupChallenge(challengeId, actor.memberId ?? actor.tokenId)
+          if (ingressCoordinator !== undefined) {
+            await ingressCoordinator.syncDingTalkGroupRoute({
+              tenantId: config.tenantId,
+              action: 'activate',
+              routeId: confirmed.route.routeId,
+              clientId: confirmed.route.clientId,
+              corpId: confirmed.route.corpId,
+              conversationId: confirmed.route.conversationId,
+              projectCode: confirmed.route.projectCode,
+              recipientPolicy: confirmed.route.recipientPolicy,
+              groupReadable: confirmed.route.groupReadable,
+            })
+          }
+          return confirmed
+        },
+        revokeDingTalkGroupRoute: async (actor, routeId) => {
+          if (actor.authKind !== 'ssh_session') {
+            throw new CloudDingTalkError('PROJECT_NOT_AUTHORIZED', 403, 'Revoking DingTalk group route requires an SSH-verified admin session')
+          }
+          const revoked = await cloudDingTalkStore.revokeGroupRoute(routeId, actor.memberId ?? actor.tokenId)
+          if (ingressCoordinator !== undefined) {
+            await ingressCoordinator.syncDingTalkGroupRoute({
+              tenantId: config.tenantId,
+              action: 'revoke',
+              routeId: revoked.routeId,
+              clientId: revoked.clientId,
+              corpId: revoked.corpId,
+              conversationId: revoked.conversationId,
+              projectCode: revoked.projectCode,
+              recipientPolicy: revoked.recipientPolicy,
+              groupReadable: revoked.groupReadable,
+            }).catch(() => undefined)
+          }
+          return revoked
+        },
       })
       const adminAddress = await adminTlsServer.listen()
       ctx.provide('imCloudDeployment', deploymentStore)
@@ -2045,6 +2260,7 @@ export async function apply(ctx: Context, rawConfig: RuntimePluginRawConfig): Pr
       ctx.provide('imCloudConversations', cloudConversationStore)
       ctx.provide('imCloudClarifications', cloudClarificationStore)
       ctx.provide('imCloudSchedules', boundCloudSchedules)
+      ctx.provide('imCloudDingTalk', cloudDingTalkStore)
       ctx.provide('imAdminTlsAddress', adminAddress)
     }
     if ((config.publication !== undefined && tasks !== undefined && teamExecution !== undefined) || deploymentStore !== undefined) {

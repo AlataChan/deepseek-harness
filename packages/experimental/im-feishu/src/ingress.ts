@@ -320,7 +320,22 @@ export class IngressService implements IngressDurableAcceptor {
     readonly chatType: 'p2p' | 'group'
     readonly replyToMessageId?: string | undefined
   }): RegisteredGroupRoute | undefined {
-    if (message.provider !== 'feishu' || message.chatType !== 'group') return undefined
+    if (message.chatType !== 'group') return undefined
+    if (message.provider === 'dingtalk') {
+      const dtRoute = this.deploymentRouteStore?.findActiveDingTalkGroupRoute(message.appId, message.tenantId, message.chatId)
+      if (!dtRoute) return undefined
+      const operatorId = this.tenantDefaultOperators[dtRoute.tenantId]
+      if (!operatorId) return undefined
+      return {
+        appId: dtRoute.clientId,
+        tenantId: dtRoute.corpId,
+        chatId: dtRoute.conversationId,
+        botOpenId: dtRoute.clientId,
+        targetTenantId: dtRoute.tenantId,
+        operatorId,
+      }
+    }
+    if (message.provider !== 'feishu') return undefined
     const dynamic = this.deploymentRouteStore?.findActiveGroupRoute(message.appId, message.chatId)
     if (dynamic !== undefined) {
       const converted = this.toRegisteredGroupRoute(dynamic)
@@ -389,7 +404,7 @@ export class IngressService implements IngressDurableAcceptor {
         throw new Error('DingTalk requires an unexpired durable reply route')
       }
       if (event.chatType === 'group') {
-        if (event.provider === 'feishu' && this.groupBindingChallengeIntake !== undefined) {
+        if ((event.provider === 'feishu' || event.provider === 'dingtalk') && this.groupBindingChallengeIntake !== undefined) {
           const captured = await this.groupBindingChallengeIntake.handleGroupBindingChallenge(event, key)
           if (captured.handled) {
             return { deliveryKey: key, requestId: captured.requestId, duplicate: captured.duplicate }
@@ -402,7 +417,8 @@ export class IngressService implements IngressDurableAcceptor {
           }
         }
       }
-      if (event.chatType === 'p2p' && event.provider === 'feishu' && this.participantVerificationChallengeIntake !== undefined) {
+      if (event.chatType === 'p2p' && (event.provider === 'feishu' || event.provider === 'dingtalk')
+        && this.participantVerificationChallengeIntake !== undefined) {
         const captured = await this.participantVerificationChallengeIntake.handleParticipantVerificationChallenge(event, key)
         if (captured.handled) {
           return { deliveryKey: key, requestId: captured.requestId, duplicate: captured.duplicate }
@@ -1169,7 +1185,17 @@ export class IngressService implements IngressDurableAcceptor {
     targetTenantId?: string,
     deliveryKey?: string,
   ): RegisteredGroupRoute | undefined {
-    if (identity.provider !== 'feishu' || identity.chatType !== 'group') return undefined
+    if (identity.chatType !== 'group') return undefined
+    if (identity.provider === 'dingtalk') {
+      return this.resolveGroupRouteForMessage({
+        provider: identity.provider,
+        appId: identity.appId,
+        tenantId: identity.tenantId,
+        chatId: identity.chatId,
+        chatType: identity.chatType,
+      })
+    }
+    if (identity.provider !== 'feishu') return undefined
     if (targetTenantId !== undefined && deliveryKey !== undefined) {
       const pinned = this.deploymentRouteStore?.findGroupRouteForDelivery(targetTenantId, deliveryKey)
       if (pinned !== undefined && pinned.appId === identity.appId && pinned.chatId === identity.chatId) {
@@ -1342,10 +1368,11 @@ export class IngressService implements IngressDurableAcceptor {
     const identity = parseIngressDeliveryKey(key)
     if (identity.provider === 'dingtalk' && this.managedDingTalkBinding) {
       const binding = this.managedDingTalkBinding
-      return binding.appId === identity.appId && binding.tenantId === identity.tenantId
+      if (binding.appId === identity.appId && binding.tenantId === identity.tenantId
         && binding.chatId === identity.chatId && binding.senderId === identity.senderId
-        && (targetTenantId === undefined || binding.targetTenantId === targetTenantId)
-        ? binding : undefined
+        && (targetTenantId === undefined || binding.targetTenantId === targetTenantId)) {
+        return binding
+      }
     }
     const group = this.groupBinding(identity, targetTenantId, key)
     if (group) return group
@@ -1374,7 +1401,7 @@ export class IngressService implements IngressDurableAcceptor {
     identity: ReturnType<typeof parseIngressDeliveryKey>,
     targetTenantId: string,
   ): string | undefined {
-    if (identity.provider !== 'feishu') return undefined
+    if (identity.provider !== 'feishu' && identity.provider !== 'dingtalk') return undefined
     for (const row of this.ingressStorage.listBindings()) {
       if (
         row.revokedAt !== null
@@ -1386,6 +1413,7 @@ export class IngressService implements IngressDurableAcceptor {
         || row.chatId === identity.chatId
         || row.chatId === this.projectGroup?.chatId
         || this.deploymentRouteStore?.hasBoundGroupChat(identity.appId, row.chatId) === true
+        || (identity.provider === 'dingtalk' && this.deploymentRouteStore?.hasBoundDingTalkGroupChat(identity.appId, row.chatId) === true)
         || this.ingressStorage.hasObservedGroupChat(identity.provider, identity.appId, identity.tenantId, row.chatId)
       ) {
         continue
@@ -1431,8 +1459,19 @@ export class IngressService implements IngressDurableAcceptor {
     deliveryKey?: string,
   ): OperatorBindingRecord | undefined {
     const route = this.resolveGroupRouteForIdentity(identity, targetTenantId, deliveryKey)
-    if (!route || identity.provider !== 'feishu' || identity.chatType !== 'group') return undefined
+    if (!route || identity.chatType !== 'group') return undefined
     if (identity.appId !== route.appId || identity.tenantId !== route.tenantId || identity.chatId !== route.chatId) return undefined
+    if (identity.provider === 'dingtalk') {
+      // No implicit permission expansion on DingTalk group entry: sender must already hold an active verified DM binding.
+      if (this.activeRequesterDmChatFor(identity, route.targetTenantId) === undefined) return undefined
+      return {
+        bindingKey: encodeOperatorBindingKey('dingtalk', route.appId, route.tenantId, route.chatId, identity.senderId),
+        operatorId: route.operatorId, targetTenantId: route.targetTenantId, provider: 'dingtalk',
+        appId: route.appId, tenantId: route.tenantId, chatId: route.chatId, senderId: identity.senderId,
+        authorizedAt: '1970-01-01T00:00:00.000Z', revokedAt: null,
+      }
+    }
+    if (identity.provider !== 'feishu') return undefined
     return {
       bindingKey: encodeOperatorBindingKey('feishu', route.appId, route.tenantId, route.chatId, identity.senderId),
       operatorId: route.operatorId, targetTenantId: route.targetTenantId, provider: 'feishu',

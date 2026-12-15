@@ -19,6 +19,7 @@ import {
 export type DingTalkRejectionCode =
   | 'BOT_MESSAGE'
   | 'NON_P2P_CHAT'
+  | 'GROUP_NOT_MENTIONED'
   | 'CLIENT_ID_MISMATCH'
   | 'CORP_ID_MISMATCH'
   | 'MESSAGE_OVERSIZED'
@@ -57,6 +58,10 @@ export interface DingTalkNormalizerOptions {
   readonly referenceTimeMs?: number | undefined
   /** Whitelist of approved official HTTPS destination hostnames for sessionWebhook. */
   readonly allowedWebhookHosts?: string[] | undefined
+  /** Opt-in support for bound DingTalk group chats (conversationType === '2'). Default: false. */
+  readonly allowGroupChat?: boolean | undefined
+  /** Require explicit bot @-mention on group chats when `allowGroupChat` is true. Default: true. */
+  readonly requireBotMentionInGroup?: boolean | undefined
 }
 
 /** Approved official DingTalk API hosts. */
@@ -114,7 +119,13 @@ const rawDingTalkDataSchema = z.object({
   chatbotUserId: z.string().optional(),
   msgId: z.string().min(1),
   senderId: z.string().min(1),
+  senderStaffId: z.string().min(1).optional(),
   senderCorpId: z.string().min(1),
+  isInAtList: z.boolean().optional(),
+  atUsers: z.array(z.object({
+    dingtalkId: z.string().min(1),
+    staffId: z.string().min(1).optional(),
+  })).optional(),
   sessionWebhook: z.string().min(1),
   sessionWebhookExpiredTime: z.coerce.number().int().positive(),
   createAt: z.union([z.number(), z.string()]),
@@ -191,8 +202,22 @@ export function normalizeDingTalkMessage(
 
   const msg = parsedResult.data
 
-  // 1. Private chat check: DingTalk conversationType '1' = 1-on-1 single chat, '2' = group chat
-  if (msg.conversationType !== '1') {
+  // 1. Conversation type check: DingTalk conversationType '1' = 1-on-1 single chat, '2' = group chat.
+  let chatType: 'p2p' | 'group'
+  let botMentioned = false
+  if (msg.conversationType === '1') {
+    chatType = 'p2p'
+  } else if (msg.conversationType === '2' && options.allowGroupChat === true) {
+    chatType = 'group'
+    botMentioned = msg.isInAtList === true
+      || (msg.chatbotUserId !== undefined && (msg.atUsers ?? []).some(u => u.dingtalkId === msg.chatbotUserId))
+    if (options.requireBotMentionInGroup !== false && !botMentioned) {
+      throw new DingTalkNormalizerError(
+        'GROUP_NOT_MENTIONED',
+        'Rejected DingTalk group message without an explicit bot mention',
+      )
+    }
+  } else {
     throw new DingTalkNormalizerError(
       'NON_P2P_CHAT',
       `Rejected non-private conversationType '${msg.conversationType}' (expected '1')`,
@@ -265,17 +290,22 @@ export function normalizeDingTalkMessage(
     throw new DingTalkNormalizerError('MESSAGE_EXPIRED', 'Reply capability expired')
   }
 
+  const atUserIds = msg.atUsers?.map(user => user.dingtalkId)
   return {
     provider: 'dingtalk',
     appId: parseDingTalkClientId(clientId),
     tenantId: parseDingTalkCorpId(corpId),
     chatId: parseDingTalkConversationId(msg.conversationId),
     senderId: parseDingTalkSenderId(msg.senderId),
+    ...(msg.senderStaffId !== undefined ? { senderStaffId: msg.senderStaffId } : {}),
+    ...(chatType === 'group' && msg.chatbotUserId !== undefined ? { chatbotUserId: msg.chatbotUserId } : {}),
+    ...(chatType === 'group' ? { isInAtList: botMentioned } : {}),
+    ...(chatType === 'group' && atUserIds !== undefined && atUserIds.length > 0 ? { atUserIds } : {}),
     eventId: parseDingTalkMessageId(msg.msgId),
     messageId: msg.msgId,
     replyRoute: { kind: 'dingtalk-session-webhook', url: msg.sessionWebhook, expiresAt: msg.sessionWebhookExpiredTime },
     createTime: createAtMs,
-    chatType: 'p2p',
+    chatType,
     text: prompt,
   }
 }

@@ -53,6 +53,10 @@ import type {
   CloudScheduleRecord,
   CloudScheduleService,
 } from './cloud-schedule-service.ts'
+import {
+  dingTalkPersonKey,
+  type CloudDingTalkStore,
+} from './cloud-dingtalk-store.ts'
 import { sanitizeOutboundText } from './feishu-normalizer.ts'
 import type {
   TenantRuntimeIpcHandler, SubmitDeliveryRequest, SubmitDeliveryResponse,
@@ -309,6 +313,7 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
   private cloudConversationStore: CloudConversationStore | undefined
   private cloudClarificationStore: CloudClarificationStore | undefined
   private cloudScheduleService: CloudScheduleService | undefined
+  private cloudDingTalkStore: CloudDingTalkStore | undefined
   private readonly publishedTurnContextByDelivery = new Map<string, {
     readonly scope: CloudConversationScope
     readonly topicEpoch: number
@@ -496,6 +501,20 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
   /** Read the attached Phase C cloud schedule service when configured. */
   getCloudScheduleService(): CloudScheduleService | undefined {
     return this.cloudScheduleService
+  }
+
+  /**
+   * Attach the Phase C tenant-owned DingTalk route, challenge, and participant grant store.
+   *
+   * @param dingTalkStore - Sole-writer `CloudDingTalkStore`.
+   */
+  attachCloudDingTalkStore(dingTalkStore: CloudDingTalkStore | undefined): void {
+    this.cloudDingTalkStore = dingTalkStore
+  }
+
+  /** Read the attached Phase C DingTalk store when configured. */
+  getCloudDingTalkStore(): CloudDingTalkStore | undefined {
+    return this.cloudDingTalkStore
   }
 
   /**
@@ -1063,6 +1082,25 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
   ): { readonly allowed: true } | { readonly allowed: false; readonly reason: string } {
     if (this.cloudDeploymentStore === undefined) {
       return { allowed: false, reason: 'Cloud deployment store is not configured' }
+    }
+    if (pinned.identity.provider === 'dingtalk' && this.cloudDingTalkStore?.getRouteConfig() !== null && this.cloudDingTalkStore !== undefined) {
+      const rev = this.cloudDeploymentStore.getRevision(pinned.revisionId)
+      if (!rev || rev.revokedAt !== null) {
+        return { allowed: false, reason: `Published revision '${pinned.revisionId}' is revoked or missing` }
+      }
+      const verdict = this.cloudDingTalkStore.evaluateLiveAccess({
+        projectCode: pinned.projectCode,
+        clientId: pinned.identity.appId,
+        corpId: pinned.identity.tenantId,
+        conversationId: pinned.identity.chatId,
+        senderId: pinned.identity.senderId,
+        chatType: pinned.audience === 'group' ? 'group' : 'p2p',
+        isOrgMemberActive: (memberId, projectCode) => this.cloudDeploymentStore?.listActiveOrgMembers().some(
+          m => m.memberId === memberId && m.authorizedProjects.includes(projectCode),
+        ) ?? false,
+      })
+      if (!verdict.allowed) return { allowed: false, reason: verdict.reason }
+      return { allowed: true }
     }
     const publishedAllowlist = [...pinned.readers, ...pinned.approvers]
     const hasStaticTaskAuthorityGrant = this.tasks !== undefined
@@ -1968,7 +2006,19 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
       ...(webReadiness !== undefined ? { groupWebGrantsSupported: webReadiness.groupWebGrantsSupported } : {}),
     })
     const effectiveAllowedTools = effectiveResolution.effectiveTools
-    const actorId = person !== undefined ? personKey(person) : `${identity.provider}:${identity.senderId}`
+    const actorId = person !== undefined
+      ? personKey(person)
+      : identity.provider === 'dingtalk'
+        ? dingTalkPersonKey(identity.appId, identity.tenantId, identity.senderId)
+        : `${identity.provider}:${identity.senderId}`
+    const dingTalkGrant = identity.provider === 'dingtalk' && this.cloudDingTalkStore !== undefined
+      ? this.cloudDingTalkStore.findActiveParticipantGrant({
+        projectCode: pinnedSpec.projectCode,
+        clientId: identity.appId,
+        corpId: identity.tenantId,
+        senderId: identity.senderId,
+      })
+      : undefined
     const ownerMember = person !== undefined
       ? this.cloudDeploymentStore.listActiveOrgMembers().find(
         m => m.authorizedProjects.includes(pinnedSpec.projectCode)
@@ -1976,7 +2026,7 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
           && m.feishuPerson !== undefined
           && personKey(m.feishuPerson) === actorId,
       )?.memberId ?? null
-      : null
+      : (dingTalkGrant?.memberId ?? null)
     const conversationScope: CloudConversationScope = {
       channel: identity.provider,
       appId: identity.appId,
@@ -2704,6 +2754,39 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
       && this.tasks.roleInProject(person) !== 'absent'
     if (this.cloudDeploymentStore === undefined) {
       throw new TaskAdmissionError('revoked', 'Cloud deployment store is not configured')
+    }
+    if (identity.provider === 'dingtalk' && this.cloudDingTalkStore !== undefined && this.cloudDingTalkStore.getRouteConfig() !== null) {
+      const verdict = this.cloudDingTalkStore.evaluateLiveAccess({
+        projectCode: pinnedSpec.projectCode,
+        clientId: identity.appId,
+        corpId: identity.tenantId,
+        conversationId: identity.chatId,
+        senderId: identity.senderId,
+        chatType: audience === 'group' ? 'group' : 'p2p',
+        isOrgMemberActive: (memberId, projectCode) => this.cloudDeploymentStore?.listActiveOrgMembers().some(
+          m => m.memberId === memberId && m.authorizedProjects.includes(projectCode),
+        ) ?? false,
+      })
+      if (!verdict.allowed) {
+        throw new TaskAdmissionError('revoked', verdict.reason)
+      }
+      if (audience === 'group') {
+        const readable = verdict.recipientPolicy === 'group_reply'
+          ? (verdict.groupReadable ? pinnedSpec.groupReadableFiles : [])
+          : pinnedSpec.allowedFiles
+        return {
+          audience: 'group',
+          person: undefined,
+          readableSnapshotFiles: readable,
+          requesterDmChatId: verdict.requesterDmChatId,
+        }
+      }
+      return {
+        audience: 'private',
+        person: undefined,
+        readableSnapshotFiles: pinnedSpec.allowedFiles,
+        requesterDmChatId: verdict.requesterDmChatId,
+      }
     }
     const liveAuth = this.cloudDeploymentStore.evaluateLivePublishedParticipantAuthorization({
       revisionId: pinnedSpec.revisionId,
@@ -4878,12 +4961,54 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
         reason: 'Group binding challenge requires an explicit bot mention',
       }
     }
+    if (request.provider === 'dingtalk' || request.sender.provider === 'dingtalk') {
+      if (!this.cloudDingTalkStore) {
+        return {
+          id: request.id,
+          type: 'group_binding_challenge_ack',
+          matched: false,
+          reason: 'Cloud DingTalk store is not configured on this runtime',
+        }
+      }
+      const captured = await this.cloudDingTalkStore.captureGroupChallenge({
+        clientId: request.appId,
+        corpId: request.tenantId,
+        conversationId: request.chatId,
+        chatType: request.chatType,
+        senderId: request.sender.value,
+        botMentioned: request.botMentioned,
+        text: request.text,
+        eventId: request.eventId,
+      })
+      return {
+        id: request.id,
+        type: 'group_binding_challenge_ack',
+        matched: captured.matched,
+        ...(captured.challengeId !== undefined ? { challengeId: captured.challengeId } : {}),
+        ...(captured.matched ? {} : { reason: 'No active DingTalk group challenge matched this sender, app, and enterprise' }),
+      }
+    }
+    if (request.sender.provider !== 'feishu') {
+      return {
+        id: request.id,
+        type: 'group_binding_challenge_ack',
+        matched: false,
+        reason: 'Unsupported group binding challenge provider',
+      }
+    }
+    const feishuSender: VerifiedPerson = {
+      provider: 'feishu',
+      appId: request.sender.appId,
+      tenantId: request.sender.tenantId,
+      family: request.sender.family,
+      value: request.sender.value,
+    }
     const result = await this.cloudDeploymentStore.consumeGroupBindingChallenge({
       appId: request.appId,
       tenantId: request.tenantId,
       chatId: request.chatId,
       chatType: request.chatType,
-      sender: request.sender,
+      sender: feishuSender,
       ...(request.senderIds !== undefined ? { senderIds: request.senderIds } : {}),
       botMentioned: request.botMentioned,
       eventId: request.eventId,
@@ -4930,12 +5055,54 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
         reason: 'Participant verification must arrive from a 1:1 private DM',
       }
     }
+    if (request.provider === 'dingtalk' || request.sender.provider === 'dingtalk') {
+      if (!this.cloudDingTalkStore) {
+        return {
+          id: request.id,
+          type: 'participant_verification_challenge_ack',
+          matched: false,
+          reason: 'Cloud DingTalk store is not configured on this runtime',
+        }
+      }
+      const captured = await this.cloudDingTalkStore.captureMemberChallenge({
+        clientId: request.appId,
+        corpId: request.tenantId,
+        conversationId: request.chatId,
+        chatType: request.chatType,
+        senderId: request.sender.value,
+        ...(request.senderStaffId !== undefined ? { senderStaffId: request.senderStaffId } : {}),
+        text: request.text,
+        eventId: request.eventId,
+      })
+      return {
+        id: request.id,
+        type: 'participant_verification_challenge_ack',
+        matched: captured.matched,
+        ...(captured.challengeId !== undefined ? { challengeId: captured.challengeId } : {}),
+        ...(captured.matched ? {} : { reason: 'No active DingTalk participant verification challenge matched' }),
+      }
+    }
+    if (request.sender.provider !== 'feishu') {
+      return {
+        id: request.id,
+        type: 'participant_verification_challenge_ack',
+        matched: false,
+        reason: 'Unsupported participant verification provider',
+      }
+    }
+    const feishuSender: VerifiedPerson = {
+      provider: 'feishu',
+      appId: request.sender.appId,
+      tenantId: request.sender.tenantId,
+      family: request.sender.family,
+      value: request.sender.value,
+    }
     const result = await this.cloudDeploymentStore.consumeParticipantVerificationChallenge({
       appId: request.appId,
       tenantId: request.tenantId,
       chatId: request.chatId,
       chatType: request.chatType,
-      sender: request.sender,
+      sender: feishuSender,
       ...(request.senderIds !== undefined ? { senderIds: request.senderIds } : {}),
       eventId: request.eventId,
       text: request.text,
@@ -5064,6 +5231,86 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
         deliveryKey: request.deliveryKey,
         decision: 'deny',
         reason: 'Cloud deployment store is not configured',
+      }
+    }
+    if (identity.provider === 'dingtalk' && this.cloudDingTalkStore !== undefined && this.cloudDingTalkStore.getRouteConfig() !== null) {
+      const verdict = this.cloudDingTalkStore.evaluateLiveAccess({
+        projectCode: pinnedSpec.projectCode,
+        clientId: identity.appId,
+        corpId: identity.tenantId,
+        conversationId: identity.chatId,
+        senderId: identity.senderId,
+        chatType: audience === 'group' ? 'group' : 'p2p',
+        isOrgMemberActive: (memberId, projectCode) => this.cloudDeploymentStore?.listActiveOrgMembers().some(
+          m => m.memberId === memberId && m.authorizedProjects.includes(projectCode),
+        ) ?? false,
+      })
+      if (!verdict.allowed) {
+        return {
+          id: request.id,
+          type: 'authorize_result_ack',
+          deliveryKey: request.deliveryKey,
+          decision: 'deny',
+          reason: verdict.reason,
+        }
+      }
+      if (audience !== 'group') {
+        if (request.purpose === 'group_notice') {
+          return {
+            id: request.id,
+            type: 'authorize_result_ack',
+            deliveryKey: request.deliveryKey,
+            decision: 'deny',
+            reason: 'Group notice is not valid for a private DM delivery',
+          }
+        }
+        return {
+          id: request.id,
+          type: 'authorize_result_ack',
+          deliveryKey: request.deliveryKey,
+          decision: 'allow',
+          reason: null,
+        }
+      }
+      if (verdict.recipientPolicy === 'group_reply') {
+        if (request.purpose === 'group_notice') {
+          return {
+            id: request.id,
+            type: 'authorize_result_ack',
+            deliveryKey: request.deliveryKey,
+            decision: 'deny',
+            reason: 'Group notice is not used in DingTalk group_reply mode',
+          }
+        }
+        return {
+          id: request.id,
+          type: 'authorize_result_ack',
+          deliveryKey: request.deliveryKey,
+          decision: 'allow',
+          reason: null,
+          destinationChatId: identity.chatId,
+          destinationKind: 'group_reply',
+        }
+      }
+      if (request.purpose === 'group_notice') {
+        return {
+          id: request.id,
+          type: 'authorize_result_ack',
+          deliveryKey: request.deliveryKey,
+          decision: 'allow',
+          reason: null,
+          destinationChatId: identity.chatId,
+          destinationKind: 'group_notice',
+        }
+      }
+      return {
+        id: request.id,
+        type: 'authorize_result_ack',
+        deliveryKey: request.deliveryKey,
+        decision: 'allow',
+        reason: null,
+        destinationChatId: verdict.requesterDmChatId,
+        destinationKind: 'requester_dm',
       }
     }
     const liveAuth = this.cloudDeploymentStore.evaluateLivePublishedParticipantAuthorization({

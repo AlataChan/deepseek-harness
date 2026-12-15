@@ -8,8 +8,13 @@ import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-cmdline'
 import { DomainFacility } from '@deepseek-ai/dsh-storage-domain'
 import { SqliteStorageBackend } from '@deepseek-ai/dsh-storage-sqlite'
-import { dingTalkTransportConfigSchema,
-  DingTalkTransport, type DingTalkTransportDependencies } from '@deepseek-ai/dsh-experimental-im-dingtalk'
+import {
+  DingTalkAmbiguousTimeoutError,
+  DingTalkOutboundError,
+  dingTalkTransportConfigSchema,
+  DingTalkTransport,
+  type DingTalkTransportDependencies,
+} from '@deepseek-ai/dsh-experimental-im-dingtalk'
 import { encodeOperatorBindingKey, operatorBindingSchema } from './storage.ts'
 import {
   IngressService,
@@ -46,6 +51,7 @@ import { classifyGroupMention } from './group-mention.ts'
 import { parseIngressDeliveryKey } from './delivery-identity.ts'
 import { DingTalkReplySender } from './reply-senders.ts'
 import { extractGroupChallengeCode, extractParticipantChallengeCode } from './cloud-deployment-store.ts'
+import { extractDingTalkGroupChallengeCode, extractDingTalkParticipantChallengeCode } from './cloud-dingtalk-store.ts'
 import {
   IngressDeploymentRouteStore,
   IngressRouteIpcServer,
@@ -179,14 +185,17 @@ export type TenantConnectionConfig = z.output<typeof tenantConnectionConfigSchem
 export const ingressPluginConfigSchema = z.object({
   ingressId: z.string().min(1).default('im-ingress'), stateDirectory: z.string().min(1),
   tenants: z.record(z.string().min(1), tenantConnectionConfigSchema), channel: imChannelConfigSchema.optional(),
-  /** Desktop-managed DingTalk Stream and its exact 1:1 operator binding. */
+  /** Desktop-managed DingTalk Stream and optional static 1:1 operator binding (or org challenge-bound mode). */
   cloudDingTalk: z.object({
     clientId: z.string().min(1),
     clientSecret: z.string().min(1),
     corpId: z.string().min(1),
-    senderId: z.string().min(1),
-    conversationId: z.string().min(1),
+    senderId: z.string().min(1).optional(),
+    conversationId: z.string().min(1).optional(),
     targetTenantId: z.string().min(1),
+    allowGroupChat: z.boolean().default(false),
+    proactiveDeliveryEnabled: z.boolean().default(false),
+    robotCode: z.string().min(1).optional(),
   }).strict().optional(),
   operatorBindings: z.array(operatorBindingSchema).optional(),
   interactions: interactionIngressConfigSchema.optional(),
@@ -490,12 +499,33 @@ export async function apply(ctx: Context, rawConfig: IngressPluginRawConfig,
         clientSecret: managedDingTalk.clientSecret,
         expectedCorpId: managedDingTalk.corpId,
         autoReconnect: true,
+        allowGroupChat: managedDingTalk.allowGroupChat,
+        proactiveDeliveryEnabled: managedDingTalk.proactiveDeliveryEnabled,
+        ...(managedDingTalk.robotCode !== undefined ? { robotCode: managedDingTalk.robotCode } : {}),
       }, acceptor, deps.dingtalk ?? externalFixture?.dingtalk)
       cloudDingTalkTransport = secondary
       deploymentRouteStore.setDingTalkListenerStatus(tenantId => tenantId === managedDingTalk.targetTenantId
-        ? { clientId: managedDingTalk.clientId, connected: secondary.isConnected() }
+        ? {
+          clientId: managedDingTalk.clientId,
+          corpId: managedDingTalk.corpId,
+          connected: secondary.isConnected(),
+          allowGroupChat: secondary.allowsGroupChat(),
+          proactiveQualified: secondary.isProactiveQualified(),
+        }
         : undefined)
+    } else if (config.channel?.kind === 'dingtalk' && transport instanceof DingTalkTransport) {
+      const primaryDt = transport
+      const dtCfg = config.channel
+      deploymentRouteStore.setDingTalkListenerStatus(() => ({
+        clientId: dtCfg.clientId,
+        ...(dtCfg.expectedCorpId !== undefined ? { corpId: dtCfg.expectedCorpId } : {}),
+        connected: primaryDt.isConnected(),
+        allowGroupChat: primaryDt.allowsGroupChat(),
+        proactiveQualified: primaryDt.isProactiveQualified(),
+      }))
     }
+    const activeDingTalkTransport = cloudDingTalkTransport
+      ?? (transport instanceof DingTalkTransport ? transport : undefined)
     const configuredFeishuAppId = config.channel?.kind === 'feishu' ? config.channel.appId : null
     deploymentRouteStore.setFeishuListenerHooks({
       configuredAppId: configuredFeishuAppId,
@@ -829,9 +859,57 @@ export async function apply(ctx: Context, rawConfig: IngressPluginRawConfig,
             }
           }
         }
+        if (command.channel === 'dingtalk') {
+          if (!activeDingTalkTransport || !activeDingTalkTransport.isProactiveQualified()) {
+            return {
+              kind: 'definite_failure',
+              error: 'DingTalk proactive delivery is not qualified or configured on ingress',
+            }
+          }
+          try {
+            if (command.destinationType === 'group') {
+              if (!deploymentRouteStore.hasBoundDingTalkGroupChat(command.appId, command.destinationChatId)) {
+                return {
+                  kind: 'definite_failure',
+                  error: `DingTalk group '${command.destinationChatId}' is not an active bound group route on ingress`,
+                }
+              }
+              const accepted = await activeDingTalkTransport.sendProactiveGroupMessage(command.destinationChatId, command.text)
+              return { kind: 'platform_accepted', processQueryKey: accepted.processQueryKey }
+            }
+            const matchedBinding = storage.listBindings().find(row => (
+              row.provider === 'dingtalk'
+              && row.revokedAt === null
+              && row.verifiedChatType !== 'group'
+              && row.targetTenantId === command.tenantId
+              && row.appId === command.appId
+              && row.tenantId === command.enterpriseId
+              && row.chatId === command.destinationChatId
+            ))
+            if (!matchedBinding) {
+              return {
+                kind: 'definite_failure',
+                error: `DingTalk private DM '${command.destinationChatId}' is not an active verified binding on ingress`,
+              }
+            }
+            const accepted = await activeDingTalkTransport.sendProactivePrivateMessage([matchedBinding.senderId], command.text)
+            return { kind: 'platform_accepted', processQueryKey: accepted.processQueryKey }
+          } catch (error) {
+            if (error instanceof DingTalkAmbiguousTimeoutError) {
+              return { kind: 'uncertain', error: error.message }
+            }
+            if (error instanceof DingTalkOutboundError) {
+              return { kind: 'definite_failure', error: error.message }
+            }
+            return {
+              kind: 'uncertain',
+              error: error instanceof Error ? error.message : 'Ambiguous DingTalk proactive delivery failure',
+            }
+          }
+        }
         return {
           kind: 'definite_failure',
-          error: 'DingTalk proactive delivery is not qualified or configured on ingress',
+          error: 'Unsupported scheduled delivery channel',
         }
       },
     })
@@ -883,7 +961,7 @@ export async function apply(ctx: Context, rawConfig: IngressPluginRawConfig,
         config.channel?.kind === 'feishu' ? { maxAttachmentBytes: config.channel.maxAttachmentBytes } : undefined,
       )
     }
-    if (managedDingTalk) {
+    if (managedDingTalk && managedDingTalk.senderId !== undefined && managedDingTalk.conversationId !== undefined) {
       const { clientId, corpId, conversationId, senderId, targetTenantId } = managedDingTalk
       const operatorId = defaultOperators[targetTenantId]
       if (operatorId === undefined) throw new Error('Cloud DingTalk tenant has no default operator')
@@ -896,14 +974,16 @@ export async function apply(ctx: Context, rawConfig: IngressPluginRawConfig,
     const boundIngress = ingress
     deploymentRouteStore.setDmBindingHooks({
       activateParticipantDmBinding: async (command) => {
+        const providerKind = command.provider ?? 'feishu'
         if (
-          isCloudGroupChat(command.appId, command.dmChatId)
-          || storage.hasObservedGroupChat('feishu', command.appId, command.feishuTenantId, command.dmChatId)
+          (providerKind === 'feishu' && isCloudGroupChat(command.appId, command.dmChatId))
+          || (providerKind === 'dingtalk' && deploymentRouteStore.hasBoundDingTalkGroupChat(command.appId, command.dmChatId))
+          || storage.hasObservedGroupChat(providerKind, command.appId, command.feishuTenantId, command.dmChatId)
         ) {
           throw new Error('Refused participant private DM binding on a group chat')
         }
         const bindingKey = encodeOperatorBindingKey(
-          'feishu',
+          providerKind,
           command.appId,
           command.feishuTenantId,
           command.dmChatId,
@@ -913,12 +993,12 @@ export async function apply(ctx: Context, rawConfig: IngressPluginRawConfig,
           bindingKey,
           operatorId: command.operatorId,
           targetTenantId: command.tenantId,
-          provider: 'feishu',
+          provider: providerKind,
           appId: command.appId,
           tenantId: command.feishuTenantId,
           chatId: command.dmChatId,
           senderId: command.senderId,
-          senderFamily: command.senderFamily,
+          ...(providerKind === 'feishu' ? { senderFamily: command.senderFamily } : {}),
           verifiedChatType: 'p2p',
           authorizedAt: command.authorizedAt,
           revokedAt: null,
@@ -936,9 +1016,45 @@ export async function apply(ctx: Context, rawConfig: IngressPluginRawConfig,
         return { revoked: true }
       },
     })
-    if (config.channel?.kind === 'feishu' && routeCoordinatedTenants.length > 0) {
+    if ((config.channel?.kind === 'feishu' || activeDingTalkTransport !== undefined) && routeCoordinatedTenants.length > 0) {
       ingress.attachGroupBindingChallengeIntake({
         handleGroupBindingChallenge: async (event) => {
+          if (event.provider === 'dingtalk') {
+            if (extractDingTalkGroupChallengeCode(event.text) === undefined) return { handled: false }
+            const botMentioned = event.isInAtList === true
+              || (event.chatbotUserId !== undefined && (event.atUserIds ?? []).includes(event.chatbotUserId))
+            const sender = {
+              provider: 'dingtalk' as const,
+              appId: event.appId,
+              tenantId: event.tenantId,
+              family: 'user_id' as const,
+              value: event.senderId,
+            }
+            for (const tenantId of routeCoordinatedTenants) {
+              const client = await provider.getClient(parseTargetTenantId(tenantId))
+              const result = await client.consumeGroupBindingChallenge({
+                provider: 'dingtalk',
+                appId: event.appId,
+                tenantId: event.tenantId,
+                chatId: event.chatId,
+                chatType: event.chatType,
+                sender,
+                botMentioned,
+                text: event.text,
+                eventId: event.eventId,
+              })
+              if (result.matched && result.challengeId !== undefined) {
+                if (activeDingTalkTransport && event.replyRoute && event.replyRoute.expiresAt > Date.now()) {
+                  await activeDingTalkTransport.sendSessionWebhookReply(
+                    event.replyRoute.url,
+                    '已收到钉钉群绑定验证口令，请等待管理员在桌面端确认授权。',
+                  ).catch(() => undefined)
+                }
+                return { handled: true, requestId: `dingtalk-group-bind:${result.challengeId}`, duplicate: false }
+              }
+            }
+            return { handled: false }
+          }
           if (!botOpenId) return { handled: false }
           if (extractGroupChallengeCode(event.text) === undefined) return { handled: false }
           const botMentioned = classifyGroupMention(event.mentions ?? [], botOpenId) === 'bound-bot'
@@ -952,6 +1068,7 @@ export async function apply(ctx: Context, rawConfig: IngressPluginRawConfig,
           for (const tenantId of routeCoordinatedTenants) {
             const client = await provider.getClient(parseTargetTenantId(tenantId))
             const result = await client.consumeGroupBindingChallenge({
+              provider: 'feishu',
               appId: event.appId,
               tenantId: event.tenantId,
               chatId: event.chatId,
@@ -972,6 +1089,46 @@ export async function apply(ctx: Context, rawConfig: IngressPluginRawConfig,
       ingress.attachParticipantVerificationChallengeIntake({
         handleParticipantVerificationChallenge: async (event) => {
           if (event.chatType !== 'p2p') return { handled: false }
+          if (event.provider === 'dingtalk') {
+            if (extractDingTalkParticipantChallengeCode(event.text) === undefined) return { handled: false }
+            if (
+              deploymentRouteStore.hasBoundDingTalkGroupChat(event.appId, event.chatId)
+              || storage.hasObservedGroupChat('dingtalk', event.appId, event.tenantId, event.chatId)
+            ) {
+              return { handled: false }
+            }
+            const sender = {
+              provider: 'dingtalk' as const,
+              appId: event.appId,
+              tenantId: event.tenantId,
+              family: 'user_id' as const,
+              value: event.senderId,
+            }
+            for (const tenantId of routeCoordinatedTenants) {
+              const client = await provider.getClient(parseTargetTenantId(tenantId))
+              const result = await client.consumeParticipantVerificationChallenge({
+                provider: 'dingtalk',
+                appId: event.appId,
+                tenantId: event.tenantId,
+                chatId: event.chatId,
+                chatType: event.chatType,
+                sender,
+                ...(event.senderStaffId !== undefined ? { senderStaffId: event.senderStaffId } : {}),
+                text: event.text,
+                eventId: event.eventId,
+              })
+              if (result.matched && result.challengeId !== undefined) {
+                if (activeDingTalkTransport && event.replyRoute && event.replyRoute.expiresAt > Date.now()) {
+                  await activeDingTalkTransport.sendSessionWebhookReply(
+                    event.replyRoute.url,
+                    '已收到钉钉私聊身份验证口令，请等待管理员在桌面端确认授权。',
+                  ).catch(() => undefined)
+                }
+                return { handled: true, requestId: `dingtalk-participant-verify:${result.challengeId}`, duplicate: false }
+              }
+            }
+            return { handled: false }
+          }
           if (extractParticipantChallengeCode(event.text) === undefined) return { handled: false }
           if (
             isCloudGroupChat(event.appId, event.chatId)
@@ -1000,6 +1157,7 @@ export async function apply(ctx: Context, rawConfig: IngressPluginRawConfig,
           for (const tenantId of routeCoordinatedTenants) {
             const client = await provider.getClient(parseTargetTenantId(tenantId))
             const result = await client.consumeParticipantVerificationChallenge({
+              provider: 'feishu',
               appId: event.appId,
               tenantId: event.tenantId,
               chatId: event.chatId,

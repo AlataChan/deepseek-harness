@@ -65,6 +65,20 @@ import {
   type UpdateCloudScheduleInput,
 } from './cloud-schedule-service.ts'
 import {
+  boundDingTalkGroupRouteSchema,
+  cloudDingTalkRouteConfigSchema,
+  dingTalkParticipantGrantRecordSchema,
+  redactedDingTalkGroupChallengeSchema,
+  redactedDingTalkParticipantChallengeSchema,
+  type BoundDingTalkGroupRoute,
+  type CloudDingTalkRouteConfig,
+  type ConfigureCloudDingTalkRouteInput,
+  type DingTalkGroupRecipientPolicy,
+  type DingTalkParticipantGrantRecord,
+  type RedactedDingTalkGroupChallenge,
+  type RedactedDingTalkParticipantChallenge,
+} from './cloud-dingtalk-store.ts'
+import {
   artifactKindSchema,
   publicArtifactVersionViewSchema,
   publicTaskAttachmentViewSchema,
@@ -2041,6 +2055,269 @@ export class RemoteResidentAdminClient {
       occurrence: cloudScheduleOccurrenceRecordSchema,
       schedule: cloudScheduleRecordSchema.nullable(),
     }).strict().parse(response.body)
+  }
+
+  /**
+   * Read the tenant's non-secret DingTalk route config, live listener state, verified participants,
+   * and bound group routes as an enrolled organization device.
+   *
+   * @param deviceToken - Enrolled organization device credential.
+   * @returns DingTalk channel status snapshot.
+   */
+  async getOrgDingTalkStatus(deviceToken: string): Promise<{
+    readonly routeConfig: CloudDingTalkRouteConfig | null
+    readonly listenerState: 'active' | 'stopped' | 'not_configured' | 'unknown'
+    readonly proactiveQualified: boolean
+    readonly participants: readonly DingTalkParticipantGrantRecord[]
+    readonly groupRoutes: readonly BoundDingTalkGroupRoute[]
+  }> {
+    const response = await this.postJson('/v1/org/dingtalk/status', {}, `Bearer ${deviceToken}`)
+    if (response.statusCode !== 200) {
+      throw this.toError(response.statusCode, response.body, 'Reading DingTalk channel status failed')
+    }
+    return z.object({
+      routeConfig: cloudDingTalkRouteConfigSchema.nullable(),
+      listenerState: z.enum(['active', 'stopped', 'not_configured', 'unknown']),
+      proactiveQualified: z.boolean(),
+      participants: z.array(dingTalkParticipantGrantRecordSchema),
+      groupRoutes: z.array(boundDingTalkGroupRouteSchema),
+    }).strict().parse(response.body)
+  }
+
+  /**
+   * Configure non-secret DingTalk route settings using an SSH-verified administrator session.
+   *
+   * @param adminSessionToken - SSH-verified administrator session token.
+   * @param input - Non-secret DingTalk route settings (`clientId`, `corpId`, flags).
+   * @returns Persisted DingTalk route config.
+   */
+  async configureDingTalkRoute(
+    adminSessionToken: string,
+    input: ConfigureCloudDingTalkRouteInput,
+  ): Promise<{ readonly routeConfig: CloudDingTalkRouteConfig }> {
+    const response = await this.postJson('/v1/admin/dingtalk/route/configure', input, `Bearer ${adminSessionToken}`)
+    if (response.statusCode !== 200) {
+      throw this.toError(response.statusCode, response.body, 'Configuring DingTalk route failed')
+    }
+    return z.object({ routeConfig: cloudDingTalkRouteConfigSchema }).strict().parse(response.body)
+  }
+
+  /**
+   * Begin a single-use 1:1 DM DingTalk member verification challenge using an admin session.
+   *
+   * @param adminSessionToken - SSH-verified administrator session token.
+   * @param input - Project, label, optional org memberId, and optional TTL.
+   * @returns Redacted challenge, one-time code, and instruction.
+   */
+  async beginDingTalkParticipant(
+    adminSessionToken: string,
+    input: {
+      readonly projectCode: string
+      readonly label: string
+      readonly memberId?: string | undefined
+      readonly ttlMs?: number | undefined
+    },
+  ): Promise<{
+    readonly challenge: RedactedDingTalkParticipantChallenge
+    readonly verificationCode: string
+    readonly instruction: string
+  }> {
+    const response = await this.postJson('/v1/admin/dingtalk/participants/begin', input, `Bearer ${adminSessionToken}`)
+    if (response.statusCode !== 200) {
+      throw this.toError(response.statusCode, response.body, 'Starting DingTalk member verification failed')
+    }
+    return z.object({
+      challenge: redactedDingTalkParticipantChallengeSchema,
+      verificationCode: z.string().min(1),
+      instruction: z.string().min(1),
+    }).strict().parse(response.body)
+  }
+
+  /**
+   * Read the status of a DingTalk member verification challenge using an admin session.
+   *
+   * @param adminSessionToken - SSH-verified administrator session token.
+   * @param challengeId - Challenge UUID.
+   * @returns Redacted challenge record.
+   */
+  async getDingTalkParticipantStatus(
+    adminSessionToken: string,
+    challengeId: string,
+  ): Promise<{ readonly challenge: RedactedDingTalkParticipantChallenge }> {
+    const response = await this.postJson('/v1/admin/dingtalk/participants/status', { challengeId }, `Bearer ${adminSessionToken}`)
+    if (response.statusCode !== 200) {
+      throw this.toError(response.statusCode, response.body, 'Polling DingTalk member verification failed')
+    }
+    return z.object({ challenge: redactedDingTalkParticipantChallengeSchema }).strict().parse(response.body)
+  }
+
+  /**
+   * Cancel a pending or captured DingTalk member verification challenge.
+   *
+   * @param adminSessionToken - SSH-verified administrator session token.
+   * @param challengeId - Challenge UUID.
+   * @returns Updated challenge record.
+   */
+  async cancelDingTalkParticipant(
+    adminSessionToken: string,
+    challengeId: string,
+  ): Promise<{ readonly challenge: RedactedDingTalkParticipantChallenge }> {
+    const response = await this.postJson('/v1/admin/dingtalk/participants/cancel', { challengeId }, `Bearer ${adminSessionToken}`)
+    if (response.statusCode !== 200) {
+      throw this.toError(response.statusCode, response.body, 'Cancelling DingTalk member verification failed')
+    }
+    return z.object({ challenge: redactedDingTalkParticipantChallengeSchema }).strict().parse(response.body)
+  }
+
+  /**
+   * Confirm a captured DingTalk member verification challenge and activate the participant grant.
+   *
+   * @param adminSessionToken - SSH-verified administrator session token.
+   * @param challengeId - Captured challenge UUID.
+   * @returns Activated participant grant and confirmed challenge record.
+   */
+  async confirmDingTalkParticipant(
+    adminSessionToken: string,
+    challengeId: string,
+  ): Promise<{
+    readonly grant: DingTalkParticipantGrantRecord
+    readonly challenge: RedactedDingTalkParticipantChallenge
+  }> {
+    const response = await this.postJson('/v1/admin/dingtalk/participants/confirm', { challengeId }, `Bearer ${adminSessionToken}`)
+    if (response.statusCode !== 200) {
+      throw this.toError(response.statusCode, response.body, 'Confirming DingTalk participant grant failed')
+    }
+    return z.object({
+      grant: dingTalkParticipantGrantRecordSchema,
+      challenge: redactedDingTalkParticipantChallengeSchema,
+    }).strict().parse(response.body)
+  }
+
+  /**
+   * Revoke an active DingTalk participant grant.
+   *
+   * @param adminSessionToken - SSH-verified administrator session token.
+   * @param input - Grant UUID and optional revocation reason.
+   * @returns Revoked grant record.
+   */
+  async revokeDingTalkParticipant(
+    adminSessionToken: string,
+    input: { readonly grantId: string; readonly reason?: string | undefined },
+  ): Promise<{ readonly grant: DingTalkParticipantGrantRecord }> {
+    const response = await this.postJson('/v1/admin/dingtalk/participants/revoke', input, `Bearer ${adminSessionToken}`)
+    if (response.statusCode !== 200) {
+      throw this.toError(response.statusCode, response.body, 'Revoking DingTalk participant grant failed')
+    }
+    return z.object({ grant: dingTalkParticipantGrantRecordSchema }).strict().parse(response.body)
+  }
+
+  /**
+   * Begin a single-use DingTalk group binding challenge using an admin session.
+   *
+   * @param adminSessionToken - SSH-verified administrator session token.
+   * @param input - Target project, recipientPolicy, groupReadable flag, and optional TTL.
+   * @returns Redacted challenge, one-time code, and instruction.
+   */
+  async beginDingTalkGroupBinding(
+    adminSessionToken: string,
+    input: {
+      readonly projectCode: string
+      readonly recipientPolicy?: DingTalkGroupRecipientPolicy | undefined
+      readonly groupReadable?: boolean | undefined
+      readonly ttlMs?: number | undefined
+    },
+  ): Promise<{
+    readonly challenge: RedactedDingTalkGroupChallenge
+    readonly verificationCode: string
+    readonly instruction: string
+  }> {
+    const response = await this.postJson('/v1/admin/dingtalk/group-binding/begin', input, `Bearer ${adminSessionToken}`)
+    if (response.statusCode !== 200) {
+      throw this.toError(response.statusCode, response.body, 'Starting DingTalk group binding failed')
+    }
+    return z.object({
+      challenge: redactedDingTalkGroupChallengeSchema,
+      verificationCode: z.string().min(1),
+      instruction: z.string().min(1),
+    }).strict().parse(response.body)
+  }
+
+  /**
+   * Read the status of a DingTalk group binding challenge.
+   *
+   * @param adminSessionToken - SSH-verified administrator session token.
+   * @param challengeId - Challenge UUID.
+   * @returns Redacted challenge record.
+   */
+  async getDingTalkGroupBindingStatus(
+    adminSessionToken: string,
+    challengeId: string,
+  ): Promise<{ readonly challenge: RedactedDingTalkGroupChallenge }> {
+    const response = await this.postJson('/v1/admin/dingtalk/group-binding/status', { challengeId }, `Bearer ${adminSessionToken}`)
+    if (response.statusCode !== 200) {
+      throw this.toError(response.statusCode, response.body, 'Polling DingTalk group binding failed')
+    }
+    return z.object({ challenge: redactedDingTalkGroupChallengeSchema }).strict().parse(response.body)
+  }
+
+  /**
+   * Cancel a pending or captured DingTalk group binding challenge.
+   *
+   * @param adminSessionToken - SSH-verified administrator session token.
+   * @param challengeId - Challenge UUID.
+   * @returns Updated challenge record.
+   */
+  async cancelDingTalkGroupBinding(
+    adminSessionToken: string,
+    challengeId: string,
+  ): Promise<{ readonly challenge: RedactedDingTalkGroupChallenge }> {
+    const response = await this.postJson('/v1/admin/dingtalk/group-binding/cancel', { challengeId }, `Bearer ${adminSessionToken}`)
+    if (response.statusCode !== 200) {
+      throw this.toError(response.statusCode, response.body, 'Cancelling DingTalk group binding failed')
+    }
+    return z.object({ challenge: redactedDingTalkGroupChallengeSchema }).strict().parse(response.body)
+  }
+
+  /**
+   * Confirm a captured DingTalk group binding challenge and activate the group route.
+   *
+   * @param adminSessionToken - SSH-verified administrator session token.
+   * @param challengeId - Captured challenge UUID.
+   * @returns Active bound group route and confirmed challenge record.
+   */
+  async confirmDingTalkGroupBinding(
+    adminSessionToken: string,
+    challengeId: string,
+  ): Promise<{
+    readonly route: BoundDingTalkGroupRoute
+    readonly challenge: RedactedDingTalkGroupChallenge
+  }> {
+    const response = await this.postJson('/v1/admin/dingtalk/group-binding/confirm', { challengeId }, `Bearer ${adminSessionToken}`)
+    if (response.statusCode !== 200) {
+      throw this.toError(response.statusCode, response.body, 'Confirming DingTalk group binding failed')
+    }
+    return z.object({
+      route: boundDingTalkGroupRouteSchema,
+      challenge: redactedDingTalkGroupChallengeSchema,
+    }).strict().parse(response.body)
+  }
+
+  /**
+   * Disable and revoke an active bound DingTalk group route.
+   *
+   * @param adminSessionToken - SSH-verified administrator session token.
+   * @param routeId - Group route UUID.
+   * @returns Disabled group route record.
+   */
+  async revokeDingTalkGroupRoute(
+    adminSessionToken: string,
+    routeId: string,
+  ): Promise<{ readonly route: BoundDingTalkGroupRoute }> {
+    const response = await this.postJson('/v1/admin/dingtalk/group-binding/revoke', { routeId }, `Bearer ${adminSessionToken}`)
+    if (response.statusCode !== 200) {
+      throw this.toError(response.statusCode, response.body, 'Revoking DingTalk group route failed')
+    }
+    return z.object({ route: boundDingTalkGroupRouteSchema }).strict().parse(response.body)
   }
 
   /**

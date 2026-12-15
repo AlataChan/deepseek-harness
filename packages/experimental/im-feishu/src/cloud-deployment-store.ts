@@ -699,7 +699,13 @@ export interface IngressFeishuListenerStatus {
   readonly botOpenId?: string | null | undefined
   readonly listenerState: 'active' | 'stopped' | 'not_configured'
   readonly websocketState?: 'connected' | 'connecting' | 'disconnected' | 'stopped' | 'not_configured' | undefined
-  readonly dingTalk?: { readonly clientId: string; readonly connected: boolean } | undefined
+  readonly dingTalk?: {
+    readonly clientId: string
+    readonly connected: boolean
+    readonly corpId?: string | undefined
+    readonly allowGroupChat?: boolean | undefined
+    readonly proactiveQualified?: boolean | undefined
+  } | undefined
   readonly activeIngressEnabled: boolean
   readonly activeGroupRouteChatId: string | null
   readonly releasedApps: Readonly<Record<string, { readonly releasedAt: string; readonly releaseRequestId: string }>>
@@ -709,6 +715,7 @@ export interface IngressFeishuListenerStatus {
 export interface IngressParticipantDmBindingCommand {
   readonly tenantId: string
   readonly operatorId: string
+  readonly provider?: 'feishu' | 'dingtalk' | undefined
   readonly appId: string
   readonly feishuTenantId: string
   readonly dmChatId: string
@@ -806,6 +813,18 @@ export interface IngressRouteCoordinator {
     | { readonly kind: 'uncertain'; readonly error: string }
     | { readonly kind: 'definite_failure'; readonly error: string }
   >
+  /** Persist or revoke a bound DingTalk group route on ingress without touching Feishu group routes. */
+  syncDingTalkGroupRoute?(command: {
+    readonly tenantId: string
+    readonly action: 'activate' | 'revoke'
+    readonly routeId: string
+    readonly clientId: string
+    readonly corpId: string
+    readonly conversationId: string
+    readonly projectCode: string
+    readonly recipientPolicy: 'dm_only' | 'group_reply'
+    readonly groupReadable: boolean
+  }): Promise<{ readonly synced: true }>
 }
 
 /** Redacted public view of a group binding challenge (never includes secret code or hash). */

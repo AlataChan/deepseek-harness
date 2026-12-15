@@ -151,6 +151,14 @@ export interface IncomingImMessage {
   readonly replyToMessageId?: string
   /** Feishu mention metadata. Absent when the event names nobody. */
   readonly mentions?: readonly MentionRef[]
+  /** Optional enterprise staff ID supplied by DingTalk for proactive delivery correlation. */
+  readonly senderStaffId?: string
+  /** Optional bot user ID supplied by DingTalk stream payloads. */
+  readonly chatbotUserId?: string
+  /** Whether the bot was explicitly @-mentioned on a DingTalk group message. */
+  readonly isInAtList?: boolean
+  /** Optional DingTalk @-mentioned user IDs carried on group messages. */
+  readonly atUserIds?: readonly string[]
   /** Optional bounded inbound attachment metadata declared by the messaging platform. */
   readonly attachments?: readonly IncomingAttachmentMeta[]
 }
