@@ -48,6 +48,11 @@ import {
   type RedactedParticipantChallenge,
 } from './cloud-deployment-store.ts'
 import {
+  publicCloudClarificationViewSchema,
+  type CloudClarificationState,
+  type PublicCloudClarificationView,
+} from './cloud-clarification-store.ts'
+import {
   artifactKindSchema,
   publicArtifactVersionViewSchema,
   publicTaskAttachmentViewSchema,
@@ -101,6 +106,14 @@ const authorizedCloudTaskViewSchema = z.object({
   recipientPolicy: z.enum(['dm_only', 'group_notice_and_dm', 'approved_snapshot_to_group', 'group_reply']),
   executionStatus: z.enum(['admitted', 'completed', 'failed', 'cancelled']),
   deliveryStatus: z.enum(['pending', 'sent', 'unknown', 'suppressed']),
+  deliveryChannel: z.enum(['feishu', 'dingtalk']).default('feishu'),
+  deliveryReceiptKind: z.enum(['none', 'platform_message_id', 'platform_accepted', 'recipient_confirmed']).default('none'),
+  recipientConfirmedAt: z.iso.datetime().nullable().default(null),
+  clarificationStatus: z.enum(['none', 'pending', 'answered', 'expired', 'cancelled']).default('none'),
+  pendingClarificationId: z.string().min(1).nullable().default(null),
+  workflowRunId: z.string().min(1).nullable().default(null),
+  workflowStep: z.string().min(1).nullable().default(null),
+  workflowState: z.enum(['running', 'completed', 'failed', 'revoked', 'uncertain']).nullable().default(null),
   deliveryMessageId: z.string().min(1).nullable(),
   deliveryDestination: z.string().min(1).nullable(),
   resultText: z.string().nullable(),
@@ -1545,6 +1558,62 @@ export class RemoteResidentAdminClient {
       throw this.toError(response.statusCode, response.body, 'Reading cloud task progress failed')
     }
     return z.object({ task: authorizedCloudTaskViewSchema }).strict().parse(response.body).task
+  }
+
+  /**
+   * List saved follow-up clarifications visible to this enrolled organization device.
+   *
+   * @param deviceToken - Revocable member device credential.
+   * @param filter - Optional project, task, or state filter.
+   * @returns Persisted clarification records ordered newest first.
+   */
+  async listCloudClarifications(
+    deviceToken: string,
+    filter?: {
+      readonly projectCode?: string | undefined
+      readonly taskId?: string | undefined
+      readonly state?: CloudClarificationState | undefined
+    },
+  ): Promise<readonly PublicCloudClarificationView[]> {
+    const response = await this.postJson('/v1/org/clarifications/list', filter ?? {}, `Bearer ${deviceToken}`)
+    if (response.statusCode !== 200) {
+      throw this.toError(response.statusCode, response.body, 'Listing saved clarifications failed')
+    }
+    return z.object({ clarifications: z.array(publicCloudClarificationViewSchema) }).strict().parse(response.body).clarifications
+  }
+
+  /**
+   * Submit an authenticated answer from the authorized asker to resume a paused cloud task.
+   *
+   * @param deviceToken - Revocable member device credential.
+   * @param input - Clarification ID and bounded answer text.
+   * @returns Persisted clarification and resumed task execution outcome.
+   */
+  async answerCloudClarification(
+    deviceToken: string,
+    input: { readonly clarificationId: string; readonly answerText: string },
+  ): Promise<{
+    readonly clarification: PublicCloudClarificationView
+    readonly replayed: boolean
+    readonly resumedDeliveryKey: string
+    readonly taskId: string
+    readonly sessionId: string
+    readonly executionStatus: 'admitted' | 'completed' | 'failed' | 'cancelled'
+    readonly resultText: string | null
+  }> {
+    const response = await this.postJson('/v1/org/clarifications/answer', input, `Bearer ${deviceToken}`)
+    if (response.statusCode !== 200) {
+      throw this.toError(response.statusCode, response.body, 'Answering saved clarification failed')
+    }
+    return z.object({
+      clarification: publicCloudClarificationViewSchema,
+      replayed: z.boolean(),
+      resumedDeliveryKey: z.string().min(1),
+      taskId: z.string().min(1),
+      sessionId: z.string().min(1),
+      executionStatus: z.enum(['admitted', 'completed', 'failed', 'cancelled']),
+      resultText: z.string().nullable(),
+    }).strict().parse(response.body)
   }
 
   /**

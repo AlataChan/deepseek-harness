@@ -60,6 +60,10 @@
 
     - id: tool-ask-user
       name: '@deepseek-ai/dsh-tool-ask-user'
+      config:
+        mode: timed
+        timeout: 30
+        useConfiguredTimeout: true
 
     - id: im-runtime
       name: '@deepseek-ai/dsh-experimental-im-feishu/runtime'

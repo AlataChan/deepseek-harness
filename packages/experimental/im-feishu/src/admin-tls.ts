@@ -34,11 +34,16 @@ import {
 } from './cloud-deployment-store.ts'
 import { publicationAudienceScopeSchema, type PublicationRequestRecord } from './cloud-org-schema.ts'
 import { sharedChatListInput, sharedChatReadInput, sharedChatSendInput, SharedChatError, type SharedEmployeeChat } from './shared-employee-chat.ts'
-import { identifierFamilies } from './person-identity.ts'
+import { identifierFamilies, TaskAdmissionError } from './person-identity.ts'
 import {
   CloudArtifactError,
   MAX_ARTIFACT_DOWNLOAD_CHUNK_BYTES,
 } from './cloud-artifact-store.ts'
+import {
+  cloudClarificationStateSchema,
+  type CloudClarificationRecord,
+  type CloudClarificationState,
+} from './cloud-clarification-store.ts'
 import {
   CloudProjectPublicationError,
   projectPublicationActionProofSchema,
@@ -376,6 +381,41 @@ const checkAccessBodySchema = z.object({
   requesterMemberId: z.string().trim().min(1).max(128).optional(),
 }).strict()
 
+const orgClarificationsListBodySchema = z.object({
+  projectCode: z.string().trim().min(1).max(128).optional(),
+  taskId: z.string().trim().min(1).max(256).optional(),
+  state: cloudClarificationStateSchema.optional(),
+}).strict()
+
+const orgClarificationAnswerBodySchema = z.object({
+  clarificationId: z.uuid(),
+  answerText: z.string().trim().min(1).max(4000),
+}).strict()
+
+/** Optional Phase C server hooks wired into `ResidentAdminTlsServer`. */
+export interface ResidentAdminPhaseCHandlers {
+  readonly listClarifications?: (
+    device: AuthenticatedOrgDevice,
+    filter: {
+      readonly projectCode?: string | undefined
+      readonly taskId?: string | undefined
+      readonly state?: CloudClarificationState | undefined
+    },
+  ) => readonly CloudClarificationRecord[]
+  readonly answerClarification?: (
+    device: AuthenticatedOrgDevice,
+    input: { readonly clarificationId: string; readonly answerText: string },
+  ) => Promise<{
+    readonly clarification: CloudClarificationRecord
+    readonly replayed: boolean
+    readonly resumedDeliveryKey: string
+    readonly taskId: string
+    readonly sessionId: string
+    readonly executionStatus: 'admitted' | 'completed' | 'failed' | 'cancelled'
+    readonly resultText: string | null
+  }>
+}
+
 /**
  * Sole-writer TLS 1.3 administration server running inside the Linux tenant runtime.
  */
@@ -402,6 +442,7 @@ export class ResidentAdminTlsServer {
     private readonly now: () => number = Date.now,
     private readonly sharedChat?: SharedEmployeeChat,
     private readonly projectPublication?: CloudProjectPublicationService,
+    private readonly phaseC?: ResidentAdminPhaseCHandlers,
   ) {
     this.config = residentAdminTlsConfigSchema.parse(rawConfig)
   }
@@ -782,6 +823,8 @@ export class ResidentAdminTlsServer {
         || pathname === '/v1/org/project-publications/get'
         || pathname === '/v1/org/project-publications/challenge'
         || pathname === '/v1/org/project-publications/dispatch'
+        || pathname === '/v1/org/clarifications/list'
+        || pathname === '/v1/org/clarifications/answer'
       ) {
         const device = this.authenticateDeviceRequest(req)
         if (!this.consumeQuota(this.mutationTimestamps, this.config.mutationRateLimitWindowMs, this.config.maxMutationsPerWindow)) {
@@ -1133,6 +1176,34 @@ export class ResidentAdminTlsServer {
             sendJson(res, 200, { record })
             return
           }
+          case '/v1/org/clarifications/list': {
+            if (!this.phaseC?.listClarifications) {
+              sendJson(res, 503, { code: 'PHASE_C_UNAVAILABLE', message: 'Clarification service is unavailable' })
+              return
+            }
+            const parsed = orgClarificationsListBodySchema.safeParse(parsedJson)
+            if (!parsed.success) {
+              sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'Invalid clarification list filter' })
+              return
+            }
+            const clarifications = this.phaseC.listClarifications(device, parsed.data)
+            sendJson(res, 200, { clarifications })
+            return
+          }
+          case '/v1/org/clarifications/answer': {
+            if (!this.phaseC?.answerClarification) {
+              sendJson(res, 503, { code: 'PHASE_C_UNAVAILABLE', message: 'Clarification service is unavailable' })
+              return
+            }
+            const parsed = orgClarificationAnswerBodySchema.safeParse(parsedJson)
+            if (!parsed.success) {
+              sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'clarificationId and answerText are required' })
+              return
+            }
+            const result = await this.phaseC.answerClarification(device, parsed.data)
+            sendJson(res, 200, result)
+            return
+          }
         }
       }
 
@@ -1463,6 +1534,15 @@ export class ResidentAdminTlsServer {
             ? 409
             : 400
         sendJson(res, status, { code: error.code, message: error.message })
+        return
+      }
+      if (error instanceof TaskAdmissionError) {
+        const status = error.code === 'revoked' || error.code === 'wrong-person' || error.code === 'wrong-thread' || error.code === 'grant-mismatch'
+          ? 403
+          : error.code === 'duplicate' || error.code === 'stale'
+            ? 409
+            : 400
+        sendJson(res, status, { code: `TASK_ADMISSION_${error.code.toUpperCase().replaceAll('-', '_')}`, message: error.message })
         return
       }
       if (error instanceof CloudDeploymentError) {

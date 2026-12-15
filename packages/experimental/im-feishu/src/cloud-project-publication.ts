@@ -555,6 +555,14 @@ export interface AuthorizedCloudTaskView {
   readonly recipientPolicy: CloudTaskProgressRecord['recipientPolicy']
   readonly executionStatus: CloudTaskProgressRecord['executionStatus']
   readonly deliveryStatus: CloudTaskProgressRecord['deliveryStatus']
+  readonly deliveryChannel: CloudTaskProgressRecord['deliveryChannel']
+  readonly deliveryReceiptKind: CloudTaskProgressRecord['deliveryReceiptKind']
+  readonly recipientConfirmedAt: string | null
+  readonly clarificationStatus: CloudTaskProgressRecord['clarificationStatus']
+  readonly pendingClarificationId: string | null
+  readonly workflowRunId: string | null
+  readonly workflowStep: string | null
+  readonly workflowState: CloudTaskProgressRecord['workflowState']
   readonly deliveryMessageId: string | null
   readonly deliveryDestination: string | null
   readonly resultText: string | null
@@ -1888,6 +1896,14 @@ export class CloudProjectPublicationService {
         recipientPolicy: task.recipientPolicy,
         executionStatus: task.executionStatus,
         deliveryStatus: task.deliveryStatus,
+        deliveryChannel: task.deliveryChannel,
+        deliveryReceiptKind: task.deliveryReceiptKind,
+        recipientConfirmedAt: task.recipientConfirmedAt,
+        clarificationStatus: task.clarificationStatus,
+        pendingClarificationId: task.pendingClarificationId,
+        workflowRunId: task.workflowRunId,
+        workflowStep: task.workflowStep,
+        workflowState: task.workflowState,
         deliveryMessageId: task.deliveryMessageId,
         deliveryDestination: task.deliveryDestination,
         resultText: allowPrivateDetail ? task.resultText : null,
@@ -1920,6 +1936,14 @@ export class CloudProjectPublicationService {
         recipientPolicy: task.recipientPolicy,
         executionStatus: task.executionStatus,
         deliveryStatus: task.deliveryStatus,
+        deliveryChannel: task.deliveryChannel,
+        deliveryReceiptKind: task.deliveryReceiptKind,
+        recipientConfirmedAt: task.recipientConfirmedAt,
+        clarificationStatus: 'none',
+        pendingClarificationId: null,
+        workflowRunId: task.workflowRunId,
+        workflowStep: task.workflowStep,
+        workflowState: task.workflowState,
         deliveryMessageId: task.deliveryMessageId,
         deliveryDestination: task.deliveryDestination,
         resultText: task.resultText,
@@ -1968,6 +1992,14 @@ export class CloudProjectPublicationService {
       recipientPolicy: task.recipientPolicy,
       executionStatus: task.executionStatus,
       deliveryStatus: latestPub ? 'sent' : task.deliveryStatus,
+      deliveryChannel: 'feishu',
+      deliveryReceiptKind: latestPub?.platformMessageId ? 'platform_message_id' : (latestPub ? 'platform_accepted' : 'none'),
+      recipientConfirmedAt: null,
+      clarificationStatus: 'none',
+      pendingClarificationId: null,
+      workflowRunId: null,
+      workflowStep: null,
+      workflowState: null,
       deliveryMessageId: latestPub?.platformMessageId ?? null,
       deliveryDestination: latestPub?.destinationChatId ?? null,
       resultText: latestTextPub ? latestTextPub.summaryText : null,

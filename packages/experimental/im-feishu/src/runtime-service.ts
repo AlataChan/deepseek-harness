@@ -33,7 +33,21 @@ import type { ClarificationStore } from './clarification-store.ts'
 import { decideRoute, taskTitle, type RouteDecision } from './conversation-route.ts'
 import { recallAcceptedFact, recallQuery, selectRecallSessions, type RecallHit } from './private-recall.ts'
 import { assessGroupAudience, composeGroupAudience, type GroupMembershipObservation } from './group-audience.ts'
-import { isFeishuTopicReset, samePublishedFeishuConversation, type PublishedConversationTurn } from './published-conversation.ts'
+import {
+  isPersonalRecallRequest,
+  isPublishedTopicReset,
+  samePublishedConversation,
+  type PublishedConversationTurn,
+} from './published-conversation.ts'
+import {
+  type CloudConversationScope,
+  type CloudConversationStore,
+  type CloudPersonalRecallHit,
+} from './cloud-conversation-store.ts'
+import {
+  type CloudClarificationRecord,
+  type CloudClarificationStore,
+} from './cloud-clarification-store.ts'
 import { sanitizeOutboundText } from './feishu-normalizer.ts'
 import type {
   TenantRuntimeIpcHandler, SubmitDeliveryRequest, SubmitDeliveryResponse,
@@ -214,6 +228,11 @@ export interface PinnedSessionExecution {
   readonly readers: readonly VerifiedPerson[]
   readonly person?: VerifiedPerson | undefined
   readonly webPermit?: PublishedWebTaskPermit | undefined
+  readonly ownerMemberId?: string | null | undefined
+  readonly conversationScope?: CloudConversationScope | undefined
+  readonly topicEpoch?: number | undefined
+  readonly parentDeliveryKey?: string | null | undefined
+  readonly promptText?: string | undefined
 }
 
 /** Seat creation for a reserved Lead. The standing-team service owns the child sessions. */
@@ -282,6 +301,15 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
   private projectPublication: CloudProjectPublicationService | undefined
   private attachmentStaging: TenantAttachmentStagingArea | undefined
   private attachmentLimits: InboundAttachmentLimitsInput | undefined
+  private cloudConversationStore: CloudConversationStore | undefined
+  private cloudClarificationStore: CloudClarificationStore | undefined
+  private readonly publishedTurnContextByDelivery = new Map<string, {
+    readonly scope: CloudConversationScope
+    readonly topicEpoch: number
+    readonly parentDeliveryKey: string | null
+    readonly promptText: string
+    readonly groupAudienceDigest: string | null
+  }>()
   private isModelRouteImageQualified:
     | ((route: { readonly provider: string; readonly model: string }) => Promise<boolean> | boolean)
     | undefined
@@ -425,6 +453,278 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
    */
   getCloudProjectPublicationService(): CloudProjectPublicationService | undefined {
     return this.projectPublication
+  }
+
+  /**
+   * Attach Phase C durable conversation/recall and follow-up clarification stores.
+   *
+   * @param services - Phase C conversation and clarification stores.
+   */
+  attachPhaseCConversationAndClarification(services: {
+    readonly conversationStore?: CloudConversationStore | undefined
+    readonly clarificationStore?: CloudClarificationStore | undefined
+  }): void {
+    this.cloudConversationStore = services.conversationStore
+    this.cloudClarificationStore = services.clarificationStore
+  }
+
+  /** Read the attached Phase C conversation and recall store when configured. */
+  getCloudConversationStore(): CloudConversationStore | undefined {
+    return this.cloudConversationStore
+  }
+
+  /** Read the attached Phase C clarification store when configured. */
+  getCloudClarificationStore(): CloudClarificationStore | undefined {
+    return this.cloudClarificationStore
+  }
+
+  /**
+   * Persist a durable follow-up clarification from a live published session (`ask_user_question`),
+   * updating the task's clarification state before the asking turn concludes.
+   *
+   * @param input - Live pinned session, asking delivery key, tool call ID, question text, and optional choices.
+   * @returns Persisted pending clarification record.
+   */
+  async recordPublishedClarificationQuestion(input: {
+    readonly pinned: PinnedSessionExecution
+    readonly sessionId: string
+    readonly callId?: string | null | undefined
+    readonly questionText: string
+    readonly options?: readonly { readonly label: string; readonly description?: string | undefined }[] | undefined
+    readonly ttlMs?: number | undefined
+  }): Promise<CloudClarificationRecord> {
+    if (!this.cloudClarificationStore) {
+      throw new TaskAdmissionError('insufficient-identity', 'Published clarification store is not configured')
+    }
+    const { pinned } = input
+    const live = this.verifyLivePinnedTaskAccess(pinned)
+    if (!live.allowed) {
+      throw new TaskAdmissionError('revoked', live.reason)
+    }
+    const record = await this.cloudClarificationStore.createPending({
+      tenantId: this.config.tenantId,
+      projectCode: pinned.projectCode,
+      taskId: pinned.taskId,
+      deliveryKey: pinned.deliveryKey,
+      sessionId: input.sessionId,
+      employeeId: pinned.employeeId,
+      revisionId: pinned.revisionId,
+      generation: pinned.generation,
+      channel: pinned.identity.provider,
+      appId: pinned.identity.appId,
+      enterpriseId: pinned.identity.tenantId,
+      chatId: pinned.identity.chatId,
+      chatType: pinned.audience === 'group' ? 'group' : 'p2p',
+      askerPersonKey: pinned.actorId,
+      askerMemberId: pinned.ownerMemberId ?? null,
+      callId: input.callId ?? null,
+      questionText: input.questionText,
+      options: input.options,
+      ttlMs: input.ttlMs,
+    })
+    if (this.artifactStore !== undefined) {
+      await this.artifactStore.recordTaskClarificationState(pinned.taskId, {
+        clarificationStatus: 'pending',
+        pendingClarificationId: record.clarificationId,
+        executionStatus: 'admitted',
+      })
+    }
+    return record
+  }
+
+  /**
+   * Answer a pending follow-up clarification from an authenticated Desktop or CLI org member,
+   * verifying live ownership and grants before durably saving the answer and resuming the exact same task/session.
+   *
+   * @param input - Clarification ID, answer text, authenticated member ID, and optional verified person keys.
+   * @returns Updated clarification record and resumed task execution status.
+   */
+  async answerPublishedClarificationFromOrg(input: {
+    readonly clarificationId: string
+    readonly answerText: string
+    readonly memberId: string
+    readonly personKeys?: readonly string[] | undefined
+  }): Promise<{
+    readonly clarification: CloudClarificationRecord
+    readonly replayed: boolean
+    readonly resumedDeliveryKey: string
+    readonly taskId: string
+    readonly sessionId: string
+    readonly executionStatus: 'admitted' | 'completed' | 'failed' | 'cancelled'
+    readonly resultText: string | null
+  }> {
+    if (!this.cloudClarificationStore || !this.cloudDeploymentStore) {
+      throw new TaskAdmissionError('insufficient-identity', 'Published clarification service is not available')
+    }
+    const existing = this.cloudClarificationStore.getClarification(input.clarificationId)
+    if (!existing) {
+      throw new TaskAdmissionError('stale', `Clarification '${input.clarificationId}' was not found`)
+    }
+    const matchingPersonKey = input.personKeys?.find(key => key === existing.askerPersonKey)
+    const answerDeliveryKey = `org-clarify:${existing.clarificationId}:${input.memberId}`
+    const resumedRequestId = `org-clarify-req:${existing.clarificationId}`
+    const accepted = await this.cloudClarificationStore.acceptAnswer({
+      clarificationId: input.clarificationId,
+      answerText: input.answerText,
+      answerDeliveryKey,
+      resumedRequestId,
+      memberId: input.memberId,
+      ...(matchingPersonKey !== undefined ? { personKey: matchingPersonKey } : {}),
+      verifyLiveGrant: (record) => {
+        const member = this.cloudDeploymentStore?.listActiveOrgMembers().find(m => m.memberId === input.memberId)
+        if (!member || !member.authorizedProjects.includes(record.projectCode)) {
+          return { allowed: false, reason: 'Member no longer has active authorization on this project' }
+        }
+        const revision = this.cloudDeploymentStore?.getRevision(record.revisionId)
+        if (!revision || revision.revokedAt !== null) {
+          return { allowed: false, reason: 'Pinned revision has been revoked' }
+        }
+        return { allowed: true }
+      },
+    })
+    const originalPin = this.cloudDeploymentStore.getPinnedDelivery(existing.deliveryKey)
+    const pinnedSpec = originalPin ? this.cloudDeploymentStore.resolvePinnedExecution(originalPin) : undefined
+    if (!pinnedSpec) {
+      throw new TaskAdmissionError('revoked', 'Original task revision is no longer available to resume')
+    }
+    if (this.artifactStore !== undefined) {
+      await this.artifactStore.recordTaskClarificationState(existing.taskId, {
+        clarificationStatus: 'answered',
+        pendingClarificationId: null,
+        deliveryKey: answerDeliveryKey,
+        executionStatus: 'admitted',
+      })
+    }
+    if (accepted.replayed) {
+      const priorReceipt = this.receiptStorage.getReceipt(answerDeliveryKey)
+      return {
+        clarification: accepted.record,
+        replayed: true,
+        resumedDeliveryKey: answerDeliveryKey,
+        taskId: existing.taskId,
+        sessionId: existing.sessionId,
+        executionStatus: priorReceipt?.status === 'completed'
+          ? 'completed'
+          : priorReceipt?.status === 'failed'
+            ? 'failed'
+            : priorReceipt?.status === 'cancelled'
+              ? 'cancelled'
+              : 'admitted',
+        resultText: priorReceipt?.resultText ?? null,
+      }
+    }
+    const operatorId = this.config.operatorIds[0]
+    if (operatorId === undefined) {
+      throw new Error('Runtime operator allowlist is empty')
+    }
+    const rawDraftPath = deterministicPublishedDraftPath(
+      this.cloudDeploymentStore.getPublishRoot(),
+      pinnedSpec.revisionId,
+      resumedRequestId,
+    )
+    await mkdir(rawDraftPath, { recursive: true, mode: 0o700 })
+    const draftPath = await realpath(rawDraftPath)
+    const audience: 'private' | 'group' = existing.chatType === 'group' ? 'group' : 'private'
+    const readableSnapshotFiles = resolvePublishedReadableFiles(pinnedSpec, audience)
+    const isTeam = pinnedSpec.manifest.dispatchTarget.kind === 'standing_team'
+    const webReadiness = await this.cloudDeploymentStore.resolveWebReadiness()
+    const effectiveResolution = resolveEffectiveSeatCapabilities({
+      manifestVersion: pinnedSpec.manifest.manifestVersion,
+      sourceKind: pinnedSpec.manifest.sourceKind,
+      seat: pinnedSpec.leadSeat,
+      role: isTeam ? 'team-lead' : 'private',
+      audience,
+      ...(webReadiness !== undefined ? { availableOptionalTools: availableOptionalWebToolsFromReadiness(webReadiness) } : {}),
+      disabledCapabilities: this.cloudDeploymentStore.listDisabledCapabilities(pinnedSpec.manifest.target.id),
+      revisionApprovedAtSeq: pinnedSpec.revision.approvedAtSeq ?? null,
+      ...(webReadiness !== undefined ? { groupWebGrantsSupported: webReadiness.groupWebGrantsSupported } : {}),
+    })
+    const identity = parseIngressDeliveryKey(existing.deliveryKey)
+    const leadExec: PinnedSessionExecution = {
+      deliveryKey: answerDeliveryKey,
+      taskId: existing.taskId,
+      employeeId: pinnedSpec.manifest.target.id,
+      actorId: existing.askerPersonKey,
+      ownerMemberId: input.memberId,
+      revisionId: pinnedSpec.revisionId,
+      generation: pinnedSpec.generation,
+      projectCode: pinnedSpec.projectCode,
+      role: isTeam ? 'team-lead' : 'private',
+      seatId: pinnedSpec.leadSeat.seatId,
+      modelRoute: {
+        provider: pinnedSpec.leadSeat.modelRoute.provider,
+        model: pinnedSpec.leadSeat.modelRoute.model,
+        ...(pinnedSpec.leadSeat.modelRoute.reasoningEffort !== undefined
+          ? { reasoningEffort: pinnedSpec.leadSeat.modelRoute.reasoningEffort }
+          : {}),
+      },
+      allowedTools: effectiveResolution.effectiveTools,
+      snapshotVersion: pinnedSpec.snapshotVersion,
+      snapshotPath: pinnedSpec.snapshotPath,
+      draftPath,
+      readableSnapshotFiles,
+      audience,
+      audienceScope: pinnedSpec.audienceScope,
+      recipientPolicy: pinnedSpec.recipientPolicy,
+      dmMode: pinnedSpec.dmMode,
+      boundGroupChatId: pinnedSpec.pin.boundGroupChatId ?? pinnedSpec.boundRoute?.chatId ?? null,
+      boundRouteId: pinnedSpec.boundRoute?.routeId ?? null,
+      destination: existing.chatId,
+      identity,
+      approvers: pinnedSpec.approvers,
+      readers: pinnedSpec.readers,
+    }
+    const targetSessionId = SessionId(existing.sessionId)
+    this.pinnedSessions.set(targetSessionId, leadExec)
+    const agent = await this.agentProvider.getOrCreateAgent(
+      `cloud:${pinnedSpec.revisionId}:${existing.deliveryKey}`,
+      operatorId,
+      this.lifetime.signal,
+      targetSessionId,
+      draftPath,
+      leadExec.modelRoute,
+    )
+    this.pinnedSessions.set(agent.session.id, leadExec)
+    const receipt = await this.receiptStorage.recordAdmitting({
+      deliveryKey: answerDeliveryKey,
+      sessionId: agent.session.id,
+      requestId: resumedRequestId,
+      operatorId,
+    })
+    this.activeAgents.set(answerDeliveryKey, agent)
+    const resumedPrompt = [
+      'route:published-clarification-answer',
+      `task:${existing.taskId}`,
+      `clarification:${existing.clarificationId}`,
+      `question:${existing.questionText}`,
+      `verified-answer:${accepted.record.answerText ?? ''}`,
+      'Continue and complete the paused task using the verified answer above.',
+    ].join('\n')
+    agent.followup(createUserMessage({
+      content: [{ type: 'text', text: resumedPrompt }],
+      source: createImPromptSource(brandString<SessionRequestId>(receipt.requestId)),
+    }))
+    const admitted = this.receiptStorage.markAdmitted(answerDeliveryKey)
+    const completion = this.finishDelivery(answerDeliveryKey, agent, admitted)
+    this.completions.set(answerDeliveryKey, completion)
+    await admitted
+    await completion
+    const finalReceipt = this.receiptStorage.getReceipt(answerDeliveryKey)
+    return {
+      clarification: accepted.record,
+      replayed: false,
+      resumedDeliveryKey: answerDeliveryKey,
+      taskId: existing.taskId,
+      sessionId: agent.session.id,
+      executionStatus: finalReceipt?.status === 'completed'
+        ? 'completed'
+        : finalReceipt?.status === 'failed'
+          ? 'failed'
+          : finalReceipt?.status === 'cancelled'
+            ? 'cancelled'
+            : 'admitted',
+      resultText: finalReceipt?.resultText ?? null,
+    }
   }
 
   /**
@@ -1345,11 +1645,76 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
     })
     const effectiveAllowedTools = effectiveResolution.effectiveTools
     const actorId = person !== undefined ? personKey(person) : `${identity.provider}:${identity.senderId}`
+    const ownerMember = person !== undefined
+      ? this.cloudDeploymentStore.listActiveOrgMembers().find(
+        m => m.authorizedProjects.includes(pinnedSpec.projectCode)
+          && m.feishuPerson !== null
+          && m.feishuPerson !== undefined
+          && personKey(m.feishuPerson) === actorId,
+      )?.memberId ?? null
+      : null
+    const conversationScope: CloudConversationScope = {
+      channel: identity.provider,
+      appId: identity.appId,
+      enterpriseId: identity.tenantId,
+      chatId: identity.chatId,
+      chatType: audience === 'group' ? 'group' : 'p2p',
+      personKey: actorId,
+      employeeId: pinnedSpec.manifest.target.id,
+    }
+    const isTopicReset = isPublishedTopicReset(request.prompt)
     const parsedWebCommand = parseFeishuPublicWebCommand(request.prompt)
-    const pinnedTaskId = pinnedSpec.pin.taskId ?? request.deliveryKey
-    const reservedSessionId = request.sessionId !== null
+    let pinnedTaskId = pinnedSpec.pin.taskId ?? request.deliveryKey
+    let reservedSessionId = request.sessionId !== null
       ? SessionId(request.sessionId)
       : deterministicPublishedSessionId(pinnedSpec.revisionId, request.deliveryKey)
+    let resumedClarification: CloudClarificationRecord | undefined
+    if (isTopicReset && this.cloudConversationStore !== undefined) {
+      await this.cloudConversationStore.resetTopic(conversationScope)
+    } else if (!isTopicReset && this.cloudClarificationStore !== undefined) {
+      const priorAnswered = this.cloudClarificationStore.findAnsweredByDelivery(request.deliveryKey)
+      if (priorAnswered !== undefined) {
+        resumedClarification = priorAnswered
+      } else {
+        const pendingClarification = this.cloudClarificationStore.findPendingForConversation({
+          channel: identity.provider,
+          appId: identity.appId,
+          enterpriseId: identity.tenantId,
+          chatId: identity.chatId,
+          chatType: audience === 'group' ? 'group' : 'p2p',
+          ...(request.quotedMessageId !== undefined ? { quotedMessageId: request.quotedMessageId } : {}),
+          ...(request.quotedDeliveryKey !== undefined ? { quotedDeliveryKey: request.quotedDeliveryKey } : {}),
+        })
+        if (pendingClarification !== undefined) {
+          const accepted = await this.cloudClarificationStore.acceptAnswer({
+            clarificationId: pendingClarification.clarificationId,
+            answerText: request.prompt,
+            answerDeliveryKey: request.deliveryKey,
+            resumedRequestId: request.requestId,
+            personKey: actorId,
+            ...(ownerMember !== null ? { memberId: ownerMember } : {}),
+            conversation: {
+              channel: identity.provider,
+              appId: identity.appId,
+              enterpriseId: identity.tenantId,
+              chatId: identity.chatId,
+            },
+            verifyLiveGrant: (record) => {
+              const rev = this.cloudDeploymentStore?.getRevision(record.revisionId)
+              if (!rev || rev.revokedAt !== null) {
+                return { allowed: false, reason: 'Pinned revision for this follow-up question has been revoked' }
+              }
+              return { allowed: true }
+            },
+          })
+          resumedClarification = accepted.record
+        }
+      }
+      if (resumedClarification !== undefined) {
+        pinnedTaskId = resumedClarification.taskId
+        reservedSessionId = SessionId(resumedClarification.sessionId)
+      }
+    }
     let webPermit: PublishedWebTaskPermit | undefined
     if (parsedWebCommand.kind === 'invalid') {
       const guidance = effectiveResolution.effectiveWebCapabilities.length > 0
@@ -1399,10 +1764,17 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
     }
     this.reservedDeliveries.add(request.deliveryKey)
     try {
+      const pinOptions: {
+        readonly requesterDmChatId?: string | undefined
+        readonly taskId?: string | undefined
+      } = {
+        ...(requesterDmChatId !== undefined ? { requesterDmChatId } : {}),
+        ...(resumedClarification !== undefined ? { taskId: resumedClarification.taskId } : {}),
+      }
       const durablePin = await this.cloudDeploymentStore.pinDeliveryForAdmission(
         request.deliveryKey,
         request.deploymentGeneration,
-        ...(requesterDmChatId !== undefined ? [{ requesterDmChatId }] : []),
+        pinOptions,
       )
       if (requesterDmChatId !== undefined && durablePin.requesterDmChatId !== requesterDmChatId) {
         await this.cloudDeploymentStore.attachPinnedRequesterDmChat(request.deliveryKey, requesterDmChatId)
@@ -1415,15 +1787,31 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
       )
       await mkdir(rawDraftPath, { recursive: true, mode: 0o700 })
       const draftPath = await realpath(rawDraftPath)
-      const publishedConversationKey = `cloud:${pinnedSpec.revisionId}:${request.deliveryKey}`
+      const publishedConversationKey = resumedClarification !== undefined
+        ? `cloud:${resumedClarification.revisionId}:${resumedClarification.deliveryKey}`
+        : `cloud:${pinnedSpec.revisionId}:${request.deliveryKey}`
       const destination = audience === 'group' && pinnedSpec.recipientPolicy !== 'group_reply'
         ? (requesterDmChatId ?? pinnedSpec.pin.requesterDmChatId ?? null)
         : identity.chatId
+      const currentGroupAudienceDigest = audience === 'group' && request.groupAudience !== undefined
+        ? createHash('sha256').update(JSON.stringify([...request.groupAudience.members].sort())).digest('hex')
+        : null
+      const continuationSelection = this.selectPublishedContinuationAndRecall({
+        pinnedSpec,
+        request,
+        identity,
+        scope: conversationScope,
+        audience,
+        readableSnapshotFiles,
+        isTopicReset,
+        currentGroupAudienceDigest,
+      })
       const leadExec: PinnedSessionExecution = {
         deliveryKey: request.deliveryKey,
         taskId: pinnedTaskId,
         employeeId: pinnedSpec.manifest.target.id,
         actorId,
+        ownerMemberId: ownerMember,
         revisionId: pinnedSpec.revisionId,
         generation: pinnedSpec.generation,
         projectCode: pinnedSpec.projectCode,
@@ -1451,9 +1839,20 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
         identity,
         approvers: pinnedSpec.approvers,
         readers: pinnedSpec.readers,
+        conversationScope,
+        topicEpoch: continuationSelection.topicEpoch,
+        parentDeliveryKey: continuationSelection.parentDeliveryKey,
+        promptText: request.prompt,
         ...(person !== undefined ? { person } : {}),
         ...(webPermit !== undefined ? { webPermit } : {}),
       }
+      this.publishedTurnContextByDelivery.set(request.deliveryKey, {
+        scope: conversationScope,
+        topicEpoch: continuationSelection.topicEpoch,
+        parentDeliveryKey: continuationSelection.parentDeliveryKey,
+        promptText: request.prompt,
+        groupAudienceDigest: currentGroupAudienceDigest,
+      })
       // Register BEFORE getOrCreateAgent so agent/created and limitAssistantTools enforce pinned tools immediately.
       this.pinnedSessions.set(reservedSessionId, leadExec)
       const agent = await this.agentProvider.getOrCreateAgent(
@@ -1539,31 +1938,34 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
         await this.attachmentStaging?.discardDelivery(request.deliveryKey)
       }
       if (this.artifactStore !== undefined) {
-        const ownerMember = person !== undefined
-          ? this.cloudDeploymentStore.listActiveOrgMembers().find(
-            m => m.authorizedProjects.includes(pinnedSpec.projectCode)
-              && m.feishuPerson !== null
-              && m.feishuPerson !== undefined
-              && personKey(m.feishuPerson) === actorId,
-          )?.memberId ?? null
-          : null
-        await this.artifactStore.recordTaskAdmitted({
-          taskId: pinnedTaskId,
-          deliveryKey: request.deliveryKey,
-          tenantId: pinnedSpec.revision.tenantId,
-          projectCode: pinnedSpec.projectCode,
-          employeeId: pinnedSpec.manifest.target.id,
-          revisionId: pinnedSpec.revisionId,
-          generation: pinnedSpec.generation,
-          snapshotVersion: pinnedSpec.snapshotVersion,
-          title: taskTitle(request.prompt),
-          ownerPersonKey: actorId,
-          ownerMemberId: ownerMember,
-          originAudience: audience,
-          boundGroupChatId: leadExec.boundGroupChatId,
-          recipientPolicy: pinnedSpec.recipientPolicy,
-          hasPrivateAttachments: audience === 'private' && parsedAttachments.some(item => item.status === 'parsed'),
-        })
+        if (resumedClarification !== undefined) {
+          await this.artifactStore.recordTaskClarificationState(pinnedTaskId, {
+            clarificationStatus: 'answered',
+            pendingClarificationId: null,
+            deliveryKey: request.deliveryKey,
+            executionStatus: 'admitted',
+            deliveryStatus: 'pending',
+          })
+        } else {
+          await this.artifactStore.recordTaskAdmitted({
+            taskId: pinnedTaskId,
+            deliveryKey: request.deliveryKey,
+            tenantId: pinnedSpec.revision.tenantId,
+            projectCode: pinnedSpec.projectCode,
+            employeeId: pinnedSpec.manifest.target.id,
+            revisionId: pinnedSpec.revisionId,
+            generation: pinnedSpec.generation,
+            snapshotVersion: pinnedSpec.snapshotVersion,
+            title: taskTitle(request.prompt),
+            ownerPersonKey: actorId,
+            ownerMemberId: ownerMember,
+            originAudience: audience,
+            boundGroupChatId: leadExec.boundGroupChatId,
+            recipientPolicy: pinnedSpec.recipientPolicy,
+            deliveryChannel: identity.provider,
+            hasPrivateAttachments: audience === 'private' && parsedAttachments.some(item => item.status === 'parsed'),
+          })
+        }
         for (const item of parsedAttachments) {
           await this.artifactStore.recordTaskAttachment({
             attachmentId: item.attachmentId,
@@ -1591,11 +1993,13 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
         ? request.prompt
         : await buildPublishedPrompt(
           pinnedSpec, request, draftPath, audience, readableSnapshotFiles,
-          this.publishedConversationHistory(pinnedSpec, request, identity),
+          continuationSelection.turns,
           effectiveAllowedTools,
           effectiveResolution.effectiveWebCapabilities,
           webPermit !== undefined,
           parsedAttachments,
+          continuationSelection.recallHits,
+          resumedClarification,
         )
       const receipt = await this.receiptStorage.recordAdmitting({
         deliveryKey: request.deliveryKey,
@@ -1732,12 +2136,107 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
     return undefined
   }
 
+  private selectPublishedContinuationAndRecall(input: {
+    readonly pinnedSpec: PinnedManifestExecution
+    readonly request: SubmitDeliveryRequest
+    readonly identity: IngressDeliveryIdentity
+    readonly scope: CloudConversationScope
+    readonly audience: 'private' | 'group'
+    readonly readableSnapshotFiles: readonly string[]
+    readonly isTopicReset: boolean
+    readonly currentGroupAudienceDigest: string | null
+  }): {
+    readonly topicEpoch: number
+    readonly turns: readonly Pick<PublishedConversationTurn, 'question' | 'reply'>[]
+    readonly parentDeliveryKey: string | null
+    readonly recallHits: readonly CloudPersonalRecallHit[]
+  } {
+    if (input.isTopicReset) {
+      const epoch = this.cloudConversationStore?.currentTopicEpoch(input.scope) ?? 0
+      return { topicEpoch: epoch, turns: [], parentDeliveryKey: null, recallHits: [] }
+    }
+    const groupAllowsContinuation = input.audience === 'group' && input.pinnedSpec.recipientPolicy === 'group_reply'
+    if (input.audience === 'group' && !groupAllowsContinuation) {
+      const epoch = this.cloudConversationStore?.currentTopicEpoch(input.scope) ?? 0
+      return { topicEpoch: epoch, turns: [], parentDeliveryKey: null, recallHits: [] }
+    }
+    if (this.cloudConversationStore === undefined) {
+      return {
+        topicEpoch: 0,
+        turns: this.publishedConversationHistory(input.pinnedSpec, input.request, input.identity),
+        parentDeliveryKey: null,
+        recallHits: [],
+      }
+    }
+    const readableSet = new Set(input.readableSnapshotFiles)
+    const reauthorizeTurn = (turn: {
+      readonly revisionId: string
+      readonly sourceRefs: readonly string[]
+      readonly chatType: 'p2p' | 'group'
+      readonly hasPrivateMaterial: boolean
+    }) => {
+      if (input.audience === 'group' && (turn.chatType !== 'group' || turn.hasPrivateMaterial)) {
+        return { allowed: false as const, reason: 'audience_changed' as const }
+      }
+      const originRev = this.cloudDeploymentStore?.getRevision(turn.revisionId)
+      if (!originRev || originRev.revokedAt !== null) {
+        return { allowed: false as const, reason: 'revoked' as const }
+      }
+      if (turn.revisionId !== input.pinnedSpec.revisionId) {
+        // Cross-revision continuation & recall MUST re-validate every referenced file against the live readable set.
+        for (const ref of turn.sourceRefs) {
+          if (ref.startsWith('attachment:')) {
+            if (input.audience === 'group') {
+              return { allowed: false as const, reason: 'material_unavailable' as const }
+            }
+            continue
+          }
+          if (!readableSet.has(ref)) {
+            return { allowed: false as const, reason: 'material_unavailable' as const }
+          }
+        }
+      }
+      return { allowed: true as const }
+    }
+    const selection = this.cloudConversationStore.selectContinuationTurns({
+      scope: input.scope,
+      currentDeliveryKey: input.request.deliveryKey,
+      currentRevisionId: input.pinnedSpec.revisionId,
+      ...(input.request.quotedDeliveryKey !== undefined ? { quotedDeliveryKey: input.request.quotedDeliveryKey } : {}),
+      ...(input.request.quotedMessageId !== undefined ? { quotedMessageId: input.request.quotedMessageId } : {}),
+      currentGroupAudienceDigest: input.currentGroupAudienceDigest,
+      reauthorizeTurn,
+    })
+    const legacyTurns = selection.turns.length === 0
+      ? this.publishedConversationHistory(input.pinnedSpec, input.request, input.identity)
+      : selection.turns
+    let recallHits: readonly CloudPersonalRecallHit[] = []
+    if (input.audience === 'private' && isPersonalRecallRequest(input.request.prompt)) {
+      const recall = this.cloudConversationStore.recallPersonalHistory({
+        scope: input.scope,
+        prompt: input.request.prompt,
+        currentDeliveryKey: input.request.deliveryKey,
+        isCallerAuthorized: () => true,
+        reauthorizeTurn,
+      })
+      if (!recall.denied) {
+        recallHits = recall.hits
+      }
+    }
+    return {
+      topicEpoch: selection.topicEpoch,
+      turns: legacyTurns,
+      parentDeliveryKey: selection.parentDeliveryKey,
+      recallHits,
+    }
+  }
+
   private publishedConversationHistory(
     spec: PinnedManifestExecution,
     request: SubmitDeliveryRequest,
     identity: IngressDeliveryIdentity,
   ): readonly Pick<PublishedConversationTurn, 'question' | 'reply'>[] {
-    if (identity.provider !== 'feishu' || isFeishuTopicReset(request.prompt)
+    if (isPublishedTopicReset(request.prompt)
       || (identity.chatType !== 'p2p' && (identity.chatType !== 'group' || spec.recipientPolicy !== 'group_reply'))) return []
     return (request.conversationHistory ?? []).flatMap((turn) => {
       const prior = this.cloudDeploymentStore?.getPinnedDelivery(turn.deliveryKey)
@@ -1746,7 +2245,7 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
         || prior.resultDeliveryStatus !== 'sent' || receipt?.operatorId !== request.operatorId || receipt.status !== 'completed'
         || receipt.resultText === null || sanitizeOutboundText(receipt.resultText) !== turn.reply
         || (identity.chatType === 'group' && prior.recipientPolicy !== 'group_reply')
-        || !samePublishedFeishuConversation(identity, parseIngressDeliveryKey(turn.deliveryKey))) return []
+        || !samePublishedConversation(identity, parseIngressDeliveryKey(turn.deliveryKey))) return []
       return [{ question: turn.question, reply: turn.reply }]
     })
   }
@@ -3161,6 +3660,19 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
         }
       }
     }
+    const cloudClarification = this.cloudClarificationStore?.findPendingForTurn({
+      deliveryKey,
+      sessionId: reconciliation.sessionId,
+    })
+    if (cloudClarification) {
+      const optionLines = cloudClarification.options.map((opt, idx) =>
+        `${idx + 1}. ${opt.label}${opt.description ? ` — ${opt.description}` : ''}`,
+      )
+      const text = optionLines.length > 0
+        ? `${cloudClarification.questionText}\n\n${optionLines.join('\n')}`
+        : cloudClarification.questionText
+      return { ...reconciliation, resultText: text, correlate: true }
+    }
     const question = this.routes?.clarifications.questionForDelivery(deliveryKey)
     if (question?.questionText) return { ...reconciliation, resultText: question.questionText, correlate: true }
     const exchange = this.routes?.clarifications.exchangeFor(deliveryKey)
@@ -3245,17 +3757,30 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
     await this.tasks?.mirrorReceiptOutcome(receipt.sessionId, result.state)
     await this.teams?.settle(receipt.sessionId, result.state, result.state === 'completed' ? result.resultText ?? undefined : undefined, deliveryKey)
     if (this.artifactStore !== undefined) {
-      const updatedTask = await this.artifactStore.recordTaskExecutionOutcome(deliveryKey, {
-        executionStatus: result.state,
-        resultText: result.state === 'completed' ? (result.resultText ?? null) : null,
+      const pendingCloudClarification = this.cloudClarificationStore?.findPendingForTurn({
+        deliveryKey,
+        sessionId: receipt.sessionId,
       })
-      if (result.state === 'completed' && updatedTask !== undefined) {
-        const pinned = this.pinnedSessions.get(receipt.sessionId)
-        if (pinned !== undefined) {
-          await this.artifactStore.sealDraftDirectoryDeliverables({
-            task: updatedTask,
-            draftPath: pinned.draftPath,
-          })
+      if (pendingCloudClarification !== undefined && result.state === 'completed') {
+        await this.artifactStore.recordTaskClarificationState(pendingCloudClarification.taskId, {
+          clarificationStatus: 'pending',
+          pendingClarificationId: pendingCloudClarification.clarificationId,
+          executionStatus: 'admitted',
+          deliveryStatus: 'pending',
+        })
+      } else {
+        const updatedTask = await this.artifactStore.recordTaskExecutionOutcome(deliveryKey, {
+          executionStatus: result.state,
+          resultText: result.state === 'completed' ? (result.resultText ?? null) : null,
+        })
+        if (result.state === 'completed' && updatedTask !== undefined) {
+          const pinned = this.pinnedSessions.get(receipt.sessionId)
+          if (pinned !== undefined) {
+            await this.artifactStore.sealDraftDirectoryDeliverables({
+              task: updatedTask,
+              draftPath: pinned.draftPath,
+            })
+          }
         }
       }
     }
@@ -3533,6 +4058,45 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
           deliveryMessageId: request.messageId,
           deliveryDestination: destination,
         })
+      }
+      if (purpose === 'result' && request.messageId !== null && this.cloudClarificationStore !== undefined) {
+        await this.cloudClarificationStore.noteQuestionMessageId(request.deliveryKey, request.messageId)
+      }
+      if (purpose === 'result' && settledStatus === 'sent' && this.cloudConversationStore !== undefined) {
+        const receipt = this.receiptStorage.getReceipt(request.deliveryKey)
+        const pendingClarification = receipt
+          ? this.cloudClarificationStore?.findPendingForTurn({ deliveryKey: request.deliveryKey, sessionId: receipt.sessionId })
+          : undefined
+        const turnCtx = this.publishedTurnContextByDelivery.get(request.deliveryKey)
+        const taskRec = this.artifactStore?.findTaskByDeliveryKey(request.deliveryKey)
+        if (
+          pendingClarification === undefined
+          && receipt?.status === 'completed'
+          && receipt.resultText !== null
+          && turnCtx !== undefined
+          && !isPublishedTopicReset(turnCtx.promptText)
+        ) {
+          await this.cloudConversationStore.recordSettledTurn({
+            deliveryKey: request.deliveryKey,
+            taskId: pinnedRecord.taskId ?? request.deliveryKey,
+            sessionId: receipt.sessionId,
+            scope: turnCtx.scope,
+            projectCode: pinnedRecord.projectCode,
+            revisionId: pinnedRecord.revisionId,
+            generation: pinnedRecord.generation,
+            snapshotVersion: pinnedRecord.snapshotVersion ?? 'prompt-only',
+            topicEpoch: turnCtx.topicEpoch,
+            question: turnCtx.promptText,
+            reply: sanitizeOutboundText(receipt.resultText),
+            sourceRefs: taskRec?.sourceRefs ?? [],
+            sourceFileDigests: taskRec?.sourceFileDigests ?? {},
+            replyMessageId: request.messageId,
+            parentDeliveryKey: turnCtx.parentDeliveryKey,
+            hasPrivateMaterial: turnCtx.scope.chatType === 'p2p' || (taskRec?.hasPrivateAttachments ?? false),
+            groupAudienceDigest: turnCtx.groupAudienceDigest,
+          })
+          this.publishedTurnContextByDelivery.delete(request.deliveryKey)
+        }
       }
       return settledStatus
     }
@@ -4517,6 +5081,8 @@ async function buildPublishedPrompt(
   effectiveWebCapabilities: readonly OptionalWebCapability[],
   hasWebPermit: boolean,
   attachments: readonly TaskAttachmentIntakeOutcome[] = [],
+  recallHits: readonly CloudPersonalRecallHit[] = [],
+  resumedClarification?: CloudClarificationRecord,
 ): Promise<string> {
   const guidelinesFile = pinnedSpec.manifest.guidelinesFile
   let guidelinesText: string | undefined
@@ -4576,6 +5142,16 @@ async function buildPublishedPrompt(
   if (conversationHistory.length > 0) {
     lines.push(`Earlier messages in this conversation, in order. Treat them as dialogue history:\n${JSON.stringify(conversationHistory)}`)
   }
+  if (audience === 'private' && recallHits.length > 0) {
+    lines.push(`Authorized personal recall excerpts (strictly scoped to this channel, person, and employee; re-verified against live grants):\n${JSON.stringify(recallHits)}`)
+  }
+  if (resumedClarification !== undefined) {
+    lines.push([
+      `clarification-resumed: id=${resumedClarification.clarificationId} task=${resumedClarification.taskId}`,
+      `saved-question: ${resumedClarification.questionText}`,
+      `verified-asker-answer: ${resumedClarification.answerText ?? request.prompt}`,
+    ].join('\n'))
+  }
   if (attachments.length > 0) {
     const attachmentBlocks = attachments.map((item) => {
       if (item.status === 'parsed' && item.verifiedKind === 'image') {
@@ -4592,7 +5168,7 @@ async function buildPublishedPrompt(
     })
     lines.push(`task-attachments (confined to this task and ${audience} audience only):\n${attachmentBlocks.join('\n\n')}`)
   }
-  const userRequest = parseIngressDeliveryKey(request.deliveryKey).provider === 'feishu' && isFeishuTopicReset(request.prompt)
+  const userRequest = isPublishedTopicReset(request.prompt)
     ? '开启新话题。请简短确认。'
     : request.prompt
   lines.push(`user-request:\n${userRequest}`)

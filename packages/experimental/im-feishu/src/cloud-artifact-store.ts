@@ -56,6 +56,14 @@ export const cloudTaskProgressRecordSchema = z.object({
   recipientPolicy: z.enum(['dm_only', 'group_notice_and_dm', 'approved_snapshot_to_group', 'group_reply']),
   executionStatus: z.enum(['admitted', 'completed', 'failed', 'cancelled']),
   deliveryStatus: z.enum(['pending', 'sent', 'unknown', 'suppressed']),
+  deliveryChannel: z.enum(['feishu', 'dingtalk']).default('feishu'),
+  deliveryReceiptKind: z.enum(['none', 'platform_message_id', 'platform_accepted', 'recipient_confirmed']).default('none'),
+  recipientConfirmedAt: z.iso.datetime().nullable().default(null),
+  clarificationStatus: z.enum(['none', 'pending', 'answered', 'expired', 'cancelled']).default('none'),
+  pendingClarificationId: z.string().min(1).nullable().default(null),
+  workflowRunId: z.string().min(1).nullable().default(null),
+  workflowStep: z.string().min(1).nullable().default(null),
+  workflowState: z.enum(['running', 'completed', 'failed', 'revoked', 'uncertain']).nullable().default(null),
   deliveryMessageId: z.string().min(1).nullable(),
   deliveryDestination: z.string().min(1).nullable(),
   resultText: z.string().nullable(),
@@ -315,6 +323,7 @@ export class CloudArtifactStore {
     readonly originAudience: 'private' | 'group'
     readonly boundGroupChatId: string | null
     readonly recipientPolicy: CloudTaskProgressRecord['recipientPolicy']
+    readonly deliveryChannel?: 'feishu' | 'dingtalk' | undefined
     readonly initialSourceRefs?: readonly string[] | undefined
     readonly hasPrivateAttachments?: boolean | undefined
   }): Promise<CloudTaskProgressRecord> {
@@ -338,6 +347,14 @@ export class CloudArtifactStore {
       recipientPolicy: input.recipientPolicy,
       executionStatus: existing?.executionStatus ?? 'admitted',
       deliveryStatus: existing?.deliveryStatus ?? 'pending',
+      deliveryChannel: input.deliveryChannel ?? existing?.deliveryChannel ?? 'feishu',
+      deliveryReceiptKind: existing?.deliveryReceiptKind ?? 'none',
+      recipientConfirmedAt: existing?.recipientConfirmedAt ?? null,
+      clarificationStatus: existing?.clarificationStatus ?? 'none',
+      pendingClarificationId: existing?.pendingClarificationId ?? null,
+      workflowRunId: existing?.workflowRunId ?? null,
+      workflowStep: existing?.workflowStep ?? null,
+      workflowState: existing?.workflowState ?? null,
       deliveryMessageId: existing?.deliveryMessageId ?? null,
       deliveryDestination: existing?.deliveryDestination ?? null,
       resultText: existing?.resultText ?? null,
@@ -448,16 +465,107 @@ export class CloudArtifactStore {
       readonly deliveryStatus: 'pending' | 'sent' | 'unknown' | 'suppressed'
       readonly deliveryMessageId?: string | null | undefined
       readonly deliveryDestination?: string | null | undefined
+      readonly deliveryReceiptKind?: CloudTaskProgressRecord['deliveryReceiptKind'] | undefined
+      readonly recipientConfirmedAt?: string | null | undefined
     },
   ): Promise<CloudTaskProgressRecord | undefined> {
     const existing = this.findTaskByDeliveryKey(deliveryKey)
     if (!existing) return undefined
+    const nextMessageId = settlement.deliveryMessageId !== undefined ? settlement.deliveryMessageId : existing.deliveryMessageId
+    const inferredReceiptKind: CloudTaskProgressRecord['deliveryReceiptKind'] = settlement.deliveryReceiptKind
+      ?? (settlement.recipientConfirmedAt
+        ? 'recipient_confirmed'
+        : settlement.deliveryStatus === 'sent'
+          ? (nextMessageId !== null ? 'platform_message_id' : 'platform_accepted')
+          : existing.deliveryReceiptKind)
     const updated: CloudTaskProgressRecord = {
       ...existing,
       deliveryStatus: settlement.deliveryStatus,
-      deliveryMessageId: settlement.deliveryMessageId !== undefined ? settlement.deliveryMessageId : existing.deliveryMessageId,
+      deliveryMessageId: nextMessageId,
       deliveryDestination: settlement.deliveryDestination !== undefined ? settlement.deliveryDestination : existing.deliveryDestination,
+      deliveryReceiptKind: inferredReceiptKind,
+      recipientConfirmedAt: settlement.recipientConfirmedAt !== undefined ? settlement.recipientConfirmedAt : existing.recipientConfirmedAt,
       updatedAt: this.now().toISOString(),
+    }
+    await this.taskRecordsTable.put(updated.taskId, updated)
+    return updated
+  }
+
+  /**
+   * Update the durable clarification state attached to one task without conflating it with delivery status.
+   *
+   * @param taskId - Task identifier.
+   * @param update - Clarification status, optional pending clarification ID, and optional execution/delivery reset on resume.
+   * @returns Updated task progress record, or undefined if the task does not exist.
+   */
+  async recordTaskClarificationState(
+    taskId: string,
+    update: {
+      readonly clarificationStatus: CloudTaskProgressRecord['clarificationStatus']
+      readonly pendingClarificationId: string | null
+      readonly deliveryKey?: string | undefined
+      readonly executionStatus?: CloudTaskProgressRecord['executionStatus'] | undefined
+      readonly deliveryStatus?: CloudTaskProgressRecord['deliveryStatus'] | undefined
+    },
+  ): Promise<CloudTaskProgressRecord | undefined> {
+    const existing = this.taskRecordsTable.get(taskId)
+    if (!existing) return undefined
+    const updated: CloudTaskProgressRecord = {
+      ...existing,
+      ...(update.deliveryKey !== undefined ? { deliveryKey: update.deliveryKey } : {}),
+      ...(update.executionStatus !== undefined ? { executionStatus: update.executionStatus } : {}),
+      ...(update.deliveryStatus !== undefined ? { deliveryStatus: update.deliveryStatus } : {}),
+      clarificationStatus: update.clarificationStatus,
+      pendingClarificationId: update.pendingClarificationId,
+      updatedAt: this.now().toISOString(),
+    }
+    await this.taskRecordsTable.put(updated.taskId, updated)
+    return updated
+  }
+
+  /**
+   * Record durable declarative workflow checkpoint progress on one task.
+   *
+   * @param taskId - Task identifier.
+   * @param update - Workflow run ID, current/last step, and lifecycle state.
+   * @returns Updated task progress record, or undefined if the task does not exist.
+   */
+  async recordTaskWorkflowState(
+    taskId: string,
+    update: {
+      readonly workflowRunId: string | null
+      readonly workflowStep: string | null
+      readonly workflowState: CloudTaskProgressRecord['workflowState']
+    },
+  ): Promise<CloudTaskProgressRecord | undefined> {
+    const existing = this.taskRecordsTable.get(taskId)
+    if (!existing) return undefined
+    const updated: CloudTaskProgressRecord = {
+      ...existing,
+      workflowRunId: update.workflowRunId,
+      workflowStep: update.workflowStep,
+      workflowState: update.workflowState,
+      updatedAt: this.now().toISOString(),
+    }
+    await this.taskRecordsTable.put(updated.taskId, updated)
+    return updated
+  }
+
+  /**
+   * Independently confirm recipient receipt for a task whose channel only returned platform acceptance.
+   *
+   * @param taskId - Task identifier.
+   * @returns Updated task progress record, or undefined if not found.
+   */
+  async recordTaskRecipientConfirmed(taskId: string): Promise<CloudTaskProgressRecord | undefined> {
+    const existing = this.taskRecordsTable.get(taskId)
+    if (!existing) return undefined
+    const nowIso = this.now().toISOString()
+    const updated: CloudTaskProgressRecord = {
+      ...existing,
+      deliveryReceiptKind: 'recipient_confirmed',
+      recipientConfirmedAt: nowIso,
+      updatedAt: nowIso,
     }
     await this.taskRecordsTable.put(updated.taskId, updated)
     return updated

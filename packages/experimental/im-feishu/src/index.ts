@@ -1040,3 +1040,61 @@ export {
   type ArtifactImportErrorCode,
   type DownloadAndImportArtifactInput,
 } from './artifact-import.ts'
+
+export {
+  CLOUD_RELEASE_MANIFEST_V4,
+  BASELINE_CLOUD_RELEASE_MANIFEST_VERSIONS,
+  SUPPORTED_CLOUD_WORKFLOWS,
+  cloudWorkflowDescriptorSchema,
+  cloudPhaseCReadinessSchema,
+  isSupportedCloudWorkflow,
+  type CloudWorkflowDescriptor,
+  type CloudPhaseCReadinessSnapshot,
+} from './cloud-release.ts'
+
+export {
+  samePublishedConversation,
+  isPublishedTopicReset,
+  isPersonalRecallRequest,
+} from './published-conversation.ts'
+
+export {
+  CLOUD_CONVERSATIONS_DOMAIN_NAME,
+  CLOUD_CONVERSATIONS_SCHEMA_VERSION,
+  MAX_CONTINUATION_TURNS,
+  MAX_CONTINUATION_BYTES,
+  MAX_PERSONAL_RECALL_HITS,
+  cloudConversationChannelSchema,
+  cloudConversationTopicStateSchema,
+  cloudConversationTurnRecordSchema,
+  cloudConversationsDomainSpec,
+  encodeCloudConversationScopeKey,
+  CloudConversationStore,
+  type CloudConversationChannel,
+  type CloudConversationTopicState,
+  type CloudConversationTurnRecord,
+  type CloudConversationScope,
+  type TurnReauthorizationResult,
+  type CloudPersonalRecallHit,
+  type CloudPersonalRecallResult,
+  type CloudContinuationSelection,
+} from './cloud-conversation-store.ts'
+
+export {
+  CLOUD_CLARIFICATIONS_DOMAIN_NAME,
+  CLOUD_CLARIFICATIONS_SCHEMA_VERSION,
+  DEFAULT_CLOUD_CLARIFICATION_TTL_MS,
+  cloudClarificationOptionSchema,
+  cloudClarificationStateSchema,
+  cloudClarificationRecordSchema,
+  cloudClarificationsDomainSpec,
+  publicCloudClarificationViewSchema,
+  CloudClarificationStore,
+  type CloudClarificationOption,
+  type CloudClarificationState,
+  type CloudClarificationRecord,
+  type PublicCloudClarificationView,
+  type AcceptedCloudClarification,
+} from './cloud-clarification-store.ts'
+
+export type { ResidentAdminPhaseCHandlers } from './admin-tls.ts'

@@ -1295,7 +1295,10 @@ export class CloudDeploymentStore implements AdminControlHandler {
   private buildDeliveryPinRecord(
     deliveryKey: string,
     requestedGeneration?: number,
-    options?: { readonly requesterDmChatId?: string | undefined },
+    options?: {
+      readonly requesterDmChatId?: string | undefined
+      readonly taskId?: string | undefined
+    },
   ): PinnedDeliveryRecord {
     const active = this.currentActiveState()
     const targetSnapshot = this.resolveGenerationForAdmission(active, requestedGeneration)
@@ -1317,7 +1320,7 @@ export class CloudDeploymentStore implements AdminControlHandler {
         : 'project_members')
     return {
       deliveryKey,
-      taskId: deterministicPublishedTaskId(deliveryKey),
+      taskId: options?.taskId ?? deterministicPublishedTaskId(deliveryKey),
       tenantId: revision.tenantId,
       projectCode: revision.projectCode,
       revisionId: revision.revisionId,
@@ -1354,7 +1357,10 @@ export class CloudDeploymentStore implements AdminControlHandler {
   pinDeliveryForAdmission(
     deliveryKey: string,
     requestedGeneration?: number,
-    options?: { readonly requesterDmChatId?: string | undefined },
+    options?: {
+      readonly requesterDmChatId?: string | undefined
+      readonly taskId?: string | undefined
+    },
   ): Promise<PinnedDeliveryRecord> {
     return this.mutate(async () => {
       const existing = this.pinnedDeliveries.get(deliveryKey)

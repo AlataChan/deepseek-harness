@@ -47,11 +47,20 @@ import {
   TenantAttachmentStagingArea,
   inboundAttachmentLimitsSchema,
 } from './inbound-attachments.ts'
+import { UserQuestionError } from '@deepseek-ai/dsh-user-questions'
 import {
   CloudArtifactStore,
   artifactKindSchema,
   cloudArtifactsDomainSpec,
 } from './cloud-artifact-store.ts'
+import {
+  CloudConversationStore,
+  cloudConversationsDomainSpec,
+} from './cloud-conversation-store.ts'
+import {
+  CloudClarificationStore,
+  cloudClarificationsDomainSpec,
+} from './cloud-clarification-store.ts'
 import {
   CloudProjectPublicationService,
   cloudProjectPublicationsDomainSpec,
@@ -176,6 +185,8 @@ declare module '@deepseek-ai/cordis' {
     imCloudDeployment?: CloudDeploymentStore
     imCloudArtifacts?: CloudArtifactStore
     imCloudProjectPublication?: CloudProjectPublicationService
+    imCloudConversations?: CloudConversationStore
+    imCloudClarifications?: CloudClarificationStore
     imProjectPublicationSender?: ProjectPublicationOutboundSender
     imAdminTlsAddress?: { readonly host: string; readonly port: number }
   }
@@ -1508,6 +1519,56 @@ export async function apply(ctx: Context, rawConfig: RuntimePluginRawConfig): Pr
         },
       })
       registerPhaseBResidentTools(ctx, service, boundDeploymentStore, artifactStore)
+      const cloudConversationStore = new CloudConversationStore(await facility.open(cloudConversationsDomainSpec))
+      const cloudClarificationStore = new CloudClarificationStore(await facility.open(cloudClarificationsDomainSpec))
+      service.attachPhaseCConversationAndClarification({
+        conversationStore: cloudConversationStore,
+        clarificationStore: cloudClarificationStore,
+      })
+      ctx.effect(() => ctx.on('user-questions/request', async (request, next) => {
+        if (request.agent === undefined) return next()
+        const pinned = service.resolvePinnedSession(request.agent.session.id, request.agent.session.header.parentSession)
+        if (pinned === undefined) return next()
+        if (pinned.role === 'team-seat') {
+          throw new UserQuestionError('Team seat sessions cannot ask the requester directly', 'BAD_QUESTION')
+        }
+        const firstQuestion = request.questions[0]
+        if (!firstQuestion) {
+          throw new UserQuestionError('A follow-up question requires non-empty question text', 'BAD_QUESTION')
+        }
+        try {
+          await service.recordPublishedClarificationQuestion({
+            pinned,
+            sessionId: request.agent.session.id,
+            callId: request.wait?.callId ?? null,
+            questionText: firstQuestion.question,
+            options: firstQuestion.options?.map(opt => ({
+              label: opt.label,
+              ...(opt.description !== undefined ? { description: opt.description } : {}),
+            })),
+            ttlMs: config.clarificationTtlMs,
+          })
+        } catch (error) {
+          if (error instanceof TaskAdmissionError) {
+            throw new UserQuestionError(error.message, 'BAD_QUESTION')
+          }
+          throw error
+        }
+        throw new UserQuestionError('The follow-up question has been saved and is waiting for the authorized asker', 'ASK_TIMED_OUT')
+      }), 'IM published clarification ask_user_question handler')
+      ctx.effect(() => ctx.on('user-questions/timed-pending', (pending, next) => {
+        const pinned = service.resolvePinnedSession(pending.agent.session.id, pending.agent.session.header.parentSession)
+        if (pinned === undefined) return next()
+        const saved = cloudClarificationStore.findPendingForTurn({
+          deliveryKey: pinned.deliveryKey,
+          sessionId: pending.agent.session.id,
+          callId: pending.callId,
+        })
+        if (saved !== undefined) {
+          return Promise.resolve({ concludeTurn: true })
+        }
+        return next()
+      }), 'IM published clarification timed-pending conclusion')
       ctx.effect(() => installResidentWebAdapter(ctx, service, boundDeploymentStore, {
         hasStaticTaskAuthorityGrant: pinned => (
           tasks !== undefined
@@ -1590,11 +1651,37 @@ export async function apply(ctx: Context, rawConfig: RuntimePluginRawConfig): Pr
         maxMutationsPerWindow: adminConfig.maxMutationsPerWindow,
       }, deploymentStore, Date.now, new SharedEmployeeChat(
         await facility.open(sharedChatDomain), deploymentStore, () => ctx.get('llm'), adminConfig.sharedChat, workerAbort.signal,
-      ), projectPublication)
+      ), projectPublication, {
+        listClarifications: (device, filter) => {
+          const member = boundDeploymentStore.listActiveOrgMembers().find(m => m.memberId === device.memberId)
+          if (!member) return []
+          const personKeys: string[] = []
+          if (member.feishuPerson) personKeys.push(personKey(member.feishuPerson))
+          return cloudClarificationStore.listClarifications({
+            ...filter,
+            allowedProjects: member.authorizedProjects,
+            askerMemberId: member.memberId,
+            ...(personKeys.length > 0 ? { askerPersonKeys: personKeys } : {}),
+          })
+        },
+        answerClarification: (device, input) => {
+          const member = boundDeploymentStore.listActiveOrgMembers().find(m => m.memberId === device.memberId)
+          const personKeys: string[] = []
+          if (member?.feishuPerson) personKeys.push(personKey(member.feishuPerson))
+          return service.answerPublishedClarificationFromOrg({
+            clarificationId: input.clarificationId,
+            answerText: input.answerText,
+            memberId: device.memberId,
+            ...(personKeys.length > 0 ? { personKeys } : {}),
+          })
+        },
+      })
       const adminAddress = await adminTlsServer.listen()
       ctx.provide('imCloudDeployment', deploymentStore)
       ctx.provide('imCloudArtifacts', artifactStore)
       ctx.provide('imCloudProjectPublication', projectPublication)
+      ctx.provide('imCloudConversations', cloudConversationStore)
+      ctx.provide('imCloudClarifications', cloudClarificationStore)
       ctx.provide('imAdminTlsAddress', adminAddress)
     }
     if ((config.publication !== undefined && tasks !== undefined && teamExecution !== undefined) || deploymentStore !== undefined) {
