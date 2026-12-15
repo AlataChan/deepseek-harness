@@ -6601,9 +6601,16 @@ export class CloudDeploymentStore implements AdminControlHandler {
    * Return authenticated live capability readiness, active employee effective grants per audience,
    * current monotonic authorization sequence, and active capability disablements.
    *
+   * When `options.includeWorkflowDetails` is true (negotiated by manifest v4 clients), preserves
+   * `activeRevision.sourceKind === 'workflow'` and attaches `activeRevision.workflowTarget`. Older
+   * clients omitting the flag receive the strict Phase A wire fields unchanged.
+   *
+   * @param options - Optional negotiated wire projection flags.
    * @returns Versioned authenticated capability status payload.
    */
-  async getCapabilityStatus(): Promise<{
+  async getCapabilityStatus(options?: {
+    readonly includeWorkflowDetails?: boolean | undefined
+  }): Promise<{
     readonly version: 1
     readonly tenantId: string
     readonly authorizationSeq: number
@@ -6611,7 +6618,11 @@ export class CloudDeploymentStore implements AdminControlHandler {
     readonly activeRevision: {
       readonly revisionId: string
       readonly generation: number
-      readonly sourceKind: 'employee' | 'standing_team' | null
+      readonly sourceKind: 'employee' | 'standing_team' | 'workflow' | null
+      readonly workflowTarget?: {
+        readonly workflowId: string
+        readonly workflowVersion: string
+      } | null
       readonly targetId: string | null
       readonly targetName: string | null
       readonly approvedAtSeq: number | null
@@ -6635,6 +6646,7 @@ export class CloudDeploymentStore implements AdminControlHandler {
     }
     readonly disabledCapabilities: readonly CapabilityDisableState[]
   }> {
+    const includeWorkflowDetails = options?.includeWorkflowDetails === true
     const inventory = this.getInventory()
     const webReadiness = (await this.resolveWebReadiness()) ?? buildFallbackWebReadiness(inventory)
     const activeState = this.currentActiveState()
@@ -6671,6 +6683,12 @@ export class CloudDeploymentStore implements AdminControlHandler {
         restoreRequested: res.restoreRequestedCapabilities,
       }
     }
+    const sourceKind: 'employee' | 'standing_team' | 'workflow' | null = includeWorkflowDetails
+      ? (manifest?.sourceKind ?? null)
+      : (manifest?.sourceKind === 'employee' || manifest?.sourceKind === 'standing_team' ? manifest.sourceKind : null)
+    const workflowTarget = manifest?.dispatchTarget.kind === 'flow'
+      ? { workflowId: manifest.dispatchTarget.workflowId, workflowVersion: manifest.dispatchTarget.workflowVersion }
+      : null
     return {
       version: 1,
       tenantId: inventory.tenantId,
@@ -6679,9 +6697,8 @@ export class CloudDeploymentStore implements AdminControlHandler {
       activeRevision: {
         revisionId: activeState.activeRevisionId,
         generation: activeState.generation,
-        sourceKind: manifest?.sourceKind === 'employee' || manifest?.sourceKind === 'standing_team'
-          ? manifest.sourceKind
-          : null,
+        sourceKind,
+        ...(includeWorkflowDetails ? { workflowTarget } : {}),
         targetId: manifest?.target.id ?? null,
         targetName: manifest?.target.name ?? null,
         approvedAtSeq: activeRev.approvedAtSeq ?? null,

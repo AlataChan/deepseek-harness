@@ -113,6 +113,15 @@ const cloudAudienceEffectiveCapabilitiesClientSchema = z.object({
   restoreRequested: z.array(optionalWebCapabilityClientSchema),
 }).strict()
 
+/** Exact versioned declarative workflow target selected for a manifest v4 publication. */
+export const cloudWorkflowTargetInputSchema = z.object({
+  workflowId: z.string().trim().min(1).max(128),
+  workflowVersion: z.string().trim().min(1).max(64),
+}).strict()
+
+/** Exact versioned declarative workflow target reference. */
+export type CloudWorkflowTargetInput = z.infer<typeof cloudWorkflowTargetInputSchema>
+
 /** Authenticated live web readiness, active revision effective capabilities, and disablements. */
 export const cloudCapabilityStatusClientSchema = z.object({
   version: z.literal(1),
@@ -122,7 +131,8 @@ export const cloudCapabilityStatusClientSchema = z.object({
   activeRevision: z.object({
     revisionId: z.string().min(1),
     generation: z.number().int().nonnegative(),
-    sourceKind: z.enum(['employee', 'standing_team']).nullable(),
+    sourceKind: z.enum(['employee', 'standing_team', 'workflow']).nullable(),
+    workflowTarget: cloudWorkflowTargetInputSchema.nullable().optional(),
     targetId: z.string().min(1).nullable(),
     targetName: z.string().min(1).nullable(),
     approvedAtSeq: z.number().int().nonnegative().nullable(),
@@ -434,8 +444,9 @@ export type CloudReviewedFileEvidence = z.infer<typeof cloudReviewedFileEvidence
 
 /** Input accepted by `DesktopIm.preflightCloudRelease`, `validateCloudReleaseOnServer`, and `stageCloudRelease`. */
 export const cloudPreflightInputSchema = z.object({
-  sourceKind: z.enum(['employee', 'standing_team']),
+  sourceKind: z.enum(['employee', 'standing_team', 'workflow']),
   sourceId: z.string().trim().min(1).max(128),
+  workflowTarget: cloudWorkflowTargetInputSchema.optional(),
   workspaceDir: z.string().max(4096),
   selectedRelativePaths: z.array(z.string().min(1).max(512)).max(256),
   reviewedFiles: z.array(cloudReviewedFileEvidenceSchema).max(256).optional(),
@@ -891,9 +902,10 @@ export type CloudPendingEnrollmentClient = z.infer<typeof cloudPendingEnrollment
 
 /** Saved local publish draft preserved when a user initiates cloud publishing before joining an org. */
 export const cloudPublishDraftSchema = z.object({
-  sourceKind: z.enum(['employee', 'standing_team']),
+  sourceKind: z.enum(['employee', 'standing_team', 'workflow']),
   sourceId: z.string().trim().min(1).max(128),
   sourceName: z.string().trim().min(1).max(256),
+  workflowTarget: cloudWorkflowTargetInputSchema.optional(),
   workspaceDir: z.string().max(4096).optional(),
   selectedRelativePaths: z.array(z.string().min(1).max(512)).max(256).optional(),
   audienceScope: cloudAudienceScopeSchema.optional(),

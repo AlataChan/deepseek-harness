@@ -320,9 +320,14 @@ export function ResidentPublishPanel({ actions, localDingTalk, t }: {
   }, [actions, broker, hasV2OrgFlow])
 
   const refreshCapabilityStatus = useCallback(async () => {
-    if (!actions.getCapabilityStatus) return
-    const next = await actions.getCapabilityStatus().catch(() => null)
-    setCapabilityStatus(next)
+    if (actions.getCapabilityStatus) {
+      const next = await actions.getCapabilityStatus().catch(() => null)
+      setCapabilityStatus(next)
+    }
+    if (actions.getPhaseCReadiness) {
+      const readiness = await actions.getPhaseCReadiness().catch(() => null)
+      setPhaseCReadiness(readiness)
+    }
   }, [actions])
 
   useEffect(() => {
@@ -735,6 +740,7 @@ export function ResidentPublishPanel({ actions, localDingTalk, t }: {
           capabilities={orgStatus?.capabilities ?? status?.capabilities ?? null}
           orgStatus={orgStatus}
           capabilityStatus={capabilityStatus}
+          phaseCReadiness={phaseCReadiness}
           actions={actions.review}
           publishDirect={directTenant && directTenant === orgStatus?.tenantId ? actions.shared?.publish : undefined}
           onConnect={() => { setActiveTab('connect') }}

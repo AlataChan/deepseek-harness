@@ -144,6 +144,11 @@ export function CloudActiveCapabilitiesSection({
           {`${active.targetName ?? employeeId} (${active.revisionId} · #${active.generation})`}
         </p>
       )}
+      {!employeeId && active.sourceKind === 'workflow' && active.workflowTarget && (
+        <p className={css.monoMeta} data-testid="cloud-active-workflow-target">
+          {`${t('cloudActiveCapabilitiesWorkflowTarget')}: ${active.workflowTarget.workflowId}@${active.workflowTarget.workflowVersion} (${active.revisionId} · #${active.generation})`}
+        </p>
+      )}
       {effectiveEntries.length === 0 ? (
         <p className={css.hint}>{t('cloudActiveCapabilitiesNoActiveWeb')}</p>
       ) : (

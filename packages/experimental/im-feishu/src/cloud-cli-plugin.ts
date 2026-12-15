@@ -524,12 +524,13 @@ export async function runCloudCliCommand(
       const client = buildAdminClient(existingState)
       const probed = await client.probeCapabilities(SUPPORTED_CLOUD_PUBLISH_PROTOCOL_VERSIONS)
       const serverSupportsV3 = probed.capabilities.manifestVersions.includes(3)
+      const serverSupportsV4 = probed.capabilities.manifestVersions.includes(4)
 
       if (command === 'inspect') {
         const [webReadiness, orgStatus, capabilityStatus] = await Promise.all([
           client.probeWebReadiness(),
           client.getOrgStatus(deviceToken),
-          client.getCapabilityStatus(deviceToken),
+          client.getCapabilityStatus(deviceToken, serverSupportsV4 ? { includeWorkflowDetails: true } : undefined),
         ])
         return {
           exitCode: 0,
@@ -845,7 +846,7 @@ export async function runCloudCliCommand(
         : undefined
       const [orgStatus, capabilityStatus, inbox] = await Promise.all([
         client.getOrgStatus(deviceToken),
-        client.getCapabilityStatus(deviceToken),
+        client.getCapabilityStatus(deviceToken, serverSupportsV4 ? { includeWorkflowDetails: true } : undefined),
         client.listPublicationRequests(deviceToken, {
           ...(statusFilter !== undefined ? { status: statusFilter } : {}),
           ...(serverSupportsV3 ? { includeCapabilityDetails: true } : {}),

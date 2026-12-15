@@ -252,6 +252,7 @@ export function apply(ctx: Context): void {
     review: {
       pickDirectory,
       getCapabilityStatus,
+      getPhaseCReadiness,
       listWorkspaceFiles: async workspaceDir => workspaceReleaseFileListResultSchema.parse(
         await call('desktopIm/listWorkspaceReleaseFiles', { workspaceDir }),
       ),

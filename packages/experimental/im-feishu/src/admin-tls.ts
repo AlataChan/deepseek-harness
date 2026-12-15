@@ -199,6 +199,9 @@ const orgProjectPubReconcileBodySchema = z.object({
 }).strict()
 
 const emptyBodySchema = z.object({}).strict()
+const capabilityStatusBodySchema = z.object({
+  includeWorkflowDetails: z.boolean().optional(),
+}).strict()
 
 const enrollBodySchema = z.object({
   bootstrapSecret: z.string().min(1).max(512),
@@ -637,6 +640,7 @@ export class ResidentAdminTlsServer {
    * @param now - Optional deterministic clock for rate limits and tests.
    * @param sharedChat - Resident member conversation service.
    * @param projectPublication - Optional Phase B project publication and task/artifact download service.
+   * @param phaseC - Optional Phase C readiness, clarification, schedule, and DingTalk handlers.
    */
   constructor(
     rawConfig: ResidentAdminTlsRawConfig,
@@ -1234,11 +1238,14 @@ export class ResidentAdminTlsServer {
             return
           }
           case '/v1/org/capabilities/status': {
-            if (!emptyBodySchema.safeParse(parsedJson).success) {
-              sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'Capability status endpoint accepts an empty object' })
+            const parsed = capabilityStatusBodySchema.safeParse(parsedJson)
+            if (!parsed.success) {
+              sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'Invalid capability status request fields' })
               return
             }
-            sendJson(res, 200, await this.store.getCapabilityStatus())
+            sendJson(res, 200, await this.store.getCapabilityStatus({
+              includeWorkflowDetails: parsed.data.includeWorkflowDetails === true,
+            }))
             return
           }
           case '/v1/org/deployments/check-access': {
@@ -1658,11 +1665,14 @@ export class ResidentAdminTlsServer {
           return
         }
         case '/v1/admin/capabilities/status': {
-          if (!emptyBodySchema.safeParse(parsedJson).success) {
-            sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'Capability status endpoint accepts an empty object' })
+          const parsed = capabilityStatusBodySchema.safeParse(parsedJson)
+          if (!parsed.success) {
+            sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'Invalid capability status request fields' })
             return
           }
-          sendJson(res, 200, await this.store.getCapabilityStatus())
+          sendJson(res, 200, await this.store.getCapabilityStatus({
+            includeWorkflowDetails: parsed.data.includeWorkflowDetails === true,
+          }))
           return
         }
         case '/v1/admin/deployments/capabilities/disable': {

@@ -255,7 +255,11 @@ export const cloudCapabilityStatusResponseSchema = z.object({
   activeRevision: z.object({
     revisionId: z.string().min(1),
     generation: z.number().int().nonnegative(),
-    sourceKind: z.enum(['employee', 'standing_team']).nullable(),
+    sourceKind: z.enum(['employee', 'standing_team', 'workflow']).nullable(),
+    workflowTarget: z.object({
+      workflowId: z.string().min(1),
+      workflowVersion: z.string().min(1),
+    }).strict().nullable().optional(),
     targetId: z.string().min(1).nullable(),
     targetName: z.string().min(1).nullable(),
     approvedAtSeq: z.number().int().nonnegative().nullable(),
@@ -367,10 +371,15 @@ export class RemoteResidentAdminClient {
    * Returns `null` when speaking to an older Linux resident service (`HTTP 404`).
    *
    * @param deviceToken - Active enrolled device bearer token.
+   * @param options - Optional negotiated wire projection flags (only set `includeWorkflowDetails` for v4 servers).
    * @returns Parsed capability status payload, or `null` when unsupported.
    */
-  async getCapabilityStatus(deviceToken: string): Promise<CloudCapabilityStatusResponse | null> {
-    const response = await this.postJson('/v1/org/capabilities/status', {}, `Bearer ${deviceToken}`)
+  async getCapabilityStatus(
+    deviceToken: string,
+    options?: { readonly includeWorkflowDetails?: boolean | undefined },
+  ): Promise<CloudCapabilityStatusResponse | null> {
+    const body = options?.includeWorkflowDetails === true ? { includeWorkflowDetails: true } : {}
+    const response = await this.postJson('/v1/org/capabilities/status', body, `Bearer ${deviceToken}`)
     if (response.statusCode === 404) return null
     if (response.statusCode !== 200) {
       throw this.toError(response.statusCode, response.body, 'Reading organization capability status failed')
@@ -384,10 +393,15 @@ export class RemoteResidentAdminClient {
    * Returns `null` when speaking to an older Linux resident service (`HTTP 404`).
    *
    * @param adminToken - Active SSH-verified admin session token or tenant admin token.
+   * @param options - Optional negotiated wire projection flags (only set `includeWorkflowDetails` for v4 servers).
    * @returns Parsed capability status payload, or `null` when unsupported.
    */
-  async getAdminCapabilityStatus(adminToken: string): Promise<CloudCapabilityStatusResponse | null> {
-    const response = await this.postJson('/v1/admin/capabilities/status', {}, `Bearer ${adminToken}`)
+  async getAdminCapabilityStatus(
+    adminToken: string,
+    options?: { readonly includeWorkflowDetails?: boolean | undefined },
+  ): Promise<CloudCapabilityStatusResponse | null> {
+    const body = options?.includeWorkflowDetails === true ? { includeWorkflowDetails: true } : {}
+    const response = await this.postJson('/v1/admin/capabilities/status', body, `Bearer ${adminToken}`)
     if (response.statusCode === 404) return null
     if (response.statusCode !== 200) {
       throw this.toError(response.statusCode, response.body, 'Reading admin capability status failed')

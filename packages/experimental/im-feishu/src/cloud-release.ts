@@ -1834,6 +1834,8 @@ export interface DeriveCloudReleaseInput {
   readonly enableProjectMaterialTools?: boolean | undefined
   /** Optional live Linux web provider readiness snapshot used during preflight validation. */
   readonly webReadiness?: CloudWebReadinessSnapshot | undefined
+  /** Optional qualified declarative workflows advertised by the target Linux runtime. */
+  readonly supportedWorkflows?: readonly CloudWorkflowDescriptor[] | undefined
   /** Optional pre-verified immutable file payloads read prior to async network lookups. */
   readonly preVerifiedFiles?: ReadonlyMap<string, Buffer> | undefined
   readonly inventory: LinuxCapabilityInventory
@@ -2267,6 +2269,7 @@ export async function deriveCloudReleaseFromLocalAuthoring(
     inventory: input.inventory,
     stagedFiles: files,
     ...(input.webReadiness !== undefined ? { webReadiness: input.webReadiness } : {}),
+    ...(input.supportedWorkflows !== undefined ? { supportedWorkflows: input.supportedWorkflows } : {}),
     enforceTenantMatch: true,
     enforceProjectGrant: true,
     enforceProvisionedCredentialRefs: input.enforceProvisionedCredentialRefs ?? true,

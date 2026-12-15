@@ -14,6 +14,7 @@ import type {
   CloudAudienceScope,
   CloudCapabilityStatusClient,
   CloudOrgConnectionSummary,
+  CloudPhaseCReadinessClient,
   CloudPreflightInput,
   CloudPreflightResult,
   CloudPublicationRequestSubmitInput,
@@ -52,6 +53,7 @@ function isReviewedFilesMismatchError(error: unknown): boolean {
 export interface CloudReleaseReviewActions {
   pickDirectory(this: void): Promise<string | null>
   getCapabilityStatus?(this: void, signal?: AbortSignal): Promise<CloudCapabilityStatusClient | null>
+  getPhaseCReadiness?(this: void, signal?: AbortSignal): Promise<CloudPhaseCReadinessClient | null>
   listWorkspaceFiles(this: void, workspaceDir: string): Promise<WorkspaceReleaseFileListResult>
   preflight(this: void, input: CloudPreflightInput): Promise<CloudPreflightResult>
   validateOnServer(this: void, input: CloudPreflightInput): Promise<{
@@ -86,6 +88,7 @@ export function CloudReleaseReviewForm({
   capabilities,
   orgStatus,
   capabilityStatus: injectedCapabilityStatus,
+  phaseCReadiness: injectedPhaseCReadiness,
   actions,
   onSubmitted,
   publishDirect,
@@ -97,6 +100,7 @@ export function CloudReleaseReviewForm({
   capabilities: LinuxCapabilitiesSnapshot | null
   orgStatus: CloudOrgConnectionSummary | null
   capabilityStatus?: CloudCapabilityStatusClient | null | undefined
+  phaseCReadiness?: CloudPhaseCReadinessClient | null | undefined
   actions: CloudReleaseReviewActions
   onSubmitted?: (result: CloudPublicationRequestSubmitResult) => void
   publishDirect?: SharedEmployeeActions['publish'] | undefined
@@ -105,8 +109,14 @@ export function CloudReleaseReviewForm({
   t: Translation
 }) {
   const draft = employeeDetail ? null : orgStatus?.draft
-  const initialDraftKey = draft ? `${draft.sourceKind}:${draft.sourceId}` : ''
+  const initialDraftKey = draft
+    ? `${draft.sourceKind === 'workflow' ? 'employee' : draft.sourceKind}:${draft.sourceId}`
+    : ''
+  const initialWorkflowKey = draft?.sourceKind === 'workflow' && draft.workflowTarget
+    ? `${draft.workflowTarget.workflowId}@${draft.workflowTarget.workflowVersion}`
+    : ''
   const [selectedKey, setSelectedKey] = useState(initialDraftKey)
+  const [selectedWorkflowKey, setSelectedWorkflowKey] = useState(initialWorkflowKey)
   const [workspaceDir, setWorkspaceDir] = useState(draft?.workspaceDir ?? '')
   const [scannedWorkspaceDir, setScannedWorkspaceDir] = useState<string | null>(null)
   const [scannedFiles, setScannedFiles] = useState<readonly WorkspaceReleaseFileCandidate[]>([])
@@ -146,7 +156,10 @@ export function CloudReleaseReviewForm({
   const [restoreGroupSearch, setRestoreGroupSearch] = useState(false)
   const [restoreGroupFetch, setRestoreGroupFetch] = useState(false)
   const [fetchedCapabilityStatus, setFetchedCapabilityStatus] = useState<CloudCapabilityStatusClient | null>(null)
+  const [fetchedPhaseCReadiness, setFetchedPhaseCReadiness] = useState<CloudPhaseCReadinessClient | null>(null)
   const liveCapabilityStatus = injectedCapabilityStatus !== undefined ? injectedCapabilityStatus : fetchedCapabilityStatus
+  const livePhaseCReadiness = injectedPhaseCReadiness !== undefined ? injectedPhaseCReadiness : fetchedPhaseCReadiness
+  const supportsManifestV4 = Boolean(inventory?.manifestVersions.includes(4))
   useEffect(() => {
     if (selectedPaths.length === 0) {
       setGroupReadable(false)
@@ -163,6 +176,14 @@ export function CloudReleaseReviewForm({
       .catch(() => { if (!controller.signal.aborted) setFetchedCapabilityStatus(null) })
     return () => { controller.abort() }
   }, [actions, injectedCapabilityStatus, orgStatus?.connected, orgStatus?.tenantId])
+  useEffect(() => {
+    if (injectedPhaseCReadiness !== undefined || !orgStatus?.connected || !supportsManifestV4 || !actions.getPhaseCReadiness) return
+    const controller = new AbortController()
+    void actions.getPhaseCReadiness(controller.signal)
+      .then((next) => { if (!controller.signal.aborted) setFetchedPhaseCReadiness(next) })
+      .catch(() => { if (!controller.signal.aborted) setFetchedPhaseCReadiness(null) })
+    return () => { controller.abort() }
+  }, [actions, injectedPhaseCReadiness, orgStatus?.connected, orgStatus?.tenantId, supportsManifestV4])
 
   const [preflightResult, setPreflightResult] = useState<CloudPreflightResult | null>(null)
   const [linuxValidation, setLinuxValidation] = useState<CloudValidationReportClient | null>(null)
@@ -182,11 +203,16 @@ export function CloudReleaseReviewForm({
   // until the draft's exact workspace directory is freshly scanned and verified.
   useEffect(() => {
     if (!draft) return
-    const draftStamp = `${draft.sourceKind}:${draft.sourceId}:${draft.workspaceDir ?? ''}:${draft.savedAt}`
+    const draftStamp = `${draft.sourceKind}:${draft.sourceId}:${draft.workflowTarget?.workflowId ?? ''}@${draft.workflowTarget?.workflowVersion ?? ''}:${draft.workspaceDir ?? ''}:${draft.savedAt}`
     if (appliedDraftRef.current === draftStamp) return
     appliedDraftRef.current = draftStamp
     scanGenRef.current += 1
-    setSelectedKey(`${draft.sourceKind}:${draft.sourceId}`)
+    setSelectedKey(`${draft.sourceKind === 'workflow' ? 'employee' : draft.sourceKind}:${draft.sourceId}`)
+    setSelectedWorkflowKey(
+      draft.sourceKind === 'workflow' && draft.workflowTarget
+        ? `${draft.workflowTarget.workflowId}@${draft.workflowTarget.workflowVersion}`
+        : '',
+    )
     if (draft.audienceScope) {
       setAudienceScope(draft.audienceScope)
     }
@@ -329,16 +355,23 @@ export function CloudReleaseReviewForm({
 
   const supportsManifestV3 = Boolean(inventory?.manifestVersions.includes(3))
   const webReadiness = liveCapabilityStatus?.webReadiness ?? null
-  const searchReady = supportsManifestV3 && Boolean(webReadiness?.search.ready)
-  const fetchReady = supportsManifestV3 && Boolean(webReadiness?.fetch.ready)
-  const groupWebSupported = supportsManifestV3 && Boolean(webReadiness?.groupWebGrantsSupported)
   const isSingleEmployeeReview = !employeeDetail && selectedCandidate?.kind === 'employee'
+  const workflowsQualified = supportsManifestV4 && Boolean(livePhaseCReadiness?.workflows.qualified)
+  const supportedWorkflows = workflowsQualified ? (livePhaseCReadiness?.workflows.supportedWorkflows ?? []) : []
+  const selectedWorkflow = isSingleEmployeeReview
+    ? (supportedWorkflows.find(w => `${w.workflowId}@${w.workflowVersion}` === selectedWorkflowKey) ?? null)
+    : null
+  const requestedWorkflowUnsupported = isSingleEmployeeReview && selectedWorkflowKey !== '' && selectedWorkflow === null
+  const searchReady = supportsManifestV3 && selectedWorkflow === null && Boolean(webReadiness?.search.ready)
+  const fetchReady = supportsManifestV3 && selectedWorkflow === null && Boolean(webReadiness?.fetch.ready)
+  const groupWebSupported = supportsManifestV3 && selectedWorkflow === null && Boolean(webReadiness?.groupWebGrantsSupported)
   const employeeDisables = !employeeDetail && selectedCandidate?.kind === 'employee'
     ? (liveCapabilityStatus?.disabledCapabilities ?? []).filter(item => item.employeeId === selectedCandidate.id)
     : []
   const isDisabledFor = (cap: 'web_search' | 'web_fetch', aud: 'private' | 'group') =>
     employeeDisables.some(item => item.capability === cap && item.audience === aud)
-  const hasAnyWebGrant = isSingleEmployeeReview && (privateWebSearch || privateWebFetch || groupWebSearch || groupWebFetch)
+  const hasAnyWebGrant = isSingleEmployeeReview && selectedWorkflow === null
+    && (privateWebSearch || privateWebFetch || groupWebSearch || groupWebFetch)
 
   const buildWebGrantsPayload = (): CloudSeatWebGrantsClient | undefined => {
     if (!hasAnyWebGrant) return undefined
@@ -371,14 +404,18 @@ export function CloudReleaseReviewForm({
       ? (groupReadablePaths.length > 0 ? groupReadablePaths.filter(p => selectedPaths.includes(p)) : [...selectedPaths])
       : []
     const reviewedFiles = buildReviewedFiles()
-    const webGrants = direct ? undefined : buildWebGrantsPayload()
+    const isWorkflowRelease = !direct && selectedWorkflow !== null
+    const webGrants = direct || isWorkflowRelease ? undefined : buildWebGrantsPayload()
     const supportsProjectMaterialTools = Boolean(
       inventory?.installedTools.includes('project_material_search')
       && inventory.installedTools.includes('save_task_deliverable'),
     )
     return {
-      sourceKind: selectedCandidate.kind,
+      sourceKind: isWorkflowRelease ? 'workflow' : selectedCandidate.kind,
       sourceId: selectedCandidate.id,
+      ...(isWorkflowRelease
+        ? { workflowTarget: { workflowId: selectedWorkflow.workflowId, workflowVersion: selectedWorkflow.workflowVersion } }
+        : {}),
       workspaceDir: selectedPaths.length ? normalizedWorkspaceDir : '',
       selectedRelativePaths: [...selectedPaths],
       reviewedFiles,
@@ -495,6 +532,7 @@ export function CloudReleaseReviewForm({
   const canSubmit = Boolean(
     orgStatus?.connected
     && selectedCandidate
+    && !requestedWorkflowUnsupported
     && previewBound
     && resolvedRoute && (localOnlyDeps.length === 0 || stripLocalOnly)
     && projectCode.trim()
@@ -514,7 +552,14 @@ export function CloudReleaseReviewForm({
           <span>{t('cloudCandidateLabel')}</span>
           <select
             value={selectedKey}
-            onChange={(e) => { setSelectedKey(e.target.value); setApprovedRemoval(''); setOrgWideConfirmed(false); resetWebGrantState(); invalidateReviewChecks() }}
+            onChange={(e) => {
+              setSelectedKey(e.target.value)
+              setSelectedWorkflowKey('')
+              setApprovedRemoval('')
+              setOrgWideConfirmed(false)
+              resetWebGrantState()
+              invalidateReviewChecks()
+            }}
             disabled={busy || candidates.length === 0}
             data-testid="review-candidate-select"
           >
@@ -688,6 +733,55 @@ export function CloudReleaseReviewForm({
             />
             <span>{t('cloudStripLocalOnly')}</span>
           </label>
+        </div>
+      )}
+
+      {isSingleEmployeeReview && (
+        <div className={css.manualSection} data-testid="review-workflow-section">
+          <h4>{t('cloudReviewWorkflowSectionTitle')}</h4>
+          <p className={css.hint}>{t('cloudReviewWorkflowSectionHint')}</p>
+          {!supportsManifestV4 ? (
+            <div className={css.warningBox} role="note" data-testid="review-workflow-unsupported-server">
+              <span>{t('cloudReviewWorkflowUnsupportedServer')}</span>
+            </div>
+          ) : !workflowsQualified || supportedWorkflows.length === 0 ? (
+            <p className={css.hint} data-testid="review-workflow-unqualified-server">
+              {t('cloudReviewWorkflowUnqualifiedServer')}
+            </p>
+          ) : (
+            <label className={css.field}>
+              <span>{t('cloudReviewWorkflowSelectLabel')}</span>
+              <select
+                value={selectedWorkflowKey}
+                disabled={busy}
+                data-testid="review-workflow-select"
+                onChange={(e) => {
+                  const next = e.target.value
+                  setSelectedWorkflowKey(next)
+                  if (next !== '') resetWebGrantState()
+                  invalidateReviewChecks()
+                }}
+              >
+                <option value="">{t('cloudReviewWorkflowNoneOption')}</option>
+                {requestedWorkflowUnsupported && (
+                  <option value={selectedWorkflowKey} disabled>{selectedWorkflowKey}</option>
+                )}
+                {supportedWorkflows.map((wf) => {
+                  const wfKey = `${wf.workflowId}@${wf.workflowVersion}`
+                  return (
+                    <option key={wfKey} value={wfKey}>
+                      {`${wf.title} (${wfKey})`}
+                    </option>
+                  )
+                })}
+              </select>
+              {requestedWorkflowUnsupported && (
+                <div className={css.warningBox} role="note" data-testid="review-workflow-unqualified-server">
+                  <span>{t('cloudReviewWorkflowUnqualifiedServer')}</span>
+                </div>
+              )}
+            </label>
+          )}
         </div>
       )}
 
@@ -911,9 +1005,21 @@ export function CloudReleaseReviewForm({
           <span>{t('cloudReviewWebDirectBlocked')}</span>
         </div>
       )}
+      {publishDirect && selectedCandidate?.kind === 'employee' && (selectedWorkflow !== null || requestedWorkflowUnsupported) && (
+        <div className={css.warningBox} role="note" data-testid="review-workflow-direct-blocked">
+          <span>{t('cloudReviewWorkflowDirectBlocked')}</span>
+        </div>
+      )}
       <div className={css.actions}>
-        {publishDirect && selectedCandidate?.kind === 'employee' && <button type="button" data-testid="review-publish-everyone"
-          disabled={busy || scanning || !canSubmit || published || hasAnyWebGrant} onClick={() => void handleSubmit(true)}>
+        {publishDirect && selectedCandidate?.kind === 'employee' && <button
+          type="button"
+          data-testid="review-publish-everyone"
+          disabled={
+            busy || scanning || !canSubmit || published
+            || hasAnyWebGrant || selectedWorkflow !== null || requestedWorkflowUnsupported
+          }
+          onClick={() => void handleSubmit(true)}
+        >
           {t('sharedPublish')}
         </button>}
         {!employeeDetail && <button

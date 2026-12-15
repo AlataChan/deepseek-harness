@@ -37,6 +37,7 @@ import {
   type CloudReleaseManifest,
   type CloudReleaseValidationReport,
   type CloudWebReadinessSnapshot,
+  type CloudWorkflowDescriptor,
   type DerivedCloudRelease,
   type LinuxCapabilityInventory,
 } from '@deepseek-ai/dsh-experimental-im-feishu/desktop'
@@ -551,6 +552,13 @@ export class CloudPublishStore {
         indexReviewedFileEvidence(input.selectedRelativePaths, input.reviewedFiles)
       }
       const { derived } = await this.deriveFromLocalAuthoringLocked(input)
+      if (derived.manifest.manifestVersion >= 4 && this.state.lastCapabilities !== undefined && !this.supportsManifestV4()) {
+        throw new RemoteError(
+          'desktopIm/cloud-invalid-input',
+          'Linux resident service does not advertise manifest v4 declarative workflows; upgrade Linux before validating workflow releases',
+          {},
+        )
+      }
       if (input.reviewedFiles !== undefined) {
         verifyReviewedFilesAgainstDerivedPayload(input.selectedRelativePaths, input.reviewedFiles, derived)
       }
@@ -589,6 +597,13 @@ export class CloudPublishStore {
       }
       const { client, token } = await this.requireEnrolledClient()
       const { derived } = await this.deriveFromLocalAuthoringLocked(input)
+      if (derived.manifest.manifestVersion >= 4 && this.state.lastCapabilities !== undefined && !this.supportsManifestV4()) {
+        throw new RemoteError(
+          'desktopIm/cloud-invalid-input',
+          'Linux resident service does not advertise manifest v4 declarative workflows; upgrade Linux before staging workflow releases',
+          {},
+        )
+      }
       const filesToUpload = input.reviewedFiles !== undefined
         ? verifyReviewedFilesAgainstDerivedPayload(input.selectedRelativePaths, input.reviewedFiles, derived)
         : derived.files
@@ -1101,6 +1116,20 @@ export class CloudPublishStore {
         {},
       )
     }
+    if (input.sourceKind === 'workflow' && input.workflowTarget === undefined) {
+      throw new RemoteError(
+        'desktopIm/cloud-invalid-input',
+        'Declarative workflow releases require an exact workflowTarget (workflowId and workflowVersion)',
+        {},
+      )
+    }
+    if (input.sourceKind !== 'workflow' && input.workflowTarget !== undefined) {
+      throw new RemoteError(
+        'desktopIm/cloud-invalid-input',
+        'workflowTarget is only allowed when sourceKind is "workflow"',
+        {},
+      )
+    }
 
     // Read and verify reviewedFiles against on-disk regular-file bytes & SHA-256 digests BEFORE
     // issuing any outbound HTTPS capability-status or readiness request, and freeze the verified
@@ -1123,6 +1152,17 @@ export class CloudPublishStore {
       } else {
         const publicReadiness = await this.requireClient().probeWebReadiness().catch(() => null)
         if (publicReadiness !== null) liveWebReadiness = publicReadiness.webReadiness
+      }
+    }
+    let liveSupportedWorkflows: readonly CloudWorkflowDescriptor[] | undefined
+    if (input.sourceKind === 'workflow') {
+      if (liveInventory !== undefined && !liveInventory.manifestVersions.includes(4)) {
+        liveSupportedWorkflows = []
+      } else if (this.state.endpointUrl !== undefined && this.supportsManifestV4()) {
+        const readiness = await this.fetchLivePhaseCReadinessLocked().catch(() => null)
+        liveSupportedWorkflows = readiness !== null && readiness.workflows.qualified
+          ? readiness.workflows.supportedWorkflows
+          : []
       }
     }
     const inventory: LinuxCapabilityInventory = liveInventory ?? createLinuxCapabilityInventory({
@@ -1176,6 +1216,49 @@ export class CloudPublishStore {
         ...(input.enableProjectMaterialTools !== undefined ? { enableProjectMaterialTools: input.enableProjectMaterialTools } : {}),
         ...(liveWebReadiness !== undefined ? { webReadiness: liveWebReadiness } : {}),
         ...(liveDisabledCapabilities.length > 0 ? { disabledCapabilities: liveDisabledCapabilities } : {}),
+        ...(preVerifiedFiles !== undefined ? { preVerifiedFiles } : {}),
+        ...(input.seatOverrides !== undefined ? { seatOverrides: input.seatOverrides } : {}),
+        ...(normalizedAudience !== undefined ? { desiredAudience: normalizedAudience } : {}),
+        inventory,
+        enforceProvisionedCredentialRefs: liveInventory !== undefined,
+      })
+      return { derived, inventorySource }
+    }
+
+    if (input.sourceKind === 'workflow') {
+      const workflowTarget = input.workflowTarget
+      if (workflowTarget === undefined) {
+        throw new RemoteError(
+          'desktopIm/cloud-invalid-input',
+          'Declarative workflow releases require an exact workflowTarget (workflowId and workflowVersion)',
+          {},
+        )
+      }
+      const profile = await registry.getProfile(input.sourceId)
+      if (!profile || profile.deletedAt !== undefined || profile.archivedAt !== undefined) {
+        throw new RemoteError('desktopIm/cloud-candidate-not-found', `Authored employee '${input.sourceId}' is missing or archived`, {})
+      }
+      const derived = await deriveCloudReleaseFromLocalAuthoring({
+        source: {
+          kind: 'workflow',
+          workflowId: workflowTarget.workflowId,
+          workflowVersion: workflowTarget.workflowVersion,
+          profile,
+        },
+        tenantId: effectiveTenantId,
+        projectCode: input.projectCode,
+        ...(input.projectTitle !== undefined ? { projectTitle: input.projectTitle } : {}),
+        workspaceDir: workspaceCanonical,
+        ...(input.workspaceId !== undefined ? { workspaceId: input.workspaceId } : {}),
+        selectedRelativePaths: input.selectedRelativePaths,
+        ...(input.groupReadablePaths !== undefined ? { groupReadablePaths: input.groupReadablePaths } : {}),
+        guidelinesFile: input.guidelinesFile,
+        defaultModelRoute: input.defaultModelRoute,
+        defaultModelCredentialRef: input.defaultModelCredentialRef,
+        ...(input.extraRequiredSkills !== undefined ? { extraRequiredSkills: input.extraRequiredSkills } : {}),
+        ...(input.stripLocalOnlyCapabilities !== undefined ? { stripLocalOnlyCapabilities: input.stripLocalOnlyCapabilities } : {}),
+        ...(input.enableProjectMaterialTools !== undefined ? { enableProjectMaterialTools: input.enableProjectMaterialTools } : {}),
+        ...(liveSupportedWorkflows !== undefined ? { supportedWorkflows: liveSupportedWorkflows } : {}),
         ...(preVerifiedFiles !== undefined ? { preVerifiedFiles } : {}),
         ...(input.seatOverrides !== undefined ? { seatOverrides: input.seatOverrides } : {}),
         ...(normalizedAudience !== undefined ? { desiredAudience: normalizedAudience } : {}),
@@ -1706,6 +1789,12 @@ export class CloudPublishStore {
   savePublishDraft(rawDraft: CloudPublishDraft): Promise<CloudOrgConnectionSummary> {
     return this.mutate(async () => {
       const draft = cloudPublishDraftSchema.parse(rawDraft)
+      if (draft.sourceKind === 'workflow' && draft.workflowTarget === undefined) {
+        throw new RemoteError('desktopIm/cloud-invalid-input', 'Workflow draft requires workflowTarget', {})
+      }
+      if (draft.sourceKind !== 'workflow' && draft.workflowTarget !== undefined) {
+        throw new RemoteError('desktopIm/cloud-invalid-input', 'workflowTarget is only allowed on workflow drafts', {})
+      }
       this.state = { ...this.state, schemaVersion: 2, draft }
       await this.persist()
       return this.snapshotOrgConnectionLocked()
@@ -2531,18 +2620,41 @@ export class CloudPublishStore {
     return this.state.lastCapabilities?.manifestVersions.includes(3) === true
   }
 
-  private async fetchLiveCapabilityStatusLocked(): Promise<CloudCapabilityStatusClient | null> {
-    if (this.state.endpointUrl === undefined) return null
+  private supportsManifestV4(): boolean {
+    return this.state.lastCapabilities?.manifestVersions.includes(4) === true
+  }
+
+  private async fetchLivePhaseCReadinessLocked(): Promise<CloudPhaseCReadinessClient | null> {
+    if (this.state.endpointUrl === undefined || !this.supportsManifestV4()) return null
     const client = this.requireClient()
     if (this.state.orgMember !== undefined) {
       const deviceToken = await this.owner.getOrgDeviceToken?.()
       if (deviceToken !== undefined && deviceToken !== '') {
-        return this.callAdmin(() => client.getCapabilityStatus(deviceToken))
+        const readiness = await this.callAdmin(() => client.getOrgPhaseCReadiness(deviceToken))
+        return cloudPhaseCReadinessClientSchema.parse(readiness)
       }
     }
     const adminToken = await this.owner.getAdminToken()
     if (adminToken !== undefined && adminToken !== '') {
-      return this.callAdmin(() => client.getAdminCapabilityStatus(adminToken))
+      const readiness = await this.callAdmin(() => client.getAdminPhaseCReadiness(adminToken))
+      return cloudPhaseCReadinessClientSchema.parse(readiness)
+    }
+    return null
+  }
+
+  private async fetchLiveCapabilityStatusLocked(): Promise<CloudCapabilityStatusClient | null> {
+    if (this.state.endpointUrl === undefined) return null
+    const client = this.requireClient()
+    const options = this.supportsManifestV4() ? { includeWorkflowDetails: true } : undefined
+    if (this.state.orgMember !== undefined) {
+      const deviceToken = await this.owner.getOrgDeviceToken?.()
+      if (deviceToken !== undefined && deviceToken !== '') {
+        return this.callAdmin(() => client.getCapabilityStatus(deviceToken, options))
+      }
+    }
+    const adminToken = await this.owner.getAdminToken()
+    if (adminToken !== undefined && adminToken !== '') {
+      return this.callAdmin(() => client.getAdminCapabilityStatus(adminToken, options))
     }
     return null
   }
