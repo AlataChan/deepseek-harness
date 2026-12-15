@@ -1098,3 +1098,41 @@ export {
 } from './cloud-clarification-store.ts'
 
 export type { ResidentAdminPhaseCHandlers } from './admin-tls.ts'
+
+export {
+  CLOUD_SCHEDULES_DOMAIN_NAME,
+  CLOUD_SCHEDULES_SCHEMA_VERSION,
+  CLOUD_SCHEDULE_DISPATCHER_ID,
+  cloudScheduleRecipientSchema,
+  cloudScheduleStopConditionSchema,
+  cloudScheduleStateSchema,
+  cloudScheduleRecordSchema,
+  cloudScheduleExecutionStatusSchema,
+  cloudScheduleDeliveryStatusSchema,
+  cloudScheduleReceiptKindSchema,
+  cloudScheduleOccurrenceRecordSchema,
+  cloudSchedulesDomainSpec,
+  createCloudScheduleInputSchema,
+  updateCloudScheduleInputSchema,
+  reconcileCloudScheduleOccurrenceInputSchema,
+  CloudScheduleError,
+  encodeCloudScheduleOccurrenceKey,
+  CloudScheduleService,
+  type CloudScheduleRecipient,
+  type CloudScheduleStopCondition,
+  type CloudScheduleState,
+  type CloudScheduleRecord,
+  type CloudScheduleOccurrenceRecord,
+  type CreateCloudScheduleInput,
+  type UpdateCloudScheduleInput,
+  type ReconcileCloudScheduleOccurrenceInput,
+  type CloudScheduleErrorCode,
+  type CloudScheduleOutboundOutcome,
+  type CloudScheduleRuntimeHooks,
+} from './cloud-schedule-service.ts'
+
+export type {
+  IngressScheduledDeliveryCommand,
+  IngressScheduledDeliveryOutcome,
+  IngressScheduledDeliveryHooks,
+} from './ingress-route-state.ts'

@@ -220,6 +220,32 @@ export interface IngressProjectPublicationHooks {
   }) => Promise<{ readonly chatId: string; readonly openMessageId: string } | null>
 }
 
+/** Tenant-scoped scheduled outbound delivery command routed over local ingress IPC. */
+export interface IngressScheduledDeliveryCommand {
+  readonly tenantId: string
+  readonly channel: 'feishu' | 'dingtalk'
+  readonly appId: string
+  readonly enterpriseId: string
+  readonly destinationChatId: string
+  readonly destinationType: 'p2p' | 'group'
+  readonly recipientPersonKey: string
+  readonly idempotencyKey: string
+  readonly text: string
+}
+
+/** Outbound outcome reported by ingress for one scheduled delivery attempt. */
+export type IngressScheduledDeliveryOutcome =
+  | { readonly kind: 'sent'; readonly messageId: string }
+  | { readonly kind: 'platform_accepted'; readonly processQueryKey: string | null }
+  | { readonly kind: 'uncertain'; readonly error: string }
+  | { readonly kind: 'definite_failure'; readonly error: string }
+
+/** Ingress-owned Phase C scheduled delivery dispatch hooks (never exposes channel secrets to tenant runtime). */
+export interface IngressScheduledDeliveryHooks {
+  /** Dispatch one scheduled occurrence message via ingress-owned Feishu or qualified DingTalk proactive credentials. */
+  readonly dispatchScheduledDelivery: (command: IngressScheduledDeliveryCommand) => Promise<IngressScheduledDeliveryOutcome>
+}
+
 /**
  * Sole-writer ingress route store handling idempotent prepare/commit commands,
  * admission generation tagging, previous-generation retention for in-flight deliveries,
@@ -235,6 +261,7 @@ export class IngressDeploymentRouteStore implements IngressRouteCoordinator {
   private notificationHooks: IngressNotificationDeliveryHooks | undefined
   private dmBindingHooks: IngressDmBindingHooks | undefined
   private projectPublicationHooks: IngressProjectPublicationHooks | undefined
+  private scheduledDeliveryHooks: IngressScheduledDeliveryHooks | undefined
   private chain: Promise<unknown> = Promise.resolve()
 
   /**
@@ -295,6 +322,31 @@ export class IngressDeploymentRouteStore implements IngressRouteCoordinator {
    */
   setProjectPublicationHooks(hooks: IngressProjectPublicationHooks | undefined): void {
     this.projectPublicationHooks = hooks
+  }
+
+  /**
+   * Attach ingress-owned Phase C scheduled delivery outbound sender hooks.
+   *
+   * @param hooks - Channel-aware outbound scheduled delivery callback.
+   */
+  setScheduledDeliveryHooks(hooks: IngressScheduledDeliveryHooks | undefined): void {
+    this.scheduledDeliveryHooks = hooks
+  }
+
+  /**
+   * Dispatch one tenant-scoped scheduled delivery through ingress-owned channel credentials.
+   *
+   * @param command - Channel, bound destination, idempotency key, and rendered body.
+   * @returns Delivery outcome distinguishing Feishu message ID, DingTalk platform acceptance, uncertain, or definite failure.
+   */
+  async dispatchScheduledDelivery(command: IngressScheduledDeliveryCommand): Promise<IngressScheduledDeliveryOutcome> {
+    if (!this.scheduledDeliveryHooks) {
+      return {
+        kind: 'definite_failure',
+        error: 'Ingress scheduled outbound sender is not configured',
+      }
+    }
+    return this.scheduledDeliveryHooks.dispatchScheduledDelivery(command)
   }
 
   /**
@@ -1262,6 +1314,21 @@ const routeIpcRequestSchema = z.discriminatedUnion('type', [
       card: z.record(z.string(), z.unknown()),
     }).strict(),
   }).strict(),
+  z.object({
+    id: z.string().min(1),
+    type: z.literal('dispatch_scheduled_delivery'),
+    command: z.object({
+      tenantId: z.string().min(1),
+      channel: z.enum(['feishu', 'dingtalk']),
+      appId: z.string().min(1),
+      enterpriseId: z.string().min(1),
+      destinationChatId: z.string().min(1),
+      destinationType: z.enum(['p2p', 'group']),
+      recipientPersonKey: z.string().min(1),
+      idempotencyKey: z.string().min(1).max(128),
+      text: z.string().min(1).max(16_384),
+    }).strict(),
+  }).strict(),
 ])
 
 const routeIpcResponseSchema = z.discriminatedUnion('type', [
@@ -1363,6 +1430,16 @@ const routeIpcResponseSchema = z.discriminatedUnion('type', [
       chatId: z.string().min(1),
       openMessageId: z.string().min(1),
     }).strict().nullable(),
+  }).strict(),
+  z.object({
+    id: z.string().min(1),
+    type: z.literal('dispatch_scheduled_delivery_ack'),
+    outcome: z.discriminatedUnion('kind', [
+      z.object({ kind: z.literal('sent'), messageId: z.string().min(1) }).strict(),
+      z.object({ kind: z.literal('platform_accepted'), processQueryKey: z.string().min(1).nullable() }).strict(),
+      z.object({ kind: z.literal('uncertain'), error: z.string() }).strict(),
+      z.object({ kind: z.literal('definite_failure'), error: z.string() }).strict(),
+    ]),
   }).strict(),
   z.object({
     id: z.string().min(1),
@@ -1842,6 +1919,19 @@ export class IngressRouteIpcServer {
         })
         return
       }
+      if (frame.type === 'dispatch_scheduled_delivery') {
+        if (frame.command.tenantId !== this.expectedTenantId) {
+          writeFrame(socket, { id: frame.id, type: 'error', message: 'Tenant mismatch on dispatch_scheduled_delivery' })
+          return
+        }
+        const outcome = await this.store.dispatchScheduledDelivery(frame.command)
+        writeFrame(socket, {
+          id: frame.id,
+          type: 'dispatch_scheduled_delivery_ack',
+          outcome,
+        })
+        return
+      }
       const inspected = await this.store.inspectRequest(frame.requestId)
       writeFrame(socket, {
         id: frame.id,
@@ -2127,6 +2217,20 @@ export class IngressRouteIpcClient implements IngressRouteCoordinator {
       throw new IngressRouteIpcError('server_error', res.type === 'error' ? res.message : 'Unexpected send_project_pub_card response')
     }
     return res.sent
+  }
+
+  /**
+   * Dispatch a tenant-scoped scheduled outbound delivery through ingress-owned channel credentials.
+   *
+   * @param command - Channel, destination, recipient, idempotency key, and rendered message body.
+   * @returns Delivery outcome distinguishing message ID, platform acceptance, uncertain, or definite failure.
+   */
+  async dispatchScheduledDelivery(command: IngressScheduledDeliveryCommand): Promise<IngressScheduledDeliveryOutcome> {
+    const res = await this.roundTrip({ id: randomUUID(), type: 'dispatch_scheduled_delivery', command })
+    if (res.type !== 'dispatch_scheduled_delivery_ack') {
+      throw new IngressRouteIpcError('server_error', res.type === 'error' ? res.message : 'Unexpected dispatch_scheduled_delivery response')
+    }
+    return res.outcome
   }
 
   private async roundTrip(request: z.infer<typeof routeIpcRequestSchema>): Promise<z.infer<typeof routeIpcResponseSchema>> {

@@ -14,6 +14,7 @@ import { checkServerIdentity } from 'node:tls'
 import { z } from 'zod'
 import {
   capabilityDisableStateSchema,
+  cloudPhaseCReadinessSchema,
   cloudReleaseValidationReportSchema,
   cloudWebReadinessSnapshotSchema,
   linuxCapabilityInventorySchema,
@@ -22,6 +23,7 @@ import {
   SUPPORTED_CLOUD_PUBLISH_PROTOCOL_VERSIONS,
   type CapabilityAudience,
   type CloudAudiencePerson,
+  type CloudPhaseCReadinessSnapshot,
   type CloudReleaseManifest,
   type CloudReleaseValidationReport,
   type LinuxCapabilityInventory,
@@ -52,6 +54,16 @@ import {
   type CloudClarificationState,
   type PublicCloudClarificationView,
 } from './cloud-clarification-store.ts'
+import {
+  cloudScheduleOccurrenceRecordSchema,
+  cloudScheduleRecordSchema,
+  type CloudScheduleOccurrenceRecord,
+  type CloudScheduleRecord,
+  type CloudScheduleState,
+  type CreateCloudScheduleInput,
+  type ReconcileCloudScheduleOccurrenceInput,
+  type UpdateCloudScheduleInput,
+} from './cloud-schedule-service.ts'
 import {
   artifactKindSchema,
   publicArtifactVersionViewSchema,
@@ -1833,6 +1845,202 @@ export class RemoteResidentAdminClient {
       throw this.toError(response.statusCode, response.body, 'Reconciling project publication failed')
     }
     return z.object({ record: cloudProjectPublicationRecordSchema }).strict().parse(response.body)
+  }
+
+  /**
+   * Read the truthful Phase C capability readiness snapshot as an enrolled organization device.
+   *
+   * @param deviceToken - Enrolled organization device credential.
+   * @returns Verified Linux Phase C capability readiness snapshot.
+   */
+  async getOrgPhaseCReadiness(deviceToken: string): Promise<CloudPhaseCReadinessSnapshot> {
+    const response = await this.postJson('/v1/org/phase-c/capabilities', {}, `Bearer ${deviceToken}`)
+    if (response.statusCode !== 200) {
+      throw this.toError(response.statusCode, response.body, 'Reading Phase C capabilities failed')
+    }
+    return cloudPhaseCReadinessSchema.parse(response.body)
+  }
+
+  /**
+   * Read the truthful Phase C capability readiness snapshot using an administrator credential.
+   *
+   * @param adminCredential - SSH-verified admin session token or legacy admin token.
+   * @returns Verified Linux Phase C capability readiness snapshot.
+   */
+  async getAdminPhaseCReadiness(adminCredential: string): Promise<CloudPhaseCReadinessSnapshot> {
+    const response = await this.postJson('/v1/admin/phase-c/capabilities', {}, `Bearer ${adminCredential}`)
+    if (response.statusCode !== 200) {
+      throw this.toError(response.statusCode, response.body, 'Reading Phase C capabilities failed')
+    }
+    return cloudPhaseCReadinessSchema.parse(response.body)
+  }
+
+  /**
+   * List durable cloud schedules visible to the authenticated organization member.
+   *
+   * @param deviceToken - Enrolled organization device credential.
+   * @param filter - Optional project or lifecycle state filter.
+   * @returns Matching schedule records.
+   */
+  async listOrgSchedules(
+    deviceToken: string,
+    filter: {
+      readonly projectCode?: string | undefined
+      readonly state?: CloudScheduleState | undefined
+    } = {},
+  ): Promise<{ readonly schedules: readonly CloudScheduleRecord[] }> {
+    const response = await this.postJson('/v1/org/schedules/list', filter, `Bearer ${deviceToken}`)
+    if (response.statusCode !== 200) {
+      throw this.toError(response.statusCode, response.body, 'Listing schedules failed')
+    }
+    return z.object({ schedules: z.array(cloudScheduleRecordSchema) }).strict().parse(response.body)
+  }
+
+  /**
+   * Read one cloud schedule and its recent occurrence records.
+   *
+   * @param deviceToken - Enrolled organization device credential.
+   * @param scheduleRuleId - Schedule UUID.
+   * @returns Schedule record and ordered occurrence history.
+   */
+  async getOrgSchedule(
+    deviceToken: string,
+    scheduleRuleId: string,
+  ): Promise<{
+    readonly schedule: CloudScheduleRecord
+    readonly occurrences: readonly CloudScheduleOccurrenceRecord[]
+  }> {
+    const response = await this.postJson('/v1/org/schedules/get', { scheduleRuleId }, `Bearer ${deviceToken}`)
+    if (response.statusCode !== 200) {
+      throw this.toError(response.statusCode, response.body, 'Reading schedule detail failed')
+    }
+    return z.object({
+      schedule: cloudScheduleRecordSchema,
+      occurrences: z.array(cloudScheduleOccurrenceRecordSchema),
+    }).strict().parse(response.body)
+  }
+
+  /**
+   * List scheduled occurrence records visible to the authenticated organization member.
+   *
+   * @param deviceToken - Enrolled organization device credential.
+   * @param filter - Optional schedule, project, or delivery status filter.
+   * @returns Matching scheduled occurrences.
+   */
+  async listOrgScheduleOccurrences(
+    deviceToken: string,
+    filter: {
+      readonly scheduleRuleId?: string | undefined
+      readonly projectCode?: string | undefined
+      readonly deliveryStatus?: CloudScheduleOccurrenceRecord['deliveryStatus'] | undefined
+    } = {},
+  ): Promise<{ readonly occurrences: readonly CloudScheduleOccurrenceRecord[] }> {
+    const response = await this.postJson('/v1/org/schedules/occurrences/list', filter, `Bearer ${deviceToken}`)
+    if (response.statusCode !== 200) {
+      throw this.toError(response.statusCode, response.body, 'Listing schedule occurrences failed')
+    }
+    return z.object({ occurrences: z.array(cloudScheduleOccurrenceRecordSchema) }).strict().parse(response.body)
+  }
+
+  /**
+   * Create a new tenant-owned cloud schedule using an SSH-verified administrator session.
+   *
+   * @param adminSessionToken - SSH-verified administrator session token.
+   * @param input - Validated schedule definition, recipient, and stop conditions.
+   * @returns Persisted schedule record.
+   */
+  async createSchedule(
+    adminSessionToken: string,
+    input: CreateCloudScheduleInput,
+  ): Promise<{ readonly schedule: CloudScheduleRecord }> {
+    const response = await this.postJson('/v1/admin/schedules/create', input, `Bearer ${adminSessionToken}`)
+    if (response.statusCode !== 200) {
+      throw this.toError(response.statusCode, response.body, 'Creating schedule failed')
+    }
+    return z.object({ schedule: cloudScheduleRecordSchema }).strict().parse(response.body)
+  }
+
+  /**
+   * Modify an existing cloud schedule using an SSH-verified administrator session.
+   *
+   * @param adminSessionToken - SSH-verified administrator session token.
+   * @param input - Schedule UUID and fields to update.
+   * @returns Updated schedule record.
+   */
+  async updateSchedule(
+    adminSessionToken: string,
+    input: UpdateCloudScheduleInput,
+  ): Promise<{ readonly schedule: CloudScheduleRecord }> {
+    const response = await this.postJson('/v1/admin/schedules/update', input, `Bearer ${adminSessionToken}`)
+    if (response.statusCode !== 200) {
+      throw this.toError(response.statusCode, response.body, 'Updating schedule failed')
+    }
+    return z.object({ schedule: cloudScheduleRecordSchema }).strict().parse(response.body)
+  }
+
+  /**
+   * Permanently stop a cloud schedule using an SSH-verified administrator session.
+   *
+   * @param adminSessionToken - SSH-verified administrator session token.
+   * @param input - Schedule UUID and optional stop reason.
+   * @returns Stopped schedule record.
+   */
+  async stopSchedule(
+    adminSessionToken: string,
+    input: { readonly scheduleRuleId: string; readonly reason?: string | undefined },
+  ): Promise<{ readonly schedule: CloudScheduleRecord }> {
+    const response = await this.postJson('/v1/admin/schedules/stop', input, `Bearer ${adminSessionToken}`)
+    if (response.statusCode !== 200) {
+      throw this.toError(response.statusCode, response.body, 'Stopping schedule failed')
+    }
+    return z.object({ schedule: cloudScheduleRecordSchema }).strict().parse(response.body)
+  }
+
+  /**
+   * Manually trigger an active cloud schedule occurrence using an SSH-verified administrator session.
+   *
+   * @param adminSessionToken - SSH-verified administrator session token.
+   * @param input - Schedule UUID and optional deterministic occurrence ISO timestamp.
+   * @returns Persisted occurrence record after execution and delivery or hold.
+   */
+  async triggerSchedule(
+    adminSessionToken: string,
+    input: { readonly scheduleRuleId: string; readonly occurrenceAtOverride?: string | undefined },
+  ): Promise<{ readonly occurrence: CloudScheduleOccurrenceRecord }> {
+    const response = await this.postJson(
+      '/v1/admin/schedules/trigger',
+      input,
+      `Bearer ${adminSessionToken}`,
+      this.config.chatTimeoutMs,
+    )
+    if (response.statusCode !== 200) {
+      throw this.toError(response.statusCode, response.body, 'Triggering schedule failed')
+    }
+    return z.object({ occurrence: cloudScheduleOccurrenceRecordSchema }).strict().parse(response.body)
+  }
+
+  /**
+   * Reconcile an uncertain scheduled delivery (or independently confirm recipient receipt) using an admin session.
+   *
+   * @param adminSessionToken - SSH-verified administrator session token.
+   * @param input - Occurrence key, reconciliation action, and optional operator note.
+   * @returns Reconciled occurrence and refreshed schedule record.
+   */
+  async reconcileScheduleOccurrence(
+    adminSessionToken: string,
+    input: ReconcileCloudScheduleOccurrenceInput,
+  ): Promise<{
+    readonly occurrence: CloudScheduleOccurrenceRecord
+    readonly schedule: CloudScheduleRecord | null
+  }> {
+    const response = await this.postJson('/v1/admin/schedules/reconcile', input, `Bearer ${adminSessionToken}`)
+    if (response.statusCode !== 200) {
+      throw this.toError(response.statusCode, response.body, 'Reconciling scheduled delivery failed')
+    }
+    return z.object({
+      occurrence: cloudScheduleOccurrenceRecordSchema,
+      schedule: cloudScheduleRecordSchema.nullable(),
+    }).strict().parse(response.body)
   }
 
   /**

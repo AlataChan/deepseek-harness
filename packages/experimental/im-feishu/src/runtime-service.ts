@@ -48,6 +48,11 @@ import {
   type CloudClarificationRecord,
   type CloudClarificationStore,
 } from './cloud-clarification-store.ts'
+import type {
+  CloudScheduleOccurrenceRecord,
+  CloudScheduleRecord,
+  CloudScheduleService,
+} from './cloud-schedule-service.ts'
 import { sanitizeOutboundText } from './feishu-normalizer.ts'
 import type {
   TenantRuntimeIpcHandler, SubmitDeliveryRequest, SubmitDeliveryResponse,
@@ -303,6 +308,7 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
   private attachmentLimits: InboundAttachmentLimitsInput | undefined
   private cloudConversationStore: CloudConversationStore | undefined
   private cloudClarificationStore: CloudClarificationStore | undefined
+  private cloudScheduleService: CloudScheduleService | undefined
   private readonly publishedTurnContextByDelivery = new Map<string, {
     readonly scope: CloudConversationScope
     readonly topicEpoch: number
@@ -476,6 +482,270 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
   /** Read the attached Phase C clarification store when configured. */
   getCloudClarificationStore(): CloudClarificationStore | undefined {
     return this.cloudClarificationStore
+  }
+
+  /**
+   * Attach the Phase C tenant-owned lifecycle-managed cloud schedule service.
+   *
+   * @param scheduleService - Tenant-owned `CloudScheduleService`.
+   */
+  attachCloudScheduleService(scheduleService: CloudScheduleService | undefined): void {
+    this.cloudScheduleService = scheduleService
+  }
+
+  /** Read the attached Phase C cloud schedule service when configured. */
+  getCloudScheduleService(): CloudScheduleService | undefined {
+    return this.cloudScheduleService
+  }
+
+  /**
+   * Synchronize a scheduled occurrence's durable delivery settlement onto its matching task record
+   * in `CloudArtifactStore` so Desktop and CLI display consistent execution vs delivery status.
+   *
+   * @param occurrence - Settled or reconciled scheduled occurrence record.
+   */
+  async syncScheduledOccurrenceDeliveryToArtifact(occurrence: CloudScheduleOccurrenceRecord): Promise<void> {
+    if (!this.artifactStore || !occurrence.taskId) return
+    const mappedDeliveryStatus: 'pending' | 'sent' | 'unknown' | 'suppressed' = occurrence.deliveryStatus === 'sent'
+      || occurrence.deliveryStatus === 'platform_accepted'
+      ? 'sent'
+      : occurrence.deliveryStatus === 'uncertain'
+        ? 'unknown'
+        : occurrence.deliveryStatus === 'suppressed'
+          ? 'suppressed'
+          : 'pending'
+    await this.artifactStore.recordTaskDeliverySettlement(occurrence.deliveryKey, {
+      deliveryStatus: mappedDeliveryStatus,
+      deliveryMessageId: occurrence.sentMessageId,
+      deliveryReceiptKind: occurrence.deliveryReceiptKind,
+      recipientConfirmedAt: occurrence.recipientConfirmedAt,
+    })
+  }
+
+  /**
+   * Execute one scheduled occurrence against the currently authorized published revision
+   * (`agent`, `standing_team`, or versioned `flow`), pinning an isolated session and recording
+   * its task progress in `CloudArtifactStore` before outbound delivery runs.
+   *
+   * @param input - Schedule record, canonical occurrence/delivery keys, and verified revision/generation.
+   * @returns Executed task ID, session ID, and rendered reply text for outbound delivery.
+   */
+  async executePublishedScheduledRun(input: {
+    readonly schedule: CloudScheduleRecord
+    readonly occurrenceKey: string
+    readonly deliveryKey: string
+    readonly occurrenceAt: string
+    readonly revisionId: string
+    readonly generation: number
+  }): Promise<{
+    readonly taskId: string
+    readonly sessionId: string
+    readonly replyText: string
+  }> {
+    if (!this.cloudDeploymentStore) {
+      throw new TaskAdmissionError('insufficient-identity', 'Cloud deployment store is not configured')
+    }
+    const operatorId = this.config.operatorIds[0]
+    if (operatorId === undefined) {
+      throw new Error('Runtime operator allowlist is empty')
+    }
+    const revision = this.cloudDeploymentStore.getRevision(input.revisionId)
+    if (!revision || revision.revokedAt !== null) {
+      throw new TaskAdmissionError('revoked', `Published revision '${input.revisionId}' is revoked or missing`)
+    }
+    const boundGroupChatId = input.schedule.recipient.destinationType === 'group'
+      ? input.schedule.recipient.destinationChatId
+      : null
+    const syntheticPin: PinnedDeliveryRecord = {
+      deliveryKey: input.deliveryKey,
+      taskId: input.occurrenceKey,
+      tenantId: this.config.tenantId,
+      revisionId: revision.revisionId,
+      generation: input.generation,
+      projectCode: revision.projectCode,
+      snapshotVersion: revision.snapshotVersion,
+      snapshotPath: revision.snapshotPath,
+      groupReadable: revision.manifest?.desiredAudience.groupReadable ?? false,
+      boundGroupChatId,
+      requesterDmChatId: input.schedule.recipient.destinationType === 'p2p' ? input.schedule.recipient.destinationChatId : null,
+      pinnedAt: input.occurrenceAt,
+    }
+    const pinnedSpec = this.cloudDeploymentStore.resolvePinnedExecution(syntheticPin)
+    if (!pinnedSpec) {
+      throw new TaskAdmissionError('revoked', `Published revision '${input.revisionId}' cannot be resolved for scheduled run`)
+    }
+    const audience: 'private' | 'group' = input.schedule.recipient.destinationType === 'group' ? 'group' : 'private'
+    const readableSnapshotFiles = resolvePublishedReadableFiles(pinnedSpec, audience)
+    const isTeam = pinnedSpec.manifest.dispatchTarget.kind === 'standing_team'
+    const webReadiness = await this.cloudDeploymentStore.resolveWebReadiness()
+    const effectiveResolution = resolveEffectiveSeatCapabilities({
+      manifestVersion: pinnedSpec.manifest.manifestVersion,
+      sourceKind: pinnedSpec.manifest.sourceKind,
+      seat: pinnedSpec.leadSeat,
+      role: isTeam ? 'team-lead' : 'private',
+      audience,
+      ...(webReadiness !== undefined ? { availableOptionalTools: availableOptionalWebToolsFromReadiness(webReadiness) } : {}),
+      disabledCapabilities: this.cloudDeploymentStore.listDisabledCapabilities(pinnedSpec.manifest.target.id),
+      revisionApprovedAtSeq: pinnedSpec.revision.approvedAtSeq ?? null,
+      ...(webReadiness !== undefined ? { groupWebGrantsSupported: webReadiness.groupWebGrantsSupported } : {}),
+    })
+    const rawDraftPath = deterministicPublishedDraftPath(
+      this.cloudDeploymentStore.getPublishRoot(),
+      pinnedSpec.revisionId,
+      input.occurrenceKey,
+    )
+    await mkdir(rawDraftPath, { recursive: true, mode: 0o700 })
+    const draftPath = await realpath(rawDraftPath)
+    const identity: IngressDeliveryIdentity = {
+      provider: input.schedule.recipient.channel,
+      appId: input.schedule.recipient.appId,
+      tenantId: input.schedule.recipient.enterpriseId,
+      chatId: input.schedule.recipient.destinationChatId,
+      senderId: input.schedule.recipient.personKey,
+      eventId: input.occurrenceKey,
+    }
+    const reservedSessionId = deterministicPublishedSessionId(pinnedSpec.revisionId, input.occurrenceKey)
+    const leadExec: PinnedSessionExecution = {
+      deliveryKey: input.deliveryKey,
+      taskId: input.occurrenceKey,
+      employeeId: pinnedSpec.manifest.target.id,
+      actorId: input.schedule.recipient.personKey,
+      ownerMemberId: input.schedule.recipient.memberId,
+      revisionId: pinnedSpec.revisionId,
+      generation: input.generation,
+      projectCode: pinnedSpec.projectCode,
+      role: isTeam ? 'team-lead' : 'private',
+      seatId: pinnedSpec.leadSeat.seatId,
+      modelRoute: {
+        provider: pinnedSpec.leadSeat.modelRoute.provider,
+        model: pinnedSpec.leadSeat.modelRoute.model,
+        ...(pinnedSpec.leadSeat.modelRoute.reasoningEffort !== undefined
+          ? { reasoningEffort: pinnedSpec.leadSeat.modelRoute.reasoningEffort }
+          : {}),
+      },
+      allowedTools: effectiveResolution.effectiveTools,
+      snapshotVersion: pinnedSpec.snapshotVersion,
+      snapshotPath: pinnedSpec.snapshotPath,
+      draftPath,
+      readableSnapshotFiles,
+      audience,
+      audienceScope: pinnedSpec.audienceScope,
+      recipientPolicy: pinnedSpec.recipientPolicy,
+      dmMode: pinnedSpec.dmMode,
+      boundGroupChatId,
+      boundRouteId: null,
+      destination: input.schedule.recipient.destinationChatId,
+      identity,
+      approvers: pinnedSpec.approvers,
+      readers: pinnedSpec.readers,
+    }
+    if (this.artifactStore !== undefined) {
+      await this.artifactStore.recordTaskAdmitted({
+        taskId: input.occurrenceKey,
+        deliveryKey: input.deliveryKey,
+        tenantId: pinnedSpec.revision.tenantId,
+        projectCode: pinnedSpec.projectCode,
+        employeeId: pinnedSpec.manifest.target.id,
+        revisionId: pinnedSpec.revisionId,
+        generation: input.generation,
+        snapshotVersion: pinnedSpec.snapshotVersion,
+        title: `[定时] ${input.schedule.title}`,
+        ownerPersonKey: input.schedule.recipient.personKey,
+        ownerMemberId: input.schedule.recipient.memberId,
+        originAudience: audience,
+        boundGroupChatId,
+        recipientPolicy: pinnedSpec.recipientPolicy,
+        deliveryChannel: input.schedule.recipient.channel,
+      })
+    }
+    this.pinnedSessions.set(reservedSessionId, leadExec)
+    const agent = await this.agentProvider.getOrCreateAgent(
+      `cloud-schedule:${input.schedule.scheduleRuleId}:${input.occurrenceKey}`,
+      operatorId,
+      this.lifetime.signal,
+      reservedSessionId,
+      draftPath,
+      leadExec.modelRoute,
+    )
+    this.pinnedSessions.set(agent.session.id, leadExec)
+    if (pinnedSpec.manifest.dispatchTarget.kind === 'standing_team') {
+      const teamTarget = pinnedSpec.manifest.dispatchTarget
+      if (!isSupportedStandingTeamId(teamTarget.teamId)) {
+        throw new TaskAdmissionError(
+          'grant-mismatch',
+          `Unsupported standing team '${teamTarget.teamId}' (supported: ${SUPPORTED_STANDING_TEAM_IDS.join(', ')})`,
+        )
+      }
+      const hooks = this.teamHooks ?? this.standaloneTeamHooks
+      if (!hooks) {
+        throw new TaskAdmissionError(
+          'insufficient-identity',
+          'Standing team provisioner is not available for scheduled team revision',
+        )
+      }
+      const publishedSeats = [...pinnedSpec.seatMap.values()].map(seat => ({
+        name: seat.seatId,
+        provider: seat.modelRoute.provider,
+        model: seat.modelRoute.model,
+        ...(seat.prompt.trim() !== '' ? { prompt: seat.prompt } : {}),
+      }))
+      await hooks.spawnSeats(
+        agent.session.id,
+        publishedSeats,
+        (spawned) => {
+          this.registerPinnedSeatSession(agent.session.id, spawned.name, spawned.sessionId)
+          return Promise.resolve()
+        },
+        teamTarget.teamId,
+      )
+      await hooks.waitForRosterReady?.(agent.session.id, this.lifetime.signal)
+    }
+    const syntheticRequest: SubmitDeliveryRequest = {
+      id: input.occurrenceKey,
+      type: 'submit_delivery',
+      deliveryKey: input.deliveryKey,
+      requestId: input.occurrenceKey,
+      operatorId,
+      sessionId: agent.session.id,
+      prompt: input.schedule.prompt,
+      deploymentGeneration: input.generation,
+    }
+    const text = await buildPublishedPrompt(
+      pinnedSpec,
+      syntheticRequest,
+      draftPath,
+      audience,
+      readableSnapshotFiles,
+      [],
+      effectiveResolution.effectiveTools,
+      effectiveResolution.effectiveWebCapabilities,
+      false,
+    )
+    const receipt = await this.receiptStorage.recordAdmitting({
+      deliveryKey: input.deliveryKey,
+      sessionId: agent.session.id,
+      requestId: input.occurrenceKey,
+      operatorId,
+    })
+    this.activeAgents.set(input.deliveryKey, agent)
+    agent.followup(createUserMessage({
+      content: [{ type: 'text', text }],
+      source: createImPromptSource(brandString<SessionRequestId>(receipt.requestId)),
+    }))
+    const admitted = this.receiptStorage.markAdmitted(input.deliveryKey)
+    const completion = this.finishDelivery(input.deliveryKey, agent, admitted)
+    this.completions.set(input.deliveryKey, completion)
+    await admitted
+    await completion
+    const finalReceipt = this.receiptStorage.getReceipt(input.deliveryKey)
+    if (!finalReceipt || finalReceipt.status !== 'completed') {
+      throw new Error(finalReceipt?.error ?? 'Scheduled execution did not complete')
+    }
+    return {
+      taskId: input.occurrenceKey,
+      sessionId: agent.session.id,
+      replyText: finalReceipt.resultText ?? '已完成本次定时任务。',
+    }
   }
 
   /**

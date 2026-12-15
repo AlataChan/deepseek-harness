@@ -1,4 +1,5 @@
 /** Tool-free IM ingress process: durable admission, authenticated tenant IPC and platform replies. */
+import { createHash } from 'node:crypto'
 import { realpathSync } from 'node:fs'
 import { isAbsolute, join, resolve } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
@@ -769,6 +770,71 @@ export async function apply(ctx: Context, rawConfig: IngressPluginRawConfig,
         },
       })
     }
+    deploymentRouteStore.setScheduledDeliveryHooks({
+      dispatchScheduledDelivery: async (command) => {
+        if (command.channel === 'feishu') {
+          if (!notificationSender) {
+            return { kind: 'definite_failure', error: 'Feishu outbound sender is not configured on ingress' }
+          }
+          if (configuredFeishuAppId !== null && command.appId !== configuredFeishuAppId) {
+            return {
+              kind: 'definite_failure',
+              error: `Feishu appId '${command.appId}' does not match configured ingress application`,
+            }
+          }
+          if (command.destinationType === 'group') {
+            if (!isCloudGroupChat(command.appId, command.destinationChatId)) {
+              return {
+                kind: 'definite_failure',
+                error: `Group chat '${command.destinationChatId}' is not an active bound group route on ingress`,
+              }
+            }
+          } else {
+            const matchedBinding = storage.listBindings().find(row => (
+              row.provider === 'feishu'
+              && row.revokedAt === null
+              && row.verifiedChatType !== 'group'
+              && row.targetTenantId === command.tenantId
+              && row.appId === command.appId
+              && row.tenantId === command.enterpriseId
+              && row.chatId === command.destinationChatId
+              && !isCloudGroupChat(row.appId, row.chatId)
+              && !storage.hasObservedGroupChat(row.provider, row.appId, row.tenantId, row.chatId)
+            ))
+            if (!matchedBinding) {
+              return {
+                kind: 'definite_failure',
+                error: `Private DM '${command.destinationChatId}' is not an active verified Feishu binding on ingress`,
+              }
+            }
+          }
+          try {
+            const feishuUuid = createHash('sha256').update(command.idempotencyKey).digest('hex').slice(0, 36)
+            const sent = await notificationSender.sendTextMessage({
+              chatId: command.destinationChatId,
+              text: command.text,
+              uuid: feishuUuid,
+            })
+            return { kind: 'sent', messageId: sent.messageId }
+          } catch (error) {
+            if (error instanceof FeishuAmbiguousTimeoutError) {
+              return { kind: 'uncertain', error: error.message }
+            }
+            if (error instanceof FeishuOutboundError) {
+              return { kind: 'definite_failure', error: error.message }
+            }
+            return {
+              kind: 'uncertain',
+              error: error instanceof Error ? error.message : 'Ambiguous Feishu scheduled delivery failure',
+            }
+          }
+        }
+        return {
+          kind: 'definite_failure',
+          error: 'DingTalk proactive delivery is not qualified or configured on ingress',
+        }
+      },
+    })
     if (config.publication || (feishuChannel !== undefined && routeCoordinatedTenants.length > 0)) {
       if (!feishuChannel) throw new Error('Stage 3 publication requires the Feishu channel')
       const channel = feishuChannel

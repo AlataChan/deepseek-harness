@@ -62,6 +62,13 @@ import {
   cloudClarificationsDomainSpec,
 } from './cloud-clarification-store.ts'
 import {
+  CLOUD_SCHEDULE_DISPATCHER_ID,
+  CloudScheduleError,
+  CloudScheduleService,
+  cloudSchedulesDomainSpec,
+  type CloudScheduleRuntimeHooks,
+} from './cloud-schedule-service.ts'
+import {
   CloudProjectPublicationService,
   cloudProjectPublicationsDomainSpec,
   type ProjectPublicationOutboundSender,
@@ -84,6 +91,8 @@ import {
   cloudSkillRequirementSchema,
   createLinuxCapabilityInventory,
   resolveEffectiveSeatCapabilities,
+  SUPPORTED_CLOUD_WORKFLOWS,
+  type CloudPhaseCReadinessSnapshot,
   type OptionalWebCapability,
 } from './cloud-release.ts'
 import {
@@ -187,6 +196,8 @@ declare module '@deepseek-ai/cordis' {
     imCloudProjectPublication?: CloudProjectPublicationService
     imCloudConversations?: CloudConversationStore
     imCloudClarifications?: CloudClarificationStore
+    imCloudSchedules?: CloudScheduleService
+    imCloudScheduleSender?: CloudScheduleRuntimeHooks['sendOutboundMessage']
     imProjectPublicationSender?: ProjectPublicationOutboundSender
     imAdminTlsAddress?: { readonly host: string; readonly port: number }
   }
@@ -445,6 +456,7 @@ export async function apply(ctx: Context, rawConfig: RuntimePluginRawConfig): Pr
   let notificationWorkerPromise: Promise<void> | undefined
   let runtime: TenantRuntimeService | undefined
   let scheduledController: ScheduledDispatchController | undefined
+  let cloudScheduleService: CloudScheduleService | undefined
   let provider: TenantAgentSessionProvider | undefined
   let approvals: TenantApprovalBroker | undefined
   let questions: TenantQuestionBroker | undefined
@@ -456,6 +468,7 @@ export async function apply(ctx: Context, rawConfig: RuntimePluginRawConfig): Pr
     closing = releaseAfterQuiescence(async () => {
       const drains: Promise<unknown>[] = []
       scheduledController?.detachOutboundSink()
+      cloudScheduleService?.close()
       if (approvals) drains.push(approvals.close())
       if (questions) drains.push(questions.close())
       if (roomTlsServer) drains.push(roomTlsServer.close())
@@ -1525,6 +1538,193 @@ export async function apply(ctx: Context, rawConfig: RuntimePluginRawConfig): Pr
         conversationStore: cloudConversationStore,
         clarificationStore: cloudClarificationStore,
       })
+      const mountedScheduleService = ctx.get('schedule')
+      cloudScheduleService = new CloudScheduleService(
+        await facility.open(cloudSchedulesDomainSpec),
+        mountedScheduleService,
+        {
+          tenantId: config.tenantId,
+          isProjectAuthorized: projectCode => authorizedProjects.includes(projectCode),
+          activeEmployeeId: () => boundDeploymentStore.currentActiveRevision()?.manifest?.target.id ?? null,
+          checkRecipientLiveAuthorization: (schedule) => {
+            const activeState = boundDeploymentStore.currentActiveState()
+            const activeRev = boundDeploymentStore.currentActiveRevision()
+            if (!activeRev || activeRev.revokedAt !== null || !activeRev.manifest) {
+              return { allowed: false, reason: 'No active non-revoked published revision is available for scheduled execution' }
+            }
+            if (activeRev.projectCode !== schedule.projectCode) {
+              return {
+                allowed: false,
+                reason: `Active revision belongs to project '${activeRev.projectCode}', not '${schedule.projectCode}'`,
+              }
+            }
+            if (activeRev.manifest.target.id !== schedule.employeeId) {
+              return {
+                allowed: false,
+                reason: `Scheduled employee '${schedule.employeeId}' is no longer the active published employee`,
+              }
+            }
+            if (schedule.recipient.memberId !== null) {
+              const activeMember = boundDeploymentStore.listActiveOrgMembers().find(
+                m => m.memberId === schedule.recipient.memberId && m.authorizedProjects.includes(schedule.projectCode),
+              )
+              if (!activeMember) {
+                return { allowed: false, reason: `Member '${schedule.recipient.memberId}' is no longer authorized on project '${schedule.projectCode}'` }
+              }
+            }
+            if (schedule.recipient.channel === 'feishu') {
+              if (schedule.recipient.destinationType === 'group') {
+                const activeGroup = boundDeploymentStore.listBoundGroupRoutes().find(route => (
+                  route.enabled
+                  && route.disabledAt === null
+                  && route.projectCode === schedule.projectCode
+                  && route.appId === schedule.recipient.appId
+                  && route.chatId === schedule.recipient.destinationChatId
+                ))
+                if (!activeGroup) {
+                  return { allowed: false, reason: `Bound Feishu group '${schedule.recipient.destinationChatId}' is no longer active` }
+                }
+                return { allowed: true, revisionId: activeRev.revisionId, generation: activeState.generation }
+              }
+              const allGrants = boundDeploymentStore.listFeishuParticipantGrants({ projectCode: schedule.projectCode })
+              const personGrants = allGrants.filter(grant => personKey(grant.person) === schedule.recipient.personKey)
+              const activeGrant = personGrants.find(grant => (
+                grant.status === 'active'
+                && grant.appId === schedule.recipient.appId
+                && grant.person.tenantId === schedule.recipient.enterpriseId
+                && grant.dmChatId === schedule.recipient.destinationChatId
+              ))
+              if (personGrants.length > 0 && !activeGrant) {
+                return { allowed: false, reason: 'Feishu participant grant for this scheduled recipient has been revoked' }
+              }
+              const activeMemberMatch = boundDeploymentStore.listActiveOrgMembers().some(member => (
+                member.authorizedProjects.includes(schedule.projectCode)
+                && member.feishuPerson !== null
+                && member.feishuPerson !== undefined
+                && personKey(member.feishuPerson) === schedule.recipient.personKey
+              ))
+              const staticMatch = tasks !== undefined
+                && tasks.route.projectCode === schedule.projectCode
+                && tasks.grantKeys().includes(schedule.recipient.personKey)
+              if (!activeGrant && !activeMemberMatch && !staticMatch) {
+                return { allowed: false, reason: 'Scheduled Feishu recipient has no active verified project grant' }
+              }
+              return { allowed: true, revisionId: activeRev.revisionId, generation: activeState.generation }
+            }
+            return { allowed: false, reason: 'DingTalk scheduled delivery requires an active verified DingTalk recipient grant' }
+          },
+          executeScheduledRun: input => service.executePublishedScheduledRun(input),
+          sendOutboundMessage: async ({ schedule, occurrence, text }) => {
+            const injectedSender = ctx.get('imCloudScheduleSender')
+            if (injectedSender !== undefined) {
+              return injectedSender({ schedule, occurrence, text })
+            }
+            if (ingressCoordinator !== undefined) {
+              try {
+                return await ingressCoordinator.dispatchScheduledDelivery({
+                  tenantId: config.tenantId,
+                  channel: schedule.recipient.channel,
+                  appId: schedule.recipient.appId,
+                  enterpriseId: schedule.recipient.enterpriseId,
+                  destinationChatId: schedule.recipient.destinationChatId,
+                  destinationType: schedule.recipient.destinationType,
+                  recipientPersonKey: schedule.recipient.personKey,
+                  idempotencyKey: occurrence.deliveryKey,
+                  text,
+                })
+              } catch (error) {
+                if (error instanceof IngressRouteIpcError && error.phase === 'before_send') {
+                  return { kind: 'definite_failure', error: error.message }
+                }
+                return {
+                  kind: 'uncertain',
+                  error: error instanceof Error ? error.message : 'Uncertain ingress scheduled delivery IPC failure',
+                }
+              }
+            }
+            return { kind: 'definite_failure', error: 'No scheduled outbound sender or ingress route IPC is configured' }
+          },
+          onOccurrenceUpdated: occurrence => service.syncScheduledOccurrenceDeliveryToArtifact(occurrence),
+        },
+      )
+      await cloudScheduleService.reconcileStartup()
+      service.attachCloudScheduleService(cloudScheduleService)
+      const boundCloudSchedules = cloudScheduleService
+      const buildPhaseCReadiness = async (): Promise<CloudPhaseCReadinessSnapshot> => {
+        const { supportedStandingTeams } = resolveRegisteredCloudInventory(ctx, latestWebReadiness)
+        let listenerStatus: Awaited<ReturnType<IngressRouteIpcClient['inspectListenerStatus']>> | undefined
+        if (ingressCoordinator !== undefined) {
+          try {
+            listenerStatus = await ingressCoordinator.inspectListenerStatus(config.tenantId)
+          } catch {
+            listenerStatus = undefined
+          }
+        }
+        const activeState = boundDeploymentStore.currentActiveState()
+        const activeRev = boundDeploymentStore.currentActiveRevision()
+        const dispatchTarget = activeRev?.manifest?.dispatchTarget
+        const schedules = boundCloudSchedules.listSchedules()
+        const occurrences = boundCloudSchedules.listOccurrences()
+        const feishuConfigured = listenerStatus?.configuredAppId !== null && listenerStatus?.configuredAppId !== undefined
+        const feishuState = listenerStatus?.listenerState ?? 'unknown'
+        const dingTalkInfo = listenerStatus?.dingTalk
+        return {
+          version: 1,
+          tenantId: config.tenantId,
+          scheduling: {
+            mounted: boundCloudSchedules.isMounted(),
+            qualified: boundCloudSchedules.isQualified(),
+            dispatcherId: boundCloudSchedules.isQualified() ? CLOUD_SCHEDULE_DISPATCHER_ID : null,
+            activeScheduleCount: schedules.filter(item => item.state === 'active').length,
+            uncertainOccurrenceCount: occurrences.filter(item => item.deliveryStatus === 'uncertain').length,
+          },
+          standingTeams: {
+            provisionerMounted: isReservedProvisioner(ctx.get('agentTeams')),
+            toolsMounted: hasTeamToolSuite(ctx),
+            qualified: supportedStandingTeams.length > 0,
+            supportedTeams: [...supportedStandingTeams],
+          },
+          workflows: {
+            mounted: flowStore !== undefined,
+            qualified: flowStore !== undefined,
+            supportedWorkflows: flowStore !== undefined ? [...SUPPORTED_CLOUD_WORKFLOWS] : [],
+          },
+          channels: {
+            feishu: {
+              configured: feishuConfigured,
+              listenerState: feishuState,
+              textDmQualified: feishuConfigured && feishuState === 'active',
+              groupReplyQualified: feishuConfigured && feishuState === 'active',
+              proactiveDeliveryQualified: feishuConfigured && feishuState === 'active',
+              attachmentsQualified: feishuConfigured && feishuState === 'active',
+              approvalCardsQualified: feishuConfigured && feishuState === 'active',
+            },
+            dingtalk: {
+              configured: dingTalkInfo !== undefined,
+              clientId: dingTalkInfo?.clientId ?? null,
+              corpId: null,
+              listenerState: dingTalkInfo === undefined ? 'not_configured' : (dingTalkInfo.connected ? 'active' : 'stopped'),
+              textDmQualified: dingTalkInfo?.connected === true,
+              groupOriginalReplyQualified: false,
+              proactiveDeliveryQualified: false,
+              attachmentsStatus: 'pending_qualification',
+              approvalCardsStatus: 'desktop_fallback_only',
+              activeParticipantCount: 0,
+              boundGroupCount: 0,
+            },
+          },
+          activeTarget: {
+            revisionId: activeState.activeRevisionId,
+            generation: activeState.generation,
+            sourceKind: activeRev?.manifest?.sourceKind ?? null,
+            dispatchKind: dispatchTarget?.kind ?? null,
+            targetId: activeRev?.manifest?.target.id ?? null,
+            targetName: activeRev?.manifest?.target.name ?? null,
+            workflowId: dispatchTarget?.kind === 'flow' ? dispatchTarget.workflowId : null,
+            workflowVersion: dispatchTarget?.kind === 'flow' ? dispatchTarget.workflowVersion : null,
+          },
+        }
+      }
       ctx.effect(() => ctx.on('user-questions/request', async (request, next) => {
         if (request.agent === undefined) return next()
         const pinned = service.resolvePinnedSession(request.agent.session.id, request.agent.session.header.parentSession)
@@ -1675,6 +1875,61 @@ export async function apply(ctx: Context, rawConfig: RuntimePluginRawConfig): Pr
             ...(personKeys.length > 0 ? { personKeys } : {}),
           })
         },
+        getPhaseCReadiness: () => buildPhaseCReadiness(),
+        listSchedules: (device, filter) => {
+          const member = boundDeploymentStore.listActiveOrgMembers().find(m => m.memberId === device.memberId)
+          if (!member) return []
+          return boundCloudSchedules.listSchedules({
+            ...filter,
+            allowedProjects: member.authorizedProjects,
+          })
+        },
+        getSchedule: (device, scheduleRuleId) => {
+          const member = boundDeploymentStore.listActiveOrgMembers().find(m => m.memberId === device.memberId)
+          const found = boundCloudSchedules.getSchedule(scheduleRuleId)
+          if (!found || !member || !member.authorizedProjects.includes(found.schedule.projectCode)) {
+            throw new CloudScheduleError('SCHEDULE_NOT_FOUND', 404, `Schedule '${scheduleRuleId}' was not found`)
+          }
+          return found
+        },
+        listScheduleOccurrences: (device, filter) => {
+          const member = boundDeploymentStore.listActiveOrgMembers().find(m => m.memberId === device.memberId)
+          if (!member) return []
+          return boundCloudSchedules.listOccurrences({
+            ...filter,
+            allowedProjects: member.authorizedProjects,
+          })
+        },
+        createSchedule: (actor, input) => {
+          if (actor.authKind !== 'ssh_session') {
+            throw new CloudScheduleError('PROJECT_NOT_AUTHORIZED', 403, 'Creating schedules requires an SSH-verified admin session')
+          }
+          return boundCloudSchedules.createSchedule(input, actor.memberId ?? actor.tokenId)
+        },
+        updateSchedule: (actor, input) => {
+          if (actor.authKind !== 'ssh_session') {
+            throw new CloudScheduleError('PROJECT_NOT_AUTHORIZED', 403, 'Updating schedules requires an SSH-verified admin session')
+          }
+          return boundCloudSchedules.updateSchedule(input, actor.memberId ?? actor.tokenId)
+        },
+        stopSchedule: (actor, input) => {
+          if (actor.authKind !== 'ssh_session') {
+            throw new CloudScheduleError('PROJECT_NOT_AUTHORIZED', 403, 'Stopping schedules requires an SSH-verified admin session')
+          }
+          return boundCloudSchedules.stopSchedule(input.scheduleRuleId, actor.memberId ?? actor.tokenId, input.reason)
+        },
+        triggerSchedule: (actor, input) => {
+          if (actor.authKind !== 'ssh_session') {
+            throw new CloudScheduleError('PROJECT_NOT_AUTHORIZED', 403, 'Triggering schedules requires an SSH-verified admin session')
+          }
+          return boundCloudSchedules.triggerNow(input.scheduleRuleId, input.occurrenceAtOverride)
+        },
+        reconcileScheduleOccurrence: (actor, input) => {
+          if (actor.authKind !== 'ssh_session') {
+            throw new CloudScheduleError('PROJECT_NOT_AUTHORIZED', 403, 'Reconciling schedule deliveries requires an SSH-verified admin session')
+          }
+          return boundCloudSchedules.reconcileOccurrence(input, actor.memberId ?? actor.tokenId)
+        },
       })
       const adminAddress = await adminTlsServer.listen()
       ctx.provide('imCloudDeployment', deploymentStore)
@@ -1682,6 +1937,7 @@ export async function apply(ctx: Context, rawConfig: RuntimePluginRawConfig): Pr
       ctx.provide('imCloudProjectPublication', projectPublication)
       ctx.provide('imCloudConversations', cloudConversationStore)
       ctx.provide('imCloudClarifications', cloudClarificationStore)
+      ctx.provide('imCloudSchedules', boundCloudSchedules)
       ctx.provide('imAdminTlsAddress', adminAddress)
     }
     if ((config.publication !== undefined && tasks !== undefined && teamExecution !== undefined) || deploymentStore !== undefined) {

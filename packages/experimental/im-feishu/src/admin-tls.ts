@@ -23,6 +23,7 @@ import {
   detectForbiddenManifestFields,
   negotiateCloudPublishProtocol,
   optionalWebCapabilitySchema,
+  type CloudPhaseCReadinessSnapshot,
 } from './cloud-release.ts'
 import {
   CloudDeploymentError,
@@ -44,6 +45,20 @@ import {
   type CloudClarificationRecord,
   type CloudClarificationState,
 } from './cloud-clarification-store.ts'
+import {
+  CloudScheduleError,
+  cloudScheduleDeliveryStatusSchema,
+  cloudScheduleStateSchema,
+  createCloudScheduleInputSchema,
+  reconcileCloudScheduleOccurrenceInputSchema,
+  updateCloudScheduleInputSchema,
+  type CloudScheduleOccurrenceRecord,
+  type CloudScheduleRecord,
+  type CloudScheduleState,
+  type CreateCloudScheduleInput,
+  type ReconcileCloudScheduleOccurrenceInput,
+  type UpdateCloudScheduleInput,
+} from './cloud-schedule-service.ts'
 import {
   CloudProjectPublicationError,
   projectPublicationActionProofSchema,
@@ -392,8 +407,34 @@ const orgClarificationAnswerBodySchema = z.object({
   answerText: z.string().trim().min(1).max(4000),
 }).strict()
 
+const orgSchedulesListBodySchema = z.object({
+  projectCode: z.string().trim().min(1).max(128).optional(),
+  state: cloudScheduleStateSchema.optional(),
+}).strict()
+
+const orgScheduleGetBodySchema = z.object({
+  scheduleRuleId: z.uuid(),
+}).strict()
+
+const orgScheduleOccurrencesListBodySchema = z.object({
+  scheduleRuleId: z.uuid().optional(),
+  projectCode: z.string().trim().min(1).max(128).optional(),
+  deliveryStatus: cloudScheduleDeliveryStatusSchema.optional(),
+}).strict()
+
+const adminScheduleStopBodySchema = z.object({
+  scheduleRuleId: z.uuid(),
+  reason: z.string().trim().max(512).optional(),
+}).strict()
+
+const adminScheduleTriggerBodySchema = z.object({
+  scheduleRuleId: z.uuid(),
+  occurrenceAtOverride: z.iso.datetime().optional(),
+}).strict()
+
 /** Optional Phase C server hooks wired into `ResidentAdminTlsServer`. */
 export interface ResidentAdminPhaseCHandlers {
+  readonly getPhaseCReadiness?: () => Promise<CloudPhaseCReadinessSnapshot>
   readonly listClarifications?: (
     device: AuthenticatedOrgDevice,
     filter: {
@@ -413,6 +454,51 @@ export interface ResidentAdminPhaseCHandlers {
     readonly sessionId: string
     readonly executionStatus: 'admitted' | 'completed' | 'failed' | 'cancelled'
     readonly resultText: string | null
+  }>
+  readonly listSchedules?: (
+    device: AuthenticatedOrgDevice,
+    filter: {
+      readonly projectCode?: string | undefined
+      readonly state?: CloudScheduleState | undefined
+    },
+  ) => readonly CloudScheduleRecord[]
+  readonly getSchedule?: (
+    device: AuthenticatedOrgDevice,
+    scheduleRuleId: string,
+  ) => {
+    readonly schedule: CloudScheduleRecord
+    readonly occurrences: readonly CloudScheduleOccurrenceRecord[]
+  }
+  readonly listScheduleOccurrences?: (
+    device: AuthenticatedOrgDevice,
+    filter: {
+      readonly scheduleRuleId?: string | undefined
+      readonly projectCode?: string | undefined
+      readonly deliveryStatus?: CloudScheduleOccurrenceRecord['deliveryStatus'] | undefined
+    },
+  ) => readonly CloudScheduleOccurrenceRecord[]
+  readonly createSchedule?: (
+    actor: AuthenticatedAdmin,
+    input: CreateCloudScheduleInput,
+  ) => Promise<CloudScheduleRecord>
+  readonly updateSchedule?: (
+    actor: AuthenticatedAdmin,
+    input: UpdateCloudScheduleInput,
+  ) => Promise<CloudScheduleRecord>
+  readonly stopSchedule?: (
+    actor: AuthenticatedAdmin,
+    input: { readonly scheduleRuleId: string; readonly reason?: string | undefined },
+  ) => Promise<CloudScheduleRecord>
+  readonly triggerSchedule?: (
+    actor: AuthenticatedAdmin,
+    input: { readonly scheduleRuleId: string; readonly occurrenceAtOverride?: string | undefined },
+  ) => Promise<CloudScheduleOccurrenceRecord>
+  readonly reconcileScheduleOccurrence?: (
+    actor: AuthenticatedAdmin,
+    input: ReconcileCloudScheduleOccurrenceInput,
+  ) => Promise<{
+    readonly occurrence: CloudScheduleOccurrenceRecord
+    readonly schedule: CloudScheduleRecord | null
   }>
 }
 
@@ -825,6 +911,10 @@ export class ResidentAdminTlsServer {
         || pathname === '/v1/org/project-publications/dispatch'
         || pathname === '/v1/org/clarifications/list'
         || pathname === '/v1/org/clarifications/answer'
+        || pathname === '/v1/org/schedules/list'
+        || pathname === '/v1/org/schedules/get'
+        || pathname === '/v1/org/schedules/occurrences/list'
+        || pathname === '/v1/org/phase-c/capabilities'
       ) {
         const device = this.authenticateDeviceRequest(req)
         if (!this.consumeQuota(this.mutationTimestamps, this.config.mutationRateLimitWindowMs, this.config.maxMutationsPerWindow)) {
@@ -1204,6 +1294,57 @@ export class ResidentAdminTlsServer {
             sendJson(res, 200, result)
             return
           }
+          case '/v1/org/schedules/list': {
+            if (!this.phaseC?.listSchedules) {
+              sendJson(res, 503, { code: 'SCHEDULER_UNAVAILABLE', message: 'Cloud scheduler service is unavailable' })
+              return
+            }
+            const parsed = orgSchedulesListBodySchema.safeParse(parsedJson)
+            if (!parsed.success) {
+              sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'Invalid schedule list filter' })
+              return
+            }
+            sendJson(res, 200, { schedules: this.phaseC.listSchedules(device, parsed.data) })
+            return
+          }
+          case '/v1/org/schedules/get': {
+            if (!this.phaseC?.getSchedule) {
+              sendJson(res, 503, { code: 'SCHEDULER_UNAVAILABLE', message: 'Cloud scheduler service is unavailable' })
+              return
+            }
+            const parsed = orgScheduleGetBodySchema.safeParse(parsedJson)
+            if (!parsed.success) {
+              sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'Valid scheduleRuleId is required' })
+              return
+            }
+            sendJson(res, 200, this.phaseC.getSchedule(device, parsed.data.scheduleRuleId))
+            return
+          }
+          case '/v1/org/schedules/occurrences/list': {
+            if (!this.phaseC?.listScheduleOccurrences) {
+              sendJson(res, 503, { code: 'SCHEDULER_UNAVAILABLE', message: 'Cloud scheduler service is unavailable' })
+              return
+            }
+            const parsed = orgScheduleOccurrencesListBodySchema.safeParse(parsedJson)
+            if (!parsed.success) {
+              sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'Invalid schedule occurrences filter' })
+              return
+            }
+            sendJson(res, 200, { occurrences: this.phaseC.listScheduleOccurrences(device, parsed.data) })
+            return
+          }
+          case '/v1/org/phase-c/capabilities': {
+            if (!emptyBodySchema.safeParse(parsedJson).success) {
+              sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'Phase C capabilities endpoint accepts an empty object' })
+              return
+            }
+            if (!this.phaseC?.getPhaseCReadiness) {
+              sendJson(res, 503, { code: 'PHASE_C_UNAVAILABLE', message: 'Phase C readiness is unavailable' })
+              return
+            }
+            sendJson(res, 200, await this.phaseC.getPhaseCReadiness())
+            return
+          }
         }
       }
 
@@ -1511,6 +1652,88 @@ export class ResidentAdminTlsServer {
           sendJson(res, 200, revoked)
           return
         }
+        case '/v1/admin/phase-c/capabilities': {
+          if (!emptyBodySchema.safeParse(parsedJson).success) {
+            sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'Phase C capabilities endpoint accepts an empty object' })
+            return
+          }
+          if (!this.phaseC?.getPhaseCReadiness) {
+            sendJson(res, 503, { code: 'PHASE_C_UNAVAILABLE', message: 'Phase C readiness is unavailable' })
+            return
+          }
+          sendJson(res, 200, await this.phaseC.getPhaseCReadiness())
+          return
+        }
+        case '/v1/admin/schedules/create': {
+          if (!this.phaseC?.createSchedule) {
+            sendJson(res, 503, { code: 'SCHEDULER_UNAVAILABLE', message: 'Cloud scheduler service is unavailable' })
+            return
+          }
+          const parsed = createCloudScheduleInputSchema.safeParse(parsedJson)
+          if (!parsed.success) {
+            sendJson(res, 400, { code: 'INVALID_REQUEST', message: parsed.error.issues[0]?.message ?? 'Invalid schedule create request' })
+            return
+          }
+          const schedule = await this.phaseC.createSchedule(actor, parsed.data)
+          sendJson(res, 200, { schedule })
+          return
+        }
+        case '/v1/admin/schedules/update': {
+          if (!this.phaseC?.updateSchedule) {
+            sendJson(res, 503, { code: 'SCHEDULER_UNAVAILABLE', message: 'Cloud scheduler service is unavailable' })
+            return
+          }
+          const parsed = updateCloudScheduleInputSchema.safeParse(parsedJson)
+          if (!parsed.success) {
+            sendJson(res, 400, { code: 'INVALID_REQUEST', message: parsed.error.issues[0]?.message ?? 'Invalid schedule update request' })
+            return
+          }
+          const schedule = await this.phaseC.updateSchedule(actor, parsed.data)
+          sendJson(res, 200, { schedule })
+          return
+        }
+        case '/v1/admin/schedules/stop': {
+          if (!this.phaseC?.stopSchedule) {
+            sendJson(res, 503, { code: 'SCHEDULER_UNAVAILABLE', message: 'Cloud scheduler service is unavailable' })
+            return
+          }
+          const parsed = adminScheduleStopBodySchema.safeParse(parsedJson)
+          if (!parsed.success) {
+            sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'Valid scheduleRuleId is required' })
+            return
+          }
+          const schedule = await this.phaseC.stopSchedule(actor, parsed.data)
+          sendJson(res, 200, { schedule })
+          return
+        }
+        case '/v1/admin/schedules/trigger': {
+          if (!this.phaseC?.triggerSchedule) {
+            sendJson(res, 503, { code: 'SCHEDULER_UNAVAILABLE', message: 'Cloud scheduler service is unavailable' })
+            return
+          }
+          const parsed = adminScheduleTriggerBodySchema.safeParse(parsedJson)
+          if (!parsed.success) {
+            sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'Valid scheduleRuleId is required' })
+            return
+          }
+          const occurrence = await this.phaseC.triggerSchedule(actor, parsed.data)
+          sendJson(res, 200, { occurrence })
+          return
+        }
+        case '/v1/admin/schedules/reconcile': {
+          if (!this.phaseC?.reconcileScheduleOccurrence) {
+            sendJson(res, 503, { code: 'SCHEDULER_UNAVAILABLE', message: 'Cloud scheduler service is unavailable' })
+            return
+          }
+          const parsed = reconcileCloudScheduleOccurrenceInputSchema.safeParse(parsedJson)
+          if (!parsed.success) {
+            sendJson(res, 400, { code: 'INVALID_REQUEST', message: parsed.error.issues[0]?.message ?? 'Invalid reconciliation request' })
+            return
+          }
+          const result = await this.phaseC.reconcileScheduleOccurrence(actor, parsed.data)
+          sendJson(res, 200, result)
+          return
+        }
         default:
           sendJson(res, 404, { code: 'NOT_FOUND', message: 'Unknown administration operation' })
       }
@@ -1525,6 +1748,10 @@ export class ResidentAdminTlsServer {
           message: error.message,
           ...(error.record !== undefined ? { record: error.record } : {}),
         })
+        return
+      }
+      if (error instanceof CloudScheduleError) {
+        sendJson(res, error.statusCode, { code: error.code, message: error.message })
         return
       }
       if (error instanceof CloudArtifactError) {

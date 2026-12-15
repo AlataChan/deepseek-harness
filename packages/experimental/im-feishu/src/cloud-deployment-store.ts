@@ -789,6 +789,23 @@ export interface IngressRouteCoordinator {
     readonly tenantId: string
     readonly bindingKey: string
   }): Promise<{ readonly revoked: true }>
+  /** Dispatch a tenant-owned scheduled outbound delivery via ingress-owned credentials without exposing channel secrets. */
+  dispatchScheduledDelivery?(command: {
+    readonly tenantId: string
+    readonly channel: 'feishu' | 'dingtalk'
+    readonly appId: string
+    readonly enterpriseId: string
+    readonly destinationChatId: string
+    readonly destinationType: 'p2p' | 'group'
+    readonly recipientPersonKey: string
+    readonly idempotencyKey: string
+    readonly text: string
+  }): Promise<
+    | { readonly kind: 'sent'; readonly messageId: string }
+    | { readonly kind: 'platform_accepted'; readonly processQueryKey: string | null }
+    | { readonly kind: 'uncertain'; readonly error: string }
+    | { readonly kind: 'definite_failure'; readonly error: string }
+  >
 }
 
 /** Redacted public view of a group binding challenge (never includes secret code or hash). */

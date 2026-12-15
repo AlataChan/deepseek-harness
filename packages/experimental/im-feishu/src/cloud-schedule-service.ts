@@ -1,0 +1,1188 @@
+/**
+ * Tenant-owned lifecycle-managed cloud scheduler and uncertain-delivery reconciliation service
+ * for published cloud employees, standing teams, and workflows.
+ *
+ * Persists schedule create, update, stop, stop conditions, and per-occurrence idempotency/delivery
+ * records in a dedicated SQLite domain (`im_cloud_schedules`, schema v1), integrates with mounted
+ * `@deepseek-ai/dsh-schedule`, re-verifies live recipient/revision grants before execution and
+ * before outbound send, holds uncertain send losses without auto-replay, and distinguishes
+ * platform acceptance from verified recipient receipt.
+ *
+ * @module @deepseek-ai/dsh-experimental-im-feishu/cloud-schedule-service
+ */
+
+import { randomUUID } from 'node:crypto'
+import { z } from 'zod'
+import { defineDomain, domainTable, type Domain, type KvTable } from '@deepseek-ai/dsh-storage-domain'
+import { MessageId } from '@deepseek-ai/dsh-llm/brand'
+import { SessionId } from '@deepseek-ai/dsh-session'
+import {
+  ScheduleId,
+  type ScheduleOccurrenceDispatchContext,
+  type ScheduleOccurrenceDispatchResult,
+  type ScheduleService,
+  type ScheduleTiming,
+} from '@deepseek-ai/dsh-schedule'
+import { scheduledTimingSchema } from './scheduled-dispatch.ts'
+import { cloudConversationChannelSchema } from './cloud-conversation-store.ts'
+
+/** SQLite storage domain name for Phase C tenant-owned cloud schedules and occurrences. */
+export const CLOUD_SCHEDULES_DOMAIN_NAME = 'im_cloud_schedules'
+
+/** Monotonic schema version for `im_cloud_schedules`. */
+export const CLOUD_SCHEDULES_SCHEMA_VERSION = 1
+
+/** Dispatcher identifier registered with `@deepseek-ai/dsh-schedule` for published cloud schedules. */
+export const CLOUD_SCHEDULE_DISPATCHER_ID = 'im-cloud-published-scheduled'
+
+/** Validated recipient destination bound to one cloud schedule. */
+export const cloudScheduleRecipientSchema = z.object({
+  channel: cloudConversationChannelSchema,
+  appId: z.string().trim().min(1).max(256),
+  enterpriseId: z.string().trim().min(1).max(256),
+  personKey: z.string().trim().min(1).max(512),
+  memberId: z.string().trim().min(1).max(128).nullable().default(null),
+  destinationChatId: z.string().trim().min(1).max(256),
+  destinationType: z.enum(['p2p', 'group']).default('p2p'),
+}).strict()
+
+/** Bound schedule recipient. */
+export type CloudScheduleRecipient = z.infer<typeof cloudScheduleRecipientSchema>
+
+/** Declarative stop conditions evaluated before firing and after each run. */
+export const cloudScheduleStopConditionSchema = z.object({
+  maxRuns: z.number().int().positive().max(10_000).nullable().default(null),
+  endAt: z.iso.datetime().nullable().default(null),
+  stopOnFailure: z.boolean().default(false),
+}).strict()
+
+/** Declarative stop conditions for one cloud schedule. */
+export type CloudScheduleStopCondition = z.infer<typeof cloudScheduleStopConditionSchema>
+
+/** Lifecycle state of a tenant-owned cloud schedule. */
+export const cloudScheduleStateSchema = z.enum(['active', 'paused', 'stopped', 'completed'])
+
+/** One cloud schedule lifecycle state. */
+export type CloudScheduleState = z.infer<typeof cloudScheduleStateSchema>
+
+/** Durable cloud schedule definition stored in `im_cloud_schedules`. */
+export const cloudScheduleRecordSchema = z.object({
+  scheduleRuleId: z.uuid(),
+  scheduleServiceId: z.string().min(1).nullable(),
+  tenantId: z.string().min(1),
+  projectCode: z.string().min(1),
+  employeeId: z.string().min(1),
+  title: z.string().min(1).max(120),
+  prompt: z.string().min(1).max(8000),
+  timing: scheduledTimingSchema,
+  clientTimeZone: z.string().min(1).default('UTC'),
+  recipient: cloudScheduleRecipientSchema,
+  stopCondition: cloudScheduleStopConditionSchema,
+  state: cloudScheduleStateSchema,
+  runCount: z.number().int().nonnegative(),
+  consecutiveFailures: z.number().int().nonnegative(),
+  stopReason: z.string().max(512).nullable(),
+  createdByMemberId: z.string().min(1),
+  updatedByMemberId: z.string().min(1),
+  stoppedByMemberId: z.string().min(1).nullable(),
+  stoppedAt: z.iso.datetime().nullable(),
+  lastOccurrenceAt: z.iso.datetime().nullable(),
+  createdAt: z.iso.datetime(),
+  updatedAt: z.iso.datetime(),
+}).strict()
+
+/** Persisted cloud schedule record. */
+export type CloudScheduleRecord = z.infer<typeof cloudScheduleRecordSchema>
+
+/** Execution status of one scheduled occurrence (strictly separate from delivery status). */
+export const cloudScheduleExecutionStatusSchema = z.enum([
+  'admitted',
+  'completed',
+  'failed',
+  'skipped_stopped',
+])
+
+/** Outbound delivery status of one scheduled occurrence. */
+export const cloudScheduleDeliveryStatusSchema = z.enum([
+  'pending',
+  'sent',
+  'platform_accepted',
+  'uncertain',
+  'suppressed',
+  'failed',
+])
+
+/** Durable receipt evidence distinguishing platform acceptance from verified recipient receipt. */
+export const cloudScheduleReceiptKindSchema = z.enum([
+  'none',
+  'platform_message_id',
+  'platform_accepted',
+  'recipient_confirmed',
+])
+
+/** Durable occurrence record guaranteeing single delivery and holding uncertain sends without auto-replay. */
+export const cloudScheduleOccurrenceRecordSchema = z.object({
+  occurrenceKey: z.string().min(1),
+  scheduleRuleId: z.uuid(),
+  scheduleServiceId: z.string().min(1).nullable(),
+  tenantId: z.string().min(1),
+  projectCode: z.string().min(1),
+  employeeId: z.string().min(1),
+  occurrenceAt: z.string().min(1),
+  deliveryKey: z.string().min(1),
+  taskId: z.string().min(1).nullable(),
+  sessionId: z.string().min(1).nullable(),
+  revisionId: z.string().min(1).nullable(),
+  generation: z.number().int().nonnegative().nullable(),
+  executionStatus: cloudScheduleExecutionStatusSchema,
+  deliveryStatus: cloudScheduleDeliveryStatusSchema,
+  deliveryChannel: cloudConversationChannelSchema,
+  deliveryReceiptKind: cloudScheduleReceiptKindSchema,
+  sentMessageId: z.string().min(1).nullable(),
+  recipientConfirmedAt: z.iso.datetime().nullable(),
+  resultText: z.string().nullable(),
+  reason: z.string().max(1024).nullable(),
+  reconciliationAction: z.enum(['confirm_delivered', 'mark_failed', 'confirm_recipient_receipt']).nullable(),
+  reconciliationNote: z.string().max(512).nullable(),
+  reconciledByMemberId: z.string().min(1).nullable(),
+  reconciledAt: z.iso.datetime().nullable(),
+  createdAt: z.iso.datetime(),
+  updatedAt: z.iso.datetime(),
+}).strict()
+
+/** Persisted scheduled occurrence record. */
+export type CloudScheduleOccurrenceRecord = z.infer<typeof cloudScheduleOccurrenceRecordSchema>
+
+/** Versioned SQLite domain specification for `im_cloud_schedules`. */
+export const cloudSchedulesDomainSpec = defineDomain({
+  name: CLOUD_SCHEDULES_DOMAIN_NAME,
+  version: CLOUD_SCHEDULES_SCHEMA_VERSION,
+  tables: {
+    schedules: domainTable<string, CloudScheduleRecord>(cloudScheduleRecordSchema),
+    occurrences: domainTable<string, CloudScheduleOccurrenceRecord>(cloudScheduleOccurrenceRecordSchema),
+  },
+})
+
+/** Input schema for creating a tenant-owned cloud schedule. */
+export const createCloudScheduleInputSchema = z.object({
+  projectCode: z.string().trim().min(1).max(128),
+  employeeId: z.string().trim().min(1).max(128).optional(),
+  title: z.string().trim().min(1).max(120),
+  prompt: z.string().trim().min(1).max(8000),
+  timing: scheduledTimingSchema,
+  clientTimeZone: z.string().trim().min(1).max(128).default('UTC'),
+  recipient: cloudScheduleRecipientSchema,
+  stopCondition: cloudScheduleStopConditionSchema.default({ maxRuns: null, endAt: null, stopOnFailure: false }),
+}).strict()
+
+/** Input for creating a cloud schedule. */
+export type CreateCloudScheduleInput = z.input<typeof createCloudScheduleInputSchema>
+
+/** Input schema for modifying an existing cloud schedule. */
+export const updateCloudScheduleInputSchema = z.object({
+  scheduleRuleId: z.uuid(),
+  title: z.string().trim().min(1).max(120).optional(),
+  prompt: z.string().trim().min(1).max(8000).optional(),
+  timing: scheduledTimingSchema.optional(),
+  clientTimeZone: z.string().trim().min(1).max(128).optional(),
+  recipient: cloudScheduleRecipientSchema.optional(),
+  stopCondition: cloudScheduleStopConditionSchema.optional(),
+  state: z.enum(['active', 'paused']).optional(),
+}).strict()
+
+/** Input for updating a cloud schedule. */
+export type UpdateCloudScheduleInput = z.input<typeof updateCloudScheduleInputSchema>
+
+/** Input schema for reconciling an uncertain or platform-accepted occurrence. */
+export const reconcileCloudScheduleOccurrenceInputSchema = z.object({
+  occurrenceKey: z.string().trim().min(1).max(256),
+  action: z.enum(['confirm_delivered', 'mark_failed', 'confirm_recipient_receipt']),
+  note: z.string().trim().max(512).optional(),
+}).strict()
+
+/** Input for operator reconciliation of a scheduled occurrence. */
+export type ReconcileCloudScheduleOccurrenceInput = z.infer<typeof reconcileCloudScheduleOccurrenceInputSchema>
+
+/** Closed error codes raised by {@link CloudScheduleService}. */
+export type CloudScheduleErrorCode =
+  | 'SCHEDULER_UNAVAILABLE'
+  | 'SCHEDULE_NOT_FOUND'
+  | 'OCCURRENCE_NOT_FOUND'
+  | 'SCHEDULE_ALREADY_STOPPED'
+  | 'INVALID_RECONCILIATION_STATE'
+  | 'RECIPIENT_NOT_AUTHORIZED'
+  | 'PROJECT_NOT_AUTHORIZED'
+  | 'INVALID_SCHEDULE_INPUT'
+
+/** Typed error with HTTP status code raised by {@link CloudScheduleService}. */
+export class CloudScheduleError extends Error {
+  /**
+   * @param code - Closed schedule error code.
+   * @param statusCode - HTTP status code for TLS admin responses.
+   * @param message - Safe diagnostic message.
+   */
+  constructor(
+    readonly code: CloudScheduleErrorCode,
+    readonly statusCode: number,
+    message: string,
+  ) {
+    super(message)
+    this.name = 'CloudScheduleError'
+  }
+}
+
+/** Outbound send outcome distinguishing Feishu message ID, DingTalk platform acceptance, uncertain loss, and definite failure. */
+export type CloudScheduleOutboundOutcome =
+  | { readonly kind: 'sent'; readonly messageId: string }
+  | { readonly kind: 'platform_accepted'; readonly processQueryKey: string | null }
+  | { readonly kind: 'uncertain'; readonly error: string }
+  | { readonly kind: 'definite_failure'; readonly error: string }
+
+/** Live authorization, execution, and outbound delivery hooks injected by the resident runtime. */
+export interface CloudScheduleRuntimeHooks {
+  readonly tenantId: string
+  readonly isProjectAuthorized: (projectCode: string) => boolean
+  readonly activeEmployeeId: () => string | null
+  readonly checkRecipientLiveAuthorization: (
+    schedule: CloudScheduleRecord,
+  ) => { readonly allowed: true; readonly revisionId: string; readonly generation: number }
+    | { readonly allowed: false; readonly reason: string }
+  readonly executeScheduledRun: (input: {
+    readonly schedule: CloudScheduleRecord
+    readonly occurrenceKey: string
+    readonly deliveryKey: string
+    readonly occurrenceAt: string
+    readonly revisionId: string
+    readonly generation: number
+  }) => Promise<{
+    readonly taskId: string
+    readonly sessionId: string
+    readonly replyText: string
+  }>
+  readonly sendOutboundMessage: (input: {
+    readonly schedule: CloudScheduleRecord
+    readonly occurrence: CloudScheduleOccurrenceRecord
+    readonly text: string
+  }) => Promise<CloudScheduleOutboundOutcome>
+  readonly onOccurrenceUpdated?: ((occurrence: CloudScheduleOccurrenceRecord) => Promise<void> | void) | undefined
+}
+
+/**
+ * Compute the canonical idempotent occurrence key for one cloud schedule firing.
+ *
+ * @param scheduleRuleId - Durable schedule rule UUID.
+ * @param occurrenceAt - Canonical ISO timestamp of the firing.
+ * @param manual - Whether triggered manually rather than by timer.
+ * @returns Stable occurrence key preventing duplicate execution or delivery.
+ */
+export function encodeCloudScheduleOccurrenceKey(
+  scheduleRuleId: string,
+  occurrenceAt: string,
+  manual: boolean,
+): string {
+  return manual
+    ? `cloud-sched-manual:${scheduleRuleId}:${occurrenceAt}`
+    : `cloud-sched:${scheduleRuleId}:${occurrenceAt}`
+}
+
+function formatCloudScheduledBody(schedule: CloudScheduleRecord, occurrenceAt: string, replyText: string): string {
+  return [
+    `[定时任务] ${schedule.title}`,
+    `触发时间：${occurrenceAt}`,
+    '',
+    replyText,
+  ].join('\n')
+}
+
+/**
+ * Sole-writer lifecycle-managed cloud scheduler bound to `@deepseek-ai/dsh-schedule`.
+ */
+export class CloudScheduleService {
+  private readonly schedules: KvTable<string, CloudScheduleRecord>
+  private readonly occurrences: KvTable<string, CloudScheduleOccurrenceRecord>
+  private readonly ruleIdByServiceId = new Map<string, string>()
+  private readonly inFlight = new Map<string, Promise<ScheduleOccurrenceDispatchResult>>()
+  private unregisterDispatcher: (() => void) | undefined
+  private readonly now: () => Date
+
+  /**
+   * @param domain - Open `im_cloud_schedules` storage domain under the tenant writer lease.
+   * @param scheduleService - Mounted `@deepseek-ai/dsh-schedule` service (optional; when absent scheduling reports unqualified).
+   * @param hooks - Runtime authorization, execution, and outbound dispatch hooks.
+   * @param options - Optional deterministic clock for tests.
+   */
+  constructor(
+    domain: Domain<typeof cloudSchedulesDomainSpec>,
+    private readonly scheduleService: ScheduleService | undefined,
+    private readonly hooks: CloudScheduleRuntimeHooks,
+    options: { readonly now?: (() => Date) | undefined } = {},
+  ) {
+    this.schedules = domain.table('schedules')
+    this.occurrences = domain.table('occurrences')
+    this.now = options.now ?? (() => new Date())
+  }
+
+  /** Whether the underlying `@deepseek-ai/dsh-schedule` service is mounted and attached. */
+  isMounted(): boolean {
+    return this.scheduleService !== undefined
+  }
+
+  /** Whether the dispatcher is mounted and actively registered for occurrence execution. */
+  isQualified(): boolean {
+    return this.scheduleService !== undefined && this.unregisterDispatcher !== undefined
+  }
+
+  /**
+   * Register the occurrence dispatcher, reconcile all persisted schedules with `ScheduleService`,
+   * and settle any occurrence whose execution completed before a crash without duplicating execution
+   * or auto-replaying uncertain sends.
+   */
+  async reconcileStartup(): Promise<void> {
+    if (this.scheduleService === undefined) return
+    this.unregisterDispatcher?.()
+    this.unregisterDispatcher = this.scheduleService.registerOccurrenceDispatcher(
+      CLOUD_SCHEDULE_DISPATCHER_ID,
+      (context, signal) => this.handleOccurrence(context, signal),
+    )
+
+    const nowMs = this.now().getTime()
+    const nowIso = new Date(nowMs).toISOString()
+
+    for (const [, schedule] of this.schedules.entries()) {
+      let current = schedule
+      // Evaluate persisted stop conditions on startup so expired or exhausted schedules never fire after restart.
+      if (current.state === 'active') {
+        const stopReason = this.evaluateStopConditionReason(current, nowMs)
+        if (stopReason !== null) {
+          current = {
+            ...current,
+            state: 'completed',
+            stopReason,
+            stoppedAt: nowIso,
+            updatedAt: nowIso,
+          }
+          await this.schedules.put(current.scheduleRuleId, current)
+        }
+      }
+
+      if (current.scheduleServiceId !== null) {
+        const existing = await this.scheduleService.view({ id: ScheduleId(current.scheduleServiceId) })
+        if (!('code' in existing)) {
+          this.ruleIdByServiceId.set(current.scheduleServiceId, current.scheduleRuleId)
+          const shouldBeActive = current.state === 'active'
+          if ((existing.status === 'active') !== shouldBeActive) {
+            await this.scheduleService.edit({
+              id: ScheduleId(current.scheduleServiceId),
+              action: 'update',
+              patch: { active: shouldBeActive },
+            })
+          }
+          continue
+        }
+      }
+
+      if (current.state === 'active') {
+        const created = await this.scheduleService.create({
+          title: current.title,
+          prompt: current.prompt,
+          timing: current.timing,
+          target: { kind: 'new' },
+          dispatcherId: CLOUD_SCHEDULE_DISPATCHER_ID,
+        })
+        this.ruleIdByServiceId.set(created.id, current.scheduleRuleId)
+        await this.schedules.put(current.scheduleRuleId, {
+          ...current,
+          scheduleServiceId: created.id,
+          updatedAt: nowIso,
+        })
+      }
+    }
+
+    // Recover occurrences that finished execution right before crash without starting outbound delivery.
+    // Uncertain deliveries are NEVER auto-replayed.
+    for (const [, occurrence] of this.occurrences.entries()) {
+      if (occurrence.executionStatus === 'completed' && occurrence.deliveryStatus === 'pending') {
+        const schedule = this.schedules.get(occurrence.scheduleRuleId)
+        if (!schedule) continue
+        await this.deliverCompletedOccurrence(schedule, occurrence)
+      }
+    }
+  }
+
+  /** Detach the dispatcher cleanly on runtime teardown. */
+  close(): void {
+    this.unregisterDispatcher?.()
+    this.unregisterDispatcher = undefined
+  }
+
+  /**
+   * Create and persist a new tenant-owned cloud schedule bound to a recipient and stop conditions.
+   *
+   * @param rawInput - Unvalidated create request.
+   * @param actorMemberId - Authenticated administrator member ID.
+   * @returns Persisted schedule record.
+   */
+  async createSchedule(rawInput: CreateCloudScheduleInput, actorMemberId: string): Promise<CloudScheduleRecord> {
+    if (!this.scheduleService) {
+      throw new CloudScheduleError('SCHEDULER_UNAVAILABLE', 503, 'Scheduler service is not mounted on this Linux runtime')
+    }
+    const parsed = createCloudScheduleInputSchema.safeParse(rawInput)
+    if (!parsed.success) {
+      throw new CloudScheduleError('INVALID_SCHEDULE_INPUT', 400, parsed.error.issues[0]?.message ?? 'Invalid schedule input')
+    }
+    const input = parsed.data
+    if (!this.hooks.isProjectAuthorized(input.projectCode)) {
+      throw new CloudScheduleError('PROJECT_NOT_AUTHORIZED', 403, `Project '${input.projectCode}' is not authorized on this tenant`)
+    }
+    const employeeId = input.employeeId ?? this.hooks.activeEmployeeId()
+    if (!employeeId) {
+      throw new CloudScheduleError('INVALID_SCHEDULE_INPUT', 400, 'No active published employee is available for this schedule')
+    }
+    const nowIso = this.now().toISOString()
+    const scheduleRuleId = randomUUID()
+    const draft: CloudScheduleRecord = {
+      scheduleRuleId,
+      scheduleServiceId: null,
+      tenantId: this.hooks.tenantId,
+      projectCode: input.projectCode,
+      employeeId,
+      title: input.title,
+      prompt: input.prompt,
+      timing: input.timing,
+      clientTimeZone: input.clientTimeZone,
+      recipient: input.recipient,
+      stopCondition: input.stopCondition,
+      state: 'active',
+      runCount: 0,
+      consecutiveFailures: 0,
+      stopReason: null,
+      createdByMemberId: actorMemberId,
+      updatedByMemberId: actorMemberId,
+      stoppedByMemberId: null,
+      stoppedAt: null,
+      lastOccurrenceAt: null,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    }
+    const auth = this.hooks.checkRecipientLiveAuthorization(draft)
+    if (!auth.allowed) {
+      throw new CloudScheduleError('RECIPIENT_NOT_AUTHORIZED', 403, auth.reason)
+    }
+    const created = await this.scheduleService.create({
+      title: draft.title,
+      prompt: draft.prompt,
+      timing: draft.timing,
+      target: { kind: 'new' },
+      dispatcherId: CLOUD_SCHEDULE_DISPATCHER_ID,
+    })
+    const record: CloudScheduleRecord = {
+      ...draft,
+      scheduleServiceId: created.id,
+    }
+    this.ruleIdByServiceId.set(created.id, record.scheduleRuleId)
+    await this.schedules.put(record.scheduleRuleId, record)
+    return record
+  }
+
+  /**
+   * Modify an existing cloud schedule's timing, prompt, recipient, stop conditions, or active/paused state.
+   * Stopped or completed schedules cannot be silently reactivated through update.
+   *
+   * @param rawInput - Unvalidated update request.
+   * @param actorMemberId - Authenticated administrator member ID.
+   * @returns Updated durable schedule record.
+   */
+  async updateSchedule(rawInput: UpdateCloudScheduleInput, actorMemberId: string): Promise<CloudScheduleRecord> {
+    if (!this.scheduleService) {
+      throw new CloudScheduleError('SCHEDULER_UNAVAILABLE', 503, 'Scheduler service is not mounted on this Linux runtime')
+    }
+    const parsed = updateCloudScheduleInputSchema.safeParse(rawInput)
+    if (!parsed.success) {
+      throw new CloudScheduleError('INVALID_SCHEDULE_INPUT', 400, parsed.error.issues[0]?.message ?? 'Invalid schedule update')
+    }
+    const input = parsed.data
+    const existing = this.schedules.get(input.scheduleRuleId)
+    if (!existing) {
+      throw new CloudScheduleError('SCHEDULE_NOT_FOUND', 404, `Schedule '${input.scheduleRuleId}' was not found`)
+    }
+    if (existing.state === 'stopped' || existing.state === 'completed') {
+      throw new CloudScheduleError('SCHEDULE_ALREADY_STOPPED', 409, `Schedule '${existing.scheduleRuleId}' is already ${existing.state}`)
+    }
+    const nowIso = this.now().toISOString()
+    const next: CloudScheduleRecord = {
+      ...existing,
+      title: input.title ?? existing.title,
+      prompt: input.prompt ?? existing.prompt,
+      timing: input.timing ?? existing.timing,
+      clientTimeZone: input.clientTimeZone ?? existing.clientTimeZone,
+      recipient: input.recipient ?? existing.recipient,
+      stopCondition: input.stopCondition ?? existing.stopCondition,
+      state: input.state ?? existing.state,
+      updatedByMemberId: actorMemberId,
+      updatedAt: nowIso,
+    }
+    if (next.state === 'active') {
+      const auth = this.hooks.checkRecipientLiveAuthorization(next)
+      if (!auth.allowed) {
+        throw new CloudScheduleError('RECIPIENT_NOT_AUTHORIZED', 403, auth.reason)
+      }
+    }
+    if (existing.scheduleServiceId !== null) {
+      await this.scheduleService.edit({
+        id: ScheduleId(existing.scheduleServiceId),
+        action: 'update',
+        patch: {
+          title: next.title,
+          prompt: next.prompt,
+          timing: next.timing,
+          active: next.state === 'active',
+        },
+      })
+    }
+    await this.schedules.put(next.scheduleRuleId, next)
+    return next
+  }
+
+  /**
+   * Permanently stop a cloud schedule, persisting the stop state before deactivating `ScheduleService`
+   * so no further executions or deliveries occur even after a restart.
+   *
+   * @param scheduleRuleId - Schedule UUID.
+   * @param actorMemberId - Authenticated administrator member ID.
+   * @param reason - Optional stop reason recorded in tenant state.
+   * @returns Updated stopped schedule record.
+   */
+  async stopSchedule(scheduleRuleId: string, actorMemberId: string, reason?: string): Promise<CloudScheduleRecord> {
+    const existing = this.schedules.get(scheduleRuleId)
+    if (!existing) {
+      throw new CloudScheduleError('SCHEDULE_NOT_FOUND', 404, `Schedule '${scheduleRuleId}' was not found`)
+    }
+    const nowIso = this.now().toISOString()
+    const stopped: CloudScheduleRecord = {
+      ...existing,
+      state: 'stopped',
+      stopReason: reason?.trim() || 'Stopped by administrator',
+      stoppedByMemberId: actorMemberId,
+      stoppedAt: existing.stoppedAt ?? nowIso,
+      updatedByMemberId: actorMemberId,
+      updatedAt: nowIso,
+    }
+    await this.schedules.put(stopped.scheduleRuleId, stopped)
+    if (this.scheduleService !== undefined && existing.scheduleServiceId !== null) {
+      const live = await this.scheduleService.view({ id: ScheduleId(existing.scheduleServiceId) })
+      if (!('code' in live) && live.status === 'active') {
+        await this.scheduleService.edit({
+          id: ScheduleId(existing.scheduleServiceId),
+          action: 'update',
+          patch: { active: false },
+        })
+      }
+    }
+    return stopped
+  }
+
+  /**
+   * Manually trigger an occurrence for an active schedule (useful for verified admin tests and fixtures).
+   *
+   * @param scheduleRuleId - Schedule UUID.
+   * @param occurrenceAtOverride - Optional canonical ISO timestamp for deterministic idempotency tests.
+   * @returns Persisted occurrence record after execution and delivery or hold.
+   */
+  async triggerNow(scheduleRuleId: string, occurrenceAtOverride?: string): Promise<CloudScheduleOccurrenceRecord> {
+    const schedule = this.schedules.get(scheduleRuleId)
+    if (!schedule) {
+      throw new CloudScheduleError('SCHEDULE_NOT_FOUND', 404, `Schedule '${scheduleRuleId}' was not found`)
+    }
+    if (schedule.scheduleServiceId && occurrenceAtOverride === undefined && this.scheduleService !== undefined) {
+      await this.scheduleService.run({ id: ScheduleId(schedule.scheduleServiceId) })
+      const latest = this.listOccurrences({ scheduleRuleId })[0]
+      if (latest) return latest
+    }
+    const occurrenceAt = occurrenceAtOverride ?? this.now().toISOString()
+    const occurrenceKey = encodeCloudScheduleOccurrenceKey(scheduleRuleId, occurrenceAt, true)
+    await this.processOccurrence(schedule, {
+      occurrenceAt,
+      manual: true,
+    }, occurrenceKey)
+    const record = this.occurrences.get(occurrenceKey)
+    if (!record) {
+      throw new CloudScheduleError('OCCURRENCE_NOT_FOUND', 500, 'Scheduled occurrence failed to persist')
+    }
+    return record
+  }
+
+  /**
+   * Explicitly reconcile an `uncertain` occurrence (or independently confirm recipient receipt on
+   * a `platform_accepted` / `sent` occurrence). Uncertain deliveries are never auto-replayed.
+   *
+   * @param rawInput - Occurrence key, reconciliation action, and optional operator note.
+   * @param actorMemberId - Authenticated administrator member ID.
+   * @returns Updated occurrence record and refreshed schedule record.
+   */
+  async reconcileOccurrence(
+    rawInput: ReconcileCloudScheduleOccurrenceInput,
+    actorMemberId: string,
+  ): Promise<{
+    readonly occurrence: CloudScheduleOccurrenceRecord
+    readonly schedule: CloudScheduleRecord | null
+  }> {
+    const parsed = reconcileCloudScheduleOccurrenceInputSchema.safeParse(rawInput)
+    if (!parsed.success) {
+      throw new CloudScheduleError('INVALID_SCHEDULE_INPUT', 400, parsed.error.issues[0]?.message ?? 'Invalid reconciliation input')
+    }
+    const input = parsed.data
+    const existing = this.occurrences.get(input.occurrenceKey)
+    if (!existing) {
+      throw new CloudScheduleError('OCCURRENCE_NOT_FOUND', 404, `Occurrence '${input.occurrenceKey}' was not found`)
+    }
+    const nowIso = this.now().toISOString()
+    let updated: CloudScheduleOccurrenceRecord
+    if (input.action === 'confirm_recipient_receipt') {
+      if (existing.deliveryStatus !== 'sent' && existing.deliveryStatus !== 'platform_accepted') {
+        throw new CloudScheduleError(
+          'INVALID_RECONCILIATION_STATE',
+          409,
+          `Cannot confirm recipient receipt while deliveryStatus is '${existing.deliveryStatus}'`,
+        )
+      }
+      updated = {
+        ...existing,
+        deliveryStatus: 'sent',
+        deliveryReceiptKind: 'recipient_confirmed',
+        recipientConfirmedAt: nowIso,
+        reconciliationAction: 'confirm_recipient_receipt',
+        reconciliationNote: input.note ?? null,
+        reconciledByMemberId: actorMemberId,
+        reconciledAt: nowIso,
+        updatedAt: nowIso,
+      }
+      await this.occurrences.put(updated.occurrenceKey, updated)
+      await this.hooks.onOccurrenceUpdated?.(updated)
+      return { occurrence: updated, schedule: this.schedules.get(existing.scheduleRuleId) ?? null }
+    }
+
+    if (existing.deliveryStatus !== 'uncertain') {
+      throw new CloudScheduleError(
+        'INVALID_RECONCILIATION_STATE',
+        409,
+        `Occurrence '${existing.occurrenceKey}' is '${existing.deliveryStatus}', not 'uncertain'`,
+      )
+    }
+    if (input.action === 'confirm_delivered') {
+      updated = {
+        ...existing,
+        deliveryStatus: 'sent',
+        deliveryReceiptKind: 'recipient_confirmed',
+        recipientConfirmedAt: nowIso,
+        reconciliationAction: 'confirm_delivered',
+        reconciliationNote: input.note ?? null,
+        reconciledByMemberId: actorMemberId,
+        reconciledAt: nowIso,
+        updatedAt: nowIso,
+      }
+      await this.occurrences.put(updated.occurrenceKey, updated)
+      await this.hooks.onOccurrenceUpdated?.(updated)
+      const schedule = await this.recordDeliveredRunCount(existing.scheduleRuleId, existing.occurrenceAt)
+      return { occurrence: updated, schedule }
+    }
+    updated = {
+      ...existing,
+      deliveryStatus: 'failed',
+      reconciliationAction: 'mark_failed',
+      reconciliationNote: input.note ?? null,
+      reconciledByMemberId: actorMemberId,
+      reconciledAt: nowIso,
+      updatedAt: nowIso,
+    }
+    await this.occurrences.put(updated.occurrenceKey, updated)
+    await this.hooks.onOccurrenceUpdated?.(updated)
+    const schedule = await this.recordFailedRun(existing.scheduleRuleId, input.note ?? 'Marked failed during operator reconciliation')
+    return { occurrence: updated, schedule }
+  }
+
+  /**
+   * List durable cloud schedules filtered by project or state.
+   *
+   * @param filter - Optional project, allowedProjects, or state filter.
+   * @returns Matching schedules ordered newest first.
+   */
+  listSchedules(filter: {
+    readonly projectCode?: string | undefined
+    readonly state?: CloudScheduleState | undefined
+    readonly allowedProjects?: readonly string[] | undefined
+  } = {}): readonly CloudScheduleRecord[] {
+    const allowedSet = filter.allowedProjects ? new Set(filter.allowedProjects) : undefined
+    return [...this.schedules.entries()]
+      .map(([, record]) => record)
+      .filter((record) => {
+        if (filter.projectCode !== undefined && record.projectCode !== filter.projectCode) return false
+        if (filter.state !== undefined && record.state !== filter.state) return false
+        if (allowedSet !== undefined && !allowedSet.has(record.projectCode)) return false
+        return true
+      })
+      .sort((left, right) => right.createdAt.localeCompare(left.createdAt))
+  }
+
+  /**
+   * Read one durable cloud schedule and its recent occurrences.
+   *
+   * @param scheduleRuleId - Schedule UUID.
+   * @returns Schedule record and occurrences, or undefined if not found.
+   */
+  getSchedule(scheduleRuleId: string): {
+    readonly schedule: CloudScheduleRecord
+    readonly occurrences: readonly CloudScheduleOccurrenceRecord[]
+  } | undefined {
+    const schedule = this.schedules.get(scheduleRuleId)
+    if (!schedule) return undefined
+    return {
+      schedule,
+      occurrences: this.listOccurrences({ scheduleRuleId }),
+    }
+  }
+
+  /**
+   * List durable scheduled occurrences filtered by schedule, project, or delivery status.
+   *
+   * @param filter - Optional filtering criteria.
+   * @returns Matching occurrences ordered newest first.
+   */
+  listOccurrences(filter: {
+    readonly scheduleRuleId?: string | undefined
+    readonly projectCode?: string | undefined
+    readonly deliveryStatus?: CloudScheduleOccurrenceRecord['deliveryStatus'] | undefined
+    readonly allowedProjects?: readonly string[] | undefined
+  } = {}): readonly CloudScheduleOccurrenceRecord[] {
+    const allowedSet = filter.allowedProjects ? new Set(filter.allowedProjects) : undefined
+    return [...this.occurrences.entries()]
+      .map(([, record]) => record)
+      .filter((record) => {
+        if (filter.scheduleRuleId !== undefined && record.scheduleRuleId !== filter.scheduleRuleId) return false
+        if (filter.projectCode !== undefined && record.projectCode !== filter.projectCode) return false
+        if (filter.deliveryStatus !== undefined && record.deliveryStatus !== filter.deliveryStatus) return false
+        if (allowedSet !== undefined && !allowedSet.has(record.projectCode)) return false
+        return true
+      })
+      .sort((left, right) => right.createdAt.localeCompare(left.createdAt))
+  }
+
+  /**
+   * Handle one occurrence dispatched by `@deepseek-ai/dsh-schedule`.
+   * Guaranteed idempotent per `occurrenceKey` across retries and restarts.
+   *
+   * @param context - Occurrence context from `ScheduleService`.
+   * @param signal - Optional abort signal.
+   * @returns Settlement result reported back to `ScheduleService`.
+   */
+  async handleOccurrence(
+    context: ScheduleOccurrenceDispatchContext,
+    signal?: AbortSignal,
+  ): Promise<ScheduleOccurrenceDispatchResult> {
+    signal?.throwIfAborted()
+    const scheduleRuleId = this.ruleIdByServiceId.get(context.scheduleId)
+    if (scheduleRuleId === undefined) {
+      return { outcome: 'suppressed', reason: `No cloud schedule bound to '${context.scheduleId}'` }
+    }
+    const schedule = this.schedules.get(scheduleRuleId)
+    if (!schedule) {
+      return { outcome: 'suppressed', reason: `Cloud schedule '${scheduleRuleId}' was removed` }
+    }
+    const occurrenceKey = encodeCloudScheduleOccurrenceKey(scheduleRuleId, context.occurrenceAt, context.manual)
+    const active = this.inFlight.get(occurrenceKey)
+    if (active) return active
+    const work = this.processOccurrence(schedule, context, occurrenceKey)
+    this.inFlight.set(occurrenceKey, work)
+    try {
+      return await work
+    } finally {
+      if (this.inFlight.get(occurrenceKey) === work) this.inFlight.delete(occurrenceKey)
+    }
+  }
+
+  private evaluateStopConditionReason(schedule: CloudScheduleRecord, atMs: number): string | null {
+    if (schedule.stopCondition.maxRuns !== null && schedule.runCount >= schedule.stopCondition.maxRuns) {
+      return `Reached maxRuns limit (${schedule.stopCondition.maxRuns})`
+    }
+    if (schedule.stopCondition.endAt !== null && atMs > Date.parse(schedule.stopCondition.endAt)) {
+      return `Passed scheduled endAt (${schedule.stopCondition.endAt})`
+    }
+    return null
+  }
+
+  private async processOccurrence(
+    schedule: CloudScheduleRecord,
+    context: { readonly occurrenceAt: string; readonly manual: boolean },
+    occurrenceKey: string,
+  ): Promise<ScheduleOccurrenceDispatchResult> {
+    const existing = this.occurrences.get(occurrenceKey)
+    if (existing !== undefined) {
+      if (
+        existing.deliveryStatus === 'sent'
+        || existing.deliveryStatus === 'platform_accepted'
+        || existing.deliveryStatus === 'suppressed'
+        || existing.deliveryStatus === 'uncertain'
+        || existing.deliveryStatus === 'failed'
+      ) {
+        return toScheduleServiceOutcome(existing)
+      }
+      if (existing.executionStatus === 'completed' && existing.deliveryStatus === 'pending') {
+        const delivered = await this.deliverCompletedOccurrence(schedule, existing)
+        return toScheduleServiceOutcome(delivered)
+      }
+    }
+
+    const nowIso = this.now().toISOString()
+    const occMs = Date.parse(context.occurrenceAt)
+    const checkMs = Number.isFinite(occMs) ? occMs : this.now().getTime()
+    const deliveryKey = JSON.stringify([
+      schedule.recipient.channel,
+      schedule.recipient.appId,
+      schedule.recipient.enterpriseId,
+      schedule.recipient.destinationChatId,
+      schedule.recipient.personKey,
+      occurrenceKey,
+    ])
+
+    const liveSchedule = this.schedules.get(schedule.scheduleRuleId) ?? schedule
+    if (liveSchedule.state !== 'active') {
+      const skipped = await this.persistSkippedOccurrence(liveSchedule, context, occurrenceKey, deliveryKey, `Schedule is ${liveSchedule.state}`)
+      return toScheduleServiceOutcome(skipped)
+    }
+    const stopReason = this.evaluateStopConditionReason(liveSchedule, checkMs)
+    if (stopReason !== null) {
+      await this.completeScheduleByCondition(liveSchedule, stopReason)
+      const skipped = await this.persistSkippedOccurrence(liveSchedule, context, occurrenceKey, deliveryKey, stopReason)
+      return toScheduleServiceOutcome(skipped)
+    }
+
+    const auth = this.hooks.checkRecipientLiveAuthorization(liveSchedule)
+    if (!auth.allowed) {
+      const suppressed: CloudScheduleOccurrenceRecord = {
+        occurrenceKey,
+        scheduleRuleId: liveSchedule.scheduleRuleId,
+        scheduleServiceId: liveSchedule.scheduleServiceId,
+        tenantId: liveSchedule.tenantId,
+        projectCode: liveSchedule.projectCode,
+        employeeId: liveSchedule.employeeId,
+        occurrenceAt: context.occurrenceAt,
+        deliveryKey,
+        taskId: null,
+        sessionId: null,
+        revisionId: null,
+        generation: null,
+        executionStatus: 'skipped_stopped',
+        deliveryStatus: 'suppressed',
+        deliveryChannel: liveSchedule.recipient.channel,
+        deliveryReceiptKind: 'none',
+        sentMessageId: null,
+        recipientConfirmedAt: null,
+        resultText: null,
+        reason: auth.reason,
+        reconciliationAction: null,
+        reconciliationNote: null,
+        reconciledByMemberId: null,
+        reconciledAt: null,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      }
+      await this.occurrences.put(occurrenceKey, suppressed)
+      return toScheduleServiceOutcome(suppressed)
+    }
+
+    const admitted: CloudScheduleOccurrenceRecord = {
+      occurrenceKey,
+      scheduleRuleId: liveSchedule.scheduleRuleId,
+      scheduleServiceId: liveSchedule.scheduleServiceId,
+      tenantId: liveSchedule.tenantId,
+      projectCode: liveSchedule.projectCode,
+      employeeId: liveSchedule.employeeId,
+      occurrenceAt: context.occurrenceAt,
+      deliveryKey,
+      taskId: null,
+      sessionId: null,
+      revisionId: auth.revisionId,
+      generation: auth.generation,
+      executionStatus: 'admitted',
+      deliveryStatus: 'pending',
+      deliveryChannel: liveSchedule.recipient.channel,
+      deliveryReceiptKind: 'none',
+      sentMessageId: null,
+      recipientConfirmedAt: null,
+      resultText: null,
+      reason: null,
+      reconciliationAction: null,
+      reconciliationNote: null,
+      reconciledByMemberId: null,
+      reconciledAt: null,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    }
+    await this.occurrences.put(occurrenceKey, admitted)
+
+    let executed: { readonly taskId: string; readonly sessionId: string; readonly replyText: string }
+    try {
+      executed = await this.hooks.executeScheduledRun({
+        schedule: liveSchedule,
+        occurrenceKey,
+        deliveryKey,
+        occurrenceAt: context.occurrenceAt,
+        revisionId: auth.revisionId,
+        generation: auth.generation,
+      })
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : 'Scheduled execution failed'
+      const failed: CloudScheduleOccurrenceRecord = {
+        ...admitted,
+        executionStatus: 'failed',
+        deliveryStatus: 'failed',
+        reason,
+        updatedAt: this.now().toISOString(),
+      }
+      await this.occurrences.put(occurrenceKey, failed)
+      await this.recordFailedRun(liveSchedule.scheduleRuleId, reason)
+      return toScheduleServiceOutcome(failed)
+    }
+
+    const completedExecution: CloudScheduleOccurrenceRecord = {
+      ...admitted,
+      taskId: executed.taskId,
+      sessionId: executed.sessionId,
+      executionStatus: 'completed',
+      resultText: executed.replyText,
+      updatedAt: this.now().toISOString(),
+    }
+    await this.occurrences.put(occurrenceKey, completedExecution)
+    const delivered = await this.deliverCompletedOccurrence(liveSchedule, completedExecution)
+    return toScheduleServiceOutcome(delivered)
+  }
+
+  private async deliverCompletedOccurrence(
+    schedule: CloudScheduleRecord,
+    occurrence: CloudScheduleOccurrenceRecord,
+  ): Promise<CloudScheduleOccurrenceRecord> {
+    const liveSchedule = this.schedules.get(schedule.scheduleRuleId) ?? schedule
+    const nowIso = this.now().toISOString()
+    if (liveSchedule.state !== 'active') {
+      const suppressed: CloudScheduleOccurrenceRecord = {
+        ...occurrence,
+        deliveryStatus: 'suppressed',
+        reason: `Schedule transitioned to '${liveSchedule.state}' before outbound delivery`,
+        updatedAt: nowIso,
+      }
+      await this.occurrences.put(suppressed.occurrenceKey, suppressed)
+      await this.hooks.onOccurrenceUpdated?.(suppressed)
+      return suppressed
+    }
+    const liveAuth = this.hooks.checkRecipientLiveAuthorization(liveSchedule)
+    if (!liveAuth.allowed) {
+      const suppressed: CloudScheduleOccurrenceRecord = {
+        ...occurrence,
+        deliveryStatus: 'suppressed',
+        reason: liveAuth.reason,
+        updatedAt: nowIso,
+      }
+      await this.occurrences.put(suppressed.occurrenceKey, suppressed)
+      await this.hooks.onOccurrenceUpdated?.(suppressed)
+      return suppressed
+    }
+
+    const body = formatCloudScheduledBody(liveSchedule, occurrence.occurrenceAt, occurrence.resultText ?? '')
+    let outcome: CloudScheduleOutboundOutcome
+    try {
+      outcome = await this.hooks.sendOutboundMessage({
+        schedule: liveSchedule,
+        occurrence,
+        text: body,
+      })
+    } catch (error) {
+      outcome = {
+        kind: 'uncertain',
+        error: error instanceof Error ? error.message : 'Uncertain scheduled outbound send failure',
+      }
+    }
+
+    const settledAt = this.now().toISOString()
+    if (outcome.kind === 'sent') {
+      const sent: CloudScheduleOccurrenceRecord = {
+        ...occurrence,
+        deliveryStatus: 'sent',
+        deliveryReceiptKind: 'platform_message_id',
+        sentMessageId: outcome.messageId,
+        reason: null,
+        updatedAt: settledAt,
+      }
+      await this.occurrences.put(sent.occurrenceKey, sent)
+      await this.hooks.onOccurrenceUpdated?.(sent)
+      await this.recordDeliveredRunCount(liveSchedule.scheduleRuleId, occurrence.occurrenceAt)
+      return sent
+    }
+    if (outcome.kind === 'platform_accepted') {
+      const accepted: CloudScheduleOccurrenceRecord = {
+        ...occurrence,
+        deliveryStatus: 'platform_accepted',
+        deliveryReceiptKind: 'platform_accepted',
+        sentMessageId: outcome.processQueryKey,
+        reason: null,
+        updatedAt: settledAt,
+      }
+      await this.occurrences.put(accepted.occurrenceKey, accepted)
+      await this.hooks.onOccurrenceUpdated?.(accepted)
+      await this.recordDeliveredRunCount(liveSchedule.scheduleRuleId, occurrence.occurrenceAt)
+      return accepted
+    }
+    if (outcome.kind === 'uncertain') {
+      const uncertain: CloudScheduleOccurrenceRecord = {
+        ...occurrence,
+        deliveryStatus: 'uncertain',
+        reason: outcome.error,
+        updatedAt: settledAt,
+      }
+      await this.occurrences.put(uncertain.occurrenceKey, uncertain)
+      await this.hooks.onOccurrenceUpdated?.(uncertain)
+      return uncertain
+    }
+    const failed: CloudScheduleOccurrenceRecord = {
+      ...occurrence,
+      deliveryStatus: 'failed',
+      reason: outcome.error,
+      updatedAt: settledAt,
+    }
+    await this.occurrences.put(failed.occurrenceKey, failed)
+    await this.hooks.onOccurrenceUpdated?.(failed)
+    await this.recordFailedRun(liveSchedule.scheduleRuleId, outcome.error)
+    return failed
+  }
+
+  private async persistSkippedOccurrence(
+    schedule: CloudScheduleRecord,
+    context: { readonly occurrenceAt: string; readonly manual: boolean },
+    occurrenceKey: string,
+    deliveryKey: string,
+    reason: string,
+  ): Promise<CloudScheduleOccurrenceRecord> {
+    const nowIso = this.now().toISOString()
+    const record: CloudScheduleOccurrenceRecord = {
+      occurrenceKey,
+      scheduleRuleId: schedule.scheduleRuleId,
+      scheduleServiceId: schedule.scheduleServiceId,
+      tenantId: schedule.tenantId,
+      projectCode: schedule.projectCode,
+      employeeId: schedule.employeeId,
+      occurrenceAt: context.occurrenceAt,
+      deliveryKey,
+      taskId: null,
+      sessionId: null,
+      revisionId: null,
+      generation: null,
+      executionStatus: 'skipped_stopped',
+      deliveryStatus: 'suppressed',
+      deliveryChannel: schedule.recipient.channel,
+      deliveryReceiptKind: 'none',
+      sentMessageId: null,
+      recipientConfirmedAt: null,
+      resultText: null,
+      reason,
+      reconciliationAction: null,
+      reconciliationNote: null,
+      reconciledByMemberId: null,
+      reconciledAt: null,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    }
+    await this.occurrences.put(occurrenceKey, record)
+    return record
+  }
+
+  private async completeScheduleByCondition(schedule: CloudScheduleRecord, stopReason: string): Promise<CloudScheduleRecord> {
+    const nowIso = this.now().toISOString()
+    const completed: CloudScheduleRecord = {
+      ...schedule,
+      state: 'completed',
+      stopReason,
+      stoppedAt: nowIso,
+      updatedAt: nowIso,
+    }
+    await this.schedules.put(completed.scheduleRuleId, completed)
+    if (this.scheduleService !== undefined && schedule.scheduleServiceId !== null) {
+      const live = await this.scheduleService.view({ id: ScheduleId(schedule.scheduleServiceId) })
+      if (!('code' in live) && live.status === 'active') {
+        await this.scheduleService.edit({
+          id: ScheduleId(schedule.scheduleServiceId),
+          action: 'update',
+          patch: { active: false },
+        })
+      }
+    }
+    return completed
+  }
+
+  private async recordDeliveredRunCount(scheduleRuleId: string, occurrenceAt: string): Promise<CloudScheduleRecord | null> {
+    const existing = this.schedules.get(scheduleRuleId)
+    if (!existing) return null
+    const nowIso = this.now().toISOString()
+    const nextCount = existing.runCount + 1
+    let updated: CloudScheduleRecord = {
+      ...existing,
+      runCount: nextCount,
+      consecutiveFailures: 0,
+      lastOccurrenceAt: occurrenceAt,
+      updatedAt: nowIso,
+    }
+    await this.schedules.put(updated.scheduleRuleId, updated)
+    if (updated.state === 'active' && updated.stopCondition.maxRuns !== null && nextCount >= updated.stopCondition.maxRuns) {
+      updated = await this.completeScheduleByCondition(updated, `Reached maxRuns limit (${updated.stopCondition.maxRuns})`)
+    }
+    return updated
+  }
+
+  private async recordFailedRun(scheduleRuleId: string, reason: string): Promise<CloudScheduleRecord | null> {
+    const existing = this.schedules.get(scheduleRuleId)
+    if (!existing) return null
+    const nowIso = this.now().toISOString()
+    let updated: CloudScheduleRecord = {
+      ...existing,
+      consecutiveFailures: existing.consecutiveFailures + 1,
+      updatedAt: nowIso,
+    }
+    await this.schedules.put(updated.scheduleRuleId, updated)
+    if (updated.state === 'active' && updated.stopCondition.stopOnFailure) {
+      updated = await this.completeScheduleByCondition(updated, `Stopped after failure: ${reason.slice(0, 200)}`)
+    }
+    return updated
+  }
+}
+
+function toScheduleServiceOutcome(record: CloudScheduleOccurrenceRecord): ScheduleOccurrenceDispatchResult {
+  const sessionId = record.sessionId ? SessionId(record.sessionId) : undefined
+  if (record.deliveryStatus === 'sent' || record.deliveryStatus === 'platform_accepted') {
+    const messageRef = record.sentMessageId ?? `accepted:${record.occurrenceKey}`
+    if (sessionId !== undefined) {
+      return {
+        outcome: 'delivered',
+        messageId: MessageId(messageRef),
+        targetSessionId: sessionId,
+      }
+    }
+  }
+  if (record.deliveryStatus === 'suppressed') {
+    return {
+      outcome: 'suppressed',
+      reason: record.reason ?? 'Scheduled delivery suppressed',
+      ...(sessionId !== undefined ? { targetSessionId: sessionId } : {}),
+    }
+  }
+  if (record.deliveryStatus === 'failed') {
+    return {
+      outcome: 'failed',
+      reason: record.reason ?? 'Scheduled delivery failed',
+      ...(sessionId !== undefined ? { targetSessionId: sessionId } : {}),
+    }
+  }
+  return {
+    outcome: 'uncertain',
+    reason: record.reason ?? 'Scheduled delivery status is uncertain; awaiting operator reconciliation',
+    ...(sessionId !== undefined ? { targetSessionId: sessionId } : {}),
+  }
+}
+
+export type { ScheduleTiming }
