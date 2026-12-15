@@ -2155,7 +2155,7 @@ export class CloudProjectPublicationService {
     device: AuthenticatedOrgDevice,
     input: IssueProjectPublicationChallengeInput,
   ): Promise<ProjectPublicationActionChallenge> {
-    return this.serialized(async () => {
+    return this.serialized(() => {
       const current = this.publicationsTable.get(input.publicationId)
       if (!current) {
         throw new CloudProjectPublicationError('PUBLICATION_NOT_FOUND', 404, `Publication '${input.publicationId}' was not found`)
@@ -3255,7 +3255,7 @@ export class CloudProjectPublicationService {
     await this.auditLogTable.put(full.id, full)
   }
 
-  private serialized<T>(work: () => Promise<T>): Promise<T> {
+  private serialized<T>(work: () => Promise<T> | T): Promise<T> {
     const next = this.serialTail.then(work, work)
     this.serialTail = next.then(() => undefined, () => undefined)
     return next

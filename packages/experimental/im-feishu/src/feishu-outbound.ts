@@ -507,7 +507,6 @@ export class FeishuOutboundClient {
           while (true) {
             const { done, value } = await reader.read()
             if (done) break
-            if (!value) continue
             total += value.byteLength
             if (total > request.maxBytes) {
               await reader.cancel().catch(() => undefined)

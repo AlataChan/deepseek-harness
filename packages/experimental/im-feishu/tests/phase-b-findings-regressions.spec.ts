@@ -43,7 +43,10 @@ import {
   CloudArtifactStore,
   CloudDeploymentStore,
   CloudProjectPublicationService,
+  IngressDeploymentRouteStore,
   IngressService,
+  IngressStorage,
+  IpcNotAdmittedError,
   PROJECT_MATERIAL_TOOLS,
   RemoteResidentAdminClient,
   ResidentAdminTlsServer,
@@ -56,14 +59,24 @@ import {
   createLinuxCapabilityInventory,
   deriveCloudReleaseFromLocalAuthoring,
   encodeIngressDeliveryKey,
+  encodeOperatorBindingKey,
   generateDeviceKeyPair,
+  ingressDeploymentRouteDomainSpec,
+  ingressDomainSpec,
   initAdminRegister,
+  isRecoverableDispatchBusy,
   parseAndConfineTaskAttachment,
+  parseFeishuAppId,
+  parseFeishuChatId,
+  parseFeishuEventId,
+  parseFeishuSenderId,
+  parseFeishuTenantId,
   personKey,
   signDeviceProof,
   type CloudProjectPublicationRecord,
   type VerifiedPerson,
 } from '../src/index.ts'
+import type { TenantDeliveryClient } from '../src/ingress.ts'
 import * as ingressPlugin from '../src/ingress-plugin.ts'
 import * as runtimePlugin from '../src/runtime-plugin.ts'
 import { requestedPaths } from '../src/task-tool-gate.ts'
@@ -712,8 +725,10 @@ describe('Phase B Findings F1-F7 Defensive Regressions', () => {
           return new Response('simulated card delivery error', { status: 500 })
         }
         const chatId = typeof body.receive_id === 'string' ? body.receive_id : ''
-        const rawContent = typeof body.content === 'string' ? JSON.parse(body.content) : body.content
-        const text = typeof rawContent === 'object' && rawContent !== null && 'text' in rawContent && typeof rawContent.text === 'string'
+        const rawContent: Record<string, unknown> = typeof body.content === 'string'
+          ? JSON.parse(body.content) as Record<string, unknown>
+          : (typeof body.content === 'object' && body.content !== null ? body.content as Record<string, unknown> : {})
+        const text = typeof rawContent.text === 'string'
           ? rawContent.text
           : JSON.stringify(rawContent)
         const uuid = typeof body.uuid === 'string' ? body.uuid : null
@@ -1883,5 +1898,408 @@ describe('Phase B Findings F1-F7 Defensive Regressions', () => {
       },
     })).rejects.toMatchObject({ statusCode: 401 })
     expect(pub.state).toBe('pending_approval')
+  })
+
+  it('R1: honors tenantBusy for ordinary received group deliveries, avoids repeated attachment downloads/staging, and preserves group settlement', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'dsh-phase-b-r1-'))
+    const ctx = new Context()
+    await ctx.plugin(Storage)
+    const sqlite = new SqliteStorageBackend({ path: join(root, 'ingress-r1.sqlite'), journalMode: 'wal' })
+    const unreg = ctx.storage.backend.register('sqlite:r1', sqlite)
+    const facility = new DomainFacility(ctx, { backend: 'sqlite:r1', routes: {} })
+    const ingressStorage = new IngressStorage(await facility.open(ingressDomainSpec))
+    const routeStore = new IngressDeploymentRouteStore(await facility.open(ingressDeploymentRouteDomainSpec))
+
+    const APP = 'cli_r1_app'
+    const ORG = 'org_r1'
+    const DM_CHAT = 'oc_r1_dm_alice'
+    const GRP_CHAT = 'oc_r1_grp_1'
+    const SENDER = 'ou_r1_alice'
+    const BOT = 'ou_r1_bot'
+    const TENANT = 'tenant-r1'
+
+    await ingressStorage.putBinding({
+      bindingKey: encodeOperatorBindingKey('feishu', APP, ORG, DM_CHAT, SENDER),
+      operatorId: 'op-alice',
+      targetTenantId: TENANT,
+      provider: 'feishu',
+      appId: APP,
+      tenantId: ORG,
+      chatId: DM_CHAT,
+      senderId: SENDER,
+      senderFamily: 'open_id',
+      verifiedChatType: 'p2p',
+      authorizedAt: new Date().toISOString(),
+      revokedAt: null,
+    })
+    const boundGroupRoute = {
+      routeId: 'route-r1-1',
+      tenantId: TENANT,
+      feishuTenantId: ORG,
+      operatorId: 'op-alice',
+      appId: APP,
+      projectCode: 'proj-r1',
+      revisionId: 'rev-1',
+      generation: 1,
+      chatId: GRP_CHAT,
+      botOpenId: BOT,
+      recipientPolicy: 'group_reply' as const,
+      groupReadable: true,
+      approvers: [{ provider: 'feishu' as const, appId: APP, tenantId: ORG, family: 'open_id' as const, value: SENDER }],
+      enabled: true,
+      confirmedByTokenId: 'tok-r1',
+      confirmedAt: new Date().toISOString(),
+      disabledAt: null,
+    }
+    await routeStore.prepareRoute({
+      tenantId: TENANT,
+      requestId: 'prep-r1-1',
+      generation: 1,
+      revisionId: 'rev-1',
+      projectCode: 'proj-r1',
+      ingressEnabled: true,
+      groupRoute: boundGroupRoute,
+    })
+    await routeStore.commitRoute({
+      tenantId: TENANT,
+      requestId: 'prep-r1-1',
+      generation: 1,
+      previousGeneration: null,
+      revisionId: 'rev-1',
+      ingressEnabled: true,
+      groupRoute: boundGroupRoute,
+    })
+
+    let dmComplete = false
+    let groupSubmitCount = 0
+    let dmSubmitCount = 0
+    let externalBusyPassesRemaining = 0
+    let staleUnknownRuntimeState: 'not_found' | 'admitted' = 'not_found'
+    const submittedKeys: string[] = []
+    const cancelledKeys: string[] = []
+    const downloadCalls: string[] = []
+    const chunkCalls: string[] = []
+    const sentReplies: Array<{ readonly deliveryKey: string; readonly text: string }> = []
+    const deliveryStates = new Map<string, 'admitted' | 'completed' | 'not_found'>()
+
+    const liveClient: TenantDeliveryClient = {
+      submitDelivery: (params) => {
+        if (externalBusyPassesRemaining > 0) {
+          externalBusyPassesRemaining -= 1
+          return Promise.reject(new IpcNotAdmittedError('Runtime active delivery limit reached'))
+        }
+        submittedKeys.push(params.deliveryKey)
+        if (params.deliveryKey.includes(GRP_CHAT)) {
+          groupSubmitCount += 1
+          deliveryStates.set(params.deliveryKey, 'completed')
+        } else {
+          dmSubmitCount += 1
+          deliveryStates.set(params.deliveryKey, dmComplete ? 'completed' : 'admitted')
+        }
+        return Promise.resolve({
+          id: 'sub',
+          type: 'submit_delivery_ack',
+          deliveryKey: params.deliveryKey,
+          sessionId: `ses-${submittedKeys.length}`,
+          requestId: params.requestId,
+          status: 'admitted',
+        })
+      },
+      getDelivery: (deliveryKey) => {
+        if (deliveryKey.includes('evt-r1-stale-unknown')) {
+          return Promise.resolve({
+            id: 'get',
+            type: 'get_delivery_ack',
+            deliveryKey,
+            reconciliation: staleUnknownRuntimeState === 'admitted'
+              ? { state: 'admitted', requestId: 'req-stale', sessionId: 'ses-stale' }
+              : { state: 'not_found' },
+          })
+        }
+        const st = deliveryStates.get(deliveryKey)
+        if (st === 'admitted' && !dmComplete && deliveryKey.includes(DM_CHAT)) {
+          return Promise.resolve({
+            id: 'get',
+            type: 'get_delivery_ack',
+            deliveryKey,
+            reconciliation: { state: 'admitted', requestId: 'req-dm', sessionId: 'ses-1' },
+          })
+        }
+        if (st === 'completed' || (st === 'admitted' && dmComplete)) {
+          return Promise.resolve({
+            id: 'get',
+            type: 'get_delivery_ack',
+            deliveryKey,
+            reconciliation: {
+              state: 'completed',
+              requestId: 'req-done',
+              sessionId: 'ses-done',
+              resultText: `DONE:${deliveryKey}`,
+            },
+          })
+        }
+        return Promise.resolve({
+          id: 'get',
+          type: 'get_delivery_ack',
+          deliveryKey,
+          reconciliation: { state: 'not_found' },
+        })
+      },
+      cancelDelivery: (deliveryKey) => {
+        cancelledKeys.push(deliveryKey)
+        return Promise.resolve({
+          id: 'cancel',
+          type: 'cancel_delivery_ack',
+          deliveryKey,
+          status: 'cancelled',
+        })
+      },
+      authorizeResult: params => Promise.resolve({
+        id: 'auth',
+        type: 'authorize_result_ack',
+        deliveryKey: params.deliveryKey,
+        decision: 'allow',
+        reason: null,
+      }),
+      stageAttachmentChunk: (chunk) => {
+        chunkCalls.push(`${chunk.deliveryKey}:${chunk.attachmentId}:${chunk.chunkIndex}`)
+        return Promise.resolve({
+          id: 'stage',
+          type: 'stage_attachment_chunk_ack',
+          deliveryKey: chunk.deliveryKey,
+          attachmentId: chunk.attachmentId,
+          chunkIndex: chunk.chunkIndex,
+          receivedBytes: Buffer.from(chunk.dataBase64, 'base64').byteLength,
+          complete: true,
+          sha256: chunk.sha256,
+        })
+      },
+    }
+
+    const ingress = new IngressService(
+      {
+        maxStoredDeliveries: 64,
+        maxPendingAdmissions: 16,
+        maxPromptBytes: 32_768,
+        maxReplyBytes: 32_768,
+        maxEventAgeMs: 300_000,
+        maxFutureSkewMs: 30_000,
+        maxOutboxAttempts: 3,
+      },
+      ingressStorage,
+      { getClient: () => Promise.resolve(liveClient) },
+      {
+        sendReply: (record) => {
+          sentReplies.push({ deliveryKey: record.deliveryKey, text: record.outboxReplyText ?? '' })
+          return Promise.resolve({ messageId: `om_r1_${sentReplies.length}` })
+        },
+      },
+      {
+        appId: APP,
+        tenantId: ORG,
+        chatId: GRP_CHAT,
+        botOpenId: BOT,
+        targetTenantId: TENANT,
+        operatorId: 'op-alice',
+      },
+      {
+        fetchGroupMembers: () => Promise.resolve({
+          complete: true,
+          observedAt: new Date().toISOString(),
+          members: [SENDER],
+        }),
+      },
+    )
+    ingress.attachDeploymentRouteStore(routeStore, { [TENANT]: 'op-alice' })
+    ingress.attachAttachmentDownloader({
+      downloadMessageResource: (req) => {
+        downloadCalls.push(req.resourceKey)
+        return Promise.resolve({ bytes: Buffer.from(`payload-${req.resourceKey}`, 'utf8'), contentType: 'text/plain' })
+      },
+    })
+
+    const makeAttachment = (key: string) => [{
+      attachmentId: `att-${key}`,
+      fileName: `${key}.txt`,
+      declaredKind: 'document' as const,
+      declaredMimeType: 'text/plain',
+      messageId: `om-${key}`,
+      resourceKey: key,
+      resourceType: 'file' as const,
+      declaredBytes: 32,
+    }]
+
+    try {
+      // 1. Active DM turn occupies the tenant -> ordinary received group delivery with attachment honors tenantBusy
+      //    with 0 IpcNotAdmittedError throws, 0 attachment downloads, 0 chunk stages, and 0 dangling inFlight pins!
+      const dmAcc = await ingress.handleIncomingMessage({
+        provider: 'feishu',
+        appId: parseFeishuAppId(APP),
+        tenantId: parseFeishuTenantId(ORG),
+        chatId: parseFeishuChatId(DM_CHAT),
+        chatType: 'p2p',
+        senderId: parseFeishuSenderId(SENDER),
+        senderFamily: 'open_id',
+        eventId: parseFeishuEventId('evt-r1-dm-busy'),
+        messageId: 'om-r1-dm-busy',
+        text: 'Active private turn',
+        createTime: Date.now(),
+      })
+      const grpAcc = await ingress.handleIncomingMessage({
+        provider: 'feishu',
+        appId: parseFeishuAppId(APP),
+        tenantId: parseFeishuTenantId(ORG),
+        chatId: parseFeishuChatId(GRP_CHAT),
+        chatType: 'group',
+        senderId: parseFeishuSenderId(SENDER),
+        senderFamily: 'open_id',
+        eventId: parseFeishuEventId('evt-r1-grp-behind-dm'),
+        messageId: 'om-r1-grp-behind-dm',
+        text: '@_user_1 Group task with attachment',
+        createTime: Date.now(),
+        mentions: [{ key: '@_user_1', openId: BOT, name: 'Bot' }],
+        attachments: makeAttachment('grp-1'),
+      })
+
+      await ingress.dispatchPending()
+      await ingress.dispatchPending()
+      await ingress.dispatchPending()
+
+      expect(dmSubmitCount).toBe(1)
+      expect(groupSubmitCount).toBe(0)
+      expect(downloadCalls).toEqual([])
+      expect(chunkCalls).toEqual([])
+      expect(ingressStorage.getDelivery(dmAcc.deliveryKey)?.status).toBe('in_flight')
+      expect(ingressStorage.getDelivery(grpAcc.deliveryKey)?.status).toBe('received')
+      expect(Object.keys(routeStore.getTenantState(TENANT)?.inFlightDeliveryGenerations ?? {})).toEqual([dmAcc.deliveryKey])
+
+      // Release the DM turn -> both DM and group settle cleanly, and the attachment downloads/stages strictly once!
+      dmComplete = true
+      await ingress.dispatchPending()
+
+      expect(groupSubmitCount).toBe(1)
+      expect(downloadCalls).toEqual(['grp-1'])
+      expect(chunkCalls).toHaveLength(1)
+      expect(ingressStorage.getDelivery(dmAcc.deliveryKey)?.outboxStatus).toBe('sent')
+      expect(ingressStorage.getDelivery(grpAcc.deliveryKey)?.outboxStatus).toBe('sent')
+      expect(Object.keys(routeStore.getTenantState(TENANT)?.inFlightDeliveryGenerations ?? {})).toEqual([])
+
+      // 2. External busy (IpcNotAdmittedError before occupiedTenants knows) stages once, reuses cached refs across
+      //    busy polls, releases trackInFlightDelivery while deferred, and completes once admitted!
+      const extGrp = await ingress.handleIncomingMessage({
+        provider: 'feishu',
+        appId: parseFeishuAppId(APP),
+        tenantId: parseFeishuTenantId(ORG),
+        chatId: parseFeishuChatId(GRP_CHAT),
+        chatType: 'group',
+        senderId: parseFeishuSenderId(SENDER),
+        senderFamily: 'open_id',
+        eventId: parseFeishuEventId('evt-r1-ext-busy'),
+        messageId: 'om-r1-ext-busy',
+        text: '@_user_1 External busy attachment task',
+        createTime: Date.now(),
+        mentions: [{ key: '@_user_1', openId: BOT, name: 'Bot' }],
+        attachments: makeAttachment('grp-ext'),
+      })
+      externalBusyPassesRemaining = 2
+      await expect(ingress.dispatchPending()).rejects.toSatisfy(isRecoverableDispatchBusy)
+      expect(ingressStorage.getDelivery(extGrp.deliveryKey)?.status).toBe('received')
+      expect(Object.keys(routeStore.getTenantState(TENANT)?.inFlightDeliveryGenerations ?? {})).toEqual([])
+      await expect(ingress.dispatchPending()).rejects.toSatisfy(isRecoverableDispatchBusy)
+      expect(downloadCalls.filter(k => k === 'grp-ext')).toHaveLength(1)
+      expect(chunkCalls.filter(k => k.includes('att-grp-ext'))).toHaveLength(1)
+
+      await ingress.dispatchPending()
+      expect(downloadCalls.filter(k => k === 'grp-ext')).toHaveLength(1)
+      expect(chunkCalls.filter(k => k.includes('att-grp-ext'))).toHaveLength(1)
+      expect(ingressStorage.getDelivery(extGrp.deliveryKey)?.outboxStatus).toBe('sent')
+      expect(Object.keys(routeStore.getTenantState(TENANT)?.inFlightDeliveryGenerations ?? {})).toEqual([])
+
+      // 3. Older unknown group request: when runtime says admitted, new received group waits (tenantBusy);
+      //    when runtime says not_found, both an already-admitted group task AND a fresh received group complete!
+      const staleKey = encodeIngressDeliveryKey({
+        provider: 'feishu', appId: APP, tenantId: ORG, chatId: GRP_CHAT, senderId: SENDER, eventId: 'evt-r1-stale-unknown',
+        senderFamily: 'open_id', chatType: 'group',
+      })
+      await ingressStorage.recordDeliveryReceived({
+        deliveryKey: staleKey,
+        operatorId: 'op-alice',
+        targetTenantId: TENANT,
+        prompt: 'Stale group turn',
+      })
+      await ingressStorage.updateDeliveryStatus(staleKey, 'unknown')
+
+      const admittedBehindKey = encodeIngressDeliveryKey({
+        provider: 'feishu', appId: APP, tenantId: ORG, chatId: GRP_CHAT, senderId: SENDER, eventId: 'evt-r1-admitted-behind',
+        senderFamily: 'open_id', chatType: 'group',
+      })
+      await ingressStorage.recordDeliveryReceived({
+        deliveryKey: admittedBehindKey,
+        operatorId: 'op-alice',
+        targetTenantId: TENANT,
+        prompt: 'Already admitted group turn',
+      })
+      await ingressStorage.updateDeliveryStatus(admittedBehindKey, 'in_flight', 'ses-behind')
+      deliveryStates.set(admittedBehindKey, 'completed')
+
+      const freshBehind = await ingress.handleIncomingMessage({
+        provider: 'feishu',
+        appId: parseFeishuAppId(APP),
+        tenantId: parseFeishuTenantId(ORG),
+        chatId: parseFeishuChatId(GRP_CHAT),
+        chatType: 'group',
+        senderId: parseFeishuSenderId(SENDER),
+        senderFamily: 'open_id',
+        eventId: parseFeishuEventId('evt-r1-fresh-behind-unknown'),
+        messageId: 'om-r1-fresh-behind-unknown',
+        text: '@_user_1 Fresh group behind stale unknown',
+        createTime: Date.now(),
+        mentions: [{ key: '@_user_1', openId: BOT, name: 'Bot' }],
+        attachments: makeAttachment('grp-behind'),
+      })
+
+      // 3a. While stale unknown IS still active (admitted) on runtime: already-admitted group still settles,
+      //     while fresh received group honors tenantBusy with 0 attachment downloads!
+      staleUnknownRuntimeState = 'admitted'
+      await ingress.dispatchPending()
+      expect(ingressStorage.getDelivery(admittedBehindKey)?.outboxStatus).toBe('sent')
+      expect(ingressStorage.getDelivery(freshBehind.deliveryKey)?.status).toBe('received')
+      expect(downloadCalls.filter(k => k === 'grp-behind')).toHaveLength(0)
+
+      // 3b. Once stale unknown is not_found on runtime, fresh received group admits, downloads once, and settles!
+      staleUnknownRuntimeState = 'not_found'
+      await ingress.dispatchPending()
+      expect(downloadCalls.filter(k => k === 'grp-behind')).toHaveLength(1)
+      expect(ingressStorage.getDelivery(freshBehind.deliveryKey)?.outboxStatus).toBe('sent')
+
+      // 4. Binding revocation while a received DM with cached staged attachment is deferred cancels & cleans staging!
+      const revDm = await ingress.handleIncomingMessage({
+        provider: 'feishu',
+        appId: parseFeishuAppId(APP),
+        tenantId: parseFeishuTenantId(ORG),
+        chatId: parseFeishuChatId(DM_CHAT),
+        chatType: 'p2p',
+        senderId: parseFeishuSenderId(SENDER),
+        senderFamily: 'open_id',
+        eventId: parseFeishuEventId('evt-r1-dm-revoke-deferred'),
+        messageId: 'om-r1-dm-revoke-deferred',
+        text: 'Deferred DM before revocation',
+        createTime: Date.now(),
+        attachments: makeAttachment('dm-rev'),
+      })
+      externalBusyPassesRemaining = 1
+      await expect(ingress.dispatchPending()).rejects.toSatisfy(isRecoverableDispatchBusy)
+      await ingress.revokeBinding(encodeOperatorBindingKey('feishu', APP, ORG, DM_CHAT, SENDER))
+      expect(cancelledKeys).toContain(revDm.deliveryKey)
+      await ingress.dispatchPending()
+      expect(ingressStorage.getDelivery(revDm.deliveryKey)?.status).toBe('failed')
+    } finally {
+      await ingress.close()
+      await facility.closeAll()
+      await sqlite.close()
+      unreg()
+      await ctx.fiber.dispose()
+      await rm(root, { recursive: true, force: true })
+    }
   })
 })

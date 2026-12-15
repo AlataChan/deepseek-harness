@@ -62,7 +62,7 @@ function makeMockBroker(overrides: Partial<NativeAdminBrokerClient> = {}): Nativ
   }
 }
 
-const CAPABILITIES: LinuxCapabilitiesSnapshot = {
+const CAPABILITIES: NonNullable<CloudOrgConnectionSummary['capabilities']> = {
   protocolVersions: [1],
   manifestVersions: [1, 2, 3],
   runtimeVersion: '0.2.1-alpha.1',

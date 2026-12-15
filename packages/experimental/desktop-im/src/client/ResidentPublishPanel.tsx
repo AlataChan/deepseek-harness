@@ -582,7 +582,7 @@ export function ResidentPublishPanel({ actions, localDingTalk, t }: {
               role="tab"
               aria-selected={activeTab === 'tasks'}
               className={`${css.tabBtn} ${activeTab === 'tasks' ? css.tabActive : ''}`}
-              onClick={() => setActiveTab('tasks')}
+              onClick={() => { setActiveTab('tasks') }}
               data-testid="cloud-tab-tasks"
             >
               {t('cloudTabTasksArtifacts')}
@@ -594,7 +594,7 @@ export function ResidentPublishPanel({ actions, localDingTalk, t }: {
               role="tab"
               aria-selected={activeTab === 'projectPub'}
               className={`${css.tabBtn} ${activeTab === 'projectPub' ? css.tabActive : ''}`}
-              onClick={() => setActiveTab('projectPub')}
+              onClick={() => { setActiveTab('projectPub') }}
               data-testid="cloud-tab-project-pub"
             >
               <span>{t('cloudTabProjectPubInbox')}</span>

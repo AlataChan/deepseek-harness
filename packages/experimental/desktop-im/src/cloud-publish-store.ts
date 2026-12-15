@@ -2125,7 +2125,7 @@ export class CloudPublishStore {
     readonly taskId?: string | undefined
     readonly projectCode?: string | undefined
   }): Promise<readonly CloudContinuationRecordClient[]> {
-    const snapshot = await this.mutate(async () => [...this.state.continuations])
+    const snapshot = await this.mutate(() => [...this.state.continuations])
     const filtered = snapshot.filter((entry) => {
       if (filter?.taskId !== undefined && entry.taskId !== filter.taskId) return false
       if (filter?.projectCode !== undefined && entry.projectCode !== filter.projectCode) return false
@@ -2143,7 +2143,7 @@ export class CloudPublishStore {
    */
   async verifyCloudContinuation(continuationId: string): Promise<CloudContinuationRecordClient> {
     const id = z.uuid().parse(continuationId)
-    const stored = await this.mutate(async () => this.state.continuations.find(entry => entry.continuationId === id))
+    const stored = await this.mutate(() => this.state.continuations.find(entry => entry.continuationId === id))
     if (!stored) {
       throw new RemoteError('desktopIm/cloud-continuation-missing', `Local continuation '${id}' not found`, {})
     }
@@ -2634,7 +2634,7 @@ export class CloudPublishStore {
     await writeFileAtomic(this.file(), `${JSON.stringify(this.state)}\n`, { mode: 0o600, dirMode: 0o700 })
   }
 
-  private mutate<T>(work: () => Promise<T>): Promise<T> {
+  private mutate<T>(work: () => Promise<T> | T): Promise<T> {
     if (this.disposed) return Promise.reject(new RemoteError('desktopIm/closed', 'Desktop IM is closed', {}))
     const next = this.tail.then(
       () => (this.disposed ? Promise.reject(new RemoteError('desktopIm/closed', 'Desktop IM is closed', {})) : work()),
