@@ -378,6 +378,13 @@ export class CloudScheduleService {
       }
     }
 
+    // Reconcile durable rule accounting from persisted terminal occurrences BEFORE checking
+    // ScheduleService mount status, pre-send delivery, or registering timers so any partial
+    // write (terminal occurrence persisted before schedule update) recovers idempotently.
+    for (const [scheduleRuleId] of this.schedules.entries()) {
+      await this.withRuleLock(scheduleRuleId, () => this.reconcileRuleAccountingLocked(scheduleRuleId))
+    }
+
     if (this.scheduleService === undefined) return
     this.unregisterDispatcher?.()
     this.unregisterDispatcher = undefined
@@ -556,11 +563,14 @@ export class CloudScheduleService {
       throw new CloudScheduleError('INVALID_SCHEDULE_INPUT', 400, parsed.error.issues[0]?.message ?? 'Invalid schedule update')
     }
     const input = parsed.data
-    const existing = this.schedules.get(input.scheduleRuleId)
-    if (!existing) {
+    const storedExisting = this.schedules.get(input.scheduleRuleId)
+    if (!storedExisting) {
       throw new CloudScheduleError('SCHEDULE_NOT_FOUND', 404, `Schedule '${input.scheduleRuleId}' was not found`)
     }
+    const existing = this.projectScheduleRecord(storedExisting).record
     if (existing.state === 'stopped' || existing.state === 'completed') {
+      const healed = await this.withRuleLock(input.scheduleRuleId, () => this.reconcileRuleAccountingLocked(input.scheduleRuleId))
+      await this.deactivateInScheduleService(healed.deactivateServiceId)
       throw new CloudScheduleError('SCHEDULE_ALREADY_STOPPED', 409, `Schedule '${existing.scheduleRuleId}' is already ${existing.state}`)
     }
     const nowIso = this.now().toISOString()
@@ -595,7 +605,8 @@ export class CloudScheduleService {
       })
     }
     const merged = await this.withRuleLock(input.scheduleRuleId, async () => {
-      const latest = this.schedules.get(input.scheduleRuleId)
+      const reconciled = await this.reconcileRuleAccountingLocked(input.scheduleRuleId)
+      const latest = reconciled.schedule
       if (!latest) {
         throw new CloudScheduleError('SCHEDULE_NOT_FOUND', 404, `Schedule '${input.scheduleRuleId}' was not found`)
       }
@@ -645,10 +656,11 @@ export class CloudScheduleService {
    */
   async stopSchedule(scheduleRuleId: string, actorMemberId: string, reason?: string): Promise<CloudScheduleRecord> {
     const stopped = await this.withRuleLock(scheduleRuleId, async () => {
-      const existing = this.schedules.get(scheduleRuleId)
-      if (!existing) {
+      const stored = this.schedules.get(scheduleRuleId)
+      if (!stored) {
         throw new CloudScheduleError('SCHEDULE_NOT_FOUND', 404, `Schedule '${scheduleRuleId}' was not found`)
       }
+      const existing = this.projectScheduleRecord(stored).record
       const nowIso = this.now().toISOString()
       const record: CloudScheduleRecord = {
         ...existing,
@@ -733,6 +745,7 @@ export class CloudScheduleService {
       )
     }
     const settled = await this.withRuleLock(initialExisting.scheduleRuleId, async () => {
+      await this.reconcileRuleAccountingLocked(initialExisting.scheduleRuleId)
       const existing = this.occurrences.get(input.occurrenceKey)
       if (!existing) {
         throw new CloudScheduleError('OCCURRENCE_NOT_FOUND', 404, `Occurrence '${input.occurrenceKey}' was not found`)
@@ -744,7 +757,6 @@ export class CloudScheduleService {
           `Occurrence '${existing.occurrenceKey}' is currently in flight and cannot be reconciled yet`,
         )
       }
-      const nowIso = this.now().toISOString()
       if (input.action === 'confirm_recipient_receipt') {
         if (existing.deliveryStatus !== 'sent' && existing.deliveryStatus !== 'platform_accepted') {
           throw new CloudScheduleError(
@@ -753,6 +765,7 @@ export class CloudScheduleService {
             `Cannot confirm recipient receipt while deliveryStatus is '${existing.deliveryStatus}'`,
           )
         }
+        const nowIso = this.now().toISOString()
         const updated: CloudScheduleOccurrenceRecord = {
           ...existing,
           deliveryStatus: 'sent',
@@ -765,10 +778,11 @@ export class CloudScheduleService {
           updatedAt: nowIso,
         }
         await this.occurrences.put(updated.occurrenceKey, updated)
+        const reconciled = await this.reconcileRuleAccountingLocked(existing.scheduleRuleId)
         return {
           occurrence: updated,
-          schedule: this.schedules.get(existing.scheduleRuleId) ?? null,
-          deactivateServiceId: null as string | null,
+          schedule: reconciled.schedule,
+          deactivateServiceId: reconciled.deactivateServiceId,
         }
       }
 
@@ -779,20 +793,21 @@ export class CloudScheduleService {
           `Occurrence '${existing.occurrenceKey}' is '${existing.deliveryStatus}', not 'uncertain'`,
         )
       }
+      const settledAt = this.nextMonotonicSettledAt(existing.scheduleRuleId)
       if (input.action === 'confirm_delivered') {
         const updated: CloudScheduleOccurrenceRecord = {
           ...existing,
           deliveryStatus: 'sent',
           deliveryReceiptKind: 'recipient_confirmed',
-          recipientConfirmedAt: nowIso,
+          recipientConfirmedAt: settledAt,
           reconciliationAction: 'confirm_delivered',
           reconciliationNote: input.note ?? null,
           reconciledByMemberId: actorMemberId,
-          reconciledAt: nowIso,
-          updatedAt: nowIso,
+          reconciledAt: settledAt,
+          updatedAt: settledAt,
         }
         await this.occurrences.put(updated.occurrenceKey, updated)
-        const counted = await this.recordDeliveredRunCountLocked(existing.scheduleRuleId, existing.occurrenceAt)
+        const counted = await this.reconcileRuleAccountingLocked(existing.scheduleRuleId)
         return {
           occurrence: updated,
           schedule: counted.schedule,
@@ -805,14 +820,11 @@ export class CloudScheduleService {
         reconciliationAction: 'mark_failed',
         reconciliationNote: input.note ?? null,
         reconciledByMemberId: actorMemberId,
-        reconciledAt: nowIso,
-        updatedAt: nowIso,
+        reconciledAt: settledAt,
+        updatedAt: settledAt,
       }
       await this.occurrences.put(updated.occurrenceKey, updated)
-      const failed = await this.recordFailedRunLocked(
-        existing.scheduleRuleId,
-        input.note ?? 'Marked failed during operator reconciliation',
-      )
+      const failed = await this.reconcileRuleAccountingLocked(existing.scheduleRuleId)
       return {
         occurrence: updated,
         schedule: failed.schedule,
@@ -837,7 +849,7 @@ export class CloudScheduleService {
   } = {}): readonly CloudScheduleRecord[] {
     const allowedSet = filter.allowedProjects ? new Set(filter.allowedProjects) : undefined
     return [...this.schedules.entries()]
-      .map(([, record]) => record)
+      .map(([, record]) => this.projectScheduleRecord(record).record)
       .filter((record) => {
         if (filter.projectCode !== undefined && record.projectCode !== filter.projectCode) return false
         if (filter.state !== undefined && record.state !== filter.state) return false
@@ -857,10 +869,10 @@ export class CloudScheduleService {
     readonly schedule: CloudScheduleRecord
     readonly occurrences: readonly CloudScheduleOccurrenceRecord[]
   } | undefined {
-    const schedule = this.schedules.get(scheduleRuleId)
-    if (!schedule) return undefined
+    const stored = this.schedules.get(scheduleRuleId)
+    if (!stored) return undefined
     return {
-      schedule,
+      schedule: this.projectScheduleRecord(stored).record,
       occurrences: this.listOccurrences({ scheduleRuleId }),
     }
   }
@@ -921,8 +933,9 @@ export class CloudScheduleService {
         () => this.processOccurrence(schedule, { occurrenceAt, manual: context.manual }, occurrenceKey),
       )
       this.lastHandledOccurrenceKeyByRuleId.set(scheduleRuleId, settled.occurrenceKey)
-      const liveSchedule = this.schedules.get(scheduleRuleId)
-      return toScheduleServiceOutcome(settled, liveSchedule?.state ?? schedule.state)
+      const storedLive = this.schedules.get(scheduleRuleId)
+      const liveState = storedLive ? this.projectScheduleRecord(storedLive).record.state : schedule.state
+      return toScheduleServiceOutcome(settled, liveState)
     } finally {
       const currentCount = this.activeSchedulerDispatchCountByServiceId.get(context.scheduleId) ?? 1
       if (currentCount <= 1) this.activeSchedulerDispatchCountByServiceId.delete(context.scheduleId)
@@ -1043,6 +1056,7 @@ export class CloudScheduleService {
     occurrenceKey: string,
   ): Promise<CloudScheduleOccurrenceRecord> {
     const admission = await this.withRuleLock(schedule.scheduleRuleId, async () => {
+      const reconciled = await this.reconcileRuleAccountingLocked(schedule.scheduleRuleId)
       const existing = this.occurrences.get(occurrenceKey)
       if (existing !== undefined) {
         if (existing.deliveryStatus === 'sending') {
@@ -1057,7 +1071,7 @@ export class CloudScheduleService {
             action: 'return' as const,
             record: uncertain,
             notifyUpdated: true,
-            deactivateServiceId: null as string | null,
+            deactivateServiceId: reconciled.deactivateServiceId,
           }
         }
         if (existing.deliveryStatus !== 'pending') {
@@ -1065,7 +1079,7 @@ export class CloudScheduleService {
             action: 'return' as const,
             record: existing,
             notifyUpdated: false,
-            deactivateServiceId: null as string | null,
+            deactivateServiceId: reconciled.deactivateServiceId,
           }
         }
         if (existing.sendStartedAt !== null) {
@@ -1080,13 +1094,14 @@ export class CloudScheduleService {
             action: 'return' as const,
             record: uncertain,
             notifyUpdated: true,
-            deactivateServiceId: null as string | null,
+            deactivateServiceId: reconciled.deactivateServiceId,
           }
         }
         if (existing.executionStatus === 'completed') {
           return {
             action: 'deliver' as const,
             record: existing,
+            deactivateServiceId: reconciled.deactivateServiceId,
           }
         }
       }
@@ -1094,7 +1109,7 @@ export class CloudScheduleService {
       const nowIso = this.now().toISOString()
       const occMs = Date.parse(context.occurrenceAt)
       const checkMs = Number.isFinite(occMs) ? occMs : this.now().getTime()
-      const liveSchedule = this.schedules.get(schedule.scheduleRuleId) ?? schedule
+      const liveSchedule = reconciled.schedule ?? this.schedules.get(schedule.scheduleRuleId) ?? schedule
       const deliveryKey = JSON.stringify([
         liveSchedule.recipient.channel,
         liveSchedule.recipient.appId,
@@ -1110,7 +1125,7 @@ export class CloudScheduleService {
           action: 'return' as const,
           record: skipped,
           notifyUpdated: false,
-          deactivateServiceId: null as string | null,
+          deactivateServiceId: reconciled.deactivateServiceId ?? liveSchedule.scheduleServiceId,
         }
       }
       const limit = this.evaluateAdmissionLimit(liveSchedule, checkMs, occurrenceKey)
@@ -1130,7 +1145,7 @@ export class CloudScheduleService {
           action: 'return' as const,
           record: skipped,
           notifyUpdated: false,
-          deactivateServiceId: null as string | null,
+          deactivateServiceId: reconciled.deactivateServiceId,
         }
       }
 
@@ -1170,7 +1185,7 @@ export class CloudScheduleService {
           action: 'return' as const,
           record: suppressed,
           notifyUpdated: false,
-          deactivateServiceId: null as string | null,
+          deactivateServiceId: reconciled.deactivateServiceId,
         }
       }
 
@@ -1220,6 +1235,7 @@ export class CloudScheduleService {
       return admission.record
     }
     if (admission.action === 'deliver') {
+      await this.deactivateInScheduleService(admission.deactivateServiceId)
       return this.deliverCompletedOccurrence(schedule, admission.record)
     }
 
@@ -1239,15 +1255,16 @@ export class CloudScheduleService {
         const reason = error instanceof Error ? error.message : 'Scheduled execution failed'
         const failureResult = await this.withRuleLock(liveSchedule.scheduleRuleId, async () => {
           this.clearActiveExecution(liveSchedule.scheduleRuleId, occurrenceKey)
+          const settledAt = this.nextMonotonicSettledAt(liveSchedule.scheduleRuleId)
           const failed: CloudScheduleOccurrenceRecord = {
             ...admitted,
             executionStatus: 'failed',
             deliveryStatus: 'failed',
             reason,
-            updatedAt: this.now().toISOString(),
+            updatedAt: settledAt,
           }
           await this.occurrences.put(occurrenceKey, failed)
-          const recorded = await this.recordFailedRunLocked(liveSchedule.scheduleRuleId, reason)
+          const recorded = await this.reconcileRuleAccountingLocked(liveSchedule.scheduleRuleId)
           return { failed, deactivateServiceId: recorded.deactivateServiceId }
         })
         await this.deactivateInScheduleService(failureResult.deactivateServiceId)
@@ -1274,7 +1291,8 @@ export class CloudScheduleService {
     occurrence: CloudScheduleOccurrenceRecord,
   ): Promise<CloudScheduleOccurrenceRecord> {
     const preSend = await this.withRuleLock(schedule.scheduleRuleId, async () => {
-      const liveSchedule = this.schedules.get(schedule.scheduleRuleId) ?? schedule
+      const reconciled = await this.reconcileRuleAccountingLocked(schedule.scheduleRuleId)
+      const liveSchedule = reconciled.schedule ?? this.schedules.get(schedule.scheduleRuleId) ?? schedule
       const currentOccurrence = this.occurrences.get(occurrence.occurrenceKey) ?? occurrence
       const nowIso = this.now().toISOString()
       if (currentOccurrence.deliveryStatus === 'sending' || currentOccurrence.sendStartedAt !== null) {
@@ -1290,7 +1308,7 @@ export class CloudScheduleService {
           action: 'return' as const,
           record: uncertain,
           notifyUpdated: true,
-          deactivateServiceId: null as string | null,
+          deactivateServiceId: reconciled.deactivateServiceId,
         }
       }
       if (currentOccurrence.deliveryStatus !== 'pending') {
@@ -1299,7 +1317,7 @@ export class CloudScheduleService {
           action: 'return' as const,
           record: currentOccurrence,
           notifyUpdated: false,
-          deactivateServiceId: null as string | null,
+          deactivateServiceId: reconciled.deactivateServiceId,
         }
       }
       if (liveSchedule.state !== 'active') {
@@ -1315,7 +1333,7 @@ export class CloudScheduleService {
           action: 'return' as const,
           record: suppressed,
           notifyUpdated: true,
-          deactivateServiceId: null as string | null,
+          deactivateServiceId: reconciled.deactivateServiceId ?? liveSchedule.scheduleServiceId,
         }
       }
       const occMs = Date.parse(currentOccurrence.occurrenceAt)
@@ -1351,7 +1369,7 @@ export class CloudScheduleService {
           action: 'return' as const,
           record: suppressed,
           notifyUpdated: true,
-          deactivateServiceId: null as string | null,
+          deactivateServiceId: reconciled.deactivateServiceId,
         }
       }
       const liveAuth = this.hooks.checkRecipientLiveAuthorization(liveSchedule)
@@ -1368,7 +1386,7 @@ export class CloudScheduleService {
           action: 'return' as const,
           record: suppressed,
           notifyUpdated: true,
-          deactivateServiceId: null as string | null,
+          deactivateServiceId: reconciled.deactivateServiceId,
         }
       }
 
@@ -1416,7 +1434,7 @@ export class CloudScheduleService {
     }
 
     const settled = await this.withRuleLock(liveSchedule.scheduleRuleId, async () => {
-      const settledAt = this.now().toISOString()
+      const settledAt = this.nextMonotonicSettledAt(liveSchedule.scheduleRuleId)
       if (outcome.kind === 'sent') {
         const sent: CloudScheduleOccurrenceRecord = {
           ...sending,
@@ -1427,7 +1445,7 @@ export class CloudScheduleService {
           updatedAt: settledAt,
         }
         await this.occurrences.put(sent.occurrenceKey, sent)
-        const counted = await this.recordDeliveredRunCountLocked(liveSchedule.scheduleRuleId, sending.occurrenceAt)
+        const counted = await this.reconcileRuleAccountingLocked(liveSchedule.scheduleRuleId)
         return { record: sent, deactivateServiceId: counted.deactivateServiceId }
       }
       if (outcome.kind === 'platform_accepted') {
@@ -1440,7 +1458,7 @@ export class CloudScheduleService {
           updatedAt: settledAt,
         }
         await this.occurrences.put(accepted.occurrenceKey, accepted)
-        const counted = await this.recordDeliveredRunCountLocked(liveSchedule.scheduleRuleId, sending.occurrenceAt)
+        const counted = await this.reconcileRuleAccountingLocked(liveSchedule.scheduleRuleId)
         return { record: accepted, deactivateServiceId: counted.deactivateServiceId }
       }
       if (outcome.kind === 'uncertain') {
@@ -1460,7 +1478,7 @@ export class CloudScheduleService {
         updatedAt: settledAt,
       }
       await this.occurrences.put(failed.occurrenceKey, failed)
-      const recorded = await this.recordFailedRunLocked(liveSchedule.scheduleRuleId, outcome.error)
+      const recorded = await this.reconcileRuleAccountingLocked(liveSchedule.scheduleRuleId)
       return { record: failed, deactivateServiceId: recorded.deactivateServiceId }
     })
 
@@ -1510,6 +1528,160 @@ export class CloudScheduleService {
     return record
   }
 
+  private effectiveSettlementTimestamp(occurrence: CloudScheduleOccurrenceRecord): string {
+    if (occurrence.reconciliationAction === 'confirm_recipient_receipt') {
+      return occurrence.sendStartedAt ?? occurrence.createdAt
+    }
+    return occurrence.reconciledAt ?? occurrence.updatedAt
+  }
+
+  private nextMonotonicSettledAt(scheduleRuleId: string): string {
+    let maxMs = this.now().getTime()
+    for (const [, occurrence] of this.occurrences.entries()) {
+      if (occurrence.scheduleRuleId !== scheduleRuleId) continue
+      if (
+        occurrence.deliveryStatus === 'sent'
+        || occurrence.deliveryStatus === 'platform_accepted'
+        || occurrence.deliveryStatus === 'failed'
+      ) {
+        const ts = Date.parse(this.effectiveSettlementTimestamp(occurrence))
+        if (Number.isFinite(ts) && ts >= maxMs) {
+          maxMs = ts + 1
+        }
+      }
+    }
+    return new Date(maxMs).toISOString()
+  }
+
+  private projectScheduleRecord(schedule: CloudScheduleRecord): {
+    readonly record: CloudScheduleRecord
+    readonly changed: boolean
+    readonly transitionedToCompleted: boolean
+  } {
+    const terminalOutcomes: CloudScheduleOccurrenceRecord[] = []
+    let deliveredCount = 0
+    let latestDeliveredOccurrenceAt = schedule.lastOccurrenceAt
+    let latestDeliveredSettledAt: string | null = null
+
+    for (const [, occurrence] of this.occurrences.entries()) {
+      if (occurrence.scheduleRuleId !== schedule.scheduleRuleId) continue
+      if (occurrence.deliveryStatus === 'sent' || occurrence.deliveryStatus === 'platform_accepted') {
+        deliveredCount += 1
+        terminalOutcomes.push(occurrence)
+        const settledAt = this.effectiveSettlementTimestamp(occurrence)
+        if (latestDeliveredSettledAt === null || settledAt >= latestDeliveredSettledAt) {
+          latestDeliveredSettledAt = settledAt
+          latestDeliveredOccurrenceAt = occurrence.occurrenceAt
+        }
+      } else if (occurrence.deliveryStatus === 'failed') {
+        terminalOutcomes.push(occurrence)
+      }
+    }
+
+    terminalOutcomes.sort((left, right) => {
+      const settledCmp = this.effectiveSettlementTimestamp(left).localeCompare(this.effectiveSettlementTimestamp(right))
+      if (settledCmp !== 0) return settledCmp
+      const createdCmp = left.createdAt.localeCompare(right.createdAt)
+      if (createdCmp !== 0) return createdCmp
+      return left.occurrenceKey.localeCompare(right.occurrenceKey)
+    })
+
+    let trailingFailures = 0
+    let latestFailure: CloudScheduleOccurrenceRecord | null = null
+    for (let index = terminalOutcomes.length - 1; index >= 0; index -= 1) {
+      const entry = terminalOutcomes[index]
+      if (entry === undefined) continue
+      if (entry.deliveryStatus === 'failed') {
+        trailingFailures += 1
+        if (latestFailure === null) latestFailure = entry
+      } else {
+        break
+      }
+    }
+
+    const nextRunCount = Math.max(schedule.runCount, deliveredCount)
+    const nextConsecutiveFailures = terminalOutcomes.length > 0
+      ? trailingFailures
+      : schedule.consecutiveFailures
+
+    let nextState = schedule.state
+    let nextStopReason = schedule.stopReason
+    let nextStoppedAt = schedule.stoppedAt
+    let transitionedToCompleted = false
+
+    if (nextState === 'active') {
+      if (schedule.stopCondition.maxRuns !== null && nextRunCount >= schedule.stopCondition.maxRuns) {
+        nextState = 'completed'
+        nextStopReason = `Reached maxRuns limit (${schedule.stopCondition.maxRuns})`
+        nextStoppedAt = latestDeliveredSettledAt ?? this.now().toISOString()
+        transitionedToCompleted = true
+      } else if (
+        schedule.stopCondition.stopOnFailure
+        && latestFailure !== null
+        && trailingFailures > 0
+        && (
+          trailingFailures > schedule.consecutiveFailures
+          || this.effectiveSettlementTimestamp(latestFailure) >= schedule.updatedAt
+        )
+      ) {
+        const failReason = latestFailure.reconciliationAction === 'mark_failed'
+          ? (latestFailure.reconciliationNote ?? 'Marked failed during operator reconciliation')
+          : (latestFailure.reason ?? 'Scheduled occurrence failed')
+        nextState = 'completed'
+        nextStopReason = `Stopped after failure: ${failReason.slice(0, 200)}`
+        nextStoppedAt = this.effectiveSettlementTimestamp(latestFailure)
+        transitionedToCompleted = true
+      }
+    }
+
+    const changed = nextRunCount !== schedule.runCount
+      || nextConsecutiveFailures !== schedule.consecutiveFailures
+      || latestDeliveredOccurrenceAt !== schedule.lastOccurrenceAt
+      || nextState !== schedule.state
+      || nextStopReason !== schedule.stopReason
+      || nextStoppedAt !== schedule.stoppedAt
+
+    if (!changed) {
+      return { record: schedule, changed: false, transitionedToCompleted: false }
+    }
+
+    const nextUpdatedAt = nextStoppedAt !== null && nextStoppedAt > schedule.updatedAt
+      ? nextStoppedAt
+      : this.now().toISOString()
+
+    return {
+      record: {
+        ...schedule,
+        runCount: nextRunCount,
+        consecutiveFailures: nextConsecutiveFailures,
+        lastOccurrenceAt: latestDeliveredOccurrenceAt,
+        state: nextState,
+        stopReason: nextStopReason,
+        stoppedAt: nextStoppedAt,
+        updatedAt: nextUpdatedAt,
+      },
+      changed: true,
+      transitionedToCompleted,
+    }
+  }
+
+  private async reconcileRuleAccountingLocked(
+    scheduleRuleId: string,
+  ): Promise<{ readonly schedule: CloudScheduleRecord | null; readonly deactivateServiceId: string | null }> {
+    const existing = this.schedules.get(scheduleRuleId)
+    if (!existing) return { schedule: null, deactivateServiceId: null }
+    const projected = this.projectScheduleRecord(existing)
+    if (projected.changed) {
+      await this.schedules.put(projected.record.scheduleRuleId, projected.record)
+    }
+    return {
+      schedule: projected.record,
+      deactivateServiceId: projected.record.state === 'completed' || projected.record.state === 'stopped'
+        ? projected.record.scheduleServiceId
+        : null,
+    }
+  }
+
   private async deactivateInScheduleService(scheduleServiceId: string | null): Promise<void> {
     if (this.closing || this.scheduleService === undefined || scheduleServiceId === null) return
     // When running inside ScheduleService's own serialized dispatch for this task, return `nextStatus: 'ended'`
@@ -1542,47 +1714,6 @@ export class CloudScheduleService {
       schedule: completed,
       deactivateServiceId: completed.scheduleServiceId,
     }
-  }
-
-  private async recordDeliveredRunCountLocked(
-    scheduleRuleId: string,
-    occurrenceAt: string,
-  ): Promise<{ readonly schedule: CloudScheduleRecord | null; readonly deactivateServiceId: string | null }> {
-    const existing = this.schedules.get(scheduleRuleId)
-    if (!existing) return { schedule: null, deactivateServiceId: null }
-    const nowIso = this.now().toISOString()
-    const nextCount = existing.runCount + 1
-    const updated: CloudScheduleRecord = {
-      ...existing,
-      runCount: nextCount,
-      consecutiveFailures: 0,
-      lastOccurrenceAt: occurrenceAt,
-      updatedAt: nowIso,
-    }
-    await this.schedules.put(updated.scheduleRuleId, updated)
-    if (updated.state === 'active' && updated.stopCondition.maxRuns !== null && nextCount >= updated.stopCondition.maxRuns) {
-      return this.completeScheduleByConditionLocked(updated, `Reached maxRuns limit (${updated.stopCondition.maxRuns})`)
-    }
-    return { schedule: updated, deactivateServiceId: null }
-  }
-
-  private async recordFailedRunLocked(
-    scheduleRuleId: string,
-    reason: string,
-  ): Promise<{ readonly schedule: CloudScheduleRecord | null; readonly deactivateServiceId: string | null }> {
-    const existing = this.schedules.get(scheduleRuleId)
-    if (!existing) return { schedule: null, deactivateServiceId: null }
-    const nowIso = this.now().toISOString()
-    const updated: CloudScheduleRecord = {
-      ...existing,
-      consecutiveFailures: existing.consecutiveFailures + 1,
-      updatedAt: nowIso,
-    }
-    await this.schedules.put(updated.scheduleRuleId, updated)
-    if (updated.state === 'active' && updated.stopCondition.stopOnFailure) {
-      return this.completeScheduleByConditionLocked(updated, `Stopped after failure: ${reason.slice(0, 200)}`)
-    }
-    return { schedule: updated, deactivateServiceId: null }
   }
 }
 

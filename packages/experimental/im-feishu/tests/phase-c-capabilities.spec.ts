@@ -1477,6 +1477,416 @@ describe('Phase C Cap 9: Lifecycle-managed scheduler, stop conditions, restart d
 
     await stack2.shutdown()
   })
+
+  it('recovers terminal occurrence accounting idempotently across simulated storage interruptions on either side of the schedule write, elapsed timers, and second restarts', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date('2026-12-20T00:00:00.000Z'))
+    const dir = await mkdtemp(join(tmpdir(), 'dsh-phase-c-cap9-durable-settle-'))
+    cleanups.push(() => rm(dir, { recursive: true, force: true }))
+    const dbPath = join(dir, 'cap9-durable-settle.sqlite')
+
+    const recipient = {
+      channel: 'feishu' as const,
+      appId: 'cli_app_feishu',
+      enterpriseId: 'org_qinghe',
+      personKey: 'feishu:cli_app_feishu:org_qinghe:open_id:ou_alice',
+      memberId: 'member-alice',
+      destinationChatId: 'oc_dm_alice',
+      destinationType: 'p2p' as const,
+    }
+
+    const sendCountsByRule = new Map<string, number>()
+    const nextOutcomeByKey = new Map<string, CloudScheduleOutboundOutcome>()
+
+    const openDurableStack = async () => {
+      const ctx = new Context()
+      await ctx.plugin(SessionStore)
+      await ctx.plugin(SessionProjectionRegistry)
+      await ctx.plugin(AgentRegistry)
+      await ctx.plugin(SystemPrompt, {})
+      await ctx.plugin(ToolRuntime)
+      await ctx.plugin(Storage)
+      const backend = new SqliteStorageBackend({ path: dbPath, journalMode: 'wal' })
+      const unregisterBackend = ctx.storage.backend.register('sqlite:phase-c-durable-settle', backend)
+      const domains = new DomainFacility(ctx, { backend: 'sqlite:phase-c-durable-settle', routes: {} })
+      ctx.provide('storageDomain', domains)
+      ctx.on('session/flush', async () => {})
+      ctx.provide('sessionPersistence', { stat: async () => undefined } as never)
+      await ctx.plugin(ScheduleService, {})
+      const scheduleSvc = ctx.schedule
+      const domain = await domains.open(cloudSchedulesDomainSpec)
+      let failNextSchedulePut: string | null = null
+      let failNextOccurrencePut: { readonly matchStatus: string; readonly message: string } | null = null
+      let failNextScheduleServiceEdit: string | null = null
+
+      const schedulesTable = domain.table('schedules')
+      const origSchedulePut = schedulesTable.put.bind(schedulesTable)
+      schedulesTable.put = async (key, value) => {
+        if (failNextSchedulePut !== null) {
+          const msg = failNextSchedulePut
+          failNextSchedulePut = null
+          throw new Error(msg)
+        }
+        return origSchedulePut(key, value)
+      }
+
+      const occurrencesTable = domain.table('occurrences')
+      const origOccPut = occurrencesTable.put.bind(occurrencesTable)
+      occurrencesTable.put = async (key, value) => {
+        if (failNextOccurrencePut !== null && value.deliveryStatus === failNextOccurrencePut.matchStatus) {
+          const msg = failNextOccurrencePut.message
+          failNextOccurrencePut = null
+          throw new Error(msg)
+        }
+        return origOccPut(key, value)
+      }
+
+      const origEdit = scheduleSvc.edit.bind(scheduleSvc)
+      scheduleSvc.edit = async (req, actor, signal) => {
+        if (failNextScheduleServiceEdit !== null && req.action === 'update' && req.patch.active === false) {
+          const msg = failNextScheduleServiceEdit
+          failNextScheduleServiceEdit = null
+          throw new Error(msg)
+        }
+        return origEdit(req, actor, signal)
+      }
+
+      const cloudSched = new CloudScheduleService(domain, scheduleSvc, {
+        tenantId: 'tenant-qinghe',
+        isProjectAuthorized: () => true,
+        activeEmployeeId: () => 'emp-qinghe',
+        checkRecipientLiveAuthorization: () => ({ allowed: true, revisionId: 'rev-1', generation: 1 }),
+        executeScheduledRun: async ({ occurrenceKey }) => ({
+          taskId: `task:${occurrenceKey}`,
+          sessionId: `sess:${occurrenceKey}`,
+          replyText: `Durable settle ${occurrenceKey}`,
+        }),
+        sendOutboundMessage: async ({ schedule, occurrence }): Promise<CloudScheduleOutboundOutcome> => {
+          const count = (sendCountsByRule.get(schedule.scheduleRuleId) ?? 0) + 1
+          sendCountsByRule.set(schedule.scheduleRuleId, count)
+          const scripted = nextOutcomeByKey.get(occurrence.occurrenceKey)
+          if (scripted) {
+            nextOutcomeByKey.delete(occurrence.occurrenceKey)
+            return scripted
+          }
+          return { kind: 'sent', messageId: `om_ds_${schedule.scheduleRuleId.slice(0, 6)}_${count}` }
+        },
+      })
+      await cloudSched.reconcileStartup()
+      const shutdown = createMountedSchedulerShutdown({
+        cloudSched,
+        ctx,
+        domains,
+        unregisterBackend,
+        backend,
+      })
+      cleanups.push(shutdown)
+      return {
+        scheduleSvc,
+        cloudSched,
+        shutdown,
+        injectSchedulePutFailure: (msg: string) => { failNextSchedulePut = msg },
+        injectOccurrencePutFailure: (matchStatus: string, msg: string) => { failNextOccurrencePut = { matchStatus, message: msg } },
+        injectScheduleServiceDeactivateFailure: (msg: string) => { failNextScheduleServiceEdit = msg },
+      }
+    }
+
+    const s1 = await openDurableStack()
+
+    // 1. maxRuns=1 `sent` terminal write succeeds, then `schedules.put` rejects:
+    //    - same-process read reflects completed/runCount=1 immediately
+    //    - elapsed timer across reopen never fires
+    //    - reopen #1 recovers completed/runCount=1 & deactivates ScheduleService
+    //    - later explicit & rule-ID-only triggers are suppressed (0 extra sends)
+    //    - reopen #2 preserves runCount=1 with zero double-accounting
+    const ruleSent = await s1.cloudSched.createSchedule({
+      projectCode: 'proj-qinghe',
+      title: 'Split write sent maxRuns=1',
+      prompt: 'Send once',
+      timing: { kind: 'every', every_seconds: 60 },
+      clientTimeZone: 'UTC',
+      recipient,
+      stopCondition: { maxRuns: 1, endAt: null, stopOnFailure: false },
+    }, 'admin-carol')
+    s1.injectSchedulePutFailure('simulated schedules.put crash after sent')
+    await expect(s1.cloudSched.triggerNow(ruleSent.scheduleRuleId, '2026-12-20T00:00:10.000Z'))
+      .rejects.toThrow(/simulated schedules\.put crash after sent/)
+    expect(sendCountsByRule.get(ruleSent.scheduleRuleId)).toBe(1)
+    expect(s1.cloudSched.getSchedule(ruleSent.scheduleRuleId)?.schedule).toMatchObject({
+      state: 'completed',
+      runCount: 1,
+    })
+
+    // 2. maxRuns=1 `platform_accepted` terminal write succeeds, then `schedules.put` rejects.
+    const ruleAccepted = await s1.cloudSched.createSchedule({
+      projectCode: 'proj-qinghe',
+      title: 'Split write platform_accepted maxRuns=1',
+      prompt: 'Accept once',
+      timing: { kind: 'every', every_seconds: 60 },
+      clientTimeZone: 'UTC',
+      recipient: { ...recipient, channel: 'dingtalk' },
+      stopCondition: { maxRuns: 1, endAt: null, stopOnFailure: false },
+    }, 'admin-carol')
+    const accAt = '2026-12-20T00:00:11.000Z'
+    nextOutcomeByKey.set(`cloud-sched-manual:${ruleAccepted.scheduleRuleId}:${accAt}`, {
+      kind: 'platform_accepted',
+      processQueryKey: 'pqk_split_1',
+    })
+    s1.injectSchedulePutFailure('simulated schedules.put crash after platform_accepted')
+    await expect(s1.cloudSched.triggerNow(ruleAccepted.scheduleRuleId, accAt))
+      .rejects.toThrow(/simulated schedules\.put crash after platform_accepted/)
+    expect(sendCountsByRule.get(ruleAccepted.scheduleRuleId)).toBe(1)
+
+    // 3. maxRuns=1 `confirm_delivered` on uncertain occurrence writes `sent`, then `schedules.put` rejects.
+    const ruleConfirmed = await s1.cloudSched.createSchedule({
+      projectCode: 'proj-qinghe',
+      title: 'Split write confirm_delivered maxRuns=1',
+      prompt: 'Confirm once',
+      timing: { kind: 'every', every_seconds: 60 },
+      clientTimeZone: 'UTC',
+      recipient,
+      stopCondition: { maxRuns: 1, endAt: null, stopOnFailure: false },
+    }, 'admin-carol')
+    const confAt = '2026-12-20T00:00:12.000Z'
+    const confKey = `cloud-sched-manual:${ruleConfirmed.scheduleRuleId}:${confAt}`
+    nextOutcomeByKey.set(confKey, { kind: 'uncertain', error: 'Socket dropped mid-send' })
+    expect((await s1.cloudSched.triggerNow(ruleConfirmed.scheduleRuleId, confAt)).deliveryStatus).toBe('uncertain')
+    s1.injectSchedulePutFailure('simulated schedules.put crash after confirm_delivered')
+    await expect(s1.cloudSched.reconcileOccurrence({
+      occurrenceKey: confKey,
+      action: 'confirm_delivered',
+      note: 'Verified externally',
+    }, 'admin-carol')).rejects.toThrow(/simulated schedules\.put crash after confirm_delivered/)
+    expect(sendCountsByRule.get(ruleConfirmed.scheduleRuleId)).toBe(1)
+
+    // 4. `stopOnFailure=true` definite send failure writes `failed`, then `schedules.put` rejects.
+    const ruleDefFail = await s1.cloudSched.createSchedule({
+      projectCode: 'proj-qinghe',
+      title: 'Split write definite_failure stopOnFailure',
+      prompt: 'Stop on definite failure',
+      timing: { kind: 'every', every_seconds: 60 },
+      clientTimeZone: 'UTC',
+      recipient,
+      stopCondition: { maxRuns: null, endAt: null, stopOnFailure: true },
+    }, 'admin-carol')
+    const dfAt = '2026-12-20T00:00:13.000Z'
+    nextOutcomeByKey.set(`cloud-sched-manual:${ruleDefFail.scheduleRuleId}:${dfAt}`, {
+      kind: 'definite_failure',
+      error: 'HTTP 403 recipient blocked bot',
+    })
+    s1.injectSchedulePutFailure('simulated schedules.put crash after definite_failure')
+    await expect(s1.cloudSched.triggerNow(ruleDefFail.scheduleRuleId, dfAt))
+      .rejects.toThrow(/simulated schedules\.put crash after definite_failure/)
+    expect(sendCountsByRule.get(ruleDefFail.scheduleRuleId)).toBe(1)
+
+    // 5a. `mark_failed` with `stopOnFailure=true` writes `failed`, then `schedules.put` rejects.
+    const ruleMarkFailStop = await s1.cloudSched.createSchedule({
+      projectCode: 'proj-qinghe',
+      title: 'Split write mark_failed stopOnFailure=true',
+      prompt: 'Mark failed stops rule',
+      timing: { kind: 'every', every_seconds: 60 },
+      clientTimeZone: 'UTC',
+      recipient,
+      stopCondition: { maxRuns: 2, endAt: null, stopOnFailure: true },
+    }, 'admin-carol')
+    const mfsAt = '2026-12-20T00:00:14.000Z'
+    const mfsKey = `cloud-sched-manual:${ruleMarkFailStop.scheduleRuleId}:${mfsAt}`
+    nextOutcomeByKey.set(mfsKey, { kind: 'uncertain', error: 'Timeout' })
+    expect((await s1.cloudSched.triggerNow(ruleMarkFailStop.scheduleRuleId, mfsAt)).deliveryStatus).toBe('uncertain')
+    s1.injectSchedulePutFailure('simulated schedules.put crash after mark_failed stop')
+    await expect(s1.cloudSched.reconcileOccurrence({
+      occurrenceKey: mfsKey,
+      action: 'mark_failed',
+      note: 'Confirmed undelivered',
+    }, 'admin-carol')).rejects.toThrow(/simulated schedules\.put crash after mark_failed stop/)
+
+    // 5b. `mark_failed` with `stopOnFailure=false` writes `failed`, then `schedules.put` rejects:
+    //     reopen MUST preserve consecutiveFailures=1, keep active, and allow a later run!
+    const ruleMarkFailOpen = await s1.cloudSched.createSchedule({
+      projectCode: 'proj-qinghe',
+      title: 'Split write mark_failed stopOnFailure=false',
+      prompt: 'Mark failed frees slot',
+      timing: { kind: 'every', every_seconds: 3600 },
+      clientTimeZone: 'UTC',
+      recipient,
+      stopCondition: { maxRuns: 1, endAt: null, stopOnFailure: false },
+    }, 'admin-carol')
+    const mfoAt = '2026-12-20T00:00:15.000Z'
+    const mfoKey = `cloud-sched-manual:${ruleMarkFailOpen.scheduleRuleId}:${mfoAt}`
+    nextOutcomeByKey.set(mfoKey, { kind: 'uncertain', error: 'Timeout' })
+    expect((await s1.cloudSched.triggerNow(ruleMarkFailOpen.scheduleRuleId, mfoAt)).deliveryStatus).toBe('uncertain')
+    s1.injectSchedulePutFailure('simulated schedules.put crash after mark_failed open')
+    await expect(s1.cloudSched.reconcileOccurrence({
+      occurrenceKey: mfoKey,
+      action: 'mark_failed',
+      note: 'Confirmed undelivered, retry permitted',
+    }, 'admin-carol')).rejects.toThrow(/simulated schedules\.put crash after mark_failed open/)
+
+    // 6a. Interruption BEFORE terminal occurrence write (`occurrences.put('sent')` fails while `sending` is on disk):
+    //     reopen MUST preserve uncertainty (`uncertain`), NOT auto-replay, and hold maxRuns=1 capacity!
+    const rulePreTerminal = await s1.cloudSched.createSchedule({
+      projectCode: 'proj-qinghe',
+      title: 'Crash before terminal occurrence put',
+      prompt: 'Preserve uncertainty',
+      timing: { kind: 'every', every_seconds: 3600 },
+      clientTimeZone: 'UTC',
+      recipient,
+      stopCondition: { maxRuns: 1, endAt: null, stopOnFailure: false },
+    }, 'admin-carol')
+    const ptAt = '2026-12-20T00:00:16.000Z'
+    const ptKey = `cloud-sched-manual:${rulePreTerminal.scheduleRuleId}:${ptAt}`
+    s1.injectOccurrencePutFailure('sent', 'simulated crash before terminal sent write')
+    await expect(s1.cloudSched.triggerNow(rulePreTerminal.scheduleRuleId, ptAt))
+      .rejects.toThrow(/simulated crash before terminal sent write/)
+    expect(sendCountsByRule.get(rulePreTerminal.scheduleRuleId)).toBe(1)
+
+    // 6b. Interruption AFTER `schedules.put(completed)` and BEFORE `ScheduleService.edit({ active: false })`:
+    //     reopen MUST deactivate ScheduleService before elapsed timer fires AND never double-count runCount!
+    const ruleAfterScheduleWrite = await s1.cloudSched.createSchedule({
+      projectCode: 'proj-qinghe',
+      title: 'Crash after schedules.put before deactivate',
+      prompt: 'Deactivate on restart without double count',
+      timing: { kind: 'every', every_seconds: 60 },
+      clientTimeZone: 'UTC',
+      recipient,
+      stopCondition: { maxRuns: 1, endAt: null, stopOnFailure: false },
+    }, 'admin-carol')
+    s1.injectScheduleServiceDeactivateFailure('simulated crash before ScheduleService deactivate')
+    await expect(s1.cloudSched.triggerNow(ruleAfterScheduleWrite.scheduleRuleId, '2026-12-20T00:00:17.000Z'))
+      .rejects.toThrow(/simulated crash before ScheduleService deactivate/)
+    expect(sendCountsByRule.get(ruleAfterScheduleWrite.scheduleRuleId)).toBe(1)
+
+    // 7. maxRuns=2 partial recovery preserves remaining capacity (1/2) so 2nd run succeeds and 3rd is denied.
+    const ruleTwoPartial = await s1.cloudSched.createSchedule({
+      projectCode: 'proj-qinghe',
+      title: 'Split write maxRuns=2 partial',
+      prompt: 'Allow 2nd run after recovering 1st',
+      timing: { kind: 'every', every_seconds: 3600 },
+      clientTimeZone: 'UTC',
+      recipient,
+      stopCondition: { maxRuns: 2, endAt: null, stopOnFailure: false },
+    }, 'admin-carol')
+    s1.injectSchedulePutFailure('simulated schedules.put crash on 1st of 2')
+    await expect(s1.cloudSched.triggerNow(ruleTwoPartial.scheduleRuleId, '2026-12-20T00:00:18.000Z'))
+      .rejects.toThrow(/simulated schedules\.put crash on 1st of 2/)
+    expect(sendCountsByRule.get(ruleTwoPartial.scheduleRuleId)).toBe(1)
+
+    // 8. Same-process live trigger AFTER transient schedules.put failure heals rule BEFORE restart (zero gap).
+    const ruleSameProc = await s1.cloudSched.createSchedule({
+      projectCode: 'proj-qinghe',
+      title: 'Same-process heal maxRuns=1',
+      prompt: 'Heal without restart',
+      timing: { kind: 'every', every_seconds: 3600 },
+      clientTimeZone: 'UTC',
+      recipient,
+      stopCondition: { maxRuns: 1, endAt: null, stopOnFailure: false },
+    }, 'admin-carol')
+    s1.injectSchedulePutFailure('simulated transient schedules.put failure')
+    await expect(s1.cloudSched.triggerNow(ruleSameProc.scheduleRuleId, '2026-12-20T00:00:19.000Z'))
+      .rejects.toThrow(/simulated transient schedules\.put failure/)
+    const sameProcNext = await s1.cloudSched.triggerNow(ruleSameProc.scheduleRuleId, '2026-12-20T00:00:25.000Z')
+    expect(sameProcNext.deliveryStatus).toBe('suppressed')
+    expect(sendCountsByRule.get(ruleSameProc.scheduleRuleId)).toBe(1)
+    expect(s1.cloudSched.getSchedule(ruleSameProc.scheduleRuleId)?.schedule).toMatchObject({
+      state: 'completed',
+      runCount: 1,
+    })
+
+    // Shut down stack #1, advance clock past every 60s recurring timer (elapsed timers!), and reopen stack #2.
+    await s1.shutdown()
+    vi.setSystemTime(new Date('2026-12-20T00:03:00.000Z'))
+    const s2 = await openDurableStack()
+    await vi.advanceTimersByTimeAsync(120_000)
+
+    // Verify ALL completed rules recovered accurately, deactivated ScheduleService, and fired 0 elapsed timers!
+    for (const [ruleId, svcId, expected] of [
+      [ruleSent.scheduleRuleId, ruleSent.scheduleServiceId!, { state: 'completed', runCount: 1, consecutiveFailures: 0 }],
+      [ruleAccepted.scheduleRuleId, ruleAccepted.scheduleServiceId!, { state: 'completed', runCount: 1, consecutiveFailures: 0 }],
+      [ruleConfirmed.scheduleRuleId, ruleConfirmed.scheduleServiceId!, { state: 'completed', runCount: 1, consecutiveFailures: 0 }],
+      [ruleDefFail.scheduleRuleId, ruleDefFail.scheduleServiceId!, { state: 'completed', runCount: 0, consecutiveFailures: 1 }],
+      [ruleMarkFailStop.scheduleRuleId, ruleMarkFailStop.scheduleServiceId!, { state: 'completed', runCount: 0, consecutiveFailures: 1 }],
+      [ruleAfterScheduleWrite.scheduleRuleId, ruleAfterScheduleWrite.scheduleServiceId!, { state: 'completed', runCount: 1, consecutiveFailures: 0 }],
+      [ruleSameProc.scheduleRuleId, ruleSameProc.scheduleServiceId!, { state: 'completed', runCount: 1, consecutiveFailures: 0 }],
+    ] as const) {
+      expect(s2.cloudSched.getSchedule(ruleId)?.schedule).toMatchObject(expected)
+      const view = await s2.scheduleSvc.view({ id: ScheduleId(svcId) })
+      expect('status' in view && view.status !== 'active').toBe(true)
+      expect(sendCountsByRule.get(ruleId)).toBe(1)
+
+      // Both explicit and Desktop-style rule-ID-only post-restart triggers MUST be suppressed!
+      const deniedExplicit = await s2.cloudSched.triggerNow(ruleId, '2026-12-20T01:00:00.000Z')
+      expect(deniedExplicit.deliveryStatus).toBe('suppressed')
+      const deniedManual = await s2.cloudSched.triggerNow(ruleId)
+      expect(deniedManual.deliveryStatus).toBe('suppressed')
+      expect(sendCountsByRule.get(ruleId)).toBe(1)
+    }
+
+    // Verify 6a (crash before terminal sent write): settled conservatively to uncertain, 0 auto-replay, blocks new send!
+    expect(s2.cloudSched.listOccurrences({ scheduleRuleId: rulePreTerminal.scheduleRuleId })
+      .find(o => o.occurrenceKey === ptKey)?.deliveryStatus).toBe('uncertain')
+    expect(s2.cloudSched.getSchedule(rulePreTerminal.scheduleRuleId)?.schedule).toMatchObject({
+      state: 'active',
+      runCount: 0,
+    })
+    expect((await s2.cloudSched.triggerNow(rulePreTerminal.scheduleRuleId, '2026-12-20T01:05:00.000Z')).deliveryStatus).toBe('suppressed')
+    expect(sendCountsByRule.get(rulePreTerminal.scheduleRuleId)).toBe(1)
+
+    // Verify 5b (mark_failed with stopOnFailure=false): recovered consecutiveFailures=1, active, allows fresh send!
+    expect(s2.cloudSched.getSchedule(ruleMarkFailOpen.scheduleRuleId)?.schedule).toMatchObject({
+      state: 'active',
+      runCount: 0,
+      consecutiveFailures: 1,
+    })
+    const mfoFresh = await s2.cloudSched.triggerNow(ruleMarkFailOpen.scheduleRuleId, '2026-12-20T01:10:00.000Z')
+    expect(mfoFresh.deliveryStatus).toBe('sent')
+    expect(sendCountsByRule.get(ruleMarkFailOpen.scheduleRuleId)).toBe(2)
+    expect(s2.cloudSched.getSchedule(ruleMarkFailOpen.scheduleRuleId)?.schedule).toMatchObject({
+      state: 'completed',
+      runCount: 1,
+      consecutiveFailures: 0,
+    })
+
+    // Verify 7 (maxRuns=2 partial recovery): recovered runCount=1/active, allows 2nd run, then denies 3rd!
+    expect(s2.cloudSched.getSchedule(ruleTwoPartial.scheduleRuleId)?.schedule).toMatchObject({
+      state: 'active',
+      runCount: 1,
+    })
+    const twoSecond = await s2.cloudSched.triggerNow(ruleTwoPartial.scheduleRuleId, '2026-12-20T01:15:00.000Z')
+    expect(twoSecond.deliveryStatus).toBe('sent')
+    expect(sendCountsByRule.get(ruleTwoPartial.scheduleRuleId)).toBe(2)
+    expect(s2.cloudSched.getSchedule(ruleTwoPartial.scheduleRuleId)?.schedule).toMatchObject({
+      state: 'completed',
+      runCount: 2,
+    })
+    const twoThird = await s2.cloudSched.triggerNow(ruleTwoPartial.scheduleRuleId, '2026-12-20T01:20:00.000Z')
+    expect(twoThird.deliveryStatus).toBe('suppressed')
+    expect(sendCountsByRule.get(ruleTwoPartial.scheduleRuleId)).toBe(2)
+
+    // Second restart (reopen #2) verifies idempotency: ZERO double-accounting and ZERO extra sends!
+    await s2.shutdown()
+    vi.setSystemTime(new Date('2026-12-20T02:00:00.000Z'))
+    const s3 = await openDurableStack()
+    await vi.advanceTimersByTimeAsync(120_000)
+
+    expect(s3.cloudSched.getSchedule(ruleSent.scheduleRuleId)?.schedule).toMatchObject({ state: 'completed', runCount: 1, consecutiveFailures: 0 })
+    expect(s3.cloudSched.getSchedule(ruleAccepted.scheduleRuleId)?.schedule).toMatchObject({ state: 'completed', runCount: 1, consecutiveFailures: 0 })
+    expect(s3.cloudSched.getSchedule(ruleConfirmed.scheduleRuleId)?.schedule).toMatchObject({ state: 'completed', runCount: 1, consecutiveFailures: 0 })
+    expect(s3.cloudSched.getSchedule(ruleDefFail.scheduleRuleId)?.schedule).toMatchObject({ state: 'completed', runCount: 0, consecutiveFailures: 1 })
+    expect(s3.cloudSched.getSchedule(ruleMarkFailStop.scheduleRuleId)?.schedule).toMatchObject({ state: 'completed', runCount: 0, consecutiveFailures: 1 })
+    expect(s3.cloudSched.getSchedule(ruleMarkFailOpen.scheduleRuleId)?.schedule).toMatchObject({ state: 'completed', runCount: 1, consecutiveFailures: 0 })
+    expect(s3.cloudSched.getSchedule(ruleAfterScheduleWrite.scheduleRuleId)?.schedule).toMatchObject({ state: 'completed', runCount: 1, consecutiveFailures: 0 })
+    expect(s3.cloudSched.getSchedule(ruleTwoPartial.scheduleRuleId)?.schedule).toMatchObject({ state: 'completed', runCount: 2, consecutiveFailures: 0 })
+    expect(s3.cloudSched.getSchedule(ruleSameProc.scheduleRuleId)?.schedule).toMatchObject({ state: 'completed', runCount: 1, consecutiveFailures: 0 })
+    expect(sendCountsByRule.get(ruleSent.scheduleRuleId)).toBe(1)
+    expect(sendCountsByRule.get(ruleAccepted.scheduleRuleId)).toBe(1)
+    expect(sendCountsByRule.get(ruleConfirmed.scheduleRuleId)).toBe(1)
+    expect(sendCountsByRule.get(ruleDefFail.scheduleRuleId)).toBe(1)
+    expect(sendCountsByRule.get(rulePreTerminal.scheduleRuleId)).toBe(1)
+    expect(sendCountsByRule.get(ruleAfterScheduleWrite.scheduleRuleId)).toBe(1)
+    expect(sendCountsByRule.get(ruleTwoPartial.scheduleRuleId)).toBe(2)
+
+    await s3.shutdown()
+  })
 })
 
 describe('Phase C Cap 10 & Cap 12: v4 workflow inventory, DingTalk challenge-bound identity, non-expansion, and CLI parity', () => {

@@ -39,6 +39,7 @@ import {
   IngressRouteIpcServer,
   RemoteResidentAdminClient,
   TenantIpcClient,
+  cloudSchedulesDomainSpec,
   deriveCloudReleaseFromLocalAuthoring,
   dingTalkPersonKey,
   encodeIngressDeliveryKey,
@@ -1139,9 +1140,37 @@ export function apply(ctx, config) {
     expect(wfReadiness.activeTarget.workflowVersion).toBe('1.0.0')
 
     // 8. Final REAL daemon restart after clarification resume, scheduled runs, and v4 workflow:
-    //    confirms every persisted receipt in im_tenant_receipt validates cleanly on SQLite reopen.
+    //    Simulate a previously stored partial split-write outcome in real tenant-runtime.sqlite
+    //    (strictOneSched rule reverted to active/runCount=0 while its persisted `sent` occurrence remains)
+    //    before booting boot3; verify shipped resident startup recovers completed/runCount=1 identically
+    //    across Admin TLS (Desktop view) and enrolled octopus-cloud-cli, and denies a new trigger.
     await boot2.ipc.close()
     await stopResident()
+    {
+      const patchCtx = new Context()
+      await patchCtx.plugin(Storage)
+      const patchSqlite = new SqliteStorageBackend({ path: join(stateDir, 'tenant-runtime.sqlite'), journalMode: 'wal' })
+      const unregPatch = patchCtx.storage.backend.register('sqlite:phase-c-replay-partial', patchSqlite)
+      const patchFacility = new DomainFacility(patchCtx, { backend: 'sqlite:phase-c-replay-partial', routes: {} })
+      try {
+        const schedDomain = await patchFacility.open(cloudSchedulesDomainSpec)
+        const storedRule = schedDomain.table('schedules').get(strictOneSched.scheduleRuleId)
+        expect(storedRule).toBeDefined()
+        await schedDomain.table('schedules').put(strictOneSched.scheduleRuleId, {
+          ...storedRule!,
+          state: 'active',
+          runCount: 0,
+          stopReason: null,
+          stoppedAt: null,
+          lastOccurrenceAt: null,
+        })
+      } finally {
+        await patchFacility.closeAll().catch(() => undefined)
+        await patchSqlite.close().catch(() => undefined)
+        unregPatch()
+        await patchCtx.fiber.dispose().catch(() => undefined)
+      }
+    }
     const boot3 = await startResident()
     cleanups.push(() => boot3.ipc.close().catch(() => undefined))
     const postRestartReadiness = await boot3.adminClient.getOrgPhaseCReadiness(alice.token)
@@ -1149,5 +1178,35 @@ export function apply(ctx, config) {
     expect(postRestartReadiness.scheduling.qualified).toBe(true)
     const persistedSchedules = await boot3.adminClient.listOrgSchedules(alice.token)
     expect(persistedSchedules.schedules.length).toBeGreaterThanOrEqual(1)
+    const recoveredStrictOneTls = await boot3.adminClient.getOrgSchedule(alice.token, strictOneSched.scheduleRuleId)
+    expect(recoveredStrictOneTls.schedule.state).toBe('completed')
+    expect(recoveredStrictOneTls.schedule.runCount).toBe(1)
+
+    // Verify CLI schedules-list reflects the exact recovered completed state & runCount=1 on boot3!
+    // Re-point enrolled CLI state endpoint to boot3's ephemeral loopback TLS port first.
+    const cliStatePath = join(home, 'octopus-cloud-cli', 'state.json')
+    const cliConfigRaw = JSON.parse(await readFile(cliStatePath, 'utf8')) as Record<string, unknown>
+    await writeFile(
+      cliStatePath,
+      JSON.stringify({ ...cliConfigRaw, endpointUrl: boot3.endpointUrl }, null, 2),
+      { mode: 0o600 },
+    )
+    const cliSchedulesOut = await runCli(['schedules-list'])
+    const cliSchedulesList = Array.isArray(cliSchedulesOut.schedules)
+      ? cliSchedulesOut.schedules as Array<{ scheduleRuleId?: string; state?: string; runCount?: number }>
+      : []
+    expect(cliSchedulesList.find(s => s.scheduleRuleId === strictOneSched.scheduleRuleId)).toMatchObject({
+      state: 'completed',
+      runCount: 1,
+    })
+
+    // Triggering strictOneSched over real Admin TLS after recovery MUST be denied with 0 extra sends!
+    const sendsBeforePostRecoveryTrigger = scheduledSends.length
+    const { occurrence: postRecoveryDenied } = await boot3.adminClient.triggerSchedule(adminSessionToken, {
+      scheduleRuleId: strictOneSched.scheduleRuleId,
+      occurrenceAtOverride: '2026-12-18T09:00:00.000Z',
+    })
+    expect(postRecoveryDenied.deliveryStatus).toBe('suppressed')
+    expect(scheduledSends.length).toBe(sendsBeforePostRecoveryTrigger)
   }, 120_000)
 })
