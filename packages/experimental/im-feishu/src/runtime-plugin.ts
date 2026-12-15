@@ -1855,6 +1855,16 @@ export async function apply(ctx: Context, rawConfig: RuntimePluginRawConfig): Pr
         }
         return { kind: 'definite_failure', error: 'No clarification outbound ingress route IPC is configured' }
       })
+      service.attachCloudGroupAudienceRefresher(
+        ingressCoordinator !== undefined
+          ? ({ appId, feishuTenantId, chatId }) => ingressCoordinator.fetchGroupAudience({
+            tenantId: config.tenantId,
+            appId,
+            feishuTenantId,
+            chatId,
+          })
+          : undefined,
+      )
       const boundCloudSchedules = cloudScheduleService
       const buildPhaseCReadiness = async (): Promise<CloudPhaseCReadinessSnapshot> => {
         const { supportedStandingTeams } = resolveRegisteredCloudInventory(ctx, latestWebReadiness)

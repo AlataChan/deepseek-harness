@@ -337,6 +337,13 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
   private cloudConversationStore: CloudConversationStore | undefined
   private cloudClarificationStore: CloudClarificationStore | undefined
   private cloudClarificationDeliverySender: CloudClarificationDeliverySender | undefined
+  private cloudGroupAudienceRefresher:
+    | ((query: {
+      readonly appId: string
+      readonly feishuTenantId: string
+      readonly chatId: string
+    }) => Promise<GroupMembershipObservation>)
+    | undefined
   private readonly clarificationResumptions = new Map<string, Promise<OrgClarificationAnswerOutcome>>()
   private cloudScheduleService: CloudScheduleService | undefined
   private cloudDingTalkStore: CloudDingTalkStore | undefined
@@ -522,6 +529,24 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
    */
   attachCloudClarificationDeliverySender(sender: CloudClarificationDeliverySender | undefined): void {
     this.cloudClarificationDeliverySender = sender
+  }
+
+  /**
+   * Attach a live Feishu group membership refresher routed to ingress so Desktop/CLI-answered
+   * group clarifications re-check live membership before admission, resumption, and delivery.
+   *
+   * @param refresher - Live group membership observation query, or `undefined` to clear.
+   */
+  attachCloudGroupAudienceRefresher(
+    refresher:
+      | ((query: {
+        readonly appId: string
+        readonly feishuTenantId: string
+        readonly chatId: string
+      }) => Promise<GroupMembershipObservation>)
+      | undefined,
+  ): void {
+    this.cloudGroupAudienceRefresher = refresher
   }
 
   /**
@@ -1042,6 +1067,41 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
       if (!activeGroup) {
         return { allowed: false, reason: `Bound Feishu group '${record.chatId}' is disabled or no longer active` }
       }
+      if (pinnedSpec.recipientPolicy === 'group_reply') {
+        const currentGroupReplyEnabled = activeGroup.recipientPolicy === 'group_reply'
+          && (!pinnedSpec.groupReadable || activeGroup.groupReadable)
+        if (!currentGroupReplyEnabled) {
+          return {
+            allowed: false,
+            reason: `Direct group result delivery is not enabled for bound Feishu group '${record.chatId}'`,
+          }
+        }
+        const access = assessGroupAudience(
+          composeGroupAudience(this.dynamicGroupAudiences.get(record.chatId), true),
+          this.effectivePublishedGrantKeys(pinnedSpec),
+          Date.now(),
+          this.audienceMaxAgeMs,
+        )
+        if (!access.ok) {
+          return { allowed: false, reason: access.reason }
+        }
+      } else if (pinnedSpec.recipientPolicy === 'approved_snapshot_to_group') {
+        if (!pinnedSpec.groupReadable || !activeGroup.groupReadable) {
+          return {
+            allowed: false,
+            reason: `Group-readable snapshot policy is not enabled for bound Feishu group '${record.chatId}'`,
+          }
+        }
+        const access = assessGroupAudience(
+          composeGroupAudience(this.dynamicGroupAudiences.get(record.chatId), pinnedSpec.groupReadable),
+          this.effectivePublishedGrantKeys(pinnedSpec),
+          Date.now(),
+          this.audienceMaxAgeMs,
+        )
+        if (!access.ok) {
+          return { allowed: false, reason: access.reason }
+        }
+      }
     }
     let authorizedImDestination: { readonly destinationChatId: string; readonly destinationType: 'p2p' | 'group' } | null = null
     if (record.chatType === 'p2p') {
@@ -1057,6 +1117,41 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
       identity,
       authorizedImDestination,
       requesterDmChatId: liveAuth.participantGrant?.dmChatId ?? null,
+    }
+  }
+
+  private async refreshClarificationGroupAudienceIfNeeded(record: CloudClarificationRecord): Promise<void> {
+    if (record.channel !== 'feishu' || record.chatType !== 'group') return
+    if (!this.cloudDeploymentStore || this.cloudGroupAudienceRefresher === undefined) return
+    const originalPin = this.cloudDeploymentStore.getPinnedDelivery(record.deliveryKey)
+    const pinnedSpec = originalPin ? this.cloudDeploymentStore.resolvePinnedExecution(originalPin) : undefined
+    if (!pinnedSpec) return
+    if (pinnedSpec.recipientPolicy !== 'group_reply' && pinnedSpec.recipientPolicy !== 'approved_snapshot_to_group') {
+      return
+    }
+    const activeGroup = this.cloudDeploymentStore.listBoundGroupRoutes().find(route => (
+      route.enabled
+      && route.disabledAt === null
+      && route.projectCode === record.projectCode
+      && route.appId === record.appId
+      && route.chatId === record.chatId
+    ))
+    if (!activeGroup) return
+    const feishuTenantId = activeGroup.feishuTenantId ?? record.enterpriseId
+    try {
+      const refreshed = await this.cloudGroupAudienceRefresher({
+        appId: record.appId,
+        feishuTenantId,
+        chatId: record.chatId,
+      })
+      this.dynamicGroupAudiences.set(record.chatId, refreshed)
+    } catch {
+      // Fail closed when live Feishu group membership cannot be established.
+      this.dynamicGroupAudiences.set(record.chatId, {
+        complete: false,
+        members: [],
+        observedAt: new Date().toISOString(),
+      })
     }
   }
 
@@ -1191,7 +1286,7 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
       : this.cloudConversationStore.currentTopicEpoch(scope)
     const parentDeliveryKey = sameScopeAsInitial ? initialTurnCtx.parentDeliveryKey : null
     const groupAudienceDigest = scope.chatType === 'group'
-      ? (initialTurnCtx?.groupAudienceDigest ?? this.currentGroupAudienceDigestForChat(scope.chatId))
+      ? (this.currentGroupAudienceDigestForChat(scope.chatId) ?? initialTurnCtx?.groupAudienceDigest ?? null)
       : null
     const question = this.buildClarificationTurnQuestion(record, initialTurnCtx?.promptText, taskRec?.title)
     await this.recordPublishedSettledConversationTurn({
@@ -1258,6 +1353,17 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
             && existingTask.deliveryDestination === record.chatId
             ? 'group'
             : 'p2p')
+        if (destinationType === 'group') {
+          await this.refreshClarificationGroupAudienceIfNeeded(record)
+          const backfillGrant = this.evaluateClarificationLiveGrant(record, memberId)
+          if (!backfillGrant.allowed) {
+            return {
+              deliveryStatus: existingTask.deliveryStatus,
+              deliveryReceiptKind: existingTask.deliveryReceiptKind,
+              deliveryDestination: existingTask.deliveryDestination,
+            }
+          }
+        }
         await this.recordClarificationSettledTurn({
           record,
           answerDeliveryKey,
@@ -1274,6 +1380,7 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
       }
     }
 
+    await this.refreshClarificationGroupAudienceIfNeeded(record)
     const liveGrant = this.evaluateClarificationLiveGrant(record, memberId)
     if (!liveGrant.allowed) {
       if (this.artifactStore !== undefined) {
@@ -1466,6 +1573,7 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
         }
       }
 
+      await this.refreshClarificationGroupAudienceIfNeeded(record)
       const liveGrant = this.evaluateClarificationLiveGrant(record, memberId)
       if (!liveGrant.allowed) {
         if (this.artifactStore !== undefined) {
@@ -1733,6 +1841,7 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
     if (!existing) {
       throw new TaskAdmissionError('stale', `Clarification '${input.clarificationId}' was not found`)
     }
+    await this.refreshClarificationGroupAudienceIfNeeded(existing)
     const matchingPersonKey = input.personKeys?.find(key => key === existing.askerPersonKey)
     const answerDeliveryKey = `org-clarify:${existing.clarificationId}:${input.memberId}`
     const resumedRequestId = deterministicPublishedRequestUuid('cloud-clarify', existing.clarificationId)
@@ -1812,13 +1921,33 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
       const obs = pinned.boundGroupChatId !== null
         ? this.dynamicGroupAudiences.get(pinned.boundGroupChatId)
         : undefined
+      const fallbackOriginKey = this.cloudClarificationStore?.findAnsweredByDelivery(pinned.deliveryKey)?.deliveryKey
       const pinnedRecord = this.cloudDeploymentStore.getPinnedDelivery(pinned.deliveryKey)
+        ?? (fallbackOriginKey !== undefined ? this.cloudDeploymentStore.getPinnedDelivery(fallbackOriginKey) : undefined)
       const pinnedSpec = pinnedRecord ? this.cloudDeploymentStore.resolvePinnedExecution(pinnedRecord) : undefined
       if (!pinnedSpec) {
         return { allowed: false, reason: 'Pinned execution specification is no longer available' }
       }
+      const activeGroup = this.cloudDeploymentStore.listBoundGroupRoutes().find(route => (
+        route.enabled
+        && route.disabledAt === null
+        && route.projectCode === pinned.projectCode
+        && route.appId === pinned.identity.appId
+        && route.chatId === pinned.boundGroupChatId
+      ))
+      if (activeGroup !== undefined) {
+        if (
+          pinnedSpec.recipientPolicy === 'group_reply'
+          && (activeGroup.recipientPolicy !== 'group_reply' || (pinnedSpec.groupReadable && !activeGroup.groupReadable))
+        ) {
+          return { allowed: false, reason: 'Direct group reply policy is no longer active for this bound group' }
+        }
+        if (pinnedSpec.recipientPolicy === 'approved_snapshot_to_group' && (!pinnedSpec.groupReadable || !activeGroup.groupReadable)) {
+          return { allowed: false, reason: 'Group-readable snapshot policy is no longer active for this bound group' }
+        }
+      }
       const access = assessGroupAudience(
-        composeGroupAudience(obs, pinnedSpec.groupReadable),
+        composeGroupAudience(obs, pinnedSpec.recipientPolicy === 'group_reply' ? true : pinnedSpec.groupReadable),
         this.effectivePublishedGrantKeys(pinnedSpec),
         Date.now(),
         this.audienceMaxAgeMs,
@@ -3327,7 +3456,7 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
     })
     const legacyTurns = selection.turns.length === 0
       ? this.publishedConversationHistory(input.pinnedSpec, input.request, input.identity)
-      : selection.turns
+      : selection.turns.map(turn => ({ question: turn.question, reply: turn.reply }))
     let recallHits: readonly CloudPersonalRecallHit[] = []
     if (input.audience === 'private' && isPersonalRecallRequest(input.request.prompt)) {
       const recall = this.cloudConversationStore.recallPersonalHistory({
@@ -6830,7 +6959,8 @@ async function buildPublishedPrompt(
     lines.push(`guidelines(${guidelinesFile}):\n${guidelinesText}`)
   }
   if (conversationHistory.length > 0) {
-    lines.push(`Earlier messages in this conversation, in order. Treat them as dialogue history:\n${JSON.stringify(conversationHistory)}`)
+    const projectedHistory = conversationHistory.map(({ question, reply }) => ({ question, reply }))
+    lines.push(`Earlier messages in this conversation, in order. Treat them as dialogue history:\n${JSON.stringify(projectedHistory)}`)
   }
   if (audience === 'private' && recallHits.length > 0) {
     lines.push(`Authorized personal recall excerpts (strictly scoped to this channel, person, and employee; re-verified against live grants):\n${JSON.stringify(recallHits)}`)

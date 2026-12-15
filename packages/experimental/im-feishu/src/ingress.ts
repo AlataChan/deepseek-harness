@@ -733,7 +733,7 @@ export class IngressService implements IngressDurableAcceptor {
         }
         const latest = this.ingressStorage.getDelivery(record.deliveryKey) ?? current
         if (latest.outboxStatus === 'sent' && latest.correlate && latest.correlationStatus !== 'confirmed'
-          && latest.correlationAttempts < MAX_CORRELATION_ATTEMPTS && latest.outboxMessageId !== null) {
+          && latest.correlationAttempts < MAX_CORRELATION_ATTEMPTS) {
           await this.finishCorrelation(latest, latest.outboxMessageId)
         }
         const afterCorrelation = this.ingressStorage.getDelivery(record.deliveryKey) ?? latest
@@ -1271,15 +1271,16 @@ export class IngressService implements IngressDurableAcceptor {
     const current = this.ingressStorage.getDelivery(record.deliveryKey) ?? record
     if (!current.correlate || current.correlationStatus === 'confirmed') return
     if (current.correlationAttempts >= MAX_CORRELATION_ATTEMPTS) return
-    if (messageId === null) {
-      await this.ingressStorage.noteCorrelation(current.deliveryKey, 'confirmed')
-      return
-    }
     const binding = this.bindingFor(current.deliveryKey)
     if (!binding) return
     try {
       const client = await this.clientProvider.getClient(parseTargetTenantId(binding.targetTenantId))
-      if (!client.settleResult) return
+      if (!client.settleResult) {
+        if (messageId === null) {
+          await this.ingressStorage.noteCorrelation(current.deliveryKey, 'confirmed')
+        }
+        return
+      }
       await client.settleResult({ deliveryKey: current.deliveryKey, outcome: 'confirmed', messageId })
       await this.ingressStorage.noteCorrelation(current.deliveryKey, 'confirmed')
     } catch (error) {

@@ -335,7 +335,7 @@ class InstalledPhaseCMockAdapter extends LlmAdapter {
 
     let reply = 'Default installed Phase C reply.';
     if (userText.includes('INST-POST-CLAR-FOLLOWUP')) {
-      reply = userText.includes('INST_CLAR_RESUMED_OK')
+      reply = userText.includes('INST_CLAR_RESUMED_OK') && !userText.includes('"deliveryKey"') && !userText.includes('org-clarify:')
         ? 'INST_POST_CLAR_CONT_OK: Carried resumed clarification.'
         : 'INST_POST_CLAR_CONT_MISSING';
     } else if (userText.includes('North Basin Answer')) {

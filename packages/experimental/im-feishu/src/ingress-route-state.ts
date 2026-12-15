@@ -2351,7 +2351,7 @@ export class IngressRouteIpcClient implements IngressRouteCoordinator {
   constructor(
     private readonly socketPath: string,
     private readonly tenantId: string,
-    private readonly timeoutMs = 5_000,
+    private readonly timeoutMs = 15_000,
     private readonly socketPolicy?: RouteIpcSocketClientPolicy,
   ) {}
 
