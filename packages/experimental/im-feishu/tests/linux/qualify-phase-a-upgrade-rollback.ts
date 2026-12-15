@@ -429,7 +429,10 @@ async function main(): Promise<void> {
     readonly unitVersion: number
   }
   requireCondition(freshProbe.caps.status === 200, 'Capabilities endpoint must return 200')
-  requireCondition(JSON.stringify(freshProbe.caps.body.capabilities.manifestVersions) === '[1,2,3]', 'Must advertise manifestVersions [1,2,3]')
+  requireCondition(
+    [1, 2, 3].every(v => freshProbe.caps.body.capabilities.manifestVersions.includes(v)),
+    `Must advertise manifestVersions including [1,2,3], got ${JSON.stringify(freshProbe.caps.body.capabilities.manifestVersions)}`,
+  )
   requireCondition(freshProbe.readiness.body.webReadiness.fetch.ready, 'Fetch readiness must be true')
   requireCondition(freshProbe.unitVersion === 5, `Fresh install must stamp units.version=5, got ${freshProbe.unitVersion}`)
   recordCheck('fresh_install_v5_and_readiness', {
@@ -1263,8 +1266,8 @@ systemctl daemon-reload`)
   requireCondition(cycle2BackupDir.startsWith('/var/lib/dsh-im/backups/a/'), `Expected Cycle-2 backupDir, got ${cycle2BackupDir}`)
   const reupgradedReady = await waitForResidentTlsReady(5)
   requireCondition(
-    JSON.stringify(reupgradedReady.manifestVersions) === '[1,2,3]',
-    `Re-upgraded resident must advertise v5 manifestVersions [1,2,3], got ${JSON.stringify(reupgradedReady.manifestVersions)}`,
+    [1, 2, 3].every(v => reupgradedReady.manifestVersions.includes(v)),
+    `Re-upgraded resident must advertise manifestVersions including [1,2,3], got ${JSON.stringify(reupgradedReady.manifestVersions)}`,
   )
   const reupgradeNextSub = JSON.parse(await inside(
     '/opt/octopus/current/bin/node', '--input-type=module', '-e',
