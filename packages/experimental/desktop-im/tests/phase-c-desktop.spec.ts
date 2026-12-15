@@ -207,7 +207,7 @@ describe('Phase C Desktop Host CloudPublishStore integration', () => {
     })
 
     const clarStore = new CloudClarificationStore(await domains.open(cloudClarificationsDomainSpec))
-    const schedSvc = new ScheduleService(ctx, { pollIntervalMs: 60_000 })
+    const schedSvc = new ScheduleService(ctx, {})
     const cloudSched = new CloudScheduleService(await domains.open(cloudSchedulesDomainSpec), schedSvc, {
       tenantId: 'tenant-desk-c',
       isProjectAuthorized: () => true,
@@ -361,7 +361,11 @@ describe('Phase C Desktop Host CloudPublishStore integration', () => {
           }
         },
         listSchedules: (_dev, filter) => cloudSched.listSchedules(filter),
-        getSchedule: (_dev, id) => cloudSched.getSchedule(id),
+        getSchedule: (_dev, id) => {
+          const found = cloudSched.getSchedule(id)
+          if (!found) throw new Error(`Schedule '${id}' not found`)
+          return found
+        },
         listScheduleOccurrences: (_dev, filter) => cloudSched.listOccurrences(filter),
         getDingTalkStatus: async () => ({
           routeConfig: dtStore.getRouteConfig(),

@@ -628,7 +628,7 @@ export function apply(ctx, config) {
       const events = parseSessionLog(await readFile(file, 'utf8'))
       for (const evt of events) {
         if (evt.type === 'request/header') {
-          for (const tool of evt.data.tools ?? []) allHeaderTools.add(tool.name)
+          for (const tool of evt.data.header.tools ?? []) allHeaderTools.add(tool.name)
         }
       }
     }

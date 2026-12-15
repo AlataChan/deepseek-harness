@@ -502,7 +502,7 @@ describe('Phase C Cap 9: Lifecycle-managed scheduler, stop conditions, restart d
 
     const openMounted = async () => {
       const { ctx, domains } = await createSqliteStorage(dbPath)
-      const scheduleSvc = new ScheduleService(ctx, { pollIntervalMs: 60_000 })
+      const scheduleSvc = new ScheduleService(ctx, {})
       const domain = await domains.open(cloudSchedulesDomainSpec)
       const service = new CloudScheduleService(domain, scheduleSvc, {
         tenantId: 'tenant-qinghe',
@@ -584,7 +584,7 @@ describe('Phase C Cap 9: Lifecycle-managed scheduler, stop conditions, restart d
     const sched2 = await openMounted()
     expect(sendCount).toBe(2)
     const reloadedRule = sched2.getSchedule(rule.scheduleRuleId)
-    expect(reloadedRule.schedule.state).toBe('active')
+    expect(reloadedRule?.schedule.state).toBe('active')
     const uncertainList = sched2.listOccurrences({ deliveryStatus: 'uncertain' })
     expect(uncertainList).toHaveLength(1)
     expect(uncertainList[0]?.occurrenceKey).toBe(occ2.occurrenceKey)
@@ -939,7 +939,7 @@ describe('Phase C Cap 10 & Cap 12: v4 workflow inventory, DingTalk challenge-bou
     void artifactStore
     const clarStore = new CloudClarificationStore(await domains2.open(cloudClarificationsDomainSpec))
     const schedDomain = await domains2.open(cloudSchedulesDomainSpec)
-    const scheduleSvc = new ScheduleService(ctx2, { pollIntervalMs: 60_000 })
+    const scheduleSvc = new ScheduleService(ctx2, {})
     const cloudSched = new CloudScheduleService(schedDomain, scheduleSvc, {
       tenantId: 'tenant-qinghe',
       isProjectAuthorized: () => true,
@@ -1068,7 +1068,11 @@ describe('Phase C Cap 10 & Cap 12: v4 workflow inventory, DingTalk challenge-bou
         getPhaseCReadiness: async () => readinessSnapshot,
         listClarifications: (_dev, filter) => clarStore.listClarifications(filter),
         listSchedules: (_dev, filter) => cloudSched.listSchedules(filter),
-        getSchedule: (_dev, id) => cloudSched.getSchedule(id),
+        getSchedule: (_dev, id) => {
+          const found = cloudSched.getSchedule(id)
+          if (!found) throw new Error(`Schedule '${id}' not found`)
+          return found
+        },
         listScheduleOccurrences: (_dev, filter) => cloudSched.listOccurrences(filter),
         getDingTalkStatus: async () => ({
           routeConfig: dtStore2.getRouteConfig(),
@@ -1313,7 +1317,9 @@ describe('Phase C manifest derivation for standing teams and v4 workflows', () =
     expect(derivedTeam.validation.ok, JSON.stringify(derivedTeam.validation.issues)).toBe(true)
     expect(derivedTeam.manifest.sourceKind).toBe('standing_team')
     expect(derivedTeam.manifest.dispatchTarget.kind).toBe('standing_team')
-    expect(derivedTeam.manifest.dispatchTarget.teamId).toBe('document')
+    if (derivedTeam.manifest.dispatchTarget.kind === 'standing_team') {
+      expect(derivedTeam.manifest.dispatchTarget.teamId).toBe('document')
+    }
 
     const derivedWorkflow = await deriveCloudReleaseFromLocalAuthoring({
       source: {

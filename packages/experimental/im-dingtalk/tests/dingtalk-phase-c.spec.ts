@@ -202,30 +202,19 @@ describe('Phase C DingTalk opt-in group normalization and strict tenant/expiry g
 describe('Phase C DingTalkProactiveClient and transport proactive gate', () => {
   it('acquires OAuth2 token, sends proactive DM & group via api.dingtalk.com, and reports platform_accepted without claiming recipient receipt', async () => {
     const calls: Array<{ url: string; method: string; headers: Record<string, string>; body: unknown }> = []
-    const fetchFn: HttpFetchFn = async (url, init) => {
-      const headers = (init.headers ?? {}) as Record<string, string>
-      const body = typeof init.body === 'string' ? JSON.parse(init.body) : undefined
-      calls.push({ url, method: init.method ?? 'GET', headers, body })
+    const fetchFn: HttpFetchFn = async (rawUrl, init) => {
+      const url = typeof rawUrl === 'string' ? rawUrl : rawUrl.toString()
+      const headers = (init?.headers ?? {}) as Record<string, string>
+      const body = typeof init?.body === 'string' ? JSON.parse(init.body) : undefined
+      calls.push({ url, method: init?.method ?? 'GET', headers, body })
       if (url === 'https://api.dingtalk.com/v1.0/oauth2/accessToken') {
-        return {
-          status: 200,
-          ok: true,
-          text: async () => JSON.stringify({ accessToken: 'tok_synth_123', expireIn: 7200 }),
-        }
+        return new Response(JSON.stringify({ accessToken: 'tok_synth_123', expireIn: 7200 }), { status: 200 })
       }
       if (url === 'https://api.dingtalk.com/v1.0/robot/oToMessages/batchSend') {
-        return {
-          status: 200,
-          ok: true,
-          text: async () => JSON.stringify({ processQueryKey: 'pqk_dm_001' }),
-        }
+        return new Response(JSON.stringify({ processQueryKey: 'pqk_dm_001' }), { status: 200 })
       }
       if (url === 'https://api.dingtalk.com/v1.0/robot/groupMessages/send') {
-        return {
-          status: 200,
-          ok: true,
-          text: async () => JSON.stringify({ processQueryKey: 'pqk_grp_001' }),
-        }
+        return new Response(JSON.stringify({ processQueryKey: 'pqk_grp_001' }), { status: 200 })
       }
       throw new Error(`Unexpected URL: ${url}`)
     }
@@ -266,12 +255,13 @@ describe('Phase C DingTalkProactiveClient and transport proactive gate', () => {
 
   it('throws DingTalkAmbiguousTimeoutError on network timeout / 5xx and DingTalkOutboundError on 4xx without auto-replaying', async () => {
     let attempts = 0
-    const timeoutFetch: HttpFetchFn = async (url) => {
+    const timeoutFetch: HttpFetchFn = async (rawUrl) => {
+      const url = typeof rawUrl === 'string' ? rawUrl : rawUrl.toString()
       if (url.endsWith('/oauth2/accessToken')) {
-        return { status: 200, ok: true, text: async () => JSON.stringify({ accessToken: 'tok_x', expireIn: 7200 }) }
+        return new Response(JSON.stringify({ accessToken: 'tok_x', expireIn: 7200 }), { status: 200 })
       }
       attempts += 1
-      return { status: 503, ok: false, text: async () => JSON.stringify({ message: 'upstream timeout' }) }
+      return new Response(JSON.stringify({ message: 'upstream timeout' }), { status: 503 })
     }
 
     const client = new DingTalkProactiveClient({
@@ -287,11 +277,12 @@ describe('Phase C DingTalkProactiveClient and transport proactive gate', () => {
     // Must never auto-retry a potentially delivered send!
     expect(attempts).toBe(1)
 
-    const badReqFetch: HttpFetchFn = async (url) => {
+    const badReqFetch: HttpFetchFn = async (rawUrl) => {
+      const url = typeof rawUrl === 'string' ? rawUrl : rawUrl.toString()
       if (url.endsWith('/oauth2/accessToken')) {
-        return { status: 200, ok: true, text: async () => JSON.stringify({ accessToken: 'tok_y', expireIn: 7200 }) }
+        return new Response(JSON.stringify({ accessToken: 'tok_y', expireIn: 7200 }), { status: 200 })
       }
-      return { status: 403, ok: false, text: async () => JSON.stringify({ message: 'missing scope' }) }
+      return new Response(JSON.stringify({ message: 'missing scope' }), { status: 403 })
     }
     const client403 = new DingTalkProactiveClient({
       clientId: 'ding_phase_c_app',
@@ -327,11 +318,12 @@ describe('Phase C DingTalkProactiveClient and transport proactive gate', () => {
       .rejects.toBeInstanceOf(DingTalkOutboundError)
     await defaultTransport.close()
 
-    const fetchFn: HttpFetchFn = async (url) => {
+    const fetchFn: HttpFetchFn = async (rawUrl) => {
+      const url = typeof rawUrl === 'string' ? rawUrl : rawUrl.toString()
       if (url.endsWith('/oauth2/accessToken')) {
-        return { status: 200, ok: true, text: async () => JSON.stringify({ accessToken: 'tok_ok', expireIn: 7200 }) }
+        return new Response(JSON.stringify({ accessToken: 'tok_ok', expireIn: 7200 }), { status: 200 })
       }
-      return { status: 200, ok: true, text: async () => JSON.stringify({ processQueryKey: 'pqk_ok_1' }) }
+      return new Response(JSON.stringify({ processQueryKey: 'pqk_ok_1' }), { status: 200 })
     }
     const optInClient = new MockDWClient()
     const optInTransport = new DingTalkTransport(
