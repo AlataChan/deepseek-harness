@@ -1,5 +1,5 @@
 ---
-description: "DingTalk Stream private-chat delivery with durable acknowledgement and bounded replies."
+description: "DingTalk Stream private and opt-in group delivery with durable acknowledgement, bounded replies, and separately qualified proactive sends."
 kind: "package-library"
 ---
 
@@ -9,7 +9,7 @@ English | [中文](README.zh.md)
 
 ## Summary
 
-Receive authenticated DingTalk bot private messages, acknowledge durable acceptance, and reply through the message’s session webhook. The transport rejects unsupported identities and message formats before admission. It is consumed by the experimental IM ingress composition and does not launch an application by itself.
+Receive authenticated DingTalk bot private messages and opt-in `@bot` group messages, acknowledge durable acceptance, reply through the message’s session webhook, and optionally dispatch separately qualified proactive OpenAPI messages. The transport rejects unsupported identities, unmentioned group traffic when required, and unsupported message formats before admission. It is consumed by the experimental IM ingress composition and does not launch an application by itself.
 
 ## Table of Contents
 
@@ -27,9 +27,9 @@ Use the transport from an explicitly configured IM ingress profile. Its acceptor
 
 ### Entry point
 
-Octopus administrators can configure the Linux pilot's DingTalk Stream from the desktop on a server with cloud ingress already enabled. The profile accepts one exact application, enterprise, sender, and private conversation binding alongside Feishu. The active cloud release must permit direct messages for that operator. The native broker writes the DingTalk environment separately and waits for the live Stream before reporting success. See [Desktop IM](../desktop-im/README.md#use-this-package) for the setup flow.
+Octopus administrators can configure the Linux pilot's DingTalk Stream from the desktop on a server with cloud ingress already enabled. Alongside legacy single-operator binding, the profile supports organization challenge-bound private participants and opt-in bound group routes (`allowGroupChat` and `requireBotMentionInGroup`) alongside Feishu, without expanding permissions on group entry. Immediate replies use the message's unexpired session webhook, while proactive OpenAPI delivery requires explicit separate qualification (`proactiveDeliveryEnabled` and `robotCode`). The native broker writes the DingTalk environment separately and waits for the live Stream before reporting success. See [Desktop IM](../desktop-im/README.md#use-this-package) for the setup flow.
 
-The [module exports](src/index.ts) provide `DingTalkTransport`, its configuration schema, normalizer and outbound client. `start()` verifies the SDK connected flag; a resolved SDK connection promise alone does not establish readiness. `close()` blocks admission and awaits owned work within its configured deadline.
+The [module exports](src/index.ts) provide `DingTalkTransport`, `DingTalkProactiveClient`, the configuration schema, normalizer, and session-webhook outbound client. `start()` verifies the SDK connected flag; a resolved SDK connection promise alone does not establish readiness. `close()` blocks admission and awaits owned work within its configured deadline.
 
 <a id="understand-the-implementation"></a>
 ## Understand the implementation
@@ -37,7 +37,7 @@ The [module exports](src/index.ts) provide `DingTalkTransport`, its configuratio
 <details>
 <summary>Implementation internals — click to expand</summary>
 
-The [normalizer](src/dingtalk-normalizer.ts) binds the configured application and organization to the sender and private conversation. Stable message IDs deduplicate delivery; socket message IDs correlate acknowledgements. The private ingress database retains the official HTTPS reply capability and expiry; neither is forwarded into the tenant Session. The [outbound client](src/dingtalk-outbound.ts) requires explicit successful platform response fields, rejects redirects and foreign origins, and treats ambiguous network outcomes as unknown. Accepted webhook replies have no platform message ID.
+The [normalizer](src/dingtalk-normalizer.ts) binds the configured application and organization to the sender and conversation, enforcing `allowGroupChat` (default `false`) and `requireBotMentionInGroup` (default `true`) for group frames. Stable message IDs deduplicate delivery; socket message IDs correlate acknowledgements. The private ingress database retains the official HTTPS reply capability and expiry; neither is forwarded into the tenant Session. The [session-webhook outbound client](src/dingtalk-outbound.ts) requires explicit successful platform response fields, rejects redirects and foreign origins, and treats ambiguous network outcomes as unknown; accepted webhook replies have no platform message ID. The separate [proactive OpenAPI client](src/dingtalk-outbound.ts) acquires OAuth2 tokens against `api.dingtalk.com`, sends `oToMessages/batchSend` or `groupMessages/send`, and returns `platform_accepted` (`processQueryKey`), which stays distinct from confirmed recipient receipt.
 
 </details>
 
@@ -64,9 +64,9 @@ The transport does not alter the model request prefix; the consuming runtime own
 
 - **Qualification scope** — local source and installed disposable Linux checks passed independent review. Live platform delivery, production deployment, physical two-host SSH and CI execution remain separate unrun gates; see the [expansion acceptance](../../../.plans/feature-expansion-2026-10-24/expansion-completion.md).
 
-- Private text chats only; group messages and attachments are rejected.
-- Replies require an unexpired official session-webhook capability. Unknown sends are never automatically replayed.
-- Human approval cards are not implemented for this channel. Sensitive tools require an independently trusted answerer or fail closed.
+- Text messages in private chats and opt-in bound groups (`allowGroupChat: true`); attachments remain `pending_qualification` and are rejected until qualified.
+- Immediate replies require an unexpired official session-webhook capability, while proactive delivery requires separate qualification and reports `platform_accepted` rather than confirmed recipient receipt; unknown or already-started sends are never automatically replayed.
+- Human approval cards remain `desktop_fallback_only` on DingTalk; sensitive approvals route through the Desktop broker or fail closed.
 - Local SDK and loopback HTTP tests do not establish live application authorization or delivery. A designated test application and operator must be verified separately.
 
 <a id="dev-note"></a>

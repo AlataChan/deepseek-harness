@@ -308,7 +308,7 @@ export function ResidentPublishPanel({ actions, localDingTalk, t }: {
         }
         if (actions.getPhaseCReadiness) {
           const readinessRes = await actions.getPhaseCReadiness(lifetime.signal).catch(() => null)
-          if (!lifetime.signal.aborted) setPhaseCReadiness(readinessRes)
+          if (!isAborted()) setPhaseCReadiness(readinessRes)
         }
       } else {
         setProjectPubPendingCount(0)
@@ -663,7 +663,7 @@ export function ResidentPublishPanel({ actions, localDingTalk, t }: {
               role="tab"
               aria-selected={activeTab === 'dingtalk'}
               className={`${css.tabBtn} ${activeTab === 'dingtalk' ? css.tabActive : ''}`}
-              onClick={() => setActiveTab('dingtalk')}
+              onClick={() => { setActiveTab('dingtalk') }}
               data-testid="cloud-tab-dingtalk"
             >
               {t('cloudTabDingTalk')}

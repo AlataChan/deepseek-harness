@@ -1692,11 +1692,11 @@ export async function apply(ctx: Context, rawConfig: RuntimePluginRawConfig): Pr
         {
           tenantId: config.tenantId,
           isProjectAuthorized: projectCode => authorizedProjects.includes(projectCode),
-          activeEmployeeId: () => boundDeploymentStore.currentActiveRevision()?.manifest?.target.id ?? null,
+          activeEmployeeId: () => boundDeploymentStore.currentActiveRevision().manifest?.target.id ?? null,
           checkRecipientLiveAuthorization: (schedule) => {
             const activeState = boundDeploymentStore.currentActiveState()
             const activeRev = boundDeploymentStore.currentActiveRevision()
-            if (!activeRev || (activeRev.revokedAt !== undefined && activeRev.revokedAt !== null) || !activeRev.manifest) {
+            if ((activeRev.revokedAt !== undefined && activeRev.revokedAt !== null) || !activeRev.manifest) {
               return { allowed: false, reason: 'No active non-revoked published revision is available for scheduled execution' }
             }
             if (activeRev.projectCode !== schedule.projectCode) {
@@ -1868,7 +1868,7 @@ export async function apply(ctx: Context, rawConfig: RuntimePluginRawConfig): Pr
         }
         const activeState = boundDeploymentStore.currentActiveState()
         const activeRev = boundDeploymentStore.currentActiveRevision()
-        const dispatchTarget = activeRev?.manifest?.dispatchTarget
+        const dispatchTarget = activeRev.manifest?.dispatchTarget
         const schedules = boundCloudSchedules.listSchedules()
         const occurrences = boundCloudSchedules.listOccurrences()
         const feishuConfigured = listenerStatus?.configuredAppId !== null && listenerStatus?.configuredAppId !== undefined
@@ -1939,10 +1939,10 @@ export async function apply(ctx: Context, rawConfig: RuntimePluginRawConfig): Pr
           activeTarget: {
             revisionId: activeState.activeRevisionId,
             generation: activeState.generation,
-            sourceKind: activeRev?.manifest?.sourceKind ?? null,
+            sourceKind: activeRev.manifest?.sourceKind ?? null,
             dispatchKind: dispatchTarget?.kind ?? null,
-            targetId: activeRev?.manifest?.target.id ?? null,
-            targetName: activeRev?.manifest?.target.name ?? null,
+            targetId: activeRev.manifest?.target.id ?? null,
+            targetName: activeRev.manifest?.target.name ?? null,
             workflowId: dispatchTarget?.kind === 'flow' ? dispatchTarget.workflowId : null,
             workflowVersion: dispatchTarget?.kind === 'flow' ? dispatchTarget.workflowVersion : null,
           },

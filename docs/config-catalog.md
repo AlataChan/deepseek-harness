@@ -1301,7 +1301,7 @@ export interface Config {
 ## `@deepseek-ai/dsh-experimental-desktop-im`
 
 - `inject`: `credentials` · `agents` · `sessions` · `sessionPersistence` · `storage` · `llm`
-- `source`: [`packages/experimental/desktop-im/src/index.ts:239`](../packages/experimental/desktop-im/src/index.ts)
+- `source`: [`packages/experimental/desktop-im/src/index.ts:259`](../packages/experimental/desktop-im/src/index.ts)
 
 ```ts config-catalog
 /** Deployment limits for the desktop-owned message queues and connection teardown. */
@@ -1711,7 +1711,7 @@ export interface Config {
 ## `@deepseek-ai/dsh-experimental-tool-agent-team`
 
 - `inject`: `agents` · `agentTeams` · `tools` · `systemPrompt` · `sessionProjections` · `userQuestions`
-- `source`: [`packages/experimental/tool-agent-team/src/index.ts:28`](../packages/experimental/tool-agent-team/src/index.ts)
+- `source`: [`packages/experimental/tool-agent-team/src/index.ts:47`](../packages/experimental/tool-agent-team/src/index.ts)
 
 ```ts config-catalog
 /** Tool routing configuration. */
@@ -1720,6 +1720,11 @@ export interface Config {
   readonly freshProvider?: string
   /** Continuable-subagent provider used for completed-prefix fork teammates. */
   readonly forkProvider?: string
+  /**
+   * When true, scoped Team tools and policy prompts are installed only when an
+   * `'agent-teams/scoped-tools-policy'` listener explicitly approves the Agent.
+   */
+  readonly requirePolicyApproval?: boolean
 }
 ```
 <!-- END GENERATED config-catalog:@deepseek-ai/dsh-experimental-tool-agent-team -->

@@ -357,25 +357,27 @@ describe('Phase C Desktop UI components', () => {
 
     fireEvent.click(screen.getByTestId(`cloud-occ-confirm-${uncertainOcc.occurrenceKey}`))
     await waitFor(() => {
-      expect(privilegedRequest).toHaveBeenCalledWith(expect.objectContaining({
-        path: '/v1/admin/schedules/reconcile',
-        body: { occurrenceKey: uncertainOcc.occurrenceKey, action: 'confirm_delivered' },
-        confirmation: expect.objectContaining({
-          action: 'reconcile_cloud_schedule',
-          requestId: uncertainOcc.occurrenceKey,
-        }),
-      }))
+      expect(privilegedRequest).toHaveBeenCalledTimes(1)
+    })
+    expect(privilegedRequest.mock.calls[0]?.[0]).toMatchObject({
+      path: '/v1/admin/schedules/reconcile',
+      body: { occurrenceKey: uncertainOcc.occurrenceKey, action: 'confirm_delivered' },
+      confirmation: {
+        action: 'reconcile_cloud_schedule',
+        requestId: uncertainOcc.occurrenceKey,
+      },
     })
 
     fireEvent.click(screen.getByTestId(`cloud-sched-stop-${rule.scheduleRuleId}`))
     await waitFor(() => {
-      expect(privilegedRequest).toHaveBeenCalledWith(expect.objectContaining({
-        path: '/v1/admin/schedules/stop',
-        confirmation: expect.objectContaining({
-          action: 'stop_cloud_schedule',
-          requestId: rule.scheduleRuleId,
-        }),
-      }))
+      expect(privilegedRequest).toHaveBeenCalledTimes(2)
+    })
+    expect(privilegedRequest.mock.calls[1]?.[0]).toMatchObject({
+      path: '/v1/admin/schedules/stop',
+      confirmation: {
+        action: 'stop_cloud_schedule',
+        requestId: rule.scheduleRuleId,
+      },
     })
 
     // Unqualified scheduler MUST honestly hide create form and show unavailable notice
@@ -453,13 +455,14 @@ describe('Phase C Desktop UI components', () => {
     fireEvent.click(saveBtn)
 
     await waitFor(() => {
-      expect(privilegedRequest).toHaveBeenCalledWith(expect.objectContaining({
-        path: '/v1/admin/dingtalk/route/configure',
-        confirmation: expect.objectContaining({
-          action: 'configure_dingtalk_route',
-          requestId: 'ding_qinghe_c',
-        }),
-      }))
+      expect(privilegedRequest).toHaveBeenCalledTimes(1)
+    })
+    expect(privilegedRequest.mock.calls[0]?.[0]).toMatchObject({
+      path: '/v1/admin/dingtalk/route/configure',
+      confirmation: {
+        action: 'configure_dingtalk_route',
+        requestId: 'ding_qinghe_c',
+      },
     })
   })
 })

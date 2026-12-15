@@ -144,7 +144,7 @@ const USAGE_TEXT = [
   '  project-pub-list  [--status <state>] [--project <code>]',
   '  project-pub-get   --publication-id <uuid>',
   '  capabilities-phase-c',
-  '  clarifications-list [--project <code>] [--task-id <id>] [--state pending|answered|expired|revoked|cancelled]',
+  '  clarifications-list [--project <code>] [--task-id <id>] [--state pending|answered|expired|cancelled]',
   '  clarification-answer --clarification-id <uuid> --answer <text>',
   '  schedules-list    [--project <code>] [--state active|paused|stopped|completed]',
   '  schedule-get      --schedule-id <uuid>',

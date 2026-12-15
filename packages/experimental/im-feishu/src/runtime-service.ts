@@ -5483,14 +5483,6 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
         ...(captured.matched ? {} : { reason: 'No active DingTalk group challenge matched this sender, app, and enterprise' }),
       }
     }
-    if (request.sender.provider !== 'feishu') {
-      return {
-        id: request.id,
-        type: 'group_binding_challenge_ack',
-        matched: false,
-        reason: 'Unsupported group binding challenge provider',
-      }
-    }
     const feishuSender: VerifiedPerson = {
       provider: 'feishu',
       appId: request.sender.appId,
@@ -5575,14 +5567,6 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
         matched: captured.matched,
         ...(captured.challengeId !== undefined ? { challengeId: captured.challengeId } : {}),
         ...(captured.matched ? {} : { reason: 'No active DingTalk participant verification challenge matched' }),
-      }
-    }
-    if (request.sender.provider !== 'feishu') {
-      return {
-        id: request.id,
-        type: 'participant_verification_challenge_ack',
-        matched: false,
-        reason: 'Unsupported participant verification provider',
       }
     }
     const feishuSender: VerifiedPerson = {

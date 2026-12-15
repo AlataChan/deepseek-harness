@@ -90,7 +90,7 @@ describe('Phase C DingTalk opt-in group normalization and strict tenant/expiry g
       maxMessageAgeMs: BASE_CONFIG.maxMessageAgeMs,
       maxFutureSkewMs: BASE_CONFIG.maxFutureSkewMs,
       referenceTimeMs: NOW_MS,
-    })).toThrowError(DingTalkNormalizerError)
+    })).toThrow(DingTalkNormalizerError)
 
     try {
       normalizeDingTalkMessage(makeGroupPayload(), {
@@ -205,7 +205,7 @@ describe('Phase C DingTalkProactiveClient and transport proactive gate', () => {
     const fetchFn: HttpFetchFn = async (rawUrl, init) => {
       const url = typeof rawUrl === 'string' ? rawUrl : rawUrl.toString()
       const headers = (init?.headers ?? {}) as Record<string, string>
-      const body = typeof init?.body === 'string' ? JSON.parse(init.body) : undefined
+      const body: unknown = typeof init?.body === 'string' ? JSON.parse(init.body) : undefined
       calls.push({ url, method: init?.method ?? 'GET', headers, body })
       if (url === 'https://api.dingtalk.com/v1.0/oauth2/accessToken') {
         return new Response(JSON.stringify({ accessToken: 'tok_synth_123', expireIn: 7200 }), { status: 200 })
