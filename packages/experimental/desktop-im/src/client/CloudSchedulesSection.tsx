@@ -170,14 +170,15 @@ export function CloudSchedulesSection({
     setNotice(null)
     try {
       const parsedMaxRuns = maxRunsText.trim() !== '' ? Number.parseInt(maxRunsText.trim(), 10) : null
+      const tz = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC'
       await callPrivileged(
         '/v1/admin/schedules/create',
         {
           projectCode: projectCode.trim(),
           title: title.trim(),
           prompt: prompt.trim(),
-          timing: { kind: 'cron', expr: cronExpr.trim() },
-          clientTimeZone: Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC',
+          timing: { kind: 'cron', cron: { expression: cronExpr.trim(), time_zone: tz } },
+          clientTimeZone: tz,
           recipient: {
             channel,
             appId: appId.trim(),

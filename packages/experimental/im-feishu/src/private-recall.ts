@@ -58,7 +58,9 @@ export function selectRecallSessions(sessions: readonly RecallCandidate[], curre
 export function recallQuery(text: string): string {
   if (text.includes('截止日期')) return '截止日期'
   if (text.includes('期限')) return '期限'
-  const content = text.replace(/还记得|上次说的|之前说过|什么时候交|是什么|吗|呢|哪天/g, '').replace(/\s+/g, '')
+  const content = text
+    .replace(/还记得|上次说的|之前说过|之前聊过|查一下我之前|回忆一下|历史记录|上次|什么时候交|是什么|吗|呢|哪天/g, '')
+    .replace(/\s+/g, '')
   return firstCodePoints(content === '' ? text.replace(/\s+/g, '') : content, 16)
 }
 

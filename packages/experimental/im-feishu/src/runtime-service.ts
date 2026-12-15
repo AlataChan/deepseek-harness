@@ -585,7 +585,7 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
       throw new Error('Runtime operator allowlist is empty')
     }
     const revision = this.cloudDeploymentStore.getRevision(input.revisionId)
-    if (!revision || revision.revokedAt !== null) {
+    if (!revision || (revision.revokedAt !== undefined && revision.revokedAt !== null)) {
       throw new TaskAdmissionError('revoked', `Published revision '${input.revisionId}' is revoked or missing`)
     }
     const boundGroupChatId = input.schedule.recipient.destinationType === 'group'
@@ -935,7 +935,7 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
           return { allowed: false, reason: 'Member no longer has active authorization on this project' }
         }
         const revision = this.cloudDeploymentStore?.getRevision(record.revisionId)
-        if (!revision || revision.revokedAt !== null) {
+        if (!revision || (revision.revokedAt !== undefined && revision.revokedAt !== null)) {
           return { allowed: false, reason: 'Pinned revision has been revoked' }
         }
         return { allowed: true }
@@ -1101,7 +1101,7 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
     }
     if (pinned.identity.provider === 'dingtalk' && this.cloudDingTalkStore?.getRouteConfig() !== null && this.cloudDingTalkStore !== undefined) {
       const rev = this.cloudDeploymentStore.getRevision(pinned.revisionId)
-      if (!rev || rev.revokedAt !== null) {
+      if (!rev || (rev.revokedAt !== undefined && rev.revokedAt !== null)) {
         return { allowed: false, reason: `Published revision '${pinned.revisionId}' is revoked or missing` }
       }
       const verdict = this.cloudDingTalkStore.evaluateLiveAccess({
@@ -2091,7 +2091,7 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
             },
             verifyLiveGrant: (record) => {
               const rev = this.cloudDeploymentStore?.getRevision(record.revisionId)
-              if (!rev || rev.revokedAt !== null) {
+              if (!rev || (rev.revokedAt !== undefined && rev.revokedAt !== null)) {
                 return { allowed: false, reason: 'Pinned revision for this follow-up question has been revoked' }
               }
               return { allowed: true }
@@ -2626,7 +2626,7 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
         return { allowed: false as const, reason: 'audience_changed' as const }
       }
       const originRev = this.cloudDeploymentStore?.getRevision(turn.revisionId)
-      if (!originRev || originRev.revokedAt !== null) {
+      if (!originRev || (originRev.revokedAt !== undefined && originRev.revokedAt !== null)) {
         return { allowed: false as const, reason: 'revoked' as const }
       }
       if (turn.revisionId !== input.pinnedSpec.revisionId) {
@@ -3823,21 +3823,38 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
         }
         const identity = parseIngressDeliveryKey(flowRun.deliveryKey)
         const boundGroupChatId = pin.boundGroupChatId ?? pinnedSpec.boundRoute?.chatId ?? null
-        const audience: 'private' | 'group' = boundGroupChatId !== null && identity.chatId === boundGroupChatId ? 'group' : 'private'
-        const hasStaticGrant = this.tasks !== undefined
-          && pinnedSpec.projectCode === this.tasks.route.projectCode
-          && this.tasks.grantKeys().includes(flowRun.personKey)
-        const liveAuth = this.cloudDeploymentStore.evaluateLivePublishedParticipantAuthorization({
-          revisionId: pinnedSpec.revisionId,
-          projectCode: pinnedSpec.projectCode,
-          audienceScope: pinnedSpec.audienceScope,
-          audience,
-          publishedAllowlist: [...pinnedSpec.readers, ...pinnedSpec.approvers],
-          boundGroupChatId,
-          boundRouteId: pinnedSpec.boundRoute?.routeId ?? null,
-          identity,
-          hasStaticTaskAuthorityGrant: hasStaticGrant,
-        })
+        const audience: 'private' | 'group' = identity.chatType === 'group' || (boundGroupChatId !== null && identity.chatId === boundGroupChatId)
+          ? 'group'
+          : 'private'
+        let liveAuth: { readonly allowed: true } | { readonly allowed: false; readonly reason: string }
+        if (identity.provider === 'dingtalk' && this.cloudDingTalkStore?.getRouteConfig() !== null && this.cloudDingTalkStore !== undefined) {
+          liveAuth = this.cloudDingTalkStore.evaluateLiveAccess({
+            projectCode: pinnedSpec.projectCode,
+            clientId: identity.appId,
+            corpId: identity.tenantId,
+            conversationId: identity.chatId,
+            senderId: identity.senderId,
+            chatType: audience === 'group' ? 'group' : 'p2p',
+            isOrgMemberActive: (memberId, projectCode) => this.cloudDeploymentStore?.listActiveOrgMembers().some(
+              m => m.memberId === memberId && m.authorizedProjects.includes(projectCode),
+            ) ?? false,
+          })
+        } else {
+          const hasStaticGrant = this.tasks !== undefined
+            && pinnedSpec.projectCode === this.tasks.route.projectCode
+            && this.tasks.grantKeys().includes(flowRun.personKey)
+          liveAuth = this.cloudDeploymentStore.evaluateLivePublishedParticipantAuthorization({
+            revisionId: pinnedSpec.revisionId,
+            projectCode: pinnedSpec.projectCode,
+            audienceScope: pinnedSpec.audienceScope,
+            audience,
+            publishedAllowlist: [...pinnedSpec.readers, ...pinnedSpec.approvers],
+            boundGroupChatId,
+            boundRouteId: pinnedSpec.boundRoute?.routeId ?? null,
+            identity,
+            hasStaticTaskAuthorityGrant: hasStaticGrant,
+          })
+        }
         if (!liveAuth.allowed) {
           const stopped = await this.checklistFlow.store.markRunStopped(
             AgentFlowStore.brandedId(flowRun), 'revoked', liveAuth.reason,
@@ -3983,18 +4000,35 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
         }
         const identity = parseIngressDeliveryKey(receipt.deliveryKey)
         const boundGroupChatId = pin.boundGroupChatId ?? pinnedSpec.boundRoute?.chatId ?? null
-        const audience: 'private' | 'group' = boundGroupChatId !== null && identity.chatId === boundGroupChatId ? 'group' : 'private'
-        const liveAuth = this.cloudDeploymentStore.evaluateLivePublishedParticipantAuthorization({
-          revisionId: pinnedSpec.revisionId,
-          projectCode: pinnedSpec.projectCode,
-          audienceScope: pinnedSpec.audienceScope,
-          audience,
-          publishedAllowlist: [...pinnedSpec.readers, ...pinnedSpec.approvers],
-          boundGroupChatId,
-          boundRouteId: pinnedSpec.boundRoute?.routeId ?? null,
-          identity,
-          hasStaticTaskAuthorityGrant: false,
-        })
+        const audience: 'private' | 'group' = identity.chatType === 'group' || (boundGroupChatId !== null && identity.chatId === boundGroupChatId)
+          ? 'group'
+          : 'private'
+        let liveAuth: { readonly allowed: true } | { readonly allowed: false; readonly reason: string }
+        if (identity.provider === 'dingtalk' && this.cloudDingTalkStore?.getRouteConfig() !== null && this.cloudDingTalkStore !== undefined) {
+          liveAuth = this.cloudDingTalkStore.evaluateLiveAccess({
+            projectCode: pinnedSpec.projectCode,
+            clientId: identity.appId,
+            corpId: identity.tenantId,
+            conversationId: identity.chatId,
+            senderId: identity.senderId,
+            chatType: audience === 'group' ? 'group' : 'p2p',
+            isOrgMemberActive: (memberId, projectCode) => this.cloudDeploymentStore?.listActiveOrgMembers().some(
+              m => m.memberId === memberId && m.authorizedProjects.includes(projectCode),
+            ) ?? false,
+          })
+        } else {
+          liveAuth = this.cloudDeploymentStore.evaluateLivePublishedParticipantAuthorization({
+            revisionId: pinnedSpec.revisionId,
+            projectCode: pinnedSpec.projectCode,
+            audienceScope: pinnedSpec.audienceScope,
+            audience,
+            publishedAllowlist: [...pinnedSpec.readers, ...pinnedSpec.approvers],
+            boundGroupChatId,
+            boundRouteId: pinnedSpec.boundRoute?.routeId ?? null,
+            identity,
+            hasStaticTaskAuthorityGrant: false,
+          })
+        }
         if (!liveAuth.allowed) {
           await this.artifactStore?.recordTaskExecutionOutcome(receipt.deliveryKey, { executionStatus: 'cancelled' })
           await this.storeTerminal(receipt.deliveryKey, receipt, {
@@ -4385,21 +4419,36 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
           const identity = parseIngressDeliveryKey(deliveryKey)
           const person = this.resolvePersonForPublishedDelivery(identity, spec)
           const audience: 'private' | 'group' = identity.chatType === 'group' ? 'group' : 'private'
-          const hasStaticTaskAuthorityGrant = this.tasks !== undefined
-            && spec.projectCode === this.tasks.route.projectCode
-            && person !== undefined
-            && this.tasks.roleInProject(person) !== 'absent'
-          const liveAuth = this.cloudDeploymentStore.evaluateLivePublishedParticipantAuthorization({
-            revisionId: spec.revisionId,
-            projectCode: spec.projectCode,
-            audienceScope: spec.audienceScope,
-            audience,
-            publishedAllowlist: [...spec.readers, ...spec.approvers],
-            boundGroupChatId: spec.pin.boundGroupChatId ?? spec.boundRoute?.chatId ?? null,
-            boundRouteId: spec.boundRoute?.routeId ?? null,
-            identity,
-            hasStaticTaskAuthorityGrant,
-          })
+          let liveAuth: { readonly allowed: true } | { readonly allowed: false; readonly reason: string }
+          if (identity.provider === 'dingtalk' && this.cloudDingTalkStore?.getRouteConfig() !== null && this.cloudDingTalkStore !== undefined) {
+            liveAuth = this.cloudDingTalkStore.evaluateLiveAccess({
+              projectCode: spec.projectCode,
+              clientId: identity.appId,
+              corpId: identity.tenantId,
+              conversationId: identity.chatId,
+              senderId: identity.senderId,
+              chatType: audience === 'group' ? 'group' : 'p2p',
+              isOrgMemberActive: (memberId, projectCode) => this.cloudDeploymentStore?.listActiveOrgMembers().some(
+                m => m.memberId === memberId && m.authorizedProjects.includes(projectCode),
+              ) ?? false,
+            })
+          } else {
+            const hasStaticTaskAuthorityGrant = this.tasks !== undefined
+              && spec.projectCode === this.tasks.route.projectCode
+              && person !== undefined
+              && this.tasks.roleInProject(person) !== 'absent'
+            liveAuth = this.cloudDeploymentStore.evaluateLivePublishedParticipantAuthorization({
+              revisionId: spec.revisionId,
+              projectCode: spec.projectCode,
+              audienceScope: spec.audienceScope,
+              audience,
+              publishedAllowlist: [...spec.readers, ...spec.approvers],
+              boundGroupChatId: spec.pin.boundGroupChatId ?? spec.boundRoute?.chatId ?? null,
+              boundRouteId: spec.boundRoute?.routeId ?? null,
+              identity,
+              hasStaticTaskAuthorityGrant,
+            })
+          }
           if (!liveAuth.allowed) {
             return {
               state: 'failed',

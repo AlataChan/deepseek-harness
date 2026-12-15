@@ -1611,13 +1611,13 @@ export const cloudClarificationClientSchema = z.object({
     description: z.string().optional(),
   }).strict()).default([]),
   state: z.enum(['pending', 'answered', 'expired', 'cancelled']),
-  askedMessageId: z.string().min(1).nullable(),
-  answerText: z.string().min(1).nullable(),
+  questionMessageId: z.string().min(1).nullable(),
+  answerText: z.string().max(4000).nullable(),
   answerDeliveryKey: z.string().min(1).nullable(),
-  resumedRequestId: z.string().min(1).nullable(),
-  answeredByPersonKey: z.string().min(1).nullable(),
   answeredByMemberId: z.string().min(1).nullable(),
   answeredAt: z.iso.datetime().nullable(),
+  resumedDeliveryKey: z.string().min(1).nullable(),
+  resumedRequestId: z.string().min(1).nullable(),
   expiresAt: z.iso.datetime(),
   createdAt: z.iso.datetime(),
   updatedAt: z.iso.datetime(),
@@ -1649,10 +1649,32 @@ export const cloudScheduleClientSchema = z.object({
   employeeId: z.string().min(1),
   title: z.string().min(1),
   prompt: z.string().min(1),
-  timing: z.union([
-    z.object({ kind: z.literal('once'), at: z.iso.datetime() }).strict(),
-    z.object({ kind: z.literal('interval'), everySeconds: z.number().int().positive() }).strict(),
-    z.object({ kind: z.literal('cron'), expr: z.string().min(1), tz: z.string().min(1).optional() }).strict(),
+  timing: z.discriminatedUnion('kind', [
+    z.object({ kind: z.literal('every'), every_seconds: z.number().int().min(60) }).strict(),
+    z.object({
+      kind: z.literal('daily'),
+      daily: z.object({ time: z.string().min(1), time_zone: z.string().min(1) }).strict(),
+    }).strict(),
+    z.object({
+      kind: z.literal('weekly'),
+      weekly: z.object({
+        time: z.string().min(1),
+        time_zone: z.string().min(1),
+        weekdays: z.array(z.number().int().min(1).max(7)).min(1),
+      }).strict(),
+    }).strict(),
+    z.object({
+      kind: z.literal('cron'),
+      cron: z.object({ expression: z.string().min(1), time_zone: z.string().min(1) }).strict(),
+    }).strict(),
+    z.object({ kind: z.literal('after'), after_seconds: z.number().int().positive() }).strict(),
+    z.object({
+      kind: z.literal('at'),
+      at: z.union([
+        z.string().min(1),
+        z.object({ date_time: z.string().min(1), time_zone: z.string().min(1) }).strict(),
+      ]),
+    }).strict(),
   ]),
   clientTimeZone: z.string().min(1),
   recipient: z.object({
@@ -1742,6 +1764,7 @@ export const cloudPhaseCReadinessClientSchema = z.object({
       workflowId: z.string().min(1),
       workflowVersion: z.string().min(1),
       title: z.string().min(1),
+      titleEn: z.string().min(1),
     }).strict()),
   }).strict(),
   channels: z.object({

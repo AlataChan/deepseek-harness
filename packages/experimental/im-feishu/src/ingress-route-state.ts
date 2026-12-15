@@ -1453,7 +1453,7 @@ const routeIpcRequestSchema = z.discriminatedUnion('type', [
       destinationChatId: z.string().min(1),
       destinationType: z.enum(['p2p', 'group']),
       recipientPersonKey: z.string().min(1),
-      idempotencyKey: z.string().min(1).max(128),
+      idempotencyKey: z.string().min(1).max(512),
       text: z.string().min(1).max(16_384),
     }).strict(),
   }).strict(),

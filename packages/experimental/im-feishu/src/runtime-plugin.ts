@@ -1,4 +1,5 @@
 /** Tenant process lifetime: durable sessions, receipt reconciliation and one explicit IPC transport. */
+import { createHash } from 'node:crypto'
 import { mkdir, realpath, writeFile } from 'node:fs/promises'
 import { isAbsolute, join, relative, sep } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
@@ -1291,7 +1292,7 @@ export async function apply(ctx: Context, rawConfig: RuntimePluginRawConfig): Pr
               const scheduledTask = liveArtifactStore?.getTask(run.taskId)
               if (scheduledTask) {
                 const rev = liveDeploymentStore.getRevision(scheduledTask.revisionId)
-                if (!rev || rev.revokedAt !== null) {
+                if (!rev || (rev.revokedAt !== undefined && rev.revokedAt !== null)) {
                   return { allowed: false, reason: 'Published workflow revision has been revoked' }
                 }
                 if (rev.projectCode !== run.projectCode) {
@@ -1690,7 +1691,7 @@ export async function apply(ctx: Context, rawConfig: RuntimePluginRawConfig): Pr
           checkRecipientLiveAuthorization: (schedule) => {
             const activeState = boundDeploymentStore.currentActiveState()
             const activeRev = boundDeploymentStore.currentActiveRevision()
-            if (!activeRev || activeRev.revokedAt !== null || !activeRev.manifest) {
+            if (!activeRev || (activeRev.revokedAt !== undefined && activeRev.revokedAt !== null) || !activeRev.manifest) {
               return { allowed: false, reason: 'No active non-revoked published revision is available for scheduled execution' }
             }
             if (activeRev.projectCode !== schedule.projectCode) {
@@ -1798,7 +1799,7 @@ export async function apply(ctx: Context, rawConfig: RuntimePluginRawConfig): Pr
                   destinationChatId: schedule.recipient.destinationChatId,
                   destinationType: schedule.recipient.destinationType,
                   recipientPersonKey: schedule.recipient.personKey,
-                  idempotencyKey: occurrence.deliveryKey,
+                  idempotencyKey: createHash('sha256').update(occurrence.deliveryKey).digest('hex'),
                   text,
                 })
               } catch (error) {
