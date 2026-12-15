@@ -490,6 +490,8 @@ export interface ScheduleOccurrenceDispatchReceipt {
   readonly messageId: MessageId
   /** Target Session identity recorded in the delivery receipt. */
   readonly targetSessionId: SessionId
+  /** Optional lifecycle status committed atomically with this dispatch result. */
+  readonly nextStatus?: 'paused' | 'ended' | undefined
 }
 
 /** Observable settlement returned by an external occurrence dispatcher without false delivery history. */
@@ -502,6 +504,8 @@ export type ScheduleOccurrenceDispatchResult =
     readonly reason: string
     /** Optional real execution Session identity when work executed prior to non-delivery. */
     readonly targetSessionId?: SessionId | undefined
+    /** Optional lifecycle status committed atomically with this dispatch result. */
+    readonly nextStatus?: 'paused' | 'ended' | undefined
   }
 
 /** Consumer callback delivering due occurrences for tasks bound to a named external dispatcher. */

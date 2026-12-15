@@ -324,4 +324,112 @@ describe('ScheduleService external occurrence dispatcher seam', () => {
       await env.ctx.fiber.dispose()
     }
   })
+
+  it('commits optional nextStatus atomically for timer and manual external dispatches without blocking subsequent operations or disposal', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date('2026-11-30T00:00:00.000Z'))
+    const env = await harness()
+    try {
+      let recurringTicks = 0
+      const disposeRecurring = env.service.registerOccurrenceDispatcher('ending-recurring', async () => {
+        recurringTicks += 1
+        return {
+          outcome: 'delivered',
+          messageId: MessageId(`msg-rec-${recurringTicks}`),
+          targetSessionId: SessionId(`session-rec-${recurringTicks}`),
+          ...(recurringTicks >= 2 ? { nextStatus: 'ended' as const } : {}),
+        }
+      })
+
+      const recurring = await env.service.create({
+        title: 'Max-runs recurring task',
+        prompt: 'Stop after two ticks',
+        timing: { kind: 'every', every_seconds: 60 },
+        target: { kind: 'new' },
+        dispatcherId: 'ending-recurring',
+      })
+
+      await flushTimers(60_000)
+      expect(recurringTicks).toBe(1)
+      expect(await env.service.view({ id: recurring.id })).toMatchObject({ status: 'active' })
+
+      // Final allowed timer tick commits `ended` atomically inside drive() without re-entrant edit().
+      await flushTimers(60_000)
+      expect(recurringTicks).toBe(2)
+      expect(await env.service.view({ id: recurring.id })).toMatchObject({
+        status: 'ended',
+        lastDelivery: { messageId: 'msg-rec-2' },
+      })
+
+      // Advancing further never fires the ended task again, and unrelated operations complete immediately.
+      await flushTimers(180_000)
+      expect(recurringTicks).toBe(2)
+
+      // One-shot external dispatch can also commit an explicit nextStatus (e.g. paused).
+      const disposeOneShot = env.service.registerOccurrenceDispatcher('pausing-oneshot', async () => ({
+        outcome: 'suppressed',
+        reason: 'paused by consumer policy',
+        nextStatus: 'paused',
+      }))
+      const oneShot = await env.service.create({
+        title: 'One-shot explicit pause',
+        prompt: 'Pause on fire',
+        timing: { kind: 'after', after_seconds: 10 },
+        target: { kind: 'new' },
+        dispatcherId: 'pausing-oneshot',
+      })
+      await flushTimers(10_000)
+      expect(await env.service.view({ id: oneShot.id })).toMatchObject({
+        status: 'paused',
+        lastDispatchAttempt: { outcome: 'suppressed', reason: 'paused by consumer policy' },
+      })
+
+      // Manual runNow() commits nextStatus atomically without re-entering the serialized queue.
+      let manualCalls = 0
+      const disposeManual = env.service.registerOccurrenceDispatcher('ending-manual', async () => {
+        manualCalls += 1
+        return {
+          outcome: 'delivered',
+          messageId: MessageId(`msg-manual-${manualCalls}`),
+          targetSessionId: SessionId(`session-manual-${manualCalls}`),
+          nextStatus: 'ended',
+        }
+      })
+      const manualTask = await env.service.create({
+        title: 'Manual completion task',
+        prompt: 'End on manual run',
+        timing: { kind: 'every', every_seconds: 60 },
+        target: { kind: 'new' },
+        dispatcherId: 'ending-manual',
+      })
+      const manualResult = await env.service.run({ id: manualTask.id })
+      expect(manualResult).toMatchObject({
+        status: 'ended',
+        lastDelivery: { messageId: 'msg-manual-1' },
+      })
+      await flushTimers(120_000)
+      expect(manualCalls).toBe(1)
+
+      // Subsequent unrelated create/edit work proceeds without deadlock.
+      const unrelated = await env.service.create({
+        title: 'Unrelated follow-up task',
+        prompt: 'Verify queue stays unblocked',
+        timing: { kind: 'every', every_seconds: 300 },
+        target: { kind: 'new' },
+        dispatcherId: 'ending-manual',
+      })
+      const edited = await env.service.edit({
+        id: unrelated.id,
+        action: 'update',
+        patch: { title: 'Unrelated follow-up task (edited)' },
+      })
+      expect('title' in edited && edited.title).toBe('Unrelated follow-up task (edited)')
+
+      disposeRecurring()
+      disposeOneShot()
+      disposeManual()
+    } finally {
+      await env.ctx.fiber.dispose()
+    }
+  })
 })

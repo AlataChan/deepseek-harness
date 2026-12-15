@@ -27,12 +27,17 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
-import ScheduleService from '@deepseek-ai/dsh-schedule'
+import AgentRegistry from '@deepseek-ai/dsh-agent'
+import ScheduleService, { ScheduleId } from '@deepseek-ai/dsh-schedule'
+import SessionStore from '@deepseek-ai/dsh-session'
+import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import Storage from '@deepseek-ai/dsh-storage'
 import { DomainFacility } from '@deepseek-ai/dsh-storage-domain'
 import { SqliteStorageBackend } from '@deepseek-ai/dsh-storage-sqlite'
+import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
+import ToolRuntime from '@deepseek-ai/dsh-tools'
 import {
   CLOUD_ARTIFACTS_DOMAIN_NAME,
   CLOUD_CLARIFICATIONS_DOMAIN_NAME,
@@ -47,6 +52,7 @@ import {
   CloudDeploymentStore,
   CloudDingTalkError,
   CloudDingTalkStore,
+  CloudScheduleError,
   CloudScheduleService,
   IngressDeploymentRouteStore,
   IngressService,
@@ -91,6 +97,7 @@ const TSX_IMPORT = import.meta.resolve('tsx/esm')
 const cleanups: Array<() => Promise<void>> = []
 
 afterEach(async () => {
+  vi.useRealTimers()
   while (cleanups.length > 0) {
     await cleanups.pop()?.().catch(() => undefined)
   }
@@ -539,7 +546,7 @@ describe('Phase C Cap 9: Lifecycle-managed scheduler, stop conditions, restart d
         },
       })
       await service.reconcileStartup()
-      cleanups.push(async () => { service.close() })
+      cleanups.push(async () => { await service.close() })
       return service
     }
 
@@ -590,7 +597,7 @@ describe('Phase C Cap 9: Lifecycle-managed scheduler, stop conditions, restart d
 
     // Simulate full daemon restart: reconcileStartup MUST NOT auto-replay the uncertain delivery!
     // While delivery is still uncertain, schedule remains 'active' until operator confirms delivery.
-    sched1.close()
+    await sched1.close()
     const sched2 = await openMounted()
     expect(sendCount).toBe(2)
     const reloadedRule = sched2.getSchedule(rule.scheduleRuleId)
@@ -630,7 +637,7 @@ describe('Phase C Cap 9: Lifecycle-managed scheduler, stop conditions, restart d
     }, 'admin-carol')
     const stopped = await sched2.stopSchedule(stoppable.scheduleRuleId, 'admin-carol', 'Pilot ended')
     expect(stopped.state).toBe('stopped')
-    sched2.close()
+    await sched2.close()
 
     const sched3 = await openMounted()
     const skipped = await sched3.triggerNow(stoppable.scheduleRuleId, '2026-12-17T09:00:00.000Z')
@@ -667,6 +674,388 @@ describe('Phase C Cap 9: Lifecycle-managed scheduler, stop conditions, restart d
       note: 'Recipient confirmed receipt in DingTalk',
     }, 'admin-carol')
     expect(receiptConfirmed.occurrence.deliveryReceiptKind).toBe('recipient_confirmed')
+  })
+
+  it('completes timer and manual final runs via owning scheduler lifecycle without re-entrant deadlock across stop conditions, restart, and shutdown', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date('2026-12-15T00:00:00.000Z'))
+    const dir = await mkdtemp(join(tmpdir(), 'dsh-phase-c-cap9-lifecycle-'))
+    cleanups.push(() => rm(dir, { recursive: true, force: true }))
+    const dbPath = join(dir, 'cap9-lifecycle.sqlite')
+
+    let execCount = 0
+    let sendCount = 0
+    let failNextExecution = false
+
+    const recipient = {
+      channel: 'feishu' as const,
+      appId: 'cli_app_feishu',
+      enterpriseId: 'org_qinghe',
+      personKey: 'feishu:cli_app_feishu:org_qinghe:open_id:ou_alice',
+      memberId: 'member-alice',
+      destinationChatId: 'oc_dm_alice',
+      destinationType: 'p2p' as const,
+    }
+
+    const openLifecycleStack = async () => {
+      const ctx = new Context()
+      await ctx.plugin(SessionStore)
+      await ctx.plugin(SessionProjectionRegistry)
+      await ctx.plugin(AgentRegistry)
+      await ctx.plugin(SystemPrompt, {})
+      await ctx.plugin(ToolRuntime)
+      await ctx.plugin(Storage)
+      const backend = new SqliteStorageBackend({ path: dbPath, journalMode: 'wal' })
+      const unregisterBackend = ctx.storage.backend.register('sqlite:phase-c-lifecycle', backend)
+      const domains = new DomainFacility(ctx, { backend: 'sqlite:phase-c-lifecycle', routes: {} })
+      ctx.provide('storageDomain', domains)
+      ctx.on('session/flush', async () => {})
+      ctx.provide('sessionPersistence', { stat: async () => undefined } as never)
+      await ctx.plugin(ScheduleService, {})
+      const scheduleSvc = ctx.schedule
+      const domain = await domains.open(cloudSchedulesDomainSpec)
+      const cloudSched = new CloudScheduleService(domain, scheduleSvc, {
+        tenantId: 'tenant-qinghe',
+        isProjectAuthorized: () => true,
+        activeEmployeeId: () => 'emp-qinghe',
+        checkRecipientLiveAuthorization: () => ({ allowed: true, revisionId: 'rev-1', generation: 1 }),
+        executeScheduledRun: async ({ occurrenceKey }) => {
+          execCount += 1
+          if (failNextExecution) {
+            failNextExecution = false
+            throw new Error('Synthetic execution failure for stopOnFailure check')
+          }
+          return {
+            taskId: `task:${occurrenceKey}`,
+            sessionId: `sess:${occurrenceKey}`,
+            replyText: `Lifecycle digest #${execCount}`,
+          }
+        },
+        sendOutboundMessage: async (): Promise<CloudScheduleOutboundOutcome> => {
+          sendCount += 1
+          return { kind: 'sent', messageId: `om_life_${sendCount}` }
+        },
+      })
+      await cloudSched.reconcileStartup()
+      let closed = false
+      const shutdown = async () => {
+        if (closed) return
+        closed = true
+        await cloudSched.close()
+        await ctx.fiber.dispose()
+        await domains.closeAll().catch(() => undefined)
+        unregisterBackend()
+        await backend.close()
+      }
+      cleanups.push(shutdown)
+      return { ctx, scheduleSvc, cloudSched, shutdown }
+    }
+
+    const stack1 = await openLifecycleStack()
+
+    // 1. Manual rule-ID-only trigger (Desktop payload, no occurrenceAtOverride) on maxRuns=1
+    // MUST complete and deactivate ScheduleService atomically without re-entrant queue deadlock.
+    const manualOne = await stack1.cloudSched.createSchedule({
+      projectCode: 'proj-qinghe',
+      title: 'Manual maxRuns=1',
+      prompt: 'Run once manually',
+      timing: { kind: 'every', every_seconds: 3600 },
+      clientTimeZone: 'UTC',
+      recipient,
+      stopCondition: { maxRuns: 1, endAt: null, stopOnFailure: false },
+    }, 'admin-carol')
+    const manualOcc1 = await stack1.cloudSched.triggerNow(manualOne.scheduleRuleId)
+    expect(manualOcc1.executionStatus).toBe('completed')
+    expect(manualOcc1.deliveryStatus).toBe('sent')
+    expect(execCount).toBe(1)
+    expect(sendCount).toBe(1)
+    expect(stack1.cloudSched.getSchedule(manualOne.scheduleRuleId)?.schedule.state).toBe('completed')
+    expect(stack1.cloudSched.getSchedule(manualOne.scheduleRuleId)?.schedule.runCount).toBe(1)
+    expect(await stack1.scheduleSvc.view({ id: ScheduleId(manualOne.scheduleServiceId!) })).toMatchObject({ status: 'ended' })
+
+    // Subsequent unrelated schedule operation succeeds immediately (queue is unblocked).
+    const unrelated = await stack1.cloudSched.createSchedule({
+      projectCode: 'proj-qinghe',
+      title: 'Unrelated control schedule',
+      prompt: 'Control rule',
+      timing: { kind: 'every', every_seconds: 7200 },
+      clientTimeZone: 'UTC',
+      recipient,
+      stopCondition: { maxRuns: 5, endAt: null, stopOnFailure: false },
+    }, 'admin-carol')
+    expect(unrelated.state).toBe('active')
+
+    // Re-triggering the completed rule skips cleanly without re-executing or re-sending.
+    vi.setSystemTime(new Date('2026-12-15T00:00:05.000Z'))
+    const postCompleteManual = await stack1.cloudSched.triggerNow(manualOne.scheduleRuleId)
+    expect(postCompleteManual.executionStatus).toBe('skipped_stopped')
+    expect(postCompleteManual.deliveryStatus).toBe('suppressed')
+    expect(execCount).toBe(1)
+    expect(sendCount).toBe(1)
+
+    // 2. Timer-driven completion on maxRuns=1 via real ScheduleRuntime.drive().
+    const timerMaxRuns = await stack1.cloudSched.createSchedule({
+      projectCode: 'proj-qinghe',
+      title: 'Timer maxRuns=1',
+      prompt: 'Run once by timer',
+      timing: { kind: 'every', every_seconds: 60 },
+      clientTimeZone: 'UTC',
+      recipient,
+      stopCondition: { maxRuns: 1, endAt: null, stopOnFailure: false },
+    }, 'admin-carol')
+    await vi.advanceTimersByTimeAsync(60_000)
+    expect(execCount).toBe(2)
+    expect(sendCount).toBe(2)
+    expect(stack1.cloudSched.getSchedule(timerMaxRuns.scheduleRuleId)?.schedule.state).toBe('completed')
+    expect(await stack1.scheduleSvc.view({ id: ScheduleId(timerMaxRuns.scheduleServiceId!) })).toMatchObject({ status: 'ended' })
+
+    // 3. Timer-driven completion on stopOnFailure=true.
+    const timerStopFail = await stack1.cloudSched.createSchedule({
+      projectCode: 'proj-qinghe',
+      title: 'Timer stopOnFailure',
+      prompt: 'Fail once and stop',
+      timing: { kind: 'every', every_seconds: 60 },
+      clientTimeZone: 'UTC',
+      recipient,
+      stopCondition: { maxRuns: null, endAt: null, stopOnFailure: true },
+    }, 'admin-carol')
+    failNextExecution = true
+    await vi.advanceTimersByTimeAsync(60_000)
+    expect(execCount).toBe(3)
+    expect(sendCount).toBe(2)
+    expect(stack1.cloudSched.getSchedule(timerStopFail.scheduleRuleId)?.schedule.state).toBe('completed')
+    expect(stack1.cloudSched.getSchedule(timerStopFail.scheduleRuleId)?.schedule.consecutiveFailures).toBe(1)
+    expect(await stack1.scheduleSvc.view({ id: ScheduleId(timerStopFail.scheduleServiceId!) })).toMatchObject({ status: 'ended' })
+
+    // 4. Timer-driven completion on endAt expiry.
+    const endAtIso = new Date(Date.now() + 30_000).toISOString()
+    const timerEndAt = await stack1.cloudSched.createSchedule({
+      projectCode: 'proj-qinghe',
+      title: 'Timer endAt expiry',
+      prompt: 'Expire before first tick',
+      timing: { kind: 'every', every_seconds: 60 },
+      clientTimeZone: 'UTC',
+      recipient,
+      stopCondition: { maxRuns: null, endAt: endAtIso, stopOnFailure: false },
+    }, 'admin-carol')
+    await vi.advanceTimersByTimeAsync(60_000)
+    expect(execCount).toBe(3)
+    expect(sendCount).toBe(2)
+    expect(stack1.cloudSched.getSchedule(timerEndAt.scheduleRuleId)?.schedule.state).toBe('completed')
+    expect(await stack1.scheduleSvc.view({ id: ScheduleId(timerEndAt.scheduleServiceId!) })).toMatchObject({ status: 'ended' })
+
+    // Advancing another 3 minutes produces ZERO extra executions or sends from any completed rule.
+    await vi.advanceTimersByTimeAsync(180_000)
+    expect(execCount).toBe(3)
+    expect(sendCount).toBe(2)
+
+    // Clean shutdown quiesces without hanging, and restart preserves completed/ended states.
+    await stack1.shutdown()
+    const stack2 = await openLifecycleStack()
+    expect(stack2.cloudSched.getSchedule(manualOne.scheduleRuleId)?.schedule.state).toBe('completed')
+    expect(stack2.cloudSched.getSchedule(timerMaxRuns.scheduleRuleId)?.schedule.state).toBe('completed')
+    expect(stack2.cloudSched.getSchedule(timerStopFail.scheduleRuleId)?.schedule.state).toBe('completed')
+    expect(stack2.cloudSched.getSchedule(timerEndAt.scheduleRuleId)?.schedule.state).toBe('completed')
+    expect(await stack2.scheduleSvc.view({ id: ScheduleId(manualOne.scheduleServiceId!) })).toMatchObject({ status: 'ended' })
+    expect(await stack2.scheduleSvc.view({ id: ScheduleId(timerMaxRuns.scheduleServiceId!) })).toMatchObject({ status: 'ended' })
+    expect(await stack2.scheduleSvc.view({ id: ScheduleId(timerStopFail.scheduleServiceId!) })).toMatchObject({ status: 'ended' })
+    expect(await stack2.scheduleSvc.view({ id: ScheduleId(timerEndAt.scheduleServiceId!) })).toMatchObject({ status: 'ended' })
+    expect(execCount).toBe(3)
+    expect(sendCount).toBe(2)
+    await stack2.shutdown()
+  })
+
+  it('coalesces simultaneous requests for the same canonical occurrence across dispatch paths while preserving distinct occurrences, sequential retries, and ambiguous send holds', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'dsh-phase-c-cap9-overlap-'))
+    cleanups.push(() => rm(dir, { recursive: true, force: true }))
+    const dbPath = join(dir, 'cap9-overlap.sqlite')
+
+    let execCount = 0
+    let sendCount = 0
+    let execStarted: (() => void) | undefined
+    let execGate: Promise<void> | undefined
+    let releaseExec: (() => void) | undefined
+    let sendStarted: (() => void) | undefined
+    let sendGate: Promise<void> | undefined
+    let releaseSend: (() => void) | undefined
+    let nextSendMode: 'sent' | 'uncertain' = 'sent'
+
+    const recipient = {
+      channel: 'feishu' as const,
+      appId: 'cli_app_feishu',
+      enterpriseId: 'org_qinghe',
+      personKey: 'feishu:cli_app_feishu:org_qinghe:open_id:ou_alice',
+      memberId: 'member-alice',
+      destinationChatId: 'oc_dm_alice',
+      destinationType: 'p2p' as const,
+    }
+
+    const openOverlapStack = async () => {
+      const { ctx, domains } = await createSqliteStorage(dbPath)
+      const scheduleSvc = new ScheduleService(ctx, {})
+      const domain = await domains.open(cloudSchedulesDomainSpec)
+      const cloudSched = new CloudScheduleService(domain, scheduleSvc, {
+        tenantId: 'tenant-qinghe',
+        isProjectAuthorized: () => true,
+        activeEmployeeId: () => 'emp-qinghe',
+        checkRecipientLiveAuthorization: () => ({ allowed: true, revisionId: 'rev-1', generation: 1 }),
+        executeScheduledRun: async ({ occurrenceKey }) => {
+          execCount += 1
+          execStarted?.()
+          if (execGate) await execGate
+          return {
+            taskId: `task:${occurrenceKey}`,
+            sessionId: `sess:${occurrenceKey}`,
+            replyText: `Overlap digest #${execCount}`,
+          }
+        },
+        sendOutboundMessage: async (): Promise<CloudScheduleOutboundOutcome> => {
+          sendCount += 1
+          sendStarted?.()
+          if (sendGate) await sendGate
+          if (nextSendMode === 'uncertain') {
+            return { kind: 'uncertain', error: 'Connection reset during provider write' }
+          }
+          return { kind: 'sent', messageId: `om_ov_${sendCount}` }
+        },
+      })
+      await cloudSched.reconcileStartup()
+      cleanups.push(async () => { await cloudSched.close() })
+      return { ctx, scheduleSvc, cloudSched }
+    }
+
+    const { cloudSched, scheduleSvc } = await openOverlapStack()
+
+    // 1. Two simultaneous explicit triggers for the SAME canonical timestamp (including non-fractional vs .000Z)
+    // MUST share one execution claim and produce 1 execution, 1 send, runCount === 1, and identical results.
+    const ruleA = await cloudSched.createSchedule({
+      projectCode: 'proj-qinghe',
+      title: 'Overlap rule A',
+      prompt: 'Overlap check A',
+      timing: { kind: 'every', every_seconds: 3600 },
+      clientTimeZone: 'UTC',
+      recipient,
+      stopCondition: { maxRuns: 5, endAt: null, stopOnFailure: true },
+    }, 'admin-carol')
+
+    const execEntered1 = new Promise<void>((resolve) => { execStarted = resolve })
+    execGate = new Promise<void>((resolve) => { releaseExec = resolve })
+    const firstPromise = cloudSched.triggerNow(ruleA.scheduleRuleId, '2026-12-15T09:00:00.000Z')
+    await execEntered1
+    const secondPromise = cloudSched.triggerNow(ruleA.scheduleRuleId, '2026-12-15T09:00:00Z')
+    releaseExec!()
+    execGate = undefined
+    execStarted = undefined
+
+    const [res1, res2] = await Promise.all([firstPromise, secondPromise])
+    expect(execCount).toBe(1)
+    expect(sendCount).toBe(1)
+    expect(res1.occurrenceKey).toBe(res2.occurrenceKey)
+    expect(res1.sentMessageId).toBe(res2.sentMessageId)
+    expect(res1.deliveryStatus).toBe('sent')
+    expect(cloudSched.getSchedule(ruleA.scheduleRuleId)?.schedule.runCount).toBe(1)
+    expect(cloudSched.getSchedule(ruleA.scheduleRuleId)?.schedule.state).toBe('active')
+
+    // Sequential retry for the same timestamp remains idempotent (still 1 execution, 1 send).
+    const seqDup = await cloudSched.triggerNow(ruleA.scheduleRuleId, '2026-12-15T09:00:00.000Z')
+    expect(seqDup.occurrenceKey).toBe(res1.occurrenceKey)
+    expect(execCount).toBe(1)
+    expect(sendCount).toBe(1)
+
+    // Distinct requested timestamp executes and sends independently.
+    const distinctRes = await cloudSched.triggerNow(ruleA.scheduleRuleId, '2026-12-15T10:00:00.000Z')
+    expect(distinctRes.deliveryStatus).toBe('sent')
+    expect(execCount).toBe(2)
+    expect(sendCount).toBe(2)
+    expect(cloudSched.getSchedule(ruleA.scheduleRuleId)?.schedule.runCount).toBe(2)
+
+    // 2. Overlapping cross-path claim (triggerNow + handleOccurrence on the SAME canonical manual key)
+    // with maxRuns=1 shares one claim and completes without deadlock.
+    const ruleCross = await cloudSched.createSchedule({
+      projectCode: 'proj-qinghe',
+      title: 'Cross-path overlap rule',
+      prompt: 'Cross-path check',
+      timing: { kind: 'every', every_seconds: 3600 },
+      clientTimeZone: 'UTC',
+      recipient,
+      stopCondition: { maxRuns: 1, endAt: null, stopOnFailure: false },
+    }, 'admin-carol')
+    const crossTask = await scheduleSvc.view({ id: ScheduleId(ruleCross.scheduleServiceId!) })
+    expect('id' in crossTask && !('code' in crossTask)).toBe(true)
+
+    const crossAt = '2026-12-15T11:00:00.000Z'
+    const execEntered2 = new Promise<void>((resolve) => { execStarted = resolve })
+    execGate = new Promise<void>((resolve) => { releaseExec = resolve })
+    const triggerCrossPromise = cloudSched.triggerNow(ruleCross.scheduleRuleId, crossAt)
+    await execEntered2
+    const handleCrossPromise = cloudSched.handleOccurrence({
+      scheduleId: ScheduleId(ruleCross.scheduleServiceId!),
+      dispatcherId: 'im-feishu-cloud-schedule',
+      record: crossTask as never,
+      occurrenceAt: crossAt,
+      manual: true,
+    })
+    releaseExec!()
+    execGate = undefined
+    execStarted = undefined
+
+    const [crossTriggerRes, crossHandleRes] = await Promise.all([triggerCrossPromise, handleCrossPromise])
+    expect(execCount).toBe(3)
+    expect(sendCount).toBe(3)
+    expect(crossTriggerRes.deliveryStatus).toBe('sent')
+    expect(crossHandleRes).toMatchObject({ outcome: 'delivered', nextStatus: 'ended' })
+    expect(cloudSched.getSchedule(ruleCross.scheduleRuleId)?.schedule.state).toBe('completed')
+
+    // 3. Overlapping retry during an ambiguous outbound send:
+    // - refuses premature reconciliation with 409 while in flight
+    // - joins the active claim without duplicating the outbound send
+    // - preserves uncertain hold across sequential retry & restart until authorized manual reconciliation
+    nextSendMode = 'uncertain'
+    const uncertainAt = '2026-12-15T12:00:00.000Z'
+    const sendEntered = new Promise<void>((resolve) => { sendStarted = resolve })
+    sendGate = new Promise<void>((resolve) => { releaseSend = resolve })
+    const unc1Promise = cloudSched.triggerNow(ruleA.scheduleRuleId, uncertainAt)
+    await sendEntered
+
+    const uncKey = `cloud-sched-manual:${ruleA.scheduleRuleId}:${uncertainAt}`
+    await expect(cloudSched.reconcileOccurrence({
+      occurrenceKey: uncKey,
+      action: 'confirm_delivered',
+    }, 'admin-carol')).rejects.toMatchObject({
+      name: CloudScheduleError.name,
+      code: 'INVALID_RECONCILIATION_STATE',
+      statusCode: 409,
+    })
+
+    const unc2Promise = cloudSched.triggerNow(ruleA.scheduleRuleId, uncertainAt)
+    releaseSend!()
+    sendGate = undefined
+    sendStarted = undefined
+
+    const [unc1, unc2] = await Promise.all([unc1Promise, unc2Promise])
+    expect(execCount).toBe(4)
+    expect(sendCount).toBe(4)
+    expect(unc1.deliveryStatus).toBe('uncertain')
+    expect(unc2.deliveryStatus).toBe('uncertain')
+    expect(unc1.occurrenceKey).toBe(unc2.occurrenceKey)
+
+    // Sequential retry after uncertain settlement holds uncertain with zero additional send.
+    const uncSeq = await cloudSched.triggerNow(ruleA.scheduleRuleId, uncertainAt)
+    expect(uncSeq.deliveryStatus).toBe('uncertain')
+    expect(sendCount).toBe(4)
+
+    // Restart preserves uncertain hold without auto-replay, and manual reconciliation succeeds cleanly.
+    await cloudSched.close()
+    const restarted = await openOverlapStack()
+    expect(sendCount).toBe(4)
+    const reconciled = await restarted.cloudSched.reconcileOccurrence({
+      occurrenceKey: uncKey,
+      action: 'confirm_delivered',
+      note: 'Verified after overlap uncertainty',
+    }, 'admin-carol')
+    expect(reconciled.occurrence.deliveryStatus).toBe('sent')
+    expect(reconciled.occurrence.deliveryReceiptKind).toBe('recipient_confirmed')
+    expect(reconciled.schedule?.runCount).toBe(3)
   })
 })
 
@@ -959,7 +1348,7 @@ describe('Phase C Cap 10 & Cap 12: v4 workflow inventory, DingTalk challenge-bou
       sendOutboundMessage: async () => ({ kind: 'sent', messageId: 'om_cli' }),
     })
     await cloudSched.reconcileStartup()
-    cleanups.push(async () => { cloudSched.close() })
+    cleanups.push(async () => { await cloudSched.close() })
 
     // Seed one saved clarification & one schedule to verify CLI read surface
     const alicePerson: VerifiedPerson = {

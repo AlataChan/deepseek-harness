@@ -211,6 +211,7 @@ export type CloudScheduleErrorCode =
   | 'SCHEDULE_NOT_FOUND'
   | 'OCCURRENCE_NOT_FOUND'
   | 'SCHEDULE_ALREADY_STOPPED'
+  | 'SCHEDULE_EXECUTION_PENDING'
   | 'INVALID_RECONCILIATION_STATE'
   | 'RECIPIENT_NOT_AUTHORIZED'
   | 'PROJECT_NOT_AUTHORIZED'
@@ -269,6 +270,11 @@ export interface CloudScheduleRuntimeHooks {
   readonly onOccurrenceUpdated?: ((occurrence: CloudScheduleOccurrenceRecord) => Promise<void> | void) | undefined
 }
 
+function canonicalizeOccurrenceAt(occurrenceAt: string): string {
+  const parsed = Date.parse(occurrenceAt)
+  return Number.isFinite(parsed) ? new Date(parsed).toISOString() : occurrenceAt
+}
+
 /**
  * Compute the canonical idempotent occurrence key for one cloud schedule firing.
  *
@@ -282,9 +288,10 @@ export function encodeCloudScheduleOccurrenceKey(
   occurrenceAt: string,
   manual: boolean,
 ): string {
+  const canonicalAt = canonicalizeOccurrenceAt(occurrenceAt)
   return manual
-    ? `cloud-sched-manual:${scheduleRuleId}:${occurrenceAt}`
-    : `cloud-sched:${scheduleRuleId}:${occurrenceAt}`
+    ? `cloud-sched-manual:${scheduleRuleId}:${canonicalAt}`
+    : `cloud-sched:${scheduleRuleId}:${canonicalAt}`
 }
 
 function formatCloudScheduledBody(schedule: CloudScheduleRecord, occurrenceAt: string, replyText: string): string {
@@ -303,8 +310,11 @@ export class CloudScheduleService {
   private readonly schedules: KvTable<string, CloudScheduleRecord>
   private readonly occurrences: KvTable<string, CloudScheduleOccurrenceRecord>
   private readonly ruleIdByServiceId = new Map<string, string>()
-  private readonly inFlight = new Map<string, Promise<ScheduleOccurrenceDispatchResult>>()
+  private readonly inFlight = new Map<string, Promise<CloudScheduleOccurrenceRecord>>()
+  private readonly activeSchedulerDispatchCountByServiceId = new Map<string, number>()
+  private readonly lastHandledOccurrenceKeyByRuleId = new Map<string, string>()
   private unregisterDispatcher: (() => void) | undefined
+  private closing = false
   private readonly now: () => Date
 
   /**
@@ -368,10 +378,7 @@ export class CloudScheduleService {
 
     if (this.scheduleService === undefined) return
     this.unregisterDispatcher?.()
-    this.unregisterDispatcher = this.scheduleService.registerOccurrenceDispatcher(
-      CLOUD_SCHEDULE_DISPATCHER_ID,
-      (context, signal) => this.handleOccurrence(context, signal),
-    )
+    this.unregisterDispatcher = undefined
 
     const nowMs = this.now().getTime()
     const nowIso = new Date(nowMs).toISOString()
@@ -426,20 +433,36 @@ export class CloudScheduleService {
       }
     }
 
-    // Deliver only genuinely pre-send completed occurrences (sendStartedAt === null) after startup.
+    // Deliver only genuinely pre-send completed occurrences (sendStartedAt === null) after startup
+    // before registering the occurrence dispatcher so any completion deactivates the underlying task
+    // before due timers wake.
     for (const [, occurrence] of this.occurrences.entries()) {
       if (occurrence.executionStatus === 'completed' && occurrence.deliveryStatus === 'pending' && occurrence.sendStartedAt === null) {
         const schedule = this.schedules.get(occurrence.scheduleRuleId)
         if (!schedule) continue
-        await this.deliverCompletedOccurrence(schedule, occurrence)
+        await this.runExclusiveOccurrence(
+          occurrence.occurrenceKey,
+          () => this.deliverCompletedOccurrence(schedule, occurrence),
+        )
       }
     }
+
+    this.unregisterDispatcher = this.scheduleService.registerOccurrenceDispatcher(
+      CLOUD_SCHEDULE_DISPATCHER_ID,
+      (context, signal) => this.handleOccurrence(context, signal),
+    )
   }
 
-  /** Detach the dispatcher cleanly on runtime teardown. */
-  close(): void {
+  /**
+   * Detach the dispatcher cleanly on runtime teardown and wait for any active occurrence claims to settle.
+   */
+  async close(): Promise<void> {
+    this.closing = true
     this.unregisterDispatcher?.()
     this.unregisterDispatcher = undefined
+    if (this.inFlight.size > 0) {
+      await Promise.allSettled([...this.inFlight.values()])
+    }
   }
 
   /**
@@ -621,21 +644,26 @@ export class CloudScheduleService {
       throw new CloudScheduleError('SCHEDULE_NOT_FOUND', 404, `Schedule '${scheduleRuleId}' was not found`)
     }
     if (schedule.scheduleServiceId && occurrenceAtOverride === undefined && this.scheduleService !== undefined) {
-      await this.scheduleService.run({ id: ScheduleId(schedule.scheduleServiceId) })
-      const latest = this.listOccurrences({ scheduleRuleId })[0]
-      if (latest) return latest
+      const runResult = await this.scheduleService.run({ id: ScheduleId(schedule.scheduleServiceId) })
+      if (!('code' in runResult)) {
+        const handledKey = this.lastHandledOccurrenceKeyByRuleId.get(scheduleRuleId)
+        const handled = handledKey !== undefined ? this.occurrences.get(handledKey) : undefined
+        if (handled) return handled
+        const latest = this.listOccurrences({ scheduleRuleId })[0]
+        if (latest) return latest
+      } else if (runResult.code === 'schedule_execution_pending') {
+        throw new CloudScheduleError('SCHEDULE_EXECUTION_PENDING', 409, `Schedule '${scheduleRuleId}' already has an active run`)
+      }
     }
-    const occurrenceAt = occurrenceAtOverride ?? this.now().toISOString()
+    const occurrenceAt = canonicalizeOccurrenceAt(occurrenceAtOverride ?? this.now().toISOString())
     const occurrenceKey = encodeCloudScheduleOccurrenceKey(scheduleRuleId, occurrenceAt, true)
-    await this.processOccurrence(schedule, {
-      occurrenceAt,
-      manual: true,
-    }, occurrenceKey)
-    const record = this.occurrences.get(occurrenceKey)
-    if (!record) {
-      throw new CloudScheduleError('OCCURRENCE_NOT_FOUND', 500, 'Scheduled occurrence failed to persist')
-    }
-    return record
+    return this.runExclusiveOccurrence(
+      occurrenceKey,
+      () => this.processOccurrence(schedule, {
+        occurrenceAt,
+        manual: true,
+      }, occurrenceKey),
+    )
   }
 
   /**
@@ -661,6 +689,13 @@ export class CloudScheduleService {
     const existing = this.occurrences.get(input.occurrenceKey)
     if (!existing) {
       throw new CloudScheduleError('OCCURRENCE_NOT_FOUND', 404, `Occurrence '${input.occurrenceKey}' was not found`)
+    }
+    if (this.inFlight.has(existing.occurrenceKey)) {
+      throw new CloudScheduleError(
+        'INVALID_RECONCILIATION_STATE',
+        409,
+        `Occurrence '${existing.occurrenceKey}' is currently in flight and cannot be reconciled yet`,
+      )
     }
     const nowIso = this.now().toISOString()
     let updated: CloudScheduleOccurrenceRecord
@@ -808,22 +843,51 @@ export class CloudScheduleService {
     signal?.throwIfAborted()
     const scheduleRuleId = this.ruleIdByServiceId.get(context.scheduleId)
     if (scheduleRuleId === undefined) {
-      return { outcome: 'suppressed', reason: `No cloud schedule bound to '${context.scheduleId}'` }
+      return { outcome: 'suppressed', reason: `No cloud schedule bound to '${context.scheduleId}'`, nextStatus: 'ended' }
     }
     const schedule = this.schedules.get(scheduleRuleId)
     if (!schedule) {
-      return { outcome: 'suppressed', reason: `Cloud schedule '${scheduleRuleId}' was removed` }
+      return { outcome: 'suppressed', reason: `Cloud schedule '${scheduleRuleId}' was removed`, nextStatus: 'ended' }
     }
-    const occurrenceKey = encodeCloudScheduleOccurrenceKey(scheduleRuleId, context.occurrenceAt, context.manual)
+    const occurrenceAt = canonicalizeOccurrenceAt(context.occurrenceAt)
+    const occurrenceKey = encodeCloudScheduleOccurrenceKey(scheduleRuleId, occurrenceAt, context.manual)
+    const prevCount = this.activeSchedulerDispatchCountByServiceId.get(context.scheduleId) ?? 0
+    this.activeSchedulerDispatchCountByServiceId.set(context.scheduleId, prevCount + 1)
+    try {
+      const settled = await this.runExclusiveOccurrence(
+        occurrenceKey,
+        () => this.processOccurrence(schedule, { occurrenceAt, manual: context.manual }, occurrenceKey),
+      )
+      this.lastHandledOccurrenceKeyByRuleId.set(scheduleRuleId, settled.occurrenceKey)
+      const liveSchedule = this.schedules.get(scheduleRuleId)
+      return toScheduleServiceOutcome(settled, liveSchedule?.state ?? schedule.state)
+    } finally {
+      const currentCount = this.activeSchedulerDispatchCountByServiceId.get(context.scheduleId) ?? 1
+      if (currentCount <= 1) this.activeSchedulerDispatchCountByServiceId.delete(context.scheduleId)
+      else this.activeSchedulerDispatchCountByServiceId.set(context.scheduleId, currentCount - 1)
+    }
+  }
+
+  private runExclusiveOccurrence(
+    occurrenceKey: string,
+    work: () => Promise<CloudScheduleOccurrenceRecord>,
+  ): Promise<CloudScheduleOccurrenceRecord> {
     const active = this.inFlight.get(occurrenceKey)
     if (active) return active
-    const work = this.processOccurrence(schedule, context, occurrenceKey)
-    this.inFlight.set(occurrenceKey, work)
-    try {
-      return await work
-    } finally {
-      if (this.inFlight.get(occurrenceKey) === work) this.inFlight.delete(occurrenceKey)
-    }
+    let releaseGate!: () => void
+    const gate = new Promise<void>((resolve) => {
+      releaseGate = resolve
+    })
+    const promise = gate
+      .then(() => work())
+      .finally(() => {
+        if (this.inFlight.get(occurrenceKey) === promise) {
+          this.inFlight.delete(occurrenceKey)
+        }
+      })
+    this.inFlight.set(occurrenceKey, promise)
+    releaseGate()
+    return promise
   }
 
   private evaluateStopConditionReason(schedule: CloudScheduleRecord, atMs: number): string | null {
@@ -840,7 +904,7 @@ export class CloudScheduleService {
     schedule: CloudScheduleRecord,
     context: { readonly occurrenceAt: string; readonly manual: boolean },
     occurrenceKey: string,
-  ): Promise<ScheduleOccurrenceDispatchResult> {
+  ): Promise<CloudScheduleOccurrenceRecord> {
     const existing = this.occurrences.get(occurrenceKey)
     if (existing !== undefined) {
       if (existing.deliveryStatus === 'sending') {
@@ -852,10 +916,10 @@ export class CloudScheduleService {
         }
         await this.occurrences.put(uncertain.occurrenceKey, uncertain)
         await this.hooks.onOccurrenceUpdated?.(uncertain)
-        return toScheduleServiceOutcome(uncertain)
+        return uncertain
       }
       if (existing.deliveryStatus !== 'pending') {
-        return toScheduleServiceOutcome(existing)
+        return existing
       }
       if (existing.sendStartedAt !== null) {
         const uncertain: CloudScheduleOccurrenceRecord = {
@@ -866,11 +930,10 @@ export class CloudScheduleService {
         }
         await this.occurrences.put(uncertain.occurrenceKey, uncertain)
         await this.hooks.onOccurrenceUpdated?.(uncertain)
-        return toScheduleServiceOutcome(uncertain)
+        return uncertain
       }
       if (existing.executionStatus === 'completed') {
-        const delivered = await this.deliverCompletedOccurrence(schedule, existing)
-        return toScheduleServiceOutcome(delivered)
+        return this.deliverCompletedOccurrence(schedule, existing)
       }
     }
 
@@ -888,14 +951,12 @@ export class CloudScheduleService {
 
     const liveSchedule = this.schedules.get(schedule.scheduleRuleId) ?? schedule
     if (liveSchedule.state !== 'active') {
-      const skipped = await this.persistSkippedOccurrence(liveSchedule, context, occurrenceKey, deliveryKey, `Schedule is ${liveSchedule.state}`)
-      return toScheduleServiceOutcome(skipped)
+      return this.persistSkippedOccurrence(liveSchedule, context, occurrenceKey, deliveryKey, `Schedule is ${liveSchedule.state}`)
     }
     const stopReason = this.evaluateStopConditionReason(liveSchedule, checkMs)
     if (stopReason !== null) {
       await this.completeScheduleByCondition(liveSchedule, stopReason)
-      const skipped = await this.persistSkippedOccurrence(liveSchedule, context, occurrenceKey, deliveryKey, stopReason)
-      return toScheduleServiceOutcome(skipped)
+      return this.persistSkippedOccurrence(liveSchedule, context, occurrenceKey, deliveryKey, stopReason)
     }
 
     const auth = this.hooks.checkRecipientLiveAuthorization(liveSchedule)
@@ -930,7 +991,7 @@ export class CloudScheduleService {
         updatedAt: nowIso,
       }
       await this.occurrences.put(occurrenceKey, suppressed)
-      return toScheduleServiceOutcome(suppressed)
+      return suppressed
     }
 
     const admitted: CloudScheduleOccurrenceRecord = {
@@ -985,7 +1046,7 @@ export class CloudScheduleService {
       }
       await this.occurrences.put(occurrenceKey, failed)
       await this.recordFailedRun(liveSchedule.scheduleRuleId, reason)
-      return toScheduleServiceOutcome(failed)
+      return failed
     }
 
     const completedExecution: CloudScheduleOccurrenceRecord = {
@@ -997,8 +1058,7 @@ export class CloudScheduleService {
       updatedAt: this.now().toISOString(),
     }
     await this.occurrences.put(occurrenceKey, completedExecution)
-    const delivered = await this.deliverCompletedOccurrence(liveSchedule, completedExecution)
-    return toScheduleServiceOutcome(delivered)
+    return this.deliverCompletedOccurrence(liveSchedule, completedExecution)
   }
 
   private async deliverCompletedOccurrence(
@@ -1006,10 +1066,11 @@ export class CloudScheduleService {
     occurrence: CloudScheduleOccurrenceRecord,
   ): Promise<CloudScheduleOccurrenceRecord> {
     const liveSchedule = this.schedules.get(schedule.scheduleRuleId) ?? schedule
+    const currentOccurrence = this.occurrences.get(occurrence.occurrenceKey) ?? occurrence
     const nowIso = this.now().toISOString()
-    if (occurrence.deliveryStatus === 'sending' || occurrence.sendStartedAt !== null) {
+    if (currentOccurrence.deliveryStatus === 'sending' || currentOccurrence.sendStartedAt !== null) {
       const uncertain: CloudScheduleOccurrenceRecord = {
-        ...occurrence,
+        ...currentOccurrence,
         deliveryStatus: 'uncertain',
         reason: 'Scheduled outbound delivery had already started; refusing automatic replay',
         updatedAt: nowIso,
@@ -1018,11 +1079,29 @@ export class CloudScheduleService {
       await this.hooks.onOccurrenceUpdated?.(uncertain)
       return uncertain
     }
+    if (currentOccurrence.deliveryStatus !== 'pending') {
+      return currentOccurrence
+    }
     if (liveSchedule.state !== 'active') {
       const suppressed: CloudScheduleOccurrenceRecord = {
-        ...occurrence,
+        ...currentOccurrence,
         deliveryStatus: 'suppressed',
         reason: `Schedule transitioned to '${liveSchedule.state}' before outbound delivery`,
+        updatedAt: nowIso,
+      }
+      await this.occurrences.put(suppressed.occurrenceKey, suppressed)
+      await this.hooks.onOccurrenceUpdated?.(suppressed)
+      return suppressed
+    }
+    const occMs = Date.parse(currentOccurrence.occurrenceAt)
+    const checkMs = Number.isFinite(occMs) ? occMs : this.now().getTime()
+    const stopReason = this.evaluateStopConditionReason(liveSchedule, checkMs)
+    if (stopReason !== null) {
+      await this.completeScheduleByCondition(liveSchedule, stopReason)
+      const suppressed: CloudScheduleOccurrenceRecord = {
+        ...currentOccurrence,
+        deliveryStatus: 'suppressed',
+        reason: stopReason,
         updatedAt: nowIso,
       }
       await this.occurrences.put(suppressed.occurrenceKey, suppressed)
@@ -1032,7 +1111,7 @@ export class CloudScheduleService {
     const liveAuth = this.hooks.checkRecipientLiveAuthorization(liveSchedule)
     if (!liveAuth.allowed) {
       const suppressed: CloudScheduleOccurrenceRecord = {
-        ...occurrence,
+        ...currentOccurrence,
         deliveryStatus: 'suppressed',
         reason: liveAuth.reason,
         updatedAt: nowIso,
@@ -1042,11 +1121,11 @@ export class CloudScheduleService {
       return suppressed
     }
 
-    const body = formatCloudScheduledBody(liveSchedule, occurrence.occurrenceAt, occurrence.resultText ?? '')
+    const body = formatCloudScheduledBody(liveSchedule, currentOccurrence.occurrenceAt, currentOccurrence.resultText ?? '')
     // Persist durable pre-send intent BEFORE any network call so a mid-send crash or restart
     // can never masquerade as "not yet sent" and auto-replay onto a non-idempotent provider.
     const sending: CloudScheduleOccurrenceRecord = {
-      ...occurrence,
+      ...currentOccurrence,
       deliveryStatus: 'sending',
       sendStartedAt: nowIso,
       reason: null,
@@ -1081,7 +1160,7 @@ export class CloudScheduleService {
       }
       await this.occurrences.put(sent.occurrenceKey, sent)
       await this.hooks.onOccurrenceUpdated?.(sent)
-      await this.recordDeliveredRunCount(liveSchedule.scheduleRuleId, occurrence.occurrenceAt)
+      await this.recordDeliveredRunCount(liveSchedule.scheduleRuleId, currentOccurrence.occurrenceAt)
       return sent
     }
     if (outcome.kind === 'platform_accepted') {
@@ -1095,7 +1174,7 @@ export class CloudScheduleService {
       }
       await this.occurrences.put(accepted.occurrenceKey, accepted)
       await this.hooks.onOccurrenceUpdated?.(accepted)
-      await this.recordDeliveredRunCount(liveSchedule.scheduleRuleId, occurrence.occurrenceAt)
+      await this.recordDeliveredRunCount(liveSchedule.scheduleRuleId, currentOccurrence.occurrenceAt)
       return accepted
     }
     if (outcome.kind === 'uncertain') {
@@ -1172,7 +1251,11 @@ export class CloudScheduleService {
       updatedAt: nowIso,
     }
     await this.schedules.put(completed.scheduleRuleId, completed)
-    if (this.scheduleService !== undefined && schedule.scheduleServiceId !== null) {
+    // When running inside ScheduleService's own serialized dispatch for this task, return `nextStatus: 'ended'`
+    // from `handleOccurrence` instead of queuing a re-entrant `edit` behind the active FIFO slot.
+    const inOwnSchedulerDispatch = schedule.scheduleServiceId !== null
+      && (this.activeSchedulerDispatchCountByServiceId.get(schedule.scheduleServiceId) ?? 0) > 0
+    if (!this.closing && !inOwnSchedulerDispatch && this.scheduleService !== undefined && schedule.scheduleServiceId !== null) {
       const live = await this.scheduleService.view({ id: ScheduleId(schedule.scheduleServiceId) })
       if (!('code' in live) && live.status === 'active') {
         await this.scheduleService.edit({
@@ -1221,7 +1304,18 @@ export class CloudScheduleService {
   }
 }
 
-function toScheduleServiceOutcome(record: CloudScheduleOccurrenceRecord): ScheduleOccurrenceDispatchResult {
+function toScheduleNextStatus(state: CloudScheduleState | undefined): 'paused' | 'ended' | undefined {
+  if (state === 'completed' || state === 'stopped') return 'ended'
+  if (state === 'paused') return 'paused'
+  return undefined
+}
+
+function toScheduleServiceOutcome(
+  record: CloudScheduleOccurrenceRecord,
+  scheduleState?: CloudScheduleState,
+): ScheduleOccurrenceDispatchResult {
+  const nextStatus = toScheduleNextStatus(scheduleState)
+  const nextStatusPatch = nextStatus !== undefined ? { nextStatus } : {}
   const sessionId = record.sessionId ? SessionId(record.sessionId) : undefined
   if (record.deliveryStatus === 'sent' || record.deliveryStatus === 'platform_accepted') {
     const messageRef = record.sentMessageId ?? `accepted:${record.occurrenceKey}`
@@ -1230,6 +1324,7 @@ function toScheduleServiceOutcome(record: CloudScheduleOccurrenceRecord): Schedu
         outcome: 'delivered',
         messageId: MessageId(messageRef),
         targetSessionId: sessionId,
+        ...nextStatusPatch,
       }
     }
   }
@@ -1238,6 +1333,7 @@ function toScheduleServiceOutcome(record: CloudScheduleOccurrenceRecord): Schedu
       outcome: 'suppressed',
       reason: record.reason ?? 'Scheduled delivery suppressed',
       ...(sessionId !== undefined ? { targetSessionId: sessionId } : {}),
+      ...nextStatusPatch,
     }
   }
   if (record.deliveryStatus === 'failed') {
@@ -1245,12 +1341,14 @@ function toScheduleServiceOutcome(record: CloudScheduleOccurrenceRecord): Schedu
       outcome: 'failed',
       reason: record.reason ?? 'Scheduled delivery failed',
       ...(sessionId !== undefined ? { targetSessionId: sessionId } : {}),
+      ...nextStatusPatch,
     }
   }
   return {
     outcome: 'uncertain',
     reason: record.reason ?? 'Scheduled delivery status is uncertain; awaiting operator reconciliation',
     ...(sessionId !== undefined ? { targetSessionId: sessionId } : {}),
+    ...nextStatusPatch,
   }
 }
 

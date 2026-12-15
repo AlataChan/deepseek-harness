@@ -217,7 +217,7 @@ describe('Phase C Desktop Host CloudPublishStore integration', () => {
       sendOutboundMessage: async () => ({ kind: 'sent', messageId: 'om_desk_sched_1' }),
     })
     await cloudSched.reconcileStartup()
-    cleanups.push(async () => { cloudSched.close() })
+    cleanups.push(async () => { await cloudSched.close() })
 
     const dtStore = new CloudDingTalkStore(
       await domains.open(cloudDingTalkDomainSpec),

@@ -174,6 +174,7 @@ export class ScheduleRuntime {
         const settledAt = new Date(Date.now()).toISOString()
         const result: ScheduleTask = {
           ...task,
+          ...(dispatchResult.nextStatus !== undefined ? { status: dispatchResult.nextStatus } : {}),
           updatedAt: this.revision(task),
           ...applyExternalDispatchResult(task, task.record.scheduledAt, settledAt, dispatchResult, this.retention),
         }
@@ -287,7 +288,7 @@ export class ScheduleRuntime {
           if (occurrence === undefined) {
             await this.commit({
               ...task,
-              status: 'ended',
+              status: dispatchResult.nextStatus ?? 'ended',
               updatedAt: this.revision(task),
               ...settlement,
             })
@@ -296,7 +297,7 @@ export class ScheduleRuntime {
               ...task,
               updatedAt: this.revision(task),
               record: { ...task.record, scheduledAt: occurrence.nextScheduledAt ?? occurrence.occurrenceAt },
-              status: occurrence.nextScheduledAt === undefined ? 'ended' : 'active',
+              status: dispatchResult.nextStatus ?? (occurrence.nextScheduledAt === undefined ? 'ended' : 'active'),
               ...settlement,
             })
           }

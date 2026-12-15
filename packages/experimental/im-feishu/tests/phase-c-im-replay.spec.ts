@@ -237,11 +237,17 @@ class PhaseCReplayAdapter extends LlmAdapter {
     const turn = config.messages.filter(m => m.role === 'assistant').length
     const hasAskTool = toolNames.includes('ask_user_question')
 
+    if (userText.includes('DELAY-OVERLAP-CHECK')) {
+      await new Promise(resolve => setTimeout(resolve, 250))
+    }
+
     appendFileSync(config.tracePath, JSON.stringify({
       turn,
       toolNames,
       hasContinuation: userText.includes('ALPHA-MARKER-2026'),
       hasClarificationAnswer: userText.includes('North Basin Section'),
+      hasOverlapDigest: userText.includes('produce today summary'),
+      hasOverlapStopOnFail: userText.includes('stop-on-failure overlap check'),
       userPreview: userText.slice(0, 160),
     }) + '\\n')
 
@@ -728,11 +734,46 @@ export function apply(ctx, config) {
     expect(answerOut.sessionId).toBe(savedClar.sessionId)
     expect(typeof answerOut.resultText === 'string' ? answerOut.resultText : '').toContain('North Basin Section')
 
-    // 5. Lifecycle-managed schedule creation + trigger + dispatch through ingress hooks + stop!
+    // 5. Lifecycle-managed schedule creation + rule-ID-only final allowed run (maxRuns=2) +
+    //    concurrent same-occurrence deduplication (stopOnFailure false & true) + stop!
+    const { schedule: limitSched } = await boot2.adminClient.createSchedule(adminSessionToken, {
+      projectCode: 'proj-c-replay',
+      title: 'Replay Limit Rule-Only Digest',
+      prompt: 'SCHEDULE-DIGEST produce rule-only limit summary',
+      timing: { kind: 'cron', cron: { expression: '0 9 * * *', time_zone: 'UTC' } },
+      clientTimeZone: 'UTC',
+      recipient: {
+        channel: 'feishu',
+        appId: FEISHU_APP_ID,
+        enterpriseId: FEISHU_TENANT,
+        personKey: personKey(ALICE),
+        memberId: 'alice-c',
+        destinationChatId: 'oc_dm_alice_c',
+        destinationType: 'p2p',
+      },
+      stopCondition: { maxRuns: 2, endAt: null, stopOnFailure: false },
+    })
+    const sendsBeforeLimit = scheduledSends.length
+    const { occurrence: limitRun1 } = await boot2.adminClient.triggerSchedule(adminSessionToken, {
+      scheduleRuleId: limitSched.scheduleRuleId,
+    })
+    expect(limitRun1.executionStatus).toBe('completed')
+    expect(limitRun1.deliveryStatus, limitRun1.reason ?? '').toBe('sent')
+    const { occurrence: limitRun2 } = await boot2.adminClient.triggerSchedule(adminSessionToken, {
+      scheduleRuleId: limitSched.scheduleRuleId,
+    })
+    expect(limitRun2.executionStatus).toBe('completed')
+    expect(limitRun2.deliveryStatus, limitRun2.reason ?? '').toBe('sent')
+    expect(scheduledSends.length - sendsBeforeLimit).toBe(2)
+    const limitRuleAfter = (await boot2.adminClient.getOrgSchedule(alice.token, limitSched.scheduleRuleId)).schedule
+    expect(limitRuleAfter.state).toBe('completed')
+    expect(limitRuleAfter.runCount).toBe(2)
+
+    // Subsequent unrelated schedule creation + trigger work immediately (scheduler FIFO is unblocked).
     const { schedule: createdSched } = await boot2.adminClient.createSchedule(adminSessionToken, {
       projectCode: 'proj-c-replay',
       title: 'Replay Daily Digest',
-      prompt: 'SCHEDULE-DIGEST produce today summary',
+      prompt: 'DELAY-OVERLAP-CHECK SCHEDULE-DIGEST produce today summary',
       timing: { kind: 'cron', cron: { expression: '0 9 * * *', time_zone: 'UTC' } },
       clientTimeZone: 'UTC',
       recipient: {
@@ -746,18 +787,89 @@ export function apply(ctx, config) {
       },
       stopCondition: { maxRuns: 3, endAt: null, stopOnFailure: false },
     })
-    const { occurrence: triggeredOcc } = await boot2.adminClient.triggerSchedule(adminSessionToken, {
-      scheduleRuleId: createdSched.scheduleRuleId,
-      occurrenceAtOverride: '2026-12-15T09:00:00.000Z',
-    })
-    expect(triggeredOcc.executionStatus).toBe('completed')
-    expect(triggeredOcc.deliveryStatus, triggeredOcc.reason ?? '').toBe('sent')
+    const sendsBeforeConcurrent = scheduledSends.length
+    const [{ occurrence: concA1 }, { occurrence: concA2 }] = await Promise.all([
+      boot2.adminClient.triggerSchedule(adminSessionToken, {
+        scheduleRuleId: createdSched.scheduleRuleId,
+        occurrenceAtOverride: '2026-12-15T09:00:00.000Z',
+      }),
+      boot2.adminClient.triggerSchedule(adminSessionToken, {
+        scheduleRuleId: createdSched.scheduleRuleId,
+        occurrenceAtOverride: '2026-12-15T09:00:00Z',
+      }),
+    ])
+    expect(concA1.executionStatus).toBe('completed')
+    expect(concA1.deliveryStatus, concA1.reason ?? '').toBe('sent')
+    expect(concA2.occurrenceKey).toBe(concA1.occurrenceKey)
+    expect(concA2.sentMessageId).toBe(concA1.sentMessageId)
+    expect(concA2.deliveryStatus).toBe('sent')
+    expect(scheduledSends.length - sendsBeforeConcurrent).toBe(1)
     expect(scheduledSends.some(s => s.chatId === 'oc_dm_alice_c' && s.text.includes('Scheduled basin digest ready'))).toBe(true)
     const { schedule: stoppedSched } = await boot2.adminClient.stopSchedule(adminSessionToken, {
       scheduleRuleId: createdSched.scheduleRuleId,
       reason: 'Replay verified',
     })
     expect(stoppedSched.state).toBe('stopped')
+
+    // Concurrent same-occurrence requests with stopOnFailure=true MUST NOT collide or falsely complete/suppress the send.
+    const { schedule: stopOnFailSched } = await boot2.adminClient.createSchedule(adminSessionToken, {
+      projectCode: 'proj-c-replay',
+      title: 'Replay Concurrent StopOnFailure Digest',
+      prompt: 'DELAY-OVERLAP-CHECK SCHEDULE-DIGEST stop-on-failure overlap check',
+      timing: { kind: 'cron', cron: { expression: '0 10 * * *', time_zone: 'UTC' } },
+      clientTimeZone: 'UTC',
+      recipient: {
+        channel: 'feishu',
+        appId: FEISHU_APP_ID,
+        enterpriseId: FEISHU_TENANT,
+        personKey: personKey(ALICE),
+        memberId: 'alice-c',
+        destinationChatId: 'oc_dm_alice_c',
+        destinationType: 'p2p',
+      },
+      stopCondition: { maxRuns: 2, endAt: null, stopOnFailure: true },
+    })
+    const sendsBeforeStopOnFail = scheduledSends.length
+    const [{ occurrence: sof1 }, { occurrence: sof2 }] = await Promise.all([
+      boot2.adminClient.triggerSchedule(adminSessionToken, {
+        scheduleRuleId: stopOnFailSched.scheduleRuleId,
+        occurrenceAtOverride: '2026-12-15T10:00:00.000Z',
+      }),
+      boot2.adminClient.triggerSchedule(adminSessionToken, {
+        scheduleRuleId: stopOnFailSched.scheduleRuleId,
+        occurrenceAtOverride: '2026-12-15T10:00:00.000Z',
+      }),
+    ])
+    expect(sof1.deliveryStatus, sof1.reason ?? '').toBe('sent')
+    expect(sof2.deliveryStatus, sof2.reason ?? '').toBe('sent')
+    expect(sof2.occurrenceKey).toBe(sof1.occurrenceKey)
+    expect(sof2.sentMessageId).toBe(sof1.sentMessageId)
+    expect(scheduledSends.length - sendsBeforeStopOnFail).toBe(1)
+    const sofRuleMid = (await boot2.adminClient.getOrgSchedule(alice.token, stopOnFailSched.scheduleRuleId)).schedule
+    expect(sofRuleMid.state).toBe('active')
+    expect(sofRuleMid.runCount).toBe(1)
+    const traceLinesBeforeDistinct = (await readFile(replayTracePath, 'utf8'))
+      .trim()
+      .split('\n')
+      .map(l => JSON.parse(l) as { hasOverlapDigest?: boolean; hasOverlapStopOnFail?: boolean })
+    expect(traceLinesBeforeDistinct.filter(l => l.hasOverlapDigest)).toHaveLength(1)
+    expect(traceLinesBeforeDistinct.filter(l => l.hasOverlapStopOnFail)).toHaveLength(1)
+
+    // Distinct intentionally requested timestamp still executes and reaches maxRuns=2 cleanly.
+    const { occurrence: sofDistinct } = await boot2.adminClient.triggerSchedule(adminSessionToken, {
+      scheduleRuleId: stopOnFailSched.scheduleRuleId,
+      occurrenceAtOverride: '2026-12-15T11:00:00.000Z',
+    })
+    expect(sofDistinct.deliveryStatus, sofDistinct.reason ?? '').toBe('sent')
+    expect(scheduledSends.length - sendsBeforeStopOnFail).toBe(2)
+    const sofRuleFinal = (await boot2.adminClient.getOrgSchedule(alice.token, stopOnFailSched.scheduleRuleId)).schedule
+    expect(sofRuleFinal.state).toBe('completed')
+    expect(sofRuleFinal.runCount).toBe(2)
+    const traceLinesAfterDistinct = (await readFile(replayTracePath, 'utf8'))
+      .trim()
+      .split('\n')
+      .map(l => JSON.parse(l) as { hasOverlapStopOnFail?: boolean })
+    expect(traceLinesAfterDistinct.filter(l => l.hasOverlapStopOnFail)).toHaveLength(2)
 
     // 6. Dual-channel DingTalk Stream parity on the SAME resident daemon alongside Feishu!
     const { routeConfig: dtCfg } = await boot2.adminClient.configureDingTalkRoute(adminSessionToken, {

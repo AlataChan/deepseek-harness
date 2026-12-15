@@ -476,7 +476,7 @@ export async function apply(ctx: Context, rawConfig: RuntimePluginRawConfig): Pr
     closing = releaseAfterQuiescence(async () => {
       const drains: Promise<unknown>[] = []
       scheduledController?.detachOutboundSink()
-      cloudScheduleService?.close()
+      if (cloudScheduleService) drains.push(cloudScheduleService.close())
       if (approvals) drains.push(approvals.close())
       if (questions) drains.push(questions.close())
       if (roomTlsServer) drains.push(roomTlsServer.close())
