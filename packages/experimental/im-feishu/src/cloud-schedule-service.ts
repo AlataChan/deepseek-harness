@@ -311,6 +311,8 @@ export class CloudScheduleService {
   private readonly occurrences: KvTable<string, CloudScheduleOccurrenceRecord>
   private readonly ruleIdByServiceId = new Map<string, string>()
   private readonly inFlight = new Map<string, Promise<CloudScheduleOccurrenceRecord>>()
+  private readonly ruleChains = new Map<string, Promise<unknown>>()
+  private readonly activeExecutionsByRuleId = new Map<string, Set<string>>()
   private readonly activeSchedulerDispatchCountByServiceId = new Map<string, number>()
   private readonly lastHandledOccurrenceKeyByRuleId = new Map<string, string>()
   private unregisterDispatcher: (() => void) | undefined
@@ -463,6 +465,9 @@ export class CloudScheduleService {
     if (this.inFlight.size > 0) {
       await Promise.allSettled([...this.inFlight.values()])
     }
+    if (this.ruleChains.size > 0) {
+      await Promise.allSettled([...this.ruleChains.values()])
+    }
   }
 
   /**
@@ -589,8 +594,44 @@ export class CloudScheduleService {
         },
       })
     }
-    await this.schedules.put(next.scheduleRuleId, next)
-    return next
+    const merged = await this.withRuleLock(input.scheduleRuleId, async () => {
+      const latest = this.schedules.get(input.scheduleRuleId)
+      if (!latest) {
+        throw new CloudScheduleError('SCHEDULE_NOT_FOUND', 404, `Schedule '${input.scheduleRuleId}' was not found`)
+      }
+      if (latest.state === 'stopped' || latest.state === 'completed') {
+        return {
+          status: 'already_stopped' as const,
+          latest,
+        }
+      }
+      const updated: CloudScheduleRecord = {
+        ...latest,
+        title: input.title ?? latest.title,
+        prompt: input.prompt ?? latest.prompt,
+        timing: input.timing ?? latest.timing,
+        clientTimeZone: input.clientTimeZone ?? latest.clientTimeZone,
+        recipient: input.recipient ?? latest.recipient,
+        stopCondition: input.stopCondition ?? latest.stopCondition,
+        state: input.state ?? latest.state,
+        updatedByMemberId: actorMemberId,
+        updatedAt: this.now().toISOString(),
+      }
+      await this.schedules.put(updated.scheduleRuleId, updated)
+      return {
+        status: 'updated' as const,
+        updated,
+      }
+    })
+    if (merged.status === 'already_stopped') {
+      await this.deactivateInScheduleService(merged.latest.scheduleServiceId)
+      throw new CloudScheduleError(
+        'SCHEDULE_ALREADY_STOPPED',
+        409,
+        `Schedule '${merged.latest.scheduleRuleId}' is already ${merged.latest.state}`,
+      )
+    }
+    return merged.updated
   }
 
   /**
@@ -603,31 +644,25 @@ export class CloudScheduleService {
    * @returns Updated stopped schedule record.
    */
   async stopSchedule(scheduleRuleId: string, actorMemberId: string, reason?: string): Promise<CloudScheduleRecord> {
-    const existing = this.schedules.get(scheduleRuleId)
-    if (!existing) {
-      throw new CloudScheduleError('SCHEDULE_NOT_FOUND', 404, `Schedule '${scheduleRuleId}' was not found`)
-    }
-    const nowIso = this.now().toISOString()
-    const stopped: CloudScheduleRecord = {
-      ...existing,
-      state: 'stopped',
-      stopReason: reason?.trim() || 'Stopped by administrator',
-      stoppedByMemberId: actorMemberId,
-      stoppedAt: existing.stoppedAt ?? nowIso,
-      updatedByMemberId: actorMemberId,
-      updatedAt: nowIso,
-    }
-    await this.schedules.put(stopped.scheduleRuleId, stopped)
-    if (this.scheduleService !== undefined && existing.scheduleServiceId !== null) {
-      const live = await this.scheduleService.view({ id: ScheduleId(existing.scheduleServiceId) })
-      if (!('code' in live) && live.status === 'active') {
-        await this.scheduleService.edit({
-          id: ScheduleId(existing.scheduleServiceId),
-          action: 'update',
-          patch: { active: false },
-        })
+    const stopped = await this.withRuleLock(scheduleRuleId, async () => {
+      const existing = this.schedules.get(scheduleRuleId)
+      if (!existing) {
+        throw new CloudScheduleError('SCHEDULE_NOT_FOUND', 404, `Schedule '${scheduleRuleId}' was not found`)
       }
-    }
+      const nowIso = this.now().toISOString()
+      const record: CloudScheduleRecord = {
+        ...existing,
+        state: 'stopped',
+        stopReason: reason?.trim() || 'Stopped by administrator',
+        stoppedByMemberId: actorMemberId,
+        stoppedAt: existing.stoppedAt ?? nowIso,
+        updatedByMemberId: actorMemberId,
+        updatedAt: nowIso,
+      }
+      await this.schedules.put(record.scheduleRuleId, record)
+      return record
+    })
+    await this.deactivateInScheduleService(stopped.scheduleServiceId)
     return stopped
   }
 
@@ -686,80 +721,107 @@ export class CloudScheduleService {
       throw new CloudScheduleError('INVALID_SCHEDULE_INPUT', 400, parsed.error.issues[0]?.message ?? 'Invalid reconciliation input')
     }
     const input = parsed.data
-    const existing = this.occurrences.get(input.occurrenceKey)
-    if (!existing) {
+    const initialExisting = this.occurrences.get(input.occurrenceKey)
+    if (!initialExisting) {
       throw new CloudScheduleError('OCCURRENCE_NOT_FOUND', 404, `Occurrence '${input.occurrenceKey}' was not found`)
     }
-    if (this.inFlight.has(existing.occurrenceKey)) {
+    if (this.inFlight.has(initialExisting.occurrenceKey)) {
       throw new CloudScheduleError(
         'INVALID_RECONCILIATION_STATE',
         409,
-        `Occurrence '${existing.occurrenceKey}' is currently in flight and cannot be reconciled yet`,
+        `Occurrence '${initialExisting.occurrenceKey}' is currently in flight and cannot be reconciled yet`,
       )
     }
-    const nowIso = this.now().toISOString()
-    let updated: CloudScheduleOccurrenceRecord
-    if (input.action === 'confirm_recipient_receipt') {
-      if (existing.deliveryStatus !== 'sent' && existing.deliveryStatus !== 'platform_accepted') {
+    const settled = await this.withRuleLock(initialExisting.scheduleRuleId, async () => {
+      const existing = this.occurrences.get(input.occurrenceKey)
+      if (!existing) {
+        throw new CloudScheduleError('OCCURRENCE_NOT_FOUND', 404, `Occurrence '${input.occurrenceKey}' was not found`)
+      }
+      if (this.inFlight.has(existing.occurrenceKey)) {
         throw new CloudScheduleError(
           'INVALID_RECONCILIATION_STATE',
           409,
-          `Cannot confirm recipient receipt while deliveryStatus is '${existing.deliveryStatus}'`,
+          `Occurrence '${existing.occurrenceKey}' is currently in flight and cannot be reconciled yet`,
         )
       }
-      updated = {
-        ...existing,
-        deliveryStatus: 'sent',
-        deliveryReceiptKind: 'recipient_confirmed',
-        recipientConfirmedAt: nowIso,
-        reconciliationAction: 'confirm_recipient_receipt',
-        reconciliationNote: input.note ?? null,
-        reconciledByMemberId: actorMemberId,
-        reconciledAt: nowIso,
-        updatedAt: nowIso,
+      const nowIso = this.now().toISOString()
+      if (input.action === 'confirm_recipient_receipt') {
+        if (existing.deliveryStatus !== 'sent' && existing.deliveryStatus !== 'platform_accepted') {
+          throw new CloudScheduleError(
+            'INVALID_RECONCILIATION_STATE',
+            409,
+            `Cannot confirm recipient receipt while deliveryStatus is '${existing.deliveryStatus}'`,
+          )
+        }
+        const updated: CloudScheduleOccurrenceRecord = {
+          ...existing,
+          deliveryStatus: 'sent',
+          deliveryReceiptKind: 'recipient_confirmed',
+          recipientConfirmedAt: nowIso,
+          reconciliationAction: 'confirm_recipient_receipt',
+          reconciliationNote: input.note ?? null,
+          reconciledByMemberId: actorMemberId,
+          reconciledAt: nowIso,
+          updatedAt: nowIso,
+        }
+        await this.occurrences.put(updated.occurrenceKey, updated)
+        return {
+          occurrence: updated,
+          schedule: this.schedules.get(existing.scheduleRuleId) ?? null,
+          deactivateServiceId: null as string | null,
+        }
       }
-      await this.occurrences.put(updated.occurrenceKey, updated)
-      await this.hooks.onOccurrenceUpdated?.(updated)
-      return { occurrence: updated, schedule: this.schedules.get(existing.scheduleRuleId) ?? null }
-    }
 
-    if (existing.deliveryStatus !== 'uncertain') {
-      throw new CloudScheduleError(
-        'INVALID_RECONCILIATION_STATE',
-        409,
-        `Occurrence '${existing.occurrenceKey}' is '${existing.deliveryStatus}', not 'uncertain'`,
-      )
-    }
-    if (input.action === 'confirm_delivered') {
-      updated = {
+      if (existing.deliveryStatus !== 'uncertain') {
+        throw new CloudScheduleError(
+          'INVALID_RECONCILIATION_STATE',
+          409,
+          `Occurrence '${existing.occurrenceKey}' is '${existing.deliveryStatus}', not 'uncertain'`,
+        )
+      }
+      if (input.action === 'confirm_delivered') {
+        const updated: CloudScheduleOccurrenceRecord = {
+          ...existing,
+          deliveryStatus: 'sent',
+          deliveryReceiptKind: 'recipient_confirmed',
+          recipientConfirmedAt: nowIso,
+          reconciliationAction: 'confirm_delivered',
+          reconciliationNote: input.note ?? null,
+          reconciledByMemberId: actorMemberId,
+          reconciledAt: nowIso,
+          updatedAt: nowIso,
+        }
+        await this.occurrences.put(updated.occurrenceKey, updated)
+        const counted = await this.recordDeliveredRunCountLocked(existing.scheduleRuleId, existing.occurrenceAt)
+        return {
+          occurrence: updated,
+          schedule: counted.schedule,
+          deactivateServiceId: counted.deactivateServiceId,
+        }
+      }
+      const updated: CloudScheduleOccurrenceRecord = {
         ...existing,
-        deliveryStatus: 'sent',
-        deliveryReceiptKind: 'recipient_confirmed',
-        recipientConfirmedAt: nowIso,
-        reconciliationAction: 'confirm_delivered',
+        deliveryStatus: 'failed',
+        reconciliationAction: 'mark_failed',
         reconciliationNote: input.note ?? null,
         reconciledByMemberId: actorMemberId,
         reconciledAt: nowIso,
         updatedAt: nowIso,
       }
       await this.occurrences.put(updated.occurrenceKey, updated)
-      await this.hooks.onOccurrenceUpdated?.(updated)
-      const schedule = await this.recordDeliveredRunCount(existing.scheduleRuleId, existing.occurrenceAt)
-      return { occurrence: updated, schedule }
-    }
-    updated = {
-      ...existing,
-      deliveryStatus: 'failed',
-      reconciliationAction: 'mark_failed',
-      reconciliationNote: input.note ?? null,
-      reconciledByMemberId: actorMemberId,
-      reconciledAt: nowIso,
-      updatedAt: nowIso,
-    }
-    await this.occurrences.put(updated.occurrenceKey, updated)
-    await this.hooks.onOccurrenceUpdated?.(updated)
-    const schedule = await this.recordFailedRun(existing.scheduleRuleId, input.note ?? 'Marked failed during operator reconciliation')
-    return { occurrence: updated, schedule }
+      const failed = await this.recordFailedRunLocked(
+        existing.scheduleRuleId,
+        input.note ?? 'Marked failed during operator reconciliation',
+      )
+      return {
+        occurrence: updated,
+        schedule: failed.schedule,
+        deactivateServiceId: failed.deactivateServiceId,
+      }
+    })
+    await this.hooks.onOccurrenceUpdated?.(settled.occurrence)
+    await this.deactivateInScheduleService(settled.deactivateServiceId)
+    return { occurrence: settled.occurrence, schedule: settled.schedule }
   }
 
   /**
@@ -890,6 +952,57 @@ export class CloudScheduleService {
     return promise
   }
 
+  private withRuleLock<T>(scheduleRuleId: string, work: () => Promise<T>): Promise<T> {
+    const prev = this.ruleChains.get(scheduleRuleId) ?? Promise.resolve()
+    const next = prev.then(work, work)
+    const tail = next.then(() => undefined, () => undefined)
+    this.ruleChains.set(scheduleRuleId, tail)
+    void tail.finally(() => {
+      if (this.ruleChains.get(scheduleRuleId) === tail) {
+        this.ruleChains.delete(scheduleRuleId)
+      }
+    })
+    return next
+  }
+
+  private markActiveExecution(scheduleRuleId: string, occurrenceKey: string): void {
+    let active = this.activeExecutionsByRuleId.get(scheduleRuleId)
+    if (!active) {
+      active = new Set<string>()
+      this.activeExecutionsByRuleId.set(scheduleRuleId, active)
+    }
+    active.add(occurrenceKey)
+  }
+
+  private clearActiveExecution(scheduleRuleId: string, occurrenceKey: string): void {
+    const active = this.activeExecutionsByRuleId.get(scheduleRuleId)
+    if (!active) return
+    active.delete(occurrenceKey)
+    if (active.size === 0) this.activeExecutionsByRuleId.delete(scheduleRuleId)
+  }
+
+  private countReservedCapacityForRule(scheduleRuleId: string, excludeOccurrenceKey?: string): number {
+    const reservedKeys = new Set<string>()
+    for (const [, occurrence] of this.occurrences.entries()) {
+      if (occurrence.scheduleRuleId !== scheduleRuleId) continue
+      if (occurrence.occurrenceKey === excludeOccurrenceKey) continue
+      if (
+        occurrence.deliveryStatus === 'sending'
+        || occurrence.deliveryStatus === 'uncertain'
+        || (occurrence.executionStatus === 'completed' && occurrence.deliveryStatus === 'pending' && occurrence.sendStartedAt !== null)
+      ) {
+        reservedKeys.add(occurrence.occurrenceKey)
+      }
+    }
+    const activeExecs = this.activeExecutionsByRuleId.get(scheduleRuleId)
+    if (activeExecs) {
+      for (const key of activeExecs) {
+        if (key !== excludeOccurrenceKey) reservedKeys.add(key)
+      }
+    }
+    return reservedKeys.size
+  }
+
   private evaluateStopConditionReason(schedule: CloudScheduleRecord, atMs: number): string | null {
     if (schedule.stopCondition.maxRuns !== null && schedule.runCount >= schedule.stopCondition.maxRuns) {
       return `Reached maxRuns limit (${schedule.stopCondition.maxRuns})`
@@ -900,68 +1013,168 @@ export class CloudScheduleService {
     return null
   }
 
+  private evaluateAdmissionLimit(
+    schedule: CloudScheduleRecord,
+    atMs: number,
+    excludeOccurrenceKey?: string,
+  ):
+    | { readonly kind: 'allowed' }
+    | { readonly kind: 'complete'; readonly reason: string }
+    | { readonly kind: 'reserved'; readonly reason: string } {
+    const hardStop = this.evaluateStopConditionReason(schedule, atMs)
+    if (hardStop !== null) {
+      return { kind: 'complete', reason: hardStop }
+    }
+    if (schedule.stopCondition.maxRuns !== null) {
+      const reserved = this.countReservedCapacityForRule(schedule.scheduleRuleId, excludeOccurrenceKey)
+      if (schedule.runCount + reserved >= schedule.stopCondition.maxRuns) {
+        return {
+          kind: 'reserved',
+          reason: `Schedule maxRuns limit (${schedule.stopCondition.maxRuns}) is currently reserved by ${reserved} in-flight or uncertain occurrence(s)`,
+        }
+      }
+    }
+    return { kind: 'allowed' }
+  }
+
   private async processOccurrence(
     schedule: CloudScheduleRecord,
     context: { readonly occurrenceAt: string; readonly manual: boolean },
     occurrenceKey: string,
   ): Promise<CloudScheduleOccurrenceRecord> {
-    const existing = this.occurrences.get(occurrenceKey)
-    if (existing !== undefined) {
-      if (existing.deliveryStatus === 'sending') {
-        const uncertain: CloudScheduleOccurrenceRecord = {
-          ...existing,
-          deliveryStatus: 'uncertain',
-          reason: 'Scheduled outbound delivery was already in flight before retry; manual reconciliation required',
-          updatedAt: this.now().toISOString(),
+    const admission = await this.withRuleLock(schedule.scheduleRuleId, async () => {
+      const existing = this.occurrences.get(occurrenceKey)
+      if (existing !== undefined) {
+        if (existing.deliveryStatus === 'sending') {
+          const uncertain: CloudScheduleOccurrenceRecord = {
+            ...existing,
+            deliveryStatus: 'uncertain',
+            reason: 'Scheduled outbound delivery was already in flight before retry; manual reconciliation required',
+            updatedAt: this.now().toISOString(),
+          }
+          await this.occurrences.put(uncertain.occurrenceKey, uncertain)
+          return {
+            action: 'return' as const,
+            record: uncertain,
+            notifyUpdated: true,
+            deactivateServiceId: null as string | null,
+          }
         }
-        await this.occurrences.put(uncertain.occurrenceKey, uncertain)
-        await this.hooks.onOccurrenceUpdated?.(uncertain)
-        return uncertain
-      }
-      if (existing.deliveryStatus !== 'pending') {
-        return existing
-      }
-      if (existing.sendStartedAt !== null) {
-        const uncertain: CloudScheduleOccurrenceRecord = {
-          ...existing,
-          deliveryStatus: 'uncertain',
-          reason: 'Scheduled outbound delivery had already started before retry; manual reconciliation required',
-          updatedAt: this.now().toISOString(),
+        if (existing.deliveryStatus !== 'pending') {
+          return {
+            action: 'return' as const,
+            record: existing,
+            notifyUpdated: false,
+            deactivateServiceId: null as string | null,
+          }
         }
-        await this.occurrences.put(uncertain.occurrenceKey, uncertain)
-        await this.hooks.onOccurrenceUpdated?.(uncertain)
-        return uncertain
+        if (existing.sendStartedAt !== null) {
+          const uncertain: CloudScheduleOccurrenceRecord = {
+            ...existing,
+            deliveryStatus: 'uncertain',
+            reason: 'Scheduled outbound delivery had already started before retry; manual reconciliation required',
+            updatedAt: this.now().toISOString(),
+          }
+          await this.occurrences.put(uncertain.occurrenceKey, uncertain)
+          return {
+            action: 'return' as const,
+            record: uncertain,
+            notifyUpdated: true,
+            deactivateServiceId: null as string | null,
+          }
+        }
+        if (existing.executionStatus === 'completed') {
+          return {
+            action: 'deliver' as const,
+            record: existing,
+          }
+        }
       }
-      if (existing.executionStatus === 'completed') {
-        return this.deliverCompletedOccurrence(schedule, existing)
+
+      const nowIso = this.now().toISOString()
+      const occMs = Date.parse(context.occurrenceAt)
+      const checkMs = Number.isFinite(occMs) ? occMs : this.now().getTime()
+      const liveSchedule = this.schedules.get(schedule.scheduleRuleId) ?? schedule
+      const deliveryKey = JSON.stringify([
+        liveSchedule.recipient.channel,
+        liveSchedule.recipient.appId,
+        liveSchedule.recipient.enterpriseId,
+        liveSchedule.recipient.destinationChatId,
+        liveSchedule.recipient.personKey,
+        occurrenceKey,
+      ])
+
+      if (liveSchedule.state !== 'active') {
+        const skipped = await this.persistSkippedOccurrence(liveSchedule, context, occurrenceKey, deliveryKey, `Schedule is ${liveSchedule.state}`)
+        return {
+          action: 'return' as const,
+          record: skipped,
+          notifyUpdated: false,
+          deactivateServiceId: null as string | null,
+        }
       }
-    }
+      const limit = this.evaluateAdmissionLimit(liveSchedule, checkMs, occurrenceKey)
+      if (limit.kind === 'complete') {
+        const completed = await this.completeScheduleByConditionLocked(liveSchedule, limit.reason)
+        const skipped = await this.persistSkippedOccurrence(completed.schedule, context, occurrenceKey, deliveryKey, limit.reason)
+        return {
+          action: 'return' as const,
+          record: skipped,
+          notifyUpdated: false,
+          deactivateServiceId: completed.deactivateServiceId,
+        }
+      }
+      if (limit.kind === 'reserved') {
+        const skipped = await this.persistSkippedOccurrence(liveSchedule, context, occurrenceKey, deliveryKey, limit.reason)
+        return {
+          action: 'return' as const,
+          record: skipped,
+          notifyUpdated: false,
+          deactivateServiceId: null as string | null,
+        }
+      }
 
-    const nowIso = this.now().toISOString()
-    const occMs = Date.parse(context.occurrenceAt)
-    const checkMs = Number.isFinite(occMs) ? occMs : this.now().getTime()
-    const deliveryKey = JSON.stringify([
-      schedule.recipient.channel,
-      schedule.recipient.appId,
-      schedule.recipient.enterpriseId,
-      schedule.recipient.destinationChatId,
-      schedule.recipient.personKey,
-      occurrenceKey,
-    ])
+      const auth = this.hooks.checkRecipientLiveAuthorization(liveSchedule)
+      if (!auth.allowed) {
+        const suppressed: CloudScheduleOccurrenceRecord = {
+          occurrenceKey,
+          scheduleRuleId: liveSchedule.scheduleRuleId,
+          scheduleServiceId: liveSchedule.scheduleServiceId,
+          tenantId: liveSchedule.tenantId,
+          projectCode: liveSchedule.projectCode,
+          employeeId: liveSchedule.employeeId,
+          occurrenceAt: context.occurrenceAt,
+          deliveryKey,
+          taskId: null,
+          sessionId: null,
+          revisionId: null,
+          generation: null,
+          executionStatus: 'skipped_stopped',
+          deliveryStatus: 'suppressed',
+          deliveryChannel: liveSchedule.recipient.channel,
+          deliveryReceiptKind: 'none',
+          sentMessageId: null,
+          sendStartedAt: null,
+          recipientConfirmedAt: null,
+          resultText: null,
+          reason: auth.reason,
+          reconciliationAction: null,
+          reconciliationNote: null,
+          reconciledByMemberId: null,
+          reconciledAt: null,
+          createdAt: nowIso,
+          updatedAt: nowIso,
+        }
+        await this.occurrences.put(occurrenceKey, suppressed)
+        return {
+          action: 'return' as const,
+          record: suppressed,
+          notifyUpdated: false,
+          deactivateServiceId: null as string | null,
+        }
+      }
 
-    const liveSchedule = this.schedules.get(schedule.scheduleRuleId) ?? schedule
-    if (liveSchedule.state !== 'active') {
-      return this.persistSkippedOccurrence(liveSchedule, context, occurrenceKey, deliveryKey, `Schedule is ${liveSchedule.state}`)
-    }
-    const stopReason = this.evaluateStopConditionReason(liveSchedule, checkMs)
-    if (stopReason !== null) {
-      await this.completeScheduleByCondition(liveSchedule, stopReason)
-      return this.persistSkippedOccurrence(liveSchedule, context, occurrenceKey, deliveryKey, stopReason)
-    }
-
-    const auth = this.hooks.checkRecipientLiveAuthorization(liveSchedule)
-    if (!auth.allowed) {
-      const suppressed: CloudScheduleOccurrenceRecord = {
+      const admitted: CloudScheduleOccurrenceRecord = {
         occurrenceKey,
         scheduleRuleId: liveSchedule.scheduleRuleId,
         scheduleServiceId: liveSchedule.scheduleServiceId,
@@ -972,17 +1185,17 @@ export class CloudScheduleService {
         deliveryKey,
         taskId: null,
         sessionId: null,
-        revisionId: null,
-        generation: null,
-        executionStatus: 'skipped_stopped',
-        deliveryStatus: 'suppressed',
+        revisionId: auth.revisionId,
+        generation: auth.generation,
+        executionStatus: 'admitted',
+        deliveryStatus: 'pending',
         deliveryChannel: liveSchedule.recipient.channel,
         deliveryReceiptKind: 'none',
         sentMessageId: null,
         sendStartedAt: null,
         recipientConfirmedAt: null,
         resultText: null,
-        reason: auth.reason,
+        reason: null,
         reconciliationAction: null,
         reconciliationNote: null,
         reconciledByMemberId: null,
@@ -990,148 +1203,202 @@ export class CloudScheduleService {
         createdAt: nowIso,
         updatedAt: nowIso,
       }
-      await this.occurrences.put(occurrenceKey, suppressed)
-      return suppressed
-    }
-
-    const admitted: CloudScheduleOccurrenceRecord = {
-      occurrenceKey,
-      scheduleRuleId: liveSchedule.scheduleRuleId,
-      scheduleServiceId: liveSchedule.scheduleServiceId,
-      tenantId: liveSchedule.tenantId,
-      projectCode: liveSchedule.projectCode,
-      employeeId: liveSchedule.employeeId,
-      occurrenceAt: context.occurrenceAt,
-      deliveryKey,
-      taskId: null,
-      sessionId: null,
-      revisionId: auth.revisionId,
-      generation: auth.generation,
-      executionStatus: 'admitted',
-      deliveryStatus: 'pending',
-      deliveryChannel: liveSchedule.recipient.channel,
-      deliveryReceiptKind: 'none',
-      sentMessageId: null,
-      sendStartedAt: null,
-      recipientConfirmedAt: null,
-      resultText: null,
-      reason: null,
-      reconciliationAction: null,
-      reconciliationNote: null,
-      reconciledByMemberId: null,
-      reconciledAt: null,
-      createdAt: nowIso,
-      updatedAt: nowIso,
-    }
-    await this.occurrences.put(occurrenceKey, admitted)
-
-    let executed: { readonly taskId: string; readonly sessionId: string; readonly replyText: string }
-    try {
-      executed = await this.hooks.executeScheduledRun({
-        schedule: liveSchedule,
-        occurrenceKey,
+      await this.occurrences.put(occurrenceKey, admitted)
+      this.markActiveExecution(liveSchedule.scheduleRuleId, occurrenceKey)
+      return {
+        action: 'execute' as const,
+        liveSchedule,
+        auth,
+        admitted,
         deliveryKey,
-        occurrenceAt: context.occurrenceAt,
-        revisionId: auth.revisionId,
-        generation: auth.generation,
-      })
-    } catch (error) {
-      const reason = error instanceof Error ? error.message : 'Scheduled execution failed'
-      const failed: CloudScheduleOccurrenceRecord = {
+      }
+    })
+
+    if (admission.action === 'return') {
+      if (admission.notifyUpdated) await this.hooks.onOccurrenceUpdated?.(admission.record)
+      await this.deactivateInScheduleService(admission.deactivateServiceId)
+      return admission.record
+    }
+    if (admission.action === 'deliver') {
+      return this.deliverCompletedOccurrence(schedule, admission.record)
+    }
+
+    const { liveSchedule, auth, admitted, deliveryKey } = admission
+    try {
+      let executed: { readonly taskId: string; readonly sessionId: string; readonly replyText: string }
+      try {
+        executed = await this.hooks.executeScheduledRun({
+          schedule: liveSchedule,
+          occurrenceKey,
+          deliveryKey,
+          occurrenceAt: context.occurrenceAt,
+          revisionId: auth.revisionId,
+          generation: auth.generation,
+        })
+      } catch (error) {
+        const reason = error instanceof Error ? error.message : 'Scheduled execution failed'
+        const failureResult = await this.withRuleLock(liveSchedule.scheduleRuleId, async () => {
+          this.clearActiveExecution(liveSchedule.scheduleRuleId, occurrenceKey)
+          const failed: CloudScheduleOccurrenceRecord = {
+            ...admitted,
+            executionStatus: 'failed',
+            deliveryStatus: 'failed',
+            reason,
+            updatedAt: this.now().toISOString(),
+          }
+          await this.occurrences.put(occurrenceKey, failed)
+          const recorded = await this.recordFailedRunLocked(liveSchedule.scheduleRuleId, reason)
+          return { failed, deactivateServiceId: recorded.deactivateServiceId }
+        })
+        await this.deactivateInScheduleService(failureResult.deactivateServiceId)
+        return failureResult.failed
+      }
+
+      const completedExecution: CloudScheduleOccurrenceRecord = {
         ...admitted,
-        executionStatus: 'failed',
-        deliveryStatus: 'failed',
-        reason,
+        taskId: executed.taskId,
+        sessionId: executed.sessionId,
+        executionStatus: 'completed',
+        resultText: executed.replyText,
         updatedAt: this.now().toISOString(),
       }
-      await this.occurrences.put(occurrenceKey, failed)
-      await this.recordFailedRun(liveSchedule.scheduleRuleId, reason)
-      return failed
+      await this.occurrences.put(occurrenceKey, completedExecution)
+      return await this.deliverCompletedOccurrence(liveSchedule, completedExecution)
+    } finally {
+      this.clearActiveExecution(liveSchedule.scheduleRuleId, occurrenceKey)
     }
-
-    const completedExecution: CloudScheduleOccurrenceRecord = {
-      ...admitted,
-      taskId: executed.taskId,
-      sessionId: executed.sessionId,
-      executionStatus: 'completed',
-      resultText: executed.replyText,
-      updatedAt: this.now().toISOString(),
-    }
-    await this.occurrences.put(occurrenceKey, completedExecution)
-    return this.deliverCompletedOccurrence(liveSchedule, completedExecution)
   }
 
   private async deliverCompletedOccurrence(
     schedule: CloudScheduleRecord,
     occurrence: CloudScheduleOccurrenceRecord,
   ): Promise<CloudScheduleOccurrenceRecord> {
-    const liveSchedule = this.schedules.get(schedule.scheduleRuleId) ?? schedule
-    const currentOccurrence = this.occurrences.get(occurrence.occurrenceKey) ?? occurrence
-    const nowIso = this.now().toISOString()
-    if (currentOccurrence.deliveryStatus === 'sending' || currentOccurrence.sendStartedAt !== null) {
-      const uncertain: CloudScheduleOccurrenceRecord = {
+    const preSend = await this.withRuleLock(schedule.scheduleRuleId, async () => {
+      const liveSchedule = this.schedules.get(schedule.scheduleRuleId) ?? schedule
+      const currentOccurrence = this.occurrences.get(occurrence.occurrenceKey) ?? occurrence
+      const nowIso = this.now().toISOString()
+      if (currentOccurrence.deliveryStatus === 'sending' || currentOccurrence.sendStartedAt !== null) {
+        this.clearActiveExecution(liveSchedule.scheduleRuleId, currentOccurrence.occurrenceKey)
+        const uncertain: CloudScheduleOccurrenceRecord = {
+          ...currentOccurrence,
+          deliveryStatus: 'uncertain',
+          reason: 'Scheduled outbound delivery had already started; refusing automatic replay',
+          updatedAt: nowIso,
+        }
+        await this.occurrences.put(uncertain.occurrenceKey, uncertain)
+        return {
+          action: 'return' as const,
+          record: uncertain,
+          notifyUpdated: true,
+          deactivateServiceId: null as string | null,
+        }
+      }
+      if (currentOccurrence.deliveryStatus !== 'pending') {
+        this.clearActiveExecution(liveSchedule.scheduleRuleId, currentOccurrence.occurrenceKey)
+        return {
+          action: 'return' as const,
+          record: currentOccurrence,
+          notifyUpdated: false,
+          deactivateServiceId: null as string | null,
+        }
+      }
+      if (liveSchedule.state !== 'active') {
+        this.clearActiveExecution(liveSchedule.scheduleRuleId, currentOccurrence.occurrenceKey)
+        const suppressed: CloudScheduleOccurrenceRecord = {
+          ...currentOccurrence,
+          deliveryStatus: 'suppressed',
+          reason: `Schedule transitioned to '${liveSchedule.state}' before outbound delivery`,
+          updatedAt: nowIso,
+        }
+        await this.occurrences.put(suppressed.occurrenceKey, suppressed)
+        return {
+          action: 'return' as const,
+          record: suppressed,
+          notifyUpdated: true,
+          deactivateServiceId: null as string | null,
+        }
+      }
+      const occMs = Date.parse(currentOccurrence.occurrenceAt)
+      const checkMs = Number.isFinite(occMs) ? occMs : this.now().getTime()
+      const limit = this.evaluateAdmissionLimit(liveSchedule, checkMs, currentOccurrence.occurrenceKey)
+      if (limit.kind === 'complete') {
+        this.clearActiveExecution(liveSchedule.scheduleRuleId, currentOccurrence.occurrenceKey)
+        const completed = await this.completeScheduleByConditionLocked(liveSchedule, limit.reason)
+        const suppressed: CloudScheduleOccurrenceRecord = {
+          ...currentOccurrence,
+          deliveryStatus: 'suppressed',
+          reason: limit.reason,
+          updatedAt: nowIso,
+        }
+        await this.occurrences.put(suppressed.occurrenceKey, suppressed)
+        return {
+          action: 'return' as const,
+          record: suppressed,
+          notifyUpdated: true,
+          deactivateServiceId: completed.deactivateServiceId,
+        }
+      }
+      if (limit.kind === 'reserved') {
+        this.clearActiveExecution(liveSchedule.scheduleRuleId, currentOccurrence.occurrenceKey)
+        const suppressed: CloudScheduleOccurrenceRecord = {
+          ...currentOccurrence,
+          deliveryStatus: 'suppressed',
+          reason: limit.reason,
+          updatedAt: nowIso,
+        }
+        await this.occurrences.put(suppressed.occurrenceKey, suppressed)
+        return {
+          action: 'return' as const,
+          record: suppressed,
+          notifyUpdated: true,
+          deactivateServiceId: null as string | null,
+        }
+      }
+      const liveAuth = this.hooks.checkRecipientLiveAuthorization(liveSchedule)
+      if (!liveAuth.allowed) {
+        this.clearActiveExecution(liveSchedule.scheduleRuleId, currentOccurrence.occurrenceKey)
+        const suppressed: CloudScheduleOccurrenceRecord = {
+          ...currentOccurrence,
+          deliveryStatus: 'suppressed',
+          reason: liveAuth.reason,
+          updatedAt: nowIso,
+        }
+        await this.occurrences.put(suppressed.occurrenceKey, suppressed)
+        return {
+          action: 'return' as const,
+          record: suppressed,
+          notifyUpdated: true,
+          deactivateServiceId: null as string | null,
+        }
+      }
+
+      const body = formatCloudScheduledBody(liveSchedule, currentOccurrence.occurrenceAt, currentOccurrence.resultText ?? '')
+      // Persist durable pre-send intent BEFORE any network call and inside the per-rule lock so
+      // concurrent distinct occurrences observe the reserved capacity and a mid-send crash never replays.
+      const sending: CloudScheduleOccurrenceRecord = {
         ...currentOccurrence,
-        deliveryStatus: 'uncertain',
-        reason: 'Scheduled outbound delivery had already started; refusing automatic replay',
+        deliveryStatus: 'sending',
+        sendStartedAt: nowIso,
+        reason: null,
         updatedAt: nowIso,
       }
-      await this.occurrences.put(uncertain.occurrenceKey, uncertain)
-      await this.hooks.onOccurrenceUpdated?.(uncertain)
-      return uncertain
-    }
-    if (currentOccurrence.deliveryStatus !== 'pending') {
-      return currentOccurrence
-    }
-    if (liveSchedule.state !== 'active') {
-      const suppressed: CloudScheduleOccurrenceRecord = {
-        ...currentOccurrence,
-        deliveryStatus: 'suppressed',
-        reason: `Schedule transitioned to '${liveSchedule.state}' before outbound delivery`,
-        updatedAt: nowIso,
+      await this.occurrences.put(sending.occurrenceKey, sending)
+      this.clearActiveExecution(liveSchedule.scheduleRuleId, currentOccurrence.occurrenceKey)
+      return {
+        action: 'send' as const,
+        liveSchedule,
+        sending,
+        body,
       }
-      await this.occurrences.put(suppressed.occurrenceKey, suppressed)
-      await this.hooks.onOccurrenceUpdated?.(suppressed)
-      return suppressed
-    }
-    const occMs = Date.parse(currentOccurrence.occurrenceAt)
-    const checkMs = Number.isFinite(occMs) ? occMs : this.now().getTime()
-    const stopReason = this.evaluateStopConditionReason(liveSchedule, checkMs)
-    if (stopReason !== null) {
-      await this.completeScheduleByCondition(liveSchedule, stopReason)
-      const suppressed: CloudScheduleOccurrenceRecord = {
-        ...currentOccurrence,
-        deliveryStatus: 'suppressed',
-        reason: stopReason,
-        updatedAt: nowIso,
-      }
-      await this.occurrences.put(suppressed.occurrenceKey, suppressed)
-      await this.hooks.onOccurrenceUpdated?.(suppressed)
-      return suppressed
-    }
-    const liveAuth = this.hooks.checkRecipientLiveAuthorization(liveSchedule)
-    if (!liveAuth.allowed) {
-      const suppressed: CloudScheduleOccurrenceRecord = {
-        ...currentOccurrence,
-        deliveryStatus: 'suppressed',
-        reason: liveAuth.reason,
-        updatedAt: nowIso,
-      }
-      await this.occurrences.put(suppressed.occurrenceKey, suppressed)
-      await this.hooks.onOccurrenceUpdated?.(suppressed)
-      return suppressed
+    })
+
+    if (preSend.action === 'return') {
+      if (preSend.notifyUpdated) await this.hooks.onOccurrenceUpdated?.(preSend.record)
+      await this.deactivateInScheduleService(preSend.deactivateServiceId)
+      return preSend.record
     }
 
-    const body = formatCloudScheduledBody(liveSchedule, currentOccurrence.occurrenceAt, currentOccurrence.resultText ?? '')
-    // Persist durable pre-send intent BEFORE any network call so a mid-send crash or restart
-    // can never masquerade as "not yet sent" and auto-replay onto a non-idempotent provider.
-    const sending: CloudScheduleOccurrenceRecord = {
-      ...currentOccurrence,
-      deliveryStatus: 'sending',
-      sendStartedAt: nowIso,
-      reason: null,
-      updatedAt: nowIso,
-    }
-    await this.occurrences.put(sending.occurrenceKey, sending)
+    const { liveSchedule, sending, body } = preSend
     await this.hooks.onOccurrenceUpdated?.(sending)
 
     let outcome: CloudScheduleOutboundOutcome
@@ -1148,56 +1415,58 @@ export class CloudScheduleService {
       }
     }
 
-    const settledAt = this.now().toISOString()
-    if (outcome.kind === 'sent') {
-      const sent: CloudScheduleOccurrenceRecord = {
-        ...sending,
-        deliveryStatus: 'sent',
-        deliveryReceiptKind: 'platform_message_id',
-        sentMessageId: outcome.messageId,
-        reason: null,
-        updatedAt: settledAt,
+    const settled = await this.withRuleLock(liveSchedule.scheduleRuleId, async () => {
+      const settledAt = this.now().toISOString()
+      if (outcome.kind === 'sent') {
+        const sent: CloudScheduleOccurrenceRecord = {
+          ...sending,
+          deliveryStatus: 'sent',
+          deliveryReceiptKind: 'platform_message_id',
+          sentMessageId: outcome.messageId,
+          reason: null,
+          updatedAt: settledAt,
+        }
+        await this.occurrences.put(sent.occurrenceKey, sent)
+        const counted = await this.recordDeliveredRunCountLocked(liveSchedule.scheduleRuleId, sending.occurrenceAt)
+        return { record: sent, deactivateServiceId: counted.deactivateServiceId }
       }
-      await this.occurrences.put(sent.occurrenceKey, sent)
-      await this.hooks.onOccurrenceUpdated?.(sent)
-      await this.recordDeliveredRunCount(liveSchedule.scheduleRuleId, currentOccurrence.occurrenceAt)
-      return sent
-    }
-    if (outcome.kind === 'platform_accepted') {
-      const accepted: CloudScheduleOccurrenceRecord = {
-        ...sending,
-        deliveryStatus: 'platform_accepted',
-        deliveryReceiptKind: 'platform_accepted',
-        sentMessageId: outcome.processQueryKey,
-        reason: null,
-        updatedAt: settledAt,
+      if (outcome.kind === 'platform_accepted') {
+        const accepted: CloudScheduleOccurrenceRecord = {
+          ...sending,
+          deliveryStatus: 'platform_accepted',
+          deliveryReceiptKind: 'platform_accepted',
+          sentMessageId: outcome.processQueryKey,
+          reason: null,
+          updatedAt: settledAt,
+        }
+        await this.occurrences.put(accepted.occurrenceKey, accepted)
+        const counted = await this.recordDeliveredRunCountLocked(liveSchedule.scheduleRuleId, sending.occurrenceAt)
+        return { record: accepted, deactivateServiceId: counted.deactivateServiceId }
       }
-      await this.occurrences.put(accepted.occurrenceKey, accepted)
-      await this.hooks.onOccurrenceUpdated?.(accepted)
-      await this.recordDeliveredRunCount(liveSchedule.scheduleRuleId, currentOccurrence.occurrenceAt)
-      return accepted
-    }
-    if (outcome.kind === 'uncertain') {
-      const uncertain: CloudScheduleOccurrenceRecord = {
+      if (outcome.kind === 'uncertain') {
+        const uncertain: CloudScheduleOccurrenceRecord = {
+          ...sending,
+          deliveryStatus: 'uncertain',
+          reason: outcome.error,
+          updatedAt: settledAt,
+        }
+        await this.occurrences.put(uncertain.occurrenceKey, uncertain)
+        return { record: uncertain, deactivateServiceId: null as string | null }
+      }
+      const failed: CloudScheduleOccurrenceRecord = {
         ...sending,
-        deliveryStatus: 'uncertain',
+        deliveryStatus: 'failed',
         reason: outcome.error,
         updatedAt: settledAt,
       }
-      await this.occurrences.put(uncertain.occurrenceKey, uncertain)
-      await this.hooks.onOccurrenceUpdated?.(uncertain)
-      return uncertain
-    }
-    const failed: CloudScheduleOccurrenceRecord = {
-      ...sending,
-      deliveryStatus: 'failed',
-      reason: outcome.error,
-      updatedAt: settledAt,
-    }
-    await this.occurrences.put(failed.occurrenceKey, failed)
-    await this.hooks.onOccurrenceUpdated?.(failed)
-    await this.recordFailedRun(liveSchedule.scheduleRuleId, outcome.error)
-    return failed
+      await this.occurrences.put(failed.occurrenceKey, failed)
+      const recorded = await this.recordFailedRunLocked(liveSchedule.scheduleRuleId, outcome.error)
+      return { record: failed, deactivateServiceId: recorded.deactivateServiceId }
+    })
+
+    await this.hooks.onOccurrenceUpdated?.(settled.record)
+    await this.deactivateInScheduleService(settled.deactivateServiceId)
+    return settled.record
   }
 
   private async persistSkippedOccurrence(
@@ -1241,7 +1510,25 @@ export class CloudScheduleService {
     return record
   }
 
-  private async completeScheduleByCondition(schedule: CloudScheduleRecord, stopReason: string): Promise<CloudScheduleRecord> {
+  private async deactivateInScheduleService(scheduleServiceId: string | null): Promise<void> {
+    if (this.closing || this.scheduleService === undefined || scheduleServiceId === null) return
+    // When running inside ScheduleService's own serialized dispatch for this task, return `nextStatus: 'ended'`
+    // from `handleOccurrence` instead of queuing a re-entrant `edit` behind the active FIFO slot.
+    if ((this.activeSchedulerDispatchCountByServiceId.get(scheduleServiceId) ?? 0) > 0) return
+    const live = await this.scheduleService.view({ id: ScheduleId(scheduleServiceId) })
+    if (!('code' in live) && live.status === 'active') {
+      await this.scheduleService.edit({
+        id: ScheduleId(scheduleServiceId),
+        action: 'update',
+        patch: { active: false },
+      })
+    }
+  }
+
+  private async completeScheduleByConditionLocked(
+    schedule: CloudScheduleRecord,
+    stopReason: string,
+  ): Promise<{ readonly schedule: CloudScheduleRecord; readonly deactivateServiceId: string | null }> {
     const nowIso = this.now().toISOString()
     const completed: CloudScheduleRecord = {
       ...schedule,
@@ -1251,29 +1538,21 @@ export class CloudScheduleService {
       updatedAt: nowIso,
     }
     await this.schedules.put(completed.scheduleRuleId, completed)
-    // When running inside ScheduleService's own serialized dispatch for this task, return `nextStatus: 'ended'`
-    // from `handleOccurrence` instead of queuing a re-entrant `edit` behind the active FIFO slot.
-    const inOwnSchedulerDispatch = schedule.scheduleServiceId !== null
-      && (this.activeSchedulerDispatchCountByServiceId.get(schedule.scheduleServiceId) ?? 0) > 0
-    if (!this.closing && !inOwnSchedulerDispatch && this.scheduleService !== undefined && schedule.scheduleServiceId !== null) {
-      const live = await this.scheduleService.view({ id: ScheduleId(schedule.scheduleServiceId) })
-      if (!('code' in live) && live.status === 'active') {
-        await this.scheduleService.edit({
-          id: ScheduleId(schedule.scheduleServiceId),
-          action: 'update',
-          patch: { active: false },
-        })
-      }
+    return {
+      schedule: completed,
+      deactivateServiceId: completed.scheduleServiceId,
     }
-    return completed
   }
 
-  private async recordDeliveredRunCount(scheduleRuleId: string, occurrenceAt: string): Promise<CloudScheduleRecord | null> {
+  private async recordDeliveredRunCountLocked(
+    scheduleRuleId: string,
+    occurrenceAt: string,
+  ): Promise<{ readonly schedule: CloudScheduleRecord | null; readonly deactivateServiceId: string | null }> {
     const existing = this.schedules.get(scheduleRuleId)
-    if (!existing) return null
+    if (!existing) return { schedule: null, deactivateServiceId: null }
     const nowIso = this.now().toISOString()
     const nextCount = existing.runCount + 1
-    let updated: CloudScheduleRecord = {
+    const updated: CloudScheduleRecord = {
       ...existing,
       runCount: nextCount,
       consecutiveFailures: 0,
@@ -1282,25 +1561,28 @@ export class CloudScheduleService {
     }
     await this.schedules.put(updated.scheduleRuleId, updated)
     if (updated.state === 'active' && updated.stopCondition.maxRuns !== null && nextCount >= updated.stopCondition.maxRuns) {
-      updated = await this.completeScheduleByCondition(updated, `Reached maxRuns limit (${updated.stopCondition.maxRuns})`)
+      return this.completeScheduleByConditionLocked(updated, `Reached maxRuns limit (${updated.stopCondition.maxRuns})`)
     }
-    return updated
+    return { schedule: updated, deactivateServiceId: null }
   }
 
-  private async recordFailedRun(scheduleRuleId: string, reason: string): Promise<CloudScheduleRecord | null> {
+  private async recordFailedRunLocked(
+    scheduleRuleId: string,
+    reason: string,
+  ): Promise<{ readonly schedule: CloudScheduleRecord | null; readonly deactivateServiceId: string | null }> {
     const existing = this.schedules.get(scheduleRuleId)
-    if (!existing) return null
+    if (!existing) return { schedule: null, deactivateServiceId: null }
     const nowIso = this.now().toISOString()
-    let updated: CloudScheduleRecord = {
+    const updated: CloudScheduleRecord = {
       ...existing,
       consecutiveFailures: existing.consecutiveFailures + 1,
       updatedAt: nowIso,
     }
     await this.schedules.put(updated.scheduleRuleId, updated)
     if (updated.state === 'active' && updated.stopCondition.stopOnFailure) {
-      updated = await this.completeScheduleByCondition(updated, `Stopped after failure: ${reason.slice(0, 200)}`)
+      return this.completeScheduleByConditionLocked(updated, `Stopped after failure: ${reason.slice(0, 200)}`)
     }
-    return updated
+    return { schedule: updated, deactivateServiceId: null }
   }
 }
 

@@ -179,6 +179,21 @@ describe('Phase C keyless IM replay over real dsh resident (with restart) and oc
 
     // Start local ingress route store with scheduled delivery & DingTalk DM binding hooks.
     const scheduledSends: Array<{ channel: string; chatId: string; text: string }> = []
+    const scheduledSendGates = new Map<string, {
+      entered: Promise<void>
+      markEntered: () => void
+      gate: Promise<void>
+      release: () => void
+    }>()
+    const armScheduledSendGate = (marker: string) => {
+      let markEntered!: () => void
+      const entered = new Promise<void>((resolve) => { markEntered = resolve })
+      let release!: () => void
+      const gate = new Promise<void>((resolve) => { release = resolve })
+      const entry = { entered, markEntered, gate, release }
+      scheduledSendGates.set(marker, entry)
+      return entry
+    }
     const routeSocketPath = join(root, 'ingress-route.sock')
     const routeCtx = new Context()
     await routeCtx.plugin(Storage)
@@ -196,6 +211,14 @@ describe('Phase C keyless IM replay over real dsh resident (with restart) and oc
     routeStore.setScheduledDeliveryHooks({
       dispatchScheduledDelivery: async (cmd) => {
         scheduledSends.push({ channel: cmd.channel, chatId: cmd.destinationChatId, text: cmd.text })
+        for (const [marker, holder] of scheduledSendGates.entries()) {
+          if (cmd.text.includes(marker)) {
+            scheduledSendGates.delete(marker)
+            holder.markEntered()
+            await holder.gate
+            break
+          }
+        }
         return {
           kind: 'sent',
           messageId: `om_sched_replay_${scheduledSends.length}`,
@@ -870,6 +893,131 @@ export function apply(ctx, config) {
       .split('\n')
       .map(l => JSON.parse(l) as { hasOverlapStopOnFail?: boolean })
     expect(traceLinesAfterDistinct.filter(l => l.hasOverlapStopOnFail)).toHaveLength(2)
+
+    // Real resident TLS maxRuns=1 concurrency guard:
+    // Hold the first send open at the local ingress channel while triggering:
+    // (a) a distinct explicit timestamp, (b) a Desktop-style rule-ID-only trigger, and (c) an unrelated rule.
+    const { schedule: strictOneSched } = await boot2.adminClient.createSchedule(adminSessionToken, {
+      projectCode: 'proj-c-replay',
+      title: 'STRICT-MAXRUNS-ONE-EXPLICIT',
+      prompt: 'SCHEDULE-DIGEST strict maxRuns=1 explicit overlap test',
+      timing: { kind: 'cron', cron: { expression: '0 11 * * *', time_zone: 'UTC' } },
+      clientTimeZone: 'UTC',
+      recipient: {
+        channel: 'feishu',
+        appId: FEISHU_APP_ID,
+        enterpriseId: FEISHU_TENANT,
+        personKey: personKey(ALICE),
+        memberId: 'alice-c',
+        destinationChatId: 'oc_dm_alice_c',
+        destinationType: 'p2p',
+      },
+      stopCondition: { maxRuns: 1, endAt: null, stopOnFailure: false },
+    })
+    const { schedule: unrelatedSched } = await boot2.adminClient.createSchedule(adminSessionToken, {
+      projectCode: 'proj-c-replay',
+      title: 'UNRELATED-WHILE-HELD',
+      prompt: 'SCHEDULE-DIGEST unrelated concurrent control',
+      timing: { kind: 'cron', cron: { expression: '0 12 * * *', time_zone: 'UTC' } },
+      clientTimeZone: 'UTC',
+      recipient: {
+        channel: 'feishu',
+        appId: FEISHU_APP_ID,
+        enterpriseId: FEISHU_TENANT,
+        personKey: personKey(ALICE),
+        memberId: 'alice-c',
+        destinationChatId: 'oc_dm_alice_c',
+        destinationType: 'p2p',
+      },
+      stopCondition: { maxRuns: 3, endAt: null, stopOnFailure: false },
+    })
+
+    const strictOneGate = armScheduledSendGate('STRICT-MAXRUNS-ONE-EXPLICIT')
+    const strictOneFirstPromise = boot2.adminClient.triggerSchedule(adminSessionToken, {
+      scheduleRuleId: strictOneSched.scheduleRuleId,
+      occurrenceAtOverride: '2026-12-16T09:00:00.000Z',
+    })
+    await strictOneGate.entered
+
+    const [
+      { occurrence: strictOneOverlapExplicit },
+      { occurrence: strictOneOverlapManual },
+      { occurrence: unrelatedWhileHeld },
+    ] = await Promise.all([
+      boot2.adminClient.triggerSchedule(adminSessionToken, {
+        scheduleRuleId: strictOneSched.scheduleRuleId,
+        occurrenceAtOverride: '2026-12-16T10:00:00.000Z',
+      }),
+      boot2.adminClient.triggerSchedule(adminSessionToken, {
+        scheduleRuleId: strictOneSched.scheduleRuleId,
+      }),
+      boot2.adminClient.triggerSchedule(adminSessionToken, {
+        scheduleRuleId: unrelatedSched.scheduleRuleId,
+        occurrenceAtOverride: '2026-12-16T09:00:00.000Z',
+      }),
+    ])
+    expect(strictOneOverlapExplicit.deliveryStatus).toBe('suppressed')
+    expect(strictOneOverlapManual.deliveryStatus).toBe('suppressed')
+    expect(unrelatedWhileHeld.deliveryStatus, unrelatedWhileHeld.reason ?? '').toBe('sent')
+
+    strictOneGate.release()
+    const { occurrence: strictOneFirst } = await strictOneFirstPromise
+    expect(strictOneFirst.deliveryStatus, strictOneFirst.reason ?? '').toBe('sent')
+    expect(scheduledSends.filter(s => s.text.includes('STRICT-MAXRUNS-ONE-EXPLICIT'))).toHaveLength(1)
+    const strictOneAfter = await boot2.adminClient.getOrgSchedule(alice.token, strictOneSched.scheduleRuleId)
+    expect(strictOneAfter.schedule.state).toBe('completed')
+    expect(strictOneAfter.schedule.runCount).toBe(1)
+    expect(strictOneAfter.occurrences.filter(o => o.deliveryStatus === 'sent')).toHaveLength(1)
+
+    // Real resident TLS maxRuns=2 simultaneous-release control:
+    // Two distinct overlapping occurrences succeed concurrently, a 3rd overlapping occurrence is suppressed,
+    // and releasing both simultaneously records runCount=2 and state=completed with zero lost update.
+    const { schedule: strictTwoSched } = await boot2.adminClient.createSchedule(adminSessionToken, {
+      projectCode: 'proj-c-replay',
+      title: 'STRICT-MAXRUNS-TWO-SIMULTANEOUS',
+      prompt: 'SCHEDULE-DIGEST strict maxRuns=2 simultaneous release test',
+      timing: { kind: 'cron', cron: { expression: '0 13 * * *', time_zone: 'UTC' } },
+      clientTimeZone: 'UTC',
+      recipient: {
+        channel: 'feishu',
+        appId: FEISHU_APP_ID,
+        enterpriseId: FEISHU_TENANT,
+        personKey: personKey(ALICE),
+        memberId: 'alice-c',
+        destinationChatId: 'oc_dm_alice_c',
+        destinationType: 'p2p',
+      },
+      stopCondition: { maxRuns: 2, endAt: null, stopOnFailure: false },
+    })
+    const strictTwoGate1 = armScheduledSendGate('触发时间：2026-12-17T09:00:00.000Z')
+    const strictTwoGate2 = armScheduledSendGate('触发时间：2026-12-17T10:00:00.000Z')
+    const strictTwoP1 = boot2.adminClient.triggerSchedule(adminSessionToken, {
+      scheduleRuleId: strictTwoSched.scheduleRuleId,
+      occurrenceAtOverride: '2026-12-17T09:00:00.000Z',
+    })
+    await strictTwoGate1.entered
+    const strictTwoP2 = boot2.adminClient.triggerSchedule(adminSessionToken, {
+      scheduleRuleId: strictTwoSched.scheduleRuleId,
+      occurrenceAtOverride: '2026-12-17T10:00:00.000Z',
+    })
+    await strictTwoGate2.entered
+
+    const { occurrence: strictTwoThird } = await boot2.adminClient.triggerSchedule(adminSessionToken, {
+      scheduleRuleId: strictTwoSched.scheduleRuleId,
+      occurrenceAtOverride: '2026-12-17T11:00:00.000Z',
+    })
+    expect(strictTwoThird.deliveryStatus).toBe('suppressed')
+
+    strictTwoGate1.release()
+    strictTwoGate2.release()
+    const [{ occurrence: strictTwoRes1 }, { occurrence: strictTwoRes2 }] = await Promise.all([strictTwoP1, strictTwoP2])
+    expect(strictTwoRes1.deliveryStatus, strictTwoRes1.reason ?? '').toBe('sent')
+    expect(strictTwoRes2.deliveryStatus, strictTwoRes2.reason ?? '').toBe('sent')
+    expect(scheduledSends.filter(s => s.text.includes('STRICT-MAXRUNS-TWO-SIMULTANEOUS'))).toHaveLength(2)
+    const strictTwoAfter = await boot2.adminClient.getOrgSchedule(alice.token, strictTwoSched.scheduleRuleId)
+    expect(strictTwoAfter.schedule.state).toBe('completed')
+    expect(strictTwoAfter.schedule.runCount).toBe(2)
+    expect(strictTwoAfter.occurrences.filter(o => o.deliveryStatus === 'sent')).toHaveLength(2)
 
     // 6. Dual-channel DingTalk Stream parity on the SAME resident daemon alongside Feishu!
     const { routeConfig: dtCfg } = await boot2.adminClient.configureDingTalkRoute(adminSessionToken, {

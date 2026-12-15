@@ -118,6 +118,26 @@ async function createSqliteStorage(dbPath: string): Promise<{ ctx: Context; doma
   return { ctx, domains }
 }
 
+function createMountedSchedulerShutdown(params: {
+  readonly cloudSched: CloudScheduleService
+  readonly ctx: Context
+  readonly domains: DomainFacility
+  readonly unregisterBackend: () => void
+  readonly backend: SqliteStorageBackend
+}): () => Promise<void> {
+  let shutdownPromise: Promise<void> | undefined
+  return (): Promise<void> => {
+    shutdownPromise ??= (async () => {
+      await params.cloudSched.close()
+      await params.ctx.fiber.dispose()
+      await params.domains.closeAll().catch(() => undefined)
+      params.unregisterBackend()
+      await params.backend.close()
+    })()
+    return shutdownPromise
+  }
+}
+
 async function generateCert(dir: string): Promise<{ certPath: string; keyPath: string; certPem: string; sha256: string }> {
   const certPath = join(dir, 'server.crt')
   const keyPath = join(dir, 'server.key')
@@ -737,16 +757,13 @@ describe('Phase C Cap 9: Lifecycle-managed scheduler, stop conditions, restart d
         },
       })
       await cloudSched.reconcileStartup()
-      let closed = false
-      const shutdown = async () => {
-        if (closed) return
-        closed = true
-        await cloudSched.close()
-        await ctx.fiber.dispose()
-        await domains.closeAll().catch(() => undefined)
-        unregisterBackend()
-        await backend.close()
-      }
+      const shutdown = createMountedSchedulerShutdown({
+        cloudSched,
+        ctx,
+        domains,
+        unregisterBackend,
+        backend,
+      })
       cleanups.push(shutdown)
       return { ctx, scheduleSvc, cloudSched, shutdown }
     }
@@ -1056,6 +1073,409 @@ describe('Phase C Cap 9: Lifecycle-managed scheduler, stop conditions, restart d
     expect(reconciled.occurrence.deliveryStatus).toBe('sent')
     expect(reconciled.occurrence.deliveryReceiptKind).toBe('recipient_confirmed')
     expect(reconciled.schedule?.runCount).toBe(3)
+  })
+
+  it('enforces per-rule maxRuns capacity and accurate counts across overlapping distinct occurrences, mixed trigger paths, uncertain holds across restart, and unrelated rules', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'dsh-phase-c-cap9-runlimit-'))
+    cleanups.push(() => rm(dir, { recursive: true, force: true }))
+    const dbPath = join(dir, 'cap9-runlimit.sqlite')
+
+    const recipient = {
+      channel: 'feishu' as const,
+      appId: 'cli_app_feishu',
+      enterpriseId: 'org_qinghe',
+      personKey: 'feishu:cli_app_feishu:org_qinghe:open_id:ou_alice',
+      memberId: 'member-alice',
+      destinationChatId: 'oc_dm_alice',
+      destinationType: 'p2p' as const,
+    }
+
+    const execCountsByRule = new Map<string, number>()
+    const sendCountsByRule = new Map<string, number>()
+    const sendHolders = new Map<string, { entered: Promise<void>; markEntered: () => void; gate: Promise<void>; release: () => void }>()
+    const nextSendOutcomeByKey = new Map<string, CloudScheduleOutboundOutcome>()
+
+    const armSendHold = (occurrenceKey: string) => {
+      let markEntered!: () => void
+      const entered = new Promise<void>((resolve) => { markEntered = resolve })
+      let release!: () => void
+      const gate = new Promise<void>((resolve) => { release = resolve })
+      const holder = { entered, markEntered, gate, release }
+      sendHolders.set(occurrenceKey, holder)
+      return holder
+    }
+
+    const openLimitStack = async () => {
+      const ctx = new Context()
+      await ctx.plugin(SessionStore)
+      await ctx.plugin(SessionProjectionRegistry)
+      await ctx.plugin(AgentRegistry)
+      await ctx.plugin(SystemPrompt, {})
+      await ctx.plugin(ToolRuntime)
+      await ctx.plugin(Storage)
+      const backend = new SqliteStorageBackend({ path: dbPath, journalMode: 'wal' })
+      const unregisterBackend = ctx.storage.backend.register('sqlite:phase-c-runlimit', backend)
+      const domains = new DomainFacility(ctx, { backend: 'sqlite:phase-c-runlimit', routes: {} })
+      ctx.provide('storageDomain', domains)
+      ctx.on('session/flush', async () => {})
+      ctx.provide('sessionPersistence', { stat: async () => undefined } as never)
+      await ctx.plugin(ScheduleService, {})
+      const scheduleSvc = ctx.schedule
+      const domain = await domains.open(cloudSchedulesDomainSpec)
+      const cloudSched = new CloudScheduleService(domain, scheduleSvc, {
+        tenantId: 'tenant-qinghe',
+        isProjectAuthorized: () => true,
+        activeEmployeeId: () => 'emp-qinghe',
+        checkRecipientLiveAuthorization: () => ({ allowed: true, revisionId: 'rev-1', generation: 1 }),
+        executeScheduledRun: async ({ schedule, occurrenceKey }) => {
+          execCountsByRule.set(schedule.scheduleRuleId, (execCountsByRule.get(schedule.scheduleRuleId) ?? 0) + 1)
+          return {
+            taskId: `task:${occurrenceKey}`,
+            sessionId: `sess:${occurrenceKey}`,
+            replyText: `Run-limit digest ${occurrenceKey}`,
+          }
+        },
+        sendOutboundMessage: async ({ schedule, occurrence }): Promise<CloudScheduleOutboundOutcome> => {
+          const nextCount = (sendCountsByRule.get(schedule.scheduleRuleId) ?? 0) + 1
+          sendCountsByRule.set(schedule.scheduleRuleId, nextCount)
+          const holder = sendHolders.get(occurrence.occurrenceKey) ?? sendHolders.get(`rule:${schedule.scheduleRuleId}`)
+          if (holder) {
+            sendHolders.delete(occurrence.occurrenceKey)
+            sendHolders.delete(`rule:${schedule.scheduleRuleId}`)
+            holder.markEntered()
+            await holder.gate
+          }
+          const scripted = nextSendOutcomeByKey.get(occurrence.occurrenceKey)
+          if (scripted) {
+            nextSendOutcomeByKey.delete(occurrence.occurrenceKey)
+            return scripted
+          }
+          return { kind: 'sent', messageId: `om_rl_${schedule.scheduleRuleId.slice(0, 6)}_${nextCount}` }
+        },
+      })
+      await cloudSched.reconcileStartup()
+      const shutdown = createMountedSchedulerShutdown({
+        cloudSched,
+        ctx,
+        domains,
+        unregisterBackend,
+        backend,
+      })
+      cleanups.push(shutdown)
+      return { ctx, domains, domain, scheduleSvc, cloudSched, shutdown }
+    }
+
+    const stack1 = await openLimitStack()
+
+    // 1. maxRuns=1 with explicit T1 held in outbound send:
+    //    - concurrent distinct explicit T2 MUST be suppressed
+    //    - concurrent Desktop-style rule-ID-only trigger MUST be suppressed
+    //    - unrelated rule MUST proceed without being blocked by rule 1
+    //    - releasing T1 settles 1 send, runCount=1, state=completed, ScheduleService inactive
+    const ruleOne = await stack1.cloudSched.createSchedule({
+      projectCode: 'proj-qinghe',
+      title: 'RunLimit maxRuns=1 explicit-first',
+      prompt: 'Run at most once',
+      timing: { kind: 'every', every_seconds: 3600 },
+      clientTimeZone: 'UTC',
+      recipient,
+      stopCondition: { maxRuns: 1, endAt: null, stopOnFailure: false },
+    }, 'admin-carol')
+    const unrelatedRule = await stack1.cloudSched.createSchedule({
+      projectCode: 'proj-qinghe',
+      title: 'Unrelated concurrent rule',
+      prompt: 'Must not block on ruleOne',
+      timing: { kind: 'every', every_seconds: 3600 },
+      clientTimeZone: 'UTC',
+      recipient,
+      stopCondition: { maxRuns: 5, endAt: null, stopOnFailure: false },
+    }, 'admin-carol')
+
+    const r1T1 = '2026-12-15T09:00:00.000Z'
+    const r1Hold = armSendHold(`cloud-sched-manual:${ruleOne.scheduleRuleId}:${r1T1}`)
+    const r1First = stack1.cloudSched.triggerNow(ruleOne.scheduleRuleId, r1T1)
+    await r1Hold.entered
+
+    const [r1SecondExplicit, r1SecondManual, unrelatedRes] = await Promise.all([
+      stack1.cloudSched.triggerNow(ruleOne.scheduleRuleId, '2026-12-15T10:00:00.000Z'),
+      stack1.cloudSched.triggerNow(ruleOne.scheduleRuleId),
+      stack1.cloudSched.triggerNow(unrelatedRule.scheduleRuleId, '2026-12-15T09:00:00.000Z'),
+    ])
+    expect(r1SecondExplicit.deliveryStatus).toBe('suppressed')
+    expect(r1SecondManual.deliveryStatus).toBe('suppressed')
+    expect(unrelatedRes.deliveryStatus).toBe('sent')
+    expect(sendCountsByRule.get(unrelatedRule.scheduleRuleId)).toBe(1)
+    expect(sendCountsByRule.get(ruleOne.scheduleRuleId)).toBe(1)
+
+    r1Hold.release()
+    const r1FirstRes = await r1First
+    expect(r1FirstRes.deliveryStatus).toBe('sent')
+    expect(execCountsByRule.get(ruleOne.scheduleRuleId)).toBe(1)
+    expect(sendCountsByRule.get(ruleOne.scheduleRuleId)).toBe(1)
+    expect(stack1.cloudSched.getSchedule(ruleOne.scheduleRuleId)?.schedule).toMatchObject({
+      state: 'completed',
+      runCount: 1,
+    })
+    const r1SvcView = await stack1.scheduleSvc.view({ id: ScheduleId(ruleOne.scheduleServiceId!) })
+    expect('status' in r1SvcView && r1SvcView.status !== 'active').toBe(true)
+
+    // 2. maxRuns=1 reverse direction: Desktop rule-ID-only run held in outbound send
+    //    while distinct explicit timestamp arrives -> explicit suppressed immediately,
+    //    releasing rule-ID-only completes atomically with nextStatus='ended' and zero deadlock.
+    const ruleManualFirst = await stack1.cloudSched.createSchedule({
+      projectCode: 'proj-qinghe',
+      title: 'RunLimit maxRuns=1 manual-first',
+      prompt: 'Run once via manual first',
+      timing: { kind: 'every', every_seconds: 3600 },
+      clientTimeZone: 'UTC',
+      recipient,
+      stopCondition: { maxRuns: 1, endAt: null, stopOnFailure: false },
+    }, 'admin-carol')
+    const rManualHold = armSendHold(`rule:${ruleManualFirst.scheduleRuleId}`)
+    const rManualFirst = stack1.cloudSched.triggerNow(ruleManualFirst.scheduleRuleId)
+    await rManualHold.entered
+
+    const rManualExplicitOverlap = await stack1.cloudSched.triggerNow(ruleManualFirst.scheduleRuleId, '2026-12-15T11:00:00.000Z')
+    expect(rManualExplicitOverlap.deliveryStatus).toBe('suppressed')
+    expect(sendCountsByRule.get(ruleManualFirst.scheduleRuleId)).toBe(1)
+
+    rManualHold.release()
+    const rManualFirstRes = await rManualFirst
+    expect(rManualFirstRes.deliveryStatus).toBe('sent')
+    expect(execCountsByRule.get(ruleManualFirst.scheduleRuleId)).toBe(1)
+    expect(sendCountsByRule.get(ruleManualFirst.scheduleRuleId)).toBe(1)
+    expect(stack1.cloudSched.getSchedule(ruleManualFirst.scheduleRuleId)?.schedule).toMatchObject({
+      state: 'completed',
+      runCount: 1,
+    })
+    expect(await stack1.scheduleSvc.view({ id: ScheduleId(ruleManualFirst.scheduleServiceId!) })).toMatchObject({ status: 'ended' })
+
+    // 3. maxRuns=2 with TWO distinct overlapping occurrences held open and released simultaneously:
+    //    - Both distinct occurrences succeed (capacity remains for 2nd)
+    //    - A 3rd distinct occurrence while both are in flight is suppressed
+    //    - Simultaneous release updates runCount accurately to 2 (NO lost update!) and marks completed
+    const ruleTwo = await stack1.cloudSched.createSchedule({
+      projectCode: 'proj-qinghe',
+      title: 'RunLimit maxRuns=2 concurrent release',
+      prompt: 'Run twice concurrently',
+      timing: { kind: 'every', every_seconds: 3600 },
+      clientTimeZone: 'UTC',
+      recipient,
+      stopCondition: { maxRuns: 2, endAt: null, stopOnFailure: false },
+    }, 'admin-carol')
+    const r2T1 = '2026-12-15T12:00:00.000Z'
+    const r2T2 = '2026-12-15T13:00:00.000Z'
+    const r2Hold1 = armSendHold(`cloud-sched-manual:${ruleTwo.scheduleRuleId}:${r2T1}`)
+    const r2Hold2 = armSendHold(`cloud-sched-manual:${ruleTwo.scheduleRuleId}:${r2T2}`)
+
+    const r2P1 = stack1.cloudSched.triggerNow(ruleTwo.scheduleRuleId, r2T1)
+    await r2Hold1.entered
+    const r2P2 = stack1.cloudSched.triggerNow(ruleTwo.scheduleRuleId, r2T2)
+    await r2Hold2.entered
+
+    // 3rd distinct occurrence while 2 slots are reserved MUST be suppressed.
+    const r2Third = await stack1.cloudSched.triggerNow(ruleTwo.scheduleRuleId, '2026-12-15T14:00:00.000Z')
+    expect(r2Third.deliveryStatus).toBe('suppressed')
+    expect(sendCountsByRule.get(ruleTwo.scheduleRuleId)).toBe(2)
+
+    // Release both sends simultaneously!
+    r2Hold1.release()
+    r2Hold2.release()
+    const [r2Res1, r2Res2] = await Promise.all([r2P1, r2P2])
+    expect(r2Res1.deliveryStatus).toBe('sent')
+    expect(r2Res2.deliveryStatus).toBe('sent')
+    expect(execCountsByRule.get(ruleTwo.scheduleRuleId)).toBe(2)
+    expect(sendCountsByRule.get(ruleTwo.scheduleRuleId)).toBe(2)
+    expect(stack1.cloudSched.getSchedule(ruleTwo.scheduleRuleId)?.schedule).toMatchObject({
+      state: 'completed',
+      runCount: 2,
+    })
+    const r2SvcView = await stack1.scheduleSvc.view({ id: ScheduleId(ruleTwo.scheduleServiceId!) })
+    expect('status' in r2SvcView && r2SvcView.status !== 'active').toBe(true)
+
+    // 4. Durable uncertain send holds maxRuns=1 capacity across restart (including blocking
+    //    pre-send recovery rows), then mark_failed frees capacity while confirm_delivered
+    //    reconciliation serializes cleanly without double counting.
+    const ruleUnc = await stack1.cloudSched.createSchedule({
+      projectCode: 'proj-qinghe',
+      title: 'RunLimit maxRuns=1 uncertain hold',
+      prompt: 'Hold capacity while uncertain',
+      timing: { kind: 'every', every_seconds: 3600 },
+      clientTimeZone: 'UTC',
+      recipient,
+      stopCondition: { maxRuns: 1, endAt: null, stopOnFailure: false },
+    }, 'admin-carol')
+    const uncT1 = '2026-12-15T15:00:00.000Z'
+    const uncKey1 = `cloud-sched-manual:${ruleUnc.scheduleRuleId}:${uncT1}`
+    nextSendOutcomeByKey.set(uncKey1, { kind: 'uncertain', error: 'Upstream timeout after write' })
+    const uncOcc1 = await stack1.cloudSched.triggerNow(ruleUnc.scheduleRuleId, uncT1)
+    expect(uncOcc1.deliveryStatus).toBe('uncertain')
+    expect(stack1.cloudSched.getSchedule(ruleUnc.scheduleRuleId)?.schedule).toMatchObject({
+      state: 'active',
+      runCount: 0,
+    })
+
+    // While T1 is uncertain, a distinct T2 MUST be suppressed without completing the rule.
+    const uncSuppressedBeforeRestart = await stack1.cloudSched.triggerNow(ruleUnc.scheduleRuleId, '2026-12-15T16:00:00.000Z')
+    expect(uncSuppressedBeforeRestart.deliveryStatus).toBe('suppressed')
+    expect(stack1.cloudSched.getSchedule(ruleUnc.scheduleRuleId)?.schedule.state).toBe('active')
+    expect(sendCountsByRule.get(ruleUnc.scheduleRuleId)).toBe(1)
+
+    // Seed a pre-send crashed completed+pending row before restart -> reconcileStartup MUST suppress it
+    // instead of sending a 2nd time while T1 is still uncertain!
+    const preCrashKey = `cloud-sched-manual:${ruleUnc.scheduleRuleId}:2026-12-15T16:30:00.000Z`
+    await stack1.domain.table('occurrences').put(preCrashKey, {
+      ...uncOcc1,
+      occurrenceKey: preCrashKey,
+      occurrenceAt: '2026-12-15T16:30:00.000Z',
+      deliveryKey: `${uncOcc1.deliveryKey}:precrash`,
+      executionStatus: 'completed',
+      deliveryStatus: 'pending',
+      sendStartedAt: null,
+      sentMessageId: null,
+      reason: null,
+    })
+
+    await stack1.shutdown()
+    const stack2 = await openLimitStack()
+    expect(sendCountsByRule.get(ruleUnc.scheduleRuleId)).toBe(1)
+    expect(stack2.cloudSched.listOccurrences({ scheduleRuleId: ruleUnc.scheduleRuleId })
+      .find(o => o.occurrenceKey === preCrashKey)?.deliveryStatus).toBe('suppressed')
+
+    // After restart, distinct T3 is STILL suppressed while T1 remains uncertain.
+    const uncSuppressedAfterRestart = await stack2.cloudSched.triggerNow(ruleUnc.scheduleRuleId, '2026-12-15T17:00:00.000Z')
+    expect(uncSuppressedAfterRestart.deliveryStatus).toBe('suppressed')
+    expect(sendCountsByRule.get(ruleUnc.scheduleRuleId)).toBe(1)
+
+    // Reconciling T1 as mark_failed (stopOnFailure=false) frees the maxRuns=1 slot cleanly!
+    const markedFailed = await stack2.cloudSched.reconcileOccurrence({
+      occurrenceKey: uncKey1,
+      action: 'mark_failed',
+      note: 'Confirmed not received by recipient',
+    }, 'admin-carol')
+    expect(markedFailed.occurrence.deliveryStatus).toBe('failed')
+    expect(markedFailed.schedule).toMatchObject({ state: 'active', runCount: 0 })
+
+    // Now a fresh T4 succeeds, delivers once, and completes the rule!
+    const uncRecovered = await stack2.cloudSched.triggerNow(ruleUnc.scheduleRuleId, '2026-12-15T18:00:00.000Z')
+    expect(uncRecovered.deliveryStatus).toBe('sent')
+    expect(sendCountsByRule.get(ruleUnc.scheduleRuleId)).toBe(2)
+    expect(stack2.cloudSched.getSchedule(ruleUnc.scheduleRuleId)?.schedule).toMatchObject({
+      state: 'completed',
+      runCount: 1,
+    })
+
+    // 5. Concurrent confirm_delivered reconciliations on one uncertain occurrence serialize cleanly:
+    //    exactly one succeeds (runCount=1, completed) and the second gets 409 INVALID_RECONCILIATION_STATE.
+    const ruleConcRec = await stack2.cloudSched.createSchedule({
+      projectCode: 'proj-qinghe',
+      title: 'Concurrent reconcile serialization',
+      prompt: 'Reconcile once',
+      timing: { kind: 'every', every_seconds: 3600 },
+      clientTimeZone: 'UTC',
+      recipient,
+      stopCondition: { maxRuns: 2, endAt: null, stopOnFailure: false },
+    }, 'admin-carol')
+    const recAt = '2026-12-15T19:00:00.000Z'
+    const recKey = `cloud-sched-manual:${ruleConcRec.scheduleRuleId}:${recAt}`
+    nextSendOutcomeByKey.set(recKey, { kind: 'uncertain', error: 'Socket closed during write' })
+    const recUnc = await stack2.cloudSched.triggerNow(ruleConcRec.scheduleRuleId, recAt)
+    expect(recUnc.deliveryStatus).toBe('uncertain')
+
+    const [recA, recB] = await Promise.allSettled([
+      stack2.cloudSched.reconcileOccurrence({ occurrenceKey: recKey, action: 'confirm_delivered' }, 'admin-carol'),
+      stack2.cloudSched.reconcileOccurrence({ occurrenceKey: recKey, action: 'confirm_delivered' }, 'admin-carol'),
+    ])
+    const fulfilled = [recA, recB].filter(r => r.status === 'fulfilled')
+    const rejected = [recA, recB].filter(r => r.status === 'rejected')
+    expect(fulfilled).toHaveLength(1)
+    expect(rejected).toHaveLength(1)
+    expect((rejected[0] as PromiseRejectedResult).reason).toMatchObject({
+      name: CloudScheduleError.name,
+      code: 'INVALID_RECONCILIATION_STATE',
+      statusCode: 409,
+    })
+    expect(stack2.cloudSched.getSchedule(ruleConcRec.scheduleRuleId)?.schedule.runCount).toBe(1)
+
+    // 6. Definite send failure (stopOnFailure=false) frees reserved maxRuns=1 capacity after suppressing
+    //    an overlapping distinct trigger, allowing a subsequent occurrence to succeed once and complete.
+    const ruleDefFail = await stack2.cloudSched.createSchedule({
+      projectCode: 'proj-qinghe',
+      title: 'RunLimit maxRuns=1 definite_failure release',
+      prompt: 'Release slot on definite failure',
+      timing: { kind: 'every', every_seconds: 3600 },
+      clientTimeZone: 'UTC',
+      recipient,
+      stopCondition: { maxRuns: 1, endAt: null, stopOnFailure: false },
+    }, 'admin-carol')
+    const dfT1 = '2026-12-15T20:00:00.000Z'
+    const dfKey1 = `cloud-sched-manual:${ruleDefFail.scheduleRuleId}:${dfT1}`
+    const dfHold = armSendHold(dfKey1)
+    nextSendOutcomeByKey.set(dfKey1, { kind: 'definite_failure', error: 'HTTP 400 invalid recipient format' })
+    const dfP1 = stack2.cloudSched.triggerNow(ruleDefFail.scheduleRuleId, dfT1)
+    await dfHold.entered
+
+    const dfOverlap = await stack2.cloudSched.triggerNow(ruleDefFail.scheduleRuleId, '2026-12-15T20:30:00.000Z')
+    expect(dfOverlap.deliveryStatus).toBe('suppressed')
+    expect(sendCountsByRule.get(ruleDefFail.scheduleRuleId)).toBe(1)
+
+    dfHold.release()
+    const dfRes1 = await dfP1
+    expect(dfRes1.deliveryStatus).toBe('failed')
+    expect(stack2.cloudSched.getSchedule(ruleDefFail.scheduleRuleId)?.schedule).toMatchObject({
+      state: 'active',
+      runCount: 0,
+      consecutiveFailures: 1,
+    })
+
+    const dfFollowup = await stack2.cloudSched.triggerNow(ruleDefFail.scheduleRuleId, '2026-12-15T21:00:00.000Z')
+    expect(dfFollowup.deliveryStatus).toBe('sent')
+    expect(sendCountsByRule.get(ruleDefFail.scheduleRuleId)).toBe(2)
+    expect(stack2.cloudSched.getSchedule(ruleDefFail.scheduleRuleId)?.schedule).toMatchObject({
+      state: 'completed',
+      runCount: 1,
+      consecutiveFailures: 0,
+    })
+
+    // 7. Timer-driven handleOccurrence (manual=false) on maxRuns=1 held in send suppresses overlapping
+    //    explicit trigger and returns nextStatus='ended' cleanly without re-entrant deadlock.
+    const ruleTimerHold = await stack2.cloudSched.createSchedule({
+      projectCode: 'proj-qinghe',
+      title: 'RunLimit maxRuns=1 timer-held overlap',
+      prompt: 'Timer send held while explicit arrives',
+      timing: { kind: 'every', every_seconds: 3600 },
+      clientTimeZone: 'UTC',
+      recipient,
+      stopCondition: { maxRuns: 1, endAt: null, stopOnFailure: false },
+    }, 'admin-carol')
+    const timerTaskView = await stack2.scheduleSvc.view({ id: ScheduleId(ruleTimerHold.scheduleServiceId!) })
+    expect('id' in timerTaskView && !('code' in timerTaskView)).toBe(true)
+    const timerAt = '2026-12-15T22:00:00.000Z'
+    const timerKey = `cloud-sched:${ruleTimerHold.scheduleRuleId}:${timerAt}`
+    const timerHold = armSendHold(timerKey)
+    const timerDispatchPromise = stack2.cloudSched.handleOccurrence({
+      scheduleId: ScheduleId(ruleTimerHold.scheduleServiceId!),
+      dispatcherId: 'im-feishu-cloud-schedule',
+      record: timerTaskView as never,
+      occurrenceAt: timerAt,
+      manual: false,
+    })
+    await timerHold.entered
+
+    const explicitDuringTimer = await stack2.cloudSched.triggerNow(ruleTimerHold.scheduleRuleId, '2026-12-15T22:05:00.000Z')
+    expect(explicitDuringTimer.deliveryStatus).toBe('suppressed')
+    expect(sendCountsByRule.get(ruleTimerHold.scheduleRuleId)).toBe(1)
+
+    timerHold.release()
+    const timerDispatchRes = await timerDispatchPromise
+    expect(timerDispatchRes).toMatchObject({ outcome: 'delivered', nextStatus: 'ended' })
+    expect(sendCountsByRule.get(ruleTimerHold.scheduleRuleId)).toBe(1)
+    expect(stack2.cloudSched.getSchedule(ruleTimerHold.scheduleRuleId)?.schedule).toMatchObject({
+      state: 'completed',
+      runCount: 1,
+    })
+
+    await stack2.shutdown()
   })
 })
 
