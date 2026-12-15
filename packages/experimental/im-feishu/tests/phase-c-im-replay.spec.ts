@@ -877,5 +877,17 @@ export function apply(ctx, config) {
     expect(wfReadiness.activeTarget.dispatchKind).toBe('flow')
     expect(wfReadiness.activeTarget.workflowId).toBe('qinghe-application-checklist')
     expect(wfReadiness.activeTarget.workflowVersion).toBe('1.0.0')
+
+    // 8. Final REAL daemon restart after clarification resume, scheduled runs, and v4 workflow:
+    //    confirms every persisted receipt in im_tenant_receipt validates cleanly on SQLite reopen.
+    await boot2.ipc.close()
+    await stopResident()
+    const boot3 = await startResident()
+    cleanups.push(() => boot3.ipc.close().catch(() => undefined))
+    const postRestartReadiness = await boot3.adminClient.getOrgPhaseCReadiness(alice.token)
+    expect(postRestartReadiness.activeTarget.dispatchKind).toBe('flow')
+    expect(postRestartReadiness.scheduling.qualified).toBe(true)
+    const persistedSchedules = await boot3.adminClient.listOrgSchedules(alice.token)
+    expect(persistedSchedules.schedules.length).toBeGreaterThanOrEqual(1)
   }, 120_000)
 })

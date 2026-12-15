@@ -751,10 +751,11 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
       }
       const runId = deterministicPublishedFlowRunId(input.occurrenceKey)
       const runOutDir = join(draftPath, 'flow-runs', runId)
+      const scheduledRequestId = deterministicPublishedRequestUuid('cloud-schedule', input.occurrenceKey)
       const receipt = await this.receiptStorage.recordAdmitting({
         deliveryKey: input.deliveryKey,
         sessionId: agent.session.id,
-        requestId: input.occurrenceKey,
+        requestId: scheduledRequestId,
         operatorId,
         executionMode: 'checklist_flow',
       })
@@ -789,11 +790,12 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
         replyText: outcome.finalMarkdown,
       }
     }
+    const scheduledRequestId = deterministicPublishedRequestUuid('cloud-schedule', input.occurrenceKey)
     const syntheticRequest: SubmitDeliveryRequest = {
-      id: input.occurrenceKey,
+      id: scheduledRequestId,
       type: 'submit_delivery',
       deliveryKey: input.deliveryKey,
-      requestId: input.occurrenceKey,
+      requestId: scheduledRequestId,
       operatorId,
       sessionId: agent.session.id,
       prompt: input.schedule.prompt,
@@ -813,7 +815,7 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
     const receipt = await this.receiptStorage.recordAdmitting({
       deliveryKey: input.deliveryKey,
       sessionId: agent.session.id,
-      requestId: input.occurrenceKey,
+      requestId: scheduledRequestId,
       operatorId,
     })
     this.activeAgents.set(input.deliveryKey, agent)
@@ -921,7 +923,7 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
     }
     const matchingPersonKey = input.personKeys?.find(key => key === existing.askerPersonKey)
     const answerDeliveryKey = `org-clarify:${existing.clarificationId}:${input.memberId}`
-    const resumedRequestId = `org-clarify-req:${existing.clarificationId}`
+    const resumedRequestId = deterministicPublishedRequestUuid('cloud-clarify', existing.clarificationId)
     const accepted = await this.cloudClarificationStore.acceptAnswer({
       clarificationId: input.clarificationId,
       answerText: input.answerText,
@@ -6017,6 +6019,17 @@ function sanitizePublishedSlug(raw: string): string {
 function deterministicPublishedDraftPath(publishRoot: string, revisionId: string, requestId: string): string {
   const hash = createHash('sha256').update(`${revisionId}\0${requestId}`).digest('hex').slice(0, 16)
   return join(publishRoot, 'cloud-drafts', `${sanitizePublishedSlug(revisionId)}-${hash}`)
+}
+
+function deterministicPublishedRequestUuid(scope: string, key: string): string {
+  const hex = createHash('sha256').update(`${scope}\0${key}`).digest('hex')
+  return [
+    hex.slice(0, 8),
+    hex.slice(8, 12),
+    `5${hex.slice(13, 16)}`,
+    `8${hex.slice(17, 20)}`,
+    hex.slice(20, 32),
+  ].join('-')
 }
 
 function deterministicPublishedSessionId(revisionId: string, deliveryKey: string): SessionId {
