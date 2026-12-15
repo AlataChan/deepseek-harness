@@ -1000,7 +1000,7 @@ export function resolveEffectiveSeatCapabilities(
   const effectiveWebCapabilities: OptionalWebCapability[] = []
 
   if (
-    input.manifestVersion === CLOUD_RELEASE_MANIFEST_V3
+    input.manifestVersion >= CLOUD_RELEASE_MANIFEST_V3
     && input.sourceKind === 'employee'
     && input.role === 'private'
     && input.seat.webGrants !== undefined

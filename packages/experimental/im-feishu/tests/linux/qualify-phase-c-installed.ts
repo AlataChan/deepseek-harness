@@ -603,7 +603,7 @@ async function waitFor(fn, label, timeoutMs = 25_000) {
 const caCertPem = await readFile('/var/lib/dsh-im/a/state/admin-cert.pem', 'utf8');
 const certSha256 = createHash('sha256').update(new X509Certificate(caCertPem).raw).digest('hex');
 const client = new RemoteResidentAdminClient({ endpointUrl: 'https://127.0.0.1:8444', caCertPem, serverCertSha256: certSha256 });
-const control = new AdminControlIpcClient('/run/dsh-im/a/admin-control.sock', 'tenant-a');
+const control = new AdminControlIpcClient('/run/dsh-im-admin/a/control.sock', 'tenant-a', 10_000);
 
 // Enroll Admin C
 const adminKp = generateDeviceKeyPair();
@@ -631,14 +631,17 @@ if (readiness.channels.dingtalk.attachmentsStatus !== 'pending_qualification' ||
 let evSeq = 0;
 const makeFeishuMsg = (chatId, senderOpenId, text) => {
   evSeq += 1;
+  const now = String(Date.now());
   return {
     channel: 'feishu',
     eventType: 'im.message.receive_v1',
     payload: {
       event_id: 'ev_inst_c_' + evSeq,
+      create_time: now,
+      app_id: FEISHU_APP,
       tenant_key: FEISHU_TENANT,
-      sender: { sender_id: { open_id: senderOpenId }, tenant_key: FEISHU_TENANT },
-      message: { message_id: 'om_in_c_' + evSeq, chat_id: chatId, chat_type: 'p2p', message_type: 'text', create_time: String(Date.now()), content: JSON.stringify({ text }) },
+      sender: { sender_id: { open_id: senderOpenId }, sender_type: 'user', tenant_key: FEISHU_TENANT },
+      message: { message_id: 'om_in_c_' + evSeq, chat_id: chatId, chat_type: 'p2p', message_type: 'text', create_time: now, content: JSON.stringify({ text }) },
     },
   };
 };
@@ -1020,6 +1023,16 @@ const cliAns = await runInstalledCli(['clarification-answer', '--clarification-i
 if (!cliAns.ok || cliAns.taskId !== st.clarificationTaskId || cliAns.sessionId !== st.clarificationSessionId || !String(cliAns.resultText).includes('INST_CLAR_RESUMED_OK')) {
   throw new Error('Installed CLI clarification-answer failed: ' + JSON.stringify(cliAns));
 }
+let cliRoleRestricted = false;
+try {
+  await runInstalledCli(['schedule-stop', '--schedule-rule-id', st.stoppedScheduleRuleId]);
+} catch (err) {
+  const e = err;
+  if (e && e.code === 3 && String(e.stderr ?? '').includes('CLI_ROLE_RESTRICTED')) {
+    cliRoleRestricted = true;
+  }
+}
+if (!cliRoleRestricted) throw new Error('Installed CLI did not reject privileged schedule-stop with exit 3 CLI_ROLE_RESTRICTED');
 
 // 5) Versioned v4 declarative workflow (qinghe-application-checklist@1.0.0) live activation & execution!
 const caps = (await client.probeCapabilities()).capabilities;
@@ -1050,13 +1063,14 @@ await client.decidePublicationRequest(st.adminSessionToken, {
   expectedAudienceDigest: subWf.request.requestedAudienceDigest,
   expectedAudienceScope: 'narrow', autoActivate: true, enableIngress: true,
 });
+const wfNow = String(Date.now());
 await injectEvent({
   channel: 'feishu',
   eventType: 'im.message.receive_v1',
   payload: {
-    event_id: 'ev_inst_wf_v4_1', tenant_key: FEISHU_TENANT,
-    sender: { sender_id: { open_id: ALICE.value }, tenant_key: FEISHU_TENANT },
-    message: { message_id: 'om_in_wf_v4_1', chat_id: 'oc_dm_alice', chat_type: 'p2p', message_type: 'text', create_time: String(Date.now()), content: JSON.stringify({ text: 'INST-WORKFLOW-V4 run Qinghe checklist' }) },
+    event_id: 'ev_inst_wf_v4_1', create_time: wfNow, app_id: FEISHU_APP, tenant_key: FEISHU_TENANT,
+    sender: { sender_id: { open_id: ALICE.value }, sender_type: 'user', tenant_key: FEISHU_TENANT },
+    message: { message_id: 'om_in_wf_v4_1', chat_id: 'oc_dm_alice', chat_type: 'p2p', message_type: 'text', create_time: wfNow, content: JSON.stringify({ text: 'INST-WORKFLOW-V4 run Qinghe checklist' }) },
   },
 });
 await waitFor(async () => (await readJsonl(FEISHU_LOG)).find(e => e.text.includes('INST_WF_V4_VERIFIED')), 'v4 workflow verified reply');

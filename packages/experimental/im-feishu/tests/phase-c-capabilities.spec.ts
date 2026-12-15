@@ -48,6 +48,9 @@ import {
   CloudDingTalkError,
   CloudDingTalkStore,
   CloudScheduleService,
+  IngressDeploymentRouteStore,
+  IngressService,
+  IngressStorage,
   RemoteResidentAdminClient,
   ResidentAdminTlsServer,
   SUPPORTED_CLOUD_WORKFLOWS,
@@ -60,18 +63,25 @@ import {
   createLinuxCapabilityInventory,
   deriveCloudReleaseFromLocalAuthoring,
   dingTalkPersonKey,
+  encodeIngressDeliveryKey,
+  encodeOperatorBindingKey,
   extractDingTalkGroupChallengeCode,
   extractDingTalkParticipantChallengeCode,
   generateDeviceKeyPair,
+  ingressDomainSpec,
+  ingressDeploymentRouteDomainSpec,
   initAdminRegister,
   isPersonalRecallRequest,
   isPublishedTopicReset,
+  parseIngressDeliveryKey,
   personKey,
   signDeviceProof,
   type CloudPhaseCReadinessSnapshot,
   type CloudScheduleOutboundOutcome,
+  type IngressDeliveryRecord,
   type VerifiedPerson,
 } from '../src/index.ts'
+import type { TenantDeliveryClient } from '../src/ingress.ts'
 
 const execFile = promisify(execFileCb)
 const REPO_ROOT = fileURLToPath(new URL('../../../../', import.meta.url))
@@ -1352,5 +1362,208 @@ describe('Phase C manifest derivation for standing teams and v4 workflows', () =
       expect(derivedWorkflow.manifest.dispatchTarget.workflowId).toBe('qinghe-application-checklist')
       expect(derivedWorkflow.manifest.dispatchTarget.workflowVersion).toBe('1.0.0')
     }
+  })
+
+  it('enforces canonical DingTalk group delivery keys, bot mention intake, group_reply delivery, and non-expansion on IngressService', async () => {
+    // 1. Canonical 7-field DingTalk group key round-trip vs preserved 6-field DM key.
+    const dmKey = encodeIngressDeliveryKey({
+      provider: 'dingtalk',
+      appId: 'ding-app-1',
+      tenantId: 'corp-1',
+      chatId: 'cid-dm-alice',
+      senderId: '$:LWCP:alice',
+      eventId: 'ev-dm-1',
+    })
+    expect(JSON.parse(dmKey)).toHaveLength(6)
+    expect(parseIngressDeliveryKey(dmKey).chatType).toBeUndefined()
+
+    const grpKey = encodeIngressDeliveryKey({
+      provider: 'dingtalk',
+      appId: 'ding-app-1',
+      tenantId: 'corp-1',
+      chatId: 'cid-grp-1',
+      senderId: '$:LWCP:alice',
+      eventId: 'ev-grp-1',
+      chatType: 'group',
+    })
+    expect(JSON.parse(grpKey)).toHaveLength(7)
+    const parsedGrp = parseIngressDeliveryKey(grpKey)
+    expect(parsedGrp.chatType).toBe('group')
+    expect(encodeIngressDeliveryKey(parsedGrp)).toBe(grpKey)
+
+    // 2. End-to-end IngressService DingTalk group path.
+    const dir = await mkdtemp(join(tmpdir(), 'dsh-phase-c-dt-ingress-'))
+    cleanups.push(() => rm(dir, { recursive: true, force: true }))
+    const { domains } = await createSqliteStorage(join(dir, 'ingress.sqlite'))
+    const ingressStorage = new IngressStorage(await domains.open(ingressDomainSpec))
+    const routeStore = new IngressDeploymentRouteStore(await domains.open(ingressDeploymentRouteDomainSpec))
+    await routeStore.ensureTenantSeed({ tenantId: 'tenant-a', revisionId: 'rev-1', ingressEnabled: true })
+    await routeStore.syncDingTalkGroupRoute({
+      tenantId: 'tenant-a',
+      action: 'activate',
+      routeId: 'dt-grp-route-1',
+      clientId: 'ding-app-1',
+      corpId: 'corp-1',
+      conversationId: 'cid-grp-1',
+      projectCode: 'proj-qinghe',
+      recipientPolicy: 'group_reply',
+      groupReadable: false,
+    })
+
+    const sentReplies: IngressDeliveryRecord[] = []
+    let feishuAudienceCalls = 0
+    const submittedKeys: string[] = []
+    const stubClient: TenantDeliveryClient = {
+      submitDelivery: async (req) => {
+        submittedKeys.push(req.deliveryKey)
+        return {
+          id: '1',
+          type: 'submit_delivery_ack',
+          deliveryKey: req.deliveryKey,
+          requestId: req.requestId,
+          sessionId: 'sess-dt-grp-1',
+          status: 'admitted',
+        }
+      },
+      getDelivery: async deliveryKey => ({
+        id: '2',
+        type: 'get_delivery_ack',
+        deliveryKey,
+        reconciliation: {
+          state: 'completed',
+          requestId: 'req-1',
+          sessionId: 'sess-dt-grp-1',
+          resultText: 'DINGTALK_GROUP_REPLY_CONFIRMED',
+        },
+      }),
+      authorizeResult: async req => ({
+        id: '3',
+        type: 'authorize_result_ack',
+        deliveryKey: req.deliveryKey,
+        decision: 'allow',
+        reason: null,
+        destinationChatId: 'cid-grp-1',
+        destinationKind: 'group_reply',
+      }),
+      cancelDelivery: async deliveryKey => ({
+        id: '4',
+        type: 'cancel_delivery_ack',
+        deliveryKey,
+        status: 'cancelled',
+      }),
+      settleResult: async req => ({
+        id: '5',
+        type: 'settle_result_ack',
+        deliveryKey: req.deliveryKey,
+        status: 'sent',
+      }),
+    }
+
+    const ingress = new IngressService(
+      {
+        maxStoredDeliveries: 64,
+        maxPendingAdmissions: 16,
+        maxPromptBytes: 8192,
+        maxReplyBytes: 8192,
+        maxEventAgeMs: 300_000,
+        maxFutureSkewMs: 60_000,
+        maxOutboxAttempts: 3,
+      },
+      ingressStorage,
+      { getClient: async () => stubClient },
+      {
+        sendReply: async (record) => {
+          sentReplies.push(record)
+          return { messageId: null }
+        },
+      },
+      undefined,
+      {
+        fetchGroupMembers: async () => {
+          feishuAudienceCalls += 1
+          return { complete: true, members: [], observedAt: new Date().toISOString() }
+        },
+      },
+    )
+    cleanups.push(() => ingress.close())
+    ingress.attachDeploymentRouteStore(routeStore, { 'tenant-a': 'op-a' })
+
+    // Verified Alice DM binding exists; Dave has NO binding.
+    await ingress.activatePairedBinding({
+      bindingKey: encodeOperatorBindingKey('dingtalk', 'ding-app-1', 'corp-1', 'cid-dm-alice', '$:LWCP:alice'),
+      operatorId: 'op-a',
+      targetTenantId: 'tenant-a',
+      provider: 'dingtalk',
+      appId: 'ding-app-1',
+      tenantId: 'corp-1',
+      chatId: 'cid-dm-alice',
+      senderId: '$:LWCP:alice',
+      verifiedChatType: 'p2p',
+      authorizedAt: new Date().toISOString(),
+      revokedAt: null,
+    })
+
+    const now = Date.now()
+    // Unverified Dave in bound DingTalk group MUST be rejected (zero implicit permission expansion).
+    await expect(ingress.handleIncomingMessage({
+      provider: 'dingtalk',
+      appId: 'ding-app-1',
+      tenantId: 'corp-1',
+      chatId: 'cid-grp-1',
+      chatType: 'group',
+      senderId: '$:LWCP:dave_unverified',
+      eventId: 'ev-dt-grp-dave',
+      messageId: 'msg-dt-grp-dave',
+      text: 'intruder prompt',
+      createTime: now,
+      isInAtList: true,
+      chatbotUserId: '$:LWCP:bot',
+      atUserIds: ['$:LWCP:bot'],
+      replyRoute: { kind: 'dingtalk-session-webhook', url: 'https://oapi.dingtalk.com/robot/sendBySession?session=dave', expiresAt: now + 60_000 },
+    })).rejects.toThrow(/No active operator binding/)
+
+    // Verified Alice WITHOUT bot mention in group is ignored (marked failed, never submitted).
+    await ingress.handleIncomingMessage({
+      provider: 'dingtalk',
+      appId: 'ding-app-1',
+      tenantId: 'corp-1',
+      chatId: 'cid-grp-1',
+      chatType: 'group',
+      senderId: '$:LWCP:alice',
+      eventId: 'ev-dt-grp-unmentioned',
+      messageId: 'msg-dt-grp-unmentioned',
+      text: 'casual chatter without mention',
+      createTime: now,
+      isInAtList: false,
+      chatbotUserId: '$:LWCP:bot',
+      atUserIds: [],
+      replyRoute: { kind: 'dingtalk-session-webhook', url: 'https://oapi.dingtalk.com/robot/sendBySession?session=chatter', expiresAt: now + 60_000 },
+    })
+
+    // Verified Alice WITH bot mention is admitted, dispatched without Feishu audience lookup, and replied via group_reply!
+    const admitted = await ingress.handleIncomingMessage({
+      provider: 'dingtalk',
+      appId: 'ding-app-1',
+      tenantId: 'corp-1',
+      chatId: 'cid-grp-1',
+      chatType: 'group',
+      senderId: '$:LWCP:alice',
+      eventId: 'ev-dt-grp-alice',
+      messageId: 'msg-dt-grp-alice',
+      text: 'verified group query',
+      createTime: now,
+      isInAtList: true,
+      chatbotUserId: '$:LWCP:bot',
+      atUserIds: ['$:LWCP:bot'],
+      replyRoute: { kind: 'dingtalk-session-webhook', url: 'https://oapi.dingtalk.com/robot/sendBySession?session=alice-grp', expiresAt: now + 60_000 },
+    })
+    expect(parseIngressDeliveryKey(admitted.deliveryKey).chatType).toBe('group')
+
+    await ingress.dispatchPending()
+    expect(submittedKeys).toEqual([admitted.deliveryKey])
+    expect(feishuAudienceCalls).toBe(0)
+    expect(sentReplies).toHaveLength(1)
+    expect(sentReplies[0]?.outboxDestinationChatId).toBe('cid-grp-1')
+    expect(sentReplies[0]?.outboxReplyText).toBe('DINGTALK_GROUP_REPLY_CONFIRMED')
   })
 })

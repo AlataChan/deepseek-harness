@@ -386,9 +386,12 @@ export class IngressService implements IngressDurableAcceptor {
       provider: event.provider, appId: event.appId, tenantId: event.tenantId,
       chatId: event.chatId, senderId: event.senderId, eventId: event.eventId,
       // Prefer the full id set. Passing the binding family as well would collapse the key to one id.
+      // Preserve legacy six-field DingTalk DM keys while tagging group messages with explicit chatType.
       ...(event.senderIds !== undefined
         ? { senderIds: event.senderIds, chatType: event.chatType }
-        : event.senderFamily === undefined ? {} : { senderFamily: event.senderFamily, chatType: event.chatType }),
+        : event.senderFamily !== undefined
+          ? { senderFamily: event.senderFamily, chatType: event.chatType }
+          : event.chatType === 'group' ? { chatType: 'group' as const } : {}),
     })
     const pending = this.admissions.get(key)
     if (pending) return pending.then(() => this.accept(event))
@@ -453,7 +456,19 @@ export class IngressService implements IngressDurableAcceptor {
       const existing = this.ingressStorage.getDelivery(key)
       if (!existing && this.ingressStorage.listDeliveries().length >= this.config.maxStoredDeliveries) throw new Error('Ingress retained delivery limit reached')
       const activeGroupRoute = event.chatType === 'group' ? this.resolveGroupRouteForMessage(event) : undefined
-      const groupDecision = event.chatType === 'p2p' ? 'private' : groupIntakeDecision(event, activeGroupRoute)
+      const dingTalkBotMentioned = event.isInAtList === true
+        || (event.chatbotUserId !== undefined && (event.atUserIds ?? []).includes(event.chatbotUserId))
+      const groupDecision = event.chatType === 'p2p'
+        ? 'private'
+        : event.provider === 'dingtalk'
+          ? (activeGroupRoute !== undefined
+            && event.appId === activeGroupRoute.appId
+            && event.tenantId === activeGroupRoute.tenantId
+            && event.chatId === activeGroupRoute.chatId
+            && dingTalkBotMentioned
+            ? 'admit'
+            : 'ignore')
+          : groupIntakeDecision(event, activeGroupRoute)
       const prompt = groupDecision === 'admit' && activeGroupRoute
         ? stripBoundBotMention(event.text, event.mentions, activeGroupRoute.botOpenId)
         : event.text
@@ -565,7 +580,9 @@ export class IngressService implements IngressDurableAcceptor {
                 await this.ingressStorage.updateDeliveryStatus(record.deliveryKey, 'in_flight')
                 await this.issueStage3Command(record, client)
               } else {
-                const groupAudience = isGroupDelivery ? await this.fetchGroupAudience(activeGroupForRecord) : undefined
+                const groupAudience = isGroupDelivery && parsedIdentity.provider === 'feishu'
+                  ? await this.fetchGroupAudience(activeGroupForRecord)
+                  : undefined
                 const requesterDmChatId = isGroupDelivery
                   ? this.activeRequesterDmChatFor(parsedIdentity, record.targetTenantId)
                   : undefined
@@ -600,7 +617,9 @@ export class IngressService implements IngressDurableAcceptor {
                 || outcome.state === 'not_found' && currentRecord.sessionId === null && currentRecord.publishedConversation !== undefined
               if (maySubmit && command === undefined
                 && !blocked.has(conversation) && !occupiedTenants.has(record.targetTenantId)) {
-                const groupAudience = isGroupDelivery ? await this.fetchGroupAudience(activeGroupForRecord) : undefined
+                const groupAudience = isGroupDelivery && parsedIdentity.provider === 'feishu'
+                  ? await this.fetchGroupAudience(activeGroupForRecord)
+                  : undefined
                 const requesterDmChatId = isGroupDelivery
                   ? this.activeRequesterDmChatFor(parsedIdentity, record.targetTenantId)
                   : undefined
@@ -824,7 +843,9 @@ export class IngressService implements IngressDurableAcceptor {
       return
     }
     const activeGroupForNotice = this.resolveGroupRouteForIdentity(parsedIdentity, record.targetTenantId, record.deliveryKey)
-    const groupAudience = activeGroupForNotice !== undefined ? await this.fetchGroupAudience(activeGroupForNotice) : undefined
+    const groupAudience = activeGroupForNotice !== undefined && parsedIdentity.provider === 'feishu'
+      ? await this.fetchGroupAudience(activeGroupForNotice)
+      : undefined
     const decision = await client.authorizeResult?.({
       deliveryKey: record.deliveryKey,
       sessionId: record.sessionId,
@@ -891,7 +912,9 @@ export class IngressService implements IngressDurableAcceptor {
     const parsedIdentity = parseIngressDeliveryKey(record.deliveryKey)
     const activeGroupForReply = this.resolveGroupRouteForIdentity(parsedIdentity, record.targetTenantId, record.deliveryKey)
     const isGroupDelivery = parsedIdentity.chatType === 'group' && activeGroupForReply !== undefined
-    const groupAudience = isGroupDelivery ? await this.fetchGroupAudience(activeGroupForReply) : undefined
+    const groupAudience = isGroupDelivery && parsedIdentity.provider === 'feishu'
+      ? await this.fetchGroupAudience(activeGroupForReply)
+      : undefined
     const conversation = record.publishedConversation
     if (conversation?.groupAudienceDigest !== undefined && groupAudienceDigest(groupAudience) !== conversation.groupAudienceDigest) {
       await this.ingressStorage.closeOutbox(record.deliveryKey, 'Group membership changed during the conversation turn', false)
@@ -969,8 +992,11 @@ export class IngressService implements IngressDurableAcceptor {
       }
       resolvedDestinationChatId = decisionDestinationChatId
     } else if (destinationKind === 'group_notice' || destinationKind === 'group_reply') {
-      if (parsedIdentity.provider !== 'feishu' || parsedIdentity.chatType !== 'group' || decisionDestinationChatId !== parsedIdentity.chatId) {
-        await this.ingressStorage.closeOutbox(record.deliveryKey, 'Invalid Feishu group destination', false)
+      const validProvider = destinationKind === 'group_reply'
+        ? (parsedIdentity.provider === 'feishu' || parsedIdentity.provider === 'dingtalk')
+        : parsedIdentity.provider === 'feishu'
+      if (!validProvider || parsedIdentity.chatType !== 'group' || decisionDestinationChatId !== parsedIdentity.chatId) {
+        await this.ingressStorage.closeOutbox(record.deliveryKey, 'Invalid group destination', false)
         return
       }
       resolvedDestinationChatId = parsedIdentity.chatId
@@ -986,10 +1012,22 @@ export class IngressService implements IngressDurableAcceptor {
           return undefined
         }
         if (destinationKind === 'group_reply') {
-          const route = this.deploymentRouteStore?.findActiveGroupRoute(parsedIdentity.appId, parsedIdentity.chatId)
-          if (route?.recipientPolicy !== 'group_reply' || route.tenantId !== current.targetTenantId) {
-            await this.ingressStorage.closeOutbox(record.deliveryKey, 'Direct group reply policy is no longer active', false)
-            return undefined
+          if (parsedIdentity.provider === 'dingtalk') {
+            const dtRoute = this.deploymentRouteStore?.findActiveDingTalkGroupRoute(
+              parsedIdentity.appId,
+              parsedIdentity.tenantId,
+              parsedIdentity.chatId,
+            )
+            if (dtRoute?.recipientPolicy !== 'group_reply' || dtRoute.tenantId !== current.targetTenantId) {
+              await this.ingressStorage.closeOutbox(record.deliveryKey, 'Direct DingTalk group reply policy is no longer active', false)
+              return undefined
+            }
+          } else {
+            const route = this.deploymentRouteStore?.findActiveGroupRoute(parsedIdentity.appId, parsedIdentity.chatId)
+            if (route?.recipientPolicy !== 'group_reply' || route.tenantId !== current.targetTenantId) {
+              await this.ingressStorage.closeOutbox(record.deliveryKey, 'Direct group reply policy is no longer active', false)
+              return undefined
+            }
           }
         }
         if (destinationKind === 'requester_dm') {
