@@ -684,6 +684,28 @@ export class IngressStorage {
   }
 
   /**
+   * Clear a pre-admission published conversation pin when a delivery was refused before reaching
+   * the tenant runtime (for example on a pre-handshake second-writer refusal) and still has
+   * `status === 'received'` with no bound session.
+   *
+   * @param deliveryKey - Delivery key whose pre-handshake conversation pin should be cleared.
+   * @returns Resolution once the delivery record is updated or left unchanged if already admitted.
+   */
+  async clearPublishedConversation(deliveryKey: string): Promise<void> {
+    const existing = this.deliveriesTable.get(deliveryKey)
+    if (!existing || existing.status !== 'received' || existing.sessionId !== null || existing.publishedConversation === undefined) {
+      return
+    }
+    await this.deliveriesTable.update(deliveryKey, (current) => {
+      if (current.status !== 'received' || current.sessionId !== null || current.publishedConversation === undefined) {
+        return current
+      }
+      const { publishedConversation: _removed, ...rest } = current
+      return rest
+    })
+  }
+
+  /**
    * Record one local attempt to copy a confirmed platform message id.
    * A pending result leaves the outbox sent.
    * @param deliveryKey - Delivery whose send is already confirmed.

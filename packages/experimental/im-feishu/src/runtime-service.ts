@@ -1145,14 +1145,18 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
       return this.acknowledge(request.id, existing)
     }
     if (this.cloudDeploymentStore !== undefined) {
-      const pinnedDelivery = await this.cloudDeploymentStore.pinDeliveryForAdmission(
+      const previewPin = this.cloudDeploymentStore.previewDeliveryPin(
         request.deliveryKey,
         request.deploymentGeneration,
       )
-      const pinnedSpec = this.cloudDeploymentStore.resolvePinnedExecution(pinnedDelivery)
-      if (pinnedSpec !== undefined) {
-        return this.admitPublishedDelivery(request, operatorId, pinnedSpec)
+      const previewSpec = this.cloudDeploymentStore.resolvePinnedExecution(previewPin)
+      if (previewSpec !== undefined) {
+        return this.admitPublishedDelivery(request, operatorId, previewSpec)
       }
+      await this.cloudDeploymentStore.pinDeliveryForAdmission(
+        request.deliveryKey,
+        request.deploymentGeneration,
+      )
     }
     const prepared = this.tasks || this.teams ? await this.prepareAdmission(request) : undefined
     // Deterministic unpaired group-to-DM pairing guidance never opens an Agent/Session or invokes the LLM.
@@ -1388,17 +1392,23 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
         revokedDuringExecution: false,
       }
     }
-    if (requesterDmChatId !== undefined) {
-      await this.cloudDeploymentStore.attachPinnedRequesterDmChat(request.deliveryKey, requesterDmChatId)
-    }
     if (this.activeAgents.size + this.reservedDeliveries.size >= this.config.maxActiveDeliveries) {
       throw new IpcNotAdmittedError('Runtime active delivery limit reached')
     }
     this.reservedDeliveries.add(request.deliveryKey)
     try {
+      const durablePin = await this.cloudDeploymentStore.pinDeliveryForAdmission(
+        request.deliveryKey,
+        request.deploymentGeneration,
+        ...(requesterDmChatId !== undefined ? [{ requesterDmChatId }] : []),
+      )
+      if (requesterDmChatId !== undefined && durablePin.requesterDmChatId !== requesterDmChatId) {
+        await this.cloudDeploymentStore.attachPinnedRequesterDmChat(request.deliveryKey, requesterDmChatId)
+      }
+      const activeSpec = this.cloudDeploymentStore.resolvePinnedExecution(durablePin) ?? pinnedSpec
       const rawDraftPath = deterministicPublishedDraftPath(
         this.cloudDeploymentStore.getPublishRoot(),
-        pinnedSpec.revisionId,
+        activeSpec.revisionId,
         request.requestId,
       )
       await mkdir(rawDraftPath, { recursive: true, mode: 0o700 })

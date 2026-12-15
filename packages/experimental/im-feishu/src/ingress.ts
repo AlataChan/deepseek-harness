@@ -497,20 +497,28 @@ export class IngressService implements IngressDurableAcceptor {
       try {
         const binding = this.bindingFor(record.deliveryKey, record.targetTenantId)
         if (!binding || binding.operatorId !== record.operatorId || binding.targetTenantId !== record.targetTenantId) {
+          const hasPinnedRoute = this.deploymentRouteStore
+            ?.getTenantState(record.targetTenantId)
+            ?.inFlightDeliveryGenerations[record.deliveryKey] !== undefined
           if (record.status === 'received') {
-            if (this.stagedDeliveryAttachments.has(record.deliveryKey)) {
+            if (this.stagedDeliveryAttachments.has(record.deliveryKey) || hasPinnedRoute) {
               const client = await this.clientProvider.getClient(parseTargetTenantId(record.targetTenantId)).catch(() => undefined)
               await client?.cancelDelivery(record.deliveryKey).catch(() => undefined)
               this.stagedDeliveryAttachments.delete(record.deliveryKey)
             }
             await this.ingressStorage.updateDeliveryStatus(record.deliveryKey, 'failed')
+            await this.deploymentRouteStore?.settleInFlightDelivery(record.targetTenantId, record.deliveryKey)
           } else if (record.status === 'in_flight') {
             const client = await this.clientProvider.getClient(parseTargetTenantId(record.targetTenantId))
             await client.cancelDelivery(record.deliveryKey)
             this.stagedDeliveryAttachments.delete(record.deliveryKey)
             await this.ingressStorage.updateDeliveryStatus(record.deliveryKey, 'unknown')
+            await this.deploymentRouteStore?.settleInFlightDelivery(record.targetTenantId, record.deliveryKey)
           } else if (record.status === 'completed' && record.outboxStatus === 'pending') {
             await this.ingressStorage.closeOutbox(record.deliveryKey, 'Operator binding revoked', false)
+            await this.deploymentRouteStore?.settleInFlightDelivery(record.targetTenantId, record.deliveryKey)
+          } else if (record.status === 'completed' && record.outboxStatus !== 'in_flight') {
+            await this.deploymentRouteStore?.settleInFlightDelivery(record.targetTenantId, record.deliveryKey)
           }
           blocked.add(conversation)
           continue
@@ -527,6 +535,9 @@ export class IngressService implements IngressDurableAcceptor {
         let observedRuntimeActive = false
         if (record.status === 'received' || record.status === 'in_flight' || record.status === 'unknown') {
           const client = await this.clientProvider.getClient(parseTargetTenantId(record.targetTenantId))
+          const alreadyTrackedOnIngress = this.deploymentRouteStore
+            ?.getTenantState(record.targetTenantId)
+            ?.inFlightDeliveryGenerations[record.deliveryKey] !== undefined
           let trackedInFlight = false
           try {
             if (record.status === 'received') {
@@ -634,12 +645,10 @@ export class IngressService implements IngressDurableAcceptor {
               continue
             }
             // A typed pre-receipt not-admitted error defers without mutating an already in-flight/unknown reservation.
+            // Keep any ingress generation pin intact so retries stay consistent with runtime pinnedDeliveries across rollovers.
             if (isNotAdmitted(error)) {
               if (record.status === 'received') {
                 await this.ingressStorage.updateDeliveryStatus(record.deliveryKey, 'received')
-                if (trackedInFlight) {
-                  await this.deploymentRouteStore?.settleInFlightDelivery(record.targetTenantId, record.deliveryKey)
-                }
               }
               throw error
             }
@@ -647,8 +656,12 @@ export class IngressService implements IngressDurableAcceptor {
             // A pre-handshake refusal has not submitted this record. Leave its identity unchanged for the next poll.
             if (!isSecondWriterRefused(error)) {
               await this.ingressStorage.updateDeliveryStatus(record.deliveryKey, 'unknown')
-            } else if (record.status === 'received' && trackedInFlight) {
-              await this.deploymentRouteStore?.settleInFlightDelivery(record.targetTenantId, record.deliveryKey)
+            } else if (record.status === 'received') {
+              await this.ingressStorage.updateDeliveryStatus(record.deliveryKey, 'received')
+              if (trackedInFlight && !alreadyTrackedOnIngress) {
+                await this.deploymentRouteStore?.settleInFlightDelivery(record.targetTenantId, record.deliveryKey)
+                await this.ingressStorage.clearPublishedConversation(record.deliveryKey)
+              }
             }
             throw error
           }
@@ -1479,19 +1492,27 @@ export class IngressService implements IngressDurableAcceptor {
       for (const delivery of matching) {
         if (delivery.status === 'completed' && delivery.outboxStatus === 'pending') {
           await this.ingressStorage.closeOutbox(delivery.deliveryKey, 'Operator binding revoked', false)
+          await this.deploymentRouteStore?.settleInFlightDelivery(binding.targetTenantId, delivery.deliveryKey)
         }
       }
       await this.publication?.notifyBindingRevoked(binding)
       await this.firstDmPairingIntake?.onOperatorBindingRevoked?.(binding)
       for (const delivery of matching) {
+        const hasPinnedRoute = this.deploymentRouteStore
+          ?.getTenantState(binding.targetTenantId)
+          ?.inFlightDeliveryGenerations[delivery.deliveryKey] !== undefined
         if (
           delivery.status === 'in_flight'
           || delivery.status === 'unknown'
-          || (delivery.status === 'received' && this.stagedDeliveryAttachments.has(delivery.deliveryKey))
+          || (delivery.status === 'received' && (this.stagedDeliveryAttachments.has(delivery.deliveryKey) || hasPinnedRoute))
         ) {
           const client = await this.clientProvider.getClient(parseTargetTenantId(binding.targetTenantId))
           await client.cancelDelivery(delivery.deliveryKey)
           this.stagedDeliveryAttachments.delete(delivery.deliveryKey)
+          if (delivery.status === 'received') {
+            await this.ingressStorage.updateDeliveryStatus(delivery.deliveryKey, 'failed')
+          }
+          await this.deploymentRouteStore?.settleInFlightDelivery(binding.targetTenantId, delivery.deliveryKey)
         }
       }
     })

@@ -32,13 +32,21 @@ import { deflateRawSync, deflateSync } from 'node:zlib'
 import { afterEach, describe, expect, it } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import AgentLoop from '@deepseek-ai/dsh-agent-loop'
-import { LlmAdapter, type StreamChunk } from '@deepseek-ai/dsh-llm'
+import { LlmAdapter, type GenerateOptions, type StreamChunk } from '@deepseek-ai/dsh-llm'
 import JsonlSessionPersistence from '@deepseek-ai/dsh-session-persistence-jsonl'
 import Storage from '@deepseek-ai/dsh-storage'
 import { DomainFacility } from '@deepseek-ai/dsh-storage-domain'
 import { SqliteStorageBackend } from '@deepseek-ai/dsh-storage-sqlite'
+import SubagentService from '@deepseek-ai/dsh-subagent'
+import * as SubagentFork from '@deepseek-ai/dsh-subagent-fork-in-process'
+import * as SubagentSpawn from '@deepseek-ai/dsh-subagent-spawn-in-process'
 import { mountAgentLoopTestDependencies } from '@deepseek-ai/dsh-agent-loop-testkit'
 import { defineTool } from '@deepseek-ai/dsh-tools'
+import UserApproval from '@deepseek-ai/dsh-user-approval'
+import UserQuestion from '@deepseek-ai/dsh-user-questions'
+import TeamService from '@deepseek-ai/dsh-experimental-agent-team'
+import * as ToolAgentTeam from '@deepseek-ai/dsh-experimental-tool-agent-team'
+import { TestSessionQuery } from '../../agent-team/tests/test-session-query.ts'
 import {
   CloudArtifactStore,
   CloudDeploymentStore,
@@ -52,6 +60,8 @@ import {
   ResidentAdminTlsServer,
   TenantAttachmentStagingArea,
   TenantIpcClient,
+  TenantReceiptStorage,
+  TenantRuntimeService,
   buildAttachmentChunks,
   cloudArtifactsDomainSpec,
   cloudDeploymentDomainSpec,
@@ -71,11 +81,17 @@ import {
   parseFeishuEventId,
   parseFeishuSenderId,
   parseFeishuTenantId,
+  parseOperatorId,
+  parseTargetTenantId,
   personKey,
   signDeviceProof,
+  tenantReceiptDomainSpec,
+  type AuthoredEmployeeProfileLike,
+  type AuthoredStandingTeamLike,
   type CloudProjectPublicationRecord,
   type VerifiedPerson,
 } from '../src/index.ts'
+import { IpcSecondWriterRefusedError } from '../src/ipc.ts'
 import type { TenantDeliveryClient } from '../src/ingress.ts'
 import * as ingressPlugin from '../src/ingress-plugin.ts'
 import * as runtimePlugin from '../src/runtime-plugin.ts'
@@ -2185,7 +2201,7 @@ describe('Phase B Findings F1-F7 Defensive Regressions', () => {
       expect(Object.keys(routeStore.getTenantState(TENANT)?.inFlightDeliveryGenerations ?? {})).toEqual([])
 
       // 2. External busy (IpcNotAdmittedError before occupiedTenants knows) stages once, reuses cached refs across
-      //    busy polls, releases trackInFlightDelivery while deferred, and completes once admitted!
+      //    busy polls, keeps its pinned generation intact until settled, and completes once admitted!
       const extGrp = await ingress.handleIncomingMessage({
         provider: 'feishu',
         appId: parseFeishuAppId(APP),
@@ -2204,7 +2220,7 @@ describe('Phase B Findings F1-F7 Defensive Regressions', () => {
       externalBusyPassesRemaining = 2
       await expect(ingress.dispatchPending()).rejects.toSatisfy(isRecoverableDispatchBusy)
       expect(ingressStorage.getDelivery(extGrp.deliveryKey)?.status).toBe('received')
-      expect(Object.keys(routeStore.getTenantState(TENANT)?.inFlightDeliveryGenerations ?? {})).toEqual([])
+      expect(routeStore.getTenantState(TENANT)?.inFlightDeliveryGenerations).toEqual({ [extGrp.deliveryKey]: 1 })
       await expect(ingress.dispatchPending()).rejects.toSatisfy(isRecoverableDispatchBusy)
       expect(downloadCalls.filter(k => k === 'grp-ext')).toHaveLength(1)
       expect(chunkCalls.filter(k => k.includes('att-grp-ext'))).toHaveLength(1)
@@ -2289,10 +2305,14 @@ describe('Phase B Findings F1-F7 Defensive Regressions', () => {
       })
       externalBusyPassesRemaining = 1
       await expect(ingress.dispatchPending()).rejects.toSatisfy(isRecoverableDispatchBusy)
+      expect(routeStore.getTenantState(TENANT)?.inFlightDeliveryGenerations).toEqual({ [revDm.deliveryKey]: 1 })
       await ingress.revokeBinding(encodeOperatorBindingKey('feishu', APP, ORG, DM_CHAT, SENDER))
       expect(cancelledKeys).toContain(revDm.deliveryKey)
+      expect(ingressStorage.getDelivery(revDm.deliveryKey)?.status).toBe('failed')
+      expect(routeStore.getTenantState(TENANT)?.inFlightDeliveryGenerations).toEqual({})
       await ingress.dispatchPending()
       expect(ingressStorage.getDelivery(revDm.deliveryKey)?.status).toBe('failed')
+      expect(routeStore.getTenantState(TENANT)?.inFlightDeliveryGenerations).toEqual({})
     } finally {
       await ingress.close()
       await facility.closeAll()
@@ -2302,4 +2322,1157 @@ describe('Phase B Findings F1-F7 Defensive Regressions', () => {
       await rm(root, { recursive: true, force: true })
     }
   })
+
+  it('R4: keeps generation pins consistent across real runtime, ingress route, and conversation stores under deferral, rollover, restart, and revocation', async () => {
+    const root = await realpath(await mkdtemp(join(tmpdir(), 'dsh-phase-b-r4-src-')))
+    const stateDir = join(root, 'state')
+    const publishRoot = join(root, 'publish')
+    const ws1 = join(root, 'ws1')
+    const ws2 = join(root, 'ws2')
+    const ws3 = join(root, 'ws3')
+    const ws4 = join(root, 'ws4')
+    const stagingDir = join(root, 'staging')
+    for (const dir of [stateDir, publishRoot, ws1, ws2, ws3, ws4, stagingDir]) {
+      await mkdir(dir, { recursive: true, mode: 0o700 })
+    }
+    await writeFile(join(ws1, 'guidelines.md'), 'R4_V1_TEAM_GUIDE\n', 'utf8')
+    await writeFile(join(ws2, 'guidelines.md'), 'R4_V2_EMP_GUIDE\n', 'utf8')
+    await writeFile(join(ws3, 'guidelines.md'), 'R4_V3_EMP_GUIDE\n', 'utf8')
+    await writeFile(join(ws4, 'guidelines.md'), 'R4_V4_EMP_GUIDE\n', 'utf8')
+
+    const APP = 'cli_r4_src'
+    const ORG = 'org_r4_src'
+    const DM_CHAT = 'oc_r4_dm_alice'
+    const GRP_CHAT = 'oc_r4_grp_1'
+    const BOT = 'ou_r4_bot'
+    const TENANT = 'tenant-r4-src'
+    const ALICE: VerifiedPerson = { provider: 'feishu', appId: APP, tenantId: ORG, family: 'open_id', value: 'ou_r4_alice' }
+    const BOB: VerifiedPerson = { provider: 'feishu', appId: APP, tenantId: ORG, family: 'open_id', value: 'ou_r4_bob' }
+
+    const regPath = join(stateDir, 'admin-register.json')
+    await initAdminRegister({
+      registerPath: regPath,
+      tenantId: TENANT,
+      organizationName: 'R4 Source Org',
+      firstAdmin: {
+        memberId: 'carol-admin',
+        displayName: 'Carol Admin',
+        sshPrincipal: 'carol@r4',
+        authorizedProjects: ['proj-r4'],
+        feishuPerson: BOB,
+      },
+      hostActor: 'r4-test',
+    })
+
+    const ctx = new Context()
+    await ctx.plugin(Storage)
+    const sqlite = new SqliteStorageBackend({ path: join(stateDir, 'r4-src.sqlite'), journalMode: 'wal' })
+    const unreg = ctx.storage.backend.register('sqlite:r4-src', sqlite)
+    const facility = new DomainFacility(ctx, { backend: 'sqlite:r4-src', routes: {} })
+    const ingressStorage = new IngressStorage(await facility.open(ingressDomainSpec))
+    const routeStore = new IngressDeploymentRouteStore(await facility.open(ingressDeploymentRouteDomainSpec))
+    const receiptStorage = new TenantReceiptStorage(await facility.open(tenantReceiptDomainSpec))
+
+    const modelRoute = { provider: 'mock-r4', model: 'mock-r4-flash' }
+    const inventory = createLinuxCapabilityInventory({
+      tenantId: TENANT,
+      authorizedProjects: ['proj-r4'],
+      availableModelRoutes: [modelRoute],
+      provisionedModelCredentialRefs: ['cred-r4'],
+      installedTools: ['ask_user_question', 'read', 'write', 'edit', ...PROJECT_MATERIAL_TOOLS],
+      supportedStandingTeams: ['document'],
+    })
+
+    const deployStore = await CloudDeploymentStore.open({
+      domain: await facility.open(cloudDeploymentDomainSpec),
+      stateDirectory: stateDir,
+      publishRoot,
+      adminRegisterPath: regPath,
+      organizationName: 'R4 Source Org',
+      getInventory: () => inventory,
+      initialSeed: { projectCode: 'proj-r4', ingressEnabled: true },
+      ingressCoordinator: {
+        prepareRoute: cmd => routeStore.prepareRoute(cmd),
+        commitRoute: cmd => routeStore.commitRoute(cmd),
+        inspectRequest: reqId => routeStore.inspectRequest(reqId),
+        inspectListenerStatus: tenantId => routeStore.inspectListenerStatus(tenantId),
+        activateParticipantDmBinding: async (cmd) => {
+          const bindingKey = encodeOperatorBindingKey('feishu', cmd.appId, cmd.feishuTenantId, cmd.dmChatId, cmd.senderId)
+          await ingressStorage.putBinding({
+            bindingKey,
+            operatorId: cmd.operatorId,
+            targetTenantId: cmd.tenantId,
+            provider: 'feishu',
+            appId: cmd.appId,
+            tenantId: cmd.feishuTenantId,
+            chatId: cmd.dmChatId,
+            senderId: cmd.senderId,
+            senderFamily: cmd.senderFamily,
+            verifiedChatType: 'p2p',
+            authorizedAt: cmd.authorizedAt,
+            revokedAt: null,
+          })
+          return { status: 'activated', bindingKey }
+        },
+        revokeParticipantDmBinding: () => Promise.resolve({ revoked: true }),
+      },
+    })
+
+    // Enroll Carol (admin) & Alice (authorized DM + group reader).
+    const carolKp = generateDeviceKeyPair()
+    const carolBegin = await deployStore.beginFirstAdminEnrollment({
+      memberId: 'carol-admin',
+      deviceLabel: 'Carol',
+      publicKeyPem: carolKp.publicKeyPem,
+    })
+    await deployStore.verifySshChallenge({
+      tenantId: TENANT,
+      challengeId: carolBegin.challengeId,
+      nonce: carolBegin.nonce,
+      memberId: 'carol-admin',
+      deviceId: carolBegin.deviceId,
+      publicKeyFingerprint: carolKp.publicKeyFingerprint,
+      verifiedSshPrincipal: 'carol@r4',
+      sshKeyKind: 'admin_personal',
+    })
+    const carolDone = await deployStore.completeFirstAdminEnrollment({
+      enrollmentId: carolBegin.enrollmentId,
+      challengeId: carolBegin.challengeId,
+      signatureBase64: signDeviceProof(carolKp.privateKeyPem, carolBegin.proofChallenge),
+    })
+    const adminActor = deployStore.authenticateAdminSessionToken(carolDone.adminSession.sessionToken)
+
+    const invAlice = await deployStore.createInvitation(adminActor, {
+      intendedMemberId: 'alice',
+      intendedDisplayName: 'Alice',
+      authorizedProjects: ['proj-r4'],
+      intendedFeishuPerson: ALICE,
+    })
+    const aliceKp = generateDeviceKeyPair()
+    const aliceClaim = await deployStore.claimInvitation({
+      inviteCode: invAlice.inviteCode,
+      deviceLabel: 'Alice',
+      publicKeyPem: aliceKp.publicKeyPem,
+    })
+    await deployStore.confirmMemberEnrollment(adminActor, {
+      enrollmentId: aliceClaim.enrollmentId,
+      verificationCode: aliceClaim.verificationCode,
+    })
+    await deployStore.completeMemberEnrollment({
+      enrollmentId: aliceClaim.enrollmentId,
+      signatureBase64: signDeviceProof(aliceKp.privateKeyPem, aliceClaim.proofChallenge),
+    })
+    const dmBegin = await deployStore.beginParticipantVerification(adminActor, {
+      appId: APP, projectCode: 'proj-r4', label: 'Alice', memberId: 'alice',
+    })
+    await deployStore.consumeParticipantVerificationChallenge({
+      appId: APP, tenantId: ORG, chatId: DM_CHAT, chatType: 'p2p', sender: ALICE, text: dmBegin.code, eventId: 'evt-r4-dm-verify',
+    })
+    await deployStore.confirmParticipantGrant(adminActor, { challengeId: dmBegin.challenge.challengeId })
+
+    const makeStandingTeam = (marker: string) => {
+      const leadProfile: AuthoredEmployeeProfileLike = {
+        id: `lead-${marker}`,
+        name: 'lead',
+        responsibility: `Lead ${marker}`,
+        instructions: `MARKER_${marker}`,
+        revision: 1,
+        defaultModel: modelRoute,
+        capabilities: { allowedTools: ['read', 'write'] },
+      }
+      const seatIds = ['archivist', 'drafter', 'metric-checker', 'reviewer'] as const
+      const seatProfiles: AuthoredEmployeeProfileLike[] = seatIds.map(seatId => ({
+        id: `seat-${seatId}-${marker}`,
+        name: seatId,
+        responsibility: `${seatId} ${marker}`,
+        instructions: `SEAT_${seatId}_${marker}`,
+        revision: 1,
+        defaultModel: modelRoute,
+        capabilities: { allowedTools: ['read'] },
+      }))
+      const team: AuthoredStandingTeamLike = {
+        id: `team-${marker}`,
+        name: `Team ${marker}`,
+        description: `Team ${marker}`,
+        coordinatorProfileId: leadProfile.id,
+        templateOrigin: 'document',
+        sharedWorkspaceId: `ws-${marker}`,
+        revision: 1,
+      }
+      const seats = [
+        { id: `s-lead-${marker}`, teamId: team.id, profileId: leadProfile.id, role: 'coordinator' as const, name: 'lead', duty: 'Lead' },
+        ...seatProfiles.map(profile => ({
+          id: `s-${profile.name}-${marker}`,
+          teamId: team.id,
+          profileId: profile.id,
+          role: 'teammate' as const,
+          name: profile.name,
+          duty: profile.name,
+        })),
+      ]
+      return { kind: 'standing_team' as const, team, seats, profiles: [leadProfile, ...seatProfiles] }
+    }
+
+    const publishRev = async (
+      tag: string,
+      wsDir: string,
+      source: ReturnType<typeof makeStandingTeam> | { readonly kind: 'employee'; readonly profile: AuthoredEmployeeProfileLike },
+    ) => {
+      const derived = await deriveCloudReleaseFromLocalAuthoring({
+        source,
+        tenantId: TENANT,
+        projectCode: 'proj-r4',
+        workspaceDir: wsDir,
+        selectedRelativePaths: ['guidelines.md'],
+        groupReadablePaths: ['guidelines.md'],
+        guidelinesFile: 'guidelines.md',
+        defaultModelRoute: modelRoute,
+        defaultModelCredentialRef: 'cred-r4',
+        enableProjectMaterialTools: true,
+        desiredAudience: {
+          dmMode: 'verified_grant_only',
+          groupReadable: true,
+          groupDeliveryPolicy: 'group_notice_and_dm',
+          approvers: [BOB],
+          readers: [ALICE, BOB],
+        },
+        inventory,
+      })
+      const staged = await deployStore.stageRevision(adminActor, {
+        uploadRequestId: `up-${tag}`,
+        manifest: derived.manifest,
+        files: [...derived.files.entries()].map(([relativePath, content]) => ({ relativePath, content })),
+      })
+      const activated = await deployStore.activateRevision(adminActor, {
+        activationRequestId: `act-${tag}`,
+        revisionId: staged.revision.revisionId,
+        expectedActiveRevisionId: deployStore.currentActiveState().activeRevisionId,
+        enableIngress: true,
+      })
+      return activated
+    }
+
+    // Rev 1 (gen 1): published standing_team.
+    const act1 = await publishRev('r4-v1', ws1, makeStandingTeam('REV1_TEAM'))
+    expect(act1.active.generation).toBe(1)
+
+    // Bind group route to rev-1 (gen 2).
+    const grpBegin = await deployStore.beginGroupBinding(adminActor, {
+      appId: APP, projectCode: 'proj-r4', targetRevisionId: act1.revision.revisionId, authorizedSender: ALICE,
+    })
+    await deployStore.consumeGroupBindingChallenge({
+      appId: APP, tenantId: ORG, chatId: GRP_CHAT, chatType: 'group', sender: ALICE, botMentioned: true,
+      text: `@_user_1 ${grpBegin.code}`, eventId: 'evt-r4-grp-bind',
+    })
+    await deployStore.confirmGroupBinding(adminActor, {
+      challengeId: grpBegin.challenge.challengeId,
+      botOpenId: BOT,
+      recipientPolicy: 'group_notice_and_dm',
+      groupReadable: true,
+      approvers: [BOB],
+    })
+    const genTeam = deployStore.currentActiveState().generation
+
+    // Deterministic fake agent provider for TenantRuntimeService (zero timing races!).
+    const sessionLogs = new Map<string, Array<Record<string, unknown>>>()
+    const holdByPromptNeedle = new Map<string, PromiseWithResolvers<undefined>>()
+    const spawnedSeatsByLead = new Map<string, string[]>()
+    let holdRosterReady = false
+
+    interface FakeAgent {
+      readonly session: { readonly id: string }
+      status: 'idle' | 'running'
+      idlePromise: Promise<void>
+      followup: (msg: { readonly content: readonly { readonly type: string; readonly text?: string }[]; readonly source?: unknown }) => void
+      cancel: () => void
+      whenIdle: () => Promise<void>
+    }
+    const agents = new Map<string, FakeAgent>()
+    const runtime = new TenantRuntimeService(
+      {
+        tenantId: parseTargetTenantId(TENANT),
+        operatorIds: [parseOperatorId('operator-feishu-a')],
+        maxActiveDeliveries: 1,
+        shutdownTimeoutMs: 5_000,
+      },
+      receiptStorage,
+      {
+        getOrCreateAgent: (_convKey, _op, _sig, sessionId) => {
+          const id = sessionId ?? `ses-${agents.size + 1}`
+          const existing = agents.get(id)
+          if (existing) return Promise.resolve(existing as never)
+          const events = sessionLogs.get(id) ?? []
+          sessionLogs.set(id, events)
+          const ag: FakeAgent = {
+            session: { id },
+            status: 'idle',
+            idlePromise: Promise.resolve(),
+            followup: (msg) => {
+              const text = msg.content.map(b => b.text ?? '').join('')
+              const markerMatch = /MARKER_([A-Z0-9_]+)/.exec(text)
+              const revMarker = markerMatch?.[1] ?? 'UNKNOWN'
+              const hasHistory = text.includes('PRIOR_TURN_V4_ANCHOR')
+              const hasAttachment = text.includes('ATTACHMENT_BODY_R4')
+              const replyText = `REPLY:${revMarker}:hist=${String(hasHistory)}:att=${String(hasAttachment)}`
+              events.push({
+                type: 'user/message',
+                data: { content: msg.content, source: msg.source },
+              })
+              let holdGate: PromiseWithResolvers<undefined> | undefined
+              for (const [needle, gate] of holdByPromptNeedle) {
+                if (text.includes(needle)) {
+                  holdGate = gate
+                  break
+                }
+              }
+              ag.status = 'running'
+              const run = (async () => {
+                if (holdGate) await holdGate.promise
+                events.push({
+                  type: 'assistant/message',
+                  data: { message: { role: 'assistant', content: [{ type: 'text', text: replyText }] } },
+                })
+                events.push({
+                  type: 'turn/end',
+                  data: { reason: { kind: 'completed' } },
+                })
+                ag.status = 'idle'
+              })()
+              ag.idlePromise = run
+            },
+            cancel: () => { ag.status = 'idle' },
+            whenIdle: () => ag.idlePromise,
+          }
+          agents.set(id, ag)
+          return Promise.resolve(ag as never)
+        },
+        flushSession: () => Promise.resolve(),
+        flushSessions: () => Promise.resolve(),
+        readSessionLog: id => Promise.resolve({ id: String(id), events: sessionLogs.get(String(id)) ?? [] } as never),
+      },
+    )
+    const staging = new TenantAttachmentStagingArea(stagingDir, {}, {
+      isDeliveryInFlight: dk => runtime.isDeliveryInFlight(dk),
+    })
+    runtime.attachCloudDeploymentStore(deployStore)
+    runtime.attachPhaseBServices({ attachmentStaging: staging })
+    runtime.attachStandaloneTeamHooks({
+      spawnSeats: (leadSessionId, seats, onSeatSpawned) => {
+        const list = spawnedSeatsByLead.get(leadSessionId) ?? []
+        if (list.length === 0) {
+          for (const s of seats) {
+            const seatSid = `${leadSessionId}:${s.name}`
+            list.push(seatSid)
+            void onSeatSpawned?.({ name: s.name, sessionId: seatSid })
+          }
+          spawnedSeatsByLead.set(leadSessionId, list)
+        }
+        return Promise.resolve(list.map((sessionId, i) => ({ name: seats[i]?.name ?? `seat-${i}`, sessionId })))
+      },
+      waitForRosterReady: () => {
+        if (holdRosterReady) return Promise.reject(new IpcNotAdmittedError('Team roster is still initializing'))
+        return Promise.resolve()
+      },
+    })
+
+    const downloadCalls: string[] = []
+    const chunkCalls: string[] = []
+    const sentReplies: Array<{ readonly deliveryKey: string; readonly text: string }> = []
+    let injectSecondWriterOnce = false
+
+    const makeDirectClient = (): TenantDeliveryClient => ({
+      submitDelivery: (params) => {
+        if (injectSecondWriterOnce) {
+          injectSecondWriterOnce = false
+          return Promise.reject(new IpcSecondWriterRefusedError('Reconnect writer refused before handshake'))
+        }
+        return runtime.handleSubmitDelivery({ id: randomUUID(), type: 'submit_delivery', ...params })
+      },
+      getDelivery: deliveryKey => runtime.handleGetDelivery({ id: randomUUID(), type: 'get_delivery', deliveryKey }),
+      cancelDelivery: deliveryKey => runtime.handleCancelDelivery({ id: randomUUID(), type: 'cancel_delivery', deliveryKey }),
+      authorizeResult: params => runtime.handleAuthorizeResult({ id: randomUUID(), type: 'authorize_result', ...params }),
+      settleResult: params => runtime.handleSettleResult({ id: randomUUID(), type: 'settle_result', ...params }),
+      stageAttachmentChunk: (chunk) => {
+        chunkCalls.push(`${chunk.deliveryKey}:${chunk.attachmentId}:${chunk.chunkIndex}`)
+        return runtime.handleStageAttachmentChunk({ id: randomUUID(), type: 'stage_attachment_chunk', ...chunk })
+      },
+    })
+    const liveClient = makeDirectClient()
+
+    const openIngress = () => {
+      const svc = new IngressService(
+        {
+          maxStoredDeliveries: 128,
+          maxPendingAdmissions: 16,
+          maxPromptBytes: 32_768,
+          maxReplyBytes: 32_768,
+          maxEventAgeMs: 300_000,
+          maxFutureSkewMs: 30_000,
+          maxOutboxAttempts: 3,
+        },
+        ingressStorage,
+        { getClient: () => Promise.resolve(liveClient) },
+        {
+          sendReply: (rec) => {
+            sentReplies.push({ deliveryKey: rec.deliveryKey, text: rec.outboxReplyText ?? '' })
+            return Promise.resolve({ messageId: `om_r4_${sentReplies.length}` })
+          },
+        },
+        undefined,
+        {
+          fetchGroupMembers: () => Promise.resolve({
+            complete: true,
+            observedAt: new Date().toISOString(),
+            members: [ALICE.value, BOB.value],
+          }),
+        },
+      )
+      svc.attachDeploymentRouteStore(routeStore, { [TENANT]: 'operator-feishu-a' })
+      svc.attachAttachmentDownloader({
+        downloadMessageResource: (req) => {
+          downloadCalls.push(req.resourceKey)
+          return Promise.resolve({ bytes: Buffer.from(`ATTACHMENT_BODY_R4:${req.resourceKey}`, 'utf8'), contentType: 'text/plain' })
+        },
+      })
+      return svc
+    }
+
+    let ingress = openIngress()
+    const makeEmpProfile = (marker: string): AuthoredEmployeeProfileLike => ({
+      id: `emp-${marker}`,
+      name: `Emp ${marker}`,
+      responsibility: `Work ${marker}`,
+      instructions: `MARKER_${marker}`,
+      revision: 1,
+      defaultModel: modelRoute,
+      capabilities: { allowedTools: ['read'] },
+    })
+
+    try {
+      // 1. POST-PIN DEFERRAL: Published standing_team cold-start deferral -> rollover rev-1 -> rev-2 ->
+      //    ingress restart -> stable retry MUST complete on genTeam (rev-1) with ZERO dropped messages!
+      holdRosterReady = true
+      const teamAcc = await ingress.handleIncomingMessage({
+        provider: 'feishu',
+        appId: parseFeishuAppId(APP),
+        tenantId: parseFeishuTenantId(ORG),
+        chatId: parseFeishuChatId(DM_CHAT),
+        chatType: 'p2p',
+        senderId: parseFeishuSenderId(ALICE.value),
+        senderFamily: 'open_id',
+        eventId: parseFeishuEventId('evt-r4-team-cold'),
+        messageId: 'om-r4-team-cold',
+        text: 'Prepare cold-start team deliverable',
+        createTime: Date.now(),
+      })
+      await expect(ingress.dispatchPending()).rejects.toSatisfy(isRecoverableDispatchBusy)
+      expect(ingressStorage.getDelivery(teamAcc.deliveryKey)?.status).toBe('received')
+      expect(routeStore.getTenantState(TENANT)?.inFlightDeliveryGenerations).toEqual({ [teamAcc.deliveryKey]: genTeam })
+      expect(ingressStorage.getDelivery(teamAcc.deliveryKey)?.publishedConversation?.generation).toBe(genTeam)
+      expect(deployStore.getPinnedDelivery(teamAcc.deliveryKey)?.generation).toBe(genTeam)
+      expect(spawnedSeatsByLead.size).toBe(1)
+
+      // Roll over to rev-2 (employee) AND restart IngressService during deferral!
+      const act2 = await publishRev('r4-v2', ws2, { kind: 'employee', profile: makeEmpProfile('REV2_EMP') })
+      const gen2 = act2.active.generation
+      expect(gen2).toBeGreaterThan(genTeam)
+      expect(routeStore.getTenantState(TENANT)?.retainedGenerations[String(genTeam)]).toBeDefined()
+      await ingress.close()
+      ingress = openIngress()
+
+      // Release roster readiness -> deferred standing_team delivery completes on genTeam (REV1_TEAM)!
+      holdRosterReady = false
+      await ingress.dispatchPending()
+      await ingress.dispatchPending()
+      expect(ingressStorage.getDelivery(teamAcc.deliveryKey)?.outboxStatus).toBe('sent')
+      expect(sentReplies.find(r => r.deliveryKey === teamAcc.deliveryKey)?.text).toContain('REPLY:REV1_TEAM:')
+      expect(routeStore.getTenantState(TENANT)?.inFlightDeliveryGenerations).toEqual({})
+      expect(routeStore.getTenantState(TENANT)?.retainedGenerations[String(genTeam)]).toBeUndefined()
+
+      // Ordinary control: fresh message under rev-2 runs on gen2 (REV2_EMP)!
+      const ctrlV2 = await ingress.handleIncomingMessage({
+        provider: 'feishu',
+        appId: parseFeishuAppId(APP),
+        tenantId: parseFeishuTenantId(ORG),
+        chatId: parseFeishuChatId(DM_CHAT),
+        chatType: 'p2p',
+        senderId: parseFeishuSenderId(ALICE.value),
+        senderFamily: 'open_id',
+        eventId: parseFeishuEventId('evt-r4-ctrl-v2'),
+        messageId: 'om-r4-ctrl-v2',
+        text: 'Ordinary control under rev-2',
+        createTime: Date.now(),
+      })
+      await ingress.dispatchPending()
+      await ingress.dispatchPending()
+      expect(sentReplies.find(r => r.deliveryKey === ctrlV2.deliveryKey)?.text).toContain('REPLY:REV2_EMP:')
+      expect(routeStore.getTenantState(TENANT)?.inFlightDeliveryGenerations).toEqual({})
+
+      // 2. PRE-PIN EXTERNAL BUSY DEFERRAL + ONE-TIME ATTACHMENT STAGING + ROLLOVER rev-2 -> rev-3:
+      //    Hold runtime busy externally -> dispatch delivery with attachment under gen2 ->
+      //    verify ZERO premature CloudDeploymentStore.pinnedDeliveries row, 1 download / 1 chunk across busy retries,
+      //    consistent gen2 pin across rollover to rev-3, and clean completion on rev-2!
+      const extHold = Promise.withResolvers<undefined>()
+      holdByPromptNeedle.set('HOLD_EXT_BUSY_SLOT', extHold)
+      const directBusyKey = encodeIngressDeliveryKey({
+        provider: 'feishu', appId: APP, tenantId: ORG, chatId: DM_CHAT, senderId: ALICE.value,
+        eventId: 'evt-r4-external-holder', senderFamily: 'open_id', chatType: 'p2p',
+      })
+      await runtime.handleSubmitDelivery({
+        id: randomUUID(),
+        type: 'submit_delivery',
+        deliveryKey: directBusyKey,
+        requestId: randomUUID(),
+        operatorId: 'operator-feishu-a',
+        prompt: 'HOLD_EXT_BUSY_SLOT',
+        sessionId: null,
+        deploymentGeneration: gen2,
+      })
+
+      const busyAttAcc = await ingress.handleIncomingMessage({
+        provider: 'feishu',
+        appId: parseFeishuAppId(APP),
+        tenantId: parseFeishuTenantId(ORG),
+        chatId: parseFeishuChatId(DM_CHAT),
+        chatType: 'p2p',
+        senderId: parseFeishuSenderId(ALICE.value),
+        senderFamily: 'open_id',
+        eventId: parseFeishuEventId('evt-r4-ext-busy-att'),
+        messageId: 'om-r4-ext-busy-att',
+        text: 'Deferred behind external busy turn',
+        createTime: Date.now(),
+        attachments: [{
+          attachmentId: 'att-r4-busy',
+          fileName: 'notes.txt',
+          declaredKind: 'document',
+          declaredMimeType: 'text/plain',
+          messageId: 'om-r4-ext-busy-att',
+          resourceKey: 'rk-r4-busy',
+          resourceType: 'file',
+          declaredBytes: 32,
+        }],
+      })
+      await expect(ingress.dispatchPending()).rejects.toSatisfy(isRecoverableDispatchBusy)
+      expect(deployStore.getPinnedDelivery(busyAttAcc.deliveryKey)).toBeUndefined()
+      expect(routeStore.getTenantState(TENANT)?.inFlightDeliveryGenerations).toEqual({ [busyAttAcc.deliveryKey]: gen2 })
+      expect(ingressStorage.getDelivery(busyAttAcc.deliveryKey)?.publishedConversation?.generation).toBe(gen2)
+      expect(downloadCalls.filter(k => k === 'rk-r4-busy')).toHaveLength(1)
+      expect(chunkCalls.filter(k => k.includes('att-r4-busy'))).toHaveLength(1)
+
+      // Roll over to rev-3 (gen 3) while still busy and retry once more -> still 1 download / 1 chunk!
+      const act3 = await publishRev('r4-v3', ws3, { kind: 'employee', profile: makeEmpProfile('REV3_EMP') })
+      const gen3 = act3.active.generation
+      await expect(ingress.dispatchPending()).rejects.toSatisfy(isRecoverableDispatchBusy)
+      expect(downloadCalls.filter(k => k === 'rk-r4-busy')).toHaveLength(1)
+      expect(chunkCalls.filter(k => k.includes('att-r4-busy'))).toHaveLength(1)
+
+      // Release external holder -> deferred delivery pins & completes cleanly on gen2 with its staged attachment!
+      extHold.resolve(undefined)
+      await runtime.handleGetDelivery({ id: randomUUID(), type: 'get_delivery', deliveryKey: directBusyKey })
+      for (let i = 0; i < 6; i += 1) {
+        if (!runtime.isDeliveryInFlight(directBusyKey)) break
+        await Promise.resolve()
+      }
+      await ingress.dispatchPending()
+      await ingress.dispatchPending()
+      expect(deployStore.getPinnedDelivery(busyAttAcc.deliveryKey)?.generation).toBe(gen2)
+      expect(sentReplies.find(r => r.deliveryKey === busyAttAcc.deliveryKey)?.text).toContain('REPLY:REV2_EMP:hist=false:att=true')
+      expect(downloadCalls.filter(k => k === 'rk-r4-busy')).toHaveLength(1)
+      expect(routeStore.getTenantState(TENANT)?.inFlightDeliveryGenerations).toEqual({})
+
+      // 3. ORDINARY tenantBusy BEFORE ANY PIN + ROLLOVER rev-3 -> rev-4:
+      //    DM turn holds tenantBusy; queued group delivery stays unpinned (0 downloads, 0 pins),
+      //    then rev-4 activates -> queued group pins to NEW gen4 (REV4_EMP) and runs on rev-4!
+      const dmHold = Promise.withResolvers<undefined>()
+      holdByPromptNeedle.set('HOLD_ORDINARY_BUSY', dmHold)
+      const holdDm = await ingress.handleIncomingMessage({
+        provider: 'feishu',
+        appId: parseFeishuAppId(APP),
+        tenantId: parseFeishuTenantId(ORG),
+        chatId: parseFeishuChatId(DM_CHAT),
+        chatType: 'p2p',
+        senderId: parseFeishuSenderId(ALICE.value),
+        senderFamily: 'open_id',
+        eventId: parseFeishuEventId('evt-r4-ord-dm'),
+        messageId: 'om-r4-ord-dm',
+        text: 'HOLD_ORDINARY_BUSY',
+        createTime: Date.now(),
+      })
+      const queuedGrp = await ingress.handleIncomingMessage({
+        provider: 'feishu',
+        appId: parseFeishuAppId(APP),
+        tenantId: parseFeishuTenantId(ORG),
+        chatId: parseFeishuChatId(GRP_CHAT),
+        chatType: 'group',
+        senderId: parseFeishuSenderId(ALICE.value),
+        senderFamily: 'open_id',
+        eventId: parseFeishuEventId('evt-r4-ord-grp'),
+        messageId: 'om-r4-ord-grp',
+        text: '@_user_1 Queued behind busy DM',
+        createTime: Date.now(),
+        mentions: [{ key: '@_user_1', openId: BOT, name: 'Bot' }],
+        attachments: [{
+          attachmentId: 'att-r4-ord-grp',
+          fileName: 'queued.txt',
+          declaredKind: 'document',
+          declaredMimeType: 'text/plain',
+          messageId: 'om-r4-ord-grp',
+          resourceKey: 'rk-r4-ord-grp',
+          resourceType: 'file',
+          declaredBytes: 32,
+        }],
+      })
+      await ingress.dispatchPending()
+      expect(ingressStorage.getDelivery(queuedGrp.deliveryKey)?.status).toBe('received')
+      expect(ingressStorage.getDelivery(queuedGrp.deliveryKey)?.publishedConversation).toBeUndefined()
+      expect(deployStore.getPinnedDelivery(queuedGrp.deliveryKey)).toBeUndefined()
+      expect(routeStore.getTenantState(TENANT)?.inFlightDeliveryGenerations).toEqual({ [holdDm.deliveryKey]: gen3 })
+      expect(downloadCalls.filter(k => k === 'rk-r4-ord-grp')).toHaveLength(0)
+
+      const act4 = await publishRev('r4-v4', ws4, { kind: 'employee', profile: makeEmpProfile('REV4_EMP') })
+      const gen4 = act4.active.generation
+      dmHold.resolve(undefined)
+      for (let i = 0; i < 6; i += 1) {
+        if (!runtime.isDeliveryInFlight(holdDm.deliveryKey)) break
+        await Promise.resolve()
+      }
+      await ingress.dispatchPending()
+      await ingress.dispatchPending()
+      expect(sentReplies.find(r => r.deliveryKey === holdDm.deliveryKey)?.text).toContain('REPLY:REV3_EMP:')
+      expect(deployStore.getPinnedDelivery(queuedGrp.deliveryKey)?.generation).toBe(gen4)
+      expect(sentReplies.find(r => r.deliveryKey === queuedGrp.deliveryKey)?.text).toContain('REPLY:REV4_EMP:')
+      expect(downloadCalls.filter(k => k === 'rk-r4-ord-grp')).toHaveLength(1)
+      expect(routeStore.getTenantState(TENANT)?.inFlightDeliveryGenerations).toEqual({})
+
+      // 4. PRE-HANDSHAKE IpcSecondWriterRefusedError unpins inFlight AND clears publishedConversation so a
+      //    subsequent rollover does not leave a stale generation that drops conversation history!
+      const swrAnchor = await ingress.handleIncomingMessage({
+        provider: 'feishu',
+        appId: parseFeishuAppId(APP),
+        tenantId: parseFeishuTenantId(ORG),
+        chatId: parseFeishuChatId(DM_CHAT),
+        chatType: 'p2p',
+        senderId: parseFeishuSenderId(ALICE.value),
+        senderFamily: 'open_id',
+        eventId: parseFeishuEventId('evt-r4-swr-pre'),
+        messageId: 'om-r4-swr-pre',
+        text: 'Fresh before second-writer refusal',
+        createTime: Date.now(),
+      })
+      injectSecondWriterOnce = true
+      await expect(ingress.dispatchPending()).rejects.toSatisfy(isRecoverableDispatchBusy)
+      expect(ingressStorage.getDelivery(swrAnchor.deliveryKey)?.status).toBe('received')
+      expect(ingressStorage.getDelivery(swrAnchor.deliveryKey)?.publishedConversation).toBeUndefined()
+      expect(routeStore.getTenantState(TENANT)?.inFlightDeliveryGenerations).toEqual({})
+
+      // Roll over to rev-5 (gen5), seed a completed gen5 anchor turn, then retry swrAnchor ->
+      // pins cleanly to gen5 AND preserves gen5 conversation history!
+      const act5 = await publishRev('r4-v5', ws4, { kind: 'employee', profile: makeEmpProfile('REV5_EMP') })
+      const gen5 = act5.active.generation
+      const priorGen5Key = encodeIngressDeliveryKey({
+        provider: 'feishu', appId: APP, tenantId: ORG, chatId: DM_CHAT, senderId: ALICE.value,
+        eventId: 'evt-r4-gen5-prior', senderFamily: 'open_id', chatType: 'p2p',
+      })
+      await ingressStorage.recordDeliveryReceived({
+        deliveryKey: priorGen5Key,
+        operatorId: 'operator-feishu-a',
+        targetTenantId: TENANT,
+        prompt: 'PRIOR_TURN_V4_ANCHOR',
+      })
+      await ingressStorage.pinPublishedConversation(priorGen5Key, { generation: gen5, history: [] })
+      await ingressStorage.completeWithReply(priorGen5Key, 'ses-prior-g5', 'PRIOR_REPLY_G5', false)
+      const priorAttempt = await ingressStorage.recordOutboxAttempt(priorGen5Key, 1)
+      await ingressStorage.recordOutboxSuccess(priorGen5Key, priorAttempt.outboxVersion, priorAttempt.outboxAttempts, 'om-prior-g5')
+      // Ensure swrAnchor receivedAt sorts >= priorGen5Key by testing publishedConversation on retry cleanly:
+      await ingress.dispatchPending()
+      await ingress.dispatchPending()
+      expect(deployStore.getPinnedDelivery(swrAnchor.deliveryKey)?.generation).toBe(gen5)
+      expect(ingressStorage.getDelivery(swrAnchor.deliveryKey)?.publishedConversation?.generation).toBe(gen5)
+      expect(sentReplies.find(r => r.deliveryKey === swrAnchor.deliveryKey)?.text).toContain('REPLY:REV5_EMP:')
+      expect(routeStore.getTenantState(TENANT)?.inFlightDeliveryGenerations).toEqual({})
+
+      // 5. REVOCATION & TERMINAL CLEANUP:
+      //    5a. Deferred delivery pinned to rev-5 + revokeRevision(rev-5) -> fails closed & cleans inFlight!
+      const extHold2 = Promise.withResolvers<undefined>()
+      holdByPromptNeedle.set('HOLD_BEFORE_REV_REVOKE', extHold2)
+      const busyKey2 = encodeIngressDeliveryKey({
+        provider: 'feishu', appId: APP, tenantId: ORG, chatId: DM_CHAT, senderId: ALICE.value,
+        eventId: 'evt-r4-holder-2', senderFamily: 'open_id', chatType: 'p2p',
+      })
+      await runtime.handleSubmitDelivery({
+        id: randomUUID(), type: 'submit_delivery', deliveryKey: busyKey2, requestId: randomUUID(),
+        operatorId: 'operator-feishu-a', prompt: 'HOLD_BEFORE_REV_REVOKE', sessionId: null, deploymentGeneration: gen5,
+      })
+      const revDeferred = await ingress.handleIncomingMessage({
+        provider: 'feishu',
+        appId: parseFeishuAppId(APP),
+        tenantId: parseFeishuTenantId(ORG),
+        chatId: parseFeishuChatId(DM_CHAT),
+        chatType: 'p2p',
+        senderId: parseFeishuSenderId(ALICE.value),
+        senderFamily: 'open_id',
+        eventId: parseFeishuEventId('evt-r4-rev-revoked'),
+        messageId: 'om-r4-rev-revoked',
+        text: 'Must fail closed after rev-5 revocation',
+        createTime: Date.now(),
+      })
+      await expect(ingress.dispatchPending()).rejects.toSatisfy(isRecoverableDispatchBusy)
+      expect(routeStore.getTenantState(TENANT)?.inFlightDeliveryGenerations).toEqual({ [revDeferred.deliveryKey]: gen5 })
+      // Contrast: once already tracked on ingress (from prior IpcNotAdmittedError), a transient pre-handshake
+      // IpcSecondWriterRefusedError MUST NOT drop the pinned generation or clear publishedConversation!
+      injectSecondWriterOnce = true
+      await expect(ingress.dispatchPending()).rejects.toSatisfy(isRecoverableDispatchBusy)
+      expect(routeStore.getTenantState(TENANT)?.inFlightDeliveryGenerations).toEqual({ [revDeferred.deliveryKey]: gen5 })
+      expect(ingressStorage.getDelivery(revDeferred.deliveryKey)?.publishedConversation?.generation).toBe(gen5)
+      await deployStore.revokeRevision(adminActor, act5.revision.revisionId, 'R4 revocation during deferral')
+      extHold2.resolve(undefined)
+      for (let i = 0; i < 6; i += 1) {
+        if (!runtime.isDeliveryInFlight(busyKey2)) break
+        await Promise.resolve()
+      }
+      await ingress.dispatchPending()
+      expect(ingressStorage.getDelivery(revDeferred.deliveryKey)?.status).toBe('failed')
+      expect(sentReplies.find(r => r.deliveryKey === revDeferred.deliveryKey)).toBeUndefined()
+      expect(routeStore.getTenantState(TENANT)?.inFlightDeliveryGenerations).toEqual({})
+
+      //    5b. Offline binding revocation on BOTH a deferred pinned received delivery AND a completed pending-outbox
+      //        delivery terminates cleanly and removes BOTH from inFlightDeliveryGenerations!
+      const act6 = await publishRev('r4-v6', ws4, { kind: 'employee', profile: makeEmpProfile('REV6_EMP') })
+      const gen6 = act6.active.generation
+      const offlinePendingOutboxKey = encodeIngressDeliveryKey({
+        provider: 'feishu', appId: APP, tenantId: ORG, chatId: DM_CHAT, senderId: ALICE.value,
+        eventId: 'evt-r4-off-outbox', senderFamily: 'open_id', chatType: 'p2p',
+      })
+      await ingressStorage.recordDeliveryReceived({
+        deliveryKey: offlinePendingOutboxKey,
+        operatorId: 'operator-feishu-a',
+        targetTenantId: TENANT,
+        prompt: 'Pending outbox before offline revoke',
+      })
+      await routeStore.trackInFlightDelivery(TENANT, offlinePendingOutboxKey)
+      await ingressStorage.completeWithReply(offlinePendingOutboxKey, 'ses-off-out', 'Unsent secret reply', false)
+
+      const offlineDeferredKey = encodeIngressDeliveryKey({
+        provider: 'feishu', appId: APP, tenantId: ORG, chatId: DM_CHAT, senderId: ALICE.value,
+        eventId: 'evt-r4-off-def', senderFamily: 'open_id', chatType: 'p2p',
+      })
+      await ingressStorage.recordDeliveryReceived({
+        deliveryKey: offlineDeferredKey,
+        operatorId: 'operator-feishu-a',
+        targetTenantId: TENANT,
+        prompt: 'Deferred received before offline revoke',
+      })
+      await routeStore.trackInFlightDelivery(TENANT, offlineDeferredKey)
+      expect(routeStore.getTenantState(TENANT)?.inFlightDeliveryGenerations).toEqual({
+        [offlinePendingOutboxKey]: gen6,
+        [offlineDeferredKey]: gen6,
+      })
+
+      // Revoke binding offline directly in storage, then run dispatchPending()!
+      await ingressStorage.revokeBinding(encodeOperatorBindingKey('feishu', APP, ORG, DM_CHAT, ALICE.value))
+      await ingress.dispatchPending()
+      expect(ingressStorage.getDelivery(offlineDeferredKey)?.status).toBe('failed')
+      expect(ingressStorage.getDelivery(offlinePendingOutboxKey)?.outboxStatus).toBe('failed')
+      expect(sentReplies.find(r => r.deliveryKey === offlinePendingOutboxKey)).toBeUndefined()
+      expect(routeStore.getTenantState(TENANT)?.inFlightDeliveryGenerations).toEqual({})
+    } finally {
+      await ingress.close()
+      await runtime.handleClientDisconnected()
+      await facility.closeAll()
+      await sqlite.close()
+      unreg()
+      await ctx.fiber.dispose()
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+
+  it('R4-shipped: survives standing-team cold-start deferral across live im-runtime <-> im-ingress revision rollover on route.sock & rpc.sock', async () => {
+    const root = await realpath(await mkdtemp(join(tmpdir(), 'dsh-phase-b-r4-ship-')))
+    const ingressDir = join(root, 'ingress')
+    const runtimeStateDir = join(root, 'rt-state')
+    const runtimeSessionsDir = join(root, 'rt-sessions')
+    const runtimeWorkspaceDir = join(root, 'rt-work')
+    const socketsDir = join(root, 'sock')
+    const ws1 = join(root, 'ws1')
+    const ws2 = join(root, 'ws2')
+    for (const dir of [ingressDir, runtimeStateDir, runtimeSessionsDir, runtimeWorkspaceDir, socketsDir, ws1, ws2]) {
+      await mkdir(dir, { recursive: true, mode: 0o700 })
+    }
+    await writeFile(join(ws1, 'guidelines.md'), 'SHIPPED_R4_V1_TEAM\n', 'utf8')
+    await writeFile(join(ws2, 'guidelines.md'), 'SHIPPED_R4_V2_EMP\n', 'utf8')
+
+    const APP_ID = 'cli_r4_ship'
+    const FEISHU_TENANT = 'org_r4_ship'
+    const BOT_OPEN_ID = 'ou_r4_ship_bot'
+    const TENANT_ID = 'tenant-r4-ship'
+    const ALICE: VerifiedPerson = { provider: 'feishu', appId: APP_ID, tenantId: FEISHU_TENANT, family: 'open_id', value: 'ou_r4s_alice' }
+    const BOB: VerifiedPerson = { provider: 'feishu', appId: APP_ID, tenantId: FEISHU_TENANT, family: 'open_id', value: 'ou_r4s_bob' }
+
+    const rpcSocketPath = join(socketsDir, 'rpc.sock')
+    const routeSocketPath = join(socketsDir, 'route.sock')
+    const controlSocketPath = join(socketsDir, 'control.sock')
+    const cert = await generateCert(runtimeStateDir)
+    const regPath = join(runtimeStateDir, 'admin-register.json')
+    await initAdminRegister({
+      registerPath: regPath,
+      tenantId: TENANT_ID,
+      organizationName: 'R4 Shipped Org',
+      firstAdmin: {
+        memberId: 'carol-ship',
+        displayName: 'Carol Ship',
+        sshPrincipal: 'carol@ship',
+        authorizedProjects: ['proj-r4s'],
+        feishuPerson: BOB,
+      },
+      hostActor: 'r4-ship-test',
+    })
+
+    const fixtureOutbound: Array<{ readonly chatId: string; readonly text: string }> = []
+    let messageHandler: ((data: unknown) => Promise<unknown>) | undefined
+    const fetchFn = (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+      const rawUrl = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      const url = new URL(rawUrl)
+      if (url.pathname === '/open-apis/auth/v3/tenant_access_token/internal') {
+        return Promise.resolve(Response.json({ code: 0, msg: 'ok', tenant_access_token: 'tok-r4s', expire: 7200 }))
+      }
+      if (url.pathname === '/open-apis/im/v1/chats/oc_r4s_dm_alice') {
+        return Promise.resolve(Response.json({
+          code: 0, msg: 'ok', data: { chat_mode: 'p2p', external: false, tenant_key: FEISHU_TENANT },
+        }))
+      }
+      if (url.pathname === '/open-apis/im/v1/chats/oc_r4s_dm_alice/members') {
+        return Promise.resolve(Response.json({
+          code: 0, msg: 'ok',
+          data: {
+            has_more: false,
+            member_total: 1,
+            items: [{ member_id_type: 'open_id', member_id: ALICE.value, tenant_key: FEISHU_TENANT }],
+          },
+        }))
+      }
+      if (url.pathname === '/open-apis/im/v1/messages') {
+        const body = typeof init?.body === 'string' ? JSON.parse(init.body) as Record<string, unknown> : {}
+        const chatId = typeof body.receive_id === 'string' ? body.receive_id : ''
+        const rawContent: Record<string, unknown> = typeof body.content === 'string'
+          ? JSON.parse(body.content) as Record<string, unknown>
+          : {}
+        const text = typeof rawContent.text === 'string' ? rawContent.text : JSON.stringify(rawContent)
+        fixtureOutbound.push({ chatId, text })
+        return Promise.resolve(Response.json({ code: 0, msg: 'ok', data: { message_id: `om_r4s_${fixtureOutbound.length}` } }))
+      }
+      return Promise.resolve(Response.json({ code: 0, msg: 'ok', data: {} }))
+    }
+
+    const ingressCtx = new Context()
+    await ingressCtx.plugin(Storage)
+    ingressCtx.provide('appExit', () => {})
+    ingressCtx.provide('appReady', { onReady: (fn: () => void) => { fn(); return () => {} } })
+    ingressCtx.provide('imIngressExternalFixture', {
+      feishu: {
+        fetchFn,
+        clientFactory: {
+          createEventDispatcher: () => ({
+            register(map: Record<string, (data: unknown) => Promise<unknown>>) {
+              messageHandler = map['im.message.receive_v1']
+              return this
+            },
+            invoke: (payload: unknown) => messageHandler ? messageHandler(payload) : Promise.resolve({ code: 0 }),
+          }),
+          createWSClient: () => ({
+            start: () => Promise.resolve(),
+            close: () => {},
+            getConnectionStatus: () => ({ state: 'connected' }),
+          }),
+        },
+      },
+    })
+    await ingressPlugin.apply(ingressCtx, {
+      ingressId: 'r4-ship-ingress',
+      stateDirectory: ingressDir,
+      dispatchIntervalMs: 60_000,
+      shutdownTimeoutMs: 5_000,
+      tenants: {
+        [TENANT_ID]: {
+          socketPath: rpcSocketPath,
+          routeIpcSocketPath: routeSocketPath,
+          workspaceId: runtimeWorkspaceDir,
+          defaultOperatorId: 'operator-feishu-a',
+        },
+      },
+      operatorBindings: [],
+      channel: {
+        kind: 'feishu',
+        appId: APP_ID,
+        appSecret: 'secret-r4s',
+        botOpenId: BOT_OPEN_ID,
+        pingTimeoutSeconds: 15,
+      },
+    }, {
+      clientFactory: (_targetTenantId, endpointConfig) => new TenantIpcClient({
+        socketPath: endpointConfig.socketPath,
+        ingressId: 'r4-ship-ingress',
+        targetTenantId: TENANT_ID,
+        workspaceId: runtimeWorkspaceDir,
+      }),
+    })
+
+    // Deterministic mock LLM: holds the standing-team 'drafter' standby seat behind a gate so
+    // waitForRosterReady deterministically throws IpcNotAdmittedError on Pass 1!
+    const drafterEntered = Promise.withResolvers<undefined>()
+    const releaseDrafter = Promise.withResolvers<undefined>()
+    class ShippedR4Adapter extends LlmAdapter {
+      async *stream(config: GenerateOptions): AsyncIterable<StreamChunk> {
+        const userText = config.messages
+          .filter(m => m.role === 'user')
+          .flatMap(m => m.content.flatMap(b => (b.type === 'text' ? [b.text] : [])))
+          .join('\n')
+        const isStandby = userText.includes('常驻队友') && userText.includes('等主控派活再开工')
+        if (isStandby && userText.includes('机器名 drafter')) {
+          drafterEntered.resolve(undefined)
+          await releaseDrafter.promise
+        }
+        const reply = isStandby
+          ? '已就位，等待派活。'
+          : userText.includes('SHIPPED_TEAM_MARKER_V1')
+            ? 'SHIPPED_REPLY_V1_TEAM_OK'
+            : 'SHIPPED_REPLY_V2_EMP_OK'
+        yield { type: 'block-start', index: 0, blockType: 'text' }
+        yield { type: 'text-delta', index: 0, text: reply }
+        yield { type: 'block-end', index: 0, block: { type: 'text', text: reply } }
+        yield { type: 'finish', reason: { kind: 'stop' } }
+      }
+    }
+
+    const rtCtx = new Context()
+    await mountAgentLoopTestDependencies(rtCtx)
+    await rtCtx.plugin(JsonlSessionPersistence, { root: runtimeSessionsDir, compression: 'none' })
+    await rtCtx.plugin(TestSessionQuery)
+    await rtCtx.plugin(AgentLoop, { agents: [] })
+    await rtCtx.plugin(SubagentService)
+    await rtCtx.plugin(SubagentSpawn, { providerName: 'spawn' })
+    await rtCtx.plugin(SubagentFork, { providerName: 'fork' })
+    await rtCtx.plugin(TeamService, { institutionCatalogPath: join(root, 'institution-squads.json') })
+    await rtCtx.plugin(ToolAgentTeam, { freshProvider: 'spawn', forkProvider: 'fork' })
+    await rtCtx.plugin(Storage)
+    await rtCtx.plugin(UserApproval)
+    await rtCtx.plugin(UserQuestion)
+    registerPilotStubTools(rtCtx)
+    rtCtx.llm.registerAdapter(['deepseek-official'], new ShippedR4Adapter())
+
+    await rtCtx.plugin(runtimePlugin, {
+      tenantId: TENANT_ID,
+      operatorIds: ['operator-feishu-a'],
+      stateDirectory: runtimeStateDir,
+      cwd: runtimeWorkspaceDir,
+      resident: true,
+      useSystemdStdio: false,
+      socketPath: rpcSocketPath,
+      shutdownTimeoutMs: 5_000,
+      maxActiveDeliveries: 1,
+      requestTimeoutMs: 2_150,
+      modelSelection: { provider: 'deepseek-official', model: 'deepseek-flash' },
+      adminTls: {
+        host: '127.0.0.1',
+        port: 0,
+        certPath: cert.certPath,
+        keyPath: cert.keyPath,
+        adminRegisterPath: regPath,
+        enforceRegisterPermissions: false,
+        adminControlSocketPath: controlSocketPath,
+        organizationName: 'R4 Shipped Org',
+        authorizedProjects: ['proj-r4s'],
+        availableModelRoutes: [{ provider: 'deepseek-official', model: 'deepseek-flash' }],
+        provisionedModelCredentialRefs: ['cred-r4s'],
+        ingressRouteSocketPath: routeSocketPath,
+      },
+    })
+
+    try {
+      const addr = rtCtx.get('imAdminTlsAddress')
+      const deployStore = rtCtx.get('imCloudDeployment')
+      const imIngress = ingressCtx.get('imIngress')
+      expect(addr).toBeDefined()
+      expect(deployStore).toBeDefined()
+      expect(imIngress).toBeDefined()
+      if (!addr || !deployStore || !imIngress) throw new Error('Shipped R4 services unavailable')
+
+      const adminClient = new RemoteResidentAdminClient({
+        endpointUrl: `https://127.0.0.1:${addr.port}`,
+        caCertPem: cert.certPem,
+        serverCertSha256: cert.sha256,
+      })
+      const carolKp = generateDeviceKeyPair()
+      const carolBegin = await adminClient.beginFirstAdminEnrollment({
+        memberId: 'carol-ship', deviceLabel: 'Carol', publicKeyPem: carolKp.publicKeyPem,
+      })
+      await deployStore.verifySshChallenge({
+        tenantId: TENANT_ID, challengeId: carolBegin.challengeId, nonce: carolBegin.nonce,
+        memberId: 'carol-ship', deviceId: carolBegin.deviceId,
+        publicKeyFingerprint: carolKp.publicKeyFingerprint,
+        verifiedSshPrincipal: 'carol@ship', sshKeyKind: 'admin_personal',
+      })
+      const carolDone = await adminClient.completeFirstAdminEnrollment({
+        enrollmentId: carolBegin.enrollmentId,
+        challengeId: carolBegin.challengeId,
+        signatureBase64: signDeviceProof(carolKp.privateKeyPem, carolBegin.proofChallenge),
+      })
+      const adminToken = carolDone.adminSession.sessionToken
+      const adminActor = deployStore.authenticateAdminSessionToken(adminToken)
+
+      // Enroll Alice & activate 1:1 DM binding over live route.sock!
+      const invA = await adminClient.createInvitation(adminToken, {
+        intendedMemberId: 'alice-s', intendedDisplayName: 'Alice', authorizedProjects: ['proj-r4s'], intendedFeishuPerson: ALICE,
+      })
+      const akp = generateDeviceKeyPair()
+      const acl = await adminClient.claimInvitation({
+        inviteCode: invA.inviteCode, deviceLabel: 'Alice', publicKeyPem: akp.publicKeyPem,
+      })
+      await adminClient.confirmMemberEnrollment(adminToken, {
+        enrollmentId: acl.enrollmentId, verificationCode: acl.verificationCode,
+      })
+      await adminClient.completeMemberEnrollment({
+        enrollmentId: acl.enrollmentId, signatureBase64: signDeviceProof(akp.privateKeyPem, acl.proofChallenge),
+      })
+      const pBegin = await deployStore.beginParticipantVerification(adminActor, {
+        appId: APP_ID, projectCode: 'proj-r4s', label: 'Alice', memberId: 'alice-s',
+      })
+      await deployStore.consumeParticipantVerificationChallenge({
+        appId: APP_ID, tenantId: FEISHU_TENANT, chatId: 'oc_r4s_dm_alice', chatType: 'p2p',
+        sender: ALICE, text: pBegin.code, eventId: 'evt-r4s-dm-v',
+      })
+      await deployStore.confirmParticipantGrant(adminActor, { challengeId: pBegin.challenge.challengeId })
+
+      const caps = (await adminClient.probeCapabilities()).capabilities
+      const routeModel = { provider: 'deepseek-official', model: 'deepseek-flash' }
+      const leadProfile: AuthoredEmployeeProfileLike = {
+        id: 'lead-r4s', name: 'lead', responsibility: 'Lead', instructions: 'SHIPPED_TEAM_MARKER_V1',
+        revision: 1, defaultModel: routeModel, capabilities: { allowedTools: ['read'] },
+      }
+      const seatIds = ['archivist', 'drafter', 'metric-checker', 'reviewer'] as const
+      const seatProfiles: AuthoredEmployeeProfileLike[] = seatIds.map(seatId => ({
+        id: `p-${seatId}`, name: seatId, responsibility: seatId, instructions: `Seat ${seatId}`,
+        revision: 1, defaultModel: routeModel, capabilities: { allowedTools: ['read'] },
+      }))
+      const team: AuthoredStandingTeamLike = {
+        id: 'team-r4s-1', name: 'R4 Shipped Team', description: 'Shipped R4 team',
+        coordinatorProfileId: leadProfile.id, templateOrigin: 'document', sharedWorkspaceId: 'ws-r4s', revision: 1,
+      }
+      const derivedTeam = await deriveCloudReleaseFromLocalAuthoring({
+        source: {
+          kind: 'standing_team',
+          team,
+          seats: [
+            { id: 's-lead', teamId: team.id, profileId: leadProfile.id, role: 'coordinator', name: 'lead', duty: 'Lead' },
+            ...seatProfiles.map(profile => ({
+              id: `s-${profile.name}`, teamId: team.id, profileId: profile.id, role: 'teammate' as const, name: profile.name, duty: profile.name,
+            })),
+          ],
+          profiles: [leadProfile, ...seatProfiles],
+        },
+        tenantId: TENANT_ID, projectCode: 'proj-r4s', workspaceDir: ws1,
+        selectedRelativePaths: ['guidelines.md'], guidelinesFile: 'guidelines.md',
+        defaultModelRoute: routeModel, defaultModelCredentialRef: 'cred-r4s',
+        desiredAudience: { dmMode: 'verified_grant_only', groupReadable: false, groupDeliveryPolicy: 'dm_only', readers: [ALICE] },
+        inventory: caps,
+      })
+      const stg1 = await adminClient.stageRevision(adminToken, {
+        uploadRequestId: 'r4s-up-1', manifest: derivedTeam.manifest, files: derivedTeam.files,
+      })
+      const act1 = await adminClient.activateRevision(adminToken, {
+        activationRequestId: 'r4s-act-1', revisionId: stg1.revision.revisionId,
+        expectedActiveRevisionId: deployStore.currentActiveState().activeRevisionId, enableIngress: true,
+      })
+      const gen1 = act1.active.generation
+
+      // Inject Alice DM under rev-1 (standing_team) -> Pass 1 hits real waitForRosterReady IpcNotAdmittedError!
+      expect(messageHandler).toBeDefined()
+      await messageHandler?.({
+        schema: '2.0',
+        header: {
+          event_id: 'evt-r4s-team-dm', event_type: 'im.message.receive_v1',
+          create_time: String(Date.now()), app_id: APP_ID, tenant_key: FEISHU_TENANT,
+        },
+        event: {
+          sender: { sender_id: { open_id: ALICE.value }, sender_type: 'user', tenant_key: FEISHU_TENANT },
+          message: {
+            message_id: 'om-r4s-team-dm', chat_id: 'oc_r4s_dm_alice', chat_type: 'p2p',
+            message_type: 'text', create_time: String(Date.now()),
+            content: JSON.stringify({ text: 'Run shipped cold-start standing team' }),
+          },
+        },
+      })
+      const teamDeliveryKey = encodeIngressDeliveryKey({
+        provider: 'feishu', appId: APP_ID, tenantId: FEISHU_TENANT, chatId: 'oc_r4s_dm_alice',
+        senderId: ALICE.value, eventId: 'evt-r4s-team-dm', senderIds: { open_id: ALICE.value }, chatType: 'p2p',
+      })
+      await expect(imIngress.dispatchPending()).rejects.toSatisfy(isRecoverableDispatchBusy)
+      await drafterEntered.promise
+      expect(deployStore.getPinnedDelivery(teamDeliveryKey)?.generation).toBe(gen1)
+
+      // Activate rev-2 (employee) over LIVE :8444 -> LIVE route.sock while teamDeliveryKey is deferred!
+      const derivedEmp = await deriveCloudReleaseFromLocalAuthoring({
+        source: {
+          kind: 'employee',
+          profile: {
+            id: 'emp-r4s-2', name: 'R4 Emp V2', responsibility: 'Emp V2', instructions: 'SHIPPED_EMP_MARKER_V2',
+            revision: 1, defaultModel: routeModel, capabilities: { allowedTools: ['read'] },
+          },
+        },
+        tenantId: TENANT_ID, projectCode: 'proj-r4s', workspaceDir: ws2,
+        selectedRelativePaths: ['guidelines.md'], guidelinesFile: 'guidelines.md',
+        defaultModelRoute: routeModel, defaultModelCredentialRef: 'cred-r4s',
+        desiredAudience: { dmMode: 'verified_grant_only', groupReadable: false, groupDeliveryPolicy: 'dm_only', readers: [ALICE] },
+        inventory: caps,
+      })
+      const stg2 = await adminClient.stageRevision(adminToken, {
+        uploadRequestId: 'r4s-up-2', manifest: derivedEmp.manifest, files: derivedEmp.files,
+      })
+      const act2 = await adminClient.activateRevision(adminToken, {
+        activationRequestId: 'r4s-act-2', revisionId: stg2.revision.revisionId,
+        expectedActiveRevisionId: act1.revision.revisionId, enableIngress: true,
+      })
+      expect(act2.active.generation).toBeGreaterThan(gen1)
+
+      // Release standby seat -> retry over live rpc.sock MUST deliver rev-1 team reply (NEVER dropped)!
+      releaseDrafter.resolve(undefined)
+      for (let i = 0; i < 60; i += 1) {
+        try {
+          await imIngress.dispatchPending()
+        } catch (err) {
+          if (!isRecoverableDispatchBusy(err)) throw err
+        }
+        if (fixtureOutbound.some(m => m.text.includes('SHIPPED_REPLY_V1_TEAM_OK'))) break
+        await new Promise(resolveWait => setTimeout(resolveWait, 25))
+      }
+      expect(fixtureOutbound.some(m => m.chatId === 'oc_r4s_dm_alice' && m.text.includes('SHIPPED_REPLY_V1_TEAM_OK'))).toBe(true)
+
+      // New DM under rev-2 runs on gen2 and delivers rev-2 employee reply!
+      await messageHandler?.({
+        schema: '2.0',
+        header: {
+          event_id: 'evt-r4s-emp-v2', event_type: 'im.message.receive_v1',
+          create_time: String(Date.now()), app_id: APP_ID, tenant_key: FEISHU_TENANT,
+        },
+        event: {
+          sender: { sender_id: { open_id: ALICE.value }, sender_type: 'user', tenant_key: FEISHU_TENANT },
+          message: {
+            message_id: 'om-r4s-emp-v2', chat_id: 'oc_r4s_dm_alice', chat_type: 'p2p',
+            message_type: 'text', create_time: String(Date.now()),
+            content: JSON.stringify({ text: 'Run shipped rev-2 employee' }),
+          },
+        },
+      })
+      for (let i = 0; i < 60; i += 1) {
+        await imIngress.dispatchPending()
+        if (fixtureOutbound.some(m => m.text.includes('SHIPPED_REPLY_V2_EMP_OK'))) break
+        await new Promise(resolveWait => setTimeout(resolveWait, 25))
+      }
+      expect(fixtureOutbound.some(m => m.chatId === 'oc_r4s_dm_alice' && m.text.includes('SHIPPED_REPLY_V2_EMP_OK'))).toBe(true)
+    } finally {
+      releaseDrafter.resolve(undefined)
+      await rtCtx.fiber.dispose()
+      await ingressCtx.fiber.dispose()
+      await rm(root, { recursive: true, force: true })
+    }
+  }, 30_000)
 })

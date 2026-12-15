@@ -1262,6 +1262,85 @@ export class CloudDeploymentStore implements AdminControlHandler {
   }
 
   /**
+   * Read-only preview of the admission pin for `deliveryKey` and `requestedGeneration`, enforcing
+   * existing-pin generation immutability and `UNKNOWN_GENERATION` checks without writing a
+   * `pinnedDeliveries` row.
+   *
+   * @param deliveryKey - Canonical ingress delivery key.
+   * @param requestedGeneration - Optional deployment generation carried by ingress.
+   * @returns Existing durable pin or read-only candidate pin for authorization and busy pre-checks.
+   */
+  previewDeliveryPin(
+    deliveryKey: string,
+    requestedGeneration?: number,
+  ): PinnedDeliveryRecord {
+    const existing = this.pinnedDeliveries.get(deliveryKey)
+    if (existing) {
+      if (requestedGeneration !== undefined && existing.generation !== requestedGeneration) {
+        throw new CloudDeploymentError(
+          'UNKNOWN_GENERATION',
+          409,
+          `Delivery '${deliveryKey}' is already pinned to generation ${existing.generation}; cannot remap to generation ${requestedGeneration}`,
+          {
+            currentActiveRevisionId: this.currentActiveState().activeRevisionId,
+            currentGeneration: this.currentActiveState().generation,
+          },
+        )
+      }
+      return existing
+    }
+    return this.buildDeliveryPinRecord(deliveryKey, requestedGeneration)
+  }
+
+  private buildDeliveryPinRecord(
+    deliveryKey: string,
+    requestedGeneration?: number,
+    options?: { readonly requesterDmChatId?: string | undefined },
+  ): PinnedDeliveryRecord {
+    const active = this.currentActiveState()
+    const targetSnapshot = this.resolveGenerationForAdmission(active, requestedGeneration)
+    const revision = this.revisions.get(targetSnapshot.revisionId)
+    if (!revision) {
+      throw new Error(`Deployment revision '${targetSnapshot.revisionId}' is missing during admission`)
+    }
+    const route = targetSnapshot.boundRoute
+    const recipientPolicy = targetSnapshot.recipientPolicy
+      ?? route?.recipientPolicy
+      ?? revision.manifest?.desiredAudience.groupDeliveryPolicy
+      ?? null
+    const groupReadable = targetSnapshot.groupReadable
+    const audienceScope: PublicationAudienceScope = targetSnapshot.audienceScope
+      ?? revision.audienceScope
+      ?? ((revision.manifest?.desiredAudience.readers.length ?? 0) > 0
+        || (revision.manifest?.desiredAudience.approvers.length ?? 0) > 0
+        ? 'narrow'
+        : 'project_members')
+    return {
+      deliveryKey,
+      taskId: deterministicPublishedTaskId(deliveryKey),
+      tenantId: revision.tenantId,
+      projectCode: revision.projectCode,
+      revisionId: revision.revisionId,
+      generation: targetSnapshot.generation,
+      snapshotVersion: targetSnapshot.snapshotVersion,
+      snapshotPath: targetSnapshot.snapshotPath,
+      groupReadable,
+      routeId: targetSnapshot.routeId,
+      boundGroupChatId: targetSnapshot.boundGroupChatId,
+      recipientPolicy,
+      boundRoute: route,
+      requesterDmChatId: options?.requesterDmChatId ?? null,
+      resultDeliveryStatus: 'pending',
+      groupNoticeStatus: 'pending',
+      audienceScope,
+      resultMessageId: null,
+      resultDestination: null,
+      webCapabilityRevoked: false,
+      pinnedAt: this.nowIso(),
+    }
+  }
+
+  /**
    * Atomically pin an admitted delivery to either its explicitly carried generation (preserved across
    * multiple promotions until settlement) or the current active deployment generation. Denies any
    * unknown generation without remapping to the active revision. Repeated calls for the same
@@ -1301,47 +1380,7 @@ export class CloudDeploymentStore implements AdminControlHandler {
         }
         return existing
       }
-      const active = this.currentActiveState()
-      const targetSnapshot = this.resolveGenerationForAdmission(active, requestedGeneration)
-      const revision = this.revisions.get(targetSnapshot.revisionId)
-      if (!revision) {
-        throw new Error(`Deployment revision '${targetSnapshot.revisionId}' is missing during admission`)
-      }
-      const route = targetSnapshot.boundRoute
-      const recipientPolicy = targetSnapshot.recipientPolicy
-        ?? route?.recipientPolicy
-        ?? revision.manifest?.desiredAudience.groupDeliveryPolicy
-        ?? null
-      const groupReadable = targetSnapshot.groupReadable
-      const audienceScope: PublicationAudienceScope = targetSnapshot.audienceScope
-        ?? revision.audienceScope
-        ?? ((revision.manifest?.desiredAudience.readers.length ?? 0) > 0
-          || (revision.manifest?.desiredAudience.approvers.length ?? 0) > 0
-          ? 'narrow'
-          : 'project_members')
-      const record: PinnedDeliveryRecord = {
-        deliveryKey,
-        taskId: deterministicPublishedTaskId(deliveryKey),
-        tenantId: revision.tenantId,
-        projectCode: revision.projectCode,
-        revisionId: revision.revisionId,
-        generation: targetSnapshot.generation,
-        snapshotVersion: targetSnapshot.snapshotVersion,
-        snapshotPath: targetSnapshot.snapshotPath,
-        groupReadable,
-        routeId: targetSnapshot.routeId,
-        boundGroupChatId: targetSnapshot.boundGroupChatId,
-        recipientPolicy,
-        boundRoute: route,
-        requesterDmChatId: options?.requesterDmChatId ?? null,
-        resultDeliveryStatus: 'pending',
-        groupNoticeStatus: 'pending',
-        audienceScope,
-        resultMessageId: null,
-        resultDestination: null,
-        webCapabilityRevoked: false,
-        pinnedAt: this.nowIso(),
-      }
+      const record = this.buildDeliveryPinRecord(deliveryKey, requestedGeneration, options)
       await this.pinnedDeliveries.put(deliveryKey, record)
       return record
     })
