@@ -271,6 +271,125 @@ describe('Phase C Desktop UI components', () => {
     })
   })
 
+  it('surfaces TASK_ADMISSION_DUPLICATE conflict alert without success notice and refreshes stale pending state in CloudTasksArtifactsSection (F3-R1/F3-R2)', async () => {
+    const taskPendingDelivery: CloudAuthorizedTaskClient = {
+      taskId: 'task-conflict-1',
+      deliveryKey: 'org-clarify:22222222-2222-4222-8222-222222222229:carol-admin',
+      tenantId: 'tenant-c',
+      projectCode: 'proj-qinghe',
+      employeeId: 'emp-wf',
+      revisionId: 'rev-c-1',
+      generation: 2,
+      snapshotVersion: 'snap-2',
+      title: '清河补问任务',
+      originAudience: 'private',
+      boundGroupChatId: null,
+      recipientPolicy: 'dm_only',
+      executionStatus: 'completed',
+      deliveryStatus: 'unknown',
+      deliveryChannel: 'feishu',
+      deliveryReceiptKind: 'none',
+      recipientConfirmedAt: null,
+      clarificationStatus: 'answered',
+      pendingClarificationId: null,
+      workflowRunId: null,
+      workflowStep: null,
+      workflowState: null,
+      deliveryMessageId: null,
+      deliveryDestination: 'oc_dm_carol',
+      resultText: '已完成执行，投递结果待确认',
+      resultSha256: null,
+      sourceRefs: ['guidelines.md'],
+      hasPrivateAttachments: false,
+      accessMode: 'owner_private',
+      attachments: [],
+      artifacts: [],
+      createdAt: '2026-12-15T01:00:00.000Z',
+      updatedAt: '2026-12-15T01:06:00.000Z',
+      completedAt: '2026-12-15T01:06:00.000Z',
+    }
+    const stalePendingClar: CloudClarificationClient = {
+      clarificationId: '22222222-2222-4222-8222-222222222229',
+      tenantId: 'tenant-c',
+      projectCode: 'proj-qinghe',
+      taskId: taskPendingDelivery.taskId,
+      deliveryKey: 'dk-orig-conflict-1',
+      sessionId: 'sess-conflict-1',
+      employeeId: taskPendingDelivery.employeeId,
+      revisionId: taskPendingDelivery.revisionId,
+      generation: taskPendingDelivery.generation,
+      channel: 'feishu',
+      appId: 'cli_app_c',
+      enterpriseId: 'org_c',
+      chatId: 'oc_dm_carol',
+      chatType: 'p2p',
+      askerPersonKey: 'feishu:cli_app_c:org_c:open_id:ou_carol',
+      askerMemberId: 'carol-admin',
+      callId: 'call_conflict_1',
+      questionText: '请确认监测站编号？',
+      options: [],
+      state: 'pending',
+      questionMessageId: 'om_q_stale',
+      answerText: null,
+      answerDeliveryKey: null,
+      answeredByMemberId: null,
+      answeredAt: null,
+      resumedDeliveryKey: null,
+      resumedRequestId: null,
+      expiresAt: '2026-12-16T01:00:00.000Z',
+      createdAt: '2026-12-15T01:00:00.000Z',
+      updatedAt: '2026-12-15T01:00:00.000Z',
+    }
+    const persistedAnsweredClar: CloudClarificationClient = {
+      ...stalePendingClar,
+      state: 'answered',
+      answerText: '上游一号站',
+      answerDeliveryKey: taskPendingDelivery.deliveryKey,
+      answeredByMemberId: 'carol-admin',
+      answeredAt: '2026-12-15T01:05:00.000Z',
+    }
+
+    let listClarCall = 0
+    const answerClarification = vi.fn().mockRejectedValue(
+      new Error('TASK_ADMISSION_DUPLICATE: This follow-up question has already been answered'),
+    )
+    const actions: CloudTasksArtifactsActions = {
+      pickDirectory: vi.fn().mockResolvedValue(null),
+      listTasks: vi.fn().mockResolvedValue([taskPendingDelivery]),
+      getTask: vi.fn().mockResolvedValue(taskPendingDelivery),
+      listArtifacts: vi.fn().mockResolvedValue([]),
+      importArtifact: vi.fn(),
+      listContinuations: vi.fn().mockResolvedValue([]),
+      startLocalContinuation: vi.fn(),
+      requestProjectPublication: vi.fn(),
+      listClarifications: vi.fn().mockImplementation(() => {
+        listClarCall += 1
+        return Promise.resolve([listClarCall === 1 ? stalePendingClar : persistedAnsweredClar])
+      }),
+      answerClarification,
+    }
+
+    render(<CloudTasksArtifactsSection orgStatus={ADMIN_ORG_STATUS} actions={actions} t={tZh} />)
+    await screen.findByText(/请确认监测站编号/)
+    expect(screen.getByTestId('cloud-task-status-summary').textContent).toContain(zh.cloudTaskDeliveryUnknown)
+    expect(screen.getByTestId('cloud-task-status-summary').textContent).toContain(zh.cloudTaskReceiptNone)
+    expect(screen.getByTestId('cloud-task-status-summary').textContent).not.toContain(zh.cloudTaskReceiptPlatformMsgId)
+
+    fireEvent.change(screen.getByTestId(`cloud-clarification-input-${stalePendingClar.clarificationId}`), {
+      target: { value: '下游冲突站' },
+    })
+    fireEvent.click(screen.getByTestId(`cloud-clarification-submit-${stalePendingClar.clarificationId}`))
+
+    await waitFor(() => {
+      expect(screen.getByTestId('cloud-tasks-error').textContent).toContain('TASK_ADMISSION_DUPLICATE')
+    })
+    expect(screen.queryByTestId('cloud-tasks-notice')).toBeNull()
+    await waitFor(() => {
+      expect(screen.getByTestId(`cloud-clarification-row-${stalePendingClar.clarificationId}`).textContent).toContain('上游一号站')
+    })
+    expect(screen.getByTestId('cloud-tasks-error').textContent).toContain('TASK_ADMISSION_DUPLICATE')
+  })
+
   it('shows schedules, routes create/stop/reconcile through native broker, and shows honest unavailable notice when unqualified', async () => {
     const rule: CloudScheduleClient = {
       scheduleRuleId: '33333333-3333-4333-8333-333333333333',

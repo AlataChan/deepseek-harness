@@ -148,9 +148,9 @@ export function CloudTasksArtifactsSection({
     }
   }, [actions])
 
-  const refresh = useCallback(async () => {
+  const refresh = useCallback(async (options?: { readonly preserveError?: boolean | undefined }) => {
     setBusy(true)
-    setErrorMsg(null)
+    if (!options?.preserveError) setErrorMsg(null)
     try {
       const savedPromise = actions.listContinuations().catch(() => null)
       if (orgStatus?.connected) {
@@ -165,7 +165,9 @@ export function CloudTasksArtifactsSection({
         if (saved !== null) setContinuations(saved)
       }
     } catch (error) {
-      setErrorMsg(error instanceof Error ? error.message : t('cloudActionError'))
+      if (!options?.preserveError) {
+        setErrorMsg(error instanceof Error ? error.message : t('cloudActionError'))
+      }
     } finally {
       setBusy(false)
     }
@@ -271,7 +273,9 @@ export function CloudTasksArtifactsSection({
       setNotice(t('cloudTaskClarificationAnsweredNotice'))
       await refresh()
     } catch (error) {
+      setNotice(null)
       setErrorMsg(error instanceof Error ? error.message : t('cloudActionError'))
+      await refresh({ preserveError: true })
     } finally {
       setBusy(false)
     }

@@ -475,7 +475,23 @@ describe('Phase C Desktop Host CloudPublishStore integration', () => {
       answerText: '清河北段一号站点',
     })
     expect(answered.clarification.state).toBe('answered')
+    expect(answered.replayed).toBe(false)
     expect(answered.taskId).toBe('task-desk-clar-1')
     expect(answered.resultText).toContain('清河北段一号站点')
+
+    // F3-R1: Exact normalized matching retry succeeds idempotently; differing repeat answer fails with 409 TASK_ADMISSION_DUPLICATE!
+    const matchingRetry = await aliceDesk.answerCloudClarification({
+      clarificationId: savedClar.clarificationId,
+      answerText: '  清河北段一号站点  ',
+    })
+    expect(matchingRetry.replayed).toBe(true)
+    expect(matchingRetry.clarification.answerText).toBe('清河北段一号站点')
+
+    await expect(aliceDesk.answerCloudClarification({
+      clarificationId: savedClar.clarificationId,
+      answerText: '清河南段二号冲突答案',
+    })).rejects.toThrow(/TASK_ADMISSION_DUPLICATE/)
+    const persistedAfterConflict = await aliceDesk.listCloudClarifications({ state: 'answered' })
+    expect(persistedAfterConflict.find(c => c.clarificationId === savedClar.clarificationId)?.answerText).toBe('清河北段一号站点')
   })
 })

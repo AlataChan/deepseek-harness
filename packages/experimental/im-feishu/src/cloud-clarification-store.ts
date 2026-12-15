@@ -365,30 +365,7 @@ export class CloudClarificationStore {
     if (trimmed === '' || trimmed.length > 4000) {
       throw new TaskAdmissionError('ambiguous', 'Clarification answer must be 1 to 4000 characters')
     }
-    const existing = this.clarifications.get(input.clarificationId)
-    if (!existing) {
-      throw new TaskAdmissionError('stale', 'Clarification question was not found')
-    }
-    if (existing.state === 'answered' && existing.answerDeliveryKey === input.answerDeliveryKey) {
-      const liveCheck = input.verifyLiveGrant(existing)
-      if (!liveCheck.allowed) {
-        throw new TaskAdmissionError('revoked', liveCheck.reason)
-      }
-      return { record: existing, replayed: true }
-    }
-    const nowMs = this.now().getTime()
-    const nowIso = new Date(nowMs).toISOString()
-    let updatedRecord: CloudClarificationRecord | undefined
-    await this.clarifications.update(input.clarificationId, (record) => {
-      if (record.state === 'answered') {
-        throw new TaskAdmissionError('duplicate', 'This follow-up question has already been answered')
-      }
-      if (record.state === 'cancelled') {
-        throw new TaskAdmissionError('stale', 'This follow-up question was cancelled')
-      }
-      if (record.state === 'expired' || Date.parse(record.expiresAt) <= nowMs) {
-        throw new TaskAdmissionError('stale', 'This follow-up question has expired')
-      }
+    const assertAuthorizedAsker = (record: CloudClarificationRecord): void => {
       if (input.conversation !== undefined) {
         if (
           record.channel !== input.conversation.channel
@@ -408,6 +385,39 @@ export class CloudClarificationStore {
       if (!liveCheck.allowed) {
         throw new TaskAdmissionError('revoked', liveCheck.reason)
       }
+    }
+    const existing = this.clarifications.get(input.clarificationId)
+    if (!existing) {
+      throw new TaskAdmissionError('stale', 'Clarification question was not found')
+    }
+    if (existing.state === 'answered') {
+      assertAuthorizedAsker(existing)
+      if (existing.answerDeliveryKey === input.answerDeliveryKey && existing.answerText === trimmed) {
+        return { record: existing, replayed: true }
+      }
+      throw new TaskAdmissionError('duplicate', 'This follow-up question has already been answered')
+    }
+    const nowMs = this.now().getTime()
+    const nowIso = new Date(nowMs).toISOString()
+    let updatedRecord: CloudClarificationRecord | undefined
+    let replayed = false
+    await this.clarifications.update(input.clarificationId, (record) => {
+      if (record.state === 'answered') {
+        assertAuthorizedAsker(record)
+        if (record.answerDeliveryKey === input.answerDeliveryKey && record.answerText === trimmed) {
+          updatedRecord = record
+          replayed = true
+          return record
+        }
+        throw new TaskAdmissionError('duplicate', 'This follow-up question has already been answered')
+      }
+      if (record.state === 'cancelled') {
+        throw new TaskAdmissionError('stale', 'This follow-up question was cancelled')
+      }
+      if (record.state === 'expired' || Date.parse(record.expiresAt) <= nowMs) {
+        throw new TaskAdmissionError('stale', 'This follow-up question has expired')
+      }
+      assertAuthorizedAsker(record)
       updatedRecord = {
         ...record,
         state: 'answered',
@@ -424,7 +434,7 @@ export class CloudClarificationStore {
     if (!updatedRecord) {
       throw new TaskAdmissionError('stale', 'Failed to persist clarification answer')
     }
-    return { record: updatedRecord, replayed: false }
+    return { record: updatedRecord, replayed }
   }
 
   /**
