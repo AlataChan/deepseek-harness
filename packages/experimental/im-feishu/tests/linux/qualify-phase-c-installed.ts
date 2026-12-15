@@ -384,6 +384,7 @@ async function waitForInstalledReady(): Promise<{
   readonly status: number
   readonly manifestVersions: readonly number[]
   readonly units: Record<string, number>
+  readonly ingressUnits: Record<string, number>
 }> {
   for (let i = 0; i < 90; i += 1) {
     const res = await insideExit([
@@ -408,10 +409,15 @@ async function waitForInstalledReady(): Promise<{
        const rows = db.prepare('SELECT name, version FROM units').all();
        db.close();
        const units = Object.fromEntries(rows.map(r => [r.name, r.version]));
+       const idb = new DatabaseSync('/var/lib/dsh-im/ingress/ingress.sqlite', { readOnly: true });
+       const irows = idb.prepare('SELECT name, version FROM units').all();
+       idb.close();
+       const ingressUnits = Object.fromEntries(irows.map(r => [r.name, r.version]));
        console.log(JSON.stringify({
          status: caps.status,
          manifestVersions: caps.body?.capabilities?.manifestVersions ?? [],
          units,
+         ingressUnits,
        }));`,
     ])
     if (res.code === 0 && res.stdout.length > 0) {
@@ -419,8 +425,14 @@ async function waitForInstalledReady(): Promise<{
         readonly status: number
         readonly manifestVersions: readonly number[]
         readonly units: Record<string, number>
+        readonly ingressUnits: Record<string, number>
       }
-      if (parsed.status === 200 && parsed.units.im_cloud_deployment === 5 && parsed.units.im_cloud_dingtalk === 1) {
+      if (
+        parsed.status === 200
+        && parsed.units.im_cloud_deployment === 5
+        && parsed.units.im_cloud_dingtalk === 1
+        && parsed.ingressUnits.im_ingress_scheduled_deliveries === 1
+      ) {
         return parsed
       }
     }
@@ -524,9 +536,19 @@ async function main(): Promise<void> {
   ] as const) {
     requireCondition(ready.units[domain] === version, `Missing or mismatched domain ${domain}: ${JSON.stringify(ready.units)}`)
   }
+  for (const [domain, version] of [
+    ['im_ingress_deployment_routes', 2],
+    ['im_ingress_scheduled_deliveries', 1],
+  ] as const) {
+    requireCondition(
+      ready.ingressUnits[domain] === version,
+      `Missing or mismatched ingress domain ${domain}: ${JSON.stringify(ready.ingressUnits)}`,
+    )
+  }
   recordCheck('installed_systemd_and_phase_c_domains_ready', {
     manifestVersions: ready.manifestVersions,
     units: ready.units,
+    ingressUnits: ready.ingressUnits,
     crossUidSecretDenied: true,
   })
 
@@ -933,14 +955,18 @@ async function waitFor(fn, label, timeoutMs = 25_000) {
   throw new Error('Timed out waiting for ' + label);
 }
 
-// 1) Uncertain occurrence MUST NOT have auto-replayed across systemd restart!
+// 1) F1: Uncertain occurrence MUST NOT have auto-replayed across systemd restart & must have persisted sendStartedAt!
 const feishuSchedSendsAfterRestart = (await readJsonl(FEISHU_LOG)).filter(e => e.text.includes('INST_SCHED_FEISHU_BODY')).length;
 if (feishuSchedSendsAfterRestart !== 1) {
   throw new Error('Uncertain scheduled delivery auto-replayed across restart! count=' + feishuSchedSendsAfterRestart);
 }
 const uncList = await client.listOrgScheduleOccurrences(st.aliceToken, { deliveryStatus: 'uncertain' });
-if (!uncList.occurrences.some(o => o.occurrenceKey === st.uncertainOccurrenceKey)) {
+const uncOcc = uncList.occurrences.find(o => o.occurrenceKey === st.uncertainOccurrenceKey);
+if (!uncOcc) {
   throw new Error('Uncertain occurrence did not survive systemd restart');
+}
+if (typeof uncOcc.sendStartedAt !== 'string' || uncOcc.sendStartedAt.length === 0) {
+  throw new Error('F1 violation: uncertain occurrence missing durable pre-send sendStartedAt: ' + JSON.stringify(uncOcc));
 }
 const reconciledUnc = await client.reconcileScheduleOccurrence(st.adminSessionToken, {
   occurrenceKey: st.uncertainOccurrenceKey, action: 'confirm_delivered', note: 'Verified after systemd restart',
@@ -1020,8 +1046,39 @@ if (!cliCap.ok || !cliCap.readiness.workflows.qualified) throw new Error('Instal
 const cliDt = await runInstalledCli(['dingtalk-status']);
 if (!cliDt.ok || cliDt.routeConfig.attachmentsStatus !== 'pending_qualification') throw new Error('Installed CLI dingtalk-status failed');
 const cliAns = await runInstalledCli(['clarification-answer', '--clarification-id', st.clarificationId, '--answer', 'North Basin Answer']);
-if (!cliAns.ok || cliAns.taskId !== st.clarificationTaskId || cliAns.sessionId !== st.clarificationSessionId || !String(cliAns.resultText).includes('INST_CLAR_RESUMED_OK')) {
-  throw new Error('Installed CLI clarification-answer failed: ' + JSON.stringify(cliAns));
+if (
+  !cliAns.ok
+  || cliAns.taskId !== st.clarificationTaskId
+  || cliAns.sessionId !== st.clarificationSessionId
+  || cliAns.executionStatus !== 'completed'
+  || cliAns.deliveryStatus !== 'sent'
+  || cliAns.deliveryReceiptKind !== 'platform_message_id'
+  || cliAns.deliveryDestination !== 'oc_dm_alice'
+  || !String(cliAns.resultText).includes('INST_CLAR_RESUMED_OK')
+) {
+  throw new Error('F3 Installed CLI clarification-answer failed: ' + JSON.stringify(cliAns));
+}
+await waitFor(
+  async () => (await readJsonl(FEISHU_LOG)).find(e => e.chatId === 'oc_dm_alice' && e.text.includes('INST_CLAR_RESUMED_OK')),
+  'F3 resumed clarification Feishu DM delivery',
+);
+const clarTask = await client.getCloudTask(st.aliceToken, st.clarificationTaskId);
+if (
+  clarTask.executionStatus !== 'completed'
+  || clarTask.deliveryStatus !== 'sent'
+  || clarTask.deliveryReceiptKind !== 'platform_message_id'
+  || clarTask.deliveryDestination !== 'oc_dm_alice'
+  || clarTask.clarificationStatus !== 'answered'
+) {
+  throw new Error('F3 task execution/delivery settlement mismatch: ' + JSON.stringify(clarTask));
+}
+const cliAnsReplay = await runInstalledCli(['clarification-answer', '--clarification-id', st.clarificationId, '--answer', 'North Basin Answer']);
+if (!cliAnsReplay.ok || cliAnsReplay.replayed !== true || cliAnsReplay.executionStatus !== 'completed' || cliAnsReplay.deliveryStatus !== 'sent') {
+  throw new Error('F3 clarification-answer replay failed: ' + JSON.stringify(cliAnsReplay));
+}
+const clarFeishuDeliveries = (await readJsonl(FEISHU_LOG)).filter(e => e.chatId === 'oc_dm_alice' && e.text.includes('INST_CLAR_RESUMED_OK')).length;
+if (clarFeishuDeliveries !== 1) {
+  throw new Error('F3 clarification replay duplicated Feishu DM delivery! count=' + clarFeishuDeliveries);
 }
 let cliRoleRestricted = false;
 try {
@@ -1048,6 +1105,7 @@ const wfDerived = await deriveCloudReleaseFromLocalAuthoring({
   selectedRelativePaths: ['guidelines.md'], groupReadablePaths: ['guidelines.md'], guidelinesFile: 'guidelines.md',
   defaultModelRoute: route, defaultModelCredentialRef: 'cred-deepseek-prod',
   desiredAudience: { dmMode: 'verified_grant_only', groupReadable: true, groupDeliveryPolicy: 'dm_only', readers: [ALICE], approvers: [ALICE] },
+  supportedWorkflows: cliCap.readiness.workflows.supportedWorkflows,
   inventory: caps,
 });
 if (wfDerived.manifest.manifestVersion !== CLOUD_RELEASE_MANIFEST_V4 || !wfDerived.validation.ok) {
@@ -1078,15 +1136,42 @@ const wfReadiness = await client.getOrgPhaseCReadiness(st.aliceToken);
 if (wfReadiness.activeTarget.dispatchKind !== 'flow' || wfReadiness.activeTarget.workflowId !== 'qinghe-application-checklist') {
   throw new Error('Active target did not reflect v4 workflow: ' + JSON.stringify(wfReadiness.activeTarget));
 }
+// F2: Negotiated v4 active capability status vs legacy strict Phase A response + CLI inspect
+const v4CapStatus = await client.getCapabilityStatus(st.aliceToken, { includeWorkflowDetails: true });
+if (
+  v4CapStatus?.activeRevision?.sourceKind !== 'workflow'
+  || v4CapStatus?.activeRevision?.workflowTarget?.workflowId !== 'qinghe-application-checklist'
+  || v4CapStatus?.activeRevision?.workflowTarget?.workflowVersion !== '1.0.0'
+) {
+  throw new Error('F2 v4 capability status missing workflowTarget: ' + JSON.stringify(v4CapStatus));
+}
+const legacyCapStatus = await client.getCapabilityStatus(st.aliceToken);
+if (
+  legacyCapStatus?.activeRevision?.sourceKind !== null
+  || (legacyCapStatus?.activeRevision !== null && 'workflowTarget' in legacyCapStatus.activeRevision)
+) {
+  throw new Error('F2 legacy capability status broke Phase A compatibility: ' + JSON.stringify(legacyCapStatus));
+}
+const cliInspect = await runInstalledCli(['inspect']);
+if (
+  !cliInspect.ok
+  || cliInspect.capabilityStatus?.activeRevision?.sourceKind !== 'workflow'
+  || cliInspect.capabilityStatus?.activeRevision?.workflowTarget?.workflowId !== 'qinghe-application-checklist'
+) {
+  throw new Error('F2 installed CLI inspect missing v4 workflow active status: ' + JSON.stringify(cliInspect.capabilityStatus));
+}
 
 await rm(st.workDir, { recursive: true, force: true }).catch(() => undefined);
 console.log(JSON.stringify({
   ok: true,
   uncertainHeldAndReconciled: true,
+  f1SendStartedAtPersisted: true,
   stoppedPersisted: true,
   dingTalkRevocationPersisted: true,
   clarificationResumedViaCliAfterRestart: true,
+  f3ClarificationDeliverySettledAndDeduplicated: true,
   v4WorkflowVerified: true,
+  f2NegotiatedV4StatusAndLegacyCompatVerified: true,
 }));
 `
   const stage2Out = await inside('/opt/octopus/current/bin/node', '--input-type=module', '-e', stage2Script)
