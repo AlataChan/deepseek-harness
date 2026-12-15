@@ -43,8 +43,11 @@ import type {
   CloudArtifactVersionClient,
   CloudAuthorizedTaskClient,
   CloudCapabilityStatusClient,
+  CloudClarificationAnswerResultClient,
+  CloudClarificationClient,
   CloudContinuationLinkInput,
   CloudContinuationRecordClient,
+  CloudDingTalkOrgStatusClient,
   CloudFirstAdminBeginInput,
   CloudFirstAdminBeginResult,
   CloudGroupBindingBeginInput,
@@ -58,6 +61,7 @@ import type {
   CloudInviteInspectInput,
   CloudInviteInspectResult,
   CloudOrgConnectionSummary,
+  CloudPhaseCReadinessClient,
   CloudPreflightInput,
   CloudPreflightResult,
   CloudProbeResult,
@@ -74,6 +78,8 @@ import type {
   CloudReleaseOwnershipResult,
   CloudRollbackInput,
   CloudSaveFirstAdminDeviceInput,
+  CloudScheduleClient,
+  CloudScheduleOccurrenceClient,
   CloudServerValidationResult,
   CloudStageInput,
   CloudStageResult,
@@ -1236,6 +1242,99 @@ export default class DesktopIm extends TypertRemoteService {
   async dispatchCloudProjectPublication(publicationId: string): Promise<{ readonly record: CloudProjectPublicationRecordClient }> {
     await this.ensureReady()
     return this.cloudPublishStore.dispatchCloudProjectPublication(publicationId)
+  }
+
+  /**
+   * Read the truthful Linux Phase C capability readiness snapshot (scheduling, standing teams,
+   * declarative workflows, and Feishu/DingTalk per-feature qualification).
+   * @returns Verified Phase C readiness snapshot.
+   */
+  @Remote
+  async getCloudPhaseCReadiness(): Promise<CloudPhaseCReadinessClient> {
+    await this.ensureReady()
+    return this.cloudPublishStore.getCloudPhaseCReadiness()
+  }
+
+  /**
+   * List durable follow-up clarifications visible to the enrolled organization member.
+   * @param filter - Optional project, task, or state filter.
+   * @returns Matching clarification records.
+   */
+  @Remote
+  async listCloudClarifications(filter?: {
+    readonly projectCode?: string | undefined
+    readonly taskId?: string | undefined
+    readonly state?: 'pending' | 'answered' | 'expired' | 'cancelled' | undefined
+  }): Promise<readonly CloudClarificationClient[]> {
+    await this.ensureReady()
+    return this.cloudPublishStore.listCloudClarifications(filter)
+  }
+
+  /**
+   * Answer a pending follow-up clarification as the authorized asker and resume the original task/session.
+   * @param input - Clarification UUID and non-empty answer text.
+   * @returns Updated clarification record and resumed execution outcome.
+   */
+  @Remote
+  async answerCloudClarification(input: {
+    readonly clarificationId: string
+    readonly answerText: string
+  }): Promise<CloudClarificationAnswerResultClient> {
+    await this.ensureReady()
+    return this.cloudPublishStore.answerCloudClarification(input)
+  }
+
+  /**
+   * List durable cloud schedules visible to the enrolled organization member.
+   * @param filter - Optional project or lifecycle state filter.
+   * @returns Matching schedules.
+   */
+  @Remote
+  async listCloudSchedules(filter?: {
+    readonly projectCode?: string | undefined
+    readonly state?: 'active' | 'paused' | 'stopped' | 'completed' | undefined
+  }): Promise<readonly CloudScheduleClient[]> {
+    await this.ensureReady()
+    return this.cloudPublishStore.listCloudSchedules(filter)
+  }
+
+  /**
+   * Fetch one cloud schedule and its occurrence history.
+   * @param scheduleRuleId - Schedule UUID.
+   * @returns Schedule record and ordered occurrences.
+   */
+  @Remote
+  async getCloudSchedule(scheduleRuleId: string): Promise<{
+    readonly schedule: CloudScheduleClient
+    readonly occurrences: readonly CloudScheduleOccurrenceClient[]
+  }> {
+    await this.ensureReady()
+    return this.cloudPublishStore.getCloudSchedule(scheduleRuleId)
+  }
+
+  /**
+   * List scheduled execution & delivery occurrences visible to the enrolled organization member.
+   * @param filter - Optional schedule, project, or delivery status filter.
+   * @returns Matching occurrence records.
+   */
+  @Remote
+  async listCloudScheduleOccurrences(filter?: {
+    readonly scheduleRuleId?: string | undefined
+    readonly projectCode?: string | undefined
+    readonly deliveryStatus?: 'pending' | 'sent' | 'platform_accepted' | 'uncertain' | 'suppressed' | 'failed' | undefined
+  }): Promise<readonly CloudScheduleOccurrenceClient[]> {
+    await this.ensureReady()
+    return this.cloudPublishStore.listCloudScheduleOccurrences(filter)
+  }
+
+  /**
+   * Read the tenant's non-secret DingTalk route config, live listener state, participants, and bound groups.
+   * @returns DingTalk channel status snapshot.
+   */
+  @Remote
+  async getCloudDingTalkStatus(): Promise<CloudDingTalkOrgStatusClient> {
+    await this.ensureReady()
+    return this.cloudPublishStore.getCloudDingTalkStatus()
   }
 
   /**

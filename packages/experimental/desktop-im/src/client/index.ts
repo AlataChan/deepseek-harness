@@ -16,8 +16,11 @@ import {
   cloudArtifactVersionClientSchema,
   cloudAuthorizedTaskClientSchema,
   cloudCapabilityStatusClientSchema,
+  cloudClarificationAnswerResultClientSchema,
+  cloudClarificationClientSchema,
   cloudContinuationRecordClientSchema,
   type CloudContinuationRecordClient,
+  cloudDingTalkOrgStatusClientSchema,
   cloudFirstAdminBeginResultSchema,
   cloudGroupBindingBeginResultSchema,
   cloudGroupBindingConfirmResultSchema,
@@ -26,6 +29,7 @@ import {
   cloudInviteClaimResultSchema,
   cloudInviteInspectResultSchema,
   cloudOrgConnectionSummarySchema,
+  cloudPhaseCReadinessClientSchema,
   cloudPreflightResultSchema,
   cloudProjectPublicationBrokerContextSchema,
   cloudProjectPublicationRecordClientSchema,
@@ -33,6 +37,8 @@ import {
   cloudPublicationRequestClientSchema,
   cloudPublicationRequestSubmitResultSchema,
   cloudReleaseOwnershipResultSchema,
+  cloudScheduleClientSchema,
+  cloudScheduleOccurrenceClientSchema,
   cloudStageResultSchema,
   cloudValidationReportClientSchema,
   publishCandidateSchema,
@@ -149,10 +155,19 @@ export function apply(ctx: Context): void {
     const value = await call('desktopIm/getCloudCapabilityStatus', {}, signal)
     return value === null || value === undefined ? null : cloudCapabilityStatusClientSchema.parse(value)
   }
+  const getPhaseCReadiness = async (signal?: AbortSignal) => {
+    const value = await call('desktopIm/getCloudPhaseCReadiness', {}, signal)
+    return value === null || value === undefined ? null : cloudPhaseCReadinessClientSchema.parse(value)
+  }
+  const getDingTalkStatus = async (signal?: AbortSignal) => cloudDingTalkOrgStatusClientSchema.parse(
+    await call('desktopIm/getCloudDingTalkStatus', {}, signal),
+  )
   const cloudActions = {
     shared,
     pickDirectory,
     getCapabilityStatus,
+    getPhaseCReadiness,
+    getDingTalkStatus,
     getStatus: async signal => residentAdminStatusSchema.parse(await call('desktopIm/getResidentAdminStatus', {}, signal)),
     configureEndpoint: async input => residentAdminStatusSchema.parse(await call('desktopIm/configureResidentAdmin', { input })),
     probeServer: async () => z.object({
@@ -337,6 +352,20 @@ export function apply(ctx: Context): void {
         idempotentReplay: z.boolean(),
       }).strict().parse(
         await call('desktopIm/requestCloudProjectPublication', { input }),
+      ),
+      listClarifications: async filter => z.array(cloudClarificationClientSchema).parse(
+        await call('desktopIm/listCloudClarifications', filter === undefined ? {} : { filter }),
+      ),
+      answerClarification: async input => cloudClarificationAnswerResultClientSchema.parse(
+        await call('desktopIm/answerCloudClarification', { input }),
+      ),
+    },
+    schedules: {
+      listSchedules: async filter => z.array(cloudScheduleClientSchema).parse(
+        await call('desktopIm/listCloudSchedules', filter === undefined ? {} : { filter }),
+      ),
+      listOccurrences: async filter => z.array(cloudScheduleOccurrenceClientSchema).parse(
+        await call('desktopIm/listCloudScheduleOccurrences', filter === undefined ? {} : { filter }),
       ),
     },
     projectPublications: {

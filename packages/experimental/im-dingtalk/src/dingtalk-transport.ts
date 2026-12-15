@@ -169,12 +169,20 @@ export class DingTalkTransport {
     }
   }
 
-  /** Whether separately qualified DingTalk proactive OpenAPI delivery is enabled on this transport. */
+  /**
+   * Whether separately qualified DingTalk proactive OpenAPI delivery is enabled on this transport.
+   *
+   * @returns `true` when proactive OpenAPI credentials and config are active.
+   */
   isProactiveQualified(): boolean {
     return this.proactiveClient !== undefined
   }
 
-  /** Whether opt-in group chat normalization is enabled on this transport. */
+  /**
+   * Whether opt-in group chat normalization is enabled on this transport.
+   *
+   * @returns `true` when `allowGroupChat` is enabled.
+   */
   allowsGroupChat(): boolean {
     return this.config.allowGroupChat
   }

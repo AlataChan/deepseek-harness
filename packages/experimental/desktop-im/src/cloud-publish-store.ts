@@ -44,14 +44,18 @@ import {
   cloudActivateInputSchema,
   cloudArtifactImportInputSchema,
   cloudAuthorizedTaskClientSchema,
+  cloudClarificationAnswerResultClientSchema,
+  cloudClarificationClientSchema,
   cloudContinuationLinkInputSchema,
   cloudContinuationRecordClientSchema,
   cloudContinuationReferenceClientSchema,
+  cloudDingTalkOrgStatusClientSchema,
   cloudFirstAdminBeginInputSchema,
   cloudGroupBindingBeginInputSchema,
   cloudGroupBindingConfirmInputSchema,
   cloudInviteClaimInputSchema,
   cloudInviteInspectInputSchema,
+  cloudPhaseCReadinessClientSchema,
   cloudPreflightInputSchema,
   cloudProjectPublicationBrokerPrepareInputSchema,
   cloudProjectPublicationRequestInputSchema,
@@ -59,6 +63,8 @@ import {
   cloudPublishDraftSchema,
   cloudRollbackInputSchema,
   cloudSaveFirstAdminDeviceInputSchema,
+  cloudScheduleClientSchema,
+  cloudScheduleOccurrenceClientSchema,
   cloudStageInputSchema,
   residentAdminEndpointInputSchema,
   residentAdminEndpointUrlClientSchema,
@@ -72,8 +78,11 @@ import {
   type CloudArtifactVersionClient,
   type CloudAuthorizedTaskClient,
   type CloudCapabilityStatusClient,
+  type CloudClarificationAnswerResultClient,
+  type CloudClarificationClient,
   type CloudContinuationLinkInput,
   type CloudContinuationRecordClient,
+  type CloudDingTalkOrgStatusClient,
   type CloudFirstAdminBeginInput,
   type CloudFirstAdminBeginResult,
   type CloudGroupBindingBeginInput,
@@ -86,8 +95,11 @@ import {
   type CloudInviteInspectInput,
   type CloudInviteInspectResult,
   type CloudOrgConnectionSummary,
+  type CloudPhaseCReadinessClient,
   type CloudPreflightInput,
   type CloudPreflightResult,
+  type CloudScheduleClient,
+  type CloudScheduleOccurrenceClient,
   type CloudProjectPublicationBrokerContext,
   type CloudProjectPublicationBrokerPrepareInput,
   type CloudProjectPublicationRecordClient,
@@ -2052,6 +2064,112 @@ export class CloudPublishStore {
     const { client, deviceToken } = await this.requireEnrolledDeviceLocked()
     const task = await this.callAdmin(() => client.getCloudTask(deviceToken, trimmed))
     return cloudAuthorizedTaskClientSchema.parse(task)
+  }
+
+  /**
+   * Read the truthful Linux Phase C capability readiness snapshot for the enrolled organization device.
+   *
+   * @returns Verified Phase C capability readiness snapshot.
+   */
+  async getCloudPhaseCReadiness(): Promise<CloudPhaseCReadinessClient> {
+    const { client, deviceToken } = await this.requireEnrolledDeviceLocked()
+    const readiness = await this.callAdmin(() => client.getOrgPhaseCReadiness(deviceToken))
+    return cloudPhaseCReadinessClientSchema.parse(readiness)
+  }
+
+  /**
+   * List durable follow-up clarifications visible to the enrolled organization member.
+   *
+   * @param filter - Optional project, task, or clarification state filter.
+   * @returns Matching saved clarification records.
+   */
+  async listCloudClarifications(filter?: {
+    readonly projectCode?: string | undefined
+    readonly taskId?: string | undefined
+    readonly state?: 'pending' | 'answered' | 'expired' | 'cancelled' | undefined
+  }): Promise<readonly CloudClarificationClient[]> {
+    const { client, deviceToken } = await this.requireEnrolledDeviceLocked()
+    const clarifications = await this.callAdmin(() => client.listCloudClarifications(deviceToken, filter))
+    return z.array(cloudClarificationClientSchema).parse(clarifications)
+  }
+
+  /**
+   * Submit an authenticated answer from the authorized asker to resume a paused cloud task.
+   *
+   * @param input - Clarification UUID and non-empty answer text.
+   * @returns Updated clarification record and resumed task execution status.
+   */
+  async answerCloudClarification(input: {
+    readonly clarificationId: string
+    readonly answerText: string
+  }): Promise<CloudClarificationAnswerResultClient> {
+    const clarificationId = z.uuid().parse(input.clarificationId)
+    const answerText = input.answerText.trim()
+    if (!answerText) throw new RemoteError('desktopIm/cloud-invalid-input', 'answerText is required', {})
+    const { client, deviceToken } = await this.requireEnrolledDeviceLocked()
+    const result = await this.callAdmin(() => client.answerCloudClarification(deviceToken, { clarificationId, answerText }))
+    return cloudClarificationAnswerResultClientSchema.parse(result)
+  }
+
+  /**
+   * List durable cloud schedules visible to the enrolled organization member.
+   *
+   * @param filter - Optional project or lifecycle state filter.
+   * @returns Matching schedules.
+   */
+  async listCloudSchedules(filter?: {
+    readonly projectCode?: string | undefined
+    readonly state?: 'active' | 'paused' | 'stopped' | 'completed' | undefined
+  }): Promise<readonly CloudScheduleClient[]> {
+    const { client, deviceToken } = await this.requireEnrolledDeviceLocked()
+    const listed = await this.callAdmin(() => client.listOrgSchedules(deviceToken, filter))
+    return z.array(cloudScheduleClientSchema).parse(listed.schedules)
+  }
+
+  /**
+   * Read one cloud schedule and its ordered occurrence history.
+   *
+   * @param scheduleRuleId - Schedule UUID.
+   * @returns Schedule record and occurrence history.
+   */
+  async getCloudSchedule(scheduleRuleId: string): Promise<{
+    readonly schedule: CloudScheduleClient
+    readonly occurrences: readonly CloudScheduleOccurrenceClient[]
+  }> {
+    const id = z.uuid().parse(scheduleRuleId)
+    const { client, deviceToken } = await this.requireEnrolledDeviceLocked()
+    const detail = await this.callAdmin(() => client.getOrgSchedule(deviceToken, id))
+    return {
+      schedule: cloudScheduleClientSchema.parse(detail.schedule),
+      occurrences: z.array(cloudScheduleOccurrenceClientSchema).parse(detail.occurrences),
+    }
+  }
+
+  /**
+   * List durable scheduled execution & delivery occurrences visible to the enrolled member.
+   *
+   * @param filter - Optional schedule, project, or delivery status filter.
+   * @returns Matching occurrences ordered newest first.
+   */
+  async listCloudScheduleOccurrences(filter?: {
+    readonly scheduleRuleId?: string | undefined
+    readonly projectCode?: string | undefined
+    readonly deliveryStatus?: 'pending' | 'sent' | 'platform_accepted' | 'uncertain' | 'suppressed' | 'failed' | undefined
+  }): Promise<readonly CloudScheduleOccurrenceClient[]> {
+    const { client, deviceToken } = await this.requireEnrolledDeviceLocked()
+    const listed = await this.callAdmin(() => client.listOrgScheduleOccurrences(deviceToken, filter))
+    return z.array(cloudScheduleOccurrenceClientSchema).parse(listed.occurrences)
+  }
+
+  /**
+   * Read non-secret DingTalk channel status, verified participants, and bound group routes.
+   *
+   * @returns DingTalk channel status snapshot.
+   */
+  async getCloudDingTalkStatus(): Promise<CloudDingTalkOrgStatusClient> {
+    const { client, deviceToken } = await this.requireEnrolledDeviceLocked()
+    const status = await this.callAdmin(() => client.getOrgDingTalkStatus(deviceToken))
+    return cloudDingTalkOrgStatusClientSchema.parse(status)
   }
 
   /**

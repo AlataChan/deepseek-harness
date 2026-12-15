@@ -322,12 +322,20 @@ export class CloudScheduleService {
     this.now = options.now ?? (() => new Date())
   }
 
-  /** Whether the underlying `@deepseek-ai/dsh-schedule` service is mounted and attached. */
+  /**
+   * Whether the underlying `@deepseek-ai/dsh-schedule` service is mounted and attached.
+   *
+   * @returns `true` when `scheduleService` is attached.
+   */
   isMounted(): boolean {
     return this.scheduleService !== undefined
   }
 
-  /** Whether the dispatcher is mounted and actively registered for occurrence execution. */
+  /**
+   * Whether the dispatcher is mounted and actively registered for occurrence execution.
+   *
+   * @returns `true` when the service is mounted and the dispatcher is registered.
+   */
   isQualified(): boolean {
     return this.scheduleService !== undefined && this.unregisterDispatcher !== undefined
   }

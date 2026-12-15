@@ -14,6 +14,8 @@ import type {
   CloudArtifactImportResult,
   CloudArtifactVersionClient,
   CloudAuthorizedTaskClient,
+  CloudClarificationAnswerResultClient,
+  CloudClarificationClient,
   CloudContinuationRecordClient,
   CloudOrgConnectionSummary,
   CloudProjectPublicationRecordClient,
@@ -43,6 +45,15 @@ export interface CloudTasksArtifactsActions {
     readonly record: CloudProjectPublicationRecordClient
     readonly idempotentReplay: boolean
   }>
+  listClarifications?(this: void, filter?: {
+    readonly projectCode?: string | undefined
+    readonly taskId?: string | undefined
+    readonly state?: 'pending' | 'answered' | 'expired' | 'cancelled' | undefined
+  }): Promise<readonly CloudClarificationClient[]>
+  answerClarification?(this: void, input: {
+    readonly clarificationId: string
+    readonly answerText: string
+  }): Promise<CloudClarificationAnswerResultClient>
 }
 
 function formatBytes(bytes: number): string {
@@ -65,6 +76,24 @@ function deliveryStatusKey(status: CloudAuthorizedTaskClient['deliveryStatus']):
     case 'sent': return 'cloudTaskDeliverySent'
     case 'unknown': return 'cloudTaskDeliveryUnknown'
     case 'suppressed': return 'cloudTaskDeliverySuppressed'
+  }
+}
+
+function receiptKindKey(kind: CloudAuthorizedTaskClient['deliveryReceiptKind']): ImLocaleKey {
+  switch (kind) {
+    case 'platform_message_id': return 'cloudTaskReceiptPlatformMsgId'
+    case 'platform_accepted': return 'cloudTaskReceiptPlatformAccepted'
+    case 'recipient_confirmed': return 'cloudTaskReceiptRecipientConfirmed'
+    case 'none': return 'cloudTaskReceiptNone'
+  }
+}
+
+function clarificationStateKey(state: CloudClarificationClient['state']): ImLocaleKey {
+  switch (state) {
+    case 'pending': return 'cloudTaskClarificationPending'
+    case 'answered': return 'cloudTaskClarificationAnswered'
+    case 'expired': return 'cloudTaskClarificationExpired'
+    case 'cancelled': return 'cloudTaskClarificationRevoked'
   }
 }
 
@@ -97,6 +126,8 @@ export function CloudTasksArtifactsSection({
   t: Translation
 }) {
   const [tasks, setTasks] = useState<readonly CloudAuthorizedTaskClient[]>([])
+  const [clarifications, setClarifications] = useState<readonly CloudClarificationClient[]>([])
+  const [clarificationAnswers, setClarificationAnswers] = useState<Record<string, string>>({})
   const [continuations, setContinuations] = useState<readonly CloudContinuationRecordClient[]>([])
   const [selectedTaskId, setSelectedTaskId] = useState<string>('')
   const [targetDirectory, setTargetDirectory] = useState<string>('')
@@ -123,9 +154,11 @@ export function CloudTasksArtifactsSection({
     try {
       const savedPromise = actions.listContinuations().catch(() => null)
       if (orgStatus?.connected) {
-        const [list, saved] = await Promise.all([actions.listTasks(), savedPromise])
+        const clarPromise = actions.listClarifications ? actions.listClarifications().catch(() => null) : Promise.resolve(null)
+        const [list, saved, clars] = await Promise.all([actions.listTasks(), savedPromise, clarPromise])
         setTasks(list)
         if (saved !== null) setContinuations(saved)
+        if (clars !== null) setClarifications(clars)
         setSelectedTaskId(prev => (prev && list.some(item => item.taskId === prev) ? prev : (list[0]?.taskId ?? '')))
       } else {
         const saved = await savedPromise
@@ -220,6 +253,25 @@ export function CloudTasksArtifactsSection({
     } catch (error) {
       setNotice(null)
       setErrorMsg(error instanceof Error ? error.message : t('cloudTasksContinuationStartFailed'))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const handleAnswerClarification = async (clarificationId: string) => {
+    if (!actions.answerClarification) return
+    const answerText = (clarificationAnswers[clarificationId] ?? '').trim()
+    if (!answerText) return
+    setBusy(true)
+    setErrorMsg(null)
+    setNotice(null)
+    try {
+      await actions.answerClarification({ clarificationId, answerText })
+      setClarificationAnswers(prev => ({ ...prev, [clarificationId]: '' }))
+      setNotice(t('cloudTaskClarificationAnsweredNotice'))
+      await refresh()
+    } catch (error) {
+      setErrorMsg(error instanceof Error ? error.message : t('cloudActionError'))
     } finally {
       setBusy(false)
     }
@@ -410,12 +462,63 @@ export function CloudTasksArtifactsSection({
 
           {selectedTask && (
             <div className={css.manualSection} data-testid={`cloud-task-card-${selectedTask.taskId}`}>
-              <div className={css.monoMeta}>
-                {`${selectedTask.taskId} · ${selectedTask.projectCode} · ${selectedTask.revisionId} · ${t(executionStatusKey(selectedTask.executionStatus))} · ${t(deliveryStatusKey(selectedTask.deliveryStatus))}`}
+              <div className={css.monoMeta} data-testid="cloud-task-status-summary">
+                {`${selectedTask.taskId} · ${selectedTask.projectCode} · ${selectedTask.revisionId} · ${t(executionStatusKey(selectedTask.executionStatus))} · ${t(deliveryStatusKey(selectedTask.deliveryStatus))} · ${t(receiptKindKey(selectedTask.deliveryReceiptKind))}`}
               </div>
+              {selectedTask.workflowRunId && (
+                <div className={css.monoMeta} data-testid="cloud-task-workflow-checkpoint">
+                  {`${t('cloudTaskWorkflowLabel')} ${selectedTask.workflowRunId} · ${selectedTask.workflowStep ?? '-'} · ${selectedTask.workflowState ?? '-'}`}
+                </div>
+              )}
               {selectedTask.sourceRefs.length > 0 && (
                 <div className={css.monoMeta} data-testid="cloud-task-source-refs">
                   {`${t('cloudTasksSourceRefsLabel')} ${selectedTask.sourceRefs.join(', ')}`}
+                </div>
+              )}
+
+              {actions.listClarifications && (
+                <div data-testid="cloud-task-clarifications">
+                  <h5>{t('cloudTaskClarificationHeading')}</h5>
+                  {clarifications.filter(item => item.taskId === selectedTask.taskId).length === 0 ? (
+                    <p className={css.hint}>{t('cloudTaskClarificationNone')}</p>
+                  ) : (
+                    clarifications
+                      .filter(item => item.taskId === selectedTask.taskId)
+                      .map(item => (
+                        <div key={item.clarificationId} className={css.fileRow} data-testid={`cloud-clarification-row-${item.clarificationId}`}>
+                          <div>
+                            <strong>{item.questionText}</strong>
+                            <div className={css.monoMeta}>
+                              {`${t(clarificationStateKey(item.state))} · ${item.channel}${item.answerText ? ` · ${item.answerText}` : ''}`}
+                            </div>
+                          </div>
+                          {item.state === 'pending' && actions.answerClarification && (
+                            <div className={css.actions}>
+                              <input
+                                type="text"
+                                value={clarificationAnswers[item.clarificationId] ?? ''}
+                                onChange={(e) => {
+                                  const nextVal = e.target.value
+                                  setClarificationAnswers(prev => ({ ...prev, [item.clarificationId]: nextVal }))
+                                }}
+                                placeholder={t('cloudTaskClarificationAnswerPlaceholder')}
+                                disabled={busy}
+                                data-testid={`cloud-clarification-input-${item.clarificationId}`}
+                              />
+                              <button
+                                type="button"
+                                className={css.button}
+                                disabled={busy || !(clarificationAnswers[item.clarificationId] ?? '').trim()}
+                                onClick={() => { void handleAnswerClarification(item.clarificationId) }}
+                                data-testid={`cloud-clarification-submit-${item.clarificationId}`}
+                              >
+                                {t('cloudTaskClarificationSubmitBtn')}
+                              </button>
+                            </div>
+                          )}
+                        </div>
+                      ))
+                  )}
                 </div>
               )}
 

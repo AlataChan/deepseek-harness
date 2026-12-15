@@ -300,7 +300,11 @@ export class CloudDingTalkStore {
     this.now = options.now ?? (() => new Date())
   }
 
-  /** Read the current non-secret DingTalk route configuration, or null if not yet configured. */
+  /**
+   * Read the current non-secret DingTalk route configuration, or null if not yet configured.
+   *
+   * @returns Persisted route configuration or `null`.
+   */
   getRouteConfig(): CloudDingTalkRouteConfig | null {
     return this.routeConfig.get('current') ?? null
   }
@@ -816,7 +820,12 @@ export class CloudDingTalkStore {
     return disabled
   }
 
-  /** List all persisted DingTalk participant grants filtered optionally by project or status. */
+  /**
+   * List all persisted DingTalk participant grants filtered optionally by project or status.
+   *
+   * @param filter - Optional project code and grant status filter.
+   * @returns Matching participant grants ordered newest first.
+   */
   listParticipantGrants(filter: {
     readonly projectCode?: string | undefined
     readonly status?: 'active' | 'revoked' | undefined
@@ -831,7 +840,12 @@ export class CloudDingTalkStore {
       .sort((left, right) => right.confirmedAt.localeCompare(left.confirmedAt))
   }
 
-  /** List all persisted DingTalk group routes filtered optionally by project or enabled state. */
+  /**
+   * List all persisted DingTalk group routes filtered optionally by project or enabled state.
+   *
+   * @param filter - Optional project code and enabled-state filter.
+   * @returns Matching bound group routes ordered newest first.
+   */
   listGroupRoutes(filter: {
     readonly projectCode?: string | undefined
     readonly enabled?: boolean | undefined
@@ -846,7 +860,12 @@ export class CloudDingTalkStore {
       .sort((left, right) => right.confirmedAt.localeCompare(left.confirmedAt))
   }
 
-  /** Find an active participant grant by `(projectCode, clientId, corpId, senderId)` and optional exact DM `conversationId`. */
+  /**
+   * Find an active participant grant by `(projectCode, clientId, corpId, senderId)` and optional exact DM `conversationId`.
+   *
+   * @param query - Identity and optional conversation scope to match.
+   * @returns Active participant grant or `undefined`.
+   */
   findActiveParticipantGrant(query: {
     readonly projectCode: string
     readonly clientId: string
@@ -862,12 +881,23 @@ export class CloudDingTalkStore {
     ))
   }
 
-  /** Find an active participant grant by canonical `personKey`. */
+  /**
+   * Find an active participant grant by canonical `personKey`.
+   *
+   * @param projectCode - Project identifier to scope the lookup.
+   * @param personKey - Canonical DingTalk participant key.
+   * @returns Active participant grant or `undefined`.
+   */
   findActiveGrantByPersonKey(projectCode: string, personKey: string): DingTalkParticipantGrantRecord | undefined {
     return this.listParticipantGrants({ projectCode, status: 'active' }).find(grant => grant.personKey === personKey)
   }
 
-  /** Find an active bound DingTalk group route for `(projectCode, clientId, corpId, conversationId)`. */
+  /**
+   * Find an active bound DingTalk group route for `(projectCode, clientId, corpId, conversationId)`.
+   *
+   * @param query - Project, app, corp, and conversation identifiers.
+   * @returns Active bound group route or `undefined`.
+   */
   findActiveGroupRoute(query: {
     readonly projectCode: string
     readonly clientId: string

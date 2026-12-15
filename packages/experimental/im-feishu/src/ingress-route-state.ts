@@ -432,7 +432,14 @@ export class IngressDeploymentRouteStore implements IngressRouteCoordinator {
     })
   }
 
-  /** Find an active bound DingTalk group route matching `(clientId, corpId, conversationId)`. */
+  /**
+   * Find an active bound DingTalk group route matching `(clientId, corpId, conversationId)`.
+   *
+   * @param clientId - DingTalk application Client ID.
+   * @param corpId - DingTalk enterprise `corpId`.
+   * @param conversationId - DingTalk group `conversationId`.
+   * @returns Matching active group route or `undefined`.
+   */
   findActiveDingTalkGroupRoute(
     clientId: string,
     corpId: string,
@@ -449,7 +456,13 @@ export class IngressDeploymentRouteStore implements IngressRouteCoordinator {
     return undefined
   }
 
-  /** Whether `(clientId, conversationId)` is currently bound as a DingTalk group chat on ingress. */
+  /**
+   * Whether `(clientId, conversationId)` is currently bound as a DingTalk group chat on ingress.
+   *
+   * @param clientId - DingTalk application Client ID.
+   * @param conversationId - DingTalk group `conversationId`.
+   * @returns `true` when an enabled group route exists for that app and conversation.
+   */
   hasBoundDingTalkGroupChat(clientId: string, conversationId: string): boolean {
     for (const [, state] of this.activeRoutes.entries()) {
       for (const route of Object.values(state.dingTalkGroupRoutes)) {

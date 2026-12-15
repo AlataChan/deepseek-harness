@@ -9,6 +9,7 @@ import type {
   CloudActivateInput,
   CloudActivateResult,
   CloudCapabilityStatusClient,
+  CloudDingTalkOrgStatusClient,
   CloudFeishuParticipantClient,
   CloudGroupBindingBeginInput,
   CloudGroupBindingBeginResult,
@@ -17,6 +18,7 @@ import type {
   CloudGroupChallengeClient,
   CloudInspectResult,
   CloudOrgConnectionSummary,
+  CloudPhaseCReadinessClient,
   CloudPreflightInput,
   CloudPreflightResult,
   CloudReleaseOwnershipResult,
@@ -52,6 +54,10 @@ import {
   type CloudTasksArtifactsActions,
 } from './CloudTasksArtifactsSection.tsx'
 import {
+  CloudSchedulesSection,
+  type CloudSchedulesActions,
+} from './CloudSchedulesSection.tsx'
+import {
   CloudProjectPublicationInboxSection,
   countPendingProjectPublications,
   type CloudProjectPublicationInboxActions,
@@ -75,6 +81,8 @@ export interface ResidentCloudActions {
   shared?: SharedEmployeeActions | undefined
   pickDirectory(this: void): Promise<string | null>
   getCapabilityStatus?(this: void, signal?: AbortSignal): Promise<CloudCapabilityStatusClient | null>
+  getPhaseCReadiness?(this: void, signal?: AbortSignal): Promise<CloudPhaseCReadinessClient | null>
+  getDingTalkStatus?(this: void, signal?: AbortSignal): Promise<CloudDingTalkOrgStatusClient>
   getStatus(this: void, signal?: AbortSignal): Promise<ResidentAdminStatus>
   configureEndpoint(this: void, input: ResidentAdminEndpointInput): Promise<ResidentAdminStatus>
   probeServer(this: void): Promise<{ readonly protocolVersion: number; readonly status: ResidentAdminStatus }>
@@ -105,6 +113,8 @@ export interface ResidentCloudActions {
   inbox?: CloudInboxCompanionActions | undefined
   /** Optional Phase B enrolled-device cloud tasks, artifacts, and local continuation actions. */
   tasks?: CloudTasksArtifactsActions | undefined
+  /** Optional Phase C enrolled-device schedule inspection actions. */
+  schedules?: CloudSchedulesActions | undefined
   /** Optional Phase B separate non-host project-owner publication inbox actions. */
   projectPublications?: CloudProjectPublicationInboxActions | undefined
   /** Optional injectable native administrator broker (defaults to Tauri `window.__DSH_ADMIN_BROKER__`). */
@@ -127,6 +137,7 @@ export function ResidentPublishPanel({ actions, localDingTalk, t }: {
   const id = useId()
   const [status, setStatus] = useState<ResidentAdminStatus | null>(null)
   const [capabilityStatus, setCapabilityStatus] = useState<CloudCapabilityStatusClient | null>(null)
+  const [phaseCReadiness, setPhaseCReadiness] = useState<CloudPhaseCReadinessClient | null>(null)
   const [candidates, setCandidates] = useState<readonly PublishCandidate[]>([])
   const [inspectData, setInspectData] = useState<CloudInspectResult | null>(null)
 
@@ -164,7 +175,9 @@ export function ResidentPublishPanel({ actions, localDingTalk, t }: {
   const [errorMessage, setErrorMessage] = useState<string | null>(null)
 
   const hasV2OrgFlow = Boolean(actions.org && actions.review && actions.inbox)
-  const [activeTab, setActiveTab] = useState<'connect' | 'install' | 'review' | 'inbox' | 'tasks' | 'projectPub' | 'feishu' | 'dingtalk'>(
+  const [activeTab, setActiveTab] = useState<
+    'connect' | 'install' | 'review' | 'inbox' | 'tasks' | 'schedules' | 'projectPub' | 'feishu' | 'dingtalk'
+  >(
     hasV2OrgFlow ? 'connect' : 'feishu',
   )
   const [projectPubPendingCount, setProjectPubPendingCount] = useState<number>(0)
@@ -292,6 +305,10 @@ export function ResidentPublishPanel({ actions, localDingTalk, t }: {
         if (actions.getCapabilityStatus) {
           const capRes = await actions.getCapabilityStatus(lifetime.signal).catch(() => null)
           if (!lifetime.signal.aborted) setCapabilityStatus(capRes)
+        }
+        if (actions.getPhaseCReadiness) {
+          const readinessRes = await actions.getPhaseCReadiness(lifetime.signal).catch(() => null)
+          if (!lifetime.signal.aborted) setPhaseCReadiness(readinessRes)
         }
       } else {
         setProjectPubPendingCount(0)
@@ -598,6 +615,18 @@ export function ResidentPublishPanel({ actions, localDingTalk, t }: {
               {t('cloudTabTasksArtifacts')}
             </button>
           )}
+          {actions.schedules && (
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === 'schedules'}
+              className={`${css.tabBtn} ${activeTab === 'schedules' ? css.tabActive : ''}`}
+              onClick={() => { setActiveTab('schedules') }}
+              data-testid="cloud-tab-schedules"
+            >
+              {t('cloudTabSchedules')}
+            </button>
+          )}
           {actions.projectPublications && (
             <button
               type="button"
@@ -638,6 +667,30 @@ export function ResidentPublishPanel({ actions, localDingTalk, t }: {
         </div>
       )}
 
+      {phaseCReadiness && (
+        <div className={css.hint} data-testid="cloud-phase-c-readiness">
+          <strong>{t('cloudPhaseCReadinessHeading')}</strong>
+          {' · '}
+          <span>
+            {phaseCReadiness.scheduling.qualified
+              ? t('cloudPhaseCSchedulerReady')
+              : t('cloudPhaseCSchedulerUnqualified')}
+          </span>
+          {' · '}
+          <span>
+            {phaseCReadiness.standingTeams.qualified
+              ? t('cloudPhaseCTeamsReady')
+              : t('cloudPhaseCTeamsUnqualified')}
+          </span>
+          {' · '}
+          <span>
+            {phaseCReadiness.workflows.qualified
+              ? t('cloudPhaseCWorkflowsReady')
+              : t('cloudPhaseCWorkflowsUnqualified')}
+          </span>
+        </div>
+      )}
+
       {activeTab === 'dingtalk' && orgStatus?.role === 'admin' && orgStatus.nativeAdminDevice && savedLinuxRef && (
         <CloudDingTalkSettings
           connection={savedLinuxRef}
@@ -645,6 +698,9 @@ export function ResidentPublishPanel({ actions, localDingTalk, t }: {
           busy={busy}
           available={orgReachable && isolation?.isolated === true}
           localDingTalk={localDingTalk}
+          orgStatus={orgStatus}
+          phaseCReadiness={phaseCReadiness}
+          getDingTalkOrgStatus={actions.getDingTalkStatus}
           ensureAdminSession={ensureAdminSession}
           onOpenServerUpdate={() => { setActiveTab('install') }}
           t={t}
@@ -712,6 +768,17 @@ export function ResidentPublishPanel({ actions, localDingTalk, t }: {
           orgStatus={orgStatus}
           actions={actions.tasks}
           onPublicationRequested={() => { setProjectPubPendingCount(prev => prev + 1) }}
+          t={t}
+        />
+      )}
+
+      {hasV2OrgFlow && actions.schedules && activeTab === 'schedules' && (
+        <CloudSchedulesSection
+          orgStatus={orgStatus}
+          phaseCReadiness={phaseCReadiness}
+          actions={actions.schedules}
+          broker={broker}
+          ensureAdminSession={ensureAdminSession}
           t={t}
         />
       )}

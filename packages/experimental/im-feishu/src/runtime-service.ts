@@ -479,12 +479,20 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
     this.cloudClarificationStore = services.clarificationStore
   }
 
-  /** Read the attached Phase C conversation and recall store when configured. */
+  /**
+   * Read the attached Phase C conversation and recall store when configured.
+   *
+   * @returns Attached conversation store or `undefined`.
+   */
   getCloudConversationStore(): CloudConversationStore | undefined {
     return this.cloudConversationStore
   }
 
-  /** Read the attached Phase C clarification store when configured. */
+  /**
+   * Read the attached Phase C clarification store when configured.
+   *
+   * @returns Attached clarification store or `undefined`.
+   */
   getCloudClarificationStore(): CloudClarificationStore | undefined {
     return this.cloudClarificationStore
   }
@@ -498,7 +506,11 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
     this.cloudScheduleService = scheduleService
   }
 
-  /** Read the attached Phase C cloud schedule service when configured. */
+  /**
+   * Read the attached Phase C cloud schedule service when configured.
+   *
+   * @returns Attached schedule service or `undefined`.
+   */
   getCloudScheduleService(): CloudScheduleService | undefined {
     return this.cloudScheduleService
   }
@@ -512,7 +524,11 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
     this.cloudDingTalkStore = dingTalkStore
   }
 
-  /** Read the attached Phase C DingTalk store when configured. */
+  /**
+   * Read the attached Phase C DingTalk store when configured.
+   *
+   * @returns Attached DingTalk store or `undefined`.
+   */
   getCloudDingTalkStore(): CloudDingTalkStore | undefined {
     return this.cloudDingTalkStore
   }

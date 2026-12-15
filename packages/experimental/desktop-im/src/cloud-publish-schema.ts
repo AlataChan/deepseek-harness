@@ -1585,3 +1585,273 @@ export const cloudProjectPublicationBrokerContextSchema = z.object({
 
 /** Broker confirmation context returned by `DesktopIm.prepareCloudProjectPublicationBroker`. */
 export type CloudProjectPublicationBrokerContext = z.infer<typeof cloudProjectPublicationBrokerContextSchema>
+
+/** Browser-safe schema for a Phase C durable follow-up clarification question. */
+export const cloudClarificationClientSchema = z.object({
+  clarificationId: z.uuid(),
+  tenantId: z.string().min(1),
+  projectCode: z.string().min(1),
+  taskId: z.string().min(1),
+  deliveryKey: z.string().min(1),
+  sessionId: z.string().min(1),
+  employeeId: z.string().min(1),
+  revisionId: z.string().min(1),
+  generation: z.number().int().nonnegative(),
+  channel: z.enum(['feishu', 'dingtalk']),
+  appId: z.string().min(1),
+  enterpriseId: z.string().min(1),
+  chatId: z.string().min(1),
+  chatType: z.enum(['p2p', 'group']),
+  askerPersonKey: z.string().min(1),
+  askerMemberId: z.string().min(1).nullable(),
+  callId: z.string().min(1).nullable(),
+  questionText: z.string().min(1),
+  options: z.array(z.object({
+    label: z.string().min(1),
+    description: z.string().optional(),
+  }).strict()).default([]),
+  state: z.enum(['pending', 'answered', 'expired', 'cancelled']),
+  askedMessageId: z.string().min(1).nullable(),
+  answerText: z.string().min(1).nullable(),
+  answerDeliveryKey: z.string().min(1).nullable(),
+  resumedRequestId: z.string().min(1).nullable(),
+  answeredByPersonKey: z.string().min(1).nullable(),
+  answeredByMemberId: z.string().min(1).nullable(),
+  answeredAt: z.iso.datetime().nullable(),
+  expiresAt: z.iso.datetime(),
+  createdAt: z.iso.datetime(),
+  updatedAt: z.iso.datetime(),
+}).strict()
+
+/** Client-safe representation of a saved follow-up clarification. */
+export type CloudClarificationClient = z.infer<typeof cloudClarificationClientSchema>
+
+/** Client-safe result returned after answering a saved follow-up clarification. */
+export const cloudClarificationAnswerResultClientSchema = z.object({
+  clarification: cloudClarificationClientSchema,
+  replayed: z.boolean(),
+  resumedDeliveryKey: z.string().min(1),
+  taskId: z.string().min(1),
+  sessionId: z.string().min(1),
+  executionStatus: z.enum(['admitted', 'completed', 'failed', 'cancelled']),
+  resultText: z.string().nullable(),
+}).strict()
+
+/** Result returned when answering a saved follow-up clarification. */
+export type CloudClarificationAnswerResultClient = z.infer<typeof cloudClarificationAnswerResultClientSchema>
+
+/** Browser-safe schema for a tenant-owned Phase C cloud schedule. */
+export const cloudScheduleClientSchema = z.object({
+  scheduleRuleId: z.uuid(),
+  scheduleServiceId: z.string().min(1).nullable(),
+  tenantId: z.string().min(1),
+  projectCode: z.string().min(1),
+  employeeId: z.string().min(1),
+  title: z.string().min(1),
+  prompt: z.string().min(1),
+  timing: z.union([
+    z.object({ kind: z.literal('once'), at: z.iso.datetime() }).strict(),
+    z.object({ kind: z.literal('interval'), everySeconds: z.number().int().positive() }).strict(),
+    z.object({ kind: z.literal('cron'), expr: z.string().min(1), tz: z.string().min(1).optional() }).strict(),
+  ]),
+  clientTimeZone: z.string().min(1),
+  recipient: z.object({
+    channel: z.enum(['feishu', 'dingtalk']),
+    appId: z.string().min(1),
+    enterpriseId: z.string().min(1),
+    personKey: z.string().min(1),
+    memberId: z.string().min(1).nullable(),
+    destinationChatId: z.string().min(1),
+    destinationType: z.enum(['p2p', 'group']),
+  }).strict(),
+  stopCondition: z.object({
+    maxRuns: z.number().int().positive().nullable(),
+    endAt: z.iso.datetime().nullable(),
+    stopOnFailure: z.boolean(),
+  }).strict(),
+  state: z.enum(['active', 'paused', 'stopped', 'completed']),
+  runCount: z.number().int().nonnegative(),
+  consecutiveFailures: z.number().int().nonnegative(),
+  stopReason: z.string().nullable(),
+  createdByMemberId: z.string().min(1),
+  updatedByMemberId: z.string().min(1),
+  stoppedByMemberId: z.string().min(1).nullable(),
+  stoppedAt: z.iso.datetime().nullable(),
+  lastOccurrenceAt: z.iso.datetime().nullable(),
+  createdAt: z.iso.datetime(),
+  updatedAt: z.iso.datetime(),
+}).strict()
+
+/** Client-safe view of a durable cloud schedule. */
+export type CloudScheduleClient = z.infer<typeof cloudScheduleClientSchema>
+
+/** Browser-safe schema for one scheduled execution & delivery occurrence. */
+export const cloudScheduleOccurrenceClientSchema = z.object({
+  occurrenceKey: z.string().min(1),
+  scheduleRuleId: z.uuid(),
+  scheduleServiceId: z.string().min(1).nullable(),
+  tenantId: z.string().min(1),
+  projectCode: z.string().min(1),
+  employeeId: z.string().min(1),
+  occurrenceAt: z.string().min(1),
+  deliveryKey: z.string().min(1),
+  taskId: z.string().min(1).nullable(),
+  sessionId: z.string().min(1).nullable(),
+  revisionId: z.string().min(1).nullable(),
+  generation: z.number().int().nonnegative().nullable(),
+  executionStatus: z.enum(['admitted', 'completed', 'failed', 'skipped_stopped']),
+  deliveryStatus: z.enum(['pending', 'sent', 'platform_accepted', 'uncertain', 'suppressed', 'failed']),
+  deliveryChannel: z.enum(['feishu', 'dingtalk']),
+  deliveryReceiptKind: z.enum(['none', 'platform_message_id', 'platform_accepted', 'recipient_confirmed']),
+  sentMessageId: z.string().min(1).nullable(),
+  recipientConfirmedAt: z.iso.datetime().nullable(),
+  resultText: z.string().nullable(),
+  reason: z.string().nullable(),
+  reconciliationAction: z.enum(['confirm_delivered', 'mark_failed', 'confirm_recipient_receipt']).nullable(),
+  reconciliationNote: z.string().nullable(),
+  reconciledByMemberId: z.string().min(1).nullable(),
+  reconciledAt: z.iso.datetime().nullable(),
+  createdAt: z.iso.datetime(),
+  updatedAt: z.iso.datetime(),
+}).strict()
+
+/** Client-safe view of one scheduled occurrence. */
+export type CloudScheduleOccurrenceClient = z.infer<typeof cloudScheduleOccurrenceClientSchema>
+
+/** Browser-safe schema for truthful Linux Phase C capability readiness. */
+export const cloudPhaseCReadinessClientSchema = z.object({
+  version: z.literal(1),
+  tenantId: z.string().min(1),
+  scheduling: z.object({
+    mounted: z.boolean(),
+    qualified: z.boolean(),
+    dispatcherId: z.string().min(1).nullable(),
+    activeScheduleCount: z.number().int().nonnegative(),
+    uncertainOccurrenceCount: z.number().int().nonnegative(),
+  }).strict(),
+  standingTeams: z.object({
+    provisionerMounted: z.boolean(),
+    toolsMounted: z.boolean(),
+    qualified: z.boolean(),
+    supportedTeams: z.array(z.enum(['document', 'case', 'comms'])),
+  }).strict(),
+  workflows: z.object({
+    mounted: z.boolean(),
+    qualified: z.boolean(),
+    supportedWorkflows: z.array(z.object({
+      workflowId: z.string().min(1),
+      workflowVersion: z.string().min(1),
+      title: z.string().min(1),
+    }).strict()),
+  }).strict(),
+  channels: z.object({
+    feishu: z.object({
+      configured: z.boolean(),
+      listenerState: z.enum(['active', 'stopped', 'not_configured', 'unknown']),
+      textDmQualified: z.boolean(),
+      groupReplyQualified: z.boolean(),
+      proactiveDeliveryQualified: z.boolean(),
+      attachmentsQualified: z.boolean(),
+      approvalCardsQualified: z.boolean(),
+    }).strict(),
+    dingtalk: z.object({
+      configured: z.boolean(),
+      clientId: z.string().min(1).nullable(),
+      corpId: z.string().min(1).nullable(),
+      listenerState: z.enum(['active', 'stopped', 'not_configured', 'unknown']),
+      textDmQualified: z.boolean(),
+      groupOriginalReplyQualified: z.boolean(),
+      proactiveDeliveryQualified: z.boolean(),
+      attachmentsStatus: z.enum(['qualified', 'pending_qualification']),
+      approvalCardsStatus: z.enum(['qualified', 'desktop_fallback_only']),
+      activeParticipantCount: z.number().int().nonnegative(),
+      boundGroupCount: z.number().int().nonnegative(),
+    }).strict(),
+  }).strict(),
+  activeTarget: z.object({
+    revisionId: z.string().min(1),
+    generation: z.number().int().nonnegative(),
+    sourceKind: z.enum(['employee', 'standing_team', 'workflow']).nullable(),
+    dispatchKind: z.enum(['agent', 'standing_team', 'flow']).nullable(),
+    targetId: z.string().min(1).nullable(),
+    targetName: z.string().min(1).nullable(),
+    workflowId: z.string().min(1).nullable(),
+    workflowVersion: z.string().min(1).nullable(),
+  }).strict(),
+}).strict()
+
+/** Client-safe view of Linux Phase C capability readiness. */
+export type CloudPhaseCReadinessClient = z.infer<typeof cloudPhaseCReadinessClientSchema>
+
+/** Browser-safe schema for a verified DingTalk participant grant. */
+export const cloudDingTalkParticipantClientSchema = z.object({
+  grantId: z.uuid(),
+  tenantId: z.string().min(1),
+  organizationName: z.string().min(1),
+  projectCode: z.string().min(1),
+  memberId: z.string().min(1).nullable(),
+  label: z.string().min(1),
+  clientId: z.string().min(1),
+  corpId: z.string().min(1),
+  senderId: z.string().min(1),
+  senderStaffId: z.string().min(1).nullable(),
+  conversationId: z.string().min(1),
+  personKey: z.string().min(1),
+  bindingKey: z.string().min(1),
+  status: z.enum(['active', 'revoked']),
+  confirmedByMemberId: z.string().min(1),
+  confirmedAt: z.iso.datetime(),
+  revokedAt: z.iso.datetime().nullable(),
+  revokedByMemberId: z.string().min(1).nullable(),
+  revokedReason: z.string().nullable(),
+}).strict()
+
+/** Client-safe DingTalk participant grant. */
+export type CloudDingTalkParticipantClient = z.infer<typeof cloudDingTalkParticipantClientSchema>
+
+/** Browser-safe schema for a bound DingTalk group route. */
+export const cloudDingTalkGroupRouteClientSchema = z.object({
+  routeId: z.uuid(),
+  tenantId: z.string().min(1),
+  organizationName: z.string().min(1),
+  projectCode: z.string().min(1),
+  clientId: z.string().min(1),
+  corpId: z.string().min(1),
+  conversationId: z.string().min(1),
+  recipientPolicy: z.enum(['dm_only', 'group_reply']),
+  groupReadable: z.boolean(),
+  enabled: z.boolean(),
+  confirmedByMemberId: z.string().min(1),
+  confirmedAt: z.iso.datetime(),
+  disabledAt: z.iso.datetime().nullable(),
+  disabledByMemberId: z.string().min(1).nullable(),
+}).strict()
+
+/** Client-safe bound DingTalk group route. */
+export type CloudDingTalkGroupRouteClient = z.infer<typeof cloudDingTalkGroupRouteClientSchema>
+
+/** Browser-safe schema for non-secret DingTalk channel status on the tenant. */
+export const cloudDingTalkOrgStatusClientSchema = z.object({
+  routeConfig: z.object({
+    id: z.literal('current'),
+    tenantId: z.string().min(1),
+    organizationName: z.string().min(1),
+    clientId: z.string().min(1),
+    corpId: z.string().min(1),
+    enabled: z.boolean(),
+    allowGroupOriginalReply: z.boolean(),
+    proactiveDeliveryQualified: z.boolean(),
+    robotCode: z.string().min(1).nullable(),
+    attachmentsStatus: z.enum(['qualified', 'pending_qualification']),
+    approvalCardsStatus: z.enum(['qualified', 'desktop_fallback_only']),
+    updatedByMemberId: z.string().min(1),
+    updatedAt: z.iso.datetime(),
+  }).strict().nullable(),
+  listenerState: z.enum(['active', 'stopped', 'not_configured', 'unknown']),
+  proactiveQualified: z.boolean(),
+  participants: z.array(cloudDingTalkParticipantClientSchema),
+  groupRoutes: z.array(cloudDingTalkGroupRouteClientSchema),
+}).strict()
+
+/** Client-safe view of tenant DingTalk channel status, grants, and group routes. */
+export type CloudDingTalkOrgStatusClient = z.infer<typeof cloudDingTalkOrgStatusClientSchema>

@@ -40,6 +40,8 @@ import {
   downloadAndImportCloudArtifact,
 } from './artifact-import.ts'
 import { projectPublicationStateSchema } from './cloud-project-publication.ts'
+import { cloudClarificationStateSchema } from './cloud-clarification-store.ts'
+import { cloudScheduleDeliveryStatusSchema, cloudScheduleStateSchema } from './cloud-schedule-service.ts'
 
 /** Cordis plugin name for the enrolled-device cloud automation CLI. */
 export const name = 'im-cloud-cli'
@@ -86,6 +88,16 @@ const PRIVILEGED_REJECTED_VERBS = new Set([
   'project-pub-reject',
   'project-pub-decide',
   'project-pub-reconcile',
+  'schedule-create',
+  'schedule-update',
+  'schedule-stop',
+  'schedule-trigger',
+  'schedule-reconcile',
+  'dingtalk-configure',
+  'dingtalk-participant-confirm',
+  'dingtalk-participant-revoke',
+  'dingtalk-group-confirm',
+  'dingtalk-group-revoke',
 ])
 
 const cliStateSchema = z.object({
@@ -131,6 +143,13 @@ const USAGE_TEXT = [
   '  project-pub-request --task-id <id> --destination-chat-id <chatId> [--artifact-id <uuid> --artifact-version <n>] [--summary-text <text>] [--client-request-id <id>]',
   '  project-pub-list  [--status <state>] [--project <code>]',
   '  project-pub-get   --publication-id <uuid>',
+  '  capabilities-phase-c',
+  '  clarifications-list [--project <code>] [--task-id <id>] [--state pending|answered|expired|revoked|cancelled]',
+  '  clarification-answer --clarification-id <uuid> --answer <text>',
+  '  schedules-list    [--project <code>] [--state active|paused|stopped|completed]',
+  '  schedule-get      --schedule-id <uuid>',
+  '  schedule-occurrences [--schedule-id <uuid>] [--project <code>] [--delivery-status <status>]',
+  '  dingtalk-status',
 ].join('\n')
 
 class CloudCliError extends Error {
@@ -353,6 +372,11 @@ export async function runCloudCliCommand(
       'summary-text': { type: 'string' },
       'client-request-id': { type: 'string' },
       'publication-id': { type: 'string' },
+      'clarification-id': { type: 'string' },
+      answer: { type: 'string' },
+      state: { type: 'string' },
+      'schedule-id': { type: 'string' },
+      'delivery-status': { type: 'string' },
     },
   })
 
@@ -482,7 +506,14 @@ export async function runCloudCliCommand(
     case 'artifact-download':
     case 'project-pub-request':
     case 'project-pub-list':
-    case 'project-pub-get': {
+    case 'project-pub-get':
+    case 'capabilities-phase-c':
+    case 'clarifications-list':
+    case 'clarification-answer':
+    case 'schedules-list':
+    case 'schedule-get':
+    case 'schedule-occurrences':
+    case 'dingtalk-status': {
       if (!existingState) {
         throw new CloudCliError(2, 'CLI_NOT_ENROLLED', 'CLI device is not enrolled; run enroll-claim and enroll-complete first')
       }
@@ -712,6 +743,89 @@ export async function runCloudCliCommand(
         if (!publicationId) throw new CloudCliError(2, 'PUBLICATION_ID_REQUIRED', '--publication-id is required')
         const record = await client.getProjectPublication(deviceToken, publicationId)
         return { exitCode: 0, output: { ok: true, command, record } }
+      }
+
+      if (command === 'capabilities-phase-c') {
+        const readiness = await client.getOrgPhaseCReadiness(deviceToken)
+        return { exitCode: 0, output: { ok: true, command, readiness } }
+      }
+
+      if (command === 'clarifications-list') {
+        const projectCode = typeof values.project === 'string' && values.project.trim() !== '' ? values.project.trim() : undefined
+        const taskId = typeof values['task-id'] === 'string' && values['task-id'].trim() !== '' ? values['task-id'].trim() : undefined
+        const rawState = typeof values.state === 'string' && values.state.trim() !== '' ? values.state.trim() : undefined
+        let state: z.infer<typeof cloudClarificationStateSchema> | undefined
+        if (rawState !== undefined) {
+          const parsedState = cloudClarificationStateSchema.safeParse(rawState)
+          if (!parsedState.success) throw new CloudCliError(2, 'INVALID_STATE_FILTER', `Invalid --state '${rawState}'`)
+          state = parsedState.data
+        }
+        const clarifications = await client.listCloudClarifications(deviceToken, {
+          ...(projectCode !== undefined ? { projectCode } : {}),
+          ...(taskId !== undefined ? { taskId } : {}),
+          ...(state !== undefined ? { state } : {}),
+        })
+        return { exitCode: 0, output: { ok: true, command, clarifications } }
+      }
+
+      if (command === 'clarification-answer') {
+        const clarificationId = typeof values['clarification-id'] === 'string' ? values['clarification-id'].trim() : ''
+        const answerText = typeof values.answer === 'string' ? values.answer.trim() : ''
+        if (!clarificationId || !answerText) {
+          throw new CloudCliError(2, 'INVALID_CLARIFICATION_ARGS', '--clarification-id and --answer are required')
+        }
+        const result = await client.answerCloudClarification(deviceToken, { clarificationId, answerText })
+        return { exitCode: 0, output: { ok: true, command, ...result } }
+      }
+
+      if (command === 'schedules-list') {
+        const projectCode = typeof values.project === 'string' && values.project.trim() !== '' ? values.project.trim() : undefined
+        const rawState = typeof values.state === 'string' && values.state.trim() !== '' ? values.state.trim() : undefined
+        let state: z.infer<typeof cloudScheduleStateSchema> | undefined
+        if (rawState !== undefined) {
+          const parsedState = cloudScheduleStateSchema.safeParse(rawState)
+          if (!parsedState.success) throw new CloudCliError(2, 'INVALID_STATE_FILTER', `Invalid --state '${rawState}'`)
+          state = parsedState.data
+        }
+        const listed = await client.listOrgSchedules(deviceToken, {
+          ...(projectCode !== undefined ? { projectCode } : {}),
+          ...(state !== undefined ? { state } : {}),
+        })
+        return { exitCode: 0, output: { ok: true, command, ...listed } }
+      }
+
+      if (command === 'schedule-get') {
+        const scheduleRuleId = typeof values['schedule-id'] === 'string' ? values['schedule-id'].trim() : ''
+        if (!scheduleRuleId) throw new CloudCliError(2, 'SCHEDULE_ID_REQUIRED', '--schedule-id is required')
+        const detail = await client.getOrgSchedule(deviceToken, scheduleRuleId)
+        return { exitCode: 0, output: { ok: true, command, ...detail } }
+      }
+
+      if (command === 'schedule-occurrences') {
+        const scheduleRuleId = typeof values['schedule-id'] === 'string' && values['schedule-id'].trim() !== ''
+          ? values['schedule-id'].trim()
+          : undefined
+        const projectCode = typeof values.project === 'string' && values.project.trim() !== '' ? values.project.trim() : undefined
+        const rawDelivery = typeof values['delivery-status'] === 'string' && values['delivery-status'].trim() !== ''
+          ? values['delivery-status'].trim()
+          : undefined
+        let deliveryStatus: z.infer<typeof cloudScheduleDeliveryStatusSchema> | undefined
+        if (rawDelivery !== undefined) {
+          const parsedDelivery = cloudScheduleDeliveryStatusSchema.safeParse(rawDelivery)
+          if (!parsedDelivery.success) throw new CloudCliError(2, 'INVALID_DELIVERY_STATUS', `Invalid --delivery-status '${rawDelivery}'`)
+          deliveryStatus = parsedDelivery.data
+        }
+        const listed = await client.listOrgScheduleOccurrences(deviceToken, {
+          ...(scheduleRuleId !== undefined ? { scheduleRuleId } : {}),
+          ...(projectCode !== undefined ? { projectCode } : {}),
+          ...(deliveryStatus !== undefined ? { deliveryStatus } : {}),
+        })
+        return { exitCode: 0, output: { ok: true, command, ...listed } }
+      }
+
+      if (command === 'dingtalk-status') {
+        const status = await client.getOrgDingTalkStatus(deviceToken)
+        return { exitCode: 0, output: { ok: true, command, ...status } }
       }
 
       // status

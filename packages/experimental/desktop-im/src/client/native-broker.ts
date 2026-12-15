@@ -98,6 +98,16 @@ export interface AdminConfirmationSpecClient {
     | 'release_feishu_app'
     | 'grant_feishu_participant'
     | 'revoke_feishu_participant'
+    | 'create_cloud_schedule'
+    | 'update_cloud_schedule'
+    | 'stop_cloud_schedule'
+    | 'trigger_cloud_schedule'
+    | 'reconcile_cloud_schedule'
+    | 'configure_dingtalk_route'
+    | 'grant_dingtalk_participant'
+    | 'revoke_dingtalk_participant'
+    | 'confirm_dingtalk_group'
+    | 'revoke_dingtalk_group'
   readonly organizationName: string
   readonly requestId?: string | undefined
   readonly candidateRevisionId?: string | undefined
@@ -294,7 +304,7 @@ export const cloudFeishuStatusResultSchema = z.object({
 /** Parsed redacted result of a cloud Feishu ingress administration action. */
 export type CloudFeishuStatusClient = z.infer<typeof cloudFeishuStatusResultSchema>
 
-/** Non-secret inputs for the saved Linux server's DingTalk private-text integration. */
+/** Non-secret inputs for the saved Linux server's DingTalk Stream integration. */
 export type CloudDingTalkAction =
   | { readonly connection: SavedLinuxConnection; readonly action: 'test' }
   | {
@@ -302,8 +312,11 @@ export type CloudDingTalkAction =
     readonly action: 'configure'
     readonly clientId: string
     readonly corpId: string
-    readonly senderId: string
-    readonly conversationId: string
+    readonly senderId?: string | undefined
+    readonly conversationId?: string | undefined
+    readonly allowGroupOriginalReply?: boolean | undefined
+    readonly proactiveDeliveryEnabled?: boolean | undefined
+    readonly robotCode?: string | undefined
   }
 
 /** Reject unexpected fields so the native receipt carries no application secret. */
@@ -314,6 +327,9 @@ const cloudDingTalkStatusResultSchema = z.object({
   corpId: z.string().min(1).nullable(),
   senderId: z.string().min(1).nullable(),
   conversationId: z.string().min(1).nullable(),
+  allowGroupOriginalReply: z.boolean().default(false),
+  proactiveDeliveryEnabled: z.boolean().default(false),
+  robotCode: z.string().min(1).nullable().default(null),
   credentials: z.enum(['verified', 'missing']),
   listenerState: z.enum(['active', 'stopped', 'not_configured']),
   rolledBack: z.literal(false),
