@@ -273,15 +273,35 @@ function validateFeishuOrigin(origin: string, allowCustomOriginForTest: boolean)
   return parsed.origin
 }
 
-function validateGatewayUrl(gatewayUrl: string, allowCustomOriginForTest: boolean): string {
-  const parsed = new URL(gatewayUrl)
+function parseGatewayUrl(
+  gatewayUrl: string,
+  allowCustomOriginForTest: boolean,
+): { readonly ok: true; readonly url: string } | { readonly ok: false; readonly message: string } {
+  let parsed: URL
+  try {
+    parsed = new URL(gatewayUrl)
+  } catch {
+    return { ok: false, message: 'Invalid connector gateway URL' }
+  }
   if (parsed.username !== '' || parsed.password !== '') {
-    throw new TypeError('Connector gateway URL must not embed credentials')
+    return { ok: false, message: 'Connector gateway URL must not embed credentials' }
   }
   if (!allowCustomOriginForTest && parsed.protocol !== 'https:') {
-    throw new TypeError('Connector gateway URL must use HTTPS')
+    return { ok: false, message: 'Connector gateway URL must use HTTPS' }
   }
-  return parsed.toString()
+  return { ok: true, url: parsed.toString() }
+}
+
+function extractRichTextArray(value: readonly unknown[]): string | null {
+  const parts: string[] = []
+  for (const item of value) {
+    const seg = richTextSegmentSchema.safeParse(item)
+    if (!seg.success || typeof seg.data.text !== 'string') {
+      return null
+    }
+    parts.push(seg.data.text)
+  }
+  return parts.join('')
 }
 
 function normalizeProjectedScalar(value: unknown): string | number | boolean | null {
@@ -290,15 +310,7 @@ function normalizeProjectedScalar(value: unknown): string | number | boolean | n
     return value
   }
   if (Array.isArray(value)) {
-    const parts: string[] = []
-    for (const item of value) {
-      const seg = richTextSegmentSchema.safeParse(item)
-      if (!seg.success || typeof seg.data.text !== 'string') {
-        return null
-      }
-      parts.push(seg.data.text)
-    }
-    return parts.join('')
+    return extractRichTextArray(value)
   }
   return null
 }
@@ -306,15 +318,7 @@ function normalizeProjectedScalar(value: unknown): string | number | boolean | n
 function normalizeReturnedPlainText(value: unknown): string | null {
   if (typeof value === 'string') return value
   if (Array.isArray(value)) {
-    const parts: string[] = []
-    for (const item of value) {
-      const seg = richTextSegmentSchema.safeParse(item)
-      if (!seg.success || typeof seg.data.text !== 'string') {
-        return null
-      }
-      parts.push(seg.data.text)
-    }
-    return parts.join('')
+    return extractRichTextArray(value)
   }
   return null
 }
@@ -830,19 +834,18 @@ export class FeishuBaseProvider {
     request: FeishuBaseGetRecordRequest,
     auth: Extract<FeishuBaseProviderAuth, { readonly mode: 'caller_scoped_gateway' }>,
   ): Promise<FeishuBaseGetRecordResult> {
-    let url: string
-    try {
-      url = validateGatewayUrl(auth.gatewayUrl, this.allowCustomOriginForTest)
-    } catch (error) {
+    const parsedUrl = parseGatewayUrl(auth.gatewayUrl, this.allowCustomOriginForTest)
+    if (!parsedUrl.ok) {
       return {
         kind: 'denied',
         code: 'GATEWAY_URL_INVALID',
         feishuCode: null,
         httpStatus: null,
-        message: error instanceof Error ? error.message : 'Invalid connector gateway URL',
+        message: parsedUrl.message,
         providerRequestId: null,
       }
     }
+    const url = parsedUrl.url
     const res = await this.fetchJsonWithTimeout(url, {
       method: 'POST',
       headers: {
@@ -1111,19 +1114,18 @@ export class FeishuBaseProvider {
     request: FeishuBaseUpdateRecordRequest,
     auth: Extract<FeishuBaseProviderAuth, { readonly mode: 'caller_scoped_gateway' }>,
   ): Promise<FeishuBaseUpdateRecordResult> {
-    let url: string
-    try {
-      url = validateGatewayUrl(auth.gatewayUrl, this.allowCustomOriginForTest)
-    } catch (error) {
+    const parsedUrl = parseGatewayUrl(auth.gatewayUrl, this.allowCustomOriginForTest)
+    if (!parsedUrl.ok) {
       return {
         kind: 'failed',
         code: 'GATEWAY_URL_INVALID',
         feishuCode: null,
         httpStatus: null,
-        message: error instanceof Error ? error.message : 'Invalid connector gateway URL',
+        message: parsedUrl.message,
         providerRequestId: null,
       }
     }
+    const url = parsedUrl.url
     const res = await this.fetchJsonWithTimeout(url, {
       method: 'POST',
       headers: {

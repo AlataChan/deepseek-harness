@@ -268,7 +268,8 @@ function saveState(st) {
 }
 
 export async function apply(ctx) {
-  let seenOneShotGetMode = '';
+  let activeOneShotMode = '';
+  let remainingOkGets = 0;
   const sendJson = (res, status, body) => {
     res.statusCode = status;
     res.setHeader('content-type', 'application/json; charset=utf-8');
@@ -308,21 +309,23 @@ export async function apply(ctx) {
         if (req.method === 'GET') {
           st.getCalls += 1;
           const mode = existsSync(MODE_GET_PATH) ? readFileSync(MODE_GET_PATH, 'utf8').trim() : 'ok';
-          if (mode.startsWith('ok_then_403')) {
-            if (seenOneShotGetMode !== mode) {
-              seenOneShotGetMode = mode;
+          const okThenMatch = mode.match(/^ok(\\d*)_then_(403|503):/);
+          if (okThenMatch) {
+            const allowCount = okThenMatch[1] ? Number(okThenMatch[1]) : 1;
+            const failStatus = Number(okThenMatch[2]);
+            if (activeOneShotMode !== mode) {
+              activeOneShotMode = mode;
+              remainingOkGets = allowCount;
+            }
+            if (remainingOkGets > 0) {
+              remainingOkGets -= 1;
               saveState(st);
               return sendJson(res, 200, { code: 0, data: { record: { record_id: RECORD_ID, fields: { ...st.fields } } } });
             }
-            st.deniedGetCalls = (st.deniedGetCalls ?? 0) + 1;
-            saveState(st);
-            return sendJson(res, 403, { code: 1254302, msg: 'read permission revoked' });
-          }
-          if (mode.startsWith('ok_then_503')) {
-            if (seenOneShotGetMode !== mode) {
-              seenOneShotGetMode = mode;
+            if (failStatus === 403) {
+              st.deniedGetCalls = (st.deniedGetCalls ?? 0) + 1;
               saveState(st);
-              return sendJson(res, 200, { code: 0, data: { record: { record_id: RECORD_ID, fields: { ...st.fields } } } });
+              return sendJson(res, 403, { code: 1254302, msg: 'read permission revoked' });
             }
             st.unknownGetCalls = (st.unknownGetCalls ?? 0) + 1;
             saveState(st);
@@ -436,7 +439,7 @@ class InstalledPhaseDMockAdapter extends LlmAdapter {
         yield { type: 'finish', reason: { kind: 'tool-calls' } };
         return;
       }
-      const reply = 'INST_PHASE_D_SUPPRESS_CHECK_REPLY';
+      const reply = 'INST_PHASE_D_SUPPRESS_CHECK_REPLY:' + activeMarker;
       yield { type: 'block-start', index: 0, blockType: 'text' };
       yield { type: 'text-delta', index: 0, text: reply };
       yield { type: 'block-end', index: 0, block: { type: 'text', text: reply } };
@@ -1249,25 +1252,25 @@ const makeReadOnlyEvent = (id) => ({
   },
 });
 
-await writeFile(MODE_GET, 'ok_then_403:1', 'utf8');
+await writeFile(MODE_GET, 'ok2_then_403:1', 'utf8');
 await injectEvent(makeReadOnlyEvent('403'));
 await waitFor(async () => (JSON.parse(await readFile(BASE_STATE, 'utf8')).deniedGetCalls ?? 0) >= 1, '403 delivery readability check');
-await new Promise(r => setTimeout(r, 500));
+await new Promise(r => setTimeout(r, 800));
 if ((await readJsonl(FEISHU_LOG)).some(e => e.text.includes('INST_PHASE_D_SUPPRESS_CHECK_REPLY'))) {
   throw new Error('Outbound DM was NOT suppressed when delivery readability returned 403!');
 }
 
-await writeFile(MODE_GET, 'ok_then_503:2', 'utf8');
+await writeFile(MODE_GET, 'ok2_then_503:2', 'utf8');
 await injectEvent(makeReadOnlyEvent('503'));
 await waitFor(async () => (JSON.parse(await readFile(BASE_STATE, 'utf8')).unknownGetCalls ?? 0) >= 1, '503 delivery readability check');
-await new Promise(r => setTimeout(r, 500));
+await new Promise(r => setTimeout(r, 800));
 if ((await readJsonl(FEISHU_LOG)).some(e => e.text.includes('INST_PHASE_D_SUPPRESS_CHECK_REPLY'))) {
   throw new Error('Outbound DM was NOT suppressed when delivery readability returned 503!');
 }
 
 await unlink(MODE_GET).catch(() => undefined);
 await injectEvent(makeReadOnlyEvent('ok'));
-await waitFor(async () => (await readJsonl(FEISHU_LOG)).find(e => e.text.includes('INST_PHASE_D_SUPPRESS_CHECK_REPLY')), 'restored readability DM delivery');
+await waitFor(async () => (await readJsonl(FEISHU_LOG)).find(e => e.text.includes('INST_PHASE_D_SUPPRESS_CHECK_REPLY:INST-PHASE-D-READ-ONLY-ok')), 'restored readability DM delivery');
 
 // 4. Secret hygiene scan: zero delegated token or unprojected sensitive text in SQLite DB or session logs!
 const sqliteBytes = await readFile('/var/lib/dsh-im/a/state/tenant-runtime.sqlite');

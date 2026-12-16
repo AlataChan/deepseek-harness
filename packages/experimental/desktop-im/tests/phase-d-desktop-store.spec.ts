@@ -462,6 +462,20 @@ describe('Phase D Desktop Host CloudPublishStore', () => {
       FEISHU_BASE_GET_RECORD_TOOL,
       FEISHU_BASE_PREPARE_RECORD_UPDATE_TOOL,
     ]))
+    expect(submitted.request.diffSummary.connectorCapabilityDiffs?.private.added).toEqual([
+      'feishu-base-desktop-01:read_record',
+      'feishu-base-desktop-01:update_field',
+    ])
+    const listedV5 = await fx.desktopStore.listPublicationRequests()
+    expect(listedV5.requests[0]?.diffSummary.connectorCapabilityDiffs?.private.added).toEqual([
+      'feishu-base-desktop-01:read_record',
+      'feishu-base-desktop-01:update_field',
+    ])
+    const fetchedV5 = await fx.desktopStore.getPublicationRequest(submitted.request.requestId)
+    expect(fetchedV5.diffSummary.connectorCapabilityDiffs?.private.added).toEqual([
+      'feishu-base-desktop-01:read_record',
+      'feishu-base-desktop-01:update_field',
+    ])
 
     // 4. Write prepare -> Host prepareConnectorWriteBroker signs Ed25519 actionProof WITHOUT exposing private key or bearer token!
     const prepared = await fx.desktopStore.prepareConnectorWrite({
@@ -514,6 +528,8 @@ describe('Phase D Desktop Host CloudPublishStore', () => {
   it('rejects connector grants loudly against older v1-v4 Linux servers without silently dropping them', async () => {
     const fx = await createPhaseDDesktopFixture({ manifestVersions: [1, 2, 3, 4] })
     expect(await fx.desktopStore.getPhaseDReadiness()).toBeNull()
+    // Older v1-v4 servers still serve listPublicationRequests cleanly without includeConnectorDetails
+    expect((await fx.desktopStore.listPublicationRequests()).requests).toEqual([])
 
     const listed = await fx.desktopStore.listWorkspaceReleaseFiles(fx.wsDir)
     const guidelines = listed.files.find(f => f.relativePath === 'guidelines.md')!

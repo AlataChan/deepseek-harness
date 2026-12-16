@@ -55,6 +55,7 @@ import {
   connectorCapabilityDisableStateSchema,
   connectorOperationSchema,
   optionalConnectorToolSchema,
+  resolveEffectiveSeatCapabilities,
   type ConnectorAuthMode,
   type ConnectorCapabilityDisableState,
   type ConnectorOperation,
@@ -261,6 +262,23 @@ export const cloudConnectorWriteRecordSchema = z.object({
   createdAt: z.iso.datetime(),
   updatedAt: z.iso.datetime(),
 }).strict()
+
+/**
+ * Parse a structured task/turn connector citation of the form `connector:<resourceId>:<recordId>`.
+ *
+ * @param ref - Candidate `sourceRefs` string.
+ * @returns Parsed `{ resourceId, recordId }`, or null when the string is not a connector ref.
+ */
+export function parseConnectorSourceRef(ref: string): { readonly resourceId: string; readonly recordId: string } | null {
+  if (!ref.startsWith('connector:')) return null
+  const rest = ref.slice('connector:'.length)
+  const sep = rest.indexOf(':')
+  if (sep <= 0 || sep >= rest.length - 1) return null
+  const resourceId = rest.slice(0, sep).trim()
+  const recordId = rest.slice(sep + 1).trim()
+  if (resourceId.length === 0 || recordId.length === 0 || recordId.includes(':')) return null
+  return { resourceId, recordId }
+}
 
 /** Durable controlled business write record. */
 export type CloudConnectorWriteRecord = z.infer<typeof cloudConnectorWriteRecordSchema>
@@ -608,7 +626,9 @@ export class CloudConnectorService {
   private readonly approvalTtlMs: number
   private readonly challengeTtlMs: number
   private readonly hooks: CloudConnectorServiceHooks | undefined
+  private storeTail: Promise<void> = Promise.resolve()
   private readonly writeLocks = new Map<string, Promise<void>>()
+  private readonly prepareKeyLocks = new Map<string, Promise<void>>()
 
   /**
    * @param domain - Open `im_cloud_connectors` SQLite storage domain.
@@ -647,9 +667,7 @@ export class CloudConnectorService {
 
   private getMeta(): { connectorAuthSeq: number; auditSeq: number } {
     const raw = this.metaTable.get('singleton')
-    if (raw === undefined) return { connectorAuthSeq: 0, auditSeq: 0 }
-    const parsed = connectorMetaSchema.safeParse(raw)
-    return parsed.success ? { ...parsed.data } : { connectorAuthSeq: 0, auditSeq: 0 }
+    return raw !== undefined ? { ...raw } : { connectorAuthSeq: 0, auditSeq: 0 }
   }
 
   private async saveMeta(meta: { readonly connectorAuthSeq: number; readonly auditSeq: number }): Promise<void> {
@@ -668,14 +686,52 @@ export class CloudConnectorService {
     return this.getMeta().connectorAuthSeq
   }
 
-  private async bumpConnectorAuthSeq(): Promise<number> {
+  private async withStoreLock<T>(work: () => Promise<T>): Promise<T> {
+    const previous = this.storeTail
+    let release!: () => void
+    const current = new Promise<void>((resolveLock) => {
+      release = resolveLock
+    })
+    this.storeTail = previous.then(() => current)
+    await previous
+    try {
+      return await work()
+    } finally {
+      release()
+    }
+  }
+
+  private async withKeyedLock<T>(
+    locks: Map<string, Promise<void>>,
+    key: string,
+    work: () => Promise<T>,
+  ): Promise<T> {
+    const previous = locks.get(key) ?? Promise.resolve()
+    let release!: () => void
+    const current = new Promise<void>((resolveLock) => {
+      release = resolveLock
+    })
+    const tail = previous.then(() => current)
+    locks.set(key, tail)
+    await previous
+    try {
+      return await work()
+    } finally {
+      release()
+      if (locks.get(key) === tail) {
+        locks.delete(key)
+      }
+    }
+  }
+
+  private async bumpConnectorAuthSeqLocked(): Promise<number> {
     const meta = this.getMeta()
     meta.connectorAuthSeq += 1
     await this.saveMeta(meta)
     return meta.connectorAuthSeq
   }
 
-  private async appendAudit(entry: Omit<CloudConnectorAuditEntry, 'seq' | 'tenantId' | 'at'>): Promise<CloudConnectorAuditEntry> {
+  private async appendAuditLocked(entry: Omit<CloudConnectorAuditEntry, 'seq' | 'tenantId' | 'at'>): Promise<CloudConnectorAuditEntry> {
     const meta = this.getMeta()
     meta.auditSeq += 1
     await this.saveMeta(meta)
@@ -690,23 +746,16 @@ export class CloudConnectorService {
     return record
   }
 
+  private async appendAudit(entry: Omit<CloudConnectorAuditEntry, 'seq' | 'tenantId' | 'at'>): Promise<CloudConnectorAuditEntry> {
+    return this.withStoreLock(() => this.appendAuditLocked(entry))
+  }
+
   private async withWriteLock<T>(writeId: string, work: () => Promise<T>): Promise<T> {
-    const previous = this.writeLocks.get(writeId) ?? Promise.resolve()
-    let release!: () => void
-    const current = new Promise<void>((resolveLock) => {
-      release = resolveLock
-    })
-    const tail = previous.then(() => current)
-    this.writeLocks.set(writeId, tail)
-    await previous
-    try {
-      return await work()
-    } finally {
-      release()
-      if (this.writeLocks.get(writeId) === tail) {
-        this.writeLocks.delete(writeId)
-      }
-    }
+    return this.withKeyedLock(this.writeLocks, writeId, work)
+  }
+
+  private async withPrepareKeyLock<T>(key: string, work: () => Promise<T>): Promise<T> {
+    return this.withKeyedLock(this.prepareKeyLocks, key, work)
   }
 
   /**
@@ -720,59 +769,58 @@ export class CloudConnectorService {
     readonly uncertainWriteIds: readonly string[]
     readonly expiredWriteIds: readonly string[]
   }> {
-    const uncertainWriteIds: string[] = []
-    const expiredWriteIds: string[] = []
-    const nowMs = this.now()
-    const nowIso = new Date(nowMs).toISOString()
+    return this.withStoreLock(async () => {
+      const uncertainWriteIds: string[] = []
+      const expiredWriteIds: string[] = []
+      const nowMs = this.now()
+      const nowIso = new Date(nowMs).toISOString()
 
-    for (const [key, raw] of this.writesTable.entries()) {
-      const parsed = cloudConnectorWriteRecordSchema.safeParse(raw)
-      if (!parsed.success) continue
-      const record = parsed.data
-      if (record.state === 'submitted') {
-        const updated: CloudConnectorWriteRecord = {
-          ...record,
-          state: 'uncertain',
-          lastErrorCode: 'INTERRUPTED_IN_FLIGHT',
-          lastErrorMessage: 'Process restarted while non-idempotent Feishu Base update was in flight; operator reconciliation required before any retry',
-          updatedAt: nowIso,
+      for (const [key, record] of this.writesTable.entries()) {
+        if (record.state === 'submitted') {
+          const updated: CloudConnectorWriteRecord = {
+            ...record,
+            state: 'uncertain',
+            lastErrorCode: 'INTERRUPTED_IN_FLIGHT',
+            lastErrorMessage: 'Process restarted while non-idempotent Feishu Base update was in flight; operator reconciliation required before any retry',
+            updatedAt: nowIso,
+          }
+          await this.writesTable.put(key, updated)
+          await this.appendAuditLocked({
+            projectCode: record.projectCode,
+            resourceId: record.resourceId,
+            employeeId: record.employeeId,
+            revisionId: record.revisionId,
+            generation: record.generation,
+            taskId: record.taskId,
+            deliveryKey: record.deliveryKey,
+            writeId: record.writeId,
+            actorMemberId: record.requesterMemberId,
+            actorPersonKey: record.requesterPersonKey,
+            operation: 'recover_interrupted',
+            audience: record.audience,
+            outcome: 'uncertain',
+            reasonCode: 'INTERRUPTED_IN_FLIGHT',
+          })
+          uncertainWriteIds.push(record.writeId)
+        } else if (
+          (record.state === 'prepared' && Date.parse(record.expiresAt) <= nowMs)
+          || (record.state === 'approved' && record.approval !== null && Date.parse(record.approval.expiresAt) <= nowMs)
+        ) {
+          const updated: CloudConnectorWriteRecord = {
+            ...record,
+            state: 'expired',
+            lastErrorCode: record.state === 'approved' ? 'APPROVAL_EXPIRED' : 'WRITE_EXPIRED',
+            lastErrorMessage: record.state === 'approved'
+              ? 'Connector write approval expired before dispatch'
+              : 'Prepared connector write expired before approval',
+            updatedAt: nowIso,
+          }
+          await this.writesTable.put(key, updated)
+          expiredWriteIds.push(record.writeId)
         }
-        await this.writesTable.put(key, updated)
-        await this.appendAudit({
-          projectCode: record.projectCode,
-          resourceId: record.resourceId,
-          employeeId: record.employeeId,
-          revisionId: record.revisionId,
-          generation: record.generation,
-          taskId: record.taskId,
-          deliveryKey: record.deliveryKey,
-          writeId: record.writeId,
-          actorMemberId: record.requesterMemberId,
-          actorPersonKey: record.requesterPersonKey,
-          operation: 'recover_interrupted',
-          audience: record.audience,
-          outcome: 'uncertain',
-          reasonCode: 'INTERRUPTED_IN_FLIGHT',
-        })
-        uncertainWriteIds.push(record.writeId)
-      } else if (
-        (record.state === 'prepared' && Date.parse(record.expiresAt) <= nowMs)
-        || (record.state === 'approved' && record.approval !== null && Date.parse(record.approval.expiresAt) <= nowMs)
-      ) {
-        const updated: CloudConnectorWriteRecord = {
-          ...record,
-          state: 'expired',
-          lastErrorCode: record.state === 'approved' ? 'APPROVAL_EXPIRED' : 'WRITE_EXPIRED',
-          lastErrorMessage: record.state === 'approved'
-            ? 'Connector write approval expired before dispatch'
-            : 'Prepared connector write expired before approval',
-          updatedAt: nowIso,
-        }
-        await this.writesTable.put(key, updated)
-        expiredWriteIds.push(record.writeId)
       }
-    }
-    return { uncertainWriteIds, expiredWriteIds }
+      return { uncertainWriteIds, expiredWriteIds }
+    })
   }
 
   /**
@@ -810,10 +858,11 @@ export class CloudConnectorService {
       seenFieldIds.add(f.fieldId)
       seenFieldNames.add(f.fieldName)
     }
-    if (input.authMode === 'caller_scoped_gateway' && (!input.gatewayUrl || input.gatewayUrl.trim() === '')) {
+    const trimmedGatewayUrl = input.gatewayUrl?.trim() ?? ''
+    if (input.authMode === 'caller_scoped_gateway' && trimmedGatewayUrl === '') {
       throw new CloudConnectorError(400, 'RESOURCE_INVALID', 'gatewayUrl is required when authMode is caller_scoped_gateway')
     }
-    if (input.authMode === 'delegated_user_token' && input.gatewayUrl !== undefined && input.gatewayUrl !== null && input.gatewayUrl.trim() !== '') {
+    if (input.authMode === 'delegated_user_token' && trimmedGatewayUrl !== '') {
       throw new CloudConnectorError(400, 'RESOURCE_INVALID', 'gatewayUrl must be omitted when authMode is delegated_user_token')
     }
     const approvers = [...new Set(input.allowedApproverMemberIds.map(id => id.trim()).filter(Boolean))]
@@ -821,68 +870,70 @@ export class CloudConnectorService {
       throw new CloudConnectorError(400, 'RESOURCE_INVALID', 'At least one designated approver member ID is required')
     }
 
-    const existing = this.getResource(input.resourceId.trim())
-    const nowIso = this.nowIso()
-    const parsed = cloudConnectorResourceSchema.safeParse({
-      resourceId: input.resourceId.trim(),
-      connectorKind: 'feishu_base',
-      label: input.label.trim(),
-      projectCode: input.projectCode.trim(),
-      feishuAppId: input.feishuAppId.trim(),
-      feishuTenantKey: input.feishuTenantKey.trim(),
-      appToken: input.appToken.trim(),
-      tableId: input.tableId.trim(),
-      recordId: input.recordId.trim(),
-      readProjectionFields: input.readProjectionFields.map(f => ({
-        fieldId: f.fieldId.trim(),
-        fieldName: f.fieldName.trim(),
-      })),
-      writableField: {
-        fieldId: input.writableField.fieldId.trim(),
-        fieldName: input.writableField.fieldName.trim(),
-        fieldType: 'text',
-        maxLength: input.writableField.maxLength,
-      },
-      authMode: input.authMode,
-      gatewayUrl: input.authMode === 'caller_scoped_gateway' ? input.gatewayUrl?.trim() ?? null : null,
-      verifyFieldSchema: input.verifyFieldSchema ?? true,
-      status: 'active',
-      readEnabled: input.readEnabled,
-      writeEnabled: input.writeEnabled,
-      allowedApproverMemberIds: approvers,
-      createdByMemberId: existing?.createdByMemberId ?? actorMemberId,
-      createdAt: existing?.createdAt ?? nowIso,
-      updatedAt: nowIso,
-      revokedAt: null,
-      revokedByMemberId: null,
-      revocationSeq: null,
+    return this.withStoreLock(async () => {
+      const existing = this.getResource(input.resourceId.trim())
+      const nowIso = this.nowIso()
+      const parsed = cloudConnectorResourceSchema.safeParse({
+        resourceId: input.resourceId.trim(),
+        connectorKind: 'feishu_base',
+        label: input.label.trim(),
+        projectCode: input.projectCode.trim(),
+        feishuAppId: input.feishuAppId.trim(),
+        feishuTenantKey: input.feishuTenantKey.trim(),
+        appToken: input.appToken.trim(),
+        tableId: input.tableId.trim(),
+        recordId: input.recordId.trim(),
+        readProjectionFields: input.readProjectionFields.map(f => ({
+          fieldId: f.fieldId.trim(),
+          fieldName: f.fieldName.trim(),
+        })),
+        writableField: {
+          fieldId: input.writableField.fieldId.trim(),
+          fieldName: input.writableField.fieldName.trim(),
+          fieldType: 'text',
+          maxLength: input.writableField.maxLength,
+        },
+        authMode: input.authMode,
+        gatewayUrl: input.authMode === 'caller_scoped_gateway' ? trimmedGatewayUrl : null,
+        verifyFieldSchema: input.verifyFieldSchema ?? true,
+        status: 'active',
+        readEnabled: input.readEnabled,
+        writeEnabled: input.writeEnabled,
+        allowedApproverMemberIds: approvers,
+        createdByMemberId: existing?.createdByMemberId ?? actorMemberId,
+        createdAt: existing?.createdAt ?? nowIso,
+        updatedAt: nowIso,
+        revokedAt: null,
+        revokedByMemberId: null,
+        revocationSeq: null,
+      })
+      if (!parsed.success) {
+        throw new CloudConnectorError(
+          400,
+          'RESOURCE_INVALID',
+          `Invalid Feishu Base resource configuration: ${parsed.error.message}`,
+        )
+      }
+      await this.resourcesTable.put(parsed.data.resourceId, parsed.data)
+      await this.bumpConnectorAuthSeqLocked()
+      await this.appendAuditLocked({
+        projectCode: parsed.data.projectCode,
+        resourceId: parsed.data.resourceId,
+        employeeId: null,
+        revisionId: null,
+        generation: null,
+        taskId: null,
+        deliveryKey: null,
+        writeId: null,
+        actorMemberId,
+        actorPersonKey: null,
+        operation: 'enroll_resource',
+        audience: null,
+        outcome: 'allowed',
+        reasonCode: null,
+      })
+      return parsed.data
     })
-    if (!parsed.success) {
-      throw new CloudConnectorError(
-        400,
-        'RESOURCE_INVALID',
-        `Invalid Feishu Base resource configuration: ${parsed.error.issues[0]?.message ?? 'validation failed'}`,
-      )
-    }
-    await this.resourcesTable.put(parsed.data.resourceId, parsed.data)
-    await this.bumpConnectorAuthSeq()
-    await this.appendAudit({
-      projectCode: parsed.data.projectCode,
-      resourceId: parsed.data.resourceId,
-      employeeId: null,
-      revisionId: null,
-      generation: null,
-      taskId: null,
-      deliveryKey: null,
-      writeId: null,
-      actorMemberId,
-      actorPersonKey: null,
-      operation: 'enroll_resource',
-      audience: null,
-      outcome: 'allowed',
-      reasonCode: null,
-    })
-    return parsed.data
   }
 
   /**
@@ -900,40 +951,42 @@ export class CloudConnectorService {
     actorMemberId: string,
     reason?: string | null,
   ): Promise<CloudConnectorResourceRecord> {
-    const existing = this.getResource(resourceId)
-    if (existing === undefined) {
-      throw new CloudConnectorError(404, 'RESOURCE_NOT_FOUND', `Connector resource '${resourceId}' does not exist`)
-    }
-    const seq = await this.bumpConnectorAuthSeq()
-    const nowIso = this.nowIso()
-    const updated: CloudConnectorResourceRecord = {
-      ...existing,
-      status: 'revoked',
-      readEnabled: false,
-      writeEnabled: false,
-      revokedAt: nowIso,
-      revokedByMemberId: actorMemberId,
-      revocationSeq: seq,
-      updatedAt: nowIso,
-    }
-    await this.resourcesTable.put(updated.resourceId, updated)
-    await this.appendAudit({
-      projectCode: updated.projectCode,
-      resourceId: updated.resourceId,
-      employeeId: null,
-      revisionId: null,
-      generation: null,
-      taskId: null,
-      deliveryKey: null,
-      writeId: null,
-      actorMemberId,
-      actorPersonKey: null,
-      operation: 'revoke_resource',
-      audience: null,
-      outcome: 'allowed',
-      reasonCode: reason?.trim() ? 'ADMIN_REVOKED' : null,
+    return this.withStoreLock(async () => {
+      const existing = this.getResource(resourceId)
+      if (existing === undefined) {
+        throw new CloudConnectorError(404, 'RESOURCE_NOT_FOUND', `Connector resource '${resourceId}' does not exist`)
+      }
+      const seq = await this.bumpConnectorAuthSeqLocked()
+      const nowIso = this.nowIso()
+      const updated: CloudConnectorResourceRecord = {
+        ...existing,
+        status: 'revoked',
+        readEnabled: false,
+        writeEnabled: false,
+        revokedAt: nowIso,
+        revokedByMemberId: actorMemberId,
+        revocationSeq: seq,
+        updatedAt: nowIso,
+      }
+      await this.resourcesTable.put(updated.resourceId, updated)
+      await this.appendAuditLocked({
+        projectCode: updated.projectCode,
+        resourceId: updated.resourceId,
+        employeeId: null,
+        revisionId: null,
+        generation: null,
+        taskId: null,
+        deliveryKey: null,
+        writeId: null,
+        actorMemberId,
+        actorPersonKey: null,
+        operation: 'revoke_resource',
+        audience: null,
+        outcome: 'allowed',
+        reasonCode: reason?.trim() ? 'ADMIN_REVOKED' : null,
+      })
+      return updated
     })
-    return updated
   }
 
   /**
@@ -943,10 +996,7 @@ export class CloudConnectorService {
    * @returns Enrolled resource record, or undefined if absent.
    */
   getResource(resourceId: string): CloudConnectorResourceRecord | undefined {
-    const raw = this.resourcesTable.get(resourceId.trim())
-    if (raw === undefined) return undefined
-    const parsed = cloudConnectorResourceSchema.safeParse(raw)
-    return parsed.success ? parsed.data : undefined
+    return this.resourcesTable.get(resourceId.trim())
   }
 
   /**
@@ -961,10 +1011,7 @@ export class CloudConnectorService {
     readonly activeOnly?: boolean | undefined
   }): CloudConnectorResourceRecord[] {
     const out: CloudConnectorResourceRecord[] = []
-    for (const [, raw] of this.resourcesTable.entries()) {
-      const parsed = cloudConnectorResourceSchema.safeParse(raw)
-      if (!parsed.success) continue
-      const rec = parsed.data
+    for (const [, rec] of this.resourcesTable.entries()) {
       if (filter?.projectCode !== undefined && rec.projectCode !== filter.projectCode) continue
       if (filter?.authorizedProjects !== undefined && !filter.authorizedProjects.includes(rec.projectCode)) continue
       if (filter?.activeOnly === true && rec.status !== 'active') continue
@@ -1112,24 +1159,26 @@ export class CloudConnectorService {
     const removed = params.memberId && params.memberId.trim() !== ''
       ? await this.credentialStore.revokeDelegatedUserToken(resource.resourceId, params.memberId.trim())
       : await this.credentialStore.revokeGatewayCredential(resource.resourceId)
-    const seq = await this.bumpConnectorAuthSeq()
-    await this.appendAudit({
-      projectCode: resource.projectCode,
-      resourceId: resource.resourceId,
-      employeeId: null,
-      revisionId: null,
-      generation: null,
-      taskId: null,
-      deliveryKey: null,
-      writeId: null,
-      actorMemberId,
-      actorPersonKey: null,
-      operation: 'revoke_credential',
-      audience: null,
-      outcome: 'allowed',
-      reasonCode: removed ? null : 'CREDENTIAL_ABSENT',
+    return this.withStoreLock(async () => {
+      const seq = await this.bumpConnectorAuthSeqLocked()
+      await this.appendAuditLocked({
+        projectCode: resource.projectCode,
+        resourceId: resource.resourceId,
+        employeeId: null,
+        revisionId: null,
+        generation: null,
+        taskId: null,
+        deliveryKey: null,
+        writeId: null,
+        actorMemberId,
+        actorPersonKey: null,
+        operation: 'revoke_credential',
+        audience: null,
+        outcome: 'allowed',
+        reasonCode: removed ? null : 'CREDENTIAL_ABSENT',
+      })
+      return { removed, connectorAuthSeq: seq }
     })
-    return { removed, connectorAuthSeq: seq }
   }
 
   /**
@@ -1156,21 +1205,20 @@ export class CloudConnectorService {
     readonly connectorAuthSeq: number
     readonly idempotentReplay: boolean
   }> {
-    const resource = this.getResource(input.resourceId)
-    if (resource === undefined) {
-      throw new CloudConnectorError(404, 'RESOURCE_NOT_FOUND', `Connector resource '${input.resourceId}' does not exist`)
-    }
-    const existingOp = this.disableOpsTable.get(input.operationId)
-    if (existingOp !== undefined) {
-      const parsedOp = disableOperationReceiptSchema.safeParse(existingOp)
-      if (parsedOp.success) {
-        const key = this.disableKey(parsedOp.data.employeeId, parsedOp.data.resourceId, parsedOp.data.operation, parsedOp.data.audience)
+    return this.withStoreLock(async () => {
+      const resource = this.getResource(input.resourceId)
+      if (resource === undefined) {
+        throw new CloudConnectorError(404, 'RESOURCE_NOT_FOUND', `Connector resource '${input.resourceId}' does not exist`)
+      }
+      const existingOp = this.disableOpsTable.get(input.operationId)
+      if (existingOp !== undefined) {
+        const key = this.disableKey(existingOp.employeeId, existingOp.resourceId, existingOp.operation, existingOp.audience)
         const currentRec = this.disablesTable.get(key)
         if (
-          parsedOp.data.employeeId === input.employeeId
-          && parsedOp.data.resourceId === input.resourceId
-          && parsedOp.data.operation === input.operation
-          && parsedOp.data.audience === input.audience
+          existingOp.employeeId === input.employeeId
+          && existingOp.resourceId === input.resourceId
+          && existingOp.operation === input.operation
+          && existingOp.audience === input.audience
           && currentRec !== undefined
         ) {
           return {
@@ -1181,56 +1229,56 @@ export class CloudConnectorService {
         }
         throw new CloudConnectorError(409, 'WRITE_DUPLICATE_CONFLICT', `Operation ID '${input.operationId}' already used for a different disable target`)
       }
-    }
-    const currentSeq = this.getConnectorAuthSeq()
-    if (input.expectedConnectorAuthSeq !== currentSeq) {
-      throw new CloudConnectorError(
-        409,
-        'SEQUENCE_CONFLICT',
-        `Expected connectorAuthSeq ${input.expectedConnectorAuthSeq}, but current sequence is ${currentSeq}`,
-      )
-    }
-    const nextSeq = await this.bumpConnectorAuthSeq()
-    const nowIso = this.nowIso()
-    const record: ConnectorCapabilityDisableState = connectorCapabilityDisableStateSchema.parse({
-      employeeId: input.employeeId,
-      resourceId: input.resourceId,
-      operation: input.operation,
-      audience: input.audience,
-      disabledAtSeq: nextSeq,
-      operationId: input.operationId,
-      disabledByMemberId: actorMemberId,
-      disabledAt: nowIso,
-      reason: input.reason?.trim() || null,
+      const currentSeq = this.getConnectorAuthSeq()
+      if (input.expectedConnectorAuthSeq !== currentSeq) {
+        throw new CloudConnectorError(
+          409,
+          'SEQUENCE_CONFLICT',
+          `Expected connectorAuthSeq ${input.expectedConnectorAuthSeq}, but current sequence is ${currentSeq}`,
+        )
+      }
+      const nextSeq = await this.bumpConnectorAuthSeqLocked()
+      const nowIso = this.nowIso()
+      const record: ConnectorCapabilityDisableState = connectorCapabilityDisableStateSchema.parse({
+        employeeId: input.employeeId,
+        resourceId: input.resourceId,
+        operation: input.operation,
+        audience: input.audience,
+        disabledAtSeq: nextSeq,
+        operationId: input.operationId,
+        disabledByMemberId: actorMemberId,
+        disabledAt: nowIso,
+        reason: input.reason?.trim() || null,
+      })
+      const key = this.disableKey(record.employeeId, record.resourceId, record.operation, record.audience)
+      await this.disablesTable.put(key, record)
+      await this.disableOpsTable.put(input.operationId, {
+        operationId: input.operationId,
+        employeeId: record.employeeId,
+        resourceId: record.resourceId,
+        operation: record.operation,
+        audience: record.audience,
+        disabledAtSeq: nextSeq,
+        recordedAt: nowIso,
+      })
+      await this.appendAuditLocked({
+        projectCode: resource.projectCode,
+        resourceId: resource.resourceId,
+        employeeId: record.employeeId,
+        revisionId: null,
+        generation: null,
+        taskId: null,
+        deliveryKey: null,
+        writeId: null,
+        actorMemberId,
+        actorPersonKey: null,
+        operation: 'disable_capability',
+        audience: record.audience,
+        outcome: 'allowed',
+        reasonCode: record.operation,
+      })
+      return { disabled: record, connectorAuthSeq: nextSeq, idempotentReplay: false }
     })
-    const key = this.disableKey(record.employeeId, record.resourceId, record.operation, record.audience)
-    await this.disablesTable.put(key, record)
-    await this.disableOpsTable.put(input.operationId, {
-      operationId: input.operationId,
-      employeeId: record.employeeId,
-      resourceId: record.resourceId,
-      operation: record.operation,
-      audience: record.audience,
-      disabledAtSeq: nextSeq,
-      recordedAt: nowIso,
-    })
-    await this.appendAudit({
-      projectCode: resource.projectCode,
-      resourceId: resource.resourceId,
-      employeeId: record.employeeId,
-      revisionId: null,
-      generation: null,
-      taskId: null,
-      deliveryKey: null,
-      writeId: null,
-      actorMemberId,
-      actorPersonKey: null,
-      operation: 'disable_capability',
-      audience: record.audience,
-      outcome: 'allowed',
-      reasonCode: record.operation,
-    })
-    return { disabled: record, connectorAuthSeq: nextSeq, idempotentReplay: false }
   }
 
   /**
@@ -1241,11 +1289,9 @@ export class CloudConnectorService {
    */
   listDisabledConnectorCapabilities(employeeId?: string): ConnectorCapabilityDisableState[] {
     const out: ConnectorCapabilityDisableState[] = []
-    for (const [, raw] of this.disablesTable.entries()) {
-      const parsed = connectorCapabilityDisableStateSchema.safeParse(raw)
-      if (!parsed.success) continue
-      if (employeeId !== undefined && parsed.data.employeeId !== employeeId) continue
-      out.push(parsed.data)
+    for (const [, rec] of this.disablesTable.entries()) {
+      if (employeeId !== undefined && rec.employeeId !== employeeId) continue
+      out.push(rec)
     }
     return out
   }
@@ -1267,13 +1313,15 @@ export class CloudConnectorService {
    * @returns Assigned monotonic connector approval sequence.
    */
   async recordRevisionApproved(revisionId: string): Promise<number> {
-    const seq = await this.bumpConnectorAuthSeq()
-    await this.revisionApprovalsTable.put(revisionId, {
-      revisionId,
-      approvedAtConnectorSeq: seq,
-      recordedAt: this.nowIso(),
+    return this.withStoreLock(async () => {
+      const seq = await this.bumpConnectorAuthSeqLocked()
+      await this.revisionApprovalsTable.put(revisionId, {
+        revisionId,
+        approvedAtConnectorSeq: seq,
+        recordedAt: this.nowIso(),
+      })
+      return seq
     })
-    return seq
   }
 
   /**
@@ -1283,10 +1331,7 @@ export class CloudConnectorService {
    * @returns Recorded approval connector sequence, or null.
    */
   getRevisionApprovedAtConnectorSeq(revisionId: string): number | null {
-    const raw = this.revisionApprovalsTable.get(revisionId)
-    if (raw === undefined) return null
-    const parsed = connectorRevisionApprovalSchema.safeParse(raw)
-    return parsed.success ? parsed.data.approvedAtConnectorSeq : null
+    return this.revisionApprovalsTable.get(revisionId)?.approvedAtConnectorSeq ?? null
   }
 
   /**
@@ -1307,13 +1352,11 @@ export class CloudConnectorService {
       this.disableKey(params.employeeId, params.resourceId, params.operation, params.audience),
     )
     if (record === undefined) return false
-    const parsed = connectorCapabilityDisableStateSchema.safeParse(record)
-    if (!parsed.success) return true
     if (
       params.explicitRestoreRequested === true
       && params.revisionApprovedAtConnectorSeq !== undefined
       && params.revisionApprovedAtConnectorSeq !== null
-      && params.revisionApprovedAtConnectorSeq > parsed.data.disabledAtSeq
+      && params.revisionApprovedAtConnectorSeq > record.disabledAtSeq
     ) {
       return false
     }
@@ -1488,7 +1531,7 @@ export class CloudConnectorService {
     if (rev.manifest.manifestVersion < 5 || rev.manifest.sourceKind !== 'employee') {
       throw new CloudConnectorError(403, 'CAPABILITY_NOT_GRANTED', 'Connector capabilities require an approved manifest v5 single-employee revision')
     }
-    const leadSeat = rev.manifest.seats.find(seat => seat.role === 'lead') ?? rev.manifest.seats[0]
+    const leadSeat = rev.manifest.seats.find(seat => seat.role === 'lead')
     const audienceGrants = leadSeat?.connectorGrants?.[taskContext.audience]
     const grant = audienceGrants?.resources.find(item => item.resourceId === resourceId)
     const granted = operation === 'read_record' ? grant?.readRecord === true : grant?.updateField === true
@@ -1521,6 +1564,24 @@ export class CloudConnectorService {
     }
   }
 
+  private taskAuditFields(tc: ConnectorTaskExecutionContext | undefined): {
+    readonly employeeId: string | null
+    readonly revisionId: string | null
+    readonly generation: number | null
+    readonly taskId: string | null
+    readonly deliveryKey: string | null
+    readonly audience: 'private' | 'group' | null
+  } {
+    return {
+      employeeId: tc?.employeeId ?? null,
+      revisionId: tc?.revisionId ?? null,
+      generation: tc?.generation ?? null,
+      taskId: tc?.taskId ?? null,
+      deliveryKey: tc?.deliveryKey ?? null,
+      audience: tc?.audience ?? null,
+    }
+  }
+
   /**
    * Execute the named Feishu Base Get Record operation with strict field projection.
    * Enforces live resource, member, Feishu identity, delegated/gateway permission, and optional
@@ -1543,20 +1604,16 @@ export class CloudConnectorService {
     readonly providerRequestId: string | null
   }> {
     const resource = this.requireActiveResource(params.resourceId)
+    const tcAudit = this.taskAuditFields(params.taskContext)
     if (!resource.readEnabled) {
       await this.appendAudit({
         projectCode: resource.projectCode,
         resourceId: resource.resourceId,
-        employeeId: params.taskContext?.employeeId ?? null,
-        revisionId: params.taskContext?.revisionId ?? null,
-        generation: params.taskContext?.generation ?? null,
-        taskId: params.taskContext?.taskId ?? null,
-        deliveryKey: params.taskContext?.deliveryKey ?? null,
+        ...tcAudit,
         writeId: null,
         actorMemberId: params.memberId,
         actorPersonKey: params.taskContext?.personKey ?? null,
         operation: 'read_record',
-        audience: params.taskContext?.audience ?? null,
         outcome: 'denied',
         reasonCode: 'READ_NOT_ENABLED',
       })
@@ -1600,16 +1657,11 @@ export class CloudConnectorService {
       await this.appendAudit({
         projectCode: resource.projectCode,
         resourceId: resource.resourceId,
-        employeeId: params.taskContext?.employeeId ?? null,
-        revisionId: params.taskContext?.revisionId ?? null,
-        generation: params.taskContext?.generation ?? null,
-        taskId: params.taskContext?.taskId ?? null,
-        deliveryKey: params.taskContext?.deliveryKey ?? null,
+        ...tcAudit,
         writeId: null,
         actorMemberId: verified.memberId,
         actorPersonKey: verified.personKey,
         operation: 'read_record',
-        audience: params.taskContext?.audience ?? null,
         outcome: 'denied',
         reasonCode: result.code,
       })
@@ -1620,48 +1672,50 @@ export class CloudConnectorService {
     }
 
     let recordRef: CloudTaskConnectorRecordRef | null = null
-    if (params.taskContext !== undefined) {
-      const refId = `cref_${sha256Hex(`${params.taskContext.deliveryKey}:${resource.resourceId}:${resource.recordId}:${result.recordDigest}`).slice(0, 24)}`
-      recordRef = cloudTaskConnectorRecordRefSchema.parse({
-        refId,
-        deliveryKey: params.taskContext.deliveryKey,
-        taskId: params.taskContext.taskId,
-        revisionId: params.taskContext.revisionId,
-        generation: params.taskContext.generation,
-        employeeId: params.taskContext.employeeId,
+    await this.withStoreLock(async () => {
+      if (params.taskContext !== undefined) {
+        const refId = `cref_${sha256Hex(`${params.taskContext.deliveryKey}:${resource.resourceId}:${resource.recordId}:${result.recordDigest}`).slice(0, 24)}`
+        recordRef = cloudTaskConnectorRecordRefSchema.parse({
+          refId,
+          deliveryKey: params.taskContext.deliveryKey,
+          taskId: params.taskContext.taskId,
+          revisionId: params.taskContext.revisionId,
+          generation: params.taskContext.generation,
+          employeeId: params.taskContext.employeeId,
+          projectCode: resource.projectCode,
+          resourceId: resource.resourceId,
+          connectorKind: 'feishu_base',
+          feishuAppId: resource.feishuAppId,
+          feishuTenantKey: resource.feishuTenantKey,
+          appToken: resource.appToken,
+          tableId: resource.tableId,
+          recordId: result.recordId,
+          projectedFieldIds: resource.readProjectionFields.map(f => f.fieldId),
+          projectedFieldNames: resource.readProjectionFields.map(f => f.fieldName),
+          retrievedByMemberId: verified.memberId,
+          retrievedByPersonKey: verified.personKey,
+          retrievedAt: this.nowIso(),
+          recordDigest: result.recordDigest,
+        })
+        await this.taskRefsTable.put(`${params.taskContext.deliveryKey}::${refId}`, recordRef)
+      }
+
+      await this.appendAuditLocked({
         projectCode: resource.projectCode,
         resourceId: resource.resourceId,
-        connectorKind: 'feishu_base',
-        feishuAppId: resource.feishuAppId,
-        feishuTenantKey: resource.feishuTenantKey,
-        appToken: resource.appToken,
-        tableId: resource.tableId,
-        recordId: result.recordId,
-        projectedFieldIds: resource.readProjectionFields.map(f => f.fieldId),
-        projectedFieldNames: resource.readProjectionFields.map(f => f.fieldName),
-        retrievedByMemberId: verified.memberId,
-        retrievedByPersonKey: verified.personKey,
-        retrievedAt: this.nowIso(),
-        recordDigest: result.recordDigest,
+        employeeId: params.taskContext?.employeeId ?? null,
+        revisionId: params.taskContext?.revisionId ?? null,
+        generation: params.taskContext?.generation ?? null,
+        taskId: params.taskContext?.taskId ?? null,
+        deliveryKey: params.taskContext?.deliveryKey ?? null,
+        writeId: null,
+        actorMemberId: verified.memberId,
+        actorPersonKey: verified.personKey,
+        operation: 'read_record',
+        audience: params.taskContext?.audience ?? null,
+        outcome: 'allowed',
+        reasonCode: null,
       })
-      await this.taskRefsTable.put(`${params.taskContext.deliveryKey}::${refId}`, recordRef)
-    }
-
-    await this.appendAudit({
-      projectCode: resource.projectCode,
-      resourceId: resource.resourceId,
-      employeeId: params.taskContext?.employeeId ?? null,
-      revisionId: params.taskContext?.revisionId ?? null,
-      generation: params.taskContext?.generation ?? null,
-      taskId: params.taskContext?.taskId ?? null,
-      deliveryKey: params.taskContext?.deliveryKey ?? null,
-      writeId: null,
-      actorMemberId: verified.memberId,
-      actorPersonKey: verified.personKey,
-      operation: 'read_record',
-      audience: params.taskContext?.audience ?? null,
-      outcome: 'allowed',
-      reasonCode: null,
     })
 
     return {
@@ -1692,6 +1746,45 @@ export class CloudConnectorService {
     readonly audience?: 'private' | 'group' | undefined
     readonly taskContext?: ConnectorTaskExecutionContext | undefined
   }): Promise<CloudConnectorWriteRecord> {
+    const explicitKey = params.clientRequestId?.trim()
+    if (explicitKey !== undefined && explicitKey.length > 0) {
+      return this.withPrepareKeyLock(explicitKey, () => this.prepareWriteInner(params, explicitKey))
+    }
+    return this.prepareWriteInner(params, `prep_${randomUUID()}`)
+  }
+
+  private findExistingPreparedByClientRequestIdLocked(
+    clientRequestId: string,
+    bindingDigest: string,
+    requesterMemberId: string,
+  ): CloudConnectorWriteRecord | undefined {
+    for (const [, existing] of this.writesTable.entries()) {
+      if (existing.clientRequestId === clientRequestId) {
+        if (existing.bindingDigest === bindingDigest && existing.requesterMemberId === requesterMemberId) {
+          return existing
+        }
+        throw new CloudConnectorError(
+          409,
+          'WRITE_DUPLICATE_CONFLICT',
+          `clientRequestId '${clientRequestId}' is already bound to a different connector write payload or target`,
+        )
+      }
+    }
+    return undefined
+  }
+
+  private async prepareWriteInner(
+    params: {
+      readonly resourceId: string
+      readonly memberId: string
+      readonly proposedValue: string
+      readonly reason?: string | null | undefined
+      readonly clientRequestId?: string | undefined
+      readonly audience?: 'private' | 'group' | undefined
+      readonly taskContext?: ConnectorTaskExecutionContext | undefined
+    },
+    clientRequestId: string,
+  ): Promise<CloudConnectorWriteRecord> {
     const resource = this.requireActiveResource(params.resourceId)
     if (!resource.writeEnabled) {
       throw new CloudConnectorError(403, 'WRITE_NOT_ENABLED', `Write operation is disabled on connector resource '${resource.resourceId}'`)
@@ -1724,15 +1817,6 @@ export class CloudConnectorService {
       throw new CloudConnectorError(403, 'UNAUTHORIZED_MEMBER', 'Authenticated task actor does not match verified member Feishu identity')
     }
 
-    // Verify the caller actually has a valid delegated/gateway write credential bound before preparing.
-    await this.resolveProviderAuth({
-      resource,
-      memberId: verified.memberId,
-      personKey: verified.personKey,
-      feishuOpenId: verified.openId,
-      operation: 'update_field',
-    })
-
     const proposedValueSha256 = sha256Hex(params.proposedValue)
     const bindingDigest = computeConnectorWriteBindingDigest({
       tenantId: this.tenantId(),
@@ -1757,21 +1841,21 @@ export class CloudConnectorService {
       requesterPersonKey: verified.personKey,
     })
 
-    const clientRequestId = params.clientRequestId?.trim() || `prep_${randomUUID()}`
-    for (const [, raw] of this.writesTable.entries()) {
-      const existing = cloudConnectorWriteRecordSchema.safeParse(raw)
-      if (!existing.success) continue
-      if (existing.data.clientRequestId === clientRequestId) {
-        if (existing.data.bindingDigest === bindingDigest && existing.data.requesterMemberId === verified.memberId) {
-          return existing.data
-        }
-        throw new CloudConnectorError(
-          409,
-          'WRITE_DUPLICATE_CONFLICT',
-          `clientRequestId '${clientRequestId}' is already bound to a different connector write payload or target`,
-        )
-      }
+    const dedupBeforeIo = await this.withStoreLock(() => Promise.resolve(
+      this.findExistingPreparedByClientRequestIdLocked(clientRequestId, bindingDigest, verified.memberId),
+    ))
+    if (dedupBeforeIo !== undefined) {
+      return dedupBeforeIo
     }
+
+    // Verify the caller actually has a valid delegated/gateway write credential bound before preparing.
+    await this.resolveProviderAuth({
+      resource,
+      memberId: verified.memberId,
+      personKey: verified.personKey,
+      feishuOpenId: verified.openId,
+      operation: 'update_field',
+    })
 
     // Capture a best-effort non-mutating preview only when read is enabled & permitted for this caller.
     let preview: CloudConnectorWritePreview = {
@@ -1835,75 +1919,90 @@ export class CloudConnectorService {
       }
     }
 
-    const nowMs = this.now()
-    const nowIso = new Date(nowMs).toISOString()
-    const record: CloudConnectorWriteRecord = cloudConnectorWriteRecordSchema.parse({
-      writeId: randomUUID(),
-      clientRequestId,
-      bindingDigest,
-      tenantId: this.tenantId(),
-      projectCode: resource.projectCode,
-      resourceId: resource.resourceId,
-      connectorKind: 'feishu_base',
-      operation: 'feishu_base_record_update',
-      feishuAppId: resource.feishuAppId,
-      feishuTenantKey: resource.feishuTenantKey,
-      appToken: resource.appToken,
-      tableId: resource.tableId,
-      recordId: resource.recordId,
-      fieldId: resource.writableField.fieldId,
-      fieldName: resource.writableField.fieldName,
-      proposedValue: params.proposedValue,
-      proposedValueSha256,
-      reason: params.reason?.trim() || null,
-      taskId: params.taskContext?.taskId ?? null,
-      deliveryKey: params.taskContext?.deliveryKey ?? null,
-      revisionId: params.taskContext?.revisionId ?? null,
-      generation: params.taskContext?.generation ?? null,
-      employeeId: params.taskContext?.employeeId ?? null,
-      audience,
-      requesterMemberId: verified.memberId,
-      requesterPersonKey: verified.personKey,
-      requesterFeishuOpenId: verified.openId,
-      preview,
-      state: 'prepared',
-      expiresAt: new Date(nowMs + this.prepareTtlMs).toISOString(),
-      approval: null,
-      rejectedByMemberId: null,
-      rejectedAt: null,
-      decisionReason: null,
-      providerSupportsIdempotency: false,
-      dispatchAttemptCount: 0,
-      lastDispatchId: null,
-      dispatchedAt: null,
-      settledAt: null,
-      observedWrittenValue: null,
-      providerRequestId: null,
-      lastErrorCode: null,
-      lastErrorMessage: null,
-      reconciliation: null,
-      reconciledRetryCount: 0,
-      createdAt: nowIso,
-      updatedAt: nowIso,
+    return this.withStoreLock(async () => {
+      const dedupAfterIo = this.findExistingPreparedByClientRequestIdLocked(clientRequestId, bindingDigest, verified.memberId)
+      if (dedupAfterIo !== undefined) {
+        return dedupAfterIo
+      }
+      // Recheck live resource and optional task grant under store lock after async preview I/O.
+      const liveResource = this.requireActiveResource(resource.resourceId)
+      if (!liveResource.writeEnabled) {
+        throw new CloudConnectorError(403, 'WRITE_NOT_ENABLED', `Write operation is disabled on connector resource '${liveResource.resourceId}'`)
+      }
+      if (params.taskContext !== undefined) {
+        this.assertLiveTaskConnectorGrant(params.taskContext, liveResource.resourceId, 'update_field')
+      }
+
+      const nowMs = this.now()
+      const nowIso = new Date(nowMs).toISOString()
+      const record: CloudConnectorWriteRecord = cloudConnectorWriteRecordSchema.parse({
+        writeId: randomUUID(),
+        clientRequestId,
+        bindingDigest,
+        tenantId: this.tenantId(),
+        projectCode: resource.projectCode,
+        resourceId: resource.resourceId,
+        connectorKind: 'feishu_base',
+        operation: 'feishu_base_record_update',
+        feishuAppId: resource.feishuAppId,
+        feishuTenantKey: resource.feishuTenantKey,
+        appToken: resource.appToken,
+        tableId: resource.tableId,
+        recordId: resource.recordId,
+        fieldId: resource.writableField.fieldId,
+        fieldName: resource.writableField.fieldName,
+        proposedValue: params.proposedValue,
+        proposedValueSha256,
+        reason: params.reason?.trim() || null,
+        taskId: params.taskContext?.taskId ?? null,
+        deliveryKey: params.taskContext?.deliveryKey ?? null,
+        revisionId: params.taskContext?.revisionId ?? null,
+        generation: params.taskContext?.generation ?? null,
+        employeeId: params.taskContext?.employeeId ?? null,
+        audience,
+        requesterMemberId: verified.memberId,
+        requesterPersonKey: verified.personKey,
+        requesterFeishuOpenId: verified.openId,
+        preview,
+        state: 'prepared',
+        expiresAt: new Date(nowMs + this.prepareTtlMs).toISOString(),
+        approval: null,
+        rejectedByMemberId: null,
+        rejectedAt: null,
+        decisionReason: null,
+        providerSupportsIdempotency: false,
+        dispatchAttemptCount: 0,
+        lastDispatchId: null,
+        dispatchedAt: null,
+        settledAt: null,
+        observedWrittenValue: null,
+        providerRequestId: null,
+        lastErrorCode: null,
+        lastErrorMessage: null,
+        reconciliation: null,
+        reconciledRetryCount: 0,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      })
+      await this.writesTable.put(record.writeId, record)
+      await this.appendAuditLocked({
+        projectCode: record.projectCode,
+        resourceId: record.resourceId,
+        employeeId: record.employeeId,
+        revisionId: record.revisionId,
+        generation: record.generation,
+        taskId: record.taskId,
+        deliveryKey: record.deliveryKey,
+        writeId: record.writeId,
+        actorMemberId: verified.memberId,
+        actorPersonKey: verified.personKey,
+        operation: 'prepare_write',
+        audience: record.audience,
+        outcome: 'prepared',
+        reasonCode: null,
+      })
+      return record
     })
-    await this.writesTable.put(record.writeId, record)
-    await this.appendAudit({
-      projectCode: record.projectCode,
-      resourceId: record.resourceId,
-      employeeId: record.employeeId,
-      revisionId: record.revisionId,
-      generation: record.generation,
-      taskId: record.taskId,
-      deliveryKey: record.deliveryKey,
-      writeId: record.writeId,
-      actorMemberId: verified.memberId,
-      actorPersonKey: verified.personKey,
-      operation: 'prepare_write',
-      audience: record.audience,
-      outcome: 'prepared',
-      reasonCode: null,
-    })
-    return record
   }
 
   /**
@@ -1927,95 +2026,97 @@ export class CloudConnectorService {
     readonly canonicalMessage: string
     readonly expiresAt: string
   }> {
-    const record = await this.loadWriteAndRefreshExpiry(params.writeId)
-    if (record.bindingDigest !== params.expectedBindingDigest) {
-      throw new CloudConnectorError(409, 'BINDING_MISMATCH', 'Write bindingDigest does not match expected immutable target/value digest')
-    }
-    const resource = this.getResource(record.resourceId)
-    if (resource === undefined) {
-      throw new CloudConnectorError(404, 'RESOURCE_NOT_FOUND', `Connector resource '${record.resourceId}' no longer exists`)
-    }
-    const verified = this.resolveVerifiedMemberFeishuIdentity(
-      params.memberId,
-      record.projectCode,
-      record.feishuAppId,
-      record.feishuTenantKey,
-    )
-    if (params.action === 'reconcile') {
-      if (record.state !== 'uncertain') {
-        throw new CloudConnectorError(409, 'INVALID_STATE_TRANSITION', `Cannot reconcile write in state '${record.state}'`)
+    return this.withStoreLock(async () => {
+      const record = await this.loadWriteAndRefreshExpiryLocked(params.writeId)
+      if (record.bindingDigest !== params.expectedBindingDigest) {
+        throw new CloudConnectorError(409, 'BINDING_MISMATCH', 'Write bindingDigest does not match expected immutable target/value digest')
       }
-      if (!resource.allowedApproverMemberIds.includes(verified.memberId) && verified.role !== 'admin') {
-        throw new CloudConnectorError(403, 'NOT_DESIGNATED_APPROVER', 'Only a designated approver or active org administrator can reconcile uncertain writes')
+      const resource = this.getResource(record.resourceId)
+      const verified = this.resolveVerifiedMemberFeishuIdentity(
+        params.memberId,
+        record.projectCode,
+        record.feishuAppId,
+        record.feishuTenantKey,
+      )
+      if (params.action === 'reconcile') {
+        if (record.state !== 'uncertain') {
+          throw new CloudConnectorError(409, 'INVALID_STATE_TRANSITION', `Cannot reconcile write in state '${record.state}'`)
+        }
+        const isDesignatedApprover = resource !== undefined && resource.allowedApproverMemberIds.includes(verified.memberId)
+        if (!isDesignatedApprover && verified.role !== 'admin') {
+          throw new CloudConnectorError(403, 'NOT_DESIGNATED_APPROVER', 'Only a designated approver or active org administrator can reconcile uncertain writes')
+        }
+      } else {
+        if (resource === undefined) {
+          throw new CloudConnectorError(404, 'RESOURCE_NOT_FOUND', `Connector resource '${record.resourceId}' no longer exists`)
+        }
+        if (record.state === 'expired') {
+          throw new CloudConnectorError(410, 'WRITE_EXPIRED', 'Prepared connector write has expired and cannot be approved')
+        }
+        if (record.state !== 'prepared') {
+          throw new CloudConnectorError(409, 'INVALID_STATE_TRANSITION', `Cannot ${params.action} write in state '${record.state}'`)
+        }
+        if (resource.status !== 'active' || !resource.writeEnabled) {
+          throw new CloudConnectorError(403, 'RESOURCE_REVOKED', `Connector resource '${resource.resourceId}' is no longer writable`)
+        }
+        if (!resource.allowedApproverMemberIds.includes(verified.memberId)) {
+          throw new CloudConnectorError(403, 'NOT_DESIGNATED_APPROVER', `Member '${verified.memberId}' is not a designated approver for resource '${resource.resourceId}'`)
+        }
       }
-    } else {
-      if (record.state === 'expired') {
-        throw new CloudConnectorError(410, 'WRITE_EXPIRED', 'Prepared connector write has expired and cannot be approved')
-      }
-      if (record.state !== 'prepared') {
-        throw new CloudConnectorError(409, 'INVALID_STATE_TRANSITION', `Cannot ${params.action} write in state '${record.state}'`)
-      }
-      if (resource.status !== 'active' || !resource.writeEnabled) {
-        throw new CloudConnectorError(403, 'RESOURCE_REVOKED', `Connector resource '${resource.resourceId}' is no longer writable`)
-      }
-      if (!resource.allowedApproverMemberIds.includes(verified.memberId)) {
-        throw new CloudConnectorError(403, 'NOT_DESIGNATED_APPROVER', `Member '${verified.memberId}' is not a designated approver for resource '${resource.resourceId}'`)
-      }
-    }
 
-    const challengeId = randomUUID()
-    const nonce = randomBytes(16).toString('hex')
-    const expiresAt = new Date(this.now() + this.challengeTtlMs).toISOString()
-    const canonicalMessage = [
-      'octopus-connector-write-v1',
-      params.action,
-      record.writeId,
-      record.bindingDigest,
-      record.resourceId,
-      record.recordId,
-      record.fieldId,
-      record.proposedValueSha256,
-      params.deviceId,
-      challengeId,
-      nonce,
-    ].join('\n')
-    await this.challengesTable.put(challengeId, {
-      challengeId,
-      writeId: record.writeId,
-      action: params.action,
-      bindingDigest: record.bindingDigest,
-      deviceId: params.deviceId,
-      memberId: verified.memberId,
-      nonce,
-      canonicalMessage,
-      expiresAt,
-      consumedAt: null,
+      const challengeId = randomUUID()
+      const nonce = randomBytes(16).toString('hex')
+      const expiresAt = new Date(this.now() + this.challengeTtlMs).toISOString()
+      const canonicalMessage = [
+        'octopus-connector-write-v1',
+        params.action,
+        record.writeId,
+        record.bindingDigest,
+        record.resourceId,
+        record.recordId,
+        record.fieldId,
+        record.proposedValueSha256,
+        params.deviceId,
+        challengeId,
+        nonce,
+      ].join('\n')
+      await this.challengesTable.put(challengeId, {
+        challengeId,
+        writeId: record.writeId,
+        action: params.action,
+        bindingDigest: record.bindingDigest,
+        deviceId: params.deviceId,
+        memberId: verified.memberId,
+        nonce,
+        canonicalMessage,
+        expiresAt,
+        consumedAt: null,
+      })
+      return {
+        challengeId,
+        writeId: record.writeId,
+        action: params.action,
+        bindingDigest: record.bindingDigest,
+        canonicalMessage,
+        expiresAt,
+      }
     })
-    return {
-      challengeId,
-      writeId: record.writeId,
-      action: params.action,
-      bindingDigest: record.bindingDigest,
-      canonicalMessage,
-      expiresAt,
-    }
   }
 
-  private async verifyAndConsumeActionProof(params: {
+  private verifyActionProofLocked(params: {
     readonly writeId: string
     readonly expectedAction: 'approve' | 'reject' | 'reconcile'
     readonly expectedBindingDigest: string
     readonly actionProof: ConnectorActionProof
-  }): Promise<{ readonly deviceId: string; readonly memberId: string }> {
-    const raw = this.challengesTable.get(params.actionProof.challengeId)
-    if (raw === undefined) {
+  }): {
+    readonly challenge: z.infer<typeof connectorActionChallengeSchema>
+    readonly deviceId: string
+    readonly memberId: string
+  } {
+    const challenge = this.challengesTable.get(params.actionProof.challengeId)
+    if (challenge === undefined) {
       throw new CloudConnectorError(403, 'PROOF_INVALID', 'Unknown connector approval challenge')
     }
-    const parsed = connectorActionChallengeSchema.safeParse(raw)
-    if (!parsed.success) {
-      throw new CloudConnectorError(403, 'PROOF_INVALID', 'Malformed connector approval challenge')
-    }
-    const challenge = parsed.data
     if (challenge.consumedAt !== null) {
       throw new CloudConnectorError(409, 'PROOF_REPLAYED', 'Connector approval challenge has already been consumed')
     }
@@ -2050,11 +2151,14 @@ export class CloudConnectorService {
     if (!signatureValid) {
       throw new CloudConnectorError(403, 'PROOF_INVALID', 'Invalid Ed25519 device signature on connector write approval proof')
     }
+    return { challenge, deviceId: liveDeviceId, memberId: challenge.memberId }
+  }
+
+  private async consumeActionProofLocked(challenge: z.infer<typeof connectorActionChallengeSchema>): Promise<void> {
     await this.challengesTable.put(challenge.challengeId, {
       ...challenge,
       consumedAt: this.nowIso(),
     })
-    return { deviceId: liveDeviceId, memberId: challenge.memberId }
   }
 
   /**
@@ -2078,8 +2182,8 @@ export class CloudConnectorService {
     readonly reason?: string | null | undefined
     readonly actionProof: ConnectorActionProof
   }): Promise<CloudConnectorWriteRecord> {
-    return this.withWriteLock(params.writeId, async () => {
-      const record = await this.loadWriteAndRefreshExpiry(params.writeId)
+    return this.withWriteLock(params.writeId, () => this.withStoreLock(async () => {
+      const record = await this.loadWriteAndRefreshExpiryLocked(params.writeId)
       if (record.state === 'expired') {
         throw new CloudConnectorError(410, 'WRITE_EXPIRED', 'Prepared connector write has expired before approval')
       }
@@ -2098,7 +2202,7 @@ export class CloudConnectorService {
         throw new CloudConnectorError(409, 'BINDING_MISMATCH', 'Approval target, field, value, or audience does not match prepared write intent')
       }
 
-      const proof = await this.verifyAndConsumeActionProof({
+      const proof = this.verifyActionProofLocked({
         writeId: record.writeId,
         expectedAction: params.decision,
         expectedBindingDigest: record.bindingDigest,
@@ -2144,6 +2248,8 @@ export class CloudConnectorService {
         }, record.resourceId, 'update_field')
       }
 
+      await this.consumeActionProofLocked(proof.challenge)
+
       const nowMs = this.now()
       const nowIso = new Date(nowMs).toISOString()
       if (params.decision === 'reject') {
@@ -2156,7 +2262,7 @@ export class CloudConnectorService {
           updatedAt: nowIso,
         }
         await this.writesTable.put(record.writeId, rejected)
-        await this.appendAudit({
+        await this.appendAuditLocked({
           projectCode: record.projectCode,
           resourceId: record.resourceId,
           employeeId: record.employeeId,
@@ -2205,7 +2311,7 @@ export class CloudConnectorService {
         updatedAt: nowIso,
       }
       await this.writesTable.put(record.writeId, approved)
-      await this.appendAudit({
+      await this.appendAuditLocked({
         projectCode: record.projectCode,
         resourceId: record.resourceId,
         employeeId: record.employeeId,
@@ -2222,7 +2328,71 @@ export class CloudConnectorService {
         reasonCode: null,
       })
       return approved
-    })
+    }))
+  }
+
+  private verifyLiveWriteDispatchAuthorityLocked(record: CloudConnectorWriteRecord): {
+    readonly resource: CloudConnectorResourceRecord
+    readonly requesterIdentity: {
+      readonly memberId: string
+      readonly role: 'admin' | 'member'
+      readonly openId: string
+      readonly personKey: string
+    }
+  } {
+    const resource = this.requireActiveResource(record.resourceId)
+    if (!resource.writeEnabled) {
+      throw new CloudConnectorError(403, 'WRITE_NOT_ENABLED', `Write operation was disabled on resource '${resource.resourceId}'`)
+    }
+    if (
+      resource.feishuAppId !== record.feishuAppId
+      || resource.feishuTenantKey !== record.feishuTenantKey
+      || resource.appToken !== record.appToken
+      || resource.tableId !== record.tableId
+      || resource.recordId !== record.recordId
+      || resource.writableField.fieldId !== record.fieldId
+      || resource.writableField.fieldName !== record.fieldName
+    ) {
+      throw new CloudConnectorError(409, 'BINDING_MISMATCH', 'Enrolled resource target or writable field changed after approval')
+    }
+    if (record.approval === null || !resource.allowedApproverMemberIds.includes(record.approval.approvedByMemberId)) {
+      throw new CloudConnectorError(403, 'NOT_DESIGNATED_APPROVER', 'Approving member is no longer a designated approver for this resource')
+    }
+    this.resolveVerifiedMemberFeishuIdentity(
+      record.approval.approvedByMemberId,
+      record.projectCode,
+      record.feishuAppId,
+      record.feishuTenantKey,
+    )
+    const requesterIdentity = this.resolveVerifiedMemberFeishuIdentity(
+      record.requesterMemberId,
+      record.projectCode,
+      record.feishuAppId,
+      record.feishuTenantKey,
+    )
+    if (requesterIdentity.personKey !== record.requesterPersonKey || requesterIdentity.openId !== record.requesterFeishuOpenId) {
+      throw new CloudConnectorError(403, 'UNAUTHORIZED_MEMBER', 'Requester Feishu binding changed or no longer matches approved write actor')
+    }
+    if (
+      record.taskId !== null
+      && record.revisionId !== null
+      && record.employeeId !== null
+      && record.deliveryKey !== null
+      && record.generation !== null
+    ) {
+      this.assertLiveTaskConnectorGrant({
+        deliveryKey: record.deliveryKey,
+        taskId: record.taskId,
+        revisionId: record.revisionId,
+        generation: record.generation,
+        employeeId: record.employeeId,
+        projectCode: record.projectCode,
+        audience: record.audience,
+        memberId: record.requesterMemberId,
+        personKey: record.requesterPersonKey,
+      }, record.resourceId, 'update_field')
+    }
+    return { resource, requesterIdentity }
   }
 
   /**
@@ -2247,216 +2417,185 @@ export class CloudConnectorService {
     readonly idempotentReplay: boolean
   }> {
     return this.withWriteLock(params.writeId, async () => {
-      const record = await this.loadWriteAndRefreshExpiry(params.writeId)
-      if (params.expectedBindingDigest !== undefined && record.bindingDigest !== params.expectedBindingDigest) {
-        throw new CloudConnectorError(409, 'BINDING_MISMATCH', 'Execution bindingDigest does not match approved write intent')
-      }
-
-      // Caller must be an active member authorized for this project (either requester or designated approver).
-      const activeCaller = this.deploymentStore.listActiveOrgMembers().find(m => m.memberId === params.actorMemberId)
-      if (activeCaller === undefined || !activeCaller.authorizedProjects.includes(record.projectCode)) {
-        throw new CloudConnectorError(403, 'UNAUTHORIZED_MEMBER', `Member '${params.actorMemberId}' is not authorized for project '${record.projectCode}'`)
-      }
-      const isRequester = params.actorMemberId === record.requesterMemberId
-      const isApprover = record.approval?.approvedByMemberId === params.actorMemberId
-      if (!isRequester && !isApprover && activeCaller.role !== 'admin') {
-        throw new CloudConnectorError(403, 'UNAUTHORIZED_MEMBER', 'Only the write requester, approving member, or an org admin can execute an approved write')
-      }
-
-      if (record.state === 'settled') {
-        return { record, idempotentReplay: true }
-      }
-      if (record.state === 'uncertain') {
-        return { record, idempotentReplay: true }
-      }
-      if (record.state === 'submitted') {
-        const recovered: CloudConnectorWriteRecord = {
-          ...record,
-          state: 'uncertain',
-          lastErrorCode: 'IN_FLIGHT_AMBIGUOUS',
-          lastErrorMessage: 'Write was already submitted without settlement; operator reconciliation required before any retry',
-          updatedAt: this.nowIso(),
+      // Phase 1: Validate caller, idempotency, immutable bindings, and live grants under store lock.
+      const precheck = await this.withStoreLock(async () => {
+        const record = await this.loadWriteAndRefreshExpiryLocked(params.writeId)
+        if (params.expectedBindingDigest !== undefined && record.bindingDigest !== params.expectedBindingDigest) {
+          throw new CloudConnectorError(409, 'BINDING_MISMATCH', 'Execution bindingDigest does not match approved write intent')
         }
-        await this.writesTable.put(record.writeId, recovered)
-        return { record: recovered, idempotentReplay: true }
-      }
-      if (record.state === 'expired') {
-        throw new CloudConnectorError(410, 'APPROVAL_EXPIRED', 'Connector write approval has expired; prepare and approve a fresh write')
-      }
-      if (record.state !== 'approved' || record.approval === null) {
-        throw new CloudConnectorError(409, 'INVALID_STATE_TRANSITION', `Cannot execute connector write in state '${record.state}'`)
-      }
 
-      // 1. Verify immutable binding integrity so approval can never be repurposed for a mutated record/payload/audience.
-      const recomputedValueSha = sha256Hex(record.proposedValue)
-      const recomputedDigest = computeConnectorWriteBindingDigest({
-        tenantId: record.tenantId,
-        projectCode: record.projectCode,
-        resourceId: record.resourceId,
-        operation: record.operation,
-        feishuAppId: record.feishuAppId,
-        feishuTenantKey: record.feishuTenantKey,
-        appToken: record.appToken,
-        tableId: record.tableId,
-        recordId: record.recordId,
-        fieldId: record.fieldId,
-        fieldName: record.fieldName,
-        proposedValueSha256: recomputedValueSha,
-        taskId: record.taskId,
-        deliveryKey: record.deliveryKey,
-        revisionId: record.revisionId,
-        generation: record.generation,
-        employeeId: record.employeeId,
-        audience: record.audience,
-        requesterMemberId: record.requesterMemberId,
-        requesterPersonKey: record.requesterPersonKey,
-      })
-      if (
-        recomputedValueSha !== record.proposedValueSha256
-        || recomputedDigest !== record.bindingDigest
-        || record.approval.bindingDigest !== record.bindingDigest
-        || record.approval.proposedValueSha256 !== recomputedValueSha
-        || record.approval.recordId !== record.recordId
-        || record.approval.fieldId !== record.fieldId
-        || record.approval.fieldName !== record.fieldName
-        || record.approval.audience !== record.audience
-      ) {
-        throw new CloudConnectorError(409, 'BINDING_MISMATCH', 'Stored write payload or target diverges from immutable approval binding')
-      }
-
-      // 2. Freshness & expiry check immediately before dispatch.
-      if (Date.parse(record.approval.expiresAt) <= this.now()) {
-        const expired: CloudConnectorWriteRecord = {
-          ...record,
-          state: 'expired',
-          lastErrorCode: 'APPROVAL_EXPIRED',
-          lastErrorMessage: 'Connector write approval expired immediately before dispatch',
-          updatedAt: this.nowIso(),
+        const activeCaller = this.deploymentStore.listActiveOrgMembers().find(m => m.memberId === params.actorMemberId)
+        if (activeCaller === undefined || !activeCaller.authorizedProjects.includes(record.projectCode)) {
+          throw new CloudConnectorError(403, 'UNAUTHORIZED_MEMBER', `Member '${params.actorMemberId}' is not authorized for project '${record.projectCode}'`)
         }
-        await this.writesTable.put(record.writeId, expired)
-        await this.appendAudit({
+        const isRequester = params.actorMemberId === record.requesterMemberId
+        const isApprover = record.approval?.approvedByMemberId === params.actorMemberId
+        if (!isRequester && !isApprover && activeCaller.role !== 'admin') {
+          throw new CloudConnectorError(403, 'UNAUTHORIZED_MEMBER', 'Only the write requester, approving member, or an org admin can execute an approved write')
+        }
+
+        if (record.state === 'settled' || record.state === 'uncertain') {
+          return { kind: 'replay' as const, record }
+        }
+        if (record.state === 'submitted') {
+          const recovered: CloudConnectorWriteRecord = {
+            ...record,
+            state: 'uncertain',
+            lastErrorCode: 'IN_FLIGHT_AMBIGUOUS',
+            lastErrorMessage: 'Write was already submitted without settlement; operator reconciliation required before any retry',
+            updatedAt: this.nowIso(),
+          }
+          await this.writesTable.put(record.writeId, recovered)
+          await this.appendAuditLocked({
+            projectCode: record.projectCode,
+            resourceId: record.resourceId,
+            employeeId: record.employeeId,
+            revisionId: record.revisionId,
+            generation: record.generation,
+            taskId: record.taskId,
+            deliveryKey: record.deliveryKey,
+            writeId: record.writeId,
+            actorMemberId: params.actorMemberId,
+            actorPersonKey: record.requesterPersonKey,
+            operation: 'recover_interrupted',
+            audience: record.audience,
+            outcome: 'uncertain',
+            reasonCode: 'IN_FLIGHT_AMBIGUOUS',
+          })
+          return { kind: 'replay' as const, record: recovered }
+        }
+        if (record.state === 'expired') {
+          throw new CloudConnectorError(410, 'APPROVAL_EXPIRED', 'Connector write approval has expired; prepare and approve a fresh write')
+        }
+        if (record.state !== 'approved' || record.approval === null) {
+          throw new CloudConnectorError(409, 'INVALID_STATE_TRANSITION', `Cannot execute connector write in state '${record.state}'`)
+        }
+
+        const recomputedValueSha = sha256Hex(record.proposedValue)
+        const recomputedDigest = computeConnectorWriteBindingDigest({
+          tenantId: record.tenantId,
           projectCode: record.projectCode,
           resourceId: record.resourceId,
-          employeeId: record.employeeId,
-          revisionId: record.revisionId,
-          generation: record.generation,
+          operation: record.operation,
+          feishuAppId: record.feishuAppId,
+          feishuTenantKey: record.feishuTenantKey,
+          appToken: record.appToken,
+          tableId: record.tableId,
+          recordId: record.recordId,
+          fieldId: record.fieldId,
+          fieldName: record.fieldName,
+          proposedValueSha256: recomputedValueSha,
           taskId: record.taskId,
           deliveryKey: record.deliveryKey,
-          writeId: record.writeId,
-          actorMemberId: params.actorMemberId,
-          actorPersonKey: record.requesterPersonKey,
-          operation: 'execute_write',
+          revisionId: record.revisionId,
+          generation: record.generation,
+          employeeId: record.employeeId,
           audience: record.audience,
-          outcome: 'expired',
-          reasonCode: 'APPROVAL_EXPIRED',
+          requesterMemberId: record.requesterMemberId,
+          requesterPersonKey: record.requesterPersonKey,
         })
-        throw new CloudConnectorError(410, 'APPROVAL_EXPIRED', 'Connector write approval has expired')
+        if (
+          recomputedValueSha !== record.proposedValueSha256
+          || recomputedDigest !== record.bindingDigest
+          || record.approval.bindingDigest !== record.bindingDigest
+          || record.approval.proposedValueSha256 !== recomputedValueSha
+          || record.approval.recordId !== record.recordId
+          || record.approval.fieldId !== record.fieldId
+          || record.approval.fieldName !== record.fieldName
+          || record.approval.audience !== record.audience
+        ) {
+          throw new CloudConnectorError(409, 'BINDING_MISMATCH', 'Stored write payload or target diverges from immutable approval binding')
+        }
+
+        const { resource, requesterIdentity } = this.verifyLiveWriteDispatchAuthorityLocked(record)
+        return { kind: 'proceed' as const, record, resource, requesterIdentity }
+      })
+
+      if (precheck.kind === 'replay') {
+        return { record: precheck.record, idempotentReplay: true }
       }
 
-      // 3. Recheck live resource coordinates, write grant, approver authority, requester identity, and task capability.
-      const resource = this.requireActiveResource(record.resourceId)
-      if (!resource.writeEnabled) {
-        throw new CloudConnectorError(403, 'WRITE_NOT_ENABLED', `Write operation was disabled on resource '${resource.resourceId}'`)
-      }
-      if (
-        resource.feishuAppId !== record.feishuAppId
-        || resource.feishuTenantKey !== record.feishuTenantKey
-        || resource.appToken !== record.appToken
-        || resource.tableId !== record.tableId
-        || resource.recordId !== record.recordId
-        || resource.writableField.fieldId !== record.fieldId
-        || resource.writableField.fieldName !== record.fieldName
-      ) {
-        throw new CloudConnectorError(409, 'BINDING_MISMATCH', 'Enrolled resource target or writable field changed after approval')
-      }
-      if (!resource.allowedApproverMemberIds.includes(record.approval.approvedByMemberId)) {
-        throw new CloudConnectorError(403, 'NOT_DESIGNATED_APPROVER', 'Approving member is no longer a designated approver for this resource')
-      }
-      this.resolveVerifiedMemberFeishuIdentity(
-        record.approval.approvedByMemberId,
-        record.projectCode,
-        record.feishuAppId,
-        record.feishuTenantKey,
-      )
-      const requesterIdentity = this.resolveVerifiedMemberFeishuIdentity(
-        record.requesterMemberId,
-        record.projectCode,
-        record.feishuAppId,
-        record.feishuTenantKey,
-      )
-      if (requesterIdentity.personKey !== record.requesterPersonKey || requesterIdentity.openId !== record.requesterFeishuOpenId) {
-        throw new CloudConnectorError(403, 'UNAUTHORIZED_MEMBER', 'Requester Feishu binding changed or no longer matches approved write actor')
-      }
-      if (
-        record.taskId !== null
-        && record.revisionId !== null
-        && record.employeeId !== null
-        && record.deliveryKey !== null
-        && record.generation !== null
-      ) {
-        this.assertLiveTaskConnectorGrant({
-          deliveryKey: record.deliveryKey,
-          taskId: record.taskId,
-          revisionId: record.revisionId,
-          generation: record.generation,
-          employeeId: record.employeeId,
-          projectCode: record.projectCode,
-          audience: record.audience,
-          memberId: record.requesterMemberId,
-          personKey: record.requesterPersonKey,
-        }, record.resourceId, 'update_field')
-      }
-
-      // 4. Resolve live protected delegated/gateway write credential for requester (never an app token).
+      // Phase 2: Resolve live protected delegated/gateway write credential outside store lock.
       const auth = await this.resolveProviderAuth({
-        resource,
-        memberId: requesterIdentity.memberId,
-        personKey: requesterIdentity.personKey,
-        feishuOpenId: requesterIdentity.openId,
+        resource: precheck.resource,
+        memberId: precheck.requesterIdentity.memberId,
+        personKey: precheck.requesterIdentity.personKey,
+        feishuOpenId: precheck.requesterIdentity.openId,
         operation: 'update_field',
       })
 
-      // 5. DURABLY persist `submitted` intent BEFORE calling the non-idempotent provider PUT.
-      const dispatchId = randomUUID()
-      const submittedAt = this.nowIso()
-      const submitted: CloudConnectorWriteRecord = {
-        ...record,
-        state: 'submitted',
-        dispatchAttemptCount: record.dispatchAttemptCount + 1,
-        lastDispatchId: dispatchId,
-        dispatchedAt: submittedAt,
-        lastErrorCode: null,
-        lastErrorMessage: null,
-        updatedAt: submittedAt,
-      }
-      await this.writesTable.put(record.writeId, submitted)
-      await this.appendAudit({
-        projectCode: record.projectCode,
-        resourceId: record.resourceId,
-        employeeId: record.employeeId,
-        revisionId: record.revisionId,
-        generation: record.generation,
-        taskId: record.taskId,
-        deliveryKey: record.deliveryKey,
-        writeId: record.writeId,
-        actorMemberId: params.actorMemberId,
-        actorPersonKey: requesterIdentity.personKey,
-        operation: 'execute_write',
-        audience: record.audience,
-        outcome: 'submitted',
-        reasonCode: null,
+      // Phase 3: Atomically re-verify live authorization/freshness and reserve `submitted`
+      // in the exact same durable authorization order as live disablement and revocation.
+      const reserved = await this.withStoreLock(async () => {
+        const latest = await this.loadWriteAndRefreshExpiryLocked(params.writeId)
+        if (latest.state === 'expired') {
+          await this.appendAuditLocked({
+            projectCode: latest.projectCode,
+            resourceId: latest.resourceId,
+            employeeId: latest.employeeId,
+            revisionId: latest.revisionId,
+            generation: latest.generation,
+            taskId: latest.taskId,
+            deliveryKey: latest.deliveryKey,
+            writeId: latest.writeId,
+            actorMemberId: params.actorMemberId,
+            actorPersonKey: latest.requesterPersonKey,
+            operation: 'execute_write',
+            audience: latest.audience,
+            outcome: 'expired',
+            reasonCode: 'APPROVAL_EXPIRED',
+          })
+          throw new CloudConnectorError(410, 'APPROVAL_EXPIRED', 'Connector write approval has expired')
+        }
+        if (latest.state !== 'approved' || latest.approval === null) {
+          throw new CloudConnectorError(409, 'INVALID_STATE_TRANSITION', `Cannot execute connector write in state '${latest.state}'`)
+        }
+        const { resource, requesterIdentity } = this.verifyLiveWriteDispatchAuthorityLocked(latest)
+        const dispatchId = randomUUID()
+        const submittedAt = this.nowIso()
+        const submitted: CloudConnectorWriteRecord = {
+          ...latest,
+          state: 'submitted',
+          dispatchAttemptCount: latest.dispatchAttemptCount + 1,
+          lastDispatchId: dispatchId,
+          dispatchedAt: submittedAt,
+          lastErrorCode: null,
+          lastErrorMessage: null,
+          updatedAt: submittedAt,
+        }
+        await this.writesTable.put(latest.writeId, submitted)
+        await this.appendAuditLocked({
+          projectCode: latest.projectCode,
+          resourceId: latest.resourceId,
+          employeeId: latest.employeeId,
+          revisionId: latest.revisionId,
+          generation: latest.generation,
+          taskId: latest.taskId,
+          deliveryKey: latest.deliveryKey,
+          writeId: latest.writeId,
+          actorMemberId: params.actorMemberId,
+          actorPersonKey: requesterIdentity.personKey,
+          operation: 'execute_write',
+          audience: latest.audience,
+          outcome: 'submitted',
+          reasonCode: null,
+        })
+        return { submitted, resource, requesterIdentity }
       })
 
+      const { submitted, resource, requesterIdentity } = reserved
+
+      // Phase 4: Provider PUT runs outside store lock (still serialized per writeId).
       if (this.hooks?.onBeforeProviderUpdate !== undefined) {
         await this.hooks.onBeforeProviderUpdate(submitted)
       }
 
       const providerResult = await this.provider.updateRecord({
-        appToken: record.appToken,
-        tableId: record.tableId,
-        recordId: record.recordId,
+        appToken: submitted.appToken,
+        tableId: submitted.tableId,
+        recordId: submitted.recordId,
         writableField: resource.writableField,
-        value: record.proposedValue,
+        value: submitted.proposedValue,
         verifyFieldSchema: resource.verifyFieldSchema,
         auth,
       })
@@ -2465,93 +2604,96 @@ export class CloudConnectorService {
         await this.hooks.onAfterProviderUpdateBeforeSettle(submitted)
       }
 
-      const settledNow = this.nowIso()
-      if (providerResult.kind === 'settled') {
-        const settled: CloudConnectorWriteRecord = {
-          ...submitted,
-          state: 'settled',
-          settledAt: settledNow,
-          observedWrittenValue: providerResult.returnedValue,
-          providerRequestId: providerResult.providerRequestId,
-          lastErrorCode: null,
-          lastErrorMessage: null,
-          updatedAt: settledNow,
+      // Phase 5: Durably settle outcome and append audit under store lock.
+      return this.withStoreLock(async () => {
+        const settledNow = this.nowIso()
+        if (providerResult.kind === 'settled') {
+          const settled: CloudConnectorWriteRecord = {
+            ...submitted,
+            state: 'settled',
+            settledAt: settledNow,
+            observedWrittenValue: providerResult.returnedValue,
+            providerRequestId: providerResult.providerRequestId,
+            lastErrorCode: null,
+            lastErrorMessage: null,
+            updatedAt: settledNow,
+          }
+          await this.writesTable.put(submitted.writeId, settled)
+          await this.appendAuditLocked({
+            projectCode: submitted.projectCode,
+            resourceId: submitted.resourceId,
+            employeeId: submitted.employeeId,
+            revisionId: submitted.revisionId,
+            generation: submitted.generation,
+            taskId: submitted.taskId,
+            deliveryKey: submitted.deliveryKey,
+            writeId: submitted.writeId,
+            actorMemberId: params.actorMemberId,
+            actorPersonKey: requesterIdentity.personKey,
+            operation: 'execute_write',
+            audience: submitted.audience,
+            outcome: 'settled',
+            reasonCode: null,
+          })
+          return { record: settled, idempotentReplay: false }
         }
-        await this.writesTable.put(record.writeId, settled)
-        await this.appendAudit({
-          projectCode: record.projectCode,
-          resourceId: record.resourceId,
-          employeeId: record.employeeId,
-          revisionId: record.revisionId,
-          generation: record.generation,
-          taskId: record.taskId,
-          deliveryKey: record.deliveryKey,
-          writeId: record.writeId,
-          actorMemberId: params.actorMemberId,
-          actorPersonKey: requesterIdentity.personKey,
-          operation: 'execute_write',
-          audience: record.audience,
-          outcome: 'settled',
-          reasonCode: null,
-        })
-        return { record: settled, idempotentReplay: false }
-      }
 
-      if (providerResult.kind === 'failed') {
-        const failed: CloudConnectorWriteRecord = {
+        if (providerResult.kind === 'failed') {
+          const failed: CloudConnectorWriteRecord = {
+            ...submitted,
+            state: 'failed',
+            providerRequestId: providerResult.providerRequestId,
+            lastErrorCode: providerResult.code,
+            lastErrorMessage: redactConnectorSecrets(providerResult.message).slice(0, 512),
+            updatedAt: settledNow,
+          }
+          await this.writesTable.put(submitted.writeId, failed)
+          await this.appendAuditLocked({
+            projectCode: submitted.projectCode,
+            resourceId: submitted.resourceId,
+            employeeId: submitted.employeeId,
+            revisionId: submitted.revisionId,
+            generation: submitted.generation,
+            taskId: submitted.taskId,
+            deliveryKey: submitted.deliveryKey,
+            writeId: submitted.writeId,
+            actorMemberId: params.actorMemberId,
+            actorPersonKey: requesterIdentity.personKey,
+            operation: 'execute_write',
+            audience: submitted.audience,
+            outcome: 'failed',
+            reasonCode: providerResult.code,
+          })
+          return { record: failed, idempotentReplay: false }
+        }
+
+        const uncertain: CloudConnectorWriteRecord = {
           ...submitted,
-          state: 'failed',
+          state: 'uncertain',
           providerRequestId: providerResult.providerRequestId,
           lastErrorCode: providerResult.code,
           lastErrorMessage: redactConnectorSecrets(providerResult.message).slice(0, 512),
           updatedAt: settledNow,
         }
-        await this.writesTable.put(record.writeId, failed)
-        await this.appendAudit({
-          projectCode: record.projectCode,
-          resourceId: record.resourceId,
-          employeeId: record.employeeId,
-          revisionId: record.revisionId,
-          generation: record.generation,
-          taskId: record.taskId,
-          deliveryKey: record.deliveryKey,
-          writeId: record.writeId,
+        await this.writesTable.put(submitted.writeId, uncertain)
+        await this.appendAuditLocked({
+          projectCode: submitted.projectCode,
+          resourceId: submitted.resourceId,
+          employeeId: submitted.employeeId,
+          revisionId: submitted.revisionId,
+          generation: submitted.generation,
+          taskId: submitted.taskId,
+          deliveryKey: submitted.deliveryKey,
+          writeId: submitted.writeId,
           actorMemberId: params.actorMemberId,
           actorPersonKey: requesterIdentity.personKey,
           operation: 'execute_write',
-          audience: record.audience,
-          outcome: 'failed',
+          audience: submitted.audience,
+          outcome: 'uncertain',
           reasonCode: providerResult.code,
         })
-        return { record: failed, idempotentReplay: false }
-      }
-
-      const uncertain: CloudConnectorWriteRecord = {
-        ...submitted,
-        state: 'uncertain',
-        providerRequestId: providerResult.providerRequestId,
-        lastErrorCode: providerResult.code,
-        lastErrorMessage: redactConnectorSecrets(providerResult.message).slice(0, 512),
-        updatedAt: settledNow,
-      }
-      await this.writesTable.put(record.writeId, uncertain)
-      await this.appendAudit({
-        projectCode: record.projectCode,
-        resourceId: record.resourceId,
-        employeeId: record.employeeId,
-        revisionId: record.revisionId,
-        generation: record.generation,
-        taskId: record.taskId,
-        deliveryKey: record.deliveryKey,
-        writeId: record.writeId,
-        actorMemberId: params.actorMemberId,
-        actorPersonKey: requesterIdentity.personKey,
-        operation: 'execute_write',
-        audience: record.audience,
-        outcome: 'uncertain',
-        reasonCode: providerResult.code,
+        return { record: uncertain, idempotentReplay: false }
       })
-      return { record: uncertain, idempotentReplay: false }
     })
   }
 
@@ -2570,8 +2712,8 @@ export class CloudConnectorService {
     readonly observedValue?: string | null | undefined
     readonly actionProof: ConnectorActionProof
   }): Promise<CloudConnectorWriteRecord> {
-    return this.withWriteLock(params.writeId, async () => {
-      const record = await this.loadWriteAndRefreshExpiry(params.writeId)
+    return this.withWriteLock(params.writeId, () => this.withStoreLock(async () => {
+      const record = await this.loadWriteAndRefreshExpiryLocked(params.writeId)
       if (record.state !== 'uncertain') {
         throw new CloudConnectorError(409, 'INVALID_STATE_TRANSITION', `Only 'uncertain' writes can be reconciled (current state: '${record.state}')`)
       }
@@ -2583,23 +2725,21 @@ export class CloudConnectorService {
         throw new CloudConnectorError(400, 'VALUE_INVALID', 'Operator reconciliation requires a non-empty reason (1..512 chars)')
       }
 
-      const proof = await this.verifyAndConsumeActionProof({
+      const proof = this.verifyActionProofLocked({
         writeId: record.writeId,
         expectedAction: 'reconcile',
         expectedBindingDigest: record.bindingDigest,
         actionProof: params.actionProof,
       })
       const resource = this.getResource(record.resourceId)
-      if (resource === undefined) {
-        throw new CloudConnectorError(404, 'RESOURCE_NOT_FOUND', `Connector resource '${record.resourceId}' no longer exists`)
-      }
       const operatorIdentity = this.resolveVerifiedMemberFeishuIdentity(
         proof.memberId,
         record.projectCode,
         record.feishuAppId,
         record.feishuTenantKey,
       )
-      if (!resource.allowedApproverMemberIds.includes(operatorIdentity.memberId) && operatorIdentity.role !== 'admin') {
+      const isDesignatedApprover = resource !== undefined && resource.allowedApproverMemberIds.includes(operatorIdentity.memberId)
+      if (!isDesignatedApprover && operatorIdentity.role !== 'admin') {
         throw new CloudConnectorError(403, 'NOT_DESIGNATED_APPROVER', 'Only a designated approver or active org admin can reconcile uncertain writes')
       }
 
@@ -2628,8 +2768,6 @@ export class CloudConnectorService {
       } else if (params.outcome === 'confirmed_not_applied_cancel') {
         nextState = 'cancelled'
       } else {
-        // Controlled retry after operator confirmed write was NOT applied:
-        // requires unexpired original approval AND live resource/write authority.
         if (record.approval === null || Date.parse(record.approval.expiresAt) <= this.now()) {
           throw new CloudConnectorError(
             410,
@@ -2637,12 +2775,14 @@ export class CloudConnectorService {
             'Original approval has expired; reconcile as cancelled and submit a fresh approval instead of retrying',
           )
         }
-        if (resource.status !== 'active' || !resource.writeEnabled) {
+        if (resource === undefined || resource.status !== 'active' || !resource.writeEnabled) {
           throw new CloudConnectorError(403, 'RECONCILE_RETRY_DENIED', 'Resource is no longer active/writable; cannot reopen for retry')
         }
         nextState = 'approved'
         reconciledRetryCount += 1
       }
+
+      await this.consumeActionProofLocked(proof.challenge)
 
       const updated: CloudConnectorWriteRecord = {
         ...record,
@@ -2656,7 +2796,7 @@ export class CloudConnectorService {
         updatedAt: nowIso,
       }
       await this.writesTable.put(record.writeId, updated)
-      await this.appendAudit({
+      await this.appendAuditLocked({
         projectCode: record.projectCode,
         resourceId: record.resourceId,
         employeeId: record.employeeId,
@@ -2673,19 +2813,14 @@ export class CloudConnectorService {
         reasonCode: params.outcome,
       })
       return updated
-    })
+    }))
   }
 
-  private async loadWriteAndRefreshExpiry(writeId: string): Promise<CloudConnectorWriteRecord> {
-    const raw = this.writesTable.get(writeId)
-    if (raw === undefined) {
+  private async loadWriteAndRefreshExpiryLocked(writeId: string): Promise<CloudConnectorWriteRecord> {
+    const record = this.writesTable.get(writeId)
+    if (record === undefined) {
       throw new CloudConnectorError(404, 'WRITE_NOT_FOUND', `Connector write '${writeId}' does not exist`)
     }
-    const parsed = cloudConnectorWriteRecordSchema.safeParse(raw)
-    if (!parsed.success) {
-      throw new CloudConnectorError(500, 'WRITE_NOT_FOUND', `Stored connector write '${writeId}' is corrupted`)
-    }
-    const record = parsed.data
     const nowMs = this.now()
     if (record.state === 'prepared' && Date.parse(record.expiresAt) <= nowMs) {
       const expired: CloudConnectorWriteRecord = {
@@ -2712,6 +2847,14 @@ export class CloudConnectorService {
     return record
   }
 
+  private async refreshWriteExpiry(record: CloudConnectorWriteRecord): Promise<CloudConnectorWriteRecord> {
+    const nowMs = this.now()
+    const needsExpiry = (record.state === 'prepared' && Date.parse(record.expiresAt) <= nowMs)
+      || (record.state === 'approved' && record.approval !== null && Date.parse(record.approval.expiresAt) <= nowMs)
+    if (!needsExpiry) return record
+    return this.withStoreLock(() => this.loadWriteAndRefreshExpiryLocked(record.writeId))
+  }
+
   /**
    * Retrieve one durable connector write intent by ID, refreshing expiry state if elapsed.
    *
@@ -2719,8 +2862,9 @@ export class CloudConnectorService {
    * @returns Durable write record, or undefined if not found.
    */
   async getWrite(writeId: string): Promise<CloudConnectorWriteRecord | undefined> {
-    if (this.writesTable.get(writeId) === undefined) return undefined
-    return this.loadWriteAndRefreshExpiry(writeId)
+    const record = this.writesTable.get(writeId)
+    if (record === undefined) return undefined
+    return this.refreshWriteExpiry(record)
   }
 
   /**
@@ -2737,8 +2881,8 @@ export class CloudConnectorService {
     readonly state?: CloudConnectorWriteState | undefined
   }): Promise<CloudConnectorWriteRecord[]> {
     const out: CloudConnectorWriteRecord[] = []
-    for (const [key] of this.writesTable.entries()) {
-      const rec = await this.loadWriteAndRefreshExpiry(key)
+    for (const [, raw] of this.writesTable.entries()) {
+      const rec = await this.refreshWriteExpiry(raw)
       if (filter?.projectCode !== undefined && rec.projectCode !== filter.projectCode) continue
       if (filter?.authorizedProjects !== undefined && !filter.authorizedProjects.includes(rec.projectCode)) continue
       if (filter?.resourceId !== undefined && rec.resourceId !== filter.resourceId) continue
@@ -2760,14 +2904,66 @@ export class CloudConnectorService {
     readonly taskId?: string | undefined
   }): CloudTaskConnectorRecordRef[] {
     const out: CloudTaskConnectorRecordRef[] = []
-    for (const [, raw] of this.taskRefsTable.entries()) {
-      const parsed = cloudTaskConnectorRecordRefSchema.safeParse(raw)
-      if (!parsed.success) continue
-      if (filter.deliveryKey !== undefined && parsed.data.deliveryKey !== filter.deliveryKey) continue
-      if (filter.taskId !== undefined && parsed.data.taskId !== filter.taskId) continue
-      out.push(parsed.data)
+    for (const [, rec] of this.taskRefsTable.entries()) {
+      if (filter.deliveryKey !== undefined && rec.deliveryKey !== filter.deliveryKey) continue
+      if (filter.taskId !== undefined && rec.taskId !== filter.taskId) continue
+      out.push(rec)
     }
     return out
+  }
+
+  /**
+   * Carry verified connector record references forward onto a new continuation or recall task so
+   * mid-turn revocation is still enforced at `authorizeResult` and subsequent task/artifact reads.
+   *
+   * @param params - New task/delivery metadata and carried `connector:<resourceId>:<recordId>` citations.
+   */
+  async recordCarriedConnectorRecordRefs(params: {
+    readonly deliveryKey: string
+    readonly taskId: string
+    readonly revisionId: string
+    readonly generation: number
+    readonly employeeId: string
+    readonly projectCode: string
+    readonly retrievedByMemberId: string
+    readonly retrievedByPersonKey: string
+    readonly sourceRefs: readonly string[]
+  }): Promise<void> {
+    const parsedRefs = params.sourceRefs
+      .map(ref => parseConnectorSourceRef(ref))
+      .filter((item): item is { readonly resourceId: string; readonly recordId: string } => item !== null)
+    if (parsedRefs.length === 0) return
+    await this.withStoreLock(async () => {
+      for (const parsedRef of parsedRefs) {
+        const resource = this.getResource(parsedRef.resourceId)
+        if (resource === undefined || resource.projectCode !== params.projectCode) continue
+        const digest = sha256Hex(`carried:${resource.resourceId}:${parsedRef.recordId}`)
+        const refId = `cref_${sha256Hex(`${params.deliveryKey}:${resource.resourceId}:${parsedRef.recordId}:${digest}`).slice(0, 24)}`
+        const recordRef = cloudTaskConnectorRecordRefSchema.parse({
+          refId,
+          deliveryKey: params.deliveryKey,
+          taskId: params.taskId,
+          revisionId: params.revisionId,
+          generation: params.generation,
+          employeeId: params.employeeId,
+          projectCode: resource.projectCode,
+          resourceId: resource.resourceId,
+          connectorKind: 'feishu_base',
+          feishuAppId: resource.feishuAppId,
+          feishuTenantKey: resource.feishuTenantKey,
+          appToken: resource.appToken,
+          tableId: resource.tableId,
+          recordId: parsedRef.recordId,
+          projectedFieldIds: resource.readProjectionFields.map(f => f.fieldId),
+          projectedFieldNames: resource.readProjectionFields.map(f => f.fieldName),
+          retrievedByMemberId: params.retrievedByMemberId,
+          retrievedByPersonKey: params.retrievedByPersonKey,
+          retrievedAt: this.nowIso(),
+          recordDigest: digest,
+        })
+        await this.taskRefsTable.put(`${params.deliveryKey}::${refId}`, recordRef)
+      }
+    })
   }
 
   /**
@@ -2777,7 +2973,7 @@ export class CloudConnectorService {
    * Fails closed and suppresses delivery if any referenced record is revoked, denied, or
    * unverifiable (`unknown` provider/network state or unresolvable recipient).
    *
-   * @param params - Delivery/task identity, audience, and resolved live recipients.
+   * @param params - Delivery/task identity, audience, optional explicit `connector:` refs, and live recipients.
    * @returns Allow verdict or concrete suppression reason code.
    */
   async verifyTaskRecordRefsForDelivery(params: {
@@ -2788,6 +2984,7 @@ export class CloudConnectorService {
     readonly projectCode: string
     readonly audience: 'private' | 'group'
     readonly recipients: readonly DeliveryRecipientDescriptor[]
+    readonly extraSourceRefs?: readonly string[] | undefined
   }): Promise<DeliveryRecordRefsVerdict> {
     const byKey = params.deliveryKey !== undefined
       ? this.listTaskRecordRefs({ deliveryKey: params.deliveryKey })
@@ -2795,16 +2992,70 @@ export class CloudConnectorService {
     const byTask = params.taskId !== undefined
       ? this.listTaskRecordRefs({ taskId: params.taskId })
       : []
-    const dedup = new Map<string, CloudTaskConnectorRecordRef>()
+    interface EffectiveCheckRef {
+      readonly resourceId: string
+      readonly recordId: string
+      readonly appToken: string | null
+      readonly tableId: string | null
+      readonly feishuAppId: string | null
+      readonly feishuTenantKey: string | null
+      readonly generation: number | null
+      readonly taskId: string | null
+      readonly deliveryKey: string | null
+      readonly retrievedByMemberId: string
+      readonly retrievedByPersonKey: string
+    }
+    const dedup = new Map<string, EffectiveCheckRef>()
     for (const ref of [...byKey, ...byTask]) {
-      dedup.set(ref.refId, ref)
+      dedup.set(`${ref.resourceId}::${ref.recordId}`, {
+        resourceId: ref.resourceId,
+        recordId: ref.recordId,
+        appToken: ref.appToken,
+        tableId: ref.tableId,
+        feishuAppId: ref.feishuAppId,
+        feishuTenantKey: ref.feishuTenantKey,
+        generation: ref.generation,
+        taskId: ref.taskId,
+        deliveryKey: ref.deliveryKey,
+        retrievedByMemberId: ref.retrievedByMemberId,
+        retrievedByPersonKey: ref.retrievedByPersonKey,
+      })
+    }
+    for (const rawRef of params.extraSourceRefs ?? []) {
+      if (!rawRef.startsWith('connector:')) continue
+      const parsed = parseConnectorSourceRef(rawRef)
+      if (parsed === null) {
+        return {
+          allowed: false,
+          code: 'CONNECTOR_RESOURCE_REVOKED',
+          reason: `Malformed connector record reference '${rawRef}' cannot be verified`,
+          checkedRefs: dedup.size + 1,
+        }
+      }
+      const key = `${parsed.resourceId}::${parsed.recordId}`
+      if (!dedup.has(key)) {
+        dedup.set(key, {
+          resourceId: parsed.resourceId,
+          recordId: parsed.recordId,
+          appToken: null,
+          tableId: null,
+          feishuAppId: null,
+          feishuTenantKey: null,
+          generation: null,
+          taskId: params.taskId ?? null,
+          deliveryKey: params.deliveryKey ?? null,
+          retrievedByMemberId: params.recipients[0]?.memberId ?? '',
+          retrievedByPersonKey: params.recipients[0]?.personKey ?? '',
+        })
+      }
     }
     const refs = [...dedup.values()]
     const first = refs[0]
     if (first === undefined) {
       return { allowed: true, checkedRefs: 0 }
     }
-    if (params.recipients.length === 0) {
+    const [firstRecipient] = params.recipients
+    if (firstRecipient === undefined) {
       await this.appendAudit({
         projectCode: params.projectCode,
         resourceId: first.resourceId,
@@ -2830,16 +3081,19 @@ export class CloudConnectorService {
     }
 
     for (const ref of refs) {
+      const auditTaskId = params.taskId ?? ref.taskId
+      const auditDeliveryKey = params.deliveryKey ?? ref.deliveryKey
       const resource = this.getResource(ref.resourceId)
       if (
         resource === undefined
         || resource.status !== 'active'
         || !resource.readEnabled
-        || resource.appToken !== ref.appToken
-        || resource.tableId !== ref.tableId
+        || resource.projectCode !== params.projectCode
         || resource.recordId !== ref.recordId
-        || resource.feishuAppId !== ref.feishuAppId
-        || resource.feishuTenantKey !== ref.feishuTenantKey
+        || (ref.appToken !== null && resource.appToken !== ref.appToken)
+        || (ref.tableId !== null && resource.tableId !== ref.tableId)
+        || (ref.feishuAppId !== null && resource.feishuAppId !== ref.feishuAppId)
+        || (ref.feishuTenantKey !== null && resource.feishuTenantKey !== ref.feishuTenantKey)
       ) {
         await this.appendAudit({
           projectCode: params.projectCode,
@@ -2847,8 +3101,8 @@ export class CloudConnectorService {
           employeeId: params.employeeId,
           revisionId: params.revisionId,
           generation: ref.generation,
-          taskId: params.taskId ?? ref.taskId,
-          deliveryKey: params.deliveryKey ?? ref.deliveryKey,
+          taskId: auditTaskId,
+          deliveryKey: auditDeliveryKey,
           writeId: null,
           actorMemberId: null,
           actorPersonKey: null,
@@ -2868,10 +3122,10 @@ export class CloudConnectorService {
       // Check live revision and live connector capability grant (not masked by disablement).
       try {
         this.assertLiveTaskConnectorGrant({
-          deliveryKey: params.deliveryKey ?? ref.deliveryKey,
-          taskId: params.taskId ?? ref.taskId,
+          deliveryKey: auditDeliveryKey ?? '',
+          taskId: auditTaskId ?? '',
           revisionId: params.revisionId,
-          generation: ref.generation,
+          generation: ref.generation ?? 0,
           employeeId: params.employeeId,
           projectCode: params.projectCode,
           audience: params.audience,
@@ -2879,25 +3133,24 @@ export class CloudConnectorService {
           personKey: ref.retrievedByPersonKey,
         }, ref.resourceId, 'read_record')
       } catch (error) {
-        const code = error instanceof CloudConnectorError ? error.code : 'CAPABILITY_DISABLED'
-        const reason = error instanceof Error ? error.message : 'Connector read capability is no longer authorized'
+        const mapped = this.mapCredentialError(error)
         await this.appendAudit({
           projectCode: params.projectCode,
           resourceId: ref.resourceId,
           employeeId: params.employeeId,
           revisionId: params.revisionId,
           generation: ref.generation,
-          taskId: params.taskId ?? ref.taskId,
-          deliveryKey: params.deliveryKey ?? ref.deliveryKey,
+          taskId: auditTaskId,
+          deliveryKey: auditDeliveryKey,
           writeId: null,
           actorMemberId: null,
           actorPersonKey: null,
           operation: 'delivery_recheck',
           audience: params.audience,
           outcome: 'suppressed',
-          reasonCode: code,
+          reasonCode: mapped.code,
         })
-        return { allowed: false, code, reason, checkedRefs: refs.length }
+        return { allowed: false, code: mapped.code, reason: mapped.message, checkedRefs: refs.length }
       }
 
       for (const recipient of params.recipients) {
@@ -2931,8 +3184,8 @@ export class CloudConnectorService {
             employeeId: params.employeeId,
             revisionId: params.revisionId,
             generation: ref.generation,
-            taskId: params.taskId ?? ref.taskId,
-            deliveryKey: params.deliveryKey ?? ref.deliveryKey,
+            taskId: auditTaskId,
+            deliveryKey: auditDeliveryKey,
             writeId: null,
             actorMemberId: null,
             actorPersonKey: recipient.personKey,
@@ -2965,25 +3218,24 @@ export class CloudConnectorService {
             operation: 'read_record',
           })
         } catch (error) {
-          const code = error instanceof CloudConnectorError ? error.code : 'RECIPIENT_CREDENTIAL_UNVERIFIABLE'
-          const reason = error instanceof Error ? error.message : 'Recipient delegated permission could not be verified'
+          const mapped = this.mapCredentialError(error)
           await this.appendAudit({
             projectCode: params.projectCode,
             resourceId: ref.resourceId,
             employeeId: params.employeeId,
             revisionId: params.revisionId,
             generation: ref.generation,
-            taskId: params.taskId ?? ref.taskId,
-            deliveryKey: params.deliveryKey ?? ref.deliveryKey,
+            taskId: auditTaskId,
+            deliveryKey: auditDeliveryKey,
             writeId: null,
             actorMemberId: memberId,
             actorPersonKey: recipient.personKey,
             operation: 'delivery_recheck',
             audience: params.audience,
             outcome: 'suppressed',
-            reasonCode: code,
+            reasonCode: mapped.code,
           })
-          return { allowed: false, code, reason, checkedRefs: refs.length }
+          return { allowed: false, code: mapped.code, reason: mapped.message, checkedRefs: refs.length }
         }
 
         const liveCheck = await this.provider.getRecord({
@@ -3002,8 +3254,8 @@ export class CloudConnectorService {
             employeeId: params.employeeId,
             revisionId: params.revisionId,
             generation: ref.generation,
-            taskId: params.taskId ?? ref.taskId,
-            deliveryKey: params.deliveryKey ?? ref.deliveryKey,
+            taskId: auditTaskId,
+            deliveryKey: auditDeliveryKey,
             writeId: null,
             actorMemberId: memberId,
             actorPersonKey: recipient.personKey,
@@ -3033,8 +3285,8 @@ export class CloudConnectorService {
       taskId: params.taskId ?? first.taskId,
       deliveryKey: params.deliveryKey ?? first.deliveryKey,
       writeId: null,
-      actorMemberId: params.recipients[0]?.memberId ?? null,
-      actorPersonKey: params.recipients[0]?.personKey ?? null,
+      actorMemberId: firstRecipient.memberId,
+      actorPersonKey: firstRecipient.personKey,
       operation: 'delivery_recheck',
       audience: params.audience,
       outcome: 'allowed',
@@ -3050,11 +3302,7 @@ export class CloudConnectorService {
    * @returns Redacted audit log entries.
    */
   listAuditEntries(limit = 50): CloudConnectorAuditEntry[] {
-    const out: CloudConnectorAuditEntry[] = []
-    for (const [, raw] of this.auditTable.entries()) {
-      const parsed = cloudConnectorAuditEntrySchema.safeParse(raw)
-      if (parsed.success) out.push(parsed.data)
-    }
+    const out = [...this.auditTable.entries()].map(([, entry]) => entry)
     return out.sort((a, b) => b.seq - a.seq).slice(0, Math.max(1, Math.min(limit, 200)))
   }
 
@@ -3118,6 +3366,24 @@ export class CloudConnectorService {
       cancelled: number
     }
     disabledCapabilities: ConnectorCapabilityDisableState[]
+    activeEmployeeGrants: {
+      employeeId: string
+      employeeName: string | null
+      revisionId: string
+      generation: number
+      private: {
+        resourceId: string
+        connectorKind: 'feishu_base'
+        readRecord: boolean
+        updateField: boolean
+      }[]
+      group: {
+        resourceId: string
+        connectorKind: 'feishu_base'
+        readRecord: boolean
+        updateField: boolean
+      }[]
+    } | null
   }> {
     const resources = this.listResources(
       options.authorizedProjects !== undefined ? { authorizedProjects: options.authorizedProjects } : undefined,
@@ -3182,8 +3448,8 @@ export class CloudConnectorService {
       writeCounts[w.state] += 1
     }
 
-    return {
-      version: 1,
+    const baseSnapshot = {
+      version: 1 as const,
       tenantId: this.tenantId(),
       connectorAuthSeq: this.getConnectorAuthSeq(),
       providerCapabilities: FEISHU_BASE_PROVIDER_CAPABILITIES,
@@ -3195,6 +3461,71 @@ export class CloudConnectorService {
       resources: resourceViews,
       writeCounts,
       disabledCapabilities: this.listDisabledConnectorCapabilities(),
+    }
+
+    let activeEmployeeGrants: {
+      employeeId: string
+      employeeName: string | null
+      revisionId: string
+      generation: number
+      private: {
+        resourceId: string
+        connectorKind: 'feishu_base'
+        readRecord: boolean
+        updateField: boolean
+      }[]
+      group: {
+        resourceId: string
+        connectorKind: 'feishu_base'
+        readRecord: boolean
+        updateField: boolean
+      }[]
+    } | null = null
+    const activeRev = this.deploymentStore.currentActiveRevision()
+    const activeState = this.deploymentStore.currentActiveState()
+    const leadSeat = activeRev.manifest !== null && activeRev.manifest.sourceKind === 'employee'
+      ? activeRev.manifest.seats.find(seat => seat.role === 'lead')
+      : undefined
+    if (
+      activeRev.manifest !== null
+      && leadSeat !== undefined
+      && (options.authorizedProjects === undefined || options.authorizedProjects.includes(activeRev.projectCode))
+    ) {
+      const disabledForEmp = this.listDisabledConnectorCapabilities(activeRev.manifest.target.id)
+      const approvedSeq = this.getRevisionApprovedAtConnectorSeq(activeRev.revisionId)
+      const privRes = resolveEffectiveSeatCapabilities({
+        manifestVersion: activeRev.manifest.manifestVersion,
+        sourceKind: activeRev.manifest.sourceKind,
+        seat: leadSeat,
+        role: 'private',
+        audience: 'private',
+        connectorReadiness: baseSnapshot,
+        disabledConnectorCapabilities: disabledForEmp,
+        revisionApprovedAtConnectorSeq: approvedSeq,
+      })
+      const grpRes = resolveEffectiveSeatCapabilities({
+        manifestVersion: activeRev.manifest.manifestVersion,
+        sourceKind: activeRev.manifest.sourceKind,
+        seat: leadSeat,
+        role: 'private',
+        audience: 'group',
+        connectorReadiness: baseSnapshot,
+        disabledConnectorCapabilities: disabledForEmp,
+        revisionApprovedAtConnectorSeq: approvedSeq,
+      })
+      activeEmployeeGrants = {
+        employeeId: activeRev.manifest.target.id,
+        employeeName: activeRev.manifest.target.name,
+        revisionId: activeRev.revisionId,
+        generation: activeState.generation,
+        private: privRes.effectiveConnectorGrants.map(g => ({ ...g })),
+        group: grpRes.effectiveConnectorGrants.map(g => ({ ...g })),
+      }
+    }
+
+    return {
+      ...baseSnapshot,
+      activeEmployeeGrants,
     }
   }
 }

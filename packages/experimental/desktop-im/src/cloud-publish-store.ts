@@ -750,11 +750,11 @@ export class CloudPublishStore {
    */
   recordCloudFeishuReleaseVerified(
     appId: string,
-    releaseProof: { readonly released: true; readonly listenerStopped: true; readonly releasedAt: string },
+    releaseProof: { readonly released: boolean; readonly listenerStopped: boolean; readonly releasedAt: string },
   ): Promise<ResidentAdminStatus> {
     return this.mutate(async () => {
       const trimmed = appId.trim()
-      if (trimmed === '' || ! releaseProof.released || ! releaseProof.listenerStopped) {
+      if (trimmed === '' || !releaseProof.released || !releaseProof.listenerStopped) {
         throw new RemoteError('desktopIm/cloud-invalid-input', 'Server-confirmed Feishu listener stop proof is required', {})
       }
       const nextTransferred = Object.fromEntries(
@@ -1987,6 +1987,7 @@ export class CloudPublishStore {
           && (!input.baseActiveRevisionId || request.baseActiveRevisionId === input.baseActiveRevisionId))
         if (pending) submissionRequestId = pending.submissionRequestId
       }
+      const includeConnectorDetails = this.supportsManifestV5()
       const submitted = await this.callAdmin(() => client.submitPublicationRequest(deviceToken, {
         submissionRequestId: submissionRequestId ?? randomUUID(),
         manifest: derived.manifest,
@@ -1995,6 +1996,7 @@ export class CloudPublishStore {
         organizationWideConfirmed: input.organizationWideConfirmed,
         ...(input.baseActiveRevisionId !== undefined ? { baseActiveRevisionId: input.baseActiveRevisionId } : {}),
         ...(includeCapabilityDetails ? { includeCapabilityDetails: true } : {}),
+        ...(includeConnectorDetails ? { includeConnectorDetails: true } : {}),
       }))
       const { draft: _d, ...rest } = this.state
       this.state = { ...rest, schemaVersion: 2 }
@@ -2123,9 +2125,11 @@ export class CloudPublishStore {
     return this.mutate(async () => {
       const { client, deviceToken } = await this.requireEnrolledDeviceLocked()
       const includeCapabilityDetails = this.supportsManifestV3()
+      const includeConnectorDetails = this.supportsManifestV5()
       const listed = await this.callAdmin(() => client.listPublicationRequests(deviceToken, {
         ...(filter ?? {}),
         ...(includeCapabilityDetails ? { includeCapabilityDetails: true } : {}),
+        ...(includeConnectorDetails ? { includeConnectorDetails: true } : {}),
       }))
       return {
         tenantId: this.state.tenantId ?? listed.requests[0]?.tenantId ?? 'unknown',
@@ -2149,10 +2153,16 @@ export class CloudPublishStore {
     return this.mutate(async () => {
       const { client, deviceToken } = await this.requireEnrolledDeviceLocked()
       const includeCapabilityDetails = this.supportsManifestV3()
+      const includeConnectorDetails = this.supportsManifestV5()
       return this.callAdmin(() => client.getPublicationRequest(
         deviceToken,
         requestId,
-        includeCapabilityDetails ? { includeCapabilityDetails: true } : undefined,
+        includeCapabilityDetails || includeConnectorDetails
+          ? {
+            ...(includeCapabilityDetails ? { includeCapabilityDetails: true } : {}),
+            ...(includeConnectorDetails ? { includeConnectorDetails: true } : {}),
+          }
+          : undefined,
       ))
     })
   }

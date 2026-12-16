@@ -289,6 +289,34 @@ export class CloudConversationStore {
   }
 
   /**
+   * Collect all distinct `connector:` record citations referenced by settled turns within the
+   * current continuation scope or the caller's personal recall scope so async live connector
+   * readability checks can run before turn selection.
+   *
+   * @param scope - Current conversation scope.
+   * @returns Distinct `connector:...` source reference strings.
+   */
+  listConnectorSourceRefsForScope(scope: CloudConversationScope): string[] {
+    const scopeKey = encodeCloudConversationScopeKey(scope)
+    const refs = new Set<string>()
+    for (const [, turn] of this.turns.entries()) {
+      const inContinuationScope = turn.scopeKey === scopeKey
+      const inPersonalRecallScope = scope.chatType === 'p2p'
+        && turn.chatType === 'p2p'
+        && turn.channel === scope.channel
+        && turn.appId === scope.appId
+        && turn.enterpriseId === scope.enterpriseId
+        && turn.personKey === scope.personKey
+        && turn.employeeId === scope.employeeId
+      if (!inContinuationScope && !inPersonalRecallScope) continue
+      for (const ref of turn.sourceRefs) {
+        if (ref.startsWith('connector:')) refs.add(ref)
+      }
+    }
+    return [...refs]
+  }
+
+  /**
    * Look up one settled turn by delivery key.
    *
    * @param deliveryKey - Delivery key of the turn.

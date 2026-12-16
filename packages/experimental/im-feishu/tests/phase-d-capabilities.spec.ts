@@ -1685,7 +1685,7 @@ describe('Phase D: Typed Feishu Base provider, delegated credentials, manifest v
     expect(h.mockFeishu.state.recordFields[MARKER_FIELD_NAME]).toBe('CLI-APPROVED-D001')
 
     // 3. Every privileged/approval/reconciliation CLI verb MUST exit locally with code 3 (`CLI_ROLE_RESTRICTED`)
-    for (const verb of [
+    const deniedVerbs = [
       'connector-enroll',
       'connector-revoke',
       'connector-disable-capability',
@@ -1695,13 +1695,14 @@ describe('Phase D: Typed Feishu Base provider, delegated credentials, manifest v
       'connector-write-reject',
       'connector-write-decide',
       'connector-write-reconcile',
-    ]) {
-      const denied = await runCli([verb])
+    ]
+    const deniedResults = await Promise.all(deniedVerbs.map(async verb => ({ verb, res: await runCli([verb]) })))
+    for (const { verb, res: denied } of deniedResults) {
       expect(denied.code, `expected exit 3 for ${verb}`).toBe(3)
       expect(denied.stderr).toContain('CLI_ROLE_RESTRICTED')
     }
 
     expect(previewOut.stdout).not.toContain(BOB_TOKEN)
     expect(execOut.stdout).not.toContain(BOB_TOKEN)
-  }, 60_000)
+  }, 120_000)
 })

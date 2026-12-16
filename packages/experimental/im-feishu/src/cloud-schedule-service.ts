@@ -262,6 +262,10 @@ export interface CloudScheduleRuntimeHooks {
     readonly sessionId: string
     readonly replyText: string
   }>
+  readonly verifyScheduledDelivery?: ((input: {
+    readonly schedule: CloudScheduleRecord
+    readonly occurrence: CloudScheduleOccurrenceRecord
+  }) => Promise<{ readonly allowed: true } | { readonly allowed: false; readonly reason: string }>) | undefined
   readonly sendOutboundMessage: (input: {
     readonly schedule: CloudScheduleRecord
     readonly occurrence: CloudScheduleOccurrenceRecord
@@ -1290,6 +1294,42 @@ export class CloudScheduleService {
     schedule: CloudScheduleRecord,
     occurrence: CloudScheduleOccurrenceRecord,
   ): Promise<CloudScheduleOccurrenceRecord> {
+    if (this.hooks.verifyScheduledDelivery !== undefined) {
+      const preDeliveryCheck = await this.hooks.verifyScheduledDelivery({ schedule, occurrence })
+      if (!preDeliveryCheck.allowed) {
+        const suppressedResult = await this.withRuleLock(schedule.scheduleRuleId, async () => {
+          const reconciled = await this.reconcileRuleAccountingLocked(schedule.scheduleRuleId)
+          const liveSchedule = reconciled.schedule ?? this.schedules.get(schedule.scheduleRuleId) ?? schedule
+          const currentOccurrence = this.occurrences.get(occurrence.occurrenceKey) ?? occurrence
+          if (currentOccurrence.deliveryStatus !== 'pending') {
+            this.clearActiveExecution(liveSchedule.scheduleRuleId, currentOccurrence.occurrenceKey)
+            return {
+              record: currentOccurrence,
+              notifyUpdated: false,
+              deactivateServiceId: reconciled.deactivateServiceId,
+            }
+          }
+          const nowIso = this.now().toISOString()
+          this.clearActiveExecution(liveSchedule.scheduleRuleId, currentOccurrence.occurrenceKey)
+          const suppressed: CloudScheduleOccurrenceRecord = {
+            ...currentOccurrence,
+            deliveryStatus: 'suppressed',
+            reason: preDeliveryCheck.reason,
+            updatedAt: nowIso,
+          }
+          await this.occurrences.put(suppressed.occurrenceKey, suppressed)
+          return {
+            record: suppressed,
+            notifyUpdated: true,
+            deactivateServiceId: reconciled.deactivateServiceId,
+          }
+        })
+        if (suppressedResult.notifyUpdated) await this.hooks.onOccurrenceUpdated?.(suppressedResult.record)
+        await this.deactivateInScheduleService(suppressedResult.deactivateServiceId)
+        return suppressedResult.record
+      }
+    }
+
     const preSend = await this.withRuleLock(schedule.scheduleRuleId, async () => {
       const reconciled = await this.reconcileRuleAccountingLocked(schedule.scheduleRuleId)
       const liveSchedule = reconciled.schedule ?? this.schedules.get(schedule.scheduleRuleId) ?? schedule

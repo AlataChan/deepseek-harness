@@ -798,6 +798,7 @@ export function ResidentPublishPanel({ actions, localDingTalk, t }: {
           orgStatus={orgStatus}
           savedConnection={savedConnection}
           capabilityStatus={capabilityStatus}
+          phaseDReadiness={phaseDReadiness}
           onRefreshCapabilityStatus={refreshCapabilityStatus}
           broker={broker}
           isolation={isolation}
@@ -847,7 +848,9 @@ export function ResidentPublishPanel({ actions, localDingTalk, t }: {
           orgStatus={orgStatus}
           isolation={isolation}
           broker={broker}
+          adminSession={adminSession}
           ensureAdminSession={ensureAdminSession}
+          onAdminSessionInvalidated={() => { setAdminSession(null) }}
           actions={actions.connectors}
           onAttentionCountChange={setConnectorAttentionCount}
           onReadinessChange={setPhaseDReadiness}

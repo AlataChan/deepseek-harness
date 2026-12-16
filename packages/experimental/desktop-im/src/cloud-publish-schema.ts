@@ -1150,6 +1150,25 @@ export const cloudRequestNotificationClientSchema = z.object({
   sentAt: z.string().nullable(),
 }).strict()
 
+/** Per-audience Phase D connector capability diff (`<resourceId>:<operation>`). */
+export const cloudAudienceConnectorCapabilityDiffClientSchema = z.object({
+  audience: capabilityAudienceClientSchema,
+  requested: z.array(z.string().min(1)),
+  available: z.array(z.string().min(1)),
+  previousEffective: z.array(z.string().min(1)),
+  effective: z.array(z.string().min(1)),
+  added: z.array(z.string().min(1)),
+  removed: z.array(z.string().min(1)),
+  masked: z.array(z.string().min(1)),
+  restoreRequested: z.array(z.string().min(1)),
+}).strict()
+
+/** Combined private and group Phase D connector capability diffs. */
+export const cloudPublicationConnectorCapabilityDiffsClientSchema = z.object({
+  private: cloudAudienceConnectorCapabilityDiffClientSchema,
+  group: cloudAudienceConnectorCapabilityDiffClientSchema,
+}).strict()
+
 /** Structured diff summary between a candidate revision and the currently active revision. */
 export const cloudPublicationDiffSummaryClientSchema = z.object({
   filesAdded: z.array(z.string()),
@@ -1161,6 +1180,7 @@ export const cloudPublicationDiffSummaryClientSchema = z.object({
   previousAudienceSummary: z.string(),
   requestedAudienceSummary: z.string(),
   capabilityDiffs: cloudPublicationCapabilityDiffsClientSchema.optional(),
+  connectorCapabilityDiffs: cloudPublicationConnectorCapabilityDiffsClientSchema.optional(),
 }).strict()
 
 /** Server-backed publication request record displayed in Desktop inbox and lookup views. */
@@ -2013,6 +2033,31 @@ export const cloudPhaseDReadinessClientSchema = z.object({
     cancelled: z.number().int().nonnegative(),
   }).strict(),
   disabledCapabilities: z.array(cloudConnectorDisableStateClientSchema),
+  activeEmployeeGrants: z.object({
+    employeeId: z.string().min(1),
+    employeeName: z.string().min(1).nullable(),
+    revisionId: z.string().min(1),
+    generation: z.number().int().nonnegative(),
+    private: z.array(z.object({
+      resourceId: z.string().min(1),
+      connectorKind: z.literal('feishu_base'),
+      readRecord: z.boolean(),
+      updateField: z.boolean(),
+    }).strict()),
+    group: z.array(z.object({
+      resourceId: z.string().min(1),
+      connectorKind: z.literal('feishu_base'),
+      readRecord: z.boolean(),
+      updateField: z.boolean(),
+    }).strict()),
+  }).strict().nullable().optional(),
+}).strict()
+
+/** Strict response schema for `/v1/admin/connectors/capabilities/disable`. */
+export const disableConnectorCapabilityResultClientSchema = z.object({
+  disabled: cloudConnectorDisableStateClientSchema,
+  connectorAuthSeq: z.number().int().nonnegative(),
+  idempotentReplay: z.boolean(),
 }).strict()
 
 /** Client-safe Phase D readiness snapshot. */

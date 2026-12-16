@@ -33,6 +33,7 @@ import {
   type CloudReleaseSeat,
   type CloudReleaseValidationReport,
   type CloudWebReadinessSnapshot,
+  type ConnectorCapabilityDisableState,
   type LinuxCapabilityInventory,
   type OptionalWebCapability,
 } from './cloud-release.ts'
@@ -868,6 +869,12 @@ export interface CloudDeploymentStoreOptions {
   readonly getWebReadiness?: (() => Promise<CloudWebReadinessSnapshot> | CloudWebReadinessSnapshot) | undefined
   /** Optional dynamic getter for live Linux Phase D connector readiness. */
   readonly getConnectorReadiness?: (() => Promise<CloudPhaseDReadinessSnapshot> | CloudPhaseDReadinessSnapshot) | undefined
+  /** Optional getter for live Phase D connector disablement records. */
+  readonly listDisabledConnectorCapabilities?: ((employeeId?: string) => readonly ConnectorCapabilityDisableState[]) | undefined
+  /** Optional getter for a revision's recorded connector approval sequence. */
+  readonly getRevisionApprovedAtConnectorSeq?: ((revisionId: string) => number | null) | undefined
+  /** Optional getter for the current monotonic connector authorization sequence. */
+  readonly getConnectorAuthSeq?: (() => number) | undefined
   /** Optional hook invoked after a publication request is approved (records connector restoration sequence). */
   readonly onRevisionApproved?: ((revisionId: string) => Promise<void> | void) | undefined
   /** Initial expiring single-use bootstrap secret provisioned at install (optional if already enrolled). */
@@ -1061,6 +1068,11 @@ export class CloudDeploymentStore implements AdminControlHandler {
   private readonly getInventory: () => LinuxCapabilityInventory
   private readonly getWebReadiness: (() => Promise<CloudWebReadinessSnapshot> | CloudWebReadinessSnapshot) | undefined
   private getConnectorReadiness: (() => Promise<CloudPhaseDReadinessSnapshot> | CloudPhaseDReadinessSnapshot) | undefined
+  private listDisabledConnectorCapabilitiesHook:
+    | ((employeeId?: string) => readonly ConnectorCapabilityDisableState[])
+    | undefined
+  private getRevisionApprovedAtConnectorSeqHook: ((revisionId: string) => number | null) | undefined
+  private getConnectorAuthSeqHook: (() => number) | undefined
   private onRevisionApproved: ((revisionId: string) => Promise<void> | void) | undefined
   private readonly now: () => number
   private readonly verifyActiveGrants: CloudDeploymentStoreOptions['verifyActiveGrants']
@@ -1126,6 +1138,9 @@ export class CloudDeploymentStore implements AdminControlHandler {
     this.getInventory = options.getInventory
     this.getWebReadiness = options.getWebReadiness
     this.getConnectorReadiness = options.getConnectorReadiness
+    this.listDisabledConnectorCapabilitiesHook = options.listDisabledConnectorCapabilities
+    this.getRevisionApprovedAtConnectorSeqHook = options.getRevisionApprovedAtConnectorSeq
+    this.getConnectorAuthSeqHook = options.getConnectorAuthSeq
     this.onRevisionApproved = options.onRevisionApproved
     this.ingressCoordinator = options.ingressCoordinator
     this.verifyActiveGrants = options.verifyActiveGrants
@@ -1162,9 +1177,15 @@ export class CloudDeploymentStore implements AdminControlHandler {
    */
   setConnectorHooks(hooks: {
     readonly getConnectorReadiness?: (() => Promise<CloudPhaseDReadinessSnapshot> | CloudPhaseDReadinessSnapshot) | undefined
+    readonly listDisabledConnectorCapabilities?: ((employeeId?: string) => readonly ConnectorCapabilityDisableState[]) | undefined
+    readonly getRevisionApprovedAtConnectorSeq?: ((revisionId: string) => number | null) | undefined
+    readonly getConnectorAuthSeq?: (() => number) | undefined
     readonly onRevisionApproved?: ((revisionId: string) => Promise<void> | void) | undefined
   }): void {
     this.getConnectorReadiness = hooks.getConnectorReadiness
+    this.listDisabledConnectorCapabilitiesHook = hooks.listDisabledConnectorCapabilities
+    this.getRevisionApprovedAtConnectorSeqHook = hooks.getRevisionApprovedAtConnectorSeq
+    this.getConnectorAuthSeqHook = hooks.getConnectorAuthSeq
     this.onRevisionApproved = hooks.onRevisionApproved
   }
 
@@ -5755,9 +5776,21 @@ export class CloudDeploymentStore implements AdminControlHandler {
       const baseActiveRevisionId = input.baseActiveRevisionId ?? active.activeRevisionId
       const baseRevision = this.revisions.get(baseActiveRevisionId) ?? null
       const webReadiness = await this.resolveWebReadiness()
+      const connectorReadiness = await this.resolveConnectorReadiness()
       const disabledCapabilities = input.manifest.sourceKind === 'employee'
         ? this.listDisabledCapabilities(input.manifest.target.id)
         : []
+      const disabledConnectorCapabilities = input.manifest.sourceKind === 'employee'
+        ? (this.listDisabledConnectorCapabilitiesHook?.(input.manifest.target.id)
+          ?? connectorReadiness?.disabledCapabilities.filter(item => item.employeeId === input.manifest.target.id)
+          ?? [])
+        : []
+      const baseApprovedAtConnectorSeq = baseRevision !== null
+        ? (this.getRevisionApprovedAtConnectorSeqHook?.(baseRevision.revisionId) ?? null)
+        : null
+      const currentConnectorAuthSeq = this.getConnectorAuthSeqHook?.()
+        ?? connectorReadiness?.connectorAuthSeq
+        ?? 0
       const diffSummary = computePublicationDiffSummary(
         baseRevision?.manifest ?? null,
         input.manifest,
@@ -5768,6 +5801,10 @@ export class CloudDeploymentStore implements AdminControlHandler {
           disabledCapabilities,
           baseApprovedAtSeq: baseRevision?.approvedAtSeq ?? null,
           candidateProjectedApprovalSeq: this.currentAuthorizationSeq() + 1,
+          ...(connectorReadiness !== undefined ? { connectorReadiness } : {}),
+          disabledConnectorCapabilities,
+          baseApprovedAtConnectorSeq,
+          candidateProjectedConnectorApprovalSeq: currentConnectorAuthSeq + 1,
         },
       )
 

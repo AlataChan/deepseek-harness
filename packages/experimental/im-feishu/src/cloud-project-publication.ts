@@ -1162,8 +1162,13 @@ export class CloudProjectPublicationService {
     readonly sourceRefs: readonly string[]
     readonly hasPrivateAttachments: boolean
     readonly deliveryKey?: string | undefined
+    readonly taskId?: string | undefined
     readonly forceRefreshAudience?: boolean | undefined
     readonly requestAudienceCache?: Map<string, GroupMembershipObservation> | undefined
+    readonly connectorCheckCaller?: {
+      readonly memberId: string
+      readonly personKeys: ReadonlySet<string>
+    } | undefined
   }): Promise<
     | {
       readonly ok: true
@@ -1172,7 +1177,12 @@ export class CloudProjectPublicationService {
       readonly observation: GroupMembershipObservation
       readonly grantKeys: readonly string[]
     }
-    | { readonly ok: false; readonly code: ProjectPublicationDenialCode; readonly reason: string }
+    | {
+      readonly ok: false
+      readonly code: ProjectPublicationDenialCode
+      readonly reason: string
+      readonly suspend?: boolean | undefined
+    }
   > {
     const revision = this.deploymentStore.getRevision(input.revisionId)
     if (!revision || revision.projectCode !== input.projectCode) {
@@ -1229,25 +1239,35 @@ export class CloudProjectPublicationService {
         reason: 'Pinned snapshot path is missing; readable-source evidence cannot be verified',
       }
     }
-    const manifest = await readSnapshotManifest(revision.snapshotPath)
-    if (!manifest || !manifest.groupReadable) {
-      return {
-        ok: false,
-        code: 'SOURCE_UNREADABLE',
-        reason: 'Pinned snapshot is not approved for group reading',
+    const connectorRefs = input.sourceRefs.filter(ref => ref.startsWith('connector:'))
+    const fileRefs = input.sourceRefs.filter(ref => !ref.startsWith('connector:'))
+    if (fileRefs.length > 0) {
+      const manifest = await readSnapshotManifest(revision.snapshotPath)
+      if (!manifest || !manifest.groupReadable) {
+        return {
+          ok: false,
+          code: 'SOURCE_UNREADABLE',
+          reason: 'Pinned snapshot is not approved for group reading',
+        }
       }
-    }
-    const allowedGroupFiles = new Set<string>(
-      manifest.groupReadableFiles !== undefined
-        ? manifest.groupReadableFiles
-        : (revision.manifest?.files.filter(f => f.groupReadable).map(f => f.relativePath) ?? []),
-    )
-    const unreadable = input.sourceRefs.filter(ref => !allowedGroupFiles.has(ref))
-    if (unreadable.length > 0) {
+      const allowedGroupFiles = new Set<string>(
+        manifest.groupReadableFiles !== undefined
+          ? manifest.groupReadableFiles
+          : (revision.manifest?.files.filter(f => f.groupReadable).map(f => f.relativePath) ?? []),
+      )
+      const unreadable = fileRefs.filter(ref => !allowedGroupFiles.has(ref))
+      if (unreadable.length > 0) {
+        return {
+          ok: false,
+          code: 'SOURCE_UNREADABLE',
+          reason: `Destination group members cannot read cited source(s): ${unreadable.join(', ')}`,
+        }
+      }
+    } else if (revision.manifest !== null && !revision.manifest.desiredAudience.groupReadable) {
       return {
         ok: false,
         code: 'SOURCE_UNREADABLE',
-        reason: `Destination group members cannot read cited source(s): ${unreadable.join(', ')}`,
+        reason: 'Pinned revision is not approved for group reading',
       }
     }
 
@@ -1335,6 +1355,48 @@ export class CloudProjectPublicationService {
         ? 'AUDIENCE_UNGRANTED_MEMBER'
         : 'AUDIENCE_UNRESOLVED'
       return { ok: false, code, reason: access.reason }
+    }
+
+    const storedTaskConnectorRefs = this.cloudConnectorService !== undefined
+      ? [
+        ...(input.deliveryKey !== undefined ? this.cloudConnectorService.listTaskRecordRefs({ deliveryKey: input.deliveryKey }) : []),
+        ...(input.taskId !== undefined ? this.cloudConnectorService.listTaskRecordRefs({ taskId: input.taskId }) : []),
+      ]
+      : []
+    if (connectorRefs.length > 0 || storedTaskConnectorRefs.length > 0) {
+      if (this.cloudConnectorService === undefined || revision.manifest === null) {
+        return {
+          ok: false,
+          code: 'SOURCE_UNREADABLE',
+          reason: 'Phase D connector service is unavailable to verify referenced Feishu Base records for group access',
+        }
+      }
+      const liveMembers = canonicalizeGroupAudienceMembers(observation.members)
+      const caller = input.connectorCheckCaller
+      const recipients = caller !== undefined
+        ? liveMembers
+          .filter(pk => caller.personKeys.has(pk))
+          .map(pk => ({ memberId: caller.memberId, personKey: pk }))
+        : liveMembers.map(pk => ({ memberId: null, personKey: pk }))
+      const connectorVerdict = await this.cloudConnectorService.verifyTaskRecordRefsForDelivery({
+        ...(input.deliveryKey !== undefined ? { deliveryKey: input.deliveryKey } : {}),
+        ...(input.taskId !== undefined ? { taskId: input.taskId } : {}),
+        revisionId: input.revisionId,
+        employeeId: revision.manifest.target.id,
+        projectCode: input.projectCode,
+        audience: 'group',
+        recipients,
+        extraSourceRefs: connectorRefs,
+      })
+      if (!connectorVerdict.allowed) {
+        return {
+          ok: false,
+          code: 'SOURCE_UNREADABLE',
+          reason: connectorVerdict.reason,
+          suspend: connectorVerdict.code === 'CONNECTOR_RECORD_UNVERIFIABLE'
+            || connectorVerdict.code === 'RECIPIENT_SCOPE_UNVERIFIABLE',
+        }
+      }
     }
 
     return { ok: true, revision, route, observation, grantKeys }
@@ -1643,6 +1705,34 @@ export class CloudProjectPublicationService {
           reason: 'Private task detail or artifact download requires confirmed private delivery to the owner',
         }
       }
+      const privateSourceRefs = artifact !== undefined
+        ? [...new Set([...task.sourceRefs, ...artifact.sourceRefs])]
+        : task.sourceRefs
+      if (this.cloudConnectorService !== undefined) {
+        const connectorVerdict = await this.cloudConnectorService.verifyTaskRecordRefsForDelivery({
+          deliveryKey: task.deliveryKey,
+          taskId: task.taskId,
+          revisionId: task.revisionId,
+          employeeId: task.employeeId,
+          projectCode: task.projectCode,
+          audience: 'private',
+          recipients: [{ memberId: device.memberId, personKey: task.ownerPersonKey }],
+          extraSourceRefs: privateSourceRefs,
+        })
+        if (!connectorVerdict.allowed) {
+          return {
+            allowed: false,
+            code: 'SOURCE_UNREADABLE',
+            reason: connectorVerdict.reason,
+          }
+        }
+      } else if (privateSourceRefs.some(ref => ref.startsWith('connector:'))) {
+        return {
+          allowed: false,
+          code: 'SOURCE_UNREADABLE',
+          reason: 'Phase D connector service is unavailable to verify referenced records',
+        }
+      }
       return { allowed: true, accessMode: 'owner_private' }
     }
 
@@ -1666,7 +1756,7 @@ export class CloudProjectPublicationService {
       }
     }
 
-    // 1. Owner private path: matches exact task owner + live non-revoked grant.
+    // 1. Owner private path: matches exact task owner + live non-revoked grant + live connector readability.
     if (callerKeys.has(task.ownerPersonKey)) {
       if (!this.verifyPersonNotRevoked(task.projectCode, task.ownerPersonKey)) {
         return {
@@ -1682,6 +1772,34 @@ export class CloudProjectPublicationService {
           reason: 'Private task detail or artifact download requires confirmed private delivery to the owner',
         }
       }
+      const ownerSourceRefs = artifact !== undefined
+        ? [...new Set([...task.sourceRefs, ...artifact.sourceRefs])]
+        : task.sourceRefs
+      if (this.cloudConnectorService !== undefined) {
+        const connectorVerdict = await this.cloudConnectorService.verifyTaskRecordRefsForDelivery({
+          deliveryKey: task.deliveryKey,
+          taskId: task.taskId,
+          revisionId: task.revisionId,
+          employeeId: task.employeeId,
+          projectCode: task.projectCode,
+          audience: task.originAudience,
+          recipients: [{ memberId: device.memberId, personKey: task.ownerPersonKey }],
+          extraSourceRefs: ownerSourceRefs,
+        })
+        if (!connectorVerdict.allowed) {
+          return {
+            allowed: false,
+            code: 'SOURCE_UNREADABLE',
+            reason: connectorVerdict.reason,
+          }
+        }
+      } else if (ownerSourceRefs.some(ref => ref.startsWith('connector:'))) {
+        return {
+          allowed: false,
+          code: 'SOURCE_UNREADABLE',
+          reason: 'Phase D connector service is unavailable to verify referenced records',
+        }
+      }
       return { allowed: true, accessMode: 'owner_private' }
     }
 
@@ -1690,6 +1808,7 @@ export class CloudProjectPublicationService {
     //    group membership including the caller and all authorized members under live audienceScope.
     let nativeGroupAuthorized = false
     const authorizedPublications: CloudProjectPublicationRecord[] = []
+    const callerConnectorCheck = { memberId: device.memberId, personKeys: callerKeys }
 
     if (artifact !== undefined) {
       if (
@@ -1706,8 +1825,10 @@ export class CloudProjectPublicationService {
           sourceRefs: artifact.sourceRefs,
           hasPrivateAttachments: task.hasPrivateAttachments,
           deliveryKey: task.deliveryKey,
+          taskId: task.taskId,
           forceRefreshAudience: options.forceRefreshAudience,
           requestAudienceCache: options.requestAudienceCache,
+          connectorCheckCaller: callerConnectorCheck,
         })
         if (check.ok && check.observation.members.some(memberKey => callerKeys.has(memberKey))) {
           nativeGroupAuthorized = true
@@ -1740,8 +1861,10 @@ export class CloudProjectPublicationService {
           sourceRefs: artifact.sourceRefs.length > 0 ? artifact.sourceRefs : pub.sourceRefs,
           hasPrivateAttachments: task.hasPrivateAttachments,
           deliveryKey: task.deliveryKey,
+          taskId: task.taskId,
           forceRefreshAudience: options.forceRefreshAudience,
           requestAudienceCache: options.requestAudienceCache,
+          connectorCheckCaller: callerConnectorCheck,
         })
         if (check.ok && check.observation.members.some(memberKey => callerKeys.has(memberKey))) {
           authorizedPublications.push(pub)
@@ -1761,8 +1884,10 @@ export class CloudProjectPublicationService {
           sourceRefs: task.sourceRefs,
           hasPrivateAttachments: task.hasPrivateAttachments,
           deliveryKey: task.deliveryKey,
+          taskId: task.taskId,
           forceRefreshAudience: options.forceRefreshAudience,
           requestAudienceCache: options.requestAudienceCache,
+          connectorCheckCaller: callerConnectorCheck,
         })
         if (check.ok && check.observation.members.some(memberKey => callerKeys.has(memberKey))) {
           nativeGroupAuthorized = true
@@ -1785,8 +1910,10 @@ export class CloudProjectPublicationService {
           sourceRefs: pub.sourceRefs,
           hasPrivateAttachments: task.hasPrivateAttachments,
           deliveryKey: task.deliveryKey,
+          taskId: task.taskId,
           forceRefreshAudience: options.forceRefreshAudience,
           requestAudienceCache: options.requestAudienceCache,
+          connectorCheckCaller: callerConnectorCheck,
         })
         if (check.ok && check.observation.members.some(memberKey => callerKeys.has(memberKey))) {
           authorizedPublications.push(pub)
@@ -2292,6 +2419,7 @@ export class CloudProjectPublicationService {
         sourceRefs,
         hasPrivateAttachments: task.hasPrivateAttachments,
         deliveryKey: task.deliveryKey,
+        taskId: task.taskId,
         forceRefreshAudience: true,
       })
       if (!exposure.ok) {
@@ -3364,31 +3492,14 @@ export class CloudProjectPublicationService {
       sourceRefs: record.sourceRefs,
       hasPrivateAttachments: task.hasPrivateAttachments,
       deliveryKey: record.deliveryKey,
+      taskId: record.taskId,
       forceRefreshAudience: options.forceRefreshAudience,
     })
     if (!exposure.ok) {
-      const suspend = exposure.code === 'AUDIENCE_UNRESOLVED' || exposure.code === 'AUDIENCE_UNGRANTED_MEMBER'
+      const suspend = exposure.suspend === true
+        || exposure.code === 'AUDIENCE_UNRESOLVED'
+        || exposure.code === 'AUDIENCE_UNGRANTED_MEMBER'
       return { ok: false, code: exposure.code, reason: exposure.reason, suspend }
-    }
-    if (this.cloudConnectorService !== undefined) {
-      const liveMembers = canonicalizeGroupAudienceMembers(exposure.observation.members)
-      const connectorVerdict = await this.cloudConnectorService.verifyTaskRecordRefsForDelivery({
-        deliveryKey: record.deliveryKey,
-        taskId: record.taskId,
-        revisionId: record.revisionId,
-        employeeId: record.employeeId,
-        projectCode: record.projectCode,
-        audience: 'group',
-        recipients: liveMembers.map(pk => ({ memberId: null, personKey: pk })),
-      })
-      if (!connectorVerdict.allowed) {
-        return {
-          ok: false,
-          code: 'SOURCE_UNREADABLE',
-          reason: connectorVerdict.reason,
-          suspend: connectorVerdict.code === 'CONNECTOR_RECORD_UNVERIFIABLE' || connectorVerdict.code === 'RECIPIENT_SCOPE_UNVERIFIABLE',
-        }
-      }
     }
     const approvers = this.resolveDesignatedApproversForRevision(exposure.revision, exposure.route)
     if (!approvers.some(a => a.personKey === options.decidingManagerPersonKey)) {

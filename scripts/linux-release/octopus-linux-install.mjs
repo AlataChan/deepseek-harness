@@ -112,9 +112,11 @@ async function writeNodeWrapper(targetPath, targetScript, installRoot) {
 }
 
 /**
- * Write the `/opt/octopus/bin/octopus-store-recovery` wrapper so it uses `/opt/octopus/current`
- * when current ships the recovery tool, and falls back to `pinnedReleaseDir` after an operator
- * switches `/opt/octopus/current` back to a legacy v4 release that predates `octopus-store-recovery.mjs`.
+ * Write the `/opt/octopus/bin/octopus-store-recovery` wrapper so it prefers `pinnedReleaseDir`
+ * (the newest installed release that wrote the wrapper) even after an operator switches
+ * `/opt/octopus/current` back to an older release (such as legacy v4 without the tool or
+ * pre-Phase-D v5 whose older recovery script lacks connector carry-forward awareness), falling
+ * back to `/opt/octopus/current` only if `pinnedReleaseDir` has been removed.
  * @param {string} targetPath - Destination wrapper path (`/opt/octopus/bin/octopus-store-recovery`).
  * @param {string} installRoot - Base install root (default `/opt/octopus`).
  * @param {string} pinnedReleaseDir - Immutable versioned release directory containing embedded Node and `octopus-store-recovery.mjs`.
@@ -129,11 +131,11 @@ async function writeRecoveryWrapper(targetPath, installRoot, pinnedReleaseDir) {
   const body = [
     '#!/bin/sh',
     'set -eu',
-    `if [ -x ${curNode} ] && [ -f ${curScript} ]; then`,
-    `  exec ${curNode} ${curScript} "$@"`,
-    'fi',
     `if [ -x ${pinNode} ] && [ -f ${pinScript} ]; then`,
     `  exec ${pinNode} ${pinScript} "$@"`,
+    'fi',
+    `if [ -x ${curNode} ] && [ -f ${curScript} ]; then`,
+    `  exec ${curNode} ${curScript} "$@"`,
     'fi',
     `printf '%s\\n' '{"ok":false,"code":"RECOVERY_RUNTIME_MISSING","message":"Neither /opt/octopus/current nor the pinned recovery release contains octopus-store-recovery.mjs"}' >&2`,
     'exit 1',

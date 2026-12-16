@@ -384,17 +384,20 @@ const requestSubmitBodySchema = z.object({
   organizationWideConfirmed: z.boolean().optional(),
   baseActiveRevisionId: z.string().trim().min(1).max(128).optional(),
   includeCapabilityDetails: z.boolean().optional(),
+  includeConnectorDetails: z.boolean().optional(),
 }).strict()
 
 const requestListBodySchema = z.object({
   status: z.enum(['pending', 'approved', 'rejected', 'activated', 'activation_failed']).optional(),
   query: z.string().max(128).optional(),
   includeCapabilityDetails: z.boolean().optional(),
+  includeConnectorDetails: z.boolean().optional(),
 }).strict()
 
 const requestGetBodySchema = z.object({
   requestId: z.string().trim().min(1).max(128),
   includeCapabilityDetails: z.boolean().optional(),
+  includeConnectorDetails: z.boolean().optional(),
 }).strict()
 
 const inspectBodySchema = z.object({
@@ -422,12 +425,14 @@ const requestDecideBodySchema = z.object({
   enableIngress: z.boolean().optional(),
   autoActivate: z.boolean().optional(),
   includeCapabilityDetails: z.boolean().optional(),
+  includeConnectorDetails: z.boolean().optional(),
 }).strict()
 
 const requestActivateBodySchema = z.object({
   requestId: z.string().trim().min(1).max(128),
   enableIngress: z.boolean().optional(),
   includeCapabilityDetails: z.boolean().optional(),
+  includeConnectorDetails: z.boolean().optional(),
 }).strict()
 
 const checkAccessBodySchema = z.object({
@@ -1552,9 +1557,10 @@ export class ResidentAdminTlsServer {
                 : {}),
             })
             const includeDetails = parsed.data.includeCapabilityDetails === true
+            const includeConnectorDetails = parsed.data.includeConnectorDetails === true
             sendJson(res, 200, {
               ...submitted,
-              request: projectPublicationRequestForWire(submitted.request, includeDetails),
+              request: projectPublicationRequestForWire(submitted.request, includeDetails, includeConnectorDetails),
               revision: projectRevisionForWire(submitted.revision, includeDetails),
             })
             return
@@ -1596,9 +1602,10 @@ export class ResidentAdminTlsServer {
             }
             const listed = await this.store.listPublicationRequests(device, parsed.data)
             const includeDetails = parsed.data.includeCapabilityDetails === true
+            const includeConnectorDetails = parsed.data.includeConnectorDetails === true
             sendJson(res, 200, {
               ...listed,
-              requests: listed.requests.map(reqItem => projectPublicationRequestForWire(reqItem, includeDetails)),
+              requests: listed.requests.map(reqItem => projectPublicationRequestForWire(reqItem, includeDetails, includeConnectorDetails)),
             })
             return
           }
@@ -1610,7 +1617,11 @@ export class ResidentAdminTlsServer {
             }
             const requestRecord = await this.store.getPublicationRequest(device, parsed.data.requestId)
             sendJson(res, 200, {
-              request: projectPublicationRequestForWire(requestRecord, parsed.data.includeCapabilityDetails === true),
+              request: projectPublicationRequestForWire(
+                requestRecord,
+                parsed.data.includeCapabilityDetails === true,
+                parsed.data.includeConnectorDetails === true,
+              ),
             })
             return
           }
@@ -2048,9 +2059,10 @@ export class ResidentAdminTlsServer {
           }
           const decided = await this.store.decidePublicationRequest(actor, parsed.data)
           const includeDetails = parsed.data.includeCapabilityDetails === true
+          const includeConnectorDetails = parsed.data.includeConnectorDetails === true
           sendJson(res, 200, {
             ...decided,
-            request: projectPublicationRequestForWire(decided.request, includeDetails),
+            request: projectPublicationRequestForWire(decided.request, includeDetails, includeConnectorDetails),
             ...(decided.revision !== undefined ? { revision: projectRevisionForWire(decided.revision, includeDetails) } : {}),
           })
           return
@@ -2065,9 +2077,10 @@ export class ResidentAdminTlsServer {
             enableIngress: parsed.data.enableIngress,
           })
           const includeDetails = parsed.data.includeCapabilityDetails === true
+          const includeConnectorDetails = parsed.data.includeConnectorDetails === true
           sendJson(res, 200, {
             ...activated,
-            request: projectPublicationRequestForWire(activated.request, includeDetails),
+            request: projectPublicationRequestForWire(activated.request, includeDetails, includeConnectorDetails),
             ...(activated.revision !== undefined ? { revision: projectRevisionForWire(activated.revision, includeDetails) } : {}),
           })
           return
@@ -2711,18 +2724,28 @@ function projectRevisionForWire(
 function projectPublicationRequestForWire(
   record: PublicationRequestRecord,
   includeCapabilityDetails: boolean,
+  includeConnectorDetails = false,
 ): PublicationRequestRecord {
-  if (includeCapabilityDetails) return record
-  const { capabilityDiffs: _capabilityDiffs, ...legacyDiff } = record.diffSummary
-  const decision = record.decision === null
-    ? null
+  if (includeCapabilityDetails && includeConnectorDetails) return record
+  const {
+    capabilityDiffs,
+    connectorCapabilityDiffs,
+    ...baseDiff
+  } = record.diffSummary
+  const projectedDiff = {
+    ...baseDiff,
+    ...(includeCapabilityDetails && capabilityDiffs !== undefined ? { capabilityDiffs } : {}),
+    ...(includeConnectorDetails && connectorCapabilityDiffs !== undefined ? { connectorCapabilityDiffs } : {}),
+  }
+  const decision = includeCapabilityDetails || record.decision === null
+    ? record.decision
     : (() => {
       const { approvedAtSeq: _approvedAtSeq, ...legacyDecision } = record.decision
       return legacyDecision
     })()
   return {
     ...record,
-    diffSummary: legacyDiff,
+    diffSummary: projectedDiff,
     decision,
   }
 }

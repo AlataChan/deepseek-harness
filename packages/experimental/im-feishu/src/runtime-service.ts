@@ -25,7 +25,7 @@ import { createImPromptSource } from './source.ts'
 import { encodeIngressDeliveryKey, parseIngressDeliveryKey, type IngressDeliveryIdentity } from './delivery-identity.ts'
 import { reconcileDelivery, type DeliveryReconciliationResult, type TenantReceiptRecord, type TenantReceiptStorage, type SessionLogSnapshot } from './storage.ts'
 import { IpcAdmissionRejectedError, IpcNotAdmittedError } from './ipc.ts'
-import { personKey, TaskAdmissionError, type VerifiedPerson } from './person-identity.ts'
+import { identifierFamilies, personKey, TaskAdmissionError, type IdentifierFamily, type VerifiedPerson } from './person-identity.ts'
 import { confineTaskPath, ProjectPublishError } from './project-publication.ts'
 import type { TaskAuthority, TaskCommand, TaskRecord } from './task-authority.ts'
 import type { TeamExecution, TeamTaskRecord } from './team-execution.ts'
@@ -94,6 +94,7 @@ import type { SelfServicePairingService } from './first-dm-pairing.ts'
 import {
   availableOptionalWebToolsFromReadiness,
   resolveEffectiveSeatCapabilities,
+  type CloudPhaseDReadinessSnapshot,
   type OptionalWebCapability,
 } from './cloud-release.ts'
 import type { PublicationAudienceScope } from './cloud-org-schema.ts'
@@ -349,6 +350,7 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
   private cloudScheduleService: CloudScheduleService | undefined
   private cloudDingTalkStore: CloudDingTalkStore | undefined
   private cloudConnectorService: CloudConnectorService | undefined
+  private lastConnectorReadiness: CloudPhaseDReadinessSnapshot | undefined
   private readonly publishedTurnContextByDelivery = new Map<string, {
     readonly scope: CloudConversationScope
     readonly topicEpoch: number
@@ -673,6 +675,31 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
     const boundGroupChatId = input.schedule.recipient.destinationType === 'group'
       ? input.schedule.recipient.destinationChatId
       : null
+    const activeGroupRoute = boundGroupChatId !== null
+      ? this.cloudDeploymentStore.listBoundGroupRoutes().find(route => (
+        route.enabled
+        && route.disabledAt === null
+        && route.projectCode === revision.projectCode
+        && route.appId === input.schedule.recipient.appId
+        && route.chatId === boundGroupChatId
+      ))
+      : undefined
+    if (
+      boundGroupChatId !== null
+      && input.schedule.recipient.channel === 'feishu'
+      && this.cloudGroupAudienceRefresher !== undefined
+    ) {
+      try {
+        const refreshed = await this.cloudGroupAudienceRefresher({
+          appId: input.schedule.recipient.appId,
+          feishuTenantId: input.schedule.recipient.enterpriseId,
+          chatId: boundGroupChatId,
+        })
+        this.dynamicGroupAudiences.set(boundGroupChatId, refreshed)
+      } catch {
+        this.dynamicGroupAudiences.delete(boundGroupChatId)
+      }
+    }
     const syntheticPin: PinnedDeliveryRecord = {
       deliveryKey: input.deliveryKey,
       taskId: input.occurrenceKey,
@@ -682,8 +709,9 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
       projectCode: revision.projectCode,
       snapshotVersion: revision.snapshotVersion,
       snapshotPath: revision.snapshotPath,
-      groupReadable: revision.manifest?.desiredAudience.groupReadable ?? false,
+      groupReadable: activeGroupRoute?.groupReadable ?? revision.manifest?.desiredAudience.groupReadable ?? false,
       boundGroupChatId,
+      ...(activeGroupRoute !== undefined ? { boundRouteId: activeGroupRoute.routeId } : {}),
       requesterDmChatId: input.schedule.recipient.destinationType === 'p2p' ? input.schedule.recipient.destinationChatId : null,
       pinnedAt: input.occurrenceAt,
     }
@@ -695,6 +723,8 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
     const readableSnapshotFiles = resolvePublishedReadableFiles(pinnedSpec, audience)
     const isTeam = pinnedSpec.manifest.dispatchTarget.kind === 'standing_team'
     const webReadiness = await this.cloudDeploymentStore.resolveWebReadiness()
+    const connectorReadiness = await this.cloudDeploymentStore.resolveConnectorReadiness()
+    if (connectorReadiness !== undefined) this.lastConnectorReadiness = connectorReadiness
     const effectiveResolution = resolveEffectiveSeatCapabilities({
       manifestVersion: pinnedSpec.manifest.manifestVersion,
       sourceKind: pinnedSpec.manifest.sourceKind,
@@ -705,6 +735,13 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
       disabledCapabilities: this.cloudDeploymentStore.listDisabledCapabilities(pinnedSpec.manifest.target.id),
       revisionApprovedAtSeq: pinnedSpec.revision.approvedAtSeq ?? null,
       ...(webReadiness !== undefined ? { groupWebGrantsSupported: webReadiness.groupWebGrantsSupported } : {}),
+      ...(connectorReadiness !== undefined ? { connectorReadiness } : {}),
+      ...(this.cloudConnectorService !== undefined
+        ? {
+          disabledConnectorCapabilities: this.cloudConnectorService.listDisabledConnectorCapabilities(pinnedSpec.manifest.target.id),
+          revisionApprovedAtConnectorSeq: this.cloudConnectorService.getRevisionApprovedAtConnectorSeq(pinnedSpec.revisionId),
+        }
+        : {}),
     })
     const rawDraftPath = deterministicPublishedDraftPath(
       this.cloudDeploymentStore.getPublishRoot(),
@@ -713,12 +750,34 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
     )
     await mkdir(rawDraftPath, { recursive: true, mode: 0o700 })
     const draftPath = await realpath(rawDraftPath)
+    let parsedSenderId = input.schedule.recipient.personKey
+    let parsedSenderFamily: IdentifierFamily | undefined
+    try {
+      const tuple: unknown = JSON.parse(input.schedule.recipient.personKey)
+      if (
+        Array.isArray(tuple)
+        && tuple.length === 5
+        && typeof tuple[3] === 'string'
+        && typeof tuple[4] === 'string'
+        && tuple[4].length > 0
+      ) {
+        const fam = identifierFamilies.find(f => f === tuple[3])
+        if (fam !== undefined) {
+          parsedSenderFamily = fam
+          parsedSenderId = tuple[4]
+        }
+      }
+    } catch {
+      // Non-JSON personKey (for example, legacy DingTalk staff ID) falls back to raw senderId.
+    }
     const identity: IngressDeliveryIdentity = {
       provider: input.schedule.recipient.channel,
       appId: input.schedule.recipient.appId,
       tenantId: input.schedule.recipient.enterpriseId,
       chatId: input.schedule.recipient.destinationChatId,
-      senderId: input.schedule.recipient.personKey,
+      chatType: audience === 'group' ? 'group' : 'p2p',
+      senderId: parsedSenderId,
+      ...(parsedSenderFamily !== undefined ? { senderFamily: parsedSenderFamily } : {}),
       eventId: input.occurrenceKey,
     }
     const reservedSessionId = deterministicPublishedSessionId(pinnedSpec.revisionId, input.occurrenceKey)
@@ -750,7 +809,7 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
       recipientPolicy: pinnedSpec.recipientPolicy,
       dmMode: pinnedSpec.dmMode,
       boundGroupChatId,
-      boundRouteId: null,
+      boundRouteId: activeGroupRoute?.routeId ?? null,
       destination: input.schedule.recipient.destinationChatId,
       identity,
       approvers: pinnedSpec.approvers,
@@ -919,6 +978,136 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
       sessionId: agent.session.id,
       replyText: finalReceipt.resultText ?? '已完成本次定时任务。',
     }
+  }
+
+  /**
+   * Re-verify live connector record readability for EVERY recipient of a scheduled run right
+   * before outbound delivery (including crash-resumed pending occurrences). Fails closed and
+   * suppresses delivery if any referenced Feishu Base record is revoked, denied, or unverifiable,
+   * or if a scheduled group's live membership cannot be verified.
+   *
+   * @param input - Schedule definition and completed pending occurrence.
+   * @returns Allow verdict or concrete suppression reason.
+   */
+  async verifyPublishedScheduledDelivery(input: {
+    readonly schedule: CloudScheduleRecord
+    readonly occurrence: CloudScheduleOccurrenceRecord
+  }): Promise<{ readonly allowed: true } | { readonly allowed: false; readonly reason: string }> {
+    const taskId = input.occurrence.taskId ?? input.occurrence.occurrenceKey
+    const taskRec = this.artifactStore?.getTask(taskId)
+      ?? this.artifactStore?.findTaskByDeliveryKey(input.occurrence.deliveryKey)
+    const extraSourceRefs = taskRec?.sourceRefs ?? []
+    const hasConnectorSourceRef = extraSourceRefs.some(ref => ref.startsWith('connector:'))
+    if (this.cloudConnectorService === undefined) {
+      if (hasConnectorSourceRef) {
+        const reason = 'Phase D connector service is unavailable to verify scheduled delivery record references'
+        if (this.artifactStore !== undefined) {
+          await this.artifactStore.recordTaskDeliverySettlement(input.occurrence.deliveryKey, {
+            deliveryStatus: 'suppressed',
+            deliveryMessageId: null,
+            deliveryDestination: null,
+            deliveryReceiptKind: 'none',
+            recipientConfirmedAt: null,
+          })
+        }
+        return { allowed: false, reason }
+      }
+      return { allowed: true }
+    }
+
+    const existingRefs = [
+      ...this.cloudConnectorService.listTaskRecordRefs({ deliveryKey: input.occurrence.deliveryKey }),
+      ...this.cloudConnectorService.listTaskRecordRefs({ taskId }),
+    ]
+    if (existingRefs.length === 0 && !hasConnectorSourceRef) {
+      return { allowed: true }
+    }
+
+    const audience: 'private' | 'group' = input.schedule.recipient.destinationType === 'group' ? 'group' : 'private'
+    let recipients: { readonly memberId: string | null; readonly personKey: string }[]
+    if (audience === 'group') {
+      let observation: GroupMembershipObservation | undefined
+      if (this.cloudGroupAudienceRefresher !== undefined && input.schedule.recipient.channel === 'feishu') {
+        try {
+          observation = await this.cloudGroupAudienceRefresher({
+            appId: input.schedule.recipient.appId,
+            feishuTenantId: input.schedule.recipient.enterpriseId,
+            chatId: input.schedule.recipient.destinationChatId,
+          })
+          this.dynamicGroupAudiences.set(input.schedule.recipient.destinationChatId, observation)
+        } catch {
+          observation = undefined
+        }
+      } else {
+        const cached = this.dynamicGroupAudiences.get(input.schedule.recipient.destinationChatId)
+        if (
+          cached !== undefined
+          && cached.complete
+          && Number.isFinite(Date.parse(cached.observedAt))
+          && Date.now() - Date.parse(cached.observedAt) <= this.audienceMaxAgeMs
+        ) {
+          observation = cached
+        }
+      }
+      if (observation === undefined || !observation.complete || observation.members.length === 0) {
+        const reason = 'Scheduled group delivery referencing Feishu Base records suppressed: live group membership could not be verified'
+        if (this.artifactStore !== undefined) {
+          await this.artifactStore.recordTaskDeliverySettlement(input.occurrence.deliveryKey, {
+            deliveryStatus: 'suppressed',
+            deliveryMessageId: null,
+            deliveryDestination: null,
+            deliveryReceiptKind: 'none',
+            recipientConfirmedAt: null,
+          })
+        }
+        return { allowed: false, reason }
+      }
+      recipients = observation.members.map(pk => ({ memberId: null, personKey: pk }))
+    } else {
+      recipients = [{
+        memberId: input.schedule.recipient.memberId,
+        personKey: input.schedule.recipient.personKey,
+      }]
+    }
+
+    const occurrenceRevisionId = input.occurrence.revisionId
+    if (occurrenceRevisionId === null) {
+      const reason = 'Scheduled occurrence lacks a pinned revision ID for connector record reference verification'
+      if (this.artifactStore !== undefined) {
+        await this.artifactStore.recordTaskDeliverySettlement(input.occurrence.deliveryKey, {
+          deliveryStatus: 'suppressed',
+          deliveryMessageId: null,
+          deliveryDestination: null,
+          deliveryReceiptKind: 'none',
+          recipientConfirmedAt: null,
+        })
+      }
+      return { allowed: false, reason }
+    }
+
+    const verdict = await this.cloudConnectorService.verifyTaskRecordRefsForDelivery({
+      deliveryKey: input.occurrence.deliveryKey,
+      taskId,
+      revisionId: occurrenceRevisionId,
+      employeeId: input.schedule.employeeId,
+      projectCode: input.schedule.projectCode,
+      audience,
+      recipients,
+      extraSourceRefs,
+    })
+    if (!verdict.allowed) {
+      if (this.artifactStore !== undefined) {
+        await this.artifactStore.recordTaskDeliverySettlement(input.occurrence.deliveryKey, {
+          deliveryStatus: 'suppressed',
+          deliveryMessageId: null,
+          deliveryDestination: null,
+          deliveryReceiptKind: 'none',
+          recipientConfirmedAt: null,
+        })
+      }
+      return { allowed: false, reason: verdict.reason }
+    }
+    return { allowed: true }
   }
 
   /**
@@ -1431,6 +1620,7 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
         projectCode: record.projectCode,
         audience: destAudience,
         recipients,
+        extraSourceRefs: this.artifactStore?.getTask(record.taskId)?.sourceRefs,
       })
       if (!connectorCheck.allowed) {
         if (this.artifactStore !== undefined) {
@@ -1669,6 +1859,8 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
       const readableSnapshotFiles = resolvePublishedReadableFiles(pinnedSpec, audience)
       const isTeam = pinnedSpec.manifest.dispatchTarget.kind === 'standing_team'
       const webReadiness = await deploymentStore.resolveWebReadiness()
+      const connectorReadiness = await deploymentStore.resolveConnectorReadiness()
+      if (connectorReadiness !== undefined) this.lastConnectorReadiness = connectorReadiness
       const effectiveResolution = resolveEffectiveSeatCapabilities({
         manifestVersion: pinnedSpec.manifest.manifestVersion,
         sourceKind: pinnedSpec.manifest.sourceKind,
@@ -1679,6 +1871,13 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
         disabledCapabilities: deploymentStore.listDisabledCapabilities(pinnedSpec.manifest.target.id),
         revisionApprovedAtSeq: pinnedSpec.revision.approvedAtSeq ?? null,
         ...(webReadiness !== undefined ? { groupWebGrantsSupported: webReadiness.groupWebGrantsSupported } : {}),
+        ...(connectorReadiness !== undefined ? { connectorReadiness } : {}),
+        ...(this.cloudConnectorService !== undefined
+          ? {
+            disabledConnectorCapabilities: this.cloudConnectorService.listDisabledConnectorCapabilities(pinnedSpec.manifest.target.id),
+            revisionApprovedAtConnectorSeq: this.cloudConnectorService.getRevisionApprovedAtConnectorSeq(pinnedSpec.revisionId),
+          }
+          : {}),
       })
       const leadExec: PinnedSessionExecution = {
         deliveryKey: answerDeliveryKey,
@@ -1973,9 +2172,24 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
         ? this.dynamicGroupAudiences.get(pinned.boundGroupChatId)
         : undefined
       const fallbackOriginKey = this.cloudClarificationStore?.findAnsweredByDelivery(pinned.deliveryKey)?.deliveryKey
-      const pinnedRecord = this.cloudDeploymentStore.getPinnedDelivery(pinned.deliveryKey)
+      const pinnedRecord: PinnedDeliveryRecord | undefined = this.cloudDeploymentStore.getPinnedDelivery(pinned.deliveryKey)
         ?? (fallbackOriginKey !== undefined ? this.cloudDeploymentStore.getPinnedDelivery(fallbackOriginKey) : undefined)
-      const pinnedSpec = pinnedRecord ? this.cloudDeploymentStore.resolvePinnedExecution(pinnedRecord) : undefined
+        ?? {
+          deliveryKey: pinned.deliveryKey,
+          taskId: pinned.taskId,
+          tenantId: this.config.tenantId,
+          revisionId: pinned.revisionId,
+          generation: pinned.generation,
+          projectCode: pinned.projectCode,
+          snapshotVersion: pinned.snapshotVersion,
+          snapshotPath: pinned.snapshotPath,
+          groupReadable: pinned.readableSnapshotFiles.length > 0,
+          boundGroupChatId: pinned.boundGroupChatId,
+          ...(pinned.boundRouteId !== null ? { boundRouteId: pinned.boundRouteId } : {}),
+          requesterDmChatId: null,
+          pinnedAt: new Date().toISOString(),
+        }
+      const pinnedSpec = this.cloudDeploymentStore.resolvePinnedExecution(pinnedRecord)
       if (!pinnedSpec) {
         return { allowed: false, reason: 'Pinned execution specification is no longer available' }
       }
@@ -2314,6 +2528,70 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
     )
     const isTeam = spec.manifest.dispatchTarget.kind === 'standing_team'
     const person = this.resolvePersonForPublishedDelivery(identity, spec)
+    const restoredFeishuGrant = person !== undefined
+      ? this.cloudDeploymentStore.listFeishuParticipantGrants({ projectCode: spec.projectCode, status: 'active' }).find(
+        grant => personKey(grant.person) === personKey(person) && grant.appId === person.appId,
+      )
+      : undefined
+    const restoredDingTalkGrant = identity.provider === 'dingtalk' && this.cloudDingTalkStore !== undefined
+      ? this.cloudDingTalkStore.findActiveParticipantGrant({
+        projectCode: spec.projectCode,
+        clientId: identity.appId,
+        corpId: identity.tenantId,
+        senderId: identity.senderId,
+      })
+      : undefined
+    const restoredOwnerMember = restoredFeishuGrant?.memberId
+      ?? restoredDingTalkGrant?.memberId
+      ?? (person !== undefined
+        ? this.cloudDeploymentStore.listActiveOrgMembers().find(member =>
+          member.authorizedProjects.includes(spec.projectCode)
+          && member.feishuPerson !== undefined
+          && member.feishuPerson !== null
+          && personKey(member.feishuPerson) === personKey(person),
+        )?.memberId ?? null
+        : null)
+    const syncConnectorReadiness = this.lastConnectorReadiness ?? (this.cloudConnectorService !== undefined
+      ? {
+        version: 1 as const,
+        tenantId: spec.revision.tenantId,
+        connectorAuthSeq: this.cloudConnectorService.getConnectorAuthSeq(),
+        providerCapabilities: {
+          supportsIdempotencyKey: false as const,
+          supportsCompareAndSet: false as const,
+          supportsFieldSchemaVerification: true as const,
+        },
+        tools: {
+          getRecordRegistered: true,
+          prepareUpdateRegistered: true,
+          qualified: true,
+        },
+        resources: this.cloudConnectorService.listResources().map(r => ({
+          resourceId: r.resourceId,
+          connectorKind: r.connectorKind,
+          label: r.label,
+          projectCode: r.projectCode,
+          feishuAppId: r.feishuAppId,
+          feishuTenantKey: r.feishuTenantKey,
+          appToken: r.appToken,
+          tableId: r.tableId,
+          recordId: r.recordId,
+          readProjectionFields: r.readProjectionFields,
+          writableField: r.writableField,
+          authMode: r.authMode,
+          status: r.status,
+          readEnabled: r.readEnabled,
+          writeEnabled: r.writeEnabled,
+          allowedApproverMemberIds: r.allowedApproverMemberIds,
+          callerCredentialConfigured: false,
+          callerCredentialExpired: false,
+          callerHasReadScope: false,
+          callerHasWriteScope: false,
+        })),
+        writeCounts: { prepared: 0, approved: 0, submitted: 0, settled: 0, uncertain: 0, failed: 0, rejected: 0, expired: 0, cancelled: 0 },
+        disabledCapabilities: this.cloudConnectorService.listDisabledConnectorCapabilities(),
+      }
+      : undefined)
     const effectiveTools = resolveEffectiveSeatCapabilities({
       manifestVersion: spec.manifest.manifestVersion,
       sourceKind: spec.manifest.sourceKind,
@@ -2322,12 +2600,20 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
       audience,
       disabledCapabilities: this.cloudDeploymentStore.listDisabledCapabilities(spec.manifest.target.id),
       revisionApprovedAtSeq: spec.revision.approvedAtSeq ?? null,
+      ...(syncConnectorReadiness !== undefined ? { connectorReadiness: syncConnectorReadiness } : {}),
+      ...(this.cloudConnectorService !== undefined
+        ? {
+          disabledConnectorCapabilities: this.cloudConnectorService.listDisabledConnectorCapabilities(spec.manifest.target.id),
+          revisionApprovedAtConnectorSeq: this.cloudConnectorService.getRevisionApprovedAtConnectorSeq(spec.revisionId),
+        }
+        : {}),
     }).effectiveTools
     const restored: PinnedSessionExecution = {
       deliveryKey: receipt.deliveryKey,
       taskId: pin.taskId ?? receipt.deliveryKey,
       employeeId: spec.manifest.target.id,
       actorId: person !== undefined ? personKey(person) : `${identity.provider}:${identity.senderId}`,
+      ownerMemberId: restoredOwnerMember,
       revisionId: spec.revisionId,
       generation: spec.generation,
       projectCode: spec.projectCode,
@@ -2862,6 +3148,7 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
     const isTeam = pinnedSpec.manifest.dispatchTarget.kind === 'standing_team'
     const webReadiness = await this.cloudDeploymentStore.resolveWebReadiness()
     const connectorReadiness = await this.cloudDeploymentStore.resolveConnectorReadiness()
+    if (connectorReadiness !== undefined) this.lastConnectorReadiness = connectorReadiness
     const effectiveResolution = resolveEffectiveSeatCapabilities({
       manifestVersion: pinnedSpec.manifest.manifestVersion,
       sourceKind: pinnedSpec.manifest.sourceKind,
@@ -3052,7 +3339,7 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
       const currentGroupAudienceDigest = audience === 'group' && request.groupAudience !== undefined
         ? createHash('sha256').update(JSON.stringify([...request.groupAudience.members].sort())).digest('hex')
         : null
-      const continuationSelection = this.selectPublishedContinuationAndRecall({
+      const continuationSelection = await this.selectPublishedContinuationAndRecall({
         pinnedSpec,
         request,
         identity,
@@ -3061,6 +3348,8 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
         readableSnapshotFiles,
         isTopicReset,
         currentGroupAudienceDigest,
+        ownerMember,
+        actorId,
       })
       const leadExec: PinnedSessionExecution = {
         deliveryKey: request.deliveryKey,
@@ -3220,6 +3509,29 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
             recipientPolicy: pinnedSpec.recipientPolicy,
             deliveryChannel: identity.provider,
             hasPrivateAttachments: audience === 'private' && parsedAttachments.some(item => item.status === 'parsed'),
+          })
+        }
+        if (continuationSelection.carriedConnectorSourceRefs.length > 0) {
+          await this.artifactStore.recordTaskSourceCitations(
+            pinnedTaskId,
+            continuationSelection.carriedConnectorSourceRefs,
+            {},
+          )
+        }
+        if (
+          this.cloudConnectorService !== undefined
+          && continuationSelection.carriedConnectorSourceRefs.length > 0
+        ) {
+          await this.cloudConnectorService.recordCarriedConnectorRecordRefs({
+            deliveryKey: request.deliveryKey,
+            taskId: pinnedTaskId,
+            revisionId: pinnedSpec.revisionId,
+            generation: pinnedSpec.generation,
+            employeeId: pinnedSpec.manifest.target.id,
+            projectCode: pinnedSpec.projectCode,
+            retrievedByMemberId: ownerMember ?? '',
+            retrievedByPersonKey: actorId,
+            sourceRefs: continuationSelection.carriedConnectorSourceRefs,
           })
         }
         for (const item of parsedAttachments) {
@@ -3449,7 +3761,7 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
     return undefined
   }
 
-  private selectPublishedContinuationAndRecall(input: {
+  private async selectPublishedContinuationAndRecall(input: {
     readonly pinnedSpec: PinnedManifestExecution
     readonly request: SubmitDeliveryRequest
     readonly identity: IngressDeliveryIdentity
@@ -3458,31 +3770,71 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
     readonly readableSnapshotFiles: readonly string[]
     readonly isTopicReset: boolean
     readonly currentGroupAudienceDigest: string | null
-  }): {
+    readonly ownerMember: string | null
+    readonly actorId: string
+  }): Promise<{
     readonly topicEpoch: number
     readonly turns: readonly Pick<PublishedConversationTurn, 'question' | 'reply'>[]
     readonly parentDeliveryKey: string | null
     readonly recallHits: readonly CloudPersonalRecallHit[]
-  } {
+    readonly carriedConnectorSourceRefs: readonly string[]
+  }> {
     if (input.isTopicReset) {
       const epoch = this.cloudConversationStore?.currentTopicEpoch(input.scope) ?? 0
-      return { topicEpoch: epoch, turns: [], parentDeliveryKey: null, recallHits: [] }
+      return { topicEpoch: epoch, turns: [], parentDeliveryKey: null, recallHits: [], carriedConnectorSourceRefs: [] }
     }
     const groupAllowsContinuation = input.audience === 'group' && input.pinnedSpec.recipientPolicy === 'group_reply'
     if (input.audience === 'group' && !groupAllowsContinuation) {
       const epoch = this.cloudConversationStore?.currentTopicEpoch(input.scope) ?? 0
-      return { topicEpoch: epoch, turns: [], parentDeliveryKey: null, recallHits: [] }
+      return { topicEpoch: epoch, turns: [], parentDeliveryKey: null, recallHits: [], carriedConnectorSourceRefs: [] }
     }
+
+    // Collect every distinct `connector:<resourceId>:<recordId>` reference from candidate conversation
+    // turns and legacy fallback turns so we can verify current grant + live record readability BEFORE
+    // allowing ANY prior turn into model context (both same-revision and cross-revision!).
+    const candidateConnectorRefs = new Set<string>(
+      this.cloudConversationStore?.listConnectorSourceRefsForScope(input.scope) ?? [],
+    )
+    if (this.cloudConnectorService !== undefined) {
+      for (const priorTurn of input.request.conversationHistory ?? []) {
+        for (const ref of this.cloudConnectorService.listTaskRecordRefs({ deliveryKey: priorTurn.deliveryKey })) {
+          candidateConnectorRefs.add(`connector:${ref.resourceId}:${ref.recordId}`)
+        }
+      }
+    }
+    const recipients: readonly { readonly memberId: string | null; readonly personKey: string }[] = input.audience === 'group'
+      ? (input.request.groupAudience?.complete ? input.request.groupAudience.members.map(pk => ({ memberId: null, personKey: pk })) : [])
+      : [{ memberId: input.ownerMember, personKey: input.actorId }]
+    const connectorRefAllowed = new Map<string, boolean>()
+    for (const ref of candidateConnectorRefs) {
+      if (this.cloudConnectorService === undefined) {
+        connectorRefAllowed.set(ref, false)
+        continue
+      }
+      const verdict = await this.cloudConnectorService.verifyTaskRecordRefsForDelivery({
+        revisionId: input.pinnedSpec.revisionId,
+        employeeId: input.pinnedSpec.manifest.target.id,
+        projectCode: input.pinnedSpec.projectCode,
+        audience: input.audience,
+        recipients,
+        extraSourceRefs: [ref],
+      })
+      connectorRefAllowed.set(ref, verdict.allowed)
+    }
+
     if (this.cloudConversationStore === undefined) {
+      const legacy = this.publishedConversationHistory(input.pinnedSpec, input.request, input.identity, connectorRefAllowed)
       return {
         topicEpoch: 0,
-        turns: this.publishedConversationHistory(input.pinnedSpec, input.request, input.identity),
+        turns: legacy.turns,
         parentDeliveryKey: null,
         recallHits: [],
+        carriedConnectorSourceRefs: legacy.carriedConnectorSourceRefs,
       }
     }
     const readableSet = new Set(input.readableSnapshotFiles)
     const reauthorizeTurn = (turn: {
+      readonly deliveryKey?: string | undefined
       readonly revisionId: string
       readonly sourceRefs: readonly string[]
       readonly chatType: 'p2p' | 'group'
@@ -3495,9 +3847,25 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
       if (!originRev || (originRev.revokedAt !== undefined && originRev.revokedAt !== null)) {
         return { allowed: false as const, reason: 'revoked' as const }
       }
+      // Enforce current connector record grant & live readability on BOTH same-revision and cross-revision turns.
+      const turnConnectorRefs = new Set<string>(turn.sourceRefs.filter(ref => ref.startsWith('connector:')))
+      if (turn.deliveryKey !== undefined && this.cloudConnectorService !== undefined) {
+        for (const recRef of this.cloudConnectorService.listTaskRecordRefs({ deliveryKey: turn.deliveryKey })) {
+          turnConnectorRefs.add(`connector:${recRef.resourceId}:${recRef.recordId}`)
+        }
+      }
+      for (const connRef of turnConnectorRefs) {
+        if (connectorRefAllowed.get(connRef) !== true) {
+          return { allowed: false as const, reason: 'revoked' as const }
+        }
+      }
       if (turn.revisionId !== input.pinnedSpec.revisionId) {
-        // Cross-revision continuation & recall MUST re-validate every referenced file against the live readable set.
+        // Cross-revision continuation & recall MUST re-validate every referenced snapshot file against the live readable set;
+        // `connector:` refs were already verified against live connector grants and record readability above.
         for (const ref of turn.sourceRefs) {
+          if (ref.startsWith('connector:')) {
+            continue
+          }
           if (ref.startsWith('attachment:')) {
             if (input.audience === 'group') {
               return { allowed: false as const, reason: 'material_unavailable' as const }
@@ -3520,8 +3888,26 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
       currentGroupAudienceDigest: input.currentGroupAudienceDigest,
       reauthorizeTurn,
     })
-    const legacyTurns = selection.turns.length === 0
-      ? this.publishedConversationHistory(input.pinnedSpec, input.request, input.identity)
+    const carriedRefs = new Set<string>()
+    for (const selectedTurn of selection.turns) {
+      const persistedTurn = this.cloudConversationStore.getTurn(selectedTurn.deliveryKey)
+      for (const ref of persistedTurn?.sourceRefs ?? []) {
+        if (ref.startsWith('connector:')) carriedRefs.add(ref)
+      }
+      if (this.cloudConnectorService !== undefined) {
+        for (const recRef of this.cloudConnectorService.listTaskRecordRefs({ deliveryKey: selectedTurn.deliveryKey })) {
+          carriedRefs.add(`connector:${recRef.resourceId}:${recRef.recordId}`)
+        }
+      }
+    }
+    const legacyFallback = selection.turns.length === 0
+      ? this.publishedConversationHistory(input.pinnedSpec, input.request, input.identity, connectorRefAllowed)
+      : null
+    if (legacyFallback !== null) {
+      for (const ref of legacyFallback.carriedConnectorSourceRefs) carriedRefs.add(ref)
+    }
+    const legacyTurns = legacyFallback !== null
+      ? legacyFallback.turns
       : selection.turns.map(turn => ({ question: turn.question, reply: turn.reply }))
     let recallHits: readonly CloudPersonalRecallHit[] = []
     if (input.audience === 'private' && isPersonalRecallRequest(input.request.prompt)) {
@@ -3534,6 +3920,16 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
       })
       if (!recall.denied) {
         recallHits = recall.hits
+        for (const hit of recall.hits) {
+          for (const ref of hit.sourceRefs) {
+            if (ref.startsWith('connector:')) carriedRefs.add(ref)
+          }
+          if (this.cloudConnectorService !== undefined) {
+            for (const recRef of this.cloudConnectorService.listTaskRecordRefs({ deliveryKey: hit.deliveryKey })) {
+              carriedRefs.add(`connector:${recRef.resourceId}:${recRef.recordId}`)
+            }
+          }
+        }
       }
     }
     return {
@@ -3541,6 +3937,7 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
       turns: legacyTurns,
       parentDeliveryKey: selection.parentDeliveryKey,
       recallHits,
+      carriedConnectorSourceRefs: [...carriedRefs],
     }
   }
 
@@ -3548,19 +3945,41 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
     spec: PinnedManifestExecution,
     request: SubmitDeliveryRequest,
     identity: IngressDeliveryIdentity,
-  ): readonly Pick<PublishedConversationTurn, 'question' | 'reply'>[] {
+    connectorRefAllowed?: ReadonlyMap<string, boolean>,
+  ): {
+    readonly turns: readonly Pick<PublishedConversationTurn, 'question' | 'reply'>[]
+    readonly carriedConnectorSourceRefs: readonly string[]
+  } {
     if (isPublishedTopicReset(request.prompt)
-      || (identity.chatType !== 'p2p' && (identity.chatType !== 'group' || spec.recipientPolicy !== 'group_reply'))) return []
-    return (request.conversationHistory ?? []).flatMap((turn) => {
+      || (identity.chatType !== 'p2p' && (identity.chatType !== 'group' || spec.recipientPolicy !== 'group_reply'))) {
+      return { turns: [], carriedConnectorSourceRefs: [] }
+    }
+    const carried = new Set<string>()
+    const turns = (request.conversationHistory ?? []).flatMap((turn) => {
       const prior = this.cloudDeploymentStore?.getPinnedDelivery(turn.deliveryKey)
       const receipt = this.receiptStorage.getReceipt(turn.deliveryKey)
       if (turn.deliveryKey === request.deliveryKey || prior?.generation !== spec.generation || prior.revisionId !== spec.revisionId
         || prior.resultDeliveryStatus !== 'sent' || receipt?.operatorId !== request.operatorId || receipt.status !== 'completed'
         || receipt.resultText === null || sanitizeOutboundText(receipt.resultText) !== turn.reply
         || (identity.chatType === 'group' && prior.recipientPolicy !== 'group_reply')
-        || !samePublishedConversation(identity, parseIngressDeliveryKey(turn.deliveryKey))) return []
+        || !samePublishedConversation(identity, parseIngressDeliveryKey(turn.deliveryKey))) {
+        return []
+      }
+      if (this.cloudConnectorService !== undefined) {
+        const priorRefs = this.cloudConnectorService.listTaskRecordRefs({ deliveryKey: turn.deliveryKey })
+        for (const recRef of priorRefs) {
+          const citation = `connector:${recRef.resourceId}:${recRef.recordId}`
+          if (connectorRefAllowed?.get(citation) !== true) {
+            return []
+          }
+        }
+        for (const recRef of priorRefs) {
+          carried.add(`connector:${recRef.resourceId}:${recRef.recordId}`)
+        }
+      }
       return [{ question: turn.question, reply: turn.reply }]
     })
+    return { turns, carriedConnectorSourceRefs: [...carried] }
   }
 
   private hasLocalDmAuthority(): boolean {
@@ -6315,6 +6734,7 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
         projectCode: pinnedSpec.projectCode,
         audience: checkAudience,
         recipients,
+        extraSourceRefs: this.artifactStore?.findTaskByDeliveryKey(request.deliveryKey)?.sourceRefs,
       })
       if (!verdict.allowed) {
         return {

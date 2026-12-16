@@ -351,7 +351,7 @@ export class FeishuBaseCredentialStore {
     if (!parsed.success) {
       throw new ConnectorCredentialError(
         'CREDENTIAL_INVALID',
-        `Delegated Feishu user token metadata is invalid: ${parsed.error.issues[0]?.message ?? 'validation failed'}`,
+        `Delegated Feishu user token metadata is invalid: ${parsed.error.message}`,
       )
     }
     const segment = stableSegment('u', `${parsed.data.resourceId}:${parsed.data.memberId}`)
@@ -486,7 +486,7 @@ export class FeishuBaseCredentialStore {
     if (!parsed.success) {
       throw new ConnectorCredentialError(
         'CREDENTIAL_INVALID',
-        `Caller-scoped gateway credential metadata is invalid: ${parsed.error.issues[0]?.message ?? 'validation failed'}`,
+        `Caller-scoped gateway credential metadata is invalid: ${parsed.error.message}`,
       )
     }
     const segment = stableSegment('gw', parsed.data.resourceId)
@@ -616,13 +616,7 @@ export class FeishuBaseCredentialStore {
         updatedAt: null,
       }
     }
-    let gatewayOrigin: string | null = null
-    try {
-      gatewayOrigin = new URL(cred.gatewayUrl).origin
-    } catch {
-      // Invalid URLs stay redacted as null in status summaries.
-      gatewayOrigin = null
-    }
+    const gatewayOrigin = new URL(cred.gatewayUrl).origin
     return {
       configured: true,
       expired: cred.expiresAt !== null && Date.parse(cred.expiresAt) <= this.now(),

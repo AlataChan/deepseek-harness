@@ -44,6 +44,14 @@ import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:pat
 import { DatabaseSync } from 'node:sqlite'
 import { z } from 'zod'
 import {
+  CLOUD_CONNECTORS_DOMAIN_NAME,
+  CLOUD_CONNECTORS_SCHEMA_VERSION,
+  cloudConnectorResourceSchema,
+  cloudConnectorWriteRecordSchema,
+  type CloudConnectorResourceRecord,
+  type CloudConnectorWriteRecord,
+} from './cloud-connector-service.ts'
+import {
   CLOUD_DEPLOYMENT_DOMAIN_NAME,
   CLOUD_DEPLOYMENT_SCHEMA_VERSION,
   capabilityDisableOpRecordSchema,
@@ -55,8 +63,10 @@ import { parseIngressDeliveryKey } from './delivery-identity.ts'
 import { type VerifiedPerson } from './person-identity.ts'
 import {
   capabilityDisableStateSchema,
+  connectorCapabilityDisableStateSchema,
   type CapabilityDisableState,
   type CloudReleaseManifest,
+  type ConnectorCapabilityDisableState,
 } from './cloud-release.ts'
 import {
   INGRESS_DEPLOYMENT_ROUTE_DOMAIN_NAME,
@@ -94,6 +104,18 @@ const REVOKED_AT_LAST_ERROR_RE = /^Revoked before binary rollback \(revokedAt:\s
 const ACTIVE_REVOKED_DEMOTION_LAST_ERROR = 'Active revision revoked before binary rollback; publish and activate a replacement revision'
 const RECOVERY_LINEAGE_TABLE = 'octopus_store_recovery_lineage'
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/
+const CONNECTOR_CARRY_FORWARD_FILENAME = 'connector-revocations-carryforward.json'
+const CONNECTOR_DOMAIN_TABLES = [
+  'meta',
+  'resources',
+  'capability_disables',
+  'disable_ops',
+  'revision_approvals',
+  'write_intents',
+  'action_challenges',
+  'task_record_refs',
+  'audit_log',
+] as const
 
 /** Validated manifest written beside each verified pre-upgrade or manual SQLite backup. */
 export const storeBackupManifestSchema = z.object({
@@ -199,6 +221,23 @@ export interface SnapshotRollbackReconciliationSummary {
   readonly currentPointerBackupPath: string | null
 }
 
+/** Summary of Phase D `im_cloud_connectors` preservation and reconciliation across binary rollback. */
+export interface ConnectorRollbackReconciliationSummary {
+  readonly carryForwardLedgerPath: string
+  readonly carryForwardLedgerSha256: string
+  readonly highestConnectorAuthSeq: number
+  readonly highestAuditSeq: number
+  readonly revokedResourceIds: readonly string[]
+  readonly capabilityDisables: readonly ConnectorCapabilityDisableState[]
+  readonly uncertainWriteIds: readonly string[]
+  readonly newerResourceIds: readonly string[]
+  readonly newerWriteIds: readonly string[]
+  readonly settledWriteIds: readonly string[]
+  readonly newerAuditCount: number
+  readonly projectedIntoRestoredStore: boolean
+  readonly acknowledgedUncertainWrites: boolean
+}
+
 /** Complete receipt returned by {@link recoverStoreForBinaryRollback}. */
 export interface BinaryRollbackRecoveryResult {
   readonly restoredSqlitePath: string
@@ -210,6 +249,7 @@ export interface BinaryRollbackRecoveryResult {
   readonly reconciliation: RollbackReconciliationReport
   readonly ingressReconciliation?: IngressRollbackReconciliationSummary | undefined
   readonly snapshotReconciliation: SnapshotRollbackReconciliationSummary
+  readonly connectorReconciliation?: ConnectorRollbackReconciliationSummary | undefined
 }
 
 async function sha256File(path: string): Promise<{ readonly sha256: string; readonly bytes: number }> {
@@ -500,6 +540,7 @@ function stripV5FieldsFromPublicationRequest(record: Record<string, unknown>): R
   if (typeof out.diffSummary === 'object' && out.diffSummary !== null && !Array.isArray(out.diffSummary)) {
     const diffCopy = { ...(out.diffSummary as Record<string, unknown>) }
     delete diffCopy.capabilityDiffs
+    delete diffCopy.connectorCapabilityDiffs
     out.diffSummary = diffCopy
   }
   if (typeof out.decision === 'object' && out.decision !== null && !Array.isArray(out.decision)) {
@@ -508,6 +549,16 @@ function stripV5FieldsFromPublicationRequest(record: Record<string, unknown>): R
     out.decision = decCopy
   }
   return out
+}
+
+function stripConnectorDiffsFromPublicationRequest(record: Record<string, unknown>): Record<string, unknown> {
+  if (typeof record.diffSummary !== 'object' || record.diffSummary === null || Array.isArray(record.diffSummary)) {
+    return record
+  }
+  const diffCopy = { ...(record.diffSummary as Record<string, unknown>) }
+  if (!('connectorCapabilityDiffs' in diffCopy)) return record
+  delete diffCopy.connectorCapabilityDiffs
+  return { ...record, diffSummary: diffCopy }
 }
 
 function extractManifestWebToolsAndEmployeeId(rev: Record<string, unknown>): {
@@ -692,6 +743,46 @@ const rollbackCarryForwardLedgerSchema = z.object({
 }).strict()
 
 type RollbackCarryForwardLedger = z.infer<typeof rollbackCarryForwardLedgerSchema>
+
+const connectorDisableOpCarrySchema = z.object({
+  operationId: z.string().min(1),
+  employeeId: z.string().min(1),
+  resourceId: z.string().min(1),
+  operation: z.enum(['read_record', 'update_field']),
+  audience: z.enum(['private', 'group']),
+  disabledAtSeq: z.number().int().positive(),
+  recordedAt: z.iso.datetime(),
+}).strict()
+
+type ConnectorDisableOpCarryRecord = z.infer<typeof connectorDisableOpCarrySchema>
+
+const connectorReconciliationSummarySchema = z.object({
+  newerResourceIds: z.array(z.string().min(1)),
+  revokedResourceIds: z.array(z.string().min(1)),
+  newerWriteIds: z.array(z.string().min(1)),
+  uncertainWriteIds: z.array(z.string().min(1)),
+  settledWriteIds: z.array(z.string().min(1)),
+  newerAuditCount: z.number().int().nonnegative(),
+}).strict()
+
+const connectorCarryForwardLedgerSchema = z.object({
+  version: z.literal(1),
+  domain: z.literal(CLOUD_CONNECTORS_DOMAIN_NAME),
+  lifecycleState: z.enum(['active_rollback', 'consumed_by_upgrade']),
+  consumedAt: z.iso.datetime().optional(),
+  verifiedBackupSha256: z.string().regex(SHA256_HEX_RE),
+  recordedAt: z.iso.datetime(),
+  highestConnectorAuthSeq: z.number().int().nonnegative(),
+  highestAuditSeq: z.number().int().nonnegative(),
+  acknowledgedUncertainWrites: z.boolean(),
+  revokedResources: z.array(cloudConnectorResourceSchema),
+  capabilityDisables: z.array(connectorCapabilityDisableStateSchema),
+  disableOps: z.array(connectorDisableOpCarrySchema),
+  uncertainWrites: z.array(cloudConnectorWriteRecordSchema),
+  reconciliation: connectorReconciliationSummarySchema,
+}).strict()
+
+type ConnectorCarryForwardLedger = z.infer<typeof connectorCarryForwardLedgerSchema>
 
 function validateUpgradeLineageInvariants(lineage: UpgradeLineage, label: string): void {
   const activeShas = new Set<string>()
@@ -1550,6 +1641,200 @@ async function readExistingCarryForwardLedgerStrict(
   return { path: ledgerPath, ledger: parsed.data }
 }
 
+async function readExistingConnectorCarryForwardLedgerStrict(
+  ledgerPath: string,
+): Promise<{ readonly path: string; readonly ledger: ConnectorCarryForwardLedger } | undefined> {
+  const st = await lstat(ledgerPath).catch((error: unknown) => {
+    if (isErrnoCode(error, 'ENOENT')) return null
+    throw new StoreRecoveryError(
+      'ROLLBACK_PROJECTION_UNSAFE',
+      `Existing connector carry-forward ledger '${ledgerPath}' could not be inspected: ${formatErrorMessage(error)}. No files were modified.`,
+    )
+  })
+  if (st === null) return undefined
+  if (st.isSymbolicLink() || !st.isFile()) {
+    throw new StoreRecoveryError(
+      'ROLLBACK_PROJECTION_UNSAFE',
+      `Existing connector carry-forward ledger '${ledgerPath}' must be a regular file, not a symlink or directory. No files were modified.`,
+    )
+  }
+  let rawJson: unknown
+  try {
+    rawJson = JSON.parse(await readFile(ledgerPath, 'utf8'))
+  } catch (error) {
+    throw new StoreRecoveryError(
+      'ROLLBACK_PROJECTION_UNSAFE',
+      `Existing connector carry-forward ledger '${ledgerPath}' contains invalid JSON: ${formatErrorMessage(error)}. No files were modified.`,
+    )
+  }
+  const parsed = connectorCarryForwardLedgerSchema.safeParse(rawJson)
+  if (!parsed.success) {
+    throw new StoreRecoveryError(
+      'ROLLBACK_PROJECTION_UNSAFE',
+      `Existing connector carry-forward ledger '${ledgerPath}' failed strict schema validation. No files were modified.`,
+    )
+  }
+  for (const disable of parsed.data.capabilityDisables) {
+    if (disable.disabledAtSeq > parsed.data.highestConnectorAuthSeq) {
+      throw new StoreRecoveryError(
+        'ROLLBACK_PROJECTION_UNSAFE',
+        `Existing connector carry-forward ledger '${ledgerPath}' has disable sequence ${disable.disabledAtSeq} exceeding highestConnectorAuthSeq ${parsed.data.highestConnectorAuthSeq}. No files were modified.`,
+      )
+    }
+  }
+  return { path: ledgerPath, ledger: parsed.data }
+}
+
+function ensureConnectorDomainMaterialized(db: DatabaseSync): void {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS units (
+      name    TEXT PRIMARY KEY,
+      version INTEGER NOT NULL
+    ) STRICT
+  `)
+  const existing = db.prepare('SELECT version FROM units WHERE name = ?').get(CLOUD_CONNECTORS_DOMAIN_NAME) as
+    | { readonly version: number }
+    | undefined
+  if (existing === undefined) {
+    db.prepare('INSERT INTO units (name, version) VALUES (?, ?)').run(
+      CLOUD_CONNECTORS_DOMAIN_NAME,
+      CLOUD_CONNECTORS_SCHEMA_VERSION,
+    )
+  }
+  for (const table of CONNECTOR_DOMAIN_TABLES) {
+    ensureDomainTable(db, CLOUD_CONNECTORS_DOMAIN_NAME, table)
+  }
+}
+
+function applyConnectorCarryForwardToDb(
+  db: DatabaseSync,
+  payload: {
+    readonly highestConnectorAuthSeq: number
+    readonly highestAuditSeq: number
+    readonly revokedResources: readonly CloudConnectorResourceRecord[]
+    readonly capabilityDisables: readonly ConnectorCapabilityDisableState[]
+    readonly disableOps: readonly ConnectorDisableOpCarryRecord[]
+    readonly uncertainWrites: readonly CloudConnectorWriteRecord[]
+  },
+  nowIso: string,
+): void {
+  ensureConnectorDomainMaterialized(db)
+  const metaPhysical = ensureDomainTable(db, CLOUD_CONNECTORS_DOMAIN_NAME, 'meta')
+  const existingMetaRow = db.prepare(`SELECT value FROM "${metaPhysical}" WHERE key = 'singleton'`).get() as
+    | { readonly value: string }
+    | undefined
+  let currentAuthSeq = 0
+  let currentAuditSeq = 0
+  if (existingMetaRow !== undefined) {
+    try {
+      const parsed = JSON.parse(existingMetaRow.value) as Record<string, unknown>
+      if (typeof parsed.connectorAuthSeq === 'number' && Number.isInteger(parsed.connectorAuthSeq)) {
+        currentAuthSeq = parsed.connectorAuthSeq
+      }
+      if (typeof parsed.auditSeq === 'number' && Number.isInteger(parsed.auditSeq)) {
+        currentAuditSeq = parsed.auditSeq
+      }
+    } catch {
+      // Replace malformed singleton below.
+    }
+  }
+  const nextAuthSeq = Math.max(currentAuthSeq, payload.highestConnectorAuthSeq)
+  const nextAuditSeq = Math.max(currentAuditSeq, payload.highestAuditSeq)
+  if (existingMetaRow === undefined || nextAuthSeq > currentAuthSeq || nextAuditSeq > currentAuditSeq) {
+    db.prepare(`INSERT INTO "${metaPhysical}" (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`)
+      .run('singleton', JSON.stringify({ connectorAuthSeq: nextAuthSeq, auditSeq: nextAuditSeq }))
+  }
+
+  const existingResources = readTableEntries(db, CLOUD_CONNECTORS_DOMAIN_NAME, 'resources')
+  for (const revoked of payload.revokedResources) {
+    const existing = existingResources.get(revoked.resourceId)
+    const nextResource: CloudConnectorResourceRecord = {
+      ...revoked,
+      status: 'revoked',
+      revokedAt: typeof existing?.revokedAt === 'string' ? existing.revokedAt : (revoked.revokedAt ?? nowIso),
+      updatedAt: existing?.status === 'revoked' && typeof existing.updatedAt === 'string'
+        ? existing.updatedAt
+        : revoked.updatedAt,
+    }
+    upsertTableRowIfExists(db, CLOUD_CONNECTORS_DOMAIN_NAME, 'resources', revoked.resourceId, nextResource)
+  }
+
+  const existingDisables = readTableEntries(db, CLOUD_CONNECTORS_DOMAIN_NAME, 'capability_disables')
+  for (const disable of payload.capabilityDisables) {
+    const key = `${disable.employeeId}:${disable.resourceId}:${disable.operation}:${disable.audience}`
+    const existing = existingDisables.get(key)
+    const existingSeq = typeof existing?.disabledAtSeq === 'number' ? existing.disabledAtSeq : 0
+    if (disable.disabledAtSeq > existingSeq) {
+      upsertTableRowIfExists(db, CLOUD_CONNECTORS_DOMAIN_NAME, 'capability_disables', key, disable)
+    }
+  }
+
+  const existingOps = readTableEntries(db, CLOUD_CONNECTORS_DOMAIN_NAME, 'disable_ops')
+  for (const op of payload.disableOps) {
+    const existing = existingOps.get(op.operationId)
+    const existingSeq = typeof existing?.disabledAtSeq === 'number' ? existing.disabledAtSeq : 0
+    if (existing === undefined || op.disabledAtSeq > existingSeq) {
+      upsertTableRowIfExists(db, CLOUD_CONNECTORS_DOMAIN_NAME, 'disable_ops', op.operationId, op)
+    }
+  }
+
+  const existingWrites = readTableEntries(db, CLOUD_CONNECTORS_DOMAIN_NAME, 'write_intents')
+  for (const carried of payload.uncertainWrites) {
+    const existing = existingWrites.get(carried.writeId)
+    const existingState = typeof existing?.state === 'string' ? existing.state : null
+    // Never overwrite a write that an operator has already reconciled or settled after re-upgrade.
+    if (existingState === 'settled' || existingState === 'cancelled' || existingState === 'rejected' || existingState === 'failed' || existingState === 'expired') {
+      continue
+    }
+    const normalized: CloudConnectorWriteRecord = carried.state === 'uncertain'
+      ? carried
+      : {
+        ...carried,
+        state: 'uncertain',
+        lastErrorCode: carried.lastErrorCode ?? 'INTERRUPTED_BY_BINARY_ROLLBACK',
+        lastErrorMessage: carried.lastErrorMessage
+          ?? 'In-flight connector write was interrupted by binary rollback; verify Feishu Base state and reconcile before any retry',
+        updatedAt: existingState === 'uncertain' && typeof existing?.updatedAt === 'string'
+          ? existing.updatedAt
+          : carried.updatedAt,
+      }
+    upsertTableRowIfExists(db, CLOUD_CONNECTORS_DOMAIN_NAME, 'write_intents', normalized.writeId, normalized)
+  }
+}
+
+/**
+ * Re-apply any active Phase D `connector-revocations-carryforward.json` ledger into `im_cloud_connectors`
+ * upon re-upgrade or Phase D startup, preserving revoked resources, live capability disables, monotonic
+ * `connectorAuthSeq`/`auditSeq` floors, and `uncertain` writes awaiting operator reconciliation.
+ *
+ * @param options - Tenant SQLite database path.
+ * @returns Whether an active connector carry-forward ledger was applied and marked consumed.
+ */
+export async function applyConnectorCarryForwardLedgerIfPresent(options: {
+  readonly sqlitePath: string
+}): Promise<{ readonly applied: boolean; readonly ledgerPath?: string | undefined }> {
+  const ledgerPath = join(dirname(options.sqlitePath), CONNECTOR_CARRY_FORWARD_FILENAME)
+  const existing = await readExistingConnectorCarryForwardLedgerStrict(ledgerPath)
+  if (existing === undefined || existing.ledger.lifecycleState !== 'active_rollback') {
+    return { applied: false }
+  }
+  const nowIso = new Date().toISOString()
+  const db = new DatabaseSync(options.sqlitePath)
+  try {
+    db.exec('PRAGMA busy_timeout = 5000')
+    applyConnectorCarryForwardToDb(db, existing.ledger, nowIso)
+    checkpointWalBestEffort(db)
+  } finally {
+    db.close()
+  }
+  await writeAtomicJson(ledgerPath, {
+    ...existing.ledger,
+    lifecycleState: 'consumed_by_upgrade',
+    consumedAt: nowIso,
+  }, 0o600)
+  return { applied: true, ledgerPath }
+}
+
 async function verifyExistingStoreBackupIfPresent(
   backupDir: string,
   domainName: string,
@@ -2378,6 +2663,9 @@ export async function createVerifiedStoreBackup(options: {
     } finally {
       writeDb.close()
     }
+    if (schemaVersion >= CLOUD_DEPLOYMENT_SCHEMA_VERSION) {
+      await applyConnectorCarryForwardLedgerIfPresent({ sqlitePath: options.sqlitePath })
+    }
     if (existingLedgerEntry !== undefined) {
       await writeAtomicJson(ledgerPath, {
         version: 1,
@@ -2555,6 +2843,9 @@ export async function upgradeStoreWithVerifiedBackup(options: {
   } finally {
     db.close()
   }
+  if (targetSchemaVersion >= CLOUD_DEPLOYMENT_SCHEMA_VERSION) {
+    await applyConnectorCarryForwardLedgerIfPresent({ sqlitePath: options.sqlitePath })
+  }
   if (existingLedgerEntry !== undefined) {
     await writeAtomicJson(ledgerPath, {
       version: 1,
@@ -2622,6 +2913,9 @@ export async function ensureCloudDeploymentStoreUpgraded(options: {
     return { migrated: false, reason: 'unit_absent' }
   }
   if (current === targetSchemaVersion) {
+    if (targetSchemaVersion >= CLOUD_DEPLOYMENT_SCHEMA_VERSION) {
+      await applyConnectorCarryForwardLedgerIfPresent({ sqlitePath: options.sqlitePath })
+    }
     return { migrated: false, reason: 'already_current', schemaVersion: current }
   }
   if (current > targetSchemaVersion) {
@@ -3031,6 +3325,7 @@ export async function recoverStoreForBinaryRollback(options: {
   readonly expectedTenantId?: string | undefined
   readonly ingressSqlitePath?: string | undefined
   readonly publishRoot?: string | undefined
+  readonly acknowledgeConnectorReconciliation?: boolean | undefined
 }): Promise<BinaryRollbackRecoveryResult> {
   const domainName = options.domainName ?? CLOUD_DEPLOYMENT_DOMAIN_NAME
   const manifestPath = join(options.backupDir, 'backup-manifest.json')
@@ -3243,6 +3538,8 @@ export async function recoverStoreForBinaryRollback(options: {
 
   const outputLedgerPath = join(dirname(options.outputSqlitePath), 'revocations-carryforward.json')
   const newerLedgerPath = join(dirname(options.newerSqlitePath), 'revocations-carryforward.json')
+  const outputConnectorLedgerPath = join(dirname(options.outputSqlitePath), CONNECTOR_CARRY_FORWARD_FILENAME)
+  const newerConnectorLedgerPath = join(dirname(options.newerSqlitePath), CONNECTOR_CARRY_FORWARD_FILENAME)
   const existingLedgerRecords: Array<{ readonly path: string; readonly ledger: RollbackCarryForwardLedger }> = []
   const outputExistingLedger = await readExistingCarryForwardLedgerStrict(outputLedgerPath, domainName)
   if (outputExistingLedger !== undefined) {
@@ -3252,6 +3549,17 @@ export async function recoverStoreForBinaryRollback(options: {
     const newerExistingLedger = await readExistingCarryForwardLedgerStrict(newerLedgerPath, domainName)
     if (newerExistingLedger !== undefined) {
       existingLedgerRecords.push(newerExistingLedger)
+    }
+  }
+  const existingConnectorLedgers: Array<{ readonly path: string; readonly ledger: ConnectorCarryForwardLedger }> = []
+  const outputExistingConnectorLedger = await readExistingConnectorCarryForwardLedgerStrict(outputConnectorLedgerPath)
+  if (outputExistingConnectorLedger !== undefined) {
+    existingConnectorLedgers.push(outputExistingConnectorLedger)
+  }
+  if (newerConnectorLedgerPath !== outputConnectorLedgerPath) {
+    const newerExistingConnectorLedger = await readExistingConnectorCarryForwardLedgerStrict(newerConnectorLedgerPath)
+    if (newerExistingConnectorLedger !== undefined) {
+      existingConnectorLedgers.push(newerExistingConnectorLedger)
     }
   }
 
@@ -3343,6 +3651,10 @@ export async function recoverStoreForBinaryRollback(options: {
     backupTasks,
     backupGroupDmDispatches,
     backupTeamTasks,
+    backupHasConnectorDomain,
+    backupConnectorMeta,
+    backupConnectorResources,
+    backupConnectorWrites,
   } = await withReadOnlySqliteInspection(sqliteBackupPath, (backupDb) => {
     const backupVersion = readUnitVersion(backupDb, domainName)
     if (backupVersion !== manifest.schemaVersion) {
@@ -3366,6 +3678,10 @@ export async function recoverStoreForBinaryRollback(options: {
       backupTasks: readTableEntries(backupDb, TENANT_TASK_DOMAIN_NAME, 'tasks'),
       backupGroupDmDispatches: readTableEntries(backupDb, GROUP_DM_DOMAIN_NAME, 'dispatches'),
       backupTeamTasks: readTableEntries(backupDb, TEAM_EXECUTION_DOMAIN_NAME, 'tasks'),
+      backupHasConnectorDomain: readOptionalUnitVersion(backupDb, CLOUD_CONNECTORS_DOMAIN_NAME) !== undefined,
+      backupConnectorMeta: readTableEntries(backupDb, CLOUD_CONNECTORS_DOMAIN_NAME, 'meta'),
+      backupConnectorResources: readTableEntries(backupDb, CLOUD_CONNECTORS_DOMAIN_NAME, 'resources'),
+      backupConnectorWrites: readTableEntries(backupDb, CLOUD_CONNECTORS_DOMAIN_NAME, 'write_intents'),
     }
   }, 'BACKUP_MISSING')
 
@@ -3395,6 +3711,13 @@ export async function recoverStoreForBinaryRollback(options: {
     newerTasks,
     newerGroupDmDispatches,
     newerTeamTasks,
+    newerHasConnectorDomain,
+    newerConnectorMeta,
+    newerConnectorResources,
+    newerConnectorDisables,
+    newerConnectorDisableOps,
+    newerConnectorWrites,
+    newerConnectorAudit,
   } = await withReadOnlySqliteInspection(options.newerSqlitePath, (newerDb) => {
     const unitVer = readUnitVersion(newerDb, domainName)
     const stateSha = computeSqliteLogicalStateDigest(newerDb)
@@ -3426,6 +3749,13 @@ export async function recoverStoreForBinaryRollback(options: {
       newerTasks: readTableEntries(newerDb, TENANT_TASK_DOMAIN_NAME, 'tasks'),
       newerGroupDmDispatches: readTableEntries(newerDb, GROUP_DM_DOMAIN_NAME, 'dispatches'),
       newerTeamTasks: readTableEntries(newerDb, TEAM_EXECUTION_DOMAIN_NAME, 'tasks'),
+      newerHasConnectorDomain: readOptionalUnitVersion(newerDb, CLOUD_CONNECTORS_DOMAIN_NAME) !== undefined,
+      newerConnectorMeta: readTableEntries(newerDb, CLOUD_CONNECTORS_DOMAIN_NAME, 'meta'),
+      newerConnectorResources: readTableEntries(newerDb, CLOUD_CONNECTORS_DOMAIN_NAME, 'resources'),
+      newerConnectorDisables: readTableEntries(newerDb, CLOUD_CONNECTORS_DOMAIN_NAME, 'capability_disables'),
+      newerConnectorDisableOps: readTableEntries(newerDb, CLOUD_CONNECTORS_DOMAIN_NAME, 'disable_ops'),
+      newerConnectorWrites: readTableEntries(newerDb, CLOUD_CONNECTORS_DOMAIN_NAME, 'write_intents'),
+      newerConnectorAudit: readTableEntries(newerDb, CLOUD_CONNECTORS_DOMAIN_NAME, 'audit_log'),
     }
   })
 
@@ -3778,6 +4108,164 @@ export async function recoverStoreForBinaryRollback(options: {
   const preservedCapabilityDisableOps = [...capabilityDisableOpsById.values()]
     .sort((a, b) => a.operationId.localeCompare(b.operationId))
   const revokedRevisionIds = [...revokedRevisionSet]
+
+  // Extract, validate, and merge Phase D `im_cloud_connectors` durable revocations, live capability
+  // disablements, monotonic connectorAuthSeq/auditSeq floors, and indeterminate/in-flight writes
+  // BEFORE any SQLite mutation. Downgrading to a pre-Phase-D backup while `submitted`/`uncertain`
+  // writes await operator reconciliation fails closed unless explicitly acknowledged.
+  if (isAlreadyRecoveredInput) {
+    for (const { path: cPath, ledger: cLedger } of existingConnectorLedgers) {
+      if (cLedger.lifecycleState === 'active_rollback' && cLedger.verifiedBackupSha256 !== manifest.sha256) {
+        throw new StoreRecoveryError(
+          'ROLLBACK_PROJECTION_UNSAFE',
+          `Existing connector carry-forward ledger '${cPath}' targets backup SHA-256 '${cLedger.verifiedBackupSha256}', contradicting provided backup '${manifest.sha256}'. No files were modified.`,
+        )
+      }
+    }
+  }
+  const sameBackupActiveConnectorLedgers = existingConnectorLedgers.filter(
+    entry => entry.ledger.lifecycleState === 'active_rollback' && entry.ledger.verifiedBackupSha256 === manifest.sha256,
+  )
+  let highestConnectorAuthSeq = 0
+  let highestConnectorAuditSeq = 0
+  const bumpConnMeta = (metaMap: ReadonlyMap<string, Record<string, unknown>>): void => {
+    const row = metaMap.get('singleton')
+    if (typeof row?.connectorAuthSeq === 'number' && row.connectorAuthSeq > highestConnectorAuthSeq) {
+      highestConnectorAuthSeq = row.connectorAuthSeq
+    }
+    if (typeof row?.auditSeq === 'number' && row.auditSeq > highestConnectorAuditSeq) {
+      highestConnectorAuditSeq = row.auditSeq
+    }
+  }
+  bumpConnMeta(backupConnectorMeta)
+  bumpConnMeta(newerConnectorMeta)
+  const connectorRevokedResourcesById = new Map<string, CloudConnectorResourceRecord>()
+  const connectorDisablesByKey = new Map<string, ConnectorCapabilityDisableState>()
+  const connectorDisableOpsById = new Map<string, ConnectorDisableOpCarryRecord>()
+  const connectorUncertainWritesById = new Map<string, CloudConnectorWriteRecord>()
+  const connectorNewerResourceIds = new Set<string>()
+  const connectorNewerWriteIds = new Set<string>()
+  const connectorSettledWriteIds = new Set<string>()
+  let connectorNewerAuditCount = newerConnectorAudit.size
+
+  const mergeConnectorDisable = (d: ConnectorCapabilityDisableState): void => {
+    const key = `${d.employeeId}:${d.resourceId}:${d.operation}:${d.audience}`
+    const prev = connectorDisablesByKey.get(key)
+    if (prev === undefined || d.disabledAtSeq > prev.disabledAtSeq) {
+      connectorDisablesByKey.set(key, d)
+    }
+    if (d.disabledAtSeq > highestConnectorAuthSeq) highestConnectorAuthSeq = d.disabledAtSeq
+  }
+  const mergeConnectorDisableOp = (op: ConnectorDisableOpCarryRecord): void => {
+    const prev = connectorDisableOpsById.get(op.operationId)
+    if (prev === undefined || op.disabledAtSeq > prev.disabledAtSeq) {
+      connectorDisableOpsById.set(op.operationId, op)
+    }
+    if (op.disabledAtSeq > highestConnectorAuthSeq) highestConnectorAuthSeq = op.disabledAtSeq
+  }
+  for (const [resId, rawRes] of newerConnectorResources) {
+    if (!backupConnectorResources.has(resId)) connectorNewerResourceIds.add(resId)
+    const parsedRes = cloudConnectorResourceSchema.safeParse(rawRes)
+    if (parsedRes.success && parsedRes.data.status === 'revoked') {
+      connectorRevokedResourcesById.set(parsedRes.data.resourceId, parsedRes.data)
+    }
+  }
+  for (const rawDisable of newerConnectorDisables.values()) {
+    const parsedDisable = connectorCapabilityDisableStateSchema.safeParse(rawDisable)
+    if (parsedDisable.success) mergeConnectorDisable(parsedDisable.data)
+  }
+  for (const rawOp of newerConnectorDisableOps.values()) {
+    const parsedOp = connectorDisableOpCarrySchema.safeParse(rawOp)
+    if (parsedOp.success) mergeConnectorDisableOp(parsedOp.data)
+  }
+  for (const [writeId, rawWrite] of newerConnectorWrites) {
+    if (!backupConnectorWrites.has(writeId)) connectorNewerWriteIds.add(writeId)
+    const parsedWrite = cloudConnectorWriteRecordSchema.safeParse(rawWrite)
+    if (!parsedWrite.success) continue
+    if (parsedWrite.data.state === 'settled') {
+      connectorSettledWriteIds.add(writeId)
+    } else if (parsedWrite.data.state === 'uncertain' || parsedWrite.data.state === 'submitted') {
+      const normalized: CloudConnectorWriteRecord = parsedWrite.data.state === 'uncertain'
+        ? parsedWrite.data
+        : {
+          ...parsedWrite.data,
+          state: 'uncertain',
+          lastErrorCode: parsedWrite.data.lastErrorCode ?? 'INTERRUPTED_BY_BINARY_ROLLBACK',
+          lastErrorMessage: parsedWrite.data.lastErrorMessage
+            ?? 'In-flight connector write was interrupted by binary rollback; verify Feishu Base state and reconcile before any retry',
+        }
+      connectorUncertainWritesById.set(writeId, normalized)
+    }
+  }
+  for (const rawAudit of newerConnectorAudit.values()) {
+    const seq = rawAudit.auditSeq
+    if (typeof seq === 'number' && Number.isInteger(seq) && seq > highestConnectorAuditSeq) {
+      highestConnectorAuditSeq = seq
+    }
+  }
+  for (const { ledger: cLedger } of sameBackupActiveConnectorLedgers) {
+    if (cLedger.highestConnectorAuthSeq > highestConnectorAuthSeq) {
+      highestConnectorAuthSeq = cLedger.highestConnectorAuthSeq
+    }
+    if (cLedger.highestAuditSeq > highestConnectorAuditSeq) {
+      highestConnectorAuditSeq = cLedger.highestAuditSeq
+    }
+    for (const res of cLedger.revokedResources) {
+      if (!connectorRevokedResourcesById.has(res.resourceId)) {
+        connectorRevokedResourcesById.set(res.resourceId, res)
+      }
+    }
+    for (const d of cLedger.capabilityDisables) mergeConnectorDisable(d)
+    for (const op of cLedger.disableOps) mergeConnectorDisableOp(op)
+    for (const w of cLedger.uncertainWrites) {
+      if (!connectorUncertainWritesById.has(w.writeId)) {
+        connectorUncertainWritesById.set(w.writeId, w)
+      }
+    }
+    for (const id of cLedger.reconciliation.newerResourceIds) connectorNewerResourceIds.add(id)
+    for (const id of cLedger.reconciliation.newerWriteIds) connectorNewerWriteIds.add(id)
+    for (const id of cLedger.reconciliation.settledWriteIds) connectorSettledWriteIds.add(id)
+    if (cLedger.reconciliation.newerAuditCount > connectorNewerAuditCount) {
+      connectorNewerAuditCount = cLedger.reconciliation.newerAuditCount
+    }
+  }
+  for (const d of connectorDisablesByKey.values()) {
+    if (!connectorDisableOpsById.has(d.operationId) && d.disabledAtSeq > 0) {
+      connectorDisableOpsById.set(d.operationId, {
+        operationId: d.operationId,
+        employeeId: d.employeeId,
+        resourceId: d.resourceId,
+        operation: d.operation,
+        audience: d.audience,
+        disabledAtSeq: d.disabledAtSeq,
+        recordedAt: d.disabledAt,
+      })
+    }
+  }
+  const priorConnectorAck = isAlreadyRecoveredInput
+    && sameBackupActiveConnectorLedgers.some(entry => entry.ledger.acknowledgedUncertainWrites)
+  const acknowledgedUncertainWrites = options.acknowledgeConnectorReconciliation === true || priorConnectorAck
+  if (!backupHasConnectorDomain && connectorUncertainWritesById.size > 0 && !acknowledgedUncertainWrites) {
+    throw new StoreRecoveryError(
+      'ROLLBACK_PROJECTION_UNSAFE',
+      `Cannot roll back to a pre-Phase-D backup while ${connectorUncertainWritesById.size} non-idempotent connector write(s) require operator reconciliation (${[...connectorUncertainWritesById.keys()].sort().join(', ')}); reconcile them first or pass --acknowledge-connector-reconciliation to carry them durably in ${CONNECTOR_CARRY_FORWARD_FILENAME} for mandatory reconciliation on re-upgrade. No files were modified.`,
+    )
+  }
+  const hasConnectorRecoveryState = (
+    newerHasConnectorDomain
+    || backupHasConnectorDomain
+    || sameBackupActiveConnectorLedgers.length > 0
+  ) && (
+    highestConnectorAuthSeq > 0
+    || highestConnectorAuditSeq > 0
+    || connectorRevokedResourcesById.size > 0
+    || connectorDisablesByKey.size > 0
+    || connectorDisableOpsById.size > 0
+    || connectorUncertainWritesById.size > 0
+    || connectorNewerResourceIds.size > 0
+    || connectorNewerWriteIds.size > 0
+    || connectorNewerAuditCount > 0
+  )
 
   // When re-running recovery against an already-recovered target-version store, verify that the
   // SQLite state agrees with the carry-forward ledger's cryptographic state identity and contains
@@ -4751,7 +5239,9 @@ export async function recoverStoreForBinaryRollback(options: {
         if (status === 'pending' && newerReq?.status === 'rejected') {
           const projected = options.targetSchemaVersion < CLOUD_DEPLOYMENT_SCHEMA_VERSION
             ? stripV5FieldsFromPublicationRequest(newerReq)
-            : newerReq
+            : !backupHasConnectorDomain
+              ? stripConnectorDiffsFromPublicationRequest(newerReq)
+              : newerReq
           upsertTableRowIfExists(restoredDb, domainName, 'publication_requests', reqKey, projected)
         }
       }
@@ -5886,6 +6376,21 @@ export async function recoverStoreForBinaryRollback(options: {
         reconciledCurrentPointer = null
       }
 
+      if (backupHasConnectorDomain && hasConnectorRecoveryState) {
+        applyConnectorCarryForwardToDb(
+          restoredDb,
+          {
+            highestConnectorAuthSeq,
+            highestAuditSeq: highestConnectorAuditSeq,
+            revokedResources: [...connectorRevokedResourcesById.values()].sort((a, b) => a.resourceId.localeCompare(b.resourceId)),
+            capabilityDisables: [...connectorDisablesByKey.values()].sort((a, b) => a.disabledAtSeq - b.disabledAtSeq),
+            disableOps: [...connectorDisableOpsById.values()].sort((a, b) => a.operationId.localeCompare(b.operationId)),
+            uncertainWrites: [...connectorUncertainWritesById.values()].sort((a, b) => a.writeId.localeCompare(b.writeId)),
+          },
+          nowIso,
+        )
+      }
+
       if (nextRollbackLineage !== undefined) {
         writeRecoveryLineageToDb(restoredDb, domainName, nextRollbackLineage)
       }
@@ -6254,6 +6759,56 @@ export async function recoverStoreForBinaryRollback(options: {
     ...(effectiveLedgerIngressReconciliation !== undefined ? { ingressReconciliation: effectiveLedgerIngressReconciliation } : {}),
   }, 0o600)
 
+  let connectorReconciliation: ConnectorRollbackReconciliationSummary | undefined
+  if (hasConnectorRecoveryState) {
+    const sortedRevokedResources = [...connectorRevokedResourcesById.values()].sort((a, b) => a.resourceId.localeCompare(b.resourceId))
+    const sortedConnectorDisables = [...connectorDisablesByKey.values()].sort((a, b) => a.disabledAtSeq - b.disabledAtSeq)
+    const sortedConnectorDisableOps = [...connectorDisableOpsById.values()].sort((a, b) => a.operationId.localeCompare(b.operationId))
+    const sortedUncertainWrites = [...connectorUncertainWritesById.values()].sort((a, b) => a.writeId.localeCompare(b.writeId))
+    const revokedResourceIds = sortedRevokedResources.map(r => r.resourceId)
+    const uncertainWriteIds = sortedUncertainWrites.map(w => w.writeId)
+    const newerResourceIds = [...connectorNewerResourceIds].sort()
+    const newerWriteIds = [...connectorNewerWriteIds].sort()
+    const settledWriteIds = [...connectorSettledWriteIds].sort()
+    const connectorLedgerSha256 = await writeAtomicJson(outputConnectorLedgerPath, {
+      version: 1,
+      domain: CLOUD_CONNECTORS_DOMAIN_NAME,
+      lifecycleState: 'active_rollback',
+      verifiedBackupSha256: manifest.sha256,
+      recordedAt: nowIso,
+      highestConnectorAuthSeq,
+      highestAuditSeq: highestConnectorAuditSeq,
+      acknowledgedUncertainWrites,
+      revokedResources: sortedRevokedResources,
+      capabilityDisables: sortedConnectorDisables,
+      disableOps: sortedConnectorDisableOps,
+      uncertainWrites: sortedUncertainWrites,
+      reconciliation: {
+        newerResourceIds,
+        revokedResourceIds,
+        newerWriteIds,
+        uncertainWriteIds,
+        settledWriteIds,
+        newerAuditCount: connectorNewerAuditCount,
+      },
+    }, 0o600)
+    connectorReconciliation = {
+      carryForwardLedgerPath: outputConnectorLedgerPath,
+      carryForwardLedgerSha256: connectorLedgerSha256,
+      highestConnectorAuthSeq,
+      highestAuditSeq: highestConnectorAuditSeq,
+      revokedResourceIds,
+      capabilityDisables: sortedConnectorDisables,
+      uncertainWriteIds,
+      newerResourceIds,
+      newerWriteIds,
+      settledWriteIds,
+      newerAuditCount: connectorNewerAuditCount,
+      projectedIntoRestoredStore: backupHasConnectorDomain,
+      acknowledgedUncertainWrites,
+    }
+  }
+
   return {
     restoredSqlitePath: options.outputSqlitePath,
     restoredSchemaVersion: manifest.schemaVersion,
@@ -6264,5 +6819,6 @@ export async function recoverStoreForBinaryRollback(options: {
     reconciliation,
     ...(ingressReconciliation !== undefined ? { ingressReconciliation } : {}),
     snapshotReconciliation,
+    ...(connectorReconciliation !== undefined ? { connectorReconciliation } : {}),
   }
 }

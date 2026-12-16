@@ -1385,6 +1385,7 @@ export class RemoteResidentAdminClient {
     readonly organizationWideConfirmed?: boolean | undefined
     readonly baseActiveRevisionId?: string | undefined
     readonly includeCapabilityDetails?: boolean | undefined
+    readonly includeConnectorDetails?: boolean | undefined
   }): Promise<{
     readonly request: PublicationRequestRecord
     readonly revision: DeploymentRevisionRecord
@@ -1403,6 +1404,7 @@ export class RemoteResidentAdminClient {
       ...(input.organizationWideConfirmed !== undefined ? { organizationWideConfirmed: input.organizationWideConfirmed } : {}),
       ...(input.baseActiveRevisionId !== undefined ? { baseActiveRevisionId: input.baseActiveRevisionId } : {}),
       ...(input.includeCapabilityDetails === true ? { includeCapabilityDetails: true } : {}),
+      ...(input.includeConnectorDetails === true ? { includeConnectorDetails: true } : {}),
     }, `Bearer ${deviceToken}`)
     if (response.statusCode !== 200) {
       throw this.toError(response.statusCode, response.body, 'Submitting cloud publication request failed')
@@ -1428,6 +1430,7 @@ export class RemoteResidentAdminClient {
       readonly status?: PublicationRequestRecord['status'] | undefined
       readonly query?: string | undefined
       readonly includeCapabilityDetails?: boolean | undefined
+      readonly includeConnectorDetails?: boolean | undefined
     },
   ): Promise<{
     readonly pendingCount: number
@@ -1456,11 +1459,16 @@ export class RemoteResidentAdminClient {
   async getPublicationRequest(
     deviceToken: string,
     requestId: string,
-    options?: { readonly includeCapabilityDetails?: boolean | undefined },
+    options?: {
+      readonly includeCapabilityDetails?: boolean | undefined
+      readonly includeConnectorDetails?: boolean | undefined
+    },
   ): Promise<PublicationRequestRecord> {
-    const payload = options?.includeCapabilityDetails === true
-      ? { requestId, includeCapabilityDetails: true }
-      : { requestId }
+    const payload = {
+      requestId,
+      ...(options?.includeCapabilityDetails === true ? { includeCapabilityDetails: true } : {}),
+      ...(options?.includeConnectorDetails === true ? { includeConnectorDetails: true } : {}),
+    }
     const response = await this.postJson('/v1/org/requests/get', payload, `Bearer ${deviceToken}`)
     if (response.statusCode !== 200) {
       throw this.toError(response.statusCode, response.body, 'Looking up publication request failed')
@@ -1488,6 +1496,7 @@ export class RemoteResidentAdminClient {
     readonly enableIngress?: boolean | undefined
     readonly autoActivate?: boolean | undefined
     readonly includeCapabilityDetails?: boolean | undefined
+    readonly includeConnectorDetails?: boolean | undefined
   }): Promise<{
     readonly alreadyDecided: boolean
     readonly request: PublicationRequestRecord
@@ -1517,6 +1526,7 @@ export class RemoteResidentAdminClient {
     readonly requestId: string
     readonly enableIngress?: boolean | undefined
     readonly includeCapabilityDetails?: boolean | undefined
+    readonly includeConnectorDetails?: boolean | undefined
   }): Promise<{
     readonly request: PublicationRequestRecord
     readonly active?: ActiveDeploymentState | undefined

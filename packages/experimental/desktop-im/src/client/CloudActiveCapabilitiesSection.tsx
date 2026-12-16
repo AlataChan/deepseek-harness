@@ -2,10 +2,12 @@
 import { randomUUID } from '@deepseek-ai/dsh-util-crypto'
 import { useRef, useState } from 'react'
 import {
+  disableConnectorCapabilityResultClientSchema,
   disableEmployeeCapabilityResultClientSchema,
   type CapabilityAudienceClient,
   type CloudCapabilityStatusClient,
   type CloudOrgConnectionSummary,
+  type CloudPhaseDReadinessClient,
   type OptionalWebCapabilityClient,
 } from '../cloud-publish-schema.ts'
 import type { ImLocaleKey } from './locales.ts'
@@ -28,6 +30,7 @@ type Translate = (key: ImLocaleKey) => string
  */
 export function CloudActiveCapabilitiesSection({
   capabilityStatus,
+  phaseDReadiness,
   orgStatus,
   broker,
   isolation,
@@ -38,6 +41,7 @@ export function CloudActiveCapabilitiesSection({
   t,
 }: {
   capabilityStatus: CloudCapabilityStatusClient | null
+  phaseDReadiness?: CloudPhaseDReadinessClient | null | undefined
   orgStatus: CloudOrgConnectionSummary | null
   broker: NativeAdminBrokerClient
   isolation: AdminIsolationStatusClient | null
@@ -61,6 +65,90 @@ export function CloudActiveCapabilitiesSection({
     ...active.effectiveCapabilities.private.effective.map(capability => ({ audience: 'private' as const, capability })),
     ...active.effectiveCapabilities.group.effective.map(capability => ({ audience: 'group' as const, capability })),
   ]
+  const activeConnectorGrants = phaseDReadiness?.activeEmployeeGrants ?? null
+  const connectorEffectiveEntries: {
+    readonly audience: CapabilityAudienceClient
+    readonly resourceId: string
+    readonly operation: 'read_record' | 'update_field'
+  }[] = activeConnectorGrants
+    ? [
+      ...activeConnectorGrants.private.flatMap(grant => [
+        ...(grant.readRecord ? [{ audience: 'private' as const, resourceId: grant.resourceId, operation: 'read_record' as const }] : []),
+        ...(grant.updateField ? [{ audience: 'private' as const, resourceId: grant.resourceId, operation: 'update_field' as const }] : []),
+      ]),
+      ...activeConnectorGrants.group.flatMap(grant => [
+        ...(grant.readRecord ? [{ audience: 'group' as const, resourceId: grant.resourceId, operation: 'read_record' as const }] : []),
+        ...(grant.updateField ? [{ audience: 'group' as const, resourceId: grant.resourceId, operation: 'update_field' as const }] : []),
+      ]),
+    ]
+    : []
+
+  const handleDisableConnector = async (
+    targetEmployeeId: string,
+    resourceId: string,
+    operation: 'read_record' | 'update_field',
+    audience: CapabilityAudienceClient,
+  ) => {
+    if (!phaseDReadiness) return
+    const opKey = `conn:${targetEmployeeId}:${resourceId}:${operation}:${audience}:${phaseDReadiness.connectorAuthSeq}`
+    if (pendingOpRef.current?.key !== opKey) {
+      pendingOpRef.current = { key: opKey, operationId: `op-conn-disable-${randomUUID()}` }
+    }
+    const operationId = pendingOpRef.current.operationId
+    setBusyKey(`conn:${resourceId}:${operation}:${audience}`)
+    setNotice(null)
+    setErrorMsg(null)
+    try {
+      const session = adminSession ?? (ensureAdminSession ? await ensureAdminSession() : null)
+      if (!session) {
+        setErrorMsg(t('cloudInboxSessionExpiredNote'))
+        return
+      }
+      const res = await broker.privilegedRequest({
+        tenantId: session.tenantId,
+        endpointUrl: session.endpointUrl,
+        ...(orgStatus?.caCertPem ? { caCertPem: orgStatus.caCertPem } : {}),
+        ...(orgStatus?.serverCertSha256 ? { serverCertSha256: orgStatus.serverCertSha256 } : {}),
+        path: '/v1/admin/connectors/capabilities/disable',
+        body: {
+          employeeId: targetEmployeeId,
+          resourceId,
+          operation,
+          audience,
+          expectedConnectorAuthSeq: phaseDReadiness.connectorAuthSeq,
+          operationId,
+          reason: `Desktop admin disabled connector ${resourceId}:${operation} (${audience})`,
+        },
+        confirmation: {
+          action: 'disable_connector_capability',
+          organizationName: orgStatus?.organizationName ?? capabilityStatus.tenantId,
+          requestId: operationId,
+          candidateRevisionId: `${targetEmployeeId}:${resourceId}:${operation}:${audience}`,
+          audienceSummary: `${targetEmployeeId} · ${resourceId} · ${operation} · ${audience}`,
+        },
+      })
+      if (res.statusCode === 401 || res.statusCode === 403) {
+        onAdminSessionInvalidated()
+        setErrorMsg(t('cloudInboxSessionExpiredNote'))
+        return
+      }
+      if (res.statusCode !== 200) {
+        throw new Error(typeof res.body === 'object' && res.body !== null && 'message' in res.body
+          ? String(res.body.message)
+          : t('cloudActionError'))
+      }
+      const parsed = disableConnectorCapabilityResultClientSchema.parse(res.body)
+      pendingOpRef.current = null
+      setNotice(
+        `${t(parsed.idempotentReplay ? 'cloudActiveConnectorsDisableIdempotent' : 'cloudActiveConnectorsDisableSuccess')} #${parsed.connectorAuthSeq}`,
+      )
+      await onRefreshStatus()
+    } catch (error) {
+      setErrorMsg(error instanceof Error ? error.message : t('cloudActionError'))
+    } finally {
+      setBusyKey(null)
+    }
+  }
 
   const handleDisable = async (capability: OptionalWebCapabilityClient, audience: CapabilityAudienceClient) => {
     if (!employeeId) return
@@ -180,6 +268,48 @@ export function CloudActiveCapabilitiesSection({
             </li>
           ))}
         </ul>
+      )}
+      {phaseDReadiness && (
+        <div className={css.manualSection} data-testid="cloud-active-connectors-section">
+          <div className={css.metaRow}>
+            <h5>{t('cloudActiveConnectorsTitle')}</h5>
+            <span className={css.monoMeta} data-testid="cloud-active-connectors-seq">
+              {`${t('cloudActiveConnectorsSeq')}: ${phaseDReadiness.connectorAuthSeq}`}
+            </span>
+          </div>
+          {connectorEffectiveEntries.length === 0 ? (
+            <p className={css.hint} data-testid="cloud-active-connectors-empty">{t('cloudActiveConnectorsNone')}</p>
+          ) : (
+            <ul className={css.issueList} data-testid="cloud-active-connectors-list">
+              {connectorEffectiveEntries.map(({ audience, resourceId, operation }) => (
+                <li key={`${audience}:${resourceId}:${operation}`} className={css.metaRow}>
+                  <span>
+                    {`${t(audience === 'private' ? 'cloudInboxAudiencePrivate' : 'cloudInboxAudienceGroup')} · ${resourceId} · ${operation}`}
+                  </span>
+                  {activeConnectorGrants && (
+                    <button
+                      type="button"
+                      disabled={busyKey !== null || !canActAsAdmin}
+                      data-testid={`cloud-disable-connector-${resourceId}-${operation}-${audience}`}
+                      onClick={() => void handleDisableConnector(activeConnectorGrants.employeeId, resourceId, operation, audience)}
+                    >
+                      {t('cloudActiveConnectorsDisableBtn')}
+                    </button>
+                  )}
+                </li>
+              ))}
+            </ul>
+          )}
+          {phaseDReadiness.disabledCapabilities.length > 0 && (
+            <ul className={css.issueList} data-testid="cloud-disabled-connectors-list">
+              {phaseDReadiness.disabledCapabilities.map(item => (
+                <li key={`${item.employeeId}:${item.resourceId}:${item.operation}:${item.audience}`}>
+                  {`${t('cloudActiveCapabilitiesDisabledBadge')} · ${item.employeeId} · ${item.resourceId} · ${item.operation} · ${item.audience} (#${item.disabledAtSeq})`}
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
       )}
       {notice && <div className={css.notice} role="status" data-testid="cloud-disable-capability-notice">{notice}</div>}
       {errorMsg && <div className={css.notice} role="alert">{errorMsg}</div>}

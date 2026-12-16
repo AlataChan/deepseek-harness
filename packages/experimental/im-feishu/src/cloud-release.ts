@@ -344,6 +344,24 @@ export const cloudPhaseDReadinessSchema = z.object({
     cancelled: z.number().int().nonnegative(),
   }).strict(),
   disabledCapabilities: z.array(connectorCapabilityDisableStateSchema),
+  activeEmployeeGrants: z.object({
+    employeeId: z.string().min(1),
+    employeeName: z.string().min(1).nullable(),
+    revisionId: z.string().min(1),
+    generation: z.number().int().nonnegative(),
+    private: z.array(z.object({
+      resourceId: z.string().min(1),
+      connectorKind: z.literal('feishu_base'),
+      readRecord: z.boolean(),
+      updateField: z.boolean(),
+    }).strict()),
+    group: z.array(z.object({
+      resourceId: z.string().min(1),
+      connectorKind: z.literal('feishu_base'),
+      readRecord: z.boolean(),
+      updateField: z.boolean(),
+    }).strict()),
+  }).strict().nullable().optional(),
 }).strict()
 
 /** Versioned Phase D capability readiness snapshot. */
@@ -1159,6 +1177,16 @@ export interface EffectiveSeatCapabilityResolution {
   readonly effectiveWebCapabilities: readonly OptionalWebCapability[]
   /** Phase D connector resource grants explicitly requested in manifest v5 for this audience. */
   readonly requestedConnectorGrants: readonly EffectiveSeatConnectorGrant[]
+  /** Phase D connector operations explicitly requested in manifest v5 (`<resourceId>:<operation>`). */
+  readonly requestedConnectorCapabilities: readonly string[]
+  /** Phase D connector operations explicitly requesting restoration after a prior disablement. */
+  readonly restoreRequestedConnectorCapabilities: readonly string[]
+  /** Phase D connector operations masked by a live disablement record. */
+  readonly maskedConnectorCapabilities: readonly string[]
+  /** Phase D connector operations blocked by missing readiness, inactive resource, or disallowlist. */
+  readonly unavailableConnectorCapabilities: readonly string[]
+  /** Final effective Phase D connector operations (`<resourceId>:<operation>`). */
+  readonly effectiveConnectorCapabilities: readonly string[]
   /** Final effective Phase D connector resource grants after intersecting readiness and live disablement. */
   readonly effectiveConnectorGrants: readonly EffectiveSeatConnectorGrant[]
   /** Final effective Phase D named connector tools (`feishu_base_get_record`, `feishu_base_prepare_record_update`). */
@@ -1243,6 +1271,11 @@ export function resolveEffectiveSeatCapabilities(
   }
 
   const requestedConnectorGrants: EffectiveSeatConnectorGrant[] = []
+  const requestedConnectorCapabilities: string[] = []
+  const restoreRequestedConnectorCapabilities: string[] = []
+  const maskedConnectorCapabilities: string[] = []
+  const unavailableConnectorCapabilities: string[] = []
+  const effectiveConnectorCapabilities: string[] = []
   const effectiveConnectorGrants: EffectiveSeatConnectorGrant[] = []
   const effectiveConnectorToolSet = new Set<OptionalConnectorTool>()
 
@@ -1270,18 +1303,30 @@ export function resolveEffectiveSeatCapabilities(
       const readyRes = resourceMap?.get(grant.resourceId)
       const checkOp = (op: ConnectorOperation, requested: boolean, restoreFlag: boolean): boolean => {
         if (!requested) return false
+        const capToken = `${grant.resourceId}:${op}`
+        requestedConnectorCapabilities.push(capToken)
+        if (restoreFlag) restoreRequestedConnectorCapabilities.push(capToken)
         const toolName: OptionalConnectorTool = op === 'read_record'
           ? FEISHU_BASE_GET_RECORD_TOOL
           : FEISHU_BASE_PREPARE_RECORD_UPDATE_TOOL
-        if (disallowed.has(toolName)) return false
+        if (disallowed.has(toolName)) {
+          unavailableConnectorCapabilities.push(capToken)
+          return false
+        }
         if (input.connectorReadiness !== undefined) {
           const toolMounted = op === 'read_record'
             ? input.connectorReadiness.tools.getRecordRegistered
             : input.connectorReadiness.tools.prepareUpdateRegistered
-          if (!toolMounted) return false
-          if (readyRes === undefined || readyRes.status !== 'active') return false
-          if (op === 'read_record' && !readyRes.readEnabled) return false
-          if (op === 'update_field' && !readyRes.writeEnabled) return false
+          if (
+            !toolMounted
+            || readyRes === undefined
+            || readyRes.status !== 'active'
+            || (op === 'read_record' && !readyRes.readEnabled)
+            || (op === 'update_field' && !readyRes.writeEnabled)
+          ) {
+            unavailableConnectorCapabilities.push(capToken)
+            return false
+          }
         }
         const disableRec = input.disabledConnectorCapabilities?.find(
           rec => rec.resourceId === grant.resourceId && rec.operation === op && rec.audience === input.audience,
@@ -1292,9 +1337,11 @@ export function resolveEffectiveSeatCapabilities(
             || typeof input.revisionApprovedAtConnectorSeq !== 'number'
             || input.revisionApprovedAtConnectorSeq <= disableRec.disabledAtSeq
           ) {
+            maskedConnectorCapabilities.push(capToken)
             return false
           }
         }
+        effectiveConnectorCapabilities.push(capToken)
         return true
       }
 
@@ -1323,6 +1370,11 @@ export function resolveEffectiveSeatCapabilities(
     unavailableWebCapabilities,
     effectiveWebCapabilities,
     requestedConnectorGrants,
+    requestedConnectorCapabilities,
+    restoreRequestedConnectorCapabilities,
+    maskedConnectorCapabilities,
+    unavailableConnectorCapabilities,
+    effectiveConnectorCapabilities,
     effectiveConnectorGrants,
     effectiveConnectorTools,
     effectiveTools: new Set([...baseTools, ...effectiveWebCapabilities, ...effectiveConnectorTools]),

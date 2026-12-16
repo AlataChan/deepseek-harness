@@ -906,6 +906,7 @@ async function main() {
     const canonicalBackupDir = await canonicalTargetPath(backupDir)
     await validateBackupDirDestination(backupDir, canonicalBackupDir, dirname(canonicalSqlite), installRoot, isLiveStore)
     await assertOutputNotSymlinkIfPresent(join(dirname(canonicalSqlite), 'revocations-carryforward.json'), 'revocations-carryforward.json')
+    await assertOutputNotSymlinkIfPresent(join(dirname(canonicalSqlite), 'connector-revocations-carryforward.json'), 'connector-revocations-carryforward.json')
     assertUnitStoppedIfRequested(requireStoppedUnit)
     const expectedTenantId = await resolveEffectiveExpectedTenantId(
       detectedSlug,
@@ -924,7 +925,10 @@ async function main() {
       await restoreStorePermissions(
         canonicalSqlite,
         owner,
-        [join(dirname(canonicalSqlite), 'revocations-carryforward.json')],
+        [
+          join(dirname(canonicalSqlite), 'revocations-carryforward.json'),
+          join(dirname(canonicalSqlite), 'connector-revocations-carryforward.json'),
+        ],
         priorOwner,
       )
     }
@@ -944,6 +948,7 @@ async function main() {
     const canonicalBackupDir = await canonicalTargetPath(backupDir)
     await validateBackupDirDestination(backupDir, canonicalBackupDir, dirname(canonicalSqlite), installRoot, isLiveStore)
     await assertOutputNotSymlinkIfPresent(join(dirname(canonicalSqlite), 'revocations-carryforward.json'), 'revocations-carryforward.json')
+    await assertOutputNotSymlinkIfPresent(join(dirname(canonicalSqlite), 'connector-revocations-carryforward.json'), 'connector-revocations-carryforward.json')
     assertUnitStoppedIfRequested(requireStoppedUnit)
     const expectedTenantId = await resolveEffectiveExpectedTenantId(
       detectedSlug,
@@ -965,7 +970,10 @@ async function main() {
     await restoreStorePermissions(
       canonicalSqlite,
       owner,
-      [join(dirname(canonicalSqlite), 'revocations-carryforward.json')],
+      [
+        join(dirname(canonicalSqlite), 'revocations-carryforward.json'),
+        join(dirname(canonicalSqlite), 'connector-revocations-carryforward.json'),
+      ],
       priorOwner,
     )
     process.stdout.write(`${JSON.stringify({ ok: true, action, skipped: false, backupDir, ...result })}\n`)
@@ -979,6 +987,7 @@ async function main() {
     const targetSchemaVersion = parsePositiveIntFlag(flags, 'target-schema-version', true)
     const installRoot = resolve(optionalStringFlag(flags, 'install-root') ?? '/opt/octopus')
     const skipHostReconcile = flags['skip-host-reconcile'] === true
+    const acknowledgeConnectorReconciliation = flags['acknowledge-connector-reconciliation'] === true
     const explicitIngressSqlite = optionalStringFlag(flags, 'ingress-sqlite')
     const explicitIngressOwner = optionalStringFlag(flags, 'ingress-owner')
     const explicitIngressUnit = optionalStringFlag(flags, 'require-stopped-ingress-unit')
@@ -1065,9 +1074,11 @@ async function main() {
     const ingressBackupDirPath = join(recoveryArtifactDir, 'ingress-pre-rollback')
     const pointerBackupPath = join(recoveryArtifactDir, 'publish-current-pre-rollback.txt')
     const outputLedgerPath = join(dirname(outputSqlitePath), 'revocations-carryforward.json')
+    const outputConnectorLedgerPath = join(dirname(outputSqlitePath), 'connector-revocations-carryforward.json')
     await assertDirNotSymlinkIfPresent(ingressBackupDirPath, 'ingress-pre-rollback')
     await assertOutputNotSymlinkIfPresent(pointerBackupPath, 'publish-current-pre-rollback.txt')
     await assertOutputNotSymlinkIfPresent(outputLedgerPath, 'revocations-carryforward.json')
+    await assertOutputNotSymlinkIfPresent(outputConnectorLedgerPath, 'connector-revocations-carryforward.json')
     const canonicalIngressBackupDir = await canonicalTargetPath(ingressBackupDirPath)
 
     // Validate `--backup-dir` against live service roots (allowing `/var/lib/dsh-im/backups/...`
@@ -1274,8 +1285,12 @@ async function main() {
       ...(expectedTenantId !== undefined ? { expectedTenantId } : {}),
       ...(ingressSqlitePath !== undefined ? { ingressSqlitePath } : {}),
       ...(publishRoot !== undefined ? { publishRoot } : {}),
+      ...(acknowledgeConnectorReconciliation ? { acknowledgeConnectorReconciliation: true } : {}),
     })
     const extraTenantFiles = [result.carryForwardLedgerPath]
+    if (result.connectorReconciliation?.carryForwardLedgerPath) {
+      extraTenantFiles.push(result.connectorReconciliation.carryForwardLedgerPath)
+    }
     if (result.snapshotReconciliation?.currentPointerUpdated && result.snapshotReconciliation.currentPointerPath) {
       extraTenantFiles.push(result.snapshotReconciliation.currentPointerPath)
     }

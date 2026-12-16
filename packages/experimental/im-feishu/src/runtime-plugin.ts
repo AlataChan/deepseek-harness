@@ -1755,6 +1755,9 @@ export async function apply(ctx: Context, rawConfig: RuntimePluginRawConfig): Pr
           readToolRegistered: ctx.tools.get(FEISHU_BASE_GET_RECORD_TOOL) !== undefined,
           prepareWriteToolRegistered: ctx.tools.get(FEISHU_BASE_PREPARE_RECORD_UPDATE_TOOL) !== undefined,
         }),
+        listDisabledConnectorCapabilities: employeeId => cloudConnectorService.listDisabledConnectorCapabilities(employeeId),
+        getRevisionApprovedAtConnectorSeq: revisionId => cloudConnectorService.getRevisionApprovedAtConnectorSeq(revisionId),
+        getConnectorAuthSeq: () => cloudConnectorService.getConnectorAuthSeq(),
         onRevisionApproved: async (revisionId) => {
           await cloudConnectorService.recordRevisionApproved(revisionId)
         },
@@ -1885,6 +1888,7 @@ export async function apply(ctx: Context, rawConfig: RuntimePluginRawConfig): Pr
             return { allowed: true, revisionId: activeRev.revisionId, generation: activeState.generation }
           },
           executeScheduledRun: input => service.executePublishedScheduledRun(input),
+          verifyScheduledDelivery: input => service.verifyPublishedScheduledDelivery(input),
           sendOutboundMessage: async ({ schedule, occurrence, text }) => {
             const injectedSender = ctx.get('imCloudScheduleSender')
             if (injectedSender !== undefined) {

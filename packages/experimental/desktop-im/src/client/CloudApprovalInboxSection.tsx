@@ -14,6 +14,7 @@ import {
   cloudPublicationRequestClientSchema,
   type CloudCapabilityStatusClient,
   type CloudOrgConnectionSummary,
+  type CloudPhaseDReadinessClient,
   type CloudPublicationInboxResult,
   type CloudPublicationRequestClient,
 } from '../cloud-publish-schema.ts'
@@ -73,6 +74,7 @@ export function CloudApprovalInboxSection({
   orgStatus,
   savedConnection,
   capabilityStatus,
+  phaseDReadiness,
   onRefreshCapabilityStatus,
   broker,
   isolation,
@@ -87,6 +89,7 @@ export function CloudApprovalInboxSection({
   orgStatus: CloudOrgConnectionSummary | null
   savedConnection?: SavedLinuxConnectionStatusClient | null | undefined
   capabilityStatus?: CloudCapabilityStatusClient | null | undefined
+  phaseDReadiness?: CloudPhaseDReadinessClient | null | undefined
   onRefreshCapabilityStatus?: (() => Promise<void>) | undefined
   broker: NativeAdminBrokerClient
   isolation: AdminIsolationStatusClient | null
@@ -238,6 +241,7 @@ export function CloudApprovalInboxSection({
           ...(decisionReason.trim() ? { reason: decisionReason.trim() } : {}),
           autoActivate,
           ...(orgStatus?.capabilities?.manifestVersions.includes(3) ? { includeCapabilityDetails: true } : {}),
+          ...(orgStatus?.capabilities?.manifestVersions.includes(5) ? { includeConnectorDetails: true } : {}),
         },
         confirmation: {
           action: decision === 'approve' ? 'approve_publication' : 'reject_publication',
@@ -298,6 +302,7 @@ export function CloudApprovalInboxSection({
         body: {
           requestId: req.requestId,
           ...(orgStatus?.capabilities?.manifestVersions.includes(3) ? { includeCapabilityDetails: true } : {}),
+          ...(orgStatus?.capabilities?.manifestVersions.includes(5) ? { includeConnectorDetails: true } : {}),
         },
         confirmation: {
           action: 'activate_revision',
@@ -548,6 +553,58 @@ export function CloudApprovalInboxSection({
             </div>
           )}
 
+          {selectedRequest.diffSummary.connectorCapabilityDiffs && (
+            <div className={css.field} data-testid="cloud-inbox-connector-diffs">
+              <h5>{t('cloudInboxConnectorsLabel')}</h5>
+              {([
+                ['private', selectedRequest.diffSummary.connectorCapabilityDiffs.private],
+                ['group', selectedRequest.diffSummary.connectorCapabilityDiffs.group],
+              ] as const).map(([aud, diff]) => {
+                const fmt = (list: readonly string[]) => (list.length > 0 ? list.join(', ') : t('cloudInboxCapabilityNone'))
+                return (
+                  <dl key={aud} className={css.bindingList} data-testid={`cloud-inbox-connector-diff-${aud}`}>
+                    <div>
+                      <dt>{t(aud === 'private' ? 'cloudInboxAudiencePrivate' : 'cloudInboxAudienceGroup')}</dt>
+                      <dd>{`${t('cloudInboxCapabilityEffective')}: ${fmt(diff.previousEffective)} → ${fmt(diff.effective)}`}</dd>
+                    </div>
+                    <div>
+                      <dt>{t('cloudInboxCapabilityRequested')}</dt>
+                      <dd>{fmt(diff.requested)}</dd>
+                    </div>
+                    <div>
+                      <dt>{t('cloudInboxConnectorAvailable')}</dt>
+                      <dd>{fmt(diff.available)}</dd>
+                    </div>
+                    {diff.added.length > 0 && (
+                      <div>
+                        <dt>{t('cloudInboxCapabilityAdded')}</dt>
+                        <dd>{fmt(diff.added)}</dd>
+                      </div>
+                    )}
+                    {diff.removed.length > 0 && (
+                      <div>
+                        <dt>{t('cloudInboxCapabilityRemoved')}</dt>
+                        <dd>{fmt(diff.removed)}</dd>
+                      </div>
+                    )}
+                    {diff.masked.length > 0 && (
+                      <div>
+                        <dt>{t('cloudInboxCapabilityMasked')}</dt>
+                        <dd>{fmt(diff.masked)}</dd>
+                      </div>
+                    )}
+                    {diff.restoreRequested.length > 0 && (
+                      <div>
+                        <dt>{t('cloudInboxCapabilityRestore')}</dt>
+                        <dd>{fmt(diff.restoreRequested)}</dd>
+                      </div>
+                    )}
+                  </dl>
+                )
+              })}
+            </div>
+          )}
+
           {selectedRequest.notifications.length > 0 && (
             <div className={css.field}>
               <span>{t('cloudInboxNotificationsTitle')}</span>
@@ -661,6 +718,7 @@ export function CloudApprovalInboxSection({
       {capabilityStatus && (
         <CloudActiveCapabilitiesSection
           capabilityStatus={capabilityStatus}
+          phaseDReadiness={phaseDReadiness}
           orgStatus={orgStatus}
           broker={broker}
           isolation={isolation}
