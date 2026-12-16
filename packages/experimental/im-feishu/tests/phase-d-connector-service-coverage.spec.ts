@@ -52,6 +52,7 @@ const BOB: VerifiedPerson = { provider: 'feishu', appId: FEISHU_APP_ID, tenantId
 const CAROL: VerifiedPerson = { provider: 'feishu', appId: FEISHU_APP_ID, tenantId: FEISHU_TENANT_KEY, family: 'open_id', value: 'ou_carol_cov' }
 const ALICE_TOKEN = 'u-cov-alice-token-secret'
 const BOB_TOKEN = 'u-cov-bob-token-secret'
+const BOB_TOKEN_ROTATED = 'u-cov-bob-token-rotated-secret'
 const GW_TOKEN = 'gw-cov-bearer-secret'
 const ROUTE = { provider: 'deepseek-official', model: 'deepseek-flash' } as const
 
@@ -81,12 +82,17 @@ async function startMockProviderServer() {
       [MARKER_FIELD_NAME]: 'INIT-COV',
     } as Record<string, string | number | boolean | null>,
     getMode: 'ok' as 'ok' | 'denied_403' | 'unavailable_503',
+    fieldsMode: 'ok' as 'ok' | 'mismatch',
     putMode: 'settled' as 'settled' | 'failed_400' | 'uncertain_503',
+    putCalls: 0,
     onGet: undefined as (() => Promise<void> | void) | undefined,
+    onUserInfo: undefined as (() => Promise<void> | void) | undefined,
+    onFields: undefined as (() => Promise<void> | void) | undefined,
   }
   const tokens = new Map<string, { open_id: string; union_id: string; tenant_key: string }>([
     [ALICE_TOKEN, { open_id: ALICE.value, union_id: 'on_alice_cov', tenant_key: FEISHU_TENANT_KEY }],
     [BOB_TOKEN, { open_id: BOB.value, union_id: 'on_bob_cov', tenant_key: FEISHU_TENANT_KEY }],
+    [BOB_TOKEN_ROTATED, { open_id: BOB.value, union_id: 'on_bob_cov', tenant_key: FEISHU_TENANT_KEY }],
   ])
 
   const server = createServer((req: IncomingMessage, res: ServerResponse) => {
@@ -159,6 +165,7 @@ async function startMockProviderServer() {
       // Direct delegated Feishu Base endpoints
       const ident = tokens.get(bearer)
       if (url.pathname === '/open-apis/authen/v1/user_info') {
+        if (state.onUserInfo) await state.onUserInfo()
         if (!ident) {
           send(401, { code: 99991668, msg: 'invalid token' })
           return
@@ -167,6 +174,7 @@ async function startMockProviderServer() {
         return
       }
       if (url.pathname.endsWith('/fields')) {
+        if (state.onFields) await state.onFields()
         if (!ident) {
           send(401, { code: 99991668, msg: 'invalid token' })
           return
@@ -174,10 +182,15 @@ async function startMockProviderServer() {
         send(200, {
           code: 0,
           data: {
-            items: [
-              { field_id: KEY_FIELD_ID, field_name: KEY_FIELD_NAME, type: 1 },
-              { field_id: MARKER_FIELD_ID, field_name: MARKER_FIELD_NAME, type: 1 },
-            ],
+            items: state.fieldsMode === 'mismatch'
+              ? [
+                { field_id: KEY_FIELD_ID, field_name: KEY_FIELD_NAME, type: 1 },
+                { field_id: MARKER_FIELD_ID, field_name: MARKER_FIELD_NAME, type: 2 },
+              ]
+              : [
+                { field_id: KEY_FIELD_ID, field_name: KEY_FIELD_NAME, type: 1 },
+                { field_id: MARKER_FIELD_ID, field_name: MARKER_FIELD_NAME, type: 1 },
+              ],
           },
         })
         return
@@ -201,6 +214,7 @@ async function startMockProviderServer() {
           return
         }
         if (req.method === 'PUT') {
+          state.putCalls += 1
           if (state.putMode === 'failed_400') {
             send(400, { code: 1254060, msg: 'FieldConvFail' })
             return
@@ -1632,5 +1646,346 @@ describe('CloudConnectorService full branch coverage', () => {
     await svc.enrollResource(h.baseResourceInput('res-cov-r3'), 'mem-alice')
     const maxAuditAfterStale = Math.max(...svc.listAuditEntries(200).map(entry => entry.seq))
     expect(maxAuditAfterStale).toBe(maxAuditBefore + 1)
+  })
+
+  it('revalidates post-I/O read acceptance, prepareWrite preview scrubbing, pre-PUT write reservation, and delivery recheck under mid-flight revocation', async () => {
+    const h = await createCovHarness()
+    const svc = h.svc
+    const resId = 'res-cov-1'
+    await svc.enrollResource(h.baseResourceInput(resId), 'mem-alice')
+    const bindBobToken = async (accessToken = BOB_TOKEN) => {
+      await svc.bindDelegatedUserCredential({
+        resourceId: resId,
+        memberId: 'mem-bob',
+        feishuOpenId: BOB.value,
+        tokenType: 'user_access_token',
+        accessToken,
+        scopes: ['bitable:app:readonly', 'bitable:app'],
+        expiresAt: new Date(h.getNow() + 60 * 60_000).toISOString(),
+      }, 'mem-alice')
+    }
+    await bindBobToken()
+    const rev = await h.publishEmployee({ id: 'emp-toctou-1', rev: 1, readRecord: true, updateField: true })
+    const taskCtx = (deliveryKey: string) => ({
+      deliveryKey,
+      taskId: `task-${deliveryKey}`,
+      revisionId: rev.revisionId,
+      generation: 1,
+      employeeId: 'emp-toctou-1',
+      projectCode: 'proj-cov',
+      audience: 'private' as const,
+      memberId: 'mem-bob',
+      personKey: personKey(BOB),
+    })
+
+    // 1. readConfiguredRecord mid-GET revocation / drift branches:
+    //    (a) readEnabled flipped false mid-GET -> READ_NOT_ENABLED, zero ref persisted
+    h.mock.state.onGet = async () => {
+      h.mock.state.onGet = undefined
+      await svc.enrollResource(h.baseResourceInput(resId, { readEnabled: false }), 'mem-alice')
+    }
+    await expect(svc.readConfiguredRecord({
+      resourceId: resId, memberId: 'mem-bob', taskContext: taskCtx('dk-read-disabled'),
+    })).rejects.toMatchObject({ code: 'READ_NOT_ENABLED' })
+    expect(svc.listTaskRecordRefs({ deliveryKey: 'dk-read-disabled' })).toHaveLength(0)
+
+    //    (b) readProjectionFields narrowed mid-GET -> BINDING_MISMATCH, zero ref persisted
+    await svc.enrollResource(h.baseResourceInput(resId), 'mem-alice')
+    h.mock.state.onGet = async () => {
+      h.mock.state.onGet = undefined
+      await svc.enrollResource(h.baseResourceInput(resId, {
+        readProjectionFields: [{ fieldId: KEY_FIELD_ID, fieldName: KEY_FIELD_NAME }],
+      }), 'mem-alice')
+    }
+    await expect(svc.readConfiguredRecord({
+      resourceId: resId, memberId: 'mem-bob', taskContext: taskCtx('dk-read-proj-drift'),
+    })).rejects.toMatchObject({ code: 'BINDING_MISMATCH' })
+    expect(svc.listTaskRecordRefs({ deliveryKey: 'dk-read-proj-drift' })).toHaveLength(0)
+
+    //    (c) member Feishu binding changed mid-GET -> UNAUTHORIZED_MEMBER
+    await svc.enrollResource(h.baseResourceInput(resId), 'mem-alice')
+    const origResolveId = svc.resolveVerifiedMemberFeishuIdentity.bind(svc)
+    let idCalls = 0
+    h.mock.state.onGet = () => {
+      h.mock.state.onGet = undefined
+      svc.resolveVerifiedMemberFeishuIdentity = (...args) => {
+        idCalls += 1
+        const base = origResolveId(...args)
+        return idCalls === 1 ? { ...base, openId: 'ou_bob_changed' } : base
+      }
+    }
+    await expect(svc.readConfiguredRecord({
+      resourceId: resId, memberId: 'mem-bob', taskContext: taskCtx('dk-read-id-drift'),
+    })).rejects.toMatchObject({ code: 'UNAUTHORIZED_MEMBER' })
+    svc.resolveVerifiedMemberFeishuIdentity = origResolveId
+    expect(svc.listTaskRecordRefs({ deliveryKey: 'dk-read-id-drift' })).toHaveLength(0)
+
+    //    (d) credential rotated mid-GET -> CREDENTIAL_INVALID
+    h.mock.state.onGet = async () => {
+      h.mock.state.onGet = undefined
+      await bindBobToken(BOB_TOKEN_ROTATED)
+    }
+    await expect(svc.readConfiguredRecord({
+      resourceId: resId, memberId: 'mem-bob', taskContext: taskCtx('dk-read-cred-rot'),
+    })).rejects.toMatchObject({ code: 'CREDENTIAL_INVALID' })
+    expect(svc.listTaskRecordRefs({ deliveryKey: 'dk-read-cred-rot' })).toHaveLength(0)
+    await bindBobToken(BOB_TOKEN)
+
+    //    (e) assertBeforeAccept rejects with non-CloudConnectorError (e.g. TaskAdmissionError) -> audited TASK_ACCESS_REVOKED
+    await expect(svc.readConfiguredRecord({
+      resourceId: resId,
+      memberId: 'mem-bob',
+      taskContext: taskCtx('dk-read-hook-deny'),
+      assertBeforeAccept: () => {
+        throw new Error('pinned task revoked mid-read')
+      },
+    })).rejects.toThrow('pinned task revoked mid-read')
+    expect(svc.listTaskRecordRefs({ deliveryKey: 'dk-read-hook-deny' })).toHaveLength(0)
+    expect(svc.listAuditEntries(5).some(e => e.deliveryKey === 'dk-read-hook-deny' && e.outcome === 'denied' && e.reasonCode === 'TASK_ACCESS_REVOKED')).toBe(true)
+
+    // 2. prepareWrite mid-preview-GET hardening:
+    //    (a) writableField / target drifted mid-preview -> BINDING_MISMATCH
+    h.mock.state.onGet = async () => {
+      h.mock.state.onGet = undefined
+      await svc.enrollResource(h.baseResourceInput(resId, {
+        writableField: { fieldId: MARKER_FIELD_ID, fieldName: MARKER_FIELD_NAME, fieldType: 'text', maxLength: 64 },
+      }), 'mem-alice')
+    }
+    await expect(svc.prepareWrite({
+      resourceId: resId, memberId: 'mem-bob', proposedValue: 'PREP-DRIFT', taskContext: taskCtx('dk-prep-drift'),
+    })).rejects.toMatchObject({ code: 'BINDING_MISMATCH' })
+
+    //    (b) member Feishu identity drifted mid-preview -> UNAUTHORIZED_MEMBER
+    await svc.enrollResource(h.baseResourceInput(resId), 'mem-alice')
+    let prepIdDrift = false
+    h.mock.state.onGet = () => {
+      h.mock.state.onGet = undefined
+      prepIdDrift = true
+      svc.resolveVerifiedMemberFeishuIdentity = (...args) => {
+        const base = origResolveId(...args)
+        return prepIdDrift ? { ...base, openId: 'ou_bob_changed_prep' } : base
+      }
+    }
+    await expect(svc.prepareWrite({
+      resourceId: resId, memberId: 'mem-bob', proposedValue: 'PREP-ID-DRIFT',
+    })).rejects.toMatchObject({ code: 'UNAUTHORIZED_MEMBER' })
+    prepIdDrift = false
+    svc.resolveVerifiedMemberFeishuIdentity = origResolveId
+
+    //    (c) write credential rotated mid-preview -> CREDENTIAL_INVALID
+    h.mock.state.onGet = async () => {
+      h.mock.state.onGet = undefined
+      await bindBobToken(BOB_TOKEN_ROTATED)
+    }
+    await expect(svc.prepareWrite({
+      resourceId: resId, memberId: 'mem-bob', proposedValue: 'PREP-CRED-ROT',
+    })).rejects.toMatchObject({ code: 'CREDENTIAL_INVALID' })
+    await bindBobToken(BOB_TOKEN)
+
+    //    (d) assertBeforeAccept rejects mid-preview -> throws without persisting write
+    await expect(svc.prepareWrite({
+      resourceId: resId,
+      memberId: 'mem-bob',
+      proposedValue: 'PREP-HOOK-DENY',
+      assertBeforeAccept: () => {
+        throw new Error('pinned task revoked mid-prepare')
+      },
+    })).rejects.toThrow('pinned task revoked mid-prepare')
+
+    //    (e) readEnabled revoked mid-preview while writeEnabled stays true -> preview fields scrubbed!
+    h.mock.state.onGet = async () => {
+      h.mock.state.onGet = undefined
+      await svc.enrollResource(h.baseResourceInput(resId, { readEnabled: false, writeEnabled: true }), 'mem-alice')
+    }
+    const scrubbedPrep = await svc.prepareWrite({
+      resourceId: resId, memberId: 'mem-bob', proposedValue: 'PREP-SCRUBBED', taskContext: taskCtx('dk-prep-scrub'),
+    })
+    expect(scrubbedPrep.preview.previewReadStatus).toBe('read_unavailable')
+    expect(scrubbedPrep.preview.projectedFields).toBeNull()
+    expect(scrubbedPrep.preview.currentFieldValue).toBeNull()
+    expect(scrubbedPrep.preview.recordDigest).toBeNull()
+
+    // 3. executeWrite Phase 2 (read-only prevalidation) vs Phase 3 (atomic reservation before PUT):
+    await svc.enrollResource(h.baseResourceInput(resId), 'mem-alice')
+    const approveValue = async (val: string) => {
+      const w = await svc.prepareWrite({ resourceId: resId, memberId: 'mem-bob', proposedValue: val })
+      const ch = await svc.issueActionChallenge({
+        writeId: w.writeId, action: 'approve', expectedBindingDigest: w.bindingDigest, deviceId: h.aliceDeviceId, memberId: 'mem-alice',
+      })
+      return svc.decideWrite({
+        writeId: w.writeId, decision: 'approve', expectedBindingDigest: w.bindingDigest,
+        actionProof: mkProof(h.aliceDeviceId, h.aliceKeys.privateKeyPem, ch),
+      })
+    }
+
+    //    (a) Field schema mismatch in Phase 2 -> failed with ZERO PUTs and dispatchAttemptCount === 0!
+    const wSchemaFail = await approveValue('V-SCHEMA-FAIL')
+    h.mock.state.putCalls = 0
+    h.mock.state.fieldsMode = 'mismatch'
+    const schemaFailRes = await svc.executeWrite({ writeId: wSchemaFail.writeId, actorMemberId: 'mem-bob' })
+    h.mock.state.fieldsMode = 'ok'
+    expect(schemaFailRes.idempotentReplay).toBe(false)
+    expect(schemaFailRes.record.state).toBe('failed')
+    expect(schemaFailRes.record.lastErrorCode).toBe('WRITABLE_FIELD_SCHEMA_MISMATCH')
+    expect(schemaFailRes.record.dispatchAttemptCount).toBe(0)
+    expect(h.mock.state.putCalls).toBe(0)
+
+    //    (b) Resource revoked during Phase 2 GET /fields -> RESOURCE_REVOKED, ZERO PUTs, NOT stuck in submitted/uncertain!
+    const wRevFields = await approveValue('V-REV-FIELDS')
+    h.mock.state.onFields = async () => {
+      h.mock.state.onFields = undefined
+      await svc.revokeResource(resId, 'mem-alice', 'revoked during schema GET')
+    }
+    await expect(svc.executeWrite({ writeId: wRevFields.writeId, actorMemberId: 'mem-bob' }))
+      .rejects.toMatchObject({ code: 'RESOURCE_REVOKED' })
+    expect(h.mock.state.putCalls).toBe(0)
+    expect((await svc.getWrite(wRevFields.writeId))?.state).toBe('approved')
+    expect((await svc.getWrite(wRevFields.writeId))?.dispatchAttemptCount).toBe(0)
+
+    //    (c) Credential rotated during Phase 2 GET /fields -> CREDENTIAL_INVALID, ZERO PUTs!
+    await svc.enrollResource(h.baseResourceInput(resId), 'mem-alice')
+    const wCredRot = await approveValue('V-CRED-ROT')
+    h.mock.state.onFields = async () => {
+      h.mock.state.onFields = undefined
+      await bindBobToken(BOB_TOKEN_ROTATED)
+    }
+    await expect(svc.executeWrite({ writeId: wCredRot.writeId, actorMemberId: 'mem-bob' }))
+      .rejects.toMatchObject({ code: 'CREDENTIAL_INVALID' })
+    expect(h.mock.state.putCalls).toBe(0)
+    expect((await svc.getWrite(wCredRot.writeId))?.dispatchAttemptCount).toBe(0)
+    await bindBobToken(BOB_TOKEN)
+
+    //    (d) Credential revoked during Phase 2 GET /user_info -> CREDENTIAL_MISSING, ZERO PUTs!
+    const wCredRev = await approveValue('V-CRED-REV')
+    h.mock.state.onUserInfo = async () => {
+      h.mock.state.onUserInfo = undefined
+      await svc.revokeCredential({ resourceId: resId, memberId: 'mem-bob' }, 'mem-alice')
+    }
+    await expect(svc.executeWrite({ writeId: wCredRev.writeId, actorMemberId: 'mem-bob' }))
+      .rejects.toMatchObject({ code: 'CREDENTIAL_MISSING' })
+    expect(h.mock.state.putCalls).toBe(0)
+    await bindBobToken(BOB_TOKEN)
+
+    //    (e) Approval expires during Phase 2 GET /fields -> APPROVAL_EXPIRED, ZERO PUTs!
+    const wFieldsExp = await approveValue('V-FIELDS-EXP')
+    h.mock.state.onFields = () => {
+      h.mock.state.onFields = undefined
+      h.advanceMs(20 * 60_000)
+    }
+    await expect(svc.executeWrite({ writeId: wFieldsExp.writeId, actorMemberId: 'mem-bob' }))
+      .rejects.toMatchObject({ code: 'APPROVAL_EXPIRED' })
+    expect(h.mock.state.putCalls).toBe(0)
+    expect((await svc.getWrite(wFieldsExp.writeId))?.state).toBe('expired')
+
+    //    (f) Positive control: valid approved write settles with exactly 1 PUT
+    await bindBobToken(BOB_TOKEN)
+    const wValid = await approveValue('V-VALID-OK')
+    const validRes = await svc.executeWrite({ writeId: wValid.writeId, actorMemberId: 'mem-bob' })
+    expect(validRes.record.state).toBe('settled')
+    expect(validRes.record.observedWrittenValue).toBe('V-VALID-OK')
+    expect(h.mock.state.putCalls).toBe(1)
+
+    // 4. verifyTaskRecordRefsForDelivery mid-GET revocation -> suppressed!
+    const goodRead = await svc.readConfiguredRecord({
+      resourceId: resId, memberId: 'mem-bob', taskContext: taskCtx('dk-deliv-mid-revoke'),
+    })
+    expect(goodRead.recordRef).not.toBeNull()
+    h.mock.state.onGet = async () => {
+      h.mock.state.onGet = undefined
+      await svc.revokeResource(resId, 'mem-alice', 'revoked during delivery GET')
+    }
+    const delivMidRev = await svc.verifyTaskRecordRefsForDelivery({
+      deliveryKey: 'dk-deliv-mid-revoke',
+      taskId: 'task-dk-deliv-mid-revoke',
+      revisionId: rev.revisionId,
+      employeeId: 'emp-toctou-1',
+      projectCode: 'proj-cov',
+      audience: 'private',
+      recipients: [{ memberId: 'mem-bob', personKey: personKey(BOB) }],
+    })
+    expect(delivMidRev).toMatchObject({ allowed: false, code: 'RESOURCE_REVOKED' })
+
+    // 4b. Multi-recipient delivery recheck: revoking recipient #1's credential while recipient #2's GET runs suppresses delivery!
+    await svc.enrollResource(h.baseResourceInput(resId), 'mem-alice')
+    await svc.bindDelegatedUserCredential({
+      resourceId: resId,
+      memberId: 'mem-alice',
+      feishuOpenId: ALICE.value,
+      tokenType: 'user_access_token',
+      accessToken: ALICE_TOKEN,
+      scopes: ['bitable:app:readonly', 'bitable:app'],
+      expiresAt: new Date(h.getNow() + 60 * 60_000).toISOString(),
+    }, 'mem-alice')
+    let delivGetCount = 0
+    h.mock.state.onGet = async () => {
+      delivGetCount += 1
+      if (delivGetCount === 2) {
+        h.mock.state.onGet = undefined
+        await svc.revokeCredential({ resourceId: resId, memberId: 'mem-alice' }, 'mem-alice')
+      }
+    }
+    const multiDelivRev = await svc.verifyTaskRecordRefsForDelivery({
+      deliveryKey: 'dk-deliv-mid-revoke',
+      taskId: 'task-dk-deliv-mid-revoke',
+      revisionId: rev.revisionId,
+      employeeId: 'emp-toctou-1',
+      projectCode: 'proj-cov',
+      audience: 'private',
+      recipients: [
+        { memberId: 'mem-alice', personKey: personKey(ALICE) },
+        { memberId: 'mem-bob', personKey: personKey(BOB) },
+      ],
+    })
+    expect(multiDelivRev).toMatchObject({ allowed: false, code: 'CREDENTIAL_MISSING' })
+
+    // 5. Already-dispatched write revoked/interrupted after Phase 3 submitted reservation remains
+    //    durably trackable as uncertain without unsafe duplicate retries, and can be operator-reconciled.
+    let revokeOnDispatch = false
+    const h2 = await createCovHarness({
+      onBeforeProviderUpdate: async () => {
+        if (revokeOnDispatch) {
+          revokeOnDispatch = false
+          await h2.svc.revokeResource('res-cov-1', 'mem-alice', 'revoked after submitted reservation')
+        }
+      },
+    })
+    await h2.svc.enrollResource(h2.baseResourceInput('res-cov-1'), 'mem-alice')
+    await h2.svc.bindDelegatedUserCredential({
+      resourceId: 'res-cov-1',
+      memberId: 'mem-bob',
+      feishuOpenId: BOB.value,
+      tokenType: 'user_access_token',
+      accessToken: BOB_TOKEN,
+      scopes: ['bitable:app:readonly', 'bitable:app'],
+      expiresAt: new Date(h2.getNow() + 60 * 60_000).toISOString(),
+    }, 'mem-alice')
+    const wPostSub = await h2.svc.prepareWrite({ resourceId: 'res-cov-1', memberId: 'mem-bob', proposedValue: 'POST-SUBMIT-REV' })
+    const chPostSub = await h2.svc.issueActionChallenge({
+      writeId: wPostSub.writeId, action: 'approve', expectedBindingDigest: wPostSub.bindingDigest, deviceId: h2.aliceDeviceId, memberId: 'mem-alice',
+    })
+    await h2.svc.decideWrite({
+      writeId: wPostSub.writeId, decision: 'approve', expectedBindingDigest: wPostSub.bindingDigest,
+      actionProof: mkProof(h2.aliceDeviceId, h2.aliceKeys.privateKeyPem, chPostSub),
+    })
+    h2.mock.state.putMode = 'uncertain_503'
+    revokeOnDispatch = true
+    const postSubRes = await h2.svc.executeWrite({ writeId: wPostSub.writeId, actorMemberId: 'mem-bob' })
+    expect(postSubRes.record.state).toBe('uncertain')
+    expect(postSubRes.record.dispatchAttemptCount).toBe(1)
+    expect(h2.mock.state.putCalls).toBe(1)
+    // Retry on uncertain returns idempotentReplay with ZERO extra PUTs even after resource revocation
+    const postSubRetry = await h2.svc.executeWrite({ writeId: wPostSub.writeId, actorMemberId: 'mem-bob' })
+    expect(postSubRetry.idempotentReplay).toBe(true)
+    expect(postSubRetry.record.state).toBe('uncertain')
+    expect(h2.mock.state.putCalls).toBe(1)
+    // Operator can still reconcile cancelled cleanly
+    const recCh2 = await h2.svc.issueActionChallenge({
+      writeId: wPostSub.writeId, action: 'reconcile', expectedBindingDigest: wPostSub.bindingDigest, deviceId: h2.aliceDeviceId, memberId: 'mem-alice',
+    })
+    const recDone2 = await h2.svc.reconcileWrite({
+      writeId: wPostSub.writeId, outcome: 'confirmed_not_applied_cancel', reason: 'Verified untouched after post-dispatch revocation',
+      expectedBindingDigest: wPostSub.bindingDigest, actionProof: mkProof(h2.aliceDeviceId, h2.aliceKeys.privateKeyPem, recCh2),
+    })
+    expect(recDone2.state).toBe('cancelled')
   })
 })

@@ -130,6 +130,8 @@ export interface FeishuBaseUpdateRecordRequest {
   readonly writableField: FeishuBaseWritableField
   readonly value: string
   readonly verifyFieldSchema?: boolean | undefined
+  /** Skip read-only delegated identity and field-schema checks when already completed before dispatch reservation. */
+  readonly prevalidated?: boolean | undefined
   readonly auth: FeishuBaseProviderAuth
 }
 
@@ -954,14 +956,18 @@ export class FeishuBaseProvider {
   }
 
   /**
-   * Execute the named Feishu Base single-field Update Record operation.
-   * Sends strictly `{ fields: { [writableField.fieldName]: value } }` with
-   * `ignore_consistency_check=false`. Never auto-retries uncertain outcomes.
+   * Run read-only pre-mutation checks (length limit, gateway URL validation, delegated user
+   * identity verification, and optional table field schema verification) without transmitting a
+   * mutating provider request. Callers can finish these asynchronous read-only checks outside
+   * store locks before final authorization, freshness verification, and durable `submitted`
+   * reservation.
    *
    * @param request - Target coordinates, single configured writable field, exact value, and auth.
-   * @returns Confirmed settlement, definitive pre-mutation failure, or durable uncertain state.
+   * @returns `{ ok: true }` when pre-mutation checks pass, or a definitive pre-mutation failure.
    */
-  async updateRecord(request: FeishuBaseUpdateRecordRequest): Promise<FeishuBaseUpdateRecordResult> {
+  async validateUpdatePreconditions(
+    request: FeishuBaseUpdateRecordRequest,
+  ): Promise<{ readonly ok: true } | Extract<FeishuBaseUpdateRecordResult, { readonly kind: 'failed' }>> {
     if (request.value.length > request.writableField.maxLength) {
       return {
         kind: 'failed',
@@ -973,7 +979,18 @@ export class FeishuBaseProvider {
       }
     }
     if (request.auth.mode === 'caller_scoped_gateway') {
-      return this.updateRecordViaGateway(request, request.auth)
+      const parsedUrl = parseGatewayUrl(request.auth.gatewayUrl, this.allowCustomOriginForTest)
+      if (!parsedUrl.ok) {
+        return {
+          kind: 'failed',
+          code: 'GATEWAY_URL_INVALID',
+          feishuCode: null,
+          httpStatus: null,
+          message: parsedUrl.message,
+          providerRequestId: null,
+        }
+      }
+      return { ok: true }
     }
 
     const identity = await this.verifyDelegatedUserIdentity(request.auth)
@@ -1005,6 +1022,33 @@ export class FeishuBaseProvider {
           message: schemaCheck.message,
           providerRequestId: schemaCheck.requestId,
         }
+      }
+    }
+
+    return { ok: true }
+  }
+
+  /**
+   * Execute the named Feishu Base single-field Update Record operation.
+   * Sends strictly `{ fields: { [writableField.fieldName]: value } }` with
+   * `ignore_consistency_check=false`. Never auto-retries uncertain outcomes.
+   *
+   * @param request - Target coordinates, single configured writable field, exact value, and auth.
+   * @returns Confirmed settlement, definitive pre-mutation failure, or durable uncertain state.
+   */
+  async updateRecord(request: FeishuBaseUpdateRecordRequest): Promise<FeishuBaseUpdateRecordResult> {
+    if (request.auth.mode === 'caller_scoped_gateway') {
+      const pre = await this.validateUpdatePreconditions(request)
+      if (!('ok' in pre)) {
+        return pre
+      }
+      return this.updateRecordViaGateway(request, request.auth)
+    }
+
+    if (request.prevalidated !== true) {
+      const pre = await this.validateUpdatePreconditions(request)
+      if (!('ok' in pre)) {
+        return pre
       }
     }
 
@@ -1114,18 +1158,7 @@ export class FeishuBaseProvider {
     request: FeishuBaseUpdateRecordRequest,
     auth: Extract<FeishuBaseProviderAuth, { readonly mode: 'caller_scoped_gateway' }>,
   ): Promise<FeishuBaseUpdateRecordResult> {
-    const parsedUrl = parseGatewayUrl(auth.gatewayUrl, this.allowCustomOriginForTest)
-    if (!parsedUrl.ok) {
-      return {
-        kind: 'failed',
-        code: 'GATEWAY_URL_INVALID',
-        feishuCode: null,
-        httpStatus: null,
-        message: parsedUrl.message,
-        providerRequestId: null,
-      }
-    }
-    const url = parsedUrl.url
+    const url = new URL(auth.gatewayUrl).toString()
     const res = await this.fetchJsonWithTimeout(url, {
       method: 'POST',
       headers: {

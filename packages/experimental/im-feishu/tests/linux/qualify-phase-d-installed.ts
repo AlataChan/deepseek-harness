@@ -240,6 +240,10 @@ export const name = 'phase-d-installed-mock-feishu-base';
 const STATE_PATH = '/var/lib/dsh-im/a/state/mock-feishu-base-state.json';
 const MODE_GET_PATH = '/var/lib/dsh-im/a/state/mock-feishu-base-get-mode.txt';
 const MODE_PUT_PATH = '/var/lib/dsh-im/a/state/mock-feishu-base-put-mode.txt';
+const HOLD_GET_PATH = '/var/lib/dsh-im/a/state/mock-feishu-base-hold-get.txt';
+const HOLD_GET_ENTERED_PATH = '/var/lib/dsh-im/a/state/mock-feishu-base-hold-get-entered.txt';
+const HOLD_FIELDS_PATH = '/var/lib/dsh-im/a/state/mock-feishu-base-hold-fields.txt';
+const HOLD_FIELDS_ENTERED_PATH = '/var/lib/dsh-im/a/state/mock-feishu-base-hold-fields-entered.txt';
 const ALICE_TOKEN = 'u-inst-phase-d-alice-delegated-99887766';
 const APP_TOKEN = 'app_inst_phase_d_001';
 const TABLE_ID = 'tbl_inst_phase_d_001';
@@ -276,10 +280,18 @@ export async function apply(ctx) {
     res.end(JSON.stringify(body));
   };
 
+  const waitHoldRelease = async (holdPath, enteredPath) => {
+    if (!existsSync(holdPath)) return;
+    writeFileSync(enteredPath, 'entered', { mode: 0o644 });
+    while (existsSync(holdPath)) {
+      await new Promise(r => setTimeout(r, 15));
+    }
+  };
+
   const server = createServer((req, res) => {
     const chunks = [];
     req.on('data', c => chunks.push(c));
-    req.on('end', () => {
+    req.on('end', () => { void (async () => {
       const url = new URL(req.url ?? '/', 'http://127.0.0.1');
       const token = String(req.headers.authorization ?? '').replace(/^Bearer\\s+/i, '').trim();
       if (token !== ALICE_TOKEN) {
@@ -292,6 +304,7 @@ export async function apply(ctx) {
         });
       }
       if (url.pathname === '/open-apis/bitable/v1/apps/' + APP_TOKEN + '/tables/' + TABLE_ID + '/fields' && req.method === 'GET') {
+        await waitHoldRelease(HOLD_FIELDS_PATH, HOLD_FIELDS_ENTERED_PATH);
         return sendJson(res, 200, {
           code: 0,
           data: {
@@ -308,6 +321,7 @@ export async function apply(ctx) {
         const st = loadState();
         if (req.method === 'GET') {
           st.getCalls += 1;
+          await waitHoldRelease(HOLD_GET_PATH, HOLD_GET_ENTERED_PATH);
           const mode = existsSync(MODE_GET_PATH) ? readFileSync(MODE_GET_PATH, 'utf8').trim() : 'ok';
           const okThenMatch = mode.match(/^ok(\\d*)_then_(403|503):/);
           if (okThenMatch) {
@@ -360,7 +374,7 @@ export async function apply(ctx) {
         }
       }
       return sendJson(res, 404, { code: 1254043, msg: 'not found' });
-    });
+    })(); });
   });
 
   await new Promise(resolveListen => server.listen(0, '127.0.0.1', () => resolveListen()));
@@ -1078,6 +1092,7 @@ if (execUncertain.write.state !== 'uncertain') {
 await writeFile('/var/tmp/phase-d-stage-state.json', JSON.stringify({
   adminSessionToken,
   adminDeviceToken,
+  aliceDeviceToken: aliceDone.deviceToken,
   adminDeviceId: done.device.deviceId,
   adminPrivateKeyPem: adminKeys.privateKeyPem,
   uncertainWriteId: prep2.write.writeId,
@@ -1272,6 +1287,118 @@ await unlink(MODE_GET).catch(() => undefined);
 await injectEvent(makeReadOnlyEvent('ok'));
 await waitFor(async () => (await readJsonl(FEISHU_LOG)).find(e => e.text.includes('INST_PHASE_D_SUPPRESS_CHECK_REPLY:INST-PHASE-D-READ-ONLY-ok')), 'restored readability DM delivery');
 
+// 3b. Installed TOCTOU regression proofs against live systemd resident + Admin TLS:
+//     (1) Mid-GET resource revocation blocks read handoff with RESOURCE_REVOKED (zero record data returned).
+//     (2) Mid-GET-/fields resource revocation blocks approved write with RESOURCE_REVOKED and ZERO extra PUTs.
+const HOLD_GET = '/var/lib/dsh-im/a/state/mock-feishu-base-hold-get.txt';
+const HOLD_GET_ENTERED = '/var/lib/dsh-im/a/state/mock-feishu-base-hold-get-entered.txt';
+const HOLD_FIELDS = '/var/lib/dsh-im/a/state/mock-feishu-base-hold-fields.txt';
+const HOLD_FIELDS_ENTERED = '/var/lib/dsh-im/a/state/mock-feishu-base-hold-fields-entered.txt';
+const RES_ID = 'feishu-base-inst-01';
+const reEnrollResource = async () => {
+  await client.enrollConnectorResource(st.adminSessionToken, {
+    resourceId: RES_ID,
+    label: 'Octopus Phase D 验收',
+    projectCode: 'proj-inst-d',
+    feishuAppId: FEISHU_APP,
+    feishuTenantKey: FEISHU_TENANT,
+    appToken: 'app_inst_phase_d_001',
+    tableId: 'tbl_inst_phase_d_001',
+    recordId: 'rec_inst_phase_d_d001',
+    readProjectionFields: [
+      { fieldId: 'fld_inst_key', fieldName: '记录编号' },
+      { fieldId: 'fld_inst_marker', fieldName: '验收标记' },
+    ],
+    writableField: { fieldId: 'fld_inst_marker', fieldName: '验收标记', fieldType: 'text', maxLength: 256 },
+    authMode: 'delegated_user_token',
+    readEnabled: true,
+    writeEnabled: true,
+    allowedApproverMemberIds: ['admin-d'],
+  });
+};
+
+await unlink(HOLD_GET_ENTERED).catch(() => undefined);
+await writeFile(HOLD_GET, 'hold', { mode: 0o644 });
+const midReadPromise = client.previewConnectorResourceWithDevice(st.aliceDeviceToken, RES_ID)
+  .then(() => ({ ok: true }), err => ({ ok: false, code: err?.code, statusCode: err?.statusCode }));
+await waitFor(
+  async () => readFile(HOLD_GET_ENTERED, 'utf8').then(() => true, () => false),
+  'mock GET hold entered',
+);
+await client.revokeConnectorResource(st.adminSessionToken, {
+  resourceId: RES_ID,
+  reason: 'installed mid-read revoke',
+});
+await unlink(HOLD_GET).catch(() => undefined);
+await unlink(HOLD_GET_ENTERED).catch(() => undefined);
+const midReadResult = await midReadPromise;
+if (midReadResult.ok || midReadResult.code !== 'RESOURCE_REVOKED') {
+  throw new Error('Installed mid-GET read revocation did not fail closed: ' + JSON.stringify(midReadResult));
+}
+
+await reEnrollResource();
+const prepToctou = await client.prepareConnectorWriteWithDevice(st.aliceDeviceToken, {
+  resourceId: RES_ID,
+  proposedValue: 'INST-TOCTOU-BLOCKED-PUT',
+  reason: 'installed mid-fields revoke check',
+});
+const chToctou = await client.issueConnectorWriteChallengeWithDevice(st.adminDeviceToken, {
+  writeId: prepToctou.write.writeId,
+  action: 'approve',
+  expectedBindingDigest: prepToctou.write.bindingDigest,
+});
+await client.decideConnectorWriteWithProof({
+  writeId: prepToctou.write.writeId,
+  decision: 'approve',
+  expectedBindingDigest: prepToctou.write.bindingDigest,
+  expectedResourceId: prepToctou.write.resourceId,
+  expectedRecordId: prepToctou.write.recordId,
+  expectedFieldId: prepToctou.write.fieldId,
+  expectedFieldName: prepToctou.write.fieldName,
+  expectedProposedValueSha256: prepToctou.write.proposedValueSha256,
+  expectedAudience: prepToctou.write.audience,
+  actionProof: {
+    deviceId: st.adminDeviceId,
+    challengeId: chToctou.challengeId,
+    signatureBase64: signDeviceProof(st.adminPrivateKeyPem, chToctou.canonicalMessage),
+  },
+});
+const putsBeforeToctou = JSON.parse(await readFile(BASE_STATE, 'utf8')).putCalls;
+await unlink(HOLD_FIELDS_ENTERED).catch(() => undefined);
+await writeFile(HOLD_FIELDS, 'hold', { mode: 0o644 });
+const midWritePromise = client.executeConnectorWriteWithDevice(st.aliceDeviceToken, {
+  writeId: prepToctou.write.writeId,
+  expectedBindingDigest: prepToctou.write.bindingDigest,
+}).then(() => ({ ok: true }), err => ({ ok: false, code: err?.code, statusCode: err?.statusCode }));
+await waitFor(
+  async () => readFile(HOLD_FIELDS_ENTERED, 'utf8').then(() => true, () => false),
+  'mock GET /fields hold entered',
+);
+await client.revokeConnectorResource(st.adminSessionToken, {
+  resourceId: RES_ID,
+  reason: 'installed mid-fields revoke',
+});
+await unlink(HOLD_FIELDS).catch(() => undefined);
+await unlink(HOLD_FIELDS_ENTERED).catch(() => undefined);
+const midWriteResult = await midWritePromise;
+const putsAfterToctou = JSON.parse(await readFile(BASE_STATE, 'utf8')).putCalls;
+const detailAfterToctou = await client.getConnectorWriteWithDevice(st.aliceDeviceToken, prepToctou.write.writeId);
+if (
+  midWriteResult.ok
+  || midWriteResult.code !== 'RESOURCE_REVOKED'
+  || putsBeforeToctou !== putAfterReconcile
+  || putsAfterToctou !== putsBeforeToctou
+  || detailAfterToctou.write.dispatchAttemptCount !== 0
+) {
+  throw new Error('Installed mid-fields write revocation failed: ' + JSON.stringify({
+    midWriteResult,
+    putsBeforeToctou,
+    putsAfterToctou,
+    state: detailAfterToctou.write.state,
+    attempts: detailAfterToctou.write.dispatchAttemptCount,
+  }));
+}
+
 // 4. Secret hygiene scan: zero delegated token or unprojected sensitive text in SQLite DB or session logs!
 const sqliteBytes = await readFile('/var/lib/dsh-im/a/state/tenant-runtime.sqlite');
 if (sqliteBytes.includes(Buffer.from(ALICE_TOKEN, 'utf8'))) {
@@ -1301,7 +1428,9 @@ console.log(JSON.stringify({
   uncertainPersistedAcrossSystemdRestart: true,
   noDuplicatePutOnRetryOrReconcile: true,
   deliverySuppressedOn403And503ThenDeliveredOnRestore: true,
-  totalProviderPuts: putAfterReconcile,
+  installedMidReadRevocationDenied: true,
+  installedMidFieldsWriteRevocationZeroPuts: true,
+  totalProviderPuts: putsAfterToctou,
   scannedSessionLogs: sessionLogs.length,
   secretHygieneClean: true,
 }));

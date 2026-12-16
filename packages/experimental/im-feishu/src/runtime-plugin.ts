@@ -3086,6 +3086,12 @@ function registerPhaseDConnectorTools(
           memberId,
           personKey: pinned.actorId,
         },
+        assertBeforeAccept: () => {
+          const liveAccess = service.verifyLivePinnedTaskAccess(pinned)
+          if (!liveAccess.allowed) {
+            throw new TaskAdmissionError('revoked', liveAccess.reason)
+          }
+        },
       })
       if (result.recordRef !== null) {
         const refCitation = `connector:${result.resourceId}:${result.recordId}`
@@ -3151,6 +3157,12 @@ function registerPhaseDConnectorTools(
           audience: pinned.audience,
           memberId,
           personKey: pinned.actorId,
+        },
+        assertBeforeAccept: () => {
+          const liveAccess = service.verifyLivePinnedTaskAccess(pinned)
+          if (!liveAccess.allowed) {
+            throw new TaskAdmissionError('revoked', liveAccess.reason)
+          }
         },
       })
       return JSON.stringify({

@@ -620,6 +620,38 @@ export function connectorCapabilityDisableKey(
   return `${employeeId}::${resourceId}::${operation}::${audience}`
 }
 
+function resourceReadBindingFingerprint(resource: CloudConnectorResourceRecord): string {
+  return JSON.stringify({
+    projectCode: resource.projectCode,
+    feishuAppId: resource.feishuAppId,
+    feishuTenantKey: resource.feishuTenantKey,
+    appToken: resource.appToken,
+    tableId: resource.tableId,
+    recordId: resource.recordId,
+    authMode: resource.authMode,
+    gatewayUrl: resource.gatewayUrl,
+    readProjectionFields: resource.readProjectionFields,
+  })
+}
+
+function resourceWriteBindingFingerprint(resource: CloudConnectorResourceRecord): string {
+  return JSON.stringify({
+    projectCode: resource.projectCode,
+    feishuAppId: resource.feishuAppId,
+    feishuTenantKey: resource.feishuTenantKey,
+    appToken: resource.appToken,
+    tableId: resource.tableId,
+    recordId: resource.recordId,
+    authMode: resource.authMode,
+    gatewayUrl: resource.gatewayUrl,
+    writableField: resource.writableField,
+  })
+}
+
+function providerAuthFingerprint(auth: FeishuBaseProviderAuth): string {
+  return sha256Hex(JSON.stringify(auth))
+}
+
 /**
  * Durable Phase D connector service managing enrolled Feishu Base resources, live capability
  * disablement, strict read projections, immutable write approvals, single-flight non-idempotent
@@ -1059,57 +1091,59 @@ export class CloudConnectorService {
     },
     actorMemberId: string,
   ): Promise<RedactedDelegatedCredentialStatus> {
-    const resource = this.requireActiveResource(input.resourceId)
-    const appId = (input.feishuAppId ?? resource.feishuAppId).trim()
-    const tenantKey = (input.feishuTenantKey ?? resource.feishuTenantKey).trim()
-    if (appId !== resource.feishuAppId || tenantKey !== resource.feishuTenantKey) {
-      throw new CloudConnectorError(
-        403,
-        'CREDENTIAL_IDENTITY_MISMATCH',
-        'Delegated credential Feishu appId or tenantKey does not match enrolled resource scope',
+    return this.withStoreLock(async () => {
+      const resource = this.requireActiveResource(input.resourceId)
+      const appId = (input.feishuAppId ?? resource.feishuAppId).trim()
+      const tenantKey = (input.feishuTenantKey ?? resource.feishuTenantKey).trim()
+      if (appId !== resource.feishuAppId || tenantKey !== resource.feishuTenantKey) {
+        throw new CloudConnectorError(
+          403,
+          'CREDENTIAL_IDENTITY_MISMATCH',
+          'Delegated credential Feishu appId or tenantKey does not match enrolled resource scope',
+        )
+      }
+      const verified = this.resolveVerifiedMemberFeishuIdentity(
+        input.memberId,
+        resource.projectCode,
+        resource.feishuAppId,
+        resource.feishuTenantKey,
       )
-    }
-    const verified = this.resolveVerifiedMemberFeishuIdentity(
-      input.memberId,
-      resource.projectCode,
-      resource.feishuAppId,
-      resource.feishuTenantKey,
-    )
-    if (verified.openId !== input.feishuOpenId.trim()) {
-      throw new CloudConnectorError(
-        403,
-        'CREDENTIAL_IDENTITY_MISMATCH',
-        'Delegated credential open_id does not match the member’s verified Feishu binding',
-      )
-    }
-    try {
-      const status = await this.credentialStore.bindDelegatedUserToken({
-        ...input,
-        resourceId: resource.resourceId,
-        feishuAppId: resource.feishuAppId,
-        feishuTenantKey: resource.feishuTenantKey,
-        feishuOpenId: verified.openId,
-      })
-      await this.appendAudit({
-        projectCode: resource.projectCode,
-        resourceId: resource.resourceId,
-        employeeId: null,
-        revisionId: null,
-        generation: null,
-        taskId: null,
-        deliveryKey: null,
-        writeId: null,
-        actorMemberId,
-        actorPersonKey: verified.personKey,
-        operation: 'bind_credential',
-        audience: null,
-        outcome: 'allowed',
-        reasonCode: null,
-      })
-      return status
-    } catch (error) {
-      throw this.mapCredentialError(error)
-    }
+      if (verified.openId !== input.feishuOpenId.trim()) {
+        throw new CloudConnectorError(
+          403,
+          'CREDENTIAL_IDENTITY_MISMATCH',
+          'Delegated credential open_id does not match the member’s verified Feishu binding',
+        )
+      }
+      try {
+        const status = await this.credentialStore.bindDelegatedUserToken({
+          ...input,
+          resourceId: resource.resourceId,
+          feishuAppId: resource.feishuAppId,
+          feishuTenantKey: resource.feishuTenantKey,
+          feishuOpenId: verified.openId,
+        })
+        await this.appendAuditLocked({
+          projectCode: resource.projectCode,
+          resourceId: resource.resourceId,
+          employeeId: null,
+          revisionId: null,
+          generation: null,
+          taskId: null,
+          deliveryKey: null,
+          writeId: null,
+          actorMemberId,
+          actorPersonKey: verified.personKey,
+          operation: 'bind_credential',
+          audience: null,
+          outcome: 'allowed',
+          reasonCode: null,
+        })
+        return status
+      } catch (error) {
+        throw this.mapCredentialError(error)
+      }
+    })
   }
 
   /**
@@ -1125,43 +1159,49 @@ export class CloudConnectorService {
     },
     actorMemberId: string,
   ): Promise<RedactedGatewayCredentialStatus> {
-    const resource = this.requireActiveResource(input.resourceId)
-    if (resource.authMode !== 'caller_scoped_gateway' || resource.gatewayUrl === null) {
-      throw new CloudConnectorError(400, 'RESOURCE_INVALID', `Resource '${resource.resourceId}' is not configured for caller_scoped_gateway mode`)
-    }
-    const gatewayUrl = (input.gatewayUrl ?? resource.gatewayUrl).trim()
-    if (gatewayUrl !== resource.gatewayUrl) {
-      throw new CloudConnectorError(403, 'CREDENTIAL_IDENTITY_MISMATCH', 'Gateway credential URL must match the enrolled resource gatewayUrl')
-    }
-    try {
-      const status = await this.credentialStore.bindGatewayCredential({
-        resourceId: resource.resourceId,
-        gatewayUrl,
-        bearerToken: input.bearerToken,
-        feishuAppId: resource.feishuAppId,
-        feishuTenantKey: resource.feishuTenantKey,
-        expiresAt: input.expiresAt ?? null,
-      })
-      await this.appendAudit({
-        projectCode: resource.projectCode,
-        resourceId: resource.resourceId,
-        employeeId: null,
-        revisionId: null,
-        generation: null,
-        taskId: null,
-        deliveryKey: null,
-        writeId: null,
-        actorMemberId,
-        actorPersonKey: null,
-        operation: 'bind_credential',
-        audience: null,
-        outcome: 'allowed',
-        reasonCode: null,
-      })
-      return status
-    } catch (error) {
-      throw this.mapCredentialError(error)
-    }
+    return this.withStoreLock(async () => {
+      const resource = this.requireActiveResource(input.resourceId)
+      if (resource.authMode !== 'caller_scoped_gateway' || resource.gatewayUrl === null) {
+        throw new CloudConnectorError(
+          400,
+          'RESOURCE_INVALID',
+          `Resource '${resource.resourceId}' is not configured for caller_scoped_gateway mode`,
+        )
+      }
+      const gatewayUrl = (input.gatewayUrl ?? resource.gatewayUrl).trim()
+      if (gatewayUrl !== resource.gatewayUrl) {
+        throw new CloudConnectorError(403, 'CREDENTIAL_IDENTITY_MISMATCH', 'Gateway credential URL must match the enrolled resource gatewayUrl')
+      }
+      try {
+        const status = await this.credentialStore.bindGatewayCredential({
+          resourceId: resource.resourceId,
+          gatewayUrl,
+          bearerToken: input.bearerToken,
+          feishuAppId: resource.feishuAppId,
+          feishuTenantKey: resource.feishuTenantKey,
+          expiresAt: input.expiresAt ?? null,
+        })
+        await this.appendAuditLocked({
+          projectCode: resource.projectCode,
+          resourceId: resource.resourceId,
+          employeeId: null,
+          revisionId: null,
+          generation: null,
+          taskId: null,
+          deliveryKey: null,
+          writeId: null,
+          actorMemberId,
+          actorPersonKey: null,
+          operation: 'bind_credential',
+          audience: null,
+          outcome: 'allowed',
+          reasonCode: null,
+        })
+        return status
+      } catch (error) {
+        throw this.mapCredentialError(error)
+      }
+    })
   }
 
   /**
@@ -1175,14 +1215,14 @@ export class CloudConnectorService {
     params: { readonly resourceId: string; readonly memberId?: string | null | undefined },
     actorMemberId: string,
   ): Promise<{ readonly removed: boolean; readonly connectorAuthSeq: number }> {
-    const resource = this.getResource(params.resourceId)
-    if (resource === undefined) {
-      throw new CloudConnectorError(404, 'RESOURCE_NOT_FOUND', `Connector resource '${params.resourceId}' does not exist`)
-    }
-    const removed = params.memberId && params.memberId.trim() !== ''
-      ? await this.credentialStore.revokeDelegatedUserToken(resource.resourceId, params.memberId.trim())
-      : await this.credentialStore.revokeGatewayCredential(resource.resourceId)
     return this.withStoreLock(async () => {
+      const resource = this.getResource(params.resourceId)
+      if (resource === undefined) {
+        throw new CloudConnectorError(404, 'RESOURCE_NOT_FOUND', `Connector resource '${params.resourceId}' does not exist`)
+      }
+      const removed = params.memberId && params.memberId.trim() !== ''
+        ? await this.credentialStore.revokeDelegatedUserToken(resource.resourceId, params.memberId.trim())
+        : await this.credentialStore.revokeGatewayCredential(resource.resourceId)
       const seq = await this.bumpConnectorAuthSeqLocked()
       await this.appendAuditLocked({
         projectCode: resource.projectCode,
@@ -1601,18 +1641,68 @@ export class CloudConnectorService {
     }
   }
 
+  private async reverifyLiveReadAccessLocked(params: {
+    readonly resourceId: string
+    readonly expectedResourceFingerprint: string
+    readonly memberId: string
+    readonly expectedIdentityKey: string
+    readonly expectedAuthFingerprint: string
+    readonly taskContext?: ConnectorTaskExecutionContext | undefined
+    readonly assertBeforeAccept?: (() => void) | undefined
+  }): Promise<CloudConnectorResourceRecord> {
+    const liveResource = this.requireActiveResource(params.resourceId)
+    if (!liveResource.readEnabled) {
+      throw new CloudConnectorError(403, 'READ_NOT_ENABLED', `Read operation is disabled on connector resource '${liveResource.resourceId}'`)
+    }
+    if (resourceReadBindingFingerprint(liveResource) !== params.expectedResourceFingerprint) {
+      throw new CloudConnectorError(
+        409,
+        'BINDING_MISMATCH',
+        'Enrolled connector resource scope or read projection changed during read',
+      )
+    }
+    if (params.taskContext !== undefined) {
+      this.assertLiveTaskConnectorGrant(params.taskContext, liveResource.resourceId, 'read_record')
+    }
+    const liveVerified = this.resolveVerifiedMemberFeishuIdentity(
+      params.memberId,
+      liveResource.projectCode,
+      liveResource.feishuAppId,
+      liveResource.feishuTenantKey,
+    )
+    if (`${liveVerified.openId}\0${liveVerified.personKey}` !== params.expectedIdentityKey) {
+      throw new CloudConnectorError(403, 'UNAUTHORIZED_MEMBER', 'Authenticated member Feishu binding changed during read')
+    }
+    const freshAuth = await this.resolveProviderAuth({
+      resource: liveResource,
+      memberId: liveVerified.memberId,
+      personKey: liveVerified.personKey,
+      feishuOpenId: liveVerified.openId,
+      operation: 'read_record',
+    })
+    if (providerAuthFingerprint(freshAuth) !== params.expectedAuthFingerprint) {
+      throw new CloudConnectorError(401, 'CREDENTIAL_INVALID', 'Connector read credential changed during read')
+    }
+    if (params.assertBeforeAccept !== undefined) {
+      params.assertBeforeAccept()
+    }
+    return liveResource
+  }
+
   /**
    * Execute the named Feishu Base Get Record operation with strict field projection.
    * Enforces live resource, member, Feishu identity, delegated/gateway permission, and optional
-   * task-level manifest/disablement grants before returning any projected value.
+   * task-level manifest/disablement grants both before provider I/O and again under store lock
+   * before persisting a typed record reference or returning any projected value.
    *
-   * @param params - Resource ID, authenticated caller member ID, and optional pinned task context.
+   * @param params - Resource ID, authenticated caller member ID, optional task context, and acceptance check.
    * @returns Projected read fields and structured typed record reference (zero excess fields).
    */
   async readConfiguredRecord(params: {
     readonly resourceId: string
     readonly memberId: string
     readonly taskContext?: ConnectorTaskExecutionContext | undefined
+    readonly assertBeforeAccept?: (() => void) | undefined
   }): Promise<{
     readonly resourceId: string
     readonly label: string
@@ -1662,6 +1752,9 @@ export class CloudConnectorService {
       feishuOpenId: verified.openId,
       operation: 'read_record',
     })
+    const initialResourceFingerprint = resourceReadBindingFingerprint(resource)
+    const initialIdentityKey = `${verified.openId}\0${verified.personKey}`
+    const initialAuthFingerprint = providerAuthFingerprint(auth)
 
     const result = await this.provider.getRecord({
       appToken: resource.appToken,
@@ -1691,9 +1784,36 @@ export class CloudConnectorService {
     }
 
     let recordRef: CloudTaskConnectorRecordRef | null = null
+    let acceptedResource = resource
     await this.withStoreLock(async () => {
+      try {
+        acceptedResource = await this.reverifyLiveReadAccessLocked({
+          resourceId: resource.resourceId,
+          expectedResourceFingerprint: initialResourceFingerprint,
+          memberId: params.memberId,
+          expectedIdentityKey: initialIdentityKey,
+          expectedAuthFingerprint: initialAuthFingerprint,
+          taskContext: params.taskContext,
+          assertBeforeAccept: params.assertBeforeAccept,
+        })
+      } catch (error) {
+        const reasonCode = error instanceof CloudConnectorError ? error.code : 'TASK_ACCESS_REVOKED'
+        await this.appendAuditLocked({
+          projectCode: resource.projectCode,
+          resourceId: resource.resourceId,
+          ...tcAudit,
+          writeId: null,
+          actorMemberId: verified.memberId,
+          actorPersonKey: verified.personKey,
+          operation: 'read_record',
+          outcome: 'denied',
+          reasonCode,
+        })
+        throw error
+      }
+
       if (params.taskContext !== undefined) {
-        const refId = `cref_${sha256Hex(`${params.taskContext.deliveryKey}:${resource.resourceId}:${resource.recordId}:${result.recordDigest}`).slice(0, 24)}`
+        const refId = `cref_${sha256Hex(`${params.taskContext.deliveryKey}:${acceptedResource.resourceId}:${acceptedResource.recordId}:${result.recordDigest}`).slice(0, 24)}`
         recordRef = cloudTaskConnectorRecordRefSchema.parse({
           refId,
           deliveryKey: params.taskContext.deliveryKey,
@@ -1701,16 +1821,16 @@ export class CloudConnectorService {
           revisionId: params.taskContext.revisionId,
           generation: params.taskContext.generation,
           employeeId: params.taskContext.employeeId,
-          projectCode: resource.projectCode,
-          resourceId: resource.resourceId,
+          projectCode: acceptedResource.projectCode,
+          resourceId: acceptedResource.resourceId,
           connectorKind: 'feishu_base',
-          feishuAppId: resource.feishuAppId,
-          feishuTenantKey: resource.feishuTenantKey,
-          appToken: resource.appToken,
-          tableId: resource.tableId,
+          feishuAppId: acceptedResource.feishuAppId,
+          feishuTenantKey: acceptedResource.feishuTenantKey,
+          appToken: acceptedResource.appToken,
+          tableId: acceptedResource.tableId,
           recordId: result.recordId,
-          projectedFieldIds: resource.readProjectionFields.map(f => f.fieldId),
-          projectedFieldNames: resource.readProjectionFields.map(f => f.fieldName),
+          projectedFieldIds: acceptedResource.readProjectionFields.map(f => f.fieldId),
+          projectedFieldNames: acceptedResource.readProjectionFields.map(f => f.fieldName),
           retrievedByMemberId: verified.memberId,
           retrievedByPersonKey: verified.personKey,
           retrievedAt: this.nowIso(),
@@ -1720,26 +1840,21 @@ export class CloudConnectorService {
       }
 
       await this.appendAuditLocked({
-        projectCode: resource.projectCode,
-        resourceId: resource.resourceId,
-        employeeId: params.taskContext?.employeeId ?? null,
-        revisionId: params.taskContext?.revisionId ?? null,
-        generation: params.taskContext?.generation ?? null,
-        taskId: params.taskContext?.taskId ?? null,
-        deliveryKey: params.taskContext?.deliveryKey ?? null,
+        projectCode: acceptedResource.projectCode,
+        resourceId: acceptedResource.resourceId,
+        ...tcAudit,
         writeId: null,
         actorMemberId: verified.memberId,
         actorPersonKey: verified.personKey,
         operation: 'read_record',
-        audience: params.taskContext?.audience ?? null,
         outcome: 'allowed',
         reasonCode: null,
       })
     })
 
     return {
-      resourceId: resource.resourceId,
-      label: resource.label,
+      resourceId: acceptedResource.resourceId,
+      label: acceptedResource.label,
       recordId: result.recordId,
       projectedFields: result.projectedFields,
       recordDigest: result.recordDigest,
@@ -1753,7 +1868,7 @@ export class CloudConnectorService {
    * Persists a durable `prepared` write intent bound to its immutable `bindingDigest`; NEVER executes
    * the provider `PUT`.
    *
-   * @param params - Resource ID, caller member ID, proposed plain-text marker value, and optional task context.
+   * @param params - Resource ID, caller member ID, proposed plain-text marker value, optional task context, and acceptance check.
    * @returns Persisted `prepared` write record with preview and immutable binding digest.
    */
   async prepareWrite(params: {
@@ -1764,6 +1879,7 @@ export class CloudConnectorService {
     readonly clientRequestId?: string | undefined
     readonly audience?: 'private' | 'group' | undefined
     readonly taskContext?: ConnectorTaskExecutionContext | undefined
+    readonly assertBeforeAccept?: (() => void) | undefined
   }): Promise<CloudConnectorWriteRecord> {
     const explicitKey = params.clientRequestId?.trim()
     if (explicitKey !== undefined && explicitKey.length > 0) {
@@ -1801,6 +1917,7 @@ export class CloudConnectorService {
       readonly clientRequestId?: string | undefined
       readonly audience?: 'private' | 'group' | undefined
       readonly taskContext?: ConnectorTaskExecutionContext | undefined
+      readonly assertBeforeAccept?: (() => void) | undefined
     },
     clientRequestId: string,
   ): Promise<CloudConnectorWriteRecord> {
@@ -1836,6 +1953,10 @@ export class CloudConnectorService {
       throw new CloudConnectorError(403, 'UNAUTHORIZED_MEMBER', 'Authenticated task actor does not match verified member Feishu identity')
     }
 
+    const initialWriteFingerprint = resourceWriteBindingFingerprint(resource)
+    const initialReadFingerprint = resourceReadBindingFingerprint(resource)
+    const initialIdentityKey = `${verified.openId}\0${verified.personKey}`
+
     const proposedValueSha256 = sha256Hex(params.proposedValue)
     const bindingDigest = computeConnectorWriteBindingDigest({
       tenantId: this.tenantId(),
@@ -1868,13 +1989,14 @@ export class CloudConnectorService {
     }
 
     // Verify the caller actually has a valid delegated/gateway write credential bound before preparing.
-    await this.resolveProviderAuth({
+    const initialWriteAuth = await this.resolveProviderAuth({
       resource,
       memberId: verified.memberId,
       personKey: verified.personKey,
       feishuOpenId: verified.openId,
       operation: 'update_field',
     })
+    const initialWriteAuthFingerprint = providerAuthFingerprint(initialWriteAuth)
 
     // Capture a best-effort non-mutating preview only when read is enabled & permitted for this caller.
     let preview: CloudConnectorWritePreview = {
@@ -1885,6 +2007,7 @@ export class CloudConnectorService {
       recordDigest: null,
       previewedAt: this.nowIso(),
     }
+    let previewReadAuthFingerprint = ''
     if (resource.readEnabled) {
       let allowPreviewRead = true
       if (params.taskContext !== undefined) {
@@ -1904,6 +2027,7 @@ export class CloudConnectorService {
             feishuOpenId: verified.openId,
             operation: 'read_record',
           })
+          previewReadAuthFingerprint = providerAuthFingerprint(readAuth)
           const liveRead = await this.provider.getRecord({
             appToken: resource.appToken,
             tableId: resource.tableId,
@@ -1943,13 +2067,64 @@ export class CloudConnectorService {
       if (dedupAfterIo !== undefined) {
         return dedupAfterIo
       }
-      // Recheck live resource and optional task grant under store lock after async preview I/O.
+      // Recheck live resource, target/field bindings, identity, grants, and credentials under store lock after async preview I/O.
       const liveResource = this.requireActiveResource(resource.resourceId)
       if (!liveResource.writeEnabled) {
         throw new CloudConnectorError(403, 'WRITE_NOT_ENABLED', `Write operation is disabled on connector resource '${liveResource.resourceId}'`)
       }
+      if (resourceWriteBindingFingerprint(liveResource) !== initialWriteFingerprint) {
+        throw new CloudConnectorError(
+          409,
+          'BINDING_MISMATCH',
+          'Enrolled connector resource target or writable field changed during write preparation',
+        )
+      }
       if (params.taskContext !== undefined) {
         this.assertLiveTaskConnectorGrant(params.taskContext, liveResource.resourceId, 'update_field')
+      }
+      const liveVerified = this.resolveVerifiedMemberFeishuIdentity(
+        params.memberId,
+        liveResource.projectCode,
+        liveResource.feishuAppId,
+        liveResource.feishuTenantKey,
+      )
+      if (`${liveVerified.openId}\0${liveVerified.personKey}` !== initialIdentityKey) {
+        throw new CloudConnectorError(403, 'UNAUTHORIZED_MEMBER', 'Authenticated member Feishu binding changed during write preparation')
+      }
+      const liveWriteAuth = await this.resolveProviderAuth({
+        resource: liveResource,
+        memberId: liveVerified.memberId,
+        personKey: liveVerified.personKey,
+        feishuOpenId: liveVerified.openId,
+        operation: 'update_field',
+      })
+      if (providerAuthFingerprint(liveWriteAuth) !== initialWriteAuthFingerprint) {
+        throw new CloudConnectorError(401, 'CREDENTIAL_INVALID', 'Connector write credential changed during write preparation')
+      }
+      if (params.assertBeforeAccept !== undefined) {
+        params.assertBeforeAccept()
+      }
+      if (preview.previewReadStatus === 'captured') {
+        try {
+          await this.reverifyLiveReadAccessLocked({
+            resourceId: liveResource.resourceId,
+            expectedResourceFingerprint: initialReadFingerprint,
+            memberId: params.memberId,
+            expectedIdentityKey: initialIdentityKey,
+            expectedAuthFingerprint: previewReadAuthFingerprint,
+            taskContext: params.taskContext,
+          })
+        } catch {
+          // Read access, projection, or read credential was revoked during preview I/O; scrub captured read fields.
+          preview = {
+            projectedFields: null,
+            currentFieldValue: null,
+            proposedFieldValue: params.proposedValue,
+            previewReadStatus: 'read_unavailable',
+            recordDigest: null,
+            previewedAt: this.nowIso(),
+          }
+        }
       }
 
       const nowMs = this.now()
@@ -2414,15 +2589,84 @@ export class CloudConnectorService {
     return { resource, requesterIdentity }
   }
 
+  private assertWriteExecutionCallerLocked(
+    record: CloudConnectorWriteRecord,
+    actorMemberId: string,
+    expectedBindingDigest?: string,
+  ): void {
+    if (expectedBindingDigest !== undefined && record.bindingDigest !== expectedBindingDigest) {
+      throw new CloudConnectorError(409, 'BINDING_MISMATCH', 'Execution bindingDigest does not match approved write intent')
+    }
+    const activeCaller = this.deploymentStore.listActiveOrgMembers().find(m => m.memberId === actorMemberId)
+    if (activeCaller === undefined || !activeCaller.authorizedProjects.includes(record.projectCode)) {
+      throw new CloudConnectorError(403, 'UNAUTHORIZED_MEMBER', `Member '${actorMemberId}' is not authorized for project '${record.projectCode}'`)
+    }
+    const isRequester = actorMemberId === record.requesterMemberId
+    const isApprover = record.approval?.approvedByMemberId === actorMemberId
+    if (!isRequester && !isApprover && activeCaller.role !== 'admin') {
+      throw new CloudConnectorError(
+        403,
+        'UNAUTHORIZED_MEMBER',
+        'Only the write requester, approving member, or an org admin can execute an approved write',
+      )
+    }
+  }
+
+  private assertImmutableWriteBindingLocked(
+    record: CloudConnectorWriteRecord,
+    approval: NonNullable<CloudConnectorWriteRecord['approval']>,
+  ): void {
+    const recomputedValueSha = sha256Hex(record.proposedValue)
+    const recomputedDigest = computeConnectorWriteBindingDigest({
+      tenantId: record.tenantId,
+      projectCode: record.projectCode,
+      resourceId: record.resourceId,
+      operation: record.operation,
+      feishuAppId: record.feishuAppId,
+      feishuTenantKey: record.feishuTenantKey,
+      appToken: record.appToken,
+      tableId: record.tableId,
+      recordId: record.recordId,
+      fieldId: record.fieldId,
+      fieldName: record.fieldName,
+      proposedValueSha256: recomputedValueSha,
+      taskId: record.taskId,
+      deliveryKey: record.deliveryKey,
+      revisionId: record.revisionId,
+      generation: record.generation,
+      employeeId: record.employeeId,
+      audience: record.audience,
+      requesterMemberId: record.requesterMemberId,
+      requesterPersonKey: record.requesterPersonKey,
+    })
+    if (
+      recomputedValueSha !== record.proposedValueSha256
+      || recomputedDigest !== record.bindingDigest
+      || approval.bindingDigest !== record.bindingDigest
+      || approval.proposedValueSha256 !== recomputedValueSha
+      || approval.recordId !== record.recordId
+      || approval.fieldId !== record.fieldId
+      || approval.fieldName !== record.fieldName
+      || approval.audience !== record.audience
+    ) {
+      throw new CloudConnectorError(409, 'BINDING_MISMATCH', 'Stored write payload or target diverges from immutable approval binding')
+    }
+  }
+
   /**
-   * Execute an approved single-field Feishu Base write after rechecking exact immutable bindings,
-   * approval freshness, live resource/capability/participant grants, and delegated/gateway credentials.
+   * Execute an approved single-field Feishu Base write after finishing read-only provider
+   * validation, then rechecking exact immutable bindings, approval freshness, live
+   * resource/capability/participant grants, and delegated/gateway credentials immediately
+   * before reserving `submitted` and dispatching the single provider mutation.
    *
    * Safe retry semantics:
    * - Already `settled`: returns the persisted settled record idempotently with zero provider calls.
    * - Already `submitted` or `uncertain`: refuses duplicate provider dispatch and returns `uncertain`.
-   * - Persists `submitted` durably BEFORE calling `provider.updateRecord(...)` so any interruption
-   *   or restart recovers to `uncertain` with at most one provider operation.
+   * - Finishes read-only provider identity/schema validation outside the store lock BEFORE the
+   *   atomic authorization/freshness check and durable `submitted` reservation so revocation during
+   *   read-only validation aborts with zero mutations.
+   * - Persists `submitted` durably immediately BEFORE transmitting the single `PUT` so any
+   *   interruption or restart recovers to `uncertain` with at most one provider operation.
    *
    * @param params - Write ID, authenticated executing member ID, and optional expected binding digest.
    * @returns Durable post-dispatch write record (`settled`, `uncertain`, or `failed`).
@@ -2439,19 +2683,7 @@ export class CloudConnectorService {
       // Phase 1: Validate caller, idempotency, immutable bindings, and live grants under store lock.
       const precheck = await this.withStoreLock(async () => {
         const record = await this.loadWriteAndRefreshExpiryLocked(params.writeId)
-        if (params.expectedBindingDigest !== undefined && record.bindingDigest !== params.expectedBindingDigest) {
-          throw new CloudConnectorError(409, 'BINDING_MISMATCH', 'Execution bindingDigest does not match approved write intent')
-        }
-
-        const activeCaller = this.deploymentStore.listActiveOrgMembers().find(m => m.memberId === params.actorMemberId)
-        if (activeCaller === undefined || !activeCaller.authorizedProjects.includes(record.projectCode)) {
-          throw new CloudConnectorError(403, 'UNAUTHORIZED_MEMBER', `Member '${params.actorMemberId}' is not authorized for project '${record.projectCode}'`)
-        }
-        const isRequester = params.actorMemberId === record.requesterMemberId
-        const isApprover = record.approval?.approvedByMemberId === params.actorMemberId
-        if (!isRequester && !isApprover && activeCaller.role !== 'admin') {
-          throw new CloudConnectorError(403, 'UNAUTHORIZED_MEMBER', 'Only the write requester, approving member, or an org admin can execute an approved write')
-        }
+        this.assertWriteExecutionCallerLocked(record, params.actorMemberId, params.expectedBindingDigest)
 
         if (record.state === 'settled' || record.state === 'uncertain') {
           return { kind: 'replay' as const, record }
@@ -2490,42 +2722,7 @@ export class CloudConnectorService {
           throw new CloudConnectorError(409, 'INVALID_STATE_TRANSITION', `Cannot execute connector write in state '${record.state}'`)
         }
 
-        const recomputedValueSha = sha256Hex(record.proposedValue)
-        const recomputedDigest = computeConnectorWriteBindingDigest({
-          tenantId: record.tenantId,
-          projectCode: record.projectCode,
-          resourceId: record.resourceId,
-          operation: record.operation,
-          feishuAppId: record.feishuAppId,
-          feishuTenantKey: record.feishuTenantKey,
-          appToken: record.appToken,
-          tableId: record.tableId,
-          recordId: record.recordId,
-          fieldId: record.fieldId,
-          fieldName: record.fieldName,
-          proposedValueSha256: recomputedValueSha,
-          taskId: record.taskId,
-          deliveryKey: record.deliveryKey,
-          revisionId: record.revisionId,
-          generation: record.generation,
-          employeeId: record.employeeId,
-          audience: record.audience,
-          requesterMemberId: record.requesterMemberId,
-          requesterPersonKey: record.requesterPersonKey,
-        })
-        if (
-          recomputedValueSha !== record.proposedValueSha256
-          || recomputedDigest !== record.bindingDigest
-          || record.approval.bindingDigest !== record.bindingDigest
-          || record.approval.proposedValueSha256 !== recomputedValueSha
-          || record.approval.recordId !== record.recordId
-          || record.approval.fieldId !== record.fieldId
-          || record.approval.fieldName !== record.fieldName
-          || record.approval.audience !== record.audience
-        ) {
-          throw new CloudConnectorError(409, 'BINDING_MISMATCH', 'Stored write payload or target diverges from immutable approval binding')
-        }
-
+        this.assertImmutableWriteBindingLocked(record, record.approval)
         const { resource, requesterIdentity } = this.verifyLiveWriteDispatchAuthorityLocked(record)
         return { kind: 'proceed' as const, record, resource, requesterIdentity }
       })
@@ -2534,7 +2731,7 @@ export class CloudConnectorService {
         return { record: precheck.record, idempotentReplay: true }
       }
 
-      // Phase 2: Resolve live protected delegated/gateway write credential outside store lock.
+      // Phase 2: Resolve live credential and complete read-only provider identity/schema checks outside store lock.
       const auth = await this.resolveProviderAuth({
         resource: precheck.resource,
         memberId: precheck.requesterIdentity.memberId,
@@ -2542,10 +2739,20 @@ export class CloudConnectorService {
         feishuOpenId: precheck.requesterIdentity.openId,
         operation: 'update_field',
       })
+      const verifiedAuthFingerprint = providerAuthFingerprint(auth)
+      const prevalidation = await this.provider.validateUpdatePreconditions({
+        appToken: precheck.record.appToken,
+        tableId: precheck.record.tableId,
+        recordId: precheck.record.recordId,
+        writableField: precheck.resource.writableField,
+        value: precheck.record.proposedValue,
+        verifyFieldSchema: precheck.resource.verifyFieldSchema,
+        auth,
+      })
 
-      // Phase 3: Atomically re-verify live authorization/freshness and reserve `submitted`
-      // in the exact same durable authorization order as live disablement and revocation.
-      const reserved = await this.withStoreLock(async () => {
+      // Phase 3: Atomically re-verify freshness, caller, immutable bindings, live grants, and
+      // credential consistency immediately before durable `submitted` reservation and `PUT` dispatch.
+      const phase3 = await this.withStoreLock(async () => {
         const latest = await this.loadWriteAndRefreshExpiryLocked(params.writeId)
         if (latest.state === 'expired') {
           await this.appendAuditLocked({
@@ -2569,7 +2776,84 @@ export class CloudConnectorService {
         if (latest.state !== 'approved' || latest.approval === null) {
           throw new CloudConnectorError(409, 'INVALID_STATE_TRANSITION', `Cannot execute connector write in state '${latest.state}'`)
         }
-        const { resource, requesterIdentity } = this.verifyLiveWriteDispatchAuthorityLocked(latest)
+        let resource: CloudConnectorResourceRecord
+        let requesterIdentity: {
+          readonly memberId: string
+          readonly role: 'admin' | 'member'
+          readonly openId: string
+          readonly personKey: string
+        }
+        try {
+          this.assertWriteExecutionCallerLocked(latest, params.actorMemberId, params.expectedBindingDigest)
+          this.assertImmutableWriteBindingLocked(latest, latest.approval)
+          const authority = this.verifyLiveWriteDispatchAuthorityLocked(latest)
+          resource = authority.resource
+          requesterIdentity = authority.requesterIdentity
+          const freshAuth = await this.resolveProviderAuth({
+            resource,
+            memberId: requesterIdentity.memberId,
+            personKey: requesterIdentity.personKey,
+            feishuOpenId: requesterIdentity.openId,
+            operation: 'update_field',
+          })
+          if (providerAuthFingerprint(freshAuth) !== verifiedAuthFingerprint) {
+            throw new CloudConnectorError(
+              401,
+              'CREDENTIAL_INVALID',
+              'Connector write credential changed after pre-mutation validation; retry execution with current credentials',
+            )
+          }
+        } catch (error) {
+          const mapped = this.mapCredentialError(error)
+          await this.appendAuditLocked({
+            projectCode: latest.projectCode,
+            resourceId: latest.resourceId,
+            employeeId: latest.employeeId,
+            revisionId: latest.revisionId,
+            generation: latest.generation,
+            taskId: latest.taskId,
+            deliveryKey: latest.deliveryKey,
+            writeId: latest.writeId,
+            actorMemberId: params.actorMemberId,
+            actorPersonKey: latest.requesterPersonKey,
+            operation: 'execute_write',
+            audience: latest.audience,
+            outcome: 'denied',
+            reasonCode: mapped.code,
+          })
+          throw mapped
+        }
+
+        if (!('ok' in prevalidation)) {
+          const failedAt = this.nowIso()
+          const failed: CloudConnectorWriteRecord = {
+            ...latest,
+            state: 'failed',
+            providerRequestId: prevalidation.providerRequestId,
+            lastErrorCode: prevalidation.code,
+            lastErrorMessage: redactConnectorSecrets(prevalidation.message).slice(0, 512),
+            updatedAt: failedAt,
+          }
+          await this.writesTable.put(latest.writeId, failed)
+          await this.appendAuditLocked({
+            projectCode: latest.projectCode,
+            resourceId: latest.resourceId,
+            employeeId: latest.employeeId,
+            revisionId: latest.revisionId,
+            generation: latest.generation,
+            taskId: latest.taskId,
+            deliveryKey: latest.deliveryKey,
+            writeId: latest.writeId,
+            actorMemberId: params.actorMemberId,
+            actorPersonKey: requesterIdentity.personKey,
+            operation: 'execute_write',
+            audience: latest.audience,
+            outcome: 'failed',
+            reasonCode: prevalidation.code,
+          })
+          return { kind: 'prevalidation_failed' as const, record: failed }
+        }
+
         const dispatchId = randomUUID()
         const submittedAt = this.nowIso()
         const submitted: CloudConnectorWriteRecord = {
@@ -2599,12 +2883,16 @@ export class CloudConnectorService {
           outcome: 'submitted',
           reasonCode: null,
         })
-        return { submitted, resource, requesterIdentity }
+        return { kind: 'reserved' as const, submitted, resource, requesterIdentity }
       })
 
-      const { submitted, resource, requesterIdentity } = reserved
+      if (phase3.kind === 'prevalidation_failed') {
+        return { record: phase3.record, idempotentReplay: false }
+      }
 
-      // Phase 4: Provider PUT runs outside store lock (still serialized per writeId).
+      const { submitted, resource, requesterIdentity } = phase3
+
+      // Phase 4: Single provider PUT runs outside store lock with read-only checks already finished.
       if (this.hooks?.onBeforeProviderUpdate !== undefined) {
         await this.hooks.onBeforeProviderUpdate(submitted)
       }
@@ -2616,6 +2904,7 @@ export class CloudConnectorService {
         writableField: resource.writableField,
         value: submitted.proposedValue,
         verifyFieldSchema: resource.verifyFieldSchema,
+        prevalidated: true,
         auth,
       })
 
@@ -3099,6 +3388,19 @@ export class CloudConnectorService {
       }
     }
 
+    const verifiedChecks: Array<{
+      readonly resourceId: string
+      readonly generation: number | null
+      readonly auditTaskId: string | null
+      readonly auditDeliveryKey: string | null
+      readonly taskContext: ConnectorTaskExecutionContext
+      readonly memberId: string
+      readonly recipientPersonKey: string
+      readonly expectedResourceFingerprint: string
+      readonly expectedIdentityKey: string
+      readonly expectedAuthFingerprint: string
+    }> = []
+
     for (const ref of refs) {
       const auditTaskId = params.taskId ?? ref.taskId
       const auditDeliveryKey = params.deliveryKey ?? ref.deliveryKey
@@ -3138,19 +3440,20 @@ export class CloudConnectorService {
         }
       }
 
+      const taskGrantCtx: ConnectorTaskExecutionContext = {
+        deliveryKey: auditDeliveryKey ?? '',
+        taskId: auditTaskId ?? '',
+        revisionId: params.revisionId,
+        generation: ref.generation ?? 0,
+        employeeId: params.employeeId,
+        projectCode: params.projectCode,
+        audience: params.audience,
+        memberId: ref.retrievedByMemberId,
+        personKey: ref.retrievedByPersonKey,
+      }
       // Check live revision and live connector capability grant (not masked by disablement).
       try {
-        this.assertLiveTaskConnectorGrant({
-          deliveryKey: auditDeliveryKey ?? '',
-          taskId: auditTaskId ?? '',
-          revisionId: params.revisionId,
-          generation: ref.generation ?? 0,
-          employeeId: params.employeeId,
-          projectCode: params.projectCode,
-          audience: params.audience,
-          memberId: ref.retrievedByMemberId,
-          personKey: ref.retrievedByPersonKey,
-        }, ref.resourceId, 'read_record')
+        this.assertLiveTaskConnectorGrant(taskGrantCtx, ref.resourceId, 'read_record')
       } catch (error) {
         const mapped = this.mapCredentialError(error)
         await this.appendAudit({
@@ -3171,6 +3474,8 @@ export class CloudConnectorService {
         })
         return { allowed: false, code: mapped.code, reason: mapped.message, checkedRefs: refs.length }
       }
+
+      const expectedResourceFingerprint = resourceReadBindingFingerprint(resource)
 
       for (const recipient of params.recipients) {
         let memberId = recipient.memberId
@@ -3222,6 +3527,7 @@ export class CloudConnectorService {
         }
 
         let auth: FeishuBaseProviderAuth
+        let expectedIdentityKey: string
         try {
           const verified = this.resolveVerifiedMemberFeishuIdentity(
             memberId,
@@ -3229,6 +3535,7 @@ export class CloudConnectorService {
             resource.feishuAppId,
             resource.feishuTenantKey,
           )
+          expectedIdentityKey = `${verified.openId}\0${verified.personKey}`
           auth = await this.resolveProviderAuth({
             resource,
             memberId: verified.memberId,
@@ -3292,26 +3599,76 @@ export class CloudConnectorService {
             checkedRefs: refs.length,
           }
         }
+        verifiedChecks.push({
+          resourceId: ref.resourceId,
+          generation: ref.generation,
+          auditTaskId,
+          auditDeliveryKey,
+          taskContext: taskGrantCtx,
+          memberId,
+          recipientPersonKey: recipient.personKey,
+          expectedResourceFingerprint,
+          expectedIdentityKey,
+          expectedAuthFingerprint: providerAuthFingerprint(auth),
+        })
       }
     }
 
-    await this.appendAudit({
-      projectCode: params.projectCode,
-      resourceId: first.resourceId,
-      employeeId: params.employeeId,
-      revisionId: params.revisionId,
-      generation: first.generation,
-      taskId: params.taskId ?? first.taskId,
-      deliveryKey: params.deliveryKey ?? first.deliveryKey,
-      writeId: null,
-      actorMemberId: firstRecipient.memberId,
-      actorPersonKey: firstRecipient.personKey,
-      operation: 'delivery_recheck',
-      audience: params.audience,
-      outcome: 'allowed',
-      reasonCode: null,
+    return this.withStoreLock(async () => {
+      for (const check of verifiedChecks) {
+        try {
+          await this.reverifyLiveReadAccessLocked({
+            resourceId: check.resourceId,
+            expectedResourceFingerprint: check.expectedResourceFingerprint,
+            memberId: check.memberId,
+            expectedIdentityKey: check.expectedIdentityKey,
+            expectedAuthFingerprint: check.expectedAuthFingerprint,
+            taskContext: check.taskContext,
+          })
+        } catch (error) {
+          const mapped = this.mapCredentialError(error)
+          await this.appendAuditLocked({
+            projectCode: params.projectCode,
+            resourceId: check.resourceId,
+            employeeId: params.employeeId,
+            revisionId: params.revisionId,
+            generation: check.generation,
+            taskId: check.auditTaskId,
+            deliveryKey: check.auditDeliveryKey,
+            writeId: null,
+            actorMemberId: check.memberId,
+            actorPersonKey: check.recipientPersonKey,
+            operation: 'delivery_recheck',
+            audience: params.audience,
+            outcome: 'suppressed',
+            reasonCode: mapped.code,
+          })
+          return {
+            allowed: false as const,
+            code: mapped.code,
+            reason: mapped.message,
+            checkedRefs: refs.length,
+          }
+        }
+      }
+      await this.appendAuditLocked({
+        projectCode: params.projectCode,
+        resourceId: first.resourceId,
+        employeeId: params.employeeId,
+        revisionId: params.revisionId,
+        generation: first.generation,
+        taskId: params.taskId ?? first.taskId,
+        deliveryKey: params.deliveryKey ?? first.deliveryKey,
+        writeId: null,
+        actorMemberId: firstRecipient.memberId,
+        actorPersonKey: firstRecipient.personKey,
+        operation: 'delivery_recheck',
+        audience: params.audience,
+        outcome: 'allowed',
+        reasonCode: null,
+      })
+      return { allowed: true as const, checkedRefs: refs.length }
     })
-    return { allowed: true, checkedRefs: refs.length }
   }
 
   /**

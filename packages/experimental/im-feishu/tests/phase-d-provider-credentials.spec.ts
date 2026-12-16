@@ -565,6 +565,31 @@ describe('Phase D FeishuBaseProvider exhaustive coverage', () => {
     })
     expect(tooLong).toMatchObject({ kind: 'failed', code: 'VALUE_TOO_LONG' })
 
+    // validateUpdatePreconditions runs read-only checks cleanly, and prevalidated: true skips
+    // redundant GETs so updateRecord transmits strictly the single PUT request.
+    const preOk = await makeProvider(async (url) => {
+      if (url.includes('/user_info')) return okUserInfo()
+      return okFields()
+    }).validateUpdatePreconditions({
+      appToken: 'app1', tableId: 'tbl1', recordId: 'rec1', writableField: WRITABLE_FIELD, value: 'OK', auth: DELEGATED_AUTH,
+    })
+    expect(preOk).toEqual({ ok: true })
+    const prevalidatedMethods: string[] = []
+    const prevalidatedPut = await makeProvider(async (_url, init) => {
+      prevalidatedMethods.push(init?.method ?? 'GET')
+      return jsonResponse({ code: 0, data: { record: { record_id: 'rec1', fields: { '验收标记': 'OK' } } } }, 200)
+    }).updateRecord({
+      appToken: 'app1',
+      tableId: 'tbl1',
+      recordId: 'rec1',
+      writableField: WRITABLE_FIELD,
+      value: 'OK',
+      prevalidated: true,
+      auth: DELEGATED_AUTH,
+    })
+    expect(prevalidatedPut).toMatchObject({ kind: 'settled', recordId: 'rec1', returnedValue: 'OK' })
+    expect(prevalidatedMethods).toEqual(['PUT'])
+
     const idFailUpdate = await makeProvider(async () => jsonResponse({}, 401)).updateRecord({
       appToken: 'app1', tableId: 'tbl1', recordId: 'rec1', writableField: WRITABLE_FIELD, value: 'OK', auth: DELEGATED_AUTH,
     })
