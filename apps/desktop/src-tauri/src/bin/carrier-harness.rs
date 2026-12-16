@@ -108,8 +108,19 @@ fn dispatch(
     shell: &Arc<Mutex<DesktopShell>>,
     broker: &Arc<AdminBroker>,
     out: &Arc<Mutex<std::io::Stdout>>,
-    request: HarnessRequest,
+    mut request: HarnessRequest,
 ) -> Result<(), String> {
+    // Tauri wraps typed broker arguments in `args`; direct harness callers pass them flat.
+    if request.cmd.starts_with("admin_broker_") {
+        let tauri_args = request
+            .args
+            .as_object_mut()
+            .filter(|args| args.len() == 1)
+            .and_then(|args| args.remove("args"));
+        if let Some(args) = tauri_args {
+            request.args = args;
+        }
+    }
     match request.cmd.as_str() {
         "admin_broker_isolation_status" => {
             return reply_ok(
