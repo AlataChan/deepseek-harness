@@ -1093,6 +1093,7 @@ await writeFile('/var/tmp/phase-d-stage-state.json', JSON.stringify({
   adminSessionToken,
   adminDeviceToken,
   aliceDeviceToken: aliceDone.deviceToken,
+  aliceDeviceId: aliceDone.device.deviceId,
   adminDeviceId: done.device.deviceId,
   adminPrivateKeyPem: adminKeys.privateKeyPem,
   uncertainWriteId: prep2.write.writeId,
@@ -1295,7 +1296,7 @@ const HOLD_GET_ENTERED = '/var/lib/dsh-im/a/state/mock-feishu-base-hold-get-ente
 const HOLD_FIELDS = '/var/lib/dsh-im/a/state/mock-feishu-base-hold-fields.txt';
 const HOLD_FIELDS_ENTERED = '/var/lib/dsh-im/a/state/mock-feishu-base-hold-fields-entered.txt';
 const RES_ID = 'feishu-base-inst-01';
-const reEnrollResource = async () => {
+const reEnrollResource = async (maxLength = 256) => {
   await client.enrollConnectorResource(st.adminSessionToken, {
     resourceId: RES_ID,
     label: 'Octopus Phase D 验收',
@@ -1309,7 +1310,7 @@ const reEnrollResource = async () => {
       { fieldId: 'fld_inst_key', fieldName: '记录编号' },
       { fieldId: 'fld_inst_marker', fieldName: '验收标记' },
     ],
-    writableField: { fieldId: 'fld_inst_marker', fieldName: '验收标记', fieldType: 'text', maxLength: 256 },
+    writableField: { fieldId: 'fld_inst_marker', fieldName: '验收标记', fieldType: 'text', maxLength },
     authMode: 'delegated_user_token',
     readEnabled: true,
     writeEnabled: true,
@@ -1399,6 +1400,71 @@ if (
   }));
 }
 
+// 3c. Installed D-Auth-2 proof: tightening writableField.maxLength mid-GET-/fields blocks PUT with 409 BINDING_MISMATCH!
+await reEnrollResource(256);
+await unlink(HOLD_FIELDS_ENTERED).catch(() => undefined);
+await writeFile(HOLD_FIELDS, 'hold', { mode: 0o644 });
+const midMaxLenPromise = client.executeConnectorWriteWithDevice(st.aliceDeviceToken, {
+  writeId: prepToctou.write.writeId,
+  expectedBindingDigest: prepToctou.write.bindingDigest,
+}).then(() => ({ ok: true }), err => ({ ok: false, code: err?.code, statusCode: err?.statusCode }));
+await waitFor(
+  async () => readFile(HOLD_FIELDS_ENTERED, 'utf8').then(() => true, () => false),
+  'mock GET /fields hold entered for maxLength',
+);
+await reEnrollResource(5);
+await unlink(HOLD_FIELDS).catch(() => undefined);
+await unlink(HOLD_FIELDS_ENTERED).catch(() => undefined);
+const midMaxLenResult = await midMaxLenPromise;
+const putsAfterMaxLen = JSON.parse(await readFile(BASE_STATE, 'utf8')).putCalls;
+if (midMaxLenResult.ok || midMaxLenResult.code !== 'BINDING_MISMATCH' || putsAfterMaxLen !== putsAfterToctou) {
+  throw new Error('Installed D-Auth-2 maxLength tightening failed: ' + JSON.stringify({
+    midMaxLenResult,
+    putsAfterToctou,
+    putsAfterMaxLen,
+  }));
+}
+
+// 3d. Installed D-Auth-1 proof: revoking calling device 1-of-2 (aliceDeviceId, while CLI device remains active)
+//     mid-GET on preview rejects 401 UNAUTHORIZED_MEMBER with zero projected fields, while CLI device still previews!
+await reEnrollResource(256);
+await unlink(HOLD_GET_ENTERED).catch(() => undefined);
+await writeFile(HOLD_GET, 'hold', { mode: 0o644 });
+const midDevRevPromise = client.previewConnectorResourceWithDevice(st.aliceDeviceToken, RES_ID)
+  .then(() => ({ ok: true }), err => ({ ok: false, code: err?.code, statusCode: err?.statusCode }));
+await waitFor(
+  async () => readFile(HOLD_GET_ENTERED, 'utf8').then(() => true, () => false),
+  'mock GET hold entered for device revoke',
+);
+await client.revokeDeviceAsAdmin(st.adminSessionToken, st.aliceDeviceId, 'installed 1-of-2 device revoke');
+await unlink(HOLD_GET).catch(() => undefined);
+await unlink(HOLD_GET_ENTERED).catch(() => undefined);
+const midDevRevResult = await midDevRevPromise;
+if (midDevRevResult.ok || midDevRevResult.code !== 'UNAUTHORIZED_MEMBER' || midDevRevResult.statusCode !== 401) {
+  throw new Error('Installed D-Auth-1 1-of-2 calling device revocation failed: ' + JSON.stringify(midDevRevResult));
+}
+const cliPreviewAfterDev1Revoke = JSON.parse((await execFile(
+  '/opt/octopus/current/bin/node',
+  [
+    '/opt/octopus/current/node_modules/@deepseek-ai/dsh/lib/bin.js',
+    '--profile', 'octopus-cloud-cli',
+    'connector-preview', '--resource-id', RES_ID,
+  ],
+  {
+    env: {
+      ...process.env,
+      TMPDIR: '/var/tmp',
+      DSH_HOME: '/opt/octopus/current/examples',
+      DSH_CLOUD_CLI_STATE_DIR: st.cliStateDir,
+      DSH_TELEMETRY_DISABLED: '1',
+    },
+    timeout: 30000,
+  },
+)).stdout);
+if (!cliPreviewAfterDev1Revoke.ok || cliPreviewAfterDev1Revoke.preview?.recordId !== 'rec_inst_phase_d_d001') {
+  throw new Error('Unaffected 2nd CLI device preview failed after dev1 revoke: ' + JSON.stringify(cliPreviewAfterDev1Revoke));
+}
+
 // 4. Secret hygiene scan: zero delegated token or unprojected sensitive text in SQLite DB or session logs!
 const sqliteBytes = await readFile('/var/lib/dsh-im/a/state/tenant-runtime.sqlite');
 if (sqliteBytes.includes(Buffer.from(ALICE_TOKEN, 'utf8'))) {
@@ -1430,7 +1496,9 @@ console.log(JSON.stringify({
   deliverySuppressedOn403And503ThenDeliveredOnRestore: true,
   installedMidReadRevocationDenied: true,
   installedMidFieldsWriteRevocationZeroPuts: true,
-  totalProviderPuts: putsAfterToctou,
+  installedDAuth1DeviceRevoke1Of2DeniedAndCliDev2Ok: true,
+  installedDAuth2MaxLengthTighteningZeroPuts: true,
+  totalProviderPuts: putsAfterMaxLen,
   scannedSessionLogs: sessionLogs.length,
   secretHygieneClean: true,
 }));

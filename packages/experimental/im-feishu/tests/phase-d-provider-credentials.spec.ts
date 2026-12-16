@@ -565,8 +565,28 @@ describe('Phase D FeishuBaseProvider exhaustive coverage', () => {
     })
     expect(tooLong).toMatchObject({ kind: 'failed', code: 'VALUE_TOO_LONG' })
 
-    // validateUpdatePreconditions runs read-only checks cleanly, and prevalidated: true skips
-    // redundant GETs so updateRecord transmits strictly the single PUT request.
+    // validateUpdatePreconditions runs read-only checks cleanly (including length limit), and
+    // prevalidated: true skips redundant GETs while still enforcing maxLength unconditionally.
+    const preTooLong = await makeProvider(async () => okUserInfo()).validateUpdatePreconditions({
+      appToken: 'app1', tableId: 'tbl1', recordId: 'rec1', writableField: WRITABLE_FIELD, value: 'x'.repeat(40), auth: DELEGATED_AUTH,
+    })
+    expect(preTooLong).toMatchObject({ kind: 'failed', code: 'VALUE_TOO_LONG' })
+    const prevalidatedTooLongCalls: string[] = []
+    const prevalidatedTooLong = await makeProvider(async (_url, init) => {
+      prevalidatedTooLongCalls.push(init?.method ?? 'GET')
+      return okUserInfo()
+    }).updateRecord({
+      appToken: 'app1',
+      tableId: 'tbl1',
+      recordId: 'rec1',
+      writableField: WRITABLE_FIELD,
+      value: 'x'.repeat(40),
+      prevalidated: true,
+      auth: DELEGATED_AUTH,
+    })
+    expect(prevalidatedTooLong).toMatchObject({ kind: 'failed', code: 'VALUE_TOO_LONG' })
+    expect(prevalidatedTooLongCalls).toHaveLength(0)
+
     const preOk = await makeProvider(async (url) => {
       if (url.includes('/user_info')) return okUserInfo()
       return okFields()

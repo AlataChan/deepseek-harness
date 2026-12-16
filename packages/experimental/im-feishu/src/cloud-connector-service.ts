@@ -648,6 +648,34 @@ function resourceWriteBindingFingerprint(resource: CloudConnectorResourceRecord)
   })
 }
 
+function resourceWriteTargetFingerprint(resource: CloudConnectorResourceRecord): string {
+  return JSON.stringify({
+    projectCode: resource.projectCode,
+    feishuAppId: resource.feishuAppId,
+    feishuTenantKey: resource.feishuTenantKey,
+    appToken: resource.appToken,
+    tableId: resource.tableId,
+    recordId: resource.recordId,
+    fieldId: resource.writableField.fieldId,
+    fieldName: resource.writableField.fieldName,
+    fieldType: resource.writableField.fieldType,
+  })
+}
+
+function writeRecordTargetFingerprint(record: CloudConnectorWriteRecord): string {
+  return JSON.stringify({
+    projectCode: record.projectCode,
+    feishuAppId: record.feishuAppId,
+    feishuTenantKey: record.feishuTenantKey,
+    appToken: record.appToken,
+    tableId: record.tableId,
+    recordId: record.recordId,
+    fieldId: record.fieldId,
+    fieldName: record.fieldName,
+    fieldType: 'text',
+  })
+}
+
 function providerAuthFingerprint(auth: FeishuBaseProviderAuth): string {
   return sha256Hex(JSON.stringify(auth))
 }
@@ -1641,10 +1669,48 @@ export class CloudConnectorService {
     }
   }
 
+  private verifyActiveBoundDeviceLocked(
+    deviceId: string,
+    expectedMemberId: string,
+    contextLabel: string,
+    statusCode: 401 | 403,
+  ): { readonly deviceId: string; readonly publicKeyPem: string } {
+    try {
+      const live = this.deploymentStore.authenticateActiveDeviceForProof(deviceId)
+      if (live.device.memberId !== expectedMemberId) {
+        throw new Error('Device member mismatch')
+      }
+      return { deviceId: live.device.deviceId, publicKeyPem: live.publicKeyPem }
+    } catch {
+      throw new CloudConnectorError(statusCode, 'UNAUTHORIZED_MEMBER', `${contextLabel} device has been revoked or no longer matches member`)
+    }
+  }
+
+  private assertResourceMatchesWriteBindingLocked(
+    resource: CloudConnectorResourceRecord,
+    record: CloudConnectorWriteRecord,
+  ): void {
+    if (resourceWriteTargetFingerprint(resource) !== writeRecordTargetFingerprint(record)) {
+      throw new CloudConnectorError(
+        409,
+        'BINDING_MISMATCH',
+        'Enrolled resource project, target, or writable field changed after write preparation',
+      )
+    }
+    if (record.proposedValue.length > resource.writableField.maxLength) {
+      throw new CloudConnectorError(
+        409,
+        'BINDING_MISMATCH',
+        `Proposed write value exceeds current configured maximum length of ${resource.writableField.maxLength} characters`,
+      )
+    }
+  }
+
   private async reverifyLiveReadAccessLocked(params: {
     readonly resourceId: string
     readonly expectedResourceFingerprint: string
     readonly memberId: string
+    readonly actorDeviceId?: string | undefined
     readonly expectedIdentityKey: string
     readonly expectedAuthFingerprint: string
     readonly taskContext?: ConnectorTaskExecutionContext | undefined
@@ -1670,6 +1736,9 @@ export class CloudConnectorService {
       liveResource.feishuAppId,
       liveResource.feishuTenantKey,
     )
+    if (params.actorDeviceId !== undefined) {
+      this.verifyActiveBoundDeviceLocked(params.actorDeviceId, liveVerified.memberId, 'Calling', 401)
+    }
     if (`${liveVerified.openId}\0${liveVerified.personKey}` !== params.expectedIdentityKey) {
       throw new CloudConnectorError(403, 'UNAUTHORIZED_MEMBER', 'Authenticated member Feishu binding changed during read')
     }
@@ -1691,16 +1760,18 @@ export class CloudConnectorService {
 
   /**
    * Execute the named Feishu Base Get Record operation with strict field projection.
-   * Enforces live resource, member, Feishu identity, delegated/gateway permission, and optional
-   * task-level manifest/disablement grants both before provider I/O and again under store lock
-   * before persisting a typed record reference or returning any projected value.
+   * Enforces live resource, member, calling device (when device-authenticated), Feishu identity,
+   * delegated/gateway permission, and optional task-level manifest/disablement grants both before
+   * provider I/O and again under store lock before persisting a typed record reference or
+   * returning any projected value.
    *
-   * @param params - Resource ID, authenticated caller member ID, optional task context, and acceptance check.
+   * @param params - Resource ID, caller member ID, optional calling device ID, task context, and acceptance check.
    * @returns Projected read fields and structured typed record reference (zero excess fields).
    */
   async readConfiguredRecord(params: {
     readonly resourceId: string
     readonly memberId: string
+    readonly actorDeviceId?: string | undefined
     readonly taskContext?: ConnectorTaskExecutionContext | undefined
     readonly assertBeforeAccept?: (() => void) | undefined
   }): Promise<{
@@ -1741,6 +1812,9 @@ export class CloudConnectorService {
       resource.feishuAppId,
       resource.feishuTenantKey,
     )
+    if (params.actorDeviceId !== undefined) {
+      this.verifyActiveBoundDeviceLocked(params.actorDeviceId, verified.memberId, 'Calling', 401)
+    }
     if (params.taskContext !== undefined && params.taskContext.personKey !== verified.personKey) {
       throw new CloudConnectorError(403, 'UNAUTHORIZED_MEMBER', 'Authenticated task actor does not match verified member Feishu identity')
     }
@@ -1791,6 +1865,7 @@ export class CloudConnectorService {
           resourceId: resource.resourceId,
           expectedResourceFingerprint: initialResourceFingerprint,
           memberId: params.memberId,
+          actorDeviceId: params.actorDeviceId,
           expectedIdentityKey: initialIdentityKey,
           expectedAuthFingerprint: initialAuthFingerprint,
           taskContext: params.taskContext,
@@ -1874,6 +1949,7 @@ export class CloudConnectorService {
   async prepareWrite(params: {
     readonly resourceId: string
     readonly memberId: string
+    readonly actorDeviceId?: string | undefined
     readonly proposedValue: string
     readonly reason?: string | null | undefined
     readonly clientRequestId?: string | undefined
@@ -1912,6 +1988,7 @@ export class CloudConnectorService {
     params: {
       readonly resourceId: string
       readonly memberId: string
+      readonly actorDeviceId?: string | undefined
       readonly proposedValue: string
       readonly reason?: string | null | undefined
       readonly clientRequestId?: string | undefined
@@ -1949,6 +2026,9 @@ export class CloudConnectorService {
       resource.feishuAppId,
       resource.feishuTenantKey,
     )
+    if (params.actorDeviceId !== undefined) {
+      this.verifyActiveBoundDeviceLocked(params.actorDeviceId, verified.memberId, 'Calling', 401)
+    }
     if (params.taskContext !== undefined && params.taskContext.personKey !== verified.personKey) {
       throw new CloudConnectorError(403, 'UNAUTHORIZED_MEMBER', 'Authenticated task actor does not match verified member Feishu identity')
     }
@@ -2088,6 +2168,9 @@ export class CloudConnectorService {
         liveResource.feishuAppId,
         liveResource.feishuTenantKey,
       )
+      if (params.actorDeviceId !== undefined) {
+        this.verifyActiveBoundDeviceLocked(params.actorDeviceId, liveVerified.memberId, 'Calling', 401)
+      }
       if (`${liveVerified.openId}\0${liveVerified.personKey}` !== initialIdentityKey) {
         throw new CloudConnectorError(403, 'UNAUTHORIZED_MEMBER', 'Authenticated member Feishu binding changed during write preparation')
       }
@@ -2232,6 +2315,7 @@ export class CloudConnectorService {
         record.feishuAppId,
         record.feishuTenantKey,
       )
+      this.verifyActiveBoundDeviceLocked(params.deviceId, verified.memberId, 'Calling', 401)
       if (params.action === 'reconcile') {
         if (record.state !== 'uncertain') {
           throw new CloudConnectorError(409, 'INVALID_STATE_TRANSITION', `Cannot reconcile write in state '${record.state}'`)
@@ -2253,6 +2337,7 @@ export class CloudConnectorService {
         if (resource.status !== 'active' || !resource.writeEnabled) {
           throw new CloudConnectorError(403, 'RESOURCE_REVOKED', `Connector resource '${resource.resourceId}' is no longer writable`)
         }
+        this.assertResourceMatchesWriteBindingLocked(resource, record)
         if (!resource.allowedApproverMemberIds.includes(verified.memberId)) {
           throw new CloudConnectorError(403, 'NOT_DESIGNATED_APPROVER', `Member '${verified.memberId}' is not a designated approver for resource '${resource.resourceId}'`)
         }
@@ -2325,18 +2410,12 @@ export class CloudConnectorService {
     ) {
       throw new CloudConnectorError(409, 'BINDING_MISMATCH', 'Action proof does not match write, action, device, or immutable bindingDigest')
     }
-    let liveDeviceId: string
-    let livePublicKeyPem: string
-    try {
-      const live = this.deploymentStore.authenticateActiveDeviceForProof(challenge.deviceId)
-      if (live.device.memberId !== challenge.memberId) {
-        throw new Error('Device member mismatch')
-      }
-      liveDeviceId = live.device.deviceId
-      livePublicKeyPem = live.publicKeyPem
-    } catch {
-      throw new CloudConnectorError(403, 'UNAUTHORIZED_MEMBER', 'Approving device has been revoked or no longer matches member')
-    }
+    const { deviceId: liveDeviceId, publicKeyPem: livePublicKeyPem } = this.verifyActiveBoundDeviceLocked(
+      challenge.deviceId,
+      challenge.memberId,
+      'Approving',
+      403,
+    )
     const signatureValid = verifyDeviceKeySignature(
       livePublicKeyPem,
       challenge.canonicalMessage,
@@ -2406,6 +2485,7 @@ export class CloudConnectorService {
       if (!resource.writeEnabled) {
         throw new CloudConnectorError(403, 'WRITE_NOT_ENABLED', `Write operation is disabled on resource '${resource.resourceId}'`)
       }
+      this.assertResourceMatchesWriteBindingLocked(resource, record)
       if (!resource.allowedApproverMemberIds.includes(proof.memberId)) {
         throw new CloudConnectorError(403, 'NOT_DESIGNATED_APPROVER', `Member '${proof.memberId}' is not a designated approver for resource '${resource.resourceId}'`)
       }
@@ -2415,13 +2495,16 @@ export class CloudConnectorService {
         record.feishuAppId,
         record.feishuTenantKey,
       )
-      // Verify requester and optional task revision/capability grants are still live.
-      this.resolveVerifiedMemberFeishuIdentity(
+      // Verify requester identity and optional task revision/capability grants are still live and unchanged.
+      const requesterIdentity = this.resolveVerifiedMemberFeishuIdentity(
         record.requesterMemberId,
         record.projectCode,
         record.feishuAppId,
         record.feishuTenantKey,
       )
+      if (`${requesterIdentity.openId}\0${requesterIdentity.personKey}` !== `${record.requesterFeishuOpenId}\0${record.requesterPersonKey}`) {
+        throw new CloudConnectorError(403, 'UNAUTHORIZED_MEMBER', 'Requester Feishu binding changed or no longer matches prepared write actor')
+      }
       if (
         record.taskId !== null
         && record.revisionId !== null
@@ -2538,33 +2621,32 @@ export class CloudConnectorService {
     if (!resource.writeEnabled) {
       throw new CloudConnectorError(403, 'WRITE_NOT_ENABLED', `Write operation was disabled on resource '${resource.resourceId}'`)
     }
-    if (
-      resource.feishuAppId !== record.feishuAppId
-      || resource.feishuTenantKey !== record.feishuTenantKey
-      || resource.appToken !== record.appToken
-      || resource.tableId !== record.tableId
-      || resource.recordId !== record.recordId
-      || resource.writableField.fieldId !== record.fieldId
-      || resource.writableField.fieldName !== record.fieldName
-    ) {
-      throw new CloudConnectorError(409, 'BINDING_MISMATCH', 'Enrolled resource target or writable field changed after approval')
-    }
+    this.assertResourceMatchesWriteBindingLocked(resource, record)
     if (record.approval === null || !resource.allowedApproverMemberIds.includes(record.approval.approvedByMemberId)) {
       throw new CloudConnectorError(403, 'NOT_DESIGNATED_APPROVER', 'Approving member is no longer a designated approver for this resource')
     }
-    this.resolveVerifiedMemberFeishuIdentity(
+    this.verifyActiveBoundDeviceLocked(
+      record.approval.approvedByDeviceId,
+      record.approval.approvedByMemberId,
+      'Approving',
+      403,
+    )
+    const approverIdentity = this.resolveVerifiedMemberFeishuIdentity(
       record.approval.approvedByMemberId,
       record.projectCode,
       record.feishuAppId,
       record.feishuTenantKey,
     )
+    if (approverIdentity.personKey !== record.approval.approvedByPersonKey) {
+      throw new CloudConnectorError(403, 'UNAUTHORIZED_MEMBER', 'Approver Feishu binding changed or no longer matches approved write')
+    }
     const requesterIdentity = this.resolveVerifiedMemberFeishuIdentity(
       record.requesterMemberId,
       record.projectCode,
       record.feishuAppId,
       record.feishuTenantKey,
     )
-    if (requesterIdentity.personKey !== record.requesterPersonKey || requesterIdentity.openId !== record.requesterFeishuOpenId) {
+    if (`${requesterIdentity.openId}\0${requesterIdentity.personKey}` !== `${record.requesterFeishuOpenId}\0${record.requesterPersonKey}`) {
       throw new CloudConnectorError(403, 'UNAUTHORIZED_MEMBER', 'Requester Feishu binding changed or no longer matches approved write actor')
     }
     if (
@@ -2593,6 +2675,7 @@ export class CloudConnectorService {
     record: CloudConnectorWriteRecord,
     actorMemberId: string,
     expectedBindingDigest?: string,
+    actorDeviceId?: string,
   ): void {
     if (expectedBindingDigest !== undefined && record.bindingDigest !== expectedBindingDigest) {
       throw new CloudConnectorError(409, 'BINDING_MISMATCH', 'Execution bindingDigest does not match approved write intent')
@@ -2600,6 +2683,12 @@ export class CloudConnectorService {
     const activeCaller = this.deploymentStore.listActiveOrgMembers().find(m => m.memberId === actorMemberId)
     if (activeCaller === undefined || !activeCaller.authorizedProjects.includes(record.projectCode)) {
       throw new CloudConnectorError(403, 'UNAUTHORIZED_MEMBER', `Member '${actorMemberId}' is not authorized for project '${record.projectCode}'`)
+    }
+    if (this.deploymentStore.hasAllDevicesRevoked(activeCaller.memberId)) {
+      throw new CloudConnectorError(403, 'UNAUTHORIZED_MEMBER', `All devices for member '${actorMemberId}' have been revoked`)
+    }
+    if (actorDeviceId !== undefined) {
+      this.verifyActiveBoundDeviceLocked(actorDeviceId, activeCaller.memberId, 'Executing', 401)
     }
     const isRequester = actorMemberId === record.requesterMemberId
     const isApprover = record.approval?.approvedByMemberId === actorMemberId
@@ -2674,16 +2763,22 @@ export class CloudConnectorService {
   async executeWrite(params: {
     readonly writeId: string
     readonly actorMemberId: string
+    readonly actorDeviceId?: string | undefined
     readonly expectedBindingDigest?: string | undefined
   }): Promise<{
     readonly record: CloudConnectorWriteRecord
     readonly idempotentReplay: boolean
   }> {
     return this.withWriteLock(params.writeId, async () => {
-      // Phase 1: Validate caller, idempotency, immutable bindings, and live grants under store lock.
+      // Phase 1: Validate caller, device, idempotency, immutable bindings, and live grants under store lock.
       const precheck = await this.withStoreLock(async () => {
         const record = await this.loadWriteAndRefreshExpiryLocked(params.writeId)
-        this.assertWriteExecutionCallerLocked(record, params.actorMemberId, params.expectedBindingDigest)
+        this.assertWriteExecutionCallerLocked(
+          record,
+          params.actorMemberId,
+          params.expectedBindingDigest,
+          params.actorDeviceId,
+        )
 
         if (record.state === 'settled' || record.state === 'uncertain') {
           return { kind: 'replay' as const, record }
@@ -2784,7 +2879,12 @@ export class CloudConnectorService {
           readonly personKey: string
         }
         try {
-          this.assertWriteExecutionCallerLocked(latest, params.actorMemberId, params.expectedBindingDigest)
+          this.assertWriteExecutionCallerLocked(
+            latest,
+            params.actorMemberId,
+            params.expectedBindingDigest,
+            params.actorDeviceId,
+          )
           this.assertImmutableWriteBindingLocked(latest, latest.approval)
           const authority = this.verifyLiveWriteDispatchAuthorityLocked(latest)
           resource = authority.resource
@@ -3086,6 +3186,13 @@ export class CloudConnectorService {
         if (resource === undefined || resource.status !== 'active' || !resource.writeEnabled) {
           throw new CloudConnectorError(403, 'RECONCILE_RETRY_DENIED', 'Resource is no longer active/writable; cannot reopen for retry')
         }
+        this.assertResourceMatchesWriteBindingLocked(resource, record)
+        this.verifyActiveBoundDeviceLocked(
+          record.approval.approvedByDeviceId,
+          record.approval.approvedByMemberId,
+          'Approving',
+          403,
+        )
         nextState = 'approved'
         reconciledRetryCount += 1
       }

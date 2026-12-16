@@ -1037,6 +1037,16 @@ export class FeishuBaseProvider {
    * @returns Confirmed settlement, definitive pre-mutation failure, or durable uncertain state.
    */
   async updateRecord(request: FeishuBaseUpdateRecordRequest): Promise<FeishuBaseUpdateRecordResult> {
+    if (request.value.length > request.writableField.maxLength) {
+      return {
+        kind: 'failed',
+        code: 'VALUE_TOO_LONG',
+        feishuCode: null,
+        httpStatus: null,
+        message: `Value exceeds configured maximum length of ${request.writableField.maxLength} characters`,
+        providerRequestId: null,
+      }
+    }
     if (request.auth.mode === 'caller_scoped_gateway') {
       const pre = await this.validateUpdatePreconditions(request)
       if (!('ok' in pre)) {

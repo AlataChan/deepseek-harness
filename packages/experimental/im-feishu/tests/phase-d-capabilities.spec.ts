@@ -478,10 +478,12 @@ async function createPhaseDTestHarness(options?: {
       previewResource: (dev, resourceId) => services.connectorService.readConfiguredRecord({
         resourceId,
         memberId: dev.memberId,
+        actorDeviceId: dev.deviceId,
       }),
       prepareWrite: (dev, input) => services.connectorService.prepareWrite({
         resourceId: input.resourceId,
         memberId: dev.memberId,
+        actorDeviceId: dev.deviceId,
         proposedValue: input.proposedValue,
         reason: input.reason,
         clientRequestId: input.clientRequestId,
@@ -512,6 +514,7 @@ async function createPhaseDTestHarness(options?: {
       executeWrite: (dev, input) => services.connectorService.executeWrite({
         writeId: input.writeId,
         actorMemberId: dev.memberId,
+        actorDeviceId: dev.deviceId,
         expectedBindingDigest: input.expectedBindingDigest,
       }),
       reconcileWrite: (_dev, input) => services.connectorService.reconcileWrite(input),

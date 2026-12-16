@@ -531,6 +531,7 @@ async function createCovHarness(opts?: {
     carol,
     daveNoProj,
     eveNoFeishu,
+    enrollMember,
     baseResourceInput,
     publishEmployee,
     getNow: () => nowMs,
@@ -1987,5 +1988,166 @@ describe('CloudConnectorService full branch coverage', () => {
       expectedBindingDigest: wPostSub.bindingDigest, actionProof: mkProof(h2.aliceDeviceId, h2.aliceKeys.privateKeyPem, recCh2),
     })
     expect(recDone2.state).toBe('cancelled')
+
+    // 6. D-Auth-1 & D-Auth-2 service boundaries:
+    //    - Calling device revocation on readConfiguredRecord / prepareWrite / executeWrite / issueActionChallenge
+    //    - Admin with all devices revoked executing without actorDeviceId (non-device internal entry path)
+    //    - Approving device revocation + approver/requester Feishu identity drift at decideWrite
+    //    - projectCode drift & writableField.maxLength tightening across challenge/decide/execute/reconcile
+    const h3 = await createCovHarness()
+    await h3.svc.enrollResource(h3.baseResourceInput('res-cov-1', { allowedApproverMemberIds: ['mem-alice'] }), 'mem-alice')
+    await h3.svc.bindDelegatedUserCredential({
+      resourceId: 'res-cov-1',
+      memberId: 'mem-bob',
+      feishuOpenId: BOB.value,
+      tokenType: 'user_access_token',
+      accessToken: BOB_TOKEN,
+      scopes: ['bitable:app:readonly', 'bitable:app'],
+      expiresAt: new Date(h3.getNow() + 60 * 60_000).toISOString(),
+    }, 'mem-alice')
+
+    // Enroll a 2nd active device for Bob so revoking bob.deviceId leaves Bob with an active 2nd device!
+    const bobDev2 = await h3.enrollMember('mem-bob', ['proj-cov'], BOB)
+    const bobDev1Id = h3.bob.deviceId
+
+    // Pre-I/O and post-I/O revoked calling device on readConfiguredRecord & prepareWrite (1-of-2 revoked)
+    h3.mock.state.onGet = async () => {
+      h3.mock.state.onGet = undefined
+      await h3.deploymentStore.revokeDeviceAsAdmin(h3.adminActor, bobDev1Id, 'revoke bob dev1 mid-read')
+    }
+    await expect(h3.svc.readConfiguredRecord({
+      resourceId: 'res-cov-1', memberId: 'mem-bob', actorDeviceId: bobDev1Id,
+    })).rejects.toMatchObject({ statusCode: 401, code: 'UNAUTHORIZED_MEMBER' })
+    await expect(h3.svc.readConfiguredRecord({
+      resourceId: 'res-cov-1', memberId: 'mem-bob', actorDeviceId: bobDev1Id,
+    })).rejects.toMatchObject({ statusCode: 401, code: 'UNAUTHORIZED_MEMBER' })
+    // Unaffected 2nd device still reads cleanly!
+    expect((await h3.svc.readConfiguredRecord({
+      resourceId: 'res-cov-1', memberId: 'mem-bob', actorDeviceId: bobDev2.deviceId,
+    })).recordId).toBe(BASE_RECORD_ID)
+
+    const bobDev3 = await h3.enrollMember('mem-bob', ['proj-cov'], BOB)
+    await expect(h3.svc.prepareWrite({
+      resourceId: 'res-cov-1', memberId: 'mem-bob', actorDeviceId: bobDev1Id, proposedValue: 'PRE-IO-REV-DEV',
+    })).rejects.toMatchObject({ statusCode: 401, code: 'UNAUTHORIZED_MEMBER' })
+    h3.mock.state.onGet = async () => {
+      h3.mock.state.onGet = undefined
+      await h3.deploymentStore.revokeDeviceAsAdmin(h3.adminActor, bobDev2.deviceId, 'revoke bob dev2 mid-prepare')
+    }
+    await expect(h3.svc.prepareWrite({
+      resourceId: 'res-cov-1', memberId: 'mem-bob', actorDeviceId: bobDev2.deviceId, proposedValue: 'POST-IO-REV-DEV',
+    })).rejects.toMatchObject({ statusCode: 401, code: 'UNAUTHORIZED_MEMBER' })
+
+    // Prepare with unaffected bobDev3; verify decideWrite rejects requester Feishu drift and maxLength/projectCode drift
+    const wDAuth = await h3.svc.prepareWrite({
+      resourceId: 'res-cov-1', memberId: 'mem-bob', actorDeviceId: bobDev3.deviceId, proposedValue: 'DAUTH-LONG-VALUE-1234',
+    })
+    const chDAuth = await h3.svc.issueActionChallenge({
+      writeId: wDAuth.writeId, action: 'approve', expectedBindingDigest: wDAuth.bindingDigest,
+      deviceId: h3.aliceDeviceId, memberId: 'mem-alice',
+    })
+    // Project drift blocks both issueActionChallenge and decideWrite
+    await h3.svc.enrollResource(h3.baseResourceInput('res-cov-1', { projectCode: 'proj-other' }), 'mem-alice')
+    await expect(h3.svc.issueActionChallenge({
+      writeId: wDAuth.writeId, action: 'approve', expectedBindingDigest: wDAuth.bindingDigest,
+      deviceId: h3.aliceDeviceId, memberId: 'mem-alice',
+    })).rejects.toMatchObject({ statusCode: 409, code: 'BINDING_MISMATCH' })
+    await expect(h3.svc.decideWrite({
+      writeId: wDAuth.writeId, decision: 'approve', expectedBindingDigest: wDAuth.bindingDigest,
+      actionProof: mkProof(h3.aliceDeviceId, h3.aliceKeys.privateKeyPem, chDAuth),
+    })).rejects.toMatchObject({ statusCode: 409, code: 'BINDING_MISMATCH' })
+
+    // maxLength tightening blocks decideWrite
+    await h3.svc.enrollResource(h3.baseResourceInput('res-cov-1', {
+      writableField: { fieldId: MARKER_FIELD_ID, fieldName: MARKER_FIELD_NAME, fieldType: 'text', maxLength: 5 },
+    }), 'mem-alice')
+    await expect(h3.svc.decideWrite({
+      writeId: wDAuth.writeId, decision: 'approve', expectedBindingDigest: wDAuth.bindingDigest,
+      actionProof: mkProof(h3.aliceDeviceId, h3.aliceKeys.privateKeyPem, chDAuth),
+    })).rejects.toMatchObject({ statusCode: 409, code: 'BINDING_MISMATCH' })
+    await h3.svc.enrollResource(h3.baseResourceInput('res-cov-1'), 'mem-alice')
+
+    // Requester Feishu identity drift blocks decideWrite
+    const wReqDrift = await h3.svc.prepareWrite({
+      resourceId: 'res-cov-1', memberId: 'mem-bob', proposedValue: 'REQ-DRIFT-VAL',
+    })
+    const chReqDrift = await h3.svc.issueActionChallenge({
+      writeId: wReqDrift.writeId, action: 'approve', expectedBindingDigest: wReqDrift.bindingDigest,
+      deviceId: h3.aliceDeviceId, memberId: 'mem-alice',
+    })
+    const writesTable3 = h3.connectorDomain.table('write_intents')
+    await writesTable3.put(wReqDrift.writeId, { ...wReqDrift, requesterFeishuOpenId: 'ou_bob_old_open' })
+    await expect(h3.svc.decideWrite({
+      writeId: wReqDrift.writeId, decision: 'approve', expectedBindingDigest: wReqDrift.bindingDigest,
+      actionProof: mkProof(h3.aliceDeviceId, h3.aliceKeys.privateKeyPem, chReqDrift),
+    })).rejects.toMatchObject({ statusCode: 403, code: 'UNAUTHORIZED_MEMBER' })
+
+    // Approve wDAuth cleanly; test D-Auth-2 mid-GET-/fields projectCode & maxLength drift -> 0 PUTs!
+    await h3.svc.decideWrite({
+      writeId: wDAuth.writeId, decision: 'approve', expectedBindingDigest: wDAuth.bindingDigest,
+      actionProof: mkProof(h3.aliceDeviceId, h3.aliceKeys.privateKeyPem, chDAuth),
+    })
+    h3.mock.state.putCalls = 0
+    h3.mock.state.onFields = async () => {
+      h3.mock.state.onFields = undefined
+      await h3.svc.enrollResource(h3.baseResourceInput('res-cov-1', { projectCode: 'proj-other' }), 'mem-alice')
+    }
+    await expect(h3.svc.executeWrite({
+      writeId: wDAuth.writeId, actorMemberId: 'mem-bob', actorDeviceId: bobDev3.deviceId,
+    })).rejects.toMatchObject({ statusCode: 409, code: 'BINDING_MISMATCH' })
+    expect(h3.mock.state.putCalls).toBe(0)
+
+    await h3.svc.enrollResource(h3.baseResourceInput('res-cov-1'), 'mem-alice')
+    h3.mock.state.onFields = async () => {
+      h3.mock.state.onFields = undefined
+      await h3.svc.enrollResource(h3.baseResourceInput('res-cov-1', {
+        writableField: { fieldId: MARKER_FIELD_ID, fieldName: MARKER_FIELD_NAME, fieldType: 'text', maxLength: 5 },
+      }), 'mem-alice')
+    }
+    await expect(h3.svc.executeWrite({
+      writeId: wDAuth.writeId, actorMemberId: 'mem-bob', actorDeviceId: bobDev3.deviceId,
+    })).rejects.toMatchObject({ statusCode: 409, code: 'BINDING_MISMATCH' })
+    expect(h3.mock.state.putCalls).toBe(0)
+
+    // Approver personKey mismatch after approval blocks executeWrite with 0 PUTs
+    await h3.svc.enrollResource(h3.baseResourceInput('res-cov-1'), 'mem-alice')
+    const storedApproved = writesTable3.get(wDAuth.writeId)!
+    await writesTable3.put(wDAuth.writeId, {
+      ...storedApproved,
+      approval: { ...storedApproved.approval!, approvedByPersonKey: 'feishu:cli_cov_app_01:tenant_cov_01:open_id:ou_other_appr' },
+    })
+    await expect(h3.svc.executeWrite({
+      writeId: wDAuth.writeId, actorMemberId: 'mem-bob', actorDeviceId: bobDev3.deviceId,
+    })).rejects.toMatchObject({ statusCode: 403, code: 'UNAUTHORIZED_MEMBER' })
+    expect(h3.mock.state.putCalls).toBe(0)
+    await writesTable3.put(wDAuth.writeId, storedApproved)
+
+    // Revoking executing admin's ALL devices blocks non-device executeWrite (no actorDeviceId) with 0 PUTs!
+    const aliceDev2 = await h3.enrollMember('mem-alice', ['proj-cov', 'proj-other'], ALICE)
+    await h3.deploymentStore.revokeDeviceAsAdmin(h3.adminActor, h3.aliceDeviceId, 'revoke alice dev1')
+    // Approving device (h3.aliceDeviceId) revoked even though aliceDev2 is active -> blocks executeWrite!
+    await expect(h3.svc.executeWrite({
+      writeId: wDAuth.writeId, actorMemberId: 'mem-bob', actorDeviceId: bobDev3.deviceId,
+    })).rejects.toMatchObject({ statusCode: 403, code: 'UNAUTHORIZED_MEMBER' })
+    expect(h3.mock.state.putCalls).toBe(0)
+
+    // Revoke aliceDev2 as well via aliceDev2 itself -> hasAllDevicesRevoked('mem-alice') === true
+    // -> blocks non-device executeWrite (no actorDeviceId) by admin!
+    await h3.deploymentStore.revokeOwnDevice({
+      tenantId: 'tenant-cov',
+      organizationName: 'Cov Org',
+      memberId: 'mem-alice',
+      displayName: 'Alice Admin',
+      role: 'admin',
+      deviceId: aliceDev2.deviceId,
+      deviceLabel: 'mem-alice-mac',
+      publicKeyFingerprint: aliceDev2.keys.publicKeyFingerprint,
+      authorizedProjects: ['proj-cov', 'proj-other'],
+      feishuPerson: ALICE,
+    }, aliceDev2.deviceId, 'revoke alice dev2')
+    await expect(h3.svc.executeWrite({
+      writeId: wDAuth.writeId, actorMemberId: 'mem-alice',
+    })).rejects.toMatchObject({ statusCode: 403, code: 'UNAUTHORIZED_MEMBER' })
+    expect(h3.mock.state.putCalls).toBe(0)
   })
 })

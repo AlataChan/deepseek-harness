@@ -272,8 +272,16 @@ async function createPhaseDDesktopFixture(options?: { manifestVersions?: readonl
           ...(filter.projectCode ? { projectCode: filter.projectCode } : {}),
           authorizedProjects: dev.authorizedProjects,
         })),
-        previewResource: (dev, resourceId) => connectorService.readConfiguredRecord({ resourceId, memberId: dev.memberId }),
-        prepareWrite: (dev, input) => connectorService.prepareWrite({ ...input, memberId: dev.memberId }),
+        previewResource: (dev, resourceId) => connectorService.readConfiguredRecord({
+          resourceId,
+          memberId: dev.memberId,
+          actorDeviceId: dev.deviceId,
+        }),
+        prepareWrite: (dev, input) => connectorService.prepareWrite({
+          ...input,
+          memberId: dev.memberId,
+          actorDeviceId: dev.deviceId,
+        }),
         listWrites: (dev, filter) => connectorService.listWrites({ ...filter, authorizedProjects: dev.authorizedProjects }),
         getWrite: async (_dev, writeId) => {
           const write = await connectorService.getWrite(writeId)
@@ -286,7 +294,11 @@ async function createPhaseDDesktopFixture(options?: { manifestVersions?: readonl
           memberId: dev.memberId,
         }),
         decideWrite: (_dev, input) => connectorService.decideWrite(input),
-        executeWrite: (dev, input) => connectorService.executeWrite({ ...input, actorMemberId: dev.memberId }),
+        executeWrite: (dev, input) => connectorService.executeWrite({
+          ...input,
+          actorMemberId: dev.memberId,
+          actorDeviceId: dev.deviceId,
+        }),
         reconcileWrite: (_dev, input) => connectorService.reconcileWrite(input),
       }
       : undefined,

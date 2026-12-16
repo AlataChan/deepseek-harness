@@ -2415,10 +2415,12 @@ export async function apply(ctx: Context, rawConfig: RuntimePluginRawConfig): Pr
         previewResource: (device, resourceId) => cloudConnectorService.readConfiguredRecord({
           resourceId,
           memberId: device.memberId,
+          actorDeviceId: device.deviceId,
         }),
         prepareWrite: (device, input) => cloudConnectorService.prepareWrite({
           resourceId: input.resourceId,
           memberId: device.memberId,
+          actorDeviceId: device.deviceId,
           proposedValue: input.proposedValue,
           reason: input.reason,
           clientRequestId: input.clientRequestId,
@@ -2450,6 +2452,7 @@ export async function apply(ctx: Context, rawConfig: RuntimePluginRawConfig): Pr
         executeWrite: (device, input) => cloudConnectorService.executeWrite({
           writeId: input.writeId,
           actorMemberId: device.memberId,
+          actorDeviceId: device.deviceId,
           expectedBindingDigest: input.expectedBindingDigest,
         }),
         reconcileWrite: (_device, input) => cloudConnectorService.reconcileWrite(input),
