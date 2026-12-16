@@ -20,6 +20,7 @@ import {
   CLOUD_RELEASE_MANIFEST_V3,
   computeCloudReleaseManifestDigest,
   isSafeRelativeReleasePath,
+  manifestRequestsConnectorGrants,
   manifestRequestsOptionalWebGrants,
   optionalWebCapabilitySchema,
   resolveEffectiveSeatCapabilities,
@@ -27,6 +28,7 @@ import {
   type CapabilityAudience,
   type CapabilityDisableState,
   type CloudAudiencePerson,
+  type CloudPhaseDReadinessSnapshot,
   type CloudReleaseManifest,
   type CloudReleaseSeat,
   type CloudReleaseValidationReport,
@@ -864,6 +866,10 @@ export interface CloudDeploymentStoreOptions {
   readonly getInventory: () => LinuxCapabilityInventory
   /** Optional dynamic non-network getter for live Linux web provider readiness. */
   readonly getWebReadiness?: (() => Promise<CloudWebReadinessSnapshot> | CloudWebReadinessSnapshot) | undefined
+  /** Optional dynamic getter for live Linux Phase D connector readiness. */
+  readonly getConnectorReadiness?: (() => Promise<CloudPhaseDReadinessSnapshot> | CloudPhaseDReadinessSnapshot) | undefined
+  /** Optional hook invoked after a publication request is approved (records connector restoration sequence). */
+  readonly onRevisionApproved?: ((revisionId: string) => Promise<void> | void) | undefined
   /** Initial expiring single-use bootstrap secret provisioned at install (optional if already enrolled). */
   readonly bootstrap?: {
     readonly secret: string
@@ -1054,6 +1060,8 @@ export class CloudDeploymentStore implements AdminControlHandler {
   private readonly onPublicationNotificationPending: (() => void) | undefined
   private readonly getInventory: () => LinuxCapabilityInventory
   private readonly getWebReadiness: (() => Promise<CloudWebReadinessSnapshot> | CloudWebReadinessSnapshot) | undefined
+  private getConnectorReadiness: (() => Promise<CloudPhaseDReadinessSnapshot> | CloudPhaseDReadinessSnapshot) | undefined
+  private onRevisionApproved: ((revisionId: string) => Promise<void> | void) | undefined
   private readonly now: () => number
   private readonly verifyActiveGrants: CloudDeploymentStoreOptions['verifyActiveGrants']
   private readonly onActiveRevisionChanged: CloudDeploymentStoreOptions['onActiveRevisionChanged']
@@ -1117,6 +1125,8 @@ export class CloudDeploymentStore implements AdminControlHandler {
     this.onPublicationNotificationPending = options.onPublicationNotificationPending
     this.getInventory = options.getInventory
     this.getWebReadiness = options.getWebReadiness
+    this.getConnectorReadiness = options.getConnectorReadiness
+    this.onRevisionApproved = options.onRevisionApproved
     this.ingressCoordinator = options.ingressCoordinator
     this.verifyActiveGrants = options.verifyActiveGrants
     this.onActiveRevisionChanged = options.onActiveRevisionChanged
@@ -1143,6 +1153,19 @@ export class CloudDeploymentStore implements AdminControlHandler {
    */
   setIngressCoordinator(coordinator: IngressRouteCoordinator | undefined): void {
     this.ingressCoordinator = coordinator
+  }
+
+  /**
+   * Attach Phase D connector readiness and revision-approval hooks after connector service boot.
+   *
+   * @param hooks - Optional readiness resolver and revision-approved callback.
+   */
+  setConnectorHooks(hooks: {
+    readonly getConnectorReadiness?: (() => Promise<CloudPhaseDReadinessSnapshot> | CloudPhaseDReadinessSnapshot) | undefined
+    readonly onRevisionApproved?: ((revisionId: string) => Promise<void> | void) | undefined
+  }): void {
+    this.getConnectorReadiness = hooks.getConnectorReadiness
+    this.onRevisionApproved = hooks.onRevisionApproved
   }
 
   /**
@@ -2089,10 +2112,12 @@ export class CloudDeploymentStore implements AdminControlHandler {
     return this.mutate(async () => {
       this.assertTenantAndProject(actor, manifest.tenantId, manifest.projectCode)
       const webReadiness = await this.resolveWebReadiness()
+      const connectorReadiness = await this.resolveConnectorReadiness()
       const report = validateCloudReleaseManifest(manifest, {
         checkedBy: 'linux-runtime',
         inventory: this.getInventory(),
         ...(webReadiness !== undefined ? { webReadiness } : {}),
+        ...(connectorReadiness !== undefined ? { connectorReadiness } : {}),
         enforceTenantMatch: true,
         enforceProjectGrant: true,
         enforceProvisionedCredentialRefs: true,
@@ -2133,11 +2158,15 @@ export class CloudDeploymentStore implements AdminControlHandler {
     readonly idempotentReplay: boolean
   }> {
     return this.mutate(async () => {
-      if (input.manifest.manifestVersion >= CLOUD_RELEASE_MANIFEST_V3 || manifestRequestsOptionalWebGrants(input.manifest)) {
+      if (
+        input.manifest.manifestVersion >= CLOUD_RELEASE_MANIFEST_V3
+        || manifestRequestsOptionalWebGrants(input.manifest)
+        || manifestRequestsConnectorGrants(input.manifest)
+      ) {
         throw new CloudDeploymentError(
           'OPTIONAL_CAPABILITY_REJECTED',
           422,
-          'Optional web capabilities require reviewed publication through an enrolled organization device (/v1/org/requests/submit)',
+          'Optional web and connector capabilities require reviewed publication through an enrolled organization device (/v1/org/requests/submit)',
         )
       }
       return this.stageRevisionLocked(actor, input)
@@ -2176,10 +2205,12 @@ export class CloudDeploymentStore implements AdminControlHandler {
         )
       }
       const webReadiness = await this.resolveWebReadiness()
+      const connectorReadiness = await this.resolveConnectorReadiness()
       const replayValidation = validateCloudReleaseManifest(input.manifest, {
         checkedBy: 'linux-runtime',
         inventory: this.getInventory(),
         ...(webReadiness !== undefined ? { webReadiness } : {}),
+        ...(connectorReadiness !== undefined ? { connectorReadiness } : {}),
         enforceTenantMatch: true,
         enforceProjectGrant: true,
         enforceProvisionedCredentialRefs: true,
@@ -2188,6 +2219,7 @@ export class CloudDeploymentStore implements AdminControlHandler {
     }
 
     const webReadiness = await this.resolveWebReadiness()
+    const connectorReadiness = await this.resolveConnectorReadiness()
     // Build file buffer map and reject duplicate paths cleanly before touching disk.
     const stagedMap = new Map<string, Buffer>()
     for (const file of input.files) {
@@ -2196,6 +2228,7 @@ export class CloudDeploymentStore implements AdminControlHandler {
           checkedBy: 'linux-runtime',
           inventory: this.getInventory(),
           ...(webReadiness !== undefined ? { webReadiness } : {}),
+          ...(connectorReadiness !== undefined ? { connectorReadiness } : {}),
           stagedFiles: stagedMap,
           enforceTenantMatch: true,
           enforceProjectGrant: true,
@@ -2215,6 +2248,7 @@ export class CloudDeploymentStore implements AdminControlHandler {
       checkedBy: 'linux-runtime',
       inventory: this.getInventory(),
       ...(webReadiness !== undefined ? { webReadiness } : {}),
+      ...(connectorReadiness !== undefined ? { connectorReadiness } : {}),
       stagedFiles: stagedMap,
       enforceTenantMatch: true,
       enforceProjectGrant: true,
@@ -5677,9 +5711,13 @@ export class CloudDeploymentStore implements AdminControlHandler {
           }
           const rev = this.revisions.get(existing.candidateRevisionId)
           if (!rev) throw new CloudDeploymentError('REVISION_NOT_FOUND', 404, 'Staged candidate revision is missing')
+          const webReadiness = await this.resolveWebReadiness()
+          const connectorReadiness = await this.resolveConnectorReadiness()
           const validation = validateCloudReleaseManifest(input.manifest, {
             checkedBy: 'linux-runtime',
             inventory: this.getInventory(),
+            ...(webReadiness !== undefined ? { webReadiness } : {}),
+            ...(connectorReadiness !== undefined ? { connectorReadiness } : {}),
             enforceTenantMatch: true,
             enforceProjectGrant: true,
             enforceProvisionedCredentialRefs: true,
@@ -6058,10 +6096,12 @@ export class CloudDeploymentStore implements AdminControlHandler {
       }
       await this.verifyCandidateFilesUnmodifiedLocked(candidateRev.snapshotPath, record.fileDigests)
       const webReadiness = await this.resolveWebReadiness()
+      const connectorReadiness = await this.resolveConnectorReadiness()
       const recheck = validateCloudReleaseManifest(candidateRev.manifest, {
         checkedBy: 'linux-runtime',
         inventory: this.getInventory(),
         ...(webReadiness !== undefined ? { webReadiness } : {}),
+        ...(connectorReadiness !== undefined ? { connectorReadiness } : {}),
         enforceTenantMatch: true,
         enforceProjectGrant: true,
         enforceProvisionedCredentialRefs: true,
@@ -6110,6 +6150,9 @@ export class CloudDeploymentStore implements AdminControlHandler {
         approvedAt: nowIso,
         approvedAtSeq,
       })
+      if (this.onRevisionApproved !== undefined) {
+        await this.onRevisionApproved(candidateRev.revisionId)
+      }
       const approvedRecord: PublicationRequestRecord = {
         ...record,
         status: 'approved',
@@ -6415,11 +6458,15 @@ export class CloudDeploymentStore implements AdminControlHandler {
       if (manifest.sourceKind !== 'employee') {
         throw new CloudDeploymentError('MANIFEST_VALIDATION_FAILED', 422, 'Only individual employees can be shared directly')
       }
-      if (manifest.manifestVersion >= CLOUD_RELEASE_MANIFEST_V3 || manifestRequestsOptionalWebGrants(manifest)) {
+      if (
+        manifest.manifestVersion >= CLOUD_RELEASE_MANIFEST_V3
+        || manifestRequestsOptionalWebGrants(manifest)
+        || manifestRequestsConnectorGrants(manifest)
+      ) {
         throw new CloudDeploymentError(
           'OPTIONAL_CAPABILITY_REJECTED',
           422,
-          'Direct publishing stays tool-free and rejects optional web grants; submit this employee through reviewed publication instead',
+          'Direct publishing stays tool-free and rejects optional web or connector grants; submit this employee through reviewed publication instead',
         )
       }
       const employeeId = deterministicUuid(JSON.stringify([member.tenantId, member.memberId, manifest.target.id]))
@@ -6543,6 +6590,16 @@ export class CloudDeploymentStore implements AdminControlHandler {
   async resolveWebReadiness(): Promise<CloudWebReadinessSnapshot | undefined> {
     if (this.getWebReadiness === undefined) return undefined
     return await this.getWebReadiness()
+  }
+
+  /**
+   * Resolve the live Phase D connector readiness snapshot when configured.
+   *
+   * @returns Non-secret Phase D connector readiness snapshot or undefined.
+   */
+  async resolveConnectorReadiness(): Promise<CloudPhaseDReadinessSnapshot | undefined> {
+    if (this.getConnectorReadiness === undefined) return undefined
+    return await this.getConnectorReadiness()
   }
 
   /**
@@ -8130,10 +8187,12 @@ export class CloudDeploymentStore implements AdminControlHandler {
     // Re-validate manifest & snapshot on disk before promotion.
     if (target.manifest !== null) {
       const webReadiness = await this.resolveWebReadiness()
+      const connectorReadiness = await this.resolveConnectorReadiness()
       const recheck = validateCloudReleaseManifest(target.manifest, {
         checkedBy: 'linux-runtime',
         inventory: this.getInventory(),
         ...(webReadiness !== undefined ? { webReadiness } : {}),
+        ...(connectorReadiness !== undefined ? { connectorReadiness } : {}),
         enforceTenantMatch: true,
         enforceProjectGrant: true,
         enforceProvisionedCredentialRefs: true,

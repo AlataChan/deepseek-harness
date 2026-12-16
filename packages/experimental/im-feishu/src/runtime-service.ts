@@ -73,6 +73,7 @@ import type {
 } from './ipc.ts'
 import type { CloudArtifactStore } from './cloud-artifact-store.ts'
 import { CloudProjectPublicationError, type CloudProjectPublicationService } from './cloud-project-publication.ts'
+import type { CloudConnectorService } from './cloud-connector-service.ts'
 import {
   parseAndConfineTaskAttachment,
   type InboundAttachmentLimitsInput,
@@ -347,6 +348,7 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
   private readonly clarificationResumptions = new Map<string, Promise<OrgClarificationAnswerOutcome>>()
   private cloudScheduleService: CloudScheduleService | undefined
   private cloudDingTalkStore: CloudDingTalkStore | undefined
+  private cloudConnectorService: CloudConnectorService | undefined
   private readonly publishedTurnContextByDelivery = new Map<string, {
     readonly scope: CloudConversationScope
     readonly topicEpoch: number
@@ -457,6 +459,25 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
    */
   getCloudDeploymentStore(): CloudDeploymentStore | undefined {
     return this.cloudDeploymentStore
+  }
+
+  /**
+   * Attach Phase D connector service for manifest v5 effective tool resolution and
+   * delivery-time recipient readability verification of referenced business records.
+   *
+   * @param connectorService - Durable Phase D connector service.
+   */
+  attachCloudConnectorService(connectorService: CloudConnectorService | undefined): void {
+    this.cloudConnectorService = connectorService
+  }
+
+  /**
+   * Read the attached Phase D connector service when configured.
+   *
+   * @returns Attached Phase D connector service or undefined.
+   */
+  getCloudConnectorService(): CloudConnectorService | undefined {
+    return this.cloudConnectorService
   }
 
   /**
@@ -1393,6 +1414,36 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
         })
       }
       return { deliveryStatus: 'suppressed', deliveryReceiptKind: 'none', deliveryDestination: null }
+    }
+
+    if (this.cloudConnectorService !== undefined) {
+      const destAudience: 'private' | 'group' = liveGrant.authorizedImDestination?.destinationType === 'group'
+        ? 'group'
+        : 'private'
+      const recipients = destAudience === 'group'
+        ? (this.dynamicGroupAudiences.get(record.chatId)?.members ?? []).map(pk => ({ memberId: null, personKey: pk }))
+        : [{ memberId, personKey: record.askerPersonKey }]
+      const connectorCheck = await this.cloudConnectorService.verifyTaskRecordRefsForDelivery({
+        deliveryKey: answerDeliveryKey,
+        taskId: record.taskId,
+        revisionId: record.revisionId,
+        employeeId: record.employeeId,
+        projectCode: record.projectCode,
+        audience: destAudience,
+        recipients,
+      })
+      if (!connectorCheck.allowed) {
+        if (this.artifactStore !== undefined) {
+          await this.artifactStore.recordTaskDeliverySettlement(answerDeliveryKey, {
+            deliveryStatus: 'suppressed',
+            deliveryMessageId: null,
+            deliveryDestination: null,
+            deliveryReceiptKind: 'none',
+            recipientConfirmedAt: null,
+          })
+        }
+        return { deliveryStatus: 'suppressed', deliveryReceiptKind: 'none', deliveryDestination: null }
+      }
     }
 
     if (liveGrant.authorizedImDestination !== null && this.cloudClarificationDeliverySender !== undefined && resultText !== null) {
@@ -2810,6 +2861,7 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
     }
     const isTeam = pinnedSpec.manifest.dispatchTarget.kind === 'standing_team'
     const webReadiness = await this.cloudDeploymentStore.resolveWebReadiness()
+    const connectorReadiness = await this.cloudDeploymentStore.resolveConnectorReadiness()
     const effectiveResolution = resolveEffectiveSeatCapabilities({
       manifestVersion: pinnedSpec.manifest.manifestVersion,
       sourceKind: pinnedSpec.manifest.sourceKind,
@@ -2820,6 +2872,13 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
       disabledCapabilities: this.cloudDeploymentStore.listDisabledCapabilities(pinnedSpec.manifest.target.id),
       revisionApprovedAtSeq: pinnedSpec.revision.approvedAtSeq ?? null,
       ...(webReadiness !== undefined ? { groupWebGrantsSupported: webReadiness.groupWebGrantsSupported } : {}),
+      ...(connectorReadiness !== undefined ? { connectorReadiness } : {}),
+      ...(this.cloudConnectorService !== undefined
+        ? {
+          disabledConnectorCapabilities: this.cloudConnectorService.listDisabledConnectorCapabilities(pinnedSpec.manifest.target.id),
+          revisionApprovedAtConnectorSeq: this.cloudConnectorService.getRevisionApprovedAtConnectorSeq(pinnedSpec.revisionId),
+        }
+        : {}),
     })
     const effectiveAllowedTools = effectiveResolution.effectiveTools
     const actorId = person !== undefined
@@ -2835,13 +2894,20 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
         senderId: identity.senderId,
       })
       : undefined
+    const feishuParticipantMatch = person !== undefined
+      ? this.cloudDeploymentStore
+        .listFeishuParticipantGrants({ projectCode: pinnedSpec.projectCode, status: 'active' })
+        .find(grant => personKey(grant.person) === actorId)
+      : undefined
     const ownerMember = person !== undefined
-      ? this.cloudDeploymentStore.listActiveOrgMembers().find(
-        m => m.authorizedProjects.includes(pinnedSpec.projectCode)
-          && m.feishuPerson !== null
-          && m.feishuPerson !== undefined
-          && personKey(m.feishuPerson) === actorId,
-      )?.memberId ?? null
+      ? (feishuParticipantMatch?.memberId
+        ?? this.cloudDeploymentStore.listActiveOrgMembers().find(
+          m => m.authorizedProjects.includes(pinnedSpec.projectCode)
+            && m.feishuPerson !== null
+            && m.feishuPerson !== undefined
+            && personKey(m.feishuPerson) === actorId,
+        )?.memberId
+        ?? null)
       : (dingTalkGrant?.memberId ?? null)
     const conversationScope: CloudConversationScope = {
       channel: identity.provider,
@@ -6236,6 +6302,38 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
       }
     }
     const effectivePerson = liveAuth.participantGrant?.person ?? person
+    const checkConnectorRefsForRecipients = async (
+      checkAudience: 'private' | 'group',
+      recipients: readonly { readonly memberId: string | null; readonly personKey: string }[],
+    ): Promise<AuthorizeResultResponse | null> => {
+      if (this.cloudConnectorService === undefined) return null
+      const verdict = await this.cloudConnectorService.verifyTaskRecordRefsForDelivery({
+        deliveryKey: request.deliveryKey,
+        taskId: pinnedSpec.pin.taskId ?? request.deliveryKey,
+        revisionId: pinnedSpec.revisionId,
+        employeeId: pinnedSpec.manifest.target.id,
+        projectCode: pinnedSpec.projectCode,
+        audience: checkAudience,
+        recipients,
+      })
+      if (!verdict.allowed) {
+        return {
+          id: request.id,
+          type: 'authorize_result_ack',
+          deliveryKey: request.deliveryKey,
+          decision: 'deny',
+          reason: verdict.reason,
+        }
+      }
+      return null
+    }
+    const requesterRecipientKey = effectivePerson !== undefined
+      ? personKey(effectivePerson)
+      : `${identity.provider}:${identity.senderId}`
+    const requesterRecipient = [{
+      memberId: liveAuth.participantGrant?.memberId ?? null,
+      personKey: requesterRecipientKey,
+    }]
     if (audience !== 'group') {
       if (request.purpose === 'group_notice') {
         return {
@@ -6255,6 +6353,8 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
           reason: `Published revision '${pinnedSpec.revisionId}' disables direct messages`,
         }
       }
+      const connectorDenial = await checkConnectorRefsForRecipients('private', requesterRecipient)
+      if (connectorDenial !== null) return connectorDenial
       return {
         id: request.id,
         type: 'authorize_result_ack',
@@ -6297,6 +6397,12 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
           reason: !access.ok ? access.reason : 'Direct group result delivery is not enabled for this send',
         }
       }
+      const groupMembers = request.groupAudience?.members ?? []
+      const connectorDenial = await checkConnectorRefsForRecipients(
+        'group',
+        groupMembers.map(pk => ({ memberId: null, personKey: pk })),
+      )
+      if (connectorDenial !== null) return connectorDenial
       return {
         id: request.id,
         type: 'authorize_result_ack',
@@ -6380,6 +6486,8 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
           reason: 'No verified private DM binding is available for requester (approved_snapshot_to_group)',
         }
       }
+      const connectorDenial = await checkConnectorRefsForRecipients('group', requesterRecipient)
+      if (connectorDenial !== null) return connectorDenial
       return {
         id: request.id,
         type: 'authorize_result_ack',
@@ -6420,6 +6528,8 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
           reason: 'No verified private DM binding is available for requester (dm_only)',
         }
       }
+      const connectorDenial = await checkConnectorRefsForRecipients('group', requesterRecipient)
+      if (connectorDenial !== null) return connectorDenial
       return {
         id: request.id,
         type: 'authorize_result_ack',
@@ -6454,6 +6564,8 @@ export class TenantRuntimeService implements TenantRuntimeIpcHandler {
         reason: 'No verified private DM binding is available for requester (group_notice_and_dm)',
       }
     }
+    const connectorDenial = await checkConnectorRefsForRecipients('group', requesterRecipient)
+    if (connectorDenial !== null) return connectorDenial
     return {
       id: request.id,
       type: 'authorize_result_ack',

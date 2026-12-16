@@ -26,6 +26,15 @@ const PATH_LISTS = ['paths', 'files'] as const
 export const PRIVATE_PILOT_TOOLS = ['ask_user_question', 'read', 'write', 'edit'] as const
 /** Optional public web tools that require explicit manifest v3 grants and never belong to default ceilings. */
 export const OPTIONAL_WEB_TOOLS = ['web_search', 'web_fetch'] as const
+/** Model-facing named tool for reading one configured Feishu Base record with field projection. */
+export const FEISHU_BASE_GET_RECORD_TOOL = 'feishu_base_get_record'
+/** Model-facing named tool for preparing a controlled single-field Feishu Base record update. */
+export const FEISHU_BASE_PREPARE_RECORD_UPDATE_TOOL = 'feishu_base_prepare_record_update'
+/** Closed list of Phase D named connector tools; never implicitly included in legacy ceilings. */
+export const OPTIONAL_CONNECTOR_TOOLS = [
+  FEISHU_BASE_GET_RECORD_TOOL,
+  FEISHU_BASE_PREPARE_RECORD_UPDATE_TOOL,
+] as const
 /** Exact least-privilege tool allowlist for Stage 2 standing-team Lead sessions. */
 export const TEAM_LEAD_PILOT_TOOLS = [
   'ask_user_question', 'read', 'write', 'edit',
@@ -105,6 +114,11 @@ export async function decideTaskTool(
     // Only private assistant and team Lead sessions may ask the authorized requester a clarifying question.
     if (name === 'ask_user_question' && role !== 'team-seat') return { kind: 'allow' }
     if (role === 'private' && (name === 'web_search' || name === 'web_fetch')) {
+      return allowedOptionalTools?.has(name) === true
+        ? { kind: 'allow' }
+        : { kind: 'deny', reason: PILOT_DENIAL }
+    }
+    if (role === 'private' && (OPTIONAL_CONNECTOR_TOOLS as readonly string[]).includes(name)) {
       return allowedOptionalTools?.has(name) === true
         ? { kind: 'allow' }
         : { kind: 'deny', reason: PILOT_DENIAL }

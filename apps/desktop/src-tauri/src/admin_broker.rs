@@ -63,6 +63,11 @@ const CONFIRMATION_REQUIRED_PATHS: &[&str] = &[
     "/v1/admin/dingtalk/participants/revoke",
     "/v1/admin/dingtalk/group-binding/confirm",
     "/v1/admin/dingtalk/group-binding/revoke",
+    "/v1/admin/connectors/resources/enroll",
+    "/v1/admin/connectors/resources/revoke",
+    "/v1/admin/connectors/capabilities/disable",
+    "/v1/admin/connectors/credentials/bind",
+    "/v1/admin/connectors/credentials/revoke",
 ];
 
 /// Enrolled-device non-host project-owner publication confirmation paths.
@@ -70,6 +75,13 @@ const CONFIRMATION_REQUIRED_PATHS: &[&str] = &[
 const PROJECT_PUBLICATION_CONFIRMATION_PATHS: &[&str] = &[
     "/v1/org/project-publications/decide",
     "/v1/org/project-publications/reconcile",
+];
+
+/// Enrolled-device Phase D connector write approval and uncertain reconciliation confirmation paths.
+/// Strictly uses action-bound Ed25519 `actionProof`, NEVER reads SSH `AdminSession`, and rejects host-admin paths.
+const CONNECTOR_WRITE_CONFIRMATION_PATHS: &[&str] = &[
+    "/v1/org/connectors/writes/decide",
+    "/v1/org/connectors/writes/reconcile",
 ];
 
 /// Non-destructive admin HTTPS paths permitted through the unconfirmed admin API helper.
@@ -85,6 +97,11 @@ const ADMIN_READ_OR_SETUP_PATHS: &[&str] = &[
     "/v1/org/schedules/get",
     "/v1/org/schedules/occurrences/list",
     "/v1/org/dingtalk/status",
+    "/v1/admin/phase-d/capabilities",
+    "/v1/org/phase-d/capabilities",
+    "/v1/org/connectors/resources/list",
+    "/v1/org/connectors/writes/list",
+    "/v1/org/connectors/writes/get",
     "/v1/admin/validate",
     "/v1/admin/deployments/stage",
     "/v1/org/requests/list",
@@ -449,6 +466,56 @@ pub struct ProjectPublicationBrokerArgs {
     pub confirmation: ProjectPublicationConfirmationSpec,
 }
 
+/// Exact confirmation binding for approving, rejecting, or reconciling a Phase D connector write.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConnectorWriteConfirmationSpec {
+    /// `approve_connector_write`, `reject_connector_write`, or `reconcile_connector_write`.
+    pub action: String,
+    /// Organization display name shown in the native prompt.
+    pub organization_name: String,
+    /// Exact project code bound to the write intent.
+    pub project_code: String,
+    /// Exact write intent UUID.
+    pub write_id: String,
+    /// Exact enrolled connector resource ID.
+    pub resource_id: String,
+    /// Exact target record ID.
+    pub record_id: String,
+    /// Exact single writable field ID.
+    pub field_id: String,
+    /// Exact single writable field display name.
+    pub field_name: String,
+    /// Exact SHA-256 hex digest of the proposed plain-text value.
+    pub proposed_value_sha256: String,
+    /// Canonical SHA-256 binding digest over actor, operation, target, field, value, and audience.
+    pub binding_digest: String,
+    /// Audience (`private` or `group`).
+    pub audience: String,
+    /// Human-readable summary shown in the native confirmation prompt.
+    pub audience_summary: String,
+}
+
+/// Arguments for confirming a Phase D connector write decision or uncertain reconciliation via native OS prompt.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConnectorWriteBrokerArgs {
+    /// Target Linux resident HTTPS endpoint URL.
+    pub endpoint_url: String,
+    /// Verified CA certificate PEM trust anchor.
+    pub ca_cert_pem: String,
+    /// Exact 64-character lowercase SHA-256 leaf certificate pin.
+    pub server_cert_sha256: String,
+    /// Single-use server-verifiable action-bound device proof (zero `dsh-dev.*` or `dsh-admsess.*`).
+    pub action_proof: ProjectPublicationActionProofArgs,
+    /// Must be `/v1/org/connectors/writes/decide` or `/v1/org/connectors/writes/reconcile`.
+    pub path: String,
+    /// Exact JSON request payload sent after native confirmation succeeds.
+    pub body: Value,
+    /// Native confirmation binding strictly validated against `body`.
+    pub confirmation: ConnectorWriteConfirmationSpec,
+}
+
 /// Arguments for an authenticated HTTPS administration call executed by the native broker.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -563,6 +630,14 @@ impl MacOsNativeConfirmationDriver {
             "approve_project_publication" => "批准项目成果发布到已绑定群聊",
             "reject_project_publication" => "驳回项目成果发布申请",
             "reconcile_project_publication" => "核对并结清不确定状态的群聊发布",
+            "enroll_connector_resource" => "登记机构授权的飞书多维表格业务资源",
+            "revoke_connector_resource" => "立即撤权并停用飞书多维表格业务资源",
+            "disable_connector_capability" => "立即停用云端员工业务连接器能力",
+            "bind_connector_credential" => "绑定受委托飞书用户凭据或网关凭据",
+            "revoke_connector_credential" => "立即撤销业务连接器凭据",
+            "approve_connector_write" => "批准受控飞书多维表格单字段写入",
+            "reject_connector_write" => "驳回飞书多维表格写入申请",
+            "reconcile_connector_write" => "核对并结清结果不明的业务写入",
             other => other,
         };
         let mut lines = vec![
@@ -1467,6 +1542,132 @@ impl AdminBroker {
         if !confirmed {
             return Err(
                 "PROJECT_PUBLICATION_CONFIRMATION_CANCELLED: designated manager cancelled the native confirmation prompt"
+                    .into(),
+            );
+        }
+
+        let mut wire_body = args.body.clone();
+        if let Some(obj) = wire_body.as_object_mut() {
+            obj.insert(
+                "actionProof".into(),
+                json!({
+                    "deviceId": device_id,
+                    "challengeId": challenge_id,
+                    "signatureBase64": signature_base64,
+                }),
+            );
+        }
+
+        self.tls13_pinned_post(
+            &args.endpoint_url,
+            &args.path,
+            ca_pem,
+            &pin,
+            None,
+            &wire_body,
+        )
+    }
+
+    /// Execute a confirmed Phase D connector write decision or uncertain reconciliation AFTER
+    /// validating exact resource/record/field/value/bindingDigest integrity and obtaining OS-native
+    /// user-present confirmation.
+    ///
+    /// Strictly uses a short-lived action-bound `actionProof`, NEVER accepts raw bearer tokens
+    /// (`dsh-dev.*` or `dsh-admsess.*`), NEVER touches SSH `AdminSession`, and rejects host-admin paths.
+    pub fn confirm_connector_write(
+        &self,
+        args: &ConnectorWriteBrokerArgs,
+    ) -> Result<AdminBrokerApiResponse, String> {
+        self.require_isolated()?;
+        if !CONNECTOR_WRITE_CONFIRMATION_PATHS.contains(&args.path.as_str()) {
+            return Err(format!(
+                "UNSUPPORTED_CONNECTOR_WRITE_PATH: '{}' is not an allowed connector write confirmation path",
+                args.path
+            ));
+        }
+        let device_id = args.action_proof.device_id.trim();
+        let challenge_id = args.action_proof.challenge_id.trim();
+        let signature_base64 = args.action_proof.signature_base64.trim();
+        let expires_at = args.action_proof.expires_at.trim();
+        if device_id.is_empty()
+            || challenge_id.is_empty()
+            || signature_base64.len() < 16
+            || expires_at.is_empty()
+        {
+            return Err(
+                "ACTION_PROOF_REQUIRED: connector write confirmation requires a valid action-bound device proof"
+                    .into(),
+            );
+        }
+        for field in [device_id, challenge_id, signature_base64] {
+            if field.starts_with("dsh-dev.") || field.starts_with("dsh-admsess.") {
+                return Err(
+                    "BEARER_CREDENTIAL_REJECTED: raw bearer tokens must never cross the WebView confirmation boundary"
+                        .into(),
+                );
+            }
+        }
+        if is_rfc3339_expired(expires_at) {
+            return Err(
+                "ACTION_PROOF_EXPIRED: connector write confirmation challenge has expired"
+                    .into(),
+            );
+        }
+        let ca_pem = args.ca_cert_pem.trim();
+        if ca_pem.is_empty() {
+            return Err("TLS_TRUST_REQUIRED: caCertPem is required for pinned connector write confirmation".into());
+        }
+        let pin = args.server_cert_sha256.trim().to_ascii_lowercase();
+        if pin.len() != 64 || !pin.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err("TLS_PIN_INVALID: serverCertSha256 must be a 64-character hex SHA-256 fingerprint".into());
+        }
+        validate_connector_write_confirmation_binding(&args.path, &args.body, &args.confirmation)?;
+        if let Some(body_proof) = args.body.get("actionProof") {
+            let body_device = required_str(body_proof, "deviceId")?;
+            let body_challenge = required_str(body_proof, "challengeId")?;
+            let body_sig = required_str(body_proof, "signatureBase64")?;
+            if body_device != device_id || body_challenge != challenge_id || body_sig != signature_base64 {
+                return Err(
+                    "CONFIRMATION_BINDING_MISMATCH: body.actionProof does not match args.actionProof"
+                        .into(),
+                );
+            }
+        }
+
+        let short_val = if args.confirmation.proposed_value_sha256.len() > 16 {
+            format!(
+                "{}…{}",
+                &args.confirmation.proposed_value_sha256[..8],
+                &args.confirmation.proposed_value_sha256[args.confirmation.proposed_value_sha256.len() - 6..]
+            )
+        } else {
+            args.confirmation.proposed_value_sha256.clone()
+        };
+        let display = AdminConfirmationSpec {
+            action: args.confirmation.action.clone(),
+            organization_name: args.confirmation.organization_name.clone(),
+            request_id: Some(args.confirmation.write_id.clone()),
+            candidate_revision_id: Some(format!(
+                "资源 {} · 记录 {} · 字段 {} ({})",
+                args.confirmation.resource_id,
+                args.confirmation.record_id,
+                args.confirmation.field_name,
+                args.confirmation.field_id
+            )),
+            manifest_digest: Some(args.confirmation.binding_digest.clone()),
+            audience_scope: Some(args.confirmation.audience.clone()),
+            audience_summary: format!(
+                "项目 {} · 值摘要 {} · {}",
+                args.confirmation.project_code,
+                short_val,
+                args.confirmation.audience_summary
+            ),
+        };
+
+        let confirmed = self.confirmation.confirm(&display)?;
+        if !confirmed {
+            return Err(
+                "CONNECTOR_WRITE_CONFIRMATION_CANCELLED: designated approver cancelled the native confirmation prompt"
                     .into(),
             );
         }
@@ -2558,6 +2759,50 @@ pub fn validate_confirmation_binding(
                 return Err("CONFIRMATION_BINDING_MISMATCH: DingTalk group route mismatch".into());
             }
         }
+        "/v1/admin/connectors/resources/enroll" => {
+            if spec.action != "enroll_connector_resource"
+                || spec.request_id.as_deref() != Some(required_str(body, "resourceId")?.as_str())
+                || spec.candidate_revision_id.as_deref() != Some(required_str(body, "recordId")?.as_str())
+            {
+                return Err("CONFIRMATION_BINDING_MISMATCH: connector resource enrollment mismatch".into());
+            }
+        }
+        "/v1/admin/connectors/resources/revoke" => {
+            if spec.action != "revoke_connector_resource"
+                || spec.request_id.as_deref() != Some(required_str(body, "resourceId")?.as_str())
+            {
+                return Err("CONFIRMATION_BINDING_MISMATCH: connector resource revocation mismatch".into());
+            }
+        }
+        "/v1/admin/connectors/capabilities/disable" => {
+            if spec.action != "disable_connector_capability"
+                || spec.request_id.as_deref() != Some(required_str(body, "operationId")?.as_str())
+            {
+                return Err("CONFIRMATION_BINDING_MISMATCH: connector capability disable mismatch".into());
+            }
+            let emp = required_str(body, "employeeId")?;
+            let res_id = required_str(body, "resourceId")?;
+            let op = required_str(body, "operation")?;
+            let aud = required_str(body, "audience")?;
+            let expected_binding = format!("{emp}:{res_id}:{op}:{aud}");
+            if spec.candidate_revision_id.as_deref() != Some(expected_binding.as_str()) {
+                return Err("CONFIRMATION_BINDING_MISMATCH: connector capability tuple mismatch".into());
+            }
+        }
+        "/v1/admin/connectors/credentials/bind" => {
+            if spec.action != "bind_connector_credential"
+                || spec.request_id.as_deref() != Some(required_str(body, "resourceId")?.as_str())
+            {
+                return Err("CONFIRMATION_BINDING_MISMATCH: connector credential binding resource mismatch".into());
+            }
+        }
+        "/v1/admin/connectors/credentials/revoke" => {
+            if spec.action != "revoke_connector_credential"
+                || spec.request_id.as_deref() != Some(required_str(body, "resourceId")?.as_str())
+            {
+                return Err("CONFIRMATION_BINDING_MISMATCH: connector credential revocation resource mismatch".into());
+            }
+        }
         other => {
             return Err(format!("CONFIRMATION_BINDING_MISMATCH: unsupported path '{other}'"));
         }
@@ -2610,6 +2855,92 @@ fn bind_participant_confirmation(spec: &mut AdminConfirmationSpec, body: &Value,
 
 fn is_sha256_hex(value: &str) -> bool {
     value.len() == 64 && value.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Strictly validate that native confirmation details shown to a designated Phase D approver
+/// match the exact immutable writeId, resourceId, recordId, fieldId, fieldName, value digest,
+/// bindingDigest, and action in `body`.
+pub fn validate_connector_write_confirmation_binding(
+    path: &str,
+    body: &Value,
+    spec: &ConnectorWriteConfirmationSpec,
+) -> Result<(), String> {
+    if spec.organization_name.trim().is_empty()
+        || spec.project_code.trim().is_empty()
+        || spec.audience_summary.trim().is_empty()
+    {
+        return Err(
+            "CONFIRMATION_BINDING_MISMATCH: organizationName, projectCode, and audienceSummary are required"
+                .into(),
+        );
+    }
+    if !is_sha256_hex(spec.binding_digest.trim()) {
+        return Err("CONFIRMATION_BINDING_MISMATCH: bindingDigest must be a 64-char lowercase SHA-256 hex digest".into());
+    }
+    if !is_sha256_hex(spec.proposed_value_sha256.trim()) {
+        return Err("CONFIRMATION_BINDING_MISMATCH: proposedValueSha256 must be a 64-char lowercase SHA-256 hex digest".into());
+    }
+    if spec.audience != "private" && spec.audience != "group" {
+        return Err("CONFIRMATION_BINDING_MISMATCH: audience must be 'private' or 'group'".into());
+    }
+    let body_write_id = required_str(body, "writeId")?;
+    if spec.write_id.trim() != body_write_id {
+        return Err("CONFIRMATION_BINDING_MISMATCH: writeId mismatch".into());
+    }
+    let body_binding = required_str(body, "expectedBindingDigest")?;
+    if spec.binding_digest.trim() != body_binding {
+        return Err("CONFIRMATION_BINDING_MISMATCH: expectedBindingDigest mismatch".into());
+    }
+    match path {
+        "/v1/org/connectors/writes/decide" => {
+            let decision = required_str(body, "decision")?;
+            let expected_action = match decision.as_str() {
+                "approve" => "approve_connector_write",
+                "reject" => "reject_connector_write",
+                other => {
+                    return Err(format!(
+                        "CONFIRMATION_BINDING_MISMATCH: unsupported connector write decision '{other}'"
+                    ))
+                }
+            };
+            if spec.action != expected_action {
+                return Err(format!(
+                    "CONFIRMATION_BINDING_MISMATCH: confirmation action '{}' does not match decision '{}'",
+                    spec.action, decision
+                ));
+            }
+            if required_str(body, "expectedResourceId")? != spec.resource_id.trim()
+                || required_str(body, "expectedRecordId")? != spec.record_id.trim()
+                || required_str(body, "expectedFieldId")? != spec.field_id.trim()
+                || required_str(body, "expectedFieldName")? != spec.field_name.trim()
+                || required_str(body, "expectedProposedValueSha256")? != spec.proposed_value_sha256.trim()
+                || required_str(body, "expectedAudience")? != spec.audience.trim()
+            {
+                return Err("CONFIRMATION_BINDING_MISMATCH: target resource, record, field, value, or audience mismatch".into());
+            }
+        }
+        "/v1/org/connectors/writes/reconcile" => {
+            if spec.action != "reconcile_connector_write" {
+                return Err("CONFIRMATION_BINDING_MISMATCH: expected reconcile_connector_write action".into());
+            }
+            let outcome = required_str(body, "outcome")?;
+            if !matches!(
+                outcome.as_str(),
+                "confirmed_applied" | "confirmed_not_applied_cancel" | "confirmed_not_applied_retry"
+            ) {
+                return Err(format!(
+                    "CONFIRMATION_BINDING_MISMATCH: unsupported reconciliation outcome '{outcome}'"
+                ));
+            }
+            if required_str(body, "reason")?.is_empty() {
+                return Err("CONFIRMATION_BINDING_MISMATCH: reconciliation reason is required".into());
+            }
+        }
+        other => {
+            return Err(format!("CONFIRMATION_BINDING_MISMATCH: unsupported connector write path '{other}'"));
+        }
+    }
+    Ok(())
 }
 
 /// Strictly validate that the native confirmation details shown to the designated project manager
@@ -3862,6 +4193,186 @@ sock.on("error", () => { console.log("BYTES=0"); process.exit(0); });
             .expect_err("cancel must abort without network request");
         assert!(cancel_err.contains("PROJECT_PUBLICATION_CONFIRMATION_CANCELLED"));
         assert_eq!(cancel_driver.calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn phase_d_connector_write_broker_rejects_host_paths_bearer_tokens_expiry_and_tampered_fields() {
+        let dir = tempdir().expect("tempdir");
+        let fake_node = make_fake_bundled_node(dir.path());
+        let cancel_driver = Arc::new(ScriptedConfirmationDriver::new(false));
+        let broker = AdminBroker::with_confirmation_driver(
+            dir.path(),
+            Some(fake_node),
+            cancel_driver.clone(),
+        )
+        .expect("broker");
+        assert!(broker.session_status("tenant-a").is_none());
+        let pin = "b".repeat(64);
+        let binding_digest = "c".repeat(64);
+        let value_sha = "d".repeat(64);
+        let valid_spec = ConnectorWriteConfirmationSpec {
+            action: "approve_connector_write".into(),
+            organization_name: "公益测试机构".into(),
+            project_code: "proj-phase-d".into(),
+            write_id: "33333333-3333-4333-8333-333333333333".into(),
+            resource_id: "feishu-base-test-01".into(),
+            record_id: "rec_test_d001".into(),
+            field_id: "fld_marker_01".into(),
+            field_name: "验收标记".into(),
+            proposed_value_sha256: value_sha.clone(),
+            binding_digest: binding_digest.clone(),
+            audience: "private".into(),
+            audience_summary: "项目 proj-phase-d · 验收标记=PASS-D001".into(),
+        };
+        let valid_proof = ProjectPublicationActionProofArgs {
+            device_id: "dev_approver_phase_d".into(),
+            challenge_id: "44444444-4444-4444-8444-444444444444".into(),
+            signature_base64: "c2lnbmF0dXJlLWRlbW8=".into(),
+            expires_at: "2099-01-01T00:00:00.000Z".into(),
+        };
+        let valid_body = json!({
+            "writeId": "33333333-3333-4333-8333-333333333333",
+            "decision": "approve",
+            "expectedResourceId": "feishu-base-test-01",
+            "expectedRecordId": "rec_test_d001",
+            "expectedFieldId": "fld_marker_01",
+            "expectedFieldName": "验收标记",
+            "expectedProposedValueSha256": value_sha,
+            "expectedBindingDigest": binding_digest,
+            "expectedAudience": "private",
+            "actionProof": {
+                "deviceId": valid_proof.device_id,
+                "challengeId": valid_proof.challenge_id,
+                "signatureBase64": valid_proof.signature_base64,
+            },
+        });
+
+        // 1. Host admin path MUST be rejected on connector write confirmation broker.
+        let host_path_err = broker
+            .confirm_connector_write(&ConnectorWriteBrokerArgs {
+                endpoint_url: "https://127.0.0.1:8444".into(),
+                ca_cert_pem: "-----BEGIN CERTIFICATE-----\nTEST\n-----END CERTIFICATE-----".into(),
+                server_cert_sha256: pin.clone(),
+                action_proof: valid_proof.clone(),
+                path: "/v1/admin/connectors/resources/enroll".into(),
+                body: valid_body.clone(),
+                confirmation: valid_spec.clone(),
+            })
+            .expect_err("host admin path must be rejected");
+        assert!(host_path_err.contains("UNSUPPORTED_CONNECTOR_WRITE_PATH"));
+
+        // 2. Raw bearer credentials MUST be rejected.
+        let bearer_err = broker
+            .confirm_connector_write(&ConnectorWriteBrokerArgs {
+                endpoint_url: "https://127.0.0.1:8444".into(),
+                ca_cert_pem: "-----BEGIN CERTIFICATE-----\nTEST\n-----END CERTIFICATE-----".into(),
+                server_cert_sha256: pin.clone(),
+                action_proof: ProjectPublicationActionProofArgs {
+                    device_id: "dsh-admsess.admin1.secret".into(),
+                    ..valid_proof.clone()
+                },
+                path: "/v1/org/connectors/writes/decide".into(),
+                body: valid_body.clone(),
+                confirmation: valid_spec.clone(),
+            })
+            .expect_err("raw bearer token must be rejected");
+        assert!(bearer_err.contains("BEARER_CREDENTIAL_REJECTED"));
+
+        // 3. Expired single-use proof MUST be rejected before prompting the user.
+        let expired_err = broker
+            .confirm_connector_write(&ConnectorWriteBrokerArgs {
+                endpoint_url: "https://127.0.0.1:8444".into(),
+                ca_cert_pem: "-----BEGIN CERTIFICATE-----\nTEST\n-----END CERTIFICATE-----".into(),
+                server_cert_sha256: pin.clone(),
+                action_proof: ProjectPublicationActionProofArgs {
+                    expires_at: "2020-01-01T00:00:00.000Z".into(),
+                    ..valid_proof.clone()
+                },
+                path: "/v1/org/connectors/writes/decide".into(),
+                body: valid_body.clone(),
+                confirmation: valid_spec.clone(),
+            })
+            .expect_err("expired action proof must be rejected");
+        assert!(expired_err.contains("ACTION_PROOF_EXPIRED"));
+
+        // 4. Tampered proposed value hash or target record fails binding BEFORE prompting.
+        let mut tampered_body = valid_body.clone();
+        tampered_body["expectedRecordId"] = json!("rec_wrong_row");
+        let mismatch_err = broker
+            .confirm_connector_write(&ConnectorWriteBrokerArgs {
+                endpoint_url: "https://127.0.0.1:8444".into(),
+                ca_cert_pem: "-----BEGIN CERTIFICATE-----\nTEST\n-----END CERTIFICATE-----".into(),
+                server_cert_sha256: pin.clone(),
+                action_proof: valid_proof.clone(),
+                path: "/v1/org/connectors/writes/decide".into(),
+                body: tampered_body,
+                confirmation: valid_spec.clone(),
+            })
+            .expect_err("record mismatch must fail before confirmation");
+        assert!(mismatch_err.contains("CONFIRMATION_BINDING_MISMATCH"));
+        assert_eq!(cancel_driver.calls.load(Ordering::SeqCst), 0);
+
+        // 5. Valid confirmation invokes OS prompt without SSH admin session; cancel aborts cleanly.
+        let cancel_err = broker
+            .confirm_connector_write(&ConnectorWriteBrokerArgs {
+                endpoint_url: "https://127.0.0.1:8444".into(),
+                ca_cert_pem: "-----BEGIN CERTIFICATE-----\nTEST\n-----END CERTIFICATE-----".into(),
+                server_cert_sha256: pin,
+                action_proof: valid_proof,
+                path: "/v1/org/connectors/writes/decide".into(),
+                body: valid_body,
+                confirmation: valid_spec,
+            })
+            .expect_err("cancel must abort without network request");
+        assert!(cancel_err.contains("CONNECTOR_WRITE_CONFIRMATION_CANCELLED"));
+        assert_eq!(cancel_driver.calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn phase_d_connector_admin_confirmation_binding_validates_all_paths() {
+        let base_spec = AdminConfirmationSpec {
+            action: "enroll_connector_resource".into(),
+            organization_name: "公益测试机构".into(),
+            request_id: Some("feishu-base-test-01".into()),
+            candidate_revision_id: Some("rec_test_d001".into()),
+            manifest_digest: None,
+            audience_scope: Some("proj-phase-d".into()),
+            audience_summary: "表 tbl_test · 记录 rec_test_d001".into(),
+        };
+        let enroll_body = json!({
+            "resourceId": "feishu-base-test-01",
+            "projectCode": "proj-phase-d",
+            "appToken": "app_test_01",
+            "tableId": "tbl_test_01",
+            "recordId": "rec_test_d001",
+        });
+        assert!(validate_confirmation_binding("/v1/admin/connectors/resources/enroll", &enroll_body, &base_spec).is_ok());
+
+        let mut wrong_record = base_spec.clone();
+        wrong_record.candidate_revision_id = Some("rec_other_row".into());
+        assert!(validate_confirmation_binding("/v1/admin/connectors/resources/enroll", &enroll_body, &wrong_record).is_err());
+
+        let disable_spec = AdminConfirmationSpec {
+            action: "disable_connector_capability".into(),
+            organization_name: "公益测试机构".into(),
+            request_id: Some("op-disable-01".into()),
+            candidate_revision_id: Some("emp-01:feishu-base-test-01:read_record:private".into()),
+            manifest_digest: None,
+            audience_scope: Some("private".into()),
+            audience_summary: "停用读取".into(),
+        };
+        let disable_body = json!({
+            "operationId": "op-disable-01",
+            "employeeId": "emp-01",
+            "resourceId": "feishu-base-test-01",
+            "operation": "read_record",
+            "audience": "private",
+        });
+        assert!(validate_confirmation_binding("/v1/admin/connectors/capabilities/disable", &disable_body, &disable_spec).is_ok());
+
+        let mut bad_disable_body = disable_body.clone();
+        bad_disable_body["operation"] = json!("update_field");
+        assert!(validate_confirmation_binding("/v1/admin/connectors/capabilities/disable", &bad_disable_body, &disable_spec).is_err());
     }
 }
 

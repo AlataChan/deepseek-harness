@@ -20,6 +20,10 @@ import {
   cloudClarificationClientSchema,
   cloudContinuationRecordClientSchema,
   type CloudContinuationRecordClient,
+  cloudConnectorPreviewClientSchema,
+  cloudConnectorResourceClientSchema,
+  cloudConnectorWriteBrokerContextSchema,
+  cloudConnectorWriteClientSchema,
   cloudDingTalkOrgStatusClientSchema,
   cloudFirstAdminBeginResultSchema,
   cloudGroupBindingBeginResultSchema,
@@ -30,6 +34,7 @@ import {
   cloudInviteInspectResultSchema,
   cloudOrgConnectionSummarySchema,
   cloudPhaseCReadinessClientSchema,
+  cloudPhaseDReadinessClientSchema,
   cloudPreflightResultSchema,
   cloudProjectPublicationBrokerContextSchema,
   cloudProjectPublicationRecordClientSchema,
@@ -159,6 +164,10 @@ export function apply(ctx: Context): void {
     const value = await call('desktopIm/getCloudPhaseCReadiness', {}, signal)
     return value === null || value === undefined ? null : cloudPhaseCReadinessClientSchema.parse(value)
   }
+  const getPhaseDReadiness = async (signal?: AbortSignal) => {
+    const value = await call('desktopIm/getCloudPhaseDReadiness', {}, signal)
+    return value === null || value === undefined ? null : cloudPhaseDReadinessClientSchema.parse(value)
+  }
   const getDingTalkStatus = async (signal?: AbortSignal) => cloudDingTalkOrgStatusClientSchema.parse(
     await call('desktopIm/getCloudDingTalkStatus', {}, signal),
   )
@@ -167,6 +176,7 @@ export function apply(ctx: Context): void {
     pickDirectory,
     getCapabilityStatus,
     getPhaseCReadiness,
+    getPhaseDReadiness,
     getDingTalkStatus,
     getStatus: async signal => residentAdminStatusSchema.parse(await call('desktopIm/getResidentAdminStatus', {}, signal)),
     configureEndpoint: async input => residentAdminStatusSchema.parse(await call('desktopIm/configureResidentAdmin', { input })),
@@ -253,6 +263,7 @@ export function apply(ctx: Context): void {
       pickDirectory,
       getCapabilityStatus,
       getPhaseCReadiness,
+      getPhaseDReadiness,
       listWorkspaceFiles: async workspaceDir => workspaceReleaseFileListResultSchema.parse(
         await call('desktopIm/listWorkspaceReleaseFiles', { workspaceDir }),
       ),
@@ -383,6 +394,30 @@ export function apply(ctx: Context): void {
       ),
       prepareBroker: async input => cloudProjectPublicationBrokerContextSchema.parse(
         await call('desktopIm/prepareCloudProjectPublicationBroker', { input }),
+      ),
+    },
+    connectors: {
+      getPhaseDReadiness: async () => getPhaseDReadiness(),
+      listResources: async filter => z.array(cloudConnectorResourceClientSchema).parse(
+        await call('desktopIm/listCloudConnectorResources', filter === undefined ? {} : { filter }),
+      ),
+      previewResource: async resourceId => cloudConnectorPreviewClientSchema.parse(
+        await call('desktopIm/previewCloudConnectorResource', { resourceId }),
+      ),
+      prepareWrite: async input => cloudConnectorWriteClientSchema.parse(
+        await call('desktopIm/prepareCloudConnectorWrite', { input }),
+      ),
+      listWrites: async filter => z.array(cloudConnectorWriteClientSchema).parse(
+        await call('desktopIm/listCloudConnectorWrites', filter === undefined ? {} : { filter }),
+      ),
+      prepareWriteBroker: async input => cloudConnectorWriteBrokerContextSchema.parse(
+        await call('desktopIm/prepareCloudConnectorWriteBroker', { input }),
+      ),
+      executeWrite: async input => z.object({
+        write: cloudConnectorWriteClientSchema,
+        idempotentReplay: z.boolean(),
+      }).strict().parse(
+        await call('desktopIm/executeCloudConnectorWrite', { input }),
       ),
     },
   } satisfies ResidentCloudActions

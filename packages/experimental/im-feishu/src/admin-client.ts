@@ -15,6 +15,7 @@ import { z } from 'zod'
 import {
   capabilityDisableStateSchema,
   cloudPhaseCReadinessSchema,
+  cloudPhaseDReadinessSchema,
   cloudReleaseValidationReportSchema,
   cloudWebReadinessSnapshotSchema,
   linuxCapabilityInventorySchema,
@@ -24,11 +25,27 @@ import {
   type CapabilityAudience,
   type CloudAudiencePerson,
   type CloudPhaseCReadinessSnapshot,
+  type CloudPhaseDReadinessSnapshot,
   type CloudReleaseManifest,
   type CloudReleaseValidationReport,
   type LinuxCapabilityInventory,
   type OptionalWebCapability,
 } from './cloud-release.ts'
+import {
+  cloudConnectorAuditEntrySchema,
+  cloudConnectorResourceSchema,
+  cloudConnectorWriteRecordSchema,
+  connectorCapabilityDisableStateSchema,
+  type CloudConnectorAuditEntry,
+  type CloudConnectorReconcileOutcome,
+  type CloudConnectorResourceRecord,
+  type CloudConnectorWriteRecord,
+  type CloudConnectorWriteState,
+  type ConnectorActionProof,
+  type ConnectorCapabilityDisableState,
+  type ConnectorOperation,
+  type EnrollFeishuBaseResourceInput,
+} from './cloud-connector-service.ts'
 import {
   activeDeploymentStateSchema,
   boundFeishuGroupRouteSchema,
@@ -2338,6 +2355,395 @@ export class RemoteResidentAdminClient {
       throw this.toError(response.statusCode, response.body, 'Revoking DingTalk group route failed')
     }
     return z.object({ route: boundDingTalkGroupRouteSchema }).strict().parse(response.body)
+  }
+
+  /**
+   * Read the Phase D connector readiness snapshot as an enrolled organization device.
+   *
+   * @param deviceToken - Revocable enrolled device token (`dsh-dev.*`).
+   * @returns Versioned Phase D readiness snapshot.
+   */
+  async getPhaseDReadinessWithDevice(deviceToken: string): Promise<CloudPhaseDReadinessSnapshot> {
+    const response = await this.postJson('/v1/org/phase-d/capabilities', {}, `Bearer ${deviceToken}`)
+    if (response.statusCode !== 200) {
+      throw this.toError(response.statusCode, response.body, 'Reading Phase D capabilities failed')
+    }
+    return cloudPhaseDReadinessSchema.parse(response.body)
+  }
+
+  /**
+   * Read the Phase D connector readiness snapshot and redacted audit log as an SSH-verified admin.
+   *
+   * @param adminSessionToken - SSH-verified administrator session token.
+   * @returns Phase D readiness snapshot plus redacted audit entries.
+   */
+  async getPhaseDAdminReadiness(
+    adminSessionToken: string,
+  ): Promise<CloudPhaseDReadinessSnapshot & { readonly audit: readonly CloudConnectorAuditEntry[] }> {
+    const response = await this.postJson('/v1/admin/phase-d/capabilities', {}, `Bearer ${adminSessionToken}`)
+    if (response.statusCode !== 200) {
+      throw this.toError(response.statusCode, response.body, 'Reading Phase D admin capabilities failed')
+    }
+    return cloudPhaseDReadinessSchema.extend({
+      audit: z.array(cloudConnectorAuditEntrySchema),
+    }).strict().parse(response.body)
+  }
+
+  /**
+   * List enrolled Phase D connector resources visible to this enrolled member device.
+   *
+   * @param deviceToken - Revocable enrolled device token.
+   * @param filter - Optional projectCode filter.
+   * @returns Non-secret enrolled connector resources.
+   */
+  async listConnectorResourcesWithDevice(
+    deviceToken: string,
+    filter: { readonly projectCode?: string | undefined } = {},
+  ): Promise<{ readonly resources: readonly CloudConnectorResourceRecord[] }> {
+    const response = await this.postJson('/v1/org/connectors/resources/list', filter, `Bearer ${deviceToken}`)
+    if (response.statusCode !== 200) {
+      throw this.toError(response.statusCode, response.body, 'Listing connector resources failed')
+    }
+    return z.object({ resources: z.array(cloudConnectorResourceSchema) }).strict().parse(response.body)
+  }
+
+  /**
+   * Preview one configured enrolled Feishu Base record with strict field projection under caller identity.
+   *
+   * @param deviceToken - Revocable enrolled device token.
+   * @param resourceId - Enrolled connector resource identifier.
+   * @returns Strictly projected record fields and digest.
+   */
+  async previewConnectorResourceWithDevice(
+    deviceToken: string,
+    resourceId: string,
+  ): Promise<{
+    readonly resourceId: string
+    readonly label: string
+    readonly recordId: string
+    readonly projectedFields: Readonly<Record<string, string | number | boolean | null>>
+    readonly recordDigest: string
+    readonly providerRequestId: string | null
+  }> {
+    const response = await this.postJson('/v1/org/connectors/resources/preview', { resourceId }, `Bearer ${deviceToken}`)
+    if (response.statusCode !== 200) {
+      throw this.toError(response.statusCode, response.body, 'Previewing connector record failed')
+    }
+    return z.object({
+      resourceId: z.string().min(1),
+      label: z.string().min(1),
+      recordId: z.string().min(1),
+      projectedFields: z.record(z.string(), z.union([z.string(), z.number(), z.boolean(), z.null()])),
+      recordDigest: z.string().regex(/^[0-9a-f]{64}$/),
+      providerRequestId: z.string().min(1).nullable(),
+    }).strict().parse(response.body)
+  }
+
+  /**
+   * Prepare an inert unapproved single-field write intent on an enrolled Feishu Base resource.
+   *
+   * @param deviceToken - Revocable enrolled device token.
+   * @param input - Target resource ID, proposed plain-text marker value, and optional metadata.
+   * @returns Persisted `prepared` write record with preview and immutable binding digest.
+   */
+  async prepareConnectorWriteWithDevice(
+    deviceToken: string,
+    input: {
+      readonly resourceId: string
+      readonly proposedValue: string
+      readonly reason?: string | undefined
+      readonly clientRequestId?: string | undefined
+      readonly audience?: 'private' | 'group' | undefined
+    },
+  ): Promise<{ readonly write: CloudConnectorWriteRecord }> {
+    const response = await this.postJson('/v1/org/connectors/writes/prepare', input, `Bearer ${deviceToken}`)
+    if (response.statusCode !== 200) {
+      throw this.toError(response.statusCode, response.body, 'Preparing connector write failed')
+    }
+    return z.object({ write: cloudConnectorWriteRecordSchema }).strict().parse(response.body)
+  }
+
+  /**
+   * List durable connector write intents visible to this enrolled device.
+   *
+   * @param deviceToken - Revocable enrolled device token.
+   * @param filter - Optional project, resource, task, or state filter.
+   * @returns Matching durable write records.
+   */
+  async listConnectorWritesWithDevice(
+    deviceToken: string,
+    filter: {
+      readonly projectCode?: string | undefined
+      readonly resourceId?: string | undefined
+      readonly taskId?: string | undefined
+      readonly state?: CloudConnectorWriteState | undefined
+    } = {},
+  ): Promise<{ readonly writes: readonly CloudConnectorWriteRecord[] }> {
+    const response = await this.postJson('/v1/org/connectors/writes/list', filter, `Bearer ${deviceToken}`)
+    if (response.statusCode !== 200) {
+      throw this.toError(response.statusCode, response.body, 'Listing connector writes failed')
+    }
+    return z.object({ writes: z.array(cloudConnectorWriteRecordSchema) }).strict().parse(response.body)
+  }
+
+  /**
+   * Inspect one durable connector write intent and its redacted audit trail.
+   *
+   * @param deviceToken - Revocable enrolled device token.
+   * @param writeId - Connector write UUID.
+   * @returns Write record and matching redacted audit entries.
+   */
+  async getConnectorWriteWithDevice(
+    deviceToken: string,
+    writeId: string,
+  ): Promise<{
+    readonly write: CloudConnectorWriteRecord
+    readonly audit: readonly CloudConnectorAuditEntry[]
+  }> {
+    const response = await this.postJson('/v1/org/connectors/writes/get', { writeId }, `Bearer ${deviceToken}`)
+    if (response.statusCode !== 200) {
+      throw this.toError(response.statusCode, response.body, 'Fetching connector write failed')
+    }
+    return z.object({
+      write: cloudConnectorWriteRecordSchema,
+      audit: z.array(cloudConnectorAuditEntrySchema),
+    }).strict().parse(response.body)
+  }
+
+  /**
+   * Issue a single-use exact-binding Ed25519 challenge for approving, rejecting, or reconciling a write.
+   *
+   * @param deviceToken - Revocable enrolled device token.
+   * @param input - Write ID, action, and expected immutable binding digest.
+   * @returns Challenge payload to sign via the enrolled device key before native confirmation.
+   */
+  async issueConnectorWriteChallengeWithDevice(
+    deviceToken: string,
+    input: {
+      readonly writeId: string
+      readonly action: 'approve' | 'reject' | 'reconcile'
+      readonly expectedBindingDigest: string
+    },
+  ): Promise<{
+    readonly challengeId: string
+    readonly writeId: string
+    readonly action: 'approve' | 'reject' | 'reconcile'
+    readonly bindingDigest: string
+    readonly canonicalMessage: string
+    readonly expiresAt: string
+  }> {
+    const response = await this.postJson('/v1/org/connectors/writes/challenge', input, `Bearer ${deviceToken}`)
+    if (response.statusCode !== 200) {
+      throw this.toError(response.statusCode, response.body, 'Issuing connector write challenge failed')
+    }
+    return z.object({
+      challengeId: z.uuid(),
+      writeId: z.uuid(),
+      action: z.enum(['approve', 'reject', 'reconcile']),
+      bindingDigest: z.string().regex(/^[0-9a-f]{64}$/),
+      canonicalMessage: z.string().min(1),
+      expiresAt: z.iso.datetime(),
+    }).strict().parse(response.body)
+  }
+
+  /**
+   * Submit a signed action-proof decision (`approve` or `reject`) for a prepared connector write.
+   *
+   * @param input - Decision, immutable expected target/value bindings, and signed `actionProof`.
+   * @returns Updated durable write record.
+   */
+  async decideConnectorWriteWithProof(input: {
+    readonly writeId: string
+    readonly decision: 'approve' | 'reject'
+    readonly expectedBindingDigest: string
+    readonly expectedResourceId?: string | undefined
+    readonly expectedRecordId?: string | undefined
+    readonly expectedFieldId?: string | undefined
+    readonly expectedFieldName?: string | undefined
+    readonly expectedProposedValueSha256?: string | undefined
+    readonly expectedAudience?: 'private' | 'group' | undefined
+    readonly reason?: string | undefined
+    readonly actionProof: ConnectorActionProof
+  }): Promise<{ readonly write: CloudConnectorWriteRecord }> {
+    const response = await this.postJson('/v1/org/connectors/writes/decide', input, undefined)
+    if (response.statusCode !== 200) {
+      throw this.toError(response.statusCode, response.body, 'Deciding connector write failed')
+    }
+    return z.object({ write: cloudConnectorWriteRecordSchema }).strict().parse(response.body)
+  }
+
+  /**
+   * Execute an already-approved connector write intent after live authorization and freshness rechecks.
+   *
+   * @param deviceToken - Revocable enrolled device token.
+   * @param input - Write ID and optional expected binding digest.
+   * @returns Settled, uncertain, or failed write record and idempotency replay flag.
+   */
+  async executeConnectorWriteWithDevice(
+    deviceToken: string,
+    input: {
+      readonly writeId: string
+      readonly expectedBindingDigest?: string | undefined
+    },
+  ): Promise<{ readonly write: CloudConnectorWriteRecord; readonly idempotentReplay: boolean }> {
+    const response = await this.postJson('/v1/org/connectors/writes/execute', input, `Bearer ${deviceToken}`)
+    if (response.statusCode !== 200) {
+      throw this.toError(response.statusCode, response.body, 'Executing approved connector write failed')
+    }
+    return z.object({
+      write: cloudConnectorWriteRecordSchema,
+      idempotentReplay: z.boolean(),
+    }).strict().parse(response.body)
+  }
+
+  /**
+   * Reconcile an indeterminate (`uncertain`) non-idempotent connector write with signed `actionProof`.
+   *
+   * @param input - Write ID, binding digest, reconciliation outcome, reason, and signed `actionProof`.
+   * @returns Updated reconciled write record.
+   */
+  async reconcileConnectorWriteWithProof(input: {
+    readonly writeId: string
+    readonly expectedBindingDigest: string
+    readonly outcome: CloudConnectorReconcileOutcome
+    readonly reason: string
+    readonly observedValue?: string | null | undefined
+    readonly actionProof: ConnectorActionProof
+  }): Promise<{ readonly write: CloudConnectorWriteRecord }> {
+    const response = await this.postJson('/v1/org/connectors/writes/reconcile', input, undefined)
+    if (response.statusCode !== 200) {
+      throw this.toError(response.statusCode, response.body, 'Reconciling uncertain connector write failed')
+    }
+    return z.object({ write: cloudConnectorWriteRecordSchema }).strict().parse(response.body)
+  }
+
+  /**
+   * Enroll or update one institution-authorized Feishu Base resource (SSH-verified admin session).
+   *
+   * @param adminSessionToken - SSH-verified administrator session token.
+   * @param input - Non-secret resource coordinates, projection, single writable field, and approvers.
+   * @returns Persisted resource record.
+   */
+  async enrollConnectorResource(
+    adminSessionToken: string,
+    input: EnrollFeishuBaseResourceInput,
+  ): Promise<{ readonly resource: CloudConnectorResourceRecord }> {
+    const response = await this.postJson('/v1/admin/connectors/resources/enroll', { ...input }, `Bearer ${adminSessionToken}`)
+    if (response.statusCode !== 200) {
+      throw this.toError(response.statusCode, response.body, 'Enrolling connector resource failed')
+    }
+    return z.object({ resource: cloudConnectorResourceSchema }).strict().parse(response.body)
+  }
+
+  /**
+   * Immediately revoke an enrolled connector resource (SSH-verified admin session).
+   *
+   * @param adminSessionToken - SSH-verified administrator session token.
+   * @param input - Target resource ID and optional reason.
+   * @returns Revoked resource record.
+   */
+  async revokeConnectorResource(
+    adminSessionToken: string,
+    input: { readonly resourceId: string; readonly reason?: string | undefined },
+  ): Promise<{ readonly resource: CloudConnectorResourceRecord }> {
+    const response = await this.postJson('/v1/admin/connectors/resources/revoke', input, `Bearer ${adminSessionToken}`)
+    if (response.statusCode !== 200) {
+      throw this.toError(response.statusCode, response.body, 'Revoking connector resource failed')
+    }
+    return z.object({ resource: cloudConnectorResourceSchema }).strict().parse(response.body)
+  }
+
+  /**
+   * Live-disable one `(employeeId, resourceId, operation, audience)` connector capability.
+   *
+   * @param adminSessionToken - SSH-verified administrator session token.
+   * @param input - Employee, resource, operation, audience, expected sequence, and idempotent operationId.
+   * @returns Recorded disablement state and new monotonic sequence.
+   */
+  async disableConnectorCapability(
+    adminSessionToken: string,
+    input: {
+      readonly employeeId: string
+      readonly resourceId: string
+      readonly operation: ConnectorOperation
+      readonly audience: 'private' | 'group'
+      readonly expectedConnectorAuthSeq: number
+      readonly operationId: string
+      readonly reason?: string | undefined
+    },
+  ): Promise<{
+    readonly disabled: ConnectorCapabilityDisableState
+    readonly connectorAuthSeq: number
+    readonly idempotentReplay: boolean
+  }> {
+    const response = await this.postJson('/v1/admin/connectors/capabilities/disable', input, `Bearer ${adminSessionToken}`)
+    if (response.statusCode !== 200) {
+      throw this.toError(response.statusCode, response.body, 'Disabling connector capability failed')
+    }
+    return z.object({
+      disabled: connectorCapabilityDisableStateSchema,
+      connectorAuthSeq: z.number().int().nonnegative(),
+      idempotentReplay: z.boolean(),
+    }).strict().parse(response.body)
+  }
+
+  /**
+   * Bind a delegated Feishu user token or caller-scoped gateway credential in protected host storage.
+   *
+   * @param adminSessionToken - SSH-verified administrator session token.
+   * @param input - Delegated user token or gateway bearer token payload (stored out-of-band, never echoed).
+   * @returns Redacted non-secret credential status summary.
+   */
+  async bindConnectorCredential(
+    adminSessionToken: string,
+    input:
+      | {
+        readonly kind: 'delegated_user_token'
+        readonly resourceId: string
+        readonly memberId: string
+        readonly feishuOpenId: string
+        readonly feishuUnionId?: string | null | undefined
+        readonly feishuAppId?: string | undefined
+        readonly feishuTenantKey?: string | undefined
+        readonly tokenType: string
+        readonly accessToken: string
+        readonly scopes: readonly string[]
+        readonly expiresAt: string
+      }
+      | {
+        readonly kind: 'caller_scoped_gateway'
+        readonly resourceId: string
+        readonly gatewayUrl?: string | undefined
+        readonly bearerToken: string
+        readonly expiresAt?: string | null | undefined
+      },
+  ): Promise<{ readonly credential: Readonly<Record<string, unknown>> }> {
+    const response = await this.postJson('/v1/admin/connectors/credentials/bind', input, `Bearer ${adminSessionToken}`)
+    if (response.statusCode !== 200) {
+      throw this.toError(response.statusCode, response.body, 'Binding connector credential failed')
+    }
+    return z.object({ credential: z.record(z.string(), z.unknown()) }).strict().parse(response.body)
+  }
+
+  /**
+   * Revoke a delegated user credential or gateway credential from protected host storage.
+   *
+   * @param adminSessionToken - SSH-verified administrator session token.
+   * @param input - Resource ID and optional memberId (omit memberId for gateway credential).
+   * @returns Removal flag and bumped `connectorAuthSeq`.
+   */
+  async revokeConnectorCredential(
+    adminSessionToken: string,
+    input: { readonly resourceId: string; readonly memberId?: string | null | undefined },
+  ): Promise<{ readonly removed: boolean; readonly connectorAuthSeq: number }> {
+    const response = await this.postJson('/v1/admin/connectors/credentials/revoke', input, `Bearer ${adminSessionToken}`)
+    if (response.statusCode !== 200) {
+      throw this.toError(response.statusCode, response.body, 'Revoking connector credential failed')
+    }
+    return z.object({
+      removed: z.boolean(),
+      connectorAuthSeq: z.number().int().nonnegative(),
+    }).strict().parse(response.body)
   }
 
   /**

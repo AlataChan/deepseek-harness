@@ -42,6 +42,7 @@ import {
 import { projectPublicationStateSchema } from './cloud-project-publication.ts'
 import { cloudClarificationStateSchema } from './cloud-clarification-store.ts'
 import { cloudScheduleDeliveryStatusSchema, cloudScheduleStateSchema } from './cloud-schedule-service.ts'
+import { cloudConnectorWriteStateSchema } from './cloud-connector-service.ts'
 
 /** Cordis plugin name for the enrolled-device cloud automation CLI. */
 export const name = 'im-cloud-cli'
@@ -98,6 +99,15 @@ const PRIVILEGED_REJECTED_VERBS = new Set([
   'dingtalk-participant-revoke',
   'dingtalk-group-confirm',
   'dingtalk-group-revoke',
+  'connector-enroll',
+  'connector-revoke',
+  'connector-disable-capability',
+  'connector-credential-bind',
+  'connector-credential-revoke',
+  'connector-write-approve',
+  'connector-write-reject',
+  'connector-write-decide',
+  'connector-write-reconcile',
 ])
 
 const cliStateSchema = z.object({
@@ -150,6 +160,13 @@ const USAGE_TEXT = [
   '  schedule-get      --schedule-id <uuid>',
   '  schedule-occurrences [--schedule-id <uuid>] [--project <code>] [--delivery-status <status>]',
   '  dingtalk-status',
+  '  capabilities-phase-d',
+  '  connectors-list   [--project <code>]',
+  '  connector-preview --resource-id <id>',
+  '  connector-write-prepare --resource-id <id> --value <text> [--reason <text>] [--client-request-id <id>] [--audience private|group]',
+  '  connector-writes-list [--project <code>] [--resource-id <id>] [--task-id <id>] [--state <state>]',
+  '  connector-write-get --write-id <uuid>',
+  '  connector-write-execute --write-id <uuid> [--expected-binding-digest <hex>]',
 ].join('\n')
 
 class CloudCliError extends Error {
@@ -377,6 +394,12 @@ export async function runCloudCliCommand(
       state: { type: 'string' },
       'schedule-id': { type: 'string' },
       'delivery-status': { type: 'string' },
+      'resource-id': { type: 'string' },
+      'write-id': { type: 'string' },
+      value: { type: 'string' },
+      reason: { type: 'string' },
+      audience: { type: 'string' },
+      'expected-binding-digest': { type: 'string' },
     },
   })
 
@@ -513,7 +536,14 @@ export async function runCloudCliCommand(
     case 'schedules-list':
     case 'schedule-get':
     case 'schedule-occurrences':
-    case 'dingtalk-status': {
+    case 'dingtalk-status':
+    case 'capabilities-phase-d':
+    case 'connectors-list':
+    case 'connector-preview':
+    case 'connector-write-prepare':
+    case 'connector-writes-list':
+    case 'connector-write-get':
+    case 'connector-write-execute': {
       if (!existingState) {
         throw new CloudCliError(2, 'CLI_NOT_ENROLLED', 'CLI device is not enrolled; run enroll-claim and enroll-complete first')
       }
@@ -827,6 +857,92 @@ export async function runCloudCliCommand(
       if (command === 'dingtalk-status') {
         const status = await client.getOrgDingTalkStatus(deviceToken)
         return { exitCode: 0, output: { ok: true, command, ...status } }
+      }
+
+      if (command === 'capabilities-phase-d') {
+        const readiness = await client.getPhaseDReadinessWithDevice(deviceToken)
+        return { exitCode: 0, output: { ok: true, command, readiness } }
+      }
+
+      if (command === 'connectors-list') {
+        const projectCode = typeof values.project === 'string' && values.project.trim() !== '' ? values.project.trim() : undefined
+        const listed = await client.listConnectorResourcesWithDevice(deviceToken, {
+          ...(projectCode !== undefined ? { projectCode } : {}),
+        })
+        return { exitCode: 0, output: { ok: true, command, ...listed } }
+      }
+
+      if (command === 'connector-preview') {
+        const resourceId = typeof values['resource-id'] === 'string' ? values['resource-id'].trim() : ''
+        if (!resourceId) throw new CloudCliError(2, 'RESOURCE_ID_REQUIRED', '--resource-id is required')
+        const preview = await client.previewConnectorResourceWithDevice(deviceToken, resourceId)
+        return { exitCode: 0, output: { ok: true, command, preview } }
+      }
+
+      if (command === 'connector-write-prepare') {
+        const resourceId = typeof values['resource-id'] === 'string' ? values['resource-id'].trim() : ''
+        const proposedValue = typeof values.value === 'string' ? values.value : undefined
+        if (!resourceId || proposedValue === undefined) {
+          throw new CloudCliError(2, 'INVALID_CONNECTOR_WRITE_ARGS', '--resource-id and --value are required')
+        }
+        const reason = typeof values.reason === 'string' && values.reason.trim() !== '' ? values.reason.trim() : undefined
+        const clientRequestId = typeof values['client-request-id'] === 'string' && values['client-request-id'].trim() !== ''
+          ? values['client-request-id'].trim()
+          : undefined
+        const rawAudience = typeof values.audience === 'string' && values.audience.trim() !== '' ? values.audience.trim() : undefined
+        if (rawAudience !== undefined && rawAudience !== 'private' && rawAudience !== 'group') {
+          throw new CloudCliError(2, 'INVALID_AUDIENCE', `Invalid --audience '${rawAudience}'`)
+        }
+        const prepared = await client.prepareConnectorWriteWithDevice(deviceToken, {
+          resourceId,
+          proposedValue,
+          ...(reason !== undefined ? { reason } : {}),
+          ...(clientRequestId !== undefined ? { clientRequestId } : {}),
+          ...(rawAudience !== undefined ? { audience: rawAudience } : {}),
+        })
+        return { exitCode: 0, output: { ok: true, command, ...prepared } }
+      }
+
+      if (command === 'connector-writes-list') {
+        const projectCode = typeof values.project === 'string' && values.project.trim() !== '' ? values.project.trim() : undefined
+        const resourceId = typeof values['resource-id'] === 'string' && values['resource-id'].trim() !== ''
+          ? values['resource-id'].trim()
+          : undefined
+        const taskId = typeof values['task-id'] === 'string' && values['task-id'].trim() !== '' ? values['task-id'].trim() : undefined
+        const rawState = typeof values.state === 'string' && values.state.trim() !== '' ? values.state.trim() : undefined
+        let state: z.infer<typeof cloudConnectorWriteStateSchema> | undefined
+        if (rawState !== undefined) {
+          const parsedState = cloudConnectorWriteStateSchema.safeParse(rawState)
+          if (!parsedState.success) throw new CloudCliError(2, 'INVALID_STATE_FILTER', `Invalid --state '${rawState}'`)
+          state = parsedState.data
+        }
+        const listed = await client.listConnectorWritesWithDevice(deviceToken, {
+          ...(projectCode !== undefined ? { projectCode } : {}),
+          ...(resourceId !== undefined ? { resourceId } : {}),
+          ...(taskId !== undefined ? { taskId } : {}),
+          ...(state !== undefined ? { state } : {}),
+        })
+        return { exitCode: 0, output: { ok: true, command, ...listed } }
+      }
+
+      if (command === 'connector-write-get') {
+        const writeId = typeof values['write-id'] === 'string' ? values['write-id'].trim() : ''
+        if (!writeId) throw new CloudCliError(2, 'WRITE_ID_REQUIRED', '--write-id is required')
+        const detail = await client.getConnectorWriteWithDevice(deviceToken, writeId)
+        return { exitCode: 0, output: { ok: true, command, ...detail } }
+      }
+
+      if (command === 'connector-write-execute') {
+        const writeId = typeof values['write-id'] === 'string' ? values['write-id'].trim() : ''
+        if (!writeId) throw new CloudCliError(2, 'WRITE_ID_REQUIRED', '--write-id is required')
+        const expectedBindingDigest = typeof values['expected-binding-digest'] === 'string' && values['expected-binding-digest'].trim() !== ''
+          ? values['expected-binding-digest'].trim().toLowerCase()
+          : undefined
+        const executed = await client.executeConnectorWriteWithDevice(deviceToken, {
+          writeId,
+          ...(expectedBindingDigest !== undefined ? { expectedBindingDigest } : {}),
+        })
+        return { exitCode: 0, output: { ok: true, command, ...executed } }
       }
 
       // status

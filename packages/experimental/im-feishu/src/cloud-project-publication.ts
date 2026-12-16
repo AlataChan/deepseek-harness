@@ -42,6 +42,7 @@ import { assessGroupAudience, composeGroupAudience, type GroupMembershipObservat
 import { identifierFamilies, personKey, type VerifiedPerson } from './person-identity.ts'
 import { readSnapshotManifest } from './project-publication.ts'
 import type { TextPublicationSendOutcome } from './publication-types.ts'
+import type { CloudConnectorService } from './cloud-connector-service.ts'
 
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/
 
@@ -792,6 +793,7 @@ export class CloudProjectPublicationService {
   private audienceRefresher: GroupAudienceRefresher | undefined
   private approvalCardSender: ProjectPublicationApprovalCardSender | undefined
   private dingTalkOwnerResolver: ((memberId: string, projectCode: string) => readonly string[]) | undefined
+  private cloudConnectorService: CloudConnectorService | undefined
   private serialTail: Promise<unknown> = Promise.resolve()
 
   /**
@@ -834,6 +836,16 @@ export class CloudProjectPublicationService {
    */
   attachManagerDmVerifier(verifier: ManagerPrivateDmVerifier | undefined): void {
     this.dmVerifier = verifier
+  }
+
+  /**
+   * Attach Phase D connector service so private-to-group publications recheck live recipient
+   * readability of every referenced Feishu Base record before approval and dispatch.
+   *
+   * @param connectorService - Durable Phase D connector service.
+   */
+  attachCloudConnectorService(connectorService: CloudConnectorService | undefined): void {
+    this.cloudConnectorService = connectorService
   }
 
   /**
@@ -3357,6 +3369,26 @@ export class CloudProjectPublicationService {
     if (!exposure.ok) {
       const suspend = exposure.code === 'AUDIENCE_UNRESOLVED' || exposure.code === 'AUDIENCE_UNGRANTED_MEMBER'
       return { ok: false, code: exposure.code, reason: exposure.reason, suspend }
+    }
+    if (this.cloudConnectorService !== undefined) {
+      const liveMembers = canonicalizeGroupAudienceMembers(exposure.observation.members)
+      const connectorVerdict = await this.cloudConnectorService.verifyTaskRecordRefsForDelivery({
+        deliveryKey: record.deliveryKey,
+        taskId: record.taskId,
+        revisionId: record.revisionId,
+        employeeId: record.employeeId,
+        projectCode: record.projectCode,
+        audience: 'group',
+        recipients: liveMembers.map(pk => ({ memberId: null, personKey: pk })),
+      })
+      if (!connectorVerdict.allowed) {
+        return {
+          ok: false,
+          code: 'SOURCE_UNREADABLE',
+          reason: connectorVerdict.reason,
+          suspend: connectorVerdict.code === 'CONNECTOR_RECORD_UNVERIFIABLE' || connectorVerdict.code === 'RECIPIENT_SCOPE_UNVERIFIABLE',
+        }
+      }
     }
     const approvers = this.resolveDesignatedApproversForRevision(exposure.revision, exposure.route)
     if (!approvers.some(a => a.personKey === options.decidingManagerPersonKey)) {

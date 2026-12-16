@@ -514,7 +514,7 @@ export function apply(ctx, config) {
 
     // 1. Verify truthful Phase C capability readiness on real shipped resident profile!
     const probed = await boot1.adminClient.probeCapabilities()
-    expect(probed.capabilities.manifestVersions).toEqual([1, 2, 3, CLOUD_RELEASE_MANIFEST_V4])
+    expect(probed.capabilities.manifestVersions).toEqual(expect.arrayContaining([1, 2, 3, CLOUD_RELEASE_MANIFEST_V4]))
     const readiness = await boot1.adminClient.getOrgPhaseCReadiness(firstAdmin.deviceToken)
     expect(readiness.scheduling.mounted).toBe(true)
     expect(readiness.scheduling.qualified).toBe(true)

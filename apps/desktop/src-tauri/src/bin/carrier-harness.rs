@@ -3,8 +3,9 @@
 use dsh_desktop::admin_broker::{AdminConfirmationSpec, ConfirmationDriver};
 use dsh_desktop::carrier::ShutdownOutcome;
 use dsh_desktop::{
-    forward_carrier_events, AdminBroker, AdminBrokerApiRequestArgs, CacheBundleArgs, DesktopShell,
-    ExchangeAdminSessionArgs, ProjectPublicationBrokerArgs, RuntimeConfig, SshInstallArgs,
+    forward_carrier_events, AdminBroker, AdminBrokerApiRequestArgs, CacheBundleArgs,
+    ConnectorWriteBrokerArgs, DesktopShell, ExchangeAdminSessionArgs, ProjectPublicationBrokerArgs,
+    RuntimeConfig, SshInstallArgs,
     SshVerifyChallengeArgs, TrustSshHostKeyArgs,
 };
 use serde::Deserialize;
@@ -215,6 +216,18 @@ fn dispatch(
             let args: ProjectPublicationBrokerArgs =
                 serde_json::from_value(request.args).map_err(|e| e.to_string())?;
             return match broker.confirm_project_publication(&args) {
+                Ok(res) => reply_ok(
+                    out,
+                    request.id,
+                    serde_json::to_value(res).map_err(|e| e.to_string())?,
+                ),
+                Err(error) => reply_err(out, request.id, error),
+            };
+        }
+        "admin_broker_confirm_connector_write" => {
+            let args: ConnectorWriteBrokerArgs =
+                serde_json::from_value(request.args).map_err(|e| e.to_string())?;
+            return match broker.confirm_connector_write(&args) {
                 Ok(res) => reply_ok(
                     out,
                     request.id,

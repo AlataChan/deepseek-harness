@@ -15,11 +15,13 @@ import type {
   CloudCapabilityStatusClient,
   CloudOrgConnectionSummary,
   CloudPhaseCReadinessClient,
+  CloudPhaseDReadinessClient,
   CloudPreflightInput,
   CloudPreflightResult,
   CloudPublicationRequestSubmitInput,
   CloudPublicationRequestSubmitResult,
   CloudReviewedFileEvidence,
+  CloudSeatConnectorGrantsClient,
   CloudSeatWebGrantsClient,
   CloudValidationReportClient,
   LinuxCapabilitiesSnapshot,
@@ -54,6 +56,7 @@ export interface CloudReleaseReviewActions {
   pickDirectory(this: void): Promise<string | null>
   getCapabilityStatus?(this: void, signal?: AbortSignal): Promise<CloudCapabilityStatusClient | null>
   getPhaseCReadiness?(this: void, signal?: AbortSignal): Promise<CloudPhaseCReadinessClient | null>
+  getPhaseDReadiness?(this: void, signal?: AbortSignal): Promise<CloudPhaseDReadinessClient | null>
   listWorkspaceFiles(this: void, workspaceDir: string): Promise<WorkspaceReleaseFileListResult>
   preflight(this: void, input: CloudPreflightInput): Promise<CloudPreflightResult>
   validateOnServer(this: void, input: CloudPreflightInput): Promise<{
@@ -89,6 +92,7 @@ export function CloudReleaseReviewForm({
   orgStatus,
   capabilityStatus: injectedCapabilityStatus,
   phaseCReadiness: injectedPhaseCReadiness,
+  phaseDReadiness: injectedPhaseDReadiness,
   actions,
   onSubmitted,
   publishDirect,
@@ -101,6 +105,7 @@ export function CloudReleaseReviewForm({
   orgStatus: CloudOrgConnectionSummary | null
   capabilityStatus?: CloudCapabilityStatusClient | null | undefined
   phaseCReadiness?: CloudPhaseCReadinessClient | null | undefined
+  phaseDReadiness?: CloudPhaseDReadinessClient | null | undefined
   actions: CloudReleaseReviewActions
   onSubmitted?: (result: CloudPublicationRequestSubmitResult) => void
   publishDirect?: SharedEmployeeActions['publish'] | undefined
@@ -157,9 +162,22 @@ export function CloudReleaseReviewForm({
   const [restoreGroupFetch, setRestoreGroupFetch] = useState(false)
   const [fetchedCapabilityStatus, setFetchedCapabilityStatus] = useState<CloudCapabilityStatusClient | null>(null)
   const [fetchedPhaseCReadiness, setFetchedPhaseCReadiness] = useState<CloudPhaseCReadinessClient | null>(null)
+  const [fetchedPhaseDReadiness, setFetchedPhaseDReadiness] = useState<CloudPhaseDReadinessClient | null>(null)
+  const [connectorGrantsByResource, setConnectorGrantsByResource] = useState<Record<string, {
+    readonly privateRead: boolean
+    readonly privateWrite: boolean
+    readonly groupRead: boolean
+    readonly groupWrite: boolean
+    readonly restorePrivateRead: boolean
+    readonly restorePrivateWrite: boolean
+    readonly restoreGroupRead: boolean
+    readonly restoreGroupWrite: boolean
+  }>>({})
   const liveCapabilityStatus = injectedCapabilityStatus !== undefined ? injectedCapabilityStatus : fetchedCapabilityStatus
   const livePhaseCReadiness = injectedPhaseCReadiness !== undefined ? injectedPhaseCReadiness : fetchedPhaseCReadiness
+  const livePhaseDReadiness = injectedPhaseDReadiness !== undefined ? injectedPhaseDReadiness : fetchedPhaseDReadiness
   const supportsManifestV4 = Boolean(inventory?.manifestVersions.includes(4))
+  const supportsManifestV5 = Boolean(inventory?.manifestVersions.includes(5))
   useEffect(() => {
     if (selectedPaths.length === 0) {
       setGroupReadable(false)
@@ -184,6 +202,14 @@ export function CloudReleaseReviewForm({
       .catch(() => { if (!controller.signal.aborted) setFetchedPhaseCReadiness(null) })
     return () => { controller.abort() }
   }, [actions, injectedPhaseCReadiness, orgStatus?.connected, orgStatus?.tenantId, supportsManifestV4])
+  useEffect(() => {
+    if (injectedPhaseDReadiness !== undefined || !orgStatus?.connected || !supportsManifestV5 || !actions.getPhaseDReadiness) return
+    const controller = new AbortController()
+    void actions.getPhaseDReadiness(controller.signal)
+      .then((next) => { if (!controller.signal.aborted) setFetchedPhaseDReadiness(next) })
+      .catch(() => { if (!controller.signal.aborted) setFetchedPhaseDReadiness(null) })
+    return () => { controller.abort() }
+  }, [actions, injectedPhaseDReadiness, orgStatus?.connected, orgStatus?.tenantId, supportsManifestV5])
 
   const [preflightResult, setPreflightResult] = useState<CloudPreflightResult | null>(null)
   const [linuxValidation, setLinuxValidation] = useState<CloudValidationReportClient | null>(null)
@@ -351,6 +377,7 @@ export function CloudReleaseReviewForm({
     setRestorePrivateFetch(false)
     setRestoreGroupSearch(false)
     setRestoreGroupFetch(false)
+    setConnectorGrantsByResource({})
   }
 
   const supportsManifestV3 = Boolean(inventory?.manifestVersions.includes(3))
@@ -372,6 +399,113 @@ export function CloudReleaseReviewForm({
     employeeDisables.some(item => item.capability === cap && item.audience === aud)
   const hasAnyWebGrant = isSingleEmployeeReview && selectedWorkflow === null
     && (privateWebSearch || privateWebFetch || groupWebSearch || groupWebFetch)
+
+  const projectConnectorResources = isSingleEmployeeReview && selectedWorkflow === null && supportsManifestV5
+    ? (livePhaseDReadiness?.resources ?? []).filter(
+      res => res.status === 'active' && (projectCode.trim() === '' || res.projectCode === projectCode.trim()),
+    )
+    : []
+  const connectorDisables = !employeeDetail && selectedCandidate?.kind === 'employee'
+    ? (livePhaseDReadiness?.disabledCapabilities ?? []).filter(item => item.employeeId === selectedCandidate.id)
+    : []
+  const isConnectorDisabledFor = (resourceId: string, op: 'read_record' | 'update_field', aud: 'private' | 'group') =>
+    connectorDisables.some(item => item.resourceId === resourceId && item.operation === op && item.audience === aud)
+  const connectorGrantFor = (resourceId: string) => connectorGrantsByResource[resourceId] ?? {
+    privateRead: false,
+    privateWrite: false,
+    groupRead: false,
+    groupWrite: false,
+    restorePrivateRead: false,
+    restorePrivateWrite: false,
+    restoreGroupRead: false,
+    restoreGroupWrite: false,
+  }
+  const updateConnectorGrant = (
+    resourceId: string,
+    patch: Partial<{
+      readonly privateRead: boolean
+      readonly privateWrite: boolean
+      readonly groupRead: boolean
+      readonly groupWrite: boolean
+      readonly restorePrivateRead: boolean
+      readonly restorePrivateWrite: boolean
+      readonly restoreGroupRead: boolean
+      readonly restoreGroupWrite: boolean
+    }>,
+  ) => {
+    setConnectorGrantsByResource(prev => ({
+      ...prev,
+      [resourceId]: {
+        ...(prev[resourceId] ?? {
+          privateRead: false,
+          privateWrite: false,
+          groupRead: false,
+          groupWrite: false,
+          restorePrivateRead: false,
+          restorePrivateWrite: false,
+          restoreGroupRead: false,
+          restoreGroupWrite: false,
+        }),
+        ...patch,
+      },
+    }))
+  }
+  const buildConnectorGrantsPayload = (): CloudSeatConnectorGrantsClient | undefined => {
+    if (!isSingleEmployeeReview || selectedWorkflow !== null || !supportsManifestV5) return undefined
+    const privResources: CloudSeatConnectorGrantsClient['private']['resources'] = []
+    const groupResources: CloudSeatConnectorGrantsClient['group']['resources'] = []
+    const restorePriv: CloudSeatConnectorGrantsClient['private']['resources'] = []
+    const restoreGroup: CloudSeatConnectorGrantsClient['group']['resources'] = []
+    for (const res of projectConnectorResources) {
+      const state = connectorGrantFor(res.resourceId)
+      if (state.privateRead || state.privateWrite) {
+        privResources.push({
+          resourceId: res.resourceId,
+          connectorKind: 'feishu_base',
+          readRecord: state.privateRead,
+          updateField: state.privateWrite,
+        })
+        if ((state.privateRead && state.restorePrivateRead) || (state.privateWrite && state.restorePrivateWrite)) {
+          restorePriv.push({
+            resourceId: res.resourceId,
+            connectorKind: 'feishu_base',
+            readRecord: state.privateRead && state.restorePrivateRead,
+            updateField: state.privateWrite && state.restorePrivateWrite,
+          })
+        }
+      }
+      if (state.groupRead || state.groupWrite) {
+        groupResources.push({
+          resourceId: res.resourceId,
+          connectorKind: 'feishu_base',
+          readRecord: state.groupRead,
+          updateField: state.groupWrite,
+        })
+        if ((state.groupRead && state.restoreGroupRead) || (state.groupWrite && state.restoreGroupWrite)) {
+          restoreGroup.push({
+            resourceId: res.resourceId,
+            connectorKind: 'feishu_base',
+            readRecord: state.groupRead && state.restoreGroupRead,
+            updateField: state.groupWrite && state.restoreGroupWrite,
+          })
+        }
+      }
+    }
+    if (privResources.length === 0 && groupResources.length === 0) return undefined
+    return {
+      private: { resources: privResources },
+      group: { resources: groupResources },
+      ...(restorePriv.length > 0 || restoreGroup.length > 0
+        ? {
+          restore: {
+            ...(restorePriv.length > 0 ? { private: { resources: restorePriv } } : {}),
+            ...(restoreGroup.length > 0 ? { group: { resources: restoreGroup } } : {}),
+          },
+        }
+        : {}),
+    }
+  }
+  const hasAnyConnectorGrant = buildConnectorGrantsPayload() !== undefined
 
   const buildWebGrantsPayload = (): CloudSeatWebGrantsClient | undefined => {
     if (!hasAnyWebGrant) return undefined
@@ -406,6 +540,7 @@ export function CloudReleaseReviewForm({
     const reviewedFiles = buildReviewedFiles()
     const isWorkflowRelease = !direct && selectedWorkflow !== null
     const webGrants = direct || isWorkflowRelease ? undefined : buildWebGrantsPayload()
+    const connectorGrants = direct || isWorkflowRelease ? undefined : buildConnectorGrantsPayload()
     const supportsProjectMaterialTools = Boolean(
       inventory?.installedTools.includes('project_material_search')
       && inventory.installedTools.includes('save_task_deliverable'),
@@ -432,6 +567,7 @@ export function CloudReleaseReviewForm({
       defaultModelCredentialRef: modelCredentialRef.trim(),
       stripLocalOnlyCapabilities: stripLocalOnly,
       ...(webGrants !== undefined ? { webGrants } : {}),
+      ...(connectorGrants !== undefined ? { connectorGrants } : {}),
       ...(!direct && supportsProjectMaterialTools && enableProjectMaterialTools ? { enableProjectMaterialTools: true } : {}),
       desiredAudience: {
         dmMode: 'verified_grant_only',
@@ -910,6 +1046,143 @@ export function CloudReleaseReviewForm({
         </div>
       )}
 
+      {isSingleEmployeeReview && selectedWorkflow === null && (
+        <div className={css.manualSection} data-testid="review-connectors-section">
+          <h4>{t('cloudReviewConnectorsHeading')}</h4>
+          <p className={css.hint}>{t('cloudReviewConnectorsHint')}</p>
+          {!supportsManifestV5 ? (
+            <div className={css.warningBox} role="note" data-testid="review-connectors-unsupported-server">
+              <span>{t('cloudReviewConnectorsUnsupportedServer')}</span>
+            </div>
+          ) : projectConnectorResources.length === 0 ? (
+            <p className={css.hint} data-testid="review-connectors-none-enrolled">
+              {t('cloudReviewConnectorsNoneEnrolled')}
+            </p>
+          ) : (
+            <div className={css.fields} data-testid="review-connectors-list">
+              {projectConnectorResources.map((res) => {
+                const state = connectorGrantFor(res.resourceId)
+                return (
+                  <div key={res.resourceId} className={css.panel} data-testid={`review-connector-${res.resourceId}`}>
+                    <strong>{`${res.label} (${res.resourceId})`}</strong>
+                    <div className={css.fields}>
+                      <label className={css.checkboxRow}>
+                        <input
+                          type="checkbox"
+                          checked={state.privateRead}
+                          disabled={busy || !res.readEnabled}
+                          data-testid={`review-connector-${res.resourceId}-private-read`}
+                          onChange={(e) => {
+                            updateConnectorGrant(res.resourceId, {
+                              privateRead: e.target.checked,
+                              ...(!e.target.checked ? { restorePrivateRead: false } : {}),
+                            })
+                          }}
+                        />
+                        <span>{t('cloudReviewConnectorRead')}</span>
+                      </label>
+                      <label className={css.checkboxRow}>
+                        <input
+                          type="checkbox"
+                          checked={state.privateWrite}
+                          disabled={busy || !res.writeEnabled}
+                          data-testid={`review-connector-${res.resourceId}-private-write`}
+                          onChange={(e) => {
+                            updateConnectorGrant(res.resourceId, {
+                              privateWrite: e.target.checked,
+                              ...(!e.target.checked ? { restorePrivateWrite: false } : {}),
+                            })
+                          }}
+                        />
+                        <span>{t('cloudReviewConnectorWrite')}</span>
+                      </label>
+                      {state.privateRead && isConnectorDisabledFor(res.resourceId, 'read_record', 'private') && (
+                        <label className={css.checkboxRow}>
+                          <input
+                            type="checkbox"
+                            checked={state.restorePrivateRead}
+                            disabled={busy}
+                            data-testid={`review-connector-${res.resourceId}-restore-private-read`}
+                            onChange={(e) => { updateConnectorGrant(res.resourceId, { restorePrivateRead: e.target.checked }) }}
+                          />
+                          <span>{t('cloudReviewConnectorRestoreRead')}</span>
+                        </label>
+                      )}
+                      {state.privateWrite && isConnectorDisabledFor(res.resourceId, 'update_field', 'private') && (
+                        <label className={css.checkboxRow}>
+                          <input
+                            type="checkbox"
+                            checked={state.restorePrivateWrite}
+                            disabled={busy}
+                            data-testid={`review-connector-${res.resourceId}-restore-private-write`}
+                            onChange={(e) => { updateConnectorGrant(res.resourceId, { restorePrivateWrite: e.target.checked }) }}
+                          />
+                          <span>{t('cloudReviewConnectorRestoreWrite')}</span>
+                        </label>
+                      )}
+                      <label className={css.checkboxRow}>
+                        <input
+                          type="checkbox"
+                          checked={state.groupRead}
+                          disabled={busy || !res.readEnabled}
+                          data-testid={`review-connector-${res.resourceId}-group-read`}
+                          onChange={(e) => {
+                            updateConnectorGrant(res.resourceId, {
+                              groupRead: e.target.checked,
+                              ...(!e.target.checked ? { restoreGroupRead: false } : {}),
+                            })
+                          }}
+                        />
+                        <span>{t('cloudReviewConnectorGroupRead')}</span>
+                      </label>
+                      <label className={css.checkboxRow}>
+                        <input
+                          type="checkbox"
+                          checked={state.groupWrite}
+                          disabled={busy || !res.writeEnabled}
+                          data-testid={`review-connector-${res.resourceId}-group-write`}
+                          onChange={(e) => {
+                            updateConnectorGrant(res.resourceId, {
+                              groupWrite: e.target.checked,
+                              ...(!e.target.checked ? { restoreGroupWrite: false } : {}),
+                            })
+                          }}
+                        />
+                        <span>{t('cloudReviewConnectorGroupWrite')}</span>
+                      </label>
+                      {state.groupRead && isConnectorDisabledFor(res.resourceId, 'read_record', 'group') && (
+                        <label className={css.checkboxRow}>
+                          <input
+                            type="checkbox"
+                            checked={state.restoreGroupRead}
+                            disabled={busy}
+                            data-testid={`review-connector-${res.resourceId}-restore-group-read`}
+                            onChange={(e) => { updateConnectorGrant(res.resourceId, { restoreGroupRead: e.target.checked }) }}
+                          />
+                          <span>{t('cloudReviewConnectorRestoreRead')}</span>
+                        </label>
+                      )}
+                      {state.groupWrite && isConnectorDisabledFor(res.resourceId, 'update_field', 'group') && (
+                        <label className={css.checkboxRow}>
+                          <input
+                            type="checkbox"
+                            checked={state.restoreGroupWrite}
+                            disabled={busy}
+                            data-testid={`review-connector-${res.resourceId}-restore-group-write`}
+                            onChange={(e) => { updateConnectorGrant(res.resourceId, { restoreGroupWrite: e.target.checked }) }}
+                          />
+                          <span>{t('cloudReviewConnectorRestoreWrite')}</span>
+                        </label>
+                      )}
+                    </div>
+                  </div>
+                )
+              })}
+            </div>
+          )}
+        </div>
+      )}
+
       {!employeeDetail && <div className={css.field} data-testid="review-audience-section">
         <label htmlFor="cloud-release-audience">{t('cloudReviewAudienceTitle')}</label>
         <select id="cloud-release-audience"
@@ -1010,13 +1283,18 @@ export function CloudReleaseReviewForm({
           <span>{t('cloudReviewWorkflowDirectBlocked')}</span>
         </div>
       )}
+      {publishDirect && selectedCandidate?.kind === 'employee' && hasAnyConnectorGrant && (
+        <div className={css.warningBox} role="note" data-testid="review-connector-direct-blocked">
+          <span>{t('cloudReviewConnectorDirectBlocked')}</span>
+        </div>
+      )}
       <div className={css.actions}>
         {publishDirect && selectedCandidate?.kind === 'employee' && <button
           type="button"
           data-testid="review-publish-everyone"
           disabled={
             busy || scanning || !canSubmit || published
-            || hasAnyWebGrant || selectedWorkflow !== null || requestedWorkflowUnsupported
+            || hasAnyWebGrant || hasAnyConnectorGrant || selectedWorkflow !== null || requestedWorkflowUnsupported
           }
           onClick={() => void handleSubmit(true)}
         >

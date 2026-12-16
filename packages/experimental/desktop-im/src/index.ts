@@ -62,6 +62,13 @@ import type {
   CloudInviteInspectResult,
   CloudOrgConnectionSummary,
   CloudPhaseCReadinessClient,
+  CloudPhaseDReadinessClient,
+  CloudConnectorPreviewClient,
+  CloudConnectorResourceClient,
+  CloudConnectorWriteBrokerContext,
+  CloudConnectorWriteBrokerPrepareInput,
+  CloudConnectorWriteClient,
+  CloudConnectorWritePrepareInput,
   CloudPreflightInput,
   CloudPreflightResult,
   CloudProbeResult,
@@ -1350,6 +1357,95 @@ export default class DesktopIm extends TypertRemoteService {
   ): Promise<CloudProjectPublicationBrokerContext> {
     await this.ensureReady()
     return this.cloudPublishStore.prepareCloudProjectPublicationBroker(input)
+  }
+
+  /**
+   * Read the versioned Phase D institution connector readiness snapshot.
+   * @returns Phase D readiness snapshot, or null when the connected server does not support manifest v5.
+   */
+  @Remote
+  async getCloudPhaseDReadiness(): Promise<CloudPhaseDReadinessClient | null> {
+    await this.ensureReady()
+    return this.cloudPublishStore.getPhaseDReadiness()
+  }
+
+  /**
+   * List enrolled non-secret Phase D connector resources visible to this enrolled device.
+   * @param filter - Optional projectCode filter.
+   * @returns Enrolled connector resource records.
+   */
+  @Remote
+  async listCloudConnectorResources(
+    filter?: { readonly projectCode?: string | undefined },
+  ): Promise<readonly CloudConnectorResourceClient[]> {
+    await this.ensureReady()
+    return this.cloudPublishStore.listConnectorResources(filter)
+  }
+
+  /**
+   * Preview one configured Feishu Base record with strict field projection under caller permissions.
+   * @param resourceId - Enrolled connector resource identifier.
+   * @returns Strictly projected fields and canonical digest.
+   */
+  @Remote
+  async previewCloudConnectorResource(resourceId: string): Promise<CloudConnectorPreviewClient> {
+    await this.ensureReady()
+    return this.cloudPublishStore.previewConnectorResource(resourceId)
+  }
+
+  /**
+   * Prepare an inert single-field business write intent for Desktop approval.
+   * @param input - Target resource ID, proposed plain-text marker value, and optional metadata.
+   * @returns Persisted `prepared` write record.
+   */
+  @Remote
+  async prepareCloudConnectorWrite(input: CloudConnectorWritePrepareInput): Promise<CloudConnectorWriteClient> {
+    await this.ensureReady()
+    return this.cloudPublishStore.prepareConnectorWrite(input)
+  }
+
+  /**
+   * List durable Phase D connector write intents visible to this enrolled device.
+   * @param filter - Optional project, resource, task, or state filter.
+   * @returns Matching durable write records.
+   */
+  @Remote
+  async listCloudConnectorWrites(filter?: {
+    readonly projectCode?: string | undefined
+    readonly resourceId?: string | undefined
+    readonly taskId?: string | undefined
+    readonly state?: CloudConnectorWriteClient['state'] | undefined
+  }): Promise<readonly CloudConnectorWriteClient[]> {
+    await this.ensureReady()
+    return this.cloudPublishStore.listConnectorWrites(filter)
+  }
+
+  /**
+   * Prepare pinned TLS metadata and a single-use action-bound Ed25519 proof for native
+   * Desktop confirmation of a Phase D connector write decision or reconciliation.
+   * @param input - Write UUID and exact action (`approve`, `reject`, or `reconcile`).
+   * @returns Live write record, pinned TLS trust anchor, and single-use `actionProof`.
+   */
+  @Remote
+  async prepareCloudConnectorWriteBroker(
+    input: CloudConnectorWriteBrokerPrepareInput,
+  ): Promise<CloudConnectorWriteBrokerContext> {
+    await this.ensureReady()
+    return this.cloudPublishStore.prepareConnectorWriteBroker(input)
+  }
+
+  /**
+   * Execute an already-approved Phase D connector write after live pre-dispatch rechecks.
+   * @param input - Write UUID and optional expected binding digest.
+   * @returns Durable post-dispatch write record and idempotent replay flag.
+   */
+  @Remote
+  async executeCloudConnectorWrite(input: {
+    readonly writeId: string
+    readonly expectedBindingDigest?: string | undefined
+  }): Promise<{ readonly write: CloudConnectorWriteClient; readonly idempotentReplay: boolean }> {
+    await this.ensureReady()
+    return this.cloudPublishStore.executeConnectorWrite(input)
   }
 
   /** Register a generic card kind on the existing Feishu connection.

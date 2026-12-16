@@ -30,6 +30,9 @@ import { linesFromEvents, recallExcerpt } from './private-recall.ts'
 import {
   decideTaskTool,
   requestedPaths,
+  FEISHU_BASE_GET_RECORD_TOOL,
+  FEISHU_BASE_PREPARE_RECORD_UPDATE_TOOL,
+  OPTIONAL_CONNECTOR_TOOLS,
   OPTIONAL_WEB_TOOLS,
   PRIVATE_PILOT_TOOLS,
   PROJECT_MATERIAL_TOOLS,
@@ -79,6 +82,17 @@ import {
   cloudProjectPublicationsDomainSpec,
   type ProjectPublicationOutboundSender,
 } from './cloud-project-publication.ts'
+import {
+  CloudConnectorError,
+  CloudConnectorService,
+  cloudConnectorsDomainSpec,
+} from './cloud-connector-service.ts'
+import { FeishuBaseCredentialStore } from './feishu-base-credentials.ts'
+import {
+  FeishuBaseProvider,
+  MAX_FEISHU_BASE_TEXT_VALUE_CHARS,
+} from './feishu-base-provider.ts'
+import type { HttpFetchFn } from './feishu-outbound.ts'
 import {
   installResidentWebAdapter,
   inspectResidentWebReadiness,
@@ -205,6 +219,9 @@ declare module '@deepseek-ai/cordis' {
     imCloudClarifications?: CloudClarificationStore
     imCloudSchedules?: CloudScheduleService
     imCloudDingTalk?: CloudDingTalkStore
+    imCloudConnectors?: CloudConnectorService
+    imConnectorFeishuBaseProvider?: FeishuBaseProvider
+    imConnectorFeishuBaseFetch?: HttpFetchFn
     imCloudScheduleSender?: CloudScheduleRuntimeHooks['sendOutboundMessage']
     imProjectPublicationSender?: ProjectPublicationOutboundSender
     imAdminTlsAddress?: { readonly host: string; readonly port: number }
@@ -785,6 +802,7 @@ export async function apply(ctx: Context, rawConfig: RuntimePluginRawConfig): Pr
     let liveDeploymentStore: CloudDeploymentStore | undefined
     let liveArtifactStore: CloudArtifactStore | undefined
     let liveDingTalkStore: CloudDingTalkStore | undefined
+    let liveConnectorService: CloudConnectorService | undefined
     if (tasks !== undefined || config.adminTls !== undefined) {
       const authority = tasks
       const boundTeams = teamExecution
@@ -1012,6 +1030,50 @@ export async function apply(ctx: Context, rawConfig: RuntimePluginRawConfig): Pr
                   destination: pinned.destination,
                 })
                 return { kind: 'deny', reason: permitCheck.reason }
+              }
+            }
+          }
+          if (exec.name === FEISHU_BASE_GET_RECORD_TOOL || exec.name === FEISHU_BASE_PREPARE_RECORD_UPDATE_TOOL) {
+            if (pinned.role !== 'private') {
+              return { kind: 'deny', reason: `Tool '${exec.name}' is not permitted on standing team revisions` }
+            }
+            if (liveConnectorService === undefined || liveDeploymentStore === undefined) {
+              return { kind: 'deny', reason: 'Phase D connector service is not configured on this runtime' }
+            }
+            const rev = liveDeploymentStore.getRevision(pinned.revisionId)
+            const leadSeat = rev?.manifest?.seats.find(s => s.role === 'lead') ?? rev?.manifest?.seats[0]
+            if (!rev?.manifest || !leadSeat) {
+              return { kind: 'deny', reason: `Pinned revision '${pinned.revisionId}' is no longer available` }
+            }
+            const argSchema = exec.name === FEISHU_BASE_GET_RECORD_TOOL
+              ? feishuBaseGetRecordToolArgsSchema
+              : feishuBasePrepareUpdateToolArgsSchema
+            const parsedArgs = argSchema.safeParse(exec.arguments)
+            if (!parsedArgs.success) {
+              return {
+                kind: 'deny',
+                reason: `Invalid arguments for '${exec.name}': ${parsedArgs.error.issues[0]?.message ?? 'strict schema rejected unexpected or missing fields'}`,
+              }
+            }
+            const connectorReadiness = await liveDeploymentStore.resolveConnectorReadiness()
+            const liveEffective = resolveEffectiveSeatCapabilities({
+              manifestVersion: rev.manifest.manifestVersion,
+              sourceKind: rev.manifest.sourceKind,
+              seat: leadSeat,
+              role: 'private',
+              audience: pinned.audience,
+              ...(connectorReadiness !== undefined ? { connectorReadiness } : {}),
+              disabledConnectorCapabilities: liveConnectorService.listDisabledConnectorCapabilities(pinned.employeeId),
+              revisionApprovedAtConnectorSeq: liveConnectorService.getRevisionApprovedAtConnectorSeq(pinned.revisionId),
+            })
+            const matchingGrant = liveEffective.effectiveConnectorGrants.find(g => g.resourceId === parsedArgs.data.resourceId)
+            const opAllowed = exec.name === FEISHU_BASE_GET_RECORD_TOOL
+              ? matchingGrant?.readRecord === true
+              : matchingGrant?.updateField === true
+            if (!opAllowed) {
+              return {
+                kind: 'deny',
+                reason: `Tool '${exec.name}' is not currently authorized for resource '${parsedArgs.data.resourceId}' (${pinned.audience})`,
               }
             }
           }
@@ -1498,6 +1560,9 @@ export async function apply(ctx: Context, rawConfig: RuntimePluginRawConfig): Pr
             installedTools,
             supportedStandingTeams,
             workflowsQualified: flowStore !== undefined,
+            connectorsQualified: liveConnectorService !== undefined
+              && ctx.tools.get(FEISHU_BASE_GET_RECORD_TOOL) !== undefined
+              && ctx.tools.get(FEISHU_BASE_PREPARE_RECORD_UPDATE_TOOL) !== undefined,
             ...(adminConfig.installedSkills !== undefined ? { installedSkills: adminConfig.installedSkills } : {}),
           })
         },
@@ -1666,6 +1731,37 @@ export async function apply(ctx: Context, rawConfig: RuntimePluginRawConfig): Pr
         },
       })
       registerPhaseBResidentTools(ctx, service, boundDeploymentStore, artifactStore)
+      const connectorCredentialStore = new FeishuBaseCredentialStore({
+        ctx,
+        fallbackDir: join(config.stateDirectory, 'connector-credentials'),
+      })
+      const injectedConnectorFetch = ctx.get('imConnectorFeishuBaseFetch')
+      const connectorProvider = ctx.get('imConnectorFeishuBaseProvider')
+        ?? new FeishuBaseProvider({
+          ...(injectedConnectorFetch !== undefined ? { fetchFn: injectedConnectorFetch } : {}),
+        })
+      const cloudConnectorService = new CloudConnectorService(
+        await facility.open(cloudConnectorsDomainSpec),
+        {
+          deploymentStore: boundDeploymentStore,
+          credentialStore: connectorCredentialStore,
+          provider: connectorProvider,
+        },
+      )
+      await cloudConnectorService.recoverInterruptedWrites()
+      liveConnectorService = cloudConnectorService
+      boundDeploymentStore.setConnectorHooks({
+        getConnectorReadiness: () => cloudConnectorService.buildReadinessSnapshot({
+          readToolRegistered: ctx.tools.get(FEISHU_BASE_GET_RECORD_TOOL) !== undefined,
+          prepareWriteToolRegistered: ctx.tools.get(FEISHU_BASE_PREPARE_RECORD_UPDATE_TOOL) !== undefined,
+        }),
+        onRevisionApproved: async (revisionId) => {
+          await cloudConnectorService.recordRevisionApproved(revisionId)
+        },
+      })
+      service.attachCloudConnectorService(cloudConnectorService)
+      projectPublication.attachCloudConnectorService(cloudConnectorService)
+      registerPhaseDConnectorTools(ctx, service, cloudConnectorService, artifactStore)
       const cloudConversationStore = new CloudConversationStore(await facility.open(cloudConversationsDomainSpec))
       const cloudClarificationStore = new CloudClarificationStore(await facility.open(cloudClarificationsDomainSpec))
       const cloudDingTalkStore = new CloudDingTalkStore(
@@ -2301,6 +2397,100 @@ export async function apply(ctx: Context, rawConfig: RuntimePluginRawConfig): Pr
           }
           return revoked
         },
+      }, {
+        getPhaseDReadiness: options => cloudConnectorService.buildReadinessSnapshot({
+          readToolRegistered: ctx.tools.get(FEISHU_BASE_GET_RECORD_TOOL) !== undefined,
+          prepareWriteToolRegistered: ctx.tools.get(FEISHU_BASE_PREPARE_RECORD_UPDATE_TOOL) !== undefined,
+          callerMemberId: options.callerMemberId,
+          authorizedProjects: options.authorizedProjects,
+        }),
+        listResources: (device, filter) => Promise.resolve(cloudConnectorService.listResources({
+          ...(filter.projectCode !== undefined ? { projectCode: filter.projectCode } : {}),
+          authorizedProjects: device.authorizedProjects,
+        })),
+        previewResource: (device, resourceId) => cloudConnectorService.readConfiguredRecord({
+          resourceId,
+          memberId: device.memberId,
+        }),
+        prepareWrite: (device, input) => cloudConnectorService.prepareWrite({
+          resourceId: input.resourceId,
+          memberId: device.memberId,
+          proposedValue: input.proposedValue,
+          reason: input.reason,
+          clientRequestId: input.clientRequestId,
+          audience: input.audience,
+        }),
+        listWrites: (device, filter) => cloudConnectorService.listWrites({
+          ...(filter.projectCode !== undefined ? { projectCode: filter.projectCode } : {}),
+          authorizedProjects: device.authorizedProjects,
+          ...(filter.resourceId !== undefined ? { resourceId: filter.resourceId } : {}),
+          ...(filter.taskId !== undefined ? { taskId: filter.taskId } : {}),
+          ...(filter.state !== undefined ? { state: filter.state } : {}),
+        }),
+        getWrite: async (device, writeId) => {
+          const write = await cloudConnectorService.getWrite(writeId)
+          if (write === undefined || !device.authorizedProjects.includes(write.projectCode)) {
+            throw new CloudConnectorError(404, 'WRITE_NOT_FOUND', `Connector write '${writeId}' does not exist`)
+          }
+          const audit = cloudConnectorService.listAuditEntries(200).filter(entry => entry.writeId === writeId)
+          return { write, audit }
+        },
+        issueWriteChallenge: (device, input) => cloudConnectorService.issueActionChallenge({
+          writeId: input.writeId,
+          action: input.action,
+          expectedBindingDigest: input.expectedBindingDigest,
+          deviceId: device.deviceId,
+          memberId: device.memberId,
+        }),
+        decideWrite: (_device, input) => cloudConnectorService.decideWrite(input),
+        executeWrite: (device, input) => cloudConnectorService.executeWrite({
+          writeId: input.writeId,
+          actorMemberId: device.memberId,
+          expectedBindingDigest: input.expectedBindingDigest,
+        }),
+        reconcileWrite: (_device, input) => cloudConnectorService.reconcileWrite(input),
+        enrollResource: (actor, input) => {
+          if (actor.authKind !== 'ssh_session') {
+            throw new CloudConnectorError(403, 'UNAUTHORIZED_MEMBER', 'Enrolling connector resources requires an SSH-verified admin session')
+          }
+          if (!actor.authorizedProjects.includes(input.projectCode)) {
+            throw new CloudConnectorError(403, 'UNAUTHORIZED_MEMBER', `Administrator is not authorized for project '${input.projectCode}'`)
+          }
+          return cloudConnectorService.enrollResource(input, actor.memberId ?? actor.tokenId)
+        },
+        revokeResource: (actor, input) => {
+          if (actor.authKind !== 'ssh_session') {
+            throw new CloudConnectorError(403, 'UNAUTHORIZED_MEMBER', 'Revoking connector resources requires an SSH-verified admin session')
+          }
+          return cloudConnectorService.revokeResource(input.resourceId, actor.memberId ?? actor.tokenId, input.reason)
+        },
+        disableConnectorCapability: (actor, input) => {
+          if (actor.authKind !== 'ssh_session') {
+            throw new CloudConnectorError(403, 'UNAUTHORIZED_MEMBER', 'Disabling connector capabilities requires an SSH-verified admin session')
+          }
+          return cloudConnectorService.disableConnectorCapability(input, actor.memberId ?? actor.tokenId)
+        },
+        bindCredential: (actor, input) => {
+          if (actor.authKind !== 'ssh_session') {
+            throw new CloudConnectorError(403, 'UNAUTHORIZED_MEMBER', 'Binding connector credentials requires an SSH-verified admin session')
+          }
+          if (input.kind === 'delegated_user_token') {
+            return cloudConnectorService.bindDelegatedUserCredential(input, actor.memberId ?? actor.tokenId)
+          }
+          return cloudConnectorService.bindGatewayCredential(input, actor.memberId ?? actor.tokenId)
+        },
+        revokeCredential: (actor, input) => {
+          if (actor.authKind !== 'ssh_session') {
+            throw new CloudConnectorError(403, 'UNAUTHORIZED_MEMBER', 'Revoking connector credentials requires an SSH-verified admin session')
+          }
+          return cloudConnectorService.revokeCredential(input, actor.memberId ?? actor.tokenId)
+        },
+        listAudit: (actor) => {
+          if (actor.authKind !== 'ssh_session') {
+            throw new CloudConnectorError(403, 'UNAUTHORIZED_MEMBER', 'Inspecting connector audit requires an SSH-verified admin session')
+          }
+          return cloudConnectorService.listAuditEntries(100)
+        },
       })
       const adminAddress = await adminTlsServer.listen()
       ctx.provide('imCloudDeployment', deploymentStore)
@@ -2310,6 +2500,7 @@ export async function apply(ctx: Context, rawConfig: RuntimePluginRawConfig): Pr
       ctx.provide('imCloudClarifications', cloudClarificationStore)
       ctx.provide('imCloudSchedules', boundCloudSchedules)
       ctx.provide('imCloudDingTalk', cloudDingTalkStore)
+      ctx.provide('imCloudConnectors', cloudConnectorService)
       ctx.provide('imAdminTlsAddress', adminAddress)
     }
     if ((config.publication !== undefined && tasks !== undefined && teamExecution !== undefined) || deploymentStore !== undefined) {
@@ -2395,7 +2586,7 @@ function applyPinnedToolRestrictions(
     ? ['read', 'write', 'edit', ...PROJECT_MATERIAL_TOOLS]
     : pinned.role === 'team-lead'
       ? [...PRIVATE_PILOT_TOOLS, ...PROJECT_MATERIAL_TOOLS]
-      : [...PRIVATE_PILOT_TOOLS, ...OPTIONAL_WEB_TOOLS, ...PROJECT_MATERIAL_TOOLS]
+      : [...PRIVATE_PILOT_TOOLS, ...OPTIONAL_WEB_TOOLS, ...PROJECT_MATERIAL_TOOLS, ...OPTIONAL_CONNECTOR_TOOLS]
   const globalAllowed = [...pinned.allowedTools].filter(
     name => globalCeiling.includes(name) && rootTools.get(name) !== undefined,
   )
@@ -2429,6 +2620,9 @@ function resolveRegisteredCloudInventory(
     if (ctx.tools.get(toolName) !== undefined) installed.add(toolName)
   }
   for (const toolName of PROJECT_MATERIAL_TOOLS) {
+    if (ctx.tools.get(toolName) !== undefined) installed.add(toolName)
+  }
+  for (const toolName of OPTIONAL_CONNECTOR_TOOLS) {
     if (ctx.tools.get(toolName) !== undefined) installed.add(toolName)
   }
   if (ctx.tools.get('web_search') !== undefined && webReadiness.search.ready) {
@@ -2810,4 +3004,166 @@ function registerPhaseBResidentTools(
       }, null, 2)
     },
   })), 'IM resident save_task_deliverable tool')
+}
+
+const feishuBaseGetRecordToolArgsSchema = z.object({
+  resourceId: z.string().trim().min(1).max(128),
+}).strict()
+
+const feishuBasePrepareUpdateToolArgsSchema = z.object({
+  resourceId: z.string().trim().min(1).max(128),
+  proposedValue: z.string().max(MAX_FEISHU_BASE_TEXT_VALUE_CHARS),
+  reason: z.string().trim().max(512).optional(),
+}).strict()
+
+function registerPhaseDConnectorTools(
+  ctx: Context,
+  service: TenantRuntimeService,
+  connectorService: CloudConnectorService,
+  artifactStore: CloudArtifactStore,
+): void {
+  const resolvePinnedForExec = (exec: {
+    readonly sessionId?: string | undefined
+    readonly agent?: {
+      readonly session: {
+        readonly id: string
+        readonly header: { readonly parentSession?: string | undefined }
+      }
+    } | undefined
+  }) => {
+    const sid = exec.agent?.session.id ?? exec.sessionId
+    const parentSid = exec.agent?.session.header.parentSession
+    const pinned = sid !== undefined ? service.resolvePinnedSession(sid, parentSid) : undefined
+    if (pinned === undefined) {
+      throw new TaskAdmissionError('insufficient-identity', 'Feishu Base connector tools require a live published task session')
+    }
+    if (pinned.role !== 'private') {
+      throw new TaskAdmissionError('grant-mismatch', 'Feishu Base connector tools are restricted to single-employee sessions')
+    }
+    if (pinned.ownerMemberId === null || pinned.ownerMemberId === undefined) {
+      throw new TaskAdmissionError('insufficient-identity', 'Feishu Base connector tools require an authenticated organization member with a verified Feishu binding')
+    }
+    return { pinned, memberId: pinned.ownerMemberId }
+  }
+
+  ctx.effect(() => ctx.tools.register(defineTool({
+    name: FEISHU_BASE_GET_RECORD_TOOL,
+    description: 'Read one institution-enrolled Feishu Base test record using the configured field projection and the caller’s delegated permissions.',
+    parameters: {
+      resourceId: {
+        type: 'string',
+        required: true,
+        description: 'Logical identifier of the enrolled Feishu Base resource authorized for this employee.',
+      },
+    },
+    output: {
+      schema: { type: 'string' },
+      render: (_args, value) => [{ type: 'text', text: value }],
+    },
+    isConcurrencySafe: () => true,
+    async execute(args, exec) {
+      const { pinned, memberId } = resolvePinnedForExec(exec)
+      const access = service.verifyLivePinnedTaskAccess(pinned)
+      if (!access.allowed) {
+        throw new TaskAdmissionError('revoked', access.reason)
+      }
+      const parsed = feishuBaseGetRecordToolArgsSchema.parse(args)
+      const result = await connectorService.readConfiguredRecord({
+        resourceId: parsed.resourceId,
+        memberId,
+        taskContext: {
+          deliveryKey: pinned.deliveryKey,
+          taskId: pinned.taskId,
+          revisionId: pinned.revisionId,
+          generation: pinned.generation,
+          employeeId: pinned.employeeId,
+          projectCode: pinned.projectCode,
+          audience: pinned.audience,
+          memberId,
+          personKey: pinned.actorId,
+        },
+      })
+      if (result.recordRef !== null) {
+        const refCitation = `connector:${result.resourceId}:${result.recordId}`
+        await artifactStore.recordTaskSourceCitations(
+          pinned.taskId,
+          [refCitation],
+          { [refCitation]: result.recordDigest },
+        )
+      }
+      return JSON.stringify({
+        resourceId: result.resourceId,
+        label: result.label,
+        recordId: result.recordId,
+        fields: result.projectedFields,
+        recordRef: result.recordRef,
+      }, null, 2)
+    },
+  })), 'IM resident feishu_base_get_record tool')
+
+  ctx.effect(() => ctx.tools.register(defineTool({
+    name: FEISHU_BASE_PREPARE_RECORD_UPDATE_TOOL,
+    description: 'Prepare and preview a controlled update to the single configured writable plain-text marker field on an enrolled Feishu Base record. Never mutates directly; requires Desktop approval before execution.',
+    parameters: {
+      resourceId: {
+        type: 'string',
+        required: true,
+        description: 'Logical identifier of the enrolled Feishu Base resource authorized for write preparation.',
+      },
+      proposedValue: {
+        type: 'string',
+        required: true,
+        description: 'Proposed plain-text value for the single configured writable marker field.',
+      },
+      reason: {
+        type: 'string',
+        description: 'Optional concise reason shown to the designated approver in Desktop.',
+      },
+    },
+    output: {
+      schema: { type: 'string' },
+      render: (_args, value) => [{ type: 'text', text: value }],
+    },
+    isConcurrencySafe: () => false,
+    async execute(args, exec) {
+      const { pinned, memberId } = resolvePinnedForExec(exec)
+      const access = service.verifyLivePinnedTaskAccess(pinned)
+      if (!access.allowed) {
+        throw new TaskAdmissionError('revoked', access.reason)
+      }
+      const parsed = feishuBasePrepareUpdateToolArgsSchema.parse(args)
+      const prepared = await connectorService.prepareWrite({
+        resourceId: parsed.resourceId,
+        memberId,
+        proposedValue: parsed.proposedValue,
+        reason: parsed.reason,
+        taskContext: {
+          deliveryKey: pinned.deliveryKey,
+          taskId: pinned.taskId,
+          revisionId: pinned.revisionId,
+          generation: pinned.generation,
+          employeeId: pinned.employeeId,
+          projectCode: pinned.projectCode,
+          audience: pinned.audience,
+          memberId,
+          personKey: pinned.actorId,
+        },
+      })
+      return JSON.stringify({
+        writeId: prepared.writeId,
+        state: prepared.state,
+        approvalRequired: true,
+        bindingDigest: prepared.bindingDigest,
+        resourceId: prepared.resourceId,
+        recordId: prepared.recordId,
+        writableField: {
+          fieldId: prepared.fieldId,
+          fieldName: prepared.fieldName,
+        },
+        currentValue: prepared.preview.currentFieldValue,
+        proposedValue: prepared.proposedValue,
+        expiresAt: prepared.expiresAt,
+      }, null, 2)
+    },
+  })), 'IM resident feishu_base_prepare_record_update tool')
 }

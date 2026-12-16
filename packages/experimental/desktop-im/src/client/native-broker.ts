@@ -108,11 +108,32 @@ export interface AdminConfirmationSpecClient {
     | 'revoke_dingtalk_participant'
     | 'confirm_dingtalk_group'
     | 'revoke_dingtalk_group'
+    | 'enroll_connector_resource'
+    | 'revoke_connector_resource'
+    | 'disable_connector_capability'
+    | 'bind_connector_credential'
+    | 'revoke_connector_credential'
   readonly organizationName: string
   readonly requestId?: string | undefined
   readonly candidateRevisionId?: string | undefined
   readonly manifestDigest?: string | undefined
   readonly audienceScope?: 'narrow' | 'project_members' | 'organization_wide' | undefined
+  readonly audienceSummary: string
+}
+
+/** Exact confirmation binding for approving, rejecting, or reconciling a Phase D connector write. */
+export interface ConnectorWriteConfirmationSpecClient {
+  readonly action: 'approve_connector_write' | 'reject_connector_write' | 'reconcile_connector_write'
+  readonly organizationName: string
+  readonly projectCode: string
+  readonly writeId: string
+  readonly resourceId: string
+  readonly recordId: string
+  readonly fieldId: string
+  readonly fieldName: string
+  readonly proposedValueSha256: string
+  readonly bindingDigest: string
+  readonly audience: 'private' | 'group'
   readonly audienceSummary: string
 }
 
@@ -418,6 +439,20 @@ export interface NativeAdminBrokerClient {
     readonly body: Record<string, unknown>
     readonly confirmation: ProjectPublicationConfirmationSpecClient
   }): Promise<AdminBrokerApiResponseClient>
+  confirmConnectorWrite?(this: void, args: {
+    readonly endpointUrl: string
+    readonly caCertPem: string
+    readonly serverCertSha256: string
+    readonly actionProof: {
+      readonly deviceId: string
+      readonly challengeId: string
+      readonly signatureBase64: string
+      readonly expiresAt: string
+    }
+    readonly path: '/v1/org/connectors/writes/decide' | '/v1/org/connectors/writes/reconcile'
+    readonly body: Record<string, unknown>
+    readonly confirmation: ConnectorWriteConfirmationSpecClient
+  }): Promise<AdminBrokerApiResponseClient>
   sshInstall(this: void, args: {
     readonly host: string
     readonly port?: number | undefined
@@ -457,6 +492,7 @@ interface RawWindowAdminBroker {
   privilegedRequest(args: Record<string, unknown>): Promise<unknown>
   adminApiRequest(args: Record<string, unknown>): Promise<unknown>
   confirmProjectPublication(args: Record<string, unknown>): Promise<unknown>
+  confirmConnectorWrite?(args: Record<string, unknown>): Promise<unknown>
   sshInstall(args: Record<string, unknown>): Promise<unknown>
 }
 
@@ -614,6 +650,11 @@ export function createWindowNativeAdminBroker(): NativeAdminBrokerClient {
       const raw = getRawWindowBroker()
       if (!raw) throw unavailableError()
       return adminBrokerApiResponseSchema.parse(await raw.confirmProjectPublication(args))
+    },
+    confirmConnectorWrite: async (args) => {
+      const raw = getRawWindowBroker()
+      if (!raw?.confirmConnectorWrite) throw unavailableError()
+      return adminBrokerApiResponseSchema.parse(await raw.confirmConnectorWrite(args))
     },
     sshInstall: async (args) => {
       const raw = getRawWindowBroker()

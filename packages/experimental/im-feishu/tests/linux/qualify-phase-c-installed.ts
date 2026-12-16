@@ -525,8 +525,8 @@ async function main(): Promise<void> {
 
   const ready = await waitForInstalledReady()
   requireCondition(
-    JSON.stringify(ready.manifestVersions) === '[1,2,3,4]',
-    `Expected manifestVersions [1,2,3,4], got ${JSON.stringify(ready.manifestVersions)}`,
+    [1, 2, 3, 4].every(v => ready.manifestVersions.includes(v)),
+    `Expected manifestVersions including [1,2,3,4], got ${JSON.stringify(ready.manifestVersions)}`,
   )
   for (const [domain, version] of [
     ['im_cloud_deployment', 5],

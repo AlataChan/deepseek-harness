@@ -28,12 +28,14 @@ import {
   linuxCapabilityInventorySchema,
   RemoteResidentAdminClient,
   ResidentAdminClientError,
+  seatRequestsConnectorGrants,
   seatRequestsOptionalWebGrants,
   signDeviceProof,
   type AuthoredEmployeeProfileLike,
   type AuthoredStandingTeamLike,
   type AuthoredTeamSeatLike,
   type CapabilityDisableState,
+  type CloudPhaseDReadinessSnapshot,
   type CloudReleaseManifest,
   type CloudReleaseValidationReport,
   type CloudWebReadinessSnapshot,
@@ -57,7 +59,21 @@ import {
   cloudInviteClaimInputSchema,
   cloudInviteInspectInputSchema,
   cloudPhaseCReadinessClientSchema,
+  cloudPhaseDReadinessClientSchema,
+  cloudConnectorPreviewClientSchema,
+  cloudConnectorResourceClientSchema,
+  cloudConnectorWriteBrokerContextSchema,
+  cloudConnectorWriteBrokerPrepareInputSchema,
+  cloudConnectorWriteClientSchema,
+  cloudConnectorWritePrepareInputSchema,
   cloudPreflightInputSchema,
+  type CloudPhaseDReadinessClient,
+  type CloudConnectorPreviewClient,
+  type CloudConnectorResourceClient,
+  type CloudConnectorWriteBrokerContext,
+  type CloudConnectorWriteBrokerPrepareInput,
+  type CloudConnectorWriteClient,
+  type CloudConnectorWritePrepareInput,
   cloudProjectPublicationBrokerPrepareInputSchema,
   cloudProjectPublicationRequestInputSchema,
   cloudPublicationRequestSubmitInputSchema,
@@ -738,7 +754,7 @@ export class CloudPublishStore {
   ): Promise<ResidentAdminStatus> {
     return this.mutate(async () => {
       const trimmed = appId.trim()
-      if (trimmed === '' || releaseProof.released !== true || releaseProof.listenerStopped !== true) {
+      if (trimmed === '' || ! releaseProof.released || ! releaseProof.listenerStopped) {
         throw new RemoteError('desktopIm/cloud-invalid-input', 'Server-confirmed Feishu listener stop proof is required', {})
       }
       const nextTransferred = Object.fromEntries(
@@ -1109,10 +1125,19 @@ export class CloudPublishStore {
     const effectiveTenantId = input.tenantId ?? liveInventory?.tenantId ?? this.state.tenantId ?? 'local-preflight'
     const requestsOptionalWebGrants = input.webGrants !== undefined
       && seatRequestsOptionalWebGrants({ webGrants: input.webGrants })
+    const requestsConnectorGrants = input.connectorGrants !== undefined
+      && seatRequestsConnectorGrants({ connectorGrants: input.connectorGrants })
     if (input.sourceKind !== 'employee' && requestsOptionalWebGrants) {
       throw new RemoteError(
         'desktopIm/cloud-invalid-input',
         'Optional public web capabilities are only supported on reviewed single-employee publications',
+        {},
+      )
+    }
+    if (input.sourceKind !== 'employee' && requestsConnectorGrants) {
+      throw new RemoteError(
+        'desktopIm/cloud-invalid-input',
+        'Institution connector capabilities are only supported on reviewed single-employee publications',
         {},
       )
     }
@@ -1153,6 +1178,11 @@ export class CloudPublishStore {
         const publicReadiness = await this.requireClient().probeWebReadiness().catch(() => null)
         if (publicReadiness !== null) liveWebReadiness = publicReadiness.webReadiness
       }
+    }
+    let liveConnectorReadiness: CloudPhaseDReadinessSnapshot | undefined
+    if (requestsConnectorGrants && this.state.endpointUrl !== undefined && this.supportsManifestV5()) {
+      const readiness = await this.fetchLivePhaseDReadinessLocked().catch(() => null)
+      if (readiness !== null) liveConnectorReadiness = readiness
     }
     let liveSupportedWorkflows: readonly CloudWorkflowDescriptor[] | undefined
     if (input.sourceKind === 'workflow') {
@@ -1213,8 +1243,10 @@ export class CloudPublishStore {
         ...(input.extraRequiredSkills !== undefined ? { extraRequiredSkills: input.extraRequiredSkills } : {}),
         ...(input.stripLocalOnlyCapabilities !== undefined ? { stripLocalOnlyCapabilities: input.stripLocalOnlyCapabilities } : {}),
         ...(input.webGrants !== undefined ? { webGrants: input.webGrants } : {}),
+        ...(input.connectorGrants !== undefined ? { connectorGrants: input.connectorGrants } : {}),
         ...(input.enableProjectMaterialTools !== undefined ? { enableProjectMaterialTools: input.enableProjectMaterialTools } : {}),
         ...(liveWebReadiness !== undefined ? { webReadiness: liveWebReadiness } : {}),
+        ...(liveConnectorReadiness !== undefined ? { connectorReadiness: liveConnectorReadiness } : {}),
         ...(liveDisabledCapabilities.length > 0 ? { disabledCapabilities: liveDisabledCapabilities } : {}),
         ...(preVerifiedFiles !== undefined ? { preVerifiedFiles } : {}),
         ...(input.seatOverrides !== undefined ? { seatOverrides: input.seatOverrides } : {}),
@@ -2018,6 +2050,13 @@ export class CloudPublishStore {
           {},
         )
       }
+      if (input.connectorGrants !== undefined && seatRequestsConnectorGrants({ connectorGrants: input.connectorGrants })) {
+        throw new RemoteError(
+          'desktopIm/cloud-invalid-input',
+          'Institution business connector capabilities require reviewed publication and administrator approval; member direct publishing stays tool-free',
+          {},
+        )
+      }
       if (input.sourceKind !== 'employee' || input.audienceScope !== 'organization_wide'
         || !input.organizationWideConfirmed || !input.expectedManifestDigest) {
         throw new RemoteError('desktopIm/cloud-invalid-input', 'Confirm the reviewed employee release for the organization', {})
@@ -2622,6 +2661,154 @@ export class CloudPublishStore {
 
   private supportsManifestV4(): boolean {
     return this.state.lastCapabilities?.manifestVersions.includes(4) === true
+  }
+
+  private supportsManifestV5(): boolean {
+    return this.state.lastCapabilities?.manifestVersions.includes(5) === true
+  }
+
+  private async fetchLivePhaseDReadinessLocked(): Promise<CloudPhaseDReadinessSnapshot | null> {
+    if (this.state.endpointUrl === undefined || !this.supportsManifestV5()) return null
+    const client = this.requireClient()
+    if (this.state.orgMember !== undefined) {
+      const deviceToken = await this.owner.getOrgDeviceToken?.()
+      if (deviceToken !== undefined && deviceToken !== '') {
+        return await this.callAdmin(() => client.getPhaseDReadinessWithDevice(deviceToken))
+      }
+    }
+    return null
+  }
+
+  /**
+   * Read the versioned Phase D connector readiness snapshot from the connected Linux service.
+   *
+   * @returns Phase D readiness snapshot, or null when the server does not advertise manifest v5.
+   */
+  async getPhaseDReadiness(): Promise<CloudPhaseDReadinessClient | null> {
+    const raw = await this.fetchLivePhaseDReadinessLocked()
+    return raw !== null ? cloudPhaseDReadinessClientSchema.parse(raw) : null
+  }
+
+  /**
+   * List enrolled non-secret Phase D connector resources visible to this enrolled device.
+   *
+   * @param filter - Optional projectCode filter.
+   * @returns Enrolled connector resources.
+   */
+  async listConnectorResources(
+    filter: { readonly projectCode?: string | undefined } = {},
+  ): Promise<readonly CloudConnectorResourceClient[]> {
+    const { client, deviceToken } = await this.requireEnrolledDeviceLocked()
+    const listed = await this.callAdmin(() => client.listConnectorResourcesWithDevice(deviceToken, filter))
+    return listed.resources.map(res => cloudConnectorResourceClientSchema.parse(res))
+  }
+
+  /**
+   * Preview one configured enrolled Feishu Base record with strict field projection under caller permissions.
+   *
+   * @param resourceId - Enrolled connector resource identifier.
+   * @returns Strictly projected record fields and digest.
+   */
+  async previewConnectorResource(resourceId: string): Promise<CloudConnectorPreviewClient> {
+    const { client, deviceToken } = await this.requireEnrolledDeviceLocked()
+    const preview = await this.callAdmin(() => client.previewConnectorResourceWithDevice(deviceToken, resourceId))
+    return cloudConnectorPreviewClientSchema.parse(preview)
+  }
+
+  /**
+   * Prepare an inert single-field connector write intent for Desktop approval.
+   *
+   * @param rawInput - Target resource ID, proposed plain-text value, and optional metadata.
+   * @returns Persisted `prepared` write record.
+   */
+  async prepareConnectorWrite(rawInput: CloudConnectorWritePrepareInput): Promise<CloudConnectorWriteClient> {
+    const input = cloudConnectorWritePrepareInputSchema.parse(rawInput)
+    const { client, deviceToken } = await this.requireEnrolledDeviceLocked()
+    const res = await this.callAdmin(() => client.prepareConnectorWriteWithDevice(deviceToken, input))
+    return cloudConnectorWriteClientSchema.parse(res.write)
+  }
+
+  /**
+   * List durable Phase D connector write intents visible to this enrolled device.
+   *
+   * @param filter - Optional project, resource, task, or state filter.
+   * @returns Matching durable write records.
+   */
+  async listConnectorWrites(filter: {
+    readonly projectCode?: string | undefined
+    readonly resourceId?: string | undefined
+    readonly taskId?: string | undefined
+    readonly state?: CloudConnectorWriteClient['state'] | undefined
+  } = {}): Promise<readonly CloudConnectorWriteClient[]> {
+    const { client, deviceToken } = await this.requireEnrolledDeviceLocked()
+    const res = await this.callAdmin(() => client.listConnectorWritesWithDevice(deviceToken, filter))
+    return res.writes.map(item => cloudConnectorWriteClientSchema.parse(item))
+  }
+
+  /**
+   * Prepare pinned TLS metadata and a single-use action-bound Ed25519 proof for a designated
+   * approver or operator to confirm a Phase D connector write decision or reconciliation natively.
+   *
+   * @param rawInput - Write UUID and exact intended action (`approve`, `reject`, or `reconcile`).
+   * @returns Live write record, pinned TLS trust anchor, and single-use `actionProof`.
+   */
+  async prepareConnectorWriteBroker(
+    rawInput: CloudConnectorWriteBrokerPrepareInput,
+  ): Promise<CloudConnectorWriteBrokerContext> {
+    const input = cloudConnectorWriteBrokerPrepareInputSchema.parse(rawInput)
+    const { client, deviceToken, member } = await this.requireEnrolledDeviceLocked()
+    const endpointUrl = this.state.endpointUrl
+    const caCertPem = this.state.caCertPem
+    const serverCertSha256 = this.state.serverCertSha256
+    if (!endpointUrl || !caCertPem || !serverCertSha256) {
+      throw new RemoteError('desktopIm/cloud-not-configured', 'Pinned Linux TLS trust anchor is required for native confirmation', {})
+    }
+    const detail = await this.callAdmin(() => client.getConnectorWriteWithDevice(deviceToken, input.writeId))
+    const devicePrivateKey = await this.owner.getOrgDevicePrivateKey?.()
+    if (!devicePrivateKey) {
+      throw new RemoteError(
+        'desktopIm/cloud-not-enrolled',
+        'Enrolled device signing key is unavailable in Desktop credentials; re-enroll this device before confirming connector writes',
+        {},
+      )
+    }
+    const challenge = await this.callAdmin(() => client.issueConnectorWriteChallengeWithDevice(deviceToken, {
+      writeId: detail.write.writeId,
+      action: input.action,
+      expectedBindingDigest: detail.write.bindingDigest,
+    }))
+    const signatureBase64 = signDeviceProof(devicePrivateKey, challenge.canonicalMessage)
+    return cloudConnectorWriteBrokerContextSchema.parse({
+      record: detail.write,
+      organizationName: this.state.organizationName ?? this.state.tenantId ?? detail.write.tenantId,
+      endpointUrl,
+      caCertPem,
+      serverCertSha256,
+      actionProof: {
+        deviceId: member.deviceId,
+        challengeId: challenge.challengeId,
+        signatureBase64,
+        expiresAt: challenge.expiresAt,
+      },
+    })
+  }
+
+  /**
+   * Execute an already-approved Phase D connector write after live pre-dispatch rechecks.
+   *
+   * @param input - Write UUID and optional expected binding digest.
+   * @returns Updated durable write record and idempotent replay flag.
+   */
+  async executeConnectorWrite(input: {
+    readonly writeId: string
+    readonly expectedBindingDigest?: string | undefined
+  }): Promise<{ readonly write: CloudConnectorWriteClient; readonly idempotentReplay: boolean }> {
+    const { client, deviceToken } = await this.requireEnrolledDeviceLocked()
+    const res = await this.callAdmin(() => client.executeConnectorWriteWithDevice(deviceToken, input))
+    return {
+      write: cloudConnectorWriteClientSchema.parse(res.write),
+      idempotentReplay: res.idempotentReplay,
+    }
   }
 
   private async fetchLivePhaseCReadinessLocked(): Promise<CloudPhaseCReadinessClient | null> {

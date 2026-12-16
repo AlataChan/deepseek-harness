@@ -385,6 +385,7 @@ export const cloudReleaseManifestClientSchema = z.object({
     requiredTools: z.array(z.string()),
     requiredSkills: z.array(cloudSkillRequirementClientSchema),
     webGrants: cloudSeatWebGrantsClientSchema.optional(),
+    connectorGrants: z.lazy(() => cloudSeatConnectorGrantsClientSchema).optional(),
     disallowedTools: z.array(z.string()).optional(),
     allowTerminal: z.boolean().optional(),
     declaredPaths: z.array(z.string()).optional(),
@@ -461,6 +462,7 @@ export const cloudPreflightInputSchema = z.object({
   extraRequiredSkills: z.array(cloudSkillRequirementClientSchema).max(64).optional(),
   stripLocalOnlyCapabilities: z.boolean().optional(),
   webGrants: cloudSeatWebGrantsClientSchema.optional(),
+  connectorGrants: z.lazy(() => cloudSeatConnectorGrantsClientSchema).optional(),
   enableProjectMaterialTools: z.boolean().optional(),
   seatOverrides: z.record(z.string().min(1), seatPublishOverrideInputSchema).optional(),
   desiredAudience: z.object({
@@ -1894,3 +1896,279 @@ export const cloudDingTalkOrgStatusClientSchema = z.object({
 
 /** Client-safe view of tenant DingTalk channel status, grants, and group routes. */
 export type CloudDingTalkOrgStatusClient = z.infer<typeof cloudDingTalkOrgStatusClientSchema>
+
+/** Browser-safe schema for one Feishu Base field binding (`fieldId` + `fieldName`). */
+export const cloudConnectorFieldBindingClientSchema = z.object({
+  fieldId: z.string().trim().min(1).max(128),
+  fieldName: z.string().trim().min(1).max(256),
+}).strict()
+
+/** Browser-safe schema for the single writable plain-text marker field. */
+export const cloudConnectorWritableFieldClientSchema = z.object({
+  fieldId: z.string().trim().min(1).max(128),
+  fieldName: z.string().trim().min(1).max(256),
+  fieldType: z.literal('text'),
+  maxLength: z.number().int().min(1).max(1024).default(256),
+}).strict()
+
+/** Browser-safe schema for per-resource Phase D connector grants carried on manifest v5. */
+export const cloudSeatConnectorResourceGrantClientSchema = z.object({
+  resourceId: z.string().trim().min(1).max(128),
+  connectorKind: z.literal('feishu_base'),
+  readRecord: z.boolean().default(false),
+  updateField: z.boolean().default(false),
+}).strict()
+
+/** Browser-safe schema for per-audience Phase D connector grants. */
+export const cloudSeatConnectorAudienceGrantsClientSchema = z.object({
+  resources: z.array(cloudSeatConnectorResourceGrantClientSchema).max(16).default([]),
+}).strict()
+
+/** Browser-safe schema for manifest v5 per-seat connector grants. */
+export const cloudSeatConnectorGrantsClientSchema = z.object({
+  private: cloudSeatConnectorAudienceGrantsClientSchema.default({ resources: [] }),
+  group: cloudSeatConnectorAudienceGrantsClientSchema.default({ resources: [] }),
+  restore: z.object({
+    private: cloudSeatConnectorAudienceGrantsClientSchema.optional(),
+    group: cloudSeatConnectorAudienceGrantsClientSchema.optional(),
+  }).strict().optional(),
+}).strict()
+
+/** Browser-safe manifest v5 per-seat connector grants. */
+export type CloudSeatConnectorGrantsClient = z.infer<typeof cloudSeatConnectorGrantsClientSchema>
+
+/** Browser-safe schema for a live connector capability disablement record. */
+export const cloudConnectorDisableStateClientSchema = z.object({
+  employeeId: z.string().min(1),
+  resourceId: z.string().min(1),
+  operation: z.enum(['read_record', 'update_field']),
+  audience: z.enum(['private', 'group']),
+  disabledAtSeq: z.number().int().positive(),
+  operationId: z.string().min(1),
+  disabledByMemberId: z.string().min(1),
+  disabledAt: z.iso.datetime(),
+  reason: z.string().nullable(),
+}).strict()
+
+/** Browser-safe schema for an enrolled non-secret Feishu Base connector resource. */
+export const cloudConnectorResourceClientSchema = z.object({
+  resourceId: z.string().min(1),
+  connectorKind: z.literal('feishu_base'),
+  label: z.string().min(1),
+  projectCode: z.string().min(1),
+  feishuAppId: z.string().min(1),
+  feishuTenantKey: z.string().min(1),
+  appToken: z.string().min(1),
+  tableId: z.string().min(1),
+  recordId: z.string().min(1),
+  readProjectionFields: z.array(cloudConnectorFieldBindingClientSchema).min(1),
+  writableField: cloudConnectorWritableFieldClientSchema,
+  authMode: z.enum(['delegated_user_token', 'caller_scoped_gateway']),
+  gatewayUrl: z.url().nullable().optional(),
+  verifyFieldSchema: z.boolean().optional(),
+  status: z.enum(['active', 'disabled', 'revoked']),
+  readEnabled: z.boolean(),
+  writeEnabled: z.boolean(),
+  allowedApproverMemberIds: z.array(z.string().min(1)).min(1),
+  createdByMemberId: z.string().min(1).optional(),
+  createdAt: z.iso.datetime().optional(),
+  updatedAt: z.iso.datetime().optional(),
+  revokedAt: z.iso.datetime().nullable().optional(),
+  revokedByMemberId: z.string().min(1).nullable().optional(),
+  revocationSeq: z.number().int().nonnegative().nullable().optional(),
+  callerCredentialConfigured: z.boolean().optional(),
+  callerCredentialExpired: z.boolean().optional(),
+  callerHasReadScope: z.boolean().optional(),
+  callerHasWriteScope: z.boolean().optional(),
+}).strict()
+
+/** Client-safe enrolled Feishu Base connector resource. */
+export type CloudConnectorResourceClient = z.infer<typeof cloudConnectorResourceClientSchema>
+
+/** Browser-safe Phase D capability readiness snapshot. */
+export const cloudPhaseDReadinessClientSchema = z.object({
+  version: z.literal(1),
+  tenantId: z.string().min(1),
+  connectorAuthSeq: z.number().int().nonnegative(),
+  providerCapabilities: z.object({
+    supportsIdempotencyKey: z.literal(false),
+    supportsCompareAndSet: z.literal(false),
+    supportsFieldSchemaVerification: z.literal(true),
+  }).strict(),
+  tools: z.object({
+    getRecordRegistered: z.boolean(),
+    prepareUpdateRegistered: z.boolean(),
+    qualified: z.boolean(),
+  }).strict(),
+  resources: z.array(cloudConnectorResourceClientSchema),
+  writeCounts: z.object({
+    prepared: z.number().int().nonnegative(),
+    approved: z.number().int().nonnegative(),
+    submitted: z.number().int().nonnegative(),
+    settled: z.number().int().nonnegative(),
+    uncertain: z.number().int().nonnegative(),
+    failed: z.number().int().nonnegative(),
+    rejected: z.number().int().nonnegative(),
+    expired: z.number().int().nonnegative(),
+    cancelled: z.number().int().nonnegative(),
+  }).strict(),
+  disabledCapabilities: z.array(cloudConnectorDisableStateClientSchema),
+}).strict()
+
+/** Client-safe Phase D readiness snapshot. */
+export type CloudPhaseDReadinessClient = z.infer<typeof cloudPhaseDReadinessClientSchema>
+
+/** Browser-safe strictly projected preview of one enrolled Feishu Base record. */
+export const cloudConnectorPreviewClientSchema = z.object({
+  resourceId: z.string().min(1),
+  label: z.string().min(1),
+  recordId: z.string().min(1),
+  projectedFields: z.record(z.string(), z.union([z.string(), z.number(), z.boolean(), z.null()])),
+  recordDigest: z.string().regex(/^[0-9a-f]{64}$/),
+  providerRequestId: z.string().min(1).nullable(),
+}).strict()
+
+/** Client-safe record preview response. */
+export type CloudConnectorPreviewClient = z.infer<typeof cloudConnectorPreviewClientSchema>
+
+/** Browser-safe schema for a durable controlled business write intent. */
+export const cloudConnectorWriteStateClientSchema = z.enum([
+  'prepared',
+  'approved',
+  'submitted',
+  'settled',
+  'uncertain',
+  'failed',
+  'rejected',
+  'expired',
+  'cancelled',
+])
+
+/** Browser-safe schema for a durable connector write record. */
+export const cloudConnectorWriteClientSchema = z.object({
+  writeId: z.uuid(),
+  clientRequestId: z.string().min(1),
+  bindingDigest: z.string().regex(/^[0-9a-f]{64}$/),
+  tenantId: z.string().min(1),
+  projectCode: z.string().min(1),
+  resourceId: z.string().min(1),
+  connectorKind: z.literal('feishu_base'),
+  operation: z.literal('feishu_base_record_update'),
+  feishuAppId: z.string().min(1),
+  feishuTenantKey: z.string().min(1),
+  appToken: z.string().min(1),
+  tableId: z.string().min(1),
+  recordId: z.string().min(1),
+  fieldId: z.string().min(1),
+  fieldName: z.string().min(1),
+  proposedValue: z.string(),
+  proposedValueSha256: z.string().regex(/^[0-9a-f]{64}$/),
+  reason: z.string().nullable(),
+  taskId: z.string().nullable(),
+  deliveryKey: z.string().nullable(),
+  revisionId: z.string().nullable(),
+  generation: z.number().int().nonnegative().nullable(),
+  employeeId: z.string().nullable(),
+  audience: z.enum(['private', 'group']),
+  requesterMemberId: z.string().min(1),
+  requesterPersonKey: z.string().min(1),
+  requesterFeishuOpenId: z.string().min(1),
+  preview: z.object({
+    projectedFields: z.record(z.string(), z.union([z.string(), z.number(), z.boolean(), z.null()])).nullable(),
+    currentFieldValue: z.string().nullable(),
+    proposedFieldValue: z.string(),
+    previewReadStatus: z.enum(['captured', 'write_only_no_read_preview', 'read_unavailable']),
+    recordDigest: z.string().regex(/^[0-9a-f]{64}$/).nullable(),
+    previewedAt: z.iso.datetime(),
+  }).strict(),
+  state: cloudConnectorWriteStateClientSchema,
+  expiresAt: z.iso.datetime(),
+  approval: z.object({
+    decision: z.literal('approve'),
+    bindingDigest: z.string().regex(/^[0-9a-f]{64}$/),
+    writeId: z.uuid(),
+    resourceId: z.string().min(1),
+    operation: z.literal('feishu_base_record_update'),
+    feishuAppId: z.string().min(1),
+    feishuTenantKey: z.string().min(1),
+    appToken: z.string().min(1),
+    tableId: z.string().min(1),
+    recordId: z.string().min(1),
+    fieldId: z.string().min(1),
+    fieldName: z.string().min(1),
+    proposedValueSha256: z.string().regex(/^[0-9a-f]{64}$/),
+    audience: z.enum(['private', 'group']),
+    approvedByMemberId: z.string().min(1),
+    approvedByPersonKey: z.string().min(1),
+    approvedByDeviceId: z.string().min(1),
+    surface: z.literal('desktop_broker'),
+    approvedAt: z.iso.datetime(),
+    expiresAt: z.iso.datetime(),
+  }).strict().nullable(),
+  rejectedByMemberId: z.string().nullable(),
+  rejectedAt: z.iso.datetime().nullable(),
+  decisionReason: z.string().nullable(),
+  providerSupportsIdempotency: z.literal(false),
+  dispatchAttemptCount: z.number().int().nonnegative(),
+  lastDispatchId: z.string().nullable(),
+  dispatchedAt: z.iso.datetime().nullable(),
+  settledAt: z.iso.datetime().nullable(),
+  observedWrittenValue: z.string().nullable(),
+  providerRequestId: z.string().nullable(),
+  lastErrorCode: z.string().nullable(),
+  lastErrorMessage: z.string().nullable(),
+  reconciliation: z.object({
+    outcome: z.enum(['confirmed_applied', 'confirmed_not_applied_cancel', 'confirmed_not_applied_retry']),
+    reconciledByMemberId: z.string().min(1),
+    reconciledByPersonKey: z.string().min(1),
+    reconciledByDeviceId: z.string().min(1),
+    reconciledAt: z.iso.datetime(),
+    reason: z.string().min(1),
+    observedValueSha256: z.string().regex(/^[0-9a-f]{64}$/).nullable(),
+  }).strict().nullable(),
+  reconciledRetryCount: z.number().int().nonnegative(),
+  createdAt: z.iso.datetime(),
+  updatedAt: z.iso.datetime(),
+}).strict()
+
+/** Client-safe durable connector write record. */
+export type CloudConnectorWriteClient = z.infer<typeof cloudConnectorWriteClientSchema>
+
+/** Input accepted when preparing a new controlled single-field business write from Desktop. */
+export const cloudConnectorWritePrepareInputSchema = z.object({
+  resourceId: z.string().trim().min(1).max(128),
+  proposedValue: z.string().max(1024),
+  reason: z.string().trim().max(512).optional(),
+  clientRequestId: z.string().trim().min(1).max(128).optional(),
+  audience: z.enum(['private', 'group']).optional(),
+}).strict()
+
+/** Input for preparing a controlled connector write. */
+export type CloudConnectorWritePrepareInput = z.infer<typeof cloudConnectorWritePrepareInputSchema>
+
+/** Input for preparing a signed single-use native broker confirmation context for a connector write. */
+export const cloudConnectorWriteBrokerPrepareInputSchema = z.object({
+  writeId: z.uuid(),
+  action: z.enum(['approve', 'reject', 'reconcile']),
+}).strict()
+
+/** Input for preparing native broker confirmation for a connector write. */
+export type CloudConnectorWriteBrokerPrepareInput = z.infer<typeof cloudConnectorWriteBrokerPrepareInputSchema>
+
+/** Pinned native broker context handed to `broker.confirmConnectorWrite` (zero raw bearer token or private key). */
+export const cloudConnectorWriteBrokerContextSchema = z.object({
+  record: cloudConnectorWriteClientSchema,
+  organizationName: z.string().min(1),
+  endpointUrl: residentAdminEndpointUrlClientSchema,
+  caCertPem: z.string().min(1),
+  serverCertSha256: residentAdminSha256ClientSchema,
+  actionProof: z.object({
+    deviceId: z.string().min(1),
+    challengeId: z.uuid(),
+    signatureBase64: z.string().min(16),
+    expiresAt: z.iso.datetime(),
+  }).strict(),
+}).strict()
+
+/** Client-safe native broker context for confirming connector write decisions or reconciliation. */
+export type CloudConnectorWriteBrokerContext = z.infer<typeof cloudConnectorWriteBrokerContextSchema>

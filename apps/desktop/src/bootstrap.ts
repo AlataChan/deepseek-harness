@@ -118,6 +118,8 @@ export interface DesktopAdminBrokerBridge {
   adminApiRequest(args: Record<string, unknown>): Promise<unknown>
   /** Execute a confirmed non-host designated manager project-publication decision or reconciliation. */
   confirmProjectPublication(args: Record<string, unknown>): Promise<unknown>
+  /** Execute a confirmed Phase D connector write decision or uncertain reconciliation. */
+  confirmConnectorWrite(args: Record<string, unknown>): Promise<unknown>
   /** Choose a local bootstrap login key in a native panel. */
   pickBootstrapIdentity(): Promise<unknown>
   /** Inspect a pinned Linux host and verify its organization service. */
@@ -547,6 +549,7 @@ async function finishDesktopClient(
     privilegedRequest: (args: Record<string, unknown>) => options.port.invoke('admin_broker_privileged_request', { args }),
     adminApiRequest: (args: Record<string, unknown>) => options.port.invoke('admin_broker_admin_api', { args }),
     confirmProjectPublication: (args: Record<string, unknown>) => options.port.invoke('admin_broker_confirm_project_publication', { args }),
+    confirmConnectorWrite: (args: Record<string, unknown>) => options.port.invoke('admin_broker_confirm_connector_write', { args }),
     pickBootstrapIdentity: () => options.port.invoke('admin_broker_pick_bootstrap_identity'),
     discoverLinux: (args: Record<string, unknown>) => options.port.invoke('admin_broker_discover_linux', { args }),
     cloudModel: args => options.port.invoke('admin_broker_cloud_model', { args }),

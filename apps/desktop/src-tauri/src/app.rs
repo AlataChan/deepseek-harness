@@ -3,8 +3,8 @@
 use crate::{
     forward_carrier_events, AdminBroker, AdminBrokerApiRequestArgs, AdminBrokerApiResponse,
     AdminIsolationStatus, CacheBundleArgs, CacheBundleResult, DesktopShell, DownlinkEvent,
-    ExchangeAdminSessionArgs, ExchangeAdminSessionResult, ProjectPublicationBrokerArgs,
-    RedactedAdminSessionInfo, RuntimeConfig, SshHostKeyProbeResult, SshInstallArgs,
+    ExchangeAdminSessionArgs, ExchangeAdminSessionResult, ConnectorWriteBrokerArgs,
+    ProjectPublicationBrokerArgs, RedactedAdminSessionInfo, RuntimeConfig, SshHostKeyProbeResult, SshInstallArgs,
     SshInstallResult, SshVerifyChallengeArgs, SshVerifyChallengeResult, TrustSshHostKeyArgs,
 };
 use std::fs::OpenOptions;
@@ -154,6 +154,16 @@ fn admin_broker_confirm_project_publication(
     broker: State<'_, AdminBrokerState>,
 ) -> Result<AdminBrokerApiResponse, String> {
     broker.0.confirm_project_publication(&args)
+}
+
+/// Execute a confirmed Phase D connector write decision or uncertain reconciliation
+/// using an action-bound device proof (never touches SSH host admin sessions).
+#[tauri::command]
+fn admin_broker_confirm_connector_write(
+    args: ConnectorWriteBrokerArgs,
+    broker: State<'_, AdminBrokerState>,
+) -> Result<AdminBrokerApiResponse, String> {
+    broker.0.confirm_connector_write(&args)
 }
 
 /// Display the system file chooser without exposing a key path to JavaScript.
@@ -1242,6 +1252,7 @@ pub fn run() {
             admin_broker_privileged_request,
             admin_broker_admin_api,
             admin_broker_confirm_project_publication,
+            admin_broker_confirm_connector_write,
             admin_broker_pick_bootstrap_identity,
             admin_broker_discover_linux,
             admin_broker_cloud_model,

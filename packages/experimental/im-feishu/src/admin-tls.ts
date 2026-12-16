@@ -77,6 +77,30 @@ import {
   projectPublicationStateSchema,
   type CloudProjectPublicationService,
 } from './cloud-project-publication.ts'
+import {
+  CloudConnectorError,
+  cloudConnectorReconcileOutcomeSchema,
+  cloudConnectorWriteStateSchema,
+  connectorAuthModeSchema,
+  connectorOperationSchema,
+  type CloudConnectorAuditEntry,
+  type CloudConnectorResourceRecord,
+  type CloudConnectorWriteRecord,
+  type ConnectorActionProof,
+  type ConnectorCapabilityDisableState,
+  type ConnectorOperation,
+  type EnrollFeishuBaseResourceInput,
+} from './cloud-connector-service.ts'
+import {
+  feishuBaseFieldBindingSchema,
+  feishuBaseWritableFieldSchema,
+  MAX_FEISHU_BASE_TEXT_VALUE_CHARS,
+} from './feishu-base-provider.ts'
+import type {
+  RedactedDelegatedCredentialStatus,
+  RedactedGatewayCredentialStatus,
+} from './feishu-base-credentials.ts'
+import type { CloudPhaseDReadinessSnapshot } from './cloud-release.ts'
 
 /** Validated deployment configuration for the separate Linux tenant admin TLS 1.3 listener. */
 export const residentAdminTlsConfigSchema = z.object({
@@ -624,6 +648,263 @@ export interface ResidentAdminPhaseCHandlers {
   ) => Promise<BoundDingTalkGroupRoute>
 }
 
+const phaseDResourceListBodySchema = z.object({
+  projectCode: z.string().trim().min(1).max(128).optional(),
+}).strict()
+
+const phaseDResourcePreviewBodySchema = z.object({
+  resourceId: z.string().trim().min(1).max(128),
+}).strict()
+
+const phaseDWritePrepareBodySchema = z.object({
+  resourceId: z.string().trim().min(1).max(128),
+  proposedValue: z.string().max(MAX_FEISHU_BASE_TEXT_VALUE_CHARS),
+  reason: z.string().trim().max(512).optional(),
+  clientRequestId: z.string().trim().min(1).max(128).optional(),
+  audience: z.enum(['private', 'group']).optional(),
+}).strict()
+
+const phaseDWriteListBodySchema = z.object({
+  projectCode: z.string().trim().min(1).max(128).optional(),
+  resourceId: z.string().trim().min(1).max(128).optional(),
+  taskId: z.string().trim().min(1).max(128).optional(),
+  state: cloudConnectorWriteStateSchema.optional(),
+}).strict()
+
+const phaseDWriteGetBodySchema = z.object({
+  writeId: z.uuid(),
+}).strict()
+
+const phaseDWriteChallengeBodySchema = z.object({
+  writeId: z.uuid(),
+  action: z.enum(['approve', 'reject', 'reconcile']),
+  expectedBindingDigest: z.string().regex(/^[0-9a-f]{64}$/),
+}).strict()
+
+const phaseDWriteDecideBodySchema = z.object({
+  writeId: z.uuid(),
+  decision: z.enum(['approve', 'reject']),
+  expectedBindingDigest: z.string().regex(/^[0-9a-f]{64}$/),
+  expectedResourceId: z.string().trim().min(1).max(128).optional(),
+  expectedRecordId: z.string().trim().min(1).max(128).optional(),
+  expectedFieldId: z.string().trim().min(1).max(128).optional(),
+  expectedFieldName: z.string().trim().min(1).max(256).optional(),
+  expectedProposedValueSha256: z.string().regex(/^[0-9a-f]{64}$/).optional(),
+  expectedAudience: z.enum(['private', 'group']).optional(),
+  reason: z.string().trim().max(512).optional(),
+  actionProof: projectPublicationActionProofSchema.optional(),
+}).strict()
+
+const phaseDWriteExecuteBodySchema = z.object({
+  writeId: z.uuid(),
+  expectedBindingDigest: z.string().regex(/^[0-9a-f]{64}$/).optional(),
+}).strict()
+
+const phaseDWriteReconcileBodySchema = z.object({
+  writeId: z.uuid(),
+  expectedBindingDigest: z.string().regex(/^[0-9a-f]{64}$/),
+  outcome: cloudConnectorReconcileOutcomeSchema,
+  reason: z.string().trim().min(1).max(512),
+  observedValue: z.string().max(MAX_FEISHU_BASE_TEXT_VALUE_CHARS).nullable().optional(),
+  actionProof: projectPublicationActionProofSchema.optional(),
+}).strict()
+
+const adminConnectorEnrollBodySchema = z.object({
+  resourceId: z.string().trim().min(1).max(128),
+  label: z.string().trim().min(1).max(128),
+  projectCode: z.string().trim().min(1).max(128),
+  feishuAppId: z.string().trim().min(1).max(128),
+  feishuTenantKey: z.string().trim().min(1).max(128),
+  appToken: z.string().trim().min(1).max(256),
+  tableId: z.string().trim().min(1).max(128),
+  recordId: z.string().trim().min(1).max(128),
+  readProjectionFields: z.array(feishuBaseFieldBindingSchema).min(1).max(16),
+  writableField: feishuBaseWritableFieldSchema,
+  authMode: connectorAuthModeSchema,
+  gatewayUrl: z.url().max(2048).nullable().optional(),
+  verifyFieldSchema: z.boolean().optional(),
+  readEnabled: z.boolean(),
+  writeEnabled: z.boolean(),
+  allowedApproverMemberIds: z.array(z.string().trim().min(1).max(128)).min(1).max(64),
+}).strict()
+
+const adminConnectorRevokeBodySchema = z.object({
+  resourceId: z.string().trim().min(1).max(128),
+  reason: z.string().trim().max(512).optional(),
+}).strict()
+
+const adminConnectorDisableBodySchema = z.object({
+  employeeId: z.string().trim().min(1).max(128),
+  resourceId: z.string().trim().min(1).max(128),
+  operation: connectorOperationSchema,
+  audience: z.enum(['private', 'group']),
+  expectedConnectorAuthSeq: z.number().int().nonnegative(),
+  operationId: z.string().trim().min(1).max(128),
+  reason: z.string().trim().max(512).optional(),
+}).strict()
+
+const adminConnectorBindCredentialBodySchema = z.discriminatedUnion('kind', [
+  z.object({
+    kind: z.literal('delegated_user_token'),
+    resourceId: z.string().trim().min(1).max(128),
+    memberId: z.string().trim().min(1).max(128),
+    feishuOpenId: z.string().trim().min(1).max(256),
+    feishuUnionId: z.string().trim().min(1).max(256).nullable().optional(),
+    feishuAppId: z.string().trim().min(1).max(128).optional(),
+    feishuTenantKey: z.string().trim().min(1).max(128).optional(),
+    tokenType: z.string().trim().min(1).max(64),
+    accessToken: z.string().min(8).max(4096),
+    scopes: z.array(z.string().trim().min(1).max(128)).min(1).max(64),
+    expiresAt: z.iso.datetime(),
+  }).strict(),
+  z.object({
+    kind: z.literal('caller_scoped_gateway'),
+    resourceId: z.string().trim().min(1).max(128),
+    gatewayUrl: z.url().max(2048).optional(),
+    bearerToken: z.string().min(8).max(4096),
+    expiresAt: z.iso.datetime().nullable().optional(),
+  }).strict(),
+])
+
+const adminConnectorRevokeCredentialBodySchema = z.object({
+  resourceId: z.string().trim().min(1).max(128),
+  memberId: z.string().trim().min(1).max(128).nullable().optional(),
+}).strict()
+
+/** Optional Phase D handlers mounted on {@link ResidentAdminTlsServer}. */
+export interface ResidentAdminPhaseDHandlers {
+  readonly getPhaseDReadiness?: (options: {
+    readonly callerMemberId?: string | undefined
+    readonly authorizedProjects?: readonly string[] | undefined
+  }) => Promise<CloudPhaseDReadinessSnapshot>
+  readonly listResources?: (
+    device: AuthenticatedOrgDevice,
+    filter: { readonly projectCode?: string | undefined },
+  ) => Promise<readonly CloudConnectorResourceRecord[]>
+  readonly previewResource?: (
+    device: AuthenticatedOrgDevice,
+    resourceId: string,
+  ) => Promise<{
+    readonly resourceId: string
+    readonly label: string
+    readonly recordId: string
+    readonly projectedFields: Readonly<Record<string, string | number | boolean | null>>
+    readonly recordDigest: string
+    readonly providerRequestId: string | null
+  }>
+  readonly prepareWrite?: (
+    device: AuthenticatedOrgDevice,
+    input: {
+      readonly resourceId: string
+      readonly proposedValue: string
+      readonly reason?: string | undefined
+      readonly clientRequestId?: string | undefined
+      readonly audience?: 'private' | 'group' | undefined
+    },
+  ) => Promise<CloudConnectorWriteRecord>
+  readonly listWrites?: (
+    device: AuthenticatedOrgDevice,
+    filter: {
+      readonly projectCode?: string | undefined
+      readonly resourceId?: string | undefined
+      readonly taskId?: string | undefined
+      readonly state?: z.infer<typeof cloudConnectorWriteStateSchema> | undefined
+    },
+  ) => Promise<readonly CloudConnectorWriteRecord[]>
+  readonly getWrite?: (
+    device: AuthenticatedOrgDevice,
+    writeId: string,
+  ) => Promise<{
+    readonly write: CloudConnectorWriteRecord
+    readonly audit: readonly CloudConnectorAuditEntry[]
+  }>
+  readonly issueWriteChallenge?: (
+    device: AuthenticatedOrgDevice,
+    input: {
+      readonly writeId: string
+      readonly action: 'approve' | 'reject' | 'reconcile'
+      readonly expectedBindingDigest: string
+    },
+  ) => Promise<{
+    readonly challengeId: string
+    readonly writeId: string
+    readonly action: 'approve' | 'reject' | 'reconcile'
+    readonly bindingDigest: string
+    readonly canonicalMessage: string
+    readonly expiresAt: string
+  }>
+  readonly decideWrite?: (
+    device: AuthenticatedOrgDevice,
+    input: {
+      readonly writeId: string
+      readonly decision: 'approve' | 'reject'
+      readonly expectedBindingDigest: string
+      readonly expectedResourceId?: string | undefined
+      readonly expectedRecordId?: string | undefined
+      readonly expectedFieldId?: string | undefined
+      readonly expectedFieldName?: string | undefined
+      readonly expectedProposedValueSha256?: string | undefined
+      readonly expectedAudience?: 'private' | 'group' | undefined
+      readonly reason?: string | undefined
+      readonly actionProof: ConnectorActionProof
+    },
+  ) => Promise<CloudConnectorWriteRecord>
+  readonly executeWrite?: (
+    device: AuthenticatedOrgDevice,
+    input: {
+      readonly writeId: string
+      readonly expectedBindingDigest?: string | undefined
+    },
+  ) => Promise<{
+    readonly record: CloudConnectorWriteRecord
+    readonly idempotentReplay: boolean
+  }>
+  readonly reconcileWrite?: (
+    device: AuthenticatedOrgDevice,
+    input: {
+      readonly writeId: string
+      readonly expectedBindingDigest: string
+      readonly outcome: z.infer<typeof cloudConnectorReconcileOutcomeSchema>
+      readonly reason: string
+      readonly observedValue?: string | null | undefined
+      readonly actionProof: ConnectorActionProof
+    },
+  ) => Promise<CloudConnectorWriteRecord>
+  readonly enrollResource?: (
+    actor: AuthenticatedAdmin,
+    input: EnrollFeishuBaseResourceInput,
+  ) => Promise<CloudConnectorResourceRecord>
+  readonly revokeResource?: (
+    actor: AuthenticatedAdmin,
+    input: { readonly resourceId: string; readonly reason?: string | undefined },
+  ) => Promise<CloudConnectorResourceRecord>
+  readonly disableConnectorCapability?: (
+    actor: AuthenticatedAdmin,
+    input: {
+      readonly employeeId: string
+      readonly resourceId: string
+      readonly operation: ConnectorOperation
+      readonly audience: 'private' | 'group'
+      readonly expectedConnectorAuthSeq: number
+      readonly operationId: string
+      readonly reason?: string | undefined
+    },
+  ) => Promise<{
+    readonly disabled: ConnectorCapabilityDisableState
+    readonly connectorAuthSeq: number
+    readonly idempotentReplay: boolean
+  }>
+  readonly bindCredential?: (
+    actor: AuthenticatedAdmin,
+    input: z.infer<typeof adminConnectorBindCredentialBodySchema>,
+  ) => Promise<RedactedDelegatedCredentialStatus | RedactedGatewayCredentialStatus>
+  readonly revokeCredential?: (
+    actor: AuthenticatedAdmin,
+    input: { readonly resourceId: string; readonly memberId?: string | null | undefined },
+  ) => Promise<{ readonly removed: boolean; readonly connectorAuthSeq: number }>
+  readonly listAudit?: (actor: AuthenticatedAdmin) => readonly CloudConnectorAuditEntry[]
+}
+
 /**
  * Sole-writer TLS 1.3 administration server running inside the Linux tenant runtime.
  */
@@ -644,6 +925,7 @@ export class ResidentAdminTlsServer {
    * @param sharedChat - Resident member conversation service.
    * @param projectPublication - Optional Phase B project publication and task/artifact download service.
    * @param phaseC - Optional Phase C readiness, clarification, schedule, and DingTalk handlers.
+   * @param phaseD - Optional Phase D institution-authorized connector handlers.
    */
   constructor(
     rawConfig: ResidentAdminTlsRawConfig,
@@ -652,6 +934,7 @@ export class ResidentAdminTlsServer {
     private readonly sharedChat?: SharedEmployeeChat,
     private readonly projectPublication?: CloudProjectPublicationService,
     private readonly phaseC?: ResidentAdminPhaseCHandlers,
+    private readonly phaseD?: ResidentAdminPhaseDHandlers,
   ) {
     this.config = residentAdminTlsConfigSchema.parse(rawConfig)
   }
@@ -1005,6 +1288,89 @@ export class ResidentAdminTlsServer {
         return
       }
 
+      // Action-proof-authenticated Phase D connector write decide & reconcile endpoints:
+      // NEVER accept host-admin `dsh-admsess.*` sessions and NEVER accept plain `Bearer dsh-dev.*`
+      // without a server-verifiable single-use Ed25519 `actionProof` bound to exact write target/value.
+      if (
+        pathname === '/v1/org/connectors/writes/decide'
+        || pathname === '/v1/org/connectors/writes/reconcile'
+      ) {
+        if (!this.phaseD?.decideWrite || !this.phaseD.reconcileWrite) {
+          sendJson(res, 503, { code: 'PHASE_D_UNAVAILABLE', message: 'Phase D connector service is unavailable' })
+          return
+        }
+        if (!this.consumeQuota(this.mutationTimestamps, this.config.mutationRateLimitWindowMs, this.config.maxMutationsPerWindow)) {
+          sendJson(res, 429, { code: 'RATE_LIMITED', message: 'Organization rate limit exceeded' })
+          return
+        }
+        const rawAuth = req.headers.authorization?.trim() ?? ''
+        let optionalBearerDevice: AuthenticatedOrgDevice | undefined
+        if (rawAuth.length > 0) {
+          if (rawAuth.startsWith('Bearer dsh-admsess.')) {
+            sendJson(res, 403, {
+              code: 'NON_DEVICE_TOKEN_REJECTED',
+              message: 'Host administrator sessions are not accepted on connector write confirmation endpoints',
+            })
+            return
+          }
+          optionalBearerDevice = this.authenticateDeviceRequest(req)
+        }
+        if (pathname === '/v1/org/connectors/writes/decide') {
+          const parsed = phaseDWriteDecideBodySchema.safeParse(parsedJson)
+          if (!parsed.success) {
+            sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'Invalid connector write decision payload' })
+            return
+          }
+          if (!parsed.data.actionProof) {
+            sendJson(res, 403, {
+              code: 'PROOF_REQUIRED',
+              message: 'Server-verifiable action-bound device proof is required to decide a connector write',
+            })
+            return
+          }
+          if (optionalBearerDevice !== undefined && optionalBearerDevice.deviceId !== parsed.data.actionProof.deviceId) {
+            sendJson(res, 403, {
+              code: 'PROOF_INVALID',
+              message: 'Authenticated device credential does not match actionProof.deviceId',
+            })
+            return
+          }
+          const { device } = this.store.authenticateActiveDeviceForProof(parsed.data.actionProof.deviceId)
+          const write = await this.phaseD.decideWrite(device, {
+            ...parsed.data,
+            actionProof: parsed.data.actionProof,
+          })
+          sendJson(res, 200, { write })
+          return
+        }
+        const parsed = phaseDWriteReconcileBodySchema.safeParse(parsedJson)
+        if (!parsed.success) {
+          sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'Invalid connector write reconcile payload' })
+          return
+        }
+        if (!parsed.data.actionProof) {
+          sendJson(res, 403, {
+            code: 'PROOF_REQUIRED',
+            message: 'Server-verifiable action-bound device proof is required to reconcile a connector write',
+          })
+          return
+        }
+        if (optionalBearerDevice !== undefined && optionalBearerDevice.deviceId !== parsed.data.actionProof.deviceId) {
+          sendJson(res, 403, {
+            code: 'PROOF_INVALID',
+            message: 'Authenticated device credential does not match actionProof.deviceId',
+          })
+          return
+        }
+        const { device } = this.store.authenticateActiveDeviceForProof(parsed.data.actionProof.deviceId)
+        const write = await this.phaseD.reconcileWrite(device, {
+          ...parsed.data,
+          actionProof: parsed.data.actionProof,
+        })
+        sendJson(res, 200, { write })
+        return
+      }
+
       // Enrolled organization member-device routes (`Bearer dsh-dev.<deviceId>.<secret>`).
       if (
         pathname === '/v1/org/status'
@@ -1039,6 +1405,14 @@ export class ResidentAdminTlsServer {
         || pathname === '/v1/org/schedules/occurrences/list'
         || pathname === '/v1/org/phase-c/capabilities'
         || pathname === '/v1/org/dingtalk/status'
+        || pathname === '/v1/org/phase-d/capabilities'
+        || pathname === '/v1/org/connectors/resources/list'
+        || pathname === '/v1/org/connectors/resources/preview'
+        || pathname === '/v1/org/connectors/writes/prepare'
+        || pathname === '/v1/org/connectors/writes/list'
+        || pathname === '/v1/org/connectors/writes/get'
+        || pathname === '/v1/org/connectors/writes/challenge'
+        || pathname === '/v1/org/connectors/writes/execute'
       ) {
         const device = this.authenticateDeviceRequest(req)
         if (!this.consumeQuota(this.mutationTimestamps, this.config.mutationRateLimitWindowMs, this.config.maxMutationsPerWindow)) {
@@ -1482,6 +1856,121 @@ export class ResidentAdminTlsServer {
               return
             }
             sendJson(res, 200, await this.phaseC.getDingTalkStatus(device))
+            return
+          }
+          case '/v1/org/phase-d/capabilities': {
+            if (!emptyBodySchema.safeParse(parsedJson).success) {
+              sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'Phase D capabilities endpoint accepts an empty object' })
+              return
+            }
+            if (!this.phaseD?.getPhaseDReadiness) {
+              sendJson(res, 503, { code: 'PHASE_D_UNAVAILABLE', message: 'Phase D connector service is unavailable' })
+              return
+            }
+            sendJson(res, 200, await this.phaseD.getPhaseDReadiness({
+              callerMemberId: device.memberId,
+              authorizedProjects: device.authorizedProjects,
+            }))
+            return
+          }
+          case '/v1/org/connectors/resources/list': {
+            if (!this.phaseD?.listResources) {
+              sendJson(res, 503, { code: 'PHASE_D_UNAVAILABLE', message: 'Phase D connector service is unavailable' })
+              return
+            }
+            const parsed = phaseDResourceListBodySchema.safeParse(parsedJson)
+            if (!parsed.success) {
+              sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'Invalid connector resource list filter' })
+              return
+            }
+            sendJson(res, 200, { resources: await this.phaseD.listResources(device, parsed.data) })
+            return
+          }
+          case '/v1/org/connectors/resources/preview': {
+            if (!this.phaseD?.previewResource) {
+              sendJson(res, 503, { code: 'PHASE_D_UNAVAILABLE', message: 'Phase D connector service is unavailable' })
+              return
+            }
+            const parsed = phaseDResourcePreviewBodySchema.safeParse(parsedJson)
+            if (!parsed.success) {
+              sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'Valid resourceId is required to preview a connector record' })
+              return
+            }
+            const preview = await this.phaseD.previewResource(device, parsed.data.resourceId)
+            sendJson(res, 200, {
+              resourceId: preview.resourceId,
+              label: preview.label,
+              recordId: preview.recordId,
+              projectedFields: preview.projectedFields,
+              recordDigest: preview.recordDigest,
+              providerRequestId: preview.providerRequestId,
+            })
+            return
+          }
+          case '/v1/org/connectors/writes/prepare': {
+            if (!this.phaseD?.prepareWrite) {
+              sendJson(res, 503, { code: 'PHASE_D_UNAVAILABLE', message: 'Phase D connector service is unavailable' })
+              return
+            }
+            const parsed = phaseDWritePrepareBodySchema.safeParse(parsedJson)
+            if (!parsed.success) {
+              sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'Invalid connector write preparation payload' })
+              return
+            }
+            sendJson(res, 200, { write: await this.phaseD.prepareWrite(device, parsed.data) })
+            return
+          }
+          case '/v1/org/connectors/writes/list': {
+            if (!this.phaseD?.listWrites) {
+              sendJson(res, 503, { code: 'PHASE_D_UNAVAILABLE', message: 'Phase D connector service is unavailable' })
+              return
+            }
+            const parsed = phaseDWriteListBodySchema.safeParse(parsedJson)
+            if (!parsed.success) {
+              sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'Invalid connector write list filter' })
+              return
+            }
+            sendJson(res, 200, { writes: await this.phaseD.listWrites(device, parsed.data) })
+            return
+          }
+          case '/v1/org/connectors/writes/get': {
+            if (!this.phaseD?.getWrite) {
+              sendJson(res, 503, { code: 'PHASE_D_UNAVAILABLE', message: 'Phase D connector service is unavailable' })
+              return
+            }
+            const parsed = phaseDWriteGetBodySchema.safeParse(parsedJson)
+            if (!parsed.success) {
+              sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'Valid writeId is required' })
+              return
+            }
+            sendJson(res, 200, await this.phaseD.getWrite(device, parsed.data.writeId))
+            return
+          }
+          case '/v1/org/connectors/writes/challenge': {
+            if (!this.phaseD?.issueWriteChallenge) {
+              sendJson(res, 503, { code: 'PHASE_D_UNAVAILABLE', message: 'Phase D connector service is unavailable' })
+              return
+            }
+            const parsed = phaseDWriteChallengeBodySchema.safeParse(parsedJson)
+            if (!parsed.success) {
+              sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'Invalid connector write challenge payload' })
+              return
+            }
+            sendJson(res, 200, await this.phaseD.issueWriteChallenge(device, parsed.data))
+            return
+          }
+          case '/v1/org/connectors/writes/execute': {
+            if (!this.phaseD?.executeWrite) {
+              sendJson(res, 503, { code: 'PHASE_D_UNAVAILABLE', message: 'Phase D connector service is unavailable' })
+              return
+            }
+            const parsed = phaseDWriteExecuteBodySchema.safeParse(parsedJson)
+            if (!parsed.success) {
+              sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'Valid writeId is required to execute an approved write' })
+              return
+            }
+            const executed = await this.phaseD.executeWrite(device, parsed.data)
+            sendJson(res, 200, { write: executed.record, idempotentReplay: executed.idempotentReplay })
             return
           }
         }
@@ -2020,6 +2509,90 @@ export class ResidentAdminTlsServer {
           sendJson(res, 200, { route: await this.phaseC.revokeDingTalkGroupRoute(actor, parsed.data.routeId) })
           return
         }
+        case '/v1/admin/phase-d/capabilities': {
+          if (!emptyBodySchema.safeParse(parsedJson).success) {
+            sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'Phase D admin capabilities endpoint accepts an empty object' })
+            return
+          }
+          if (!this.phaseD?.getPhaseDReadiness) {
+            sendJson(res, 503, { code: 'PHASE_D_UNAVAILABLE', message: 'Phase D connector service is unavailable' })
+            return
+          }
+          const readiness = await this.phaseD.getPhaseDReadiness({
+            callerMemberId: actor.memberId,
+            authorizedProjects: actor.authorizedProjects,
+          })
+          sendJson(res, 200, {
+            ...readiness,
+            audit: this.phaseD.listAudit ? this.phaseD.listAudit(actor) : [],
+          })
+          return
+        }
+        case '/v1/admin/connectors/resources/enroll': {
+          if (!this.phaseD?.enrollResource) {
+            sendJson(res, 503, { code: 'PHASE_D_UNAVAILABLE', message: 'Phase D connector service is unavailable' })
+            return
+          }
+          const parsed = adminConnectorEnrollBodySchema.safeParse(parsedJson)
+          if (!parsed.success) {
+            sendJson(res, 400, { code: 'INVALID_REQUEST', message: `Invalid connector resource enrollment payload: ${parsed.error.issues[0]?.message ?? 'validation failed'}` })
+            return
+          }
+          sendJson(res, 200, { resource: await this.phaseD.enrollResource(actor, parsed.data) })
+          return
+        }
+        case '/v1/admin/connectors/resources/revoke': {
+          if (!this.phaseD?.revokeResource) {
+            sendJson(res, 503, { code: 'PHASE_D_UNAVAILABLE', message: 'Phase D connector service is unavailable' })
+            return
+          }
+          const parsed = adminConnectorRevokeBodySchema.safeParse(parsedJson)
+          if (!parsed.success) {
+            sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'Valid resourceId is required to revoke a connector resource' })
+            return
+          }
+          sendJson(res, 200, { resource: await this.phaseD.revokeResource(actor, parsed.data) })
+          return
+        }
+        case '/v1/admin/connectors/capabilities/disable': {
+          if (!this.phaseD?.disableConnectorCapability) {
+            sendJson(res, 503, { code: 'PHASE_D_UNAVAILABLE', message: 'Phase D connector service is unavailable' })
+            return
+          }
+          const parsed = adminConnectorDisableBodySchema.safeParse(parsedJson)
+          if (!parsed.success) {
+            sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'Invalid connector capability disable payload' })
+            return
+          }
+          sendJson(res, 200, await this.phaseD.disableConnectorCapability(actor, parsed.data))
+          return
+        }
+        case '/v1/admin/connectors/credentials/bind': {
+          if (!this.phaseD?.bindCredential) {
+            sendJson(res, 503, { code: 'PHASE_D_UNAVAILABLE', message: 'Phase D connector service is unavailable' })
+            return
+          }
+          const parsed = adminConnectorBindCredentialBodySchema.safeParse(parsedJson)
+          if (!parsed.success) {
+            sendJson(res, 400, { code: 'INVALID_REQUEST', message: `Invalid connector credential binding payload: ${parsed.error.issues[0]?.message ?? 'validation failed'}` })
+            return
+          }
+          sendJson(res, 200, { credential: await this.phaseD.bindCredential(actor, parsed.data) })
+          return
+        }
+        case '/v1/admin/connectors/credentials/revoke': {
+          if (!this.phaseD?.revokeCredential) {
+            sendJson(res, 503, { code: 'PHASE_D_UNAVAILABLE', message: 'Phase D connector service is unavailable' })
+            return
+          }
+          const parsed = adminConnectorRevokeCredentialBodySchema.safeParse(parsedJson)
+          if (!parsed.success) {
+            sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'Valid resourceId is required to revoke a connector credential' })
+            return
+          }
+          sendJson(res, 200, await this.phaseD.revokeCredential(actor, parsed.data))
+          return
+        }
         default:
           sendJson(res, 404, { code: 'NOT_FOUND', message: 'Unknown administration operation' })
       }
@@ -2041,6 +2614,10 @@ export class ResidentAdminTlsServer {
         return
       }
       if (error instanceof CloudDingTalkError) {
+        sendJson(res, error.statusCode, { code: error.code, message: error.message })
+        return
+      }
+      if (error instanceof CloudConnectorError) {
         sendJson(res, error.statusCode, { code: error.code, message: error.message })
         return
       }
