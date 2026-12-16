@@ -1263,6 +1263,7 @@ export {
   cloudConnectorsDomainSpec,
   CloudConnectorError,
   computeConnectorWriteBindingDigest,
+  connectorCapabilityDisableKey,
   parseConnectorSourceRef,
   CloudConnectorService,
   type OptionalConnectorTool,

@@ -1624,5 +1624,13 @@ describe('CloudConnectorService full branch coverage', () => {
       recipients: [{ memberId: null, personKey: personKey(guestPerson) }],
       extraSourceRefs: [`connector:res-cov-1:${BASE_RECORD_ID}`],
     })).toMatchObject({ allowed: false, code: 'RECIPIENT_UNVERIFIED' })
+
+    // 9. Stale/missing meta.singleton auditSeq derives floor from stored audit_log seq (R3)
+    const maxAuditBefore = Math.max(...svc.listAuditEntries(200).map(entry => entry.seq))
+    const metaTable = h.connectorDomain.table('meta')
+    await metaTable.put('singleton', { connectorAuthSeq: svc.getConnectorAuthSeq(), auditSeq: 0 })
+    await svc.enrollResource(h.baseResourceInput('res-cov-r3'), 'mem-alice')
+    const maxAuditAfterStale = Math.max(...svc.listAuditEntries(200).map(entry => entry.seq))
+    expect(maxAuditAfterStale).toBe(maxAuditBefore + 1)
   })
 })

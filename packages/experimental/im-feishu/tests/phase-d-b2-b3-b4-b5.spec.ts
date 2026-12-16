@@ -57,6 +57,7 @@ import {
   TenantIpcClient,
   cloudConnectorsDomainSpec,
   cloudDeploymentDomainSpec,
+  connectorCapabilityDisableKey,
   createLinuxCapabilityInventory,
   createVerifiedStoreBackup,
   deriveCloudReleaseFromLocalAuthoring,
@@ -941,7 +942,55 @@ describe('Phase D B5: populated connector rollback recovery, unsafe blocking, re
       verifyPhaseCDb.close()
     }
 
-    // 3. Repeat idempotent rollback recovery preserves EVERY carried-forward Phase D record!
+    // 2b. R2: manual backup of active rolled-back Phase C store MUST be completely side-effect-free
+    //     for both SQLite (no im_cloud_connectors materialized) and active carry-forward ledgers!
+    const sqliteBytesAfterRollback = await readFile(h.sqlitePath)
+    const connLedgerBytesBeforeManualBackup = await readFile(rb1.connectorReconciliation!.carryForwardLedgerPath, 'utf8')
+    const legacyLedgerBytesBeforeManualBackup = await readFile(rb1.carryForwardLedgerPath, 'utf8')
+    const manualPhaseCBackupDir = join(h.dir, 'manual-backup-rolled-back-phase-c')
+    const manualBackup = await createVerifiedStoreBackup({
+      sqlitePath: h.sqlitePath,
+      backupDir: manualPhaseCBackupDir,
+      domainName: CLOUD_DEPLOYMENT_DOMAIN_NAME,
+      recordInLineage: true,
+      expectedTenantId: 'tenant-b345',
+    })
+    const manualBackupDb = new DatabaseSync(manualBackup.sqliteBackupPath, { readOnly: true })
+    try {
+      expect(manualBackupDb.prepare(`SELECT version FROM units WHERE name = '${CLOUD_CONNECTORS_DOMAIN_NAME}'`).get()).toBeUndefined()
+    } finally {
+      manualBackupDb.close()
+    }
+    expect(await readFile(h.sqlitePath)).toEqual(sqliteBytesAfterRollback)
+    expect(await readFile(rb1.connectorReconciliation!.carryForwardLedgerPath, 'utf8')).toBe(connLedgerBytesBeforeManualBackup)
+    expect(await readFile(rb1.carryForwardLedgerPath, 'utf8')).toBe(legacyLedgerBytesBeforeManualBackup)
+    const connLedgerAfterManualBackup = JSON.parse(await readFile(rb1.connectorReconciliation!.carryForwardLedgerPath, 'utf8')) as { lifecycleState: string }
+    expect(connLedgerAfterManualBackup.lifecycleState).toBe('active_rollback')
+
+    // 2c. R2 backup/restore check: restoring that manual backup snapshot into a separate directory alongside
+    //     the untouched active_rollback connector ledger and re-upgrading to Phase D recovers all pending state!
+    const restoredDir = join(h.dir, 'restored-from-manual-backup')
+    await mkdir(restoredDir, { recursive: true, mode: 0o700 })
+    const restoredSqlitePath = join(restoredDir, 'tenant-runtime.sqlite')
+    await writeFile(restoredSqlitePath, await readFile(manualBackup.sqliteBackupPath))
+    await writeFile(join(restoredDir, 'connector-revocations-carryforward.json'), connLedgerBytesBeforeManualBackup, { mode: 0o600 })
+    await ensureCloudDeploymentStoreUpgraded({
+      sqlitePath: restoredSqlitePath,
+      backupParentDir: join(restoredDir, 'auto-backups'),
+      expectedTenantId: 'tenant-b345',
+    })
+    const restoredHarness = await createServiceHarness({ sqlitePath: restoredSqlitePath, skipBootstrap: true })
+    expect(restoredHarness.opened.connectorService.getResource('res-b5-revoked')?.status).toBe('revoked')
+    expect(restoredHarness.opened.connectorService.isConnectorOperationMasked({
+      employeeId: 'emp-b5',
+      resourceId: 'res-b5-active',
+      operation: 'read_record',
+      audience: 'private',
+    })).toBe(true)
+    expect((await restoredHarness.opened.connectorService.getWrite(prepUnc.writeId))?.state).toBe('uncertain')
+    await restoredHarness.opened.close()
+
+    // 3. Repeat idempotent rollback recovery AFTER manual backup preserves EVERY carried-forward Phase D record!
     const rb2 = await recoverStoreForBinaryRollback({
       backupDir: prePhaseDBackupDir,
       newerSqlitePath: h.sqlitePath,
@@ -964,6 +1013,18 @@ describe('Phase D B5: populated connector rollback recovery, unsafe blocking, re
     const consumedLedger = JSON.parse(await readFile(rb1.connectorReconciliation!.carryForwardLedgerPath, 'utf8')) as { lifecycleState: string }
     expect(consumedLedger.lifecycleState).toBe('consumed_by_upgrade')
 
+    // R1: inspect stored SQLite key in u_im_cloud_connectors_capability_disables — MUST use canonical `::` key!
+    const expectedDisableKey = connectorCapabilityDisableKey('emp-b5', 'res-b5-active', 'read_record', 'private')
+    const checkKeysDb = new DatabaseSync(h.sqlitePath, { readOnly: true })
+    try {
+      const storedKeys = (checkKeysDb
+        .prepare(`SELECT key FROM "u_${CLOUD_CONNECTORS_DOMAIN_NAME}_capability_disables"`)
+        .all() as Array<{ key: string }>).map(row => row.key)
+      expect(storedKeys).toEqual([expectedDisableKey])
+    } finally {
+      checkKeysDb.close()
+    }
+
     // Reopen Phase D CloudConnectorService -> all revocations, disables, seq floors, and uncertain writes are live!
     await h.reopen()
     const svcAfter = h.opened.connectorService
@@ -973,12 +1034,133 @@ describe('Phase D B5: populated connector rollback recovery, unsafe blocking, re
     expect((await svcAfter.getWrite(prepUnc.writeId))?.state).toBe('uncertain')
     expect((await svcAfter.getWrite(prepSub.writeId))?.state).toBe('uncertain')
     expect((await svcAfter.getWrite(prepSub.writeId))?.lastErrorCode).toBe('INTERRUPTED_BY_BINARY_ROLLBACK')
+
+    // R1 runtime enforcement: re-enroll res-b5-active + publish emp-b5 (private read+write, group read) without explicit restore.
+    await h.enrollResource('res-b5-active')
+    const wsDir = join(h.dir, 'r1-ws')
+    await mkdir(wsDir, { recursive: true })
+    await writeFile(join(wsDir, 'guidelines.md'), '# R1 Mask Check\n')
+    const r1Bundle = await deriveCloudReleaseFromLocalAuthoring({
+      source: {
+        kind: 'employee',
+        profile: { id: 'emp-b5', name: 'B5 Employee', responsibility: 'R1 check', revision: 1, instructions: 'Check mask.' },
+      },
+      tenantId: 'tenant-b345',
+      projectCode: 'proj-b345',
+      workspaceDir: wsDir,
+      selectedRelativePaths: ['guidelines.md'],
+      groupReadablePaths: ['guidelines.md'],
+      guidelinesFile: 'guidelines.md',
+      defaultModelRoute: ROUTE,
+      defaultModelCredentialRef: 'cred-deepseek',
+      connectorGrants: {
+        private: { resources: [{ resourceId: 'res-b5-active', connectorKind: 'feishu_base', readRecord: true, updateField: true }] },
+        group: { resources: [{ resourceId: 'res-b5-active', connectorKind: 'feishu_base', readRecord: true, updateField: false }] },
+      },
+      desiredAudience: {
+        dmMode: 'verified_grant_only',
+        groupReadable: true,
+        groupDeliveryPolicy: 'group_notice_and_dm',
+        readers: [ALICE, BOB],
+        approvers: [ALICE],
+      },
+      inventory: h.opened.deploymentStore.capabilities(),
+    })
+    const bobOrgDevice = h.opened.deploymentStore.authenticateDeviceToken(h.bobDeviceToken)
+    const adminActor = h.opened.deploymentStore.authenticateAdminSessionToken(h.adminSessionToken)
+    const r1Sub = await h.opened.deploymentStore.submitPublicationRequest(bobOrgDevice, {
+      submissionRequestId: 'sub-r1-mask-1',
+      manifest: r1Bundle.manifest,
+      files: [...r1Bundle.files.entries()].map(([relativePath, content]) => ({ relativePath, content })),
+      audienceScope: 'narrow',
+    })
+    await h.opened.deploymentStore.decidePublicationRequest(adminActor, {
+      requestId: r1Sub.request.requestId,
+      decision: 'approve',
+      expectedCandidateRevisionId: r1Sub.request.candidateRevisionId,
+      expectedManifestDigest: r1Sub.request.manifestDigest,
+      expectedAudienceDigest: r1Sub.request.requestedAudienceDigest,
+      expectedAudienceScope: 'narrow',
+      autoActivate: true,
+      enableIngress: false,
+    })
+    // Exact mask scope: private read_record is masked, sibling update_field and group read_record stay unmasked!
+    expect(svcAfter.isConnectorOperationMasked({ employeeId: 'emp-b5', resourceId: 'res-b5-active', operation: 'read_record', audience: 'private' })).toBe(true)
+    expect(svcAfter.isConnectorOperationMasked({ employeeId: 'emp-b5', resourceId: 'res-b5-active', operation: 'update_field', audience: 'private' })).toBe(false)
+    expect(svcAfter.isConnectorOperationMasked({ employeeId: 'emp-b5', resourceId: 'res-b5-active', operation: 'read_record', audience: 'group' })).toBe(false)
+    // Affected capability execution blocked with CONNECTOR_CAPABILITY_DISABLED (0 provider GET calls)!
+    const getsBeforeMask = h.mockFeishu.state.getCalls
+    await expect(svcAfter.readConfiguredRecord({
+      resourceId: 'res-b5-active',
+      memberId: 'mem-bob',
+      taskContext: {
+        deliveryKey: 'deliv-r1-exec',
+        taskId: 'task-r1-exec',
+        revisionId: r1Sub.request.candidateRevisionId,
+        generation: 1,
+        employeeId: 'emp-b5',
+        projectCode: 'proj-b345',
+        audience: 'private',
+        memberId: 'mem-bob',
+        personKey: personKey(BOB),
+      },
+    })).rejects.toMatchObject({ code: 'CAPABILITY_DISABLED' })
+    expect(h.mockFeishu.state.getCalls).toBe(getsBeforeMask)
+    // Affected final delivery blocked with CONNECTOR_CAPABILITY_DISABLED, while unmasked group scope allows!
+    expect(await svcAfter.verifyTaskRecordRefsForDelivery({
+      deliveryKey: 'deliv-r1-final',
+      taskId: 'task-r1-final',
+      revisionId: r1Sub.request.candidateRevisionId,
+      employeeId: 'emp-b5',
+      projectCode: 'proj-b345',
+      audience: 'private',
+      recipients: [{ memberId: 'mem-bob', personKey: personKey(BOB) }],
+      extraSourceRefs: [`connector:res-b5-active:${BASE_RECORD_ID}`],
+    })).toMatchObject({ allowed: false, code: 'CAPABILITY_DISABLED' })
+    expect(await svcAfter.verifyTaskRecordRefsForDelivery({
+      deliveryKey: 'deliv-r1-group',
+      taskId: 'task-r1-group',
+      revisionId: r1Sub.request.candidateRevisionId,
+      employeeId: 'emp-b5',
+      projectCode: 'proj-b345',
+      audience: 'group',
+      recipients: [{ memberId: 'mem-bob', personKey: personKey(BOB) }],
+      extraSourceRefs: [`connector:res-b5-active:${BASE_RECORD_ID}`],
+    })).toMatchObject({ allowed: true })
+    // Matching operationId retry returns idempotentReplay: true with zero duplicate disable rows!
+    const replayDis = await svcAfter.disableConnectorCapability({
+      employeeId: 'emp-b5',
+      resourceId: 'res-b5-active',
+      operation: 'read_record',
+      audience: 'private',
+      expectedConnectorAuthSeq: 0,
+      operationId: 'op-b5-dis-1',
+      reason: 'Idempotent retry after rollback/re-upgrade',
+    }, 'mem-alice')
+    expect(replayDis.idempotentReplay).toBe(true)
+    expect(replayDis.disabled).toEqual(dis.disabled)
+    expect(svcAfter.listDisabledConnectorCapabilities('emp-b5')).toHaveLength(1)
+    // New operationId on the same tuple updates the single canonical `::` row without creating duplicates!
+    const reDis = await svcAfter.disableConnectorCapability({
+      employeeId: 'emp-b5',
+      resourceId: 'res-b5-active',
+      operation: 'read_record',
+      audience: 'private',
+      expectedConnectorAuthSeq: svcAfter.getConnectorAuthSeq(),
+      operationId: 'op-b5-dis-2-same-key',
+      reason: 'Refresh disable with new opId',
+    }, 'mem-alice')
+    expect(reDis.idempotentReplay).toBe(false)
+    expect(svcAfter.listDisabledConnectorCapabilities('emp-b5')).toHaveLength(1)
+
     // Audit seq floor preserved: new audit entry gets seq > auditFloorBeforeRollback
+    const seqBeforeRevStamp = svcAfter.getConnectorAuthSeq()
     const newAudit = await svcAfter.recordRevisionApproved('rev-post-reupgrade')
-    expect(newAudit).toBe(seqFloorBeforeRollback + 1)
+    expect(newAudit).toBe(seqBeforeRevStamp + 1)
     expect(auditFloorBeforeRollback).toBeGreaterThan(0)
 
-    // 5. Same-version Phase D -> Phase D rollback (backup ALREADY has im_cloud_connectors!) projects directly into restoredDb!
+    // 5. Same-version Phase D -> Phase D rollback (backup ALREADY has im_cloud_connectors!) projects directly into restoredDb
+    //    with canonical `::` capability_disables keys, runtime masking, and idempotent replay!
     await h.opened.close()
     const phaseDBackupDir = join(h.dir, 'backup-phase-d-v5')
     await createVerifiedStoreBackup({
@@ -991,6 +1173,15 @@ describe('Phase D B5: populated connector rollback recovery, unsafe blocking, re
     await h.reopen()
     await h.enrollResource('res-b5-phase-d-only')
     await h.opened.connectorService.revokeResource('res-b5-phase-d-only', 'mem-alice', 'Phase D point-release revoke')
+    const disD2 = await h.opened.connectorService.disableConnectorCapability({
+      employeeId: 'emp-b5',
+      resourceId: 'res-b5-active',
+      operation: 'update_field',
+      audience: 'private',
+      expectedConnectorAuthSeq: h.opened.connectorService.getConnectorAuthSeq(),
+      operationId: 'op-b5-dis-d2-update',
+      reason: 'Point-release disable update_field',
+    }, 'mem-alice')
     const seqD2 = h.opened.connectorService.getConnectorAuthSeq()
     await h.opened.close()
 
@@ -1013,6 +1204,24 @@ describe('Phase D B5: populated connector rollback recovery, unsafe blocking, re
       expectedTenantId: 'tenant-b345',
     })
     expect(rbD2.connectorReconciliation?.revokedResourceIds).toContain('res-b5-phase-d-only')
+    await h.reopen()
+    expect(h.opened.connectorService.isConnectorOperationMasked({
+      employeeId: 'emp-b5',
+      resourceId: 'res-b5-active',
+      operation: 'update_field',
+      audience: 'private',
+    })).toBe(true)
+    const replayD2 = await h.opened.connectorService.disableConnectorCapability({
+      employeeId: 'emp-b5',
+      resourceId: 'res-b5-active',
+      operation: 'update_field',
+      audience: 'private',
+      expectedConnectorAuthSeq: 0,
+      operationId: 'op-b5-dis-d2-update',
+    }, 'mem-alice')
+    expect(replayD2.idempotentReplay).toBe(true)
+    expect(replayD2.disabled).toEqual(disD2.disabled)
+    await h.opened.close()
 
     // 6. Cross-schema v4 -> Phase D -> rollback to v4 -> upgradeStoreWithVerifiedBackup (v4 -> v5) preserves connector revocations!
     const v4Copy = await createServiceHarness({ sqlitePath: v4SqlitePath, skipBootstrap: true })
@@ -1039,6 +1248,152 @@ describe('Phase D B5: populated connector rollback recovery, unsafe blocking, re
     await v4Copy.reopen()
     expect(v4Copy.opened.connectorService.getResource('res-v4-rev')?.status).toBe('revoked')
     expect(v4Copy.opened.connectorService.getConnectorAuthSeq()).toBeGreaterThanOrEqual(v4Seq)
+  })
+
+  it('derives audit_log sequence floor from stored seq even when meta.singleton is missing or stale (R3)', async () => {
+    const h = await createServiceHarness()
+    const preBackupDir = join(h.dir, 'backup-r3-phase-c')
+    await h.opened.close()
+    const stripDb = new DatabaseSync(h.sqlitePath)
+    try {
+      stripDb.exec(`DELETE FROM units WHERE name = '${CLOUD_CONNECTORS_DOMAIN_NAME}'`)
+      for (const tbl of ['meta', 'resources', 'capability_disables', 'disable_ops', 'revision_approvals', 'write_intents', 'action_challenges', 'task_record_refs', 'audit_log']) {
+        stripDb.exec(`DROP TABLE IF EXISTS "u_${CLOUD_CONNECTORS_DOMAIN_NAME}_${tbl}"`)
+      }
+      stripDb.exec('PRAGMA wal_checkpoint(TRUNCATE)')
+    } finally {
+      stripDb.close()
+    }
+    await createVerifiedStoreBackup({
+      sqlitePath: h.sqlitePath,
+      backupDir: preBackupDir,
+      domainName: CLOUD_DEPLOYMENT_DOMAIN_NAME,
+      recordInLineage: true,
+      expectedTenantId: 'tenant-b345',
+    })
+
+    // Populate connector audit_log entries, then corrupt meta.singleton to stale auditSeq=1 and also test missing singleton!
+    await h.reopen()
+    await h.enrollResource('res-r3-1')
+    await h.enrollResource('res-r3-2')
+    await h.opened.connectorService.revokeResource('res-r3-2', 'mem-alice', 'r3 revoke')
+    const maxAuditBefore = Math.max(...h.opened.connectorService.listAuditEntries(200).map(e => e.seq))
+    expect(maxAuditBefore).toBeGreaterThanOrEqual(3)
+    await h.opened.close()
+
+    // Case A: stale meta.singleton (auditSeq: 1) while audit_log has seq = maxAuditBefore + 10
+    const syntheticHighSeq = maxAuditBefore + 10
+    const tamperDb = new DatabaseSync(h.sqlitePath)
+    try {
+      tamperDb.prepare(`UPDATE "u_${CLOUD_CONNECTORS_DOMAIN_NAME}_meta" SET value = ? WHERE key = 'singleton'`).run(
+        JSON.stringify({ connectorAuthSeq: 1, auditSeq: 1 }),
+      )
+      const highEntry = {
+        seq: syntheticHighSeq,
+        tenantId: 'tenant-b345',
+        projectCode: 'proj-b345',
+        resourceId: 'res-r3-1',
+        employeeId: null,
+        revisionId: null,
+        generation: null,
+        taskId: null,
+        deliveryKey: null,
+        writeId: null,
+        actorMemberId: 'mem-alice',
+        actorPersonKey: null,
+        operation: 'enroll_resource',
+        audience: null,
+        outcome: 'allowed',
+        reasonCode: null,
+        at: new Date().toISOString(),
+      }
+      tamperDb.prepare(`INSERT OR REPLACE INTO "u_${CLOUD_CONNECTORS_DOMAIN_NAME}_audit_log" (key, value) VALUES (?, ?)`).run(
+        String(syntheticHighSeq).padStart(12, '0'),
+        JSON.stringify(highEntry),
+      )
+      tamperDb.exec('PRAGMA wal_checkpoint(TRUNCATE)')
+    } finally {
+      tamperDb.close()
+    }
+
+    const rbStale = await recoverStoreForBinaryRollback({
+      backupDir: preBackupDir,
+      newerSqlitePath: h.sqlitePath,
+      outputSqlitePath: h.sqlitePath,
+      targetSchemaVersion: 5,
+      expectedTenantId: 'tenant-b345',
+    })
+    expect(rbStale.connectorReconciliation?.highestAuditSeq).toBe(syntheticHighSeq)
+
+    // Re-upgrade and verify the next audit write gets seq = syntheticHighSeq + 1!
+    await ensureCloudDeploymentStoreUpgraded({
+      sqlitePath: h.sqlitePath,
+      backupParentDir: join(h.dir, 'r3-auto-bkp-1'),
+      expectedTenantId: 'tenant-b345',
+    })
+    await h.reopen()
+    await h.enrollResource('res-r3-after-stale')
+    const afterStaleSeqs = h.opened.connectorService.listAuditEntries(200).map(e => e.seq).sort((a, b) => a - b)
+    expect(afterStaleSeqs).toEqual([syntheticHighSeq + 1, syntheticHighSeq + 2, syntheticHighSeq + 3])
+
+    // Case B: completely missing meta.singleton on Phase D -> Phase D rollback (audit_log only!)
+    await h.opened.close()
+    const phaseDBackupDir = join(h.dir, 'backup-r3-phase-d')
+    await createVerifiedStoreBackup({
+      sqlitePath: h.sqlitePath,
+      backupDir: phaseDBackupDir,
+      domainName: CLOUD_DEPLOYMENT_DOMAIN_NAME,
+      recordInLineage: true,
+      expectedTenantId: 'tenant-b345',
+    })
+    const missingMetaSeq = syntheticHighSeq + 25
+    const missingMetaDb = new DatabaseSync(h.sqlitePath)
+    try {
+      missingMetaDb.prepare(`DELETE FROM "u_${CLOUD_CONNECTORS_DOMAIN_NAME}_meta" WHERE key = 'singleton'`).run()
+      const highEntry2 = {
+        seq: missingMetaSeq,
+        tenantId: 'tenant-b345',
+        projectCode: 'proj-b345',
+        resourceId: 'res-r3-after-stale',
+        employeeId: null,
+        revisionId: null,
+        generation: null,
+        taskId: null,
+        deliveryKey: null,
+        writeId: null,
+        actorMemberId: 'mem-alice',
+        actorPersonKey: null,
+        operation: 'enroll_resource',
+        audience: null,
+        outcome: 'allowed',
+        reasonCode: null,
+        at: new Date().toISOString(),
+      }
+      missingMetaDb.prepare(`INSERT OR REPLACE INTO "u_${CLOUD_CONNECTORS_DOMAIN_NAME}_audit_log" (key, value) VALUES (?, ?)`).run(
+        String(missingMetaSeq).padStart(12, '0'),
+        JSON.stringify(highEntry2),
+      )
+      missingMetaDb.exec('PRAGMA wal_checkpoint(TRUNCATE)')
+    } finally {
+      missingMetaDb.close()
+    }
+    const rbMissing = await recoverStoreForBinaryRollback({
+      backupDir: phaseDBackupDir,
+      newerSqlitePath: h.sqlitePath,
+      outputSqlitePath: h.sqlitePath,
+      targetSchemaVersion: 5,
+      expectedTenantId: 'tenant-b345',
+    })
+    expect(rbMissing.connectorReconciliation?.highestAuditSeq).toBe(missingMetaSeq)
+    await h.reopen()
+    await h.enrollResource('res-r3-after-missing')
+    const afterMissingAudit = h.opened.connectorService.listAuditEntries(200)
+    const afterMissingSeqs = afterMissingAudit.map(e => e.seq)
+    expect(afterMissingSeqs).toContain(missingMetaSeq + 1)
+    expect(afterMissingSeqs).toContain(missingMetaSeq + 2)
+    expect(afterMissingSeqs).toContain(missingMetaSeq + 3)
+    // Prior entries from backup are intact and never overwritten!
+    expect(afterMissingSeqs).toContain(syntheticHighSeq + 1)
   })
 })
 

@@ -195,12 +195,13 @@ async function unpackPhaseDReleaseVariant(dir: string, suffix: string): Promise<
 }
 
 const INGRESS_FIXTURE_PLUGIN = `
-import { chmodSync, existsSync, unlinkSync } from 'node:fs';
+import { appendFileSync, chmodSync, existsSync, unlinkSync } from 'node:fs';
 import { createServer } from 'node:net';
 
 export const name = 'phase-d-rollback-ingress-fixture';
 
 export function apply(ctx) {
+  const feishuLogPath = '/var/lib/dsh-im/ingress/feishu-outbound.jsonl';
   const injectSocketPath = '/var/lib/dsh-im/ingress/inject-event.sock';
   const expectedTenant = 'tenant_rb_phase_d';
   const dmOwners = { oc_dm_alice_rb: 'ou_rb_alice', oc_dm_admin_rb: 'ou_rb_admin' };
@@ -248,7 +249,16 @@ export function apply(ctx) {
       });
     }
     if (url.pathname === '/open-apis/im/v1/messages' && (init?.method ?? 'GET') === 'POST') {
-      return Response.json({ code: 0, msg: 'ok', data: { message_id: 'om_rb_msg_' + (++seq) } });
+      const body = JSON.parse(String(init?.body ?? '{}'));
+      const content = typeof body.content === 'string' ? JSON.parse(body.content) : {};
+      const messageId = 'om_rb_msg_' + (++seq);
+      appendFileSync(feishuLogPath, JSON.stringify({
+        messageId,
+        receiveId: body.receive_id,
+        text: content.text ?? '',
+        ts: Date.now(),
+      }) + '\\n');
+      return Response.json({ code: 0, msg: 'ok', data: { message_id: messageId } });
     }
     return Response.json({ code: 0, msg: 'ok', data: {} });
   };
@@ -427,13 +437,69 @@ export async function apply(ctx) {
 `
 
 const MOCK_LLM_PLUGIN = `
-import { LlmAdapter } from '/opt/octopus/current/node_modules/@deepseek-ai/dsh-llm/lib/index.js';
+import { LlmAdapter, ToolCallId } from '/opt/octopus/current/node_modules/@deepseek-ai/dsh-llm/lib/index.js';
 
 export const name = 'phase-d-rollback-mock-llm';
 export const inject = ['llm'];
 
 class RollbackMockAdapter extends LlmAdapter {
-  async *stream() {
+  async *stream(config) {
+    const allUserText = (config?.messages ?? [])
+      .filter(m => m.role === 'user')
+      .flatMap(m => (m.content ?? []).filter(b => b.type === 'text').map(b => b.text))
+      .join('\\n');
+    const emittedToolIds = new Set(
+      (config?.messages ?? [])
+        .filter(m => m.role === 'assistant')
+        .flatMap(m => (m.content ?? []).filter(b => b.type === 'tool-call').map(b => b.id)),
+    );
+    const toolResults = (config?.messages ?? [])
+      .filter(m => m.role === 'tool')
+      .map(m => typeof m.content === 'string' ? m.content : JSON.stringify(m.content))
+      .join('\\n');
+    const matches = [...allUserText.matchAll(/RB-MASK-(?:READ|SIBLING-WRITE)-CHECK/g)];
+    const marker = matches.length > 0 ? matches[matches.length - 1][0] : null;
+
+    if (marker === 'RB-MASK-READ-CHECK') {
+      const callId = ToolCallId('call_rb_mask_read');
+      if (!emittedToolIds.has(callId)) {
+        const args = JSON.stringify({ resourceId: 'res-rb-active' });
+        yield { type: 'block-start', index: 0, blockType: 'tool-call' };
+        yield { type: 'tool-call-delta', index: 0, id: callId, name: 'feishu_base_get_record', argumentsDelta: args };
+        yield { type: 'block-end', index: 0, block: { type: 'tool-call', id: callId, name: 'feishu_base_get_record', arguments: args } };
+        yield { type: 'finish', reason: { kind: 'tool-calls' } };
+        return;
+      }
+      const reply = toolResults.includes('D-001') ? 'RB_MASK_READ_BYPASSED' : 'RB_MASK_READ_BLOCKED';
+      yield { type: 'block-start', index: 0, blockType: 'text' };
+      yield { type: 'text-delta', index: 0, text: reply };
+      yield { type: 'block-end', index: 0, block: { type: 'text', text: reply } };
+      yield { type: 'finish', reason: { kind: 'stop' } };
+      return;
+    }
+
+    if (marker === 'RB-MASK-SIBLING-WRITE-CHECK') {
+      const callId = ToolCallId('call_rb_mask_prep');
+      if (!emittedToolIds.has(callId)) {
+        const args = JSON.stringify({
+          resourceId: 'res-rb-active',
+          proposedValue: 'RB-SIBLING-PREP-OK',
+          reason: 'Verify unmasked sibling update_field works after rollback/re-upgrade',
+        });
+        yield { type: 'block-start', index: 0, blockType: 'tool-call' };
+        yield { type: 'tool-call-delta', index: 0, id: callId, name: 'feishu_base_prepare_record_update', argumentsDelta: args };
+        yield { type: 'block-end', index: 0, block: { type: 'tool-call', id: callId, name: 'feishu_base_prepare_record_update', arguments: args } };
+        yield { type: 'finish', reason: { kind: 'tool-calls' } };
+        return;
+      }
+      const reply = toolResults.includes('RB-SIBLING-PREP-OK') ? 'RB_SIBLING_PREP_OK' : ('RB_SIBLING_PREP_FAIL:' + toolResults);
+      yield { type: 'block-start', index: 0, blockType: 'text' };
+      yield { type: 'text-delta', index: 0, text: reply };
+      yield { type: 'block-end', index: 0, block: { type: 'text', text: reply } };
+      yield { type: 'finish', reason: { kind: 'stop' } };
+      return;
+    }
+
     const reply = 'RB_MOCK_OK';
     yield { type: 'block-start', index: 0, blockType: 'text' };
     yield { type: 'text-delta', index: 0, text: reply };
@@ -1112,7 +1178,26 @@ console.log(JSON.stringify({
   )
   recordCheck('acknowledged_downgrade_and_sibling_ledger_verified', { ...ledgerAudit, connOwner })
 
-  // 6. Repeat idempotent recovery (WITHOUT --acknowledge-connector-reconciliation) MUST succeed and preserve state.
+  // 5b. R2 (pre-boot): Manual backup of rolled-back Phase C BEFORE repeat recovery MUST be completely
+  //     side-effect-free for SQLite (no im_cloud_connectors) and active carry-forward ledgers so
+  //     repeat idempotent recover-rollback immediately afterward still succeeds!
+  const preBootBackupSqliteHash = (await inside('sha256sum', '/var/lib/dsh-im/a/state/tenant-runtime.sqlite')).split(/\s+/)[0]
+  const preBootBackupConnHash = (await inside('sha256sum', '/var/lib/dsh-im/a/state/connector-revocations-carryforward.json')).split(/\s+/)[0]
+  const preBootManualBkp = await insideExit([
+    '/opt/octopus/bin/octopus-store-recovery', 'backup',
+    '--sqlite', '/var/lib/dsh-im/a/state/tenant-runtime.sqlite',
+    '--backup-dir', '/var/lib/dsh-im/backups/a/manual-rolled-back-pre-boot',
+    '--owner', 'dsh-im-a:dsh-im-a',
+    '--require-stopped-unit', 'dsh-im-a-resident.service',
+  ])
+  requireCondition(
+    preBootManualBkp.code === 0
+      && (await inside('sha256sum', '/var/lib/dsh-im/a/state/tenant-runtime.sqlite')).split(/\s+/)[0] === preBootBackupSqliteHash
+      && (await inside('sha256sum', '/var/lib/dsh-im/a/state/connector-revocations-carryforward.json')).split(/\s+/)[0] === preBootBackupConnHash,
+    `Pre-boot manual backup on rolled-back Phase C failed or mutated state: ${preBootManualBkp.stderr || preBootManualBkp.stdout}`,
+  )
+
+  // 6. Repeat idempotent recovery (WITHOUT --acknowledge-connector-reconciliation) MUST succeed even after manual backup.
   const repeatRes = await insideExit([
     '/opt/octopus/bin/octopus-store-recovery', 'recover-rollback',
     '--backup-dir', phaseCBackupDir,
@@ -1170,7 +1255,71 @@ console.log(JSON.stringify({
   )
   recordCheck('real_legacy_phase_c_booted_cleanly_after_rollback', legacyControlOut)
 
-  // 8. Re-upgrade REAL legacy Phase C -> Phase D via --upgrade-existing and verify full durability + reconciliation!
+  // 7b. R2: Manual backup on active rolled-back REAL Phase C MUST be side-effect-free for both
+  //     tenant-runtime.sqlite (no im_cloud_connectors materialized) and connector-revocations-carryforward.json
+  //     (lifecycleState remains active_rollback), leaving repeat rollback AND restore + re-upgrade intact!
+  await inside('systemctl', 'stop', 'dsh-im-a-resident.service', 'dsh-im-ingress.service')
+  const preManualBackupHash = (await inside('sha256sum', '/var/lib/dsh-im/a/state/tenant-runtime.sqlite')).split(/\s+/)[0]
+  const preManualConnLedgerHash = (await inside('sha256sum', '/var/lib/dsh-im/a/state/connector-revocations-carryforward.json')).split(/\s+/)[0]
+  const preManualLegLedgerHash = (await inside('sha256sum', '/var/lib/dsh-im/a/state/revocations-carryforward.json')).split(/\s+/)[0]
+  const manualRolledBackBkpDir = '/var/lib/dsh-im/backups/a/manual-rolled-back-phase-c'
+  const manualBkpRes = await insideExit([
+    '/opt/octopus/bin/octopus-store-recovery', 'backup',
+    '--sqlite', '/var/lib/dsh-im/a/state/tenant-runtime.sqlite',
+    '--backup-dir', manualRolledBackBkpDir,
+    '--owner', 'dsh-im-a:dsh-im-a',
+    '--require-stopped-unit', 'dsh-im-a-resident.service',
+  ])
+  requireCondition(manualBkpRes.code === 0, `Manual backup on rolled-back Phase C failed: ${manualBkpRes.stderr || manualBkpRes.stdout}`)
+  const postManualBackupHash = (await inside('sha256sum', '/var/lib/dsh-im/a/state/tenant-runtime.sqlite')).split(/\s+/)[0]
+  const postManualConnLedgerHash = (await inside('sha256sum', '/var/lib/dsh-im/a/state/connector-revocations-carryforward.json')).split(/\s+/)[0]
+  const postManualLegLedgerHash = (await inside('sha256sum', '/var/lib/dsh-im/a/state/revocations-carryforward.json')).split(/\s+/)[0]
+  const manualBkpAudit = JSON.parse(await inside(
+    '/opt/octopus/current/bin/node', '--input-type=module', '-e',
+    `import { readFileSync } from 'node:fs';
+     import { DatabaseSync } from 'node:sqlite';
+     const bkpDb = new DatabaseSync(${JSON.stringify(`${manualRolledBackBkpDir}/store-backup.sqlite`)}, { readOnly: true });
+     const bkpConnUnit = bkpDb.prepare("SELECT version FROM units WHERE name = 'im_cloud_connectors'").get();
+     bkpDb.close();
+     const liveDb = new DatabaseSync('/var/lib/dsh-im/a/state/tenant-runtime.sqlite', { readOnly: true });
+     const liveConnUnit = liveDb.prepare("SELECT version FROM units WHERE name = 'im_cloud_connectors'").get();
+     liveDb.close();
+     const connLedger = JSON.parse(readFileSync('/var/lib/dsh-im/a/state/connector-revocations-carryforward.json', 'utf8'));
+     console.log(JSON.stringify({
+       backupHasConnectors: bkpConnUnit !== undefined,
+       liveHasConnectors: liveConnUnit !== undefined,
+       lifecycleState: connLedger.lifecycleState,
+     }));`,
+  )) as { readonly backupHasConnectors: boolean; readonly liveHasConnectors: boolean; readonly lifecycleState: string }
+  requireCondition(
+    postManualBackupHash === preManualBackupHash
+      && postManualConnLedgerHash === preManualConnLedgerHash
+      && postManualLegLedgerHash === preManualLegLedgerHash
+      && !manualBkpAudit.backupHasConnectors
+      && !manualBkpAudit.liveHasConnectors
+      && manualBkpAudit.lifecycleState === 'active_rollback',
+    `Manual backup on rolled-back Phase C mutated state or consumed connector carry-forward ledger: ${JSON.stringify({
+      preManualBackupHash, postManualBackupHash,
+      preManualConnLedgerHash, postManualConnLedgerHash,
+      preManualLegLedgerHash, postManualLegLedgerHash,
+      manualBkpAudit,
+    })}`,
+  )
+  // Restore the manual post-boot Phase C backup snapshot onto tenant-runtime.sqlite before re-upgrading to Phase D
+  // to prove backup/restore + re-upgrade preserves all pending revocations, disables, seq floors, and uncertain writes.
+  await inside('cp', `${manualRolledBackBkpDir}/store-backup.sqlite`, '/var/lib/dsh-im/a/state/tenant-runtime.sqlite')
+  await inside('chown', 'dsh-im-a:dsh-im-a', '/var/lib/dsh-im/a/state/tenant-runtime.sqlite')
+  await inside('chmod', '0600', '/var/lib/dsh-im/a/state/tenant-runtime.sqlite')
+  recordCheck('manual_backup_on_rolled_back_phase_c_side_effect_free_and_recoverable', {
+    ...manualBkpAudit,
+    preBootManualBackupFollowedByRepeatRecoveryOk: true,
+    sqliteUnchanged: true,
+    ledgersUnchanged: true,
+    restoredManualBackupBeforeReupgrade: true,
+  })
+
+  // 8. Re-upgrade REAL legacy Phase C -> Phase D via --upgrade-existing and verify full durability,
+  //    R1 canonical `::` disable key + runtime masking + exact scope + idempotent replay, and R3 audit seq floor!
   await unpackPhaseDReleaseVariant('/var/tmp/unpack-phase-d-reup', '-phase-d-reup')
   const reupRaw = await inside(
     '/var/tmp/unpack-phase-d-reup/release/bin/node',
@@ -1184,17 +1333,61 @@ console.log(JSON.stringify({
 
   const verifyPostReupgradeScript = `
 import { createHash, X509Certificate } from 'node:crypto';
-import { readFile } from 'node:fs/promises';
+import { mkdtemp, readFile, writeFile } from 'node:fs/promises';
+import { createConnection } from 'node:net';
 import { DatabaseSync } from 'node:sqlite';
 import {
   RemoteResidentAdminClient,
+  connectorCapabilityDisableKey,
+  deriveCloudReleaseFromLocalAuthoring,
   signDeviceProof,
 } from '/opt/octopus/current/node_modules/@deepseek-ai/dsh-experimental-im-feishu/lib/index.js';
 
 const st = JSON.parse(await readFile('/var/tmp/rb-auth-state.json', 'utf8'));
 const caCertPem = await readFile('/var/lib/dsh-im/a/state/admin-cert.pem', 'utf8');
 const serverCertSha256 = createHash('sha256').update(new X509Certificate(caCertPem).raw).digest('hex');
+const FEISHU_LOG = '/var/lib/dsh-im/ingress/feishu-outbound.jsonl';
+const BASE_STATE = '/var/lib/dsh-im/a/state/mock-rb-base-state.json';
+const FEISHU_APP = 'cli_rb_phase_d';
+const FEISHU_TENANT = 'tenant_rb_phase_d';
+const ALICE = { provider: 'feishu', appId: FEISHU_APP, tenantId: FEISHU_TENANT, family: 'open_id', value: 'ou_rb_alice' };
+const ALICE_TOKEN = 'u-rb-phase-d-alice-delegated-77665544';
 const client = new RemoteResidentAdminClient({ endpointUrl: 'https://127.0.0.1:8444', caCertPem, serverCertSha256 });
+
+async function readJsonl(file) {
+  try {
+    const raw = await readFile(file, 'utf8');
+    return raw.split('\\n').filter(Boolean).map(l => JSON.parse(l));
+  } catch { return []; }
+}
+
+async function waitFor(predicate, label) {
+  const start = Date.now();
+  while (Date.now() - start < 20000) {
+    const val = await predicate();
+    if (val) return val;
+    await new Promise(r => setTimeout(r, 250));
+  }
+  throw new Error('Timed out waiting for ' + label);
+}
+
+async function injectEvent(payload) {
+  await new Promise((resolveInj, rejectInj) => {
+    const sock = createConnection('/var/lib/dsh-im/ingress/inject-event.sock');
+    let out = '';
+    sock.setEncoding('utf8');
+    sock.on('connect', () => sock.write(JSON.stringify(payload) + '\\n'));
+    sock.on('data', chunk => {
+      out += chunk;
+      if (out.includes('\\n')) {
+        sock.end();
+        const parsed = JSON.parse(out.trim());
+        if (parsed.ok) resolveInj(); else rejectInj(new Error(parsed.error));
+      }
+    });
+    sock.on('error', rejectInj);
+  });
+}
 
 const ledger = JSON.parse(await readFile('/var/lib/dsh-im/a/state/connector-revocations-carryforward.json', 'utf8'));
 if (ledger.lifecycleState !== 'consumed_by_upgrade' || typeof ledger.consumedAt !== 'string') {
@@ -1215,15 +1408,21 @@ if (!preservedDisable || preservedDisable.disabledAtSeq < ${JSON.stringify(popul
   throw new Error('Live capability disablement lost across rollback/re-upgrade: ' + JSON.stringify(readiness));
 }
 
+// R1 & R3: verify canonical double-colon disable key AND monotonic connectorAuthSeq/auditSeq floors in SQLite!
+const expectedCanonicalDisableKey = connectorCapabilityDisableKey('emp-rb-d', 'res-rb-active', 'read_record', 'private');
 const db = new DatabaseSync('/var/lib/dsh-im/a/state/tenant-runtime.sqlite', { readOnly: true });
 const metaRow = db.prepare('SELECT value FROM "u_im_cloud_connectors_meta" WHERE key = ?').get('singleton');
+const disableKeys = db.prepare('SELECT key FROM "u_im_cloud_connectors_capability_disables"').all().map(r => r.key);
 db.close();
 const meta = JSON.parse(metaRow.value);
-if (meta.connectorAuthSeq < ${JSON.stringify(populated.connectorAuthSeq)}) {
-  throw new Error('Monotonic connectorAuthSeq regressed: ' + JSON.stringify(meta));
+if (meta.connectorAuthSeq < ${JSON.stringify(populated.connectorAuthSeq)} || meta.auditSeq < ${JSON.stringify(populated.auditSeq)}) {
+  throw new Error('Monotonic connectorAuthSeq or auditSeq regressed: ' + JSON.stringify(meta));
+}
+if (disableKeys.length !== 1 || disableKeys[0] !== expectedCanonicalDisableKey) {
+  throw new Error('R1 canonical disable key mismatch after re-upgrade: ' + JSON.stringify({ disableKeys, expectedCanonicalDisableKey }));
 }
 
-const putBefore = JSON.parse(await readFile('/var/lib/dsh-im/a/state/mock-rb-base-state.json', 'utf8')).putCalls;
+const putBefore = JSON.parse(await readFile(BASE_STATE, 'utf8')).putCalls;
 const uncGet = await client.getConnectorWriteWithDevice(st.adminDeviceToken, ${JSON.stringify(populated.uncertainWriteId)});
 if (uncGet.write.state !== 'uncertain') {
   throw new Error('Uncertain write lost across rollback/re-upgrade: ' + JSON.stringify(uncGet));
@@ -1234,7 +1433,7 @@ const replayUnc = await client.executeConnectorWriteWithDevice(st.aliceDeviceTok
   writeId: ${JSON.stringify(populated.uncertainWriteId)},
   expectedBindingDigest: ${JSON.stringify(populated.uncertainBindingDigest)},
 });
-const putAfterReplay = JSON.parse(await readFile('/var/lib/dsh-im/a/state/mock-rb-base-state.json', 'utf8')).putCalls;
+const putAfterReplay = JSON.parse(await readFile(BASE_STATE, 'utf8')).putCalls;
 if (replayUnc.write.state !== 'uncertain' || !replayUnc.idempotentReplay || putAfterReplay !== putBefore) {
   throw new Error('Uncertain write replayed PUT after re-upgrade: ' + JSON.stringify({ replayUnc, putBefore, putAfterReplay }));
 }
@@ -1257,18 +1456,177 @@ const reconciled = await client.reconcileConnectorWriteWithProof({
     signatureBase64: signDeviceProof(st.adminPrivateKeyPem, chRec.canonicalMessage),
   },
 });
-const putAfterReconcile = JSON.parse(await readFile('/var/lib/dsh-im/a/state/mock-rb-base-state.json', 'utf8')).putCalls;
+const putAfterReconcile = JSON.parse(await readFile(BASE_STATE, 'utf8')).putCalls;
 if (reconciled.write.state !== 'settled' || putAfterReconcile !== putBefore) {
   throw new Error('Reconciliation after re-upgrade failed: ' + JSON.stringify({ reconciled, putBefore, putAfterReconcile }));
 }
 
-// Ordinary control: enrolling a fresh resource succeeds cleanly post-reupgrade.
+// R1 live enforcement on actual re-upgraded Phase D runtime:
+// Re-enroll res-rb-active + bind Alice delegated token + activate emp-rb-d (without explicit restore),
+// then verify: (1) activeEmployeeGrants shows readRecord=false & updateField=true,
+// (2) idempotent retry of original op-rb-disable-read-1 returns idempotentReplay=true with 1 canonical key,
+// (3) live DM turn invoking feishu_base_get_record is masked (0 GETs, blocked),
+// (4) live DM turn invoking unmasked sibling feishu_base_prepare_record_update succeeds!
+await client.enrollConnectorResource(st.adminSessionToken, {
+  resourceId: 'res-rb-active',
+  label: 'Octopus Phase D 验收 (Active Post-Reup)',
+  projectCode: 'proj-rb-d',
+  feishuAppId: FEISHU_APP,
+  feishuTenantKey: FEISHU_TENANT,
+  appToken: 'app_rb_phase_d_001',
+  tableId: 'tbl_rb_phase_d_001',
+  recordId: 'rec_rb_phase_d_d001',
+  readProjectionFields: [
+    { fieldId: 'fld_rb_key', fieldName: '记录编号' },
+    { fieldId: 'fld_rb_marker', fieldName: '验收标记' },
+  ],
+  writableField: { fieldId: 'fld_rb_marker', fieldName: '验收标记', fieldType: 'text', maxLength: 256 },
+  authMode: 'delegated_user_token',
+  readEnabled: true,
+  writeEnabled: true,
+  allowedApproverMemberIds: ['admin-rb'],
+});
+await client.bindConnectorCredential(st.adminSessionToken, {
+  kind: 'delegated_user_token',
+  resourceId: 'res-rb-active',
+  memberId: 'member-alice-rb',
+  feishuOpenId: ALICE.value,
+  tokenType: 'user_access_token',
+  accessToken: ALICE_TOKEN,
+  scopes: ['bitable:app:readonly', 'bitable:app'],
+  expiresAt: new Date(Date.now() + 3600_000).toISOString(),
+});
+const workDir2 = await mkdtemp('/var/tmp/rb-ws-post-');
+await writeFile(workDir2 + '/guidelines.md', '# Rollback Post-Reupgrade R1 Check\\n', 'utf8');
+const caps2 = (await client.probeCapabilities()).capabilities;
+const route2 = caps2.availableModelRoutes[0] ?? { provider: 'deepseek-official', model: 'deepseek-flash' };
+const v5Post = await deriveCloudReleaseFromLocalAuthoring({
+  source: {
+    kind: 'employee',
+    profile: { id: 'emp-rb-d', name: 'RB Phase D Employee', responsibility: 'R1 post-reup check', description: 'RB', revision: 2, instructions: 'Use connectors.' },
+  },
+  tenantId: 'tenant-a',
+  projectCode: 'proj-rb-d',
+  workspaceDir: workDir2,
+  selectedRelativePaths: ['guidelines.md'],
+  guidelinesFile: 'guidelines.md',
+  defaultModelRoute: route2,
+  defaultModelCredentialRef: 'cred-deepseek-prod',
+  connectorGrants: {
+    private: {
+      resources: [{ resourceId: 'res-rb-active', connectorKind: 'feishu_base', readRecord: true, updateField: true }],
+    },
+    group: { resources: [] },
+  },
+  desiredAudience: { dmMode: 'verified_grant_only', groupReadable: false, groupDeliveryPolicy: 'dm_only', readers: [ALICE], approvers: [ALICE] },
+  inventory: caps2,
+});
+const subPost = await client.submitPublicationRequest(st.aliceDeviceToken, {
+  submissionRequestId: 'rb-v5-post-reup-r1',
+  manifest: v5Post.manifest,
+  files: v5Post.files,
+  audienceScope: 'narrow',
+  includeCapabilityDetails: true,
+  includeConnectorDetails: true,
+});
+if (!subPost.request.diffSummary.connectorCapabilityDiffs?.private.masked.includes('res-rb-active:read_record')) {
+  throw new Error('Expected carried-forward disable to mask res-rb-active:read_record in post-reupgrade diff: ' + JSON.stringify(subPost.request.diffSummary));
+}
+await client.decidePublicationRequest(st.adminSessionToken, {
+  requestId: subPost.request.requestId,
+  decision: 'approve',
+  expectedCandidateRevisionId: subPost.request.candidateRevisionId,
+  expectedManifestDigest: subPost.request.manifestDigest,
+  expectedAudienceDigest: subPost.request.requestedAudienceDigest,
+  expectedAudienceScope: 'narrow',
+  autoActivate: true,
+  enableIngress: true,
+  includeCapabilityDetails: true,
+});
+const readinessPost = await client.getPhaseDAdminReadiness(st.adminSessionToken);
+if (!readinessPost.activeEmployeeGrants?.private.some(g => g.resourceId === 'res-rb-active' && !g.readRecord && g.updateField)) {
+  throw new Error('Expected activeEmployeeGrants to enforce carried-forward read_record mask while preserving update_field: ' + JSON.stringify(readinessPost.activeEmployeeGrants));
+}
+const replayDisable = await client.disableConnectorCapability(st.adminSessionToken, {
+  operationId: 'op-rb-disable-read-1',
+  employeeId: 'emp-rb-d',
+  resourceId: 'res-rb-active',
+  operation: 'read_record',
+  audience: 'private',
+  expectedConnectorAuthSeq: 0,
+  reason: 'R1 idempotent retry after rollback/re-upgrade',
+});
+if (!replayDisable.idempotentReplay || replayDisable.disabled.disabledAtSeq !== ${JSON.stringify(populated.disabledAtSeq)}) {
+  throw new Error('Expected idempotentReplay=true for carried-forward op-rb-disable-read-1: ' + JSON.stringify(replayDisable));
+}
+
+// Live DM turn 1: read_record is masked -> 0 provider GETs, reply reports RB_MASK_READ_BLOCKED!
+const getsBeforeMaskTurn = JSON.parse(await readFile(BASE_STATE, 'utf8')).getCalls;
+await injectEvent({
+  channel: 'feishu',
+  eventType: 'im.message.receive_v1',
+  payload: {
+    event_id: 'ev_rb_r1_mask_read',
+    create_time: String(Date.now()),
+    app_id: FEISHU_APP,
+    tenant_key: FEISHU_TENANT,
+    sender: { sender_id: { open_id: ALICE.value }, sender_type: 'user', tenant_key: FEISHU_TENANT },
+    message: {
+      message_id: 'om_rb_r1_mask_read',
+      chat_id: 'oc_dm_alice_rb',
+      chat_type: 'p2p',
+      message_type: 'text',
+      create_time: String(Date.now()),
+      content: JSON.stringify({ text: 'RB-MASK-READ-CHECK' }),
+    },
+  },
+});
+await waitFor(
+  async () => (await readJsonl(FEISHU_LOG)).find(e => e.text.includes('RB_MASK_READ_BLOCKED') || e.text.includes('RB_MASK_READ_BYPASSED')),
+  'R1 masked read DM reply',
+);
+const readMaskReply = (await readJsonl(FEISHU_LOG)).find(e => e.text.includes('RB_MASK_READ_'));
+const getsAfterMaskTurn = JSON.parse(await readFile(BASE_STATE, 'utf8')).getCalls;
+if (!readMaskReply?.text.includes('RB_MASK_READ_BLOCKED') || getsAfterMaskTurn !== getsBeforeMaskTurn) {
+  throw new Error('Carried-forward read_record mask was bypassed on live re-upgraded runtime: ' + JSON.stringify({ readMaskReply, getsBeforeMaskTurn, getsAfterMaskTurn }));
+}
+
+// Live DM turn 2: sibling unmasked update_field STILL works (exact scope)!
+await injectEvent({
+  channel: 'feishu',
+  eventType: 'im.message.receive_v1',
+  payload: {
+    event_id: 'ev_rb_r1_sibling_prep',
+    create_time: String(Date.now()),
+    app_id: FEISHU_APP,
+    tenant_key: FEISHU_TENANT,
+    sender: { sender_id: { open_id: ALICE.value }, sender_type: 'user', tenant_key: FEISHU_TENANT },
+    message: {
+      message_id: 'om_rb_r1_sibling_prep',
+      chat_id: 'oc_dm_alice_rb',
+      chat_type: 'p2p',
+      message_type: 'text',
+      create_time: String(Date.now()),
+      content: JSON.stringify({ text: 'RB-MASK-SIBLING-WRITE-CHECK' }),
+    },
+  },
+});
+await waitFor(
+  async () => (await readJsonl(FEISHU_LOG)).find(e => e.text.includes('RB_SIBLING_PREP_OK') || e.text.includes('RB_SIBLING_PREP_FAIL')),
+  'R1 sibling prepare DM reply',
+);
+const siblingReply = (await readJsonl(FEISHU_LOG)).find(e => e.text.includes('RB_SIBLING_PREP_'));
+if (!siblingReply?.text.includes('RB_SIBLING_PREP_OK')) {
+  throw new Error('Sibling unmasked update_field failed after rollback/re-upgrade: ' + JSON.stringify(siblingReply));
+}
+
+// Ordinary control: enrolling a fresh resource succeeds cleanly post-reupgrade & audit seq advances monotonically above pre-rollback floor.
 const freshRes = await client.enrollConnectorResource(st.adminSessionToken, {
   resourceId: 'res-rb-post-reup',
   label: 'Octopus Phase D Post-Reupgrade Control',
   projectCode: 'proj-rb-d',
-  feishuAppId: 'cli_rb_phase_d',
-  feishuTenantKey: 'tenant_rb_phase_d',
+  feishuAppId: FEISHU_APP,
+  feishuTenantKey: FEISHU_TENANT,
   appToken: 'app_rb_phase_d_001',
   tableId: 'tbl_rb_phase_d_001',
   recordId: 'rec_rb_phase_d_d001',
@@ -1279,13 +1637,24 @@ const freshRes = await client.enrollConnectorResource(st.adminSessionToken, {
   writeEnabled: false,
   allowedApproverMemberIds: ['admin-rb'],
 });
+const finalReadiness = await client.getPhaseDAdminReadiness(st.adminSessionToken);
+const postAuditSeqs = finalReadiness.audit.map(entry => entry.seq);
+if (postAuditSeqs.length === 0 || Math.min(...postAuditSeqs) <= ${JSON.stringify(populated.auditSeq)}) {
+  throw new Error('R3 post-reupgrade audit seq did not stay strictly above pre-rollback audit floor: ' + JSON.stringify({ preFloor: ${JSON.stringify(populated.auditSeq)}, postAuditSeqs }));
+}
 
 console.log(JSON.stringify({
   ok: true,
   ledgerConsumed: true,
   revokedResourcePreserved: true,
+  canonicalDisableKeyVerified: expectedCanonicalDisableKey,
   liveDisablementPreservedAtSeq: preservedDisable.disabledAtSeq,
+  idempotentDisableReplayOk: replayDisable.idempotentReplay,
+  liveMaskedReadBlockedZeroGets: true,
+  liveSiblingUpdateFieldAllowed: true,
   monotonicConnectorAuthSeq: meta.connectorAuthSeq,
+  monotonicAuditSeqFloor: meta.auditSeq,
+  postReupgradeMinAuditSeq: Math.min(...postAuditSeqs),
   uncertainWritePreservedAndReconciledZeroExtraPuts: true,
   postReupgradeEnrollId: freshRes.resource.resourceId,
   totalProviderPuts: putAfterReconcile,

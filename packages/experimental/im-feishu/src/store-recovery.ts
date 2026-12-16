@@ -48,6 +48,7 @@ import {
   CLOUD_CONNECTORS_SCHEMA_VERSION,
   cloudConnectorResourceSchema,
   cloudConnectorWriteRecordSchema,
+  connectorCapabilityDisableKey,
   type CloudConnectorResourceRecord,
   type CloudConnectorWriteRecord,
 } from './cloud-connector-service.ts'
@@ -1723,24 +1724,32 @@ function applyConnectorCarryForwardToDb(
   const existingMetaRow = db.prepare(`SELECT value FROM "${metaPhysical}" WHERE key = 'singleton'`).get() as
     | { readonly value: string }
     | undefined
-  let currentAuthSeq = 0
-  let currentAuditSeq = 0
+  let metaAuthSeq = 0
+  let metaAuditSeq = 0
   if (existingMetaRow !== undefined) {
     try {
       const parsed = JSON.parse(existingMetaRow.value) as Record<string, unknown>
       if (typeof parsed.connectorAuthSeq === 'number' && Number.isInteger(parsed.connectorAuthSeq)) {
-        currentAuthSeq = parsed.connectorAuthSeq
+        metaAuthSeq = parsed.connectorAuthSeq
       }
       if (typeof parsed.auditSeq === 'number' && Number.isInteger(parsed.auditSeq)) {
-        currentAuditSeq = parsed.auditSeq
+        metaAuditSeq = parsed.auditSeq
       }
     } catch {
       // Replace malformed singleton below.
     }
   }
-  const nextAuthSeq = Math.max(currentAuthSeq, payload.highestConnectorAuthSeq)
-  const nextAuditSeq = Math.max(currentAuditSeq, payload.highestAuditSeq)
-  if (existingMetaRow === undefined || nextAuthSeq > currentAuthSeq || nextAuditSeq > currentAuditSeq) {
+  let auditFloor = metaAuditSeq
+  const existingAudit = readTableEntries(db, CLOUD_CONNECTORS_DOMAIN_NAME, 'audit_log')
+  for (const rawAudit of existingAudit.values()) {
+    const seq = rawAudit.seq
+    if (typeof seq === 'number' && Number.isInteger(seq) && seq > auditFloor) {
+      auditFloor = seq
+    }
+  }
+  const nextAuthSeq = Math.max(metaAuthSeq, payload.highestConnectorAuthSeq)
+  const nextAuditSeq = Math.max(auditFloor, payload.highestAuditSeq)
+  if (existingMetaRow === undefined || nextAuthSeq > metaAuthSeq || nextAuditSeq > metaAuditSeq) {
     db.prepare(`INSERT INTO "${metaPhysical}" (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`)
       .run('singleton', JSON.stringify({ connectorAuthSeq: nextAuthSeq, auditSeq: nextAuditSeq }))
   }
@@ -1761,7 +1770,7 @@ function applyConnectorCarryForwardToDb(
 
   const existingDisables = readTableEntries(db, CLOUD_CONNECTORS_DOMAIN_NAME, 'capability_disables')
   for (const disable of payload.capabilityDisables) {
-    const key = `${disable.employeeId}:${disable.resourceId}:${disable.operation}:${disable.audience}`
+    const key = connectorCapabilityDisableKey(disable.employeeId, disable.resourceId, disable.operation, disable.audience)
     const existing = existingDisables.get(key)
     const existingSeq = typeof existing?.disabledAtSeq === 'number' ? existing.disabledAtSeq : 0
     if (disable.disabledAtSeq > existingSeq) {
@@ -2540,9 +2549,19 @@ export async function createVerifiedStoreBackup(options: {
   const existingLedgerEntry = options.recordInLineage === true
     ? await readExistingCarryForwardLedgerStrict(ledgerPath, domainName)
     : undefined
+  const connectorLedgerPath = join(dirname(options.sqlitePath), CONNECTOR_CARRY_FORWARD_FILENAME)
+  const existingConnectorLedgerEntry = options.recordInLineage === true && domainName === CLOUD_DEPLOYMENT_DOMAIN_NAME
+    ? await readExistingConnectorCarryForwardLedgerStrict(connectorLedgerPath)
+    : undefined
   const tempBackup = join(options.backupDir, `.store-backup-${randomUUID()}.sqlite`)
-  const { schemaVersion, sqliteLineage, identity } = await withReadOnlySqliteInspection(options.sqlitePath, async (sourceDb) => {
+  const {
+    schemaVersion,
+    sqliteLineage,
+    identity,
+    hasConnectorDomain,
+  } = await withReadOnlySqliteInspection(options.sqlitePath, async (sourceDb) => {
     const ver = readUnitVersion(sourceDb, domainName)
+    const connectorDomainPresent = readOptionalUnitVersion(sourceDb, CLOUD_CONNECTORS_DOMAIN_NAME) !== undefined
     let lineage: UpgradeLineage | undefined
     let id: StoreOwnershipIdentity | undefined
     if (domainName === CLOUD_DEPLOYMENT_DOMAIN_NAME) {
@@ -2579,20 +2598,27 @@ export async function createVerifiedStoreBackup(options: {
       await unlink(tempBackup).catch(() => { /* best effort temp cleanup */ })
       throw error
     }
-    return { schemaVersion: ver, sqliteLineage: lineage, identity: id }
+    return { schemaVersion: ver, sqliteLineage: lineage, identity: id, hasConnectorDomain: connectorDomainPresent }
   })
   await rename(tempBackup, sqliteBackupPath)
   const { sha256, bytes } = await sha256File(sqliteBackupPath)
   const nowIso = (options.now?.() ?? new Date()).toISOString()
   const prevLineage = sqliteLineage ?? existingLedgerEntry?.ledger.upgradeLineage
-  // On a rolled-back legacy (< v5) store, keep the active_rollback carry-forward ledger and SQLite untouched
-  // so v5-only capability disables are not lost before the next v4 -> v5 upgrade consumes them. On a v5+
-  // store, all revocations already reside in SQLite, so a manual backup cleanly starts a new rollback checkpoint.
-  const isActiveLegacyRollbackPhase = schemaVersion < CLOUD_DEPLOYMENT_SCHEMA_VERSION
+  // On a rolled-back legacy (< v5) store OR a rolled-back pre-Phase-D store (v5 without
+  // `im_cloud_connectors` while `connector-revocations-carryforward.json` is still `active_rollback`),
+  // keep the active_rollback carry-forward ledgers and SQLite untouched so pending revocations,
+  // capability disables, monotonic sequence floors, and uncertain writes remain recoverable until
+  // the next upgrade consumes them.
+  const isActiveConnectorRollbackPhase = domainName === CLOUD_DEPLOYMENT_DOMAIN_NAME
+    && !hasConnectorDomain
+    && existingConnectorLedgerEntry?.ledger.lifecycleState === 'active_rollback'
+  const isActiveLegacyRollbackPhase = (
+    schemaVersion < CLOUD_DEPLOYMENT_SCHEMA_VERSION
     && (
       prevLineage?.phase === 'rolled_back'
       || (existingLedgerEntry !== undefined && (existingLedgerEntry.ledger.lifecycleState ?? 'active_rollback') === 'active_rollback')
     )
+  ) || isActiveConnectorRollbackPhase
   const effectiveTenantId = options.expectedTenantId ?? identity?.tenantId ?? prevLineage?.tenantId ?? undefined
   const mintStoreInstanceId = options.recordInLineage === true && !isActiveLegacyRollbackPhase
   const effectiveStoreInstanceId = domainName === CLOUD_DEPLOYMENT_DOMAIN_NAME
@@ -2662,9 +2688,6 @@ export async function createVerifiedStoreBackup(options: {
       checkpointWalBestEffort(writeDb)
     } finally {
       writeDb.close()
-    }
-    if (schemaVersion >= CLOUD_DEPLOYMENT_SCHEMA_VERSION) {
-      await applyConnectorCarryForwardLedgerIfPresent({ sqlitePath: options.sqlitePath })
     }
     if (existingLedgerEntry !== undefined) {
       await writeAtomicJson(ledgerPath, {
@@ -3655,6 +3678,7 @@ export async function recoverStoreForBinaryRollback(options: {
     backupConnectorMeta,
     backupConnectorResources,
     backupConnectorWrites,
+    backupConnectorAudit,
   } = await withReadOnlySqliteInspection(sqliteBackupPath, (backupDb) => {
     const backupVersion = readUnitVersion(backupDb, domainName)
     if (backupVersion !== manifest.schemaVersion) {
@@ -3682,6 +3706,7 @@ export async function recoverStoreForBinaryRollback(options: {
       backupConnectorMeta: readTableEntries(backupDb, CLOUD_CONNECTORS_DOMAIN_NAME, 'meta'),
       backupConnectorResources: readTableEntries(backupDb, CLOUD_CONNECTORS_DOMAIN_NAME, 'resources'),
       backupConnectorWrites: readTableEntries(backupDb, CLOUD_CONNECTORS_DOMAIN_NAME, 'write_intents'),
+      backupConnectorAudit: readTableEntries(backupDb, CLOUD_CONNECTORS_DOMAIN_NAME, 'audit_log'),
     }
   }, 'BACKUP_MISSING')
 
@@ -4123,17 +4148,28 @@ export async function recoverStoreForBinaryRollback(options: {
       }
     }
   }
-  const sameBackupActiveConnectorLedgers = existingConnectorLedgers.filter(
-    entry => entry.ledger.lifecycleState === 'active_rollback' && entry.ledger.verifiedBackupSha256 === manifest.sha256,
+  const activeConnectorLedgers = existingConnectorLedgers.filter(
+    entry => entry.ledger.lifecycleState === 'active_rollback',
+  )
+  const sameBackupActiveConnectorLedgers = activeConnectorLedgers.filter(
+    entry => entry.ledger.verifiedBackupSha256 === manifest.sha256,
   )
   let highestConnectorAuthSeq = 0
   let highestConnectorAuditSeq = 0
   const bumpConnMeta = (metaMap: ReadonlyMap<string, Record<string, unknown>>): void => {
     const row = metaMap.get('singleton')
-    if (typeof row?.connectorAuthSeq === 'number' && row.connectorAuthSeq > highestConnectorAuthSeq) {
+    if (
+      typeof row?.connectorAuthSeq === 'number'
+      && Number.isInteger(row.connectorAuthSeq)
+      && row.connectorAuthSeq > highestConnectorAuthSeq
+    ) {
       highestConnectorAuthSeq = row.connectorAuthSeq
     }
-    if (typeof row?.auditSeq === 'number' && row.auditSeq > highestConnectorAuditSeq) {
+    if (
+      typeof row?.auditSeq === 'number'
+      && Number.isInteger(row.auditSeq)
+      && row.auditSeq > highestConnectorAuditSeq
+    ) {
       highestConnectorAuditSeq = row.auditSeq
     }
   }
@@ -4149,7 +4185,7 @@ export async function recoverStoreForBinaryRollback(options: {
   let connectorNewerAuditCount = newerConnectorAudit.size
 
   const mergeConnectorDisable = (d: ConnectorCapabilityDisableState): void => {
-    const key = `${d.employeeId}:${d.resourceId}:${d.operation}:${d.audience}`
+    const key = connectorCapabilityDisableKey(d.employeeId, d.resourceId, d.operation, d.audience)
     const prev = connectorDisablesByKey.get(key)
     if (prev === undefined || d.disabledAtSeq > prev.disabledAtSeq) {
       connectorDisablesByKey.set(key, d)
@@ -4197,13 +4233,13 @@ export async function recoverStoreForBinaryRollback(options: {
       connectorUncertainWritesById.set(writeId, normalized)
     }
   }
-  for (const rawAudit of newerConnectorAudit.values()) {
-    const seq = rawAudit.auditSeq
+  for (const rawAudit of [...backupConnectorAudit.values(), ...newerConnectorAudit.values()]) {
+    const seq = rawAudit.seq
     if (typeof seq === 'number' && Number.isInteger(seq) && seq > highestConnectorAuditSeq) {
       highestConnectorAuditSeq = seq
     }
   }
-  for (const { ledger: cLedger } of sameBackupActiveConnectorLedgers) {
+  for (const { ledger: cLedger } of activeConnectorLedgers) {
     if (cLedger.highestConnectorAuthSeq > highestConnectorAuthSeq) {
       highestConnectorAuthSeq = cLedger.highestConnectorAuthSeq
     }
@@ -4254,7 +4290,7 @@ export async function recoverStoreForBinaryRollback(options: {
   const hasConnectorRecoveryState = (
     newerHasConnectorDomain
     || backupHasConnectorDomain
-    || sameBackupActiveConnectorLedgers.length > 0
+    || activeConnectorLedgers.length > 0
   ) && (
     highestConnectorAuthSeq > 0
     || highestConnectorAuditSeq > 0

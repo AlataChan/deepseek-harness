@@ -602,6 +602,25 @@ export function computeConnectorWriteBindingDigest(params: {
 }
 
 /**
+ * Build the canonical `capability_disables` storage key shared by live authorization,
+ * idempotent disablement replay, and rollback/re-upgrade carry-forward recovery.
+ *
+ * @param employeeId - Published employee identifier.
+ * @param resourceId - Enrolled connector resource identifier.
+ * @param operation - Named connector operation (`read_record` or `update_field`).
+ * @param audience - Target audience scope (`private` or `group`).
+ * @returns Canonical double-colon composite key.
+ */
+export function connectorCapabilityDisableKey(
+  employeeId: string,
+  resourceId: string,
+  operation: ConnectorOperation,
+  audience: 'private' | 'group',
+): string {
+  return `${employeeId}::${resourceId}::${operation}::${audience}`
+}
+
+/**
  * Durable Phase D connector service managing enrolled Feishu Base resources, live capability
  * disablement, strict read projections, immutable write approvals, single-flight non-idempotent
  * write settlement, interruption recovery, operator reconciliation, and delivery-time record
@@ -733,7 +752,11 @@ export class CloudConnectorService {
 
   private async appendAuditLocked(entry: Omit<CloudConnectorAuditEntry, 'seq' | 'tenantId' | 'at'>): Promise<CloudConnectorAuditEntry> {
     const meta = this.getMeta()
-    meta.auditSeq += 1
+    let floor = meta.auditSeq
+    for (const [, existing] of this.auditTable.entries()) {
+      if (existing.seq > floor) floor = existing.seq
+    }
+    meta.auditSeq = floor + 1
     await this.saveMeta(meta)
     const record: CloudConnectorAuditEntry = cloudConnectorAuditEntrySchema.parse({
       seq: meta.auditSeq,
@@ -1212,7 +1235,12 @@ export class CloudConnectorService {
       }
       const existingOp = this.disableOpsTable.get(input.operationId)
       if (existingOp !== undefined) {
-        const key = this.disableKey(existingOp.employeeId, existingOp.resourceId, existingOp.operation, existingOp.audience)
+        const key = connectorCapabilityDisableKey(
+          existingOp.employeeId,
+          existingOp.resourceId,
+          existingOp.operation,
+          existingOp.audience,
+        )
         const currentRec = this.disablesTable.get(key)
         if (
           existingOp.employeeId === input.employeeId
@@ -1250,7 +1278,7 @@ export class CloudConnectorService {
         disabledAt: nowIso,
         reason: input.reason?.trim() || null,
       })
-      const key = this.disableKey(record.employeeId, record.resourceId, record.operation, record.audience)
+      const key = connectorCapabilityDisableKey(record.employeeId, record.resourceId, record.operation, record.audience)
       await this.disablesTable.put(key, record)
       await this.disableOpsTable.put(input.operationId, {
         operationId: input.operationId,
@@ -1294,15 +1322,6 @@ export class CloudConnectorService {
       out.push(rec)
     }
     return out
-  }
-
-  private disableKey(
-    employeeId: string,
-    resourceId: string,
-    operation: ConnectorOperation,
-    audience: 'private' | 'group',
-  ): string {
-    return `${employeeId}::${resourceId}::${operation}::${audience}`
   }
 
   /**
@@ -1349,7 +1368,7 @@ export class CloudConnectorService {
     readonly explicitRestoreRequested?: boolean | undefined
   }): boolean {
     const record = this.disablesTable.get(
-      this.disableKey(params.employeeId, params.resourceId, params.operation, params.audience),
+      connectorCapabilityDisableKey(params.employeeId, params.resourceId, params.operation, params.audience),
     )
     if (record === undefined) return false
     if (
